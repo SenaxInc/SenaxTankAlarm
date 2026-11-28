@@ -736,18 +736,47 @@ inline Journal decodeJournal(JsonObjectConst in) {
 // result goes out (Supervisor::reportSending()). One it sends again, after a restart that came
 // before the Notecard's answer was in flash, goes out with the time it went out with: never
 // later than a result that followed it, which may have gone out while flash took nothing, so the
-// one sent again does not take that one's place. That time as it came, `keptSent` and `newSent`,
-// orders the two while the one kept came with a time the server took: a later one may come with
-// a time reportCheckTime() does not take, as when the server's clock went back by more than a
-// day, and it came later all the same. When the one kept came with a time the server did not take,
-// or either time is missing (a file written before the server kept it), the times the server took
-// decide, `keptTime` and `newTime`, as they do for charger reports (reportReplaces()): a time that
-// was never right then does not hold back the results that follow it.
-inline bool resultFollows(double keptTime, uint32_t keptSent, double newTime, uint32_t newSent) {
-  if (keptTime > 0.0 && keptSent != 0 && newSent != 0) {
-    return newSent >= keptSent;
+// one sent again does not take that one's place. So that time as it came, `keptSent` and
+// `newSent`, orders the two: one sent later follows, whatever time the server takes either for
+// (their reportCheckTime()s by its clock now, `keptTime` and `newTime`).
+//
+// `orderedSent` is the latest of those times among the results the server kept for that request
+// (among the looks, for a look) whose time it took while its clock was set (resultOrderedSent()),
+// 0 for none. Such a time was no more than a day ahead as it came, and the server does not judge
+// it again: a result sent before it is older, whatever the server's clock does since (it may go
+// back by more than a day) and whatever time the server takes the one kept for (a later result
+// that came with a time it did not take).
+//
+// A result sent earlier than the one kept, and after `orderedSent`, follows only to put right a
+// time that the server does not take now, and did not take as it came (or `orderedSent` would be
+// that time): one more than a day ahead, from a client clock that was wrong, which does not hold
+// back the results that follow it, which the client may send with a time it had to start again (a
+// journal it could not read). The server takes the new one's time. When either time as it came is
+// missing (a file written before the server kept it), the times the server takes decide.
+inline bool resultFollows(uint32_t orderedSent, double keptTime, uint32_t keptSent, double newTime,
+                          uint32_t newSent) {
+  if (newSent != 0 && newSent < orderedSent) {
+    return false;
+  }
+  if (keptSent != 0 && newSent != 0) {
+    if (newSent >= keptSent) {
+      return true;
+    }
+    return newSent > orderedSent && keptTime <= 0.0 && newTime > 0.0;
   }
   return newTime >= keptTime;
+}
+
+// The `orderedSent` of resultFollows() once the server keeps a result that came with the time
+// `newSent`: that time when the server took it (`newTime`, its reportCheckTime()) while its clock
+// was set (`serverNow`), so that it was no more than a day ahead then, which holds whatever the
+// server's clock does later. The server keeps it with the result, in its file too. A time taken
+// while the server's clock was not set orders nothing: it can be any time ahead. Nor does one the
+// server did not take, as that of a follow-up that a client's clock sent more than a day ahead:
+// the time of the result before it still orders the ones that follow, and one of those that
+// comes with a time the server takes can put that time right (resultFollows()).
+inline uint32_t resultOrderedSent(uint32_t orderedSent, double newTime, uint32_t newSent, double serverNow) {
+  return newSent > orderedSent && newTime > 0.0 && serverNow >= REPORT_EARLIEST_EPOCH ? newSent : orderedSent;
 }
 
 // Whether a result that arrives takes the place of the one the server keeps for a client. The
@@ -756,12 +785,22 @@ inline bool resultFollows(double keptTime, uint32_t keptSent, double newTime, ui
 // times are reportCheckTime()s, and the times the client sent them with. The server keeps a
 // result for request 0 apart, by resultFollows() alone: a look that a client made when it could
 // not tell from its flash what was owed answers no request, and takes the place of none.
-inline bool programResultReplaces(bool haveKept, uint32_t keptRequestId, double keptTime, uint32_t keptSent,
-                                  uint32_t newRequestId, double newTime, uint32_t newSent) {
+inline bool programResultReplaces(bool haveKept, uint32_t keptRequestId, uint32_t orderedSent, double keptTime,
+                                  uint32_t keptSent, uint32_t newRequestId, double newTime, uint32_t newSent) {
   if (!haveKept || newRequestId > keptRequestId) {
     return true;
   }
-  return newRequestId == keptRequestId && resultFollows(keptTime, keptSent, newTime, newSent);
+  return newRequestId == keptRequestId && resultFollows(orderedSent, keptTime, keptSent, newTime, newSent);
+}
+
+// resultOrderedSent() for the result of a request that takes the place of the one kept
+// (programResultReplaces()): the times of the results kept before it count only for a result of
+// the same request.
+inline uint32_t programResultOrderedSent(bool haveKept, uint32_t keptRequestId, uint32_t orderedSent,
+                                         uint32_t newRequestId, double newTime, uint32_t newSent,
+                                         double serverNow) {
+  return resultOrderedSent(haveKept && keptRequestId == newRequestId ? orderedSent : 0u, newTime, newSent,
+                           serverNow);
 }
 
 // The result for a person.

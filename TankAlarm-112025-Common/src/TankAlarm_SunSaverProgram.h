@@ -1936,27 +1936,31 @@ class FunctionReader {
   virtual IoStatus readWith(uint8_t function, uint16_t addr, uint16_t *raw) = 0;
 };
 
-// The Modbus function a port reads its controller with. The poll finds the one that the
-// controller the config names answers, and the journal keeps the one that a run's controller
-// answered (Supervisor::readFunctionToUse()). When neither speaks for the controller, the port
-// finds out: it reads with function 3, and a register the controller refuses that way is asked
-// once more with function 4, which is kept from then on when the controller answers it. Once a
+// The Modbus function a port reads its controller with (Supervisor::readFunctionChoice()). A
+// request's port reads the controller the config names with the function its poll found, which
+// is known then. Otherwise the port finds the function out: it reads with the one it is told to
+// ask first (3 when it is told none), and a register the controller refuses that way is asked once
+// more with the other one, which is kept from then on when the controller answers it. Once a
 // register has answered, the function is known, and a refusal is the controller's answer.
 class FunctionChoice {
  public:
-  // `known`: 3 or 4, or 0 when it is to be found out.
-  explicit FunctionChoice(uint8_t known = 0) : function_(known == 4 ? 4 : 3), known_(known == 3 || known == 4) {}
+  // `known`: 3 or 4, or 0 when it is to be found out. `first`: while it is to be found out, the
+  // one to ask first: 3 unless it is 4.
+  explicit FunctionChoice(uint8_t known = 0, uint8_t first = 3)
+      : function_(known == 3 || known == 4 ? known : (first == 4 ? (uint8_t)4 : (uint8_t)3)),
+        known_(known == 3 || known == 4) {}
 
   IoStatus read(FunctionReader &reader, uint16_t addr, uint16_t *raw) {
     IoStatus status = reader.readWith(function_, addr, raw);
     if (!known_ && status == SSIO_REFUSED) {
       // A refusal is a reply, so nothing late can follow it: the other function may ask at once.
-      const IoStatus other = reader.readWith(4, addr, raw);
-      if (other == SSIO_OK) {
-        function_ = 4;
+      const uint8_t other = function_ == 4 ? (uint8_t)3 : (uint8_t)4;
+      const IoStatus again = reader.readWith(other, addr, raw);
+      if (again == SSIO_OK) {
+        function_ = other;
       }
-      if (other != SSIO_REFUSED) {
-        status = other;  // its answer, or none: then the line rests as after any miss
+      if (again != SSIO_REFUSED) {
+        status = again;  // its answer, or none: then the line rests as after any miss
       }
     }
     if (status == SSIO_OK) {
@@ -1967,16 +1971,18 @@ class FunctionChoice {
 
   // 3 or 4, or 0 while no register has answered.
   uint8_t function() const { return known_ ? function_ : 0; }
+  // The function the next read asks first: function() once that is known.
+  uint8_t firstAsked() const { return function_; }
 
   // The longest one read() may take when one request may take `requestMs`: while the function
-  // is not known, a register refused with function 3 is asked once more, and a refusal, a whole
+  // is not known, a register refused with the first is asked once more, and a refusal, a whole
   // reply, comes within the Modbus timeout `timeoutMs` and its frames.
   uint32_t readLimitMs(uint32_t requestMs, uint16_t timeoutMs) const {
     return known_ ? requestMs : requestMs + timeoutMs + MODBUS_FRAMES_MS;
   }
 
  private:
-  uint8_t function_;  // 3 while the function is not known
+  uint8_t function_;  // while the function is not known, the one to ask first
   bool known_;
 };
 
@@ -2121,7 +2127,7 @@ class Supervisor {
   // (controllerToUse()), and stands for a run that talked to the one named then. A look at the
   // other one would settle it without asking the controller that may wait for its restart, so the
   // duty is bound to `controller` here, as a duty whose run the journal knows is. The controller's
-  // read function is not known: the port finds out (readFunctionToUse()). The journal is written:
+  // read function is not known: the port finds out (readFunctionChoice()). The journal is written:
   // whether flash took it, journalUnsaved() says. Returns false, and does nothing, when no duty is
   // owed, the journal names its controller already, or `controller` is 0.
   bool bindDuty(uint8_t controller, uint32_t nowMs) {
@@ -2418,16 +2424,27 @@ class Supervisor {
   uint8_t controllerToUse(uint8_t configured) const {
     return dutyOwed() && journal_.controller != 0 ? journal_.controller : configured;
   }
-  // The Modbus function to read controllerToUse(configured) with (FunctionChoice). For the
-  // controller the config names, `configuredFunction`: the one its poll found, when the poll
-  // answered (0 otherwise). For the controller a duty is owed to, the one its run read it with.
-  // 0 when neither is known: the port finds out.
-  uint8_t readFunctionToUse(uint8_t configured, uint8_t configuredFunction) const {
-    const uint8_t target = controllerToUse(configured);
-    if (target == configured && configuredFunction != 0) {
-      return configuredFunction;
+  // How a port reads controllerToUse(configured): with which Modbus function (FunctionChoice).
+  // `configuredFunction` is the one the poll of the controller the config names found, when the
+  // poll answered, and 0 otherwise.
+  //   - A request reads the controller the config names with the poll's function, as known.
+  //   - A duty finds its function out again, and asks first with the one its run read its
+  //     controller with, or, when the journal does not know that one, with the poll's for the
+  //     controller the config names. The poll found its function on the live registers, where a
+  //     single miss can turn it to the other one (the poll's readRegistersWithFallback()), which
+  //     the controller may refuse for the fault words a duty reads. The journal's may be that of
+  //     a controller since replaced. A duty whose first function the controller refuses asks the
+  //     other one at once, and is not left owed for want of the function the controller answers.
+  FunctionChoice readFunctionChoice(uint8_t configured, uint8_t configuredFunction) const {
+    if (!dutyOwed()) {
+      return FunctionChoice(configuredFunction);
     }
-    return dutyOwed() && journal_.controller == target ? journal_.readFunction : (uint8_t)0;
+    const uint8_t target = controllerToUse(configured);
+    uint8_t first = journal_.controller == target ? journal_.readFunction : (uint8_t)0;
+    if (first == 0 && target == configured) {
+      first = configuredFunction;
+    }
+    return FunctionChoice(0, first);
   }
 
  private:

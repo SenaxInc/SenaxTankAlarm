@@ -4141,48 +4141,185 @@ static void testResultJson() {
   }
 
   // Which result a server keeps for a client. Without the times the results came with (a file
-  // written before the server kept them), by the times the server took.
-  CHECK(ss::programResultReplaces(false, 0, 0.0, 0, 0, 0.0, 0));
-  CHECK(ss::programResultReplaces(false, 500, 9.0e9, 0, 1, 0.0, 0));
-  CHECK(ss::programResultReplaces(true, 500, 1700000000.0, 0, 501, 1600000000.0, 0));  // a newer request, whatever the times
-  CHECK(ss::programResultReplaces(true, 500, 1700000000.0, 0, 501, 0.0, 0));
-  CHECK(!ss::programResultReplaces(true, 500, 1700000000.0, 0, 499, 1800000000.0, 0));  // an older one, whatever the times
-  CHECK(!ss::programResultReplaces(true, 500, 0.0, 0, 499, 1800000000.0, 0));
-  CHECK(ss::programResultReplaces(true, 500, 1700000000.0, 0, 500, 1700000600.0, 0));  // the second report of a request
-  CHECK(ss::programResultReplaces(true, 500, 1700000000.0, 0, 500, 1700000000.0, 0));  // the same report again
-  CHECK(!ss::programResultReplaces(true, 500, 1700000600.0, 0, 500, 1700000000.0, 0)); // its first report, arriving late
-  CHECK(!ss::programResultReplaces(true, 500, 1700000600.0, 0, 500, 0.0, 0));          // one without a time
-  CHECK(ss::programResultReplaces(true, 500, 0.0, 0, 500, 0.0, 0));
-  CHECK(ss::programResultReplaces(true, 0xFFFFFFFEu, 0.0, 0, 0xFFFFFFFFu, 0.0, 0));
-  CHECK(!ss::programResultReplaces(true, 0xFFFFFFFFu, 0.0, 0, 0, 9.0e9, 0));
-  // With them. The client sends each later result of a request with a later time than the last:
-  // that time orders them while the one kept came with a time the server took.
+  // written before the server kept them), by the times the server took. The latest time as sent
+  // that ordered (`o`) says nothing without the time the new one came with.
+  for (const uint32_t o : {0u, 1u, 1700000000u, 0xFFFFFFFFu}) {
+    CHECK(ss::programResultReplaces(false, 0, o, 0.0, 0, 0, 0.0, 0));
+    CHECK(ss::programResultReplaces(false, 500, o, 9.0e9, 0, 1, 0.0, 0));
+    CHECK(ss::programResultReplaces(true, 500, o, 1700000000.0, 0, 501, 1600000000.0, 0));  // a newer request, whatever the times
+    CHECK(ss::programResultReplaces(true, 500, o, 1700000000.0, 0, 501, 0.0, 0));
+    CHECK(!ss::programResultReplaces(true, 500, o, 1700000000.0, 0, 499, 1800000000.0, 0));  // an older one, whatever the times
+    CHECK(!ss::programResultReplaces(true, 500, o, 0.0, 0, 499, 1800000000.0, 0));
+    CHECK(ss::programResultReplaces(true, 500, o, 1700000000.0, 0, 500, 1700000600.0, 0));  // the second report of a request
+    CHECK(ss::programResultReplaces(true, 500, o, 1700000000.0, 0, 500, 1700000000.0, 0));  // the same report again
+    CHECK(!ss::programResultReplaces(true, 500, o, 1700000600.0, 0, 500, 1700000000.0, 0)); // its first report, arriving late
+    CHECK(!ss::programResultReplaces(true, 500, o, 1700000600.0, 0, 500, 0.0, 0));          // one without a time
+    CHECK(ss::programResultReplaces(true, 500, o, 0.0, 0, 500, 0.0, 0));
+    CHECK(ss::programResultReplaces(true, 0xFFFFFFFEu, o, 0.0, 0, 0xFFFFFFFFu, 0.0, 0));
+    CHECK(!ss::programResultReplaces(true, 0xFFFFFFFFu, o, 0.0, 0, 0, 9.0e9, 0));
+  }
+  // With them. The client sends each later result of a request with a later time than the last,
+  // and that time orders them, whatever time the server takes either one for.
   {
     const double t = 1700000000.0;
     const uint32_t ut = 1700000000u;
-    // The server's clock went back by more than a day: the second result comes with a time it
-    // does not take (reportCheckTime() gives 0), and is the later one all the same.
-    CHECK(ss::programResultReplaces(true, 500, t, ut, 500, 0.0, ut + 1));
-    CHECK(ss::resultFollows(t, ut, 0.0, ut + 1));
-    CHECK(ss::resultFollows(t, ut, 0.0, ut));      // the same result again
-    CHECK(!ss::resultFollows(t, ut, 0.0, ut - 1)); // an earlier one, arriving late
-    CHECK(!ss::programResultReplaces(true, 500, t, ut, 500, t - 1.0, ut - 1));
-    CHECK(!ss::programResultReplaces(true, 500, t, ut, 500, 9.0e9, ut - 1));  // whatever the server takes its time for
-    CHECK(ss::programResultReplaces(true, 500, t, ut, 500, t + 600.0, ut + 600));
-    // A newer request, an older one: by the request, whatever the times.
-    CHECK(ss::programResultReplaces(true, 500, t, ut, 501, 0.0, 1));
-    CHECK(!ss::programResultReplaces(true, 500, t, ut, 499, t + 600.0, ut + 600));
-    // The one kept came with a time the server did not take: that time says nothing, and the
-    // times the server takes decide, so a clock that was wrong then holds nothing back.
-    CHECK(ss::resultFollows(0.0, 0xF0000000u, t, ut));
-    CHECK(ss::programResultReplaces(true, 500, 0.0, 0xF0000000u, 500, t, ut));
-    CHECK(ss::programResultReplaces(true, 500, 0.0, 0xF0000000u, 500, 0.0, 0xF0000001u));
-    // Either time missing: the times the server took.
-    CHECK(!ss::resultFollows(t, 0, 0.0, ut + 1));
-    CHECK(!ss::resultFollows(t, ut, 0.0, 0));
-    CHECK(ss::resultFollows(t, 0, t, 0));
-    CHECK(ss::resultFollows(t, ut, t + 1.0, 0));  // a later one by the server's times, sent without a whole second
-    CHECK(!ss::resultFollows(t, ut, t - 1.0, 0));
+    // None ordered yet, an earlier result of the request ordered, or the one kept orders.
+    for (const uint32_t o : {0u, ut - 100, ut}) {
+      // The second result comes with a time the server does not take (reportCheckTime() gives 0:
+      // its clock went back by more than a day, say), and is the later one all the same.
+      CHECK(ss::programResultReplaces(true, 500, o, t, ut, 500, 0.0, ut + 1));
+      CHECK(ss::programResultReplaces(true, 500, o, 0.0, ut, 500, 0.0, ut + 1));
+      CHECK(ss::resultFollows(o, t, ut, 0.0, ut + 1));
+      CHECK(ss::resultFollows(o, t, ut, 0.0, ut));      // the same result again
+      CHECK(!ss::resultFollows(o, t, ut, 0.0, ut - 1)); // an earlier one, arriving late
+      CHECK(!ss::programResultReplaces(true, 500, o, t, ut, 500, t - 1.0, ut - 1));
+      CHECK(!ss::programResultReplaces(true, 500, o, t, ut, 500, 9.0e9, ut - 1));  // whatever the server takes its time for
+      CHECK(ss::programResultReplaces(true, 500, o, t, ut, 500, t + 600.0, ut + 600));
+      // A newer request, an older one: by the request, whatever the times.
+      CHECK(ss::programResultReplaces(true, 500, o, t, ut, 501, 0.0, 1));
+      CHECK(!ss::programResultReplaces(true, 500, o, t, ut, 499, t + 600.0, ut + 600));
+      // Either time missing: the times the server took.
+      CHECK(!ss::resultFollows(o, t, 0, 0.0, ut + 1));
+      CHECK(!ss::resultFollows(o, t, ut, 0.0, 0));
+      CHECK(ss::resultFollows(o, t, 0, t, 0));
+      CHECK(ss::resultFollows(o, t, ut, t + 1.0, 0));  // a later one by the server's times, sent without a whole second
+      CHECK(!ss::resultFollows(o, t, ut, t - 1.0, 0));
+    }
+    // The thirty-second review's cases. A result sent before the latest time that ordered does
+    // not take the place of the one kept, though the server takes the time of neither now (its
+    // clock went back by more than a day), or takes the old one's and not the kept one's (a
+    // follow-up that came with a time the server did not take, after a result whose time it took).
+    CHECK(!ss::resultFollows(ut, 0.0, ut, 0.0, ut - 1));      // the clock went back
+    CHECK(!ss::resultFollows(ut, 0.0, ut + 1, t, ut));        // the follow-up's time not taken: the first one sent again
+    CHECK(!ss::resultFollows(ut, 0.0, ut + 1, t, ut - 1));    // or one before it
+    CHECK(!ss::programResultReplaces(true, 500, ut, 0.0, ut + 1, 500, t, ut));
+    CHECK(ss::programResultReplaces(true, 500, 0, 0.0, ut + 1, 500, t, ut));  // nothing ordered: the times decide
+    CHECK(!ss::resultFollows(ut, 0.0, 0, t, ut - 1));         // also after one kept without a time as it came
+    CHECK(!ss::resultFollows(ut, 9.0e9, 0, 9.0e9, ut - 1));
+    CHECK(ss::resultFollows(ut, 0.0, 0, t, ut));              // not before it: the times decide
+    CHECK(ss::resultFollows(ut, t, 0, t, 0));                 // nor does it say anything without the new one's
+    // The one kept did not order, and the server does not take its time: one far ahead that a
+    // client's clock gave, which holds nothing back. A result the server takes the time of puts
+    // it right, though it was sent with an earlier time, when it was sent after the latest time
+    // that ordered. One whose time it does not take does not: an older result sent again, of a
+    // client whose clock was ahead all along.
+    for (const uint32_t o : {0u, ut - 1}) {
+      CHECK(ss::resultFollows(o, 0.0, 0xF0000000u, t, ut));
+      CHECK(ss::programResultReplaces(true, 500, o, 0.0, 0xF0000000u, 500, t, ut));
+      CHECK(ss::programResultReplaces(true, 500, o, 0.0, 0xF0000000u, 500, 0.0, 0xF0000001u));
+      CHECK(!ss::resultFollows(o, 0.0, 0xF0000001u, 0.0, 0xF0000000u));
+    }
+    CHECK(!ss::resultFollows(ut, 0.0, 0xF0000000u, t, ut));      // the one that ordered, sent again
+    CHECK(!ss::resultFollows(ut, 0.0, 0xF0000000u, t, ut - 1));  // one before it
+    CHECK(ss::resultFollows(ut, 0.0, 0xF0000000u, t, ut + 1));   // one after it puts the far one right
+    CHECK(!ss::resultFollows(0xF0000000u, 0.0, 0xF0000000u, t, ut));  // one that ordered is never put right
+    // The one kept did not order, and the server takes its time now (one that came while its
+    // clock was not set): sent earlier, a result does not take its place.
+    CHECK(!ss::resultFollows(0, t, ut, t - 1.0, ut - 1));
+    CHECK(!ss::resultFollows(0, t, ut, 0.0, ut - 1));
+
+    // The latest time as sent that orders the results that follow.
+    const double now = t + 60.0;
+    CHECK_EQ(ss::resultOrderedSent(0, t, ut, now), ut);            // taken while the server's clock was set
+    CHECK_EQ(ss::resultOrderedSent(ut - 9, t, ut, now), ut);
+    CHECK_EQ(ss::resultOrderedSent(ut, t, ut, now), ut);            // the same one again
+    CHECK_EQ(ss::resultOrderedSent(ut + 9, t, ut, now), ut + 9);    // never earlier than one before
+    CHECK_EQ(ss::resultOrderedSent(0, t, ut, 0.0), 0);              // taken while it was not: it may be any time ahead
+    CHECK_EQ(ss::resultOrderedSent(ut - 9, t, ut, 0.0), ut - 9);
+    CHECK_EQ(ss::resultOrderedSent(0, t, ut, ss::REPORT_EARLIEST_EPOCH - 1.0), 0);
+    CHECK_EQ(ss::resultOrderedSent(0, t, ut, ss::REPORT_EARLIEST_EPOCH), ut);
+    CHECK_EQ(ss::resultOrderedSent(0, 0.0, ut, now), 0);            // not taken
+    CHECK_EQ(ss::resultOrderedSent(ut - 9, 0.0, ut, now), ut - 9);  // a follow-up not taken: the one before still orders
+    CHECK_EQ(ss::resultOrderedSent(ut - 9, 0.0, ut, 0.0), ut - 9);  // whatever the server's clock does
+    CHECK_EQ(ss::resultOrderedSent(0, t, 0, now), 0);               // without a time as it came: orders nothing
+    CHECK_EQ(ss::resultOrderedSent(ut, t, 0, now), ut);
+    // For a request: the times of the results kept before it count only for one of the same request.
+    CHECK_EQ(ss::programResultOrderedSent(true, 500, ut, 500, 0.0, ut + 1, now), ut);
+    CHECK_EQ(ss::programResultOrderedSent(true, 500, ut, 501, 0.0, ut + 1, now), 0);
+    CHECK_EQ(ss::programResultOrderedSent(true, 500, ut, 501, t, ut + 1, now), ut + 1);
+    CHECK_EQ(ss::programResultOrderedSent(true, 500, ut, 501, t, ut - 5, now), ut - 5);  // a newer request's, sent earlier
+    CHECK_EQ(ss::programResultOrderedSent(false, 500, ut, 500, 0.0, ut + 1, now), 0);
+    CHECK_EQ(ss::programResultOrderedSent(false, 500, 0, 500, t, ut, now), ut);
+    CHECK_EQ(ss::programResultOrderedSent(true, 500, 0, 500, 0.0, ut + 1, now), 0);
+
+    // As the server keeps them (handleChargerProgramResult()): results of one request, each with
+    // the time it came with, judged by the server's clock as it comes, and the one kept judged
+    // again by the clock then.
+    struct Kept {
+      bool valid;
+      double epoch;
+      uint32_t sent;
+      uint32_t orderedSent;
+      int which;
+    };
+    auto arrive = [](Kept &kept, int which, uint32_t epoch, double serverNow) {
+      const double madeAt = ss::reportCheckTime(epoch, serverNow);
+      if (kept.valid &&
+          !ss::resultFollows(kept.orderedSent, ss::reportCheckTime(kept.epoch, serverNow), kept.sent, madeAt, epoch)) {
+        return false;
+      }
+      kept.orderedSent = ss::resultOrderedSent(kept.valid ? kept.orderedSent : 0u, madeAt, epoch, serverNow);
+      kept = Kept{true, madeAt, epoch, kept.orderedSent, which};
+      return true;
+    };
+    const uint32_t T = 1795600000u;
+    const uint32_t day = 86400u;
+    {
+      // The server's clock goes back by more than a day: the first result sent again stays behind
+      // the second. Before the review, it took its place.
+      Kept kept = {};
+      CHECK(arrive(kept, 1, T - 600, T));
+      CHECK(arrive(kept, 2, T - 60, T));
+      CHECK(!arrive(kept, 1, T - 600, T - 3.0 * day));
+      CHECK(arrive(kept, 2, T - 60, T - 3.0 * day));  // the same one again
+      CHECK(!arrive(kept, 1, T - 600, T - 3.0 * day));
+      CHECK(!arrive(kept, 1, T - 600, 0.0));  // or the clock was lost
+      CHECK(!arrive(kept, 1, T - 600, T));    // or is right again
+      CHECK(arrive(kept, 3, T + 60, T - 3.0 * day));  // a later one comes after it all the same
+      CHECK(!arrive(kept, 2, T - 60, T - 3.0 * day));
+      CHECK(!arrive(kept, 2, T - 60, T));
+      CHECK_EQ(kept.which, 3);
+    }
+    {
+      // A follow-up the server does not take the time of (the client's clock two days ahead), after
+      // a result whose time it took: the first result sent again stays behind it. Before the review,
+      // it took its place ("Not proven" over "Programmed").
+      Kept kept = {};
+      CHECK(arrive(kept, 1, T - 60, T));
+      CHECK(arrive(kept, 2, T + 2 * day, T));
+      CHECK(kept.epoch == 0.0);  // shown as not known
+      CHECK(!arrive(kept, 1, T - 60, T));
+      CHECK(!arrive(kept, 1, T - 60, T + 3.0 * day));  // whatever the clock does
+      CHECK(!arrive(kept, 1, T - 60, T - 3.0 * day));
+      CHECK(arrive(kept, 2, T + 2 * day, T));
+      // A later result that a client sends with its clock right again, and a time it had to
+      // start again (a journal it could not read), puts the follow-up's time right: it was sent
+      // after the result whose time ordered.
+      CHECK(arrive(kept, 3, T + 60, T + 120.0));
+      CHECK_EQ(kept.which, 3);
+      CHECK(!arrive(kept, 1, T - 60, T + 120.0));
+      CHECK(!arrive(kept, 1, T - 60, T - 3.0 * day));
+      CHECK(arrive(kept, 4, T + 600, T - 3.0 * day));  // and a later one follows it
+      CHECK_EQ(kept.which, 4);
+    }
+    {
+      // A result sent while the server's clock was not set, a month ahead: a later one sent with a
+      // time the server takes puts it right once the clock is set, and then orders.
+      Kept kept = {};
+      CHECK(arrive(kept, 1, T + 30 * day, 0.0));
+      CHECK(kept.epoch == (double)(T + 30 * day) && kept.orderedSent == 0);  // nothing to judge it by
+      CHECK(arrive(kept, 2, T - 60, T));
+      CHECK_EQ(kept.orderedSent, T - 60);
+      CHECK(!arrive(kept, 3, T - 600, T));
+      CHECK(!arrive(kept, 3, T - 600, T - 3.0 * day));
+      // The same when the clock was set and the first one more than a day ahead of it.
+      kept = Kept{};
+      CHECK(arrive(kept, 1, T + 30 * day, T));
+      CHECK(kept.epoch == 0.0 && kept.orderedSent == 0);
+      CHECK(arrive(kept, 2, T - 60, T));
+      CHECK(!arrive(kept, 3, T - 600, T - 3.0 * day));
+      CHECK_EQ(kept.which, 2);
+    }
   }
 
   // For a person: a run that went well.
@@ -4420,6 +4557,13 @@ static ss::Journal journalOf(uint32_t requestId, uint8_t phase) {
   return journal;
 }
 
+// How the supervisor has a port read (Supervisor::readFunctionChoice()): {the function it knows,
+// 0 while it is to be found out; the one it asks first}.
+static std::pair<int, int> givenFunction(const ss::Supervisor &supervisor, uint8_t configured, uint8_t pollFunction) {
+  const ss::FunctionChoice choice = supervisor.readFunctionChoice(configured, pollFunction);
+  return std::make_pair((int)choice.function(), (int)choice.firstAsked());
+}
+
 struct Desk : ss::Port, ss::JournalStore, ss::FunctionReader {
   SimSunSaver sim;
   ModbusMaster master;
@@ -4606,7 +4750,7 @@ struct Desk : ss::Port, ss::JournalStore, ss::FunctionReader {
     const bool wanted = supervisor.wantsLine(clock(), millisNow());
     const ss::Line now = line();
     // The port of this pass, as SolarManager::serviceChargerProgramming() makes it.
-    choice = ss::FunctionChoice(supervisor.readFunctionToUse(now.configured, now.pollAnswered ? pollFunction : 0));
+    choice = supervisor.readFunctionChoice(now.configured, now.pollAnswered ? pollFunction : 0);
     const bool mayTalk = supervisor.mayTalk(*this, now);
     const bool passWanted = supervisor.wantsPass(clock(), millisNow(), now);
     bool ran = false;
@@ -5789,8 +5933,10 @@ static void testSendTimeFirst() {
     CHECK(desk.reports[1].epoch != 0 && desk.reports[1].epoch < first);  // by the client's clock
     CHECK_EQ(desk.reports[1].sent, second + 1);
     CHECK(look == 1 ? desk.flash.lookSentEpoch == second + 1 : desk.flash.sentEpoch == second + 1);
-    // The server keeps it, though its clock went back more than a day since it took the one before.
-    CHECK(ss::resultFollows((double)second, second, 0.0, desk.reports[1].sent));
+    // The server keeps it, though its clock went back more than a day since it took the one before,
+    // and takes the time of neither now.
+    CHECK(ss::resultFollows(second, (double)second, second, 0.0, desk.reports[1].sent));
+    CHECK(ss::resultFollows(second, 0.0, second, 0.0, desk.reports[1].sent));
     CHECK(!restarted.dutyOwed());
   }
 }
@@ -5877,8 +6023,8 @@ static void testReplayKeepsItsTime() {
       CHECK_EQ(desk.reports[0].sent, first);
       CHECK(!restarted.reportDue());  // the Notecard took it
       CHECK(restarted.journal().reportOut == 0u && restarted.journal().lookOut == 0u);
-      CHECK(!ss::resultFollows((double)settled, settled, (double)desk.reports[0].sent, desk.reports[0].sent));
-      CHECK(look == 1 || !ss::programResultReplaces(true, kRequestId, (double)settled, settled, kRequestId,
+      CHECK(!ss::resultFollows(settled, (double)settled, settled, (double)desk.reports[0].sent, desk.reports[0].sent));
+      CHECK(look == 1 || !ss::programResultReplaces(true, kRequestId, settled, (double)settled, settled, kRequestId,
                                                     (double)desk.reports[0].sent, desk.reports[0].sent));
       // The look the journal says is owed: the controller restarted already, and it settles again,
       // no earlier than either.
@@ -5888,8 +6034,8 @@ static void testReplayKeepsItsTime() {
       CHECK(desk.reports.size() >= 2);
       CHECK(!desk.reports.back().result.followUp);
       CHECK(rollback == 1 ? desk.reports.back().sent == settled : desk.reports.back().sent > settled);
-      CHECK(ss::resultFollows((double)settled, settled, (double)desk.reports.back().sent, desk.reports.back().sent));
-      CHECK(look == 1 || ss::programResultReplaces(true, kRequestId, (double)settled, settled, kRequestId,
+      CHECK(ss::resultFollows(settled, (double)settled, settled, (double)desk.reports.back().sent, desk.reports.back().sent));
+      CHECK(look == 1 || ss::programResultReplaces(true, kRequestId, settled, (double)settled, settled, kRequestId,
                                                    (double)desk.reports.back().sent, desk.reports.back().sent));
     }
   }
@@ -6202,7 +6348,7 @@ static void testKeptDuty() {
     CHECK_EQ(desk.flash.keptTaken, 0xABCDu);  // in flash
     CHECK_EQ(desk.flash.controller, 7);
     CHECK_EQ(supervisor.controllerToUse(1), 7);
-    CHECK_EQ(supervisor.readFunctionToUse(1, MB_FC_READ_INPUT), MB_FC_READ_HOLDING);
+    CHECK(givenFunction(supervisor, 1, MB_FC_READ_INPUT) == std::make_pair(0, (int)MB_FC_READ_HOLDING));
     CHECK(supervisor.wantsLine(desk.clock(), desk.millisNow()));  // at once, not at the duty's next turn
     // A request that comes now waits for it, and the look goes first.
     desk.bus.slave = 7;
@@ -6273,7 +6419,7 @@ static void testBindDuty() {
     CHECK(!supervisor.bindDuty(2, desk.millisNow()));  // bound once
     CHECK_EQ(supervisor.journal().controller, 1);
     CHECK_EQ(supervisor.controllerToUse(2), 1);
-    CHECK_EQ(supervisor.readFunctionToUse(2, MB_FC_READ_INPUT), 0);  // not known: the port finds out
+    CHECK(givenFunction(supervisor, 2, MB_FC_READ_INPUT) == std::make_pair(0, 3));  // not known: the port finds out
     // The client polls controller 2 now, which answers. The look goes to 1, as the client's port
     // for it does (controllerToUse()), without waiting for a poll of 1.
     desk.configured = 2;
@@ -6311,11 +6457,11 @@ static void testBindDuty() {
     ss::Supervisor supervisor;
     desk.boot(supervisor);
     CHECK(supervisor.dutyOwed());
-    CHECK_EQ(supervisor.readFunctionToUse(1, MB_FC_READ_INPUT), MB_FC_READ_INPUT);
+    CHECK(givenFunction(supervisor, 1, MB_FC_READ_INPUT) == std::make_pair(0, (int)MB_FC_READ_INPUT));  // the poll's first
     CHECK(supervisor.bindDuty(1, desk.millisNow()));
     CHECK_EQ(supervisor.journal().readFunction, 0);
     CHECK_EQ(desk.flash.readFunction, 0);
-    CHECK_EQ(supervisor.readFunctionToUse(2, MB_FC_READ_INPUT), 0);
+    CHECK(givenFunction(supervisor, 2, MB_FC_READ_INPUT) == std::make_pair(0, 3));
   }
   // Flash does not take the journal that binds it: the binding holds in RAM, journalUnsaved()
   // says so, and maintain() writes it once flash takes it.
@@ -7175,7 +7321,7 @@ static void testLineTurns() {
 }
 
 // The Modbus function a port reads a controller with (ss::FunctionChoice,
-// Supervisor::readFunctionToUse()), and a look at a controller that answers one function only.
+// Supervisor::readFunctionChoice()), and a look at a controller that answers one function only.
 struct FunctionDesk : ss::FunctionReader {
   SimSunSaver sim;
   ModbusMaster master;
@@ -7296,40 +7442,98 @@ static void testReadFunction() {
     CHECK_EQ(ss::FunctionChoice(0).readLimitMs(2600, 500), 2600u + 500u + ss::MODBUS_FRAMES_MS);
   }
 
-  // Which function the Supervisor gives a port.
+  // Told to ask function 4 first while the function is to be found out (a duty's port, whose run
+  // read its controller with 4): 4 first, and 3 at once for a register refused with it, which is
+  // kept once the controller answers it. Answered with 4, one request.
+  {
+    FunctionDesk desk;
+    desk.sim.readInput = false;
+    desk.sim.regs[0x0008] = 0x2345;
+    ss::FunctionChoice choice(0, 4);
+    CHECK_EQ(choice.function(), 0);
+    CHECK_EQ(choice.firstAsked(), 4);
+    CHECK_EQ(choice.readLimitMs(2600, 500), 2600u + 500u + ss::MODBUS_FRAMES_MS);
+    CHECK_EQ(choice.read(desk, 0x0008, &raw), ss::SSIO_OK);
+    CHECK_EQ(raw, 0x2345);
+    CHECK_EQ(desk.asked.size(), 2);
+    CHECK(desk.asked[0] == std::make_pair((uint8_t)4, (uint16_t)0x0008));
+    CHECK(desk.asked[1] == std::make_pair((uint8_t)3, (uint16_t)0x0008));
+    CHECK_EQ(choice.function(), 3);
+    CHECK_EQ(choice.firstAsked(), 3);
+    CHECK_EQ(choice.readLimitMs(2600, 500), 2600u);
+    CHECK_EQ(choice.read(desk, 0x0009, &raw), ss::SSIO_OK);
+    CHECK_EQ(desk.asked.size(), 3);
+    CHECK_EQ(desk.asked.back().first, 3);
+  }
+  {
+    FunctionDesk desk;
+    ss::FunctionChoice choice(0, 4);
+    CHECK_EQ(choice.read(desk, 0x0008, &raw), ss::SSIO_OK);
+    CHECK_EQ(desk.asked.size(), 1);
+    CHECK_EQ(desk.asked[0].first, 4);
+    CHECK_EQ(choice.function(), 4);
+    // Told 3, or nothing it knows, first: function 3 first. A function it knows goes before.
+    CHECK_EQ(ss::FunctionChoice(0, 3).firstAsked(), 3);
+    CHECK_EQ(ss::FunctionChoice(0, 0).firstAsked(), 3);
+    CHECK_EQ(ss::FunctionChoice(0, 9).firstAsked(), 3);
+    CHECK_EQ(ss::FunctionChoice(3, 4).firstAsked(), 3);
+    CHECK_EQ(ss::FunctionChoice(3, 4).function(), 3);
+    CHECK_EQ(ss::FunctionChoice(4, 3).function(), 4);
+  }
+  // Told 4 first, refused with both: nothing is known, and the next register asks 4 first again.
+  {
+    FunctionDesk desk;
+    desk.sim.regs.erase(0x0030);
+    ss::FunctionChoice choice(0, 4);
+    CHECK_EQ(choice.read(desk, 0x0030, &raw), ss::SSIO_REFUSED);
+    CHECK_EQ(desk.asked.size(), 2);
+    CHECK_EQ(choice.function(), 0);
+    CHECK_EQ(choice.firstAsked(), 4);
+    CHECK_EQ(choice.read(desk, 0x0008, &raw), ss::SSIO_OK);
+    CHECK_EQ(desk.asked.size(), 3);
+    CHECK_EQ(desk.asked.back().first, 4);
+    CHECK_EQ(choice.function(), 4);
+  }
+
+  // Which function the Supervisor gives a port: the poll's, known, for a request; for a duty
+  // (thirty-second review), one to ask first while the port finds the function out again: the
+  // one its run read its controller with, else the poll's for the controller the config names.
   {
     ss::Supervisor supervisor;
     supervisor.begin(ss::emptyJournal(), nullptr, 0);
-    CHECK_EQ(supervisor.readFunctionToUse(1, 4), 4);  // a request: what the poll found
-    CHECK_EQ(supervisor.readFunctionToUse(1, 0), 0);
+    CHECK(givenFunction(supervisor, 1, 4) == std::make_pair(4, 4));  // a request: what the poll found
+    CHECK(givenFunction(supervisor, 1, 3) == std::make_pair(3, 3));
+    CHECK(givenFunction(supervisor, 1, 0) == std::make_pair(0, 3));  // no poll answered: found out
     ss::Journal owed = journalOf(kRequestId, ss::JOURNAL_WRITING);
     owed.controller = 7;
     owed.readFunction = 4;
     supervisor.begin(owed, nullptr, 0);
-    CHECK_EQ(supervisor.readFunctionToUse(1, 3), 4);  // the duty's controller, as its run read it
-    CHECK_EQ(supervisor.readFunctionToUse(1, 0), 4);
-    CHECK_EQ(supervisor.readFunctionToUse(7, 3), 3);  // the poll reads that very controller now
-    CHECK_EQ(supervisor.readFunctionToUse(7, 0), 4);
+    CHECK(givenFunction(supervisor, 1, 3) == std::make_pair(0, 4));  // the duty's controller, as its run read it
+    CHECK(givenFunction(supervisor, 1, 0) == std::make_pair(0, 4));
+    CHECK(givenFunction(supervisor, 7, 3) == std::make_pair(0, 4));  // the poll reads that very controller now
+    CHECK(givenFunction(supervisor, 7, 0) == std::make_pair(0, 4));
     owed.readFunction = 0;  // a journal that knows none
     supervisor.begin(owed, nullptr, 0);
-    CHECK_EQ(supervisor.readFunctionToUse(1, 3), 0);  // the poll's is another controller's
-    CHECK_EQ(supervisor.readFunctionToUse(7, 3), 3);
-    CHECK_EQ(supervisor.readFunctionToUse(7, 0), 0);
+    CHECK(givenFunction(supervisor, 1, 4) == std::make_pair(0, 3));  // the poll's is another controller's
+    CHECK(givenFunction(supervisor, 7, 4) == std::make_pair(0, 4));  // the poll's, of the duty's controller
+    CHECK(givenFunction(supervisor, 7, 0) == std::make_pair(0, 3));
     supervisor.begin(ss::cautiousJournal(), nullptr, 0);
     CHECK_EQ(supervisor.controllerToUse(1), 1);
-    CHECK_EQ(supervisor.readFunctionToUse(1, 3), 3);
-    CHECK_EQ(supervisor.readFunctionToUse(1, 0), 0);
+    CHECK(givenFunction(supervisor, 1, 4) == std::make_pair(0, 4));
+    CHECK(givenFunction(supervisor, 1, 3) == std::make_pair(0, 3));
+    CHECK(givenFunction(supervisor, 1, 0) == std::make_pair(0, 3));
     // A journal that names no controller: its function speaks for none. And one that owes
     // nothing: a request reads with what the poll found, and with nothing else.
     ss::Journal nameless = ss::cautiousJournal();
     nameless.readFunction = 4;
     supervisor.begin(nameless, nullptr, 0);
-    CHECK_EQ(supervisor.readFunctionToUse(1, 0), 0);
+    CHECK(givenFunction(supervisor, 1, 0) == std::make_pair(0, 3));
+    CHECK(givenFunction(supervisor, 1, 3) == std::make_pair(0, 3));
     ss::Journal settled = journalOf(kRequestId, ss::JOURNAL_IDLE);
     settled.readFunction = 4;
     supervisor.begin(settled, nullptr, 0);
-    CHECK_EQ(supervisor.readFunctionToUse(1, 0), 0);
-    CHECK_EQ(supervisor.readFunctionToUse(1, 3), 3);
+    CHECK(givenFunction(supervisor, 1, 0) == std::make_pair(0, 3));
+    CHECK(givenFunction(supervisor, 1, 3) == std::make_pair(3, 3));
   }
 
   // A run on a controller that answers function 4 only, the client restarting while it writes,
@@ -7390,6 +7594,79 @@ static void testReadFunction() {
     CHECK_EQ(desk.sim.resets, 1);
     CHECK_EQ(requestsWith(desk.sim, MB_FC_READ_HOLDING), 1);  // the first, refused
     CHECK(requestsWith(desk.sim, MB_FC_READ_INPUT) >= 4);
+  }
+
+  // The thirty-second review's case: a run read controller 1 with function 3, and the client
+  // restarted among the writes. Since then a miss on the live registers has turned the poll's
+  // function to 4 (readRegistersWithFallback()), which this controller refuses for the fault
+  // words (here for every register). The duty asks with its run's function first and settles.
+  // Before, it read with the poll's 4 as known, was refused, and stayed owed for as long as the
+  // poll's function stayed 4.
+  //
+  // And the other way round (`swapped`): the journal's function is one the controller refuses
+  // now (one put in since, say), and the poll's is the one it answers. The duty asks with the
+  // journal's first, is refused, asks the other one at once, and settles.
+  for (int swapped = 0; swapped < 2; ++swapped) {
+    const ss::Profile profile = ss::lifepo4Profile();
+    Desk desk;
+    desk.pollFunction = MB_FC_READ_HOLDING;
+    ss::Supervisor supervisor;
+    desk.boot(supervisor);
+    CHECK(desk.ask(supervisor, kRequestId, profile));
+    desk.dieAtRequest = ss::ITEM_COUNT + 6;  // among the writes
+    bool died = false;
+    try {
+      desk.pass(supervisor);
+    } catch (const PowerLoss &) {
+      died = true;
+    }
+    CHECK(died);
+    CHECK_EQ(desk.flash.phase, ss::JOURNAL_WRITING);
+    CHECK_EQ(desk.flash.controller, 1);
+    CHECK_EQ(desk.flash.readFunction, MB_FC_READ_HOLDING);
+    CHECK(editPending(desk.sim));
+    desk.reports.clear();
+    desk.boot(supervisor);
+    desk.pollFunction = MB_FC_READ_INPUT;
+    if (swapped == 0) {
+      desk.sim.readInput = false;
+    } else {
+      desk.sim.readHolding = false;
+    }
+    CHECK(givenFunction(supervisor, 1, MB_FC_READ_INPUT) == std::make_pair(0, (int)MB_FC_READ_HOLDING));
+    const size_t inputBefore = requestsWith(desk.sim, MB_FC_READ_INPUT);
+    const size_t holdingBefore = requestsWith(desk.sim, MB_FC_READ_HOLDING);
+    CHECK(desk.pass(supervisor));
+    CHECK(!supervisor.dutyOwed());
+    CHECK(!editPending(desk.sim));
+    if (swapped == 0) {
+      CHECK_EQ(requestsWith(desk.sim, MB_FC_READ_INPUT), inputBefore);  // never asked with the poll's
+    } else {
+      CHECK_EQ(requestsWith(desk.sim, MB_FC_READ_HOLDING), holdingBefore + 1);  // the first, refused
+      CHECK(requestsWith(desk.sim, MB_FC_READ_INPUT) >= inputBefore + 4);
+    }
+    CHECK(!desk.reports.empty() && desk.reports.back().result.outcome == ss::OUTCOME_INTERRUPTED &&
+          (desk.reports.back().result.notes & ss::NOTE_NOT_ANSWERED) == 0 && !desk.reports.back().result.followUp);
+  }
+  // A journal that could not be read knows no function: the look asks with the poll's first, and
+  // with the other one at once for a register the controller refuses with it. Before, the poll's
+  // was taken as known, and a controller that refuses it for the fault words left the look owed.
+  {
+    Desk desk;
+    desk.sim.readInput = false;
+    desk.flash = ss::cautiousJournal();
+    desk.sim.regs[A_ARRAY_FAULT] = EDIT_ARRAY;
+    desk.sim.regs[A_LOAD_FAULT] = EDIT_LOAD;
+    ss::Supervisor supervisor;
+    desk.boot(supervisor);
+    desk.pollFunction = MB_FC_READ_INPUT;
+    CHECK(givenFunction(supervisor, 1, MB_FC_READ_INPUT) == std::make_pair(0, (int)MB_FC_READ_INPUT));
+    CHECK(desk.pass(supervisor));
+    CHECK(!supervisor.dutyOwed());
+    CHECK(!editPending(desk.sim));
+    CHECK_EQ(desk.sim.resets, 1);
+    CHECK_EQ(requestsWith(desk.sim, MB_FC_READ_INPUT), 1);  // the first, refused
+    CHECK(requestsWith(desk.sim, MB_FC_READ_HOLDING) >= 4);
   }
 }
 
@@ -8682,9 +8959,9 @@ static void testResultsApart() {
     CHECK_EQ(desk.reports[1].requestId, kRequestId);
     CHECK(desk.reports[1].epoch != 0 && desk.reports[1].epoch < first);  // by the client's clock
     CHECK_EQ(desk.reports[1].sent, first + 1);
-    CHECK(ss::programResultReplaces(true, kRequestId, first, 0, kRequestId, desk.reports[1].sent, 0));
-    CHECK(!ss::programResultReplaces(true, kRequestId, first, 0, kRequestId, desk.reports[1].epoch, 0));
-    CHECK(ss::programResultReplaces(true, kRequestId, first, first, kRequestId, 0.0, desk.reports[1].sent));
+    CHECK(ss::programResultReplaces(true, kRequestId, 0, first, 0, kRequestId, desk.reports[1].sent, 0));
+    CHECK(!ss::programResultReplaces(true, kRequestId, 0, first, 0, kRequestId, desk.reports[1].epoch, 0));
+    CHECK(ss::programResultReplaces(true, kRequestId, first, first, first, kRequestId, 0.0, desk.reports[1].sent));
     CHECK_EQ(desk.flash.sentEpoch, first + 1);
     // The result of a newer request goes out with its own time.
     CHECK(desk.ask(now, kRequestId + 1, profile, 0, ss::REFUSE_NOT_LIFEPO4));

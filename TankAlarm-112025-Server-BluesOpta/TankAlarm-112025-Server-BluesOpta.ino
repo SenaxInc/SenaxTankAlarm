@@ -630,18 +630,20 @@ struct ClientMetadata {
   uint32_t chargerProgramAskedAt;                // the server's time when it was asked for ("at")
   sunsaver::Profile chargerProgramAskedProfile;  // the values it asked for
   bool chargerProgramAskedLoadOk;                // and whether it allowed current from the LOAD terminals
-  bool chargerProgramValid;                      // the four fields below hold a result
+  bool chargerProgramValid;                      // the fields below hold a result
   uint32_t chargerProgramRequestId;              // the request it answers
   double chargerProgramEpoch;                    // when the client made it, 0 = not known
   uint32_t chargerProgramSent;                   // the time it came with, as it came (sunsaver::resultFollows())
+  uint32_t chargerProgramOrderedSent;            // the latest such time that orders (sunsaver::resultOrderedSent())
   sunsaver::ProgramResult chargerProgram;
   // And the last look at the charger that answers no request (request 0): a client makes one
   // after a start at which it could not read its journal, or its flash had lost its files, since
   // a run may have been cut short then. Kept apart from the result of a request, which it neither
   // answers nor takes the place of.
-  bool chargerLookValid;                         // the three fields below hold one
+  bool chargerLookValid;                         // the fields below hold one
   double chargerLookEpoch;                       // when the client made it, 0 = not known
   uint32_t chargerLookSent;                      // the time it came with, as it came
+  uint32_t chargerLookOrderedSent;               // the latest such time of the looks that orders
   sunsaver::ProgramResult chargerLook;
   // The client was in the metadata cache at this start, and the file of charger programming,
   // which may hold an entry for it, has not been read yet (see loadChargerPrograms()).
@@ -14066,16 +14068,23 @@ static void handleChargerProgramResult(const char *clientUid, JsonDocument &doc)
     return;
   }
   const uint32_t requestId = doc["req"].is<uint32_t>() ? doc["req"].as<uint32_t>() : 0;
-  // Ordered by request, and within one request by the client's time of the result, which is
-  // read as the time of a charger check is (see handleChargerReport()), and by that time as it
-  // came while the one kept came with a time this server took (sunsaver::resultFollows()). A look
-  // for request 0 is kept apart, by its time alone (ClientMetadata::chargerLook).
+  // Ordered by request, and within one request by the time the client sent the result with,
+  // later for each result of a request than for the one before (sunsaver::resultFollows()). A
+  // look for request 0 is kept apart, and ordered the same way among the looks
+  // (ClientMetadata::chargerLook).
   //
-  // Both times are judged by this server's clock, as a charger report's are, not by the time the
-  // note carries (the sending Notecard's clock): a result days ahead with it would pass. The time
-  // of the one held is judged again: one that came while the clock was not set can be more than
-  // a day ahead of it, and would hold back every later result of its request, or every later
-  // look, that a client sends with a time it has to start again (a journal it could not read).
+  // The time is shown as the time of a charger check is (see handleChargerReport()): judged by
+  // this server's clock, not by the time the note carries (the sending Notecard's clock), so that
+  // one more than a day ahead is "not known". Whether the time as it came orders the results that
+  // follow is decided once, as the result is kept, and the latest that does is kept for the
+  // request (for the looks): a time this server took while its clock was set
+  // (sunsaver::resultOrderedSent()). It is never judged again: a clock that went back by more than
+  // a day, or a later result that came with a time the server did not take, would otherwise let
+  // an older result sent again take a newer one's place. The time of the one held is judged again
+  // by the clock now only to put right one that did not order: taken while the clock was not set,
+  // or more than a day ahead of it, it would hold back every later result of its request, or
+  // every later look, that a client sends with a time it has to start again (a journal it could
+  // not read).
   const double serverNow = currentEpoch();
   const double madeAt = sunsaver::reportCheckTime(doc["epoch"] | 0.0, serverNow);
   const uint32_t sent = doc["epoch"].is<uint32_t>() ? doc["epoch"].as<uint32_t>() : 0;
@@ -14092,20 +14101,27 @@ static void handleChargerProgramResult(const char *clientUid, JsonDocument &doc)
   gChargerResultKept = false;  // the note kept is gone: this is another
   const double heldAt =
       sunsaver::reportCheckTime(look ? meta->chargerLookEpoch : meta->chargerProgramEpoch, serverNow);
-  if (look ? meta->chargerLookValid && !sunsaver::resultFollows(heldAt, meta->chargerLookSent, madeAt, sent)
-           : !sunsaver::programResultReplaces(meta->chargerProgramValid, meta->chargerProgramRequestId, heldAt,
-                                              meta->chargerProgramSent, requestId, madeAt, sent)) {
+  if (look ? meta->chargerLookValid &&
+                 !sunsaver::resultFollows(meta->chargerLookOrderedSent, heldAt, meta->chargerLookSent, madeAt, sent)
+           : !sunsaver::programResultReplaces(meta->chargerProgramValid, meta->chargerProgramRequestId,
+                                              meta->chargerProgramOrderedSent, heldAt, meta->chargerProgramSent,
+                                              requestId, madeAt, sent)) {
     Serial.print(F("Charger programming result from "));
     Serial.print(clientUid);
     Serial.println(F(" is older than the one this server holds: not kept"));
     return;
   }
   if (look) {
+    meta->chargerLookOrderedSent = sunsaver::resultOrderedSent(
+        meta->chargerLookValid ? meta->chargerLookOrderedSent : 0u, madeAt, sent, serverNow);
     meta->chargerLookValid = true;
     meta->chargerLookEpoch = madeAt;
     meta->chargerLookSent = sent;
     meta->chargerLook = result;
   } else {
+    meta->chargerProgramOrderedSent =
+        sunsaver::programResultOrderedSent(meta->chargerProgramValid, meta->chargerProgramRequestId,
+                                           meta->chargerProgramOrderedSent, requestId, madeAt, sent, serverNow);
     meta->chargerProgramValid = true;
     meta->chargerProgramRequestId = requestId;
     meta->chargerProgramEpoch = madeAt;
@@ -14135,9 +14151,10 @@ static void handleChargerProgramResult(const char *clientUid, JsonDocument &doc)
 // The charger programming of each client that has any: the newest request sent ("a", "aa" when
 // it was asked for, its values "ap" in the order of sunsaver::profileField(), "al" when it
 // allowed current from the LOAD terminals), the last result ("r" the request it answers, "e" when
-// the client made it, "s" the time it came with, and the members of
-// sunsaver::encodeProgramResult()) and the last look for no request ("l": "e", "s" and the members
-// of sunsaver::encodeProgramResult()). True once the file holds them.
+// the client made it, "s" the time it came with, "so" the latest such time of its request that
+// orders the results that follow it, and the members of sunsaver::encodeProgramResult()) and the
+// last look for no request ("l": "e", "s", "so" and the members of
+// sunsaver::encodeProgramResult()). True once the file holds them.
 static bool saveChargerPrograms() {
 #ifdef FILESYSTEM_AVAILABLE
   #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
@@ -14169,12 +14186,18 @@ static bool saveChargerPrograms() {
         obj["r"] = meta.chargerProgramRequestId;
         obj["e"] = (uint32_t)meta.chargerProgramEpoch;
         obj["s"] = meta.chargerProgramSent;
+        if (meta.chargerProgramOrderedSent != 0) {
+          obj["so"] = meta.chargerProgramOrderedSent;
+        }
         sunsaver::encodeProgramResult(meta.chargerProgram, obj);
       }
       if (meta.chargerLookValid) {
         JsonObject look = obj["l"].to<JsonObject>();
         look["e"] = (uint32_t)meta.chargerLookEpoch;
         look["s"] = meta.chargerLookSent;
+        if (meta.chargerLookOrderedSent != 0) {
+          look["so"] = meta.chargerLookOrderedSent;
+        }
         sunsaver::encodeProgramResult(meta.chargerLook, look);
       }
     }
@@ -14228,6 +14251,18 @@ static void chargerProgramsRead() {
     gClientMetadata[i].chargerProgramUnread = false;
   }
 }
+
+// The "so" of a result or a look in the file of charger programming: the latest time as sent of
+// the results of its request (of the looks) that orders the ones that follow it
+// (sunsaver::resultOrderedSent()), 0 for none, as in a file written before the server kept it. It is
+// never later than the result's own time "s" when that is known: one that is was not written by
+// this server, and reads as none.
+#if defined(FILESYSTEM_AVAILABLE) && (defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED))
+static uint32_t chargerOrderedSent(JsonObjectConst entry, uint32_t sent) {
+  const uint32_t orderedSent = entry["so"].is<uint32_t>() ? entry["so"].as<uint32_t>() : 0u;
+  return sent != 0 && orderedSent > sent ? 0u : orderedSent;
+}
+#endif
 
 // Read as loadChargerReports() reads its file, which says why an entry for a client the cache does
 // not hold is written out at the next save, and what becomes of a file that cannot be read now or
@@ -14337,36 +14372,54 @@ static void loadChargerPrograms() {
     }
     // Their times are judged as at their arrival, and so are those of the ones that came in since
     // (see loadChargerReports()): the file can hold any time, written by an older firmware or by
-    // hand, or one taken while the clock was not set.
+    // hand, or one taken while the clock was not set. The latest time as sent that orders the
+    // results that follow ("so") is as it was when the result was kept
+    // (sunsaver::resultOrderedSent()), and a file written before the server kept it has none. For
+    // the same request (for the looks), the later of the file's and that of the one that came in
+    // since orders, whichever result stays: the one that did not stay is older, and so is a
+    // result sent before it.
     sunsaver::ProgramResult result;
     if (!obj["play"].isNull() && sunsaver::decodeProgramResult(obj, &result)) {
       const uint32_t requestId = obj["r"].is<uint32_t>() ? obj["r"].as<uint32_t>() : 0;
       const double madeAt = sunsaver::reportCheckTime(obj["e"] | 0.0, now);
       const uint32_t sent = obj["s"].is<uint32_t>() ? obj["s"].as<uint32_t>() : 0;
+      const uint32_t orderedSent = chargerOrderedSent(obj, sent);
+      const bool sameRequest = meta->chargerProgramValid && meta->chargerProgramRequestId == requestId;
+      const uint32_t sinceOrderedSent = sameRequest ? meta->chargerProgramOrderedSent : 0u;
       if (!meta->chargerProgramValid ||
-          !sunsaver::programResultReplaces(true, requestId, madeAt, sent, meta->chargerProgramRequestId,
+          !sunsaver::programResultReplaces(true, requestId, orderedSent, madeAt, sent, meta->chargerProgramRequestId,
                                            sunsaver::reportCheckTime(meta->chargerProgramEpoch, now),
                                            meta->chargerProgramSent)) {
         meta->chargerProgramValid = true;
         meta->chargerProgramRequestId = requestId;
         meta->chargerProgramEpoch = madeAt;
         meta->chargerProgramSent = sent;
+        meta->chargerProgramOrderedSent = orderedSent > sinceOrderedSent ? orderedSent : sinceOrderedSent;
         meta->chargerProgram = result;
         any = true;
+      } else if (sameRequest && orderedSent > meta->chargerProgramOrderedSent) {
+        meta->chargerProgramOrderedSent = orderedSent;
+        gChargerReportsDirty = true;
       }
     }
     JsonObjectConst look = obj["l"].as<JsonObjectConst>();
     if (!look.isNull() && sunsaver::decodeProgramResult(look, &result)) {
       const double madeAt = sunsaver::reportCheckTime(look["e"] | 0.0, now);
       const uint32_t sent = look["s"].is<uint32_t>() ? look["s"].as<uint32_t>() : 0;
+      const uint32_t orderedSent = chargerOrderedSent(look, sent);
+      const uint32_t sinceOrderedSent = meta->chargerLookValid ? meta->chargerLookOrderedSent : 0u;
       if (!meta->chargerLookValid ||
-          !sunsaver::resultFollows(madeAt, sent, sunsaver::reportCheckTime(meta->chargerLookEpoch, now),
+          !sunsaver::resultFollows(orderedSent, madeAt, sent, sunsaver::reportCheckTime(meta->chargerLookEpoch, now),
                                    meta->chargerLookSent)) {
         meta->chargerLookValid = true;
         meta->chargerLookEpoch = madeAt;
         meta->chargerLookSent = sent;
+        meta->chargerLookOrderedSent = orderedSent > sinceOrderedSent ? orderedSent : sinceOrderedSent;
         meta->chargerLook = result;
         any = true;
+      } else if (orderedSent > meta->chargerLookOrderedSent) {
+        meta->chargerLookOrderedSent = orderedSent;
+        gChargerReportsDirty = true;
       }
     }
     if (any) {

@@ -1200,17 +1200,18 @@ class ChargerCheckBus : public sunsaver::Reader {
 // What a programming run talks through: the reads of the charger check, writes with function 6,
 // the restart coil with function 5, the rest between requests and the clock. A request without a
 // usable reply starts the line rest like any other, so the poll and the charger check leave the
-// line alone after the run as well. `functionCode` is the read function the controller answers,
-// or 0 when it is not known: the port finds it out then (sunsaver::FunctionChoice). Before every
-// request it sends, the second request of a read that looks for its function too, it leaves the
-// line silent for the frame gap at `baud` (keepFrameGap()), since a run that goes well sends its
-// requests with no rest between them. Wherever it feeds the watchdog, before every request and
-// while it rests, it calls `hook` too (SolarManager::setChargerRunHook()).
+// line alone after the run as well. `function` says which read function the controller answers,
+// or which one to ask first while the port finds that out (sunsaver::FunctionChoice,
+// sunsaver::Supervisor::readFunctionChoice()). Before every request it sends, the second request
+// of a read that looks for its function too, it leaves the line silent for the frame gap at
+// `baud` (keepFrameGap()), since a run that goes well sends its requests with no rest between
+// them. Wherever it feeds the watchdog, before every request and while it rests, it calls `hook`
+// too (SolarManager::setChargerRunHook()).
 class ChargerProgramPort : public sunsaver::Port, private sunsaver::FunctionReader {
  public:
-  ChargerProgramPort(uint8_t slaveId, uint8_t functionCode, uint16_t timeoutMs, uint32_t baud,
+  ChargerProgramPort(uint8_t slaveId, const sunsaver::FunctionChoice &function, uint16_t timeoutMs, uint32_t baud,
                      SolarManager::ChargerRunHook hook)
-      : _function(functionCode), _slaveId(slaveId), _timeoutMs(timeoutMs), _gapUs(modbusFrameGapUs(baud)),
+      : _function(function), _slaveId(slaveId), _timeoutMs(timeoutMs), _gapUs(modbusFrameGapUs(baud)),
         _hook(hook) {}
 
   uint16_t timeoutMs() const override { return _timeoutMs; }
@@ -1406,10 +1407,11 @@ bool SolarManager::serviceChargerProgramming(double epochNow, bool allowed) {
 #if TANKALARM_SUNSAVER_PROGRAMMING
   sunsaver::Line line = chargerProgramLine(allowed);
   // A duty goes to the controller its run talked to, should the config name another one now, and
-  // reads it with the function that run read it with. A port that is told no function finds one.
+  // finds its read function again, asking first with the one that run read it with. A request
+  // reads with the function the poll found (readFunctionChoice()).
   ChargerProgramPort port(_programming.controllerToUse(_config.modbusSlaveId),
-                          _programming.readFunctionToUse(_config.modbusSlaveId,
-                                                         line.pollAnswered ? _cachedHoldingFC : (uint8_t)0),
+                          _programming.readFunctionChoice(_config.modbusSlaveId,
+                                                          line.pollAnswered ? _cachedHoldingFC : (uint8_t)0),
                           _config.modbusTimeoutMs, _config.modbusBaudRate, _runHook);
   // No poll runs, so the link is down (the charger is off in the config, or the link did not
   // start). It is started for a duty whose turn has come, on the settings the config holds, and
