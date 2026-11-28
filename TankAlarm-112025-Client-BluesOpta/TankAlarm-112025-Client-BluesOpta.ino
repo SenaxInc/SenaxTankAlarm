@@ -2662,6 +2662,10 @@ static float getEffectiveSpecificGravity(const MonitorConfig &cfg) {
  * the config is read from it (tankalarm_posix_fopen_saved()), and it is put
  * in place before anything writes there (tankalarm_posix_put_tmp_in_place(),
  * which tankalarm_posix_write_file_atomic() and the note buffer call first).
+ * Both paths are looked at with stat(), and nothing is done while either
+ * cannot be told (tankalarm_posix_recover_tmp()): a note buffer that fails
+ * to open would otherwise pass for none, and the .tmp of an older flush
+ * would be renamed over the notes queued since.
  */
 #ifdef POSIX_FILE_IO_AVAILABLE
 static void recoverOrphanedTmpFiles() {
@@ -2674,28 +2678,7 @@ static void recoverOrphanedTmpFiles() {
   };
 
   for (size_t i = 0; i < sizeof(criticalFiles) / sizeof(criticalFiles[0]); ++i) {
-    const char *file = criticalFiles[i].file;
-    const char *tmpPath = criticalFiles[i].tmp;
-
-    if (tankalarm_posix_file_exists(tmpPath)) {
-      if (!tankalarm_posix_file_exists(file)) {
-        // Target missing + tmp exists → rename was interrupted; complete it
-        if (rename(tmpPath, file) == 0) {
-          Serial.print(F("Recovered config from .tmp: "));
-          Serial.println(file);
-        } else {
-          Serial.print(F("ERROR: Could not recover: "));
-          Serial.println(file);
-        }
-      } else {
-        // Both exist → original is valid; clean up stale tmp
-        remove(tmpPath);
-        #ifdef DEBUG_MODE
-        Serial.print(F("Cleaned stale .tmp: "));
-        Serial.println(tmpPath);
-        #endif
-      }
-    }
+    tankalarm_posix_recover_tmp(criticalFiles[i].file, criticalFiles[i].tmp);
   }
 }
 #endif // POSIX_FILE_IO_AVAILABLE

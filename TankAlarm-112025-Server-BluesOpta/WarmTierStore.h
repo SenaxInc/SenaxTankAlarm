@@ -1444,13 +1444,16 @@ static inline WarmStatus warmManifestAppend(const char *path, const char *badPat
   // A commit() that could not put the moved-aside manifest back left the
   // complete new manifest in .tmp; finish that rename first, as
   // recoverOrphanedTmpFiles() would at boot, instead of overwriting it. The
-  // same for a .tmp whose rename failed while there was no manifest. A .tmp
-  // that cannot be told to be there or not is not written over either.
+  // same for a .tmp whose rename failed while there was no manifest. Nothing
+  // is written while the manifest or its .tmp cannot be told to be there or
+  // not: the load below could then find no manifest and read the .tmp, and the
+  // write would start over that only copy before it took the manifest's place.
   char tmpPath[116];
   const int tn = snprintf(tmpPath, sizeof(tmpPath), "%s.tmp", path);
-  if (tn > 0 && (size_t)tn < sizeof(tmpPath) && warmStat(path) == 0) {
-    const int tmpThere = warmStat(tmpPath);
-    if (tmpThere < 0 || (tmpThere == 1 && WARM_RENAME(tmpPath, path) != 0)) {
+  if (tn > 0 && (size_t)tn < sizeof(tmpPath)) {
+    const int pathThere = warmStat(path);
+    const int tmpThere = (pathThere == 0) ? warmStat(tmpPath) : 0;
+    if (pathThere < 0 || tmpThere < 0 || (tmpThere == 1 && WARM_RENAME(tmpPath, path) != 0)) {
       warmLogf(h, "warn", "Archive manifest not updated (io_error); archive is on FTP at %s", ftpFile);
       return WARM_IO_ERROR;
     }

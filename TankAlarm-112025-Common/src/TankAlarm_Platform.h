@@ -330,13 +330,51 @@ static inline bool tankalarm_posix_write_file_atomic(const char *path,
 }
 
 /**
- * Boot-time cleanup for orphaned .tmp files left by interrupted atomic writes.
- *
- * For each path in the list:
- *  - If both path.tmp and path exist → remove .tmp (original is intact)
- *  - If only path.tmp exists → complete the rename (only copy of data). When
+ * Boot-time recovery of one file's .tmp, left by an interrupted atomic write:
+ *  - If both the .tmp and the file are there → remove the .tmp (the file is
+ *    intact; the .tmp is a save that never took its place, maybe half written)
+ *  - If only the .tmp is there → complete the rename (only copy of data). When
  *    that fails the .tmp stays: tankalarm_posix_fopen_saved() reads it as the
  *    file, and the next write puts it in place first.
+ *  - If either cannot be told to be there or not → leave both as they are.
+ *
+ * Both are looked at with stat(), not with fopen(): a file that is there but
+ * fails to open must not pass for one that is not, or its .tmp would be renamed
+ * over it.
+ *
+ * @param path     The file's path (e.g., "/fs/server_config.json")
+ * @param tmpPath  Its .tmp (path + ".tmp" for tankalarm_posix_write_file_atomic())
+ */
+static inline void tankalarm_posix_recover_tmp(const char *path, const char *tmpPath) {
+    const int tmp = tankalarm_posix_path_state(tmpPath);
+    if (tmp == 0) {
+        return;
+    }
+    const int file = (tmp == 1) ? tankalarm_posix_path_state(path) : -1;
+    if (file == 1) {
+        if (remove(tmpPath) == 0) {
+            Serial.print(F("tmp cleanup: removed orphan "));
+            Serial.println(tmpPath);
+        } else {
+            tankalarm_posix_log_error("remove", tmpPath);
+        }
+    } else if (file == 0) {
+        if (rename(tmpPath, path) == 0) {
+            Serial.print(F("tmp cleanup: recovered "));
+        } else {
+            tankalarm_posix_log_error("rename", tmpPath);
+            Serial.print(F("tmp cleanup: rename failed, read from its .tmp: "));
+        }
+        Serial.println(path);
+    } else {
+        Serial.print(F("tmp cleanup: cannot tell whether it or its .tmp is there; both left as they are: "));
+        Serial.println(path);
+    }
+}
+
+/**
+ * Boot-time cleanup for orphaned .tmp files left by interrupted atomic writes:
+ * tankalarm_posix_recover_tmp() for each path in the list and its path.tmp.
  *
  * Call once during setup(), after the filesystem is mounted.
  *
@@ -353,24 +391,7 @@ static inline void tankalarm_posix_cleanup_tmp_files(const char * const paths[],
         char tmpPath[256];
         memcpy(tmpPath, paths[i], pathLen);
         memcpy(tmpPath + pathLen, ".tmp", 5);
-
-        if (!tankalarm_posix_file_exists(tmpPath)) continue;
-
-        if (tankalarm_posix_file_exists(paths[i])) {
-            // Original intact — discard orphaned temp
-            remove(tmpPath);
-            Serial.print(F("tmp cleanup: removed orphan "));
-            Serial.println(tmpPath);
-        } else {
-            // Only temp exists — complete the interrupted rename
-            if (rename(tmpPath, paths[i]) == 0) {
-                Serial.print(F("tmp cleanup: recovered "));
-                Serial.println(paths[i]);
-            } else {
-                Serial.print(F("tmp cleanup: rename failed "));
-                Serial.println(paths[i]);
-            }
-        }
+        tankalarm_posix_recover_tmp(paths[i], tmpPath);
     }
 }
 

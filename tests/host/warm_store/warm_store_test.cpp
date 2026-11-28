@@ -1909,6 +1909,15 @@ static void testManifest() {
             WARM_IO_ERROR);
       CHECK(fi::state().failedOp == fi::OP_RENAME && fi::state().writeOpens.empty());
       CHECK(!fileExists(path) && readFile(path + ".tmp") == salvagedText);
+      // ... nor when the manifest itself cannot be stat()ed: the load after it would find no
+      // manifest and read the .tmp, and the write would start over that only copy
+      resetHooks();
+      fi::state().failAt = 0;  // stat(manifest)
+      CHECK(warmManifestAppend(path.c_str(), bad.c_str(), manifestEntry(202, store), 48, maxBytes, h, &res) ==
+            WARM_IO_ERROR);
+      CHECK(fi::state().failedOp == fi::OP_STAT && fi::state().perOp[fi::OP_STAT] == 1);
+      CHECK(fi::state().writeOpens.empty() && fi::state().perOp[fi::OP_RENAME] == 0);
+      CHECK(!fileExists(path) && readFile(path + ".tmp") == salvagedText);
     }
     resetHooks();
     const WarmManifestEntry later = manifestEntry(201, store);

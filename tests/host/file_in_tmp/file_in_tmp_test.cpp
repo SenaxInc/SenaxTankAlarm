@@ -1,6 +1,7 @@
 // Host tests for a file left only in its .tmp, in TankAlarm-112025-Common/src/TankAlarm_Platform.h:
 // tankalarm_posix_fopen_saved(), tankalarm_posix_put_tmp_in_place(), and what
-// tankalarm_posix_write_file_atomic() and tankalarm_posix_cleanup_tmp_files() do with such a file.
+// tankalarm_posix_write_file_atomic() and the boot's recovery (tankalarm_posix_recover_tmp(),
+// through tankalarm_posix_cleanup_tmp_files()) do with such a file.
 //
 // The writer writes <file>.tmp and renames it over <file>. When that rename fails while <file> is
 // not there, the .tmp is the file's only copy, and the boot's .tmp recovery may fail to rename it
@@ -369,7 +370,82 @@ static void testBootCleanup(const std::string &path, const std::string &tmp) {
   CHECK(contents(tmp) == "saved" && !exists(path));
   CHECK(printedHas("rename failed"));
   fault::reset();
+
+  // With no .tmp, nothing is done or said.
   clear(path);
+  put(path, "file");
+  bootCleanup(path);
+  CHECK(contents(path) == "file" && fault::renames == 0 && Serial.printed.empty());
+
+  // A file that is there but fails to open is not taken for one that is not: the .tmp beside it
+  // (an older or half-written save) goes, and is not renamed over it.
+  fault::reset();
+  put(tmp, "stale");
+  fault::fopenPath = path;
+  fault::fopenErrno = EIO;
+  bootCleanup(path);
+  CHECK(contents(path) == "file" && !exists(tmp) && fault::renames == 0);
+
+  // A file that cannot be told to be there or not leaves both as they are, the .tmp beside it...
+  fault::reset();
+  put(tmp, "stale");
+  fault::statPath = path;
+  fault::statErrno = EIO;
+  bootCleanup(path);
+  CHECK(contents(path) == "file" && contents(tmp) == "stale" && fault::renames == 0);
+  CHECK(printedHas("cannot tell"));
+
+  // ... and a .tmp alone, which may be its only copy.
+  remove(path.c_str());
+  bootCleanup(path);
+  CHECK(contents(tmp) == "stale" && !exists(path) && fault::renames == 0);
+  CHECK(printedHas("cannot tell"));
+
+  // A .tmp that cannot be told to be there or not is left as it is, beside the file or alone.
+  fault::reset();
+  fault::statPath = tmp;
+  fault::statErrno = EIO;
+  bootCleanup(path);
+  CHECK(contents(tmp) == "stale" && !exists(path) && fault::renames == 0);
+  CHECK(printedHas("cannot tell"));
+  put(path, "file");
+  bootCleanup(path);
+  CHECK(contents(path) == "file" && contents(tmp) == "stale");
+  CHECK(printedHas("cannot tell"));
+
+  // Once both can be looked at, the next start does as above.
+  fault::reset();
+  bootCleanup(path);
+  CHECK(contents(path) == "file" && !exists(tmp));
+  fault::reset();
+  clear(path);
+}
+
+// The note buffer's own .tmp, which is not its path + ".tmp", through the same recovery.
+static void testRecoverNamedTmp(const std::string &folder) {
+  const std::string log = folder + "/pending_notes.log";
+  const std::string tmp = folder + "/pending_notes.tmp";
+  fault::reset();
+  remove(log.c_str());
+  remove(tmp.c_str());
+
+  // A flush whose rename failed left its .tmp (the notes not yet sent) beside the buffer, which
+  // has had notes added since. A start whose open of the buffer fails keeps them.
+  put(log, "1\n2\n3\n");
+  put(tmp, "2\n");
+  fault::fopenPath = log;
+  fault::fopenErrno = EIO;
+  Serial.printed.clear();
+  tankalarm_posix_recover_tmp(log.c_str(), tmp.c_str());
+  CHECK(contents(log) == "1\n2\n3\n" && !exists(tmp) && fault::renames == 0);
+
+  // Its .tmp alone takes its place.
+  fault::reset();
+  remove(log.c_str());
+  put(tmp, "2\n");
+  tankalarm_posix_recover_tmp(log.c_str(), tmp.c_str());
+  CHECK(contents(log) == "2\n" && !exists(tmp) && fault::renames == 1);
+  remove(log.c_str());
 }
 
 // What the client and the server do with their config, start after start. A save whose rename
@@ -463,6 +539,7 @@ int main(int argc, char **argv) {
   testPutTmpInPlace(path, tmp);
   testWriter(path, tmp);
   testBootCleanup(path, tmp);
+  testRecoverNamedTmp(folder);
   testStartsInARow(path, tmp);
 
   clear(path);

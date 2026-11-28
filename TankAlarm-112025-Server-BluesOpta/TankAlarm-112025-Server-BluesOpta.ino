@@ -5033,6 +5033,10 @@ void loop() {
  * the loaders read it (tankalarm_posix_fopen_saved()), and it is put in
  * place before anything writes there (tankalarm_posix_put_tmp_in_place(),
  * which tankalarm_posix_write_file_atomic() calls first).
+ * Both paths are looked at with stat(), and nothing is done while either
+ * cannot be told (tankalarm_posix_recover_tmp()): a file that fails to open
+ * would otherwise pass for none, and a half-written .tmp would be renamed
+ * over it.
  */
 #ifdef POSIX_FILE_IO_AVAILABLE
 static void recoverOrphanedTmpFiles() {
@@ -5054,26 +5058,7 @@ static void recoverOrphanedTmpFiles() {
   for (int i = 0; criticalFiles[i] != nullptr; ++i) {
     char tmpPath[256];
     snprintf(tmpPath, sizeof(tmpPath), "%s.tmp", criticalFiles[i]);
-
-    if (tankalarm_posix_file_exists(tmpPath)) {
-      if (!tankalarm_posix_file_exists(criticalFiles[i])) {
-        // Target missing + tmp exists → rename was interrupted; complete it
-        if (rename(tmpPath, criticalFiles[i]) == 0) {
-          Serial.print(F("Recovered config from .tmp: "));
-          Serial.println(criticalFiles[i]);
-        } else {
-          Serial.print(F("ERROR: Could not recover: "));
-          Serial.println(criticalFiles[i]);
-        }
-      } else {
-        // Both exist → original is valid; clean up stale tmp
-        remove(tmpPath);
-        #ifdef DEBUG_MODE
-        Serial.print(F("Cleaned stale .tmp: "));
-        Serial.println(tmpPath);
-        #endif
-      }
-    }
+    tankalarm_posix_recover_tmp(criticalFiles[i], tmpPath);
   }
 }
 #endif // POSIX_FILE_IO_AVAILABLE
