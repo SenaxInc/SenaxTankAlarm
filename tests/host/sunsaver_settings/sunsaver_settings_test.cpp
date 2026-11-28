@@ -3387,49 +3387,110 @@ static void testReportOrder() {
   CHECK((double)(uint32_t)ss::reportCheckTime(ss::REPORT_LATEST_EPOCH, 0.0) == ss::REPORT_LATEST_EPOCH);
   // The server judges the time of the report it holds again, by its clock now. One that came
   // while it did not know the time, ten days ahead, is then not known, and the next report
-  // replaces it. Judged only as it was kept, it would rank above every report for ten days.
+  // without a chain replaces it. Judged only as it was kept, it would rank above every such
+  // report for ten days.
   {
     const double held = ss::reportCheckTime(now + 10.0 * 86400.0, 0.0);
     CHECK(held == now + 10.0 * 86400.0);
-    CHECK(!ss::reportReplaces(true, held, now + 60.0));
+    CHECK(!ss::reportReplaces(true, 0, 0, held, 0, 0, now + 60.0));
     CHECK(ss::reportCheckTime(held, now) == 0.0);
-    CHECK(ss::reportReplaces(true, ss::reportCheckTime(held, now), now + 60.0));
+    CHECK(ss::reportReplaces(true, 0, 0, ss::reportCheckTime(held, now), 0, 0, now + 60.0));
     // A report held with a right time is judged the same again, and keeps its place.
     CHECK(ss::reportCheckTime(now - 60.0, now + 3600.0) == now - 60.0);
-    CHECK(!ss::reportReplaces(true, ss::reportCheckTime(now - 60.0, now + 3600.0), now - 120.0));
+    CHECK(!ss::reportReplaces(true, 0, 0, ss::reportCheckTime(now - 60.0, now + 3600.0), 0, 0, now - 120.0));
   }
 
-  // The first report is kept whatever its time.
-  CHECK(ss::reportReplaces(false, 0.0, 0.0));
-  CHECK(ss::reportReplaces(false, 0.0, now));
-  CHECK(ss::reportReplaces(false, now, 0.0));  // the time of a report that is not there means nothing
-  // A newer one replaces an older one, and not the other way round.
-  CHECK(ss::reportReplaces(true, now - 60.0, now));
-  CHECK(!ss::reportReplaces(true, now, now - 60.0));
-  CHECK(!ss::reportReplaces(true, now, now - 1.0));
-  CHECK(ss::reportReplaces(true, now, now));  // the same report again: nothing is lost by it
-  // One without a time never replaces one that has a time, and is replaced by it.
-  CHECK(!ss::reportReplaces(true, now, 0.0));
-  CHECK(!ss::reportReplaces(true, ss::REPORT_EARLIEST_EPOCH, 0.0));
-  CHECK(ss::reportReplaces(true, 0.0, now));
-  CHECK(ss::reportReplaces(true, 0.0, 0.0));  // of two without a time, the one that arrived last
-
-  // The case the rule is for. The client checks at 10:00 while its Notecard does not answer:
-  // the report goes into the flash buffer. At 10:20 it checks again after a config change, and
-  // that report gets through. The buffer is sent after it, so the 10:00 report arrives last.
+  // The chain and number a report came with.
   {
-    const double first = ss::reportCheckTime(now, now + 1800.0);            // arrives at 10:30
-    const double second = ss::reportCheckTime(now + 1200.0, now + 1205.0);  // arrives at 10:20
-    bool have = false;
-    double kept = 0.0;
-    if (ss::reportReplaces(have, kept, second)) {
-      have = true;
-      kept = second;
+    uint32_t chain = 7, number = 7;
+    JsonDocument doc;
+    doc["s"] = 1795478400u;
+    doc["n"] = 12u;
+    ss::reportOrder(doc.as<JsonObjectConst>(), &chain, &number);
+    CHECK(chain == 1795478400u && number == 12u);
+    doc["n"] = 4294967295u;  // the last number a chain has
+    ss::reportOrder(doc.as<JsonObjectConst>(), &chain, &number);
+    CHECK(chain == 1795478400u && number == 4294967295u);
+    // Without both, or with either 0, or with what is no uint32_t: none, as from an earlier build.
+    const char *const none[] = {"{}", "{\"s\":5}", "{\"n\":5}", "{\"s\":0,\"n\":5}", "{\"s\":5,\"n\":0}",
+                                "{\"s\":-5,\"n\":5}", "{\"s\":5,\"n\":-1}", "{\"s\":4294967296,\"n\":5}",
+                                "{\"s\":5,\"n\":4294967296}", "{\"s\":\"5\",\"n\":5}", "{\"s\":5,\"n\":2.5}",
+                                "{\"s\":null,\"n\":5}", "{\"s\":true,\"n\":5}"};
+    for (const char *text : none) {
+      JsonDocument in;
+      CHECK(deserializeJson(in, text) == DeserializationError::Ok);
+      chain = 7;
+      number = 7;
+      ss::reportOrder(in.as<JsonObjectConst>(), &chain, &number);
+      CHECK_MSG(chain == 0 && number == 0, "%s", text);
     }
-    CHECK(!ss::reportReplaces(have, kept, first));
-    // In the order they were made, each is kept in turn.
-    CHECK(ss::reportReplaces(false, 0.0, first));
-    CHECK(ss::reportReplaces(true, first, second));
+  }
+
+  // The first report is kept whatever it came with.
+  CHECK(ss::reportReplaces(false, 0, 0, 0.0, 0, 0, 0.0));
+  CHECK(ss::reportReplaces(false, 0, 0, 0.0, 0, 0, now));
+  CHECK(ss::reportReplaces(false, 0, 0, now, 0, 0, 0.0));  // what a report that is not there held means nothing
+  CHECK(ss::reportReplaces(false, 5, 9, now, 5, 1, 0.0));
+  CHECK(ss::reportReplaces(false, 5, 9, now, 0, 0, 0.0));
+
+  // In a chain, the higher number replaces the lower, and not the other way round, whatever
+  // the times: a clock set back, or one days ahead, puts no report out of its place.
+  const uint32_t chain = 1795478400u;
+  CHECK(ss::reportReplaces(true, chain, 4, now, chain, 5, now + 60.0));
+  CHECK(ss::reportReplaces(true, chain, 4, now, chain, 5, now - 3.0 * 86400.0));
+  CHECK(ss::reportReplaces(true, chain, 4, now, chain, 5, 0.0));  // a time not known: the number decides
+  CHECK(ss::reportReplaces(true, chain, 4, 0.0, chain, 5, now));
+  CHECK(!ss::reportReplaces(true, chain, 5, now, chain, 4, now + 60.0));
+  CHECK(!ss::reportReplaces(true, chain, 5, now - 3.0 * 86400.0, chain, 4, now));
+  CHECK(!ss::reportReplaces(true, chain, 5, 0.0, chain, 4, now));
+  CHECK(!ss::reportReplaces(true, chain, 4294967295u, now, chain, 1, now));
+  CHECK(ss::reportReplaces(true, chain, 4294967294u, now, chain, 4294967295u, now));
+  CHECK(ss::reportReplaces(true, chain, 5, now, chain, 5, now));  // the same report again: nothing is lost by it
+  // Of two chains, the one that arrived last, whatever the numbers and the times: the client
+  // started the chain because it could not go on with the one before.
+  CHECK(ss::reportReplaces(true, chain, 40, now, chain + 1, 1, now - 86400.0));
+  CHECK(ss::reportReplaces(true, chain + 1, 1, now, chain, 40, now - 86400.0));
+  CHECK(ss::reportReplaces(true, chain, 1, now, 1, 1, 0.0));
+  // A chain replaces a report that came without one, and that one goes by the times: an earlier
+  // build of the client, or its report in a file an earlier server wrote.
+  CHECK(ss::reportReplaces(true, 0, 0, now, chain, 1, now - 86400.0));
+  CHECK(ss::reportReplaces(true, 0, 0, now, chain, 1, 0.0));
+  CHECK(ss::reportReplaces(true, chain, 9, now - 60.0, 0, 0, now));
+  CHECK(!ss::reportReplaces(true, chain, 9, now, 0, 0, now - 60.0));
+  CHECK(ss::reportReplaces(true, chain, 9, now, 0, 0, now));
+
+  // Without a chain: a newer one replaces an older one, and not the other way round.
+  CHECK(ss::reportReplaces(true, 0, 0, now - 60.0, 0, 0, now));
+  CHECK(!ss::reportReplaces(true, 0, 0, now, 0, 0, now - 60.0));
+  CHECK(!ss::reportReplaces(true, 0, 0, now, 0, 0, now - 1.0));
+  CHECK(ss::reportReplaces(true, 0, 0, now, 0, 0, now));  // the same report again
+  // One without a time never replaces one that has a time, and is replaced by it.
+  CHECK(!ss::reportReplaces(true, 0, 0, now, 0, 0, 0.0));
+  CHECK(!ss::reportReplaces(true, 0, 0, ss::REPORT_EARLIEST_EPOCH, 0, 0, 0.0));
+  CHECK(ss::reportReplaces(true, 0, 0, 0.0, 0, 0, now));
+  CHECK(ss::reportReplaces(true, 0, 0, 0.0, 0, 0, 0.0));  // of two without a time, the one that arrived last
+
+  // The case the order is for. The client checks at 10:00 while its Notecard does not answer: the
+  // report stays due, and the Notecard takes it at 10:15 but does not sync. At 10:20 the client
+  // checks again after a config change; that report is the next number, and a route delivers it
+  // first. The 10:00 report arrives last, and the 10:20 one stays.
+  {
+    struct Held { bool have; uint32_t chain, number; double time; } held = {false, 0, 0, 0.0};
+    auto arrive = [&](uint32_t c, uint32_t n, double t) {
+      if (ss::reportReplaces(held.have, held.chain, held.number, held.time, c, n, t)) {
+        held = {true, c, n, t};
+      }
+    };
+    arrive(chain, 2, ss::reportCheckTime(now + 1200.0, now + 1205.0));  // 10:20, arrives at 10:20
+    arrive(chain, 1, ss::reportCheckTime(now, now + 1800.0));           // 10:00, arrives at 10:30
+    CHECK(held.number == 2 && held.time == now + 1200.0);
+    // The same with the client's clock two days ahead at 10:00, and set right by 10:20: the 10:00
+    // report is dated two days on, and arrives a day later, when that time is within a day of the
+    // server's. Its number still puts it before the 10:20 one.
+    held = {false, 0, 0, 0.0};
+    arrive(chain, 2, ss::reportCheckTime(now + 1200.0, now + 1205.0));
+    arrive(chain, 1, ss::reportCheckTime(now + 2.0 * 86400.0, now + 86400.0 + 1800.0));
+    CHECK(held.number == 2 && held.time == now + 1200.0);
   }
 }
 

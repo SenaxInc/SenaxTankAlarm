@@ -209,8 +209,17 @@ inline bool decodeReport(JsonObjectConst in, Snapshot *snapshot, Evaluation *eva
 // ---------------------------------------------------------------------------------------------
 //
 // A client's report can arrive late: the client keeps it while it cannot reach its Notecard,
-// and the Notecard keeps it until it syncs. The server therefore orders the reports of a client
-// by the time of the check, which the client sends as "epoch", and not by their arrival.
+// the Notecard keeps it until it syncs, and a route can deliver it after one that came later.
+// The client therefore numbers its reports in the order it made them, and the server keeps the
+// one with the highest number: "s" names the chain the client numbers them in, and "n" is the
+// report's number in it, 1 and up. The client keeps both in flash before a report's first try,
+// so that a chain goes on across a restart, and starts a chain of its own when it cannot: at its
+// first report, when flash lost the chain or holds none, and when flash does not take the next
+// number of a chain it holds (the client's sendDueChargerReport()). The numbers do not go by any
+// clock: neither one that was set back nor one that runs ahead puts a report out of its place.
+//
+// "epoch" is the time of the check, shown with the report. It orders only the reports of a
+// client that sends no chain (an earlier build of this client).
 
 // 2020-09-13. A clock that reads less was never set.
 static const double REPORT_EARLIEST_EPOCH = 1600000000.0;
@@ -228,7 +237,7 @@ static const double REPORT_CLOCK_AHEAD_SECONDS = 86400.0;
 //
 // The server also runs the time of the report it keeps through this, against its clock now:
 // one taken while its clock was not set, and more than a day ahead of it once it is, would
-// otherwise rank above every report that comes after it.
+// otherwise rank above every report without a chain that comes after it.
 inline double reportCheckTime(double clientEpoch, double serverNow) {
   // Also for a value that is not a number, or one past what the server keeps: an infinite or
   // huge time is plainly wrong whether or not the server knows the time.
@@ -241,12 +250,38 @@ inline double reportCheckTime(double clientEpoch, double serverNow) {
   return clientEpoch;
 }
 
-// Whether a report that arrives takes the place of the one the server keeps. Both times are
-// reportCheckTime()s. An older report does not replace a newer one, and one whose time is not
-// known replaces only another one whose time is not known. The same report arriving twice
-// replaces itself.
-inline bool reportReplaces(bool haveKept, double keptCheckTime, double newCheckTime) {
-  return !haveKept || newCheckTime >= keptCheckTime;
+// The chain and number a report came with ("s" and "n"), or chain 0 and number 0 for one that
+// came without both: a report of an earlier build, or one written in the server's file by one.
+inline void reportOrder(JsonObjectConst in, uint32_t *chain, uint32_t *number) {
+  *chain = 0;
+  *number = 0;
+  if (in["s"].is<uint32_t>() && in["n"].is<uint32_t>() && in["s"].as<uint32_t>() != 0 &&
+      in["n"].as<uint32_t>() != 0) {
+    *chain = in["s"].as<uint32_t>();
+    *number = in["n"].as<uint32_t>();
+  }
+}
+
+// Whether a report that arrives takes the place of the one the server keeps, by the chains and
+// numbers they came with (reportOrder()) and their reportCheckTime()s.
+//
+// In one chain the higher number does, and the same report arriving twice replaces itself. A
+// report of another chain does, whatever the numbers: the client started that chain because it
+// could not go on with the one before (see above), and the numbers of two chains say nothing of
+// which came first. The one that arrived last is then kept, as the newest the server can tell;
+// it is the newest unless a report of the chain before was still on its way, and the client's
+// next report replaces it either way. A report without a chain goes by the times as an earlier
+// server took them: an older one does not replace a newer one, and one whose time is not known
+// replaces only another one whose time is not known.
+inline bool reportReplaces(bool haveKept, uint32_t keptChain, uint32_t keptNumber, double keptCheckTime,
+                           uint32_t newChain, uint32_t newNumber, double newCheckTime) {
+  if (!haveKept) {
+    return true;
+  }
+  if (newChain != 0) {
+    return newChain != keptChain || newNumber >= keptNumber;
+  }
+  return newCheckTime >= keptCheckTime;
 }
 
 // The report for a person: what was found, and every register with its value as text.

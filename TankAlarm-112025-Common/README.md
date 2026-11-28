@@ -119,7 +119,8 @@ Charger programming: writes a LiFePO4 charging profile, the LVD and the LVR into
 The charger check and charger programming as JSON. It needs ArduinoJson, so the sketches include it themselves (`TankAlarm_Common.h` does not).
 - `encodeReport()` - The compact report a client sends to the server (`chg-check` on `config_ack.qo`)
 - `decodeReport()` - Reads it back; a report from a newer or an older client still decodes
-- `reportCheckTime()`, `reportReplaces()` - Which report the server keeps: the newest by the time of the check, since a report can arrive late
+- `reportOrder()`, `reportReplaces()` - Which report the server keeps: the highest number in the chain the client numbers its reports in, since a report can arrive late and the client's clock can be wrong
+- `reportCheckTime()` - The time of the check as the server shows it, 0 when it is plainly wrong
 - `describeReport()` - Verdict, findings and every register with its value as text, for the server's `/charger` page
 - `readProfile()`, `readLoadAllowed()`, `readRequestId()` - A programming request as a config carries it (`solarCharger.program`)
 - `encodeProgramResult()`, `decodeProgramResult()` - The result of a run, as the client sends it (`chg-prog` on `config_ack.qo`) and the server keeps it
