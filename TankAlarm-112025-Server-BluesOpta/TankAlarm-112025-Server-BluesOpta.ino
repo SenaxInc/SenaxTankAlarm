@@ -13357,12 +13357,6 @@ static void describeChargerProgram(const ClientMetadata &meta, JsonObject out) {
   }
 }
 
-// GET /api/charger?client=<uid>: the client's last charger check, readable. "have" is false
-// when none has arrived. See sunsaver::describeReport() for the members. "now" is added when the
-// config this server holds names a battery that is judged as another chemistry than the one the
-// check was judged against (its sunsaver::chemistryName()): the client has not checked since
-// that config. See configuredChargerChemistry(). "program" is there when the client was asked
-// to program its charger, or sent a result or a look: see describeChargerProgram().
 // Whether this server holds all there is of a client's charger check and programming: the files of
 // charger reports and of charger programming have been read at this start, or hold nothing of it.
 // A client that the metadata cache held at the start may have an entry in each that is not read yet
@@ -13384,6 +13378,13 @@ static bool chargerRecordsRead(const ClientMetadata *meta) {
 #endif
 }
 
+// GET /api/charger?client=<uid>: the client's last charger check, readable, or 503 while the files
+// of reports and of charger programming are unread (chargerRecordsRead()). "have" is false when
+// none has arrived. See sunsaver::describeReport() for the members. "now" is added when the config
+// this server holds names a battery that is judged as another chemistry than the one the check was
+// judged against (its sunsaver::chemistryName()): the client has not checked since that config. See
+// configuredChargerChemistry(). "program" is there when the client was asked to program its
+// charger, or sent a result or a look: see describeChargerProgram().
 static void handleChargerGet(EthernetClient &client, const String &query) {
   const String uid = getQueryParam(query, "client");
   if (uid.length() == 0) {
