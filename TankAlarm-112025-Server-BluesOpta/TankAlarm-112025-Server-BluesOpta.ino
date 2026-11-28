@@ -167,6 +167,12 @@
 #define CHARGER_PROGRAMS_PATH "/charger_programs.json"
 #endif
 
+// The highest config time ("_ts") and charger request id this server has sent to any client (see
+// gConfigOrderTs). Not part of a backup, so that a restore leaves it as it is.
+#ifndef CONFIG_ORDER_PATH
+#define CONFIG_ORDER_PATH "/config_order.json"
+#endif
+
 // Stale client alerting threshold (49 hours in seconds)
 // The daily report is the de-facto heartbeat; 49h allows one missed
 // daily before flagging stale, avoiding false positives.
@@ -1158,6 +1164,7 @@ struct ClientConfigSnapshot {
   uint8_t dispatchAttempts;  // Number of times this config has been dispatched/retried
   double lastDispatchEpoch;  // When the most recent dispatch attempt occurred
   double savedDispatchEpoch; // The lastDispatchEpoch the cache file holds (RAM only): see sendConfigViaNotecard()
+  bool unsaved;              // RAM only: the payload changed since the cache file last took it (see sendConfigViaNotecard())
 };
 
 // Sensor display fields resolved from a client's cached config snapshot. Used so the
@@ -1183,12 +1190,31 @@ enum class ConfigDispatchStatus {
   OkWithPurge,        // Success — but older pending configs were purged from outbox
   PayloadTooLarge,
   NotecardFailure,
-  CachedOnly          // Config saved locally but Notecard unavailable
+  CachedOnly,         // Config saved locally but Notecard unavailable
+  OutOfMemory,        // The config could not be prepared whole: neither cached nor sent
+  OrderUnread         // The config order file does not read (loadConfigOrder()): neither cached nor sent
 };
 
-// The last sendConfigViaNotecard() did not send because the time the config would go out with
-// could not be saved to flash: for the messages the pages get.
+// The last sendConfigViaNotecard() did not send because flash did not take the config, the time it
+// would go out with, or the highest time and request id sent (saveConfigOrder()): for the messages
+// the pages get, and so that the try is not counted as one at delivery.
 static bool gConfigSendUnsaved = false;
+
+// The order of what this server sends its clients. A client sets aside a config whose "_ts" is
+// not later than that of the config it holds, and a request to program its charger whose id is
+// not above that of the last one it took. What the server keeps of each client can go: a config
+// snapshot or a client's metadata makes room for a newer client when its table is full, a client
+// can be removed and come back, and an FTP restore brings older ones back (the config cache with
+// no times at all). Should the server's clock be behind then, the next config or request would
+// be set aside. So the highest "_ts" sent and request id given, to any client, are kept apart, in
+// CONFIG_ORDER_PATH, and a new one always goes above them (nextConfigDispatchEpoch(),
+// stampChargerProgramRequest()). Both are in flash before a config that carries them goes
+// (saveConfigOrder() in sendConfigViaNotecard()).
+static double gConfigOrderTs = 0.0;       // the highest "_ts" sent, or about to be
+static uint32_t gConfigOrderReq = 0;      // the highest request id given
+static double gConfigOrderSavedTs = 0.0;  // what the file holds, in whole seconds
+static uint32_t gConfigOrderSavedReq = 0;
+static bool gConfigOrderRead = false;     // the file was read at this start, or is not there
 
 // Tracks how many stale config notes were purged from the outbox during last dispatch
 static uint8_t gLastConfigPurgeCount = 0;
@@ -1412,6 +1438,16 @@ static bool gChargerReportsLoaded = false;
 static bool gChargerProgramsLoaded = false;
 static unsigned long gChargerReportsReadMillis = 0;  // when they were last read or tried
 #define CHARGER_REPORTS_RETRY_MS 300000UL           // after a write or a read that failed
+// Set by the handler of an inbound note when what the note holds is not yet where a restart finds
+// it: the note stays in the Notecard and is read again at a later poll, and the notes behind it in
+// its notefile wait (processNotefile()). Only a result of charger programming is kept so: a client
+// sends each one once (keepChargerResultNote()).
+static bool gNoteKeep = false;
+static bool gChargerResultKept = false;              // the Notecard keeps such a note now
+static unsigned long gChargerResultKeptMillis = 0;  // since it was first read
+#ifndef CHARGER_RESULT_KEEP_MS
+#define CHARGER_RESULT_KEEP_MS 1800000UL            // at most: six tries of the file
+#endif
 static unsigned long gLastStaleCheckMillis = 0;
 
 // ----------------------------------------------------------------------------
@@ -2477,7 +2513,7 @@ if(!p){box.className='empty-state';box.innerHTML='This client has not been asked
 box.className='';let h='';
 const waiting=!!(p.asked&&!p.answered);
 if(waiting){
-h+='<p><span class="cc-verdict cc-none">Waiting</span>Request sent '+esc(when(p.askedAt||p.asked))+'. '+esc(p.fresh?'The client writes the values once it has the config, its clock is set and the charger answers. Its result shows here.':'It is more than a day old now, so the client refuses it if it gets it. To ask again, save the config with "Write these values to the charger" ticked.')+'</p>';
+h+='<p><span class="cc-verdict cc-none">Waiting</span>Request sent '+esc(when(p.askedAt||p.asked))+'. '+esc(p.fresh?'The client writes the values once it has the config, its clock is set and the charger answers. Its result shows here.':p.old?'It is more than a day old now, so the client refuses it if it gets it. To ask again, save the config with "Write these values to the charger" ticked.':'The server cannot tell its age now: its clock '+(p.fresh===false?'is behind the time it was sent':'is not set')+'. The client acts on it while it is under a day old by its own clock, and its result shows here.')+'</p>';
 h+='<h3>Values asked for</h3>'+table(null,p.values,true)+'<p class="cc-note">'+esc(p.loadOk?'The request allows current to flow from the LOAD terminals during the run.':'The client refuses to begin while current flows from the LOAD terminals: the request does not allow it.')+'</p>';
 }
 const r=p.result,lk=p.look;
@@ -2805,7 +2841,7 @@ static void checkAlarmReminders();
 static void sendDailyEmail();
 static void loadClientConfigSnapshots();
 static bool saveClientConfigSnapshots();
-static bool cacheClientConfigFromBuffer(const char *clientUid, const char *buffer);
+static ConfigDispatchStatus cacheClientConfigFromBuffer(const char *clientUid, const char *buffer);
 static ClientConfigSnapshot *findClientConfigSnapshot(const char *clientUid);
 static void getConfiguredSensorDisplay(const char *clientUid, uint8_t sensorIndex, ConfiguredSensorDisplay &out);
 static bool sendConfigViaNotecard(const char *clientUid, const char *jsonPayload);
@@ -2835,6 +2871,7 @@ static void beginChargerReports();
 static void loadChargerReports();
 static void saveClientMetadataForRestore();
 static void takeUpRestoredClientMetadata();
+static void takeUpRestoredConfigs();
 static void setChargerReportsAside(const char *why);
 static void handleChargerProgramResult(const char *clientUid, JsonDocument &doc);
 static bool chargerProgramAnswered(const ClientMetadata &meta);
@@ -2844,6 +2881,8 @@ static void recoverChargerProgramRequests();
 static bool saveChargerPrograms();
 static void beginChargerPrograms();
 static void loadChargerPrograms();
+static void loadConfigOrder();
+static void takeConfigOrderFromRecords();
 static void setChargerProgramsAside(const char *why);
 static void handleConfigCancelPost(EthernetClient &client, const String &body);
 static void handleSyncRequestPost(EthernetClient &client, const String &body);
@@ -4736,6 +4775,8 @@ void setup() {
   beginChargerReports();      // and each client's last charger check
   beginChargerPrograms();     // and its charger programming
   recoverChargerProgramRequests();  // with any request its cached config holds and the record does not
+  loadConfigOrder();          // the highest config time and request id sent to any client
+  takeConfigOrderFromRecords();
   printHardwareRequirements();
 
   Wire.begin();
@@ -4765,8 +4806,7 @@ void setup() {
     char err[128];
     if (performFtpRestore(err, sizeof(err))) {
       Serial.println(F("FTP restore on boot completed"));
-      ensureConfigLoaded();
-      loadClientConfigSnapshots();
+      takeUpRestoredConfigs();
       loadCalibrationData();
       scheduleNextDailyEmail();
       if (gConfig.viewerEnabled) {
@@ -5240,6 +5280,7 @@ static void recoverOrphanedTmpFiles() {
     "/fs/client_metadata.json",
     "/fs" CHARGER_REPORTS_PATH,
     "/fs" CHARGER_PROGRAMS_PATH,
+    "/fs" CONFIG_ORDER_PATH,
     "/fs/client_config_cache.txt",
     "/fs/calibration_data.txt",
     "/fs/email_format.json",
@@ -11258,6 +11299,14 @@ static void handleConfigPost(EthernetClient &client, const String &body) {
         return;
       }
       ConfigDispatchStatus status = dispatchClientConfig(clientUid, doc["config"]);
+      if (status == ConfigDispatchStatus::OutOfMemory) {
+        respondStatus(client, 503, F("The server ran out of memory while it prepared this config, so the config was not saved or sent. Try again in a few minutes."));
+        return;
+      }
+      if (status == ConfigDispatchStatus::OrderUnread) {
+        respondStatus(client, 503, F("The server could not read from its flash the order of the configs it has sent, so this config was not saved or sent. Try again in a few minutes. If this message stays, restart the server."));
+        return;
+      }
       if (status == ConfigDispatchStatus::PayloadTooLarge) {
         respondStatus(client, 413, F("Config payload too large"));
         return;
@@ -11321,7 +11370,7 @@ static void handleConfigRetryPost(EthernetClient &client, const String &body) {
       snap->dispatchAttempts = 1;  // Reset so auto-retry quota restarts
       respondStatus(client, 200, F("Config dispatched to Notecard (pending ACK)"));
     } else if (gConfigSendUnsaved) {
-      respondStatus(client, 503, F("Not sent: the server could not write its config cache to flash — check serial monitor for details"));
+      respondStatus(client, 503, F("Not sent: the server could not keep this config, or the order of the configs it has sent, in its flash. Check serial monitor for details."));
     } else {
       respondStatus(client, 502, F("Notecard send failed — check serial monitor for details"));
     }
@@ -11962,8 +12011,7 @@ static void handleFtpRestorePost(EthernetClient &client, const String &body) {
 
   if (result.success) {
     // Reload in-memory views now that on-disk state changed
-    ensureConfigLoaded();
-    loadClientConfigSnapshots();
+    takeUpRestoredConfigs();
     loadCalibrationData();
     scheduleNextDailyEmail();
     if (gConfig.viewerEnabled) {
@@ -12413,17 +12461,131 @@ static uint8_t purgePendingConfigNotes(const char *clientUid) {
   return purged;
 }
 
+static void raiseConfigOrder(double ts, uint32_t req) {
+  if (ts > gConfigOrderTs) {
+    gConfigOrderTs = ts;
+  }
+  if (req > gConfigOrderReq) {
+    gConfigOrderReq = req;
+  }
+}
+
+// Reads CONFIG_ORDER_PATH ({"ts": <time>, "req": <id>}), once a start. A file that is not there
+// holds nothing yet. One that does not open or read now is tried again before a config is given a
+// time or sent, or a request an id, and before anything is written to it: until it reads, none is
+// (dispatchClientConfig(), dispatchPendingConfigs(), sendConfigViaNotecard(),
+// stampChargerProgramRequest(), saveConfigOrder()), since the file may hold more than RAM does.
+// One that holds no order is kept as CONFIG_ORDER_PATH ".bad": nothing would ever read it.
+static void loadConfigOrder() {
+#if defined(FILESYSTEM_AVAILABLE) && (defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED))
+  if (gConfigOrderRead) {
+    return;
+  }
+  if (!mbedFS) {
+    gConfigOrderRead = true;  // the flash did not mount: there is no file, and nothing is saved (saveConfigOrder())
+    return;
+  }
+  bool absent = false;
+  FILE *fp = openStoreToRead("/fs" CONFIG_ORDER_PATH, &absent);
+  if (!fp) {
+    if (absent) {
+      gConfigOrderRead = true;
+    } else {
+      posix_log_error("fopen", "/fs" CONFIG_ORDER_PATH);
+      Serial.println(F("ERROR: Config order file did not open: no config is sent until it does"));
+    }
+    return;
+  }
+  char buf[96];
+  const size_t n = fread(buf, 1, sizeof(buf) - 1, fp);
+  const bool failed = ferror(fp) != 0;
+  fclose(fp);
+  if (failed) {
+    Serial.println(F("ERROR: Config order file read failed: no config is sent until it reads"));
+    return;
+  }
+  buf[n] = '\0';
+  JsonDocument doc;
+  const DeserializationError parsed = deserializeJson(doc, buf);
+  if (parsed == DeserializationError::NoMemory) {
+    // Not a file that holds no order: set aside, what it holds would be lost.
+    Serial.println(F("ERROR: Out of memory reading the config order file: no config is sent until it reads"));
+    return;
+  }
+  if (parsed != DeserializationError::Ok || !doc["ts"].is<double>() || !doc["req"].is<uint32_t>() ||
+      !(doc["ts"].as<double>() >= 0.0)) {
+    if (rename("/fs" CONFIG_ORDER_PATH, "/fs" CONFIG_ORDER_PATH ".bad") != 0) {
+      Serial.println(F("ERROR: Config order file holds no order, and could not be set aside"));
+      return;
+    }
+    Serial.println(F("ERROR: Config order file holds no order: kept as " CONFIG_ORDER_PATH ".bad"));
+    gConfigOrderRead = true;
+    return;
+  }
+  gConfigOrderSavedTs = floor(doc["ts"].as<double>());
+  gConfigOrderSavedReq = doc["req"].as<uint32_t>();
+  raiseConfigOrder(gConfigOrderSavedTs, gConfigOrderSavedReq);
+  gConfigOrderRead = true;
+#else
+  gConfigOrderRead = true;  // nothing is kept across a restart in this build
+#endif
+}
+
+// At a start, once the config snapshots and the charger programming are loaded: what they hold
+// went out too (a file written before CONFIG_ORDER_PATH was kept holds no more).
+static void takeConfigOrderFromRecords() {
+  for (uint8_t i = 0; i < gClientConfigCount; ++i) {
+    raiseConfigOrder(gClientConfigs[i].lastDispatchEpoch, 0);
+  }
+  for (uint8_t i = 0; i < gClientMetadataCount; ++i) {
+    raiseConfigOrder(0.0, gClientMetadata[i].chargerProgramAsked);
+  }
+}
+
+// True once CONFIG_ORDER_PATH holds the highest time and request id in RAM, in whole seconds
+// (what a client reads), or more.
+static bool saveConfigOrder() {
+#if defined(FILESYSTEM_AVAILABLE) && (defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED))
+  if (!gConfigOrderRead) {
+    loadConfigOrder();
+    if (!gConfigOrderRead) {
+      return false;  // not written over what may be higher
+    }
+  }
+  const double ts = floor(gConfigOrderTs);
+  if (!(ts > gConfigOrderSavedTs) && gConfigOrderReq <= gConfigOrderSavedReq) {
+    return true;
+  }
+  if (!mbedFS) {
+    return false;
+  }
+  char buf[64];
+  const int n = snprintf(buf, sizeof(buf), "{\"ts\":%.0f,\"req\":%lu}", ts, (unsigned long)gConfigOrderReq);
+  if (n <= 0 || n >= (int)sizeof(buf) || !posix_write_file("/fs" CONFIG_ORDER_PATH, buf, (size_t)n)) {
+    Serial.println(F("ERROR: Config order not saved to flash"));
+    return false;
+  }
+  gConfigOrderSavedTs = ts;
+  gConfigOrderSavedReq = gConfigOrderReq;
+  return true;
+#else
+  return true;  // no file system in this build: nothing is kept across a restart
+#endif
+}
+
 // The time a config is sent with, as "_ts". A client reads it in whole seconds and sets aside a
-// config whose second is not later than that of the config it holds. So for one client the
-// second always moves on, even when the server's clock went back, is not set (as after a restart
-// of the server), or two configs leave within one second: the config is then sent a second after
-// the one before. While the clock is not set, a config for a client with no earlier dispatch time
-// goes out without a time, and the client applies it. A request to program the charger in a config
-// (stampChargerProgramRequest()) is only acted on when the config is.
+// config whose second is not later than that of the config it holds. So the second always moves
+// on, past the one this config's client had before and past every one sent to any client
+// (gConfigOrderTs), even when the server's clock went back, is not set (as after a restart of
+// the server), or two configs leave within one second: the config is then sent a second after
+// the one before. While the clock is not set and no config has gone out with a time, a config
+// goes out without a time, and the client applies it. A request to program the charger in a
+// config (stampChargerProgramRequest()) is only acted on when the config is.
 static double nextConfigDispatchEpoch(double previous) {
   const double now = currentEpoch();
-  if (previous > 0.0 && !(floor(now) > floor(previous))) {
-    return floor(previous) + 1.0;
+  const double last = previous > gConfigOrderTs ? previous : gConfigOrderTs;
+  if (last > 0.0 && !(floor(now) > floor(last))) {
+    return floor(last) + 1.0;
   }
   return now;
 }
@@ -12443,18 +12605,34 @@ static bool sendConfigViaNotecard(const char *clientUid, const char *jsonPayload
   // restarts with its clock not set gives the next config the second after the time it stored
   // (nextConfigDispatchEpoch()), and a client sets aside a config whose second is not later than
   // that of the one it holds, and with it any request to program the charger. So a time that went
-  // out and was not stored would make the next config look old. Checked before the purge below, so
-  // that a config that does not go now leaves the one before it in the outbox.
+  // out and was not stored would make the next config look old. The config itself is in flash as
+  // well, also one with no time: after a restart the cache file's own config would go out again,
+  // older than the one that went, and the server would show it as this client's config. And so
+  // are the highest time and request id sent to any client (saveConfigOrder()). Checked before the
+  // purge below, so that a config that does not go now leaves the one before it in the outbox.
+  if (!gConfigOrderRead) {
+    loadConfigOrder();  // read before a time is given below (dispatchClientConfig())
+  }
+  if (!gConfigOrderRead) {
+    gConfigSendUnsaved = true;
+    Serial.print(F("ERROR: Config for "));
+    Serial.print(clientUid);
+    Serial.println(F(" not sent: the config order file does not read"));
+    return false;
+  }
   ClientConfigSnapshot *snap = findClientConfigSnapshot(clientUid);
   if (snap) {
     if (!(snap->lastDispatchEpoch > 0.0)) {
-      snap->lastDispatchEpoch = currentEpoch();  // 0 while the clock is not set: no time then
+      // 0 while the clock is not set and no config has gone with a time: no time then
+      snap->lastDispatchEpoch = nextConfigDispatchEpoch(0.0);
     }
-    if (snap->lastDispatchEpoch != snap->savedDispatchEpoch && !saveClientConfigSnapshots()) {
+    raiseConfigOrder(snap->lastDispatchEpoch, 0);
+    if (((snap->unsaved || snap->lastDispatchEpoch != snap->savedDispatchEpoch) && !saveClientConfigSnapshots()) ||
+        !saveConfigOrder()) {
       gConfigSendUnsaved = true;
       Serial.print(F("ERROR: Config for "));
       Serial.print(clientUid);
-      Serial.println(F(" not sent: the time it would go out with could not be saved to flash"));
+      Serial.println(F(" not sent: it, or the time it would go out with, could not be saved to flash"));
       return false;
     }
   }
@@ -12552,6 +12730,18 @@ static void injectCalibrationIntoConfig(const char *clientUid, JsonDocument &doc
 }
 
 static ConfigDispatchStatus dispatchClientConfig(const char *clientUid, JsonVariantConst cfgObj) {
+  // The config is given a time above every one sent (nextConfigDispatchEpoch()), which the order
+  // file holds. Given while that file does not read, and cached so, it could be older than the
+  // config the client holds, and a manual retry sends a config with the time it has.
+  if (!gConfigOrderRead) {
+    loadConfigOrder();
+    if (!gConfigOrderRead) {
+      Serial.print(F("ERROR: Config for "));
+      Serial.print(clientUid);
+      Serial.println(F(" not cached or sent: the config order file does not read"));
+      return ConfigDispatchStatus::OrderUnread;
+    }
+  }
   // Use static buffer to avoid 8KB stack allocation (Mbed OS stack is only 4-8KB)
   static char buffer[8192];
   // Copy the (immutable) inbound config into a mutable document so the server's learned
@@ -12559,8 +12749,20 @@ static ConfigDispatchStatus dispatchClientConfig(const char *clientUid, JsonVari
   // doubles the config in heap; the Opta's STM32H7 has ample RAM for an ~8KB payload.
   static JsonDocument augmented;
   augmented.clear();
-  augmented.set(cfgObj);
-  injectCalibrationIntoConfig(clientUid, augmented);
+  // A copy that ran out of memory would still serialize, without what did not fit: a config
+  // without its charger request ("solarCharger.program"), for one, which a client takes as the
+  // request withdrawn, while the page records it as sent (noteChargerProgramRequestSent()).
+  const bool copied = augmented.set(cfgObj);
+  if (copied) {
+    injectCalibrationIntoConfig(clientUid, augmented);
+  }
+  if (!copied || augmented.overflowed()) {
+    augmented.clear();
+    Serial.print(F("ERROR: Out of memory for the config of "));
+    Serial.print(clientUid);
+    Serial.println(F(": not cached or sent"));
+    return ConfigDispatchStatus::OutOfMemory;
+  }
   size_t len = serializeJson(augmented, buffer, sizeof(buffer));
   if (len == 0 || len >= sizeof(buffer)) {
     Serial.println(F("Client config payload too large"));
@@ -12569,7 +12771,14 @@ static ConfigDispatchStatus dispatchClientConfig(const char *clientUid, JsonVari
   buffer[len] = '\0';
 
   // Always cache locally first so config is preserved even if Notecard is down
-  if (!cacheClientConfigFromBuffer(clientUid, buffer)) {
+  const ConfigDispatchStatus cached = cacheClientConfigFromBuffer(clientUid, buffer);
+  if (cached == ConfigDispatchStatus::OutOfMemory) {
+    Serial.print(F("ERROR: Out of memory for the config of "));
+    Serial.print(clientUid);
+    Serial.println(F(": not cached or sent"));
+    return cached;
+  }
+  if (cached != ConfigDispatchStatus::Ok) {
     Serial.println(F("Config payload too large for persistent cache"));
     return ConfigDispatchStatus::PayloadTooLarge;
   }
@@ -12601,6 +12810,11 @@ static ConfigDispatchStatus dispatchClientConfig(const char *clientUid, JsonVari
 
   // Generate config version hash for ACK tracking
   // Simple hash of the payload to create a short version identifier
+  // The payload goes to flash with its version, pendingDispatch and time, in one write: a cache
+  // file with the new payload beside the old ones would, after a restart, hold a config that was
+  // never sent as acknowledged (not sent again), and with the time of the one before (taken by
+  // the client as that config delivered once more). sendConfigViaNotecard() sends nothing that
+  // the file does not hold as it goes.
   ClientConfigSnapshot *snapPre = findClientConfigSnapshot(clientUid);
   if (snapPre) {
     uint32_t hash = 5381;
@@ -12636,12 +12850,21 @@ static ConfigDispatchStatus dispatchClientConfig(const char *clientUid, JsonVari
   }
 
   // Send failed — mark for auto-retry (pendingDispatch already true)
+  if (gConfigSendUnsaved && snapPre) {
+    snapPre->dispatchAttempts = 0;  // it did not leave: no attempt at delivery (dispatchPendingConfigs())
+  }
   return ConfigDispatchStatus::CachedOnly;
 }
 
 // Retry sending any cached configs that previously failed Notecard dispatch.
 // Called automatically from loop() every 60 seconds and manually via /api/config/retry.
 static void dispatchPendingConfigs() {
+  if (!gConfigOrderRead) {
+    loadConfigOrder();
+    if (!gConfigOrderRead) {
+      return;  // no time is given until it reads (dispatchClientConfig()), and no attempt is made
+    }
+  }
   for (uint8_t i = 0; i < gClientConfigCount; ++i) {
     if (!gClientConfigs[i].pendingDispatch) continue;
     if (gClientConfigs[i].payload[0] == '\0') continue;
@@ -12692,6 +12915,11 @@ static void dispatchPendingConfigs() {
     } else {
       Serial.print(F("WARNING: Config dispatch failed for "));
       Serial.println(gClientConfigs[i].uid);
+      if (gConfigSendUnsaved) {
+        // It did not leave, since flash did not take it: no attempt at delivery. Counted, it
+        // would cancel a config that never went out, and it goes once flash takes it.
+        gClientConfigs[i].dispatchAttempts--;
+      }
     }
     saveClientConfigSnapshots();
   }
@@ -12782,6 +13010,7 @@ static void processNotefile(const char *fileName, void (*handler)(JsonDocument &
     char *json = JConvertToJSONString(body);
     double epoch = JGetNumber(rsp, "time");
     bool processedOk = false;
+    bool kept = false;  // handled, and stays in the Notecard all the same (gNoteKeep)
     if (json) {
       JsonDocument doc;
       DeserializationError err = deserializeJson(doc, json);
@@ -12804,7 +13033,10 @@ static void processNotefile(const char *fileName, void (*handler)(JsonDocument &
           addServerSerialLog("Rejected future-schema note", "warn", "schema");
           processedOk = true;  // delete; cannot safely interpret
         } else {
+          gNoteKeep = false;
           handler(doc, epoch);
+          kept = gNoteKeep;
+          gNoteKeep = false;
           processedOk = true;
         }
       } else {
@@ -12816,6 +13048,10 @@ static void processNotefile(const char *fileName, void (*handler)(JsonDocument &
     }
 
     notecard.deleteResponse(rsp);
+
+    if (kept) {
+      break;  // read again at a later poll, and the notes behind it then
+    }
 
     uint8_t *failureCounter = notefileParseFailureCounter(fileName);
     if (processedOk) {
@@ -13073,6 +13309,10 @@ static void handleChargerReport(const char *clientUid, const char *status, JsonD
 //   askedAt   the server's time when it was asked for
 //   answered  the client has sent a result for it
 //   fresh     a client could still act on it now: under a day old (sunsaver::requestIsFresh())
+//   old       it is over a day old, so a client refuses it. Both are left out while this server's
+//             clock is not set: it cannot tell then. With neither true, the request is more than an
+//             hour ahead of this server's clock (sunsaver::REQUEST_MAX_AHEAD_SECONDS), which went
+//             back since: a client whose clock is right may still act on it.
 //   loadOk    it allowed current from the LOAD terminals during the run
 //   values    [[label, value], ...]: what it asked for
 //   result    the last result: "req" the request it answers, "at" when that was asked for (when
@@ -13085,7 +13325,11 @@ static void describeChargerProgram(const ClientMetadata &meta, JsonObject out) {
     out["asked"] = meta.chargerProgramAsked;
     out["askedAt"] = meta.chargerProgramAskedAt;
     out["answered"] = chargerProgramAnswered(meta);
-    out["fresh"] = sunsaver::requestIsFresh(meta.chargerProgramAskedAt, currentEpoch());
+    const double now = currentEpoch();
+    if (now >= sunsaver::CLOCK_SET_EPOCH) {
+      out["fresh"] = sunsaver::requestIsFresh(meta.chargerProgramAskedAt, now);
+      out["old"] = (double)meta.chargerProgramAskedAt < now - sunsaver::REQUEST_MAX_AGE_SECONDS;
+    }
     out["loadOk"] = meta.chargerProgramAskedLoadOk;
     JsonArray values = out["values"].to<JsonArray>();
     for (uint8_t field = 0; field < sunsaver::PROFILE_FIELDS; ++field) {
@@ -13119,10 +13363,37 @@ static void describeChargerProgram(const ClientMetadata &meta, JsonObject out) {
 // check was judged against (its sunsaver::chemistryName()): the client has not checked since
 // that config. See configuredChargerChemistry(). "program" is there when the client was asked
 // to program its charger, or sent a result or a look: see describeChargerProgram().
+// Whether this server holds all there is of a client's charger check and programming: the files of
+// charger reports and of charger programming have been read at this start, or hold nothing of it.
+// A client that the metadata cache held at the start may have an entry in each that is not read yet
+// (chargerReportUnread, chargerProgramUnread), and while the metadata cache has not been read,
+// any client may: the files are not read then at all (loadChargerReports()). A server whose flash
+// did not mount has no files, and holds all there is.
+static bool chargerRecordsRead(const ClientMetadata *meta) {
+#if defined(FILESYSTEM_AVAILABLE) && (defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED))
+  if (!mbedFS) {
+    return true;
+  }
+  const bool reportsRead = gChargerReportsLoaded || (gClientMetadataLoaded && !(meta && meta->chargerReportUnread));
+  const bool programsRead =
+      gChargerProgramsLoaded || (gClientMetadataLoaded && !(meta && meta->chargerProgramUnread));
+  return reportsRead && programsRead;
+#else
+  (void)meta;
+  return true;
+#endif
+}
+
 static void handleChargerGet(EthernetClient &client, const String &query) {
   const String uid = getQueryParam(query, "client");
   if (uid.length() == 0) {
     respondStatus(client, 400, F("Missing client parameter"));
+    return;
+  }
+  if (!chargerRecordsRead(findClientMetadata(uid.c_str()))) {
+    // The page would show what came in since the start as all there is: no check, or an older one,
+    // or a request as waiting whose result is in the file.
+    respondStatus(client, 503, F("The server has not been able to read its record of charger checks and programming since it started. It tries again every 5 minutes. If this message stays, restart the server."));
     return;
   }
   JsonDocument doc;
@@ -13361,8 +13632,21 @@ static void takeUpRestoredClientMetadata() {
   loadClientMetadataCache();
   beginChargerReports();
   beginChargerPrograms();
-  recoverChargerProgramRequests();
+  // A request in a restored cached config is recovered once the restored cache is loaded
+  // (takeUpRestoredConfigs()).
 #endif
+}
+
+// After any restore that worked, once takeUpRestoredClientMetadata() has run for the files it
+// wrote: the server's config and the config cache are read again (ensureConfigLoaded()), and then a
+// request that a cached config holds and the record of charger programming does not is recovered
+// (recoverChargerProgramRequests()), whichever of the two the restore wrote. Recovered from the
+// cache as it was before the restore, it would record a request that the restored cache does not
+// hold, and miss one that it does. The highest config time and request id sent (gConfigOrderTs)
+// stay as they were: the restored files may hold less.
+static void takeUpRestoredConfigs() {
+  ensureConfigLoaded();
+  recoverChargerProgramRequests();
 }
 
 // The file has been read, or need not be: it may be written from now on.
@@ -13613,26 +13897,48 @@ static int stampChargerProgramRequest(const char *clientUid, JsonVariant config,
              "few minutes.");
     return 503;
   }
-  if (!gChargerProgramsLoaded) {
+  if (!gConfigOrderRead) {
+    loadConfigOrder();
+  }
+  if (!gChargerProgramsLoaded || !gConfigOrderRead) {
     // The id has to be newer than that of the last request sent to this client, which is in the
-    // file (loadChargerPrograms()).
+    // file (loadChargerPrograms()), and than every one given (gConfigOrderReq).
     text.add("The server has not been able to read its record of charger programming since it started, and a "
              "request needs the id of the last one. It tries again every 5 minutes. If this message stays, "
              "restart the server.");
     return 503;
   }
+  // Above the request recorded for this client, the request its last result answers (which can be
+  // newer than the record: after an FTP restore of older records, a result that comes in late),
+  // and every id given to any client (gConfigOrderReq), since what the server keeps of a client
+  // can go. The client takes only an id above that of the last request it took.
+  uint32_t above = gConfigOrderReq;
+  if (meta) {
+    if (meta->chargerProgramAsked > above) {
+      above = meta->chargerProgramAsked;
+    }
+    if (meta->chargerProgramValid && meta->chargerProgramRequestId > above) {
+      above = meta->chargerProgramRequestId;
+    }
+  }
   uint32_t requestId = (uint32_t)now;
-  if (meta && requestId <= meta->chargerProgramAsked) {
+  if (requestId <= above) {
     // The server's clock went back. The client takes only a newer id, and the config that carries
     // it has a newer time too (nextConfigDispatchEpoch()). The id is then no longer the time it was
     // asked for, which goes with it ("at"): a client refuses a request by its age, and an id that
     // runs ahead of its clock would read as a request from the future (sunsaver::requestIsFresh()).
-    requestId = meta->chargerProgramAsked + 1;
+    if (above == 0xFFFFFFFFul) {
+      text.add("No request id is left above the last one this server gave. The charger cannot be asked to be "
+               "programmed from this server.");
+      return 503;
+    }
+    requestId = above + 1;
   }
   if (!program["req"].set(requestId) || !program["at"].set((uint32_t)now)) {
     text.add(NO_MEMORY);
     return 503;
   }
+  raiseConfigOrder(0.0, requestId);  // in flash before the config that carries it goes (sendConfigViaNotecard())
   return 0;
 }
 
@@ -13652,6 +13958,7 @@ static void noteChargerProgramRequestSent(const char *clientUid, JsonVariantCons
   meta->chargerProgramAsked = requestId;
   const uint32_t askedAt = sunsaver::readRequestAt(program);
   meta->chargerProgramAskedAt = askedAt != 0 ? askedAt : requestId;
+  raiseConfigOrder(0.0, requestId);  // also one recovered from a cached config
   gChargerReportsDirty = true;
   saveChargerReportsIfDirty(true);
 
@@ -13692,6 +13999,35 @@ static void recoverChargerProgramRequests() {
   }
 }
 
+// After a result of charger programming was handled: its note stays in the Notecard while the file
+// of charger programming does not hold it (gChargerReportsDirty), as when its write failed or the
+// file has not been read since the start. A client sends each result once, and drops it once its
+// Notecard took it, so a restart of the server before the file holds it would lose it, and the page
+// would show the request as waiting. The note is read again at each poll, and the notes behind it in
+// the config-ack notefile wait meanwhile, so it stays at most CHARGER_RESULT_KEEP_MS: after that it
+// goes, and the result is in RAM only, as a charger report is until its write works.
+static void keepChargerResultNote() {
+  if (!gChargerReportsDirty) {
+    if (gChargerResultKept) {
+      Serial.println(F("Charger programming result now in flash: its note goes"));
+    }
+    gChargerResultKept = false;
+    return;
+  }
+  const unsigned long nowMs = millis();
+  if (!gChargerResultKept) {
+    gChargerResultKept = true;
+    gChargerResultKeptMillis = nowMs;
+    Serial.println(F("Charger programming result not in flash yet: its note stays in the Notecard until it is"));
+  } else if (nowMs - gChargerResultKeptMillis >= CHARGER_RESULT_KEEP_MS) {
+    gChargerResultKept = false;
+    Serial.println(F("ERROR: Charger programming result not in flash after 30 minutes: its note goes, the result is in RAM only"));
+    addServerSerialLog("Charger programming result in RAM only: flash did not take it", "error", "charger");
+    return;
+  }
+  gNoteKeep = true;
+}
+
 // A "chg-prog" report: the result of a request, or of the look at the controller that a client
 // owes it after a run that was cut short (request 0 when the client could not read its journal).
 static void handleChargerProgramResult(const char *clientUid, JsonDocument &doc) {
@@ -13700,10 +14036,12 @@ static void handleChargerProgramResult(const char *clientUid, JsonDocument &doc)
     Serial.print(F("Charger programming result from "));
     Serial.print(clientUid);
     Serial.println(F(" is not in a layout this server reads"));
+    gChargerResultKept = false;  // not the note kept, which read
     return;
   }
   ClientMetadata *meta = findOrCreateClientMetadata(clientUid);
   if (!meta) {
+    gChargerResultKept = false;
     return;
   }
   const uint32_t requestId = doc["req"].is<uint32_t>() ? doc["req"].as<uint32_t>() : 0;
@@ -13721,6 +14059,16 @@ static void handleChargerProgramResult(const char *clientUid, JsonDocument &doc)
   const double madeAt = sunsaver::reportCheckTime(doc["epoch"] | 0.0, serverNow);
   const uint32_t sent = doc["epoch"].is<uint32_t>() ? doc["epoch"].as<uint32_t>() : 0;
   const bool look = requestId == 0;
+  // The note kept at the last poll, read again: nothing in its notefile comes before it. What it
+  // holds is held already, and goes to flash with loop()'s next try (saveChargerReportsIfDirty()).
+  if (gChargerResultKept && sent != 0 &&
+      (look ? meta->chargerLookValid && meta->chargerLookSent == sent
+            : meta->chargerProgramValid && meta->chargerProgramRequestId == requestId &&
+                  meta->chargerProgramSent == sent)) {
+    keepChargerResultNote();
+    return;
+  }
+  gChargerResultKept = false;  // the note kept is gone: this is another
   const double heldAt =
       sunsaver::reportCheckTime(look ? meta->chargerLookEpoch : meta->chargerProgramEpoch, serverNow);
   if (look ? meta->chargerLookValid && !sunsaver::resultFollows(heldAt, meta->chargerLookSent, madeAt, sent)
@@ -13744,7 +14092,7 @@ static void handleChargerProgramResult(const char *clientUid, JsonDocument &doc)
     meta->chargerProgram = result;
   }
   gChargerReportsDirty = true;
-  saveChargerReportsIfDirty(true);  // the note is deleted once it has been handled
+  saveChargerReportsIfDirty(true);
 
   char summary[96];
   {
@@ -13756,6 +14104,11 @@ static void handleChargerProgramResult(const char *clientUid, JsonDocument &doc)
            summary);
   Serial.println(line);
   addServerSerialLog(line, sunsaver::outcomeIsGood(result.outcome) ? "info" : "warn", "charger");
+  // Its note is deleted once the file holds it. One with no time is not kept: read again, it could
+  // not be told from another (above), and each read would keep it 30 minutes more.
+  if (sent != 0) {
+    keepChargerResultNote();
+  }
 }
 
 // The charger programming of each client that has any: the newest request sent ("a", "aa" when
@@ -13951,6 +14304,7 @@ static void loadChargerPrograms() {
         const sunsaver::Profile profile = {fields[0], fields[1], fields[2], fields[3],
                                            fields[4], fields[5], fields[6]};
         meta->chargerProgramAsked = asked;
+        raiseConfigOrder(0.0, asked);  // read after the start (takeConfigOrderFromRecords())
         // A file written before the time was kept apart from the id: the id was the time.
         meta->chargerProgramAskedAt = obj["aa"].is<uint32_t>() && obj["aa"].as<uint32_t>() != 0
                                           ? obj["aa"].as<uint32_t>()
@@ -18735,14 +19089,17 @@ static bool saveClientConfigSnapshots() {
   if (saved) {
     for (uint8_t i = 0; i < gClientConfigCount; ++i) {
       gClientConfigs[i].savedDispatchEpoch = gClientConfigs[i].lastDispatchEpoch;
+      gClientConfigs[i].unsaved = false;
     }
   }
   return saved;
 }
 
-static bool cacheClientConfigFromBuffer(const char *clientUid, const char *buffer) {
+// Ok once the snapshot holds the config (in RAM: see dispatchClientConfig()), PayloadTooLarge or
+// OutOfMemory when it does not.
+static ConfigDispatchStatus cacheClientConfigFromBuffer(const char *clientUid, const char *buffer) {
   if (!clientUid || !buffer) {
-    return false;
+    return ConfigDispatchStatus::PayloadTooLarge;
   }
 
   // Validate buffer length before processing
@@ -18753,12 +19110,16 @@ static bool cacheClientConfigFromBuffer(const char *clientUid, const char *buffe
     Serial.print(F(" bytes (max "));
     Serial.print(sizeof(((ClientConfigSnapshot*)0)->payload) - 1);
     Serial.println(F(")"));
-    return false;
+    return ConfigDispatchStatus::PayloadTooLarge;
   }
 
   JsonDocument doc;
-  if (deserializeJson(doc, buffer) != DeserializationError::Ok) {
-    return false;
+  const DeserializationError parsed = deserializeJson(doc, buffer);
+  if (parsed == DeserializationError::NoMemory) {
+    return ConfigDispatchStatus::OutOfMemory;  // not a config too large: one the server could not read now
+  }
+  if (parsed != DeserializationError::Ok) {
+    return ConfigDispatchStatus::PayloadTooLarge;
   }
 
   ClientConfigSnapshot *snapshot = findClientConfigSnapshot(clientUid);
@@ -18798,9 +19159,9 @@ static bool cacheClientConfigFromBuffer(const char *clientUid, const char *buffe
   }
   memcpy(snapshot->payload, buffer, len);
   snapshot->payload[len] = '\0';
-
-  saveClientConfigSnapshots();
-  return true;
+  // Written by the caller with the rest of the snapshot (dispatchClientConfig()).
+  snapshot->unsaved = true;
+  return ConfigDispatchStatus::Ok;
 }
 
 // ============================================================================
@@ -20869,7 +21230,10 @@ static void redispatchConfigWithCalibration(const char *clientUid) {
     Serial.println(err.c_str());
     return;
   }
-  dispatchClientConfig(clientUid, doc.as<JsonVariantConst>());
+  const ConfigDispatchStatus status = dispatchClientConfig(clientUid, doc.as<JsonVariantConst>());
+  if (status == ConfigDispatchStatus::OutOfMemory || status == ConfigDispatchStatus::OrderUnread) {
+    Serial.println(F("Calibration re-dispatch: not done, the cached config stays as it was"));
+  }
 }
 
 static void saveCalibrationEntry(const char *clientUid, uint8_t sensorIndex, double timestamp, 
