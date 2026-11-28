@@ -200,10 +200,11 @@ static inline float roundTo(float val, int decimals) { return tankalarm_roundTo(
 #define FIRMWARE_MARKER_FILE "/cfg/fw_marker.json"
 #endif
 
-// The time of the last charger report tried, {"e": seconds}, so that a report after a restart
-// is still dated after it: see keepChargerReportTime().
-#ifndef CHARGER_REPORT_TIME_FILE
-#define CHARGER_REPORT_TIME_FILE "/cfg/charger_report.json"
+// The chain this client numbers its charger reports in and the last number it gave,
+// {"s": chain, "n": number}, so that its reports go on in order after a restart: see
+// numberChargerReport().
+#ifndef CHARGER_REPORT_ORDER_FILE
+#define CHARGER_REPORT_ORDER_FILE "/cfg/charger_report.json"
 #endif
 
 // ============================================================================
@@ -904,8 +905,8 @@ static uint32_t gChargerReportFingerprint = 0;    // sunsaver::settingsFingerpri
 static unsigned long gChargerReportMillis = 0;    // when it went out
 static bool gChargerReportStale = false;          // and it is a week old or more: see serviceChargerCheck()
 // The report that still has to go out, kept apart from the pass that made it so that it can
-// wait: for the clock (the server keeps the newest report by the time of the check), or for a
-// Notecard that would not take it. See sendDueChargerReport().
+// wait: for the clock (it goes with the time of its check), or for a Notecard that would not
+// take it. See sendDueChargerReport().
 static bool gChargerReportDue = false;
 static sunsaver::Snapshot gChargerReportSnapshot;      // what it holds
 static sunsaver::Evaluation gChargerReportEvaluation;  // and how that was judged
@@ -916,10 +917,11 @@ static unsigned long gChargerReportAgedMillis = 0;     // as of this millis(): s
 static bool gChargerReportWaited = false;              // it could not go out when its pass ended
 static bool gChargerReportTried = false;               // nothing would take it at the last try
 static unsigned long gChargerReportTryMillis = 0;      // which was then
+// Where the report that is due stands among this client's reports: see numberChargerReport().
+static uint32_t gChargerReportChain = 0;               // the chain they are numbered in, 0 until one is known
+static uint32_t gChargerReportNumber = 0;              // the last number it gave, the due report's once it has one
+static bool gChargerReportChainKept = false;           // flash holds the chain at that number
 // What the server may hold besides the last report that went out: see sendDueChargerReport().
-static uint32_t gChargerReportLastEpoch = 0;           // the latest time a report was tried with, also before a restart, 0 for none
-static uint32_t gChargerReportEpochKept = 0;           // the one flash holds, as far as this start knows
-static uint32_t gChargerReportThen = 0;                // the time the report goes with once more after its own, 0 for none
 static bool gChargerReportUnsure = false;              // a try has failed since a report last went out
 
 // Battery voltage monitoring via Notecard (when wired directly to battery)
@@ -1574,8 +1576,10 @@ static void keepClock();
 static uint8_t configuredPackVolts();
 static uint8_t chargerCheckChemistry();
 static void sendDueChargerReport(unsigned long now);
-static void loadChargerReportTime();
-static void keepChargerReportTime(uint32_t epoch);
+static void loadChargerReportOrder();
+static void numberChargerReport();
+static void startChargerReportChain();
+static bool keepChargerReportOrder(uint32_t chain, uint32_t number);
 static void recoverI2CBus();
 static void logI2CRecoveryEvent(I2CRecoveryTrigger trigger);
 // Battery voltage monitoring (sourced from SunSaver MPPT or Vin divider via
@@ -1724,7 +1728,7 @@ void setup() {
 
   initializeStorage();
   ensureConfigLoaded();
-  loadChargerReportTime();
+  loadChargerReportOrder();
   printConfigSummary();
 
 #if defined(SOLAR_HW_TEST_SERIAL) && defined(SOLAR_HW_TEST_FORCE_SOLAR_CONFIG)
@@ -7674,7 +7678,7 @@ static void finishChargerCheck(unsigned long endedAt) {
   // the server has that one. Not once a try has failed since then: publishNoteToNotecard() does
   // not tell a note.add whose answer was lost, which the Notecard may have taken and sent on,
   // from one that never reached it, and the server may then hold the report that was tried. This
-  // pass then reports again, later than that one (see sendDueChargerReport()).
+  // pass then reports again, numbered after that one (see numberChargerReport()).
   const bool stale = gChargerReportStale || (endedAt - gChargerReportMillis) >= CHARGER_REPORT_REFRESH_MS;
   if (!changed && !gChargerReportSyncNow && !stale && !gChargerReportUnsure) {
     gChargerReportDue = false;  // the server has this report
@@ -7749,10 +7753,12 @@ static void sendDueChargerReport(unsigned long now) {
     gChargerReportWaited = true;
     return;
   }
-  // The server keeps the newest report by the time of the check, so a report does not go out
-  // without one. Waiting for the clock costs nothing: the report cannot reach the server before
-  // the Notecard has been online, and that is what sets the clock. The time is worked out once,
-  // from a clock reading and millis() taken together, and every try sends the same.
+  // The report goes with the time of its check, which the server shows with it. Waiting for the
+  // clock costs nothing: the report cannot reach the server before the Notecard has been online,
+  // and that is what sets the clock. The time is worked out once, from a clock reading and
+  // millis() taken together, and every try sends the same, with the same number
+  // (numberChargerReport()). The server orders the reports by their numbers, not by their times:
+  // a time from a clock that was set back, or that ran ahead, is shown as it was.
   if (gChargerReportEpoch == 0) {
     const double nowEpoch = currentEpoch();
     if (nowEpoch <= 0.0) {
@@ -7762,29 +7768,8 @@ static void sendDueChargerReport(unsigned long now) {
     ageChargerReport();
     const double checkedAt =
         nowEpoch - (double)gChargerReportAgeSeconds - (double)(millis() - gChargerReportAgedMillis) / 1000.0;
-    uint32_t epoch = checkedAt >= 1.0 ? (uint32_t)checkedAt : 1u;  // whole seconds: see below
-    // And later than the latest time a report was tried with, which the server may hold. After
-    // the Notecard has set the clock back (syncTimeFromNotecard()), or a restart has set it from
-    // the Notecard anew, a report from before the clock is back where it was would be older, and
-    // the server would drop it while the client counts it as sent. It then takes the second
-    // after that time, no further off than that one was. A day or more before it, one of the two
-    // clocks was wrong by as much, and the client cannot tell which: the one that dated that
-    // report, whose time the server then took as none (sunsaver::reportCheckTime()) and would
-    // take the second after it as none too, or this one, behind the report the server holds,
-    // which would drop this one. The report then goes twice: with its own time, and then with
-    // the second after that one (gChargerReportThen). Whichever clock was wrong, and whichever
-    // of the two the server gets first, it keeps the report, with its own time when that one's
-    // was wrong. The latest time tried outlasts a restart in flash (keepChargerReportTime()).
-    const uint32_t last = gChargerReportLastEpoch;
-    gChargerReportThen = 0;
-    if (epoch <= last && last < 0xFFFFFFFFu) {
-      if (last - epoch < (uint32_t)sunsaver::REPORT_CLOCK_AHEAD_SECONDS) {
-        epoch = last + 1u;
-      } else {
-        gChargerReportThen = last + 1u;
-      }
-    }
-    gChargerReportEpoch = epoch;
+    gChargerReportEpoch = checkedAt >= 1.0 ? (uint32_t)checkedAt : 1u;  // whole seconds: see below
+    numberChargerReport();
   }
   if (gChargerReportTried && (now - gChargerReportTryMillis) < CHARGER_REPORT_RETRY_MS) {
     return;
@@ -7797,11 +7782,9 @@ static void sendDueChargerReport(unsigned long now) {
   body["c"] = gDeviceUID;
   body["st"] = "chg-check";
   body["epoch"] = gChargerReportEpoch;  // whole seconds: ArduinoJson writes some doubles with 7 digits
+  body["s"] = gChargerReportChain;
+  body["n"] = gChargerReportNumber;
   sunsaver::encodeReport(gChargerReportSnapshot, gChargerReportEvaluation, body);
-  if (gChargerReportEpoch > gChargerReportLastEpoch) {
-    gChargerReportLastEpoch = gChargerReportEpoch;  // before the try: one that fails may still get through
-  }
-  keepChargerReportTime(gChargerReportLastEpoch);   // and in flash, for the reports after a restart
   if (!publishNoteToNotecard(CONFIG_ACK_OUTBOX_FILE, doc, gChargerReportSyncNow)) {
     // The Notecard did not take it, or took it and its answer was lost. It stays due, with
     // everything that keeps a report from being sent twice left as it was, and until a report
@@ -7811,17 +7794,6 @@ static void sendDueChargerReport(unsigned long now) {
     }
     gChargerReportTried = true;
     gChargerReportTryMillis = now;
-    gChargerReportUnsure = true;
-    return;
-  }
-  if (gChargerReportThen != 0) {
-    // It goes again, dated after the latest time tried (above), at the next pass of loop(). Until
-    // then the server may hold the report before it: a pass that finds what that one held
-    // reports again (finishChargerCheck()).
-    Serial.println(F("Charger check: the clock is a day or more behind an earlier report, so the report goes again dated after that one"));
-    gChargerReportEpoch = gChargerReportThen;
-    gChargerReportThen = 0;
-    gChargerReportTried = false;
     gChargerReportUnsure = true;
     return;
   }
@@ -7837,10 +7809,56 @@ static void sendDueChargerReport(unsigned long now) {
   gChargerReportUnsure = false;  // the newest report the server can hold is this one
 }
 
-// The time of the last charger report tried, as an earlier start kept it in flash, read once in
-// setup(). Without it (no file, or one that does not read) the first report after this start has
-// the time of its own pass, as when no report was ever tried.
-static void loadChargerReportTime() {
+// Gives the report that is due its place among this client's reports, once, before its first
+// try: the next number (gChargerReportNumber) in the chain this client numbers them in
+// (gChargerReportChain). The server keeps the report with the highest number of a chain, and of
+// two chains the one that arrived last (sunsaver::reportReplaces()). So a report that arrives
+// late, from the Notecard or from a route, never takes the place of one the client made after
+// it, whatever the client's clock read when it made either: the numbers go by no clock.
+//
+// The number is in flash before the try (keepChargerReportOrder()): one that fails may still get
+// through, and after a restart the chain goes on from the number flash holds. A chain goes on
+// only as flash holds it. When flash does not take the next number of the chain it holds, this
+// report starts a chain of its own: the chain flash holds would go on after a restart from a
+// number the server may hold already, and the server would drop every report until the numbers
+// passed it, while the client counts them as sent. The new chain is one flash does not hold, as
+// when flash cannot be written at all: a restart starts another, which the server keeps.
+static void numberChargerReport() {
+  if (gChargerReportChain == 0 || gChargerReportNumber == 0xFFFFFFFFu) {
+    startChargerReportChain();
+  }
+  ++gChargerReportNumber;
+  if (keepChargerReportOrder(gChargerReportChain, gChargerReportNumber)) {
+    gChargerReportChainKept = true;
+    return;
+  }
+  if (gChargerReportChainKept) {
+    Serial.println(F("Charger check: flash did not take the report's number, so the report starts a chain of its own"));
+    startChargerReportChain();
+    ++gChargerReportNumber;
+    gChargerReportChainKept = keepChargerReportOrder(gChargerReportChain, gChargerReportNumber);
+  }
+}
+
+// A chain for the reports from the one that is due on, named for the time of its check, and never
+// the name of the chain before it. The name only has to differ from that of the chain the server
+// holds: a client starts a chain at most once a report, and a report's check is in a second of its
+// own.
+static void startChargerReportChain() {
+  uint32_t chain = gChargerReportEpoch != 0 ? gChargerReportEpoch : 1u;
+  if (chain == gChargerReportChain) {
+    chain = chain == 0xFFFFFFFFu ? 1u : chain + 1u;
+  }
+  gChargerReportChain = chain;
+  gChargerReportNumber = 0;
+  gChargerReportChainKept = false;
+}
+
+// The chain of the charger reports and its last number, as an earlier start kept them in flash,
+// read once in setup(). Without them (no file, one that does not read, one with a chain or a
+// number of 0, which this client never writes, or one an earlier build wrote with the time of its
+// last report) the first report after this start starts a chain.
+static void loadChargerReportOrder() {
 #ifdef FILESYSTEM_AVAILABLE
   if (!isStorageAvailable()) {
     return;
@@ -7848,17 +7866,17 @@ static void loadChargerReportTime() {
   char buf[48];
   size_t len = 0;
   #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
-    FILE *file = fopen(CHARGER_REPORT_TIME_FILE, "r");
+    FILE *file = fopen(CHARGER_REPORT_ORDER_FILE, "r");
     if (!file) {
       return;
     }
     len = fread(buf, 1, sizeof(buf) - 1, file);
     fclose(file);
   #else
-    if (!LittleFS.exists(CHARGER_REPORT_TIME_FILE)) {
+    if (!LittleFS.exists(CHARGER_REPORT_ORDER_FILE)) {
       return;
     }
-    File file = LittleFS.open(CHARGER_REPORT_TIME_FILE, "r");
+    File file = LittleFS.open(CHARGER_REPORT_ORDER_FILE, "r");
     if (!file) {
       return;
     }
@@ -7867,42 +7885,36 @@ static void loadChargerReportTime() {
   #endif
   buf[len] = '\0';
   JsonDocument doc;
-  if (deserializeJson(doc, buf) == DeserializationError::Ok && doc["e"].is<uint32_t>()) {
-    gChargerReportLastEpoch = doc["e"].as<uint32_t>();
-    gChargerReportEpochKept = gChargerReportLastEpoch;
+  if (deserializeJson(doc, buf) == DeserializationError::Ok && doc["s"].is<uint32_t>() &&
+      doc["n"].is<uint32_t>() && doc["s"].as<uint32_t>() != 0 && doc["n"].as<uint32_t>() != 0) {
+    gChargerReportChain = doc["s"].as<uint32_t>();
+    gChargerReportNumber = doc["n"].as<uint32_t>();
+    gChargerReportChainKept = true;
   }
 #endif
 }
 
-// Keeps the time of the report about to be tried in flash, before the try: one that fails may
-// still get through. The client's clock is set from the Notecard at every start, and when it ran
-// ahead before a restart, a report after it would otherwise be dated before the one the server
-// holds, which would drop it while the client counts it as sent, and an unchanged result would
-// not go again for a week. Written only when the time changes, so the retries of a report write
-// nothing. A report goes out also when flash does not take its time: within this run the client
-// still knows it, and the write is tried again at the next try.
-static void keepChargerReportTime(uint32_t epoch) {
+// Keeps the chain and the number of the report about to be tried in flash, before its first try.
+// True once flash holds them.
+static bool keepChargerReportOrder(uint32_t chain, uint32_t number) {
 #ifdef FILESYSTEM_AVAILABLE
-  if (epoch == gChargerReportEpochKept || !isStorageAvailable()) {
-    return;
+  if (!isStorageAvailable()) {
+    return false;
   }
-  char buf[24];
-  const int len = snprintf(buf, sizeof(buf), "{\"e\":%lu}", (unsigned long)epoch);
+  char buf[40];
+  const int len = snprintf(buf, sizeof(buf), "{\"s\":%lu,\"n\":%lu}", (unsigned long)chain, (unsigned long)number);
   if (len <= 0 || (size_t)len >= sizeof(buf)) {
-    return;
+    return false;
   }
   #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
-    const bool kept = tankalarm_posix_write_file_atomic(CHARGER_REPORT_TIME_FILE, buf, (size_t)len);
+    return tankalarm_posix_write_file_atomic(CHARGER_REPORT_ORDER_FILE, buf, (size_t)len);
   #else
-    const bool kept = tankalarm_littlefs_write_file_atomic(CHARGER_REPORT_TIME_FILE, (const uint8_t *)buf, (size_t)len);
+    return tankalarm_littlefs_write_file_atomic(CHARGER_REPORT_ORDER_FILE, (const uint8_t *)buf, (size_t)len);
   #endif
-  if (kept) {
-    gChargerReportEpochKept = epoch;
-  } else {
-    Serial.println(F("Charger check: flash did not take the report's time"));
-  }
 #else
-  (void)epoch;
+  (void)chain;
+  (void)number;
+  return false;
 #endif
 }
 

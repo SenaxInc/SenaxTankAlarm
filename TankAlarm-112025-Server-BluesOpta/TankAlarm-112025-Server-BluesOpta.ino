@@ -600,8 +600,10 @@ struct ClientMetadata {
   // profile, LVD and LVR, DIP switches) and how that suits the configured battery. It arrives as
   // a "chg-check" report on the config-ack notefile (handleChargerReport) and is kept in
   // CHARGER_REPORTS_PATH, not in the metadata cache.
-  bool chargerReportValid;                 // the three fields below hold a report
+  bool chargerReportValid;                 // the fields below hold a report
   double chargerReportEpoch;               // when the client made the check, 0 = not known
+  uint32_t chargerReportChain;             // the chain the client numbered it in, 0 for none
+  uint32_t chargerReportNumber;            // and its number there (sunsaver::reportOrder())
   sunsaver::Snapshot chargerSnapshot;      // the registers
   sunsaver::Evaluation chargerEvaluation;  // the client's judgement
   // The client was in the metadata cache at this start, and the file of reports, which may hold
@@ -12858,24 +12860,29 @@ static void handleChargerReport(const char *clientUid, const char *status, JsonD
   if (!meta) {
     return;
   }
-  // The client's own time of the check orders the reports: one can arrive late (the client
-  // keeps it while it cannot reach its Notecard, and the Notecard until it syncs), and then an
-  // older one must not replace a newer one. A report without a time, or with one that is plainly
-  // wrong, keeps 0 for "not known" and replaces only another such report (see reportCheckTime()).
-  // A client of this firmware sends no report without a time: it waits for its clock.
+  // A report can arrive late (the client keeps it while it cannot reach its Notecard, the
+  // Notecard until it syncs, and a route can deliver it after a later one), and then an older one
+  // must not replace a newer one. The client numbers its reports in the order it made them, and
+  // the highest number of a chain is kept, or of two chains the one that arrived last
+  // (sunsaver::reportReplaces()). The numbers go by no clock.
   //
-  // Both are judged by this server's clock, not by the time the note carries: that is the
-  // clock of the Notecard that sent it, and a report whose time is days ahead with it would
-  // pass and rank above every report after it. The time of the report held is judged again:
-  // one that came while the clock was not set can be more than a day ahead of it.
+  // The time of the check is shown with the report. It is judged by this server's clock, not by
+  // the time the note carries (the sending Notecard's clock), and one that is plainly wrong is
+  // kept as 0 for "not known" (reportCheckTime()). It orders only the reports of a client that
+  // numbers none, an earlier build: the time of the report held is then judged again, since one
+  // that came while the clock was not set can be more than a day ahead of it.
   const double serverNow = currentEpoch();
   const double checkedAt = sunsaver::reportCheckTime(doc["epoch"] | 0.0, serverNow);
   const double heldAt = sunsaver::reportCheckTime(meta->chargerReportEpoch, serverNow);
-  if (!sunsaver::reportReplaces(meta->chargerReportValid, heldAt, checkedAt)) {
+  uint32_t chain = 0;
+  uint32_t number = 0;
+  sunsaver::reportOrder(doc.as<JsonObjectConst>(), &chain, &number);
+  if (!sunsaver::reportReplaces(meta->chargerReportValid, meta->chargerReportChain, meta->chargerReportNumber,
+                                heldAt, chain, number, checkedAt)) {
     Serial.print(F("Charger check from "));
     Serial.print(clientUid);
-    Serial.println(checkedAt > 0.0 ? F(" is older than the one this server holds: not kept")
-                                   : F(" carries no time and this server holds one that does: not kept"));
+    Serial.println(chain != 0 ? F(" came before the one this server holds: not kept")
+                              : F(" is older than the one this server holds: not kept"));
     return;
   }
   const bool verdictChanged = !meta->chargerReportValid || meta->chargerEvaluation.verdict != evaluation.verdict ||
@@ -12883,6 +12890,8 @@ static void handleChargerReport(const char *clientUid, const char *status, JsonD
                               meta->chargerEvaluation.chemistry != evaluation.chemistry;
   meta->chargerReportValid = true;
   meta->chargerReportEpoch = checkedAt;
+  meta->chargerReportChain = chain;
+  meta->chargerReportNumber = number;
   meta->chargerSnapshot = snapshot;
   meta->chargerEvaluation = evaluation;
   // Written at once, with the metadata cache that a client new here has to be in for its report
@@ -13033,8 +13042,9 @@ static bool addChargerSummary(JsonObject clientObj, const ClientMetadata *meta, 
   return known != CONFIG_CHEMISTRY_NO_MEMORY;
 }
 
-// One compact report for each client that has sent one. Members "c" (client) and "e" (when the
-// check was made) are added to sunsaver::encodeReport()'s. True once the file holds them.
+// One compact report for each client that has sent one. Members "c" (client), "e" (when the
+// check was made) and, for a report the client numbered, "s" and "n" (sunsaver::reportOrder())
+// are added to sunsaver::encodeReport()'s. True once the file holds them.
 static bool saveChargerReports() {
 #ifdef FILESYSTEM_AVAILABLE
   #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
@@ -13051,6 +13061,10 @@ static bool saveChargerReports() {
       JsonObject obj = arr.add<JsonObject>();
       obj["c"] = meta.clientUid;
       obj["e"] = (uint32_t)meta.chargerReportEpoch;
+      if (meta.chargerReportChain != 0) {
+        obj["s"] = meta.chargerReportChain;
+        obj["n"] = meta.chargerReportNumber;
+      }
       sunsaver::encodeReport(meta.chargerSnapshot, meta.chargerEvaluation, obj);
     }
     if (doc.overflowed()) {
@@ -13174,8 +13188,8 @@ static void chargerReportsRead() {
 // come in meanwhile wait in RAM, and saveChargerReportsIfDirty() reads the file again every
 // CHARGER_REPORTS_RETRY_MS. Such a later read takes a report only for a client the metadata held
 // at the start (chargerReportUnread), so that one removed since does not come back, also when it
-// was added again, and only when the one this server took since would not have replaced it: by
-// the time of the check, and on a tie the later to arrive (reportReplaces()). A file that can
+// was added again, and only when the one this server took since would not have replaced it
+// (reportReplaces(), as the later to arrive). A file that can
 // never be read (empty, too large, not a list of reports) is kept as CHARGER_REPORTS_PATH ".bad",
 // and the reports start afresh. Without the metadata cache read whole the file is not read at
 // all: no report could find its client, and a write would drop them all.
@@ -13258,12 +13272,18 @@ static void loadChargerReports() {
     // Judged as at its arrival, and so is the one that came in since (see handleChargerReport()):
     // the file can hold any time, written by an older firmware or by hand.
     const double checkedAt = sunsaver::reportCheckTime(obj["e"] | 0.0, now);
+    uint32_t chain = 0;
+    uint32_t number = 0;
+    sunsaver::reportOrder(obj, &chain, &number);
     if (meta->chargerReportValid &&
-        sunsaver::reportReplaces(true, checkedAt, sunsaver::reportCheckTime(meta->chargerReportEpoch, now))) {
+        sunsaver::reportReplaces(true, chain, number, checkedAt, meta->chargerReportChain, meta->chargerReportNumber,
+                                 sunsaver::reportCheckTime(meta->chargerReportEpoch, now))) {
       continue;  // the one that came in since would have replaced it, and is due to be written
     }
     meta->chargerReportValid = true;
     meta->chargerReportEpoch = checkedAt;
+    meta->chargerReportChain = chain;
+    meta->chargerReportNumber = number;
     meta->chargerSnapshot = snapshot;
     meta->chargerEvaluation = evaluation;
     ++loaded;
