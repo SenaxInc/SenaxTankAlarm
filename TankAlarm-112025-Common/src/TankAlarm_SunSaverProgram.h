@@ -158,6 +158,13 @@ inline uint32_t modbusReplyLimitMs(uint16_t timeoutMs) {
   return modbusRequestLimitMs(timeoutMs) - giveUp - MODBUS_FRAMES_MS / 2;
 }
 
+// The longest a request of a programming run waits for a quiet line before it is sent
+// (waitForQuietLine() in TankAlarm_Solar.cpp), within the half of MODBUS_FRAMES_MS that the
+// request's limit keeps for the frame gap and the drain. A reply to one of this client's requests
+// that comes after its timeout, or after the port's limit, is over within it at 9600 baud, the
+// slowest a config allows: 17 ms at the longest, and the frame gap of 4 ms after it.
+static const uint16_t MODBUS_QUIET_WAIT_MS = 30;
+
 // Restarts the controller. Its acknowledgement may never come: the controller may restart first.
 static const uint16_t COIL_RESTART = 0x00FF;
 
@@ -1994,11 +2001,11 @@ class FunctionChoice {
   uint8_t firstAsked() const { return function_; }
 
   // The longest one read() may take when one request may take `requestMs`: while the function
-  // is not known, a register refused with the first is asked once more, and a refusal, a whole
-  // reply, comes within the Modbus timeout `timeoutMs` and its frames.
-  uint32_t readLimitMs(uint32_t requestMs, uint16_t timeoutMs) const {
-    return known_ ? requestMs : requestMs + timeoutMs + MODBUS_FRAMES_MS;
-  }
+  // is not known, a register refused with the first is asked once more, so two requests. The
+  // refusal is a whole reply, but it need not come within the Modbus timeout: libmodbus waits
+  // for the parts of a reply after its first in turn (its byte timeout, the stream's read
+  // timeout), and only the end of the port's limit ends that wait, so it counts as a request.
+  uint32_t readLimitMs(uint32_t requestMs) const { return known_ ? requestMs : 2 * requestMs; }
 
  private:
   uint8_t function_;  // while the function is not known, the one to ask first

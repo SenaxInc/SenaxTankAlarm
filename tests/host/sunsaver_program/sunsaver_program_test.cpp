@@ -4654,7 +4654,7 @@ struct Desk : ss::Port, ss::JournalStore, ss::FunctionReader {
   uint8_t controller() const override { return bus.slave; }
   uint16_t timeoutMs() const override { return (uint16_t)master.responseTimeoutMs; }
   // As ChargerProgramPort: a read that looks for the function may ask twice.
-  uint32_t requestLimitMs() const override { return choice.readLimitMs(bus.requestLimitMs(), timeoutMs()); }
+  uint32_t requestLimitMs() const override { return choice.readLimitMs(bus.requestLimitMs()); }
   bool saveJournal(const ss::Journal &journal) override {
     const size_t index = saves.size();
     if (index == dieAtSave && !dieAfterSave) {
@@ -7429,17 +7429,18 @@ static void testReadFunction() {
   }
 
   // How long one read may take: while the function is to be found, a register refused with
-  // function 3 is asked again, and the refusal may come as the timeout ends. Known, one request.
+  // function 3 is asked again, two requests, since the refusal need not come within the timeout
+  // (libmodbus waits for its later parts in turn). Known, one request.
   {
     FunctionDesk desk;
     desk.sim.readHolding = false;
     ss::FunctionChoice choice;
-    CHECK_EQ(choice.readLimitMs(8100, 4000), 8100u + 4000u + ss::MODBUS_FRAMES_MS);
+    CHECK_EQ(choice.readLimitMs(8100), 2u * 8100u);
     CHECK_EQ(choice.read(desk, 0x0008, &raw), ss::SSIO_OK);
-    CHECK_EQ(choice.readLimitMs(8100, 4000), 8100u);
-    CHECK_EQ(ss::FunctionChoice(3).readLimitMs(2600, 500), 2600u);
-    CHECK_EQ(ss::FunctionChoice(4).readLimitMs(2600, 500), 2600u);
-    CHECK_EQ(ss::FunctionChoice(0).readLimitMs(2600, 500), 2600u + 500u + ss::MODBUS_FRAMES_MS);
+    CHECK_EQ(choice.readLimitMs(8100), 8100u);
+    CHECK_EQ(ss::FunctionChoice(3).readLimitMs(2600), 2600u);
+    CHECK_EQ(ss::FunctionChoice(4).readLimitMs(2600), 2600u);
+    CHECK_EQ(ss::FunctionChoice(0).readLimitMs(2600), 2u * 2600u);
   }
 
   // Told to ask function 4 first while the function is to be found out (a duty's port, whose run
@@ -7452,7 +7453,7 @@ static void testReadFunction() {
     ss::FunctionChoice choice(0, 4);
     CHECK_EQ(choice.function(), 0);
     CHECK_EQ(choice.firstAsked(), 4);
-    CHECK_EQ(choice.readLimitMs(2600, 500), 2600u + 500u + ss::MODBUS_FRAMES_MS);
+    CHECK_EQ(choice.readLimitMs(2600), 2u * 2600u);
     CHECK_EQ(choice.read(desk, 0x0008, &raw), ss::SSIO_OK);
     CHECK_EQ(raw, 0x2345);
     CHECK_EQ(desk.asked.size(), 2);
@@ -7460,7 +7461,7 @@ static void testReadFunction() {
     CHECK(desk.asked[1] == std::make_pair((uint8_t)3, (uint16_t)0x0008));
     CHECK_EQ(choice.function(), 3);
     CHECK_EQ(choice.firstAsked(), 3);
-    CHECK_EQ(choice.readLimitMs(2600, 500), 2600u);
+    CHECK_EQ(choice.readLimitMs(2600), 2600u);
     CHECK_EQ(choice.read(desk, 0x0009, &raw), ss::SSIO_OK);
     CHECK_EQ(desk.asked.size(), 3);
     CHECK_EQ(desk.asked.back().first, 3);
@@ -7869,6 +7870,12 @@ static void testTimeLimit() {
     CHECK(reply >= timeout + ss::MODBUS_FRAMES_MS / 2);
     CHECK(reply + giveUp + ss::MODBUS_FRAMES_MS / 2 <= ss::modbusRequestLimitMs((uint16_t)timeout));
   }
+  // The wait for a quiet line before a request of a run fits in the half of the frames' allowance
+  // that comes before the port's limit, with room for the drain and the run's hook; a reply to
+  // the client's requests (17 ms at 9600 baud at the longest) and the frame gap after it fit in it.
+  CHECK_EQ(ss::MODBUS_QUIET_WAIT_MS, 30u);
+  CHECK(ss::MODBUS_QUIET_WAIT_MS + 10u <= ss::MODBUS_FRAMES_MS / 2);
+  CHECK(17u + 5u <= ss::MODBUS_QUIET_WAIT_MS);
   CHECK_EQ(ss::runRestMs(400), 500u);
   CHECK_EQ(ss::runRestMs(1000), 1000u);
   CHECK_EQ(ss::runRestMs(4000), 4000u);

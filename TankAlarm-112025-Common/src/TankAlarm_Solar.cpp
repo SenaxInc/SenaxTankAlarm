@@ -197,8 +197,8 @@ static uint32_t modbusFrameGapUs(uint32_t baud) {
 // When the last request on the line ended: its reply was in, or the master gave up on it. Every
 // request notes it. ArduinoModbus keeps no silence between two frames, and the RS-485 pre-delay
 // is 0 (startModbusLink()), so a request sent at once after the one before could start inside
-// the silence that ends the reply. A request of charger programming waits for the gap first
-// (keepFrameGap()); the poll and the charger check send as they did.
+// the silence that ends the reply. A request of charger programming waits for a quiet line first
+// (waitForQuietLine()); the poll and the charger check send as they did.
 static uint32_t sSolarRequestEndMicros = 0;
 static bool     sSolarRequestEnded = false;
 
@@ -207,13 +207,47 @@ static void noteRequestEnd() {
   sSolarRequestEnded = true;
 }
 
-static void keepFrameGap(uint32_t gapUs) {
-  if (!sSolarRequestEnded) {
-    return;
-  }
-  const uint32_t quietUs = (uint32_t)micros() - sSolarRequestEndMicros;
-  if (quietUs < gapUs) {
-    delayMicroseconds((unsigned int)(gapUs - quietUs));
+// Before a request of charger programming: drops what comes in until the line has been quiet for
+// the frame gap `gapUs`, counted from the last byte that came in and from the end of the last
+// request (noteRequestEnd()), or until sunsaver::MODBUS_QUIET_WAIT_MS have passed. The run rests
+// a Modbus timeout after a request without a reply (ChargerProgramPort::rest()), and the port
+// stops reading a reply once the request's time is up (SolarRS485), but a reply that comes later
+// still may be on the line when the next request is due: sent into it, or without the gap after
+// it, the request would reach the controller cut or run together with its tail. Every reply to
+// this client's requests is over within the wait; a line that carries more than that (one that
+// never goes quiet) gets the request once the wait is up, so the request still ends within
+// sunsaver::modbusRequestLimitMs(). A byte only shows once it is whole, a character after it
+// began, so the gap is counted from when the port shows it.
+static void waitForQuietLine(uint32_t gapUs) {
+  const uint32_t startUs = (uint32_t)micros();
+  const uint32_t boundUs = (uint32_t)sunsaver::MODBUS_QUIET_WAIT_MS * 1000UL;
+  bool counting = sSolarRequestEnded;
+  uint32_t quietFromUs = sSolarRequestEndMicros;
+  for (;;) {
+    bool heard = false;
+    while (TANKALARM_SOLAR_RS485.available() > 0) {
+      (void)TANKALARM_SOLAR_RS485.read();
+      heard = true;
+    }
+    const uint32_t nowUs = (uint32_t)micros();
+    if (heard) {
+      quietFromUs = nowUs;
+      counting = true;
+    }
+    if (!counting) {
+      return;  // nothing went out since the link started, and nothing came in
+    }
+    const uint32_t quietUs = nowUs - quietFromUs;
+    const uint32_t waitedUs = nowUs - startUs;
+    if (quietUs >= gapUs || waitedUs >= boundUs) {
+      return;
+    }
+    uint32_t stepUs = gapUs - quietUs;
+    if (stepUs > boundUs - waitedUs) {
+      stepUs = boundUs - waitedUs;
+    }
+    // Looks again within 50 us, so a byte is seen within 50 us of showing.
+    delayMicroseconds((unsigned int)(stepUs < 50UL ? stepUs : 50UL));
   }
 }
 
@@ -1252,10 +1286,11 @@ class ChargerCheckBus : public sunsaver::Reader {
 // line alone after the run as well. `function` says which read function the controller answers,
 // or which one to ask first while the port finds that out (sunsaver::FunctionChoice,
 // sunsaver::Supervisor::readFunctionChoice()). Before every request it sends, the second request
-// of a read that looks for its function too, it leaves the line silent for the frame gap at
-// `baud` (keepFrameGap()), since a run that goes well sends its requests with no rest between
-// them. Wherever it feeds the watchdog, before every request and while it rests, it calls `hook`
-// too (SolarManager::setChargerRunHook()).
+// of a read that looks for its function too, it waits until the line has been quiet for the frame
+// gap at `baud` (waitForQuietLine()), since a run that goes well sends its requests with no rest
+// between them, and a reply that came late may still be on the line after a rest. Wherever it
+// feeds the watchdog, before every request and while it rests, it calls `hook` too
+// (SolarManager::setChargerRunHook()).
 class ChargerProgramPort : public sunsaver::Port, private sunsaver::FunctionReader {
  public:
   ChargerProgramPort(uint8_t slaveId, const sunsaver::FunctionChoice &function, uint16_t timeoutMs, uint32_t baud,
@@ -1269,7 +1304,7 @@ class ChargerProgramPort : public sunsaver::Port, private sunsaver::FunctionRead
   // stops part way (sunsaver::modbusRequestLimitMs()); a read that looks for the function may ask
   // twice (sunsaver::FunctionChoice). A run keeps to its time limit by this.
   uint32_t requestLimitMs() const override {
-    return _function.readLimitMs(sunsaver::modbusRequestLimitMs(_timeoutMs), _timeoutMs);
+    return _function.readLimitMs(sunsaver::modbusRequestLimitMs(_timeoutMs));
   }
 
   sunsaver::IoStatus readRegister(uint16_t addr, uint16_t *raw) override { return _function.read(*this, addr, raw); }
@@ -1282,7 +1317,7 @@ class ChargerProgramPort : public sunsaver::Port, private sunsaver::FunctionRead
   sunsaver::IoStatus writeRegister(uint16_t addr, uint16_t raw) override {
     tick();
     KeptPollDiagnostics kept;
-    keepFrameGap(_gapUs);
+    waitForQuietLine(_gapUs);
     drainRS485Rx();
     const SolarRequestLimit limit;
     const unsigned long t0 = millis();
@@ -1298,7 +1333,7 @@ class ChargerProgramPort : public sunsaver::Port, private sunsaver::FunctionRead
   sunsaver::IoStatus writeCoil(uint16_t addr) override {
     tick();
     KeptPollDiagnostics kept;
-    keepFrameGap(_gapUs);
+    waitForQuietLine(_gapUs);
     drainRS485Rx();
     const SolarRequestLimit limit;
     const unsigned long t0 = millis();
@@ -1335,7 +1370,7 @@ class ChargerProgramPort : public sunsaver::Port, private sunsaver::FunctionRead
  private:
   sunsaver::IoStatus readWith(uint8_t function, uint16_t addr, uint16_t *raw) override {
     tick();  // ChargerCheckBus feeds the watchdog as well
-    keepFrameGap(_gapUs);
+    waitForQuietLine(_gapUs);
     return ChargerCheckBus(_slaveId, function).readRegister(addr, raw);
   }
 
