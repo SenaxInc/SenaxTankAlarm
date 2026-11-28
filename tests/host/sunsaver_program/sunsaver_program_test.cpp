@@ -7853,6 +7853,22 @@ static void testTimeLimit() {
   CHECK_EQ(ss::modbusRequestLimitMs(2000), 4100u);
   CHECK_EQ(ss::modbusRequestLimitMs(2500), 5100u);
   CHECK_EQ(ss::modbusRequestLimitMs(4000), 8100u);
+  // How long the client's port reads a reply before it reads as empty: libmodbus then gives up
+  // within 1.5 s, or a timeout for a reply that came whole but answers another request, and the
+  // request ends within the limit above with 50 ms to spare. Counted from just before the request
+  // goes out, the port reads 50 ms past the timeout, and 550 ms at timeouts of 1.5 s or less.
+  CHECK_EQ(ss::modbusReplyLimitMs(500), 1050u);
+  CHECK_EQ(ss::modbusReplyLimitMs(1000), 1550u);
+  CHECK_EQ(ss::modbusReplyLimitMs(1500), 2050u);
+  CHECK_EQ(ss::modbusReplyLimitMs(1800), 2050u);
+  CHECK_EQ(ss::modbusReplyLimitMs(2000), 2050u);
+  CHECK_EQ(ss::modbusReplyLimitMs(4000), 4050u);
+  for (uint32_t timeout = 500; timeout <= 4000; ++timeout) {
+    const uint32_t reply = ss::modbusReplyLimitMs((uint16_t)timeout);
+    const uint32_t giveUp = timeout > ss::MODBUS_GIVE_UP_MS ? timeout : (uint32_t)ss::MODBUS_GIVE_UP_MS;
+    CHECK(reply >= timeout + ss::MODBUS_FRAMES_MS / 2);
+    CHECK(reply + giveUp + ss::MODBUS_FRAMES_MS / 2 <= ss::modbusRequestLimitMs((uint16_t)timeout));
+  }
   CHECK_EQ(ss::runRestMs(400), 500u);
   CHECK_EQ(ss::runRestMs(1000), 1000u);
   CHECK_EQ(ss::runRestMs(4000), 4000u);

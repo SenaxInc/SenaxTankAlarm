@@ -16,12 +16,47 @@
 #include <ArduinoRS485.h>
 #include <ArduinoModbus.h>
 
+// The RS-485 port that ArduinoModbus talks to the charger through, with a time limit on each
+// request. libmodbus reads a reply in parts and waits for each part in turn: the Modbus timeout
+// for the first, its byte timeout of 500 ms for each part after that, and the stream's read
+// timeout of 1 s for each byte that a part lacks. A reply whose bytes came one at a time, each
+// inside those waits, would hold one request for minutes, past the watchdog. So every request
+// goes out under a limit (SolarRequestLimit): once its time is up the port reads as empty, and
+// libmodbus gives the request up within its own waits (sunsaver::modbusReplyLimitMs()). What came
+// too late stays in the buffer for the drain before the next request (drainRS485Rx()). Without a
+// limit the port reads as RS485Class does.
+class SolarRS485 : public RS485Class {
+ public:
+  using RS485Class::RS485Class;
+
+  void limit(uint32_t ms) {
+    _limitFrom = (uint32_t)millis();
+    _limitMs = ms;
+    _limited = true;
+  }
+  void unlimit() { _limited = false; }
+
+  int available() override { return timeUp() ? 0 : RS485Class::available(); }
+  int peek() override { return timeUp() ? -1 : RS485Class::peek(); }
+  int read() override { return timeUp() ? -1 : RS485Class::read(); }
+
+ private:
+  bool timeUp() const { return _limited && (uint32_t)((uint32_t)millis() - _limitFrom) >= _limitMs; }
+
+  uint32_t _limitFrom = 0;
+  uint32_t _limitMs = 0;
+  bool _limited = false;
+};
+
 #if defined(ARDUINO_OPTA)
-static RS485Class sSolarRS485(Serial2, PB_10, PB_14, PB_13);
-#define TANKALARM_SOLAR_RS485 sSolarRS485
+static SolarRS485 sSolarRS485(Serial2, PB_10, PB_14, PB_13);
+#elif defined(RS485_SERIAL_PORT)
+// The serial port and pins of ArduinoRS485's own RS485.
+static SolarRS485 sSolarRS485(RS485_SERIAL_PORT, RS485_DEFAULT_TX_PIN, RS485_DEFAULT_DE_PIN, RS485_DEFAULT_RE_PIN);
 #else
-#define TANKALARM_SOLAR_RS485 RS485
+static SolarRS485 sSolarRS485(SERIAL_PORT_HARDWARE, RS485_DEFAULT_TX_PIN, RS485_DEFAULT_DE_PIN, RS485_DEFAULT_RE_PIN);
 #endif
+#define TANKALARM_SOLAR_RS485 sSolarRS485
 
 // Static message buffers for descriptions (avoid dynamic allocation)
 static char _faultDescBuffer[128];
@@ -137,6 +172,17 @@ static void drainRS485Rx() {
   }
 }
 
+// A request under the port's time limit (SolarRS485), from just before it is sent to the end of
+// the scope: every request on this link goes out under one, the poll's, the startup probe's, the
+// charger check's and a programming run's.
+class SolarRequestLimit {
+ public:
+  SolarRequestLimit() { TANKALARM_SOLAR_RS485.limit(sunsaver::modbusReplyLimitMs((uint16_t)sSolarTimeoutMs)); }
+  ~SolarRequestLimit() { TANKALARM_SOLAR_RS485.unlimit(); }
+  SolarRequestLimit(const SolarRequestLimit &) = delete;
+  SolarRequestLimit &operator=(const SolarRequestLimit &) = delete;
+};
+
 // The silence Modbus RTU wants on the line before a frame (Modbus over Serial Line V1.02,
 // 2.5.1.1): 3.5 characters of 11 bits, as the client sends them (8N2), and at least 1750 us,
 // the figure the standard sets above 19200 baud. In microseconds, rounded up: 4011 at 9600 baud.
@@ -241,6 +287,7 @@ static void captureSolarModbusError(uint16_t address, uint16_t elapsedMs) {
 
 static bool readHoldingRegisters(uint8_t slaveId, uint16_t startAddress, uint8_t count, uint16_t *buffer) {
   waitForLineRest();
+  const SolarRequestLimit limit;
   unsigned long _t0 = millis();
   const int got = ModbusRTUClient.requestFrom(slaveId, HOLDING_REGISTERS, startAddress, count);
   noteRequestEnd();
@@ -269,6 +316,7 @@ static bool readHoldingRegisters(uint8_t slaveId, uint16_t startAddress, uint8_t
 
 static bool readInputRegisters(uint8_t slaveId, uint16_t startAddress, uint8_t count, uint16_t *buffer) {
   waitForLineRest();
+  const SolarRequestLimit limit;
   unsigned long _t0 = millis();
   const int got = ModbusRTUClient.requestFrom(slaveId, INPUT_REGISTERS, startAddress, count);
   noteRequestEnd();
@@ -1236,6 +1284,7 @@ class ChargerProgramPort : public sunsaver::Port, private sunsaver::FunctionRead
     KeptPollDiagnostics kept;
     keepFrameGap(_gapUs);
     drainRS485Rx();
+    const SolarRequestLimit limit;
     const unsigned long t0 = millis();
     const int done = ModbusRTUClient.holdingRegisterWrite(_slaveId, addr, raw);
     noteRequestEnd();
@@ -1251,6 +1300,7 @@ class ChargerProgramPort : public sunsaver::Port, private sunsaver::FunctionRead
     KeptPollDiagnostics kept;
     keepFrameGap(_gapUs);
     drainRS485Rx();
+    const SolarRequestLimit limit;
     const unsigned long t0 = millis();
     const int done = ModbusRTUClient.coilWrite(_slaveId, addr, 1);
     noteRequestEnd();

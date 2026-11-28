@@ -128,8 +128,9 @@ class Bus : public Reader {
 //     gives up.
 // And the frames themselves, with the silence of 3.5 characters that the client's port keeps
 // before each request of a run, a few tens of milliseconds at 9600 baud, the slowest a config
-// allows. Bytes that came one at a time, each just inside those waits, could hold a request
-// longer; a controller sends its reply at the speed of the line.
+// allows. Bytes that came one at a time, each just inside those waits, would hold a request for
+// as long as they kept coming, minutes for a reply of the 256 bytes libmodbus takes: the port
+// that ArduinoModbus reads cuts every request short of this (modbusReplyLimitMs()).
 static const uint16_t MODBUS_PARTIAL_REPLY_MS = 2000;
 static const uint16_t MODBUS_FRAMES_MS = 100;
 
@@ -137,6 +138,24 @@ inline uint32_t modbusRequestLimitMs(uint16_t timeoutMs) {
   const uint32_t timeout = timeoutMs;
   const uint32_t more = timeout > MODBUS_PARTIAL_REPLY_MS ? timeout : (uint32_t)MODBUS_PARTIAL_REPLY_MS;
   return timeout + more + MODBUS_FRAMES_MS;
+}
+
+// How long libmodbus may still take once the port it reads gives it nothing more: the stream's
+// read timeout of 1 s for the byte it waits for, then libmodbus's byte timeout of 500 ms for the
+// next part. A reply that came whole but does not answer the request costs a timeout instead
+// (see above).
+static const uint16_t MODBUS_GIVE_UP_MS = 1500;
+
+// How long the client's port reads a reply, counted from just before the request is sent
+// (SolarRS485 in TankAlarm_Solar.cpp). After that the port reads as empty: libmodbus gives the
+// request up within MODBUS_GIVE_UP_MS, or a timeout, and the request ends within
+// modbusRequestLimitMs(), with half of MODBUS_FRAMES_MS left for the frame gap and the drain
+// before the send. A reply that begins within the timeout has more than 30 ms for the rest of
+// itself at 9600 baud, once the request has gone out (over 500 ms while the timeout is 1.5 s or
+// less); the longest reply to this client's requests, to a read of five registers, takes 17 ms.
+inline uint32_t modbusReplyLimitMs(uint16_t timeoutMs) {
+  const uint32_t giveUp = timeoutMs > MODBUS_GIVE_UP_MS ? timeoutMs : (uint32_t)MODBUS_GIVE_UP_MS;
+  return modbusRequestLimitMs(timeoutMs) - giveUp - MODBUS_FRAMES_MS / 2;
 }
 
 // Restarts the controller. Its acknowledgement may never come: the controller may restart first.

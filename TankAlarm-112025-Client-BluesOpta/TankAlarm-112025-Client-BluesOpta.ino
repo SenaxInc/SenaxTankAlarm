@@ -9193,8 +9193,9 @@ static bool serviceChargerProgramming(unsigned long now, bool allowed) {
     // and what waits for checkRelayMomentaryTimeout() goes out too: the command that switches a
     // remote relay off and the alarm of a safety timeout. Not in hibernation, where loop() does
     // not call it either. A run does not start while a relay's time would run out before it ends
-    // (relayTimeRunsOutDuringChargerRun()): this is for a run that took longer than its limit, as
-    // a request can take longer than the bus says one may (sunsaver::modbusRequestLimitMs()).
+    // (relayTimeRunsOutDuringChargerRun()): this is for a run that took longer than its limit all
+    // the same, with a slow write of its journal to flash, say. A request does not take longer
+    // than the bus says one may (sunsaver::modbusRequestLimitMs()): the RS-485 port cuts it short.
     switchOffRelaysTimeUp();
     if (gPowerState != POWER_STATE_CRITICAL_HIBERNATE) {
       checkRelayMomentaryTimeout(millis());
@@ -11881,8 +11882,8 @@ static void switchOffRelaysTimeUp() {
 // end (relayTimeUp()). The run then waits until checkRelayMomentaryTimeout() has switched that
 // relay off, a minute or so at most: within a run, the hook (switchOffRelaysTimeUp()) runs
 // between requests only, and one request can hold loop() for twice the Modbus timeout and more
-// (sunsaver::modbusRequestLimitMs()), about 9 seconds at the longest timeout. Relays go on in
-// loop() alone, never while a run holds it, so no other time runs out during the run.
+// (sunsaver::modbusRequestLimitMs()), 8.1 seconds at the longest timeout. Relays go on in loop()
+// alone, never while a run holds it, so no other time runs out during the run.
 //
 // That counts a relay whose output is off while its time still runs, too: hibernation switches
 // the outputs off and leaves the rest to checkRelayMomentaryTimeout(), which sends the command
