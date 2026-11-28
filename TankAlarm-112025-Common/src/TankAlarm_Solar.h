@@ -402,9 +402,10 @@ public:
   // Reset daily statistics (call at midnight or report time)
   void resetDailyStats();
 
-  // Force a poll execution on the next opportunity: the last poll is put one interval back, so
-  // that poll() finds the next one due however long the client has been running (0 would only
-  // be an interval back once millis() has passed one).
+  // Force a poll execution on the next opportunity: the next poll() is due whatever time it is
+  // given and however long the client has been running. The time may have been taken before this
+  // call: loop() takes its time once a pass, before a config that changes the poll interval is
+  // applied, so a last poll put one interval back from millis() here would not yet be due by it.
   void forcePollSoon();
 
   // ---------------------------------------------------------------------------------------
@@ -559,6 +560,7 @@ private:
   SolarData _data;
   bool _initialized;
   unsigned long _lastPollMillis;
+  bool _pollForced;          // forcePollSoon(): the next poll() is due
   uint8_t _noChargeConsecutivePolls;
   uint8_t _cachedHoldingFC; // Caches whether FC03 (holding) or FC04 (inputs) works: 3 = holding, 4 = inputs, 0 = unknown
   float _floatReferenceV;   // See setFloatReference(). 0 = not known.

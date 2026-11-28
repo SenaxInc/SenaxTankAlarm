@@ -374,7 +374,7 @@ static bool readRegistersIndividually(uint8_t slaveId, uint16_t startAddress, ui
 }
 
 SolarManager::SolarManager() 
-  : _initialized(false), _lastPollMillis(0), _noChargeConsecutivePolls(0), _cachedHoldingFC(0),
+  : _initialized(false), _lastPollMillis(0), _pollForced(false), _noChargeConsecutivePolls(0), _cachedHoldingFC(0),
     _floatReferenceV(0.0f), _readingFactor((float)sunsaver::readingFactor(sunsaver::SCALE_UNKNOWN, SS_VOLTAGE_SCALE_ID)),
     _packVolts(0), _packChemistry(sunsaver::CHEMISTRY_NOT_JUDGED), _chargerCheckStepMillis(0), _chargerCheckGapMs(0),
     _chargerCheckCompleted(false), _chargerSettingsRead(false), _runHook(nullptr) {
@@ -528,7 +528,7 @@ void SolarManager::setConfig(const SolarConfig& config) {
 }
 
 void SolarManager::forcePollSoon() {
-  _lastPollMillis = millis() - (unsigned long)_config.pollIntervalSec * 1000UL;
+  _pollForced = true;
 }
 
 bool SolarManager::poll(unsigned long nowMillis) {
@@ -536,9 +536,9 @@ bool SolarManager::poll(unsigned long nowMillis) {
     return false;  // Not active — no data
   }
   
-  // Check if it's time to poll
+  // Check if it's time to poll. A forced one is, whatever `nowMillis` says (forcePollSoon()).
   unsigned long intervalMs = (unsigned long)_config.pollIntervalSec * 1000UL;
-  if (nowMillis - _lastPollMillis < intervalMs) {
+  if (!_pollForced && nowMillis - _lastPollMillis < intervalMs) {
     return false;  // Not due yet — use isCommunicationOk() to distinguish from failure
   }
   // A request went unanswered a moment ago (one of the charger check, say): the poll stays due
@@ -548,6 +548,7 @@ bool SolarManager::poll(unsigned long nowMillis) {
   }
   
   _lastPollMillis = nowMillis;
+  _pollForced = false;
   sSolarPollMisses = 0;
   readRegisters();
   return true;
@@ -1463,7 +1464,7 @@ bool SolarManager::chargerProgrammingWantsLine(double epochNow) const {
 
 // Stub implementation for non-RS485 platforms
 SolarManager::SolarManager()
-  : _initialized(false), _lastPollMillis(0), _noChargeConsecutivePolls(0), _cachedHoldingFC(0),
+  : _initialized(false), _lastPollMillis(0), _pollForced(false), _noChargeConsecutivePolls(0), _cachedHoldingFC(0),
     _floatReferenceV(0.0f), _readingFactor(1.0f), _packVolts(0), _packChemistry(sunsaver::CHEMISTRY_NOT_JUDGED),
     _chargerCheckStepMillis(0), _chargerCheckGapMs(0),
     _chargerCheckCompleted(false), _chargerSettingsRead(false), _runHook(nullptr) {
@@ -1479,7 +1480,7 @@ bool SolarManager::begin(const SolarConfig& config) {
 
 void SolarManager::end() {}
 void SolarManager::setConfig(const SolarConfig& config) { _config = config; }
-void SolarManager::forcePollSoon() { _lastPollMillis = 0; }
+void SolarManager::forcePollSoon() { _pollForced = true; }
 bool SolarManager::poll(unsigned long nowMillis) { (void)nowMillis; return false; }
 bool SolarManager::lineResting() const { return false; }
 SolarAlertType SolarManager::checkAlerts() const { return SOLAR_ALERT_NONE; }
