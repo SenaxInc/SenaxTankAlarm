@@ -917,8 +917,9 @@ static bool gChargerReportWaited = false;              // it could not go out wh
 static bool gChargerReportTried = false;               // nothing would take it at the last try
 static unsigned long gChargerReportTryMillis = 0;      // which was then
 // What the server may hold besides the last report that went out: see sendDueChargerReport().
-static uint32_t gChargerReportLastEpoch = 0;           // the time of the last report tried, also before a restart, 0 for none
+static uint32_t gChargerReportLastEpoch = 0;           // the latest time a report was tried with, also before a restart, 0 for none
 static uint32_t gChargerReportEpochKept = 0;           // the one flash holds, as far as this start knows
+static uint32_t gChargerReportThen = 0;                // the time the report goes with once more after its own, 0 for none
 static bool gChargerReportUnsure = false;              // a try has failed since a report last went out
 
 // Battery voltage monitoring via Notecard (when wired directly to battery)
@@ -7762,17 +7763,26 @@ static void sendDueChargerReport(unsigned long now) {
     const double checkedAt =
         nowEpoch - (double)gChargerReportAgeSeconds - (double)(millis() - gChargerReportAgedMillis) / 1000.0;
     uint32_t epoch = checkedAt >= 1.0 ? (uint32_t)checkedAt : 1u;  // whole seconds: see below
-    // And later than the last report tried, which the server may hold. After the Notecard has
-    // set the clock back (syncTimeFromNotecard()), or a restart has set it from the Notecard
-    // anew, a report from before the clock is back where it was would be older, and the server
-    // would drop it while the client counts it as sent. It then takes the second after that
-    // one, no further off than that one's time was. Not after a time a day or more ahead of its
-    // own: that came from a clock wrong by as much, which the server does not take as a time
-    // (sunsaver::reportCheckTime()), and the report keeps its own. The time of the last report
-    // tried outlasts a restart in flash (keepChargerReportTime()).
+    // And later than the latest time a report was tried with, which the server may hold. After
+    // the Notecard has set the clock back (syncTimeFromNotecard()), or a restart has set it from
+    // the Notecard anew, a report from before the clock is back where it was would be older, and
+    // the server would drop it while the client counts it as sent. It then takes the second
+    // after that time, no further off than that one was. A day or more before it, one of the two
+    // clocks was wrong by as much, and the client cannot tell which: the one that dated that
+    // report, whose time the server then took as none (sunsaver::reportCheckTime()) and would
+    // take the second after it as none too, or this one, behind the report the server holds,
+    // which would drop this one. The report then goes twice: with its own time, and then with
+    // the second after that one (gChargerReportThen). Whichever clock was wrong, and whichever
+    // of the two the server gets first, it keeps the report, with its own time when that one's
+    // was wrong. The latest time tried outlasts a restart in flash (keepChargerReportTime()).
     const uint32_t last = gChargerReportLastEpoch;
-    if (epoch <= last && last < 0xFFFFFFFFu && last - epoch < (uint32_t)sunsaver::REPORT_CLOCK_AHEAD_SECONDS) {
-      epoch = last + 1u;
+    gChargerReportThen = 0;
+    if (epoch <= last && last < 0xFFFFFFFFu) {
+      if (last - epoch < (uint32_t)sunsaver::REPORT_CLOCK_AHEAD_SECONDS) {
+        epoch = last + 1u;
+      } else {
+        gChargerReportThen = last + 1u;
+      }
     }
     gChargerReportEpoch = epoch;
   }
@@ -7788,8 +7798,10 @@ static void sendDueChargerReport(unsigned long now) {
   body["st"] = "chg-check";
   body["epoch"] = gChargerReportEpoch;  // whole seconds: ArduinoJson writes some doubles with 7 digits
   sunsaver::encodeReport(gChargerReportSnapshot, gChargerReportEvaluation, body);
-  gChargerReportLastEpoch = gChargerReportEpoch;  // before the try: one that fails may still get through
-  keepChargerReportTime(gChargerReportEpoch);     // and in flash, for the reports after a restart
+  if (gChargerReportEpoch > gChargerReportLastEpoch) {
+    gChargerReportLastEpoch = gChargerReportEpoch;  // before the try: one that fails may still get through
+  }
+  keepChargerReportTime(gChargerReportLastEpoch);   // and in flash, for the reports after a restart
   if (!publishNoteToNotecard(CONFIG_ACK_OUTBOX_FILE, doc, gChargerReportSyncNow)) {
     // The Notecard did not take it, or took it and its answer was lost. It stays due, with
     // everything that keeps a report from being sent twice left as it was, and until a report
@@ -7799,6 +7811,17 @@ static void sendDueChargerReport(unsigned long now) {
     }
     gChargerReportTried = true;
     gChargerReportTryMillis = now;
+    gChargerReportUnsure = true;
+    return;
+  }
+  if (gChargerReportThen != 0) {
+    // It goes again, dated after the latest time tried (above), at the next pass of loop(). Until
+    // then the server may hold the report before it: a pass that finds what that one held
+    // reports again (finishChargerCheck()).
+    Serial.println(F("Charger check: the clock is a day or more behind an earlier report, so the report goes again dated after that one"));
+    gChargerReportEpoch = gChargerReportThen;
+    gChargerReportThen = 0;
+    gChargerReportTried = false;
     gChargerReportUnsure = true;
     return;
   }
@@ -9437,32 +9460,42 @@ static bool sendNote(const char *fileName, JsonDocument &doc, bool syncNow, bool
 
 // A write to the note buffer that failed part way can leave a record without its newline at the
 // end of the file. The next record would run on in the same line, and the replay would drop the
-// two as one line it cannot read. So a record goes in after a newline when the file does not end
-// with one: the broken record is then a line of its own, which the replay skips.
+// two as one line it cannot read. So a record goes in after a newline unless the file is known to
+// end with one, to be empty, or not to be there: a last byte that cannot be read may be such a
+// record's, and a newline too many only makes an empty line, which the replay skips.
 static bool noteBufferEndsInsideRecord() {
 #ifdef FILESYSTEM_AVAILABLE
   #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
+    errno = 0;
     FILE *file = fopen("/cfg/pending_notes.log", "r");
     if (!file) {
-      return false;  // no buffer yet
+      return errno != ENOENT;  // not there: no buffer yet
     }
-    bool inside = false;
-    if (fseek(file, -1, SEEK_END) == 0) {
-      const int last = fgetc(file);
-      inside = last != EOF && last != '\n';
+    bool inside = true;
+    if (fseek(file, 0, SEEK_END) == 0) {
+      const long size = ftell(file);
+      if (size == 0) {
+        inside = false;
+      } else if (size > 0 && fseek(file, -1, SEEK_END) == 0) {
+        inside = fgetc(file) != '\n';
+      }
     }
     fclose(file);
     return inside;
   #else
+    if (!LittleFS.exists(NOTE_BUFFER_PATH)) {
+      return false;  // no buffer yet
+    }
     File file = LittleFS.open(NOTE_BUFFER_PATH, "r");
     if (!file) {
-      return false;
+      return true;
     }
-    bool inside = false;
+    bool inside = true;
     const size_t size = file.size();
-    if (size > 0 && file.seek(size - 1)) {
-      const int last = file.read();
-      inside = last >= 0 && last != '\n';
+    if (size == 0) {
+      inside = false;
+    } else if (file.seek(size - 1)) {
+      inside = file.read() != '\n';
     }
     file.close();
     return inside;

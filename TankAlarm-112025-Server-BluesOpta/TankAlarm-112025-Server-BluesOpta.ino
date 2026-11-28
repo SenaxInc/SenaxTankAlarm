@@ -12900,15 +12900,38 @@ static void handleChargerReport(const char *clientUid, const char *status, JsonD
   }
 }
 
-// GET /api/charger?client=<uid>: the client's last charger check, readable. "have" is false
-// when none has arrived. See sunsaver::describeReport() for the members. "now" is added when the
-// config this server holds names a battery that is judged as another chemistry than the one the
-// check was judged against (its sunsaver::chemistryName()): the client has not checked since
-// that config. See configuredChargerChemistry().
+// Whether what this server holds of a client's charger checks is all there is: not while the file
+// of reports is unread at this start (loadChargerReports()) and the client was in the metadata
+// cache at the start (chargerReportUnread), or the cache itself could not be read. A client the
+// cache took up since has nothing in the file that a read would take. Without the flash there is
+// no file.
+static bool chargerRecordsRead(const ClientMetadata *meta) {
+#if defined(FILESYSTEM_AVAILABLE) && (defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED))
+  if (!mbedFS) {
+    return true;
+  }
+  return gChargerReportsLoaded || (gClientMetadataLoaded && !(meta && meta->chargerReportUnread));
+#else
+  (void)meta;
+  return true;
+#endif
+}
+
+// GET /api/charger?client=<uid>: the client's last charger check, readable, or 503 while the file
+// of reports is unread (chargerRecordsRead()). "have" is false when none has arrived. See
+// sunsaver::describeReport() for the members. "now" is added when the config this server holds
+// names a battery that is judged as another chemistry than the one the check was judged against
+// (its sunsaver::chemistryName()): the client has not checked since that config. See
+// configuredChargerChemistry().
 static void handleChargerGet(EthernetClient &client, const String &query) {
   const String uid = getQueryParam(query, "client");
   if (uid.length() == 0) {
     respondStatus(client, 400, F("Missing client parameter"));
+    return;
+  }
+  if (!chargerRecordsRead(findClientMetadata(uid.c_str()))) {
+    // The page would show what came in since the start as all there is: no check, or an older one.
+    respondStatus(client, 503, F("The server has not been able to read its record of charger checks since it started. It tries again every 5 minutes. If this message stays, restart the server."));
     return;
   }
   JsonDocument doc;
