@@ -2739,8 +2739,7 @@ static bool saveChargerReports();
 static void saveChargerReportsIfDirty(bool force);
 static void beginChargerReports();
 static void loadChargerReports();
-static void saveClientMetadataForRestore();
-static void takeUpRestoredClientMetadata();
+static void takeUpRestoredClientMetadata(bool metadataRestored);
 static void setChargerReportsAside(const char *why);
 static void handleConfigCancelPost(EthernetClient &client, const String &body);
 static void handleSyncRequestPost(EthernetClient &client, const String &body);
@@ -2777,7 +2776,7 @@ static void loadSensorRegistry();
 static uint8_t deduplicateSensorRecordsLinear();
 static void handleDebugSensors(EthernetClient &client, const String &method, const String &body, const String &queryString);
 static bool saveClientMetadataCache();
-static void loadClientMetadataCache();
+static void loadClientMetadataCache(bool merge);
 // Stale client alerting
 static void checkStaleClients();
 static void pruneStaleOrphanSensors(const char *clientUid, double now);
@@ -4629,7 +4628,7 @@ void setup() {
   runWarmSelfTest();  // S-D03 bench build only: warm-tier timing and heap
 #endif
   loadHotTierSnapshot();  // Restore hot tier ring buffer from LittleFS (survive reboot)
-  loadClientMetadataCache();  // Restore client metadata from LittleFS
+  loadClientMetadataCache(false);  // Restore client metadata from LittleFS
   beginChargerReports();      // and each client's last charger check
   printHardwareRequirements();
 
@@ -5832,7 +5831,7 @@ static const BackupFileEntry kBackupFiles[] = {
   { "/calibration_data.txt", "calibration_data.txt", false },
   { SENSOR_REGISTRY_PATH, "sensor_registry.json", false },
   { CLIENT_METADATA_CACHE_PATH, "client_metadata.json", false },
-  // A restore of either has the server read both again (takeUpRestoredClientMetadata()).
+  // A restore of either is merged into what the server holds (takeUpRestoredClientMetadata()).
   { CHARGER_REPORTS_PATH, "charger_reports.json", false },
   { "/history_settings.json", "history_settings.json", true }
 };
@@ -7559,8 +7558,8 @@ static FtpResult performFtpRestoreDetailed() {
     return result;
   }
 
-  saveClientMetadataForRestore();
-  bool clientMetadataRestored = false;
+  bool clientMetadataRestored = false;  // the client metadata cache
+  bool chargerReportsRestored = false;  // the file of charger reports
   for (size_t i = 0; i < sizeof(kBackupFiles) / sizeof(kBackupFiles[0]); ++i) {
     serviceTransferWatchdog();
 
@@ -7585,9 +7584,10 @@ static FtpResult performFtpRestoreDetailed() {
       result.filesProcessed++;
       Serial.print(F("FTP restore: "));
       Serial.println(entry.localPath);
-      if (strcmp(entry.localPath, CLIENT_METADATA_CACHE_PATH) == 0 ||
-          strcmp(entry.localPath, CHARGER_REPORTS_PATH) == 0) {
+      if (strcmp(entry.localPath, CLIENT_METADATA_CACHE_PATH) == 0) {
         clientMetadataRestored = true;
+      } else if (strcmp(entry.localPath, CHARGER_REPORTS_PATH) == 0) {
+        chargerReportsRestored = true;
       }
     } else {
       result.filesFailed++;
@@ -7608,8 +7608,8 @@ static FtpResult performFtpRestoreDetailed() {
   }
   serviceTransferWatchdog();
 
-  if (clientMetadataRestored) {
-    takeUpRestoredClientMetadata();
+  if (clientMetadataRestored || chargerReportsRestored) {
+    takeUpRestoredClientMetadata(clientMetadataRestored);
   }
 
   result.success = (result.filesProcessed > 0);
@@ -13026,8 +13026,12 @@ static ConfigChemistry configuredChargerChemistry(const ClientConfigSnapshot *co
 // check as pending. /api/charger has the rest. False when the config could not be read for lack
 // of memory: the caller answers with an error, since the badge could show an old verdict as
 // current.
+//
+// Nothing while the file of reports is unread (chargerRecordsRead()), as /api/charger answers 503
+// then: a report that came in since the start may be older than the one the file holds, and the
+// badge would show its verdict as the client's last.
 static bool addChargerSummary(JsonObject clientObj, const ClientMetadata *meta, const ClientConfigSnapshot *config) {
-  if (!meta || !meta->chargerReportValid) {
+  if (!meta || !meta->chargerReportValid || !chargerRecordsRead(meta)) {
     return true;
   }
   JsonObject chg = clientObj["chg"].to<JsonObject>();
@@ -13147,26 +13151,30 @@ static void beginChargerReports() {
   loadChargerReports();
 }
 
-// Before a restore: the client metadata and the charger reports this server holds go to flash. A
-// restore of either file has both read again (takeUpRestoredClientMetadata()), and the one it
-// does not write is then read as the server holds it now, not as at its last save.
-static void saveClientMetadataForRestore() {
-  if (gClientMetadataLoaded && gClientMetadataDirty && saveClientMetadataCache()) {
-    gClientMetadataDirty = false;
-  }
-  saveChargerReportsIfDirty(true);
-}
-
-// A restore wrote the client metadata cache or the file of charger reports: both are read again,
-// as at a start, so that the next save writes what was restored, not what the server held
-// before. A file that does not read now is as at a start too: the file of reports is not written
-// over until it has been read (loadChargerReports()).
-static void takeUpRestoredClientMetadata() {
+// A restore wrote the client metadata cache (`metadataRestored`), the file of charger reports, or
+// both, and the server takes up what it wrote, so that the next save writes it and not what the
+// server held before. Neither replaces what the server holds whole:
+//   - A restored cache is merged into the client metadata by client UID
+//     (loadClientMetadataCache()): the fields the cache keeps come from it, and what lives in RAM
+//     only stays (whether a stale alert went out, the last system-alarm SMS, a daily report's
+//     parts, the solar telemetry), as does each client's charger report. A cache that was not
+//     restored is not read again: RAM may hold more than it, after a save that failed.
+//   - The file of reports is then read again for every client, as at a start, and a report in
+//     RAM that would replace the file's stays (loadChargerReports()). So a report that came in
+//     after the backup was made is not lost, whether or not it was written before the restore.
+// A file that does not read now is as at a start too: the file of reports is not written over
+// until it has been read.
+static void takeUpRestoredClientMetadata(bool metadataRestored) {
 #if defined(FILESYSTEM_AVAILABLE) && (defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED))
-  gClientMetadataLoaded = false;
+  if (metadataRestored) {
+    gClientMetadataLoaded = false;
+    loadClientMetadataCache(true);
+  }
   gChargerReportsLoaded = false;
-  loadClientMetadataCache();
   beginChargerReports();
+  saveChargerReportsIfDirty(true);  // what RAM held that the file did not
+#else
+  (void)metadataRestored;
 #endif
 }
 
@@ -13278,7 +13286,10 @@ static void loadChargerReports() {
     if (meta->chargerReportValid &&
         sunsaver::reportReplaces(true, chain, number, checkedAt, meta->chargerReportChain, meta->chargerReportNumber,
                                  sunsaver::reportCheckTime(meta->chargerReportEpoch, now))) {
-      continue;  // the one that came in since would have replaced it, and is due to be written
+      // The one this server took since would have replaced it, and is kept. It is due to be
+      // written: at a start it came in since, and after a restore the file may not hold it.
+      gChargerReportsDirty = true;
+      continue;
     }
     meta->chargerReportValid = true;
     meta->chargerReportEpoch = checkedAt;
@@ -16895,7 +16906,62 @@ static bool saveClientMetadataCache() {
   return true;  // no file system in this build
 }
 
-static void loadClientMetadataCache() {
+// The fields of a client's entry that the metadata cache keeps (saveClientMetadataCache()), from
+// the cache. The others are left as they are.
+static void readClientMetadataEntry(JsonObjectConst obj, ClientMetadata &meta) {
+  meta.vinVoltage = obj["v"] | 0.0f;
+  meta.vinVoltageEpoch = obj["ve"] | 0.0;
+  meta.latitude = obj["lat"] | 0.0f;
+  meta.longitude = obj["lon"] | 0.0f;
+  meta.locationEpoch = obj["le"] | 0.0;
+  strlcpy(meta.nwsGridOffice, obj["go"] | "", sizeof(meta.nwsGridOffice));
+  meta.nwsGridX = obj["gx"] | 0;
+  meta.nwsGridY = obj["gy"] | 0;
+  meta.nwsGridValid = (meta.nwsGridOffice[0] != '\0');
+  strlcpy(meta.firmwareVersion, obj["fv"] | "", sizeof(meta.firmwareVersion));
+  strlcpy(meta.expectedFirmwareVersion, obj["efv"] | "", sizeof(meta.expectedFirmwareVersion));
+  strlcpy(meta.otaState, obj["os"] | "", sizeof(meta.otaState));
+  meta.otaStateEpoch = obj["oe"] | 0.0;
+  strlcpy(meta.otaDetail, obj["od"] | "", sizeof(meta.otaDetail));
+  meta.otaAttempts = obj["oa"] | (int)0;
+  meta.signalBars = obj["sb"] | (int)-1;
+  meta.signalRssi = obj["sr"] | (int)0;
+  meta.signalRsrp = obj["sp"] | (int)0;
+  meta.signalRsrq = obj["sq"] | (int)0;
+  strlcpy(meta.signalRat, obj["sn"] | "", sizeof(meta.signalRat));
+  meta.signalEpoch = obj["se"] | 0.0;
+  strlcpy(meta.lastSystemAlarmType, obj["sa"] | "", sizeof(meta.lastSystemAlarmType));
+  meta.lastSystemAlarmEpoch = obj["sae"] | 0.0;
+  meta.staleDeletionPending = obj["sdp"] | false;
+}
+
+// Whether one of the entries a load takes from the cache (the first MAX_CLIENT_METADATA with a
+// valid client UID) is the client's.
+static bool clientMetadataCacheHolds(JsonArrayConst arr, const char *clientUid) {
+  uint8_t taken = 0;
+  for (JsonObjectConst obj : arr) {
+    if (taken >= MAX_CLIENT_METADATA) {
+      break;
+    }
+    const char *uid = obj["c"] | "";
+    if (!isValidClientUid(uid)) {
+      continue;
+    }
+    ++taken;
+    if (strcmp(uid, clientUid) == 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Reads the client metadata cache. At a start (`merge` false) the table then holds what the cache
+// holds. After a restore wrote the cache (`merge` true, takeUpRestoredClientMetadata()) it is
+// merged into the table by client UID instead: a client the cache does not hold goes, one it holds
+// takes the fields it keeps (readClientMetadataEntry()) and keeps the others, and one new here is
+// added as at a start. A cache that is not there then leaves the table as it is, and one that is
+// not a list is not read, as one that does not parse: a restart would take it for an empty one.
+static void loadClientMetadataCache(bool merge) {
 #ifdef FILESYSTEM_AVAILABLE
   #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
     if (!mbedFS) return;
@@ -16907,7 +16973,8 @@ static void loadClientMetadataCache() {
     FILE *fp = openStoreToRead("/fs" CLIENT_METADATA_CACHE_PATH, &absent);
     if (!fp) {
       if (absent) {
-        Serial.println(F("No client metadata cache found - starting fresh"));
+        Serial.println(merge ? F("No client metadata cache found after the restore - keeping the clients held")
+                             : F("No client metadata cache found - starting fresh"));
         gClientMetadataLoaded = true;
         return;
       }
@@ -16940,42 +17007,45 @@ static void loadClientMetadataCache() {
       return;
     }
     
-    gClientMetadataCount = 0;
+    if (merge && !doc.is<JsonArrayConst>()) {
+      Serial.println(F("ERROR: Client metadata restored is not a list"));
+      return;
+    }
+    JsonArrayConst arr = doc.as<JsonArrayConst>();
+    if (merge) {
+      // The clients the cache does not hold go, those it holds stay where they are.
+      uint8_t kept = 0;
+      for (uint8_t i = 0; i < gClientMetadataCount; ++i) {
+        if (!clientMetadataCacheHolds(arr, gClientMetadata[i].clientUid)) {
+          continue;
+        }
+        if (kept != i) {
+          memcpy(&gClientMetadata[kept], &gClientMetadata[i], sizeof(ClientMetadata));
+        }
+        ++kept;
+      }
+      gClientMetadataCount = kept;
+    } else {
+      gClientMetadataCount = 0;
+    }
     
-    JsonArray arr = doc.as<JsonArray>();
-    for (JsonObject obj : arr) {
-      if (gClientMetadataCount >= MAX_CLIENT_METADATA) break;
+    uint8_t taken = 0;
+    for (JsonObjectConst obj : arr) {
+      if (taken >= MAX_CLIENT_METADATA) break;
       
-      if (!isValidClientUid(obj["c"] | "")) continue;  // persisted before UID validation existed
-      ClientMetadata &meta = gClientMetadata[gClientMetadataCount++];
-      memset(&meta, 0, sizeof(ClientMetadata));
-      strlcpy(meta.clientUid, obj["c"] | "", sizeof(meta.clientUid));
-      meta.vinVoltage = obj["v"] | 0.0f;
-      meta.vinVoltageEpoch = obj["ve"] | 0.0;
-      meta.latitude = obj["lat"] | 0.0f;
-      meta.longitude = obj["lon"] | 0.0f;
-      meta.locationEpoch = obj["le"] | 0.0;
-      strlcpy(meta.nwsGridOffice, obj["go"] | "", sizeof(meta.nwsGridOffice));
-      meta.nwsGridX = obj["gx"] | 0;
-      meta.nwsGridY = obj["gy"] | 0;
-      meta.nwsGridValid = (meta.nwsGridOffice[0] != '\0');
-      strlcpy(meta.firmwareVersion, obj["fv"] | "", sizeof(meta.firmwareVersion));
-      strlcpy(meta.expectedFirmwareVersion, obj["efv"] | "", sizeof(meta.expectedFirmwareVersion));
-      strlcpy(meta.otaState, obj["os"] | "", sizeof(meta.otaState));
-      meta.otaStateEpoch = obj["oe"] | 0.0;
-      strlcpy(meta.otaDetail, obj["od"] | "", sizeof(meta.otaDetail));
-      meta.otaAttempts = obj["oa"] | (int)0;
-      meta.signalBars = obj["sb"] | (int)-1;
-      meta.signalRssi = obj["sr"] | (int)0;
-      meta.signalRsrp = obj["sp"] | (int)0;
-      meta.signalRsrq = obj["sq"] | (int)0;
-      strlcpy(meta.signalRat, obj["sn"] | "", sizeof(meta.signalRat));
-      meta.signalEpoch = obj["se"] | 0.0;
-      strlcpy(meta.lastSystemAlarmType, obj["sa"] | "", sizeof(meta.lastSystemAlarmType));
-      meta.lastSystemAlarmEpoch = obj["sae"] | 0.0;
-      meta.cachedTemperatureF = TEMPERATURE_UNAVAILABLE;
-      meta.staleAlertSent = false;
-      meta.staleDeletionPending = obj["sdp"] | false;
+      const char *uid = obj["c"] | "";
+      if (!isValidClientUid(uid)) continue;  // persisted before UID validation existed
+      ++taken;
+      ClientMetadata *meta = merge ? findClientMetadata(uid) : nullptr;
+      if (!meta) {
+        if (gClientMetadataCount >= MAX_CLIENT_METADATA) break;
+        meta = &gClientMetadata[gClientMetadataCount++];
+        memset(meta, 0, sizeof(ClientMetadata));
+        strlcpy(meta->clientUid, uid, sizeof(meta->clientUid));
+        meta->cachedTemperatureF = TEMPERATURE_UNAVAILABLE;
+        meta->staleAlertSent = false;
+      }
+      readClientMetadataEntry(obj, *meta);
     }
     gClientMetadataLoaded = true;
     
