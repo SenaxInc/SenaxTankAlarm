@@ -1876,6 +1876,40 @@ static void testManifest() {
     const std::vector<long> tried = opIndices(fi::OP_RENAME);
     CHECK(tried.size() == 3 && tried[2] == renames[1] + 1);
     CHECK(!fileExists(path) && readFile(bad) == truncated && readFile(path + ".tmp") == salvagedText);
+
+    // Meanwhile that .tmp is the manifest: the list and ?file= read it, and rename or write nothing
+    {
+      resetHooks();
+      JsonDocument doc;
+      CHECK(warmLoadManifest(path.c_str(), doc, maxBytes, true, &salvaged, h) == WARM_MAN_OK);
+      const std::vector<std::string> files = loadedFiles(doc);
+      CHECK(files.size() == 4 && files.back() == added.ftpFile);
+      CHECK(warmManifestHasFile(doc, added.ftpFile) && warmManifestHasFile(doc, five[0].ftpFile));
+      CHECK(fi::state().perOp[fi::OP_RENAME] == 0 && fi::state().writeOpens.empty());
+      CHECK(countLogs("only in its .tmp") == 1);
+      CHECK(!fileExists(path) && readFile(path + ".tmp") == salvagedText);
+    }
+    // ... and a .tmp that cannot be stat()ed is not taken for no manifest: the list says
+    // unreadable, and an append writes nothing over it
+    {
+      resetHooks();
+      JsonDocument doc;
+      fi::state().failAt = 1;  // stat(manifest) says ENOENT, stat(.tmp) fails
+      CHECK(warmLoadManifest(path.c_str(), doc, maxBytes, true, &salvaged, h) == WARM_MAN_IO_ERROR);
+      resetHooks();
+      fi::state().failAt = 1;
+      CHECK(warmManifestAppend(path.c_str(), bad.c_str(), manifestEntry(202, store), 48, maxBytes, h, &res) ==
+            WARM_IO_ERROR);
+      CHECK(fi::state().writeOpens.empty() && fi::state().perOp[fi::OP_RENAME] == 0);
+      CHECK(!fileExists(path) && readFile(path + ".tmp") == salvagedText);
+      // ... nor while its rename fails
+      resetHooks();
+      fi::state().failAt = 2;  // the rename after the two stat()s
+      CHECK(warmManifestAppend(path.c_str(), bad.c_str(), manifestEntry(202, store), 48, maxBytes, h, &res) ==
+            WARM_IO_ERROR);
+      CHECK(fi::state().failedOp == fi::OP_RENAME && fi::state().writeOpens.empty());
+      CHECK(!fileExists(path) && readFile(path + ".tmp") == salvagedText);
+    }
     resetHooks();
     const WarmManifestEntry later = manifestEntry(201, store);
     CHECK(warmManifestAppend(path.c_str(), bad.c_str(), later, 48, maxBytes, h, &res) == WARM_OK);

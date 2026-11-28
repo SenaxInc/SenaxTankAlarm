@@ -1344,19 +1344,33 @@ static inline WarmManifestStatus warmManifestSalvage(FILE *f, uint32_t size, uin
 
 // Loads the manifest into doc without a text buffer. OK and ABSENT leave
 // doc["archives"] an array; SALVAGED (allowSalvage only) leaves the entries
-// that could be read. Never writes.
+// that could be read. Never writes. A manifest that is only in its .tmp (a
+// commit() that could not put the moved-aside manifest back, or a rename that
+// failed while there was no manifest, and failed again at boot) is read from
+// there, as the rename would have made it: warmManifestAppend() puts it in
+// place before it writes.
 static inline WarmManifestStatus warmLoadManifest(const char *path, JsonDocument &doc, uint32_t maxBytes,
                                                   bool allowSalvage, uint32_t *salvaged, const WarmHooks &h) {
   if (salvaged) *salvaged = 0;
-  const int exists = warmStat(path);
+  const char *readPath = path;
+  char tmpPath[116];
+  int exists = warmStat(path);
+  if (exists == 0) {
+    const int tn = snprintf(tmpPath, sizeof(tmpPath), "%s.tmp", path);
+    if (tn > 0 && (size_t)tn < sizeof(tmpPath)) {
+      exists = warmStat(tmpPath);
+      readPath = tmpPath;
+    }
+  }
   if (exists < 0) return WARM_MAN_IO_ERROR;
   if (exists == 0) {
     doc.clear();
     doc["archives"].to<JsonArray>();
     return doc.overflowed() ? WARM_MAN_NO_MEMORY : WARM_MAN_ABSENT;
   }
+  if (readPath != path) warmLogf(h, "warn", "Archive manifest is only in its .tmp; read from there");
 
-  FILE *f = WARM_FOPEN(path, "rb");
+  FILE *f = WARM_FOPEN(readPath, "rb");
   if (!f) return WARM_MAN_IO_ERROR;
   WarmManifestStatus st;
   const long size = warmFileSize(f);
@@ -1429,13 +1443,17 @@ static inline WarmStatus warmManifestAppend(const char *path, const char *badPat
 
   // A commit() that could not put the moved-aside manifest back left the
   // complete new manifest in .tmp; finish that rename first, as
-  // recoverOrphanedTmpFiles() would at boot, instead of overwriting it.
+  // recoverOrphanedTmpFiles() would at boot, instead of overwriting it. The
+  // same for a .tmp whose rename failed while there was no manifest. A .tmp
+  // that cannot be told to be there or not is not written over either.
   char tmpPath[116];
   const int tn = snprintf(tmpPath, sizeof(tmpPath), "%s.tmp", path);
-  if (tn > 0 && (size_t)tn < sizeof(tmpPath) && warmStat(path) == 0 && warmStat(tmpPath) == 1 &&
-      WARM_RENAME(tmpPath, path) != 0) {
-    warmLogf(h, "warn", "Archive manifest not updated (io_error); archive is on FTP at %s", ftpFile);
-    return WARM_IO_ERROR;
+  if (tn > 0 && (size_t)tn < sizeof(tmpPath) && warmStat(path) == 0) {
+    const int tmpThere = warmStat(tmpPath);
+    if (tmpThere < 0 || (tmpThere == 1 && WARM_RENAME(tmpPath, path) != 0)) {
+      warmLogf(h, "warn", "Archive manifest not updated (io_error); archive is on FTP at %s", ftpFile);
+      return WARM_IO_ERROR;
+    }
   }
 
   JsonDocument man = warmMakeDoc(h);

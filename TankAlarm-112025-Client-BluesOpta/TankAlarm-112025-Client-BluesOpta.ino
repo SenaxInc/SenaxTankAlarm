@@ -2658,28 +2658,34 @@ static float getEffectiveSpecificGravity(const MonitorConfig &cfg) {
  * If a .tmp file exists but the target does NOT, the rename failed
  * after a write completed — complete the rename now.
  * If BOTH exist, the original is still valid — delete stale .tmp.
+ * A .tmp whose rename fails here too is the file's only copy, and stays:
+ * the config is read from it (tankalarm_posix_fopen_saved()), and it is put
+ * in place before anything writes there (tankalarm_posix_put_tmp_in_place(),
+ * which tankalarm_posix_write_file_atomic() and the note buffer call first).
  */
 #ifdef POSIX_FILE_IO_AVAILABLE
 static void recoverOrphanedTmpFiles() {
-  static const char * const criticalFiles[] = {
-    "/cfg/client_config.json",
-    "/cfg/pending_notes.log",
-    nullptr
+  static const struct {
+    const char *file;
+    const char *tmp;
+  } criticalFiles[] = {
+    { "/cfg/client_config.json", "/cfg/client_config.json.tmp" },  // tankalarm_posix_write_file_atomic()
+    { "/cfg/pending_notes.log", "/cfg/pending_notes.tmp" },  // the note buffer's own rewrites
   };
 
-  for (int i = 0; criticalFiles[i] != nullptr; ++i) {
-    char tmpPath[256];
-    snprintf(tmpPath, sizeof(tmpPath), "%s.tmp", criticalFiles[i]);
+  for (size_t i = 0; i < sizeof(criticalFiles) / sizeof(criticalFiles[0]); ++i) {
+    const char *file = criticalFiles[i].file;
+    const char *tmpPath = criticalFiles[i].tmp;
 
     if (tankalarm_posix_file_exists(tmpPath)) {
-      if (!tankalarm_posix_file_exists(criticalFiles[i])) {
+      if (!tankalarm_posix_file_exists(file)) {
         // Target missing + tmp exists → rename was interrupted; complete it
-        if (rename(tmpPath, criticalFiles[i]) == 0) {
+        if (rename(tmpPath, file) == 0) {
           Serial.print(F("Recovered config from .tmp: "));
-          Serial.println(criticalFiles[i]);
+          Serial.println(file);
         } else {
           Serial.print(F("ERROR: Could not recover: "));
-          Serial.println(criticalFiles[i]);
+          Serial.println(file);
         }
       } else {
         // Both exist → original is valid; clean up stale tmp
@@ -3382,7 +3388,8 @@ static bool loadConfigFromFlash(ClientConfig &cfg) {
     // Mbed OS file operations
     if (!mbedFS) return false;
     
-    FILE *file = fopen("/cfg/client_config.json", "r");
+    // A config left only in its .tmp is the config: loading none would write the defaults over it.
+    FILE *file = tankalarm_posix_fopen_saved("/cfg/client_config.json", "r");
     if (!file) {
       return false;
     }
@@ -8873,6 +8880,12 @@ static void bufferNoteForRetry(const char *fileName, const char *payload, bool s
       Serial.println(F("Warning: Filesystem not available; note dropped"));
       return;
     }
+    // A buffer left only in its .tmp goes back in place first: a new buffer beside it would leave
+    // the .tmp to be written over by the next flush, or removed at the next start.
+    if (!tankalarm_posix_put_tmp_in_place("/cfg/pending_notes.log", "/cfg/pending_notes.tmp")) {
+      Serial.println(F("Note buffer is only in its .tmp; dropping payload"));
+      return;
+    }
     FILE *file = fopen("/cfg/pending_notes.log", "a");
     if (!file) {
       Serial.println(F("Failed to open note buffer; dropping payload"));
@@ -8916,6 +8929,10 @@ static void flushBufferedNotes() {
       return;
     }
     
+    // A buffer left only in its .tmp goes back in place first, as the rewrite below writes there.
+    if (!tankalarm_posix_put_tmp_in_place("/cfg/pending_notes.log", "/cfg/pending_notes.tmp")) {
+      return;  // the notes wait in the .tmp
+    }
     FILE *src = fopen("/cfg/pending_notes.log", "r");
     if (!src) {
       return;
