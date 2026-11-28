@@ -13160,10 +13160,11 @@ static void beginChargerReports() {
 //     parts, the solar telemetry), as does each client's charger report. A cache that was not
 //     restored is not read again: RAM may hold more than it, after a save that failed.
 //   - The file of reports is then read again for every client, as at a start, and a report in
-//     RAM that would replace the file's stays (loadChargerReports()). So a report that came in
-//     after the backup was made is not lost, whether or not it was written before the restore.
-// A file that does not read now is as at a start too: the file of reports is not written over
-// until it has been read.
+//     RAM that would replace the file's stays (loadChargerReports()).
+// Both files are then written from what was taken up, at once: RAM may hold what the restored
+// files do not, such as a report that came in after the backup was made, whether or not it was
+// written before the restore. A file that does not read now is as at a start too: the file of
+// reports is not written over until it has been read, and is written then.
 static void takeUpRestoredClientMetadata(bool metadataRestored) {
 #if defined(FILESYSTEM_AVAILABLE) && (defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED))
   if (metadataRestored) {
@@ -13172,7 +13173,8 @@ static void takeUpRestoredClientMetadata(bool metadataRestored) {
   }
   gChargerReportsLoaded = false;
   beginChargerReports();
-  saveChargerReportsIfDirty(true);  // what RAM held that the file did not
+  gChargerReportsDirty = true;
+  saveChargerReportsIfDirty(true);
 #else
   (void)metadataRestored;
 #endif
@@ -13286,10 +13288,7 @@ static void loadChargerReports() {
     if (meta->chargerReportValid &&
         sunsaver::reportReplaces(true, chain, number, checkedAt, meta->chargerReportChain, meta->chargerReportNumber,
                                  sunsaver::reportCheckTime(meta->chargerReportEpoch, now))) {
-      // The one this server took since would have replaced it, and is kept. It is due to be
-      // written: at a start it came in since, and after a restore the file may not hold it.
-      gChargerReportsDirty = true;
-      continue;
+      continue;  // the one that came in since would have replaced it, and is due to be written
     }
     meta->chargerReportValid = true;
     meta->chargerReportEpoch = checkedAt;
