@@ -1762,6 +1762,7 @@ static void sendDueChargerReport(unsigned long now);
 static void loadChargerReportOrder();
 static void numberChargerReport();
 static void startChargerReportChain();
+static bool randomChargerReportChain(uint32_t *chain);
 static bool keepChargerReportOrder(uint32_t chain, uint32_t number);
 static sunsaver::Journal loadChargerJournal();
 static bool saveChargerJournal(const sunsaver::Journal &journal);
@@ -8423,7 +8424,8 @@ static void sendDueChargerReport(unsigned long now) {
 // (gChargerReportChain). The server keeps the report with the highest number of a chain, and of
 // two chains the one that arrived last (sunsaver::reportReplaces()). So a report that arrives
 // late, from the Notecard or from a route, never takes the place of one the client made after
-// it, whatever the client's clock read when it made either: the numbers go by no clock.
+// it, whatever the client's clock read when it made either: neither the numbers nor the names of
+// the chains go by a clock (startChargerReportChain()).
 //
 // The number is in flash before the try (keepChargerReportOrder()): one that fails may still get
 // through, and after a restart the chain goes on from the number flash holds. A chain goes on
@@ -8449,18 +8451,48 @@ static void numberChargerReport() {
   }
 }
 
-// A chain for the reports from the one that is due on, named for the time of its check, and never
-// the name of the chain before it. The name only has to differ from that of the chain the server
-// holds: a client starts a chain at most once a report, and a report's check is in a second of its
-// own.
+// A chain for the reports from the one that is due on, under a name the processor's random number
+// generator gives it, and never the name of the chain before it. The name only has to differ from
+// that of the chain the server holds, which after a restart this client may not know: flash may
+// hold no chain, or one the server no longer holds. A name taken from the clock would not do: a
+// clock that was set back gives a check the time of an earlier one, the new chain would then have
+// the name of a chain the server holds at a higher number, and the server would drop every report
+// until the numbers passed it, while the client counts them as sent. When the generator fails, the
+// name comes from the time of the check and the microsecond count.
 static void startChargerReportChain() {
-  uint32_t chain = gChargerReportEpoch != 0 ? gChargerReportEpoch : 1u;
-  if (chain == gChargerReportChain) {
-    chain = chain == 0xFFFFFFFFu ? 1u : chain + 1u;
+  uint32_t chain = 0;
+  if (!randomChargerReportChain(&chain)) {
+    chain = (gChargerReportEpoch != 0 ? gChargerReportEpoch : 1u) ^ (uint32_t)micros();
+  }
+  while (chain == 0 || chain == gChargerReportChain) {
+    ++chain;
   }
   gChargerReportChain = chain;
   gChargerReportNumber = 0;
   gChargerReportChainKept = false;
+}
+
+#if defined(ARDUINO_OPTA)
+// The processor's random number generator, as the core's TLS library reaches it.
+extern "C" int mbedtls_hardware_poll(void *data, unsigned char *output, size_t len, size_t *olen);
+#endif
+
+// Four bytes from the processor's random number generator, as the name of a new chain of charger
+// reports (startChargerReportChain()). False when it fails or falls short, and in a build without
+// one.
+static bool randomChargerReportChain(uint32_t *chain) {
+#if defined(ARDUINO_OPTA)
+  unsigned char bytes[4];
+  size_t got = 0;
+  if (mbedtls_hardware_poll(nullptr, bytes, sizeof(bytes), &got) != 0 || got != sizeof(bytes)) {
+    return false;
+  }
+  *chain = (uint32_t)bytes[0] | ((uint32_t)bytes[1] << 8) | ((uint32_t)bytes[2] << 16) | ((uint32_t)bytes[3] << 24);
+  return true;
+#else
+  (void)chain;
+  return false;
+#endif
 }
 
 // The chain of the charger reports and its last number, as an earlier start kept them in flash,
