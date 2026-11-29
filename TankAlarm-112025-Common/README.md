@@ -113,7 +113,7 @@ Charger programming: writes a LiFePO4 charging profile, the LVD and the LVR into
 - `FunctionChoice` - The Modbus function a run reads its controller with: for a request, the one the poll found. A duty finds it out again, asking first with the one in the journal for the controller a restart is owed to, else the poll's, else function 3, and with the other one for a register the controller refuses that way (`Supervisor::readFunctionChoice()`; `readLimitMs()`: such a read may take two requests)
 - `LineTurns` - Who has the line in a pass of the client's loop: after a poll, the charger check or programming get the next pass in which the line is free, also when the line has to rest first after a request that got no reply
 - `SolarManager::beginChargerProgramming()`, `requestChargerProgram()`, `withdrawChargerProgram()` and `serviceChargerProgramming()` in `TankAlarm_Solar.h` run it on the Opta, through a port that leaves the line silent for the Modbus frame gap (3.5 characters) before each request of a run, since ArduinoModbus keeps none
-- The procedure is compiled in only with `TANKALARM_SUNSAVER_PROGRAMMING` set to 1 (default 0, in `TankAlarm_Solar.h`). A client built with 0 answers every request with "not built" and never writes to the controller
+- The procedure is compiled in only with `TANKALARM_SUNSAVER_PROGRAMMING` set to 1 (default 0, in `TankAlarm_Solar.h`). A client built with 0 answers every request with "not built" and never writes to the controller. It does not settle what a run of a build with 1 left owed either (a restart command, a look): that stays in its journal for a build with 1
 
 ### TankAlarm_SunSaverReport.h
 The charger check and charger programming as JSON. It needs ArduinoJson, so the sketches include it themselves (`TankAlarm_Common.h` does not).
@@ -122,7 +122,7 @@ The charger check and charger programming as JSON. It needs ArduinoJson, so the 
 - `reportOrder()`, `reportReplaces()` - Which report the server keeps: the highest number in the chain the client numbers its reports in, since a report can arrive late and the client's clock can be wrong
 - `reportCheckTime()` - The time of the check as the server shows it, 0 when it is plainly wrong
 - `describeReport()` - Verdict, findings and every register with its value as text, for the server's `/charger` page
-- `readProfile()`, `readLoadAllowed()`, `readRequestId()` - A programming request as a config carries it (`solarCharger.program`)
+- `readProfile()`, `readLoadAllowed()`, `readRequestId()`, `readRequestAt()` - A programming request as a config carries it (`solarCharger.program`): its values, and the id and the time the server gives it
 - `encodeProgramResult()`, `decodeProgramResult()` - The result of a run, as the client sends it (`chg-prog` on `config_ack.qo`) and the server keeps it
 - `programResultReplaces()`, `resultFollows()`, `resultOrderedSent()` - Which result the server keeps: that of the newest request, and the latest result of that request by the time the client sent it with (the looks that answer no request are kept apart, the same way). The latest such time that the server took while its clock was set orders the ones that follow it, whatever the server's clock does later, and goes into the server's file with the result; a time more than a day ahead orders nothing, and a later result with a time the server takes puts it right
 - `describeProgramResult()` - How a run went, why nothing was written, and every register before and after, for the server's `/charger` page

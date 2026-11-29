@@ -946,11 +946,12 @@ static bool gChargerReportChainKept = false;           // flash holds the chain 
 static bool gChargerReportUnsure = false;              // a try has failed since a report last went out
 
 // Charger programming: a config can ask the client to write a LiFePO4 charging profile and the
-// LVD and LVR into the SunSaver ("solarCharger.program", with the id the server gives a
-// request). The procedure, its limits and its journal are in TankAlarm_SunSaverProgram.h
+// LVD and LVR into the SunSaver ("solarCharger.program", with the id and the time the server
+// gives a request). The procedure, its limits and its journal are in TankAlarm_SunSaverProgram.h
 // (Common library); SolarManager runs it, and only in firmware built with
 // TANKALARM_SUNSAVER_PROGRAMMING set to 1 in TankAlarm_Solar.h. Other firmware answers every
-// request with "not built". The journal in flash keeps the requests answered, a request that
+// request with "not built", and keeps what its journal says is owed to the charger for firmware
+// that can settle it. The journal in flash keeps the requests answered, a request that
 // waits and the result that has yet to go out, and lets a run that a restart of this client cut
 // short be settled when it starts again. Every result goes to the server.
 #define CHARGER_JOURNAL_FILE "/cfg/charger_journal.json"
@@ -8960,9 +8961,10 @@ static void logChargerProgramWithdrawn(uint32_t requestId) {
 // a "solarCharger" block): applyConfigUpdate() calls this for every config. Only a request with
 // an id is acted on: the server adds one when a person asks
 // for the values to be written, and the client answers each id once. The server also puts the
-// id of a request that has no result yet into each later config that asks for the same values,
-// so a config without that id (the values changed, or none are asked for) withdraws a request
-// that waits. The client refuses by itself what it can tell without the controller.
+// id of a request that has no result yet into each later config that asks for the same values
+// and still suits programming, so a config without that id (other values, a config that no
+// longer suits programming, or no values at all) withdraws a request that waits. The client
+// refuses by itself what it can tell without the controller.
 static void handleChargerProgramRequest(JsonObjectConst program) {
   const uint32_t requestId = program.isNull() ? 0 : sunsaver::readRequestId(program);
   const uint32_t waitingId = gSolarManager.chargerProgramming().waitingRequestId();
@@ -9011,10 +9013,11 @@ static void withdrawUnsuitedChargerProgram() {
 // config named then (`before`, its Modbus id), and its run would talk to the one the config names
 // now (SolarManager::serviceChargerProgramming()). A config that names another charger withdraws
 // it, also when it carries the request again: the server carries a request on with each config
-// that asks for the same values, whatever charger it names (the config page sends no Modbus id,
-// so such a config was made another way). The request is then answered, so the same id does not
-// wait again, and a new request, asked for with the new charger in the config, can write to that
-// one. A duty that is owed stays with the charger its run talked to.
+// that asks for the same values and still suits programming, whatever charger it names (the
+// config page sends no Modbus id, so such a config was made another way). The request is then
+// answered, so the same id does not wait again, and a new request, asked for with the new charger
+// in the config, can write to that one. A duty that is owed stays with the charger its run talked
+// to.
 static void withdrawChargerProgramForOtherCharger(uint8_t before) {
   if (gConfig.solarCharger.modbusSlaveId == before) {
     return;

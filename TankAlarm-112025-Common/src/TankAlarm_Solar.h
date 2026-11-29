@@ -93,7 +93,9 @@
 // below runs it). It is compiled in only with TANKALARM_SUNSAVER_PROGRAMMING set
 // to 1, which stays 0 until a bench run has shown how a real SunSaver takes the
 // writes and the restart. A client built with 0 never writes to the controller:
-// it answers each request with "not built" and does nothing else.
+// it answers each request with "not built". It does not settle what a run of a
+// build with 1 left owed to the controller either (a restart, a look): that
+// stays in its journal, for a build with 1.
 #ifndef TANKALARM_SUNSAVER_PROGRAMMING
 #define TANKALARM_SUNSAVER_PROGRAMMING 0
 #endif
@@ -486,9 +488,16 @@ public:
   // which a config change calls to restart the link.
   //
   // With TANKALARM_SUNSAVER_PROGRAMMING 0 nothing here sends to the controller: every request
-  // is refused with REFUSE_NOT_BUILT, the journal keeps only the requests answered and the
-  // result that has yet to go out, and serviceChargerProgramming() only writes again a journal
-  // that flash did not take (sunsaver::Supervisor::maintain()).
+  // is refused with REFUSE_NOT_BUILT, and serviceChargerProgramming() only writes again a
+  // journal that flash did not take (sunsaver::Supervisor::maintain()). The journal goes on
+  // recording the requests answered and the results that have yet to go out. What it says is
+  // owed to a controller stays in it too: a run that a build with programming left cut short
+  // (how far it came, the controller it talked to and the function it read it with), and the
+  // look owed for a journal that could not be read (sunsaver::cautiousJournal()). Such a build
+  // settles none of that. It is kept for a build with programming, and a controller that waits
+  // for its restart goes on waiting until such a build has looked at it, or a person restarts
+  // it. A build for a platform this class has no RS-485 on does the same, with either value,
+  // except that it refuses every request with REFUSE_NO_CHARGER.
   // ---------------------------------------------------------------------------------------
 
   // Once at start, with the journal from flash (sunsaver::cautiousJournal() when the file is

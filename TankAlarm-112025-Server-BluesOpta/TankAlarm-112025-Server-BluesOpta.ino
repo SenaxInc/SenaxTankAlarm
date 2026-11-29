@@ -13829,7 +13829,8 @@ static void setChargerReportsAside(const char *why) {
 // written into a client's SunSaver MPPT. The config's "solarCharger.program" holds the values
 // (see TankAlarm_SunSaverReport.h), and the page's "apply" asks for them to be written with this
 // save. The server checks the values and the config, gives the request its id ("req": the
-// server's time) and sends it with the config. The client writes the values
+// server's time, or one more than the last id it gave when that time is not above it) and the
+// time it was asked for ("at"), and sends both with the config. The client writes the values
 // (sunsaver::Supervisor in TankAlarm_SunSaverProgram.h) and sends the result as a "chg-prog"
 // report on the config-ack notefile. For each client the server keeps the newest request it
 // sent and the last result, and shows them at /charger beside the charger check.
@@ -13861,11 +13862,14 @@ static bool configSuitsChargerProgram(JsonVariantConst config) {
 
 // Called for each config a person saves for a client, before it is cached and sent. A config
 // without "solarCharger.program" is left alone. From one that holds it, "apply" and any "req"
-// that came with it are taken out, and then:
-//   - with "apply" true, the values and the config are checked, and the request is given its id:
-//     the server's time, and more than the id of the request sent to this client before;
+// and "at" that came with it are taken out: the id and the time are the server's to set. Then:
+//   - with "apply" true, the values and the config are checked, and the request is given its id
+//     ("req": the server's time, or one more than the last id it gave when that time is not above
+//     it) and the time it was asked for ("at": the server's time, by which the client judges its
+//     age);
 //   - without it, the request that was sent last and has no result yet goes on with this config,
-//     when the config asks for the same values. A client withdraws a request that waits when a
+//     with its id and its time, when the config asks for the same values and still suits
+//     programming (configSuitsChargerProgram()). A client withdraws a request that waits when a
 //     config comes without it, so saving the config for another reason does not withdraw it, and
 //     changing the values or the battery does.
 // Returns 0, or the HTTP status to answer with and the reason in `message`: the config is then

@@ -10428,7 +10428,8 @@ static void testKeptJournal() {
 
 // Firmware that never talks to the controller (built without programming, or without RS-485)
 // calls maintain() and not service(): it writes again a journal that flash did not take, as
-// service() does. resultOnlyInRam() is what holds back the client's config acknowledgement.
+// service() does. resultOnlyInRam() is what holds back the client's config acknowledgement. What
+// its journal says is owed to a controller stays in it, for firmware that can settle it.
 static void testJournalMaintenance() {
   const ss::Profile profile = ss::lifepo4Profile();
   {
@@ -10518,6 +10519,65 @@ static void testJournalMaintenance() {
     CHECK(!supervisor.journalUnsaved());
     CHECK(!supervisor.resultOnlyInRam());
     CHECK(desk.bus.log.empty());
+  }
+  {
+    // A run that firmware with programming left cut short, on controller 7, which waits for its
+    // restart. Firmware that only calls maintain() settles none of it and keeps all of it: how
+    // far the run came, the controller it talked to and the function it read it with stay in the
+    // journal through a request it refuses, a withdrawal, three days of passes and its own
+    // restart, and nothing goes to the controller. Firmware with programming that starts on that
+    // journal looks at controller 7, asking first with that function, and sends the restart.
+    const auto sameDuty = [](const ss::Journal &a, const ss::Journal &b) {
+      return a.requestId == b.requestId && a.phase == b.phase && a.controller == b.controller &&
+             a.readFunction == b.readFunction;
+    };
+    Desk desk;
+    desk.bus.slave = 7;
+    desk.sim.slaveId = 7;
+    desk.flash = journalOf(kRequestId, ss::JOURNAL_RESTARTING);
+    desk.flash.controller = 7;
+    desk.flash.readFunction = MB_FC_READ_HOLDING;  // the poll reads with MB_FC_READ_INPUT
+    desk.sim.regs[A_ARRAY_FAULT] = EDIT_ARRAY;
+    desk.sim.regs[A_LOAD_FAULT] = EDIT_LOAD;
+    const ss::Journal owed = desk.flash;
+    for (uint32_t start = 0; start < 2; ++start) {
+      ss::Supervisor without;
+      desk.boot(without);
+      CHECK(without.dutyOwed());
+      const uint32_t requestId = kRequestId + 1 + start;
+      CHECK(desk.ask(without, requestId, profile, 0, ss::REFUSE_NOT_BUILT));
+      CHECK(!without.requestWaiting());
+      CHECK_EQ(desk.reports.size(), start + 1);
+      CHECK_EQ(desk.reports.back().requestId, requestId);
+      CHECK_EQ(desk.reports.back().result.refusals, ss::REFUSE_NOT_BUILT);
+      CHECK(!without.withdraw(ss::REFUSE_WITHDRAWN, desk.clock(), desk.millisNow()));  // nothing waits
+      for (unsigned pass = 0; pass < 3 * 24 * 60; ++pass) {
+        desk.advance(60000);
+        without.maintain(desk.millisNow());
+      }
+      CHECK(without.dutyOwed());
+      CHECK(sameDuty(without.journal(), owed));
+      CHECK(sameDuty(desk.flash, owed));
+      CHECK_EQ(desk.flash.answeredId, requestId);
+      CHECK_EQ(desk.reports.size(), start + 1);  // the refusal, and nothing about the duty
+      CHECK(desk.bus.log.empty());
+      CHECK(editPending(desk.sim));
+      CHECK_EQ(desk.sim.resets, 0);
+    }
+    ss::Supervisor with;
+    desk.boot(with);
+    CHECK(with.dutyOwed());
+    CHECK_EQ(with.controllerToUse(1), 7);
+    CHECK(givenFunction(with, 7, MB_FC_READ_INPUT) == std::make_pair(0, (int)MB_FC_READ_HOLDING));
+    CHECK(desk.pass(with));
+    CHECK(!with.dutyOwed());
+    CHECK(!editPending(desk.sim));
+    CHECK_EQ(desk.sim.resets, 1);
+    CHECK_EQ(desk.reports.size(), 3);
+    CHECK_EQ(desk.reports.back().requestId, kRequestId);
+    CHECK_EQ(desk.reports.back().result.outcome, ss::OUTCOME_INTERRUPTED);
+    CHECK(!desk.reports.back().result.followUp);
+    CHECK_EQ(desk.flash.phase, ss::JOURNAL_IDLE);
   }
 }
 
