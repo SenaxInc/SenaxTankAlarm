@@ -220,6 +220,10 @@ struct TestBus : ss::Bus {
   uint8_t function;
   std::vector<Asked> log;
   std::function<void(size_t index, char kind, uint16_t addr)> before;
+  // Where it says so, the line has not gone quiet for the request at `index` (in the log, which
+  // lists such a request too): the client's port does not send it, and it comes back
+  // SSIO_NOT_SENT once the port's wait for a quiet line is up. Nothing reaches the controller.
+  std::function<bool(size_t index, char kind, uint16_t addr)> busy;
   long disorder;
   uint8_t slave;       // the Modbus id the requests go to
   size_t stretchFrom;  // from this request on, each one gets a reply that does not answer it, and
@@ -245,6 +249,9 @@ struct TestBus : ss::Bus {
         harmful(0) {}
 
   ss::IoStatus readRegister(uint16_t addr, uint16_t *raw) override {
+    if (notSent('r', addr, 0)) {
+      return ss::SSIO_NOT_SENT;
+    }
     const uint64_t at = announce('r', addr);
     uint16_t word = 0;
     const MbResult result = master.readRegisters(slave, function, addr, 1, &word);
@@ -255,11 +262,17 @@ struct TestBus : ss::Bus {
   }
 
   ss::IoStatus writeRegister(uint16_t addr, uint16_t raw) override {
+    if (notSent('w', addr, raw)) {
+      return ss::SSIO_NOT_SENT;
+    }
     const uint64_t at = announce('w', addr);
     return noted('w', addr, raw, at, master.writeRegister(slave, addr, raw));
   }
 
   ss::IoStatus writeCoil(uint16_t addr) override {
+    if (notSent('c', addr, 0xFF00)) {
+      return ss::SSIO_NOT_SENT;
+    }
     const uint64_t at = announce('c', addr);
     return noted('c', addr, 0xFF00, at, master.writeCoil(slave, addr, true));
   }
@@ -296,7 +309,27 @@ struct TestBus : ss::Bus {
     return log.size();
   }
 
+  // The requests of a kind that went out (not SSIO_NOT_SENT).
+  size_t sent(char kind) const {
+    size_t n = 0;
+    for (size_t i = 0; i < log.size(); ++i) {
+      n += (log[i].kind == kind && log[i].status != ss::SSIO_NOT_SENT) ? 1 : 0;
+    }
+    return n;
+  }
+
  private:
+  bool notSent(char kind, uint16_t addr, uint16_t value) {
+    if (!busy || !busy(log.size(), kind, addr)) {
+      return false;
+    }
+    const uint64_t at = sim.elapsedMs();
+    sim.advance(ss::MODBUS_QUIET_WAIT_MS);
+    const Asked asked = {kind, addr, value, ss::SSIO_NOT_SENT, at, sim.elapsedMs()};
+    log.push_back(asked);
+    return true;
+  }
+
   uint64_t announce(char kind, uint16_t addr) {
     if (before) {
       before(log.size(), kind, addr);
@@ -374,11 +407,14 @@ struct Station {
       ++steps;
       const size_t made = bus.log.size() - had;
       CHECK_MSG(made <= budget, "a step made %u requests with a budget of %u", (unsigned)made, (unsigned)budget);
-      // A request that got no reply ends its step, and the programmer says so.
+      // A request that got no reply ends its step, and the programmer says so. So does one that
+      // did not go out.
       for (size_t i = had; i + 1 < bus.log.size(); ++i) {
         CHECK_MSG(bus.log[i].status != ss::SSIO_NO_REPLY, "request %u got no reply and the step went on", (unsigned)i);
+        CHECK_MSG(bus.log[i].status != ss::SSIO_NOT_SENT, "request %u was not sent and the step went on", (unsigned)i);
       }
-      CHECK_EQ(programmer.missed(), made > 0 && bus.log.back().status == ss::SSIO_NO_REPLY);
+      CHECK_EQ(programmer.missed(), made > 0 && (bus.log.back().status == ss::SSIO_NO_REPLY ||
+                                                 bus.log.back().status == ss::SSIO_NOT_SENT));
       if (programmer.awaiting() != ss::COMMIT_NONE) {
         CHECK(!ended);
         CHECK(programmer.active());
@@ -421,15 +457,16 @@ struct Station {
 // Every reply-less request is followed by silence for a Modbus timeout, and every restart
 // command that was not refused by the wait the controller needs to come back. Both are counted
 // from the end of the request: a request to a controller that is off ends after a whole timeout
-// by itself, and one whose reply was garbage ends at once.
+// by itself, and one whose reply was garbage ends at once. A request that did not go out, on a
+// line that was not quiet, is followed by the same rest as one without a reply.
 static void checkPausesIn(const std::vector<Asked> &log, uint32_t timeoutMs) {
   for (size_t i = 0; i + 1 < log.size(); ++i) {
     const uint64_t gap = log[i + 1].at - log[i].end;  // from the moment the master was done with it
-    if (log[i].status == ss::SSIO_NO_REPLY) {
+    if (log[i].status == ss::SSIO_NO_REPLY || log[i].status == ss::SSIO_NOT_SENT) {
       CHECK_MSG(gap >= timeoutMs, "request %u got no reply, and the next one went out %llu ms later",
                 (unsigned)i, (unsigned long long)gap);
     }
-    if (log[i].kind == 'c' && log[i].status != ss::SSIO_REFUSED) {
+    if (log[i].kind == 'c' && log[i].status != ss::SSIO_REFUSED && log[i].status != ss::SSIO_NOT_SENT) {
       CHECK_MSG(gap >= ss::RESTART_WAIT_MS, "restart command at request %u, and the next request went out %llu ms later",
                 (unsigned)i, (unsigned long long)gap);
     }
@@ -2609,6 +2646,291 @@ static void testFinalRestart() {
     CHECK_EQ(station.programmer.result().outcome, ss::OUTCOME_PROGRAMMED);
     CHECK(!station.programmer.resume());
     CHECK(station.programmer.ended());
+  }
+}
+
+// ============================================================================
+// A line that does not go quiet: requests the client's port does not send (SSIO_NOT_SENT)
+// ============================================================================
+
+// Whether `addr` is one of the registers a run writes.
+static bool planAddr(uint16_t addr) {
+  for (uint8_t i = 0; i < ss::PLAN_ENTRIES; ++i) {
+    if (kPlanAddrs[i] == addr) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static void testLineNotQuiet() {
+  const ss::Profile profile = ss::lifepo4Profile();
+  const SimSunSaver fresh;
+  const uint32_t cutMs = ss::runCutMs(1000, ss::modbusRequestLimitMs(1000));
+
+  // The first restart command does not go out once. It goes out after a rest, and nothing is
+  // written before the controller has got it and restarted.
+  {
+    Station station;
+    station.bus.busy = [&](size_t, char kind, uint16_t) { return kind == 'c' && station.bus.count('c') == 0; };
+    const ss::ProgramResult &result = station.run();
+    CHECK_EQ(result.outcome, ss::OUTCOME_PROGRAMMED);
+    CHECK_EQ(result.restart, ss::RESTART_DONE);
+    CHECK_EQ(station.sim.resets, 2);
+    CHECK(holdsProfile(station.sim, profile));
+    const size_t first = station.bus.nth('c', 0);
+    CHECK_EQ(station.bus.log[first].status, ss::SSIO_NOT_SENT);
+    CHECK_EQ(station.bus.log[first + 1].kind, 'c');  // the same command, and no look for a restart before it
+    CHECK(station.bus.log[first + 1].status != ss::SSIO_NOT_SENT);
+    CHECK(station.bus.log[first + 1].at - station.bus.log[first].end >= station.master.responseTimeoutMs);
+    CHECK_EQ(station.bus.sent('c'), 2);
+    CHECK(station.bus.nth('w', 0) > first + 1);
+    CHECK_EQ(station.commits.size(), 2);
+    checkPauses(station);
+  }
+
+  // It never goes out: the line stays busy from the first restart command on. The run asks for
+  // nothing else, ends at its cut with no link, has written nothing and owes nothing.
+  {
+    Station station;
+    station.bus.busy = [&](size_t, char kind, uint16_t) { return kind == 'c' || station.bus.count('c') > 0; };
+    const ss::ProgramResult &result = station.run();
+    CHECK_EQ(result.outcome, ss::OUTCOME_NO_LINK);
+    CHECK_EQ(result.restart, ss::RESTART_NOT_NEEDED);
+    CHECK(!result.wroteAny);
+    CHECK(!result.followUp);
+    CHECK_EQ(result.notes & ss::NOTE_TIME_LIMIT, ss::NOTE_TIME_LIMIT);
+    CHECK_EQ(station.sim.resets, 0);
+    CHECK_EQ(station.bus.sent('c'), 0);
+    CHECK_EQ(station.bus.count('w'), 0);
+    CHECK(station.bus.count('c') >= 10);
+    for (size_t i = station.bus.nth('c', 0); i < station.bus.log.size(); ++i) {
+      CHECK_EQ(station.bus.log[i].kind, 'c');
+      CHECK_EQ(station.bus.log[i].status, ss::SSIO_NOT_SENT);
+    }
+    CHECK(station.bus.log.back().end - station.bus.log.front().at <= (uint64_t)cutMs + 1100);
+    CHECK(onlyPlanChanged(station.sim, fresh) && beforeOrTarget(station.sim, fresh, profile));
+    CHECK(!holdsProfile(station.sim, profile));
+    CHECK(!station.programmer.controllerUnknown());
+    checkPauses(station);
+  }
+
+  // Looks after the command that do not go out show nothing. This controller takes the command
+  // and does not restart, with no edit pending: it is asked until it has answered QUIET_PROBES
+  // times, nothing shows that it restarted, and nothing is written.
+  {
+    Station station;
+    station.sim.resetWorks = false;
+    station.bus.busy = [&](size_t index, char, uint16_t) {
+      const size_t command = station.bus.nth('c', 0);
+      return command < station.bus.log.size() && index > command && index <= command + 3;
+    };
+    const ss::ProgramResult &result = station.run();
+    CHECK_EQ(result.outcome, ss::OUTCOME_REFUSED);
+    CHECK_EQ(result.refusals, ss::REFUSE_NO_RESTART);
+    CHECK_EQ(result.restart, ss::RESTART_UNPROVEN);
+    CHECK_EQ(result.probes, 0);  // the controller left none unanswered
+    CHECK(!result.wroteAny);
+    CHECK_EQ(station.bus.count('w'), 0);
+    const size_t command = station.bus.nth('c', 0);
+    CHECK_EQ(station.bus.log.size() - command, 1 + 3 + ss::QUIET_PROBES + 1);
+    for (size_t i = command + 1; i < station.bus.log.size(); ++i) {
+      CHECK_EQ(station.bus.log[i].status, i <= command + 3 ? ss::SSIO_NOT_SENT : ss::SSIO_OK);
+      CHECK_EQ(station.bus.log[i].addr, i + 1 < station.bus.log.size() ? A_ARRAY_FAULT : A_LOAD_FAULT);
+    }
+    CHECK(onlyPlanChanged(station.sim, fresh));
+    checkPauses(station);
+  }
+
+  // The last restart command does not go out once: it goes out after a rest.
+  {
+    Station station;
+    station.bus.busy = [&](size_t, char kind, uint16_t) { return kind == 'c' && station.bus.count('c') == 1; };
+    const ss::ProgramResult &result = station.run();
+    CHECK_EQ(result.outcome, ss::OUTCOME_PROGRAMMED);
+    CHECK_EQ(result.restart, ss::RESTART_DONE);
+    CHECK_EQ(station.sim.resets, 2);
+    CHECK_EQ(station.bus.count('c'), 3);
+    CHECK_EQ(station.bus.sent('c'), 2);
+    const size_t second = station.bus.nth('c', 1);
+    CHECK_EQ(station.bus.log[second].status, ss::SSIO_NOT_SENT);
+    CHECK_EQ(station.bus.log[second + 1].kind, 'c');
+    CHECK(holdsProfile(station.sim, profile));
+    checkPauses(station);
+  }
+  // A command that did not go out is no attempt: it does not go out, the next one is taken and
+  // does nothing (the controller still waits), and the one after it restarts the controller.
+  {
+    Station station;
+    station.bus.busy = [&](size_t, char kind, uint16_t) { return kind == 'c' && station.bus.count('c') == 1; };
+    station.bus.before = [&](size_t, char kind, uint16_t) {
+      if (kind == 'c') {
+        station.sim.resetWorks = station.bus.sent('c') != 1;
+      }
+    };
+    const ss::ProgramResult &result = station.run();
+    CHECK_EQ(result.outcome, ss::OUTCOME_PROGRAMMED);
+    CHECK_EQ(result.restart, ss::RESTART_DONE);
+    CHECK_EQ(station.sim.resets, 2);
+    CHECK_EQ(station.bus.count('c'), 4);
+    CHECK_EQ(station.bus.sent('c'), 3);
+    CHECK(!editPending(station.sim));
+    checkPauses(station);
+  }
+
+  // Looks after the last command that do not go out, to the end: the cut ends them, the restart
+  // is not confirmed, and the client owes the controller a look, which settles it on a line that
+  // is quiet again.
+  {
+    Station station;
+    station.bus.busy = [&](size_t index, char, uint16_t) {
+      return station.bus.count('c') >= 2 && index > station.bus.nth('c', 1);
+    };
+    const ss::ProgramResult &result = station.run();
+    CHECK_EQ(result.outcome, ss::OUTCOME_RESTART_FAILED);
+    CHECK_EQ(result.restart, ss::RESTART_NO_ANSWER);
+    CHECK_EQ(result.probes, 0);
+    CHECK(result.followUp);
+    CHECK(result.wroteAny);
+    CHECK(station.programmer.controllerUnknown());
+    CHECK_EQ(station.sim.resets, 2);
+    const size_t second = station.bus.nth('c', 1);
+    CHECK(station.bus.log[second].status != ss::SSIO_NOT_SENT);
+    CHECK(station.bus.log.size() - second > 5);
+    for (size_t i = second + 1; i < station.bus.log.size(); ++i) {
+      CHECK_EQ(station.bus.log[i].status, ss::SSIO_NOT_SENT);
+      CHECK_EQ(station.bus.log[i].addr, A_ARRAY_FAULT);
+    }
+    // No look goes out once the cut has come, but the one that finds the cut there.
+    CHECK(station.bus.log.back().end - station.bus.log.front().at <= (uint64_t)cutMs + 1100);
+    checkPauses(station);
+    station.bus.busy = nullptr;
+    CHECK(station.programmer.resume());
+    station.drive();
+    CHECK_EQ(station.programmer.result().outcome, ss::OUTCOME_PROGRAMMED);
+    CHECK_EQ(station.programmer.result().restart, ss::RESTART_DONE);
+    CHECK(!station.programmer.controllerUnknown());
+  }
+
+  // The last restart command never goes out: the line stays busy for it. The run, which has
+  // written, sends it again while its time limit allows and asks for nothing else, then leaves it
+  // to a later look: the client owes the controller that look, which sends it on a line that is
+  // quiet again.
+  {
+    Station station;
+    station.bus.busy = [&](size_t, char kind, uint16_t) { return kind == 'c' && station.bus.count('c') >= 1; };
+    const ss::ProgramResult &result = station.run();
+    CHECK_EQ(result.outcome, ss::OUTCOME_RESTART_FAILED);
+    CHECK(result.wroteAny);
+    CHECK(result.followUp);
+    CHECK_EQ(result.notes & ss::NOTE_TIME_LIMIT, ss::NOTE_TIME_LIMIT);
+    CHECK(station.programmer.controllerUnknown());
+    CHECK_EQ(station.sim.resets, 1);
+    CHECK(editPending(station.sim));
+    CHECK_EQ(station.bus.sent('c'), 1);
+    const size_t second = station.bus.nth('c', 1);
+    CHECK(second < station.bus.log.size());
+    CHECK(station.bus.log.size() - second >= 10);
+    for (size_t i = second; i < station.bus.log.size(); ++i) {
+      CHECK_EQ(station.bus.log[i].kind, 'c');
+      CHECK_EQ(station.bus.log[i].status, ss::SSIO_NOT_SENT);
+    }
+    CHECK(station.bus.log.back().end - station.bus.log.front().at <= (uint64_t)ss::RUN_LIMIT_MS);
+    checkPauses(station);
+    station.bus.busy = nullptr;
+    CHECK(station.programmer.resume());
+    station.drive();
+    CHECK_EQ(station.programmer.result().outcome, ss::OUTCOME_PROGRAMMED);
+    CHECK_EQ(station.programmer.result().restart, ss::RESTART_DONE);
+    CHECK(!station.programmer.controllerUnknown());
+    CHECK_EQ(station.sim.resets, 2);
+    CHECK(!editPending(station.sim));
+    CHECK(holdsProfile(station.sim, profile));
+  }
+
+  // A write that does not go out once is written again after a rest, without a look first, and
+  // it is no attempt: the next one is lost, and the one after it is still allowed.
+  {
+    Station station;
+    station.bus.busy = [&](size_t, char kind, uint16_t) { return kind == 'w' && station.bus.count('w') == 0; };
+    station.bus.before = [&](size_t, char kind, uint16_t) {
+      if (kind == 'w' && station.bus.sent('w') == 0) {
+        station.sim.failNext(SimSunSaver::FAULT_NO_REPLY);
+      }
+    };
+    const ss::ProgramResult &result = station.run();
+    CHECK_EQ(result.outcome, ss::OUTCOME_PROGRAMMED);
+    CHECK(holdsProfile(station.sim, profile));
+    CHECK_EQ(ss::countEntries(result, ss::ENTRY_NOT_TAKEN), 0);
+    const size_t first = station.bus.nth('w', 0);
+    CHECK_EQ(station.bus.log[first].status, ss::SSIO_NOT_SENT);
+    CHECK_EQ(station.bus.log[first + 1].kind, 'w');
+    CHECK_EQ(station.bus.log[first + 1].addr, station.bus.log[first].addr);
+    CHECK_EQ(station.bus.log[first + 1].status, ss::SSIO_NO_REPLY);
+    CHECK_EQ(station.bus.log[first + 2].kind, 'r');
+    CHECK_EQ(station.bus.log[first + 2].addr, station.bus.log[first].addr);
+    CHECK_EQ(station.bus.log[first + 3].kind, 'w');
+    CHECK_EQ(station.bus.log[first + 3].addr, station.bus.log[first].addr);
+    CHECK_EQ(station.bus.log[first + 3].status, ss::SSIO_OK);
+    checkPauses(station);
+  }
+  // Writes that never go out: the line stays busy from the first write on. Nothing was written,
+  // so no restart is owed for it: the run ends at its cut with no link.
+  {
+    Station station;
+    station.bus.busy = [&](size_t, char kind, uint16_t) { return kind == 'w' || station.bus.count('w') > 0; };
+    const ss::ProgramResult &result = station.run();
+    CHECK_EQ(result.outcome, ss::OUTCOME_NO_LINK);
+    CHECK(!result.wroteAny);
+    CHECK(!result.followUp);
+    CHECK(!station.programmer.controllerUnknown());
+    CHECK_EQ(result.notes & ss::NOTE_TIME_LIMIT, ss::NOTE_TIME_LIMIT);
+    CHECK_EQ(station.bus.sent('w'), 0);
+    CHECK(station.bus.count('w') >= 10);
+    CHECK_EQ(station.bus.count('c'), 1);  // the restart before the writes, and no other
+    CHECK_EQ(station.sim.resets, 1);
+    CHECK_EQ(ss::countEntries(result, ss::ENTRY_WRITTEN) + ss::countEntries(result, ss::ENTRY_NO_ANSWER) +
+                 ss::countEntries(result, ss::ENTRY_NOT_TAKEN),
+             0);
+    const size_t first = station.bus.nth('w', 0);
+    for (size_t i = first; i < station.bus.log.size(); ++i) {
+      CHECK_EQ(station.bus.log[i].kind, 'w');
+      CHECK_EQ(station.bus.log[i].addr, station.bus.log[first].addr);
+    }
+    CHECK(onlyPlanChanged(station.sim, fresh) && beforeOrTarget(station.sim, fresh, profile));
+    CHECK(!holdsProfile(station.sim, profile));
+    checkPauses(station);
+  }
+
+  // A line busy from the start: the reads before the run do not go out. The run ends with no
+  // link, as on a line where the controller does not answer, and has sent nothing.
+  {
+    Station station;
+    station.bus.busy = [](size_t, char, uint16_t) { return true; };
+    const ss::ProgramResult &result = station.run();
+    CHECK_EQ(result.outcome, ss::OUTCOME_NO_LINK);
+    CHECK(!result.wroteAny);
+    CHECK(!result.followUp);
+    CHECK_EQ(station.bus.sent('r') + station.bus.sent('w') + station.bus.sent('c'), 0);
+    CHECK_EQ(station.bus.count('w') + station.bus.count('c'), 0);
+    CHECK(station.commits.empty());
+    CHECK(station.sim.requests.empty());
+    checkPauses(station);
+  }
+
+  // The registers read again after the restart do not go out: they are not confirmed.
+  {
+    Station station;
+    station.bus.busy = [&](size_t, char kind, uint16_t addr) {
+      return kind == 'r' && station.bus.count('c') >= 2 && planAddr(addr);
+    };
+    const ss::ProgramResult &result = station.run();
+    CHECK_EQ(result.outcome, ss::OUTCOME_UNVERIFIED);
+    CHECK_EQ(result.restart, ss::RESTART_DONE);
+    CHECK_EQ(result.notes & ss::NOTE_VERIFY_INCOMPLETE, ss::NOTE_VERIFY_INCOMPLETE);
+    CHECK_EQ(ss::countEntries(result, ss::ENTRY_UNREAD), result.planned - ss::countEntries(result, ss::ENTRY_PENDING));
+    CHECK(holdsProfile(station.sim, profile));
+    checkPauses(station);
   }
 }
 
@@ -9528,6 +9850,7 @@ int main() {
   testFirstRestart();
   testWrites();
   testFinalRestart();
+  testLineNotQuiet();
   testRecovery();
   testSweeps();
   testLimitsLast();

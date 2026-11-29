@@ -95,6 +95,11 @@ namespace sunsaver {
 // Reaching the controller
 // ---------------------------------------------------------------------------------------------
 
+// Any request of a bus, a read too, may come back SSIO_NOT_SENT: the bus did not send it, since
+// the line did not go quiet for it (the client's port sends no request into another frame). It
+// reached no controller, so a run takes nothing from it about the controller: not that it went
+// away to restart, nor that a register was written. The run leaves the line alone for a while, as
+// after a miss, and asks again for as long as its time limit allows.
 class Bus : public Reader {
  public:
   // Writes one register with Modbus function 6, in one request. SSIO_OK when the controller
@@ -164,6 +169,7 @@ inline uint32_t modbusReplyLimitMs(uint16_t timeoutMs) {
 // frame gap first, so a reply to one of this client's requests that comes after its timeout, or
 // after the port's limit, and starts within that gap is over within it at 9600 baud, the slowest
 // a config allows: the gap watched (4 ms), the reply (17 ms at the longest) and the gap after it.
+// A line still not quiet then gets no request: it comes back SSIO_NOT_SENT (see Bus).
 static const uint16_t MODBUS_QUIET_WAIT_MS = 30;
 
 // Restarts the controller. Its acknowledgement may never come: the controller may restart first.
@@ -1232,7 +1238,8 @@ class Programmer {
 
   // One request for a register. FETCH_VALUE with *raw set, FETCH_AGAIN when it was silent and is
   // to be asked once more (the step ends there), FETCH_NONE when it gives no value: the
-  // controller refused it, or it was silent READ_ATTEMPTS times, or once past the time limit.
+  // controller refused it, or it was silent READ_ATTEMPTS times, or once past the time limit. A
+  // request that did not go out (SSIO_NOT_SENT) counts as silent: it gives no value either.
   Fetch fetch(Bus &bus, uint16_t addr, uint16_t *raw) {
     uint16_t word = 0;
     const IoStatus status = bus.readRegister(addr, &word);
@@ -1429,11 +1436,17 @@ class Programmer {
       finish(OUTCOME_NO_LINK);  // nothing has been sent that changes the controller
       return false;
     }
+    const IoStatus status = bus.writeCoil(COIL_RESTART);
+    if (status == SSIO_NOT_SENT) {
+      // The command did not go out: it is no attempt, and a controller that answers after it has
+      // not shown a restart. It goes out after a rest, while the time limit allows (outOfTime()).
+      missed_ = true;
+      return true;
+    }
     ++restartAttempts_;
     result_.probes = 0;
     silent_ = false;
     quiet_ = 0;
-    const IoStatus status = bus.writeCoil(COIL_RESTART);
     if (status == SSIO_REFUSED) {
       restartSettled(RESTART_REFUSED);
       return true;
@@ -1458,6 +1471,16 @@ class Programmer {
       const IoStatus status = bus.readRegister(item(I_ARRAY_FAULT).addr, &word);
       if (status == SSIO_REFUSED) {
         restartSettled(RESTART_UNCONFIRMED);
+      } else if (status == SSIO_NOT_SENT) {
+        // It did not go out, so it shows neither that the controller went away nor that it
+        // answers, and the controller did not leave it unanswered: asked again after a pause,
+        // until the time limit ends the looks as it would after a miss.
+        missed_ = true;
+        if (overdue_) {
+          outOfTime();
+        } else {
+          pauseMs_ = PROBE_GAP_MS;
+        }
       } else if (status != SSIO_OK) {
         missed_ = true;
         silent_ = true;
@@ -1549,9 +1572,16 @@ class Programmer {
     PlanEntry &entry = result_.entries[entry_];
     const uint16_t addr = item(entry.item).addr;
     if (!readingBack_) {
+      const IoStatus status = bus.writeRegister(addr, entry.target);
+      if (status == SSIO_NOT_SENT) {
+        // Nothing was written: the register holds what it held, and the run has not written
+        // unless it had before. It is written after a rest, while the time limit allows.
+        missed_ = true;
+        return true;
+      }
       ++writeAttempts_;
       result_.wroteAny = true;
-      lastWrite_ = bus.writeRegister(addr, entry.target);
+      lastWrite_ = status;
       readingBack_ = true;
       readTries_ = 0;
       if (lastWrite_ != SSIO_OK && lastWrite_ != SSIO_REFUSED) {

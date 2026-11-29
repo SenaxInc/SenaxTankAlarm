@@ -56,7 +56,8 @@ enum IoStatus : uint8_t {
   SSIO_OK = 0,
   SSIO_REFUSED = 1,   // the controller answered with a Modbus exception
   SSIO_NO_REPLY = 2,  // nothing usable came back
-  SSIO_NOT_READ = 3   // not asked
+  SSIO_NOT_READ = 3,  // not asked
+  SSIO_NOT_SENT = 4   // the request did not go out: the line never went quiet for it
 };
 
 class Reader {
@@ -403,8 +404,8 @@ class SnapshotReader {
       uint16_t raw = 0;
       const IoStatus status = bus.readRegister(item(next_).addr, &raw);
       if (status != SSIO_OK && status != SSIO_REFUSED) {
-        // No reply. The step ends here whatever follows, so that the line is quiet for a while
-        // before the next request.
+        // No reply, or no request (SSIO_NOT_SENT). The step ends here whatever follows, so that
+        // the line is quiet for a while before the next request.
         missed_ = true;
         ++misses_;
         if (misses_ > MISSES_PER_PASS) {

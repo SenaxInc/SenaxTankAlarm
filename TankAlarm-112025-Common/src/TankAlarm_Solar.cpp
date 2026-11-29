@@ -195,20 +195,22 @@ static uint32_t modbusFrameGapUs(uint32_t baud) {
 }
 
 // Before a request of charger programming: drops what comes in until the line has been quiet for
-// the frame gap `gapUs`, watched from the call on and counted again from each byte that comes in,
-// or until sunsaver::MODBUS_QUIET_WAIT_MS have passed. ArduinoModbus keeps no silence between two
-// frames, and the RS-485 pre-delay is 0 (startModbusLink()), so a request sent at once after the
-// one before could start inside the silence that ends the reply. And the run rests a Modbus
-// timeout after a request without a reply (ChargerProgramPort::rest()), and the port stops
-// reading a reply once the request's time is up (SolarRS485), but a reply that comes later still
-// may be on the line when the next request is due: sent into it, or without the gap after it, the
-// request would reach the controller cut or run together with its tail. A byte only shows once
-// it is whole, a character after it began, so a line that shows nothing may be carrying one: the
-// wait watches it for a whole gap however long it has been quiet. A reply to this client's
-// requests that starts within that gap is over within the wait; a line that carries more than
-// that (one that never goes quiet) gets the request once the wait is up, so the request still
-// ends within sunsaver::modbusRequestLimitMs(). The poll and the charger check send as they did.
-static void waitForQuietLine(uint32_t gapUs) {
+// the frame gap `gapUs`, watched from the call on and counted again from each byte that comes in.
+// True then; false when sunsaver::MODBUS_QUIET_WAIT_MS pass first. ArduinoModbus keeps no silence
+// between two frames, and the RS-485 pre-delay is 0 (startModbusLink()), so a request sent at
+// once after the one before could start inside the silence that ends the reply. And the run rests
+// a Modbus timeout after a request without a reply (ChargerProgramPort::rest()), and the port
+// stops reading a reply once the request's time is up (SolarRS485), but a reply that comes later
+// still may be on the line when the next request is due: sent into it, or without the gap after
+// it, the request would reach the controller cut or run together with its tail. A byte only shows
+// once it is whole, a character after it began, so a line that shows nothing may be carrying one:
+// the wait watches it for a whole gap however long it has been quiet. A reply to this client's
+// requests that starts within that gap is over within the wait. A line that carries more than
+// that (one that never goes quiet: noise, or another master) gets no request, which would only
+// collide with what is on it: the port answers sunsaver::SSIO_NOT_SENT once the wait is up, within
+// sunsaver::modbusRequestLimitMs(), and the run rests and asks again (sunsaver::Bus). The poll and
+// the charger check send as they did.
+static bool waitForQuietLine(uint32_t gapUs) {
   const uint32_t startUs = (uint32_t)micros();
   const uint32_t boundUs = (uint32_t)sunsaver::MODBUS_QUIET_WAIT_MS * 1000UL;
   uint32_t quietFromUs = startUs;
@@ -223,9 +225,12 @@ static void waitForQuietLine(uint32_t gapUs) {
       quietFromUs = nowUs;
     }
     const uint32_t quietUs = nowUs - quietFromUs;
+    if (quietUs >= gapUs) {
+      return true;
+    }
     const uint32_t waitedUs = nowUs - startUs;
-    if (quietUs >= gapUs || waitedUs >= boundUs) {
-      return;
+    if (waitedUs >= boundUs) {
+      return false;
     }
     uint32_t stepUs = gapUs - quietUs;
     if (stepUs > boundUs - waitedUs) {
@@ -1271,9 +1276,10 @@ class ChargerCheckBus : public sunsaver::Reader {
 // sunsaver::Supervisor::readFunctionChoice()). Before every request it sends, the second request
 // of a read that looks for its function too, it waits until the line has been quiet for the frame
 // gap at `baud` (waitForQuietLine()), since a run that goes well sends its requests with no rest
-// between them, and a reply that came late may still be on the line after a rest. Wherever it
-// feeds the watchdog, before every request and while it rests, it calls `hook` too
-// (SolarManager::setChargerRunHook()).
+// between them, and a reply that came late may still be on the line after a rest. A request the
+// line leaves no such gap for is not sent: it comes back sunsaver::SSIO_NOT_SENT, and starts no
+// line rest, since no reply to it can come. Wherever it feeds the watchdog, before every request
+// and while it rests, it calls `hook` too (SolarManager::setChargerRunHook()).
 class ChargerProgramPort : public sunsaver::Port, private sunsaver::FunctionReader {
  public:
   ChargerProgramPort(uint8_t slaveId, const sunsaver::FunctionChoice &function, uint16_t timeoutMs, uint32_t baud,
@@ -1300,7 +1306,9 @@ class ChargerProgramPort : public sunsaver::Port, private sunsaver::FunctionRead
   sunsaver::IoStatus writeRegister(uint16_t addr, uint16_t raw) override {
     tick();
     KeptPollDiagnostics kept;
-    waitForQuietLine(_gapUs);
+    if (!waitForQuietLine(_gapUs)) {
+      return sunsaver::SSIO_NOT_SENT;
+    }
     drainRS485Rx();
     const SolarRequestLimit limit;
     const unsigned long t0 = millis();
@@ -1315,7 +1323,9 @@ class ChargerProgramPort : public sunsaver::Port, private sunsaver::FunctionRead
   sunsaver::IoStatus writeCoil(uint16_t addr) override {
     tick();
     KeptPollDiagnostics kept;
-    waitForQuietLine(_gapUs);
+    if (!waitForQuietLine(_gapUs)) {
+      return sunsaver::SSIO_NOT_SENT;
+    }
     drainRS485Rx();
     const SolarRequestLimit limit;
     const unsigned long t0 = millis();
@@ -1351,7 +1361,9 @@ class ChargerProgramPort : public sunsaver::Port, private sunsaver::FunctionRead
  private:
   sunsaver::IoStatus readWith(uint8_t function, uint16_t addr, uint16_t *raw) override {
     tick();  // ChargerCheckBus feeds the watchdog as well
-    waitForQuietLine(_gapUs);
+    if (!waitForQuietLine(_gapUs)) {
+      return sunsaver::SSIO_NOT_SENT;
+    }
     return ChargerCheckBus(_slaveId, function).readRegister(addr, raw);
   }
 
