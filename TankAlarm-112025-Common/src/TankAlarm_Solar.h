@@ -532,9 +532,17 @@ public:
   // sunsaver::Supervisor::mayTalk()). A link that does not start costs the duty a try, as a
   // controller that does not answer would, and its result says so (sunsaver::NoLinkPort): the
   // next try comes on the timetable. Returns true when a run talked to it: that held loop() for
-  // the whole run (about 10 seconds, never more than a minute: see sunsaver::RUN_LIMIT_MS; with
-  // the watchdog fed), and the controller may hold other settings now. A charger check under way
-  // is dropped then, and the next poll is due at once.
+  // the whole run, with the watchdog fed, and the controller may hold other settings now. A
+  // charger check under way is dropped then, and the next poll is due at once.
+  //
+  // A run takes about 10 seconds on a line that answers. sunsaver::RUN_LIMIT_MS, a minute, limits
+  // its requests and the rests between them, and is no deadline for this call. A run writes its
+  // journal to flash before its first restart command and before its first write: that counts
+  // towards the minute, and cannot be cut short. It writes it once more with its result, after
+  // its last request, and a link started for a duty is stopped after that. So this can return
+  // later than a minute after it was called, by what flash takes. A caller counts on no time for
+  // what cannot wait: that goes into the hook (setChargerRunHook()), and what came due meanwhile
+  // is done as this returns, by the time that has passed.
   bool serviceChargerProgramming(double epochNow, bool allowed);
 
   // Whether programming would talk to the controller now if the line were free: a run or a look

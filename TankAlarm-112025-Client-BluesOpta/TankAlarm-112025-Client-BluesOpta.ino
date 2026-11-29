@@ -2147,7 +2147,8 @@ void setup() {
     chargerJournal.answeredId = gChargerAnsweredKept;
   }
   gSolarManager.beginChargerProgramming(chargerJournal, saveChargerJournal);
-  // A run holds loop() for up to a minute, and a relay's time does not wait for it.
+  // A run holds loop() for as long as it takes (SolarManager::serviceChargerProgramming()), and a
+  // relay's time does not wait for it.
   gSolarManager.setChargerRunHook(switchOffRelaysTimeUp);
 
   // Initialize battery voltage monitoring
@@ -2891,8 +2892,8 @@ void loop() {
   // For sleep durations longer than the watchdog timeout, we sleep in chunks
   // and kick the watchdog between each chunk to prevent a hardware reset.
   // Not after a pass in which charger programming talked to the charger: that held the pass for
-  // up to a minute, and the next one sends the run's result. A sample that came due meanwhile was
-  // taken as the run returned (serviceChargerProgramming()).
+  // as long as the run took, and the next one sends the run's result. A sample that came due
+  // meanwhile was taken as the run returned (serviceChargerProgramming()).
   if (!programmed) {
     unsigned long sleepMs = getPowerStateSleepMs(gPowerState);
     safeSleep(sleepMs);
@@ -9071,14 +9072,18 @@ static unsigned long sampleIntervalMs() {
   return interval;
 }
 
-// A run holds loop() for up to a minute (sunsaver::RUN_LIMIT_MS; about 10 seconds on a line that
-// answers), and with it the sampling of the monitors, which also decides their alarms. So the
-// run of a request does not start while the next sample is due within that minute: it starts
-// once that sample has been taken. Samples two minutes apart or less leave no such time, and
-// then a run may hold one up, by a minute at most: it is taken as the run returns
-// (takeSampleDueAfterChargerRun()). A look that a run left owed is not held (the
-// charger may wait for its restart), and nothing is held where no sample is due: in hibernation,
-// or without monitors.
+// A run holds loop() for about 10 seconds on a line that answers, and for the minute that its
+// requests may take on one that does not (sunsaver::RUN_LIMIT_MS), or longer by what the writes
+// of its journal to flash take: that minute is no deadline for the run
+// (SolarManager::serviceChargerProgramming()). With loop() it holds the sampling of the monitors,
+// which also decides their alarms. So the run of a request does not start while the next sample
+// is due within that minute: it starts once that sample has been taken. A sample that comes due
+// later than that, during a run that takes longer than the minute, waits for the rest of the run.
+// And samples two minutes apart or less leave no such minute, so then a run may hold one up for
+// as long as it takes. Either way the sample is taken as the run returns
+// (takeSampleDueAfterChargerRun()). A look that a run left owed is not held (the charger may wait
+// for its restart), and nothing is held where no sample is due: in hibernation, or without
+// monitors.
 static bool chargerRunWouldHoldSample() {
   const sunsaver::Supervisor &programming = gSolarManager.chargerProgramming();
   if (!programming.requestWaiting() || programming.dutyOwed() || gConfig.monitorCount == 0 ||
@@ -9130,7 +9135,7 @@ static void restartPulseCountsAfterChargerRun() {
 
 // A sample of the monitors that came due while a charger programming run held loop(), taken as
 // soon as the run returns, with the time it returned: so a run holds a sample up by its own time
-// alone (a minute at most), and not by what the rest of that pass does as well. Not in
+// alone, and not by what the rest of that pass does as well. Not in
 // hibernation, and not without monitors, as at the top of loop(). The pulse counts that the run
 // cut into start again first (restartPulseCountsAfterChargerRun()).
 static void takeSampleDueAfterChargerRun() {
@@ -9188,14 +9193,15 @@ static bool serviceChargerProgramming(unsigned long now, bool allowed) {
       currentEpoch(),
       allowed && !gDfuInProgress && !chargerRunWouldHoldSample() && !relayTimeRunsOutDuringChargerRun());
   if (talked) {
-    // The run held loop() for up to a minute, and its hook (switchOffRelaysTimeUp()) does not run
-    // after its last request. Before anything is reported, a relay whose time ran out goes off,
-    // and what waits for checkRelayMomentaryTimeout() goes out too: the command that switches a
-    // remote relay off and the alarm of a safety timeout. Not in hibernation, where loop() does
-    // not call it either. A run does not start while a relay's time would run out before it ends
-    // (relayTimeRunsOutDuringChargerRun()): this is for a run that took longer than its limit all
-    // the same, with a slow write of its journal to flash, say. A request does not take longer
-    // than the bus says one may (sunsaver::modbusRequestLimitMs()): the RS-485 port cuts it short.
+    // The run held loop() for as long as it took, and its hook (switchOffRelaysTimeUp()) does not
+    // run after its last request. Before anything is reported, a relay whose time ran out goes
+    // off, and what waits for checkRelayMomentaryTimeout() goes out too: the command that switches
+    // a remote relay off and the alarm of a safety timeout. Not in hibernation, where loop() does
+    // not call it either. A run does not start while a relay's time would run out in the time a
+    // run is given (relayTimeRunsOutDuringChargerRun()): this is for a run that took longer than
+    // that all the same, with a slow write of its journal to flash, say. A request does not take
+    // longer than the bus says one may (sunsaver::modbusRequestLimitMs()): the RS-485 port cuts it
+    // short.
     switchOffRelaysTimeUp();
     if (gPowerState != POWER_STATE_CRITICAL_HIBERNATE) {
       checkRelayMomentaryTimeout(millis());
@@ -11857,14 +11863,15 @@ static void checkRelayMomentaryTimeout(unsigned long now) {
   }
 }
 
-// While a charger programming run holds loop() (up to a minute: sunsaver::RUN_LIMIT_MS),
-// checkRelayMomentaryTimeout() does not run. The run calls this before each of its requests and
-// while it rests (SolarManager::setChargerRunHook()): the output of a relay whose time is up goes
-// off at once. The rest waits for checkRelayMomentaryTimeout(), which finds the relay still due
-// and which serviceChargerProgramming() calls as soon as the run returns, with this once more for
-// a relay whose time ran out during the last request: the command that switches a remote relay
-// off and the alarm of a safety timeout, which go through the Notecard, and the relay's
-// bookkeeping.
+// While a charger programming run holds loop() (about a minute on a line that does not answer,
+// and with no deadline: SolarManager::serviceChargerProgramming()), checkRelayMomentaryTimeout()
+// does not run. The run calls this before each of its requests and while it rests
+// (SolarManager::setChargerRunHook()), however long it takes: the output of a relay whose time is
+// up goes off at once. The rest waits for checkRelayMomentaryTimeout(), which finds the relay
+// still due and which serviceChargerProgramming() calls as soon as the run returns, with this
+// once more for a relay whose time ran out during the last request: the command that switches a
+// remote relay off and the alarm of a safety timeout, which go through the Notecard, and the
+// relay's bookkeeping.
 static void switchOffRelaysTimeUp() {
   const unsigned long now = millis();
   for (uint8_t r = 0; r < MAX_RELAYS; r++) {
@@ -11874,16 +11881,19 @@ static void switchOffRelaysTimeUp() {
   }
 }
 
-// The longest a charger programming run holds loop(): its own limit, and room for the journal it
-// writes as it ends.
+// How long a charger programming run is taken to hold loop() at the longest: the limit on its
+// requests, and room for the journal it writes to flash. An allowance, and no limit: a write to
+// flash has none. A run that takes longer is dealt with as it returns
+// (serviceChargerProgramming()).
 #define CHARGER_RUN_HOLD_MS (sunsaver::RUN_LIMIT_MS + 5000UL)
 
-// Whether the time of a relay runs out before a charger programming run that starts now would
-// end (relayTimeUp()). The run then waits until checkRelayMomentaryTimeout() has switched that
-// relay off, a minute or so at most: within a run, the hook (switchOffRelaysTimeUp()) runs
-// between requests only, and one request can hold loop() for twice the Modbus timeout and more
-// (sunsaver::modbusRequestLimitMs()), 8.1 seconds at the longest timeout. Relays go on in loop()
-// alone, never while a run holds it, so no other time runs out during the run.
+// Whether the time of a relay runs out within the time a charger programming run that starts now
+// is given (CHARGER_RUN_HOLD_MS, relayTimeUp()). The run then waits until
+// checkRelayMomentaryTimeout() has switched that relay off, for a minute or so: within a run,
+// the hook (switchOffRelaysTimeUp()) runs between requests only, and one request can hold loop()
+// for twice the Modbus timeout and more (sunsaver::modbusRequestLimitMs()), 8.1 seconds at the
+// longest timeout. Relays go on in loop() alone, never while a run holds it, so no other time
+// runs out during a run that keeps to the time it is given.
 //
 // That counts a relay whose output is off while its time still runs, too: hibernation switches
 // the outputs off and leaves the rest to checkRelayMomentaryTimeout(), which sends the command

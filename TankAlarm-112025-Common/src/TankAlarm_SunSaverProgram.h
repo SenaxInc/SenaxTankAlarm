@@ -848,7 +848,8 @@ static const uint8_t WRITE_ATTEMPTS = 2;       // writes of one register
 static const uint8_t RESTART_ATTEMPTS = 2;     // restart commands that the controller took without restarting
 static const uint8_t READ_ATTEMPTS = 2;        // requests for a register that stays silent
 static const uint8_t VERIFY_MISSES = 3;        // registers in a row without a value end the last reading
-static const uint32_t RUN_LIMIT_MS = 60000;    // no run takes longer than this (see Programmer::step())
+static const uint32_t RUN_LIMIT_MS = 60000;    // a run starts no request that could end later than this after its
+                                               // first step (see Programmer): no deadline for the run's caller
 static const uint8_t RUN_END_TIMEOUTS = 7;     // Modbus timeouts that the shortest safe end of a run may take
 static const uint16_t RUN_END_SLACK_MS = 2000; // and the requests that are answered on its way
 
@@ -892,12 +893,13 @@ enum Commit : uint8_t {
 //   then:  programmer.result(), and programmer.controllerUnknown()
 //
 // It asks for the pauses it needs, and counts requests where it has to give up. It reads the
-// bus's clock for one thing only, its time limit: no run takes longer than RUN_LIMIT_MS, a
-// minute. Once only the time is left that the shortest safe end may need (runCutMs()), the run
-// takes that end: nothing more is written, a register gets one request where it would get two,
-// nothing is read that the end does not need, and the run ends unless it has written. Then the
-// controller still gets one restart command, and when the run cannot see it restart, the client
-// owes it a look (controllerUnknown()). A run on a line that answers takes about 10 seconds.
+// bus's clock for one thing only, its time limit: no request of a run ends later than
+// RUN_LIMIT_MS, a minute, after the run's first step. Once only the time is left that the
+// shortest safe end may need (runCutMs()), the run takes that end: nothing more is written, a
+// register gets one request where it would get two, nothing is read that the end does not need,
+// and the run ends unless it has written. Then the controller still gets one restart command,
+// and when the run cannot see it restart, the client owes it a look (controllerUnknown()). A run
+// on a line that answers takes about 10 seconds.
 //
 // A request can take longer than the Modbus timeout (Bus::requestLimitMs()). So no request
 // starts that could end past the limit, and while a run that writes still owes its last restart
@@ -906,6 +908,12 @@ enum Commit : uint8_t {
 // still than the bus says one may (a line that sends a byte at a time) holds a run past the limit
 // by that much, once: the run then ends at once, and leaves a restart command it has no time for
 // to a later look.
+//
+// The limit is on what a run asks of the bus, and is no deadline for its caller. The time the
+// caller takes between two steps counts towards it as it passes: the pauses, and the record the
+// caller writes in its flash at a commit point. Less is then left for the requests that follow,
+// but the run cannot cut that time short, nor what its caller does once the run has ended (see
+// Supervisor).
 class Programmer {
  public:
   Programmer() { reset(); }
@@ -1794,11 +1802,13 @@ class Programmer {
 // any new request. It is tried as soon as the charger answers, then every 10 minutes, and once a
 // day after three tries, and always on the controller that its run talked to.
 //
-// A run holds the client for as long as it takes: about 10 seconds on a line that answers, and
-// a minute at most (RUN_LIMIT_MS) whatever the Modbus timeout, unless a request takes longer
-// than the bus says one may (see Programmer). Nothing else talks to the controller meanwhile,
-// and the time between the first write and the restart that ends the run is as short as the
-// line allows.
+// A run holds the client for as long as it takes: about 10 seconds on a line that answers. Its
+// requests end within a minute of its first step (RUN_LIMIT_MS) whatever the Modbus timeout,
+// unless one takes longer than the bus says it may (see Programmer). That is no deadline for
+// service(): the journal goes to the store at the run's two commit points, which counts towards
+// the minute and takes what the client's flash takes, and once more with the result, after the
+// last request. Nothing else talks to the controller meanwhile, and the time between the first
+// write and the restart that ends the run is as short as the line allows.
 
 enum JournalPhase : uint8_t { JOURNAL_IDLE = 0, JOURNAL_RESTARTING, JOURNAL_WRITING };
 

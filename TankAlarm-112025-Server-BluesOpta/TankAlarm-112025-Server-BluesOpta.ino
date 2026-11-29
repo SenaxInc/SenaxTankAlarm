@@ -2517,7 +2517,7 @@ if(!p){box.className='empty-state';box.innerHTML='This client has not been asked
 box.className='';let h='';
 const waiting=!!(p.asked&&!p.answered);
 if(waiting){
-h+='<p><span class="cc-verdict cc-none">Waiting</span>Request sent '+esc(when(p.askedAt||p.asked))+'. '+esc(p.fresh?'The client writes the values once it has the config, its clock is set and the charger answers. Its result shows here.':p.old?'It is more than a day old now, so the client refuses it if it gets it. To ask again, save the config with "Write these values to the charger" ticked.':'The server cannot tell its age now: its clock '+(p.fresh===false?'is behind the time it was sent':'is not set')+'. The client acts on it while it is under a day old by its own clock, and its result shows here.')+'</p>';
+h+='<p><span class="cc-verdict cc-none">Waiting</span>Request sent '+esc(when(p.askedAt||p.asked))+'. '+esc(p.fresh?'The client writes the values once it has the config, its clock is set and the charger answers. Its result shows here.':p.old?'It is more than a day old now, so the client refuses it if it gets it. To ask again, save the config with "Write these values to the charger" ticked.':'The server cannot tell its age now: its clock '+(p.fresh===false?'is more than an hour behind the time it was sent':'is not set')+'. The client acts on it while it is no more than a day old by its own clock, and its result shows here.')+'</p>';
 h+='<h3>Values asked for</h3>'+table(null,p.values,true)+'<p class="cc-note">'+esc(p.loadOk?'The request allows current to flow from the LOAD terminals during the run.':'The client refuses to begin while current flows from the LOAD terminals: the request does not allow it.')+'</p>';
 }
 const r=p.result,lk=p.look;
@@ -13319,11 +13319,13 @@ static void handleChargerReport(const char *clientUid, const char *status, JsonD
 //   asked     the id of the newest request sent, 0 = none
 //   askedAt   the server's time when it was asked for
 //   answered  the client has sent a result for it
-//   fresh     a client could still act on it now: under a day old (sunsaver::requestIsFresh())
+//   fresh     a client with this server's time could still act on it now: it is a day old at most
+//             (sunsaver::REQUEST_MAX_AGE_SECONDS) and an hour ahead of this server's clock at most
+//             (sunsaver::REQUEST_MAX_AHEAD_SECONDS), both limits included (sunsaver::requestIsFresh())
 //   old       it is over a day old, so a client refuses it. Both are left out while this server's
 //             clock is not set: it cannot tell then. With neither true, the request is more than an
-//             hour ahead of this server's clock (sunsaver::REQUEST_MAX_AHEAD_SECONDS), which went
-//             back since: a client whose clock is right may still act on it.
+//             hour ahead of this server's clock, which went back since: a client whose clock is
+//             right may still act on it.
 //   loadOk    it allowed current from the LOAD terminals during the run
 //   values    [[label, value], ...]: what it asked for
 //   result    the last result: "req" the request it answers, "at" when that was asked for (when

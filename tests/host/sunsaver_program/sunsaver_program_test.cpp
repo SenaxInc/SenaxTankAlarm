@@ -5224,6 +5224,7 @@ struct Desk : ss::Port, ss::JournalStore, ss::FunctionReader {
   size_t dieAtSave;                 // or to write this journal
   bool dieAfterSave;                // or just after flash took it
   std::function<void()> onDeath;    // what else happens at that moment
+  uint32_t saveMs;                  // how long flash takes to write one journal: the client waits for it
 
   uint64_t clockMs;                 // the client's clock: milliseconds since the test began
   uint64_t bootedAt;                // clockMs when the client started
@@ -5252,6 +5253,7 @@ struct Desk : ss::Port, ss::JournalStore, ss::FunctionReader {
         dieAtRequest(kNever),
         dieAtSave(kNever),
         dieAfterSave(false),
+        saveMs(0),
         clockMs(0),
         bootedAt(0),
         millisAtBoot(0),
@@ -5304,6 +5306,10 @@ struct Desk : ss::Port, ss::JournalStore, ss::FunctionReader {
     const size_t index = saves.size();
     if (index == dieAtSave && !dieAfterSave) {
       die();
+    }
+    if (saveMs > 0) {
+      sim.advance(saveMs);  // the write holds the client, and the controller's time goes on too
+      clockMs += saveMs;
     }
     saves.push_back(journal);
     saveAt.push_back(bus.log.size());
@@ -8482,10 +8488,12 @@ static bool restartFollowsWrites(const std::vector<Asked> &log) {
   return !owed;
 }
 
-// The client's loop is held for the whole of a run: never longer than RUN_LIMIT_MS, whatever the
-// Modbus timeout and however the line behaves. Past the cut only the shortest safe end is left:
-// nothing more is written, a controller that was written to still gets its restart command, and
-// one that may still wait for its restart is owed a later look.
+// The client's loop is held for the whole of a run. No request of a run ends later than
+// RUN_LIMIT_MS after its first step, whatever the Modbus timeout and however the line behaves.
+// Past the cut only the shortest safe end is left: nothing more is written, a controller that was
+// written to still gets its restart command, and one that may still wait for its restart is owed
+// a later look. The limit is on the run's requests: what the client's flash takes for the journal
+// comes on top (see the slow flash below).
 static void testTimeLimit() {
   const ss::Profile profile = ss::lifepo4Profile();
   const SimSunSaver fresh;
@@ -8566,6 +8574,85 @@ static void testTimeLimit() {
     CHECK((desk.reports.back().result.notes & ss::NOTE_TIME_LIMIT) != 0);  // it tells how the run went
     CHECK(!supervisor.dutyOwed());
     CHECK(!editPending(desk.sim));
+  }
+
+  // The limit is on a run's requests, and no deadline for the call that runs it
+  // (Supervisor::service()): the forty-first review. The journal goes to flash before the first
+  // restart command, before the first write and with the result, and the client waits for each
+  // of those writes. The time of the first two counts towards the limit, so less is left for the
+  // requests after them, and none ends past it. The third comes after the last request: the call
+  // returns later than the run's requests ended by that write at least, and later than the limit
+  // when the run came near it. No flash is as slow as these: they show where the time goes.
+  {
+    struct SlowFlash {
+      uint32_t saveMs;   // what flash takes for one journal
+      uint8_t outcome;
+      uint16_t notes;    // besides NOTE_SW1_OFF, which this controller always has
+      int writes;
+      int restarts;
+      bool pastLimit;    // the call returned later than RUN_LIMIT_MS after it began
+    };
+    const SlowFlash kSlowFlash[] = {
+        {0, ss::OUTCOME_PROGRAMMED, 0, 15, 2, false},
+        {3000, ss::OUTCOME_PROGRAMMED, 0, 15, 2, false},
+        // Two writes of the journal take 40 s of the minute: the run still writes and restarts the
+        // controller, and has no time left to read the registers again.
+        {20000, ss::OUTCOME_UNVERIFIED, ss::NOTE_TIME_LIMIT | ss::NOTE_VERIFY_INCOMPLETE, 15, 2, true},
+        // They take 54 s: no write of a register would leave the last restart command its room.
+        {27000, ss::OUTCOME_NO_LINK, ss::NOTE_TIME_LIMIT, 0, 1, true},
+        // The first takes longer than the limit by itself: the restart command is not sent.
+        {70000, ss::OUTCOME_NO_LINK, ss::NOTE_TIME_LIMIT, 0, 0, true},
+    };
+    for (size_t i = 0; i < sizeof(kSlowFlash) / sizeof(kSlowFlash[0]); ++i) {
+      const SlowFlash &slow = kSlowFlash[i];
+      Desk desk;
+      ss::Supervisor supervisor;
+      desk.boot(supervisor);
+      desk.ask(supervisor, kRequestId);
+      desk.notecardDown = true;  // the pass is the run alone: the result waits in the journal
+      desk.saveMs = slow.saveMs;
+      const size_t savesBefore = desk.saves.size();
+      const uint64_t began = desk.clockMs;
+      CHECK(desk.pass(supervisor));
+      const uint64_t took = desk.clockMs - began;
+      const std::vector<Asked> &log = desk.bus.log;
+      CHECK(!log.empty());
+      if (log.empty()) {
+        continue;
+      }
+      const uint64_t span = log.back().end - log.front().at;
+      for (size_t at = 0; at < log.size(); ++at) {
+        CHECK_MSG(log[at].end - log.front().at <= (uint64_t)ss::RUN_LIMIT_MS,
+                  "flash takes %u ms: request %u ended %llu ms into the run", (unsigned)slow.saveMs, (unsigned)at,
+                  (unsigned long long)(log[at].end - log.front().at));
+      }
+      // The call takes the time of its requests and rests, and of every write of the journal.
+      const size_t saves = desk.saves.size() - savesBefore;
+      CHECK_EQ(saves, slow.restarts == 0 ? 2u : 3u);
+      CHECK_MSG(took >= span + slow.saveMs && took <= span + (uint64_t)saves * slow.saveMs,
+                "flash takes %u ms: the call took %llu ms, its requests %llu ms", (unsigned)slow.saveMs,
+                (unsigned long long)took, (unsigned long long)span);
+      CHECK_MSG((took > (uint64_t)ss::RUN_LIMIT_MS) == slow.pastLimit, "flash takes %u ms: the call took %llu ms",
+                (unsigned)slow.saveMs, (unsigned long long)took);
+      CHECK(supervisor.reportDue() && desk.flash.reportDue);
+      const ss::ProgramResult &result = supervisor.report();
+      CHECK_EQ(result.outcome, slow.outcome);
+      CHECK_EQ(result.notes & (uint16_t)~(uint16_t)ss::NOTE_SW1_OFF, slow.notes);
+      CHECK_EQ(desk.bus.count('w'), slow.writes);
+      CHECK_EQ(desk.bus.count('c'), slow.restarts);
+      CHECK_EQ(result.wroteAny, slow.writes != 0);
+      CHECK(!result.followUp && !supervisor.dutyOwed());
+      CHECK(!editPending(desk.sim));
+      CHECK_EQ(holdsProfile(desk.sim, profile), slow.writes != 0);
+      CHECK(slow.writes != 0 || desk.sim.regs == fresh.regs);
+      CHECK(sameJournal(desk.flash, kRequestId, ss::JOURNAL_IDLE));
+      // The request has had its answer, however the run went: the same config again asks nothing.
+      CHECK(!desk.ask(supervisor, kRequestId));
+      desk.saveMs = 0;
+      desk.notecardDown = false;
+      desk.collect(supervisor);
+      CHECK_EQ(desk.reports.size(), 1);
+    }
   }
 
   // The controller never comes back from the first restart command: at a 2 s timeout the time
