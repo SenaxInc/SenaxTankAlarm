@@ -7871,11 +7871,12 @@ static void testTimeLimit() {
     CHECK(reply + giveUp + ss::MODBUS_FRAMES_MS / 2 <= ss::modbusRequestLimitMs((uint16_t)timeout));
   }
   // The wait for a quiet line before a request of a run fits in the half of the frames' allowance
-  // that comes before the port's limit, with room for the drain and the run's hook; a reply to
-  // the client's requests (17 ms at 9600 baud at the longest) and the frame gap after it fit in it.
+  // that comes before the port's limit, with room for the drain and the run's hook; the gap it
+  // watches first (4 ms at 9600 baud), a reply to the client's requests that starts in it (17 ms
+  // at the longest) and the gap after it fit in the wait, with 5 ms to spare.
   CHECK_EQ(ss::MODBUS_QUIET_WAIT_MS, 30u);
   CHECK(ss::MODBUS_QUIET_WAIT_MS + 10u <= ss::MODBUS_FRAMES_MS / 2);
-  CHECK(17u + 5u <= ss::MODBUS_QUIET_WAIT_MS);
+  CHECK(4u + 17u + 4u + 5u <= ss::MODBUS_QUIET_WAIT_MS);
   CHECK_EQ(ss::runRestMs(400), 500u);
   CHECK_EQ(ss::runRestMs(1000), 1000u);
   CHECK_EQ(ss::runRestMs(4000), 4000u);

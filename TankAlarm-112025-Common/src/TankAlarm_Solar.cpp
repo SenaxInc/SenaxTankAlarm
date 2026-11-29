@@ -194,35 +194,24 @@ static uint32_t modbusFrameGapUs(uint32_t baud) {
   return gapUs < 1750UL ? 1750UL : gapUs;
 }
 
-// When the last request on the line ended: its reply was in, or the master gave up on it. Every
-// request notes it. ArduinoModbus keeps no silence between two frames, and the RS-485 pre-delay
-// is 0 (startModbusLink()), so a request sent at once after the one before could start inside
-// the silence that ends the reply. A request of charger programming waits for a quiet line first
-// (waitForQuietLine()); the poll and the charger check send as they did.
-static uint32_t sSolarRequestEndMicros = 0;
-static bool     sSolarRequestEnded = false;
-
-static void noteRequestEnd() {
-  sSolarRequestEndMicros = (uint32_t)micros();
-  sSolarRequestEnded = true;
-}
-
 // Before a request of charger programming: drops what comes in until the line has been quiet for
-// the frame gap `gapUs`, counted from the last byte that came in and from the end of the last
-// request (noteRequestEnd()), or until sunsaver::MODBUS_QUIET_WAIT_MS have passed. The run rests
-// a Modbus timeout after a request without a reply (ChargerProgramPort::rest()), and the port
-// stops reading a reply once the request's time is up (SolarRS485), but a reply that comes later
-// still may be on the line when the next request is due: sent into it, or without the gap after
-// it, the request would reach the controller cut or run together with its tail. Every reply to
-// this client's requests is over within the wait; a line that carries more than that (one that
-// never goes quiet) gets the request once the wait is up, so the request still ends within
-// sunsaver::modbusRequestLimitMs(). A byte only shows once it is whole, a character after it
-// began, so the gap is counted from when the port shows it.
+// the frame gap `gapUs`, watched from the call on and counted again from each byte that comes in,
+// or until sunsaver::MODBUS_QUIET_WAIT_MS have passed. ArduinoModbus keeps no silence between two
+// frames, and the RS-485 pre-delay is 0 (startModbusLink()), so a request sent at once after the
+// one before could start inside the silence that ends the reply. And the run rests a Modbus
+// timeout after a request without a reply (ChargerProgramPort::rest()), and the port stops
+// reading a reply once the request's time is up (SolarRS485), but a reply that comes later still
+// may be on the line when the next request is due: sent into it, or without the gap after it, the
+// request would reach the controller cut or run together with its tail. A byte only shows once
+// it is whole, a character after it began, so a line that shows nothing may be carrying one: the
+// wait watches it for a whole gap however long it has been quiet. A reply to this client's
+// requests that starts within that gap is over within the wait; a line that carries more than
+// that (one that never goes quiet) gets the request once the wait is up, so the request still
+// ends within sunsaver::modbusRequestLimitMs(). The poll and the charger check send as they did.
 static void waitForQuietLine(uint32_t gapUs) {
   const uint32_t startUs = (uint32_t)micros();
   const uint32_t boundUs = (uint32_t)sunsaver::MODBUS_QUIET_WAIT_MS * 1000UL;
-  bool counting = sSolarRequestEnded;
-  uint32_t quietFromUs = sSolarRequestEndMicros;
+  uint32_t quietFromUs = startUs;
   for (;;) {
     bool heard = false;
     while (TANKALARM_SOLAR_RS485.available() > 0) {
@@ -232,10 +221,6 @@ static void waitForQuietLine(uint32_t gapUs) {
     const uint32_t nowUs = (uint32_t)micros();
     if (heard) {
       quietFromUs = nowUs;
-      counting = true;
-    }
-    if (!counting) {
-      return;  // nothing went out since the link started, and nothing came in
     }
     const uint32_t quietUs = nowUs - quietFromUs;
     const uint32_t waitedUs = nowUs - startUs;
@@ -324,7 +309,6 @@ static bool readHoldingRegisters(uint8_t slaveId, uint16_t startAddress, uint8_t
   const SolarRequestLimit limit;
   unsigned long _t0 = millis();
   const int got = ModbusRTUClient.requestFrom(slaveId, HOLDING_REGISTERS, startAddress, count);
-  noteRequestEnd();
   if (!got) {
     captureSolarModbusError(startAddress, (uint16_t)(millis() - _t0));
     return false;
@@ -353,7 +337,6 @@ static bool readInputRegisters(uint8_t slaveId, uint16_t startAddress, uint8_t c
   const SolarRequestLimit limit;
   unsigned long _t0 = millis();
   const int got = ModbusRTUClient.requestFrom(slaveId, INPUT_REGISTERS, startAddress, count);
-  noteRequestEnd();
   if (!got) {
     captureSolarModbusError(startAddress, (uint16_t)(millis() - _t0));
     return false;
@@ -1322,7 +1305,6 @@ class ChargerProgramPort : public sunsaver::Port, private sunsaver::FunctionRead
     const SolarRequestLimit limit;
     const unsigned long t0 = millis();
     const int done = ModbusRTUClient.holdingRegisterWrite(_slaveId, addr, raw);
-    noteRequestEnd();
     if (done == 1) {
       return sunsaver::SSIO_OK;
     }
@@ -1338,7 +1320,6 @@ class ChargerProgramPort : public sunsaver::Port, private sunsaver::FunctionRead
     const SolarRequestLimit limit;
     const unsigned long t0 = millis();
     const int done = ModbusRTUClient.coilWrite(_slaveId, addr, 1);
-    noteRequestEnd();
     if (done == 1) {
       return sunsaver::SSIO_OK;
     }

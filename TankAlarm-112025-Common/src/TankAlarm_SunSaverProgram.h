@@ -160,9 +160,10 @@ inline uint32_t modbusReplyLimitMs(uint16_t timeoutMs) {
 
 // The longest a request of a programming run waits for a quiet line before it is sent
 // (waitForQuietLine() in TankAlarm_Solar.cpp), within the half of MODBUS_FRAMES_MS that the
-// request's limit keeps for the frame gap and the drain. A reply to one of this client's requests
-// that comes after its timeout, or after the port's limit, is over within it at 9600 baud, the
-// slowest a config allows: 17 ms at the longest, and the frame gap of 4 ms after it.
+// request's limit keeps for the frame gap and the drain. The wait watches the line for a whole
+// frame gap first, so a reply to one of this client's requests that comes after its timeout, or
+// after the port's limit, and starts within that gap is over within it at 9600 baud, the slowest
+// a config allows: the gap watched (4 ms), the reply (17 ms at the longest) and the gap after it.
 static const uint16_t MODBUS_QUIET_WAIT_MS = 30;
 
 // Restarts the controller. Its acknowledgement may never come: the controller may restart first.
