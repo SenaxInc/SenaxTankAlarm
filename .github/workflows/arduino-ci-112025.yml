@@ -259,6 +259,19 @@ jobs:
       - name: Fetch ArduinoJson 7.4.3 headers (pinned for the host tests; the firmware jobs install the latest release)
         run: git clone --quiet --depth 1 --branch v7.4.3 https://github.com/bblanchon/ArduinoJson.git "$RUNNER_TEMP/ArduinoJson"
 
+      # tests/host/sunsaver_port builds TankAlarm_Solar.cpp on the libraries the firmware talks to
+      # the charger through. Pinned, like ArduinoJson above, to the releases that suite's Makefile
+      # names; the firmware jobs install the latest release of the two libraries, and the Opta's
+      # core brings its own copy of the API.
+      - name: Fetch ArduinoCore-API 1.5.2, ArduinoRS485 1.1.1 and ArduinoModbus 1.0.9 (pinned for the sunsaver_port host tests)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/arduino-host"
+          git clone --quiet --depth 1 --branch 1.5.2 https://github.com/arduino/ArduinoCore-API.git "$RUNNER_TEMP/arduino-host/ArduinoCore-API"
+          git clone --quiet --depth 1 --branch 1.1.1 https://github.com/arduino-libraries/ArduinoRS485.git "$RUNNER_TEMP/arduino-host/ArduinoRS485"
+          git clone --quiet --depth 1 --branch 1.0.9 https://github.com/arduino-libraries/ArduinoModbus.git "$RUNNER_TEMP/arduino-host/ArduinoModbus"
+
       - name: Build and run host unit tests (each tests/host/<suite>/Makefile)
         shell: bash
         run: |
@@ -272,7 +285,7 @@ jobs:
           for mk in "${suites[@]}"; do
             dir=$(dirname "$mk")
             echo "::group::$dir"
-            make -C "$dir" test ARDUINOJSON_DIR="$RUNNER_TEMP/ArduinoJson/src"
+            make -C "$dir" test ARDUINOJSON_DIR="$RUNNER_TEMP/ArduinoJson/src" ARDUINO_HOST_DIR="$RUNNER_TEMP/arduino-host"
             echo "::endgroup::"
           done
 

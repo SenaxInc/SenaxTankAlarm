@@ -183,6 +183,10 @@ class SolarRequestLimit {
   SolarRequestLimit &operator=(const SolarRequestLimit &) = delete;
 };
 
+#if TANKALARM_SUNSAVER_PROGRAMMING
+// The three functions of the wait for a quiet line. Only a programming run waits so
+// (ChargerProgramPort), and a build without programming leaves them out: nothing in it calls them.
+
 // The silence Modbus RTU wants on the line before a frame (Modbus over Serial Line V1.02,
 // 2.5.1.1): 3.5 characters of 11 bits, as the client sends them (8N2), and at least 1750 us,
 // the figure the standard sets above 19200 baud. In microseconds, rounded up: 4011 at 9600 baud.
@@ -260,6 +264,7 @@ static bool waitForQuietLine(uint32_t gapUs) {
     delayMicroseconds((unsigned int)(stepUs < 50UL ? stepUs : 50UL));
   }
 }
+#endif  // TANKALARM_SUNSAVER_PROGRAMMING
 
 // True while the line rests after a request that got no usable reply (see above).
 static bool solarLineResting() {
