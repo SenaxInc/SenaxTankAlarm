@@ -86,6 +86,19 @@
 // its counters were last reset (vb_min; the highest, vb_max, is 0x0034), and the
 // register table of the SunSaver MPPT MODBUS Specification v11 has nothing at
 // 0x0035 or 0x0036.
+//
+// Charger programming writes a LiFePO4 charging profile and the LVD and LVR into
+// that block when the client's config asks for it (TankAlarm_SunSaverProgram.h
+// has the limits and the procedure, SolarManager::serviceChargerProgramming()
+// below runs it). It is compiled in only with TANKALARM_SUNSAVER_PROGRAMMING set
+// to 1, which stays 0 until a bench run has shown how a real SunSaver takes the
+// writes and the restart. A client built with 0 never writes to the controller:
+// it answers each request with "not built". It does not settle what a run of a
+// build with 1 left owed to the controller either (a restart, a look): that
+// stays in its journal, for a build with 1.
+#ifndef TANKALARM_SUNSAVER_PROGRAMMING
+#define TANKALARM_SUNSAVER_PROGRAMMING 0
+#endif
 
 // ============================================================================
 // Scaling Factors for 12V System
@@ -231,11 +244,11 @@ enum SolarAlertType : uint8_t {
 // voltage readings already attached to telemetry (`v`) and the daily report
 // (`v`/`vs`, plus the solar block's `bv`), all emitted only when a voltage
 // source has data. No alert/SMS fires on this today (user decision
-// 2026-07-02), and firmware does not write charger setpoints over Modbus
-// (the EEPROM custom block is unverified on our bench, wears, needs a
-// controller reset, and temp compensation would defeat a cap anyway). The
-// charger check only reads that block. The constants below are retained for
-// future logic.
+// 2026-07-02), and firmware does not write a charge voltage cap over Modbus
+// (temperature compensation would defeat a cap anyway). The only writes are
+// those of charger programming (see "Stored charge settings" above), which a
+// config has to ask for and which refuses anything but a 12 V system. The
+// constants below are retained for future logic.
 #ifndef OPTA_SUPPLY_ABS_MAX_V
 #define OPTA_SUPPLY_ABS_MAX_V  28.8f  // Opta datasheet: 12-24 VDC +/-20%
 #endif
@@ -315,10 +328,16 @@ struct SolarConfig {
 // ============================================================================
 #ifdef __cplusplus
 
-#include "TankAlarm_SunSaverSettings.h"
+#include "TankAlarm_SunSaverProgram.h"
 
 class SolarManager {
 public:
+  // Writes the journal of charger programming to the client's flash. True only once the file
+  // holds it whole. See beginChargerProgramming().
+  typedef bool (*ChargerJournalWriter)(const sunsaver::Journal &journal);
+  // What the client does while a programming run holds its loop. See setChargerRunHook().
+  typedef void (*ChargerRunHook)();
+
   SolarManager();
   
   // Initialization
@@ -385,8 +404,16 @@ public:
   // Reset daily statistics (call at midnight or report time)
   void resetDailyStats();
 
-  // Force a poll execution on the next opportunity
-  void forcePollSoon() { _lastPollMillis = 0; }
+  // Force a poll execution on the next opportunity: the next poll() is due whatever time it is
+  // given and however long the client has been running. The time may have been taken before this
+  // call: loop() takes its time once a pass, before a config that changes the poll interval is
+  // applied, so a last poll put one interval back from millis() here would not yet be due by it.
+  // Until that poll has run, nothing starts on what the poll before it found: no charger check
+  // (startChargerCheck()), and neither a request of charger programming nor a look owed to the
+  // controller the config names (serviceChargerProgramming()). A turn of charger programming
+  // that talked to the controller asks for a poll so, and that is what this is for there: the
+  // controller may not be as the last poll found it, or not answer any more.
+  void forcePollSoon();
 
   // ---------------------------------------------------------------------------------------
   // Charger check: what the controller has stored (charging profile, LVD and LVR, DIP
@@ -395,8 +422,10 @@ public:
   // ---------------------------------------------------------------------------------------
 
   // Starts a pass over the registers. What an earlier pass read is dropped. Returns false
-  // when no pass can start: the charger is not enabled, or no poll has succeeded yet (the
-  // poll finds out which Modbus function the controller answers).
+  // when no pass can start: the charger is not enabled, the last poll did not succeed (the
+  // poll finds out which Modbus function the controller answers, and whether it answers at
+  // all), or a poll that was asked for has yet to run (forcePollSoon()). A pass that is under
+  // way goes on whatever the polls after its start find: it ends by its own requests.
   bool startChargerCheck();
 
   // Gives up a pass that is under way.
@@ -458,11 +487,127 @@ public:
   void setPackChemistry(uint8_t chemistry) { _packChemistry = chemistry; }
   uint8_t getPackChemistry() const { return _packChemistry; }
 
+  // ---------------------------------------------------------------------------------------
+  // Charger programming: writes a LiFePO4 charging profile and the LVD and LVR into the
+  // controller when the client's config asks for it (sunsaver::Supervisor in
+  // TankAlarm_SunSaverProgram.h decides what is done and when). The client keeps the journal in
+  // its flash and sends the results to the server. None of it is touched by begin() and end(),
+  // which a config change calls to restart the link.
+  //
+  // With TANKALARM_SUNSAVER_PROGRAMMING 0 nothing here sends to the controller: every request
+  // is refused with REFUSE_NOT_BUILT, and serviceChargerProgramming() only writes again a
+  // journal that flash did not take (sunsaver::Supervisor::maintain()). The journal goes on
+  // recording the requests answered and the results that have yet to go out. What it says is
+  // owed to a controller stays in it too: a run that a build with programming left cut short
+  // (how far it came, the controller it talked to and the function it read it with), and the
+  // look owed for a journal that could not be read (sunsaver::cautiousJournal()). Such a build
+  // settles none of that. It is kept for a build with programming, and a controller that waits
+  // for its restart goes on waiting until such a build has looked at it, or a person restarts
+  // it. A build for a platform this class has no RS-485 on does the same, with either value,
+  // except that it refuses every request with REFUSE_NO_CHARGER.
+  // ---------------------------------------------------------------------------------------
+
+  // Once at start, with the journal from flash (sunsaver::cautiousJournal() when the file is
+  // there and cannot be read, sunsaver::emptyJournal() when there is none) and the function that
+  // writes it.
+  void beginChargerProgramming(const sunsaver::Journal &journal, ChargerJournalWriter writer);
+
+  // The duty of a journal kept aside that the start did not take in, because the journal owed a
+  // duty to another controller then (sunsaver::keptDutyLeftOut()): taken once none is owed. See
+  // sunsaver::Supervisor::takeKeptDuty(). False while a duty is owed.
+  bool takeKeptChargerDuty(const sunsaver::Journal &kept, uint32_t check);
+
+  // A run holds loop() for as long as it takes (see serviceChargerProgramming()), and calls
+  // `hook` wherever it feeds the watchdog: before every request and while it rests between them,
+  // at least every 100 ms of a rest. The client does there what cannot wait for the run's end. A
+  // hook must not talk to the charger, and is quick. nullptr for none. It is not called during a
+  // request, nor while the run's journal goes to flash, which holds loop() for as long as the
+  // watchdog lets it, and for as long as flash takes on a client whose watchdog does not run:
+  // what must not come due then keeps the run from starting, by the time a watchdog allows
+  // (sunsaver::runHoldLimitMs()).
+  void setChargerRunHook(ChargerRunHook hook) { _runHook = hook; }
+
+  // A config carried a request. See sunsaver::Supervisor::request(): false for a request that
+  // this client has dealt with already. `askedAt` is when it was asked for (sunsaver::readRequestAt(),
+  // 0 when its id is that time). The request is in flash, or answered, on return.
+  bool requestChargerProgram(uint32_t requestId, const sunsaver::Profile &profile, uint16_t profileErrors,
+                             uint32_t clientRefusals, bool loadCurrentAllowed, double epochNow, uint32_t askedAt = 0);
+
+  // A request that waits is given up (see sunsaver::Supervisor::withdraw()). False when none
+  // waits.
+  bool withdrawChargerProgram(uint32_t refusals, double epochNow);
+
+  // The config is about to name another charger than `controller`: a duty owed to no controller
+  // that the journal names is bound to that one (see sunsaver::Supervisor::bindDuty()). Returns
+  // whether it was. Whether flash took the journal: chargerProgramming().journalUnsaved().
+  bool bindChargerDuty(uint8_t controller);
+
+  // Call from every pass of loop(), whether the charger is enabled or not: a request that waits
+  // runs out of time here too. `allowed` is false while the client must not talk to the
+  // controller (a firmware update is being staged, or a poll has just talked to it). Nothing is
+  // sent while the line rests. A request runs only once a poll has succeeded, and not while one
+  // that was asked for has yet to run (forcePollSoon()), nor while the last request on the link,
+  // one of the charger check say, went without an answer: that one may still be answered, late,
+  // and a run takes the first reply that comes for its own (sunsaver::Line). A run's first
+  // request goes out no sooner than sunsaver::SETTLE_MS after the last request on the link
+  // ended, whoever made it. A duty left by a run that was cut short goes to the controller that
+  // run talked to, whatever the config names now, and is made on its own timetable when no poll
+  // speaks for that controller: with the charger off in the config, a link is started for it and
+  // stopped after it, unless the manager's own is still up (the charger went off by setConfig()
+  // alone): then the duty talks on that link, and it stays up (see
+  // sunsaver::Supervisor::mayTalk()). A link that does not start costs the duty a try, as a
+  // controller that does not answer would, and its result says so (sunsaver::NoLinkPort): the
+  // next try comes on the timetable. Returns true when a run or a look had its turn: that held
+  // loop() for as long as it took, and what came due meanwhile is the caller's to do now. A turn
+  // that talked to the controller held loop() for the whole run, with the watchdog fed, and the
+  // controller may hold other settings now: a charger check under way is dropped then, and the
+  // next poll is due at once (forcePollSoon(): until it has run, no check starts and no request
+  // runs). A look on a link that did not start talked to nobody, and held loop() for what the
+  // writes of its journal took.
+  //
+  // A run takes about 11 seconds on a line that answers. sunsaver::RUN_LIMIT_MS, a minute, limits
+  // its requests and the rests between them, and is no deadline for this call. A run writes its
+  // journal to flash before its first restart command and before its first write: that counts
+  // towards the minute, and cannot be cut short. It writes it once more with its result, after
+  // its last request, and a link started for a duty is stopped after that. So this can return
+  // later than a minute after it was called, by what flash takes. Only a watchdog limits that,
+  // and only one that runs: it is fed here before each request and in each rest of a run, and
+  // nowhere else, so on a client whose watchdog started this returns within
+  // sunsaver::runHoldLimitMs() of the moment it was called, or the watchdog has restarted the
+  // client. On a client without one (its board has none, or it did not start, which the client
+  // warns of on its serial console and then goes on), nothing limits a write to flash, and this
+  // call has no limit either. What must not come due while a run holds loop() keeps it from
+  // starting, by the time a watchdog allows (`allowed`); what can be done between two requests
+  // goes into the hook (setChargerRunHook()); and what came due meanwhile is done as this
+  // returns, by the time that has passed. Where no watchdog runs, the first of these three
+  // counts on a limit that is not there, and the other two are what is left.
+  bool serviceChargerProgramming(double epochNow, bool allowed);
+
+  // Whether programming would talk to the controller now if the line were free: a run or a look
+  // at the controller is due (see sunsaver::Supervisor::wantsLine()), and a poll that answered,
+  // with none asked for since that has yet to run and the last request on the link answered,
+  // lets it talk, where it needs one (sunsaver::Supervisor::wantsPass()). The client's loop then
+  // lets it have the pass after a poll, when every pass is due to poll. False without
+  // programming.
+  bool chargerProgrammingWantsLine(double epochNow) const;
+
+  // The result that waits to be sent (reportDue(), report(), reportRequestId(), reportMillis(),
+  // reportEpoch(), sendEpoch(), resultOnlyInRam()), the journal, and whether a request or a duty
+  // is open.
+  const sunsaver::Supervisor& chargerProgramming() const { return _programming; }
+  // The result that is due is about to go out with the time `sentEpoch`: the time goes into the
+  // journal first (sunsaver::Supervisor::reportSending()). False when flash did not take it.
+  bool chargerProgramReportSending(uint32_t sentEpoch);
+  // The Notecard has the result, sent with the time `sentEpoch` (not the note buffer, which may
+  // drop it: see sunsaver::Supervisor::reportTaken()).
+  void chargerProgramReportTaken(uint32_t sentEpoch);
+
 private:
   SolarConfig _config;
   SolarData _data;
   bool _initialized;
   unsigned long _lastPollMillis;
+  bool _pollForced;          // forcePollSoon(): the next poll() is due, and until it has run pollAnswerStands() is false
   uint8_t _noChargeConsecutivePolls;
   uint8_t _cachedHoldingFC; // Caches whether FC03 (holding) or FC04 (inputs) works: 3 = holding, 4 = inputs, 0 = unknown
   float _floatReferenceV;   // See setFloatReference(). 0 = not known.
@@ -476,8 +621,32 @@ private:
   unsigned long _chargerCheckGapMs;       // the pause before the next one (0 before the first)
   bool _chargerCheckCompleted;
   bool _chargerSettingsRead;
+
+  // Charger programming
+  class JournalFile : public sunsaver::JournalStore {
+   public:
+    JournalFile() : writer(nullptr) {}
+    bool saveJournal(const sunsaver::Journal &journal) override { return writer != nullptr && writer(journal); }
+    ChargerJournalWriter writer;
+  };
+  sunsaver::Supervisor _programming;
+  JournalFile _journalFile;
+  ChargerRunHook _runHook;
+  // The line as programming finds it in a pass (sunsaver::Line), `allowed` as for
+  // serviceChargerProgramming().
+  sunsaver::Line chargerProgramLine(bool allowed) const;
+  // What the last poll found stands for the controller as it is now: the poll found it, with the
+  // Modbus function it answers, and no poll that was asked for since has yet to run
+  // (forcePollSoon()). A charger check starts on that alone, and so does what charger programming
+  // has for the controller the config names. After a turn of programming the answer of the poll
+  // before it is no such thing: a check started on it would go on with its requests after the
+  // poll that follows the turn found no controller.
+  bool pollAnswerStands() const {
+    return _data.lastPollOk && !_pollForced && (_cachedHoldingFC == 3 || _cachedHoldingFC == 4);
+  }
   
   // Modbus communication
+  bool startModbusLink();  // ModbusRTUClient on the RS-485 port, as _config says: false when it does not start
   bool readRegisters();
   float scaleVoltage(uint16_t raw) const;
   float scaleCurrent(uint16_t raw) const;
