@@ -8930,8 +8930,11 @@ static void testText() {
     }
   }
   CHECK(has(ss::noteText(0), "no text for"));
-  // A run cut short by its time limit promises its restart command only where the time allowed it.
-  CHECK(has(ss::noteText(ss::NOTE_TIME_LIMIT), "then the look that follows sends it"));
+  // A run cut short by its time limit promises its restart command only where the time allowed it
+  // and the line was quiet for it, and names the line as a cause as well as a slow charger.
+  CHECK(has(ss::noteText(ss::NOTE_TIME_LIMIT), "when there is time and the line is quiet for it"));
+  CHECK(has(ss::noteText(ss::NOTE_TIME_LIMIT), "otherwise the look that follows sends it"));
+  CHECK(has(ss::noteText(ss::NOTE_TIME_LIMIT), "or the RS-485 line did not go quiet"));
   CHECK(has(ss::noteText(ss::NOTE_NO_LINK), "could not start its RS-485 link"));
   // The bits are where a server of another version expects them.
   CHECK_EQ(ss::REFUSE_PROFILE, 1u);

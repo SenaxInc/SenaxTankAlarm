@@ -194,6 +194,19 @@ static uint32_t modbusFrameGapUs(uint32_t baud) {
   return gapUs < 1750UL ? 1750UL : gapUs;
 }
 
+// Whether a byte is coming in on the RS-485 port now. A byte shows in available() only once it is
+// whole, a character after it began (1.15 ms at 9600 baud). On the Opta, Serial2 is USART3 (RX on
+// PB_11, as the core's pin map gives it), whose BUSY flag the USART sets once it has taken a
+// start bit, within a bit after the line falls, and clears when the byte has come in, whole or
+// not. Reading the flag changes nothing. Elsewhere it is not known: only whole bytes are seen.
+static bool solarLineBusy() {
+#if defined(ARDUINO_OPTA)
+  return (USART3->ISR & USART_ISR_BUSY) != 0UL;
+#else
+  return false;
+#endif
+}
+
 // Before a request of charger programming: drops what comes in until the line has been quiet for
 // the frame gap `gapUs`, watched from the call on and counted again from each byte that comes in.
 // True then; false when sunsaver::MODBUS_QUIET_WAIT_MS pass first. ArduinoModbus keeps no silence
@@ -204,12 +217,15 @@ static uint32_t modbusFrameGapUs(uint32_t baud) {
 // still may be on the line when the next request is due: sent into it, or without the gap after
 // it, the request would reach the controller cut or run together with its tail. A byte only shows
 // once it is whole, a character after it began, so a line that shows nothing may be carrying one:
-// the wait watches it for a whole gap however long it has been quiet. A reply to this client's
-// requests that starts within that gap is over within the wait. A line that carries more than
-// that (one that never goes quiet: noise, or another master) gets no request, which would only
-// collide with what is on it: the port answers sunsaver::SSIO_NOT_SENT once the wait is up, within
-// sunsaver::modbusRequestLimitMs(), and the run rests and asks again (sunsaver::Bus). The poll and
-// the charger check send as they did.
+// the wait watches it for a whole gap however long it has been quiet, and while a byte is coming
+// in (solarLineBusy()) the line is not quiet, so a byte that begins in the last character of the
+// gap holds the request back too. Unseen are only one that begins after the last look, in the
+// time it takes the request's first bit to go out, and on the Opta within the bit the USART takes
+// to see it begin. A reply to this client's requests that starts within that gap is over within
+// the wait. A line that carries more than that (one that never goes quiet: noise, or another
+// master) gets no request, which would only collide with what is on it: the port answers
+// sunsaver::SSIO_NOT_SENT once the wait is up, within sunsaver::modbusRequestLimitMs(), and the run
+// rests and asks again (sunsaver::Bus). The poll and the charger check send as they did.
 static bool waitForQuietLine(uint32_t gapUs) {
   const uint32_t startUs = (uint32_t)micros();
   const uint32_t boundUs = (uint32_t)sunsaver::MODBUS_QUIET_WAIT_MS * 1000UL;
@@ -219,6 +235,9 @@ static bool waitForQuietLine(uint32_t gapUs) {
     while (TANKALARM_SOLAR_RS485.available() > 0) {
       (void)TANKALARM_SOLAR_RS485.read();
       heard = true;
+    }
+    if (solarLineBusy()) {
+      heard = true;  // a byte is coming in
     }
     const uint32_t nowUs = (uint32_t)micros();
     if (heard) {
@@ -236,7 +255,8 @@ static bool waitForQuietLine(uint32_t gapUs) {
     if (stepUs > boundUs - waitedUs) {
       stepUs = boundUs - waitedUs;
     }
-    // Looks again within 50 us, so a byte is seen within 50 us of showing.
+    // Looks again within 50 us, so a byte is seen within 50 us of showing, and one that is coming
+    // in is seen while it does: a character lasts longer, 95 us at 115200 baud.
     delayMicroseconds((unsigned int)(stepUs < 50UL ? stepUs : 50UL));
   }
 }

@@ -737,10 +737,10 @@ inline const char *noteText(uint16_t note) {
       return "The client restarted at the moment the charger restarted. If this Opta is powered from the "
              "charger's LOAD terminals it cannot program the charger: power it from the battery.";
     case NOTE_TIME_LIMIT:
-      return "The charger answered so slowly that the run reached its time limit and was cut short. Past it "
-             "nothing more is written. A charger that was written to is still sent its restart command, "
-             "unless a reply so slow left no time even for that: then the look that follows sends it if the "
-             "charger still waits for it.";
+      return "The run reached its time limit and was cut short: the charger answered slowly, or the RS-485 line "
+             "did not go quiet for the client's requests. Past it nothing more is written. A charger that was "
+             "written to is still sent its restart command when there is time and the line is quiet for it; "
+             "otherwise the look that follows sends it if the charger still waits for it.";
     case NOTE_NOT_ANSWERED:
       return "The charger did not answer when the client looked at it after its own restart, so it is not "
              "known whether the charger waits for a restart.";
@@ -1754,7 +1754,9 @@ class Programmer {
 // Requests, and what a client owes the controller across its own restarts
 // ---------------------------------------------------------------------------------------------
 //
-// A request reaches a client in its config, with an id: the server's time when a person asked.
+// A request reaches a client in its config, with an id and the server's time when a person asked
+// ("at", see requestIsFresh()): the id orders the requests, and is that time unless the server's
+// clock went back.
 // The client may get the same config again, may get it days late, and may lose power at any
 // moment. The Supervisor decides what is done about a request and when. It keeps a journal in
 // the client's flash, so that a restart of the client loses nothing that the controller or a
@@ -1787,9 +1789,10 @@ class Programmer {
 // day after three tries, and always on the controller that its run talked to.
 //
 // A run holds the client for as long as it takes: about 10 seconds on a line that answers, and
-// never longer than RUN_LIMIT_MS, a minute, whatever the Modbus timeout (see Programmer). Nothing
-// else talks to the controller meanwhile, and the time between the first write and the restart
-// that ends the run is as short as the line allows.
+// a minute at most (RUN_LIMIT_MS) whatever the Modbus timeout, unless a request takes longer
+// than the bus says one may (see Programmer). Nothing else talks to the controller meanwhile,
+// and the time between the first write and the restart that ends the run is as short as the
+// line allows.
 
 enum JournalPhase : uint8_t { JOURNAL_IDLE = 0, JOURNAL_RESTARTING, JOURNAL_WRITING };
 

@@ -367,9 +367,13 @@ inline void describeReport(const Snapshot &snapshot, const Evaluation &evaluatio
 //   absorbV, floatV, hvdV, hvrV, lvdV, lvrV   volts, with two decimals at most
 //   absorbMin                                 whole minutes
 //   loadOk                                    true: current may flow from the LOAD terminals during the run
-//   req                                       the id of the request: the server's time when a person asked for
-//                                             the values to be written. Without it they are only kept.
-// The server sets "req", and takes out one that came from a browser.
+//   req                                       the id of the request, which orders the requests: the server's time
+//                                             when a person asked for the values to be written, or one more than
+//                                             the last id when the server's clock went back since. Without it
+//                                             they are only kept.
+//   at                                        the server's time when a person asked: the client judges the
+//                                             request's age by it (readRequestAt()), and by req without it.
+// The server sets "req" and "at", and takes out those that came from a browser.
 
 // One voltage of a request, in hundredths of a volt. A number that could be no voltage becomes
 // one that every limit refuses.
