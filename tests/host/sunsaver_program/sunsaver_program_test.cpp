@@ -211,6 +211,10 @@ static int harmTemp(double celsius) {
   return 0;
 }
 
+// How often a bus of these tests told a run or a look that its line had yet to settle
+// (TestBus::settleMs()): that one began with a pause.
+static long gStartsHeld = 0;
+
 // The Bus of these tests. It keeps a list of what was asked, lets a test act just before a
 // request goes out, and looks at the controller's memory before every request: the settings
 // must be in order at every moment of a run, not only at its end.
@@ -236,6 +240,42 @@ struct TestBus : ss::Bus {
   Harm harmAfter;
   long harmful;
   std::string firstHarm;
+  // Replies that come late, as the client's port would hand them to a run. Where lateBy gives a
+  // time for a request, the controller carries the request out as always, and its reply reaches
+  // the client that long after the request went out: after the request was given up, when that
+  // is more than the Modbus timeout. Replies come in the order of their requests, so a reply
+  // that is held back holds back those behind it, and they follow it promptMs apart. What comes
+  // while no request waits is dropped: the port drops it before it sends. A request that waits
+  // takes the first reply that comes within its timeout for its own, as ArduinoModbus does when
+  // it is a reply of its kind: to a read any register's word, to a write any acknowledgement.
+  // A reply of another kind answers nothing: ArduinoModbus then sleeps for a timeout, drops what
+  // has come by then, and the request ends without a reply.
+  std::function<uint32_t(size_t index, char kind, uint16_t addr)> lateBy;
+  uint32_t promptMs;
+  struct Owed {
+    char kind;
+    uint16_t addr;
+    uint16_t word;
+    ss::IoStatus status;
+    uint64_t due;  // the simulator's clock when it reaches the client
+    size_t index;  // of its request, in the log
+  };
+  std::deque<Owed> owed;        // the replies on their way, in the order of their requests
+  std::vector<size_t> strayed;  // the requests that took a reply to another request for their own,
+  std::vector<size_t> misread;  // and of those, the reads that took the word of another register
+  // What the client's port tells a run at its first step (settleMs()): how much is left of
+  // SETTLE_MS since the last request on the line ended, whoever made it. Here that is the last
+  // request of this bus that went out, a run's or a look's, or one that a test says another
+  // talker made, the poll's say (otherTalked, and otherEndedAt on the simulator's clock).
+  // Requests before settleFrom do not count: the client has restarted since, and its port knows
+  // of none. settleSays, when not 0, is what the bus tells whatever the clock reads. settleTold
+  // keeps its last answer, and settleAsked counts them.
+  bool otherTalked;
+  uint64_t otherEndedAt;
+  size_t settleFrom;
+  uint16_t settleSays;
+  uint16_t settleTold;
+  long settleAsked;
 
   TestBus(SimSunSaver &s, ModbusMaster &m)
       : sim(s),
@@ -246,7 +286,14 @@ struct TestBus : ss::Bus {
         stretchFrom((size_t)-1),
         overrunMs(0),
         watchHarm(false),
-        harmful(0) {}
+        harmful(0),
+        promptMs(10),
+        otherTalked(false),
+        otherEndedAt(0),
+        settleFrom(0),
+        settleSays(0),
+        settleTold(0),
+        settleAsked(0) {}
 
   ss::IoStatus readRegister(uint16_t addr, uint16_t *raw) override {
     if (notSent('r', addr, 0)) {
@@ -255,10 +302,7 @@ struct TestBus : ss::Bus {
     const uint64_t at = announce('r', addr);
     uint16_t word = 0;
     const MbResult result = master.readRegisters(slave, function, addr, 1, &word);
-    if (result.status == MB_OK) {
-      *raw = word;
-    }
-    return noted('r', addr, 0, at, result);
+    return noted('r', addr, 0, at, result, word, raw);
   }
 
   ss::IoStatus writeRegister(uint16_t addr, uint16_t raw) override {
@@ -282,6 +326,46 @@ struct TestBus : ss::Bus {
   uint16_t timeoutMs() const override { return (uint16_t)master.responseTimeoutMs; }
   // The client's port is ArduinoModbus: the tests hold a run to what that may take.
   uint32_t requestLimitMs() const override { return ss::modbusRequestLimitMs(timeoutMs()); }
+  // And it tells a run how long the line is to be left alone before its first request.
+  uint16_t settleMs() override {
+    ++settleAsked;
+    settleTold = settleSays;
+    uint64_t ended = 0;
+    if (settleSays == 0 && lastEnded(log.size(), &ended)) {
+      const uint64_t now = sim.elapsedMs();
+      if (now < ended + ss::SETTLE_MS) {
+        settleTold = (uint16_t)(ended + ss::SETTLE_MS - now);
+      }
+    }
+    gStartsHeld += settleTold != 0 ? 1 : 0;
+    return settleTold;
+  }
+  // When the last request on the line ended before the request at `index` of the log, as the
+  // client's port knows it. False when it knows of none.
+  bool lastEnded(size_t index, uint64_t *ended) const {
+    bool talked = otherTalked;
+    *ended = otherEndedAt;
+    for (size_t i = index; i-- > settleFrom;) {
+      if (log[i].status != ss::SSIO_NOT_SENT) {  // one that did not go out is no request on the line
+        if (!talked || log[i].end > *ended) {
+          *ended = log[i].end;
+        }
+        talked = true;
+        break;
+      }
+    }
+    return talked;
+  }
+  // The first request of a run or a look, at `index` of the log, went out on a line that had
+  // settled: SETTLE_MS at least after the request before it ended.
+  void checkSettledAt(size_t index) const {
+    uint64_t ended = 0;
+    if (index < log.size() && lastEnded(index, &ended)) {
+      CHECK_MSG(log[index].at >= ended + ss::SETTLE_MS,
+                "request %u began a run %lld ms after the request before it on the line ended", (unsigned)index,
+                (long long)log[index].at - (long long)ended);
+    }
+  }
 
   size_t count(char kind) const {
     size_t n = 0;
@@ -349,12 +433,69 @@ struct TestBus : ss::Bus {
     return sim.elapsedMs();
   }
 
-  ss::IoStatus noted(char kind, uint16_t addr, uint16_t value, uint64_t at, const MbResult &result) {
+  void waitUntil(uint64_t when) {
+    if (sim.elapsedMs() < when) {
+      sim.advance((uint32_t)(when - sim.elapsedMs()));
+    }
+  }
+
+  // What the request at the end of the log gets back with the replies of lateBy on the line.
+  // `status` and `*word` are the controller's own answer to it, and become what the client's
+  // port hands the run.
+  ss::IoStatus received(char kind, uint16_t addr, uint64_t at, ss::IoStatus status, uint16_t *word) {
+    const size_t index = log.size();
+    while (!owed.empty() && owed.front().due <= at) {
+      owed.pop_front();  // it came while nothing waited
+    }
+    const uint32_t late = lateBy(index, kind, addr);
+    if (owed.empty() && late == 0) {
+      return status;  // nothing is on its way, and its own answer comes as always
+    }
+    if (status == ss::SSIO_OK || status == ss::SSIO_REFUSED) {
+      Owed own = {kind, addr, *word, status, late != 0 ? at + late : sim.elapsedMs(), index};
+      if (!owed.empty() && own.due < owed.back().due + promptMs) {
+        own.due = owed.back().due + promptMs;  // behind the replies before it
+      }
+      owed.push_back(own);
+    }
+    const uint64_t deadline = at + timeoutMs();
+    if (owed.empty() || owed.front().due > deadline) {
+      waitUntil(deadline);
+      return ss::SSIO_NO_REPLY;
+    }
+    const Owed first = owed.front();
+    waitUntil(first.due);
+    if (first.kind != kind) {
+      waitUntil(first.due + timeoutMs());
+      while (!owed.empty() && owed.front().due <= sim.elapsedMs()) {
+        owed.pop_front();
+      }
+      return ss::SSIO_NO_REPLY;
+    }
+    owed.pop_front();
+    if (first.index != index) {
+      strayed.push_back(index);
+      if (kind == 'r' && first.addr != addr) {
+        misread.push_back(index);
+      }
+    }
+    *word = first.word;
+    return first.status;
+  }
+
+  ss::IoStatus noted(char kind, uint16_t addr, uint16_t value, uint64_t at, const MbResult &result, uint16_t word = 0,
+                     uint16_t *raw = nullptr) {
     ss::IoStatus status = ss::SSIO_NO_REPLY;
     if (result.status == MB_OK) {
       status = ss::SSIO_OK;
     } else if (result.status == MB_EXCEPTION) {
       status = ss::SSIO_REFUSED;
+    }
+    if (lateBy) {
+      status = received(kind, addr, at, status, &word);
+    }
+    if (status == ss::SSIO_OK && raw != nullptr) {
+      *raw = word;
     }
     if (log.size() >= stretchFrom) {
       // libmodbus sleeps for a response timeout after such a reply: the request takes the most
@@ -385,6 +526,9 @@ struct Station {
   std::vector<uint8_t> commits;  // the Commit points the run waited at
   unsigned steps;
   bool finished;
+  long settles;                  // steps that ended on the first answer after a request without a reply
+  long askedAgain;               // and of those, the ones whose register was then asked again: no value was taken
+  long startsHeld;               // runs and looks whose first step made no request: the line had yet to settle
 
   explicit Station(double voltsNumerator = 100.0, double settingsNumerator = 0.0)
       : sim(voltsNumerator, settingsNumerator),
@@ -394,19 +538,130 @@ struct Station {
         gapMs(250),
         refuseAt(ss::COMMIT_NONE),
         steps(0),
-        finished(false) {
+        finished(false),
+        settles(0),
+        askedAgain(0),
+        startsHeld(0) {
     sim.configure(9600, MB_8N2);
   }
 
+  // What the requests from `from` up to `index` leave owed at the request at `index`, which was
+  // answered. `*owed`: one of them went out and got no reply, and none has been answered since.
+  // `*other`: the answer, to a read, may be the reply to one of those that tells nothing of its
+  // register now: a read of another register, or a read from before a write or a restart
+  // command that got no reply either. A request that did not go out changes nothing.
+  void owedAt(size_t from, size_t index, bool *owed, bool *other) const {
+    *owed = false;
+    *other = false;
+    size_t first = index;
+    while (first > from &&
+           (bus.log[first - 1].status == ss::SSIO_NO_REPLY || bus.log[first - 1].status == ss::SSIO_NOT_SENT)) {
+      --first;
+    }
+    const bool read = bus.log[index].kind == 'r';
+    bool readOwed = false;
+    for (size_t i = first; i < index; ++i) {
+      if (bus.log[i].status == ss::SSIO_NOT_SENT) {
+        continue;
+      }
+      *owed = true;
+      if (bus.log[i].kind != 'r') {
+        *other = *other || (read && readOwed);
+      } else {
+        readOwed = true;
+        *other = *other || (read && bus.log[i].addr != bus.log[index].addr);
+      }
+    }
+  }
+
   // Steps the programmer until no run is under way.
-  void drive() {
+  //
+  // The first answer since a request went without a reply may be the reply to that request, come
+  // late, and the reply to the request it answered then comes next. So that answer ends its step,
+  // and the run asks for a pause of SETTLE_MS at least before its next request. And when a read
+  // of another register is among the requests that went unanswered, the answer may be that
+  // register's word: the run asks the same register once more, after the pause, and takes its
+  // value from that. Past its cut (NOTE_TIME_LIMIT) a run does neither: it takes the shortest
+  // way to its end. A pause that falls on a commit point comes with the step after go().
+  //
+  // And a run, a recovery or a look that takes a run up again begins on a line that has settled.
+  // Its first step asks the bus how much longer the line is to be left alone, and it asks once.
+  // Where the bus tells a time, that step makes no request, and the run asks for a pause of that
+  // long, SETTLE_MS at most. `fromStart` is false for a run that a test has stepped already.
+  void drive(bool fromStart = true) {
     finished = false;
+    const long toldBefore = bus.settleAsked;
+    const size_t from = bus.log.size();  // what went before is another run's, or a look's
+    bool settleKept = false;             // the pause is still to come: the run waited at a commit point
+    bool sameAgain = false;              // the next request has to ask sameAddr again
+    uint16_t sameAddr = 0;
     for (unsigned guard = 0; guard < 4000 && !finished; ++guard) {
       const size_t had = bus.log.size();
       const bool ended = programmer.step(bus, budget);
       ++steps;
       const size_t made = bus.log.size() - had;
       CHECK_MSG(made <= budget, "a step made %u requests with a budget of %u", (unsigned)made, (unsigned)budget);
+      if (guard == 0 && fromStart) {
+        CHECK_MSG(bus.settleAsked - toldBefore == 1, "the first step asked the bus %ld times how long the line is to settle",
+                  bus.settleAsked - toldBefore);
+        if (bus.settleTold != 0) {
+          const uint16_t want = bus.settleTold < ss::SETTLE_MS ? bus.settleTold : ss::SETTLE_MS;
+          CHECK_MSG(made == 0 && !ended && !programmer.missed() && programmer.awaiting() == ss::COMMIT_NONE &&
+                        programmer.pauseMs() == want,
+                    "the line was to settle for %u ms more: the first step made %u requests and asked for a pause of "
+                    "%u ms",
+                    (unsigned)bus.settleTold, (unsigned)made, (unsigned)programmer.pauseMs());
+          ++startsHeld;
+        }
+      }
+      const bool pastCut = (programmer.result().notes & ss::NOTE_TIME_LIMIT) != 0;
+      if (settleKept) {
+        settleKept = false;
+        if (!pastCut && !ended) {
+          CHECK_MSG(made == 0 && programmer.pauseMs() >= ss::SETTLE_MS,
+                    "the step after a commit point made %u requests and asked for a pause of %u ms: the answer before "
+                    "it was the first since a request without a reply",
+                    (unsigned)made, (unsigned)programmer.pauseMs());
+        }
+      }
+      if (sameAgain && made > 0) {
+        sameAgain = false;
+        if (!pastCut) {
+          CHECK_MSG(bus.log[had].kind == 'r' && bus.log[had].addr == sameAddr,
+                    "request %u is %c 0x%04X: 0x%04X was to be asked again, its first answer may have been another "
+                    "register's",
+                    (unsigned)had, bus.log[had].kind, bus.log[had].addr, sameAddr);
+          ++askedAgain;
+        }
+      }
+      for (size_t i = had; i < bus.log.size(); ++i) {
+        if (bus.log[i].status != ss::SSIO_OK && bus.log[i].status != ss::SSIO_REFUSED) {
+          continue;
+        }
+        bool owed = false;
+        bool other = false;
+        owedAt(from, i, &owed, &other);
+        if (!owed || pastCut) {
+          continue;
+        }
+        ++settles;
+        CHECK_MSG(i + 1 == bus.log.size(),
+                  "request %u is the first answered since one without a reply, and the step went on", (unsigned)i);
+        if (ended) {
+          continue;
+        }
+        if (programmer.awaiting() != ss::COMMIT_NONE) {
+          settleKept = true;
+        } else {
+          CHECK_MSG(programmer.pauseMs() >= ss::SETTLE_MS,
+                    "request %u is the first answered since one without a reply, and the run asks for a pause of %u ms",
+                    (unsigned)i, (unsigned)programmer.pauseMs());
+        }
+        if (other) {
+          sameAgain = true;
+          sameAddr = bus.log[i].addr;
+        }
+      }
       // A request that got no reply ends its step, and the programmer says so. So does one that
       // did not go out.
       for (size_t i = had; i + 1 < bus.log.size(); ++i) {
@@ -425,6 +680,7 @@ struct Station {
         CHECK_EQ(bus.log.size(), waitingAt);
         if (refuseAt == programmer.awaiting()) {
           programmer.refuse(ss::REFUSE_JOURNAL);
+          settleKept = false;  // the run has ended
         } else {
           programmer.go();
         }
@@ -445,6 +701,11 @@ struct Station {
     }
     CHECK_MSG(finished, "the run did not end within %u steps", steps);
     CHECK(!programmer.active());
+    CHECK_MSG(bus.settleAsked - toldBefore == (fromStart ? 1 : 0),
+              "the run asked the bus %ld times how long the line is to settle", bus.settleAsked - toldBefore);
+    if (fromStart) {
+      bus.checkSettledAt(from);
+    }
   }
 
   const ss::ProgramResult &run(const ss::Profile &profile = ss::lifepo4Profile(), bool loadCurrentAllowed = true) {
@@ -1618,7 +1879,7 @@ static void testRefusals() {
     CHECK_EQ(lower.run().refusals, ss::REFUSE_SCALE_UNPROVEN | ss::REFUSE_BATTERY_LOW);
   }
 
-  // A register the run needs gives no value: the controller refuses it, or stays silent.
+  // A register the run needs gives no value: the controller refuses it.
   {
     const uint16_t needed[] = {A_ER_ICOMP, A_EV_LVD, A_EV_EQ2, 0x0025, 0x000C, A_ARRAY_FAULT, A_LOAD_FAULT};
     for (size_t i = 0; i < sizeof(needed) / sizeof(needed[0]); ++i) {
@@ -1631,6 +1892,9 @@ static void testRefusals() {
                 (unsigned long)result.refusals);
       checkNothingSent(station, fresh);
     }
+    // One that stays silent is no refusal. The run ends at the first read that gets no reply,
+    // and asks no register a second time: a reply that came late would be taken for the second
+    // request's, and that request's for the next register's (testLateReplies()).
     Station silent;
     silent.bus.before = [&](size_t, char, uint16_t addr) {
       if (addr == A_EV_LVR) {
@@ -1638,9 +1902,12 @@ static void testRefusals() {
       }
     };
     const ss::ProgramResult &result = silent.run();
-    CHECK_EQ(result.outcome, ss::OUTCOME_REFUSED);
-    CHECK_EQ(result.refusals, ss::REFUSE_NOT_READ);
-    CHECK_EQ(silent.bus.count('r', A_EV_LVR), 2);
+    CHECK_EQ(result.outcome, ss::OUTCOME_NO_LINK);
+    CHECK_EQ(result.refusals, 0);
+    CHECK_EQ(result.planned, 0);
+    CHECK_EQ(silent.bus.count('r', A_EV_LVR), 1);
+    CHECK_EQ(silent.bus.log.back().addr, A_EV_LVR);
+    CHECK_EQ(silent.bus.log.back().status, ss::SSIO_NO_REPLY);
     checkNothingSent(silent, fresh);
     checkPauses(silent);
   }
@@ -1702,7 +1969,7 @@ static void testRefusals() {
     CHECK_EQ(result.refusals, 0);
     CHECK_EQ(result.planned, 0);
     CHECK_EQ(result.seen, 0);
-    CHECK_EQ(station.bus.log.size(), ss::SnapshotReader::MISSES_PER_PASS + 1);
+    CHECK_EQ(station.bus.log.size(), 1);  // the first read without a reply ends the run
     checkPauses(station);
     station.sim.powered = true;
     checkNothingSent(station, fresh);
@@ -1712,6 +1979,7 @@ static void testRefusals() {
     station.bus.before = [&](size_t index, char, uint16_t) { station.sim.powered = index < 30; };
     const ss::ProgramResult &result = station.run();
     CHECK_EQ(result.outcome, ss::OUTCOME_NO_LINK);
+    CHECK_EQ(station.bus.log.size(), 31);
     station.sim.powered = true;
     checkNothingSent(station, fresh);
   }
@@ -3018,7 +3286,7 @@ static void testFinalRestart() {
     CHECK(!station.programmer.step(station.bus, 4));
     CHECK(!station.programmer.resume());
     CHECK_EQ(station.bus.log.size(), 4);
-    station.drive();
+    station.drive(false);  // stepped once already
     CHECK_EQ(station.programmer.result().outcome, ss::OUTCOME_PROGRAMMED);
     CHECK(!station.programmer.resume());
     CHECK(station.programmer.ended());
@@ -3846,8 +4114,12 @@ static void testSweeps() {
   const SimSunSaver fresh;
   const size_t length = quietRun().size();
 
-  // One frame lost or damaged, at any request: the run still ends as programmed.
+  // One frame lost or damaged, at any request. Among the run's first reads, a request that gets
+  // no reply for it ends the run there, with nothing sent that changes the controller, and the
+  // run asked for again ends as programmed. From the first restart command on, the run still
+  // ends as programmed.
   {
+    long endedAtARead = 0;
     const struct {
       SimSunSaver::Fault fault;
       const char *name;
@@ -3866,6 +4138,23 @@ static void testSweeps() {
         watchHarm(station, profile);
         failAt(station, at, kinds[k].fault);
         const ss::ProgramResult &result = station.run();
+        if (at < ss::ITEM_COUNT && at < station.bus.log.size() && station.bus.log[at].status == ss::SSIO_NO_REPLY) {
+          ++endedAtARead;
+          CHECK_MSG(result.outcome == ss::OUTCOME_NO_LINK, "%s at request %u: the run ended as %s", kinds[k].name,
+                    (unsigned)at, ss::outcomeName(result.outcome));
+          CHECK_MSG(station.bus.log.size() == at + 1, "%s at request %u: %u requests", kinds[k].name, (unsigned)at,
+                    (unsigned)station.bus.log.size());
+          CHECK_EQ(result.refusals, 0);
+          CHECK_EQ(result.planned, 0);
+          checkNothingSent(station, fresh);
+          checkLeftSafe(station, fresh, profile, kinds[k].name, at);
+          checkPauses(station);
+          const ss::ProgramResult &again = station.run();
+          CHECK_MSG(again.outcome == ss::OUTCOME_PROGRAMMED, "%s at request %u: asked for again, the run ended as %s",
+                    kinds[k].name, (unsigned)at, ss::outcomeName(again.outcome));
+          checkLeftSafe(station, fresh, profile, kinds[k].name, at);
+          continue;
+        }
         CHECK_MSG(result.outcome == ss::OUTCOME_PROGRAMMED, "%s at request %u: the run ended as %s", kinds[k].name,
                   (unsigned)at, ss::outcomeName(result.outcome));
         CHECK_MSG(result.restart == ss::RESTART_DONE && !editPending(station.sim), "%s at request %u: restart %u",
@@ -3876,6 +4165,8 @@ static void testSweeps() {
         checkPauses(station);
       }
     }
+    // Every kind but the wrong echo, which only an acknowledgement can carry, at every first read.
+    CHECK_EQ(endedAtARead, (long)(sizeof(kinds) / sizeof(kinds[0]) - 1) * ss::ITEM_COUNT);
   }
 
   // Two requests lost in a row. The run may end in several ways, and in none of them is the
@@ -3904,12 +4195,15 @@ static void testSweeps() {
     CHECK_EQ(outcomes[ss::OUTCOME_INTERRUPTED], 0);
     CHECK_EQ(outcomes[ss::OUTCOME_VERIFY_FAILED], 0);
     CHECK_EQ(outcomes[ss::OUTCOME_RESTART_FAILED], 0);  // taken up again, it ends as programmed
-    // A needed register silent twice before the run: refused. A register silent twice after its
-    // write: stopped. The fault word silent twice after the first restart: no link.
-    CHECK(outcomes[ss::OUTCOME_REFUSED] >= 17);
+    // One of the run's first reads silent: no link, at the first silence. A register silent
+    // twice after its write: stopped. The fault word silent twice after the first restart: no
+    // link. A register silent twice in the last reading: unverified. Everywhere else the run
+    // ends as programmed, and no register is refused for its silence.
+    CHECK_EQ(outcomes[ss::OUTCOME_REFUSED], 0);
     CHECK_EQ(outcomes[ss::OUTCOME_STOPPED], 15);
-    CHECK_EQ(outcomes[ss::OUTCOME_NO_LINK], 1);
-    CHECK(outcomes[ss::OUTCOME_PROGRAMMED] > 40);
+    CHECK_EQ(outcomes[ss::OUTCOME_NO_LINK], ss::ITEM_COUNT + 1);
+    CHECK_EQ(outcomes[ss::OUTCOME_UNVERIFIED], ss::PLAN_ENTRIES);
+    CHECK_EQ(outcomes[ss::OUTCOME_PROGRAMMED], (long)length - ss::ITEM_COUNT - 16 - ss::PLAN_ENTRIES);
   }
 
   // The controller loses its power at any request, for good as far as the run can tell. When it
@@ -3993,6 +4287,933 @@ static void testSweeps() {
               station.bus.firstHarm.c_str());
     CHECK_MSG(harmBeyond(harmOf(station.sim.regs), station.bus.harmBefore, station.bus.harmAfter).empty(),
               "client gone at %u: left worse for the battery", (unsigned)at);
+  }
+}
+
+// ============================================================================
+// Replies that come late
+// ============================================================================
+// A Modbus reply does not say which register it answers. One that comes after its request was
+// given up is taken for the answer to the request that waits then, and that request's own reply
+// for the answer to the next: the client's port cannot tell them apart (TestBus::lateBy is such
+// a port). So a run ends, with nothing written, at the first of its first reads that gets no
+// reply. From its first restart command on it pauses after the first answer that follows a
+// request without one, and takes no value from that answer when it may tell nothing of the
+// register asked for as it is now. Station::drive() checks the pause and the second request in
+// every run of this suite.
+
+// The reply to the request at `at` reaches the client `ms` after the request went out.
+static void lateAt(Station &station, size_t at, uint32_t ms) {
+  station.bus.lateBy = [at, ms](size_t index, char, uint16_t) { return index == at ? ms : 0u; };
+}
+
+// No read gave the run the word of another register: wherever the bus handed one out, the run
+// asked for that register again, and went by the second answer.
+static void checkNoWordTaken(const Station &station, size_t at, uint32_t lateMs) {
+  for (size_t i = 0; i < station.bus.misread.size(); ++i) {
+    const size_t index = station.bus.misread[i];
+    const bool again = index + 1 < station.bus.log.size() && station.bus.log[index + 1].kind == 'r' &&
+                       station.bus.log[index + 1].addr == station.bus.log[index].addr &&
+                       station.bus.log[index + 1].at - station.bus.log[index].end >= ss::SETTLE_MS;
+    CHECK_MSG(again,
+              "a reply %u ms late at request %u: request %u took the word of another register, and the run did not "
+              "ask again after a pause",
+              (unsigned)lateMs, (unsigned)at, (unsigned)index);
+  }
+}
+
+static void testLateReplies() {
+  const ss::Profile profile = ss::lifepo4Profile();
+  const SimSunSaver fresh;
+  const Sequence quiet = quietRun();
+  const uint32_t timeout = 1000;  // of a Station's bus
+  {
+    Station station;
+    CHECK_EQ(station.master.responseTimeoutMs, timeout);
+    CHECK_EQ(ss::SETTLE_MS, 500);
+    CHECK(station.bus.promptMs < ss::SETTLE_MS);  // what the line still owes comes within the pause
+  }
+
+  // The case of the review. A controller with a load fault, which a run refuses, and its load
+  // state at 0 (START). The read just before the load fault's, of the load state, is answered
+  // late: into the second request that a reading of the settings makes for a register. That
+  // request would take the late reply, and the read of the load fault the reply to that request,
+  // the load state's word for the load fault's: the fault would be gone from what the run
+  // decides by. The run makes no second request. It ends at the read that got no reply, and
+  // nothing is sent that changes the controller.
+  {
+    Station station;
+    station.sim.regs[A_LOAD_FAULT] = 0x0001;
+    station.sim.regs[A_LOAD_STATE] = 0;
+    size_t loadState = 0;
+    while (loadState + 1 < ss::ITEM_COUNT && ss::item((uint8_t)loadState).addr != A_LOAD_STATE) {
+      ++loadState;
+    }
+    CHECK_EQ(ss::item((uint8_t)(loadState + 1)).addr, A_LOAD_FAULT);  // a reading asks them in this order
+    CHECK_EQ(reg(station.sim, A_LOAD_STATE) & (uint16_t)~EDIT_LOAD, 0);  // as a load fault, it would be none
+    lateAt(station, loadState, 2 * timeout + 300);
+    const ss::ProgramResult &result = station.run();
+    CHECK_EQ(result.outcome, ss::OUTCOME_NO_LINK);
+    CHECK_EQ(result.refusals, 0);
+    CHECK_EQ(result.planned, 0);
+    CHECK_EQ(station.bus.log.size(), loadState + 1);
+    CHECK_EQ(station.bus.log.back().status, ss::SSIO_NO_REPLY);
+    CHECK_EQ(station.bus.count('r', A_LOAD_STATE), 1);
+    CHECK(station.bus.strayed.empty());
+    checkNothingSent(station, fresh);
+    checkPauses(station);
+    // Asked for again on a line that owes nothing, the run reads the fault, and refuses.
+    station.sim.advance(10 * timeout);
+    const ss::ProgramResult &again = station.run();
+    CHECK_EQ(again.outcome, ss::OUTCOME_REFUSED);
+    CHECK_EQ(again.refusals, ss::REFUSE_FAULT);
+    CHECK_EQ(again.loadFault, 0x0001);
+    CHECK(station.bus.strayed.empty());
+    checkNothingSent(station, fresh);
+  }
+
+  // A late reply at every request of a quiet run, from just past the timeout to nine times as
+  // late: into the rest after its request, into the second request for its register, into the
+  // request after that one, and later still. Among the first reads the run ends at that
+  // request, whenever its reply comes. After them no read gives the run the word of another
+  // register, the result says nothing of a register that the controller does not hold, and the
+  // controller is left neither in a worse state nor waiting. A reply that comes before both
+  // requests for its register are over costs the run nothing but time: it ends as programmed.
+  {
+    long outcomes[ss::OUTCOME_LAST + 1] = {0};
+    long strayed = 0;
+    long misread = 0;
+    long settles = 0;
+    long askedAgain = 0;
+    for (uint32_t late = timeout + 100; late <= 9 * timeout + 100; late += 800) {
+      for (size_t at = 0; at < quiet.size(); ++at) {
+        Station station;
+        watchHarm(station, profile);
+        lateAt(station, at, late);
+        station.run();
+        if (at < ss::ITEM_COUNT) {
+          const ss::ProgramResult &result = station.programmer.result();
+          CHECK_MSG(result.outcome == ss::OUTCOME_NO_LINK, "a reply %u ms late at request %u: the run ended as %s",
+                    (unsigned)late, (unsigned)at, ss::outcomeName(result.outcome));
+          CHECK_MSG(station.bus.log.size() == at + 1, "a reply %u ms late at request %u: %u requests", (unsigned)late,
+                    (unsigned)at, (unsigned)station.bus.log.size());
+          CHECK(station.bus.strayed.empty());
+          checkNothingSent(station, fresh);
+          checkPauses(station);
+          continue;
+        }
+        if (station.programmer.controllerUnknown()) {
+          // The client takes such a run up again ten minutes later (DUTY_RETRY_MS), and only on
+          // a line that owes nothing as far as it can tell (Line).
+          station.sim.advance(10 * timeout);
+          CHECK_MSG(station.programmer.resume(), "a reply %u ms late at request %u: not taken up again", (unsigned)late,
+                    (unsigned)at);
+          station.drive();
+        }
+        const ss::ProgramResult &result = station.programmer.result();
+        CHECK(result.outcome <= ss::OUTCOME_LAST);
+        ++outcomes[result.outcome <= ss::OUTCOME_LAST ? result.outcome : 0];
+        strayed += (long)station.bus.strayed.size();
+        misread += (long)station.bus.misread.size();
+        settles += station.settles;
+        askedAgain += station.askedAgain;
+        checkNoWordTaken(station, at, late);
+        CHECK_MSG(ss::countEntries(result, ss::ENTRY_LOST) == 0 && ss::countEntries(result, ss::ENTRY_ALTERED) == 0,
+                  "a reply %u ms late at request %u: a register is reported as changed", (unsigned)late, (unsigned)at);
+        CHECK_MSG((result.notes & ss::NOTE_TIME_LIMIT) == 0, "a reply %u ms late at request %u: the time limit",
+                  (unsigned)late, (unsigned)at);
+        CHECK_MSG(!editPending(station.sim), "a reply %u ms late at request %u: the controller still waits for a restart",
+                  (unsigned)late, (unsigned)at);
+        CHECK(!station.programmer.controllerUnknown());
+        if (late < 3 * timeout) {
+          CHECK_MSG(result.outcome == ss::OUTCOME_PROGRAMMED, "a reply %u ms late at request %u: the run ended as %s",
+                    (unsigned)late, (unsigned)at, ss::outcomeName(result.outcome));
+        }
+        checkLeftSafe(station, fresh, profile, "a late reply", at);
+        checkPauses(station);
+      }
+    }
+    CHECK_EQ(outcomes[ss::OUTCOME_NONE], 0);
+    CHECK_EQ(outcomes[ss::OUTCOME_UNCHANGED], 0);
+    CHECK_EQ(outcomes[ss::OUTCOME_REFUSED], 0);
+    CHECK_EQ(outcomes[ss::OUTCOME_INTERRUPTED], 0);
+    CHECK_EQ(outcomes[ss::OUTCOME_VERIFY_FAILED], 0);  // no late reply makes a register look lost
+    CHECK_EQ(outcomes[ss::OUTCOME_RESTART_FAILED], 0);
+    // Later than both requests for its register: the fault word after the first restart leaves
+    // the run without a link, a register that was written or read back stops the run, one of the
+    // last reading leaves it unverified, at each of the eight delays from 3.5 s on. (A reply 3.5 s
+    // late to a write comes in the rest before the second request for its register, and costs
+    // nothing.)
+    const long laterDelays = 8;
+    CHECK_EQ(outcomes[ss::OUTCOME_NO_LINK], laterDelays);
+    CHECK_EQ(outcomes[ss::OUTCOME_STOPPED], 15 * (2 * laterDelays - 1));
+    CHECK_EQ(outcomes[ss::OUTCOME_UNVERIFIED], ss::PLAN_ENTRIES * laterDelays);
+    CHECK_EQ(outcomes[ss::OUTCOME_PROGRAMMED],
+             11 * (long)(quiet.size() - ss::ITEM_COUNT) - laterDelays * (1 + ss::PLAN_ENTRIES) - 15 * (2 * laterDelays - 1));
+    // The sweep reaches what it is about: requests that took a reply to another request for
+    // their own, reads among them that were handed the word of another register, pauses, and
+    // second requests.
+    CHECK_EQ(strayed, 150);
+    CHECK_EQ(misread, 102);
+    CHECK_EQ(settles, 1850);
+    CHECK_EQ(askedAgain, 387);
+  }
+
+  // A register of the last reading whose two requests both go unanswered, and whose reply comes
+  // into the first request for the register after it. The HVD's word is no word of the HVR: the
+  // run takes nothing from that answer, pauses, asks for the HVR again, and finds what it wrote.
+  // The HVD stays unread, which is all that is wrong with the result.
+  {
+    const size_t at = quiet.size() - 1 - ss::PLAN_ENTRIES + 2;
+    CHECK(quiet[at] == std::make_pair('r', A_EV_HVD));
+    CHECK(quiet[at + 1] == std::make_pair('r', A_EV_HVR));
+    CHECK(wantedWord(fresh, A_EV_HVD, profile) != wantedWord(fresh, A_EV_HVR, profile));
+    Station station;
+    lateAt(station, at, 4 * timeout + 300);
+    const ss::ProgramResult &result = station.run();
+    CHECK_EQ(result.outcome, ss::OUTCOME_UNVERIFIED);
+    CHECK_EQ(result.restart, ss::RESTART_DONE);
+    CHECK_EQ(statusOf(result, A_EV_HVD), ss::ENTRY_UNREAD);
+    CHECK_EQ(statusOf(result, A_EV_HVR), ss::ENTRY_WRITTEN);
+    CHECK_EQ(ss::countEntries(result, ss::ENTRY_UNREAD), 1);
+    CHECK_EQ(ss::countEntries(result, ss::ENTRY_WRITTEN), 14);
+    CHECK_EQ(ss::countEntries(result, ss::ENTRY_LOST), 0);
+    const ss::PlanEntry *hvr = entryFor(result, A_EV_HVR);
+    CHECK(hvr != nullptr && hvr->found == hvr->target);
+    // The HVD twice without a reply, then the HVR twice: the first answer was the HVD's word.
+    CHECK_EQ(station.bus.log.size(), quiet.size() + 2);
+    CHECK_EQ(station.bus.log[at].status, ss::SSIO_NO_REPLY);
+    CHECK_EQ(station.bus.log[at + 1].status, ss::SSIO_NO_REPLY);
+    CHECK_EQ(station.bus.log[at + 1].addr, A_EV_HVD);
+    CHECK_EQ(station.bus.log[at + 2].addr, A_EV_HVR);
+    CHECK_EQ(station.bus.log[at + 2].status, ss::SSIO_OK);
+    CHECK_EQ(station.bus.log[at + 3].addr, A_EV_HVR);
+    CHECK_EQ(station.bus.log[at + 3].status, ss::SSIO_OK);
+    CHECK(station.bus.log[at + 3].at - station.bus.log[at + 2].end >= ss::SETTLE_MS);
+    CHECK_EQ(station.bus.misread.size(), 1);
+    CHECK(!station.bus.misread.empty() && station.bus.misread[0] == at + 2);
+    CHECK_EQ(station.bus.strayed.size(), 1);  // the replies behind it came in the pause, and were dropped
+    CHECK_EQ(station.askedAgain, 1);
+    CHECK(holdsProfile(station.sim, profile));
+  }
+
+  // The array fault word read while the controller waited for its restart, with the pending edit
+  // in it, goes unanswered twice, and so does the restart command after it: its acknowledgement
+  // waits behind those replies. The controller restarts. The first request that looks for it
+  // goes unanswered as well, and the second gets the old reply: the word of the right register,
+  // as it was before the restart. Taken for the word as it is now, it would say that the
+  // controller still waits, and the command would go out a second time. The run takes nothing
+  // from it, asks again, and finds the restart done.
+  {
+    const size_t secondCommand = (size_t)(std::find(quiet.begin() + ss::ITEM_COUNT + 1, quiet.end(),
+                                                    std::make_pair('c', A_COIL_RESTART)) -
+                                          quiet.begin());
+    const size_t at = secondCommand - 2;
+    CHECK(quiet[at] == std::make_pair('r', A_ARRAY_FAULT));
+    Station station;
+    lateAt(station, at, 8 * timeout + 300);
+    const ss::ProgramResult &result = station.run();
+    CHECK_EQ(result.outcome, ss::OUTCOME_PROGRAMMED);
+    CHECK_EQ(result.restart, ss::RESTART_DONE);
+    CHECK_EQ(station.bus.count('c'), 2);
+    CHECK_EQ(station.sim.resets, 2);
+    CHECK(!station.programmer.controllerUnknown());
+    // What went out from there: the word twice, the command, and three requests that look for
+    // the controller, of which the second was answered with the old reply.
+    CHECK_EQ(station.bus.log[at + 1].addr, A_ARRAY_FAULT);
+    CHECK_EQ(station.bus.log[at + 1].status, ss::SSIO_NO_REPLY);
+    CHECK_EQ(station.bus.log[at + 2].kind, 'c');
+    CHECK_EQ(station.bus.log[at + 2].status, ss::SSIO_NO_REPLY);
+    CHECK_EQ(station.bus.log[at + 3].status, ss::SSIO_NO_REPLY);
+    CHECK_EQ(station.bus.log[at + 4].status, ss::SSIO_OK);
+    for (size_t i = at + 3; i <= at + 5; ++i) {
+      CHECK_EQ(station.bus.log[i].kind, 'r');
+      CHECK_EQ(station.bus.log[i].addr, A_ARRAY_FAULT);
+    }
+    CHECK_EQ(station.bus.log[at + 6].addr, A_LOAD_FAULT);
+    CHECK_EQ(station.bus.strayed.size(), 1);
+    CHECK(!station.bus.strayed.empty() && station.bus.strayed[0] == at + 4);
+    CHECK(station.bus.misread.empty());  // the same register's word, from before the restart
+    CHECK_EQ(station.askedAgain, 1);
+    CHECK(holdsProfile(station.sim, profile));
+    CHECK(!editPending(station.sim));
+  }
+
+  // The pause falls on a commit point. After the first restart the load fault word is answered
+  // late, into its second request: with that answer the restart has shown, and the run waits
+  // for go(). The pause comes with the step after it, before the first write.
+  {
+    const size_t at = ss::ITEM_COUNT + 3;
+    CHECK(quiet[at] == std::make_pair('r', A_LOAD_FAULT));
+    CHECK_EQ(quiet[at + 1].first, 'w');
+    Station station;
+    lateAt(station, at, 2 * timeout + 300);
+    const ss::ProgramResult &result = station.run();
+    CHECK_EQ(result.outcome, ss::OUTCOME_PROGRAMMED);
+    CHECK_EQ(station.bus.log.size(), quiet.size() + 1);
+    CHECK_EQ(station.bus.log[at].status, ss::SSIO_NO_REPLY);
+    CHECK_EQ(station.bus.log[at + 1].addr, A_LOAD_FAULT);
+    CHECK_EQ(station.bus.log[at + 1].status, ss::SSIO_OK);
+    CHECK_EQ(station.bus.log[at + 2].kind, 'w');
+    CHECK_EQ(station.bus.log[at + 2].status, ss::SSIO_OK);
+    CHECK(station.bus.log[at + 2].at - station.bus.log[at + 1].end >= ss::SETTLE_MS);
+    CHECK_EQ(station.commits.size(), 2);
+    CHECK_EQ(station.bus.strayed.size(), 1);
+    CHECK(station.bus.misread.empty());
+    CHECK_EQ(station.askedAgain, 0);
+  }
+
+  // Past its cut a run does not pause after such an answer: it takes the shortest way to its
+  // end. A timeout of 4 s, and the client held up just before the last restart command, whose
+  // acknowledgement is lost. The controller restarts, and answers the request that looks for
+  // it: the first answer since the command, past the cut. The read of the load fault word
+  // follows at once.
+  {
+    Station station;
+    station.master.responseTimeoutMs = 4000;
+    const uint32_t cutMs = ss::runCutMs(4000, ss::modbusRequestLimitMs(4000));
+    uint64_t began = 0;
+    bool held = false;
+    station.bus.before = [&](size_t index, char kind, uint16_t) {
+      if (index == 0) {
+        began = station.sim.elapsedMs();
+      }
+      if (kind == 'c' && station.bus.count('w') > 0 && !held) {
+        held = true;
+        const uint64_t elapsed = station.sim.elapsedMs() - began;
+        CHECK(elapsed < cutMs);
+        station.sim.advance((uint32_t)(cutMs - elapsed) + 1000);  // the command goes out past the cut
+        station.sim.failNext(SimSunSaver::FAULT_LOST_REPLY);
+      }
+    };
+    const ss::ProgramResult &result = station.run();
+    CHECK(held);
+    CHECK((result.notes & ss::NOTE_TIME_LIMIT) != 0);
+    CHECK_EQ(result.restart, ss::RESTART_DONE);
+    CHECK_EQ(result.outcome, ss::OUTCOME_UNVERIFIED);  // no time for the last reading
+    const size_t command = station.bus.nth('c', 1);
+    CHECK_EQ(station.bus.log.size(), command + 3);
+    CHECK_EQ(station.bus.log[command].status, ss::SSIO_NO_REPLY);
+    CHECK_EQ(station.bus.log[command + 1].addr, A_ARRAY_FAULT);
+    CHECK_EQ(station.bus.log[command + 1].status, ss::SSIO_OK);
+    CHECK_EQ(station.bus.log[command + 2].addr, A_LOAD_FAULT);
+    CHECK_EQ(station.bus.log[command + 2].status, ss::SSIO_OK);
+    CHECK(station.bus.log[command + 2].at - station.bus.log[command + 1].end < ss::SETTLE_MS);
+    CHECK_EQ(station.settles, 1);  // the one of the first restart, before the cut
+    CHECK(!editPending(station.sim));
+    checkPauses(station);
+  }
+
+  // Past the cut a doubtful answer to a request that looks for the controller settles nothing.
+  // A timeout of 3 s. The array fault word read while the controller waited for its restart goes
+  // unanswered twice. The client is held up before the restart command, which goes out past the
+  // cut and gets no reply either: its acknowledgement waits behind the two replies. The first
+  // of those comes into the one request that looks for the controller: the right register's
+  // word, as it was before the restart. Before the cut the run would ask again. Past it, the
+  // answer is taken for nothing, neither for the word as it is now nor for a sign of a restart:
+  // the restart stays unconfirmed, the last reading is left out, and a look is owed, which
+  // finds the controller restarted.
+  {
+    const uint32_t wide = 3000;
+    const size_t secondCommand = (size_t)(std::find(quiet.begin() + ss::ITEM_COUNT + 1, quiet.end(),
+                                                    std::make_pair('c', A_COIL_RESTART)) -
+                                          quiet.begin());
+    const size_t at = secondCommand - 2;
+    CHECK(quiet[at] == std::make_pair('r', A_ARRAY_FAULT));
+    Station station;
+    station.master.responseTimeoutMs = wide;
+    const uint32_t cutMs = ss::runCutMs(wide, ss::modbusRequestLimitMs(wide));
+    uint64_t began = 0;
+    bool held = false;
+    station.bus.before = [&](size_t index, char kind, uint16_t) {
+      if (index == 0) {
+        began = station.sim.elapsedMs();
+      }
+      if (kind == 'c' && station.bus.count('w') > 0 && !held) {
+        held = true;
+        const uint64_t elapsed = station.sim.elapsedMs() - began;
+        CHECK(elapsed < cutMs);
+        if (elapsed < cutMs) {
+          station.sim.advance((uint32_t)(cutMs - elapsed) + 1000);  // the command goes out past the cut
+        }
+      }
+    };
+    // The command goes out a second past the cut, and the request that looks for the controller
+    // two timeouts after it: the old reply comes 300 ms into that one.
+    station.bus.lateBy = [&](size_t index, char, uint16_t) {
+      return index == at ? (uint32_t)(began + cutMs + 1000 + 2 * wide + 300 - station.sim.elapsedMs()) : 0u;
+    };
+    const ss::ProgramResult &result = station.run();
+    CHECK(held);
+    CHECK((result.notes & ss::NOTE_TIME_LIMIT) != 0);
+    CHECK_EQ(result.restart, ss::RESTART_UNCONFIRMED);
+    CHECK_EQ(result.outcome, ss::OUTCOME_RESTART_FAILED);
+    CHECK(station.programmer.controllerUnknown());
+    CHECK_EQ(station.bus.log.size(), at + 4);
+    if (station.bus.log.size() == at + 4) {
+      CHECK_EQ(station.bus.log[at].status, ss::SSIO_NO_REPLY);
+      CHECK_EQ(station.bus.log[at + 1].addr, A_ARRAY_FAULT);
+      CHECK_EQ(station.bus.log[at + 1].status, ss::SSIO_NO_REPLY);
+      CHECK_EQ(station.bus.log[at + 2].kind, 'c');
+      CHECK_EQ(station.bus.log[at + 2].status, ss::SSIO_NO_REPLY);
+      CHECK(station.bus.log[at + 2].at - began > cutMs);
+      CHECK_EQ(station.bus.log[at + 3].kind, 'r');
+      CHECK_EQ(station.bus.log[at + 3].addr, A_ARRAY_FAULT);
+      CHECK_EQ(station.bus.log[at + 3].status, ss::SSIO_OK);
+    }
+    CHECK_EQ(station.bus.strayed.size(), 1);
+    CHECK(!station.bus.strayed.empty() && station.bus.strayed[0] == at + 3);
+    CHECK(station.bus.misread.empty());  // the same register's word, from before the restart
+    CHECK_EQ(station.sim.resets, 2);     // the controller took the command
+    CHECK(!editPending(station.sim));
+    checkPauses(station);
+    station.bus.before = nullptr;
+    station.sim.advance(10 * wide);
+    CHECK(station.programmer.resume());
+    station.drive();
+    CHECK_EQ(result.outcome, ss::OUTCOME_PROGRAMMED);
+    CHECK_EQ(result.restart, ss::RESTART_DONE);
+    CHECK_EQ(station.bus.count('c'), 2);  // the look sends no command: the controller no longer waits
+    CHECK(!station.programmer.controllerUnknown());
+    CHECK(holdsProfile(station.sim, profile));
+  }
+
+  // What a run keeps of the requests that went without a reply ends with the first answer. The
+  // run of the HVD and the HVR above once more, and after it the reply to the first request for
+  // the register that follows the HVR is lost. That register is asked once more, as any is, and
+  // the answer is its own: since the last answer nothing but this register went unanswered. It
+  // is taken, with no third request.
+  {
+    const size_t at = quiet.size() - 1 - ss::PLAN_ENTRIES + 2;
+    const uint16_t next = quiet[at + 2].second;
+    CHECK(quiet[at + 2].first == 'r' && next != A_EV_HVR && next != A_EV_HVD);
+    Station station;
+    lateAt(station, at, 4 * timeout + 300);
+    station.bus.before = [&station, at](size_t index, char, uint16_t) {
+      if (index == at + 4) {
+        station.sim.failNext(SimSunSaver::FAULT_LOST_REPLY);
+      }
+    };
+    const ss::ProgramResult &result = station.run();
+    CHECK_EQ(result.outcome, ss::OUTCOME_UNVERIFIED);
+    CHECK_EQ(station.bus.log.size(), quiet.size() + 3);
+    if (station.bus.log.size() == quiet.size() + 3) {
+      CHECK_EQ(station.bus.log[at + 3].addr, A_EV_HVR);
+      CHECK_EQ(station.bus.log[at + 3].status, ss::SSIO_OK);
+      CHECK_EQ(station.bus.log[at + 4].addr, next);
+      CHECK_EQ(station.bus.log[at + 4].status, ss::SSIO_NO_REPLY);
+      CHECK_EQ(station.bus.log[at + 5].addr, next);
+      CHECK_EQ(station.bus.log[at + 5].status, ss::SSIO_OK);
+      CHECK_EQ(station.bus.log[at + 6].addr, quiet[at + 3].second);
+      CHECK(station.bus.log[at + 6].at - station.bus.log[at + 5].end >= ss::SETTLE_MS);
+    }
+    const ss::PlanEntry *entry = entryFor(result, next);
+    CHECK(entry != nullptr && entry->found == entry->target && entry->status != ss::ENTRY_UNREAD);
+    CHECK_EQ(ss::countEntries(result, ss::ENTRY_UNREAD), 1);  // the HVD
+    CHECK_EQ(station.askedAgain, 1);                          // the HVR, and no register after it
+    CHECK(holdsProfile(station.sim, profile));
+  }
+
+  // A doubtful answer is no try. The HVR's first answer was the HVD's word, and the reply to the
+  // request that asks for it once more is lost: it is asked a third time, as a register that
+  // has had one request without a reply, and that answer is its own.
+  {
+    const size_t at = quiet.size() - 1 - ss::PLAN_ENTRIES + 2;
+    Station station;
+    lateAt(station, at, 4 * timeout + 300);
+    station.bus.before = [&station, at](size_t index, char, uint16_t) {
+      if (index == at + 3) {
+        station.sim.failNext(SimSunSaver::FAULT_LOST_REPLY);
+      }
+    };
+    const ss::ProgramResult &result = station.run();
+    CHECK_EQ(result.outcome, ss::OUTCOME_UNVERIFIED);
+    CHECK_EQ(station.bus.log.size(), quiet.size() + 3);
+    if (station.bus.log.size() == quiet.size() + 3) {
+      CHECK_EQ(station.bus.log[at + 2].addr, A_EV_HVR);
+      CHECK_EQ(station.bus.log[at + 2].status, ss::SSIO_OK);
+      CHECK_EQ(station.bus.log[at + 3].addr, A_EV_HVR);
+      CHECK_EQ(station.bus.log[at + 3].status, ss::SSIO_NO_REPLY);
+      CHECK_EQ(station.bus.log[at + 4].addr, A_EV_HVR);
+      CHECK_EQ(station.bus.log[at + 4].status, ss::SSIO_OK);
+      CHECK_EQ(station.bus.log[at + 5].addr, quiet[at + 2].second);
+    }
+    CHECK_EQ(statusOf(result, A_EV_HVD), ss::ENTRY_UNREAD);
+    CHECK_EQ(statusOf(result, A_EV_HVR), ss::ENTRY_WRITTEN);
+    CHECK_EQ(ss::countEntries(result, ss::ENTRY_UNREAD), 1);
+    CHECK_EQ(station.bus.misread.size(), 1);
+    CHECK_EQ(station.askedAgain, 1);
+  }
+  // And it takes no try away. Here the HVD's reply comes later still, into the second request
+  // for the HVR, whose first went unanswered too. The HVR is asked again, that reply is lost,
+  // and it is asked once more: two tries after the doubtful answer, as before it.
+  {
+    const size_t at = quiet.size() - 1 - ss::PLAN_ENTRIES + 2;
+    Station station;
+    lateAt(station, at, 6 * timeout + 300);
+    station.bus.before = [&station, at](size_t index, char, uint16_t) {
+      if (index == at + 4) {
+        station.sim.failNext(SimSunSaver::FAULT_LOST_REPLY);
+      }
+    };
+    const ss::ProgramResult &result = station.run();
+    CHECK_EQ(result.outcome, ss::OUTCOME_UNVERIFIED);
+    CHECK_EQ(station.bus.log.size(), quiet.size() + 4);
+    if (station.bus.log.size() == quiet.size() + 4) {
+      CHECK_EQ(station.bus.log[at + 1].addr, A_EV_HVD);
+      CHECK_EQ(station.bus.log[at + 1].status, ss::SSIO_NO_REPLY);
+      for (size_t i = at + 2; i <= at + 5; ++i) {
+        CHECK_EQ(station.bus.log[i].addr, A_EV_HVR);
+        CHECK_EQ(station.bus.log[i].status, i % 2 == (at + 2) % 2 ? ss::SSIO_NO_REPLY : ss::SSIO_OK);
+      }
+      CHECK_EQ(station.bus.log[at + 6].addr, quiet[at + 2].second);
+    }
+    CHECK_EQ(statusOf(result, A_EV_HVD), ss::ENTRY_UNREAD);
+    CHECK_EQ(statusOf(result, A_EV_HVR), ss::ENTRY_WRITTEN);
+    CHECK_EQ(ss::countEntries(result, ss::ENTRY_UNREAD), 1);
+    CHECK_EQ(station.bus.misread.size(), 1);
+    CHECK(!station.bus.misread.empty() && station.bus.misread[0] == at + 3);
+    CHECK_EQ(station.askedAgain, 1);
+    CHECK(holdsProfile(station.sim, profile));
+  }
+
+  // A controller that comes back answers for itself. It stays away for two of the requests that
+  // look for it after each restart command, and answers the third: the array fault word, to
+  // that request or to one of the two before it, which asked for the same word after the same
+  // command. That answer is taken, and the load fault word follows after the pause.
+  {
+    Station station;
+    station.sim.resetDownMs = 4000;
+    const ss::ProgramResult &result = station.run();
+    CHECK_EQ(result.outcome, ss::OUTCOME_PROGRAMMED);
+    CHECK_EQ(station.bus.log.size(), quiet.size() + 2);
+    CHECK_EQ(station.bus.count('c'), 2);
+    for (size_t n = 0; n < 2; ++n) {
+      const size_t command = station.bus.nth('c', n);
+      if (command + 4 >= station.bus.log.size()) {
+        CHECK(false);
+        continue;
+      }
+      CHECK_EQ(station.bus.log[command].status, ss::SSIO_OK);
+      for (size_t i = command + 1; i <= command + 3; ++i) {
+        CHECK_EQ(station.bus.log[i].addr, A_ARRAY_FAULT);
+        CHECK_EQ(station.bus.log[i].status, i < command + 3 ? ss::SSIO_NO_REPLY : ss::SSIO_OK);
+      }
+      CHECK_EQ(station.bus.log[command + 4].addr, A_LOAD_FAULT);
+      CHECK(station.bus.log[command + 4].at - station.bus.log[command + 3].end >= ss::SETTLE_MS);
+    }
+    CHECK_EQ(station.askedAgain, 0);
+    checkPauses(station);
+  }
+  // So it does after a command whose acknowledgement was lost: the command went unanswered
+  // before the request that looks for the controller, not after it, and an acknowledgement is
+  // no reply to a read.
+  {
+    Station station;
+    station.sim.resetDownMs = 3500;
+    bool lost = false;
+    station.bus.before = [&](size_t, char kind, uint16_t) {
+      if (kind == 'c' && station.bus.count('w') > 0 && !lost) {
+        lost = true;
+        station.sim.failNext(SimSunSaver::FAULT_LOST_REPLY);
+      }
+    };
+    const ss::ProgramResult &result = station.run();
+    CHECK(lost);
+    CHECK_EQ(result.outcome, ss::OUTCOME_PROGRAMMED);
+    CHECK_EQ(result.restart, ss::RESTART_DONE);
+    CHECK_EQ(result.notes & ss::NOTE_RESTART_UNANSWERED, 0);
+    CHECK_EQ(station.bus.count('c'), 2);
+    const size_t command = station.bus.nth('c', 1);
+    CHECK(command + 3 < station.bus.log.size());
+    if (command + 3 < station.bus.log.size()) {
+      CHECK_EQ(station.bus.log[command].status, ss::SSIO_NO_REPLY);
+      CHECK_EQ(station.bus.log[command + 1].addr, A_ARRAY_FAULT);
+      CHECK_EQ(station.bus.log[command + 1].status, ss::SSIO_NO_REPLY);
+      CHECK_EQ(station.bus.log[command + 2].addr, A_ARRAY_FAULT);
+      CHECK_EQ(station.bus.log[command + 2].status, ss::SSIO_OK);
+      CHECK_EQ(station.bus.log[command + 3].addr, A_LOAD_FAULT);
+    }
+    CHECK_EQ(station.askedAgain, 0);
+    CHECK(holdsProfile(station.sim, profile));
+  }
+
+  // A run that has ended asks for no pause. The last request of a run, the load state after the
+  // last reading, loses its reply and is asked again: the first answer after a request without
+  // one, and the run's last.
+  {
+    const size_t last = quiet.size() - 1;
+    Station station;
+    station.bus.before = [&station, last](size_t index, char, uint16_t) {
+      if (index == last) {
+        station.sim.failNext(SimSunSaver::FAULT_LOST_REPLY);
+      }
+    };
+    const ss::ProgramResult &result = station.run();
+    CHECK_EQ(result.outcome, ss::OUTCOME_PROGRAMMED);
+    CHECK_EQ(station.bus.log.size(), quiet.size() + 1);
+    CHECK_EQ(station.bus.log[last].status, ss::SSIO_NO_REPLY);
+    CHECK_EQ(station.bus.log.back().status, ss::SSIO_OK);
+    CHECK(!station.programmer.active());
+    CHECK_EQ(station.programmer.pauseMs(), 0);
+  }
+
+  // A new run starts with nothing on its books, whatever the run before it was owed. That one
+  // ended at a first read without a reply. The next, on a line that owes nothing by then, finds
+  // the line busy at its first request: a request that was not sent is asked again, and is no
+  // reason to end. And its first answer is no first answer after a request without a reply: the
+  // second read follows without a pause.
+  {
+    Station station;
+    station.bus.before = [&station](size_t index, char, uint16_t) {
+      if (index == 3) {
+        station.sim.failNext(SimSunSaver::FAULT_LOST_REPLY);
+      }
+    };
+    CHECK_EQ(station.run().outcome, ss::OUTCOME_NO_LINK);
+    CHECK_EQ(station.bus.log.size(), 4);
+    CHECK_EQ(station.bus.log.back().status, ss::SSIO_NO_REPLY);
+    station.bus.before = nullptr;
+    station.sim.advance(10 * timeout);
+    const size_t from = station.bus.log.size();
+    station.bus.busy = [from](size_t index, char, uint16_t) { return index == from; };
+    const ss::ProgramResult &again = station.run();
+    CHECK_EQ(again.outcome, ss::OUTCOME_PROGRAMMED);
+    CHECK_EQ(station.bus.log.size(), from + 1 + quiet.size());
+    if (station.bus.log.size() > from + 2) {
+      CHECK_EQ(station.bus.log[from].status, ss::SSIO_NOT_SENT);
+      CHECK_EQ(station.bus.log[from + 1].addr, ss::item(0).addr);
+      CHECK_EQ(station.bus.log[from + 1].status, ss::SSIO_OK);
+      CHECK_EQ(station.bus.log[from + 2].addr, ss::item(1).addr);
+      CHECK(station.bus.log[from + 2].at - station.bus.log[from + 1].end < ss::SETTLE_MS);
+    }
+    CHECK(holdsProfile(station.sim, profile));
+  }
+
+  // So does a look that takes a run up again. The controller loses its power while it waits for
+  // its restart: the load state and the array fault word go unanswered twice each, then the
+  // restart command, then the requests that look for the controller, and the run ends with all
+  // of that owed. When the power is back the look's first answer is the array fault word's own:
+  // the load fault word follows without a pause. And where the look's own first request loses
+  // its reply, the second answer is taken: nothing but that request was owed.
+  for (int lose = 0; lose < 2; ++lose) {
+    const size_t secondCommand = (size_t)(std::find(quiet.begin() + ss::ITEM_COUNT + 1, quiet.end(),
+                                                    std::make_pair('c', A_COIL_RESTART)) -
+                                          quiet.begin());
+    const size_t at = secondCommand - 3;
+    CHECK(quiet[at] == std::make_pair('r', A_LOAD_STATE));
+    Station station;
+    station.bus.before = [&station, at](size_t index, char, uint16_t) {
+      if (index >= at) {
+        station.sim.powered = false;
+      }
+    };
+    const ss::ProgramResult &result = station.run();
+    CHECK_EQ(result.outcome, ss::OUTCOME_RESTART_FAILED);
+    CHECK_EQ(result.restart, ss::RESTART_NO_ANSWER);
+    CHECK(station.programmer.controllerUnknown());
+    CHECK(station.bus.log.size() > at + 5);
+    if (station.bus.log.size() > at + 5) {
+      CHECK_EQ(station.bus.log[at + 1].addr, A_LOAD_STATE);
+      CHECK_EQ(station.bus.log[at + 2].addr, A_ARRAY_FAULT);
+      CHECK_EQ(station.bus.log[at + 3].addr, A_ARRAY_FAULT);
+      CHECK_EQ(station.bus.log[at + 4].kind, 'c');
+      CHECK_EQ(station.bus.log.back().addr, A_ARRAY_FAULT);
+      CHECK_EQ(station.bus.log.back().status, ss::SSIO_NO_REPLY);
+    }
+    station.sim.powered = true;
+    station.sim.advance(10 * timeout);
+    const size_t from = station.bus.log.size();
+    station.bus.before = [&station, from, lose](size_t index, char, uint16_t) {
+      if (lose != 0 && index == from) {
+        station.sim.failNext(SimSunSaver::FAULT_LOST_REPLY);
+      }
+    };
+    CHECK(editPending(station.sim));
+    CHECK(station.programmer.resume());
+    station.drive();
+    const size_t first = from + (size_t)lose;  // the look's first request that is answered
+    CHECK(station.bus.log.size() > first + 1);
+    if (station.bus.log.size() > first + 1) {
+      CHECK_EQ(station.bus.log[from].addr, A_ARRAY_FAULT);
+      CHECK_EQ(station.bus.log[from].status, lose != 0 ? ss::SSIO_NO_REPLY : ss::SSIO_OK);
+      CHECK_EQ(station.bus.log[first].addr, A_ARRAY_FAULT);
+      CHECK_EQ(station.bus.log[first].status, ss::SSIO_OK);
+      CHECK_EQ(station.bus.log[first + 1].addr, A_LOAD_FAULT);
+      CHECK_EQ(station.bus.log[first + 1].status, ss::SSIO_OK);
+      if (lose == 0) {
+        CHECK(station.bus.log[first + 1].at - station.bus.log[first].end < ss::SETTLE_MS);
+      } else {
+        CHECK(station.bus.log[first + 1].at - station.bus.log[first].end >= ss::SETTLE_MS);
+      }
+    }
+    CHECK_EQ(result.outcome, ss::OUTCOME_PROGRAMMED);
+    CHECK_EQ(result.restart, ss::RESTART_DONE);
+    CHECK(!station.programmer.controllerUnknown());
+    CHECK(!editPending(station.sim));
+    CHECK(holdsProfile(station.sim, profile));
+  }
+}
+
+// ============================================================================
+// A line that has settled
+// ============================================================================
+// A run takes the first reply that comes to a request for that request's own, so it is to begin
+// on a line that owes none. Its first step asks the bus how much longer the line is to be left
+// alone (Bus::settleMs(): on the client, what is left of SETTLE_MS since the last request on the
+// link ended, whoever made it). While that is not 0 the step makes no request, and the run asks
+// its caller for a pause of that long, SETTLE_MS at most. The pause is part of the run's minute.
+// A recovery, and a look that takes a run up again, begin the same way.
+//
+// Station::drive() checks the first step of every run of this suite, and a Station's bus tells
+// what the client's port would: wherever a test starts a run or a look within SETTLE_MS of the
+// request before it, that one begins with such a pause (gStartsHeld counts them, and those of the
+// supervisor's turns on a Desk).
+
+// Another talker's request ended `agoMs` before now on the station's line: the poll's, say.
+static void talkedBefore(Station &station, uint32_t agoMs) {
+  CHECK(station.sim.elapsedMs() >= agoMs);
+  station.bus.otherTalked = true;
+  station.bus.otherEndedAt = station.sim.elapsedMs() - agoMs;
+}
+
+static void testSettledLine() {
+  const ss::Profile profile = ss::lifepo4Profile();
+  const SimSunSaver fresh;
+  const Sequence quiet = quietRun();
+  CHECK_EQ(ss::SETTLE_MS, 500);
+
+  // A bus that says nothing of its line asks for no pause, and neither does the port of a link
+  // that did not start: nothing it sends reaches a line.
+  {
+    ss::NoLinkPort none(1, MB_FC_READ_INPUT, 0);
+    CHECK_EQ(none.settleMs(), 0);
+    ss::Bus &bus = none;
+    CHECK_EQ(bus.settleMs(), 0);
+  }
+
+  // The request before ended `ago` ms back. The first step makes no request and asks for what is
+  // left of SETTLE_MS, to the millisecond. The run then goes as it does on a quiet line.
+  {
+    static const uint32_t kAgo[] = {0, 1, 137, 250, 498, 499};
+    for (size_t k = 0; k < sizeof(kAgo) / sizeof(kAgo[0]); ++k) {
+      const uint32_t ago = kAgo[k];
+      const uint16_t left = (uint16_t)(ss::SETTLE_MS - ago);
+      Station station;
+      station.sim.advance(3000);
+      talkedBefore(station, ago);
+      station.programmer.start(profile, true);
+      const uint64_t began = station.sim.elapsedMs();
+      CHECK(!station.programmer.step(station.bus, 4));
+      CHECK_MSG(station.bus.log.empty(), "%u ms after a request: the first step made %u requests", (unsigned)ago,
+                (unsigned)station.bus.log.size());
+      CHECK_EQ(station.programmer.pauseMs(), left);
+      CHECK(!station.programmer.missed());
+      CHECK(station.programmer.active());
+      CHECK_EQ(station.programmer.awaiting(), ss::COMMIT_NONE);
+      CHECK_EQ(station.bus.settleAsked, 1);
+      station.sim.advance(station.programmer.pauseMs());
+      CHECK(!station.programmer.step(station.bus, 4));
+      CHECK_EQ(station.bus.log.size(), 4);
+      CHECK(!station.bus.log.empty() && station.bus.log.front().at == began + left);
+      CHECK(!station.bus.log.empty() && station.bus.log.front().at == station.bus.otherEndedAt + ss::SETTLE_MS);
+      CHECK_EQ(station.programmer.pauseMs(), 0);
+      station.sim.advance(station.gapMs);
+      station.drive(false);
+      CHECK_EQ(station.programmer.result().outcome, ss::OUTCOME_PROGRAMMED);
+      CHECK_EQ(station.programmer.result().notes, ss::NOTE_SW1_OFF);
+      checkSequence(station.bus, quiet);
+      checkPauses(station);
+      CHECK_EQ(station.bus.settleAsked, 1);  // once: at the first step
+      CHECK(holdsProfile(station.sim, profile));
+    }
+  }
+
+  // SETTLE_MS after it, later still, and on a line where nothing has talked: the first step
+  // makes its requests at once.
+  {
+    static const long kAgo[] = {-1, 500, 501, 3000};  // -1: nothing has talked
+    for (size_t k = 0; k < sizeof(kAgo) / sizeof(kAgo[0]); ++k) {
+      Station station;
+      station.sim.advance(3000);
+      if (kAgo[k] >= 0) {
+        talkedBefore(station, (uint32_t)kAgo[k]);
+      }
+      station.programmer.start(profile, true);
+      const uint64_t began = station.sim.elapsedMs();
+      CHECK(!station.programmer.step(station.bus, 4));
+      CHECK_MSG(station.bus.log.size() == 4, "%ld ms after a request: the first step made %u requests", kAgo[k],
+                (unsigned)station.bus.log.size());
+      CHECK(!station.bus.log.empty() && station.bus.log.front().at == began);
+      CHECK_EQ(station.bus.settleAsked, 1);
+      CHECK_EQ(station.bus.settleTold, 0);
+      station.sim.advance(station.gapMs);
+      station.drive(false);
+      CHECK_EQ(station.programmer.result().outcome, ss::OUTCOME_PROGRAMMED);
+      checkSequence(station.bus, quiet);
+      CHECK_EQ(station.bus.settleAsked, 1);
+    }
+  }
+
+  // A bus that tells more than SETTLE_MS: the pause is SETTLE_MS, and since the run asks once, a
+  // bus that goes on telling it holds no run back.
+  {
+    static const uint16_t kSays[] = {501, 5000, 65535};
+    for (size_t k = 0; k < sizeof(kSays) / sizeof(kSays[0]); ++k) {
+      Station station;
+      station.bus.settleSays = kSays[k];
+      station.programmer.start(profile, true);
+      CHECK(!station.programmer.step(station.bus, 4));
+      CHECK(station.bus.log.empty());
+      CHECK_EQ(station.programmer.pauseMs(), ss::SETTLE_MS);
+      station.sim.advance(ss::SETTLE_MS);
+      CHECK(!station.programmer.step(station.bus, 4));
+      CHECK_EQ(station.bus.log.size(), 4);
+      station.sim.advance(station.gapMs);
+      station.drive(false);
+      CHECK_EQ(station.programmer.result().outcome, ss::OUTCOME_PROGRAMMED);
+      checkSequence(station.bus, quiet);
+      CHECK_EQ(station.bus.settleAsked, 1);
+    }
+    // The same through drive(), which holds every run of the suite to it.
+    Station station;
+    station.bus.settleSays = 5000;
+    const ss::ProgramResult &result = station.run();
+    CHECK_EQ(result.outcome, ss::OUTCOME_PROGRAMMED);
+    CHECK_EQ(station.startsHeld, 1);
+    checkSequence(station.bus, quiet);
+    // And a second run on the station, right after the first: its own last request, which was
+    // answered, ended just now.
+    station.bus.settleSays = 0;
+    const size_t had = station.bus.log.size();
+    const uint64_t ended = station.bus.log.back().end;
+    CHECK_EQ(station.sim.elapsedMs(), ended);
+    const ss::ProgramResult &again = station.run();
+    CHECK_EQ(again.outcome, ss::OUTCOME_UNCHANGED);
+    CHECK_EQ(station.startsHeld, 2);
+    CHECK_EQ(station.bus.settleTold, ss::SETTLE_MS);
+    CHECK(station.bus.log.size() > had && station.bus.log[had].at == ended + ss::SETTLE_MS);
+  }
+
+  // The pause is part of the run's minute: the time limit runs from the first step, not from the
+  // first request. A caller that comes back one millisecond before the cut finds a run that
+  // reads. At the cut the run ends without a request: nothing has been sent.
+  {
+    const uint32_t cutMs = ss::runCutMs(1000, ss::modbusRequestLimitMs(1000));
+    for (int atCut = 0; atCut < 2; ++atCut) {
+      Station station;
+      CHECK_EQ(station.master.responseTimeoutMs, 1000);
+      station.sim.advance(3000);
+      talkedBefore(station, 0);
+      station.programmer.start(profile, true);
+      CHECK(!station.programmer.step(station.bus, 4));
+      CHECK(station.bus.log.empty());
+      CHECK_EQ(station.programmer.pauseMs(), ss::SETTLE_MS);
+      station.sim.advance(cutMs - 1 + (uint32_t)atCut);  // the pause, and far more
+      const bool ended = station.programmer.step(station.bus, 1);
+      CHECK_EQ(ended, atCut == 1);
+      CHECK_EQ(station.bus.log.size(), atCut == 1 ? 0u : 1u);
+      CHECK_EQ((station.programmer.result().notes & ss::NOTE_TIME_LIMIT) != 0, atCut == 1);
+      if (atCut == 1) {
+        CHECK_EQ(station.programmer.result().outcome, ss::OUTCOME_NO_LINK);
+        checkNothingSent(station, fresh);
+      }
+    }
+  }
+
+  // A recovery begins the same way: it talks to a controller on the same line.
+  for (int before = 0; before < 2; ++before) {
+    Station station;
+    station.sim.advance(3000);
+    talkedBefore(station, 200);
+    station.programmer.startRecovery(before == 1);
+    const uint64_t began = station.sim.elapsedMs();
+    CHECK(!station.programmer.step(station.bus, 4));
+    CHECK(station.bus.log.empty());
+    CHECK_EQ(station.programmer.pauseMs(), 300);
+    CHECK_EQ(station.bus.settleAsked, 1);
+    station.sim.advance(300);
+    station.drive(false);
+    CHECK_EQ(station.programmer.result().outcome, ss::OUTCOME_INTERRUPTED);
+    CHECK_EQ(station.bus.log.size(), 3);
+    CHECK(!station.bus.log.empty() && station.bus.log.front().at == began + 300);
+    CHECK_EQ(station.bus.settleAsked, 1);
+  }
+
+  // And so does a look that takes a run up again, for which the bus is asked anew. The
+  // controller is gone after the last restart command, and the run ends not knowing. Its last
+  // request went unanswered, the line rested for the Modbus timeout of 300 ms after it, and
+  // 100 ms later the look begins: 100 ms of SETTLE_MS are left.
+  {
+    Station station;
+    station.master.responseTimeoutMs = 300;
+    station.bus.before = [&](size_t, char kind, uint16_t) {
+      if (kind == 'c' && station.bus.count('c') == 1) {
+        station.sim.resetDownMs = 3600UL * 1000UL;
+      }
+    };
+    const ss::ProgramResult &result = station.run();
+    CHECK_EQ(result.outcome, ss::OUTCOME_RESTART_FAILED);
+    CHECK(station.programmer.controllerUnknown());
+    CHECK_EQ(station.bus.settleAsked, 1);
+    CHECK_EQ(station.bus.log.back().status, ss::SSIO_NO_REPLY);
+    station.sim.advance(100);
+    CHECK_EQ(station.sim.elapsedMs() - station.bus.log.back().end, 400);
+    const size_t had = station.bus.log.size();
+    CHECK(station.programmer.resume());
+    const uint64_t began = station.sim.elapsedMs();
+    CHECK(!station.programmer.step(station.bus, 4));
+    CHECK_EQ(station.bus.log.size(), had);
+    CHECK_EQ(station.programmer.pauseMs(), 100);
+    CHECK_EQ(station.bus.settleAsked, 2);
+    station.sim.advance(100);
+    station.drive(false);
+    CHECK_EQ(station.bus.log.size() - had, ss::READ_ATTEMPTS);
+    CHECK(station.bus.log.size() > had && station.bus.log[had].at == began + 100);
+    CHECK(station.programmer.controllerUnknown());
+    CHECK_EQ(station.bus.settleAsked, 2);
+  }
+
+  // What the pause is for. The poll's last request took a late reply for its own, so to the
+  // port it was answered, and its own reply is still on its way: the battery voltage's word,
+  // which comes 20 ms later, as a controller sends what it owes at once. The run waits out
+  // SETTLE_MS, the reply comes while nothing waits and is dropped, and every read gets its own
+  // word.
+  //
+  // On a bus that tells the run nothing, its first read takes that reply: the run holds the
+  // battery voltage's word for the absorption voltage that the controller had, plans by it, and
+  // nothing shows it. (The bus of this suite is in step again from the next read on. Through the
+  // real Modbus library every read after it takes the reply to the read before it: the port's
+  // suite, testRepliesThatComeLate().)
+  for (int told = 1; told >= 0; --told) {
+    Station station;
+    station.sim.advance(3000);
+    station.bus.lateBy = [](size_t, char, uint16_t) { return 0u; };  // no reply to the run is late
+    const uint16_t word = 0x1234;
+    CHECK(reg(fresh, A_EV_REG) != word);
+    CHECK_EQ(quiet[0].second, A_EV_REG);
+    const TestBus::Owed stale = {'r', 0x0008, word, ss::SSIO_OK, station.sim.elapsedMs() + 20, (size_t)-1};
+    station.bus.owed.push_back(stale);
+    if (told == 1) {
+      talkedBefore(station, 0);
+    }
+    const ss::ProgramResult &result = station.run();
+    CHECK_EQ(station.startsHeld, told);
+    CHECK_EQ(result.outcome, ss::OUTCOME_PROGRAMMED);
+    const ss::PlanEntry *entry = entryFor(result, A_EV_REG);
+    CHECK(entry != nullptr);
+    if (entry == nullptr) {
+      continue;
+    }
+    if (told == 1) {
+      CHECK(station.bus.strayed.empty());
+      CHECK_EQ(entry->before, reg(fresh, A_EV_REG));
+      checkSequence(station.bus, quiet);
+    } else {
+      CHECK_EQ(station.bus.misread.size(), 1);
+      CHECK(!station.bus.misread.empty() && station.bus.misread[0] == 0);
+      CHECK_EQ(entry->before, word);  // and the run plans its writes by it
+    }
   }
 }
 
@@ -5524,6 +6745,7 @@ static void testResultJson() {
 struct PowerLoss {};
 
 static const size_t kNever = (size_t)-1;
+static const uint32_t kNoPoll = 0xFFFFFFFFu;  // see Desk::polledAgoMs
 static const uint64_t kNoTime = (uint64_t)-1;  // a moment that has not come
 static const uint64_t kSimIdleMs = 5000;  // see Desk: longer than the longest Modbus timeout
 
@@ -5610,6 +6832,10 @@ struct Desk : ss::Port, ss::JournalStore, ss::FunctionReader {
   bool linkFails;                   // and when it does not, the link it starts for a duty does not start
                                     // (SolarManager::startModbusLink())
   bool held;                        // a firmware update is being staged: nobody talks to the charger
+  uint32_t polledAgoMs;             // the poll that answered ended this long before each pass: on a client a
+                                    // run or a look has the pass after that poll, so its turn begins with a
+                                    // pause for what is left of SETTLE_MS (kNoPoll: nothing is said of the
+                                    // poll's requests, and a test may say when one ended: bus.otherEndedAt)
   int configured;                   // the Modbus id the config names: -1 for the one this desk talks to
   uint8_t pollFunction;             // the read function the poll found for that controller, 0 for none
   ss::FunctionChoice choice;        // what this pass reads with (ChargerProgramPort): set by pass()
@@ -5642,6 +6868,7 @@ struct Desk : ss::Port, ss::JournalStore, ss::FunctionReader {
         polling(true),
         linkFails(false),
         held(false),
+        polledAgoMs(100),
         configured(-1),
         pollFunction(MB_FC_READ_INPUT),
         choice(MB_FC_READ_INPUT),
@@ -5684,6 +6911,10 @@ struct Desk : ss::Port, ss::JournalStore, ss::FunctionReader {
   uint16_t timeoutMs() const override { return (uint16_t)master.responseTimeoutMs; }
   // As ChargerProgramPort: a read that looks for the function may ask twice.
   uint32_t requestLimitMs() const override { return choice.readLimitMs(bus.requestLimitMs()); }
+  // And what is left of SETTLE_MS since the last request on the link ended. The simulator's clock
+  // stands still once nothing has been asked for kSimIdleMs, which is longer: within SETTLE_MS of
+  // a request it runs with the client's.
+  uint16_t settleMs() override { return bus.settleMs(); }
   bool saveJournal(const ss::Journal &journal) override {
     const size_t index = saves.size();
     if (index == dieAtSave && !dieAfterSave) {
@@ -5807,7 +7038,17 @@ struct Desk : ss::Port, ss::JournalStore, ss::FunctionReader {
   // starts the link for a duty while no poll runs when mayTalk() and wantsLine() say yes. So where
   // it may talk, wantsLine() must say yes exactly where service() talks to the controller. Every
   // test checks that here, in every pass.
+  //
+  // And a turn begins on a line that has settled: its first request goes out SETTLE_MS at least
+  // after the request before it on the link ended, the poll's as a rule (polledAgoMs), unless the
+  // client restarted in between.
   bool pass(ss::Supervisor &supervisor) {
+    if (polledAgoMs != kNoPoll && polling && ready && !held) {
+      const uint64_t simNow = sim.elapsedMs();
+      bus.otherTalked = true;
+      bus.otherEndedAt = simNow >= polledAgoMs ? simNow - polledAgoMs : 0;
+    }
+    const size_t turnFrom = bus.log.size();
     const bool wanted = supervisor.wantsLine(clock(), millisNow());
     const ss::Line now = line();
     // The port of this pass, as SolarManager::serviceChargerProgramming() makes it.
@@ -5833,6 +7074,7 @@ struct Desk : ss::Port, ss::JournalStore, ss::FunctionReader {
       CHECK_MSG(ran == passWanted, "wantsPass() said %s, and service() %s", passWanted ? "yes" : "no",
                 ran ? "ran" : "did not run");
     }
+    bus.checkSettledAt(turnFrom);
     collect(supervisor);
     return ran;
   }
@@ -5861,11 +7103,14 @@ struct Desk : ss::Port, ss::JournalStore, ss::FunctionReader {
     return taken;
   }
 
-  // The client starts: its millis() begins at 0 again, and it knows what its flash holds.
+  // The client starts: its millis() begins at 0 again, and it knows what its flash holds. Its
+  // port knows of no request on the link.
   void boot(ss::Supervisor &supervisor) {
     dieAtRequest = kNever;
     dieAtSave = kNever;
     bootedAt = clockMs;
+    bus.settleFrom = bus.log.size();
+    bus.otherTalked = false;
     supervisor.begin(flash, this, millisNow());
     collect(supervisor);
   }
@@ -5897,6 +7142,106 @@ static void powerCycle(SimSunSaver &sim) {
   sim.regs[A_ARRAY_FAULT] = (uint16_t)(sim.regs[A_ARRAY_FAULT] & ~EDIT_ARRAY);
   sim.regs[A_LOAD_FAULT] = (uint16_t)(sim.regs[A_LOAD_FAULT] & ~EDIT_LOAD);
   sim.regs[A_V_LVD] = sim.volts((double)sim.regs[A_EV_LVD] * sim.settingsNumerator / 32768.0);
+}
+
+// A run and a look through the supervisor begin on a line that has settled as well: the port
+// tells the run (Desk::settleMs(), as ChargerProgramPort), and the pause is a rest of that port.
+// Desk::pass() holds the first request of every turn in this suite to it, and has a poll end
+// 100 ms before every pass unless a test says otherwise: so nearly every turn of the suite begins
+// with such a pause.
+static void testSettledLineSupervised() {
+  const ss::Profile profile = ss::lifepo4Profile();
+  const Sequence quiet = quietRun();
+
+  // A request, in a pass that begins `ago` ms after the poll's last request ended: the run's
+  // first request goes out when SETTLE_MS are over, and the call takes that much longer than on a
+  // line of which the port knows no request.
+  {
+    static const uint32_t kAgo[] = {kNoPoll, 0, 100, 200, 499, 500, 3000};
+    uint64_t tookQuiet = 0;
+    for (size_t k = 0; k < sizeof(kAgo) / sizeof(kAgo[0]); ++k) {
+      const uint32_t ago = kAgo[k];
+      const uint32_t left = ago < ss::SETTLE_MS ? ss::SETTLE_MS - ago : 0;
+      const uint32_t rests = left != 0 && left < 20 ? 20 : left;  // a Desk rests for 20 ms at least
+      Desk desk;
+      desk.polledAgoMs = ago;
+      ss::Supervisor supervisor;
+      desk.boot(supervisor);
+      desk.advance(5000);
+      CHECK(desk.ask(supervisor, kRequestId));
+      const uint64_t began = desk.clockMs;
+      const uint64_t simBegan = desk.sim.elapsedMs();
+      CHECK(desk.pass(supervisor));
+      const uint64_t took = desk.clockMs - began;
+      CHECK_EQ(desk.bus.settleAsked, 1);
+      CHECK_EQ(desk.bus.settleTold, left);
+      CHECK_MSG(!desk.bus.log.empty() && desk.bus.log.front().at == simBegan + rests,
+                "%u ms after the poll: the run's first request went out %lld ms into the pass", (unsigned)ago,
+                desk.bus.log.empty() ? -1ll : (long long)(desk.bus.log.front().at - simBegan));
+      if (ago == kNoPoll) {
+        tookQuiet = took;
+      } else {
+        CHECK_MSG(took == tookQuiet + rests, "%u ms after the poll: the call took %llu ms, and %llu ms without one",
+                  (unsigned)ago, (unsigned long long)took, (unsigned long long)tookQuiet);
+      }
+      CHECK_EQ(desk.reports.size(), 1);
+      CHECK(desk.reports.size() == 1 && desk.reports[0].result.outcome == ss::OUTCOME_PROGRAMMED);
+      checkSequence(desk.bus, quiet);
+      checkPausesIn(desk.bus.log, desk.master.responseTimeoutMs);
+      CHECK(holdsProfile(desk.sim, profile));
+    }
+  }
+
+  // A look that the journal owes after a restart of the client, in the pass after the poll that
+  // showed the link: its first request goes out 400 ms into the pass.
+  {
+    Desk desk;
+    CHECK_EQ(desk.polledAgoMs, 100);  // a Desk's own
+    desk.flash = journalOf(kRequestId, ss::JOURNAL_WRITING);
+    desk.sim.regs[A_ARRAY_FAULT] = EDIT_ARRAY;
+    ss::Supervisor supervisor;
+    desk.boot(supervisor);
+    desk.advance(5000);
+    CHECK(supervisor.dutyOwed());
+    const uint64_t simBegan = desk.sim.elapsedMs();
+    CHECK(desk.pass(supervisor));
+    CHECK_EQ(desk.bus.settleAsked, 1);
+    CHECK_EQ(desk.bus.settleTold, 400);
+    CHECK(!desk.bus.log.empty() && desk.bus.log.front().at == simBegan + 400);
+    CHECK_EQ(desk.reports.size(), 1);
+    CHECK(desk.reports.size() == 1 && desk.reports[0].result.restart == ss::RESTART_DONE);
+    CHECK(!supervisor.dutyOwed());
+    CHECK(!editPending(desk.sim));
+  }
+
+  // The client restarts just after a request of a run. Its port knows of no request then, and
+  // nothing is said of a poll here: the look that the journal owes begins at once. (A client
+  // takes seconds to start.)
+  {
+    Desk desk;
+    desk.polledAgoMs = kNoPoll;
+    ss::Supervisor supervisor;
+    desk.boot(supervisor);
+    desk.dieAtRequest = ss::ITEM_COUNT + 6;  // among the writes
+    CHECK(desk.ask(supervisor, kRequestId));
+    bool died = false;
+    try {
+      desk.pass(supervisor);
+    } catch (const PowerLoss &) {
+      died = true;
+    }
+    CHECK(died);
+    const size_t had = desk.bus.log.size();
+    CHECK_EQ(had, ss::ITEM_COUNT + 6);
+    ss::Supervisor after;
+    desk.boot(after);
+    const uint64_t simBegan = desk.sim.elapsedMs();
+    CHECK(desk.sim.elapsedMs() - desk.bus.log.back().end < ss::SETTLE_MS);
+    CHECK(desk.pass(after));
+    CHECK_EQ(desk.bus.settleTold, 0);
+    CHECK(desk.bus.log.size() > had && desk.bus.log[had].at == simBegan);
+    CHECK(!editPending(desk.sim));
+  }
 }
 
 static void testSupervisor() {
@@ -5935,7 +7280,9 @@ static void testSupervisor() {
     const uint64_t began = desk.clockMs;
     CHECK(desk.pass(supervisor));
     const uint64_t took = desk.clockMs - began;
-    CHECK_MSG(took > 9000 && took < 13000, "the run took %llu ms", (unsigned long long)took);  // 10.7 s
+    // 12.6 s on a Desk, which rests longer between two requests than the client's port does:
+    // 0.4 s of it the pause at the start, a poll having ended 100 ms before the pass.
+    CHECK_MSG(took > 11500 && took < 13500, "the run took %llu ms", (unsigned long long)took);
     CHECK(!supervisor.requestWaiting());
     CHECK(!supervisor.dutyOwed());
     CHECK_EQ(desk.reports.size(), 1);
@@ -6806,7 +8153,8 @@ static void testSupervisor() {
     desk.boot(supervisor);
     desk.ask(supervisor, kRequestId);
     CHECK(desk.pass(supervisor));
-    CHECK_EQ(desk.bus.log.size(), 30);
+    CHECK_EQ(desk.bus.log.size(), 29);  // and the step that waited for the line to settle
+    CHECK(desk.bus.settleTold != 0);
     CHECK_EQ(desk.reports.size(), 1);
     CHECK_EQ(desk.reports.back().result.outcome, ss::OUTCOME_STOPPED);
     CHECK(!desk.reports.back().result.followUp);
@@ -9037,18 +10385,22 @@ static void testTimeLimit() {
       if (log.empty()) {
         continue;
       }
+      // The run's first step waited for the line to settle, the poll's last request having ended
+      // just before the pass: the minute runs from that step.
+      const uint64_t waited = desk.bus.settleTold;
+      CHECK(waited >= 400 && waited <= ss::SETTLE_MS);
       const uint64_t span = log.back().end - log.front().at;
       for (size_t at = 0; at < log.size(); ++at) {
-        CHECK_MSG(log[at].end - log.front().at <= (uint64_t)ss::RUN_LIMIT_MS,
+        CHECK_MSG(waited + log[at].end - log.front().at <= (uint64_t)ss::RUN_LIMIT_MS,
                   "flash takes %u ms: request %u ended %llu ms into the run", (unsigned)slow.saveMs, (unsigned)at,
-                  (unsigned long long)(log[at].end - log.front().at));
+                  (unsigned long long)(waited + log[at].end - log.front().at));
       }
       // The call takes the time of its requests and rests, and of every write of the journal.
       const size_t saves = desk.saves.size() - savesBefore;
       CHECK_EQ(saves, slow.restarts == 0 ? 2u : 3u);
-      CHECK_MSG(took >= span + slow.saveMs && took <= span + (uint64_t)saves * slow.saveMs,
-                "flash takes %u ms: the call took %llu ms, its requests %llu ms", (unsigned)slow.saveMs,
-                (unsigned long long)took, (unsigned long long)span);
+      CHECK_MSG(took >= waited + span + slow.saveMs && took <= waited + span + (uint64_t)saves * slow.saveMs,
+                "flash takes %u ms: the call took %llu ms, its requests %llu ms after a pause of %llu ms",
+                (unsigned)slow.saveMs, (unsigned long long)took, (unsigned long long)span, (unsigned long long)waited);
       CHECK_MSG((took > (uint64_t)ss::RUN_LIMIT_MS) == slow.pastLimit, "flash takes %u ms: the call took %llu ms",
                 (unsigned)slow.saveMs, (unsigned long long)took);
       CHECK(supervisor.reportDue() && desk.flash.reportDue);
@@ -9076,11 +10428,12 @@ static void testTimeLimit() {
   // review. A write of the journal to flash has no limit of its own, and nobody feeds the
   // watchdog during one: a port feeds it before each request and while it rests, and nowhere
   // else. So from the moment the client lets a run start, having fed its watchdog then at the
-  // latest, the run's first request comes within the watchdog's time, its last feeding within
-  // RUN_LIMIT_MS of that request, and the call returns within the watchdog's time of that
-  // feeding: or the watchdog has restarted the client by then. What must not come due while a
-  // run holds the client keeps the run from starting, by the sum of the three: the client's
-  // relays (relayTimeRunsOutDuringChargerRun()).
+  // latest, the run's first step comes within the watchdog's time (its first request, or the
+  // rest in which it waits for the line to settle), its last feeding within RUN_LIMIT_MS of that
+  // step, and the call returns within the watchdog's time of that feeding: or the watchdog has
+  // restarted the client by then. What must not come due while a run holds the client keeps the
+  // run from starting, by the sum of the three: the client's relays
+  // (relayTimeRunsOutDuringChargerRun()).
   {
     CHECK_EQ(ss::runHoldLimitMs(0), (uint32_t)ss::RUN_LIMIT_MS);
     CHECK_EQ(ss::runHoldLimitMs(30000), 120000u);
@@ -9115,9 +10468,14 @@ static void testTimeLimit() {
       size_t saves;        // journals written in the call
       size_t requests;
     };
+    // `polled`: a poll ended just before the pass, as a Desk has it, and the turn begins with the
+    // pause for the line to settle. Without one it begins with a request.
     const auto hold = [&](int before, int line, uint16_t timeoutMs, uint32_t saveMs,
-                          const std::vector<uint32_t> &slowSaves) {
+                          const std::vector<uint32_t> &slowSaves, bool polled) {
       Desk desk;
+      if (!polled) {
+        desk.polledAgoMs = kNoPoll;
+      }
       desk.master.responseTimeoutMs = timeoutMs;
       desk.notecardDown = true;  // the pass is the call alone: a result waits in the journal
       ss::Supervisor supervisor;
@@ -9208,8 +10566,10 @@ static void testTimeLimit() {
     for (int before = 0; before < BEFORE_COUNT; ++before) {
       for (int line = 0; line < LINE_COUNT; ++line) {
         for (const uint16_t timeout : kTimeouts) {
-          for (const uint32_t saveMs : kSaveMs) {
-            const Held held = hold(before, line, timeout, saveMs, std::vector<uint32_t>());
+          for (size_t s = 0; s < 2 * sizeof(kSaveMs) / sizeof(kSaveMs[0]); ++s) {
+            const uint32_t saveMs = kSaveMs[s / 2];
+            const bool polled = s % 2 == 0;  // each with a poll just before the pass, and without
+            const Held held = hold(before, line, timeout, saveMs, std::vector<uint32_t>(), polled);
             const bool fed = held.toFirst != kNoTime;
             CHECK_MSG(held.took <= kHoldMs, "setup %d, line %d, timeout %u, flash %u ms: held for %llu ms", before, line,
                       (unsigned)timeout, (unsigned)saveMs, (unsigned long long)held.took);
@@ -9243,9 +10603,11 @@ static void testTimeLimit() {
     // the run's first request, and once more after its last, around a run that takes most of its
     // minute. That is longer than the minute and the watchdog's time once: its time counts twice.
     // A millisecond more before the run or after it, and the watchdog restarts the client.
+    // (Nothing is said of a poll here: after a write that long the line has settled, and where a
+    // run does begin with that pause, the pause is part of its minute.)
     for (const uint16_t timeout : kTimeouts) {
       for (int line = SLOW; line <= GONE; ++line) {
-        const Held plain = hold(HISTORY, line, timeout, 0, std::vector<uint32_t>());
+        const Held plain = hold(HISTORY, line, timeout, 0, std::vector<uint32_t>(), false);
         CHECK(!plain.bitten && plain.toFirst == 0 && plain.saves >= 2 && plain.afterLast < kWatchdogMs);
         if (plain.bitten || plain.saves < 2 || plain.afterLast >= kWatchdogMs) {
           continue;
@@ -9253,7 +10615,7 @@ static void testTimeLimit() {
         std::vector<uint32_t> slow(plain.saves, 0u);
         slow.front() = kWatchdogMs - 1;
         slow.back() = kWatchdogMs - 1 - (uint32_t)plain.afterLast;
-        const Held worst = hold(HISTORY, line, timeout, 0, slow);
+        const Held worst = hold(HISTORY, line, timeout, 0, slow, false);
         CHECK(!worst.bitten);
         CHECK_EQ(worst.requests, plain.requests);
         CHECK_EQ(worst.toFirst, kWatchdogMs - 1);
@@ -9265,12 +10627,12 @@ static void testTimeLimit() {
         longest = worst.took > longest ? worst.took : longest;
 
         slow.front() += 1;
-        const Held early = hold(HISTORY, line, timeout, 0, slow);
+        const Held early = hold(HISTORY, line, timeout, 0, slow, false);
         CHECK(early.bitten && early.requests == 0);
         CHECK_EQ(early.took, kWatchdogMs);
         slow.front() -= 1;
         slow.back() += 1;
-        const Held late = hold(HISTORY, line, timeout, 0, slow);
+        const Held late = hold(HISTORY, line, timeout, 0, slow, false);
         CHECK(late.bitten);
         CHECK_EQ(late.requests, plain.requests);
         CHECK_EQ(late.took, worst.took + 1);
@@ -10177,6 +11539,10 @@ static void testText() {
   CHECK(!has(ss::noteText(ss::NOTE_NOT_ANSWERED), "did not answer"));
   CHECK(has(ss::outcomeText(ss::OUTCOME_NO_LINK), "could not reach the charger"));
   CHECK(!has(ss::outcomeText(ss::OUTCOME_NO_LINK), "did not answer"));
+  // A first read that gets no reply ends a run before any refusal (OUTCOME_NO_LINK), so the
+  // refusal for a register without a value speaks of a read that the charger refused.
+  CHECK(has(ss::refusalText(ss::REFUSE_NOT_READ), "refused to read out a register"));
+  CHECK(!has(ss::refusalText(ss::REFUSE_NOT_READ), "did not answer"));
   // A restart that did not show says nothing about the command's own reply, which may be missing:
   // the charger answered the requests after the command, and the note says when the command got
   // no reply.
@@ -10582,7 +11948,7 @@ static void testResultsApart() {
     const uint32_t first = desk.reports[0].sent;
     CHECK_EQ(desk.flash.lookSentEpoch, first);
     CHECK_EQ(desk.flash.sentEpoch, 0u);
-    desk.epochBase -= 600.0;
+    desk.epochBase -= 610.0;  // back by the wait that follows, and by more than the look takes
     desk.sim.powered = true;
     desk.advance(ss::DUTY_RETRY_MS);
     CHECK(desk.pass(supervisor));
@@ -11166,6 +12532,8 @@ int main() {
   testUnsentReads();
   testRecovery();
   testSweeps();
+  testLateReplies();
+  testSettledLine();
   testLimitsLast();
   testCompensationOff();
   testText();
@@ -11173,6 +12541,7 @@ int main() {
   testRequestJson();
   testResultJson();
   testSupervisor();
+  testSettledLineSupervised();
   testWantsLine();
   testHistoryLost();
   testKeptDuty();
@@ -11190,6 +12559,8 @@ int main() {
   testReadFunction();
   testSupervisorSweeps();
   testTimeLimit();
+  // Most runs and looks of the suite began with a pause for the line to settle (2,659 of them).
+  CHECK_MSG(gStartsHeld >= 2000, "%ld runs and looks began on a line that had yet to settle", gStartsHeld);
   CHECK_EQ(gAllocLive, 0);
 
   if (gFailures != 0) {

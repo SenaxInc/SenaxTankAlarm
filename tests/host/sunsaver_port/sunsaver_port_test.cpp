@@ -7,15 +7,17 @@
 // The port: the time limit on a request (SolarRS485, SolarRequestLimit), the wait for a quiet
 // line before a request of charger programming (waitForQuietLine(), solarLineBusy()), the line
 // rest after a request without a reply, how a request that failed is told apart as refused,
-// unanswered or not sent (solarErrorIsRefusal(), ChargerCheckBus, ChargerProgramPort), and where
-// the port of a programming run feeds the watchdog and calls the run's hook.
+// unanswered or not sent (solarErrorIsRefusal(), ChargerCheckBus, ChargerProgramPort), where
+// the port of a programming run feeds the watchdog and calls the run's hook, and what is kept of
+// the last request on the link for a run that is about to begin (noteSolarRequest()).
 //
 // The manager, through its public calls, as the client's loop() makes them: when a poll is due
 // and what one costs on a line that does not answer, a charger check, and charger programming's
 // turn (SolarManager::serviceChargerProgramming()): whole runs onto a simulated SunSaver MPPT,
-// each of their requests lost in turn, a look at the charger on a link started for it, a link
-// that does not start, and a long walk of passes in which the manager's answer is held against
-// the supervisor's rules.
+// each of their requests lost in turn, a line that still owes a reply when a run is due, replies
+// that come late, a look at the charger on a link started for it and on the manager's own, a
+// link that does not start, and a long walk of passes in which the manager's answer is held
+// against the supervisor's rules.
 //
 // Under the code run the libraries the firmware is built with, unchanged and built for the Opta:
 // ArduinoModbus (its libmodbus, ModbusClient and ModbusRTUClient), ArduinoRS485 (RS485Class) and
@@ -1725,6 +1727,110 @@ static void testFeedsAndHook() {
   const uint32_t now = port.millisNow();
   CHECK(now == before || now == before + 1);
 }
+
+// What the manager keeps of the last request on the link, for a run that is about to begin
+// (noteSolarRequest()): whether the controller answered it, with a reply or with a refusal, and
+// when it ended. Every request is noted, the poll's reads, the charger check's and a run's own,
+// however it ended, and whatever was kept before it. What is left of SETTLE_MS since it ended is
+// what a run's port gives the run's first step (ChargerProgramPort::settleMs()): it runs down
+// with the client's clock, across the wrap of millis() too, and once it is over it stays over. A
+// request that the line left no gap for was not sent: it is no request here, and changes
+// nothing.
+static void testWhatTheLineOwes() {
+  static const Answer kHow[] = {GOOD, NONE, LATE, REFUSED, BAD_CRC, OTHER_FUNCTION, OTHER_IN_TIME};
+  for (Kind kind : kKinds) {
+    for (Answer how : kHow) {
+      for (int owedBefore = 0; owedBefore < 2; ++owedBefore) {
+        gCase = fmtStr("what the line owes: %s, %s, a reply %s before", kKindNames[kind], kAnswerNames[how],
+                       owedBefore ? "owed" : "not owed");
+        startLink(1000, 9600);
+        sSolarReplyOwed = owedBefore == 1;
+        sSolarRequestSeen = false;
+        answerNext(how, 1000);
+        gRequestFromUs = gNowUs;
+        const ss::IoStatus status = request(kind, 1000, 9600);
+        gRequestFromUs = 0;
+        if (how == GOOD || how == NONE || how == REFUSED) {
+          CHECK_EQ(status, how == GOOD ? ss::SSIO_OK : how == NONE ? ss::SSIO_NO_REPLY : ss::SSIO_REFUSED);
+        }
+        CHECK(status != ss::SSIO_NOT_SENT);
+        CHECK_EQ(sSolarReplyOwed, status != ss::SSIO_OK && status != ss::SSIO_REFUSED);
+        // It ended just now.
+        CHECK(sSolarRequestSeen);
+        const uint16_t left = solarSettleLeftMs();
+        CHECK_LE(left, ss::SETTLE_MS);
+        CHECK_GE(left + 1u, ss::SETTLE_MS);
+      }
+    }
+  }
+
+  // The time that is left runs down with the clock, and stays over once it is over: also when
+  // millis() comes round to the moment of that request again.
+  gCase = "what the line owes: the time that is left";
+  startLink(1000, 9600);
+  answerNext(GOOD, 1000);
+  CHECK_EQ(request(CHECK3, 1000, 9600), ss::SSIO_OK);
+  {
+    const uint64_t endedUs = gNowUs;
+    ChargerProgramPort port(1, ss::FunctionChoice(4), 1000, 9600, noHook);
+    for (uint32_t afterMs : {0u, 1u, 120u, 499u}) {
+      gNowUs = endedUs + (uint64_t)afterMs * 1000u;
+      const uint16_t left = port.settleMs();
+      CHECK_LE(left, ss::SETTLE_MS - afterMs);
+      CHECK_GE(left + 1u, ss::SETTLE_MS - afterMs);
+    }
+    CHECK(sSolarRequestSeen);
+    gNowUs = endedUs + (uint64_t)ss::SETTLE_MS * 1000u + 1000u;
+    CHECK_EQ(port.settleMs(), 0);
+    CHECK(!sSolarRequestSeen);
+    gNowUs = endedUs + 0x100000000ull * 1000u + 100000u;
+    CHECK_EQ(port.settleMs(), 0);
+  }
+
+  // A request that ends 0.1 s before millis() wraps, and a run that asks 0.15 s after the wrap.
+  gCase = "what the line owes: across the wrap of millis()";
+  startLink(1000, 9600);
+  {
+    const uint64_t turnUs = 0x100000000ull * 1000u;
+    gNowUs += turnUs - gNowUs % turnUs - 180000u;
+    answerNext(GOOD, 1000);
+    CHECK_EQ(request(CHECK3, 1000, 9600), ss::SSIO_OK);
+    const uint64_t endedUs = gNowUs;
+    CHECK(endedUs % turnUs > turnUs - 180000u);  // before the wrap
+    gNowUs = endedUs + 250000u;
+    CHECK(gNowUs % turnUs < 250000u);            // after it
+    ChargerProgramPort port(1, ss::FunctionChoice(4), 1000, 9600, noHook);
+    const uint16_t left = port.settleMs();
+    CHECK_LE(left, ss::SETTLE_MS - 250u);
+    CHECK_GE(left + 1u, ss::SETTLE_MS - 250u);
+    gNowUs += 10000000;  // long over, for the tests after this one
+    CHECK_EQ(port.settleMs(), 0);
+  }
+
+  // Not sent: the line carries bytes without a frame gap from before the request is asked for.
+  for (Kind kind : kRunKinds) {
+    for (int owedBefore = 0; owedBefore < 2; ++owedBefore) {
+      gCase = fmtStr("what the line owes: %s that is not sent, a reply %s before", kKindNames[kind],
+                     owedBefore ? "owed" : "not owed");
+      startLink(1000, 9600);
+      sSolarReplyOwed = owedBefore == 1;
+      sSolarRequestSeen = false;
+      const uint64_t callUs = gNowUs;
+      const uint64_t ch = gLine.charUs();
+      for (uint64_t i = 0; i < 3000000ull / ch; ++i) {
+        gLine.arrive(callUs - 5000 + i * ch, 0x55);
+      }
+      gRequestFromUs = callUs;
+      const ss::IoStatus status = request(kind, 1000, 9600);
+      gRequestFromUs = 0;
+      CHECK_EQ(status, ss::SSIO_NOT_SENT);
+      CHECK_EQ(sSolarReplyOwed, owedBefore == 1);
+      CHECK(!sSolarRequestSeen);
+      CHECK_EQ(solarSettleLeftMs(), 0);
+    }
+  }
+  sSolarReplyOwed = false;
+}
 #endif  // TANKALARM_SUNSAVER_PROGRAMMING
 
 // ============================================================================
@@ -1755,12 +1861,19 @@ class FarEnd {
     gLine.clear();
     replyEndsUs.clear();
     requests = 0;
+    behindUs_ = 0;
   }
 
   SimSunSaver sim;
   long requests = 0;                  // frames sent since forget()
   long loseRequest = -1;              // the frame with this number, from 0, does not reach the controller
   long deadFrom = -1;                 // nor does any frame from this number on
+  // The controller carries the frame with the number lateRequest out as any other, and its
+  // answer comes lateMs later than it would. The answers to the frames after it come in the
+  // order of their frames: none before the one before it, and each a response delay behind it,
+  // which is longer than the gap the port's wait for a quiet line watches. -1 for none.
+  long lateRequest = -1;
+  uint32_t lateMs = 0;
   std::vector<uint64_t> replyEndsUs;  // when the last byte of the answer to each frame was whole; 0 for none
 
  private:
@@ -1787,7 +1900,15 @@ class FarEnd {
     }
     uint64_t lastUs = 0;
     if (!reply.empty()) {
-      const uint64_t firstUs = endUs + (uint64_t)sim.responseDelayMs * 1000u + gLine.charUs();
+      const uint64_t delayUs = (uint64_t)sim.responseDelayMs * 1000u + gLine.charUs();
+      uint64_t firstUs = endUs + delayUs;
+      if (lateRequest >= 0) {
+        if (number == lateRequest) {
+          firstUs += (uint64_t)lateMs * 1000u;
+        }
+        firstUs = std::max(firstUs, behindUs_);
+        behindUs_ = firstUs + (reply.size() - 1) * gLine.charUs() + delayUs;
+      }
       putOnLine(reply, firstUs);
       lastUs = firstUs + (reply.size() - 1) * gLine.charUs();
     }
@@ -1795,6 +1916,7 @@ class FarEnd {
   }
 
   uint64_t zeroUs_ = 0;
+  uint64_t behindUs_ = 0;  // with lateRequest: the earliest the first byte of the next answer comes
 };
 
 // The client's flash, as far as the manager uses it: the writer it is given for the journal of
@@ -2501,8 +2623,11 @@ static void testTheChargerOffWhileItsLinkIsUp() {
 // register, with `function` (with 3 or 4 when that is 0: a look that finds its function); a
 // write is function 6 to an EEPROM register; the restart command switches coil 0x00FF on. A
 // request starts no sooner than the frame gap after the last byte of the reply before it. A
-// request without a reply is followed by its Modbus timeout and then by a rest as long. And
-// after a restart command the line is left alone for RESTART_WAIT_MS.
+// request without a reply is followed by its Modbus timeout and then by a rest as long. The
+// first answer after such a request may be the late reply to it, with the reply to its own
+// request still to come: the line is left alone for SETTLE_MS after it, as millis() counts
+// (not within a read that looks for its function, whose second request follows the refusal of
+// its first at once). And after a restart command the line is left alone for RESTART_WAIT_MS.
 static void checkFramesOfATurn(const FarEnd &far, uint8_t address, uint8_t function, uint16_t timeoutMs) {
   CHECK_EQ(gLine.sentWhileClosed, 0);
   CHECK_EQ(far.replyEndsUs.size(), gLine.sent.size());
@@ -2536,6 +2661,13 @@ static void checkFramesOfATurn(const FarEnd &far, uint8_t address, uint8_t funct
       CHECK_GE(nextUs, far.replyEndsUs[i] + gapUs);
     } else {
       CHECK_GE(nextUs, gLine.ends[i] + 2000ull * timeoutMs);
+    }
+    const std::vector<uint8_t> &next = gLine.sent[i + 1];
+    const bool otherFunctionNext = function == 0 && (f[1] == 3 || f[1] == 4) && next.size() == 8 &&
+                                   (next[1] == 3 || next[1] == 4) && next[1] != f[1] && next[2] == f[2] &&
+                                   next[3] == f[3];
+    if (i > 0 && far.replyEndsUs[i] != 0 && far.replyEndsUs[i - 1] == 0 && !otherFunctionNext) {
+      CHECK_GE(nextUs + 2000u, far.replyEndsUs[i] + (uint64_t)ss::SETTLE_MS * 1000u);
     }
     if (f[1] == 5) {
       CHECK_GE(nextUs, gLine.ends[i] + (uint64_t)ss::RESTART_WAIT_MS * 1000u);
@@ -2580,7 +2712,7 @@ static void checkControllerHolds(FarEnd &far, const ss::ProgramResult &result) {
 // show that the command works there, writes, restarts it again and reads everything back. The
 // controller then holds the profile, the journal in flash says that nothing is owed and that a
 // result waits, the charger check that was under way is dropped and the poll asked to run. All
-// of it in about ten seconds, with the watchdog fed and the run's hook called through every
+// of it in about eleven seconds, with the watchdog fed and the run's hook called through every
 // request and rest. The same settings asked for again are read and found, and nothing is written.
 // And a request that does not say that current may flow from the LOAD terminals is refused on a
 // controller whose load draws some. Once on a controller at address 1 that answers function 3,
@@ -2632,6 +2764,18 @@ static void testARunThroughTheManager() {
     CHECK(manager.chargerCheckActive());
     gNowUs += 2000000;
     CHECK(!manager.lineResting());
+    // Nor once the rest is over: the last request on the link went without an answer, and its
+    // reply may still come, into a request of the run. Programming asks for no pass and uses
+    // none. The charger check asks on and is answered: the line owes nothing as far as the
+    // client can tell, and the run may start.
+    CHECK(!manager.chargerProgrammingWantsLine(epochNow()));
+    CHECK(!programmingPass(manager));
+    CHECK_EQ(gLine.frames, 1);
+    CHECK(programming.requestWaiting());
+    CHECK(!manager.serviceChargerCheck(millis()));
+    CHECK_EQ(gLine.frames, 1 + SOLAR_CHARGER_CHECK_REGISTERS_PER_STEP);
+    CHECK(manager.chargerProgrammingWantsLine(epochNow()));
+    const uint64_t checkedUs = gNowUs;  // the check's last request has just ended
 
     // The run.
     far.forget();
@@ -2660,6 +2804,13 @@ static void testARunThroughTheManager() {
     // What went out.
     checkFramesOfATurn(far, address, function, 1000);
     checkHookBeforeEachFrame();
+    // Its first request went out SETTLE_MS after the check's last one ended, as millis() counts,
+    // and no later than that takes: what that request may have left owed had come in by then.
+    CHECK(!gLine.starts.empty());
+    if (!gLine.starts.empty()) {
+      CHECK_GE(gLine.starts[0] + 2000u, checkedUs + (uint64_t)ss::SETTLE_MS * 1000u);
+      CHECK_LE(gLine.starts[0], checkedUs + (uint64_t)ss::SETTLE_MS * 1000u + 10000u);
+    }
     long writes = 0;
     long restarts = 0;
     for (const std::vector<uint8_t> &f : gLine.sent) {
@@ -2680,9 +2831,11 @@ static void testARunThroughTheManager() {
     CHECK_EQ(far.sim.regs[0xE01C], far.sim.setVolts(13.60));  // EV_hvr
     CHECK_EQ(far.sim.regs[0xE022], far.sim.setVolts(13.10));  // EV_lvd
     CHECK_EQ(far.sim.regs[0xE023], far.sim.setVolts(13.25));  // EV_lvr
-    // A run on a line that answers takes about ten seconds.
-    CHECK_GE(tookUs, 5000000u);
-    CHECK_LE(tookUs, 15000000u);
+    // A run on a line that answers takes about eleven seconds (10.99 s here): half a second of it
+    // is the pause at its start, the charger check's request having just ended, and half a second
+    // follows the first answer after each of its two restarts.
+    CHECK_GE(tookUs, 10000000u);
+    CHECK_LE(tookUs, 12000000u);
     // The port fed the watchdog and called the run's hook as each request began and through
     // every rest: no stretch of the run without them is longer than a request may take.
     CHECK_GE(gHookAtUs.size(), gLine.sent.size());
@@ -2757,16 +2910,24 @@ static void testARunThroughTheManager() {
   }
 }
 
-// The same run with one of its requests lost, each of them in turn: a read before the first
-// restart command, a write, a restart command, a read after it. A request that goes unanswered is
-// followed by its timeout and a rest (checkFramesOfATurn()), the run asks again, and it ends as it
-// does on a line that loses nothing: programmed, the controller restarted twice and holding what
-// the result says, within the run's time limit. Two of the run's requests get no answer on any
-// line, the first after each restart command, which finds the controller restarting: losing one
-// of those changes nothing.
+// The same run with one of its requests lost, each of them in turn.
+//
+// One of the run's first reads, before its first restart command: the run ends there, as no
+// link, with nothing written and no restart command sent. It does not ask that register again:
+// a reply to the lost request that came late would answer the second request, and the reply to
+// that one the register after it (sunsaver::Programmer). The request is answered with that
+// result, and asked for once more, after the poll that the turn asked for, it is carried out.
+//
+// A request after that, a write, a restart command or a read: it is followed by its timeout and
+// a rest, the run asks again, rests for SETTLE_MS after the first answer that follows
+// (checkFramesOfATurn()), and ends as it does on a line that loses nothing: programmed, the
+// controller restarted twice and holding what the result says, within the run's time limit. Two
+// of the run's requests get no answer on any line, the first after each restart command, which
+// finds the controller restarting: losing one of those changes nothing.
 static void testARunWithALostRequest() {
   long requests = 0;
-  std::vector<bool> answered;  // of the run that loses nothing: which requests the controller answered
+  long firstReads = 0;         // of the run that loses nothing: the requests before its first restart command,
+  std::vector<bool> answered;  // and which of its requests the controller answered
   for (long lost = -1; lost < requests; ++lost) {
     gCase = fmtStr("a run with request %ld lost", lost);
     quietStart();
@@ -2774,6 +2935,7 @@ static void testARunWithALostRequest() {
     SolarManager manager;
     manager.beginChargerProgramming(ss::emptyJournal(), keepJournal);
     manager.setChargerRunHook(notingHook);
+    const ss::Supervisor &programming = manager.chargerProgramming();
     CHECK(manager.begin(managerConfig(true)));
     CHECK(manager.requestChargerProgram(101, ss::lifepo4Profile(), 0, 0, true, epochNow(), (uint32_t)epochNow()));
     far.forget();
@@ -2783,6 +2945,42 @@ static void testARunWithALostRequest() {
     const uint64_t t0 = gNowUs;
     CHECK(programmingPass(manager));
     CHECK_LE(gNowUs - t0, (uint64_t)ss::RUN_LIMIT_MS * 1000u);
+    const ss::ProgramResult result = programming.report();
+    CHECK_EQ(programming.reportRequestId(), 101u);
+    CHECK(!result.followUp);
+    CHECK(!programming.dutyOwed());
+    CHECK(!programming.requestWaiting());
+    checkFramesOfATurn(far, 1, 3, 1000);
+    checkHookBeforeEachFrame();
+    if (lost >= 0 && lost < firstReads) {
+      CHECK_EQ(far.requests, lost + 1);  // it ended at the read that got no reply
+      CHECK_EQ(result.outcome, ss::OUTCOME_NO_LINK);
+      CHECK(!result.wroteAny);
+      CHECK_EQ(far.sim.resets, 0u);
+      for (const std::vector<uint8_t> &f : gLine.sent) {
+        CHECK_EQ(f[1], 3);  // reads, and nothing else
+      }
+      CHECK(manager.lineResting());
+      // Asked for once more. The poll comes first, when the line has rested.
+      far.loseRequest = -1;
+      CHECK(manager.requestChargerProgram(102, ss::lifepo4Profile(), 0, 0, true, epochNow(), (uint32_t)epochNow()));
+      gNowUs += 2000000;
+      CHECK(!manager.chargerProgrammingWantsLine(epochNow()));
+      CHECK(manager.poll(millis()));
+      CHECK(manager.getData().lastPollOk);
+      CHECK(manager.chargerProgrammingWantsLine(epochNow()));
+      far.forget();
+      CHECK(programmingPass(manager));
+      const ss::ProgramResult again = programming.report();
+      CHECK_EQ(programming.reportRequestId(), 102u);
+      CHECK_EQ(again.outcome, ss::OUTCOME_PROGRAMMED);
+      CHECK_EQ(far.requests, requests);
+      CHECK_EQ(far.sim.resets, 2u);
+      checkFramesOfATurn(far, 1, 3, 1000);
+      checkControllerHolds(far, again);
+      manager.end();
+      continue;
+    }
     if (lost < 0) {
       requests = far.requests;  // what a run sends when nothing is lost
       CHECK_GE(requests, 100);
@@ -2792,19 +2990,318 @@ static void testARunWithALostRequest() {
         unanswered += endUs == 0 ? 1 : 0;
       }
       CHECK_EQ(unanswered, 2);
+      while (firstReads < requests && gLine.sent[(size_t)firstReads][1] != 5) {
+        ++firstReads;
+      }
+      CHECK_EQ(firstReads, ss::ITEM_COUNT);
     } else if (answered[(size_t)lost]) {
       CHECK(far.requests > requests);  // the lost one was asked again
     } else {
       CHECK_EQ(far.requests, requests);
     }
-    const ss::ProgramResult result = manager.chargerProgramming().report();
     CHECK_EQ(result.outcome, ss::OUTCOME_PROGRAMMED);
-    CHECK(!result.followUp);
-    CHECK(!manager.chargerProgramming().dutyOwed());
     CHECK_EQ(far.sim.resets, 2u);
+    checkControllerHolds(far, result);
+    manager.end();
+  }
+}
+
+// While the poll runs, a request waits for a line that owes no reply as far as the client can
+// tell. A request of the charger check that went without an answer may still be answered once
+// the line's rest is over, and a run takes the first reply that comes for its own: programming
+// asks for no pass, and takes no turn in one it is given, however long ago that request was,
+// until a request on the link is answered again: by a reply or by a refusal to the charger
+// check, or by a poll.
+static void testNoTurnWhileAReplyIsOwed() {
+  static const char *const kHow[] = {"the charger check is answered", "the charger check is refused",
+                                     "the next poll is answered"};
+  for (int how = 0; how < 3; ++how) {
+    gCase = fmtStr("no turn while a reply is owed: %s", kHow[how]);
+    quietStart();
+    FarEnd far;
+    SolarManager manager;
+    manager.beginChargerProgramming(ss::emptyJournal(), keepJournal);
+    const ss::Supervisor &programming = manager.chargerProgramming();
+    CHECK(manager.begin(managerConfig(true)));
+    CHECK(manager.poll(millis()));
+    CHECK(manager.getData().lastPollOk);
+    CHECK(manager.requestChargerProgram(101, ss::lifepo4Profile(), 0, 0, true, epochNow(), (uint32_t)epochNow()));
+    gNowUs += 2000000;
+    CHECK(manager.chargerProgrammingWantsLine(epochNow()));
+    far.forget();
+    far.loseRequest = 0;
+    uint16_t raw = 0;
+    CHECK_EQ(ChargerCheckBus(1, 3).readRegister(0xE000, &raw), ss::SSIO_NO_REPLY);
+    far.loseRequest = -1;
+    CHECK(manager.lineResting());
+    CHECK(!manager.chargerProgrammingWantsLine(epochNow()));
+    CHECK(!programmingPass(manager));
+    // The rest over, a minute later, an hour later: time alone settles nothing.
+    for (uint32_t laterS : {2u, 60u, 3000u}) {
+      gNowUs += (uint64_t)laterS * 1000000u;
+      CHECK(!manager.lineResting());
+      CHECK(!manager.chargerProgrammingWantsLine(epochNow()));
+      CHECK(!programmingPass(manager));
+      CHECK_EQ(gLine.frames, 1);
+      CHECK(programming.requestWaiting());
+      CHECK(!programming.reportDue());
+    }
+    if (how == 0) {
+      CHECK_EQ(ChargerCheckBus(1, 3).readRegister(0xE000, &raw), ss::SSIO_OK);
+    } else if (how == 1) {
+      // A register the controller does not have: its refusal is an answer, and nothing more is
+      // to come after it.
+      CHECK_EQ(ChargerCheckBus(1, 3).readRegister(0x7000, &raw), ss::SSIO_REFUSED);
+    } else {
+      CHECK(manager.poll(millis()));  // long due
+      CHECK(manager.getData().lastPollOk);
+    }
+    CHECK(manager.chargerProgrammingWantsLine(epochNow()));
+    far.forget();
+    CHECK(programmingPass(manager));
+    CHECK(gLine.frames > 0);
+    CHECK_EQ(programming.reportRequestId(), 101u);
+    CHECK_EQ(programming.report().outcome, ss::OUTCOME_PROGRAMMED);
+    checkFramesOfATurn(far, 1, 3, 1000);
+    manager.end();
+  }
+}
+
+// A run's first request goes out no sooner than SETTLE_MS after the last request on the link
+// ended, whoever made it: here the poll's last, which was answered. The run's first step asks its
+// port how much of that time is left, and the port rests for it, with the watchdog fed and the
+// run's hook called as in any rest. What the line may have owed after that request (the reply to
+// it, when the answer it got was a late reply to the request before) has come in by then, and
+// the port drops it before it sends. A run that begins later than that sends at once.
+static void testARunBeginsOnALineThatHasSettled() {
+  static const uint32_t kSinceMs[] = {0, 1, 300, 499, 500, 501, 5000};
+  for (uint32_t sinceMs : kSinceMs) {
+    gCase = fmtStr("a run begins on a line that has settled: %u ms after the poll", (unsigned)sinceMs);
+    quietStart();
+    FarEnd far;
+    SolarManager manager;
+    manager.beginChargerProgramming(ss::emptyJournal(), keepJournal);
+    manager.setChargerRunHook(notingHook);
+    CHECK(manager.begin(managerConfig(true)));
+    CHECK(manager.requestChargerProgram(101, ss::lifepo4Profile(), 0, 0, true, epochNow(), (uint32_t)epochNow()));
+    gNowUs += 5000000;
+    manager.forcePollSoon();
+    CHECK(manager.poll(millis()));
+    CHECK(manager.getData().lastPollOk);
+    const uint64_t polledUs = gNowUs;  // the poll's last request has just ended
+    gNowUs += (uint64_t)sinceMs * 1000u;
+    far.forget();
+    gHookAtUs.clear();
+    gFeedsAtHook.clear();
+    const uint64_t t0 = gNowUs;
+    CHECK(programmingPass(manager));
+    CHECK_EQ(manager.chargerProgramming().report().outcome, ss::OUTCOME_PROGRAMMED);
+    CHECK(!gLine.starts.empty());
+    CHECK(!gHookAtUs.empty());
+    if (!gLine.starts.empty() && !gHookAtUs.empty()) {
+      const uint64_t firstUs = gLine.starts[0];
+      const uint64_t settledUs = polledUs + (uint64_t)ss::SETTLE_MS * 1000u;
+      if (sinceMs < ss::SETTLE_MS) {
+        CHECK_GE(firstUs + 2000u, settledUs);   // as millis() counts,
+        CHECK_LE(firstUs, settledUs + 10000u);  // and no later than that takes
+      } else {
+        CHECK_LE(firstUs, t0 + 10000u);  // at once: the wait for a quiet line, and nothing before it
+      }
+      // The watchdog and the hook, from the start of the pass and through that rest.
+      CHECK_LE(gHookAtUs[0] - t0, 1000u);
+      for (size_t i = 1; i < gHookAtUs.size() && gHookAtUs[i] <= firstUs; ++i) {
+        CHECK_LE(gHookAtUs[i] - gHookAtUs[i - 1], 100100u);
+      }
+    }
     checkFramesOfATurn(far, 1, 3, 1000);
     checkHookBeforeEachFrame();
+    manager.end();
+  }
+}
+
+// Every register of the plan was read as the controller held it before the run: none as another
+// register's word.
+static void checkReadAsItWas(const ss::ProgramResult &result, const std::map<uint16_t, uint16_t> &before) {
+  CHECK_EQ(result.planned, ss::PLAN_ENTRIES);
+  for (uint8_t i = 0; i < result.planned && i < ss::PLAN_ENTRIES; ++i) {
+    const std::map<uint16_t, uint16_t>::const_iterator held = before.find(ss::item(result.entries[i].item).addr);
+    CHECK(held != before.end());
+    if (held != before.end()) {
+      CHECK_EQ(result.entries[i].before, held->second);
+    }
+  }
+}
+
+// Replies that come late, through the port and ArduinoModbus as the Opta runs them. A Modbus
+// reply does not name the register it answers: one that comes after its request was given up is
+// taken by the request that waits then, when it is a reply of its kind, and the reply to that
+// request is left for the one after it (FarEnd::lateRequest). At three places:
+//
+// Before a run. A request of the charger check goes unanswered, and its reply comes into the
+// check's next request, which takes it. That request was answered, so the run may start, and
+// its own reply is still on its way. The run's first request waits until SETTLE_MS have passed,
+// the port drops what came in, and every register of the run is read as itself.
+//
+// At one of a run's first reads, on a controller with a load fault whose load state reads as no
+// fault at all where a fault word is expected. The run ends at that read, as no link, and
+// nothing is written. (Asked once more, the load state took its own late reply, and the load
+// fault the reply to that second request: the run read no fault on this controller, and every
+// register after it as the one before it.) Asked for again later, the run reads the fault as it
+// is and refuses for it.
+//
+// In a run's last reading, after it has written and restarted the controller. The run asks the
+// register again, and the late reply it takes is that register's own. It rests for SETTLE_MS
+// before the next register, which is then read as itself: the run ends as programmed, with
+// every register found as it was written.
+static void testRepliesThatComeLate() {
+  gCase = "replies that come late: before a run";
+  quietStart();
+  {
+    FarEnd far;
+    SolarManager manager;
+    manager.beginChargerProgramming(ss::emptyJournal(), keepJournal);
+    const ss::Supervisor &programming = manager.chargerProgramming();
+    CHECK(manager.begin(managerConfig(true)));
+    CHECK(manager.requestChargerProgram(101, ss::lifepo4Profile(), 0, 0, true, epochNow(), (uint32_t)epochNow()));
+    gNowUs += 5000000;
+    CHECK(manager.chargerProgrammingWantsLine(epochNow()));
+    const std::map<uint16_t, uint16_t> before = far.sim.regs;
+    far.forget();
+    far.lateRequest = 0;
+    far.lateMs = 2300;
+    uint16_t raw = 0;
+    const uint64_t askedUs = gNowUs;
+    CHECK_EQ(ChargerCheckBus(1, 3).readRegister(0xE01B, &raw), ss::SSIO_NO_REPLY);  // EV_hvd
+    CHECK(!manager.chargerProgrammingWantsLine(epochNow()));
+    // The line's rest is over two seconds after that request went out, and its reply comes 0.3 s
+    // after that: into the check's next request, for another register.
+    gNowUs = askedUs + 2100000u;
+    CHECK(!manager.lineResting());
+    CHECK_EQ(ChargerCheckBus(1, 3).readRegister(0xE01C, &raw), ss::SSIO_OK);  // EV_hvr
+    const uint64_t answeredUs = gNowUs;
+    // The line is as this test means it to be: the check was given EV_hvd's word, and the reply
+    // to its second request is still on its way.
+    CHECK(far.sim.regs[0xE01B] != far.sim.regs[0xE01C]);
+    CHECK_EQ(raw, far.sim.regs[0xE01B]);
+    CHECK_EQ(far.replyEndsUs.size(), 2);
+    CHECK(far.replyEndsUs.size() == 2 && far.replyEndsUs[1] > answeredUs);
+    CHECK(manager.chargerProgrammingWantsLine(epochNow()));
+    CHECK(programmingPass(manager));
+    CHECK(gLine.starts.size() > 2);
+    if (gLine.starts.size() > 2 && far.replyEndsUs.size() > 2) {
+      CHECK_GE(gLine.starts[2] + 2000u, answeredUs + (uint64_t)ss::SETTLE_MS * 1000u);
+      CHECK(gLine.starts[2] > far.replyEndsUs[1]);  // it had come in by then
+    }
+    const ss::ProgramResult result = programming.report();
+    CHECK_EQ(programming.reportRequestId(), 101u);
+    CHECK_EQ(result.outcome, ss::OUTCOME_PROGRAMMED);
+    CHECK_EQ(far.sim.resets, 2u);
     checkControllerHolds(far, result);
+    checkReadAsItWas(result, before);
+    manager.end();
+  }
+
+  gCase = "replies that come late: one of a run's first reads";
+  quietStart();
+  {
+    FarEnd far;
+    far.sim.regs[ss::item(ss::I_LOAD_FAULT).addr] = 0x0001;  // a fault: no run writes to this controller
+    far.sim.regs[ss::item(ss::I_LOAD_STATE).addr] = 0;       // and what reads as none in its place
+    SolarManager manager;
+    manager.beginChargerProgramming(ss::emptyJournal(), keepJournal);
+    const ss::Supervisor &programming = manager.chargerProgramming();
+    CHECK(manager.begin(managerConfig(true)));
+    CHECK(manager.requestChargerProgram(101, ss::lifepo4Profile(), 0, 0, true, epochNow(), (uint32_t)epochNow()));
+    gNowUs += 5000000;
+    far.forget();
+    far.lateRequest = ss::I_LOAD_STATE;  // a run's first reads go in the order of the items
+    far.lateMs = 2300;
+    CHECK(programmingPass(manager));
+    far.lateRequest = -1;
+    CHECK_EQ(far.requests, (long)ss::I_LOAD_STATE + 1);
+    CHECK_EQ(programming.reportRequestId(), 101u);
+    const ss::ProgramResult result = programming.report();
+    CHECK_EQ(result.outcome, ss::OUTCOME_NO_LINK);
+    CHECK(!result.wroteAny);
+    CHECK(!result.followUp);
+    CHECK(!programming.dutyOwed());
+    CHECK_EQ(far.sim.resets, 0u);
+    for (const std::vector<uint8_t> &f : gLine.sent) {
+      CHECK_EQ(f[1], 3);  // reads, and nothing else
+    }
+    // The reply comes while nothing waits for it, and the poll that the turn asked for drops it
+    // before it sends. Asked for again, the run reads the fault and refuses.
+    gNowUs += 5000000;
+    CHECK(manager.poll(millis()));
+    CHECK(manager.getData().lastPollOk);
+    CHECK(manager.requestChargerProgram(102, ss::lifepo4Profile(), 0, 0, true, epochNow(), (uint32_t)epochNow()));
+    far.forget();
+    CHECK(programmingPass(manager));
+    CHECK_EQ(programming.reportRequestId(), 102u);
+    CHECK_EQ(programming.report().outcome, ss::OUTCOME_REFUSED);
+    CHECK_EQ(programming.report().refusals, ss::REFUSE_FAULT);
+    CHECK_EQ(programming.report().loadFault, 0x0001);
+    CHECK_EQ(far.sim.resets, 0u);
+    for (const std::vector<uint8_t> &f : gLine.sent) {
+      CHECK_EQ(f[1], 3);
+    }
+    manager.end();
+  }
+
+  // The last reading: its fourth register. In a run that loses nothing the second restart
+  // command is followed by a look that finds the controller restarting, one that finds it back,
+  // its load fault, and then the registers of the plan.
+  long requests = 0;
+  long late = -1;
+  for (int pass = 0; pass < 2; ++pass) {
+    gCase = fmtStr("replies that come late: a run's last reading%s", pass == 0 ? ", the run without one" : "");
+    quietStart();
+    FarEnd far;
+    SolarManager manager;
+    manager.beginChargerProgramming(ss::emptyJournal(), keepJournal);
+    const ss::Supervisor &programming = manager.chargerProgramming();
+    CHECK(manager.begin(managerConfig(true)));
+    CHECK(manager.requestChargerProgram(101, ss::lifepo4Profile(), 0, 0, true, epochNow(), (uint32_t)epochNow()));
+    gNowUs += 5000000;
+    far.forget();
+    if (pass == 1) {
+      far.lateRequest = late;
+      far.lateMs = 2300;
+    }
+    CHECK(programmingPass(manager));
+    const ss::ProgramResult result = programming.report();
+    CHECK_EQ(result.outcome, ss::OUTCOME_PROGRAMMED);
+    CHECK_EQ(far.sim.resets, 2u);
+    checkControllerHolds(far, result);
+    if (pass == 0) {
+      requests = far.requests;
+      long restarts = 0;
+      for (size_t i = 0; i < gLine.sent.size() && late < 0; ++i) {
+        if (gLine.sent[i][1] == 5 && ++restarts == 2) {
+          late = (long)i + 7;
+        }
+      }
+      CHECK(late > 0 && late + 2 < requests);
+      if (!(late > 0 && late + 2 < requests)) {
+        manager.end();
+        return;
+      }
+      CHECK(gLine.sent[(size_t)late][1] == 3 && gLine.sent[(size_t)late][2] == 0xE0);  // a register of the plan
+    } else {
+      // That register was asked once more, and no other. The second request took the late reply,
+      // and the run rested before it asked the next: the reply to the second had come in by then.
+      CHECK_EQ(far.requests, requests + 1);
+      const size_t at = (size_t)late;
+      CHECK(gLine.sent.size() > at + 2 && far.replyEndsUs.size() > at + 2);
+      if (gLine.sent.size() > at + 2 && far.replyEndsUs.size() > at + 2) {
+        CHECK(gLine.sent[at + 1] == gLine.sent[at]);
+        CHECK(far.replyEndsUs[at] > gLine.ends[at + 1]);   // it came into the second request,
+        CHECK(far.replyEndsUs[at] < gLine.starts[at + 2]);
+        CHECK(far.replyEndsUs[at + 1] > far.replyEndsUs[at]);  // whose own reply came behind it,
+        CHECK(far.replyEndsUs[at + 1] < gLine.starts[at + 2]);  // before the next register was asked
+        CHECK_GE(gLine.starts[at + 2] + 2000u, far.replyEndsUs[at] + (uint64_t)ss::SETTLE_MS * 1000u);
+      }
+    }
     manager.end();
   }
 }
@@ -3035,6 +3532,70 @@ static void testALookOnALinkThatDoesNotStart() {
     CHECK(manager.poll(millis()));
     CHECK_EQ(gLine.frames, 4);
     manager.end();
+  }
+}
+
+// A look that is owed while the charger is off in the config and the manager's link is up all the
+// same: the charger went off by setConfig() alone, without end(). No poll runs, so the look has
+// its turn without one. It talks on the link that is up, and leaves it up: the manager counts it
+// as up, and when the config turns the charger on again, by setConfig() alone too, the poll
+// talks on it. No link is started for the look, and none is stopped. (Stopped after the look,
+// the link was closed under a manager that counted it as up: the poll after it sent nothing.)
+static void testALookOnTheManagersLink() {
+  for (int waits = 0; waits < 2; ++waits) {
+    gCase = fmtStr("a look on the manager's link: controller %s", waits ? "waits for its restart" : "does not wait");
+    quietStart();
+    FarEnd far(5);
+    if (waits) {
+      far.sim.regs[0x0012] |= 1u << 5;  // array_fault: an EEPROM setting was edited
+      far.sim.regs[0x001B] |= 1u << 6;  // load_fault: the same
+    }
+    SolarManager manager;
+    manager.setChargerRunHook(notingHook);
+    manager.beginChargerProgramming(dutyJournal(5, 4), keepJournal);
+    const ss::Supervisor &programming = manager.chargerProgramming();
+    CHECK(manager.begin(managerConfig(true, 5)));
+    CHECK(manager.isInitialized());
+    manager.setConfig(managerConfig(false, 5));
+    CHECK(manager.isInitialized());
+    CHECK(programming.dutyOwed());
+    gNowUs += 5000000;
+    far.forget();
+    const long opens = gLine.opens;
+    const long closes = gLine.closes;
+    const long tried = gModbus.startsTried;
+    CHECK(!manager.chargerProgrammingWantsLine(epochNow()));  // no poll runs: there is no pass to ask for
+    CHECK(!programmingPass(manager, false));
+    CHECK_EQ(gLine.frames, 0);
+
+    CHECK(programmingPass(manager));
+    CHECK_EQ(gModbus.startsTried, tried);  // no link was started for it,
+    CHECK_EQ(gLine.opens, opens);
+    CHECK_EQ(gLine.closes, closes);        // and none stopped
+    CHECK(gLine.open);
+    CHECK(manager.isInitialized());
+    CHECK(gLine.frames > 0);
+    checkFramesOfATurn(far, 5, 4, 1000);
+    checkHookBeforeEachFrame();
+    CHECK_EQ(far.sim.resets, waits ? 1u : 0u);
+    CHECK(!programming.dutyOwed());
+    CHECK(programming.reportDue());
+    CHECK_EQ(programming.reportRequestId(), 41u);
+    CHECK_EQ(programming.report().outcome, ss::OUTCOME_INTERRUPTED);
+
+    // The charger on again, by setConfig() alone: the poll talks on that link.
+    gNowUs += 5000000;
+    manager.setConfig(managerConfig(true, 5));
+    far.forget();
+    CHECK(manager.poll(millis()));
+    CHECK_EQ(gLine.frames, 4);
+    CHECK_EQ(gLine.sentWhileClosed, 0);
+    CHECK(manager.getData().lastPollOk);
+    CHECK_EQ(gLine.opens, opens);
+    CHECK_EQ(gLine.closes, closes);
+    manager.end();
+    CHECK_EQ(gLine.closes, closes + 1);
+    CHECK(!gLine.open);
   }
 }
 
@@ -3294,7 +3855,10 @@ static void testThePollAfterATurn() {
 // that talked and by nothing else here. A turn that talked asks for a poll, and until that poll
 // has run the answer of the poll before it lets nothing start: no turn for the controller the
 // config names, and no charger check, which starts exactly where the last poll answered and none
-// is asked for.
+// is asked for. The charger check has its steps too, in the passes that neither the poll nor
+// programming talked in, and while the last request on the link, whoever made it, went without
+// an answer, there is no turn for what waits for a poll. And the first request of a turn goes
+// out no sooner than SETTLE_MS after the last request before it ended.
 static uint32_t gWalkSeed = 1;
 static uint32_t walkNumber() {
   gWalkSeed = gWalkSeed * 1664525u + 1013904223u;
@@ -3304,7 +3868,8 @@ static bool walkChance(uint32_t percent) { return walkNumber() % 100 < percent; 
 
 static void testEveryPassOfAWalk() {
   long noLinkTurns = 0, ownLinkTurns = 0, pollLinkTurns = 0, quietPasses = 0, looks = 0, asked = 0;
-  long checksStarted = 0, checksHeldByPoll = 0, turnsHeldByPoll = 0;
+  long checksStarted = 0, checksHeldByPoll = 0, turnsHeldByPoll = 0, turnsHeldByReply = 0, checkSteps = 0;
+  long turnsAfterSettling = 0;
   for (uint32_t seed = 1; seed <= 4; ++seed) {
     gWalkSeed = seed;
     quietStart();
@@ -3316,6 +3881,17 @@ static void testEveryPassOfAWalk() {
     uint32_t requestId = 100;
     uint8_t address = 1;
     bool pollAsked = false;  // a turn talked to the controller, and no poll has run since
+    bool replyOwed = false;  // the last frame on the line got no answer,
+    uint64_t lastRequestUs = 0;  // and when the request it was ended, at the earliest (0: none yet)
+    // After whatever may have sent, with the frames since the last forget() in the line's log.
+    const auto noteRequests = [&]() {
+      if (gLine.sent.empty() || far.replyEndsUs.size() != gLine.sent.size()) {
+        return;
+      }
+      const uint64_t replyUs = far.replyEndsUs.back();
+      replyOwed = replyUs == 0;
+      lastRequestUs = replyUs != 0 ? replyUs : gLine.ends.back() + 1000000u;  // its Modbus timeout
+    };
     for (int step = 0; step < 2500; ++step) {
       gCase = fmtStr("every pass of a walk: seed %u, step %d", (unsigned)seed, step);
       // Time passes: mostly a pass's sleep, now and then ten minutes, a day, or nothing.
@@ -3343,8 +3919,9 @@ static void testEveryPassOfAWalk() {
       const bool clockSet = walkChance(95);
       const double epoch = clockSet ? epochNow() : 0.0;
       // Where a poll is asked for and has yet to run, the walk lingers: the poll comes less often
-      // there, and a request and a charger check more often, so that both meet that state.
-      const bool lingering = pollAsked && manager.isEnabled();
+      // there, and a request and a charger check more often, so that both meet that state. So it
+      // does where the last request on the line went without an answer after a poll that stands.
+      const bool lingering = (pollAsked || (replyOwed && manager.getData().lastPollOk)) && manager.isEnabled();
       if (walkChance(1)) {
         // The client restarted during a run: it starts with a look owed, to a controller the
         // journal names or does not.
@@ -3378,7 +3955,8 @@ static void testEveryPassOfAWalk() {
       ss::Line line;
       line.free = allowed && !manager.lineResting();
       line.polling = manager.isEnabled();
-      line.pollAnswered = line.polling && manager.getData().lastPollOk && !pollAsked;
+      noteRequests();  // the start of a link, and the poll
+      line.pollAnswered = line.polling && manager.getData().lastPollOk && !pollAsked && !replyOwed;
       line.configured = manager.getConfig().modbusSlaveId;
       const uint8_t target = programming.controllerToUse(line.configured);
       const bool turnDue = programming.wantsLine(epoch, nowMs) && programming.mayTalkTo(target, line);
@@ -3386,6 +3964,11 @@ static void testEveryPassOfAWalk() {
       if (!turnDue && pollAsked && line.free && line.polling && manager.getData().lastPollOk &&
           programming.wantsLine(epoch, nowMs)) {
         ++turnsHeldByPoll;
+      }
+      // And one that only a reply that is owed holds back.
+      if (!turnDue && !pollAsked && replyOwed && line.free && line.polling && manager.getData().lastPollOk &&
+          programming.wantsLine(epoch, nowMs)) {
+        ++turnsHeldByReply;
       }
       const bool linkFails = gModbus.startFails;
       const bool checking = manager.chargerCheckActive();
@@ -3403,6 +3986,13 @@ static void testEveryPassOfAWalk() {
       for (const std::vector<uint8_t> &f : gLine.sent) {
         CHECK_EQ(f[0], target);
       }
+      // The first request of a turn: SETTLE_MS after the last request before it ended, as
+      // millis() counts.
+      if (!gLine.starts.empty() && lastRequestUs != 0) {
+        CHECK_GE(gLine.starts[0] + 2000u, lastRequestUs + (uint64_t)ss::SETTLE_MS * 1000u);
+        turnsAfterSettling += gLine.starts[0] < lastRequestUs + (uint64_t)ss::SETTLE_MS * 1000u + 10000u ? 1 : 0;
+      }
+      noteRequests();
       if (turn && !line.polling && linkFails) {
         ++noLinkTurns;
         CHECK_EQ(gModbus.startsTried, tried + 1);
@@ -3439,6 +4029,19 @@ static void testEveryPassOfAWalk() {
         manager.chargerProgramReportSending(sentAt);
         manager.chargerProgramReportTaken(sentAt);
       }
+      // The charger check's part of the pass: a step, where neither the poll nor programming
+      // talked in it. Now and then the line loses the step's first request, which ends the step.
+      // Where that leaves a reply owed after a poll that stands, the walk lingers: the check's
+      // next step comes less often there, as the poll does, and a request more often.
+      const bool heldByReply = replyOwed && !pollAsked && manager.isEnabled() && manager.getData().lastPollOk;
+      if (!polled && !turn && manager.chargerCheckActive() && walkChance(heldByReply ? 25 : 70)) {
+        far.forget();
+        far.loseRequest = walkChance(15) ? 0 : -1;
+        manager.serviceChargerCheck(millis());
+        far.loseRequest = -1;
+        checkSteps += gLine.frames > 0 ? 1 : 0;
+        noteRequests();
+      }
     }
     manager.end();
   }
@@ -3452,11 +4055,15 @@ static void testEveryPassOfAWalk() {
   CHECK_GE(checksStarted, 20);
   CHECK_GE(checksHeldByPoll, 20);
   CHECK_GE(turnsHeldByPoll, 10);
+  CHECK_GE(checkSteps, 50);
+  CHECK_GE(turnsHeldByReply, 10);
+  CHECK_GE(turnsAfterSettling, 10);
   gWalkCounts = fmtStr("%ld turns on a link that did not start, %ld on a link of their own, %ld on the poll's link, %ld "
                        "passes without one; %ld checks started, %ld checks and %ld turns held back by a poll that "
-                       "was asked for",
+                       "was asked for; %ld steps of a check, %ld turns held back by a reply that was owed, %ld that "
+                       "began as the line had settled",
                        noLinkTurns, ownLinkTurns, pollLinkTurns, quietPasses, checksStarted, checksHeldByPoll,
-                       turnsHeldByPoll);
+                       turnsHeldByPoll, checkSteps, turnsHeldByReply, turnsAfterSettling);
 }
 
 #else  // !TANKALARM_SUNSAVER_PROGRAMMING
@@ -3574,10 +4181,15 @@ int main() {
   testNoiseThatStops();
   testReadFindsItsFunction();
   testFeedsAndHook();
+  testWhatTheLineOwes();
   testARunThroughTheManager();
   testARunWithALostRequest();
+  testNoTurnWhileAReplyIsOwed();
+  testARunBeginsOnALineThatHasSettled();
+  testRepliesThatComeLate();
   testALookOnALinkOfItsOwn();
   testALookOnALinkThatDoesNotStart();
+  testALookOnTheManagersLink();
   testWaitingForAPollThatAnswers();
   testThePollAfterATurn();
   testEveryPassOfAWalk();

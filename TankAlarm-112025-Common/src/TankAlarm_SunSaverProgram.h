@@ -16,7 +16,8 @@
  * What a run does
  * ---------------
  *   1. Reads every register of the charger check, and refuses the run when anything it relies on
- *      is missing or wrong (the Refusal bits).
+ *      is missing or wrong (the Refusal bits). A read that gets no reply ends the run there, with
+ *      nothing written.
  *   2. Makes the plan: 17 registers, each with the word it has to hold. A register that already
  *      holds its word is not written.
  *   3. Restarts the controller (coil 0x00FF) and asks until it is back. A controller that
@@ -54,6 +55,11 @@
  *   Read-back. The controller does not check what it is given, and an acknowledgement can be
  *     lost on the way back from a controller that stored the value. So the acknowledgement
  *     decides nothing: what the register reads afterwards does.
+ *   Whose reply. A Modbus reply does not name the register it answers, and one that comes late
+ *     would be taken for the answer to the request that waits then. So a run begins on a line
+ *     that has had time to deliver what it owed, makes no second request for a register before
+ *     its first restart command, and after that takes no value from an answer that may be
+ *     another request's (see Programmer).
  *   No repeats. A register that does not take its value is written once more, and then the run
  *     stops. A whole run is never repeated by itself.
  *   The order. Equalization goes off first. The limits on the charge voltage (the HVD and the
@@ -127,6 +133,12 @@ class Bus : public Reader {
   // while a read looks for its Modbus function (FunctionChoice::readLimitMs()). A run reads it at
   // its first step, and starts no request that could end past its time limit by it.
   virtual uint32_t requestLimitMs() const = 0;
+  // How much longer the line is to be left alone before a run's first request: what is left of
+  // SETTLE_MS since the last request on it ended, whoever made it, so that what the line still
+  // owed after that request has come in, and the bus drops it before it sends. A run asks at its
+  // first step, and pauses for that long, SETTLE_MS at most (see Programmer). 0 for a bus on
+  // which nothing else talks.
+  virtual uint16_t settleMs() { return 0; }
 };
 
 // How long one request may hold the client with ArduinoModbus, which it talks through: the
@@ -615,7 +627,8 @@ enum Refusal : uint32_t {
   REFUSE_PROFILE = 1ul << 0,         // the values are outside the limits (see the ProfileError bits)
   REFUSE_SCALE_UNPROVEN = 1ul << 1,  // how the controller encodes stored voltages could not be proven
   REFUSE_NOT_12V = 1ul << 2,         // the battery voltage does not show a 12 V system (systemVolts())
-  REFUSE_NOT_READ = 1ul << 3,        // a register the run needs gave no value
+  REFUSE_NOT_READ = 1ul << 3,        // the controller refused the read of a register the run needs (one that
+                                     // got no reply ends the run before any refusal: OUTCOME_NO_LINK)
   REFUSE_FAULT = 1ul << 4,           // the controller reports a fault
   REFUSE_BATTERY_LOW = 1ul << 5,     // the battery is below the new LVR
   REFUSE_LOAD_CURRENT = 1ul << 6,    // more than LOAD_CURRENT_LIMIT_AMPS from the LOAD terminals, which the request does not allow
@@ -639,7 +652,7 @@ inline const char *refusalText(uint32_t refusal) {
       return "How this charger encodes its stored voltages could not be proven from its setpoints, so no "
              "voltage can be written safely.";
     case REFUSE_NOT_12V: return "The battery voltage does not show a 12 V system. Only 12 V systems are programmed.";
-    case REFUSE_NOT_READ: return "A register that programming needs did not answer.";
+    case REFUSE_NOT_READ: return "The charger refused to read out a register that programming needs.";
     case REFUSE_FAULT: return "The charger reports a fault. Clear it first.";
     case REFUSE_BATTERY_LOW:
       return "The battery is below the new LVR, so the load could stay switched off after the charger "
@@ -868,6 +881,9 @@ static const uint8_t WRITE_ATTEMPTS = 2;       // writes of one register
 static const uint8_t RESTART_ATTEMPTS = 2;     // restart commands for one restart: a second when the first left the
                                                // edit pending, or got no reply and would end as RESTART_UNPROVEN
 static const uint8_t READ_ATTEMPTS = 2;        // requests for a register that stays silent
+static const uint16_t SETTLE_MS = 500;         // the pause after the first answer that follows a request without a
+                                               // reply: it may be the late reply to that request, and the reply to
+                                               // this one then comes next (see Programmer)
 static const uint8_t VERIFY_MISSES = 3;        // registers in a row without a value end the last reading
 static const uint32_t RUN_LIMIT_MS = 60000;    // a run starts no request that could end later than this after its
                                                // first step (see Programmer): no deadline for the run's caller
@@ -880,6 +896,9 @@ inline uint32_t runRestMs(uint16_t timeoutMs) {
   uint32_t rest = timeoutMs;
   if (rest < RESTART_WAIT_MS) {
     rest = RESTART_WAIT_MS;
+  }
+  if (rest < SETTLE_MS) {
+    rest = SETTLE_MS;
   }
   return rest < PROBE_GAP_MS ? (uint32_t)PROBE_GAP_MS : rest;
 }
@@ -920,7 +939,7 @@ enum Commit : uint8_t {
 // register gets one request where it would get two, nothing is read that the end does not need,
 // and the run ends unless it has written. Then the controller still gets one restart command,
 // and when the run cannot see it restart, the client owes it a look (controllerUnknown()). A run
-// on a line that answers takes about 10 seconds.
+// on a line that answers takes about 11 seconds.
 //
 // A request can take longer than the Modbus timeout (Bus::requestLimitMs()). So no request
 // starts that could end past the limit, and while a run that writes still owes its last restart
@@ -935,6 +954,42 @@ enum Commit : uint8_t {
 // caller writes in its flash at a commit point. Less is then left for the requests that follow,
 // but the run cannot cut that time short, nor what its caller does once the run has ended (see
 // Supervisor).
+//
+// A Modbus reply does not say which register it answers, and it may come late: after the request
+// it answers was given up. The request that waits then takes it for its own, and its own reply is
+// left for the request after it. Three things keep that out of what a run decides by:
+//
+//   - Up to its first restart command a run gives the line no second chance. The first of its
+//     first reads that gets no reply ends it, with nothing written (OUTCOME_NO_LINK): every
+//     register it refuses or plans by was read by a request that was answered in its turn.
+//   - After that it has to go on: a controller that restarts leaves requests unanswered, and a
+//     run that has written must restart the controller and read it once more. There the line
+//     rests for a Modbus timeout after a request without a reply (missed()), and the run pauses
+//     for SETTLE_MS after the first request that is answered after one: that reply may be the
+//     late one, and then the reply to this request is still to come. A register that went
+//     unanswered is asked once more before any other (fetch()), so a late reply is that
+//     register's own. When both tries go unanswered, the next register is asked into that
+//     silence, and the first answer may be the one before it: the run takes no value from the
+//     first answer that follows a read of another register without a reply, or a read from
+//     before a write or a restart command that got none either. It pauses, and asks once more
+//     (noteRequest()). An acknowledgement that comes late is no reply to a read: the
+//     port drops it, and the read it came into counts as unanswered. Past its cut a run neither
+//     pauses after a reply nor asks again: there such an answer gives no value.
+//   - It begins on a line that owes no reply as far as the client can tell. Its first step
+//     sends nothing while less than SETTLE_MS have passed since the last request on the line
+//     ended, the poll's or the charger check's say (Bus::settleMs()): it pauses for the rest of
+//     that time, which counts towards its time limit. And its caller lets it begin only when
+//     that request was answered, where a poll speaks for its controller (Line).
+//
+// All three rest on two things that nothing here can show of a controller and its adapter:
+// replies come in the order of the requests, and a controller that answers again sends what it
+// still owes at once, within SETTLE_MS.
+//
+// One thing they leave open. A restart command's acknowledgement that comes late into a request
+// that looks for the controller (stepWaitBack()) leaves that request without an answer, and the
+// run takes that for the controller's restart. It matters only for a controller that takes the
+// command, answers it late and does not restart: the port would have to tell a reply that
+// answers another request from no reply at all.
 class Programmer {
  public:
   Programmer() { reset(); }
@@ -976,6 +1031,11 @@ class Programmer {
       return false;
     }
     missed_ = false;
+    replyOwed_ = false;  // the turn of the run it takes up is long over: its caller says when the line owes nothing
+    settle_ = false;
+    readOwed_ = false;
+    mixedOwed_ = false;
+    doubtful_ = false;
     pauseMs_ = 0;
     stage_ = 0;
     readTries_ = 0;
@@ -989,6 +1049,7 @@ class Programmer {
   bool step(Bus &bus, uint8_t budget) {
     missed_ = false;
     pauseMs_ = 0;
+    Noted line(bus, *this);
     while (budget > 0 && active() && awaiting() == COMMIT_NONE && !missed_ && pauseMs_ == 0) {
       const uint32_t now = bus.millisNow();
       if (!timed_) {
@@ -1000,11 +1061,21 @@ class Programmer {
         }
         restMs_ = runRestMs(bus.timeoutMs());
         cutMs_ = runCutMs(bus.timeoutMs(), requestMs_);
+        // The line may still owe a reply to a request from before the run: the step ends without
+        // a request, and the caller leaves the line alone for what is left of that time.
+        const uint16_t settle = line.settleMs();
+        if (settle != 0) {
+          pauseMs_ = settle < SETTLE_MS ? settle : SETTLE_MS;
+          continue;
+        }
       }
       const uint32_t elapsed = (uint32_t)(now - startMs_);
       if (!overdue_ && elapsed >= cutMs_) {
         overdue_ = true;
         result_.notes |= NOTE_TIME_LIMIT;
+      }
+      if (takeSettle()) {
+        continue;  // one that a commit point kept: the pause comes before the request after it
       }
       if (!roomForRequest(elapsed)) {
         outOfTime();  // the phase comes to its end without the request it would make
@@ -1012,16 +1083,19 @@ class Programmer {
       }
       bool asked = false;
       switch (phase_) {
-        case PHASE_READ_BEFORE: asked = stepReadBefore(bus); break;
-        case PHASE_RECOVER: asked = stepRecover(bus); break;
-        case PHASE_RESTART: asked = stepRestart(bus); break;
-        case PHASE_WAIT_BACK: asked = stepWaitBack(bus); break;
-        case PHASE_WRITE: asked = stepWrite(bus); break;
-        case PHASE_OBSERVE: asked = stepObserve(bus); break;
-        default: asked = stepVerify(bus); break;  // PHASE_VERIFY: the phases that wait are not stepped
+        case PHASE_READ_BEFORE: asked = stepReadBefore(line); break;
+        case PHASE_RECOVER: asked = stepRecover(line); break;
+        case PHASE_RESTART: asked = stepRestart(line); break;
+        case PHASE_WAIT_BACK: asked = stepWaitBack(line); break;
+        case PHASE_WRITE: asked = stepWrite(line); break;
+        case PHASE_OBSERVE: asked = stepObserve(line); break;
+        default: asked = stepVerify(line); break;  // PHASE_VERIFY: the phases that wait are not stepped
       }
       if (asked) {
         --budget;
+      }
+      if (awaiting() == COMMIT_NONE) {
+        takeSettle();  // at a commit point the caller does not pause: it is kept for the step after
       }
     }
     // When no request could end within the time limit after the rest that is to come, the rest
@@ -1081,7 +1155,10 @@ class Programmer {
   // The last step ended on a request that got no reply. A late reply may still be on its way:
   // leave the line alone for one Modbus timeout before the next step.
   bool missed() const { return missed_; }
-  // Leave the line alone for at least this long before the next step.
+  // Leave the line alone for at least this long before the next step: for the controller's
+  // restart, between two looks for it, after the first answer that follows a request without a
+  // reply, and before the run's first request (SETTLE_MS at most for these two, see the class
+  // comment).
   uint16_t pauseMs() const { return pauseMs_; }
 
   // Complete once ended().
@@ -1113,12 +1190,39 @@ class Programmer {
 
   enum Fetch : uint8_t { FETCH_AGAIN = 0, FETCH_VALUE, FETCH_NONE };
 
+  // The bus as a run's phases see it: every request goes on to the caller's bus, and the run
+  // notes how it went (noteRequest()).
+  class Noted : public Bus {
+   public:
+    Noted(Bus &bus, Programmer &run) : bus_(bus), run_(run) {}
+    IoStatus readRegister(uint16_t addr, uint16_t *raw) override {
+      return run_.noteRequest(bus_.readRegister(addr, raw), true, addr);
+    }
+    IoStatus writeRegister(uint16_t addr, uint16_t raw) override {
+      return run_.noteRequest(bus_.writeRegister(addr, raw), false, addr);
+    }
+    IoStatus writeCoil(uint16_t addr) override { return run_.noteRequest(bus_.writeCoil(addr), false, addr); }
+    uint32_t millisNow() override { return bus_.millisNow(); }
+    uint16_t timeoutMs() const override { return bus_.timeoutMs(); }
+    uint32_t requestLimitMs() const override { return bus_.requestLimitMs(); }
+    uint16_t settleMs() override { return bus_.settleMs(); }
+
+   private:
+    Bus &bus_;
+    Programmer &run_;
+  };
+
   SnapshotReader reader_;
   ProgramResult result_;
   uint8_t phase_;
   bool recovery_;
   bool loadAllowed_;
   bool missed_;
+  bool replyOwed_;       // the last request that went out got no reply: one may still come, late
+  bool settle_;          // a request has been answered since, whose own reply may be the one still to come
+  bool readOwed_;        // a read has gone without a reply since the last request that was answered,
+  bool mixedOwed_;       // and so has a read of another register, or a write or a command after it
+  bool doubtful_;        // the answer the last request got may be the reply to a read of another register
   bool firstRestart_;    // the restart command under way is the one before the writes
   bool stopped_;         // a register did not take its word, or the time limit stopped the writes
   bool readingBack_;     // the register at entry_ has been written and is to be read
@@ -1141,6 +1245,7 @@ class Programmer {
   uint8_t toWrite_;
   uint16_t pauseMs_;
   uint16_t heldFault_;   // array_fault, kept until load_fault has been read too
+  uint16_t owedAddr_;    // the register of the last read without a reply (readOwed_)
   uint32_t startMs_;
   uint32_t cutMs_;       // from startMs_ to the moment the run turns to its end
   uint32_t requestMs_;   // the longest one request may take (Bus::requestLimitMs())
@@ -1153,6 +1258,11 @@ class Programmer {
     recovery_ = false;
     loadAllowed_ = false;
     missed_ = false;
+    replyOwed_ = false;
+    settle_ = false;
+    readOwed_ = false;
+    mixedOwed_ = false;
+    doubtful_ = false;
     firstRestart_ = false;
     stopped_ = false;
     readingBack_ = false;
@@ -1175,6 +1285,7 @@ class Programmer {
     toWrite_ = 0;
     pauseMs_ = 0;
     heldFault_ = 0;
+    owedAddr_ = 0;
     startMs_ = 0;
     cutMs_ = 0;
     requestMs_ = 0;
@@ -1273,14 +1384,72 @@ class Programmer {
     return (arrayFault & ARRAY_FAULT_EEPROM_EDIT) != 0 || (loadFault & LOAD_FAULT_EEPROM_EDIT) != 0;
   }
 
+  // How a request of the run went, for what the line may still owe (see the class comment). An
+  // answer is a reply or a refusal. A request that did not go out leaves the line as it was.
+  //
+  // The first answer since a request went without a reply may be the reply to that request. To a
+  // read, that can only be the reply to another read: an acknowledgement is none. So it is this
+  // register's own word, and as the controller holds it now, while every read that went
+  // unanswered since the last answer asked for this register and no write or restart command
+  // went out after such a read: the reply to a read from before one says what the register held
+  // then. Otherwise it is doubtful_: fetch() and stepWaitBack() take no value from it.
+  IoStatus noteRequest(IoStatus status, bool read, uint16_t addr) {
+    doubtful_ = false;
+    if (status == SSIO_OK || status == SSIO_REFUSED) {
+      if (replyOwed_) {
+        settle_ = true;
+        doubtful_ = read && readOwed_ && (mixedOwed_ || owedAddr_ != addr);
+      }
+      replyOwed_ = false;
+      readOwed_ = false;
+      mixedOwed_ = false;
+    } else if (status != SSIO_NOT_SENT) {
+      replyOwed_ = true;
+      if (!read) {
+        mixedOwed_ = mixedOwed_ || readOwed_;
+      } else {
+        if (readOwed_ && owedAddr_ != addr) {
+          mixedOwed_ = true;
+        }
+        readOwed_ = true;
+        owedAddr_ = addr;
+      }
+    }
+    return status;
+  }
+
+  // The pause after the first answer that follows a request without a reply: the step ends, and
+  // the caller leaves the line alone for SETTLE_MS at least (pauseMs()). Not past the cut, and
+  // not once the run has ended. Returns true when the step ends for it.
+  bool takeSettle() {
+    if (!settle_) {
+      return false;
+    }
+    settle_ = false;
+    if (overdue_ || !active()) {
+      return false;
+    }
+    if (pauseMs_ < SETTLE_MS) {
+      pauseMs_ = SETTLE_MS;
+    }
+    return true;
+  }
+
   // One request for a register. FETCH_VALUE with *raw set, FETCH_AGAIN when it is to be asked
   // again (the step ends there), FETCH_NONE when it gives no value: the controller refused it, or
   // it was silent READ_ATTEMPTS times, or once past the time limit. A request that did not go out
   // (SSIO_NOT_SENT) reached no controller, so it is no try: it is asked again after a rest, as
   // after a miss, for as long as the time limit allows. Past that it gives no value either.
+  // An answer that may be another register's (doubtful_) is no try either, and no value: the
+  // register is asked again after the pause that follows such an answer (takeSettle()), and past
+  // the time limit, where a register gets one request, it gives none.
   Fetch fetch(Bus &bus, uint16_t addr, uint16_t *raw) {
     uint16_t word = 0;
     const IoStatus status = bus.readRegister(addr, &word);
+    if (doubtful_) {
+      readTries_ = 0;
+      return overdue_ ? FETCH_NONE : FETCH_AGAIN;
+    }
     if (status == SSIO_OK) {
       readTries_ = 0;
       *raw = word;
@@ -1308,7 +1477,15 @@ class Programmer {
     }
     const bool passEnded = reader_.step(bus, 1);
     missed_ = reader_.missed();
-    if (passEnded) {
+    if (replyOwed_) {
+      // The request got no reply. The reader would ask its register once more, and a reply that
+      // came late to the first request would answer the second, and the second's the register
+      // after it: from there on every register would be read as the one before it. By these
+      // registers the run decides whether it writes and what, so it gives the line no second
+      // chance, as the charger check may: it ends here, and nothing has been sent that changes
+      // the controller.
+      finish(OUTCOME_NO_LINK);
+    } else if (passEnded) {
       if (reader_.done()) {
         decide();
       } else {
@@ -1543,6 +1720,17 @@ class Programmer {
         ++result_.probes;
         if (result_.probes >= BACK_PROBES || overdue_) {
           restartSettled(RESTART_NO_ANSWER);
+        } else {
+          pauseMs_ = PROBE_GAP_MS;
+        }
+      } else if (doubtful_) {
+        // The first answer since a read from before the command went without a reply, and the
+        // command with it: it may be the reply to that read, another register's word or this
+        // one's as it was before the restart. It is not taken for this one's, nor for a sign of
+        // anything: asked again after a pause, and past the time limit the restart stays
+        // unconfirmed.
+        if (overdue_) {
+          restartSettled(RESTART_UNCONFIRMED);
         } else {
           pauseMs_ = PROBE_GAP_MS;
         }
@@ -1855,7 +2043,7 @@ class Programmer {
 // any new request. It is tried as soon as the charger answers, then every 10 minutes, and once a
 // day after three tries, and always on the controller that its run talked to.
 //
-// A run holds the client for as long as it takes: about 10 seconds on a line that answers. Its
+// A run holds the client for as long as it takes: about 11 seconds on a line that answers. Its
 // requests end within a minute of its first step (RUN_LIMIT_MS) whatever the Modbus timeout,
 // unless one takes longer than the bus says it may (see Programmer). That is no deadline for
 // service(): the journal goes to the store at the run's two commit points, which counts towards
@@ -2139,12 +2327,26 @@ class FunctionChoice {
 };
 
 // What the client knows of the line at a pass of its loop: see Supervisor::mayTalk().
+//
+// A run or a look takes the first reply that comes for its request's own (see Programmer), so it
+// is to begin on a line that owes none. Its first step leaves the line alone until what an
+// answered request left owed has come in (Bus::settleMs()). A request that went unanswered may
+// be answered at any time, though: `pollAnswered` is false while the last request on the link
+// is such a one, and a run or look that waits for a poll then waits for a request that is
+// answered: the charger check's next one, or the next poll's. A duty that waits for no poll
+// (mayTalkTo()) does not wait for that either, since no poll speaks for its controller. It
+// begins as any turn does: after the line's rest, where the last request went unanswered, and
+// once SETTLE_MS are over. Where no poll runs, nothing else talks on the link, and the duty's
+// own last try was DUTY_RETRY_MS before, or longer. Where the duty is owed to another controller
+// than the config names, a late reply of the polled controller carries that controller's Modbus
+// id, and ArduinoModbus takes no reply with another id for a request's own.
 struct Line {
   bool free;           // nothing keeps the client off the line in this pass: no firmware update is
                        // being staged, no poll took the pass, and the line does not rest after a miss
   bool polling;        // the client polls the charger: it is on in the config, and its link started
   bool pollAnswered;   // and the controller the config names answered the last poll, with no
-                       // poll asked for since that has yet to run (after a turn of programming, say)
+                       // poll asked for since that has yet to run (after a turn of programming,
+                       // say), and the last request on the link, a charger check's too, was answered
   uint8_t configured;  // the Modbus id the config names
 };
 

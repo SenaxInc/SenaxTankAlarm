@@ -9078,7 +9078,7 @@ static unsigned long sampleIntervalMs() {
   return interval;
 }
 
-// A run holds loop() for about 10 seconds on a line that answers, and for the minute that its
+// A run holds loop() for about 11 seconds on a line that answers, and for the minute that its
 // requests may take on one that does not (sunsaver::RUN_LIMIT_MS), or longer by what the writes
 // of its journal to flash take: that minute is no deadline for the run
 // (SolarManager::serviceChargerProgramming()). With loop() it holds the sampling of the monitors,

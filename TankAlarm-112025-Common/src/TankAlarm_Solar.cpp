@@ -135,6 +135,30 @@ static bool          sSolarMissSeen = false;
 static unsigned long sSolarTimeoutMs = 0;      // the timeout ModbusRTUClient was last given
 static uint8_t       sSolarPollMisses = 0;     // misses since the poll under way began: see pollMayGoOn()
 
+// What the line may still owe. The rest covers one Modbus timeout after a miss. A reply can come
+// later than that, and a reply to a request that was answered by an earlier one's late reply
+// comes after that answer. The poll and the charger check read on all the same: they change
+// nothing in the controller. Charger programming writes by what it reads, and takes a reply for
+// its request's own only on a line that owes none (sunsaver::Programmer). So every request on
+// this link is noted as it ends, the poll's, the startup probe's, the charger check's and a
+// run's: when, and whether it was answered, by a reply or by a refusal. A run's first request
+// goes out no sooner than sunsaver::SETTLE_MS after the last request before it ended
+// (ChargerProgramPort::settleMs()), and a run that waits for a poll starts only when that
+// request was answered (SolarManager::chargerProgramLine()). A request that was not sent is
+// none. Only a build with programming keeps this: nothing else asks for it.
+#if TANKALARM_SUNSAVER_PROGRAMMING
+static uint32_t sSolarLastRequestMillis = 0;  // when the last request on the link ended
+static bool     sSolarRequestSeen = false;    // one has, and SETTLE_MS since may not be over
+static bool     sSolarReplyOwed = false;      // it went without an answer: one may still come
+static void noteSolarRequest(bool answered) {
+  sSolarReplyOwed = !answered;
+  sSolarLastRequestMillis = (uint32_t)millis();
+  sSolarRequestSeen = true;
+}
+#else
+static inline void noteSolarRequest(bool) {}
+#endif
+
 // True for the text of a Modbus exception that the controller itself answered with: exception
 // codes 1 to 8, as ModbusRTUClient.lastError() words them (libmodbus's modbus_strerror()). The
 // controller is there and has answered, if only to say it is busy, and the line is free again.
@@ -264,6 +288,20 @@ static bool waitForQuietLine(uint32_t gapUs) {
     delayMicroseconds((unsigned int)(stepUs < 50UL ? stepUs : 50UL));
   }
 }
+
+// What is left of sunsaver::SETTLE_MS since the last request on the link ended, in milliseconds:
+// 0 once it is over, and while no request has been made (see noteSolarRequest()).
+static uint16_t solarSettleLeftMs() {
+  if (!sSolarRequestSeen) {
+    return 0;
+  }
+  const uint32_t since = (uint32_t)millis() - sSolarLastRequestMillis;  // across the wrap of millis() too
+  if (since >= (uint32_t)sunsaver::SETTLE_MS) {
+    sSolarRequestSeen = false;  // over, and for good: millis() comes round to this moment again
+    return 0;
+  }
+  return (uint16_t)((uint32_t)sunsaver::SETTLE_MS - since);
+}
 #endif  // TANKALARM_SUNSAVER_PROGRAMMING
 
 // True while the line rests after a request that got no usable reply (see above).
@@ -324,7 +362,9 @@ static void captureSolarModbusError(uint16_t address, uint16_t elapsedMs) {
   // (incremented once per logical failure in readRegistersWithFallback) picks the
   // right bucket, and so the client can emit "scErr" without re-running the classifier.
   classifyModbusErrorTag(sSolarLastModbusError);
-  if (!solarErrorIsRefusal(sSolarLastModbusError)) {
+  const bool refused = solarErrorIsRefusal(sSolarLastModbusError);
+  noteSolarRequest(refused);  // a refusal is the controller's answer: nothing more is to come
+  if (!refused) {
     sSolarLastMissMillis = millis();  // the line rests from now (see lineResting())
     sSolarMissRestMs = sSolarTimeoutMs;
     sSolarMissSeen = true;
@@ -359,6 +399,7 @@ static bool readHoldingRegisters(uint8_t slaveId, uint16_t startAddress, uint8_t
   }
 
   sSolarLastResponseMs = (uint16_t)(millis() - _t0);
+  noteSolarRequest(true);
   return true;
 }
 
@@ -387,6 +428,7 @@ static bool readInputRegisters(uint8_t slaveId, uint16_t startAddress, uint8_t c
   }
 
   sSolarLastResponseMs = (uint16_t)(millis() - _t0);
+  noteSolarRequest(true);
   return true;
 }
 
@@ -1303,11 +1345,12 @@ class ChargerCheckBus : public sunsaver::Reader {
 // gap at `baud` (waitForQuietLine()), since a run that goes well sends its requests with no rest
 // between them, and a reply that came late may still be on the line after a rest. A request the
 // line leaves no such gap for is not sent: it comes back sunsaver::SSIO_NOT_SENT, and starts no
-// line rest, since no reply to it can come. Wherever it feeds the watchdog, before every request
-// and while it rests, it calls `hook` too (SolarManager::setChargerRunHook()). It feeds the
-// watchdog nowhere else, and nobody does while the run's journal goes to flash: a watchdog that
-// runs is all that limits those writes (sunsaver::runHoldLimitMs()), and on a client without
-// one nothing does.
+// line rest, since no reply to it can come. A run's first request waits until sunsaver::SETTLE_MS
+// have passed since the last request on the link, whoever made it (settleMs()). Wherever it
+// feeds the watchdog, before every request and while it rests, it calls `hook` too
+// (SolarManager::setChargerRunHook()). It feeds the watchdog nowhere else, and nobody does while
+// the run's journal goes to flash: a watchdog that runs is all that limits those writes
+// (sunsaver::runHoldLimitMs()), and on a client without one nothing does.
 class ChargerProgramPort : public sunsaver::Port, private sunsaver::FunctionReader {
  public:
   ChargerProgramPort(uint8_t slaveId, const sunsaver::FunctionChoice &function, uint16_t timeoutMs, uint32_t baud,
@@ -1342,6 +1385,7 @@ class ChargerProgramPort : public sunsaver::Port, private sunsaver::FunctionRead
     const unsigned long t0 = millis();
     const int done = ModbusRTUClient.holdingRegisterWrite(_slaveId, addr, raw);
     if (done == 1) {
+      noteSolarRequest(true);
       return sunsaver::SSIO_OK;
     }
     captureSolarModbusError(addr, (uint16_t)(millis() - t0));
@@ -1359,6 +1403,7 @@ class ChargerProgramPort : public sunsaver::Port, private sunsaver::FunctionRead
     const unsigned long t0 = millis();
     const int done = ModbusRTUClient.coilWrite(_slaveId, addr, 1);
     if (done == 1) {
+      noteSolarRequest(true);
       return sunsaver::SSIO_OK;
     }
     captureSolarModbusError(addr, (uint16_t)(millis() - t0));
@@ -1383,6 +1428,12 @@ class ChargerProgramPort : public sunsaver::Port, private sunsaver::FunctionRead
   }
 
   uint32_t millisNow() override { return (uint32_t)millis(); }
+
+  // The last request on the link, the poll's or the charger check's say, ended less than
+  // sunsaver::SETTLE_MS ago: what is left of that time. The run's first step asks, and rests
+  // for it before its first request (rest()): what the line still owed after that request has
+  // come in by then, and every request here drops what came in before it is sent.
+  uint16_t settleMs() override { return solarSettleLeftMs(); }
 
   uint8_t controller() const override { return _slaveId; }
 
@@ -1482,6 +1533,17 @@ sunsaver::Line SolarManager::chargerProgramLine(bool allowed) const {
   line.free = allowed && !lineResting();
   line.polling = _config.enabled && _initialized;
   line.pollAnswered = line.polling && pollAnswerStands();
+#if TANKALARM_SUNSAVER_PROGRAMMING
+  // And the last request on the link was answered (noteSolarRequest()). A poll that stands ended
+  // on such a request, but a charger check may have asked since, and a request of its that went
+  // without a reply may still be answered when the line's rest is over: a run would take that
+  // reply for its own. The check asks again after the rest, and the next poll asks once the
+  // check has given up: the answer to either lets a run start. (A poll built with
+  // SOLAR_ENABLE_UNVERIFIED_REGISTERS, for the bench, can end on a request without a reply and
+  // stand all the same: where each of them does, a request for programming waits until it is
+  // given up.)
+  line.pollAnswered = line.pollAnswered && !sSolarReplyOwed;
+#endif
   line.configured = _config.modbusSlaveId;
   return line;
 }
@@ -1524,13 +1586,18 @@ bool SolarManager::serviceChargerProgramming(double epochNow, bool allowed) {
                           _programming.readFunctionChoice(_config.modbusSlaveId,
                                                           line.pollAnswered ? _cachedHoldingFC : (uint8_t)0),
                           _config.modbusTimeoutMs, _config.modbusBaudRate, _runHook);
-  // No poll runs, so the link is down (the charger is off in the config, or the link did not
-  // start). It is started for a duty whose turn has come, on the settings the config holds, and
-  // stopped again after it. Then service() talks only on a link started for it: a turn that comes
-  // after wantsLine() said no, in this same pass, waits for the next pass, and costs no try.
+  // No poll runs: the charger is off in the config, or the link did not start. A duty whose turn
+  // has come is given a link all the same. Where the manager's own is up (the charger went off
+  // by setConfig() alone, without end()), the duty talks on that one, as it is, and it stays up:
+  // the manager counts it as up, and a poll that the config turns on again talks on it. Stopped
+  // here, it would leave that poll a link that is closed. Where none is up, one is started for
+  // the duty on the settings the config holds, and stopped again after it. Then service() talks
+  // only on a link that is up for it: a turn that comes after wantsLine() said no, in this same
+  // pass, waits for the next pass, and costs no try.
   const bool linkForDuty = !line.polling && _programming.mayTalk(port, line) &&
                            _programming.wantsLine(epochNow, (uint32_t)millis());
-  if (linkForDuty && !startModbusLink()) {
+  const bool ownLink = linkForDuty && !_initialized;
+  if (ownLink && !startModbusLink()) {
     // The link does not start. The duty's turn is taken all the same, on a port that reaches no
     // controller: the try counts, its result goes out (the client could not ask the controller),
     // and the next try comes on the duty's timetable, not in the next pass. Nothing talked to the
@@ -1543,7 +1610,7 @@ bool SolarManager::serviceChargerProgramming(double epochNow, bool allowed) {
   }
   const bool talked = line.polling ? _programming.service(port, epochNow, line)
                                    : _programming.service(port, epochNow, linkForDuty);
-  if (linkForDuty) {
+  if (ownLink) {
     ModbusRTUClient.end();
   }
   if (talked) {
@@ -1564,8 +1631,9 @@ bool SolarManager::serviceChargerProgramming(double epochNow, bool allowed) {
 bool SolarManager::chargerProgrammingWantsLine(double epochNow) const {
 #if TANKALARM_SUNSAVER_PROGRAMMING
   // Only while a poll runs: without one there is no pass to give up. And only for a pass in which
-  // programming may talk: after a poll that got no answer, and while one that was asked for has
-  // yet to run, a request waits for one that does.
+  // programming may talk: after a poll that got no answer, while one that was asked for has yet
+  // to run, and while the last request on the link went without an answer, a request waits for
+  // one that is answered, and the pass is the poll's or the charger check's.
   return _config.enabled && _initialized &&
          _programming.wantsPass(epochNow, (uint32_t)millis(), chargerProgramLine(true));
 #else

@@ -546,10 +546,15 @@ public:
   // runs out of time here too. `allowed` is false while the client must not talk to the
   // controller (a firmware update is being staged, or a poll has just talked to it). Nothing is
   // sent while the line rests. A request runs only once a poll has succeeded, and not while one
-  // that was asked for has yet to run (forcePollSoon()). A duty left by a
-  // run that was cut short goes to the controller that run talked to, whatever the config names
-  // now, and is made on its own timetable when no poll speaks for that controller: with the
-  // charger off in the config, the link is started for it and stopped after it (see
+  // that was asked for has yet to run (forcePollSoon()), nor while the last request on the link,
+  // one of the charger check say, went without an answer: that one may still be answered, late,
+  // and a run takes the first reply that comes for its own (sunsaver::Line). A run's first
+  // request goes out no sooner than sunsaver::SETTLE_MS after the last request on the link
+  // ended, whoever made it. A duty left by a run that was cut short goes to the controller that
+  // run talked to, whatever the config names now, and is made on its own timetable when no poll
+  // speaks for that controller: with the charger off in the config, a link is started for it and
+  // stopped after it, unless the manager's own is still up (the charger went off by setConfig()
+  // alone): then the duty talks on that link, and it stays up (see
   // sunsaver::Supervisor::mayTalk()). A link that does not start costs the duty a try, as a
   // controller that does not answer would, and its result says so (sunsaver::NoLinkPort): the
   // next try comes on the timetable. Returns true when a run or a look had its turn: that held
@@ -560,7 +565,7 @@ public:
   // runs). A look on a link that did not start talked to nobody, and held loop() for what the
   // writes of its journal took.
   //
-  // A run takes about 10 seconds on a line that answers. sunsaver::RUN_LIMIT_MS, a minute, limits
+  // A run takes about 11 seconds on a line that answers. sunsaver::RUN_LIMIT_MS, a minute, limits
   // its requests and the rests between them, and is no deadline for this call. A run writes its
   // journal to flash before its first restart command and before its first write: that counts
   // towards the minute, and cannot be cut short. It writes it once more with its result, after
@@ -580,8 +585,8 @@ public:
 
   // Whether programming would talk to the controller now if the line were free: a run or a look
   // at the controller is due (see sunsaver::Supervisor::wantsLine()), and a poll that answered,
-  // with none asked for since that has yet to run, lets it talk, where it needs one
-  // (sunsaver::Supervisor::wantsPass()). The client's loop then
+  // with none asked for since that has yet to run and the last request on the link answered,
+  // lets it talk, where it needs one (sunsaver::Supervisor::wantsPass()). The client's loop then
   // lets it have the pass after a poll, when every pass is due to poll. False without
   // programming.
   bool chargerProgrammingWantsLine(double epochNow) const;
