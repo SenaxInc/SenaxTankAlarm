@@ -2143,7 +2143,8 @@ struct Line {
   bool free;           // nothing keeps the client off the line in this pass: no firmware update is
                        // being staged, no poll took the pass, and the line does not rest after a miss
   bool polling;        // the client polls the charger: it is on in the config, and its link started
-  bool pollAnswered;   // and the controller the config names answered the last poll
+  bool pollAnswered;   // and the controller the config names answered the last poll, with no
+                       // poll asked for since that has yet to run (after a turn of programming, say)
   uint8_t configured;  // the Modbus id the config names
 };
 

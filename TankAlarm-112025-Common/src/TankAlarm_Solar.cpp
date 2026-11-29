@@ -1414,8 +1414,11 @@ class ChargerProgramPort : public sunsaver::Port, private sunsaver::FunctionRead
 
 bool SolarManager::startChargerCheck() {
   // The poll comes first: it finds the function code, and a link it cannot use is not fit for
-  // 49 more requests.
-  if (!_config.enabled || !_initialized || !_data.lastPollOk || (_cachedHoldingFC != 3 && _cachedHoldingFC != 4)) {
+  // 49 more requests. So does a poll that was asked for and has yet to run: after a turn of
+  // charger programming the last poll's answer is from before the turn, and the client asks for
+  // its next check in the pass of the turn. A check started then would be under way when that
+  // poll finds no controller, and go on to its five requests without a reply all the same.
+  if (!_config.enabled || !_initialized || !pollAnswerStands()) {
     return false;
   }
   _chargerCheck.start();
@@ -1472,12 +1475,13 @@ bool SolarManager::takeKeptChargerDuty(const sunsaver::Journal &kept, uint32_t c
 
 sunsaver::Line SolarManager::chargerProgramLine(bool allowed) const {
   // The poll comes first here too: it finds the function code and shows that the link works, for
-  // the controller the config names.
-  const bool linkKnown = _cachedHoldingFC == 3 || _cachedHoldingFC == 4;
+  // the controller the config names. One that was asked for and has yet to run comes first as
+  // well (pollAnswerStands()): the client's loop gives it the first pass with a free line after a
+  // turn, and this does not count on that.
   sunsaver::Line line;
   line.free = allowed && !lineResting();
   line.polling = _config.enabled && _initialized;
-  line.pollAnswered = line.polling && _data.lastPollOk && linkKnown;
+  line.pollAnswered = line.polling && pollAnswerStands();
   line.configured = _config.modbusSlaveId;
   return line;
 }
@@ -1544,7 +1548,7 @@ bool SolarManager::serviceChargerProgramming(double epochNow, bool allowed) {
   }
   if (talked) {
     _chargerCheck.cancel();  // it read the controller as it was before
-    forcePollSoon();         // and the poll reads it as it is now
+    forcePollSoon();         // and the poll reads it as it is now, before a check starts again
   }
   return talked;
 #else
@@ -1560,7 +1564,8 @@ bool SolarManager::serviceChargerProgramming(double epochNow, bool allowed) {
 bool SolarManager::chargerProgrammingWantsLine(double epochNow) const {
 #if TANKALARM_SUNSAVER_PROGRAMMING
   // Only while a poll runs: without one there is no pass to give up. And only for a pass in which
-  // programming may talk: after a poll that got no answer, a request waits for one that does.
+  // programming may talk: after a poll that got no answer, and while one that was asked for has
+  // yet to run, a request waits for one that does.
   return _config.enabled && _initialized &&
          _programming.wantsPass(epochNow, (uint32_t)millis(), chargerProgramLine(true));
 #else

@@ -21,6 +21,14 @@
 # they have it); the libraries are compiled as they come, without warnings. The suite needs no
 # ArduinoJson; ARDUINOJSON_DIR is accepted (CI passes it to every suite) but unused.
 #
+# The libraries are compiled once for each kind of build and kept in the build folder, and a later
+# run builds only what is out of date. They are built again when a file of theirs, a stub they
+# are compiled against or this Makefile is newer than they are, and when the commands that build
+# them or the files they are built from are not the ones they were built with (another
+# ARDUINO_HOST_DIR or compiler on the command line, a file of theirs that is gone). A test is
+# built again after the libraries, and when a file it includes is newer than it is: the compiler
+# lists those files as it builds the test.
+#
 # The suite is compiled as C++14 because that is what the Opta's toolchain speaks.
 
 # Paths are resolved from this Makefile's location, so the suite runs from any directory.
@@ -66,31 +74,32 @@ LIB_CXX = $(MODBUS_DIR)/src/libmodbus/modbus-rtu.cpp $(MODBUS_DIR)/src/ModbusCli
           $(API_DIR)/api/Stream.cpp $(API_DIR)/api/Print.cpp $(API_DIR)/api/String.cpp \
           $(API_DIR)/test/src/dtostrf.cpp $(API_DIR)/test/src/itoa.cpp
 
+# What the libraries are built from besides those sources: every file of the folders their
+# headers are in, whatever its name (test/src/dtostrf.cpp includes
+# api/deprecated-avr-comp/avr/dtostrf.c.impl), and this suite's stubs, which stand in for the
+# board's own headers (the libraries are compiled against stub/Arduino.h). Empty while
+# ARDUINO_HOST_DIR names no such folders: check-arduino-host says so.
+LIB_FILES := $(wildcard $(LIB_C) $(LIB_CXX)) \
+             $(shell find $(API_DIR)/api $(RS485_DIR)/src $(MODBUS_DIR)/src -type f 2>/dev/null) \
+             $(wildcard $(SUITE_DIR)/stub/*.h)
+# The two commands that build them, for the kind of build $(1) (san or o2). They run in that
+# build's folder, and the objects are left there, named after their sources.
+lib_cc  = $(CC) -std=gnu11 $(FLAGS_$(1)) -w $(DEFINES) $(INCLUDES) -c $(LIB_C)
+lib_cxx = $(CXX) -std=gnu++14 $(FLAGS_$(1)) -w $(DEFINES) $(INCLUDES) -c $(LIB_CXX)
+# What a build's libraries.built holds once they are built: those commands, and the names of the
+# files they were built from.
+lib_how = $(strip $(call lib_cc,$(1)) && $(call lib_cxx,$(1)) from $(sort $(LIB_FILES)))
+# $(1) between single quotes for the shell, whatever it holds.
+quoted = '$(subst ','\'',$(1))'
+LIB_STAMPS := $(BUILD_DIR)/san/libraries.built $(BUILD_DIR)/o2/libraries.built
+
 SRC  := $(SUITE_DIR)/sunsaver_port_test.cpp
-# Every file of this repository that the test includes, directly or through another.
-DEPS := $(SRC) \
-        $(SUITE_DIR)/stub/Arduino.h \
-        $(SUITE_DIR)/stub/mbed.h \
-        $(SUITE_DIR)/stub/LittleFileSystem.h \
-        $(SUITE_DIR)/stub/BlockDevice.h \
-        $(COMMON_DIR)/TankAlarm_Solar.cpp \
-        $(COMMON_DIR)/TankAlarm_Solar.h \
-        $(COMMON_DIR)/TankAlarm_Common.h \
-        $(COMMON_DIR)/TankAlarm_Platform.h \
-        $(COMMON_DIR)/TankAlarm_Config.h \
-        $(COMMON_DIR)/TankAlarm_Utils.h \
-        $(COMMON_DIR)/TankAlarm_Battery.h \
-        $(COMMON_DIR)/TankAlarm_SunSaverSettings.h \
-        $(COMMON_DIR)/TankAlarm_SunSaverProgram.h \
-        $(SIM_DIR)/sim_sunsaver.h \
-        $(OPTAVIEW_DIR)/OptaViewModbus.h
 
-TESTS := $(BUILD_DIR)/san/sunsaver_port_test_p1 $(BUILD_DIR)/o2/sunsaver_port_test_p1 \
-         $(BUILD_DIR)/san/sunsaver_port_test_p0 $(BUILD_DIR)/o2/sunsaver_port_test_p0
+TESTS_san := $(BUILD_DIR)/san/sunsaver_port_test_p1 $(BUILD_DIR)/san/sunsaver_port_test_p0
+TESTS_o2  := $(BUILD_DIR)/o2/sunsaver_port_test_p1 $(BUILD_DIR)/o2/sunsaver_port_test_p0
+TESTS     := $(TESTS_san) $(TESTS_o2)
 
-.PHONY: test clean check-arduino-host
-# Kept between runs: make would take them for intermediate files and delete them.
-.SECONDARY: $(BUILD_DIR)/san/libraries.built $(BUILD_DIR)/o2/libraries.built
+.PHONY: test clean check-arduino-host FORCE
 
 test: $(TESTS)
 	$(BUILD_DIR)/san/sunsaver_port_test_p1
@@ -104,21 +113,50 @@ check-arduino-host:
 	  echo "Set ARDUINO_HOST_DIR to a folder that holds ArduinoCore-API 1.5.2, ArduinoRS485 1.1.1 and"; \
 	  echo "ArduinoModbus 1.0.9, each in a folder of its name (see the top of this Makefile)"; exit 1; }
 
-# The libraries, once for each kind of build. The objects go into the build's own folder, named
-# after their sources.
-$(BUILD_DIR)/%/libraries.built: | check-arduino-host
+# The libraries, once for each kind of build. They are built again when one of their files, a
+# stub or this Makefile is newer than they are. What the build before left goes first: a test
+# links every object of its build's folder, and none is to stay that these commands did not make;
+# and libraries.built is not there again until both commands have run, so a build that stops
+# part way is made again.
+$(LIB_STAMPS): $(BUILD_DIR)/%/libraries.built: $(LIB_FILES) $(SUITE_DIR)/Makefile | check-arduino-host
 	@mkdir -p $(@D)
-	cd $(@D) && $(CC) -std=gnu11 $(FLAGS_$*) -w $(DEFINES) $(INCLUDES) -c $(LIB_C)
-	cd $(@D) && $(CXX) -std=gnu++14 $(FLAGS_$*) -w $(DEFINES) $(INCLUDES) -c $(LIB_CXX)
-	@touch $@
+	rm -f $@ $(@D)/*.o
+	cd $(@D) && $(call lib_cc,$*)
+	cd $(@D) && $(call lib_cxx,$*)
+	@printf '%s\n' $(call quoted,$(call lib_how,$*)) > $@
 
-$(BUILD_DIR)/san/sunsaver_port_test_p%: $(DEPS) $(BUILD_DIR)/san/libraries.built
+# And when the commands that built them, or the files they were built from, are not the ones
+# above: another ARDUINO_HOST_DIR, CC or CXX on the command line changes what they are built from
+# or with, and no file's time shows it, nor does any show a file of theirs that is gone.
+ifneq ($(call lib_how,san),$(strip $(shell cat $(BUILD_DIR)/san/libraries.built 2>/dev/null)))
+$(BUILD_DIR)/san/libraries.built: FORCE
+endif
+ifneq ($(call lib_how,o2),$(strip $(shell cat $(BUILD_DIR)/o2/libraries.built 2>/dev/null)))
+$(BUILD_DIR)/o2/libraries.built: FORCE
+endif
+FORCE:
+
+# The tests. Each is built again after its libraries (and so after a change to this Makefile), and
+# when a file of this repository that it includes, directly or through another, is newer than it
+# is: the compiler writes the list of them beside the test as it builds it (-MMD; -MP lets a file
+# of that list go away without stopping make). The libraries' headers are not in that list; a
+# change to one builds the libraries again, and the test after them.
+#
+# The rules name their four targets (static pattern rules) and are no pattern rules: make looks
+# for a way to make every file it includes, and "sunsaver_port_test_p%" would be one for the
+# lists, which are named after the tests.
+$(TESTS_san): $(BUILD_DIR)/san/sunsaver_port_test_p%: $(SRC) $(BUILD_DIR)/san/libraries.built
 	$(CXX) -std=gnu++14 $(WARNINGS) $(TEST_FLAGS_san) $(DEFINES) -DTANKALARM_SUNSAVER_PROGRAMMING=$* $(INCLUDES) \
-	  $(SRC) $(BUILD_DIR)/san/*.o -o $@
+	  -MMD -MP -MF $@.d -MT $@ $(SRC) $(BUILD_DIR)/san/*.o -o $@
 
-$(BUILD_DIR)/o2/sunsaver_port_test_p%: $(DEPS) $(BUILD_DIR)/o2/libraries.built
+$(TESTS_o2): $(BUILD_DIR)/o2/sunsaver_port_test_p%: $(SRC) $(BUILD_DIR)/o2/libraries.built
 	$(CXX) -std=gnu++14 $(WARNINGS) $(TEST_FLAGS_o2) $(DEFINES) -DTANKALARM_SUNSAVER_PROGRAMMING=$* $(INCLUDES) \
-	  $(SRC) $(BUILD_DIR)/o2/*.o -o $@
+	  -MMD -MP -MF $@.d -MT $@ $(SRC) $(BUILD_DIR)/o2/*.o -o $@
+
+# Not for `make clean`, which a list that a compiler was stopped in the middle of must not stop.
+ifneq ($(MAKECMDGOALS),clean)
+-include $(addsuffix .d,$(TESTS))
+endif
 
 clean:
 	rm -rf $(BUILD_DIR)

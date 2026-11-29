@@ -8187,7 +8187,9 @@ static void serviceChargerCheck(unsigned long now, bool lineFree) {
     const bool due = gChargerCheckOverdue ||
                      (gChargerCheckFailures == 0 && (gChargerCheckWanted || !gSolarManager.chargerCheckCompleted()));
     if (due) {
-      // False until a poll has succeeded: the check waits for a working link.
+      // False until a poll has succeeded: the check waits for a working link. False too while a
+      // poll that was asked for has yet to run, as after a turn of charger programming: the
+      // check that turn asks for starts once that poll has found the charger.
       gSolarManager.startChargerCheck();
     }
     return;
@@ -9221,8 +9223,11 @@ static bool serviceChargerProgramming(unsigned long now, bool allowed) {
     // hold it up for some seconds more.
     takeSampleDueAfterChargerRun();
     // The charger may hold other settings now: check them again, and send that report at once.
-    // A look whose link did not start reached no charger: the check asked for then waits for a
-    // poll that answers, as every check does.
+    // That check does not start in this pass, on what the poll before the turn found: the
+    // manager lets none start until the poll the turn asked for has run and found the charger
+    // (SolarManager::startChargerCheck()). Started here, it would go on to read after a poll
+    // that found no charger. A look whose link did not start reached no charger: the check
+    // asked for then waits for a poll that answers, as every check does.
     requestChargerCheck();
     // Its result goes out in the next pass, which loop() begins without a sleep.
     return true;

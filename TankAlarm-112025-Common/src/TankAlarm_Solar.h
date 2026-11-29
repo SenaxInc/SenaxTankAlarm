@@ -408,6 +408,11 @@ public:
   // given and however long the client has been running. The time may have been taken before this
   // call: loop() takes its time once a pass, before a config that changes the poll interval is
   // applied, so a last poll put one interval back from millis() here would not yet be due by it.
+  // Until that poll has run, nothing starts on what the poll before it found: no charger check
+  // (startChargerCheck()), and neither a request of charger programming nor a look owed to the
+  // controller the config names (serviceChargerProgramming()). A turn of charger programming
+  // that talked to the controller asks for a poll so, and that is what this is for there: the
+  // controller may not be as the last poll found it, or not answer any more.
   void forcePollSoon();
 
   // ---------------------------------------------------------------------------------------
@@ -417,8 +422,10 @@ public:
   // ---------------------------------------------------------------------------------------
 
   // Starts a pass over the registers. What an earlier pass read is dropped. Returns false
-  // when no pass can start: the charger is not enabled, or no poll has succeeded yet (the
-  // poll finds out which Modbus function the controller answers).
+  // when no pass can start: the charger is not enabled, the last poll did not succeed (the
+  // poll finds out which Modbus function the controller answers, and whether it answers at
+  // all), or a poll that was asked for has yet to run (forcePollSoon()). A pass that is under
+  // way goes on whatever the polls after its start find: it ends by its own requests.
   bool startChargerCheck();
 
   // Gives up a pass that is under way.
@@ -538,7 +545,8 @@ public:
   // Call from every pass of loop(), whether the charger is enabled or not: a request that waits
   // runs out of time here too. `allowed` is false while the client must not talk to the
   // controller (a firmware update is being staged, or a poll has just talked to it). Nothing is
-  // sent while the line rests. A request runs only once a poll has succeeded. A duty left by a
+  // sent while the line rests. A request runs only once a poll has succeeded, and not while one
+  // that was asked for has yet to run (forcePollSoon()). A duty left by a
   // run that was cut short goes to the controller that run talked to, whatever the config names
   // now, and is made on its own timetable when no poll speaks for that controller: with the
   // charger off in the config, the link is started for it and stopped after it (see
@@ -548,8 +556,9 @@ public:
   // loop() for as long as it took, and what came due meanwhile is the caller's to do now. A turn
   // that talked to the controller held loop() for the whole run, with the watchdog fed, and the
   // controller may hold other settings now: a charger check under way is dropped then, and the
-  // next poll is due at once. A look on a link that did not start talked to nobody, and held
-  // loop() for what the writes of its journal took.
+  // next poll is due at once (forcePollSoon(): until it has run, no check starts and no request
+  // runs). A look on a link that did not start talked to nobody, and held loop() for what the
+  // writes of its journal took.
   //
   // A run takes about 10 seconds on a line that answers. sunsaver::RUN_LIMIT_MS, a minute, limits
   // its requests and the rests between them, and is no deadline for this call. A run writes its
@@ -570,8 +579,9 @@ public:
   bool serviceChargerProgramming(double epochNow, bool allowed);
 
   // Whether programming would talk to the controller now if the line were free: a run or a look
-  // at the controller is due (see sunsaver::Supervisor::wantsLine()), and a poll that answered
-  // lets it talk, where it needs one (sunsaver::Supervisor::wantsPass()). The client's loop then
+  // at the controller is due (see sunsaver::Supervisor::wantsLine()), and a poll that answered,
+  // with none asked for since that has yet to run, lets it talk, where it needs one
+  // (sunsaver::Supervisor::wantsPass()). The client's loop then
   // lets it have the pass after a poll, when every pass is due to poll. False without
   // programming.
   bool chargerProgrammingWantsLine(double epochNow) const;
@@ -592,7 +602,7 @@ private:
   SolarData _data;
   bool _initialized;
   unsigned long _lastPollMillis;
-  bool _pollForced;          // forcePollSoon(): the next poll() is due
+  bool _pollForced;          // forcePollSoon(): the next poll() is due, and until it has run pollAnswerStands() is false
   uint8_t _noChargeConsecutivePolls;
   uint8_t _cachedHoldingFC; // Caches whether FC03 (holding) or FC04 (inputs) works: 3 = holding, 4 = inputs, 0 = unknown
   float _floatReferenceV;   // See setFloatReference(). 0 = not known.
@@ -620,6 +630,15 @@ private:
   // The line as programming finds it in a pass (sunsaver::Line), `allowed` as for
   // serviceChargerProgramming().
   sunsaver::Line chargerProgramLine(bool allowed) const;
+  // What the last poll found stands for the controller as it is now: the poll found it, with the
+  // Modbus function it answers, and no poll that was asked for since has yet to run
+  // (forcePollSoon()). A charger check starts on that alone, and so does what charger programming
+  // has for the controller the config names. After a turn of programming the answer of the poll
+  // before it is no such thing: a check started on it would go on with its requests after the
+  // poll that follows the turn found no controller.
+  bool pollAnswerStands() const {
+    return _data.lastPollOk && !_pollForced && (_cachedHoldingFC == 3 || _cachedHoldingFC == 4);
+  }
   
   // Modbus communication
   bool startModbusLink();  // ModbusRTUClient on the RS-485 port, as _config says: false when it does not start

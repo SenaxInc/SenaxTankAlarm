@@ -2000,9 +2000,14 @@ static void testWhenAPollIsDue() {
     CHECK_LE(gNowUs - t0, 5200000u);
     CHECK(watchdogFeeds() >= feeds + 3);
     CHECK(manager.lineResting());
-    // The poll after it finds that failure on record, and asks once.
+    // A poll that got no answer leaves the next one to its interval, as one that got its answer
+    // does: the line has rested, and nothing is asked.
     far.forget();
     gNowUs += 2000000;
+    CHECK(!manager.lineResting());
+    CHECK(!manager.poll(millis()));
+    CHECK_EQ(gLine.frames, 0);
+    // The poll after it finds that failure on record, and asks once.
     manager.forcePollSoon();
     CHECK(manager.poll(millis()));
     CHECK_EQ(gLine.frames, 1);
@@ -2246,7 +2251,8 @@ static void testWhenAPollIsDue() {
   }
 }
 
-// A charger check through the manager: it starts only after a poll that answered, reads one
+// A charger check through the manager: it starts only after a poll that answered, and not while
+// one that was asked for has yet to run, reads one
 // register a request with the poll's function, SOLAR_CHARGER_CHECK_REGISTERS_PER_STEP a step and
 // the steps SOLAR_CHARGER_CHECK_STEP_GAP_MS apart, and holds what the controller holds when it
 // is done. A request without a reply ends its step, and the next step waits for the end of the
@@ -2354,12 +2360,31 @@ static void testACheckThroughTheManager() {
       CHECK(!manager.chargerCheckCompleted());
       CHECK(!manager.chargerSettingsRead());
       CHECK(manager.getFloatReference() == 0.0f);
-      // And none starts after a poll that got no answer.
+      // None starts while a poll that was asked for has yet to run: what the poll before it
+      // found may hold no more. A check that is under way goes on, and reads at its next step.
+      CHECK(manager.startChargerCheck());
+      manager.forcePollSoon();
+      CHECK(manager.chargerCheckActive());
+      far.forget();
+      CHECK(!manager.serviceChargerCheck(millis()));
+      CHECK_EQ(gLine.frames, SOLAR_CHARGER_CHECK_REGISTERS_PER_STEP);
+      manager.cancelChargerCheck();
+      CHECK(manager.getData().lastPollOk);
+      CHECK(!manager.startChargerCheck());
+      CHECK(!manager.chargerCheckActive());
+      // The poll has run, and answered: one starts.
+      CHECK(manager.poll(millis()));
+      CHECK(manager.getData().lastPollOk);
+      CHECK(manager.startChargerCheck());
+      manager.cancelChargerCheck();
+      // And none starts after a poll that got no answer, nor before that poll.
       far.sim.powered = false;
       manager.forcePollSoon();
+      CHECK(!manager.startChargerCheck());
       CHECK(manager.poll(millis()));
       CHECK(!manager.getData().lastPollOk);
       CHECK(!manager.startChargerCheck());
+      CHECK(!manager.chargerCheckActive());
       manager.end();
     }
   }
@@ -2447,6 +2472,9 @@ static void testTheChargerOffWhileItsLinkIsUp() {
   CHECK(manager.isInitialized());
   far.forget();
   gNowUs += 120000000;
+  // The config alone holds a check back here: the last read found the controller, and no poll
+  // was asked for since.
+  CHECK(!manager.startChargerCheck());
   manager.forcePollSoon();
   CHECK(!manager.poll(millis()));
   CHECK(!manager.startChargerCheck());
@@ -2455,12 +2483,15 @@ static void testTheChargerOffWhileItsLinkIsUp() {
   CHECK(!manager.chargerCheckActive());
   CHECK_EQ(gLine.frames, 0);
 
-  // On again: the poll runs, and the check does not come back by itself.
+  // On again: the poll that was asked for has yet to run (the call with the charger off was no
+  // poll), so no check starts before it. It runs, and the check does not come back by itself.
   manager.setConfig(managerConfig(true));
+  CHECK(!manager.startChargerCheck());
   CHECK(manager.poll(millis()));
   CHECK_EQ(gLine.frames, 4);
   CHECK(!manager.serviceChargerCheck(millis()));
   CHECK_EQ(gLine.frames, 4);
+  CHECK(manager.startChargerCheck());  // asked for, it starts: the poll found the controller
   manager.end();
 }
 
@@ -2708,6 +2739,7 @@ static void testARunThroughTheManager() {
     // controller's load draws 0.14 A, which is more than a run takes for noise: the run reads,
     // refuses for that reason, and neither writes nor restarts anything.
     gNowUs += 5000000;
+    CHECK(manager.poll(millis()));  // the one the turn before asked for: a request waits for it
     far.forget();
     CHECK(manager.requestChargerProgram(103, profile, 0, 0, false, epochNow(), (uint32_t)epochNow()));
     CHECK(programmingPass(manager));
@@ -3091,6 +3123,165 @@ static void testWaitingForAPollThatAnswers() {
   }
 }
 
+// After a turn that talked to the controller, the poll that the turn asked for reads the
+// controller before anything goes by what a poll found: it may hold other settings now, or answer
+// no more. Until that poll has run no charger check starts, though the client asks for one in the
+// pass of the turn, and programming has no turn for the controller the config names, though a
+// config may bring a request in that pass. A check started on the answer of the poll before the
+// turn would be under way when the poll after it finds no controller, and go on to its requests
+// without a reply; a look would spend a try on that controller.
+static void testThePollAfterATurn() {
+  for (int gone = 0; gone < 2; ++gone) {
+    gCase = fmtStr("the poll after a turn: a run, and the controller is %s after it", gone ? "gone" : "there");
+    quietStart();
+    FarEnd far(1);
+    SolarManager manager;
+    manager.beginChargerProgramming(ss::emptyJournal(), keepJournal);
+    const ss::Supervisor &programming = manager.chargerProgramming();
+    CHECK(manager.begin(managerConfig(true, 1)));
+    CHECK(manager.poll(millis()));
+    CHECK(manager.getData().lastPollOk);
+    const ss::Profile profile = ss::lifepo4Profile();
+    CHECK(manager.requestChargerProgram(101, profile, 0, 0, true, epochNow(), (uint32_t)epochNow()));
+    CHECK(manager.startChargerCheck());
+    CHECK(programmingPass(manager));
+    CHECK_EQ(programming.reportRequestId(), 101u);
+    CHECK_EQ(programming.report().outcome, ss::OUTCOME_PROGRAMMED);
+    CHECK(!manager.chargerCheckActive());
+    CHECK(manager.getData().lastPollOk);  // what the poll before the run found
+    // What the client does in the pass of the turn: it asks for a check, and a config may bring
+    // the next request. Neither goes ahead, in that pass or in one after it.
+    CHECK(!manager.startChargerCheck());
+    CHECK(!manager.chargerCheckActive());
+    CHECK(manager.requestChargerProgram(102, profile, 0, 0, true, epochNow(), (uint32_t)epochNow()));
+    CHECK(programming.requestWaiting());
+    CHECK(!manager.chargerProgrammingWantsLine(epochNow()));
+    far.forget();
+    for (int pass = 0; pass < 3; ++pass) {
+      gNowUs += 200000;
+      CHECK(!manager.lineResting());
+      CHECK(!manager.startChargerCheck());
+      CHECK(!programmingPass(manager));
+      CHECK(!manager.serviceChargerCheck(millis()));
+    }
+    CHECK_EQ(gLine.frames, 0);
+    CHECK(programming.requestWaiting());
+
+    // The poll, though its interval has not passed.
+    far.sim.powered = gone == 0;
+    CHECK(manager.poll(millis()));
+    CHECK_EQ(manager.getData().lastPollOk, gone == 0);
+    CHECK_EQ(gLine.frames, gone ? SOLAR_POLL_MAX_MISSES : 4);
+    if (gone) {
+      // No controller: nothing starts, and once the line has rested nothing is asked of it, pass
+      // after pass, until a poll finds it again.
+      CHECK(manager.lineResting());
+      CHECK(!manager.startChargerCheck());
+      CHECK(!manager.chargerProgrammingWantsLine(epochNow()));
+      far.forget();
+      for (int pass = 0; pass < 20; ++pass) {
+        gNowUs += 1500000;
+        CHECK(!manager.lineResting());
+        CHECK(!manager.poll(millis()));  // the poll that was asked for has run: the next comes by its interval
+        CHECK(!manager.startChargerCheck());
+        CHECK(!manager.chargerCheckActive());
+        CHECK(!programmingPass(manager));
+        CHECK(!manager.serviceChargerCheck(millis()));
+      }
+      CHECK_EQ(gLine.frames, 0);
+      CHECK(programming.requestWaiting());
+      far.sim.powered = true;
+      gNowUs += 60000000;
+      CHECK(manager.poll(millis()));
+      CHECK(manager.getData().lastPollOk);
+    }
+    // The poll found the controller: a check starts, and the request runs.
+    CHECK(manager.startChargerCheck());
+    CHECK(manager.chargerProgrammingWantsLine(epochNow()));
+    far.forget();
+    CHECK(programmingPass(manager));
+    CHECK(gLine.frames > 0);
+    CHECK_EQ(programming.reportRequestId(), 102u);
+    CHECK_EQ(programming.report().outcome, ss::OUTCOME_UNCHANGED);
+    // That turn talked too: the check is dropped, and the next one waits for the poll again.
+    CHECK(!manager.chargerCheckActive());
+    CHECK(!manager.startChargerCheck());
+    CHECK(manager.poll(millis()));
+    CHECK(manager.getData().lastPollOk);
+    CHECK(manager.startChargerCheck());
+    manager.end();
+  }
+
+  // A look owed to the config's controller, which stops answering just before the look's turn.
+  // The look gets no answer and stays owed, and a request that comes in the pass of that turn
+  // makes it due again at once. It waits for the poll all the same, whatever order the caller's
+  // passes have: the poll finds no controller, and the look spends no second try on it.
+  gCase = "the poll after a turn: a look that got no answer";
+  quietStart();
+  {
+    FarEnd far(1);
+    SolarManager manager;
+    manager.beginChargerProgramming(dutyJournal(1, 3), keepJournal);
+    const ss::Supervisor &programming = manager.chargerProgramming();
+    CHECK(manager.begin(managerConfig(true, 1)));
+    CHECK(manager.poll(millis()));
+    CHECK(manager.getData().lastPollOk);
+    far.sim.powered = false;
+    far.forget();
+    CHECK(manager.chargerProgrammingWantsLine(epochNow()));
+    CHECK(programmingPass(manager));
+    const long asked = gLine.frames;
+    CHECK(asked > 0);
+    CHECK(programming.dutyOwed());
+    CHECK(manager.getData().lastPollOk);  // what the poll before the look found
+    CHECK(!programming.wantsLine(epochNow(), (uint32_t)millis()));  // its next try is ten minutes off,
+    CHECK(manager.requestChargerProgram(101, ss::lifepo4Profile(), 0, 0, true, epochNow(), (uint32_t)epochNow()));
+    CHECK(programming.wantsLine(epochNow(), (uint32_t)millis()));   // and a request brings it on
+    gNowUs += 5000000;
+    CHECK(!manager.lineResting());
+    CHECK(!manager.chargerProgrammingWantsLine(epochNow()));
+    CHECK(!programmingPass(manager));
+    CHECK_EQ(gLine.frames, asked);
+    // The poll finds no controller, and the look waits for one that does.
+    CHECK(manager.poll(millis()));
+    CHECK(!manager.getData().lastPollOk);
+    far.forget();
+    for (int pass = 0; pass < 20; ++pass) {
+      gNowUs += 1500000;
+      CHECK(!manager.lineResting());
+      CHECK(!manager.chargerProgrammingWantsLine(epochNow()));
+      CHECK(!programmingPass(manager));
+    }
+    CHECK_EQ(gLine.frames, 0);
+    CHECK(programming.dutyOwed());
+    CHECK(programming.requestWaiting());
+    // The controller is back, and a poll says so: the look is made. The request has the turn
+    // after it, once the poll that the look asked for has run.
+    far.sim.powered = true;
+    gNowUs += 60000000;
+    CHECK(manager.poll(millis()));
+    CHECK(manager.getData().lastPollOk);
+    far.forget();
+    CHECK(manager.chargerProgrammingWantsLine(epochNow()));
+    CHECK(programmingPass(manager));
+    CHECK(gLine.frames > 0);
+    CHECK(!programming.dutyOwed());
+    CHECK(programming.requestWaiting());
+    far.forget();
+    CHECK(!manager.chargerProgrammingWantsLine(epochNow()));
+    CHECK(!programmingPass(manager));
+    CHECK_EQ(gLine.frames, 0);
+    CHECK(manager.poll(millis()));
+    CHECK(manager.getData().lastPollOk);
+    CHECK(manager.chargerProgrammingWantsLine(epochNow()));
+    CHECK(programmingPass(manager));
+    CHECK(!programming.requestWaiting());
+    CHECK_EQ(programming.reportRequestId(), 101u);
+    CHECK_EQ(programming.report().outcome, ss::OUTCOME_PROGRAMMED);
+    manager.end();
+  }
+}
+
 // Every pass of a long walk through what a client meets: the charger switched on and off in the
 // config and its link starting or not, the config naming one controller or another (only one of
 // them is on the line), the controller answering or not, polls, requests, restarts of the client
@@ -3100,7 +3291,10 @@ static void testWaitingForAPollThatAnswers() {
 // the line (Supervisor::wantsLine()) and may talk in that pass (mayTalkTo()). A link is started
 // only for a turn while no poll runs, and stopped after it; nothing goes out on a link that did
 // not start, nor in a pass without a turn; and a check that is under way is dropped by a turn
-// that talked and by nothing else here.
+// that talked and by nothing else here. A turn that talked asks for a poll, and until that poll
+// has run the answer of the poll before it lets nothing start: no turn for the controller the
+// config names, and no charger check, which starts exactly where the last poll answered and none
+// is asked for.
 static uint32_t gWalkSeed = 1;
 static uint32_t walkNumber() {
   gWalkSeed = gWalkSeed * 1664525u + 1013904223u;
@@ -3110,6 +3304,7 @@ static bool walkChance(uint32_t percent) { return walkNumber() % 100 < percent; 
 
 static void testEveryPassOfAWalk() {
   long noLinkTurns = 0, ownLinkTurns = 0, pollLinkTurns = 0, quietPasses = 0, looks = 0, asked = 0;
+  long checksStarted = 0, checksHeldByPoll = 0, turnsHeldByPoll = 0;
   for (uint32_t seed = 1; seed <= 4; ++seed) {
     gWalkSeed = seed;
     quietStart();
@@ -3120,6 +3315,7 @@ static void testEveryPassOfAWalk() {
     const ss::Supervisor &programming = manager.chargerProgramming();
     uint32_t requestId = 100;
     uint8_t address = 1;
+    bool pollAsked = false;  // a turn talked to the controller, and no poll has run since
     for (int step = 0; step < 2500; ++step) {
       gCase = fmtStr("every pass of a walk: seed %u, step %d", (unsigned)seed, step);
       // Time passes: mostly a pass's sleep, now and then ten minutes, a day, or nothing.
@@ -3146,6 +3342,9 @@ static void testEveryPassOfAWalk() {
       gFlashTakes = walkChance(90);
       const bool clockSet = walkChance(95);
       const double epoch = clockSet ? epochNow() : 0.0;
+      // Where a poll is asked for and has yet to run, the walk lingers: the poll comes less often
+      // there, and a request and a charger check more often, so that both meet that state.
+      const bool lingering = pollAsked && manager.isEnabled();
       if (walkChance(1)) {
         // The client restarted during a run: it starts with a look owed, to a controller the
         // journal names or does not.
@@ -3153,16 +3352,23 @@ static void testEveryPassOfAWalk() {
         const uint8_t readWith = (uint8_t)(3 + walkNumber() % 2);
         manager.beginChargerProgramming(dutyJournal(owedTo, readWith), keepJournal);
         ++looks;
-      } else if (walkChance(3) && clockSet) {
+      } else if (walkChance(lingering ? 25 : 3) && clockSet) {
         if (manager.requestChargerProgram(++requestId, ss::lifepo4Profile(), 0, 0, true, epoch, (uint32_t)epoch)) {
           ++asked;
         }
       }
       // The poll's part of the pass. A pass in which it talked is not programming's.
-      const bool polled = manager.isEnabled() && walkChance(80) && manager.poll(millis());
+      const bool polled = manager.isEnabled() && walkChance(lingering ? 35 : 80) && manager.poll(millis());
+      if (polled) {
+        pollAsked = false;
+      }
       const bool allowed = !polled && walkChance(90);
-      if (walkChance(10) && !manager.chargerCheckActive()) {
-        manager.startChargerCheck();
+      if (walkChance(lingering ? 60 : 10) && !manager.chargerCheckActive()) {
+        const bool starts = manager.isEnabled() && manager.getData().lastPollOk && !pollAsked;
+        CHECK_EQ(manager.startChargerCheck(), starts);
+        CHECK_EQ(manager.chargerCheckActive(), starts);
+        checksStarted += starts ? 1 : 0;
+        checksHeldByPoll += manager.isEnabled() && manager.getData().lastPollOk && pollAsked ? 1 : 0;
       }
 
       // The pass, from a whole millisecond on, so that what is foretold here and what the manager
@@ -3172,10 +3378,15 @@ static void testEveryPassOfAWalk() {
       ss::Line line;
       line.free = allowed && !manager.lineResting();
       line.polling = manager.isEnabled();
-      line.pollAnswered = line.polling && manager.getData().lastPollOk;
+      line.pollAnswered = line.polling && manager.getData().lastPollOk && !pollAsked;
       line.configured = manager.getConfig().modbusSlaveId;
       const uint8_t target = programming.controllerToUse(line.configured);
       const bool turnDue = programming.wantsLine(epoch, nowMs) && programming.mayTalkTo(target, line);
+      // A turn that only the poll which was asked for holds back.
+      if (!turnDue && pollAsked && line.free && line.polling && manager.getData().lastPollOk &&
+          programming.wantsLine(epoch, nowMs)) {
+        ++turnsHeldByPoll;
+      }
       const bool linkFails = gModbus.startFails;
       const bool checking = manager.chargerCheckActive();
       const long tried = gModbus.startsTried;
@@ -3200,12 +3411,14 @@ static void testEveryPassOfAWalk() {
         CHECK_EQ(gLine.frames, 0);
       } else if (turn && !line.polling) {
         ++ownLinkTurns;
+        pollAsked = true;
         CHECK_EQ(gModbus.startsTried, tried + 1);
         CHECK_EQ(gLine.opens, opens + 1);
         CHECK_EQ(gLine.closes, closes + 1);
         CHECK(gLine.frames > 0);
       } else if (turn) {
         ++pollLinkTurns;
+        pollAsked = true;
         CHECK_EQ(gModbus.startsTried, tried);
         CHECK_EQ(gLine.opens, opens);
         CHECK_EQ(gLine.closes, closes);
@@ -3236,9 +3449,14 @@ static void testEveryPassOfAWalk() {
   CHECK_GE(quietPasses, 5000);
   CHECK_GE(looks, 50);
   CHECK_GE(asked, 100);
+  CHECK_GE(checksStarted, 20);
+  CHECK_GE(checksHeldByPoll, 20);
+  CHECK_GE(turnsHeldByPoll, 10);
   gWalkCounts = fmtStr("%ld turns on a link that did not start, %ld on a link of their own, %ld on the poll's link, %ld "
-                       "passes without one",
-                       noLinkTurns, ownLinkTurns, pollLinkTurns, quietPasses);
+                       "passes without one; %ld checks started, %ld checks and %ld turns held back by a poll that "
+                       "was asked for",
+                       noLinkTurns, ownLinkTurns, pollLinkTurns, quietPasses, checksStarted, checksHeldByPoll,
+                       turnsHeldByPoll);
 }
 
 #else  // !TANKALARM_SUNSAVER_PROGRAMMING
@@ -3361,6 +3579,7 @@ int main() {
   testALookOnALinkOfItsOwn();
   testALookOnALinkThatDoesNotStart();
   testWaitingForAPollThatAnswers();
+  testThePollAfterATurn();
   testEveryPassOfAWalk();
 #else
   testWithoutProgramming();
