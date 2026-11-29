@@ -5435,7 +5435,9 @@ struct Desk : ss::Port, ss::JournalStore, ss::FunctionReader {
     return line;
   }
 
-  // One pass of the client's loop. True when it talked to the controller.
+  // One pass of the client's loop. True when a run or a look had its turn, as
+  // SolarManager::serviceChargerProgramming() tells its caller: it talked to the controller, or,
+  // on a link that did not start (linkFails), to nobody.
   //
   // The client lets programming have a pass that a poll would take when wantsLine() says yes, and
   // starts the link for a duty while no poll runs when mayTalk() and wantsLine() say yes. So where
@@ -5471,7 +5473,7 @@ struct Desk : ss::Port, ss::JournalStore, ss::FunctionReader {
     return ran;
   }
 
-  // The loop for `ms`, a pass every `everyMs`. Returns how many passes talked to the controller.
+  // The loop for `ms`, a pass every `everyMs`. Returns how many passes had a turn (pass()).
   unsigned loopFor(ss::Supervisor &supervisor, uint64_t ms, uint32_t everyMs = 1000) {
     unsigned ran = 0;
     const uint64_t until = clockMs + ms;

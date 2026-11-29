@@ -75,11 +75,13 @@
  * ---------------
  * The specification does not say what the LOAD output does while the controller waits for its
  * restart, and a restart may switch it off for a moment. A client that is powered from the LOAD
- * terminals could lose power part way. So a run is refused while current flows from them, unless
- * the request says that this is all right. The first restart comes before any write, so a client
- * that does lose power to it has written nothing. The run notes the load state when it begins,
- * while the controller waits and at its end, so that the first run on a real controller answers
- * the question.
+ * terminals could lose power part way. So a run is refused while more than
+ * LOAD_CURRENT_LIMIT_AMPS (0.05 A) flows from them, unless the request says that this is all
+ * right. A smaller reading is taken for noise, so the check does not notice a load that draws
+ * that or less, and is no proof that nothing is powered from them. The first restart comes
+ * before any write, so a client that does lose power to it has written nothing. The run notes
+ * the load state when it begins, while the controller waits and at its end, so that the first
+ * run on a real controller answers the question.
  *
  * Copyright (c) 2025-2026 Senax Inc. All rights reserved.
  */
@@ -610,7 +612,7 @@ enum Refusal : uint32_t {
   REFUSE_NOT_READ = 1ul << 3,        // a register the run needs gave no value
   REFUSE_FAULT = 1ul << 4,           // the controller reports a fault
   REFUSE_BATTERY_LOW = 1ul << 5,     // the battery is below the new LVR
-  REFUSE_LOAD_CURRENT = 1ul << 6,    // current flows from the LOAD terminals, and the request does not allow that
+  REFUSE_LOAD_CURRENT = 1ul << 6,    // more than LOAD_CURRENT_LIMIT_AMPS from the LOAD terminals, which the request does not allow
   REFUSE_NO_RESTART = 1ul << 7,      // the restart command does not work on this controller
   REFUSE_NOT_BUILT = 1ul << 8,       // the client's firmware was built without programming
   REFUSE_STALE = 1ul << 9,           // the request was too old when the client could act on it
@@ -762,7 +764,11 @@ enum Seen : uint8_t {
 static const uint8_t LOAD_STATE_NOT_READ = 0xFF;
 static const uint8_t LOAD_STATE_OTHER = 0xFE;  // a word that does not fit into a byte: no state the controller has
 
-// More load current than this counts as "something is powered from the LOAD terminals".
+// More load current than this counts as "something is powered from the LOAD terminals": 21
+// counts of adc_il_f and up. A smaller reading is taken for noise, so a load that draws this or
+// less is not noticed: a run that the check lets start shows that no more than this was read,
+// and not that nothing is powered from the terminals. The config page, the charger page and the
+// dashboard guide give this figure.
 static const double LOAD_CURRENT_LIMIT_AMPS = 0.05;
 
 inline double ampsFromRaw(uint16_t raw) { return (double)(int16_t)raw * 79.16 / 32768.0; }
@@ -1958,8 +1964,8 @@ class JournalStore {
 };
 
 // What a run needs from the client, besides the controller. A port that feeds the client's
-// watchdog does so before each request it sends and while it rests, and nowhere else: the
-// watchdog then limits what the client's flash can add to a run (runHoldLimitMs()).
+// watchdog does so before each request it sends and while it rests, and nowhere else: a
+// watchdog that runs then limits what the client's flash can add to a run (runHoldLimitMs()).
 class Port : public Bus {
  public:
   // Leaves the line alone between two requests of a run: for at least `ms`, and for one Modbus
@@ -1998,7 +2004,8 @@ inline uint32_t runHoldLimitMs(uint32_t watchdogMs) { return RUN_LIMIT_MS + 2 * 
 // request ends at once without a reply, as on a line where the controller does not answer, so
 // the try counts, its result goes out with NOTE_NO_LINK, and the next try comes on the duty's
 // timetable (DUTY_RETRY_MS), not in the next pass. Nothing was sent, so the line does not rest
-// after it.
+// after it. Supervisor::service() returns true for that turn as for any other: no request took
+// any time, but the journal went to flash, and that held the client.
 class NoLinkPort : public Port {
  public:
   NoLinkPort(uint8_t controller, uint8_t readFunction, uint32_t nowMs)
@@ -2277,8 +2284,10 @@ class Supervisor {
   }
 
   // Once per pass of the client's loop, with what the client knows of the line (see mayTalk()).
-  // `port` talks to controllerToUse(line.configured). Returns true when it talked to the
-  // controller: that held the caller for a whole run.
+  // `port` talks to controllerToUse(line.configured). Returns true when a run or a look had its
+  // turn, which held the caller for as long as it took: for a whole run on a port that talks to
+  // the controller, and for the writes of the journal alone on one whose link did not start
+  // (NoLinkPort).
   bool service(Port &port, double epochNow, const Line &line) { return service(port, epochNow, mayTalk(port, line)); }
 
   // The same, with `ready` decided by the caller: the controller may be talked to now.

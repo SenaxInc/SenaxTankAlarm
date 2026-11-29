@@ -506,7 +506,8 @@ public:
   // at least every 100 ms of a rest. The client does there what cannot wait for the run's end. A
   // hook must not talk to the charger, and is quick. nullptr for none. It is not called during a
   // request, nor while the run's journal goes to flash, which holds loop() for as long as the
-  // watchdog lets it: what must not come due then keeps the run from starting
+  // watchdog lets it, and for as long as flash takes on a client whose watchdog does not run:
+  // what must not come due then keeps the run from starting, by the time a watchdog allows
   // (sunsaver::runHoldLimitMs()).
   void setChargerRunHook(ChargerRunHook hook) { _runHook = hook; }
 
@@ -534,22 +535,29 @@ public:
   // charger off in the config, the link is started for it and stopped after it (see
   // sunsaver::Supervisor::mayTalk()). A link that does not start costs the duty a try, as a
   // controller that does not answer would, and its result says so (sunsaver::NoLinkPort): the
-  // next try comes on the timetable. Returns true when a run talked to it: that held loop() for
-  // the whole run, with the watchdog fed, and the controller may hold other settings now. A
-  // charger check under way is dropped then, and the next poll is due at once.
+  // next try comes on the timetable. Returns true when a run or a look had its turn: that held
+  // loop() for as long as it took, and what came due meanwhile is the caller's to do now. A turn
+  // that talked to the controller held loop() for the whole run, with the watchdog fed, and the
+  // controller may hold other settings now: a charger check under way is dropped then, and the
+  // next poll is due at once. A look on a link that did not start talked to nobody, and held
+  // loop() for what the writes of its journal took.
   //
   // A run takes about 10 seconds on a line that answers. sunsaver::RUN_LIMIT_MS, a minute, limits
   // its requests and the rests between them, and is no deadline for this call. A run writes its
   // journal to flash before its first restart command and before its first write: that counts
   // towards the minute, and cannot be cut short. It writes it once more with its result, after
   // its last request, and a link started for a duty is stopped after that. So this can return
-  // later than a minute after it was called, by what flash takes. The watchdog limits that: it is
-  // fed here before each request and in each rest of a run, and nowhere else, so this returns
-  // within sunsaver::runHoldLimitMs() of the moment it was called, or the watchdog has restarted
-  // the client. What must not come due while a run holds loop() keeps it from starting, by that
-  // time (`allowed`); what can be done between two requests goes into the hook
-  // (setChargerRunHook()); and what came due meanwhile is done as this returns, by the time that
-  // has passed.
+  // later than a minute after it was called, by what flash takes. Only a watchdog limits that,
+  // and only one that runs: it is fed here before each request and in each rest of a run, and
+  // nowhere else, so on a client whose watchdog started this returns within
+  // sunsaver::runHoldLimitMs() of the moment it was called, or the watchdog has restarted the
+  // client. On a client without one (its board has none, or it did not start, which the client
+  // warns of on its serial console and then goes on), nothing limits a write to flash, and this
+  // call has no limit either. What must not come due while a run holds loop() keeps it from
+  // starting, by the time a watchdog allows (`allowed`); what can be done between two requests
+  // goes into the hook (setChargerRunHook()); and what came due meanwhile is done as this
+  // returns, by the time that has passed. Where no watchdog runs, the first of these three
+  // counts on a limit that is not there, and the other two are what is left.
   bool serviceChargerProgramming(double epochNow, bool allowed);
 
   // Whether programming would talk to the controller now if the line were free: a run or a look

@@ -2892,9 +2892,9 @@ void loop() {
   // Higher states = longer sleep = lower power draw.
   // For sleep durations longer than the watchdog timeout, we sleep in chunks
   // and kick the watchdog between each chunk to prevent a hardware reset.
-  // Not after a pass in which charger programming talked to the charger: that held the pass for
-  // as long as the run took, and the next one sends the run's result. A sample that came due
-  // meanwhile was taken as the run returned (serviceChargerProgramming()).
+  // Not after a pass in which charger programming had a turn (a run, or a look at the charger):
+  // that held the pass for as long as the turn took, and the next one sends its result. A sample
+  // that came due meanwhile was taken as the turn returned (serviceChargerProgramming()).
   if (!programmed) {
     unsigned long sleepMs = getPowerStateSleepMs(gPowerState);
     safeSleep(sleepMs);
@@ -9138,7 +9138,9 @@ static void restartPulseCountsAfterChargerRun() {
 // soon as the run returns, with the time it returned: so a run holds a sample up by its own time
 // alone, and not by what the rest of that pass does as well. Not in
 // hibernation, and not without monitors, as at the top of loop(). The pulse counts that the run
-// cut into start again first (restartPulseCountsAfterChargerRun()).
+// cut into start again first (restartPulseCountsAfterChargerRun()). A look at the charger whose
+// RS-485 link did not start counts as a run here: it sent nothing, but its journal went to flash,
+// which holds loop() too, for as long as flash takes.
 static void takeSampleDueAfterChargerRun() {
   if (gPowerState == POWER_STATE_CRITICAL_HIBERNATE || gConfig.monitorCount == 0) {
     return;
@@ -9156,7 +9158,9 @@ static void takeSampleDueAfterChargerRun() {
 // A firmware update that is being staged holds programming back too, hibernation does
 // not: a run reads the battery first and refuses one below the new LVR, and a charger that
 // waits for its restart after a run that was cut short should not wait any longer. Returns true
-// when it talked to the charger.
+// when a run or a look had its turn (SolarManager::serviceChargerProgramming()): it talked to the
+// charger, or, when the RS-485 link for a look did not start, to nobody. Either way it held
+// loop(), and what came due meanwhile is done here before it returns.
 //
 // A request runs only once the config is in flash: the config that carried it may have come in
 // this pass, and is saved at its end (persistConfigIfDirty()). A restart during the run, or a
@@ -9190,20 +9194,21 @@ static bool serviceChargerProgramming(unsigned long now, bool allowed) {
       addSerialLog(line);
     }
   }
-  const bool talked = gSolarManager.serviceChargerProgramming(
+  const bool turn = gSolarManager.serviceChargerProgramming(
       currentEpoch(),
       allowed && !gDfuInProgress && !chargerRunWouldHoldSample() && !relayTimeRunsOutDuringChargerRun());
-  if (talked) {
+  if (turn) {
     // The run held loop() for as long as it took, and its hook (switchOffRelaysTimeUp()) runs
-    // neither after its last request nor while its journal goes to flash. Before anything is
-    // reported, a relay whose time ran out goes off, and what waits for
-    // checkRelayMomentaryTimeout() goes out too: the command that switches a remote relay off and
-    // the alarm of a safety timeout. Not in hibernation, where loop() does not call it either. A
-    // run does not start while a relay's time would run out in the longest a run can hold loop()
-    // (relayTimeRunsOutDuringChargerRun()), so this finds no output to switch off where the
-    // watchdog runs: it is for a client whose watchdog did not start, where nothing limits a
-    // write to flash. A request does not take longer than the bus says one may
-    // (sunsaver::modbusRequestLimitMs()): the RS-485 port cuts it short.
+    // neither after its last request nor while its journal goes to flash. A look whose link did
+    // not start sends no request and calls no hook at all: it held loop() for what its journal
+    // took to go to flash. Before anything is reported, a relay whose time ran out goes off, and
+    // what waits for checkRelayMomentaryTimeout() goes out too: the command that switches a
+    // remote relay off and the alarm of a safety timeout. Not in hibernation, where loop() does
+    // not call it either. Neither a run nor a look starts while a relay's time would run out in
+    // the longest a run can hold loop() (relayTimeRunsOutDuringChargerRun()), so this finds no
+    // output to switch off where the watchdog runs: it is for a client whose watchdog did not
+    // start, where nothing limits a write to flash. A request does not take longer than the bus
+    // says one may (sunsaver::modbusRequestLimitMs()): the RS-485 port cuts it short.
     switchOffRelaysTimeUp();
     if (gPowerState != POWER_STATE_CRITICAL_HIBERNATE) {
       checkRelayMomentaryTimeout(millis());
@@ -9213,12 +9218,14 @@ static bool serviceChargerProgramming(unsigned long now, bool allowed) {
     // hold it up for some seconds more.
     takeSampleDueAfterChargerRun();
     // The charger may hold other settings now: check them again, and send that report at once.
+    // A look whose link did not start reached no charger: the check asked for then waits for a
+    // poll that answers, as every check does.
     requestChargerCheck();
     // Its result goes out in the next pass, which loop() begins without a sleep.
     return true;
   }
   sendDueChargerProgramReport(now);
-  return talked;
+  return turn;
 }
 
 // A result on the serial console, once, as it comes about: what describeProgramResult() gives

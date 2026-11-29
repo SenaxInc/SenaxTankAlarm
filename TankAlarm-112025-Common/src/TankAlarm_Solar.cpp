@@ -1300,8 +1300,9 @@ class ChargerCheckBus : public sunsaver::Reader {
 // line leaves no such gap for is not sent: it comes back sunsaver::SSIO_NOT_SENT, and starts no
 // line rest, since no reply to it can come. Wherever it feeds the watchdog, before every request
 // and while it rests, it calls `hook` too (SolarManager::setChargerRunHook()). It feeds the
-// watchdog nowhere else, and nobody does while the run's journal goes to flash: the watchdog
-// is what limits those writes (sunsaver::runHoldLimitMs()).
+// watchdog nowhere else, and nobody does while the run's journal goes to flash: a watchdog that
+// runs is all that limits those writes (sunsaver::runHoldLimitMs()), and on a client without
+// one nothing does.
 class ChargerProgramPort : public sunsaver::Port, private sunsaver::FunctionReader {
  public:
   ChargerProgramPort(uint8_t slaveId, const sunsaver::FunctionChoice &function, uint16_t timeoutMs, uint32_t baud,
@@ -1523,10 +1524,13 @@ bool SolarManager::serviceChargerProgramming(double epochNow, bool allowed) {
   if (linkForDuty && !startModbusLink()) {
     // The link does not start. The duty's turn is taken all the same, on a port that reaches no
     // controller: the try counts, its result goes out (the client could not ask the controller),
-    // and the next try comes on the duty's timetable, not in the next pass.
+    // and the next try comes on the duty's timetable, not in the next pass. Nothing talked to the
+    // controller, so no check is dropped and no poll is asked for: neither runs without the
+    // poll's link. The caller hears of the turn all the same, as of one that talked: it wrote
+    // the journal, which held loop() for as long as flash took, and what came due meanwhile is
+    // the caller's to do now.
     sunsaver::NoLinkPort none(port.controller(), port.readFunction(), (uint32_t)millis());
-    _programming.service(none, epochNow, true);
-    return false;  // nothing talked to the controller
+    return _programming.service(none, epochNow, true);
   }
   const bool talked = line.polling ? _programming.service(port, epochNow, line)
                                    : _programming.service(port, epochNow, linkForDuty);
