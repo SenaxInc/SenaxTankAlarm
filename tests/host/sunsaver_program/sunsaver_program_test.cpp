@@ -2178,8 +2178,53 @@ static void testWrites() {
     CHECK_EQ(ss::countEntries(result, ss::ENTRY_PENDING), 13);
     CHECK_EQ(result.restart, ss::RESTART_DONE);
     CHECK(!editPending(station.sim));
-    CHECK_HAS(textFrom([&](ss::Text *t) { ss::describeEntry(*entryFor(result, A_EV_HVD), result.scale, t); }),
-              "EV_hvd: 15.20 V -> 14.45 V, altered by the charger: it holds 14.40 V");
+    const std::string text =
+        textFrom([&](ss::Text *t) { ss::describeEntry(*entryFor(result, A_EV_HVD), result.scale, t); });
+    CHECK_HAS(text, "EV_hvd: 15.20 V -> 14.45 V, altered by the charger: read back as 14.40 V, and not read again");
+    CHECK(!has(text.c_str(), "holds"));
+  }
+  // The restart changes that word once more. The run does not read the register again, so what it
+  // gives is the word read back after the write, said to be that, and the page says the same.
+  {
+    Station station;
+    station.sim.storeMask = 0xFFF0;
+    size_t coils = 0;
+    station.bus.before = [&](size_t, char kind, uint16_t) {
+      if (kind == 'c' && ++coils == 2) {
+        station.sim.regs[A_EV_HVD] = 0x1200;  // 14.06 V
+      }
+    };
+    const ss::ProgramResult &result = station.run();
+    CHECK_EQ(result.outcome, ss::OUTCOME_STOPPED);
+    CHECK_EQ(coils, 2u);
+    CHECK_EQ(result.restart, ss::RESTART_DONE);
+    CHECK_EQ(statusOf(result, A_EV_HVD), ss::ENTRY_ALTERED);
+    CHECK_EQ(entryFor(result, A_EV_HVD)->found, 0x1270);
+    CHECK_EQ(station.sim.regs[A_EV_HVD], 0x1200);
+    size_t restartAt = 0;
+    for (size_t i = 0; i < station.bus.log.size(); ++i) {
+      restartAt = station.bus.log[i].kind == 'c' ? i : restartAt;
+    }
+    size_t hvdAfter = 0;
+    size_t eq2After = 0;
+    for (size_t i = restartAt; i < station.bus.log.size(); ++i) {
+      hvdAfter += (station.bus.log[i].kind == 'r' && station.bus.log[i].addr == A_EV_HVD) ? 1 : 0;
+      eq2After += (station.bus.log[i].kind == 'r' && station.bus.log[i].addr == A_EV_EQ2) ? 1 : 0;
+    }
+    CHECK_EQ(hvdAfter, 0u);  // not read again
+    CHECK_EQ(eq2After, 1u);  // while the one written before it is
+    CHECK_EQ(statusOf(result, A_EV_EQ2), ss::ENTRY_WRITTEN);
+    const std::string text =
+        textFrom([&](ss::Text *t) { ss::describeEntry(*entryFor(result, A_EV_HVD), result.scale, t); });
+    CHECK_HAS(text, "altered by the charger: read back as 14.40 V, and not read again");
+    CHECK(!has(text.c_str(), "holds"));
+    CHECK(!has(text.c_str(), "14.06 V"));
+    JsonDocument page;
+    ss::describeProgramResult(result, page.to<JsonObject>());
+    std::string shown;
+    serializeJson(page, shown);
+    CHECK_HAS(shown, "\"15.20 V\",\"14.45 V\",\"altered by the charger: read back as 14.40 V, and not read again\"]");
+    CHECK(!has(shown.c_str(), "altered by the charger: it holds"));
   }
   // The register cannot be read after its write.
   {
@@ -5053,7 +5098,8 @@ static void testResultJson() {
     CHECK(has(page["notes"][0].as<const char *>(), "DIP switch 3 is ON"));
     CHECK(has(page["notes"][1].as<const char *>(), "Not every register could be read again"));
     CHECK_HAS(shown, "\"11.50 V\",\"13.10 V\",\"lost after the restart: it holds 11.50 V\"]");
-    CHECK_HAS(shown, "\"12.60 V\",\"13.25 V\",\"altered by the charger: it holds 12.00 V\"]");
+    CHECK_HAS(shown, "\"12.60 V\",\"13.25 V\",\"altered by the charger: read back as 12.00 V, and not read again\"]");
+    CHECK(!has(shown.c_str(), "altered by the charger: it holds"));
     CHECK(page["summary"] == "restart failed: 13 of 17 registers written, 2 already set");
   }
   // Bits a newer client set are shown, as what they are.

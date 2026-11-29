@@ -917,10 +917,7 @@ inline void describeProgramResult(const ProgramResult &result, JsonObject out) {
     {
       Text text(line, sizeof(line));
       text.add(entryStatusName(entry.status));
-      if (entry.status == ENTRY_ALTERED || entry.status == ENTRY_LOST) {
-        text.add(": it holds ");
-        describeValue(entry.item, entry.found, result.scale, SCALE_UNKNOWN, &text);
-      }
+      describeFound(entry, result.scale, &text);
       row.add(line);
     }
   }

@@ -346,7 +346,7 @@ enum EntryStatus : uint8_t {
   ENTRY_UNCHANGED,    // it already held the word: not written
   ENTRY_WRITTEN,      // written, and read back as written
   ENTRY_NOT_TAKEN,    // written twice, and it still reads what it held before
-  ENTRY_ALTERED,      // the controller holds another word than it was given
+  ENTRY_ALTERED,      // it read back another word than it was given, and is not read again
   ENTRY_REFUSED,      // the controller refused the write
   ENTRY_NO_ANSWER,    // it could not be read after the write
   ENTRY_LOST,         // it held the word after the write, and no longer does after the restart
@@ -2672,6 +2672,21 @@ class Supervisor {
 // Text
 // ---------------------------------------------------------------------------------------------
 
+// After a register's status, what it read when that was not the word it was given. One lost
+// after the restart was read last after the restart: ": it holds 11.50 V". One the controller
+// altered was read back after its write and is not read again, so a restart may have changed it
+// since: ": read back as 14.40 V, and not read again" (the charger check after the run reads it).
+inline void describeFound(const PlanEntry &entry, uint8_t scale, Text *out) {
+  if (entry.status == ENTRY_LOST) {
+    out->add(": it holds ");
+    describeValue(entry.item, entry.found, scale, SCALE_UNKNOWN, out);
+  } else if (entry.status == ENTRY_ALTERED) {
+    out->add(": read back as ");
+    describeValue(entry.item, entry.found, scale, SCALE_UNKNOWN, out);
+    out->add(", and not read again");
+  }
+}
+
 // One register of a run: "EV_lvd: 11.50 V -> 13.10 V, written".
 inline void describeEntry(const PlanEntry &entry, uint8_t scale, Text *out) {
   out->add(item(entry.item).name).add(": ");
@@ -2681,10 +2696,7 @@ inline void describeEntry(const PlanEntry &entry, uint8_t scale, Text *out) {
     describeValue(entry.item, entry.target, scale, SCALE_UNKNOWN, out);
   }
   out->add(", ").add(entryStatusName(entry.status));
-  if (entry.status == ENTRY_ALTERED || entry.status == ENTRY_LOST) {
-    out->add(": it holds ");
-    describeValue(entry.item, entry.found, scale, SCALE_UNKNOWN, out);
-  }
+  describeFound(entry, scale, out);
 }
 
 // A refusal with the figures behind it, where the result holds them.
