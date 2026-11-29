@@ -1765,6 +1765,7 @@ static void testFirstRestart() {
     CHECK_EQ(result.outcome, ss::OUTCOME_REFUSED);
     CHECK_EQ(result.refusals, ss::REFUSE_NO_RESTART);
     CHECK_EQ(result.restart, ss::RESTART_REFUSED);
+    CHECK_EQ(result.notes & ss::NOTE_RESTART_UNANSWERED, 0);  // it answered the command
     CHECK(!result.wroteAny);
     CHECK_EQ(result.planned, ss::PLAN_ENTRIES);
     CHECK_EQ(ss::countEntries(result, ss::ENTRY_PENDING), 15);
@@ -1778,16 +1779,147 @@ static void testFirstRestart() {
     CHECK(!station.programmer.controllerUnknown());
     CHECK(!station.programmer.resume());
   }
+  // The first command gets no reply, and the controller refuses the second: a refusal, and the
+  // result notes no command without a reply, as that is about the last command only.
+  {
+    Station station;
+    station.bus.before = [&](size_t, char kind, uint16_t) {
+      if (kind == 'c' && station.bus.count('c') == 0) {
+        station.sim.failNext(SimSunSaver::FAULT_NO_REPLY);
+      } else if (kind == 'c') {
+        station.sim.coils.erase(A_COIL_RESTART);
+      }
+    };
+    const ss::ProgramResult &result = station.run();
+    CHECK_EQ(result.outcome, ss::OUTCOME_REFUSED);
+    CHECK_EQ(result.refusals, ss::REFUSE_NO_RESTART);
+    CHECK_EQ(result.restart, ss::RESTART_REFUSED);
+    CHECK_EQ(result.notes & ss::NOTE_RESTART_UNANSWERED, 0);
+    CHECK_EQ(station.bus.count('c'), 2);
+    CHECK_EQ(station.bus.count('w'), 0);
+    CHECK_EQ(station.bus.log[ss::ITEM_COUNT].status, ss::SSIO_NO_REPLY);
+    CHECK_EQ(station.bus.log.back().status, ss::SSIO_REFUSED);
+    CHECK_EQ(station.sim.resets, 0);
+    checkPauses(station);
+  }
 
-  // It restarts without acknowledging the command: that is no refusal.
+  // It restarts without acknowledging the command, and is still away when the run asks again:
+  // that is no refusal, and the request it leaves unanswered shows the restart. Neither command
+  // is sent a second time.
   {
     Station station;
     station.sim.resetAcknowledged = false;
+    station.sim.resetDownMs = 9000;
     const ss::ProgramResult &result = station.run();
     CHECK_EQ(result.outcome, ss::OUTCOME_PROGRAMMED);
+    CHECK_EQ(result.restart, ss::RESTART_DONE);
     CHECK_EQ(station.sim.resets, 2);
+    CHECK_EQ(station.bus.count('c'), 2);
     CHECK_EQ(station.bus.log[ss::ITEM_COUNT].kind, 'c');
     CHECK_EQ(station.bus.log[ss::ITEM_COUNT].status, ss::SSIO_NO_REPLY);
+    CHECK_EQ(station.bus.log[ss::ITEM_COUNT + 1].addr, A_ARRAY_FAULT);
+    CHECK_EQ(station.bus.log[ss::ITEM_COUNT + 1].status, ss::SSIO_NO_REPLY);
+    checkPauses(station);
+  }
+  // A restart command that gets no reply shows nothing by itself: one that never reached the
+  // controller looks the same, and so does a controller that does not take the command and says
+  // nothing. Only what follows can show a restart. A controller that answers every request after
+  // such a command is asked as long as one that acknowledged it, and is then sent the command
+  // once more, as it may have been lost. When the second shows nothing either, nothing is
+  // written. Three such controllers: one that restarts without acknowledging and is back before
+  // the run asks again, one that never answers the command and never restarts, and one that the
+  // first command does not reach and that acknowledges the second without restarting.
+  for (int kind = 0; kind < 3; ++kind) {
+    Station station;
+    if (kind == 0) {
+      station.sim.resetAcknowledged = false;
+      station.sim.resetDownMs = 0;
+    } else {
+      station.sim.resetWorks = false;
+      station.bus.before = [&station, kind](size_t, char request, uint16_t) {
+        if (request == 'c' && (kind == 1 || station.bus.count('c') == 0)) {
+          station.sim.failNext(SimSunSaver::FAULT_NO_REPLY);
+        }
+      };
+    }
+    const ss::ProgramResult &result = station.run();
+    CHECK_EQ(result.outcome, ss::OUTCOME_REFUSED);
+    CHECK_EQ(result.refusals, ss::REFUSE_NO_RESTART);
+    CHECK_EQ(result.restart, ss::RESTART_UNPROVEN);
+    CHECK(!result.wroteAny);
+    CHECK(!result.followUp);
+    CHECK_EQ(result.probes, 0);
+    // The result says that the last command got no reply, where it got none.
+    CHECK_EQ(result.notes & ss::NOTE_RESTART_UNANSWERED, kind == 2 ? 0 : ss::NOTE_RESTART_UNANSWERED);
+    CHECK_EQ(station.bus.count('w'), 0);
+    CHECK_EQ(station.bus.count('c'), ss::RESTART_ATTEMPTS);
+    CHECK_EQ(station.sim.resets, kind == 0 ? 2u : 0u);
+    CHECK(onlyPlanChanged(station.sim, fresh));
+    CHECK(!holdsProfile(station.sim, profile));
+    CHECK(!editPending(station.sim));
+    // After each command QUIET_PROBES requests for the array fault word, PROBE_GAP_MS apart and
+    // all answered, and then the load fault word.
+    const size_t round = 1 + ss::QUIET_PROBES + 1;
+    const size_t whole = ss::ITEM_COUNT + ss::RESTART_ATTEMPTS * round;
+    CHECK_EQ(station.bus.log.size(), whole);
+    for (size_t n = 0; n < ss::RESTART_ATTEMPTS && station.bus.log.size() == whole; ++n) {
+      const size_t command = ss::ITEM_COUNT + n * round;
+      CHECK_EQ(station.bus.log[command].kind, 'c');
+      CHECK_EQ(station.bus.log[command].status, kind == 2 && n == 1 ? ss::SSIO_OK : ss::SSIO_NO_REPLY);
+      for (size_t i = command + 1; i < command + round; ++i) {
+        const bool probe = i + 1 < command + round;
+        CHECK_EQ(station.bus.log[i].kind, 'r');
+        CHECK_EQ(station.bus.log[i].status, ss::SSIO_OK);
+        CHECK_EQ(station.bus.log[i].addr, probe ? A_ARRAY_FAULT : A_LOAD_FAULT);
+        if (probe && i > command + 1) {
+          CHECK(station.bus.log[i].at - station.bus.log[i - 1].end >= ss::PROBE_GAP_MS);
+        }
+      }
+    }
+    CHECK_EQ(station.commits.size(), 1);
+    CHECK(!station.programmer.controllerUnknown());
+    CHECK(!station.programmer.resume());
+    checkPauses(station);
+  }
+  // The first command does not reach the controller, and it takes the second: the request it
+  // misses while it restarts shows the restart, and the run goes on.
+  {
+    Station station;
+    station.bus.before = [&](size_t, char kind, uint16_t) {
+      if (kind == 'c' && station.bus.count('c') == 0) {
+        station.sim.failNext(SimSunSaver::FAULT_NO_REPLY);
+      }
+    };
+    const ss::ProgramResult &result = station.run();
+    CHECK_EQ(result.outcome, ss::OUTCOME_PROGRAMMED);
+    CHECK_EQ(result.restart, ss::RESTART_DONE);
+    CHECK_EQ(station.bus.count('c'), 3);
+    CHECK_EQ(station.sim.resets, 2);
+    const size_t second = station.bus.nth('c', 1);
+    CHECK_EQ(second, (size_t)ss::ITEM_COUNT + 1 + ss::QUIET_PROBES + 1);
+    CHECK_EQ(station.bus.log[second].status, ss::SSIO_OK);
+    CHECK_EQ(station.bus.log[second + 1].status, ss::SSIO_NO_REPLY);
+    CHECK_EQ(station.commits.size(), 2);
+    CHECK_EQ(result.notes & ss::NOTE_RESTART_UNANSWERED, 0);
+    checkPauses(station);
+  }
+  // A pending edit that has cleared shows the restart whatever became of the command's reply:
+  // this controller restarts without acknowledging, and without missing a request.
+  {
+    Station station;
+    station.sim.resetAcknowledged = false;
+    station.sim.resetDownMs = 0;
+    station.sim.regs[A_ARRAY_FAULT] = EDIT_ARRAY;
+    chargeForPending(station.sim);
+    const ss::ProgramResult &result = station.run();
+    CHECK_EQ(result.outcome, ss::OUTCOME_PROGRAMMED);
+    CHECK_EQ(result.restart, ss::RESTART_DONE);
+    CHECK_EQ(station.bus.count('c'), 2);
+    CHECK_EQ(station.sim.resets, 2);
+    for (size_t i = 0; i < station.bus.log.size(); ++i) {
+      CHECK_EQ(station.bus.log[i].status == ss::SSIO_NO_REPLY, station.bus.log[i].kind == 'c');
+    }
+    CHECK_EQ(result.notes & ss::NOTE_RESTART_UNANSWERED, 0);  // the restart showed
     checkPauses(station);
   }
 
@@ -1854,6 +1986,7 @@ static void testFirstRestart() {
     CHECK_EQ(result.refusals, 0);
     CHECK_EQ(result.probes, ss::BACK_PROBES);
     CHECK_EQ(result.notes & ss::NOTE_TIME_LIMIT, 0);
+    CHECK_EQ(result.notes & ss::NOTE_RESTART_UNANSWERED, 0);  // it acknowledged the command
     CHECK(!result.wroteAny);
     CHECK_EQ(station.bus.count('w'), 0);
     CHECK_EQ(station.bus.count('c'), 1);
@@ -1861,6 +1994,29 @@ static void testFirstRestart() {
     CHECK_EQ(station.commits.size(), 1);
     CHECK(!station.programmer.controllerUnknown());
     CHECK(!station.programmer.resume());
+    checkPauses(station);
+  }
+  // The line goes dead before the command reaches the controller: the same, and the result says
+  // that the command itself got no reply, so it may never have arrived.
+  {
+    Station station;
+    station.master.responseTimeoutMs = 300;
+    station.bus.before = [&](size_t, char kind, uint16_t) {
+      if (kind == 'c') {
+        station.sim.powered = false;
+      }
+    };
+    const ss::ProgramResult &result = station.run();
+    CHECK_EQ(result.outcome, ss::OUTCOME_NO_LINK);
+    CHECK_EQ(result.restart, ss::RESTART_NO_ANSWER);
+    CHECK((result.notes & ss::NOTE_RESTART_UNANSWERED) != 0);
+    CHECK_EQ(result.probes, ss::BACK_PROBES);
+    CHECK(!result.wroteAny);
+    CHECK_EQ(station.bus.count('w'), 0);
+    CHECK_EQ(station.bus.count('c'), 1);
+    CHECK_EQ(station.sim.resets, 0);
+    CHECK_EQ(station.bus.log.size(), ss::ITEM_COUNT + 1 + ss::BACK_PROBES);
+    CHECK(!station.programmer.controllerUnknown());
     checkPauses(station);
   }
 
@@ -1877,8 +2033,32 @@ static void testFirstRestart() {
       const ss::ProgramResult &result = station.run();
       CHECK_EQ(result.outcome, ss::OUTCOME_NO_LINK);
       CHECK_EQ(result.restart, ss::RESTART_UNCONFIRMED);
+      CHECK_EQ(result.notes & ss::NOTE_RESTART_UNANSWERED, 0);  // it acknowledged the command
       CHECK(!result.wroteAny);
       CHECK_EQ(station.bus.count('w'), 0);
+      CHECK(!station.programmer.controllerUnknown());
+    }
+    // The same after a command that got no reply: the result says that too, and the command is not
+    // sent again to a controller whose fault words cannot be read.
+    for (int which = 0; which < 2; ++which) {
+      Station station;
+      station.bus.before = [&](size_t, char kind, uint16_t) {
+        if (kind == 'c') {
+          station.sim.failNext(SimSunSaver::FAULT_NO_REPLY);
+        } else if (station.bus.count('c') == 1) {
+          station.sim.regs.erase(gone[which]);
+        }
+      };
+      const ss::ProgramResult &result = station.run();
+      CHECK_EQ(result.outcome, ss::OUTCOME_NO_LINK);
+      CHECK_EQ(result.restart, ss::RESTART_UNCONFIRMED);
+      CHECK((result.notes & ss::NOTE_RESTART_UNANSWERED) != 0);
+      CHECK(!result.wroteAny);
+      CHECK_EQ(station.bus.count('w'), 0);
+      CHECK_EQ(station.bus.count('c'), 1);
+      CHECK_EQ(station.sim.resets, 0);
+      CHECK_EQ(station.bus.log.back().addr, gone[which]);
+      CHECK_EQ(station.bus.log.back().status, ss::SSIO_REFUSED);
       CHECK(!station.programmer.controllerUnknown());
     }
     // The load fault word stays silent twice, and answers on no third request.
@@ -1906,6 +2086,7 @@ static void testFirstRestart() {
     CHECK_EQ(result.outcome, ss::OUTCOME_REFUSED);
     CHECK_EQ(result.refusals, ss::REFUSE_NO_RESTART);
     CHECK_EQ(result.restart, ss::RESTART_UNPROVEN);
+    CHECK_EQ(result.notes & ss::NOTE_RESTART_UNANSWERED, 0);  // it acknowledged the command
     CHECK(!result.wroteAny);
     CHECK_EQ(station.bus.count('w'), 0);
     CHECK_EQ(station.bus.count('c'), 1);
@@ -1939,9 +2120,32 @@ static void testFirstRestart() {
     CHECK_EQ(result.outcome, ss::OUTCOME_REFUSED);
     CHECK_EQ(result.refusals, ss::REFUSE_NO_RESTART);
     CHECK_EQ(result.restart, ss::RESTART_NOT_DONE);
+    CHECK_EQ(result.notes & ss::NOTE_RESTART_UNANSWERED, 0);
     CHECK_EQ(station.bus.count('c'), ss::RESTART_ATTEMPTS);
     CHECK_EQ(station.bus.count('w'), 0);
     CHECK(editPending(station.sim));
+  }
+  // The same pending edit on a controller that gives the command no reply at all: the same, and
+  // the result says that the command got none.
+  {
+    Station station;
+    station.sim.regs[A_LOAD_FAULT] = EDIT_LOAD;
+    chargeForPending(station.sim);
+    station.bus.before = [&](size_t, char kind, uint16_t) {
+      if (kind == 'c') {
+        station.sim.failNext(SimSunSaver::FAULT_NO_REPLY);
+      }
+    };
+    const ss::ProgramResult &result = station.run();
+    CHECK_EQ(result.outcome, ss::OUTCOME_REFUSED);
+    CHECK_EQ(result.refusals, ss::REFUSE_NO_RESTART);
+    CHECK_EQ(result.restart, ss::RESTART_NOT_DONE);
+    CHECK((result.notes & ss::NOTE_RESTART_UNANSWERED) != 0);
+    CHECK_EQ(station.bus.count('c'), ss::RESTART_ATTEMPTS);
+    CHECK_EQ(station.bus.count('w'), 0);
+    CHECK_EQ(station.sim.resets, 0);
+    CHECK(editPending(station.sim));
+    checkPauses(station);
   }
   // A controller that restarts without missing a request: the pending edit it cleared shows the
   // restart. It is asked a few seconds first, as it would be if its restart were yet to come.
@@ -2005,6 +2209,71 @@ static void testFirstRestart() {
     CHECK_EQ(ss::countEntries(result, ss::ENTRY_WRITTEN), 15);
     CHECK_EQ(station.bus.count('c'), 2);  // a pending edit it could clear was never seen: one command
     CHECK_EQ(station.sim.resets, 1);
+    CHECK(!station.programmer.controllerUnknown());
+    checkPauses(station);
+  }
+  // The same controller, and its last restart command gets no reply. That shows nothing, and no
+  // pending edit was seen that could clear, so the command is sent once more. First: the command
+  // was lost, the controller takes the second, and the request it misses shows the restart.
+  // Then: it answers neither, and nothing shows that the values are in effect.
+  for (int kind = 0; kind < 2; ++kind) {
+    Station station;
+    station.bus.before = [&station, kind](size_t, char request, uint16_t) {
+      station.sim.regs[A_ARRAY_FAULT] = 0;
+      station.sim.regs[A_LOAD_FAULT] = 0;
+      if (request == 'c' && (kind == 0 ? station.bus.count('c') == 1 : station.bus.count('c') >= 1)) {
+        station.sim.failNext(SimSunSaver::FAULT_NO_REPLY);
+      }
+    };
+    const ss::ProgramResult &result = station.run();
+    CHECK_EQ(result.outcome, kind == 0 ? ss::OUTCOME_PROGRAMMED : ss::OUTCOME_RESTART_FAILED);
+    CHECK_EQ(result.restart, kind == 0 ? ss::RESTART_DONE : ss::RESTART_UNPROVEN);
+    CHECK((result.notes & ss::NOTE_EDIT_FAULT_NOT_SEEN) != 0);
+    CHECK_EQ(result.notes & ss::NOTE_RESTART_UNANSWERED, kind == 0 ? 0 : ss::NOTE_RESTART_UNANSWERED);
+    CHECK_EQ(ss::countEntries(result, ss::ENTRY_WRITTEN), 15);
+    CHECK_EQ(station.bus.count('c'), 3);
+    CHECK_EQ(station.sim.resets, kind == 0 ? 2u : 1u);
+    CHECK(!result.followUp);
+    CHECK(!station.programmer.controllerUnknown());
+    const size_t last = station.bus.nth('c', 1);
+    CHECK_EQ(station.bus.log[last].status, ss::SSIO_NO_REPLY);
+    for (size_t i = 1; i <= ss::QUIET_PROBES; ++i) {
+      CHECK_EQ(station.bus.log[last + i].status, ss::SSIO_OK);
+      CHECK_EQ(station.bus.log[last + i].addr, A_ARRAY_FAULT);
+    }
+    CHECK_EQ(station.bus.log[last + ss::QUIET_PROBES + 1].addr, A_LOAD_FAULT);
+    CHECK_EQ(station.bus.nth('c', 2), last + ss::QUIET_PROBES + 2);
+    CHECK_EQ(station.bus.log[station.bus.nth('c', 2)].status, kind == 0 ? ss::SSIO_OK : ss::SSIO_NO_REPLY);
+    checkPauses(station);
+  }
+  // A command without a reply is forgotten once another has gone out. Here the first command of
+  // the restart before the writes is lost and the second works. The last restart's command is
+  // acknowledged and shows nothing, on a controller that never reports the edit: that one is not
+  // sent again, as it would be had it got no reply.
+  {
+    Station station;
+    station.bus.before = [&](size_t, char kind, uint16_t) {
+      station.sim.regs[A_ARRAY_FAULT] = 0;
+      station.sim.regs[A_LOAD_FAULT] = 0;
+      if (kind == 'c') {
+        if (station.bus.count('c') == 0) {
+          station.sim.failNext(SimSunSaver::FAULT_NO_REPLY);
+        }
+        station.sim.resetWorks = station.bus.count('c') < 2;
+      }
+    };
+    const ss::ProgramResult &result = station.run();
+    CHECK_EQ(result.outcome, ss::OUTCOME_RESTART_FAILED);
+    CHECK_EQ(result.restart, ss::RESTART_UNPROVEN);
+    CHECK((result.notes & ss::NOTE_EDIT_FAULT_NOT_SEEN) != 0);
+    CHECK_EQ(result.notes & ss::NOTE_RESTART_UNANSWERED, 0);
+    CHECK_EQ(ss::countEntries(result, ss::ENTRY_WRITTEN), 15);
+    CHECK_EQ(station.bus.count('c'), 3);
+    CHECK_EQ(station.sim.resets, 1);
+    CHECK_EQ(station.bus.log[station.bus.nth('c', 0)].status, ss::SSIO_NO_REPLY);
+    CHECK_EQ(station.bus.log[station.bus.nth('c', 1)].status, ss::SSIO_OK);
+    CHECK_EQ(station.bus.log[station.bus.nth('c', 2)].status, ss::SSIO_OK);
+    CHECK(!result.followUp);
     CHECK(!station.programmer.controllerUnknown());
     checkPauses(station);
   }
@@ -2378,6 +2647,27 @@ static void testFinalRestart() {
     CHECK_EQ(station.bus.count('c'), 3);
     CHECK_EQ(station.sim.resets, 2);
   }
+  // It gets no reply either time, and the controller still waits: the restart failed, the result
+  // says that the command got no reply, and no look follows a controller that answers.
+  {
+    Station station;
+    station.bus.before = [&](size_t, char kind, uint16_t) {
+      if (kind == 'c' && station.bus.count('c') >= 1) {
+        station.sim.failNext(SimSunSaver::FAULT_NO_REPLY);
+      }
+    };
+    const ss::ProgramResult &result = station.run();
+    CHECK_EQ(result.outcome, ss::OUTCOME_RESTART_FAILED);
+    CHECK_EQ(result.restart, ss::RESTART_NOT_DONE);
+    CHECK((result.notes & ss::NOTE_RESTART_UNANSWERED) != 0);
+    CHECK_EQ(ss::countEntries(result, ss::ENTRY_WRITTEN), 15);
+    CHECK_EQ(station.bus.count('c'), 1 + ss::RESTART_ATTEMPTS);
+    CHECK_EQ(station.sim.resets, 1);
+    CHECK(editPending(station.sim));
+    CHECK(!result.followUp);
+    CHECK(!station.programmer.controllerUnknown());
+    checkPauses(station);
+  }
   // The controller refuses it now, although it took it before the writes.
   {
     Station station;
@@ -2414,6 +2704,7 @@ static void testFinalRestart() {
     const ss::ProgramResult &result = station.run();
     CHECK_EQ(result.outcome, ss::OUTCOME_RESTART_FAILED);
     CHECK_EQ(result.restart, ss::RESTART_NO_ANSWER);
+    CHECK_EQ(result.notes & ss::NOTE_RESTART_UNANSWERED, 0);  // it acknowledged the command
     CHECK_EQ(result.probes, ss::BACK_PROBES);
     CHECK_EQ(ss::countEntries(result, ss::ENTRY_WRITTEN), 15);
     CHECK_EQ(result.loadStateAfter, ss::LOAD_STATE_NOT_READ);
@@ -2461,6 +2752,7 @@ static void testFinalRestart() {
     const ss::ProgramResult &result = station.run();
     CHECK_EQ(result.outcome, ss::OUTCOME_RESTART_FAILED);
     CHECK_EQ(result.restart, ss::RESTART_NO_ANSWER);
+    CHECK((result.notes & ss::NOTE_RESTART_UNANSWERED) != 0);  // the result says that it may not have
     CHECK(station.programmer.controllerUnknown());
     station.bus.before = nullptr;
     station.sim.powered = true;
@@ -2469,12 +2761,51 @@ static void testFinalRestart() {
     station.drive();
     CHECK_EQ(result.outcome, ss::OUTCOME_PROGRAMMED);
     CHECK_EQ(result.restart, ss::RESTART_DONE);
+    CHECK_EQ(result.notes & ss::NOTE_RESTART_UNANSWERED, 0);
     CHECK_EQ(station.bus.count('c'), 3);
     CHECK_EQ(station.sim.resets, 2);
     CHECK(!editPending(station.sim));
     CHECK(holdsProfile(station.sim, profile));
     CHECK(!station.programmer.controllerUnknown());
     checkPauses(station);
+  }
+  // The controller restarts at the command without acknowledging it, and is not back while the
+  // run asks: the run ends not knowing, and its result says that the command got no reply. The
+  // look finds the controller back with no edit pending. That shows the restart, so the look
+  // sends nothing and the result no longer notes the missing reply.
+  {
+    Station station;
+    station.master.responseTimeoutMs = 300;
+    station.bus.before = [&](size_t, char kind, uint16_t) {
+      if (kind == 'c' && station.bus.count('c') == 1) {
+        station.sim.resetAcknowledged = false;
+        station.sim.resetDownMs = 3600UL * 1000UL;
+      }
+    };
+    const ss::ProgramResult &result = station.run();
+    CHECK_EQ(result.outcome, ss::OUTCOME_RESTART_FAILED);
+    CHECK_EQ(result.restart, ss::RESTART_NO_ANSWER);
+    CHECK((result.notes & ss::NOTE_RESTART_UNANSWERED) != 0);
+    CHECK_EQ(result.probes, ss::BACK_PROBES);
+    CHECK_EQ(station.bus.count('c'), 2);  // a controller that says nothing is not sent it again
+    CHECK_EQ(station.bus.log[station.bus.nth('c', 1)].status, ss::SSIO_NO_REPLY);
+    CHECK_EQ(station.sim.resets, 2);
+    CHECK(station.programmer.controllerUnknown());
+    checkPauses(station);
+    station.bus.before = nullptr;
+    station.sim.advance(3600UL * 1000UL);
+    CHECK(!editPending(station.sim));
+    const size_t had = station.bus.log.size();
+    CHECK(station.programmer.resume());
+    station.drive();
+    CHECK_EQ(result.outcome, ss::OUTCOME_PROGRAMMED);
+    CHECK_EQ(result.restart, ss::RESTART_DONE);
+    CHECK_EQ(result.notes & ss::NOTE_RESTART_UNANSWERED, 0);
+    CHECK_EQ(station.bus.log.size() - had, 2 + ss::PLAN_ENTRIES + 1);
+    CHECK_EQ(station.bus.count('c'), 2);
+    CHECK(holdsProfile(station.sim, profile));
+    CHECK(!station.programmer.controllerUnknown());
+    CHECK(!station.programmer.resume());
   }
 
   // It comes back and its fault words cannot be read: not confirmed. The registers are read all
@@ -2756,6 +3087,39 @@ static void testLineNotQuiet() {
     CHECK(station.bus.log.back().end - station.bus.log.front().at <= (uint64_t)cutMs + 1100);
     CHECK(onlyPlanChanged(station.sim, fresh) && beforeOrTarget(station.sim, fresh, profile));
     CHECK(!holdsProfile(station.sim, profile));
+    CHECK(!station.programmer.controllerUnknown());
+    checkPauses(station);
+  }
+
+  // The first restart command goes out and gets no reply, nothing shows a restart, and the second
+  // never goes out: the line is busy for it from then on. The run ends at its cut with nothing
+  // written, and the result still says how the command that went out fared: a command that did
+  // not go out takes nothing from that.
+  {
+    Station station;
+    station.sim.resetWorks = false;
+    station.bus.before = [&](size_t, char kind, uint16_t) {
+      if (kind == 'c') {
+        station.sim.failNext(SimSunSaver::FAULT_NO_REPLY);
+      }
+    };
+    station.bus.busy = [&](size_t, char kind, uint16_t) { return kind == 'c' && station.bus.sent('c') == 1; };
+    const ss::ProgramResult &result = station.run();
+    CHECK_EQ(result.outcome, ss::OUTCOME_NO_LINK);
+    CHECK_EQ(result.restart, ss::RESTART_UNPROVEN);
+    CHECK((result.notes & ss::NOTE_TIME_LIMIT) != 0);
+    CHECK((result.notes & ss::NOTE_RESTART_UNANSWERED) != 0);
+    CHECK(!result.wroteAny);
+    CHECK(!result.followUp);
+    CHECK_EQ(station.bus.sent('c'), 1);
+    CHECK(station.bus.count('c') >= 10);
+    CHECK_EQ(station.bus.count('w'), 0);
+    CHECK_EQ(station.sim.resets, 0);
+    for (size_t i = station.bus.nth('c', 1); i < station.bus.log.size(); ++i) {
+      CHECK_EQ(station.bus.log[i].kind, 'c');
+      CHECK_EQ(station.bus.log[i].status, ss::SSIO_NOT_SENT);
+    }
+    CHECK(station.bus.log.back().end - station.bus.log.front().at <= (uint64_t)cutMs + 1100);
     CHECK(!station.programmer.controllerUnknown());
     checkPauses(station);
   }
@@ -9425,6 +9789,205 @@ static void testTimeLimit() {
     CHECK(!station.programmer.controllerUnknown());
   }
 
+  // The cut comes after a last restart command that got no reply. With the edit still pending
+  // there is no time for the second command: it is left to a later look, the result says that the
+  // command got no reply, and the look that sends it again takes that note away.
+  {
+    Station station;
+    station.bus.before = [&](size_t, char kind, uint16_t) {
+      if (kind == 'c' && station.bus.count('c') == 1) {
+        station.sim.failNext(SimSunSaver::FAULT_NO_REPLY);
+        toCut(station);
+      }
+    };
+    const ss::ProgramResult &result = station.run();
+    CHECK_EQ(result.outcome, ss::OUTCOME_RESTART_FAILED);
+    CHECK_EQ(result.restart, ss::RESTART_NOT_DONE);
+    CHECK((result.notes & ss::NOTE_TIME_LIMIT) != 0);
+    CHECK((result.notes & ss::NOTE_RESTART_UNANSWERED) != 0);
+    CHECK_EQ(station.bus.count('c'), 2);
+    CHECK(result.followUp);
+    CHECK(editPending(station.sim));
+    CHECK_EQ(station.bus.log.size(), station.bus.nth('c', 1) + 3);
+    station.bus.before = nullptr;
+    lookWhileDead(station);  // a look that reads nothing settles nothing, and the note stays
+    CHECK_EQ(result.restart, ss::RESTART_NOT_DONE);
+    CHECK((result.notes & ss::NOTE_RESTART_UNANSWERED) != 0);
+    // Nor does a look that reads the pending edit and cannot send the command, as the line is
+    // busy for it: the last command that went out is still the one without a reply, and no
+    // restart has shown since. The look stays owed.
+    station.bus.busy = [](size_t, char kind, uint16_t) { return kind == 'c'; };
+    size_t had = station.bus.log.size();
+    CHECK(station.programmer.resume());
+    station.drive();
+    station.bus.busy = nullptr;
+    CHECK_EQ(result.outcome, ss::OUTCOME_RESTART_FAILED);
+    CHECK_EQ(result.restart, ss::RESTART_NOT_DONE);
+    CHECK((result.notes & ss::NOTE_RESTART_UNANSWERED) != 0);
+    CHECK(result.followUp);
+    CHECK(station.programmer.controllerUnknown());
+    CHECK_EQ(station.bus.sent('c'), 2);
+    CHECK(station.bus.log.size() - had >= 2 + 10);  // the two fault words, then the command again and again
+    for (size_t i = had + 2; i < station.bus.log.size(); ++i) {
+      CHECK_EQ(station.bus.log[i].kind, 'c');
+      CHECK_EQ(station.bus.log[i].status, ss::SSIO_NOT_SENT);
+    }
+    CHECK(editPending(station.sim));
+    // The look on a quiet line sends it, and the command that goes out takes the note away.
+    had = station.bus.log.size();
+    CHECK(station.programmer.resume());
+    station.drive();
+    CHECK_EQ(result.restart, ss::RESTART_DONE);
+    CHECK_EQ(result.outcome, ss::OUTCOME_PROGRAMMED);
+    CHECK_EQ(result.notes & ss::NOTE_RESTART_UNANSWERED, 0);
+    CHECK_EQ(station.bus.sent('c'), 3);
+    CHECK_EQ(station.bus.log[had + 2].kind, 'c');
+    CHECK_EQ(station.bus.log[had + 2].status, ss::SSIO_OK);
+    CHECK(!editPending(station.sim));
+    CHECK(!result.followUp);
+  }
+  // The same on a controller that never reports the pending edit: nothing shows a restart, the
+  // command is not sent again past the cut, and no look is owed to a controller that reports
+  // nothing a look could go by.
+  {
+    Station station;
+    station.bus.before = [&](size_t, char kind, uint16_t) {
+      station.sim.regs[A_ARRAY_FAULT] = 0;
+      station.sim.regs[A_LOAD_FAULT] = 0;
+      if (kind == 'c' && station.bus.count('c') == 1) {
+        station.sim.failNext(SimSunSaver::FAULT_NO_REPLY);
+        toCut(station);
+      }
+    };
+    const ss::ProgramResult &result = station.run();
+    CHECK_EQ(result.outcome, ss::OUTCOME_RESTART_FAILED);
+    CHECK_EQ(result.restart, ss::RESTART_UNPROVEN);
+    CHECK((result.notes & ss::NOTE_TIME_LIMIT) != 0);
+    CHECK((result.notes & ss::NOTE_RESTART_UNANSWERED) != 0);
+    CHECK_EQ(station.bus.count('c'), 2);
+    CHECK_EQ(station.sim.resets, 1);
+    CHECK(!result.followUp);
+    CHECK(!station.programmer.controllerUnknown());
+  }
+
+  // The cut falls between the two commands of the restart before the writes: the first did not
+  // do its work, or got no reply and showed nothing, and the second is not sent past the cut.
+  // Nothing is written, and the result says how the first command went.
+  for (int kind = 0; kind < 2; ++kind) {
+    Station station;
+    station.sim.resetWorks = false;
+    if (kind == 1) {
+      station.sim.regs[A_LOAD_FAULT] = EDIT_LOAD;
+      chargeForPending(station.sim);
+    }
+    station.bus.before = [&station, kind](size_t, char request, uint16_t addr) {
+      if (request == 'c' && kind == 0) {
+        station.sim.failNext(SimSunSaver::FAULT_NO_REPLY);
+      } else if (request == 'r' && addr == A_LOAD_FAULT && station.bus.count('c') == 1) {
+        toCut(station);  // the run finds out past the cut that a second command is due
+      }
+    };
+    const ss::ProgramResult &result = station.run();
+    CHECK_EQ(result.outcome, ss::OUTCOME_NO_LINK);
+    CHECK_EQ(result.restart, kind == 0 ? ss::RESTART_UNPROVEN : ss::RESTART_NOT_DONE);
+    CHECK((result.notes & ss::NOTE_TIME_LIMIT) != 0);
+    CHECK_EQ(result.notes & ss::NOTE_RESTART_UNANSWERED, kind == 0 ? ss::NOTE_RESTART_UNANSWERED : 0);
+    CHECK_EQ(result.refusals, 0);
+    CHECK(!result.wroteAny);
+    CHECK(!result.followUp);
+    CHECK_EQ(station.bus.count('c'), 1);
+    CHECK_EQ(station.bus.count('w'), 0);
+    CHECK_EQ(station.sim.resets, 0);
+    CHECK_EQ(station.bus.log.back().addr, A_LOAD_FAULT);
+    CHECK_EQ(station.bus.log.size(), (size_t)ss::ITEM_COUNT + 1 + ss::QUIET_PROBES + 1);
+    CHECK(!station.programmer.controllerUnknown());
+  }
+  // The same after the writes, where the time is up for any request at all, and the result says
+  // how the first command went. First a controller that still waits: the second command is left
+  // to a later look, which sends it and takes away the note of a command without a reply. Then
+  // one that never reports the edit: a look would have nothing to go by, so none is owed, and
+  // the run ends as it does when the cut comes before the second command is decided on.
+  for (int kind = 0; kind < 2; ++kind) {
+    Station station;
+    bool jumped = false;
+    station.bus.before = [&station, &jumped, kind](size_t, char request, uint16_t addr) {
+      if (kind == 1) {
+        station.sim.regs[A_ARRAY_FAULT] = 0;
+        station.sim.regs[A_LOAD_FAULT] = 0;
+      }
+      if (request == 'c' && station.bus.count('c') == 1) {
+        station.sim.failNext(SimSunSaver::FAULT_NO_REPLY);
+      } else if (request == 'r' && addr == A_LOAD_FAULT && station.bus.count('c') == 2 && !jumped) {
+        jumped = true;
+        const uint64_t into = station.sim.elapsedMs() - station.bus.log.front().at;
+        CHECK(into < ss::RUN_LIMIT_MS - 50);
+        station.sim.advance((uint32_t)(ss::RUN_LIMIT_MS - 50 - into));
+      }
+    };
+    const ss::ProgramResult &result = station.run();
+    CHECK(jumped);
+    CHECK_EQ(result.outcome, ss::OUTCOME_RESTART_FAILED);
+    CHECK_EQ(result.restart, kind == 0 ? ss::RESTART_NOT_DONE : ss::RESTART_UNPROVEN);
+    CHECK((result.notes & ss::NOTE_TIME_LIMIT) != 0);
+    CHECK((result.notes & ss::NOTE_RESTART_UNANSWERED) != 0);
+    // The run that owes a look leaves the registers as it wrote them, for the look to read again.
+    // The other has no time left to read them again, and says so.
+    CHECK_EQ(ss::countEntries(result, ss::ENTRY_WRITTEN), kind == 0 ? 15 : 0);
+    CHECK_EQ(ss::countEntries(result, ss::ENTRY_UNREAD), kind == 0 ? 0 : ss::PLAN_ENTRIES);
+    CHECK_EQ(result.notes & ss::NOTE_VERIFY_INCOMPLETE, kind == 0 ? 0 : ss::NOTE_VERIFY_INCOMPLETE);
+    CHECK_EQ(station.bus.count('c'), 2);
+    CHECK_EQ(station.sim.resets, 1);
+    CHECK_EQ(station.bus.log.back().addr, A_LOAD_FAULT);
+    CHECK_EQ(result.followUp, kind == 0);
+    CHECK_EQ(station.programmer.controllerUnknown(), kind == 0);
+    station.bus.before = nullptr;
+    if (kind == 1) {
+      CHECK(!station.programmer.resume());
+      continue;
+    }
+    lookWhileDead(station);  // settles nothing, and leaves the note
+    CHECK((result.notes & ss::NOTE_RESTART_UNANSWERED) != 0);
+    CHECK(station.programmer.resume());
+    station.drive();
+    CHECK_EQ(result.restart, ss::RESTART_DONE);
+    CHECK_EQ(result.outcome, ss::OUTCOME_PROGRAMMED);
+    CHECK_EQ(result.notes & ss::NOTE_RESTART_UNANSWERED, 0);
+    CHECK_EQ(station.bus.count('c'), 3);
+    CHECK_EQ(station.sim.resets, 2);
+    CHECK(!result.followUp);
+    CHECK(!station.programmer.controllerUnknown());
+  }
+  // The time is up while the controller answers the requests that follow a restart command. It
+  // answers, so this is no silence, whether or not the command itself got a reply: its restart is
+  // not confirmed, and the result notes the command without a reply.
+  for (int kind = 0; kind < 2; ++kind) {
+    Station station;
+    station.sim.resetWorks = false;
+    int probes = 0;
+    station.bus.before = [&station, &probes, kind](size_t, char request, uint16_t addr) {
+      if (request == 'c' && kind == 0) {
+        station.sim.failNext(SimSunSaver::FAULT_NO_REPLY);
+      } else if (request == 'r' && addr == A_ARRAY_FAULT && station.bus.count('c') == 1 && ++probes == 2) {
+        const uint64_t into = station.sim.elapsedMs() - station.bus.log.front().at;
+        CHECK(into < ss::RUN_LIMIT_MS - 50);
+        station.sim.advance((uint32_t)(ss::RUN_LIMIT_MS - 50 - into));
+      }
+    };
+    const ss::ProgramResult &result = station.run();
+    CHECK_EQ(probes, 2);
+    CHECK_EQ(result.outcome, ss::OUTCOME_NO_LINK);
+    CHECK_EQ(result.restart, ss::RESTART_UNCONFIRMED);
+    CHECK((result.notes & ss::NOTE_TIME_LIMIT) != 0);
+    CHECK_EQ(result.notes & ss::NOTE_RESTART_UNANSWERED, kind == 0 ? ss::NOTE_RESTART_UNANSWERED : 0);
+    CHECK_EQ(result.probes, 0);
+    CHECK(!result.wroteAny);
+    CHECK_EQ(station.bus.count('c'), 1);
+    CHECK_EQ(station.bus.count('w'), 0);
+    CHECK_EQ(station.bus.log.back().addr, A_ARRAY_FAULT);
+    CHECK_EQ(station.bus.log.back().status, ss::SSIO_OK);
+    CHECK(!station.programmer.controllerUnknown());
+  }
+
   // Every way the line can go dead, at every request of a run, at the shortest and the longest
   // timeout, with replies that come at once and replies that come just in time. Whatever happens,
   // the run holds the client no longer than RUN_LIMIT_MS, writes nothing past the cut, and leaves
@@ -9614,6 +10177,13 @@ static void testText() {
   CHECK(!has(ss::noteText(ss::NOTE_NOT_ANSWERED), "did not answer"));
   CHECK(has(ss::outcomeText(ss::OUTCOME_NO_LINK), "could not reach the charger"));
   CHECK(!has(ss::outcomeText(ss::OUTCOME_NO_LINK), "did not answer"));
+  // A restart that did not show says nothing about the command's own reply, which may be missing:
+  // the charger answered the requests after the command, and the note says when the command got
+  // no reply.
+  CHECK(has(ss::restartText(ss::RESTART_UNPROVEN), "answered every request after the restart command"));
+  CHECK(has(ss::restartText(ss::RESTART_NOT_DONE), "was sent the restart command"));
+  CHECK(!has(ss::restartText(ss::RESTART_NOT_DONE), "took"));
+  CHECK(has(ss::noteText(ss::NOTE_RESTART_UNANSWERED), "may not have reached the charger"));
   // The bits are where a server of another version expects them.
   CHECK_EQ(ss::REFUSE_PROFILE, 1u);
   CHECK_EQ(ss::REFUSE_NO_RESTART, 0x80u);
@@ -9621,6 +10191,7 @@ static void testText() {
   CHECK_EQ(ss::REFUSE_JOURNAL, 0x1000u);
   CHECK_EQ(ss::NOTE_AT_FIRST_RESTART, 0x80u);
   CHECK_EQ(ss::NOTE_NO_LINK, 0x400u);
+  CHECK_EQ(ss::NOTE_RESTART_UNANSWERED, 0x800u);
   CHECK_EQ(ss::OUTCOME_INTERRUPTED, 8);
   CHECK_EQ(ss::ENTRY_LOST, 7);
   CHECK_EQ(ss::RESTART_UNCONFIRMED, 5);

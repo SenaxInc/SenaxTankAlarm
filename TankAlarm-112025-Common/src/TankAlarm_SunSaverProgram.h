@@ -21,7 +21,8 @@
  *      holds its word is not written.
  *   3. Restarts the controller (coil 0x00FF) and asks until it is back. A controller that
  *      refuses the command, does not come back from it, or shows no sign of having restarted
- *      (it neither fell silent nor cleared a pending edit) is not written to.
+ *      (it left no request after the command unanswered, and cleared no pending edit) is not
+ *      written to.
  *   4. Writes one register at a time with function 6, and reads each one back.
  *   5. Restarts the controller again, which puts the new settings to work.
  *   6. Reads the registers once more, from the restarted controller.
@@ -42,7 +43,12 @@
  *   The restart. Every EEPROM write raises the controller's "EEPROM setting edit" fault, and it
  *     stays raised until the controller restarts. So the restart command is tried before
  *     anything is written, on the controller as the run found it, and it has to show that it
- *     works: the controller falls silent and comes back, or clears an edit that was pending.
+ *     works: the controller leaves a request after the command unanswered and comes back, or
+ *     clears an edit that was pending. A command that got no reply shows nothing by itself: it
+ *     may not have reached the controller, and a controller that does not take it may say
+ *     nothing. Where the controller then answers every request and reports no pending edit, so
+ *     that nothing shows a restart, the command is sent once more while the time limit allows,
+ *     and that one is judged the same way.
  *     And once a write request has been sent, the run goes on to the restart command whatever
  *     happens to the writes after it, and whatever its time limit says.
  *   Read-back. The controller does not check what it is given, and an acknowledgement can be
@@ -669,8 +675,12 @@ inline const char *refusalText(uint32_t refusal) {
 
 // How the last restart command of a run went. A restart counts as done only with something to
 // show for it: the controller reported a pending edit before the command and no longer does, or
-// it fell silent after the command and answers again. A controller that answers all along and
-// had no pending edit may have ignored the command (RESTART_UNPROVEN).
+// it left a request after the command unanswered and answers again. Whether the command itself
+// was acknowledged shows nothing: a controller may acknowledge it and not restart, or restart
+// before it acknowledges, and a command that got no reply may not have reached it. A controller
+// that answers every request after the command and had no pending edit may have ignored the
+// command, or never got it (RESTART_UNPROVEN). While the last command has got no reply and no
+// restart has shown since, the result says so (NOTE_RESTART_UNANSWERED).
 enum RestartStatus : uint8_t {
   RESTART_NOT_NEEDED = 0,  // no restart command was sent
   RESTART_DONE,            // the controller restarted, and reports no pending edit
@@ -678,7 +688,7 @@ enum RestartStatus : uint8_t {
   RESTART_NOT_DONE,        // it answers, and still reports the pending edit after two commands (or one, at the time limit)
   RESTART_NO_ANSWER,       // it has not answered since the command
   RESTART_UNCONFIRMED,     // it answers, but its fault registers could not be read
-  RESTART_UNPROVEN         // it answered all along and had no pending edit: nothing shows that it restarted
+  RESTART_UNPROVEN         // it answered every request after the command, with no pending edit: nothing shows a restart
 };
 
 static const uint8_t RESTART_STATUS_LAST = RESTART_UNPROVEN;
@@ -689,14 +699,14 @@ inline const char *restartText(uint8_t restart) {
     case RESTART_DONE: return "The charger restarted.";
     case RESTART_REFUSED: return "The charger refused the restart command.";
     case RESTART_NOT_DONE:
-      return "The charger took the restart command and still reports that it waits for a restart.";
+      return "The charger was sent the restart command and still reports that it waits for a restart.";
     case RESTART_NO_ANSWER: return "The charger has not answered since the restart command.";
     case RESTART_UNCONFIRMED:
       return "The charger answers again, but its fault registers could not be read, so its restart is not "
              "confirmed.";
     case RESTART_UNPROVEN:
-      return "The charger kept answering after the restart command and had no pending edit to clear, so "
-             "nothing shows that it restarted.";
+      return "The charger answered every request after the restart command and had no pending edit to clear, "
+             "so nothing shows that it restarted.";
     default: return "?";
   }
 }
@@ -713,10 +723,11 @@ enum Note : uint16_t {
   NOTE_AT_FIRST_RESTART = 1u << 7,     // the client restarted while the charger restarted for the first time
   NOTE_TIME_LIMIT = 1u << 8,           // the run reached its time limit and was cut short
   NOTE_NOT_ANSWERED = 1u << 9,         // a look after a run that was cut short could not read the controller
-  NOTE_NO_LINK = 1u << 10              // a look could not ask the controller: the client's link did not start
+  NOTE_NO_LINK = 1u << 10,             // a look could not ask the controller: the client's link did not start
+  NOTE_RESTART_UNANSWERED = 1u << 11   // the last restart command got no reply, and no restart has shown since
 };
 
-static const uint8_t NOTE_BITS = 11;
+static const uint8_t NOTE_BITS = 12;
 
 inline const char *noteText(uint16_t note) {
   switch (note) {
@@ -749,6 +760,9 @@ inline const char *noteText(uint16_t note) {
     case NOTE_NO_LINK:
       return "The client could not start its RS-485 link, so it could not ask the charger whether it waits "
              "for a restart. The client tries again later.";
+    case NOTE_RESTART_UNANSWERED:
+      return "No usable answer came back to the restart command itself, so the command may not have reached "
+             "the charger.";
     default: return "A note this firmware has no text for.";
   }
 }
@@ -851,7 +865,8 @@ static const uint8_t BACK_PROBES = 20;         // requests it may leave unanswer
 static const uint8_t QUIET_PROBES = 10;        // requests it answers without a pause before the run takes it that
                                                // it did not restart
 static const uint8_t WRITE_ATTEMPTS = 2;       // writes of one register
-static const uint8_t RESTART_ATTEMPTS = 2;     // restart commands that the controller took without restarting
+static const uint8_t RESTART_ATTEMPTS = 2;     // restart commands for one restart: a second when the first left the
+                                               // edit pending, or got no reply and would end as RESTART_UNPROVEN
 static const uint8_t READ_ATTEMPTS = 2;        // requests for a register that stays silent
 static const uint8_t VERIFY_MISSES = 3;        // registers in a row without a value end the last reading
 static const uint32_t RUN_LIMIT_MS = 60000;    // a run starts no request that could end later than this after its
@@ -1013,7 +1028,8 @@ class Programmer {
     // would only hold the client longer: the run ends here, without the requests its phases would
     // make. While a run that wrote still owes its last restart command, that happens only after a
     // request took longer than the bus said one may: the writes leave that command room otherwise.
-    // The command is then left to a later look (restartCut_).
+    // The command is then left to a later look (restartCut_), unless it is the second try of one
+    // that got no reply on a controller with no edit pending (outOfTime()).
     if (timed_ && active() && awaiting() == COMMIT_NONE) {
       uint32_t rest = pauseMs_;
       if (missed_ && rest < bus.timeoutMs()) {
@@ -1109,10 +1125,11 @@ class Programmer {
   bool pendingAtStart_;  // the controller reported a pending edit when the run read it
   bool editSeen_;        // and after the writes
   bool sawPending_;      // it reported a pending edit when the restart command under way went out
-  bool silent_;          // it has missed a request since that command: it went away to restart
+  bool unanswered_;      // that command got no reply: it may not have reached the controller
+  bool silent_;          // it has left a request after that command unanswered: it went away to restart
   bool timed_;           // startMs_, cutMs_, requestMs_ and restMs_ are set: the run has made its first step
   bool overdue_;         // the run has reached cutMs_, and takes the shortest safe way to its end
-  bool restartCut_;      // the time limit left a second restart command unsent
+  bool restartCut_;      // the time limit left unsent a restart command that a later look can send
   IoStatus lastWrite_;
   uint8_t entry_;
   uint8_t stage_;
@@ -1142,6 +1159,7 @@ class Programmer {
     pendingAtStart_ = false;
     editSeen_ = false;
     sawPending_ = false;
+    unanswered_ = false;
     silent_ = false;
     timed_ = false;
     overdue_ = false;
@@ -1165,9 +1183,9 @@ class Programmer {
 
   void finish(uint8_t outcome) {
     result_.outcome = outcome;
-    // A restart command went out and nothing shows that it worked, or the time limit left its
-    // second try unsent. That matters when this run wrote, and for a recovery, which exists to
-    // settle exactly this.
+    // A restart command went out and nothing shows that it worked, or the time limit left one
+    // unsent that a look can make up for (restartCut_). That matters when this run wrote, and for
+    // a recovery, which exists to settle exactly this.
     const bool restartOpen =
         result_.restart == RESTART_NO_ANSWER || result_.restart == RESTART_UNCONFIRMED || restartCut_;
     result_.followUp =
@@ -1213,6 +1231,11 @@ class Programmer {
       case PHASE_RESTART:
         if (firstRestart_) {
           finish(OUTCOME_NO_LINK);  // nothing is written yet
+        } else if (restartAttempts_ > 0 && !sawPending_) {
+          // The second try of a command that got no reply, on a controller that reports no edit a
+          // look could go by: the restart ends as it does when the cut comes before that try is
+          // decided on (stepWaitBack()).
+          restartSettled(RESTART_UNPROVEN);
         } else {
           restartCut_ = true;  // a later look sends it
           conclude();
@@ -1427,6 +1450,7 @@ class Programmer {
     } else {
       if (!recovery_) {
         result_.restart = RESTART_DONE;  // it answers, and no longer waits
+        result_.notes &= (uint16_t)~NOTE_RESTART_UNANSWERED;  // so the last command's reply no longer matters
       }
       beginVerify();
     }
@@ -1465,15 +1489,23 @@ class Programmer {
     }
     ++restartAttempts_;
     result_.probes = 0;
+    unanswered_ = false;
     silent_ = false;
     quiet_ = 0;
+    result_.notes &= (uint16_t)~NOTE_RESTART_UNANSWERED;  // it is about the last command that went out
     if (status == SSIO_REFUSED) {
       restartSettled(RESTART_REFUSED);
       return true;
     }
     if (status != SSIO_OK) {
-      missed_ = true;   // a controller may restart before it acknowledges
-      silent_ = true;
+      // No reply to the command. The controller may have restarted before it acknowledged, the
+      // command may have been lost on its way, and a controller that does not take the command
+      // may say nothing at all. The run cannot tell these apart, so this shows no restart: what
+      // the controller does with the requests that follow has to (stepWaitBack()). Until it
+      // does, the result says that the command got no reply.
+      missed_ = true;
+      unanswered_ = true;
+      result_.notes |= NOTE_RESTART_UNANSWERED;
     }
     pauseMs_ = RESTART_WAIT_MS;
     stage_ = 0;
@@ -1484,7 +1516,11 @@ class Programmer {
 
   // Asks after the command until the controller is back: a controller that restarts misses the
   // requests that come while it does, as many as it takes. One that keeps answering is asked a
-  // few seconds longer, as a restart may not begin at once. Then its fault words decide.
+  // few seconds longer, as a restart may not begin at once. Then its fault words decide: the
+  // restart is shown when a pending edit has cleared, or when the controller left one of these
+  // requests unanswered. Where they show no restart (RESTART_UNPROVEN) after a command that got
+  // no reply, the command is sent once more unless the run is past its cut, since it may have
+  // been lost, and the second one is judged the same way.
   bool stepWaitBack(Bus &bus) {
     if (stage_ == 0) {
       uint16_t word = 0;
@@ -1529,20 +1565,31 @@ class Programmer {
     } else if (editPending(heldFault_, raw)) {
       if (restartAttempts_ < RESTART_ATTEMPTS && !overdue_) {
         sawPending_ = true;
+        result_.restart = RESTART_NOT_DONE;  // how this command went, should the next not go out
         phase_ = PHASE_RESTART;  // it answers and still waits: the command did not do its work
       } else {
         restartCut_ = restartAttempts_ < RESTART_ATTEMPTS;  // a later look may send the second
         restartSettled(RESTART_NOT_DONE);
       }
+    } else if (sawPending_ || silent_) {
+      restartSettled(RESTART_DONE);
+    } else if (unanswered_ && restartAttempts_ < RESTART_ATTEMPTS && !overdue_) {
+      result_.restart = RESTART_UNPROVEN;  // how this command went, should the next not go out
+      phase_ = PHASE_RESTART;  // nothing shows a restart, and the command may not have reached it
     } else {
-      restartSettled(sawPending_ || silent_ ? RESTART_DONE : RESTART_UNPROVEN);
+      restartSettled(RESTART_UNPROVEN);
     }
     return true;
   }
 
-  // A restart command has come to its end, one way or the other.
+  // A restart command has come to its end, one way or the other. Once the restart has shown, it
+  // no longer matters what became of the command's reply: the result notes a missing one only
+  // until then.
   void restartSettled(uint8_t status) {
     result_.restart = status;
+    if (status == RESTART_DONE) {
+      result_.notes &= (uint16_t)~NOTE_RESTART_UNANSWERED;
+    }
     if (!firstRestart_) {
       if (status == RESTART_NO_ANSWER) {
         conclude();
