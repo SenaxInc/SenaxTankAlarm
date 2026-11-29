@@ -504,7 +504,10 @@ public:
   // A run holds loop() for as long as it takes (see serviceChargerProgramming()), and calls
   // `hook` wherever it feeds the watchdog: before every request and while it rests between them,
   // at least every 100 ms of a rest. The client does there what cannot wait for the run's end. A
-  // hook must not talk to the charger, and is quick. nullptr for none.
+  // hook must not talk to the charger, and is quick. nullptr for none. It is not called during a
+  // request, nor while the run's journal goes to flash, which holds loop() for as long as the
+  // watchdog lets it: what must not come due then keeps the run from starting
+  // (sunsaver::runHoldLimitMs()).
   void setChargerRunHook(ChargerRunHook hook) { _runHook = hook; }
 
   // A config carried a request. See sunsaver::Supervisor::request(): false for a request that
@@ -540,9 +543,13 @@ public:
   // journal to flash before its first restart command and before its first write: that counts
   // towards the minute, and cannot be cut short. It writes it once more with its result, after
   // its last request, and a link started for a duty is stopped after that. So this can return
-  // later than a minute after it was called, by what flash takes. A caller counts on no time for
-  // what cannot wait: that goes into the hook (setChargerRunHook()), and what came due meanwhile
-  // is done as this returns, by the time that has passed.
+  // later than a minute after it was called, by what flash takes. The watchdog limits that: it is
+  // fed here before each request and in each rest of a run, and nowhere else, so this returns
+  // within sunsaver::runHoldLimitMs() of the moment it was called, or the watchdog has restarted
+  // the client. What must not come due while a run holds loop() keeps it from starting, by that
+  // time (`allowed`); what can be done between two requests goes into the hook
+  // (setChargerRunHook()); and what came due meanwhile is done as this returns, by the time that
+  // has passed.
   bool serviceChargerProgramming(double epochNow, bool allowed);
 
   // Whether programming would talk to the controller now if the line were free: a run or a look

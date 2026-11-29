@@ -5160,6 +5160,7 @@ static void testResultJson() {
 struct PowerLoss {};
 
 static const size_t kNever = (size_t)-1;
+static const uint64_t kNoTime = (uint64_t)-1;  // a moment that has not come
 static const uint64_t kSimIdleMs = 5000;  // see Desk: longer than the longest Modbus timeout
 
 struct Report {
@@ -5225,6 +5226,15 @@ struct Desk : ss::Port, ss::JournalStore, ss::FunctionReader {
   bool dieAfterSave;                // or just after flash took it
   std::function<void()> onDeath;    // what else happens at that moment
   uint32_t saveMs;                  // how long flash takes to write one journal: the client waits for it
+  std::vector<uint32_t> slowSaves;  // or this long for each of the next writes in turn, and saveMs after them
+  // The client's watchdog, for a test that lets one run (watch()): it restarts the client once
+  // nobody has fed it for its time. As ChargerProgramPort, a desk feeds it before each request
+  // and while it rests, and nowhere else: nobody feeds it while flash writes a journal.
+  uint32_t watchdogMs;              // its time: 0 while none runs
+  uint64_t fedAt;                   // clockMs when it was last fed
+  uint64_t firstFedAt;              // when a request or a rest first fed it since watch() (kNoTime: none did),
+  uint64_t lastFedAt;               // and when one last did
+  bool bitten;                      // it restarted the client, at the moment clockMs has read since
 
   uint64_t clockMs;                 // the client's clock: milliseconds since the test began
   uint64_t bootedAt;                // clockMs when the client started
@@ -5254,6 +5264,11 @@ struct Desk : ss::Port, ss::JournalStore, ss::FunctionReader {
         dieAtSave(kNever),
         dieAfterSave(false),
         saveMs(0),
+        watchdogMs(0),
+        fedAt(0),
+        firstFedAt(kNoTime),
+        lastFedAt(kNoTime),
+        bitten(false),
         clockMs(0),
         bootedAt(0),
         millisAtBoot(0),
@@ -5278,6 +5293,7 @@ struct Desk : ss::Port, ss::JournalStore, ss::FunctionReader {
   // The client waits for each reply, or for its timeout: that time is the client's too.
   ss::IoStatus readWith(uint8_t function, uint16_t addr, uint16_t *raw) override {
     cut();
+    feed();
     const uint64_t began = sim.elapsedMs();
     bus.function = function;
     const ss::IoStatus status = bus.readRegister(addr, raw);
@@ -5286,6 +5302,7 @@ struct Desk : ss::Port, ss::JournalStore, ss::FunctionReader {
   }
   ss::IoStatus writeRegister(uint16_t addr, uint16_t raw) override {
     cut();
+    feed();
     const uint64_t began = sim.elapsedMs();
     const ss::IoStatus status = bus.writeRegister(addr, raw);
     clockMs += sim.elapsedMs() - began;
@@ -5293,6 +5310,7 @@ struct Desk : ss::Port, ss::JournalStore, ss::FunctionReader {
   }
   ss::IoStatus writeCoil(uint16_t addr) override {
     cut();
+    feed();
     const uint64_t began = sim.elapsedMs();
     const ss::IoStatus status = bus.writeCoil(addr);
     clockMs += sim.elapsedMs() - began;
@@ -5307,9 +5325,23 @@ struct Desk : ss::Port, ss::JournalStore, ss::FunctionReader {
     if (index == dieAtSave && !dieAfterSave) {
       die();
     }
-    if (saveMs > 0) {
-      sim.advance(saveMs);  // the write holds the client, and the controller's time goes on too
-      clockMs += saveMs;
+    uint32_t takes = saveMs;
+    if (!slowSaves.empty()) {
+      takes = slowSaves.front();
+      slowSaves.erase(slowSaves.begin());
+    }
+    if (watchdogMs != 0 && clockMs + takes - fedAt >= watchdogMs) {
+      // Nobody feeds the watchdog during the write: it restarts the client, and flash keeps the
+      // journal it held (the new one is written beside it, and put in its place last).
+      const uint64_t left = fedAt + watchdogMs > clockMs ? fedAt + watchdogMs - clockMs : 0;
+      sim.advance((uint32_t)left);
+      clockMs += left;
+      bitten = true;
+      die();
+    }
+    if (takes > 0) {
+      sim.advance(takes);  // the write holds the client, and the controller's time goes on too
+      clockMs += takes;
     }
     saves.push_back(journal);
     saveAt.push_back(bus.log.size());
@@ -5328,8 +5360,10 @@ struct Desk : ss::Port, ss::JournalStore, ss::FunctionReader {
     if (afterMiss && wait < master.responseTimeoutMs) {
       wait = master.responseTimeoutMs;
     }
+    feed();  // every 100 ms of a rest at least, so no rest is too long for the watchdog
     sim.advance(wait);
     clockMs += wait;
+    feed();
   }
   uint32_t millisNow() override { return millisAtBoot + (uint32_t)(clockMs - bootedAt); }
 
@@ -5345,6 +5379,16 @@ struct Desk : ss::Port, ss::JournalStore, ss::FunctionReader {
   }
 
   double clock() const { return clockSet ? epochBase + (double)clockMs / 1000.0 : 0.0; }
+
+  // The client's watchdog runs with the time `ms`, and the client fed it just now: as it let a
+  // run start, at the latest. 0 for none.
+  void watch(uint32_t ms) {
+    watchdogMs = ms;
+    fedAt = clockMs;
+    firstFedAt = kNoTime;
+    lastFedAt = kNoTime;
+    bitten = false;
+  }
 
   // Every result that waits goes out, as the client sends it (sendDueChargerProgramReport()): the
   // one that came about first first, with the time it came about, worked out from millis() when
@@ -5461,6 +5505,13 @@ struct Desk : ss::Port, ss::JournalStore, ss::FunctionReader {
   }
 
  private:
+  void feed() {
+    fedAt = clockMs;
+    if (firstFedAt == kNoTime) {
+      firstFedAt = clockMs;
+    }
+    lastFedAt = clockMs;
+  }
   void cut() {
     if (bus.log.size() == dieAtRequest) {
       die();
@@ -8653,6 +8704,215 @@ static void testTimeLimit() {
       desk.collect(supervisor);
       CHECK_EQ(desk.reports.size(), 1);
     }
+  }
+
+  // How long a run can hold a client whose watchdog runs (runHoldLimitMs()): the forty-second
+  // review. A write of the journal to flash has no limit of its own, and nobody feeds the
+  // watchdog during one: a port feeds it before each request and while it rests, and nowhere
+  // else. So from the moment the client lets a run start, having fed its watchdog then at the
+  // latest, the run's first request comes within the watchdog's time, its last feeding within
+  // RUN_LIMIT_MS of that request, and the call returns within the watchdog's time of that
+  // feeding: or the watchdog has restarted the client by then. What must not come due while a
+  // run holds the client keeps the run from starting, by the sum of the three: the client's
+  // relays (relayTimeRunsOutDuringChargerRun()).
+  {
+    CHECK_EQ(ss::runHoldLimitMs(0), (uint32_t)ss::RUN_LIMIT_MS);
+    CHECK_EQ(ss::runHoldLimitMs(30000), 120000u);
+    // The client's: 30 s, and an eighth more for the watchdog's own clock.
+    const uint32_t kWatchdogMs = 33750;
+    const uint32_t kHoldMs = ss::runHoldLimitMs(kWatchdogMs);
+    CHECK_EQ(kHoldMs, 127500u);
+
+    enum {
+      PLAIN,    // a request waits, and the journal is in order
+      HISTORY,  // the start lost its record of the requests answered, and the clock comes with the
+                // request: the pass first writes the journal with the time of that start
+      RETRY,    // a look is owed, and flash did not take the journal ten minutes ago: the pass first
+                // writes it again
+      LOOK,     // a look is owed after a start
+      NO_LINK,  // and the link for it does not start: the pass makes no request
+      BEFORE_COUNT
+    };
+    enum {
+      ANSWERS,  // every request, at once
+      SLOW,     // every request, just within the Modbus timeout
+      GONE,     // the controller is gone after the restart command that follows the writes
+      DEAD,     // nothing answers
+      LINE_COUNT
+    };
+    struct Held {
+      bool bitten;         // the watchdog restarted the client
+      uint64_t took;       // from the moment the run was let start to the return, or to that restart
+      uint64_t toFirst;    // from that moment to the first feeding of a request or a rest: kNoTime for none
+      uint64_t fedSpan;    // from that feeding to the last
+      uint64_t afterLast;  // and from the last to the end
+      size_t saves;        // journals written in the call
+      size_t requests;
+    };
+    const auto hold = [&](int before, int line, uint16_t timeoutMs, uint32_t saveMs,
+                          const std::vector<uint32_t> &slowSaves) {
+      Desk desk;
+      desk.master.responseTimeoutMs = timeoutMs;
+      desk.notecardDown = true;  // the pass is the call alone: a result waits in the journal
+      ss::Supervisor supervisor;
+      switch (before) {
+        case HISTORY:
+          desk.clockSet = false;
+          desk.flash = lostRecord();
+          desk.boot(supervisor);
+          desk.advance(3 * 3600000ull);
+          desk.clockSet = true;
+          CHECK(desk.ask(supervisor, (uint32_t)desk.clock()));
+          break;
+        case RETRY:
+          desk.flash = journalOf(kRequestId, ss::JOURNAL_WRITING);
+          desk.sim.powered = false;  // the look after the start gets no answer,
+          desk.boot(supervisor);
+          desk.failSaves = 1;        // and flash does not take the journal that says so
+          CHECK(desk.pass(supervisor));
+          CHECK_EQ(desk.failSaves, 0u);
+          desk.sim.powered = true;
+          // The loop slept: its next pass has the look's next turn, and the journal's.
+          desk.advance(ss::DUTY_RETRY_MS + 1000);
+          break;
+        case LOOK:
+          desk.flash = journalOf(kRequestId, ss::JOURNAL_WRITING);
+          desk.boot(supervisor);
+          break;
+        case NO_LINK:
+          desk.flash = journalOf(kRequestId, ss::JOURNAL_WRITING);
+          desk.polling = false;
+          desk.linkFails = true;
+          desk.boot(supervisor);
+          break;
+        default:
+          desk.boot(supervisor);
+          CHECK(desk.ask(supervisor, kRequestId));
+          break;
+      }
+      if (before == RETRY || before == LOOK) {
+        // The controller was written to and waits for its restart: the look sends the command.
+        desk.sim.regs[A_ARRAY_FAULT] = (uint16_t)(desk.sim.regs[A_ARRAY_FAULT] | EDIT_ARRAY);
+        desk.sim.regs[A_LOAD_FAULT] = (uint16_t)(desk.sim.regs[A_LOAD_FAULT] | EDIT_LOAD);
+      }
+      switch (line) {
+        case SLOW:
+          desk.sim.responseDelayMs = timeoutMs - 100u;
+          break;
+        case GONE:
+          desk.bus.before = [&desk](size_t, char kind, uint16_t) {
+            if (kind == 'c' && desk.bus.count('w') > 0) {
+              desk.sim.powered = false;
+            }
+          };
+          break;
+        case DEAD:
+          desk.sim.powered = false;
+          break;
+        default:
+          break;
+      }
+      desk.saveMs = saveMs;
+      desk.slowSaves = slowSaves;
+      const size_t savesBefore = desk.saves.size();
+      const size_t requestsBefore = desk.bus.log.size();
+      desk.watch(kWatchdogMs);
+      const uint64_t began = desk.clockMs;
+      try {
+        CHECK(desk.pass(supervisor));
+        CHECK(!desk.bitten);
+      } catch (const PowerLoss &) {
+        CHECK(desk.bitten);
+      }
+      Held held = {desk.bitten, desk.clockMs - began, kNoTime, 0, 0, desk.saves.size() - savesBefore,
+                   desk.bus.log.size() - requestsBefore};
+      if (desk.firstFedAt != kNoTime) {
+        held.toFirst = desk.firstFedAt - began;
+        held.fedSpan = desk.lastFedAt - desk.firstFedAt;
+        held.afterLast = desk.clockMs - desk.lastFedAt;
+      }
+      return held;
+    };
+
+    // Whatever flash takes for a journal, on every line and with every Modbus timeout.
+    const uint32_t kSaveMs[] = {0, 1000, 5000, 15000, 25000, 29000, 33000, kWatchdogMs - 1, kWatchdogMs, 40000, 70000};
+    const uint16_t kTimeouts[] = {1000, 4000};
+    uint64_t longest = 0;
+    unsigned restarts = 0;
+    for (int before = 0; before < BEFORE_COUNT; ++before) {
+      for (int line = 0; line < LINE_COUNT; ++line) {
+        for (const uint16_t timeout : kTimeouts) {
+          for (const uint32_t saveMs : kSaveMs) {
+            const Held held = hold(before, line, timeout, saveMs, std::vector<uint32_t>());
+            const bool fed = held.toFirst != kNoTime;
+            CHECK_MSG(held.took <= kHoldMs, "setup %d, line %d, timeout %u, flash %u ms: held for %llu ms", before, line,
+                      (unsigned)timeout, (unsigned)saveMs, (unsigned long long)held.took);
+            // A request went out unless the link did not start, or the watchdog was first.
+            CHECK_MSG(fed == (held.requests != 0) && (fed || held.bitten || before == NO_LINK),
+                      "setup %d, line %d, timeout %u, flash %u ms: %u requests", before, line, (unsigned)timeout,
+                      (unsigned)saveMs, (unsigned)held.requests);
+            if (fed) {
+              CHECK_MSG(held.toFirst < kWatchdogMs && held.fedSpan <= (uint64_t)ss::RUN_LIMIT_MS,
+                        "setup %d, line %d, timeout %u, flash %u ms: first fed after %llu ms, and for %llu ms", before,
+                        line, (unsigned)timeout, (unsigned)saveMs, (unsigned long long)held.toFirst,
+                        (unsigned long long)held.fedSpan);
+            }
+            // The end comes within the watchdog's time of the last feeding: the return, or the
+            // restart, which comes at that time to the millisecond.
+            const uint64_t unfed = fed ? held.afterLast : held.took;
+            CHECK_MSG(held.bitten ? unfed == kWatchdogMs : unfed < kWatchdogMs,
+                      "setup %d, line %d, timeout %u, flash %u ms: %llu ms unfed at the end, restarted %d", before, line,
+                      (unsigned)timeout, (unsigned)saveMs, (unsigned long long)unfed, held.bitten ? 1 : 0);
+            CHECK(saveMs != 0 || !held.bitten);
+            CHECK(saveMs < kWatchdogMs || held.bitten);  // every call writes the journal once at least
+            longest = held.took > longest ? held.took : longest;
+            restarts += held.bitten ? 1u : 0u;
+          }
+        }
+      }
+    }
+    CHECK(restarts > 0);
+
+    // The longest: flash holds the client for all but a millisecond of the watchdog's time before
+    // the run's first request, and once more after its last, around a run that takes most of its
+    // minute. That is longer than the minute and the watchdog's time once: its time counts twice.
+    // A millisecond more before the run or after it, and the watchdog restarts the client.
+    for (const uint16_t timeout : kTimeouts) {
+      for (int line = SLOW; line <= GONE; ++line) {
+        const Held plain = hold(HISTORY, line, timeout, 0, std::vector<uint32_t>());
+        CHECK(!plain.bitten && plain.toFirst == 0 && plain.saves >= 2 && plain.afterLast < kWatchdogMs);
+        if (plain.bitten || plain.saves < 2 || plain.afterLast >= kWatchdogMs) {
+          continue;
+        }
+        std::vector<uint32_t> slow(plain.saves, 0u);
+        slow.front() = kWatchdogMs - 1;
+        slow.back() = kWatchdogMs - 1 - (uint32_t)plain.afterLast;
+        const Held worst = hold(HISTORY, line, timeout, 0, slow);
+        CHECK(!worst.bitten);
+        CHECK_EQ(worst.requests, plain.requests);
+        CHECK_EQ(worst.toFirst, kWatchdogMs - 1);
+        CHECK_EQ(worst.fedSpan, plain.fedSpan);
+        CHECK_EQ(worst.afterLast, kWatchdogMs - 1);
+        CHECK_EQ(worst.took, plain.fedSpan + 2ull * (kWatchdogMs - 1));
+        CHECK_MSG(worst.took > (uint64_t)ss::RUN_LIMIT_MS + kWatchdogMs && worst.took <= kHoldMs,
+                  "line %d, timeout %u: held for %llu ms", line, (unsigned)timeout, (unsigned long long)worst.took);
+        longest = worst.took > longest ? worst.took : longest;
+
+        slow.front() += 1;
+        const Held early = hold(HISTORY, line, timeout, 0, slow);
+        CHECK(early.bitten && early.requests == 0);
+        CHECK_EQ(early.took, kWatchdogMs);
+        slow.front() -= 1;
+        slow.back() += 1;
+        const Held late = hold(HISTORY, line, timeout, 0, slow);
+        CHECK(late.bitten);
+        CHECK_EQ(late.requests, plain.requests);
+        CHECK_EQ(late.took, worst.took + 1);
+        CHECK(late.took <= kHoldMs);
+      }
+    }
+    CHECK_MSG(longest > (uint64_t)ss::RUN_LIMIT_MS + kWatchdogMs && longest <= kHoldMs, "the longest hold: %llu ms",
+              (unsigned long long)longest);
   }
 
   // The controller never comes back from the first restart command: at a 2 s timeout the time

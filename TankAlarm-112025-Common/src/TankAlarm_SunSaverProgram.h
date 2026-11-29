@@ -1807,8 +1807,9 @@ class Programmer {
 // unless one takes longer than the bus says it may (see Programmer). That is no deadline for
 // service(): the journal goes to the store at the run's two commit points, which counts towards
 // the minute and takes what the client's flash takes, and once more with the result, after the
-// last request. Nothing else talks to the controller meanwhile, and the time between the first
-// write and the restart that ends the run is as short as the line allows.
+// last request. How long all of that can hold a client whose watchdog runs: runHoldLimitMs().
+// Nothing else talks to the controller meanwhile, and the time between the first write and the
+// restart that ends the run is as short as the line allows.
 
 enum JournalPhase : uint8_t { JOURNAL_IDLE = 0, JOURNAL_RESTARTING, JOURNAL_WRITING };
 
@@ -1956,7 +1957,9 @@ class JournalStore {
   virtual bool saveJournal(const Journal &journal) = 0;
 };
 
-// What a run needs from the client, besides the controller.
+// What a run needs from the client, besides the controller. A port that feeds the client's
+// watchdog does so before each request it sends and while it rests, and nowhere else: the
+// watchdog then limits what the client's flash can add to a run (runHoldLimitMs()).
 class Port : public Bus {
  public:
   // Leaves the line alone between two requests of a run: for at least `ms`, and for one Modbus
@@ -1970,6 +1973,25 @@ class Port : public Bus {
   // False for a port whose link did not start (NoLinkPort): nothing it sends reaches the line.
   virtual bool linkStarted() const { return true; }
 };
+
+// How long a run can hold the client at the longest, from the moment the client lets one start
+// until Supervisor::service() returns, where a watchdog restarts the client `watchdogMs` after
+// it was last fed. RUN_LIMIT_MS limits the run's requests and rests, and the port feeds the
+// watchdog before each request and while it rests. What holds the client besides them is its
+// flash, which nothing cuts short and during which nobody feeds the watchdog: service() may
+// write the journal before the run's first step (a journal that flash did not take, and the
+// time of a start that lost its record, once the clock gives it), the run writes it at its two
+// commit points, and its result is written after the last request. So the run's first step
+// comes within `watchdogMs` of the last time the client fed the watchdog before it let the run
+// start, the run's last feeding within RUN_LIMIT_MS of that step, and the return within
+// `watchdogMs` of that feeding: writes that take longer end in a restart of the client.
+//
+// A client counts on this for what must not come due while a run holds it: it lets no run start
+// within this time of that. The hook a run calls (SolarManager::setChargerRunHook()) is no
+// answer there, since it is not called during a request or a write to flash. Give `watchdogMs`
+// with the tolerance of the watchdog's own clock. Where no watchdog runs, nothing limits a
+// write to flash, and this is no limit either.
+inline uint32_t runHoldLimitMs(uint32_t watchdogMs) { return RUN_LIMIT_MS + 2 * watchdogMs; }
 
 // The port of a pass in which the client could not start its link to the controller, for a duty
 // whose turn has come (Supervisor::wantsLine()). The duty is tried on it all the same: every

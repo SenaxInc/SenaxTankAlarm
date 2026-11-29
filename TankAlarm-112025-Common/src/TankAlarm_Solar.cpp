@@ -1299,7 +1299,9 @@ class ChargerCheckBus : public sunsaver::Reader {
 // between them, and a reply that came late may still be on the line after a rest. A request the
 // line leaves no such gap for is not sent: it comes back sunsaver::SSIO_NOT_SENT, and starts no
 // line rest, since no reply to it can come. Wherever it feeds the watchdog, before every request
-// and while it rests, it calls `hook` too (SolarManager::setChargerRunHook()).
+// and while it rests, it calls `hook` too (SolarManager::setChargerRunHook()). It feeds the
+// watchdog nowhere else, and nobody does while the run's journal goes to flash: the watchdog
+// is what limits those writes (sunsaver::runHoldLimitMs()).
 class ChargerProgramPort : public sunsaver::Port, private sunsaver::FunctionReader {
  public:
   ChargerProgramPort(uint8_t slaveId, const sunsaver::FunctionChoice &function, uint16_t timeoutMs, uint32_t baud,
