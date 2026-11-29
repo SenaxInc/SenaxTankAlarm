@@ -554,7 +554,7 @@ enum Outcome : uint8_t {
   OUTCOME_PROGRAMMED,      // the controller holds the settings, has restarted, and they were read again
   OUTCOME_UNCHANGED,       // it already held them: nothing was written
   OUTCOME_REFUSED,         // nothing was written: see the Refusal bits
-  OUTCOME_NO_LINK,         // nothing was written: the controller did not answer well enough to begin
+  OUTCOME_NO_LINK,         // nothing was written: the controller could not be reached well enough to begin
   OUTCOME_STOPPED,         // a register did not take its word, and the run stopped there
   OUTCOME_RESTART_FAILED,  // everything was written, but the restart could not be confirmed
   OUTCOME_VERIFY_FAILED,   // written and restarted, but a register no longer holds its word
@@ -585,7 +585,7 @@ inline const char *outcomeText(uint8_t outcome) {
     case OUTCOME_UNCHANGED: return "Nothing to do: the charger already held these settings.";
     case OUTCOME_REFUSED: return "Refused: nothing was written.";
     case OUTCOME_NO_LINK:
-      return "Not done: the charger did not answer well enough to begin. Nothing was written.";
+      return "Not done: the client could not reach the charger well enough to begin. Nothing was written.";
     case OUTCOME_STOPPED: return "Stopped part way: a register did not take its value.";
     case OUTCOME_RESTART_FAILED: return "Written, but the charger's restart could not be confirmed.";
     case OUTCOME_VERIFY_FAILED: return "Written and restarted, but a register no longer holds its value.";
@@ -742,8 +742,8 @@ inline const char *noteText(uint16_t note) {
              "written to is still sent its restart command when there is time and the line is quiet for it; "
              "otherwise the look that follows sends it if the charger still waits for it.";
     case NOTE_NOT_ANSWERED:
-      return "The charger did not answer when the client looked at it after its own restart, so it is not "
-             "known whether the charger waits for a restart.";
+      return "The client could not read the charger when it looked at it after its own restart, so it is "
+             "not known whether the charger waits for a restart.";
     case NOTE_NO_LINK:
       return "The client could not start its RS-485 link, so it could not ask the charger whether it waits "
              "for a restart. The client tries again later.";
@@ -1236,10 +1236,11 @@ class Programmer {
     return (arrayFault & ARRAY_FAULT_EEPROM_EDIT) != 0 || (loadFault & LOAD_FAULT_EEPROM_EDIT) != 0;
   }
 
-  // One request for a register. FETCH_VALUE with *raw set, FETCH_AGAIN when it was silent and is
-  // to be asked once more (the step ends there), FETCH_NONE when it gives no value: the
-  // controller refused it, or it was silent READ_ATTEMPTS times, or once past the time limit. A
-  // request that did not go out (SSIO_NOT_SENT) counts as silent: it gives no value either.
+  // One request for a register. FETCH_VALUE with *raw set, FETCH_AGAIN when it is to be asked
+  // again (the step ends there), FETCH_NONE when it gives no value: the controller refused it, or
+  // it was silent READ_ATTEMPTS times, or once past the time limit. A request that did not go out
+  // (SSIO_NOT_SENT) reached no controller, so it is no try: it is asked again after a rest, as
+  // after a miss, for as long as the time limit allows. Past that it gives no value either.
   Fetch fetch(Bus &bus, uint16_t addr, uint16_t *raw) {
     uint16_t word = 0;
     const IoStatus status = bus.readRegister(addr, &word);
@@ -1248,7 +1249,12 @@ class Programmer {
       *raw = word;
       return FETCH_VALUE;
     }
-    if (status != SSIO_REFUSED) {
+    if (status == SSIO_NOT_SENT) {
+      missed_ = true;
+      if (!overdue_) {
+        return FETCH_AGAIN;
+      }
+    } else if (status != SSIO_REFUSED) {
       missed_ = true;
       if (++readTries_ < READ_ATTEMPTS && !overdue_) {
         return FETCH_AGAIN;

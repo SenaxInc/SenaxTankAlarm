@@ -2902,8 +2902,10 @@ static void testLineNotQuiet() {
     checkPauses(station);
   }
 
-  // A line busy from the start: the reads before the run do not go out. The run ends with no
-  // link, as on a line where the controller does not answer, and has sent nothing.
+  // A line busy from the start: the reads before the run never go out. A request that did not go
+  // out is no try, so the first register is asked again after each rest until the cut. The run
+  // then ends with no link, as on a line where the controller does not answer, and has sent
+  // nothing.
   {
     Station station;
     station.bus.busy = [](size_t, char, uint16_t) { return true; };
@@ -2911,14 +2913,21 @@ static void testLineNotQuiet() {
     CHECK_EQ(result.outcome, ss::OUTCOME_NO_LINK);
     CHECK(!result.wroteAny);
     CHECK(!result.followUp);
+    CHECK_EQ(result.notes & ss::NOTE_TIME_LIMIT, ss::NOTE_TIME_LIMIT);
     CHECK_EQ(station.bus.sent('r') + station.bus.sent('w') + station.bus.sent('c'), 0);
     CHECK_EQ(station.bus.count('w') + station.bus.count('c'), 0);
+    CHECK(station.bus.count('r') >= 10);
+    for (size_t i = 0; i < station.bus.log.size(); ++i) {
+      CHECK_EQ(station.bus.log[i].addr, A_EV_REG);  // the first register of the reading, every time
+    }
+    CHECK(station.bus.log.back().end - station.bus.log.front().at <= (uint64_t)cutMs + 1100);
     CHECK(station.commits.empty());
     CHECK(station.sim.requests.empty());
     checkPauses(station);
   }
 
-  // The registers read again after the restart do not go out: they are not confirmed.
+  // The registers read again after the restart never go out: the first of them is asked until
+  // the cut, and none is confirmed.
   {
     Station station;
     station.bus.busy = [&](size_t, char kind, uint16_t addr) {
@@ -2928,8 +2937,276 @@ static void testLineNotQuiet() {
     CHECK_EQ(result.outcome, ss::OUTCOME_UNVERIFIED);
     CHECK_EQ(result.restart, ss::RESTART_DONE);
     CHECK_EQ(result.notes & ss::NOTE_VERIFY_INCOMPLETE, ss::NOTE_VERIFY_INCOMPLETE);
+    CHECK_EQ(result.notes & ss::NOTE_TIME_LIMIT, ss::NOTE_TIME_LIMIT);
     CHECK_EQ(ss::countEntries(result, ss::ENTRY_UNREAD), result.planned - ss::countEntries(result, ss::ENTRY_PENDING));
     CHECK(holdsProfile(station.sim, profile));
+    const size_t second = station.bus.nth('c', 1);
+    size_t unsent = 0;
+    uint16_t firstAsked = 0;
+    for (size_t i = second + 1; i < station.bus.log.size(); ++i) {
+      if (station.bus.log[i].status == ss::SSIO_NOT_SENT) {
+        firstAsked = unsent++ == 0 ? station.bus.log[i].addr : firstAsked;
+        CHECK_EQ(station.bus.log[i].addr, firstAsked);
+      }
+    }
+    CHECK(unsent >= 10);
+    CHECK(station.bus.log.back().end - station.bus.log.front().at <= (uint64_t)ss::RUN_LIMIT_MS);
+    checkPauses(station);
+  }
+}
+
+// ============================================================================
+// Reads that the line does not let go out
+// ============================================================================
+// A read that did not go out reached no controller, so it is no try: it is asked again after a
+// rest, as after a miss, for as long as the run's time limit allows. That holds in every phase
+// of a run, in its reading of the settings, and in a look at the charger.
+static void testUnsentReads() {
+  const ss::Profile profile = ss::lifepo4Profile();
+  const uint32_t cutMs = ss::runCutMs(1000, ss::modbusRequestLimitMs(1000));
+  // More in a row than a register has tries, and than a reading of the settings puts up with
+  // misses.
+  const size_t kUnsent = 2u * (ss::SnapshotReader::MISSES_PER_PASS + 1u);
+
+  // The reading before the run: one register does not go out kUnsent times. It is asked again
+  // each time, and the run goes on with every register read.
+  {
+    Station station;
+    station.bus.busy = [&](size_t index, char kind, uint16_t) { return kind == 'r' && index >= 2 && index < 2 + kUnsent; };
+    const ss::ProgramResult &result = station.run();
+    CHECK_EQ(result.outcome, ss::OUTCOME_PROGRAMMED);
+    CHECK(holdsProfile(station.sim, profile));
+    CHECK_EQ(result.notes & ss::NOTE_TIME_LIMIT, 0);
+    for (size_t i = 2; i <= 2 + kUnsent && i < station.bus.log.size(); ++i) {
+      CHECK_EQ(station.bus.log[i].kind, 'r');
+      CHECK_EQ(station.bus.log[i].addr, A_ET_FLOAT);
+      CHECK_EQ(station.bus.log[i].status, i < 2 + kUnsent ? ss::SSIO_NOT_SENT : ss::SSIO_OK);
+    }
+    for (uint8_t i = 0; i < ss::ITEM_COUNT; ++i) {
+      CHECK_MSG(station.programmer.before().status[i] != ss::SSIO_NO_REPLY, "register %u of the reading", (unsigned)i);
+    }
+    CHECK(ss::have(station.programmer.before(), ss::I_ET_FLOAT));
+    checkPauses(station);
+  }
+
+  // A write's read-back does not go out three times: it is asked again, and the write stands.
+  {
+    Station station;
+    station.bus.busy = [&](size_t index, char kind, uint16_t) {
+      const size_t first = station.bus.nth('w', 0);
+      return kind == 'r' && first < station.bus.log.size() && index > first && index <= first + 3;
+    };
+    const ss::ProgramResult &result = station.run();
+    CHECK_EQ(result.outcome, ss::OUTCOME_PROGRAMMED);
+    CHECK(holdsProfile(station.sim, profile));
+    CHECK_EQ(ss::countEntries(result, ss::ENTRY_NO_ANSWER), 0);
+    const size_t first = station.bus.nth('w', 0);
+    CHECK(first + 5 < station.bus.log.size());
+    for (size_t i = first + 1; i <= first + 4 && i < station.bus.log.size(); ++i) {
+      CHECK_EQ(station.bus.log[i].kind, 'r');
+      CHECK_EQ(station.bus.log[i].addr, station.bus.log[first].addr);
+      CHECK_EQ(station.bus.log[i].status, i <= first + 3 ? ss::SSIO_NOT_SENT : ss::SSIO_OK);
+    }
+    if (first + 5 < station.bus.log.size()) {
+      CHECK_EQ(station.bus.log[first + 5].kind, 'w');  // the next register: the first is written
+      CHECK(station.bus.log[first + 5].addr != station.bus.log[first].addr);
+    }
+    checkPauses(station);
+  }
+
+  // A read-back that gets no reply, then does not go out twice, then gets no reply again: the
+  // requests that did not go out change nothing, and the two misses end the writes as they would
+  // without them.
+  {
+    Station station;
+    station.bus.busy = [&](size_t index, char kind, uint16_t) {
+      const size_t first = station.bus.nth('w', 0);
+      return kind == 'r' && first < station.bus.log.size() && (index == first + 2 || index == first + 3);
+    };
+    station.bus.before = [&](size_t index, char kind, uint16_t) {
+      const size_t first = station.bus.nth('w', 0);
+      if (kind == 'r' && first < station.bus.log.size() && (index == first + 1 || index == first + 4)) {
+        station.sim.failNext(SimSunSaver::FAULT_NO_REPLY);
+      }
+    };
+    const ss::ProgramResult &result = station.run();
+    CHECK_EQ(result.outcome, ss::OUTCOME_STOPPED);
+    CHECK_EQ(ss::countEntries(result, ss::ENTRY_NO_ANSWER), 1);
+    CHECK_EQ(station.bus.count('w'), 1);
+    const size_t first = station.bus.nth('w', 0);
+    CHECK(first + 5 < station.bus.log.size());
+    for (size_t i = first + 1; i <= first + 4 && i < station.bus.log.size(); ++i) {
+      CHECK_EQ(station.bus.log[i].kind, 'r');
+      CHECK_EQ(station.bus.log[i].addr, station.bus.log[first].addr);
+      CHECK_EQ(station.bus.log[i].status, i == first + 2 || i == first + 3 ? ss::SSIO_NOT_SENT : ss::SSIO_NO_REPLY);
+    }
+    if (first + 5 < station.bus.log.size()) {
+      CHECK(station.bus.log[first + 5].addr != station.bus.log[first].addr);  // not asked a third time
+    }
+    CHECK_EQ(result.restart, ss::RESTART_DONE);  // the writes stop, and the restart still ends them
+    CHECK(!result.followUp);
+    checkPauses(station);
+  }
+
+  // The look for a restart after the first command: its read of the load faults does not go out
+  // three times. It is asked again, the restart is shown, and the run writes.
+  {
+    Station station;
+    size_t unsent = 0;
+    station.bus.busy = [&](size_t, char kind, uint16_t addr) {
+      const bool hold = kind == 'r' && addr == A_LOAD_FAULT && station.bus.count('c') == 1 &&
+                        station.bus.count('w') == 0 && unsent < 3;
+      unsent += hold ? 1 : 0;
+      return hold;
+    };
+    const ss::ProgramResult &result = station.run();
+    CHECK_EQ(unsent, 3);
+    CHECK_EQ(result.outcome, ss::OUTCOME_PROGRAMMED);
+    CHECK_EQ(result.restart, ss::RESTART_DONE);
+    CHECK_EQ(station.sim.resets, 2);
+    CHECK(holdsProfile(station.sim, profile));
+    checkPauses(station);
+  }
+
+  // The look at the controller while it waits for its restart, after the writes: its read of the
+  // load state does not go out three times. It is asked again, and the load state is known.
+  {
+    Station station;
+    size_t unsent = 0;
+    station.bus.busy = [&](size_t, char kind, uint16_t addr) {
+      const bool hold = kind == 'r' && addr == A_LOAD_STATE && station.bus.count('c') == 1 && unsent < 3;
+      unsent += hold ? 1 : 0;
+      return hold;
+    };
+    const ss::ProgramResult &result = station.run();
+    CHECK_EQ(unsent, 3);
+    CHECK_EQ(result.outcome, ss::OUTCOME_PROGRAMMED);
+    CHECK(result.loadStateEdit != ss::LOAD_STATE_NOT_READ);
+    CHECK_EQ(result.notes & ss::NOTE_EDIT_FAULT_NOT_SEEN, 0);
+    CHECK(holdsProfile(station.sim, profile));
+    checkPauses(station);
+  }
+
+  // The reading once more after the last command: the first register, and then the load state,
+  // do not go out three times each. Both are asked again: every register is confirmed, and the
+  // load state is known.
+  {
+    Station station;
+    size_t unsentPlan = 0;
+    size_t unsentLoad = 0;
+    station.bus.busy = [&](size_t, char kind, uint16_t addr) {
+      if (kind != 'r' || station.bus.count('c') < 2) {
+        return false;
+      }
+      if (planAddr(addr) && unsentPlan < 3) {
+        ++unsentPlan;
+        return true;
+      }
+      if (addr == A_LOAD_STATE && unsentLoad < 3) {
+        ++unsentLoad;
+        return true;
+      }
+      return false;
+    };
+    const ss::ProgramResult &result = station.run();
+    CHECK_EQ(unsentPlan, 3);
+    CHECK_EQ(unsentLoad, 3);
+    CHECK_EQ(result.outcome, ss::OUTCOME_PROGRAMMED);
+    CHECK_EQ(result.notes & ss::NOTE_VERIFY_INCOMPLETE, 0);
+    CHECK_EQ(ss::countEntries(result, ss::ENTRY_UNREAD), 0);
+    CHECK(result.loadStateAfter != ss::LOAD_STATE_NOT_READ);
+    checkPauses(station);
+  }
+
+  // A look at the charger after the client's own restart: its read of the array faults does not
+  // go out three times. It is asked again within the same look, which settles it: the restart the
+  // charger waited for is sent, and no other look is owed.
+  {
+    Station station;
+    station.sim.regs[A_ARRAY_FAULT] = EDIT_ARRAY;
+    station.bus.busy = [](size_t index, char kind, uint16_t) { return kind == 'r' && index < 3; };
+    station.programmer.startRecovery(false);
+    station.drive();
+    const ss::ProgramResult &result = station.programmer.result();
+    CHECK_EQ(result.outcome, ss::OUTCOME_INTERRUPTED);
+    CHECK_EQ(result.restart, ss::RESTART_DONE);
+    CHECK_EQ(result.notes, ss::NOTE_WAS_PENDING);
+    CHECK(!result.followUp);
+    CHECK(!station.programmer.controllerUnknown());
+    CHECK_EQ(station.sim.resets, 1);
+    CHECK(!editPending(station.sim));
+    CHECK(station.bus.log.size() > 4);
+    for (size_t i = 0; i <= 3 && i < station.bus.log.size(); ++i) {
+      CHECK_EQ(station.bus.log[i].addr, A_ARRAY_FAULT);
+      CHECK_EQ(station.bus.log[i].status, i < 3 ? ss::SSIO_NOT_SENT : ss::SSIO_OK);
+    }
+    checkPauses(station);
+  }
+
+  // A look whose reads never go out: it asks until its cut, says that it could not read the
+  // charger, and is owed again. The next look, on a quiet line, settles it.
+  {
+    Station station;
+    station.sim.regs[A_ARRAY_FAULT] = EDIT_ARRAY;
+    station.bus.busy = [](size_t, char kind, uint16_t) { return kind == 'r'; };
+    station.programmer.startRecovery(false);
+    station.drive();
+    const ss::ProgramResult &result = station.programmer.result();
+    CHECK_EQ(result.outcome, ss::OUTCOME_INTERRUPTED);
+    CHECK_EQ(result.notes, ss::NOTE_NOT_ANSWERED | ss::NOTE_TIME_LIMIT);
+    CHECK(result.followUp);
+    CHECK_EQ(result.seen, 0);
+    CHECK(station.programmer.controllerUnknown());
+    CHECK(station.bus.log.size() >= 10);
+    for (size_t i = 0; i < station.bus.log.size(); ++i) {
+      CHECK_EQ(station.bus.log[i].kind, 'r');
+      CHECK_EQ(station.bus.log[i].addr, A_ARRAY_FAULT);
+      CHECK_EQ(station.bus.log[i].status, ss::SSIO_NOT_SENT);
+    }
+    CHECK(station.bus.log.back().end - station.bus.log.front().at <= (uint64_t)cutMs + 1100);
+    CHECK_EQ(station.sim.resets, 0);
+    checkPauses(station);
+    station.bus.busy = nullptr;
+    station.programmer.startRecovery(false);
+    station.drive();
+    CHECK_EQ(station.programmer.result().restart, ss::RESTART_DONE);
+    CHECK(!station.programmer.controllerUnknown());
+    CHECK(!editPending(station.sim));
+  }
+
+  // A write's read-back that never goes out: the line stays busy for reads from the first write
+  // on. The read-back is asked until the cut, the register counts as not read back, and the last
+  // restart command still goes out within the time limit. The look for the restart does not go
+  // out either, so the client owes the controller a look.
+  {
+    Station station;
+    station.bus.busy = [&](size_t, char kind, uint16_t) { return kind == 'r' && station.bus.count('w') > 0; };
+    const ss::ProgramResult &result = station.run();
+    CHECK_EQ(result.outcome, ss::OUTCOME_STOPPED);
+    CHECK(result.wroteAny);
+    CHECK(result.followUp);
+    CHECK(station.programmer.controllerUnknown());
+    CHECK_EQ(result.notes & ss::NOTE_TIME_LIMIT, ss::NOTE_TIME_LIMIT);
+    CHECK_EQ(ss::countEntries(result, ss::ENTRY_NO_ANSWER), 1);
+    CHECK_EQ(station.bus.count('w'), 1);
+    const size_t first = station.bus.nth('w', 0);
+    size_t readBacks = 0;
+    for (size_t i = first + 1; i < station.bus.log.size() && station.bus.log[i].kind == 'r'; ++i) {
+      CHECK_EQ(station.bus.log[i].addr, station.bus.log[first].addr);
+      CHECK_EQ(station.bus.log[i].status, ss::SSIO_NOT_SENT);
+      ++readBacks;
+    }
+    CHECK(readBacks >= 10);
+    // Past the cut nothing is asked again: the read-back that finds the cut there is the last.
+    size_t lateReadBacks = 0;
+    for (size_t i = first + 1; i <= first + readBacks; ++i) {
+      lateReadBacks += station.bus.log[i].at - station.bus.log.front().at >= cutMs ? 1 : 0;
+    }
+    CHECK(lateReadBacks <= 1);
+    CHECK_EQ(station.bus.count('c'), 2);  // the one before the writes, and the last
+    CHECK_EQ(station.bus.sent('c'), 2);
+    CHECK_EQ(station.sim.resets, 2);
+    CHECK(station.bus.log.back().end - station.bus.log.front().at <= (uint64_t)ss::RUN_LIMIT_MS);
     checkPauses(station);
   }
 }
@@ -8936,6 +9213,12 @@ static void testText() {
   CHECK(has(ss::noteText(ss::NOTE_TIME_LIMIT), "otherwise the look that follows sends it"));
   CHECK(has(ss::noteText(ss::NOTE_TIME_LIMIT), "or the RS-485 line did not go quiet"));
   CHECK(has(ss::noteText(ss::NOTE_NO_LINK), "could not start its RS-485 link"));
+  // A look that could not read the charger, and a run that could not begin, do not say that the
+  // charger did not answer: the line may not have gone quiet for the client's requests.
+  CHECK(has(ss::noteText(ss::NOTE_NOT_ANSWERED), "could not read the charger"));
+  CHECK(!has(ss::noteText(ss::NOTE_NOT_ANSWERED), "did not answer"));
+  CHECK(has(ss::outcomeText(ss::OUTCOME_NO_LINK), "could not reach the charger"));
+  CHECK(!has(ss::outcomeText(ss::OUTCOME_NO_LINK), "did not answer"));
   // The bits are where a server of another version expects them.
   CHECK_EQ(ss::REFUSE_PROFILE, 1u);
   CHECK_EQ(ss::REFUSE_NO_RESTART, 0x80u);
@@ -9854,6 +10137,7 @@ int main() {
   testWrites();
   testFinalRestart();
   testLineNotQuiet();
+  testUnsentReads();
   testRecovery();
   testSweeps();
   testLimitsLast();
