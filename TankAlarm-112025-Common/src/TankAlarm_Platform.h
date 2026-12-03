@@ -98,6 +98,7 @@ public:
 
 #include <cstdio>
 #include <cerrno>
+#include <sys/stat.h>
 
 /**
  * Get file size using POSIX file operations
@@ -147,6 +148,105 @@ static inline void tankalarm_posix_log_error(const char *operation, const char *
 #endif
 }
 
+// ----------------------------------------------------------------------------
+// A file left only in its .tmp
+// ----------------------------------------------------------------------------
+// tankalarm_posix_write_file_atomic() writes path.tmp and renames it over path.
+// When that rename fails while path is not there (the file's first save, or a
+// file that was lost), the .tmp is the file's only copy, and the boot's .tmp
+// recovery may fail to rename it too. Such a .tmp is read as the file, as the
+// rename would have made it (tankalarm_posix_fopen_saved()), and is put in the
+// file's place before anything writes to it again
+// (tankalarm_posix_put_tmp_in_place(), which the writer calls first). A .tmp
+// beside the file is a save that never took the file's place, and is not read.
+
+/**
+ * Whether a path is there: 1 it is, 0 it is not (ENOENT), -1 it cannot be told.
+ */
+static inline int tankalarm_posix_path_state(const char *path) {
+  struct stat st;
+  errno = 0;
+  if (stat(path, &st) == 0) {
+    return 1;
+  }
+  return (errno == ENOENT) ? 0 : -1;
+}
+
+/**
+ * Opens a file that tankalarm_posix_write_file_atomic() writes, to read it:
+ * the file, or its .tmp when the file is not there (see above).
+ *
+ * @param path  The file's path (e.g., "/cfg/client_config.json")
+ * @param mode  An fopen() mode that reads ("r" or "rb")
+ * @return The open file, or nullptr. errno is then ENOENT when neither is
+ *         there, or else the error that kept the file from opening (or, when
+ *         the file is not there, its .tmp).
+ */
+static inline FILE *tankalarm_posix_fopen_saved(const char *path, const char *mode) {
+  errno = 0;
+  FILE *fp = fopen(path, mode);
+  if (fp != nullptr || errno != ENOENT) {
+    return fp;
+  }
+  const size_t pathLen = strlen(path);
+  if (pathLen == 0 || pathLen > 250) {
+    errno = ENOENT;  // no .tmp could have been written for it
+    return nullptr;
+  }
+  char tmpPath[256];
+  memcpy(tmpPath, path, pathLen);
+  memcpy(tmpPath + pathLen, ".tmp", 5);  // includes null terminator
+  errno = 0;
+  fp = fopen(tmpPath, mode);
+  if (fp != nullptr) {
+    Serial.print(F("Only in its .tmp, which could not be renamed; read from there: "));
+    Serial.println(path);
+  }
+  return fp;
+}
+
+/**
+ * Puts a file's .tmp in the file's place when it is the file's only copy (see
+ * above). Call it before anything writes to the .tmp, or starts a new file
+ * beside it.
+ *
+ * @param path     The file's path
+ * @param tmpPath  Its .tmp (path + ".tmp" for tankalarm_posix_write_file_atomic())
+ * @return true when the .tmp may be written: the file is there (a .tmp beside
+ *         it is a save that never took its place), there is no .tmp, or the
+ *         .tmp was renamed into the file's place. false when the .tmp may be
+ *         the only copy and is still there: its rename failed, or it cannot be
+ *         told whether the file or the .tmp is there. Nothing may be written
+ *         then: the .tmp stays as it is, and is read again.
+ */
+static inline bool tankalarm_posix_put_tmp_in_place(const char *path, const char *tmpPath) {
+  const int file = tankalarm_posix_path_state(path);
+  if (file == 1) {
+    return true;
+  }
+  const int tmp = tankalarm_posix_path_state(tmpPath);
+  if (tmp == 0) {
+    return true;
+  }
+  if (file == 0 && tmp == 1) {
+    if (rename(tmpPath, path) == 0) {
+      Serial.print(F("Put its .tmp in its place: "));
+      Serial.println(path);
+      return true;
+    }
+    tankalarm_posix_log_error("rename", tmpPath);
+    // A rename that went as far as the file's new name and failed after it left the data there.
+    if (tankalarm_posix_path_state(path) == 1) {
+      return true;
+    }
+    Serial.print(F("Only in its .tmp, which could not be renamed, so nothing is written: "));
+  } else {
+    Serial.print(F("Cannot tell whether only its .tmp holds it, so nothing is written: "));
+  }
+  Serial.println(path);
+  return false;
+}
+
 /**
  * Atomic file write using write-to-temp-then-rename pattern.
  * Prevents data loss if power fails during a save operation.
@@ -159,10 +259,15 @@ static inline void tankalarm_posix_log_error(const char *operation, const char *
  * string bytes directly — the only difference on this platform is that
  * no newline translation occurs (LittleFS has none anyway).
  *
+ * A .tmp that is the file's only copy (its rename failed while the file was
+ * not there) is put in the file's place before anything is written, or
+ * nothing is: see tankalarm_posix_put_tmp_in_place().
+ *
  * @param path   Target file path (e.g., "/fs/server_config.json")
  * @param data   Data buffer to write (text or binary)
  * @param len    Number of bytes to write
- * @return true on success, false on any error (original file preserved)
+ * @return true on success, false on any error (original file preserved, and
+ *         a .tmp that is its only copy kept)
  */
 static inline bool tankalarm_posix_write_file_atomic(const char *path,
                                                       const char *data,
@@ -177,6 +282,13 @@ static inline bool tankalarm_posix_write_file_atomic(const char *path,
     char tmpPath[256];
     memcpy(tmpPath, path, pathLen);
     memcpy(tmpPath + pathLen, ".tmp", 5);  // includes null terminator
+
+    // Step 0: a .tmp that is the file's only copy goes into the file's place
+    // first. Step 1 writes over that .tmp, and would take the copy away before
+    // the new data took the file's place; nothing is written while it stays.
+    if (!tankalarm_posix_put_tmp_in_place(path, tmpPath)) {
+        return false;
+    }
 
     // Step 1: Write data to temporary file
     FILE *fp = fopen(tmpPath, "wb");
@@ -210,6 +322,7 @@ static inline bool tankalarm_posix_write_file_atomic(const char *path,
         Serial.print(F("atomic write failed (rename): "));
         Serial.println(path);
         // Leave tmpPath on disk — recovery code can complete the rename on boot.
+        // Where the file is not there, tankalarm_posix_fopen_saved() reads it.
         return false;
     }
 
@@ -217,11 +330,51 @@ static inline bool tankalarm_posix_write_file_atomic(const char *path,
 }
 
 /**
- * Boot-time cleanup for orphaned .tmp files left by interrupted atomic writes.
+ * Boot-time recovery of one file's .tmp, left by an interrupted atomic write:
+ *  - If both the .tmp and the file are there → remove the .tmp (the file is
+ *    intact; the .tmp is a save that never took its place, maybe half written)
+ *  - If only the .tmp is there → complete the rename (only copy of data). When
+ *    that fails the .tmp stays: tankalarm_posix_fopen_saved() reads it as the
+ *    file, and the next write puts it in place first.
+ *  - If either cannot be told to be there or not → leave both as they are.
  *
- * For each path in the list:
- *  - If both path.tmp and path exist → remove .tmp (original is intact)
- *  - If only path.tmp exists → complete the rename (only copy of data)
+ * Both are looked at with stat(), not with fopen(): a file that is there but
+ * fails to open must not pass for one that is not, or its .tmp would be renamed
+ * over it.
+ *
+ * @param path     The file's path (e.g., "/fs/server_config.json")
+ * @param tmpPath  Its .tmp (path + ".tmp" for tankalarm_posix_write_file_atomic())
+ */
+static inline void tankalarm_posix_recover_tmp(const char *path, const char *tmpPath) {
+    const int tmp = tankalarm_posix_path_state(tmpPath);
+    if (tmp == 0) {
+        return;
+    }
+    const int file = (tmp == 1) ? tankalarm_posix_path_state(path) : -1;
+    if (file == 1) {
+        if (remove(tmpPath) == 0) {
+            Serial.print(F("tmp cleanup: removed orphan "));
+            Serial.println(tmpPath);
+        } else {
+            tankalarm_posix_log_error("remove", tmpPath);
+        }
+    } else if (file == 0) {
+        if (rename(tmpPath, path) == 0) {
+            Serial.print(F("tmp cleanup: recovered "));
+        } else {
+            tankalarm_posix_log_error("rename", tmpPath);
+            Serial.print(F("tmp cleanup: rename failed, read from its .tmp: "));
+        }
+        Serial.println(path);
+    } else {
+        Serial.print(F("tmp cleanup: cannot tell whether it or its .tmp is there; both left as they are: "));
+        Serial.println(path);
+    }
+}
+
+/**
+ * Boot-time cleanup for orphaned .tmp files left by interrupted atomic writes:
+ * tankalarm_posix_recover_tmp() for each path in the list and its path.tmp.
  *
  * Call once during setup(), after the filesystem is mounted.
  *
@@ -238,24 +391,7 @@ static inline void tankalarm_posix_cleanup_tmp_files(const char * const paths[],
         char tmpPath[256];
         memcpy(tmpPath, paths[i], pathLen);
         memcpy(tmpPath + pathLen, ".tmp", 5);
-
-        if (!tankalarm_posix_file_exists(tmpPath)) continue;
-
-        if (tankalarm_posix_file_exists(paths[i])) {
-            // Original intact — discard orphaned temp
-            remove(tmpPath);
-            Serial.print(F("tmp cleanup: removed orphan "));
-            Serial.println(tmpPath);
-        } else {
-            // Only temp exists — complete the interrupted rename
-            if (rename(tmpPath, paths[i]) == 0) {
-                Serial.print(F("tmp cleanup: recovered "));
-                Serial.println(paths[i]);
-            } else {
-                Serial.print(F("tmp cleanup: rename failed "));
-                Serial.println(paths[i]);
-            }
-        }
+        tankalarm_posix_recover_tmp(paths[i], tmpPath);
     }
 }
 

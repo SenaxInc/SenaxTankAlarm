@@ -1413,9 +1413,10 @@ static bool posix_write_file(const char *path, const char *data, size_t len) {
   return serverWriteFileAtomic(path, data, len);
 }
 
-// POSIX-compliant safe file read with error handling
+// POSIX-compliant safe file read with error handling. A file left only in its .tmp is read from
+// there (tankalarm_posix_fopen_saved()).
 static ssize_t posix_read_file(const char *path, char *buffer, size_t bufSize) {
-  FILE *fp = fopen(path, "r");
+  FILE *fp = tankalarm_posix_fopen_saved(path, "r");
   if (!fp) {
     posix_log_error("fopen", path);
     return -1;
@@ -5028,6 +5029,14 @@ void loop() {
  * If a .tmp file exists but the target does NOT, the rename failed
  * after a write completed — complete the rename now.
  * If BOTH exist, the original is still valid — delete stale .tmp.
+ * A .tmp whose rename fails here too is the file's only copy, and stays:
+ * the loaders read it (tankalarm_posix_fopen_saved()), and it is put in
+ * place before anything writes there (tankalarm_posix_put_tmp_in_place(),
+ * which tankalarm_posix_write_file_atomic() calls first).
+ * Both paths are looked at with stat(), and nothing is done while either
+ * cannot be told (tankalarm_posix_recover_tmp()): a file that fails to open
+ * would otherwise pass for none, and a half-written .tmp would be renamed
+ * over it.
  */
 #ifdef POSIX_FILE_IO_AVAILABLE
 static void recoverOrphanedTmpFiles() {
@@ -5049,26 +5058,7 @@ static void recoverOrphanedTmpFiles() {
   for (int i = 0; criticalFiles[i] != nullptr; ++i) {
     char tmpPath[256];
     snprintf(tmpPath, sizeof(tmpPath), "%s.tmp", criticalFiles[i]);
-
-    if (tankalarm_posix_file_exists(tmpPath)) {
-      if (!tankalarm_posix_file_exists(criticalFiles[i])) {
-        // Target missing + tmp exists → rename was interrupted; complete it
-        if (rename(tmpPath, criticalFiles[i]) == 0) {
-          Serial.print(F("Recovered config from .tmp: "));
-          Serial.println(criticalFiles[i]);
-        } else {
-          Serial.print(F("ERROR: Could not recover: "));
-          Serial.println(criticalFiles[i]);
-        }
-      } else {
-        // Both exist → original is valid; clean up stale tmp
-        remove(tmpPath);
-        #ifdef DEBUG_MODE
-        Serial.print(F("Cleaned stale .tmp: "));
-        Serial.println(tmpPath);
-        #endif
-      }
-    }
+    tankalarm_posix_recover_tmp(criticalFiles[i], tmpPath);
   }
 }
 #endif // POSIX_FILE_IO_AVAILABLE
@@ -5290,7 +5280,8 @@ static bool loadConfig(ServerConfig &cfg) {
   #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
     if (!mbedFS) return false;
     
-    FILE *file = fopen("/fs/server_config.json", "r");
+    // A config left only in its .tmp is the config: loading none would write the defaults over it.
+    FILE *file = tankalarm_posix_fopen_saved("/fs/server_config.json", "r");
     if (!file) {
       return false;
     }
@@ -5799,7 +5790,7 @@ static bool readFileToBuffer(const char *relativePath, char *out, size_t outMax,
   buildLocalPath(relativePath, fullPath, sizeof(fullPath));
 
 #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
-  FILE *file = fopen(fullPath, "rb");
+  FILE *file = tankalarm_posix_fopen_saved(fullPath, "rb");  // or its .tmp, when only that is there
   if (!file) {
     Serial.print(F("readFileToBuffer: fopen failed for "));
     Serial.print(fullPath);
@@ -8142,7 +8133,7 @@ static void loadHistorySettings() {
   #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
     if (!mbedFS) return;
     
-    FILE *file = fopen("/fs/history_settings.json", "r");
+    FILE *file = tankalarm_posix_fopen_saved("/fs/history_settings.json", "r");
     if (!file) return;  // No file yet — not an error on first boot
     
     fseek(file, 0, SEEK_END);
@@ -8628,7 +8619,7 @@ static void loadHotTierSnapshot() {
   #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
   if (!mbedFS) return;
   
-  FILE *f = fopen("/fs/history/hot_tier.json", "r");
+  FILE *f = tankalarm_posix_fopen_saved("/fs/history/hot_tier.json", "r");
   if (!f) return;
   
   fseek(f, 0, SEEK_END);
@@ -16052,15 +16043,14 @@ static void loadSensorRegistry() {
   #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
     if (!mbedFS) return;
     
-    if (!posix_file_exists("/fs" SENSOR_REGISTRY_PATH)) {
-      Serial.println(F("No sensor registry file found - starting fresh"));
-      return;
-    }
-    
-    // Read file into buffer
-    FILE *fp = fopen("/fs" SENSOR_REGISTRY_PATH, "r");
+    // Read file into buffer (or its .tmp, when only that is there)
+    FILE *fp = tankalarm_posix_fopen_saved("/fs" SENSOR_REGISTRY_PATH, "r");
     if (!fp) {
-      posix_log_error("fopen", "/fs" SENSOR_REGISTRY_PATH);
+      if (errno == ENOENT) {
+        Serial.println(F("No sensor registry file found - starting fresh"));
+      } else {
+        posix_log_error("fopen", "/fs" SENSOR_REGISTRY_PATH);
+      }
       return;
     }
     long fileSize = posix_file_size(fp);
@@ -16267,14 +16257,14 @@ static void loadClientMetadataCache() {
   #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
     if (!mbedFS) return;
     
-    if (!posix_file_exists("/fs" CLIENT_METADATA_CACHE_PATH)) {
-      Serial.println(F("No client metadata cache found - starting fresh"));
-      return;
-    }
-    
-    FILE *fp = fopen("/fs" CLIENT_METADATA_CACHE_PATH, "r");
+    // The cache, or its .tmp when only that is there
+    FILE *fp = tankalarm_posix_fopen_saved("/fs" CLIENT_METADATA_CACHE_PATH, "r");
     if (!fp) {
-      posix_log_error("fopen", "/fs" CLIENT_METADATA_CACHE_PATH);
+      if (errno == ENOENT) {
+        Serial.println(F("No client metadata cache found - starting fresh"));
+      } else {
+        posix_log_error("fopen", "/fs" CLIENT_METADATA_CACHE_PATH);
+      }
       return;
     }
     long fileSize = posix_file_size(fp);
@@ -17106,7 +17096,7 @@ static void loadClientConfigSnapshots() {
       return;
     }
     
-    FILE *file = fopen("/fs/client_config_cache.txt", "r");
+    FILE *file = tankalarm_posix_fopen_saved("/fs/client_config_cache.txt", "r");
     if (!file) {
       return;
     }
@@ -18234,7 +18224,7 @@ static bool loadContactsConfig(JsonDocument &doc) {
   }
   #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
     if (!mbedFS) return false;
-    FILE *file = fopen("/fs/contacts_config.json", "r");
+    FILE *file = tankalarm_posix_fopen_saved("/fs/contacts_config.json", "r");
     if (!file) {
       if (gContactsCacheValid && !deserializeJson(doc, gContactsCache)) {
         return true;
@@ -18608,7 +18598,7 @@ static bool loadEmailFormat(JsonDocument &doc) {
 #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
   if (!mbedFS) return false;
   
-  FILE *file = fopen("/fs/email_format.json", "r");
+  FILE *file = tankalarm_posix_fopen_saved("/fs/email_format.json", "r");
   if (!file) {
     return false;
   }
@@ -19121,7 +19111,7 @@ static void recalculateCalibration(SensorCalibration *cal) {
   int tempCount = 0;
   
   #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
-    FILE *file = fopen("/fs/calibration_log.txt", "r");
+    FILE *file = tankalarm_posix_fopen_saved("/fs/calibration_log.txt", "r");
     if (!file) {
       cal->hasLearnedCalibration = false;
       cal->hasTempCompensation = false;
@@ -19506,7 +19496,12 @@ static void saveCalibrationEntry(const char *clientUid, uint8_t sensorIndex, dou
            temperatureF, notes ? notes : "");
   
   #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
-    FILE *file = fopen("/fs/calibration_log.txt", "a");
+    // A log left only in its .tmp goes back in place first: a new log beside it would leave the
+    // .tmp to be removed at the next start, with the entries it holds.
+    FILE *file = nullptr;
+    if (tankalarm_posix_put_tmp_in_place("/fs/calibration_log.txt", "/fs/calibration_log.txt.tmp")) {
+      file = fopen("/fs/calibration_log.txt", "a");
+    }
     if (file) {
       fputs(entry, file);
       fclose(file);
@@ -19539,7 +19534,7 @@ static void loadCalibrationData() {
   
 #ifdef FILESYSTEM_AVAILABLE
   #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
-    FILE *file = fopen("/fs/calibration_data.txt", "r");
+    FILE *file = tankalarm_posix_fopen_saved("/fs/calibration_data.txt", "r");
     if (!file) return;
     
     char lineBuffer[384];
@@ -19750,7 +19745,7 @@ static void handleCalibrationGet(EthernetClient &client) {
   
 #ifdef FILESYSTEM_AVAILABLE
   #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
-    FILE *file = fopen("/fs/calibration_log.txt", "r");
+    FILE *file = tankalarm_posix_fopen_saved("/fs/calibration_log.txt", "r");
     if (file) {
       char lineBuffer[256];
       int count = 0;
@@ -20116,7 +20111,7 @@ static void handleCalibrationDelete(EthernetClient &client, const String &body) 
     // Read all entries, filter, then rewrite
     std::vector<String> keepEntries;
     
-    FILE *file = fopen("/fs/calibration_log.txt", "r");
+    FILE *file = tankalarm_posix_fopen_saved("/fs/calibration_log.txt", "r");
     if (file) {
       char lineBuffer[256];
       while (fgets(lineBuffer, sizeof(lineBuffer), file) != nullptr) {
