@@ -443,6 +443,42 @@ try {
   checkEq('(t) daily body with a bare panel line', (br.sent[4] || {}).body,
           [northLevels, '', 'Solar panels:', 'North: '].join('\n'));
   checkEq('(t) five emails', br.sent.length, 5);
+
+  // A server without a level to report still has panels to name: a client whose only notes were
+  // solar alarms has no sensor record. The lines are readable then too, and not the note's JSON.
+  const panels = [
+    { client: 'dev:2', site: 'Silas', text: 'no sun on the solar panel for 31 h' },
+    { client: 'dev:4', text: 'no sun on the solar panel in the last day (it read 0.4 V at most)' },
+  ];
+  const panelLines = ['Solar panels:', 'Silas: no sun on the solar panel for 31 h',
+                      'dev:4: no sun on the solar panel in the last day (it read 0.4 V at most)'];
+  checkEq('(t) panels with no levels ok', br.post(routed('ev-1503', {
+    to: 'ops@example.com', subject: 'Daily Sensor Summary', id: 'dev:1-1796371380-20', sensors: [], panels: panels,
+  })), 'ok');
+  checkEq('(t) panels with no levels: their lines alone', (br.sent[5] || {}).body, panelLines.join('\n'));
+  checkEq('(t) panels without a sensors member ok', br.post(routed('ev-1504', {
+    to: 'ops@example.com', subject: 'Daily Sensor Summary', id: 'dev:1-1796371440-21', panels: panels,
+  })), 'ok');
+  checkEq('(t) panels without a sensors member: their lines alone', (br.sent[6] || {}).body, panelLines.join('\n'));
+  // Under the company and the server's name, with the one empty line that follows those.
+  checkEq('(t) panels with no levels, under a heading, ok', br.post(routed('ev-1505', {
+    to: 'ops@example.com', subject: 'Daily Sensor Summary', id: 'dev:1-1796371500-22', company: 'Acme Oil',
+    serverName: 'Yard server', sensors: [], panels: panels,
+  })), 'ok');
+  checkEq('(t) panels with no levels, under a heading', (br.sent[7] || {}).body,
+          ['Acme Oil', 'Yard server', ''].concat(panelLines).join('\n'));
+  // With neither levels nor panels the note still goes out as it is, as before.
+  checkEq('(t) neither levels nor panels ok', br.post(routed('ev-1506', {
+    to: 'ops@example.com', subject: 'Daily Sensor Summary', id: 'dev:1-1796371560-23', sensors: [], panels: [],
+  })), 'ok');
+  checkEq('(t) neither levels nor panels: the note as it is',
+          String((br.sent[8] || {}).body).indexOf('"sensors": []') >= 0, true);
+  // One panel is enough for the readable form.
+  checkEq('(t) one panel with no levels ok', br.post(routed('ev-1507', {
+    to: 'ops@example.com', subject: 'Daily Sensor Summary', id: 'dev:1-1796371620-24', panels: [panels[0]],
+  })), 'ok');
+  checkEq('(t) one panel with no levels: its line alone', (br.sent[9] || {}).body, panelLines.slice(0, 2).join('\n'));
+  checkEq('(t) ten emails', br.sent.length, 10);
 }
 
 // (i) both body shapes render as before

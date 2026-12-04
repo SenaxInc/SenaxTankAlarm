@@ -1244,6 +1244,7 @@ static void testSizes() {
   panel.usualSunMin = 1440;
   panel.darkHours = 65535;
   panel.saidAt = 4294967295UL;
+  panel.owed = OWED_ALL;
   for (uint8_t i = 0; i < STRIP_DAYS; ++i) {
     DayMark m;
     m.end = 4000000000UL + i;
@@ -1256,10 +1257,10 @@ static void testSizes() {
   JsonDocument clientDoc;
   writeClient(panel, clientDoc.to<JsonArray>());
   CHECK(measureJson(clientDoc) <= CLIENT_JSON_MAX);
-  CHECK(measureJson(clientDoc) == 501);
-  // 12 bytes a day, and 180 for a client.
+  CHECK(measureJson(clientDoc) == 503);
+  // 12 bytes a day, and 184 for a client.
   CHECK(sizeof(DayMark) == 12);
-  CHECK(sizeof(ClientPanel) == 180);
+  CHECK(sizeof(ClientPanel) == 184);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1666,6 +1667,83 @@ static void testLateAndRepeatedDays() {
   CHECK(panel.darkHours == 0);
 }
 
+// The alert that a panel begins to drop out is owed until it is told: the server may not be able
+// to send it at that moment.
+static void testOwedAlert() {
+  ClientPanel panel;
+  memset(&panel, 0, sizeof(panel));
+  for (int day = 0; day < 7; ++day) {
+    addDay(panel, day, 829);
+    CHECK(panel.owed == 0);
+  }
+  CHECK(addDay(panel, 7, 266) == 0);
+  CHECK(panel.owed == 0);                       // one short day owes nothing
+  CHECK(addDay(panel, 8, 266) == CHANGE_DROP_BEGAN);
+  CHECK(panel.owed == OWED_DROP);
+  // It stays owed over the days that follow, and over the same report a second time, ...
+  CHECK(addDay(panel, 9, 266) == 0);
+  CHECK(addDay(panel, 9, 266) == 0);
+  CHECK(panel.owed == OWED_DROP);
+  // ... and over the file.
+  char line[CLIENT_LINE_MAX + 1];
+  CHECK(writeClientLine("dev:1", panel, line, sizeof(line)) > 0);
+  char head[64];
+  snprintf(head, sizeof(head), "{\"c\":\"dev:1\",\"pd\":[1,829,0,%lu,1,", (unsigned long)dayEnd(9));
+  CHECK(strncmp(line, head, strlen(head)) == 0);
+  char uid[CLIENT_ID_MAX + 1];
+  ClientPanel read;
+  memset(&read, 0, sizeof(read));
+  CHECK(readClientLine(line, uid, sizeof(uid), &read));
+  CHECK(read.owed == OWED_DROP && read.usualSunMin == 829 && read.status() == STATUS_DROPPING);
+  // Telling something else leaves it owed; telling it does not.
+  panel.told(0);
+  CHECK(panel.owed == OWED_DROP);
+  panel.told((uint8_t)~OWED_DROP);
+  CHECK(panel.owed == OWED_DROP);
+  panel.told(OWED_DROP);
+  CHECK(panel.owed == 0);
+  CHECK(panel.status() == STATUS_DROPPING);     // what is said of the panel stays
+  CHECK(panel.usualSunMin == 829);
+  // Once told it is not owed again while the dropping out lasts: not by more short days, not by
+  // a day a second time, and not by a day that arrives late.
+  CHECK(addDay(panel, 11, 266) == 0);
+  CHECK(addDay(panel, 11, 266) == 0);
+  CHECK(addDay(panel, 10, 266) == 0);
+  CHECK(panel.owed == 0);
+  CHECK(writeClientLine("dev:1", panel, line, sizeof(line)) > 0);
+  CHECK(readClientLine(line, uid, sizeof(uid), &read));
+  CHECK(read.owed == 0 && read.usualSunMin == 829);
+  // It ends, and begins again: owed again.
+  CHECK(addDay(panel, 12, 829) == 0);
+  CHECK(addDay(panel, 13, 829) == CHANGE_DROP_ENDED);
+  CHECK(panel.owed == 0);
+  for (int day = 14; day < 30; ++day) addDay(panel, day, 829);
+  CHECK(panel.owed == 0);
+  CHECK(addDay(panel, 30, 200) == 0);
+  CHECK(addDay(panel, 31, 200) == CHANGE_DROP_BEGAN);
+  CHECK(panel.owed == OWED_DROP);
+
+  // A dropping out that ends before its alert could be told owes nothing any more: there is
+  // nothing left to say.
+  CHECK(addDay(panel, 32, 829) == 0);
+  CHECK(panel.owed == OWED_DROP);               // one good day does not end it
+  CHECK(addDay(panel, 33, 829) == CHANGE_DROP_ENDED);
+  CHECK(panel.owed == 0);
+  CHECK(panel.status() == STATUS_OK);
+
+  // A day that is not kept changes nothing that is owed.
+  ClientPanel old;
+  memset(&old, 0, sizeof(old));
+  for (int day = 20; day < 27; ++day) addDay(old, day, 829);
+  addDay(old, 27, 266);
+  CHECK(addDay(old, 28, 266) == CHANGE_DROP_BEGAN);
+  for (int day = 29; day < 34; ++day) addDay(old, day, 266);
+  CHECK(old.strip.size() == STRIP_DAYS && old.owed == OWED_DROP);
+  uint8_t changes = 0xFF;
+  CHECK(!old.addDay(markOf(dayEnd(1), 1440, 829), 0, &changes));
+  CHECK(changes == 0 && old.owed == OWED_DROP);
+}
+
 // ---------------------------------------------------------------------------------------------
 // The server: what the client says of its alarm
 // ---------------------------------------------------------------------------------------------
@@ -1725,7 +1803,7 @@ static void testSay() {
 // ---------------------------------------------------------------------------------------------
 
 static bool samePanel(const ClientPanel &a, const ClientPanel &b) {
-  if (a.saidAt != b.saidAt || a.darkHours != b.darkHours || a.usualSunMin != b.usualSunMin ||
+  if (a.saidAt != b.saidAt || a.darkHours != b.darkHours || a.usualSunMin != b.usualSunMin || a.owed != b.owed ||
       a.strip.size() != b.strip.size()) {
     return false;
   }
@@ -1764,13 +1842,13 @@ static void testClientRoundTrip() {
   CHECK(read.status() == STATUS_NO_SUN);
   CHECK(read.usualSunMin == panel.usualSunMin && read.usualSunMin > 0);
 
-  // An empty panel: four numbers, and it reads back empty.
+  // An empty panel: five numbers, and it reads back empty.
   ClientPanel none;
   memset(&none, 0, sizeof(none));
   JsonDocument noneDoc;
   writeClient(none, noneDoc.to<JsonArray>());
   serializeJson(noneDoc, text, sizeof(text));
-  CHECK_TEXT(text, "[1,0,0,0]");
+  CHECK_TEXT(text, "[1,0,0,0,0]");
   CHECK(readClient(noneDoc.as<JsonArrayConst>(), &read));
   CHECK(empty(read));
   CHECK(read.status() == STATUS_NONE);
@@ -1786,27 +1864,43 @@ static bool readClientText(const char *json, ClientPanel *panel) {
 
 static void testClientRejects() {
   ClientPanel panel;
-  CHECK(readClientText("[1,829,0,1796371260,1796284800,1440,829,192,549,1796371200,1440,266,203,121]", &panel));
+  CHECK(readClientText("[1,829,0,1796371260,0,1796284800,1440,829,192,549,1796371200,1440,266,203,121]", &panel));
   CHECK(panel.strip.size() == 2);
   CHECK(panel.usualSunMin == 829);
+  CHECK(panel.owed == 0);
+  // The same with its alert still owed.
+  CHECK(readClientText("[1,829,0,1796371260,1,1796284800,1440,829,192,549,1796371200,1440,266,203,121]", &panel));
+  CHECK(panel.strip.size() == 2 && panel.usualSunMin == 829 && panel.owed == OWED_DROP);
   const char *const kBad[] = {
       "[]",
-      "[1,0,0]",
-      "[2,0,0,0]",
-      "[0,0,0,0]",
-      "[\"1\",0,0,0]",
-      "[1,-1,0,0]",
-      "[1,0,70000,0]",
-      "[1,0,0,-5]",
-      "[1,0,0,0,1796284800,1440,829,192]",
-      "[1,0,0,0,1796284800,1440,829,192,549,1796371200]",
-      "[1,0,0,0,1796284800,1440,1441,192,549]",
-      "[1,0,0,0,1796284800,1440,829,2001,549]",
-      "[1,0,0,0,1796284800,1440,829,192,70000]",
-      "[1,0,0,0,1796284800,1440,829,192.5,549]",
-      "[1,0,0,0,0,1440,829,192,549]",
-      "[1,0,0,0,1796371200,1440,829,192,549,1796284800,1440,829,192,549]",
-      "[1,0,0,0,1796284800,1440,829,192,549,1796284800,1440,829,192,549]",
+      "[1,0,0,0]",
+      "[2,0,0,0,0]",
+      "[0,0,0,0,0]",
+      "[\"1\",0,0,0,0]",
+      "[1,-1,0,0,0]",
+      "[1,0,70000,0,0]",
+      "[1,0,0,-5,0]",
+      // What is owed: a number, of the alerts this version knows, and the one for dropping out
+      // only for a panel that drops out.
+      "[1,0,0,0,-1]",
+      "[1,0,0,0,\"1\"]",
+      "[1,0,0,0,1.5]",
+      "[1,0,0,0,256]",
+      "[1,829,0,0,2,1796284800,1440,829,192,549]",
+      "[1,829,0,0,3,1796284800,1440,829,192,549]",
+      "[1,0,0,0,1]",
+      "[1,0,0,0,1,1796284800,1440,829,192,549]",
+      "[1,0,0,0,0,1796284800,1440,829,192]",
+      "[1,0,0,0,0,1796284800,1440,829,192,549,1796371200]",
+      "[1,0,0,0,0,1796284800,1440,1441,192,549]",
+      "[1,0,0,0,0,1796284800,1440,829,2001,549]",
+      "[1,0,0,0,0,1796284800,1440,829,192,70000]",
+      "[1,0,0,0,0,1796284800,1440,829,192.5,549]",
+      "[1,0,0,0,0,0,1440,829,192,549]",
+      "[1,0,0,0,0,1796371200,1440,829,192,549,1796284800,1440,829,192,549]",
+      "[1,0,0,0,0,1796284800,1440,829,192,549,1796284800,1440,829,192,549]",
+      // The layout before what is owed was kept: a day's five numbers after four, not five.
+      "[1,829,0,1796371260,1796284800,1440,829,192,549,1796371200,1440,266,203,121]",
       "{\"ver\":1}",
       "7",
   };
@@ -1817,12 +1911,13 @@ static void testClientRejects() {
     if (taken) {
       printf("  taken: %s\n", kBad[i]);
     }
-    CHECK(empty(panel) && panel.usualSunMin == 0);
+    CHECK(empty(panel) && panel.usualSunMin == 0 && panel.owed == 0);
   }
   // Fifteen days are one too many.
   JsonDocument doc;
   JsonArray arr = doc.to<JsonArray>();
   arr.add(1);
+  arr.add(0);
   arr.add(0);
   arr.add(0);
   arr.add(0);
@@ -1899,8 +1994,8 @@ static void testClientLine() {
   memset(&said, 0, sizeof(said));
   said.say(1796371260UL, 27);
   length = writeClientLine("dev:1", said, line, sizeof(line));
-  CHECK_TEXT(line, "{\"c\":\"dev:1\",\"pd\":[1,0,27,1796371260]}\n");
-  CHECK(length == 39);
+  CHECK_TEXT(line, "{\"c\":\"dev:1\",\"pd\":[1,0,27,1796371260,0]}\n");
+  CHECK(length == 41);
   CHECK(readClientLine(line, uid, sizeof(uid), &read));
   CHECK_TEXT(uid, "dev:1");
   CHECK(samePanel(read, said));
@@ -1909,7 +2004,7 @@ static void testClientLine() {
   CHECK(strlen(kLongestId) == CLIENT_ID_MAX);
   const ClientPanel widest = widestPanel();
   length = writeClientLine(kLongestId, widest, line, sizeof(line));
-  CHECK(length == 563);
+  CHECK(length == 565);
   CHECK(length <= CLIENT_LINE_MAX);
   CHECK(readClientLine(line, uid, sizeof(uid), &read));
   CHECK_TEXT(uid, kLongestId);
@@ -1941,16 +2036,16 @@ static void testClientLine() {
       "[]",
       "7",
       "{\"c\":\"dev:1\"}",
-      "{\"pd\":[1,0,27,1796371260]}",
-      "{\"c\":\"\",\"pd\":[1,0,27,1796371260]}",
-      "{\"c\":7,\"pd\":[1,0,27,1796371260]}",
-      "{\"c\":\"dev:1\",\"pd\":[1,0,0,0]}",
-      "{\"c\":\"dev:1\",\"pd\":[2,0,27,1796371260]}",
+      "{\"pd\":[1,0,27,1796371260,0]}",
+      "{\"c\":\"\",\"pd\":[1,0,27,1796371260,0]}",
+      "{\"c\":7,\"pd\":[1,0,27,1796371260,0]}",
+      "{\"c\":\"dev:1\",\"pd\":[1,0,0,0,0]}",
+      "{\"c\":\"dev:1\",\"pd\":[2,0,27,1796371260,0]}",
       "{\"c\":\"dev:1\",\"pd\":{}}",
       "{\"c\":\"dev:1\",\"pd\":7}",
-      "{\"c\":\"dev:1\",\"pd\":[1,0,27,1796371260]",
-      "{\"c\":\"dev:1\",\"pd\":[1,0,27,1796371260,1796284800,1440,829,192]}",
-      "{\"c\":\"dev:86000000000000100000000000000000000000000000\",\"pd\":[1,0,27,1796371260]}",
+      "{\"c\":\"dev:1\",\"pd\":[1,0,27,1796371260,0]",
+      "{\"c\":\"dev:1\",\"pd\":[1,0,27,1796371260,0,1796284800,1440,829,192]}",
+      "{\"c\":\"dev:86000000000000100000000000000000000000000000\",\"pd\":[1,0,27,1796371260,0]}",
       "not a line of this file",
   };
   for (size_t i = 0; i < sizeof(kBad) / sizeof(kBad[0]); ++i) {
@@ -1968,21 +2063,21 @@ static void testClientLine() {
   // An id that the caller's buffer cannot hold is not cut short.
   char small[6];
   strcpy(small, "small");
-  CHECK(!readClientLine("{\"c\":\"dev:12\",\"pd\":[1,0,27,1796371260]}", small, sizeof(small), &read));
+  CHECK(!readClientLine("{\"c\":\"dev:12\",\"pd\":[1,0,27,1796371260,0]}", small, sizeof(small), &read));
   CHECK_TEXT(small, "small");
-  CHECK(readClientLine("{\"c\":\"dev:1\",\"pd\":[1,0,27,1796371260]}", small, sizeof(small), &read));
+  CHECK(readClientLine("{\"c\":\"dev:1\",\"pd\":[1,0,27,1796371260,0]}", small, sizeof(small), &read));
   CHECK_TEXT(small, "dev:1");
   // An id longer than any the server keeps is refused, also when the caller's buffer holds it.
   char wide[64];
   strcpy(wide, "wide");
-  CHECK(!readClientLine("{\"c\":\"dev:86000000000000100000000000000000000000000000\",\"pd\":[1,0,27,1796371260]}", wide,
+  CHECK(!readClientLine("{\"c\":\"dev:86000000000000100000000000000000000000000000\",\"pd\":[1,0,27,1796371260,0]}", wide,
                         sizeof(wide), &read));
   CHECK_TEXT(wide, "wide");
-  CHECK(readClientLine("{\"c\":\"dev:8600000000000010000000000000000000000000000\",\"pd\":[1,0,27,1796371260]}", wide,
+  CHECK(readClientLine("{\"c\":\"dev:8600000000000010000000000000000000000000000\",\"pd\":[1,0,27,1796371260,0]}", wide,
                        sizeof(wide), &read));
   CHECK_TEXT(wide, kLongestId);
   // An alarm said at no time (which the server does not keep) is still something: it is read.
-  CHECK(readClientLine("{\"c\":\"dev:1\",\"pd\":[1,0,26,0]}", wide, sizeof(wide), &read));
+  CHECK(readClientLine("{\"c\":\"dev:1\",\"pd\":[1,0,26,0,0]}", wide, sizeof(wide), &read));
   CHECK(read.darkHours == 26 && read.saidAt == 0 && read.status() == STATUS_NO_SUN);
 }
 
@@ -2002,7 +2097,7 @@ static void testEmpty() {
   CHECK(!empty(panel));
   char line[CLIENT_LINE_MAX + 1];
   CHECK(writeClientLine("dev:1", panel, line, sizeof(line)) > 0);
-  CHECK_TEXT(line, "{\"c\":\"dev:1\",\"pd\":[1,0,0,0,1796371200,1440,600,192,549]}\n");
+  CHECK_TEXT(line, "{\"c\":\"dev:1\",\"pd\":[1,0,0,0,0,1796371200,1440,600,192,549]}\n");
   // The usual sun alone, which is only kept while a panel with days drops out, is nothing.
   memset(&panel, 0, sizeof(panel));
   panel.usualSunMin = 829;
@@ -2076,7 +2171,7 @@ static void testClientLines() {
   memset(text + length, 'x', 3000);
   length += 3000;
   text[length++] = '\n';
-  length += (size_t)snprintf(text + length, sizeof(text) - length, "{\"c\":\"dev:3\",\"pd\":[1,0,27,1796371260]}");
+  length += (size_t)snprintf(text + length, sizeof(text) - length, "{\"c\":\"dev:3\",\"pd\":[1,0,27,1796371260,0]}");
   CHECK(readLines(text, CLIENT_LINE_MAX + 1, &taken) == 2);
   CHECK(taken.count == 3);
   CHECK_TEXT(taken.uid[0], "dev:1");
@@ -2088,18 +2183,18 @@ static void testClientLines() {
   // A line fits a buffer that holds it with its newline and a terminating zero. With a buffer of
   // 64, that is a line of 62 characters: the id below makes it that long, and one more character
   // makes it a line too long, passed over whole, with the line after it still read.
-  const char *const kFits = "{\"c\":\"dev:0000000000000000000000001\",\"pd\":[1,0,27,1796371260]}\n";
-  const char *const kTooLong = "{\"c\":\"dev:00000000000000000000000002\",\"pd\":[1,0,27,1796371260]}\n";
+  const char *const kFits = "{\"c\":\"dev:00000000000000000000001\",\"pd\":[1,0,27,1796371260,0]}\n";
+  const char *const kTooLong = "{\"c\":\"dev:000000000000000000000002\",\"pd\":[1,0,27,1796371260,0]}\n";
   CHECK(strlen(kFits) == 63 && strlen(kTooLong) == 64);
-  snprintf(text, sizeof(text), "%s%s%s", kFits, kTooLong, "{\"c\":\"dev:3\",\"pd\":[1,0,27,1796371260]}\n");
+  snprintf(text, sizeof(text), "%s%s%s", kFits, kTooLong, "{\"c\":\"dev:3\",\"pd\":[1,0,27,1796371260,0]}\n");
   CHECK(readLines(text, 64, &taken) == 1);
   CHECK(taken.count == 2);
-  CHECK_TEXT(taken.uid[0], "dev:0000000000000000000000001");
+  CHECK_TEXT(taken.uid[0], "dev:00000000000000000000001");
   CHECK_TEXT(taken.uid[1], "dev:3");
   // With a buffer of 65 both fit.
   CHECK(readLines(text, 65, &taken) == 0);
   CHECK(taken.count == 3);
-  CHECK_TEXT(taken.uid[1], "dev:00000000000000000000000002");
+  CHECK_TEXT(taken.uid[1], "dev:000000000000000000000002");
   // A line of twice the buffer and more is one line that is not read, not two or three.
   memset(text, 'x', 200);
   snprintf(text + 200, sizeof(text) - 200, "\n%s", kFits);
@@ -2726,6 +2821,7 @@ int main() {
   testDroppingWindow();
   testDarkDaysAreNotDroppingOut();
   testLateAndRepeatedDays();
+  testOwedAlert();
   testSay();
   testClientRoundTrip();
   testClientRejects();

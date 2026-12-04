@@ -635,6 +635,12 @@ class Strip {
 static const uint8_t CHANGE_DROP_BEGAN = 0x01;
 static const uint8_t CHANGE_DROP_ENDED = 0x02;
 
+// The alerts the server still has to send for a panel (ClientPanel::owed). An alert that is said
+// once must not be lost when the server cannot send it at that moment, so it is owed, also over
+// a restart, until it is sent or there is nothing to say any more.
+static const uint8_t OWED_DROP = 0x01;  // the panel began to drop out
+static const uint8_t OWED_ALL = OWED_DROP;
+
 enum Status : uint8_t {
   STATUS_NONE = 0,      // no day yet
   STATUS_OK = 1,
@@ -650,6 +656,7 @@ struct ClientPanel {
   uint32_t saidAt;       // when the client last said whether its alarm is on, UTC seconds
   uint16_t darkHours;    // ... and for how many hours it then had no sun; 0: the alarm is off
   uint16_t usualSunMin;  // while it drops out: the usual sun it is held against; 0 otherwise
+  uint8_t owed;          // the alerts still to send (OWED_...), until told()
 
   // What the client says of its alarm at `at`, in a daily report or an alarm note: `hours`
   // without sun, 0 for none. Something said before what is held is passed over (false).
@@ -664,9 +671,11 @@ struct ClientPanel {
 
   // The day a daily report carries, with what it says of the alarm. False when the day is older
   // than all the days held (not kept). `changes` gets CHANGE_DROP_BEGAN or CHANGE_DROP_ENDED when
-  // this day, newer than every day held, begins or ends the dropping out. A day that arrives
-  // late changes nothing that is said, and neither does one that arrives a second time (a day
-  // with the end of one held: the server handled its report twice), whatever arrived between.
+  // this day, newer than every day held, begins or ends the dropping out. Its beginning is an
+  // alert that is owed (OWED_DROP) until told(); its end takes that back, as there is then
+  // nothing to say. A day that arrives late changes nothing that is said or owed, and neither
+  // does one that arrives a second time (a day with the end of one held: the server handled its
+  // report twice), whatever arrived between.
   bool addDay(const DayMark &mark, uint16_t reportedDarkHours, uint8_t *changes) {
     *changes = 0;
     const DayMark *held = strip.newest();
@@ -688,6 +697,7 @@ struct ClientPanel {
       // Days without any sun are the alarm's to report, not this rule's.
       if (shortDays - darkDays >= DROP_DAYS) {
         usualSunMin = usual;
+        owed |= OWED_DROP;
         *changes = CHANGE_DROP_BEGAN;
       }
       return true;
@@ -695,10 +705,14 @@ struct ClientPanel {
     strip.lastDays(usualSunMin, &shortDays, &darkDays, &goodDays);
     if (goodDays >= DROP_DAYS) {
       usualSunMin = 0;
+      owed &= (uint8_t)~OWED_DROP;
       *changes = CHANGE_DROP_ENDED;
     }
     return true;
   }
+
+  // The alerts in `what` were sent, or have nobody to go to.
+  void told(uint8_t what) { owed &= (uint8_t)~what; }
 
   Status status() const {
     const DayMark *newest = strip.newest();
@@ -765,12 +779,12 @@ inline uint32_t noteTime(double reported, double noteEpoch, double serverNow) {
 //
 // A client's panel in its line of the server's file of panel days (writeClientLine()): an array
 // of numbers,
-//   [version, usualSunMin, darkHours, saidAt, then for each day: end, seenMin, sunMin,
+//   [version, usualSunMin, darkHours, saidAt, owed, then for each day: end, seenMin, sunMin,
 //    maxVTenths, bestWTenths]
 // CLIENT_JSON_MAX characters at the most (testSizes()). An array, not objects, because the
 // server writes the lines of up to 20 clients from one buffer.
 static const uint8_t CLIENT_VERSION = 1;
-static const size_t CLIENT_HEAD = 4;
+static const size_t CLIENT_HEAD = 5;
 static const size_t CLIENT_PER_DAY = 5;
 static const size_t CLIENT_JSON_MAX = 512;
 
@@ -783,6 +797,7 @@ inline void writeClient(const ClientPanel &panel, JsonArray out) {
   out.add(panel.usualSunMin);
   out.add(panel.darkHours);
   out.add(panel.saidAt);
+  out.add(panel.owed);
   for (uint8_t i = 0; i < panel.strip.size(); ++i) {
     const DayMark &m = panel.strip.at(i);
     out.add(m.end);
@@ -802,7 +817,7 @@ inline bool readClient(JsonArrayConst in, ClientPanel *panel) {
     return false;
   }
   if (!in[0].is<int>() || in[0].as<int>() != CLIENT_VERSION || !in[1].is<uint16_t>() || !in[2].is<uint16_t>() ||
-      !in[3].is<uint32_t>()) {
+      !in[3].is<uint32_t>() || !in[4].is<uint8_t>()) {
     return false;
   }
   ClientPanel read;
@@ -810,6 +825,11 @@ inline bool readClient(JsonArrayConst in, ClientPanel *panel) {
   read.usualSunMin = in[1].as<uint16_t>();
   read.darkHours = in[2].as<uint16_t>();
   read.saidAt = in[3].as<uint32_t>();
+  read.owed = in[4].as<uint8_t>();
+  // Only alerts this version knows, and the one for dropping out only while the panel does.
+  if ((read.owed & (uint8_t)~OWED_ALL) != 0 || ((read.owed & OWED_DROP) != 0 && read.usualSunMin == 0)) {
+    return false;
+  }
   uint32_t before = 0;
   for (size_t i = CLIENT_HEAD; i < size; i += CLIENT_PER_DAY) {
     if (!in[i].is<uint32_t>() || !in[i + 1].is<uint16_t>() || !in[i + 2].is<uint16_t>() ||
@@ -1078,7 +1098,7 @@ inline bool describeAttention(const ClientPanel &panel, char *out, size_t size) 
   }
 }
 
-// The email alert when a panel begins to drop out (CHANGE_DROP_BEGAN).
+// The email alert when a panel begins to drop out (CHANGE_DROP_BEGAN, owed as OWED_DROP).
 inline void describeDropAlert(const ClientPanel &panel, const char *site, char *out, size_t size) {
   if (size == 0) {
     return;
