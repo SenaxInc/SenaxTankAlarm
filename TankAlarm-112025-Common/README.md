@@ -103,7 +103,7 @@ Battery voltage monitoring sourced from the SunSaver MPPT (Modbus RS-485) or an 
 - `getBatteryStateDescription()` - User-friendly battery state description
 
 **Features:**
-- Per-boot running min/max voltage included in the daily report
+- Running min/max voltage since the last daily report, included in the daily report
 - Low / critical / high / recovery alerts (suppressed when MPPT is the active source so the
   alert path does not duplicate `solarCharger.alertOnLowBattery`)
 - Daily-report battery section tagged with the active source (`battery.src`)
@@ -119,6 +119,20 @@ Battery voltage monitoring sourced from the SunSaver MPPT (Modbus RS-485) or an 
 - External voltage divider (R1 high-side, R2 low-side) on an Opta analog input for the Vin divider source
 
 With neither source enabled, battery voltage is unknown and battery alerts / daily-report battery section are skipped.
+
+### TankAlarm_PanelDay.h
+The watch on the solar panel itself: whether it still gives power, poll by poll, day by day and over two weeks. It needs ArduinoJson, so the client and the server include it themselves, and it has no Arduino dependency, so `tests/host/panel_day` runs it on a PC.
+- `sunOn()` - The sun test for one poll of the SunSaver MPPT: the panel is at least 1 V above the battery, or at least 0.2 A is going into the battery. Both voltages are read on the same scale, so the test does not depend on it
+- `Watch` - The client's side, fed every poll that succeeded: the day's figures from one daily report to the next (the minutes that polls covered, the minutes of them with sun, the panel's highest voltage and the best charging power), and the time without steady sun, which counts only time that polls covered. After 26 hours of it (`DARK_ALERT_SEC`) it asks for a solar alarm, `panel_dark`, again every 24 hours while it lasts, and for `panel_ok` once polls have shown sun for 10 minutes in a row
+- `writeDay()`, `writeAlert()` - The day in the daily report (`solar.panel`), and the alarm note
+- `writeState()`, `readState()` - The day so far and the time without sun, in the client's flash, so that a restart loses neither
+- `ClientPanel`, `Strip` - The server's side: a mark of each of a client's last 14 days (`STRIP_DAYS`), and what the client last said of its alarm. `addDay()` takes the day a daily report carries and says when the panel begins or stops dropping out: on 2 of the last 3 days it showed sun for less than 60% of what is usual for it. Neither struct has a constructor, so the server's table of clients is still cleared and moved as plain memory
+- `noteTime()` - The time a note stands for: the client's own, unless that is no time or is ahead of the time the note reached Notehub
+- `writeClientLine()`, `readClientLine()`, `readClientLines()` - The server's file of them, `/panel_days.ndjson`, one line per client of `CLIENT_LINE_MAX` characters at the most, read a line at a time. A line that is damaged, cut short or too long is passed over, and the others still load
+- `writeStatus()` - What the site page makes each client's panel badge of
+- `describeAlert()`, `describeAttention()`, `describeDropAlert()` - The words of the text message, of the daily email's solar panel lines and of the email alert
+
+**Not seen by it:** a panel that has lost part of its power but still fills the battery by mid-morning looks like a healthy one, because a full battery, not the panel, then sets the current.
 
 ## Example
 

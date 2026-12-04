@@ -431,7 +431,7 @@ Morningstar uses the older convention where their Terminal A is the inverting/ne
 | `batteryLowV` | `11.8` | Low voltage warning threshold (12V AGM) |
 | `batteryCriticalV` | `11.5` | Critical voltage alarm threshold |
 | `batteryHighV` | `14.8` | High voltage (overcharge) threshold |
-| `alertOnLow` | `true` | Send alerts for low battery |
+| `alertOnLow` | `true` | Send alerts for low battery, and for a solar panel without sun (see Solar panel watch) |
 | `alertOnFault` | `true` | Send alerts for charger faults |
 | `alertOnCommFail` | `false` | Alert on RS-485 communication failure |
 | `includeInDaily` | `true` | Include solar data in daily report |
@@ -469,6 +469,7 @@ When `includeInDaily` is enabled, the daily report includes:
 - Amp-hours charged today
 - Health status (battery OK, communication OK)
 - Any active faults or alarms
+- The solar panel's day (`solar.panel`): the minutes that polls covered, the minutes of them with sun on the panel, the panel's highest voltage and the best charging power
 
 **Example Alert Message:**
 
@@ -523,6 +524,20 @@ Action: Check solar panel connections and battery
 | No data in daily | Verify `includeInDaily` is true |
 | No alerts | Check `alertOnLow` and `alertOnFault` settings |
 
+#### Solar panel watch
+
+A panel that stops giving power used to show only weeks later, as a flat battery: the daily report carries the panel's voltage as it is when the report is built, which is at night. So the client judges every poll of the SunSaver MPPT that succeeds. There is sun on the panel when the panel reads at least 1 V above the battery, or at least 0.2 A is going into the battery. Both voltages come from the controller on the same scale, so the test does not depend on that scale.
+
+- **The day's figures**, from one daily report to the next, go to the server in the daily report's solar block (`solar.panel`, so `includeInDaily` has to be on): the minutes that polls covered, the minutes of them with sun, the panel's highest voltage and the best charging power.
+- **No sun for 26 hours** of polls sends a solar alarm, `panel_dark`, again every 24 hours while it lasts, and `panel_ok` once polls have shown sun for 10 minutes in a row. Only time that polls covered counts: hours in which the client was off, or its RS-485 link was down, neither raise the alarm nor end it. The server sends the alarm as a text message and an email when `alertOnLow` is on, and shows it on the site page either way.
+- **On the server**, the site page shows a panel badge for each client, and the daily email lists the panels that need a look. The server keeps each client's last 14 days, and sends an email alert when a panel drops out: on 2 of the last 3 days it showed sun for less than 60% of what is usual for it.
+
+The alarm's text says what the panel's input read, which narrows the cause down. Close to 0 V is an open fuse, breaker or cable, or a covered panel. Some volts below the battery suggest a panel that has lost part of its cells. Sun in short bursts suggests a loose connection. A dead panel, an open circuit and a panel under snow cannot be told apart from the readings.
+
+**Not detected:** a panel that has lost part of its power but still fills the battery by mid-morning. A full battery, not the panel, then sets the charge current.
+
+The code is in [TankAlarm-112025-Common/src/TankAlarm_PanelDay.h](../TankAlarm-112025-Common/src/TankAlarm_PanelDay.h), and `tests/host/panel_day` runs it on a PC.
+
 #### Known gaps in fault detection
 
 The SunSaver MPPT status / fault / alarm registers at `0x002B`, `0x002C`, `0x002E` were not
@@ -540,6 +555,7 @@ The alerts that **ARE** still produced from verified electrical readings:
 | `SOLAR_ALERT_BATTERY_HIGH` | `batteryVoltage > highVoltage` | live ADC block |
 | `SOLAR_ALERT_NO_CHARGE` | daylight detected + zero charge current for 3 consecutive polls | live ADC block |
 | `SOLAR_ALERT_COMM_FAILURE` | Modbus link dead | transport |
+| `panel_dark`, `panel_ok` (solar panel watch) | no steady sun on the panel for 26 hours of polls, and its end | live ADC block |
 
 Failure modes that are **NOT** currently surfaced (would require status / fault / alarm
 register verification first):
@@ -575,7 +591,7 @@ The server's Client Configuration page exposes a single **Voltage Monitor** drop
 
 - Real-time voltage tracking from the active source
 - Low / critical / high / recovery alerts (suppressed when the active source is MPPT, so the alert path does not duplicate `solarCharger.alertOnLowBattery`)
-- Per-boot running min/max voltage in the daily report
+- Running min/max voltage since the last daily report, in the daily report
 - Source identifier (`mppt` / `vin-divider`) emitted on telemetry (`vs`) and the daily-report `battery.src`
 
 **What `batteryMonitor` no longer provides** (was previously sourced from the Notecard's trend window; removed with Fix 11):
@@ -623,7 +639,7 @@ When `includeInDailyReport` is enabled and a valid voltage was sampled:
 
 - `v` — current battery voltage
 - `src` — active source identifier (`"mppt"` | `"vin-divider"`)
-- `vMin`, `vMax` — running min/max across the current boot session
+- `vMin`, `vMax` — running min/max since the last daily report
 
 **Example Alert Message:**
 

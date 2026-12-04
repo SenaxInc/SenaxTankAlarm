@@ -68,6 +68,9 @@
 #include <memory>
 #include <math.h>
 #include <string.h>
+// The solar panel's watch: the day's panel figures and the time without sun (host-tested in
+// tests/host/panel_day). It needs ArduinoJson, so the Common header does not include it.
+#include <TankAlarm_PanelDay.h>
 
 // POSIX-compliant standard library headers
 #include <stdio.h>
@@ -883,6 +886,16 @@ static unsigned long gLastBatteryAlarmMillis = 0;
 static BatteryAlertType gLastBatteryAlert = BATTERY_ALERT_NONE;
 static float gLastBatteryAlertVoltage = 0.0f;
 
+// The solar panel's watch (TankAlarm_PanelDay.h), fed every solar poll that succeeded. It keeps
+// the day's panel figures for the daily report, and the time without steady sun, which becomes
+// the "panel_dark" solar alarm after 26 hours. Its flash copy lets both outlast a restart.
+#ifndef PANEL_DAY_FILE
+#define PANEL_DAY_FILE "/cfg/panel_day.json"
+#endif
+#define PANEL_DAY_SAVE_INTERVAL_MS 3600000UL  // the flash copy is written once an hour
+static panelday::Watch gPanelWatch;
+static unsigned long gPanelDaySavedMillis = 0;  // when the flash copy was last written, or tried
+
 // Analog Vin voltage divider monitoring
 static float gVinVoltage = 0.0f;          // Last reading from voltage divider (actual battery V)
 static unsigned long gLastVinPollMillis = 0;
@@ -1502,6 +1515,12 @@ static void sendSerialAck(const char *status);
 static void evaluateUnload(uint8_t idx);
 static void sendUnloadEvent(uint8_t idx, float peakInches, float currentValue, double peakEpoch);
 static void sendSolarAlarm(SolarAlertType alertType);
+static void notePanelPoll();
+static void sendPanelAlarm(const panelday::Change &change);
+static void appendPanelDayToDaily(JsonDocument &doc);
+static void finishPanelDay();
+static void loadPanelDay();
+static bool savePanelDay();
 static void logSolarHardwareTestHeartbeat(unsigned long now);
 static void logSolarPollSnapshot(unsigned long now, SolarAlertType alertType);
 static bool appendSolarDataToDaily(JsonDocument &doc);
@@ -1854,6 +1873,9 @@ void setup() {
     // Do initial poll
     pollBatteryVoltage(gBatteryData, gConfig.batteryMonitor);
   }
+
+  // The solar panel's day so far and its time without sun, as they were before the restart.
+  loadPanelDay();
 
   // Initialize analog Vin voltage divider monitoring
   if (gConfig.vinMonitor.enabled) {
@@ -2349,6 +2371,9 @@ void loop() {
         gLastSolarAlert = SOLAR_ALERT_NONE;  // Clear last alert state
       }
 
+      // The panel's watch takes every poll that succeeded, and sends its own alarm.
+      notePanelPoll();
+
       // Optional serial output for hardware bring-up.
       logSolarPollSnapshot(now, alert);
     }
@@ -2542,6 +2567,8 @@ void loop() {
 
     if (reportDue) {
       sendDailyReport();
+      // The panel's day ends with the report, whose solar block carried its figures.
+      finishPanelDay();
       gSolarOnlyLastReportEpoch = currentEpoch();
       if (isSolarOnlyActive()) {
         saveSolarStateToFlash();  // Persist last report epoch across power cycles
@@ -7465,6 +7492,160 @@ static bool appendSolarDataToDaily(JsonDocument &doc) {
 }
 
 // ============================================================================
+// The solar panel's watch (TankAlarm_PanelDay.h)
+// ============================================================================
+
+// After each solar poll: one that succeeded goes to the panel's watch, which says when the panel
+// has shown no steady sun for 26 hours of polls, every 24 hours while that lasts, and when the
+// sun is back. The watch goes to flash once an hour, and at once when it says something, so
+// that a restart neither sends an alarm twice nor loses one.
+static void notePanelPoll() {
+  const SolarData &data = gSolarManager.getData();
+  if (!data.lastPollOk) {
+    return;
+  }
+  // A poll stands for the time since the one before, up to twice the poll interval.
+  gPanelWatch.setPollInterval((uint32_t)gConfig.solarCharger.pollIntervalSec * 1000UL);
+  panelday::Sample sample;
+  sample.batteryVolts = data.batteryVoltage;
+  sample.panelVolts = data.arrayVoltage;
+  sample.chargeAmps = data.chargeCurrent;
+  const panelday::Change change = gPanelWatch.addPoll((uint32_t)data.lastReadMillis, sample);
+  if (change.event != panelday::EVENT_NONE) {
+    savePanelDay();
+    sendPanelAlarm(change);
+  } else if ((unsigned long)(millis() - gPanelDaySavedMillis) >= PANEL_DAY_SAVE_INTERVAL_MS) {
+    savePanelDay();
+  }
+}
+
+// The panel's alarm, as a solar alarm note: "panel_dark" after 26 hours without steady sun and
+// every 24 hours while that lasts, "panel_ok" when the sun is back. The server sends a text for
+// it when "se" is set, which follows the low-battery setting: whoever is told of a flat battery
+// is told of the dead panel that comes weeks before it. In CRITICAL_HIBERNATE the first alarm
+// and "panel_ok" still go out, as each is sent once; the daily repeats are left out, as the
+// other solar alarms are, to save power.
+static void sendPanelAlarm(const panelday::Change &change) {
+  if (change.event == panelday::EVENT_STILL_DARK && gPowerState == POWER_STATE_CRITICAL_HIBERNATE) {
+    return;
+  }
+  const SolarData &data = gSolarManager.getData();
+
+  JsonDocument doc;
+  JsonObject note = doc.to<JsonObject>();
+  note["c"] = gDeviceUID;
+  note["s"] = gConfig.siteName;
+  note["y"] = "solar";
+  note["t"] = noteEpochMinute(currentEpoch());
+  if (!panelday::writeAlert(change, note)) {
+    return;
+  }
+  note["bv"] = roundTo(data.batteryVoltage, 2);
+  note["av"] = roundTo(data.arrayVoltage, 2);
+  note["ic"] = roundTo(data.chargeCurrent, 2);
+  if (gConfig.solarCharger.alertOnLowBattery) {
+    note["se"] = true;
+  }
+  if (doc.overflowed()) {
+    return;  // out of memory: a note that lacks a part would say something else
+  }
+
+  char logMsg[128];
+  if (change.event == panelday::EVENT_BACK) {
+    snprintf(logMsg, sizeof(logMsg), "Solar panel: sun again after %lu h (panel %.2fV)",
+             (unsigned long)(change.darkSec / 3600UL), data.arrayVoltage);
+  } else {
+    snprintf(logMsg, sizeof(logMsg), "Solar panel: no sun for %lu h (panel %.2fV at most, battery %.2fV)",
+             (unsigned long)(change.darkSec / 3600UL), change.panelMaxV, data.batteryVoltage);
+  }
+  Serial.println(logMsg);
+  addSerialLog(logMsg);
+
+  publishNote(ALARM_FILE, doc, true);
+}
+
+// The panel's day so far, into the daily report's solar block as "panel": the minutes covered
+// by polls, the minutes of them with sun, the highest voltage and the best power.
+// sendDailyReport() calls this once appendSolarDataToDaily() has made that block. A link that
+// is down has its block too, and the figures then cover the part of the day it was up. Left
+// out of a report without a solar block, and until polls have covered some of the day:
+// figures of nothing would read as a day without sun.
+static void appendPanelDayToDaily(JsonDocument &doc) {
+  const panelday::Day &day = gPanelWatch.today();
+  JsonObject solar = doc["solar"].as<JsonObject>();
+  if (day.seenSec == 0 || solar.isNull()) {
+    return;
+  }
+  panelday::writeDay(day, gPanelWatch.alert(), gPanelWatch.darkSec(), solar["panel"].to<JsonObject>());
+}
+
+// The panel's day ends with the daily report, also when none was built (no monitor reports
+// daily): the next day starts from nothing. The time without sun runs on.
+static void finishPanelDay() {
+  if (!gConfig.solarCharger.enabled) {
+    return;
+  }
+  gPanelWatch.finishDay();
+  savePanelDay();
+}
+
+// The watch as it was before the restart, from flash. No copy (a first start, or a flash that
+// lost its files) or one that cannot be read: the day and the time without sun start from
+// nothing. The copy is not on the list of recoverOrphanedTmpFiles(): only its very first write,
+// cut short before the rename, leaves it in its .tmp alone, and that costs an hour at the most.
+static void loadPanelDay() {
+#if defined(POSIX_FILE_IO_AVAILABLE)
+  if (!isStorageAvailable()) {
+    return;
+  }
+  FILE *file = fopen(PANEL_DAY_FILE, "r");
+  if (file == nullptr) {
+    return;
+  }
+  char buf[panelday::STATE_JSON_MAX + 1];
+  const size_t len = fread(buf, 1, sizeof(buf) - 1, file);
+  const bool failed = ferror(file) != 0;
+  fclose(file);
+  buf[len] = '\0';
+  JsonDocument doc;
+  if (failed || deserializeJson(doc, buf) != DeserializationError::Ok ||
+      !panelday::readState(doc.as<JsonObjectConst>(), &gPanelWatch)) {
+    Serial.println(F("Solar panel: the flash copy could not be read, so its day starts from nothing"));
+    addSerialLog("Solar panel: flash copy unreadable, day starts from nothing");
+    return;
+  }
+  Serial.print(F("Solar panel: restored, "));
+  Serial.print(gPanelWatch.today().seenSec / 60UL);
+  Serial.print(F(" min of the day so far, "));
+  Serial.print(gPanelWatch.darkSec() / 3600UL);
+  Serial.println(gPanelWatch.alert() ? F(" h without sun (alarm on)") : F(" h without sun"));
+#endif
+}
+
+// The watch, to flash. A write that fails is tried again an hour later.
+static bool savePanelDay() {
+  gPanelDaySavedMillis = millis();
+#if defined(POSIX_FILE_IO_AVAILABLE)
+  if (!isStorageAvailable()) {
+    return false;
+  }
+  JsonDocument doc;
+  panelday::writeState(gPanelWatch, doc.to<JsonObject>());
+  if (doc.overflowed()) {
+    return false;  // out of memory: it would still serialize, without what did not fit
+  }
+  char buf[panelday::STATE_JSON_MAX + 2];
+  const size_t len = serializeJson(doc, buf, sizeof(buf));
+  if (len == 0 || len > panelday::STATE_JSON_MAX) {
+    return false;
+  }
+  return tankalarm_posix_write_file_atomic(PANEL_DAY_FILE, buf, len);
+#else
+  return false;
+#endif
+}
+
+// ============================================================================
 // Battery Voltage Monitoring Functions
 // Source-agnostic: reads voltage from getEffectiveBatteryVoltage() (SunSaver MPPT preferred,
 // analog Vin divider as fallback). Notecard card.voltage is never used (Fix 11).
@@ -7478,7 +7659,8 @@ static bool appendSolarDataToDaily(JsonDocument &doc) {
  * card.voltage is the regulated ~5V DC-DC rail (not the 12V battery) and so was unusable.
  * This function now reads getEffectiveBatteryVoltage(), which honors strict priority
  * MPPT > Vin divider (Fix 9). Trend statistics (weekly/monthly/SOC) that the Notecard used
- * to provide are not reconstructed in firmware; running min/max are tracked across this boot.
+ * to provide are not reconstructed in firmware; running min/max are tracked since the last
+ * daily report.
  */
 static bool pollBatteryVoltage(BatteryData &data, const BatteryConfig &cfg) {
   float v = getEffectiveBatteryVoltage();
@@ -7500,8 +7682,9 @@ static bool pollBatteryVoltage(BatteryData &data, const BatteryConfig &cfg) {
   data.usbPowered = false;
   data.uptimeMinutes = (uint32_t)(millis() / 60000UL);
 
-  // Running min/max across this boot. voltageMin starts at 0 (memset) which would otherwise
-  // permanently win the min comparison — seed it on first valid sample.
+  // Running min/max since the last daily report (sendDailyReport() sets both to 0 once a report
+  // has gone out). voltageMin starts at 0 (memset) which would otherwise permanently win the min
+  // comparison — seed it on first valid sample.
   if (data.voltageMin <= 0.0f || data.voltage < data.voltageMin) {
     data.voltageMin = data.voltage;
   }
@@ -8466,6 +8649,8 @@ static void sendDailyReport() {
       // getEffectiveBatteryVoltage() and never touches the Notecard, so it is safe to run
       // on all platforms (the previous Fix 10 Opta compile guard is no longer needed).
       appendBatteryDataToDaily(doc);
+      // The solar panel's day, into the solar block that appendSolarDataToDaily() made
+      appendPanelDayToDaily(doc);
       // Include power conservation state in daily report
       if (gPowerState != POWER_STATE_NORMAL) {
         JsonObject powerObj = doc["power"].to<JsonObject>();
@@ -8586,6 +8771,11 @@ static void sendDailyReport() {
   // block is a windowed 24-hour total instead of lifetime-since-boot. Matches the
   // adjacent I2C error reset pattern.
   gSolarManager.resetModbusErrorStats();
+  // The battery's lowest and highest voltage (solar bvMin/bvMax, battery vMin/vMax) start over
+  // with the next reading too, so that each report covers its own day and not the time since boot.
+  gSolarManager.resetDailyStats();
+  gBatteryData.voltageMin = 0.0f;
+  gBatteryData.voltageMax = 0.0f;
 }
 
 static bool appendDailyMonitor(JsonDocument &doc, JsonArray &array, uint8_t monitorIndex, size_t payloadLimit) {

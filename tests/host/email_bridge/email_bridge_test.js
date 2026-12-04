@@ -393,6 +393,58 @@ try {
   checkEq('(h) one email in total', br.sent.length, 1);
 }
 
+// (t) the daily shape with the solar panels that need a look: their lines follow the levels, under
+// "Solar panels:", by site, else by client. How a level's own line reads is case (i)'s to check:
+// here the levels are what the same sensors give without panels.
+{
+  const br = makeBridge(source);
+  const silas = [{ client: 'dev:2', site: 'Silas', label: 'Cox Wellhead', sensorIndex: 1, levelInches: 43.8,
+                   alarm: false, alarmType: 'clear' }];
+  const north = [{ client: 'dev:3', site: 'North', label: 'Tank 2', sensorIndex: 2, levelInches: 10, alarm: false }];
+  checkEq('(t) daily without panels ok', br.post(routed('ev-1498', {
+    to: 'ops@example.com', subject: 'Daily Sensor Summary', id: 'dev:1-1796371080-15', sensors: silas,
+  })), 'ok');
+  checkEq('(t) second daily without panels ok', br.post(routed('ev-1499', {
+    to: 'ops@example.com', subject: 'Daily Sensor Summary', id: 'dev:1-1796371140-16', sensors: north,
+  })), 'ok');
+  const silasLevels = String((br.sent[0] || {}).body);
+  const northLevels = String((br.sent[1] || {}).body);
+  checkEq('(t) the levels alone name the site and the reading',
+          /Silas.*43\.8/.test(silasLevels) && /North.*10/.test(northLevels), true);
+  checkEq('(t) the levels alone say nothing of panels', (silasLevels + northLevels).indexOf('Solar panels') < 0, true);
+
+  checkEq('(t) daily with panels ok', br.post(routed('ev-1500', {
+    to: 'ops@example.com', subject: 'Daily Sensor Summary - 2026-12-04', id: 'dev:1-1796371200-17',
+    sensors: silas,
+    panels: [
+      { client: 'dev:2', site: 'Silas', text: 'no sun on the solar panel for 31 h' },
+      { client: 'dev:4', text: 'the solar panel drops out: sun on it for 4.4 h in the last day, 13.8 h is usual' },
+    ],
+  })), 'ok');
+  checkEq('(t) daily body with panels', (br.sent[2] || {}).body, [
+    silasLevels,
+    '',
+    'Solar panels:',
+    'Silas: no sun on the solar panel for 31 h',
+    'dev:4: the solar panel drops out: sun on it for 4.4 h in the last day, 13.8 h is usual',
+  ].join('\n'));
+  checkEq('(t) empty panels ok', br.post(routed('ev-1501', {
+    to: 'ops@example.com', subject: 'Daily Sensor Summary', id: 'dev:1-1796371260-18',
+    sensors: north,
+    panels: [],
+  })), 'ok');
+  checkEq('(t) empty panels add nothing', (br.sent[3] || {}).body, northLevels);
+  // A line without its text still names the site.
+  checkEq('(t) a panel line without text ok', br.post(routed('ev-1502', {
+    to: 'ops@example.com', subject: 'Daily Sensor Summary', id: 'dev:1-1796371320-19',
+    sensors: north,
+    panels: [{ client: 'dev:3', site: 'North' }],
+  })), 'ok');
+  checkEq('(t) daily body with a bare panel line', (br.sent[4] || {}).body,
+          [northLevels, '', 'Solar panels:', 'North: '].join('\n'));
+  checkEq('(t) five emails', br.sent.length, 5);
+}
+
 // (i) both body shapes render as before
 {
   const br = makeBridge(source);
