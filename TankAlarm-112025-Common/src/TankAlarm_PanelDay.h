@@ -131,7 +131,8 @@ static const uint32_t STEP_CAP_MS = 900000UL;
 static const uint32_t DARK_ALERT_SEC = 26UL * 3600UL;
 // ... which is said again this long after, while it lasts.
 static const uint32_t DARK_REPEAT_SEC = 24UL * 3600UL;
-// Steady sun: this long with sun at every poll.
+// Steady sun: sun at every poll for this long, counted from the first of them. One poll with sun
+// is never steady sun, however long ago the poll before it was.
 static const uint32_t SUN_BACK_SEC = 600UL;
 // The panel's highest voltage without sun is taken from this long into it: dusk on the last good
 // day would otherwise pass for what a dead panel reads.
@@ -176,11 +177,13 @@ struct State {
   uint32_t windowSunSec;   // Change::sunSec so far
   float windowMaxV;        // Change::panelMaxV so far
   bool alert;              // EVENT_DARK was given, and EVENT_BACK not yet
+  Change owed;             // the event that is still to be told (Watch::owed()); EVENT_NONE: none
 };
 
 class Watch {
  public:
-  Watch() : sunRunSec_(0), havePrev_(false), prevMs_(0), remainderMs_(0), stepCapMs_(STEP_CAP_MS) {
+  Watch()
+      : sunRunSec_(0), inRun_(false), havePrev_(false), prevMs_(0), remainderMs_(0), stepCapMs_(STEP_CAP_MS) {
     memset(&state_, 0, sizeof(state_));
   }
 
@@ -191,7 +194,8 @@ class Watch {
   }
 
   // After each poll that succeeded. The first poll after a start stands for no time. A sample
-  // that is not a number is passed over, as a poll that failed is.
+  // that is not a number is passed over, as a poll that failed is. An event that this gives is
+  // owed until said().
   Change addPoll(uint32_t nowMs, const Sample &s) {
     Change change;
     change.event = EVENT_NONE;
@@ -202,6 +206,8 @@ class Watch {
       return change;
     }
     uint32_t stepMs = havePrev_ ? (uint32_t)(nowMs - prevMs_) : 0;
+    // A gap: no poll before this one, or none for longer than a poll may stand for.
+    const bool gap = !havePrev_ || stepMs > stepCapMs_;
     if (stepMs > stepCapMs_) {
       stepMs = stepCapMs_;
     }
@@ -224,16 +230,20 @@ class Watch {
     day.seenSec = addCapped(day.seenSec, sec);
     if (sun) {
       day.sunSec = addCapped(day.sunSec, sec);
-      sunRunSec_ = addCapped(sunRunSec_, sec);
-    } else {
-      sunRunSec_ = 0;
+      // A run of sun is as long as the time from its first poll to this one. Its first poll adds
+      // nothing to it, whatever time that poll stands for, and neither does a poll after a gap,
+      // which starts the run over: one reading with sun after the link was down, or between
+      // polls that come far apart, must not pass for steady sun.
+      sunRunSec_ = (inRun_ && !gap) ? addCapped(sunRunSec_, sec) : 0;
     }
+    inRun_ = sun;
 
     if (sun && sunRunSec_ >= SUN_BACK_SEC) {
       // Steady sun.
       if (state_.alert) {
         change.event = EVENT_BACK;
         change.darkSec = addCapped(state_.darkSec, sec);
+        state_.owed = change;
       } else {
         change.darkSec = 0;
       }
@@ -276,6 +286,7 @@ class Watch {
     state_.sinceAlertSec = 0;
     state_.windowSunSec = 0;
     state_.windowMaxV = 0.0f;
+    state_.owed = change;
     return change;
   }
 
@@ -291,19 +302,27 @@ class Watch {
   bool alert() const { return state_.alert; }
   uint32_t darkSec() const { return state_.darkSec; }
 
-  // From the flash copy (readState()). The time of the last poll and the run of sun are not
-  // kept: millis() starts over with the client, so the first poll after it stands for no time,
-  // and steady sun has to show again.
+  // The event that is still to be told: the last one addPoll() gave, until said(). It is part of
+  // the flash copy, so that a restart between an event and its alarm does not lose the alarm.
+  // A newer event takes the place of one that was never told: what the panel does now is what
+  // has to be said. EVENT_NONE when nothing is owed.
+  const Change &owed() const { return state_.owed; }
+  // The owed event was told, or is one that is left out on purpose.
+  void said() { state_.owed = Change(); }
+
+  // From the flash copy (readState()). The time of the last poll is not kept: millis() starts
+  // over with the client. So the first poll after it stands for no time and, as after any gap,
+  // starts a run of sun over: steady sun has to show again.
   void restore(const State &state) {
     state_ = state;
-    sunRunSec_ = 0;
     havePrev_ = false;
     remainderMs_ = 0;
   }
 
  private:
   State state_;
-  uint32_t sunRunSec_;  // with sun at every poll, up to now
+  uint32_t sunRunSec_;  // from the first poll of the run of sun that is on, to the latest
+  bool inRun_;          // the last poll had sun
   bool havePrev_;
   uint32_t prevMs_;
   uint32_t remainderMs_;
@@ -360,10 +379,11 @@ inline bool writeAlert(const Change &change, JsonObject out) {
   return true;
 }
 
-// The watch's flash copy: the day so far and the time without sun, in seconds. It takes
-// STATE_JSON_MAX characters at the most (testSizes()).
+// The watch's flash copy: the day so far and the time without sun, in seconds, and the event
+// that is still to be told, while there is one ("ev", 1 to 3 as in Event, with what it says in
+// "evD", "evV" and "evS"). It takes STATE_JSON_MAX characters at the most (testSizes()).
 static const uint8_t STATE_VERSION = 1;
-static const size_t STATE_JSON_MAX = 192;
+static const size_t STATE_JSON_MAX = 256;
 
 inline void writeState(const Watch &watch, JsonObject out) {
   const State &s = watch.state();
@@ -377,6 +397,12 @@ inline void writeState(const Watch &watch, JsonObject out) {
   out["rep"] = s.sinceAlertSec;
   out["dV"] = hundredths(s.windowMaxV < VOLTS_MAX ? s.windowMaxV : VOLTS_MAX);
   out["dSun"] = s.windowSunSec;
+  if (s.owed.event != EVENT_NONE) {
+    out["ev"] = (uint8_t)s.owed.event;
+    out["evD"] = s.owed.darkSec;
+    out["evV"] = hundredths(s.owed.panelMaxV < VOLTS_MAX ? s.owed.panelMaxV : VOLTS_MAX);
+    out["evS"] = s.owed.sunSec;
+  }
 }
 
 // False, and the watch left as it was, when `in` is not a flash copy this version can read.
@@ -407,6 +433,25 @@ inline bool readState(JsonObjectConst in, Watch *watch) {
   s.windowSunSec = in["dSun"].as<uint32_t>();
   if (s.day.sunSec > s.day.seenSec || s.sinceAlertSec > s.darkSec || s.windowSunSec > s.darkSec) {
     return false;
+  }
+  // The event still to be told: a copy without "ev" owes none.
+  if (!in["ev"].isNull()) {
+    if (!in["ev"].is<int>() || !in["evD"].is<uint32_t>() || !plausibleVolts(in["evV"]) ||
+        !in["evS"].is<uint32_t>()) {
+      return false;
+    }
+    const int event = in["ev"].as<int>();
+    if (event != EVENT_DARK && event != EVENT_STILL_DARK && event != EVENT_BACK) {
+      return false;
+    }
+    s.owed.event = (Event)event;
+    s.owed.darkSec = in["evD"].as<uint32_t>();
+    s.owed.panelMaxV = in["evV"].as<float>();
+    s.owed.sunSec = in["evS"].as<uint32_t>();
+    // The sun's return is owed with the alarm off, the other two with it on.
+    if ((s.owed.event == EVENT_BACK) == s.alert || s.owed.sunSec > s.owed.darkSec) {
+      return false;
+    }
   }
   watch->restore(s);
   return true;
@@ -619,16 +664,17 @@ struct ClientPanel {
 
   // The day a daily report carries, with what it says of the alarm. False when the day is older
   // than all the days held (not kept). `changes` gets CHANGE_DROP_BEGAN or CHANGE_DROP_ENDED when
-  // this day, as the newest, begins or ends the dropping out; a day that arrives late changes
-  // nothing that is said, and neither does one that arrives a second time.
+  // this day, newer than every day held, begins or ends the dropping out. A day that arrives
+  // late changes nothing that is said, and neither does one that arrives a second time (a day
+  // with the end of one held: the server handled its report twice), whatever arrived between.
   bool addDay(const DayMark &mark, uint16_t reportedDarkHours, uint8_t *changes) {
     *changes = 0;
     const DayMark *held = strip.newest();
-    const bool isNewest = held == nullptr || mark.end >= held->end;
+    const bool isNew = held == nullptr || mark.end > held->end;
     if (!strip.add(mark)) {
       return false;
     }
-    if (!isNewest) {
+    if (!isNew) {
       return true;
     }
     say(mark.end, reportedDarkHours);

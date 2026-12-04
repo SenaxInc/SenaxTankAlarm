@@ -13867,10 +13867,6 @@ static void notePanelDay(const char *clientUid, const char *siteName, JsonObject
     Serial.println(F(" is older than the days this server keeps: not kept"));
     return;
   }
-  // Written at once: the note is deleted once it has been handled.
-  gPanelDaysDirty = true;
-  savePanelDaysIfDirty(true);
-
   char line[160];
   snprintf(line, sizeof(line), "Panel day from %s: sun for %u of %u min, %u.%u V at most, %u.%u W at best", clientUid,
            (unsigned)mark.sunMin, (unsigned)mark.seenMin, (unsigned)(mark.maxVTenths / 10),
@@ -13890,6 +13886,13 @@ static void notePanelDay(const char *clientUid, const char *siteName, JsonObject
     snprintf(line, sizeof(line), "Solar panel of %s shows its usual sun again", clientUid);
     addServerSerialLog(line, "info", "panel");
   }
+  // Written at once, and after the email: the Notecard keeps the note until its handler returns.
+  // A restart before the file is written has the report handled again, as a day this server
+  // does not hold yet, and the email goes out a second time. Written before the email, the day
+  // would be one that is held and alerts nothing a second time, so a restart between the two
+  // would lose the email.
+  gPanelDaysDirty = true;
+  savePanelDaysIfDirty(true);
 }
 
 // A client's solar alarm about its panel: "panel_dark" (no steady sun for 26 hours of polls, and

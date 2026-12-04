@@ -888,7 +888,8 @@ static float gLastBatteryAlertVoltage = 0.0f;
 
 // The solar panel's watch (TankAlarm_PanelDay.h), fed every solar poll that succeeded. It keeps
 // the day's panel figures for the daily report, and the time without steady sun, which becomes
-// the "panel_dark" solar alarm after 26 hours. Its flash copy lets both outlast a restart.
+// the "panel_dark" solar alarm after 26 hours. Its flash copy lets both outlast a restart, and
+// an alarm that was not sent yet.
 #ifndef PANEL_DAY_FILE
 #define PANEL_DAY_FILE "/cfg/panel_day.json"
 #endif
@@ -1516,7 +1517,7 @@ static void evaluateUnload(uint8_t idx);
 static void sendUnloadEvent(uint8_t idx, float peakInches, float currentValue, double peakEpoch);
 static void sendSolarAlarm(SolarAlertType alertType);
 static void notePanelPoll();
-static void sendPanelAlarm(const panelday::Change &change);
+static bool sendPanelAlarm(const panelday::Change &change);
 static void appendPanelDayToDaily(JsonDocument &doc);
 static void finishPanelDay();
 static void loadPanelDay();
@@ -7497,8 +7498,12 @@ static bool appendSolarDataToDaily(JsonDocument &doc) {
 
 // After each solar poll: one that succeeded goes to the panel's watch, which says when the panel
 // has shown no steady sun for 26 hours of polls, every 24 hours while that lasts, and when the
-// sun is back. The watch goes to flash once an hour, and at once when it says something, so
-// that a restart neither sends an alarm twice nor loses one.
+// sun is back. What it says is owed until its alarm note is made. The watch goes to flash at
+// once, with the alarm still owed, then the note is made, then the watch goes to flash again,
+// without it. A restart between the two writes therefore sends the alarm at the first poll
+// after it: a second time, if the note was already made, which is better than not at all. A
+// note that could not be built for lack of memory is tried again at the next poll. With nothing
+// to say, the watch goes to flash once an hour.
 static void notePanelPoll() {
   const SolarData &data = gSolarManager.getData();
   if (!data.lastPollOk) {
@@ -7513,8 +7518,15 @@ static void notePanelPoll() {
   const panelday::Change change = gPanelWatch.addPoll((uint32_t)data.lastReadMillis, sample);
   if (change.event != panelday::EVENT_NONE) {
     savePanelDay();
-    sendPanelAlarm(change);
-  } else if ((unsigned long)(millis() - gPanelDaySavedMillis) >= PANEL_DAY_SAVE_INTERVAL_MS) {
+  }
+  // What is owed: this poll's event, or one from before (also from before a restart) whose note
+  // is not made yet. By value, as said() clears it.
+  const panelday::Change owed = gPanelWatch.owed();
+  if (owed.event != panelday::EVENT_NONE && sendPanelAlarm(owed)) {
+    gPanelWatch.said();
+    savePanelDay();
+  }
+  if ((unsigned long)(millis() - gPanelDaySavedMillis) >= PANEL_DAY_SAVE_INTERVAL_MS) {
     savePanelDay();
   }
 }
@@ -7525,9 +7537,12 @@ static void notePanelPoll() {
 // is told of the dead panel that comes weeks before it. In CRITICAL_HIBERNATE the first alarm
 // and "panel_ok" still go out, as each is sent once; the daily repeats are left out, as the
 // other solar alarms are, to save power.
-static void sendPanelAlarm(const panelday::Change &change) {
+// True when the alarm needs no more telling: its note went to publishNote(), or it is a repeat
+// that is left out. False when the note could not be built whole, for lack of memory: the watch
+// then keeps owing the alarm, and notePanelPoll() tries again.
+static bool sendPanelAlarm(const panelday::Change &change) {
   if (change.event == panelday::EVENT_STILL_DARK && gPowerState == POWER_STATE_CRITICAL_HIBERNATE) {
-    return;
+    return true;
   }
   const SolarData &data = gSolarManager.getData();
 
@@ -7538,7 +7553,7 @@ static void sendPanelAlarm(const panelday::Change &change) {
   note["y"] = "solar";
   note["t"] = noteEpochMinute(currentEpoch());
   if (!panelday::writeAlert(change, note)) {
-    return;
+    return true;  // no event: nothing to tell
   }
   note["bv"] = roundTo(data.batteryVoltage, 2);
   note["av"] = roundTo(data.arrayVoltage, 2);
@@ -7547,7 +7562,7 @@ static void sendPanelAlarm(const panelday::Change &change) {
     note["se"] = true;
   }
   if (doc.overflowed()) {
-    return;  // out of memory: a note that lacks a part would say something else
+    return false;  // out of memory: a note that lacks a part would say something else
   }
 
   char logMsg[128];
@@ -7561,7 +7576,10 @@ static void sendPanelAlarm(const panelday::Change &change) {
   Serial.println(logMsg);
   addSerialLog(logMsg);
 
+  // The note is the Notecard's from here, or the note buffer's in flash when the Notecard does
+  // not take it. publishNote() gives no result to go by.
   publishNote(ALARM_FILE, doc, true);
+  return true;
 }
 
 // The panel's day so far, into the daily report's solar block as "panel": the minutes covered
@@ -7619,6 +7637,10 @@ static void loadPanelDay() {
   Serial.print(F(" min of the day so far, "));
   Serial.print(gPanelWatch.darkSec() / 3600UL);
   Serial.println(gPanelWatch.alert() ? F(" h without sun (alarm on)") : F(" h without sun"));
+  if (gPanelWatch.owed().event != panelday::EVENT_NONE) {
+    Serial.println(F("Solar panel: an alarm from before the restart is still to send"));
+    addSerialLog("Solar panel: alarm from before the restart still to send");
+  }
 #endif
 }
 
