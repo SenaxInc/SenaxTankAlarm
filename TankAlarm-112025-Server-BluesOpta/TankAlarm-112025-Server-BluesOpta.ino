@@ -2690,6 +2690,7 @@ static void notePanelDay(const char *clientUid, const char *siteName, JsonObject
 static bool notePanelAlarm(ClientMetadata *meta, const char *clientUid, JsonDocument &doc, double epoch,
                            panelday::Alert *alert);
 static void addPanelsToDailyEmail(JsonDocument &doc, double now);
+static void addPanelStatus(JsonObject clientObj, const ClientMetadata *meta);
 static bool sendOwedPanelAlerts(ClientMetadata &meta, const char *siteName);
 static void retryOwedPanelAlerts();
 static bool savePanelDays();
@@ -10726,9 +10727,7 @@ static void sendClientDataJson(EthernetClient &client, const String &query) {
       }
       // The solar panel, for its badge: no sun, a day without sun, dropping out or OK, with
       // the newest day's figures (panelday::writeStatus()).
-      if (meta && !panelday::empty(meta->panel)) {
-        panelday::writeStatus(meta->panel, clientObj["pan"].to<JsonObject>());
-      }
+      addPanelStatus(clientObj, meta);
       // Fix 14 (v2.0.53): Solar/RS-485 telemetry mirror. Emitted whenever any solar
       // field has been seen since server boot. Dashboard renders a status indicator
       // and tooltip from this sub-object.
@@ -10889,6 +10888,11 @@ static void sendClientDataJson(EthernetClient &client, const String &query) {
       JsonObject clientObj = clientsArr.add<JsonObject>();
       clientObj["c"] = snap.uid;
       clientObj["s"] = snap.site;
+      // Its solar panel all the same: a client sends its panel's days and alarms whether or not
+      // the server holds a sensor record of it (it holds none of a client set up without
+      // monitors, or once it has pruned the client's records), and without this the client's
+      // card would show no badge while its panel alarm is on.
+      addPanelStatus(clientObj, findClientMetadata(snap.uid));
       clientObj["a"] = false;
       clientObj["u"] = 0.0;
       clientObj["tc"] = 0;
@@ -13997,6 +14001,15 @@ static bool notePanelAlarm(ClientMetadata *meta, const char *clientUid, JsonDocu
     savePanelDaysIfDirty(true);
   }
   return true;
+}
+
+// The solar panel of a client in the client list ("pan"), from which the dashboard and the site
+// page draw its badge. Nothing for a client without metadata, or whose panel the server has
+// heard nothing of.
+static void addPanelStatus(JsonObject clientObj, const ClientMetadata *meta) {
+  if (meta && !panelday::empty(meta->panel)) {
+    panelday::writeStatus(meta->panel, clientObj["pan"].to<JsonObject>());
+  }
 }
 
 // The solar panels that need a look, for the daily email: {client, site, text} for each client

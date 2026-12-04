@@ -1098,22 +1098,28 @@ inline bool describeAttention(const ClientPanel &panel, char *out, size_t size) 
   }
 }
 
-// The email alert when a panel begins to drop out (CHANGE_DROP_BEGAN, owed as OWED_DROP).
+// The email alert when a panel begins to drop out (CHANGE_DROP_BEGAN, owed as OWED_DROP). It
+// gives the newest day's sun only when that day was judged, as describeAttention() does: the
+// newest day need not be one of the short ones. A day that the client's polls covered too little
+// of can begin the dropping out (after a short day that arrived late), and one can arrive while
+// the alert is still owed.
 inline void describeDropAlert(const ClientPanel &panel, const char *site, char *out, size_t size) {
   if (size == 0) {
     return;
   }
   const unsigned usual = hoursTenths(panel.usualSunMin);
   const DayMark *newest = panel.strip.newest();
-  unsigned last = 0;
+  char lastDay[32];  // 25 characters at most
+  lastDay[0] = '\0';
   if (newest != nullptr && judged(*newest)) {
-    last = hoursTenths(sunPerDay(*newest));
+    const unsigned last = hoursTenths(sunPerDay(*newest));
+    snprintf(lastDay, sizeof(lastDay), " (%u.%u h in the last day)", last / 10U, last % 10U);
   }
   const int written = snprintf(out, size,
                                "%s: the solar panel is dropping out. On 2 of the last 3 days it showed sun for less than "
-                               "%u%% of the usual %u.%u h a day (%u.%u h in the last day). Cloud alone should not do this: "
+                               "%u%% of the usual %u.%u h a day%s. Cloud alone should not do this: "
                                "look for a loose or corroded connection, a failing panel or new shade.",
-                               site, (unsigned)DROP_PERCENT, usual / 10U, usual % 10U, last / 10U, last % 10U);
+                               site, (unsigned)DROP_PERCENT, usual / 10U, usual % 10U, lastDay);
   if (!fits(written, size)) {
     snprintf(out, size, "%s: the solar panel is dropping out", site);
   }

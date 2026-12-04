@@ -2574,12 +2574,52 @@ static void testAttentionTexts() {
   CHECK_TEXT(text, "the solar panel drops out: sun on it for 6.0 h in the last day, 13.8 h is usual");
   describeDropAlert(panel, "Silas", alertText, sizeof(alertText));
   CHECK(strstr(alertText, "(6.0 h in the last day)") != nullptr);
-  // The newest day was not judged: the usual figure alone.
+  // The newest day was not judged (a day arrived while the alert was still owed): the usual
+  // figure alone, in both. Nothing is known of that day's sun, so nothing is said of it.
   addDay(panel, 10, 100, 700);
   describeDropAlert(panel, "Silas", alertText, sizeof(alertText));
-  CHECK(strstr(alertText, "(0.0 h in the last day)") != nullptr);
+  CHECK_TEXT(alertText,
+             "Silas: the solar panel is dropping out. On 2 of the last 3 days it showed sun for less than 60% of the "
+             "usual 13.8 h a day. Cloud alone should not do this: look for a loose or corroded connection, a failing "
+             "panel or new shade.");
+  CHECK(strstr(alertText, "in the last day") == nullptr);
   CHECK(describeAttention(panel, text, sizeof(text)));
   CHECK_TEXT(text, "the solar panel drops out: 13.8 h of sun a day is usual");
+  // A day of no polls at all is not one with no sun either.
+  addDay(panel, 10, 0, 0);
+  CHECK(panel.usualSunMin > 0 && panel.strip.newest()->seenMin == 0);
+  describeDropAlert(panel, "Silas", alertText, sizeof(alertText));
+  CHECK(strstr(alertText, "in the last day") == nullptr);
+  CHECK(strstr(alertText, "usual 13.8 h a day. Cloud") != nullptr);
+  {
+    // The dropping out can begin with a day that was not judged: a short day, then the short day
+    // before it (late: it changes nothing by itself), then a day of 11 hours covered. The alert
+    // it then owes says nothing of that day's sun.
+    ClientPanel late;
+    memset(&late, 0, sizeof(late));
+    for (int day = 0; day < 7; ++day) addDay(late, day, 829);
+    CHECK(addDay(late, 8, 266) == 0);
+    CHECK(addDay(late, 7, 266) == 0);
+    CHECK(late.usualSunMin == 0 && late.owed == 0);
+    CHECK(addDay(late, 9, 600, 660) == CHANGE_DROP_BEGAN);
+    CHECK(late.owed == OWED_DROP && !judged(*late.strip.newest()));
+    describeDropAlert(late, "Silas", alertText, sizeof(alertText));
+    CHECK_TEXT(alertText,
+               "Silas: the solar panel is dropping out. On 2 of the last 3 days it showed sun for less than 60% of "
+               "the usual 13.8 h a day. Cloud alone should not do this: look for a loose or corroded connection, a "
+               "failing panel or new shade.");
+    // The next day is judged, and is said.
+    CHECK(addDay(late, 10, 250) == 0);
+    describeDropAlert(late, "Silas", alertText, sizeof(alertText));
+    CHECK(strstr(alertText, "usual 13.8 h a day (4.2 h in the last day). Cloud") != nullptr);
+  }
+  {
+    // With no day at all (never so when an alert is owed) there is no last day to tell of.
+    ClientPanel none;
+    memset(&none, 0, sizeof(none));
+    describeDropAlert(none, "Silas", alertText, sizeof(alertText));
+    CHECK(strstr(alertText, "usual 0.0 h a day. Cloud") != nullptr);
+  }
 
   uint8_t changes = 0;
   panel.addDay(markOf(dayEnd(11), 1440, 3, 104, 0), 0, &changes);
