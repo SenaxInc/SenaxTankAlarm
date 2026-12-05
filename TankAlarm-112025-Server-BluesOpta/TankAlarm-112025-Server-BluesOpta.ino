@@ -51,6 +51,9 @@
 #include <errno.h>
 #include <sys/types.h>
 #include <vector>
+// Each client's solar panel, day by day, from its daily reports and its panel alarms (it needs
+// ArduinoJson, so TankAlarm_Common.h does not include it; host-tested in tests/host/panel_day)
+#include <TankAlarm_PanelDay.h>
 
 #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
   #include "netsocket/NetworkInterface.h"
@@ -146,6 +149,14 @@
 
 #ifndef SENSOR_REGISTRY_PATH
 #define SENSOR_REGISTRY_PATH "/sensor_registry.json"
+#endif
+
+// Each client's solar panel days (see gPanelClients[]): a line of JSON for each client
+// (panelday::writeClientLine()), so that the file is read and written a client at a time. It is
+// kept beside the metadata cache and not in it: that cache is read in one piece and refused
+// when it is over 16 KB, which 20 clients with 14 days each would pass.
+#ifndef PANEL_DAYS_PATH
+#define PANEL_DAYS_PATH "/panel_days.ndjson"
 #endif
 
 #ifndef CLIENT_METADATA_CACHE_PATH
@@ -615,6 +626,22 @@ struct ClientSerialBuffer {
 
 static ClientMetadata gClientMetadata[MAX_CLIENT_METADATA];
 static uint8_t gClientMetadataCount = 0;
+
+// Each client's solar panel, day by day (TankAlarm_PanelDay.h): the figures its daily reports
+// carry (solar.panel) for the last two weeks, and what it last said of its panel alarm. See
+// notePanelDay() and notePanelAlarm(). The table is kept in PANEL_DAYS_PATH, a line for each
+// client, and is not part of the client metadata: what the file holds is taken up at a start
+// whatever the metadata cache then holds, so a start at which that cache was not read, or did
+// not hold a new client yet, loses no panel's days.
+struct PanelClient {
+  char clientUid[48];
+  panelday::ClientPanel panel;  // zeroed, it holds nothing
+};
+static PanelClient gPanelClients[MAX_CLIENT_METADATA];
+static uint8_t gPanelClientCount = 0;
+// The days and the alarms that arrive while the file of panel days is still to be taken up, in
+// the order they arrive. See holdPanelArrival() and settlePanelDays().
+static panelday::Arrivals gPanelWaiting;
 
 static ServerSerialBuffer gServerSerial;
 static ClientSerialBuffer gClientSerialBuffers[MAX_CLIENT_SERIAL_LOGS];
@@ -1399,6 +1426,25 @@ static inline uint32_t fnv1a32(const char *data, size_t len) {
 // Last-saved hashes for hash-gated writers. 0 means "no prior save".
 static uint32_t gHotTierLastHash = 0;
 
+// The file of panel days (PANEL_DAYS_PATH) holds something that changed since its last write
+// that worked. See savePanelDaysIfDirty().
+static bool gPanelDaysDirty = false;
+static unsigned long gPanelDaysTryMillis = 0;  // when it was last written or tried
+#define PANEL_DAYS_RETRY_MS 300000UL           // after a write that failed
+// The file of panel days is taken up: its lines are in gPanelClients[], or there is nothing to
+// take. Until then the file is not written, as the table may lack what it holds, and what
+// arrives of the panels waits (gPanelWaiting). A file that could not be read whole for a reason
+// that may pass is tried PANEL_DAYS_LOAD_TRIES times, at the start and then every
+// PANEL_DAYS_RETRY_MS. See loadPanelDays().
+static bool gPanelDaysTaken = false;
+static uint8_t gPanelDaysLoadTries = 0;         // tries so far that could not read the file whole
+static unsigned long gPanelDaysLoadMillis = 0;  // when it was last tried
+#define PANEL_DAYS_LOAD_TRIES 6
+// An alert email about a panel that the Notecard did not take is owed, and tried again this long
+// after the last try. See retryOwedPanelAlerts().
+static unsigned long gPanelAlertTryMillis = 0;
+#define PANEL_ALERT_RETRY_MS 300000UL
+
 // POSIX file helpers - use tankalarm_ prefixed versions from shared library
 // Keep posix_write_file and posix_read_file locally as they have custom implementations
 #if defined(POSIX_FILE_IO_AVAILABLE)
@@ -1444,6 +1490,19 @@ static ssize_t posix_read_file(const char *path, char *buffer, size_t bufSize) {
   
   buffer[bytesRead] = '\0';
   return (ssize_t)bytesRead;
+}
+
+// After an fopen() to read that failed with `openErrno`: true when the file is not there
+// (ENOENT, as fopen() said or, when it did not say that, as stat() says). False when the file is
+// there, or that cannot be told (an I/O error, no memory for the stream): whoever takes that for
+// "no file" reads nothing where there is something, and may write a new file over it.
+static bool posix_no_such_file(const char *path, int openErrno) {
+  if (openErrno == ENOENT) {
+    return true;
+  }
+  struct stat st;
+  errno = 0;
+  return stat(path, &st) != 0 && errno == ENOENT;
 }
 #endif
 
@@ -2083,7 +2142,7 @@ document.addEventListener('DOMContentLoaded', () => {
 </script>
 )HTML";
 
-static const char EMAIL_SETUP_HTML[] PROGMEM = R"HTML(<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Email Setup - TankAlarm</title><link rel="stylesheet" href="/style.css"></head><body data-theme="light"><header><div class="bar"><div class="brand">TankAlarm</div><div class="header-actions"><button class="pause-btn" id="pauseBtn" aria-label="Resume data flow" style="display:none">Unpause</button><a class="pill secondary" href="/">Dashboard</a><a class="pill secondary" href="/client-console">Client Console</a><a class="pill secondary" href="/historical">History</a><a class="pill secondary" href="/contacts">Contacts</a><a class="pill" href="/server-settings">Server Settings</a><button class="pill secondary" onclick="fetch('/api/logout',{method:'POST'}).finally(()=>{localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login'})">Logout</button></div></div></header><main><div class="card"><h2>Email Delivery Setup &mdash; Google Workspace</h2><p>The server never contacts an email provider directly. Alarm and daily-report emails are published as <code>email.qo</code> notes to the Notecard, which syncs them to Blues Notehub even across cellular outages. A Notehub <b>Route</b> then delivers each note by HTTP. This guide wires that route to your <b>Google Workspace (Gmail)</b> account through a free Apps Script bridge, so alerts are sent from your real company mailbox. Nothing on this page changes server behavior &mdash; all setup happens at script.google.com and notehub.io.</p><p style="color:var(--muted);font-size:0.85rem;">Prefer a transactional provider instead? The SendGrid variant is documented in the repository tutorial <code>NOTEHUB_ROUTES_SETUP.md</code>, Step 7. Only the Route destination differs &mdash; the firmware and this server's settings are identical either way.</p></div><div class="card"><h2>Step 1 &mdash; Create the Apps Script</h2><ol style="line-height:1.7;"><li>Sign in at <b>script.google.com</b> with the Workspace account that should send the mail (e.g. <code>alerts@yourcompany.com</code>).</li><li>Click <b>New project</b> and name it <i>TankAlarm Email Bridge</i>.</li><li>Replace the contents of <code>Code.gs</code> with the script below.</li><li>Change <code>SECRET</code> to a long random string &mdash; it shields the endpoint from strangers who discover the URL.</li></ol><div class="actions" style="margin-bottom:8px;"><button type="button" class="secondary" id="copyBtn" onclick="copyCode()">Copy Script</button></div><pre id="code" style="background:var(--panel,#f6f8fa);border:1px solid var(--border,#d0d7de);padding:12px;border-radius:8px;overflow:auto;font-size:0.78rem;line-height:1.5;max-height:420px;"></pre><p style="color:var(--muted);font-size:0.85rem;"><b>Repeated calls:</b> Notehub retries a route call that has not answered within the route timeout, even while the script is still sending, and the server retries a note it could not confirm. The script remembers each email for 6 hours by its Notehub event ID and the server's message <code>id</code>. A repeat of an email already sent is answered <code>duplicate</code> instead of being sent again (the run's log under <b>Executions</b> shows <i>duplicate, not sent</i>). A repeat that arrives while the email is still being sent waits up to 20 seconds for that send. If the send fails, the repeat sends the email. If it is still running after 20 seconds, the repeat sends it too (log: <i>still sending elsewhere after 20 s, sent anyway</i>), because a rare duplicate beats a lost alert. <b>Installed the script before this check?</b> If your copy has no <code>CacheService</code> line, paste this version over your old <code>SECRET</code> line and <code>doPost</code> function (keep any other functions in the project, such as <code>checkStopReplies</code>), set <code>SECRET</code> back to the value after <code>?key=</code> in your route URL, and save. Then use <b>Deploy &rarr; Manage deployments &rarr; edit (pencil) &rarr; Version: New version &rarr; Deploy</b> so the <code>/exec</code> URL stays the same, and click <b>Send Test Email</b> (Step 4) to confirm.</p></div><div class="card"><h2>Step 2 &mdash; Deploy as a Web App</h2><ol style="line-height:1.7;"><li>Click <b>Deploy &rarr; New deployment</b>, choose type <b>Web app</b>.</li><li>Set <b>Execute as: Me</b> and <b>Who has access: Anyone</b>, then click <b>Deploy</b> and authorize when prompted.</li><li>Copy the <b>Web app URL</b> (it ends in <code>/exec</code>).</li></ol><p style="color:var(--muted);font-size:0.85rem;"><b>Updating later:</b> use <b>Deploy &rarr; Manage deployments &rarr; edit (pencil) &rarr; Version: New</b> so the URL stays the same. Creating a brand-new deployment issues a different URL and silently breaks the route.</p></div><div class="card"><h2>Step 3 &mdash; Create the Notehub Route</h2><ol style="line-height:1.7;"><li>In your Notehub project open <b>Routes &rarr; Create Route</b> and choose <b>General HTTP/HTTPS Request/Response</b>.</li><li>Name it <code>EmailRoute</code>.</li><li><b>URL:</b> paste the Web app URL and append <code>?key=YOUR_SECRET</code> (the same value as <code>SECRET</code> in the script).</li><li><b>Notefiles:</b> Selected Notefiles &rarr; <code>email.qo</code>.</li><li><b>Transform Data:</b> none required &mdash; the script reads the note <code>body</code> from the full event.</li><li>Optional: raise <b>Timeout</b> from the default 30 seconds to 60. Notehub retries a call that has not answered in time, and Apps Script sometimes takes longer than 30 seconds to send. The script skips a retry of an email it has already sent (see <b>Repeated calls</b> above), but a longer timeout avoids most retries.</li><li>Enable <b>Automatic reroute on failure</b> and save.</li></ol><p style="color:var(--muted);font-size:0.85rem;"><b>Route log shows HTTP 302?</b> That is normal &mdash; Apps Script answers every POST with a redirect. Actual send results live in the Apps Script editor under <b>Executions</b>.</p></div><div class="card"><h2>Step 4 &mdash; Verify</h2><ol style="line-height:1.7;"><li>Open <a href="/server-settings">Server Settings</a> and click <b>Send Test Email</b> (recipients need the <b>Email alerts</b> checkbox on the <a href="/contacts">Contacts</a> page).</li><li>Check the recipient inbox, the Apps Script <b>Executions</b> log, and the Notehub route log.</li></ol><p style="color:var(--muted);font-size:0.85rem;"><b>Quotas:</b> Google Workspace accounts may send to 1,500 recipients/day via Apps Script (consumer Gmail: 100/day) &mdash; far above normal alarm + daily-report volume. Daily-report layout options are on the <a href="/email-format">Daily Report Editor</a> page; the script receives them in the <code>fmt</code> field and the sample below prints company and server name from it.</p></div><div class="card"><h2>Optional &mdash; Reply-STOP unsubscribe handling</h2><p>Recipients can unsubscribe by replying <b>STOP</b> to any alert email. A second, time-driven Apps Script scans the sending mailbox and forwards STOP/START replies to this server, which maintains the <b>Email Opt-Out List</b> on the <a href="/contacts">Contacts</a> page and suppresses all email (including daily reports) to listed addresses. Without this, the admin manages the list manually on the Contacts page &mdash; fine for small teams.</p><ol style="line-height:1.7;"><li>In Notehub: <b>Settings &rarr; Programmatic API access</b> &rarr; create an OAuth client (or reuse the one from the SMS setup) and note the client ID and secret.</li><li>Add the function below to an Apps Script project on the <b>sending</b> account and fill in the four constants.</li><li>Add a trigger: <b>Triggers &rarr; Add Trigger &rarr; checkStopReplies &rarr; time-driven &rarr; every 15 minutes</b>.</li></ol><div class="actions" style="margin-bottom:8px;"><button type="button" class="secondary" id="copyBtn2" onclick="copyCode2()">Copy Script</button></div><pre id="code2" style="background:var(--panel,#f6f8fa);border:1px solid var(--border,#d0d7de);padding:12px;border-radius:8px;overflow:auto;font-size:0.78rem;line-height:1.5;max-height:420px;"></pre><p style="color:var(--muted);font-size:0.85rem;">Matched replies are marked read. STOP, UNSUBSCRIBE, CANCEL, END, QUIT, and REMOVE opt an address out; START, SUBSCRIBE, or YES opts it back in.</p></div></main><script>var CODE=["var SECRET = 'CHANGE-ME';","","function doPost(e) {","  try {","    if (!e || !e.parameter || e.parameter.key !== SECRET) {","      return ContentService.createTextOutput('forbidden');","    }","    var ev = JSON.parse(e.postData.contents);","    var b = ev.body || ev;","    var to = String(b.to || '').split(',').map(function(s){ return s.trim(); }).filter(String);","    if (!to.length) return ContentService.createTextOutput('no recipients');","    var subject = b.subject || 'TankAlarm';","    var text;","    if (b.message) {","      // Alarm / reminder / unload / test alert shape","      text = b.message;","    } else if (b.sensors && b.sensors.length) {","      // Daily report shape","      var lines = [];","      if (b.company) lines.push(b.company);","      if (b.serverName) lines.push(b.serverName);","      if (lines.length) lines.push('');","      b.sensors.forEach(function(s){","        var l = (s.site || '') + ' ' + (s.label || '') + ' #' + s.sensorIndex + ': ' + s.levelInches;","        if (s.sensorMa !== undefined) l += ' (' + s.sensorMa + ' mA)';","        if (s.alarm) l += '  ** ALARM: ' + (s.alarmType || '') + ' **';","        lines.push(l);","      });","      text = lines.join('\\n');","    } else {","      text = JSON.stringify(b, null, 2);","    }","    // Notehub retries a call that has not answered within the route timeout","    // (30 s by default) even while this script is still sending, and the server","    // retries a note it could not confirm. Remember each email for 6 hours (the","    // cache maximum) by Notehub event ID and server message id; skip repeats.","    var keys = [];","    if (ev.event) keys.push('ev:' + ev.event);","    if (b.id) keys.push('id:' + b.id);","    var cache = null;","    var lock = null;","    var lockWait = 10000;  // ms; 2 s once this call waits for another","    // Runs fn(cached values) under the script lock and returns its result;","    // undefined if the lock stays busy for lockWait or the lock or cache fails.","    var locked = function(fn) {","      var result;","      try {","        cache = cache || CacheService.getScriptCache();","        lock = lock || LockService.getScriptLock();","        if (lock.tryLock(lockWait)) {","          try {","            result = fn(cache.getAll(keys));","          } finally {","            lock.releaseLock();","          }","        }","      } catch (dedupeErr) {","        // lock or cache unavailable","      }","      return result;","    };","    var mark = function(value) {","      var values = {};","      keys.forEach(function(k){ values[k] = value; });","      cache.putAll(values, 21600);","    };","    // 'sent': a repeat of a sent email. 'sending': another call is sending it.","    // 'claimed': this call sends it.","    var check = function(found) {","      var seen = keys.map(function(k){ return found[k]; });","      if (seen.indexOf('sent') >= 0) return 'sent';","      if (seen.indexOf('sending') >= 0) return 'sending';","      mark('sending');","      return 'claimed';","    };","    var state;","    if (keys.length) {","      var waitUntil = Date.now() + 20000;","      state = locked(check);","      // Wait up to 20 s for the other call, so this one still answers within","      // the route timeout. If that send fails, its claim goes and this call sends.","      // Each check waits 2 s at most for the lock, and a check that fails counts","      // as still sending.","      if (state === 'sending') lockWait = 2000;","      while (state === 'sending' && Date.now() < waitUntil) {","        Utilities.sleep(1000);","        state = locked(check) || 'sending';","      }","      if (state === 'sent') {","        console.log('duplicate, not sent: ' + keys.join(' '));","        return ContentService.createTextOutput('duplicate');","      }","      if (state === 'sending') {","        console.log('still sending elsewhere after 20 s, sent anyway: ' + keys.join(' '));","      }","    }","    // Lock busy, lock or cache service failing, or the other call still sending:","    // send anyway. A rare duplicate beats a lost alert.","    var mail = { to: to.join(','), subject: subject, body: text };","    try {","      try {","        MailApp.sendEmail(mail);","      } catch (firstErr) {","        // MailApp fails now and then, and Notehub does not retry a call that","        // answered in time: try once more.","        Utilities.sleep(2000);","        MailApp.sendEmail(mail);","      }","    } catch (sendErr) {","      if (state === 'claimed') {","        // Let a waiting or later repeat send it, unless one already has.","        locked(function(found){","          var mine = keys.filter(function(k){ return found[k] === 'sending'; });","          if (mine.length) cache.removeAll(mine);","        });","      }","      throw sendErr;","    }","    if (state === 'claimed' || state === 'sending') {","      locked(function(){ mark('sent'); });  // repeats from now on are duplicates","    }","    return ContentService.createTextOutput('ok');","  } catch (err) {","    return ContentService.createTextOutput('error: ' + String(err));","  }","}"];document.getElementById('code').textContent=CODE.join("\n");function copyCode(){var t=document.createElement('textarea');t.value=CODE.join("\n");document.body.appendChild(t);t.select();try{document.execCommand('copy');var btn=document.getElementById('copyBtn');btn.textContent='Copied!';setTimeout(function(){btn.textContent='Copy Script';},2000);}catch(e){}document.body.removeChild(t);}var CODE2=["// Optional: scan the sending mailbox for STOP/START replies and forward them","// to the TankAlarm server via Blues Notehub (time-driven trigger, every 15 min).","var CLIENT_ID = 'your-notehub-oauth-client-id';","var CLIENT_SECRET = 'your-notehub-oauth-client-secret';","var PROJECT_UID = 'app:00000000-0000-0000-0000-000000000000';","var DEVICE_UID = 'dev:000000000000000';","","function checkStopReplies() {","  var threads = GmailApp.search('in:inbox is:unread newer_than:2d');","  threads.forEach(function (t) {","    t.getMessages().forEach(function (m) {","      if (!m.isUnread()) return;","      var word = (m.getPlainBody() || '').trim().toUpperCase().split(/\\s+/)[0] || '';","      var keywords = ['STOP','UNSUBSCRIBE','CANCEL','END','QUIT','REMOVE','START','SUBSCRIBE','YES'];","      if (keywords.indexOf(word) >= 0) {","        var from = m.getFrom();","        var email = from.indexOf('<') >= 0 ? from.replace(/^.*</, '').replace(/>.*$/, '') : from;","        forwardToNotehub(email.trim(), word);","        m.markRead();","      }","    });","  });","}","","function forwardToNotehub(from, word) {","  var tok = UrlFetchApp.fetch('https://notehub.io/oauth2/token', {","    method: 'post',","    payload: { grant_type: 'client_credentials', client_id: CLIENT_ID, client_secret: CLIENT_SECRET }","  });","  var access = JSON.parse(tok.getContentText()).access_token;","  UrlFetchApp.fetch('https://api.notehub.io/v1/projects/' + PROJECT_UID +","      '/devices/' + DEVICE_UID + '/notes/email_inbound.qi', {","    method: 'post',","    contentType: 'application/json',","    headers: { Authorization: 'Bearer ' + access },","    payload: JSON.stringify({ body: { from: from, body: word } })","  });","}"];document.getElementById('code2').textContent=CODE2.join("\n");function copyCode2(){var t=document.createElement('textarea');t.value=CODE2.join("\n");document.body.appendChild(t);t.select();try{document.execCommand('copy');var btn=document.getElementById('copyBtn2');btn.textContent='Copied!';setTimeout(function(){btn.textContent='Copy Script';},2000);}catch(e){}document.body.removeChild(t);}</script></body></html>)HTML";
+static const char EMAIL_SETUP_HTML[] PROGMEM = R"HTML(<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Email Setup - TankAlarm</title><link rel="stylesheet" href="/style.css"></head><body data-theme="light"><header><div class="bar"><div class="brand">TankAlarm</div><div class="header-actions"><button class="pause-btn" id="pauseBtn" aria-label="Resume data flow" style="display:none">Unpause</button><a class="pill secondary" href="/">Dashboard</a><a class="pill secondary" href="/client-console">Client Console</a><a class="pill secondary" href="/historical">History</a><a class="pill secondary" href="/contacts">Contacts</a><a class="pill" href="/server-settings">Server Settings</a><button class="pill secondary" onclick="fetch('/api/logout',{method:'POST'}).finally(()=>{localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login'})">Logout</button></div></div></header><main><div class="card"><h2>Email Delivery Setup &mdash; Google Workspace</h2><p>The server never contacts an email provider directly. Alarm and daily-report emails are published as <code>email.qo</code> notes to the Notecard, which syncs them to Blues Notehub even across cellular outages. A Notehub <b>Route</b> then delivers each note by HTTP. This guide wires that route to your <b>Google Workspace (Gmail)</b> account through a free Apps Script bridge, so alerts are sent from your real company mailbox. Nothing on this page changes server behavior &mdash; all setup happens at script.google.com and notehub.io.</p><p style="color:var(--muted);font-size:0.85rem;">Prefer a transactional provider instead? The SendGrid variant is documented in the repository tutorial <code>NOTEHUB_ROUTES_SETUP.md</code>, Step 7. Only the Route destination differs &mdash; the firmware and this server's settings are identical either way.</p></div><div class="card"><h2>Step 1 &mdash; Create the Apps Script</h2><ol style="line-height:1.7;"><li>Sign in at <b>script.google.com</b> with the Workspace account that should send the mail (e.g. <code>alerts@yourcompany.com</code>).</li><li>Click <b>New project</b> and name it <i>TankAlarm Email Bridge</i>.</li><li>Replace the contents of <code>Code.gs</code> with the script below.</li><li>Change <code>SECRET</code> to a long random string &mdash; it shields the endpoint from strangers who discover the URL.</li></ol><div class="actions" style="margin-bottom:8px;"><button type="button" class="secondary" id="copyBtn" onclick="copyCode()">Copy Script</button></div><pre id="code" style="background:var(--panel,#f6f8fa);border:1px solid var(--border,#d0d7de);padding:12px;border-radius:8px;overflow:auto;font-size:0.78rem;line-height:1.5;max-height:420px;"></pre><p style="color:var(--muted);font-size:0.85rem;"><b>Repeated calls:</b> Notehub retries a route call that has not answered within the route timeout, even while the script is still sending, and the server retries a note it could not confirm. The script remembers each email for 6 hours by its Notehub event ID and the server's message <code>id</code>. A repeat of an email already sent is answered <code>duplicate</code> instead of being sent again (the run's log under <b>Executions</b> shows <i>duplicate, not sent</i>). A repeat that arrives while the email is still being sent waits up to 20 seconds for that send. If the send fails, the repeat sends the email. If it is still running after 20 seconds, the repeat sends it too (log: <i>still sending elsewhere after 20 s, sent anyway</i>), because a rare duplicate beats a lost alert. <b>Installed the script before this check?</b> If your copy has no <code>CacheService</code> line, paste this version over your old <code>SECRET</code> line and <code>doPost</code> function (keep any other functions in the project, such as <code>checkStopReplies</code>), set <code>SECRET</code> back to the value after <code>?key=</code> in your route URL, and save. Then use <b>Deploy &rarr; Manage deployments &rarr; edit (pencil) &rarr; Version: New version &rarr; Deploy</b> so the <code>/exec</code> URL stays the same, and click <b>Send Test Email</b> (Step 4) to confirm.</p></div><div class="card"><h2>Step 2 &mdash; Deploy as a Web App</h2><ol style="line-height:1.7;"><li>Click <b>Deploy &rarr; New deployment</b>, choose type <b>Web app</b>.</li><li>Set <b>Execute as: Me</b> and <b>Who has access: Anyone</b>, then click <b>Deploy</b> and authorize when prompted.</li><li>Copy the <b>Web app URL</b> (it ends in <code>/exec</code>).</li></ol><p style="color:var(--muted);font-size:0.85rem;"><b>Updating later:</b> use <b>Deploy &rarr; Manage deployments &rarr; edit (pencil) &rarr; Version: New</b> so the URL stays the same. Creating a brand-new deployment issues a different URL and silently breaks the route.</p></div><div class="card"><h2>Step 3 &mdash; Create the Notehub Route</h2><ol style="line-height:1.7;"><li>In your Notehub project open <b>Routes &rarr; Create Route</b> and choose <b>General HTTP/HTTPS Request/Response</b>.</li><li>Name it <code>EmailRoute</code>.</li><li><b>URL:</b> paste the Web app URL and append <code>?key=YOUR_SECRET</code> (the same value as <code>SECRET</code> in the script).</li><li><b>Notefiles:</b> Selected Notefiles &rarr; <code>email.qo</code>.</li><li><b>Transform Data:</b> none required &mdash; the script reads the note <code>body</code> from the full event.</li><li>Optional: raise <b>Timeout</b> from the default 30 seconds to 60. Notehub retries a call that has not answered in time, and Apps Script sometimes takes longer than 30 seconds to send. The script skips a retry of an email it has already sent (see <b>Repeated calls</b> above), but a longer timeout avoids most retries.</li><li>Enable <b>Automatic reroute on failure</b> and save.</li></ol><p style="color:var(--muted);font-size:0.85rem;"><b>Route log shows HTTP 302?</b> That is normal &mdash; Apps Script answers every POST with a redirect. Actual send results live in the Apps Script editor under <b>Executions</b>.</p></div><div class="card"><h2>Step 4 &mdash; Verify</h2><ol style="line-height:1.7;"><li>Open <a href="/server-settings">Server Settings</a> and click <b>Send Test Email</b> (recipients need the <b>Email alerts</b> checkbox on the <a href="/contacts">Contacts</a> page).</li><li>Check the recipient inbox, the Apps Script <b>Executions</b> log, and the Notehub route log.</li></ol><p style="color:var(--muted);font-size:0.85rem;"><b>Quotas:</b> Google Workspace accounts may send to 1,500 recipients/day via Apps Script (consumer Gmail: 100/day) &mdash; far above normal alarm + daily-report volume. Daily-report layout options are on the <a href="/email-format">Daily Report Editor</a> page; the script receives them in the <code>fmt</code> field and the sample below prints company and server name from it.</p></div><div class="card"><h2>Optional &mdash; Reply-STOP unsubscribe handling</h2><p>Recipients can unsubscribe by replying <b>STOP</b> to any alert email. A second, time-driven Apps Script scans the sending mailbox and forwards STOP/START replies to this server, which maintains the <b>Email Opt-Out List</b> on the <a href="/contacts">Contacts</a> page and suppresses all email (including daily reports) to listed addresses. Without this, the admin manages the list manually on the Contacts page &mdash; fine for small teams.</p><ol style="line-height:1.7;"><li>In Notehub: <b>Settings &rarr; Programmatic API access</b> &rarr; create an OAuth client (or reuse the one from the SMS setup) and note the client ID and secret.</li><li>Add the function below to an Apps Script project on the <b>sending</b> account and fill in the four constants.</li><li>Add a trigger: <b>Triggers &rarr; Add Trigger &rarr; checkStopReplies &rarr; time-driven &rarr; every 15 minutes</b>.</li></ol><div class="actions" style="margin-bottom:8px;"><button type="button" class="secondary" id="copyBtn2" onclick="copyCode2()">Copy Script</button></div><pre id="code2" style="background:var(--panel,#f6f8fa);border:1px solid var(--border,#d0d7de);padding:12px;border-radius:8px;overflow:auto;font-size:0.78rem;line-height:1.5;max-height:420px;"></pre><p style="color:var(--muted);font-size:0.85rem;">Matched replies are marked read. STOP, UNSUBSCRIBE, CANCEL, END, QUIT, and REMOVE opt an address out; START, SUBSCRIBE, or YES opts it back in.</p></div></main><script>var CODE=["var SECRET = 'CHANGE-ME';","","function doPost(e) {","  try {","    if (!e || !e.parameter || e.parameter.key !== SECRET) {","      return ContentService.createTextOutput('forbidden');","    }","    var ev = JSON.parse(e.postData.contents);","    var b = ev.body || ev;","    var to = String(b.to || '').split(',').map(function(s){ return s.trim(); }).filter(String);","    if (!to.length) return ContentService.createTextOutput('no recipients');","    var subject = b.subject || 'TankAlarm';","    var text;","    if (b.message) {","      // Alarm / reminder / unload / test alert shape","      text = b.message;","    } else if ((b.sensors && b.sensors.length) || (b.panels && b.panels.length)) {","      // Daily report shape","      var lines = [];","      if (b.company) lines.push(b.company);","      if (b.serverName) lines.push(b.serverName);","      if (lines.length) lines.push('');","      (b.sensors || []).forEach(function(s){","        var l = (s.site || '') + ' ' + (s.label || '') + ' #' + s.sensorIndex + ': ' + s.levelInches;","        if (s.sensorMa !== undefined) l += ' (' + s.sensorMa + ' mA)';","        if (s.alarm) l += '  ** ALARM: ' + (s.alarmType || '') + ' **';","        lines.push(l);","      });","      if (b.panels && b.panels.length) {","        if (b.sensors && b.sensors.length) lines.push('');","        lines.push('Solar panels:');","        b.panels.forEach(function(p){","          lines.push((p.site || p.client || '') + ': ' + (p.text || ''));","        });","      }","      text = lines.join('\\n');","    } else {","      text = JSON.stringify(b, null, 2);","    }","    // Notehub retries a call that has not answered within the route timeout","    // (30 s by default) even while this script is still sending, and the server","    // retries a note it could not confirm. Remember each email for 6 hours (the","    // cache maximum) by Notehub event ID and server message id; skip repeats.","    var keys = [];","    if (ev.event) keys.push('ev:' + ev.event);","    if (b.id) keys.push('id:' + b.id);","    var cache = null;","    var lock = null;","    var lockWait = 10000;  // ms; 2 s once this call waits for another","    // Runs fn(cached values) under the script lock and returns its result;","    // undefined if the lock stays busy for lockWait or the lock or cache fails.","    var locked = function(fn) {","      var result;","      try {","        cache = cache || CacheService.getScriptCache();","        lock = lock || LockService.getScriptLock();","        if (lock.tryLock(lockWait)) {","          try {","            result = fn(cache.getAll(keys));","          } finally {","            lock.releaseLock();","          }","        }","      } catch (dedupeErr) {","        // lock or cache unavailable","      }","      return result;","    };","    var mark = function(value) {","      var values = {};","      keys.forEach(function(k){ values[k] = value; });","      cache.putAll(values, 21600);","    };","    // 'sent': a repeat of a sent email. 'sending': another call is sending it.","    // 'claimed': this call sends it.","    var check = function(found) {","      var seen = keys.map(function(k){ return found[k]; });","      if (seen.indexOf('sent') >= 0) return 'sent';","      if (seen.indexOf('sending') >= 0) return 'sending';","      mark('sending');","      return 'claimed';","    };","    var state;","    if (keys.length) {","      var waitUntil = Date.now() + 20000;","      state = locked(check);","      // Wait up to 20 s for the other call, so this one still answers within","      // the route timeout. If that send fails, its claim goes and this call sends.","      // Each check waits 2 s at most for the lock, and a check that fails counts","      // as still sending.","      if (state === 'sending') lockWait = 2000;","      while (state === 'sending' && Date.now() < waitUntil) {","        Utilities.sleep(1000);","        state = locked(check) || 'sending';","      }","      if (state === 'sent') {","        console.log('duplicate, not sent: ' + keys.join(' '));","        return ContentService.createTextOutput('duplicate');","      }","      if (state === 'sending') {","        console.log('still sending elsewhere after 20 s, sent anyway: ' + keys.join(' '));","      }","    }","    // Lock busy, lock or cache service failing, or the other call still sending:","    // send anyway. A rare duplicate beats a lost alert.","    var mail = { to: to.join(','), subject: subject, body: text };","    try {","      try {","        MailApp.sendEmail(mail);","      } catch (firstErr) {","        // MailApp fails now and then, and Notehub does not retry a call that","        // answered in time: try once more.","        Utilities.sleep(2000);","        MailApp.sendEmail(mail);","      }","    } catch (sendErr) {","      if (state === 'claimed') {","        // Let a waiting or later repeat send it, unless one already has.","        locked(function(found){","          var mine = keys.filter(function(k){ return found[k] === 'sending'; });","          if (mine.length) cache.removeAll(mine);","        });","      }","      throw sendErr;","    }","    if (state === 'claimed' || state === 'sending') {","      locked(function(){ mark('sent'); });  // repeats from now on are duplicates","    }","    return ContentService.createTextOutput('ok');","  } catch (err) {","    return ContentService.createTextOutput('error: ' + String(err));","  }","}"];document.getElementById('code').textContent=CODE.join("\n");function copyCode(){var t=document.createElement('textarea');t.value=CODE.join("\n");document.body.appendChild(t);t.select();try{document.execCommand('copy');var btn=document.getElementById('copyBtn');btn.textContent='Copied!';setTimeout(function(){btn.textContent='Copy Script';},2000);}catch(e){}document.body.removeChild(t);}var CODE2=["// Optional: scan the sending mailbox for STOP/START replies and forward them","// to the TankAlarm server via Blues Notehub (time-driven trigger, every 15 min).","var CLIENT_ID = 'your-notehub-oauth-client-id';","var CLIENT_SECRET = 'your-notehub-oauth-client-secret';","var PROJECT_UID = 'app:00000000-0000-0000-0000-000000000000';","var DEVICE_UID = 'dev:000000000000000';","","function checkStopReplies() {","  var threads = GmailApp.search('in:inbox is:unread newer_than:2d');","  threads.forEach(function (t) {","    t.getMessages().forEach(function (m) {","      if (!m.isUnread()) return;","      var word = (m.getPlainBody() || '').trim().toUpperCase().split(/\\s+/)[0] || '';","      var keywords = ['STOP','UNSUBSCRIBE','CANCEL','END','QUIT','REMOVE','START','SUBSCRIBE','YES'];","      if (keywords.indexOf(word) >= 0) {","        var from = m.getFrom();","        var email = from.indexOf('<') >= 0 ? from.replace(/^.*</, '').replace(/>.*$/, '') : from;","        forwardToNotehub(email.trim(), word);","        m.markRead();","      }","    });","  });","}","","function forwardToNotehub(from, word) {","  var tok = UrlFetchApp.fetch('https://notehub.io/oauth2/token', {","    method: 'post',","    payload: { grant_type: 'client_credentials', client_id: CLIENT_ID, client_secret: CLIENT_SECRET }","  });","  var access = JSON.parse(tok.getContentText()).access_token;","  UrlFetchApp.fetch('https://api.notehub.io/v1/projects/' + PROJECT_UID +","      '/devices/' + DEVICE_UID + '/notes/email_inbound.qi', {","    method: 'post',","    contentType: 'application/json',","    headers: { Authorization: 'Bearer ' + access },","    payload: JSON.stringify({ body: { from: from, body: word } })","  });","}"];document.getElementById('code2').textContent=CODE2.join("\n");function copyCode2(){var t=document.createElement('textarea');t.value=CODE2.join("\n");document.body.appendChild(t);t.select();try{document.execCommand('copy');var btn=document.getElementById('copyBtn2');btn.textContent='Copied!';setTimeout(function(){btn.textContent='Copy Script';},2000);}catch(e){}document.body.removeChild(t);}</script></body></html>)HTML";
 
 static const char SMS_SETUP_HTML[] PROGMEM = R"HTML(<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>SMS Setup - TankAlarm</title><link rel="stylesheet" href="/style.css"></head><body data-theme="light"><header><div class="bar"><div class="brand">TankAlarm</div><div class="header-actions"><button class="pause-btn" id="pauseBtn" aria-label="Resume data flow" style="display:none">Unpause</button><a class="pill secondary" href="/">Dashboard</a><a class="pill secondary" href="/client-console">Client Console</a><a class="pill secondary" href="/historical">History</a><a class="pill secondary" href="/contacts">Contacts</a><a class="pill" href="/server-settings">Server Settings</a><button class="pill secondary" onclick="fetch('/api/logout',{method:'POST'}).finally(()=>{localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login'})">Logout</button></div></div></header><main><div class="card"><h2>SMS Delivery Setup &mdash; Twilio</h2><p>The server never talks to Twilio directly. Each alert is published as one <code>sms.qo</code> note per recipient (<code>{message, to}</code>) to the Notecard, which syncs to Blues Notehub even across cellular outages. A Notehub <b>Twilio route</b> then delivers each note as a text message. This guide covers the outbound route, the inbound <b>STOP/START/HELP</b> reply webhook, and the automatic <b>welcome message</b> sent to newly enrolled recipients. Nothing on this page changes server behavior &mdash; setup happens at twilio.com and notehub.io.</p><p style="color:var(--muted);font-size:0.85rem;">If Twilio rejects your account or campaign, drop-in alternatives (Telnyx, Vonage, Plivo, AWS SNS) are cataloged in the repository doc <code>CODE REVIEW/EMAIL_DELIVERY_OPTIONS_07082026.md</code> &sect;A7 &mdash; only the Notehub route changes, never the firmware.</p></div><div class="card"><h2>Step 1 &mdash; Twilio account &amp; phone number</h2><ol style="line-height:1.7;"><li>Create an account at <b>twilio.com</b> and open the Console.</li><li>Buy an SMS-capable phone number. For automated alarm traffic a <b>Toll-Free number</b> is recommended: submit its <b>Toll-Free Verification</b> (a single use-case form, typically approved in days). Unverified/unregistered numbers get carrier-filtered in the US.</li><li>Note your <b>Account SID</b> and <b>Auth Token</b> from the Console home page.</li></ol></div><div class="card"><h2>Step 2 &mdash; Outbound route in Notehub (Route #4)</h2><ol style="line-height:1.7;"><li>In your Notehub project open <b>Routes &rarr; Create Route</b> and choose the <b>Twilio</b> route type.</li><li>Name it <code>TwilioSMS</code>.</li><li><b>Account SID</b> / <b>Auth Token</b>: from Step 1.</li><li><b>From Number:</b> your Twilio number in E.164 form (e.g. <code>+18005551234</code>).</li><li><b>To Number:</b> <code>[.body.to]</code> &nbsp;&mdash;&nbsp; <b>Message:</b> <code>[.body.message]</code> (the leading dot is required &mdash; without it Notehub passes the text through literally and Twilio fails with error 21265)</li><li><b>Notefiles:</b> Selected Notefiles &rarr; <code>sms.qo</code>.</li><li>Enable <b>Automatic reroute on failure</b> and save.</li></ol><p style="color:var(--muted);font-size:0.85rem;">The server queues <b>one note per recipient</b>, so <code>[.body.to]</code> fans out correctly &mdash; do not put a fixed number in the To field.</p></div><div class="card"><h2>Step 3 &mdash; Inbound replies (STOP / START / HELP)</h2><p>Replies to your Twilio number reach this server through a small <b>Twilio Function</b> that forwards each message to the Blues Notehub API, which drops it into <code>sms_inbound.qi</code> on this device.</p><ol style="line-height:1.7;"><li>In Notehub: <b>Settings &rarr; Programmatic API access</b> &rarr; create an OAuth client and copy the <b>client ID</b> and <b>client secret</b>.</li><li>In Twilio Console: <b>Functions &amp; Assets &rarr; Services &rarr; Create Service</b> (name it <i>tankalarm</i>), add a Function at path <code>/sms-inbound</code>, paste the code below, fill in the four constants, then <b>Deploy All</b>.</li><li>Under <b>Phone Numbers &rarr; your number &rarr; Messaging Configuration</b>, set <b>"A message comes in"</b> to <b>Function</b> and pick the service/function. Save.</li></ol><div class="actions" style="margin-bottom:8px;"><button type="button" class="secondary" id="copyBtn" onclick="copyCode()">Copy Function Code</button></div><pre id="code" style="background:var(--panel,#f6f8fa);border:1px solid var(--border,#d0d7de);padding:12px;border-radius:8px;overflow:auto;font-size:0.78rem;line-height:1.5;max-height:420px;"></pre><p style="color:var(--muted);font-size:0.85rem;"><code>PROJECT_UID</code> is on the Notehub project settings page (<code>app:...</code>); <code>DEVICE_UID</code> is <b>this server's</b> device UID (<code>dev:...</code>).</p></div><div class="card"><h2>Step 4 &mdash; What happens automatically</h2><ul style="line-height:1.8;"><li><b>Welcome message:</b> every newly enrolled SMS recipient (checkbox on <a href="/contacts">Contacts</a>, or a viewer-added contact) is texted: <i>&quot;You are now receiving alerts from TankAlarm. For help, reply HELP. To opt-out, reply STOP.&quot;</i></li><li><b>STOP</b> (also STOPALL/UNSUBSCRIBE/CANCEL/END/QUIT): Twilio blocks the number at the platform level, and this server adds it to the <b>SMS Opt-Out List</b> &mdash; the contact shows an <b>OPTED OUT</b> badge and all SMS to them is suppressed.</li><li><b>START</b> (also UNSTOP/YES): the server removes them from the list and re-sends the welcome message.</li><li><b>HELP</b>: answered by Twilio &mdash; set the reply text in Twilio Console &rarr; <b>Messaging &rarr; Opt-out management</b>. The server logs it.</li><li><b>SNOOZE / UNSNOOZE</b>: pauses/resumes the recurring reminder texts for every active alarm that texts the sender's number (alarm recipients only &mdash; unknown numbers are ignored). All of the alarm's recipients are notified of the change, and a snooze auto-resets when the sensor returns to normal.</li><li>The opt-out list is managed at the bottom of the <a href="/contacts">Contacts</a> page (admin can manually remove an entry).</li></ul></div><div class="card"><h2>Step 5 &mdash; Verify</h2><ol style="line-height:1.7;"><li>Open <a href="/server-settings">Server Settings</a> and click <b>Send Test SMS</b>.</li><li>Add your own number as a contact and tick its <b>SMS alerts</b> checkbox &mdash; the welcome text should arrive.</li><li>Reply <b>STOP</b>: within about a minute the <b>OPTED OUT</b> badge appears on the <a href="/contacts">Contacts</a> page and the number joins the opt-out list.</li><li>Reply <b>START</b>: the badge clears and the welcome message arrives again.</li></ol></div></main><script>var CODE=["// Twilio Function: forward inbound SMS to the TankAlarm server via Blues Notehub","// Wire it to your number's 'A message comes in' webhook (see Step 3).","const PROJECT_UID = 'app:00000000-0000-0000-0000-000000000000';","const DEVICE_UID = 'dev:000000000000000';","const CLIENT_ID = 'your-notehub-oauth-client-id';","const CLIENT_SECRET = 'your-notehub-oauth-client-secret';","","exports.handler = async function (context, event, callback) {","  const twiml = new Twilio.twiml.MessagingResponse();","  try {","    const tokenRes = await fetch('https://notehub.io/oauth2/token', {","      method: 'POST',","      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },","      body: 'grant_type=client_credentials&client_id=' + CLIENT_ID +","            '&client_secret=' + CLIENT_SECRET","    });","    const token = (await tokenRes.json()).access_token;","    await fetch('https://api.notehub.io/v1/projects/' + PROJECT_UID +","                '/devices/' + DEVICE_UID + '/notes/sms_inbound.qi', {","      method: 'POST',","      headers: { 'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json' },","      body: JSON.stringify({ body: { from: event.From, body: event.Body } })","    });","  } catch (err) {","    console.error('Notehub forward failed:', err);","  }","  return callback(null, twiml); // empty response - Twilio's opt-out engine sends STOP/HELP replies","};"];document.getElementById('code').textContent=CODE.join("\n");function copyCode(){var t=document.createElement('textarea');t.value=CODE.join("\n");document.body.appendChild(t);t.select();try{document.execCommand('copy');var btn=document.getElementById('copyBtn');btn.textContent='Copied!';setTimeout(function(){btn.textContent='Copy Function Code';},2000);}catch(e){}document.body.removeChild(t);}</script></body></html>)HTML";
 
@@ -2513,14 +2572,15 @@ if(els.refreshSelectedBtn)els.refreshSelectedBtn.addEventListener('click',()=>{i
 </script></body></html>)HTML";
 
 static const char SITE_CONFIG_HTML[] PROGMEM = R"HTML(<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Site Configuration - TankAlarm</title><link rel="stylesheet" href="/style.css"><style>.site-title{font-size:1.5rem;font-weight:700;margin:0;}.site-subtitle{color:var(--muted);font-size:0.9rem;margin-top:4px;}.client-grid{display:grid;gap:16px;margin-top:16px;}.client-card{background:var(--card-bg);border:1px solid var(--card-border);border-radius:8px;padding:16px;}.client-card.has-alarm{border-left:4px solid var(--danger);}.client-header{display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:12px;}.client-name{font-weight:600;font-size:1.05rem;}.client-uid{font-family:monospace;font-size:0.8rem;color:var(--muted);margin-top:2px;}.sensor-list{display:grid;gap:8px;}.sensor-row{display:flex;justify-content:space-between;align-items:center;padding:8px 12px;background:var(--bg);border-radius:6px;font-size:0.9rem;}.sensor-row.alarm{background:rgba(220,38,38,0.08);}.sensor-level{font-weight:600;font-size:1.1rem;}.sensor-status{font-size:0.85rem;}.uid-table{width:100%;border-collapse:collapse;margin-top:12px;font-size:0.9rem;}.uid-table th,.uid-table td{padding:8px 12px;text-align:left;border-bottom:1px solid var(--card-border);}.uid-table th{font-weight:600;color:var(--muted);font-size:0.8rem;text-transform:uppercase;}.uid-table td code{font-size:0.85rem;cursor:pointer;}.uid-table td code:hover{color:var(--accent);}.copy-toast{position:fixed;bottom:20px;left:50%;transform:translateX(-50%);background:#10b981;color:#fff;padding:8px 16px;border-radius:6px;font-size:0.85rem;opacity:0;transition:opacity 0.3s;pointer-events:none;}.copy-toast.show{opacity:1;}</style></head><body data-theme="light"><header><div class="bar"><div class="brand">TankAlarm</div><div class="header-actions"><button class="pause-btn" id="pauseBtn" aria-label="Resume data flow" style="display:none">Unpause</button><a class="pill secondary" href="/">Dashboard</a><a class="pill" href="/client-console">Client Console</a><a class="pill secondary" href="/historical">History</a><a class="pill secondary" href="/contacts">Contacts</a><a class="pill secondary" href="/server-settings">Server Settings</a><button class="pill secondary" onclick="fetch('/api/logout',{method:'POST'}).finally(()=>{localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login'})">Logout</button></div></div></header><main><div class="card"><div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px;"><div><h1 class="site-title" id="siteTitle">Loading...</h1><p class="site-subtitle" id="siteSubtitle"></p></div><div style="display:flex;gap:8px;flex-wrap:wrap;"><button id="addClientBtn" class="pill">+ Add Client</button><button id="backBtn" class="pill secondary" onclick="window.location.href='/client-console'">Back to Console</button></div></div></div><div class="card"><h2 style="margin-top:0;">Client Devices</h2><div id="clientGrid" class="client-grid"><div class="empty-state">Loading site data...</div></div></div><div class="card"><h2 style="margin-top:0;">Client UID Quick Reference</h2><p style="color:var(--muted);font-size:0.9rem;margin-bottom:8px;">Click any UID to copy it. Use these UIDs for relay target configuration.</p><table class="uid-table"><thead><tr><th>Device Label</th><th>Client UID</th><th>Sensors</th><th>Firmware</th><th>Status</th></tr></thead><tbody id="uidTableBody"></tbody></table></div></main><div id="toast"></div><div class="copy-toast" id="copyToast">UID copied to clipboard</div>)HTML" R"HTML(<script>(async ()=>{const token=localStorage.getItem('tankalarm_token');const _s=localStorage.getItem('tankalarm_session');if(!token||!_s){window.location.href='/login?redirect='+encodeURIComponent(window.location.pathname);return;}const _F=window.fetch;window.fetch=function(u,o){if(!o)o={};if(!o.headers)o.headers={};if(o.headers instanceof Headers)o.headers.set('X-Session',_s);else o.headers['X-Session']=_s;return _F.call(window,u,o).then(function(r){if(r.status===401){localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login?reason=expired';}return r;});};async function _ckSess(){const sid=localStorage.getItem('tankalarm_session');if(!sid){window.location.href='/login?reason=expired';return;}try{const r=await fetch('/api/session/check');const d=await r.json();if(!d.valid){localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login?reason=expired';}}catch(e){}}document.addEventListener('visibilitychange',()=>{if(!document.hidden)_ckSess();});setInterval(_ckSess,30000);function escapeHtml(s){if(!s)return'';return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#039;');}function otaBadge(c){if(!c||!c.otaState||c.otaState==='ok')return '';var col=c.otaState==='pending'?'#f59e0b':'#dc2626';var tgt=c.expectedFw?'&rarr;v'+escapeHtml(c.expectedFw):'';return ' <span title="'+escapeHtml(c.otaDetail||'')+'" style="background:'+col+';color:#fff;padding:1px 5px;border-radius:3px;font-size:0.7rem;white-space:nowrap;">OTA '+escapeHtml(c.otaState)+tgt+'</span>';}
-function solarBadge(c){if(!c||!c.sol)return '';var s=c.sol;var color,label,tooltip='';if(!s.init){color='var(--danger)';label='RS-485 init FAIL';tooltip='Modbus library failed to initialize at boot. Check serial log.';}else if(s.ok&&s.last){color='#10b981';label='RS-485 OK';tooltip='Comm healthy. '+(s.spv?'Setpoints verified.':'Setpoints not yet read.')+(s.ever?' Link has succeeded since boot.':'');}else if(s.ok&&!s.last){color='#f59e0b';label='RS-485 last poll FAIL';tooltip='Last single poll failed but 5-poll smoothing still up. '+(s.err?'Err='+s.err:'')+(s.resMs?' ('+s.resMs+'ms)':'');}else{color='var(--danger)';if(!s.ever){label='RS-485 NEVER OK';tooltip='No successful poll since boot. '+(s.spv?'':'Setpoints not read. ')+(s.err?'Err='+s.err:'')+(s.maddr?' reg=0x'+s.maddr.toString(16):'');}else{label='RS-485 DOWN'+(s.lastOkS?' '+s.lastOkS+'s':'');tooltip='Link down. '+(s.err?'Err='+s.err:'')+(s.resMs?' ('+s.resMs+'ms)':'')+(s.impl?' [value implausible]':'');}}return ' <span title="'+escapeHtml(tooltip)+'" style="font-size:0.7rem;color:'+color+';margin-left:8px;padding:1px 6px;border:1px solid '+color+';border-radius:3px;white-space:nowrap;">'+escapeHtml(label)+'</span>';}async function expectUpdate(uid){const v=prompt('Expected firmware version for this client (leave blank to use the server build):');if(v===null)return;try{const r=await fetch('/api/ota/expect',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({client:uid,version:(v||'').trim()})});const t=await r.text();showToast(t||(r.ok?'Expectation set':'Failed'),!r.ok);if(r.ok)setTimeout(loadSiteData,500);}catch(e){showToast('Request failed',true);}}function formatNumber(v){return(typeof v==='number'&&isFinite(v))?v.toFixed(1):'--';}function formatEpoch(e){if(!e)return'--';const d=new Date(e*1000);if(isNaN(d.getTime()))return'--';return d.toLocaleString(undefined,{year:'numeric',month:'numeric',day:'numeric',hour:'numeric',minute:'2-digit',hour12:true});}function getQueryParam(n){return new URLSearchParams(window.location.search).get(n)||'';}const siteName=getQueryParam('site');if(!siteName){document.getElementById('siteTitle').textContent='No site specified';document.getElementById('clientGrid').innerHTML='<div class="empty-state">Use ?site=SiteName in the URL or navigate from the Client Console.</div>';return;}document.getElementById('siteTitle').textContent=siteName;document.title=siteName+' - Site Configuration';document.getElementById('addClientBtn').addEventListener('click',()=>{window.location.href='/config-generator?site='+encodeURIComponent(siteName);});function showToast(msg,isErr){const t=document.getElementById('toast');t.textContent=msg;t.style.background=isErr?'#dc2626':'#0284c7';t.classList.add('show');setTimeout(()=>t.classList.remove('show'),2500);}function copyUid(uid){navigator.clipboard.writeText(uid).then(()=>{const ct=document.getElementById('copyToast');ct.classList.add('show');setTimeout(()=>ct.classList.remove('show'),1500);}).catch(()=>{showToast('Copy failed',true);});}window.copyUid=copyUid;)HTML" R"HTML(async function loadSiteData(){try{const r=await fetch('/api/clients?summary=1');if(!r.ok)throw new Error('Failed to fetch');const raw=await r.json();const srv=raw.srv||{};const allClients=(raw.cs||[]).map(c=>({uid:c.c||'',site:c.s||'Unknown Site',label:c.n||'',sensorIndex:c.k||'',alarm:!!c.a,alarmType:c.at||'',lastUpdate:c.u||0,currentValue:c.l,sensorMa:c.ma,vinVoltage:c.v,vinVoltageEpoch:c.ve,firmwareVersion:c.fv||'',otaState:c.os||'',expectedFw:c.efv||'',otaDetail:c.od||'',sol:c.sol||null,sensorCount:c.tc||1,sensors:(c.ts||[]).map(t=>({label:t.n||'',sensorIndex:t.k||'',userNumber:t.un||0,currentValue:t.l,alarm:!!t.a,alarmType:t.at||'',lastUpdate:t.u||0,sensorType:t.st||'',objectType:t.ot||'',measurementUnit:t.mu||'',contents:t.ct||'',change24h:t.d,fault:t.flt||'',sensorMa:t.ma}))}));const siteClients=allClients.filter(c=>c.site===siteName);const uniqueMap=new Map();siteClients.forEach(c=>{if(!uniqueMap.has(c.uid)){uniqueMap.set(c.uid,{uid:c.uid,label:c.label,alarm:false,vinVoltage:c.vinVoltage,vinVoltageEpoch:c.vinVoltageEpoch,firmwareVersion:c.firmwareVersion,otaState:c.otaState,expectedFw:c.expectedFw,otaDetail:c.otaDetail,sol:c.sol||null,sensors:[]});}const entry=uniqueMap.get(c.uid);if(c.sensors&&c.sensors.length){c.sensors.forEach(t=>entry.sensors.push(t));}else{entry.sensors.push({label:c.label||'',sensorIndex:c.sensorIndex,currentValue:c.currentValue,alarm:c.alarm,alarmType:c.alarmType,lastUpdate:c.lastUpdate,objectType:'',measurementUnit:'',contents:''});}if(c.alarm)entry.alarm=true;entry.sensors.forEach(t=>{if(t.alarm)entry.alarm=true;});});const clients=Array.from(uniqueMap.values());document.getElementById('siteSubtitle').textContent=clients.length+' client device'+(clients.length===1?'':'s')+' at this site';renderClients(clients);renderUidTable(clients);}catch(e){console.error(e);document.getElementById('clientGrid').innerHTML='<div class="empty-state">Error loading site data.</div>';}}function objectTypeLabel(ot){const map={tank:'Tank',gas:'Gas Monitor',engine:'Engine',pump:'Pump',flow:'Flow Meter'};return map[ot]||'Sensor';}function sensorDisplayName(t){const ot=t.objectType||'';const lbl=t.label||objectTypeLabel(ot);return lbl+(t.userNumber?' #'+t.userNumber:'');}function unitLabel(mu,ot){const abr={inches:'in',psi:'psi',rpm:'rpm',gpm:'gpm'};if(mu){const k=mu.toLowerCase();return abr[k]||mu;}if(ot==='gas')return'psi';if(ot==='rpm')return'rpm';if(ot==='flow')return'gpm';return'in';}function renderClients(clients){const grid=document.getElementById('clientGrid');grid.innerHTML='';if(!clients.length){grid.innerHTML='<div class="empty-state">No client devices found at this site.</div>';return;})HTML" R"HTML(clients.forEach(client=>{const card=document.createElement('div');card.className='client-card'+(client.alarm?' has-alarm':'');let tanksHtml='';client.sensors.forEach(t=>{const alarmClass=t.alarm?' alarm':'';const statusHtml=t.alarm?`<span class="sensor-status" style="color:var(--danger);font-weight:600;">ALARM: ${escapeHtml(t.alarmType)}</span>`:'<span class="sensor-status status-ok">Normal</span>';const mu=unitLabel(t.measurementUnit,t.objectType);const changeHtml=(typeof t.change24h==='number')?`<span style="font-size:0.8rem;color:var(--muted);">${t.change24h>=0?'+':''}${t.change24h.toFixed(1)} ${mu}/24h</span>`:'';const contentsHtml=t.contents?`<span style="font-size:0.8rem;color:var(--muted);margin-left:6px;">(${escapeHtml(t.contents)})</span>`:'';tanksHtml+=`<div class="sensor-row${alarmClass}"><div><strong>${escapeHtml(sensorDisplayName(t))}</strong>${contentsHtml} ${changeHtml}</div><div style="text-align:right;">${t.fault?`<span class="sensor-level" style="color:var(--danger);">FAULT</span> <small style="color:var(--danger);">${escapeHtml(t.fault)}</small>`:`<span class="sensor-level">${t.sensorType==='digital'?(t.currentValue>0.5?'ON':'OFF'):formatNumber(t.currentValue)}</span> <small style="color:var(--muted)">${t.sensorType==='digital'?'':mu}</small>${(typeof t.sensorMa==='number'&&t.sensorMa>0)?`<div style="font-size:0.75rem;color:var(--muted);">${t.sensorMa.toFixed(2)} mA</div>`:''}`}<div style="font-size:0.8rem;color:var(--muted);">${formatEpoch(t.lastUpdate)}</div></div></div>`;});const voltageHtml=(typeof client.vinVoltage==='number'&&client.vinVoltage>=6.0)?`<span style="font-size:0.85rem;color:var(--muted);">VIN: ${client.vinVoltage.toFixed(2)}V</span>`:'';const versionHtml=client.firmwareVersion?`<span style="font-size:0.75rem;color:var(--muted);margin-left:8px;background:var(--chip);padding:2px 6px;text-transform:lowercase;font-weight:600;">v${escapeHtml(client.firmwareVersion)}</span>`:'';card.innerHTML=`<div class="client-header"><div><div class="client-name" style="display:flex;align-items:center;flex-wrap:wrap;">${escapeHtml(client.label||'Client Device')}${versionHtml}${otaBadge(client)}${solarBadge(client)}</div><div class="client-uid">${escapeHtml(client.uid)}</div>${voltageHtml}</div><div style="display:flex;gap:6px;"><button class="pill secondary sc-edit" data-uid="${escapeHtml(client.uid)}" style="font-size:0.8rem;padding:4px 12px;">Edit Config</button><button class="pill secondary sc-expect" data-uid="${escapeHtml(client.uid)}" style="font-size:0.8rem;padding:4px 12px;">Expect Update</button><button class="pill secondary sc-remove" data-uid="${escapeHtml(client.uid)}" style="font-size:0.8rem;padding:4px 12px;color:var(--danger);border-color:var(--danger);">Remove Client</button></div></div><div class="sensor-list">${tanksHtml}</div>`;grid.appendChild(card);});}async function deleteClient(uid){if(!confirm('Remove client '+uid+' and all its sensor data? This action cannot be undone.'))return;try{const res=await fetch('/api/client',{method:'DELETE',headers:{'Content-Type':'application/json'},body:JSON.stringify({client:uid})});if(!res.ok){throw new Error(await res.text()||'Delete failed');}showToast('Client removed successfully');loadSiteData();}catch(err){showToast(err.message||'Failed to remove client',true);}}document.addEventListener('click',e=>{const el=e.target.closest('.sc-edit,.sc-expect,.sc-remove,.sc-uid');if(!el)return;const uid=el.dataset.uid||'';if(el.classList.contains('sc-edit'))window.location.href='/config-generator?uid='+encodeURIComponent(uid);else if(el.classList.contains('sc-expect'))expectUpdate(uid);else if(el.classList.contains('sc-remove'))deleteClient(uid);else copyUid(uid);});function renderUidTable(clients){const tbody=document.getElementById('uidTableBody');tbody.innerHTML='';if(!clients.length){tbody.innerHTML='<tr><td colspan="5" style="text-align:center;color:var(--muted);">No clients at this site.</td></tr>';return;}clients.forEach(client=>{const tr=document.createElement('tr');const hasAlarm=client.sensors.some(t=>t.alarm);const statusHtml=hasAlarm?'<span style="color:var(--danger);font-weight:600;">ALARM</span>':'<span class="status-ok">Normal</span>';tr.innerHTML=`<td>${escapeHtml(client.label||'Client Device')}</td><td><code class="sc-uid" data-uid="${escapeHtml(client.uid)}" title="Click to copy">${escapeHtml(client.uid)}</code></td><td>${client.sensors.length}</td><td>${escapeHtml(client.firmwareVersion?'v'+client.firmwareVersion:'--')}${otaBadge(client)}</td><td>${statusHtml}</td>`;tbody.appendChild(tr);});}loadSiteData();setInterval(loadSiteData,30000);})();</script></body></html>)HTML";
+function panelBadge(c){if(!c||!c.pan)return '';var p=c.pan;var hrs=function(m){return (m/60).toFixed(1)+' h';};var fig=p.v===undefined?'':' In its last day it read '+p.v.toFixed(1)+' V at most and gave '+p.w.toFixed(1)+' W at best.';var usual=p.usual?' '+hrs(p.usual)+' of sun a day is usual for it.':'';var m;if(p.st==='noSun')m=['Panel: NO SUN '+p.h+' h','var(--danger)','No steady sun on the solar panel for '+p.h+' hours of readings.'+fig];else if(p.st==='darkDay')m=['Panel: no sun last day','var(--danger)','Under half an hour of sun on the solar panel in its last day.'+fig];else if(p.st==='drop')m=['Panel: dropping out','#f59e0b','The solar panel shows sun for much less of the day than is usual for it'+(p.sun===undefined?'.':': '+hrs(p.sun)+' in its last day.')+usual+fig];else if(p.st==='ok'&&p.sun===undefined)m=['Panel: not judged','var(--muted)','Readings covered under 20 hours of the last day of the solar panel, too little to judge it.'+fig];else if(p.st==='ok')m=['Panel OK','#10b981','Sun on the solar panel for '+hrs(p.sun)+' in its last day.'+usual+fig];else return '';if(p.at&&Date.now()/1000-p.at>172800)m=['Panel: no recent day','var(--muted)','Nothing heard of the solar panel since '+formatEpoch(p.at)+'. Before that: '+m[0]+'.'];return ' <span title="'+escapeHtml(m[2])+'" style="font-size:0.7rem;color:'+m[1]+';margin-left:8px;padding:1px 6px;border:1px solid '+m[1]+';border-radius:3px;white-space:nowrap;">'+escapeHtml(m[0])+'</span>';}
+function solarBadge(c){if(!c||!c.sol)return '';var s=c.sol;var color,label,tooltip='';if(!s.init){color='var(--danger)';label='RS-485 init FAIL';tooltip='Modbus library failed to initialize at boot. Check serial log.';}else if(s.ok&&s.last){color='#10b981';label='RS-485 OK';tooltip='Comm healthy. '+(s.spv?'Setpoints verified.':'Setpoints not yet read.')+(s.ever?' Link has succeeded since boot.':'');}else if(s.ok&&!s.last){color='#f59e0b';label='RS-485 last poll FAIL';tooltip='Last single poll failed but 5-poll smoothing still up. '+(s.err?'Err='+s.err:'')+(s.resMs?' ('+s.resMs+'ms)':'');}else{color='var(--danger)';if(!s.ever){label='RS-485 NEVER OK';tooltip='No successful poll since boot. '+(s.spv?'':'Setpoints not read. ')+(s.err?'Err='+s.err:'')+(s.maddr?' reg=0x'+s.maddr.toString(16):'');}else{label='RS-485 DOWN'+(s.lastOkS?' '+s.lastOkS+'s':'');tooltip='Link down. '+(s.err?'Err='+s.err:'')+(s.resMs?' ('+s.resMs+'ms)':'')+(s.impl?' [value implausible]':'');}}return ' <span title="'+escapeHtml(tooltip)+'" style="font-size:0.7rem;color:'+color+';margin-left:8px;padding:1px 6px;border:1px solid '+color+';border-radius:3px;white-space:nowrap;">'+escapeHtml(label)+'</span>';}async function expectUpdate(uid){const v=prompt('Expected firmware version for this client (leave blank to use the server build):');if(v===null)return;try{const r=await fetch('/api/ota/expect',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({client:uid,version:(v||'').trim()})});const t=await r.text();showToast(t||(r.ok?'Expectation set':'Failed'),!r.ok);if(r.ok)setTimeout(loadSiteData,500);}catch(e){showToast('Request failed',true);}}function formatNumber(v){return(typeof v==='number'&&isFinite(v))?v.toFixed(1):'--';}function formatEpoch(e){if(!e)return'--';const d=new Date(e*1000);if(isNaN(d.getTime()))return'--';return d.toLocaleString(undefined,{year:'numeric',month:'numeric',day:'numeric',hour:'numeric',minute:'2-digit',hour12:true});}function getQueryParam(n){return new URLSearchParams(window.location.search).get(n)||'';}const siteName=getQueryParam('site');if(!siteName){document.getElementById('siteTitle').textContent='No site specified';document.getElementById('clientGrid').innerHTML='<div class="empty-state">Use ?site=SiteName in the URL or navigate from the Client Console.</div>';return;}document.getElementById('siteTitle').textContent=siteName;document.title=siteName+' - Site Configuration';document.getElementById('addClientBtn').addEventListener('click',()=>{window.location.href='/config-generator?site='+encodeURIComponent(siteName);});function showToast(msg,isErr){const t=document.getElementById('toast');t.textContent=msg;t.style.background=isErr?'#dc2626':'#0284c7';t.classList.add('show');setTimeout(()=>t.classList.remove('show'),2500);}function copyUid(uid){navigator.clipboard.writeText(uid).then(()=>{const ct=document.getElementById('copyToast');ct.classList.add('show');setTimeout(()=>ct.classList.remove('show'),1500);}).catch(()=>{showToast('Copy failed',true);});}window.copyUid=copyUid;)HTML" R"HTML(async function loadSiteData(){try{const r=await fetch('/api/clients?summary=1');if(!r.ok)throw new Error('Failed to fetch');const raw=await r.json();const srv=raw.srv||{};const allClients=(raw.cs||[]).map(c=>({uid:c.c||'',site:c.s||'Unknown Site',label:c.n||'',sensorIndex:c.k||'',alarm:!!c.a,alarmType:c.at||'',lastUpdate:c.u||0,currentValue:c.l,sensorMa:c.ma,vinVoltage:c.v,vinVoltageEpoch:c.ve,firmwareVersion:c.fv||'',otaState:c.os||'',expectedFw:c.efv||'',otaDetail:c.od||'',sol:c.sol||null,pan:c.pan||null,sensorCount:c.tc||1,sensors:(c.ts||[]).map(t=>({label:t.n||'',sensorIndex:t.k||'',userNumber:t.un||0,currentValue:t.l,alarm:!!t.a,alarmType:t.at||'',lastUpdate:t.u||0,sensorType:t.st||'',objectType:t.ot||'',measurementUnit:t.mu||'',contents:t.ct||'',change24h:t.d,fault:t.flt||'',sensorMa:t.ma}))}));const siteClients=allClients.filter(c=>c.site===siteName);const uniqueMap=new Map();siteClients.forEach(c=>{if(!uniqueMap.has(c.uid)){uniqueMap.set(c.uid,{uid:c.uid,label:c.label,alarm:false,vinVoltage:c.vinVoltage,vinVoltageEpoch:c.vinVoltageEpoch,firmwareVersion:c.firmwareVersion,otaState:c.otaState,expectedFw:c.expectedFw,otaDetail:c.otaDetail,sol:c.sol||null,pan:c.pan||null,sensors:[]});}const entry=uniqueMap.get(c.uid);if(c.sensors&&c.sensors.length){c.sensors.forEach(t=>entry.sensors.push(t));}else{entry.sensors.push({label:c.label||'',sensorIndex:c.sensorIndex,currentValue:c.currentValue,alarm:c.alarm,alarmType:c.alarmType,lastUpdate:c.lastUpdate,objectType:'',measurementUnit:'',contents:''});}if(c.alarm)entry.alarm=true;entry.sensors.forEach(t=>{if(t.alarm)entry.alarm=true;});});const clients=Array.from(uniqueMap.values());document.getElementById('siteSubtitle').textContent=clients.length+' client device'+(clients.length===1?'':'s')+' at this site';renderClients(clients);renderUidTable(clients);}catch(e){console.error(e);document.getElementById('clientGrid').innerHTML='<div class="empty-state">Error loading site data.</div>';}}function objectTypeLabel(ot){const map={tank:'Tank',gas:'Gas Monitor',engine:'Engine',pump:'Pump',flow:'Flow Meter'};return map[ot]||'Sensor';}function sensorDisplayName(t){const ot=t.objectType||'';const lbl=t.label||objectTypeLabel(ot);return lbl+(t.userNumber?' #'+t.userNumber:'');}function unitLabel(mu,ot){const abr={inches:'in',psi:'psi',rpm:'rpm',gpm:'gpm'};if(mu){const k=mu.toLowerCase();return abr[k]||mu;}if(ot==='gas')return'psi';if(ot==='rpm')return'rpm';if(ot==='flow')return'gpm';return'in';}function renderClients(clients){const grid=document.getElementById('clientGrid');grid.innerHTML='';if(!clients.length){grid.innerHTML='<div class="empty-state">No client devices found at this site.</div>';return;})HTML" R"HTML(clients.forEach(client=>{const card=document.createElement('div');card.className='client-card'+(client.alarm?' has-alarm':'');let tanksHtml='';client.sensors.forEach(t=>{const alarmClass=t.alarm?' alarm':'';const statusHtml=t.alarm?`<span class="sensor-status" style="color:var(--danger);font-weight:600;">ALARM: ${escapeHtml(t.alarmType)}</span>`:'<span class="sensor-status status-ok">Normal</span>';const mu=unitLabel(t.measurementUnit,t.objectType);const changeHtml=(typeof t.change24h==='number')?`<span style="font-size:0.8rem;color:var(--muted);">${t.change24h>=0?'+':''}${t.change24h.toFixed(1)} ${mu}/24h</span>`:'';const contentsHtml=t.contents?`<span style="font-size:0.8rem;color:var(--muted);margin-left:6px;">(${escapeHtml(t.contents)})</span>`:'';tanksHtml+=`<div class="sensor-row${alarmClass}"><div><strong>${escapeHtml(sensorDisplayName(t))}</strong>${contentsHtml} ${changeHtml}</div><div style="text-align:right;">${t.fault?`<span class="sensor-level" style="color:var(--danger);">FAULT</span> <small style="color:var(--danger);">${escapeHtml(t.fault)}</small>`:`<span class="sensor-level">${t.sensorType==='digital'?(t.currentValue>0.5?'ON':'OFF'):formatNumber(t.currentValue)}</span> <small style="color:var(--muted)">${t.sensorType==='digital'?'':mu}</small>${(typeof t.sensorMa==='number'&&t.sensorMa>0)?`<div style="font-size:0.75rem;color:var(--muted);">${t.sensorMa.toFixed(2)} mA</div>`:''}`}<div style="font-size:0.8rem;color:var(--muted);">${formatEpoch(t.lastUpdate)}</div></div></div>`;});const voltageHtml=(typeof client.vinVoltage==='number'&&client.vinVoltage>=6.0)?`<span style="font-size:0.85rem;color:var(--muted);">VIN: ${client.vinVoltage.toFixed(2)}V</span>`:'';const versionHtml=client.firmwareVersion?`<span style="font-size:0.75rem;color:var(--muted);margin-left:8px;background:var(--chip);padding:2px 6px;text-transform:lowercase;font-weight:600;">v${escapeHtml(client.firmwareVersion)}</span>`:'';card.innerHTML=`<div class="client-header"><div><div class="client-name" style="display:flex;align-items:center;flex-wrap:wrap;">${escapeHtml(client.label||'Client Device')}${versionHtml}${otaBadge(client)}${solarBadge(client)}${panelBadge(client)}</div><div class="client-uid">${escapeHtml(client.uid)}</div>${voltageHtml}</div><div style="display:flex;gap:6px;"><button class="pill secondary sc-edit" data-uid="${escapeHtml(client.uid)}" style="font-size:0.8rem;padding:4px 12px;">Edit Config</button><button class="pill secondary sc-expect" data-uid="${escapeHtml(client.uid)}" style="font-size:0.8rem;padding:4px 12px;">Expect Update</button><button class="pill secondary sc-remove" data-uid="${escapeHtml(client.uid)}" style="font-size:0.8rem;padding:4px 12px;color:var(--danger);border-color:var(--danger);">Remove Client</button></div></div><div class="sensor-list">${tanksHtml}</div>`;grid.appendChild(card);});}async function deleteClient(uid){if(!confirm('Remove client '+uid+' and all its sensor data? This action cannot be undone.'))return;try{const res=await fetch('/api/client',{method:'DELETE',headers:{'Content-Type':'application/json'},body:JSON.stringify({client:uid})});if(!res.ok){throw new Error(await res.text()||'Delete failed');}showToast('Client removed successfully');loadSiteData();}catch(err){showToast(err.message||'Failed to remove client',true);}}document.addEventListener('click',e=>{const el=e.target.closest('.sc-edit,.sc-expect,.sc-remove,.sc-uid');if(!el)return;const uid=el.dataset.uid||'';if(el.classList.contains('sc-edit'))window.location.href='/config-generator?uid='+encodeURIComponent(uid);else if(el.classList.contains('sc-expect'))expectUpdate(uid);else if(el.classList.contains('sc-remove'))deleteClient(uid);else copyUid(uid);});function renderUidTable(clients){const tbody=document.getElementById('uidTableBody');tbody.innerHTML='';if(!clients.length){tbody.innerHTML='<tr><td colspan="5" style="text-align:center;color:var(--muted);">No clients at this site.</td></tr>';return;}clients.forEach(client=>{const tr=document.createElement('tr');const hasAlarm=client.sensors.some(t=>t.alarm);const statusHtml=hasAlarm?'<span style="color:var(--danger);font-weight:600;">ALARM</span>':'<span class="status-ok">Normal</span>';tr.innerHTML=`<td>${escapeHtml(client.label||'Client Device')}</td><td><code class="sc-uid" data-uid="${escapeHtml(client.uid)}" title="Click to copy">${escapeHtml(client.uid)}</code></td><td>${client.sensors.length}</td><td>${escapeHtml(client.firmwareVersion?'v'+client.firmwareVersion:'--')}${otaBadge(client)}</td><td>${statusHtml}</td>`;tbody.appendChild(tr);});}loadSiteData();setInterval(loadSiteData,30000);})();</script></body></html>)HTML";
 
 static void initializeStorage();
 static void ensureConfigLoaded();
 static void createDefaultConfig(ServerConfig &cfg);
 static bool loadConfig(ServerConfig &cfg);
 static bool saveConfig(const ServerConfig &cfg);
-static bool loadContactsConfig(JsonDocument &doc);
+static bool loadContactsConfig(JsonDocument &doc, bool *unread = nullptr);
 static bool saveContactsConfig(const JsonDocument &doc);
 static double loadServerHeartbeatEpoch();
 static bool saveServerHeartbeatEpoch(double epoch);
@@ -2630,7 +2690,8 @@ static SerialRequestResult requestClientSerialLogs(const char *clientUid, String
 static SensorRecord *upsertSensorRecord(const char *clientUid, uint8_t sensorIndex);
 static uint8_t sendSmsAlert(const char *message, const char *alarmId = nullptr, const char *listKey = "smsAlertRecipients");
 static uint8_t sendServerSmsAlert(const char *message);
-static uint8_t sendEmailAlert(const char *subject, const char *message, const char *alarmId = nullptr);
+static uint8_t sendEmailAlert(const char *subject, const char *message, const char *alarmId = nullptr,
+                              bool *failed = nullptr);
 static void checkAlarmReminders();
 static void sendDailyEmail();
 static void loadClientConfigSnapshots();
@@ -2657,6 +2718,24 @@ static float convertMaToLevelWithTemp(const char *clientUid, uint8_t sensorIndex
 static float resolveLevel(const char *clientUid, uint8_t sensorIndex, const char *sensorType, JsonObjectConst src);
 static ClientMetadata *findClientMetadata(const char *clientUid);
 static ClientMetadata *findOrCreateClientMetadata(const char *clientUid);
+static const char *panelSiteName(const char *clientUid);
+static void notePanelDay(const char *clientUid, const char *siteName, JsonObjectConst day, uint32_t end);
+static bool notePanelAlarm(const char *clientUid, JsonDocument &doc, double epoch, panelday::Alert *alert);
+static void addPanelsToDailyEmail(JsonDocument &doc, double now);
+static void addPanelStatus(JsonObject clientObj, const char *clientUid);
+static PanelClient *findPanelClient(const char *clientUid);
+static PanelClient *findOrCreatePanelClient(const char *clientUid, const panelday::ClientPanel *fromFile = nullptr);
+static bool removePanelClient(const char *clientUid);
+static void holdPanelArrival(const panelday::Arrival &arrival);
+static PanelClient *takePanelArrival(const panelday::Arrival &arrival);
+static bool sendOwedPanelAlerts(PanelClient &client, const char *siteName);
+static void retryOwedPanelAlerts();
+static bool savePanelDays();
+static void savePanelDaysIfDirty(bool force);
+static bool readPanelDays();
+static void settlePanelDays();
+static void loadPanelDays();
+static void retryPanelDaysLoad();
 static bool checkSmsRateLimit(SensorRecord *rec, bool bypassMinimumInterval = false);
 static void publishViewerSummary();
 static void handleViewerContacts(JsonDocument &doc, double epoch);
@@ -4538,6 +4617,7 @@ void setup() {
   loadHotTierSnapshot();  // Restore hot tier ring buffer from LittleFS (survive reboot)
   loadClientMetadataCache();  // Restore client metadata from LittleFS
   printHardwareRequirements();
+  loadPanelDays();  // Each client's solar panel days
 
   Wire.begin();
   Wire.setTimeout(I2C_WIRE_TIMEOUT_MS);  // Guard against indefinite blocking on bus hang
@@ -4971,6 +5051,13 @@ void loop() {
     checkStaleClients();
   }
 
+  // The file of panel days, when it could not be read whole at the start
+  retryPanelDaysLoad();
+  // The panel days, when their last write failed, or when what waited for the file was taken
+  savePanelDaysIfDirty(false);
+  // The panel alert emails that the Notecard did not take, and those that days which waited owe
+  retryOwedPanelAlerts();
+
   if (gConfigDirty) {
     if (saveConfig(gConfig)) {
       gConfigDirty = false;
@@ -5043,6 +5130,7 @@ static void recoverOrphanedTmpFiles() {
     "/fs/server_heartbeat.json",
     "/fs/history/hot_tier.json",
     "/fs/archived_clients.json",
+    "/fs" PANEL_DAYS_PATH,
     nullptr
   };
 
@@ -9171,6 +9259,8 @@ static void enableDfuMode() {
   saveHotTierSnapshot();
   saveClientConfigSnapshots();
   saveHistorySettings();
+  loadPanelDays();  // a last try at a file of panel days that is still to be taken up: it is not written before
+  savePanelDaysIfDirty(true);
 
 #if defined(TANKALARM_DFU_MCUBOOT)
   bool success = tankalarm_performMcubootUpdate(
@@ -10678,6 +10768,9 @@ static void sendClientDataJson(EthernetClient &client, const String &query) {
         if (meta->signalRat[0] != '\0') sigObj["rat"] = meta->signalRat;
         sigObj["epoch"] = meta->signalEpoch;
       }
+      // The solar panel, for its badge: no sun, a day without sun, dropping out or OK, with
+      // the newest day's figures (panelday::writeStatus()).
+      addPanelStatus(clientObj, rec.clientUid);
       // Fix 14 (v2.0.53): Solar/RS-485 telemetry mirror. Emitted whenever any solar
       // field has been seen since server boot. Dashboard renders a status indicator
       // and tooltip from this sub-object.
@@ -10838,6 +10931,11 @@ static void sendClientDataJson(EthernetClient &client, const String &query) {
       JsonObject clientObj = clientsArr.add<JsonObject>();
       clientObj["c"] = snap.uid;
       clientObj["s"] = snap.site;
+      // Its solar panel all the same: a client sends its panel's days and alarms whether or not
+      // the server holds a sensor record of it (it holds none of a client set up without
+      // monitors, or once it has pruned the client's records), and without this the client's
+      // card would show no badge while its panel alarm is on.
+      addPanelStatus(clientObj, snap.uid);
       clientObj["a"] = false;
       clientObj["u"] = 0.0;
       clientObj["tc"] = 0;
@@ -13100,6 +13198,12 @@ static void handleAlarm(JsonDocument &doc, double epoch) {
       meta->lastSystemAlarmEpoch = (epoch > 0.0) ? epoch : currentEpoch();
       gClientMetadataDirty = true;
     }
+    // The solar panel's own alarm ("panel_dark" after 26 hours of polls without steady sun,
+    // "panel_ok" when the sun is back): what it says is kept with the client's panel days, for
+    // the site page and the daily email, also when the client asks for no text ("se").
+    panelday::Alert panelAlert;
+    const bool isPanelAlarm =
+        strcmp(type, "solar") == 0 && notePanelAlarm(clientUid, doc, epoch, &panelAlert);
     Serial.print(F("System alarm from "));
     Serial.print(clientUid);
     Serial.print(F(": "));
@@ -13118,7 +13222,15 @@ static void handleAlarm(JsonDocument &doc, double epoch) {
         const char *siteName = doc["s"] | "";
         char message[160];
         int written = 0;
-        if (strcmp(type, "solar") == 0) {
+        if (isPanelAlarm) {
+          // In words, with what the panel's input read, which tells an open fuse or a panel
+          // under snow from a panel that lost part of its cells (TankAlarm_PanelDay.h). It
+          // always fits: a text too long for the buffer is put more briefly. A note without
+          // "av" (the client's last poll did not read the panel's voltage) gives a text without.
+          panelday::describeAlert(panelAlert, siteName[0] != '\0' ? siteName : clientUid, doc["bv"] | 0.0f,
+                                  doc["av"] | (float)NAN, message, sizeof(message));
+          written = (int)strlen(message);
+        } else if (strcmp(type, "solar") == 0) {
           const char *alert = doc["alert"] | "unknown";
           float bv = doc["bv"] | 0.0f;
           written = snprintf(message, sizeof(message), "%s Solar: %s (%.1fV)", siteName, alert, bv);
@@ -13472,6 +13584,13 @@ static void handleDaily(JsonDocument &doc, double epoch) {
     }
   }
 
+  // The solar panel's figures for the day this report ends: minutes with sun, highest voltage,
+  // best power (a client with a SunSaver MPPT, in the report's solar block)
+  if (!dailySolar.isNull() && dailySolar["panel"].is<JsonObject>()) {
+    notePanelDay(clientUid, doc["s"] | "", dailySolar["panel"].as<JsonObjectConst>(),
+                 panelday::noteTime(doc["t"] | 0.0, epoch, currentEpoch()));
+  }
+
   // Process alarm summary from daily report (backup notification path).
   // If the original alarm note was lost due to weak signal, detect active
   // alarms here and cross-reference with server-side SensorRecord state.
@@ -13745,6 +13864,598 @@ static void handleDaily(JsonDocument &doc, double epoch) {
       }
     }
   }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The solar panel, day by day (SunSaver MPPT)
+// ---------------------------------------------------------------------------------------------
+// The daily report of a client with a SunSaver MPPT carries the panel's figures for the day that
+// has just ended (solar.panel): the minutes covered by polls, the minutes of them with sun on
+// the panel, the highest panel voltage and the best power. The client also sends a solar alarm
+// when its panel has shown no steady sun for 26 hours of polls ("panel_dark", again every 24
+// hours while that lasts) and when the sun is back ("panel_ok"). The server keeps each client's
+// last two weeks and what it last said of that alarm (gPanelClients[]) in PANEL_DAYS_PATH.
+// It shows them as a badge on the site page, lists the panels that need a look in the daily
+// email, words the alarm's text message, and sends an email alert when a panel begins to drop
+// out. The rules and the wording are in TankAlarm_PanelDay.h, tested in tests/host/panel_day.
+
+// A client's panel in the table, or null.
+static PanelClient *findPanelClient(const char *clientUid) {
+  if (!clientUid || clientUid[0] == '\0') {
+    return nullptr;
+  }
+  for (uint8_t i = 0; i < gPanelClientCount; ++i) {
+    if (strcmp(gPanelClients[i].clientUid, clientUid) == 0) {
+      return &gPanelClients[i];
+    }
+  }
+  return nullptr;
+}
+
+// A client's panel in the table, with a new entry for a client that has none yet. Null for an id
+// that is not a client's. In a full table the panel that the server heard of longest ago gives
+// way: with more clients than the table holds, the ones that still report keep their days.
+// `fromFile` is given for an entry that a line of the file asks for (readPanelDays()): the panel
+// as the file kept it. When the server heard of every panel in a full table later than of that
+// one, it is the line's own panel that gives way, and there is no entry for it (null).
+static PanelClient *findOrCreatePanelClient(const char *clientUid, const panelday::ClientPanel *fromFile) {
+  PanelClient *found = findPanelClient(clientUid);
+  if (found) {
+    return found;
+  }
+  if (!isValidClientUid(clientUid)) {
+    return nullptr;
+  }
+  PanelClient *slot = nullptr;
+  if (gPanelClientCount < MAX_CLIENT_METADATA) {
+    slot = &gPanelClients[gPanelClientCount++];
+  } else {
+    slot = &gPanelClients[0];
+    for (uint8_t i = 1; i < gPanelClientCount; ++i) {
+      if (panelday::lastHeard(gPanelClients[i].panel) < panelday::lastHeard(slot->panel)) {
+        slot = &gPanelClients[i];
+      }
+    }
+    const bool itself = fromFile != nullptr && panelday::lastHeard(*fromFile) <= panelday::lastHeard(slot->panel);
+    Serial.print(F("WARNING: Panel days full ("));
+    Serial.print(MAX_CLIENT_METADATA);
+    Serial.print(F(") - dropping those of "));
+    Serial.println(itself ? clientUid : slot->clientUid);
+    addServerSerialLog("Panel days dropped for a client (table full)", "warn", "panel");
+    gPanelDaysDirty = true;  // its line goes from the file
+    if (itself) {
+      return nullptr;
+    }
+  }
+  // Nothing in it yet.
+  memset(slot, 0, sizeof(*slot));
+  strlcpy(slot->clientUid, clientUid, sizeof(slot->clientUid));
+  return slot;
+}
+
+// A client's panel goes from the table, and from the file at its next write (the caller writes
+// it). True when the server held days or an alarm of the client.
+// While the file is still to be taken up, what waits for it of the client goes too: taken later,
+// it would bring the panel back. So would a line of the client in the file. An entry with
+// nothing in it therefore stands for the client until the file is settled: readPanelDays()
+// passes over the line of a client that has an entry, and settlePanelDays() removes the entry.
+// In a table that is full meanwhile that is not sure: there may be no room for one more entry,
+// and an entry with nothing in it is the first to give way to a line of the file
+// (findOrCreatePanelClient()). Nothing then stands for the client, and its line, if it is read
+// after that, brings its panel back.
+static bool removePanelClient(const char *clientUid) {
+  PanelClient *found = findPanelClient(clientUid);
+  if (!gPanelDaysTaken) {
+    const bool waited = gPanelWaiting.forget(clientUid) > 0;
+    if (!found && gPanelClientCount < MAX_CLIENT_METADATA) {
+      found = findOrCreatePanelClient(clientUid);
+    }
+    if (!found) {
+      return waited;
+    }
+    const bool had = !panelday::empty(found->panel);
+    memset(&found->panel, 0, sizeof(found->panel));
+    gPanelDaysDirty = true;
+    return had || waited;
+  }
+  if (!found) {
+    return false;
+  }
+  const bool had = !panelday::empty(found->panel);
+  const uint8_t at = (uint8_t)(found - gPanelClients);
+  for (uint8_t j = at; j + 1 < gPanelClientCount; ++j) {
+    memcpy(&gPanelClients[j], &gPanelClients[j + 1], sizeof(PanelClient));
+  }
+  gPanelClientCount--;
+  gPanelDaysDirty = true;
+  return had;
+}
+
+// The site of a client, for the lines of the daily email: its config's, else its sensors'.
+static const char *panelSiteName(const char *clientUid) {
+  const ClientConfigSnapshot *config = findClientConfigSnapshot(clientUid);
+  if (config && config->site[0] != '\0') {
+    return config->site;
+  }
+  for (uint8_t i = 0; i < gSensorRecordCount; ++i) {
+    if (strcmp(gSensorRecords[i].clientUid, clientUid) == 0 && gSensorRecords[i].site[0] != '\0') {
+      return gSensorRecords[i].site;
+    }
+  }
+  return "";
+}
+
+// The panel's day that a daily report carries, which ended at `end` (panelday::noteTime(): the
+// report's own time, else the note's; 0 when neither is one). When the day begins a dropping out
+// (on 2 of the last 3 days the panel showed sun for less than 60% of what is usual for it), an
+// email alert goes to the contacts that take them. It is owed until the Notecard has its note
+// (sendOwedPanelAlerts()). A day that arrives late, or a second time, alerts nothing new. While
+// the file of panel days is still to be taken up, the day waits for it (holdPanelArrival()).
+static void notePanelDay(const char *clientUid, const char *siteName, JsonObjectConst day, uint32_t end) {
+  panelday::DayMark mark;
+  uint16_t darkHours = 0;
+  if (!panelday::readDay(day, end, &mark, &darkHours)) {
+    Serial.print(F("Panel day from "));
+    Serial.print(clientUid);
+    Serial.println(F(" is not in a layout this server reads"));
+    return;
+  }
+  if (end == 0) {
+    Serial.print(F("Panel day from "));
+    Serial.print(clientUid);
+    Serial.println(F(" has no time, and the note has none: not kept"));
+    return;
+  }
+  panelday::Arrival arrival;
+  if (!panelday::arrivalOf(clientUid, panelday::ARRIVAL_DAY, mark, darkHours, &arrival)) {
+    return;  // no id, or one too long to be a client's
+  }
+  if (!gPanelDaysTaken) {
+    holdPanelArrival(arrival);
+    return;
+  }
+  PanelClient *held = takePanelArrival(arrival);
+  if (!held) {
+    return;
+  }
+  // The email that this day's change owes, or one that an earlier try could not send.
+  sendOwedPanelAlerts(*held, siteName);
+  // Written at once, and after the email: the Notecard keeps the note until its handler returns.
+  // A restart before the file is written has the report handled again, as a day this server
+  // does not hold yet, and the email goes out a second time. Written before the email, the day
+  // would be one that is held and alerts nothing a second time, so a restart between the two
+  // would lose the email. An email that the Notecard did not take is in the file as owed.
+  gPanelDaysDirty = true;
+  savePanelDaysIfDirty(true);
+}
+
+// An arrival that comes while the file of panel days is still to be taken up waits for it
+// (gPanelWaiting). The table then lacks the days and the alarm that the arrival goes on top of,
+// and taken into an entry with nothing in it, it would say, begin or end something else than on
+// top of them. settlePanelDays() takes what waits, in the order it arrived. Until then the site
+// page and the daily email show a panel as the file's lines read so far have it, and what waits
+// is in RAM only: a restart before the file is settled loses it, as it loses a day whose write
+// failed. When more wait than gPanelWaiting holds, the oldest of them gives way.
+static void holdPanelArrival(const panelday::Arrival &arrival) {
+  if (!isValidClientUid(arrival.uid)) {
+    return;
+  }
+  Serial.print(arrival.kind == panelday::ARRIVAL_DAY ? F("Panel day from ") : F("Panel alarm from "));
+  Serial.print(arrival.uid);
+  Serial.println(F(" waits for the file of panel days"));
+  if (gPanelWaiting.add(arrival)) {
+    Serial.println(F("WARNING: Too many wait for the file of panel days - the oldest is dropped"));
+    if (gPanelWaiting.dropped() == 1) {
+      addServerSerialLog("Panel days waiting for their file: the oldest dropped (too many)", "warn", "panel");
+    }
+  }
+}
+
+// An arrival into the table: a client's day, or what its alarm note said, on top of what the
+// table holds of the client (panelday::takeArrival()). Its entry, or null when nothing of it is
+// kept: not a client's id, a day older than the days held, or something said before what is
+// held. A day that begins a dropping out leaves its email owed (sendOwedPanelAlerts()). The
+// caller writes the file.
+static PanelClient *takePanelArrival(const panelday::Arrival &arrival) {
+  PanelClient *held = findOrCreatePanelClient(arrival.uid);
+  if (!held) {
+    return nullptr;
+  }
+  uint8_t changes = 0;
+  const bool kept = panelday::takeArrival(arrival, &held->panel, &changes);
+  if (arrival.kind != panelday::ARRIVAL_DAY) {
+    return kept ? held : nullptr;
+  }
+  if (!kept) {
+    Serial.print(F("Panel day from "));
+    Serial.print(arrival.uid);
+    Serial.println(F(" is older than the days this server keeps: not kept"));
+    return nullptr;
+  }
+  const panelday::DayMark &mark = arrival.day;
+  char line[160];
+  snprintf(line, sizeof(line), "Panel day from %s: sun for %u of %u min, %u.%u V at most, %u.%u W at best", arrival.uid,
+           (unsigned)mark.sunMin, (unsigned)mark.seenMin, (unsigned)(mark.maxVTenths / 10),
+           (unsigned)(mark.maxVTenths % 10), (unsigned)(mark.bestWTenths / 10), (unsigned)(mark.bestWTenths % 10));
+  Serial.println(line);
+  if ((changes & panelday::CHANGE_DROP_BEGAN) != 0) {
+    snprintf(line, sizeof(line), "Solar panel of %s is dropping out: sun for much less of the day than is usual",
+             arrival.uid);
+    addServerSerialLog(line, "warn", "panel");
+  }
+  if ((changes & panelday::CHANGE_DROP_ENDED) != 0) {
+    snprintf(line, sizeof(line), "Solar panel of %s shows its usual sun again", arrival.uid);
+    addServerSerialLog(line, "info", "panel");
+  }
+  return held;
+}
+
+// Sends the alert emails that a client's panel still owes (panelday::ClientPanel::owed): that it
+// began to drop out. The email names `siteName` (the site a report gives), else the site the
+// server knows, else the client. An email is no longer owed once the Notecard has its note, and
+// also when there is nobody to send it to: it would never go out. One that the Notecard did not
+// take stays owed, in the file of panel days too, for retryOwedPanelAlerts(). True when
+// something that was owed no longer is, so that the file needs writing.
+static bool sendOwedPanelAlerts(PanelClient &client, const char *siteName) {
+  if ((client.panel.owed & panelday::OWED_DROP) == 0) {
+    return false;
+  }
+  const char *site = (siteName && siteName[0] != '\0') ? siteName : panelSiteName(client.clientUid);
+  char message[panelday::DROP_ALERT_TEXT_MAX];
+  panelday::describeDropAlert(client.panel, site[0] != '\0' ? site : client.clientUid, message, sizeof(message));
+  bool failed = false;
+  sendEmailAlert("TankAlarm Solar Panel", message, nullptr, &failed);
+  gPanelAlertTryMillis = millis();
+  if (failed) {
+    Serial.print(F("Solar panel alert for "));
+    Serial.print(client.clientUid);
+    Serial.println(F(" not sent, trying again in 5 minutes"));
+    return false;
+  }
+  client.panel.told(panelday::OWED_DROP);
+  return true;
+}
+
+// From loop(): the panel alert emails that are still owed, every PANEL_ALERT_RETRY_MS since the
+// last try, until one of them cannot be sent. What is owed is in the file of panel days, so this
+// also sends, five minutes after a start, an alert that a restart cut off. Not while the server
+// is paused or its Notecard is known not to answer: the alert stays owed, and goes out once that
+// is over. And not while the file of panel days is still to be taken up: a day that waits for it
+// may be the one that ends the dropping out, and then there is nothing to say any more.
+static void retryOwedPanelAlerts() {
+  if (gPaused || !gNotecardAvailable || !gPanelDaysTaken) {
+    return;
+  }
+  bool any = false;
+  for (uint8_t i = 0; i < gPanelClientCount; ++i) {
+    if (gPanelClients[i].panel.owed != 0) {
+      any = true;
+      break;
+    }
+  }
+  if (!any || (millis() - gPanelAlertTryMillis) < PANEL_ALERT_RETRY_MS) {
+    return;
+  }
+  bool told = false;
+  for (uint8_t i = 0; i < gPanelClientCount; ++i) {
+    PanelClient &held = gPanelClients[i];
+    if (held.panel.owed == 0) {
+      continue;
+    }
+    if (!sendOwedPanelAlerts(held, "")) {
+      // Not sent. The next client's would fare no better now, and each try holds loop() for as
+      // long as the Notecard takes to refuse twice: the rest wait for the next pass.
+      break;
+    }
+    told = true;
+  }
+  if (told) {
+    gPanelDaysDirty = true;
+    savePanelDaysIfDirty(true);
+  }
+}
+
+// A client's solar alarm about its panel: "panel_dark" (no steady sun for 26 hours of polls, and
+// again every 24 hours while that lasts) or "panel_ok" (the sun is back). True when the note is
+// one that this server reads, with what it says in *alert, for the text message. What it says of
+// the alarm (on, with the hours without sun, or off) is kept with the client's panel days, once
+// the file of those is taken up: until then it waits for the file (holdPanelArrival()). The text
+// message does not wait.
+static bool notePanelAlarm(const char *clientUid, JsonDocument &doc, double epoch, panelday::Alert *alert) {
+  if (!panelday::isPanelAlert(doc["alert"] | "")) {
+    return false;
+  }
+  if (!panelday::readAlert(doc.as<JsonObjectConst>(), alert)) {
+    Serial.print(F("Solar panel alarm from "));
+    Serial.print(clientUid);
+    Serial.println(F(" is not in a layout this server reads"));
+    return false;
+  }
+  char line[160];
+  if (alert->dark) {
+    snprintf(line, sizeof(line), "Solar panel of %s: no steady sun for %u h (it read %.1f V at most)", clientUid,
+             (unsigned)alert->hours, (double)alert->panelMaxV);
+  } else {
+    snprintf(line, sizeof(line), "Solar panel of %s: sun again after %u h", clientUid, (unsigned)alert->hours);
+  }
+  Serial.println(line);
+  addServerSerialLog(line, alert->dark ? "warn" : "info", "panel");
+  // The alarm's own time orders it against the daily reports, which say the same of the alarm.
+  const uint32_t at = panelday::noteTime(doc["t"] | 0.0, epoch, currentEpoch());
+  const uint16_t hours = alert->dark ? (alert->hours > 0 ? alert->hours : (uint16_t)1) : (uint16_t)0;
+  panelday::DayMark said;
+  memset(&said, 0, sizeof(said));
+  said.end = at;
+  panelday::Arrival arrival;
+  if (at == 0 || !panelday::arrivalOf(clientUid, panelday::ARRIVAL_SAID, said, hours, &arrival)) {
+    return true;  // no time to order it by, or no id to keep it under
+  }
+  if (!gPanelDaysTaken) {
+    holdPanelArrival(arrival);
+  } else if (takePanelArrival(arrival)) {
+    gPanelDaysDirty = true;
+    savePanelDaysIfDirty(true);
+  }
+  return true;
+}
+
+// The solar panel of a client in the client list ("pan"), from which the dashboard and the site
+// page draw its badge. Nothing for a client whose panel the server has heard nothing of.
+static void addPanelStatus(JsonObject clientObj, const char *clientUid) {
+  const PanelClient *held = findPanelClient(clientUid);
+  if (held && !panelday::empty(held->panel)) {
+    panelday::writeStatus(held->panel, clientObj["pan"].to<JsonObject>());
+  }
+}
+
+// The solar panels that need a look, for the daily email: {client, site, text} for each client
+// whose panel the server heard of in the last two days (an older one is the stale-client check's
+// to report) and that needs one (panelday::describeAttention()). Nothing is added when none does.
+static void addPanelsToDailyEmail(JsonDocument &doc, double now) {
+  JsonArray panels;
+  for (uint8_t i = 0; i < gPanelClientCount; ++i) {
+    const PanelClient &held = gPanelClients[i];
+    if (panelday::empty(held.panel) || !panelday::fresh(held.panel, now)) {
+      continue;
+    }
+    char text[panelday::ATTENTION_TEXT_MAX];
+    if (!panelday::describeAttention(held.panel, text, sizeof(text))) {
+      continue;
+    }
+    if (panels.isNull()) {
+      panels = doc["panels"].to<JsonArray>();
+    }
+    JsonObject obj = panels.add<JsonObject>();
+    obj["client"] = held.clientUid;
+    const char *site = panelSiteName(held.clientUid);
+    if (site[0] != '\0') {
+      obj["site"] = site;
+    }
+    obj["text"] = text;
+  }
+}
+
+// The file of panel days: a line for each client that has any (panelday::writeClientLine()).
+// True once the file holds them all.
+static bool savePanelDays() {
+#ifdef FILESYSTEM_AVAILABLE
+  #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
+    if (!mbedFS) {
+      return false;
+    }
+    uint8_t clients = 0;
+    for (uint8_t i = 0; i < gPanelClientCount; ++i) {
+      if (!panelday::empty(gPanelClients[i].panel)) {
+        ++clients;
+      }
+    }
+    if (clients == 0 && !posix_file_exists("/fs" PANEL_DAYS_PATH)) {
+      return true;  // nothing to keep, and nothing kept
+    }
+    const size_t size = (size_t)clients * panelday::CLIENT_LINE_MAX + 1;
+    char *buf = (char *)malloc(size);
+    if (!buf) {
+      Serial.println(F("ERROR: Cannot allocate panel day save buffer"));
+      return false;
+    }
+    size_t len = 0;
+    bool whole = true;
+    for (uint8_t i = 0; i < gPanelClientCount; ++i) {
+      const PanelClient &held = gPanelClients[i];
+      if (panelday::empty(held.panel)) {
+        continue;
+      }
+      const size_t written = panelday::writeClientLine(held.clientUid, held.panel, buf + len, size - len);
+      if (written == 0) {
+        // Out of memory for its JSON: CLIENT_LINE_MAX has room for the longest line.
+        Serial.print(F("ERROR: Panel days of "));
+        Serial.print(held.clientUid);
+        Serial.println(F(" could not be written"));
+        whole = false;
+        continue;
+      }
+      len += written;
+    }
+    // A file without a client's days would lose them at a start: the old file stays until a
+    // write holds them all.
+    if (!whole) {
+      free(buf);
+      return false;
+    }
+    const bool written = posix_write_file("/fs" PANEL_DAYS_PATH, buf, len);
+    free(buf);
+    return written;
+  #endif
+#endif
+  return true;  // no file system in this build: nothing to keep them in
+}
+
+// Writes the file of panel days when a day was taken, a client said something new of its panel
+// alarm, or a client with days was removed since the last write that worked: at once when
+// `force` is set, and otherwise (from loop()) every PANEL_DAYS_RETRY_MS after a write that
+// failed. The note of a daily report is deleted once it has been handled, so until a write works
+// its day is in RAM only.
+//
+// Not while the file is still to be taken up (loadPanelDays()): the table may then lack what the
+// file holds, and a file written from it would be without every client's days from before the
+// start, and without the alerts that were still owed. What changed stays to be written.
+static void savePanelDaysIfDirty(bool force) {
+  if (!gPanelDaysDirty || !gPanelDaysTaken) {
+    return;
+  }
+  const unsigned long nowMs = millis();
+  if (!force && (nowMs - gPanelDaysTryMillis) < PANEL_DAYS_RETRY_MS) {
+    return;
+  }
+  gPanelDaysTryMillis = nowMs;
+  if (savePanelDays()) {
+    gPanelDaysDirty = false;
+  } else {
+    Serial.println(F("ERROR: Panel days not saved, trying again in 5 minutes"));
+  }
+}
+
+// One try at taking up the file of panel days: each of its lines into gPanelClients[], a line
+// at a time (panelday::readClientLines()). True when that is settled: every line that is one is
+// in the table, or there is no file to take lines from. False when the file is there and could
+// not be read whole, for a reason that may pass: it did not open, there was no memory for the
+// line or for a line's JSON, or the reading stopped on an error. What was read is in the table
+// then, the rest is still in the file, and loadPanelDays() tries again.
+//
+// Until the file is settled the table holds nothing but its lines: what arrives meanwhile waits
+// (holdPanelArrival()). So a line whose client has an entry is one that an earlier try took up,
+// or that of a client removed since the start (removePanelClient()), and it is passed over. When
+// the table is full, which takes a file with more lines than the table holds, a line gets an
+// entry only when its panel was heard of later than the stalest in the table.
+static bool readPanelDays() {
+#ifdef FILESYSTEM_AVAILABLE
+  #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
+    if (!mbedFS) {
+      return true;  // nothing is kept, and savePanelDays() writes nothing
+    }
+    errno = 0;
+    FILE *fp = fopen("/fs" PANEL_DAYS_PATH, "r");
+    if (!fp) {
+      if (posix_no_such_file("/fs" PANEL_DAYS_PATH, errno)) {
+        return true;  // no panel has reported yet
+      }
+      posix_log_error("fopen", "/fs" PANEL_DAYS_PATH);
+      Serial.println(F("ERROR: Panel days file is there and did not open"));
+      return false;
+    }
+    char *line = (char *)malloc(panelday::CLIENT_LINE_MAX + 1);
+    if (!line) {
+      fclose(fp);
+      Serial.println(F("ERROR: Cannot allocate panel day load buffer"));
+      return false;
+    }
+    uint8_t taken = 0;
+    bool whole = false;
+    const unsigned refused = panelday::readClientLines(
+        fp, line, panelday::CLIENT_LINE_MAX + 1,
+        [&taken](const char *uid, const panelday::ClientPanel &kept) {
+          if (findPanelClient(uid)) {
+            return;  // taken up by an earlier try, or the client was removed since the start
+          }
+          PanelClient *held = findOrCreatePanelClient(uid, &kept);
+          if (!held) {
+            return;  // not a client's id, or older than all a full table holds
+          }
+          held->panel = kept;
+          ++taken;
+        },
+        &whole);
+    fclose(fp);
+    free(line);
+    Serial.print(F("Panel days taken up for clients: "));
+    Serial.println(taken);
+    if (refused > 0) {
+      Serial.print(F("WARNING: Panel day lines not read: "));
+      Serial.println(refused);
+    }
+    if (!whole) {
+      Serial.println(F("ERROR: Panel days file not read whole (a read error, or no memory for a line)"));
+    }
+    return whole;
+  #endif
+#endif
+  return true;  // no file system in this build: nothing to take up
+}
+
+// The file of panel days is settled: taken up, or given up. The entries with nothing in them
+// go: each stood for a client removed while the file was still to be read (removePanelClient()).
+// Then what arrived meanwhile and still waits is taken, in the order it arrived
+// (takePanelArrival()). The table then holds of each panel the days and the alarm that it would
+// hold had the server read these lines at its start and taken each arrival as it came, and from
+// here on the file is written again.
+//
+// The alert emails are not what they would have been: that server sends one as the day arrives
+// that begins a dropping out. Here retryOwedPanelAlerts() sends them once all that waited is
+// taken, for the panels that owe one then, with the panel as it is then and the site as the
+// server knows it. A dropping out that began and ended among the days that waited is not told,
+// and an alert that the file still owed is not sent when a day that waited ended its dropping
+// out.
+static void settlePanelDays() {
+  gPanelDaysTaken = true;
+  uint8_t kept = 0;
+  for (uint8_t i = 0; i < gPanelClientCount; ++i) {
+    if (panelday::empty(gPanelClients[i].panel)) {
+      continue;
+    }
+    if (kept != i) {
+      memcpy(&gPanelClients[kept], &gPanelClients[i], sizeof(PanelClient));
+    }
+    ++kept;
+  }
+  gPanelClientCount = kept;
+  const uint8_t waiting = gPanelWaiting.size();
+  for (uint8_t i = 0; i < waiting; ++i) {
+    if (takePanelArrival(gPanelWaiting.at(i)) != nullptr) {
+      gPanelDaysDirty = true;
+    }
+  }
+  if (waiting > 0) {
+    Serial.print(F("Panel days and alarms that waited for the file, now taken: "));
+    Serial.println(waiting);
+  }
+  gPanelWaiting.clear();
+}
+
+// Takes up the file of panel days, at the start. When the file is there and could not be read
+// whole (readPanelDays()), it is left as it is and not written (savePanelDaysIfDirty()), and
+// loop() tries again every PANEL_DAYS_RETRY_MS (retryPanelDaysLoad()). Days and alarms that
+// arrive meanwhile wait in RAM (holdPanelArrival()), and are taken once the file is settled, in
+// the order they arrived. After PANEL_DAYS_LOAD_TRIES tries the file is given up, or one that
+// never reads whole would keep every new day waiting for good: what was read of it and what
+// arrived since is then all there is, and the next write takes the file's place.
+static void loadPanelDays() {
+  if (gPanelDaysTaken) {
+    return;
+  }
+  gPanelDaysLoadMillis = millis();
+  if (readPanelDays()) {
+    settlePanelDays();
+    return;
+  }
+  ++gPanelDaysLoadTries;
+  if (gPanelDaysLoadTries >= PANEL_DAYS_LOAD_TRIES) {
+    Serial.println(F("ERROR: Panel days file given up: the days it holds that could not be read are lost"));
+    addServerSerialLog("Panel days file could not be read, given up", "error", "panel");
+    settlePanelDays();
+    return;
+  }
+  if (gPanelDaysLoadTries == 1) {
+    addServerSerialLog("Panel days file not read whole, trying again", "warn", "panel");
+  }
+  Serial.println(F("WARNING: Panel days file kept as it is, trying again in 5 minutes"));
+}
+
+// From loop(): the next try at a file of panel days that is still to be taken up.
+static void retryPanelDaysLoad() {
+  if (gPanelDaysTaken || (millis() - gPanelDaysLoadMillis) < PANEL_DAYS_RETRY_MS) {
+    return;
+  }
+  loadPanelDays();
 }
 
 // ============================================================================
@@ -14686,18 +15397,33 @@ static void buildEmailMessageId(char *out, size_t outLen) {
 // {to, subject, message, type:"alarm"} (email supports multi-recipient natively), and the
 // Notehub Route #5 (General HTTP → email API) delivers. No legacy fallback: alarm emails
 // are strictly opt-in per contact — the legacy dailyEmail field remains daily-report-only.
-// Returns 1 when a note was queued, 0 otherwise.
+// Returns 1 when a note was queued, 0 otherwise. `failed`, when given, tells the two kinds of 0
+// apart: true when the contacts could not be read (the file did not open or did not read, or
+// there was no memory for it), the email could not be made for lack of memory, or the Notecard
+// did not take its note (worth another try later); false when there was nothing to send, nobody
+// to send it to, or an email too large for its buffer (which another try would not change).
 #ifndef MAX_EMAIL_ALERT_RECIPIENTS
 #define MAX_EMAIL_ALERT_RECIPIENTS 10  // cost/size guard per alert
 #endif
 
-static uint8_t sendEmailAlert(const char *subject, const char *message, const char *alarmId) {
+static uint8_t sendEmailAlert(const char *subject, const char *message, const char *alarmId, bool *failed) {
+  if (failed) {
+    *failed = false;
+  }
   if (!message || message[0] == '\0') {
     return 0;
   }
 
   JsonDocument contactsDoc;
-  bool loaded = loadContactsConfig(contactsDoc);
+  bool unread = false;
+  bool loaded = loadContactsConfig(contactsDoc, &unread);
+  if (unread || contactsDoc.overflowed()) {
+    // The contacts could not be read: who opted in is not known, which is not "nobody".
+    if (failed) {
+      *failed = true;
+    }
+    return 0;
+  }
   if (!loaded || !contactsDoc["emailAlertRecipients"].is<JsonArray>()) {
     return 0;  // nothing opted in
   }
@@ -14752,6 +15478,10 @@ static uint8_t sendEmailAlert(const char *subject, const char *message, const ch
   }
 
   if (emailList.length() == 0) {
+    // Someone to send to, and no list of them: the memory for the list was not there.
+    if (emailCount > 0 && failed) {
+      *failed = true;
+    }
     return 0;
   }
 
@@ -14763,6 +15493,14 @@ static uint8_t sendEmailAlert(const char *subject, const char *message, const ch
   char messageId[80];
   buildEmailMessageId(messageId, sizeof(messageId));
   doc["id"] = messageId;  // char[] assignment copies into the document
+  if (doc.overflowed()) {
+    // Out of memory: an email that lacks its recipients or its message is not one to send.
+    Serial.println(F("ERROR: out of memory for an email alert - not sent"));
+    if (failed) {
+      *failed = true;
+    }
+    return 0;
+  }
 
   static char buffer[1024];
   size_t len = serializeJson(doc, buffer, sizeof(buffer));
@@ -14826,6 +15564,9 @@ static uint8_t sendEmailAlert(const char *subject, const char *message, const ch
     Serial.print(F(" recipient(s): "));
     Serial.println(message);
     return 1;
+  }
+  if (failed) {
+    *failed = true;  // there was an email, with someone to go to, and the Notecard has no note of it
   }
   return 0;
 }
@@ -15231,6 +15972,10 @@ static void sendDailyEmail() {
     obj["alarmType"] = gSensorRecords[i].alarmType;
   }
 
+  // The solar panels that need a look: {client, site, text} for each (the bridge prints them
+  // under "Solar panels:")
+  addPanelsToDailyEmail(doc, now);
+
   // Check if JSON document overflowed during population
   if (doc.overflowed()) {
     Serial.println(F("Daily email JSON document overflowed"));
@@ -15245,6 +15990,12 @@ static void sendDailyEmail() {
     // The bridge still skips Notehub retries by event ID.
     Serial.println(F("Daily email too large with its message id - retrying without it"));
     doc.remove("id");
+    len = serializeJson(doc, buffer, sizeof(buffer));
+  }
+  if ((len == 0 || len >= sizeof(buffer)) && doc["panels"].is<JsonArray>()) {
+    // Nor must the solar panel lines cost the levels: each site's page shows its panel too.
+    Serial.println(F("Daily email too large with its solar panel lines - retrying without them"));
+    doc.remove("panels");
     len = serializeJson(doc, buffer, sizeof(buffer));
   }
   if (len == 0 || len >= sizeof(buffer)) {
@@ -17025,6 +17776,11 @@ static bool removeClientData(const char *clientUid) {
       break;
     }
   }
+  // Its solar panel days go too, from their table and from their file
+  if (removePanelClient(clientUid)) {
+    removedAny = true;
+  }
+  savePanelDaysIfDirty(true);
 
   // Remove client config snapshot
   for (uint8_t i = 0; i < gClientConfigCount; ++i) {
@@ -18225,7 +18981,16 @@ static void handleArchivedClients(EthernetClient &client, const String &query) {
   serializeJson(doc, client);
 }
 
-static bool loadContactsConfig(JsonDocument &doc) {
+// False when there are no contacts to read. `unread`, when given, is set true when that is not
+// for lack of contacts: the file is there and did not open, reading it failed, or there was no
+// memory for its text or for the document. Another try may then find them, so a caller that must
+// not take "could not read them" for "there are none" looks at it. It stays false when there is
+// no file, an empty one, one too large or one that is not JSON, which another try would not
+// change.
+static bool loadContactsConfig(JsonDocument &doc, bool *unread) {
+  if (unread) {
+    *unread = false;
+  }
 #ifdef FILESYSTEM_AVAILABLE
   if (gContactsCacheValid) {
     if (!deserializeJson(doc, gContactsCache)) {
@@ -18233,23 +18998,35 @@ static bool loadContactsConfig(JsonDocument &doc) {
     }
   }
   #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
+    errno = 0;  // for the fopen() below, which says in it why a file did not open
     if (!mbedFS) return false;
     FILE *file = fopen("/fs/contacts_config.json", "r");
     if (!file) {
+      const bool missing = posix_no_such_file("/fs/contacts_config.json", errno);
       if (gContactsCacheValid && !deserializeJson(doc, gContactsCache)) {
         return true;
+      }
+      if (unread && !missing) {
+        *unread = true;
       }
       return false;
     }
 
-    fseek(file, 0, SEEK_END);
-    long fileSize = ftell(file);
-    fseek(file, 0, SEEK_SET);
+    long fileSize = -1;  // its size could not be told
+    if (fseek(file, 0, SEEK_END) == 0) {
+      fileSize = ftell(file);
+    }
+    if (fseek(file, 0, SEEK_SET) != 0) {
+      fileSize = -1;
+    }
 
     if (fileSize <= 0 || fileSize > 32768) {
       fclose(file);
       if (gContactsCacheValid && !deserializeJson(doc, gContactsCache)) {
         return true;
+      }
+      if (unread && fileSize < 0) {
+        *unread = true;
       }
       return false;
     }
@@ -18260,12 +19037,27 @@ static bool loadContactsConfig(JsonDocument &doc) {
       if (gContactsCacheValid && !deserializeJson(doc, gContactsCache)) {
         return true;
       }
+      if (unread) {
+        *unread = true;
+      }
       return false;
     }
 
     size_t bytesRead = fread(buffer, 1, fileSize, file);
+    const bool readFailed = ferror(file) != 0 || bytesRead != (size_t)fileSize;
     buffer[bytesRead] = '\0';
     fclose(file);
+    if (readFailed) {
+      // Part of the file is not the file: it would read as damaged, or as fewer contacts.
+      free(buffer);
+      if (gContactsCacheValid && !deserializeJson(doc, gContactsCache)) {
+        return true;
+      }
+      if (unread) {
+        *unread = true;
+      }
+      return false;
+    }
 
     DeserializationError err = deserializeJson(doc, buffer);
     free(buffer);
@@ -18282,6 +19074,9 @@ static bool loadContactsConfig(JsonDocument &doc) {
       if (gContactsCacheValid && !deserializeJson(doc, gContactsCache)) {
         return true;
       }
+      if (unread) {
+        *unread = true;  // it is there, and did not open
+      }
       return false;
     }
 
@@ -18290,8 +19085,12 @@ static bool loadContactsConfig(JsonDocument &doc) {
   #endif
 
   if (err) {
+    const bool noMemory = err == DeserializationError::NoMemory;
     if (gContactsCacheValid && !deserializeJson(doc, gContactsCache)) {
       return true;
+    }
+    if (unread && noMemory) {
+      *unread = true;
     }
     return false;
   }
