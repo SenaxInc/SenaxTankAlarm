@@ -29,6 +29,7 @@
 
 #include <Arduino.h>
 #include <Wire.h>
+#include "TankAlarm_FlashSave.h"  // fewer flash erases per save (host-tested in tests/host/flash_save)
 #include <ArduinoJson.h>
 #include "WarmTierStore.h"  // S-D03: warm-tier daily summary storage (host-tested in tests/host/warm_store)
 #if defined(ARDUINO_OPTA) || defined(ARDUINO_PORTENTA_H7_M7) || defined(ARDUINO_PORTENTA_H7_M4)
@@ -110,7 +111,11 @@
 #endif
 
 #ifndef SERVER_HEARTBEAT_INTERVAL_SECONDS
-#define SERVER_HEARTBEAT_INTERVAL_SECONDS 3600UL  // Persist heartbeat once per hour
+// Every 6 hours, not hourly: each save wears the two flash blocks of the /fs folder
+// (TankAlarm_FlashSave.h). The file dates a power loss, so the "Offline for N hours" of
+// the power-loss text can read up to this much too high, and an outage this much
+// shorter than SERVER_DOWN_THRESHOLD_SECONDS can already bring the text.
+#define SERVER_HEARTBEAT_INTERVAL_SECONDS 21600UL
 #endif
 
 #ifndef SERVER_DOWN_THRESHOLD_SECONDS
@@ -189,6 +194,29 @@
 #define REGISTRY_SAVE_INTERVAL_MS 300000UL  // Save every 5 minutes if dirty
 #endif
 
+// Flash wear (TankAlarm_FlashSave.h). The periodic save above still runs every 5 minutes,
+// and still saves at once what must be right after a restart: a new sensor or client, an
+// alarm, a name, a firmware state. When all that changed is readings (levels, voltages,
+// signal, the times of reports), the save waits: for the sensor registry until an hour
+// after its last write, for the client metadata six hours. A restart then brings back
+// readings that are at most that old, each with its own time, until the clients report
+// again. Set both to REGISTRY_SAVE_INTERVAL_MS to save as often as before.
+#ifndef FLASH_REGISTRY_READINGS_SAVE_MS
+#define FLASH_REGISTRY_READINGS_SAVE_MS 3600000UL   // sensor_registry.json: readings at most hourly
+#endif
+#ifndef FLASH_METADATA_READINGS_SAVE_MS
+#define FLASH_METADATA_READINGS_SAVE_MS 21600000UL  // client_metadata.json: readings at most every 6 hours
+#endif
+// How often loop() looks at what is waiting to be saved (it hashes the records for that)
+#ifndef FLASH_SAVE_LOOK_MS
+#define FLASH_SAVE_LOOK_MS 30000UL
+#endif
+// After a save that failed, the next try waits this long. A save by .tmp and rename wears
+// the folder's blocks even when it fails, and loop() used to try again at every pass.
+#ifndef FLASH_SAVE_RETRY_MS
+#define FLASH_SAVE_RETRY_MS 300000UL
+#endif
+
 // CONFIG_ACK_INBOX_FILE is defined in TankAlarm_Common.h
 
 #ifndef FTP_PORT_DEFAULT
@@ -215,6 +243,15 @@
 
 #ifndef FTP_BACKUP_MARKER_PATH
 #define FTP_BACKUP_MARKER_PATH "/ftp_backup_marker.txt"
+#endif
+
+// 1 saves the marker at every step the FTPS library reports as well (about 30 more saves
+// for each file of a backup): only to find the step at which a backup hangs and the
+// watchdog restarts the server. As shipped the marker is saved at the backup's own stages
+// and before and after the connection and each file; the library's steps are kept in RAM
+// (the "trace" of /api/ftp-backup-status), which a restart clears.
+#ifndef FTP_MARKER_EVERY_FTPS_PHASE
+#define FTP_MARKER_EVERY_FTPS_PHASE 0
 #endif
 
 // Diagnostic switch: when enabled for FTPS backups, reconnect for each file
@@ -1347,6 +1384,8 @@ static unsigned long gLastStaleCheckMillis = 0;
 // Wraps tankalarm_posix_write_file_atomic() with counters so the dashboard
 // can show per-boot write activity. Hash-gate skips also tracked so we can
 // see how often the throttle is actually preventing redundant writes.
+// The files of kOneStepSaveFiles are rewritten in one step instead, which
+// wears the flash less (see there).
 //
 // IMPORTANT: All persistent writers in this sketch should call
 // serverWriteFileAtomic() instead of tankalarm_posix_write_file_atomic()
@@ -1361,10 +1400,17 @@ static unsigned long gLastFlashWriteMillis = 0;
 static char gLastFlashWriteFailurePath[64] = "";
 static unsigned long gLastFlashWriteFailureMillis = 0;
 
-// Records one flash write (also used by the warm-tier writers, which stream
-// instead of calling serverWriteFileAtomic). S-D03: the path is copied; callers
-// pass stack buffers that no longer exist when /api/system-status reads it.
-static void serverNoteFlashWrite(const char *path, uint32_t bytes, bool ok) {
+// What wears the chip is not the bytes but how often a save changes its folder: each
+// change erases one of the folder's two flash blocks (TankAlarm_FlashSave.h). Counted
+// here for the saves of the two folders the server writes to, /fs and /fs/history.
+// Removals and appends change a folder once each and are not counted.
+static volatile uint32_t gFlashDirUpdatesRoot = 0;
+static volatile uint32_t gFlashDirUpdatesHistory = 0;
+
+// Records one flash save and how often it changed its folder. S-D03: the path is
+// copied; callers pass stack buffers that no longer exist when /api/system-status
+// reads it.
+static void serverNoteFlashSave(const char *path, uint32_t bytes, bool ok, uint8_t dirUpdates) {
   if (ok) {
     gFlashWritesSinceBoot++;
     gFlashBytesWrittenSinceBoot += bytes;
@@ -1375,12 +1421,162 @@ static void serverNoteFlashWrite(const char *path, uint32_t bytes, bool ok) {
     strlcpy(gLastFlashWriteFailurePath, path ? path : "", sizeof(gLastFlashWriteFailurePath));
     gLastFlashWriteFailureMillis = millis();
   }
+  if (flashsave::directlyIn(path, "/fs")) {
+    gFlashDirUpdatesRoot += dirUpdates;
+  } else if (flashsave::inFolder(path, "/fs/history")) {
+    gFlashDirUpdatesHistory += dirUpdates;
+  }
+}
+
+// Records one flash write by .tmp and rename (the warm-tier writers, which stream
+// instead of calling serverWriteFileAtomic, report theirs here).
+static void serverNoteFlashWrite(const char *path, uint32_t bytes, bool ok) {
+  serverNoteFlashSave(path, bytes, ok,
+                      ok ? flashsave::DIR_UPDATES_TMP_RENAME : flashsave::DIR_UPDATES_TMP_RENAME_FAILED);
+}
+
+// The files the server saves on its own schedule, without anyone changing a setting:
+// these are rewritten in one step, which changes the folder once where a save by .tmp
+// and rename changes it five times (flashsave::rewriteInPlace). A power loss or a failed
+// write during such a save leaves the old contents whole, as before. Files a person
+// sets (config, contacts, calibration, ...) are not here and are saved as before.
+static const char *const kOneStepSaveFiles[] = {
+  "/fs/server_heartbeat.json",
+  "/fs" SENSOR_REGISTRY_PATH,
+  "/fs" CLIENT_METADATA_CACHE_PATH,
+  "/fs/history/hot_tier.json",
+  "/fs" FTP_BACKUP_MARKER_PATH,
+  nullptr
+};
+
+// What must be right in sensor_registry.json after a restart: which sensors there are,
+// their names and kinds, alarms, the text-message limits and snoozes. The readings (level,
+// mA, volts, the time of the last report, the 24-hour comparison) are left out: when only
+// those changed, the periodic save may wait (FLASH_REGISTRY_READINGS_SAVE_MS).
+static uint32_t sensorRegistryKeyHash() {
+  flashsave::Hash h;
+  for (uint8_t i = 0; i < gSensorRecordCount; ++i) {
+    const SensorRecord &rec = gSensorRecords[i];
+    if (rec.clientUid[0] == '\0') continue;  // not saved either
+    h.text(rec.clientUid);
+    h.number(rec.sensorIndex);
+    h.number(rec.userNumber);
+    h.text(rec.site);
+    h.text(rec.label);
+    h.text(rec.contents);
+    h.text(rec.objectType);
+    h.text(rec.sensorType);
+    h.text(rec.measurementUnit);
+    h.flag(rec.alarmActive);
+    h.text(rec.alarmType);
+    h.number(rec.firstSeenEpoch);
+    h.number(rec.lastSmsAlertEpoch);
+    h.number(rec.smsAlertsInLastHour);
+    h.number(rec.reminderSnoozeEpoch);
+  }
+  return h.value;
+}
+
+// The same for client_metadata.json: which clients there are, their firmware and update
+// state, the last system alarm, a pending removal, and whether a voltage, a location and
+// a signal are known at all. The values of those three and their times are the readings
+// (FLASH_METADATA_READINGS_SAVE_MS), and so is the weather grid of a location: a cache
+// that is looked up again when it is missing.
+static uint32_t clientMetadataKeyHash() {
+  flashsave::Hash h;
+  for (uint8_t i = 0; i < gClientMetadataCount; ++i) {
+    const ClientMetadata &meta = gClientMetadata[i];
+    if (meta.clientUid[0] == '\0') continue;  // not saved either
+    h.text(meta.clientUid);
+    h.text(meta.firmwareVersion);
+    h.text(meta.expectedFirmwareVersion);
+    h.text(meta.otaState);
+    h.number(meta.otaStateEpoch);
+    h.text(meta.otaDetail);
+    h.number(meta.otaAttempts);
+    h.text(meta.lastSystemAlarmType);
+    h.number(meta.lastSystemAlarmEpoch);
+    h.flag(meta.staleDeletionPending);
+    h.flag(meta.vinVoltage > 0.0f);
+    h.flag(meta.latitude != 0.0f || meta.longitude != 0.0f);
+    h.flag(meta.signalBars >= 0);
+  }
+  return h.value;
+}
+
+static flashsave::SaveGate gRegistrySaveGate;
+static flashsave::SaveGate gMetadataSaveGate;
+static const flashsave::GateTimes kRegistrySaveTimes = {
+  REGISTRY_SAVE_INTERVAL_MS, FLASH_REGISTRY_READINGS_SAVE_MS, REGISTRY_SAVE_INTERVAL_MS, FLASH_SAVE_LOOK_MS
+};
+static const flashsave::GateTimes kMetadataSaveTimes = {
+  REGISTRY_SAVE_INTERVAL_MS, FLASH_METADATA_READINGS_SAVE_MS, REGISTRY_SAVE_INTERVAL_MS, FLASH_SAVE_LOOK_MS
+};
+static flashsave::Retry gHeartbeatSaveRetry;
+static flashsave::Retry gConfigSaveRetry;
+
+// For loop(), right before its periodic saves: true when the save of the sensor registry
+// should wait, with gSensorRegistryDirty lowered for the periodic block. loop() raises
+// the flag again right after the block. The time is millis() of this moment and not
+// loop()'s `now`: a handler may have saved the file since loop() read the clock, and the
+// wait counts from that save (flashNoteRamImageSaved).
+static bool flashHoldRegistrySave() {
+  return flashsave::holdFlag(gRegistrySaveGate, gSensorRegistryDirty, (uint32_t)millis(), sensorRegistryKeyHash,
+                             kRegistrySaveTimes);
+}
+
+// The same for the client metadata and gClientMetadataDirty.
+static bool flashHoldMetadataSave() {
+  return flashsave::holdFlag(gMetadataSaveGate, gClientMetadataDirty, (uint32_t)millis(), clientMetadataKeyHash,
+                             kMetadataSaveTimes);
 }
 
 static inline bool serverWriteFileAtomic(const char *path, const char *data, size_t len) {
-  bool ok = tankalarm_posix_write_file_atomic(path, data, len);
-  serverNoteFlashWrite(path, (uint32_t)len, ok);
+  bool ok = false;
+  uint8_t dirUpdates = 0;
+  flashsave::Result oneStep = flashsave::NOT_THERE;
+  if (flashsave::inList(path, kOneStepSaveFiles)) {
+    oneStep = flashsave::rewriteInPlace(path, data, len);
+  }
+  if (oneStep == flashsave::NOT_THERE) {
+    // Not one of the list, or its first save: by .tmp and rename
+    ok = tankalarm_posix_write_file_atomic(path, data, len);
+    dirUpdates = ok ? flashsave::DIR_UPDATES_TMP_RENAME : flashsave::DIR_UPDATES_TMP_RENAME_FAILED;
+  } else {
+    ok = (oneStep == flashsave::SAVED);
+    dirUpdates = ok ? flashsave::DIR_UPDATES_ONE_STEP : 0;
+    if (!ok) {
+      Serial.print(F("Flash save failed, the file keeps what it had: "));
+      Serial.println(path);
+    }
+  }
+  serverNoteFlashSave(path, (uint32_t)len, ok, dirUpdates);
+  if (ok) {
+    // Whoever wrote one of the two files, an FTP restore for one: what it now holds is
+    // not taken as known, so its next periodic save does not wait. The saves of what is
+    // in RAM say more right after this (flashNoteRamImageSaved).
+    if (strcmp(path, "/fs" SENSOR_REGISTRY_PATH) == 0) {
+      gRegistrySaveGate = flashsave::SaveGate();
+    } else if (strcmp(path, "/fs" CLIENT_METADATA_CACHE_PATH) == 0) {
+      gMetadataSaveGate = flashsave::SaveGate();
+    }
+  }
   return ok;
+}
+
+// saveSensorRegistry() and saveClientMetadataCache() save through posix_write_file(),
+// which calls this after a save that worked: the file holds what is in RAM, and the wait
+// of its periodic save counts from here.
+static void flashNoteRamImageSaved(const char *path) {
+  if (path == nullptr) {
+    return;
+  }
+  const uint32_t nowMs = (uint32_t)millis();
+  if (strcmp(path, "/fs" SENSOR_REGISTRY_PATH) == 0) {
+    flashsave::gateSaved(gRegistrySaveGate, sensorRegistryKeyHash(), nowMs);
+  } else if (strcmp(path, "/fs" CLIENT_METADATA_CACHE_PATH) == 0) {
+    flashsave::gateSaved(gMetadataSaveGate, clientMetadataKeyHash(), nowMs);
+  }
 }
 
 // FNV-1a 32-bit hash. Used to gate periodic full-file rewrites: if the
@@ -1410,7 +1606,12 @@ static inline void posix_log_error(const char *op, const char *path) { tankalarm
 // to prevent data loss on power failure during save operations. Routed through
 // serverWriteFileAtomic() so writes are counted in /api/system-status.
 static bool posix_write_file(const char *path, const char *data, size_t len) {
-  return serverWriteFileAtomic(path, data, len);
+  // saveSensorRegistry() and saveClientMetadataCache() save here. Their files are of
+  // kOneStepSaveFiles: after their first save they are rewritten in one step, which keeps
+  // the old contents through a power failure just as the write to a .tmp and rename does.
+  const bool ok = serverWriteFileAtomic(path, data, len);
+  if (ok) flashNoteRamImageSaved(path);
+  return ok;
 }
 
 // POSIX-compliant safe file read with error handling
@@ -4848,7 +5049,9 @@ void loop() {
     }
 
     if (gLastHeartbeatPersistEpoch <= 0.0 || (nowEpoch - gLastHeartbeatPersistEpoch) >= SERVER_HEARTBEAT_INTERVAL_SECONDS) {
-      if (saveServerHeartbeatEpoch(nowEpoch)) {
+      // A save that failed is tried again after FLASH_SAVE_RETRY_MS, not at every pass
+      if (flashsave::retryDue(gHeartbeatSaveRetry, (uint32_t)now, FLASH_SAVE_RETRY_MS) &&
+          flashsave::retryResult(gHeartbeatSaveRetry, saveServerHeartbeatEpoch(nowEpoch), (uint32_t)now)) {
         gLastHeartbeatPersistEpoch = nowEpoch;
       }
     }
@@ -4951,6 +5154,12 @@ void loop() {
     gLastVoltageCheckMillis = now;
     checkServerVoltage();
   }
+
+  // Flash wear: when only readings wait to be saved, the two periodic saves below wait
+  // (TankAlarm_FlashSave.h). The flags are lowered for those saves alone and are raised
+  // again right after them.
+  const bool registrySaveHeld = flashHoldRegistrySave();
+  const bool metadataSaveHeld = flashHoldMetadataSave();
   
   // Periodic sensor registry save (when dirty, every 5 minutes)
   if (gSensorRegistryDirty && (now - gLastRegistrySaveMillis > REGISTRY_SAVE_INTERVAL_MS)) {
@@ -4965,6 +5174,9 @@ void loop() {
     gClientMetadataDirty = false;
   }
   
+  if (registrySaveHeld) gSensorRegistryDirty = true;
+  if (metadataSaveHeld) gClientMetadataDirty = true;
+
   // Periodic stale client check (every hour)
   if (now - gLastStaleCheckMillis > STALE_CHECK_INTERVAL_MS) {
     gLastStaleCheckMillis = now;
@@ -4972,7 +5184,9 @@ void loop() {
   }
 
   if (gConfigDirty) {
-    if (saveConfig(gConfig)) {
+    // A save that failed is tried again after FLASH_SAVE_RETRY_MS, not at every pass
+    if (flashsave::retryDue(gConfigSaveRetry, (uint32_t)now, FLASH_SAVE_RETRY_MS) &&
+        flashsave::retryResult(gConfigSaveRetry, saveConfig(gConfig), (uint32_t)now)) {
       gConfigDirty = false;
       if (gConfig.ftpEnabled && gConfig.ftpBackupOnChange) {
         gPendingFtpBackup = true;
@@ -6381,7 +6595,9 @@ static void printMemoryBudget() {
 
 // /api/system-status: surfaces the flash-write counters, free-heap snapshot,
 // uptime, and pool capacities. Intended for operators running the dashboard
-// to spot (a) flash wear (writes/sec trending up), (b) the hash-gate
+// to spot (a) flash wear (writes/sec trending up; dirUpdatesRoot per day is the
+// figure to watch: at 100,000 erases a block, the two flash blocks of the /fs folder
+// take about 200,000 of them), (b) the hash-gate
 // throttle firing as expected, and (c) heap headroom over time. Cheap
 // (no flash I/O), so safe to poll from the UI.
 
@@ -6396,6 +6612,10 @@ static void handleSystemStatusGet(EthernetClient &client) {
   flash["failures"] = gFlashWriteFailuresSinceBoot;
   flash["skippedHash"] = gFlashWritesSkippedHash;
   flash["bytesWritten"] = gFlashBytesWrittenSinceBoot;
+  // Folder changes by saves since the start: each one erases one of the folder's two
+  // flash blocks, which is what wears the chip (TankAlarm_FlashSave.h)
+  flash["dirUpdatesRoot"] = (uint32_t)gFlashDirUpdatesRoot;
+  flash["dirUpdatesHistory"] = (uint32_t)gFlashDirUpdatesHistory;
   flash["lastPath"] = gLastFlashWritePath;
   flash["lastMs"] = (uint32_t)gLastFlashWriteMillis;
   flash["lastFailurePath"] = gLastFlashWriteFailurePath;
@@ -6449,14 +6669,18 @@ static void ftpsTraceCallback(const char *phase) {
   const char *p = phase ? phase : "?";
   Serial.print(F("FTPS phase: "));
   Serial.println(p);
-  // DIAG: Persist every phase to the on-disk backup marker so we can recover
-  // the last-executed FTPS phase across a watchdog reboot. Marker writes are
-  // atomic and rare (one per store()/connect() milestone), so this does not
-  // materially affect FTPS timing. NOTE: do NOT kick the watchdog here --
-  // kicking during closeData() converts a watchdog reset (recoverable) into
-  // a permanent indefinite hang because the underlying Mbed close still
-  // blocks forever.
+  // DIAG (FTP_MARKER_EVERY_FTPS_PHASE): persist every phase to the on-disk backup
+  // marker so we can recover the last-executed FTPS phase across a watchdog reboot.
+  // Off as shipped: the library reports about 30 phases for each stored file, and
+  // each marker save wears the flash blocks of the /fs folder. Without it the marker
+  // still has the backup's stage and the connect and store milestones
+  // (ftpsConnectAndLogin, ftpsStoreBuffer), and every phase is in the RAM trace below.
+  // NOTE: do NOT kick the watchdog here -- kicking during closeData() converts a
+  // watchdog reset (recoverable) into a permanent indefinite hang because the
+  // underlying Mbed close still blocks forever.
+#if FTP_MARKER_EVERY_FTPS_PHASE
   writeFtpBackupMarker(p);
+#endif
   // Also append to RAM buffer, with elapsed millis, separated by '|'.
   char line[96];
   int n = snprintf(line, sizeof(line), "%lu:%s|", (unsigned long)millis(), p);
