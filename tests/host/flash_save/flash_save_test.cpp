@@ -35,6 +35,7 @@ using flashsave::FAILED;
 using flashsave::NOT_THERE;
 using flashsave::Result;
 using flashsave::SAVED;
+using flashsave::UNSURE;
 
 // ============================================================================
 // Minimal test framework
@@ -311,30 +312,46 @@ static void testHelperRules() {
   CHECK(flashsave::rewriteInPlace("/fs/a.json", data, 10) == FAILED);
   CHECK_MSG(fake::said() == "open /fs/a.json; write 7 10; close 7; ", "%s", fake::said().c_str());
 
-  // A write that took only a part, or nothing, or claims more than it was given: a
-  // failure, and again no second write
+  // A write that took only a part, or nothing, or claims more than it was given: again no
+  // second write. The close then puts in place what was taken, so what the file holds is
+  // not known, whatever the close answers
   for (long answer : {9L, 1L, 0L, 11L}) {
-    fake::use();
-    fake::writeAnswer = answer;
-    CHECK_MSG(flashsave::rewriteInPlace("/fs/a.json", data, 10) == FAILED, "write answered %ld", answer);
-    CHECK_MSG(fake::said() == "open /fs/a.json; write 7 10; close 7; ", "%s", fake::said().c_str());
+    for (int closeAnswer : {0, -1}) {
+      fake::use();
+      fake::writeAnswer = answer;
+      fake::closeAnswer = closeAnswer;
+      CHECK_MSG(flashsave::rewriteInPlace("/fs/a.json", data, 10) == UNSURE, "write answered %ld, close %d", answer,
+                closeAnswer);
+      CHECK_MSG(fake::said() == "open /fs/a.json; write 7 10; close 7; ", "%s", fake::said().c_str());
+    }
   }
 
-  // The close fails: the save failed, though the write went through. Only 0 is a close
-  // that worked
+  // The close reports an error though the write went through: the new contents may be in
+  // place or not. Only 0 is a close that worked
   for (int answer : {-1, -5, 1, 7}) {
     fake::use();
     fake::closeAnswer = answer;
-    CHECK_MSG(flashsave::rewriteInPlace("/fs/a.json", data, 10) == FAILED, "close answered %d", answer);
+    CHECK_MSG(flashsave::rewriteInPlace("/fs/a.json", data, 10) == UNSURE, "close answered %d", answer);
     CHECK_MSG(fake::said() == "open /fs/a.json; write 7 10; close 7; ", "%s", fake::said().c_str());
   }
 
-  // The write and the close fail
-  fake::use();
-  fake::writeAnswer = -1;
-  fake::closeAnswer = -1;
-  CHECK(flashsave::rewriteInPlace("/fs/a.json", data, 10) == FAILED);
-  CHECK_MSG(fake::said() == "open /fs/a.json; write 7 10; close 7; ", "%s", fake::said().c_str());
+  // The write and the close fail: the write decides. The close of a file whose write
+  // failed changes nothing (on LittleFS: "chip errors" below)
+  for (long answer : {-1L, -5L}) {
+    fake::use();
+    fake::writeAnswer = answer;
+    fake::closeAnswer = -1;
+    CHECK(flashsave::rewriteInPlace("/fs/a.json", data, 10) == FAILED);
+    CHECK_MSG(fake::said() == "open /fs/a.json; write 7 10; close 7; ", "%s", fake::said().c_str());
+  }
+
+  // What each result counts as for the wear counters: a close that failed counts as a
+  // change of the folder, a failed open or write as none
+  CHECK(flashsave::dirUpdatesOneStep(SAVED) == 1);
+  CHECK(flashsave::dirUpdatesOneStep(UNSURE) == 1);
+  CHECK(flashsave::dirUpdatesOneStep(FAILED) == 0);
+  CHECK(flashsave::dirUpdatesOneStep(NOT_THERE) == 0);
+  CHECK(flashsave::DIR_UPDATES_ONE_STEP == 1 && flashsave::DIR_UPDATES_TMP_RENAME == 5);
 
   // No bytes: the file is opened and closed (it is then empty), nothing is written
   fake::use();
@@ -809,8 +826,11 @@ static void testPowerCutsLongFolder() {
 struct ErrorCount {
   long tries = 0;
   long saved = 0;
-  long failedOld = 0;
-  long failedNew = 0;
+  long failed = 0;          // FAILED: the open or the write
+  long unsureOld = 0;       // UNSURE (the close) with the old contents
+  long unsureNew = 0;       // UNSURE with the new ones
+  long unsureNoErase = 0;   // UNSURE without an erase on the folder's two blocks
+  uint32_t mostErases = 0;  // the most erases the folder's two blocks took in one save
   long notOpened = 0;
   long stops = 0;
 };
@@ -831,8 +851,10 @@ struct ErrorCount {
 //    read of that place gets the bytes of another. Nothing restarts the server for that.
 // The tests look at what is on the chip when the save comes back, which is what a restart
 // finds: for these two faults they restart the server there.
+//
+// `dirErases`: the erases the two blocks of the file's folder took during the save.
 static void afterFault(const std::string &name, Result r, const Content &before, const Content &after, ErrorCount &count,
-                       bool readFault, const char *when) {
+                       bool readFault, uint32_t dirErases, const char *when) {
   chip::disarm();
   ++count.tries;
   if (readFault || chip::gLfs.pcache.block != 0xffffffff) {
@@ -844,15 +866,30 @@ static void afterFault(const std::string &name, Result r, const Content &before,
   }
   const int had = which(name, before, after);
   CHECK_MSG(had == 0 || had == 1, "%s: the file holds neither the old nor the new contents", when);
+  count.mostErases = std::max(count.mostErases, dirErases);
+  // Whatever went wrong, the save is counted as one change of the folder at most
+  // (dirUpdatesOneStep): its two blocks never took more than that
+  CHECK_MSG(dirErases <= flashsave::dirUpdatesOneStep(r), "%s: result %d, and the folder's blocks took %u erases", when,
+            (int)r, (unsigned)dirErases);
   if (r == SAVED) {
     ++count.saved;
     CHECK_MSG(had == 1, "%s: the save reported success and the old contents are there", when);
   } else if (r == NOT_THERE) {
     ++count.notOpened;
     CHECK_MSG(had == 0, "%s: the file was not opened and has changed", when);
+  } else if (r == FAILED) {
+    // The open or the write failed: the old contents, and the folder was left alone
+    ++count.failed;
+    CHECK_MSG(had == 0, "%s: the open or the write failed and the new contents are there", when);
+    CHECK_MSG(dirErases == 0, "%s: the open or the write failed and the folder's blocks took %u erases", when,
+              (unsigned)dirErases);
   } else {
-    if (had == 0) ++count.failedOld;
-    if (had == 1) ++count.failedNew;
+    // The close failed: the old contents or the new ones (checked above), with the folder
+    // changed or not
+    CHECK_MSG(r == UNSURE, "%s: result %d", when, (int)r);
+    if (had == 0) ++count.unsureOld;
+    if (had == 1) ++count.unsureNew;
+    if (dirErases == 0) ++count.unsureNoErase;
   }
   checkOthers(name, when);
   if (had >= 0) {
@@ -866,13 +903,21 @@ static void errorsEverywhere(const std::string &name, const Content &after, Erro
   std::vector<uint8_t> data;
   pattern(data, after);
 
+  // The two blocks of the file's folder. Every try below starts from this same moment.
+  lfs_block_t dirPair[2];
+  chip::dirBlocks(name.compare(0, 8, "history/") == 0 ? "/history" : "/", dirPair);
+  const uint32_t erasesBefore = erasesOf(dirPair);
+
   chip::checkpoint();
   const long opsBefore = chip::gProgs + chip::gEraseOps;
   const long readsBefore = chip::gReads;
   CHECK(flashsave::rewriteInPlace(path.c_str(), (const char *)data.data(), data.size()) == SAVED);
   const long ops = chip::gProgs + chip::gEraseOps - opsBefore;
   const long reads = chip::gReads - readsBefore;
+  CHECK_MSG(erasesOf(dirPair) - erasesBefore == 1, "%s: %u erases on the folder's blocks for a save without a fault",
+            name.c_str(), (unsigned)(erasesOf(dirPair) - erasesBefore));
   chip::rollback();
+  CHECK(erasesOf(dirPair) == erasesBefore);
 
   // A program or an erase reports an error: done or not, once or from then on, as an
   // I/O error or as "this block is bad"
@@ -886,7 +931,7 @@ static void errorsEverywhere(const std::string &name, const Content &after, Erro
       chip::checkpoint();
       chip::armError(at, false, done, forGood, err);
       const Result r = flashsave::rewriteInPlace(path.c_str(), (const char *)data.data(), data.size());
-      afterFault(name, r, before, after, count, false, when.c_str());
+      afterFault(name, r, before, after, count, false, erasesOf(dirPair) - erasesBefore, when.c_str());
       chip::rollback();
     }
   }
@@ -898,7 +943,7 @@ static void errorsEverywhere(const std::string &name, const Content &after, Erro
       chip::checkpoint();
       chip::armError(at, true, false, forGood != 0, LFS_ERR_IO);
       const Result r = flashsave::rewriteInPlace(path.c_str(), (const char *)data.data(), data.size());
-      afterFault(name, r, before, after, count, true, when.c_str());
+      afterFault(name, r, before, after, count, true, erasesOf(dirPair) - erasesBefore, when.c_str());
       chip::rollback();
     }
   }
@@ -913,7 +958,7 @@ static void errorsEverywhere(const std::string &name, const Content &after, Erro
       if (chip::gRandom == 0) chip::gRandom = 1;
       chip::armSilent(at, reach);
       const Result r = flashsave::rewriteInPlace(path.c_str(), (const char *)data.data(), data.size());
-      afterFault(name, r, before, after, count, false, when.c_str());
+      afterFault(name, r, before, after, count, false, erasesOf(dirPair) - erasesBefore, when.c_str());
       chip::rollback();
     }
   }
@@ -933,12 +978,18 @@ static void testChipErrors() {
     errorsEverywhere("history/hot_tier.json", fresh(45000), count);
   }
   CHECK(count.tries > 1000);
-  CHECK(count.saved > 0 && count.failedOld > 0);
+  CHECK(count.saved > 0 && count.failed > 0);
+  // Both outcomes of a close that failed are in the run, and so are both for the folder
+  CHECK(count.unsureOld > 0 && count.unsureNew > 0);
+  CHECK(count.unsureNoErase > 0 && count.unsureNoErase < count.unsureOld + count.unsureNew);
+  CHECK(count.mostErases == 1);
   CHECK(count.notOpened == 0);  // the file was there every time
-  printf("    %ld chip faults: %ld saves went through all the same, %ld failed and left the old contents,\n"
-         "      %ld reported a failure with the new contents in place; after %ld of them LittleFS would\n"
-         "      stop the firmware at its next write\n",
-         count.tries, count.saved, count.failedOld, count.failedNew, count.stops);
+  printf("    %ld chip faults: %ld saves went through all the same; %ld failed at the open or the write\n"
+         "      and left the old contents and the folder alone; %ld failed at the close, %ld of them with\n"
+         "      the old contents and %ld with the new ones in place, %ld without an erase on the folder's\n"
+         "      blocks. After %ld of the faults LittleFS would stop the firmware at its next write\n",
+         count.tries, count.saved, count.failed, count.unsureOld + count.unsureNew, count.unsureOld, count.unsureNew,
+         count.unsureNoErase, count.stops);
 }
 
 // ============================================================================
@@ -992,6 +1043,32 @@ static void testDiskFull() {
   }
   checkOthers("", "after one-step saves on a full disk");
 
+  // A file of a few bytes fails the same way once no block is free at all: LittleFS takes
+  // a block for the new contents at the write, not at the close. So on a full disk the
+  // result is FAILED and not UNSURE, and the count of folder changes (none) is exact.
+  for (int i = 0; (long)chip::gBlockCount - usedBlocks() > 0; ++i) {
+    const std::string name = fmtStr("history/last_%04d.bin", i);
+    const Content c = fresh(100);
+    const int err = saveTmpRename(name, c);
+    if (err) {
+      CHECK_MSG(err == LFS_ERR_NOSPC, "filling the last blocks: %d", err);
+      break;
+    }
+    gModel[name] = c;
+    fillers.push_back(name);
+    if (i > 10) chip::die("the last blocks do not fill", 0);
+  }
+  CHECK_MSG((long)chip::gBlockCount - usedBlocks() == 0, "%ld blocks free", (long)chip::gBlockCount - usedBlocks());
+  const Content beat = gModel["server_heartbeat.json"];
+  for (int i = 0; i < 5; ++i) {
+    chip::forgetErases();
+    CHECK(saveOneStep("server_heartbeat.json", fresh(22)) == FAILED);
+    CHECK_MSG(erasesOf(root) == 0, "a small one-step save that failed erased the folder's blocks %u times",
+              (unsigned)erasesOf(root));
+    CHECK(holds("server_heartbeat.json", beat));
+  }
+  checkOthers("", "after small one-step saves on a full disk");
+
   // The same save by .tmp and rename fails too, and each try erases the folder's blocks
   // twice (the .tmp is made, then removed): why a failed save must not be tried again at
   // every pass of loop()
@@ -1008,10 +1085,12 @@ static void testDiskFull() {
   checkOthers("", "full disk, after a restart");
 
   // Room again: the save goes through
-  for (size_t i = 0; i < fillers.size() && i < 3; ++i) {
-    CHECK(lfs_remove(&chip::gLfs, fillers[fillers.size() - 1 - i].c_str()) == 0);
-    gModel.erase(fillers[fillers.size() - 1 - i]);
+  while (!fillers.empty() && (long)chip::gBlockCount - usedBlocks() < 8) {
+    CHECK(lfs_remove(&chip::gLfs, fillers.back().c_str()) == 0);
+    gModel.erase(fillers.back());
+    fillers.pop_back();
   }
+  CHECK((long)chip::gBlockCount - usedBlocks() >= 8);
   const Content after = fresh(14000);
   CHECK(saveOneStep("sensor_registry.json", after) == SAVED);
   gModel["sensor_registry.json"] = after;

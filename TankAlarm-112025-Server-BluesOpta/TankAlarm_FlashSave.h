@@ -19,8 +19,10 @@
 //    and names them in the folder only when the file is closed, in one update of the
 //    folder. With the power lost at any moment before that, the file still has its old
 //    contents, whole; after it, the new ones. When the write fails, the close leaves the
-//    folder alone and the old contents stay. The file is never created here: one that is
-//    not there yet is saved by .tmp and rename as before, so no empty file is ever seen.
+//    folder alone and the old contents stay. When the close itself reports an error, the
+//    file has the old contents or the new ones, and which is not known (UNSURE). The file
+//    is never created here: one that is not there yet is saved by .tmp and rename as
+//    before, so no empty file is ever seen.
 //  - SaveGate: lets a periodic save wait when nothing changed but readings (levels,
 //    voltages, times of reports). What must be right after a restart (a new sensor or
 //    client, an alarm, a name) is still saved at the next 5-minute save.
@@ -70,14 +72,24 @@ enum Result : uint8_t {
   SAVED = 0,      // the file has the new contents
   NOT_THERE = 1,  // there is no such file yet (ENOENT): nothing was touched; the caller
                   // saves it by .tmp and rename
-  FAILED = 2      // the open, the write or the close failed: the file has its old
-                  // contents (or the new ones, when only the close's answer was lost)
+  FAILED = 2,     // the open or the write failed: the file has its old contents, and its
+                  // folder was not changed
+  UNSURE = 3      // the write went through and the close reported an error: the file has
+                  // its old contents or the new ones, and its folder may have changed. (The
+                  // close is where the new contents take the old ones' place, and the
+                  // error can come before that, in it or after it.)
 };
 
 // How often a save changes its folder (each change is one erase on one of the folder's two
-// blocks), for the counters in /api/system-status. A one-step save that fails changes
-// nothing in the folder. A save by .tmp and rename that fails for lack of space has made
-// the .tmp and removed it again by then.
+// blocks), for the counters in /api/system-status. For a save that worked these are
+// measured. For a save that failed:
+//  - a one-step save whose open or write failed has changed nothing in the folder
+//    (measured too);
+//  - one whose close failed has changed the folder or not: it is counted as a change, so
+//    that the count of a one-step save never comes out too low (dirUpdatesOneStep);
+//  - a save by .tmp and rename that fails for lack of space has made the .tmp and removed
+//    it again by then: two changes. One that fails elsewhere is counted the same, though
+//    it can have changed the folder up to five times: for it the count is an estimate.
 static const uint8_t DIR_UPDATES_ONE_STEP = 1;
 static const uint8_t DIR_UPDATES_TMP_RENAME = 5;
 static const uint8_t DIR_UPDATES_TMP_RENAME_FAILED = 2;
@@ -85,7 +97,8 @@ static const uint8_t DIR_UPDATES_TMP_RENAME_FAILED = 2;
 // Writes `len` bytes over the file at `path`, which must be there already.
 //
 // One write only, and nothing after a write that failed (see the I/O note above). LittleFS
-// takes all the bytes or reports an error; any other answer counts as a failure too.
+// takes all the bytes or reports an error. Any other answer of the write (a part of the
+// bytes, which the close then puts in place) is UNSURE: what the file holds is not known.
 static inline Result rewriteInPlace(const char *path, const char *data, size_t len) {
   if (path == nullptr || path[0] == '\0' || (data == nullptr && len > 0)) {
     return FAILED;
@@ -105,10 +118,19 @@ static inline Result rewriteInPlace(const char *path, const char *data, size_t l
   // It is called after a failed write as well: it frees the handle, and LittleFS then
   // leaves the folder as it was.
   const int closed = FLASHSAVE_CLOSE(fd);
-  if (wrote < 0 || (size_t)wrote != len) {
-    return FAILED;
+  if (wrote < 0) {
+    return FAILED;  // whatever the close answered: after a write that failed it changes nothing
   }
-  return closed == 0 ? SAVED : FAILED;
+  if ((size_t)wrote != len) {
+    return UNSURE;
+  }
+  return closed == 0 ? SAVED : UNSURE;
+}
+
+// How often a one-step save with this result is counted as having changed its folder
+// (see DIR_UPDATES_ONE_STEP above).
+static inline uint8_t dirUpdatesOneStep(Result r) {
+  return (r == SAVED || r == UNSURE) ? DIR_UPDATES_ONE_STEP : 0;
 }
 
 // True when `path` is one of `list` (which ends with a null pointer), letter for letter.

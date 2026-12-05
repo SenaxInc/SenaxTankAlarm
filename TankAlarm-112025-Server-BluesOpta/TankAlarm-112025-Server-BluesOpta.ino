@@ -1403,6 +1403,7 @@ static unsigned long gLastFlashWriteFailureMillis = 0;
 // What wears the chip is not the bytes but how often a save changes its folder: each
 // change erases one of the folder's two flash blocks (TankAlarm_FlashSave.h). Counted
 // here for the saves of the two folders the server writes to, /fs and /fs/history.
+// For a save that failed the count is an estimate (see DIR_UPDATES_ONE_STEP there).
 // Removals and appends change a folder once each and are not counted.
 static volatile uint32_t gFlashDirUpdatesRoot = 0;
 static volatile uint32_t gFlashDirUpdatesHistory = 0;
@@ -1438,8 +1439,9 @@ static void serverNoteFlashWrite(const char *path, uint32_t bytes, bool ok) {
 // The files the server saves on its own schedule, without anyone changing a setting:
 // these are rewritten in one step, which changes the folder once where a save by .tmp
 // and rename changes it five times (flashsave::rewriteInPlace). A power loss or a failed
-// write during such a save leaves the old contents whole, as before. Files a person
-// sets (config, contacts, calibration, ...) are not here and are saved as before.
+// write during such a save leaves the old contents whole, as before. After a close that
+// reports an error the file has the old contents or the new ones. Files a person sets
+// (config, contacts, calibration, ...) are not here and are saved as before.
 static const char *const kOneStepSaveFiles[] = {
   "/fs/server_heartbeat.json",
   "/fs" SENSOR_REGISTRY_PATH,
@@ -1544,17 +1546,22 @@ static inline bool serverWriteFileAtomic(const char *path, const char *data, siz
     dirUpdates = ok ? flashsave::DIR_UPDATES_TMP_RENAME : flashsave::DIR_UPDATES_TMP_RENAME_FAILED;
   } else {
     ok = (oneStep == flashsave::SAVED);
-    dirUpdates = ok ? flashsave::DIR_UPDATES_ONE_STEP : 0;
+    dirUpdates = flashsave::dirUpdatesOneStep(oneStep);
     if (!ok) {
-      Serial.print(F("Flash save failed, the file keeps what it had: "));
+      // After a failed open or write the file keeps what it had. A close that reports an
+      // error may have put the new contents in place all the same (flashsave::UNSURE).
+      Serial.print(oneStep == flashsave::UNSURE
+                     ? F("Flash save failed at the close, the file has its old or its new contents: ")
+                     : F("Flash save failed, the file keeps what it had: "));
       Serial.println(path);
     }
   }
   serverNoteFlashSave(path, (uint32_t)len, ok, dirUpdates);
-  if (ok) {
+  if (ok || oneStep == flashsave::UNSURE) {
     // Whoever wrote one of the two files, an FTP restore for one: what it now holds is
     // not taken as known, so its next periodic save does not wait. The saves of what is
-    // in RAM say more right after this (flashNoteRamImageSaved).
+    // in RAM say more right after this (flashNoteRamImageSaved). After a close that
+    // failed it is not known either.
     if (strcmp(path, "/fs" SENSOR_REGISTRY_PATH) == 0) {
       gRegistrySaveGate = flashsave::SaveGate();
     } else if (strcmp(path, "/fs" CLIENT_METADATA_CACHE_PATH) == 0) {
@@ -6613,7 +6620,8 @@ static void handleSystemStatusGet(EthernetClient &client) {
   flash["skippedHash"] = gFlashWritesSkippedHash;
   flash["bytesWritten"] = gFlashBytesWrittenSinceBoot;
   // Folder changes by saves since the start: each one erases one of the folder's two
-  // flash blocks, which is what wears the chip (TankAlarm_FlashSave.h)
+  // flash blocks, which is what wears the chip (TankAlarm_FlashSave.h). Measured for a
+  // save that worked, an estimate for one that failed.
   flash["dirUpdatesRoot"] = (uint32_t)gFlashDirUpdatesRoot;
   flash["dirUpdatesHistory"] = (uint32_t)gFlashDirUpdatesHistory;
   flash["lastPath"] = gLastFlashWritePath;

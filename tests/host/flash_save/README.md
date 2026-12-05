@@ -25,12 +25,13 @@ A flash block is usually rated for about 100,000 erases. That figure is the one 
   |---|---|
   | by .tmp and rename (`tankalarm_posix_write_file_atomic`), also a file's first save | 5 |
   | in one step (`flashsave::rewriteInPlace`): open the file that is there, write it whole, close | 1 |
-  | a one-step save that fails | 0 |
+  | a one-step save whose open or write fails (on a full disk it is the write) | 0 |
+  | a one-step save whose close reports an error | 0 or 1, counted as 1 |
   | a save by .tmp and rename that fails on a full disk | 2 |
 
 - **Power cuts.** The power is cut at every operation of a one-step save, for files of many sizes, after thousands of saves in a row and in a folder long enough to need more than one pair of blocks. After each cut the file holds the old contents whole or the new ones whole, never a mix and never nothing, every other file is untouched, and the next save works.
-- **Chip faults.** A program, an erase or a read reports an error, once or from then on, or a program goes wrong without a report. A save that reports success has the new contents in place. One that reports a failure has left the old contents in all but a few cases, where the new ones are complete and only the answer was lost.
-- **A full disk.** A one-step save fails and changes nothing. The file keeps what it had.
+- **Chip faults.** A program, an erase or a read reports an error, once or from then on, or a program goes wrong without a report. A save that reports success has the new contents in place. One whose open or write failed (`FAILED`) has left the old contents, and the folder's two blocks took no erase. One whose close reported an error (`UNSURE`) has the old contents or the new ones, whole: the close is where the new contents take the old ones' place, and the error can come before that, in it or after it. The folder's blocks took one erase or none, never more, and the server counts one.
+- **A full disk.** A one-step save fails at the write and changes nothing. The file keeps what it had. That holds for a file of a few bytes too: LittleFS takes the block for the new contents at the write, not at the close.
 - **The helper's own rules**, with an I/O layer that answers what the test says: one write and no second one after a failure, the handle is always closed, only "no such file" sends the caller on to the save by .tmp and rename.
 - **The wait of a periodic save** (`SaveGate`): what must be right after a restart is saved once the file's last write is 5 minutes old; readings alone wait for an hour after that write and 5 minutes after the first of them; nothing is held before the file was written once; the clock's wrap after 49.7 days changes nothing. The lines of `loop()` around the gate are run for a day, in master's form and in the form pull request 331 gives them.
 - **The wait after a save that failed** (`Retry`).
