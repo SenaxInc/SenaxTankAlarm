@@ -227,10 +227,24 @@ static void testSunTest() {
   // A 24 V system.
   CHECK(sunOn(36.0f, 26.4f, 0.0f));
   CHECK(!sunOn(27.0f, 26.4f, 0.0f));
-  // Not a number: no sun.
+  // A reading that is not a number was not taken, and shows no sun: the other one decides.
   CHECK(!sunOn(NAN, 12.6f, 0.0f));
   CHECK(!sunOn(18.0f, NAN, 0.0f));
   CHECK(!sunOn(0.0f, 12.6f, NAN));
+  CHECK(sunOn(NAN, 12.6f, 0.2f));   // without a panel voltage: by the current
+  CHECK(!sunOn(NAN, 12.6f, 0.19f));
+  CHECK(sunOn(13.6f, 12.6f, NAN));  // without a current: by the voltage
+  CHECK(!sunOn(13.59f, 12.6f, NAN));
+  CHECK(!sunOn(NAN, 12.6f, NAN));
+  CHECK(sunOn(18.0f, NAN, 0.2f));   // without a battery voltage there is no margin to pass
+  // An infinite one is no reading either, whichever way it points.
+  CHECK(!sunOn(INFINITY, 12.6f, 0.0f));
+  CHECK(!sunOn(-INFINITY, 12.6f, 0.0f));
+  CHECK(!sunOn(0.0f, 12.6f, INFINITY));
+  CHECK(!sunOn(18.0f, -INFINITY, 0.0f));
+  CHECK(!sunOn(18.0f, INFINITY, 0.0f));
+  CHECK(sunOn(INFINITY, 12.6f, 0.2f));
+  CHECK(sunOn(13.6f, 12.6f, -INFINITY));
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -330,20 +344,26 @@ static void testBadSamplesArePassedOver() {
   Rig rig;
   rig.start(kNight);
   rig.run(kNight, 10);
-  // A sample that is not a number is as a poll that failed: the next one stands for its time.
+  // A sample whose battery voltage is not a number is as a poll that failed: the next one
+  // stands for its time. So is one with neither a panel voltage nor a charge current.
   rig.nowMs += kMinuteMs;
   const Change skipped = rig.watch.addPoll(rig.nowMs, sampleOf(NAN, 18.0f, 1.0f));
   CHECK(skipped.event == EVENT_NONE);
   CHECK(rig.watch.today().seenSec == 600);
   rig.nowMs += kMinuteMs;
-  rig.watch.addPoll(rig.nowMs, sampleOf(12.8f, INFINITY, 1.0f));
+  rig.watch.addPoll(rig.nowMs, sampleOf(INFINITY, 18.0f, 1.0f));
   rig.nowMs += kMinuteMs;
-  rig.watch.addPoll(rig.nowMs, sampleOf(12.8f, 0.0f, NAN));
+  rig.watch.addPoll(rig.nowMs, sampleOf(12.8f, NAN, NAN));
+  rig.nowMs += kMinuteMs;
+  rig.watch.addPoll(rig.nowMs, sampleOf(12.8f, INFINITY, -INFINITY));
   CHECK(rig.watch.today().seenSec == 600);
   CHECK(rig.watch.today().sunSec == 0);
   rig.run(kNight, 1);
-  CHECK(rig.watch.today().seenSec == 600 + 240);
+  CHECK(rig.watch.today().seenSec == 600 + 300);
+  // ... and none of them left its voltage or its power in the day's figures (the night's
+  // 0.03 A makes 0.38 W).
   CHECK(near(rig.watch.today().panelMaxV, 0.0, 1e-6));
+  CHECK(near(rig.watch.today().bestW, 12.8 * 0.03, 1e-4));
 
   // Readings below zero count as zero.
   Rig negative;
@@ -360,6 +380,115 @@ static void testBadSamplesArePassedOver() {
   negative.nowMs += kMinuteMs;
   negative.poll(sampleOf(-12.8f, 0.0f, 2.0f));
   CHECK(near(negative.watch.today().bestW, 0.0, 1e-6));
+  // A panel voltage that was not taken is not one of 0 V, which a battery reading below zero
+  // would have under it by the margin.
+  Rig below;
+  below.start(sampleOf(-12.8f, NAN, 0.0f));
+  below.run(sampleOf(-12.8f, NAN, 0.0f), 2);
+  CHECK(below.watch.today().seenSec == 120);
+  CHECK(below.watch.today().sunSec == 0);
+}
+
+// A poll that succeeded may lack its panel voltage or its charge current: the solar reader does
+// not take one that is out of range, and leaves an earlier poll's in its place. The watch is
+// given what the poll read, and the other as not a number.
+static void testReadingsNotTaken() {
+  // The panel's fuse opens in the sun, and from then on the reader takes no panel voltage: it
+  // keeps the 18.5 V of the last poll in the sun. Given that for a reading, the watch sees sun
+  // for good, and says nothing.
+  Rig kept;
+  kept.start(kSun);
+  kept.run(kSun, 60);
+  kept.run(sampleOf(12.6f, 18.5f, 0.0f), 30 * 60);
+  CHECK(kept.dark == 0);
+  CHECK(kept.watch.today().sunSec == (60 + 30 * 60) * 60);
+  // Given what the polls read, it sees none: their time is covered, without sun, and the alarm
+  // comes after 26 hours of them, with no voltage to name.
+  Rig rig;
+  rig.start(kSun);
+  rig.run(kSun, 60);
+  const Sample noVolts = sampleOf(12.6f, NAN, 0.0f);
+  rig.run(noVolts, 26 * 60 - 1);
+  CHECK(rig.dark == 0);
+  CHECK(rig.watch.today().seenSec == (60 + 26 * 60 - 1) * 60);
+  CHECK(rig.watch.today().sunSec == 3600);
+  CHECK(rig.watch.darkSec() == (26 * 60 - 1) * 60);
+  rig.run(noVolts, 1);
+  CHECK(rig.dark == 1);
+  CHECK(rig.last.event == EVENT_DARK);
+  CHECK(rig.last.darkSec == 26 * kHourSec);
+  CHECK(rig.last.panelMaxV == 0.0f);
+  CHECK(rig.last.sunSec == 0);
+  // The day's highest voltage is that of the polls that read one.
+  CHECK(near(rig.watch.today().panelMaxV, 18.5, 1e-4));
+  // Without a panel voltage a poll shows sun by its current: ten minutes of it are steady sun.
+  const Sample ampsOnly = sampleOf(13.4f, NAN, 2.0f);
+  rig.run(ampsOnly, 10);
+  CHECK(rig.back == 0);
+  rig.run(ampsOnly, 1);
+  CHECK(rig.back == 1);
+  CHECK(rig.last.darkSec == 26 * kHourSec + 660);
+  CHECK(rig.watch.darkSec() == 0);
+
+  // What the day's figures take: the power of a poll that read its current, the voltage of one
+  // that read its voltage, and nothing of a reading that was not taken.
+  Rig figures;
+  figures.start(sampleOf(12.8f, NAN, 0.0f));
+  figures.run(sampleOf(13.0f, NAN, 3.0f), 1);  // 39 W, and no voltage
+  CHECK(near(figures.watch.today().bestW, 39.0, 1e-3));
+  CHECK(figures.watch.today().panelMaxV == 0.0f);
+  CHECK(figures.watch.today().sunSec == 60);
+  figures.run(sampleOf(13.0f, 17.5f, NAN), 1);  // a voltage with the margin, and no current
+  CHECK(near(figures.watch.today().panelMaxV, 17.5, 1e-4));
+  CHECK(near(figures.watch.today().bestW, 39.0, 1e-3));
+  CHECK(figures.watch.today().sunSec == 120);
+  figures.run(sampleOf(13.0f, 13.5f, NAN), 1);  // ... and one without the margin: no sun
+  CHECK(figures.watch.today().sunSec == 120);
+  CHECK(figures.watch.today().seenSec == 180);
+  // An infinite reading is not taken either.
+  figures.run(sampleOf(13.0f, INFINITY, 0.1f), 1);
+  figures.run(sampleOf(13.0f, 12.0f, INFINITY), 1);
+  figures.run(sampleOf(13.0f, -INFINITY, 0.1f), 1);
+  figures.run(sampleOf(13.0f, 12.0f, -INFINITY), 1);
+  CHECK(figures.watch.today().sunSec == 120);
+  CHECK(figures.watch.today().seenSec == 420);
+  CHECK(near(figures.watch.today().panelMaxV, 17.5, 1e-4));
+  CHECK(near(figures.watch.today().bestW, 39.0, 1e-3));
+  CHECK(figures.events() == 0);
+
+  // The highest voltage that the alarm names is of the polls that read one.
+  Rig window;
+  window.start(kNight);
+  window.run(noVolts, 13 * 60);
+  window.run(sampleOf(12.6f, 6.0f, 0.0f), 1);
+  window.run(noVolts, 13 * 60 - 1);
+  CHECK(window.dark == 1);
+  CHECK(near(window.last.panelMaxV, 6.0, 1e-4));
+
+  // In a run of sun, a poll that lacks its voltage goes on with the run when its current shows
+  // sun ...
+  Rig run;
+  run.start(kNight);
+  run.run(kDead, 26 * 60);
+  CHECK(run.dark == 1);
+  run.run(kSun, 5);
+  run.run(ampsOnly, 1);
+  run.run(kSun, 4);
+  CHECK(run.back == 0);
+  run.run(kSun, 1);
+  CHECK(run.back == 1);
+  CHECK(run.last.darkSec == 26 * kHourSec + 660);
+  // ... and breaks it when it does not: it is a poll without sun then.
+  Rig broken;
+  broken.start(kNight);
+  broken.run(kDead, 26 * 60);
+  broken.run(kSun, 9);
+  broken.run(sampleOf(13.4f, NAN, 0.1f), 1);
+  broken.run(kSun, 10);
+  CHECK(broken.back == 0);
+  broken.run(kSun, 1);
+  CHECK(broken.back == 1);
+  CHECK(broken.last.darkSec == 26 * kHourSec + 21 * 60);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1335,6 +1464,10 @@ static void testSizes() {
   // 12 bytes a day, and 184 for a client.
   CHECK(sizeof(DayMark) == 12);
   CHECK(sizeof(ClientPanel) == 184);
+  // 64 bytes for what waits for the file, and 40 of them at the most: the READMEs say the 40.
+  CHECK(ARRIVALS_MAX == 40);
+  CHECK(sizeof(Arrival) == 64);
+  CHECK(sizeof(Arrivals) == 2564);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2772,7 +2905,7 @@ static void testFreshAndLastHeard() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// The server: its file of days read late
+// The server: what arrives while its file of days is still to be read
 // ---------------------------------------------------------------------------------------------
 
 static ClientPanel clearWeek() {
@@ -2784,154 +2917,289 @@ static ClientPanel clearWeek() {
   return panel;
 }
 
-// The file could be read only after the start: what it kept of a panel goes under what the
-// server was told of that panel meanwhile.
-static void testTakeUp() {
+// (The two below count no check of their own: the runs of testArrivalsInOrder() make thousands.)
+static Arrival dayArrival(const char *uid, int day, uint16_t sunMin, uint16_t darkHours = 0, uint16_t seenMin = 1440) {
+  Arrival arrival;
+  memset(&arrival, 0, sizeof(arrival));
+  if (!arrivalOf(uid, ARRIVAL_DAY, markOf(dayEnd(day), seenMin, sunMin), darkHours, &arrival)) {
+    CHECK(false);
+  }
+  return arrival;
+}
+
+static Arrival saidArrival(const char *uid, uint32_t at, uint16_t hours) {
+  DayMark said;
+  memset(&said, 0, sizeof(said));
+  said.end = at;
+  Arrival arrival;
+  memset(&arrival, 0, sizeof(arrival));
+  if (!arrivalOf(uid, ARRIVAL_SAID, said, hours, &arrival)) {
+    CHECK(false);
+  }
+  return arrival;
+}
+
+static bool sameArrival(const Arrival &a, const Arrival &b) {
+  return strcmp(a.uid, b.uid) == 0 && a.kind == b.kind && a.hours == b.hours && a.day.end == b.day.end &&
+         a.day.seenMin == b.day.seenMin && a.day.sunMin == b.day.sunMin && a.day.maxVTenths == b.day.maxVTenths &&
+         a.day.bestWTenths == b.day.bestWTenths;
+}
+
+// Takes what waits, in its order, into the panel of the client `uid`.
+static void takeAll(const Arrivals &waiting, const char *uid, ClientPanel *panel) {
+  for (uint8_t i = 0; i < waiting.size(); ++i) {
+    if (strcmp(waiting.at(i).uid, uid) == 0) {
+      uint8_t changes = 0;
+      takeArrival(waiting.at(i), panel, &changes);
+    }
+  }
+}
+
+static void testArrival() {
+  static const char *const kUid = "dev:860000000000001";
   ClientPanel none;
   memset(&none, 0, sizeof(none));
 
-  // Into a panel that was fed nothing since the start: what the file kept.
-  const ClientPanel dropping = droppingPanel();
-  ClientPanel panel = none;
-  takeUp(dropping, &panel);
-  CHECK(samePanel(panel, dropping));
-  // A file that kept nothing of the client leaves what was fed since as it is, owed or told.
-  panel = dropping;
-  CHECK(panel.owed == OWED_DROP);
-  takeUp(none, &panel);
-  CHECK(samePanel(panel, dropping));
-  ClientPanel droppingTold = dropping;
-  droppingTold.told(OWED_DROP);
-  panel = droppingTold;
-  takeUp(none, &panel);
-  CHECK(samePanel(panel, droppingTold));
-  CHECK(panel.owed == 0 && panel.usualSunMin == 822);
-
-  // The file kept a clear week. Two short days arrived since the start: judged without the
-  // week, they began nothing. Taken up, the second begins the dropping out and its alert is
-  // owed, as if the file had been read first.
-  const ClientPanel week = clearWeek();
-  ClientPanel since = none;
-  CHECK(addDay(since, 7, 266) == 0);
-  CHECK(addDay(since, 8, 266) == 0);
-  CHECK(since.usualSunMin == 0 && since.owed == 0);
-  takeUp(week, &since);
-  ClientPanel inOrder = week;
-  addDay(inOrder, 7, 266);
-  CHECK(addDay(inOrder, 8, 266) == CHANGE_DROP_BEGAN);
-  CHECK(samePanel(since, inOrder));
-  CHECK(since.status() == STATUS_DROPPING && since.usualSunMin == 829 && since.owed == OWED_DROP);
-  CHECK(since.strip.size() == 9);
-  // Taken up a second time, nothing more changes.
-  ClientPanel again = since;
-  takeUp(week, &again);
-  CHECK(samePanel(again, since));
-
-  // A dropping out that the file has as told (its email went out before the restart) is not
-  // owed again by the short days since ...
-  ClientPanel keptTold = inOrder;
-  keptTold.told(OWED_DROP);
-  ClientPanel more = none;
-  addDay(more, 9, 266);
-  addDay(more, 10, 266);
-  takeUp(keptTold, &more);
-  CHECK(more.status() == STATUS_DROPPING && more.usualSunMin == 829 && more.owed == 0);
-  CHECK(more.strip.size() == 11 && more.strip.newest()->end == dayEnd(10));
-  // ... one that the file still owes stays owed ...
-  more = none;
-  addDay(more, 9, 266);
-  addDay(more, 10, 266);
-  takeUp(inOrder, &more);
-  CHECK(more.usualSunMin == 829 && more.owed == OWED_DROP);
-  // ... and good days since end it, with nothing left to say.
-  ClientPanel good = none;
-  addDay(good, 9, 829);
-  addDay(good, 10, 829);
-  takeUp(inOrder, &good);
-  CHECK(good.status() == STATUS_OK && good.usualSunMin == 0 && good.owed == 0);
-  CHECK(good.strip.size() == 11);
-
-  // The alert that the server sent since its start, from the days it then had, is not owed a
-  // second time when the file turns out to hold more days. (Reports that waited at Notehub
-  // while the server was off arrive together, and can begin a dropping out by themselves.)
-  ClientPanel before = none;
-  for (int day = -5; day < 0; ++day) {
-    addDay(before, day, 829);
+  // An arrival holds the client's id, whole and ended, with nothing after it.
+  Arrival arrival;
+  memset(&arrival, 0x5A, sizeof(arrival));
+  CHECK(arrivalOf(kUid, ARRIVAL_DAY, markOf(dayEnd(3), 1440, 600, 201, 432), 27, &arrival));
+  CHECK_TEXT(arrival.uid, kUid);
+  for (size_t i = strlen(kUid); i < sizeof(arrival.uid); ++i) {
+    CHECK(arrival.uid[i] == '\0');
   }
-  ClientPanel burst = inOrder;
-  burst.told(OWED_DROP);
-  takeUp(before, &burst);
-  CHECK(burst.status() == STATUS_DROPPING && burst.usualSunMin == 829);
-  CHECK(burst.owed == 0);
-  CHECK(burst.strip.size() == STRIP_DAYS && burst.strip.at(0).end == dayEnd(-5));
-  // One that it could not send yet is owed once.
-  burst = inOrder;
-  takeUp(before, &burst);
-  CHECK(burst.usualSunMin == 829 && burst.owed == OWED_DROP);
+  CHECK(arrival.kind == ARRIVAL_DAY && arrival.hours == 27 && arrival.day.end == dayEnd(3));
+  CHECK(arrival.day.seenMin == 1440 && arrival.day.sunMin == 600 && arrival.day.maxVTenths == 201 &&
+        arrival.day.bestWTenths == 432);
+  // The longest id fits; one character more, no id, and an empty one are no client's.
+  char longest[CLIENT_ID_MAX + 2];
+  memset(longest, 'a', sizeof(longest));
+  longest[CLIENT_ID_MAX] = '\0';
+  CHECK(arrivalOf(longest, ARRIVAL_SAID, markOf(dayEnd(3), 0, 0, 0, 0), 0, &arrival));
+  CHECK(strlen(arrival.uid) == CLIENT_ID_MAX && strcmp(arrival.uid, longest) == 0);
+  CHECK(sizeof(arrival.uid) == CLIENT_ID_MAX + 1);
+  longest[CLIENT_ID_MAX] = 'a';
+  longest[CLIENT_ID_MAX + 1] = '\0';
+  Arrival untouched;
+  memset(&untouched, 0x5A, sizeof(untouched));
+  CHECK(!arrivalOf(longest, ARRIVAL_DAY, markOf(dayEnd(3), 1440, 600), 0, &untouched));
+  CHECK(!arrivalOf(nullptr, ARRIVAL_DAY, markOf(dayEnd(3), 1440, 600), 0, &untouched));
+  CHECK(!arrivalOf("", ARRIVAL_DAY, markOf(dayEnd(3), 1440, 600), 0, &untouched));
+  for (size_t i = 0; i < sizeof(untouched); ++i) {
+    CHECK(((const unsigned char *)&untouched)[i] == 0x5A);
+  }
 
-  // What the client said of its alarm: the later word stands, whichever of the two has it.
-  ClientPanel keptOn = week;
-  CHECK(keptOn.say(dayEnd(6) + 3600, 27));     // the alarm was on when the file was written
-  ClientPanel saidOff = none;
-  CHECK(saidOff.say(dayEnd(6) + 7200, 0));     // "panel_ok" since the start
-  takeUp(keptOn, &saidOff);
-  CHECK(saidOff.darkHours == 0 && saidOff.saidAt == dayEnd(6) + 7200);
-  CHECK(saidOff.status() == STATUS_OK && saidOff.strip.size() == 7);
-  ClientPanel saidBefore = none;
-  CHECK(saidBefore.say(dayEnd(6) + 1800, 0));  // a note from before that, arriving after the start
-  takeUp(keptOn, &saidBefore);
-  CHECK(saidBefore.darkHours == 27 && saidBefore.saidAt == dayEnd(6) + 3600);
-  CHECK(saidBefore.status() == STATUS_NO_SUN);
-  ClientPanel saidOn = none;
-  CHECK(saidOn.say(dayEnd(6) + 7200, 26));     // the alarm came on since the start
-  takeUp(week, &saidOn);
-  CHECK(saidOn.darkHours == 26 && saidOn.status() == STATUS_NO_SUN && saidOn.strip.size() == 7);
-  ClientPanel quiet = none;                    // nothing said since: the file's word stands
-  takeUp(keptOn, &quiet);
-  CHECK(samePanel(quiet, keptOn));
-
-  // A day that both have (its report was handled before the restart, and again after it) is in
-  // the strip once, and is not judged a second time.
-  ClientPanel twice = none;
-  addDay(twice, 8, 266);
-  takeUp(keptTold, &twice);
-  CHECK(samePanel(twice, keptTold));
-  // Also when the day before it arrived late, so that two of the last three days are short and
-  // nothing has begun: the newest day a second time still begins nothing.
-  ClientPanel keptLate = week;
-  addDay(keptLate, 9, 266);
-  addDay(keptLate, 8, 266);
-  CHECK(keptLate.usualSunMin == 0);
-  ClientPanel repeat = none;
-  addDay(repeat, 9, 266);
-  takeUp(keptLate, &repeat);
-  CHECK(samePanel(repeat, keptLate));
-
-  // A day from since the start that is older than every day of a full strip is not kept, and
-  // what was said with it does not stand against what the file has from later.
+  // A day is taken as addDay() takes it, with what its report says of the alarm ...
+  ClientPanel panel = clearWeek();
+  uint8_t changes = 0xFF;
+  CHECK(takeArrival(dayArrival(kUid, 7, 266, 27), &panel, &changes));
+  CHECK(changes == 0 && panel.strip.size() == 8 && panel.darkHours == 27 && panel.saidAt == dayEnd(7));
+  ClientPanel byHand = clearWeek();
+  uint8_t byHandChanges = 0;
+  CHECK(byHand.addDay(markOf(dayEnd(7), 1440, 266), 27, &byHandChanges));
+  CHECK(samePanel(panel, byHand));
+  // ... and gives the change that addDay() gives.
+  changes = 0xFF;
+  CHECK(takeArrival(dayArrival(kUid, 8, 266), &panel, &changes));
+  CHECK(changes == CHANGE_DROP_BEGAN && panel.owed == OWED_DROP && panel.usualSunMin == 829);
+  changes = 0xFF;
+  CHECK(takeArrival(dayArrival(kUid, 9, 829), &panel, &changes));
+  CHECK(changes == 0);
+  changes = 0xFF;
+  CHECK(takeArrival(dayArrival(kUid, 10, 829), &panel, &changes));
+  CHECK(changes == CHANGE_DROP_ENDED && panel.owed == 0 && panel.usualSunMin == 0);
+  // What an alarm note said is taken as say() takes it, and changes nothing else.
+  ClientPanel before = panel;
+  changes = 0xFF;
+  CHECK(takeArrival(saidArrival(kUid, dayEnd(10) + 600, 26), &panel, &changes));
+  CHECK(changes == 0 && panel.darkHours == 26 && panel.saidAt == dayEnd(10) + 600);
+  before.say(dayEnd(10) + 600, 26);
+  CHECK(samePanel(panel, before));
+  // Nothing is kept of something said before what is held ...
+  before = panel;
+  changes = 0xFF;
+  CHECK(!takeArrival(saidArrival(kUid, dayEnd(10) + 599, 0), &panel, &changes));
+  CHECK(changes == 0 && samePanel(panel, before));
+  // ... of a day older than all the days of a full strip ...
   ClientPanel full = none;
   for (int day = 10; day < 24; ++day) {
     addDay(full, day, 829);
   }
-  ClientPanel old = none;
-  addDay(old, 2, 266, 1440, 30);
-  takeUp(full, &old);
-  CHECK(samePanel(old, full));
-  // One that is older than the newest day kept, and not than all of them, is put in its place
-  // and begins nothing, as a day that arrives late does. The next day sees it.
-  ClientPanel keptOne = week;
-  addDay(keptOne, 8, 266);
-  ClientPanel late = none;
-  addDay(late, 7, 266);
-  takeUp(keptOne, &late);
-  CHECK(late.strip.size() == 9 && late.strip.at(7).end == dayEnd(7));
-  CHECK(late.status() == STATUS_OK && late.usualSunMin == 0 && late.owed == 0);
-  CHECK(late.saidAt == dayEnd(8));
-  CHECK(addDay(late, 9, 266) == CHANGE_DROP_BEGAN);
+  before = full;
+  changes = 0xFF;
+  CHECK(!takeArrival(dayArrival(kUid, 2, 266, 30), &full, &changes));
+  CHECK(changes == 0 && samePanel(full, before));
+  // ... or of an arrival of no kind.
+  Arrival noKind = dayArrival(kUid, 30, 266, 30);
+  noKind.kind = 0;
+  changes = 0xFF;
+  CHECK(!takeArrival(noKind, &full, &changes));
+  CHECK(changes == 0 && samePanel(full, before));
+  noKind.kind = 3;
+  changes = 0xFF;
+  CHECK(!takeArrival(noKind, &full, &changes));
+  CHECK(changes == 0 && samePanel(full, before));
+}
 
-  // However a run of days is divided between the file and the time since the start, taking up
-  // gives what the server would hold had it read the file first. (The time since the start
-  // holds a strip of days at the most.)
+// The arrivals that wait for the file keep their order, and are the newest ARRIVALS_MAX of them.
+static void testArrivalsWait() {
+  static const char *const kA = "dev:860000000000001";
+  static const char *const kB = "dev:860000000000002";
+  static const char *const kC = "dev:860000000000003";
+  Arrivals waiting{};
+  CHECK(waiting.size() == 0 && waiting.dropped() == 0);
+  CHECK(waiting.forget(kA) == 0);
+
+  const Arrival first = dayArrival(kA, 7, 266);
+  const Arrival second = saidArrival(kB, dayEnd(7) + 60, 26);
+  const Arrival third = dayArrival(kA, 8, 250, 27);
+  const Arrival fourth = dayArrival(kC, 8, 700);
+  const Arrival fifth = saidArrival(kA, dayEnd(8) + 60, 0);
+  CHECK(!waiting.add(first));
+  CHECK(!waiting.add(second));
+  CHECK(!waiting.add(third));
+  CHECK(!waiting.add(fourth));
+  CHECK(!waiting.add(fifth));
+  CHECK(waiting.size() == 5 && waiting.dropped() == 0);
+  CHECK(sameArrival(waiting.at(0), first) && sameArrival(waiting.at(1), second) && sameArrival(waiting.at(2), third) &&
+        sameArrival(waiting.at(3), fourth) && sameArrival(waiting.at(4), fifth));
+  // The same arrival a second time waits a second time: the server handled its note twice.
+  CHECK(!waiting.add(third));
+  CHECK(waiting.size() == 6 && sameArrival(waiting.at(5), third));
+
+  // A client that is removed takes its arrivals with it; the others keep their order.
+  CHECK(waiting.forget("dev:860000000000009") == 0);
+  CHECK(waiting.forget(nullptr) == 0);
+  CHECK(waiting.forget("") == 0);
+  CHECK(waiting.size() == 6);
+  CHECK(waiting.forget(kA) == 4);
+  CHECK(waiting.size() == 2 && sameArrival(waiting.at(0), second) && sameArrival(waiting.at(1), fourth));
+  CHECK(waiting.forget(kA) == 0);
+  CHECK(waiting.forget(kC) == 1);
+  CHECK(waiting.size() == 1 && sameArrival(waiting.at(0), second));
+  CHECK(waiting.forget(kB) == 1);
+  CHECK(waiting.size() == 0 && waiting.dropped() == 0);
+  // An id that begins like another is not that other.
+  CHECK(!waiting.add(dayArrival("dev:86000000000000", 7, 266)));
+  CHECK(!waiting.add(dayArrival("dev:8600000000000011", 7, 266)));
+  CHECK(waiting.forget(kA) == 0 && waiting.size() == 2);
+  waiting.clear();
+  CHECK(waiting.size() == 0);
+
+  // ARRIVALS_MAX wait at the most. One more has the oldest give way, and is itself the last.
+  for (int i = 0; i < (int)ARRIVALS_MAX; ++i) {
+    CHECK(!waiting.add(dayArrival(i % 2 == 0 ? kA : kB, i, (uint16_t)(100 + i))));
+    CHECK(waiting.size() == i + 1);
+  }
+  CHECK(waiting.dropped() == 0);
+  CHECK(waiting.at(0).day.end == dayEnd(0) && waiting.at(ARRIVALS_MAX - 1).day.end == dayEnd(ARRIVALS_MAX - 1));
+  CHECK(waiting.add(dayArrival(kC, 100, 500)));
+  CHECK(waiting.size() == ARRIVALS_MAX && waiting.dropped() == 1);
+  CHECK(waiting.at(0).day.end == dayEnd(1) && waiting.at(0).day.sunMin == 101 && strcmp(waiting.at(0).uid, kB) == 0);
+  CHECK(waiting.at(ARRIVALS_MAX - 2).day.end == dayEnd(ARRIVALS_MAX - 1));
+  CHECK(waiting.at(ARRIVALS_MAX - 1).day.end == dayEnd(100) && strcmp(waiting.at(ARRIVALS_MAX - 1).uid, kC) == 0);
+  for (uint8_t i = 1; i + 1 < waiting.size(); ++i) {
+    CHECK(waiting.at(i - 1).day.end + kDaySec == waiting.at(i).day.end);
+  }
+  CHECK(waiting.add(dayArrival(kC, 101, 501)));
+  CHECK(waiting.add(dayArrival(kC, 102, 502)));
+  CHECK(waiting.size() == ARRIVALS_MAX && waiting.dropped() == 3);
+  CHECK(waiting.at(0).day.end == dayEnd(3) && waiting.at(ARRIVALS_MAX - 1).day.end == dayEnd(102));
+  // With room again nothing gives way, and the count of those that did stays until clear().
+  CHECK(waiting.forget(kC) == 3);
+  CHECK(waiting.size() == ARRIVALS_MAX - 3 && waiting.dropped() == 3);
+  CHECK(!waiting.add(dayArrival(kC, 103, 503)));
+  CHECK(waiting.dropped() == 3);
+  waiting.clear();
+  CHECK(waiting.size() == 0 && waiting.dropped() == 0);
+  // The count stops at its end.
+  for (unsigned i = 0; i < 0xFFFFU + (unsigned)ARRIVALS_MAX + 5U; ++i) {
+    waiting.add(first);
+  }
+  CHECK(waiting.size() == ARRIVALS_MAX && waiting.dropped() == 0xFFFF);
+}
+
+// Why the arrivals wait, and are not taken into a panel with nothing in it that is put together
+// with the file's afterwards: what an arrival does depends on what is held when it is taken, and
+// on the order of the arrivals.
+static void testArrivalsInOrder() {
+  static const char *const kUid = "dev:860000000000001";
+  ClientPanel none;
+  memset(&none, 0, sizeof(none));
+  const ClientPanel week = clearWeek();
+
+  // The file holds a clear week. A short day arrives, and then the short day before it, late.
+  // At a server that holds the week the late day begins nothing: the first of the two was judged
+  // without it, and a day that arrives late is not judged. So it is when the two waited.
+  Arrivals waiting{};
+  waiting.add(dayArrival(kUid, 9, 266));
+  waiting.add(dayArrival(kUid, 8, 266));
+  ClientPanel late = week;
+  takeAll(waiting, kUid, &late);
+  CHECK(late.strip.size() == 9 && late.strip.at(7).end == dayEnd(8) && late.strip.at(8).end == dayEnd(9));
+  CHECK(late.usualSunMin == 0 && late.owed == 0 && late.status() == STATUS_OK);
+  ClientPanel atOnce = week;
+  CHECK(addDay(atOnce, 9, 266) == 0);
+  CHECK(addDay(atOnce, 8, 266) == 0);
+  CHECK(samePanel(late, atOnce));
+  // The next day sees both.
+  CHECK(addDay(late, 10, 829) == CHANGE_DROP_BEGAN);
+  // In the order of the days the second of them begins the dropping out: the order they arrived
+  // in is not to be had back from the days.
+  waiting.clear();
+  waiting.add(dayArrival(kUid, 8, 266));
+  waiting.add(dayArrival(kUid, 9, 266));
+  ClientPanel inOrder = week;
+  takeAll(waiting, kUid, &inOrder);
+  CHECK(inOrder.usualSunMin == 829 && inOrder.owed == OWED_DROP && inOrder.status() == STATUS_DROPPING);
+  CHECK(!samePanel(inOrder, late));
+
+  // The file holds a day whose report said the alarm was off, and the alarm note of the same
+  // minute, which came after it and said that it is on. The report arrives a second time: its
+  // day is held, so it says nothing, and the alarm stays on.
+  ClientPanel keptOn = week;
+  CHECK(addDay(keptOn, 7, 10, 1440, 0) == 0);
+  CHECK(keptOn.say(dayEnd(7), 26));
+  CHECK(keptOn.darkHours == 26 && keptOn.saidAt == dayEnd(7) && keptOn.status() == STATUS_NO_SUN);
+  waiting.clear();
+  waiting.add(dayArrival(kUid, 7, 10, 0));
+  ClientPanel again = keptOn;
+  takeAll(waiting, kUid, &again);
+  CHECK(samePanel(again, keptOn));
+  CHECK(again.darkHours == 26 && again.status() == STATUS_NO_SUN);
+  // Taken into a panel with nothing in it, the same report is a new day, and says that the alarm
+  // is off for that minute: nothing then tells that from an alarm note of the minute, which does
+  // end the alarm.
+  ClientPanel alone = none;
+  takeAll(waiting, kUid, &alone);
+  CHECK(alone.saidAt == dayEnd(7) && alone.darkHours == 0);
+  waiting.clear();
+  waiting.add(saidArrival(kUid, dayEnd(7), 0));
+  ClientPanel saidOnly = none;
+  takeAll(waiting, kUid, &saidOnly);
+  CHECK(saidOnly.saidAt == alone.saidAt && saidOnly.darkHours == alone.darkHours);
+  ClientPanel ended = keptOn;
+  takeAll(waiting, kUid, &ended);
+  CHECK(ended.darkHours == 0 && ended.saidAt == dayEnd(7) && ended.status() == STATUS_DARK_DAY);
+  // Of two things said for the same minute, the one that arrived last stands.
+  waiting.clear();
+  waiting.add(saidArrival(kUid, dayEnd(7) + 60, 0));
+  waiting.add(saidArrival(kUid, dayEnd(7) + 60, 27));
+  ClientPanel lastOn = keptOn;
+  takeAll(waiting, kUid, &lastOn);
+  CHECK(lastOn.darkHours == 27 && lastOn.saidAt == dayEnd(7) + 60);
+  waiting.clear();
+  waiting.add(saidArrival(kUid, dayEnd(7) + 60, 27));
+  waiting.add(saidArrival(kUid, dayEnd(7) + 60, 0));
+  ClientPanel lastOff = keptOn;
+  takeAll(waiting, kUid, &lastOff);
+  CHECK(lastOff.darkHours == 0 && lastOff.saidAt == dayEnd(7) + 60);
+
+  // Whatever arrives for two clients, in whatever order, with days that are late or come twice
+  // and with alarm notes between them: what waited and is then taken in its order gives what
+  // the same arrivals give when each is taken as it comes. More than ARRIVALS_MAX of them give
+  // what the newest ARRIVALS_MAX give.
+  static const char *const kOther = "dev:860000000000002";
   uint32_t seed = 20261205UL;
   const auto next = [&seed]() {
     seed = seed * 1664525UL + 1013904223UL;
@@ -2939,38 +3207,84 @@ static void testTakeUp() {
   };
   static const uint16_t kSunMin[] = {829, 829, 829, 700, 480, 266, 250, 0};
   unsigned began = 0;
-  unsigned ended = 0;
-  for (int round = 0; round < 400; ++round) {
-    const int days = 1 + (int)(next() % 24U);
-    DayMark marks[24];
-    uint16_t dark[24];
-    for (int i = 0; i < days; ++i) {
-      const uint16_t seen = next() % 8U == 0 ? (uint16_t)1000 : (uint16_t)1440;  // one in eight is not judged
-      marks[i] = markOf(dayEnd(i), seen, kSunMin[next() % 8U]);
-      dark[i] = next() % 6U == 0 ? (uint16_t)(26U + next() % 40U) : (uint16_t)0;
-    }
-    ClientPanel whole = none;
-    for (int i = 0; i < days; ++i) {
-      uint8_t changes = 0;
-      whole.addDay(marks[i], dark[i], &changes);
-      began += (changes & CHANGE_DROP_BEGAN) != 0 ? 1U : 0U;
-      ended += (changes & CHANGE_DROP_ENDED) != 0 ? 1U : 0U;
-    }
-    for (int split = 0; split <= days; ++split) {
-      if (days - split > (int)STRIP_DAYS) {
-        continue;
-      }
-      ClientPanel kept = none;
-      ClientPanel fed = none;
-      for (int i = 0; i < days; ++i) {
+  unsigned recovered = 0;
+  unsigned lateDays = 0;
+  unsigned sameMinute = 0;
+  unsigned overfull = 0;
+  for (int round = 0; round < 600; ++round) {
+    // What the file kept of each: nothing, or a run of days with something said after it.
+    ClientPanel kept[2] = {none, none};
+    for (int c = 0; c < 2; ++c) {
+      const int days = (int)(next() % 13U);
+      for (int day = 0; day < days; ++day) {
         uint8_t changes = 0;
-        (i < split ? kept : fed).addDay(marks[i], dark[i], &changes);
+        kept[c].addDay(markOf(dayEnd(day), 1440, kSunMin[next() % 8U]), 0, &changes);
       }
-      takeUp(kept, &fed);
-      CHECK(samePanel(fed, whole));
+      if (days > 0 && next() % 3U == 0) {
+        kept[c].say(dayEnd(days - 1) + (next() % 2U) * 3600UL, (uint16_t)(26U + next() % 30U));
+      }
     }
+    const int count = 1 + (int)(next() % (round % 4 == 0 ? 60U : 24U));
+    Arrival arrivals[60];
+    for (int i = 0; i < count; ++i) {
+      const char *uid = next() % 2U == 0 ? kUid : kOther;
+      // Days from the file's last on, mostly in their order: one in three comes late or twice.
+      const int day = 10 + i / 2 - (next() % 3U == 0 ? (int)(next() % 5U) : 0);
+      if (next() % 4U == 0) {
+        // An alarm note, often of the very minute a day ends at.
+        const uint32_t at = dayEnd(day) + (next() % 2U == 0 ? 0UL : (next() % 3U) * 1800UL);
+        arrivals[i] = saidArrival(uid, at, next() % 2U == 0 ? (uint16_t)0 : (uint16_t)(26U + next() % 30U));
+        sameMinute += at == dayEnd(day) ? 1U : 0U;
+      } else {
+        const uint16_t seen = next() % 8U == 0 ? (uint16_t)1000 : (uint16_t)1440;
+        arrivals[i] = dayArrival(uid, day, kSunMin[next() % 8U],
+                                 next() % 6U == 0 ? (uint16_t)(26U + next() % 40U) : (uint16_t)0, seen);
+      }
+    }
+    // Taken as they come, the oldest left out when more than ARRIVALS_MAX came.
+    const int from = count > (int)ARRIVALS_MAX ? count - (int)ARRIVALS_MAX : 0;
+    overfull += from > 0 ? 1U : 0U;
+    ClientPanel direct[2] = {kept[0], kept[1]};
+    for (int i = from; i < count; ++i) {
+      ClientPanel &panel = direct[strcmp(arrivals[i].uid, kUid) == 0 ? 0 : 1];
+      const DayMark *newest = panel.strip.newest();
+      lateDays += arrivals[i].kind == ARRIVAL_DAY && newest != nullptr && arrivals[i].day.end < newest->end ? 1U : 0U;
+      uint8_t changes = 0;
+      takeArrival(arrivals[i], &panel, &changes);
+      began += (changes & CHANGE_DROP_BEGAN) != 0 ? 1U : 0U;
+      recovered += (changes & CHANGE_DROP_ENDED) != 0 ? 1U : 0U;
+    }
+    // Waiting, then taken.
+    Arrivals held{};
+    unsigned gaveWay = 0;
+    for (int i = 0; i < count; ++i) {
+      gaveWay += held.add(arrivals[i]) ? 1U : 0U;
+    }
+    CHECK(gaveWay == (unsigned)from && held.dropped() == gaveWay);
+    CHECK(held.size() == count - from);
+    ClientPanel waited[2] = {kept[0], kept[1]};
+    takeAll(held, kUid, &waited[0]);
+    takeAll(held, kOther, &waited[1]);
+    CHECK(samePanel(waited[0], direct[0]));
+    CHECK(samePanel(waited[1], direct[1]));
+    // One of the two is removed while they wait: its arrivals are gone, and the other's are
+    // taken as before.
+    Arrivals without = held;
+    uint8_t ofFirst = 0;
+    for (uint8_t i = 0; i < held.size(); ++i) {
+      ofFirst += strcmp(held.at(i).uid, kUid) == 0 ? 1 : 0;
+    }
+    CHECK(without.forget(kUid) == ofFirst && without.size() == held.size() - ofFirst);
+    ClientPanel other = kept[1];
+    takeAll(without, kOther, &other);
+    CHECK(samePanel(other, direct[1]));
+    ClientPanel gone = none;
+    takeAll(without, kUid, &gone);
+    CHECK(empty(gone));
   }
-  CHECK(began > 50 && ended > 20);  // the runs do hold panels that drop out, and that recover
+  // The runs do hold panels that drop out and recover, days that come late, alarm notes of the
+  // minute a day ends at, and more arrivals than can wait.
+  CHECK(began > 50 && recovered > 20 && lateDays > 500 && sameMinute > 300 && overfull > 20);
 }
 
 static void statusText(const ClientPanel &panel, char *out, size_t size) {
@@ -3134,6 +3448,18 @@ static void testAlertTexts() {
                    "Look for a loose or corroded connection.");
   describeAlert(alertOf(false, 74, 0.0f, 0), "Silas", 12.9f, 18.2f, text, sizeof(text));
   CHECK_TEXT(text, "Silas: sun on the solar panel again after 74 h (panel 18.2V, battery 12.9V).");
+  // A note without the panel's voltage (the client's poll did not read it) gives not a number,
+  // and the text goes without it.
+  describeAlert(alertOf(false, 74, 0.0f, 0), "Silas", 12.9f, NAN, text, sizeof(text));
+  CHECK_TEXT(text, "Silas: sun on the solar panel again after 74 h (battery 12.9V).");
+  describeAlert(alertOf(false, 74, 0.0f, 0), "Silas", 12.9f, INFINITY, text, sizeof(text));
+  CHECK_TEXT(text, "Silas: sun on the solar panel again after 74 h (battery 12.9V).");
+  describeAlert(alertOf(false, 74, 0.0f, 0), "Silas", 12.9f, 0.0f, text, sizeof(text));
+  CHECK_TEXT(text, "Silas: sun on the solar panel again after 74 h (panel 0.0V, battery 12.9V).");
+  // The texts for no sun never name it: they name the highest of the day before.
+  describeAlert(alertOf(true, 26, 0.2f, 0), "Silas", 12.6f, NAN, text, sizeof(text));
+  CHECK_TEXT(text, "Silas: no sun on the solar panel for 26 h: it read 0.2V at most (battery 12.6V). "
+                   "Check for snow, then its fuse, breaker and cable.");
   // The line between an input with nothing behind it and one with too little.
   describeAlert(alertOf(true, 26, 2.94f, 0), "S", 12.6f, 0.0f, text, sizeof(text));
   CHECK(strstr(text, "it read 2.9V at most") != nullptr && strstr(text, "Check for snow") != nullptr);
@@ -3158,6 +3484,14 @@ static void testAlertTexts() {
       CHECK(length > 0 && length < SMS_TEXT_MAX);
       CHECK(plainAscii(text));
       CHECK(strncmp(text, site, nameLength) == 0 || strncmp(text, "Solar panel:", 12) == 0);
+      // ... and without a panel voltage to name.
+      memset(text, 0x7F, sizeof(text));
+      describeAlert(kWide[i], site, 199.9f, NAN, text, sizeof(text));
+      const size_t without = strnlen(text, sizeof(text));
+      CHECK(without > 0 && without < SMS_TEXT_MAX);
+      CHECK(plainAscii(text));
+      CHECK(strncmp(text, site, nameLength) == 0 || strncmp(text, "Solar panel:", 12) == 0);
+      CHECK(strstr(text, "nan") == nullptr && strstr(text, "inf") == nullptr);
     }
     const Alert kUsual[] = {
         alertOf(true, 999, 2.9f, 0), alertOf(true, 999, 99.9f, 0), alertOf(true, 999, 99.9f, 1439),
@@ -3203,6 +3537,20 @@ static void testAlertTexts() {
   CHECK_TEXT(tiny, "Solar panel: no sun");
   describeAlert(alertOf(false, 26, 0.2f, 0), "A site with a long name", 12.6f, 0.1f, tiny, sizeof(tiny));
   CHECK_TEXT(tiny, "Solar panel: sun again");
+  describeAlert(alertOf(false, 26, 0.2f, 0), "A site with a long name", 12.6f, NAN, tiny, sizeof(tiny));
+  CHECK_TEXT(tiny, "Solar panel: sun again");
+  // The text without the panel's voltage is shorter, and gives way to the short wording later:
+  // with room for all of it but the terminating zero, and with that too.
+  char without[SMS_TEXT_MAX];
+  describeAlert(alertOf(false, 74, 0.0f, 0), "Silas", 12.9f, NAN, without, sizeof(without));
+  const size_t withoutLength = strlen(without);
+  CHECK(withoutLength == 63);
+  describeAlert(alertOf(false, 74, 0.0f, 0), "Silas", 12.9f, NAN, exact, withoutLength);
+  CHECK_TEXT(exact, "Silas: sun on the solar panel again");
+  describeAlert(alertOf(false, 74, 0.0f, 0), "Silas", 12.9f, NAN, exact, withoutLength + 1);
+  CHECK_TEXT(exact, without);
+  describeAlert(alertOf(false, 74, 0.0f, 0), "Silas", 12.9f, 18.2f, exact, withoutLength + 1);
+  CHECK_TEXT(exact, "Silas: sun on the solar panel again");
   char one[1] = {'x'};
   describeAlert(alertOf(true, 26, 0.2f, 0), "Silas", 12.6f, 0.1f, one, 0);
   CHECK(one[0] == 'x');
@@ -3357,7 +3705,9 @@ struct Site {
       const Change change = rig.poll(s);
       JsonDocument note;
       note["bv"] = tenths(s.batteryVolts);
-      note["av"] = tenths(s.panelVolts);
+      if (isfinite(s.panelVolts)) {
+        note["av"] = tenths(s.panelVolts);  // as the client: left out when the poll did not read it
+      }
       if (!writeAlert(change, note.as<JsonObject>())) {
         continue;
       }
@@ -3368,7 +3718,8 @@ struct Site {
       CHECK(deserializeJson(received, wire) == DeserializationError::Ok);
       Alert alert;
       CHECK(readAlert(received.as<JsonObjectConst>(), &alert));
-      describeAlert(alert, "Silas", received["bv"] | 0.0f, received["av"] | 0.0f, lastText, sizeof(lastText));
+      describeAlert(alert, "Silas", received["bv"] | 0.0f, received["av"] | (float)NAN, lastText,
+                    sizeof(lastText));
       ++texts;
       panel.say(clock, alert.dark ? (alert.hours > 0 ? alert.hours : 1) : 0);
     }
@@ -3434,6 +3785,39 @@ static void testDeadPanelEndToEnd() {
   CHECK(site.texts == 4);
 }
 
+// The panel's fuse opens, and from then on the solar reader takes no panel voltage (a count
+// under zero, which it reads as unsigned, is out of its range): the polls go on without one.
+static Sample openFuseDay(uint32_t) { return sampleOf(12.6f, NAN, 0.0f); }
+// When the sun is back, only the current shows it.
+static Sample currentOnlyDay(uint32_t minute) {
+  return minute >= 420 && minute < 1020 ? sampleOf(13.4f, NAN, 2.0f) : sampleOf(12.7f, NAN, 0.0f);
+}
+
+static void testReadingsNotTakenEndToEnd() {
+  Site site;
+  for (int i = 0; i < 6; ++i) {
+    site.day(healthyDay);
+  }
+  CHECK(site.texts == 0);
+  // 26 hours after the last sun, 19 hours into the day: one text, as for a panel that reads 0 V.
+  site.day(openFuseDay);
+  CHECK(site.texts == 1);
+  CHECK_TEXT(site.lastText, "Silas: no sun on the solar panel for 26 h: it read 0.0V at most (battery 12.6V). "
+                            "Check for snow, then its fuse, breaker and cable.");
+  CHECK(site.panel.status() == STATUS_NO_SUN);
+  CHECK(site.panel.darkHours == 31);
+  CHECK(site.panel.strip.newest()->seenMin == 1440 && site.panel.strip.newest()->sunMin == 0);
+  CHECK(site.panel.strip.newest()->maxVTenths == 0);
+  // The sun is back, by the current: the text has no panel voltage to name.
+  site.day(currentOnlyDay);
+  CHECK(site.texts == 2);
+  CHECK_TEXT(site.lastText, "Silas: sun on the solar panel again after 38 h (battery 13.4V).");
+  CHECK(site.panel.status() == STATUS_OK);
+  CHECK(site.panel.darkHours == 0);
+  CHECK(site.panel.strip.newest()->seenMin == 1440 && site.panel.strip.newest()->sunMin == 600);
+  CHECK(site.panel.strip.newest()->maxVTenths == 0 && site.panel.strip.newest()->bestWTenths == 268);
+}
+
 static void testDroppingPanelEndToEnd() {
   Site site;
   for (int i = 0; i < 6; ++i) {
@@ -3494,6 +3878,7 @@ int main() {
   testMillisWrap();
   testRemainderIsCarried();
   testBadSamplesArePassedOver();
+  testReadingsNotTaken();
   testDayFigures();
   testDayCountsEverySunPoll();
   testHealthyDaysNeverAlert();
@@ -3534,12 +3919,15 @@ int main() {
   testClientLinesWhole();
   testNoteTime();
   testFreshAndLastHeard();
-  testTakeUp();
+  testArrival();
+  testArrivalsWait();
+  testArrivalsInOrder();
   testWriteStatus();
   testReadAlert();
   testAlertTexts();
   testAttentionTexts();
   testDeadPanelEndToEnd();
+  testReadingsNotTakenEndToEnd();
   testDroppingPanelEndToEnd();
   testRestartsEndToEnd();
 

@@ -7531,10 +7531,15 @@ static void notePanelPoll() {
   }
   // A poll stands for the time since the one before, up to twice the poll interval.
   gPanelWatch.setPollInterval((uint32_t)gConfig.solarCharger.pollIntervalSec * 1000UL);
+  // A poll that succeeded may still lack a reading: an array voltage or a charge current out
+  // of range is not taken, and the value of an earlier poll stays in its place. That is no
+  // reading of this poll, and the watch does not get it: taken for one, the sun of an earlier
+  // poll would count again at each poll like it, would keep the alarm from coming, or would end
+  // it. The poll counts with what it did read (panelday::Sample).
   panelday::Sample sample;
   sample.batteryVolts = data.batteryVoltage;
-  sample.panelVolts = data.arrayVoltage;
-  sample.chargeAmps = data.chargeCurrent;
+  sample.panelVolts = data.arrayVoltageRead ? data.arrayVoltage : NAN;
+  sample.chargeAmps = data.chargeCurrentRead ? data.chargeCurrent : NAN;
   const panelday::Change change = gPanelWatch.addPoll((uint32_t)data.lastReadMillis, sample);
   if (change.event != panelday::EVENT_NONE) {
     savePanelDay();
@@ -7576,8 +7581,15 @@ static bool sendPanelAlarm(const panelday::Change &change) {
     return true;  // no event: nothing to tell
   }
   note["bv"] = roundTo(data.batteryVoltage, 2);
-  note["av"] = roundTo(data.arrayVoltage, 2);
-  note["ic"] = roundTo(data.chargeCurrent, 2);
+  // The panel's voltage and the charge current as the last poll read them. One that it did not
+  // read is left out: what the solar reader holds then is the value of an earlier poll
+  // (notePanelPoll()), and the server's text goes without it.
+  if (data.arrayVoltageRead) {
+    note["av"] = roundTo(data.arrayVoltage, 2);
+  }
+  if (data.chargeCurrentRead) {
+    note["ic"] = roundTo(data.chargeCurrent, 2);
+  }
   if (gConfig.solarCharger.alertOnLowBattery) {
     note["se"] = true;
   }
@@ -7586,7 +7598,10 @@ static bool sendPanelAlarm(const panelday::Change &change) {
   }
 
   char logMsg[128];
-  if (change.event == panelday::EVENT_BACK) {
+  if (change.event == panelday::EVENT_BACK && !data.arrayVoltageRead) {
+    snprintf(logMsg, sizeof(logMsg), "Solar panel: sun again after %lu h",
+             (unsigned long)(change.darkSec / 3600UL));
+  } else if (change.event == panelday::EVENT_BACK) {
     snprintf(logMsg, sizeof(logMsg), "Solar panel: sun again after %lu h (panel %.2fV)",
              (unsigned long)(change.darkSec / 3600UL), data.arrayVoltage);
   } else {
@@ -7639,7 +7654,8 @@ static void finishPanelDay() {
 // to read it with. The copy may then be a good one, with a day's figures, the time without sun
 // and an alarm still to send in it, so nothing is written over it; see panelDayReady().
 // The copy is not on the list of recoverOrphanedTmpFiles(): only its very first write, cut short
-// before the rename, leaves it in its .tmp alone, and that costs an hour at the most.
+// before the rename, leaves it in its .tmp alone, and that costs what the watch held by then:
+// 6 hours of the day at the most.
 static bool loadPanelDay() {
 #if defined(POSIX_FILE_IO_AVAILABLE)
   if (!isStorageAvailable()) {

@@ -636,13 +636,12 @@ static uint8_t gClientMetadataCount = 0;
 struct PanelClient {
   char clientUid[48];
   panelday::ClientPanel panel;  // zeroed, it holds nothing
-  // Read only while the file is still to be taken up (readPanelDays()): the file's line of this
-  // client is not to go into this entry, which has it already, or which stands for a client
-  // removed since the start.
-  bool fileTaken;
 };
 static PanelClient gPanelClients[MAX_CLIENT_METADATA];
 static uint8_t gPanelClientCount = 0;
+// The days and the alarms that arrive while the file of panel days is still to be taken up, in
+// the order they arrive. See holdPanelArrival() and settlePanelDays().
+static panelday::Arrivals gPanelWaiting;
 
 static ServerSerialBuffer gServerSerial;
 static ClientSerialBuffer gClientSerialBuffers[MAX_CLIENT_SERIAL_LOGS];
@@ -1433,9 +1432,10 @@ static bool gPanelDaysDirty = false;
 static unsigned long gPanelDaysTryMillis = 0;  // when it was last written or tried
 #define PANEL_DAYS_RETRY_MS 300000UL           // after a write that failed
 // The file of panel days is taken up: its lines are in gPanelClients[], or there is nothing to
-// take. Until then the file is not written, as the table may lack what it holds. A file that
-// could not be read whole for a reason that may pass is tried PANEL_DAYS_LOAD_TRIES times, at
-// the start and then every PANEL_DAYS_RETRY_MS. See loadPanelDays().
+// take. Until then the file is not written, as the table may lack what it holds, and what
+// arrives of the panels waits (gPanelWaiting). A file that could not be read whole for a reason
+// that may pass is tried PANEL_DAYS_LOAD_TRIES times, at the start and then every
+// PANEL_DAYS_RETRY_MS. See loadPanelDays().
 static bool gPanelDaysTaken = false;
 static uint8_t gPanelDaysLoadTries = 0;         // tries so far that could not read the file whole
 static unsigned long gPanelDaysLoadMillis = 0;  // when it was last tried
@@ -2726,6 +2726,8 @@ static void addPanelStatus(JsonObject clientObj, const char *clientUid);
 static PanelClient *findPanelClient(const char *clientUid);
 static PanelClient *findOrCreatePanelClient(const char *clientUid, const panelday::ClientPanel *fromFile = nullptr);
 static bool removePanelClient(const char *clientUid);
+static void holdPanelArrival(const panelday::Arrival &arrival);
+static PanelClient *takePanelArrival(const panelday::Arrival &arrival);
 static bool sendOwedPanelAlerts(PanelClient &client, const char *siteName);
 static void retryOwedPanelAlerts();
 static bool savePanelDays();
@@ -5051,9 +5053,9 @@ void loop() {
 
   // The file of panel days, when it could not be read whole at the start
   retryPanelDaysLoad();
-  // The panel days, when their last write failed
+  // The panel days, when their last write failed, or when what waited for the file was taken
   savePanelDaysIfDirty(false);
-  // The panel alert emails that the Notecard did not take
+  // The panel alert emails that the Notecard did not take, and those that days which waited owe
   retryOwedPanelAlerts();
 
   if (gConfigDirty) {
@@ -13223,9 +13225,10 @@ static void handleAlarm(JsonDocument &doc, double epoch) {
         if (isPanelAlarm) {
           // In words, with what the panel's input read, which tells an open fuse or a panel
           // under snow from a panel that lost part of its cells (TankAlarm_PanelDay.h). It
-          // always fits: a text too long for the buffer is put more briefly.
+          // always fits: a text too long for the buffer is put more briefly. A note without
+          // "av" (the client's last poll did not read the panel's voltage) gives a text without.
           panelday::describeAlert(panelAlert, siteName[0] != '\0' ? siteName : clientUid, doc["bv"] | 0.0f,
-                                  doc["av"] | 0.0f, message, sizeof(message));
+                                  doc["av"] | (float)NAN, message, sizeof(message));
           written = (int)strlen(message);
         } else if (strcmp(type, "solar") == 0) {
           const char *alert = doc["alert"] | "unknown";
@@ -13924,31 +13927,36 @@ static PanelClient *findOrCreatePanelClient(const char *clientUid, const panelda
       return nullptr;
     }
   }
-  // Nothing in it, and its line of the file, if that holds one, still to take up.
+  // Nothing in it yet.
   memset(slot, 0, sizeof(*slot));
   strlcpy(slot->clientUid, clientUid, sizeof(slot->clientUid));
   return slot;
 }
 
 // A client's panel goes from the table, and from the file at its next write (the caller writes
-// it). True when the table held days or an alarm of the client.
-// While the file is still to be taken up it may hold a line of this client, which would bring
-// the panel back when the file is read. So the entry then stays, with nothing in it and marked
-// as taken, which has that line passed over; settlePanelDays() removes it.
+// it). True when the server held days or an alarm of the client.
+// While the file is still to be taken up, what waits for it of the client goes too: taken later,
+// it would bring the panel back. So would a line of the client in the file. An entry with
+// nothing in it therefore stands for the client until the file is settled: readPanelDays()
+// passes over the line of a client that has an entry, and settlePanelDays() removes the entry.
+// In a table that is full meanwhile that is not sure: there may be no room for one more entry,
+// and an entry with nothing in it is the first to give way to a line of the file
+// (findOrCreatePanelClient()). Nothing then stands for the client, and its line, if it is read
+// after that, brings its panel back.
 static bool removePanelClient(const char *clientUid) {
   PanelClient *found = findPanelClient(clientUid);
   if (!gPanelDaysTaken) {
+    const bool waited = gPanelWaiting.forget(clientUid) > 0;
     if (!found && gPanelClientCount < MAX_CLIENT_METADATA) {
       found = findOrCreatePanelClient(clientUid);
     }
     if (!found) {
-      return false;
+      return waited;
     }
     const bool had = !panelday::empty(found->panel);
     memset(&found->panel, 0, sizeof(found->panel));
-    found->fileTaken = true;
     gPanelDaysDirty = true;
-    return had;
+    return had || waited;
   }
   if (!found) {
     return false;
@@ -13981,7 +13989,8 @@ static const char *panelSiteName(const char *clientUid) {
 // report's own time, else the note's; 0 when neither is one). When the day begins a dropping out
 // (on 2 of the last 3 days the panel showed sun for less than 60% of what is usual for it), an
 // email alert goes to the contacts that take them. It is owed until the Notecard has its note
-// (sendOwedPanelAlerts()). A day that arrives late, or a second time, alerts nothing new.
+// (sendOwedPanelAlerts()). A day that arrives late, or a second time, alerts nothing new. While
+// the file of panel days is still to be taken up, the day waits for it (holdPanelArrival()).
 static void notePanelDay(const char *clientUid, const char *siteName, JsonObjectConst day, uint32_t end) {
   panelday::DayMark mark;
   uint16_t darkHours = 0;
@@ -13997,30 +14006,17 @@ static void notePanelDay(const char *clientUid, const char *siteName, JsonObject
     Serial.println(F(" has no time, and the note has none: not kept"));
     return;
   }
-  PanelClient *held = findOrCreatePanelClient(clientUid);
+  panelday::Arrival arrival;
+  if (!panelday::arrivalOf(clientUid, panelday::ARRIVAL_DAY, mark, darkHours, &arrival)) {
+    return;  // no id, or one too long to be a client's
+  }
+  if (!gPanelDaysTaken) {
+    holdPanelArrival(arrival);
+    return;
+  }
+  PanelClient *held = takePanelArrival(arrival);
   if (!held) {
     return;
-  }
-  uint8_t changes = 0;
-  if (!held->panel.addDay(mark, darkHours, &changes)) {
-    Serial.print(F("Panel day from "));
-    Serial.print(clientUid);
-    Serial.println(F(" is older than the days this server keeps: not kept"));
-    return;
-  }
-  char line[160];
-  snprintf(line, sizeof(line), "Panel day from %s: sun for %u of %u min, %u.%u V at most, %u.%u W at best", clientUid,
-           (unsigned)mark.sunMin, (unsigned)mark.seenMin, (unsigned)(mark.maxVTenths / 10),
-           (unsigned)(mark.maxVTenths % 10), (unsigned)(mark.bestWTenths / 10), (unsigned)(mark.bestWTenths % 10));
-  Serial.println(line);
-  if ((changes & panelday::CHANGE_DROP_BEGAN) != 0) {
-    snprintf(line, sizeof(line), "Solar panel of %s is dropping out: sun for much less of the day than is usual",
-             clientUid);
-    addServerSerialLog(line, "warn", "panel");
-  }
-  if ((changes & panelday::CHANGE_DROP_ENDED) != 0) {
-    snprintf(line, sizeof(line), "Solar panel of %s shows its usual sun again", clientUid);
-    addServerSerialLog(line, "info", "panel");
   }
   // The email that this day's change owes, or one that an earlier try could not send.
   sendOwedPanelAlerts(*held, siteName);
@@ -14031,6 +14027,67 @@ static void notePanelDay(const char *clientUid, const char *siteName, JsonObject
   // would lose the email. An email that the Notecard did not take is in the file as owed.
   gPanelDaysDirty = true;
   savePanelDaysIfDirty(true);
+}
+
+// An arrival that comes while the file of panel days is still to be taken up waits for it
+// (gPanelWaiting). The table then lacks the days and the alarm that the arrival goes on top of,
+// and taken into an entry with nothing in it, it would say, begin or end something else than on
+// top of them. settlePanelDays() takes what waits, in the order it arrived. Until then the site
+// page and the daily email show a panel as the file's lines read so far have it, and what waits
+// is in RAM only: a restart before the file is settled loses it, as it loses a day whose write
+// failed. When more wait than gPanelWaiting holds, the oldest of them gives way.
+static void holdPanelArrival(const panelday::Arrival &arrival) {
+  if (!isValidClientUid(arrival.uid)) {
+    return;
+  }
+  Serial.print(arrival.kind == panelday::ARRIVAL_DAY ? F("Panel day from ") : F("Panel alarm from "));
+  Serial.print(arrival.uid);
+  Serial.println(F(" waits for the file of panel days"));
+  if (gPanelWaiting.add(arrival)) {
+    Serial.println(F("WARNING: Too many wait for the file of panel days - the oldest is dropped"));
+    if (gPanelWaiting.dropped() == 1) {
+      addServerSerialLog("Panel days waiting for their file: the oldest dropped (too many)", "warn", "panel");
+    }
+  }
+}
+
+// An arrival into the table: a client's day, or what its alarm note said, on top of what the
+// table holds of the client (panelday::takeArrival()). Its entry, or null when nothing of it is
+// kept: not a client's id, a day older than the days held, or something said before what is
+// held. A day that begins a dropping out leaves its email owed (sendOwedPanelAlerts()). The
+// caller writes the file.
+static PanelClient *takePanelArrival(const panelday::Arrival &arrival) {
+  PanelClient *held = findOrCreatePanelClient(arrival.uid);
+  if (!held) {
+    return nullptr;
+  }
+  uint8_t changes = 0;
+  const bool kept = panelday::takeArrival(arrival, &held->panel, &changes);
+  if (arrival.kind != panelday::ARRIVAL_DAY) {
+    return kept ? held : nullptr;
+  }
+  if (!kept) {
+    Serial.print(F("Panel day from "));
+    Serial.print(arrival.uid);
+    Serial.println(F(" is older than the days this server keeps: not kept"));
+    return nullptr;
+  }
+  const panelday::DayMark &mark = arrival.day;
+  char line[160];
+  snprintf(line, sizeof(line), "Panel day from %s: sun for %u of %u min, %u.%u V at most, %u.%u W at best", arrival.uid,
+           (unsigned)mark.sunMin, (unsigned)mark.seenMin, (unsigned)(mark.maxVTenths / 10),
+           (unsigned)(mark.maxVTenths % 10), (unsigned)(mark.bestWTenths / 10), (unsigned)(mark.bestWTenths % 10));
+  Serial.println(line);
+  if ((changes & panelday::CHANGE_DROP_BEGAN) != 0) {
+    snprintf(line, sizeof(line), "Solar panel of %s is dropping out: sun for much less of the day than is usual",
+             arrival.uid);
+    addServerSerialLog(line, "warn", "panel");
+  }
+  if ((changes & panelday::CHANGE_DROP_ENDED) != 0) {
+    snprintf(line, sizeof(line), "Solar panel of %s shows its usual sun again", arrival.uid);
+    addServerSerialLog(line, "info", "panel");
+  }
+  return held;
 }
 
 // Sends the alert emails that a client's panel still owes (panelday::ClientPanel::owed): that it
@@ -14063,9 +14120,10 @@ static bool sendOwedPanelAlerts(PanelClient &client, const char *siteName) {
 // last try, until one of them cannot be sent. What is owed is in the file of panel days, so this
 // also sends, five minutes after a start, an alert that a restart cut off. Not while the server
 // is paused or its Notecard is known not to answer: the alert stays owed, and goes out once that
-// is over.
+// is over. And not while the file of panel days is still to be taken up: a day that waits for it
+// may be the one that ends the dropping out, and then there is nothing to say any more.
 static void retryOwedPanelAlerts() {
-  if (gPaused || !gNotecardAvailable) {
+  if (gPaused || !gNotecardAvailable || !gPanelDaysTaken) {
     return;
   }
   bool any = false;
@@ -14100,7 +14158,9 @@ static void retryOwedPanelAlerts() {
 // A client's solar alarm about its panel: "panel_dark" (no steady sun for 26 hours of polls, and
 // again every 24 hours while that lasts) or "panel_ok" (the sun is back). True when the note is
 // one that this server reads, with what it says in *alert, for the text message. What it says of
-// the alarm (on, with the hours without sun, or off) is kept with the client's panel days.
+// the alarm (on, with the hours without sun, or off) is kept with the client's panel days, once
+// the file of those is taken up: until then it waits for the file (holdPanelArrival()). The text
+// message does not wait.
 static bool notePanelAlarm(const char *clientUid, JsonDocument &doc, double epoch, panelday::Alert *alert) {
   if (!panelday::isPanelAlert(doc["alert"] | "")) {
     return false;
@@ -14123,8 +14183,16 @@ static bool notePanelAlarm(const char *clientUid, JsonDocument &doc, double epoc
   // The alarm's own time orders it against the daily reports, which say the same of the alarm.
   const uint32_t at = panelday::noteTime(doc["t"] | 0.0, epoch, currentEpoch());
   const uint16_t hours = alert->dark ? (alert->hours > 0 ? alert->hours : (uint16_t)1) : (uint16_t)0;
-  PanelClient *held = at != 0 ? findOrCreatePanelClient(clientUid) : nullptr;
-  if (held && held->panel.say(at, hours)) {
+  panelday::DayMark said;
+  memset(&said, 0, sizeof(said));
+  said.end = at;
+  panelday::Arrival arrival;
+  if (at == 0 || !panelday::arrivalOf(clientUid, panelday::ARRIVAL_SAID, said, hours, &arrival)) {
+    return true;  // no time to order it by, or no id to keep it under
+  }
+  if (!gPanelDaysTaken) {
+    holdPanelArrival(arrival);
+  } else if (takePanelArrival(arrival)) {
     gPanelDaysDirty = true;
     savePanelDaysIfDirty(true);
   }
@@ -14254,12 +14322,11 @@ static void savePanelDaysIfDirty(bool force) {
 // line or for a line's JSON, or the reading stopped on an error. What was read is in the table
 // then, the rest is still in the file, and loadPanelDays() tries again.
 //
-// A line whose client has an entry already, made by a report or an alarm that arrived before
-// this try, is taken up into it: the days and what was said since go on top of what the file
-// kept (panelday::takeUp()), so a late read undoes nothing newer. A line that an earlier try
-// took up is passed over, and so is that of a client removed since the start. When the table is
-// full, which takes the clients that reported since the start to be others than the file's, a
-// line gets an entry only when its panel was heard of later than the stalest in the table.
+// Until the file is settled the table holds nothing but its lines: what arrives meanwhile waits
+// (holdPanelArrival()). So a line whose client has an entry is one that an earlier try took up,
+// or that of a client removed since the start (removePanelClient()), and it is passed over. When
+// the table is full, which takes a file with more lines than the table holds, a line gets an
+// entry only when its panel was heard of later than the stalest in the table.
 static bool readPanelDays() {
 #ifdef FILESYSTEM_AVAILABLE
   #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
@@ -14287,21 +14354,14 @@ static bool readPanelDays() {
     const unsigned refused = panelday::readClientLines(
         fp, line, panelday::CLIENT_LINE_MAX + 1,
         [&taken](const char *uid, const panelday::ClientPanel &kept) {
-          PanelClient *held = findPanelClient(uid);
-          if (held && held->fileTaken) {
-            return;
+          if (findPanelClient(uid)) {
+            return;  // taken up by an earlier try, or the client was removed since the start
           }
-          if (held) {
-            panelday::takeUp(kept, &held->panel);
-            gPanelDaysDirty = true;  // what the two make together is in neither file nor note
-          } else {
-            held = findOrCreatePanelClient(uid, &kept);
-            if (!held) {
-              return;  // not a client's id, or older than all a full table holds
-            }
-            held->panel = kept;
+          PanelClient *held = findOrCreatePanelClient(uid, &kept);
+          if (!held) {
+            return;  // not a client's id, or older than all a full table holds
           }
-          held->fileTaken = true;
+          held->panel = kept;
           ++taken;
         },
         &whole);
@@ -14322,9 +14382,19 @@ static bool readPanelDays() {
   return true;  // no file system in this build: nothing to take up
 }
 
-// The file of panel days is settled: taken up, or given up. From here on a new entry has no
-// line to wait for, and the file is written again. The entries with nothing in them go: each
-// stood for a client removed while the file was still to be read (removePanelClient()).
+// The file of panel days is settled: taken up, or given up. The entries with nothing in them
+// go: each stood for a client removed while the file was still to be read (removePanelClient()).
+// Then what arrived meanwhile and still waits is taken, in the order it arrived
+// (takePanelArrival()). The table then holds of each panel the days and the alarm that it would
+// hold had the server read these lines at its start and taken each arrival as it came, and from
+// here on the file is written again.
+//
+// The alert emails are not what they would have been: that server sends one as the day arrives
+// that begins a dropping out. Here retryOwedPanelAlerts() sends them once all that waited is
+// taken, for the panels that owe one then, with the panel as it is then and the site as the
+// server knows it. A dropping out that began and ended among the days that waited is not told,
+// and an alert that the file still owed is not sent when a day that waited ended its dropping
+// out.
 static void settlePanelDays() {
   gPanelDaysTaken = true;
   uint8_t kept = 0;
@@ -14338,15 +14408,26 @@ static void settlePanelDays() {
     ++kept;
   }
   gPanelClientCount = kept;
+  const uint8_t waiting = gPanelWaiting.size();
+  for (uint8_t i = 0; i < waiting; ++i) {
+    if (takePanelArrival(gPanelWaiting.at(i)) != nullptr) {
+      gPanelDaysDirty = true;
+    }
+  }
+  if (waiting > 0) {
+    Serial.print(F("Panel days and alarms that waited for the file, now taken: "));
+    Serial.println(waiting);
+  }
+  gPanelWaiting.clear();
 }
 
 // Takes up the file of panel days, at the start. When the file is there and could not be read
 // whole (readPanelDays()), it is left as it is and not written (savePanelDaysIfDirty()), and
 // loop() tries again every PANEL_DAYS_RETRY_MS (retryPanelDaysLoad()). Days and alarms that
-// arrive meanwhile are kept in RAM, and put on top of the file's when it is read. After
-// PANEL_DAYS_LOAD_TRIES tries the file is given up, or one that never reads whole would keep
-// every new day in RAM for good: what was read of it and what arrived since is then all there
-// is, and the next write takes the file's place.
+// arrive meanwhile wait in RAM (holdPanelArrival()), and are taken once the file is settled, in
+// the order they arrived. After PANEL_DAYS_LOAD_TRIES tries the file is given up, or one that
+// never reads whole would keep every new day waiting for good: what was read of it and what
+// arrived since is then all there is, and the next write takes the file's place.
 static void loadPanelDays() {
   if (gPanelDaysTaken) {
     return;

@@ -14,6 +14,12 @@
  * voltage. Both voltages are read on the same scale, so the unsettled x100 / x96.667 question
  * does not touch the test.
  *
+ * A poll that succeeded may lack one of the two: the solar reader does not take a panel voltage
+ * or a charge current that is out of range, and leaves the value of an earlier poll in its place.
+ * That is no reading of this poll, and the watch is not given it (Sample). Such a poll counts
+ * with the reading it has. So a poll without a panel voltage shows sun only when current goes
+ * into the battery: a full battery in the sun, which takes little, then reads as no sun.
+ *
  * On the client (Watch), fed every poll that succeeded:
  *
  *   - the day's figures, from one daily report to the next: the minutes covered by polls, the
@@ -83,8 +89,10 @@ static const float SUN_MARGIN_V = 1.0f;
 // ... or this much is going into the battery. The charge current reads up to 0.03 A at night.
 static const float SUN_CHARGE_A = 0.2f;
 
+// A reading that is not a number was not taken (Sample), and shows no sun: the other one decides.
 inline bool sunOn(float panelVolts, float batteryVolts, float chargeAmps) {
-  return panelVolts >= batteryVolts + SUN_MARGIN_V || chargeAmps >= SUN_CHARGE_A;
+  return (isfinite(panelVolts) && isfinite(batteryVolts) && panelVolts >= batteryVolts + SUN_MARGIN_V) ||
+         (isfinite(chargeAmps) && chargeAmps >= SUN_CHARGE_A);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -143,6 +151,10 @@ static const uint32_t SUN_BACK_SEC = 600UL;
 // day would otherwise pass for what a dead panel reads.
 static const uint32_t DARK_SETTLE_SEC = 2UL * 3600UL;
 
+// What one poll read. A panel voltage or a charge current that the poll did not take is given
+// as not a number (NAN). The solar reader leaves the value of an earlier poll in place of one
+// that is out of range (SolarData::arrayVoltageRead), and that is no reading of this poll: taken
+// for one, the sun of an earlier poll would count again at every poll like it.
 struct Sample {
   float batteryVolts;
   float panelVolts;
@@ -199,15 +211,19 @@ class Watch {
   }
 
   // After each poll that succeeded. The first poll after a start stands for no time. A sample
-  // that is not a number is passed over, as a poll that failed is. An event that this gives is
-  // owed until said().
+  // whose battery voltage is not a number, or that has neither a panel voltage nor a charge
+  // current (Sample), is passed over, as a poll that failed is. One that lacks only the panel
+  // voltage or only the charge current counts, with what it has: its time is covered, and it
+  // shows sun when the reading it has shows it. An event that this gives is owed until said().
   Change addPoll(uint32_t nowMs, const Sample &s) {
     Change change;
     change.event = EVENT_NONE;
     change.darkSec = state_.darkSec;
     change.panelMaxV = 0.0f;
     change.sunSec = 0;
-    if (!isfinite(s.batteryVolts) || !isfinite(s.panelVolts) || !isfinite(s.chargeAmps)) {
+    const bool haveVolts = isfinite(s.panelVolts);
+    const bool haveAmps = isfinite(s.chargeAmps);
+    if (!isfinite(s.batteryVolts) || (!haveVolts && !haveAmps)) {
       return change;
     }
     uint32_t stepMs = havePrev_ ? (uint32_t)(nowMs - prevMs_) : 0;
@@ -224,10 +240,12 @@ class Watch {
     const uint32_t sec = (uint32_t)(totalMs / 1000U);
     remainderMs_ = (uint32_t)(totalMs % 1000U);
 
-    // A reading below zero is never the highest, never sun, and gives no power.
-    const float panelV = s.panelVolts;
-    const float watts = (s.batteryVolts > 0.0f && s.chargeAmps > 0.0f) ? s.batteryVolts * s.chargeAmps : 0.0f;
-    const bool sun = sunOn(panelV, s.batteryVolts, s.chargeAmps);
+    // A reading that was not taken is never the highest, never sun, and gives no power, and
+    // neither does one below zero.
+    const float panelV = haveVolts ? s.panelVolts : 0.0f;
+    const float amps = haveAmps ? s.chargeAmps : 0.0f;
+    const float watts = (s.batteryVolts > 0.0f && amps > 0.0f) ? s.batteryVolts * amps : 0.0f;
+    const bool sun = sunOn(s.panelVolts, s.batteryVolts, s.chargeAmps);
 
     Day &day = state_.day;
     if (panelV > day.panelMaxV) day.panelMaxV = panelV;
@@ -358,10 +376,12 @@ inline void writeDay(const Day &day, bool alert, uint32_t darkSec, JsonObject ou
   }
 }
 
-// The alarm, in a solar alarm note next to its "bv", "av" and "ic":
+// The alarm, in a solar alarm note next to its "bv", "av" and "ic" (the client leaves "av" or
+// "ic" out of the note when its last poll did not read it: Sample):
 //   alert  "panel_dark" (EVENT_DARK, EVENT_STILL_DARK) or "panel_ok" (EVENT_BACK)
 //   h      hours without steady sun
-//   avMax  the panel's highest voltage over the day before, V      (panel_dark only)
+//   avMax  the panel's highest voltage over the day before, V      (panel_dark only; 0 when no
+//          poll of that day read one)
 //   sunM   minutes of sun in that day, in runs too short to count  (panel_dark only, when any)
 static const char *const ALERT_DARK = "panel_dark";
 static const char *const ALERT_OK = "panel_ok";
@@ -790,33 +810,6 @@ inline bool fresh(const ClientPanel &panel, double now) {
   return now <= 0.0 || now - (double)lastHeard(panel) <= (double)FRESH_SEC;
 }
 
-// A panel as the server's file kept it (`kept`), taken up into the panel that the server has fed
-// since its start without it (`panel`): for a start at which the file could be read only later.
-// The result is what the server would hold had it read the file first. The days that arrived
-// since go on top of the days kept, the oldest first, and each that is newer than all before it
-// is looked at for the dropping out as addDay() does, against the days kept. What the client
-// said of its alarm since stands, unless the file holds something said later. An alert for a
-// dropping out that the server already sent since its start, from the days it then had, is not
-// owed a second time.
-inline void takeUp(const ClientPanel &kept, ClientPanel *panel) {
-  const ClientPanel since = *panel;
-  *panel = kept;
-  for (uint8_t i = 0; i < since.strip.size(); ++i) {
-    const DayMark &mark = since.strip.at(i);
-    const DayMark *held = panel->strip.newest();
-    const bool isNew = held == nullptr || mark.end > held->end;
-    if (panel->strip.add(mark) && isNew) {
-      panel->dropChange();
-    }
-  }
-  if (since.saidAt != 0 || since.darkHours != 0) {
-    panel->say(since.saidAt, since.darkHours);
-  }
-  if (since.usualSunMin > 0 && (since.owed & OWED_DROP) == 0) {
-    panel->told(OWED_DROP);
-  }
-}
-
 // The time a note of the client stands for, UTC seconds: its own ("t", the client's clock to the
 // minute), unless that is no time or is more than CLOCK_AHEAD_SEC ahead of the reference, which
 // is the time the note reached Notehub, or the server's clock for a note without one (0: no
@@ -1019,6 +1012,119 @@ inline unsigned readClientLines(FILE *fp, char *buf, size_t bufSize, Take take, 
   return refused;
 }
 
+// ---------------------------------------------------------------------------------------------
+// What arrives while the server's file is still to be read
+// ---------------------------------------------------------------------------------------------
+
+// What a note of a client brings of its panel when it arrives at the server: the day of a daily
+// report with what the report says of the alarm, or what an alarm note says.
+static const uint8_t ARRIVAL_DAY = 1;   // `day`, and `hours` without sun as its report says them
+static const uint8_t ARRIVAL_SAID = 2;  // an alarm note of the time `day.end`: `hours` without sun
+
+struct Arrival {
+  char uid[CLIENT_ID_MAX + 1];  // the client
+  DayMark day;
+  uint16_t hours;  // 0: the alarm is off
+  uint8_t kind;    // ARRIVAL_...
+};
+
+// Fills *arrival. False, and nothing filled, for an id that is none or longer than CLIENT_ID_MAX.
+inline bool arrivalOf(const char *uid, uint8_t kind, const DayMark &day, uint16_t hours, Arrival *arrival) {
+  if (uid == nullptr || uid[0] == '\0' || strlen(uid) > CLIENT_ID_MAX) {
+    return false;
+  }
+  memset(arrival, 0, sizeof(*arrival));
+  memcpy(arrival->uid, uid, strlen(uid));
+  arrival->day = day;
+  arrival->hours = hours;
+  arrival->kind = kind;
+  return true;
+}
+
+// An arrival, into its client's panel: the day by addDay(), with its `changes`, or what was said
+// by say(). False when nothing of it is kept: a day older than all the days held, something said
+// before what is held, or an arrival of no kind.
+inline bool takeArrival(const Arrival &arrival, ClientPanel *panel, uint8_t *changes) {
+  *changes = 0;
+  if (arrival.kind == ARRIVAL_DAY) {
+    return panel->addDay(arrival.day, arrival.hours, changes);
+  }
+  if (arrival.kind == ARRIVAL_SAID) {
+    return panel->say(arrival.day.end, arrival.hours);
+  }
+  return false;
+}
+
+// The arrivals that wait for the server's file of panel days, in the order they arrived: for a
+// start at which the file could not be read at once. What an arrival does depends on what the
+// panel holds when it is taken. A day taken into a panel with nothing in it is the newest
+// there; on top of the file's days the same day may be one that came late, or one that is held
+// already, which says nothing of the alarm and begins or ends nothing. And what two arrivals do
+// depends on their order: a day that came late is not looked at for the dropping out, and of two
+// things said of the alarm for the same minute the one that arrived last stands. Two panels put
+// together afterwards cannot give that back. So until the file is read or given up nothing is
+// taken: the arrivals wait here, and are then taken in their order (takeArrival()). Each then
+// finds the panel as it would have found it at a server that had read the file at its start,
+// and leaves it so. When the server tells what a day began is another matter, and its own.
+//
+// ARRIVALS_MAX of them wait at the most. One more has the oldest give way: its day is then
+// missing from its client's days, as that of a report lost on the way is, and what its alarm
+// note said is said again by the client's next daily report.
+// Zeroed it is empty, and it has no constructor (see Strip).
+static const uint8_t ARRIVALS_MAX = 40;
+
+class Arrivals {
+ public:
+  void clear() {
+    count_ = 0;
+    dropped_ = 0;
+  }
+  uint8_t size() const { return count_; }
+  const Arrival &at(uint8_t i) const { return held_[i]; }
+  // How many gave way to a newer one since clear() (capped at 0xFFFF).
+  uint16_t dropped() const { return dropped_; }
+
+  // Puts an arrival last. True when the oldest had to give way to it.
+  bool add(const Arrival &arrival) {
+    const bool full = count_ == ARRIVALS_MAX;
+    if (full) {
+      memmove(&held_[0], &held_[1], (size_t)(ARRIVALS_MAX - 1) * sizeof(Arrival));
+      --count_;
+      if (dropped_ < 0xFFFF) {
+        ++dropped_;
+      }
+    }
+    held_[count_++] = arrival;
+    return full;
+  }
+
+  // The arrivals of a client go, the others keep their order: for a client that is removed, whose
+  // panel they would bring back. How many there were.
+  uint8_t forget(const char *uid) {
+    if (uid == nullptr) {
+      return 0;
+    }
+    uint8_t kept = 0;
+    for (uint8_t i = 0; i < count_; ++i) {
+      if (strcmp(held_[i].uid, uid) == 0) {
+        continue;
+      }
+      if (kept != i) {
+        held_[kept] = held_[i];
+      }
+      ++kept;
+    }
+    const uint8_t gone = (uint8_t)(count_ - kept);
+    count_ = kept;
+    return gone;
+  }
+
+ private:
+  Arrival held_[ARRIVALS_MAX];
+  uint16_t dropped_;
+  uint8_t count_;
+};
+
 // A client's panel for the server's site page, which makes a badge of it:
 //   st     statusName()
 //   at     when the server last heard of the panel: the end of the newest day, or what the
@@ -1106,7 +1212,8 @@ inline bool readAlert(JsonObjectConst in, Alert *alert) {
 inline bool fits(int written, size_t size) { return written >= 0 && (size_t)written < size; }
 
 // The text message and email for a panel alarm, with the battery and panel voltage the note
-// carries ("bv", "av"). With SMS_TEXT_MAX characters it has room for its advice for a site name
+// carries ("bv", "av"). `panelVolts` is not a number for a note without "av", and the text then
+// goes without it. With SMS_TEXT_MAX characters it has room for its advice for a site name
 // of up to 31 characters (the longest there is), up to 999 hours and voltages under 100 V;
 // beyond that the longer wording gives way to a shorter one, so that it always fits. In plain
 // ASCII, so that a text message holds all 160 of them.
@@ -1118,8 +1225,13 @@ inline void describeAlert(const Alert &alert, const char *site, float batteryVol
   const unsigned hours = alert.hours;
   int written = -1;
   if (!alert.dark) {
-    written = snprintf(out, size, "%s: sun on the solar panel again after %u h (panel %.1fV, battery %.1fV).", site,
-                       hours, (double)panelVolts, (double)batteryVolts);
+    if (isfinite(panelVolts)) {
+      written = snprintf(out, size, "%s: sun on the solar panel again after %u h (panel %.1fV, battery %.1fV).",
+                         site, hours, (double)panelVolts, (double)batteryVolts);
+    } else {
+      written = snprintf(out, size, "%s: sun on the solar panel again after %u h (battery %.1fV).", site, hours,
+                         (double)batteryVolts);
+    }
     if (!fits(written, size)) {
       written = snprintf(out, size, "%s: sun on the solar panel again", site);
     }
