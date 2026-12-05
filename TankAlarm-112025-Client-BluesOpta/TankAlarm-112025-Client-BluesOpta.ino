@@ -893,7 +893,14 @@ static float gLastBatteryAlertVoltage = 0.0f;
 #ifndef PANEL_DAY_FILE
 #define PANEL_DAY_FILE "/cfg/panel_day.json"
 #endif
-#define PANEL_DAY_SAVE_INTERVAL_MS 3600000UL  // the flash copy is written once an hour
+// The flash copy is written every 6 hours, when the watch has something to say and when the day
+// ends: about five writes a day, and not more, to spare the flash. The file system (LittleFS
+// version 1) erases one of a directory's two blocks at every change to the directory, and a write
+// by .tmp and rename changes it five times, whatever the file's size. Once an hour would take
+// those two blocks to the 100,000 erases the chip is rated for in under five years. So a restart
+// loses up to 6 hours of the day's figures and of the time without sun. An alarm is written at
+// once, and is not lost.
+#define PANEL_DAY_SAVE_INTERVAL_MS 21600000UL
 // A flash copy that could not be read for a reason that may pass (it did not open though it is
 // there, a read error, no memory) is tried this many times, the first at the start and then
 // before each solar poll goes to the watch. See panelDayReady().
@@ -7510,7 +7517,7 @@ static bool appendSolarDataToDaily(JsonDocument &doc) {
 // without it. A restart between the two writes therefore sends the alarm at the first poll
 // after it: a second time, if the note was already made, which is better than not at all. A
 // note that could not be built for lack of memory is tried again at the next poll. With nothing
-// to say, the watch goes to flash once an hour.
+// to say, the watch goes to flash every 6 hours (PANEL_DAY_SAVE_INTERVAL_MS).
 //
 // Nothing goes to the watch while its flash copy is still to be read (panelDayReady()): a watch
 // that started from nothing would be written over a copy that is good.
@@ -7709,9 +7716,10 @@ static bool panelDayReady() {
   return false;
 }
 
-// The watch, to flash. A write that fails is tried again an hour later. Nothing is written
-// while the flash copy is still to be read (panelDayReady()): the watch then holds nothing, and
-// that would go over a copy that may be a good one.
+// The watch, to flash. A write that fails is not tried again by itself: the next write is the
+// next one that is due, 6 hours later at the most. Nothing is written while the flash copy is
+// still to be read (panelDayReady()): the watch then holds nothing, and that would go over a
+// copy that may be a good one.
 static bool savePanelDay() {
   gPanelDaySavedMillis = millis();
 #if defined(POSIX_FILE_IO_AVAILABLE)
