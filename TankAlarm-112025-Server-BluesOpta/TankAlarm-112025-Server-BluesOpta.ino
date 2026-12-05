@@ -1533,6 +1533,15 @@ static bool flashHoldMetadataSave() {
                              kMetadataSaveTimes);
 }
 
+// For checkStaleClients(): true when the periodic save of the client metadata would go
+// ahead now if it were its turn. The flag is up and the gate does not make the save wait:
+// something that must be right after a restart is unsaved, or readings have waited their
+// time. The flag is left as it is.
+static bool flashMetadataSaveDue() {
+  return gClientMetadataDirty &&
+         !flashsave::gateHolds(gMetadataSaveGate, true, (uint32_t)millis(), clientMetadataKeyHash, kMetadataSaveTimes);
+}
+
 static inline bool serverWriteFileAtomic(const char *path, const char *data, size_t len) {
   bool ok = false;
   uint8_t dirUpdates = 0;
@@ -5164,7 +5173,9 @@ void loop() {
 
   // Flash wear: when only readings wait to be saved, the two periodic saves below wait
   // (TankAlarm_FlashSave.h). The flags are lowered for those saves alone and are raised
-  // again right after them.
+  // again right after them. Everything else sees them up while readings wait, so nothing
+  // else that runs on a schedule may save for a raised flag alone: checkStaleClients()
+  // below asks the gate as well.
   const bool registrySaveHeld = flashHoldRegistrySave();
   const bool metadataSaveHeld = flashHoldMetadataSave();
   
@@ -16658,6 +16669,10 @@ static void checkStaleClients() {
   // Deferring removal avoids modifying the metadata array during iteration.
   char clientsToRemove[MAX_CLIENT_METADATA][48];
   uint8_t removeCount = 0;
+  // Flash wear: set where this sweep changes the client metadata itself, for the save at
+  // its end. gClientMetadataDirty does not tell that: it is also up while readings wait
+  // for their periodic save (TankAlarm_FlashSave.h).
+  bool metadataChangedHere = false;
 
   for (uint8_t i = 0; i < gClientMetadataCount; ++i) {
     ClientMetadata &meta = gClientMetadata[i];
@@ -16719,6 +16734,7 @@ static void checkStaleClients() {
         if (!meta.staleDeletionPending) {
           meta.staleDeletionPending = true;
           gClientMetadataDirty = true;
+          metadataChangedHere = true;
           char logMsg[160];
           snprintf(logMsg, sizeof(logMsg),
                    "Client %s (%s) flagged for deletion approval (no data for >%lu days)",
@@ -16745,6 +16761,7 @@ static void checkStaleClients() {
       if (meta.staleDeletionPending) {
         meta.staleDeletionPending = false;
         gClientMetadataDirty = true;
+        metadataChangedHere = true;
         char recoveryMsg[160];
         snprintf(recoveryMsg, sizeof(recoveryMsg),
                  "Client recovered: %s (%s) - stale deletion pending cleared.",
@@ -16776,8 +16793,16 @@ static void checkStaleClients() {
     saveSensorRegistry();
     gSensorRegistryDirty = false;
   }
-  // Persist metadata when a stale-deletion flag was set or cleared above.
-  if (gClientMetadataDirty) {
+  // Persist metadata when a stale-deletion flag was set or cleared above (or a client was
+  // removed, which changes the metadata too).
+  // Flash wear: not for a raised gClientMetadataDirty alone. This sweep runs every hour,
+  // and the flag is up for as long as readings wait for their periodic save: saving for
+  // the flag would put those on the chip every hour, whatever
+  // FLASH_METADATA_READINGS_SAVE_MS says. What the periodic save would write now is
+  // saved here as well (flashMetadataSaveDue()): that save shares its 5 minutes with the
+  // registry's, a registry that is saved every 5 minutes can keep it from its turn, and
+  // this sweep has always been what bounds that wait to an hour.
+  if (metadataChangedHere || removeCount > 0 || flashMetadataSaveDue()) {
     saveClientMetadataCache();
     gClientMetadataDirty = false;
   }

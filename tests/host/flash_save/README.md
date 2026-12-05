@@ -57,4 +57,4 @@ One FTPS backup of 11 files saved the marker file 405 times on master (1,013 era
 
 - Nothing in this suite runs on an Opta. How the real chip fails when a block is worn is not known. In the tests, a block that no longer takes a program makes LittleFS move the folder to fresh blocks, and the file system goes on.
 - After a program error or a read error from the chip, LittleFS version 1 can be left unable to go on until the next restart, with any way of saving. `flash_save_test.cpp` says where (`afterFault`). The tests look at what is on the chip at that point, which is what the restart finds.
-- The sketch's own code around the header (which files are saved in one step, what counts as a reading, the counters in `/api/system-status`) is not part of this suite.
+- The sketch's own code around the header (which files are saved in one step, what counts as a reading, which of its routines save without asking the gate, the counters in `/api/system-status`) is not part of this suite.

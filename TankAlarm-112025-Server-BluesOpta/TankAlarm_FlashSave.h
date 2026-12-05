@@ -214,9 +214,13 @@ struct Hash {
 // Until the file has been written once since the start, nothing is held: what the file
 // holds is not known then.
 //
-// Only the periodic save asks the gate. Every other save (the flush before a firmware
-// update, a removal, a snooze) writes at once as before, and tells the gate with
-// gateSaved().
+// The periodic save asks the gate. Every other save (the flush before a firmware update,
+// a removal, a snooze) writes at once as before, and tells the gate with gateSaved(). Such
+// a save needs a reason of its own. The dirty flag is none: it stays up for as long as
+// readings wait, so a routine that runs on a schedule and saved whenever it found the
+// flag up would save the readings at its own pace, past the gate. The sketch's hourly
+// check for silent clients did. It now saves what it changed itself, and what the gate
+// would let the periodic save write at that moment (gateHolds() answers false).
 //
 // The times are millis(). The waits are minutes or hours: they must be shorter than 24 days,
 // and the gate must be asked more often than that (loop() asks at every pass), so that a
