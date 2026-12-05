@@ -7,13 +7,87 @@
 // server (829 minutes of sun on a clear summer day, 266 for a panel that drops out from 10:30 to
 // 16:30, 638 under heavy overcast) are those of the day simulation in the proposal.
 
+#include <fcntl.h>
 #include <math.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
+
+#include <map>
 
 #include <ArduinoJson.h>
+
+// The JSON documents that the header makes, and those of these tests, take their memory from a
+// heap that can be made to run out, as on a board whose memory is used up: after heapLeft(n), n
+// more allocations work and the next ones fail. Giving a block back, and making one smaller,
+// always work.
+struct TestHeap : ArduinoJson::Allocator {
+  long left = -1;          // allocations that still work; -1: every one does
+  long failing = -1;       // once those are used up: this many fail, then all work again; -1: all fail
+  unsigned long made = 0;  // allocations that worked
+  std::map<uintptr_t, size_t> sizes;  // of the blocks given out, by address
+
+  bool take() {
+    if (left != 0) {
+      if (left > 0) {
+        --left;
+      }
+      ++made;
+      return true;
+    }
+    if (failing > 0 && --failing == 0) {
+      left = -1;
+    }
+    return false;
+  }
+  void *allocate(size_t n) override {
+    if (!take()) {
+      return nullptr;
+    }
+    void *p = malloc(n);
+    if (p != nullptr) {
+      sizes[(uintptr_t)p] = n;
+    }
+    return p;
+  }
+  void deallocate(void *p) override {
+    sizes.erase((uintptr_t)p);
+    free(p);
+  }
+  void *reallocate(void *p, size_t n) override {
+    const uintptr_t key = (uintptr_t)p;
+    const std::map<uintptr_t, size_t>::const_iterator held = sizes.find(key);
+    const size_t was = held != sizes.end() ? held->second : 0;
+    if (n > was && !take()) {
+      return nullptr;
+    }
+    void *q = realloc(p, n);
+    if (q != nullptr || n == 0) {
+      sizes.erase(key);
+    }
+    if (q != nullptr) {
+      sizes[(uintptr_t)q] = n;
+    }
+    return q;
+  }
+};
+static TestHeap gHeap;
+
+class TestJsonDocument : public ArduinoJson::JsonDocument {
+ public:
+  TestJsonDocument() : ArduinoJson::JsonDocument(&gHeap) {}
+};
+#define JsonDocument TestJsonDocument
+
+// After `works` more allocations the heap is used up (-1: never). It then stays so, or with
+// `fails` given, that many allocations fail and it has memory again.
+static void heapLeft(long works, long fails = -1) {
+  gHeap.left = works;
+  gHeap.failing = fails;
+}
 
 #include "TankAlarm_PanelDay.h"
 
@@ -1590,6 +1664,114 @@ static void testDroppingWindow() {
   CHECK(c.addDay(markOf(dayEnd(8) + 3600, 1440, 300), 0, &changes) && changes == CHANGE_DROP_BEGAN);
 }
 
+static void statusText(const ClientPanel &panel, char *out, size_t size);
+
+// What is usual is taken from the two weeks up to the newest day. The strip keeps a number of
+// days, not a span of time, so after a client was away it still holds days from before.
+static void testUsualWindow() {
+  // A clear summer week, half a year without the client, and then winter days with 480 minutes
+  // of sun. Held against the summer's 829 they would be short days, and the second of them
+  // would begin a dropping out.
+  ClientPanel panel;
+  memset(&panel, 0, sizeof(panel));
+  for (int day = 0; day < 7; ++day) {
+    CHECK(addDay(panel, day, 829) == 0);
+  }
+  CHECK(panel.strip.usualSunMin() == 829);
+  CHECK(addDay(panel, 182, 480) == 0);
+  CHECK(panel.strip.usualSunMin() == 0);  // one day of this season is not what is usual
+  CHECK(addDay(panel, 183, 480) == 0);
+  CHECK(panel.status() == STATUS_OK);
+  CHECK(panel.usualSunMin == 0 && panel.owed == 0);
+  // The site page gets no usual figure until this season has its five days.
+  char text[192];
+  statusText(panel, text, sizeof(text));
+  CHECK(strstr(text, "\"usual\"") == nullptr);
+  CHECK(addDay(panel, 184, 480) == 0);
+  CHECK(addDay(panel, 185, 480) == 0);
+  CHECK(panel.strip.usualSunMin() == 0);
+  CHECK(addDay(panel, 186, 480) == 0);
+  CHECK(panel.strip.usualSunMin() == 480);
+  CHECK(panel.strip.size() == 12);  // the summer's days are still held, and do not count
+  statusText(panel, text, sizeof(text));
+  CHECK(strstr(text, "\"usual\":480") != nullptr);
+  // A panel that then drops out is held against the winter's figure.
+  CHECK(addDay(panel, 187, 150) == 0);
+  CHECK(addDay(panel, 188, 150) == CHANGE_DROP_BEGAN);
+  CHECK(panel.usualSunMin == 480);
+
+  // A day that ended exactly two weeks before the newest still counts; a second more, and it
+  // does not.
+  Strip edge{};
+  edge.add(markOf(dayEnd(0), 1440, 600));
+  for (int day = 11; day <= 14; ++day) {
+    edge.add(markOf(dayEnd(day), 1440, 600));
+  }
+  CHECK(dayEnd(14) - dayEnd(0) == USUAL_WINDOW_SEC);
+  CHECK(edge.usualSunMin() == 600);
+  Strip past{};
+  past.add(markOf(dayEnd(0) - 1, 1440, 600));
+  for (int day = 11; day <= 14; ++day) {
+    past.add(markOf(dayEnd(day), 1440, 600));
+  }
+  CHECK(past.usualSunMin() == 0);
+  // The days from before do not move the median of the days that count: of all twelve it would
+  // be 829.
+  Strip mixed{};
+  for (int day = 0; day < 7; ++day) {
+    mixed.add(markOf(dayEnd(day), 1440, 829));
+  }
+  for (int day = 100; day < 105; ++day) {
+    mixed.add(markOf(dayEnd(day), 1440, 400));
+  }
+  CHECK(mixed.usualSunMin() == 400);
+  // The two weeks move with the newest day, for a client whose reports come now and then.
+  Strip moving{};
+  for (int day = 0; day < 5; ++day) {
+    moving.add(markOf(dayEnd(day), 1440, 600));
+  }
+  moving.add(markOf(dayEnd(14), 1440, 700));
+  CHECK(moving.usualSunMin() == 600);  // days 0 to 4 and 14: 600 x5 700
+  moving.add(markOf(dayEnd(15), 1440, 700));
+  CHECK(moving.usualSunMin() == 600);  // 1 to 4, 14 and 15: 600 x4 700 700
+  moving.add(markOf(dayEnd(17), 1440, 700));
+  CHECK(moving.usualSunMin() == 700);  // 3, 4, 14, 15 and 17: 600 600 700 700 700
+  moving.add(markOf(dayEnd(19), 1440, 700));
+  CHECK(moving.usualSunMin() == 0);    // 14, 15, 17 and 19: four days
+  // A day that arrives late counts when it ended within the two weeks.
+  moving.add(markOf(dayEnd(18), 1440, 700));
+  CHECK(moving.usualSunMin() == 700);
+  CHECK(moving.newest()->end == dayEnd(19));
+
+  // A panel that was dropping out when its client went quiet is still held against the figure
+  // it was told with, however long the silence: nothing begins again, and nothing is owed again.
+  ClientPanel latched;
+  memset(&latched, 0, sizeof(latched));
+  for (int day = 0; day < 7; ++day) {
+    addDay(latched, day, 829);
+  }
+  addDay(latched, 7, 266);
+  CHECK(addDay(latched, 8, 266) == CHANGE_DROP_BEGAN);
+  latched.told(OWED_DROP);
+  CHECK(addDay(latched, 190, 480) == 0);
+  CHECK(latched.status() == STATUS_DROPPING && latched.usualSunMin == 829 && latched.owed == 0);
+  statusText(latched, text, sizeof(text));
+  CHECK(strstr(text, "\"usual\":829") != nullptr);
+  // Winter days under 60% of the summer's figure (497 minutes) do not end it ...
+  CHECK(addDay(latched, 191, 480) == 0);
+  CHECK(latched.status() == STATUS_DROPPING);
+  // ... and two of three that reach it do, as before.
+  CHECK(addDay(latched, 192, 500) == 0);
+  CHECK(addDay(latched, 193, 500) == CHANGE_DROP_ENDED);
+  CHECK(latched.status() == STATUS_OK && latched.usualSunMin == 0);
+  // From then on, what is usual is this season's.
+  CHECK(latched.strip.usualSunMin() == 0);    // four days of it so far
+  CHECK(addDay(latched, 194, 150) == 0);
+  CHECK(latched.strip.usualSunMin() == 480);  // 150 480 480 500 500
+  CHECK(addDay(latched, 195, 150) == CHANGE_DROP_BEGAN);
+  CHECK(latched.usualSunMin == 480 && latched.owed == OWED_DROP);
+}
+
 static void testDarkDaysAreNotDroppingOut() {
   // The panel dies: days without any sun are the alarm's to report.
   ClientPanel panel;
@@ -2237,6 +2419,282 @@ static void testClientLines() {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Reading without memory, and a file that does not read to its end
+// ---------------------------------------------------------------------------------------------
+
+// A flash copy that could not be read for lack of memory is not one that is damaged: whoever
+// takes it for that starts from nothing, and writes that over what may be a good copy.
+static void testReadStateText() {
+  Rig rig;
+  rig.start(kNight);
+  rig.run(kDead, 27 * 60);
+  rig.run(kSun, 3);
+  const State before = rig.watch.state();
+  CHECK(before.alert && before.owed.event == EVENT_DARK);  // the alarm is on, and still to send
+  JsonDocument doc;
+  writeState(rig.watch, doc.to<JsonObject>());
+  char text[STATE_JSON_MAX + 1];
+  CHECK(serializeJson(doc, text, sizeof(text)) > 0);
+
+  // With memory, the text reads as readState() reads its document.
+  Watch read;
+  bool noMemory = true;
+  CHECK(readStateText(text, &read, &noMemory));
+  CHECK(!noMemory);
+  CHECK(sameState(read.state(), before));
+
+  // Out of memory at any of its allocations: not read, said to be for lack of memory, and the
+  // watch left as it was. With one allocation more each time, until there are enough.
+  Rig other;
+  other.start(kNight);
+  other.run(kSun, 5);
+  const State was = other.watch.state();
+  long enough = -1;
+  for (long works = 0; works < 100 && enough < 0; ++works) {
+    Watch watch = other.watch;
+    noMemory = false;
+    heapLeft(works);
+    const bool taken = readStateText(text, &watch, &noMemory);
+    heapLeft(-1);
+    if (taken) {
+      CHECK(!noMemory);
+      CHECK(sameState(watch.state(), before));
+      enough = works;
+    } else {
+      CHECK(noMemory);
+      CHECK(sameState(watch.state(), was));
+    }
+  }
+  CHECK(enough > 0);
+
+  // Text that is not a flash copy is refused, and not for lack of memory.
+  static const char *const kNot[] = {"", "{", "[]", "{}", "null", "not a flash copy"};
+  for (const char *bad : kNot) {
+    Watch watch = other.watch;
+    noMemory = true;
+    CHECK(!readStateText(bad, &watch, &noMemory));
+    CHECK(!noMemory);
+    CHECK(sameState(watch.state(), was));
+  }
+  // So is a copy that is cut short, by half or by its last character alone, and no text at all.
+  char cut[STATE_JSON_MAX + 1];
+  snprintf(cut, sizeof(cut), "%s", text);
+  cut[strlen(cut) / 2] = '\0';
+  Watch watch = other.watch;
+  noMemory = true;
+  CHECK(!readStateText(cut, &watch, &noMemory));
+  CHECK(!noMemory);
+  snprintf(cut, sizeof(cut), "%s", text);
+  CHECK(cut[strlen(cut) - 1] == '}');
+  cut[strlen(cut) - 1] = '\0';
+  noMemory = true;
+  CHECK(!readStateText(cut, &watch, &noMemory));
+  CHECK(!noMemory);
+  CHECK(sameState(watch.state(), was));
+  noMemory = true;
+  CHECK(!readStateText(nullptr, &watch, &noMemory));
+  CHECK(!noMemory);
+  CHECK(sameState(watch.state(), was));
+}
+
+// The same for a line of the server's file.
+static void testReadClientLineWithoutMemory() {
+  const ClientPanel panel = droppingPanel();
+  char line[CLIENT_LINE_MAX + 1];
+  CHECK(writeClientLine("dev:860000000000001", panel, line, sizeof(line)) > 0);
+  ClientPanel marker;
+  memset(&marker, 0x5A, sizeof(marker));
+  ClientPanel out;
+  long enough = -1;
+  for (long works = 0; works < 100 && enough < 0; ++works) {
+    char uid[CLIENT_ID_MAX + 1] = "as it was";
+    memcpy(&out, &marker, sizeof(out));
+    bool noMemory = false;
+    heapLeft(works);
+    const bool taken = readClientLine(line, uid, sizeof(uid), &out, &noMemory);
+    heapLeft(-1);
+    if (taken) {
+      CHECK(!noMemory);
+      CHECK_TEXT(uid, "dev:860000000000001");
+      CHECK(samePanel(out, panel));
+      enough = works;
+    } else {
+      CHECK(noMemory);
+      CHECK_TEXT(uid, "as it was");
+      CHECK(memcmp(&out, &marker, sizeof(out)) == 0);
+    }
+  }
+  CHECK(enough > 0);
+  // Whoever does not ask why gets the same answers.
+  char uid[CLIENT_ID_MAX + 1] = "";
+  heapLeft(0);
+  CHECK(!readClientLine(line, uid, sizeof(uid), &out));
+  heapLeft(-1);
+  CHECK(readClientLine(line, uid, sizeof(uid), &out));
+  CHECK(samePanel(out, panel));
+  // A line that is not one is refused, and not for lack of memory.
+  static const char *const kNot[] = {"",   "not a line of this file", "{", "[]", "{\"c\":\"dev:1\"}",
+                                     "{\"pd\":[1,0,0,0,0]}"};
+  for (const char *bad : kNot) {
+    bool noMemory = true;
+    CHECK(!readClientLine(bad, uid, sizeof(uid), &out, &noMemory));
+    CHECK(!noMemory);
+  }
+  bool noMemory = true;
+  CHECK(!readClientLine(nullptr, uid, sizeof(uid), &out, &noMemory));
+  CHECK(!noMemory);
+}
+
+// Makes every further read from `fp` fail, as a file system's read error does: what is behind
+// the stream becomes something that is not open for reading.
+static void breakReads(FILE *fp) {
+  const int unreadable = open("/dev/null", O_WRONLY);
+  CHECK(unreadable >= 0);
+  if (unreadable >= 0) {
+    CHECK(dup2(unreadable, fileno(fp)) >= 0);
+    close(unreadable);
+  }
+}
+
+struct LinesRead {
+  unsigned refused;
+  bool whole;
+};
+
+// The text as a file, read with a buffer of `bufSize`. `during(fp, n)` is called before the
+// first read (n is 0) and after each line that is taken (n is their number so far). The stream
+// has no buffer of its own, so that a read which `during` breaks is the very next one.
+// `wholeBefore` is what the answer holds before the read, which must not show in it.
+template <typename During>
+static LinesRead readWhole(const char *text, size_t bufSize, TakenLines *taken, During during,
+                           bool wholeBefore = false) {
+  LinesRead result = {9999, wholeBefore};
+  taken->count = 0;
+  FILE *fp = tmpfile();
+  CHECK(fp != nullptr);
+  if (fp == nullptr) {
+    return result;
+  }
+  setvbuf(fp, nullptr, _IONBF, 0);
+  fputs(text, fp);
+  rewind(fp);
+  during(fp, 0);
+  char buf[CLIENT_LINE_MAX + 1];
+  CHECK(bufSize <= sizeof(buf));
+  result.refused = readClientLines(
+      fp, buf, bufSize,
+      [taken, fp, &during](const char *uid, const ClientPanel &panel) {
+        if (taken->count < 8) {
+          strcpy(taken->uid[taken->count], uid);
+          taken->panel[taken->count] = panel;
+        }
+        ++taken->count;
+        during(fp, taken->count);
+      },
+      &result.whole);
+  fclose(fp);
+  return result;
+}
+
+// readClientLines() says whether it read the file whole. Whoever would write the file again from
+// what was taken must know: the lines that were not read are otherwise lost.
+static void testClientLinesWhole() {
+  const ClientPanel dropping = droppingPanel();
+  ClientPanel said;
+  memset(&said, 0, sizeof(said));
+  said.say(1796371260UL, 27);
+  char text[4 * CLIENT_LINE_MAX + 64];
+  size_t length = 0;
+  length += writeClientLine("dev:1", dropping, text + length, sizeof(text) - length);
+  length += writeClientLine("dev:2", said, text + length, sizeof(text) - length);
+  length += writeClientLine("dev:3", dropping, text + length, sizeof(text) - length);
+  TakenLines taken;
+  const auto nothing = [](FILE *, int) {};
+
+  // Read to its end, a file is whole, whatever its lines are: good ones, none, lines that are
+  // not one, and lines too long for the buffer.
+  LinesRead read = readWhole(text, CLIENT_LINE_MAX + 1, &taken, nothing);
+  CHECK(read.whole && read.refused == 0 && taken.count == 3);
+  read = readWhole("", CLIENT_LINE_MAX + 1, &taken, nothing);
+  CHECK(read.whole && read.refused == 0 && taken.count == 0);
+  read = readWhole("not a line of this file\n\n{\"c\":\"dev:1\"}\n", CLIENT_LINE_MAX + 1, &taken, nothing);
+  CHECK(read.whole && read.refused == 2 && taken.count == 0);
+  read = readWhole(text, 2, &taken, nothing);
+  CHECK(read.whole && read.refused == 3 && taken.count == 0);
+  // A buffer that holds nothing reads nothing, which is not a file read whole.
+  read = readWhole(text, 1, &taken, nothing, true);
+  CHECK(!read.whole && read.refused == 0 && taken.count == 0);
+  read = readWhole(text, 0, &taken, nothing, true);
+  CHECK(!read.whole && read.refused == 0 && taken.count == 0);
+
+  // The allocations that reading the first line takes.
+  char first[CLIENT_LINE_MAX + 1];
+  CHECK(writeClientLine("dev:1", dropping, first, sizeof(first)) > 0);
+  char uid[CLIENT_ID_MAX + 1];
+  ClientPanel out;
+  const unsigned long madeBefore = gHeap.made;
+  CHECK(readClientLine(first, uid, sizeof(uid), &out));
+  const long firstTakes = (long)(gHeap.made - madeBefore);
+  CHECK(firstTakes > 0);
+
+  // No memory for the second line, and memory again for the third. The lines around it are
+  // taken, it is not counted as a line that is not one, and the file is not read whole.
+  heapLeft(firstTakes, 1);
+  read = readWhole(text, CLIENT_LINE_MAX + 1, &taken, nothing, true);
+  heapLeft(-1);
+  CHECK(!read.whole && read.refused == 0);
+  CHECK(taken.count == 2);
+  CHECK_TEXT(taken.uid[0], "dev:1");
+  CHECK_TEXT(taken.uid[1], "dev:3");
+  CHECK(samePanel(taken.panel[1], dropping));
+  // No memory from the second line on, and none at all.
+  heapLeft(firstTakes);
+  read = readWhole(text, CLIENT_LINE_MAX + 1, &taken, nothing);
+  heapLeft(-1);
+  CHECK(!read.whole && read.refused == 0 && taken.count == 1);
+  heapLeft(0);
+  read = readWhole(text, CLIENT_LINE_MAX + 1, &taken, nothing, true);
+  heapLeft(-1);
+  CHECK(!read.whole && read.refused == 0 && taken.count == 0);
+  // A line there was no memory for beside one that is not a line: the second is counted, the
+  // first is not.
+  char mixed[4 * CLIENT_LINE_MAX + 64];
+  length = 0;
+  length += writeClientLine("dev:1", dropping, mixed + length, sizeof(mixed) - length);
+  length += writeClientLine("dev:2", said, mixed + length, sizeof(mixed) - length);
+  length += (size_t)snprintf(mixed + length, sizeof(mixed) - length, "not a line of this file\n");
+  length += writeClientLine("dev:3", dropping, mixed + length, sizeof(mixed) - length);
+  heapLeft(firstTakes, 1);
+  read = readWhole(mixed, CLIENT_LINE_MAX + 1, &taken, nothing, true);
+  heapLeft(-1);
+  CHECK(!read.whole && read.refused == 1 && taken.count == 2);
+  read = readWhole(mixed, CLIENT_LINE_MAX + 1, &taken, nothing);
+  CHECK(read.whole && read.refused == 1 && taken.count == 3);
+
+  // A read error after the first line: what was read is taken, and the file is not whole.
+  read = readWhole(
+      text, CLIENT_LINE_MAX + 1, &taken,
+      [](FILE *fp, int count) {
+        if (count == 1) {
+          breakReads(fp);
+        }
+      },
+      true);
+  CHECK(!read.whole && read.refused == 0 && taken.count == 1);
+  CHECK_TEXT(taken.uid[0], "dev:1");
+  // One before anything was read: nothing is taken, and that is not an empty file.
+  read = readWhole(
+      text, CLIENT_LINE_MAX + 1, &taken,
+      [](FILE *fp, int count) {
+        if (count == 0) {
+          breakReads(fp);
+        }
+      },
+      true);
+  CHECK(!read.whole && read.refused == 0 && taken.count == 0);
+}
+
+// ---------------------------------------------------------------------------------------------
 // The server: when a note was made, and what the site page gets
 // ---------------------------------------------------------------------------------------------
 
@@ -2311,6 +2769,208 @@ static void testFreshAndLastHeard() {
   // ... and something said before the newest day ended does not make the panel older.
   byHand.saidAt = dayEnd(0) - kHourSec;
   CHECK(lastHeard(byHand) == dayEnd(0));
+}
+
+// ---------------------------------------------------------------------------------------------
+// The server: its file of days read late
+// ---------------------------------------------------------------------------------------------
+
+static ClientPanel clearWeek() {
+  ClientPanel panel;
+  memset(&panel, 0, sizeof(panel));
+  for (int day = 0; day < 7; ++day) {
+    addDay(panel, day, 829);
+  }
+  return panel;
+}
+
+// The file could be read only after the start: what it kept of a panel goes under what the
+// server was told of that panel meanwhile.
+static void testTakeUp() {
+  ClientPanel none;
+  memset(&none, 0, sizeof(none));
+
+  // Into a panel that was fed nothing since the start: what the file kept.
+  const ClientPanel dropping = droppingPanel();
+  ClientPanel panel = none;
+  takeUp(dropping, &panel);
+  CHECK(samePanel(panel, dropping));
+  // A file that kept nothing of the client leaves what was fed since as it is, owed or told.
+  panel = dropping;
+  CHECK(panel.owed == OWED_DROP);
+  takeUp(none, &panel);
+  CHECK(samePanel(panel, dropping));
+  ClientPanel droppingTold = dropping;
+  droppingTold.told(OWED_DROP);
+  panel = droppingTold;
+  takeUp(none, &panel);
+  CHECK(samePanel(panel, droppingTold));
+  CHECK(panel.owed == 0 && panel.usualSunMin == 822);
+
+  // The file kept a clear week. Two short days arrived since the start: judged without the
+  // week, they began nothing. Taken up, the second begins the dropping out and its alert is
+  // owed, as if the file had been read first.
+  const ClientPanel week = clearWeek();
+  ClientPanel since = none;
+  CHECK(addDay(since, 7, 266) == 0);
+  CHECK(addDay(since, 8, 266) == 0);
+  CHECK(since.usualSunMin == 0 && since.owed == 0);
+  takeUp(week, &since);
+  ClientPanel inOrder = week;
+  addDay(inOrder, 7, 266);
+  CHECK(addDay(inOrder, 8, 266) == CHANGE_DROP_BEGAN);
+  CHECK(samePanel(since, inOrder));
+  CHECK(since.status() == STATUS_DROPPING && since.usualSunMin == 829 && since.owed == OWED_DROP);
+  CHECK(since.strip.size() == 9);
+  // Taken up a second time, nothing more changes.
+  ClientPanel again = since;
+  takeUp(week, &again);
+  CHECK(samePanel(again, since));
+
+  // A dropping out that the file has as told (its email went out before the restart) is not
+  // owed again by the short days since ...
+  ClientPanel keptTold = inOrder;
+  keptTold.told(OWED_DROP);
+  ClientPanel more = none;
+  addDay(more, 9, 266);
+  addDay(more, 10, 266);
+  takeUp(keptTold, &more);
+  CHECK(more.status() == STATUS_DROPPING && more.usualSunMin == 829 && more.owed == 0);
+  CHECK(more.strip.size() == 11 && more.strip.newest()->end == dayEnd(10));
+  // ... one that the file still owes stays owed ...
+  more = none;
+  addDay(more, 9, 266);
+  addDay(more, 10, 266);
+  takeUp(inOrder, &more);
+  CHECK(more.usualSunMin == 829 && more.owed == OWED_DROP);
+  // ... and good days since end it, with nothing left to say.
+  ClientPanel good = none;
+  addDay(good, 9, 829);
+  addDay(good, 10, 829);
+  takeUp(inOrder, &good);
+  CHECK(good.status() == STATUS_OK && good.usualSunMin == 0 && good.owed == 0);
+  CHECK(good.strip.size() == 11);
+
+  // The alert that the server sent since its start, from the days it then had, is not owed a
+  // second time when the file turns out to hold more days. (Reports that waited at Notehub
+  // while the server was off arrive together, and can begin a dropping out by themselves.)
+  ClientPanel before = none;
+  for (int day = -5; day < 0; ++day) {
+    addDay(before, day, 829);
+  }
+  ClientPanel burst = inOrder;
+  burst.told(OWED_DROP);
+  takeUp(before, &burst);
+  CHECK(burst.status() == STATUS_DROPPING && burst.usualSunMin == 829);
+  CHECK(burst.owed == 0);
+  CHECK(burst.strip.size() == STRIP_DAYS && burst.strip.at(0).end == dayEnd(-5));
+  // One that it could not send yet is owed once.
+  burst = inOrder;
+  takeUp(before, &burst);
+  CHECK(burst.usualSunMin == 829 && burst.owed == OWED_DROP);
+
+  // What the client said of its alarm: the later word stands, whichever of the two has it.
+  ClientPanel keptOn = week;
+  CHECK(keptOn.say(dayEnd(6) + 3600, 27));     // the alarm was on when the file was written
+  ClientPanel saidOff = none;
+  CHECK(saidOff.say(dayEnd(6) + 7200, 0));     // "panel_ok" since the start
+  takeUp(keptOn, &saidOff);
+  CHECK(saidOff.darkHours == 0 && saidOff.saidAt == dayEnd(6) + 7200);
+  CHECK(saidOff.status() == STATUS_OK && saidOff.strip.size() == 7);
+  ClientPanel saidBefore = none;
+  CHECK(saidBefore.say(dayEnd(6) + 1800, 0));  // a note from before that, arriving after the start
+  takeUp(keptOn, &saidBefore);
+  CHECK(saidBefore.darkHours == 27 && saidBefore.saidAt == dayEnd(6) + 3600);
+  CHECK(saidBefore.status() == STATUS_NO_SUN);
+  ClientPanel saidOn = none;
+  CHECK(saidOn.say(dayEnd(6) + 7200, 26));     // the alarm came on since the start
+  takeUp(week, &saidOn);
+  CHECK(saidOn.darkHours == 26 && saidOn.status() == STATUS_NO_SUN && saidOn.strip.size() == 7);
+  ClientPanel quiet = none;                    // nothing said since: the file's word stands
+  takeUp(keptOn, &quiet);
+  CHECK(samePanel(quiet, keptOn));
+
+  // A day that both have (its report was handled before the restart, and again after it) is in
+  // the strip once, and is not judged a second time.
+  ClientPanel twice = none;
+  addDay(twice, 8, 266);
+  takeUp(keptTold, &twice);
+  CHECK(samePanel(twice, keptTold));
+  // Also when the day before it arrived late, so that two of the last three days are short and
+  // nothing has begun: the newest day a second time still begins nothing.
+  ClientPanel keptLate = week;
+  addDay(keptLate, 9, 266);
+  addDay(keptLate, 8, 266);
+  CHECK(keptLate.usualSunMin == 0);
+  ClientPanel repeat = none;
+  addDay(repeat, 9, 266);
+  takeUp(keptLate, &repeat);
+  CHECK(samePanel(repeat, keptLate));
+
+  // A day from since the start that is older than every day of a full strip is not kept, and
+  // what was said with it does not stand against what the file has from later.
+  ClientPanel full = none;
+  for (int day = 10; day < 24; ++day) {
+    addDay(full, day, 829);
+  }
+  ClientPanel old = none;
+  addDay(old, 2, 266, 1440, 30);
+  takeUp(full, &old);
+  CHECK(samePanel(old, full));
+  // One that is older than the newest day kept, and not than all of them, is put in its place
+  // and begins nothing, as a day that arrives late does. The next day sees it.
+  ClientPanel keptOne = week;
+  addDay(keptOne, 8, 266);
+  ClientPanel late = none;
+  addDay(late, 7, 266);
+  takeUp(keptOne, &late);
+  CHECK(late.strip.size() == 9 && late.strip.at(7).end == dayEnd(7));
+  CHECK(late.status() == STATUS_OK && late.usualSunMin == 0 && late.owed == 0);
+  CHECK(late.saidAt == dayEnd(8));
+  CHECK(addDay(late, 9, 266) == CHANGE_DROP_BEGAN);
+
+  // However a run of days is divided between the file and the time since the start, taking up
+  // gives what the server would hold had it read the file first. (The time since the start
+  // holds a strip of days at the most.)
+  uint32_t seed = 20261205UL;
+  const auto next = [&seed]() {
+    seed = seed * 1664525UL + 1013904223UL;
+    return seed >> 8;
+  };
+  static const uint16_t kSunMin[] = {829, 829, 829, 700, 480, 266, 250, 0};
+  unsigned began = 0;
+  unsigned ended = 0;
+  for (int round = 0; round < 400; ++round) {
+    const int days = 1 + (int)(next() % 24U);
+    DayMark marks[24];
+    uint16_t dark[24];
+    for (int i = 0; i < days; ++i) {
+      const uint16_t seen = next() % 8U == 0 ? (uint16_t)1000 : (uint16_t)1440;  // one in eight is not judged
+      marks[i] = markOf(dayEnd(i), seen, kSunMin[next() % 8U]);
+      dark[i] = next() % 6U == 0 ? (uint16_t)(26U + next() % 40U) : (uint16_t)0;
+    }
+    ClientPanel whole = none;
+    for (int i = 0; i < days; ++i) {
+      uint8_t changes = 0;
+      whole.addDay(marks[i], dark[i], &changes);
+      began += (changes & CHANGE_DROP_BEGAN) != 0 ? 1U : 0U;
+      ended += (changes & CHANGE_DROP_ENDED) != 0 ? 1U : 0U;
+    }
+    for (int split = 0; split <= days; ++split) {
+      if (days - split > (int)STRIP_DAYS) {
+        continue;
+      }
+      ClientPanel kept = none;
+      ClientPanel fed = none;
+      for (int i = 0; i < days; ++i) {
+        uint8_t changes = 0;
+        (i < split ? kept : fed).addDay(marks[i], dark[i], &changes);
+      }
+      takeUp(kept, &fed);
+      CHECK(samePanel(fed, whole));
+    }
+  }
+  CHECK(began > 50 && ended > 20);  // the runs do hold panels that drop out, and that recover
 }
 
 static void statusText(const ClientPanel &panel, char *out, size_t size) {
@@ -2859,6 +3519,7 @@ int main() {
   testDroppingOut();
   testDroppingPatterns();
   testDroppingWindow();
+  testUsualWindow();
   testDarkDaysAreNotDroppingOut();
   testLateAndRepeatedDays();
   testOwedAlert();
@@ -2868,8 +3529,12 @@ int main() {
   testClientLine();
   testEmpty();
   testClientLines();
+  testReadStateText();
+  testReadClientLineWithoutMemory();
+  testClientLinesWhole();
   testNoteTime();
   testFreshAndLastHeard();
+  testTakeUp();
   testWriteStatus();
   testReadAlert();
   testAlertTexts();

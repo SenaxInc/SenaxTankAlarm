@@ -37,11 +37,16 @@
  *   - a day without sun (DARK_DAY_SUN_MIN), for the daily email and the site page, in case the
  *     client's alarm did not arrive.
  *   - a panel that drops out: on 2 of the last 3 days it showed sun for less than DROP_PERCENT of
- *     what is usual for it (the median of the days kept). Once that is said it stays said, against
- *     the same usual figure, until 2 of the last 3 days are good again: otherwise two weeks of
- *     short days would become the usual ones. Cloud does not do this (a panel under heavy
- *     overcast still shows sun by the test above); a loose or corroded connection, a failing
- *     panel or new shade does.
+ *     what is usual for it (the median of the days kept that ended in the two weeks up to the
+ *     newest: a day from before a client was away for longer is of another season, and says
+ *     nothing of what is usual now). Once that is said it stays said, against the same usual
+ *     figure, until 2 of the last 3 days are good again: otherwise two weeks of short days would
+ *     become the usual ones. That holds through a silence of the client too, however long: a
+ *     panel that was dropping out when its client went quiet is not taken to be well when the
+ *     client is back. (After months the figure is that of another season, and the days of a
+ *     darker one may not reach it: the dropping out then stays said until they do.) Cloud does
+ *     not do this (a panel under heavy overcast still shows sun by the test above); a loose or
+ *     corroded connection, a failing panel or new shade does.
  *
  * A day is judged only when polls covered JUDGED_SEEN_MIN of it, and its sun minutes are taken
  * per 24 hours covered, so that a day with a gap, or one that ran on because a report was missed,
@@ -457,6 +462,24 @@ inline bool readState(JsonObjectConst in, Watch *watch) {
   return true;
 }
 
+// The watch from the text of its flash copy (what writeState() wrote, as JSON). False, and the
+// watch left as it was, when the text is not a flash copy this version can read, and also when
+// there was no memory to read it with. `noMemory` tells the two apart: a copy that could not be
+// read for lack of memory may be a good one, and must not be written over as if it were none.
+inline bool readStateText(const char *text, Watch *watch, bool *noMemory) {
+  *noMemory = false;
+  if (text == nullptr) {
+    return false;
+  }
+  JsonDocument doc;
+  const DeserializationError error = deserializeJson(doc, text);
+  if (error == DeserializationError::NoMemory) {
+    *noMemory = true;
+    return false;
+  }
+  return error == DeserializationError::Ok && readState(doc.as<JsonObjectConst>(), watch);
+}
+
 // ---------------------------------------------------------------------------------------------
 // The server's days
 // ---------------------------------------------------------------------------------------------
@@ -471,9 +494,13 @@ static const uint8_t DROP_PERCENT = 60;
 // ... on this many of the days that ended within DROP_WINDOW_SEC of the newest (2 of the last 3).
 static const uint8_t DROP_DAYS = 2;
 static const uint32_t DROP_WINDOW_SEC = 60UL * 3600UL;
-// The usual sun is the median of the days kept that had sun: at least this many of them, ...
+// The usual sun is the median of the days kept that had sun and that ended within this long of
+// the newest (two weeks). The strip keeps a number of days, not a span of time: after a client
+// was away it still holds days from before, and a summer's days are not what is usual in winter.
+static const uint32_t USUAL_WINDOW_SEC = (uint32_t)STRIP_DAYS * 86400UL;
+// There must be at least this many of them, ...
 static const uint8_t DROP_MIN_DAYS = 5;
-// ... and at least this much, or nothing is said.
+// ... and the median at least this much, or nothing is said.
 static const uint16_t DROP_MIN_USUAL_MIN = 120;
 
 // One day of the strip.
@@ -571,13 +598,15 @@ class Strip {
     return true;
   }
 
-  // The usual minutes of sun in a day: the median of the days held that were judged and had
-  // sun. 0 with fewer than DROP_MIN_DAYS of them, or with a median under DROP_MIN_USUAL_MIN.
+  // The usual minutes of sun in a day: the median of the days held that ended within
+  // USUAL_WINDOW_SEC of the newest, were judged and had sun. 0 with fewer than DROP_MIN_DAYS of
+  // them, or with a median under DROP_MIN_USUAL_MIN.
   uint16_t usualSunMin() const {
     uint16_t sorted[STRIP_DAYS];
     uint8_t n = 0;
+    const uint32_t newestEnd = count_ > 0 ? days_[count_ - 1].end : 0;
     for (uint8_t i = 0; i < count_; ++i) {
-      if (!judged(days_[i]) || darkDay(days_[i])) {
+      if (newestEnd - days_[i].end > USUAL_WINDOW_SEC || !judged(days_[i]) || darkDay(days_[i])) {
         continue;
       }
       const uint16_t value = sunPerDay(days_[i]);
@@ -683,10 +712,15 @@ struct ClientPanel {
     if (!strip.add(mark)) {
       return false;
     }
-    if (!isNew) {
-      return true;
+    if (isNew) {
+      say(mark.end, reportedDarkHours);
+      *changes = dropChange();
     }
-    say(mark.end, reportedDarkHours);
+    return true;
+  }
+
+  // The dropping out, after a new newest day: CHANGE_DROP_BEGAN, CHANGE_DROP_ENDED or 0.
+  uint8_t dropChange() {
     uint8_t shortDays = 0;
     uint8_t darkDays = 0;
     uint8_t goodDays = 0;
@@ -698,17 +732,17 @@ struct ClientPanel {
       if (shortDays - darkDays >= DROP_DAYS) {
         usualSunMin = usual;
         owed |= OWED_DROP;
-        *changes = CHANGE_DROP_BEGAN;
+        return CHANGE_DROP_BEGAN;
       }
-      return true;
+      return 0;
     }
     strip.lastDays(usualSunMin, &shortDays, &darkDays, &goodDays);
     if (goodDays >= DROP_DAYS) {
       usualSunMin = 0;
       owed &= (uint8_t)~OWED_DROP;
-      *changes = CHANGE_DROP_ENDED;
+      return CHANGE_DROP_ENDED;
     }
-    return true;
+    return 0;
   }
 
   // The alerts in `what` were sent, or have nobody to go to.
@@ -754,6 +788,33 @@ static const uint32_t FRESH_SEC = 48UL * 3600UL;
 // `now` is the server's clock, 0 when it has none: then nothing counts as old.
 inline bool fresh(const ClientPanel &panel, double now) {
   return now <= 0.0 || now - (double)lastHeard(panel) <= (double)FRESH_SEC;
+}
+
+// A panel as the server's file kept it (`kept`), taken up into the panel that the server has fed
+// since its start without it (`panel`): for a start at which the file could be read only later.
+// The result is what the server would hold had it read the file first. The days that arrived
+// since go on top of the days kept, the oldest first, and each that is newer than all before it
+// is looked at for the dropping out as addDay() does, against the days kept. What the client
+// said of its alarm since stands, unless the file holds something said later. An alert for a
+// dropping out that the server already sent since its start, from the days it then had, is not
+// owed a second time.
+inline void takeUp(const ClientPanel &kept, ClientPanel *panel) {
+  const ClientPanel since = *panel;
+  *panel = kept;
+  for (uint8_t i = 0; i < since.strip.size(); ++i) {
+    const DayMark &mark = since.strip.at(i);
+    const DayMark *held = panel->strip.newest();
+    const bool isNew = held == nullptr || mark.end > held->end;
+    if (panel->strip.add(mark) && isNew) {
+      panel->dropChange();
+    }
+  }
+  if (since.saidAt != 0 || since.darkHours != 0) {
+    panel->say(since.saidAt, since.darkHours);
+  }
+  if (since.usualSunMin > 0 && (since.owed & OWED_DROP) == 0) {
+    panel->told(OWED_DROP);
+  }
 }
 
 // The time a note of the client stands for, UTC seconds: its own ("t", the client's clock to the
@@ -884,10 +945,22 @@ inline size_t writeClientLine(const char *uid, const ClientPanel &panel, char *o
 }
 
 // A line of writeClientLine() back: the client's id into `uid` (CLIENT_ID_MAX + 1 characters
-// hold any) and its panel into *out. False, with both unchanged, for a line that is not one.
-inline bool readClientLine(const char *line, char *uid, size_t uidSize, ClientPanel *out) {
+// hold any) and its panel into *out. False, with both unchanged, for a line that is not one, and
+// also when there was no memory to read the line with. `noMemory`, when given, tells the two
+// apart: a line that could not be read for lack of memory may be a good one.
+inline bool readClientLine(const char *line, char *uid, size_t uidSize, ClientPanel *out, bool *noMemory = nullptr) {
+  if (noMemory != nullptr) {
+    *noMemory = false;
+  }
+  if (line == nullptr) {
+    return false;
+  }
   JsonDocument doc;
-  if (line == nullptr || deserializeJson(doc, line) != DeserializationError::Ok) {
+  const DeserializationError error = deserializeJson(doc, line);
+  if (error != DeserializationError::Ok) {
+    if (noMemory != nullptr) {
+      *noMemory = error == DeserializationError::NoMemory;
+    }
     return false;
   }
   JsonObjectConst obj = doc.as<JsonObjectConst>();
@@ -909,10 +982,16 @@ inline bool readClientLine(const char *line, char *uid, size_t uidSize, ClientPa
 // (CLIENT_LINE_MAX + 1 characters hold the longest line with its newline): take(uid, panel) for
 // each line that is one. A line longer than `buf` is passed over whole. The number of lines that
 // were not one, empty lines aside.
+//
+// `whole`, when given, is false when the file was not read to its end (a read error), or when a
+// line could not be read for lack of memory. Such a line is not counted as one that is not a
+// line: it may be a good one. Whoever would write the file again from what was taken has to
+// read it again first, or the lines that were not read are lost.
 template <typename Take>
-inline unsigned readClientLines(FILE *fp, char *buf, size_t bufSize, Take take) {
+inline unsigned readClientLines(FILE *fp, char *buf, size_t bufSize, Take take, bool *whole = nullptr) {
   unsigned refused = 0;
-  bool skipping = false;  // in the rest of a line longer than `buf`
+  bool unread = bufSize <= 1;  // a line that there was no memory to read, or nothing read at all
+  bool skipping = false;       // in the rest of a line longer than `buf`
   while (bufSize > 1 && fgets(buf, (int)bufSize, fp) != nullptr) {
     const size_t len = strlen(buf);
     const bool ends = len > 0 && buf[len - 1] == '\n';
@@ -925,11 +1004,17 @@ inline unsigned readClientLines(FILE *fp, char *buf, size_t bufSize, Take take) 
     }
     char uid[CLIENT_ID_MAX + 1];
     ClientPanel panel;
-    if (readClientLine(buf, uid, sizeof(uid), &panel)) {
+    bool noMemory = false;
+    if (readClientLine(buf, uid, sizeof(uid), &panel, &noMemory)) {
       take((const char *)uid, (const ClientPanel &)panel);
+    } else if (noMemory) {
+      unread = true;
     } else if (len > (ends ? 1u : 0u)) {
       ++refused;
     }
+  }
+  if (whole != nullptr) {
+    *whole = !unread && ferror(fp) == 0;
   }
   return refused;
 }

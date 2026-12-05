@@ -151,7 +151,7 @@
 #define SENSOR_REGISTRY_PATH "/sensor_registry.json"
 #endif
 
-// Each client's solar panel days (see ClientMetadata::panel): a line of JSON for each client
+// Each client's solar panel days (see gPanelClients[]): a line of JSON for each client
 // (panelday::writeClientLine()), so that the file is read and written a client at a time. It is
 // kept beside the metadata cache and not in it: that cache is read in one piece and refused
 // when it is over 16 KB, which 20 clients with 14 days each would pass.
@@ -547,11 +547,6 @@ struct ClientMetadata {
   char lastSystemAlarmType[16];  // "solar", "battery", "power", "battery_failure", "solar_sunset", "i2c-error-rate", or ""
   double lastSystemAlarmEpoch;   // When the last system alarm was received
   double lastSystemSmsEpoch;     // When the last system-alarm SMS was sent (per-client rate limit)
-  // The solar panel, day by day: the figures each daily report carries (solar.panel) for the
-  // last two weeks, and what the client last said of its panel alarm (TankAlarm_PanelDay.h;
-  // zeroed, it holds nothing). Kept in PANEL_DAYS_PATH, not in the metadata cache. See
-  // notePanelDay() and notePanelAlarm().
-  panelday::ClientPanel panel;
   // Cellular signal strength (from client daily reports)
   int8_t signalBars;         // 0-4 bars, -1 = unknown
   int16_t signalRssi;        // RSSI in dBm
@@ -631,6 +626,23 @@ struct ClientSerialBuffer {
 
 static ClientMetadata gClientMetadata[MAX_CLIENT_METADATA];
 static uint8_t gClientMetadataCount = 0;
+
+// Each client's solar panel, day by day (TankAlarm_PanelDay.h): the figures its daily reports
+// carry (solar.panel) for the last two weeks, and what it last said of its panel alarm. See
+// notePanelDay() and notePanelAlarm(). The table is kept in PANEL_DAYS_PATH, a line for each
+// client, and is not part of the client metadata: what the file holds is taken up at a start
+// whatever the metadata cache then holds, so a start at which that cache was not read, or did
+// not hold a new client yet, loses no panel's days.
+struct PanelClient {
+  char clientUid[48];
+  panelday::ClientPanel panel;  // zeroed, it holds nothing
+  // Read only while the file is still to be taken up (readPanelDays()): the file's line of this
+  // client is not to go into this entry, which has it already, or which stands for a client
+  // removed since the start.
+  bool fileTaken;
+};
+static PanelClient gPanelClients[MAX_CLIENT_METADATA];
+static uint8_t gPanelClientCount = 0;
 
 static ServerSerialBuffer gServerSerial;
 static ClientSerialBuffer gClientSerialBuffers[MAX_CLIENT_SERIAL_LOGS];
@@ -1420,6 +1432,14 @@ static uint32_t gHotTierLastHash = 0;
 static bool gPanelDaysDirty = false;
 static unsigned long gPanelDaysTryMillis = 0;  // when it was last written or tried
 #define PANEL_DAYS_RETRY_MS 300000UL           // after a write that failed
+// The file of panel days is taken up: its lines are in gPanelClients[], or there is nothing to
+// take. Until then the file is not written, as the table may lack what it holds. A file that
+// could not be read whole for a reason that may pass is tried PANEL_DAYS_LOAD_TRIES times, at
+// the start and then every PANEL_DAYS_RETRY_MS. See loadPanelDays().
+static bool gPanelDaysTaken = false;
+static uint8_t gPanelDaysLoadTries = 0;         // tries so far that could not read the file whole
+static unsigned long gPanelDaysLoadMillis = 0;  // when it was last tried
+#define PANEL_DAYS_LOAD_TRIES 6
 // An alert email about a panel that the Notecard did not take is owed, and tried again this long
 // after the last try. See retryOwedPanelAlerts().
 static unsigned long gPanelAlertTryMillis = 0;
@@ -1470,6 +1490,19 @@ static ssize_t posix_read_file(const char *path, char *buffer, size_t bufSize) {
   
   buffer[bytesRead] = '\0';
   return (ssize_t)bytesRead;
+}
+
+// After an fopen() to read that failed with `openErrno`: true when the file is not there
+// (ENOENT, as fopen() said or, when it did not say that, as stat() says). False when the file is
+// there, or that cannot be told (an I/O error, no memory for the stream): whoever takes that for
+// "no file" reads nothing where there is something, and may write a new file over it.
+static bool posix_no_such_file(const char *path, int openErrno) {
+  if (openErrno == ENOENT) {
+    return true;
+  }
+  struct stat st;
+  errno = 0;
+  return stat(path, &st) != 0 && errno == ENOENT;
 }
 #endif
 
@@ -2547,7 +2580,7 @@ static void ensureConfigLoaded();
 static void createDefaultConfig(ServerConfig &cfg);
 static bool loadConfig(ServerConfig &cfg);
 static bool saveConfig(const ServerConfig &cfg);
-static bool loadContactsConfig(JsonDocument &doc, bool *noMemory = nullptr);
+static bool loadContactsConfig(JsonDocument &doc, bool *unread = nullptr);
 static bool saveContactsConfig(const JsonDocument &doc);
 static double loadServerHeartbeatEpoch();
 static bool saveServerHeartbeatEpoch(double epoch);
@@ -2687,15 +2720,20 @@ static ClientMetadata *findClientMetadata(const char *clientUid);
 static ClientMetadata *findOrCreateClientMetadata(const char *clientUid);
 static const char *panelSiteName(const char *clientUid);
 static void notePanelDay(const char *clientUid, const char *siteName, JsonObjectConst day, uint32_t end);
-static bool notePanelAlarm(ClientMetadata *meta, const char *clientUid, JsonDocument &doc, double epoch,
-                           panelday::Alert *alert);
+static bool notePanelAlarm(const char *clientUid, JsonDocument &doc, double epoch, panelday::Alert *alert);
 static void addPanelsToDailyEmail(JsonDocument &doc, double now);
-static void addPanelStatus(JsonObject clientObj, const ClientMetadata *meta);
-static bool sendOwedPanelAlerts(ClientMetadata &meta, const char *siteName);
+static void addPanelStatus(JsonObject clientObj, const char *clientUid);
+static PanelClient *findPanelClient(const char *clientUid);
+static PanelClient *findOrCreatePanelClient(const char *clientUid, const panelday::ClientPanel *fromFile = nullptr);
+static bool removePanelClient(const char *clientUid);
+static bool sendOwedPanelAlerts(PanelClient &client, const char *siteName);
 static void retryOwedPanelAlerts();
 static bool savePanelDays();
 static void savePanelDaysIfDirty(bool force);
+static bool readPanelDays();
+static void settlePanelDays();
 static void loadPanelDays();
+static void retryPanelDaysLoad();
 static bool checkSmsRateLimit(SensorRecord *rec, bool bypassMinimumInterval = false);
 static void publishViewerSummary();
 static void handleViewerContacts(JsonDocument &doc, double epoch);
@@ -4577,7 +4615,7 @@ void setup() {
   loadHotTierSnapshot();  // Restore hot tier ring buffer from LittleFS (survive reboot)
   loadClientMetadataCache();  // Restore client metadata from LittleFS
   printHardwareRequirements();
-  loadPanelDays();  // Each client's solar panel days, for the clients the metadata cache holds
+  loadPanelDays();  // Each client's solar panel days
 
   Wire.begin();
   Wire.setTimeout(I2C_WIRE_TIMEOUT_MS);  // Guard against indefinite blocking on bus hang
@@ -5011,6 +5049,8 @@ void loop() {
     checkStaleClients();
   }
 
+  // The file of panel days, when it could not be read whole at the start
+  retryPanelDaysLoad();
   // The panel days, when their last write failed
   savePanelDaysIfDirty(false);
   // The panel alert emails that the Notecard did not take
@@ -9217,6 +9257,7 @@ static void enableDfuMode() {
   saveHotTierSnapshot();
   saveClientConfigSnapshots();
   saveHistorySettings();
+  loadPanelDays();  // a last try at a file of panel days that is still to be taken up: it is not written before
   savePanelDaysIfDirty(true);
 
 #if defined(TANKALARM_DFU_MCUBOOT)
@@ -10727,7 +10768,7 @@ static void sendClientDataJson(EthernetClient &client, const String &query) {
       }
       // The solar panel, for its badge: no sun, a day without sun, dropping out or OK, with
       // the newest day's figures (panelday::writeStatus()).
-      addPanelStatus(clientObj, meta);
+      addPanelStatus(clientObj, rec.clientUid);
       // Fix 14 (v2.0.53): Solar/RS-485 telemetry mirror. Emitted whenever any solar
       // field has been seen since server boot. Dashboard renders a status indicator
       // and tooltip from this sub-object.
@@ -10892,7 +10933,7 @@ static void sendClientDataJson(EthernetClient &client, const String &query) {
       // the server holds a sensor record of it (it holds none of a client set up without
       // monitors, or once it has pruned the client's records), and without this the client's
       // card would show no badge while its panel alarm is on.
-      addPanelStatus(clientObj, findClientMetadata(snap.uid));
+      addPanelStatus(clientObj, snap.uid);
       clientObj["a"] = false;
       clientObj["u"] = 0.0;
       clientObj["tc"] = 0;
@@ -13160,7 +13201,7 @@ static void handleAlarm(JsonDocument &doc, double epoch) {
     // the site page and the daily email, also when the client asks for no text ("se").
     panelday::Alert panelAlert;
     const bool isPanelAlarm =
-        strcmp(type, "solar") == 0 && notePanelAlarm(meta, clientUid, doc, epoch, &panelAlert);
+        strcmp(type, "solar") == 0 && notePanelAlarm(clientUid, doc, epoch, &panelAlert);
     Serial.print(F("System alarm from "));
     Serial.print(clientUid);
     Serial.print(F(": "));
@@ -13830,10 +13871,97 @@ static void handleDaily(JsonDocument &doc, double epoch) {
 // the panel, the highest panel voltage and the best power. The client also sends a solar alarm
 // when its panel has shown no steady sun for 26 hours of polls ("panel_dark", again every 24
 // hours while that lasts) and when the sun is back ("panel_ok"). The server keeps each client's
-// last two weeks and what it last said of that alarm (ClientMetadata::panel) in PANEL_DAYS_PATH.
+// last two weeks and what it last said of that alarm (gPanelClients[]) in PANEL_DAYS_PATH.
 // It shows them as a badge on the site page, lists the panels that need a look in the daily
 // email, words the alarm's text message, and sends an email alert when a panel begins to drop
 // out. The rules and the wording are in TankAlarm_PanelDay.h, tested in tests/host/panel_day.
+
+// A client's panel in the table, or null.
+static PanelClient *findPanelClient(const char *clientUid) {
+  if (!clientUid || clientUid[0] == '\0') {
+    return nullptr;
+  }
+  for (uint8_t i = 0; i < gPanelClientCount; ++i) {
+    if (strcmp(gPanelClients[i].clientUid, clientUid) == 0) {
+      return &gPanelClients[i];
+    }
+  }
+  return nullptr;
+}
+
+// A client's panel in the table, with a new entry for a client that has none yet. Null for an id
+// that is not a client's. In a full table the panel that the server heard of longest ago gives
+// way: with more clients than the table holds, the ones that still report keep their days.
+// `fromFile` is given for an entry that a line of the file asks for (readPanelDays()): the panel
+// as the file kept it. When the server heard of every panel in a full table later than of that
+// one, it is the line's own panel that gives way, and there is no entry for it (null).
+static PanelClient *findOrCreatePanelClient(const char *clientUid, const panelday::ClientPanel *fromFile) {
+  PanelClient *found = findPanelClient(clientUid);
+  if (found) {
+    return found;
+  }
+  if (!isValidClientUid(clientUid)) {
+    return nullptr;
+  }
+  PanelClient *slot = nullptr;
+  if (gPanelClientCount < MAX_CLIENT_METADATA) {
+    slot = &gPanelClients[gPanelClientCount++];
+  } else {
+    slot = &gPanelClients[0];
+    for (uint8_t i = 1; i < gPanelClientCount; ++i) {
+      if (panelday::lastHeard(gPanelClients[i].panel) < panelday::lastHeard(slot->panel)) {
+        slot = &gPanelClients[i];
+      }
+    }
+    const bool itself = fromFile != nullptr && panelday::lastHeard(*fromFile) <= panelday::lastHeard(slot->panel);
+    Serial.print(F("WARNING: Panel days full ("));
+    Serial.print(MAX_CLIENT_METADATA);
+    Serial.print(F(") - dropping those of "));
+    Serial.println(itself ? clientUid : slot->clientUid);
+    addServerSerialLog("Panel days dropped for a client (table full)", "warn", "panel");
+    gPanelDaysDirty = true;  // its line goes from the file
+    if (itself) {
+      return nullptr;
+    }
+  }
+  // Nothing in it, and its line of the file, if that holds one, still to take up.
+  memset(slot, 0, sizeof(*slot));
+  strlcpy(slot->clientUid, clientUid, sizeof(slot->clientUid));
+  return slot;
+}
+
+// A client's panel goes from the table, and from the file at its next write (the caller writes
+// it). True when the table held days or an alarm of the client.
+// While the file is still to be taken up it may hold a line of this client, which would bring
+// the panel back when the file is read. So the entry then stays, with nothing in it and marked
+// as taken, which has that line passed over; settlePanelDays() removes it.
+static bool removePanelClient(const char *clientUid) {
+  PanelClient *found = findPanelClient(clientUid);
+  if (!gPanelDaysTaken) {
+    if (!found && gPanelClientCount < MAX_CLIENT_METADATA) {
+      found = findOrCreatePanelClient(clientUid);
+    }
+    if (!found) {
+      return false;
+    }
+    const bool had = !panelday::empty(found->panel);
+    memset(&found->panel, 0, sizeof(found->panel));
+    found->fileTaken = true;
+    gPanelDaysDirty = true;
+    return had;
+  }
+  if (!found) {
+    return false;
+  }
+  const bool had = !panelday::empty(found->panel);
+  const uint8_t at = (uint8_t)(found - gPanelClients);
+  for (uint8_t j = at; j + 1 < gPanelClientCount; ++j) {
+    memcpy(&gPanelClients[j], &gPanelClients[j + 1], sizeof(PanelClient));
+  }
+  gPanelClientCount--;
+  gPanelDaysDirty = true;
+  return had;
+}
 
 // The site of a client, for the lines of the daily email: its config's, else its sensors'.
 static const char *panelSiteName(const char *clientUid) {
@@ -13869,12 +13997,12 @@ static void notePanelDay(const char *clientUid, const char *siteName, JsonObject
     Serial.println(F(" has no time, and the note has none: not kept"));
     return;
   }
-  ClientMetadata *meta = findOrCreateClientMetadata(clientUid);
-  if (!meta) {
+  PanelClient *held = findOrCreatePanelClient(clientUid);
+  if (!held) {
     return;
   }
   uint8_t changes = 0;
-  if (!meta->panel.addDay(mark, darkHours, &changes)) {
+  if (!held->panel.addDay(mark, darkHours, &changes)) {
     Serial.print(F("Panel day from "));
     Serial.print(clientUid);
     Serial.println(F(" is older than the days this server keeps: not kept"));
@@ -13895,7 +14023,7 @@ static void notePanelDay(const char *clientUid, const char *siteName, JsonObject
     addServerSerialLog(line, "info", "panel");
   }
   // The email that this day's change owes, or one that an earlier try could not send.
-  sendOwedPanelAlerts(*meta, siteName);
+  sendOwedPanelAlerts(*held, siteName);
   // Written at once, and after the email: the Notecard keeps the note until its handler returns.
   // A restart before the file is written has the report handled again, as a day this server
   // does not hold yet, and the email goes out a second time. Written before the email, the day
@@ -13911,23 +14039,23 @@ static void notePanelDay(const char *clientUid, const char *siteName, JsonObject
 // also when there is nobody to send it to: it would never go out. One that the Notecard did not
 // take stays owed, in the file of panel days too, for retryOwedPanelAlerts(). True when
 // something that was owed no longer is, so that the file needs writing.
-static bool sendOwedPanelAlerts(ClientMetadata &meta, const char *siteName) {
-  if ((meta.panel.owed & panelday::OWED_DROP) == 0) {
+static bool sendOwedPanelAlerts(PanelClient &client, const char *siteName) {
+  if ((client.panel.owed & panelday::OWED_DROP) == 0) {
     return false;
   }
-  const char *site = (siteName && siteName[0] != '\0') ? siteName : panelSiteName(meta.clientUid);
+  const char *site = (siteName && siteName[0] != '\0') ? siteName : panelSiteName(client.clientUid);
   char message[panelday::DROP_ALERT_TEXT_MAX];
-  panelday::describeDropAlert(meta.panel, site[0] != '\0' ? site : meta.clientUid, message, sizeof(message));
+  panelday::describeDropAlert(client.panel, site[0] != '\0' ? site : client.clientUid, message, sizeof(message));
   bool failed = false;
   sendEmailAlert("TankAlarm Solar Panel", message, nullptr, &failed);
   gPanelAlertTryMillis = millis();
   if (failed) {
     Serial.print(F("Solar panel alert for "));
-    Serial.print(meta.clientUid);
+    Serial.print(client.clientUid);
     Serial.println(F(" not sent, trying again in 5 minutes"));
     return false;
   }
-  meta.panel.told(panelday::OWED_DROP);
+  client.panel.told(panelday::OWED_DROP);
   return true;
 }
 
@@ -13941,8 +14069,8 @@ static void retryOwedPanelAlerts() {
     return;
   }
   bool any = false;
-  for (uint8_t i = 0; i < gClientMetadataCount; ++i) {
-    if (gClientMetadata[i].clientUid[0] != '\0' && gClientMetadata[i].panel.owed != 0) {
+  for (uint8_t i = 0; i < gPanelClientCount; ++i) {
+    if (gPanelClients[i].panel.owed != 0) {
       any = true;
       break;
     }
@@ -13951,12 +14079,12 @@ static void retryOwedPanelAlerts() {
     return;
   }
   bool told = false;
-  for (uint8_t i = 0; i < gClientMetadataCount; ++i) {
-    ClientMetadata &meta = gClientMetadata[i];
-    if (meta.clientUid[0] == '\0' || meta.panel.owed == 0) {
+  for (uint8_t i = 0; i < gPanelClientCount; ++i) {
+    PanelClient &held = gPanelClients[i];
+    if (held.panel.owed == 0) {
       continue;
     }
-    if (!sendOwedPanelAlerts(meta, "")) {
+    if (!sendOwedPanelAlerts(held, "")) {
       // Not sent. The next client's would fare no better now, and each try holds loop() for as
       // long as the Notecard takes to refuse twice: the rest wait for the next pass.
       break;
@@ -13973,8 +14101,7 @@ static void retryOwedPanelAlerts() {
 // again every 24 hours while that lasts) or "panel_ok" (the sun is back). True when the note is
 // one that this server reads, with what it says in *alert, for the text message. What it says of
 // the alarm (on, with the hours without sun, or off) is kept with the client's panel days.
-static bool notePanelAlarm(ClientMetadata *meta, const char *clientUid, JsonDocument &doc, double epoch,
-                           panelday::Alert *alert) {
+static bool notePanelAlarm(const char *clientUid, JsonDocument &doc, double epoch, panelday::Alert *alert) {
   if (!panelday::isPanelAlert(doc["alert"] | "")) {
     return false;
   }
@@ -13996,7 +14123,8 @@ static bool notePanelAlarm(ClientMetadata *meta, const char *clientUid, JsonDocu
   // The alarm's own time orders it against the daily reports, which say the same of the alarm.
   const uint32_t at = panelday::noteTime(doc["t"] | 0.0, epoch, currentEpoch());
   const uint16_t hours = alert->dark ? (alert->hours > 0 ? alert->hours : (uint16_t)1) : (uint16_t)0;
-  if (meta && at != 0 && meta->panel.say(at, hours)) {
+  PanelClient *held = at != 0 ? findOrCreatePanelClient(clientUid) : nullptr;
+  if (held && held->panel.say(at, hours)) {
     gPanelDaysDirty = true;
     savePanelDaysIfDirty(true);
   }
@@ -14004,11 +14132,11 @@ static bool notePanelAlarm(ClientMetadata *meta, const char *clientUid, JsonDocu
 }
 
 // The solar panel of a client in the client list ("pan"), from which the dashboard and the site
-// page draw its badge. Nothing for a client without metadata, or whose panel the server has
-// heard nothing of.
-static void addPanelStatus(JsonObject clientObj, const ClientMetadata *meta) {
-  if (meta && !panelday::empty(meta->panel)) {
-    panelday::writeStatus(meta->panel, clientObj["pan"].to<JsonObject>());
+// page draw its badge. Nothing for a client whose panel the server has heard nothing of.
+static void addPanelStatus(JsonObject clientObj, const char *clientUid) {
+  const PanelClient *held = findPanelClient(clientUid);
+  if (held && !panelday::empty(held->panel)) {
+    panelday::writeStatus(held->panel, clientObj["pan"].to<JsonObject>());
   }
 }
 
@@ -14017,21 +14145,21 @@ static void addPanelStatus(JsonObject clientObj, const ClientMetadata *meta) {
 // to report) and that needs one (panelday::describeAttention()). Nothing is added when none does.
 static void addPanelsToDailyEmail(JsonDocument &doc, double now) {
   JsonArray panels;
-  for (uint8_t i = 0; i < gClientMetadataCount; ++i) {
-    const ClientMetadata &meta = gClientMetadata[i];
-    if (meta.clientUid[0] == '\0' || panelday::empty(meta.panel) || !panelday::fresh(meta.panel, now)) {
+  for (uint8_t i = 0; i < gPanelClientCount; ++i) {
+    const PanelClient &held = gPanelClients[i];
+    if (panelday::empty(held.panel) || !panelday::fresh(held.panel, now)) {
       continue;
     }
     char text[panelday::ATTENTION_TEXT_MAX];
-    if (!panelday::describeAttention(meta.panel, text, sizeof(text))) {
+    if (!panelday::describeAttention(held.panel, text, sizeof(text))) {
       continue;
     }
     if (panels.isNull()) {
       panels = doc["panels"].to<JsonArray>();
     }
     JsonObject obj = panels.add<JsonObject>();
-    obj["client"] = meta.clientUid;
-    const char *site = panelSiteName(meta.clientUid);
+    obj["client"] = held.clientUid;
+    const char *site = panelSiteName(held.clientUid);
     if (site[0] != '\0') {
       obj["site"] = site;
     }
@@ -14048,8 +14176,8 @@ static bool savePanelDays() {
       return false;
     }
     uint8_t clients = 0;
-    for (uint8_t i = 0; i < gClientMetadataCount; ++i) {
-      if (gClientMetadata[i].clientUid[0] != '\0' && !panelday::empty(gClientMetadata[i].panel)) {
+    for (uint8_t i = 0; i < gPanelClientCount; ++i) {
+      if (!panelday::empty(gPanelClients[i].panel)) {
         ++clients;
       }
     }
@@ -14064,16 +14192,16 @@ static bool savePanelDays() {
     }
     size_t len = 0;
     bool whole = true;
-    for (uint8_t i = 0; i < gClientMetadataCount; ++i) {
-      const ClientMetadata &meta = gClientMetadata[i];
-      if (meta.clientUid[0] == '\0' || panelday::empty(meta.panel)) {
+    for (uint8_t i = 0; i < gPanelClientCount; ++i) {
+      const PanelClient &held = gPanelClients[i];
+      if (panelday::empty(held.panel)) {
         continue;
       }
-      const size_t written = panelday::writeClientLine(meta.clientUid, meta.panel, buf + len, size - len);
+      const size_t written = panelday::writeClientLine(held.clientUid, held.panel, buf + len, size - len);
       if (written == 0) {
         // Out of memory for its JSON: CLIENT_LINE_MAX has room for the longest line.
         Serial.print(F("ERROR: Panel days of "));
-        Serial.print(meta.clientUid);
+        Serial.print(held.clientUid);
         Serial.println(F(" could not be written"));
         whole = false;
         continue;
@@ -14099,8 +14227,12 @@ static bool savePanelDays() {
 // `force` is set, and otherwise (from loop()) every PANEL_DAYS_RETRY_MS after a write that
 // failed. The note of a daily report is deleted once it has been handled, so until a write works
 // its day is in RAM only.
+//
+// Not while the file is still to be taken up (loadPanelDays()): the table may then lack what the
+// file holds, and a file written from it would be without every client's days from before the
+// start, and without the alerts that were still owed. What changed stays to be written.
 static void savePanelDaysIfDirty(bool force) {
-  if (!gPanelDaysDirty) {
+  if (!gPanelDaysDirty || !gPanelDaysTaken) {
     return;
   }
   const unsigned long nowMs = millis();
@@ -14115,46 +14247,134 @@ static void savePanelDaysIfDirty(bool force) {
   }
 }
 
-// Call after loadClientMetadataCache(): days are kept only for a client that has metadata, so
-// that one that was removed does not come back. (The metadata cache is written up to five minutes
-// after a client is first heard of, so a restart within those minutes loses a new client's first
-// day.) A line at a time (panelday::readClientLines()).
-static void loadPanelDays() {
+// One try at taking up the file of panel days: each of its lines into gPanelClients[], a line
+// at a time (panelday::readClientLines()). True when that is settled: every line that is one is
+// in the table, or there is no file to take lines from. False when the file is there and could
+// not be read whole, for a reason that may pass: it did not open, there was no memory for the
+// line or for a line's JSON, or the reading stopped on an error. What was read is in the table
+// then, the rest is still in the file, and loadPanelDays() tries again.
+//
+// A line whose client has an entry already, made by a report or an alarm that arrived before
+// this try, is taken up into it: the days and what was said since go on top of what the file
+// kept (panelday::takeUp()), so a late read undoes nothing newer. A line that an earlier try
+// took up is passed over, and so is that of a client removed since the start. When the table is
+// full, which takes the clients that reported since the start to be others than the file's, a
+// line gets an entry only when its panel was heard of later than the stalest in the table.
+static bool readPanelDays() {
 #ifdef FILESYSTEM_AVAILABLE
   #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
-    if (!mbedFS || !posix_file_exists("/fs" PANEL_DAYS_PATH)) {
-      return;
+    if (!mbedFS) {
+      return true;  // nothing is kept, and savePanelDays() writes nothing
     }
+    errno = 0;
     FILE *fp = fopen("/fs" PANEL_DAYS_PATH, "r");
     if (!fp) {
+      if (posix_no_such_file("/fs" PANEL_DAYS_PATH, errno)) {
+        return true;  // no panel has reported yet
+      }
       posix_log_error("fopen", "/fs" PANEL_DAYS_PATH);
-      return;
+      Serial.println(F("ERROR: Panel days file is there and did not open"));
+      return false;
     }
     char *line = (char *)malloc(panelday::CLIENT_LINE_MAX + 1);
     if (!line) {
       fclose(fp);
       Serial.println(F("ERROR: Cannot allocate panel day load buffer"));
-      return;
+      return false;
     }
-    uint8_t loaded = 0;
+    uint8_t taken = 0;
+    bool whole = false;
     const unsigned refused = panelday::readClientLines(
-        fp, line, panelday::CLIENT_LINE_MAX + 1, [&loaded](const char *uid, const panelday::ClientPanel &panel) {
-          ClientMetadata *meta = findClientMetadata(uid);
-          if (meta) {  // else a client removed
-            meta->panel = panel;
-            ++loaded;
+        fp, line, panelday::CLIENT_LINE_MAX + 1,
+        [&taken](const char *uid, const panelday::ClientPanel &kept) {
+          PanelClient *held = findPanelClient(uid);
+          if (held && held->fileTaken) {
+            return;
           }
-        });
+          if (held) {
+            panelday::takeUp(kept, &held->panel);
+            gPanelDaysDirty = true;  // what the two make together is in neither file nor note
+          } else {
+            held = findOrCreatePanelClient(uid, &kept);
+            if (!held) {
+              return;  // not a client's id, or older than all a full table holds
+            }
+            held->panel = kept;
+          }
+          held->fileTaken = true;
+          ++taken;
+        },
+        &whole);
     fclose(fp);
     free(line);
-    Serial.print(F("Panel days loaded for clients: "));
-    Serial.println(loaded);
+    Serial.print(F("Panel days taken up for clients: "));
+    Serial.println(taken);
     if (refused > 0) {
       Serial.print(F("WARNING: Panel day lines not read: "));
       Serial.println(refused);
     }
+    if (!whole) {
+      Serial.println(F("ERROR: Panel days file not read whole (a read error, or no memory for a line)"));
+    }
+    return whole;
   #endif
 #endif
+  return true;  // no file system in this build: nothing to take up
+}
+
+// The file of panel days is settled: taken up, or given up. From here on a new entry has no
+// line to wait for, and the file is written again. The entries with nothing in them go: each
+// stood for a client removed while the file was still to be read (removePanelClient()).
+static void settlePanelDays() {
+  gPanelDaysTaken = true;
+  uint8_t kept = 0;
+  for (uint8_t i = 0; i < gPanelClientCount; ++i) {
+    if (panelday::empty(gPanelClients[i].panel)) {
+      continue;
+    }
+    if (kept != i) {
+      memcpy(&gPanelClients[kept], &gPanelClients[i], sizeof(PanelClient));
+    }
+    ++kept;
+  }
+  gPanelClientCount = kept;
+}
+
+// Takes up the file of panel days, at the start. When the file is there and could not be read
+// whole (readPanelDays()), it is left as it is and not written (savePanelDaysIfDirty()), and
+// loop() tries again every PANEL_DAYS_RETRY_MS (retryPanelDaysLoad()). Days and alarms that
+// arrive meanwhile are kept in RAM, and put on top of the file's when it is read. After
+// PANEL_DAYS_LOAD_TRIES tries the file is given up, or one that never reads whole would keep
+// every new day in RAM for good: what was read of it and what arrived since is then all there
+// is, and the next write takes the file's place.
+static void loadPanelDays() {
+  if (gPanelDaysTaken) {
+    return;
+  }
+  gPanelDaysLoadMillis = millis();
+  if (readPanelDays()) {
+    settlePanelDays();
+    return;
+  }
+  ++gPanelDaysLoadTries;
+  if (gPanelDaysLoadTries >= PANEL_DAYS_LOAD_TRIES) {
+    Serial.println(F("ERROR: Panel days file given up: the days it holds that could not be read are lost"));
+    addServerSerialLog("Panel days file could not be read, given up", "error", "panel");
+    settlePanelDays();
+    return;
+  }
+  if (gPanelDaysLoadTries == 1) {
+    addServerSerialLog("Panel days file not read whole, trying again", "warn", "panel");
+  }
+  Serial.println(F("WARNING: Panel days file kept as it is, trying again in 5 minutes"));
+}
+
+// From loop(): the next try at a file of panel days that is still to be taken up.
+static void retryPanelDaysLoad() {
+  if (gPanelDaysTaken || (millis() - gPanelDaysLoadMillis) < PANEL_DAYS_RETRY_MS) {
+    return;
+  }
+  loadPanelDays();
 }
 
 // ============================================================================
@@ -15097,9 +15317,10 @@ static void buildEmailMessageId(char *out, size_t outLen) {
 // Notehub Route #5 (General HTTP → email API) delivers. No legacy fallback: alarm emails
 // are strictly opt-in per contact — the legacy dailyEmail field remains daily-report-only.
 // Returns 1 when a note was queued, 0 otherwise. `failed`, when given, tells the two kinds of 0
-// apart: true when the email could not be made for lack of memory or the Notecard did not take
-// its note (worth another try later), false when there was nothing to send, nobody to send it
-// to, or an email too large for its buffer (which another try would not change).
+// apart: true when the contacts could not be read (the file did not open or did not read, or
+// there was no memory for it), the email could not be made for lack of memory, or the Notecard
+// did not take its note (worth another try later); false when there was nothing to send, nobody
+// to send it to, or an email too large for its buffer (which another try would not change).
 #ifndef MAX_EMAIL_ALERT_RECIPIENTS
 #define MAX_EMAIL_ALERT_RECIPIENTS 10  // cost/size guard per alert
 #endif
@@ -15113,10 +15334,10 @@ static uint8_t sendEmailAlert(const char *subject, const char *message, const ch
   }
 
   JsonDocument contactsDoc;
-  bool noMemory = false;
-  bool loaded = loadContactsConfig(contactsDoc, &noMemory);
-  if (noMemory || contactsDoc.overflowed()) {
-    // Out of memory for the contacts: who opted in is not known, which is not "nobody".
+  bool unread = false;
+  bool loaded = loadContactsConfig(contactsDoc, &unread);
+  if (unread || contactsDoc.overflowed()) {
+    // The contacts could not be read: who opted in is not known, which is not "nobody".
     if (failed) {
       *failed = true;
     }
@@ -17443,9 +17664,6 @@ static bool archiveClientToFtp(const char *clientUid) {
 
 static bool removeClientData(const char *clientUid) {
   bool removedAny = false;
-  // Its solar panel days are kept with its metadata, and go with it (see below)
-  const ClientMetadata *panelOwner = findClientMetadata(clientUid);
-  const bool hadPanelDays = panelOwner != nullptr && !panelday::empty(panelOwner->panel);
 
   // Remove sensor records for this client
   uint8_t writeIdx = 0;
@@ -17477,10 +17695,11 @@ static bool removeClientData(const char *clientUid) {
       break;
     }
   }
-  if (hadPanelDays) {
-    gPanelDaysDirty = true;  // the file of panel days has its line
-    savePanelDaysIfDirty(true);
+  // Its solar panel days go too, from their table and from their file
+  if (removePanelClient(clientUid)) {
+    removedAny = true;
   }
+  savePanelDaysIfDirty(true);
 
   // Remove client config snapshot
   for (uint8_t i = 0; i < gClientConfigCount; ++i) {
@@ -18681,13 +18900,15 @@ static void handleArchivedClients(EthernetClient &client, const String &query) {
   serializeJson(doc, client);
 }
 
-// False when there are no contacts to read. `noMemory`, when given, is set true when that is for
-// lack of memory for the file's text, and not for lack of a file: a caller that must not take
-// "could not read them" for "there are none" looks at it, and at doc.overflowed() for a document
-// that ran out of memory itself.
-static bool loadContactsConfig(JsonDocument &doc, bool *noMemory) {
-  if (noMemory) {
-    *noMemory = false;
+// False when there are no contacts to read. `unread`, when given, is set true when that is not
+// for lack of contacts: the file is there and did not open, reading it failed, or there was no
+// memory for its text or for the document. Another try may then find them, so a caller that must
+// not take "could not read them" for "there are none" looks at it. It stays false when there is
+// no file, an empty one, one too large or one that is not JSON, which another try would not
+// change.
+static bool loadContactsConfig(JsonDocument &doc, bool *unread) {
+  if (unread) {
+    *unread = false;
   }
 #ifdef FILESYSTEM_AVAILABLE
   if (gContactsCacheValid) {
@@ -18696,23 +18917,35 @@ static bool loadContactsConfig(JsonDocument &doc, bool *noMemory) {
     }
   }
   #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
+    errno = 0;  // for the fopen() below, which says in it why a file did not open
     if (!mbedFS) return false;
     FILE *file = fopen("/fs/contacts_config.json", "r");
     if (!file) {
+      const bool missing = posix_no_such_file("/fs/contacts_config.json", errno);
       if (gContactsCacheValid && !deserializeJson(doc, gContactsCache)) {
         return true;
+      }
+      if (unread && !missing) {
+        *unread = true;
       }
       return false;
     }
 
-    fseek(file, 0, SEEK_END);
-    long fileSize = ftell(file);
-    fseek(file, 0, SEEK_SET);
+    long fileSize = -1;  // its size could not be told
+    if (fseek(file, 0, SEEK_END) == 0) {
+      fileSize = ftell(file);
+    }
+    if (fseek(file, 0, SEEK_SET) != 0) {
+      fileSize = -1;
+    }
 
     if (fileSize <= 0 || fileSize > 32768) {
       fclose(file);
       if (gContactsCacheValid && !deserializeJson(doc, gContactsCache)) {
         return true;
+      }
+      if (unread && fileSize < 0) {
+        *unread = true;
       }
       return false;
     }
@@ -18723,15 +18956,27 @@ static bool loadContactsConfig(JsonDocument &doc, bool *noMemory) {
       if (gContactsCacheValid && !deserializeJson(doc, gContactsCache)) {
         return true;
       }
-      if (noMemory) {
-        *noMemory = true;
+      if (unread) {
+        *unread = true;
       }
       return false;
     }
 
     size_t bytesRead = fread(buffer, 1, fileSize, file);
+    const bool readFailed = ferror(file) != 0 || bytesRead != (size_t)fileSize;
     buffer[bytesRead] = '\0';
     fclose(file);
+    if (readFailed) {
+      // Part of the file is not the file: it would read as damaged, or as fewer contacts.
+      free(buffer);
+      if (gContactsCacheValid && !deserializeJson(doc, gContactsCache)) {
+        return true;
+      }
+      if (unread) {
+        *unread = true;
+      }
+      return false;
+    }
 
     DeserializationError err = deserializeJson(doc, buffer);
     free(buffer);
@@ -18748,6 +18993,9 @@ static bool loadContactsConfig(JsonDocument &doc, bool *noMemory) {
       if (gContactsCacheValid && !deserializeJson(doc, gContactsCache)) {
         return true;
       }
+      if (unread) {
+        *unread = true;  // it is there, and did not open
+      }
       return false;
     }
 
@@ -18756,8 +19004,12 @@ static bool loadContactsConfig(JsonDocument &doc, bool *noMemory) {
   #endif
 
   if (err) {
+    const bool noMemory = err == DeserializationError::NoMemory;
     if (gContactsCacheValid && !deserializeJson(doc, gContactsCache)) {
       return true;
+    }
+    if (unread && noMemory) {
+      *unread = true;
     }
     return false;
   }

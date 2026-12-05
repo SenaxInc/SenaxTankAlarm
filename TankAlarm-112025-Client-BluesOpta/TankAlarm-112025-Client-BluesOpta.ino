@@ -894,8 +894,14 @@ static float gLastBatteryAlertVoltage = 0.0f;
 #define PANEL_DAY_FILE "/cfg/panel_day.json"
 #endif
 #define PANEL_DAY_SAVE_INTERVAL_MS 3600000UL  // the flash copy is written once an hour
+// A flash copy that could not be read for a reason that may pass (it did not open though it is
+// there, a read error, no memory) is tried this many times, the first at the start and then
+// before each solar poll goes to the watch. See panelDayReady().
+#define PANEL_DAY_LOAD_TRIES 5
 static panelday::Watch gPanelWatch;
 static unsigned long gPanelDaySavedMillis = 0;  // when the flash copy was last written, or tried
+static bool gPanelDayReady = false;             // the watch is the one to feed, to report and to save
+static uint8_t gPanelDayLoadTries = 0;          // tries so far that could not read the flash copy
 
 // Analog Vin voltage divider monitoring
 static float gVinVoltage = 0.0f;          // Last reading from voltage divider (actual battery V)
@@ -1520,7 +1526,8 @@ static void notePanelPoll();
 static bool sendPanelAlarm(const panelday::Change &change);
 static void appendPanelDayToDaily(JsonDocument &doc);
 static void finishPanelDay();
-static void loadPanelDay();
+static bool loadPanelDay();
+static bool panelDayReady();
 static bool savePanelDay();
 static void logSolarHardwareTestHeartbeat(unsigned long now);
 static void logSolarPollSnapshot(unsigned long now, SolarAlertType alertType);
@@ -1876,7 +1883,7 @@ void setup() {
   }
 
   // The solar panel's day so far and its time without sun, as they were before the restart.
-  loadPanelDay();
+  panelDayReady();
 
   // Initialize analog Vin voltage divider monitoring
   if (gConfig.vinMonitor.enabled) {
@@ -7504,7 +7511,13 @@ static bool appendSolarDataToDaily(JsonDocument &doc) {
 // after it: a second time, if the note was already made, which is better than not at all. A
 // note that could not be built for lack of memory is tried again at the next poll. With nothing
 // to say, the watch goes to flash once an hour.
+//
+// Nothing goes to the watch while its flash copy is still to be read (panelDayReady()): a watch
+// that started from nothing would be written over a copy that is good.
 static void notePanelPoll() {
+  if (!panelDayReady()) {
+    return;
+  }
   const SolarData &data = gSolarManager.getData();
   if (!data.lastPollOk) {
     return;
@@ -7587,7 +7600,9 @@ static bool sendPanelAlarm(const panelday::Change &change) {
 // sendDailyReport() calls this once appendSolarDataToDaily() has made that block. A link that
 // is down has its block too, and the figures then cover the part of the day it was up. Left
 // out of a report without a solar block, and until polls have covered some of the day:
-// figures of nothing would read as a day without sun.
+// figures of nothing would read as a day without sun. That leaves it out too while the flash
+// copy is still to be read (panelDayReady()): the day's figures are in the copy, and the watch
+// holds nothing until then.
 static void appendPanelDayToDaily(JsonDocument &doc) {
   const panelday::Day &day = gPanelWatch.today();
   JsonObject solar = doc["solar"].as<JsonObject>();
@@ -7598,7 +7613,9 @@ static void appendPanelDayToDaily(JsonDocument &doc) {
 }
 
 // The panel's day ends with the daily report, also when none was built (no monitor reports
-// daily): the next day starts from nothing. The time without sun runs on.
+// daily): the next day starts from nothing. The time without sun runs on. While the flash copy
+// is still to be read this ends nothing and writes nothing (savePanelDay()): the copy's day was
+// not in the report, and runs on into the next one.
 static void finishPanelDay() {
   if (!gConfig.solarCharger.enabled) {
     return;
@@ -7607,30 +7624,48 @@ static void finishPanelDay() {
   savePanelDay();
 }
 
-// The watch as it was before the restart, from flash. No copy (a first start, or a flash that
-// lost its files) or one that cannot be read: the day and the time without sun start from
-// nothing. The copy is not on the list of recoverOrphanedTmpFiles(): only its very first write,
-// cut short before the rename, leaves it in its .tmp alone, and that costs an hour at the most.
-static void loadPanelDay() {
+// The watch as it was before the restart, from flash. True when that is settled: the watch is
+// the copy's; or there is no copy (a first start, a flash that lost its files, no storage); or
+// the copy is not one this version reads, so that the day and the time without sun start from
+// nothing and the next write takes the copy's place. False when the copy could not be read for a
+// reason that may pass: it is there and did not open, reading it failed, or there was no memory
+// to read it with. The copy may then be a good one, with a day's figures, the time without sun
+// and an alarm still to send in it, so nothing is written over it; see panelDayReady().
+// The copy is not on the list of recoverOrphanedTmpFiles(): only its very first write, cut short
+// before the rename, leaves it in its .tmp alone, and that costs an hour at the most.
+static bool loadPanelDay() {
 #if defined(POSIX_FILE_IO_AVAILABLE)
   if (!isStorageAvailable()) {
-    return;
+    return true;  // nothing is kept, and savePanelDay() writes nothing
   }
+  errno = 0;
   FILE *file = fopen(PANEL_DAY_FILE, "r");
   if (file == nullptr) {
-    return;
+    // Only a file that is not there is no copy. When fopen() does not say that, stat() is asked.
+    bool missing = errno == ENOENT;
+    if (!missing) {
+      struct stat st;
+      errno = 0;
+      missing = stat(PANEL_DAY_FILE, &st) != 0 && errno == ENOENT;
+    }
+    return missing;
   }
   char buf[panelday::STATE_JSON_MAX + 1];
   const size_t len = fread(buf, 1, sizeof(buf) - 1, file);
   const bool failed = ferror(file) != 0;
   fclose(file);
+  if (failed) {
+    return false;
+  }
   buf[len] = '\0';
-  JsonDocument doc;
-  if (failed || deserializeJson(doc, buf) != DeserializationError::Ok ||
-      !panelday::readState(doc.as<JsonObjectConst>(), &gPanelWatch)) {
-    Serial.println(F("Solar panel: the flash copy could not be read, so its day starts from nothing"));
-    addSerialLog("Solar panel: flash copy unreadable, day starts from nothing");
-    return;
+  bool noMemory = false;
+  if (!panelday::readStateText(buf, &gPanelWatch, &noMemory)) {
+    if (noMemory) {
+      return false;
+    }
+    Serial.println(F("Solar panel: the flash copy is not one this version reads, so its day starts from nothing"));
+    addSerialLog("Solar panel: flash copy not readable, day starts from nothing");
+    return true;
   }
   Serial.print(F("Solar panel: restored, "));
   Serial.print(gPanelWatch.today().seenSec / 60UL);
@@ -7642,13 +7677,45 @@ static void loadPanelDay() {
     addSerialLog("Solar panel: alarm from before the restart still to send");
   }
 #endif
+  return true;
 }
 
-// The watch, to flash. A write that fails is tried again an hour later.
+// True once the watch is the one to feed, to report and to save: its flash copy is read, or is
+// settled as not there or not readable (loadPanelDay()). Until then each call tries the copy
+// again: setup() makes the first try, and notePanelPoll() one at every solar poll after it, so
+// a poll interval apart (a minute, as it is set at first). The polls of that time do not count,
+// like those of a link that is down. After PANEL_DAY_LOAD_TRIES tries the copy is given up, or a
+// copy that never reads would stop the panel's alarm for good: the day and the time without sun
+// then start from nothing, and the next write takes the copy's place.
+static bool panelDayReady() {
+  if (gPanelDayReady) {
+    return true;
+  }
+  if (loadPanelDay()) {
+    gPanelDayReady = true;
+    return true;
+  }
+  ++gPanelDayLoadTries;
+  if (gPanelDayLoadTries >= PANEL_DAY_LOAD_TRIES) {
+    Serial.println(F("Solar panel: the flash copy could not be read, so its day starts from nothing"));
+    addSerialLog("Solar panel: flash copy unreadable, day starts from nothing");
+    gPanelDayReady = true;
+    return true;
+  }
+  if (gPanelDayLoadTries == 1) {
+    Serial.println(F("Solar panel: the flash copy could not be read just now; it is kept and tried again"));
+    addSerialLog("Solar panel: flash copy not read yet, trying again");
+  }
+  return false;
+}
+
+// The watch, to flash. A write that fails is tried again an hour later. Nothing is written
+// while the flash copy is still to be read (panelDayReady()): the watch then holds nothing, and
+// that would go over a copy that may be a good one.
 static bool savePanelDay() {
   gPanelDaySavedMillis = millis();
 #if defined(POSIX_FILE_IO_AVAILABLE)
-  if (!isStorageAvailable()) {
+  if (!isStorageAvailable() || !gPanelDayReady) {
     return false;
   }
   JsonDocument doc;
