@@ -1550,6 +1550,22 @@ static const flashsave::GateTimes kMetadataSaveTimes = {
 static flashsave::Retry gHeartbeatSaveRetry;
 static flashsave::Retry gConfigSaveRetry;
 
+// The heartbeat's save and the configuration's are tried again after FLASH_SAVE_RETRY_MS
+// when they failed. True when such a save may be tried now. The time is millis() of this
+// moment and not loop()'s `now`, which is read before the Notecard poll.
+static bool flashSaveTryDue(flashsave::Retry &retry) {
+  return flashsave::retryDue(retry, (uint32_t)millis(), FLASH_SAVE_RETRY_MS);
+}
+
+// Takes the outcome of that try and hands it back, so that it can stand in a condition:
+//   if (flashSaveTryDue(retry) && flashSaveTried(retry, save())) { ...saved... }
+// The save is an argument of this call, so it has returned when millis() is read here,
+// and the wait counts from its return. Counted from loop()'s `now`, the wait was short by
+// what the pass had done since (the poll, the other saves) and by the save itself.
+static bool flashSaveTried(flashsave::Retry &retry, bool ok) {
+  return flashsave::retryResult(retry, ok, (uint32_t)millis());
+}
+
 // For loop(), right before its periodic saves: true when the save of the sensor registry
 // should wait, with gSensorRegistryDirty lowered for the periodic block. loop() raises
 // the flag again right after the block. The time is millis() of this moment and not
@@ -3426,6 +3442,9 @@ static void handleLocationResponse(JsonDocument &doc, double epoch) {
     Serial.print(latitude, 4);
     Serial.print(F(", "));
     Serial.println(longitude, 4);
+    // findOrCreateClientMetadata() marks the file for a new client only. The location of
+    // a client the server already has is saved too.
+    gClientMetadataDirty = true;
   }
 }
 
@@ -5109,8 +5128,8 @@ void loop() {
 
     if (gLastHeartbeatPersistEpoch <= 0.0 || (nowEpoch - gLastHeartbeatPersistEpoch) >= SERVER_HEARTBEAT_INTERVAL_SECONDS) {
       // A save that failed is tried again after FLASH_SAVE_RETRY_MS, not at every pass
-      if (flashsave::retryDue(gHeartbeatSaveRetry, (uint32_t)now, FLASH_SAVE_RETRY_MS) &&
-          flashsave::retryResult(gHeartbeatSaveRetry, saveServerHeartbeatEpoch(nowEpoch), (uint32_t)now)) {
+      if (flashSaveTryDue(gHeartbeatSaveRetry) &&
+          flashSaveTried(gHeartbeatSaveRetry, saveServerHeartbeatEpoch(nowEpoch))) {
         gLastHeartbeatPersistEpoch = nowEpoch;
       }
     }
@@ -5246,8 +5265,8 @@ void loop() {
 
   if (gConfigDirty) {
     // A save that failed is tried again after FLASH_SAVE_RETRY_MS, not at every pass
-    if (flashsave::retryDue(gConfigSaveRetry, (uint32_t)now, FLASH_SAVE_RETRY_MS) &&
-        flashsave::retryResult(gConfigSaveRetry, saveConfig(gConfig), (uint32_t)now)) {
+    if (flashSaveTryDue(gConfigSaveRetry) &&
+        flashSaveTried(gConfigSaveRetry, saveConfig(gConfig))) {
       gConfigDirty = false;
       if (gConfig.ftpEnabled && gConfig.ftpBackupOnChange) {
         gPendingFtpBackup = true;
@@ -14126,6 +14145,13 @@ static void handleUnload(JsonDocument &doc, double epoch) {
     strlcpy(rec->label, tankLabel, sizeof(rec->label));
     rec->currentValue = emptyInches;
     rec->lastUpdateEpoch = eventEpoch;
+  }
+  // What the update above wrote into a record the server already has is saved in the
+  // registry too: its level and the time of it. Only a new record is marked where it is
+  // made, so the file is marked here, in a statement of its own that stays in place
+  // whatever the update comes to write.
+  if (rec) {
+    gSensorRegistryDirty = true;
   }
 }
 
