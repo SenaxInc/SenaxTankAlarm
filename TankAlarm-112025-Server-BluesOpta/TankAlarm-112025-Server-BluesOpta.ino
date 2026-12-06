@@ -1513,10 +1513,12 @@ static bool sensorRegistryBehind() {
 }
 
 // The same for client_metadata.json: which clients there are, their firmware and update
-// state, the last system alarm, a pending removal, and whether a voltage, a location and
-// a signal are known at all. The values of those three and their times are the readings
-// (FLASH_METADATA_READINGS_SAVE_MS), and so is the weather grid of a location: a cache
-// that is looked up again when it is missing.
+// state, the last system alarm, a pending removal, where each client is, and whether a
+// voltage and a signal are known at all. The values of those two and their times are the
+// readings (FLASH_METADATA_READINGS_SAVE_MS): the clients' reports bring them again. A
+// location comes only when it is asked for, so one that a restart took back would stay
+// wrong, and a new one does not wait. The time of a location is a reading, and so is its
+// weather grid: a cache that is looked up again when it is missing.
 static uint32_t clientMetadataKeyHash() {
   flashsave::Hash h;
   for (uint8_t i = 0; i < gClientMetadataCount; ++i) {
@@ -1533,7 +1535,8 @@ static uint32_t clientMetadataKeyHash() {
     h.number(meta.lastSystemAlarmEpoch);
     h.flag(meta.staleDeletionPending);
     h.flag(meta.vinVoltage > 0.0f);
-    h.flag(meta.latitude != 0.0f || meta.longitude != 0.0f);
+    h.number(meta.latitude);
+    h.number(meta.longitude);
     h.flag(meta.signalBars >= 0);
   }
   return h.value;
