@@ -1670,7 +1670,8 @@ static inline uint32_t fnv1a32(const char *data, size_t len) {
   return h;
 }
 
-// Last-saved hashes for hash-gated writers. 0 means "no prior save".
+// Last-saved hashes for hash-gated writers. 0 means "no prior save", and also that the
+// last save failed: the file may hold its text or the one before.
 static uint32_t gHotTierLastHash = 0;
 
 // POSIX file helpers - use tankalarm_ prefixed versions from shared library
@@ -8409,6 +8410,9 @@ static bool saveHistorySettings() {
     if (!serverWriteFileAtomic("/fs/history_settings.json",
                                output.c_str(), output.length())) {
       Serial.println(F("Failed to write history settings"));
+      // What the file holds is not known now (see saveHotTierSnapshot()): the next save
+      // is written whatever its text.
+      gHistorySettingsLastHash = 0;
       return false;
     }
     gHistorySettingsLastHash = newHash;
@@ -8920,6 +8924,11 @@ static bool saveHotTierSnapshot() {
     Serial.print(F("Hot tier saved: "));
     Serial.print(gSensorHistoryCount);
     Serial.println(F(" sensors"));
+  } else {
+    // A save that failed can have put the new text in place all the same (a close or a
+    // rename that reports an error), so what the file holds is not known: the next save
+    // is written whatever its text.
+    gHotTierLastHash = 0;
   }
   free(buf);
   return ok;
