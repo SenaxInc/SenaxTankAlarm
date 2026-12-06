@@ -343,6 +343,7 @@ struct RelayRuntime {
 // Include all common headers
 // ============================================================================
 #include "TankAlarm_Platform.h"
+#include "TankAlarm_StoredFile.h"
 #include "TankAlarm_Config.h"
 #include "TankAlarm_Utils.h"
 #include "TankAlarm_I2C.h"

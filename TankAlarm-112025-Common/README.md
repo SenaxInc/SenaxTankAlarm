@@ -65,6 +65,17 @@ Platform detection and abstractions:
 - POSIX file I/O helpers (Mbed OS only)
 - `MbedWatchdogHelper` class
 
+### TankAlarm_StoredFile.h
+Keeps a failed read from costing the file (Mbed OS only). A file that is there and was not
+read whole is never written over:
+- `TankAlarmStored` - What a load found: none, read, unread (there, and not read this time) or damaged
+- `tankalarm_posix_read_saved()` - Reads a whole file, or its lone `.tmp`, and tells "nothing saved" from "there and not read"
+- `tankalarm_stored_may_save()` - Whether a save may write the file now; moves a damaged file aside as `<name>.bad`, and an unread one that the clients fill again as `<name>.unread`
+- `tankalarm_posix_set_aside()` - The move itself
+- `tankalarm_mount_or_format()` - Mounts a file system, and formats only a device that holds none (a mount that fails for another reason leaves the device as it is)
+
+Host tests: `tests/host/stored_file`.
+
 ### TankAlarm_Utils.h
 Utility functions:
 - `strlcpy()` - Safe string copy (for platforms without it)
