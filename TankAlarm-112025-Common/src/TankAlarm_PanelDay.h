@@ -25,34 +25,55 @@
  *   - the day's figures, from one daily report to the next: the minutes covered by polls, the
  *     minutes of them with sun on the panel, the highest panel voltage and the best power
  *     (battery voltage x charge current). They go into the daily report's solar block as "panel".
- *   - the time without steady sun. Steady sun is SUN_BACK_SEC of polls with sun in a row; until
- *     then the time counts as dark, so that one stray reading does not hide a dead panel. Only
- *     time covered by polls counts: the hours the client was off, or its RS-485 link was down,
- *     are not known and not counted. After DARK_ALERT_SEC (26 hours: the longest night in the
- *     lower 48 states is under 16) the client sends a solar alarm, "panel_dark", again every
+ *   - the time without steady sun. Steady sun is SUN_BACK_SEC of polls with sun in a row, within
+ *     one day; until then the time counts as dark, so that one stray reading does not hide a dead
+ *     panel. Only time covered by polls counts: the hours the client was off, or its RS-485 link
+ *     was down, are not known and not counted. A poll stands for the time since the poll before
+ *     it, and for none when that is longer than a few polls that failed leave between two
+ *     (STEP_CAP_MS): a link that brings a poll now and then covers no time, and cannot show
+ *     steady sun either. After DARK_ALERT_SEC (26 hours: the longest night in the lower 48
+ *     states is under 16) the client sends a solar alarm, "panel_dark", again every
  *     DARK_REPEAT_SEC while it lasts, and "panel_ok" when steady sun is back.
  *
  * What the alarm cannot tell apart: a dead panel, an open fuse, breaker or cable, and a panel
  * under snow all show no sun. Its text says what the panel's input read, which narrows it down:
  * close to 0 V is an open circuit or a covered panel, some volts below the battery suggest a
  * panel that has lost part of its cells, and short bursts of sun suggest a loose connection.
+ * Sun at a poll of the time that the text is about is told as a burst, of a minute at the least
+ * (sunMinutesOf()): the text says "no sun", and that part of the panel may have failed, only
+ * when no poll of that time showed sun. That time begins DARK_SETTLE_SEC into the time without
+ * steady sun, or with the alarm before: sun in the first two hours is taken for the day's last
+ * light, and is not in the text.
  *
  * On the server (ClientPanel), fed the day each daily report carries:
  *
  *   - the last STRIP_DAYS days of each client (Strip): 12 bytes a day, 14 days.
  *   - a day without sun (DARK_DAY_SUN_MIN), for the daily email and the site page, in case the
  *     client's alarm did not arrive.
- *   - a panel that drops out: on 2 of the last 3 days it showed sun for less than DROP_PERCENT of
- *     what is usual for it (the median of the days kept that ended in the two weeks up to the
- *     newest: a day from before a client was away for longer is of another season, and says
- *     nothing of what is usual now). Once that is said it stays said, against the same usual
- *     figure, until 2 of the last 3 days are good again: otherwise two weeks of short days would
- *     become the usual ones. That holds through a silence of the client too, however long: a
- *     panel that was dropping out when its client went quiet is not taken to be well when the
- *     client is back. (After months the figure is that of another season, and the days of a
- *     darker one may not reach it: the dropping out then stays said until they do.) Cloud does
- *     not do this (a panel under heavy overcast still shows sun by the test above); a loose or
- *     corroded connection, a failing panel or new shade does.
+ *   - a panel that drops out: on 2 of the last 3 days that were judged it showed sun for less
+ *     than DROP_PERCENT of what is usual for it (the median of the days kept that ended in the
+ *     two weeks up to the newest: a day from before a client was away for longer is of another
+ *     season, and says nothing of what is usual now). There is a usual figure only with
+ *     DROP_MIN_DAYS such days that were judged and had DARK_DAY_SUN_MIN of sun or more, and a
+ *     median of DROP_MIN_USUAL_MIN or more: until then nothing is compared. So the rule tells
+ *     of a change, not of a panel that was never better: one that drops out from the first days
+ *     the server hears of it (or from the first days after its client was away for more than
+ *     two weeks) has its short days become the usual ones, and nothing is said of it. Three
+ *     good days before the short ones are enough when the short days still have
+ *     DARK_DAY_SUN_MIN of sun: they then make up the five. Short days with less do not count
+ *     toward the five, so after fewer than five good days nothing is said of such a panel
+ *     either: only the daily email's line and the badge tell of it. The client's alarm tells of
+ *     a panel without steady sun whatever came before.
+ *     A day with too little sun for any of it to have been steady is not one of the two: such
+ *     days are the client's alarm's to report (noSteadySun(), which also says when the alarm
+ *     does not reach one). Once the dropping out is said it stays said, against the same usual
+ *     figure, until 2 of the last 3 days are good again: otherwise two weeks of short days
+ *     would become the usual ones. That holds through a silence of the client too, however
+ *     long: a panel that was dropping out when its client went quiet is not taken to be well
+ *     when the client is back. (After months the figure is that of another season, and the days
+ *     of a darker one may not reach it: the dropping out then stays said until they do.) Cloud
+ *     does not do this (a panel under heavy overcast still shows sun by the test above); a
+ *     loose or corroded connection, a failing panel or new shade does.
  *
  * A day is judged only when polls covered JUDGED_SEEN_MIN of it, and its sun minutes are taken
  * per 24 hours covered, so that a day with a gap, or one that ran on because a report was missed,
@@ -106,6 +127,16 @@ static const float WATTS_MAX = 20000.0f;
 inline uint32_t addCapped(uint32_t a, uint32_t b) { return b > 0xFFFFFFFFUL - a ? 0xFFFFFFFFUL : a + b; }
 inline uint16_t capped16(uint32_t value) { return value > 0xFFFFUL ? (uint16_t)0xFFFF : (uint16_t)value; }
 inline uint32_t minutesOf(uint32_t sec) { return sec / 60UL + (sec % 60UL >= 30UL ? 1UL : 0UL); }
+// Minutes of sun: the same, and one at the least for any sun at all. So the second that
+// Watch::addPoll() counts for a poll with sun that stands for no time is told: a day, and the
+// time that an alarm's text is about (Change), is told as one without sun only when no poll of
+// it showed any. Two cases aside, both a day's: a poll with sun before the day has covered any
+// time is not counted, and a day that polls covered for under half a minute has no minutes at
+// all in its report (writeDay()).
+inline uint32_t sunMinutesOf(uint32_t sunSec) {
+  const uint32_t minutes = minutesOf(sunSec);
+  return (sunSec > 0 && minutes == 0) ? 1UL : minutes;
+}
 
 // To one or two decimals, as a double, so that the JSON says 19.2 and not 19.2000008.
 inline double rounded(float value, double scale) {
@@ -135,17 +166,33 @@ inline bool plausibleWatts(JsonVariantConst value) {
 // The client's watch
 // ---------------------------------------------------------------------------------------------
 
-// One poll stands for the time since the poll before, but for no more than this, or twice the
-// poll interval when that is longer (Watch::setPollInterval()): after the link was down, the
-// outage is not credited to what the next poll sees. In CRITICAL_HIBERNATE the client's loop
-// sleeps 5 minutes between passes, so polls can come 10 minutes apart.
+// One poll stands for the time since the poll before, when that is no longer than this, or than
+// three and a half times the time from one poll to the next when that is longer
+// (Watch::setPollInterval()). Polls come a little further apart than they are due, so that
+// leaves room for two that failed between two that succeeded, however far apart the client
+// takes them: the solar reader tries a poll once, not three times, after one that failed, so a
+// second failure in a row is the likely one. In CRITICAL_HIBERNATE, where the client's loop
+// sleeps 5 minutes between passes, that is 17.5 minutes; polls a minute apart have the 15
+// minutes, in which thirteen may fail. (The room is there while the client keeps to one power
+// state. Around a change of state a poll can come up to one sleep of the slower state late, and
+// the watch is told how far apart the polls come in the state at the poll alone: two failures
+// just then can pass for a gap, as with polls set to between two and a half and five minutes
+// right after the client went into CRITICAL_HIBERNATE. The time since the poll before, some 20
+// minutes there, is then not counted, once.)
+// A poll that comes later than that stands for no time, as the first one after a start does: the
+// link was down, or the client off, and what the panel did meanwhile is not known. (Sun at such a
+// poll still counts as a second of sun, see Watch::addPoll().) Were such a
+// poll given the longest step instead, a link that brings one poll in sixteen would make 22.5
+// covered hours of a day, all of them without steady sun, since each of its polls also starts a
+// run of sun over: the alarm of a panel that nobody watched.
 static const uint32_t STEP_CAP_MS = 900000UL;
 // This long without steady sun is the alarm, ...
 static const uint32_t DARK_ALERT_SEC = 26UL * 3600UL;
 // ... which is said again this long after, while it lasts.
 static const uint32_t DARK_REPEAT_SEC = 24UL * 3600UL;
-// Steady sun: sun at every poll for this long, counted from the first of them. One poll with sun
-// is never steady sun, however long ago the poll before it was.
+// Steady sun: sun at every poll for this long, counted from the first of them, within one day
+// (Watch::finishDay()). One poll with sun is never steady sun, however long ago the poll before
+// it was.
 static const uint32_t SUN_BACK_SEC = 600UL;
 // The panel's highest voltage without sun is taken from this long into it: dusk on the last good
 // day would otherwise pass for what a dead panel reads.
@@ -164,10 +211,15 @@ struct Sample {
 // The day so far.
 struct Day {
   uint32_t seenSec;  // covered by polls
-  uint32_t sunSec;   // ... with sun on the panel
+  uint32_t sunSec;   // ... with sun on the panel (a second for a poll with sun that stands for no time)
   float panelMaxV;   // the highest panel voltage of any poll
   float bestW;       // the highest battery voltage x charge current of any poll
 };
+
+// A day with nothing in it: no time, and no reading of a poll that stood for none.
+inline bool empty(const Day &day) {
+  return day.seenSec == 0 && day.sunSec == 0 && day.panelMaxV == 0.0f && day.bestW == 0.0f;
+}
 
 enum Event : uint8_t {
   EVENT_NONE = 0,
@@ -183,7 +235,8 @@ struct Change {
   // For EVENT_DARK and EVENT_STILL_DARK, over the day before it (from DARK_SETTLE_SEC in, or
   // since the event before):
   float panelMaxV;   // the panel's highest voltage
-  uint32_t sunSec;   // the time with sun on it, in runs too short to be steady
+  uint32_t sunSec;   // the time with sun on it, in runs too short to be steady (a second for a
+                     // poll with sun that stands for no time)
 };
 
 // What the watch keeps over a restart of the client.
@@ -204,13 +257,18 @@ class Watch {
     memset(&state_, 0, sizeof(state_));
   }
 
-  // The solar poll interval, which may be up to an hour: a poll then stands for up to twice that.
+  // The time from one poll to the next as the client takes them now, which may be an hour: a poll
+  // then stands for up to three and a half times that (see STEP_CAP_MS). It is the time between
+  // the polls, not the interval they are set to, where the two differ: a client that looks only
+  // every 5 minutes whether a poll is due takes polls set to a minute 5 minutes apart.
   void setPollInterval(uint32_t intervalMs) {
-    const uint64_t twice = (uint64_t)intervalMs * 2;
-    stepCapMs_ = twice <= STEP_CAP_MS ? STEP_CAP_MS : (twice > 0xFFFFFFFFULL ? 0xFFFFFFFFUL : (uint32_t)twice);
+    const uint64_t longest = (uint64_t)intervalMs * 7 / 2;
+    stepCapMs_ =
+        longest <= STEP_CAP_MS ? STEP_CAP_MS : (longest > 0xFFFFFFFFULL ? 0xFFFFFFFFUL : (uint32_t)longest);
   }
 
-  // After each poll that succeeded. The first poll after a start stands for no time. A sample
+  // After each poll that succeeded. The first poll after a start stands for no time, and neither
+  // does one that comes later after the poll before it than a poll may stand for. A sample
   // whose battery voltage is not a number, or that has neither a panel voltage nor a charge
   // current (Sample), is passed over, as a poll that failed is. One that lacks only the panel
   // voltage or only the charge current counts, with what it has: its time is covered, and it
@@ -226,11 +284,14 @@ class Watch {
     if (!isfinite(s.batteryVolts) || (!haveVolts && !haveAmps)) {
       return change;
     }
-    uint32_t stepMs = havePrev_ ? (uint32_t)(nowMs - prevMs_) : 0;
-    // A gap: no poll before this one, or none for longer than a poll may stand for.
+    uint32_t stepMs = (uint32_t)(nowMs - prevMs_);
+    // A gap: no poll before this one, or none for longer than a poll may stand for. The poll
+    // after it stands for no time: its readings count, and the time before it is not known. What
+    // was left over of a second before the gap belongs to that time, and goes with it.
     const bool gap = !havePrev_ || stepMs > stepCapMs_;
-    if (stepMs > stepCapMs_) {
-      stepMs = stepCapMs_;
+    if (gap) {
+      stepMs = 0;
+      remainderMs_ = 0;
     }
     havePrev_ = true;
     prevMs_ = nowMs;
@@ -247,16 +308,26 @@ class Watch {
     const float watts = (s.batteryVolts > 0.0f && amps > 0.0f) ? s.batteryVolts * amps : 0.0f;
     const bool sun = sunOn(s.panelVolts, s.batteryVolts, s.chargeAmps);
 
+    // Sun at a poll is a second of sun at the least, also at a poll that stands for no time: so
+    // that a day, or an alarm's day, in which a poll showed sun is not told as one without any
+    // (sunMinutesOf()). Never more sun than time, which the flash copy's reader goes by: so
+    // the second is not counted while all the time so far had sun. That leaves a day whose
+    // polls showed sun told as one without in two cases: a poll with sun before the day has
+    // covered any time that no other poll with sun follows, and a day that polls covered for
+    // under half a minute, whose report has no minutes at all (writeDay()).
+    const uint32_t sunStepSec = sec > 0 ? sec : 1UL;
+
     Day &day = state_.day;
     if (panelV > day.panelMaxV) day.panelMaxV = panelV;
     if (watts > day.bestW) day.bestW = watts;
     day.seenSec = addCapped(day.seenSec, sec);
     if (sun) {
-      day.sunSec = addCapped(day.sunSec, sec);
+      day.sunSec = addCapped(day.sunSec, sunStepSec);
+      if (day.sunSec > day.seenSec) day.sunSec = day.seenSec;
       // A run of sun is as long as the time from its first poll to this one. Its first poll adds
-      // nothing to it, whatever time that poll stands for, and neither does a poll after a gap,
-      // which starts the run over: one reading with sun after the link was down, or between
-      // polls that come far apart, must not pass for steady sun.
+      // nothing to it, whatever time that poll stands for, and a poll after a gap starts the run
+      // over: one reading with sun after the link was down, or between polls that come far
+      // apart, must not pass for steady sun.
       sunRunSec_ = (inRun_ && !gap) ? addCapped(sunRunSec_, sec) : 0;
     }
     inRun_ = sun;
@@ -285,7 +356,10 @@ class Watch {
     }
     if (state_.alert || state_.darkSec >= DARK_SETTLE_SEC) {
       if (panelV > state_.windowMaxV) state_.windowMaxV = panelV;
-      if (sun) state_.windowSunSec = addCapped(state_.windowSunSec, sec);
+      if (sun) {
+        state_.windowSunSec = addCapped(state_.windowSunSec, sunStepSec);
+        if (state_.windowSunSec > state_.darkSec) state_.windowSunSec = state_.darkSec;
+      }
     }
     if (sun) {
       // Nothing is said during a run of sun: it may yet turn steady, and then there is nothing
@@ -313,10 +387,15 @@ class Watch {
     return change;
   }
 
-  // Ends the day (at a daily report) and starts the next one. The time without sun runs on.
+  // Ends the day (at a daily report) and starts the next one. The time without sun runs on. A
+  // run of sun does not: it starts over with the day, so that steady sun is SUN_BACK_SEC of sun
+  // within one day, and never some minutes at the end of one and the rest in the next. The
+  // server goes by that (noSteadySun()): a day with fewer minutes of sun than that in it had no
+  // steady sun, and all the time that polls covered of it was time without.
   Day finishDay() {
     const Day day = state_.day;
     memset(&state_.day, 0, sizeof(state_.day));
+    inRun_ = false;
     return day;
   }
 
@@ -339,18 +418,32 @@ class Watch {
   void restore(const State &state) {
     state_ = state;
     havePrev_ = false;
-    remainderMs_ = 0;
   }
 
  private:
   State state_;
   uint32_t sunRunSec_;  // from the first poll of the run of sun that is on, to the latest
-  bool inRun_;          // the last poll had sun
+  bool inRun_;          // the last poll had sun, in this day: a run is on
   bool havePrev_;
   uint32_t prevMs_;
   uint32_t remainderMs_;
   uint32_t stepCapMs_;
 };
+
+// Whether a poll ended a long time without steady sun: `before` and `after` are
+// Watch::darkSec() around it. The client then writes its flash copy at once, as it does for an
+// event, when that copy still holds DARK_SETTLE_SEC or more of the time. While the alarm is
+// off, steady sun ends the time without it and there is no event; a copy written before that
+// still holds the time, and a restart would bring it back with the sun that ended it
+// forgotten: the nights after it would make an alarm of a panel that is well.
+// From DARK_SETTLE_SEC on, which a night always is. A shorter time ends many times a day in
+// broken weather, and each write wears the flash: one of those that a restart brings back
+// makes the alarm of a panel that then does stay dark come that much sooner, and no more. The
+// same goes for what the copy holds, which the client keeps track of: a copy with less than
+// DARK_SETTLE_SEC of the time in it brings back less than that, and needs no write. So in
+// broken weather a break in the cloud is written only when a write before it fell two hours or
+// more into the cloud.
+inline bool endedLongDark(uint32_t before, uint32_t after) { return after == 0 && before >= DARK_SETTLE_SEC; }
 
 // ---------------------------------------------------------------------------------------------
 // The client's JSON
@@ -358,7 +451,7 @@ class Watch {
 //
 // The day in the daily report, in the solar block as "panel":
 //   seen   minutes covered by polls
-//   sun    ... with sun on the panel
+//   sun    ... with sun on the panel (one at the least when any poll showed sun: sunMinutesOf())
 //   vMax   the highest panel voltage, V
 //   wMax   the best power, W
 //   dark   hours without steady sun, while the alarm for it is on (left out otherwise)
@@ -366,8 +459,10 @@ class Watch {
 // About 55 characters with its key, and 81 at the very most (testSizes()).
 
 inline void writeDay(const Day &day, bool alert, uint32_t darkSec, JsonObject out) {
-  out["seen"] = minutesOf(day.seenSec);
-  out["sun"] = minutesOf(day.sunSec);
+  const uint32_t seenMin = minutesOf(day.seenSec);
+  const uint32_t sunMin = sunMinutesOf(day.sunSec);
+  out["seen"] = seenMin;
+  out["sun"] = sunMin < seenMin ? sunMin : seenMin;  // never more sun than time (readDay())
   out["vMax"] = tenths(day.panelMaxV < VOLTS_MAX ? day.panelMaxV : VOLTS_MAX);
   out["wMax"] = tenths(day.bestW < WATTS_MAX ? day.bestW : WATTS_MAX);
   if (alert) {
@@ -382,7 +477,8 @@ inline void writeDay(const Day &day, bool alert, uint32_t darkSec, JsonObject ou
 //   h      hours without steady sun
 //   avMax  the panel's highest voltage over the day before, V      (panel_dark only; 0 when no
 //          poll of that day read one)
-//   sunM   minutes of sun in that day, in runs too short to count  (panel_dark only, when any)
+//   sunM   minutes of sun in that day, in runs too short to count  (panel_dark only, when any:
+//          one at the least when a poll of that day showed sun, sunMinutesOf())
 static const char *const ALERT_DARK = "panel_dark";
 static const char *const ALERT_OK = "panel_ok";
 
@@ -396,7 +492,7 @@ inline bool writeAlert(const Change &change, JsonObject out) {
   out["h"] = hours > 0xFFFFUL ? 0xFFFFUL : hours;
   if (change.event != EVENT_BACK) {
     out["avMax"] = tenths(change.panelMaxV < VOLTS_MAX ? change.panelMaxV : VOLTS_MAX);
-    const uint32_t sunMin = minutesOf(change.sunSec);
+    const uint32_t sunMin = sunMinutesOf(change.sunSec);
     if (sunMin > 0) {
       out["sunM"] = sunMin > 0xFFFFUL ? 0xFFFFUL : sunMin;
     }
@@ -509,14 +605,21 @@ static const uint8_t STRIP_DAYS = 14;
 static const uint16_t JUDGED_SEEN_MIN = 1200;
 // Less sun than this in 24 hours is a day without sun.
 static const uint16_t DARK_DAY_SUN_MIN = 30;
+// With fewer minutes of sun than this in it, a day cannot have had steady sun (SUN_BACK_SEC).
+static const uint16_t STEADY_SUN_MIN = (uint16_t)(SUN_BACK_SEC / 60UL);
 // Dropping out: less than this share of the usual sun, ...
 static const uint8_t DROP_PERCENT = 60;
-// ... on this many of the days that ended within DROP_WINDOW_SEC of the newest (2 of the last 3).
+// ... on DROP_DAYS of the last DROP_OF_DAYS days that were judged (2 of the last 3), as far as
+// they ended within DROP_WINDOW_SEC of the newest: after a client was away, a day from before is
+// not one of the last three. The count is needed beside the time: days of 20 hours, as when the
+// hour of the report is moved, put four of them into the 60 hours.
 static const uint8_t DROP_DAYS = 2;
+static const uint8_t DROP_OF_DAYS = 3;
 static const uint32_t DROP_WINDOW_SEC = 60UL * 3600UL;
-// The usual sun is the median of the days kept that had sun and that ended within this long of
-// the newest (two weeks). The strip keeps a number of days, not a span of time: after a client
-// was away it still holds days from before, and a summer's days are not what is usual in winter.
+// The usual sun is the median of the days kept that had DARK_DAY_SUN_MIN of sun or more and that
+// ended within this long of the newest (two weeks). The strip keeps a number of days, not a span
+// of time: after a client was away it still holds days from before, and a summer's days are not
+// what is usual in winter.
 static const uint32_t USUAL_WINDOW_SEC = (uint32_t)STRIP_DAYS * 86400UL;
 // There must be at least this many of them, ...
 static const uint8_t DROP_MIN_DAYS = 5;
@@ -534,16 +637,36 @@ struct DayMark {
 
 inline bool judged(const DayMark &mark) { return mark.seenMin >= JUDGED_SEEN_MIN; }
 
-// The day's minutes of sun per 24 hours covered by polls. For a day that is judged.
+// The day's minutes of sun per 24 hours covered by polls. For a day that is judged. One at the
+// least for a day with any sun (a minute in a day of over 48 hours would round to none, as
+// would two in a day of over 96): the texts say "no sun" of a day only when its report has
+// none (sunMinutesOf()).
 inline uint16_t sunPerDay(const DayMark &mark) {
   if (mark.seenMin == 0) {
     return 0;
   }
   const uint32_t perDay = ((uint32_t)mark.sunMin * 1440UL + mark.seenMin / 2U) / mark.seenMin;
+  if (perDay == 0 && mark.sunMin > 0) {
+    return 1;
+  }
   return perDay > 1440UL ? (uint16_t)1440 : (uint16_t)perDay;
 }
 
 inline bool darkDay(const DayMark &mark) { return judged(mark) && sunPerDay(mark) < DARK_DAY_SUN_MIN; }
+
+// A day in which the sun was never steady: it had fewer minutes of sun than steady sun takes,
+// and a run of sun does not reach from one day into the next (Watch::finishDay()). By the
+// minutes as the report has them, not per 24 hours covered: a run of steady sun is as long in a
+// day of 20 covered hours as in one of 48. Days like this are the client's alarm's to report,
+// which comes when the time without steady sun reaches DARK_ALERT_SEC. A single such day need
+// not reach it: with steady sun until shortly before the report that begins it and again
+// shortly after the one that ends it (reports made near noon), its 24 hours of polls stay
+// under the 26. No alert tells of that day then; the daily email's line and the site page's
+// badge do (darkDay()). A day without sun (darkDay()) that had more is not one of these: 10 to
+// 29 minutes of steady sun a day keep the alarm off.
+// (A day with 10 minutes or more, none of them steady, is not told from one with steady sun: it
+// counts as a short day here, while the alarm may tell of it as well.)
+inline bool noSteadySun(const DayMark &mark) { return judged(mark) && mark.sunMin < STEADY_SUN_MIN; }
 
 // The day a daily report carries (writeDay()). False when `in` is not one this version reads.
 // `darkHours` is 0 unless the client's alarm is on.
@@ -564,11 +687,15 @@ inline bool readDay(JsonObjectConst in, uint32_t end, DayMark *mark, uint16_t *d
     }
     dark = in["dark"].as<uint16_t>();
   }
-  // A day too long for its minutes keeps its share of sun.
+  // A day too long for its minutes keeps its share of sun, and a minute of it at the least when
+  // it had any (sunMinutesOf()).
   uint32_t seenKept = seen;
   uint32_t sunKept = sun;
   if (seen > 0xFFFFUL) {
     sunKept = (uint32_t)(((uint64_t)sun * 0xFFFFULL) / seen);
+    if (sunKept == 0 && sun > 0) {
+      sunKept = 1;
+    }
     seenKept = 0xFFFFUL;
   }
   mark->end = end;
@@ -619,8 +746,9 @@ class Strip {
   }
 
   // The usual minutes of sun in a day: the median of the days held that ended within
-  // USUAL_WINDOW_SEC of the newest, were judged and had sun. 0 with fewer than DROP_MIN_DAYS of
-  // them, or with a median under DROP_MIN_USUAL_MIN.
+  // USUAL_WINDOW_SEC of the newest, were judged and were not days without sun (darkDay(): they
+  // had DARK_DAY_SUN_MIN or more per 24 hours covered). 0 with fewer than DROP_MIN_DAYS of them,
+  // or with a median under DROP_MIN_USUAL_MIN.
   uint16_t usualSunMin() const {
     uint16_t sorted[STRIP_DAYS];
     uint8_t n = 0;
@@ -646,18 +774,20 @@ class Strip {
     return median >= DROP_MIN_USUAL_MIN ? median : (uint16_t)0;
   }
 
-  // Of the days that ended within DROP_WINDOW_SEC of the newest and were judged: how many showed
-  // less than DROP_PERCENT of `usual` (`shortDays`; `darkDays` of them had no sun at all), and
-  // how many showed that much or more (`goodDays`).
-  void lastDays(uint16_t usual, uint8_t *shortDays, uint8_t *darkDays, uint8_t *goodDays) const {
+  // Of the last DROP_OF_DAYS days that were judged, as far as they ended within DROP_WINDOW_SEC
+  // of the newest: how many showed less than DROP_PERCENT of `usual` (`shortDays`; `alarmDays` of
+  // them cannot have had steady sun, noSteadySun()), and how many showed that much or more
+  // (`goodDays`). A day that was not judged is passed over, and is not one of the three.
+  void lastDays(uint16_t usual, uint8_t *shortDays, uint8_t *alarmDays, uint8_t *goodDays) const {
     *shortDays = 0;
-    *darkDays = 0;
+    *alarmDays = 0;
     *goodDays = 0;
     if (count_ == 0) {
       return;
     }
     const uint32_t newestEnd = days_[count_ - 1].end;
-    for (int i = (int)count_ - 1; i >= 0; --i) {
+    uint8_t looked = 0;
+    for (int i = (int)count_ - 1; i >= 0 && looked < DROP_OF_DAYS; --i) {
       const DayMark &m = days_[i];
       if (newestEnd - m.end > DROP_WINDOW_SEC) {
         break;
@@ -665,10 +795,11 @@ class Strip {
       if (!judged(m)) {
         continue;
       }
+      ++looked;
       if ((uint32_t)sunPerDay(m) * 100UL < (uint32_t)usual * DROP_PERCENT) {
         ++*shortDays;
-        if (darkDay(m)) {
-          ++*darkDays;
+        if (noSteadySun(m)) {
+          ++*alarmDays;
         }
       } else {
         ++*goodDays;
@@ -707,8 +838,9 @@ struct ClientPanel {
   uint16_t usualSunMin;  // while it drops out: the usual sun it is held against; 0 otherwise
   uint8_t owed;          // the alerts still to send (OWED_...), until told()
 
-  // What the client says of its alarm at `at`, in a daily report or an alarm note: `hours`
-  // without sun, 0 for none. Something said before what is held is passed over (false).
+  // What the client says of its alarm at `at`, in an alarm note (or in a daily report, through
+  // addDay()): `hours` without sun, 0 for none. Something said before what is held is passed
+  // over (false). Of two alarm notes of one minute the one that arrives later stands.
   bool say(uint32_t at, uint16_t hours) {
     if (at < saidAt) {
       return false;
@@ -718,13 +850,19 @@ struct ClientPanel {
     return true;
   }
 
-  // The day a daily report carries, with what it says of the alarm. False when the day is older
-  // than all the days held (not kept). `changes` gets CHANGE_DROP_BEGAN or CHANGE_DROP_ENDED when
-  // this day, newer than every day held, begins or ends the dropping out. Its beginning is an
-  // alert that is owed (OWED_DROP) until told(); its end takes that back, as there is then
-  // nothing to say. A day that arrives late changes nothing that is said or owed, and neither
-  // does one that arrives a second time (a day with the end of one held: the server handled its
-  // report twice), whatever arrived between.
+  // The day a daily report carries, with what it says of the alarm. False when the day is not
+  // kept: the strip is full, and the day is older than all its days. `changes` gets
+  // CHANGE_DROP_BEGAN or CHANGE_DROP_ENDED when this day, newer than every day held, begins or
+  // ends the dropping out. Its beginning is an alert that is owed (OWED_DROP) until told(); its
+  // end takes that back, as there is then nothing to say. A day that arrives late changes nothing
+  // that is said or owed, and neither does one that arrives a second time (a day with the end of
+  // one held: the server handled its report twice), whatever arrived between.
+  //
+  // What a new day's report says of the alarm is taken when its time is later than what is
+  // held, and not at the same time. Both times are whole minutes, and the server may handle an
+  // alarm note before a report that the client made first. Of a report and an alarm note of one
+  // minute the note therefore stands, whichever arrives first: either it is the later of the
+  // two, or the report was made after it and says the same of the alarm.
   bool addDay(const DayMark &mark, uint16_t reportedDarkHours, uint8_t *changes) {
     *changes = 0;
     const DayMark *held = strip.newest();
@@ -733,7 +871,9 @@ struct ClientPanel {
       return false;
     }
     if (isNew) {
-      say(mark.end, reportedDarkHours);
+      if (mark.end > saidAt) {
+        say(mark.end, reportedDarkHours);
+      }
       *changes = dropChange();
     }
     return true;
@@ -742,21 +882,23 @@ struct ClientPanel {
   // The dropping out, after a new newest day: CHANGE_DROP_BEGAN, CHANGE_DROP_ENDED or 0.
   uint8_t dropChange() {
     uint8_t shortDays = 0;
-    uint8_t darkDays = 0;
+    uint8_t alarmDays = 0;
     uint8_t goodDays = 0;
     if (usualSunMin == 0) {
       // With nothing usual yet (0), no day is short.
       const uint16_t usual = strip.usualSunMin();
-      strip.lastDays(usual, &shortDays, &darkDays, &goodDays);
-      // Days without any sun are the alarm's to report, not this rule's.
-      if (shortDays - darkDays >= DROP_DAYS) {
+      strip.lastDays(usual, &shortDays, &alarmDays, &goodDays);
+      // Days in which the sun cannot have been steady are the alarm's to report, not this
+      // rule's. Every other short day counts, also one with so little sun that it is a day
+      // without (darkDay()): the alarm does not come while the sun is steady once a day.
+      if (shortDays - alarmDays >= DROP_DAYS) {
         usualSunMin = usual;
         owed |= OWED_DROP;
         return CHANGE_DROP_BEGAN;
       }
       return 0;
     }
-    strip.lastDays(usualSunMin, &shortDays, &darkDays, &goodDays);
+    strip.lastDays(usualSunMin, &shortDays, &alarmDays, &goodDays);
     if (goodDays >= DROP_DAYS) {
       usualSunMin = 0;
       owed &= (uint8_t)~OWED_DROP;
@@ -801,13 +943,36 @@ inline uint32_t lastHeard(const ClientPanel &panel) {
   return panel.saidAt > dayEnd ? panel.saidAt : dayEnd;
 }
 
-// A panel the server has not heard of for this long is the stale-client check's to report: the
-// daily email leaves it out, and the site page shows its badge as old.
+// A panel the server has not heard of for this long is old: the daily email leaves it out, and
+// the site page shows its badge as old. That its client went quiet is the stale-client check's
+// to report, which goes by the client's sensor records: of a client that has none (a solar
+// charger and nothing else) only these two tell.
 static const uint32_t FRESH_SEC = 48UL * 3600UL;
 
 // `now` is the server's clock, 0 when it has none: then nothing counts as old.
 inline bool fresh(const ClientPanel &panel, double now) {
   return now <= 0.0 || now - (double)lastHeard(panel) <= (double)FRESH_SEC;
+}
+
+// In a full table of panels: whether `held`, the panel that the server heard of longest ago,
+// gives way to a client that the table does not hold and that the server hears of at `at`: the
+// end of the day that the client's daily report carries. It does when the server had not heard
+// of it for more than FRESH_SEC before that. A panel that still reports keeps its days.
+// For a client's alarm note the server gives 0 as `at`, at which no panel gives way. It takes
+// the alarm notes ahead of the daily reports that wait, so after a day or more without a link
+// an alarm note would be held against a table that those reports had not yet brought up to
+// date, and a panel whose reports were among them would give way.
+// The rule cannot tell a silence of every panel at once from panels that went quiet. After more
+// than FRESH_SEC in which the server heard of none of them (a route that failed, a carrier that
+// was down for every site), all count as quiet: the first report of a client that the table
+// does not hold then takes a place, and the panel that gave way can take the next one's with
+// its own report, on through that day's reports.
+// Were the one heard of longest ago to give way whatever its age, a single note of one client
+// too many would take the place of the panel whose report is due next, that panel's report the
+// place of the one due after it, and so on: within a day every panel would have lost its days.
+inline bool givesWayTo(const ClientPanel &held, uint32_t at) {
+  const uint32_t heard = lastHeard(held);
+  return at > heard && at - heard > FRESH_SEC;
 }
 
 // The time a note of the client stands for, UTC seconds: its own ("t", the client's clock to the
@@ -1017,9 +1182,11 @@ inline unsigned readClientLines(FILE *fp, char *buf, size_t bufSize, Take take, 
 // ---------------------------------------------------------------------------------------------
 
 // What a note of a client brings of its panel when it arrives at the server: the day of a daily
-// report with what the report says of the alarm, or what an alarm note says.
+// report with what the report says of the alarm, or what an alarm note says. And what the server
+// itself does to a client's panel: it removes the client, with all it holds of it.
 static const uint8_t ARRIVAL_DAY = 1;   // `day`, and `hours` without sun as its report says them
 static const uint8_t ARRIVAL_SAID = 2;  // an alarm note of the time `day.end`: `hours` without sun
+static const uint8_t ARRIVAL_GONE = 3;  // the client was removed: its panel goes from the table
 
 struct Arrival {
   char uid[CLIENT_ID_MAX + 1];  // the client
@@ -1042,8 +1209,9 @@ inline bool arrivalOf(const char *uid, uint8_t kind, const DayMark &day, uint16_
 }
 
 // An arrival, into its client's panel: the day by addDay(), with its `changes`, or what was said
-// by say(). False when nothing of it is kept: a day older than all the days held, something said
-// before what is held, or an arrival of no kind.
+// by say(). False when nothing of it is kept: a day older than all the days of a strip that is
+// full, something said before what is held, or an arrival of no kind. A removal (ARRIVAL_GONE)
+// is none for a panel: the server drops the client's entry when its turn comes.
 inline bool takeArrival(const Arrival &arrival, ClientPanel *panel, uint8_t *changes) {
   *changes = 0;
   if (arrival.kind == ARRIVAL_DAY) {
@@ -1061,15 +1229,28 @@ inline bool takeArrival(const Arrival &arrival, ClientPanel *panel, uint8_t *cha
 // there; on top of the file's days the same day may be one that came late, or one that is held
 // already, which says nothing of the alarm and begins or ends nothing. And what two arrivals do
 // depends on their order: a day that came late is not looked at for the dropping out, and of two
-// things said of the alarm for the same minute the one that arrived last stands. Two panels put
-// together afterwards cannot give that back. So until the file is read or given up nothing is
+// alarm notes for the same minute the one that arrived last stands. Two panels put together
+// afterwards cannot give that back. So until the file is read or given up nothing is
 // taken: the arrivals wait here, and are then taken in their order (takeArrival()). Each then
 // finds the panel as it would have found it at a server that had read the file at its start,
 // and leaves it so. When the server tells what a day began is another matter, and its own.
 //
-// ARRIVALS_MAX of them wait at the most. One more has the oldest give way: its day is then
-// missing from its client's days, as that of a report lost on the way is, and what its alarm
-// note said is said again by the client's next daily report.
+// A client that the server removes meanwhile waits here as well, in its turn (ARRIVAL_GONE). What
+// arrived of it before goes with its panel then, and what arrives after begins a panel anew.
+// And in a table that is full, a day of a client without a panel has another client's panel
+// give way when the server had not heard of that panel for more than two days before the day's
+// end, and is not kept otherwise (givesWayTo()); an alarm note of such a client is not kept
+// there. Which of the two a day does, and which panel gives way, depends on what was taken
+// before it, removals too.
+//
+// ARRIVALS_MAX of them wait at the most. One more has the oldest day or alarm note give way: its
+// day is then missing from its client's days, as that of a report lost on the way is, and what
+// its alarm note said is said again by the client's next daily report that carries the panel's
+// day, or else by its next alarm note. A removal gives way only when nothing but removals
+// waits: nothing would say it again. Once any gave way (dropped()), the table that the rest is
+// taken into lacks reports of its own panels until their clients report again. So the server
+// then has no panel of a full table give way to a day that ends within FRESH_SEC of what it had
+// heard by then: a day that waited, or one that arrives in the two days after.
 // Zeroed it is empty, and it has no constructor (see Strip).
 static const uint8_t ARRIVALS_MAX = 40;
 
@@ -1084,11 +1265,19 @@ class Arrivals {
   // How many gave way to a newer one since clear() (capped at 0xFFFF).
   uint16_t dropped() const { return dropped_; }
 
-  // Puts an arrival last. True when the oldest had to give way to it.
+  // Puts an arrival last. True when one that waited had to give way to it: the oldest that is
+  // not a removal, or the oldest when all are.
   bool add(const Arrival &arrival) {
     const bool full = count_ == ARRIVALS_MAX;
     if (full) {
-      memmove(&held_[0], &held_[1], (size_t)(ARRIVALS_MAX - 1) * sizeof(Arrival));
+      uint8_t out = 0;
+      while (out < count_ && held_[out].kind == ARRIVAL_GONE) {
+        ++out;
+      }
+      if (out == count_) {
+        out = 0;
+      }
+      memmove(&held_[out], &held_[out + 1], (size_t)(count_ - 1 - out) * sizeof(Arrival));
       --count_;
       if (dropped_ < 0xFFFF) {
         ++dropped_;
@@ -1098,25 +1287,19 @@ class Arrivals {
     return full;
   }
 
-  // The arrivals of a client go, the others keep their order: for a client that is removed, whose
-  // panel they would bring back. How many there were.
-  uint8_t forget(const char *uid) {
-    if (uid == nullptr) {
-      return 0;
-    }
-    uint8_t kept = 0;
-    for (uint8_t i = 0; i < count_; ++i) {
-      if (strcmp(held_[i].uid, uid) == 0) {
-        continue;
+  // The kind of what waits last of the client, 0 when nothing of it waits. It tells what a
+  // removal of the client that came now would find here: ARRIVAL_GONE, a removal of it waits
+  // already and nothing of it arrived since; a day or an alarm note, something to take away.
+  uint8_t lastOf(const char *uid) const {
+    uint8_t kind = 0;
+    if (uid != nullptr) {
+      for (uint8_t i = 0; i < count_; ++i) {
+        if (strcmp(held_[i].uid, uid) == 0) {
+          kind = held_[i].kind;
+        }
       }
-      if (kept != i) {
-        held_[kept] = held_[i];
-      }
-      ++kept;
     }
-    const uint8_t gone = (uint8_t)(count_ - kept);
-    count_ = kept;
-    return gone;
+    return kind;
   }
 
  private:
@@ -1263,8 +1446,8 @@ inline void describeAlert(const Alert &alert, const char *site, float batteryVol
 // Hours with one decimal, from minutes: 266 gives 4 and 4 (4.4 h).
 inline unsigned hoursTenths(uint16_t minutes) { return ((unsigned)minutes * 10U + 30U) / 60U; }
 
-// What the panel's days say that needs a look, for the daily email and the site page. False, and
-// an empty text, when nothing does.
+// What the panel's days say that needs a look, for the daily email. False, and an empty text,
+// when nothing does. (The site page makes its badge of writeStatus(), in words of its own.)
 inline bool describeAttention(const ClientPanel &panel, char *out, size_t size) {
   if (size == 0) {
     return false;
@@ -1275,10 +1458,22 @@ inline bool describeAttention(const ClientPanel &panel, char *out, size_t size) 
     case STATUS_NO_SUN:
       snprintf(out, size, "no sun on the solar panel for %u h", (unsigned)panel.darkHours);
       return true;
-    case STATUS_DARK_DAY:
-      snprintf(out, size, "no sun on the solar panel in the last day (it read %u.%u V at most)",
-               (unsigned)(newest->maxVTenths / 10U), (unsigned)(newest->maxVTenths % 10U));
+    case STATUS_DARK_DAY: {
+      // Under half an hour of sun (DARK_DAY_SUN_MIN), per 24 hours covered: the minutes, when
+      // there were any. Such a day can count toward a dropping out, whose email alert gives its
+      // sun as a figure ("0.3 h in the last day", for 20 minutes): "no sun" here would not go
+      // with that. (The alert rounds to tenths of an hour, so one or two minutes are its 0.0 h.)
+      // The site page's badge gives the minutes as well (panelBadge() in the server's page).
+      const unsigned sun = sunPerDay(*newest);
+      if (sun > 0) {
+        snprintf(out, size, "only %u min of sun on the solar panel in the last day (it read %u.%u V at most)", sun,
+                 (unsigned)(newest->maxVTenths / 10U), (unsigned)(newest->maxVTenths % 10U));
+      } else {
+        snprintf(out, size, "no sun on the solar panel in the last day (it read %u.%u V at most)",
+                 (unsigned)(newest->maxVTenths / 10U), (unsigned)(newest->maxVTenths % 10U));
+      }
       return true;
+    }
     case STATUS_DROPPING: {
       const unsigned usual = hoursTenths(panel.usualSunMin);
       if (judged(*newest)) {

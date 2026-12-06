@@ -114,11 +114,31 @@ checkBadge('(d) dropping out, last day not judged', badge, { st: 'drop', at: REC
            'The solar panel shows sun for much less of the day than is usual for it.' +
            ' 13.8 h of sun a day is usual for it.' + FIGURES);
 
-// (e) a day without sun, which the client's alarm has not (or not yet) reported
-checkBadge('(e) no sun in the last day', badge, { st: 'darkDay', at: RECENT, sun: 3, v: 10.4, w: 0, usual: 829 },
+// (e) a day without sun, which the client's alarm has not (or not yet) reported. Such a day is
+// one with under half an hour of sun: the badge gives the minutes when there were any, as the
+// daily email's line does. A day of 20 minutes can count toward a dropping out, whose email
+// gives its sun as 0.3 h: "no sun" would not go with that.
+checkBadge('(e) no sun in the last day', badge, { st: 'darkDay', at: RECENT, sun: 0, v: 10.4, w: 0, usual: 829 },
            'Panel: no sun last day', 'var(--danger)',
            'Under half an hour of sun on the solar panel in its last day.' +
            ' In its last day it read 10.4 V at most and gave 0.0 W at best.');
+checkBadge('(e) three minutes of sun in the last day', badge, { st: 'darkDay', at: RECENT, sun: 3, v: 10.4, w: 0, usual: 829 },
+           'Panel: 3 min sun last day', 'var(--danger)',
+           'Under half an hour of sun on the solar panel in its last day: 3 min.' +
+           ' In its last day it read 10.4 V at most and gave 0.0 W at best.');
+checkBadge('(e) twenty minutes of sun in the last day', badge, { st: 'darkDay', at: RECENT, sun: 20, v: 18.5, w: 3.1, usual: 829 },
+           'Panel: 20 min sun last day', 'var(--danger)',
+           'Under half an hour of sun on the solar panel in its last day: 20 min.' +
+           ' In its last day it read 18.5 V at most and gave 3.1 W at best.');
+// The minutes are always there for such a day (it is one that was judged). Without them the
+// badge says no more than it knows.
+checkBadge('(e) a day without sun and without its minutes', badge, { st: 'darkDay', at: RECENT, v: 10.4, w: 0 },
+           'Panel: no sun last day', 'var(--danger)',
+           'Under half an hour of sun on the solar panel in its last day.' +
+           ' In its last day it read 10.4 V at most and gave 0.0 W at best.');
+checkBadge('(g) an old day with a few minutes', badge, { st: 'darkDay', at: NOW - 400000, sun: 20, v: 18.5, w: 3.1 },
+           'Panel: no recent day', 'var(--muted)',
+           'Nothing heard of the solar panel since T' + (NOW - 400000) + '. Before that: Panel: 20 min sun last day.');
 
 // (f) the client's alarm: with the last day's figures, and before any day
 checkBadge('(f) no sun, alarm on', badge, { st: 'noSun', at: RECENT, h: 31, sun: 3, v: 0.2, w: 0, usual: 829 },

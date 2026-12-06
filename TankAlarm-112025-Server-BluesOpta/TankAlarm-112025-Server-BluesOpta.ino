@@ -1440,6 +1440,10 @@ static bool gPanelDaysTaken = false;
 static uint8_t gPanelDaysLoadTries = 0;         // tries so far that could not read the file whole
 static unsigned long gPanelDaysLoadMillis = 0;  // when it was last tried
 #define PANEL_DAYS_LOAD_TRIES 6
+// Reports that waited for the file of panel days were dropped, as more waited than gPanelWaiting
+// holds, and the table lacks them: no panel of a full table gives way to a day that ends by
+// this time (UTC seconds; 0 when none was dropped). In RAM only. See settlePanelDays().
+static uint32_t gPanelDaysLackUntil = 0;
 // An alert email about a panel that the Notecard did not take is owed, and tried again this long
 // after the last try. See retryOwedPanelAlerts().
 static unsigned long gPanelAlertTryMillis = 0;
@@ -2572,7 +2576,7 @@ if(els.refreshSelectedBtn)els.refreshSelectedBtn.addEventListener('click',()=>{i
 </script></body></html>)HTML";
 
 static const char SITE_CONFIG_HTML[] PROGMEM = R"HTML(<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Site Configuration - TankAlarm</title><link rel="stylesheet" href="/style.css"><style>.site-title{font-size:1.5rem;font-weight:700;margin:0;}.site-subtitle{color:var(--muted);font-size:0.9rem;margin-top:4px;}.client-grid{display:grid;gap:16px;margin-top:16px;}.client-card{background:var(--card-bg);border:1px solid var(--card-border);border-radius:8px;padding:16px;}.client-card.has-alarm{border-left:4px solid var(--danger);}.client-header{display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:12px;}.client-name{font-weight:600;font-size:1.05rem;}.client-uid{font-family:monospace;font-size:0.8rem;color:var(--muted);margin-top:2px;}.sensor-list{display:grid;gap:8px;}.sensor-row{display:flex;justify-content:space-between;align-items:center;padding:8px 12px;background:var(--bg);border-radius:6px;font-size:0.9rem;}.sensor-row.alarm{background:rgba(220,38,38,0.08);}.sensor-level{font-weight:600;font-size:1.1rem;}.sensor-status{font-size:0.85rem;}.uid-table{width:100%;border-collapse:collapse;margin-top:12px;font-size:0.9rem;}.uid-table th,.uid-table td{padding:8px 12px;text-align:left;border-bottom:1px solid var(--card-border);}.uid-table th{font-weight:600;color:var(--muted);font-size:0.8rem;text-transform:uppercase;}.uid-table td code{font-size:0.85rem;cursor:pointer;}.uid-table td code:hover{color:var(--accent);}.copy-toast{position:fixed;bottom:20px;left:50%;transform:translateX(-50%);background:#10b981;color:#fff;padding:8px 16px;border-radius:6px;font-size:0.85rem;opacity:0;transition:opacity 0.3s;pointer-events:none;}.copy-toast.show{opacity:1;}</style></head><body data-theme="light"><header><div class="bar"><div class="brand">TankAlarm</div><div class="header-actions"><button class="pause-btn" id="pauseBtn" aria-label="Resume data flow" style="display:none">Unpause</button><a class="pill secondary" href="/">Dashboard</a><a class="pill" href="/client-console">Client Console</a><a class="pill secondary" href="/historical">History</a><a class="pill secondary" href="/contacts">Contacts</a><a class="pill secondary" href="/server-settings">Server Settings</a><button class="pill secondary" onclick="fetch('/api/logout',{method:'POST'}).finally(()=>{localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login'})">Logout</button></div></div></header><main><div class="card"><div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px;"><div><h1 class="site-title" id="siteTitle">Loading...</h1><p class="site-subtitle" id="siteSubtitle"></p></div><div style="display:flex;gap:8px;flex-wrap:wrap;"><button id="addClientBtn" class="pill">+ Add Client</button><button id="backBtn" class="pill secondary" onclick="window.location.href='/client-console'">Back to Console</button></div></div></div><div class="card"><h2 style="margin-top:0;">Client Devices</h2><div id="clientGrid" class="client-grid"><div class="empty-state">Loading site data...</div></div></div><div class="card"><h2 style="margin-top:0;">Client UID Quick Reference</h2><p style="color:var(--muted);font-size:0.9rem;margin-bottom:8px;">Click any UID to copy it. Use these UIDs for relay target configuration.</p><table class="uid-table"><thead><tr><th>Device Label</th><th>Client UID</th><th>Sensors</th><th>Firmware</th><th>Status</th></tr></thead><tbody id="uidTableBody"></tbody></table></div></main><div id="toast"></div><div class="copy-toast" id="copyToast">UID copied to clipboard</div>)HTML" R"HTML(<script>(async ()=>{const token=localStorage.getItem('tankalarm_token');const _s=localStorage.getItem('tankalarm_session');if(!token||!_s){window.location.href='/login?redirect='+encodeURIComponent(window.location.pathname);return;}const _F=window.fetch;window.fetch=function(u,o){if(!o)o={};if(!o.headers)o.headers={};if(o.headers instanceof Headers)o.headers.set('X-Session',_s);else o.headers['X-Session']=_s;return _F.call(window,u,o).then(function(r){if(r.status===401){localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login?reason=expired';}return r;});};async function _ckSess(){const sid=localStorage.getItem('tankalarm_session');if(!sid){window.location.href='/login?reason=expired';return;}try{const r=await fetch('/api/session/check');const d=await r.json();if(!d.valid){localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login?reason=expired';}}catch(e){}}document.addEventListener('visibilitychange',()=>{if(!document.hidden)_ckSess();});setInterval(_ckSess,30000);function escapeHtml(s){if(!s)return'';return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#039;');}function otaBadge(c){if(!c||!c.otaState||c.otaState==='ok')return '';var col=c.otaState==='pending'?'#f59e0b':'#dc2626';var tgt=c.expectedFw?'&rarr;v'+escapeHtml(c.expectedFw):'';return ' <span title="'+escapeHtml(c.otaDetail||'')+'" style="background:'+col+';color:#fff;padding:1px 5px;border-radius:3px;font-size:0.7rem;white-space:nowrap;">OTA '+escapeHtml(c.otaState)+tgt+'</span>';}
-function panelBadge(c){if(!c||!c.pan)return '';var p=c.pan;var hrs=function(m){return (m/60).toFixed(1)+' h';};var fig=p.v===undefined?'':' In its last day it read '+p.v.toFixed(1)+' V at most and gave '+p.w.toFixed(1)+' W at best.';var usual=p.usual?' '+hrs(p.usual)+' of sun a day is usual for it.':'';var m;if(p.st==='noSun')m=['Panel: NO SUN '+p.h+' h','var(--danger)','No steady sun on the solar panel for '+p.h+' hours of readings.'+fig];else if(p.st==='darkDay')m=['Panel: no sun last day','var(--danger)','Under half an hour of sun on the solar panel in its last day.'+fig];else if(p.st==='drop')m=['Panel: dropping out','#f59e0b','The solar panel shows sun for much less of the day than is usual for it'+(p.sun===undefined?'.':': '+hrs(p.sun)+' in its last day.')+usual+fig];else if(p.st==='ok'&&p.sun===undefined)m=['Panel: not judged','var(--muted)','Readings covered under 20 hours of the last day of the solar panel, too little to judge it.'+fig];else if(p.st==='ok')m=['Panel OK','#10b981','Sun on the solar panel for '+hrs(p.sun)+' in its last day.'+usual+fig];else return '';if(p.at&&Date.now()/1000-p.at>172800)m=['Panel: no recent day','var(--muted)','Nothing heard of the solar panel since '+formatEpoch(p.at)+'. Before that: '+m[0]+'.'];return ' <span title="'+escapeHtml(m[2])+'" style="font-size:0.7rem;color:'+m[1]+';margin-left:8px;padding:1px 6px;border:1px solid '+m[1]+';border-radius:3px;white-space:nowrap;">'+escapeHtml(m[0])+'</span>';}
+function panelBadge(c){if(!c||!c.pan)return '';var p=c.pan;var hrs=function(m){return (m/60).toFixed(1)+' h';};var fig=p.v===undefined?'':' In its last day it read '+p.v.toFixed(1)+' V at most and gave '+p.w.toFixed(1)+' W at best.';var usual=p.usual?' '+hrs(p.usual)+' of sun a day is usual for it.':'';var m;if(p.st==='noSun')m=['Panel: NO SUN '+p.h+' h','var(--danger)','No steady sun on the solar panel for '+p.h+' hours of readings.'+fig];else if(p.st==='darkDay')m=[p.sun>0?'Panel: '+p.sun+' min sun last day':'Panel: no sun last day','var(--danger)','Under half an hour of sun on the solar panel in its last day'+(p.sun>0?': '+p.sun+' min.':'.')+fig];else if(p.st==='drop')m=['Panel: dropping out','#f59e0b','The solar panel shows sun for much less of the day than is usual for it'+(p.sun===undefined?'.':': '+hrs(p.sun)+' in its last day.')+usual+fig];else if(p.st==='ok'&&p.sun===undefined)m=['Panel: not judged','var(--muted)','Readings covered under 20 hours of the last day of the solar panel, too little to judge it.'+fig];else if(p.st==='ok')m=['Panel OK','#10b981','Sun on the solar panel for '+hrs(p.sun)+' in its last day.'+usual+fig];else return '';if(p.at&&Date.now()/1000-p.at>172800)m=['Panel: no recent day','var(--muted)','Nothing heard of the solar panel since '+formatEpoch(p.at)+'. Before that: '+m[0]+'.'];return ' <span title="'+escapeHtml(m[2])+'" style="font-size:0.7rem;color:'+m[1]+';margin-left:8px;padding:1px 6px;border:1px solid '+m[1]+';border-radius:3px;white-space:nowrap;">'+escapeHtml(m[0])+'</span>';}
 function solarBadge(c){if(!c||!c.sol)return '';var s=c.sol;var color,label,tooltip='';if(!s.init){color='var(--danger)';label='RS-485 init FAIL';tooltip='Modbus library failed to initialize at boot. Check serial log.';}else if(s.ok&&s.last){color='#10b981';label='RS-485 OK';tooltip='Comm healthy. '+(s.spv?'Setpoints verified.':'Setpoints not yet read.')+(s.ever?' Link has succeeded since boot.':'');}else if(s.ok&&!s.last){color='#f59e0b';label='RS-485 last poll FAIL';tooltip='Last single poll failed but 5-poll smoothing still up. '+(s.err?'Err='+s.err:'')+(s.resMs?' ('+s.resMs+'ms)':'');}else{color='var(--danger)';if(!s.ever){label='RS-485 NEVER OK';tooltip='No successful poll since boot. '+(s.spv?'':'Setpoints not read. ')+(s.err?'Err='+s.err:'')+(s.maddr?' reg=0x'+s.maddr.toString(16):'');}else{label='RS-485 DOWN'+(s.lastOkS?' '+s.lastOkS+'s':'');tooltip='Link down. '+(s.err?'Err='+s.err:'')+(s.resMs?' ('+s.resMs+'ms)':'')+(s.impl?' [value implausible]':'');}}return ' <span title="'+escapeHtml(tooltip)+'" style="font-size:0.7rem;color:'+color+';margin-left:8px;padding:1px 6px;border:1px solid '+color+';border-radius:3px;white-space:nowrap;">'+escapeHtml(label)+'</span>';}async function expectUpdate(uid){const v=prompt('Expected firmware version for this client (leave blank to use the server build):');if(v===null)return;try{const r=await fetch('/api/ota/expect',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({client:uid,version:(v||'').trim()})});const t=await r.text();showToast(t||(r.ok?'Expectation set':'Failed'),!r.ok);if(r.ok)setTimeout(loadSiteData,500);}catch(e){showToast('Request failed',true);}}function formatNumber(v){return(typeof v==='number'&&isFinite(v))?v.toFixed(1):'--';}function formatEpoch(e){if(!e)return'--';const d=new Date(e*1000);if(isNaN(d.getTime()))return'--';return d.toLocaleString(undefined,{year:'numeric',month:'numeric',day:'numeric',hour:'numeric',minute:'2-digit',hour12:true});}function getQueryParam(n){return new URLSearchParams(window.location.search).get(n)||'';}const siteName=getQueryParam('site');if(!siteName){document.getElementById('siteTitle').textContent='No site specified';document.getElementById('clientGrid').innerHTML='<div class="empty-state">Use ?site=SiteName in the URL or navigate from the Client Console.</div>';return;}document.getElementById('siteTitle').textContent=siteName;document.title=siteName+' - Site Configuration';document.getElementById('addClientBtn').addEventListener('click',()=>{window.location.href='/config-generator?site='+encodeURIComponent(siteName);});function showToast(msg,isErr){const t=document.getElementById('toast');t.textContent=msg;t.style.background=isErr?'#dc2626':'#0284c7';t.classList.add('show');setTimeout(()=>t.classList.remove('show'),2500);}function copyUid(uid){navigator.clipboard.writeText(uid).then(()=>{const ct=document.getElementById('copyToast');ct.classList.add('show');setTimeout(()=>ct.classList.remove('show'),1500);}).catch(()=>{showToast('Copy failed',true);});}window.copyUid=copyUid;)HTML" R"HTML(async function loadSiteData(){try{const r=await fetch('/api/clients?summary=1');if(!r.ok)throw new Error('Failed to fetch');const raw=await r.json();const srv=raw.srv||{};const allClients=(raw.cs||[]).map(c=>({uid:c.c||'',site:c.s||'Unknown Site',label:c.n||'',sensorIndex:c.k||'',alarm:!!c.a,alarmType:c.at||'',lastUpdate:c.u||0,currentValue:c.l,sensorMa:c.ma,vinVoltage:c.v,vinVoltageEpoch:c.ve,firmwareVersion:c.fv||'',otaState:c.os||'',expectedFw:c.efv||'',otaDetail:c.od||'',sol:c.sol||null,pan:c.pan||null,sensorCount:c.tc||1,sensors:(c.ts||[]).map(t=>({label:t.n||'',sensorIndex:t.k||'',userNumber:t.un||0,currentValue:t.l,alarm:!!t.a,alarmType:t.at||'',lastUpdate:t.u||0,sensorType:t.st||'',objectType:t.ot||'',measurementUnit:t.mu||'',contents:t.ct||'',change24h:t.d,fault:t.flt||'',sensorMa:t.ma}))}));const siteClients=allClients.filter(c=>c.site===siteName);const uniqueMap=new Map();siteClients.forEach(c=>{if(!uniqueMap.has(c.uid)){uniqueMap.set(c.uid,{uid:c.uid,label:c.label,alarm:false,vinVoltage:c.vinVoltage,vinVoltageEpoch:c.vinVoltageEpoch,firmwareVersion:c.firmwareVersion,otaState:c.otaState,expectedFw:c.expectedFw,otaDetail:c.otaDetail,sol:c.sol||null,pan:c.pan||null,sensors:[]});}const entry=uniqueMap.get(c.uid);if(c.sensors&&c.sensors.length){c.sensors.forEach(t=>entry.sensors.push(t));}else{entry.sensors.push({label:c.label||'',sensorIndex:c.sensorIndex,currentValue:c.currentValue,alarm:c.alarm,alarmType:c.alarmType,lastUpdate:c.lastUpdate,objectType:'',measurementUnit:'',contents:''});}if(c.alarm)entry.alarm=true;entry.sensors.forEach(t=>{if(t.alarm)entry.alarm=true;});});const clients=Array.from(uniqueMap.values());document.getElementById('siteSubtitle').textContent=clients.length+' client device'+(clients.length===1?'':'s')+' at this site';renderClients(clients);renderUidTable(clients);}catch(e){console.error(e);document.getElementById('clientGrid').innerHTML='<div class="empty-state">Error loading site data.</div>';}}function objectTypeLabel(ot){const map={tank:'Tank',gas:'Gas Monitor',engine:'Engine',pump:'Pump',flow:'Flow Meter'};return map[ot]||'Sensor';}function sensorDisplayName(t){const ot=t.objectType||'';const lbl=t.label||objectTypeLabel(ot);return lbl+(t.userNumber?' #'+t.userNumber:'');}function unitLabel(mu,ot){const abr={inches:'in',psi:'psi',rpm:'rpm',gpm:'gpm'};if(mu){const k=mu.toLowerCase();return abr[k]||mu;}if(ot==='gas')return'psi';if(ot==='rpm')return'rpm';if(ot==='flow')return'gpm';return'in';}function renderClients(clients){const grid=document.getElementById('clientGrid');grid.innerHTML='';if(!clients.length){grid.innerHTML='<div class="empty-state">No client devices found at this site.</div>';return;})HTML" R"HTML(clients.forEach(client=>{const card=document.createElement('div');card.className='client-card'+(client.alarm?' has-alarm':'');let tanksHtml='';client.sensors.forEach(t=>{const alarmClass=t.alarm?' alarm':'';const statusHtml=t.alarm?`<span class="sensor-status" style="color:var(--danger);font-weight:600;">ALARM: ${escapeHtml(t.alarmType)}</span>`:'<span class="sensor-status status-ok">Normal</span>';const mu=unitLabel(t.measurementUnit,t.objectType);const changeHtml=(typeof t.change24h==='number')?`<span style="font-size:0.8rem;color:var(--muted);">${t.change24h>=0?'+':''}${t.change24h.toFixed(1)} ${mu}/24h</span>`:'';const contentsHtml=t.contents?`<span style="font-size:0.8rem;color:var(--muted);margin-left:6px;">(${escapeHtml(t.contents)})</span>`:'';tanksHtml+=`<div class="sensor-row${alarmClass}"><div><strong>${escapeHtml(sensorDisplayName(t))}</strong>${contentsHtml} ${changeHtml}</div><div style="text-align:right;">${t.fault?`<span class="sensor-level" style="color:var(--danger);">FAULT</span> <small style="color:var(--danger);">${escapeHtml(t.fault)}</small>`:`<span class="sensor-level">${t.sensorType==='digital'?(t.currentValue>0.5?'ON':'OFF'):formatNumber(t.currentValue)}</span> <small style="color:var(--muted)">${t.sensorType==='digital'?'':mu}</small>${(typeof t.sensorMa==='number'&&t.sensorMa>0)?`<div style="font-size:0.75rem;color:var(--muted);">${t.sensorMa.toFixed(2)} mA</div>`:''}`}<div style="font-size:0.8rem;color:var(--muted);">${formatEpoch(t.lastUpdate)}</div></div></div>`;});const voltageHtml=(typeof client.vinVoltage==='number'&&client.vinVoltage>=6.0)?`<span style="font-size:0.85rem;color:var(--muted);">VIN: ${client.vinVoltage.toFixed(2)}V</span>`:'';const versionHtml=client.firmwareVersion?`<span style="font-size:0.75rem;color:var(--muted);margin-left:8px;background:var(--chip);padding:2px 6px;text-transform:lowercase;font-weight:600;">v${escapeHtml(client.firmwareVersion)}</span>`:'';card.innerHTML=`<div class="client-header"><div><div class="client-name" style="display:flex;align-items:center;flex-wrap:wrap;">${escapeHtml(client.label||'Client Device')}${versionHtml}${otaBadge(client)}${solarBadge(client)}${panelBadge(client)}</div><div class="client-uid">${escapeHtml(client.uid)}</div>${voltageHtml}</div><div style="display:flex;gap:6px;"><button class="pill secondary sc-edit" data-uid="${escapeHtml(client.uid)}" style="font-size:0.8rem;padding:4px 12px;">Edit Config</button><button class="pill secondary sc-expect" data-uid="${escapeHtml(client.uid)}" style="font-size:0.8rem;padding:4px 12px;">Expect Update</button><button class="pill secondary sc-remove" data-uid="${escapeHtml(client.uid)}" style="font-size:0.8rem;padding:4px 12px;color:var(--danger);border-color:var(--danger);">Remove Client</button></div></div><div class="sensor-list">${tanksHtml}</div>`;grid.appendChild(card);});}async function deleteClient(uid){if(!confirm('Remove client '+uid+' and all its sensor data? This action cannot be undone.'))return;try{const res=await fetch('/api/client',{method:'DELETE',headers:{'Content-Type':'application/json'},body:JSON.stringify({client:uid})});if(!res.ok){throw new Error(await res.text()||'Delete failed');}showToast('Client removed successfully');loadSiteData();}catch(err){showToast(err.message||'Failed to remove client',true);}}document.addEventListener('click',e=>{const el=e.target.closest('.sc-edit,.sc-expect,.sc-remove,.sc-uid');if(!el)return;const uid=el.dataset.uid||'';if(el.classList.contains('sc-edit'))window.location.href='/config-generator?uid='+encodeURIComponent(uid);else if(el.classList.contains('sc-expect'))expectUpdate(uid);else if(el.classList.contains('sc-remove'))deleteClient(uid);else copyUid(uid);});function renderUidTable(clients){const tbody=document.getElementById('uidTableBody');tbody.innerHTML='';if(!clients.length){tbody.innerHTML='<tr><td colspan="5" style="text-align:center;color:var(--muted);">No clients at this site.</td></tr>';return;}clients.forEach(client=>{const tr=document.createElement('tr');const hasAlarm=client.sensors.some(t=>t.alarm);const statusHtml=hasAlarm?'<span style="color:var(--danger);font-weight:600;">ALARM</span>':'<span class="status-ok">Normal</span>';tr.innerHTML=`<td>${escapeHtml(client.label||'Client Device')}</td><td><code class="sc-uid" data-uid="${escapeHtml(client.uid)}" title="Click to copy">${escapeHtml(client.uid)}</code></td><td>${client.sensors.length}</td><td>${escapeHtml(client.firmwareVersion?'v'+client.firmwareVersion:'--')}${otaBadge(client)}</td><td>${statusHtml}</td>`;tbody.appendChild(tr);});}loadSiteData();setInterval(loadSiteData,30000);})();</script></body></html>)HTML";
 
 static void initializeStorage();
@@ -2723,8 +2727,10 @@ static void notePanelDay(const char *clientUid, const char *siteName, JsonObject
 static bool notePanelAlarm(const char *clientUid, JsonDocument &doc, double epoch, panelday::Alert *alert);
 static void addPanelsToDailyEmail(JsonDocument &doc, double now);
 static void addPanelStatus(JsonObject clientObj, const char *clientUid);
+static void addPanelsToClientList(JsonDocument &doc, JsonArray clientsArr);
 static PanelClient *findPanelClient(const char *clientUid);
-static PanelClient *findOrCreatePanelClient(const char *clientUid, const panelday::ClientPanel *fromFile = nullptr);
+static PanelClient *findOrCreatePanelClient(const char *clientUid, uint32_t heardAt,
+                                            const panelday::ClientPanel *fromFile = nullptr);
 static bool removePanelClient(const char *clientUid);
 static void holdPanelArrival(const panelday::Arrival &arrival);
 static PanelClient *takePanelArrival(const panelday::Arrival &arrival);
@@ -9259,7 +9265,14 @@ static void enableDfuMode() {
   saveHotTierSnapshot();
   saveClientConfigSnapshots();
   saveHistorySettings();
-  loadPanelDays();  // a last try at a file of panel days that is still to be taken up: it is not written before
+  // A last try at a file of panel days that is still to be taken up: it is not written before,
+  // and what waits for it would be lost with the restart. This try is not one of
+  // loadPanelDays()'s. A file that does not read whole now is left as it is: the server that
+  // starts next has all its tries at it, where giving it up here would lose the lines not read,
+  // two weeks of days, for what waited in these minutes.
+  if (!gPanelDaysTaken && readPanelDays()) {
+    settlePanelDays();
+  }
   savePanelDaysIfDirty(true);
 
 #if defined(TANKALARM_DFU_MCUBOOT)
@@ -10768,9 +10781,6 @@ static void sendClientDataJson(EthernetClient &client, const String &query) {
         if (meta->signalRat[0] != '\0') sigObj["rat"] = meta->signalRat;
         sigObj["epoch"] = meta->signalEpoch;
       }
-      // The solar panel, for its badge: no sun, a day without sun, dropping out or OK, with
-      // the newest day's figures (panelday::writeStatus()).
-      addPanelStatus(clientObj, rec.clientUid);
       // Fix 14 (v2.0.53): Solar/RS-485 telemetry mirror. Emitted whenever any solar
       // field has been seen since server boot. Dashboard renders a status indicator
       // and tooltip from this sub-object.
@@ -10931,11 +10941,6 @@ static void sendClientDataJson(EthernetClient &client, const String &query) {
       JsonObject clientObj = clientsArr.add<JsonObject>();
       clientObj["c"] = snap.uid;
       clientObj["s"] = snap.site;
-      // Its solar panel all the same: a client sends its panel's days and alarms whether or not
-      // the server holds a sensor record of it (it holds none of a client set up without
-      // monitors, or once it has pruned the client's records), and without this the client's
-      // card would show no badge while its panel alarm is on.
-      addPanelStatus(clientObj, snap.uid);
       clientObj["a"] = false;
       clientObj["u"] = 0.0;
       clientObj["tc"] = 0;
@@ -10949,6 +10954,8 @@ static void sendClientDataJson(EthernetClient &client, const String &query) {
       respondStatus(client, 500, F("Client data too large"));
       return;
     }
+    // The solar panels' badges, last of all: the list is whole, and they must not cost it.
+    addPanelsToClientList(doc, clientsArr);
     respondJson(client, doc);
     return;
   }
@@ -10989,6 +10996,8 @@ static void sendClientDataJson(EthernetClient &client, const String &query) {
     return;
   }
 
+  // The solar panels' badges, last of all: the list is whole, and they must not cost it.
+  addPanelsToClientList(doc, clientsArr);
   respondJson(client, doc);
 }
 
@@ -13893,12 +13902,32 @@ static PanelClient *findPanelClient(const char *clientUid) {
 }
 
 // A client's panel in the table, with a new entry for a client that has none yet. Null for an id
-// that is not a client's. In a full table the panel that the server heard of longest ago gives
-// way: with more clients than the table holds, the ones that still report keep their days.
+// that is not a client's, and for a client that a full table has no room for.
+//
+// `heardAt` is when the server hears of the client by a day of its panel: the end of the day
+// that its daily report carries. For its alarm note it is 0, at which no panel gives way, and
+// so it is for a day while the table lacks reports that were dropped (takePanelArrival() says
+// why, for both). In a full table the panel that the server heard of longest ago gives way to
+// the client only when the server had not heard of that panel for more than two days before
+// then (panelday::givesWayTo()): its client went quiet or was taken out of service. Otherwise
+// the table has no room: the client gets no entry, nothing of its panel is kept, and the panels
+// in the table keep their days. (Were the panel heard of longest ago to give way whatever its
+// age, the first note of one client too many would take the place of the panel whose report is
+// due next, that report the place of the one due after it, and so on: within a day every panel
+// would have lost its days, and from then on each would hold a single day.) Of several that the
+// server heard of at the same time (clients that report at the same minute), the one with the
+// lowest id is the one to give way: which one it is must not depend on the order of the table,
+// which is another after a file that was read in more than one try (loadPanelDays()).
+//
 // `fromFile` is given for an entry that a line of the file asks for (readPanelDays()): the panel
-// as the file kept it. When the server heard of every panel in a full table later than of that
-// one, it is the line's own panel that gives way, and there is no entry for it (null).
-static PanelClient *findOrCreatePanelClient(const char *clientUid, const panelday::ClientPanel *fromFile) {
+// as the file kept it. The file's panels are all the server's own, and of more than the table
+// holds, those heard of last are kept, whatever their age: in a full table the line's panel is
+// one of those among which the one heard of longest ago gives way, lowest id first. When it is
+// the line's own, there is no entry for it (null). So of a file with more lines than the table
+// holds, the same panels are kept in whatever order its lines are read. `heardAt` is not looked
+// at then.
+static PanelClient *findOrCreatePanelClient(const char *clientUid, uint32_t heardAt,
+                                            const panelday::ClientPanel *fromFile) {
   PanelClient *found = findPanelClient(clientUid);
   if (found) {
     return found;
@@ -13912,11 +13941,27 @@ static PanelClient *findOrCreatePanelClient(const char *clientUid, const panelda
   } else {
     slot = &gPanelClients[0];
     for (uint8_t i = 1; i < gPanelClientCount; ++i) {
-      if (panelday::lastHeard(gPanelClients[i].panel) < panelday::lastHeard(slot->panel)) {
+      const uint32_t heard = panelday::lastHeard(gPanelClients[i].panel);
+      const uint32_t stalest = panelday::lastHeard(slot->panel);
+      if (heard < stalest || (heard == stalest && strcmp(gPanelClients[i].clientUid, slot->clientUid) < 0)) {
         slot = &gPanelClients[i];
       }
     }
-    const bool itself = fromFile != nullptr && panelday::lastHeard(*fromFile) <= panelday::lastHeard(slot->panel);
+    bool itself = false;
+    if (fromFile != nullptr) {
+      const uint32_t heard = panelday::lastHeard(*fromFile);
+      const uint32_t stalest = panelday::lastHeard(slot->panel);
+      itself = heard < stalest || (heard == stalest && strcmp(clientUid, slot->clientUid) < 0);
+    } else if (!panelday::givesWayTo(slot->panel, heardAt)) {
+      // Every panel in the table still reports. Nothing changes, so there is nothing to write.
+      Serial.print(F("WARNING: Panel days full ("));
+      Serial.print(MAX_CLIENT_METADATA);
+      Serial.print(F(") - those of "));
+      Serial.print(clientUid);
+      Serial.println(F(" are not kept"));
+      addServerSerialLog("Panel days not kept for a client (table full)", "warn", "panel");
+      return nullptr;
+    }
     Serial.print(F("WARNING: Panel days full ("));
     Serial.print(MAX_CLIENT_METADATA);
     Serial.print(F(") - dropping those of "));
@@ -13935,28 +13980,27 @@ static PanelClient *findOrCreatePanelClient(const char *clientUid, const panelda
 
 // A client's panel goes from the table, and from the file at its next write (the caller writes
 // it). True when the server held days or an alarm of the client.
-// While the file is still to be taken up, what waits for it of the client goes too: taken later,
-// it would bring the panel back. So would a line of the client in the file. An entry with
-// nothing in it therefore stands for the client until the file is settled: readPanelDays()
-// passes over the line of a client that has an entry, and settlePanelDays() removes the entry.
-// In a table that is full meanwhile that is not sure: there may be no room for one more entry,
-// and an entry with nothing in it is the first to give way to a line of the file
-// (findOrCreatePanelClient()). Nothing then stands for the client, and its line, if it is read
-// after that, brings its panel back.
+// While the file is still to be taken up, the removal waits its turn among what arrives
+// (holdPanelArrival()), and nothing is touched: the table may not have the client's line yet,
+// and what a day that arrived before the removal did to a full table has to be done before it.
+// settlePanelDays() carries it out. Until then the client's panel is as the file's lines read
+// so far have it. True then when the table holds something of the client or something of it
+// waits: whether the file has a line of it is not known yet. False, and nothing more waits, when
+// a removal of it waits already and nothing of it arrived since.
 static bool removePanelClient(const char *clientUid) {
   PanelClient *found = findPanelClient(clientUid);
   if (!gPanelDaysTaken) {
-    const bool waited = gPanelWaiting.forget(clientUid) > 0;
-    if (!found && gPanelClientCount < MAX_CLIENT_METADATA) {
-      found = findOrCreatePanelClient(clientUid);
+    const uint8_t last = gPanelWaiting.lastOf(clientUid);
+    if (last == panelday::ARRIVAL_GONE) {
+      return false;
     }
-    if (!found) {
-      return waited;
+    panelday::DayMark none;
+    memset(&none, 0, sizeof(none));
+    panelday::Arrival gone;
+    if (panelday::arrivalOf(clientUid, panelday::ARRIVAL_GONE, none, 0, &gone)) {
+      holdPanelArrival(gone);
     }
-    const bool had = !panelday::empty(found->panel);
-    memset(&found->panel, 0, sizeof(found->panel));
-    gPanelDaysDirty = true;
-    return had || waited;
+    return last != 0 || (found && !panelday::empty(found->panel));
   }
   if (!found) {
     return false;
@@ -14030,17 +14074,22 @@ static void notePanelDay(const char *clientUid, const char *siteName, JsonObject
 }
 
 // An arrival that comes while the file of panel days is still to be taken up waits for it
-// (gPanelWaiting). The table then lacks the days and the alarm that the arrival goes on top of,
-// and taken into an entry with nothing in it, it would say, begin or end something else than on
-// top of them. settlePanelDays() takes what waits, in the order it arrived. Until then the site
-// page and the daily email show a panel as the file's lines read so far have it, and what waits
-// is in RAM only: a restart before the file is settled loses it, as it loses a day whose write
-// failed. When more wait than gPanelWaiting holds, the oldest of them gives way.
+// (gPanelWaiting), and so does the removal of a client (removePanelClient()). The table then
+// lacks the days and the alarm that the arrival goes on top of, and taken into an entry with
+// nothing in it, it would say, begin or end something else than on top of them.
+// settlePanelDays() takes what waits, in the order it arrived. Until then the site page and the
+// daily email show a panel as the file's lines read so far have it, and what waits is in RAM
+// only: a restart before the file is settled loses it, as it loses a day whose write failed, and
+// the panel of a client removed in that time is then back with the file's line. When more wait
+// than gPanelWaiting holds, the oldest day or alarm of them gives way.
 static void holdPanelArrival(const panelday::Arrival &arrival) {
   if (!isValidClientUid(arrival.uid)) {
     return;
   }
-  Serial.print(arrival.kind == panelday::ARRIVAL_DAY ? F("Panel day from ") : F("Panel alarm from "));
+  Serial.print(arrival.kind == panelday::ARRIVAL_DAY
+                   ? F("Panel day from ")
+                   : (arrival.kind == panelday::ARRIVAL_GONE ? F("Removal of the panel days of ")
+                                                             : F("Panel alarm from ")));
   Serial.print(arrival.uid);
   Serial.println(F(" waits for the file of panel days"));
   if (gPanelWaiting.add(arrival)) {
@@ -14053,11 +14102,38 @@ static void holdPanelArrival(const panelday::Arrival &arrival) {
 
 // An arrival into the table: a client's day, or what its alarm note said, on top of what the
 // table holds of the client (panelday::takeArrival()). Its entry, or null when nothing of it is
-// kept: not a client's id, a day older than the days held, or something said before what is
+// kept: not a client's id, a client that a full table has no room for
+// (findOrCreatePanelClient()), a day older than the days held, or something said before what is
 // held. A day that begins a dropping out leaves its email owed (sendOwedPanelAlerts()). The
 // caller writes the file.
+//
+// In a full table only a day has a panel give way to its client, never an alarm note. A panel
+// gives way when the table shows it as not heard of for two days, and the table shows that
+// truly only when it is up to date. For a day it is, as a rule: the daily reports are taken in
+// the order they reached the Notecard, so every report from before this one is in the table.
+// An alarm note does not wait its turn among them: pollNotecard() takes the alarm notes before
+// the daily reports in each pass. After the server was off or without a link for a day or more,
+// the alarm note of a client without an entry would so be held against a table that the reports
+// still waiting were about to bring up to date: a panel whose reports were among them would
+// give way to it, and with the table full of panels that report it would never be kept again.
+// So the alarm note of a client without an entry is kept only while the table has room. Its
+// text message and its email do not depend on that, and the client's next daily report says
+// the same of the alarm and can take a place.
+//
+// For a day the table is not up to date in two cases. In the first, more waited for the file of
+// panel days than gPanelWaiting holds, and the oldest of them were dropped (settlePanelDays()).
+// Reports of the table's panels may have been among those, and the table then shows such a
+// panel as heard of longer ago than it was, until its client's next report arrives. So no panel
+// gives way to a day that ends by gPanelDaysLackUntil either: such a day is kept only while the
+// table has room, and a later report of its client can take a place. In the second, the server
+// restarted while reports waited for the file: they are lost with the RAM that held them
+// (holdPanelArrival()), and the new run cannot tell. Nothing stands against that one: until
+// its client's next report arrives, a panel whose report was lost so can give way to a day
+// that ends more than two days after the last of its reports that was kept.
 static PanelClient *takePanelArrival(const panelday::Arrival &arrival) {
-  PanelClient *held = findOrCreatePanelClient(arrival.uid);
+  const bool tableUpToDate = arrival.day.end > gPanelDaysLackUntil;
+  const uint32_t heardAt = (tableUpToDate && arrival.kind == panelday::ARRIVAL_DAY) ? arrival.day.end : 0;
+  PanelClient *held = findOrCreatePanelClient(arrival.uid, heardAt);
   if (!held) {
     return nullptr;
   }
@@ -14199,12 +14275,34 @@ static bool notePanelAlarm(const char *clientUid, JsonDocument &doc, double epoc
   return true;
 }
 
-// The solar panel of a client in the client list ("pan"), from which the dashboard and the site
-// page draw its badge. Nothing for a client whose panel the server has heard nothing of.
+// The solar panel of a client in the client list ("pan"), from which the site page draws its
+// badge: no sun, a day without sun, dropping out or OK, with the newest day's figures
+// (panelday::writeStatus()). Nothing for a client whose panel the server has heard nothing of.
 static void addPanelStatus(JsonObject clientObj, const char *clientUid) {
   const PanelClient *held = findPanelClient(clientUid);
   if (held && !panelday::empty(held->panel)) {
     panelday::writeStatus(held->panel, clientObj["pan"].to<JsonObject>());
+  }
+}
+
+// The solar panels of the clients in the client list (sendClientDataJson()), each by
+// addPanelStatus(): of every client in it, also one that has a configuration and no sensor
+// record (a client set up without monitors, or one whose records the server pruned), whose card
+// would otherwise show no badge while its panel alarm is on.
+//
+// Called last of all, once the list is known to be whole, because the badges must not cost the
+// list: a document that ran out of memory is answered with an error, and the dashboard and the
+// site page would then show no client at all. When the memory gives out in here, the badges are
+// all taken out again and the list goes without them.
+static void addPanelsToClientList(JsonDocument &doc, JsonArray clientsArr) {
+  for (JsonObject clientObj : clientsArr) {
+    addPanelStatus(clientObj, clientObj["c"] | "");
+  }
+  if (doc.overflowed()) {
+    Serial.println(F("[ERROR] No memory for the solar panel badges - client list sent without them"));
+    for (JsonObject clientObj : clientsArr) {
+      clientObj.remove("pan");
+    }
   }
 }
 
@@ -14249,9 +14347,11 @@ static bool savePanelDays() {
         ++clients;
       }
     }
-    if (clients == 0 && !posix_file_exists("/fs" PANEL_DAYS_PATH)) {
-      return true;  // nothing to keep, and nothing kept
-    }
+    // With no panel left the file is written all the same, with nothing in it: the last one was
+    // removed, and its line must go. (Nothing marks the file for writing on a server that never
+    // had a panel.) Whether a file is there is not asked first: an open that fails need not
+    // mean that there is none, and a file left as it is would bring the panel back at the next
+    // start, with an alert it still owed.
     const size_t size = (size_t)clients * panelday::CLIENT_LINE_MAX + 1;
     char *buf = (char *)malloc(size);
     if (!buf) {
@@ -14323,10 +14423,11 @@ static void savePanelDaysIfDirty(bool force) {
 // then, the rest is still in the file, and loadPanelDays() tries again.
 //
 // Until the file is settled the table holds nothing but its lines: what arrives meanwhile waits
-// (holdPanelArrival()). So a line whose client has an entry is one that an earlier try took up,
-// or that of a client removed since the start (removePanelClient()), and it is passed over. When
-// the table is full, which takes a file with more lines than the table holds, a line gets an
-// entry only when its panel was heard of later than the stalest in the table.
+// (holdPanelArrival()), and so does a client's removal. So a line whose client has an entry is
+// one that an earlier try took up, and it is passed over. When the table is full, which takes a
+// file with more lines than the table holds (one from a build with a larger table), a line gets
+// an entry only when its panel was heard of later than the stalest in the table, or at the same
+// time and has the higher id (findOrCreatePanelClient()).
 static bool readPanelDays() {
 #ifdef FILESYSTEM_AVAILABLE
   #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
@@ -14355,9 +14456,9 @@ static bool readPanelDays() {
         fp, line, panelday::CLIENT_LINE_MAX + 1,
         [&taken](const char *uid, const panelday::ClientPanel &kept) {
           if (findPanelClient(uid)) {
-            return;  // taken up by an earlier try, or the client was removed since the start
+            return;  // taken up by an earlier try
           }
-          PanelClient *held = findOrCreatePanelClient(uid, &kept);
+          PanelClient *held = findOrCreatePanelClient(uid, 0, &kept);
           if (!held) {
             return;  // not a client's id, or older than all a full table holds
           }
@@ -14382,12 +14483,26 @@ static bool readPanelDays() {
   return true;  // no file system in this build: nothing to take up
 }
 
-// The file of panel days is settled: taken up, or given up. The entries with nothing in them
-// go: each stood for a client removed while the file was still to be read (removePanelClient()).
-// Then what arrived meanwhile and still waits is taken, in the order it arrived
-// (takePanelArrival()). The table then holds of each panel the days and the alarm that it would
-// hold had the server read these lines at its start and taken each arrival as it came, and from
-// here on the file is written again.
+// The file of panel days is settled: taken up, or given up. What arrived meanwhile and waits is
+// taken now, in the order it arrived: a day or an alarm by takePanelArrival(), and the removal
+// of a client by removePanelClient(). The table then holds the panels, each with the days and
+// the alarm, that it would hold had the server read these lines at its start and taken each
+// arrival and each removal as it came, and from here on the file is written again. (The lines
+// of the table and of the file may be in another order, after a file that was read in more than
+// one try.) That is so while no more waited than gPanelWaiting holds. With more, the oldest
+// gave way and are missing from the table, which then shows a panel whose last report was among
+// them as heard of longer ago than it was. So from then on no panel of a full table gives way
+// (takePanelArrival()) to a day that ends within FRESH_SEC of what the server had heard by now:
+// a day that waited, or one that arrives in the two days after. A day that ends later than
+// that is more than two days after anything that was dropped, so the two days' test
+// (panelday::givesWayTo()) gives what it would give with nothing dropped. Which of several
+// panels that are quiet so gives way can still differ: the one heard of longest ago by the
+// table goes, and the table lacks the dropped reports until their clients report again. A
+// panel whose client was away for a day or two after a report of it was dropped can so give
+// way where a panel that is gone for good would have, and its own late reports that end
+// within those two days take no place back. (gPanelDaysLackUntil is in RAM only: a restart in
+// those two days forgets it, and the table that is read from the file still lacks those
+// reports.)
 //
 // The alert emails are not what they would have been: that server sends one as the day arrives
 // that begins a dropping out. Here retryOwedPanelAlerts() sends them once all that waited is
@@ -14397,25 +14512,30 @@ static bool readPanelDays() {
 // out.
 static void settlePanelDays() {
   gPanelDaysTaken = true;
-  uint8_t kept = 0;
-  for (uint8_t i = 0; i < gPanelClientCount; ++i) {
-    if (panelday::empty(gPanelClients[i].panel)) {
-      continue;
-    }
-    if (kept != i) {
-      memcpy(&gPanelClients[kept], &gPanelClients[i], sizeof(PanelClient));
-    }
-    ++kept;
-  }
-  gPanelClientCount = kept;
   const uint8_t waiting = gPanelWaiting.size();
+  if (gPanelWaiting.dropped() > 0) {
+    // What was dropped had ended by now, as far as a client's clock may be ahead
+    // (panelday::noteTime()), or by the newest of what still waits, should the server's clock
+    // not be set or not be a time. (A removal that waits has no time: 0.)
+    const double now = currentEpoch();
+    double heardBy = panelday::isTime(now) ? now + panelday::CLOCK_AHEAD_SEC : 0.0;
+    for (uint8_t i = 0; i < waiting; ++i) {
+      if ((double)gPanelWaiting.at(i).day.end > heardBy) {
+        heardBy = (double)gPanelWaiting.at(i).day.end;
+      }
+    }
+    gPanelDaysLackUntil = panelday::addCapped((uint32_t)heardBy, panelday::FRESH_SEC);
+  }
   for (uint8_t i = 0; i < waiting; ++i) {
-    if (takePanelArrival(gPanelWaiting.at(i)) != nullptr) {
+    const panelday::Arrival &arrival = gPanelWaiting.at(i);
+    if (arrival.kind == panelday::ARRIVAL_GONE) {
+      removePanelClient(arrival.uid);  // which marks the file for writing when an entry went
+    } else if (takePanelArrival(arrival) != nullptr) {
       gPanelDaysDirty = true;
     }
   }
   if (waiting > 0) {
-    Serial.print(F("Panel days and alarms that waited for the file, now taken: "));
+    Serial.print(F("Panel days, alarms and removals that waited for the file, now taken: "));
     Serial.println(waiting);
   }
   gPanelWaiting.clear();
@@ -15402,9 +15522,43 @@ static void buildEmailMessageId(char *out, size_t outLen) {
 // there was no memory for it), the email could not be made for lack of memory, or the Notecard
 // did not take its note (worth another try later); false when there was nothing to send, nobody
 // to send it to, or an email too large for its buffer (which another try would not change).
+// When there is no memory for all of the recipients' addresses, a caller that gives `failed`
+// gets true and no email, and tries again; for a caller that does not, the email goes to the
+// addresses there was memory for.
 #ifndef MAX_EMAIL_ALERT_RECIPIENTS
 #define MAX_EMAIL_ALERT_RECIPIENTS 10  // cost/size guard per alert
 #endif
+
+// Whether `list`, which has commas between its addresses, has `email` in it: with the list's
+// start or a comma before it, and a comma or the list's end after it.
+static bool emailListHas(const String &list, const char *email) {
+  const char *text = list.c_str();  // null for a String that never got memory
+  const size_t want = strlen(email);
+  if (text == nullptr || want == 0) {
+    return false;
+  }
+  for (const char *at = strstr(text, email); at != nullptr; at = strstr(at + 1, email)) {
+    if ((at == text || at[-1] == ',') && (at[want] == '\0' || at[want] == ',')) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Puts `email` at the end of `list`, after a comma when it is not the first. False, and the list
+// as it was, when there was no memory for the longer list. String's += does not say so: a list
+// built with it can come out short, or with half an entry, and nobody is the wiser.
+static bool addToEmailList(String &list, const char *email) {
+  const unsigned int has = list.length();
+  if (!list.reserve(has + (has > 0 ? 1U : 0U) + (unsigned int)strlen(email))) {
+    return false;
+  }
+  if (has > 0) {
+    list.concat(',');
+  }
+  list.concat(email);
+  return true;
+}
 
 static uint8_t sendEmailAlert(const char *subject, const char *message, const char *alarmId, bool *failed) {
   if (failed) {
@@ -15432,10 +15586,14 @@ static uint8_t sendEmailAlert(const char *subject, const char *message, const ch
   JsonArray contacts = contactsDoc["contacts"].as<JsonArray>();
   String emailList = "";
   uint8_t emailCount = 0;
+  bool listCut = false;  // an address did not go into the list, for lack of memory
 
   for (JsonVariant recipientId : recipients) {
     const char *id = recipientId.as<const char *>();
     if (!id) continue;
+    if (listCut && failed) {
+      break;  // nothing is sent then (below)
+    }
     if (emailCount >= MAX_EMAIL_ALERT_RECIPIENTS) {
       Serial.println(F("WARNING: email recipient cap reached - extra recipients skipped"));
       break;
@@ -15464,24 +15622,31 @@ static uint8_t sendEmailAlert(const char *subject, const char *message, const ch
         Serial.print(F("Email suppressed (opted out): "));
         Serial.println(email);
       } else if (isRealEmailAddress(email)) {
-        // De-duplicate addresses shared by multiple contacts
-        String needle = String(",") + email + ",";
-        String haystack = String(",") + emailList + ",";
-        if (haystack.indexOf(needle) < 0) {
-          if (emailList.length() > 0) emailList += ",";
-          emailList += email;
-          emailCount++;
+        // De-duplicate addresses shared by multiple contacts. Without Strings made on the way:
+        // one of those that got no memory would find nothing, or be searched for as a null.
+        if (!emailListHas(emailList, email)) {
+          if (addToEmailList(emailList, email)) {
+            emailCount++;
+          } else {
+            listCut = true;
+          }
         }
       }
       break;
     }
   }
 
-  if (emailList.length() == 0) {
-    // Someone to send to, and no list of them: the memory for the list was not there.
-    if (emailCount > 0 && failed) {
+  if (listCut) {
+    Serial.println(F("ERROR: out of memory for the list of email alert recipients"));
+    if (failed) {
+      // The caller tries again. Sent to the part of the list that there was memory for, the
+      // email would count as sent, and the others would never get it.
       *failed = true;
+      return 0;
     }
+    // Nobody tries again: the alert goes to those the list has.
+  }
+  if (emailList.length() == 0) {
     return 0;
   }
 
@@ -15529,7 +15694,12 @@ static uint8_t sendEmailAlert(const char *subject, const char *message, const ch
     if (!req) {
       continue;
     }
-    JAddStringToObject(req, "file", "email.qo");
+    if (!JAddStringToObject(req, "file", "email.qo")) {
+      // No memory for the file's name. The Notecard would take the note all the same, into its
+      // default file, and the route takes its emails from email.qo.
+      JDelete(req);
+      continue;
+    }
     JAddBoolToObject(req, "sync", true);
     J *body = JParse(buffer);
     if (!body) {
@@ -15538,6 +15708,10 @@ static uint8_t sendEmailAlert(const char *subject, const char *message, const ch
     }
     stampSchemaVersion(body);
     JAddItemToObject(req, "body", body);
+    if (!JGetObjectItem(req, "body")) {
+      JDelete(req);  // no memory to put the body in: JAddItemToObject() has freed it
+      continue;
+    }
     J *rsp = notecard.requestAndResponse(req);
     if (rsp) {
       const char *err = JGetString(rsp, "err");
@@ -15972,14 +16146,20 @@ static void sendDailyEmail() {
     obj["alarmType"] = gSensorRecords[i].alarmType;
   }
 
-  // The solar panels that need a look: {client, site, text} for each (the bridge prints them
-  // under "Solar panels:")
-  addPanelsToDailyEmail(doc, now);
-
   // Check if JSON document overflowed during population
   if (doc.overflowed()) {
     Serial.println(F("Daily email JSON document overflowed"));
     return;
+  }
+
+  // The solar panels that need a look: {client, site, text} for each (the bridge prints them
+  // under "Solar panels:"). They must not cost the levels: without the memory for them the email
+  // goes out without them, as it does below when they do not fit. Each site's page shows its
+  // panel too.
+  addPanelsToDailyEmail(doc, now);
+  if (doc.overflowed()) {
+    Serial.println(F("Daily email: no memory for its solar panel lines - sending it without them"));
+    doc.remove("panels");
   }
 
   // Use static buffer to avoid 16KB stack allocation (Mbed OS stack is only 4-8KB)
@@ -17776,7 +17956,9 @@ static bool removeClientData(const char *clientUid) {
       break;
     }
   }
-  // Its solar panel days go too, from their table and from their file
+  // Its solar panel days go too, from their table and from their file: at once, or, while the
+  // file is still to be taken up, when it is (removePanelClient()). A restart before that has
+  // the panel back, with the file's line.
   if (removePanelClient(clientUid)) {
     removedAny = true;
   }

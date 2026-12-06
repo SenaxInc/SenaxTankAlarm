@@ -893,22 +893,48 @@ static float gLastBatteryAlertVoltage = 0.0f;
 #ifndef PANEL_DAY_FILE
 #define PANEL_DAY_FILE "/cfg/panel_day.json"
 #endif
-// The flash copy is written every 6 hours, when the watch has something to say and when the day
-// ends: about five writes a day, and not more, to spare the flash. The file system (LittleFS
-// version 1) erases one of a directory's two blocks at every change to the directory, and a write
-// by .tmp and rename changes it five times, whatever the file's size. Once an hour would take
-// those two blocks to the 100,000 erases the chip is rated for in under five years. So a restart
-// loses up to 6 hours of the day's figures and of the time without sun. An alarm is written at
-// once, and is not lost.
+// The flash copy is written 6 hours after its last write, when the watch has something to say,
+// when the day ends, and when steady sun ends a time without it of two hours or more that the
+// copy still holds (each morning, as a rule): five or six writes a day as a rule. A day with
+// one daily report has ten at the very most, in weather made for it: four 6-hourly writes and
+// the day's end, each with one write for the sun's return after it. Beside those: two each
+// time the alarm has something to say, one at each try at a firmware update, before the
+// restart (which the sun's return can follow with one more), and one when a copy is given up
+// unread or is read, with a day in it, only after a daily report (panelDayReady()). No more
+// often, to spare the flash. The file system (LittleFS version 1) erases one of a
+// directory's two blocks at every change to the directory, and a write by .tmp and rename
+// changes it five times, whatever the file's size.
+// Once an hour would take those two blocks to the 100,000 erases the chip is rated for in
+// under five years. So a restart loses up to 6 hours of the day's figures and of the time
+// without sun. An alarm is written at once, and is not lost. Neither is the morning's sun:
+// without that write a restart later in the day would bring back the night before it from a
+// copy made at night, and the night after would add to it, up to the alarm of a panel that
+// is well. (What the copy holds of a time without steady sun that the sun has since ended
+// does come back with a restart. Where no write was made for it that is under two hours,
+// unless the last write failed: the alarm of a panel that then stays dark comes that much
+// early.)
 #define PANEL_DAY_SAVE_INTERVAL_MS 21600000UL
 // A flash copy that could not be read for a reason that may pass (it did not open though it is
 // there, a read error, no memory) is tried this many times, the first at the start and then
-// before each solar poll goes to the watch. See panelDayReady().
+// before each solar poll goes to the watch, or at each daily report while the charger is not
+// polled (solar monitoring off, or its library not started). See panelDayReady().
 #define PANEL_DAY_LOAD_TRIES 5
+// The time without steady sun that the flash copy holds, as far as this run knows: as the copy
+// was read at the start, or as the last write that succeeded left it. 0 when there is no copy,
+// or one that this version does not read: those bring nothing back at a restart.
+// PANEL_DAY_COPY_UNKNOWN when it is not known: a write that failed leaves the copy from before
+// it, or the new one. A copy that was given up unread is written over at once
+// (panelDayReady()); when that write fails it is still there, and may read at a later start.
+// notePanelPoll() and finishPanelDay() go by it: while the copy is not known, every end of two
+// hours or more without steady sun is a write to try, and so is every daily report of a
+// charger that is not polled. (The counts above are of writes that succeed.)
+#define PANEL_DAY_COPY_UNKNOWN 0xFFFFFFFFUL
 static panelday::Watch gPanelWatch;
 static unsigned long gPanelDaySavedMillis = 0;  // when the flash copy was last written, or tried
 static bool gPanelDayReady = false;             // the watch is the one to feed, to report and to save
 static uint8_t gPanelDayLoadTries = 0;          // tries so far that could not read the flash copy
+static bool gPanelDayReportPassed = false;      // a daily report went by in this run
+static uint32_t gPanelDayCopyDarkSec = 0;       // see PANEL_DAY_COPY_UNKNOWN
 
 // Analog Vin voltage divider monitoring
 static float gVinVoltage = 0.0f;          // Last reading from voltage divider (actual battery V)
@@ -1531,6 +1557,7 @@ static void sendUnloadEvent(uint8_t idx, float peakInches, float currentValue, d
 static void sendSolarAlarm(SolarAlertType alertType);
 static void notePanelPoll();
 static bool sendPanelAlarm(const panelday::Change &change);
+static bool solarBlockInDailyReport();
 static void appendPanelDayToDaily(JsonDocument &doc);
 static void finishPanelDay();
 static bool loadPanelDay();
@@ -4657,6 +4684,13 @@ static void enableDfuMode() {
   if (gConfigDirty) {
     persistConfigIfDirty(); // Save state first
   }
+  // The solar panel's day and its time without sun as they are now: the restart into the new
+  // firmware would otherwise take them back to a flash copy up to 6 hours old. Only with solar
+  // monitoring on: without it the watch is not fed, and a client that never had it on has no
+  // flash copy and is to get none.
+  if (gConfig.solarCharger.enabled) {
+    savePanelDay();
+  }
 
   const char *restoreMode = gConfig.solarPowered ? "periodic" : "continuous";
 
@@ -7406,7 +7440,7 @@ static bool appendSolarDataToDaily(JsonDocument &doc) {
   // operator has solar configured but ModbusRTUClient.begin() failed, we still want a
   // daily solar block (scInit:0) so the dashboard reflects "configured but library failed"
   // instead of going silent and looking identical to "user disabled solar".
-  if (!gConfig.solarCharger.enabled || !gConfig.solarCharger.includeInDailyReport) {
+  if (!solarBlockInDailyReport()) {
     return false;
   }
 
@@ -7510,6 +7544,23 @@ static bool appendSolarDataToDaily(JsonDocument &doc) {
 // The solar panel's watch (TankAlarm_PanelDay.h)
 // ============================================================================
 
+// How far apart the solar polls come, in milliseconds. A poll is taken at the first pass of
+// loop() that is at least the poll interval after the last one (SolarManager::poll()), and a
+// pass takes the sleep of the power state the client is in, and a little more. So in NORMAL the
+// polls come an interval apart, and in CRITICAL_HIBERNATE, which sleeps 5 minutes, polls set to
+// a minute come 5 minutes apart and polls set to 7 minutes come 10 apart. That is while the
+// state stays as it is: the first poll after a change of it can come up to one pass of the
+// slower state later, which the watch is not told (see STEP_CAP_MS for what that can cost).
+static uint32_t solarPollSpacingMs() {
+  const uint32_t pollMs = (uint32_t)gConfig.solarCharger.pollIntervalSec * 1000UL;
+  const uint32_t passMs = (uint32_t)getPowerStateSleepMs(gPowerState);
+  if (passMs == 0) {
+    return pollMs;
+  }
+  const uint32_t passes = (pollMs + passMs - 1UL) / passMs;
+  return (passes > 0 ? passes : 1UL) * passMs;
+}
+
 // After each solar poll: one that succeeded goes to the panel's watch, which says when the panel
 // has shown no steady sun for 26 hours of polls, every 24 hours while that lasts, and when the
 // sun is back. What it says is owed until its alarm note is made. The watch goes to flash at
@@ -7517,7 +7568,9 @@ static bool appendSolarDataToDaily(JsonDocument &doc) {
 // without it. A restart between the two writes therefore sends the alarm at the first poll
 // after it: a second time, if the note was already made, which is better than not at all. A
 // note that could not be built for lack of memory is tried again at the next poll. With nothing
-// to say, the watch goes to flash every 6 hours (PANEL_DAY_SAVE_INTERVAL_MS).
+// to say, the watch goes to flash every 6 hours (PANEL_DAY_SAVE_INTERVAL_MS), and when steady
+// sun ends a time without it of two hours or more that the flash copy still holds: each
+// morning, as a rule.
 //
 // Nothing goes to the watch while its flash copy is still to be read (panelDayReady()): a watch
 // that started from nothing would be written over a copy that is good.
@@ -7529,8 +7582,10 @@ static void notePanelPoll() {
   if (!data.lastPollOk) {
     return;
   }
-  // A poll stands for the time since the one before, up to twice the poll interval.
-  gPanelWatch.setPollInterval((uint32_t)gConfig.solarCharger.pollIntervalSec * 1000UL);
+  // A poll stands for the time since the one before, unless that is longer than a few polls
+  // that failed between the two leave it (panelday::STEP_CAP_MS). How long that is goes by how
+  // far apart the polls come now, which the watch is told here.
+  gPanelWatch.setPollInterval(solarPollSpacingMs());
   // A poll that succeeded may still lack a reading: an array voltage or a charge current out
   // of range is not taken, and the value of an earlier poll stays in its place. That is no
   // reading of this poll, and the watch does not get it: taken for one, the sun of an earlier
@@ -7540,8 +7595,17 @@ static void notePanelPoll() {
   sample.batteryVolts = data.batteryVoltage;
   sample.panelVolts = data.arrayVoltageRead ? data.arrayVoltage : NAN;
   sample.chargeAmps = data.chargeCurrentRead ? data.chargeCurrent : NAN;
+  const uint32_t darkBefore = gPanelWatch.darkSec();
   const panelday::Change change = gPanelWatch.addPoll((uint32_t)data.lastReadMillis, sample);
-  if (change.event != panelday::EVENT_NONE) {
+  // An event goes to flash at once. So does the end of a long time without steady sun, which is
+  // no event while the alarm is off, when the flash copy still holds such a time: a restart
+  // would bring it back with the sun that ended it forgotten (panelday::endedLongDark()). A
+  // copy that holds less than two hours of it needs no write, as a time that short needs none.
+  // So in broken weather not every break in the cloud is a write: the copy written at the
+  // first of them holds none of the time since, until another write falls into that.
+  if (change.event != panelday::EVENT_NONE ||
+      (panelday::endedLongDark(darkBefore, gPanelWatch.darkSec()) &&
+       gPanelDayCopyDarkSec >= panelday::DARK_SETTLE_SEC)) {
     savePanelDay();
   }
   // What is owed: this poll's event, or one from before (also from before a restart) whose note
@@ -7617,6 +7681,15 @@ static bool sendPanelAlarm(const panelday::Change &change) {
   return true;
 }
 
+// Whether the daily report carries a solar block, and with it the panel's day: the charger is
+// configured and is in the daily report. By the configuration, not by whether its library came
+// up (see appendSolarDataToDaily(), which makes the block and asks here). sendDailyReport() asks
+// here too, before it gives a report up for want of monitors: asked in two places in two ways,
+// a report could go out without the block it was made for.
+static bool solarBlockInDailyReport() {
+  return gConfig.solarCharger.enabled && gConfig.solarCharger.includeInDailyReport;
+}
+
 // The panel's day so far, into the daily report's solar block as "panel": the minutes covered
 // by polls, the minutes of them with sun, the highest voltage and the best power.
 // sendDailyReport() calls this once appendSolarDataToDaily() has made that block. A link that
@@ -7624,7 +7697,8 @@ static bool sendPanelAlarm(const panelday::Change &change) {
 // out of a report without a solar block, and until polls have covered some of the day:
 // figures of nothing would read as a day without sun. That leaves it out too while the flash
 // copy is still to be read (panelDayReady()): the day's figures are in the copy, and the watch
-// holds nothing until then.
+// holds nothing until then. They are not sent later either: that day ends with this report
+// (finishPanelDay()).
 static void appendPanelDayToDaily(JsonDocument &doc) {
   const panelday::Day &day = gPanelWatch.today();
   JsonObject solar = doc["solar"].as<JsonObject>();
@@ -7634,13 +7708,38 @@ static void appendPanelDayToDaily(JsonDocument &doc) {
   panelday::writeDay(day, gPanelWatch.alert(), gPanelWatch.darkSec(), solar["panel"].to<JsonObject>());
 }
 
-// The panel's day ends with the daily report, also when none was built (no monitor reports
-// daily): the next day starts from nothing. The time without sun runs on. While the flash copy
-// is still to be read this ends nothing and writes nothing (savePanelDay()): the copy's day was
-// not in the report, and runs on into the next one.
+// The panel's day ends with the daily report, whose solar block carried it: also the report of
+// a client without a monitor in it, which is then that block's part alone (sendDailyReport()).
+// It ends as well when the report has no solar block (includeInDaily is off): the day is then
+// not sent, and the next one starts from nothing all the same. The time without sun runs on.
+// While the flash copy is still to be read this ends nothing and writes nothing
+// (savePanelDay()), unless the try that it makes for a charger that is not polled settles the
+// copy (below). The copy's day was not in the report, and ends with it all the same: it is
+// dropped when the copy reads (gPanelDayReportPassed, panelDayReady()). Kept as the day under
+// way, it would go out with a later report, among the figures of a day that it is not part of.
+//
+// While the charger is not polled (solar monitoring is switched off, or its library did not
+// start: SolarManager::isEnabled()) there is nothing to end or to write: but the day that was
+// under way when the polls stopped ends with the first report after that, so that its figures
+// are not those of the first report once the charger is polled again, which may be weeks
+// later. With monitoring switched off that report has no solar block, and the day is not
+// sent. That is one write, and none after it while no poll is made, but for what follows
+// here and for the write at each try at a firmware update, which enableDfuMode() asks for
+// wherever monitoring is switched on. A day is under way from its first poll on, also one
+// that stood for no time: its readings are in the day.
+// No poll then tries a flash copy that is still to be read either (panelDayReady()), so each
+// daily report does, at its end: a copy that reads so has its day ended there, unsent, with
+// one write (none for a day that holds nothing), and a copy that is given up so is written
+// over. And a copy that is not known to hold the watch (PANEL_DAY_COPY_UNKNOWN: a write that
+// failed) is written over with the day ended, at each report until that write succeeds: left
+// as it is, it could read at a later start, and its day would then be the one under way.
 static void finishPanelDay() {
-  if (!gConfig.solarCharger.enabled) {
-    return;
+  gPanelDayReportPassed = true;
+  if (!gSolarManager.isEnabled()) {
+    panelDayReady();
+    if (panelday::empty(gPanelWatch.today()) && gPanelDayCopyDarkSec != PANEL_DAY_COPY_UNKNOWN) {
+      return;
+    }
   }
   gPanelWatch.finishDay();
   savePanelDay();
@@ -7690,6 +7789,7 @@ static bool loadPanelDay() {
     addSerialLog("Solar panel: flash copy not readable, day starts from nothing");
     return true;
   }
+  gPanelDayCopyDarkSec = gPanelWatch.darkSec();
   Serial.print(F("Solar panel: restored, "));
   Serial.print(gPanelWatch.today().seenSec / 60UL);
   Serial.print(F(" min of the day so far, "));
@@ -7707,15 +7807,34 @@ static bool loadPanelDay() {
 // settled as not there or not readable (loadPanelDay()). Until then each call tries the copy
 // again: setup() makes the first try, and notePanelPoll() one at every solar poll after it, so
 // a poll interval apart (a minute, as it is set at first). The polls of that time do not count,
-// like those of a link that is down. After PANEL_DAY_LOAD_TRIES tries the copy is given up, or a
-// copy that never reads would stop the panel's alarm for good: the day and the time without sun
-// then start from nothing, and the next write takes the copy's place.
+// like those of a link that is down. While the charger is not polled (solar monitoring off, or
+// its library not started) finishPanelDay() makes a try at every daily report. After
+// PANEL_DAY_LOAD_TRIES tries the copy is given up, or a copy that never reads would stop the
+// panel's alarm for good: the day and the time without sun then start from nothing, and the
+// watch is written over the copy at once. Left there until the next write that is due, up to
+// 6 hours later, the copy could read at a start in that time, and bring back its time without
+// sun after sun that this run saw: up to the alarm of a panel that is well. (Should that
+// write fail, the copy stays until the next write that succeeds.)
+//
+// A copy that reads only after a daily report of this run (gPanelDayReportPassed) has its day
+// ended here, unsent, and is written so at once (a day that holds nothing needs neither):
+// the report ended that day, and could not carry it. What the copy holds beside the day is
+// kept: the time without sun, an alarm that is on, and one that is still to send. (Only this
+// run knows of that report: after a restart that comes while the copy is still to be read,
+// or after that write failed and before one that succeeds, the copy's day is the one under
+// way again.)
 static bool panelDayReady() {
   if (gPanelDayReady) {
     return true;
   }
   if (loadPanelDay()) {
     gPanelDayReady = true;
+    if (gPanelDayReportPassed && !panelday::empty(gPanelWatch.today())) {
+      Serial.println(F("Solar panel: a daily report went by before the flash copy was read, so its day ends unsent"));
+      addSerialLog("Solar panel: flash copy read after a report, its day ends unsent");
+      gPanelWatch.finishDay();
+      savePanelDay();
+    }
     return true;
   }
   ++gPanelDayLoadTries;
@@ -7723,6 +7842,7 @@ static bool panelDayReady() {
     Serial.println(F("Solar panel: the flash copy could not be read, so its day starts from nothing"));
     addSerialLog("Solar panel: flash copy unreadable, day starts from nothing");
     gPanelDayReady = true;
+    savePanelDay();  // until this write has succeeded, what the copy holds is not known
     return true;
   }
   if (gPanelDayLoadTries == 1) {
@@ -7733,15 +7853,19 @@ static bool panelDayReady() {
 }
 
 // The watch, to flash. A write that fails is not tried again by itself: the next write is the
-// next one that is due, 6 hours later at the most. Nothing is written while the flash copy is
-// still to be read (panelDayReady()): the watch then holds nothing, and that would go over a
-// copy that may be a good one.
+// next one that is due, 6 hours later at the most while polls succeed, and at the next daily
+// report otherwise (finishPanelDay()). Nothing is written while the flash copy is still to be
+// read (panelDayReady()): the watch then holds nothing, and that would go over a copy that may
+// be a good one. What the copy holds is known again once a write has succeeded
+// (gPanelDayCopyDarkSec).
 static bool savePanelDay() {
   gPanelDaySavedMillis = millis();
 #if defined(POSIX_FILE_IO_AVAILABLE)
   if (!isStorageAvailable() || !gPanelDayReady) {
     return false;
   }
+  // From here a write is tried, and until it has succeeded the copy is not known.
+  gPanelDayCopyDarkSec = PANEL_DAY_COPY_UNKNOWN;
   JsonDocument doc;
   panelday::writeState(gPanelWatch, doc.to<JsonObject>());
   if (doc.overflowed()) {
@@ -7752,7 +7876,11 @@ static bool savePanelDay() {
   if (len == 0 || len > panelday::STATE_JSON_MAX) {
     return false;
   }
-  return tankalarm_posix_write_file_atomic(PANEL_DAY_FILE, buf, len);
+  if (!tankalarm_posix_write_file_atomic(PANEL_DAY_FILE, buf, len)) {
+    return false;
+  }
+  gPanelDayCopyDarkSec = gPanelWatch.darkSec();
+  return true;
 #else
   return false;
 #endif
@@ -8726,7 +8854,12 @@ static void sendDailyReport() {
     }
   }
 
-  if (eligibleCount == 0) {
+  // A client without a monitor in the daily report still has its solar block to send, with the
+  // panel's day in it: its report is then the first part alone, without sensors. Without the
+  // block there is nothing to report. With it, all that follows runs for such a client as for
+  // any other: the first part's list of latched alarms (of every monitor with alarms on, in the
+  // report or not), the I2C error-rate alarm, and the day's counts starting over at the end.
+  if (eligibleCount == 0 && !solarBlockInDailyReport()) {
     return;
   }
 
@@ -8741,7 +8874,8 @@ static void sendDailyReport() {
   // we do not include a dummy/LDO Notecard reading (which reads 5V system LDO).
   float vinVoltage = getEffectiveBatteryVoltage();
 
-  while (monitorCursor < eligibleCount) {
+  // The first part is always made: it holds the report's block, with or without monitors.
+  while (monitorCursor < eligibleCount || part == 0) {
     JsonDocument doc;
     doc["c"] = gDeviceUID;
     doc["s"] = gConfig.siteName;
