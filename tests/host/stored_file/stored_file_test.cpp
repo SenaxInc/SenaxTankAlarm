@@ -42,10 +42,13 @@ int fopenErrno = 0;
 bool freadShort = false;     // every fread() returns one byte less than was asked for
 bool ftellFails = false;     // every ftell() fails
 bool ftellSaysZero = false;  // every ftell() answers 0
+long ftellShortBy = 0;       // every ftell() past this many bytes answers so many less
 bool fseekFails = false;     // every fseek() fails
 int fseekFailAt = 0;         // this fseek() fails, counted from 1 (0: none)
 int fseeks = 0;              // fseek() calls made
 bool fgetcFails = false;     // every fgetc() answers EOF for a read error, which ferror() then tells
+bool fgetcFailed = false;    // ... one did
+int fgetcs = 0;              // fgetc() calls made
 bool mallocFails = false;    // every malloc() fails
 bool removesFail = false;    // every remove() fails with EIO, and leaves the file
 bool renamesFail = false;    // every rename() fails with EIO, and leaves the files as they were
@@ -64,10 +67,13 @@ void reset() {
   freadShort = false;
   ftellFails = false;
   ftellSaysZero = false;
+  ftellShortBy = 0;
   fseekFails = false;
   fseekFailAt = 0;
   fseeks = 0;
   fgetcFails = false;
+  fgetcFailed = false;
+  fgetcs = 0;
   mallocFails = false;
   removesFail = false;
   renamesFail = false;
@@ -110,7 +116,11 @@ static long test_ftell(FILE *fp) {
     errno = EIO;
     return -1;
   }
-  return fault::ftellSaysZero ? 0 : ftell(fp);
+  if (fault::ftellSaysZero) {
+    return 0;
+  }
+  const long at = ftell(fp);
+  return (fault::ftellShortBy > 0 && at > fault::ftellShortBy) ? at - fault::ftellShortBy : at;
 }
 
 static int test_fseek(FILE *fp, long offset, int whence) {
@@ -123,14 +133,16 @@ static int test_fseek(FILE *fp, long offset, int whence) {
 }
 
 static int test_fgetc(FILE *fp) {
+  ++fault::fgetcs;
   if (fault::fgetcFails) {
+    fault::fgetcFailed = true;
     errno = EIO;
     return EOF;
   }
   return fgetc(fp);
 }
 
-static int test_ferror(FILE *fp) { return fault::fgetcFails ? 1 : ferror(fp); }
+static int test_ferror(FILE *fp) { return fault::fgetcFailed ? 1 : ferror(fp); }
 
 static void *test_malloc(size_t size) { return fault::mallocFails ? nullptr : malloc(size); }
 
@@ -342,6 +354,60 @@ static void testReadEmptyFile(const std::string &path) {
   CHECK(!got.gaveText);
   CHECK(Serial.printed.find("measures 0 bytes and does not read as empty") != std::string::npos);
   fault::reset();
+}
+
+static void testReadMeasuredShort(const std::string &path) {
+  // A file that measures less than it holds: the bytes that were measured are a part of it.
+  // The part can look whole by itself (here, short by 12, it is the first of two lines):
+  // read as the file, it would be what the next save writes.
+  const std::string whole = "first line\nsecond line\n";
+  for (const long shortBy : {1L, 2L, 12L, 22L}) {
+    clear(path);
+    put(path, whole);
+    fault::ftellShortBy = shortBy;
+    Loaded got = load(path, 100);
+    CHECK(got.stored == TANKALARM_STORED_UNREAD);
+    CHECK(!got.gaveText);
+    CHECK(got.len == 0);
+    CHECK(Serial.printed.find("it holds more than it measured") != std::string::npos);
+    CHECK(fault::opensToWrite == 0);
+    fault::reset();
+    CHECK(contents(path) == whole);
+  }
+  // ... and so within the size the caller takes: the limit is not what tells.
+  clear(path);
+  put(path, whole);
+  fault::ftellShortBy = 12;
+  Loaded got = load(path, whole.size() - 12);
+  CHECK(got.stored == TANKALARM_STORED_UNREAD);
+  CHECK(!got.gaveText);
+  CHECK(Serial.printed.find("it holds more than it measured") != std::string::npos);
+  fault::reset();
+
+  // The look past the measured bytes fails: the end is not known, so neither is the file.
+  clear(path);
+  put(path, whole);
+  fault::fgetcFails = true;
+  got = load(path, 100);
+  CHECK(got.stored == TANKALARM_STORED_UNREAD);
+  CHECK(!got.gaveText);
+  CHECK(Serial.printed.find("its end could not be read") != std::string::npos);
+  fault::reset();
+
+  // A file that measures what it holds is read with one look past its end, and no more.
+  got = load(path, 100);
+  CHECK(got.stored == TANKALARM_STORED_READ);
+  CHECK(got.text == whole);
+  CHECK(fault::fgetcs == 1);
+  // The same from its .tmp, when only that is there.
+  clear(path);
+  put(path + ".tmp", whole);
+  fault::ftellShortBy = 1;
+  got = load(path, 100);
+  CHECK(got.stored == TANKALARM_STORED_UNREAD);
+  CHECK(!got.gaveText);
+  fault::reset();
+  CHECK(contents(path + ".tmp") == whole);
 }
 
 static void testReadFromLoneTmp(const std::string &path) {
@@ -981,6 +1047,7 @@ int main(int argc, char **argv) {
   testReadWhole(path);
   testReadSizeLimit(path);
   testReadEmptyFile(path);
+  testReadMeasuredShort(path);
   testReadFromLoneTmp(path);
   testReadDoesNotOpen(path);
   testReadFails(path);

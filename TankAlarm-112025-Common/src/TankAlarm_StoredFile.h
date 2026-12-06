@@ -33,8 +33,9 @@ enum TankAlarmStored : uint8_t {
   // Read whole, and what it holds was taken up. A save may replace it.
   TANKALARM_STORED_READ = 1,
   // There, and not read whole this time: it did not open, its size could not be
-  // told, it is larger than the loader reads, there was no memory for it, or a
-  // read failed. Another try may read it. Nothing may be written over it.
+  // told, it is larger than the loader reads, there was no memory for it, a read
+  // failed, or it holds more than it measured. Another try may read it. Nothing
+  // may be written over it.
   TANKALARM_STORED_UNREAD = 2,
   // Read whole, and what it holds cannot be used (it does not parse). Another
   // try reads the same bytes. It is moved aside before a save starts a new file.
@@ -129,6 +130,12 @@ static inline TankAlarmStored tankalarm_posix_read_saved(const char *path, size_
       const size_t got = fread(text, 1, (size_t)size, fp);
       if (got != (size_t)size || ferror(fp)) {
         why = "a read failed";
+      } else if (fgetc(fp) != EOF) {
+        // The bytes that were measured are a part of the file, not the file: taken for it,
+        // they would parse as damaged, or as a shorter file that the next save writes.
+        why = "it holds more than it measured";
+      } else if (ferror(fp)) {
+        why = "its end could not be read";
       }
     }
   }
