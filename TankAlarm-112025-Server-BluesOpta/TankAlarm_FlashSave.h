@@ -25,7 +25,8 @@
 //    before, so no empty file is ever seen.
 //  - SaveGate: lets a periodic save wait when nothing changed but readings (levels,
 //    voltages, times of reports). What must be right after a restart (a new sensor or
-//    client, an alarm, a name) is still saved at the next 5-minute save.
+//    client, an alarm, a name) is still saved at the next 5-minute save, and so is a
+//    reading that the caller says may not wait (a report that ends a long silence).
 //  - Retry: after a save that failed, the next try waits, where the sketch used to try
 //    again at every pass of loop().
 //
@@ -210,17 +211,28 @@ struct Hash {
 //    file's last write;
 //  - only readings changed: the save waits until `settleMs` after the first of them
 //    arrived (so the parts of one report are saved together) and until `readingsMs` after
-//    the file's last write.
+//    the file's last write;
+//  - only readings changed, and the caller's `mayNotWait` says that one of them may not
+//    wait that long: `settleMs` after the first of them, and no longer. The sketch says so
+//    for a report that ends a long silence (FLASH_REGISTRY_BEHIND_MAX_SECONDS there): the
+//    file would otherwise show the sensor as silent since the report before, and after a
+//    restart the sketch alerts for what seems silent for two days and removes it after
+//    three.
 // Until the file has been written once since the start, nothing is held: what the file
 // holds is not known then.
 //
 // The periodic save asks the gate. Every other save (the flush before a firmware update,
-// a removal, a snooze) writes at once as before, and tells the gate with gateSaved(). Such
-// a save needs a reason of its own. The dirty flag is none: it stays up for as long as
-// readings wait, so a routine that runs on a schedule and saved whenever it found the
-// flag up would save the readings at its own pace, past the gate. The sketch's hourly
-// check for silent clients did. It now saves what it changed itself, and what the gate
-// would let the periodic save write at that moment (gateHolds() answers false).
+// a removal, a snooze) writes at once as before, and tells the gate with gateSaved(). Two
+// rules for such a save:
+//  - When it worked, it lowers the file's dirty flag: nothing is unsaved then. A flag left
+//    up begins a wait for a change that is not there. The periodic save then writes the
+//    same contents once more when that wait ends, and a report that comes just before
+//    that end is saved without its later parts.
+//  - It needs a reason of its own. The dirty flag is none: it stays up for as long as
+//    readings wait, so a routine that runs on a schedule and saved whenever it found the
+//    flag up would save the readings at its own pace, past the gate. The sketch's hourly
+//    check for silent clients did. It now saves what it changed itself, and what the gate
+//    would let the periodic save write at that moment (gateHolds() answers false).
 //
 // The times are millis(). The waits are minutes or hours: they must be shorter than 24 days,
 // and the gate must be asked more often than that (loop() asks at every pass), so that a
@@ -263,8 +275,11 @@ static inline void gateSaved(SaveGate &g, uint32_t keyHash, uint32_t nowMs) {
 }
 
 // True when the periodic save of a dirty file should wait. To be called at every pass of
-// loop() with the file's dirty flag; `keyHash` is called at most once per `lookMs`.
-static inline bool gateHolds(SaveGate &g, bool dirty, uint32_t nowMs, uint32_t (*keyHash)(), const GateTimes &t) {
+// loop() with the file's dirty flag; `keyHash` and `mayNotWait` are called at most once per
+// `lookMs`. `mayNotWait` (optional) answers true while a reading is unsaved that must not
+// wait for `readingsMs`.
+static inline bool gateHolds(SaveGate &g, bool dirty, uint32_t nowMs, uint32_t (*keyHash)(), const GateTimes &t,
+                             bool (*mayNotWait)() = nullptr) {
   if (g.saved) {
     // A `nowMs` from before the write (a clock value that was read earlier in the pass than
     // a handler saved the file) gives an age of nearly the clock's whole range: that is no
@@ -295,8 +310,20 @@ static inline bool gateHolds(SaveGate &g, bool dirty, uint32_t nowMs, uint32_t (
   g.looked = true;
   g.lookedMs = nowMs;
   const bool keyChanged = keyHash() != g.keyAtSave;
-  g.held = keyChanged ? !g.keyOld : !(g.readingsOld && g.settled);
+  if (keyChanged) {
+    g.held = !g.keyOld;
+  } else {
+    const bool waitOver = g.readingsOld || (mayNotWait != nullptr && mayNotWait());
+    g.held = !(waitOver && g.settled);
+  }
   return g.held;
+}
+
+// For a `mayNotWait`: true when the time the file holds is more than `maxSeconds` behind
+// the time in RAM, that is, when a report came more than that after the last one the file
+// knows of. No time in RAM (0) is never ahead; no time on file (0) is behind any report.
+static inline bool behindBy(double ramEpoch, double fileEpoch, uint32_t maxSeconds) {
+  return ramEpoch > 0.0 && (ramEpoch - fileEpoch) > (double)maxSeconds;
 }
 
 // For the periodic block in loop(): lowers `dirty` when its save should wait, and says so.
@@ -306,8 +333,9 @@ static inline bool gateHolds(SaveGate &g, bool dirty, uint32_t nowMs, uint32_t (
 //   const bool held = flashsave::holdFlag(gate, dirtyFlag, now, keyHash, times);
 //   ... the periodic block, which saves what is dirty ...
 //   if (held) dirtyFlag = true;
-static inline bool holdFlag(SaveGate &g, bool &dirty, uint32_t nowMs, uint32_t (*keyHash)(), const GateTimes &t) {
-  if (!gateHolds(g, dirty, nowMs, keyHash, t)) {
+static inline bool holdFlag(SaveGate &g, bool &dirty, uint32_t nowMs, uint32_t (*keyHash)(), const GateTimes &t,
+                            bool (*mayNotWait)() = nullptr) {
+  if (!gateHolds(g, dirty, nowMs, keyHash, t, mayNotWait)) {
     return false;
   }
   dirty = false;

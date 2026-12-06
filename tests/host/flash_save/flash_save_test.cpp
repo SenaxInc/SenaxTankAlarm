@@ -1107,6 +1107,13 @@ static uint32_t keyHash() {
   return gKey;
 }
 
+static bool gMayNotWait = false;
+static long gMayNotWaitCalls = 0;
+static bool mayNotWait() {
+  ++gMayNotWaitCalls;
+  return gMayNotWait;
+}
+
 static const uint32_t MIN = 60000u;
 static const flashsave::GateTimes kTimes = {5 * MIN, 60 * MIN, 5 * MIN, 30000u};
 
@@ -1539,13 +1546,204 @@ static void testGate() {
   }
 }
 
+// A reading that may not wait for the hour (the caller's `mayNotWait`: in the sketch, a
+// report that ends a long silence). It waits its 5 minutes with the other parts of its
+// report, and no longer.
+static void testGateMayNotWait() {
+  // Soon after a write: released 5 minutes after the first of the readings, not an hour
+  // after the write
+  {
+    flashsave::SaveGate g;
+    const uint32_t t0 = 5000;
+    flashsave::gateSaved(g, 7, t0);
+    gKey = 7;
+    gMayNotWait = true;
+    const uint32_t first = t0 + 2 * MIN;
+    uint32_t released = 0;
+    for (uint32_t t = first; t < t0 + 3 * 60 * MIN; t += 1000) {
+      if (!flashsave::gateHolds(g, true, t, keyHash, kTimes, mayNotWait)) {
+        released = t;
+        break;
+      }
+    }
+    CHECK_MSG(released >= first + 5 * MIN && released <= first + 5 * MIN + kTimes.lookMs, "released %u ms after the first",
+              (unsigned)(released - first));
+    // And it stays released until the save is done
+    CHECK(!flashsave::gateHolds(g, true, released + 1000, keyHash, kTimes, mayNotWait));
+    CHECK(!flashsave::gateHolds(g, true, released + 10 * MIN, keyHash, kTimes, mayNotWait));
+    // The same readings without that word wait for the hour
+    flashsave::SaveGate h;
+    flashsave::gateSaved(h, 7, t0);
+    gMayNotWait = false;
+    released = 0;
+    for (uint32_t t = first; t < t0 + 3 * 60 * MIN; t += 1000) {
+      if (!flashsave::gateHolds(h, true, t, keyHash, kTimes, mayNotWait)) {
+        released = t;
+        break;
+      }
+    }
+    CHECK_MSG(released >= t0 + 60 * MIN && released <= t0 + 60 * MIN + kTimes.lookMs, "released %u ms after the write",
+              (unsigned)(released - t0));
+  }
+
+  // Readings have waited 20 minutes when one arrives that may not wait: released at the
+  // next look, since their own 5 minutes are long over
+  {
+    flashsave::SaveGate g;
+    flashsave::gateSaved(g, 7, 0);
+    gKey = 7;
+    gMayNotWait = false;
+    for (uint32_t t = 2 * MIN; t < 22 * MIN; t += 1000) {
+      CHECK(flashsave::gateHolds(g, true, t, keyHash, kTimes, mayNotWait));
+    }
+    gMayNotWait = true;
+    uint32_t released = 0;
+    for (uint32_t t = 22 * MIN; t < 60 * MIN; t += 1000) {
+      if (!flashsave::gateHolds(g, true, t, keyHash, kTimes, mayNotWait)) {
+        released = t;
+        break;
+      }
+    }
+    CHECK_MSG(released >= 22 * MIN && released <= 22 * MIN + kTimes.lookMs, "released at %u ms", (unsigned)released);
+    // ... and when the caller takes the word back before a save, the readings wait again
+    gMayNotWait = false;
+    bool heldAgain = false;
+    for (uint32_t t = released + 1000; t < released + 2 * MIN; t += 1000) {
+      heldAgain = flashsave::gateHolds(g, true, t, keyHash, kTimes, mayNotWait);
+      if (heldAgain) break;
+    }
+    CHECK(heldAgain);
+  }
+
+  // The caller is asked at a look and not between two, not while nothing is dirty, not
+  // before the file's first write, and not when the key changed (that decides alone)
+  {
+    flashsave::SaveGate g;
+    gKey = 7;
+    gMayNotWait = true;
+    gMayNotWaitCalls = 0;
+    for (uint32_t t = 0; t < 10 * MIN; t += 1000) {
+      CHECK(!flashsave::gateHolds(g, true, t, keyHash, kTimes, mayNotWait));  // never written: nothing waits
+    }
+    CHECK(gMayNotWaitCalls == 0);
+    flashsave::gateSaved(g, 7, 10 * MIN);
+    for (uint32_t t = 10 * MIN; t < 20 * MIN; t += 1000) {
+      CHECK(!flashsave::gateHolds(g, false, t, keyHash, kTimes, mayNotWait));
+    }
+    CHECK(gMayNotWaitCalls == 0);
+    gMayNotWait = false;
+    gKeyCalls = 0;
+    for (uint32_t t = 20 * MIN; t < 50 * MIN; t += 10) {
+      (void)flashsave::gateHolds(g, true, t, keyHash, kTimes, mayNotWait);
+    }
+    CHECK_MSG(gMayNotWaitCalls >= 59 && gMayNotWaitCalls <= 61 && gMayNotWaitCalls == gKeyCalls, "%ld asks, %ld looks in 30 minutes",
+              gMayNotWaitCalls, gKeyCalls);
+    gKey = 8;
+    gMayNotWaitCalls = 0;
+    for (uint32_t t = 50 * MIN; t < 55 * MIN; t += 1000) {
+      CHECK(!flashsave::gateHolds(g, true, t, keyHash, kTimes, mayNotWait));  // the key changed, the write is old
+    }
+    CHECK(gMayNotWaitCalls == 0);
+  }
+
+  // To the millisecond, with a look at every call
+  static const flashsave::GateTimes kExact = {100, 1000, 50, 0};
+  {
+    // its 50 ms, soon after a write: 49 and 50 ms after the first of the readings
+    flashsave::SaveGate g;
+    flashsave::gateSaved(g, 7, 5000);
+    gKey = 7;
+    gMayNotWait = true;
+    CHECK(flashsave::gateHolds(g, true, 5010, keyHash, kExact, mayNotWait));
+    CHECK(flashsave::gateHolds(g, true, 5059, keyHash, kExact, mayNotWait));
+    CHECK(!flashsave::gateHolds(g, true, 5060, keyHash, kExact, mayNotWait));
+  }
+  {
+    // the key's 100 ms are not its own: it does not wait for them
+    flashsave::SaveGate g;
+    flashsave::gateSaved(g, 7, 5000);
+    gKey = 7;
+    gMayNotWait = true;
+    CHECK(flashsave::gateHolds(g, true, 5000, keyHash, kExact, mayNotWait));
+    CHECK(!flashsave::gateHolds(g, true, 5050, keyHash, kExact, mayNotWait));
+  }
+  {
+    // something that matters changed as well: the key's rule, 100 ms after the write, and
+    // not the 50 ms of the readings
+    flashsave::SaveGate g;
+    flashsave::gateSaved(g, 7, 5000);
+    gKey = 8;
+    gMayNotWait = true;
+    CHECK(flashsave::gateHolds(g, true, 5010, keyHash, kExact, mayNotWait));
+    CHECK(flashsave::gateHolds(g, true, 5099, keyHash, kExact, mayNotWait));
+    CHECK(!flashsave::gateHolds(g, true, 5100, keyHash, kExact, mayNotWait));
+  }
+  {
+    // after the save the next readings wait as usual, each wait its own
+    flashsave::SaveGate g;
+    flashsave::gateSaved(g, 7, 5000);
+    gKey = 7;
+    gMayNotWait = true;
+    CHECK(flashsave::gateHolds(g, true, 5010, keyHash, kExact, mayNotWait));
+    CHECK(!flashsave::gateHolds(g, true, 5060, keyHash, kExact, mayNotWait));
+    flashsave::gateSaved(g, 7, 5061);
+    gMayNotWait = false;
+    CHECK(flashsave::gateHolds(g, true, 5070, keyHash, kExact, mayNotWait));
+    CHECK(flashsave::gateHolds(g, true, 6060, keyHash, kExact, mayNotWait));
+    CHECK(!flashsave::gateHolds(g, true, 6061, keyHash, kExact, mayNotWait));
+  }
+  {
+    // holdFlag() passes the caller's word on
+    flashsave::SaveGate g;
+    flashsave::gateSaved(g, 7, 5000);
+    gKey = 7;
+    gMayNotWait = true;
+    bool dirty = true;
+    CHECK(flashsave::holdFlag(g, dirty, 5010, keyHash, kExact, mayNotWait) && !dirty);
+    dirty = true;
+    CHECK(!flashsave::holdFlag(g, dirty, 5060, keyHash, kExact, mayNotWait) && dirty);
+    // and without one, readings wait for the 1000 ms
+    flashsave::SaveGate h;
+    flashsave::gateSaved(h, 7, 5000);
+    dirty = true;
+    CHECK(flashsave::holdFlag(h, dirty, 5010, keyHash, kExact) && !dirty);
+    dirty = true;
+    CHECK(flashsave::holdFlag(h, dirty, 5060, keyHash, kExact) && !dirty);
+    dirty = true;
+    CHECK(!flashsave::holdFlag(h, dirty, 6000, keyHash, kExact) && dirty);
+  }
+  gMayNotWait = false;
+
+  // behindBy(): the file's time is more than the limit behind the time in RAM
+  {
+    const double day0 = 1796000000.0;  // 2026-11-30
+    CHECK(!flashsave::behindBy(day0, day0, 21600));
+    CHECK(!flashsave::behindBy(day0 + 21600.0, day0, 21600));  // six hours to the second: not more
+    CHECK(flashsave::behindBy(day0 + 21601.0, day0, 21600));
+    CHECK(flashsave::behindBy(day0 + 21600.5, day0, 21600));
+    CHECK(!flashsave::behindBy(day0 + 21599.0, day0, 21600));
+    CHECK(!flashsave::behindBy(day0, day0 + 86400.0, 21600));  // the file is ahead (a note with an older time)
+    CHECK(flashsave::behindBy(day0, 0.0, 21600));              // the file has no time for it
+    CHECK(!flashsave::behindBy(0.0, 0.0, 21600));              // no time in RAM (the clock is not set)
+    CHECK(!flashsave::behindBy(0.0, day0, 21600));
+    CHECK(!flashsave::behindBy(-5.0, -100000.0, 21600));       // nothing below 0 is a time
+    CHECK(!flashsave::behindBy(0.0, -100000.0, 21600));        // and no time in RAM is ahead of none
+    CHECK(flashsave::behindBy(1.0, 0.0, 0));
+    CHECK(!flashsave::behindBy(day0 + 4000000000.0, day0, 4294967295u));  // the limit is not cut short
+    CHECK(flashsave::behindBy(day0 + 4294967296.0, day0, 4294967295u));
+  }
+}
+
 // ----------------------------------------------------------------------------
 // The gate around the sketch's periodic block
 // ----------------------------------------------------------------------------
 // The block is a copy of the lines in loop() (master's, and the form pull request 331
 // gives them: one deadline for both files), with the lines this change puts before and
 // after it. The save functions stand for saveSensorRegistry() and
-// saveClientMetadataCache(), which reach gateSaved() through serverWriteFileAtomic().
+// saveClientMetadataCache(), which reach flashNoteRamImageSaved() through
+// posix_write_file(): the gate is told, the file's dirty flag goes down, and the file is
+// no longer behind any sensor's last report. `gLeaveFlagsUp` is the sketch before it
+// lowered the flag there.
 namespace sketch {
 static const unsigned long REGISTRY_SAVE_INTERVAL_MS = 300000UL;
 static const flashsave::GateTimes kRegistryTimes = {300000u, 3600000u, 300000u, 30000u};
@@ -1556,21 +1754,27 @@ static flashsave::SaveGate gRegistryGate, gMetadataGate;
 static uint32_t gRegistryKey, gMetadataKey;
 static uint32_t gClock;
 static std::vector<uint32_t> gRegistrySaves, gMetadataSaves;  // when
+static bool gRegistryBehind;  // a report is unsaved that ends a long silence (sensorRegistryBehind())
+static bool gLeaveFlagsUp;
 static uint32_t registryKeyHash() { return gRegistryKey; }
 static uint32_t metadataKeyHash() { return gMetadataKey; }
+static bool registryBehind() { return gRegistryBehind; }
 static void saveSensorRegistry() {
   gRegistrySaves.push_back(gClock);
+  gRegistryBehind = false;
   flashsave::gateSaved(gRegistryGate, gRegistryKey, gClock);
+  if (!gLeaveFlagsUp) gSensorRegistryDirty = false;
 }
 static void saveClientMetadataCache() {
   gMetadataSaves.push_back(gClock);
   flashsave::gateSaved(gMetadataGate, gMetadataKey, gClock);
+  if (!gLeaveFlagsUp) gClientMetadataDirty = false;
 }
 
 static void loopPass(unsigned long now, bool as331) {
   gClock = (uint32_t)now;
-  const bool registrySaveHeld =
-      flashsave::holdFlag(gRegistryGate, gSensorRegistryDirty, (uint32_t)now, registryKeyHash, kRegistryTimes);
+  const bool registrySaveHeld = flashsave::holdFlag(gRegistryGate, gSensorRegistryDirty, (uint32_t)now, registryKeyHash,
+                                                    kRegistryTimes, registryBehind);
   const bool metadataSaveHeld =
       flashsave::holdFlag(gMetadataGate, gClientMetadataDirty, (uint32_t)now, metadataKeyHash, kMetadataTimes);
 
@@ -1614,6 +1818,21 @@ static void reset() {
   gClock = 0;
   gRegistrySaves.clear();
   gMetadataSaves.clear();
+  gRegistryBehind = false;
+  gLeaveFlagsUp = false;
+}
+
+// A save made at once, outside the periodic block (a snooze, the expected firmware
+// version): the sketch raises the flag and saves.
+static void eagerRegistrySave(unsigned long now) {
+  gClock = (uint32_t)now;
+  gSensorRegistryDirty = true;
+  saveSensorRegistry();
+}
+static void eagerMetadataSave(unsigned long now) {
+  gClock = (uint32_t)now;
+  gClientMetadataDirty = true;
+  saveClientMetadataCache();
 }
 }  // namespace sketch
 
@@ -1715,19 +1934,160 @@ static void testGateInLoop() {
     CHECK(!gSensorRegistryDirty && !gClientMetadataDirty);
 
     // A save from elsewhere while the flag is held (a snooze, a removal: the sketch saves
-    // at once and may leave the flag up): the periodic save then waits its hour again
-    reset();
-    for (unsigned long now = 0; now < 10 * HOUR; now += 500) {
-      if (now % 120000UL == 0) gSensorRegistryDirty = true;
-      if (now == 5 * HOUR + 30 * 60000UL) {
-        gClock = (uint32_t)now;
-        saveSensorRegistry();  // eager
+    // at once): the periodic save then waits its hour again, with the flag left up after
+    // that save (the sketch as it was) or lowered
+    for (int leaveUp = 0; leaveUp < 2; ++leaveUp) {
+      reset();
+      gLeaveFlagsUp = leaveUp != 0;
+      for (unsigned long now = 0; now < 10 * HOUR; now += 500) {
+        if (now % 120000UL == 0) gSensorRegistryDirty = true;
+        if (now == 5 * HOUR + 30 * 60000UL) {
+          gClock = (uint32_t)now;
+          saveSensorRegistry();  // eager
+        }
+        loopPass(now, as331 != 0);
       }
-      loopPass(now, as331 != 0);
+      bool eagerSeen = false;
+      for (size_t i = 2; i < gRegistrySaves.size(); ++i) {
+        const bool eager = gRegistrySaves[i] == 5 * HOUR + 30 * 60000UL;
+        if (eager) eagerSeen = true;
+        if (!eager) CHECK(gRegistrySaves[i] - gRegistrySaves[i - 1] >= HOUR);
+      }
+      CHECK(eagerSeen);
     }
-    for (size_t i = 2; i < gRegistrySaves.size(); ++i) {
-      const bool eager = gRegistrySaves[i] == 5 * HOUR + 30 * 60000UL;
-      if (!eager) CHECK(gRegistrySaves[i] - gRegistrySaves[i - 1] >= HOUR);
+
+    // A save made at once with nothing else waiting (a snooze on a quiet evening, the
+    // expected firmware version): that is the only save. With the flag left up after it,
+    // as the sketch did, the periodic save wrote the same contents once more, an hour
+    // (six) later.
+    for (int leaveUp = 0; leaveUp < 2; ++leaveUp) {
+      reset();
+      gLeaveFlagsUp = leaveUp != 0;
+      // The server has run for a while and both files were saved once
+      gSensorRegistryDirty = gClientMetadataDirty = true;
+      for (unsigned long now = 0; now < HOUR; now += 500) loopPass(now, as331 != 0);
+      CHECK(gRegistrySaves.size() == 1 && gMetadataSaves.size() == 1);
+      CHECK(!gSensorRegistryDirty && !gClientMetadataDirty);
+      const unsigned long at = HOUR + 17 * 60000UL;
+      for (unsigned long now = HOUR; now < 12 * HOUR; now += 500) {
+        if (now == at) {
+          eagerRegistrySave(now);
+          eagerMetadataSave(now);
+          CHECK(gSensorRegistryDirty == (leaveUp != 0));
+          CHECK(gClientMetadataDirty == (leaveUp != 0));
+        }
+        loopPass(now, as331 != 0);
+      }
+      if (leaveUp == 0) {
+        CHECK_MSG(gRegistrySaves.size() == 2, "%zu registry saves (form %d)", gRegistrySaves.size(), as331);
+        CHECK_MSG(gMetadataSaves.size() == 2, "%zu metadata saves (form %d)", gMetadataSaves.size(), as331);
+      } else {
+        CHECK_MSG(gRegistrySaves.size() == 3, "%zu registry saves, flag left up (form %d)", gRegistrySaves.size(), as331);
+        CHECK_MSG(gMetadataSaves.size() == 3, "%zu metadata saves, flag left up (form %d)", gMetadataSaves.size(), as331);
+        if (gRegistrySaves.size() == 3) {
+          CHECK(gRegistrySaves[2] - at >= HOUR && gRegistrySaves[2] - at <= HOUR + 6 * 60000UL);
+        }
+        if (gMetadataSaves.size() == 3) {
+          CHECK(gMetadataSaves[2] - at >= 6 * HOUR && gMetadataSaves[2] - at <= 6 * HOUR + 11 * 60000UL);
+        }
+      }
+      CHECK(!gSensorRegistryDirty && !gClientMetadataDirty);
+    }
+
+    // A report in two parts that begins 10 seconds before the hour after a save made at
+    // once is over: both parts go in one save, 5 minutes after the first. With the flag
+    // left up after that save, the wait had begun with it: the first part was saved alone
+    // as soon as the hour was over, and the second part waited an hour more.
+    for (int leaveUp = 0; leaveUp < 2; ++leaveUp) {
+      reset();
+      gLeaveFlagsUp = leaveUp != 0;
+      gSensorRegistryDirty = true;
+      for (unsigned long now = 0; now < HOUR; now += 500) loopPass(now, as331 != 0);
+      CHECK(gRegistrySaves.size() == 1);
+      const unsigned long at = HOUR + 17 * 60000UL;
+      const unsigned long part1 = at + HOUR - 10000UL, part2 = at + HOUR + 10000UL;
+      for (unsigned long now = HOUR; now < 5 * HOUR; now += 500) {
+        if (now == at) eagerRegistrySave(now);
+        if (now == part1 || now == part2) gSensorRegistryDirty = true;
+        loopPass(now, as331 != 0);
+      }
+      if (leaveUp == 0) {
+        CHECK_MSG(gRegistrySaves.size() == 3, "%zu registry saves (form %d)", gRegistrySaves.size(), as331);
+        if (gRegistrySaves.size() == 3) {
+          CHECK_MSG(gRegistrySaves[2] >= part1 + 5 * 60000UL && gRegistrySaves[2] <= part1 + 5 * 60000UL + 31000UL,
+                    "saved %lu ms after the first part (form %d)", (unsigned long)gRegistrySaves[2] - part1, as331);
+          CHECK(gRegistrySaves[2] > part2);
+        }
+      } else {
+        // the first part alone, within a look of the hour's end; then the second, an hour on
+        CHECK_MSG(gRegistrySaves.size() == 4, "%zu registry saves, flag left up (form %d)", gRegistrySaves.size(), as331);
+        if (gRegistrySaves.size() == 4) {
+          CHECK(gRegistrySaves[2] >= at + HOUR && gRegistrySaves[2] <= at + HOUR + 31000UL);
+          CHECK(gRegistrySaves[3] - gRegistrySaves[2] >= HOUR);
+        }
+      }
+    }
+
+    // A report that ends a long silence, one minute after a periodic save: on the chip 5
+    // minutes after it came (and a look, and the block's own 5 minutes), where a reading
+    // of a sensor that reports all day waits for the hour
+    for (int behind = 0; behind < 2; ++behind) {
+      reset();
+      gSensorRegistryDirty = true;
+      for (unsigned long now = 0; now < HOUR; now += 500) loopPass(now, as331 != 0);
+      CHECK(gRegistrySaves.size() == 1);
+      // readings of other sensors, saved by the periodic save at about 2 hours
+      const unsigned long other = HOUR + 50 * 60000UL;
+      unsigned long reportAt = 0;
+      for (unsigned long now = HOUR; now < 6 * HOUR; now += 500) {
+        if (now == other) gSensorRegistryDirty = true;
+        if (reportAt == 0 && gRegistrySaves.size() == 2 && now >= gRegistrySaves[1] + 60000UL) {
+          reportAt = now;
+          gSensorRegistryDirty = true;
+          gRegistryBehind = behind != 0;
+        }
+        loopPass(now, as331 != 0);
+      }
+      CHECK(reportAt != 0);
+      CHECK_MSG(gRegistrySaves.size() == 3, "%zu registry saves (form %d, behind %d)", gRegistrySaves.size(), as331, behind);
+      if (gRegistrySaves.size() == 3 && reportAt != 0) {
+        const unsigned long waited = (unsigned long)gRegistrySaves[2] - reportAt;
+        if (behind != 0) {
+          CHECK_MSG(waited >= 5 * 60000UL && waited <= 5 * 60000UL + 31000UL, "waited %lu ms (form %d)", waited, as331);
+        } else {
+          CHECK_MSG(waited >= 59 * 60000UL && waited <= 59 * 60000UL + 31000UL, "waited %lu ms (form %d)", waited, as331);
+        }
+      }
+      CHECK(!gSensorRegistryDirty && !gRegistryBehind);
+    }
+
+    // The same while readings of other sensors already wait: nothing more to settle, so
+    // the report is on the chip within a look. Without it, those readings wait on.
+    for (int behind = 0; behind < 2; ++behind) {
+      reset();
+      gSensorRegistryDirty = true;
+      for (unsigned long now = 0; now < HOUR; now += 500) loopPass(now, as331 != 0);
+      CHECK(gRegistrySaves.size() == 1);
+      const unsigned long reportAt = HOUR + 40 * 60000UL;
+      for (unsigned long now = HOUR; now < 3 * HOUR; now += 500) {
+        if (now >= HOUR + 10 * 60000UL && now % 120000UL == 0) gSensorRegistryDirty = true;
+        if (now == reportAt) {
+          gSensorRegistryDirty = true;
+          gRegistryBehind = behind != 0;
+        }
+        loopPass(now, as331 != 0);
+      }
+      // The first reading after the hour was saved at 1:15, so the next is due at 2:15
+      CHECK(gRegistrySaves.size() >= 3);
+      if (gRegistrySaves.size() >= 3) {
+        CHECK(gRegistrySaves[1] < reportAt - 20 * 60000UL);
+        const long after = (long)gRegistrySaves[2] - (long)reportAt;
+        if (behind != 0) {
+          CHECK_MSG(after >= 0 && after <= 31000L, "saved %ld ms after the report (form %d)", after, as331);
+        } else {
+          CHECK_MSG(after >= 30 * 60000L && after <= 36 * 60000L, "saved %ld ms after a plain reading (form %d)", after, as331);
+        }
+      }
     }
   }
 }
@@ -1930,6 +2290,7 @@ int main(int argc, char **argv) {
       {"chip errors", testChipErrors},
       {"disk full", testDiskFull},
       {"gate", testGate},
+      {"gate, may not wait", testGateMayNotWait},
       {"gate in loop()", testGateInLoop},
       {"retry", testRetry},
   };

@@ -198,14 +198,27 @@
 // and still saves at once what must be right after a restart: a new sensor or client, an
 // alarm, a name, a firmware state. When all that changed is readings (levels, voltages,
 // signal, the times of reports), the save waits: for the sensor registry until an hour
-// after its last write, for the client metadata six hours. A restart then brings back
-// readings that are at most that old, each with its own time, until the clients report
-// again. Set both to REGISTRY_SAVE_INTERVAL_MS to save as often as before.
+// after its last write, for the client metadata six hours. A restart brings the files
+// back as they were last saved: the reports of the last hour (six for the metadata) may
+// be missing, and each reading has its own, older time until its client reports again.
+// Set both to REGISTRY_SAVE_INTERVAL_MS to save as often as before.
 #ifndef FLASH_REGISTRY_READINGS_SAVE_MS
 #define FLASH_REGISTRY_READINGS_SAVE_MS 3600000UL   // sensor_registry.json: readings at most hourly
 #endif
 #ifndef FLASH_METADATA_READINGS_SAVE_MS
 #define FLASH_METADATA_READINGS_SAVE_MS 21600000UL  // client_metadata.json: readings at most every 6 hours
+#endif
+// A reading waits only while sensor_registry.json is at most this far behind its sensor's
+// last report. A report that comes later than that after the one the file knows of ends a
+// long silence: it is saved within about 5 minutes, as before this change, and does not
+// wait for the hour. checkStaleClients() goes by these times. After a restart that lost
+// such a report it would take the sensor for silent since the report before, alert for
+// its client at 49 hours and remove the sensor at 72 while another of that client is
+// fresh. With this limit the file is never further behind a sensor's last report than
+// this (beyond those 5 minutes), so a restart can make that check act early by this much
+// at most. Sensors that report more often than this are saved as the lines above say.
+#ifndef FLASH_REGISTRY_BEHIND_MAX_SECONDS
+#define FLASH_REGISTRY_BEHIND_MAX_SECONDS 21600UL  // 6 hours
 #endif
 // How often loop() looks at what is waiting to be saved (it hashes the records for that)
 #ifndef FLASH_SAVE_LOOK_MS
@@ -528,6 +541,10 @@ struct SensorRecord {
   // Reminder snooze (v2.2.13): >0 = reminder engine muted for this sensor since this epoch.
   // Set/cleared via /api/alarm/snooze or SMS SNOOZE/UNSNOOZE; auto-reset when the alarm clears.
   double reminderSnoozeEpoch;
+  // Flash wear: lastUpdateEpoch as sensor_registry.json holds it, set at every save of the
+  // registry (flashNoteRamImageSaved). RAM only, and read only once the file has been saved
+  // since the start (sensorRegistryBehind). 0: the file has no time for this record.
+  double fileUpdateEpoch;
 };
 
 // Per-client metadata (VIN voltage, etc.)
@@ -1454,7 +1471,8 @@ static const char *const kOneStepSaveFiles[] = {
 // What must be right in sensor_registry.json after a restart: which sensors there are,
 // their names and kinds, alarms, the text-message limits and snoozes. The readings (level,
 // mA, volts, the time of the last report, the 24-hour comparison) are left out: when only
-// those changed, the periodic save may wait (FLASH_REGISTRY_READINGS_SAVE_MS).
+// those changed, the periodic save may wait (FLASH_REGISTRY_READINGS_SAVE_MS), unless a
+// report ended a long silence (sensorRegistryBehind() below).
 static uint32_t sensorRegistryKeyHash() {
   flashsave::Hash h;
   for (uint8_t i = 0; i < gSensorRecordCount; ++i) {
@@ -1477,6 +1495,21 @@ static uint32_t sensorRegistryKeyHash() {
     h.number(rec.reminderSnoozeEpoch);
   }
   return h.value;
+}
+
+// For the registry's gate: true while the file is more than FLASH_REGISTRY_BEHIND_MAX_SECONDS
+// behind a sensor's last report. The reading that made it so may not wait an hour. The
+// gate asks only once the file has been saved since the start, which is when every
+// record's fileUpdateEpoch was set.
+static bool sensorRegistryBehind() {
+  for (uint8_t i = 0; i < gSensorRecordCount; ++i) {
+    const SensorRecord &rec = gSensorRecords[i];
+    if (rec.clientUid[0] == '\0') continue;  // not saved either
+    if (flashsave::behindBy(rec.lastUpdateEpoch, rec.fileUpdateEpoch, FLASH_REGISTRY_BEHIND_MAX_SECONDS)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 // The same for client_metadata.json: which clients there are, their firmware and update
@@ -1521,10 +1554,11 @@ static flashsave::Retry gConfigSaveRetry;
 // should wait, with gSensorRegistryDirty lowered for the periodic block. loop() raises
 // the flag again right after the block. The time is millis() of this moment and not
 // loop()'s `now`: a handler may have saved the file since loop() read the clock, and the
-// wait counts from that save (flashNoteRamImageSaved).
+// wait counts from that save (flashNoteRamImageSaved). A report that ends a long silence
+// does not wait for the hour (sensorRegistryBehind).
 static bool flashHoldRegistrySave() {
   return flashsave::holdFlag(gRegistrySaveGate, gSensorRegistryDirty, (uint32_t)millis(), sensorRegistryKeyHash,
-                             kRegistrySaveTimes);
+                             kRegistrySaveTimes, sensorRegistryBehind);
 }
 
 // The same for the client metadata and gClientMetadataDirty.
@@ -1582,16 +1616,25 @@ static inline bool serverWriteFileAtomic(const char *path, const char *data, siz
 
 // saveSensorRegistry() and saveClientMetadataCache() save through posix_write_file(),
 // which calls this after a save that worked: the file holds what is in RAM, and the wait
-// of its periodic save counts from here.
+// of its periodic save counts from here. Nothing of that file is unsaved now, so its dirty
+// flag goes down here, whoever saved. A save made at once (a snooze, the expected firmware
+// version) used to leave the flag up: a wait began with nothing to wait for, and the
+// periodic save wrote the same contents once more when it ended. For the registry, every
+// record also notes the time of its last report as the file now has it.
 static void flashNoteRamImageSaved(const char *path) {
   if (path == nullptr) {
     return;
   }
   const uint32_t nowMs = (uint32_t)millis();
   if (strcmp(path, "/fs" SENSOR_REGISTRY_PATH) == 0) {
+    for (uint8_t i = 0; i < gSensorRecordCount; ++i) {
+      gSensorRecords[i].fileUpdateEpoch = gSensorRecords[i].lastUpdateEpoch;
+    }
     flashsave::gateSaved(gRegistrySaveGate, sensorRegistryKeyHash(), nowMs);
+    gSensorRegistryDirty = false;
   } else if (strcmp(path, "/fs" CLIENT_METADATA_CACHE_PATH) == 0) {
     flashsave::gateSaved(gMetadataSaveGate, clientMetadataKeyHash(), nowMs);
+    gClientMetadataDirty = false;
   }
 }
 
