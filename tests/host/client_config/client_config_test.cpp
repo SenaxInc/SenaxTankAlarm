@@ -1,0 +1,851 @@
+// Host tests for the client's config file: saveConfigToFlash() and loadConfigFromFlash() of
+// TankAlarm-112025-Client-BluesOpta.ino, with the functions that make a config.
+//
+// The save wrote the config's text from a buffer of 4096 bytes and checked only that the text
+// was not empty. The text of three monitors or more is longer than that: its file was cut off
+// at 4096 bytes, the save counted as done ("Config applied and persisted" went to the server),
+// and the next start could not read the file and wrote the defaults over it. The save now
+// writes the whole text or nothing, and a start loads every text the save can write. These
+// tests hold the two together: a config of one monitor to MAX_MONITORS, as the firmware's
+// defaults, as a site sets it up and with every text and number at its longest, is saved
+// whole, loaded by a start, and the same after it.
+//
+// The code under test is not copied into this file. lift_config_code.py lifts it out of the
+// sketch when the suite is built, and the writer is TankAlarm_Platform.h's own. A folder of
+// this PC stands for the client's /cfg.
+//
+//   client_config_test <folder>     writes its files into <folder>, which it makes
+
+#include <ctype.h>
+#include <errno.h>
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <cerrno>
+#include <cstdio>
+#include <memory>
+#include <string>
+
+#include <ArduinoJson.h>
+
+#include "Arduino.h"
+
+static int failures = 0;
+static int checks = 0;
+
+#define CHECK(cond)                                                     \
+  do {                                                                  \
+    ++checks;                                                           \
+    if (!(cond)) {                                                      \
+      ++failures;                                                       \
+      printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);            \
+    }                                                                   \
+  } while (0)
+
+// As CHECK, and names the config the check was made with.
+#define CHECK_FOR(what, cond)                                           \
+  do {                                                                  \
+    ++checks;                                                           \
+    if (!(cond)) {                                                      \
+      ++failures;                                                       \
+      printf("FAIL %s:%d: %s: %s\n", __FILE__, __LINE__, (what), #cond); \
+    }                                                                   \
+  } while (0)
+
+// ---------------------------------------------------------------------------------------------
+// The client's flash: /cfg is a folder of this PC, and a write to it can be made to fail
+// ---------------------------------------------------------------------------------------------
+namespace flash {
+
+std::string folder;
+bool writesFail = false;  // every fopen() that writes fails with EIO
+int writes = 0;           // fopen()s that write, whether they fail or not
+
+std::string hostPath(const char *path) {
+  if (strncmp(path, "/cfg/", 5) != 0) {
+    printf("FAIL a path outside /cfg: %s\n", path);
+    ++failures;
+    return folder + "/outside_cfg";
+  }
+  return folder + "/" + (path + 5);
+}
+
+}  // namespace flash
+
+static FILE *test_fopen(const char *path, const char *mode) {
+  if (strchr(mode, 'w') != nullptr || strchr(mode, 'a') != nullptr) {
+    ++flash::writes;
+    if (flash::writesFail) {
+      errno = EIO;
+      return nullptr;
+    }
+  }
+  return fopen(flash::hostPath(path).c_str(), mode);
+}
+
+static int test_rename(const char *from, const char *to) {
+  return rename(flash::hostPath(from).c_str(), flash::hostPath(to).c_str());
+}
+
+static int test_remove(const char *path) {
+  return remove(flash::hostPath(path).c_str());
+}
+
+// The header does not call stat() at present. Should it come to, the call must reach this
+// folder as the others do.
+__attribute__((unused)) static int test_stat(const char *path, struct stat *st) {
+  return stat(flash::hostPath(path).c_str(), st);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Memory that runs out: the malloc() of the code under test, and the memory of its documents
+// ---------------------------------------------------------------------------------------------
+namespace heap {
+
+long left = -1;  // malloc()s that still work; -1: every one does
+
+void *take(size_t size) {
+  if (left == 0) {
+    return nullptr;
+  }
+  if (left > 0) {
+    --left;
+  }
+  return malloc(size);
+}
+
+}  // namespace heap
+
+// A document of the code under test takes its memory from here. Once `left` allocations are
+// used up, every further one fails; making a block smaller always works, as with newlib.
+struct DocumentMemory : ArduinoJson::Allocator {
+  long left = -1;  // allocations that still work; -1: every one does
+  long failed = 0;
+
+  bool take() {
+    if (left == 0) {
+      ++failed;
+      return false;
+    }
+    if (left > 0) {
+      --left;
+    }
+    return true;
+  }
+  void *allocate(size_t size) override { return take() ? malloc(size) : nullptr; }
+  void deallocate(void *block) override { free(block); }
+  void *reallocate(void *block, size_t size) override {
+    // The library asks for more only when a document grows; every such call counts.
+    return take() ? realloc(block, size) : nullptr;
+  }
+};
+
+static DocumentMemory gDocumentMemory;
+
+class TestJsonDocument : public ArduinoJson::JsonDocument {
+ public:
+  TestJsonDocument() : ArduinoJson::JsonDocument(&gDocumentMemory) {}
+};
+
+// ---------------------------------------------------------------------------------------------
+// The code under test
+// ---------------------------------------------------------------------------------------------
+// The file calls are replaced for the header and for the lifted code only: the system headers
+// and ArduinoJson are in already. "struct stat" stays as it is.
+#define stat(path, st) test_stat(path, st)
+#define fopen test_fopen
+#define rename test_rename
+#define remove test_remove
+#define TANKALARM_POSIX_FILE_IO_AVAILABLE
+#include "TankAlarm_Platform.h"
+#undef stat
+#undef rename
+#undef remove
+
+#include "TankAlarm_Config.h"
+#include "TankAlarm_Solar.h"
+#include "TankAlarm_Battery.h"
+
+// What the sketch has around its config code on an Opta. The code only asks whether the file
+// system object is there.
+#define ARDUINO_ARCH_MBED
+#define FILESYSTEM_AVAILABLE
+static int gFileSystemStandIn = 0;
+static int *mbedFS = &gFileSystemStandIn;
+
+// The longest config file the code under test saves and loads. It reads the limit from this
+// variable, so that a check can put a text exactly at the limit and one byte over it. Every
+// other check runs with the sketch's own figure, which the lifted code brings as
+// SKETCH_CLIENT_CONFIG_MAX_BYTES.
+static size_t gConfigMaxBytes = 0;
+#define CLIENT_CONFIG_MAX_BYTES gConfigMaxBytes
+
+#define JsonDocument TestJsonDocument
+#define malloc(size) heap::take(size)
+// The sketch is not built with these warnings, and what they find in it is not this suite's
+// to change.
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-parameter"
+#pragma GCC diagnostic ignored "-Wtype-limits"
+#ifdef __clang__  // its name for what GCC finds with -Wtype-limits
+#pragma GCC diagnostic ignored "-Wtautological-constant-out-of-range-compare"
+#endif
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+#include <client_config_lifted.inc>
+#pragma GCC diagnostic pop
+#undef malloc
+#undef JsonDocument
+#undef fopen
+
+// Loads the saved config as a start does: true when one was loaded. Every check loads through
+// here. The loader is called with the parameters it has in the sketch: when it takes a second
+// one, through which it tells a start more than "loaded or not" (a bool *), it is given one, so
+// that this suite builds on the loader as it stands.
+template <typename Loader>
+static auto loadWith(Loader loader, ClientConfig &cfg, int) -> decltype(loader(cfg, (bool *)nullptr)) {
+  bool more = false;
+  return loader(cfg, &more);
+}
+template <typename Loader>
+static auto loadWith(Loader loader, ClientConfig &cfg, long) -> decltype(loader(cfg)) {
+  return loader(cfg);
+}
+static bool loadConfig(ClientConfig &cfg) { return loadWith(loadConfigFromFlash, cfg, 0); }
+
+// ---------------------------------------------------------------------------------------------
+// The files of the folder
+// ---------------------------------------------------------------------------------------------
+static const char *const kConfigFile = "client_config.json";
+static const char *const kConfigTmp = "client_config.json.tmp";
+
+static std::string inFolder(const char *name) { return flash::folder + "/" + name; }
+
+static bool fileThere(const char *name) {
+  struct stat st;
+  return stat(inFolder(name).c_str(), &st) == 0;
+}
+
+static std::string fileBytes(const char *name) {
+  std::string bytes;
+  FILE *file = fopen(inFolder(name).c_str(), "rb");
+  if (file == nullptr) {
+    return bytes;
+  }
+  char block[4096];
+  size_t got;
+  while ((got = fread(block, 1, sizeof(block), file)) > 0) {
+    bytes.append(block, got);
+  }
+  fclose(file);
+  return bytes;
+}
+
+// Writes a file of the folder: true when it holds the bytes.
+static bool writeFile(const char *name, const std::string &bytes) {
+  FILE *file = fopen(inFolder(name).c_str(), "wb");
+  if (file == nullptr) {
+    return false;
+  }
+  const bool written = fwrite(bytes.data(), 1, bytes.size(), file) == bytes.size();
+  return (fclose(file) == 0) && written;
+}
+
+static void putFile(const char *name, const std::string &bytes) {
+  CHECK(writeFile(name, bytes));
+}
+
+// The flash as a client has it before its first save, and nothing that fails.
+static void freshClient() {
+  remove(inFolder(kConfigFile).c_str());
+  remove(inFolder(kConfigTmp).c_str());
+  flash::writesFail = false;
+  flash::writes = 0;
+  heap::left = -1;
+  gDocumentMemory.left = -1;
+  gDocumentMemory.failed = 0;
+  mbedFS = &gFileSystemStandIn;
+  gConfigMaxBytes = SKETCH_CLIENT_CONFIG_MAX_BYTES;
+  Serial.printed.clear();
+}
+
+static int timesPrinted(const char *text) {
+  int times = 0;
+  for (size_t at = Serial.printed.find(text); at != std::string::npos; at = Serial.printed.find(text, at + 1)) {
+    ++times;
+  }
+  return times;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Configs
+// ---------------------------------------------------------------------------------------------
+#define TEXT(field, value) strlcpy(field, value, sizeof(field))
+// Fills a text to its last character with quotes: each takes two bytes in the file.
+#define FULL(field)                              \
+  do {                                           \
+    memset(field, '"', sizeof(field) - 1);       \
+    field[sizeof(field) - 1] = '\0';             \
+  } while (0)
+
+// The firmware's own defaults: createDefaultConfig(), and initMonitorDefaults() for each
+// further monitor.
+static void defaultsConfig(ClientConfig &cfg, uint8_t monitors) {
+  createDefaultConfig(cfg);
+  for (uint8_t i = 1; i < monitors; ++i) {
+    initMonitorDefaults(cfg.monitors[i], i);
+  }
+  cfg.monitorCount = monitors;
+}
+
+// A site as the server's page sets one up: 4-20 mA tanks with alarms, a relay on another
+// client, unload tracking, a learned calibration, the solar charger and the battery.
+static void siteConfig(ClientConfig &cfg, uint8_t monitors) {
+  createDefaultConfig(cfg);
+  TEXT(cfg.siteName, "North Yard Tank Farm");
+  TEXT(cfg.deviceUid, "dev:860322068056545");
+  TEXT(cfg.deviceLabel, "North Yard Client");
+  TEXT(cfg.productUid, "com.example.fleet:tankalarm");
+  TEXT(cfg.dailyEmail, "operations@example.com");
+  cfg.sampleSeconds = 1800;
+  cfg.reportHour = 6;
+  cfg.reportMinute = 30;
+  cfg.solarPowered = true;
+  cfg.solarCharger.enabled = true;
+  cfg.solarCharger.pollIntervalSec = 300;
+  cfg.solarCharger.alertOnCommFailure = true;
+  initBatteryConfig(&cfg.batteryMonitor, BATTERY_TYPE_LIFEPO4, 12);
+  cfg.powerEcoEnterV = 12.5f;
+  cfg.powerEcoExitV = 12.75f;
+  cfg.healthCheckBaseIntervalMs = 600000;
+  cfg.configEpoch = 1796515200;
+  cfg.monitorCount = monitors;
+  for (uint8_t i = 0; i < monitors; ++i) {
+    MonitorConfig &mon = cfg.monitors[i];
+    initMonitorDefaults(mon, i);
+    snprintf(mon.name, sizeof(mon.name), "North Tank %u", (unsigned)(i + 1));
+    TEXT(mon.contents, "Diesel");
+    mon.userNumber = (uint8_t)(10 + i);
+    mon.sensorInterface = SENSOR_CURRENT_LOOP;
+    mon.primaryPin = i;
+    mon.currentLoopChannel = i;
+    mon.alarmsEnabled = true;
+    mon.highAlarmThreshold = 110.5f + i;
+    mon.lowAlarmThreshold = 18.25f;
+    mon.enableAlarmSms = true;
+    mon.reportThreshold = 2.5f;
+    TEXT(mon.relayTargetClient, "dev:860322068056529");
+    mon.relayMask = 0x03;
+    mon.relayTrigger = RELAY_TRIGGER_HIGH;
+    mon.relayMode = RELAY_MODE_UNTIL_CLEAR;
+    mon.relayMomentarySeconds[0] = 600;
+    mon.relayMomentarySeconds[1] = 900;
+    mon.sensorMountHeight = 1.5f;
+    mon.sensorRangeMax = 15.0f;
+    mon.fluidType = FLUID_DIESEL;
+    mon.hasLearnedCalibration = true;
+    mon.calSlope = 6.5f;
+    mon.calOffset = -26.25f;
+    mon.calTempCoef = 0.125f;
+    mon.calTempF = 68.5f;
+    mon.calVersion = 1796515000u + i;
+    mon.trackUnloads = true;
+    mon.unloadDropPercent = 60.0f;
+    mon.unloadAlarmSms = true;
+  }
+}
+
+// Every text filled to its last character, every number the longest its field holds and a
+// start keeps, every key that is written only when set, and "false" for "true".
+static void longestConfig(ClientConfig &cfg, uint8_t monitors) {
+  const float longest = -1.234568e-30f;   // 13 characters in the file
+  const float positive = 1.234568e-30f;   // 12, for a field that takes none below zero
+  createDefaultConfig(cfg);
+  FULL(cfg.siteName);
+  FULL(cfg.deviceUid);
+  FULL(cfg.deviceLabel);
+  FULL(cfg.clientFleet);
+  FULL(cfg.serverFleet);
+  FULL(cfg.productUid);
+  FULL(cfg.dailyEmail);
+  cfg.sampleSeconds = 65535;
+  cfg.reportHour = 255;
+  cfg.reportMinute = 255;
+  cfg.clearButtonPin = -128;
+  cfg.clearButtonActiveHigh = false;
+  cfg.solarPowered = false;
+  cfg.currentLoopI2cAddress = 255;
+  cfg.solarCharger.enabled = false;
+  cfg.solarCharger.modbusSlaveId = 247;
+  cfg.solarCharger.modbusBaudRate = 57600;
+  cfg.solarCharger.modbusTimeoutMs = 3999;
+  cfg.solarCharger.pollIntervalSec = 3599;
+  cfg.solarCharger.batteryCriticalVoltage = 10.12345f;
+  cfg.solarCharger.batteryLowVoltage = 11.12345f;
+  cfg.solarCharger.batteryHighVoltage = 14.12345f;
+  cfg.solarCharger.alertOnLowBattery = false;
+  cfg.solarCharger.alertOnFault = false;
+  cfg.solarCharger.alertOnCommFailure = false;
+  cfg.solarCharger.includeInDailyReport = false;
+  initBatteryConfig(&cfg.batteryMonitor, BATTERY_TYPE_LIFEPO4, 255);
+  cfg.batteryMonitor.enabled = false;
+  cfg.vinMonitor.enabled = false;
+  cfg.vinMonitor.analogPin = 7;
+  cfg.vinMonitor.r1Kohm = positive;
+  cfg.vinMonitor.r2Kohm = positive;
+  cfg.vinMonitor.pollIntervalSec = 65535;
+  cfg.vinMonitor.includeInDailyReport = false;
+  cfg.solarOnlyConfig.enabled = false;
+  cfg.solarOnlyConfig.startupDebounceVoltage = longest;
+  cfg.solarOnlyConfig.startupDebounceSec = 65535;
+  cfg.solarOnlyConfig.startupWarmupSec = 65535;
+  cfg.solarOnlyConfig.sensorGateVoltage = longest;
+  cfg.solarOnlyConfig.sunsetVoltage = longest;
+  cfg.solarOnlyConfig.sunsetConfirmSec = 65535;
+  cfg.solarOnlyConfig.opportunisticReportHours = 65535;
+  cfg.solarOnlyConfig.batteryFailureFallback = false;
+  cfg.solarOnlyConfig.batteryFailureThreshold = 255;
+  cfg.powerEcoEnterV = positive;
+  cfg.powerLowEnterV = positive;
+  cfg.powerCriticalEnterV = positive;
+  cfg.powerEcoExitV = positive;
+  cfg.powerLowExitV = positive;
+  cfg.powerCriticalExitV = positive;
+  cfg.healthCheckBaseIntervalMs = 2147483647;
+  cfg.configEpoch = 2147483647;
+  cfg.monitorCount = monitors;
+  for (uint8_t i = 0; i < monitors; ++i) {
+    MonitorConfig &mon = cfg.monitors[i];
+    initMonitorDefaults(mon, i);
+    mon.id = '"';
+    FULL(mon.name);
+    FULL(mon.contents);
+    mon.sensorIndex = 255;
+    mon.userNumber = 255;
+    mon.objectType = OBJECT_TANK;
+    mon.sensorInterface = SENSOR_CURRENT_LOOP;
+    mon.primaryPin = -32768;
+    mon.secondaryPin = -32768;
+    mon.currentLoopChannel = -32768;
+    mon.pulsePin = -32768;
+    mon.pulsesPerUnit = 255;
+    mon.hallEffectType = HALL_EFFECT_OMNIPOLAR;
+    mon.hallEffectDetection = HALL_DETECT_PULSE;
+    mon.pulseSampleDurationMs = 4294967295u;
+    mon.pulseAccumulatedMode = false;
+    mon.expectedPulseRate = positive;
+    mon.alarmsEnabled = false;
+    mon.highAlarmThreshold = longest;
+    mon.lowAlarmThreshold = longest;
+    mon.hysteresisValue = positive;
+    mon.enableDailyReport = false;
+    mon.enableAlarmSms = false;
+    mon.enableServerUpload = false;
+    mon.reportThreshold = positive;
+    FULL(mon.relayTargetClient);
+    mon.relayMask = 255;
+    mon.relayTrigger = RELAY_TRIGGER_HIGH;
+    mon.relayMode = RELAY_MODE_MANUAL_RESET;
+    for (uint8_t r = 0; r < 4; ++r) {
+      mon.relayMomentarySeconds[r] = 65535;
+    }
+    mon.relayMaxOnSeconds = 604800;
+    FULL(mon.digitalTrigger);
+    TEXT(mon.digitalSwitchMode, "NC");
+    mon.currentLoopType = CURRENT_LOOP_ULTRASONIC;
+    mon.sensorMountHeight = positive;
+    mon.loopPowerEnabled = false;
+    mon.loopPowerMode = LOOP_POWER_MODE_PWM;
+    mon.loopPowerPwmChannel = -32768;
+    mon.loopPowerWarmup = 4294967295u;
+    mon.loopPowerSampleDelay = 65535;
+    mon.sensorMinVoltage = positive;
+    mon.sensorRangeMin = longest;
+    mon.sensorRangeMax = longest;
+    FULL(mon.sensorRangeUnit);
+    mon.fluidType = FLUID_HEATING_OIL;
+    mon.fluidSpecificGravity = 1.234568f;
+    mon.hasLearnedCalibration = true;
+    mon.calSlope = longest;
+    mon.calOffset = longest;
+    mon.calTempCoef = longest;
+    mon.calTempF = longest;
+    mon.calVersion = 4294967295u;
+    mon.analogVoltageMin = longest;
+    mon.analogVoltageMax = longest;
+    mon.stuckDetectionEnabled = false;
+    mon.trackUnloads = false;
+    mon.unloadEmptyHeight = positive;
+    mon.unloadDropThreshold = positive;
+    mon.unloadDropPercent = 12.34568f;
+    mon.unloadAlarmSms = false;
+    mon.unloadAlarmEmail = false;
+  }
+}
+
+typedef void (*MakeConfig)(ClientConfig &cfg, uint8_t monitors);
+struct Kind {
+  const char *name;
+  MakeConfig make;
+};
+static const Kind kKinds[] = {
+    {"the firmware's defaults", defaultsConfig},
+    {"a site with alarms, relays and calibration", siteConfig},
+    {"every text and number at its longest", longestConfig},
+};
+
+// ---------------------------------------------------------------------------------------------
+// What a saved config must be
+// ---------------------------------------------------------------------------------------------
+// The first place two texts differ, with what stands there in each.
+static void showDifference(const std::string &first, const std::string &second) {
+  size_t at = 0;
+  while (at < first.size() && at < second.size() && first[at] == second[at]) {
+    ++at;
+  }
+  const size_t from = at > 40 ? at - 40 : 0;
+  printf("  the texts are %zu and %zu bytes and differ at byte %zu:\n  first  ...%s\n  second ...%s\n",
+         first.size(), second.size(), at, first.substr(from, 80).c_str(), second.substr(from, 80).c_str());
+}
+
+// Saves cfg on a client without a config file. Checks that the file is the config's whole text,
+// that a start loads it, and that what the start loaded is what was saved: it has the monitors
+// by their names, and saved again it gives the same file. Returns the file's size.
+static size_t checkSavedWholeAndLoads(const char *what, const ClientConfig &cfg) {
+  freshClient();
+  CHECK_FOR(what, saveConfigToFlash(cfg));
+  const std::string saved = fileBytes(kConfigFile);
+  CHECK_FOR(what, !saved.empty());
+  CHECK_FOR(what, !fileThere(kConfigTmp));
+
+  // The file is the text and no more: it ends where the text ends, and holds no end mark.
+  CHECK_FOR(what, !saved.empty() && saved[saved.size() - 1] == '}');
+  CHECK_FOR(what, saved.find('\0') == std::string::npos);
+  // A text that was cut off does not parse, and it lost the last thing the save writes.
+  {
+    JsonDocument doc;
+    const DeserializationError error = deserializeJson(doc, saved);
+    CHECK_FOR(what, !error);
+    if (error) {
+      printf("  the saved file of %zu bytes does not parse: %s\n", saved.size(), error.c_str());
+    }
+    CHECK_FOR(what, doc["sensors"].as<JsonArrayConst>().size() == cfg.monitorCount);
+    CHECK_FOR(what, doc["configEpoch"].is<uint32_t>() && doc["configEpoch"].as<uint32_t>() == cfg.configEpoch);
+  }
+  // The save wrote nothing a start refuses for its size.
+  CHECK_FOR(what, saved.size() <= (size_t)SKETCH_CLIENT_CONFIG_MAX_BYTES);
+
+  std::unique_ptr<ClientConfig> loaded(new ClientConfig);
+  memset(loaded.get(), 0xA5, sizeof(ClientConfig));
+  const bool loadedIt = loadConfig(*loaded);
+  CHECK_FOR(what, loadedIt);
+  if (!loadedIt) {
+    return saved.size();
+  }
+  CHECK_FOR(what, loaded->monitorCount == cfg.monitorCount);
+  CHECK_FOR(what, strcmp(loaded->siteName, cfg.siteName) == 0);
+  CHECK_FOR(what, strcmp(loaded->deviceUid, cfg.deviceUid) == 0);
+  CHECK_FOR(what, loaded->configEpoch == cfg.configEpoch);
+  for (uint8_t i = 0; i < cfg.monitorCount && i < loaded->monitorCount; ++i) {
+    CHECK_FOR(what, loaded->monitors[i].id == cfg.monitors[i].id);
+    CHECK_FOR(what, strcmp(loaded->monitors[i].name, cfg.monitors[i].name) == 0);
+    CHECK_FOR(what, loaded->monitors[i].sensorIndex == cfg.monitors[i].sensorIndex);
+    CHECK_FOR(what, loaded->monitors[i].alarmsEnabled == cfg.monitors[i].alarmsEnabled);
+    CHECK_FOR(what, loaded->monitors[i].highAlarmThreshold == cfg.monitors[i].highAlarmThreshold);
+    CHECK_FOR(what, loaded->monitors[i].lowAlarmThreshold == cfg.monitors[i].lowAlarmThreshold);
+    CHECK_FOR(what, loaded->monitors[i].relayMask == cfg.monitors[i].relayMask);
+  }
+
+  // Every value the file holds came back: saved again, the loaded config gives the same file.
+  CHECK_FOR(what, saveConfigToFlash(*loaded));
+  const std::string again = fileBytes(kConfigFile);
+  CHECK_FOR(what, again == saved);
+  if (again != saved) {
+    showDifference(saved, again);
+  }
+  return saved.size();
+}
+
+// ---------------------------------------------------------------------------------------------
+// The tests
+// ---------------------------------------------------------------------------------------------
+static size_t gLongestFile = 0;
+
+static void everyConfigIsSavedWholeAndLoaded() {
+  printf("Size of the config file in bytes, by the number of monitors:\n");
+  for (const Kind &kind : kKinds) {
+    printf("  %-44s", kind.name);
+    for (uint8_t monitors = 1; monitors <= MAX_MONITORS; ++monitors) {
+      std::unique_ptr<ClientConfig> cfg(new ClientConfig);
+      kind.make(*cfg, monitors);
+      char what[96];
+      snprintf(what, sizeof(what), "%s, %u monitor(s)", kind.name, (unsigned)monitors);
+      const size_t size = checkSavedWholeAndLoads(what, *cfg);
+      printf(" %6zu", size);
+      if (size > gLongestFile) {
+        gLongestFile = size;
+      }
+    }
+    printf("\n");
+  }
+  printf("  a start loads up to %zu bytes; the longest file above has %zu\n",
+         (size_t)SKETCH_CLIENT_CONFIG_MAX_BYTES, gLongestFile);
+  // The buffer the save had: the configs this is about are longer.
+  CHECK(gLongestFile > 4096);
+}
+
+// The limit is the loader's, and the save keeps to it: a text of exactly the limit is saved and
+// loaded, a text one byte longer is not written, and the file from before stays.
+static void aTextOverTheLimitIsNotWritten() {
+  std::unique_ptr<ClientConfig> small(new ClientConfig);
+  std::unique_ptr<ClientConfig> large(new ClientConfig);
+  std::unique_ptr<ClientConfig> larger(new ClientConfig);
+  std::unique_ptr<ClientConfig> loaded(new ClientConfig);
+  siteConfig(*small, 1);
+  siteConfig(*large, 3);
+  siteConfig(*larger, 4);
+
+  freshClient();
+  CHECK(saveConfigToFlash(*large));
+  const std::string largeText = fileBytes(kConfigFile);
+  CHECK(largeText.size() > 4096);
+
+  // Exactly the limit: saved, and a start loads it.
+  freshClient();
+  gConfigMaxBytes = largeText.size();
+  CHECK(saveConfigToFlash(*large));
+  CHECK(fileBytes(kConfigFile) == largeText);
+  CHECK(loadConfig(*loaded));
+  CHECK(loaded->monitorCount == 3);
+
+  // One byte over: nothing is written, the file from before stays and a start loads it.
+  freshClient();
+  CHECK(saveConfigToFlash(*small));
+  const std::string smallText = fileBytes(kConfigFile);
+  gConfigMaxBytes = largeText.size() - 1;
+  flash::writes = 0;
+  CHECK(!saveConfigToFlash(*large));
+  CHECK(flash::writes == 0);
+  CHECK(fileBytes(kConfigFile) == smallText);
+  CHECK(!fileThere(kConfigTmp));
+  CHECK(loadConfig(*loaded));
+  CHECK(loaded->monitorCount == 1);
+
+  // The save is tried again in every pass of loop(): it says why it failed, with both sizes,
+  // once for each size of text. A save of another size comes first, so that whatever failed
+  // before this test, the next one is new.
+  CHECK(!saveConfigToFlash(*larger));
+  Serial.printed.clear();
+  CHECK(!saveConfigToFlash(*large));
+  CHECK(timesPrinted("Failed to serialize config") == 1);
+  CHECK(timesPrinted((std::to_string(largeText.size()) + " bytes").c_str()) == 1);
+  CHECK(timesPrinted((" " + std::to_string(gConfigMaxBytes) + " ").c_str()) == 1);
+  CHECK(!saveConfigToFlash(*large));
+  CHECK(!saveConfigToFlash(*large));
+  CHECK(timesPrinted("Failed to serialize config") == 1);
+  CHECK(!saveConfigToFlash(*larger));
+  CHECK(timesPrinted("Failed to serialize config") == 2);
+  CHECK(flash::writes == 0);
+  CHECK(fileBytes(kConfigFile) == smallText);
+
+  // The loader's side of the same limit: a file one byte over it is not loaded.
+  freshClient();
+  putFile(kConfigFile, largeText);
+  gConfigMaxBytes = largeText.size() - 1;
+  CHECK(!loadConfig(*loaded));
+  gConfigMaxBytes = largeText.size();
+  CHECK(loadConfig(*loaded));
+  CHECK(loaded->monitorCount == 3);
+}
+
+// What the save left before it wrote the text whole: the first 4096 bytes of the text of three
+// monitors or more. A start does not load that file, with this firmware as with the one
+// before it, so such a client gets its config from the server again. Cut off after any other
+// number of bytes the text is not loaded either, nor is a file that holds no config at all.
+static void aFileThatWasCutOffIsNotLoaded() {
+  std::unique_ptr<ClientConfig> cfg(new ClientConfig);
+  std::unique_ptr<ClientConfig> loaded(new ClientConfig);
+  siteConfig(*cfg, 3);
+
+  freshClient();
+  CHECK(saveConfigToFlash(*cfg));
+  const std::string whole = fileBytes(kConfigFile);
+  CHECK(whole.size() > 4096);
+  CHECK(loadConfig(*loaded));
+
+  putFile(kConfigFile, whole.substr(0, 4096));
+  CHECK(!loadConfig(*loaded));
+  CHECK(timesPrinted("Config deserialization failed") == 1);
+
+  int notWritten = 0;
+  int loadedCutOff = 0;
+  for (size_t length = 1; length < whole.size(); ++length) {
+    if (!writeFile(kConfigFile, whole.substr(0, length))) {
+      ++notWritten;
+    } else if (loadConfig(*loaded)) {
+      ++loadedCutOff;
+      printf("  the text cut off after %zu of %zu bytes was loaded\n", length, whole.size());
+    }
+  }
+  CHECK(notWritten == 0);
+  CHECK(loadedCutOff == 0);
+
+  putFile(kConfigFile, "");
+  CHECK(!loadConfig(*loaded));
+  putFile(kConfigFile, "not a config");
+  CHECK(!loadConfig(*loaded));
+
+  // The whole text again: loaded as before.
+  putFile(kConfigFile, whole);
+  CHECK(loadConfig(*loaded));
+  CHECK(loaded->monitorCount == 3);
+}
+
+// A document that ran out of memory lacks what did not fit, and is whole JSON all the same: a
+// start would take it for the config. The save's documents get memory for k allocations, for
+// every k from none to enough: nothing is written until the document is whole.
+static void aDocumentThatRanOutOfMemoryIsNotWritten() {
+  std::unique_ptr<ClientConfig> before(new ClientConfig);
+  std::unique_ptr<ClientConfig> cfg(new ClientConfig);
+  siteConfig(*before, 1);
+  siteConfig(*cfg, MAX_MONITORS);
+
+  freshClient();
+  CHECK(saveConfigToFlash(*cfg));
+  const std::string whole = fileBytes(kConfigFile);
+
+  freshClient();
+  CHECK(saveConfigToFlash(*before));
+  const std::string beforeText = fileBytes(kConfigFile);
+
+  // With memory for `allocations` allocations, then one more, until a save asks for no more
+  // than it gets.
+  long refused = 0;
+  bool saved = false;
+  for (long allocations = 0;; ++allocations) {
+    gDocumentMemory.left = allocations;
+    gDocumentMemory.failed = 0;
+    flash::writes = 0;
+    saved = saveConfigToFlash(*cfg);
+    if (gDocumentMemory.failed == 0) {
+      CHECK(saved);
+      CHECK(fileBytes(kConfigFile) == whole);
+      break;
+    }
+    ++refused;
+    CHECK(!saved);
+    CHECK(flash::writes == 0);
+    const bool fileKept = fileBytes(kConfigFile) == beforeText;
+    CHECK(fileKept);
+    if (saved || !fileKept) {
+      break;  // the file is not the one from before any more: the next round would start wrong
+    }
+  }
+  gDocumentMemory.left = -1;
+  CHECK(saved);
+  // The document takes more than one allocation, so some of these saves ran out part way.
+  CHECK(refused > 1);
+  CHECK(!fileThere(kConfigTmp));
+}
+
+// The text goes into a buffer of its own size. Without memory for it nothing is written, and
+// the file from before stays. A start without memory for the file loads nothing either.
+static void withoutMemoryForTheTextNothingIsWritten() {
+  std::unique_ptr<ClientConfig> before(new ClientConfig);
+  std::unique_ptr<ClientConfig> cfg(new ClientConfig);
+  std::unique_ptr<ClientConfig> loaded(new ClientConfig);
+  siteConfig(*before, 1);
+  siteConfig(*cfg, MAX_MONITORS);
+
+  freshClient();
+  CHECK(saveConfigToFlash(*before));
+  const std::string beforeText = fileBytes(kConfigFile);
+  flash::writes = 0;
+  heap::left = 0;
+  CHECK(!saveConfigToFlash(*cfg));
+  CHECK(flash::writes == 0);
+  CHECK(fileBytes(kConfigFile) == beforeText);
+  CHECK(!fileThere(kConfigTmp));
+  CHECK(!loadConfig(*loaded));
+
+  heap::left = -1;
+  CHECK(saveConfigToFlash(*cfg));
+  CHECK(loadConfig(*loaded));
+  CHECK(loaded->monitorCount == MAX_MONITORS);
+}
+
+// A write that fails is a save that failed, and the file from before stays.
+static void aWriteThatFailsLeavesTheFile() {
+  std::unique_ptr<ClientConfig> before(new ClientConfig);
+  std::unique_ptr<ClientConfig> cfg(new ClientConfig);
+  std::unique_ptr<ClientConfig> loaded(new ClientConfig);
+  siteConfig(*before, 2);
+  siteConfig(*cfg, 5);
+
+  freshClient();
+  CHECK(saveConfigToFlash(*before));
+  const std::string beforeText = fileBytes(kConfigFile);
+  flash::writes = 0;
+  flash::writesFail = true;
+  CHECK(!saveConfigToFlash(*cfg));
+  CHECK(flash::writes > 0);  // it was the write that failed, nothing before it
+  CHECK(fileBytes(kConfigFile) == beforeText);
+  CHECK(loadConfig(*loaded));
+  CHECK(loaded->monitorCount == 2);
+
+  flash::writesFail = false;
+  CHECK(saveConfigToFlash(*cfg));
+  CHECK(loadConfig(*loaded));
+  CHECK(loaded->monitorCount == 5);
+}
+
+// Without a file system nothing is saved or loaded.
+static void withoutAFileSystemNothingIsSavedOrLoaded() {
+  std::unique_ptr<ClientConfig> cfg(new ClientConfig);
+  std::unique_ptr<ClientConfig> loaded(new ClientConfig);
+  siteConfig(*cfg, 3);
+
+  freshClient();
+  CHECK(saveConfigToFlash(*cfg));
+  mbedFS = nullptr;
+  flash::writes = 0;
+  CHECK(!saveConfigToFlash(*cfg));
+  CHECK(flash::writes == 0);
+  CHECK(!loadConfig(*loaded));
+  mbedFS = &gFileSystemStandIn;
+  CHECK(loadConfig(*loaded));
+  CHECK(loaded->monitorCount == 3);
+}
+
+int main(int argc, char **argv) {
+  if (argc != 2) {
+    fprintf(stderr, "usage: %s <folder for the test's files>\n", argv[0]);
+    return 2;
+  }
+  flash::folder = argv[1];
+  if (mkdir(flash::folder.c_str(), 0777) != 0 && errno != EEXIST) {
+    fprintf(stderr, "cannot make %s: %s\n", flash::folder.c_str(), strerror(errno));
+    return 2;
+  }
+
+  everyConfigIsSavedWholeAndLoaded();
+  aTextOverTheLimitIsNotWritten();
+  aFileThatWasCutOffIsNotLoaded();
+  aDocumentThatRanOutOfMemoryIsNotWritten();
+  withoutMemoryForTheTextNothingIsWritten();
+  aWriteThatFailsLeavesTheFile();
+  withoutAFileSystemNothingIsSavedOrLoaded();
+
+  remove(inFolder(kConfigFile).c_str());
+  remove(inFolder(kConfigTmp).c_str());
+  if (failures != 0) {
+    printf("client_config: %d of %d checks FAILED\n", failures, checks);
+    return 1;
+  }
+  printf("client_config: all %d checks passed\n", checks);
+  return 0;
+}
