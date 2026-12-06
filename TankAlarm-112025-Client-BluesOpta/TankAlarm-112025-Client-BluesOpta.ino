@@ -2715,17 +2715,24 @@ static void initializeStorage() {
     }
 
     mbedFS = new LittleFileSystem("cfg");
-    int err = mbedFS->mount(mbedAppPart);
-    if (err) {
-      // Format ONLY partition 4 (never the whole device).
-      Serial.println(F("Filesystem mount failed, formatting app partition (p4)..."));
-      err = mbedFS->reformat(mbedAppPart);
-      if (err) {
-        Serial.println(F("LittleFS format failed; running without persistence"));
-        delete mbedFS;
-        mbedFS = nullptr;
-        return;
-      }
+    // A mount can fail while the configuration is still there (the flash did not answer, a
+    // read failed, no memory). Only a partition that holds no file system is formatted, and
+    // ONLY partition 4 (never the whole device): see tankalarm_mount_or_format(). After any
+    // other failure the client runs without persistence until the next start, and the
+    // partition is left as it is.
+    int err = 0;
+    const TankAlarmMount mounted = tankalarm_mount_or_format(*mbedFS, mbedAppPart, &err);
+    if (mounted == TANKALARM_MOUNT_FORMATTED) {
+      Serial.println(F("No file system found on app partition (p4): a new one was formatted"));
+    } else if (mounted != TANKALARM_MOUNT_MOUNTED) {
+      Serial.print(mounted == TANKALARM_MOUNT_FORMAT_FAILED
+                       ? F("LittleFS format failed (error ")
+                       : F("Filesystem mount failed, app partition (p4) left as it is (error "));
+      Serial.print(err);
+      Serial.println(F("); running without persistence"));
+      delete mbedFS;
+      mbedFS = nullptr;
+      return;
     }
     gStorageAvailable = true;
     Serial.println(F("Mbed OS LittleFileSystem initialized (QSPI partition 4)"));
