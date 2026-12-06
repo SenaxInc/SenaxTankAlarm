@@ -1,0 +1,5688 @@
+// Host tests for TankAlarm-112025-Common/src/TankAlarm_PanelDay.h.
+//
+// Build and run: make -C tests/host/panel_day test ARDUINOJSON_DIR=/path/to/ArduinoJson/src
+//
+// The days the tests feed are made by dayOf(): a poll a minute, a battery at 12.8 V at night and
+// 13.6 V by day, and a panel that follows the profile given. The figures for whole days on the
+// server (829 minutes of sun on a clear summer day, 266 for a panel that drops out from 10:30 to
+// 16:30, 638 under heavy overcast) are those of the day simulation in the proposal.
+
+#include <fcntl.h>
+#include <math.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#include <map>
+
+#include <ArduinoJson.h>
+
+// The JSON documents that the header makes, and those of these tests, take their memory from a
+// heap that can be made to run out, as on a board whose memory is used up: after heapLeft(n), n
+// more allocations work and the next ones fail. Giving a block back, and making one smaller,
+// always work.
+struct TestHeap : ArduinoJson::Allocator {
+  long left = -1;          // allocations that still work; -1: every one does
+  long failing = -1;       // once those are used up: this many fail, then all work again; -1: all fail
+  unsigned long made = 0;  // allocations that worked
+  std::map<uintptr_t, size_t> sizes;  // of the blocks given out, by address
+
+  bool take() {
+    if (left != 0) {
+      if (left > 0) {
+        --left;
+      }
+      ++made;
+      return true;
+    }
+    if (failing > 0 && --failing == 0) {
+      left = -1;
+    }
+    return false;
+  }
+  void *allocate(size_t n) override {
+    if (!take()) {
+      return nullptr;
+    }
+    void *p = malloc(n);
+    if (p != nullptr) {
+      sizes[(uintptr_t)p] = n;
+    }
+    return p;
+  }
+  void deallocate(void *p) override {
+    sizes.erase((uintptr_t)p);
+    free(p);
+  }
+  void *reallocate(void *p, size_t n) override {
+    const uintptr_t key = (uintptr_t)p;
+    const std::map<uintptr_t, size_t>::const_iterator held = sizes.find(key);
+    const size_t was = held != sizes.end() ? held->second : 0;
+    if (n > was && !take()) {
+      return nullptr;
+    }
+    void *q = realloc(p, n);
+    if (q != nullptr || n == 0) {
+      sizes.erase(key);
+    }
+    if (q != nullptr) {
+      sizes[(uintptr_t)q] = n;
+    }
+    return q;
+  }
+};
+static TestHeap gHeap;
+
+class TestJsonDocument : public ArduinoJson::JsonDocument {
+ public:
+  TestJsonDocument() : ArduinoJson::JsonDocument(&gHeap) {}
+};
+#define JsonDocument TestJsonDocument
+
+// After `works` more allocations the heap is used up (-1: never). It then stays so, or with
+// `fails` given, that many allocations fail and it has memory again.
+static void heapLeft(long works, long fails = -1) {
+  gHeap.left = works;
+  gHeap.failing = fails;
+}
+
+#include "TankAlarm_PanelDay.h"
+
+using namespace panelday;
+
+static unsigned long gChecks = 0;
+static unsigned long gFailures = 0;
+
+#define CHECK(cond)                                                    \
+  do {                                                                 \
+    ++gChecks;                                                         \
+    if (!(cond)) {                                                     \
+      ++gFailures;                                                     \
+      printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);           \
+    }                                                                  \
+  } while (0)
+
+#define CHECK_TEXT(got, want)                                                          \
+  do {                                                                                 \
+    ++gChecks;                                                                         \
+    if (strcmp((got), (want)) != 0) {                                                  \
+      ++gFailures;                                                                     \
+      printf("FAIL %s:%d:\n  got  \"%s\"\n  want \"%s\"\n", __FILE__, __LINE__, (got), (want)); \
+    }                                                                                  \
+  } while (0)
+
+static bool near(double a, double b, double eps) { return fabs(a - b) <= eps; }
+
+static const uint32_t kMinuteMs = 60000UL;
+static const uint32_t kHourSec = 3600UL;
+static const uint32_t kDaySec = 86400UL;
+
+// ---------------------------------------------------------------------------------------------
+// Feeding polls
+// ---------------------------------------------------------------------------------------------
+
+static Sample sampleOf(float batteryV, float panelV, float chargeA) {
+  Sample s;
+  s.batteryVolts = batteryV;
+  s.panelVolts = panelV;
+  s.chargeAmps = chargeA;
+  return s;
+}
+
+static const Sample kNight = {12.8f, 0.0f, 0.03f};
+static const Sample kSun = {13.6f, 18.5f, 2.4f};
+static const Sample kDead = {12.6f, 0.2f, 0.0f};
+
+// A clock and a watch, with the events the polls gave.
+struct Rig {
+  Watch watch;
+  uint32_t nowMs;
+  unsigned dark;
+  unsigned stillDark;
+  unsigned back;
+  Change last;  // the last change with an event
+
+  explicit Rig(uint32_t startMs = 1000UL) : nowMs(startMs), dark(0), stillDark(0), back(0) {
+    memset(&last, 0, sizeof(last));
+  }
+
+  Change poll(const Sample &s) {
+    const Change change = watch.addPoll(nowMs, s);
+    if (change.event == EVENT_DARK) ++dark;
+    if (change.event == EVENT_STILL_DARK) ++stillDark;
+    if (change.event == EVENT_BACK) ++back;
+    if (change.event != EVENT_NONE) last = change;
+    return change;
+  }
+
+  // The first poll after a start, which stands for no time.
+  void start(const Sample &s) { poll(s); }
+
+  // `minutes` polls a minute apart, each standing for the minute before it.
+  void run(const Sample &s, uint32_t minutes) {
+    for (uint32_t i = 0; i < minutes; ++i) {
+      nowMs += kMinuteMs;
+      poll(s);
+    }
+  }
+
+  // One poll, `ms` after the one before.
+  Change after(uint32_t ms, const Sample &s) {
+    nowMs += ms;
+    return poll(s);
+  }
+
+  // `polls` polls, each `ms` after the one before.
+  void every(uint32_t ms, const Sample &s, uint32_t polls) {
+    for (uint32_t i = 0; i < polls; ++i) {
+      after(ms, s);
+    }
+  }
+
+  unsigned events() const { return dark + stillDark + back; }
+};
+
+// What the panel does over a day, by the minute of it (0 is the daily report, at night).
+typedef Sample (*Profile)(uint32_t minute);
+
+// Night until 7 hours in, sun for 10 hours, night again: 600 minutes of sun.
+static Sample healthyDay(uint32_t minute) { return minute >= 420 && minute < 1020 ? kSun : kNight; }
+static Sample deadDay(uint32_t) { return kDead; }
+// The panel's connection opens from 3.5 hours into the sun for 6 hours: 240 minutes of sun.
+static Sample droppingDay(uint32_t minute) {
+  if (minute >= 630 && minute < 990) return kDead;
+  return healthyDay(minute);
+}
+
+static void runDay(Rig &rig, Profile profile) {
+  for (uint32_t minute = 0; minute < 1440; ++minute) {
+    rig.nowMs += kMinuteMs;
+    rig.poll(profile(minute));
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The sun test
+// ---------------------------------------------------------------------------------------------
+
+static void testSunTest() {
+  // The margin.
+  CHECK(sunOn(13.6f, 12.6f, 0.0f));
+  CHECK(!sunOn(13.59f, 12.6f, 0.0f));
+  CHECK(sunOn(18.5f, 13.6f, 0.0f));
+  // The current.
+  CHECK(sunOn(0.0f, 12.6f, 0.2f));
+  CHECK(!sunOn(0.0f, 12.6f, 0.19f));
+  // An MPPT charging from a hot panel holds it close to the battery: 14.0 V against 13.5 V, 4 A.
+  CHECK(sunOn(14.0f, 13.5f, 4.0f));
+  CHECK(!sunOn(14.0f, 13.5f, 0.05f));
+  // Night, as the bench captured it.
+  CHECK(!sunOn(0.0f, 12.23f, 0.03f));
+  // A panel with half its cells stays under the battery, in the cold too.
+  CHECK(!sunOn(10.4f, 12.6f, 0.0f));
+  CHECK(!sunOn(12.35f, 11.6f, 0.0f));
+  // A 24 V system.
+  CHECK(sunOn(36.0f, 26.4f, 0.0f));
+  CHECK(!sunOn(27.0f, 26.4f, 0.0f));
+  // A reading that is not a number was not taken, and shows no sun: the other one decides.
+  CHECK(!sunOn(NAN, 12.6f, 0.0f));
+  CHECK(!sunOn(18.0f, NAN, 0.0f));
+  CHECK(!sunOn(0.0f, 12.6f, NAN));
+  CHECK(sunOn(NAN, 12.6f, 0.2f));   // without a panel voltage: by the current
+  CHECK(!sunOn(NAN, 12.6f, 0.19f));
+  CHECK(sunOn(13.6f, 12.6f, NAN));  // without a current: by the voltage
+  CHECK(!sunOn(13.59f, 12.6f, NAN));
+  CHECK(!sunOn(NAN, 12.6f, NAN));
+  CHECK(sunOn(18.0f, NAN, 0.2f));   // without a battery voltage there is no margin to pass
+  // An infinite one is no reading either, whichever way it points.
+  CHECK(!sunOn(INFINITY, 12.6f, 0.0f));
+  CHECK(!sunOn(-INFINITY, 12.6f, 0.0f));
+  CHECK(!sunOn(0.0f, 12.6f, INFINITY));
+  CHECK(!sunOn(18.0f, -INFINITY, 0.0f));
+  CHECK(!sunOn(18.0f, INFINITY, 0.0f));
+  CHECK(sunOn(INFINITY, 12.6f, 0.2f));
+  CHECK(sunOn(13.6f, 12.6f, -INFINITY));
+}
+
+// ---------------------------------------------------------------------------------------------
+// The watch: time
+// ---------------------------------------------------------------------------------------------
+
+static void testFirstPollStandsForNoTime() {
+  Rig rig(5000000UL);
+  rig.start(kSun);
+  CHECK(rig.watch.today().seenSec == 0);
+  CHECK(rig.watch.today().sunSec == 0);
+  // ... but its readings count.
+  CHECK(near(rig.watch.today().panelMaxV, 18.5, 1e-4));
+  CHECK(near(rig.watch.today().bestW, 13.6 * 2.4, 1e-3));
+  rig.run(kSun, 1);
+  CHECK(rig.watch.today().seenSec == 60);
+  CHECK(rig.watch.today().sunSec == 60);
+  // Whenever it comes: also a minute after the client started, when the time since its start is
+  // one that a poll could stand for.
+  Rig early(60000UL);
+  early.start(kSun);
+  CHECK(early.watch.today().seenSec == 0);
+  CHECK(early.watch.today().sunSec == 0);
+  CHECK(early.watch.darkSec() == 0);
+  early.run(kSun, 1);
+  CHECK(early.watch.today().seenSec == 60);
+}
+
+static void testEmptyDay() {
+  // A day with nothing in it: no time, and no reading either.
+  Day day;
+  memset(&day, 0, sizeof(day));
+  CHECK(empty(day));
+  day.seenSec = 1;
+  CHECK(!empty(day));
+  day.seenSec = 0;
+  day.sunSec = 1;
+  CHECK(!empty(day));
+  day.sunSec = 0;
+  day.panelMaxV = 0.1f;
+  CHECK(!empty(day));
+  day.panelMaxV = 0.0f;
+  day.bestW = 0.1f;
+  CHECK(!empty(day));
+  day.bestW = 0.0f;
+  CHECK(empty(day));
+  // A watch starts with one. Its first poll stands for no time and leaves its readings in the
+  // day: from then on the day is under way, which the client goes by while its charger is not
+  // polled, and for a flash copy that reads only after a daily report (finishPanelDay(),
+  // panelDayReady()).
+  Rig rig;
+  CHECK(empty(rig.watch.today()));
+  rig.start(kSun);
+  CHECK(rig.watch.today().seenSec == 0 && rig.watch.today().sunSec == 0);
+  CHECK(!empty(rig.watch.today()));
+  // The day's end leaves the next one with nothing in it.
+  rig.run(kSun, 5);
+  CHECK(!empty(rig.watch.today()));
+  rig.watch.finishDay();
+  CHECK(empty(rig.watch.today()));
+}
+
+static void testStepCap() {
+  // A poll stands for the time since the poll before it, up to 15 minutes ...
+  Rig rig;
+  rig.start(kNight);
+  rig.after(STEP_CAP_MS, kNight);
+  CHECK(rig.watch.today().seenSec == 900);
+  CHECK(rig.watch.darkSec() == 900);
+  // ... and for no time when it comes later than that: the link was down, and what the panel did
+  // meanwhile is not known. Its readings count, as those of the first poll after a start do, and
+  // the sun it shows counts as a second of sun (testSunAtPollsThatStandForNoTime()).
+  rig.after(STEP_CAP_MS + 1, kSun);
+  CHECK(rig.watch.today().seenSec == 900);
+  CHECK(rig.watch.today().sunSec == 1);
+  CHECK(rig.watch.darkSec() == 900);
+  CHECK(near(rig.watch.today().panelMaxV, 18.5, 1e-4));
+  CHECK(near(rig.watch.today().bestW, 13.6 * 2.4, 1e-3));
+  // The poll after it stands for its own minute again.
+  rig.run(kSun, 1);
+  CHECK(rig.watch.today().seenSec == 960);
+  CHECK(rig.watch.today().sunSec == 61);
+  // Two hours without a poll are no different.
+  rig.after(2UL * 3600000UL, kSun);
+  CHECK(rig.watch.today().seenSec == 960);
+  CHECK(rig.watch.today().sunSec == 62);
+  CHECK(rig.events() == 0);
+
+  // With a poll every hour, a poll stands for up to three and a half. Polls come a little more
+  // than an hour apart, so one that failed between two leaves them a little more than two hours
+  // apart, and two that failed a little more than three: both still count whole.
+  Rig hourly;
+  hourly.watch.setPollInterval(3600000UL);
+  hourly.start(kNight);
+  hourly.after(3600000UL, kNight);
+  CHECK(hourly.watch.today().seenSec == 3600);
+  hourly.after(2UL * 3600000UL + 250UL, kNight);  // one poll failed
+  CHECK(hourly.watch.today().seenSec == 3 * 3600);
+  hourly.after(3UL * 3600000UL + 500UL, kNight);  // two polls failed
+  CHECK(hourly.watch.today().seenSec == 6 * 3600);
+  hourly.after(12600000UL, kNight);               // three and a half hours to the millisecond
+  CHECK(hourly.watch.today().seenSec == 6 * 3600 + 12600);
+  hourly.after(12600001UL, kNight);               // a millisecond more
+  CHECK(hourly.watch.today().seenSec == 6 * 3600 + 12600);
+  hourly.after(4UL * 3600000UL + 750UL, kNight);  // three polls failed
+  CHECK(hourly.watch.today().seenSec == 6 * 3600 + 12600);
+  hourly.after(5UL * 3600000UL, kNight);
+  CHECK(hourly.watch.today().seenSec == 6 * 3600 + 12600);
+  CHECK(hourly.watch.darkSec() == 6 * 3600 + 12600);
+  // After a gap the polls count again, from whole seconds: the 750 ms that were left over before
+  // it went with the time that is not known. Three steps with 250 ms over leave 750 ms, which is
+  // no second yet (with the old 750 ms it would be one), and the fourth makes it.
+  hourly.after(3600250UL, kNight);
+  CHECK(hourly.watch.today().seenSec == 7 * 3600 + 12600);
+  hourly.after(3600250UL, kNight);
+  hourly.after(3600250UL, kNight);
+  CHECK(hourly.watch.today().seenSec == 9 * 3600 + 12600);
+  hourly.after(3600250UL, kNight);
+  CHECK(hourly.watch.today().seenSec == 10 * 3600 + 12600 + 1);
+
+  // A short interval leaves the 15 minutes where they are.
+  Rig quick;
+  quick.watch.setPollInterval(10000UL);
+  quick.start(kNight);
+  quick.after(STEP_CAP_MS, kNight);
+  CHECK(quick.watch.today().seenSec == 900);
+  quick.after(STEP_CAP_MS + 1, kNight);
+  CHECK(quick.watch.today().seenSec == 900);
+  // So does one of 4 minutes, of which three and a half are 14 minutes.
+  Rig four;
+  four.watch.setPollInterval(240000UL);
+  four.start(kNight);
+  four.after(900000UL, kNight);
+  CHECK(four.watch.today().seenSec == 900);
+  four.after(900001UL, kNight);
+  CHECK(four.watch.today().seenSec == 900);
+  // At 5 minutes it is 17.5 minutes: the time between the polls of a client in
+  // CRITICAL_HIBERNATE, whose polls come 907 seconds apart when two between them failed.
+  Rig five;
+  five.watch.setPollInterval(300000UL);
+  five.start(kNight);
+  five.after(907500UL, kNight);
+  CHECK(five.watch.today().seenSec == 907);
+  five.after(1050000UL, kNight);
+  CHECK(five.watch.today().seenSec == 907 + 1050);
+  five.after(1050001UL, kNight);
+  CHECK(five.watch.today().seenSec == 907 + 1050);
+  five.after(1207500UL, kNight);                  // three failed
+  CHECK(five.watch.today().seenSec == 907 + 1050);
+  // Half a millisecond of it is dropped: 300,001 ms gives 1,050,003.
+  Rig odd;
+  odd.watch.setPollInterval(300001UL);
+  odd.start(kNight);
+  odd.after(1050003UL, kNight);
+  CHECK(odd.watch.today().seenSec == 1050);
+  odd.after(1050004UL, kNight);
+  CHECK(odd.watch.today().seenSec == 1050);
+  // The interval can be made longer and shorter again.
+  odd.watch.setPollInterval(3600000UL);
+  odd.after(12600000UL, kNight);
+  CHECK(odd.watch.today().seenSec == 1050 + 12600);
+  odd.watch.setPollInterval(60000UL);
+  odd.after(900001UL, kNight);
+  CHECK(odd.watch.today().seenSec == 1050 + 12600);
+  odd.after(900000UL, kNight);
+  CHECK(odd.watch.today().seenSec == 1050 + 12600 + 900);
+
+  // A huge interval does not wrap: the longest step there is counts whole.
+  Rig huge;
+  huge.watch.setPollInterval(0xFFFFFFFFUL);
+  huge.start(kNight);
+  huge.after(3600000UL, kNight);
+  CHECK(huge.watch.today().seenSec == 3600);
+  huge.after(0xFFFFFFFFUL, kNight);
+  CHECK(huge.watch.today().seenSec == 3600 + 4294967);
+  Rig half;
+  half.watch.setPollInterval(0x80000000UL);  // three and a half times this is more than 2^32
+  half.start(kNight);
+  half.nowMs += 3600000UL;
+  half.poll(kNight);
+  CHECK(half.watch.today().seenSec == 3600);
+  // With such a cap a step of nearly 2^32 ms and what was left over do not wrap.
+  half.nowMs += 999UL;
+  half.poll(kNight);
+  half.nowMs += 0xFFFFFFFFUL;
+  half.poll(kNight);
+  CHECK(half.watch.today().seenSec == 3600 + 4294968);
+  // Under that, three and a half times the interval is not cut short by 32 bits on the way to
+  // it: 2^30 ms gives 3.5 x 2^30 ms.
+  Rig quarter;
+  quarter.watch.setPollInterval(0x40000000UL);
+  quarter.start(kNight);
+  quarter.after(0xE0000000UL, kNight);
+  CHECK(quarter.watch.today().seenSec == 3758096);
+  quarter.after(0xE0000001UL, kNight);
+  CHECK(quarter.watch.today().seenSec == 3758096);
+}
+
+static void testMillisWrap() {
+  Rig rig(0xFFFFFFFFUL - 90000UL);
+  rig.start(kSun);
+  rig.run(kSun, 5);  // millis() wraps during these
+  CHECK(rig.nowMs < 1000000UL);
+  CHECK(rig.watch.today().seenSec == 300);
+  CHECK(rig.watch.today().sunSec == 300);
+}
+
+static void testRemainderIsCarried() {
+  // Polls 60.4 s apart for a day: 1430 of them cover 86372 s. Rounding each to a whole second
+  // would lose 9.5 minutes of it.
+  Rig rig;
+  rig.start(kNight);
+  for (int i = 0; i < 1430; ++i) {
+    rig.nowMs += 60400UL;
+    rig.poll(kNight);
+  }
+  CHECK(rig.watch.today().seenSec == 86372);
+  // 59.6 s apart: nothing is gained either.
+  Rig fast;
+  fast.start(kNight);
+  for (int i = 0; i < 1000; ++i) {
+    fast.nowMs += 59600UL;
+    fast.poll(kNight);
+  }
+  CHECK(fast.watch.today().seenSec == 59600);
+}
+
+static void testBadSamplesArePassedOver() {
+  Rig rig;
+  rig.start(kNight);
+  rig.run(kNight, 10);
+  // A sample whose battery voltage is not a number is as a poll that failed: the next one
+  // stands for its time. So is one with neither a panel voltage nor a charge current.
+  rig.nowMs += kMinuteMs;
+  const Change skipped = rig.watch.addPoll(rig.nowMs, sampleOf(NAN, 18.0f, 1.0f));
+  CHECK(skipped.event == EVENT_NONE);
+  CHECK(rig.watch.today().seenSec == 600);
+  rig.nowMs += kMinuteMs;
+  rig.watch.addPoll(rig.nowMs, sampleOf(INFINITY, 18.0f, 1.0f));
+  rig.nowMs += kMinuteMs;
+  rig.watch.addPoll(rig.nowMs, sampleOf(12.8f, NAN, NAN));
+  rig.nowMs += kMinuteMs;
+  rig.watch.addPoll(rig.nowMs, sampleOf(12.8f, INFINITY, -INFINITY));
+  CHECK(rig.watch.today().seenSec == 600);
+  CHECK(rig.watch.today().sunSec == 0);
+  rig.run(kNight, 1);
+  CHECK(rig.watch.today().seenSec == 600 + 300);
+  // ... and none of them left its voltage or its power in the day's figures (the night's
+  // 0.03 A makes 0.38 W).
+  CHECK(near(rig.watch.today().panelMaxV, 0.0, 1e-6));
+  CHECK(near(rig.watch.today().bestW, 12.8 * 0.03, 1e-4));
+
+  // Readings below zero count as zero.
+  Rig negative;
+  negative.start(sampleOf(12.8f, 0.0f, 0.0f));
+  negative.nowMs += kMinuteMs;
+  negative.poll(sampleOf(12.8f, -0.4f, -0.2f));
+  CHECK(near(negative.watch.today().panelMaxV, 0.0, 1e-6));
+  CHECK(near(negative.watch.today().bestW, 0.0, 1e-6));
+  CHECK(negative.watch.today().sunSec == 0);
+  // Two of them do not make a power.
+  negative.nowMs += kMinuteMs;
+  negative.poll(sampleOf(-12.8f, 0.0f, -2.0f));
+  CHECK(near(negative.watch.today().bestW, 0.0, 1e-6));
+  negative.nowMs += kMinuteMs;
+  negative.poll(sampleOf(-12.8f, 0.0f, 2.0f));
+  CHECK(near(negative.watch.today().bestW, 0.0, 1e-6));
+  // A panel voltage that was not taken is not one of 0 V, which a battery reading below zero
+  // would have under it by the margin.
+  Rig below;
+  below.start(sampleOf(-12.8f, NAN, 0.0f));
+  below.run(sampleOf(-12.8f, NAN, 0.0f), 2);
+  CHECK(below.watch.today().seenSec == 120);
+  CHECK(below.watch.today().sunSec == 0);
+}
+
+// A poll that succeeded may lack its panel voltage or its charge current: the solar reader does
+// not take one that is out of range, and leaves an earlier poll's in its place. The watch is
+// given what the poll read, and the other as not a number.
+static void testReadingsNotTaken() {
+  // The panel's fuse opens in the sun, and from then on the reader takes no panel voltage: it
+  // keeps the 18.5 V of the last poll in the sun. Given that for a reading, the watch sees sun
+  // for good, and says nothing.
+  Rig kept;
+  kept.start(kSun);
+  kept.run(kSun, 60);
+  kept.run(sampleOf(12.6f, 18.5f, 0.0f), 30 * 60);
+  CHECK(kept.dark == 0);
+  CHECK(kept.watch.today().sunSec == (60 + 30 * 60) * 60);
+  // Given what the polls read, it sees none: their time is covered, without sun, and the alarm
+  // comes after 26 hours of them, with no voltage to name.
+  Rig rig;
+  rig.start(kSun);
+  rig.run(kSun, 60);
+  const Sample noVolts = sampleOf(12.6f, NAN, 0.0f);
+  rig.run(noVolts, 26 * 60 - 1);
+  CHECK(rig.dark == 0);
+  CHECK(rig.watch.today().seenSec == (60 + 26 * 60 - 1) * 60);
+  CHECK(rig.watch.today().sunSec == 3600);
+  CHECK(rig.watch.darkSec() == (26 * 60 - 1) * 60);
+  rig.run(noVolts, 1);
+  CHECK(rig.dark == 1);
+  CHECK(rig.last.event == EVENT_DARK);
+  CHECK(rig.last.darkSec == 26 * kHourSec);
+  CHECK(rig.last.panelMaxV == 0.0f);
+  CHECK(rig.last.sunSec == 0);
+  // The day's highest voltage is that of the polls that read one.
+  CHECK(near(rig.watch.today().panelMaxV, 18.5, 1e-4));
+  // Without a panel voltage a poll shows sun by its current: ten minutes of it are steady sun.
+  const Sample ampsOnly = sampleOf(13.4f, NAN, 2.0f);
+  rig.run(ampsOnly, 10);
+  CHECK(rig.back == 0);
+  rig.run(ampsOnly, 1);
+  CHECK(rig.back == 1);
+  CHECK(rig.last.darkSec == 26 * kHourSec + 660);
+  CHECK(rig.watch.darkSec() == 0);
+
+  // What the day's figures take: the power of a poll that read its current, the voltage of one
+  // that read its voltage, and nothing of a reading that was not taken.
+  Rig figures;
+  figures.start(sampleOf(12.8f, NAN, 0.0f));
+  figures.run(sampleOf(13.0f, NAN, 3.0f), 1);  // 39 W, and no voltage
+  CHECK(near(figures.watch.today().bestW, 39.0, 1e-3));
+  CHECK(figures.watch.today().panelMaxV == 0.0f);
+  CHECK(figures.watch.today().sunSec == 60);
+  figures.run(sampleOf(13.0f, 17.5f, NAN), 1);  // a voltage with the margin, and no current
+  CHECK(near(figures.watch.today().panelMaxV, 17.5, 1e-4));
+  CHECK(near(figures.watch.today().bestW, 39.0, 1e-3));
+  CHECK(figures.watch.today().sunSec == 120);
+  figures.run(sampleOf(13.0f, 13.5f, NAN), 1);  // ... and one without the margin: no sun
+  CHECK(figures.watch.today().sunSec == 120);
+  CHECK(figures.watch.today().seenSec == 180);
+  // An infinite reading is not taken either.
+  figures.run(sampleOf(13.0f, INFINITY, 0.1f), 1);
+  figures.run(sampleOf(13.0f, 12.0f, INFINITY), 1);
+  figures.run(sampleOf(13.0f, -INFINITY, 0.1f), 1);
+  figures.run(sampleOf(13.0f, 12.0f, -INFINITY), 1);
+  CHECK(figures.watch.today().sunSec == 120);
+  CHECK(figures.watch.today().seenSec == 420);
+  CHECK(near(figures.watch.today().panelMaxV, 17.5, 1e-4));
+  CHECK(near(figures.watch.today().bestW, 39.0, 1e-3));
+  CHECK(figures.events() == 0);
+
+  // The highest voltage that the alarm names is of the polls that read one.
+  Rig window;
+  window.start(kNight);
+  window.run(noVolts, 13 * 60);
+  window.run(sampleOf(12.6f, 6.0f, 0.0f), 1);
+  window.run(noVolts, 13 * 60 - 1);
+  CHECK(window.dark == 1);
+  CHECK(near(window.last.panelMaxV, 6.0, 1e-4));
+
+  // In a run of sun, a poll that lacks its voltage goes on with the run when its current shows
+  // sun ...
+  Rig run;
+  run.start(kNight);
+  run.run(kDead, 26 * 60);
+  CHECK(run.dark == 1);
+  run.run(kSun, 5);
+  run.run(ampsOnly, 1);
+  run.run(kSun, 4);
+  CHECK(run.back == 0);
+  run.run(kSun, 1);
+  CHECK(run.back == 1);
+  CHECK(run.last.darkSec == 26 * kHourSec + 660);
+  // ... and breaks it when it does not: it is a poll without sun then.
+  Rig broken;
+  broken.start(kNight);
+  broken.run(kDead, 26 * 60);
+  broken.run(kSun, 9);
+  broken.run(sampleOf(13.4f, NAN, 0.1f), 1);
+  broken.run(kSun, 10);
+  CHECK(broken.back == 0);
+  broken.run(kSun, 1);
+  CHECK(broken.back == 1);
+  CHECK(broken.last.darkSec == 26 * kHourSec + 21 * 60);
+}
+
+// ---------------------------------------------------------------------------------------------
+// The watch: the day's figures
+// ---------------------------------------------------------------------------------------------
+
+static void testDayFigures() {
+  Rig rig;
+  rig.start(kNight);
+  runDay(rig, healthyDay);
+  const Day &day = rig.watch.today();
+  CHECK(day.seenSec == kDaySec);
+  CHECK(day.sunSec == 600 * 60);
+  CHECK(near(day.panelMaxV, 18.5, 1e-4));
+  CHECK(near(day.bestW, 13.6 * 2.4, 1e-3));
+  CHECK(rig.events() == 0);
+
+  // The best power is the best of any poll, and the highest voltage likewise: they need not be
+  // of the same poll.
+  rig.nowMs += kMinuteMs;
+  rig.poll(sampleOf(13.2f, 15.1f, 4.1f));  // bulk charge: 54.1 W at a low panel voltage
+  rig.nowMs += kMinuteMs;
+  rig.poll(sampleOf(14.4f, 21.2f, 0.1f));  // full battery: the panel near its open voltage
+  CHECK(near(rig.watch.today().bestW, 13.2 * 4.1, 1e-3));
+  CHECK(near(rig.watch.today().panelMaxV, 21.2, 1e-4));
+
+  // The day ends at the daily report, and the next one starts from nothing.
+  const Day done = rig.watch.finishDay();
+  CHECK(done.seenSec == kDaySec + 120);
+  CHECK(done.sunSec == 600 * 60 + 120);
+  CHECK(near(done.panelMaxV, 21.2, 1e-4));
+  CHECK(rig.watch.today().seenSec == 0);
+  CHECK(rig.watch.today().sunSec == 0);
+  CHECK(rig.watch.today().panelMaxV == 0.0f);
+  CHECK(rig.watch.today().bestW == 0.0f);
+  rig.run(kNight, 3);
+  CHECK(rig.watch.today().seenSec == 180);
+}
+
+static void testDayCountsEverySunPoll() {
+  // The day's minutes of sun count each poll with sun, also those in runs too short to be steady.
+  Rig rig;
+  rig.start(kNight);
+  for (int i = 0; i < 20; ++i) {
+    rig.run(kSun, 3);
+    rig.run(kNight, 3);
+  }
+  CHECK(rig.watch.today().sunSec == 20 * 180);
+  CHECK(rig.watch.today().seenSec == 20 * 360);
+}
+
+// ---------------------------------------------------------------------------------------------
+// The watch: the time without sun
+// ---------------------------------------------------------------------------------------------
+
+static void testHealthyDaysNeverAlert() {
+  Rig rig;
+  rig.start(kNight);
+  for (int day = 0; day < 40; ++day) {
+    runDay(rig, healthyDay);
+    rig.watch.finishDay();
+  }
+  CHECK(rig.events() == 0);
+  CHECK(!rig.watch.alert());
+  // 7 hours of night at the end of the day's sun, by the profile: the dark time is that.
+  CHECK(rig.watch.darkSec() == 420 * 60);
+}
+
+static void testLongNightsAndShortDays() {
+  // A 16 hour night with 8 hours of sun, then a day with 20 minutes of it: the longest stretch
+  // without steady sun is under 26 hours (16 h, then 23 h 40 min is 39 h 40 min... no: the 20
+  // minutes are steady sun, and restart the count).
+  Rig rig;
+  rig.start(kNight);
+  rig.run(kSun, 480);
+  rig.run(kNight, 960);   // 16 h
+  rig.run(kSun, 20);      // steady 10 minutes after its first poll
+  CHECK(rig.watch.darkSec() == 0);
+  rig.run(kNight, 1420);  // 23 h 40 min
+  rig.run(kSun, 480);
+  CHECK(rig.events() == 0);
+  // 25 h 59 min without steady sun, the last 10 of them with sun that is not steady yet, and
+  // then it is: nothing.
+  rig.run(kNight, 25 * 60 + 49);
+  rig.run(kSun, 10);
+  CHECK(rig.watch.darkSec() == 25 * kHourSec + 59 * 60);
+  rig.run(kSun, 1);
+  CHECK(rig.events() == 0);
+  CHECK(rig.watch.darkSec() == 0);
+}
+
+static void testDarkAlertAndRepeats() {
+  Rig rig;
+  rig.start(kNight);
+  runDay(rig, healthyDay);  // ends with 7 hours of night
+  CHECK(rig.watch.darkSec() == 7 * kHourSec);
+  // The panel dies in the night. 19 hours later, less a minute, nothing has been said.
+  rig.run(kDead, 19 * 60 - 1);
+  CHECK(rig.events() == 0);
+  CHECK(!rig.watch.alert());
+  // At 26 hours: the alarm, once.
+  const Change dark = rig.poll(kDead);  // same time: stands for none
+  CHECK(dark.event == EVENT_NONE);
+  rig.run(kDead, 1);
+  CHECK(rig.dark == 1);
+  CHECK(rig.last.event == EVENT_DARK);
+  CHECK(rig.last.darkSec == 26 * kHourSec);
+  CHECK(near(rig.last.panelMaxV, 0.2, 1e-4));
+  CHECK(rig.last.sunSec == 0);
+  CHECK(rig.watch.alert());
+  // Again 24 hours later, and 24 after that, each once.
+  rig.run(kDead, 24 * 60 - 1);
+  CHECK(rig.dark == 1 && rig.stillDark == 0);
+  rig.run(kDead, 1);
+  CHECK(rig.stillDark == 1);
+  CHECK(rig.last.event == EVENT_STILL_DARK);
+  CHECK(rig.last.darkSec == 50 * kHourSec);
+  rig.run(kDead, 24 * 60);
+  CHECK(rig.stillDark == 2);
+  CHECK(rig.last.darkSec == 74 * kHourSec);
+  // The fuse is replaced. The first poll with sun and the nine after it say nothing yet; the
+  // poll ten minutes after the first does.
+  rig.run(kSun, 10);
+  CHECK(rig.back == 0);
+  CHECK(rig.watch.alert());
+  rig.run(kSun, 1);
+  CHECK(rig.back == 1);
+  CHECK(rig.last.event == EVENT_BACK);
+  CHECK(rig.last.darkSec == 74 * kHourSec + 660);
+  CHECK(!rig.watch.alert());
+  CHECK(rig.watch.darkSec() == 0);
+  // Nothing of the alarm is left, and the flash copy written now reads back.
+  CHECK(rig.watch.state().sinceAlertSec == 0 && rig.watch.state().windowSunSec == 0 &&
+        rig.watch.state().windowMaxV == 0.0f);
+  {
+    JsonDocument doc;
+    writeState(rig.watch, doc.to<JsonObject>());
+    Watch read;
+    CHECK(readState(doc.as<JsonObjectConst>(), &read));
+  }
+  // And it is over: healthy days say nothing more.
+  runDay(rig, healthyDay);
+  runDay(rig, healthyDay);
+  CHECK(rig.dark == 1 && rig.stillDark == 2 && rig.back == 1);
+}
+
+static void testStrayReadingsDoNotHideADeadPanel() {
+  // A dead panel, with one poll in sixty that reads as sun: the alarm still comes at 26 hours,
+  // and says how much of that there was.
+  Rig rig;
+  rig.start(kNight);
+  runDay(rig, healthyDay);
+  for (int hour = 0; hour < 19; ++hour) {
+    rig.run(kDead, 59);
+    if (hour < 18) {
+      rig.run(kSun, 1);
+    } else {
+      rig.run(kDead, 1);
+    }
+  }
+  CHECK(rig.dark == 1);
+  CHECK(rig.back == 0);
+  CHECK(rig.last.darkSec == 26 * kHourSec);
+  // The count starts two hours into the dark, which here is the 7 hours of night: all 18 count.
+  CHECK(rig.last.sunSec == 18 * 60);
+  CHECK(near(rig.last.panelMaxV, 18.5, 1e-4));
+  // The day after has no such readings, and the repeat says so: its figures are its own.
+  rig.run(kDead, 24 * 60);
+  CHECK(rig.stillDark == 1);
+  CHECK(rig.last.sunSec == 0);
+  CHECK(near(rig.last.panelMaxV, 0.2, 1e-4));
+}
+
+static void testNothingIsSaidDuringARunOfSun() {
+  // 25 h 58 min without sun, then the sun comes up: the 26 hours pass during the run, which
+  // turns steady. Nothing is said.
+  Rig rig;
+  rig.start(kNight);
+  rig.run(kDead, 25 * 60 + 58);
+  rig.run(kSun, 10);
+  CHECK(rig.events() == 0);
+  CHECK(rig.watch.darkSec() == 26 * kHourSec + 8 * 60);
+  rig.run(kSun, 1);
+  CHECK(rig.events() == 0);
+  CHECK(rig.watch.darkSec() == 0);
+
+  // The same, but the run breaks off after 5 minutes: the next poll without sun says it.
+  Rig broken;
+  broken.start(kNight);
+  broken.run(kDead, 25 * 60 + 58);
+  broken.run(kSun, 5);
+  CHECK(broken.events() == 0);
+  CHECK(broken.watch.darkSec() == 26 * kHourSec + 180);
+  broken.run(kDead, 1);
+  CHECK(broken.dark == 1);
+  CHECK(broken.last.darkSec == 26 * kHourSec + 240);
+  CHECK(broken.last.sunSec == 300);
+
+  // A repeat waits for the run to end as well.
+  broken.run(kDead, 24 * 60 - 3);
+  CHECK(broken.stillDark == 0);
+  broken.run(kSun, 4);
+  CHECK(broken.stillDark == 0);
+  broken.run(kDead, 1);
+  CHECK(broken.stillDark == 1);
+  // ... and the one after comes 24 hours after it, not 24 hours after it was due.
+  broken.run(kDead, 24 * 60 - 1);
+  CHECK(broken.stillDark == 1);
+  broken.run(kDead, 1);
+  CHECK(broken.stillDark == 2);
+}
+
+static void testOneReadingIsNotSteadySun() {
+  // The alarm is on, and the RS-485 link goes down for two hours. The first poll after it reads
+  // sun. It stands for no time, and a run of sun begins with it, at nothing: the alarm stays on.
+  // The sun it shows is a second of sun, for the day and for what the next alarm says.
+  Rig rig;
+  rig.start(kNight);
+  rig.run(kDead, 26 * 60);
+  CHECK(rig.dark == 1);
+  rig.after(2UL * 3600000UL, kSun);
+  CHECK(rig.back == 0);
+  CHECK(rig.watch.alert());
+  CHECK(rig.watch.today().sunSec == 1);
+  CHECK(rig.watch.darkSec() == 26 * kHourSec);
+  // A minute later there is sun still, and then none.
+  rig.run(kSun, 1);
+  CHECK(rig.watch.today().sunSec == 61);
+  CHECK(rig.watch.darkSec() == 26 * kHourSec + 60);
+  rig.run(kDead, 1);
+  CHECK(rig.back == 0 && rig.watch.alert());
+  // The repeat comes 24 hours of polls after the alarm, of which 2 minutes are behind it, and
+  // says how much sun there was.
+  rig.run(kDead, 24 * 60 - 2 - 1);
+  CHECK(rig.stillDark == 0);
+  rig.run(kDead, 1);
+  CHECK(rig.stillDark == 1);
+  CHECK(rig.last.sunSec == 61);
+  CHECK(near(rig.last.panelMaxV, 18.5, 1e-4));
+  CHECK(rig.back == 0);
+
+  // Before an alarm such a reading does not start the 26 hours over either, and adds nothing to
+  // them. The alarm tells of the voltage it read, and of the sun it saw: a second of it, which
+  // the note gives as a minute (testSunAtPollsThatStandForNoTime()).
+  Rig quiet;
+  quiet.start(kNight);
+  quiet.run(kDead, 20 * 60);
+  quiet.after(2UL * 3600000UL, kSun);
+  CHECK(quiet.watch.darkSec() == 20 * kHourSec);
+  quiet.run(kDead, 6 * 60 - 1);
+  CHECK(quiet.dark == 0);
+  quiet.run(kDead, 1);
+  CHECK(quiet.dark == 1);
+  CHECK(quiet.last.darkSec == 26 * kHourSec);
+  CHECK(quiet.last.sunSec == 1);
+  CHECK(near(quiet.last.panelMaxV, 18.5, 1e-4));
+
+  // In CRITICAL_HIBERNATE the polls come up to 10 minutes apart. One poll with sun between two
+  // without is not steady sun, though it stands for 10 minutes. Two in a row are, at the second.
+  Rig slow;
+  slow.start(kNight);
+  slow.every(10 * kMinuteMs, kDead, 26 * 6);
+  CHECK(slow.dark == 1);
+  slow.after(10 * kMinuteMs, kSun);
+  CHECK(slow.back == 0);
+  slow.after(10 * kMinuteMs, kDead);
+  CHECK(slow.back == 0 && slow.watch.alert());
+  slow.after(10 * kMinuteMs, kSun);
+  CHECK(slow.back == 0);
+  slow.after(10 * kMinuteMs, kSun);
+  CHECK(slow.back == 1);
+  CHECK(slow.last.darkSec == 26 * kHourSec + 4 * 600);
+  // With polls 5 minutes apart it is the third poll, 10 minutes after the first.
+  Rig five;
+  five.start(kNight);
+  five.every(5 * kMinuteMs, kDead, 26 * 12);
+  CHECK(five.dark == 1);
+  five.every(5 * kMinuteMs, kSun, 2);
+  CHECK(five.back == 0);
+  five.after(5 * kMinuteMs, kSun);
+  CHECK(five.back == 1);
+  // With a poll an hour, a poll stands for the hour: the second poll with sun is steady sun,
+  // and one alone is not.
+  Rig hourly;
+  hourly.watch.setPollInterval(3600000UL);
+  hourly.start(kNight);
+  hourly.every(3600000UL, kDead, 26);
+  CHECK(hourly.dark == 1);
+  hourly.after(3600000UL, kSun);
+  hourly.after(3600000UL, kDead);
+  hourly.after(3600000UL, kSun);
+  CHECK(hourly.back == 0);
+  hourly.after(3600000UL, kSun);
+  CHECK(hourly.back == 1);
+
+  // Polls as far apart as a poll may stand for are next to each other still ...
+  Rig edge;
+  edge.start(kNight);
+  edge.run(kDead, 26 * 60);
+  edge.after(STEP_CAP_MS, kSun);
+  CHECK(edge.back == 0);
+  edge.after(STEP_CAP_MS, kSun);
+  CHECK(edge.back == 1);
+  // ... and a millisecond more is a gap, which starts the run over: it is steady 10 minutes of
+  // polls after the gap's poll.
+  Rig over;
+  over.start(kNight);
+  over.run(kDead, 26 * 60);
+  over.after(STEP_CAP_MS, kSun);
+  over.after(STEP_CAP_MS + 1, kSun);
+  CHECK(over.back == 0);
+  over.run(kSun, 9);
+  CHECK(over.back == 0);
+  over.run(kSun, 1);
+  CHECK(over.back == 1);
+  // The time without sun, as "sun again" tells it, has the 15 minutes of the first of these
+  // polls and the 10 minutes of the run, and nothing for the gap.
+  CHECK(over.last.darkSec == 26 * kHourSec + 900 + 600);
+  // So nine minutes of sun on each side of an outage are not ten minutes of it.
+  Rig split;
+  split.start(kNight);
+  split.run(kDead, 26 * 60);
+  split.run(kSun, 10);
+  split.after(20 * kMinuteMs, kSun);
+  split.run(kSun, 9);
+  CHECK(split.back == 0);
+  split.run(kSun, 1);
+  CHECK(split.back == 1);
+
+  // A reading that is not a number is passed over, as a poll that failed is, and does not break
+  // a run: the poll after it stands for the two minutes since the poll before it.
+  Rig odd;
+  odd.start(kNight);
+  odd.run(kDead, 26 * 60);
+  odd.run(kSun, 5);
+  odd.after(kMinuteMs, sampleOf(NAN, 18.5f, 2.4f));
+  odd.run(kSun, 4);
+  CHECK(odd.back == 0);
+  odd.run(kSun, 1);
+  CHECK(odd.back == 1);
+  CHECK(odd.last.darkSec == 26 * kHourSec + 660);
+}
+
+static void testWindowVoltage() {
+  // Dusk on the last good day is not what the dead panel reads: the highest voltage is taken
+  // from two hours into the dark.
+  Rig rig;
+  rig.start(kNight);
+  rig.run(kSun, 600);
+  rig.run(sampleOf(13.2f, 13.9f, 0.05f), 30);  // dusk: under the margin, so no sun
+  rig.run(sampleOf(12.9f, 6.0f, 0.0f), 89);
+  CHECK(rig.watch.darkSec() == 119 * 60);
+  CHECK(rig.watch.state().windowMaxV == 0.0f);
+  rig.run(sampleOf(12.9f, 6.0f, 0.0f), 1);     // two hours in: this one counts
+  CHECK(near(rig.watch.state().windowMaxV, 6.0, 1e-4));
+  // From here on the panel has lost half its cells: 10.4 V at noon.
+  rig.run(kNight, 12 * 60);
+  rig.run(sampleOf(12.6f, 10.4f, 0.0f), 6 * 60);
+  rig.run(kNight, 6 * 60 - 1);
+  CHECK(rig.dark == 0);
+  rig.run(kNight, 1);
+  CHECK(rig.dark == 1);
+  CHECK(near(rig.last.panelMaxV, 10.4, 1e-4));
+  CHECK(rig.last.sunSec == 0);
+  // The next day the panel reads nothing at all: the repeat says so, not the 10.4 V of the day
+  // before.
+  rig.run(kDead, 24 * 60);
+  CHECK(rig.stillDark == 1);
+  CHECK(near(rig.last.panelMaxV, 0.2, 1e-4));
+}
+
+static void testOutagesAreNotCounted() {
+  // 20 hours without sun, the RS-485 link down for 10 (no polls), and 5 h 59 min more: the
+  // watch has seen 20 h + 5 h 59 min, which is a minute short of 26 hours. The first poll after
+  // the outage stands for no time.
+  Rig rig;
+  rig.start(kNight);
+  rig.run(kDead, 20 * 60);
+  rig.nowMs += 10UL * 3600000UL;
+  rig.poll(kDead);
+  CHECK(rig.watch.darkSec() == 20 * kHourSec);
+  CHECK(rig.watch.today().seenSec == 20 * kHourSec);
+  rig.run(kDead, 5 * 60 + 59);
+  CHECK(rig.events() == 0);
+  CHECK(rig.watch.darkSec() == 26 * kHourSec - 60);
+  rig.run(kDead, 1);
+  CHECK(rig.dark == 1);
+  CHECK(rig.last.darkSec == 26 * kHourSec);
+}
+
+// A link that brings a poll now and then covers no time: polls that come further apart than a
+// poll may stand for each stand for none. (Each used to stand for the longest step, 15 minutes.
+// Polls 16 minutes apart then covered 22.5 hours of a day, all of them without steady sun, as
+// each such poll starts a run of sun over: a healthy panel got the alarm, and the server judged
+// a day that nobody had watched.)
+static void testPollsFarApart() {
+  // A healthy panel, of whose polls the link brings one in sixteen.
+  Rig rig;
+  rig.start(kNight);
+  ClientPanel panel;
+  memset(&panel, 0, sizeof(panel));
+  for (int day = 0; day < 3; ++day) {
+    unsigned withSun = 0;
+    for (uint32_t minute = 16; minute <= 1440; minute += 16) {
+      const Sample s = healthyDay(minute - 1);
+      withSun += sunOn(s.panelVolts, s.batteryVolts, s.chargeAmps) ? 1U : 0U;
+      rig.after(16 * kMinuteMs, s);
+    }
+    CHECK(withSun == 37);  // of 90 polls
+    CHECK(rig.events() == 0);
+    CHECK(!rig.watch.alert());
+    CHECK(rig.watch.darkSec() == 0);
+    // The day has the readings and no time, and the server does not judge it.
+    CHECK(rig.watch.today().seenSec == 0 && rig.watch.today().sunSec == 0);
+    CHECK(near(rig.watch.today().panelMaxV, 18.5, 1e-4));
+    CHECK(near(rig.watch.today().bestW, 13.6 * 2.4, 1e-3));
+    JsonDocument report;
+    writeDay(rig.watch.today(), rig.watch.alert(), rig.watch.darkSec(), report.to<JsonObject>());
+    rig.watch.finishDay();
+    DayMark mark;
+    uint16_t darkHours = 0xFFFF;
+    CHECK(readDay(report.as<JsonObjectConst>(), 1796371200UL + (uint32_t)day * 86400UL, &mark, &darkHours));
+    CHECK(mark.seenMin == 0 && mark.sunMin == 0 && mark.maxVTenths == 185 && darkHours == 0);
+    CHECK(!judged(mark) && !darkDay(mark));
+    uint8_t changes = 0xFF;
+    CHECK(panel.addDay(mark, darkHours, &changes) && changes == 0);
+    CHECK(panel.status() == STATUS_OK);
+  }
+  // A dead panel on such a link gives no alarm either: nobody watched it. (The solar reader has
+  // an alarm of its own for a link that fails, SOLAR_ALERT_COMM_FAILURE.)
+  Rig dead;
+  dead.start(kNight);
+  dead.every(16 * kMinuteMs, kDead, 3 * 90);
+  CHECK(dead.events() == 0);
+  CHECK(dead.watch.darkSec() == 0 && dead.watch.today().seenSec == 0);
+
+  // Polls 12 minutes apart are within what a poll stands for: each covers its 12 minutes. The
+  // days of a healthy panel are whole, with their sun, and nothing is said.
+  Rig twelve;
+  twelve.start(kNight);
+  for (int day = 0; day < 3; ++day) {
+    for (uint32_t minute = 12; minute <= 1440; minute += 12) {
+      twelve.after(12 * kMinuteMs, healthyDay(minute - 1));
+    }
+    CHECK(twelve.watch.today().seenSec == kDaySec);
+    CHECK(twelve.watch.today().sunSec == 600 * 60);
+    twelve.watch.finishDay();
+  }
+  CHECK(twelve.events() == 0);
+  CHECK(twelve.watch.darkSec() == 7 * kHourSec);  // the night at the end of the day
+  // And the alarm of a panel that then dies comes when polls have covered 26 hours without sun:
+  // 19 more, which are 95 such polls.
+  twelve.every(12 * kMinuteMs, kDead, 94);
+  CHECK(twelve.events() == 0);
+  twelve.after(12 * kMinuteMs, kDead);
+  CHECK(twelve.dark == 1);
+  CHECK(twelve.last.darkSec == 26 * kHourSec);
+}
+
+// Polls that failed between two that succeeded. The steps are those of the client's loop, which
+// come a little further apart than the polls are due and never to the millisecond.
+static void testPollsThatFailBetween() {
+  // CRITICAL_HIBERNATE: a pass of the loop, and a poll, every 5 minutes. Two of every three polls
+  // fail, so the good ones come 907.5 s apart: more than the 15 minutes, and within three and a
+  // half times the 5 minutes. A dead panel has its alarm when those polls have covered 26 hours,
+  // which is at the 104th after the first (the first poll of all stands for no time).
+  Rig dead;
+  dead.watch.setPollInterval(300000UL);
+  dead.start(kDead);
+  dead.every(907500UL, kDead, 103);
+  CHECK(dead.events() == 0);
+  CHECK(dead.watch.darkSec() == 93472);
+  CHECK(dead.watch.today().seenSec == 93472);
+  dead.after(907500UL, kDead);
+  CHECK(dead.dark == 1 && dead.events() == 1);
+  CHECK(dead.last.darkSec == 94380);
+  // A healthy panel on that link, of whose polls two in a row succeed and two fail: the runs of
+  // sun go on over both steps, so the sun is steady every day, and nothing is said. The days are
+  // whole, with their ten hours of sun.
+  Rig healthy;
+  healthy.watch.setPollInterval(300000UL);
+  healthy.start(kNight);
+  uint64_t t = 0;
+  uint32_t polls = 0;
+  while (t < 3ULL * 86400000ULL) {
+    const uint32_t step = polls % 2U == 0 ? 300200UL : 907600UL;
+    t += step;
+    healthy.after(step, healthyDay((uint32_t)((t / 60000ULL) % 1440ULL)));
+    ++polls;
+  }
+  CHECK(polls > 420 && healthy.events() == 0 && !healthy.watch.alert());
+  CHECK(healthy.watch.today().seenSec == (uint32_t)(t / 1000ULL));
+  CHECK(healthy.watch.today().sunSec > 3UL * 36000UL - 3UL * 908UL &&
+        healthy.watch.today().sunSec < 3UL * 36000UL + 3UL * 908UL);
+  CHECK(healthy.watch.darkSec() < 8 * kHourSec);  // the night since the last steady sun
+
+  // A poll an hour, of which every other one fails: 7200.5 s apart. The dead panel's alarm
+  // comes at the 13th such poll after the first, which is the first with 26 hours behind it.
+  Rig hourlyDead;
+  hourlyDead.watch.setPollInterval(3600000UL);
+  hourlyDead.start(kDead);
+  hourlyDead.every(7200500UL, kDead, 12);
+  CHECK(hourlyDead.events() == 0 && hourlyDead.watch.darkSec() == 86406);
+  hourlyDead.after(7200500UL, kDead);
+  CHECK(hourlyDead.dark == 1 && hourlyDead.last.darkSec == 93606);
+  // And the healthy panel shows steady sun at its second poll with sun each day.
+  Rig hourlySun;
+  hourlySun.watch.setPollInterval(3600000UL);
+  hourlySun.start(kNight);
+  t = 0;
+  uint32_t longestDark = 0;
+  while (t < 5ULL * 86400000ULL) {
+    t += 7200500ULL;
+    hourlySun.after(7200500UL, healthyDay((uint32_t)((t / 60000ULL) % 1440ULL)));
+    if (hourlySun.watch.darkSec() > longestDark) longestDark = hourlySun.watch.darkSec();
+  }
+  CHECK(hourlySun.events() == 0 && !hourlySun.watch.alert());
+  CHECK(longestDark > 14 * kHourSec && longestDark < 20 * kHourSec);
+  CHECK(hourlySun.watch.today().seenSec == (uint32_t)(t / 1000ULL));
+
+  // A poll every 10 minutes. With one that failed between them, two polls with sun are one run
+  // of sun, 20 minutes long: the alarm ends at the second.
+  Rig ten;
+  ten.watch.setPollInterval(600000UL);
+  ten.start(kNight);
+  ten.every(600200UL, kDead, 155);
+  CHECK(ten.dark == 0);
+  ten.after(600200UL, kDead);
+  CHECK(ten.dark == 1);
+  ten.after(600200UL, kSun);
+  CHECK(ten.back == 0);
+  ten.after(1200001UL, kSun);
+  CHECK(ten.back == 1);
+  CHECK(ten.last.darkSec == 156UL * 600UL + 31UL + 600UL + 1200UL);
+  // With three that failed between them the second begins a run of its own: 35 minutes and a
+  // millisecond are a gap there.
+  Rig tenGap;
+  tenGap.watch.setPollInterval(600000UL);
+  tenGap.start(kNight);
+  tenGap.every(600200UL, kDead, 156);
+  CHECK(tenGap.dark == 1);
+  tenGap.after(600200UL, kSun);
+  tenGap.after(2100001UL, kSun);
+  CHECK(tenGap.back == 0);
+  CHECK(tenGap.watch.darkSec() == 156UL * 600UL + 31UL + 600UL);
+  tenGap.after(600200UL, kSun);
+  CHECK(tenGap.back == 1);
+  // 35 minutes to the millisecond are none.
+  Rig tenEdge;
+  tenEdge.watch.setPollInterval(600000UL);
+  tenEdge.start(kNight);
+  tenEdge.every(600200UL, kDead, 156);
+  tenEdge.after(600200UL, kSun);
+  tenEdge.after(2100000UL, kSun);
+  CHECK(tenEdge.back == 1);
+
+  // A poll after a gap stands for no time, and still says what the time before it came to. The
+  // 26 hours pass during a run of sun, in which nothing is said; then the link is down for three
+  // hours, and the first poll after it shows no sun: that poll is the alarm, with the hours as
+  // they were before the gap and the sun of the run that broke off.
+  Rig said;
+  said.start(kNight);
+  said.run(kDead, 26 * 60 - 5);
+  said.run(kSun, 9);
+  CHECK(said.events() == 0 && said.watch.darkSec() == 26 * kHourSec + 240);
+  said.after(3UL * 3600000UL, kDead);
+  CHECK(said.dark == 1 && said.events() == 1);
+  CHECK(said.last.darkSec == 26 * kHourSec + 240);
+  CHECK(said.last.sunSec == 540);
+  CHECK(near(said.last.panelMaxV, 18.5, 1e-4));
+  CHECK(said.watch.today().seenSec == 26 * kHourSec + 240);
+  // So does a repeat: 24 hours after the alarm less a minute, then a gap, then a poll.
+  said.run(kDead, 24 * 60 - 1);
+  CHECK(said.stillDark == 0);
+  said.after(3UL * 3600000UL, kDead);
+  CHECK(said.stillDark == 0);  // the gap's poll stands for no time: a minute is still missing
+  said.run(kDead, 1);
+  CHECK(said.stillDark == 1 && said.last.darkSec == 50 * kHourSec + 240);
+}
+
+static void testFinishDayKeepsTheDarkTime() {
+  Rig rig;
+  rig.start(kDead);
+  rig.run(kDead, 20 * 60 - 30);
+  rig.run(sampleOf(12.6f, 10.4f, 0.0f), 30);
+  const Day day = rig.watch.finishDay();
+  CHECK(day.seenSec == 20 * kHourSec);
+  CHECK(day.sunSec == 0);
+  // The day's highest panel voltage is that of any poll, with sun or without.
+  CHECK(near(day.panelMaxV, 10.4, 1e-4));
+  CHECK(day.bestW == 0.0f);
+  CHECK(rig.watch.darkSec() == 20 * kHourSec);
+  rig.run(kDead, 6 * 60);
+  CHECK(rig.dark == 1);
+  CHECK(rig.watch.today().seenSec == 6 * kHourSec);
+}
+
+// A run of sun starts over with the day (the review's sixth round): steady sun is ten minutes of
+// sun within one day. The server leaves a day with fewer minutes of sun to the client's alarm
+// (noSteadySun()), which is right only if such a day had no steady sun in it.
+static void testRunOfSunEndsWithTheDay() {
+  // Six minutes of sun before the daily report and six after it: twelve in a row, and no steady
+  // sun, as neither day has ten.
+  Rig rig;
+  rig.start(kDead);
+  rig.run(kDead, 60);
+  rig.run(kSun, 6);
+  CHECK(rig.watch.darkSec() == 66 * 60);
+  const Day first = rig.watch.finishDay();
+  CHECK(first.sunSec == 6 * 60 && first.seenSec == 66 * 60);
+  rig.run(kSun, 6);
+  CHECK(rig.watch.darkSec() == 72 * 60);
+  CHECK(rig.watch.today().sunSec == 6 * 60);
+  // The day's first poll with sun starts the run, and ten minutes after it the sun is steady:
+  // the day then has eleven minutes of sun.
+  rig.run(kSun, 4);
+  CHECK(rig.watch.darkSec() == 76 * 60);
+  rig.run(kSun, 1);
+  CHECK(rig.watch.darkSec() == 0);
+  CHECK(rig.watch.today().sunSec == 11 * 60);
+  // Steady sun that goes on over a report has to show again in the new day: the time without it
+  // counts from the report until then.
+  rig.watch.finishDay();
+  rig.run(kSun, 10);
+  CHECK(rig.watch.darkSec() == 10 * 60 && rig.events() == 0);
+  rig.run(kSun, 1);
+  CHECK(rig.watch.darkSec() == 0);
+
+  // The alarm is on, and the sun comes back four minutes before a report: that is told ten
+  // minutes after the first poll with sun of the new day.
+  Rig back;
+  back.start(kDead);
+  back.run(kDead, 26 * 60);
+  CHECK(back.dark == 1);
+  back.run(kSun, 4);
+  back.watch.finishDay();
+  back.run(kSun, 10);
+  CHECK(back.back == 0 && back.watch.alert());
+  back.run(kSun, 1);
+  CHECK(back.back == 1 && !back.watch.alert());
+  CHECK(back.last.darkSec == (26UL * 60UL + 15UL) * 60UL);
+
+  // By chance: bursts of sun of one to fifteen minutes, polls that come late, and days of three
+  // minutes to an hour, so that many runs lie across a day's end. Where the sun turns steady,
+  // the day has its ten minutes of sun. And a day that ends with fewer had no steady sun: the
+  // time without it grew by all the time that the day's polls covered.
+  uint32_t seed = 20261205UL;
+  unsigned shortDays = 0;
+  unsigned steadyDays = 0;
+  unsigned across = 0;
+  for (int round = 0; round < 300; ++round) {
+    seed = seed * 1664525UL + 1013904223UL;
+    Rig r((seed >> 8) % 100000UL);
+    r.start(kDead);
+    r.run(kDead, 30);
+    r.watch.finishDay();
+    bool sun = false;
+    uint32_t left = 0;
+    for (int day = 0; day < 40; ++day) {
+      const uint32_t darkBefore = r.watch.darkSec();
+      bool turnedSteady = false;
+      seed = seed * 1664525UL + 1013904223UL;
+      const uint32_t polls = 3 + (seed >> 8) % 58;
+      for (uint32_t i = 0; i < polls; ++i) {
+        if (left == 0) {
+          sun = !sun;
+          seed = seed * 1664525UL + 1013904223UL;
+          left = 1 + (seed >> 8) % 15;
+        }
+        --left;
+        seed = seed * 1664525UL + 1013904223UL;
+        const uint32_t chance = (seed >> 8) % 1000;
+        // Now and then a poll comes 16 to 26 minutes after the one before, which is a gap.
+        const uint32_t stepMs = chance < 40 ? 960000UL + chance * 15000UL : kMinuteMs + chance;
+        const uint32_t before = r.watch.darkSec();
+        r.after(stepMs, sun ? kSun : kDead);
+        if (before > 0 && r.watch.darkSec() == 0) {
+          turnedSteady = true;
+          CHECK(r.watch.today().sunSec >= SUN_BACK_SEC);
+        }
+      }
+      const uint32_t darkAfter = r.watch.darkSec();
+      const Day d = r.watch.finishDay();
+      // The day as the server has it, were it one that polls covered whole.
+      DayMark mark;
+      memset(&mark, 0, sizeof(mark));
+      mark.seenMin = 1440;
+      mark.sunMin = (uint16_t)minutesOf(d.sunSec);
+      if (d.sunSec < SUN_BACK_SEC) {
+        ++shortDays;
+        CHECK(!turnedSteady);
+        CHECK(darkAfter == darkBefore + d.seenSec);
+        // (The report's minutes are rounded: 570 seconds and more read as ten minutes.)
+        CHECK(noSteadySun(mark) == (d.sunSec < 570));
+      } else {
+        CHECK(!noSteadySun(mark));
+        if (turnedSteady) {
+          ++steadyDays;
+        }
+      }
+      if (sun && left > 0) {
+        ++across;
+      }
+    }
+  }
+  CHECK(shortDays > 3000 && steadyDays > 300 && across > 1500);
+}
+
+static void testCountersDoNotWrap() {
+  State s;
+  memset(&s, 0, sizeof(s));
+  s.day.seenSec = 0xFFFFFFF0UL;
+  s.day.sunSec = 0xFFFFFFF0UL;
+  s.darkSec = 0xFFFFFFF0UL;
+  s.sinceAlertSec = 100;
+  s.alert = true;
+  Rig rig;
+  rig.watch.restore(s);
+  rig.start(kDead);
+  rig.run(kDead, 2);
+  CHECK(rig.watch.today().seenSec == 0xFFFFFFFFUL);
+  CHECK(rig.watch.today().sunSec == 0xFFFFFFF0UL);
+  CHECK(rig.watch.darkSec() == 0xFFFFFFFFUL);
+  rig.run(kSun, 11);
+  CHECK(rig.back == 1);
+  CHECK(rig.last.darkSec == 0xFFFFFFFFUL);
+  CHECK(rig.watch.today().sunSec == 0xFFFFFFFFUL);
+}
+
+// ---------------------------------------------------------------------------------------------
+// The watch: its flash copy
+// ---------------------------------------------------------------------------------------------
+
+static bool sameChange(const Change &a, const Change &b) {
+  return a.event == b.event && a.darkSec == b.darkSec && near(a.panelMaxV, b.panelMaxV, 0.006) &&
+         a.sunSec == b.sunSec;
+}
+
+static bool sameState(const State &a, const State &b) {
+  return a.day.seenSec == b.day.seenSec && a.day.sunSec == b.day.sunSec &&
+         near(a.day.panelMaxV, b.day.panelMaxV, 0.006) && near(a.day.bestW, b.day.bestW, 0.006) &&
+         a.darkSec == b.darkSec && a.sinceAlertSec == b.sinceAlertSec && a.windowSunSec == b.windowSunSec &&
+         near(a.windowMaxV, b.windowMaxV, 0.006) && a.alert == b.alert && sameChange(a.owed, b.owed);
+}
+
+static bool nothingOwed(const Watch &watch) {
+  const Change &owed = watch.owed();
+  return owed.event == EVENT_NONE && owed.darkSec == 0 && owed.panelMaxV == 0.0f && owed.sunSec == 0;
+}
+
+static void testStateRoundTrip() {
+  // A watch in the middle of an alarm, with every member in use.
+  Rig rig;
+  rig.start(kNight);
+  runDay(rig, healthyDay);
+  rig.watch.finishDay();
+  rig.run(kDead, 19 * 60);
+  CHECK(rig.dark == 1);
+  rig.run(sampleOf(12.4f, 10.37f, 0.0f), 30);
+  rig.run(kSun, 2);
+  rig.run(sampleOf(12.4f, 14.2f, 4.321f), 1);  // charge without the margin: sun by the current
+  rig.run(kDead, 1);
+  const State before = rig.watch.state();
+  CHECK(before.alert);
+  CHECK(before.sinceAlertSec == 34 * 60);
+  CHECK(before.windowSunSec == 180);
+  CHECK(near(before.windowMaxV, 18.5, 1e-4));
+  CHECK(near(before.day.bestW, 12.4 * 4.321, 1e-3));
+
+  JsonDocument doc;
+  writeState(rig.watch, doc.to<JsonObject>());
+  char text[STATE_JSON_MAX + 1];
+  const size_t length = serializeJson(doc, text, sizeof(text));
+  CHECK(length > 0 && length <= STATE_JSON_MAX);
+
+  JsonDocument parsed;
+  CHECK(deserializeJson(parsed, text) == DeserializationError::Ok);
+  Rig restored;
+  CHECK(readState(parsed.as<JsonObjectConst>(), &restored.watch));
+  CHECK(sameState(restored.watch.state(), before));
+
+  // After a restart the first poll stands for no time, whatever millis() says, ...
+  restored.nowMs = 123456789UL;
+  restored.start(kDead);
+  CHECK(restored.watch.state().darkSec == before.darkSec);
+  // ... the repeat comes when it was due, ...
+  restored.run(kDead, 24 * 60 - 34 - 1);
+  CHECK(restored.stillDark == 0);
+  restored.run(kDead, 1);
+  CHECK(restored.stillDark == 1);
+  // ... and steady sun has to show again in full: a run of sun does not carry over, also when
+  // the copy is read into a watch that has one.
+  Rig mid;
+  mid.start(kNight);
+  mid.run(kDead, 27 * 60);
+  mid.run(kSun, 9);
+  JsonDocument midDoc;
+  writeState(mid.watch, midDoc.to<JsonObject>());
+  CHECK(readState(midDoc.as<JsonObjectConst>(), &mid.watch));
+  const uint32_t darkBefore = mid.watch.darkSec();
+  // The first poll after it stands for no time, whenever it comes.
+  mid.nowMs += 10 * kMinuteMs;
+  mid.poll(kSun);
+  CHECK(mid.watch.darkSec() == darkBefore);
+  mid.run(kSun, 9);
+  CHECK(mid.back == 0);
+  mid.run(kSun, 1);
+  CHECK(mid.back == 1);
+}
+
+static void testStateRejects() {
+  Rig rig;
+  rig.start(kNight);
+  rig.run(kDead, 27 * 60);
+  rig.run(kSun, 3);
+  rig.run(kDead, 1);
+  // The alarm is on and told: a copy that owes nothing, so that each member below is refused by
+  // its own check and not by one of the event that is owed.
+  CHECK(rig.watch.alert());
+  rig.watch.said();
+  JsonDocument good;
+  writeState(rig.watch, good.to<JsonObject>());
+  CHECK(good["ev"].isNull() && good["al"].as<int>() == 1);
+  Watch fresh;
+  CHECK(readState(good.as<JsonObjectConst>(), &fresh));
+
+  // Each of these changes one member to something the watch cannot have written.
+  struct Bad {
+    const char *key;
+    const char *json;
+  };
+  const Bad kBad[] = {
+      {"ver", "2"},      {"ver", "0"},       {"ver", "\"1\""},  {"ver", "null"},    {"seen", "-1"},
+      {"seen", "1.5"},
+      {"seen", "\"x\""}, {"seen", "4294967296"}, {"sun", "null"}, {"sun", "999999999"}, {"vMax", "-0.1"},
+      {"vMax", "200.5"}, {"vMax", "\"12\""}, {"wMax", "-1"},      {"wMax", "20001"},  {"dark", "-5"},
+      {"dark", "true"},  {"al", "2"},        {"al", "-1"},        {"al", "\"1\""},    {"rep", "null"},
+      {"rep", "999999999"}, {"dV", "1e9"},   {"dV", "null"},      {"dSun", "-1"},     {"dSun", "999999999"},
+  };
+  for (size_t i = 0; i < sizeof(kBad) / sizeof(kBad[0]); ++i) {
+    JsonDocument doc;
+    doc.set(good);
+    JsonDocument value;
+    CHECK(deserializeJson(value, kBad[i].json) == DeserializationError::Ok);
+    doc[kBad[i].key] = value;
+    Watch watch;
+    const bool taken = readState(doc.as<JsonObjectConst>(), &watch);
+    CHECK(!taken);
+    if (taken) {
+      printf("  taken: %s = %s\n", kBad[i].key, kBad[i].json);
+    }
+    CHECK(watch.state().darkSec == 0 && !watch.alert());
+  }
+  // A member missing.
+  const char *const kKeys[] = {"ver", "seen", "sun", "vMax", "wMax", "dark", "al", "rep", "dV", "dSun"};
+  for (size_t i = 0; i < sizeof(kKeys) / sizeof(kKeys[0]); ++i) {
+    JsonDocument doc;
+    doc.set(good);
+    doc.remove(kKeys[i]);
+    Watch watch;
+    CHECK(!readState(doc.as<JsonObjectConst>(), &watch));
+  }
+  // Not an object at all.
+  JsonDocument empty;
+  Watch watch;
+  CHECK(!readState(empty.as<JsonObjectConst>(), &watch));
+  // A rejected copy leaves the watch as it was.
+  Rig kept;
+  kept.start(kNight);
+  kept.run(kDead, 90);
+  JsonDocument bad;
+  bad.set(good);
+  bad["ver"] = 9;
+  CHECK(!readState(bad.as<JsonObjectConst>(), &kept.watch));
+  CHECK(kept.watch.darkSec() == 90 * 60);
+
+  // The event that is still to be told: here the alarm, after 26 hours with 3 minutes of sun.
+  Rig owing;
+  owing.start(kNight);
+  owing.run(kDead, 25 * 60);
+  owing.run(kSun, 3);
+  owing.run(kDead, 57);
+  CHECK(owing.dark == 1 && owing.watch.owed().sunSec == 180 && owing.watch.owed().darkSec == 26 * kHourSec);
+  JsonDocument owes;
+  writeState(owing.watch, owes.to<JsonObject>());
+  Watch owingRead;
+  CHECK(readState(owes.as<JsonObjectConst>(), &owingRead));
+  CHECK(sameChange(owingRead.owed(), owing.last));
+  // One member changed to what the watch cannot have written. An event that is none of the
+  // three, the sun's return while the alarm is on, the alarm while it is off, more sun than time.
+  const Bad kBadOwed[] = {
+      {"ev", "0"},       {"ev", "4"},      {"ev", "-1"},      {"ev", "\"1\""},  {"ev", "1.5"},
+      {"ev", "true"},    {"ev", "3"},      {"al", "0"},       {"evD", "-1"},     {"evD", "null"},
+      {"evD", "\"x\""}, {"evD", "4294967296"}, {"evD", "179"}, {"evV", "-0.1"}, {"evV", "200.5"},
+      {"evV", "null"},   {"evV", "\"1\""}, {"evS", "-1"},     {"evS", "null"},   {"evS", "93601"},
+  };
+  for (size_t i = 0; i < sizeof(kBadOwed) / sizeof(kBadOwed[0]); ++i) {
+    JsonDocument doc;
+    doc.set(owes);
+    JsonDocument value;
+    CHECK(deserializeJson(value, kBadOwed[i].json) == DeserializationError::Ok);
+    doc[kBadOwed[i].key] = value;
+    Watch watch;
+    const bool taken = readState(doc.as<JsonObjectConst>(), &watch);
+    CHECK(!taken);
+    if (taken) {
+      printf("  taken: %s = %s\n", kBadOwed[i].key, kBadOwed[i].json);
+    }
+    CHECK(watch.state().darkSec == 0 && !watch.alert() && nothingOwed(watch));
+  }
+  // The time without sun, with no sun in it: the copy is refused for that member alone, and not
+  // because it would hold more sun than time.
+  const char *const kBadDark[] = {"-1", "null", "\"x\"", "4294967296", "1.5", "true"};
+  for (size_t i = 0; i <= sizeof(kBadDark) / sizeof(kBadDark[0]); ++i) {
+    JsonDocument doc;
+    doc.set(owes);
+    doc["evS"] = 0;
+    Watch taken;
+    CHECK(readState(doc.as<JsonObjectConst>(), &taken));
+    CHECK(taken.owed().event == EVENT_DARK && taken.owed().sunSec == 0);
+    if (i < sizeof(kBadDark) / sizeof(kBadDark[0])) {
+      JsonDocument value;
+      CHECK(deserializeJson(value, kBadDark[i]) == DeserializationError::Ok);
+      doc["evD"] = value;
+    } else {
+      doc.remove("evD");
+    }
+    Watch watch;
+    const bool wasTaken = readState(doc.as<JsonObjectConst>(), &watch);
+    CHECK(!wasTaken);
+    if (wasTaken) {
+      printf("  taken: evD = %s, with evS 0\n", i < sizeof(kBadDark) / sizeof(kBadDark[0]) ? kBadDark[i] : "(missing)");
+    }
+    CHECK(nothingOwed(watch) && !watch.alert());
+  }
+  // What the watch can have written is taken: the repeat in the alarm's place, and figures at
+  // their limits.
+  struct Fine {
+    const char *key;
+    const char *json;
+    Event event;
+  };
+  const Fine kFine[] = {
+      {"ev", "2", EVENT_STILL_DARK}, {"evD", "180", EVENT_DARK}, {"evS", "93600", EVENT_DARK},
+      {"evV", "0", EVENT_DARK},      {"evV", "200", EVENT_DARK}, {"ev", "null", EVENT_NONE},
+  };
+  for (size_t i = 0; i < sizeof(kFine) / sizeof(kFine[0]); ++i) {
+    JsonDocument doc;
+    doc.set(owes);
+    JsonDocument value;
+    CHECK(deserializeJson(value, kFine[i].json) == DeserializationError::Ok);
+    doc[kFine[i].key] = value;
+    Watch watch;
+    CHECK(readState(doc.as<JsonObjectConst>(), &watch));
+    CHECK(watch.owed().event == kFine[i].event);
+    CHECK(watch.alert());
+  }
+  // One of the three members that go with "ev" missing: not taken. "ev" itself missing: a copy
+  // that owes nothing, whatever else it holds.
+  const char *const kOwedKeys[] = {"evD", "evV", "evS"};
+  for (size_t i = 0; i < sizeof(kOwedKeys) / sizeof(kOwedKeys[0]); ++i) {
+    JsonDocument doc;
+    doc.set(owes);
+    doc.remove(kOwedKeys[i]);
+    Watch watch;
+    CHECK(!readState(doc.as<JsonObjectConst>(), &watch));
+  }
+  {
+    JsonDocument doc;
+    doc.set(owes);
+    doc.remove("ev");
+    Watch watch;
+    CHECK(readState(doc.as<JsonObjectConst>(), &watch));
+    CHECK(nothingOwed(watch));
+    CHECK(watch.alert() && watch.darkSec() == 26 * kHourSec);
+  }
+  // The sun's return is owed with the alarm off: a copy that has it with the alarm on, or the
+  // alarm or its repeat with the alarm off, is not taken.
+  owing.run(kSun, 11);
+  CHECK(owing.back == 1 && owing.watch.owed().event == EVENT_BACK && !owing.watch.alert());
+  JsonDocument owesBack;
+  writeState(owing.watch, owesBack.to<JsonObject>());
+  CHECK(readState(owesBack.as<JsonObjectConst>(), &owingRead));
+  CHECK(sameChange(owingRead.owed(), owing.last));
+  const Bad kBadBack[] = {{"al", "1"}, {"ev", "1"}, {"ev", "2"}};
+  for (size_t i = 0; i < sizeof(kBadBack) / sizeof(kBadBack[0]); ++i) {
+    JsonDocument doc;
+    doc.set(owesBack);
+    JsonDocument value;
+    CHECK(deserializeJson(value, kBadBack[i].json) == DeserializationError::Ok);
+    doc[kBadBack[i].key] = value;
+    Watch watch;
+    CHECK(!readState(doc.as<JsonObjectConst>(), &watch));
+    CHECK(nothingOwed(watch));
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The watch: the event that is still to be told
+// ---------------------------------------------------------------------------------------------
+
+static void testOwedEvent() {
+  // A dead panel with a stray reading an hour, as in testStrayReadingsDoNotHideADeadPanel().
+  Rig rig;
+  rig.start(kNight);
+  CHECK(nothingOwed(rig.watch));
+  runDay(rig, healthyDay);
+  for (int hour = 0; hour < 19; ++hour) {
+    CHECK(nothingOwed(rig.watch));
+    rig.run(kDead, 59);
+    rig.run(hour < 18 ? kSun : kDead, 1);
+  }
+  CHECK(rig.dark == 1);
+  // The alarm is owed from the poll that gave it ...
+  CHECK(rig.watch.owed().event == EVENT_DARK);
+  CHECK(rig.watch.owed().darkSec == 26 * kHourSec);
+  CHECK(rig.watch.owed().sunSec == 18 * 60);
+  CHECK(near(rig.watch.owed().panelMaxV, 18.5, 1e-4));
+  CHECK(sameChange(rig.watch.owed(), rig.last));
+  // ... over the polls after it, which add nothing to it, ...
+  rig.run(kDead, 45);
+  CHECK(rig.events() == 1);
+  CHECK(sameChange(rig.watch.owed(), rig.last));
+  CHECK(rig.watch.owed().darkSec == 26 * kHourSec);
+  // ... and over a restart: the flash copy has it, as "ev" and the three members that go with it.
+  JsonDocument doc;
+  writeState(rig.watch, doc.to<JsonObject>());
+  CHECK(doc["ev"].as<int>() == 1 && doc["evD"].as<uint32_t>() == 26 * kHourSec &&
+        doc["evS"].as<uint32_t>() == 18 * 60);
+  CHECK(near(doc["evV"].as<double>(), 18.5, 1e-9));
+  CHECK(doc.as<JsonObject>().size() == 14);
+  char text[STATE_JSON_MAX + 1];
+  const size_t length = serializeJson(doc, text, sizeof(text));
+  CHECK(length > 0 && length <= STATE_JSON_MAX);
+  JsonDocument parsed;
+  CHECK(deserializeJson(parsed, text) == DeserializationError::Ok);
+  Rig restarted(77UL);
+  CHECK(readState(parsed.as<JsonObjectConst>(), &restarted.watch));
+  CHECK(sameChange(restarted.watch.owed(), rig.last));
+  CHECK(sameState(restarted.watch.state(), rig.watch.state()));
+  // The first poll after the restart gives no event of its own, and the alarm is still owed.
+  restarted.start(kDead);
+  CHECK(restarted.events() == 0);
+  CHECK(sameChange(restarted.watch.owed(), rig.last));
+
+  // Told: nothing is owed, the flash copy has none of the four members, and reads back so. The
+  // alarm itself is still on.
+  restarted.watch.said();
+  CHECK(nothingOwed(restarted.watch));
+  CHECK(restarted.watch.alert());
+  CHECK(restarted.watch.darkSec() == 26 * kHourSec + 45 * 60);
+  JsonDocument toldDoc;
+  writeState(restarted.watch, toldDoc.to<JsonObject>());
+  CHECK(toldDoc["ev"].isNull() && toldDoc["evD"].isNull() && toldDoc["evV"].isNull() && toldDoc["evS"].isNull());
+  CHECK(toldDoc.as<JsonObject>().size() == 10);
+  Watch told;
+  CHECK(readState(toldDoc.as<JsonObjectConst>(), &told));
+  CHECK(nothingOwed(told));
+  // Said once more, with nothing owed: nothing changes.
+  const State before = restarted.watch.state();
+  restarted.watch.said();
+  CHECK(sameState(restarted.watch.state(), before));
+  // A copy that owes nothing, read into a watch that owes something: it owes nothing.
+  CHECK(!nothingOwed(rig.watch));
+  CHECK(readState(toldDoc.as<JsonObjectConst>(), &rig.watch));
+  CHECK(nothingOwed(rig.watch));
+  // The repeat comes when it is due, told or not.
+  restarted.run(kDead, 24 * 60 - 45 - 1);
+  CHECK(restarted.stillDark == 0 && nothingOwed(restarted.watch));
+  restarted.run(kDead, 1);
+  CHECK(restarted.stillDark == 1);
+  CHECK(restarted.watch.owed().event == EVENT_STILL_DARK);
+  CHECK(restarted.watch.owed().darkSec == 50 * kHourSec);
+  CHECK(sameChange(restarted.watch.owed(), restarted.last));
+
+  // A newer event takes the place of one that was never told: the repeat that of the alarm,
+  // the sun's return that of the repeat, and the alarm of the next dark stretch that of a return.
+  Rig next;
+  next.start(kNight);
+  next.run(kDead, 26 * 60);
+  CHECK(next.watch.owed().event == EVENT_DARK);
+  next.run(kDead, 24 * 60);
+  CHECK(next.stillDark == 1);
+  CHECK(next.watch.owed().event == EVENT_STILL_DARK);
+  CHECK(next.watch.owed().darkSec == 50 * kHourSec);
+  {
+    JsonDocument stillDoc;
+    writeState(next.watch, stillDoc.to<JsonObject>());
+    CHECK(stillDoc["ev"].as<int>() == 2 && stillDoc["al"].as<int>() == 1);
+    Watch read;
+    CHECK(readState(stillDoc.as<JsonObjectConst>(), &read));
+    CHECK(sameChange(read.owed(), next.last));
+  }
+  next.run(kSun, 11);
+  CHECK(next.back == 1);
+  CHECK(next.watch.owed().event == EVENT_BACK);
+  CHECK(next.watch.owed().darkSec == 50 * kHourSec + 660);
+  CHECK(next.watch.owed().panelMaxV == 0.0f && next.watch.owed().sunSec == 0);
+  CHECK(!next.watch.alert());
+  {
+    JsonDocument backDoc;
+    writeState(next.watch, backDoc.to<JsonObject>());
+    CHECK(backDoc["ev"].as<int>() == 3 && backDoc["al"].as<int>() == 0);
+    CHECK(backDoc["evD"].as<uint32_t>() == 50 * kHourSec + 660);
+    Watch read;
+    CHECK(readState(backDoc.as<JsonObjectConst>(), &read));
+    CHECK(sameChange(read.owed(), next.last));
+    CHECK(!read.alert());
+  }
+  // Hours of sun and the end of the day leave what is owed as it is.
+  next.run(kSun, 300);
+  next.watch.finishDay();
+  CHECK(next.watch.owed().event == EVENT_BACK && next.watch.owed().darkSec == 50 * kHourSec + 660);
+  next.run(kDead, 26 * 60 - 1);
+  CHECK(next.watch.owed().event == EVENT_BACK);
+  next.run(kDead, 1);
+  CHECK(next.dark == 2);
+  CHECK(next.watch.owed().event == EVENT_DARK);
+  CHECK(next.watch.owed().darkSec == 26 * kHourSec);
+  CHECK(next.watch.alert());
+
+  // A reading beyond what a copy may hold is capped in it, so that the copy still reads.
+  Rig wild;
+  wild.start(kNight);
+  wild.run(sampleOf(300.0f, 300.5f, 0.0f), 26 * 60);
+  CHECK(wild.dark == 1 && wild.watch.owed().panelMaxV > 300.0f);
+  JsonDocument wildDoc;
+  writeState(wild.watch, wildDoc.to<JsonObject>());
+  Watch wildRead;
+  CHECK(readState(wildDoc.as<JsonObjectConst>(), &wildRead));
+  CHECK(wildRead.owed().event == EVENT_DARK && near(wildRead.owed().panelMaxV, VOLTS_MAX, 1e-3));
+}
+
+// ---------------------------------------------------------------------------------------------
+// The client's JSON
+// ---------------------------------------------------------------------------------------------
+
+static void testWriteDay() {
+  Day day;
+  day.seenSec = 86220;       // 1437 minutes
+  day.sunSec = 36749;        // 612 minutes and 29 s: 612
+  day.panelMaxV = 19.2449f;
+  day.bestW = 54.86f;
+  JsonDocument doc;
+  writeDay(day, false, 5 * kHourSec, doc["panel"].to<JsonObject>());
+  char text[128];
+  serializeJson(doc, text, sizeof(text));
+  CHECK_TEXT(text, "{\"panel\":{\"seen\":1437,\"sun\":612,\"vMax\":19.2,\"wMax\":54.9}}");
+
+  // With the alarm on, the hours without sun: whole hours, and at least 1.
+  JsonDocument alarmDoc;
+  writeDay(day, true, 26 * kHourSec + 3599, alarmDoc.to<JsonObject>());
+  CHECK(alarmDoc["dark"].as<int>() == 26);
+  JsonDocument early;
+  writeDay(day, true, 120, early.to<JsonObject>());
+  CHECK(early["dark"].as<int>() == 1);
+  JsonDocument late;
+  writeDay(day, true, 0xFFFFFFFFUL, late.to<JsonObject>());
+  CHECK(late["dark"].as<unsigned long>() == 0xFFFFUL);
+
+  // Figures out of range are held to it.
+  Day wild;
+  wild.seenSec = 60;
+  wild.sunSec = 60;
+  wild.panelMaxV = 5000.0f;
+  wild.bestW = 1.0e9f;
+  JsonDocument wildDoc;
+  writeDay(wild, false, 0, wildDoc.to<JsonObject>());
+  CHECK(near(wildDoc["vMax"].as<double>(), 200.0, 1e-9));
+  CHECK(near(wildDoc["wMax"].as<double>(), 20000.0, 1e-9));
+}
+
+static void testWriteAlert() {
+  Change change;
+  change.event = EVENT_DARK;
+  change.darkSec = 26 * kHourSec + 59;
+  change.panelMaxV = 0.2449f;
+  change.sunSec = 0;
+  JsonDocument doc;
+  CHECK(writeAlert(change, doc.to<JsonObject>()));
+  char text[128];
+  serializeJson(doc, text, sizeof(text));
+  CHECK_TEXT(text, "{\"alert\":\"panel_dark\",\"h\":26,\"avMax\":0.2}");
+
+  change.event = EVENT_STILL_DARK;
+  change.darkSec = 50 * kHourSec;
+  change.panelMaxV = 18.46f;
+  change.sunSec = 18 * 60 + 31;
+  JsonDocument again;
+  CHECK(writeAlert(change, again.to<JsonObject>()));
+  serializeJson(again, text, sizeof(text));
+  CHECK_TEXT(text, "{\"alert\":\"panel_dark\",\"h\":50,\"avMax\":18.5,\"sunM\":19}");
+
+  change.event = EVENT_BACK;
+  change.darkSec = 74 * kHourSec + 600;
+  JsonDocument back;
+  CHECK(writeAlert(change, back.to<JsonObject>()));
+  serializeJson(back, text, sizeof(text));
+  CHECK_TEXT(text, "{\"alert\":\"panel_ok\",\"h\":74}");
+
+  change.event = EVENT_NONE;
+  JsonDocument none;
+  JsonObject noneObj = none.to<JsonObject>();
+  CHECK(!writeAlert(change, noneObj));
+  CHECK(noneObj.size() == 0);
+}
+
+static void testSizes() {
+  // The day in the daily report, with its key: the longest it can be.
+  Day day;
+  day.seenSec = 0xFFFFFFFFUL;
+  day.sunSec = 0xFFFFFFFFUL;
+  size_t longest = 0;
+  const float kVolts[] = {199.94f, 200.0f, 99.9f};
+  const float kWatts[] = {19999.9f, 20000.0f, 9999.9f};
+  for (size_t v = 0; v < 3; ++v) {
+    for (size_t w = 0; w < 3; ++w) {
+      day.panelMaxV = kVolts[v];
+      day.bestW = kWatts[w];
+      JsonDocument doc;
+      writeDay(day, true, 0xFFFFFFFFUL, doc["panel"].to<JsonObject>());
+      const size_t length = measureJson(doc) - 2;  // without the braces around it
+      if (length > longest) longest = length;
+    }
+  }
+  CHECK(longest == 81);
+  // A usual day takes about 55.
+  Day usual;
+  usual.seenSec = kDaySec;
+  usual.sunSec = 36000;
+  usual.panelMaxV = 19.2f;
+  usual.bestW = 54.9f;
+  JsonDocument usualDoc;
+  writeDay(usual, false, 0, usualDoc["panel"].to<JsonObject>());
+  CHECK(measureJson(usualDoc) - 2 == 55);
+
+  // The flash copy.
+  State s;
+  memset(&s, 0, sizeof(s));
+  s.day.seenSec = 0xFFFFFFFFUL;
+  s.day.sunSec = 0xFFFFFFFFUL;
+  s.day.panelMaxV = 199.99f;
+  s.day.bestW = 19999.99f;
+  s.darkSec = 0xFFFFFFFFUL;
+  s.sinceAlertSec = 0xFFFFFFFFUL;
+  s.windowSunSec = 0xFFFFFFFFUL;
+  s.windowMaxV = 199.99f;
+  s.alert = true;
+  Watch watch;
+  watch.restore(s);
+  JsonDocument stateDoc;
+  writeState(watch, stateDoc.to<JsonObject>());
+  CHECK(measureJson(stateDoc) <= STATE_JSON_MAX);
+  CHECK(measureJson(stateDoc) == 146);
+  Watch back;
+  CHECK(readState(stateDoc.as<JsonObjectConst>(), &back));
+  // ... and with an event still to be told.
+  s.owed.event = EVENT_STILL_DARK;
+  s.owed.darkSec = 0xFFFFFFFFUL;
+  s.owed.panelMaxV = 199.99f;
+  s.owed.sunSec = 0xFFFFFFFFUL;
+  watch.restore(s);
+  JsonDocument owedDoc;
+  writeState(watch, owedDoc.to<JsonObject>());
+  CHECK(measureJson(owedDoc) <= STATE_JSON_MAX);
+  CHECK(measureJson(owedDoc) == 200);
+  CHECK(readState(owedDoc.as<JsonObjectConst>(), &back));
+  CHECK(back.owed().event == EVENT_STILL_DARK && back.owed().sunSec == 0xFFFFFFFFUL);
+
+  // A client's panel in the server's file: a full strip of the longest numbers.
+  ClientPanel panel;
+  memset(&panel, 0, sizeof(panel));
+  panel.usualSunMin = 1440;
+  panel.darkHours = 65535;
+  panel.saidAt = 4294967295UL;
+  panel.owed = OWED_ALL;
+  for (uint8_t i = 0; i < STRIP_DAYS; ++i) {
+    DayMark m;
+    m.end = 4000000000UL + i;
+    m.seenMin = 65535;
+    m.sunMin = 65535;
+    m.maxVTenths = 2000;
+    m.bestWTenths = 65535;
+    CHECK(panel.strip.add(m));
+  }
+  JsonDocument clientDoc;
+  writeClient(panel, clientDoc.to<JsonArray>());
+  CHECK(measureJson(clientDoc) <= CLIENT_JSON_MAX);
+  CHECK(measureJson(clientDoc) == 503);
+  // 12 bytes a day, and 184 for a client.
+  CHECK(sizeof(DayMark) == 12);
+  CHECK(sizeof(ClientPanel) == 184);
+  // 64 bytes for what waits for the file, and 40 of them at the most: the READMEs say the 40.
+  CHECK(ARRIVALS_MAX == 40);
+  CHECK(sizeof(Arrival) == 64);
+  CHECK(sizeof(Arrivals) == 2564);
+}
+
+// ---------------------------------------------------------------------------------------------
+// The server: a day from a report
+// ---------------------------------------------------------------------------------------------
+
+static bool readDayText(const char *json, uint32_t end, DayMark *mark, uint16_t *darkHours) {
+  JsonDocument doc;
+  if (deserializeJson(doc, json) != DeserializationError::Ok) {
+    return false;
+  }
+  return readDay(doc.as<JsonObjectConst>(), end, mark, darkHours);
+}
+
+static void testReadDay() {
+  DayMark m;
+  uint16_t dark = 99;
+  CHECK(readDayText("{\"seen\":1437,\"sun\":612,\"vMax\":19.2,\"wMax\":54.9}", 1796371200UL, &m, &dark));
+  CHECK(m.end == 1796371200UL);
+  CHECK(m.seenMin == 1437);
+  CHECK(m.sunMin == 612);
+  CHECK(m.maxVTenths == 192);
+  CHECK(m.bestWTenths == 549);
+  CHECK(dark == 0);
+  CHECK(readDayText("{\"seen\":1440,\"sun\":3,\"vMax\":10.4,\"wMax\":0.3}", 5, &m, &dark));
+  CHECK(m.maxVTenths == 104 && m.bestWTenths == 3);  // 10.4 is 10.3999996 as a float
+  // The client sends tenths. A figure between two tenths goes to the nearer one.
+  CHECK(readDayText("{\"seen\":1440,\"sun\":600,\"vMax\":19.26,\"wMax\":54.96}", 5, &m, &dark));
+  CHECK(m.maxVTenths == 193 && m.bestWTenths == 550);
+  CHECK(readDayText("{\"seen\":1440,\"sun\":0,\"vMax\":0,\"wMax\":0,\"dark\":31}", 5, &m, &dark));
+  CHECK(dark == 31);
+  CHECK(m.sunMin == 0 && m.maxVTenths == 0 && m.bestWTenths == 0);
+  // A power beyond what the mark holds is capped.
+  CHECK(readDayText("{\"seen\":1440,\"sun\":600,\"vMax\":200,\"wMax\":20000}", 5, &m, &dark));
+  CHECK(m.maxVTenths == 2000);
+  CHECK(m.bestWTenths == 0xFFFF);
+  // A day too long for its minutes (reports missed for weeks) keeps its share of sun.
+  CHECK(readDayText("{\"seen\":131070,\"sun\":43690,\"vMax\":19,\"wMax\":50}", 5, &m, &dark));
+  CHECK(m.seenMin == 0xFFFF);
+  CHECK(m.sunMin == 21845);
+  CHECK(sunPerDay(m) == 480);
+  // ... and a minute of it at the least when it had any: only a report without sun is a day
+  // without.
+  CHECK(readDayText("{\"seen\":131070,\"sun\":1,\"vMax\":19,\"wMax\":50}", 5, &m, &dark));
+  CHECK(m.seenMin == 0xFFFF && m.sunMin == 1);
+  CHECK(readDayText("{\"seen\":4000000000,\"sun\":3,\"vMax\":19,\"wMax\":50}", 5, &m, &dark));
+  CHECK(m.seenMin == 0xFFFF && m.sunMin == 1);
+  CHECK(readDayText("{\"seen\":131070,\"sun\":2,\"vMax\":19,\"wMax\":50}", 5, &m, &dark));
+  CHECK(m.sunMin == 1);
+  CHECK(readDayText("{\"seen\":131070,\"sun\":4,\"vMax\":19,\"wMax\":50}", 5, &m, &dark));
+  CHECK(m.sunMin == 2);
+  CHECK(readDayText("{\"seen\":131070,\"sun\":0,\"vMax\":19,\"wMax\":50}", 5, &m, &dark));
+  CHECK(m.seenMin == 0xFFFF && m.sunMin == 0);
+
+  const char *const kBad[] = {
+      "{}",
+      "{\"sun\":612,\"vMax\":19.2,\"wMax\":54.9}",
+      "{\"seen\":1437,\"vMax\":19.2,\"wMax\":54.9}",
+      "{\"seen\":1437,\"sun\":612,\"wMax\":54.9}",
+      "{\"seen\":1437,\"sun\":612,\"vMax\":19.2}",
+      "{\"seen\":-1,\"sun\":0,\"vMax\":19.2,\"wMax\":54.9}",
+      "{\"seen\":1437,\"sun\":1438,\"vMax\":19.2,\"wMax\":54.9}",
+      "{\"seen\":1437.5,\"sun\":612,\"vMax\":19.2,\"wMax\":54.9}",
+      "{\"seen\":\"1437\",\"sun\":612,\"vMax\":19.2,\"wMax\":54.9}",
+      "{\"seen\":1437,\"sun\":612,\"vMax\":-1,\"wMax\":54.9}",
+      "{\"seen\":1437,\"sun\":612,\"vMax\":201,\"wMax\":54.9}",
+      "{\"seen\":1437,\"sun\":612,\"vMax\":19.2,\"wMax\":-0.5}",
+      "{\"seen\":1437,\"sun\":612,\"vMax\":19.2,\"wMax\":1e9}",
+      "{\"seen\":1437,\"sun\":612,\"vMax\":\"19.2\",\"wMax\":54.9}",
+      "{\"seen\":1437,\"sun\":612,\"vMax\":19.2,\"wMax\":54.9,\"dark\":-1}",
+      "{\"seen\":1437,\"sun\":612,\"vMax\":19.2,\"wMax\":54.9,\"dark\":70000}",
+      "{\"seen\":1437,\"sun\":612,\"vMax\":19.2,\"wMax\":54.9,\"dark\":\"26\"}",
+      "[1437,612,19.2,54.9]",
+  };
+  for (size_t i = 0; i < sizeof(kBad) / sizeof(kBad[0]); ++i) {
+    DayMark untouched;
+    memset(&untouched, 0x5A, sizeof(untouched));
+    uint16_t hours = 7;
+    const bool taken = readDayText(kBad[i], 5, &untouched, &hours);
+    CHECK(!taken);
+    if (taken) {
+      printf("  taken: %s\n", kBad[i]);
+    }
+    CHECK(untouched.end == 0x5A5A5A5AUL && hours == 7);
+  }
+}
+
+static DayMark markOf(uint32_t end, uint16_t seenMin, uint16_t sunMin, uint16_t maxVTenths = 192,
+                      uint16_t bestWTenths = 549) {
+  DayMark m;
+  m.end = end;
+  m.seenMin = seenMin;
+  m.sunMin = sunMin;
+  m.maxVTenths = maxVTenths;
+  m.bestWTenths = bestWTenths;
+  return m;
+}
+
+static void testJudging() {
+  // 20 hours covered is judged; a minute less is not.
+  CHECK(judged(markOf(1, 1200, 500)));
+  CHECK(!judged(markOf(1, 1199, 500)));
+  // Sun per 24 hours covered.
+  CHECK(sunPerDay(markOf(1, 1440, 600)) == 600);
+  CHECK(sunPerDay(markOf(1, 1200, 600)) == 720);
+  CHECK(sunPerDay(markOf(1, 2880, 1200)) == 600);
+  CHECK(sunPerDay(markOf(1, 1437, 612)) == 613);
+  CHECK(sunPerDay(markOf(1, 1439, 720)) == 721);  // 720.5, to the nearest
+  CHECK(sunPerDay(markOf(1, 1439, 719)) == 719);  // 719.4997
+  CHECK(sunPerDay(markOf(1, 1200, 1300)) == 1440);  // more sun than day cannot be read, but is held to a day
+  CHECK(sunPerDay(markOf(1, 0, 0)) == 0);
+  CHECK(sunPerDay(markOf(1, 1440, 1440)) == 1440);
+  CHECK(sunPerDay(markOf(1, 65535, 65535)) == 1440);
+  // One at the least for a day with any sun, where a minute or two in a day that ran on for
+  // more than 48 hours would round to none. None only for a day whose report has none.
+  CHECK(sunPerDay(markOf(1, 2880, 1)) == 1);    // 0.5, to the nearest
+  CHECK(sunPerDay(markOf(1, 2881, 1)) == 1);    // 0.4998
+  CHECK(sunPerDay(markOf(1, 3000, 1)) == 1);
+  CHECK(sunPerDay(markOf(1, 65535, 1)) == 1);
+  CHECK(sunPerDay(markOf(1, 65535, 22)) == 1);  // 0.48
+  CHECK(sunPerDay(markOf(1, 65535, 23)) == 1);  // 0.51
+  CHECK(sunPerDay(markOf(1, 65535, 69)) == 2);  // 1.52
+  CHECK(sunPerDay(markOf(1, 2881, 0)) == 0);
+  CHECK(sunPerDay(markOf(1, 65535, 0)) == 0);
+  CHECK(sunPerDay(markOf(1, 0, 1)) == 0);       // a day of which polls covered nothing
+  // A day without sun: under 30 minutes, and judged.
+  CHECK(darkDay(markOf(1, 1440, 0)));
+  CHECK(darkDay(markOf(1, 1440, 29)));
+  CHECK(!darkDay(markOf(1, 1440, 30)));
+  CHECK(!darkDay(markOf(1, 1100, 0)));
+  // A day in which the sun cannot have been steady: fewer minutes of it than steady sun takes,
+  // and judged.
+  CHECK(STEADY_SUN_MIN == 10);
+  CHECK(noSteadySun(markOf(1, 1440, 0)));
+  CHECK(noSteadySun(markOf(1, 1440, 9)));
+  CHECK(!noSteadySun(markOf(1, 1440, 10)));
+  CHECK(!noSteadySun(markOf(1, 1440, 29)));
+  CHECK(!noSteadySun(markOf(1, 1100, 0)));
+  CHECK(noSteadySun(markOf(1, 1200, 0)));
+  // By the minutes as the report has them, not per 24 hours covered: 9 minutes in 20 hours are
+  // 11 in 24, and still not 10 in a row; 15 minutes in 48 hours are 8 in 24, and may have been.
+  CHECK(sunPerDay(markOf(1, 1200, 9)) == 11 && noSteadySun(markOf(1, 1200, 9)));
+  CHECK(sunPerDay(markOf(1, 2880, 15)) == 8 && !noSteadySun(markOf(1, 2880, 15)));
+  CHECK(darkDay(markOf(1, 2880, 15)));
+}
+
+// ---------------------------------------------------------------------------------------------
+// The server: the strip
+// ---------------------------------------------------------------------------------------------
+
+static const uint32_t kDay0 = 1796371200UL;  // a daily report, UTC seconds
+
+static uint32_t dayEnd(int day) { return kDay0 + (uint32_t)day * kDaySec; }
+
+static void testStripAdd() {
+  Strip strip{};
+  CHECK(strip.size() == 0);
+  CHECK(strip.newest() == nullptr);
+  CHECK(strip.add(markOf(dayEnd(2), 1440, 600)));
+  CHECK(strip.add(markOf(dayEnd(0), 1440, 601)));
+  CHECK(strip.add(markOf(dayEnd(1), 1440, 602)));
+  CHECK(strip.size() == 3);
+  CHECK(strip.at(0).sunMin == 601 && strip.at(1).sunMin == 602 && strip.at(2).sunMin == 600);
+  CHECK(strip.newest()->end == dayEnd(2));
+  // The same day again replaces itself.
+  CHECK(strip.add(markOf(dayEnd(1), 1440, 333)));
+  CHECK(strip.size() == 3);
+  CHECK(strip.at(1).sunMin == 333);
+  // Fourteen days are kept: the oldest goes.
+  for (int day = 3; day < 14; ++day) {
+    CHECK(strip.add(markOf(dayEnd(day), 1440, (uint16_t)(600 + day))));
+  }
+  CHECK(strip.size() == STRIP_DAYS);
+  CHECK(strip.at(0).end == dayEnd(0));
+  CHECK(strip.add(markOf(dayEnd(14), 1440, 614)));
+  CHECK(strip.size() == STRIP_DAYS);
+  CHECK(strip.at(0).end == dayEnd(1));
+  CHECK(strip.newest()->end == dayEnd(14));
+  // A day older than all of them is not taken; one between two of them is, and pushes the
+  // oldest out.
+  CHECK(!strip.add(markOf(dayEnd(0), 1440, 1)));
+  CHECK(strip.at(0).end == dayEnd(1));
+  CHECK(strip.add(markOf(dayEnd(5) + 3600, 1440, 2)));
+  CHECK(strip.size() == STRIP_DAYS);
+  CHECK(strip.at(0).end == dayEnd(2));
+  CHECK(strip.at(3).end == dayEnd(5) && strip.at(4).end == dayEnd(5) + 3600 && strip.at(5).end == dayEnd(6));
+  for (uint8_t i = 1; i < strip.size(); ++i) {
+    CHECK(strip.at(i - 1).end < strip.at(i).end);
+  }
+  strip.clear();
+  CHECK(strip.size() == 0);
+}
+
+static void testUsualSun() {
+  Strip strip{};
+  // Fewer than five days that count: nothing is usual yet.
+  for (int day = 0; day < 4; ++day) {
+    strip.add(markOf(dayEnd(day), 1440, 600));
+  }
+  CHECK(strip.usualSunMin() == 0);
+  strip.add(markOf(dayEnd(4), 1440, 0));     // a day without sun does not count
+  strip.add(markOf(dayEnd(5), 1000, 400));   // nor does a day that is not judged
+  CHECK(strip.usualSunMin() == 0);
+  strip.add(markOf(dayEnd(6), 1440, 700));
+  CHECK(strip.usualSunMin() == 600);         // 600 600 600 600 700
+  strip.add(markOf(dayEnd(7), 1440, 800));
+  CHECK(strip.usualSunMin() == 600);         // 600 600 600 600 700 800: (600 + 600) / 2
+  strip.add(markOf(dayEnd(8), 1440, 900));
+  CHECK(strip.usualSunMin() == 600);         // 600 x4 700 800 900
+  strip.add(markOf(dayEnd(9), 1440, 1000));
+  CHECK(strip.usualSunMin() == 650);         // 600 x4 700 800 900 1000: (600 + 700) / 2
+  // Per 24 hours covered.
+  Strip partial{};
+  for (int day = 0; day < 5; ++day) {
+    partial.add(markOf(dayEnd(day), 1200, 500));
+  }
+  CHECK(partial.usualSunMin() == 600);
+  // Too little sun to be the measure of anything.
+  Strip dim{};
+  for (int day = 0; day < 6; ++day) {
+    dim.add(markOf(dayEnd(day), 1440, 119));
+  }
+  CHECK(dim.usualSunMin() == 0);
+  dim.clear();
+  for (int day = 0; day < 6; ++day) {
+    dim.add(markOf(dayEnd(day), 1440, 120));
+  }
+  CHECK(dim.usualSunMin() == 120);
+}
+
+// ---------------------------------------------------------------------------------------------
+// The server: dropping out
+// ---------------------------------------------------------------------------------------------
+
+// Adds a day and gives what it changed.
+static uint8_t addDay(ClientPanel &panel, int day, uint16_t sunMin, uint16_t seenMin = 1440, uint16_t darkHours = 0) {
+  uint8_t changes = 0xFF;
+  CHECK(panel.addDay(markOf(dayEnd(day), seenMin, sunMin), darkHours, &changes));
+  return changes;
+}
+
+// A day of 20 covered hours that ended `n` times 20 hours after day 5's end: the days of a
+// client whose reports come 20 hours apart.
+static uint8_t addDay20(ClientPanel &panel, int n, uint16_t sunMin, uint16_t seenMin = 1200) {
+  uint8_t changes = 0xFF;
+  CHECK(panel.addDay(markOf(dayEnd(5) + (uint32_t)n * 20UL * kHourSec, seenMin, sunMin), 0, &changes));
+  return changes;
+}
+
+static void testDroppingOut() {
+  // A clear summer week, then a panel whose connection opens from 10:30 to 16:30 (266 minutes
+  // of sun by the simulation, against 829).
+  ClientPanel panel;
+  memset(&panel, 0, sizeof(panel));
+  CHECK(panel.status() == STATUS_NONE);
+  for (int day = 0; day < 7; ++day) {
+    CHECK(addDay(panel, day, 829) == 0);
+  }
+  CHECK(panel.status() == STATUS_OK);
+  CHECK(addDay(panel, 7, 266) == 0);            // one short day says nothing
+  CHECK(panel.status() == STATUS_OK);
+  CHECK(addDay(panel, 8, 266) == CHANGE_DROP_BEGAN);
+  CHECK(panel.status() == STATUS_DROPPING);
+  CHECK(panel.usualSunMin == 829);
+  // It stays said, against the same usual figure, however long it lasts: two weeks of short
+  // days do not become the usual ones.
+  for (int day = 9; day < 40; ++day) {
+    CHECK(addDay(panel, day, 266) == 0);
+    CHECK(panel.status() == STATUS_DROPPING);
+    CHECK(panel.usualSunMin == 829);
+  }
+  CHECK(panel.strip.usualSunMin() == 266);
+  // The connection is remade: one good day is not enough, two of three are.
+  CHECK(addDay(panel, 40, 600) == 0);
+  CHECK(panel.status() == STATUS_DROPPING);
+  CHECK(addDay(panel, 41, 610) == CHANGE_DROP_ENDED);
+  CHECK(panel.status() == STATUS_OK);
+  CHECK(panel.usualSunMin == 0);
+  // The strip still holds twelve short days, which are the usual ones now: nothing begins.
+  CHECK(addDay(panel, 42, 620) == 0);
+  CHECK(panel.status() == STATUS_OK);
+}
+
+static void testDroppingPatterns() {
+  // Short, good, short: 2 of the last 3.
+  ClientPanel a;
+  memset(&a, 0, sizeof(a));
+  for (int day = 0; day < 6; ++day) addDay(a, day, 800);
+  CHECK(addDay(a, 6, 300) == 0);
+  CHECK(addDay(a, 7, 800) == 0);
+  CHECK(addDay(a, 8, 300) == CHANGE_DROP_BEGAN);
+  // Short, good, good, short: not.
+  ClientPanel b;
+  memset(&b, 0, sizeof(b));
+  for (int day = 0; day < 6; ++day) addDay(b, day, 800);
+  CHECK(addDay(b, 6, 300) == 0);
+  CHECK(addDay(b, 7, 800) == 0);
+  CHECK(addDay(b, 8, 800) == 0);
+  CHECK(addDay(b, 9, 300) == 0);
+  CHECK(b.status() == STATUS_OK);
+  // At 60% of the usual it is not short; a minute under, it is. 60% of 800 is 480.
+  ClientPanel c;
+  memset(&c, 0, sizeof(c));
+  for (int day = 0; day < 6; ++day) addDay(c, day, 800);
+  CHECK(addDay(c, 6, 480) == 0);
+  CHECK(addDay(c, 7, 480) == 0);
+  CHECK(addDay(c, 8, 479) == 0);
+  CHECK(addDay(c, 9, 479) == CHANGE_DROP_BEGAN);
+  // Heavy overcast (638 minutes against 829) is not short: cloud does not do it.
+  ClientPanel d;
+  memset(&d, 0, sizeof(d));
+  for (int day = 0; day < 6; ++day) addDay(d, day, 829);
+  for (int day = 6; day < 12; ++day) CHECK(addDay(d, day, 638) == 0);
+  CHECK(d.status() == STATUS_OK);
+  // Nothing is usual with fewer than five days, so nothing begins: two good days, then short
+  // ones. By the fifth day the short days are the usual ones.
+  ClientPanel e;
+  memset(&e, 0, sizeof(e));
+  for (int day = 0; day < 2; ++day) addDay(e, day, 800);
+  CHECK(addDay(e, 2, 300) == 0);
+  CHECK(addDay(e, 3, 300) == 0);
+  CHECK(e.strip.usualSunMin() == 0);
+  CHECK(addDay(e, 4, 300) == 0);
+  CHECK(e.strip.usualSunMin() == 300);
+  CHECK(addDay(e, 5, 300) == 0);
+  CHECK(e.status() == STATUS_OK);
+  // Three good days and two short ones are five: the good ones are still the usual.
+  ClientPanel e2;
+  memset(&e2, 0, sizeof(e2));
+  for (int day = 0; day < 3; ++day) addDay(e2, day, 800);
+  CHECK(addDay(e2, 3, 300) == 0);
+  CHECK(addDay(e2, 4, 300) == CHANGE_DROP_BEGAN);
+  CHECK(e2.usualSunMin == 800);
+  // Days that are not judged are neither short nor good.
+  ClientPanel f;
+  memset(&f, 0, sizeof(f));
+  for (int day = 0; day < 6; ++day) addDay(f, day, 800);
+  CHECK(addDay(f, 6, 100, 1000) == 0);
+  CHECK(addDay(f, 7, 100, 1000) == 0);
+  CHECK(f.status() == STATUS_OK);
+  CHECK(addDay(f, 8, 300) == 0);
+  CHECK(addDay(f, 9, 300) == CHANGE_DROP_BEGAN);
+  CHECK(addDay(f, 10, 800, 1000) == 0);
+  CHECK(addDay(f, 11, 800, 1000) == 0);
+  CHECK(addDay(f, 12, 800, 1000) == 0);
+  CHECK(f.status() == STATUS_DROPPING);
+  CHECK(addDay(f, 13, 800) == 0);
+  CHECK(addDay(f, 14, 800) == CHANGE_DROP_ENDED);
+}
+
+static void testDroppingWindow() {
+  // A report was missed: the two short days are two days apart, with nothing between. Both are
+  // within the last three days.
+  ClientPanel a;
+  memset(&a, 0, sizeof(a));
+  for (int day = 0; day < 6; ++day) addDay(a, day, 800);
+  CHECK(addDay(a, 6, 300) == 0);
+  CHECK(addDay(a, 8, 300) == CHANGE_DROP_BEGAN);
+  // Three days apart: the first is no longer one of the last three.
+  ClientPanel b;
+  memset(&b, 0, sizeof(b));
+  for (int day = 0; day < 6; ++day) addDay(b, day, 800);
+  CHECK(addDay(b, 6, 300) == 0);
+  CHECK(addDay(b, 9, 300) == 0);
+  CHECK(b.status() == STATUS_OK);
+  // The reports come an hour late, or early: still the last three days.
+  ClientPanel c;
+  memset(&c, 0, sizeof(c));
+  for (int day = 0; day < 6; ++day) addDay(c, day, 800);
+  uint8_t changes = 0;
+  CHECK(c.addDay(markOf(dayEnd(6) - 3600, 1440, 300), 0, &changes) && changes == 0);
+  CHECK(c.addDay(markOf(dayEnd(7), 1440, 800), 0, &changes) && changes == 0);
+  CHECK(c.addDay(markOf(dayEnd(8) + 3600, 1440, 300), 0, &changes) && changes == CHANGE_DROP_BEGAN);
+
+  // The last three days, and not all that ended within the 60 hours. Days of 20 hours, as when
+  // the hour of the report is moved, put four of them into that time. In 20 covered hours 250
+  // minutes of sun are 300 a day, which is short of the usual 800, and 667 are 800.
+  CHECK(sunPerDay(markOf(1, 1200, 250)) == 300 && sunPerDay(markOf(1, 1200, 667)) == 800);
+  ClientPanel d;
+  memset(&d, 0, sizeof(d));
+  for (int day = 0; day < 6; ++day) addDay(d, day, 800);
+  // Short, good, good, short: one of the last three is short, and nothing begins. (Two of the
+  // four in the 60 hours are, which used to begin it.)
+  CHECK(addDay20(d, 1, 250) == 0);
+  CHECK(addDay20(d, 2, 667) == 0);
+  CHECK(addDay20(d, 3, 667) == 0);
+  CHECK(addDay20(d, 4, 250) == 0);
+  CHECK(d.status() == STATUS_OK && d.usualSunMin == 0 && d.owed == 0);
+  CHECK(d.strip.at(d.strip.size() - 4).end + DROP_WINDOW_SEC == d.strip.newest()->end);
+  // The next short day is the second of the last three.
+  CHECK(addDay20(d, 5, 250) == CHANGE_DROP_BEGAN);
+  CHECK(d.usualSunMin == 800 && d.owed == OWED_DROP);
+  // It ends the same way. Good, short, short, good: one of the last three is good, and nothing
+  // ends, though two of the four in the 60 hours are. The good day after that ends it.
+  CHECK(addDay20(d, 6, 250) == 0);
+  CHECK(addDay20(d, 7, 250) == 0);
+  CHECK(addDay20(d, 8, 667) == 0);
+  CHECK(addDay20(d, 9, 250) == 0);
+  CHECK(addDay20(d, 10, 250) == 0);
+  CHECK(addDay20(d, 11, 667) == 0);
+  CHECK(d.status() == STATUS_DROPPING && d.usualSunMin == 800 && d.owed == OWED_DROP);
+  CHECK(addDay20(d, 12, 667) == CHANGE_DROP_ENDED);
+  CHECK(d.status() == STATUS_OK && d.usualSunMin == 0 && d.owed == 0);
+  // A day that was not judged is passed over, and is not one of the three: short, good, a day
+  // with too few polls, short are two short days of the last three that were judged.
+  ClientPanel e;
+  memset(&e, 0, sizeof(e));
+  for (int day = 0; day < 6; ++day) addDay(e, day, 800);
+  CHECK(addDay20(e, 1, 250) == 0);
+  CHECK(addDay20(e, 2, 667) == 0);
+  CHECK(addDay20(e, 3, 100, 1000) == 0);
+  CHECK(addDay20(e, 4, 250) == CHANGE_DROP_BEGAN);
+  // The 60 hours still hold: of days 24 hours apart, the same four have the first short day
+  // 72 hours before the last, and it is not one of them.
+  ClientPanel f;
+  memset(&f, 0, sizeof(f));
+  for (int day = 0; day < 6; ++day) addDay(f, day, 800);
+  CHECK(addDay(f, 6, 300) == 0);
+  CHECK(addDay(f, 7, 800) == 0);
+  CHECK(addDay(f, 8, 100, 1000) == 0);
+  CHECK(addDay(f, 9, 300) == 0);
+  CHECK(f.status() == STATUS_OK);
+  // However many days ended within the 60 hours, the last three are looked at. Here six did, 12
+  // hours apart. (Days that are judged have 20 covered hours each, so a client's own clock does
+  // not make that. The count does not lean on it.)
+  ClientPanel g;
+  memset(&g, 0, sizeof(g));
+  for (int day = 0; day < 6; ++day) addDay(g, day, 800);
+  const uint32_t from = dayEnd(5);
+  const uint32_t k12h = 12UL * kHourSec;
+  CHECK(g.addDay(markOf(from + 1 * k12h, 1440, 300), 0, &changes) && changes == 0);
+  CHECK(g.addDay(markOf(from + 2 * k12h, 1440, 800), 0, &changes) && changes == 0);
+  CHECK(g.addDay(markOf(from + 3 * k12h, 1440, 800), 0, &changes) && changes == 0);
+  CHECK(g.addDay(markOf(from + 4 * k12h, 1440, 300), 0, &changes) && changes == 0);
+  CHECK(g.addDay(markOf(from + 5 * k12h, 1440, 800), 0, &changes) && changes == 0);
+  CHECK(g.addDay(markOf(from + 6 * k12h, 1440, 800), 0, &changes) && changes == 0);
+  CHECK(g.addDay(markOf(from + 7 * k12h, 1440, 300), 0, &changes) && changes == 0);
+  CHECK(g.addDay(markOf(from + 8 * k12h, 1440, 300), 0, &changes) && changes == CHANGE_DROP_BEGAN);
+}
+
+static void statusText(const ClientPanel &panel, char *out, size_t size);
+
+// What is usual is taken from the two weeks up to the newest day. The strip keeps a number of
+// days, not a span of time, so after a client was away it still holds days from before.
+static void testUsualWindow() {
+  // A clear summer week, half a year without the client, and then winter days with 480 minutes
+  // of sun. Held against the summer's 829 they would be short days, and the second of them
+  // would begin a dropping out.
+  ClientPanel panel;
+  memset(&panel, 0, sizeof(panel));
+  for (int day = 0; day < 7; ++day) {
+    CHECK(addDay(panel, day, 829) == 0);
+  }
+  CHECK(panel.strip.usualSunMin() == 829);
+  CHECK(addDay(panel, 182, 480) == 0);
+  CHECK(panel.strip.usualSunMin() == 0);  // one day of this season is not what is usual
+  CHECK(addDay(panel, 183, 480) == 0);
+  CHECK(panel.status() == STATUS_OK);
+  CHECK(panel.usualSunMin == 0 && panel.owed == 0);
+  // The site page gets no usual figure until this season has its five days.
+  char text[192];
+  statusText(panel, text, sizeof(text));
+  CHECK(strstr(text, "\"usual\"") == nullptr);
+  CHECK(addDay(panel, 184, 480) == 0);
+  CHECK(addDay(panel, 185, 480) == 0);
+  CHECK(panel.strip.usualSunMin() == 0);
+  CHECK(addDay(panel, 186, 480) == 0);
+  CHECK(panel.strip.usualSunMin() == 480);
+  CHECK(panel.strip.size() == 12);  // the summer's days are still held, and do not count
+  statusText(panel, text, sizeof(text));
+  CHECK(strstr(text, "\"usual\":480") != nullptr);
+  // A panel that then drops out is held against the winter's figure.
+  CHECK(addDay(panel, 187, 150) == 0);
+  CHECK(addDay(panel, 188, 150) == CHANGE_DROP_BEGAN);
+  CHECK(panel.usualSunMin == 480);
+
+  // A day that ended exactly two weeks before the newest still counts; a second more, and it
+  // does not.
+  Strip edge{};
+  edge.add(markOf(dayEnd(0), 1440, 600));
+  for (int day = 11; day <= 14; ++day) {
+    edge.add(markOf(dayEnd(day), 1440, 600));
+  }
+  CHECK(dayEnd(14) - dayEnd(0) == USUAL_WINDOW_SEC);
+  CHECK(edge.usualSunMin() == 600);
+  Strip past{};
+  past.add(markOf(dayEnd(0) - 1, 1440, 600));
+  for (int day = 11; day <= 14; ++day) {
+    past.add(markOf(dayEnd(day), 1440, 600));
+  }
+  CHECK(past.usualSunMin() == 0);
+  // The days from before do not move the median of the days that count: of all twelve it would
+  // be 829.
+  Strip mixed{};
+  for (int day = 0; day < 7; ++day) {
+    mixed.add(markOf(dayEnd(day), 1440, 829));
+  }
+  for (int day = 100; day < 105; ++day) {
+    mixed.add(markOf(dayEnd(day), 1440, 400));
+  }
+  CHECK(mixed.usualSunMin() == 400);
+  // The two weeks move with the newest day, for a client whose reports come now and then.
+  Strip moving{};
+  for (int day = 0; day < 5; ++day) {
+    moving.add(markOf(dayEnd(day), 1440, 600));
+  }
+  moving.add(markOf(dayEnd(14), 1440, 700));
+  CHECK(moving.usualSunMin() == 600);  // days 0 to 4 and 14: 600 x5 700
+  moving.add(markOf(dayEnd(15), 1440, 700));
+  CHECK(moving.usualSunMin() == 600);  // 1 to 4, 14 and 15: 600 x4 700 700
+  moving.add(markOf(dayEnd(17), 1440, 700));
+  CHECK(moving.usualSunMin() == 700);  // 3, 4, 14, 15 and 17: 600 600 700 700 700
+  moving.add(markOf(dayEnd(19), 1440, 700));
+  CHECK(moving.usualSunMin() == 0);    // 14, 15, 17 and 19: four days
+  // A day that arrives late counts when it ended within the two weeks.
+  moving.add(markOf(dayEnd(18), 1440, 700));
+  CHECK(moving.usualSunMin() == 700);
+  CHECK(moving.newest()->end == dayEnd(19));
+
+  // A panel that was dropping out when its client went quiet is still held against the figure
+  // it was told with, however long the silence: nothing begins again, and nothing is owed again.
+  ClientPanel latched;
+  memset(&latched, 0, sizeof(latched));
+  for (int day = 0; day < 7; ++day) {
+    addDay(latched, day, 829);
+  }
+  addDay(latched, 7, 266);
+  CHECK(addDay(latched, 8, 266) == CHANGE_DROP_BEGAN);
+  latched.told(OWED_DROP);
+  CHECK(addDay(latched, 190, 480) == 0);
+  CHECK(latched.status() == STATUS_DROPPING && latched.usualSunMin == 829 && latched.owed == 0);
+  statusText(latched, text, sizeof(text));
+  CHECK(strstr(text, "\"usual\":829") != nullptr);
+  // Winter days under 60% of the summer's figure (497 minutes) do not end it ...
+  CHECK(addDay(latched, 191, 480) == 0);
+  CHECK(latched.status() == STATUS_DROPPING);
+  // ... and two of three that reach it do, as before.
+  CHECK(addDay(latched, 192, 500) == 0);
+  CHECK(addDay(latched, 193, 500) == CHANGE_DROP_ENDED);
+  CHECK(latched.status() == STATUS_OK && latched.usualSunMin == 0);
+  // From then on, what is usual is this season's.
+  CHECK(latched.strip.usualSunMin() == 0);    // four days of it so far
+  CHECK(addDay(latched, 194, 150) == 0);
+  CHECK(latched.strip.usualSunMin() == 480);  // 150 480 480 500 500
+  CHECK(addDay(latched, 195, 150) == CHANGE_DROP_BEGAN);
+  CHECK(latched.usualSunMin == 480 && latched.owed == OWED_DROP);
+}
+
+static void testDarkDaysAreNotDroppingOut() {
+  // The panel dies: days without any sun are the alarm's to report.
+  ClientPanel panel;
+  memset(&panel, 0, sizeof(panel));
+  for (int day = 0; day < 7; ++day) addDay(panel, day, 829);
+  for (int day = 7; day < 12; ++day) {
+    CHECK(addDay(panel, day, 0) == 0);
+    CHECK(panel.status() == STATUS_DARK_DAY);
+    CHECK(panel.usualSunMin == 0);
+  }
+  // One short day next to a dark one is not two short days either.
+  CHECK(addDay(panel, 12, 300) == 0);
+  CHECK(panel.status() == STATUS_OK);
+  CHECK(addDay(panel, 13, 300) == CHANGE_DROP_BEGAN);
+  // A panel that drops out and then dies: the dropping out does not end with days without sun.
+  for (int day = 14; day < 20; ++day) {
+    CHECK(addDay(panel, day, 0) == 0);
+    CHECK(panel.usualSunMin == 829);
+    CHECK(panel.status() == STATUS_DARK_DAY);
+  }
+  CHECK(addDay(panel, 20, 829) == 0);
+  CHECK(panel.status() == STATUS_DROPPING);
+  CHECK(addDay(panel, 21, 829) == CHANGE_DROP_ENDED);
+
+  // The alarm's days are those in which the sun cannot have been steady, with under 10 minutes
+  // of it (noSteadySun()), and not every day without sun, which is one with under 30. Steady sun
+  // for 20 minutes a day starts the alarm's 26 hours over every day, so the alarm never comes:
+  // two such days are a panel that drops out. (They used not to count either, and nothing at all
+  // told of such a panel.)
+  ClientPanel twenty;
+  memset(&twenty, 0, sizeof(twenty));
+  for (int day = 0; day < 7; ++day) addDay(twenty, day, 829);
+  CHECK(addDay(twenty, 7, 20) == 0);
+  CHECK(twenty.status() == STATUS_DARK_DAY);
+  CHECK(addDay(twenty, 8, 20) == CHANGE_DROP_BEGAN);
+  CHECK(twenty.usualSunMin == 829 && twenty.owed == OWED_DROP);
+  // What the site page tells of is the newest day, which had no sun to speak of.
+  CHECK(twenty.status() == STATUS_DARK_DAY);
+  char text[DROP_ALERT_TEXT_MAX];
+  describeDropAlert(twenty, "Silas", text, sizeof(text));
+  CHECK_TEXT(text, "Silas: the solar panel is dropping out. On 2 of the last 3 days it showed sun for less than "
+                   "60% of the usual 13.8 h a day (0.3 h in the last day). Cloud alone should not do this: "
+                   "look for a loose or corroded connection, a failing panel or new shade.");
+  // It ends as any dropping out does, and days without sun do not end it.
+  CHECK(addDay(twenty, 9, 0) == 0);
+  CHECK(addDay(twenty, 10, 829) == 0);
+  CHECK(addDay(twenty, 11, 829) == CHANGE_DROP_ENDED);
+  // At 10 minutes a day it is so, ...
+  ClientPanel ten;
+  memset(&ten, 0, sizeof(ten));
+  for (int day = 0; day < 7; ++day) addDay(ten, day, 829);
+  CHECK(addDay(ten, 7, 10) == 0);
+  CHECK(addDay(ten, 8, 10) == CHANGE_DROP_BEGAN);
+  // ... and at 9 the days are the alarm's, however many.
+  ClientPanel nine;
+  memset(&nine, 0, sizeof(nine));
+  for (int day = 0; day < 7; ++day) addDay(nine, day, 829);
+  for (int day = 7; day < 12; ++day) {
+    CHECK(addDay(nine, day, 9) == 0);
+    CHECK(nine.usualSunMin == 0 && nine.owed == 0);
+  }
+  // One day of each kind is one short day that counts: the next one makes two.
+  ClientPanel mixed;
+  memset(&mixed, 0, sizeof(mixed));
+  for (int day = 0; day < 7; ++day) addDay(mixed, day, 829);
+  CHECK(addDay(mixed, 7, 9) == 0);
+  CHECK(addDay(mixed, 8, 20) == 0);
+  CHECK(addDay(mixed, 9, 20) == CHANGE_DROP_BEGAN);
+  // By the day's minutes as reported: 9 minutes in 20 covered hours are 11 a day, and the
+  // alarm's still; 15 minutes in a day of 48 covered hours are 8 a day, and count.
+  ClientPanel raw;
+  memset(&raw, 0, sizeof(raw));
+  for (int day = 0; day < 7; ++day) addDay(raw, day, 829);
+  CHECK(addDay(raw, 7, 9, 1200) == 0);
+  CHECK(addDay(raw, 8, 9, 1200) == 0);
+  CHECK(raw.usualSunMin == 0);
+  CHECK(addDay(raw, 10, 15, 2880) == 0);
+  CHECK(addDay(raw, 12, 15, 2880) == CHANGE_DROP_BEGAN);
+}
+
+static void testLateAndRepeatedDays() {
+  ClientPanel panel;
+  memset(&panel, 0, sizeof(panel));
+  for (int day = 0; day < 7; ++day) addDay(panel, day, 829);
+  CHECK(addDay(panel, 9, 266) == 0);
+  // The day before arrives late: it is kept, but says nothing.
+  CHECK(addDay(panel, 8, 266) == 0);
+  CHECK(panel.status() == STATUS_OK);
+  CHECK(panel.strip.size() == 9);
+  // The newest day's report is handled a second time (the server restarted while it handled
+  // it). Two of the last three days are short now, and still nothing begins.
+  CHECK(addDay(panel, 9, 266) == 0);
+  CHECK(panel.status() == STATUS_OK);
+  CHECK(panel.usualSunMin == 0);
+  CHECK(panel.strip.size() == 9);
+  // The next day sees both.
+  CHECK(addDay(panel, 10, 266) == CHANGE_DROP_BEGAN);
+  // The same report handled twice begins nothing twice.
+  CHECK(addDay(panel, 10, 266) == 0);
+  CHECK(panel.status() == STATUS_DROPPING);
+  CHECK(panel.strip.size() == 10);
+  // A day a second time says nothing of the alarm either: what it said the first time holds ...
+  CHECK(addDay(panel, 10, 266, 1440, 31) == 0);
+  CHECK(panel.darkHours == 0);
+  CHECK(panel.saidAt == dayEnd(10));
+  // ... and so does what an alarm note of the same minute said since.
+  CHECK(panel.say(dayEnd(10), 26));
+  CHECK(addDay(panel, 10, 266) == 0);
+  CHECK(panel.darkHours == 26);
+  CHECK(panel.say(dayEnd(10), 0));
+  // The end of a dropping out is no different: a good day, the good day before it arriving
+  // late, and the first of the two a second time end nothing. The next day does.
+  ClientPanel ending;
+  memset(&ending, 0, sizeof(ending));
+  for (int day = 0; day < 7; ++day) addDay(ending, day, 829);
+  addDay(ending, 7, 266);
+  CHECK(addDay(ending, 8, 266) == CHANGE_DROP_BEGAN);
+  CHECK(addDay(ending, 10, 829) == 0);
+  CHECK(addDay(ending, 9, 829) == 0);
+  CHECK(addDay(ending, 10, 829) == 0);
+  CHECK(ending.status() == STATUS_DROPPING);
+  CHECK(ending.usualSunMin == 829);
+  CHECK(addDay(ending, 11, 829) == CHANGE_DROP_ENDED);
+  CHECK(ending.status() == STATUS_OK);
+  // A day older than all the days held is not kept.
+  for (int day = 11; day < 30; ++day) addDay(panel, day, 829);
+  uint8_t changes = 0xFF;
+  CHECK(!panel.addDay(markOf(dayEnd(1), 1440, 0), 5, &changes));
+  CHECK(changes == 0);
+  CHECK(panel.darkHours == 0);
+
+  // A late day into a full strip is no different. It pushes the oldest day out and begins
+  // nothing, though two of the last three days are short with it. The next day does.
+  ClientPanel full;
+  memset(&full, 0, sizeof(full));
+  for (int day = 0; day < 12; ++day) addDay(full, day, 829);
+  CHECK(addDay(full, 13, 266) == 0);
+  CHECK(addDay(full, 14, 829) == 0);
+  CHECK(full.strip.size() == STRIP_DAYS && full.strip.at(0).end == dayEnd(0));
+  CHECK(addDay(full, 12, 266) == 0);
+  CHECK(full.strip.size() == STRIP_DAYS && full.strip.at(0).end == dayEnd(1));
+  CHECK(full.status() == STATUS_OK && full.usualSunMin == 0 && full.owed == 0);
+  CHECK(addDay(full, 15, 266) == CHANGE_DROP_BEGAN);
+  // And it ends nothing: a good day late, which makes two good days of the last three.
+  ClientPanel fullEnding;
+  memset(&fullEnding, 0, sizeof(fullEnding));
+  for (int day = 0; day < 11; ++day) addDay(fullEnding, day, 829);
+  addDay(fullEnding, 11, 266);
+  CHECK(addDay(fullEnding, 12, 266) == CHANGE_DROP_BEGAN);
+  CHECK(addDay(fullEnding, 14, 829) == 0);
+  CHECK(fullEnding.strip.size() == STRIP_DAYS);
+  CHECK(addDay(fullEnding, 13, 829) == 0);
+  CHECK(fullEnding.strip.size() == STRIP_DAYS && fullEnding.strip.at(0).end == dayEnd(1));
+  CHECK(fullEnding.status() == STATUS_DROPPING && fullEnding.usualSunMin == 829 && fullEnding.owed == OWED_DROP);
+  CHECK(addDay(fullEnding, 15, 829) == CHANGE_DROP_ENDED);
+
+  // What a late day says of the alarm is not taken, whatever the panel holds: also not by one
+  // whose line in the file says less than its days do (no line that the server writes does, and
+  // the reader takes one).
+  {
+    JsonDocument doc;
+    JsonArray line = doc.to<JsonArray>();
+    line.add(CLIENT_VERSION);
+    line.add(0);
+    line.add(0);
+    line.add(dayEnd(1));  // said at day 1's end ...
+    line.add(0);
+    line.add(dayEnd(3));  // ... and a day that ended two days after it
+    line.add(1440);
+    line.add(829);
+    line.add(192);
+    line.add(300);
+    ClientPanel odd;
+    CHECK(readClient(doc.as<JsonArrayConst>(), &odd));
+    CHECK(odd.saidAt == dayEnd(1) && odd.strip.size() == 1 && odd.darkHours == 0);
+    CHECK(addDay(odd, 2, 829, 1440, 31) == 0);
+    CHECK(odd.strip.size() == 2);
+    CHECK(odd.darkHours == 0 && odd.saidAt == dayEnd(1));
+    // A new day's word is taken as ever.
+    CHECK(addDay(odd, 4, 829, 1440, 31) == 0);
+    CHECK(odd.darkHours == 31 && odd.saidAt == dayEnd(4));
+  }
+}
+
+// The alert that a panel begins to drop out is owed until it is told: the server may not be able
+// to send it at that moment.
+static void testOwedAlert() {
+  ClientPanel panel;
+  memset(&panel, 0, sizeof(panel));
+  for (int day = 0; day < 7; ++day) {
+    addDay(panel, day, 829);
+    CHECK(panel.owed == 0);
+  }
+  CHECK(addDay(panel, 7, 266) == 0);
+  CHECK(panel.owed == 0);                       // one short day owes nothing
+  CHECK(addDay(panel, 8, 266) == CHANGE_DROP_BEGAN);
+  CHECK(panel.owed == OWED_DROP);
+  // It stays owed over the days that follow, and over the same report a second time, ...
+  CHECK(addDay(panel, 9, 266) == 0);
+  CHECK(addDay(panel, 9, 266) == 0);
+  CHECK(panel.owed == OWED_DROP);
+  // ... and over the file.
+  char line[CLIENT_LINE_MAX + 1];
+  CHECK(writeClientLine("dev:1", panel, line, sizeof(line)) > 0);
+  char head[64];
+  snprintf(head, sizeof(head), "{\"c\":\"dev:1\",\"pd\":[1,829,0,%lu,1,", (unsigned long)dayEnd(9));
+  CHECK(strncmp(line, head, strlen(head)) == 0);
+  char uid[CLIENT_ID_MAX + 1];
+  ClientPanel read;
+  memset(&read, 0, sizeof(read));
+  CHECK(readClientLine(line, uid, sizeof(uid), &read));
+  CHECK(read.owed == OWED_DROP && read.usualSunMin == 829 && read.status() == STATUS_DROPPING);
+  // Telling something else leaves it owed; telling it does not.
+  panel.told(0);
+  CHECK(panel.owed == OWED_DROP);
+  panel.told((uint8_t)~OWED_DROP);
+  CHECK(panel.owed == OWED_DROP);
+  panel.told(OWED_DROP);
+  CHECK(panel.owed == 0);
+  CHECK(panel.status() == STATUS_DROPPING);     // what is said of the panel stays
+  CHECK(panel.usualSunMin == 829);
+  // Once told it is not owed again while the dropping out lasts: not by more short days, not by
+  // a day a second time, and not by a day that arrives late.
+  CHECK(addDay(panel, 11, 266) == 0);
+  CHECK(addDay(panel, 11, 266) == 0);
+  CHECK(addDay(panel, 10, 266) == 0);
+  CHECK(panel.owed == 0);
+  CHECK(writeClientLine("dev:1", panel, line, sizeof(line)) > 0);
+  CHECK(readClientLine(line, uid, sizeof(uid), &read));
+  CHECK(read.owed == 0 && read.usualSunMin == 829);
+  // It ends, and begins again: owed again.
+  CHECK(addDay(panel, 12, 829) == 0);
+  CHECK(addDay(panel, 13, 829) == CHANGE_DROP_ENDED);
+  CHECK(panel.owed == 0);
+  for (int day = 14; day < 30; ++day) addDay(panel, day, 829);
+  CHECK(panel.owed == 0);
+  CHECK(addDay(panel, 30, 200) == 0);
+  CHECK(addDay(panel, 31, 200) == CHANGE_DROP_BEGAN);
+  CHECK(panel.owed == OWED_DROP);
+
+  // A dropping out that ends before its alert could be told owes nothing any more: there is
+  // nothing left to say.
+  CHECK(addDay(panel, 32, 829) == 0);
+  CHECK(panel.owed == OWED_DROP);               // one good day does not end it
+  CHECK(addDay(panel, 33, 829) == CHANGE_DROP_ENDED);
+  CHECK(panel.owed == 0);
+  CHECK(panel.status() == STATUS_OK);
+
+  // A day that is not kept changes nothing that is owed.
+  ClientPanel old;
+  memset(&old, 0, sizeof(old));
+  for (int day = 20; day < 27; ++day) addDay(old, day, 829);
+  addDay(old, 27, 266);
+  CHECK(addDay(old, 28, 266) == CHANGE_DROP_BEGAN);
+  for (int day = 29; day < 34; ++day) addDay(old, day, 266);
+  CHECK(old.strip.size() == STRIP_DAYS && old.owed == OWED_DROP);
+  uint8_t changes = 0xFF;
+  CHECK(!old.addDay(markOf(dayEnd(1), 1440, 829), 0, &changes));
+  CHECK(changes == 0 && old.owed == OWED_DROP);
+}
+
+// ---------------------------------------------------------------------------------------------
+// The server: what the client says of its alarm
+// ---------------------------------------------------------------------------------------------
+
+static void testSay() {
+  ClientPanel panel;
+  memset(&panel, 0, sizeof(panel));
+  // The alarm note, at 20:00.
+  CHECK(panel.say(dayEnd(0) + 18 * kHourSec, 26));
+  CHECK(panel.status() == STATUS_NO_SUN);
+  CHECK(panel.darkHours == 26);
+  // The daily report after it says so too.
+  CHECK(addDay(panel, 1, 0, 1440, 32) == 0);
+  CHECK(panel.darkHours == 32);
+  CHECK(panel.status() == STATUS_NO_SUN);
+  // "panel_ok" in the morning.
+  CHECK(panel.say(dayEnd(1) + 7 * kHourSec, 0));
+  CHECK(panel.darkHours == 0);
+  // The newest day still had no sun.
+  CHECK(panel.status() == STATUS_DARK_DAY);
+  // A report from before that, arriving after it, does not turn the alarm back on.
+  CHECK(!panel.say(dayEnd(1) + 6 * kHourSec, 31));
+  CHECK(panel.darkHours == 0);
+  // Of two alarm notes of the same minute, the one that arrives later holds.
+  CHECK(panel.say(dayEnd(1) + 7 * kHourSec, 33));
+  CHECK(panel.darkHours == 33);
+  CHECK(panel.say(dayEnd(1) + 7 * kHourSec, 0));
+  CHECK(panel.darkHours == 0);
+  uint8_t changes = 0;
+  CHECK(panel.addDay(markOf(dayEnd(1) - 60, 1440, 0), 31, &changes));
+  CHECK(panel.darkHours == 0);
+  // The next daily report, without "dark": a day with sun.
+  CHECK(addDay(panel, 2, 500) == 0);
+  CHECK(panel.status() == STATUS_OK);
+  // A daily report that does not say "dark" turns the alarm off, if the note for it was lost.
+  CHECK(panel.say(dayEnd(2) + 3600, 26));
+  CHECK(panel.status() == STATUS_NO_SUN);
+  CHECK(addDay(panel, 3, 500) == 0);
+  CHECK(panel.status() == STATUS_OK);
+  // The alarm outranks the rest.
+  ClientPanel both;
+  memset(&both, 0, sizeof(both));
+  for (int day = 0; day < 7; ++day) addDay(both, day, 829);
+  addDay(both, 7, 266);
+  CHECK(addDay(both, 8, 266) == CHANGE_DROP_BEGAN);
+  CHECK(both.say(dayEnd(8) + 60, 26));
+  CHECK(both.status() == STATUS_NO_SUN);
+  CHECK(both.say(dayEnd(8) + 120, 0));
+  CHECK(both.status() == STATUS_DROPPING);
+  CHECK(strcmp(statusName(STATUS_NONE), "none") == 0 && strcmp(statusName(STATUS_OK), "ok") == 0 &&
+        strcmp(statusName(STATUS_DROPPING), "drop") == 0 && strcmp(statusName(STATUS_DARK_DAY), "darkDay") == 0 &&
+        strcmp(statusName(STATUS_NO_SUN), "noSun") == 0);
+}
+
+// ---------------------------------------------------------------------------------------------
+// A client's panel as its line of the server's file has it
+// ---------------------------------------------------------------------------------------------
+
+static bool samePanel(const ClientPanel &a, const ClientPanel &b) {
+  if (a.saidAt != b.saidAt || a.darkHours != b.darkHours || a.usualSunMin != b.usualSunMin || a.owed != b.owed ||
+      a.strip.size() != b.strip.size()) {
+    return false;
+  }
+  for (uint8_t i = 0; i < a.strip.size(); ++i) {
+    const DayMark &x = a.strip.at(i);
+    const DayMark &y = b.strip.at(i);
+    if (x.end != y.end || x.seenMin != y.seenMin || x.sunMin != y.sunMin || x.maxVTenths != y.maxVTenths ||
+        x.bestWTenths != y.bestWTenths) {
+      return false;
+    }
+  }
+  return true;
+}
+
+static void testClientRoundTrip() {
+  ClientPanel panel;
+  memset(&panel, 0, sizeof(panel));
+  CHECK(empty(panel));
+  for (int day = 0; day < 7; ++day) addDay(panel, day, (uint16_t)(820 + day));
+  addDay(panel, 7, 266);
+  addDay(panel, 8, 250);
+  panel.say(dayEnd(8) + 500, 27);
+  CHECK(!empty(panel));
+
+  JsonDocument doc;
+  writeClient(panel, doc["pd"].to<JsonArray>());
+  char text[CLIENT_JSON_MAX + 16];
+  const size_t length = serializeJson(doc, text, sizeof(text));
+  CHECK(length > 0 && length < sizeof(text));
+  JsonDocument parsed;
+  CHECK(deserializeJson(parsed, text) == DeserializationError::Ok);
+  ClientPanel read;
+  memset(&read, 0x77, sizeof(read));
+  CHECK(readClient(parsed["pd"].as<JsonArrayConst>(), &read));
+  CHECK(samePanel(read, panel));
+  CHECK(read.status() == STATUS_NO_SUN);
+  CHECK(read.usualSunMin == panel.usualSunMin && read.usualSunMin > 0);
+
+  // An empty panel: five numbers, and it reads back empty.
+  ClientPanel none;
+  memset(&none, 0, sizeof(none));
+  JsonDocument noneDoc;
+  writeClient(none, noneDoc.to<JsonArray>());
+  serializeJson(noneDoc, text, sizeof(text));
+  CHECK_TEXT(text, "[1,0,0,0,0]");
+  CHECK(readClient(noneDoc.as<JsonArrayConst>(), &read));
+  CHECK(empty(read));
+  CHECK(read.status() == STATUS_NONE);
+}
+
+static bool readClientText(const char *json, ClientPanel *panel) {
+  JsonDocument doc;
+  if (deserializeJson(doc, json) != DeserializationError::Ok) {
+    return false;
+  }
+  return readClient(doc.as<JsonArrayConst>(), panel);
+}
+
+static void testClientRejects() {
+  ClientPanel panel;
+  CHECK(readClientText("[1,829,0,1796371260,0,1796284800,1440,829,192,549,1796371200,1440,266,203,121]", &panel));
+  CHECK(panel.strip.size() == 2);
+  CHECK(panel.usualSunMin == 829);
+  CHECK(panel.owed == 0);
+  // The same with its alert still owed.
+  CHECK(readClientText("[1,829,0,1796371260,1,1796284800,1440,829,192,549,1796371200,1440,266,203,121]", &panel));
+  CHECK(panel.strip.size() == 2 && panel.usualSunMin == 829 && panel.owed == OWED_DROP);
+  const char *const kBad[] = {
+      "[]",
+      "[1,0,0,0]",
+      "[2,0,0,0,0]",
+      "[0,0,0,0,0]",
+      "[\"1\",0,0,0,0]",
+      "[1,-1,0,0,0]",
+      "[1,0,70000,0,0]",
+      "[1,0,0,-5,0]",
+      // What is owed: a number, of the alerts this version knows, and the one for dropping out
+      // only for a panel that drops out.
+      "[1,0,0,0,-1]",
+      "[1,0,0,0,\"1\"]",
+      "[1,0,0,0,1.5]",
+      "[1,0,0,0,256]",
+      "[1,829,0,0,2,1796284800,1440,829,192,549]",
+      "[1,829,0,0,3,1796284800,1440,829,192,549]",
+      "[1,0,0,0,1]",
+      "[1,0,0,0,1,1796284800,1440,829,192,549]",
+      "[1,0,0,0,0,1796284800,1440,829,192]",
+      "[1,0,0,0,0,1796284800,1440,829,192,549,1796371200]",
+      "[1,0,0,0,0,1796284800,1440,1441,192,549]",
+      "[1,0,0,0,0,1796284800,1440,829,2001,549]",
+      "[1,0,0,0,0,1796284800,1440,829,192,70000]",
+      "[1,0,0,0,0,1796284800,1440,829,192.5,549]",
+      "[1,0,0,0,0,0,1440,829,192,549]",
+      "[1,0,0,0,0,1796371200,1440,829,192,549,1796284800,1440,829,192,549]",
+      "[1,0,0,0,0,1796284800,1440,829,192,549,1796284800,1440,829,192,549]",
+      // The layout before what is owed was kept: a day's five numbers after four, not five.
+      "[1,829,0,1796371260,1796284800,1440,829,192,549,1796371200,1440,266,203,121]",
+      "{\"ver\":1}",
+      "7",
+  };
+  for (size_t i = 0; i < sizeof(kBad) / sizeof(kBad[0]); ++i) {
+    memset(&panel, 0x77, sizeof(panel));
+    const bool taken = readClientText(kBad[i], &panel);
+    CHECK(!taken);
+    if (taken) {
+      printf("  taken: %s\n", kBad[i]);
+    }
+    CHECK(empty(panel) && panel.usualSunMin == 0 && panel.owed == 0);
+  }
+  // Fifteen days are one too many.
+  JsonDocument doc;
+  JsonArray arr = doc.to<JsonArray>();
+  arr.add(1);
+  arr.add(0);
+  arr.add(0);
+  arr.add(0);
+  arr.add(0);
+  for (int day = 0; day < 15; ++day) {
+    arr.add(dayEnd(day));
+    arr.add(1440);
+    arr.add(600);
+    arr.add(190);
+    arr.add(500);
+  }
+  CHECK(!readClient(doc.as<JsonArrayConst>(), &panel));
+  CHECK(empty(panel));
+}
+
+// ---------------------------------------------------------------------------------------------
+// The server's file of panel days, a line for each client
+// ---------------------------------------------------------------------------------------------
+
+// A full strip of the longest numbers.
+static ClientPanel widestPanel() {
+  ClientPanel panel;
+  memset(&panel, 0, sizeof(panel));
+  panel.usualSunMin = 1440;
+  panel.darkHours = 65535;
+  panel.saidAt = 4294967295UL;
+  for (uint8_t i = 0; i < STRIP_DAYS; ++i) {
+    panel.strip.add(markOf(4000000000UL + i, 65535, 65535, 2000, 65535));
+  }
+  return panel;
+}
+
+// A panel that drops out, with its client's alarm on.
+static ClientPanel droppingPanel() {
+  ClientPanel panel;
+  memset(&panel, 0, sizeof(panel));
+  for (int day = 0; day < 7; ++day) addDay(panel, day, (uint16_t)(820 + day));
+  addDay(panel, 7, 266);
+  addDay(panel, 8, 250);
+  panel.say(dayEnd(8) + 500, 27);
+  return panel;
+}
+
+// 47 characters, the longest id the server keeps.
+static const char *const kLongestId = "dev:8600000000000010000000000000000000000000000";
+
+static void testClientLine() {
+  const ClientPanel panel = droppingPanel();
+  char line[CLIENT_LINE_MAX + 1];
+  memset(line, 0x7F, sizeof(line));
+  size_t length = writeClientLine("dev:860000000000001", panel, line, sizeof(line));
+  CHECK(length > 0 && length < sizeof(line));
+  CHECK(strlen(line) == length);
+  CHECK(line[length - 1] == '\n');
+  CHECK(strchr(line, '\n') == line + length - 1);  // one line
+  CHECK(strncmp(line, "{\"c\":\"dev:860000000000001\",\"pd\":[1,", 35) == 0);
+  CHECK(line[length - 2] == '}');
+
+  char uid[CLIENT_ID_MAX + 1];
+  strcpy(uid, "before");
+  ClientPanel read;
+  memset(&read, 0x77, sizeof(read));
+  CHECK(readClientLine(line, uid, sizeof(uid), &read));
+  CHECK_TEXT(uid, "dev:860000000000001");
+  CHECK(samePanel(read, panel));
+  CHECK(read.status() == STATUS_NO_SUN);
+  // The newline is not needed to read it.
+  line[length - 1] = '\0';
+  memset(&read, 0x77, sizeof(read));
+  CHECK(readClientLine(line, uid, sizeof(uid), &read));
+  CHECK(samePanel(read, panel));
+
+  // A client that has only said something of its alarm, with no day yet.
+  ClientPanel said;
+  memset(&said, 0, sizeof(said));
+  said.say(1796371260UL, 27);
+  length = writeClientLine("dev:1", said, line, sizeof(line));
+  CHECK_TEXT(line, "{\"c\":\"dev:1\",\"pd\":[1,0,27,1796371260,0]}\n");
+  CHECK(length == 41);
+  CHECK(readClientLine(line, uid, sizeof(uid), &read));
+  CHECK_TEXT(uid, "dev:1");
+  CHECK(samePanel(read, said));
+
+  // The longest line: the longest id, and a full strip of the longest numbers.
+  CHECK(strlen(kLongestId) == CLIENT_ID_MAX);
+  const ClientPanel widest = widestPanel();
+  length = writeClientLine(kLongestId, widest, line, sizeof(line));
+  CHECK(length == 565);
+  CHECK(length <= CLIENT_LINE_MAX);
+  CHECK(readClientLine(line, uid, sizeof(uid), &read));
+  CHECK_TEXT(uid, kLongestId);
+  CHECK(samePanel(read, widest));
+  // It fits a buffer with room for its terminating zero, and no smaller one.
+  char tight[CLIENT_LINE_MAX + 1];
+  memset(tight, 0x7F, sizeof(tight));
+  CHECK(writeClientLine(kLongestId, widest, tight, length + 1) == length);
+  CHECK(tight[length] == '\0' && tight[length + 1] == 0x7F);
+  memset(tight, 0x7F, sizeof(tight));
+  CHECK(writeClientLine(kLongestId, widest, tight, length) == 0);
+  CHECK(tight[length] == 0x7F);
+
+  // Nothing to write.
+  ClientPanel none;
+  memset(&none, 0, sizeof(none));
+  CHECK(writeClientLine(nullptr, panel, line, sizeof(line)) == 0);
+  CHECK(writeClientLine("", panel, line, sizeof(line)) == 0);
+  CHECK(writeClientLine("dev:86000000000000100000000000000000000000000000", panel, line, sizeof(line)) == 0);  // 48
+  CHECK(writeClientLine("dev:1", none, line, sizeof(line)) == 0);
+  CHECK(writeClientLine("dev:1", panel, line, 1) == 0);
+  CHECK(writeClientLine("dev:1", panel, line, 0) == 0);
+
+  // Lines that are not one leave the id and the panel as they were.
+  const char *const kBad[] = {
+      "",
+      "\n",
+      "{}",
+      "[]",
+      "7",
+      "{\"c\":\"dev:1\"}",
+      "{\"pd\":[1,0,27,1796371260,0]}",
+      "{\"c\":\"\",\"pd\":[1,0,27,1796371260,0]}",
+      "{\"c\":7,\"pd\":[1,0,27,1796371260,0]}",
+      "{\"c\":\"dev:1\",\"pd\":[1,0,0,0,0]}",
+      "{\"c\":\"dev:1\",\"pd\":[2,0,27,1796371260,0]}",
+      "{\"c\":\"dev:1\",\"pd\":{}}",
+      "{\"c\":\"dev:1\",\"pd\":7}",
+      "{\"c\":\"dev:1\",\"pd\":[1,0,27,1796371260,0]",
+      "{\"c\":\"dev:1\",\"pd\":[1,0,27,1796371260,0,1796284800,1440,829,192]}",
+      "{\"c\":\"dev:86000000000000100000000000000000000000000000\",\"pd\":[1,0,27,1796371260,0]}",
+      "not a line of this file",
+  };
+  for (size_t i = 0; i < sizeof(kBad) / sizeof(kBad[0]); ++i) {
+    strcpy(uid, "before");
+    read = said;
+    const bool taken = readClientLine(kBad[i], uid, sizeof(uid), &read);
+    CHECK(!taken);
+    if (taken) {
+      printf("  taken: %s\n", kBad[i]);
+    }
+    CHECK_TEXT(uid, "before");
+    CHECK(samePanel(read, said));
+  }
+  CHECK(!readClientLine(nullptr, uid, sizeof(uid), &read));
+  // An id that the caller's buffer cannot hold is not cut short.
+  char small[6];
+  strcpy(small, "small");
+  CHECK(!readClientLine("{\"c\":\"dev:12\",\"pd\":[1,0,27,1796371260,0]}", small, sizeof(small), &read));
+  CHECK_TEXT(small, "small");
+  CHECK(readClientLine("{\"c\":\"dev:1\",\"pd\":[1,0,27,1796371260,0]}", small, sizeof(small), &read));
+  CHECK_TEXT(small, "dev:1");
+  // An id longer than any the server keeps is refused, also when the caller's buffer holds it.
+  char wide[64];
+  strcpy(wide, "wide");
+  CHECK(!readClientLine("{\"c\":\"dev:86000000000000100000000000000000000000000000\",\"pd\":[1,0,27,1796371260,0]}", wide,
+                        sizeof(wide), &read));
+  CHECK_TEXT(wide, "wide");
+  CHECK(readClientLine("{\"c\":\"dev:8600000000000010000000000000000000000000000\",\"pd\":[1,0,27,1796371260,0]}", wide,
+                       sizeof(wide), &read));
+  CHECK_TEXT(wide, kLongestId);
+  // An alarm said at no time (which the server does not keep) is still something: it is read.
+  CHECK(readClientLine("{\"c\":\"dev:1\",\"pd\":[1,0,26,0,0]}", wide, sizeof(wide), &read));
+  CHECK(read.darkHours == 26 && read.saidAt == 0 && read.status() == STATUS_NO_SUN);
+}
+
+// What counts as a panel with nothing in it: no day, no alarm, and nothing said.
+static void testEmpty() {
+  ClientPanel panel;
+  memset(&panel, 0, sizeof(panel));
+  CHECK(empty(panel));
+  panel.darkHours = 26;
+  CHECK(!empty(panel));
+  memset(&panel, 0, sizeof(panel));
+  panel.saidAt = 1796371260UL;
+  CHECK(!empty(panel));
+  // A day with nothing said, as only a file written by hand has it.
+  memset(&panel, 0, sizeof(panel));
+  panel.strip.add(markOf(dayEnd(0), 1440, 600, 192, 549));
+  CHECK(!empty(panel));
+  char line[CLIENT_LINE_MAX + 1];
+  CHECK(writeClientLine("dev:1", panel, line, sizeof(line)) > 0);
+  CHECK_TEXT(line, "{\"c\":\"dev:1\",\"pd\":[1,0,0,0,0,1796371200,1440,600,192,549]}\n");
+  // The usual sun alone, which is only kept while a panel with days drops out, is nothing.
+  memset(&panel, 0, sizeof(panel));
+  panel.usualSunMin = 829;
+  CHECK(empty(panel));
+}
+
+struct TakenLines {
+  int count;
+  char uid[8][CLIENT_ID_MAX + 1];
+  ClientPanel panel[8];
+};
+
+static unsigned readLines(const char *text, size_t bufSize, TakenLines *taken) {
+  taken->count = 0;
+  FILE *fp = tmpfile();
+  CHECK(fp != nullptr);
+  if (fp == nullptr) {
+    return 9999;
+  }
+  fputs(text, fp);
+  rewind(fp);
+  char buf[CLIENT_LINE_MAX + 1];
+  CHECK(bufSize <= sizeof(buf));
+  const unsigned refused = readClientLines(fp, buf, bufSize, [taken](const char *uid, const ClientPanel &panel) {
+    if (taken->count < 8) {
+      strcpy(taken->uid[taken->count], uid);
+      taken->panel[taken->count] = panel;
+    }
+    ++taken->count;
+  });
+  fclose(fp);
+  return refused;
+}
+
+static void testClientLines() {
+  const ClientPanel dropping = droppingPanel();
+  const ClientPanel widest = widestPanel();
+  ClientPanel said;
+  memset(&said, 0, sizeof(said));
+  said.say(1796371260UL, 27);
+
+  // The file as the server writes it: a line for each client.
+  char text[4 * CLIENT_LINE_MAX + 4096];
+  size_t length = 0;
+  length += writeClientLine("dev:860000000000001", dropping, text + length, sizeof(text) - length);
+  length += writeClientLine(kLongestId, widest, text + length, sizeof(text) - length);
+  length += writeClientLine("dev:3", said, text + length, sizeof(text) - length);
+  TakenLines taken;
+  CHECK(readLines(text, CLIENT_LINE_MAX + 1, &taken) == 0);
+  CHECK(taken.count == 3);
+  CHECK_TEXT(taken.uid[0], "dev:860000000000001");
+  CHECK(samePanel(taken.panel[0], dropping));
+  CHECK_TEXT(taken.uid[1], kLongestId);
+  CHECK(samePanel(taken.panel[1], widest));
+  CHECK_TEXT(taken.uid[2], "dev:3");
+  CHECK(samePanel(taken.panel[2], said));
+
+  // An empty file, and one of empty lines: nothing, and nothing refused.
+  CHECK(readLines("", CLIENT_LINE_MAX + 1, &taken) == 0);
+  CHECK(taken.count == 0);
+  CHECK(readLines("\n\n\n", CLIENT_LINE_MAX + 1, &taken) == 0);
+  CHECK(taken.count == 0);
+
+  // Lines that are not one are counted and passed over, and the lines around them are read: an
+  // empty line (not counted), a line of something else, a line far too long for the buffer, and
+  // a last line without its newline.
+  length = 0;
+  length += writeClientLine("dev:1", said, text + length, sizeof(text) - length);
+  length += (size_t)snprintf(text + length, sizeof(text) - length, "\nnot a line of this file\n");
+  length += writeClientLine("dev:2", dropping, text + length, sizeof(text) - length);
+  memset(text + length, 'x', 3000);
+  length += 3000;
+  text[length++] = '\n';
+  length += (size_t)snprintf(text + length, sizeof(text) - length, "{\"c\":\"dev:3\",\"pd\":[1,0,27,1796371260,0]}");
+  CHECK(readLines(text, CLIENT_LINE_MAX + 1, &taken) == 2);
+  CHECK(taken.count == 3);
+  CHECK_TEXT(taken.uid[0], "dev:1");
+  CHECK_TEXT(taken.uid[1], "dev:2");
+  CHECK(samePanel(taken.panel[1], dropping));
+  CHECK_TEXT(taken.uid[2], "dev:3");
+  CHECK(samePanel(taken.panel[2], said));
+
+  // A line fits a buffer that holds it with its newline and a terminating zero. With a buffer of
+  // 64, that is a line of 62 characters: the id below makes it that long, and one more character
+  // makes it a line too long, passed over whole, with the line after it still read.
+  const char *const kFits = "{\"c\":\"dev:00000000000000000000001\",\"pd\":[1,0,27,1796371260,0]}\n";
+  const char *const kTooLong = "{\"c\":\"dev:000000000000000000000002\",\"pd\":[1,0,27,1796371260,0]}\n";
+  CHECK(strlen(kFits) == 63 && strlen(kTooLong) == 64);
+  snprintf(text, sizeof(text), "%s%s%s", kFits, kTooLong, "{\"c\":\"dev:3\",\"pd\":[1,0,27,1796371260,0]}\n");
+  CHECK(readLines(text, 64, &taken) == 1);
+  CHECK(taken.count == 2);
+  CHECK_TEXT(taken.uid[0], "dev:00000000000000000000001");
+  CHECK_TEXT(taken.uid[1], "dev:3");
+  // With a buffer of 65 both fit.
+  CHECK(readLines(text, 65, &taken) == 0);
+  CHECK(taken.count == 3);
+  CHECK_TEXT(taken.uid[1], "dev:000000000000000000000002");
+  // A line of twice the buffer and more is one line that is not read, not two or three.
+  memset(text, 'x', 200);
+  snprintf(text + 200, sizeof(text) - 200, "\n%s", kFits);
+  CHECK(readLines(text, 64, &taken) == 1);
+  CHECK(taken.count == 1);
+  // A last line without its newline is read when the buffer would have held its newline too
+  // (62 characters in a buffer of 64). One character more, and it cannot be told from the first
+  // piece of a longer line: not read.
+  char last[80];
+  snprintf(last, sizeof(last), "%s", kFits);
+  last[strlen(last) - 1] = '\0';
+  CHECK(strlen(last) == 62);
+  CHECK(readLines(last, 64, &taken) == 0);
+  CHECK(taken.count == 1);
+  snprintf(last, sizeof(last), "%s", kTooLong);
+  last[strlen(last) - 1] = '\0';
+  CHECK(strlen(last) == 63);
+  CHECK(readLines(last, 64, &taken) == 1);
+  CHECK(taken.count == 0);
+  CHECK(readLines(last, 65, &taken) == 0);
+  CHECK(taken.count == 1);
+  // A last line of one character, without a newline, is a line that is not one.
+  snprintf(text, sizeof(text), "%sx", kFits);
+  CHECK(readLines(text, CLIENT_LINE_MAX + 1, &taken) == 1);
+  CHECK(taken.count == 1);
+  snprintf(text, sizeof(text), "%sx\n", kFits);
+  CHECK(readLines(text, CLIENT_LINE_MAX + 1, &taken) == 1);
+  CHECK(taken.count == 1);
+  // A buffer that holds nothing reads nothing, and one of two characters finds every line too
+  // long for it.
+  CHECK(readLines(kFits, 1, &taken) == 0);
+  CHECK(taken.count == 0);
+  CHECK(readLines(kFits, 0, &taken) == 0);
+  CHECK(taken.count == 0);
+  CHECK(readLines(kFits, 2, &taken) == 1);
+  CHECK(taken.count == 0);
+  snprintf(text, sizeof(text), "%s\n%s", kFits, kFits);
+  CHECK(readLines(text, 2, &taken) == 2);
+  CHECK(taken.count == 0);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Reading without memory, and a file that does not read to its end
+// ---------------------------------------------------------------------------------------------
+
+// A flash copy that could not be read for lack of memory is not one that is damaged: whoever
+// takes it for that starts from nothing, and writes that over what may be a good copy.
+static void testReadStateText() {
+  Rig rig;
+  rig.start(kNight);
+  rig.run(kDead, 27 * 60);
+  rig.run(kSun, 3);
+  const State before = rig.watch.state();
+  CHECK(before.alert && before.owed.event == EVENT_DARK);  // the alarm is on, and still to send
+  JsonDocument doc;
+  writeState(rig.watch, doc.to<JsonObject>());
+  char text[STATE_JSON_MAX + 1];
+  CHECK(serializeJson(doc, text, sizeof(text)) > 0);
+
+  // With memory, the text reads as readState() reads its document.
+  Watch read;
+  bool noMemory = true;
+  CHECK(readStateText(text, &read, &noMemory));
+  CHECK(!noMemory);
+  CHECK(sameState(read.state(), before));
+
+  // Out of memory at any of its allocations: not read, said to be for lack of memory, and the
+  // watch left as it was. With one allocation more each time, until there are enough.
+  Rig other;
+  other.start(kNight);
+  other.run(kSun, 5);
+  const State was = other.watch.state();
+  long enough = -1;
+  for (long works = 0; works < 100 && enough < 0; ++works) {
+    Watch watch = other.watch;
+    noMemory = false;
+    heapLeft(works);
+    const bool taken = readStateText(text, &watch, &noMemory);
+    heapLeft(-1);
+    if (taken) {
+      CHECK(!noMemory);
+      CHECK(sameState(watch.state(), before));
+      enough = works;
+    } else {
+      CHECK(noMemory);
+      CHECK(sameState(watch.state(), was));
+    }
+  }
+  CHECK(enough > 0);
+
+  // Text that is not a flash copy is refused, and not for lack of memory.
+  static const char *const kNot[] = {"", "{", "[]", "{}", "null", "not a flash copy"};
+  for (const char *bad : kNot) {
+    Watch watch = other.watch;
+    noMemory = true;
+    CHECK(!readStateText(bad, &watch, &noMemory));
+    CHECK(!noMemory);
+    CHECK(sameState(watch.state(), was));
+  }
+  // So is a copy that is cut short, by half or by its last character alone, and no text at all.
+  char cut[STATE_JSON_MAX + 1];
+  snprintf(cut, sizeof(cut), "%s", text);
+  cut[strlen(cut) / 2] = '\0';
+  Watch watch = other.watch;
+  noMemory = true;
+  CHECK(!readStateText(cut, &watch, &noMemory));
+  CHECK(!noMemory);
+  snprintf(cut, sizeof(cut), "%s", text);
+  CHECK(cut[strlen(cut) - 1] == '}');
+  cut[strlen(cut) - 1] = '\0';
+  noMemory = true;
+  CHECK(!readStateText(cut, &watch, &noMemory));
+  CHECK(!noMemory);
+  CHECK(sameState(watch.state(), was));
+  noMemory = true;
+  CHECK(!readStateText(nullptr, &watch, &noMemory));
+  CHECK(!noMemory);
+  CHECK(sameState(watch.state(), was));
+}
+
+// The same for a line of the server's file.
+static void testReadClientLineWithoutMemory() {
+  const ClientPanel panel = droppingPanel();
+  char line[CLIENT_LINE_MAX + 1];
+  CHECK(writeClientLine("dev:860000000000001", panel, line, sizeof(line)) > 0);
+  ClientPanel marker;
+  memset(&marker, 0x5A, sizeof(marker));
+  ClientPanel out;
+  long enough = -1;
+  for (long works = 0; works < 100 && enough < 0; ++works) {
+    char uid[CLIENT_ID_MAX + 1] = "as it was";
+    memcpy(&out, &marker, sizeof(out));
+    bool noMemory = false;
+    heapLeft(works);
+    const bool taken = readClientLine(line, uid, sizeof(uid), &out, &noMemory);
+    heapLeft(-1);
+    if (taken) {
+      CHECK(!noMemory);
+      CHECK_TEXT(uid, "dev:860000000000001");
+      CHECK(samePanel(out, panel));
+      enough = works;
+    } else {
+      CHECK(noMemory);
+      CHECK_TEXT(uid, "as it was");
+      CHECK(memcmp(&out, &marker, sizeof(out)) == 0);
+    }
+  }
+  CHECK(enough > 0);
+  // Whoever does not ask why gets the same answers.
+  char uid[CLIENT_ID_MAX + 1] = "";
+  heapLeft(0);
+  CHECK(!readClientLine(line, uid, sizeof(uid), &out));
+  heapLeft(-1);
+  CHECK(readClientLine(line, uid, sizeof(uid), &out));
+  CHECK(samePanel(out, panel));
+  // A line that is not one is refused, and not for lack of memory.
+  static const char *const kNot[] = {"",   "not a line of this file", "{", "[]", "{\"c\":\"dev:1\"}",
+                                     "{\"pd\":[1,0,0,0,0]}"};
+  for (const char *bad : kNot) {
+    bool noMemory = true;
+    CHECK(!readClientLine(bad, uid, sizeof(uid), &out, &noMemory));
+    CHECK(!noMemory);
+  }
+  bool noMemory = true;
+  CHECK(!readClientLine(nullptr, uid, sizeof(uid), &out, &noMemory));
+  CHECK(!noMemory);
+}
+
+// Makes every further read from `fp` fail, as a file system's read error does: what is behind
+// the stream becomes something that is not open for reading.
+static void breakReads(FILE *fp) {
+  const int unreadable = open("/dev/null", O_WRONLY);
+  CHECK(unreadable >= 0);
+  if (unreadable >= 0) {
+    CHECK(dup2(unreadable, fileno(fp)) >= 0);
+    close(unreadable);
+  }
+}
+
+struct LinesRead {
+  unsigned refused;
+  bool whole;
+};
+
+// The text as a file, read with a buffer of `bufSize`. `during(fp, n)` is called before the
+// first read (n is 0) and after each line that is taken (n is their number so far). The stream
+// has no buffer of its own, so that a read which `during` breaks is the very next one.
+// `wholeBefore` is what the answer holds before the read, which must not show in it.
+template <typename During>
+static LinesRead readWhole(const char *text, size_t bufSize, TakenLines *taken, During during,
+                           bool wholeBefore = false) {
+  LinesRead result = {9999, wholeBefore};
+  taken->count = 0;
+  FILE *fp = tmpfile();
+  CHECK(fp != nullptr);
+  if (fp == nullptr) {
+    return result;
+  }
+  setvbuf(fp, nullptr, _IONBF, 0);
+  fputs(text, fp);
+  rewind(fp);
+  during(fp, 0);
+  char buf[CLIENT_LINE_MAX + 1];
+  CHECK(bufSize <= sizeof(buf));
+  result.refused = readClientLines(
+      fp, buf, bufSize,
+      [taken, fp, &during](const char *uid, const ClientPanel &panel) {
+        if (taken->count < 8) {
+          strcpy(taken->uid[taken->count], uid);
+          taken->panel[taken->count] = panel;
+        }
+        ++taken->count;
+        during(fp, taken->count);
+      },
+      &result.whole);
+  fclose(fp);
+  return result;
+}
+
+// readClientLines() says whether it read the file whole. Whoever would write the file again from
+// what was taken must know: the lines that were not read are otherwise lost.
+static void testClientLinesWhole() {
+  const ClientPanel dropping = droppingPanel();
+  ClientPanel said;
+  memset(&said, 0, sizeof(said));
+  said.say(1796371260UL, 27);
+  char text[4 * CLIENT_LINE_MAX + 64];
+  size_t length = 0;
+  length += writeClientLine("dev:1", dropping, text + length, sizeof(text) - length);
+  length += writeClientLine("dev:2", said, text + length, sizeof(text) - length);
+  length += writeClientLine("dev:3", dropping, text + length, sizeof(text) - length);
+  TakenLines taken;
+  const auto nothing = [](FILE *, int) {};
+
+  // Read to its end, a file is whole, whatever its lines are: good ones, none, lines that are
+  // not one, and lines too long for the buffer.
+  LinesRead read = readWhole(text, CLIENT_LINE_MAX + 1, &taken, nothing);
+  CHECK(read.whole && read.refused == 0 && taken.count == 3);
+  read = readWhole("", CLIENT_LINE_MAX + 1, &taken, nothing);
+  CHECK(read.whole && read.refused == 0 && taken.count == 0);
+  read = readWhole("not a line of this file\n\n{\"c\":\"dev:1\"}\n", CLIENT_LINE_MAX + 1, &taken, nothing);
+  CHECK(read.whole && read.refused == 2 && taken.count == 0);
+  read = readWhole(text, 2, &taken, nothing);
+  CHECK(read.whole && read.refused == 3 && taken.count == 0);
+  // A buffer that holds nothing reads nothing, which is not a file read whole.
+  read = readWhole(text, 1, &taken, nothing, true);
+  CHECK(!read.whole && read.refused == 0 && taken.count == 0);
+  read = readWhole(text, 0, &taken, nothing, true);
+  CHECK(!read.whole && read.refused == 0 && taken.count == 0);
+
+  // The allocations that reading the first line takes.
+  char first[CLIENT_LINE_MAX + 1];
+  CHECK(writeClientLine("dev:1", dropping, first, sizeof(first)) > 0);
+  char uid[CLIENT_ID_MAX + 1];
+  ClientPanel out;
+  const unsigned long madeBefore = gHeap.made;
+  CHECK(readClientLine(first, uid, sizeof(uid), &out));
+  const long firstTakes = (long)(gHeap.made - madeBefore);
+  CHECK(firstTakes > 0);
+
+  // No memory for the second line, and memory again for the third. The lines around it are
+  // taken, it is not counted as a line that is not one, and the file is not read whole.
+  heapLeft(firstTakes, 1);
+  read = readWhole(text, CLIENT_LINE_MAX + 1, &taken, nothing, true);
+  heapLeft(-1);
+  CHECK(!read.whole && read.refused == 0);
+  CHECK(taken.count == 2);
+  CHECK_TEXT(taken.uid[0], "dev:1");
+  CHECK_TEXT(taken.uid[1], "dev:3");
+  CHECK(samePanel(taken.panel[1], dropping));
+  // No memory from the second line on, and none at all.
+  heapLeft(firstTakes);
+  read = readWhole(text, CLIENT_LINE_MAX + 1, &taken, nothing);
+  heapLeft(-1);
+  CHECK(!read.whole && read.refused == 0 && taken.count == 1);
+  heapLeft(0);
+  read = readWhole(text, CLIENT_LINE_MAX + 1, &taken, nothing, true);
+  heapLeft(-1);
+  CHECK(!read.whole && read.refused == 0 && taken.count == 0);
+  // A line there was no memory for beside one that is not a line: the second is counted, the
+  // first is not.
+  char mixed[4 * CLIENT_LINE_MAX + 64];
+  length = 0;
+  length += writeClientLine("dev:1", dropping, mixed + length, sizeof(mixed) - length);
+  length += writeClientLine("dev:2", said, mixed + length, sizeof(mixed) - length);
+  length += (size_t)snprintf(mixed + length, sizeof(mixed) - length, "not a line of this file\n");
+  length += writeClientLine("dev:3", dropping, mixed + length, sizeof(mixed) - length);
+  heapLeft(firstTakes, 1);
+  read = readWhole(mixed, CLIENT_LINE_MAX + 1, &taken, nothing, true);
+  heapLeft(-1);
+  CHECK(!read.whole && read.refused == 1 && taken.count == 2);
+  read = readWhole(mixed, CLIENT_LINE_MAX + 1, &taken, nothing);
+  CHECK(read.whole && read.refused == 1 && taken.count == 3);
+
+  // A read error after the first line: what was read is taken, and the file is not whole.
+  read = readWhole(
+      text, CLIENT_LINE_MAX + 1, &taken,
+      [](FILE *fp, int count) {
+        if (count == 1) {
+          breakReads(fp);
+        }
+      },
+      true);
+  CHECK(!read.whole && read.refused == 0 && taken.count == 1);
+  CHECK_TEXT(taken.uid[0], "dev:1");
+  // One before anything was read: nothing is taken, and that is not an empty file.
+  read = readWhole(
+      text, CLIENT_LINE_MAX + 1, &taken,
+      [](FILE *fp, int count) {
+        if (count == 0) {
+          breakReads(fp);
+        }
+      },
+      true);
+  CHECK(!read.whole && read.refused == 0 && taken.count == 0);
+}
+
+// ---------------------------------------------------------------------------------------------
+// The server: when a note was made, and what the site page gets
+// ---------------------------------------------------------------------------------------------
+
+static void testNoteTime() {
+  const double kNote = 1796371230.0;
+  // The client's own time, to the minute, before the note reached Notehub.
+  CHECK(noteTime(1796371200.0, kNote, kNote + 70.0) == 1796371200UL);
+  // A note that waited in the client's buffer for a week keeps its own time.
+  CHECK(noteTime(kNote - 7.0 * 86400.0, kNote, kNote) == 1796371230UL - 7UL * 86400UL);
+  // A client clock up to ten minutes ahead of the note is taken, one further ahead is not.
+  CHECK(noteTime(kNote + 600.0, kNote, 0.0) == 1796371830UL);
+  CHECK(noteTime(kNote + 601.0, kNote, 0.0) == 1796371230UL);
+  // No time of the client's own (0, or a clock that was never set): the note's.
+  CHECK(noteTime(0.0, kNote, kNote) == 1796371230UL);
+  CHECK(noteTime(86400.0, kNote, kNote) == 1796371230UL);
+  CHECK(noteTime(-5.0, kNote, kNote) == 1796371230UL);
+  // A note without a time: the client's, held against the server's clock.
+  CHECK(noteTime(1796371200.0, 0.0, kNote) == 1796371200UL);
+  CHECK(noteTime(kNote + 600.0, 0.0, kNote) == 1796371830UL);
+  CHECK(noteTime(kNote + 601.0, 0.0, kNote) == 0);
+  // The note's time wins over the server's clock as the reference.
+  CHECK(noteTime(kNote + 300.0, kNote, kNote - 86400.0) == 1796371530UL);
+  // Neither the note nor the server has a time: the client's is all there is.
+  CHECK(noteTime(1796371200.0, 0.0, 0.0) == 1796371200UL);
+  // Nothing is a time.
+  CHECK(noteTime(0.0, 0.0, kNote) == 0);
+  CHECK(noteTime(0.0, 0.0, 0.0) == 0);
+  CHECK(noteTime(5.0e9, 86400.0, 0.0) == 0);
+  // What counts as a time: after September 2020 and before the year 2096.
+  CHECK(!isTime(1.6e9));
+  CHECK(isTime(1.6e9 + 1.0));
+  CHECK(isTime(4.0e9 - 1.0));
+  CHECK(!isTime(4.0e9));
+  CHECK(!isTime(0.0));
+}
+
+static void testFreshAndLastHeard() {
+  ClientPanel panel;
+  memset(&panel, 0, sizeof(panel));
+  CHECK(lastHeard(panel) == 0);
+  addDay(panel, 0, 600);
+  CHECK(lastHeard(panel) == dayEnd(0));
+  // 48 hours after the day ended it is still fresh, a second later it is not.
+  CHECK(fresh(panel, (double)dayEnd(0)));
+  CHECK(fresh(panel, (double)dayEnd(0) + 48.0 * 3600.0));
+  CHECK(!fresh(panel, (double)dayEnd(0) + 48.0 * 3600.0 + 1.0));
+  // A server without a clock calls nothing old.
+  CHECK(fresh(panel, 0.0));
+  // A day that ended after the server's time (the client's clock runs ahead) is fresh.
+  CHECK(fresh(panel, (double)dayEnd(0) - 300.0));
+  // What the client says of its alarm later than the day counts too.
+  panel.say(dayEnd(0) + 3UL * kHourSec, 27);
+  CHECK(lastHeard(panel) == dayEnd(0) + 3UL * kHourSec);
+  CHECK(fresh(panel, (double)dayEnd(0) + 51.0 * 3600.0));
+  CHECK(!fresh(panel, (double)dayEnd(0) + 51.0 * 3600.0 + 1.0));
+  // ... and a day that ends after it does again.
+  addDay(panel, 1, 600, 1440, 27);
+  CHECK(lastHeard(panel) == dayEnd(1));
+  // An alarm note alone.
+  ClientPanel said;
+  memset(&said, 0, sizeof(said));
+  said.say(1796371260UL, 27);
+  CHECK(lastHeard(said) == 1796371260UL);
+  // A day with nothing said (addDay() always says something with a day; a file written by hand
+  // may not): the day's end counts.
+  ClientPanel byHand;
+  memset(&byHand, 0, sizeof(byHand));
+  byHand.strip.add(markOf(dayEnd(0), 1440, 600, 192, 549));
+  CHECK(lastHeard(byHand) == dayEnd(0));
+  CHECK(fresh(byHand, (double)dayEnd(0) + 48.0 * 3600.0));
+  CHECK(!fresh(byHand, (double)dayEnd(0) + 48.0 * 3600.0 + 1.0));
+  // ... and something said before the newest day ended does not make the panel older.
+  byHand.saidAt = dayEnd(0) - kHourSec;
+  CHECK(lastHeard(byHand) == dayEnd(0));
+}
+
+// ---------------------------------------------------------------------------------------------
+// The server: what arrives while its file of days is still to be read
+// ---------------------------------------------------------------------------------------------
+
+static ClientPanel clearWeek() {
+  ClientPanel panel;
+  memset(&panel, 0, sizeof(panel));
+  for (int day = 0; day < 7; ++day) {
+    addDay(panel, day, 829);
+  }
+  return panel;
+}
+
+// (The two below count no check of their own: the runs of testArrivalsInOrder() make thousands.)
+static Arrival dayArrival(const char *uid, int day, uint16_t sunMin, uint16_t darkHours = 0, uint16_t seenMin = 1440) {
+  Arrival arrival;
+  memset(&arrival, 0, sizeof(arrival));
+  if (!arrivalOf(uid, ARRIVAL_DAY, markOf(dayEnd(day), seenMin, sunMin), darkHours, &arrival)) {
+    CHECK(false);
+  }
+  return arrival;
+}
+
+static Arrival saidArrival(const char *uid, uint32_t at, uint16_t hours) {
+  DayMark said;
+  memset(&said, 0, sizeof(said));
+  said.end = at;
+  Arrival arrival;
+  memset(&arrival, 0, sizeof(arrival));
+  if (!arrivalOf(uid, ARRIVAL_SAID, said, hours, &arrival)) {
+    CHECK(false);
+  }
+  return arrival;
+}
+
+// The server removes the client.
+static Arrival goneArrival(const char *uid) {
+  DayMark none;
+  memset(&none, 0, sizeof(none));
+  Arrival arrival;
+  memset(&arrival, 0, sizeof(arrival));
+  if (!arrivalOf(uid, ARRIVAL_GONE, none, 0, &arrival)) {
+    CHECK(false);
+  }
+  return arrival;
+}
+
+static bool sameArrival(const Arrival &a, const Arrival &b) {
+  return strcmp(a.uid, b.uid) == 0 && a.kind == b.kind && a.hours == b.hours && a.day.end == b.day.end &&
+         a.day.seenMin == b.day.seenMin && a.day.sunMin == b.day.sunMin && a.day.maxVTenths == b.day.maxVTenths &&
+         a.day.bestWTenths == b.day.bestWTenths;
+}
+
+// One arrival into its client's panel, as the server takes it: a removal leaves nothing of the
+// panel, and anything else goes to takeArrival().
+static uint8_t takeOne(const Arrival &arrival, ClientPanel *panel) {
+  uint8_t changes = 0;
+  if (arrival.kind == ARRIVAL_GONE) {
+    memset(panel, 0, sizeof(*panel));
+  } else {
+    takeArrival(arrival, panel, &changes);
+  }
+  return changes;
+}
+
+// Takes what waits, in its order, into the panel of the client `uid`.
+static void takeAll(const Arrivals &waiting, const char *uid, ClientPanel *panel) {
+  for (uint8_t i = 0; i < waiting.size(); ++i) {
+    if (strcmp(waiting.at(i).uid, uid) == 0) {
+      takeOne(waiting.at(i), panel);
+    }
+  }
+}
+
+static void testArrival() {
+  static const char *const kUid = "dev:860000000000001";
+  ClientPanel none;
+  memset(&none, 0, sizeof(none));
+
+  // An arrival holds the client's id, whole and ended, with nothing after it.
+  Arrival arrival;
+  memset(&arrival, 0x5A, sizeof(arrival));
+  CHECK(arrivalOf(kUid, ARRIVAL_DAY, markOf(dayEnd(3), 1440, 600, 201, 432), 27, &arrival));
+  CHECK_TEXT(arrival.uid, kUid);
+  for (size_t i = strlen(kUid); i < sizeof(arrival.uid); ++i) {
+    CHECK(arrival.uid[i] == '\0');
+  }
+  CHECK(arrival.kind == ARRIVAL_DAY && arrival.hours == 27 && arrival.day.end == dayEnd(3));
+  CHECK(arrival.day.seenMin == 1440 && arrival.day.sunMin == 600 && arrival.day.maxVTenths == 201 &&
+        arrival.day.bestWTenths == 432);
+  // The longest id fits; one character more, no id, and an empty one are no client's.
+  char longest[CLIENT_ID_MAX + 2];
+  memset(longest, 'a', sizeof(longest));
+  longest[CLIENT_ID_MAX] = '\0';
+  CHECK(arrivalOf(longest, ARRIVAL_SAID, markOf(dayEnd(3), 0, 0, 0, 0), 0, &arrival));
+  CHECK(strlen(arrival.uid) == CLIENT_ID_MAX && strcmp(arrival.uid, longest) == 0);
+  CHECK(sizeof(arrival.uid) == CLIENT_ID_MAX + 1);
+  longest[CLIENT_ID_MAX] = 'a';
+  longest[CLIENT_ID_MAX + 1] = '\0';
+  Arrival untouched;
+  memset(&untouched, 0x5A, sizeof(untouched));
+  CHECK(!arrivalOf(longest, ARRIVAL_DAY, markOf(dayEnd(3), 1440, 600), 0, &untouched));
+  CHECK(!arrivalOf(nullptr, ARRIVAL_DAY, markOf(dayEnd(3), 1440, 600), 0, &untouched));
+  CHECK(!arrivalOf("", ARRIVAL_DAY, markOf(dayEnd(3), 1440, 600), 0, &untouched));
+  for (size_t i = 0; i < sizeof(untouched); ++i) {
+    CHECK(((const unsigned char *)&untouched)[i] == 0x5A);
+  }
+
+  // A day is taken as addDay() takes it, with what its report says of the alarm ...
+  ClientPanel panel = clearWeek();
+  uint8_t changes = 0xFF;
+  CHECK(takeArrival(dayArrival(kUid, 7, 266, 27), &panel, &changes));
+  CHECK(changes == 0 && panel.strip.size() == 8 && panel.darkHours == 27 && panel.saidAt == dayEnd(7));
+  ClientPanel byHand = clearWeek();
+  uint8_t byHandChanges = 0;
+  CHECK(byHand.addDay(markOf(dayEnd(7), 1440, 266), 27, &byHandChanges));
+  CHECK(samePanel(panel, byHand));
+  // ... and gives the change that addDay() gives.
+  changes = 0xFF;
+  CHECK(takeArrival(dayArrival(kUid, 8, 266), &panel, &changes));
+  CHECK(changes == CHANGE_DROP_BEGAN && panel.owed == OWED_DROP && panel.usualSunMin == 829);
+  changes = 0xFF;
+  CHECK(takeArrival(dayArrival(kUid, 9, 829), &panel, &changes));
+  CHECK(changes == 0);
+  changes = 0xFF;
+  CHECK(takeArrival(dayArrival(kUid, 10, 829), &panel, &changes));
+  CHECK(changes == CHANGE_DROP_ENDED && panel.owed == 0 && panel.usualSunMin == 0);
+  // What an alarm note said is taken as say() takes it, and changes nothing else.
+  ClientPanel before = panel;
+  changes = 0xFF;
+  CHECK(takeArrival(saidArrival(kUid, dayEnd(10) + 600, 26), &panel, &changes));
+  CHECK(changes == 0 && panel.darkHours == 26 && panel.saidAt == dayEnd(10) + 600);
+  before.say(dayEnd(10) + 600, 26);
+  CHECK(samePanel(panel, before));
+  // Nothing is kept of something said before what is held ...
+  before = panel;
+  changes = 0xFF;
+  CHECK(!takeArrival(saidArrival(kUid, dayEnd(10) + 599, 0), &panel, &changes));
+  CHECK(changes == 0 && samePanel(panel, before));
+  // ... of a day older than all the days of a full strip ...
+  ClientPanel full = none;
+  for (int day = 10; day < 24; ++day) {
+    addDay(full, day, 829);
+  }
+  before = full;
+  changes = 0xFF;
+  CHECK(!takeArrival(dayArrival(kUid, 2, 266, 30), &full, &changes));
+  CHECK(changes == 0 && samePanel(full, before));
+  // ... or of an arrival of no kind.
+  Arrival noKind = dayArrival(kUid, 30, 266, 30);
+  noKind.kind = 0;
+  changes = 0xFF;
+  CHECK(!takeArrival(noKind, &full, &changes));
+  CHECK(changes == 0 && samePanel(full, before));
+  noKind.kind = 4;
+  changes = 0xFF;
+  CHECK(!takeArrival(noKind, &full, &changes));
+  CHECK(changes == 0 && samePanel(full, before));
+  // A removal is none for a panel either: the server drops the client's entry for it, and the
+  // panel itself is not touched here, whatever the removal carries.
+  CHECK(ARRIVAL_DAY == 1 && ARRIVAL_SAID == 2 && ARRIVAL_GONE == 3);
+  noKind.kind = ARRIVAL_GONE;
+  changes = 0xFF;
+  CHECK(!takeArrival(noKind, &full, &changes));
+  CHECK(changes == 0 && samePanel(full, before));
+  const Arrival gone = goneArrival(kUid);
+  CHECK_TEXT(gone.uid, kUid);
+  CHECK(gone.kind == ARRIVAL_GONE && gone.hours == 0 && gone.day.end == 0 && gone.day.seenMin == 0 &&
+        gone.day.sunMin == 0 && gone.day.maxVTenths == 0 && gone.day.bestWTenths == 0);
+  ClientPanel dropping = clearWeek();
+  addDay(dropping, 7, 266);
+  addDay(dropping, 8, 266);
+  dropping.say(dayEnd(8) + 60, 27);
+  CHECK(dropping.owed == OWED_DROP && dropping.darkHours == 27);
+  before = dropping;
+  changes = 0xFF;
+  CHECK(!takeArrival(gone, &dropping, &changes));
+  CHECK(changes == 0 && samePanel(dropping, before));
+}
+
+// The arrivals that wait for the file keep their order, and are the newest ARRIVALS_MAX of them,
+// removals aside: those give way last.
+static void testArrivalsWait() {
+  static const char *const kA = "dev:860000000000001";
+  static const char *const kB = "dev:860000000000002";
+  static const char *const kC = "dev:860000000000003";
+  Arrivals waiting{};
+  CHECK(waiting.size() == 0 && waiting.dropped() == 0);
+  CHECK(waiting.lastOf(kA) == 0 && waiting.lastOf(nullptr) == 0 && waiting.lastOf("") == 0);
+
+  const Arrival first = dayArrival(kA, 7, 266);
+  const Arrival second = saidArrival(kB, dayEnd(7) + 60, 26);
+  const Arrival third = dayArrival(kA, 8, 250, 27);
+  const Arrival fourth = dayArrival(kC, 8, 700);
+  const Arrival fifth = saidArrival(kA, dayEnd(8) + 60, 0);
+  CHECK(!waiting.add(first));
+  CHECK(waiting.lastOf(kA) == ARRIVAL_DAY && waiting.lastOf(kB) == 0 && waiting.lastOf(kC) == 0);
+  CHECK(!waiting.add(second));
+  CHECK(waiting.lastOf(kB) == ARRIVAL_SAID && waiting.lastOf(kC) == 0);
+  CHECK(!waiting.add(third));
+  CHECK(!waiting.add(fourth));
+  CHECK(!waiting.add(fifth));
+  CHECK(waiting.size() == 5 && waiting.dropped() == 0);
+  // What waits last of each: of the first client a day, another day and then an alarm note.
+  CHECK(waiting.lastOf(kA) == ARRIVAL_SAID && waiting.lastOf(kB) == ARRIVAL_SAID && waiting.lastOf(kC) == ARRIVAL_DAY);
+  CHECK(sameArrival(waiting.at(0), first) && sameArrival(waiting.at(1), second) && sameArrival(waiting.at(2), third) &&
+        sameArrival(waiting.at(3), fourth) && sameArrival(waiting.at(4), fifth));
+  // The same arrival a second time waits a second time: the server handled its note twice.
+  CHECK(!waiting.add(third));
+  CHECK(waiting.size() == 6 && sameArrival(waiting.at(5), third));
+  // ... and now a day again. An id that begins like another is not that other.
+  CHECK(waiting.lastOf(kA) == ARRIVAL_DAY && waiting.lastOf(kB) == ARRIVAL_SAID && waiting.lastOf(kC) == ARRIVAL_DAY);
+  CHECK(waiting.lastOf("dev:860000000000009") == 0 && waiting.lastOf(nullptr) == 0 && waiting.lastOf("") == 0);
+  CHECK(waiting.lastOf("dev:86000000000000") == 0 && waiting.lastOf("dev:8600000000000011") == 0);
+
+  // A client that the server removes waits in its turn, after what arrived of it: nothing that
+  // waits is taken out for it, and what arrives later comes after it.
+  const Arrival gone = goneArrival(kA);
+  CHECK(!waiting.add(gone));
+  CHECK(waiting.size() == 7 && sameArrival(waiting.at(6), gone));
+  // Last of the client waits its removal: one more would find nothing to take away. Of the
+  // others waits what waited.
+  CHECK(waiting.lastOf(kA) == ARRIVAL_GONE && waiting.lastOf(kB) == ARRIVAL_SAID && waiting.lastOf(kC) == ARRIVAL_DAY);
+  CHECK(sameArrival(waiting.at(0), first) && sameArrival(waiting.at(1), second) && sameArrival(waiting.at(2), third) &&
+        sameArrival(waiting.at(3), fourth) && sameArrival(waiting.at(4), fifth) && sameArrival(waiting.at(5), third));
+  const Arrival sixth = dayArrival(kA, 9, 600);
+  CHECK(!waiting.add(sixth));
+  CHECK(waiting.size() == 8 && sameArrival(waiting.at(6), gone) && sameArrival(waiting.at(7), sixth));
+  CHECK(waiting.lastOf(kA) == ARRIVAL_DAY);  // ... and a removal would find that day
+  // A removal alone, then with what arrives after it of another client and of its own.
+  Arrivals only{};
+  CHECK(!only.add(goneArrival(kB)));
+  CHECK(only.size() == 1 && only.at(0).kind == ARRIVAL_GONE && only.lastOf(kB) == ARRIVAL_GONE);
+  CHECK(!only.add(saidArrival(kC, dayEnd(9), 26)));
+  CHECK(only.lastOf(kB) == ARRIVAL_GONE && only.lastOf(kC) == ARRIVAL_SAID);
+  CHECK(!only.add(dayArrival(kB, 9, 500)));
+  CHECK(only.lastOf(kB) == ARRIVAL_DAY);
+  CHECK(!only.add(goneArrival(kB)));
+  CHECK(only.size() == 4 && only.lastOf(kB) == ARRIVAL_GONE && only.lastOf(kC) == ARRIVAL_SAID);
+  waiting.clear();
+  CHECK(waiting.size() == 0 && waiting.lastOf(kA) == 0);
+
+  // ARRIVALS_MAX wait at the most. One more has the oldest give way, and is itself the last.
+  for (int i = 0; i < (int)ARRIVALS_MAX; ++i) {
+    CHECK(!waiting.add(dayArrival(i % 2 == 0 ? kA : kB, i, (uint16_t)(100 + i))));
+    CHECK(waiting.size() == i + 1);
+  }
+  CHECK(waiting.dropped() == 0);
+  CHECK(waiting.at(0).day.end == dayEnd(0) && waiting.at(ARRIVALS_MAX - 1).day.end == dayEnd(ARRIVALS_MAX - 1));
+  CHECK(waiting.add(dayArrival(kC, 100, 500)));
+  CHECK(waiting.size() == ARRIVALS_MAX && waiting.dropped() == 1);
+  CHECK(waiting.at(0).day.end == dayEnd(1) && waiting.at(0).day.sunMin == 101 && strcmp(waiting.at(0).uid, kB) == 0);
+  CHECK(waiting.at(ARRIVALS_MAX - 2).day.end == dayEnd(ARRIVALS_MAX - 1));
+  CHECK(waiting.at(ARRIVALS_MAX - 1).day.end == dayEnd(100) && strcmp(waiting.at(ARRIVALS_MAX - 1).uid, kC) == 0);
+  for (uint8_t i = 1; i + 1 < waiting.size(); ++i) {
+    CHECK(waiting.at(i - 1).day.end + kDaySec == waiting.at(i).day.end);
+  }
+  CHECK(waiting.add(dayArrival(kC, 101, 501)));
+  CHECK(waiting.add(dayArrival(kC, 102, 502)));
+  CHECK(waiting.size() == ARRIVALS_MAX && waiting.dropped() == 3);
+  CHECK(waiting.at(0).day.end == dayEnd(3) && waiting.at(ARRIVALS_MAX - 1).day.end == dayEnd(102));
+  // The count of those that gave way stays until clear().
+  waiting.clear();
+  CHECK(waiting.size() == 0 && waiting.dropped() == 0);
+  CHECK(!waiting.add(dayArrival(kC, 103, 503)));
+  CHECK(waiting.size() == 1 && waiting.dropped() == 0);
+  waiting.clear();
+  // The count stops at its end.
+  for (unsigned i = 0; i < 0xFFFFU + (unsigned)ARRIVALS_MAX + 5U; ++i) {
+    waiting.add(first);
+  }
+  CHECK(waiting.size() == ARRIVALS_MAX && waiting.dropped() == 0xFFFF);
+
+  // A removal does not give way while a day or an alarm note waits: the oldest of those does.
+  // Nothing would say the removal again, and a day is said again by no one either, but a client
+  // that came back after it was removed is worse than a day that is missing.
+  waiting.clear();
+  CHECK(!waiting.add(goneArrival(kA)));
+  CHECK(!waiting.add(dayArrival(kB, 1, 101)));
+  CHECK(!waiting.add(goneArrival(kB)));
+  for (int i = 3; i < (int)ARRIVALS_MAX; ++i) {
+    CHECK(!waiting.add(dayArrival(kC, i, (uint16_t)(100 + i))));
+  }
+  CHECK(waiting.size() == ARRIVALS_MAX && waiting.dropped() == 0);
+  const Arrival late = saidArrival(kC, dayEnd(50), 26);
+  CHECK(waiting.add(late));
+  CHECK(waiting.size() == ARRIVALS_MAX && waiting.dropped() == 1);
+  // The day of the second client went, from between the two removals, and the rest moved up.
+  CHECK(sameArrival(waiting.at(0), goneArrival(kA)) && sameArrival(waiting.at(1), goneArrival(kB)));
+  for (int i = 2; i + 1 < (int)ARRIVALS_MAX; ++i) {
+    CHECK(waiting.at((uint8_t)i).kind == ARRIVAL_DAY && waiting.at((uint8_t)i).day.end == dayEnd(i + 1) &&
+          waiting.at((uint8_t)i).day.sunMin == 100 + i + 1 && strcmp(waiting.at((uint8_t)i).uid, kC) == 0);
+  }
+  CHECK(sameArrival(waiting.at(ARRIVALS_MAX - 1), late));
+  CHECK(waiting.lastOf(kA) == ARRIVAL_GONE && waiting.lastOf(kB) == ARRIVAL_GONE && waiting.lastOf(kC) == ARRIVAL_SAID);
+  // The next one has the oldest day give way again, not a removal.
+  CHECK(waiting.add(dayArrival(kA, 60, 700)));
+  CHECK(waiting.dropped() == 2 && waiting.at(1).kind == ARRIVAL_GONE && waiting.at(2).day.end == dayEnd(4));
+  CHECK(waiting.at(ARRIVALS_MAX - 2).kind == ARRIVAL_SAID && waiting.at(ARRIVALS_MAX - 1).day.end == dayEnd(60));
+  CHECK(waiting.lastOf(kA) == ARRIVAL_DAY);
+
+  // When only removals wait, the oldest of them gives way.
+  waiting.clear();
+  char uid[32];
+  for (int i = 0; i < (int)ARRIVALS_MAX; ++i) {
+    snprintf(uid, sizeof(uid), "dev:8600000000001%02d", i);
+    CHECK(!waiting.add(goneArrival(uid)));
+  }
+  CHECK(waiting.add(dayArrival(kA, 7, 266)));
+  CHECK(waiting.size() == ARRIVALS_MAX && waiting.dropped() == 1);
+  CHECK_TEXT(waiting.at(0).uid, "dev:860000000000101");
+  CHECK_TEXT(waiting.at(ARRIVALS_MAX - 2).uid, "dev:860000000000139");
+  CHECK(waiting.at(ARRIVALS_MAX - 2).kind == ARRIVAL_GONE);
+  CHECK(waiting.at(ARRIVALS_MAX - 1).kind == ARRIVAL_DAY && waiting.at(ARRIVALS_MAX - 1).day.end == dayEnd(7));
+  // Now one day waits, the last of them all: it gives way to the next arrival, ...
+  CHECK(waiting.add(dayArrival(kA, 8, 250)));
+  CHECK(waiting.dropped() == 2);
+  CHECK_TEXT(waiting.at(0).uid, "dev:860000000000101");
+  CHECK(waiting.at(ARRIVALS_MAX - 2).kind == ARRIVAL_GONE);
+  CHECK(waiting.at(ARRIVALS_MAX - 1).day.end == dayEnd(8) && waiting.at(ARRIVALS_MAX - 1).day.sunMin == 250);
+  // ... also to a removal, after which removals are all that waits.
+  CHECK(waiting.add(goneArrival(kA)));
+  CHECK(waiting.dropped() == 3 && waiting.lastOf(kA) == ARRIVAL_GONE);
+  for (uint8_t i = 0; i < waiting.size(); ++i) {
+    CHECK(waiting.at(i).kind == ARRIVAL_GONE);
+  }
+  CHECK_TEXT(waiting.at(0).uid, "dev:860000000000101");
+  CHECK_TEXT(waiting.at(ARRIVALS_MAX - 1).uid, kA);
+  // And one more removal has the oldest removal give way.
+  CHECK(waiting.add(goneArrival(kB)));
+  CHECK(waiting.dropped() == 4);
+  CHECK_TEXT(waiting.at(0).uid, "dev:860000000000102");
+  CHECK_TEXT(waiting.at(ARRIVALS_MAX - 2).uid, kA);
+  CHECK_TEXT(waiting.at(ARRIVALS_MAX - 1).uid, kB);
+}
+
+// Why the arrivals wait, and are not taken into a panel with nothing in it that is put together
+// with the file's afterwards: what an arrival does depends on what is held when it is taken, and
+// on the order of the arrivals.
+static void testArrivalsInOrder() {
+  static const char *const kUid = "dev:860000000000001";
+  ClientPanel none;
+  memset(&none, 0, sizeof(none));
+  const ClientPanel week = clearWeek();
+
+  // The file holds a clear week. A short day arrives, and then the short day before it, late.
+  // At a server that holds the week the late day begins nothing: the first of the two was judged
+  // without it, and a day that arrives late is not judged. So it is when the two waited.
+  Arrivals waiting{};
+  waiting.add(dayArrival(kUid, 9, 266));
+  waiting.add(dayArrival(kUid, 8, 266));
+  ClientPanel late = week;
+  takeAll(waiting, kUid, &late);
+  CHECK(late.strip.size() == 9 && late.strip.at(7).end == dayEnd(8) && late.strip.at(8).end == dayEnd(9));
+  CHECK(late.usualSunMin == 0 && late.owed == 0 && late.status() == STATUS_OK);
+  ClientPanel atOnce = week;
+  CHECK(addDay(atOnce, 9, 266) == 0);
+  CHECK(addDay(atOnce, 8, 266) == 0);
+  CHECK(samePanel(late, atOnce));
+  // The next day sees both.
+  CHECK(addDay(late, 10, 829) == CHANGE_DROP_BEGAN);
+  // In the order of the days the second of them begins the dropping out: the order they arrived
+  // in is not to be had back from the days.
+  waiting.clear();
+  waiting.add(dayArrival(kUid, 8, 266));
+  waiting.add(dayArrival(kUid, 9, 266));
+  ClientPanel inOrder = week;
+  takeAll(waiting, kUid, &inOrder);
+  CHECK(inOrder.usualSunMin == 829 && inOrder.owed == OWED_DROP && inOrder.status() == STATUS_DROPPING);
+  CHECK(!samePanel(inOrder, late));
+
+  // The file holds a day whose report said the alarm was off, and the alarm note of the same
+  // minute, which came after it and said that it is on. The report arrives a second time: its
+  // day is held, so it says nothing, and the alarm stays on.
+  ClientPanel keptOn = week;
+  CHECK(addDay(keptOn, 7, 10, 1440, 0) == 0);
+  CHECK(keptOn.say(dayEnd(7), 26));
+  CHECK(keptOn.darkHours == 26 && keptOn.saidAt == dayEnd(7) && keptOn.status() == STATUS_NO_SUN);
+  waiting.clear();
+  waiting.add(dayArrival(kUid, 7, 10, 0));
+  ClientPanel again = keptOn;
+  takeAll(waiting, kUid, &again);
+  CHECK(samePanel(again, keptOn));
+  CHECK(again.darkHours == 26 && again.status() == STATUS_NO_SUN);
+  // Taken into a panel with nothing in it, the same report is a new day, and says that the alarm
+  // is off for that minute: nothing then tells that from an alarm note of the minute, which does
+  // end the alarm.
+  ClientPanel alone = none;
+  takeAll(waiting, kUid, &alone);
+  CHECK(alone.saidAt == dayEnd(7) && alone.darkHours == 0);
+  waiting.clear();
+  waiting.add(saidArrival(kUid, dayEnd(7), 0));
+  ClientPanel saidOnly = none;
+  takeAll(waiting, kUid, &saidOnly);
+  CHECK(saidOnly.saidAt == alone.saidAt && saidOnly.darkHours == alone.darkHours);
+  ClientPanel ended = keptOn;
+  takeAll(waiting, kUid, &ended);
+  CHECK(ended.darkHours == 0 && ended.saidAt == dayEnd(7) && ended.status() == STATUS_DARK_DAY);
+  // Of two alarm notes for the same minute, the one that arrived last stands.
+  waiting.clear();
+  waiting.add(saidArrival(kUid, dayEnd(7) + 60, 0));
+  waiting.add(saidArrival(kUid, dayEnd(7) + 60, 27));
+  ClientPanel lastOn = keptOn;
+  takeAll(waiting, kUid, &lastOn);
+  CHECK(lastOn.darkHours == 27 && lastOn.saidAt == dayEnd(7) + 60);
+  waiting.clear();
+  waiting.add(saidArrival(kUid, dayEnd(7) + 60, 27));
+  waiting.add(saidArrival(kUid, dayEnd(7) + 60, 0));
+  ClientPanel lastOff = keptOn;
+  takeAll(waiting, kUid, &lastOff);
+  CHECK(lastOff.darkHours == 0 && lastOff.saidAt == dayEnd(7) + 60);
+
+  // A client is removed between two of its arrivals: what arrived before goes with its panel,
+  // and what arrives after begins a panel anew. Taken out of what waits instead, the removal
+  // would also take the day that came after it; left out, the days from before would stay.
+  waiting.clear();
+  waiting.add(dayArrival(kUid, 7, 266, 27));
+  waiting.add(goneArrival(kUid));
+  waiting.add(dayArrival(kUid, 8, 700));
+  ClientPanel anew = week;
+  takeAll(waiting, kUid, &anew);
+  CHECK(anew.strip.size() == 1 && anew.strip.at(0).end == dayEnd(8) && anew.strip.at(0).sunMin == 700);
+  CHECK(anew.darkHours == 0 && anew.saidAt == dayEnd(8) && anew.usualSunMin == 0 && anew.owed == 0);
+  // A removal last leaves nothing.
+  waiting.add(goneArrival(kUid));
+  ClientPanel nothing = week;
+  takeAll(waiting, kUid, &nothing);
+  CHECK(empty(nothing));
+
+  // Whatever arrives for two clients, in whatever order, with days that are late or come twice,
+  // with alarm notes between them, and with the server removing one of the two now and then:
+  // what waited and is then taken in its order gives what the same arrivals give when each is
+  // taken as it comes. More than ARRIVALS_MAX of them give what is left when, each time one more
+  // came than can wait, the oldest day or alarm note was left out (kept below as a plain list,
+  // by rules written out here and not taken from the header).
+  static const char *const kOther = "dev:860000000000002";
+  uint32_t seed = 20261205UL;
+  const auto next = [&seed]() {
+    seed = seed * 1664525UL + 1013904223UL;
+    return seed >> 8;
+  };
+  static const uint16_t kSunMin[] = {829, 829, 829, 700, 480, 266, 250, 0};
+  unsigned began = 0;
+  unsigned recovered = 0;
+  unsigned lateDays = 0;
+  unsigned sameMinute = 0;
+  unsigned overfull = 0;
+  unsigned removals = 0;
+  unsigned removalsKept = 0;
+  unsigned anewAfter = 0;
+  unsigned lastKinds[4] = {0, 0, 0, 0};  // rounds by the kind of what waited last of the first client
+  for (int round = 0; round < 900; ++round) {
+    // What the file kept of each: nothing, or a run of days with something said after it.
+    ClientPanel kept[2] = {none, none};
+    for (int c = 0; c < 2; ++c) {
+      const int days = (int)(next() % 13U);
+      for (int day = 0; day < days; ++day) {
+        uint8_t changes = 0;
+        kept[c].addDay(markOf(dayEnd(day), 1440, kSunMin[next() % 8U]), 0, &changes);
+      }
+      if (days > 0 && next() % 3U == 0) {
+        kept[c].say(dayEnd(days - 1) + (next() % 2U) * 3600UL, (uint16_t)(26U + next() % 30U));
+      }
+    }
+    const int count = 1 + (int)(next() % (round % 4 == 0 ? 60U : 24U));
+    // In one round of three the server removes clients while the arrivals wait, and in a few of
+    // those it removes them often.
+    const uint32_t goneOneIn = round % 3 != 0 ? 0U : (round % 9 == 0 ? 3U : 12U);
+    Arrival arrivals[60];
+    for (int i = 0; i < count; ++i) {
+      const char *uid = next() % 2U == 0 ? kUid : kOther;
+      // Days from the file's last on, mostly in their order: one in three comes late or twice.
+      const int day = 10 + i / 2 - (next() % 3U == 0 ? (int)(next() % 5U) : 0);
+      if (goneOneIn != 0 && next() % goneOneIn == 0) {
+        arrivals[i] = goneArrival(uid);
+        ++removals;
+      } else if (next() % 4U == 0) {
+        // An alarm note, often of the very minute a day ends at.
+        const uint32_t at = dayEnd(day) + (next() % 2U == 0 ? 0UL : (next() % 3U) * 1800UL);
+        arrivals[i] = saidArrival(uid, at, next() % 2U == 0 ? (uint16_t)0 : (uint16_t)(26U + next() % 30U));
+        sameMinute += at == dayEnd(day) ? 1U : 0U;
+      } else {
+        const uint16_t seen = next() % 8U == 0 ? (uint16_t)1000 : (uint16_t)1440;
+        arrivals[i] = dayArrival(uid, day, kSunMin[next() % 8U],
+                                 next() % 6U == 0 ? (uint16_t)(26U + next() % 40U) : (uint16_t)0, seen);
+      }
+    }
+    // Which of them are left when no more than ARRIVALS_MAX can wait: the list, by hand.
+    int left[60];
+    int leftCount = 0;
+    unsigned gaveWayByHand = 0;
+    for (int i = 0; i < count; ++i) {
+      if (leftCount == (int)ARRIVALS_MAX) {
+        int out = -1;
+        for (int k = 0; k < leftCount && out < 0; ++k) {
+          if (arrivals[left[k]].kind != ARRIVAL_GONE) {
+            out = k;
+          }
+        }
+        if (out < 0) {
+          out = 0;
+        }
+        for (int k = out; k + 1 < leftCount; ++k) {
+          left[k] = left[k + 1];
+        }
+        --leftCount;
+        ++gaveWayByHand;
+      }
+      left[leftCount++] = i;
+    }
+    overfull += gaveWayByHand > 0 ? 1U : 0U;
+    // Taken as they come.
+    ClientPanel direct[2] = {kept[0], kept[1]};
+    bool goneBefore[2] = {false, false};
+    for (int k = 0; k < leftCount; ++k) {
+      const Arrival &arrival = arrivals[left[k]];
+      const int c = strcmp(arrival.uid, kUid) == 0 ? 0 : 1;
+      ClientPanel &panel = direct[c];
+      const DayMark *newest = panel.strip.newest();
+      lateDays += arrival.kind == ARRIVAL_DAY && newest != nullptr && arrival.day.end < newest->end ? 1U : 0U;
+      if (arrival.kind == ARRIVAL_GONE) {
+        goneBefore[c] = true;
+        ++removalsKept;
+      } else if (goneBefore[c]) {
+        goneBefore[c] = false;
+        ++anewAfter;
+      }
+      const uint8_t changes = takeOne(arrival, &panel);
+      began += (changes & CHANGE_DROP_BEGAN) != 0 ? 1U : 0U;
+      recovered += (changes & CHANGE_DROP_ENDED) != 0 ? 1U : 0U;
+    }
+    // Waiting, then taken.
+    Arrivals held{};
+    unsigned gaveWay = 0;
+    for (int i = 0; i < count; ++i) {
+      gaveWay += held.add(arrivals[i]) ? 1U : 0U;
+    }
+    CHECK(gaveWay == gaveWayByHand && held.dropped() == gaveWay);
+    CHECK(held.size() == leftCount);
+    bool sameList = held.size() == leftCount;
+    uint8_t lastFirst = 0;  // the kind of what waits last of each client, by hand
+    uint8_t lastOther = 0;
+    for (int k = 0; k < leftCount && sameList; ++k) {
+      sameList = sameArrival(held.at((uint8_t)k), arrivals[left[k]]);
+      (strcmp(arrivals[left[k]].uid, kUid) == 0 ? lastFirst : lastOther) = arrivals[left[k]].kind;
+    }
+    CHECK(sameList);
+    CHECK(held.lastOf(kUid) == lastFirst && held.lastOf(kOther) == lastOther);
+    lastKinds[lastFirst < 4 ? lastFirst : 0] += 1U;
+    ClientPanel waited[2] = {kept[0], kept[1]};
+    takeAll(held, kUid, &waited[0]);
+    takeAll(held, kOther, &waited[1]);
+    CHECK(samePanel(waited[0], direct[0]));
+    CHECK(samePanel(waited[1], direct[1]));
+    // Without removals the newest ARRIVALS_MAX are what is left.
+    if (goneOneIn == 0) {
+      CHECK(leftCount == (count > (int)ARRIVALS_MAX ? (int)ARRIVALS_MAX : count));
+      CHECK(left[0] == count - leftCount);
+    }
+    // A removal last: nothing of that client is left, and the other's panel is as before.
+    Arrivals ending = held;
+    ending.add(goneArrival(kUid));
+    ClientPanel gone = kept[0];
+    takeAll(ending, kUid, &gone);
+    CHECK(empty(gone));
+    if (held.size() < ARRIVALS_MAX) {
+      ClientPanel other = kept[1];
+      takeAll(ending, kOther, &other);
+      CHECK(samePanel(other, direct[1]));
+    }
+  }
+  // The runs do hold panels that drop out and recover, days that come late, alarm notes of the
+  // minute a day ends at, more arrivals than can wait, removals, and arrivals after a removal.
+  CHECK(began > 50 && recovered > 20 && lateDays > 500 && sameMinute > 300 && overfull > 20);
+  CHECK(removals > 300 && removalsKept > 250 && anewAfter > 150);
+  // ... and rounds at whose end nothing of a client waits, a day, an alarm note, or its removal.
+  CHECK(lastKinds[0] > 10 && lastKinds[ARRIVAL_DAY] > 200 && lastKinds[ARRIVAL_SAID] > 60 && lastKinds[ARRIVAL_GONE] > 20);
+}
+
+// A daily report and an alarm note of the same minute. Their times are whole minutes, and the
+// server takes the alarm notes that wait at Notehub before the daily reports, whichever of the
+// two the client made first. The note stands either way: made after the report it is the newer
+// word, and a report made after it says the same of the alarm as it does.
+static void testReportAndAlarmOfOneMinute() {
+  static const char *const kUid = "dev:860000000000001";
+  // The client makes the report with the alarm off, and the 26 hours are up later in that
+  // minute. The server takes the note first. The report's day is new and is kept, and the alarm
+  // stays on. (The report used to turn it off: the site page and the daily email then showed a
+  // day without sun where the client's alarm was on.)
+  ClientPanel panel = clearWeek();
+  CHECK(panel.say(dayEnd(7), 26));
+  CHECK(addDay(panel, 7, 0) == 0);
+  CHECK(panel.darkHours == 26 && panel.saidAt == dayEnd(7));
+  CHECK(panel.status() == STATUS_NO_SUN);
+  CHECK(panel.strip.size() == 8 && panel.strip.newest()->end == dayEnd(7) && panel.strip.newest()->sunMin == 0);
+  // The other way: the alarm is on, the report says so, and "panel_ok" follows in that minute.
+  // The report does not turn the alarm back on.
+  ClientPanel ok = clearWeek();
+  CHECK(ok.say(dayEnd(6) + kHourSec, 50));
+  CHECK(ok.say(dayEnd(7), 0));
+  CHECK(addDay(ok, 7, 5, 1440, 74) == 0);
+  CHECK(ok.darkHours == 0 && ok.saidAt == dayEnd(7));
+  CHECK(ok.status() == STATUS_DARK_DAY);
+  // When the server takes the report first (the note reached Notehub after it), the note is
+  // taken after it and stands: the same panel in either order.
+  ClientPanel reportFirst = clearWeek();
+  CHECK(addDay(reportFirst, 7, 0) == 0);
+  CHECK(reportFirst.saidAt == dayEnd(7) && reportFirst.darkHours == 0);
+  CHECK(reportFirst.say(dayEnd(7), 26));
+  CHECK(samePanel(reportFirst, panel));
+  ClientPanel okFirst = clearWeek();
+  CHECK(okFirst.say(dayEnd(6) + kHourSec, 50));
+  CHECK(addDay(okFirst, 7, 5, 1440, 74) == 0);
+  CHECK(okFirst.darkHours == 74);
+  CHECK(okFirst.say(dayEnd(7), 0));
+  CHECK(samePanel(okFirst, ok));
+  // The report a second time changes nothing in either.
+  CHECK(addDay(panel, 7, 0) == 0);
+  CHECK(samePanel(reportFirst, panel));
+  CHECK(addDay(ok, 7, 5, 1440, 74) == 0);
+  CHECK(samePanel(okFirst, ok));
+
+  // A report of a later minute than the note is the newer word, and is taken ...
+  ClientPanel later = clearWeek();
+  CHECK(later.say(dayEnd(7) - 60, 26));
+  CHECK(addDay(later, 7, 300) == 0);
+  CHECK(later.darkHours == 0 && later.saidAt == dayEnd(7));
+  // ... and one of an earlier minute is not: its day is new, and it says nothing of the alarm.
+  ClientPanel earlier = clearWeek();
+  CHECK(earlier.say(dayEnd(7) + 60, 26));
+  CHECK(addDay(earlier, 7, 300) == 0);
+  CHECK(earlier.darkHours == 26 && earlier.saidAt == dayEnd(7) + 60);
+  CHECK(earlier.strip.newest()->end == dayEnd(7));
+  // The first report of a panel is taken with what it says, and so is every report after it.
+  ClientPanel first;
+  memset(&first, 0, sizeof(first));
+  CHECK(addDay(first, 0, 0, 1440, 30) == 0);
+  CHECK(first.darkHours == 30 && first.saidAt == dayEnd(0));
+  CHECK(addDay(first, 1, 0, 1440, 54) == 0);
+  CHECK(first.darkHours == 54 && first.saidAt == dayEnd(1));
+  CHECK(addDay(first, 2, 400) == 0);
+  CHECK(first.darkHours == 0 && first.saidAt == dayEnd(2));
+
+  // A day whose report says nothing of the alarm is judged for the dropping out all the same.
+  ClientPanel drop = clearWeek();
+  CHECK(addDay(drop, 7, 266) == 0);
+  CHECK(drop.say(dayEnd(8), 0));
+  CHECK(addDay(drop, 8, 266) == CHANGE_DROP_BEGAN);
+  CHECK(drop.saidAt == dayEnd(8) && drop.darkHours == 0 && drop.owed == OWED_DROP && drop.usualSunMin == 829);
+
+  // What waited for the file is taken the same way (takeArrival()).
+  Arrivals waiting{};
+  waiting.add(saidArrival(kUid, dayEnd(7), 26));
+  waiting.add(dayArrival(kUid, 7, 0, 0));
+  ClientPanel waited = clearWeek();
+  takeAll(waiting, kUid, &waited);
+  CHECK(samePanel(waited, panel));
+  waiting.clear();
+  waiting.add(dayArrival(kUid, 7, 0, 0));
+  waiting.add(saidArrival(kUid, dayEnd(7), 26));
+  waited = clearWeek();
+  takeAll(waiting, kUid, &waited);
+  CHECK(samePanel(waited, panel));
+}
+
+static void statusText(const ClientPanel &panel, char *out, size_t size) {
+  JsonDocument doc;
+  JsonObject obj = doc.to<JsonObject>();
+  const bool written = writeStatus(panel, obj);
+  CHECK(written == !empty(panel));
+  serializeJson(doc, out, size);
+}
+
+static void testWriteStatus() {
+  char text[192];
+  ClientPanel panel;
+  memset(&panel, 0, sizeof(panel));
+  // Nothing for a panel with nothing in it.
+  statusText(panel, text, sizeof(text));
+  CHECK_TEXT(text, "{}");
+
+  // One day: not enough for a usual figure.
+  addDay(panel, 0, 829);
+  statusText(panel, text, sizeof(text));
+  CHECK_TEXT(text, "{\"st\":\"ok\",\"at\":1796371200,\"sun\":829,\"v\":19.2,\"w\":54.9}");
+  // A week: the usual figure too.
+  for (int day = 1; day < 7; ++day) addDay(panel, day, 829);
+  statusText(panel, text, sizeof(text));
+  CHECK_TEXT(text, "{\"st\":\"ok\",\"at\":1796889600,\"sun\":829,\"v\":19.2,\"w\":54.9,\"usual\":829}");
+  // Dropping out: the usual figure is the one it is held against.
+  addDay(panel, 7, 266);
+  addDay(panel, 8, 250);
+  CHECK(panel.usualSunMin == 829);
+  statusText(panel, text, sizeof(text));
+  CHECK_TEXT(text, "{\"st\":\"drop\",\"at\":1797062400,\"sun\":250,\"v\":19.2,\"w\":54.9,\"usual\":829}");
+  // A newest day that polls covered for 20 hours: its sun per 24 hours. One they covered for
+  // less is not judged, and gives no sun figure.
+  addDay(panel, 9, 300, 1200);
+  statusText(panel, text, sizeof(text));
+  CHECK(strstr(text, "\"sun\":360,") != nullptr);
+  addDay(panel, 10, 100, 700);
+  statusText(panel, text, sizeof(text));
+  CHECK_TEXT(text, "{\"st\":\"drop\",\"at\":1797235200,\"v\":19.2,\"w\":54.9,\"usual\":829}");
+  // A day without sun, with what the panel read.
+  uint8_t changes = 0;
+  panel.addDay(markOf(dayEnd(11), 1440, 3, 104, 0), 0, &changes);
+  statusText(panel, text, sizeof(text));
+  CHECK_TEXT(text, "{\"st\":\"darkDay\",\"at\":1797321600,\"sun\":3,\"v\":10.4,\"w\":0,\"usual\":829}");
+  // The client's alarm, said an hour after the day ended.
+  panel.say(dayEnd(11) + kHourSec, 31);
+  statusText(panel, text, sizeof(text));
+  CHECK_TEXT(text, "{\"st\":\"noSun\",\"at\":1797325200,\"h\":31,\"sun\":3,\"v\":10.4,\"w\":0,\"usual\":829}");
+
+  // An alarm note before any day.
+  ClientPanel said;
+  memset(&said, 0, sizeof(said));
+  said.say(1796371260UL, 27);
+  statusText(said, text, sizeof(text));
+  CHECK_TEXT(text, "{\"st\":\"noSun\",\"at\":1796371260,\"h\":27}");
+  // ... and after the client has said that the sun is back.
+  said.say(1796371260UL + 600UL, 0);
+  statusText(said, text, sizeof(text));
+  CHECK_TEXT(text, "{\"st\":\"none\",\"at\":1796371860}");
+
+  // A day with nothing said, as a file written by hand may have it: "at" is the day's end.
+  ClientPanel byHand;
+  memset(&byHand, 0, sizeof(byHand));
+  byHand.strip.add(markOf(dayEnd(0), 1440, 600, 192, 549));
+  statusText(byHand, text, sizeof(text));
+  CHECK_TEXT(text, "{\"st\":\"ok\",\"at\":1796371200,\"sun\":600,\"v\":19.2,\"w\":54.9}");
+
+  // A panel that has dropped out for so long that most of the days kept are short ones: the
+  // usual figure stays the one it was held against when it began, not what is usual by now.
+  ClientPanel longDrop;
+  memset(&longDrop, 0, sizeof(longDrop));
+  for (int day = 0; day < 7; ++day) addDay(longDrop, day, 829);
+  for (int day = 7; day < 18; ++day) addDay(longDrop, day, 250);
+  CHECK(longDrop.usualSunMin == 829);
+  CHECK(longDrop.strip.usualSunMin() == 250);
+  statusText(longDrop, text, sizeof(text));
+  CHECK_TEXT(text, "{\"st\":\"drop\",\"at\":1797840000,\"sun\":250,\"v\":19.2,\"w\":54.9,\"usual\":829}");
+
+  // The longest it gets.
+  const ClientPanel widest = widestPanel();
+  statusText(widest, text, sizeof(text));
+  CHECK_TEXT(text, "{\"st\":\"noSun\",\"at\":4294967295,\"h\":65535,\"sun\":1440,\"v\":200,\"w\":6553.5,\"usual\":1440}");
+}
+
+// ---------------------------------------------------------------------------------------------
+// The server's words
+// ---------------------------------------------------------------------------------------------
+
+static bool plainAscii(const char *text) {
+  for (const char *p = text; *p != '\0'; ++p) {
+    if (*p < 0x20 || *p > 0x7E) {
+      return false;
+    }
+  }
+  return true;
+}
+
+static Alert alertOf(bool dark, uint16_t hours, float panelMaxV, uint16_t sunMin) {
+  Alert a;
+  a.dark = dark;
+  a.hours = hours;
+  a.panelMaxV = panelMaxV;
+  a.sunMin = sunMin;
+  return a;
+}
+
+static void testReadAlert() {
+  JsonDocument doc;
+  CHECK(deserializeJson(doc, "{\"c\":\"dev:1\",\"y\":\"solar\",\"alert\":\"panel_dark\",\"bv\":12.6,\"av\":0.1,"
+                             "\"ic\":0,\"h\":26,\"avMax\":0.2}") == DeserializationError::Ok);
+  Alert alert;
+  CHECK(readAlert(doc.as<JsonObjectConst>(), &alert));
+  CHECK(alert.dark && alert.hours == 26 && near(alert.panelMaxV, 0.2, 1e-6) && alert.sunMin == 0);
+  doc["sunM"] = 19;
+  CHECK(readAlert(doc.as<JsonObjectConst>(), &alert));
+  CHECK(alert.sunMin == 19);
+  JsonDocument ok;
+  CHECK(deserializeJson(ok, "{\"alert\":\"panel_ok\",\"h\":74}") == DeserializationError::Ok);
+  CHECK(readAlert(ok.as<JsonObjectConst>(), &alert));
+  CHECK(!alert.dark && alert.hours == 74);
+
+  CHECK(isPanelAlert("panel_dark") && isPanelAlert("panel_ok"));
+  CHECK(!isPanelAlert("battery_critical") && !isPanelAlert("") && !isPanelAlert(nullptr) &&
+        !isPanelAlert("panel_dark2"));
+  const char *const kBad[] = {
+      "{\"alert\":\"battery_low\",\"h\":26,\"avMax\":0.2}",
+      "{\"h\":26,\"avMax\":0.2}",
+      "{\"alert\":\"panel_dark\",\"avMax\":0.2}",
+      "{\"alert\":\"panel_dark\",\"h\":-1,\"avMax\":0.2}",
+      "{\"alert\":\"panel_dark\",\"h\":70000,\"avMax\":0.2}",
+      "{\"alert\":\"panel_dark\",\"h\":26}",
+      "{\"alert\":\"panel_dark\",\"h\":26,\"avMax\":-3}",
+      "{\"alert\":\"panel_dark\",\"h\":26,\"avMax\":900}",
+      "{\"alert\":\"panel_dark\",\"h\":26,\"avMax\":0.2,\"sunM\":-4}",
+      "{\"alert\":\"panel_dark\",\"h\":26,\"avMax\":0.2,\"sunM\":\"x\"}",
+      "{\"alert\":\"panel_ok\"}",
+      "{\"alert\":\"panel_ok\",\"h\":\"74\"}",
+  };
+  for (size_t i = 0; i < sizeof(kBad) / sizeof(kBad[0]); ++i) {
+    JsonDocument bad;
+    CHECK(deserializeJson(bad, kBad[i]) == DeserializationError::Ok);
+    const bool taken = readAlert(bad.as<JsonObjectConst>(), &alert);
+    CHECK(!taken);
+    if (taken) {
+      printf("  taken: %s\n", kBad[i]);
+    }
+  }
+}
+
+static void testAlertTexts() {
+  char text[SMS_TEXT_MAX];
+  describeAlert(alertOf(true, 26, 0.2f, 0), "Silas", 12.6f, 0.1f, text, sizeof(text));
+  CHECK_TEXT(text, "Silas: no sun on the solar panel for 26 h: it read 0.2V at most (battery 12.6V). "
+                   "Check for snow, then its fuse, breaker and cable.");
+  describeAlert(alertOf(true, 50, 10.4f, 0), "Silas", 12.1f, 9.8f, text, sizeof(text));
+  CHECK_TEXT(text, "Silas: no sun on the solar panel for 50 h: it read 10.4V at most (battery 12.1V). "
+                   "Part of it may have failed, or snow covers it.");
+  describeAlert(alertOf(true, 26, 18.5f, 19), "Silas", 12.4f, 0.3f, text, sizeof(text));
+  CHECK_TEXT(text, "Silas: no steady sun on the solar panel for 26 h, only 19 min in bursts (battery 12.4V). "
+                   "Look for a loose or corroded connection.");
+  describeAlert(alertOf(false, 74, 0.0f, 0), "Silas", 12.9f, 18.2f, text, sizeof(text));
+  CHECK_TEXT(text, "Silas: sun on the solar panel again after 74 h (panel 18.2V, battery 12.9V).");
+  // A note without the panel's voltage (the client's poll did not read it) gives not a number,
+  // and the text goes without it.
+  describeAlert(alertOf(false, 74, 0.0f, 0), "Silas", 12.9f, NAN, text, sizeof(text));
+  CHECK_TEXT(text, "Silas: sun on the solar panel again after 74 h (battery 12.9V).");
+  describeAlert(alertOf(false, 74, 0.0f, 0), "Silas", 12.9f, INFINITY, text, sizeof(text));
+  CHECK_TEXT(text, "Silas: sun on the solar panel again after 74 h (battery 12.9V).");
+  describeAlert(alertOf(false, 74, 0.0f, 0), "Silas", 12.9f, 0.0f, text, sizeof(text));
+  CHECK_TEXT(text, "Silas: sun on the solar panel again after 74 h (panel 0.0V, battery 12.9V).");
+  // The texts for no sun never name it: they name the highest of the day before.
+  describeAlert(alertOf(true, 26, 0.2f, 0), "Silas", 12.6f, NAN, text, sizeof(text));
+  CHECK_TEXT(text, "Silas: no sun on the solar panel for 26 h: it read 0.2V at most (battery 12.6V). "
+                   "Check for snow, then its fuse, breaker and cable.");
+  // The line between an input with nothing behind it and one with too little.
+  describeAlert(alertOf(true, 26, 2.94f, 0), "S", 12.6f, 0.0f, text, sizeof(text));
+  CHECK(strstr(text, "it read 2.9V at most") != nullptr && strstr(text, "Check for snow") != nullptr);
+  describeAlert(alertOf(true, 26, 3.0f, 0), "S", 12.6f, 0.0f, text, sizeof(text));
+  CHECK(strstr(text, "it read 3.0V at most") != nullptr && strstr(text, "Part of it may have failed") != nullptr);
+
+  // Every text fits a text message, in plain ASCII, whatever the site's name and the numbers.
+  // A site name has up to 31 characters: with it, up to 999 hours and voltages under 100 V, each
+  // text keeps its advice.
+  char site[64];
+  for (size_t nameLength = 0; nameLength < sizeof(site); ++nameLength) {
+    memset(site, 'W', nameLength);
+    site[nameLength] = '\0';
+    const Alert kWide[] = {
+        alertOf(true, 65535, 2.9f, 0), alertOf(true, 65535, 199.9f, 0), alertOf(true, 65535, 199.9f, 65535),
+        alertOf(false, 65535, 0.0f, 0),
+    };
+    for (size_t i = 0; i < sizeof(kWide) / sizeof(kWide[0]); ++i) {
+      memset(text, 0x7F, sizeof(text));
+      describeAlert(kWide[i], site, 199.9f, 199.9f, text, sizeof(text));
+      const size_t length = strnlen(text, sizeof(text));
+      CHECK(length > 0 && length < SMS_TEXT_MAX);
+      CHECK(plainAscii(text));
+      CHECK(strncmp(text, site, nameLength) == 0 || strncmp(text, "Solar panel:", 12) == 0);
+      // ... and without a panel voltage to name.
+      memset(text, 0x7F, sizeof(text));
+      describeAlert(kWide[i], site, 199.9f, NAN, text, sizeof(text));
+      const size_t without = strnlen(text, sizeof(text));
+      CHECK(without > 0 && without < SMS_TEXT_MAX);
+      CHECK(plainAscii(text));
+      CHECK(strncmp(text, site, nameLength) == 0 || strncmp(text, "Solar panel:", 12) == 0);
+      CHECK(strstr(text, "nan") == nullptr && strstr(text, "inf") == nullptr);
+    }
+    const Alert kUsual[] = {
+        alertOf(true, 999, 2.9f, 0), alertOf(true, 999, 99.9f, 0), alertOf(true, 999, 99.9f, 1439),
+        alertOf(false, 999, 0.0f, 0),
+    };
+    const char *const kAdvice[] = {"Check for snow, then its fuse, breaker and cable.",
+                                   "Part of it may have failed, or snow covers it.",
+                                   "Look for a loose or corroded connection.", "again after 999 h (panel 99.9V"};
+    for (size_t i = 0; i < sizeof(kUsual) / sizeof(kUsual[0]); ++i) {
+      memset(text, 0x7F, sizeof(text));
+      describeAlert(kUsual[i], site, 99.9f, 99.9f, text, sizeof(text));
+      const size_t length = strnlen(text, sizeof(text));
+      CHECK(length > 0 && length < SMS_TEXT_MAX);
+      CHECK(plainAscii(text));
+      if (nameLength <= 31) {
+        CHECK(strncmp(text, site, nameLength) == 0);
+        CHECK(strstr(text, kAdvice[i]) != nullptr);
+      }
+    }
+  }
+  // A name too long for the full wording gets the short one, with the same figures.
+  memset(site, 'W', 60);
+  site[60] = '\0';
+  describeAlert(alertOf(true, 26, 0.2f, 0), site, 12.6f, 0.1f, text, sizeof(text));
+  CHECK(strstr(text, ": no sun on the solar panel for 26 h (0.2V at most, battery 12.6V)") != nullptr);
+  CHECK(strlen(text) == 60 + 66);
+  // A buffer with room for all but the terminating zero does not get a text cut short: the short
+  // wording instead. One character more, and the full one.
+  char full[SMS_TEXT_MAX];
+  describeAlert(alertOf(true, 26, 0.2f, 0), "Silas", 12.6f, 0.1f, full, sizeof(full));
+  const size_t fullLength = strlen(full);
+  char exact[SMS_TEXT_MAX];
+  describeAlert(alertOf(true, 26, 0.2f, 0), "Silas", 12.6f, 0.1f, exact, fullLength);
+  CHECK_TEXT(exact, "Silas: no sun on the solar panel for 26 h (0.2V at most, battery 12.6V)");
+  describeAlert(alertOf(true, 26, 0.2f, 0), "Silas", 12.6f, 0.1f, exact, fullLength + 1);
+  CHECK_TEXT(exact, full);
+  // One minute of sun in bursts is bursts.
+  describeAlert(alertOf(true, 26, 18.5f, 1), "Silas", 12.4f, 0.3f, text, sizeof(text));
+  CHECK(strstr(text, "only 1 min in bursts") != nullptr);
+  // A buffer too small for anything else.
+  char tiny[24];
+  describeAlert(alertOf(true, 26, 0.2f, 0), "Silas", 12.6f, 0.1f, tiny, sizeof(tiny));
+  CHECK_TEXT(tiny, "Solar panel: no sun");
+  describeAlert(alertOf(false, 26, 0.2f, 0), "A site with a long name", 12.6f, 0.1f, tiny, sizeof(tiny));
+  CHECK_TEXT(tiny, "Solar panel: sun again");
+  describeAlert(alertOf(false, 26, 0.2f, 0), "A site with a long name", 12.6f, NAN, tiny, sizeof(tiny));
+  CHECK_TEXT(tiny, "Solar panel: sun again");
+  // The text without the panel's voltage is shorter, and gives way to the short wording later:
+  // with room for all of it but the terminating zero, and with that too.
+  char without[SMS_TEXT_MAX];
+  describeAlert(alertOf(false, 74, 0.0f, 0), "Silas", 12.9f, NAN, without, sizeof(without));
+  const size_t withoutLength = strlen(without);
+  CHECK(withoutLength == 63);
+  describeAlert(alertOf(false, 74, 0.0f, 0), "Silas", 12.9f, NAN, exact, withoutLength);
+  CHECK_TEXT(exact, "Silas: sun on the solar panel again");
+  describeAlert(alertOf(false, 74, 0.0f, 0), "Silas", 12.9f, NAN, exact, withoutLength + 1);
+  CHECK_TEXT(exact, without);
+  describeAlert(alertOf(false, 74, 0.0f, 0), "Silas", 12.9f, 18.2f, exact, withoutLength + 1);
+  CHECK_TEXT(exact, "Silas: sun on the solar panel again");
+  char one[1] = {'x'};
+  describeAlert(alertOf(true, 26, 0.2f, 0), "Silas", 12.6f, 0.1f, one, 0);
+  CHECK(one[0] == 'x');
+}
+
+static void testAttentionTexts() {
+  char text[ATTENTION_TEXT_MAX];
+  ClientPanel panel;
+  memset(&panel, 0, sizeof(panel));
+  strcpy(text, "x");
+  CHECK(!describeAttention(panel, text, sizeof(text)));
+  CHECK(text[0] == '\0');
+  for (int day = 0; day < 7; ++day) addDay(panel, day, 829);
+  CHECK(!describeAttention(panel, text, sizeof(text)));
+
+  addDay(panel, 7, 266);
+  addDay(panel, 8, 266);
+  CHECK(describeAttention(panel, text, sizeof(text)));
+  CHECK_TEXT(text, "the solar panel drops out: sun on it for 4.4 h in the last day, 13.8 h is usual");
+  char alertText[DROP_ALERT_TEXT_MAX];
+  describeDropAlert(panel, "Silas", alertText, sizeof(alertText));
+  CHECK_TEXT(alertText,
+             "Silas: the solar panel is dropping out. On 2 of the last 3 days it showed sun for less than 60% of the "
+             "usual 13.8 h a day (4.4 h in the last day). Cloud alone should not do this: look for a loose or "
+             "corroded connection, a failing panel or new shade.");
+  // A last day of 20 hours covered: its sun per 24 hours (300 of 1200 minutes is 6.0 h).
+  addDay(panel, 9, 300, 1200);
+  CHECK(describeAttention(panel, text, sizeof(text)));
+  CHECK_TEXT(text, "the solar panel drops out: sun on it for 6.0 h in the last day, 13.8 h is usual");
+  describeDropAlert(panel, "Silas", alertText, sizeof(alertText));
+  CHECK(strstr(alertText, "(6.0 h in the last day)") != nullptr);
+  // The newest day was not judged (a day arrived while the alert was still owed): the usual
+  // figure alone, in both. Nothing is known of that day's sun, so nothing is said of it.
+  addDay(panel, 10, 100, 700);
+  describeDropAlert(panel, "Silas", alertText, sizeof(alertText));
+  CHECK_TEXT(alertText,
+             "Silas: the solar panel is dropping out. On 2 of the last 3 days it showed sun for less than 60% of the "
+             "usual 13.8 h a day. Cloud alone should not do this: look for a loose or corroded connection, a failing "
+             "panel or new shade.");
+  CHECK(strstr(alertText, "in the last day") == nullptr);
+  CHECK(describeAttention(panel, text, sizeof(text)));
+  CHECK_TEXT(text, "the solar panel drops out: 13.8 h of sun a day is usual");
+  // A day of no polls at all is not one with no sun either.
+  addDay(panel, 10, 0, 0);
+  CHECK(panel.usualSunMin > 0 && panel.strip.newest()->seenMin == 0);
+  describeDropAlert(panel, "Silas", alertText, sizeof(alertText));
+  CHECK(strstr(alertText, "in the last day") == nullptr);
+  CHECK(strstr(alertText, "usual 13.8 h a day. Cloud") != nullptr);
+  {
+    // The dropping out can begin with a day that was not judged: a short day, then the short day
+    // before it (late: it changes nothing by itself), then a day of 11 hours covered. The alert
+    // it then owes says nothing of that day's sun.
+    ClientPanel late;
+    memset(&late, 0, sizeof(late));
+    for (int day = 0; day < 7; ++day) addDay(late, day, 829);
+    CHECK(addDay(late, 8, 266) == 0);
+    CHECK(addDay(late, 7, 266) == 0);
+    CHECK(late.usualSunMin == 0 && late.owed == 0);
+    CHECK(addDay(late, 9, 600, 660) == CHANGE_DROP_BEGAN);
+    CHECK(late.owed == OWED_DROP && !judged(*late.strip.newest()));
+    describeDropAlert(late, "Silas", alertText, sizeof(alertText));
+    CHECK_TEXT(alertText,
+               "Silas: the solar panel is dropping out. On 2 of the last 3 days it showed sun for less than 60% of "
+               "the usual 13.8 h a day. Cloud alone should not do this: look for a loose or corroded connection, a "
+               "failing panel or new shade.");
+    // The next day is judged, and is said.
+    CHECK(addDay(late, 10, 250) == 0);
+    describeDropAlert(late, "Silas", alertText, sizeof(alertText));
+    CHECK(strstr(alertText, "usual 13.8 h a day (4.2 h in the last day). Cloud") != nullptr);
+  }
+  {
+    // With no day at all (never so when an alert is owed) there is no last day to tell of.
+    ClientPanel none;
+    memset(&none, 0, sizeof(none));
+    describeDropAlert(none, "Silas", alertText, sizeof(alertText));
+    CHECK(strstr(alertText, "usual 0.0 h a day. Cloud") != nullptr);
+  }
+
+  // A day without sun is one with under half an hour of it: the text gives the minutes when
+  // there were any, per 24 hours covered, as the email alert of a dropping out does in hours.
+  uint8_t changes = 0;
+  panel.addDay(markOf(dayEnd(11), 1440, 3, 104, 0), 0, &changes);
+  CHECK(describeAttention(panel, text, sizeof(text)));
+  CHECK_TEXT(text, "only 3 min of sun on the solar panel in the last day (it read 10.4 V at most)");
+  {
+    ClientPanel some = panel;
+    some.addDay(markOf(dayEnd(12), 1440, 29, 185, 0), 0, &changes);
+    CHECK(some.status() == STATUS_DARK_DAY);
+    CHECK(describeAttention(some, text, sizeof(text)));
+    CHECK_TEXT(text, "only 29 min of sun on the solar panel in the last day (it read 18.5 V at most)");
+    // 20 minutes in the 20 hours that polls covered are 24 in a day.
+    some.addDay(markOf(dayEnd(13), 1200, 20, 185, 0), 0, &changes);
+    CHECK(some.status() == STATUS_DARK_DAY);
+    CHECK(describeAttention(some, text, sizeof(text)));
+    CHECK_TEXT(text, "only 24 min of sun on the solar panel in the last day (it read 18.5 V at most)");
+    some.addDay(markOf(dayEnd(14), 1440, 0, 2, 0), 0, &changes);
+    CHECK(some.status() == STATUS_DARK_DAY);
+    CHECK(describeAttention(some, text, sizeof(text)));
+    CHECK_TEXT(text, "no sun on the solar panel in the last day (it read 0.2 V at most)");
+    {
+      // One minute is told as that, also of a day that ran on for 50 hours, where a minute per
+      // 24 hours covered would round to none: the line says "no sun" only of a report without
+      // any (sunPerDay()).
+      ClientPanel one = some;
+      one.addDay(markOf(dayEnd(15), 1440, 1, 185, 0), 0, &changes);
+      CHECK(one.status() == STATUS_DARK_DAY);
+      CHECK(describeAttention(one, text, sizeof(text)));
+      CHECK_TEXT(text, "only 1 min of sun on the solar panel in the last day (it read 18.5 V at most)");
+      one.addDay(markOf(dayEnd(16), 3000, 1, 185, 0), 0, &changes);
+      CHECK(one.status() == STATUS_DARK_DAY);
+      CHECK(describeAttention(one, text, sizeof(text)));
+      CHECK_TEXT(text, "only 1 min of sun on the solar panel in the last day (it read 18.5 V at most)");
+      one.addDay(markOf(dayEnd(17), 3000, 0, 185, 0), 0, &changes);
+      CHECK(one.status() == STATUS_DARK_DAY);
+      CHECK(describeAttention(one, text, sizeof(text)));
+      CHECK_TEXT(text, "no sun on the solar panel in the last day (it read 18.5 V at most)");
+    }
+    // Half an hour is a day with sun, and this one drops out.
+    some.addDay(markOf(dayEnd(15), 1440, 30, 185, 0), 0, &changes);
+    CHECK(some.status() == STATUS_DROPPING);
+  }
+  panel.say(dayEnd(11) + 60, 31);
+  CHECK(describeAttention(panel, text, sizeof(text)));
+  CHECK_TEXT(text, "no sun on the solar panel for 31 h");
+
+  // The longest of each fits its buffer.
+  ClientPanel wide;
+  memset(&wide, 0, sizeof(wide));
+  for (int day = 0; day < 6; ++day) {
+    wide.addDay(markOf(dayEnd(day), 1440, 1440, 2000, 65535), 0, &changes);
+  }
+  wide.usualSunMin = 1440;
+  CHECK(describeAttention(wide, text, sizeof(text)));
+  CHECK(strlen(text) == 80);
+  char site[64];
+  memset(site, 'W', 63);
+  site[63] = '\0';
+  memset(alertText, 0x7F, sizeof(alertText));
+  describeDropAlert(wide, site, alertText, sizeof(alertText));
+  CHECK(strnlen(alertText, sizeof(alertText)) == 308);
+  CHECK(strstr(alertText, "new shade.") != nullptr);
+  CHECK(plainAscii(alertText));
+  wide.addDay(markOf(dayEnd(6), 1440, 0, 2000, 0), 0, &changes);
+  CHECK(describeAttention(wide, text, sizeof(text)));
+  CHECK(strlen(text) == 67);
+  {
+    ClientPanel minutes = wide;
+    minutes.addDay(markOf(dayEnd(7), 1440, 29, 2000, 0), 0, &changes);
+    CHECK(describeAttention(minutes, text, sizeof(text)));
+    CHECK(strlen(text) == 79);
+  }
+  wide.say(dayEnd(6) + 1, 65535);
+  CHECK(describeAttention(wide, text, sizeof(text)));
+  CHECK(strlen(text) == 37);
+  // A buffer too small cuts the text, and does not run over.
+  char small[20];
+  memset(small, 0x7F, sizeof(small));
+  CHECK(describeAttention(wide, small, 10));
+  CHECK(strlen(small) == 9 && small[10] == 0x7F);
+  describeDropAlert(wide, "Silas", small, 10);
+  CHECK(strlen(small) == 9 && small[10] == 0x7F);
+  CHECK(!describeAttention(wide, small, 0));
+
+  CHECK(hoursTenths(266) == 44);
+  CHECK(hoursTenths(829) == 138);
+  CHECK(hoursTenths(0) == 0);
+  CHECK(hoursTenths(59) == 10);
+  CHECK(hoursTenths(1440) == 240);
+  CHECK(hoursTenths(65535) == 10923);
+}
+
+// ---------------------------------------------------------------------------------------------
+// From the client's polls to the server's status
+// ---------------------------------------------------------------------------------------------
+
+// The client: a watch, and the notes it would send.
+struct Site {
+  Rig rig;
+  ClientPanel panel;
+  uint32_t clock;       // UTC seconds, in step with the rig's millis
+  unsigned texts;
+  char lastText[SMS_TEXT_MAX];
+  uint8_t lastChanges;
+
+  Site() : clock(kDay0), texts(0), lastChanges(0) {
+    memset(&panel, 0, sizeof(panel));
+    lastText[0] = '\0';
+    rig.start(kNight);
+  }
+
+  // One day of polls, the alarm notes they give, and the daily report at its end.
+  void day(Profile profile) {
+    for (uint32_t minute = 0; minute < 1440; ++minute) {
+      rig.nowMs += kMinuteMs;
+      clock += 60;
+      const Sample s = profile(minute);
+      const Change change = rig.poll(s);
+      JsonDocument note;
+      note["bv"] = tenths(s.batteryVolts);
+      if (isfinite(s.panelVolts)) {
+        note["av"] = tenths(s.panelVolts);  // as the client: left out when the poll did not read it
+      }
+      if (!writeAlert(change, note.as<JsonObject>())) {
+        continue;
+      }
+      // Through text, as it goes through Notehub.
+      char wire[256];
+      serializeJson(note, wire, sizeof(wire));
+      JsonDocument received;
+      CHECK(deserializeJson(received, wire) == DeserializationError::Ok);
+      Alert alert;
+      CHECK(readAlert(received.as<JsonObjectConst>(), &alert));
+      describeAlert(alert, "Silas", received["bv"] | 0.0f, received["av"] | (float)NAN, lastText,
+                    sizeof(lastText));
+      ++texts;
+      panel.say(clock, alert.dark ? (alert.hours > 0 ? alert.hours : 1) : 0);
+    }
+    JsonDocument report;
+    writeDay(rig.watch.today(), rig.watch.alert(), rig.watch.darkSec(), report["solar"]["panel"].to<JsonObject>());
+    rig.watch.finishDay();
+    char wire[256];
+    serializeJson(report, wire, sizeof(wire));
+    JsonDocument received;
+    CHECK(deserializeJson(received, wire) == DeserializationError::Ok);
+    DayMark mark;
+    uint16_t darkHours = 0;
+    CHECK(readDay(received["solar"]["panel"].as<JsonObjectConst>(), clock, &mark, &darkHours));
+    CHECK(panel.addDay(mark, darkHours, &lastChanges));
+  }
+};
+
+static void testDeadPanelEndToEnd() {
+  Site site;
+  for (int i = 0; i < 6; ++i) {
+    site.day(healthyDay);
+    CHECK(site.panel.status() == STATUS_OK);
+  }
+  CHECK(site.texts == 0);
+  CHECK(site.panel.strip.newest()->sunMin == 600 && site.panel.strip.newest()->seenMin == 1440);
+
+  // The fuse opens in the night after day 6. The last sun was 7 hours before the report.
+  site.day(deadDay);
+  // 26 hours after the last sun is 19 hours into this day: one text.
+  CHECK(site.texts == 1);
+  CHECK_TEXT(site.lastText, "Silas: no sun on the solar panel for 26 h: it read 0.2V at most (battery 12.6V). "
+                            "Check for snow, then its fuse, breaker and cable.");
+  // The daily report 5 hours later says the same, should the text have been lost.
+  CHECK(site.panel.status() == STATUS_NO_SUN);
+  CHECK(site.panel.darkHours == 31);
+  CHECK(site.panel.strip.newest()->sunMin == 0 && site.panel.strip.newest()->maxVTenths == 2);
+  char text[ATTENTION_TEXT_MAX];
+  CHECK(describeAttention(site.panel, text, sizeof(text)));
+  CHECK_TEXT(text, "no sun on the solar panel for 31 h");
+  CHECK(site.lastChanges == 0);
+
+  // Two more days: a text a day.
+  site.day(deadDay);
+  CHECK(site.texts == 2);
+  CHECK(strstr(site.lastText, "for 50 h") != nullptr);
+  site.day(deadDay);
+  CHECK(site.texts == 3);
+  CHECK(site.panel.darkHours == 79);
+
+  // The fuse is replaced: ten minutes into the sun, a text says so.
+  site.day(healthyDay);
+  CHECK(site.texts == 4);
+  CHECK_TEXT(site.lastText, "Silas: sun on the solar panel again after 86 h (panel 18.5V, battery 13.6V).");
+  CHECK(site.panel.status() == STATUS_OK);
+  CHECK(site.panel.darkHours == 0);
+  CHECK(!describeAttention(site.panel, text, sizeof(text)));
+  // And nothing after that: the days without sun are not a panel that drops out.
+  for (int i = 0; i < 20; ++i) {
+    site.day(healthyDay);
+    CHECK(site.lastChanges == 0);
+    CHECK(site.panel.status() == STATUS_OK);
+  }
+  CHECK(site.texts == 4);
+}
+
+// The panel's fuse opens, and from then on the solar reader takes no panel voltage (a count
+// under zero, which it reads as unsigned, is out of its range): the polls go on without one.
+static Sample openFuseDay(uint32_t) { return sampleOf(12.6f, NAN, 0.0f); }
+// When the sun is back, only the current shows it.
+static Sample currentOnlyDay(uint32_t minute) {
+  return minute >= 420 && minute < 1020 ? sampleOf(13.4f, NAN, 2.0f) : sampleOf(12.7f, NAN, 0.0f);
+}
+
+static void testReadingsNotTakenEndToEnd() {
+  Site site;
+  for (int i = 0; i < 6; ++i) {
+    site.day(healthyDay);
+  }
+  CHECK(site.texts == 0);
+  // 26 hours after the last sun, 19 hours into the day: one text, as for a panel that reads 0 V.
+  site.day(openFuseDay);
+  CHECK(site.texts == 1);
+  CHECK_TEXT(site.lastText, "Silas: no sun on the solar panel for 26 h: it read 0.0V at most (battery 12.6V). "
+                            "Check for snow, then its fuse, breaker and cable.");
+  CHECK(site.panel.status() == STATUS_NO_SUN);
+  CHECK(site.panel.darkHours == 31);
+  CHECK(site.panel.strip.newest()->seenMin == 1440 && site.panel.strip.newest()->sunMin == 0);
+  CHECK(site.panel.strip.newest()->maxVTenths == 0);
+  // The sun is back, by the current: the text has no panel voltage to name.
+  site.day(currentOnlyDay);
+  CHECK(site.texts == 2);
+  CHECK_TEXT(site.lastText, "Silas: sun on the solar panel again after 38 h (battery 13.4V).");
+  CHECK(site.panel.status() == STATUS_OK);
+  CHECK(site.panel.darkHours == 0);
+  CHECK(site.panel.strip.newest()->seenMin == 1440 && site.panel.strip.newest()->sunMin == 600);
+  CHECK(site.panel.strip.newest()->maxVTenths == 0 && site.panel.strip.newest()->bestWTenths == 268);
+}
+
+static void testDroppingPanelEndToEnd() {
+  Site site;
+  for (int i = 0; i < 6; ++i) {
+    site.day(healthyDay);
+  }
+  site.day(droppingDay);
+  CHECK(site.lastChanges == 0);
+  CHECK(site.panel.strip.newest()->sunMin == 240);
+  site.day(droppingDay);
+  CHECK(site.lastChanges == CHANGE_DROP_BEGAN);
+  CHECK(site.panel.status() == STATUS_DROPPING);
+  char text[ATTENTION_TEXT_MAX];
+  CHECK(describeAttention(site.panel, text, sizeof(text)));
+  CHECK_TEXT(text, "the solar panel drops out: sun on it for 4.0 h in the last day, 10.0 h is usual");
+  // The client has nothing to send a text about: the panel shows steady sun every day.
+  CHECK(site.texts == 0);
+  site.day(healthyDay);
+  CHECK(site.lastChanges == 0);
+  site.day(healthyDay);
+  CHECK(site.lastChanges == CHANGE_DROP_ENDED);
+  CHECK(site.panel.status() == STATUS_OK);
+}
+
+// The panel's connection holds for 20 minutes a day, at noon.
+static Sample twentyMinuteDay(uint32_t minute) { return minute >= 720 && minute < 740 ? kSun : kDead; }
+
+// What the client's alarm cannot tell of, the server's days do: 20 minutes of steady sun a day
+// start the alarm's 26 hours over every day.
+static void testTwentyMinutesADayEndToEnd() {
+  Site site;
+  for (int i = 0; i < 6; ++i) {
+    site.day(healthyDay);
+  }
+  site.day(twentyMinuteDay);
+  CHECK(site.texts == 0 && site.lastChanges == 0);
+  CHECK(site.panel.strip.newest()->sunMin == 20 && site.panel.strip.newest()->seenMin == 1440);
+  CHECK(site.panel.status() == STATUS_DARK_DAY);
+  char text[ATTENTION_TEXT_MAX];
+  CHECK(describeAttention(site.panel, text, sizeof(text)));
+  CHECK_TEXT(text, "only 20 min of sun on the solar panel in the last day (it read 18.5 V at most)");
+  // The second such day begins the dropping out, and the server's email goes out.
+  site.day(twentyMinuteDay);
+  CHECK(site.texts == 0);
+  CHECK(site.lastChanges == CHANGE_DROP_BEGAN);
+  CHECK(site.panel.owed == OWED_DROP && site.panel.usualSunMin == 600);
+  char alertText[DROP_ALERT_TEXT_MAX];
+  describeDropAlert(site.panel, "Silas", alertText, sizeof(alertText));
+  CHECK_TEXT(alertText, "Silas: the solar panel is dropping out. On 2 of the last 3 days it showed sun for less than "
+                        "60% of the usual 10.0 h a day (0.3 h in the last day). Cloud alone should not do this: "
+                        "look for a loose or corroded connection, a failing panel or new shade.");
+  // Two weeks of it: the client never has anything to say, and the longest time without steady
+  // sun stays under a day.
+  for (int i = 0; i < 14; ++i) {
+    site.day(twentyMinuteDay);
+    CHECK(site.lastChanges == 0);
+    CHECK(site.rig.watch.darkSec() == 700 * 60);
+  }
+  CHECK(site.texts == 0 && !site.rig.watch.alert());
+  CHECK(site.panel.usualSunMin == 600 && site.panel.darkHours == 0);
+}
+
+// A connection that holds for some minutes around the daily report, in a pattern of three days:
+// ten minutes before a report and a minute after it, then five before the next and six after,
+// then a minute before the third and ten after. Each stretch is eleven minutes of sun in a row.
+static Sample acrossReportDayA(uint32_t minute) { return minute < 10 || minute >= 1430 ? kSun : kDead; }
+static Sample acrossReportDayB(uint32_t minute) { return minute < 1 || minute >= 1435 ? kSun : kDead; }
+static Sample acrossReportDayC(uint32_t minute) { return minute < 6 || minute >= 1439 ? kSun : kDead; }
+
+// Sun that lies across the daily report (the review's sixth round). Were each of these
+// stretches steady sun, the client's alarm would never come, and the server would leave two days
+// in three to that alarm, as days with under ten minutes of sun: nobody would be told. A run of
+// sun starts over with the day, so none of them is steady, and the alarm comes.
+static void testSunAcrossTheReportEndToEnd() {
+  Site site;
+  for (int i = 0; i < 6; ++i) {
+    site.day(healthyDay);
+  }
+  site.day(acrossReportDayA);
+  // 26 hours after the last steady sun, which was 7 hours before the sixth report.
+  CHECK(site.texts == 1 && site.rig.dark == 1);
+  CHECK_TEXT(site.lastText, "Silas: no steady sun on the solar panel for 26 h, only 10 min in bursts (battery 12.6V). "
+                            "Look for a loose or corroded connection.");
+  CHECK(site.panel.strip.newest()->sunMin == 20);
+  CHECK(site.panel.status() == STATUS_NO_SUN && site.panel.darkHours == 31);
+  site.day(acrossReportDayB);
+  CHECK(site.panel.strip.newest()->sunMin == 6);
+  site.day(acrossReportDayC);
+  CHECK(site.panel.strip.newest()->sunMin == 7);
+  CHECK(site.rig.stillDark == 2 && site.rig.back == 0 && site.texts == 3);
+  CHECK(site.panel.status() == STATUS_NO_SUN && site.panel.darkHours == 79);
+  for (int i = 0; i < 2; ++i) {
+    site.day(acrossReportDayA);
+    site.day(acrossReportDayB);
+    site.day(acrossReportDayC);
+  }
+  CHECK(site.rig.dark == 1 && site.rig.stillDark == 8 && site.rig.back == 0);
+  CHECK(site.rig.watch.alert() && site.panel.status() == STATUS_NO_SUN);
+}
+
+// The panel is dead until noon, and repaired then.
+static Sample repairedAtNoonDay(uint32_t minute) {
+  if (minute < 720) return kDead;
+  return minute < 1020 ? kSun : kNight;
+}
+
+// Days without any sun stay the alarm's, also once the alarm is over: a panel that was dead for
+// three days and is repaired at noon has a short day behind it, and is not one that drops out.
+static void testRepairedAtNoonEndToEnd() {
+  Site site;
+  for (int i = 0; i < 6; ++i) {
+    site.day(healthyDay);
+  }
+  for (int i = 0; i < 3; ++i) {
+    site.day(deadDay);
+    CHECK(site.lastChanges == 0);
+  }
+  CHECK(site.texts == 3);
+  CHECK(site.panel.status() == STATUS_NO_SUN && site.panel.darkHours == 79);
+  site.day(repairedAtNoonDay);
+  CHECK(site.texts == 4);
+  CHECK_TEXT(site.lastText, "Silas: sun on the solar panel again after 91 h (panel 18.5V, battery 13.6V).");
+  // The day of the repair had half the usual sun, and the two before it none: the alarm told of
+  // those, and no email says "dropping out" on the day the panel is back.
+  CHECK(site.panel.strip.newest()->sunMin == 300);
+  CHECK(site.panel.strip.usualSunMin() == 600);
+  CHECK(site.lastChanges == 0);
+  CHECK(site.panel.status() == STATUS_OK && site.panel.darkHours == 0 && site.panel.owed == 0);
+  for (int i = 0; i < 5; ++i) {
+    site.day(healthyDay);
+    CHECK(site.lastChanges == 0);
+    CHECK(site.panel.status() == STATUS_OK);
+  }
+  CHECK(site.texts == 4);
+}
+
+// A client whose daily report is made at noon: sun for the five hours before each report and for
+// the five after it.
+static Sample noonReportDay(uint32_t minute) { return minute < 300 || minute >= 1140 ? kSun : kNight; }
+
+// One day without sun between days with sun, at such a client. The time without steady sun is
+// that day's 24 hours and the ten minutes it takes the sun to be steady after it, which stays
+// under the alarm's 26 hours. The day does not count toward a dropping out either (noSteadySun()).
+// So no alert tells of it: the daily email's line and the badge do, until the next report. Two
+// such days in a row are the alarm's. (With the report at night the nights before and after a
+// single day make up the hours, and the alarm comes 19 hours into it: testDeadPanelEndToEnd().)
+static void testOneDarkDayWithReportsAtNoonEndToEnd() {
+  Site site;
+  for (int i = 0; i < 6; ++i) {
+    site.day(noonReportDay);
+    CHECK(site.panel.status() == STATUS_OK);
+  }
+  CHECK(site.texts == 0 && site.panel.strip.newest()->sunMin == 600);
+  CHECK(site.rig.watch.darkSec() == 0);
+  site.day(deadDay);
+  CHECK(site.texts == 0 && !site.rig.watch.alert() && site.rig.events() == 0);
+  CHECK(site.rig.watch.darkSec() == 24 * kHourSec);
+  CHECK(site.panel.strip.newest()->sunMin == 0 && site.panel.strip.newest()->seenMin == 1440);
+  CHECK(site.lastChanges == 0 && site.panel.owed == 0 && site.panel.darkHours == 0);
+  CHECK(site.panel.status() == STATUS_DARK_DAY);
+  char text[ATTENTION_TEXT_MAX];
+  CHECK(describeAttention(site.panel, text, sizeof(text)));
+  CHECK_TEXT(text, "no sun on the solar panel in the last day (it read 0.2 V at most)");
+  // The sun is steady again ten minutes into the next day: nothing was said, and nothing is.
+  site.day(noonReportDay);
+  CHECK(site.texts == 0 && site.rig.events() == 0 && site.lastChanges == 0);
+  CHECK(site.panel.status() == STATUS_OK && site.panel.owed == 0);
+  CHECK(!describeAttention(site.panel, text, sizeof(text)));
+  for (int i = 0; i < 3; ++i) {
+    site.day(noonReportDay);
+    CHECK(site.texts == 0 && site.lastChanges == 0 && site.panel.status() == STATUS_OK);
+  }
+  // Two such days in a row: the alarm comes 26 hours after the last steady sun, two hours into
+  // the second.
+  site.day(deadDay);
+  CHECK(site.texts == 0 && site.panel.status() == STATUS_DARK_DAY);
+  site.day(deadDay);
+  CHECK(site.texts == 1 && site.rig.dark == 1);
+  CHECK_TEXT(site.lastText, "Silas: no sun on the solar panel for 26 h: it read 0.2V at most (battery 12.6V). "
+                            "Check for snow, then its fuse, breaker and cable.");
+  CHECK(site.panel.status() == STATUS_NO_SUN && site.panel.darkHours == 48);
+  CHECK(site.lastChanges == 0);
+}
+
+// The client's flash copy as the client sketch makes it: at the day's end, at an event, and
+// every 6 hours since the last copy or the start (PANEL_DAY_SAVE_INTERVAL_MS). A restart has the
+// watch as its last copy had it. The panel is dead from the end of a healthy day, and the client
+// restarts every `upMinutes` (0: never). The minutes of polls until the alarm, 0 when it has not
+// come after `maxMinutes`.
+static unsigned minutesUntilDarkAlarm(unsigned upMinutes, unsigned maxMinutes) {
+  Rig rig;
+  rig.start(kNight);
+  runDay(rig, healthyDay);
+  rig.watch.finishDay();
+  JsonDocument saved;
+  writeState(rig.watch, saved.to<JsonObject>());
+  unsigned sinceCopy = 0;
+  unsigned up = 0;
+  for (unsigned minute = 1; minute <= maxMinutes; ++minute) {
+    rig.run(kDead, 1);
+    if (rig.dark != 0) {
+      return minute;
+    }
+    ++sinceCopy;
+    ++up;
+    if (minute % 1440 == 0) {
+      rig.watch.finishDay();
+    }
+    if (minute % 1440 == 0 || sinceCopy >= 360) {
+      saved.clear();
+      writeState(rig.watch, saved.to<JsonObject>());
+      sinceCopy = 0;
+    }
+    if (upMinutes != 0 && up >= upMinutes) {
+      Rig next(rig.nowMs % 1000);
+      CHECK(readState(saved.as<JsonObjectConst>(), &next.watch));
+      rig = next;
+      rig.start(kDead);
+      up = 0;
+      sinceCopy = 0;
+    }
+  }
+  return 0;
+}
+
+static void testRestartsEndToEnd() {
+  // Without a restart the alarm comes 26 hours after the last steady sun, which was 7 hours
+  // before the healthy day's end: 19 hours of polls into the dead panel's time.
+  CHECK(minutesUntilDarkAlarm(0, 10 * 1440) == 19 * 60);
+  // A client that restarts every 8 hours (a flat battery cycling) loses the 2 hours since its
+  // copy each time: the alarm still comes, later by what the restarts lose.
+  CHECK(minutesUntilDarkAlarm(480, 10 * 1440) == 23 * 60);
+  // One that restarts every 5 hours never makes the copy of the 6 hours. It keeps what the day's
+  // end copied: of each day the time since the restart before the report. The alarm comes on the
+  // sixth day, 4 hours into it. (Its days are not judged by the server either: polls cover under
+  // 20 hours of each, as far as the copies have them.)
+  CHECK(minutesUntilDarkAlarm(300, 10 * 1440) == 5 * 1440 + 4 * 60);
+  // And one that restarts every hour keeps of each day the hour before the report: the restart
+  // of that minute comes after the day's end has made its copy. An hour a day on top of the 7
+  // hours brings the alarm in the first hour of the nineteenth day, and not in the ten days of
+  // the runs above. (With restarts that fall earlier before the report, less of each day is
+  // kept, and the alarm comes later still.)
+  CHECK(minutesUntilDarkAlarm(60, 10 * 1440) == 0);
+  CHECK(minutesUntilDarkAlarm(60, 18 * 1440) == 0);
+  CHECK(minutesUntilDarkAlarm(60, 30 * 1440) == 18 * 1440 + 60);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Sun at single polls
+// ---------------------------------------------------------------------------------------------
+
+static void testSunMinutes() {
+  // Minutes go to the nearest, and any sun at all is a minute of it at the least.
+  CHECK(minutesOf(0) == 0 && minutesOf(29) == 0 && minutesOf(30) == 1 && minutesOf(89) == 1 && minutesOf(90) == 2);
+  CHECK(sunMinutesOf(0) == 0);
+  CHECK(sunMinutesOf(1) == 1);
+  CHECK(sunMinutesOf(29) == 1);
+  CHECK(sunMinutesOf(30) == 1);
+  CHECK(sunMinutesOf(89) == 1);
+  CHECK(sunMinutesOf(90) == 2);
+  CHECK(sunMinutesOf(36749) == 612);
+  CHECK(sunMinutesOf(0xFFFFFFFFUL) == minutesOf(0xFFFFFFFFUL));
+
+  // The day of the daily report: a second of sun is a minute of it, and none is none.
+  Day day;
+  memset(&day, 0, sizeof(day));
+  day.seenSec = 86400;
+  day.sunSec = 1;
+  day.panelMaxV = 18.5f;
+  char text[128];
+  {
+    JsonDocument doc;
+    writeDay(day, false, 0, doc.to<JsonObject>());
+    serializeJson(doc, text, sizeof(text));
+    CHECK_TEXT(text, "{\"seen\":1440,\"sun\":1,\"vMax\":18.5,\"wMax\":0}");
+    day.sunSec = 29;
+    writeDay(day, false, 0, doc.to<JsonObject>());
+    CHECK(doc["sun"].as<int>() == 1);
+    day.sunSec = 0;
+    writeDay(day, false, 0, doc.to<JsonObject>());
+    CHECK(doc["sun"].as<int>() == 0);
+  }
+  // Never more sun than time, which the server's reader refuses: of a day that polls covered
+  // for under half a minute, whatever its sun, and of one they covered for a minute.
+  const uint32_t kSeen[] = {0, 1, 29, 30, 59, 60, 89, 90, 149};
+  for (size_t i = 0; i < sizeof(kSeen) / sizeof(kSeen[0]); ++i) {
+    for (uint32_t sun = 0; sun <= kSeen[i]; ++sun) {
+      day.seenSec = kSeen[i];
+      day.sunSec = sun;
+      JsonDocument doc;
+      writeDay(day, false, 0, doc.to<JsonObject>());
+      CHECK(doc["sun"].as<uint32_t>() <= doc["seen"].as<uint32_t>());
+      CHECK(doc["seen"].as<uint32_t>() == minutesOf(kSeen[i]));
+      CHECK(doc["sun"].as<uint32_t>() == (sunMinutesOf(sun) < minutesOf(kSeen[i]) ? sunMinutesOf(sun) : minutesOf(kSeen[i])));
+      DayMark mark;
+      uint16_t dark = 0;
+      CHECK(readDay(doc.as<JsonObjectConst>(), 5, &mark, &dark));
+    }
+  }
+  day.seenSec = 29;
+  day.sunSec = 29;
+  {
+    JsonDocument doc;
+    writeDay(day, false, 0, doc.to<JsonObject>());
+    CHECK(doc["seen"].as<int>() == 0 && doc["sun"].as<int>() == 0);
+  }
+
+  // The alarm: a second of sun is "sunM" 1, and without any the note has no "sunM".
+  Change change;
+  change.event = EVENT_DARK;
+  change.darkSec = 26 * kHourSec;
+  change.panelMaxV = 18.5f;
+  const uint32_t kSun[] = {1, 10, 25, 29, 30, 89};
+  for (size_t i = 0; i < sizeof(kSun) / sizeof(kSun[0]); ++i) {
+    change.sunSec = kSun[i];
+    JsonDocument doc;
+    CHECK(writeAlert(change, doc.to<JsonObject>()));
+    serializeJson(doc, text, sizeof(text));
+    CHECK_TEXT(text, "{\"alert\":\"panel_dark\",\"h\":26,\"avMax\":18.5,\"sunM\":1}");
+  }
+  change.sunSec = 90;
+  {
+    JsonDocument doc;
+    CHECK(writeAlert(change, doc.to<JsonObject>()));
+    CHECK(doc["sunM"].as<int>() == 2);
+  }
+  change.sunSec = 0;
+  {
+    JsonDocument doc;
+    CHECK(writeAlert(change, doc.to<JsonObject>()));
+    serializeJson(doc, text, sizeof(text));
+    CHECK_TEXT(text, "{\"alert\":\"panel_dark\",\"h\":26,\"avMax\":18.5}");
+  }
+}
+
+// The text the server makes of an alarm, through the note's text as it goes through Notehub.
+static void alarmText(const Change &change, const Sample &atPoll, char *out, size_t size) {
+  JsonDocument note;
+  note["bv"] = tenths(atPoll.batteryVolts);
+  note["av"] = tenths(atPoll.panelVolts);
+  CHECK(writeAlert(change, note.as<JsonObject>()));
+  char wire[256];
+  serializeJson(note, wire, sizeof(wire));
+  JsonDocument received;
+  CHECK(deserializeJson(received, wire) == DeserializationError::Ok);
+  Alert alert;
+  CHECK(readAlert(received.as<JsonObjectConst>(), &alert));
+  describeAlert(alert, "Silas", received["bv"] | 0.0f, received["av"] | (float)NAN, out, size);
+}
+
+static void testSunAtPollsThatStandForNoTime() {
+  char text[SMS_TEXT_MAX];
+  const Sample bright = sampleOf(13.6f, 19.0f, 3.0f);
+
+  // An RS-485 link that works by night and brings one poll in twenty by day. The polls of the
+  // day come 20 minutes apart, so each stands for no time: no steady sun is seen, the 14 hours
+  // of the night before stay, and 12 hours into the next night the alarm comes. Every one of
+  // the day's polls read sun on the panel, and the alarm says so: "no sun ... part of it may
+  // have failed" would send someone to change a panel that reads 19 V and charges at 3 A.
+  Rig rig;
+  rig.start(kNight);
+  rig.run(kNight, 14 * 60);
+  rig.every(20 * kMinuteMs, bright, 30);
+  CHECK(rig.watch.darkSec() == 14 * kHourSec);
+  CHECK(rig.watch.today().seenSec == 14 * kHourSec);
+  CHECK(rig.watch.today().sunSec == 30);
+  CHECK(rig.watch.state().windowSunSec == 30);
+  rig.run(kNight, 12 * 60 - 1);
+  CHECK(rig.dark == 0);
+  rig.run(kNight, 1);
+  CHECK(rig.dark == 1);
+  CHECK(rig.last.darkSec == 26 * kHourSec);
+  CHECK(rig.last.sunSec == 30);
+  CHECK(near(rig.last.panelMaxV, 19.0, 1e-4));
+  alarmText(rig.last, kNight, text, sizeof(text));
+  CHECK_TEXT(text, "Silas: no steady sun on the solar panel for 26 h, only 1 min in bursts (battery 12.8V). "
+                   "Look for a loose or corroded connection.");
+  // The next day is the same, and the repeat says the same of it.
+  rig.run(kNight, 2 * 60);
+  rig.every(20 * kMinuteMs, bright, 30);
+  rig.run(kNight, 22 * 60 - 1);
+  CHECK(rig.stillDark == 0);
+  rig.run(kNight, 1);
+  CHECK(rig.stillDark == 1);
+  CHECK(rig.last.sunSec == 30);
+  alarmText(rig.last, kNight, text, sizeof(text));
+  CHECK_TEXT(text, "Silas: no steady sun on the solar panel for 50 h, only 1 min in bursts (battery 12.8V). "
+                   "Look for a loose or corroded connection.");
+
+  // One reading with sun, the first after 20 minutes without a poll, in the day before the
+  // alarm of a panel that is otherwise dead.
+  Rig once;
+  once.start(kNight);
+  once.run(kDead, 10 * 60);
+  once.after(20 * kMinuteMs, kSun);
+  CHECK(once.watch.state().windowSunSec == 1);
+  CHECK(once.watch.darkSec() == 10 * kHourSec);
+  once.run(kDead, 16 * 60 - 1);
+  CHECK(once.dark == 0);
+  once.run(kDead, 1);
+  CHECK(once.dark == 1);
+  CHECK(once.last.sunSec == 1);
+  CHECK(near(once.last.panelMaxV, 18.5, 1e-4));
+  alarmText(once.last, kDead, text, sizeof(text));
+  CHECK_TEXT(text, "Silas: no steady sun on the solar panel for 26 h, only 1 min in bursts (battery 12.6V). "
+                   "Look for a loose or corroded connection.");
+  // Without that reading the same panel is one without sun.
+  Rig never;
+  never.start(kNight);
+  never.run(kDead, 10 * 60);
+  never.after(20 * kMinuteMs, kDead);
+  never.run(kDead, 16 * 60);
+  CHECK(never.dark == 1);
+  CHECK(never.last.sunSec == 0);
+  alarmText(never.last, kDead, text, sizeof(text));
+  CHECK_TEXT(text, "Silas: no sun on the solar panel for 26 h: it read 0.2V at most (battery 12.6V). "
+                   "Check for snow, then its fuse, breaker and cable.");
+
+  // Polls 10 seconds apart, and one of them with sun: 10 seconds of it, under half a minute.
+  // And polls 25 seconds apart.
+  const uint32_t kApartMs[] = {10000UL, 25000UL};
+  for (size_t i = 0; i < 2; ++i) {
+    const uint32_t polls = 26UL * 3600000UL / kApartMs[i];
+    Rig fast;
+    fast.start(kNight);
+    fast.every(kApartMs[i], kDead, polls / 2);
+    fast.after(kApartMs[i], kSun);
+    fast.every(kApartMs[i], kDead, polls - polls / 2 - 2);
+    CHECK(fast.dark == 0);
+    fast.after(kApartMs[i], kDead);
+    CHECK(fast.dark == 1);
+    CHECK(fast.last.sunSec == kApartMs[i] / 1000UL);
+    alarmText(fast.last, kDead, text, sizeof(text));
+    CHECK_TEXT(text, "Silas: no steady sun on the solar panel for 26 h, only 1 min in bursts (battery 12.6V). "
+                     "Look for a loose or corroded connection.");
+  }
+
+  // The same for the day of the daily report, and for the daily email's line of it.
+  Rig day;
+  day.start(kNight);
+  day.run(kDead, 12 * 60);
+  day.after(20 * kMinuteMs, kSun);
+  day.run(kDead, 12 * 60);
+  CHECK(day.watch.today().seenSec == 24 * kHourSec && day.watch.today().sunSec == 1);
+  CHECK(day.events() == 0);
+  JsonDocument report;
+  writeDay(day.watch.today(), day.watch.alert(), day.watch.darkSec(), report.to<JsonObject>());
+  char wire[128];
+  serializeJson(report, wire, sizeof(wire));
+  CHECK_TEXT(wire, "{\"seen\":1440,\"sun\":1,\"vMax\":18.5,\"wMax\":32.6}");
+  DayMark mark;
+  uint16_t darkHours = 0;
+  CHECK(readDayText(wire, dayEnd(1), &mark, &darkHours));
+  ClientPanel panel;
+  memset(&panel, 0, sizeof(panel));
+  uint8_t changes = 0;
+  CHECK(panel.addDay(mark, darkHours, &changes));
+  CHECK(panel.status() == STATUS_DARK_DAY);
+  char line[ATTENTION_TEXT_MAX];
+  CHECK(describeAttention(panel, line, sizeof(line)));
+  CHECK_TEXT(line, "only 1 min of sun on the solar panel in the last day (it read 18.5 V at most)");
+  JsonDocument badge;
+  CHECK(writeStatus(panel, badge.to<JsonObject>()));
+  CHECK(badge["sun"].as<int>() == 1);
+
+  // Never more sun than time, in the day and in the alarm's day: the flash copy's reader goes
+  // by that. A day that begins with polls that stand for no time has seen nothing yet, ...
+  Rig gaps;
+  gaps.start(kSun);
+  gaps.every(20 * kMinuteMs, kSun, 5);
+  CHECK(gaps.watch.today().seenSec == 0 && gaps.watch.today().sunSec == 0);
+  // (That is the one case in which sun at a poll goes uncounted. When no later poll of the day
+  // shows any, the day is told as one without sun.)
+  {
+    Rig first;
+    first.start(kSun);
+    first.run(kDead, 24 * 60);
+    CHECK(first.watch.today().seenSec == 24 * kHourSec && first.watch.today().sunSec == 0);
+    JsonDocument told;
+    writeDay(first.watch.today(), first.watch.alert(), first.watch.darkSec(), told.to<JsonObject>());
+    CHECK(told["seen"].as<int>() == 1440 && told["sun"].as<int>() == 0);
+  }
+  // ... and after a minute of polls, sixty-one such polls are sixty seconds of sun.
+  gaps.run(kDead, 1);
+  gaps.every(20 * kMinuteMs, kSun, 59);
+  CHECK(gaps.watch.today().seenSec == 60 && gaps.watch.today().sunSec == 59);
+  gaps.every(20 * kMinuteMs, kSun, 2);
+  CHECK(gaps.watch.today().seenSec == 60 && gaps.watch.today().sunSec == 60);
+  {
+    JsonDocument doc;
+    writeState(gaps.watch, doc.to<JsonObject>());
+    Watch back;
+    CHECK(readState(doc.as<JsonObjectConst>(), &back));
+  }
+  // The alarm's day holds no more sun than the time without steady sun.
+  State full;
+  memset(&full, 0, sizeof(full));
+  full.day.seenSec = 3 * kHourSec;
+  full.day.sunSec = 2 * kHourSec;
+  full.darkSec = DARK_SETTLE_SEC;
+  full.windowSunSec = DARK_SETTLE_SEC - 1;
+  Rig window;
+  window.watch.restore(full);
+  window.start(kSun);
+  CHECK(window.watch.state().windowSunSec == DARK_SETTLE_SEC);
+  window.after(20 * kMinuteMs, kSun);
+  CHECK(window.watch.state().windowSunSec == DARK_SETTLE_SEC);
+  CHECK(window.watch.darkSec() == DARK_SETTLE_SEC);
+  CHECK(window.watch.today().sunSec == 2 * kHourSec + 2);
+  {
+    JsonDocument doc;
+    writeState(window.watch, doc.to<JsonObject>());
+    Watch back;
+    CHECK(readState(doc.as<JsonObjectConst>(), &back));
+    CHECK(back.state().windowSunSec == DARK_SETTLE_SEC);
+  }
+  // Before the alarm's day begins (two hours in), sun at such a poll is the day's alone.
+  State young;
+  memset(&young, 0, sizeof(young));
+  young.day.seenSec = kHourSec;
+  young.darkSec = DARK_SETTLE_SEC - 1;
+  Rig early;
+  early.watch.restore(young);
+  early.start(kSun);
+  CHECK(early.watch.state().windowSunSec == 0);
+  CHECK(early.watch.today().sunSec == 1);
+
+  // Polls that come less than a second apart: one with sun, in a second that is not full
+  // yet, is a second of sun all the same.
+  Rig quick;
+  quick.start(kDead);
+  quick.run(kDead, 1);
+  quick.after(400, kSun);
+  CHECK(quick.watch.today().seenSec == 60 && quick.watch.today().sunSec == 1);
+  quick.after(400, kDead);
+  quick.after(400, kDead);
+  CHECK(quick.watch.today().seenSec == 61 && quick.watch.today().sunSec == 1);
+}
+
+// ---------------------------------------------------------------------------------------------
+// The end of a long time without steady sun
+// ---------------------------------------------------------------------------------------------
+
+// Sun for a quarter of an hour, none for the next, all day.
+static Sample brokenDay(uint32_t minute) {
+  return minute >= 420 && minute < 1020 && ((minute - 420) / 15) % 2 == 0 ? kSun : kNight;
+}
+
+static void testEndedLongDark() {
+  CHECK(!endedLongDark(0, 0));
+  CHECK(!endedLongDark(60, 0));
+  CHECK(!endedLongDark(DARK_SETTLE_SEC - 1, 0));
+  CHECK(endedLongDark(DARK_SETTLE_SEC, 0));
+  CHECK(endedLongDark(DARK_ALERT_SEC, 0));
+  CHECK(endedLongDark(0xFFFFFFFFUL, 0));
+  CHECK(!endedLongDark(DARK_SETTLE_SEC, 1));
+  CHECK(!endedLongDark(DARK_SETTLE_SEC, DARK_SETTLE_SEC + 60));
+  CHECK(!endedLongDark(DARK_ALERT_SEC, DARK_ALERT_SEC));
+  CHECK(!endedLongDark(0xFFFFFFFFUL, 0xFFFFFFFFUL));
+
+  // Healthy days: once a day, at the poll that makes the morning's sun steady, and that poll
+  // gives no event. The flash copy written then holds no time without sun.
+  Rig rig;
+  rig.start(kNight);
+  unsigned ended = 0;
+  for (int d = 0; d < 7; ++d) {
+    for (uint32_t minute = 0; minute < 1440; ++minute) {
+      const uint32_t before = rig.watch.darkSec();
+      rig.nowMs += kMinuteMs;
+      const Change change = rig.poll(healthyDay(minute));
+      if (endedLongDark(before, rig.watch.darkSec())) {
+        ++ended;
+        CHECK(minute == 430);
+        CHECK(change.event == EVENT_NONE);
+        CHECK(before >= 7 * kHourSec);
+        JsonDocument doc;
+        writeState(rig.watch, doc.to<JsonObject>());
+        CHECK(doc["dark"].as<uint32_t>() == 0 && doc["dSun"].as<uint32_t>() == 0);
+      }
+    }
+    rig.watch.finishDay();
+  }
+  CHECK(ended == 7);
+  CHECK(rig.events() == 0);
+
+  // Broken weather ends a time without steady sun twenty times a day. Only the first of them,
+  // the night's, is a long one.
+  Rig broken;
+  broken.start(kNight);
+  unsigned long ends = 0;
+  ended = 0;
+  for (int d = 0; d < 3; ++d) {
+    for (uint32_t minute = 0; minute < 1440; ++minute) {
+      const uint32_t before = broken.watch.darkSec();
+      broken.nowMs += kMinuteMs;
+      broken.poll(brokenDay(minute));
+      if (before > 0 && broken.watch.darkSec() == 0) {
+        ++ends;
+      }
+      if (endedLongDark(before, broken.watch.darkSec())) {
+        ++ended;
+        CHECK(minute == 430);
+      }
+    }
+    broken.watch.finishDay();
+  }
+  CHECK(ends == 60);
+  CHECK(ended == 3);
+
+  // With the alarm on, the poll that brings the sun back is one of them too.
+  Rig dead;
+  dead.start(kNight);
+  dead.run(kDead, 30 * 60);
+  CHECK(dead.dark == 1);
+  dead.run(kSun, 10);
+  const uint32_t before = dead.watch.darkSec();
+  CHECK(before == 30 * kHourSec + 600);
+  dead.run(kSun, 1);
+  CHECK(dead.back == 1);
+  CHECK(endedLongDark(before, dead.watch.darkSec()));
+}
+
+// ---------------------------------------------------------------------------------------------
+// A full table of panels
+// ---------------------------------------------------------------------------------------------
+
+static void testGivesWay() {
+  // The panel heard of longest ago gives way to a client the table does not hold only when the
+  // server had not heard of it for 48 hours before that client's note.
+  ClientPanel held;
+  memset(&held, 0, sizeof(held));
+  addDay(held, 0, 600);
+  CHECK(lastHeard(held) == dayEnd(0));
+  CHECK(!givesWayTo(held, dayEnd(0)));
+  CHECK(!givesWayTo(held, dayEnd(0) + 1));
+  CHECK(!givesWayTo(held, dayEnd(1)));
+  CHECK(!givesWayTo(held, dayEnd(0) + FRESH_SEC));
+  CHECK(givesWayTo(held, dayEnd(0) + FRESH_SEC + 1));
+  CHECK(givesWayTo(held, dayEnd(30)));
+  // Never to a note from before it was last heard of, nor to one without a time.
+  CHECK(!givesWayTo(held, dayEnd(0) - 1));
+  CHECK(!givesWayTo(held, dayEnd(0) - FRESH_SEC - 1));
+  CHECK(!givesWayTo(held, 1));
+  CHECK(!givesWayTo(held, 0));
+  // What its client said of the alarm after the day counts as heard, as for lastHeard().
+  held.say(dayEnd(0) + 3UL * kHourSec, 27);
+  CHECK(!givesWayTo(held, dayEnd(0) + FRESH_SEC + 1));
+  CHECK(!givesWayTo(held, dayEnd(0) + 3UL * kHourSec + FRESH_SEC));
+  CHECK(givesWayTo(held, dayEnd(0) + 3UL * kHourSec + FRESH_SEC + 1));
+  // Its days count as heard too, where the server's file says less of the alarm than of them.
+  ClientPanel days;
+  memset(&days, 0, sizeof(days));
+  addDay(days, 0, 600);
+  days.saidAt = dayEnd(0) - 5UL * kDaySec;
+  CHECK(lastHeard(days) == dayEnd(0));
+  CHECK(!givesWayTo(days, dayEnd(0) + FRESH_SEC));
+  CHECK(givesWayTo(days, dayEnd(0) + FRESH_SEC + 1));
+  // A panel with nothing in it gives way to any note with a time.
+  ClientPanel nothing;
+  memset(&nothing, 0, sizeof(nothing));
+  CHECK(givesWayTo(nothing, dayEnd(0)));
+  CHECK(!givesWayTo(nothing, 0));
+  CHECK(!givesWayTo(nothing, FRESH_SEC));
+  CHECK(givesWayTo(nothing, FRESH_SEC + 1));
+  // The times do not wrap.
+  ClientPanel last;
+  memset(&last, 0, sizeof(last));
+  last.say(0xFFFFFFFFUL, 0);
+  CHECK(!givesWayTo(last, 0xFFFFFFFFUL));
+  CHECK(!givesWayTo(last, 5));
+  ClientPanel first;
+  memset(&first, 0, sizeof(first));
+  first.say(5, 0);
+  CHECK(givesWayTo(first, 0xFFFFFFFFUL));
+  // It is the rule of fresh(): a panel gives way at the time from which the daily email leaves
+  // it out and the site page shows its badge as old.
+  ClientPanel one;
+  memset(&one, 0, sizeof(one));
+  addDay(one, 0, 600);
+  for (long offset = -3 * (long)kDaySec; offset <= 3 * (long)kDaySec; offset += 1800) {
+    const uint32_t at = (uint32_t)((long)dayEnd(0) + offset);
+    CHECK(givesWayTo(one, at) == !fresh(one, (double)at));
+  }
+  CHECK(givesWayTo(one, dayEnd(0) + FRESH_SEC + 1) && !fresh(one, (double)(dayEnd(0) + FRESH_SEC + 1)));
+  CHECK(!givesWayTo(one, dayEnd(0) + FRESH_SEC) && fresh(one, (double)(dayEnd(0) + FRESH_SEC)));
+}
+
+// ---------------------------------------------------------------------------------------------
+// A panel that drops out from the start
+// ---------------------------------------------------------------------------------------------
+
+static void testDroppingOutFromTheStart() {
+  // The dropping out is told against the panel's own usual day, which takes five judged days
+  // with sun. Three good days before the short ones are enough: with the second short day there
+  // are five, and the good ones are still the middle of them.
+  ClientPanel three;
+  memset(&three, 0, sizeof(three));
+  for (int day = 0; day < 3; ++day) {
+    CHECK(addDay(three, day, 600) == 0);
+  }
+  CHECK(addDay(three, 3, 240) == 0);
+  CHECK(three.strip.usualSunMin() == 0);  // four days: nothing is usual yet
+  CHECK(addDay(three, 4, 240) == CHANGE_DROP_BEGAN);
+  CHECK(three.usualSunMin == 600);
+  // "With sun" is half an hour of it or more (DARK_DAY_SUN_MIN). Short days with that much
+  // still make up the five ...
+  ClientPanel half;
+  memset(&half, 0, sizeof(half));
+  for (int day = 0; day < 3; ++day) {
+    CHECK(addDay(half, day, 600) == 0);
+  }
+  CHECK(addDay(half, 3, 30) == 0);
+  CHECK(addDay(half, 4, 30) == CHANGE_DROP_BEGAN);
+  CHECK(half.usualSunMin == 600);
+  // ... and short days with less do not: after three or four good days there is never a usual
+  // figure, and nothing is said of such a panel, however long it lasts. Its days show as days
+  // without sun, in the daily email's line and the page's badge. (With under 10 minutes a day
+  // the client's alarm tells of it; with 10 to 29 the alarm stays off when 10 of them come in
+  // a row.)
+  for (int good = 3; good <= 4; ++good) {
+    for (int sun = 10; sun <= 29; sun += 19) {
+      ClientPanel little;
+      memset(&little, 0, sizeof(little));
+      for (int day = 0; day < good; ++day) {
+        CHECK(addDay(little, day, 600) == 0);
+      }
+      for (int day = good; day < good + 30; ++day) {
+        CHECK(addDay(little, day, (uint16_t)sun) == 0);
+        CHECK(little.status() == STATUS_DARK_DAY);
+        CHECK(little.owed == 0);
+        CHECK(little.strip.usualSunMin() == 0);
+      }
+    }
+  }
+  // After five good days it is said, with the second short day.
+  ClientPanel five;
+  memset(&five, 0, sizeof(five));
+  for (int day = 0; day < 5; ++day) {
+    CHECK(addDay(five, day, 600) == 0);
+  }
+  CHECK(addDay(five, 5, 20) == 0);
+  CHECK(five.status() == STATUS_DARK_DAY);
+  CHECK(addDay(five, 6, 20) == CHANGE_DROP_BEGAN);
+  CHECK(five.usualSunMin == 600);
+  CHECK(five.status() == STATUS_DARK_DAY);  // the badge of a day without sun stands before that of a dropping out
+
+  // Two good days are not. When there are five days the short ones are the middle of them, and
+  // are taken as usual from then on: nothing is said, however long it lasts.
+  ClientPanel two;
+  memset(&two, 0, sizeof(two));
+  CHECK(addDay(two, 0, 600) == 0);
+  CHECK(addDay(two, 1, 600) == 0);
+  for (int day = 2; day < 40; ++day) {
+    CHECK(addDay(two, day, 240) == 0);
+    CHECK(two.status() == STATUS_OK);
+    CHECK(two.owed == 0);
+  }
+  CHECK(two.strip.usualSunMin() == 240);
+
+  // A panel that is short from the first day the server hears of it is never told of either.
+  ClientPanel never;
+  memset(&never, 0, sizeof(never));
+  for (int day = 0; day < 40; ++day) {
+    CHECK(addDay(never, day, 240) == 0);
+    CHECK(never.status() == STATUS_OK);
+  }
+  // Without sun at all it is: by the daily email's line and the page's badge, day by day (and
+  // by the client's alarm, which needs none of this).
+  ClientPanel dark;
+  memset(&dark, 0, sizeof(dark));
+  for (int day = 0; day < 40; ++day) {
+    CHECK(addDay(dark, day, 0) == 0);
+    CHECK(dark.status() == STATUS_DARK_DAY);
+  }
+
+  // A client that was away for 20 days comes back with a panel that drops out: the good days
+  // from before are of another time and no longer usual, so this is a start like the first.
+  ClientPanel away;
+  memset(&away, 0, sizeof(away));
+  for (int day = 0; day < 10; ++day) {
+    CHECK(addDay(away, day, 600) == 0);
+  }
+  for (int day = 30; day < 60; ++day) {
+    CHECK(addDay(away, day, 240) == 0);
+    CHECK(away.status() == STATUS_OK);
+  }
+  // After 10 days away they still are (the two weeks up to the newest day hold enough of them),
+  // and the second short day says it.
+  ClientPanel shortly;
+  memset(&shortly, 0, sizeof(shortly));
+  for (int day = 0; day < 10; ++day) {
+    CHECK(addDay(shortly, day, 600) == 0);
+  }
+  CHECK(addDay(shortly, 20, 240) == 0);
+  CHECK(addDay(shortly, 21, 240) == CHANGE_DROP_BEGAN);
+  CHECK(shortly.usualSunMin == 600);
+}
+
+int main() {
+  testSunTest();
+  testFirstPollStandsForNoTime();
+  testEmptyDay();
+  testStepCap();
+  testMillisWrap();
+  testRemainderIsCarried();
+  testBadSamplesArePassedOver();
+  testReadingsNotTaken();
+  testDayFigures();
+  testDayCountsEverySunPoll();
+  testHealthyDaysNeverAlert();
+  testLongNightsAndShortDays();
+  testDarkAlertAndRepeats();
+  testStrayReadingsDoNotHideADeadPanel();
+  testNothingIsSaidDuringARunOfSun();
+  testOneReadingIsNotSteadySun();
+  testWindowVoltage();
+  testOutagesAreNotCounted();
+  testPollsFarApart();
+  testPollsThatFailBetween();
+  testFinishDayKeepsTheDarkTime();
+  testRunOfSunEndsWithTheDay();
+  testCountersDoNotWrap();
+  testStateRoundTrip();
+  testStateRejects();
+  testOwedEvent();
+  testWriteDay();
+  testWriteAlert();
+  testSizes();
+  testReadDay();
+  testJudging();
+  testSunMinutes();
+  testStripAdd();
+  testUsualSun();
+  testDroppingOut();
+  testDroppingPatterns();
+  testDroppingWindow();
+  testUsualWindow();
+  testDarkDaysAreNotDroppingOut();
+  testLateAndRepeatedDays();
+  testOwedAlert();
+  testSay();
+  testClientRoundTrip();
+  testClientRejects();
+  testClientLine();
+  testEmpty();
+  testClientLines();
+  testReadStateText();
+  testReadClientLineWithoutMemory();
+  testClientLinesWhole();
+  testNoteTime();
+  testFreshAndLastHeard();
+  testArrival();
+  testArrivalsWait();
+  testArrivalsInOrder();
+  testReportAndAlarmOfOneMinute();
+  testWriteStatus();
+  testReadAlert();
+  testAlertTexts();
+  testAttentionTexts();
+  testDeadPanelEndToEnd();
+  testReadingsNotTakenEndToEnd();
+  testDroppingPanelEndToEnd();
+  testTwentyMinutesADayEndToEnd();
+  testSunAcrossTheReportEndToEnd();
+  testRepairedAtNoonEndToEnd();
+  testOneDarkDayWithReportsAtNoonEndToEnd();
+  testRestartsEndToEnd();
+  testSunAtPollsThatStandForNoTime();
+  testEndedLongDark();
+  testGivesWay();
+  testDroppingOutFromTheStart();
+
+  printf("panel_day: %lu checks, %lu failures\n", gChecks, gFailures);
+  return gFailures == 0 ? 0 : 1;
+}
