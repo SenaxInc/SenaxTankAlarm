@@ -70,12 +70,61 @@ static inline const char *tankalarm_stored_name(TankAlarmStored stored) {
 #include <cerrno>
 
 // ============================================================================
+// Opening a stored file to read it
+// ============================================================================
+
+/**
+ * Opens a stored file for a loader: tankalarm_posix_fopen_saved() (the file,
+ * or its .tmp when the file is not there), after a look at the file with
+ * stat() whose own answer is not what the loader goes by.
+ *
+ * Why the look: LittleFS v1, the Opta's file system, notes which bytes of the
+ * flash its read buffer holds before it reads them, and keeps the note when
+ * the read fails. The call that met the failure answers with its error. The
+ * next call that looks into the folder can then take the buffer's old bytes
+ * for the start of the folder's first block, and it answers, with no error,
+ * from the folder as it was one change earlier, or from a folder that ends
+ * after its first file. In such an answer a file that is there is "not there"
+ * (ENOENT), or is what it was one save earlier. That call reads the flash
+ * anew on its way, so the call after it is answered from the folder as it is.
+ *
+ * A loader that took such a "not there" for "nothing was saved" would let the
+ * next save write over the file. So the open that a loader goes by is never
+ * the first look into the folder after a call that may have failed: a look
+ * comes before it. When the look itself fails, nothing is opened (the open
+ * would be that first look), and the file counts as not read.
+ *
+ * (Found by running LittleFS's own code on a PC, with a read of the flash
+ * failing at each place in turn. Not seen on a board.)
+ *
+ * @param path  The file's path (e.g., "/fs/contacts_config.json")
+ * @param mode  An fopen() mode that reads ("r" or "rb")
+ * @return The open file, or nullptr. errno is then ENOENT only when neither
+ *         the file nor its .tmp is there. With any other value it cannot be
+ *         told whether the file is there, or it is there and did not open:
+ *         the file was not read.
+ */
+static inline FILE *tankalarm_posix_fopen_stored(const char *path, const char *mode) {
+  const int seen = tankalarm_posix_path_state(path);
+  if (seen < 0) {
+    return nullptr;  // with the look's error in errno, which is not ENOENT
+  }
+  FILE *fp = tankalarm_posix_fopen_saved(path, mode);
+  if (fp == nullptr && errno == ENOENT && seen == 1) {
+    // The look found the file and the open did not: one of the two answers is wrong.
+    errno = EIO;
+  }
+  return fp;
+}
+
+// ============================================================================
 // Reading a stored file whole
 // ============================================================================
 
 /**
  * Reads a file that tankalarm_posix_write_file_atomic() writes (the file, or
- * its .tmp when the file is not there) whole into memory.
+ * its .tmp when the file is not there) whole into memory. It is opened with
+ * tankalarm_posix_fopen_stored().
  *
  * @param path      The file's path (e.g., "/fs/contacts_config.json")
  * @param maxBytes  The most the caller takes. A larger file is not read.
@@ -93,13 +142,13 @@ static inline TankAlarmStored tankalarm_posix_read_saved(const char *path, size_
   *outText = nullptr;
   *outLen = 0;
 
-  FILE *fp = tankalarm_posix_fopen_saved(path, "rb");
+  FILE *fp = tankalarm_posix_fopen_stored(path, "rb");
   if (fp == nullptr) {
     if (errno == ENOENT) {
       return TANKALARM_STORED_NONE;  // neither the file nor its .tmp is there
     }
     tankalarm_posix_log_error("read_saved:fopen", path);
-    Serial.print(F("Stored file is there and does not open; left as it is: "));
+    Serial.print(F("Stored file did not open, or could not be looked for; left as it is: "));
     Serial.println(path);
     return TANKALARM_STORED_UNREAD;
   }
@@ -189,7 +238,12 @@ static inline bool tankalarm_posix_set_aside(const char *path, const char *suffi
   memcpy(asidePath, path, pathLen);
   memcpy(asidePath + pathLen, suffix, suffixLen + 1);
 
-  const int file = tankalarm_posix_path_state(path);
+  // What the two looks below say is acted on (a file that is "not there" is written anew, a
+  // .tmp beside the file is removed), and the first look into the folder after a call that
+  // failed can be wrong: see tankalarm_posix_fopen_stored(). So a look whose own answer is
+  // not used comes first.
+  const int looked = tankalarm_posix_path_state(asidePath);
+  const int file = (looked >= 0) ? tankalarm_posix_path_state(path) : -1;
   const int tmp = (file >= 0) ? tankalarm_posix_path_state(tmpPath) : -1;
   if (file < 0 || tmp < 0) {
     Serial.print(F("Cannot tell whether it or its .tmp is there, so it is not moved aside: "));
@@ -214,8 +268,9 @@ static inline bool tankalarm_posix_set_aside(const char *path, const char *suffi
 
   if (rename(from, asidePath) != 0) {
     tankalarm_posix_log_error("set_aside:rename", from);
-    // A rename that moved it and failed after that has still moved it.
-    if (tankalarm_posix_path_state(from) != 0) {
+    // A rename that moved it and failed after that has still moved it. Whether it did is
+    // looked at twice: the first look after the failed rename is the one that can be wrong.
+    if (tankalarm_posix_path_state(asidePath) < 0 || tankalarm_posix_path_state(from) != 0) {
       Serial.print(F("Could not be moved aside, so nothing is written: "));
       Serial.println(path);
       return false;

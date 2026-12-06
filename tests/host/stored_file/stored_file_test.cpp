@@ -14,6 +14,13 @@
 // go through the wrappers below, which can make them fail. The files themselves are real, in a folder of the
 // test's own.
 //
+// After every failure they make, the wrappers also do what the Opta's file system (LittleFS v1)
+// can do after a failed read: the next look into the folder, by stat() or by an open, says "not
+// there", whatever is there (fault::lookLies). The code under test has to stand that everywhere:
+// no test asks for it. A file opened to read on such a look, and a remove, a rename or an open
+// to write made on one (on LittleFS it would be made from a stale folder, and could undo the
+// change before it), are counted, and the counts must stay 0 (see main()).
+//
 //   stored_file_test <folder>     writes its files into <folder>, which it makes
 
 #include <errno.h>
@@ -57,6 +64,16 @@ int stats = 0;           // calls counted, so that "nothing was touched" can be 
 int removes = 0;
 int renames = 0;
 int opensToWrite = 0;
+int opensToRead = 0;
+bool lookLies = false;   // the next stat() or open answers "not there" (ENOENT), whatever is there
+int looksLied = 0;       // ... so many did, since reset()
+std::vector<std::string> calls;  // "stat <path>", "open <path>", "remove <path>", "rename <path>", in order
+// Never reset: what must not happen in any test.
+int opensOnALie = 0;     // a file opened to read as the first look after a failed call
+int changesOnALie = 0;   // a remove, a rename or an open to write as the first look after a failed call
+
+// A call was made to fail: the folder's next answer is not to be trusted.
+void failed() { lookLies = true; }
 
 void reset() {
   statPath.clear();
@@ -82,38 +99,75 @@ void reset() {
   removes = 0;
   renames = 0;
   opensToWrite = 0;
+  opensToRead = 0;
+  lookLies = false;
+  looksLied = 0;
+  calls.clear();
 }
 
 }  // namespace fault
 
 static int test_stat(const char *path, struct stat *st) {
   ++fault::stats;
+  fault::calls.push_back(std::string("stat ") + path);
   if (!fault::statPath.empty() && fault::statPath == path && fault::stats > fault::statFailsAfter) {
     errno = fault::statErrno;
+    if (errno != ENOENT) {
+      fault::failed();
+    }
+    return -1;
+  }
+  if (fault::lookLies) {
+    fault::lookLies = false;
+    ++fault::looksLied;
+    errno = ENOENT;
     return -1;
   }
   return stat(path, st);
 }
 
 static FILE *test_fopen(const char *path, const char *mode) {
+  const bool writing = strchr(mode, 'w') != nullptr || strchr(mode, 'a') != nullptr || strchr(mode, '+') != nullptr;
+  fault::calls.push_back(std::string("open ") + path);
   if (!fault::fopenPath.empty() && fault::fopenPath == path) {
     errno = fault::fopenErrno;
+    if (errno != ENOENT) {
+      fault::failed();
+    }
     return nullptr;
   }
-  if (strchr(mode, 'w') != nullptr || strchr(mode, 'a') != nullptr || strchr(mode, '+') != nullptr) {
+  if (writing) {
     ++fault::opensToWrite;
+    if (fault::lookLies) {
+      fault::lookLies = false;
+      ++fault::changesOnALie;
+    }
+    return fopen(path, mode);
+  }
+  ++fault::opensToRead;
+  if (fault::lookLies) {
+    fault::lookLies = false;
+    ++fault::looksLied;
+    ++fault::opensOnALie;
+    errno = ENOENT;
+    return nullptr;
   }
   return fopen(path, mode);
 }
 
 static size_t test_fread(void *buf, size_t size, size_t count, FILE *fp) {
   const size_t got = fread(buf, size, count, fp);
-  return (fault::freadShort && got > 0) ? got - 1 : got;
+  if (fault::freadShort && got > 0) {
+    fault::failed();
+    return got - 1;
+  }
+  return got;
 }
 
 static long test_ftell(FILE *fp) {
   if (fault::ftellFails) {
     errno = EIO;
+    fault::failed();
     return -1;
   }
   if (fault::ftellSaysZero) {
@@ -127,6 +181,7 @@ static int test_fseek(FILE *fp, long offset, int whence) {
   ++fault::fseeks;
   if (fault::fseekFails || fault::fseeks == fault::fseekFailAt) {
     errno = EIO;
+    fault::failed();
     return -1;
   }
   return fseek(fp, offset, whence);
@@ -137,6 +192,7 @@ static int test_fgetc(FILE *fp) {
   if (fault::fgetcFails) {
     fault::fgetcFailed = true;
     errno = EIO;
+    fault::failed();
     return EOF;
   }
   return fgetc(fp);
@@ -148,22 +204,35 @@ static void *test_malloc(size_t size) { return fault::mallocFails ? nullptr : ma
 
 static int test_remove(const char *path) {
   ++fault::removes;
+  fault::calls.push_back(std::string("remove ") + path);
   if (fault::removesFail) {
     errno = EIO;
+    fault::failed();
     return -1;
+  }
+  if (fault::lookLies) {
+    fault::lookLies = false;
+    ++fault::changesOnALie;
   }
   return remove(path);
 }
 
 static int test_rename(const char *from, const char *to) {
   ++fault::renames;
+  fault::calls.push_back(std::string("rename ") + from);
   if (fault::renamesFail) {
     errno = EIO;
+    fault::failed();
     return -1;
+  }
+  if (fault::lookLies) {
+    fault::lookLies = false;
+    ++fault::changesOnALie;
   }
   const int renamed = rename(from, to);
   if (renamed == 0 && fault::renameMovesThenFails) {
     errno = EIO;
+    fault::failed();
     return -1;
   }
   return renamed;
@@ -533,6 +602,144 @@ static void testReadFails(const std::string &path) {
   CHECK(got.text == "kept");
 }
 
+static void testReadLooksFirst(const std::string &path) {
+  // The file is looked at before it is opened, and its .tmp is tried when it is not there.
+  clear(path);
+  put(path, "kept");
+  Loaded got = load(path, 100);
+  CHECK(got.stored == TANKALARM_STORED_READ);
+  CHECK(fault::calls.size() == 2);
+  CHECK(fault::calls[0] == "stat " + path);
+  CHECK(fault::calls[1] == "open " + path);
+
+  clear(path);
+  got = load(path, 100);
+  CHECK(got.stored == TANKALARM_STORED_NONE);
+  CHECK(fault::calls.size() == 3);
+  CHECK(fault::calls[0] == "stat " + path);
+  CHECK(fault::calls[1] == "open " + path);
+  CHECK(fault::calls[2] == "open " + path + ".tmp");
+
+  // The look fails: nothing is opened (that open would be the first look after a failed call,
+  // which the file system can answer with "not there"), and the file counts as not read.
+  // Whatever the error, and with none told too.
+  const int errors[] = {EIO, ENODEV, ENOMEM, EACCES, 0};
+  for (int err : errors) {
+    clear(path);
+    put(path, "kept");
+    fault::statPath = path;
+    fault::statErrno = err;
+    got = load(path, 100);
+    CHECK(got.stored == TANKALARM_STORED_UNREAD);
+    CHECK(!got.gaveText);
+    CHECK(got.len == 0);
+    CHECK(fault::stats == 1);
+    CHECK(fault::opensToRead == 0);
+    CHECK(fault::opensToWrite == 0);
+    CHECK(Serial.printed.find("did not open, or could not be looked for") != std::string::npos);
+    fault::reset();
+    CHECK(contents(path) == "kept");
+  }
+  // ... also where nothing is saved: that is not known then.
+  clear(path);
+  fault::statPath = path;
+  fault::statErrno = EIO;
+  got = load(path, 100);
+  CHECK(got.stored == TANKALARM_STORED_UNREAD);
+  CHECK(fault::opensToRead == 0);
+  fault::reset();
+
+  // The look found the file, and the open says it is not there: one of the two is wrong, so
+  // this is not "nothing was saved".
+  clear(path);
+  put(path, "kept");
+  fault::fopenPath = path;
+  fault::fopenErrno = ENOENT;
+  got = load(path, 100);
+  CHECK(got.stored == TANKALARM_STORED_UNREAD);
+  CHECK(!got.gaveText);
+  CHECK(fault::calls.size() == 3);
+  CHECK(fault::calls[2] == "open " + path + ".tmp");
+  fault::reset();
+  CHECK(contents(path) == "kept");
+  // The look found no file and the open finds none, nor a .tmp: nothing was saved.
+  clear(path);
+  fault::fopenPath = path;
+  fault::fopenErrno = ENOENT;
+  got = load(path, 100);
+  CHECK(got.stored == TANKALARM_STORED_NONE);
+  fault::reset();
+}
+
+static void testReadAfterFailedCall(const std::string &path) {
+  // A call before this one failed, so the folder's next answer is "not there", whatever is
+  // there. The reader's look takes that answer, and the reader does not go by it.
+  clear(path);
+  put(path, "kept");
+  fault::failed();
+  Loaded got = load(path, 100);
+  CHECK(got.stored == TANKALARM_STORED_READ);
+  CHECK(got.text == "kept");
+  CHECK(fault::looksLied == 1);
+  CHECK(fault::opensToRead == 1);
+
+  clear(path);
+  put(path + ".tmp", "only copy");
+  fault::failed();
+  got = load(path, 100);
+  CHECK(got.stored == TANKALARM_STORED_READ);
+  CHECK(got.text == "only copy");
+
+  clear(path);
+  fault::failed();
+  got = load(path, 100);
+  CHECK(got.stored == TANKALARM_STORED_NONE);
+  CHECK(fault::looksLied == 1);
+
+  // A try that failed, and the next try: it reads the file. ("Nothing was saved" there would
+  // let the next save write over it.) Whichever call of the first try it was that failed.
+  for (int which = 0; which < 6; ++which) {
+    clear(path);
+    put(path, "kept");
+    switch (which) {
+      case 0: fault::statPath = path; fault::statErrno = EIO; break;
+      case 1: fault::fopenPath = path; fault::fopenErrno = EIO; break;
+      case 2: fault::ftellFails = true; break;
+      case 3: fault::fseekFails = true; break;
+      case 4: fault::freadShort = true; break;
+      default: fault::fgetcFails = true; break;
+    }
+    got = load(path, 100);
+    CHECK(got.stored == TANKALARM_STORED_UNREAD);
+    CHECK(fault::lookLies);
+    // The trouble is over; what it left behind in the file system is not.
+    fault::statPath.clear();
+    fault::fopenPath.clear();
+    fault::ftellFails = false;
+    fault::fseekFails = false;
+    fault::freadShort = false;
+    fault::fgetcFails = false;
+    fault::fgetcFailed = false;
+    got = load(path, 100);
+    CHECK(got.stored == TANKALARM_STORED_READ);
+    CHECK(got.text == "kept");
+    CHECK(fault::looksLied == 1);
+    CHECK(!fault::lookLies);
+  }
+
+  // The same for a file that is only in its .tmp.
+  clear(path);
+  put(path + ".tmp", "only copy");
+  fault::fopenPath = path + ".tmp";
+  fault::fopenErrno = EIO;
+  got = load(path, 100);
+  CHECK(got.stored == TANKALARM_STORED_UNREAD);
+  fault::fopenPath.clear();
+  got = load(path, 100);
+  CHECK(got.stored == TANKALARM_STORED_READ);
+  CHECK(got.text == "only copy");
+}
+
 // --- tankalarm_posix_set_aside() --------------------------------------------------------------
 
 static void testSetAsideFile(const std::string &path) {
@@ -597,6 +804,20 @@ static void testSetAsideNothingThere(const std::string &path) {
 }
 
 static void testSetAsideCannotTell(const std::string &path) {
+  // The look that comes before the two that count fails: the first of those would be the one
+  // that cannot be trusted, so nothing is looked at further, and nothing is moved.
+  clear(path);
+  put(path, "old bytes");
+  fault::statPath = path + ".bad";
+  fault::statErrno = EIO;
+  CHECK(!tankalarm_posix_set_aside(path.c_str(), ".bad"));
+  CHECK(fault::stats == 1);
+  CHECK(fault::renames == 0);
+  CHECK(fault::removes == 0);
+  fault::reset();
+  CHECK(contents(path) == "old bytes");
+  CHECK(!exists(path + ".bad"));
+
   // Whether the file is there cannot be told.
   clear(path);
   put(path, "old bytes");
@@ -661,12 +882,91 @@ static void testSetAsideRenameFails(const std::string &path) {
   fault::renamesFail = true;
   fault::statPath = path;
   fault::statErrno = EIO;
-  fault::statFailsAfter = 2;  // the two looks before the rename work, the one after it does not
+  fault::statFailsAfter = 4;  // the looks before the rename work, and the first after it; the next does not
   CHECK(!tankalarm_posix_set_aside(path.c_str(), ".bad"));
   CHECK(fault::renames == 1);
-  CHECK(fault::stats == 3);
+  CHECK(fault::stats == 5);
   fault::reset();
   CHECK(contents(path) == "old bytes");
+  // ... and so when the first look after it fails: the second is not made.
+  clear(path);
+  put(path, "old bytes");
+  fault::renamesFail = true;
+  fault::statPath = path + ".bad";
+  fault::statErrno = EIO;
+  fault::statFailsAfter = 3;
+  CHECK(!tankalarm_posix_set_aside(path.c_str(), ".bad"));
+  CHECK(fault::renames == 1);
+  CHECK(fault::stats == 4);
+  fault::reset();
+  CHECK(contents(path) == "old bytes");
+
+  // The first look after a rename that failed is not the one that tells whether the file was
+  // moved (the file system can say "not there" then): it was not moved, and nothing is written.
+  clear(path);
+  put(path, "old bytes");
+  fault::renamesFail = true;
+  CHECK(!tankalarm_posix_set_aside(path.c_str(), ".bad"));
+  CHECK(fault::looksLied == 1);
+  CHECK(fault::calls.size() == 6);
+  CHECK(fault::calls[3] == "rename " + path);
+  CHECK(fault::calls[4] == "stat " + path + ".bad");
+  CHECK(fault::calls[5] == "stat " + path);
+  fault::reset();
+  CHECK(contents(path) == "old bytes");
+}
+
+static void testSetAsideAfterFailedCall(const std::string &path) {
+  // A call before this one failed, so the folder's next answer is "not there", whatever is
+  // there. The helper's first look takes that answer, and does not go by it: the file is moved
+  // (taken for "nothing is there", it would stay, and the next save would write over it).
+  clear(path);
+  put(path, "old bytes");
+  fault::failed();
+  CHECK(tankalarm_posix_set_aside(path.c_str(), ".unread"));
+  CHECK(fault::looksLied == 1);
+  CHECK(fault::calls.size() == 4);
+  CHECK(fault::calls[0] == "stat " + path + ".unread");
+  CHECK(fault::calls[1] == "stat " + path);
+  CHECK(fault::calls[2] == "stat " + path + ".tmp");
+  CHECK(fault::calls[3] == "rename " + path);
+  CHECK(!exists(path));
+  CHECK(contents(path + ".unread") == "old bytes");
+
+  // The same with a .tmp beside the file, and with the .tmp alone.
+  clear(path);
+  put(path, "old bytes");
+  put(path + ".tmp", "half a sa");
+  fault::failed();
+  CHECK(tankalarm_posix_set_aside(path.c_str(), ".bad"));
+  CHECK(!exists(path));
+  CHECK(!exists(path + ".tmp"));
+  CHECK(contents(path + ".bad") == "old bytes");
+
+  clear(path);
+  put(path + ".tmp", "only copy");
+  fault::failed();
+  CHECK(tankalarm_posix_set_aside(path.c_str(), ".bad"));
+  CHECK(!exists(path + ".tmp"));
+  CHECK(contents(path + ".bad") == "only copy");
+  CHECK(fault::removes == 0);
+
+  // Nothing is there: so it says, after the look that does not count.
+  clear(path);
+  fault::failed();
+  CHECK(tankalarm_posix_set_aside(path.c_str(), ".bad"));
+  CHECK(fault::stats == 3);
+  CHECK(fault::renames == 0);
+  CHECK(fault::removes == 0);
+
+  // An older copy that was moved aside before is no reason not to look: it is replaced.
+  clear(path);
+  put(path + ".unread", "older");
+  put(path, "newer");
+  fault::failed();
+  CHECK(tankalarm_posix_set_aside(path.c_str(), ".unread"));
+  CHECK(contents(path + ".unread") == "newer");
+  CHECK(!exists(path));
 }
 
 static void testSetAsideReplacesOlder(const std::string &path) {
@@ -1051,6 +1351,8 @@ int main(int argc, char **argv) {
   testReadFromLoneTmp(path);
   testReadDoesNotOpen(path);
   testReadFails(path);
+  testReadLooksFirst(path);
+  testReadAfterFailedCall(path);
 
   testSetAsideFile(path);
   testSetAsideFileWithTmp(path);
@@ -1058,6 +1360,7 @@ int main(int argc, char **argv) {
   testSetAsideNothingThere(path);
   testSetAsideCannotTell(path);
   testSetAsideRenameFails(path);
+  testSetAsideAfterFailedCall(path);
   testSetAsideReplacesOlder(path);
   testSetAsideBadNames(path);
 
@@ -1071,6 +1374,11 @@ int main(int argc, char **argv) {
 
   testMount();
   testNames();
+
+  // In no test above was a file opened to read, or the folder changed, as the first look after
+  // a call that had failed: a look came in between every time.
+  CHECK(fault::opensOnALie == 0);
+  CHECK(fault::changesOnALie == 0);
 
   clear(path);
   if (failures != 0) {

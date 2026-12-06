@@ -8817,7 +8817,11 @@ static bool saveHotTierSnapshot() {
     return false;
   }
 
-  mkdir("/fs/history", 0777);
+  // The folder is made when it is not there, after a look: a change of the folder that is the
+  // first call after one that failed can undo the change before it (LittleFS v1).
+  if (tankalarm_posix_path_state("/fs/history") == 0) {
+    mkdir("/fs/history", 0777);
+  }
   bool ok = serverWriteFileAtomic("/fs/history/hot_tier.json", buf, jsonLen);
   if (ok) {
     gStored[STORE_HOT_TIER] = TANKALARM_STORED_READ;  // the file is what memory holds
@@ -17374,7 +17378,7 @@ static TankAlarmStored readClientConfigSnapshots() {
       return TANKALARM_STORED_NONE;
     }
     
-    FILE *file = tankalarm_posix_fopen_saved("/fs/client_config_cache.txt", "r");
+    FILE *file = tankalarm_posix_fopen_stored("/fs/client_config_cache.txt", "r");
     if (!file) {
       if (errno == ENOENT) {
         return TANKALARM_STORED_NONE;  // neither the cache nor its .tmp
@@ -18553,10 +18557,18 @@ static void handleArchivedClients(EthernetClient &client, const String &query) {
 static void storeNoteLoad(uint8_t store, TankAlarmStored found) {
   const TankAlarmStored before = gStored[store];
   gStored[store] = found;
+  const ServerStoreDef &def = kServerStores[store];
+#ifdef POSIX_FILE_IO_AVAILABLE
+  if (found == TANKALARM_STORED_UNREAD) {
+    // A read of the flash may have failed, and after that the file system can answer the next
+    // look into the folder wrongly (tankalarm_posix_fopen_stored()). The loaders here are made
+    // for that; what runs after them may not be. This look takes that answer.
+    (void)tankalarm_posix_path_state(def.path);
+  }
+#endif
   if (found == before) {
     return;  // said when it changed
   }
-  const ServerStoreDef &def = kServerStores[store];
   char msg[144];
   if (found == TANKALARM_STORED_UNREAD) {
     snprintf(msg, sizeof(msg),
@@ -19792,7 +19804,7 @@ static void recalculateCalibration(SensorCalibration *cal) {
   int tempCount = 0;
   
   #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
-    FILE *file = tankalarm_posix_fopen_saved("/fs/calibration_log.txt", "r");
+    FILE *file = tankalarm_posix_fopen_stored("/fs/calibration_log.txt", "r");
     if (!file) {
       if (mbedFS && errno != ENOENT) {
         // The log is there and did not open. That is not a sensor without entries: the
@@ -20266,7 +20278,7 @@ static TankAlarmStored readCalibrationData() {
     if (!mbedFS) {
       return TANKALARM_STORED_NONE;
     }
-    FILE *file = tankalarm_posix_fopen_saved("/fs/calibration_data.txt", "r");
+    FILE *file = tankalarm_posix_fopen_stored("/fs/calibration_data.txt", "r");
     if (!file) {
       if (errno == ENOENT) {
         return TANKALARM_STORED_NONE;  // neither the file nor its .tmp
