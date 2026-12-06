@@ -1,5 +1,7 @@
 # Host tests for TankAlarm-112025-Server-BluesOpta/TankAlarm_FlashSave.h: the one-step save,
-# the wait of a periodic save and the wait after a failed one.
+# the wait of a periodic save and the wait after a failed one. And a check of the server
+# sketch's text: the fields its two save functions write against the fields its two key
+# hashes read.
 #
 #   make -C tests/host/flash_save test      # the checks
 #   make -C tests/host/flash_save report    # erases per save and per day, as a table
@@ -7,9 +9,11 @@
 # The one-step save runs against LittleFS version 1 itself (littlefs1/, unchanged from
 # Mbed OS 6.17.0) on a flash chip in RAM. A second, small test (flash_save_posix_test.cpp)
 # runs it through the header's own I/O macros, as the Opta build has them, on files of this
-# PC. Builds each test twice, with ASan/UBSan at -O1 and plain at -O2, and runs all four; the
-# sanitizer build makes a shorter long run. The header needs no ArduinoJson; ARDUINOJSON_DIR
-# is accepted (CI passes it to every suite) but unused.
+# PC. A third (flash_save_fields_test.cpp) reads the sketch and fails for a saved field that
+# is neither read by its file's key hash nor named there as a reading. Builds each test twice,
+# with ASan/UBSan at -O1 and plain at -O2, and runs all six; the sanitizer build makes a
+# shorter long run. The header needs no ArduinoJson; ARDUINOJSON_DIR is accepted (CI passes
+# it to every suite) but unused.
 
 # Paths are resolved from this Makefile's location, so the suite runs from any directory.
 SUITE_DIR  := $(patsubst %/,%,$(dir $(abspath $(lastword $(MAKEFILE_LIST)))))
@@ -39,16 +43,25 @@ DEPS     := $(SRC) $(SUITE_DIR)/lfs1_chip.h $(SERVER_DIR)/TankAlarm_FlashSave.h 
 POSIX_SRC  := $(SUITE_DIR)/flash_save_posix_test.cpp
 POSIX_DEPS := $(POSIX_SRC) $(SERVER_DIR)/TankAlarm_FlashSave.h
 
+# The sketch is read when the test runs, not when it is built: its path is compiled in.
+FIELDS_SRC  := $(SUITE_DIR)/flash_save_fields_test.cpp
+SKETCH      := $(SERVER_DIR)/TankAlarm-112025-Server-BluesOpta.ino
+FIELDS_DEFS := -DSERVER_SKETCH='"$(SKETCH)"'
+
 TEST_SAN := $(BUILD_DIR)/flash_save_test_san
 TEST_O2  := $(BUILD_DIR)/flash_save_test_o2
 POSIX_SAN := $(BUILD_DIR)/flash_save_posix_test_san
 POSIX_O2  := $(BUILD_DIR)/flash_save_posix_test_o2
+FIELDS_SAN := $(BUILD_DIR)/flash_save_fields_test_san
+FIELDS_O2  := $(BUILD_DIR)/flash_save_fields_test_o2
 
 .PHONY: test report all clean
 
-all: $(POSIX_SAN) $(POSIX_O2) $(TEST_SAN) $(TEST_O2)
+all: $(FIELDS_SAN) $(FIELDS_O2) $(POSIX_SAN) $(POSIX_O2) $(TEST_SAN) $(TEST_O2)
 
-test: $(POSIX_SAN) $(POSIX_O2) $(TEST_SAN) $(TEST_O2)
+test: $(FIELDS_SAN) $(FIELDS_O2) $(POSIX_SAN) $(POSIX_O2) $(TEST_SAN) $(TEST_O2)
+	$(FIELDS_SAN)
+	$(FIELDS_O2)
 	$(POSIX_SAN)
 	$(POSIX_O2)
 	$(TEST_SAN)
@@ -56,6 +69,14 @@ test: $(POSIX_SAN) $(POSIX_O2) $(TEST_SAN) $(TEST_O2)
 
 report: $(TEST_O2)
 	$(TEST_O2) report
+
+$(FIELDS_SAN): $(FIELDS_SRC)
+	@mkdir -p $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) $(SANITIZE) $(FIELDS_DEFS) $(FIELDS_SRC) -o $@
+
+$(FIELDS_O2): $(FIELDS_SRC)
+	@mkdir -p $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) $(OPTIMIZE) $(FIELDS_DEFS) $(FIELDS_SRC) -o $@
 
 $(POSIX_SAN): $(POSIX_DEPS)
 	@mkdir -p $(BUILD_DIR)

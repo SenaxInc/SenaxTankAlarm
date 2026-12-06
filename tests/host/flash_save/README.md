@@ -1,6 +1,6 @@
 # flash_save
 
-Host tests for `TankAlarm-112025-Server-BluesOpta/TankAlarm_FlashSave.h`, which lets the server save the files it writes on its own schedule with fewer flash erases.
+Host tests for `TankAlarm-112025-Server-BluesOpta/TankAlarm_FlashSave.h`, which lets the server save the files it writes on its own schedule with fewer flash erases. One more test reads the server sketch itself and holds two of its lists of fields against each other.
 
 ```bash
 make -C tests/host/flash_save test      # the checks, about a minute
@@ -40,7 +40,16 @@ A flash block is usually rated for about 100,000 erases. That figure is the one 
 
 `flash_save_posix_test.cpp` runs the one-step save through the header's own I/O macros, as the Opta build has them, on files of the PC. It pins the flags of the open: a file that is there is written whole, also when the new contents are shorter, and a file that is not there is not made.
 
-Each test is built twice, with ASan and UBSan at `-O1` and plain at `-O2`, and all four programs run. The sanitizer build makes a shorter long run of power cuts.
+`flash_save_fields_test.cpp` reads the text of the server sketch. Two functions of the sketch decide what may not wait: a change of a field that `sensorRegistryKeyHash()` or `clientMetadataKeyHash()` reads is saved at the next 5-minute save. Two others decide what is saved: `saveSensorRegistry()` and `saveClientMetadataCache()`. Each pair names its fields in two places. A field that is added to a save function and not to its hash would wait like a reading when it changes, up to an hour in the registry and up to six in the metadata, and a restart in that time would take the change back without a sign. The test fails:
+
+- for a saved field that its hash does not read and that the test does not name as a reading. The message says what to decide: a field that a restart must not take back (a name, a setting, an alarm state, a time that a decision goes by) goes into the hash, and one that the client's next report brings again goes into the test's list of readings;
+- for a field that a hash reads and that is not saved, and for a reading that a hash reads;
+- when a client's supply voltage or its signal bars are read by the hash other than as "known or not" (their values are readings);
+- when a save function or a hash no longer gets its record the way the test reads it, or hands the record on to another function. The test then has to be taught the new shape.
+
+It cannot tell whether a field was sorted rightly, only that it was sorted. A reading that the test names and the sketch does not save is no fault (`readingEpoch` is pull request 332's).
+
+Each test is built twice, with ASan and UBSan at `-O1` and plain at `-O2`, and all six programs run. The sanitizer build makes a shorter long run of power cuts.
 
 ## What the report shows
 
@@ -59,4 +68,4 @@ One FTPS backup of 11 files saved the marker file 405 times on master (1,013 era
 
 - Nothing in this suite runs on an Opta. How the real chip fails when a block is worn is not known. In the tests, a block that no longer takes a program makes LittleFS move the folder to fresh blocks, and the file system goes on.
 - After a program error or a read error from the chip, LittleFS version 1 can be left unable to go on until the next restart, with any way of saving. `flash_save_test.cpp` says where (`afterFault`). The tests look at what is on the chip at that point, which is what the restart finds.
-- The sketch's own code around the header (which files are saved in one step, what counts as a reading, which report may not wait, which of its routines save without asking the gate, the counters in `/api/system-status`) is not part of this suite.
+- The sketch's own code around the header (which files are saved in one step, which report may not wait, which of its routines save without asking the gate, the counters in `/api/system-status`) is not part of this suite. Of what counts as a reading, only the two lists of fields are checked, as said above.

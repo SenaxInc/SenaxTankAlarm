@@ -1491,7 +1491,9 @@ static const char *const kOneStepSaveFiles[] = {
 // their names and kinds, alarms, the text-message limits and snoozes. The readings (level,
 // mA, volts, the time of the last report, the 24-hour comparison) are left out: when only
 // those changed, the periodic save may wait (FLASH_REGISTRY_READINGS_SAVE_MS), unless a
-// report ended a long silence (sensorRegistryBehind() below).
+// report ended a long silence (sensorRegistryBehind() below). Every field that
+// saveSensorRegistry() saves is read here or is one of those readings: tests/host/flash_save
+// (flash_save_fields_test.cpp) holds the two lists against each other.
 static uint32_t sensorRegistryKeyHash() {
   flashsave::Hash h;
   for (uint8_t i = 0; i < gSensorRecordCount; ++i) {
@@ -1537,7 +1539,8 @@ static bool sensorRegistryBehind() {
 // readings (FLASH_METADATA_READINGS_SAVE_MS): the clients' reports bring them again. A
 // location comes only when it is asked for, so one that a restart took back would stay
 // wrong, and a new one does not wait. The time of a location is a reading, and so is its
-// weather grid: a cache that is looked up again when it is missing.
+// weather grid: a cache that is looked up again when it is missing. The same test holds this
+// list against what saveClientMetadataCache() saves.
 static uint32_t clientMetadataKeyHash() {
   flashsave::Hash h;
   for (uint8_t i = 0; i < gClientMetadataCount; ++i) {
@@ -16770,6 +16773,9 @@ static void saveSensorRegistry() {
     for (uint8_t i = 0; i < gSensorRecordCount; ++i) {
       const SensorRecord &rec = gSensorRecords[i];
       if (rec.clientUid[0] == '\0') continue;
+      // A field that is saved here and that sensorRegistryKeyHash() does not read waits like
+      // a reading when it alone changes (FLASH_REGISTRY_READINGS_SAVE_MS). A new field is one
+      // or the other: tests/host/flash_save fails until that is said.
       JsonObject obj = arr.add<JsonObject>();
       obj["c"] = rec.clientUid;
       obj["k"] = rec.sensorIndex;
@@ -16958,6 +16964,9 @@ static void saveClientMetadataCache() {
     for (uint8_t i = 0; i < gClientMetadataCount; ++i) {
       const ClientMetadata &meta = gClientMetadata[i];
       if (meta.clientUid[0] == '\0') continue;
+      // A field that is saved here and that clientMetadataKeyHash() does not read waits like
+      // a reading when it alone changes (FLASH_METADATA_READINGS_SAVE_MS). A new field is one
+      // or the other: tests/host/flash_save fails until that is said.
       JsonObject obj = arr.add<JsonObject>();
       obj["c"] = meta.clientUid;
       if (meta.vinVoltage > 0.0f) {
