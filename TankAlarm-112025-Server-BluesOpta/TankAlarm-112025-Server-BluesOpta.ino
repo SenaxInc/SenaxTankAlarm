@@ -1569,6 +1569,17 @@ static bool flashSaveTried(flashsave::Retry &retry, bool ok) {
   return flashsave::retryResult(retry, ok, (uint32_t)millis());
 }
 
+// saveConfig() calls this when it has saved. loop() is not the only one that saves the
+// configuration: the settings page, the step before an FTP backup, a first login and a new
+// time for the daily report save at once. Whoever saved, the wait after a failed try of
+// loop()'s is over. Kept by loop()'s own tries alone, the wait outlived such a save: a
+// change made after it (a new PIN, which the page is told is updated) stayed unsaved for
+// the rest of FLASH_SAVE_RETRY_MS, and a restart in that time brought the old PIN back.
+// A save from elsewhere that fails changes nothing here: the wait counts from loop()'s try.
+static void flashConfigSaveWorked() {
+  gConfigSaveRetry = flashsave::Retry();
+}
+
 // For loop(), right before its periodic saves: true when the save of the sensor registry
 // should wait, with gSensorRegistryDirty lowered for the periodic block. loop() raises
 // the flag again right after the block. The time is millis() of this moment and not
@@ -5268,7 +5279,8 @@ void loop() {
   }
 
   if (gConfigDirty) {
-    // A save that failed is tried again after FLASH_SAVE_RETRY_MS, not at every pass
+    // A save that failed is tried again after FLASH_SAVE_RETRY_MS, not at every pass (or
+    // at the next pass once a save from elsewhere has worked: flashConfigSaveWorked())
     if (flashSaveTryDue(gConfigSaveRetry) &&
         flashSaveTried(gConfigSaveRetry, saveConfig(gConfig))) {
       gConfigDirty = false;
@@ -5913,6 +5925,7 @@ static bool saveConfig(const ServerConfig &cfg) {
       Serial.println(F("Failed to write server config"));
       return false;
     }
+    flashConfigSaveWorked();
     return true;
   #else
     String jsonStr;
@@ -5926,6 +5939,7 @@ static bool saveConfig(const ServerConfig &cfg) {
       Serial.println(F("Failed to write server config"));
       return false;
     }
+    flashConfigSaveWorked();
     return true;
   #endif
 #else
