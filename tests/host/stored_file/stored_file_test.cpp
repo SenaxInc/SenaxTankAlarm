@@ -650,7 +650,8 @@ static void testReadLooksFirst(const std::string &path) {
   fault::reset();
 
   // The look found the file, and the open says it is not there: one of the two is wrong, so
-  // this is not "nothing was saved".
+  // this is not "nothing was saved". The .tmp is not asked: beside a file it is a save that
+  // never took the file's place.
   clear(path);
   put(path, "kept");
   fault::fopenPath = path;
@@ -658,10 +659,47 @@ static void testReadLooksFirst(const std::string &path) {
   got = load(path, 100);
   CHECK(got.stored == TANKALARM_STORED_UNREAD);
   CHECK(!got.gaveText);
-  CHECK(fault::calls.size() == 3);
-  CHECK(fault::calls[2] == "open " + path + ".tmp");
+  CHECK(fault::calls.size() == 2);
+  CHECK(fault::calls[0] == "stat " + path);
+  CHECK(fault::calls[1] == "open " + path);
+  CHECK(Serial.printed.find("did not open, or could not be looked for") != std::string::npos);
   fault::reset();
   CHECK(contents(path) == "kept");
+  // ... with such a .tmp beside it: a save cut short, a whole one, an empty one. None of them
+  // is read for the file. (The empty one would be "nothing was saved", and the next save
+  // would write over the file.)
+  const char *const leftovers[] = {"half a sa", "a whole save that never took its place", ""};
+  for (const char *leftover : leftovers) {
+    clear(path);
+    put(path, "kept");
+    put(path + ".tmp", leftover);
+    fault::fopenPath = path;
+    fault::fopenErrno = ENOENT;
+    got = load(path, 100);
+    CHECK(got.stored == TANKALARM_STORED_UNREAD);
+    CHECK(!got.gaveText);
+    CHECK(got.len == 0);
+    CHECK(fault::calls.size() == 2);
+    CHECK(fault::opensToRead == 0);  // the one open that was tried is the one made to fail
+    CHECK(fault::opensToWrite == 0);
+    fault::reset();
+    CHECK(contents(path) == "kept");
+    CHECK(contents(path + ".tmp") == leftover);
+    // The same file reads once the open answers again, and the .tmp stays out of it.
+    got = load(path, 100);
+    CHECK(got.stored == TANKALARM_STORED_READ);
+    CHECK(got.text == "kept");
+  }
+  // Any other error of that open: unread too, and the .tmp is not asked either.
+  clear(path);
+  put(path, "kept");
+  put(path + ".tmp", "half a sa");
+  fault::fopenPath = path;
+  fault::fopenErrno = EIO;
+  got = load(path, 100);
+  CHECK(got.stored == TANKALARM_STORED_UNREAD);
+  CHECK(fault::calls.size() == 2);
+  fault::reset();
   // The look found no file and the open finds none, nor a .tmp: nothing was saved.
   clear(path);
   fault::fopenPath = path;
@@ -689,6 +727,19 @@ static void testReadAfterFailedCall(const std::string &path) {
   got = load(path, 100);
   CHECK(got.stored == TANKALARM_STORED_READ);
   CHECK(got.text == "only copy");
+
+  // The look says "not there" of a file that has a .tmp beside it: the file is read, since it
+  // is asked for before its .tmp.
+  clear(path);
+  put(path, "kept");
+  put(path + ".tmp", "half a sa");
+  fault::failed();
+  got = load(path, 100);
+  CHECK(got.stored == TANKALARM_STORED_READ);
+  CHECK(got.text == "kept");
+  CHECK(fault::looksLied == 1);
+  CHECK(fault::calls.size() == 2);
+  CHECK(fault::calls[1] == "open " + path);
 
   clear(path);
   fault::failed();

@@ -74,9 +74,9 @@ static inline const char *tankalarm_stored_name(TankAlarmStored stored) {
 // ============================================================================
 
 /**
- * Opens a stored file for a loader: tankalarm_posix_fopen_saved() (the file,
- * or its .tmp when the file is not there), after a look at the file with
- * stat() whose own answer is not what the loader goes by.
+ * Opens a stored file for a loader, after a look at the file with stat(): the
+ * file when the look found it, and otherwise what tankalarm_posix_fopen_saved()
+ * opens (the file, or its .tmp when the file is not there).
  *
  * Why the look: LittleFS v1, the Opta's file system, notes which bytes of the
  * flash its read buffer holds before it reads them, and keeps the note when
@@ -97,6 +97,11 @@ static inline const char *tankalarm_stored_name(TankAlarmStored stored) {
  * (Found by running LittleFS's own code on a PC, with a read of the flash
  * failing at each place in turn. Not seen on a board.)
  *
+ * When the look found the file, the file alone is opened. A .tmp beside a file
+ * is a save that never took the file's place: it can be cut short, or empty.
+ * Should the open then say "not there", one of the two answers is wrong, and
+ * the file counts as not read: its .tmp is not read in its place.
+ *
  * @param path  The file's path (e.g., "/fs/contacts_config.json")
  * @param mode  An fopen() mode that reads ("r" or "rb")
  * @return The open file, or nullptr. errno is then ENOENT only when neither
@@ -109,8 +114,14 @@ static inline FILE *tankalarm_posix_fopen_stored(const char *path, const char *m
   if (seen < 0) {
     return nullptr;  // with the look's error in errno, which is not ENOENT
   }
-  FILE *fp = tankalarm_posix_fopen_saved(path, mode);
-  if (fp == nullptr && errno == ENOENT && seen == 1) {
+  if (seen == 0) {
+    // Not there, by a look: the file after all, or its .tmp when that is its only copy.
+    return tankalarm_posix_fopen_saved(path, mode);
+  }
+  // The look found the file. tankalarm_posix_fopen_saved() would go on to the .tmp if this
+  // open said "not there", and a .tmp beside a file is not the file.
+  FILE *fp = fopen(path, mode);
+  if (fp == nullptr && errno == ENOENT) {
     // The look found the file and the open did not: one of the two answers is wrong.
     errno = EIO;
   }
