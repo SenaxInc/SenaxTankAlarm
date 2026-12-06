@@ -417,7 +417,7 @@ try {
     to: 'ops@example.com', subject: 'Daily Sensor Summary - 2026-12-04', id: 'dev:1-1796371200-17',
     sensors: silas,
     panels: [
-      { client: 'dev:2', site: 'Silas', text: 'no sun on the solar panel for 31 h' },
+      { client: 'dev:2', site: 'Silas', text: 'no steady sun on the solar panel for 31 h' },
       { client: 'dev:4', text: 'the solar panel drops out: sun on it for 4.4 h in the last day, 13.8 h is usual' },
     ],
   })), 'ok');
@@ -425,7 +425,7 @@ try {
     silasLevels,
     '',
     'Solar panels:',
-    'Silas: no sun on the solar panel for 31 h',
+    'Silas: no steady sun on the solar panel for 31 h',
     'dev:4: the solar panel drops out: sun on it for 4.4 h in the last day, 13.8 h is usual',
   ].join('\n'));
   checkEq('(t) empty panels ok', br.post(routed('ev-1501', {
@@ -447,10 +447,10 @@ try {
   // A server without a level to report still has panels to name: a client whose only notes were
   // solar alarms has no sensor record. The lines are readable then too, and not the note's JSON.
   const panels = [
-    { client: 'dev:2', site: 'Silas', text: 'no sun on the solar panel for 31 h' },
+    { client: 'dev:2', site: 'Silas', text: 'no steady sun on the solar panel for 31 h' },
     { client: 'dev:4', text: 'no sun on the solar panel in the last day (it read 0.4 V at most)' },
   ];
-  const panelLines = ['Solar panels:', 'Silas: no sun on the solar panel for 31 h',
+  const panelLines = ['Solar panels:', 'Silas: no steady sun on the solar panel for 31 h',
                       'dev:4: no sun on the solar panel in the last day (it read 0.4 V at most)'];
   checkEq('(t) panels with no levels ok', br.post(routed('ev-1503', {
     to: 'ops@example.com', subject: 'Daily Sensor Summary', id: 'dev:1-1796371380-20', sensors: [], panels: panels,

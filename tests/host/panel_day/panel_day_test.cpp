@@ -411,6 +411,87 @@ static void testStepCap() {
   CHECK(odd.watch.today().seenSec == 1050 + 12600);
   odd.after(900000UL, kNight);
   CHECK(odd.watch.today().seenSec == 1050 + 12600 + 900);
+  // A client says how far apart its polls come before every poll, also when that has not
+  // changed (notePanelPoll()). That is no stop, and nothing starts over with it: what is left
+  // over of a second is kept, the time without steady sun adds up to the alarm, and a run of
+  // sun runs on to steady sun.
+  Rig asClient;
+  asClient.start(kNight);
+  for (int poll = 0; poll < 4; ++poll) {
+    asClient.watch.setPollInterval(kMinuteMs);
+    asClient.after(60500UL, kNight);
+  }
+  CHECK(asClient.watch.today().seenSec == 242);  // four times 60.5 s
+  for (int poll = 0; poll < 26 * 60; ++poll) {
+    asClient.watch.setPollInterval(kMinuteMs);
+    asClient.after(kMinuteMs, kDead);
+  }
+  CHECK(asClient.dark == 1 && asClient.watch.alert() && asClient.watch.darkSec() == 242 + 26 * kHourSec);
+  for (int poll = 0; poll < 10; ++poll) {
+    asClient.watch.setPollInterval(kMinuteMs);
+    asClient.after(kMinuteMs, kSun);
+  }
+  CHECK(asClient.back == 0 && asClient.watch.alert());
+  asClient.watch.setPollInterval(kMinuteMs);
+  asClient.after(kMinuteMs, kSun);  // ten minutes after the run's first poll
+  CHECK(asClient.back == 1 && !asClient.watch.alert());
+  // What the client says can also be another spacing than at the poll before, with no stop: it
+  // names the spacing of its power state (solarPollSpacingMs()), and that state changes while
+  // the polls go on. Nothing starts over with that either. Here the battery recovers as the sun
+  // comes back: the run's first two polls are the last of those that came 5 minutes apart, the
+  // polls after them come a minute apart, and the sun is steady 10 minutes after the run's first
+  // poll: the 5 minutes that the run had before the change count, and so does the half second
+  // that was left over then.
+  Rig shifts;
+  shifts.start(kNight);
+  for (int poll = 0; poll < 26 * 12; ++poll) {
+    shifts.watch.setPollInterval(300000UL);
+    shifts.after(300000UL, kDead);
+  }
+  CHECK(shifts.dark == 1 && shifts.watch.alert() && shifts.watch.darkSec() == 26 * kHourSec);
+  shifts.watch.setPollInterval(300000UL);
+  shifts.after(300500UL, kSun);  // the run's first poll: 300 s, and half a second left over
+  shifts.watch.setPollInterval(300000UL);
+  shifts.after(300000UL, kSun);  // 5 minutes of the run
+  shifts.watch.setPollInterval(kMinuteMs);
+  shifts.after(60500UL, kSun);   // 61 s, with what was left over: 6 minutes and a second
+  for (int poll = 0; poll < 3; ++poll) {
+    shifts.watch.setPollInterval(kMinuteMs);
+    shifts.after(kMinuteMs, kSun);
+  }
+  CHECK(shifts.back == 0 && shifts.watch.alert());  // 9 minutes and a second of the run
+  shifts.watch.setPollInterval(kMinuteMs);
+  shifts.after(kMinuteMs, kSun);
+  CHECK(shifts.back == 1 && !shifts.watch.alert());
+  CHECK(shifts.last.darkSec == 26 * kHourSec + 300 + 300 + 61 + 4 * 60);
+  // The other way, into the slower state: polls a minute apart, then one 5 minutes later, which
+  // makes steady sun with the 6 minutes that the run had before the change.
+  Rig slows;
+  slows.start(kNight);
+  for (int poll = 0; poll < 26 * 60; ++poll) {
+    slows.watch.setPollInterval(kMinuteMs);
+    slows.after(kMinuteMs, kDead);
+  }
+  CHECK(slows.dark == 1 && slows.watch.alert());
+  for (int poll = 0; poll < 7; ++poll) {
+    slows.watch.setPollInterval(kMinuteMs);
+    slows.after(kMinuteMs, kSun);  // the run's first poll, and 6 minutes of it
+  }
+  CHECK(slows.back == 0 && slows.watch.alert());
+  slows.watch.setPollInterval(300000UL);
+  slows.after(300000UL, kSun);     // 11 minutes
+  CHECK(slows.back == 1 && !slows.watch.alert());
+  CHECK(slows.last.darkSec == 26 * kHourSec + 7 * 60 + 300);
+  // What is left over of a second goes into the slower state too: half a second before the
+  // change, and a poll 300.5 s after it.
+  Rig carries;
+  carries.start(kNight);
+  carries.watch.setPollInterval(kMinuteMs);
+  carries.after(60500UL, kNight);
+  CHECK(carries.watch.today().seenSec == 60);
+  carries.watch.setPollInterval(300000UL);
+  carries.after(300500UL, kNight);
+  CHECK(carries.watch.today().seenSec == 60 + 301);
 
   // A huge interval does not wrap: the longest step there is counts whole.
   Rig huge;
@@ -496,6 +577,34 @@ static void testBadSamplesArePassedOver() {
   // 0.03 A makes 0.38 W).
   CHECK(near(rig.watch.today().panelMaxV, 0.0, 1e-6));
   CHECK(near(rig.watch.today().bestW, 12.8 * 0.03, 1e-4));
+  // Nor does one of them drop what was left over of a second at the poll before it: polls that
+  // come 60.5 s apart, with a sample of each kind passed over between two of them.
+  Rig half;
+  half.start(kNight);
+  half.after(60500UL, kNight);
+  CHECK(half.watch.today().seenSec == 60);  // and half a second left over
+  half.after(60500UL, sampleOf(NAN, 18.0f, 1.0f));
+  half.after(60500UL, sampleOf(12.8f, NAN, NAN));
+  half.after(60500UL, kNight);
+  CHECK(half.watch.today().seenSec == 60 + 182);  // 181.5 s, and the half second
+  // And none of them ends a gap. After an hour without polls, one that is passed over and a
+  // good one a minute later: the good one is the first after the gap all the same. It stands
+  // for no time, and a run of sun starts over with it (ten minutes were nine before the hour).
+  Rig late;
+  late.start(kNight);
+  late.run(kDead, 26 * 60);
+  CHECK(late.dark == 1);
+  late.watch.said();
+  late.run(kSun, 10);
+  CHECK(late.back == 0);
+  late.after(60 * kMinuteMs, sampleOf(12.8f, NAN, NAN));
+  const uint32_t seenBefore = late.watch.today().seenSec;
+  late.after(kMinuteMs, kSun);
+  CHECK(late.watch.today().seenSec == seenBefore && late.back == 0);
+  late.run(kSun, 9);
+  CHECK(late.back == 0);
+  late.run(kSun, 1);
+  CHECK(late.back == 1);
 
   // Readings below zero count as zero.
   Rig negative;
@@ -962,6 +1071,19 @@ static void testOneReadingIsNotSteadySun() {
   odd.run(kSun, 1);
   CHECK(odd.back == 1);
   CHECK(odd.last.darkSec == 26 * kHourSec + 660);
+  // A client passes on no poll without the battery's voltage (the solar reader gives none). The
+  // one that it does pass on and the watch passes over has that voltage and neither reading: it
+  // does not break a run either.
+  Rig neither;
+  neither.start(kNight);
+  neither.run(kDead, 26 * 60);
+  neither.run(kSun, 5);
+  neither.after(kMinuteMs, sampleOf(13.6f, NAN, NAN));
+  neither.run(kSun, 4);
+  CHECK(neither.back == 0);
+  neither.run(kSun, 1);
+  CHECK(neither.back == 1);
+  CHECK(neither.last.darkSec == 26 * kHourSec + 660);
 }
 
 static void testWindowVoltage() {
@@ -1696,16 +1818,22 @@ static void testOwedEvent() {
   CHECK(restarted.watch.owed().darkSec == 50 * kHourSec);
   CHECK(sameChange(restarted.watch.owed(), restarted.last));
 
-  // A newer event takes the place of one that was never told: the repeat that of the alarm,
-  // the sun's return that of the repeat, and the alarm of the next dark stretch that of a return.
+  // A newer event takes the place of one that was never told: the sun's return that of a
+  // repeat, and the alarm of the next dark stretch that of a return. A repeat does not: it
+  // joins the repeat before it, as it does the alarm (testAlarmNeverTold()).
   Rig next;
   next.start(kNight);
   next.run(kDead, 26 * 60);
   CHECK(next.watch.owed().event == EVENT_DARK);
+  next.watch.said();
   next.run(kDead, 24 * 60);
   CHECK(next.stillDark == 1);
   CHECK(next.watch.owed().event == EVENT_STILL_DARK);
   CHECK(next.watch.owed().darkSec == 50 * kHourSec);
+  next.run(kDead, 24 * 60);
+  CHECK(next.dark == 1 && next.stillDark == 2);
+  CHECK(next.watch.owed().event == EVENT_STILL_DARK);
+  CHECK(next.watch.owed().darkSec == 74 * kHourSec);
   {
     JsonDocument stillDoc;
     writeState(next.watch, stillDoc.to<JsonObject>());
@@ -1717,14 +1845,14 @@ static void testOwedEvent() {
   next.run(kSun, 11);
   CHECK(next.back == 1);
   CHECK(next.watch.owed().event == EVENT_BACK);
-  CHECK(next.watch.owed().darkSec == 50 * kHourSec + 660);
+  CHECK(next.watch.owed().darkSec == 74 * kHourSec + 660);
   CHECK(next.watch.owed().panelMaxV == 0.0f && next.watch.owed().sunSec == 0);
   CHECK(!next.watch.alert());
   {
     JsonDocument backDoc;
     writeState(next.watch, backDoc.to<JsonObject>());
     CHECK(backDoc["ev"].as<int>() == 3 && backDoc["al"].as<int>() == 0);
-    CHECK(backDoc["evD"].as<uint32_t>() == 50 * kHourSec + 660);
+    CHECK(backDoc["evD"].as<uint32_t>() == 74 * kHourSec + 660);
     Watch read;
     CHECK(readState(backDoc.as<JsonObjectConst>(), &read));
     CHECK(sameChange(read.owed(), next.last));
@@ -1733,7 +1861,7 @@ static void testOwedEvent() {
   // Hours of sun and the end of the day leave what is owed as it is.
   next.run(kSun, 300);
   next.watch.finishDay();
-  CHECK(next.watch.owed().event == EVENT_BACK && next.watch.owed().darkSec == 50 * kHourSec + 660);
+  CHECK(next.watch.owed().event == EVENT_BACK && next.watch.owed().darkSec == 74 * kHourSec + 660);
   next.run(kDead, 26 * 60 - 1);
   CHECK(next.watch.owed().event == EVENT_BACK);
   next.run(kDead, 1);
@@ -1754,9 +1882,833 @@ static void testOwedEvent() {
   CHECK(wildRead.owed().event == EVENT_DARK && near(wildRead.owed().panelMaxV, VOLTS_MAX, 1e-3));
 }
 
+// The alarm itself is told once, and a repeat may be left out: the client leaves them out in
+// CRITICAL_HIBERNATE. So when a repeat falls due while the alarm is still owed (the client had no
+// memory for its note), the repeat joins it: what is owed stays the alarm, with the hours of now
+// and the figures of both. Made a repeat, the alarm could be left out without ever having been
+// told; and with the repeat's figures alone, sun in bursts that it had to tell of would be lost
+// behind a day without any. The poll's own event is the repeat all the same.
+static void testAlarmNeverTold() {
+  // Three minutes of sun in bursts on the first day, at 18.5 V, and none after: 0.2 V.
+  Rig rig;
+  rig.start(kNight);
+  rig.run(kDead, 12 * 60);
+  rig.run(kSun, 3);
+  rig.run(kDead, 14 * 60 - 3);
+  CHECK(rig.dark == 1 && rig.watch.owed().event == EVENT_DARK);
+  CHECK(rig.watch.owed().darkSec == 26 * kHourSec && rig.watch.owed().sunSec == 3 * 60);
+  CHECK(near(rig.watch.owed().panelMaxV, 18.5, 1e-4));
+  CHECK(sameChange(rig.watch.owed(), rig.last));
+  // Not told for a day, in which there was no sun at all. The repeat falls due: the poll's own
+  // event is the repeat, with the figures of its day, ...
+  rig.run(kDead, 24 * 60 - 1);
+  CHECK(rig.events() == 1 && rig.watch.owed().darkSec == 26 * kHourSec);
+  rig.run(kDead, 1);
+  CHECK(rig.dark == 1 && rig.stillDark == 1);
+  CHECK(rig.last.event == EVENT_STILL_DARK && rig.last.darkSec == 50 * kHourSec);
+  CHECK(rig.last.sunSec == 0 && near(rig.last.panelMaxV, 0.2, 1e-4));
+  // ... and what is owed is the alarm still, with the hours of now and the figures of both
+  // days: the sun in bursts and the 18.5 V are not lost.
+  CHECK(rig.watch.owed().event == EVENT_DARK);
+  CHECK(rig.watch.owed().darkSec == 50 * kHourSec);
+  CHECK(rig.watch.owed().sunSec == 3 * 60);
+  CHECK(near(rig.watch.owed().panelMaxV, 18.5, 1e-4));
+  CHECK(rig.watch.alert());
+  // The figures of the next alarm start over with the repeat, as with any.
+  CHECK(rig.watch.state().sinceAlertSec == 0 && rig.watch.state().windowSunSec == 0 &&
+        rig.watch.state().windowMaxV == 0.0f);
+  // Its note is the alarm's, and its text tells of the bursts. The repeat's own figures would
+  // have made it "no sun", of 50 hours in which there was some.
+  {
+    JsonDocument note;
+    CHECK(writeAlert(rig.watch.owed(), note.to<JsonObject>()));
+    CHECK(strcmp(note["alert"] | "", ALERT_DARK) == 0 && note["h"].as<int>() == 50 && note["sunM"].as<int>() == 3);
+    Alert alert;
+    CHECK(readAlert(note.as<JsonObjectConst>(), &alert));
+    char text[SMS_TEXT_MAX];
+    describeAlert(alert, "Silas", 12.1f, 0.2f, text, sizeof(text));
+    CHECK_TEXT(text, "Silas: no steady sun on the solar panel for 50 h, only 3 min in bursts (battery 12.1V). "
+                     "Look for a loose or corroded connection.");
+    JsonDocument alone;
+    CHECK(writeAlert(rig.last, alone.to<JsonObject>()));
+    CHECK(readAlert(alone.as<JsonObjectConst>(), &alert));
+    describeAlert(alert, "Silas", 12.1f, 0.2f, text, sizeof(text));
+    CHECK_TEXT(text, "Silas: no sun on the solar panel for 50 h: it read 0.2V at most (battery 12.1V). "
+                     "Check for snow, then its fuse, breaker and cable.");
+  }
+  // A day more, with a minute of sun at 15 V: the sun adds up, and the highest voltage stays
+  // the highest.
+  rig.run(kDead, 60);
+  rig.run(sampleOf(12.6f, 15.0f, 0.0f), 1);
+  rig.run(kDead, 24 * 60 - 61);
+  CHECK(rig.dark == 1 && rig.stillDark == 2);
+  CHECK(rig.last.event == EVENT_STILL_DARK && rig.last.sunSec == 60 && near(rig.last.panelMaxV, 15.0, 1e-4));
+  CHECK(rig.watch.owed().event == EVENT_DARK && rig.watch.owed().darkSec == 74 * kHourSec);
+  CHECK(rig.watch.owed().sunSec == 4 * 60 && near(rig.watch.owed().panelMaxV, 18.5, 1e-4));
+  // Over a restart as well: the flash copy has the alarm as owed ("ev" 1) with the figures of
+  // the three days, and the watch that reads it joins the next repeat to it too.
+  JsonDocument doc;
+  writeState(rig.watch, doc.to<JsonObject>());
+  CHECK(doc["ev"].as<int>() == 1 && doc["al"].as<int>() == 1 && doc["evD"].as<uint32_t>() == 74 * kHourSec);
+  CHECK(doc["evS"].as<uint32_t>() == 4 * 60 && near(doc["evV"].as<double>(), 18.5, 1e-9));
+  Rig restarted(5UL);
+  CHECK(readState(doc.as<JsonObjectConst>(), &restarted.watch));
+  CHECK(sameChange(restarted.watch.owed(), rig.watch.owed()));
+  restarted.start(kDead);
+  restarted.run(kDead, 24 * 60 - 1);
+  CHECK(restarted.events() == 0);
+  restarted.run(kDead, 1);
+  CHECK(restarted.dark == 0 && restarted.stillDark == 1);
+  CHECK(restarted.watch.owed().event == EVENT_DARK && restarted.watch.owed().darkSec == 98 * kHourSec);
+  CHECK(restarted.watch.owed().sunSec == 4 * 60 && near(restarted.watch.owed().panelMaxV, 18.5, 1e-4));
+  // Told at last. From then on a repeat is owed as a repeat, with the figures of its own day.
+  restarted.watch.said();
+  restarted.run(kDead, 24 * 60);
+  CHECK(restarted.stillDark == 2);
+  CHECK(restarted.watch.owed().event == EVENT_STILL_DARK && restarted.watch.owed().darkSec == 122 * kHourSec);
+  CHECK(restarted.watch.owed().sunSec == 0 && near(restarted.watch.owed().panelMaxV, 0.2, 1e-4));
+  CHECK(sameChange(restarted.watch.owed(), restarted.last));
+  // A repeat that is not told is joined by the next one in the same way: a repeat still, with
+  // the figures of both, and of a third.
+  restarted.run(kDead, 60);
+  restarted.run(kSun, 2);
+  restarted.run(kDead, 24 * 60 - 62);
+  CHECK(restarted.stillDark == 3);
+  CHECK(restarted.last.sunSec == 2 * 60 && near(restarted.last.panelMaxV, 18.5, 1e-4));
+  CHECK(restarted.watch.owed().event == EVENT_STILL_DARK && restarted.watch.owed().darkSec == 146 * kHourSec);
+  CHECK(restarted.watch.owed().sunSec == 2 * 60 && near(restarted.watch.owed().panelMaxV, 18.5, 1e-4));
+  restarted.run(kDead, 24 * 60);
+  CHECK(restarted.stillDark == 4 && restarted.last.sunSec == 0 && near(restarted.last.panelMaxV, 0.2, 1e-4));
+  CHECK(restarted.watch.owed().event == EVENT_STILL_DARK && restarted.watch.owed().darkSec == 170 * kHourSec);
+  CHECK(restarted.watch.owed().sunSec == 2 * 60 && near(restarted.watch.owed().panelMaxV, 18.5, 1e-4));
+  CHECK(restarted.dark == 0 && restarted.back == 0);
+
+  // A client that tells each event as it comes owes nothing when the next one falls due, and
+  // each has the figures of its own day, as it had.
+  Rig telling;
+  telling.start(kNight);
+  telling.run(kDead, 12 * 60);
+  telling.run(kSun, 3);
+  telling.run(kDead, 14 * 60 - 3);
+  CHECK(telling.dark == 1 && telling.watch.owed().sunSec == 3 * 60);
+  telling.watch.said();
+  telling.run(kDead, 24 * 60);
+  CHECK(telling.stillDark == 1 && telling.watch.owed().event == EVENT_STILL_DARK);
+  CHECK(telling.watch.owed().sunSec == 0 && near(telling.watch.owed().panelMaxV, 0.2, 1e-4));
+  CHECK(sameChange(telling.watch.owed(), telling.last));
+
+  // A client that can tell again half a day after the repeat fell due tells the alarm then,
+  // late and once, and the next repeat comes a day after the one that joined it.
+  Rig late;
+  late.start(kNight);
+  late.run(kDead, (26 + 24 + 12) * 60);
+  CHECK(late.dark == 1 && late.stillDark == 1);
+  CHECK(late.watch.owed().event == EVENT_DARK && late.watch.owed().darkSec == 50 * kHourSec);
+  late.watch.said();
+  late.run(kDead, 12 * 60 - 1);
+  CHECK(late.events() == 2 && nothingOwed(late.watch));
+  late.run(kDead, 1);
+  CHECK(late.stillDark == 2 && late.watch.owed().event == EVENT_STILL_DARK);
+  CHECK(late.watch.owed().darkSec == 74 * kHourSec);
+
+  // The sun's return takes the place of an alarm that was never told, as of any other event:
+  // "sun again after N h" is then the one word there is of that time, and a true one. ...
+  Rig sunny;
+  sunny.start(kNight);
+  sunny.run(kDead, 26 * 60);
+  CHECK(sunny.watch.owed().event == EVENT_DARK);
+  sunny.run(kSun, 11);
+  CHECK(sunny.back == 1 && sunny.watch.owed().event == EVENT_BACK && !sunny.watch.alert());
+  // ... and the alarm of the next time without sun takes the place of a return that was never
+  // told. A repeat does not join a return: there is none while the sun is back.
+  sunny.run(kDead, 26 * 60);
+  CHECK(sunny.dark == 2 && sunny.watch.owed().event == EVENT_DARK && sunny.watch.owed().darkSec == 26 * kHourSec);
+  CHECK(sameChange(sunny.watch.owed(), sunny.last));
+  sunny.run(kDead, 24 * 60);
+  CHECK(sunny.dark == 2 && sunny.stillDark == 1);
+  CHECK(sunny.watch.owed().event == EVENT_DARK && sunny.watch.owed().darkSec == 50 * kHourSec);
+
+  // The sun of the two is never more than the time it is of, whatever a flash copy held: the
+  // copy written after the joining must read (readState() takes none with more sun than time).
+  State crafted;
+  memset(&crafted, 0, sizeof(crafted));
+  crafted.darkSec = 50 * kHourSec - 60;
+  crafted.sinceAlertSec = DARK_REPEAT_SEC - 60;
+  crafted.windowSunSec = 49 * kHourSec;
+  crafted.windowMaxV = 14.0f;
+  crafted.alert = true;
+  crafted.owed.event = EVENT_DARK;
+  crafted.owed.darkSec = 26 * kHourSec;
+  crafted.owed.sunSec = 26 * kHourSec;
+  crafted.owed.panelMaxV = 12.0f;
+  Rig capped;
+  capped.watch.restore(crafted);
+  capped.start(kDead);
+  capped.run(kDead, 1);
+  CHECK(capped.stillDark == 1 && capped.last.sunSec == 49 * kHourSec);
+  CHECK(capped.watch.owed().event == EVENT_DARK && capped.watch.owed().darkSec == 50 * kHourSec);
+  CHECK(capped.watch.owed().sunSec == 50 * kHourSec && near(capped.watch.owed().panelMaxV, 14.0, 1e-4));
+  {
+    JsonDocument cappedDoc;
+    writeState(capped.watch, cappedDoc.to<JsonObject>());
+    Watch read;
+    CHECK(readState(cappedDoc.as<JsonObjectConst>(), &read));
+    CHECK(sameChange(read.owed(), capped.watch.owed()));
+  }
+  // And the two add up without wrapping.
+  crafted.darkSec = 0xFFFFFFFFUL - 60;
+  crafted.windowSunSec = 0xFFFFFF00UL;
+  crafted.owed.darkSec = 0xFFFFFF00UL;
+  crafted.owed.sunSec = 0xFFFFFF00UL;
+  Rig wide;
+  wide.watch.restore(crafted);
+  wide.start(kDead);
+  wide.run(kDead, 1);
+  CHECK(wide.stillDark == 1);
+  CHECK(wide.watch.owed().event == EVENT_DARK && wide.watch.owed().darkSec == 0xFFFFFFFFUL);
+  CHECK(wide.watch.owed().sunSec == 0xFFFFFFFFUL);
+}
+
+// The polls stop, or start over (Watch::pollsStopped()): the first poll after that stands for no
+// time and starts a run of sun over, as the first one after a start does. What the watch holds
+// stays.
+static void testPollsStopped() {
+  // Sun at the polls on either side of ten minutes without monitoring is not steady sun: with
+  // the alarm on, "sun again" must not come of it.
+  Rig rig;
+  rig.start(kNight);
+  rig.run(kDead, 26 * 60);
+  CHECK(rig.dark == 1 && rig.watch.alert());
+  rig.run(kSun, 1);
+  const State before = rig.watch.state();
+  rig.watch.pollsStopped();
+  CHECK(sameState(rig.watch.state(), before));  // figures, the time without sun, the alarm: all as they were
+  rig.after(10 * kMinuteMs, kSun);
+  CHECK(rig.back == 0 && rig.watch.alert());
+  // The ten minutes are not time that polls covered: neither of the day nor of the time without
+  // steady sun. The poll's sun counts as a second, as at any poll that stands for no time.
+  CHECK(rig.watch.today().seenSec == before.day.seenSec);
+  CHECK(rig.watch.today().sunSec == before.day.sunSec + 1);
+  CHECK(rig.watch.darkSec() == before.darkSec);
+  // Steady sun then takes ten minutes of polls from that poll on.
+  rig.run(kSun, 9);
+  CHECK(rig.back == 0);
+  rig.run(kSun, 1);
+  CHECK(rig.back == 1 && !rig.watch.alert());
+  CHECK(rig.last.darkSec == before.darkSec + 600);
+
+  // Without the stop the same two polls are steady sun (ten minutes from the one to the other,
+  // within what a poll may stand for): that is what the stop is told for.
+  Rig unstopped;
+  unstopped.start(kNight);
+  unstopped.run(kDead, 26 * 60);
+  unstopped.run(kSun, 1);
+  unstopped.after(10 * kMinuteMs, kSun);
+  CHECK(unstopped.back == 1);
+
+  // Polls an hour apart: a poll may then stand for three and a half hours. Three hours without
+  // monitoring are not three hours without sun.
+  Rig hourly;
+  hourly.watch.setPollInterval(3600000UL);
+  hourly.start(kNight);
+  hourly.every(3600000UL, kDead, 23);
+  CHECK(hourly.watch.darkSec() == 23 * kHourSec && hourly.events() == 0);
+  hourly.watch.pollsStopped();
+  hourly.after(3 * 3600000UL, kDead);
+  CHECK(hourly.watch.darkSec() == 23 * kHourSec && hourly.events() == 0);
+  CHECK(hourly.watch.today().seenSec == 23 * kHourSec);
+  hourly.every(3600000UL, kDead, 2);
+  CHECK(hourly.watch.darkSec() == 25 * kHourSec && hourly.events() == 0);
+  hourly.every(3600000UL, kDead, 1);
+  CHECK(hourly.dark == 1 && hourly.last.darkSec == 26 * kHourSec);
+  // ... where a watch that is not told counts them, and gives the alarm three hours of
+  // monitoring early.
+  Rig untold;
+  untold.watch.setPollInterval(3600000UL);
+  untold.start(kNight);
+  untold.every(3600000UL, kDead, 23);
+  untold.after(3 * 3600000UL, kDead);
+  CHECK(untold.dark == 1 && untold.last.darkSec == 26 * kHourSec);
+
+  // What is owed stays owed over a stop, and the alarm that is on stays on.
+  Rig owing;
+  owing.start(kNight);
+  owing.run(kDead, 26 * 60);
+  const Change owed = owing.watch.owed();
+  CHECK(owed.event == EVENT_DARK);
+  owing.watch.pollsStopped();
+  CHECK(sameChange(owing.watch.owed(), owed) && owing.watch.alert());
+  owing.after(5 * kMinuteMs, kDead);
+  CHECK(sameChange(owing.watch.owed(), owed) && owing.watch.darkSec() == 26 * kHourSec);
+
+  // The leftover of a second from before the stop goes with it, as over any gap.
+  Rig leftover;
+  leftover.start(kNight);
+  leftover.after(1500, kNight);
+  leftover.after(1500, kNight);
+  CHECK(leftover.watch.today().seenSec == 3);
+  leftover.after(1900, kNight);
+  CHECK(leftover.watch.today().seenSec == 4);  // 900 ms left over
+  leftover.watch.pollsStopped();
+  leftover.after(1100, kNight);
+  CHECK(leftover.watch.today().seenSec == 4);
+  leftover.after(1100, kNight);
+  CHECK(leftover.watch.today().seenSec == 5);  // 1100 ms: one second, and not two with the 900
+
+  // Told before any poll, twice in a row, and in every pass while no poll comes: nothing to it.
+  Rig fresh;
+  fresh.watch.pollsStopped();
+  fresh.watch.pollsStopped();
+  fresh.start(kSun);
+  CHECK(fresh.watch.today().seenSec == 0 && fresh.watch.today().sunSec == 0);
+  fresh.run(kSun, 10);
+  CHECK(fresh.watch.today().seenSec == 600 && fresh.watch.darkSec() == 0);
+  for (int pass = 0; pass < 1000; ++pass) {
+    fresh.watch.pollsStopped();
+  }
+  fresh.run(kSun, 1);  // the first poll after: no time
+  CHECK(fresh.watch.today().seenSec == 600);
+  fresh.run(kSun, 1);
+  CHECK(fresh.watch.today().seenSec == 660);
+
+  // A stop in the middle of a run of sun starts the run over, however short the stop: the nine
+  // minutes before it do not count toward steady sun.
+  Rig mid;
+  mid.start(kNight);
+  mid.run(kDead, 26 * 60);
+  mid.run(kSun, 10);
+  CHECK(mid.back == 0);
+  mid.watch.pollsStopped();
+  mid.run(kSun, 10);
+  CHECK(mid.back == 0);
+  mid.run(kSun, 1);
+  CHECK(mid.back == 1);
+
+  // A reader that starts over every few hours, each time with a stop: the time without sun
+  // still adds up, less the time around each stop, and the alarm still comes.
+  Rig restarts;
+  restarts.start(kNight);
+  unsigned minutes = 0;
+  while (restarts.dark == 0 && minutes < 40 * 60) {
+    ++minutes;
+    if (minutes % 180 == 0) {
+      restarts.watch.pollsStopped();
+    }
+    restarts.run(kDead, 1);
+  }
+  // 179 of every 180 minutes count: after eight stops the alarm is eight minutes late.
+  CHECK(restarts.dark == 1 && minutes == 26 * 60 + 8);
+  CHECK(restarts.last.darkSec == 26 * kHourSec);
+}
+
 // ---------------------------------------------------------------------------------------------
 // The client's JSON
 // ---------------------------------------------------------------------------------------------
+
+// Whatever the client does to its watch, in whatever order: what is owed goes with the alarm
+// (an alarm or a repeat is owed only while the alarm is on, the sun's return only while it is
+// off), never tells of more sun than time, changes only with an event, and the flash copy of
+// every state reads back as that state. A walk by a fixed pseudo-random sequence: weather in
+// long stretches with stray readings in it, polls at odd times and after gaps, readings that
+// are missing (one of them, or both: a poll with the battery's voltage and neither reading is
+// the one that a client passes on and the watch passes over), polls that stop, restarts from
+// the flash copy, daily reports, and a client that for long stretches cannot tell what is owed
+// (so that repeats join alarms never told, and alarms are told hours late). Before every poll
+// the walk says how far apart the polls come, as the client does (notePanelPoll()). The walk
+// keeps an account of its own of what a telling has to tell: the sun in bursts and the highest
+// voltage of all the time since the telling before it. And of when there is one: an alarm or a
+// repeat is not told while the sun is on, which the walk knows by the last poll that the watch
+// took. What comes of a telling that was held back so is counted: the alarm with the run's sun
+// as a burst, or the sun's return in its place. While the watch holds one back, the walk brings
+// on what has to leave that as it is far more often than chance does: polls that are passed
+// over, polls that stop, the day's end, and another spacing of the polls. And a restart, which
+// ends the wait unless the poll after it shows sun.
+//
+// The walk keeps an account of its own of the time as well: of how long each poll stands for
+// (the time since the last poll that the watch took, in whole seconds, with what is left over
+// of a second carried to the next poll; or none after a gap, which drops that too), and of
+// steady sun, which is 10 minutes from the first poll of a run of sun to the latest, with sun
+// at every poll that the watch took in between. A run starts over with a poll after a gap and
+// with the day's end, and with nothing else: not with a poll that is passed over, and not with
+// another spacing of the polls that the client names without a stop (its power state changed:
+// in the lowest one its loop sleeps 5 minutes, and polls that are set closer come 5 minutes
+// apart). The time without steady sun ends, and the sun's return falls due, at the polls at
+// which the walk's own run has reached the 10 minutes, and at no other.
+//
+// A restart here is from a copy of the watch as it is, read into a watch that is newly built,
+// as a client's is, or into the one that was polled, which has to go on from there as the new
+// one does. (restore() leaves in it what it knew of its polls: the spacing that was named, the
+// last poll's time, what was left over of a second, a run of sun. None of that can show: the
+// first poll after it stands for no time, drops what was left over and starts a run over, and
+// a client names the spacing before it.)
+// A client can restart from an older copy, and then tell a second time what it had told: that
+// is no other case for the watch, which after restore() is its state and nothing else, and
+// every such state is one that this walk comes to with a telling that waits. Which copy a
+// client has at a restart is the client's matter, and is tried with the client's own code.
+static void testWatchWalk() {
+  unsigned alarms = 0, repeats = 0, returns = 0, joins = 0, joinedFirst = 0, restarts = 0, stops = 0, copies = 0;
+  unsigned toldLate = 0, toldMore = 0, returnsTold = 0, heldBack = 0, heldTold = 0, heldReplaced = 0;
+  unsigned overReturn = 0, waitPassedOver = 0, waitNeither = 0, waitStops = 0, waitDayEnds = 0;
+  unsigned waitShifts = 0, waitRestarts = 0, steadyRuns = 0, steadyPastNeither = 0, steadyPastShift = 0;
+  for (uint32_t seed = 1; seed <= 6; ++seed) {
+    uint32_t x = seed * 2654435761UL;
+    const auto pick = [&x](uint32_t n) -> uint32_t {
+      x = x * 1664525UL + 1013904223UL;
+      return (x >> 10) % n;
+    };
+    Rig rig(seed * 7919UL);
+    rig.start(kNight);
+    unsigned weather = 0;  // 0 night, 1 sun, 2 a dead panel, 3 a panel that shows sun now and then
+    bool memory = true;    // the client can make its alarm note
+    uint32_t dayMs = 0;
+    uint32_t pollMs = 60000UL;  // how far apart the client's polls come, as it says before each
+    // The walk's account: the sun at polls that were not steady sun, and the highest voltage,
+    // from two hours into a time without steady sun, since the last alarm or repeat that was
+    // told. It starts over with a telling and with steady sun, and with nothing else: not with
+    // an event that could not be told, where the watch's own window does.
+    uint64_t sunSinceTold = 0;
+    float maxVSinceTold = 0.0f;
+    // Whether the sun is on, as the walk knows it: the last poll that the watch took showed sun.
+    // A restart forgets it, and nothing else does: not the day's end, and not polls that stop.
+    bool sunShowing = false;
+    // A telling of an alarm or a repeat was held back for the sun, and what came of it is open.
+    bool holding = false;
+    // The walk's account of the time and of steady sun (see the top): whether the watch took a
+    // poll since the last start or stop, and how long ago; the run of sun that is on, from its
+    // first poll to the latest; and what the run has been through so far.
+    bool pollBefore = true;      // the start's poll
+    uint64_t sinceTakenMs = 0;
+    uint32_t leftMs = 0;         // what was left over of a second at the last poll that it took
+    bool runOn = false;
+    uint32_t runSec = 0;
+    bool runPastNeither = false;  // a poll with neither reading was passed over in it
+    bool runPastShift = false;    // the polls' spacing changed in it, with no stop
+    // The client's power state: in its lowest one the loop sleeps 5 minutes, and polls that are
+    // set closer than that come 5 minutes apart (solarPollSpacingMs()).
+    bool sleeps = false;
+    uint32_t named = 60000UL;  // the spacing that the watch was last told
+    for (uint32_t i = 0; i < 80000UL; ++i) {
+      if (pick(2500) == 0) weather = pick(4);
+      if (pick(3000) == 0) memory = !memory;
+      // A telling that waits for the sun in weather with sun now and then is nearly always made
+      // at the next poll, which shows none. At each poll at which one waits in that weather, one
+      // time in four the weather turns to sun that stays, so that the walk comes by enough of
+      // the other end as well: the sun's return in the alarm's place.
+      if (holding && weather == 3 && pick(4) == 0) weather = 1;
+      Sample s = weather == 0 ? kNight : (weather == 1 ? kSun : (weather == 2 ? kDead : (pick(8) == 0 ? kSun : kDead)));
+      const uint32_t missing = pick(64);
+      if (missing == 0) s.panelVolts = NAN;
+      if (missing == 1) s.chargeAmps = NAN;
+      if (missing == 2) s.batteryVolts = NAN;
+      if (missing == 3) {
+        // Neither reading, with the battery's voltage: the one poll that a client passes on and
+        // the watch passes over (the solar reader gives no poll without that voltage).
+        s.panelVolts = NAN;
+        s.chargeAmps = NAN;
+      }
+      const Event owedAtStart = rig.watch.owed().event;
+      const bool alarmOwedAtStart = owedAtStart == EVENT_DARK || owedAtStart == EVENT_STILL_DARK;
+      // The client's memory comes and goes by chance, and three cases depend on just when it
+      // does, which chance alone brings on too seldom. So the walk helps them along. Now and
+      // then the client can make its note again just as the sun shows, with an alarm or a
+      // repeat owed: the telling that has to wait. Not so with the sun's return owed: sun
+      // follows a return, and the walk would then never leave one untold for long. A return
+      // is helped to its telling only once the time without steady sun that came after it has
+      // figures of its own (the return that is told with those already counted), and seldom
+      // enough that others stay untold until a new alarm takes their place. For both of
+      // these, the note of the sun's return cannot be made three times in four (where the
+      // return comes, below).
+      if (!memory && alarmOwedAtStart && sunOn(s.panelVolts, s.batteryVolts, s.chargeAmps) && pick(16) == 0) {
+        memory = true;
+      }
+      if (!memory && owedAtStart == EVENT_BACK &&
+          (rig.watch.state().windowSunSec > 0 || rig.watch.state().windowMaxV > 0.0f) && pick(2000) == 0) {
+        memory = true;
+      }
+      // While the watch holds an alarm or a repeat back for the sun (whether or not the client
+      // could tell it), the walk brings on what has to leave that as it is, far more often than
+      // chance does: a poll that is passed over, of either kind, polls that stop, and another
+      // power state of the client (one poll in eight for each; the day's end is brought on
+      // after the poll, below). It also brings on what ends the wait: a restart (one poll in
+      // forty: the watch then knows of no sun until a poll shows it).
+      const uint32_t waitPick = (sunShowing && alarmOwedAtStart) ? pick(40) : 40;
+      const uint32_t waiting = waitPick / 5;
+      const bool waitRestart = waitPick == 20;
+      if (waiting == 0) {
+        s.panelVolts = NAN;
+        s.chargeAmps = NAN;
+      }
+      if (waiting == 1) s.batteryVolts = NAN;
+      // The client's power state changes now and then, and with it how far apart its polls come
+      // where they are set closer than its loop sleeps. More often early in a run of sun, as
+      // where the battery recovers with the sun's return.
+      if (waiting == 3 || pick(runOn && runSec < SUN_BACK_SEC ? 60 : 3000) == 0) {
+        sleeps = !sleeps;
+      }
+      uint32_t stepMs = kMinuteMs;
+      const uint32_t how = pick(200);
+      if (how == 0) stepMs = 0;
+      if (how == 1) stepMs = 1 + pick(999);
+      if (how >= 2 && how < 6) stepMs = (2 + pick(13)) * kMinuteMs;
+      if (how == 6) stepMs = (16 + pick(600)) * kMinuteMs;  // longer than a poll stands for
+      bool startsOver = false;  // the polls stopped, or the client restarted, just before this poll
+      const bool stopsNow = pick(900) == 0;
+      if (stopsNow || waiting == 2) {
+        // What the watch holds stays through a stop, and so does what it has to tell: an alarm
+        // that is held back for the sun stays held back.
+        const State held = rig.watch.state();
+        const Change toTell = rig.watch.owedNow();
+        rig.watch.pollsStopped();
+        CHECK(sameState(rig.watch.state(), held) && sameChange(rig.watch.owedNow(), toTell));
+        startsOver = true;
+        pollBefore = false;
+        ++stops;
+        if (sunShowing && alarmOwedAtStart) {
+          ++waitStops;
+        }
+      }
+      if (pick(4000) == 0) {
+        // Polls set to another interval: the client says that its polls start over with the
+        // change (applyConfigUpdate()), and names the new spacing before the next poll, as it
+        // does before every poll.
+        const State held = rig.watch.state();
+        const Change toTell = rig.watch.owedNow();
+        pollMs = pick(2) == 0 ? 60000UL : 600000UL;
+        rig.watch.pollsStopped();
+        CHECK(sameState(rig.watch.state(), held) && sameChange(rig.watch.owedNow(), toTell));
+        startsOver = true;
+        pollBefore = false;
+      }
+      if (pick(2500) == 0 || waitRestart) {
+        // A restart: the watch is what its flash copy holds. The copy is read into a watch that
+        // is newly built or, as often, into the one that was polled.
+        JsonDocument doc;
+        writeState(rig.watch, doc.to<JsonObject>());
+        if (pick(2) == 0) {
+          Watch fresh;
+          CHECK(readState(doc.as<JsonObjectConst>(), &fresh));
+          rig.watch = fresh;
+        } else {
+          const State copied = rig.watch.state();
+          CHECK(readState(doc.as<JsonObjectConst>(), &rig.watch));
+          CHECK(sameState(rig.watch.state(), copied));
+        }
+        if (sunShowing && alarmOwedAtStart) {
+          // The watch held an alarm or a repeat back, and knows of no sun now: it has that to tell.
+          CHECK(rig.watch.owedNow().event == owedAtStart);
+          ++waitRestarts;
+        }
+        startsOver = true;
+        pollBefore = false;
+        sunShowing = false;
+        ++restarts;
+      }
+
+      // The client says how far apart its polls come before every poll (notePanelPoll()), the
+      // first one after a restart too. That changes nothing that the watch holds or has to
+      // tell, also where it is another spacing than at the poll before.
+      const uint32_t spacing = (sleeps && pollMs < 300000UL) ? 300000UL : pollMs;
+      const State before = rig.watch.state();
+      const Change toTellBefore = rig.watch.owedNow();
+      rig.watch.setPollInterval(spacing);
+      CHECK(sameState(rig.watch.state(), before) && sameChange(rig.watch.owedNow(), toTellBefore));
+      // Whether the watch holds an alarm or a repeat back for the sun as this poll comes (a
+      // restart just before it has ended that).
+      const bool waitsAtPoll =
+          sunShowing && (before.owed.event == EVENT_DARK || before.owed.event == EVENT_STILL_DARK);
+      if (spacing != named) {
+        named = spacing;
+        if (pollBefore) {
+          // Another spacing with no stop since the last poll that the watch took.
+          if (runOn) {
+            runPastShift = true;
+          }
+          if (waitsAtPoll) {
+            ++waitShifts;
+          }
+        }
+      }
+      const Change change = rig.after(stepMs, s);
+      const State after = rig.watch.state();
+      const Change &owed = after.owed;
+      CHECK(owed.event != EVENT_BACK || !after.alert);
+      CHECK((owed.event != EVENT_DARK && owed.event != EVENT_STILL_DARK) || after.alert);
+      CHECK(owed.sunSec <= owed.darkSec);
+      CHECK(owed.event != EVENT_NONE || nothingOwed(rig.watch));
+      CHECK(after.day.sunSec <= after.day.seenSec);
+      CHECK(after.windowSunSec <= after.darkSec);
+      if (startsOver) {
+        // The first poll after a stop or a start stands for no time, and is no steady sun.
+        CHECK(after.day.seenSec == before.day.seenSec && after.darkSec == before.darkSec);
+        CHECK(change.event != EVENT_BACK);
+      }
+      // The walk's account of the time that this poll stands for, and of steady sun (see the
+      // top). A poll that the watch passes over leaves both as they are.
+      const bool taken = isfinite(s.batteryVolts) && (isfinite(s.panelVolts) || isfinite(s.chargeAmps));
+      sinceTakenMs += stepMs;
+      if (taken) {
+        // A gap: no poll since the last start or stop, or none for longer than a poll may stand
+        // for at the spacing that the client named. The poll after it stands for no time, and
+        // what was left over of a second before it is dropped. Any other poll stands for the
+        // time since the last poll that the watch took, in whole seconds, with what was left
+        // over of a second then; what is left over now goes to the next poll.
+        const uint64_t longest = (uint64_t)spacing * 7 / 2;
+        const bool gap = !pollBefore || sinceTakenMs > (longest > STEP_CAP_MS ? longest : (uint64_t)STEP_CAP_MS);
+        const uint64_t wholeMs = gap ? 0 : sinceTakenMs + leftMs;
+        const uint32_t stood = (uint32_t)(wholeMs / 1000U);
+        leftMs = (uint32_t)(wholeMs % 1000U);
+        CHECK(after.day.seenSec == before.day.seenSec + stood);
+        const bool sun = sunOn(s.panelVolts, s.batteryVolts, s.chargeAmps);
+        const bool steadyBefore = runOn && runSec >= SUN_BACK_SEC;
+        if (sun && runOn && !gap) {
+          runSec += stood;
+        } else if (sun) {
+          runSec = 0;
+          runPastNeither = false;
+          runPastShift = false;
+        }
+        runOn = sun;
+        if (sun && runSec >= SUN_BACK_SEC) {
+          // Steady sun: the time without it is over, and the alarm with it, whose end is told.
+          CHECK(after.darkSec == 0 && !after.alert && (change.event == EVENT_BACK) == before.alert);
+          if (!steadyBefore) {
+            ++steadyRuns;
+            if (runPastNeither) {
+              ++steadyPastNeither;
+            }
+            if (runPastShift) {
+              ++steadyPastShift;
+            }
+          }
+        } else {
+          // No steady sun: the time without it runs on, and no return is told.
+          CHECK(change.event != EVENT_BACK && after.darkSec == before.darkSec + stood);
+        }
+        pollBefore = true;
+        sinceTakenMs = 0;
+      } else if (runOn && isfinite(s.batteryVolts)) {
+        runPastNeither = true;
+      }
+      // The walk's account of this poll, by the rules and not by the watch's window: a poll
+      // that the watch takes counts from two hours into the time without steady sun, or while
+      // the alarm is on, with its voltage and, when it shows sun, with the time it stands for (a
+      // second where that is none). Steady sun starts the account over.
+      if (after.darkSec == 0) {
+        sunSinceTold = 0;
+        maxVSinceTold = 0.0f;
+      } else if (isfinite(s.batteryVolts) && (isfinite(s.panelVolts) || isfinite(s.chargeAmps)) &&
+                 (before.alert || after.darkSec >= DARK_SETTLE_SEC)) {
+        const uint32_t stood = after.darkSec - before.darkSec;
+        if (isfinite(s.panelVolts) && s.panelVolts > maxVSinceTold) {
+          maxVSinceTold = s.panelVolts;
+        }
+        if (sunOn(s.panelVolts, s.batteryVolts, s.chargeAmps)) {
+          sunSinceTold += stood > 0 ? stood : 1;
+        }
+      }
+      if (taken) {
+        sunShowing = sunOn(s.panelVolts, s.batteryVolts, s.chargeAmps);
+      } else {
+        // A poll that is passed over: nothing that the watch holds has changed, and the sun is
+        // on or off as it was (so an alarm that waited for the sun still waits, which the
+        // checks of what is told now go by, below).
+        CHECK(sameState(after, before) && change.event == EVENT_NONE);
+        if (waitsAtPoll) {
+          ++waitPassedOver;
+          if (isfinite(s.batteryVolts)) {
+            ++waitNeither;
+          }
+        }
+      }
+      // An event falls due at a poll without sun, or is the sun's return.
+      CHECK(change.event == EVENT_NONE || sunShowing == (change.event == EVENT_BACK));
+      // What is owed as it is told now (owedNow()): an alarm or a repeat with the hours that the
+      // time without steady sun has reached, which are never fewer than it fell due with, and
+      // with what the panel has shown since the event beside what is owed: the higher voltage,
+      // and the sun of both, never more than the time. That is all the time since the telling
+      // before, as the walk has it. Not while the sun is on: then there is nothing to tell, and
+      // the alarm stays owed. The sun's return, and nothing, as they are.
+      const Change told = rig.watch.owedNow();
+      const uint32_t sunToTell = sunSinceTold > after.darkSec ? after.darkSec : (uint32_t)sunSinceTold;
+      if (owed.event == EVENT_DARK || owed.event == EVENT_STILL_DARK) {
+        const uint64_t sun = (uint64_t)owed.sunSec + after.windowSunSec;
+        const uint32_t sunOwedNow = sun > after.darkSec ? after.darkSec : (uint32_t)sun;
+        const float maxVOwedNow = after.windowMaxV > owed.panelMaxV ? after.windowMaxV : owed.panelMaxV;
+        CHECK(owed.darkSec <= after.darkSec);
+        if (sunShowing) {
+          CHECK(sameChange(told, Change()));
+        } else {
+          CHECK(told.event == owed.event && told.darkSec == after.darkSec);
+          CHECK(told.panelMaxV == maxVOwedNow);
+          CHECK(told.sunSec == sunOwedNow);
+        }
+        // Held back or not, what there is to tell is what the walk has.
+        CHECK(sunOwedNow == sunToTell);
+        CHECK(near(maxVOwedNow, maxVSinceTold, 0.006));
+      } else {
+        CHECK(sameChange(told, owed));
+        // With no alarm or repeat owed, the window alone is what the next one has to tell.
+        CHECK(after.windowSunSec == sunToTell);
+        CHECK(near(after.windowMaxV, maxVSinceTold, 0.006));
+      }
+      CHECK(sameState(rig.watch.state(), after));
+      switch (change.event) {
+        case EVENT_NONE:
+          CHECK(after.alert == before.alert);
+          CHECK(sameChange(owed, before.owed));
+          break;
+        case EVENT_DARK:
+          CHECK(!before.alert && after.alert);
+          CHECK(before.owed.event == EVENT_NONE || before.owed.event == EVENT_BACK);
+          CHECK(sameChange(owed, change));
+          ++alarms;
+          if (before.owed.event == EVENT_BACK) {
+            // The new alarm took the place of a return that was never told.
+            ++overReturn;
+          }
+          break;
+        case EVENT_BACK:
+          CHECK(before.alert && !after.alert);
+          CHECK(sameChange(owed, change));
+          CHECK(after.darkSec == 0);
+          ++returns;
+          if (memory && pick(4) != 0) {
+            // Three times in four, the client cannot make the note of the return (see the top).
+            memory = false;
+          }
+          if (holding) {
+            // The run that held the alarm back turned steady: the return is told in its place.
+            CHECK(before.owed.event == EVENT_DARK || before.owed.event == EVENT_STILL_DARK);
+            holding = false;
+            ++heldReplaced;
+          }
+          break;
+        case EVENT_STILL_DARK:
+          CHECK(before.alert && after.alert);
+          CHECK(before.owed.event != EVENT_BACK);
+          ++repeats;
+          if (before.owed.event == EVENT_NONE) {
+            CHECK(sameChange(owed, change));
+          } else {
+            // The repeat joined what was owed: the event it was, the hours of now, the higher
+            // voltage, and the sun of both, never more than the time.
+            const uint64_t sun = (uint64_t)before.owed.sunSec + change.sunSec;
+            CHECK(owed.event == before.owed.event);
+            CHECK(owed.darkSec == change.darkSec && owed.darkSec == after.darkSec);
+            CHECK(owed.panelMaxV == (change.panelMaxV > before.owed.panelMaxV ? change.panelMaxV : before.owed.panelMaxV));
+            CHECK(owed.sunSec == (sun > owed.darkSec ? owed.darkSec : (uint32_t)sun));
+            ++joins;
+            if (owed.event == EVENT_DARK) {
+              ++joinedFirst;
+            }
+          }
+          break;
+      }
+      if (change.event != EVENT_NONE || pick(40) == 0) {
+        // The flash copy of this state reads, and reads as this state.
+        JsonDocument doc;
+        writeState(rig.watch, doc.to<JsonObject>());
+        char text[STATE_JSON_MAX + 1];
+        const size_t length = serializeJson(doc, text, sizeof(text));
+        CHECK(length > 0 && length <= STATE_JSON_MAX);
+        JsonDocument parsed;
+        CHECK(deserializeJson(parsed, text) == DeserializationError::Ok);
+        Watch read;
+        CHECK(readState(parsed.as<JsonObjectConst>(), &read));
+        CHECK(sameState(read.state(), after));
+        ++copies;
+      }
+
+      dayMs += stepMs;
+      // The day's end: after 24 hours, and far more often while the watch holds an alarm or a
+      // repeat back for the sun. It leaves what there is to tell as it is.
+      const bool waitsNow = sunShowing && (owed.event == EVENT_DARK || owed.event == EVENT_STILL_DARK);
+      if (dayMs >= 1440UL * kMinuteMs || (waitsNow && pick(8) == 0)) {
+        const Change toTell = rig.watch.owedNow();
+        dayMs = 0;
+        rig.watch.finishDay();
+        runOn = false;  // a run of sun starts over with the day
+        CHECK(sameChange(rig.watch.owedNow(), toTell));
+        if (waitsNow) {
+          ++waitDayEnds;
+        }
+      }
+      const State held = rig.watch.state();
+      const Change telling = rig.watch.owedNow();
+      if (memory && held.owed.event != EVENT_NONE && telling.event == EVENT_NONE) {
+        // The client could tell, and has nothing to: an alarm or a repeat, while the sun is on
+        // (also after the day's end, which leaves that as it is). Nothing changes.
+        CHECK(sunShowing && (held.owed.event == EVENT_DARK || held.owed.event == EVENT_STILL_DARK));
+        CHECK(sameState(rig.watch.state(), held));
+        if (!holding) {
+          ++heldBack;
+        }
+        holding = true;
+      } else if (memory && held.owed.event != EVENT_NONE) {
+        // The client tells what is owed, as owedNow() gives it, and says so. An alarm or a
+        // repeat takes what the panel showed since the event with it: the window starts over,
+        // and so does the walk's account. The sun's return takes nothing: what the window
+        // holds by then is of the time since, and stays for the alarm that may come of it.
+        const bool alarmOrRepeat = telling.event == EVENT_DARK || telling.event == EVENT_STILL_DARK;
+        if (telling.darkSec > held.owed.darkSec) {
+          ++toldLate;
+          if (telling.sunSec > held.owed.sunSec || telling.panelMaxV > held.owed.panelMaxV) {
+            ++toldMore;
+          }
+        }
+        rig.watch.said();
+        State expected = held;
+        expected.owed = Change();
+        if (alarmOrRepeat) {
+          // Never while the sun is on. One that was held back for a run of sun is told when the
+          // run has broken off, and tells of it: a second of sun at the least.
+          CHECK(!sunShowing);
+          if (holding) {
+            CHECK(telling.sunSec > 0);
+            holding = false;
+            ++heldTold;
+          }
+          expected.windowSunSec = 0;
+          expected.windowMaxV = 0.0f;
+          sunSinceTold = 0;
+          maxVSinceTold = 0.0f;
+        } else {
+          CHECK(telling.event == EVENT_BACK && !holding);
+          if (held.windowSunSec > 0 || held.windowMaxV > 0.0f) {
+            ++returnsTold;
+          }
+        }
+        CHECK(sameState(rig.watch.state(), expected) && nothingOwed(rig.watch));
+      }
+    }
+  }
+  // The walk came by all of it.
+  CHECK(alarms >= 20 && returns >= 20 && repeats >= 20);
+  CHECK(joins >= 5 && joinedFirst >= 2);
+  CHECK(restarts >= 50 && stops >= 200 && copies >= 5000);
+  CHECK(toldLate >= 5 && toldMore >= 3 && returnsTold >= 1);
+  CHECK(heldBack >= 10 && heldTold >= 5 && heldReplaced >= 5);
+  CHECK(heldTold + heldReplaced <= heldBack);
+  CHECK(overReturn >= 3);
+  CHECK(waitPassedOver >= 150 && waitNeither >= 75 && waitStops >= 75 && waitDayEnds >= 75);
+  CHECK(waitShifts >= 40 && waitRestarts >= 15);
+  CHECK(steadyRuns >= 400 && steadyPastNeither >= 60 && steadyPastShift >= 20);
+  printf("  (the watch's walk: %u alarms, %u repeats of which %u joined what was owed (%u a first alarm), %u returns, "
+         "%u told with more hours than they fell due with (%u of them with more sun or a higher voltage as well), "
+         "%u returns told with the next time's figures already counted, %u tellings held back while the sun was on "
+         "(%u then told with the run of sun as a burst, %u given up for the sun's return), %u restarts, %u stops, "
+         "%u flash copies read back)\n",
+         alarms, repeats, joins, joinedFirst, returns, toldLate, toldMore, returnsTold, heldBack, heldTold, heldReplaced,
+         restarts, stops, copies);
+  printf("  (the walk, while the watch held an alarm or a repeat back for the sun: %u polls passed over (%u of them "
+         "with the battery's voltage and neither reading, as a client's are), %u stops, %u day's ends; and %u alarms "
+         "took the place of a return that was never told)\n",
+         waitPassedOver, waitNeither, waitStops, waitDayEnds, overReturn);
+  printf("  (the walk's own account of steady sun: %u runs of sun turned steady, %u of them past a poll with neither "
+         "reading and %u past another spacing of the polls with no stop; while the watch held an alarm or a repeat "
+         "back, the spacing changed so %u times and the client restarted %u times)\n",
+         steadyRuns, steadyPastNeither, steadyPastShift, waitShifts, waitRestarts);
+}
 
 static void testWriteDay() {
   Day day;
@@ -2023,6 +2975,12 @@ static void testJudging() {
   CHECK(sunPerDay(markOf(1, 1440, 600)) == 600);
   CHECK(sunPerDay(markOf(1, 1200, 600)) == 720);
   CHECK(sunPerDay(markOf(1, 2880, 1200)) == 600);
+  // The days around a daily report that went out two hours late, the late hours dark: the
+  // day of 26 hours shows a thirteenth less than its 520 minutes, the day of 22 hours an
+  // eleventh more than its 440. Both are judged; a day of 18 hours is not.
+  CHECK(judged(markOf(1, 1560, 520)) && sunPerDay(markOf(1, 1560, 520)) == 480);
+  CHECK(judged(markOf(1, 1320, 440)) && sunPerDay(markOf(1, 1320, 440)) == 480);
+  CHECK(!judged(markOf(1, 1080, 300)));
   CHECK(sunPerDay(markOf(1, 1437, 612)) == 613);
   CHECK(sunPerDay(markOf(1, 1439, 720)) == 721);  // 720.5, to the nearest
   CHECK(sunPerDay(markOf(1, 1439, 719)) == 719);  // 719.4997
@@ -4236,6 +5194,814 @@ static void testReportAndAlarmOfOneMinute() {
   CHECK(samePanel(waited, panel));
 }
 
+// An alarm that is told late (the client had no memory for its note when it fell due) tells of
+// all the time until its telling (Watch::owedNow()). Its note carries the time of its making,
+// and of two words of the alarm the server keeps the later one: with the hours of the event,
+// its count would go back behind what a daily report said in between. And with the hours of
+// the telling beside the figures of the event alone, its text would say of hours in which the
+// panel showed sun that there was none.
+static void testAlarmToldLate() {
+  const Sample kBurst = sampleOf(13.6f, 19.5f, 2.4f);
+  // Three minutes of sun in bursts on the first day. At the poll of the event, what is told
+  // is what is owed.
+  Rig rig;
+  rig.start(kNight);
+  rig.run(kDead, 12 * 60);
+  rig.run(kSun, 3);
+  rig.run(kDead, 14 * 60 - 3);
+  CHECK(rig.dark == 1 && rig.watch.owed().event == EVENT_DARK && rig.watch.owed().darkSec == 26 * kHourSec);
+  CHECK(sameChange(rig.watch.owedNow(), rig.watch.owed()));
+  // Five hours on, with two more minutes of sun on the way, at a higher voltage: what is owed
+  // is as it was, and what is told is of all 31 hours: their five minutes of sun in bursts, and
+  // the highest voltage of them.
+  rig.run(kDead, 60);
+  rig.run(kBurst, 2);
+  rig.run(kDead, 4 * 60 - 2);
+  CHECK(rig.events() == 1 && rig.watch.darkSec() == 31 * kHourSec);
+  const State stateBefore = rig.watch.state();
+  const Change owedBefore = rig.watch.owed();
+  const Change told = rig.watch.owedNow();
+  CHECK(told.event == EVENT_DARK && told.darkSec == 31 * kHourSec);
+  CHECK(told.sunSec == 5 * 60 && near(told.panelMaxV, 19.5, 1e-4));
+  // Asking changes nothing in the watch.
+  CHECK(sameState(rig.watch.state(), stateBefore));
+  CHECK(sameChange(rig.watch.owed(), owedBefore) && owedBefore.darkSec == 26 * kHourSec);
+  CHECK(owedBefore.sunSec == 3 * 60 && near(owedBefore.panelMaxV, 18.5, 1e-4));
+  CHECK(stateBefore.windowSunSec == 2 * 60 && near(stateBefore.windowMaxV, 19.5, 1e-4));
+  CHECK(sameChange(rig.watch.owedNow(), told));
+  // The server had a daily report three hours after the event, which said 29 hours. The note
+  // that is made two hours after that says 31, and stands. With the hours of the event the
+  // count would have gone back to 26, and the text would have said so.
+  ClientPanel panel = clearWeek();
+  CHECK(addDay(panel, 7, 3, 1440, 29) == 0);
+  CHECK(panel.darkHours == 29 && panel.saidAt == dayEnd(7));
+  {
+    JsonDocument note;
+    CHECK(writeAlert(told, note.to<JsonObject>()));
+    CHECK(strcmp(note["alert"] | "", ALERT_DARK) == 0 && note["h"].as<int>() == 31 && note["sunM"].as<int>() == 5);
+    CHECK(near(note["avMax"].as<double>(), 19.5, 1e-6));
+    Alert alert;
+    CHECK(readAlert(note.as<JsonObjectConst>(), &alert));
+    CHECK(panel.say(dayEnd(7) + 2 * kHourSec, alert.hours));
+    CHECK(panel.darkHours == 31 && panel.status() == STATUS_NO_SUN);
+    char text[SMS_TEXT_MAX];
+    describeAlert(alert, "Silas", 12.1f, 0.2f, text, sizeof(text));
+    CHECK_TEXT(text, "Silas: no steady sun on the solar panel for 31 h, only 5 min in bursts (battery 12.1V). "
+                     "Look for a loose or corroded connection.");
+    JsonDocument asOwed;
+    CHECK(writeAlert(owedBefore, asOwed.to<JsonObject>()));
+    CHECK(asOwed["h"].as<int>() == 26 && asOwed["sunM"].as<int>() == 3);
+  }
+  // Told. What the panel showed since the event went with the telling, and is not kept for
+  // the repeat. That one comes a day after the alarm fell due, not a day after its telling,
+  // and tells of the 19 hours since the telling: no sun in them, and 0.2 V.
+  rig.watch.said();
+  CHECK(nothingOwed(rig.watch) && sameChange(rig.watch.owedNow(), Change()));
+  CHECK(rig.watch.state().windowSunSec == 0 && rig.watch.state().windowMaxV == 0.0f);
+  CHECK(rig.watch.state().sinceAlertSec == 5 * kHourSec && rig.watch.darkSec() == 31 * kHourSec && rig.watch.alert());
+  rig.run(kDead, 19 * 60 - 1);
+  CHECK(rig.events() == 1);
+  rig.run(kDead, 1);
+  CHECK(rig.stillDark == 1 && rig.last.darkSec == 50 * kHourSec);
+  CHECK(rig.last.sunSec == 0 && near(rig.last.panelMaxV, 0.2, 1e-4));
+  CHECK(sameChange(rig.watch.owedNow(), rig.watch.owed()));
+  // A repeat that is told late tells of all the time until its telling as well: a minute of
+  // sun at 17.5 V came half an hour after it fell due.
+  rig.run(kDead, 30);
+  rig.run(sampleOf(13.6f, 17.5f, 1.0f), 1);
+  rig.run(kDead, 59);
+  CHECK(rig.watch.owed().event == EVENT_STILL_DARK && rig.watch.owed().darkSec == 50 * kHourSec);
+  CHECK(rig.watch.owed().sunSec == 0 && near(rig.watch.owed().panelMaxV, 0.2, 1e-4));
+  CHECK(rig.watch.owedNow().event == EVENT_STILL_DARK && rig.watch.owedNow().darkSec == 51 * kHourSec + 1800);
+  CHECK(rig.watch.owedNow().sunSec == 60 && near(rig.watch.owedNow().panelMaxV, 17.5, 1e-4));
+  {
+    JsonDocument note;
+    CHECK(writeAlert(rig.watch.owedNow(), note.to<JsonObject>()));
+    CHECK(note["h"].as<int>() == 51 && note["sunM"].as<int>() == 1 && near(note["avMax"].as<double>(), 17.5, 1e-6));
+  }
+  // The next repeat is a day after this one fell due, and has nothing of that minute.
+  rig.watch.said();
+  rig.run(kDead, 22 * 60 + 30 - 1);
+  CHECK(rig.stillDark == 1);
+  rig.run(kDead, 1);
+  CHECK(rig.stillDark == 2 && rig.last.darkSec == 74 * kHourSec);
+  CHECK(rig.last.sunSec == 0 && near(rig.last.panelMaxV, 0.2, 1e-4));
+
+  // What this is for. An alarm without any sun before it fell due, and three minutes of it in
+  // the five hours until its telling: at the event its text says "no sun" and 0.2 V, which is
+  // true of the 26 hours. Told at 31 hours it tells of the bursts, where the figures of the
+  // event beside the hours of the telling would have said "no sun ... for 31 h: it read 0.2V
+  // at most" of hours with 19.5 V in them, and sent someone to the fuse.
+  Rig clear;
+  clear.start(kNight);
+  clear.run(kDead, 26 * 60);
+  CHECK(clear.dark == 1 && clear.watch.owed().sunSec == 0 && near(clear.watch.owed().panelMaxV, 0.2, 1e-4));
+  {
+    JsonDocument note;
+    CHECK(writeAlert(clear.watch.owedNow(), note.to<JsonObject>()));
+    CHECK(note["sunM"].isNull());
+    Alert alert;
+    CHECK(readAlert(note.as<JsonObjectConst>(), &alert));
+    char text[SMS_TEXT_MAX];
+    describeAlert(alert, "Silas", 12.1f, 0.2f, text, sizeof(text));
+    CHECK_TEXT(text, "Silas: no sun on the solar panel for 26 h: it read 0.2V at most (battery 12.1V). "
+                     "Check for snow, then its fuse, breaker and cable.");
+  }
+  clear.run(kDead, 60);
+  clear.run(kBurst, 3);
+  clear.run(kDead, 4 * 60 - 3);
+  CHECK(clear.events() == 1 && clear.watch.owed().sunSec == 0);
+  {
+    JsonDocument note;
+    CHECK(writeAlert(clear.watch.owedNow(), note.to<JsonObject>()));
+    CHECK(note["h"].as<int>() == 31 && note["sunM"].as<int>() == 3 && near(note["avMax"].as<double>(), 19.5, 1e-6));
+    Alert alert;
+    CHECK(readAlert(note.as<JsonObjectConst>(), &alert));
+    char text[SMS_TEXT_MAX];
+    describeAlert(alert, "Silas", 12.1f, 0.2f, text, sizeof(text));
+    CHECK_TEXT(text, "Silas: no steady sun on the solar panel for 31 h, only 3 min in bursts (battery 12.1V). "
+                     "Look for a loose or corroded connection.");
+  }
+  // A single poll with sun that stands for no time (the first after the polls stopped) is told
+  // too: a second of sun, which the note gives as a minute.
+  Rig once;
+  once.start(kNight);
+  once.run(kDead, 26 * 60);
+  once.run(kDead, 30);
+  once.watch.pollsStopped();
+  once.after(5 * kMinuteMs, kBurst);
+  once.run(kDead, 30);
+  CHECK(once.events() == 1 && once.watch.owedNow().sunSec == 1 && near(once.watch.owedNow().panelMaxV, 19.5, 1e-4));
+  {
+    JsonDocument note;
+    CHECK(writeAlert(once.watch.owedNow(), note.to<JsonObject>()));
+    CHECK(note["h"].as<int>() == 27 && note["sunM"].as<int>() == 1);
+  }
+
+  // An alarm that its repeat joined, told half a day after that with two more minutes of sun
+  // on the way: 62 hours, with the bursts of its first day and of the last half. (What is owed
+  // has the hours and the figures of the joining.)
+  Rig joined;
+  joined.start(kNight);
+  joined.run(kDead, 12 * 60);
+  joined.run(kSun, 3);
+  joined.run(kDead, (14 + 24) * 60 - 3);
+  CHECK(joined.dark == 1 && joined.stillDark == 1);
+  CHECK(joined.watch.owed().event == EVENT_DARK && joined.watch.owed().darkSec == 50 * kHourSec);
+  CHECK(sameChange(joined.watch.owedNow(), joined.watch.owed()));
+  joined.run(kDead, 6 * 60);
+  joined.run(kBurst, 2);
+  joined.run(kDead, 6 * 60 - 2);
+  CHECK(joined.events() == 2);
+  CHECK(joined.watch.owed().event == EVENT_DARK && joined.watch.owed().darkSec == 50 * kHourSec);
+  CHECK(joined.watch.owed().sunSec == 3 * 60 && near(joined.watch.owed().panelMaxV, 18.5, 1e-4));
+  CHECK(joined.watch.owedNow().event == EVENT_DARK && joined.watch.owedNow().darkSec == 62 * kHourSec);
+  CHECK(joined.watch.owedNow().sunSec == 5 * 60 && near(joined.watch.owedNow().panelMaxV, 19.5, 1e-4));
+  {
+    // A daily report six hours after the joining said 56 hours; the note says 62.
+    ClientPanel server = clearWeek();
+    CHECK(addDay(server, 7, 0, 1440, 56) == 0);
+    JsonDocument note;
+    CHECK(writeAlert(joined.watch.owedNow(), note.to<JsonObject>()));
+    Alert alert;
+    CHECK(readAlert(note.as<JsonObjectConst>(), &alert));
+    CHECK(alert.hours == 62 && alert.sunMin == 5);
+    CHECK(server.say(dayEnd(7) + 6 * kHourSec, alert.hours));
+    CHECK(server.darkHours == 62);
+  }
+
+  // The flash copy keeps what is owed, with the hours it fell due with ("evD") and its figures,
+  // beside the time without steady sun ("dark") and what the panel showed since the event
+  // ("dSun", "dV"): the watch that reads it tells what the one that wrote it would have.
+  JsonDocument doc;
+  writeState(joined.watch, doc.to<JsonObject>());
+  CHECK(doc["evD"].as<uint32_t>() == 50 * kHourSec && doc["dark"].as<uint32_t>() == 62 * kHourSec);
+  CHECK(doc["evS"].as<uint32_t>() == 3 * 60 && doc["dSun"].as<uint32_t>() == 2 * 60);
+  Rig restarted(7UL);
+  CHECK(readState(doc.as<JsonObjectConst>(), &restarted.watch));
+  CHECK(sameChange(restarted.watch.owedNow(), joined.watch.owedNow()));
+  restarted.start(kDead);
+  restarted.run(kDead, 60);
+  CHECK(restarted.watch.owed().darkSec == 50 * kHourSec && restarted.watch.owedNow().darkSec == 63 * kHourSec);
+  CHECK(restarted.watch.owedNow().sunSec == 5 * 60 && near(restarted.watch.owedNow().panelMaxV, 19.5, 1e-4));
+  // A restart can bring an older copy back, written at the event (here, when the repeat joined
+  // the alarm) and before the alarm was told. The second telling is then from that copy and
+  // what the polls since the restart add (none here): the first said 62 hours, the second says
+  // 50, with the copy's three minutes.
+  Rig copyAtEvent;
+  copyAtEvent.start(kNight);
+  copyAtEvent.run(kDead, 12 * 60);
+  copyAtEvent.run(kSun, 3);
+  copyAtEvent.run(kDead, (14 + 24) * 60 - 3);
+  JsonDocument early;
+  writeState(copyAtEvent.watch, early.to<JsonObject>());
+  Watch second;
+  CHECK(readState(early.as<JsonObjectConst>(), &second));
+  CHECK(second.owedNow().event == EVENT_DARK && second.owedNow().darkSec == 50 * kHourSec);
+  CHECK(second.owedNow().sunSec == 3 * 60 && near(second.owedNow().panelMaxV, 18.5, 1e-4));
+
+  // The sun's return is told as it is owed, however late: its hours are those of the time that
+  // it ended, and the watch counts none while the sun is steady, or a new time since.
+  Rig back;
+  back.start(kNight);
+  back.run(kDead, 30 * 60);
+  CHECK(back.dark == 1);
+  back.watch.said();
+  back.run(kSun, 11);
+  CHECK(back.back == 1 && back.watch.owed().event == EVENT_BACK);
+  const Change returned = back.watch.owed();
+  CHECK(returned.darkSec == 30 * kHourSec + 660);
+  back.run(kSun, 300);
+  CHECK(back.watch.darkSec() == 0 && sameChange(back.watch.owedNow(), returned));
+  // Five hours without steady sun follow, with two minutes of it in bursts in the fourth: they
+  // belong to the new time, and the return has nothing of them, in what is told or in what its
+  // telling leaves behind. The alarm that comes of the new time tells them.
+  back.run(kDead, 3 * 60);
+  back.run(kBurst, 2);
+  back.run(kDead, 2 * 60 - 2);
+  CHECK(back.watch.darkSec() == 5 * kHourSec && sameChange(back.watch.owedNow(), returned));
+  CHECK(back.watch.state().windowSunSec == 2 * 60 && near(back.watch.state().windowMaxV, 19.5, 1e-4));
+  back.watch.said();
+  CHECK(nothingOwed(back.watch));
+  CHECK(back.watch.state().windowSunSec == 2 * 60 && near(back.watch.state().windowMaxV, 19.5, 1e-4));
+  back.run(kDead, 21 * 60);
+  CHECK(back.dark == 2 && back.last.darkSec == 26 * kHourSec);
+  CHECK(back.last.sunSec == 2 * 60 && near(back.last.panelMaxV, 19.5, 1e-4));
+  // Also where a flash copy holds a return of fewer hours than the watch counts now (no watch
+  // makes one, as a return is owed for 26 hours or more, and gives way to the alarm that the
+  // next 26 bring), and whatever the copy's window holds.
+  State crafted;
+  memset(&crafted, 0, sizeof(crafted));
+  crafted.darkSec = 2 * kHourSec;
+  crafted.windowSunSec = 300;
+  crafted.windowMaxV = 16.0f;
+  crafted.owed.event = EVENT_BACK;
+  crafted.owed.darkSec = kHourSec;
+  Watch odd;
+  odd.restore(crafted);
+  CHECK(sameChange(odd.owedNow(), crafted.owed));
+  odd.said();
+  CHECK(odd.state().windowSunSec == 300 && odd.state().windowMaxV == 16.0f && nothingOwed(odd));
+  // With nothing owed, said() changes nothing.
+  odd.said();
+  CHECK(odd.state().windowSunSec == 300 && odd.state().windowMaxV == 16.0f && odd.darkSec() == 2 * kHourSec);
+  // Never fewer hours than the alarm fell due with, whatever a flash copy held of the time.
+  memset(&crafted, 0, sizeof(crafted));
+  crafted.alert = true;
+  crafted.darkSec = 28 * kHourSec;
+  crafted.owed.event = EVENT_DARK;
+  crafted.owed.darkSec = 30 * kHourSec;
+  crafted.owed.sunSec = 120;
+  crafted.owed.panelMaxV = 14.0f;
+  odd.restore(crafted);
+  CHECK(sameChange(odd.owedNow(), crafted.owed));
+  crafted.darkSec = 30 * kHourSec + 1;
+  odd.restore(crafted);
+  CHECK(odd.owedNow().darkSec == 30 * kHourSec + 1 && odd.owedNow().sunSec == 120);
+  CHECK(odd.owedNow().event == EVENT_DARK && near(odd.owedNow().panelMaxV, 14.0, 1e-6));
+  // What the window holds is told with it: the higher of the two voltages, either way round,
+  // and the sun of both, never more than the hours that are told, also where the two are more
+  // than a number holds.
+  crafted.windowSunSec = 60;
+  crafted.windowMaxV = 9.0f;
+  odd.restore(crafted);
+  CHECK(odd.owedNow().sunSec == 180 && near(odd.owedNow().panelMaxV, 14.0, 1e-6));
+  crafted.windowMaxV = 16.5f;
+  odd.restore(crafted);
+  CHECK(odd.owedNow().sunSec == 180 && near(odd.owedNow().panelMaxV, 16.5, 1e-6));
+  crafted.owed.sunSec = 30 * kHourSec - 10;
+  crafted.windowSunSec = 100;
+  odd.restore(crafted);
+  CHECK(odd.owedNow().sunSec == 30 * kHourSec + 1);
+  crafted.darkSec = 28 * kHourSec;  // the hours that are told are then the event's
+  crafted.windowSunSec = 28 * kHourSec;
+  odd.restore(crafted);
+  CHECK(odd.owedNow().darkSec == 30 * kHourSec && odd.owedNow().sunSec == 30 * kHourSec);
+  crafted.darkSec = 0xFFFFFFFFUL;
+  crafted.owed.darkSec = 0xFFFFFFF0UL;
+  crafted.owed.sunSec = 0xFFFFFFF0UL;
+  crafted.windowSunSec = 0x20;
+  odd.restore(crafted);
+  CHECK(odd.owedNow().darkSec == 0xFFFFFFFFUL && odd.owedNow().sunSec == 0xFFFFFFFFUL);
+  crafted.owed.sunSec = 0x7FFFFFFFUL;
+  crafted.windowSunSec = 0x7FFFFFFFUL;
+  odd.restore(crafted);
+  CHECK(odd.owedNow().sunSec == 0xFFFFFFFEUL);
+  // The telling starts the window over, for a repeat as for an alarm, and leaves the rest.
+  crafted.owed.event = EVENT_STILL_DARK;
+  crafted.sinceAlertSec = 777;
+  odd.restore(crafted);
+  odd.said();
+  CHECK(odd.state().windowSunSec == 0 && odd.state().windowMaxV == 0.0f && nothingOwed(odd));
+  CHECK(odd.state().sinceAlertSec == 777 && odd.darkSec() == 0xFFFFFFFFUL && odd.alert());
+  // It is the telling of an alarm or a repeat that does so, not the alarm being on: with nothing
+  // owed, said() leaves what the panel showed since the last telling, which is the next repeat's.
+  crafted.owed = Change();
+  crafted.windowSunSec = 240;
+  crafted.windowMaxV = 15.5f;
+  odd.restore(crafted);
+  CHECK(odd.alert() && nothingOwed(odd));
+  odd.said();
+  CHECK(odd.state().windowSunSec == 240 && odd.state().windowMaxV == 15.5f && nothingOwed(odd));
+  CHECK(odd.state().sinceAlertSec == 777 && odd.darkSec() == 0xFFFFFFFFUL && odd.alert());
+  // With nothing owed there is nothing to tell, whatever the watch counts.
+  Rig quiet;
+  quiet.start(kNight);
+  quiet.run(kDead, 5 * 60);
+  CHECK(quiet.watch.darkSec() == 5 * kHourSec && nothingOwed(quiet.watch));
+  CHECK(sameChange(quiet.watch.owedNow(), Change()));
+
+  // An alarm that is still owed is not told while the sun is on: the run may turn steady, and
+  // then the sun's return is what there is to say. Here the client can make its note again at
+  // the first poll of the sun's return, 30 hours in. Told there, the alarm would say "only 1
+  // min in bursts" and send someone to look for a loose connection, ten minutes before the
+  // return's note. Nothing is told at that poll or at the nine after it, and the alarm stays
+  // owed as it fell due. The eleventh poll makes the sun steady: the return takes the alarm's
+  // place, with nothing of it.
+  Rig coming;
+  coming.start(kNight);
+  coming.run(kDead, 30 * 60);
+  CHECK(coming.dark == 1 && coming.watch.owedNow().event == EVENT_DARK);
+  CHECK(coming.watch.owedNow().darkSec == 30 * kHourSec && coming.watch.owedNow().sunSec == 0);
+  const Change fellDue = coming.watch.owed();
+  CHECK(fellDue.event == EVENT_DARK && fellDue.darkSec == 26 * kHourSec);
+  for (uint32_t minute = 1; minute <= 10; ++minute) {
+    coming.run(kSun, 1);
+    CHECK(coming.events() == 1 && sameChange(coming.watch.owedNow(), Change()));
+    CHECK(sameChange(coming.watch.owed(), fellDue) && coming.watch.alert());
+    CHECK(coming.watch.state().windowSunSec == minute * 60 && coming.watch.darkSec() == 30 * kHourSec + minute * 60);
+  }
+  coming.run(kSun, 1);
+  CHECK(coming.back == 1 && coming.watch.owed().event == EVENT_BACK && !coming.watch.alert());
+  CHECK(sameChange(coming.watch.owedNow(), coming.watch.owed()));
+  CHECK(coming.watch.owedNow().darkSec == 30 * kHourSec + 660 && coming.watch.owedNow().sunSec == 0);
+  CHECK(coming.watch.state().windowSunSec == 0 && coming.watch.state().windowMaxV == 0.0f);
+  {
+    JsonDocument note;
+    CHECK(writeAlert(coming.watch.owedNow(), note.to<JsonObject>()));
+    CHECK(strcmp(note["alert"] | "", ALERT_OK) == 0 && note["h"].as<int>() == 30 && note["sunM"].isNull());
+  }
+  coming.watch.said();
+  CHECK(nothingOwed(coming.watch));
+
+  // When the run breaks off, the next poll without sun tells the alarm, with the run's sun as
+  // the burst that it was: five minutes at 19.5 V, told 30 hours and 6 minutes in.
+  Rig broken;
+  broken.start(kNight);
+  broken.run(kDead, 30 * 60);
+  broken.run(kBurst, 5);
+  CHECK(broken.events() == 1 && sameChange(broken.watch.owedNow(), Change()));
+  CHECK(broken.watch.owed().event == EVENT_DARK && broken.watch.owed().darkSec == 26 * kHourSec);
+  CHECK(broken.watch.owed().sunSec == 0 && near(broken.watch.owed().panelMaxV, 0.2, 1e-4));
+  broken.run(kDead, 1);
+  CHECK(broken.events() == 1);
+  const Change burst = broken.watch.owedNow();
+  CHECK(burst.event == EVENT_DARK && burst.darkSec == 30 * kHourSec + 360);
+  CHECK(burst.sunSec == 5 * 60 && near(burst.panelMaxV, 19.5, 1e-4));
+  {
+    JsonDocument note;
+    CHECK(writeAlert(burst, note.to<JsonObject>()));
+    CHECK(note["h"].as<int>() == 30 && note["sunM"].as<int>() == 5 && near(note["avMax"].as<double>(), 19.5, 1e-6));
+    Alert alert;
+    CHECK(readAlert(note.as<JsonObjectConst>(), &alert));
+    char text[SMS_TEXT_MAX];
+    describeAlert(alert, "Silas", 12.1f, 0.2f, text, sizeof(text));
+    CHECK_TEXT(text, "Silas: no steady sun on the solar panel for 30 h, only 5 min in bursts (battery 12.1V). "
+                     "Look for a loose or corroded connection.");
+  }
+  broken.watch.said();
+  CHECK(nothingOwed(broken.watch) && broken.watch.state().windowSunSec == 0);
+
+  // Whether the sun is on goes by the last poll that counted. The day's end leaves it as it is
+  // (the run starts over there, and the sun is on all the same), and so do polls that stop
+  // and a poll that is passed over. A poll that counts with one reading shows what that one
+  // shows. And a poll that is passed over shows nothing, whatever it read.
+  Rig held;
+  held.start(kNight);
+  held.run(kDead, 30 * 60);
+  held.run(kSun, 2);
+  CHECK(sameChange(held.watch.owedNow(), Change()));
+  held.watch.finishDay();
+  CHECK(sameChange(held.watch.owedNow(), Change()) && held.watch.owed().event == EVENT_DARK);
+  held.watch.pollsStopped();
+  CHECK(sameChange(held.watch.owedNow(), Change()));
+  held.run(sampleOf(NAN, 0.2f, 0.0f), 1);
+  CHECK(sameChange(held.watch.owedNow(), Change()) && held.watch.owed().event == EVENT_DARK);
+  // A client passes on no poll without the battery's voltage. The one it does pass on that the
+  // watch passes over has that voltage and neither reading, and comes, as every poll of a
+  // client does, after the client has said how far apart its polls come. Neither of the two
+  // shows anything.
+  held.watch.setPollInterval(kMinuteMs);
+  CHECK(sameChange(held.watch.owedNow(), Change()));
+  held.run(sampleOf(13.6f, NAN, NAN), 1);
+  CHECK(sameChange(held.watch.owedNow(), Change()) && held.watch.owed().event == EVENT_DARK);
+  // Nor does another spacing, which the client names when its power state changes, and says
+  // nothing of a stop with it: the alarm waits through the change, and through a poll that is
+  // passed over after it, which is the order of a client's calls. (The stop above is still the
+  // last that this watch heard of its polls. The case `running` below has the same without a
+  // stop, which is how a client's power state changes.)
+  held.watch.setPollInterval(300000UL);
+  CHECK(sameChange(held.watch.owedNow(), Change()));
+  held.run(sampleOf(13.6f, NAN, NAN), 1);
+  CHECK(sameChange(held.watch.owedNow(), Change()) && held.watch.owed().event == EVENT_DARK);
+  held.watch.setPollInterval(kMinuteMs);
+  CHECK(sameChange(held.watch.owedNow(), Change()));
+  held.run(kDead, 1);  // the first poll after the stop: it stands for no time
+  CHECK(held.watch.owedNow().event == EVENT_DARK && held.watch.owedNow().darkSec == 30 * kHourSec + 120);
+  CHECK(held.watch.owedNow().sunSec == 2 * 60 && near(held.watch.owedNow().panelMaxV, 18.5, 1e-4));
+  held.run(sampleOf(NAN, 18.5f, 2.4f), 1);
+  CHECK(held.watch.owedNow().event == EVENT_DARK && held.watch.owedNow().sunSec == 2 * 60);
+  held.run(sampleOf(13.6f, NAN, 2.4f), 1);
+  CHECK(sameChange(held.watch.owedNow(), Change()));
+  // (That poll stood for the two minutes since the last one that counted.)
+  held.run(sampleOf(12.6f, 0.2f, NAN), 1);
+  CHECK(held.watch.owedNow().event == EVENT_DARK && held.watch.owedNow().sunSec == 4 * 60);
+  CHECK(held.events() == 1);
+
+  // The same with the polls running, as they are when a client's power state changes: no stop
+  // comes before the other spacing. The alarm waits through the change, and through the poll
+  // that the watch passes over after it, which is where a client asks what there is to tell;
+  // and so it does when the spacing changes back.
+  Rig running;
+  running.start(kNight);
+  for (int poll = 0; poll < 30 * 60; ++poll) {
+    running.watch.setPollInterval(kMinuteMs);
+    running.after(kMinuteMs, kDead);
+  }
+  for (int poll = 0; poll < 2; ++poll) {
+    running.watch.setPollInterval(kMinuteMs);
+    running.after(kMinuteMs, kSun);
+  }
+  CHECK(sameChange(running.watch.owedNow(), Change()) && running.watch.owed().event == EVENT_DARK);
+  running.watch.setPollInterval(300000UL);
+  CHECK(sameChange(running.watch.owedNow(), Change()));
+  running.after(300000UL, sampleOf(13.6f, NAN, NAN));
+  CHECK(sameChange(running.watch.owedNow(), Change()) && running.watch.owed().event == EVENT_DARK);
+  running.watch.setPollInterval(kMinuteMs);
+  CHECK(sameChange(running.watch.owedNow(), Change()));
+  running.after(kMinuteMs, sampleOf(13.6f, NAN, NAN));
+  CHECK(sameChange(running.watch.owedNow(), Change()) && running.watch.owed().event == EVENT_DARK);
+  // The poll without sun that ends the wait stands for the seven minutes since the last poll
+  // that counted. Before it the client names its spacing, as before every poll: it is the one
+  // that the watch has already, and that ends no wait either.
+  running.watch.setPollInterval(kMinuteMs);
+  CHECK(sameChange(running.watch.owedNow(), Change()));
+  running.after(kMinuteMs, kDead);
+  CHECK(running.watch.owedNow().event == EVENT_DARK && running.watch.owedNow().darkSec == 30 * kHourSec + 120 + 420);
+  CHECK(running.watch.owedNow().sunSec == 2 * 60 && near(running.watch.owedNow().panelMaxV, 18.5, 1e-4));
+  CHECK(running.events() == 1);
+
+  // A poll that is passed over shows nothing however late it comes. After an hour without
+  // polls the alarm waits on through one of each kind: the last poll that counted showed sun.
+  // The good poll after them is the first after the gap all the same. It stands for no time,
+  // and as it shows no sun it is where the alarm is told, with the two minutes of sun.
+  Rig lapse;
+  lapse.start(kNight);
+  lapse.run(kDead, 26 * 60);
+  lapse.run(kSun, 2);
+  CHECK(lapse.dark == 1 && sameChange(lapse.watch.owedNow(), Change()));
+  lapse.after(60 * kMinuteMs, sampleOf(13.6f, NAN, NAN));
+  CHECK(sameChange(lapse.watch.owedNow(), Change()) && lapse.watch.owed().event == EVENT_DARK);
+  lapse.after(kMinuteMs, sampleOf(NAN, 0.2f, 0.0f));
+  CHECK(sameChange(lapse.watch.owedNow(), Change()) && lapse.watch.owed().event == EVENT_DARK);
+  const uint32_t seenInLapse = lapse.watch.today().seenSec;
+  lapse.after(kMinuteMs, kDead);
+  CHECK(lapse.watch.today().seenSec == seenInLapse);
+  CHECK(lapse.watch.owedNow().event == EVENT_DARK && lapse.watch.owedNow().darkSec == 26 * kHourSec + 120);
+  CHECK(lapse.watch.owedNow().sunSec == 2 * 60 && near(lapse.watch.owedNow().panelMaxV, 18.5, 1e-4));
+  CHECK(lapse.events() == 1);
+
+  // Another spacing makes no alarm wait that no sun holds back. A client names the spacing
+  // before a poll, and when the watch passes that poll over, the alarm is still what there is
+  // to tell, as it is before the poll and after the next change.
+  Rig named;
+  named.start(kNight);
+  for (int poll = 0; poll < 26 * 60; ++poll) {
+    named.watch.setPollInterval(kMinuteMs);
+    named.after(kMinuteMs, kDead);
+  }
+  CHECK(named.dark == 1 && named.watch.owedNow().event == EVENT_DARK);
+  named.watch.setPollInterval(300000UL);
+  CHECK(named.watch.owedNow().event == EVENT_DARK);
+  named.after(300000UL, sampleOf(13.6f, NAN, NAN));
+  CHECK(named.watch.owedNow().event == EVENT_DARK && named.watch.owedNow().darkSec == 26 * kHourSec);
+  named.watch.setPollInterval(kMinuteMs);
+  CHECK(named.watch.owedNow().event == EVENT_DARK);
+
+  // After a restart the watch knows of no sun until a poll shows it: what its flash copy owes
+  // is told at once, unless the first poll shows sun. That poll stands for no time and counts
+  // as a second of sun, which a telling at it would give as "1 min in bursts". Here the copy
+  // is the one made when the alarm fell due.
+  Rig atEvent;
+  atEvent.start(kNight);
+  atEvent.run(kDead, 26 * 60);
+  CHECK(atEvent.dark == 1);
+  JsonDocument eventCopy;
+  writeState(atEvent.watch, eventCopy.to<JsonObject>());
+  Rig morning(5UL);
+  CHECK(readState(eventCopy.as<JsonObjectConst>(), &morning.watch));
+  CHECK(morning.watch.owedNow().event == EVENT_DARK && morning.watch.owedNow().darkSec == 26 * kHourSec);
+  morning.start(kSun);
+  CHECK(morning.events() == 0 && sameChange(morning.watch.owedNow(), Change()));
+  CHECK(morning.watch.owed().event == EVENT_DARK && morning.watch.state().windowSunSec == 1);
+  // The sun stays: ten minutes on, the return is what is told.
+  Rig stays = morning;
+  stays.run(kSun, 9);
+  CHECK(stays.events() == 0 && sameChange(stays.watch.owedNow(), Change()));
+  stays.run(kSun, 1);
+  CHECK(stays.back == 1 && stays.watch.owedNow().event == EVENT_BACK);
+  CHECK(stays.watch.owedNow().darkSec == 26 * kHourSec + 600);
+  // Or it was one reading: the next poll tells the alarm, with that second of sun.
+  morning.run(kDead, 1);
+  CHECK(morning.events() == 0 && morning.watch.owedNow().event == EVENT_DARK);
+  CHECK(morning.watch.owedNow().darkSec == 26 * kHourSec + 60 && morning.watch.owedNow().sunSec == 1);
+  CHECK(near(morning.watch.owedNow().panelMaxV, 18.5, 1e-4));
+
+  // restore() forgets what the last poll showed: a watch that is given a flash copy tells what
+  // the copy owes, whatever it polled before. A repeat waits for the sun as an alarm does.
+  Rig sunny;
+  sunny.start(kNight);
+  sunny.run(kSun, 3);
+  memset(&crafted, 0, sizeof(crafted));
+  crafted.alert = true;
+  crafted.darkSec = 60 * kHourSec;
+  crafted.sinceAlertSec = kHourSec;
+  crafted.owed.event = EVENT_STILL_DARK;
+  crafted.owed.darkSec = 59 * kHourSec;
+  crafted.owed.panelMaxV = 0.2f;
+  sunny.watch.restore(crafted);
+  CHECK(sunny.watch.owedNow().event == EVENT_STILL_DARK && sunny.watch.owedNow().darkSec == 60 * kHourSec);
+  sunny.run(kSun, 1);
+  CHECK(sameChange(sunny.watch.owedNow(), Change()) && sameChange(sunny.watch.owed(), crafted.owed));
+  sunny.run(kDead, 1);
+  CHECK(sunny.watch.owedNow().event == EVENT_STILL_DARK && sunny.watch.owedNow().darkSec == 60 * kHourSec + 60);
+  CHECK(sunny.watch.owedNow().sunSec == 1 && near(sunny.watch.owedNow().panelMaxV, 18.5, 1e-4));
+}
+
+// What leaves a telling as it is, tried at random. The cases above pin a poll that is passed
+// over and a spacing that is named at a time or two each, with an alarm that waits. This goes
+// through the rest in short trials. What is owed when a trial starts is an alarm, a repeat, or
+// an alarm that a repeat has joined, each of them due at once or waiting behind two polls with
+// sun; or the sun's return, with the sun still on or two polls without it later. Then come, in
+// any order and at any time, the things that the watch has to leave it alone at: a poll that is
+// passed over, of the client's kind (the battery's voltage and neither reading) or without the
+// battery's voltage, whatever its other readings would show, within what a poll may stand for
+// after the last one that counted or later; the spacing of the polls named with no stop, the
+// one that the watch has or another, which leaves a poll the same room or not; polls that
+// stop; and the end of a day. After each of these there is to tell what there was, and the
+// state that the watch saves is what it was (the end of a day empties its day, and no more).
+// Two watches go through every trial. One is given all of it, and the other is not given the
+// polls that are passed over. The polls that count after it are the same for both, and so is
+// what they give and leave behind. The first of them stands for the time since the last poll
+// that counted, by the trial's own account: for none after a stop, or when it comes later than
+// a poll may stand for at the spacing named last. At that poll an alarm or a repeat is told
+// when the poll shows no sun, with the hours up to it, and with the sun of the two polls as a
+// burst where it waited. When the poll shows sun, nothing is told, or the sun's return where
+// the poll makes the run of sun steady, which the trial works out for itself as well. A return
+// that is owed stays as it is throughout.
+// The readings of the polls that are passed over (as wide as the client's reader lets through),
+// the spacings (5 s to an hour) and the times (a millisecond to 77.5 hours and a minute) are drawn
+// anew in every trial. Half of the trials start five minutes before the clock's end, at 49.7 days.
+static void testWhatLeavesATellingAlone() {
+  enum { kAlarm, kRepeat, kJoined, kReturn };
+  static const Event kOwed[] = {EVENT_DARK, EVENT_STILL_DARK, EVENT_DARK, EVENT_BACK};
+  // Sixteen starts: what is owed (four), in its first or its second form (waiting; for the
+  // return, two polls without sun after it), and the clock (near its end in the later eight).
+  Rig bases[16];
+  for (unsigned b = 0; b < 16; ++b) {
+    const unsigned kind = b % 8 / 2;
+    const bool second = b % 2 == 1;
+    // How many minutes the start takes: the later eight end five minutes before the clock's end.
+    const uint32_t minutes =
+        (kind == kAlarm ? 26U * 60U : (kind == kReturn ? 26U * 60U + 11U : 50U * 60U)) + (second ? 2U : 0U);
+    const uint32_t lead = (minutes + 5U) * kMinuteMs;
+    Rig rig(b < 8 ? 1000UL : (uint32_t)(0U - lead));
+    rig.start(kNight);
+    rig.run(kDead, 26 * 60);
+    // The alarm was told, and its repeat falls due 24 hours after it; or it was not, and the
+    // repeat joins it.
+    if (kind == kRepeat) rig.watch.said();
+    if (kind == kRepeat || kind == kJoined) rig.run(kDead, 24 * 60);
+    if (kind == kReturn) {
+      // The alarm was told, and the eleventh poll with sun makes it steady.
+      rig.watch.said();
+      rig.run(kSun, 11);
+    }
+    if (second) rig.run(kind == kReturn ? kDead : kSun, 2);
+    CHECK(rig.nowMs == (b < 8 ? 1000UL + minutes * kMinuteMs : (uint32_t)(0U - 5U * kMinuteMs)));
+    CHECK(rig.dark == 1 && rig.stillDark == (kind == kRepeat || kind == kJoined ? 1u : 0u) &&
+          rig.back == (kind == kReturn ? 1u : 0u));
+    CHECK(rig.watch.owed().event == kOwed[kind] && rig.watch.alert() == (kind != kReturn));
+    CHECK(rig.watch.owedNow().event == (kind != kReturn && second ? EVENT_NONE : kOwed[kind]));
+    bases[b] = rig;
+  }
+  // What the trials met, by what was owed (eight). Polls passed over: of the client's kind
+  // within what a poll may stand for, and later than that or after a stop; without the battery's
+  // voltage, the same two. The spacing named again, another with the same room, another with
+  // other room. A stop. The end of a day.
+  enum { kCases = 9 };
+  unsigned met[8][kCases];
+  memset(met, 0, sizeof(met));
+  // And what the first poll that counted came to: an alarm or a repeat told, one held back,
+  // steady sun; a return that stayed owed.
+  unsigned first[8][4];
+  memset(first, 0, sizeof(first));
+  unsigned stoodForNone = 0, stoodForTime = 0;
+  unsigned passedOverTheEnd = 0, countedOverTheEnd = 0, timeOverTheEnd = 0;  // after the clock started over
+  static const float kNoNumber[] = {NAN, INFINITY, -INFINITY};
+  uint32_t x = 990274311UL;
+  const auto pick = [&x](uint32_t n) -> uint32_t {
+    x = x * 1664525UL + 1013904223UL;
+    return (x >> 10) % n;
+  };
+  // How long after what came before it a poll comes: within a minute, or within the 15 minutes
+  // that a poll may stand for at the least (three times in eight each); past them, up to twice
+  // as long; or half an hour to 5.5 hours and, one time in eleven, up to 77.5 hours and a minute.
+  const auto waitOf = [&pick]() -> uint32_t {
+    const uint32_t span = pick(8);
+    if (span < 3) return 1UL + pick(60000UL);
+    if (span < 6) return 60000UL + pick(840001UL);
+    if (span == 6) return 900001UL + pick(900000UL);
+    const uint32_t r = pick(331UL);  // from 300 on, 144 minutes to a step
+    return (r < 300 ? 30UL + r : 330UL + (r - 300UL) * 144UL) * 60000UL + pick(60000UL);
+  };
+  const unsigned kTrials = 48000;
+  for (unsigned trial = 0; trial < kTrials; ++trial) {
+    const unsigned b = trial % 16;
+    const unsigned st = b % 8;
+    const unsigned kind = st / 2;
+    const bool waits = kind != kReturn && st % 2 == 1;
+    Rig all = bases[b];      // is given everything
+    Rig counted = bases[b];  // is not given the polls that are passed over
+    const Change toTell = all.watch.owedNow();
+    State before = all.watch.state();
+    uint32_t spacing = kMinuteMs;   // the polls so far came a minute apart
+    uint32_t roomMs = STEP_CAP_MS;  // what a poll may stand for at that spacing
+    uint64_t sinceCountedMs = 0;    // since the last poll that counted
+    bool stopped = false;
+    bool dayEnded = false;
+    const unsigned steps = 1 + pick(5);
+    for (unsigned step = 0; step < steps; ++step) {
+      const unsigned what = pick(9);
+      if (what < 5) {
+        // A poll that the watch passes over. A client names its spacing before every poll.
+        const uint32_t wait = waitOf();
+        const bool lacking = pick(2) == 1;
+        Sample s;
+        if (!lacking) {
+          // The client's kind: a battery of 5 to 40 V, as its reader takes it, and neither reading.
+          const float battery = 5.0f + 0.01f * (float)pick(3501);
+          const float volts = kNoNumber[pick(3)];
+          const float amps = kNoNumber[pick(3)];
+          s = sampleOf(battery, volts, amps);
+        } else {
+          // Without the battery's voltage: other readings are there or not, up to 80 V and 100 A.
+          const float volts = pick(4) == 0 ? kNoNumber[pick(3)] : 0.05f * (float)pick(1601);
+          const uint32_t form = pick(8);  // no current twice in eight, one up to 5 A three times
+          const float amps = form < 2 ? kNoNumber[pick(3)] : (form < 5 ? 0.01f : 0.2f) * (float)pick(501);
+          s = sampleOf(kNoNumber[pick(3)], volts, amps);
+        }
+        all.watch.setPollInterval(spacing);
+        counted.watch.setPollInterval(spacing);
+        const Change given = all.after(wait, s);
+        counted.nowMs += wait;
+        sinceCountedMs += wait;
+        CHECK(given.event == EVENT_NONE && given.darkSec == before.darkSec &&
+              all.events() == counted.events());
+        const bool late = stopped || sinceCountedMs > roomMs;
+        ++met[st][(lacking ? 2 : 0) + (late ? 1 : 0)];
+        if (b >= 8 && all.nowMs < 0x80000000UL) ++passedOverTheEnd;
+      } else if (what < 7) {
+        // The spacing named with no stop: the one that the watch has, or another, from 5 s to
+        // an hour. Up to 257 s it leaves a poll the 15 minutes (STEP_CAP_MS).
+        const uint32_t which = pick(4);
+        uint32_t next = spacing;
+        if (which == 1 || which == 2) next = 5000UL + pick(295001UL);
+        if (which == 3) next = 300001UL + pick(3300000UL);
+        const uint64_t longest = (uint64_t)next * 7 / 2;
+        const uint32_t nextRoom = longest <= STEP_CAP_MS ? STEP_CAP_MS : (uint32_t)longest;
+        ++met[st][next == spacing ? 4 : (nextRoom == roomMs ? 5 : 6)];
+        spacing = next;
+        roomMs = nextRoom;
+        all.watch.setPollInterval(spacing);
+        counted.watch.setPollInterval(spacing);
+      } else if (what == 7) {
+        all.watch.pollsStopped();
+        counted.watch.pollsStopped();
+        stopped = true;
+        ++met[st][7];
+      } else {
+        // The day ends, for both watches: each gives the day that was and starts an empty one.
+        const Day was = all.watch.today();
+        const Day a = all.watch.finishDay();
+        const Day c = counted.watch.finishDay();
+        CHECK(a.seenSec == was.seenSec && a.sunSec == was.sunSec && a.panelMaxV == was.panelMaxV && a.bestW == was.bestW);
+        CHECK(c.seenSec == was.seenSec && c.sunSec == was.sunSec && c.panelMaxV == was.panelMaxV && c.bestW == was.bestW);
+        memset(&before.day, 0, sizeof(before.day));
+        dayEnded = true;
+        ++met[st][8];
+      }
+      CHECK(sameChange(all.watch.owedNow(), toTell) && sameChange(counted.watch.owedNow(), toTell));
+      CHECK(sameState(all.watch.state(), before) && sameState(counted.watch.state(), before));
+    }
+    // Polls that count, the same for both watches: a first one at any time, then a minute apart.
+    const unsigned polls = 1 + pick(14);
+    const unsigned weather = pick(3);  // no sun, sun, sun now and then
+    for (unsigned k = 0; k < polls; ++k) {
+      const uint32_t wait = k == 0 ? waitOf() : kMinuteMs;
+      const Sample s = weather == 0 ? kDead : (weather == 1 ? kSun : (pick(3) == 0 ? kSun : kDead));
+      const uint32_t seenBefore = all.watch.today().seenSec;
+      all.watch.setPollInterval(spacing);
+      counted.watch.setPollInterval(spacing);
+      const Change a = all.after(wait, s);
+      const Change c = counted.after(wait, s);
+      CHECK(sameChange(a, c) && all.events() == counted.events());
+      CHECK(sameChange(all.watch.owedNow(), counted.watch.owedNow()) && sameChange(all.watch.owed(), counted.watch.owed()));
+      CHECK(sameState(all.watch.state(), counted.watch.state()));
+      if (kind == kReturn) {
+        // A return that is owed stays as it is: only a new alarm takes its place, 26 hours on.
+        CHECK(a.event == EVENT_NONE && sameChange(all.watch.owedNow(), toTell));
+      }
+      if (k > 0) continue;
+      sinceCountedMs += wait;
+      const bool none = stopped || sinceCountedMs > roomMs;
+      const uint32_t sec = none ? 0 : (uint32_t)(sinceCountedMs / 1000U);
+      CHECK(all.watch.today().seenSec == seenBefore + sec);
+      ++(none ? stoodForNone : stoodForTime);
+      if (b >= 8 && all.nowMs < 0x80000000UL) {
+        ++countedOverTheEnd;
+        if (!none) ++timeOverTheEnd;
+      }
+      const Change tells = all.watch.owedNow();
+      if (kind == kReturn) {
+        ++first[st][3];
+      } else if (!sunOn(s.panelVolts, s.batteryVolts, s.chargeAmps)) {
+        // No sun: the alarm or the repeat is told, with all the time until now, and with the
+        // sun of the two polls as a burst where it waited.
+        CHECK(a.event == EVENT_NONE && tells.event == kOwed[kind] && tells.darkSec == before.darkSec + sec);
+        CHECK(tells.sunSec == (waits ? 120u : 0u) && near(tells.panelMaxV, waits ? 18.5 : 0.2, 0.006));
+        CHECK(all.watch.state().darkSec == tells.darkSec && all.watch.alert());
+        ++first[st][0];
+      } else {
+        // Sun: no alarm and no repeat is told. The run of sun is steady with this poll when it
+        // began ten minutes before it or longer. It began at the first of the two polls with
+        // sun before the trial, a minute before the second; and a stop, a gap or the end of a
+        // day starts a run over.
+        const bool steady = waits && !none && !dayEnded && 60 + sec >= SUN_BACK_SEC;
+        if (steady) {
+          CHECK(a.event == EVENT_BACK && sameChange(tells, a) && a.darkSec == before.darkSec + sec);
+          CHECK(all.watch.state().darkSec == 0 && !all.watch.alert());
+          ++first[st][2];
+        } else {
+          CHECK(a.event == EVENT_NONE && tells.event == EVENT_NONE && all.watch.owed().event == kOwed[kind]);
+          ++first[st][1];
+        }
+      }
+    }
+  }
+  // That the trials came by each case, about twice as often as is asked for: each of the nine
+  // with each of the eight things owed, and each outcome of the first poll that counted with
+  // each of them that can have it.
+  unsigned sums[kCases];
+  memset(sums, 0, sizeof(sums));
+  unsigned least = 0xFFFFFFFFu;
+  for (unsigned st = 0; st < 8; ++st) {
+    for (unsigned c = 0; c < kCases; ++c) {
+      sums[c] += met[st][c];
+      if (met[st][c] < least) least = met[st][c];
+    }
+  }
+  unsigned told = 0, held = 0, steady = 0, kept = 0;
+  unsigned leastTold = 0xFFFFFFFFu, leastHeld = 0xFFFFFFFFu, leastSteady = 0xFFFFFFFFu, leastKept = 0xFFFFFFFFu;
+  for (unsigned st = 0; st < 8; ++st) {
+    told += first[st][0];
+    held += first[st][1];
+    steady += first[st][2];
+    kept += first[st][3];
+    if (st / 2 == kReturn) {
+      if (first[st][3] < leastKept) leastKept = first[st][3];
+      continue;
+    }
+    if (first[st][0] < leastTold) leastTold = first[st][0];
+    if (first[st][1] < leastHeld) leastHeld = first[st][1];
+    if (st % 2 == 1 && first[st][2] < leastSteady) leastSteady = first[st][2];
+  }
+  CHECK(least >= 480);
+  CHECK(leastTold >= 1600 && leastHeld >= 1200 && leastSteady >= 110 && leastKept >= 3000);
+  CHECK(stoodForNone >= 16000 && stoodForTime >= 7000);
+  CHECK(passedOverTheEnd >= 13000 && countedOverTheEnd >= 9500 && timeOverTheEnd >= 2000);
+  printf("  (the trials of what leaves a telling alone: %u trials; %u polls passed over, %u of them after a stop or "
+         "later than a poll may stand for; the spacing named again %u times, another with the same room %u times, "
+         "another with other room %u times; %u stops; %u ends of a day; each of the eight things owed met each of "
+         "these %u times or more; after the clock started over, %u polls passed over and %u first polls that counted, "
+         "%u of them with no stop or gap before; the first poll that counted came after a stop or a gap %u times and "
+         "with neither %u times; it told an alarm or a repeat %u times, held one back %u times, made the sun steady "
+         "%u times, and left a return owed %u times)\n",
+         kTrials, sums[0] + sums[1] + sums[2] + sums[3], sums[1] + sums[3], sums[4], sums[5], sums[6], sums[7], sums[8],
+         least, passedOverTheEnd, countedOverTheEnd, timeOverTheEnd, stoodForNone, stoodForTime, told, held, steady,
+         kept);
+}
+
 static void statusText(const ClientPanel &panel, char *out, size_t size) {
   JsonDocument doc;
   JsonObject obj = doc.to<JsonObject>();
@@ -4480,6 +6246,105 @@ static void testAlertTexts() {
   // One minute of sun in bursts is bursts.
   describeAlert(alertOf(true, 26, 18.5f, 1), "Silas", 12.4f, 0.3f, text, sizeof(text));
   CHECK(strstr(text, "only 1 min in bursts") != nullptr);
+  // An alarm that tells of sun in bursts says so in every wording, the shorter ones too: "no
+  // sun" would say that there was none. The server gives the client's id for a site without a
+  // name, and with an id of 47 characters the advice no longer fits.
+  char uid[48];
+  memset(uid, '8', sizeof(uid) - 1);
+  memcpy(uid, "dev:", 4);
+  uid[sizeof(uid) - 1] = '\0';
+  describeAlert(alertOf(true, 26, 18.5f, 19), uid, 12.4f, 0.3f, text, sizeof(text));
+  CHECK(strncmp(text, uid, 47) == 0);
+  CHECK_TEXT(text + 47, ": no steady sun on the solar panel for 26 h, only 19 min in bursts (battery 12.4V)");
+  // The same id and an alarm without bursts: the advice goes as well, and it says "no sun".
+  describeAlert(alertOf(true, 26, 18.5f, 0), uid, 12.4f, 0.3f, text, sizeof(text));
+  CHECK(strncmp(text, uid, 47) == 0);
+  CHECK_TEXT(text + 47, ": no sun on the solar panel for 26 h (18.5V at most, battery 12.4V)");
+  // Where each wording of an alarm with bursts gives way, by the length of the name: the advice
+  // goes when the full text no longer fits, and the minutes when the shorter one does not either.
+  char longSite[121];
+  unsigned withAdvice = 0, withMinutes = 0, shortest = 0;
+  for (size_t nameLength = 0; nameLength < sizeof(longSite); ++nameLength) {
+    memset(longSite, 'W', nameLength);
+    longSite[nameLength] = '\0';
+    char fullText[400];
+    char shorterText[400];
+    const int fullLength = snprintf(fullText, sizeof(fullText),
+                                    "%s: no steady sun on the solar panel for 26 h, only 19 min in bursts (battery 12.4V). "
+                                    "Look for a loose or corroded connection.",
+                                    longSite);
+    const int shorterLength =
+        snprintf(shorterText, sizeof(shorterText),
+                 "%s: no steady sun on the solar panel for 26 h, only 19 min in bursts (battery 12.4V)", longSite);
+    describeAlert(alertOf(true, 26, 18.5f, 19), longSite, 12.4f, 0.3f, text, sizeof(text));
+    if (fullLength < (int)SMS_TEXT_MAX) {
+      CHECK_TEXT(text, fullText);
+      ++withAdvice;
+    } else if (shorterLength < (int)SMS_TEXT_MAX) {
+      CHECK_TEXT(text, shorterText);
+      ++withMinutes;
+    } else {
+      CHECK_TEXT(text, "Solar panel: no steady sun");
+      ++shortest;
+    }
+  }
+  CHECK(withAdvice == 36 && withMinutes == 42 && shortest == 43);  // names of up to 35, 77 and 120 characters
+  // For every length of name, the widest figures and absurd ones: an alarm with bursts says
+  // "no steady sun" and never "no sun", with the minutes in all but the shortest wording, and
+  // an alarm without bursts never speaks of steady sun or of bursts.
+  const uint16_t kBurstMinutes[] = {1, 19, 1439, 65535};
+  const uint16_t kAlarmHours[] = {26, 999, 65535};
+  const float kBatteries[] = {12.4f, 99.9f, 199.9f, 1e30f, -1e30f};
+  for (size_t nameLength = 0; nameLength < sizeof(longSite); ++nameLength) {
+    memset(longSite, 'W', nameLength);
+    longSite[nameLength] = '\0';
+    for (size_t m = 0; m < sizeof(kBurstMinutes) / sizeof(kBurstMinutes[0]); ++m) {
+      for (size_t h = 0; h < sizeof(kAlarmHours) / sizeof(kAlarmHours[0]); ++h) {
+        for (size_t b = 0; b < sizeof(kBatteries) / sizeof(kBatteries[0]); ++b) {
+          memset(text, 0x7F, sizeof(text));
+          describeAlert(alertOf(true, kAlarmHours[h], 18.5f, kBurstMinutes[m]), longSite, kBatteries[b], 0.3f, text,
+                        sizeof(text));
+          const size_t length = strnlen(text, sizeof(text));
+          CHECK(length > 0 && length < SMS_TEXT_MAX && plainAscii(text));
+          CHECK(strstr(text, "no steady sun") != nullptr && strstr(text, "no sun") == nullptr);
+          char minutesText[40];
+          snprintf(minutesText, sizeof(minutesText), "only %u min in bursts", (unsigned)kBurstMinutes[m]);
+          CHECK(strstr(text, minutesText) != nullptr || strcmp(text, "Solar panel: no steady sun") == 0);
+          memset(text, 0x7F, sizeof(text));
+          describeAlert(alertOf(true, kAlarmHours[h], 18.5f, 0), longSite, kBatteries[b], 0.3f, text, sizeof(text));
+          const size_t without = strnlen(text, sizeof(text));
+          CHECK(without > 0 && without < SMS_TEXT_MAX && plainAscii(text));
+          CHECK(strstr(text, "no sun") != nullptr && strstr(text, "steady") == nullptr &&
+                strstr(text, "bursts") == nullptr);
+        }
+      }
+    }
+  }
+  // And in a buffer of any size: the full text, the one without the advice, the shortest, or
+  // (in a buffer too small for that, which 26 characters and the zero need) a piece of the
+  // shortest. Never a piece of a longer one, and never "no sun".
+  char burstFull[SMS_TEXT_MAX];
+  describeAlert(alertOf(true, 26, 18.5f, 19), "Silas", 12.4f, 0.3f, burstFull, sizeof(burstFull));
+  const char *const kBurstShorter = "Silas: no steady sun on the solar panel for 26 h, only 19 min in bursts (battery 12.4V)";
+  const char *const kBurstShortest = "Solar panel: no steady sun";
+  CHECK(strlen(burstFull) == 129 && strlen(kBurstShorter) == 87 && strlen(kBurstShortest) == 26);
+  for (size_t size = 1; size <= sizeof(burstFull); ++size) {
+    char small[SMS_TEXT_MAX + 1];
+    memset(small, 0x7F, sizeof(small));
+    describeAlert(alertOf(true, 26, 18.5f, 19), "Silas", 12.4f, 0.3f, small, size);
+    CHECK(small[size] == 0x7F);  // nothing written past the buffer
+    const size_t length = strnlen(small, size);
+    CHECK(length < size);
+    if (size > 129) {
+      CHECK_TEXT(small, burstFull);
+    } else if (size > 87) {
+      CHECK_TEXT(small, kBurstShorter);
+    } else if (size > 26) {
+      CHECK_TEXT(small, kBurstShortest);
+    } else {
+      CHECK(length == size - 1 && strncmp(small, kBurstShortest, length) == 0);
+    }
+  }
   // A buffer too small for anything else.
   char tiny[24];
   describeAlert(alertOf(true, 26, 0.2f, 0), "Silas", 12.6f, 0.1f, tiny, sizeof(tiny));
@@ -4623,7 +6488,7 @@ static void testAttentionTexts() {
   }
   panel.say(dayEnd(11) + 60, 31);
   CHECK(describeAttention(panel, text, sizeof(text)));
-  CHECK_TEXT(text, "no sun on the solar panel for 31 h");
+  CHECK_TEXT(text, "no steady sun on the solar panel for 31 h");
 
   // The longest of each fits its buffer.
   ClientPanel wide;
@@ -4653,7 +6518,8 @@ static void testAttentionTexts() {
   }
   wide.say(dayEnd(6) + 1, 65535);
   CHECK(describeAttention(wide, text, sizeof(text)));
-  CHECK(strlen(text) == 37);
+  CHECK_TEXT(text, "no steady sun on the solar panel for 65535 h");
+  CHECK(strlen(text) == 44);
   // A buffer too small cuts the text, and does not run over.
   char small[20];
   memset(small, 0x7F, sizeof(small));
@@ -4752,7 +6618,7 @@ static void testDeadPanelEndToEnd() {
   CHECK(site.panel.strip.newest()->sunMin == 0 && site.panel.strip.newest()->maxVTenths == 2);
   char text[ATTENTION_TEXT_MAX];
   CHECK(describeAttention(site.panel, text, sizeof(text)));
-  CHECK_TEXT(text, "no sun on the solar panel for 31 h");
+  CHECK_TEXT(text, "no steady sun on the solar panel for 31 h");
   CHECK(site.lastChanges == 0);
 
   // Two more days: a text a day.
@@ -5636,6 +7502,9 @@ int main() {
   testStateRoundTrip();
   testStateRejects();
   testOwedEvent();
+  testAlarmNeverTold();
+  testPollsStopped();
+  testWatchWalk();
   testWriteDay();
   testWriteAlert();
   testSizes();
@@ -5666,6 +7535,8 @@ int main() {
   testArrivalsWait();
   testArrivalsInOrder();
   testReportAndAlarmOfOneMinute();
+  testAlarmToldLate();
+  testWhatLeavesATellingAlone();
   testWriteStatus();
   testReadAlert();
   testAlertTexts();

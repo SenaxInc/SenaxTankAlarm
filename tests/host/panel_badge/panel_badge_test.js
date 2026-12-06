@@ -141,12 +141,12 @@ checkBadge('(g) an old day with a few minutes', badge, { st: 'darkDay', at: NOW 
            'Nothing heard of the solar panel since T' + (NOW - 400000) + '. Before that: Panel: 20 min sun last day.');
 
 // (f) the client's alarm: with the last day's figures, and before any day
-checkBadge('(f) no sun, alarm on', badge, { st: 'noSun', at: RECENT, h: 31, sun: 3, v: 0.2, w: 0, usual: 829 },
-           'Panel: NO SUN 31 h', 'var(--danger)',
+checkBadge('(f) no steady sun, alarm on', badge, { st: 'noSun', at: RECENT, h: 31, sun: 3, v: 0.2, w: 0, usual: 829 },
+           'Panel: NO STEADY SUN 31 h', 'var(--danger)',
            'No steady sun on the solar panel for 31 hours of readings.' +
            ' In its last day it read 0.2 V at most and gave 0.0 W at best.');
-checkBadge('(f) no sun, no day yet', badge, { st: 'noSun', at: RECENT, h: 27 },
-           'Panel: NO SUN 27 h', 'var(--danger)', 'No steady sun on the solar panel for 27 hours of readings.');
+checkBadge('(f) no steady sun, no day yet', badge, { st: 'noSun', at: RECENT, h: 27 },
+           'Panel: NO STEADY SUN 27 h', 'var(--danger)', 'No steady sun on the solar panel for 27 hours of readings.');
 
 // (g) nothing heard for over 48 hours: the badge says so, with what it said before
 checkBadge('(g) 48 hours old is still shown', badge, { st: 'ok', at: NOW - 172800, sun: 829, v: 19.2, w: 54.9 },
@@ -156,7 +156,7 @@ checkBadge('(g) older than that', badge, { st: 'ok', at: NOW - 172801, sun: 829,
            'Nothing heard of the solar panel since T' + (NOW - 172801) + '. Before that: Panel OK.');
 checkBadge('(g) an old alarm', badge, { st: 'noSun', at: NOW - 400000, h: 50 },
            'Panel: no recent day', 'var(--muted)',
-           'Nothing heard of the solar panel since T' + (NOW - 400000) + '. Before that: Panel: NO SUN 50 h.');
+           'Nothing heard of the solar panel since T' + (NOW - 400000) + '. Before that: Panel: NO STEADY SUN 50 h.');
 // A day that ends after the browser's clock (the client's clock runs ahead) is not old.
 checkBadge('(g) ahead of the clock', badge, { st: 'ok', at: NOW + 500, sun: 829, v: 19.2, w: 54.9 },
            'Panel OK', '#10b981', 'Sun on the solar panel for 13.8 h in its last day.' + FIGURES);

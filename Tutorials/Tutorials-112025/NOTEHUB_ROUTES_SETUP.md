@@ -460,7 +460,7 @@ entry for each such panel and a line of text that is ready to print:
 
 ```json
 "panels": [ { "client": "dev:...", "site": "Silas",
-              "text": "no sun on the solar panel for 26 h" } ]
+              "text": "no steady sun on the solar panel for 26 h" } ]
 ```
 
 A panel needs a look when its client's alarm is on (no steady sun for 26 hours), when its

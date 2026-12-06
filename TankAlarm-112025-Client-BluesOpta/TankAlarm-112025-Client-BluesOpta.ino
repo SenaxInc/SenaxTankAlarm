@@ -925,6 +925,10 @@ static float gLastBatteryAlertVoltage = 0.0f;
 // PANEL_DAY_COPY_UNKNOWN when it is not known: a write that failed leaves the copy from before
 // it, or the new one. A copy that was given up unread is written over at once
 // (panelDayReady()); when that write fails it is still there, and may read at a later start.
+// (A write counts as failed when the shared writer says so, tankalarm_posix_write_file_atomic().
+// It goes by what fwrite() returns and not by the close of its temporary file: a write that
+// fails only at that close, as it may on a full flash, counts as one that succeeded here, and
+// can leave a copy that is short or empty, which reads as none at the next start.)
 // notePanelPoll() and finishPanelDay() go by it: while the copy is not known, every end of two
 // hours or more without steady sun is a write to try, and so is every daily report of a
 // charger that is not polled. (The counts above are of writes that succeed.)
@@ -934,7 +938,32 @@ static unsigned long gPanelDaySavedMillis = 0;  // when the flash copy was last 
 static bool gPanelDayReady = false;             // the watch is the one to feed, to report and to save
 static uint8_t gPanelDayLoadTries = 0;          // tries so far that could not read the flash copy
 static bool gPanelDayReportPassed = false;      // a daily report went by in this run
+static bool gPanelDayHeldOver = false;          // the report did not carry the day: see finishPanelDay()
 static uint32_t gPanelDayCopyDarkSec = 0;       // see PANEL_DAY_COPY_UNKNOWN
+// A daily report whose first part had no memory is not sent (sendDailyReport()). It stays due,
+// and loop() tries it again this long after, and again, until it has been tried
+// DAILY_REPORT_TRIES times: a shortage that passes then costs the report a quarter of an hour,
+// and not a day. After the last try that day's report is given up, and the next one comes at
+// its own time. A report that went out many hours late would carry a day that much longer than
+// a day and be followed by the next one that much sooner, which the server would read as a day
+// with too little sun and a day too short to judge.
+// The last try comes a little over two hours after the first: each is made at the first pass
+// of loop() that comes this long after the one before was made, and the time that the tries
+// and the passes take adds up. Two cases aside. No try is made in CRITICAL_HIBERNATE, in which
+// loop() makes no report at all: the tries go on when that state ends, however long it lasted.
+// And in solar-only mode, whose reports come when they can, the tries do not end while the
+// mode lasts: they are made while its conditions for a report hold, and wait while they do
+// not. When the mode ends, a report that has been tried DAILY_REPORT_TRIES times or more is
+// given up at its next try that fails. In both cases a report can go out many hours late, as a
+// report can whose hour passes in CRITICAL_HIBERNATE.
+// Nothing is written to flash for a report that was not sent, so the tries wear nothing; and
+// nothing of them is kept over a restart, after which the next report is the one that loop()'s
+// rules next find due: the schedule's, or in solar-only mode that mode's own.
+#define DAILY_REPORT_RETRY_MS 900000UL
+#define DAILY_REPORT_TRIES 9
+static bool gDailyReportGivenUp = false;             // the last daily report was not sent, for lack of memory
+static unsigned long gDailyReportGivenUpMillis = 0;  // ... and when loop() last tried it
+static uint8_t gDailyReportTries = 0;                // ... and how many tries in a row were not sent
 
 // Analog Vin voltage divider monitoring
 static float gVinVoltage = 0.0f;          // Last reading from voltage divider (actual battery V)
@@ -2372,6 +2401,13 @@ void loop() {
   // Restore periodic mode when the temporary service window expires
   checkServiceWindowExpiry(now);
   
+  // While the charger is not polled (solar monitoring is switched off, or its reader did not
+  // start) the solar panel's watch is told so in every pass: the time until the next poll is
+  // then not time that polls covered, however short it is (panelday::Watch::pollsStopped()).
+  if (!gSolarManager.isEnabled()) {
+    gPanelWatch.pollsStopped();
+  }
+
   // Poll solar charger for battery health data (SunSaver MPPT via RS-485)
   // In CRITICAL_HIBERNATE we still poll the solar charger (if enabled) to detect
   // battery recovery, but at reduced frequency (controlled by sleep duration).
@@ -2607,15 +2643,51 @@ void loop() {
       }
     }
 
+    // A report that was not sent for lack of memory (gDailyReportGivenUp) stays due until one
+    // goes out, or until it is given up for the day (below). Nothing is moved on for it, but
+    // the rules above can stop saying so all the same: a client that never had the time counts
+    // its 24 hours from the try, and a config update schedules the next report anew. So the
+    // mark itself makes the report due, every DAILY_REPORT_RETRY_MS and not at every pass, and
+    // in solar-only mode under that mode's conditions (as above). Like all of this block it
+    // waits while the client is in CRITICAL_HIBERNATE.
+    if (gDailyReportGivenUp) {
+      reportDue = (unsigned long)(millis() - gDailyReportGivenUpMillis) >= DAILY_REPORT_RETRY_MS &&
+                  (!isSolarOnlyActive() ||
+                   (currentEpoch() > 0.0 && gSolarOnlyStartupComplete && isSensorVoltageGateOpen()));
+    }
+
     if (reportDue) {
       sendDailyReport();
       // The panel's day ends with the report, whose solar block carried its figures.
       finishPanelDay();
-      gSolarOnlyLastReportEpoch = currentEpoch();
-      if (isSolarOnlyActive()) {
-        saveSolarStateToFlash();  // Persist last report epoch across power cycles
+      if (gDailyReportGivenUp) {
+        if (gDailyReportTries < 0xFF) {
+          ++gDailyReportTries;
+        }
+        if (gDailyReportTries >= DAILY_REPORT_TRIES && !isSolarOnlyActive()) {
+          // The last try, a little over two hours after the first as a rule
+          // (DAILY_REPORT_TRIES has the cases in which it is later): this day's report is
+          // given up, and all goes on as after a report (below). The day's counts and the
+          // solar panel's day are still there, and go with the next day's report. In
+          // solar-only mode nothing is given up; a report that the mode leaves behind with
+          // this many tries or more is given up here at its next try that fails.
+          gDailyReportGivenUp = false;
+          Serial.println(F("Daily report given up for today: out of memory"));
+          addSerialLog("Daily report given up for today: out of memory");
+        }
       }
-      scheduleNextDailyReport();
+      if (gDailyReportGivenUp) {
+        // Not sent, and to be tried again: the time of the last report and the schedule stay
+        // as they are, and nothing is written to flash.
+        gDailyReportGivenUpMillis = millis();
+      } else {
+        gDailyReportTries = 0;
+        gSolarOnlyLastReportEpoch = currentEpoch();
+        if (isSolarOnlyActive()) {
+          saveSolarStateToFlash();  // Persist last report epoch across power cycles
+        }
+        scheduleNextDailyReport();
+      }
     }
   }
   
@@ -4691,6 +4763,9 @@ static void enableDfuMode() {
   if (gConfig.solarCharger.enabled) {
     savePanelDay();
   }
+  // The solar reader is stopped below, and started again when the update fails: the first poll
+  // after that stands for no time, and starts a run of sun over.
+  gPanelWatch.pollsStopped();
 
   const char *restoreMode = gConfig.solarPowered ? "periodic" : "continuous";
 
@@ -5147,6 +5222,9 @@ static void applyConfigUpdate(const JsonDocument &doc) {
     if (gConfig.solarCharger.enabled && (!prevEnabled || transportChanged)) {
       // (Re)initialize transport with the new config.
       gSolarManager.end();
+      // The polls start over, on a line that may be another one: for the solar panel's watch
+      // the first of them stands for no time (panelday::Watch::pollsStopped()).
+      gPanelWatch.pollsStopped();
       if (gSolarManager.begin(gConfig.solarCharger)) {
         Serial.println(F("Solar charger reinitialized via config update"));
         addSerialLog("Solar charger reinitialized via config update");
@@ -5164,6 +5242,9 @@ static void applyConfigUpdate(const JsonDocument &doc) {
       gSolarManager.setConfig(gConfig.solarCharger);
       if (prevPoll != gConfig.solarCharger.pollIntervalSec) {
         gSolarManager.forcePollSoon();
+        // The watch judges the time since the poll before by how far apart the polls come now:
+        // the first one at the new interval stands for no time (panelday::Watch::pollsStopped()).
+        gPanelWatch.pollsStopped();
       }
       Serial.println(F("Solar: runtime config refreshed (no transport restart)"));
     }
@@ -7549,8 +7630,20 @@ static bool appendSolarDataToDaily(JsonDocument &doc) {
 // pass takes the sleep of the power state the client is in, and a little more. So in NORMAL the
 // polls come an interval apart, and in CRITICAL_HIBERNATE, which sleeps 5 minutes, polls set to
 // a minute come 5 minutes apart and polls set to 7 minutes come 10 apart. That is while the
-// state stays as it is: the first poll after a change of it can come up to one pass of the
-// slower state later, which the watch is not told (see STEP_CAP_MS for what that can cost).
+// state stays as it is. The first poll after a change of it can come up to one pass of the
+// slower state later, and the polls before a change came as the state before it had them:
+// the watch is told neither, only how far apart the polls come in the state at each poll, so
+// that two polls which fail just then can pass for a gap (see STEP_CAP_MS). When that happens
+// follows from how the state changes: three passes in a row have to ask for another state
+// (updatePowerState()), and what they ask goes by the battery's voltage as the charger's last
+// good poll read it. So the way into CRITICAL_HIBERNATE comes within two passes of a good
+// poll, and the watch keeps its room. The way out comes two of that state's passes, 10
+// minutes, after the good poll that read the voltage for it: with polls set to between 5 and
+// about 7 minutes, two polls that fail from then on cost the time since that good poll, 20 to
+// about 25 minutes, which is not counted, once. (On the way in, two polls that fail can pass
+// for a gap only when a config update moves the power thresholds between two good polls, and
+// with other figures: polls set to between about 2 and 5 minutes cost 17.5 to about 20.5
+// minutes, and polls set to 10 minutes or just under cost 35 to about 35.5.)
 static uint32_t solarPollSpacingMs() {
   const uint32_t pollMs = (uint32_t)gConfig.solarCharger.pollIntervalSec * 1000UL;
   const uint32_t passMs = (uint32_t)getPowerStateSleepMs(gPowerState);
@@ -7565,12 +7658,33 @@ static uint32_t solarPollSpacingMs() {
 // has shown no steady sun for 26 hours of polls, every 24 hours while that lasts, and when the
 // sun is back. What it says is owed until its alarm note is made. The watch goes to flash at
 // once, with the alarm still owed, then the note is made, then the watch goes to flash again,
-// without it. A restart between the two writes therefore sends the alarm at the first poll
-// after it: a second time, if the note was already made, which is better than not at all. A
-// note that could not be built for lack of memory is tried again at the next poll. With nothing
-// to say, the watch goes to flash every 6 hours (PANEL_DAY_SAVE_INTERVAL_MS), and when steady
-// sun ends a time without it of two hours or more that the flash copy still holds: each
-// morning, as a rule.
+// without it. A restart between the two writes therefore sends the alarm after it: a second
+// time, if the note was already made, which is better than not at all. A note that could not
+// be built for lack of memory is tried again at the polls that follow, and an alarm that is
+// told late in this way tells of all the time until its telling: the hours that the time
+// without steady sun has reached by then, with the highest voltage and the sun in bursts of all
+// of them (panelday::Watch::owedNow()). The repeat after it tells of the time since
+// (panelday::Watch::said()).
+// An alarm or a repeat that is owed from before this poll (its note could not be built, or a
+// restart found it in the flash copy) is not told at a poll that shows sun: the watch gives
+// nothing to tell then, and nothing is said or written for it. The sun may be coming back, and
+// then its return is the one note, in the alarm's place; when it does not last, the next poll
+// without sun tells the alarm, with that sun as a burst.
+// Nothing is written for a try at the note, or a client that is short of memory would write
+// its flash at every poll. So until the write that follows the telling, the flash copy is one
+// that still owes the alarm: the one made when it fell due, or a later one, as the watch goes
+// to flash every 6 hours (PANEL_DAY_SAVE_INTERVAL_MS) and when a daily report ends the panel's
+// day (finishPanelDay()), whatever is owed. A restart before that write, or after it failed,
+// tells the alarm a second time from what that copy has and what the polls since the restart
+// add to it until it is told, so its hours and its figures can differ from those of the first
+// telling. They can be fewer hours where that telling came later than the copy (the time
+// without steady sun comes back as the copy had it, as after any restart). And what the polls
+// since the restart show counts with the copy: the panel voltage of each of them where it is
+// the highest, the first poll's too, at which the alarm is told unless it shows sun; and,
+// where the alarm waits (for a poll without sun, as said above, or for memory), the time and
+// the sun of the polls until it is told. The watch also goes to flash when steady sun ends a
+// time without it of two hours or more that the flash copy still holds: each morning, as a
+// rule.
 //
 // Nothing goes to the watch while its flash copy is still to be read (panelDayReady()): a watch
 // that started from nothing would be written over a copy that is good.
@@ -7609,8 +7723,9 @@ static void notePanelPoll() {
     savePanelDay();
   }
   // What is owed: this poll's event, or one from before (also from before a restart) whose note
-  // is not made yet. By value, as said() clears it.
-  const panelday::Change owed = gPanelWatch.owed();
+  // is not made yet, as it is told now. Nothing, while the watch holds an alarm back for the
+  // sun, which the last poll that it counted showed. By value, as said() clears it.
+  const panelday::Change owed = gPanelWatch.owedNow();
   if (owed.event != panelday::EVENT_NONE && sendPanelAlarm(owed)) {
     gPanelWatch.said();
     savePanelDay();
@@ -7625,7 +7740,8 @@ static void notePanelPoll() {
 // it when "se" is set, which follows the low-battery setting: whoever is told of a flat battery
 // is told of the dead panel that comes weeks before it. In CRITICAL_HIBERNATE the first alarm
 // and "panel_ok" still go out, as each is sent once; the daily repeats are left out, as the
-// other solar alarms are, to save power.
+// other solar alarms are, to save power. A first alarm that is still owed when its repeat falls
+// due stays the first alarm (panelday::Watch::owed()), so it is not left out with them.
 // True when the alarm needs no more telling: its note went to publishNote(), or it is a repeat
 // that is left out. False when the note could not be built whole, for lack of memory: the watch
 // then keeps owing the alarm, and notePanelPoll() tries again.
@@ -7669,7 +7785,7 @@ static bool sendPanelAlarm(const panelday::Change &change) {
     snprintf(logMsg, sizeof(logMsg), "Solar panel: sun again after %lu h (panel %.2fV)",
              (unsigned long)(change.darkSec / 3600UL), data.arrayVoltage);
   } else {
-    snprintf(logMsg, sizeof(logMsg), "Solar panel: no sun for %lu h (panel %.2fV at most, battery %.2fV)",
+    snprintf(logMsg, sizeof(logMsg), "Solar panel: no steady sun for %lu h (panel %.2fV at most, battery %.2fV)",
              (unsigned long)(change.darkSec / 3600UL), change.panelMaxV, data.batteryVoltage);
   }
   Serial.println(logMsg);
@@ -7692,31 +7808,63 @@ static bool solarBlockInDailyReport() {
 
 // The panel's day so far, into the daily report's solar block as "panel": the minutes covered
 // by polls, the minutes of them with sun, the highest voltage and the best power.
-// sendDailyReport() calls this once appendSolarDataToDaily() has made that block. A link that
-// is down has its block too, and the figures then cover the part of the day it was up. Left
-// out of a report without a solar block, and until polls have covered some of the day:
-// figures of nothing would read as a day without sun. That leaves it out too while the flash
-// copy is still to be read (panelDayReady()): the day's figures are in the copy, and the watch
-// holds nothing until then. They are not sent later either: that day ends with this report
-// (finishPanelDay()).
+// sendDailyReport() calls this once appendSolarDataToDaily() has made that block, and after
+// all else that the server acts on is in the report. A link that is down has its block too, and
+// the figures then cover the part of the day it was up. Left out of a report without a solar
+// block, and until polls have covered some of the day: figures of nothing would read as a day
+// without sun. That leaves it out too while the flash copy is still to be read
+// (panelDayReady()): the day's figures are in the copy, and the watch holds nothing until then.
+// They are not sent later either: that day ends with this report (finishPanelDay()).
+//
+// The figures go into the report whole or not at all. A document that has no memory for all of
+// them would carry a part, which the server reads as another day or not at all: they are taken
+// out again, and the day is held over (gPanelDayHeldOver): it does not end with this report,
+// and the next one carries it as one longer day. A document that had run out of memory before
+// gets none of it, for the same reason: what it lacks cannot be told from here.
 static void appendPanelDayToDaily(JsonDocument &doc) {
   const panelday::Day &day = gPanelWatch.today();
   JsonObject solar = doc["solar"].as<JsonObject>();
   if (day.seenSec == 0 || solar.isNull()) {
     return;
   }
-  panelday::writeDay(day, gPanelWatch.alert(), gPanelWatch.darkSec(), solar["panel"].to<JsonObject>());
+  if (!doc.overflowed()) {
+    panelday::writeDay(day, gPanelWatch.alert(), gPanelWatch.darkSec(), solar["panel"].to<JsonObject>());
+    if (!doc.overflowed()) {
+      return;
+    }
+    solar.remove("panel");
+  }
+  gPanelDayHeldOver = true;
+  Serial.println(F("Solar panel: no memory for the day's figures in the daily report; they go with the next one"));
+  addSerialLog("Solar panel: day's figures held over, out of memory");
 }
 
 // The panel's day ends with the daily report, whose solar block carried it: also the report of
 // a client without a monitor in it, which is then that block's part alone (sendDailyReport()).
 // It ends as well when the report has no solar block (includeInDaily is off): the day is then
-// not sent, and the next one starts from nothing all the same. The time without sun runs on.
+// not sent, and the next one starts from nothing all the same. The time without steady sun runs
+// on.
 // While the flash copy is still to be read this ends nothing and writes nothing
 // (savePanelDay()), unless the try that it makes for a charger that is not polled settles the
 // copy (below). The copy's day was not in the report, and ends with it all the same: it is
 // dropped when the copy reads (gPanelDayReportPassed, panelDayReady()). Kept as the day under
 // way, it would go out with a later report, among the figures of a day that it is not part of.
+//
+// Not so when the report could not carry the day for lack of memory (gPanelDayHeldOver): the
+// report was not sent at all (sendDailyReport(), which loop() then tries again a quarter of an
+// hour later, for a little over two hours as a rule), or it went without the day's figures
+// (appendPanelDayToDaily()). Then nothing ends here, nothing is marked and nothing is written.
+// The day runs on, and the next report that has room carries it as one longer day, of which
+// the server takes the sun per 24 hours that polls covered. After a report that went without
+// the figures, or that was given up for the day, that is a day of two (of more, when the next
+// report cannot carry it either), in which the server no longer sees one of them that had too
+// little sun. After a report that went out late it is a day that much longer, and the day
+// after it is that much shorter: the sun of the late hours counts to the longer one, which
+// after two late hours shows about a thirteenth less per 24 hours when they were dark. A
+// report can be later than that (DAILY_REPORT_TRIES has the cases): the day after one
+// that was more than four hours late, when the next report comes at its hour, has under
+// panelday::JUDGED_SEEN_MIN, and the server does not judge it. (A restart before that report
+// brings the day back from the flash copy as it was last written, as it does on any day.)
 //
 // While the charger is not polled (solar monitoring is switched off, or its library did not
 // start: SolarManager::isEnabled()) there is nothing to end or to write: but the day that was
@@ -7734,6 +7882,10 @@ static void appendPanelDayToDaily(JsonDocument &doc) {
 // failed) is written over with the day ended, at each report until that write succeeds: left
 // as it is, it could read at a later start, and its day would then be the one under way.
 static void finishPanelDay() {
+  if (gPanelDayHeldOver) {
+    gPanelDayHeldOver = false;
+    return;
+  }
   gPanelDayReportPassed = true;
   if (!gSolarManager.isEnabled()) {
     panelDayReady();
@@ -7794,7 +7946,7 @@ static bool loadPanelDay() {
   Serial.print(gPanelWatch.today().seenSec / 60UL);
   Serial.print(F(" min of the day so far, "));
   Serial.print(gPanelWatch.darkSec() / 3600UL);
-  Serial.println(gPanelWatch.alert() ? F(" h without sun (alarm on)") : F(" h without sun"));
+  Serial.println(gPanelWatch.alert() ? F(" h without steady sun (alarm on)") : F(" h without steady sun"));
   if (gPanelWatch.owed().event != panelday::EVENT_NONE) {
     Serial.println(F("Solar panel: an alarm from before the restart is still to send"));
     addSerialLog("Solar panel: alarm from before the restart still to send");
@@ -8846,6 +8998,12 @@ static void updatePowerState() {
 }
 
 static void sendDailyReport() {
+  // Set again below by a report that is not sent for lack of memory. Whether the try before
+  // this one was not sent either is kept for the serial log, which is told of the first alone:
+  // its 30 lines would hold nothing else after a few hours of tries.
+  const bool givenUpBefore = gDailyReportGivenUp;
+  gDailyReportGivenUp = false;
+
   uint8_t eligibleIndices[MAX_MONITORS];
   uint8_t eligibleCount = 0;
   for (uint8_t i = 0; i < gConfig.monitorCount; ++i) {
@@ -8867,6 +9025,8 @@ static void sendDailyReport() {
   size_t monitorCursor = 0;
   uint8_t part = 0;
   bool queuedAny = false;
+  bool lastPartSynced = false;   // the last part that went out asked the Notecard for a sync
+  uint8_t leftOutForMemory = 0;  // monitors that were left out for lack of memory
 
   // Best available voltage for daily report:
   // Sourced strictly from getEffectiveBatteryVoltage() which maps to active Vin loop,
@@ -8896,8 +9056,6 @@ static void sendDailyReport() {
       // getEffectiveBatteryVoltage() and never touches the Notecard, so it is safe to run
       // on all platforms (the previous Fix 10 Opta compile guard is no longer needed).
       appendBatteryDataToDaily(doc);
-      // The solar panel's day, into the solar block that appendSolarDataToDaily() made
-      appendPanelDayToDaily(doc);
       // Include power conservation state in daily report
       if (gPowerState != POWER_STATE_NORMAL) {
         JsonObject powerObj = doc["power"].to<JsonObject>();
@@ -8939,6 +9097,30 @@ static void sendDailyReport() {
           }
         }
       }
+      // The server acts on what this block holds, on the list of latched alarms most of all: it
+      // clears every tank alarm of this client that the list of a first part does not name. A
+      // document that ran out of memory holds a part of what it was given and still
+      // serializes, so a report made of one could clear alarms that are on. It is not sent:
+      // nothing of it is published, no later part goes out without it, and nothing of the day
+      // starts over. The report stays due, and loop() tries it again DAILY_REPORT_RETRY_MS
+      // later, until it has been tried DAILY_REPORT_TRIES times. The one that goes out then, or
+      // the next day's, has the day's counts in it, and the solar panel's day
+      // (finishPanelDay()).
+      if (doc.overflowed()) {
+        Serial.println(F("Daily report not sent: out of memory for its first part"));
+        if (!givenUpBefore) {
+          addSerialLog("Daily report not sent: out of memory, trying again");
+        }
+        gDailyReportGivenUp = true;
+        gPanelDayHeldOver = true;
+        return;
+      }
+      // The solar panel's day, into the solar block that appendSolarDataToDaily() made. It is
+      // the last of the first part's block: all of the block that the server acts on is whole
+      // by now, and the day's figures are taken out again when they do not fit. The document
+      // then stays marked as out of memory, and each monitor's entry, which comes after, goes
+      // into a later part (appendDailyMonitor()).
+      appendPanelDayToDaily(doc);
     }
 
     JsonArray sensors = doc["sensors"].to<JsonArray>();
@@ -8965,6 +9147,13 @@ static void sendDailyReport() {
         if (appendDailyMonitor(doc, sensors, monitorIdx, DAILY_NOTE_PAYLOAD_LIMIT + 48U)) {
           ++monitorCursor;
           addedMonitor = true;
+        } else if (doc.overflowed()) {
+          // Out of memory as the first entry of its part (appendDailyMonitor()). The second
+          // call above cannot help it: the document is the same one, and stays marked. This
+          // report goes without the monitor, whose reading the next one has.
+          Serial.println(F("Daily report entry skipped; out of memory"));
+          ++leftOutForMemory;
+          ++monitorCursor;
         } else {
           Serial.println(F("Daily report entry skipped; single monitor exceeds payload limit"));
           ++monitorCursor;
@@ -8983,11 +9172,37 @@ static void sendDailyReport() {
     bool syncNow = (monitorCursor >= eligibleCount);
     publishNote(DAILY_FILE, doc, syncNow);
     queuedAny = true;
+    lastPartSynced = syncNow;
     ++part;
   }
 
   if (queuedAny) {
     Serial.println(F("Daily report queued"));
+  }
+  if (leftOutForMemory > 0) {
+    char logMsg[64];
+    snprintf(logMsg, sizeof(logMsg), "Daily report: %u monitor(s) left out, out of memory", (unsigned)leftOutForMemory);
+    addSerialLog(logMsg);
+  }
+  // The report's last part asks the Notecard for the sync that sends the report at once. A part
+  // that expected more to follow did not ask, and when every monitor after it was then left
+  // out, it was the last all the same: the report would wait for the Notecard's next sync of
+  // its own, which can be 6 hours away on a solar client. So the sync is asked for here. (Not
+  // of a Notecard that takes no notes: the parts are then in the note buffer, and go to the
+  // Notecard later without that sync.)
+  if (!lastPartSynced && gNotecardAvailable) {
+#ifdef TANKALARM_WATCHDOG_AVAILABLE
+    // As before each note above: a request to the Notecard can take long.
+    #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
+      mbedWatchdog.kick();
+    #else
+      IWatchdog.reload();
+    #endif
+#endif
+    J *syncReq = notecard.newRequest("hub.sync");
+    if (syncReq == nullptr || !notecard.sendRequest(syncReq)) {
+      Serial.println(F("Daily report: sync request failed; it goes with the Notecard's next sync"));
+    }
   }
 
   // I2C error rate alerting — notify operators of degrading connections
@@ -9052,10 +9267,19 @@ static bool appendDailyMonitor(JsonDocument &doc, JsonArray &array, uint8_t moni
     t["t"] = noteEpochMinute(state.lastReadingEpoch);
   }
 
-  if (measureJson(doc) > payloadLimit) {
-    size_t currentSize = array.size();
-    if (currentSize > 0) {
-      array.remove(currentSize - 1);
+  // An entry that the document had no memory for is short, or not there at all, and the
+  // document serializes all the same: the server would take an entry with its number and no
+  // level for an empty tank. It is not counted as sent. Like an entry that does not fit the
+  // part it is taken out again. Where the part already holds something (an entry, or the first
+  // part's block), sendDailyReport() sends that and tries this monitor once more as the first
+  // of the next part, in a new document. An entry that finds no memory as the first of its
+  // part is left out of the report: one allocation that fails there is enough. A document that
+  // ran out of memory keeps saying so, and takes no entry after that: every monitor from there
+  // on goes the same way.
+  if (doc.overflowed() || measureJson(doc) > payloadLimit) {
+    // The entry that was made here, and not the one before it when none could be made.
+    if (!t.isNull()) {
+      array.remove(array.size() - 1);
     }
     return false;
   }
