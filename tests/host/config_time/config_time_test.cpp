@@ -705,7 +705,8 @@ static void testRestartAfterARetry() {
 }
 
 // A config sent again as it is (sendConfigViaNotecard(), as the page's retry does) keeps its
-// time, in whole seconds also when the cache file kept a fraction (as it did before this change).
+// time, in whole seconds also when the time held has a fraction (as every time had before this
+// change, until a restart read it back from the cache file).
 static void testSendAgainKeepsTime() {
   start();
   hostNow = 1780000500.25;
@@ -720,6 +721,31 @@ static void testSendAgainKeepsTime() {
     sent.clear();
     CHECK(sendConfigViaNotecard("dev:c1", gClientConfigs[0].payload));
     CHECK(sent.size() == 1 && sent[0].hasTime && sent[0].time == 0.0);
+  }
+}
+
+// The config's time in /api/clients ("de", sendClientDataJson()) is an integer. As a double, a
+// whole time that a float holds exactly would be written with 7 digits: 1780000384 (13906253 x
+// 128) as 1.78e9. What is not a time is left out.
+static void testTimeInJson() {
+  const struct {
+    double epoch;
+    const char *json;
+  } cases[] = {
+      {1780000384.0, "{\"de\":1780000384}"}, {1780004096.0, "{\"de\":1780004096}"},
+      {1780000385.0, "{\"de\":1780000385}"}, {1780000500.75, "{\"de\":1780000500}"},
+      {1.0, "{\"de\":1}"},                   {4294967295.0, "{\"de\":4294967295}"},
+      {0.0, "{}"},                           {0.5, "{}"},
+      {-5.0, "{}"},                          {4294967296.0, "{}"},
+      {NAN, "{}"},
+  };
+  for (const auto &c : cases) {
+    JsonDocument doc;
+    JsonObject obj = doc.to<JsonObject>();
+    addEpochSeconds(obj, "de", c.epoch);
+    char text[64] = "";
+    serializeJson(doc, text, sizeof(text));
+    CHECK(strcmp(text, c.json) == 0);
   }
 }
 
@@ -892,6 +918,7 @@ int main() {
   server::testDispatchTimes();
   server::testRetryTimes();
   server::testSendAgainKeepsTime();
+  server::testTimeInJson();
   server::testAckForAnotherConfig();
   server::testAckForTheCurrentConfig();
   server::testAckOthers();

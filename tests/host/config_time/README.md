@@ -27,7 +27,9 @@ This suite tests the code that now does it:
   restart goes after the last one sent. The Notecard writes a whole number as an integer, which a
   client before S-T03 reads too (checked on the note's text). An ACK changes the server's record
   of the config only when it names the version the server holds: one for another version, or for
-  none, is logged and changes nothing (no status, no time, no prune, no save).
+  none, is logged and changes nothing (no status, no time, no prune, no save). `/api/clients`
+  gives the time as an integer (`addEpochSeconds()`): ArduinoJson would write a whole time that a
+  float holds exactly, one in 128, with 7 digits.
 - **Both**: the server's notes, as the Notecard writes them, go into the client's inbox: two configs
   sent within one second are both applied, in order, and the first one delivered again late is set
   aside, and its ACK does not touch the server's record of the newer one. Configs sent after a

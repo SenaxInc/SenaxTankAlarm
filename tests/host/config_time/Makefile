@@ -1,7 +1,8 @@
 # Host tests for the time a config is sent with ("_ts") and for the server's handling of config
 # ACKs (S-T03): pollForConfigUpdates() and sendConfigAck() in the client sketch;
 # nextConfigDispatchEpoch(), dispatchClientConfig(), sendConfigViaNotecard(),
-# dispatchPendingConfigs() and handleConfigAck() in the server sketch. See README.md.
+# dispatchPendingConfigs(), handleConfigAck() and addEpochSeconds() in the server sketch. See
+# README.md.
 #
 #   make -C tests/host/config_time test ARDUINOJSON_DIR=/path/to/ArduinoJson/src   # v7.4.3
 #
@@ -47,7 +48,7 @@ SERVER_DEFINES   := MAX_CLIENT_CONFIG_SNAPSHOTS MAX_CONFIG_DISPATCH_RETRIES
 SERVER_VARIABLES := gLastConfigPurgeCount gClientConfigs gClientConfigCount gSensorRegistryDirty
 SERVER_FUNCTIONS := serialPrintUntrusted findClientConfigSnapshot cacheClientConfigFromBuffer \
                     nextConfigDispatchEpoch sendConfigViaNotecard dispatchClientConfig \
-                    dispatchPendingConfigs handleConfigAck
+                    dispatchPendingConfigs handleConfigAck addEpochSeconds
 
 LIFT          := $(SUITE_DIR)/../tools/lift_from_sketch.py
 CLIENT_LIFTED := $(BUILD_DIR)/client_time_lifted.inc

@@ -10493,6 +10493,15 @@ static void sendUnloadLogJson(EthernetClient &client) {
   respondJson(client, doc);
 }
 
+// Adds a time in whole seconds to a JSON reply as an integer, as "u" goes, when it is one.
+// ArduinoJson keeps a double that a float holds exactly as a float and writes it with 7 digits:
+// one whole time in 128 near today's would read up to 500 s off.
+static void addEpochSeconds(JsonObject obj, const char *key, double epoch) {
+  if (epoch >= 1.0 && epoch < 4294967296.0) {
+    obj[key] = (uint32_t)epoch;
+  }
+}
+
 static void sendClientDataJson(EthernetClient &client, const String &query) {
   // Large JSON document; ArduinoJson allocates the backing store on the heap.
   JsonDocument doc;
@@ -10872,9 +10881,7 @@ static void sendClientDataJson(EthernetClient &client, const String &query) {
       cfgEntry["da"] = snap.dispatchAttempts;
       cfgEntry["mr"] = MAX_CONFIG_DISPATCH_RETRIES;
     }
-    if (snap.lastDispatchEpoch > 0.0) {
-      cfgEntry["de"] = snap.lastDispatchEpoch;
-    }
+    addEpochSeconds(cfgEntry, "de", snap.lastDispatchEpoch);
     if (snap.configVersion[0] != '\0') {
       cfgEntry["cv"] = snap.configVersion;
     }
