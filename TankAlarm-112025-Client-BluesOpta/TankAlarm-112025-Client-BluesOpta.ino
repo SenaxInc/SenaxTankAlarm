@@ -259,6 +259,26 @@ static inline float roundTo(float val, int decimals) { return tankalarm_roundTo(
 #define NOTE_BUFFER_MIN_HEADROOM 2048
 #endif
 
+// A pass of flushBufferedNotes() that could not take the notes it sent out of the buffer leaves
+// them to be sent again by the next pass. So that a fault that stays does not send them again at
+// every publish, the flush then waits: NOTE_FLUSH_RETRY_MS after the first such pass, twice as long
+// after each one that follows, NOTE_FLUSH_RETRY_MAX_MS at most.
+#ifndef NOTE_FLUSH_RETRY_MS
+#define NOTE_FLUSH_RETRY_MS 300000UL  // 5 minutes
+#endif
+#ifndef NOTE_FLUSH_RETRY_MAX_MS
+#define NOTE_FLUSH_RETRY_MAX_MS 86400000UL  // 24 hours
+#endif
+
+// How often the start reads a saved configuration that is there and does not read, and how long
+// it waits in between, before it runs on the defaults (which are then not saved).
+#ifndef CONFIG_LOAD_ATTEMPTS
+#define CONFIG_LOAD_ATTEMPTS 3
+#endif
+#ifndef CONFIG_LOAD_RETRY_MS
+#define CONFIG_LOAD_RETRY_MS 100
+#endif
+
 #ifndef MAX_MONITORS
 #define MAX_MONITORS 8
 #endif
@@ -951,6 +971,9 @@ static char gDfuVersion[32] = {0};
 static bool gDfuInProgress = false;
 
 static bool gConfigDirty = false;
+// The saved configuration is there and could not be read at the start, so the defaults run and
+// are not saved over it. Lifted by a configuration from the server (applyConfigUpdate()).
+static bool gConfigUnread = false;
 // BugFix v1.6.2 (I-11): Deferred ACK state — ACK is sent only after persistence succeeds.
 static bool gPendingConfigAck = false;
 static char gPendingConfigAckVersion[16] = {0};
@@ -964,6 +987,12 @@ static bool gChemistryChecked = false;
 // Network failure handling
 static unsigned long gLastSuccessfulNotecardComm = 0;
 static unsigned long gLastSuccessfulNoteSend = 0;  // Last successful note.add (separate from card.wireless)
+#if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
+// The wait after a pass of flushBufferedNotes() that left the notes it sent in the buffer (see
+// NOTE_FLUSH_RETRY_MS). In memory only: a restart tries at once.
+static unsigned long gNoteFlushFailedMillis = 0;
+static unsigned long gNoteFlushHoldMs = 0;  // 0: no wait
+#endif
 static uint8_t gNotecardFailureCount = 0;
 static bool gNotecardAvailable = true;
 #define NOTECARD_RETRY_INTERVAL 60000UL  // Retry after 60 seconds
@@ -1165,7 +1194,7 @@ static void initializeStorage();
 static void ensureConfigLoaded();
 static void printConfigSummary();
 static void createDefaultConfig(ClientConfig &cfg);
-static bool loadConfigFromFlash(ClientConfig &cfg);
+static bool loadConfigFromFlash(ClientConfig &cfg, bool *unread);
 static void initMonitorDefaults(MonitorConfig &mon, uint8_t index);
 static void parseMonitorFromJson(MonitorConfig &mon, JsonObjectConst t, uint8_t index);
 static bool saveConfigToFlash(const ClientConfig &cfg);
@@ -2656,16 +2685,31 @@ static float getEffectiveSpecificGravity(const MonitorConfig &cfg) {
  * Called once during initializeStorage() after filesystem mount.
  *
  * If a .tmp file exists but the target does NOT, the rename failed
- * after a write completed — complete the rename now.
+ * after a write completed — complete the rename now. (An empty .tmp was
+ * made and never written: it is removed, not put in the file's place.)
  * If BOTH exist, the original is still valid — delete stale .tmp.
  * A .tmp whose rename fails here too is the file's only copy, and stays:
- * the config is read from it (tankalarm_posix_fopen_saved()), and it is put
- * in place before anything writes there (tankalarm_posix_put_tmp_in_place(),
- * which tankalarm_posix_write_file_atomic() and the note buffer call first).
+ * the configuration and the firmware marker are read from it
+ * (tankalarm_posix_fopen_saved()), the note buffer waits in it, unread,
+ * until the rename works, and each is put in place before anything writes
+ * there (tankalarm_posix_put_tmp_in_place(), which
+ * tankalarm_posix_write_file_atomic() and the note buffer call first).
  * Both paths are looked at with stat(), and nothing is done while either
  * cannot be told (tankalarm_posix_recover_tmp()): a note buffer that fails
  * to open would otherwise pass for none, and the .tmp of an older flush
  * would be renamed over the notes queued since.
+ *
+ * A pending_notes.tmp beside the note buffer is removed like the others,
+ * without being read. Firmware before this could start a new buffer beside
+ * a .tmp that held the only copy of older notes, and such notes go with it
+ * here (that firmware's own next flush wrote over them). They are not taken
+ * into the buffer, on purpose: telling such a .tmp from a rewrite that never
+ * took the buffer's place means reading a file that a failed write left, and
+ * LittleFS stops in an assert when it reads a file whose block list is
+ * damaged. The device then restarts at every read of it, where this recovery,
+ * which reads no note buffer file, gets out of that state.
+ *
+ * (tests/host/note_buffer lifts this function from this file by name, and runs it.)
  */
 #ifdef POSIX_FILE_IO_AVAILABLE
 static void recoverOrphanedTmpFiles() {
@@ -2673,8 +2717,15 @@ static void recoverOrphanedTmpFiles() {
     const char *file;
     const char *tmp;
   } criticalFiles[] = {
-    { "/cfg/client_config.json", "/cfg/client_config.json.tmp" },  // tankalarm_posix_write_file_atomic()
-    { "/cfg/pending_notes.log", "/cfg/pending_notes.tmp" },  // the note buffer's own rewrites
+    // Written by tankalarm_posix_write_file_atomic(): beside its file, the .tmp is a save that
+    // never took the file's place, and whoever saved was told so.
+    { "/cfg/client_config.json", "/cfg/client_config.json.tmp" },
+    { FIRMWARE_MARKER_FILE, FIRMWARE_MARKER_FILE ".tmp" },
+    // The note buffer's own rewrites (flushBufferedNotes(), pruneNoteBufferIfNeeded()).
+    { "/cfg/pending_notes.log", "/cfg/pending_notes.tmp" },
+    // SOLAR_STATE_FILE is left out on purpose. It is on "/fs", which the MCUboot update library
+    // mounts as the FAT volume of the update partition, where rename() does not replace a file:
+    // beside that file the .tmp is the newer save, not a stale one to remove.
   };
 
   for (size_t i = 0; i < sizeof(criticalFiles) / sizeof(criticalFiles[0]); ++i) {
@@ -2745,6 +2796,7 @@ static void initializeStorage() {
 #endif
 }
 
+// (tests/host/config_start lifts this function from this file by name, and runs it.)
 static void ensureConfigLoaded() {
 #ifdef FILESYSTEM_AVAILABLE
   if (!isStorageAvailable()) {
@@ -2753,11 +2805,30 @@ static void ensureConfigLoaded() {
     Serial.println(F("Warning: Using default config (filesystem unavailable)"));
     return;
   }
-  if (!loadConfigFromFlash(gConfig)) {
+  // A configuration that is there and did not read is tried again: the next read may go through.
+  // Once a try has found one that it could not read, a later try that finds none is not believed
+  // (after a read that failed, the file system may not find what is there).
+  bool unread = false;
+  bool loaded = loadConfigFromFlash(gConfig, &unread);
+  const bool sawUnread = unread;  // the first try's answer: only after it are there more tries
+  for (uint8_t attempt = 1; !loaded && unread && attempt < CONFIG_LOAD_ATTEMPTS; ++attempt) {
+    delay(CONFIG_LOAD_RETRY_MS);
+    loaded = loadConfigFromFlash(gConfig, &unread);
+  }
+  if (!loaded) {
     createDefaultConfig(gConfig);
-    gConfigDirty = true;
-    persistConfigIfDirty();
-    Serial.println(F("Default configuration written to flash"));
+    if (sawUnread) {
+      // Saving the defaults would put them in the place of a configuration that is still there
+      // (in the file, or in its .tmp once that can be renamed). They run for this session only.
+      gConfigUnread = true;
+      Serial.println(F("Saved configuration could not be read: running on defaults, which are not saved"));
+      addSerialLog("Saved config unreadable: on defaults, not saved");
+    } else {
+      gConfigDirty = true;
+      persistConfigIfDirty();
+      Serial.println(gConfigDirty ? F("Default configuration could not be written to flash")
+                                  : F("Default configuration written to flash"));
+    }
   }
 #else
   // Filesystem not available - create default config in RAM only
@@ -3365,41 +3436,31 @@ static void sanitizeSolarConfig(SolarConfig &sc) {
   if (sc.modbusTimeoutMs > 4000) sc.modbusTimeoutMs = 4000;
 }
 
-static bool loadConfigFromFlash(ClientConfig &cfg) {
+// false when no configuration was loaded. *unread (when given) then tells the two reasons apart:
+// false, there is none (a first start: neither the file nor its .tmp is there, or nothing was
+// ever saved in it), and the defaults are saved in its place; true, one is there and could not be
+// read or understood just now, and must not be written over with the defaults. (The build that is
+// not for Mbed has no .tmp to read and tells less: false only when the file is not there.)
+static bool loadConfigFromFlash(ClientConfig &cfg, bool *unread) {
+  if (unread) *unread = false;
 #ifdef FILESYSTEM_AVAILABLE
   #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
     // Mbed OS file operations
     if (!mbedFS) return false;
     
-    // A config left only in its .tmp is the config: loading none would write the defaults over it.
-    FILE *file = tankalarm_posix_fopen_saved("/cfg/client_config.json", "r");
-    if (!file) {
-      return false;
-    }
-    
-    // Read file into buffer
-    fseek(file, 0, SEEK_END);
-    long fileSize = ftell(file);
-    fseek(file, 0, SEEK_SET);
-    
-    if (fileSize <= 0 || fileSize > 8192) {
-      fclose(file);
-      return false;
-    }
-    
-    char *buffer = (char *)malloc(fileSize + 1);
+    // The saved file whole, or nothing: its .tmp when only that is there (loading none would
+    // write the defaults over it), and *unread set when a config is there and was not read.
+    char *buffer = tankalarm_posix_read_whole("/cfg/client_config.json", 8192, unread);
     if (!buffer) {
-      fclose(file);
       return false;
     }
-    
-    size_t bytesRead = fread(buffer, 1, fileSize, file);
-    buffer[bytesRead] = '\0';
-    fclose(file);
     
     std::unique_ptr<JsonDocument> docPtr(new JsonDocument());
     if (!docPtr) {
+      // (Not reached on the Opta: without memory Mbed's operator new stops the device, and does
+      // not come back with nothing. Were it reached, a config is there and was not parsed.)
       free(buffer);
+      if (unread) *unread = true;
       return false;
     }
     JsonDocument &doc = *docPtr;
@@ -3410,6 +3471,7 @@ static bool loadConfigFromFlash(ClientConfig &cfg) {
     if (!LittleFS.exists(CLIENT_CONFIG_PATH)) {
       return false;
     }
+    if (unread) *unread = true;
 
     File file = LittleFS.open(CLIENT_CONFIG_PATH, "r");
     if (!file) {
@@ -3427,9 +3489,11 @@ static bool loadConfigFromFlash(ClientConfig &cfg) {
   #endif
 
   if (err) {
+    if (unread) *unread = true;  // a config that is there, and is not understood
     Serial.println(F("Config deserialization failed"));
     return false;
   }
+  if (unread) *unread = false;
 
   memset(&cfg, 0, sizeof(ClientConfig));
 
@@ -5303,6 +5367,8 @@ static void applyConfigUpdate(const JsonDocument &doc) {
     }
   }
 
+  // A configuration from the server is saved, also over a saved one that could not be read.
+  gConfigUnread = false;
   gConfigDirty = true;
   
   if (hardwareChanged) {
@@ -5321,8 +5387,13 @@ static void applyConfigUpdate(const JsonDocument &doc) {
   addSerialLog("Config updated from server");
 }
 
+// (tests/host/config_start lifts this function from this file by name, and runs it.)
 static void persistConfigIfDirty() {
-  if (!gConfigDirty) {
+  // While gConfigUnread is up, what is in memory is the defaults, with at most what the device
+  // found out by itself set in them (its UID, the address of its current loop module): not saved
+  // over a configuration that could not be read. A configuration from the server lifts this
+  // (applyConfigUpdate()), and the flag that asks for the save stays up.
+  if (!gConfigDirty || gConfigUnread) {
     return;
   }
 
@@ -7889,7 +7960,9 @@ static void checkFirmwareUpdateMarker() {
   uint16_t storedSeq = 0;
   #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
     if (!mbedFS) return;
-    FILE *file = fopen(FIRMWARE_MARKER_FILE, "r");
+    // A marker left only in its .tmp is the marker: reading none would report an update at
+    // every start until the .tmp could be renamed.
+    FILE *file = tankalarm_posix_fopen_saved(FIRMWARE_MARKER_FILE, "r");
     if (file) {
       char buf[96];
       size_t len = fread(buf, 1, sizeof(buf) - 1, file);
@@ -8866,7 +8939,7 @@ static void bufferNoteForRetry(const char *fileName, const char *payload, bool s
     // A buffer left only in its .tmp goes back in place first: a new buffer beside it would leave
     // the .tmp to be written over by the next flush, or removed at the next start.
     if (!tankalarm_posix_put_tmp_in_place("/cfg/pending_notes.log", "/cfg/pending_notes.tmp")) {
-      Serial.println(F("Note buffer is only in its .tmp; dropping payload"));
+      Serial.println(F("Note buffer cannot be written now; dropping payload"));
       return;
     }
     FILE *file = fopen("/cfg/pending_notes.log", "a");
@@ -8902,6 +8975,24 @@ static void bufferNoteForRetry(const char *fileName, const char *payload, bool s
 // payloads. The previous 1024-byte buffer silently skipped larger buffered notes (e.g. daily
 // reports) on replay, losing exactly the backup data weak-signal recovery depends on.
 #define NOTE_REPLAY_LINE_MAX 2304
+
+// A line of the note buffer, as fgets() reads it, or nullptr: at the buffer's end, and once a read
+// of the buffer has failed. What a failed read left is no whole note (the C library hands on the
+// part of the line it had), and the file is not read again after it: LittleFS keeps what that read
+// left in the file's cache as if it were the block's bytes, and its next read can return them, or
+// stop the device. The caller asks ferror() what ended its reading.
+// (tests/host/note_buffer lifts this function from this file by name, and runs it, as it does
+// bufferNoteForRetry() above.)
+#if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
+static char *readNoteBufferLine(char *line, size_t lineSize, FILE *src) {
+  if (ferror(src) || fgets(line, (int)lineSize, src) == nullptr || ferror(src)) {
+    return nullptr;
+  }
+  return line;
+}
+#endif
+
+// (tests/host/note_buffer lifts this function from this file by name, and runs it.)
 static void flushBufferedNotes() {
 #ifdef FILESYSTEM_AVAILABLE
   if (!gNotecardAvailable) {
@@ -8911,10 +9002,13 @@ static void flushBufferedNotes() {
     if (!mbedFS) {
       return;
     }
+    if (gNoteFlushHoldMs != 0 && (unsigned long)(millis() - gNoteFlushFailedMillis) < gNoteFlushHoldMs) {
+      return;  // the last pass left the notes it sent in the buffer: see NOTE_FLUSH_RETRY_MS
+    }
     
     // A buffer left only in its .tmp goes back in place first, as the rewrite below writes there.
     if (!tankalarm_posix_put_tmp_in_place("/cfg/pending_notes.log", "/cfg/pending_notes.tmp")) {
-      return;  // the notes wait in the .tmp
+      return;  // the notes wait where they are
     }
     FILE *src = fopen("/cfg/pending_notes.log", "r");
     if (!src) {
@@ -8930,7 +9024,7 @@ static void flushBufferedNotes() {
     bool wroteFailures = false;
     uint8_t flushCount = 0;
     char lineBuffer[NOTE_REPLAY_LINE_MAX];  // sized to the max publishable payload (see define)
-    while (fgets(lineBuffer, sizeof(lineBuffer), src) != nullptr) {
+    while (readNoteBufferLine(lineBuffer, sizeof(lineBuffer), src) != nullptr) {
 #ifdef TANKALARM_WATCHDOG_AVAILABLE
       // Each note.add is a blocking I2C transaction; kick watchdog per iteration
       // to prevent starvation when many notes are buffered.
@@ -8944,7 +9038,7 @@ static void flushBufferedNotes() {
       if (++flushCount > 20) {
         // Re-write remaining unprocessed lines to the tmp file
         fprintf(tmp, "%s", lineBuffer); // current line (still has newline)
-        while (fgets(lineBuffer, sizeof(lineBuffer), src) != nullptr) {
+        while (readNoteBufferLine(lineBuffer, sizeof(lineBuffer), src) != nullptr) {
           fprintf(tmp, "%s", lineBuffer);
         }
         wroteFailures = true;
@@ -9016,19 +9110,93 @@ static void flushBufferedNotes() {
       }
     }
     
+    // The notes that were not sent are all in the rewrite only when the buffer was read to its
+    // end (a read that fails also ends the loop above, at once: see readNoteBufferLine()), every
+    // write of them went through, and the close did, which is when they reach the flash.
+    const bool readAll = (ferror(src) == 0);
     fclose(src);
-    fclose(tmp);
+    const bool tmpWritten = (ferror(tmp) == 0);
+    // A call that failed on a read of the folder is not followed at once by one that changes the
+    // folder (see "A file left only in its .tmp" in TankAlarm_Platform.h), and the close of the
+    // rewrite is such a call: it writes the file's entry there. A write can fail on a read of the
+    // folder (LittleFS reads the folders when it looks for a free block), so after a write that
+    // failed the folder is looked at before the close. A read of the buffer that failed is no
+    // such call (LittleFS reads a file's bytes through the file's own buffer, and its view of the
+    // folder stays as it was). What follows it depends on the rewrite:
+    //  - Nothing was written to it in this pass: it is closed first. Its close then writes no
+    //    data, and at most the file's entry: where a .tmp with bytes was there before this pass
+    //    (one that is new, or was empty, is closed without a write). That entry goes into the
+    //    folder as the call before left LittleFS's view of it, so a look that failed before the
+    //    close would be the very call that close must not follow.
+    //  - Notes were written to it: the folder is looked at first. The close then begins by
+    //    writing them out, for which LittleFS drops what it holds of the folder and reads it
+    //    anew, so a look that failed does not harm it. And reads of the flash that fail tend to
+    //    come together: the look takes the next one, which would otherwise fall into that write's
+    //    search for a free block (after a search that failed LittleFS can hand out a block that
+    //    is in use).
+    // After a read or a close that failed the folder is looked at before anything is removed or
+    // renamed, unless a look before the close and the close itself both went through. Where the
+    // last of these looks fails too, this pass changes nothing more: the buffer stays, and the
+    // next pass writes over the .tmp. (After a look that failed the rewrite is closed all the
+    // same: its stream has to be freed.)
+    const bool lookCalledFor = !tmpWritten || (!readAll && wroteFailures);
+    const bool lookedBeforeClose = !lookCalledFor || tankalarm_posix_path_state("/cfg/pending_notes.log") != -1;
+    const bool tmpClosed = (fclose(tmp) == 0);
+    const bool tmpWhole = tmpClosed && tmpWritten;
+    // In the buffer's place a rewrite that lacks notes would lose them.
+    const bool lacksNotes = !readAll || (wroteFailures && !tmpWhole);
+    const bool mayChange = ((readAll || lookCalledFor) && lookedBeforeClose && tmpClosed) || tankalarm_posix_path_state("/cfg/pending_notes.log") != -1;
+    // Once the wait between the passes has grown to its longest it takes that place all the same,
+    // as every rewrite did before, and the notes that it lacks go with it: a read or a write that
+    // keeps failing holds none for ever. (A rename or a removal that keeps failing is not given up:
+    // the buffer then stays, and the notes a pass sends go out again with the next, until a start.)
+    // The wait tells how long the passes have left their notes in the buffer, not why: after
+    // renames that failed for that long, the first rewrite that lacks notes is taken as well.
+    const bool givenUp = lacksNotes && mayChange && gNoteFlushHoldMs >= NOTE_FLUSH_RETRY_MAX_MS;
     
-    if (wroteFailures) {
+    bool taken = false;  // the buffer no longer holds the notes this pass sent
+    if (!mayChange || (lacksNotes && !givenUp)) {
+      // The buffer stays as it is, and the notes this pass sent go out again with the next one:
+      // twice rather than not at all.
+      if (mayChange) {
+        remove("/cfg/pending_notes.tmp");
+      }
+      Serial.println(F("WARNING: note buffer rewrite failed; buffer kept"));
+    } else if (wroteFailures) {
       // Atomic rename — LittleFS handles overwrite; do NOT remove() first
       if (rename("/cfg/pending_notes.tmp", "/cfg/pending_notes.log") != 0) {
         Serial.println(F("WARNING: note buffer rename failed"));
         // tmp file preserved for recovery; original .log may still exist
+      } else {
+        taken = true;
       }
     } else {
-      // All notes sent successfully — remove both files
-      remove("/cfg/pending_notes.log");
-      remove("/cfg/pending_notes.tmp");
+      // All notes sent successfully — remove both files. (The .tmp only once the buffer is gone:
+      // a call that failed is not followed by one that changes the folder, and beside a buffer
+      // that stays the .tmp is written over by the next pass, or removed at the next start.)
+      taken = (remove("/cfg/pending_notes.log") == 0);
+      if (taken) {
+        remove("/cfg/pending_notes.tmp");
+      }
+    }
+    if (givenUp && taken) {
+      // Said once it is done: where the rename or the removal failed, the buffer still holds them.
+      Serial.println(F("WARNING: note buffer rewrite failed at the longest wait; the notes it lacks are given up"));
+    }
+    if (taken) {
+      gNoteFlushHoldMs = 0;
+    } else {
+      gNoteFlushFailedMillis = millis();
+      if (gNoteFlushHoldMs == 0) {
+        gNoteFlushHoldMs = NOTE_FLUSH_RETRY_MS;
+      } else if (gNoteFlushHoldMs <= NOTE_FLUSH_RETRY_MAX_MS / 2) {
+        gNoteFlushHoldMs *= 2;
+      } else {
+        gNoteFlushHoldMs = NOTE_FLUSH_RETRY_MAX_MS;
+      }
+      Serial.print(F("Note buffer flush did not complete; next flush in "));
+      Serial.print(gNoteFlushHoldMs / 60000UL);
+      Serial.println(F(" min"));
     }
   #else
     if (!LittleFS.exists(NOTE_BUFFER_PATH)) {
@@ -9146,6 +9314,7 @@ static void flushBufferedNotes() {
 #endif
 }
 
+// (tests/host/note_buffer lifts this function from this file by name, and runs it.)
 static void pruneNoteBufferIfNeeded() {
 #ifdef FILESYSTEM_AVAILABLE
   #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
@@ -9153,14 +9322,25 @@ static void pruneNoteBufferIfNeeded() {
       return;
     }
     
+    // The buffer is read here to be written back, so the folder is looked at before the buffer is
+    // opened. The call before this one is the write or the close of the note that was added (see
+    // bufferNoteForRetry()), and right after a call that failed LittleFS can show the next one the
+    // folder as it was one change earlier (see "A file left only in its .tmp" in
+    // TankAlarm_Platform.h): the open would then read the buffer as it was before its last note,
+    // with no error, and a rewrite made from it would put that older buffer in the buffer's
+    // place. The look uses that up, whatever it answers. Where the look fails too, nothing is
+    // opened: the buffer is left for the next note's prune.
+    if (tankalarm_posix_path_state("/cfg/pending_notes.log") == -1) {
+      return;
+    }
     FILE *file = fopen("/cfg/pending_notes.log", "r");
     if (!file) {
       return;
     }
     
-    fseek(file, 0, SEEK_END);
-    long size = ftell(file);
-    fseek(file, 0, SEEK_SET);
+    // -1 when the size cannot be told, also after a read that failed (the C library reads the file
+    // to make a seek): the buffer is then left for the next note's prune.
+    long size = tankalarm_posix_file_size(file);
     
     if (size <= NOTE_BUFFER_MAX_BYTES) {
       fclose(file);
@@ -9180,11 +9360,18 @@ static void pruneNoteBufferIfNeeded() {
     }
 
     // Skip partial line if we seeked into the middle
-    if (startOffset > 0) {
+    if (startOffset > 0 && !ferror(file)) {
       char ch;
       while (fread(&ch, 1, 1, file) == 1 && ch != '\n') {
         // consume until newline
       }
+    }
+    // A read of the buffer that failed, in the seek above or in looking for the next whole note:
+    // the file is not read again after it (see readNoteBufferLine()). The buffer stays as it is.
+    if (ferror(file)) {
+      fclose(file);
+      Serial.println(F("Failed to copy note buffer"));
+      return;
     }
 
     FILE *tmp = fopen("/cfg/pending_notes.tmp", "w");
@@ -9197,18 +9384,33 @@ static void pruneNoteBufferIfNeeded() {
     char copyBuffer[256];
     size_t bytesRead;
     bool writeError = false;
-    while ((bytesRead = fread(copyBuffer, 1, sizeof(copyBuffer), file)) > 0) {
+    bool copied = false;  // something was written to the rewrite
+    while (!ferror(file) && (bytesRead = fread(copyBuffer, 1, sizeof(copyBuffer), file)) > 0) {
       if (fwrite(copyBuffer, 1, bytesRead, tmp) != bytesRead) {
         writeError = true;
         break;
       }
+      copied = true;
     }
 
+    // A read that fails ends the copy like the end of the buffer does, and what was copied
+    // reaches the flash in fclose(): the rewrite holds the notes only when neither went wrong.
+    const bool readAll = (ferror(file) == 0);
     fclose(file);
-    fclose(tmp);
-    
-    if (writeError) {
-      remove("/cfg/pending_notes.tmp");
+    // As in flushBufferedNotes(): after a write that failed the folder is looked at before the
+    // close of the rewrite. After a read of the buffer that failed it is looked at before that
+    // close where something was copied to the rewrite, and the rewrite is closed first where
+    // nothing was. After a read or a close that failed the folder is looked at before the .tmp
+    // is removed, unless a look before the close and the close itself both went through.
+    // A .tmp that stays is written over by the next rewrite.
+    const bool lookCalledFor = writeError || (!readAll && copied);
+    const bool lookedBeforeClose = !lookCalledFor || tankalarm_posix_path_state("/cfg/pending_notes.log") != -1;
+    const bool tmpClosed = (fclose(tmp) == 0);
+
+    if (writeError || !readAll || !tmpClosed) {
+      if (((readAll || lookCalledFor) && lookedBeforeClose && tmpClosed) || tankalarm_posix_path_state("/cfg/pending_notes.log") != -1) {
+        remove("/cfg/pending_notes.tmp");
+      }
       Serial.println(F("Failed to copy note buffer"));
       return;
     }
