@@ -1452,15 +1452,23 @@ static void testRunOfSunEndsWithTheDay() {
   CHECK(shortDays > 3000 && steadyDays > 300 && across > 1500);
 }
 
+// A reading of two watches that were given the same polls: the same, or both not a number.
+static bool sameReadingOfPolls(float a, float b) { return (isnan(a) && isnan(b)) || a == b; }
+
 // What two watches keep in their state besides their days: the time without steady sun, the
 // time since the alarm, the alarm's figures so far, whether the alarm is on, and the event that is
-// owed. (Their runs of sun are held by the events they give.)
+// owed, with a return's readings (the other events have none). (Their runs of sun are held by the
+// events they give.)
 static bool sameBesidesTheDay(const Watch &a, const Watch &b) {
   const State &x = a.state();
   const State &y = b.state();
   return x.darkSec == y.darkSec && x.sinceAlertSec == y.sinceAlertSec && x.windowSunSec == y.windowSunSec &&
          x.windowMaxV == y.windowMaxV && x.alert == y.alert && x.owed.event == y.owed.event &&
-         x.owed.darkSec == y.owed.darkSec && x.owed.panelMaxV == y.owed.panelMaxV && x.owed.sunSec == y.owed.sunSec;
+         x.owed.darkSec == y.owed.darkSec && x.owed.panelMaxV == y.owed.panelMaxV && x.owed.sunSec == y.owed.sunSec &&
+         (x.owed.event != EVENT_BACK ||
+          (sameReadingOfPolls(x.owed.back.batteryVolts, y.owed.back.batteryVolts) &&
+           sameReadingOfPolls(x.owed.back.panelVolts, y.owed.back.panelVolts) &&
+           sameReadingOfPolls(x.owed.back.chargeAmps, y.owed.back.chargeAmps)));
 }
 
 // A day begins at the daily report that ends the day before (the review's twelfth round): the
@@ -1675,6 +1683,15 @@ static void testDayBeginsAtItsReport() {
       CHECK(judged(mark));
     }
     CHECK(rig.dark == 1 && rig.stillDark == 3);  // at 26 hours, then at 50, 74 and 98
+    // The sun comes back: both owe the return, with what its poll read (the panel's voltage,
+    // which it did not read, is not a number in both).
+    for (int hour = 0; hour < 3; ++hour) {
+      rig.after(3600000UL, sampleOf(13.4f, NAN, 2.0f));
+      atPolls.after(3600000UL, sampleOf(13.4f, NAN, 2.0f));
+      CHECK(sameBesidesTheDay(rig.watch, atPolls.watch));
+    }
+    CHECK(rig.back == 1 && atPolls.back == 1 && rig.watch.owed().event == EVENT_BACK &&
+          isnan(rig.watch.owed().back.panelVolts) && rig.watch.owed().back.chargeAmps == 2.0f);
   }
 
   // By chance: two watches given the same polls, whole seconds apart, and their reports at the
@@ -1761,9 +1778,19 @@ static void testCountersDoNotWrap() {
 // The watch: its flash copy
 // ---------------------------------------------------------------------------------------------
 
+// Two readings of a poll, the one as the flash copy gives it back: both not a number (not taken),
+// or both numbers to within the copy's two decimals.
+static bool sameReading(float a, float b) {
+  return (isnan(a) && isnan(b)) || (!isnan(a) && !isnan(b) && near(a, b, 0.006));
+}
+
+// The return's readings count for EVENT_BACK only: the other events have none.
 static bool sameChange(const Change &a, const Change &b) {
   return a.event == b.event && a.darkSec == b.darkSec && near(a.panelMaxV, b.panelMaxV, 0.006) &&
-         a.sunSec == b.sunSec;
+         a.sunSec == b.sunSec &&
+         (a.event != EVENT_BACK ||
+          (sameReading(a.back.batteryVolts, b.back.batteryVolts) && sameReading(a.back.panelVolts, b.back.panelVolts) &&
+           sameReading(a.back.chargeAmps, b.back.chargeAmps)));
 }
 
 static bool sameState(const State &a, const State &b) {
@@ -1836,6 +1863,161 @@ static void testStateRoundTrip() {
   CHECK(mid.back == 0);
   mid.run(kSun, 1);
   CHECK(mid.back == 1);
+}
+
+static bool sameSample(const Sample &a, const Sample &b) {
+  return sameReading(a.batteryVolts, b.batteryVolts) && sameReading(a.panelVolts, b.panelVolts) &&
+         sameReading(a.chargeAmps, b.chargeAmps);
+}
+
+// A watch whose alarm came, then the sun's return at `returning`, the poll that makes the sun
+// steady (ten minutes of polls with sun before it).
+static void returnAt(Rig &rig, const Sample &returning) {
+  rig.start(kNight);
+  rig.run(kDead, 27 * 60);
+  CHECK(rig.dark == 1);
+  rig.run(kSun, 10);
+  CHECK(rig.back == 0);
+  rig.run(returning, 1);
+  CHECK(rig.back == 1 && rig.last.event == EVENT_BACK);
+}
+
+// The sun's return keeps what the poll that brought it back read (the review's fourteenth
+// round): its note gives those readings however late it is made, at a poll that may have no sun,
+// and after a restart through the flash copy (readingsToTell()). An alarm gives what the poll of
+// now read.
+static void testReturnReadings() {
+  const Sample returning = sampleOf(13.71f, 18.64f, 2.53f);
+  Rig rig;
+  returnAt(rig, returning);
+  CHECK(sameSample(rig.last.back, returning));
+  CHECK(sameChange(rig.watch.owed(), rig.last));
+  // The note is not made yet; polls in the dark come.
+  rig.run(kDead, 3);
+  CHECK(rig.watch.owed().event == EVENT_BACK && sameSample(rig.watch.owed().back, returning));
+  CHECK(sameSample(readingsToTell(rig.watch.owedNow(), kDead), returning));
+  // ... also at a poll with sun that read other figures.
+  CHECK(sameSample(readingsToTell(rig.watch.owedNow(), kSun), returning));
+  // An alarm has no readings of its own, and gives the poll's of now: it tells of the time until
+  // now. So does a repeat.
+  Rig dark;
+  dark.start(kNight);
+  dark.run(kDead, 26 * 60);
+  CHECK(dark.dark == 1 && dark.last.event == EVENT_DARK);
+  CHECK(isnan(dark.last.back.batteryVolts) && isnan(dark.last.back.panelVolts) && isnan(dark.last.back.chargeAmps));
+  CHECK(sameSample(readingsToTell(dark.watch.owedNow(), kDead), kDead));
+  dark.run(kDead, 24 * 60);
+  CHECK(dark.stillDark == 1 && dark.last.event == EVENT_STILL_DARK);
+  CHECK(sameSample(readingsToTell(dark.last, sampleOf(12.1f, NAN, 0.0f)), sampleOf(12.1f, NAN, 0.0f)));
+  // The sun's return that comes at once has the same readings as the poll it is made at.
+  CHECK(sameSample(readingsToTell(rig.last, returning), returning));
+  // A reading that the return's poll did not take stays out of its note, whatever the poll of
+  // now read.
+  for (int without = 0; without < 2; ++without) {
+    const Sample lacking = without == 0 ? sampleOf(13.2f, NAN, 3.0f) : sampleOf(13.2f, 18.4f, NAN);
+    Rig partial;
+    returnAt(partial, lacking);
+    partial.run(kDead, 1);
+    const Sample told = readingsToTell(partial.watch.owedNow(), kDead);
+    CHECK(sameSample(told, lacking));
+    CHECK(isnan(without == 0 ? told.panelVolts : told.chargeAmps));
+  }
+
+  // The flash copy keeps them with the return, to two decimals.
+  JsonDocument doc;
+  writeState(rig.watch, doc.to<JsonObject>());
+  char textBuf[STATE_JSON_MAX + 1];
+  serializeJson(doc, textBuf, sizeof(textBuf));
+  CHECK(strstr(textBuf, ",\"ev\":3,\"evD\":97860,\"evV\":0,\"evS\":0,\"evB\":13.71,\"evA\":18.64,\"evI\":2.53}") !=
+        nullptr);
+  Watch read;
+  CHECK(readState(doc.as<JsonObjectConst>(), &read));
+  CHECK(sameChange(read.owed(), rig.watch.owed()));
+  CHECK(sameSample(readingsToTell(read.owedNow(), kDead), returning));
+  // A reading that the poll did not take is not in the copy, and comes back as not a number.
+  Rig noPanel;
+  returnAt(noPanel, sampleOf(13.2f, NAN, 3.0f));
+  JsonDocument noPanelDoc;
+  writeState(noPanel.watch, noPanelDoc.to<JsonObject>());
+  CHECK(!noPanelDoc["evB"].isNull() && noPanelDoc["evA"].isNull() && !noPanelDoc["evI"].isNull());
+  Watch noPanelRead;
+  CHECK(readState(noPanelDoc.as<JsonObjectConst>(), &noPanelRead));
+  CHECK(sameChange(noPanelRead.owed(), noPanel.watch.owed()) && isnan(noPanelRead.owed().back.panelVolts));
+  // The copy of an alarm has none: an alarm has no readings of its own.
+  JsonDocument darkDoc;
+  writeState(dark.watch, darkDoc.to<JsonObject>());
+  CHECK(darkDoc["ev"].as<int>() == EVENT_DARK && darkDoc["evB"].isNull() && darkDoc["evA"].isNull() &&
+        darkDoc["evI"].isNull());
+  // ... and one that has them anyway is read without them.
+  darkDoc["evB"] = 13.2;
+  Watch darkRead;
+  CHECK(readState(darkDoc.as<JsonObjectConst>(), &darkRead));
+  CHECK(darkRead.owed().event == EVENT_DARK && isnan(darkRead.owed().back.batteryVolts));
+
+  // A copy of the version before keeps no readings: the return is owed all the same, and its note
+  // gives the battery's of the poll of now, and neither of the other two.
+  JsonDocument older;
+  CHECK(deserializeJson(older, textBuf) == DeserializationError::Ok);
+  older.remove("evB");
+  older.remove("evA");
+  older.remove("evI");
+  Watch olderRead;
+  CHECK(readState(older.as<JsonObjectConst>(), &olderRead));
+  CHECK(olderRead.owed().event == EVENT_BACK && olderRead.owed().darkSec == rig.watch.owed().darkSec);
+  CHECK(isnan(olderRead.owed().back.batteryVolts) && isnan(olderRead.owed().back.panelVolts) &&
+        isnan(olderRead.owed().back.chargeAmps));
+  const Sample olderTold = readingsToTell(olderRead.owedNow(), kSun);
+  CHECK(olderTold.batteryVolts == kSun.batteryVolts && isnan(olderTold.panelVolts) && isnan(olderTold.chargeAmps));
+  // A JSON null is no reading either.
+  JsonDocument nulls;
+  CHECK(deserializeJson(nulls, textBuf) == DeserializationError::Ok);
+  nulls["evA"] = nullptr;
+  Watch nullsRead;
+  CHECK(readState(nulls.as<JsonObjectConst>(), &nullsRead));
+  CHECK(nullsRead.owed().event == EVENT_BACK && isnan(nullsRead.owed().back.panelVolts) &&
+        sameReading(nullsRead.owed().back.batteryVolts, 13.71f));
+
+  // One that is no reading makes the copy one that this version does not read, and leaves the
+  // watch as it was.
+  const char *const kKeys[] = {"evB", "evA", "evI"};
+  for (size_t k = 0; k < 3; ++k) {
+    for (int bad = 0; bad < 5; ++bad) {
+      JsonDocument damaged;
+      CHECK(deserializeJson(damaged, textBuf) == DeserializationError::Ok);
+      switch (bad) {
+        case 0: damaged[kKeys[k]] = -0.01; break;
+        case 1: damaged[kKeys[k]] = 200.01; break;
+        case 2: damaged[kKeys[k]] = "13.2"; break;
+        case 3: damaged[kKeys[k]] = true; break;
+        default: damaged[kKeys[k]].to<JsonArray>().add(13.2); break;
+      }
+      Watch untouched;
+      CHECK(!readState(damaged.as<JsonObjectConst>(), &untouched));
+      CHECK(nothingOwed(untouched) && untouched.darkSec() == 0);
+    }
+    // The edges are readings.
+    JsonDocument edges;
+    CHECK(deserializeJson(edges, textBuf) == DeserializationError::Ok);
+    edges[kKeys[k]] = 0;
+    Watch edgeRead;
+    CHECK(readState(edges.as<JsonObjectConst>(), &edgeRead));
+    edges[kKeys[k]] = 200;
+    CHECK(readState(edges.as<JsonObjectConst>(), &edgeRead));
+  }
+  // Readings beyond what the copy takes are written at its edges, so that it always reads back.
+  State wild;
+  memset(&wild, 0, sizeof(wild));
+  wild.owed.event = EVENT_BACK;
+  wild.owed.darkSec = 30 * kHourSec;
+  wild.owed.back = sampleOf(250.0f, -1.0f, 1000.0f);
+  Watch wildWatch;
+  wildWatch.restore(wild);
+  JsonDocument wildDoc;
+  writeState(wildWatch, wildDoc.to<JsonObject>());
+  CHECK(near(wildDoc["evB"].as<double>(), 200.0, 1e-9) && near(wildDoc["evA"].as<double>(), 0.0, 1e-9) &&
+        near(wildDoc["evI"].as<double>(), 200.0, 1e-9));
+  Watch wildRead;
+  CHECK(readState(wildDoc.as<JsonObjectConst>(), &wildRead));
 }
 
 static void testStateRejects() {
@@ -3139,6 +3321,17 @@ static void testSizes() {
   CHECK(measureJson(owedDoc) == 200);
   CHECK(readState(owedDoc.as<JsonObjectConst>(), &back));
   CHECK(back.owed().event == EVENT_STILL_DARK && back.owed().sunSec == 0xFFFFFFFFUL);
+  // ... and with the sun's return still to be told, with the readings of its poll.
+  s.alert = false;
+  s.owed.event = EVENT_BACK;
+  s.owed.back = sampleOf(199.99f, 199.99f, 199.99f);
+  watch.restore(s);
+  JsonDocument backDoc;
+  writeState(watch, backDoc.to<JsonObject>());
+  CHECK(measureJson(backDoc) <= STATE_JSON_MAX);
+  CHECK(measureJson(backDoc) == 239);
+  CHECK(readState(backDoc.as<JsonObjectConst>(), &back));
+  CHECK(back.owed().event == EVENT_BACK && near(back.owed().back.chargeAmps, 199.99, 1e-3));
 
   // A client's panel in the server's file: a full strip of the longest numbers.
   ClientPanel panel;
@@ -4801,7 +4994,7 @@ static void testFreshAndLastHeard() {
   CHECK(fresh(panel, 0.0));
   // A day that ended after the server's time (the client's clock runs ahead) is fresh.
   CHECK(fresh(panel, (double)dayEnd(0) - 300.0));
-  // What the client says of its alarm later than the day counts too.
+  // What the client says of its alarm later than the day counts too, while the alarm is on.
   panel.say(dayEnd(0) + 3UL * kHourSec, 27);
   CHECK(lastHeard(panel) == dayEnd(0) + 3UL * kHourSec);
   CHECK(fresh(panel, (double)dayEnd(0) + 51.0 * 3600.0));
@@ -4825,6 +5018,39 @@ static void testFreshAndLastHeard() {
   // ... and something said before the newest day ended does not make the panel older.
   byHand.saidAt = dayEnd(0) - kHourSec;
   CHECK(lastHeard(byHand) == dayEnd(0));
+
+  // What status() says stands for its own time (statusAt()): the client's last word of its
+  // alarm while that is on, and otherwise the newest day, whose status it then is. An alarm note
+  // after that day does not make the day recent (the review's fourteenth round): the daily
+  // reports stopped bringing the panel's day, and three weeks later the alarm came, then the
+  // sun's return.
+  ClientPanel late;
+  memset(&late, 0, sizeof(late));
+  addDay(late, 0, 12);
+  CHECK(late.status() == STATUS_DARK_DAY && statusAt(late) == dayEnd(0));
+  const uint32_t alarmAt = dayEnd(21);
+  late.say(alarmAt, 26);
+  CHECK(late.status() == STATUS_NO_SUN && statusAt(late) == alarmAt);
+  CHECK(fresh(late, (double)alarmAt + 48.0 * 3600.0));
+  CHECK(!fresh(late, (double)alarmAt + 48.0 * 3600.0 + 1.0));
+  late.say(alarmAt + kHourSec, 0);
+  CHECK(lastHeard(late) == alarmAt + kHourSec);
+  CHECK(late.status() == STATUS_DARK_DAY && statusAt(late) == dayEnd(0));
+  CHECK(!fresh(late, (double)alarmAt + 2.0 * 3600.0));
+  CHECK(fresh(late, 0.0));  // a server without a clock calls nothing old
+  CHECK(fresh(late, (double)dayEnd(0) + 48.0 * 3600.0));
+  CHECK(!fresh(late, (double)dayEnd(0) + 48.0 * 3600.0 + 1.0));
+  // A new day is the panel's status again.
+  addDay(late, 22, 600);
+  CHECK(late.status() == STATUS_OK && statusAt(late) == dayEnd(22) && fresh(late, (double)dayEnd(22) + 3600.0));
+  // The alarm said before any day, and its end: no status to tell, by the last word.
+  said.say(1796371260UL + 600UL, 0);
+  CHECK(said.status() == STATUS_NONE && statusAt(said) == 1796371860UL);
+  // While the alarm is on, it is the last word, also where that came with a day.
+  ClientPanel withDay;
+  memset(&withDay, 0, sizeof(withDay));
+  addDay(withDay, 0, 0, 1440, 30);
+  CHECK(withDay.status() == STATUS_NO_SUN && statusAt(withDay) == dayEnd(0));
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -6330,17 +6556,17 @@ static void testWriteStatus() {
   // One day: not enough for a usual figure.
   addDay(panel, 0, 829);
   statusText(panel, text, sizeof(text));
-  CHECK_TEXT(text, "{\"st\":\"ok\",\"at\":1796371200,\"sun\":829,\"v\":19.2,\"w\":54.9}");
+  CHECK_TEXT(text, "{\"st\":\"ok\",\"at\":1796371200,\"day\":1796371200,\"sun\":829,\"v\":19.2,\"w\":54.9}");
   // A week: the usual figure too.
   for (int day = 1; day < 7; ++day) addDay(panel, day, 829);
   statusText(panel, text, sizeof(text));
-  CHECK_TEXT(text, "{\"st\":\"ok\",\"at\":1796889600,\"sun\":829,\"v\":19.2,\"w\":54.9,\"usual\":829}");
+  CHECK_TEXT(text, "{\"st\":\"ok\",\"at\":1796889600,\"day\":1796889600,\"sun\":829,\"v\":19.2,\"w\":54.9,\"usual\":829}");
   // Dropping out: the usual figure is the one it is held against.
   addDay(panel, 7, 266);
   addDay(panel, 8, 250);
   CHECK(panel.usualSunMin == 829);
   statusText(panel, text, sizeof(text));
-  CHECK_TEXT(text, "{\"st\":\"drop\",\"at\":1797062400,\"sun\":250,\"v\":19.2,\"w\":54.9,\"usual\":829}");
+  CHECK_TEXT(text, "{\"st\":\"drop\",\"at\":1797062400,\"day\":1797062400,\"sun\":250,\"v\":19.2,\"w\":54.9,\"usual\":829}");
   // A newest day that polls covered for 20 hours: its sun per 24 hours. One they covered for
   // less is not judged, and gives no sun figure.
   addDay(panel, 9, 300, 1200);
@@ -6348,16 +6574,16 @@ static void testWriteStatus() {
   CHECK(strstr(text, "\"sun\":360,") != nullptr);
   addDay(panel, 10, 100, 700);
   statusText(panel, text, sizeof(text));
-  CHECK_TEXT(text, "{\"st\":\"drop\",\"at\":1797235200,\"v\":19.2,\"w\":54.9,\"usual\":829}");
+  CHECK_TEXT(text, "{\"st\":\"drop\",\"at\":1797235200,\"day\":1797235200,\"v\":19.2,\"w\":54.9,\"usual\":829}");
   // A day without sun, with what the panel read.
   uint8_t changes = 0;
   panel.addDay(markOf(dayEnd(11), 1440, 3, 104, 0), 0, &changes);
   statusText(panel, text, sizeof(text));
-  CHECK_TEXT(text, "{\"st\":\"darkDay\",\"at\":1797321600,\"sun\":3,\"v\":10.4,\"w\":0,\"usual\":829}");
+  CHECK_TEXT(text, "{\"st\":\"darkDay\",\"at\":1797321600,\"day\":1797321600,\"sun\":3,\"v\":10.4,\"w\":0,\"usual\":829}");
   // The client's alarm, said an hour after the day ended.
   panel.say(dayEnd(11) + kHourSec, 31);
   statusText(panel, text, sizeof(text));
-  CHECK_TEXT(text, "{\"st\":\"noSun\",\"at\":1797325200,\"h\":31,\"sun\":3,\"v\":10.4,\"w\":0,\"usual\":829}");
+  CHECK_TEXT(text, "{\"st\":\"noSun\",\"at\":1797325200,\"h\":31,\"day\":1797321600,\"sun\":3,\"v\":10.4,\"w\":0,\"usual\":829}");
 
   // An alarm note before any day.
   ClientPanel said;
@@ -6370,12 +6596,25 @@ static void testWriteStatus() {
   statusText(said, text, sizeof(text));
   CHECK_TEXT(text, "{\"st\":\"none\",\"at\":1796371860}");
 
+  // The alarm, then the sun's return, said three weeks after the newest day (the review's
+  // fourteenth round): "at" is the last word, and "day" the day's end, by which the page shows
+  // that day's status as old, and the alarm without that day's figures.
+  ClientPanel late;
+  memset(&late, 0, sizeof(late));
+  addDay(late, 0, 829);
+  late.say(dayEnd(21), 26);
+  statusText(late, text, sizeof(text));
+  CHECK_TEXT(text, "{\"st\":\"noSun\",\"at\":1798185600,\"h\":26,\"day\":1796371200,\"sun\":829,\"v\":19.2,\"w\":54.9}");
+  late.say(dayEnd(21) + kHourSec, 0);
+  statusText(late, text, sizeof(text));
+  CHECK_TEXT(text, "{\"st\":\"ok\",\"at\":1798189200,\"day\":1796371200,\"sun\":829,\"v\":19.2,\"w\":54.9}");
+
   // A day with nothing said, as a file written by hand may have it: "at" is the day's end.
   ClientPanel byHand;
   memset(&byHand, 0, sizeof(byHand));
   byHand.strip.add(markOf(dayEnd(0), 1440, 600, 192, 549));
   statusText(byHand, text, sizeof(text));
-  CHECK_TEXT(text, "{\"st\":\"ok\",\"at\":1796371200,\"sun\":600,\"v\":19.2,\"w\":54.9}");
+  CHECK_TEXT(text, "{\"st\":\"ok\",\"at\":1796371200,\"day\":1796371200,\"sun\":600,\"v\":19.2,\"w\":54.9}");
 
   // A panel that has dropped out for so long that most of the days kept are short ones: the
   // usual figure stays the one it was held against when it began, not what is usual by now.
@@ -6386,12 +6625,12 @@ static void testWriteStatus() {
   CHECK(longDrop.usualSunMin == 829);
   CHECK(longDrop.strip.usualSunMin() == 250);
   statusText(longDrop, text, sizeof(text));
-  CHECK_TEXT(text, "{\"st\":\"drop\",\"at\":1797840000,\"sun\":250,\"v\":19.2,\"w\":54.9,\"usual\":829}");
+  CHECK_TEXT(text, "{\"st\":\"drop\",\"at\":1797840000,\"day\":1797840000,\"sun\":250,\"v\":19.2,\"w\":54.9,\"usual\":829}");
 
   // The longest it gets.
   const ClientPanel widest = widestPanel();
   statusText(widest, text, sizeof(text));
-  CHECK_TEXT(text, "{\"st\":\"noSun\",\"at\":4294967295,\"h\":65535,\"sun\":1440,\"v\":200,\"w\":6553.5,\"usual\":1440}");
+  CHECK_TEXT(text, "{\"st\":\"noSun\",\"at\":4294967295,\"h\":65535,\"day\":4000000013,\"sun\":1440,\"v\":200,\"w\":6553.5,\"usual\":1440}");
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -7660,8 +7899,10 @@ static void testGivesWay() {
   memset(&first, 0, sizeof(first));
   first.say(5, 0);
   CHECK(givesWayTo(first, 0xFFFFFFFFUL));
-  // It is the rule of fresh(): a panel gives way at the time from which the daily email leaves
-  // it out and the site page shows its badge as old.
+  // For a panel that the server last heard of with its newest day, it is the rule of fresh(): it
+  // gives way at the time from which the daily email leaves it out and the site page shows its
+  // badge as old. (After a later alarm note, givesWayTo() goes by that note, and fresh() still by
+  // the day while the alarm is off: statusAt().)
   ClientPanel one;
   memset(&one, 0, sizeof(one));
   addDay(one, 0, 600);
@@ -7671,6 +7912,19 @@ static void testGivesWay() {
   }
   CHECK(givesWayTo(one, dayEnd(0) + FRESH_SEC + 1) && !fresh(one, (double)(dayEnd(0) + FRESH_SEC + 1)));
   CHECK(!givesWayTo(one, dayEnd(0) + FRESH_SEC) && fresh(one, (double)(dayEnd(0) + FRESH_SEC)));
+  // The alarm and the sun's return said after the day: the daily email leaves the panel out once
+  // that day is more than 48 hours old, and the panel gives way only more than 48 hours after the
+  // return's note.
+  ClientPanel ok;
+  memset(&ok, 0, sizeof(ok));
+  addDay(ok, 0, 600);
+  ok.say(dayEnd(0) + 2UL * kHourSec, 27);
+  ok.say(dayEnd(0) + 3UL * kHourSec, 0);
+  CHECK(statusAt(ok) == dayEnd(0) && lastHeard(ok) == dayEnd(0) + 3UL * kHourSec);
+  CHECK(!fresh(ok, (double)(dayEnd(0) + FRESH_SEC + 1)));
+  CHECK(!givesWayTo(ok, dayEnd(0) + FRESH_SEC + 1));
+  CHECK(!givesWayTo(ok, dayEnd(0) + 3UL * kHourSec + FRESH_SEC));
+  CHECK(givesWayTo(ok, dayEnd(0) + 3UL * kHourSec + FRESH_SEC + 1));
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -7810,6 +8064,7 @@ int main() {
   testDayBeginsAtItsReport();
   testCountersDoNotWrap();
   testStateRoundTrip();
+  testReturnReadings();
   testStateRejects();
   testOwedEvent();
   testAlarmNeverTold();

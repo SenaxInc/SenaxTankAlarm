@@ -466,7 +466,9 @@ entry for each such panel and a line of text that is ready to print:
 A panel needs a look when its client's alarm is on (no steady sun for 26 hours), when its
 last day had under half an hour of sun (for a day of which the client's polls covered 20
 hours or more), or when it drops out (sun for much less of the day than is usual for it).
-A panel that the server has not heard of for more than two days is left out.
+A panel that the server has not heard of for more than two days is left out, and so is a line
+about a panel's last day or its dropping out once that day ended more than two days ago, also
+when the client's alarm notes came since (its daily reports then bring no day of the panel).
 `panels` is left out when no panel does, and `site` is left out when the server knows none
 for the client. The Apps Script bridge (Option B) prints these lines under **Solar panels:**.
 The SendGrid template of Option A below prints the `sensors` only: an email sent through it

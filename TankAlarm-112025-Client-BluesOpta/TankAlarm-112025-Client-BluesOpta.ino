@@ -7832,6 +7832,11 @@ static void dropPanelStartRead() {
 // without steady sun has reached by then, with the highest voltage and the sun in bursts of all
 // of them (panelday::Watch::owedNow()). The repeat after it tells of the time since
 // (panelday::Watch::said()).
+// The sun's return is told as it was, however late: with its hours, and with what the poll that
+// brought it back read (panelday::readingsToTell()), which the flash copy keeps with it. Told
+// at a later poll, which may have no sun, it would otherwise give that poll's dark panel. (A
+// return that a flash copy of the version before owed has none of them kept, and gives the
+// battery's voltage of the poll at which it is told.)
 // An alarm or a repeat that is owed from before this poll (its note could not be built, or a
 // restart found it in the flash copy) is not told at a poll that shows sun: the watch gives
 // nothing to tell then, and nothing is said or written for it. The sun may be coming back, and
@@ -7937,15 +7942,24 @@ static bool sendPanelAlarm(const panelday::Change &change) {
   if (!panelday::writeAlert(change, note)) {
     return true;  // no event: nothing to tell
   }
-  note["bv"] = roundTo(data.batteryVoltage, 2);
-  // The panel's voltage and the charge current as the last poll read them. One that it did not
-  // read is left out: what the solar reader holds then is the value of an earlier poll
-  // (notePanelPoll()), and the server's text goes without it.
-  if (data.arrayVoltageRead) {
-    note["av"] = roundTo(data.arrayVoltage, 2);
+  // The battery's voltage, the panel's and the charge current: for an alarm as the last poll
+  // read them, and for the sun's return as the poll that brought it back did, also where its note
+  // comes polls later (panelday::readingsToTell()). One that the poll did not read is left out:
+  // what the solar reader holds then is the value of an earlier poll (notePanelPoll()), and the
+  // server's text goes without it. A return that a flash copy of the version before owed, which
+  // kept none of the three, gives the battery's voltage of the last poll and neither of the
+  // other two.
+  panelday::Sample lastPoll;
+  lastPoll.batteryVolts = data.batteryVoltage;
+  lastPoll.panelVolts = data.arrayVoltageRead ? data.arrayVoltage : NAN;
+  lastPoll.chargeAmps = data.chargeCurrentRead ? data.chargeCurrent : NAN;
+  const panelday::Sample told = panelday::readingsToTell(change, lastPoll);
+  note["bv"] = roundTo(told.batteryVolts, 2);
+  if (isfinite(told.panelVolts)) {
+    note["av"] = roundTo(told.panelVolts, 2);
   }
-  if (data.chargeCurrentRead) {
-    note["ic"] = roundTo(data.chargeCurrent, 2);
+  if (isfinite(told.chargeAmps)) {
+    note["ic"] = roundTo(told.chargeAmps, 2);
   }
   if (gConfig.solarCharger.alertOnLowBattery) {
     note["se"] = true;
@@ -7955,15 +7969,15 @@ static bool sendPanelAlarm(const panelday::Change &change) {
   }
 
   char logMsg[128];
-  if (change.event == panelday::EVENT_BACK && !data.arrayVoltageRead) {
+  if (change.event == panelday::EVENT_BACK && !isfinite(told.panelVolts)) {
     snprintf(logMsg, sizeof(logMsg), "Solar panel: sun again after %lu h",
              (unsigned long)(change.darkSec / 3600UL));
   } else if (change.event == panelday::EVENT_BACK) {
     snprintf(logMsg, sizeof(logMsg), "Solar panel: sun again after %lu h (panel %.2fV)",
-             (unsigned long)(change.darkSec / 3600UL), data.arrayVoltage);
+             (unsigned long)(change.darkSec / 3600UL), told.panelVolts);
   } else {
     snprintf(logMsg, sizeof(logMsg), "Solar panel: no steady sun for %lu h (panel %.2fV at most, battery %.2fV)",
-             (unsigned long)(change.darkSec / 3600UL), change.panelMaxV, data.batteryVoltage);
+             (unsigned long)(change.darkSec / 3600UL), change.panelMaxV, told.batteryVolts);
   }
   Serial.println(logMsg);
   addSerialLog(logMsg);

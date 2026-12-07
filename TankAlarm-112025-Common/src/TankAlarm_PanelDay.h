@@ -129,8 +129,10 @@ inline bool sunOn(float panelVolts, float batteryVolts, float chargeAmps) {
 // Numbers
 // ---------------------------------------------------------------------------------------------
 
-// What a voltage or a power may be here; anything else in a file or a note is not taken.
+// What a voltage, a charge current or a power may be here; anything else in a file or a note is
+// not taken.
 static const float VOLTS_MAX = 200.0f;
+static const float AMPS_MAX = 200.0f;
 static const float WATTS_MAX = 20000.0f;
 
 inline uint32_t addCapped(uint32_t a, uint32_t b) { return b > 0xFFFFFFFFUL - a ? 0xFFFFFFFFUL : a + b; }
@@ -246,6 +248,12 @@ struct Change {
   float panelMaxV;   // the panel's highest voltage
   uint32_t sunSec;   // the time with sun on it, in runs too short to be steady (a second for a
                      // poll with sun that stands for no time)
+  // For EVENT_BACK: what the poll that brought the sun back read, with not a number for a
+  // reading that it did not take (Sample), and for all three where the return was read from a
+  // flash copy of the version before, which kept none. Its note gives these however late it is
+  // made, or with none kept the battery's voltage of the poll at which it is made
+  // (readingsToTell()).
+  Sample back;
 };
 
 // What the watch keeps over a restart of the client.
@@ -299,6 +307,9 @@ class Watch {
     change.darkSec = state_.darkSec;
     change.panelMaxV = 0.0f;
     change.sunSec = 0;
+    change.back.batteryVolts = NAN;
+    change.back.panelVolts = NAN;
+    change.back.chargeAmps = NAN;
     const bool haveVolts = isfinite(s.panelVolts);
     const bool haveAmps = isfinite(s.chargeAmps);
     if (!isfinite(s.batteryVolts) || (!haveVolts && !haveAmps)) {
@@ -376,6 +387,7 @@ class Watch {
       if (state_.alert) {
         change.event = EVENT_BACK;
         change.darkSec = addCapped(state_.darkSec, sec);
+        change.back = s;
         state_.owed = change;
       } else {
         change.darkSec = 0;
@@ -480,7 +492,8 @@ class Watch {
   // sun in bursts are those of the same time: what is owed, and what the panel has shown since
   // the event. A text that named the hours of now with the figures of the event alone would say
   // "no sun" of hours in which the panel showed some. The sun's return is told as it is: its
-  // hours are those of the time that it ended.
+  // hours are those of the time that it ended, and its readings those of the poll that brought
+  // it back (Change::back).
   //
   // An alarm or a repeat is not told while the sun is on, which is while the last poll that
   // counted showed sun: this gives EVENT_NONE then, and the event stays owed. It falls due at a
@@ -603,8 +616,8 @@ inline void writeDay(const Day &day, bool alert, uint32_t darkSec, JsonObject ou
   }
 }
 
-// The alarm, in a solar alarm note next to its "bv", "av" and "ic" (the client leaves "av" or
-// "ic" out of the note when its last poll did not read it: Sample):
+// The alarm, in a solar alarm note next to its "bv", "av" and "ic" (readingsToTell(); one that
+// the poll did not read is left out: Sample):
 //   alert  "panel_dark" (EVENT_DARK, EVENT_STILL_DARK) or "panel_ok" (EVENT_BACK)
 //   h      hours without steady sun
 //   avMax  the panel's highest voltage over the day before, V      (panel_dark only; 0 when no
@@ -618,6 +631,28 @@ inline void writeDay(const Day &day, bool alert, uint32_t darkSec, JsonObject ou
 // three (Watch::owedNow()), and the repeat after it of the time since.
 static const char *const ALERT_DARK = "panel_dark";
 static const char *const ALERT_OK = "panel_ok";
+
+// What the note of `told` gives of the battery, the panel's voltage and the charge current, where
+// `lastPoll` is what the poll at which the note is made read. An alarm or a repeat tells of the
+// time until now, with what that poll read. The sun's return tells what the poll that brought it
+// back read (Change::back): its note may be made polls later, when there was no memory for it
+// at first or a restart came between, at a poll that may have no sun, and "sun again" would then
+// come with the voltage of a dark panel. A return that the flash copy of an older version owed
+// has no readings kept (readState()): its note gives the battery's of now, and neither of the
+// other two.
+inline Sample readingsToTell(const Change &told, const Sample &lastPoll) {
+  if (told.event != EVENT_BACK) {
+    return lastPoll;
+  }
+  if (isfinite(told.back.batteryVolts)) {
+    return told.back;
+  }
+  Sample now;
+  now.batteryVolts = lastPoll.batteryVolts;
+  now.panelVolts = NAN;
+  now.chargeAmps = NAN;
+  return now;
+}
 
 // False, and nothing written, for a change without an event.
 inline bool writeAlert(const Change &change, JsonObject out) {
@@ -639,9 +674,37 @@ inline bool writeAlert(const Change &change, JsonObject out) {
 
 // The watch's flash copy: the day so far and the time without sun, in seconds, and the event
 // that is still to be told, while there is one ("ev", 1 to 3 as in Event, with what it says in
-// "evD", "evV" and "evS"). It takes STATE_JSON_MAX characters at the most (testSizes()).
+// "evD", "evV" and "evS"; for the sun's return also what the poll that brought it back read, in
+// "evB", "evA" and "evI", each that the poll took). It takes STATE_JSON_MAX characters at the most
+// (testSizes()).
 static const uint8_t STATE_VERSION = 1;
 static const size_t STATE_JSON_MAX = 256;
+
+// A reading of a poll in the flash copy, to two decimals and within what readReading() takes.
+// Nothing for a reading that the poll did not take (not a number).
+inline void writeReading(JsonObject out, const char *key, float value, float most) {
+  if (isfinite(value)) {
+    out[key] = hundredths(value < 0.0f ? 0.0f : (value < most ? value : most));
+  }
+}
+
+// ... and back. Not a number for one that is not there: the poll did not take it, or the copy is
+// one of a version that kept none. False for one that is no reading.
+inline bool readReading(JsonVariantConst in, float most, float *value) {
+  if (in.isNull()) {
+    *value = NAN;
+    return true;
+  }
+  if (!in.is<float>()) {
+    return false;
+  }
+  const float reading = in.as<float>();
+  if (!(reading >= 0.0f && reading <= most)) {
+    return false;
+  }
+  *value = reading;
+  return true;
+}
 
 inline void writeState(const Watch &watch, JsonObject out) {
   const State &s = watch.state();
@@ -660,6 +723,11 @@ inline void writeState(const Watch &watch, JsonObject out) {
     out["evD"] = s.owed.darkSec;
     out["evV"] = hundredths(s.owed.panelMaxV < VOLTS_MAX ? s.owed.panelMaxV : VOLTS_MAX);
     out["evS"] = s.owed.sunSec;
+    if (s.owed.event == EVENT_BACK) {
+      writeReading(out, "evB", s.owed.back.batteryVolts, VOLTS_MAX);
+      writeReading(out, "evA", s.owed.back.panelVolts, VOLTS_MAX);
+      writeReading(out, "evI", s.owed.back.chargeAmps, AMPS_MAX);
+    }
   }
 }
 
@@ -708,6 +776,15 @@ inline bool readState(JsonObjectConst in, Watch *watch) {
     s.owed.sunSec = in["evS"].as<uint32_t>();
     // The sun's return is owed with the alarm off, the other two with it on.
     if ((s.owed.event == EVENT_BACK) == s.alert || s.owed.sunSec > s.owed.darkSec) {
+      return false;
+    }
+    s.owed.back.batteryVolts = NAN;
+    s.owed.back.panelVolts = NAN;
+    s.owed.back.chargeAmps = NAN;
+    if (s.owed.event == EVENT_BACK &&
+        (!readReading(in["evB"], VOLTS_MAX, &s.owed.back.batteryVolts) ||
+         !readReading(in["evA"], VOLTS_MAX, &s.owed.back.panelVolts) ||
+         !readReading(in["evI"], AMPS_MAX, &s.owed.back.chargeAmps))) {
       return false;
     }
   }
@@ -1096,15 +1173,32 @@ inline uint32_t lastHeard(const ClientPanel &panel) {
   return panel.saidAt > dayEnd ? panel.saidAt : dayEnd;
 }
 
-// A panel the server has not heard of for this long is old: the daily email leaves it out, and
-// the site page shows its badge as old. That its client went quiet is the stale-client check's
-// to report, which goes by the client's sensor records: of a client that has none (a solar
-// charger and nothing else) only these two tell.
+// The time that what status() says stands for, UTC seconds: what the client last said of its
+// alarm while that is on, and otherwise the end of the newest day, whose status it then is (a day
+// without sun, a dropping out, OK). An alarm note that came after that day does not make the day
+// any newer: a client whose daily reports no longer carry the panel's day (they are switched off,
+// or do not include the solar block) still sends its alarm notes. For a panel with no day and its
+// alarm off, which has no status to tell, it is lastHeard().
+inline uint32_t statusAt(const ClientPanel &panel) {
+  const DayMark *newest = panel.strip.newest();
+  if (panel.darkHours > 0 || newest == nullptr) {
+    return lastHeard(panel);
+  }
+  return newest->end;
+}
+
+// What the server has of a panel is old this long after the time it stands for: the daily email
+// leaves the panel out once its status is older (statusAt()), and the site page shows its badge
+// as old once the server has not heard of it for that long, and a badge of its newest day as old
+// once that day ended that long ago (writeStatus()). That a client went quiet is the stale-client
+// check's to report, which goes by the client's sensor records: of a client that has none (a
+// solar charger and nothing else) only these two tell.
 static const uint32_t FRESH_SEC = 48UL * 3600UL;
 
-// `now` is the server's clock, 0 when it has none: then nothing counts as old.
+// Whether what status() says is recent enough to be told as the panel's state now. `now` is the
+// server's clock, 0 when it has none: then nothing counts as old.
 inline bool fresh(const ClientPanel &panel, double now) {
-  return now <= 0.0 || now - (double)lastHeard(panel) <= (double)FRESH_SEC;
+  return now <= 0.0 || now - (double)statusAt(panel) <= (double)FRESH_SEC;
 }
 
 // In a full table of panels: whether `held`, the panel that the server heard of longest ago,
@@ -1466,6 +1560,9 @@ class Arrivals {
 //   at     when the server last heard of the panel: the end of the newest day, or what the
 //          client last said of its alarm if that is later (UTC seconds)
 //   h      hours without steady sun, while the client's alarm is on
+//   day    the end of the newest day (UTC seconds). Once that day ended more than FRESH_SEC ago,
+//          the page shows its status as old, and the alarm without its figures, however recent
+//          `at` is (statusAt())
 //   sun    minutes of sun in the newest day, per 24 hours covered (when the day is judged)
 //   v, w   the newest day's highest panel voltage and best power
 //   usual  the minutes of sun a day that are usual for this panel, once there are days enough
@@ -1481,6 +1578,7 @@ inline bool writeStatus(const ClientPanel &panel, JsonObject out) {
   }
   const DayMark *newest = panel.strip.newest();
   if (newest != nullptr) {
+    out["day"] = newest->end;
     if (judged(*newest)) {
       out["sun"] = sunPerDay(*newest);
     }

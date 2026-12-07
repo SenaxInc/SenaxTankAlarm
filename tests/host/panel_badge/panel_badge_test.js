@@ -129,27 +129,27 @@ checkEq('(a) nothing to say', badge({ uid: 'dev:1', pan: { st: 'none', at: RECEN
 checkEq('(a) a status this page does not know', badge({ uid: 'dev:1', pan: { st: 'later', at: RECENT } }), '');
 
 // (b) a healthy panel, before and after there are days enough for a usual figure
-checkBadge('(b) ok, first day', badge, { st: 'ok', at: RECENT, sun: 829, v: 19.2, w: 54.9 },
+checkBadge('(b) ok, first day', badge, { st: 'ok', at: RECENT, day: RECENT, sun: 829, v: 19.2, w: 54.9 },
            'Panel OK', 'var(--ok)', 'Sun on the solar panel for 13.8 h in its last day.' + FIGURES);
-checkBadge('(b) ok, with a usual figure', badge, { st: 'ok', at: RECENT, sun: 600, v: 19.2, w: 54.9, usual: 829 },
+checkBadge('(b) ok, with a usual figure', badge, { st: 'ok', at: RECENT, day: RECENT, sun: 600, v: 19.2, w: 54.9, usual: 829 },
            'Panel OK', 'var(--ok)',
            'Sun on the solar panel for 10.0 h in its last day. 13.8 h of sun a day is usual for it.' + FIGURES);
 // Whole numbers arrive without a decimal.
-checkBadge('(b) ok, whole numbers', badge, { st: 'ok', at: RECENT, sun: 1440, v: 200, w: 0 },
+checkBadge('(b) ok, whole numbers', badge, { st: 'ok', at: RECENT, day: RECENT, sun: 1440, v: 200, w: 0 },
            'Panel OK', 'var(--ok)',
            'Sun on the solar panel for 24.0 h in its last day. In its last day it read 200.0 V at most and gave 0.0 W at best.');
 
 // (c) a last day that readings covered for under 20 hours is not called OK
-checkBadge('(c) not judged', badge, { st: 'ok', at: RECENT, v: 19.2, w: 54.9, usual: 829 },
+checkBadge('(c) not judged', badge, { st: 'ok', at: RECENT, day: RECENT, v: 19.2, w: 54.9, usual: 829 },
            'Panel: not judged', 'var(--muted)',
            'Readings covered under 20 hours of the last day of the solar panel, too little to judge it.' + FIGURES);
 
 // (d) dropping out
-checkBadge('(d) dropping out', badge, { st: 'drop', at: RECENT, sun: 250, v: 19.2, w: 54.9, usual: 829 },
+checkBadge('(d) dropping out', badge, { st: 'drop', at: RECENT, day: RECENT, sun: 250, v: 19.2, w: 54.9, usual: 829 },
            'Panel: dropping out', 'var(--warn)',
            'The solar panel shows sun for much less of the day than is usual for it: 4.2 h in its last day.' +
            ' 13.8 h of sun a day is usual for it.' + FIGURES);
-checkBadge('(d) dropping out, last day not judged', badge, { st: 'drop', at: RECENT, v: 19.2, w: 54.9, usual: 829 },
+checkBadge('(d) dropping out, last day not judged', badge, { st: 'drop', at: RECENT, day: RECENT, v: 19.2, w: 54.9, usual: 829 },
            'Panel: dropping out', 'var(--warn)',
            'The solar panel shows sun for much less of the day than is usual for it.' +
            ' 13.8 h of sun a day is usual for it.' + FIGURES);
@@ -158,30 +158,31 @@ checkBadge('(d) dropping out, last day not judged', badge, { st: 'drop', at: REC
 // one with under half an hour of sun: the badge gives the minutes when there were any, as the
 // daily email's line does. A day of 20 minutes can count toward a dropping out, whose email
 // gives its sun as 0.3 h: "no sun" would not go with that.
-checkBadge('(e) no sun in the last day', badge, { st: 'darkDay', at: RECENT, sun: 0, v: 10.4, w: 0, usual: 829 },
+checkBadge('(e) no sun in the last day', badge, { st: 'darkDay', at: RECENT, day: RECENT, sun: 0, v: 10.4, w: 0, usual: 829 },
            'Panel: no sun last day', 'var(--danger)',
            'Under half an hour of sun on the solar panel in its last day.' +
            ' In its last day it read 10.4 V at most and gave 0.0 W at best.');
-checkBadge('(e) three minutes of sun in the last day', badge, { st: 'darkDay', at: RECENT, sun: 3, v: 10.4, w: 0, usual: 829 },
+checkBadge('(e) three minutes of sun in the last day', badge, { st: 'darkDay', at: RECENT, day: RECENT, sun: 3, v: 10.4, w: 0, usual: 829 },
            'Panel: 3 min sun last day', 'var(--danger)',
            'Under half an hour of sun on the solar panel in its last day: 3 min.' +
            ' In its last day it read 10.4 V at most and gave 0.0 W at best.');
-checkBadge('(e) twenty minutes of sun in the last day', badge, { st: 'darkDay', at: RECENT, sun: 20, v: 18.5, w: 3.1, usual: 829 },
+checkBadge('(e) twenty minutes of sun in the last day', badge,
+           { st: 'darkDay', at: RECENT, day: RECENT, sun: 20, v: 18.5, w: 3.1, usual: 829 },
            'Panel: 20 min sun last day', 'var(--danger)',
            'Under half an hour of sun on the solar panel in its last day: 20 min.' +
            ' In its last day it read 18.5 V at most and gave 3.1 W at best.');
 // The minutes are always there for such a day (it is one that was judged). Without them the
 // badge says no more than it knows.
-checkBadge('(e) a day without sun and without its minutes', badge, { st: 'darkDay', at: RECENT, v: 10.4, w: 0 },
+checkBadge('(e) a day without sun and without its minutes', badge, { st: 'darkDay', at: RECENT, day: RECENT, v: 10.4, w: 0 },
            'Panel: no sun last day', 'var(--danger)',
            'Under half an hour of sun on the solar panel in its last day.' +
            ' In its last day it read 10.4 V at most and gave 0.0 W at best.');
-checkBadge('(g) an old day with a few minutes', badge, { st: 'darkDay', at: NOW - 400000, sun: 20, v: 18.5, w: 3.1 },
+checkBadge('(g) an old day with a few minutes', badge, { st: 'darkDay', at: NOW - 400000, day: NOW - 400000, sun: 20, v: 18.5, w: 3.1 },
            'Panel: no recent day', 'var(--muted)',
            'Nothing heard of the solar panel since T' + (NOW - 400000) + '. Before that: Panel: 20 min sun last day.');
 
 // (f) the client's alarm: with the last day's figures, and before any day
-checkBadge('(f) no steady sun, alarm on', badge, { st: 'noSun', at: RECENT, h: 31, sun: 3, v: 0.2, w: 0, usual: 829 },
+checkBadge('(f) no steady sun, alarm on', badge, { st: 'noSun', at: RECENT, h: 31, day: RECENT - 3600, sun: 3, v: 0.2, w: 0, usual: 829 },
            'Panel: NO STEADY SUN 31 h', 'var(--danger)',
            'No steady sun on the solar panel for 31 hours of readings.' +
            ' In its last day it read 0.2 V at most and gave 0.0 W at best.');
@@ -189,16 +190,16 @@ checkBadge('(f) no steady sun, no day yet', badge, { st: 'noSun', at: RECENT, h:
            'Panel: NO STEADY SUN 27 h', 'var(--danger)', 'No steady sun on the solar panel for 27 hours of readings.');
 
 // (g) nothing heard for over 48 hours: the badge says so, with what it said before
-checkBadge('(g) 48 hours old is still shown', badge, { st: 'ok', at: NOW - 172800, sun: 829, v: 19.2, w: 54.9 },
+checkBadge('(g) 48 hours old is still shown', badge, { st: 'ok', at: NOW - 172800, day: NOW - 172800, sun: 829, v: 19.2, w: 54.9 },
            'Panel OK', 'var(--ok)', 'Sun on the solar panel for 13.8 h in its last day.' + FIGURES);
-checkBadge('(g) older than that', badge, { st: 'ok', at: NOW - 172801, sun: 829, v: 19.2, w: 54.9 },
+checkBadge('(g) older than that', badge, { st: 'ok', at: NOW - 172801, day: NOW - 172801, sun: 829, v: 19.2, w: 54.9 },
            'Panel: no recent day', 'var(--muted)',
            'Nothing heard of the solar panel since T' + (NOW - 172801) + '. Before that: Panel OK.');
 checkBadge('(g) an old alarm', badge, { st: 'noSun', at: NOW - 400000, h: 50 },
            'Panel: no recent day', 'var(--muted)',
            'Nothing heard of the solar panel since T' + (NOW - 400000) + '. Before that: Panel: NO STEADY SUN 50 h.');
 // A day that ends after the browser's clock (the client's clock runs ahead) is not old.
-checkBadge('(g) ahead of the clock', badge, { st: 'ok', at: NOW + 500, sun: 829, v: 19.2, w: 54.9 },
+checkBadge('(g) ahead of the clock', badge, { st: 'ok', at: NOW + 500, day: NOW + 500, sun: 829, v: 19.2, w: 54.9 },
            'Panel OK', 'var(--ok)', 'Sun on the solar panel for 13.8 h in its last day.' + FIGURES);
 // "none" stays without a badge however old.
 checkEq('(g) nothing to say, and old', badge({ uid: 'dev:1', pan: { st: 'none', at: NOW - 400000 } }), '');
@@ -296,7 +297,7 @@ function drawn(uid) {
   return !p ? null : p.broken ? 'broken' : p.open ? 'open' : 'closed';
 }
 
-const PAN = { st: 'drop', at: RECENT, sun: 250, v: 19.2, w: 54.9, usual: 829 };
+const PAN = { st: 'drop', at: RECENT, day: RECENT, sun: 250, v: 19.2, w: 54.9, usual: 829 };
 const b7 = madeUpBadge('dev:7');
 const b8 = madeUpBadge('dev:8');
 checkEq('(i) closed at first', state(b7), 'false &#9662; hidden');
@@ -330,6 +331,56 @@ const oddParts = parts(badge({ uid: odd, pan: PAN }));
 checkEq('(i) an odd client uid, escaped', oddParts && oddParts.uid, 'dev:&quot;a&lt;b&gt;&quot;');
 press(madeUpBadge(odd));
 checkEq('(i) an odd client uid, opened', drawn(odd), 'open');
+
+// ---------------------------------------------------------------------------
+// (j) the newest day is old, though the client said something of its alarm since
+// ---------------------------------------------------------------------------
+
+// Its daily reports bring no day of the panel, and its alarm notes still come (the review's
+// fourteenth round). What that day says shows as old by the day's own end ("day"), and its
+// figures are not given beside the alarm, which is the panel's state now.
+const WEEKS = NOW - 21 * 86400;
+checkBadge('(j) OK, three weeks old', badge, { st: 'ok', at: RECENT, day: WEEKS, sun: 829, v: 19.2, w: 54.9 },
+           'Panel: no recent day', 'var(--muted)',
+           'No daily report has brought a day of the solar panel since T' + WEEKS + '. Before that: Panel OK.');
+checkBadge('(j) a day without sun, 48 hours old, is still shown', badge,
+           { st: 'darkDay', at: RECENT, day: NOW - 172800, sun: 12, v: 10.4, w: 0 },
+           'Panel: 12 min sun last day', 'var(--danger)',
+           'Under half an hour of sun on the solar panel in its last day: 12 min.' +
+           ' In its last day it read 10.4 V at most and gave 0.0 W at best.');
+checkBadge('(j) a day without sun, a second older', badge,
+           { st: 'darkDay', at: RECENT, day: NOW - 172801, sun: 12, v: 10.4, w: 0 },
+           'Panel: no recent day', 'var(--muted)',
+           'No daily report has brought a day of the solar panel since T' + (NOW - 172801) +
+           '. Before that: Panel: 12 min sun last day.');
+checkBadge('(j) dropping out, old', badge, { st: 'drop', at: RECENT, day: WEEKS, sun: 250, v: 19.2, w: 54.9, usual: 829 },
+           'Panel: no recent day', 'var(--muted)',
+           'No daily report has brought a day of the solar panel since T' + WEEKS + '. Before that: Panel: dropping out.');
+checkBadge('(j) not judged, old', badge, { st: 'ok', at: RECENT, day: WEEKS, v: 19.2, w: 54.9 },
+           'Panel: no recent day', 'var(--muted)',
+           'No daily report has brought a day of the solar panel since T' + WEEKS + '. Before that: Panel: not judged.');
+checkBadge('(j) the alarm, with a day three weeks old', badge,
+           { st: 'noSun', at: RECENT, h: 26, day: WEEKS, sun: 829, v: 19.2, w: 54.9 },
+           'Panel: NO STEADY SUN 26 h', 'var(--danger)', 'No steady sun on the solar panel for 26 hours of readings.');
+checkBadge('(j) the alarm, with a day 48 hours old', badge,
+           { st: 'noSun', at: RECENT, h: 26, day: NOW - 172800, sun: 829, v: 19.2, w: 54.9 },
+           'Panel: NO STEADY SUN 26 h', 'var(--danger)',
+           'No steady sun on the solar panel for 26 hours of readings.' + FIGURES);
+checkBadge('(j) the alarm, with a day a second older', badge,
+           { st: 'noSun', at: RECENT, h: 26, day: NOW - 172801, sun: 829, v: 19.2, w: 54.9 },
+           'Panel: NO STEADY SUN 26 h', 'var(--danger)', 'No steady sun on the solar panel for 26 hours of readings.');
+// Nothing heard at all for over 48 hours: that is what the badge says, also of an older day.
+checkBadge('(j) nothing heard, and an older day', badge,
+           { st: 'ok', at: NOW - 172801, day: WEEKS, sun: 829, v: 19.2, w: 54.9 },
+           'Panel: no recent day', 'var(--muted)',
+           'Nothing heard of the solar panel since T' + (NOW - 172801) + '. Before that: Panel OK.');
+checkBadge('(j) an old alarm, with an older day', badge,
+           { st: 'noSun', at: NOW - 172801, h: 50, day: WEEKS, sun: 829, v: 19.2, w: 54.9 },
+           'Panel: no recent day', 'var(--muted)',
+           'Nothing heard of the solar panel since T' + (NOW - 172801) + '. Before that: Panel: NO STEADY SUN 50 h.');
+// A day that ends after the browser's clock is recent.
+checkBadge('(j) a day ahead of the clock', badge, { st: 'ok', at: NOW + 600, day: NOW + 500, sun: 829, v: 19.2, w: 54.9 },
+           'Panel OK', 'var(--ok)', 'Sun on the solar panel for 13.8 h in its last day.' + FIGURES);
 
 console.log('panel_badge: ' + checks + ' checks, ' + failures + ' failures');
 process.exit(failures === 0 ? 0 : 1);
