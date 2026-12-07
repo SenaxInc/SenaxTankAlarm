@@ -1,8 +1,9 @@
 # Prints the lines of handleCalibrationPost() that take a calibration entry's time, from
 #   double timestamp = doc["timestamp"].as<double>();
-# to the end of the time check after it: the second line that is only "  }". The Makefile writes
-# them to build/handler_time.inc, and the test builds them with stand-ins for what they call, so
-# that it checks the handler's own lines. Fails when they are not found whole.
+# to the end of the time check: the line "  }" that closes the block holding the handler's
+# "Invalid timestamp" refusal. The Makefile writes them to build/handler_time.inc, and the test
+# builds them with stand-ins for what they call, so that it checks the handler's own lines.
+# Fails when they are not found whole.
 #
 #   awk -f handler_time.awk TankAlarm-112025-Server-BluesOpta.ino > handler_time.inc
 
@@ -19,13 +20,17 @@ inHandler && /^  double timestamp = doc\["timestamp"\]\.as<double>\(\);$/ { taki
 
 taking {
   print
-  if ($0 ~ /^  }$/ && ++closed == 2) {
+  if ($0 ~ /respondStatus\(client, 400, F\("Invalid timestamp/) {
+    refusal = 1
+  }
+  if (refusal && $0 ~ /^  }$/) {
+    found = 1
     exit
   }
 }
 
 END {
-  if (closed != 2) {
+  if (!found) {
     print "handler_time.awk: the time lines of handleCalibrationPost() were not found" > "/dev/stderr"
     exit 1
   }
