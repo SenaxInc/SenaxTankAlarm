@@ -262,7 +262,8 @@ static inline float roundTo(float val, int decimals) { return tankalarm_roundTo(
 // A pass of flushBufferedNotes() that could not take the notes it sent out of the buffer leaves
 // them to be sent again by the next pass. So that a fault that stays does not send them again at
 // every publish, the flush then waits: NOTE_FLUSH_RETRY_MS after the first such pass, twice as long
-// after each one that follows, NOTE_FLUSH_RETRY_MAX_MS at most.
+// after each one that follows, NOTE_FLUSH_RETRY_MAX_MS at most. Once a wait is over, loop() makes
+// the next pass (flushBufferedNotesAfterWait()).
 #ifndef NOTE_FLUSH_RETRY_MS
 #define NOTE_FLUSH_RETRY_MS 300000UL  // 5 minutes
 #endif
@@ -972,7 +973,8 @@ static bool gDfuInProgress = false;
 
 static bool gConfigDirty = false;
 // The saved configuration is there and could not be read at the start, so the defaults run and
-// are not saved over it. Lifted by a configuration from the server (applyConfigUpdate()).
+// are not saved over it. Lifted by a whole configuration from the server (applyConfigUpdate());
+// a part of one is refused while it is up (pollForConfigUpdates()).
 static bool gConfigUnread = false;
 // BugFix v1.6.2 (I-11): Deferred ACK state — ACK is sent only after persistence succeeds.
 static bool gPendingConfigAck = false;
@@ -1499,6 +1501,7 @@ static void publishNote(const char *fileName, JsonDocument &doc, bool syncNow);
 static void bufferNoteForRetry(const char *fileName, const char *payload, bool syncNow);
 static void flushBufferedNotes();
 static void pruneNoteBufferIfNeeded();
+static void flushBufferedNotesAfterWait();
 static void trimTelemetryOutbox();
 static void ensureTimeSync();
 static void updateDailyScheduleIfNeeded();
@@ -2508,6 +2511,7 @@ void loop() {
 
   persistConfigIfDirty();
   retryPendingConfigAckIfDue();
+  flushBufferedNotesAfterWait();
 
   // Periodic health telemetry (when enabled, skip in CRITICAL to save power)
 #ifdef TANKALARM_HEALTH_TELEMETRY_ENABLED
@@ -4770,6 +4774,22 @@ static bool sendConfigAck(bool success, const char *message, const char *configV
   return ackQueued;
 }
 
+// Whether a configuration from the server is whole, as the server's client config page always
+// sends one: the monitors (an array, an empty one too) and the settings that every client has
+// (site, label, sample interval, time of the daily report). While the saved configuration could
+// not be read, only such a one is taken (pollForConfigUpdates()). What a whole one does not name
+// then keeps what the defaults gave it, not what the unread file holds: the page sends only a part
+// of the settings (not, for example, the power thresholds, the health check's interval, the
+// charger's alerts and Modbus settings, or a monitor's unload tracking), and applyConfigUpdate()
+// merges into what runs, where a monitor after the first starts from 0.
+// (tests/host/config_start lifts this function from this file by name, and runs it, and reads
+// what the page sends from the server sketch.)
+static bool isWholeClientConfig(const JsonDocument &doc) {
+  return doc["sensors"].is<JsonArrayConst>() && !doc["site"].isNull() && !doc["deviceLabel"].isNull() &&
+         !doc["sampleSeconds"].isNull() && !doc["reportHour"].isNull() && !doc["reportMinute"].isNull();
+}
+
+// (tests/host/config_start lifts this function from this file by name, and runs it.)
 static void pollForConfigUpdates() {
   // Skip if notecard is known to be offline
   if (!gNotecardAvailable) {
@@ -4817,7 +4837,17 @@ static void pollForConfigUpdates() {
           const char *cv = doc["_cv"] | "";
           uint32_t inboundTs = doc["_ts"] | (uint32_t)0;
           
-          if (inboundTs > 0 && inboundTs <= gConfig.configEpoch) {
+          if (gConfigUnread && !isWholeClientConfig(doc)) {
+            // The saved configuration is there and could not be read at the start: the defaults
+            // run. A part of a configuration would be merged into them and then saved in the place
+            // of the one that is still there, and every setting it does not name would be lost.
+            // Neither its contents nor its time can be compared with it. So it is refused, and the
+            // server is told; a whole one is taken.
+            Serial.println(F("Partial config refused: the saved configuration could not be read"));
+            addSerialLog("Partial config refused: saved config unreadable");
+            sendConfigAck(false, "Not applied: saved config unreadable; send the whole config", cv);
+            ackSent = true;
+          } else if (inboundTs > 0 && inboundTs <= gConfig.configEpoch) {
             Serial.print(F("Ignoring obsolete queued config (newer version already active). Inbound TS: "));
             Serial.print(inboundTs);
             Serial.print(F(" Active TS: "));
@@ -5367,7 +5397,8 @@ static void applyConfigUpdate(const JsonDocument &doc) {
     }
   }
 
-  // A configuration from the server is saved, also over a saved one that could not be read.
+  // A configuration from the server is saved, also over a saved one that could not be read (only a
+  // whole one comes here then: pollForConfigUpdates()).
   gConfigUnread = false;
   gConfigDirty = true;
   
@@ -5391,8 +5422,8 @@ static void applyConfigUpdate(const JsonDocument &doc) {
 static void persistConfigIfDirty() {
   // While gConfigUnread is up, what is in memory is the defaults, with at most what the device
   // found out by itself set in them (its UID, the address of its current loop module): not saved
-  // over a configuration that could not be read. A configuration from the server lifts this
-  // (applyConfigUpdate()), and the flag that asks for the save stays up.
+  // over a configuration that could not be read. A whole configuration from the server lifts this
+  // (applyConfigUpdate(); a part of one is refused), and the flag that asks for the save stays up.
   if (!gConfigDirty || gConfigUnread) {
     return;
   }
@@ -9010,8 +9041,14 @@ static void flushBufferedNotes() {
     if (!tankalarm_posix_put_tmp_in_place("/cfg/pending_notes.log", "/cfg/pending_notes.tmp")) {
       return;  // the notes wait where they are
     }
+    errno = 0;
     FILE *src = fopen("/cfg/pending_notes.log", "r");
     if (!src) {
+      if (errno == ENOENT) {
+        // No buffer (the looks before this open went through, so that is believed): no note
+        // waits, and none that is buffered from now on is held back by a wait.
+        gNoteFlushHoldMs = 0;
+      }
       return;
     }
     
@@ -9311,6 +9348,27 @@ static void flushBufferedNotes() {
       LittleFS.remove(NOTE_BUFFER_TEMP_PATH);
     }
   #endif
+#endif
+}
+
+// The wait after a pass that left the notes it sent in the buffer (NOTE_FLUSH_RETRY_MS) also holds
+// back the flushes that a publish and the Notecard's return make (checkNotecardHealth()), and
+// neither comes again by itself when the wait is over. So loop() then makes the flush: a client
+// that publishes nothing for a long time would otherwise keep the notes until it next does.
+// Without the Notecard no flush is made (its return makes one). Where no pass could start (a look
+// at the buffer failed, or the buffer or its rewrite did not open), the wait starts again, as long
+// as before; where no buffer is left, the flush ends the wait.
+// (tests/host/note_buffer lifts this function from this file by name, and runs it.)
+static void flushBufferedNotesAfterWait() {
+#if defined(FILESYSTEM_AVAILABLE) && (defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED))
+  if (gNoteFlushHoldMs == 0 || !gNotecardAvailable ||
+      (unsigned long)(millis() - gNoteFlushFailedMillis) < gNoteFlushHoldMs) {
+    return;
+  }
+  flushBufferedNotes();
+  if (gNoteFlushHoldMs != 0 && (unsigned long)(millis() - gNoteFlushFailedMillis) >= gNoteFlushHoldMs) {
+    gNoteFlushFailedMillis = millis();  // no pass was made
+  }
 #endif
 }
 

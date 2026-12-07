@@ -1,5 +1,6 @@
 // Host tests for the client's note buffer, in the client sketch: bufferNoteForRetry(),
-// flushBufferedNotes() and pruneNoteBufferIfNeeded(), with what a start does for the buffer
+// flushBufferedNotes() with loop()'s flush once a wait is over (flushBufferedNotesAfterWait()),
+// and pruneNoteBufferIfNeeded(), with what a start does for the buffer
 // (recoverOrphanedTmpFiles()). See README.md.
 //
 // The code under test is the sketch's own text: ../tools/lift_from_sketch.py copies it, by name,
@@ -154,6 +155,11 @@ static FILE *gAppendHandle = nullptr;
 static bool gLogWasThereBeforeAppend = false;
 static std::string gLogBeforeAppend;
 static bool gRemovesFail = false;
+// The removal of the buffer is on the flash, and the call says no: LittleFS v1 wrote the folder
+// block without the file, and its read of what it wrote failed. With gLogRemoveOlderView the
+// next file call is shown the folder as it was before, with the buffer.
+static bool gLogRemoveTakesEffectThenFails = false;
+static bool gLogRemoveOlderView = false;
 static int gRemoves = 0;
 static int gTmpRemovesFail = 0;  // so many removals of pending_notes.tmp fail, then they work
 static int gTmpRemoves = 0;      // removals of pending_notes.tmp that were asked for
@@ -492,6 +498,18 @@ static int h_remove(const char *path) {
     fileCallFailed();
     return -1;
   }
+  if (gLogRemoveTakesEffectThenFails && is(path, P_LOG)) {
+    const std::string before = realContents(path);
+    if (remove(mapped(path).c_str()) != 0) bad("the buffer to be removed is not there");
+    errno = EIO;
+    fileCallFailed();
+    if (gLogRemoveOlderView) {
+      gOlderViewNext = true;
+      gOlderLogThere = true;
+      gOlderLog = before;
+    }
+    return -1;
+  }
   if (gTmpRemovesFail > 0 && is(path, P_TMP)) {
     --gTmpRemovesFail;
     errno = EIO;
@@ -715,6 +733,8 @@ static void clean(const char *name) {
   gStatsAtRewriteClose = -1;
   gTmpGotBytes = false;
   gRemovesFail = false;
+  gLogRemoveTakesEffectThenFails = false;
+  gLogRemoveOlderView = false;
   gTmpRemovesFail = 0;
   gFopenFails.clear();
   gStatFails.clear();
@@ -764,6 +784,11 @@ static void note(int i) {
 static void flush() {
   flushBufferedNotes();
   noneOpen("a flush");
+}
+// What loop() makes of the flush at every pass (flushBufferedNotesAfterWait()).
+static void loopPass() {
+  flushBufferedNotesAfterWait();
+  noneOpen("loop()'s flush");
 }
 static void prune() {
   pruneNoteBufferIfNeeded();
@@ -1810,6 +1835,267 @@ int main(int argc, char **argv) {
           gRenames == renamesBefore + 1);
     CHECK(!printed("given up") && !printed("buffer kept") && !printed("next flush"));
   }
+
+  // The wait holds back the flushes that a publish and the Notecard's return make, and neither
+  // comes again by itself when it is over: loop() then makes the pass (flushBufferedNotesAfterWait()),
+  // or a client that publishes nothing for a long time keeps the notes.
+  clean("7 loop() makes the pass when the wait is over");
+  for (int i = 1; i <= 3; ++i) note(i);
+  {
+    // With no wait, loop() makes no pass and asks the file system nothing: a publish flushes.
+    const int callsBefore = gFileCalls;
+    loopPass();
+    CHECK(notecard.sent.empty() && gFileCalls == callsBefore);
+  }
+  notecard.accept = 1;
+  gTmpCloseFails = true;
+  flush();
+  CHECK(order() == "1" && printed(nextFlushIn(NOTE_FLUSH_RETRY_MS)));
+  gTmpCloseFails = false;
+  notecard.accept = 1000000;
+  {
+    // ... nor while the wait is not over,
+    const int callsBefore = gFileCalls;
+    loopPass();
+    later(NOTE_FLUSH_RETRY_MS - 1);
+    loopPass();
+    CHECK(order() == "1" && gFileCalls == callsBefore);
+  }
+  // ... and when it is over the notes go out, with no publish,
+  later(1);
+  loopPass();
+  CHECK(order() == "1 1 2 3" && files(NONE, NONE) && gNoteFlushHoldMs == 0);
+  {
+    // ... once: that pass ended the wait, and the next pass of loop() makes none.
+    note(4);
+    const int callsBefore = gFileCalls;
+    loopPass();
+    CHECK(order() == "1 1 2 3" && gFileCalls == callsBefore);
+    flush();
+    CHECK(order() == "1 1 2 3 4" && files(NONE, NONE));
+  }
+
+  // ... a pass of loop()'s that leaves its notes in the buffer again doubles the wait, as any does.
+  clean("7 loop()'s pass fails again");
+  note(1);
+  note(2);
+  notecard.accept = 1;
+  gTmpCloseFails = true;
+  flush();
+  later(NOTE_FLUSH_RETRY_MS);
+  notecard.accept = 1;
+  loopPass();
+  CHECK(order() == "1 1" && gNoteFlushHoldMs == 2 * NOTE_FLUSH_RETRY_MS &&
+        printed(nextFlushIn(2 * NOTE_FLUSH_RETRY_MS)));
+  gTmpCloseFails = false;
+  notecard.accept = 1000000;
+  later(2 * NOTE_FLUSH_RETRY_MS - 1);
+  loopPass();
+  CHECK(order() == "1 1");
+  later(1);
+  loopPass();
+  CHECK(order() == "1 1 1 2" && files(NONE, NONE));
+
+  // ... without the Notecard loop() makes no pass, and the wait does not begin again: the pass is
+  // made as soon as it is back, by the flush that its return makes or by loop().
+  clean("7 the wait is over, and the Notecard is away");
+  note(1);
+  note(2);
+  notecard.accept = 1;
+  gTmpCloseFails = true;
+  flush();
+  gTmpCloseFails = false;
+  notecard.accept = 1000000;
+  later(NOTE_FLUSH_RETRY_MS);
+  gNotecardAvailable = false;
+  {
+    const int callsBefore = gFileCalls;
+    loopPass();
+    later(3 * NOTE_FLUSH_RETRY_MS);
+    loopPass();
+    CHECK(order() == "1" && gFileCalls == callsBefore && gNoteFlushHoldMs == NOTE_FLUSH_RETRY_MS);
+  }
+  gNotecardAvailable = true;
+  loopPass();
+  CHECK(order() == "1 1 2" && files(NONE, NONE));
+  clean("7 the wait is over, and the Notecard comes back");
+  note(1);
+  notecard.accept = 0;
+  gTmpCloseFails = true;
+  flush();
+  gTmpCloseFails = false;
+  notecard.accept = 1000000;
+  later(NOTE_FLUSH_RETRY_MS);
+  gNotecardAvailable = false;
+  loopPass();
+  later(NOTE_FLUSH_RETRY_MS);
+  gNotecardAvailable = true;
+  flush();  // the flush that the Notecard's return makes
+  CHECK(order() == "1" && files(NONE, NONE));
+
+  // ... where no pass could start, the wait begins again, as long as before: loop() does not try
+  // at each of its passes. Here the buffer does not open,
+  clean("7 the wait is over, and the buffer does not open");
+  note(1);
+  note(2);
+  notecard.accept = 1;
+  gTmpCloseFails = true;
+  flush();
+  gTmpCloseFails = false;
+  notecard.accept = 1000000;
+  later(NOTE_FLUSH_RETRY_MS);
+  gFopenFails = P_LOG;
+  loopPass();
+  CHECK(order() == "1" && gNoteFlushHoldMs == NOTE_FLUSH_RETRY_MS && !printed(nextFlushIn(2 * NOTE_FLUSH_RETRY_MS)));
+  gFopenFails.clear();
+  {
+    const int callsBefore = gFileCalls;
+    later(NOTE_FLUSH_RETRY_MS - 1);
+    loopPass();
+    CHECK(order() == "1" && gFileCalls == callsBefore);
+  }
+  later(1);
+  loopPass();
+  CHECK(order() == "1 1 2" && files(NONE, NONE));
+  // ... and here the look at the buffer before the pass fails, twice (see
+  // tankalarm_posix_put_tmp_in_place()).
+  clean("7 the wait is over, and the look at the buffer fails");
+  note(1);
+  note(2);
+  notecard.accept = 1;
+  gTmpCloseFails = true;
+  flush();
+  gTmpCloseFails = false;
+  notecard.accept = 1000000;
+  later(NOTE_FLUSH_RETRY_MS);
+  gStatFails = P_LOG;
+  gStatFailsTimes = 2;
+  loopPass();
+  CHECK(order() == "1" && gNoteFlushHoldMs == NOTE_FLUSH_RETRY_MS && gStatFails.empty());
+  {
+    const int callsBefore = gFileCalls;
+    later(NOTE_FLUSH_RETRY_MS - 1);
+    loopPass();
+    CHECK(order() == "1" && gFileCalls == callsBefore);
+  }
+  later(1);
+  loopPass();
+  CHECK(order() == "1 1 2" && files(NONE, NONE));
+  // ... and here the rewrite does not open.
+  clean("7 the wait is over, and the rewrite does not open");
+  note(1);
+  note(2);
+  notecard.accept = 1;
+  gTmpCloseFails = true;
+  flush();
+  gTmpCloseFails = false;
+  notecard.accept = 1000000;
+  later(NOTE_FLUSH_RETRY_MS);
+  gFopenFails = P_TMP;
+  loopPass();
+  gFopenFails.clear();
+  CHECK(order() == "1" && gNoteFlushHoldMs == NOTE_FLUSH_RETRY_MS && !printed(nextFlushIn(2 * NOTE_FLUSH_RETRY_MS)));
+  {
+    const int callsBefore = gFileCalls;
+    later(NOTE_FLUSH_RETRY_MS - 1);
+    loopPass();
+    CHECK(order() == "1" && gFileCalls == callsBefore);
+  }
+  later(1);
+  loopPass();
+  CHECK(order() == "1 1 2" && files(NONE, NONE));
+
+  // Where no buffer is left, the pass that finds none ends the wait: a note that is buffered later
+  // is not held back by it, and loop() asks nothing more. Here a pass sent every note, and its
+  // removal of the buffer took effect and then said no: the wait was set with no buffer left. It
+  // is so with the folder shown one change earlier after that removal, and for the pass at the
+  // longest wait that gives the notes it could not read up.
+  for (int olderView = 0; olderView <= 1; ++olderView) {
+    clean(olderView ? "7 no buffer is left, and the folder is shown one change earlier" : "7 no buffer is left");
+    note(1);
+    note(2);
+    gLogRemoveTakesEffectThenFails = true;
+    gLogRemoveOlderView = (olderView != 0);
+    flush();
+    gLogRemoveTakesEffectThenFails = false;
+    CHECK(order() == "1 2" && !exists(LOG) && gNoteFlushHoldMs == NOTE_FLUSH_RETRY_MS);
+    later(NOTE_FLUSH_RETRY_MS);
+    loopPass();
+    CHECK(order() == "1 2" && !exists(LOG) && gNoteFlushHoldMs == 0);
+    {
+      const int callsBefore = gFileCalls;
+      later(NOTE_FLUSH_RETRY_MS);
+      loopPass();
+      CHECK(gFileCalls == callsBefore);
+    }
+    // A note buffered while the Notecard is away goes out at its return.
+    gNotecardAvailable = false;
+    note(3);
+    gNotecardAvailable = true;
+    flush();
+    CHECK(order() == "1 2 3" && files(NONE, NONE));
+  }
+  clean("7 no buffer is left after the pass at the longest wait");
+  threeNotesAtTheLongestWait();
+  notecard.accept = 1000000;
+  gLogReadsFailAfter = 1;
+  gLogRemoveTakesEffectThenFails = true;
+  flush();
+  gLogRemoveTakesEffectThenFails = false;
+  gLogReadsFailAfter = -1;
+  CHECK(order() == "1" && !exists(LOG) && gNoteFlushHoldMs == NOTE_FLUSH_RETRY_MAX_MS);
+  later(NOTE_FLUSH_RETRY_MAX_MS);
+  loopPass();
+  CHECK(gNoteFlushHoldMs == 0);
+  later(60UL * 60UL * 1000UL);
+  gNotecardAvailable = false;
+  note(7);
+  gNotecardAvailable = true;
+  flush();
+  CHECK(order() == "1 7" && files(NONE, NONE));
+
+  // loop()'s pass counts the wait across the wrap of millis() as well: here the wait was over just
+  // before the wrap, and the Notecard came back after it, by a way that makes no flush of its own.
+  clean("7 loop()'s pass after the wrap of millis(), the wait over before it");
+  note(1);
+  note(2);
+  hostMillis = ~0UL - 2 * NOTE_FLUSH_RETRY_MS;
+  notecard.accept = 1;
+  gTmpCloseFails = true;
+  flush();
+  gTmpCloseFails = false;
+  notecard.accept = 1000000;
+  gNotecardAvailable = false;
+  later(3 * NOTE_FLUSH_RETRY_MS);
+  CHECK(millis() < NOTE_FLUSH_RETRY_MS);  // the clock has wrapped
+  gNotecardAvailable = true;
+  loopPass();
+  CHECK(order() == "1 1 2" && files(NONE, NONE));
+  // ... and where that pass could not start, the wait starts again across the wrap as well.
+  clean("7 loop()'s pass after the wrap of millis(), and the buffer does not open");
+  note(1);
+  note(2);
+  hostMillis = ~0UL - 2 * NOTE_FLUSH_RETRY_MS;
+  notecard.accept = 1;
+  gTmpCloseFails = true;
+  flush();
+  gTmpCloseFails = false;
+  notecard.accept = 1000000;
+  gNotecardAvailable = false;
+  later(3 * NOTE_FLUSH_RETRY_MS);
+  gNotecardAvailable = true;
+  gFopenFails = P_LOG;
+  loopPass();
+  gFopenFails.clear();
+  {
+    const int callsBefore = gFileCalls;
+    later(NOTE_FLUSH_RETRY_MS - 1);
+    loopPass();
+    CHECK(order() == "1" && gFileCalls == callsBefore);
+  }
+  later(1);
+  loopPass();
+  CHECK(order() == "1 1 2" && files(NONE, NONE));
 
   // 8. A .tmp with nothing in it is no copy of the buffer (a flush that sent everything was cut
   //    short between its two removals, or a rewrite was cut short before its .tmp was closed): no

@@ -2433,6 +2433,13 @@ static void testReadWhole(const std::string &path, const std::string &tmp) {
   CHECK(isUnread(readWhole(path, 100)));
   CHECK(printedHas("Could not read all of"));
   CHECK(quiet());
+  // ... or it hands on all that was asked for and leaves a read error: it is not the file either,
+  // and no read for the end follows the one that failed.
+  fault::freadFullWithErrorPath = path;
+  CHECK(isUnread(readWhole(path, 100)));
+  CHECK(printedHas("Could not read all of"));
+  CHECK(fault::afterReadError == 0);
+  CHECK(quiet());
 
   // The size is not taken at its word: the file's end is read for. A file that holds more than
   // its size said is there and is not read, because the bytes that were measured are a part of it;

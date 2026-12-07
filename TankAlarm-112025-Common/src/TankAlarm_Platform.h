@@ -232,11 +232,12 @@ static inline void tankalarm_posix_log_error(const char *operation, const char *
 // writes it anew stops at its close all the same. Both are as they were before
 // these helpers, and a restart clears both: before its first change of a folder
 // after a start, LittleFS takes the mark off such a .tmp, or takes the .tmp
-// away where the file has its contents already. (That taking away has a fault
-// of its own in LittleFS v1: where other files were first saved behind such a
-// .tmp in the same session, it can clear a bit in the entry of one of them: in
-// its size, in the number of the block it names, or in both. That too is as it
-// was before these helpers.)
+// away where the file has its contents already (where a read fails inside that
+// cleanup, it is not made again before the next restart). (That taking away has
+// a fault of its own in LittleFS v1: where other files were first saved behind
+// such a .tmp in the same session, it can clear a bit in the entry of one of
+// them: in its size, in the number of the block it names, or in both. That too
+// is as it was before these helpers.)
 
 /**
  * Whether a path is there: 1 it is, 0 it is not (ENOENT), -1 it cannot be told.
@@ -371,8 +372,9 @@ static inline FILE *tankalarm_posix_fopen_saved(const char *path, const char *mo
  *                  something is there and was not read (the folder cannot be
  *                  looked at, the file does not open, its size cannot be told
  *                  or is over maxBytes, there is no memory for it, its read
- *                  stopped short, the read for its end failed, or it holds
- *                  more than its size said). false when the file is returned.
+ *                  stopped short or left an error, the read for its end
+ *                  failed, or it holds more than its size said). false when
+ *                  the file is returned.
  * @return The file's bytes with a 0 after them, in memory that the caller
  *         frees with free(); or nullptr. Never a part of the file.
  */
@@ -418,8 +420,11 @@ static inline char *tankalarm_posix_read_whole(const char *path, long maxBytes, 
   }
   const size_t got = fread(text, 1, (size_t)size, fp);
   // A part of the file is not the file: parsing it would report bad contents. A read that
-  // stopped short is not followed by another.
-  const bool whole = (got == (size_t)size) && (fgetc(fp) == EOF) && !ferror(fp);
+  // stopped short, or that handed on all it was asked for and left an error all the same, is not
+  // followed by another. (newlib's fread() comes back with all only when no read failed; the
+  // test does not lean on that. The fgetc() above, for a size of 0, follows
+  // tankalarm_posix_file_size(), which answers -1 when it leaves an error.)
+  const bool whole = (got == (size_t)size) && !ferror(fp) && (fgetc(fp) == EOF) && !ferror(fp);
   fclose(fp);
   if (!whole) {
     free(text);

@@ -4,24 +4,35 @@
 // A start that finds no configuration saves the defaults. A start whose configuration is there
 // and could not be read (the file does not open, its read stops short, it does not parse) must
 // not: the defaults would be written over a configuration that is still on the flash. It tries the
-// load again, then runs on the defaults without saving them, and says so.
+// load again, then runs on the defaults without saving them, and says so. On the client, a whole
+// configuration from the server then ends that, and a part of one is refused.
 //
 // The code under test is the sketches' own text: ../tools/lift_from_sketch.py copies it, by name,
-// into the build folder. From the client sketch: ensureConfigLoaded() and persistConfigIfDirty(),
-// the one place that saves the client's configuration. From the server sketch:
+// into the build folder. From the client sketch: ensureConfigLoaded(), persistConfigIfDirty(), the
+// one place that saves the client's configuration, and pollForConfigUpdates() with
+// isWholeClientConfig(), which take a configuration from the server. From the server sketch:
 // ensureConfigLoaded(), saveConfig(), through which everything but the settings page saves the
 // server's configuration, and saveConfigOverUnread(), which is the settings page's. What these
 // call is faked here: the loaders answer as the test tells them, and the writers count their
-// calls. The two sketches use the same names, so each side has a namespace of its own.
+// calls. The two sketches use the same names, so each side has a namespace of its own. What the
+// server's client config page sends is read from the server sketch when the test runs.
 
+#include <ctype.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
+#include <fstream>
+#include <iterator>
+#include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
-#include "Arduino.h"  // the suite's stub: F(), a Serial that keeps what is printed, delay()
+#include <ArduinoJson.h>
+
+#include "Arduino.h"  // the suite's stub: F(), a Serial that keeps what is printed, delay(), millis()
 
 #define FILESYSTEM_AVAILABLE
 
@@ -63,8 +74,10 @@ namespace client {
 
 struct ClientConfig {
   int what;
+  uint32_t configEpoch;  // when the server made the configuration that runs (0: unknown)
 };
 static ClientConfig gConfig;
+static const uint32_t kSavedEpoch = 500;  // that of the saved configuration
 
 static bool storageAvailable = true;
 static bool isStorageAvailable() { return storageAvailable; }
@@ -72,6 +85,7 @@ static bool isStorageAvailable() { return storageAvailable; }
 static int defaultsMade = 0;
 static void createDefaultConfig(ClientConfig &cfg) {
   cfg.what = DEFAULTS;
+  cfg.configEpoch = 0;
   ++defaultsMade;
 }
 
@@ -88,6 +102,7 @@ static bool loadConfigFromFlash(ClientConfig &cfg, bool *unread) {
     return false;
   }
   cfg.what = SAVED;
+  cfg.configEpoch = kSavedEpoch;
   return true;
 }
 
@@ -110,12 +125,90 @@ static bool saveConfigToFlash(const ClientConfig &cfg) {
 static bool gPendingConfigAck = false;
 static bool gPendingConfigAckSuccess = false;
 static char gPendingConfigAckMessage[64] = "";
+static char gPendingConfigAckVersion[16] = "";
+static unsigned long gPendingConfigAckRetryAt = 0;
+static unsigned long gPendingConfigAckRetryDelayMs = 0;
 static int ackSends = 0;
 static void attemptPendingConfigAckSend() { ++ackSends; }
+
+// The answers that go out at once (sendConfigAck()), as the server gets them.
+struct Ack {
+  bool success;
+  std::string message;
+  std::string version;
+};
+static std::vector<Ack> acks;
+static bool sendConfigAck(bool success, const char *message, const char *configVersion) {
+  acks.push_back(Ack{success, message ? message : "", configVersion ? configVersion : ""});
+  return true;
+}
+
+// The Notecard, as pollForConfigUpdates() uses it. Its inbox, config.qi, holds the notes from the
+// server: a note.get hands on the oldest one, and takes it away when it asks for "delete".
+#define CONFIG_INBOX_FILE "config.qi"
+#define NOTECARD_FAILURE_THRESHOLD 5
+struct J {
+  std::string request;  // a request: what it asks for, and its fields
+  std::map<std::string, std::string> strings;
+  std::map<std::string, bool> bools;
+  bool hasBody = false;  // a response that holds a note, ...
+  std::string body;      // ... and the note's body, as JSON
+};
+static std::vector<std::string> inbox;     // the notes of config.qi, oldest first
+static std::vector<std::string> requests;  // each request, as "note.get config.qi [delete]"
+struct HostNotecard {
+  J *newRequest(const char *request) {
+    J *req = new J();
+    req->request = request;
+    return req;
+  }
+  J *requestAndResponse(J *req) {
+    const bool remove = req->bools.count("delete") != 0 && req->bools["delete"];
+    requests.push_back(req->request + " " + req->strings["file"] + (remove ? " delete" : ""));
+    delete req;
+    J *rsp = new J();
+    if (!inbox.empty()) {
+      rsp->hasBody = true;
+      rsp->body = inbox.front();
+      if (remove) {
+        inbox.erase(inbox.begin());
+      }
+    }
+    return rsp;
+  }
+  void deleteResponse(J *rsp) { delete rsp; }
+};
+static HostNotecard notecard;
+static void JAddStringToObject(J *object, const char *name, const char *value) { object->strings[name] = value; }
+static void JAddBoolToObject(J *object, const char *name, bool value) { object->bools[name] = value; }
+static J *JGetObject(J *object, const char *name) {
+  return (object->hasBody && strcmp(name, "body") == 0) ? object : nullptr;
+}
+static char *JConvertToJSONString(J *object) { return strdup(object->body.c_str()); }
+static void NoteFree(void *text) { free(text); }
+static int healthChecks = 0;
+static bool checkNotecardHealth() {
+  ++healthChecks;
+  return false;
+}
+
+// applyConfigUpdate() is not run here (it sets up the hardware): below, it does what it does with
+// the flags, and keeps what it was given.
+static void applyConfigUpdate(const JsonDocument &doc);
 
 #define strlcpy hostStrlcpy
 #include <client_start_lifted.inc>  // made by lift_from_sketch.py, in the build folder
 #undef strlcpy
+
+static std::vector<std::string> applied;  // each configuration applied, as JSON
+static void applyConfigUpdate(const JsonDocument &doc) {
+  std::string json;
+  serializeJson(doc, json);
+  applied.push_back(json);
+  gConfig.what = FROM_SERVER;
+  gConfigUnread = false;
+  gConfigDirty = true;
+}
 
 static const int kAttempts = CONFIG_LOAD_ATTEMPTS;
 static const unsigned long kRetryMs = CONFIG_LOAD_RETRY_MS;
@@ -123,11 +216,13 @@ static const unsigned long kRetryMs = CONFIG_LOAD_RETRY_MS;
 // A start: the client's memory is new.
 static void start(std::initializer_list<Load> answers) {
   gConfig.what = NOTHING;
+  gConfig.configEpoch = 0;
   gConfigDirty = false;
   gConfigUnread = false;
   gPendingConfigAck = false;
   gPendingConfigAckSuccess = false;
   gPendingConfigAckMessage[0] = '\0';
+  gPendingConfigAckVersion[0] = '\0';
   defaultsMade = 0;
   loads = answers;
   loadCalls = 0;
@@ -252,6 +347,198 @@ static void test() {
   CHECK(ackSends == 2 && !gPendingConfigAckSuccess);
   CHECK(std::string(gPendingConfigAckMessage) == "Flash persistence failed");
   saveWorks = true;
+}
+
+// A configuration from the server: pollForConfigUpdates() takes the oldest note of config.qi, and
+// removes it once it has been answered.
+static void receive(const std::string &body) {
+  inbox.assign(1, body);
+  requests.clear();
+  acks.clear();
+  applied.clear();
+  logLines.clear();
+  Serial.printed.clear();
+  pollForConfigUpdates();
+}
+
+// The note was answered and taken out of config.qi.
+static bool removed() {
+  return inbox.empty() && requests == std::vector<std::string>({"note.get config.qi", "note.get config.qi delete"});
+}
+
+// It was refused: nothing was applied, the server is told at once (with the version it gave the
+// configuration), and both logs say so.
+static bool refused(const char *version) {
+  return applied.empty() && acks.size() == 1 && !acks[0].success &&
+         acks[0].message == "Not applied: saved config unreadable; send the whole config" &&
+         acks[0].version == version && removed() && !gPendingConfigAck && printed("Partial config refused") &&
+         logLines == std::vector<std::string>({"Partial config refused: saved config unreadable"});
+}
+
+// It was applied: the answer waits for its save (persistConfigIfDirty()).
+static bool taken(const char *version) {
+  return applied.size() == 1 && acks.empty() && removed() && gPendingConfigAck && gPendingConfigAckSuccess &&
+         std::string(gPendingConfigAckVersion) == version && gConfigDirty && logLines.empty();
+}
+
+// A whole configuration, as the server's client config page sends one, with what the server adds
+// (its version, and when it was made) ...
+static const char kWhole[] =
+    "{\"site\":\"North Yard\",\"deviceLabel\":\"Tank 4\",\"sampleSeconds\":1800,\"reportHour\":13,"
+    "\"reportMinute\":30,\"sensors\":[{\"number\":1,\"name\":\"Diesel\"}],\"_cv\":\"0000AA01\",\"_ts\":1000}";
+// ... and a part of one, as the server's /api/config passes it on.
+static const char kPart[] = "{\"sampleSeconds\":600,\"_cv\":\"0000AA02\",\"_ts\":1001}";
+
+// kWhole with one of its settings taken out (json null), or set to what json holds.
+static std::string wholeWith(const char *key, const char *json) {
+  JsonDocument doc;
+  CHECK(!deserializeJson(doc, kWhole));
+  if (json) {
+    JsonDocument value;
+    CHECK(!deserializeJson(value, json));
+    doc[key] = value;
+  } else {
+    doc.remove(key);
+  }
+  std::string out;
+  serializeJson(doc, out);
+  return out;
+}
+
+static void testPoll() {
+  gNotecardAvailable = true;
+  storageAvailable = true;
+  saveWorks = true;
+
+  // Where the saved configuration was read, a part of one is merged into it, and the answer waits
+  // for its save. Its time is that of the configuration from then on.
+  start({LOADED});
+  CHECK(gConfig.configEpoch == kSavedEpoch);
+  receive(kPart);
+  CHECK(taken("0000AA02") && applied[0] == kPart);
+  CHECK(gConfig.configEpoch == 1001 && !gConfigUnread);
+  persistConfigIfDirty();
+  CHECK(saves == 1 && inTheFile == FROM_SERVER && ackSends == 1);
+  // ... and one that is not later than the configuration that runs is not applied.
+  start({LOADED});
+  receive("{\"sampleSeconds\":600,\"_cv\":\"0000AA03\",\"_ts\":500}");
+  CHECK(applied.empty() && removed() && gConfig.configEpoch == kSavedEpoch && gConfig.what == SAVED);
+  CHECK(!printed("Partial config refused"));
+
+  // Where it could not be read, a part of one is refused: merged into the defaults, it would be
+  // saved in the place of the configuration that is still there. Nothing changes.
+  start({UNREAD});
+  receive(kPart);
+  CHECK(refused("0000AA02"));
+  CHECK(gConfigUnread && !gConfigDirty && gConfig.what == DEFAULTS && gConfig.configEpoch == 0);
+  persistConfigIfDirty();
+  CHECK(saves == 0 && ackSends == 0);
+  // ... so is one with no version and no time,
+  receive("{\"sampleSeconds\":600}");
+  CHECK(refused("") && gConfigUnread);
+  // ... and one that lacks any of the settings that a whole one has, or whose monitors are not a list.
+  for (const char *key : {"site", "deviceLabel", "sampleSeconds", "reportHour", "reportMinute", "sensors"}) {
+    receive(wholeWith(key, nullptr));
+    CHECK(refused("0000AA01") && gConfigUnread);
+    receive(wholeWith(key, "null"));
+    CHECK(refused("0000AA01") && gConfigUnread);
+  }
+  receive(wholeWith("sensors", "{\"number\":1}"));
+  CHECK(refused("0000AA01") && gConfigUnread);
+  receive(wholeWith("sensors", "7"));
+  CHECK(refused("0000AA01") && gConfigUnread);
+  CHECK(gConfig.what == DEFAULTS && gConfig.configEpoch == 0 && saves == 0);
+  // A note that is not JSON is answered as it always was.
+  receive("{\"sampleSeconds\":");
+  CHECK(applied.empty() && acks.size() == 1 && !acks[0].success && acks[0].message == "Invalid JSON");
+  CHECK(removed() && gConfigUnread && !printed("Partial config refused"));
+  // A whole one is taken: it runs, and is saved in the place of the one that could not be read.
+  // Its time becomes the configuration's: the time of the one that could not be read is unknown.
+  receive(kWhole);
+  CHECK(taken("0000AA01") && applied[0] == kWhole);
+  CHECK(!gConfigUnread && gConfig.what == FROM_SERVER && gConfig.configEpoch == 1000);
+  persistConfigIfDirty();
+  CHECK(saves == 1 && inTheFile == FROM_SERVER && !gConfigDirty && ackSends == 1);
+  // ... and from then on a part of one is merged as usual.
+  receive(kPart);
+  CHECK(taken("0000AA02") && gConfig.configEpoch == 1001);
+  // A whole one with no monitors (an empty list) is whole too.
+  start({UNREAD});
+  receive(wholeWith("sensors", "[]"));
+  CHECK(taken("0000AA01") && !gConfigUnread);
+
+  // No note in config.qi: the look is all that is made.
+  start({UNREAD});
+  inbox.clear();
+  requests.clear();
+  acks.clear();
+  pollForConfigUpdates();
+  CHECK(requests == std::vector<std::string>({"note.get config.qi"}) && acks.empty());
+  CHECK(gConfigUnread && gConfig.what == DEFAULTS);
+}
+
+// The server's client config page is what sends a whole configuration: its collectConfig() makes
+// one object literal, `const cfg={...}`, and then fills in the monitors. That literal is read here
+// from the server sketch (SERVER_SKETCH, from the Makefile). A configuration with each of its
+// top-level settings, and with the monitors as the list it starts them with, must be whole for
+// isWholeClientConfig(): were the page to stop sending one of the settings that a whole one has,
+// a client whose saved configuration could not be read would refuse every configuration it sends.
+static void testPageSendsWholeConfig() {
+  std::ifstream in(SERVER_SKETCH);
+  const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  const std::string function = "function collectConfig(){";
+  const std::string literal = "const cfg={";
+  const size_t at = text.find(function);
+  CHECK(at != std::string::npos && text.find(function, at + 1) == std::string::npos);
+  size_t i = (at == std::string::npos) ? std::string::npos : text.find(literal, at);
+  CHECK(i != std::string::npos);
+  if (i == std::string::npos) {
+    return;
+  }
+  // Each key at the literal's top level, set to 1, but the monitors to an empty list where the
+  // literal starts them as one. Brackets inside the values are counted, and strings are stepped
+  // over, so that what they hold is taken for neither a key nor a bracket.
+  JsonDocument sent;
+  int depth = 1;
+  bool keyNext = true;
+  bool eachKeyHasAValue = true;
+  for (i += literal.size(); i < text.size() && depth > 0 && eachKeyHasAValue; ++i) {
+    const char c = text[i];
+    if (c == '\'' || c == '"' || c == '`') {
+      for (++i; i < text.size() && text[i] != c; ++i) {
+        if (text[i] == '\\') {
+          ++i;
+        }
+      }
+      keyNext = false;
+    } else if (c == '{' || c == '[' || c == '(') {
+      ++depth;
+      keyNext = false;
+    } else if (c == '}' || c == ']' || c == ')') {
+      --depth;
+    } else if (c == ',' && depth == 1) {
+      keyNext = true;
+    } else if (keyNext && depth == 1 && (isalpha((unsigned char)c) || c == '_' || c == '$')) {
+      size_t end = i;
+      while (end < text.size() && (isalnum((unsigned char)text[end]) || text[end] == '_' || text[end] == '$')) {
+        ++end;
+      }
+      if (end >= text.size() || text[end] != ':') {
+        eachKeyHasAValue = false;
+        break;
+      }
+      const std::string key = text.substr(i, end - i);
+      if (key == "sensors" && text.compare(end + 1, 2, "[]") == 0) {
+        sent[key].to<JsonArray>();
+      } else {
+        sent[key] = 1;
+      }
+      keyNext = false;
+      i = end;
+    }
+  }
+  CHECK(eachKeyHasAValue && depth == 0);
+  CHECK(isWholeClientConfig(sent));
 }
 
 }  // namespace client
@@ -456,6 +743,8 @@ static void test() {
 
 int main() {
   client::test();
+  client::testPoll();
+  client::testPageSendsWholeConfig();
   server::test();
   if (failures) {
     fprintf(stderr, "config_start: %d of %d checks failed\n", failures, checks);

@@ -1,15 +1,15 @@
 # Host tests for what the client and the server do with their saved configuration at a start, and
 # for the rule that the defaults are not saved over a configuration that is there and could not be
-# read: ensureConfigLoaded() and persistConfigIfDirty() in the client sketch, ensureConfigLoaded(),
-# saveConfig() and saveConfigOverUnread() in the server sketch. See README.md.
+# read: ensureConfigLoaded(), persistConfigIfDirty() and pollForConfigUpdates() (with
+# isWholeClientConfig()) in the client sketch, ensureConfigLoaded(), saveConfig() and
+# saveConfigOverUnread() in the server sketch. See README.md.
 #
-#   make -C tests/host/config_start test
+#   make -C tests/host/config_start test ARDUINOJSON_DIR=/path/to/ArduinoJson/src   # v7.4.3
 #
 # The code under test stays in the sketches: ../tools/lift_from_sketch.py (python3) lifts what is
 # named below into the build folder, and the test includes it from there. Builds the test twice
 # and runs both builds: with AddressSanitizer and UndefinedBehaviorSanitizer at -O1, and plain at
-# -O2. The suite needs no ArduinoJson; ARDUINOJSON_DIR is accepted (CI passes it to every suite)
-# but unused.
+# -O2. The client's configuration poll reads JSON with ArduinoJson, which CI passes to every suite.
 #
 # The suite is compiled as C++14 because that is what the Opta's toolchain speaks.
 
@@ -26,16 +26,19 @@ CXX      ?= g++
 PYTHON   ?= python3
 CXXFLAGS := -std=gnu++14 -Wall -Wextra -Werror
 # The lifted code is found in the build folder alone (the test includes it with <>), so a copy
-# left beside the test cannot be built in its place.
-CPPFLAGS  = -I$(SUITE_DIR)/stub -I$(BUILD_DIR)
+# left beside the test cannot be built in its place. The test reads what the server's client
+# config page sends from the server sketch itself, when it runs.
+CPPFLAGS  = -I$(SUITE_DIR)/stub -I$(BUILD_DIR) -isystem $(ARDUINOJSON_DIR) -DSERVER_SKETCH='"$(SERVER)"'
 SANITIZE := -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer
 OPTIMIZE := -O2
 
 # What is lifted out of each sketch, by name. When one of these is renamed, split or moved into a
 # header, the lifting stops the build and names it: these lists then follow the sketch.
 LIFT_DEFINES     := CONFIG_LOAD_ATTEMPTS CONFIG_LOAD_RETRY_MS
-CLIENT_VARIABLES := gConfigDirty gConfigUnread
-CLIENT_FUNCTIONS := ensureConfigLoaded persistConfigIfDirty
+CLIENT_DEFINES   := $(LIFT_DEFINES) NOTECARD_RETRY_INTERVAL
+CLIENT_VARIABLES := gConfigDirty gConfigUnread gNotecardAvailable gLastSuccessfulNotecardComm \
+                    gNotecardFailureCount
+CLIENT_FUNCTIONS := ensureConfigLoaded persistConfigIfDirty isWholeClientConfig pollForConfigUpdates
 SERVER_VARIABLES := gConfigDirty gConfigUnread gPaused
 SERVER_FUNCTIONS := ensureConfigLoaded saveConfig saveConfigOverUnread
 
@@ -59,7 +62,7 @@ test: $(TEST_SAN) $(TEST_O2)
 # Written under another name first: a run that stops part way leaves no lifted file behind.
 $(CLIENT_LIFTED): $(CLIENT) $(LIFT) $(SUITE_DIR)/Makefile
 	@mkdir -p $(BUILD_DIR)
-	$(PYTHON) $(LIFT) $(CLIENT) $@.part $(addprefix --define ,$(LIFT_DEFINES)) \
+	$(PYTHON) $(LIFT) $(CLIENT) $@.part $(addprefix --define ,$(CLIENT_DEFINES)) \
 	  $(addprefix --variable ,$(CLIENT_VARIABLES)) $(addprefix --function ,$(CLIENT_FUNCTIONS))
 	mv $@.part $@
 
@@ -70,10 +73,12 @@ $(SERVER_LIFTED): $(SERVER) $(LIFT) $(SUITE_DIR)/Makefile
 	mv $@.part $@
 
 $(TEST_SAN): $(DEPS)
+	@[ -f "$(ARDUINOJSON_DIR)/ArduinoJson.h" ] || { echo "Set ARDUINOJSON_DIR to the src folder of ArduinoJson v7.4.3"; exit 1; }
 	@mkdir -p $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) $(SANITIZE) $(CPPFLAGS) $(SRC) -o $@
 
 $(TEST_O2): $(DEPS)
+	@[ -f "$(ARDUINOJSON_DIR)/ArduinoJson.h" ] || { echo "Set ARDUINOJSON_DIR to the src folder of ArduinoJson v7.4.3"; exit 1; }
 	@mkdir -p $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) $(OPTIMIZE) $(CPPFLAGS) $(SRC) -o $@
 
