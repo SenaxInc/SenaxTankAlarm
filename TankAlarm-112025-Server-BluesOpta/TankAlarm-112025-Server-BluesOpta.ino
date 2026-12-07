@@ -12157,6 +12157,21 @@ static uint8_t purgePendingConfigNotes(const char *clientUid) {
   return purged;
 }
 
+// The time a config is sent with ("_ts"), in whole seconds, given the time the one before it went
+// to the same client with (`previous`, its lastDispatchEpoch). A client sets aside a config whose
+// second is not later than that of the config it holds (pollForConfigUpdates() in the client), so
+// each config sent to a client goes out at least a second after the one before it: also when two
+// leave within one second, or the clock went back. While the clock is not set, 0: the config goes
+// out with no time, and the client applies it and keeps the time it has (S-T03).
+static double nextConfigDispatchEpoch(double previous) {
+  const double now = floor(currentEpoch());
+  if (!(now > 0.0)) {
+    return 0.0;
+  }
+  const double last = (previous > 0.0) ? floor(previous) : 0.0;
+  return (now > last) ? now : last + 1.0;
+}
+
 // Send a cached config JSON payload to a specific client via Notecard note.add.
 // Returns true on success, false on failure (with error logged to Serial).
 // Automatically purges any stale pending config notes for the same client first.
@@ -12202,7 +12217,9 @@ static bool sendConfigViaNotecard(const char *clientUid, const char *jsonPayload
     if (snap->configVersion[0] != '\0') {
       JAddStringToObject(body, "_cv", snap->configVersion);
     }
-    JAddNumberToObject(body, "_ts", snap->lastDispatchEpoch > 0.0 ? snap->lastDispatchEpoch : currentEpoch());
+    // In whole seconds (nextConfigDispatchEpoch()), which the Notecard writes as an integer: a
+    // client reads no fraction there (H-01). 0 when no time was given: the client applies it.
+    JAddNumberToObject(body, "_ts", snap->lastDispatchEpoch > 0.0 ? floor(snap->lastDispatchEpoch) : 0.0);
   }
   stampSchemaVersion(body);
   JAddItemToObject(req, "body", body);
@@ -12319,7 +12336,7 @@ static ConfigDispatchStatus dispatchClientConfig(const char *clientUid, JsonVari
     snprintf(snapPre->configVersion, sizeof(snapPre->configVersion), "%08lX", (unsigned long)hash);
     snapPre->pendingDispatch = true;
     snapPre->dispatchAttempts = 1;           // First dispatch attempt
-    snapPre->lastDispatchEpoch = currentEpoch();
+    snapPre->lastDispatchEpoch = nextConfigDispatchEpoch(snapPre->lastDispatchEpoch);
     saveClientConfigSnapshots();
   }
 
@@ -12391,7 +12408,7 @@ static void dispatchPendingConfigs() {
     // Increment attempt counter BEFORE sending so it advances even on failure.
     // This ensures auto-cancel triggers even if the Notecard I2C is down.
     gClientConfigs[i].dispatchAttempts++;
-    gClientConfigs[i].lastDispatchEpoch = currentEpoch();
+    gClientConfigs[i].lastDispatchEpoch = nextConfigDispatchEpoch(gClientConfigs[i].lastDispatchEpoch);
 
     if (sendConfigViaNotecard(gClientConfigs[i].uid, gClientConfigs[i].payload)) {
       // pendingDispatch stays true until config ACK received from client
@@ -16654,15 +16671,32 @@ static void handleConfigAck(JsonDocument &doc, double epoch) {
     return;
   }
   
+  // An ACK answers the config whose version it names ("cv"). Only one for the config this server
+  // holds for the client now says anything of it: an ACK for an older config (one that was
+  // replaced before the client answered, or one the client set aside as older than the config it
+  // holds) can arrive after the newer config was sent, and would mark it failed or applied, and
+  // prune its sensors, while it is still pending (S-T03). Nor does an ACK that names no version
+  // (a config note the client could not parse). Such an ACK is logged and changes nothing.
+  if (version[0] == '\0' || strcmp(version, snap->configVersion) != 0) {
+    Serial.print(F("Config ACK from "));
+    Serial.print(clientUid);  // one this server knows (findClientConfigSnapshot())
+    Serial.print(F(" ignored: not for its current config "));
+    Serial.print(snap->configVersion[0] != '\0' ? snap->configVersion : "(none)");
+    Serial.print(F(". Its version: "));
+    serialPrintUntrusted(version[0] != '\0' ? version : "(none)");
+    addServerSerialLog(version[0] != '\0' ? "Config ACK for another config version ignored"
+                                          : "Config ACK without a config version ignored",
+                       "info", "config");
+    return;
+  }
+
   // Update ACK tracking fields
   snap->lastAckEpoch = (epoch > 0.0) ? epoch : currentEpoch();
   strlcpy(snap->lastAckStatus, status, sizeof(snap->lastAckStatus));
   
-  // If config version matches, clear pending flag
-  if (version[0] != '\0' && strcmp(version, snap->configVersion) == 0) {
-    snap->pendingDispatch = false;
-    snap->dispatchAttempts = 0;  // Reset retry counter on successful delivery
-  }
+  // The config version matches: clear pending flag
+  snap->pendingDispatch = false;
+  snap->dispatchAttempts = 0;  // Reset retry counter on successful delivery
   
   Serial.print(F("Config ACK received from "));
   Serial.print(clientUid);
