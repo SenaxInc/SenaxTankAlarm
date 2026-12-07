@@ -450,7 +450,11 @@ static void addServerSerialLog(const char *message, const char *level, const cha
   serverLog.push_back(std::string(level) + " " + source + ": " + message);
 }
 static int snapshotSaves = 0;
-static void saveClientConfigSnapshots() { ++snapshotSaves; }
+// The time each client's config was last sent at, as the cache file holds it: what a restart
+// brings back. saveClientConfigSnapshots() writes it (below the lifted code, whose
+// gClientConfigs it reads).
+static std::map<std::string, double> cacheFileTimes;
+static void saveClientConfigSnapshots();
 static int prunes = 0;
 static void pruneOrphanedSensorRecords(const char *) { ++prunes; }
 static int otaResults = 0;
@@ -512,6 +516,7 @@ struct SentNote {
   double time;      // "_ts" as the server wrote it
   std::string cv;   // "_cv"
   std::string text; // the body as the Notecard writes it
+  double timeInCacheFile;  // the client's time in the cache file when the note went
 };
 static std::vector<SentNote> sent;
 static bool notecardTakes = true;
@@ -530,7 +535,9 @@ struct HostNotecard {
       const bool hasTime = b->numbers.count("_ts") != 0;
       const double time = hasTime ? b->numbers["_ts"] : 0.0;
       const std::string text = noteText(b->parsedFrom, b->strings, b->numbers);
-      sent.push_back(SentNote{b->strings["_target"], hasTime, time, b->strings["_cv"], text});
+      const std::string target = b->strings["_target"];
+      const double inCacheFile = cacheFileTimes.count(target) ? cacheFileTimes[target] : 0.0;
+      sent.push_back(SentNote{target, hasTime, time, b->strings["_cv"], text, inCacheFile});
     }
     JDelete(req);
     return rsp;
@@ -543,12 +550,20 @@ static HostNotecard notecard;
 #include <server_time_lifted.inc>  // made by lift_from_sketch.py, in the build folder
 #undef strlcpy
 
+static void saveClientConfigSnapshots() {
+  ++snapshotSaves;
+  for (uint8_t i = 0; i < gClientConfigCount; ++i) {
+    cacheFileTimes[gClientConfigs[i].uid] = gClientConfigs[i].lastDispatchEpoch;
+  }
+}
+
 static void start() {
   memset(gClientConfigs, 0, sizeof(gClientConfigs));
   gClientConfigCount = 0;
   serverLog.clear();
   sent.clear();
   snapshotSaves = 0;
+  cacheFileTimes.clear();
   prunes = 0;
   otaResults = 0;
   notecardTakes = true;
@@ -614,6 +629,7 @@ static void testDispatchTimes() {
 
   for (const SentNote &note : sent) {
     CHECK(whole(note.time));
+    CHECK(floor(note.timeInCacheFile) == note.time);  // in the cache file before it went
     JsonDocument doc;
     CHECK(deserializeJson(doc, note.text) == DeserializationError::Ok);
     CHECK((doc["_ts"] | (uint32_t)0) == (uint32_t)note.time);  // a client before this change reads it
@@ -662,6 +678,30 @@ static void testRetryTimes() {
   dispatchPendingConfigs();
   CHECK(sent.size() == 3 && sent[2].time == 1780004100.0);
   CHECK(gClientConfigs[0].dispatchAttempts == 3);
+  for (const SentNote &note : sent) {
+    CHECK(floor(note.timeInCacheFile) == note.time);  // in the cache file before it went
+  }
+}
+
+// A restart right after the hourly retry's note is queued: the cache file has the time that note
+// went with (dispatchPendingConfigs() saves before it sends), so a config sent after the restart,
+// before the clock is set, goes after it.
+static void testRestartAfterARetry() {
+  start();
+  hostNow = 1780000500.25;
+  dispatch("dev:client", "{\"site\":\"A\"}");
+  hostNow = 1780004100.5;
+  dispatchPendingConfigs();
+  CHECK(sent.size() == 2 && sent[1].time == 1780004100.0);
+  CHECK(sent.size() == 2 && floor(sent[1].timeInCacheFile) == 1780004100.0);
+  if (sent.size() != 2) {
+    return;
+  }
+  // The restart: the snapshot comes back as the cache file held it when the note went.
+  gClientConfigs[0].lastDispatchEpoch = sent[1].timeInCacheFile;
+  hostNow = 0.0;
+  dispatch("dev:client", "{\"site\":\"B\"}");
+  CHECK(sent.size() == 3 && sent[2].time == 1780004101.0);
 }
 
 // A config sent again as it is (sendConfigViaNotecard(), as the page's retry does) keeps its
@@ -775,6 +815,23 @@ static void testAckOthers() {
 
 }  // namespace server
 
+// The configs of server::testRestartAfterARetry(): the retry reaches the client first, then the
+// config sent after the restart, which is applied.
+static void testRestartAfterARetryToClient() {
+  server::testRestartAfterARetry();
+  CHECK(server::sent.size() == 3);
+  if (server::sent.size() != 3) {
+    return;
+  }
+  client::start(0);
+  client::inbox.push_back(server::sent[1].text);
+  client::inbox.push_back(server::sent[2].text);
+  client::pollForConfigUpdates();
+  client::pollForConfigUpdates();
+  CHECK(client::applied.size() == 2 && client::gConfig.configEpoch == 1780004101u);
+  CHECK(client::acks.empty() && client::inbox.empty());
+}
+
 // The configs of server::testRestartBeforeTheClock(), as the client takes them: each is applied.
 static void testRestartToClient() {
   server::testRestartBeforeTheClock();
@@ -839,6 +896,7 @@ int main() {
   server::testAckForTheCurrentConfig();
   server::testAckOthers();
   testRestartToClient();
+  testRestartAfterARetryToClient();
   testServerToClient();
 
   if (failures) {

@@ -12412,6 +12412,10 @@ static void dispatchPendingConfigs() {
     // This ensures auto-cancel triggers even if the Notecard I2C is down.
     gClientConfigs[i].dispatchAttempts++;
     gClientConfigs[i].lastDispatchEpoch = nextConfigDispatchEpoch(gClientConfigs[i].lastDispatchEpoch);
+    // Saved before the note goes, as dispatchClientConfig() does: a restart after the note is
+    // queued would otherwise bring back the time before it, and a config sent then, before the
+    // clock is set, would go with a time behind the one this note carries.
+    saveClientConfigSnapshots();
 
     if (sendConfigViaNotecard(gClientConfigs[i].uid, gClientConfigs[i].payload)) {
       // pendingDispatch stays true until config ACK received from client
@@ -12421,7 +12425,6 @@ static void dispatchPendingConfigs() {
       Serial.print(F("WARNING: Config dispatch failed for "));
       Serial.println(gClientConfigs[i].uid);
     }
-    saveClientConfigSnapshots();
   }
 }
 
