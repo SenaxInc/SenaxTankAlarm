@@ -207,6 +207,16 @@
 #define FTP_MAX_FILE_BYTES 24576UL
 #endif
 
+// How many times in all a saved configuration that is there and does not read is read (the
+// first read counts), and how long the wait in between is, before the server runs on the
+// defaults (which are then not saved).
+#ifndef CONFIG_LOAD_ATTEMPTS
+#define CONFIG_LOAD_ATTEMPTS 3
+#endif
+#ifndef CONFIG_LOAD_RETRY_MS
+#define CONFIG_LOAD_RETRY_MS 100
+#endif
+
 // Diagnostic switch: when enabled, skip watchdog kicks only inside the
 // ftp-backup critical path to help distinguish watchdog resets from faults.
 #ifndef FTP_BACKUP_DISABLE_WATCHDOG_KICK_DIAG
@@ -929,6 +939,13 @@ static FtpResult performFtpRestoreDetailed();
 
 static ServerConfig gConfig;
 static bool gConfigDirty = false;
+// The saved configuration is there and could not be read (ensureConfigLoaded()): the defaults run,
+// and saveConfig() does not save them, or anything changed in them since, over it. Not a change
+// that waits in gConfigDirty, not a first PIN, not the contacts page's report time; a PIN change
+// is refused. One place saves all the same: where someone saves the server's settings
+// (handleServerSettingsPost(), through saveConfigOverUnread()), which puts those settings in its
+// place and lifts this.
+static bool gConfigUnread = false;
 static bool gPendingFtpBackup = false;
 static bool gPaused = false;  // When true, pause Notecard processing for maintenance
 
@@ -2603,7 +2620,9 @@ function solarBadge(c){if(!c||!c.sol)return '';var s=c.sol;var color,label,toolt
 static void initializeStorage();
 static void ensureConfigLoaded();
 static void createDefaultConfig(ServerConfig &cfg);
-static bool loadConfig(ServerConfig &cfg);
+static bool loadConfig(ServerConfig &cfg, bool *unread);
+static bool writeConfigFile(const ServerConfig &cfg);
+static bool saveConfigOverUnread(const ServerConfig &cfg);
 static bool saveConfig(const ServerConfig &cfg);
 static bool loadContactsConfig(JsonDocument &doc);
 static bool saveContactsConfig(const JsonDocument &doc);
@@ -2694,8 +2713,8 @@ static SensorCalibration *findSensorCalibration(const char *clientUid, uint8_t s
 static SensorCalibration *findOrCreateSensorCalibration(const char *clientUid, uint8_t sensorIndex);
 static void recalculateCalibration(SensorCalibration *cal);
 static void loadCalibrationData();
-static void saveCalibrationData();
-static void saveCalibrationEntry(const char *clientUid, uint8_t sensorIndex, double timestamp, float sensorReading, float verifiedLevelInches, float temperatureF, const char *notes);
+static bool saveCalibrationData();
+static bool saveCalibrationEntry(const char *clientUid, uint8_t sensorIndex, double timestamp, float sensorReading, float verifiedLevelInches, float temperatureF, const char *notes);
 static ConfigDispatchStatus dispatchClientConfig(const char *clientUid, JsonVariantConst cfgObj);
 static bool sendRelayCommand(const char *clientUid, uint8_t relayNum, bool state, const char *source);
 static void pollNotecard();
@@ -5142,7 +5161,8 @@ void loop() {
  * Called once during initializeStorage() after filesystem mount.
  *
  * If a .tmp file exists but the target does NOT, the rename failed
- * after a write completed — complete the rename now.
+ * after a write completed — complete the rename now. (An empty .tmp was
+ * made and never written: it is removed, not put in the file's place.)
  * If BOTH exist, the original is still valid — delete stale .tmp.
  * A .tmp whose rename fails here too is the file's only copy, and stays:
  * the loaders read it (tankalarm_posix_fopen_saved()), and it is put in
@@ -5150,8 +5170,8 @@ void loop() {
  * which tankalarm_posix_write_file_atomic() calls first).
  * Both paths are looked at with stat(), and nothing is done while either
  * cannot be told (tankalarm_posix_recover_tmp()): a file that fails to open
- * would otherwise pass for none, and a half-written .tmp would be renamed
- * over it.
+ * would otherwise pass for none, and the .tmp beside it (an older save, or
+ * an empty one) would be renamed over it.
  */
 #ifdef POSIX_FILE_IO_AVAILABLE
 static void recoverOrphanedTmpFiles() {
@@ -5163,6 +5183,7 @@ static void recoverOrphanedTmpFiles() {
     "/fs/client_config_cache.txt",
     "/fs/calibration_data.txt",
     "/fs/email_format.json",
+    "/fs" FTP_BACKUP_MARKER_PATH,
     "/fs/history_settings.json",
     "/fs/server_heartbeat.json",
     "/fs/history/hot_tier.json",
@@ -5227,11 +5248,32 @@ static void initializeStorage() {
 #endif
 }
 
+// (tests/host/config_start lifts this function from this file by name, and runs it.)
 static void ensureConfigLoaded() {
-  if (!loadConfig(gConfig)) {
+  // A configuration that is there and did not read is tried again: the next read may go through.
+  // Once a try has found one that it could not read, a later try that finds none is not believed
+  // (after a read that failed, the file system may not find what is there).
+  bool unread = false;
+  bool loaded = loadConfig(gConfig, &unread);
+  const bool sawUnread = unread;  // the first try's answer: only after it are there more tries
+  for (uint8_t attempt = 1; !loaded && unread && attempt < CONFIG_LOAD_ATTEMPTS; ++attempt) {
+    delay(CONFIG_LOAD_RETRY_MS);
+    loaded = loadConfig(gConfig, &unread);
+  }
+  gConfigUnread = !loaded && sawUnread;
+  if (!loaded) {
     createDefaultConfig(gConfig);
-    saveConfig(gConfig);
-    Serial.println(F("Default server configuration created"));
+    if (gConfigUnread) {
+      // Saving the defaults would put them in the place of a configuration that is still there
+      // (in the file, or in its .tmp once that can be renamed). They run until the next start,
+      // or until someone saves the settings. A save that was still owed is not theirs to make.
+      gConfigDirty = false;
+      Serial.println(F("Saved server configuration could not be read: running on defaults, which are not saved"));
+      addServerSerialLog("Saved settings could not be read: on defaults, not saved", "error", "config");
+    } else {
+      saveConfig(gConfig);
+      Serial.println(F("Default server configuration created"));
+    }
     gPaused = true;  // Start paused on fresh install to allow safe setup/restore
   }
 
@@ -5400,36 +5442,23 @@ static bool decodeFtpCredential(const char *encoded, const char *productUid, con
   return true;
 }
 
-static bool loadConfig(ServerConfig &cfg) {
+// false when no configuration was loaded. *unread (when given) then tells the two reasons apart:
+// false, there is none (a first start: neither the file nor its .tmp is there, or nothing was
+// ever saved in it), and the defaults are saved in its place; true, one is there and could not be
+// read or understood just now, and must not be written over with the defaults. (The build that is
+// not for Mbed has no .tmp to read and tells less: false only when the file is not there.)
+static bool loadConfig(ServerConfig &cfg, bool *unread) {
+  if (unread) *unread = false;
 #ifdef FILESYSTEM_AVAILABLE
   #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
     if (!mbedFS) return false;
     
-    // A config left only in its .tmp is the config: loading none would write the defaults over it.
-    FILE *file = tankalarm_posix_fopen_saved("/fs/server_config.json", "r");
-    if (!file) {
-      return false;
-    }
-    
-    // Read file into buffer
-    fseek(file, 0, SEEK_END);
-    long fileSize = ftell(file);
-    fseek(file, 0, SEEK_SET);
-    
-    if (fileSize <= 0 || fileSize > 4096) {
-      fclose(file);
-      return false;
-    }
-    
-    char *buffer = (char *)malloc(fileSize + 1);
+    // The saved file whole, or nothing: its .tmp when only that is there (loading none would
+    // write the defaults over it), and *unread set when a config is there and was not read.
+    char *buffer = tankalarm_posix_read_whole("/fs/server_config.json", 4096, unread);
     if (!buffer) {
-      fclose(file);
       return false;
     }
-    
-    size_t bytesRead = fread(buffer, 1, fileSize, file);
-    buffer[bytesRead] = '\0';
-    fclose(file);
     
     JsonDocument doc;  // ArduinoJson v7: auto-sizing
     DeserializationError err = deserializeJson(doc, buffer);
@@ -5438,6 +5467,7 @@ static bool loadConfig(ServerConfig &cfg) {
     if (!LittleFS.exists(SERVER_CONFIG_PATH)) {
       return false;
     }
+    if (unread) *unread = true;
 
     File file = LittleFS.open(SERVER_CONFIG_PATH, "r");
     if (!file) {
@@ -5450,9 +5480,11 @@ static bool loadConfig(ServerConfig &cfg) {
   #endif
 
   if (err) {
+    if (unread) *unread = true;  // a config that is there, and is not understood
     Serial.println(F("Server config parse failed"));
     return false;
   }
+  if (unread) *unread = false;
 
   memset(&cfg, 0, sizeof(ServerConfig));
 
@@ -5620,7 +5652,9 @@ static bool loadConfig(ServerConfig &cfg) {
 #endif
 }
 
-static bool saveConfig(const ServerConfig &cfg) {
+// Writes the configuration to its file, whatever is there. Called by saveConfig() and
+// saveConfigOverUnread() below, which say when.
+static bool writeConfigFile(const ServerConfig &cfg) {
 #ifdef FILESYSTEM_AVAILABLE
   #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
     if (!mbedFS) return false;
@@ -5751,6 +5785,29 @@ static bool saveConfig(const ServerConfig &cfg) {
 #endif
 }
 
+// Saves the configuration, unless the saved one is there and could not be read (gConfigUnread):
+// what is in memory then is the defaults, with whatever was changed in them since, and that is
+// not written over it. false then, as for a save that failed.
+// (tests/host/config_start lifts this function from this file by name, and runs it.)
+static bool saveConfig(const ServerConfig &cfg) {
+  if (gConfigUnread) {
+    return false;
+  }
+  return writeConfigFile(cfg);
+}
+
+// For the one place where someone saves the server's settings (handleServerSettingsPost()): they
+// take the place of a saved configuration that could not be read, and what is in memory is saved
+// again from then on. A save that fails leaves the flag as it was.
+// (tests/host/config_start lifts this function from this file by name, and runs it.)
+static bool saveConfigOverUnread(const ServerConfig &cfg) {
+  if (!writeConfigFile(cfg)) {
+    return false;
+  }
+  gConfigUnread = false;  // the file now holds what runs
+  return true;
+}
+
 static double loadServerHeartbeatEpoch() {
 #ifdef FILESYSTEM_AVAILABLE
   #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
@@ -5873,7 +5930,9 @@ static bool prepareLocalBackupFilesForFtp(FtpResult &result) {
   // flash erase/program cycle on every backup when nothing has changed in
   // memory since the last save. saveHistorySettings() is hash-gated
   // internally, so it can be called unconditionally with the same effect.
-  if (gConfigDirty) {
+  // (Not while the saved configuration could not be read: saveConfig() then saves nothing, and
+  // that is no reason to hold back the backup of the other files.)
+  if (gConfigDirty && !gConfigUnread) {
     if (!saveConfig(gConfig)) {
       strlcpy(result.errorMessage,
               "Failed to save server_config.json before FTP backup",
@@ -5909,7 +5968,12 @@ static bool prepareLocalBackupFilesForFtp(FtpResult &result) {
 #endif
 }
 
-static bool readFileToBuffer(const char *relativePath, char *out, size_t outMax, size_t &outLen) {
+// false when the file was not read whole. readFailed then tells a file that is there and could not
+// be read (true: its open failed for another reason than "no such file", its size could not be
+// told, its read stopped short, or it holds more than its size said) from one that is not there or
+// does not fit the buffer (false).
+static bool readFileToBuffer(const char *relativePath, char *out, size_t outMax, size_t &outLen, bool &readFailed) {
+  readFailed = false;
 #ifndef FILESYSTEM_AVAILABLE
   return false;
 #else
@@ -5917,28 +5981,43 @@ static bool readFileToBuffer(const char *relativePath, char *out, size_t outMax,
   buildLocalPath(relativePath, fullPath, sizeof(fullPath));
 
 #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
-  FILE *file = tankalarm_posix_fopen_saved(fullPath, "rb");  // or its .tmp, when only that is there
+  // The file, or its .tmp when only that is there. What is read here takes the place of the last
+  // good backup, so it must be a whole saved file: a .tmp that was made and never closed is empty
+  // and is not read as the file (tankalarm_posix_fopen_saved()), one that was closed holds all of
+  // its save, and a read that stops short, or stops before the file's end, is refused below.
+  FILE *file = tankalarm_posix_fopen_saved(fullPath, "rb");
   if (!file) {
+    const int openErrno = errno;
+    readFailed = (openErrno != ENOENT);  // "no such file", for it and for its .tmp, is a file that is not there
     Serial.print(F("readFileToBuffer: fopen failed for "));
     Serial.print(fullPath);
     Serial.print(F(" errno="));
-    Serial.println(errno);
+    Serial.println(openErrno);
     return false;
   }
 
-  fseek(file, 0, SEEK_END);
-  long fileSize = ftell(file);
-  fseek(file, 0, SEEK_SET);
+  // -1 when the size cannot be told: the file is then skipped, not taken for an empty one.
+  long fileSize = tankalarm_posix_file_size(file);
 
   if (fileSize < 0 || fileSize >= (long)outMax) {
+    readFailed = (fileSize < 0);
     fclose(file);
     return false;
   }
 
   outLen = fread(out, 1, fileSize, file);
-  out[outLen] = 0;
+  // The size is not taken at its word: the file's end is read for (tankalarm_posix_read_whole()).
+  const bool whole = (outLen == (size_t)fileSize) && !ferror(file) && (fgetc(file) == EOF) && !ferror(file);
   fclose(file);
-  return true;
+  if (!whole) {
+    // The whole file, or nothing: a part is not handed on.
+    Serial.print(F("readFileToBuffer: could not read all of "));
+    Serial.println(fullPath);
+    readFailed = true;
+    outLen = 0;
+  }
+  out[outLen] = 0;
+  return whole;
 #else
   if (!LittleFS.exists(fullPath)) {
     return false;
@@ -5946,6 +6025,7 @@ static bool readFileToBuffer(const char *relativePath, char *out, size_t outMax,
 
   File file = LittleFS.open(fullPath, "r");
   if (!file) {
+    readFailed = true;
     return false;
   }
 
@@ -5956,9 +6036,14 @@ static bool readFileToBuffer(const char *relativePath, char *out, size_t outMax,
   }
 
   outLen = file.read((uint8_t*)out, fileSize);
-  out[outLen] = 0;
   file.close();
-  return true;
+  const bool whole = (outLen == fileSize);
+  if (!whole) {
+    readFailed = true;
+    outLen = 0;  // the whole file, or nothing (see above)
+  }
+  out[outLen] = 0;
+  return whole;
 #endif
 #endif
 }
@@ -6367,7 +6452,8 @@ static bool readFtpBackupMarker(char *out, size_t outSize) {
     if (!mbedFS) {
       return false;
     }
-    FILE *f = fopen("/fs" FTP_BACKUP_MARKER_PATH, "rb");
+    // Written through a .tmp like the other files: a marker left only there is the marker.
+    FILE *f = tankalarm_posix_fopen_saved("/fs" FTP_BACKUP_MARKER_PATH, "rb");
     if (!f) {
       return false;
     }
@@ -6418,6 +6504,31 @@ static void clearFtpBackupMarker() {
 #ifdef FILESYSTEM_AVAILABLE
   #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
     if (!mbedFS) {
+      return;
+    }
+    // Its .tmp goes first: left behind, the .tmp of an earlier stage would be read as the marker,
+    // and put in the marker's place by the next write. A call that failed is not followed by one
+    // that changes the folder (see "A file left only in its .tmp" in TankAlarm_Platform.h), and
+    // this can follow a write of the marker that failed, whose result is not kept: so the folder
+    // is looked at before anything is removed. Where the look fails, or the .tmp's removal, the
+    // marker stays too, beside its .tmp. A look that follows a call that failed can say "not
+    // there" of a .tmp that is there (the folder as it was one change earlier, or cut short), so
+    // that answer is asked for once more, after the look that went through.
+    // One .tmp no look finds: where a write's rename failed in its very last step, LittleFS
+    // keeps the .tmp's name out of sight for as long as the marker is there, and shows it again
+    // once the marker is gone. That .tmp is then read as the marker, with an earlier write's
+    // stage, until the next backup writes one (a restart puts it in the marker's place). The
+    // marker is a diagnostic only, and a look after the removal would not end it: each write
+    // made after that rename leaves one more such .tmp behind the first.
+    int tmp = tankalarm_posix_path_state("/fs" FTP_BACKUP_MARKER_PATH ".tmp");
+    if (tmp == 0) {
+      tmp = tankalarm_posix_path_state("/fs" FTP_BACKUP_MARKER_PATH ".tmp");
+    }
+    if (tmp == -1) {
+      return;
+    }
+    errno = 0;
+    if (tmp == 1 && remove("/fs" FTP_BACKUP_MARKER_PATH ".tmp") != 0 && errno != ENOENT) {
       return;
     }
     remove("/fs" FTP_BACKUP_MARKER_PATH);
@@ -7312,7 +7423,7 @@ static FtpResult performFtpBackupDetailed() {
   for (size_t i = 0; i < sizeof(kBackupFiles) / sizeof(kBackupFiles[0]); ++i) {
     char probe[96];
     buildLocalPath(kBackupFiles[i].localPath, probe, sizeof(probe));
-    FILE *f = fopen(probe, "rb");
+    FILE *f = tankalarm_posix_fopen_saved(probe, "rb");  // as readFileToBuffer() opens it
     if (f) {
       readable++;
       fclose(f);
@@ -7403,14 +7514,19 @@ static FtpResult performFtpBackupDetailed() {
     const BackupFileEntry &entry = kBackupFiles[i];
     static char contents[FTP_MAX_FILE_BYTES + 1];
     size_t len = 0;
-    if (!readFileToBuffer(entry.localPath, contents, sizeof(contents), len)) {
+    bool readFailed = false;
+    if (!readFileToBuffer(entry.localPath, contents, sizeof(contents), len, readFailed)) {
       // Log every skip so we can see why a backup produced no STORs.
       // Common causes: file absent on /fs, larger than buffer, or FS error.
-      Serial.print(F("FTP backup skip (unreadable): "));
+      Serial.print(readFailed ? F("FTP backup skip (read failed): ") : F("FTP backup skip (not there, or too big): "));
       Serial.print(entry.localPath);
       Serial.print(F(" -> "));
       Serial.println(entry.remoteName);
-      if (entry.required) {
+      // A file that is there and could not be read is counted and named whether it is required
+      // or not: the backup would otherwise report success with nothing to say that this file's
+      // copy on the server is an older one. One that is not there, or does not fit the buffer,
+      // fails only when it is required, as before.
+      if (entry.required || readFailed) {
         result.filesFailed++;
         result.addFailedFile(entry.remoteName);
       }
@@ -11574,6 +11690,12 @@ static void handlePinPost(EthernetClient &client, const String &body) {
       respondStatus(client, 400, F("PIN must be 4 digits"));
       return;
     }
+    if (gConfigUnread) {
+      // Saved, the new PIN would take the defaults with it over the configuration that could not
+      // be read. Kept in memory only, it would be gone at a restart with "PIN changed" on the page.
+      respondStatus(client, 503, F("PIN not changed: the saved settings could not be read, so the server is running on its defaults. Restart it to read them again, or save the Server Settings page to replace them."));
+      return;
+    }
     strlcpy(gConfig.configPin, newPin, sizeof(gConfig.configPin));
     gConfigDirty = true;
     sendPinResponse(client, F("PIN updated"));
@@ -11926,6 +12048,26 @@ static void handleFtpRestorePost(EthernetClient &client, const String &body) {
       char msg[64];
       snprintf(msg, sizeof(msg), "%d files restored from FTP", result.filesProcessed);
       resp["message"] = msg;
+    }
+    if (gConfigUnread) {
+      // The reload above could not read the server configuration that is on the flash now. The
+      // page shows the message, so that is where it is said, after the restore's own count of
+      // the files (and of those that failed).
+      char restored[sizeof(result.errorMessage)];
+      if (result.filesFailed > 0) {
+        strlcpy(restored, result.errorMessage, sizeof(restored));
+      } else {
+        snprintf(restored, sizeof(restored), "%d files restored", result.filesProcessed);
+      }
+      // (The defaults have no admin PIN, and the Server Settings page saves nothing without one.)
+      char msg[sizeof(restored) + 224];
+      snprintf(msg, sizeof(msg),
+               "%s, but the server settings could not be read afterwards: the server is running "
+               "on its defaults. Restart it to read them again, or set the admin PIN again and "
+               "save the Server Settings page to replace them.",
+               restored);
+      resp["message"] = msg;
+      resp["configUnread"] = true;
     }
   } else {
     resp["error"] = (strlen(result.errorMessage) > 0) ? result.errorMessage : "Restore failed";
@@ -19218,6 +19360,10 @@ static void handleContactsPost(EthernetClient &client, const String &body) {
     return;
   }
   bool saved = (kept == CONTACTS_WRITTEN);
+  bool scheduleSaved = true;
+  // A report time that this page set and that did not reach the flash. It is saved again by
+  // every later save of this page, changed or not, and the answer says so until one goes through.
+  static bool scheduleUnsaved = false;
 
   // v2.2.3: welcome-text newly enrolled SMS recipients (diff of enrolled phone sets
   // before/after this save; also catches an enrolled contact whose number was edited).
@@ -19244,7 +19390,7 @@ static void handleContactsPost(EthernetClient &client, const String &body) {
       gConfig.dailyMinute = (uint8_t)minute;
       gConfig.dailyTzOffsetMinutes = (int16_t)tz;
       gConfig.dailyDstEnabled = dst;
-      saveConfig(gConfig);
+      scheduleUnsaved = true;
       scheduleNextDailyEmail();
       Serial.print(F("Daily report schedule updated: "));
       Serial.print(hour);
@@ -19255,11 +19401,25 @@ static void handleContactsPost(EthernetClient &client, const String &body) {
       Serial.println(dst ? F(" DST") : F(""));
     }
   }
+  // The schedule is part of the server's configuration, which saveConfig() does not save over
+  // one that could not be read (see gConfigUnread). It then holds until a restart, as it does
+  // when the save fails, and the answer says that not all of this is on the flash.
+  if (scheduleUnsaved) {
+    scheduleUnsaved = !saveConfig(gConfig);
+    scheduleSaved = !scheduleUnsaved;
+  }
 
   JsonDocument response;
   response["success"] = true;
-  response["message"] = saved ? "Contacts saved successfully" : "Contacts saved in memory; persistence unavailable";
-  response["saved"] = saved;
+  if (!saved) {
+    response["message"] = "Contacts saved in memory; persistence unavailable";
+  } else if (!scheduleSaved) {
+    response["message"] = "Contacts saved; the daily report time is in memory only";
+  } else {
+    response["message"] = "Contacts saved successfully";
+  }
+  // The page warns of a loss at the next restart when this is false.
+  response["saved"] = saved && scheduleSaved;
   
   String responseStr;
   serializeJson(response, responseStr);
@@ -19691,7 +19851,8 @@ static void handleServerSettingsPost(EthernetClient &client, const String &body)
     }
   }
 
-  if (!saveConfig(gConfig)) {
+  // These settings take the place of a saved configuration that could not be read.
+  if (!saveConfigOverUnread(gConfig)) {
     respondStatus(client, 500, "Failed to save settings to local storage");
     return;
   }
@@ -20207,7 +20368,13 @@ static void redispatchConfigWithCalibration(const char *clientUid) {
   dispatchClientConfig(clientUid, doc.as<JsonVariantConst>());
 }
 
-static void saveCalibrationEntry(const char *clientUid, uint8_t sensorIndex, double timestamp, 
+// Appends the entry to the calibration log, then has the sensor's calibration fitted again from
+// the log (recalculateCalibration(), which does not say whether it could read the log).
+// false when the append did not report success (nothing is then fitted, saved or sent to the
+// client): the caller says so, where it used to answer "saved" for an entry that was dropped.
+// After a close that reported an error the entry can be in the log all the same, and entering it
+// again then stores it twice: the caller's answer asks to look at the log first.
+static bool saveCalibrationEntry(const char *clientUid, uint8_t sensorIndex, double timestamp,
                                   float sensorReading, float verifiedLevelInches, float temperatureF, const char *notes) {
 #ifdef FILESYSTEM_AVAILABLE
   // Format: clientUid\tsensorIndex\ttimestamp\tsensorReading\tverifiedLevel\ttemperatureF\tnotes
@@ -20219,34 +20386,50 @@ static void saveCalibrationEntry(const char *clientUid, uint8_t sensorIndex, dou
   #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
     // A log left only in its .tmp goes back in place first: a new log beside it would leave the
     // .tmp to be removed at the next start, with the entries it holds.
+    bool appended = false;
     FILE *file = nullptr;
     if (tankalarm_posix_put_tmp_in_place("/fs/calibration_log.txt", "/fs/calibration_log.txt.tmp")) {
       file = fopen("/fs/calibration_log.txt", "a");
     }
     if (file) {
-      fputs(entry, file);
-      fclose(file);
+      const bool written = fputs(entry, file) >= 0;
+      // The entry reaches the flash in fclose(): only when that returns 0 is it known to be in
+      // the log.
+      appended = (fclose(file) == 0) && written;
     }
   #else
+    bool appended = false;
     File file = LittleFS.open(CALIBRATION_LOG_PATH, "a");
     if (file) {
-      file.print(entry);
+      appended = file.print(entry) == strlen(entry);
       file.close();
     }
   #endif
+  if (!appended) {
+    Serial.println(F("Calibration entry could not be written to the log"));
+    return false;
+  }
   
   // Update calibration for this sensor
   SensorCalibration *cal = findOrCreateSensorCalibration(clientUid, sensorIndex);
   if (cal) {
     // recalculateCalibration will read the file and update entryCount
     recalculateCalibration(cal);
-    saveCalibrationData();
+    if (!saveCalibrationData()) {
+      // The entry is in the log, so the answer stays "saved", and what the fit made of the log is
+      // in memory. Only the saved figures are behind: a restart reads the earlier ones, and they
+      // stay until another entry for this sensor is fitted and saved.
+      Serial.println(F("Calibration figures could not be saved; the entry itself is in the log"));
+    }
     // Push the freshly fitted coefficients to the client so its locally-computed level matches
     // the server (P1-5). Only worth a config round-trip once we actually have a calibration.
     if (cal->hasLearnedCalibration) {
       redispatchConfigWithCalibration(clientUid);
     }
   }
+  return true;
+#else
+  return false;  // no file system: there is no log to add the entry to
 #endif
 }
 
@@ -20442,13 +20625,15 @@ static TankAlarmStored readCalibrationData() {
 #endif
 }
 
-static void saveCalibrationData() {
+// false when the calibration figures did not reach the file: a restart would then read the ones
+// that were saved before.
+static bool saveCalibrationData() {
 #ifdef FILESYSTEM_AVAILABLE
   #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
     // Not over calibrations that are there and were not read: memory holds none of them
     // then (readCalibrationData()). A damaged file is moved aside first.
     if (mbedFS && !storeMaySave(STORE_CALIBRATION)) {
-      return;
+      return false;
     }
     // Accumulate into String, then atomic write (~80 bytes/line)
     String output;
@@ -20470,16 +20655,19 @@ static void saveCalibrationData() {
     // and that part would take the place of all of them.
     if (output.length() != expectedLen) {
       Serial.println(F("Calibration data not saved: no memory for the whole text"));
-      return;
+      return false;
     }
-    if (serverWriteFileAtomic("/fs/calibration_data.txt",
-                              expectedLen ? output.c_str() : "", expectedLen)) {
-      gStored[STORE_CALIBRATION] = TANKALARM_STORED_READ;  // the file is what memory holds
+    if (!serverWriteFileAtomic("/fs/calibration_data.txt",
+                               expectedLen ? output.c_str() : "", expectedLen)) {
+      return false;
     }
+    gStored[STORE_CALIBRATION] = TANKALARM_STORED_READ;  // the file is what memory holds
+    return true;
   #else
     // LittleFS branch: accumulate into String, then atomic write
     String output;
     output.reserve(gSensorCalibrationCount * 100);
+    size_t expectedLen = 0;  // what output holds when every += had its memory
     for (uint8_t i = 0; i < gSensorCalibrationCount; ++i) {
       SensorCalibration &cal = gSensorCalibrations[i];
       char line[128];
@@ -20489,10 +20677,17 @@ static void saveCalibrationData() {
                cal.lastCalibrationEpoch, cal.learnedTempCoef,
                cal.hasTempCompensation ? 1 : 0, cal.tempEntryCount);
       output += line;
+      expectedLen += strlen(line);
     }
-    tankalarm_littlefs_write_file_atomic("/calibration_data.txt",
-            (const uint8_t *)output.c_str(), output.length());
+    if (output.length() != expectedLen) {  // a part of the lines is not the file (see above)
+      Serial.println(F("Calibration data not saved: no memory for the whole text"));
+      return false;
+    }
+    return tankalarm_littlefs_write_file_atomic("/calibration_data.txt",
+            (const uint8_t *)(expectedLen ? output.c_str() : ""), expectedLen);
   #endif
+#else
+  return false;
 #endif
 }
 
@@ -20536,11 +20731,23 @@ static void handleCalibrationGet(EthernetClient &client) {
   
 #ifdef FILESYSTEM_AVAILABLE
   #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
+    // The page shows this log to tell whether an entry was saved (the answer to a POST whose save
+    // could not be confirmed asks for that check), and this open can be the file system's next
+    // call after that POST's close, which failed: LittleFS can then show it the log as it was one
+    // entry earlier (see "A file left only in its .tmp" in TankAlarm_Platform.h). A look that goes
+    // through uses that up, so the folder is looked at first, and once more where that look fails:
+    // the open would then follow a call that failed in its turn. Nothing that is read here is
+    // written back, so what the looks answer is not used further.
+    if (tankalarm_posix_path_state("/fs/calibration_log.txt") == -1) {
+      (void)tankalarm_posix_path_state("/fs/calibration_log.txt");
+    }
     FILE *file = tankalarm_posix_fopen_saved("/fs/calibration_log.txt", "r");
     if (file) {
       char lineBuffer[256];
       int count = 0;
-      while (fgets(lineBuffer, sizeof(lineBuffer), file) != nullptr && count < 50) {
+      // A read that failed ends the loop: what it handed on is a part of a line, and a file
+      // whose read failed is not read again (tankalarm_posix_file_size()).
+      while (fgets(lineBuffer, sizeof(lineBuffer), file) != nullptr && !ferror(file) && count < 50) {
         String line = String(lineBuffer);
         line.trim();
         if (line.length() == 0) continue;
@@ -20799,8 +21006,15 @@ static void handleCalibrationPost(EthernetClient &client, const String &body) {
     Serial.println(F("NWS temperature data unavailable (API error)"));
   }
   
-  // Save the calibration entry with temperature
-  saveCalibrationEntry(clientUid, sensorIndex, timestamp, sensorReading, verifiedLevelInches, temperatureF, notes);
+  // Save the calibration entry with temperature. An entry that did not reach the log is not
+  // answered as saved: nothing was fitted from it, and the reading would be gone unnoticed.
+  // (After a close that reported an error it can be in the log all the same: hence the advice.
+  // A plain text, not F(): that one is made into a String first, which needs memory, and an open
+  // that found none is one way here.)
+  if (!saveCalibrationEntry(clientUid, sensorIndex, timestamp, sensorReading, verifiedLevelInches, temperatureF, notes)) {
+    respondStatus(client, 500, "Calibration entry not saved, or its save could not be confirmed. Reload the page and check the log before entering it again.");
+    return;
+  }
   
   Serial.print(F("Calibration entry added for "));
   Serial.print(clientUid);
@@ -20875,30 +21089,17 @@ static void handleCalibrationDelete(EthernetClient &client, const String &body) 
   Serial.print(F(" sensor "));
   Serial.println(sensorIndex);
   
-  // Find and reset the SensorCalibration entry
-  bool foundCalibration = false;
+  // Find the SensorCalibration entry. It is reset further down, once the sensor's entries are out
+  // of the log: a reset that left them there would be undone by the next fit from the log.
+  int calIdx = -1;
   for (uint8_t i = 0; i < gSensorCalibrationCount; ++i) {
     if (strcmp(gSensorCalibrations[i].clientUid, clientUid) == 0 && 
         gSensorCalibrations[i].sensorIndex == sensorIndex) {
-      // Reset calibration fields but keep identity
-      gSensorCalibrations[i].learnedSlope = 0.0f;
-      gSensorCalibrations[i].learnedOffset = 0.0f;
-      gSensorCalibrations[i].learnedTempCoef = 0.0f;
-      gSensorCalibrations[i].hasLearnedCalibration = false;
-      gSensorCalibrations[i].hasTempCompensation = false;
-      gSensorCalibrations[i].entryCount = 0;
-      gSensorCalibrations[i].tempEntryCount = 0;
-      gSensorCalibrations[i].rSquared = 0.0f;
-      gSensorCalibrations[i].lastCalibrationEpoch = 0.0;
-      gSensorCalibrations[i].minSensorMa = 0.0f;
-      gSensorCalibrations[i].maxSensorMa = 0.0f;
-      gSensorCalibrations[i].minLevelInches = 0.0f;
-      gSensorCalibrations[i].maxLevelInches = 0.0f;
-      foundCalibration = true;
-      Serial.println(F("SensorCalibration entry reset"));
+      calIdx = i;
       break;
     }
   }
+  const bool foundCalibration = (calIdx >= 0);
 
   // A pair with neither a live sensor record nor calibration data is unknown: nothing to reset,
   // and the calibration log is not rewritten for it.
@@ -20915,56 +21116,114 @@ static void handleCalibrationDelete(EthernetClient &client, const String &body) 
   #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
     // Read all entries, filter, then rewrite
     std::vector<String> keepEntries;
-    
-    FILE *file = tankalarm_posix_fopen_saved("/fs/calibration_log.txt", "r");
+    unsigned int keepBytes = 0;  // the kept lines as they go back into the log, a newline after each
+    // No log at all is nothing to remove. A log that is there and did not open, or that was read
+    // in part, is not rewritten: the part not read would be dropped from it.
+    bool logUnread = false;
+    // A String that gets no memory is empty, and says nothing. A line that came out empty would be
+    // skipped as a blank one and so dropped from the log, and a field that did would leave in the
+    // log an entry that was to go: every copy made here is measured against what it was made from.
+    // (The copies the vector makes of the kept lines when it grows are not: a line lost there
+    // shows in the length of the rewrite below, and nothing is written.)
+    bool noMemory = false;
+
+    // The log is read here to be written back, so the folder is looked at before the log is
+    // opened. Right after a call that failed, LittleFS can show the next call the folder as it was
+    // one change earlier (see "A file left only in its .tmp" in TankAlarm_Platform.h): an open
+    // would then read the log as it was before its last entry was added, with no error, and the
+    // rewrite would drop that entry. The look uses that up, whatever it answers. (This request,
+    // asked again right after a 500, can be that next call.) Where the look fails too, nothing is
+    // opened.
+    FILE *file = nullptr;
+    if (tankalarm_posix_path_state("/fs/calibration_log.txt") == -1) {
+      logUnread = true;
+    } else {
+      file = tankalarm_posix_fopen_saved("/fs/calibration_log.txt", "r");
+      if (!file) {
+        logUnread = (errno != ENOENT);
+      }
+    }
     if (file) {
       char lineBuffer[256];
-      while (fgets(lineBuffer, sizeof(lineBuffer), file) != nullptr) {
+      // A read that failed ends the loop: what it handed on is a part of a line, and a file
+      // whose read failed is not read again (tankalarm_posix_file_size()).
+      while (fgets(lineBuffer, sizeof(lineBuffer), file) != nullptr && !ferror(file)) {
         String line = String(lineBuffer);
+        if (line.length() != strlen(lineBuffer)) {
+          noMemory = true;
+          break;
+        }
         line.trim();
         if (line.length() == 0) continue;
         
-        // Parse clientUid and sensorIndex from entry
+        // Parse clientUid and sensorIndex from entry. A line without the two fields is kept.
+        bool remove = false;
         int pos1 = line.indexOf('\t');
-        if (pos1 < 0) {
-          keepEntries.push_back(line);
-          continue;
+        int pos2 = (pos1 < 0) ? -1 : line.indexOf('\t', pos1 + 1);
+        if (pos2 >= 0) {
+          String entryUid = line.substring(0, pos1);
+          String entrySensor = line.substring(pos1 + 1, pos2);
+          if (entryUid.length() != (unsigned int)pos1 ||
+              entrySensor.length() != (unsigned int)(pos2 - pos1 - 1)) {
+            noMemory = true;
+            break;
+          }
+          // Check if this entry matches the sensor to delete
+          remove = entryUid.equals(clientUid) && entrySensor.toInt() == (int)sensorIndex;
         }
-        String entryUid = line.substring(0, pos1);
-        
-        int pos2 = line.indexOf('\t', pos1 + 1);
-        if (pos2 < 0) {
-          keepEntries.push_back(line);
-          continue;
-        }
-        int entrySensor = line.substring(pos1 + 1, pos2).toInt();
-        
-        // Check if this entry matches the sensor to delete
-        if (entryUid == String(clientUid) && entrySensor == (int)sensorIndex) {
+        if (remove) {
           removedCount++;
-        } else {
-          keepEntries.push_back(line);
+          continue;
         }
+        keepEntries.push_back(line);
+        if (keepEntries.back().length() != line.length()) {
+          noMemory = true;
+          break;
+        }
+        keepBytes += line.length() + 1;
       }
+      logUnread = (ferror(file) != 0);
       fclose(file);
+    }
+    if (noMemory) {
+      Serial.println(F("No memory to read the calibration log; calibration not reset"));
+      // (This function's 500 answers are plain texts, not F(): that one is made into a String
+      // first, which needs memory too.)
+      respondStatus(client, 500, "Not enough memory to read the calibration log; calibration not reset");
+      return;
+    }
+    if (logUnread) {
+      Serial.println(F("Calibration log could not be read; calibration not reset"));
+      respondStatus(client, 500, "Failed to read the calibration log; calibration not reset");
+      return;
     }
     
     // Rewrite the file without the deleted entries — atomic write
     if (removedCount > 0) {
       String output;
-      output.reserve(keepEntries.size() * 128);
+      output.reserve(keepBytes);
       for (size_t i = 0; i < keepEntries.size(); i++) {
         output += keepEntries[i];
         output += '\n';
       }
+      // A String that could not grow leaves out what was added to it: such a text is not the log
+      // without the sensor's entries, and is not written.
+      if (output.length() != keepBytes) {
+        Serial.println(F("No memory to rewrite the calibration log; calibration not reset"));
+        respondStatus(client, 500, "Not enough memory to rewrite the calibration log; calibration not reset");
+        return;
+      }
       if (!serverWriteFileAtomic("/fs/calibration_log.txt",
                                  output.c_str(), output.length())) {
-        Serial.println(F("Failed to rewrite calibration log"));
-      } else {
-        Serial.print(F("Removed "));
-        Serial.print(removedCount);
-        Serial.println(F(" calibration log entries"));
+        // The entries are still in the log, and nothing was reset: answering "removed" would
+        // leave them to bring the old calibration back at the next fit.
+        Serial.println(F("Failed to rewrite calibration log; calibration not reset"));
+        respondStatus(client, 500, "Failed to rewrite the calibration log; calibration not reset");
+        return;
       }
+      Serial.print(F("Removed "));
+      Serial.print(removedCount);
+      Serial.println(F(" calibration log entries"));
     }
   #else
     // LittleFS implementation
@@ -21011,19 +21270,46 @@ static void handleCalibrationDelete(EthernetClient &client, const String &body) 
         }
         if (!tankalarm_littlefs_write_file_atomic(CALIBRATION_LOG_PATH,
                 (const uint8_t *)output.c_str(), output.length())) {
-          Serial.println(F("Failed to rewrite calibration log"));
-        } else {
-          Serial.print(F("Removed "));
-          Serial.print(removedCount);
-          Serial.println(F(" calibration log entries"));
+          Serial.println(F("Failed to rewrite calibration log; calibration not reset"));
+          respondStatus(client, 500, "Failed to rewrite the calibration log; calibration not reset");
+          return;
         }
+        Serial.print(F("Removed "));
+        Serial.print(removedCount);
+        Serial.println(F(" calibration log entries"));
       }
     }
   #endif
 #endif
   
-  // Save updated calibration data
-  saveCalibrationData();
+  // The log no longer holds the sensor's entries (or never did): reset the calibration fields
+  // but keep identity. (The build that is not for Mbed does not tell a log that it could not
+  // open or read from one that holds no such entries.)
+  if (foundCalibration) {
+    SensorCalibration &cal = gSensorCalibrations[calIdx];
+    cal.learnedSlope = 0.0f;
+    cal.learnedOffset = 0.0f;
+    cal.learnedTempCoef = 0.0f;
+    cal.hasLearnedCalibration = false;
+    cal.hasTempCompensation = false;
+    cal.entryCount = 0;
+    cal.tempEntryCount = 0;
+    cal.rSquared = 0.0f;
+    cal.lastCalibrationEpoch = 0.0;
+    cal.minSensorMa = 0.0f;
+    cal.maxSensorMa = 0.0f;
+    cal.minLevelInches = 0.0f;
+    cal.maxLevelInches = 0.0f;
+    Serial.println(F("SensorCalibration entry reset"));
+  }
+
+  // Save the reset. Where that fails it holds only until a restart, which reads the figures saved
+  // before: the caller is told, and can ask again. Without an entry nothing was reset, and there
+  // is nothing to save.
+  if (foundCalibration && !saveCalibrationData()) {
+    respondStatus(client, 500, "Calibration reset, but saving it failed; it may come back after a restart");
+    return;
+  }
   
   String responseMsg = F("Calibration reset for sensor ");
   responseMsg += String(sensorIndex);

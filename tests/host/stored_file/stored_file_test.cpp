@@ -550,15 +550,16 @@ static void testReadFails(const std::string &path) {
   CHECK(got.stored == TANKALARM_STORED_UNREAD);
   CHECK(!got.gaveText);
 
-  // The look at the size seeks to the end, and back (tankalarm_posix_file_size() does not say
-  // when its way back failed). The read goes to the start by itself: the file reads whole.
+  // The look at the size seeks to the end, and back. Where the way back fails, the size is not
+  // told (tankalarm_posix_file_size() answers -1: the place would be at the file's end, where a
+  // read finds nothing), and nothing more is asked of the file: it counts as not read.
   clear(path);
   put(path, "kept");
   fault::fseekFailAt = 2;
   got = load(path, 100);
-  CHECK(fault::fseeks == 3);
-  CHECK(got.stored == TANKALARM_STORED_READ);
-  CHECK(got.gaveText && got.text == "kept");
+  CHECK(fault::fseeks == 2);
+  CHECK(got.stored == TANKALARM_STORED_UNREAD);
+  CHECK(!got.gaveText);
   // ... and where its own seek to the start fails, nothing is read from wherever the place is.
   clear(path);
   put(path, "kept");
@@ -612,13 +613,15 @@ static void testReadLooksFirst(const std::string &path) {
   CHECK(fault::calls[0] == "stat " + path);
   CHECK(fault::calls[1] == "open " + path);
 
+  // (tankalarm_posix_fopen_saved() asks for the file once more before it opens the .tmp.)
   clear(path);
   got = load(path, 100);
   CHECK(got.stored == TANKALARM_STORED_NONE);
-  CHECK(fault::calls.size() == 3);
+  CHECK(fault::calls.size() == 4);
   CHECK(fault::calls[0] == "stat " + path);
   CHECK(fault::calls[1] == "open " + path);
-  CHECK(fault::calls[2] == "open " + path + ".tmp");
+  CHECK(fault::calls[2] == "stat " + path);
+  CHECK(fault::calls[3] == "open " + path + ".tmp");
 
   // The look fails: nothing is opened (that open would be the first look after a failed call,
   // which the file system can answer with "not there"), and the file counts as not read.
