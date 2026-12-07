@@ -905,7 +905,9 @@ static void testSetAsideRenameFails(const std::string &path) {
   clear(path);
   put(path, "old bytes");
   fault::renamesFail = true;
-  CHECK(!tankalarm_posix_set_aside(path.c_str(), ".bad"));
+  bool renameFailed = false;
+  CHECK(!tankalarm_posix_set_aside(path.c_str(), ".bad", &renameFailed));
+  CHECK(renameFailed);
   fault::reset();
   CHECK(contents(path) == "old bytes");
   CHECK(!exists(path + ".bad"));
@@ -913,57 +915,81 @@ static void testSetAsideRenameFails(const std::string &path) {
   clear(path);
   put(path + ".tmp", "only copy");
   fault::renamesFail = true;
-  CHECK(!tankalarm_posix_set_aside(path.c_str(), ".bad"));
+  renameFailed = false;
+  CHECK(!tankalarm_posix_set_aside(path.c_str(), ".bad", &renameFailed));
+  CHECK(renameFailed);
   fault::reset();
   CHECK(contents(path + ".tmp") == "only copy");
 
-  // A rename that moved the file and failed after that has still moved it.
+  // A rename that moved the file and failed after that is not taken for a move either: on
+  // LittleFS v1 such a rename can leave the file hidden from every look, so that a save made
+  // in its place is not found by its name until a restart. Nothing is written until then.
   clear(path);
   put(path, "old bytes");
   fault::renameMovesThenFails = true;
-  CHECK(tankalarm_posix_set_aside(path.c_str(), ".bad"));
+  renameFailed = false;
+  CHECK(!tankalarm_posix_set_aside(path.c_str(), ".bad", &renameFailed));
+  CHECK(renameFailed);
   fault::reset();
   CHECK(!exists(path));
   CHECK(contents(path + ".bad") == "old bytes");
-
-  // After a rename that failed, whether the file is still there cannot be told: nothing is written.
+  // ... and without a flag to set, the answer is the same.
   clear(path);
   put(path, "old bytes");
-  fault::renamesFail = true;
-  fault::statPath = path;
-  fault::statErrno = EIO;
-  fault::statFailsAfter = 4;  // the looks before the rename work, and the first after it; the next does not
+  fault::renameMovesThenFails = true;
   CHECK(!tankalarm_posix_set_aside(path.c_str(), ".bad"));
-  CHECK(fault::renames == 1);
-  CHECK(fault::stats == 5);
   fault::reset();
-  CHECK(contents(path) == "old bytes");
-  // ... and so when the first look after it fails: the second is not made.
-  clear(path);
-  put(path, "old bytes");
-  fault::renamesFail = true;
-  fault::statPath = path + ".bad";
-  fault::statErrno = EIO;
-  fault::statFailsAfter = 3;
-  CHECK(!tankalarm_posix_set_aside(path.c_str(), ".bad"));
-  CHECK(fault::renames == 1);
-  CHECK(fault::stats == 4);
-  fault::reset();
-  CHECK(contents(path) == "old bytes");
 
-  // The first look after a rename that failed is not the one that tells whether the file was
-  // moved (the file system can say "not there" then): it was not moved, and nothing is written.
+  // After the failed rename one look is made, and what it says is not used: it takes the
+  // answer that can be wrong, so that what runs next does not get it.
   clear(path);
   put(path, "old bytes");
   fault::renamesFail = true;
   CHECK(!tankalarm_posix_set_aside(path.c_str(), ".bad"));
   CHECK(fault::looksLied == 1);
-  CHECK(fault::calls.size() == 6);
+  CHECK(fault::calls.size() == 5);
   CHECK(fault::calls[3] == "rename " + path);
   CHECK(fault::calls[4] == "stat " + path + ".bad");
-  CHECK(fault::calls[5] == "stat " + path);
+  CHECK(fault::stats == 4);
   fault::reset();
   CHECK(contents(path) == "old bytes");
+  // ... the same when that look fails too.
+  clear(path);
+  put(path, "old bytes");
+  fault::renamesFail = true;
+  fault::statPath = path + ".bad";
+  fault::statErrno = EIO;
+  fault::statFailsAfter = 3;  // the looks before the rename work; the one after it does not
+  renameFailed = false;
+  CHECK(!tankalarm_posix_set_aside(path.c_str(), ".bad", &renameFailed));
+  CHECK(renameFailed);
+  CHECK(fault::renames == 1);
+  CHECK(fault::stats == 4);
+  fault::reset();
+  CHECK(contents(path) == "old bytes");
+
+  // The flag is set by a failed rename only: a move that was not tried, or that worked, leaves
+  // it as it was.
+  clear(path);
+  put(path, "old bytes");
+  put(path + ".tmp", "half a sa");
+  fault::removesFail = true;
+  renameFailed = false;
+  CHECK(!tankalarm_posix_set_aside(path.c_str(), ".bad", &renameFailed));
+  CHECK(!renameFailed);
+  fault::reset();
+  clear(path);
+  put(path, "old bytes");
+  fault::statPath = path;
+  fault::statErrno = EIO;
+  CHECK(!tankalarm_posix_set_aside(path.c_str(), ".bad", &renameFailed));
+  CHECK(!renameFailed);
+  fault::reset();
+  CHECK(tankalarm_posix_set_aside(path.c_str(), ".bad", &renameFailed));
+  CHECK(!renameFailed);
+  CHECK(contents(path + ".bad") == "old bytes");
+  CHECK(tankalarm_posix_set_aside(path.c_str(), ".bad", &renameFailed));  // nothing is there
+  CHECK(!renameFailed);
 }
 
 static void testSetAsideAfterFailedCall(const std::string &path) {
@@ -1047,12 +1073,14 @@ static void testMaySaveNoneAndRead(const std::string &path) {
   for (int refilled = 0; refilled < 2; ++refilled) {
     clear(path);
     put(path, "old bytes");
+    bool moveFailed = false;
     TankAlarmStored stored = TANKALARM_STORED_NONE;
-    CHECK(tankalarm_stored_may_save(path.c_str(), &stored, refilled != 0));
+    CHECK(tankalarm_stored_may_save(path.c_str(), &stored, refilled != 0, &moveFailed));
     CHECK(stored == TANKALARM_STORED_NONE);
     stored = TANKALARM_STORED_READ;
-    CHECK(tankalarm_stored_may_save(path.c_str(), &stored, refilled != 0));
+    CHECK(tankalarm_stored_may_save(path.c_str(), &stored, refilled != 0, &moveFailed));
     CHECK(stored == TANKALARM_STORED_READ);
+    CHECK(!moveFailed);
     // The file is not looked at, and not touched.
     CHECK(fault::stats == 0);
     CHECK(fault::renames == 0);
@@ -1066,23 +1094,47 @@ static void testMaySaveDamaged(const std::string &path) {
   for (int refilled = 0; refilled < 2; ++refilled) {
     clear(path);
     put(path, "not json");
+    bool moveFailed = false;
     TankAlarmStored stored = TANKALARM_STORED_DAMAGED;
-    CHECK(tankalarm_stored_may_save(path.c_str(), &stored, refilled != 0));
+    CHECK(tankalarm_stored_may_save(path.c_str(), &stored, refilled != 0, &moveFailed));
     CHECK(stored == TANKALARM_STORED_NONE);
+    CHECK(!moveFailed);
     CHECK(!exists(path));
     CHECK(contents(path + ".bad") == "not json");
     CHECK(!exists(path + ".unread"));
 
-    // Could not be moved: no save, and it stays damaged for the next try.
+    // The rename fails: no save, it stays damaged, and nothing is saved to the file until a
+    // restart, though the trouble is over: the file is not even looked at.
     clear(path);
     put(path, "not json");
     fault::renamesFail = true;
     stored = TANKALARM_STORED_DAMAGED;
-    CHECK(!tankalarm_stored_may_save(path.c_str(), &stored, refilled != 0));
+    CHECK(!tankalarm_stored_may_save(path.c_str(), &stored, refilled != 0, &moveFailed));
     CHECK(stored == TANKALARM_STORED_DAMAGED);
+    CHECK(moveFailed);
     fault::reset();
     CHECK(contents(path) == "not json");
-    CHECK(tankalarm_stored_may_save(path.c_str(), &stored, refilled != 0));
+    CHECK(!tankalarm_stored_may_save(path.c_str(), &stored, refilled != 0, &moveFailed));
+    CHECK(stored == TANKALARM_STORED_DAMAGED);
+    CHECK(fault::calls.empty());
+    // A restart: the flag starts false, and the move is made.
+    moveFailed = false;
+    CHECK(tankalarm_stored_may_save(path.c_str(), &stored, refilled != 0, &moveFailed));
+    CHECK(stored == TANKALARM_STORED_NONE);
+    CHECK(contents(path + ".bad") == "not json");
+
+    // Not moved for another reason (whether a .tmp is there cannot be told): the next try moves it.
+    clear(path);
+    put(path, "not json");
+    fault::statPath = path + ".tmp";
+    fault::statErrno = EIO;
+    moveFailed = false;
+    stored = TANKALARM_STORED_DAMAGED;
+    CHECK(!tankalarm_stored_may_save(path.c_str(), &stored, refilled != 0, &moveFailed));
+    CHECK(stored == TANKALARM_STORED_DAMAGED);
+    CHECK(!moveFailed);
+    fault::reset();
+    CHECK(tankalarm_stored_may_save(path.c_str(), &stored, refilled != 0, &moveFailed));
     CHECK(stored == TANKALARM_STORED_NONE);
     CHECK(contents(path + ".bad") == "not json");
   }
@@ -1093,9 +1145,11 @@ static void testMaySaveUnreadPersonSet(const std::string &path) {
   clear(path);
   put(path, "what a person set");
   put(path + ".tmp", "half a sa");
+  bool moveFailed = false;
   TankAlarmStored stored = TANKALARM_STORED_UNREAD;
-  CHECK(!tankalarm_stored_may_save(path.c_str(), &stored, false));
+  CHECK(!tankalarm_stored_may_save(path.c_str(), &stored, false, &moveFailed));
   CHECK(stored == TANKALARM_STORED_UNREAD);
+  CHECK(!moveFailed);
   CHECK(fault::stats == 0);
   CHECK(fault::renames == 0);
   CHECK(fault::removes == 0);
@@ -1110,30 +1164,61 @@ static void testMaySaveUnreadRefilled(const std::string &path) {
   // What the device fills again by itself: moved aside as .unread, and a new file may start.
   clear(path);
   put(path, "what the clients reported");
+  bool moveFailed = false;
   TankAlarmStored stored = TANKALARM_STORED_UNREAD;
-  CHECK(tankalarm_stored_may_save(path.c_str(), &stored, true));
+  CHECK(tankalarm_stored_may_save(path.c_str(), &stored, true, &moveFailed));
   CHECK(stored == TANKALARM_STORED_NONE);
+  CHECK(!moveFailed);
   CHECK(!exists(path));
   CHECK(contents(path + ".unread") == "what the clients reported");
   CHECK(!exists(path + ".bad"));
 
-  // Could not be moved: no save.
+  // Could not be moved: no save, until a restart.
   clear(path);
   put(path, "what the clients reported");
   fault::renamesFail = true;
   stored = TANKALARM_STORED_UNREAD;
-  CHECK(!tankalarm_stored_may_save(path.c_str(), &stored, true));
+  CHECK(!tankalarm_stored_may_save(path.c_str(), &stored, true, &moveFailed));
   CHECK(stored == TANKALARM_STORED_UNREAD);
+  CHECK(moveFailed);
   fault::reset();
   CHECK(contents(path) == "what the clients reported");
+  CHECK(!tankalarm_stored_may_save(path.c_str(), &stored, true, &moveFailed));
+  CHECK(fault::calls.empty());
 
-  // No file system: it cannot be told what is there, so no save.
+  // No file system: it cannot be told what is there, so no save; and no rename was made.
   clear(path);
   fault::statPath = path;
   fault::statErrno = ENODEV;
+  moveFailed = false;
   stored = TANKALARM_STORED_UNREAD;
-  CHECK(!tankalarm_stored_may_save(path.c_str(), &stored, true));
+  CHECK(!tankalarm_stored_may_save(path.c_str(), &stored, true, &moveFailed));
   CHECK(stored == TANKALARM_STORED_UNREAD);
+  CHECK(!moveFailed);
+}
+
+static void testMaySaveAfterMoveFailed(const std::string &path) {
+  // Once a move of the file failed, nothing is saved to it until a restart, whatever a load
+  // found since: a file hidden by the rename is "nothing saved" to the loads, and a save would
+  // not be found by its name. Nothing is looked at, moved or removed.
+  for (int refilled = 0; refilled < 2; ++refilled) {
+    for (TankAlarmStored was : {TANKALARM_STORED_NONE, TANKALARM_STORED_READ, TANKALARM_STORED_UNREAD,
+                                TANKALARM_STORED_DAMAGED}) {
+      clear(path);
+      put(path, "old bytes");
+      bool moveFailed = true;
+      TankAlarmStored stored = was;
+      CHECK(!tankalarm_stored_may_save(path.c_str(), &stored, refilled != 0, &moveFailed));
+      CHECK(stored == was);
+      CHECK(moveFailed);
+      CHECK(fault::calls.empty());
+      CHECK(contents(path) == "old bytes");
+      // No flag to keep: no save either.
+      CHECK(!tankalarm_stored_may_save(path.c_str(), &stored, refilled != 0, nullptr));
+      CHECK(stored == was);
+      CHECK(fault::calls.empty());
+    }
+  }
 }
 
 // --- A loader and a saver that follow the rule, as the sketches use the helpers -----------------
@@ -1142,6 +1227,7 @@ struct Store {
   std::string path;
   bool refilled;
   TankAlarmStored stored = TANKALARM_STORED_NONE;
+  bool moveFailed = false;  // false at a start
   std::string memory;  // what the device holds in RAM
 
   void loadOnce() {
@@ -1161,7 +1247,7 @@ struct Store {
   }
 
   bool save() {
-    if (!tankalarm_stored_may_save(path.c_str(), &stored, refilled)) {
+    if (!tankalarm_stored_may_save(path.c_str(), &stored, refilled, &moveFailed)) {
       return false;
     }
     if (!tankalarm_posix_write_file_atomic(path.c_str(), memory.data(), memory.size())) {
@@ -1249,6 +1335,64 @@ static void testStoreRefilled(const std::string &path) {
   CHECK(store.save());
   CHECK(contents(path) == "{tomorrow's readings}");
   CHECK(contents(path + ".unread") == "{last week's readings}");
+}
+
+static void testStoreMoveFailed(const std::string &path) {
+  // The rename that moves the unread file aside moves it, and then fails, as one that fails in
+  // its last step on LittleFS v1, where the file's own name is then hidden from every look. The
+  // loads that follow find nothing saved, and still no save is made in this session: one made
+  // in the hidden file's place would not be found by its name.
+  clear(path);
+  put(path, "{last week's readings}");
+  Store store;
+  store.path = path;
+  store.refilled = true;
+  fault::mallocFails = true;
+  store.loadOnce();
+  CHECK(store.stored == TANKALARM_STORED_UNREAD);
+  fault::reset();
+  fault::renameMovesThenFails = true;
+  store.memory = "{today's readings}";
+  CHECK(!store.save());
+  CHECK(store.moveFailed);
+  fault::reset();
+  CHECK(contents(path + ".unread") == "{last week's readings}");
+  store.loadOnce();
+  CHECK(store.stored == TANKALARM_STORED_NONE);
+  CHECK(!store.save());
+  CHECK(!exists(path));
+  CHECK(!exists(path + ".tmp"));
+  CHECK(fault::opensToWrite == 0);
+  CHECK(fault::renames == 0);
+
+  // A restart: the flag starts false, and the first save starts the new file.
+  Store started;
+  started.path = path;
+  started.refilled = true;
+  started.loadOnce();
+  CHECK(started.stored == TANKALARM_STORED_NONE);
+  started.memory = "{today's readings}";
+  CHECK(started.save());
+  CHECK(contents(path) == "{today's readings}");
+  CHECK(contents(path + ".unread") == "{last week's readings}");
+
+  // What a person set, damaged, the same way.
+  clear(path);
+  put(path, "garbage");
+  Store damaged;
+  damaged.path = path;
+  damaged.refilled = false;
+  damaged.loadOnce();
+  CHECK(damaged.stored == TANKALARM_STORED_DAMAGED);
+  fault::renameMovesThenFails = true;
+  damaged.memory = "{new}";
+  CHECK(!damaged.save());
+  fault::reset();
+  damaged.loadOnce();
+  CHECK(damaged.stored == TANKALARM_STORED_NONE);
+  CHECK(!damaged.save());
+  CHECK(!exists(path));
+  CHECK(contents(path + ".bad") == "garbage");
 }
 
 // --- tankalarm_mount_or_format() ----------------------------------------------------------------
@@ -1418,9 +1562,11 @@ int main(int argc, char **argv) {
   testMaySaveDamaged(path);
   testMaySaveUnreadPersonSet(path);
   testMaySaveUnreadRefilled(path);
+  testMaySaveAfterMoveFailed(path);
 
   testStorePersonSet(path);
   testStoreRefilled(path);
+  testStoreMoveFailed(path);
 
   testMount();
   testNames();

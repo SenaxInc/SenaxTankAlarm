@@ -71,7 +71,7 @@ read whole is never written over:
 - `TankAlarmStored` - What a load found: none, read, unread (there, and not read this time) or damaged
 - `tankalarm_posix_fopen_stored()` - Opens a stored file for a loader after a look at it with `stat()`: on LittleFS v1 the first look into a folder after a failed read can answer "not there" for a file that is there. A file that the look found is opened alone: its `.tmp` is never read in its place
 - `tankalarm_posix_read_saved()` - Reads a whole file, or its lone `.tmp`, and tells "nothing saved" from "there and not read"
-- `tankalarm_stored_may_save()` - Whether a save may write the file now; moves a damaged file aside as `<name>.bad`, and an unread one that the clients fill again as `<name>.unread`
+- `tankalarm_stored_may_save()` - Whether a save may write the file now; moves a damaged file aside as `<name>.bad`, and an unread one that the clients fill again as `<name>.unread`; once such a move failed, nothing is saved to the file until a restart
 - `tankalarm_posix_set_aside()` - The move itself
 - `tankalarm_mount_or_format()` - Mounts a file system, and formats only a device that holds none (a mount that fails for another reason leaves the device as it is)
 

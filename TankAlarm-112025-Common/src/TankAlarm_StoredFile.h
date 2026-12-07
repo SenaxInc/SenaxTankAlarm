@@ -230,14 +230,26 @@ static inline TankAlarmStored tankalarm_posix_read_saved(const char *path, size_
  * place: it is removed first, because with the file gone it would pass for the
  * file's only copy and be read as the file.
  *
- * @param path    The file's path
- * @param suffix  What is added to the path, e.g. ".bad" (1 to 10 characters)
+ * A rename that failed is never taken for a move, whatever a look says after
+ * it. On LittleFS v1 a rename that fails in its last step has made the new name
+ * and left the old one marked: no look finds the old name then, and a save made
+ * in its place says it was written and is not found by its name (the load says
+ * "nothing saved"), until a restart puts the folder right. A rename that fails
+ * sooner has left the file where it was, or shows it with no kind. So after a
+ * failed rename nothing may be written to the file until a restart.
+ *
+ * @param path          The file's path
+ * @param suffix        What is added to the path, e.g. ".bad" (1 to 10 characters)
+ * @param renameFailed  Set to true when the rename was made and failed (left as
+ *                      it is otherwise): the caller then writes nothing to the
+ *                      file until a restart. tankalarm_stored_may_save() keeps that.
  * @return true when neither the file nor its .tmp is there any more, so that a
  *         save starts a new file. false when either may still be there (it
  *         cannot be told, or a remove or the rename failed): nothing may be
  *         written then.
  */
-static inline bool tankalarm_posix_set_aside(const char *path, const char *suffix) {
+static inline bool tankalarm_posix_set_aside(const char *path, const char *suffix,
+                                             bool *renameFailed = nullptr) {
   const size_t pathLen = strlen(path);
   const size_t suffixLen = strlen(suffix);
   if (pathLen == 0 || pathLen > 240 || suffixLen == 0 || suffixLen > 10) {
@@ -280,13 +292,16 @@ static inline bool tankalarm_posix_set_aside(const char *path, const char *suffi
 
   if (rename(from, asidePath) != 0) {
     tankalarm_posix_log_error("set_aside:rename", from);
-    // A rename that moved it and failed after that has still moved it. Whether it did is
-    // looked at twice: the first look after the failed rename is the one that can be wrong.
-    if (tankalarm_posix_path_state(asidePath) < 0 || tankalarm_posix_path_state(from) != 0) {
-      Serial.print(F("Could not be moved aside, so nothing is written: "));
-      Serial.println(path);
-      return false;
+    // Not taken for a move, whatever a look says now (see above): a file that the rename hid
+    // looks like one that it moved. One look is made, and its answer is not used: the first look
+    // after a call that failed can be wrong, and what runs next then does not get that one.
+    if (renameFailed != nullptr) {
+      *renameFailed = true;
     }
+    (void)tankalarm_posix_path_state(asidePath);
+    Serial.print(F("Could not be moved aside, so nothing is written to it until a restart: "));
+    Serial.println(path);
+    return false;
   }
   Serial.print(F("Moved aside, a new file is started in its place: "));
   Serial.println(asidePath);
@@ -297,32 +312,40 @@ static inline bool tankalarm_posix_set_aside(const char *path, const char *suffi
  * Whether a save may write a stored file, going by what its load found. Call it
  * before anything is written to the file or to its .tmp.
  *
- * @param path      The file's path
- * @param stored    What the load found. Set to TANKALARM_STORED_NONE once the
- *                  file has been moved aside.
- * @param refilled  true for a file that the device fills again by itself (what
- *                  the clients report): one that was not read is moved aside
- *                  to <path>.unread, and the save starts a new file. false for
- *                  a file that holds what a person set: nothing is saved until
- *                  a load has read it.
+ * @param path        The file's path
+ * @param stored      What the load found. Set to TANKALARM_STORED_NONE once the
+ *                    file has been moved aside.
+ * @param refilled    true for a file that the device fills again by itself (what
+ *                    the clients report): one that was not read is moved aside
+ *                    to <path>.unread, and the save starts a new file. false for
+ *                    a file that holds what a person set: nothing is saved until
+ *                    a load has read it.
+ * @param moveFailed  The caller's flag for this file, false at a start. Set when
+ *                    a rename that moves the file aside fails; while it is set,
+ *                    nothing is saved to the file, whatever a load found since,
+ *                    until a restart (see tankalarm_posix_set_aside()).
  * @return true when the save may write. A damaged file is moved aside to
  *         <path>.bad first, for either kind of file. false when the file was
- *         not read and must stay, or could not be moved aside.
+ *         not read and must stay, or could not be moved aside, or a move of it
+ *         failed before.
  */
 static inline bool tankalarm_stored_may_save(const char *path, TankAlarmStored *stored,
-                                             bool refilled) {
+                                             bool refilled, bool *moveFailed) {
+  if (moveFailed == nullptr || *moveFailed) {
+    return false;
+  }
   switch (*stored) {
     case TANKALARM_STORED_NONE:
     case TANKALARM_STORED_READ:
       return true;
     case TANKALARM_STORED_DAMAGED:
-      if (tankalarm_posix_set_aside(path, ".bad")) {
+      if (tankalarm_posix_set_aside(path, ".bad", moveFailed)) {
         *stored = TANKALARM_STORED_NONE;
         return true;
       }
       return false;
     case TANKALARM_STORED_UNREAD:
-      if (refilled && tankalarm_posix_set_aside(path, ".unread")) {
+      if (refilled && tankalarm_posix_set_aside(path, ".unread", moveFailed)) {
         *stored = TANKALARM_STORED_NONE;
         return true;
       }

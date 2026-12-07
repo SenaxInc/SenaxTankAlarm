@@ -1484,6 +1484,9 @@ static ssize_t posix_read_file(const char *path, char *buffer, size_t bufSize) {
 //    until it has worked.
 //  - A damaged file of either kind is moved aside to <name>.bad before the
 //    first save.
+//  - Once a move aside failed, nothing is saved to that file until a restart
+//    (gStoreMoveFailed): the failed rename may have hidden the file from every
+//    look, and a file saved under its name would not be found by it.
 //
 // maxBytes is one number for the loader and the saver: a saver does not write
 // a text that the loader would refuse. 0: the file is read line by line.
@@ -1517,6 +1520,8 @@ static const ServerStoreDef kServerStores[STORE_COUNT] = {
 
 // What each file's load found (TANKALARM_STORED_NONE until it has run).
 static TankAlarmStored gStored[STORE_COUNT];
+// A move aside of the file failed: nothing is saved to it until a restart (storeMaySave()).
+static bool gStoreMoveFailed[STORE_COUNT];
 // When a load of an unread file was last tried again (storeUsable()).
 static unsigned long gStoreRetryMillis[STORE_COUNT];
 static bool gStoreRetried[STORE_COUNT];
@@ -18738,12 +18743,15 @@ static void storeNoteLoad(uint8_t store, TankAlarmStored found) {
 // Whether a save may write this file now (tankalarm_stored_may_save()). Call it before
 // anything is written. A file that is damaged, or was not read and is filled again by the
 // clients, is moved aside here, once. A file that a person set and that was not read stays.
+// Once a move aside failed, nothing is saved to the file until a restart: the rename may have
+// hidden the file from every look, and a save would then not be found by its name.
 static bool storeMaySave(uint8_t store) {
 #ifdef POSIX_FILE_IO_AVAILABLE
   static bool refusalSaid[STORE_COUNT];
   const ServerStoreDef &def = kServerStores[store];
   const TankAlarmStored before = gStored[store];
-  const bool may = tankalarm_stored_may_save(def.path, &gStored[store], def.refilled);
+  const bool moveFailedBefore = gStoreMoveFailed[store];
+  const bool may = tankalarm_stored_may_save(def.path, &gStored[store], def.refilled, &gStoreMoveFailed[store]);
   char msg[144];
   if (may) {
     refusalSaid[store] = false;
@@ -18754,11 +18762,15 @@ static bool storeMaySave(uint8_t store) {
       Serial.println(msg);
       addServerSerialLog(msg, "error", "storage");
     }
-  } else if (!refusalSaid[store]) {
+  } else if (!refusalSaid[store] || (gStoreMoveFailed[store] && !moveFailedBefore)) {
     refusalSaid[store] = true;
-    snprintf(msg, sizeof(msg), "Not saved: the stored %s file %s", def.name,
-             (before == TANKALARM_STORED_DAMAGED || def.refilled) ? "could not be moved aside"
-                                                                  : "could not be read, and stays as it is");
+    const char *why = "could not be read, and stays as it is";
+    if (gStoreMoveFailed[store]) {
+      why = "could not be moved aside, and nothing is saved to it until a restart";
+    } else if (before == TANKALARM_STORED_DAMAGED || def.refilled) {
+      why = "could not be moved aside";
+    }
+    snprintf(msg, sizeof(msg), "Not saved: the stored %s file %s", def.name, why);
     Serial.println(msg);
     addServerSerialLog(msg, "error", "storage");
   }
