@@ -43,7 +43,9 @@
 #define CALIBRATION_LOG_FIXED_MAX 156
 
 // The most bytes of notes that an entry keeps: what the longest other fields leave of the line's
-// 255 bytes. The calibration page's notes box has the same maxlength.
+// 255 bytes. The calibration page's notes box has the same maxlength, and as maxlength counts
+// characters (a character past ASCII takes 2 to 4 bytes), its form also sends no notes of more
+// bytes than this.
 #define CALIBRATION_NOTES_MAX (CALIBRATION_LOG_LINE_MAX - 1 - CALIBRATION_LOG_FIXED_MAX)
 
 // The latest entry time that handleCalibrationPost() accepts: GET /api/calibration hands an

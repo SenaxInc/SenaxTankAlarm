@@ -1118,6 +1118,42 @@ static void testSketch(const char *path) {
       CHECK(atoi(tag.c_str() + at + strlen(" maxlength=\"")) == CALIBRATION_NOTES_MAX);
     }
   }
+  // maxlength counts characters (UTF-16 code units), and a character past ASCII takes 2 to 4 bytes,
+  // so the form also counts the notes' bytes: it sends none that the log would cut, and says why.
+  {
+    std::string page = sketch;  // the pages without the breaks between their raw strings
+    static const char kBreak[] = ")HTML\" R\"HTML(";
+    for (size_t at = page.find(kBreak); at != std::string::npos; at = page.find(kBreak, at)) {
+      page.erase(at, strlen(kBreak));
+    }
+    static const char kTaken[] = "const notes = document.getElementById('notes').value.trim();";
+    static const char kLimit[] = "if(new TextEncoder().encode(notes).length > ";
+    static const char kPayload[] = "verifiedLevelInches:totalValue,notes:notes};";
+    static const char kSent[] = "fetch('/api/calibration',{method:'POST',";
+    const size_t taken = page.find(kTaken);
+    CHECK(taken != std::string::npos);
+    CHECK(page.find(kTaken, taken + 1) == std::string::npos);
+    const size_t from = taken == std::string::npos ? 0 : taken;
+    const size_t limit = page.find(kLimit, from);
+    const size_t payload = page.find(kPayload, from);
+    const size_t sent = page.find(kSent, from);
+    CHECK(limit != std::string::npos);
+    CHECK(payload != std::string::npos);
+    CHECK(sent != std::string::npos);
+    CHECK(taken < limit && limit < payload && payload < sent);
+    if (limit != std::string::npos) {
+      CHECK(atoi(page.c_str() + limit + strlen(kLimit)) == CALIBRATION_NOTES_MAX);
+      const size_t close = page.find('}', limit);
+      CHECK(close != std::string::npos);
+      if (close != std::string::npos) {
+        const std::string refusal = page.substr(limit, close + 1 - limit);
+        CHECK(refusal.find("){showToast('") != std::string::npos);
+        CHECK(refusal.size() > strlen(",true);return;}") &&
+              refusal.compare(refusal.size() - strlen(",true);return;}"),
+                              strlen(",true);return;}"), ",true);return;}") == 0);
+      }
+    }
+  }
 
   // Each reader of the log reads a line into a buffer of at least the writer's room.
   static const char *const kReaders[] = {"recalculateCalibration", "handleCalibrationGet",
