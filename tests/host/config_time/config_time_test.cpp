@@ -565,8 +565,11 @@ static bool whole(double x) { return x == floor(x); }
 
 static void testNextTime() {
   hostNow = 0.0;  // the clock is not set
-  CHECK(nextConfigDispatchEpoch(0.0) == 0.0);
-  CHECK(nextConfigDispatchEpoch(1780000500.0) == 0.0);
+  CHECK(nextConfigDispatchEpoch(0.0) == 0.0);                    // no time: none had one before
+  CHECK(nextConfigDispatchEpoch(-3.0) == 0.0);
+  CHECK(nextConfigDispatchEpoch(NAN) == 0.0);
+  CHECK(nextConfigDispatchEpoch(1780000500.0) == 1780000501.0);  // the one after the one before
+  CHECK(nextConfigDispatchEpoch(1780000500.6) == 1780000501.0);
   hostNow = 1780000500.75;
   CHECK(nextConfigDispatchEpoch(0.0) == 1780000500.0);           // none before
   CHECK(nextConfigDispatchEpoch(1780000400.2) == 1780000500.0);  // one before, in an earlier second
@@ -616,11 +619,35 @@ static void testDispatchTimes() {
     CHECK((doc["_ts"] | (uint32_t)0) == (uint32_t)note.time);  // a client before this change reads it
   }
 
-  // The clock not set: the config goes with no time.
+  // The clock not set: the config goes a second after the one before it to the same client.
   hostNow = 0.0;
   dispatch("dev:c1", "{\"site\":\"A\",\"sampleSeconds\":120}");
-  CHECK(sent.size() == 6 && sent[5].hasTime && sent[5].time == 0.0);
-  CHECK(gClientConfigs[0].lastDispatchEpoch == 0.0);
+  CHECK(sent.size() == 6 && sent[5].hasTime && sent[5].time == 1780000505.0);
+  CHECK(gClientConfigs[0].lastDispatchEpoch == 1780000505.0);
+  // To a client that has had no config with a time, it goes with none.
+  dispatch("dev:c3", "{\"site\":\"C\"}");
+  CHECK(sent.size() == 7 && sent[6].target == "dev:c3" && sent[6].hasTime && sent[6].time == 0.0);
+}
+
+// A config went with a time from a clock that was ahead. The server restarts and sends configs
+// (a page's save, the hourly retry) before the Notecard gives it the time, which then comes back
+// behind the time sent first: each config still goes after the one before, and the client applies
+// every one of them in turn.
+static void testRestartBeforeTheClock() {
+  start();
+  hostNow = 1780009000.5;  // ahead
+  dispatch("dev:client", "{\"site\":\"A\",\"sampleSeconds\":1800}");
+  hostNow = 0.0;  // restarted, no time yet
+  dispatch("dev:client", "{\"site\":\"A\",\"sampleSeconds\":900}");
+  dispatchPendingConfigs();
+  hostNow = 1780000500.0;  // the time, behind the first
+  dispatch("dev:client", "{\"site\":\"A\",\"sampleSeconds\":600}");
+  CHECK(sent.size() == 4);
+  if (sent.size() == 4) {
+    CHECK(sent[0].time == 1780009000.0 && sent[1].time == 1780009001.0);
+    CHECK(sent[2].time == 1780009002.0 && sent[3].time == 1780009003.0);
+    CHECK(sent[2].cv == sent[1].cv && sent[3].cv != sent[1].cv);
+  }
 }
 
 // The hourly retry sends the config again with a later time: the client applies it.
@@ -748,6 +775,20 @@ static void testAckOthers() {
 
 }  // namespace server
 
+// The configs of server::testRestartBeforeTheClock(), as the client takes them: each is applied.
+static void testRestartToClient() {
+  server::testRestartBeforeTheClock();
+  client::start(0);
+  for (const server::SentNote &note : server::sent) {
+    client::inbox.push_back(note.text);
+  }
+  for (size_t i = 0; i < server::sent.size(); ++i) {
+    client::pollForConfigUpdates();
+  }
+  CHECK(client::applied.size() == 4 && client::gConfig.configEpoch == 1780009003u);
+  CHECK(client::acks.empty() && client::inbox.empty());
+}
+
 // The server's config notes, as the client takes them: a config delivered late is set aside,
 // one sent within the same second as the one before is not.
 static void testServerToClient() {
@@ -797,6 +838,7 @@ int main() {
   server::testAckForAnotherConfig();
   server::testAckForTheCurrentConfig();
   server::testAckOthers();
+  testRestartToClient();
   testServerToClient();
 
   if (failures) {

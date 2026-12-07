@@ -20,14 +20,17 @@ This suite tests the code that now does it:
 - **Server** (`nextConfigDispatchEpoch()`, `dispatchClientConfig()` with
   `cacheClientConfigFromBuffer()`, `sendConfigViaNotecard()`, `dispatchPendingConfigs()`,
   `handleConfigAck()`): each config sent to a client goes with a whole second, at least a second
-  after the one before, also when two leave within one second or the clock went back; with no
-  time (0) while the clock is not set. The Notecard writes a whole number as an integer, which a
-  client before S-T03 reads too (checked on the note's text). An ACK changes the server's record
-  of the config only when it names the version the server holds: one for another version, or for
-  none, is logged and changes nothing (no status, no time, no prune, no save).
+  after the one before, also when two leave within one second, the clock went back, or the clock
+  is not set (after a restart); with no time (0) only while the clock is not set and the client
+  has had no config with a time. The Notecard writes a whole number as an integer, which a client
+  before S-T03 reads too (checked on the note's text). An ACK changes the server's record of the
+  config only when it names the version the server holds: one for another version, or for none,
+  is logged and changes nothing (no status, no time, no prune, no save).
 - **Both**: the server's notes, as the Notecard writes them, go into the client's inbox: two configs
   sent within one second are both applied, in order, and the first one delivered again late is set
-  aside, and its ACK does not touch the server's record of the newer one.
+  aside, and its ACK does not touch the server's record of the newer one. Configs sent after a
+  restart, before the clock is set, and after a clock that comes back behind a time sent before,
+  are all applied, in order.
 
 The code under test is the sketches' own text: `../tools/lift_from_sketch.py` copies what the
 `Makefile` names out of the two `.ino` files into the build folder, and the test includes it. A

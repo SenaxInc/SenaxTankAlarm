@@ -12161,15 +12161,18 @@ static uint8_t purgePendingConfigNotes(const char *clientUid) {
 // to the same client with (`previous`, its lastDispatchEpoch). A client sets aside a config whose
 // second is not later than that of the config it holds (pollForConfigUpdates() in the client), so
 // each config sent to a client goes out at least a second after the one before it: also when two
-// leave within one second, or the clock went back. While the clock is not set, 0: the config goes
-// out with no time, and the client applies it and keeps the time it has (S-T03).
+// leave within one second, the clock went back, or the clock is not set (after a restart, before
+// the Notecard gives the time). The time kept for a client never goes down, so a clock that comes
+// back behind a time sent before is still passed. Only while the clock is not set and this client
+// has had no config with a time, 0: the config goes out with no time, and the client applies it
+// and keeps the time it has (S-T03).
 static double nextConfigDispatchEpoch(double previous) {
   const double now = floor(currentEpoch());
-  if (!(now > 0.0)) {
-    return 0.0;
-  }
   const double last = (previous > 0.0) ? floor(previous) : 0.0;
-  return (now > last) ? now : last + 1.0;
+  if (now > last) {
+    return now;
+  }
+  return (last > 0.0) ? last + 1.0 : 0.0;
 }
 
 // Send a cached config JSON payload to a specific client via Notecard note.add.
