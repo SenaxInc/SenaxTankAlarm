@@ -449,6 +449,18 @@ def check_what_is_read(work):
            "\nstatic int gB[2], gA;\n")
     writes(work, "a variable declared first on its line and named in the second's value",
            "static int gA = 1, gB = gA;\n", lift_gA, "\nstatic int gA = 1, gB = gA;\n")
+    # A line that declares more than one of the variables named is written once, where the first of
+    # them is named: twice, the test would define its variables twice.
+    writes(work, "two variables of one line, both named", "static int gA = 1, gBB = 2;\n",
+           ["@SKETCH", "@OUT", "--variable", "gA", "--variable", "gBB"], "\nstatic int gA = 1, gBB = 2;\n")
+    writes(work, "two variables of one line, named with another between them",
+           "static int gA = 1, gB = 2;\nstatic int gC = 3;\n",
+           ["@SKETCH", "@OUT", "--variable", "gB", "--variable", "gC", "--variable", "gA"],
+           "\nstatic int gA = 1, gB = 2;\n\nstatic int gC = 3;\n")
+    writes(work, "two lines of two variables each, named in turn",
+           "static int gA = 1, gB = 2;\nstatic int gC = 3, gD = 4;\n",
+           ["@SKETCH", "@OUT", "--variable", "gC", "--variable", "gA", "--variable", "gD", "--variable", "gB"],
+           "\nstatic int gC = 3, gD = 4;\n\nstatic int gA = 1, gB = 2;\n")
     writes(work, "an array with an attribute after its size", "static const char gA[] PROGMEM = \"a\";\n",
            lift_gA, "\nstatic const char gA[] PROGMEM = \"a\";\n")
     stops(work, "an attribute named as a variable", "static const char gB[] PROGMEM = \"b\";\n",
