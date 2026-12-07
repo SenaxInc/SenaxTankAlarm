@@ -541,6 +541,175 @@ static void testPoll() {
   CHECK(gConfigUnread && gConfig.what == DEFAULTS);
 }
 
+// A key at the top level of an object literal, and whether its value starts with an empty list:
+// `[]`, with nothing but white space or comments between the brackets (only how the value starts is
+// read: `[].concat(x)` counts, `([])` does not).
+struct LiteralKey {
+  std::string name;
+  bool emptyList;
+};
+
+// The index of the first character at or after text[i] that is neither white space nor in a
+// comment; text.size() where there is none, also where a comment does not end.
+static size_t skipBlanks(const std::string &text, size_t i) {
+  while (i < text.size()) {
+    if (isspace((unsigned char)text[i])) {
+      ++i;
+    } else if (text.compare(i, 2, "//") == 0) {
+      i = text.find('\n', i + 2);
+    } else if (text.compare(i, 2, "/*") == 0) {
+      i = text.find("*/", i + 2);  // from after the opener: "/*/" ends no comment
+      if (i != std::string::npos) {
+        i += 2;
+      }
+    } else {
+      return i;
+    }
+  }
+  return text.size();
+}
+
+// Whether a '/' that comes after `last` (the last character read that is neither white space nor
+// in a comment) opens a regular expression: an operand comes next. After anything else it is a
+// division. The server's page checker (check_web_pages.py) tells the two apart by the same
+// characters; it also reads words such as `return`, which this does not.
+static bool regexMayFollow(char last) {
+  static const std::string operandNext = "(,=:[!&|?{};+-*%<>~^";
+  return operandNext.find(last) != std::string::npos;
+}
+
+// The keys at the top level of the JavaScript object literal whose opening brace stands just before
+// text[from], in their order. Brackets inside the values are counted. Strings, regular expressions
+// and comments are stepped over, so that what they hold is taken for neither a key nor a bracket,
+// and white space or comments may stand around a key's colon. Only names are read as keys, not
+// quoted, number or computed ([k]) ones. That is all the JavaScript it reads: a template literal
+// runs to its next backtick (one inside a ${} ends it), a spread adds no key, and a regular
+// expression ends at its line's end at the latest. False where a name in a key's place has no colon
+// after it (a shorthand property, a method) or the literal does not end; the keys found before are
+// kept.
+static bool readTopLevelKeys(const std::string &text, size_t from, std::vector<LiteralKey> &keys) {
+  int depth = 1;
+  bool keyNext = true;  // after the opening brace, and after a comma at the top level
+  char last = '{';
+  size_t i = from;
+  while ((i = skipBlanks(text, i)) < text.size()) {
+    const char c = text[i];
+    const bool keyHere = keyNext;
+    keyNext = false;
+    if (keyHere && (isalpha((unsigned char)c) || c == '_' || c == '$')) {
+      size_t end = i;
+      while (end < text.size() && (isalnum((unsigned char)text[end]) || text[end] == '_' || text[end] == '$')) {
+        ++end;
+      }
+      const size_t colon = skipBlanks(text, end);
+      if (colon >= text.size() || text[colon] != ':') {
+        return false;
+      }
+      const size_t open = skipBlanks(text, colon + 1);
+      const size_t close = (open < text.size() && text[open] == '[') ? skipBlanks(text, open + 1) : text.size();
+      keys.push_back({text.substr(i, end - i), close < text.size() && text[close] == ']'});
+      i = colon;  // read next, as what comes before the value
+      continue;
+    }
+    if (c == '\'' || c == '"' || c == '`') {
+      for (++i; i < text.size() && text[i] != c; ++i) {
+        if (text[i] == '\\') {
+          ++i;
+        }
+      }
+    } else if (c == '/' && regexMayFollow(last)) {
+      bool inClass = false;  // in a [...] class a '/' ends nothing
+      for (++i; i < text.size() && text[i] != '\n' && (inClass || text[i] != '/'); ++i) {
+        if (text[i] == '\\') {
+          ++i;
+        } else if (text[i] == '[') {
+          inClass = true;
+        } else if (text[i] == ']') {
+          inClass = false;
+        }
+      }
+    } else if (c == '{' || c == '[' || c == '(') {
+      ++depth;
+    } else if (c == '}' || c == ']' || c == ')') {
+      if (--depth == 0) {
+        return true;
+      }
+    } else if (c == ',' && depth == 1) {
+      keyNext = true;
+    }
+    last = c;
+    ++i;
+  }
+  return false;
+}
+
+// The keys that readTopLevelKeys() finds in `body` (the literal after its opening brace), in their
+// order, with "[]" after one whose value is an empty list; "-" ahead of them where it answers false.
+static std::string keysOf(const char *body) {
+  std::vector<LiteralKey> keys;
+  std::string found = readTopLevelKeys(body, 0, keys) ? "" : "-";
+  for (size_t k = 0; k < keys.size(); ++k) {
+    found += (k == 0 ? "" : ",") + keys[k].name + (keys[k].emptyList ? "[]" : "");
+  }
+  return found;
+}
+
+// The reader, on literals made for it. JavaScript finds the same keys in each, but in the one with
+// keys that are not names and where the answer is "-" (a shorthand property, literals that do not
+// end).
+static void testTopLevelKeyReader() {
+  CHECK(keysOf("a:1,b:{c:2,d:[3,{e:4}]},f:g(5,6),h:i?j:k}") == "a,b,f,h");
+  CHECK(keysOf("a:f(1,2)?x:y,b:1}") == "a,b");
+  CHECK(keysOf("_a:1,$b:2,a_1:3,b2:4}") == "_a,$b,a_1,b2");
+  // Only names are read as keys: not quoted, number or computed ones, nor a name in the value after
+  // one of those.
+  CHECK(keysOf("a:1,'b':c,2:d,[e]:f,g:2}") == "a,g");
+  // An empty list, and white space or comments around a key's colon or between its brackets.
+  CHECK(keysOf("sensors:[],x:1,y:[ ],z:[1]}") == "sensors[],x,y[],z");
+  CHECK(keysOf("a :1,b\t:\n2,c/*x*/:/*y*/3}") == "a,b,c");
+  CHECK(keysOf("s: [ /* none */ ],t:[\n],u:[ 1 ]}") == "s[],t[],u");
+  // Strings: brackets, quotes, commas and comment openers in one count for nothing.
+  CHECK(keysOf("a:'}',b:\"{\",c:`]`,d:'\\'',e:\"\\\"\",f:'x,g:1',h:1}") == "a,b,c,d,e,f,h");
+  CHECK(keysOf("a:\"it's\",b:'\\\\',c:`\n`,d:f(')'),e:[\"]\"],g:1}") == "a,b,c,d,e,g");
+  CHECK(keysOf("a:'/*',b:'//',c:1}") == "a,b,c");
+  // A comment is no key, and a bracket in one counts for nothing.
+  CHECK(keysOf("a:1,/*b:2,*/c:3}") == "a,c");
+  CHECK(keysOf("a:1,// b:2,\nc:3}") == "a,c");
+  CHECK(keysOf("a:1,//}\nc:3}") == "a,c");
+  CHECK(keysOf("a:1/* } */,c:3}") == "a,c");
+  CHECK(keysOf("a:1,/*x*/c:3}") == "a,c");
+  CHECK(keysOf("a:f(/* ) */1),b:[// ]\n2],c:3}") == "a,b,c");
+  // "/*/" opens a comment and ends none; "/**/" is a whole one.
+  CHECK(keysOf("a:1,/*/ } */c:3}") == "a,c");
+  CHECK(keysOf("a:1,/*/ b:2, */c:3}") == "a,c");
+  CHECK(keysOf("a:1,/**/c:3}") == "a,c");
+  CHECK(keysOf("a:1,/* x **/c:3}") == "a,c");
+  // The read goes on after the whole "*/": a comment right after one, or a '*' or '/' after one.
+  CHECK(keysOf("a:1,/*x*//*y*/c:3}") == "a,c");
+  CHECK(keysOf("a:2/*x*/*3,c:1}") == "a,c");
+  CHECK(keysOf("a:1/*x*//2,b:3}") == "a,b");
+  // A regular expression, where an operand comes next: what it holds counts for nothing ...
+  CHECK(keysOf("a:1,b:s.replace(/\\//g,'_'),c:3}") == "a,b,c");
+  CHECK(keysOf("a:/^https?:\\/\\//.test(u),b:/\\/*$/,c:1}") == "a,b,c");
+  CHECK(keysOf("a:/[/*]/,b:/}/g,c:f(/,d:/),e:[1,/]/],g:h?/'/:/{/,i:1}") == "a,b,c,e,g,i");
+  CHECK(keysOf("a:[/]/],b:x=/}/,c:!/}/,d:1&&/}/,e:2||/}/,f:3?/}/:/}/,g:4+/}/,h:5-/}/,i:6*/}/,"
+                "j:7%/}/,k:8</}/,l:9>/}/,m:~/}/,n:1^/}/,o:()=>{/}/;/}/;if(x){}/}/.test(y)},p:1}") ==
+        "a,b,c,d,e,f,g,h,i,j,k,l,m,n,o,p");
+  // ... and elsewhere a '/' is a division.
+  CHECK(keysOf("a:x/2,b:3/4,c:(5)/6,d:e[0]/7,f:'8'/9,g:h/*i*//2,j:1}") == "a,b,c,d,f,g,j");
+  CHECK(keysOf("a:\"8\"/9,b:`8`/9,c:/8//9,d:2/3,e:1}") == "a,b,c,d,e");
+  // After ++ a '/' is read as a regular expression's start (it is a division there), which ends at
+  // its line's end at the latest.
+  CHECK(keysOf("a:x++/2\n,b:3}") == "a,b");
+  // A name with no colon after it, and literals that do not end.
+  CHECK(keysOf("a,b:1}") == "-");
+  CHECK(keysOf("a:1,b:{c:2}") == "-a,b");
+  CHECK(keysOf("a:1,/* b:2}") == "-a");
+  CHECK(keysOf("a:1,// b:2}") == "-a");
+  // The read ends at the literal's closing brace.
+  CHECK(keysOf("a:1};x={b:2,c:3}") == "a");
+}
+
 // The server's client config page is what sends a whole configuration: its collectConfig() makes
 // one object literal, `const cfg={...}`, and then fills in the monitors. That literal is read here
 // from the server sketch (SERVER_SKETCH, from the Makefile). A configuration with each of its
@@ -554,54 +723,25 @@ static void testPageSendsWholeConfig() {
   const std::string literal = "const cfg={";
   const size_t at = text.find(function);
   CHECK(at != std::string::npos && text.find(function, at + 1) == std::string::npos);
-  size_t i = (at == std::string::npos) ? std::string::npos : text.find(literal, at);
-  CHECK(i != std::string::npos);
+  const size_t i = (at == std::string::npos) ? std::string::npos : text.find(literal, at);
+  // Once in the sketch, as the function is: this search does not step over comments, so an older
+  // literal kept in a comment ahead of the real one would be read in its place.
+  CHECK(i != std::string::npos && text.find(literal) == i && text.find(literal, i + 1) == std::string::npos);
   if (i == std::string::npos) {
     return;
   }
-  // Each key at the literal's top level, set to 1, but the monitors to an empty list where the
-  // literal starts them as one. Brackets inside the values are counted, and strings are stepped
-  // over, so that what they hold is taken for neither a key nor a bracket.
+  // Each key is set to 1, except one that the literal starts as an empty list (the monitors), which
+  // is set to an empty list.
+  std::vector<LiteralKey> keys;
+  CHECK(readTopLevelKeys(text, i + literal.size(), keys));
   JsonDocument sent;
-  int depth = 1;
-  bool keyNext = true;
-  bool eachKeyHasAValue = true;
-  for (i += literal.size(); i < text.size() && depth > 0 && eachKeyHasAValue; ++i) {
-    const char c = text[i];
-    if (c == '\'' || c == '"' || c == '`') {
-      for (++i; i < text.size() && text[i] != c; ++i) {
-        if (text[i] == '\\') {
-          ++i;
-        }
-      }
-      keyNext = false;
-    } else if (c == '{' || c == '[' || c == '(') {
-      ++depth;
-      keyNext = false;
-    } else if (c == '}' || c == ']' || c == ')') {
-      --depth;
-    } else if (c == ',' && depth == 1) {
-      keyNext = true;
-    } else if (keyNext && depth == 1 && (isalpha((unsigned char)c) || c == '_' || c == '$')) {
-      size_t end = i;
-      while (end < text.size() && (isalnum((unsigned char)text[end]) || text[end] == '_' || text[end] == '$')) {
-        ++end;
-      }
-      if (end >= text.size() || text[end] != ':') {
-        eachKeyHasAValue = false;
-        break;
-      }
-      const std::string key = text.substr(i, end - i);
-      if (key == "sensors" && text.compare(end + 1, 2, "[]") == 0) {
-        sent[key].to<JsonArray>();
-      } else {
-        sent[key] = 1;
-      }
-      keyNext = false;
-      i = end;
+  for (const LiteralKey &key : keys) {
+    if (key.emptyList) {
+      sent[key.name].to<JsonArray>();
+    } else {
+      sent[key.name] = 1;
     }
   }
-  CHECK(eachKeyHasAValue && depth == 0);
   CHECK(isWholeClientConfig(sent));
 }
 
@@ -808,6 +948,7 @@ static void test() {
 int main() {
   client::test();
   client::testPoll();
+  client::testTopLevelKeyReader();
   client::testPageSendsWholeConfig();
   server::test();
   if (failures) {
