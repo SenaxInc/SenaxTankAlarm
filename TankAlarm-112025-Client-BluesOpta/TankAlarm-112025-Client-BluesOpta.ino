@@ -3591,7 +3591,9 @@ static bool loadConfigFromFlash(ClientConfig &cfg) {
     : 0;
 
   // Load config epoch timestamp
-  cfg.configEpoch = doc["configEpoch"].is<int>() ? (uint32_t)doc["configEpoch"].as<int>() : 0;
+  // Saved as a uint32_t (saveConfigToFlash()). is<int>() would load 0 for a time from 2038 on
+  // (2^31), and a negative number as a time past every config's.
+  cfg.configEpoch = doc["configEpoch"] | (uint32_t)0;
 
   // Support both "sensors" (from server) and "monitors" (local config) array names
   JsonArray monitorsArray = doc["sensors"].as<JsonArray>();
@@ -4761,19 +4763,40 @@ static void pollForConfigUpdates() {
         if (!err) {
           // Extract config version hash for ACK tracking (injected by server)
           const char *cv = doc["_cv"] | "";
-          uint32_t inboundTs = doc["_ts"] | (uint32_t)0;
+          // The time the server sent this config at ("_ts"), in whole seconds. A server sends it
+          // whole since S-T03; before, it sent its clock with a fraction of a second, which
+          // `doc["_ts"] | (uint32_t)0` read as 0 (ArduinoJson gives the default for a number
+          // with a fraction), so no config was ever set aside as older than the one held (H-01).
+          // Any number is taken here and cut to its second. None, or one below 1 or past what
+          // configEpoch holds, is no time: the config is applied, and configEpoch stays.
+          uint32_t inboundTs = 0;
+          if (doc["_ts"].is<double>()) {
+            const double ts = doc["_ts"].as<double>();
+            if (ts >= 1.0 && ts < 4294967296.0) {
+              inboundTs = (uint32_t)ts;
+            }
+          }
           
           if (inboundTs > 0 && inboundTs <= gConfig.configEpoch) {
             Serial.print(F("Ignoring obsolete queued config (newer version already active). Inbound TS: "));
             Serial.print(inboundTs);
             Serial.print(F(" Active TS: "));
             Serial.println(gConfig.configEpoch);
-            // Send config ACK indicating that we took it but bypassed it to prevent overwriting
-            sendConfigAck(true, "Config bypassed: newer version already exists", cv);
-            ackSent = true;
+            if (gConfigDirty) {
+              // The config held is not in flash yet (persistConfigIfDirty()): an "applied" answer
+              // would end the server's sending of a config that a restart would lose. The ACK owed
+              // for the config held goes once it is saved, and the server sends again what has no
+              // answer. The note goes all the same, so that a newer one behind it is taken.
+              Serial.println(F("Not answered: the config held is not saved yet"));
+              ackSent = true;
+            } else {
+              // Send config ACK indicating that we took it but bypassed it to prevent overwriting.
+              // The note stays in config.qi until the ACK is queued: the next poll takes it again.
+              ackSent = sendConfigAck(true, "Config bypassed: newer version already exists", cv);
+            }
           } else {
             if (inboundTs > 0) {
-              gConfig.configEpoch = inboundTs;
+              gConfig.configEpoch = inboundTs;  // saved with the config (persistConfigIfDirty())
             }
             applyConfigUpdate(doc);
             // BugFix v1.6.2 (I-11): Defer ACK until persistence succeeds.
