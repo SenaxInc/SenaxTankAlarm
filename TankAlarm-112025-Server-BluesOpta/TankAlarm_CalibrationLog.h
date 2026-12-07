@@ -6,8 +6,8 @@
 // saveCalibrationEntry() appends each calibration reading to the log as one line,
 //   clientUid \t sensorIndex \t timestamp \t sensorReading \t verifiedLevel \t temperatureF \t notes \n
 // and each of its readers (the fit in recalculateCalibration(), GET /api/calibration and the
-// reset in DELETE /api/calibration) reads the log a line at a time with fgets() into 256 bytes,
-// and takes a line's fields from its tabs. Two things broke that:
+// reset in DELETE /api/calibration) reads the log a line at a time, on the Opta with fgets()
+// into 256 bytes, and takes a line's fields from its tabs. Two things broke that:
 //   - The notes went in as they came. A line break in them (the page's notes box is a textarea)
 //     ended the entry there, and the rest of the notes became a line of its own: one that a
 //     reset of the sensor kept in the log, and that, with tabs in it, the readers took for an
@@ -99,8 +99,9 @@ static inline size_t calibrationNotesOneLine(const char *notes, char *out, size_
 // Formats one entry for the log into out (outSize bytes; the writer passes
 // CALIBRATION_LOG_LINE_MAX), with the notes as calibrationNotesOneLine() makes them, and returns
 // its length. For what handleCalibrationPost() accepts the entry always fits whole (see
-// CALIBRATION_LOG_FIXED_MAX). One that did not would be cut, and still end in its newline, so
-// that the next entry does not join its line.
+// CALIBRATION_LOG_FIXED_MAX). One that did not would be cut, before a whole UTF-8 character
+// (the notes come last, so they give way first), and still end in its newline, so that the next
+// entry does not join its line.
 static inline size_t calibrationLogFormatEntry(char *out, size_t outSize, const char *clientUid,
                                                uint8_t sensorIndex, double timestamp,
                                                float sensorReading, float verifiedLevelInches,
@@ -126,9 +127,16 @@ static inline size_t calibrationLogFormatEntry(char *out, size_t outSize, const 
     out[0] = '\0';
     return 0;
   }
-  out[outSize - 2] = '\n';
-  out[outSize - 1] = '\0';
-  return outSize - 1;
+  // The newline takes the last byte that fits, or the first byte of the character that byte is
+  // in (at most 3 continuation bytes back).
+  size_t end = outSize - 2;
+  for (size_t back = 0;
+       end > 0 && back < 3 && (static_cast<unsigned char>(out[end]) & 0xC0) == 0x80; ++back) {
+    --end;
+  }
+  out[end] = '\n';
+  out[end + 1] = '\0';
+  return end + 1;
 }
 
 #endif  // TANKALARM_CALIBRATION_LOG_H

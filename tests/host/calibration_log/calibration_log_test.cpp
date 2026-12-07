@@ -506,6 +506,31 @@ static void testFormatEntry() {
   CHECK(cutLine.size() == CALIBRATION_LOG_LINE_MAX - 1);
   CHECK(cutLine.back() == '\n');
   CHECK(countOf(cutLine, '\n') == 1);
+  // A cut in the notes keeps whole characters: a uid one byte past the longest, then notes of
+  // characters of 2, 3 and 4 bytes, so that the cut meets every byte of a character.
+  static const char *const kCutCharacters[] = {"\xC2\xB0", "\xE2\x82\xAC", "\xF0\x9F\x98\x80"};
+  for (size_t ci = 0; ci < COUNT_OF(kCutCharacters); ++ci) {
+    for (size_t pad = 0; pad < 4; ++pad) {
+      std::string notes(pad, 'p');
+      while (notes.size() < CALIBRATION_NOTES_MAX + 8) notes += kCutCharacters[ci];
+      const Entry e = makeEntry(randomUid(48 + pad), 255, CALIBRATION_TIMESTAMP_MAX, 20.0f,
+                                FLT_MAX, -FLT_MAX, notes.c_str());
+      const std::string line = formatEntry(e);
+      CHECK(line.size() <= CALIBRATION_LOG_LINE_MAX - 1);
+      CHECK(line.size() + 4 >= CALIBRATION_LOG_LINE_MAX - 1);
+      CHECK(!line.empty() && line.back() == '\n');
+      CHECK(countOf(line, '\n') == 1);
+      CHECK(validUtf8(line));
+      CHECK(formatWhole(e).compare(0, line.size() - 1, line, 0, line.size() - 1) == 0);
+    }
+  }
+  // Notes that are not UTF-8 (continuation bytes only): the cut goes back at most 3 bytes.
+  const Entry strayBytes = makeEntry(randomUid(60), 255, CALIBRATION_TIMESTAMP_MAX, 20.0f, FLT_MAX,
+                                     -FLT_MAX, std::string(200, '\x80').c_str());
+  const std::string strayLine = formatEntry(strayBytes);
+  CHECK(strayLine.size() + 4 >= CALIBRATION_LOG_LINE_MAX - 1);
+  CHECK(!strayLine.empty() && strayLine.back() == '\n');
+  CHECK(countOf(strayLine, '\n') == 1);
   const Entry hugeTime = makeEntry("dev:864475040000001", 1, 1e300, 12.5f, 40.0f, 51.0f, "notes");
   CHECK(formatEntry(hugeTime).size() == CALIBRATION_LOG_LINE_MAX - 1);
   CHECK(formatEntry(hugeTime).back() == '\n');
@@ -762,6 +787,10 @@ static void testLogReadBack() {
     const Log before = writeLog(formatAll(longOnly, true));
     CHECK(before.whole.size() == 1);
     CHECK(fitPoints(before.whole, sensorB, 2) == 0);
+    // The Opta's readers read 255 bytes at a time, which is where the cut entry ended: they see
+    // both entries.
+    CHECK(before.opta.size() == 2);
+    CHECK(fitPoints(before.opta, sensorB, 2) == 1);
   }
   {
     const Log now = writeLog(formatAll(longOnly, false));
@@ -904,7 +933,8 @@ static std::string functionBody(const std::string &sketch, const char *name) {
 }
 
 static void testSketch(const char *path) {
-  const std::string sketch = readFile(path);
+  std::string sketch = readFile(path);
+  sketch.erase(std::remove(sketch.begin(), sketch.end(), '\r'), sketch.end());  // a CRLF checkout
   CHECK(!sketch.empty());
   if (sketch.empty()) {
     printf("could not read the sketch %s\n", path);
