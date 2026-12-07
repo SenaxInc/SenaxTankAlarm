@@ -1,5 +1,5 @@
 // Host test for the solar panel badge on the server's site page: panelBadge() in
-// SITE_CONFIG_HTML.
+// SITE_CONFIG_HTML, and the page's listener that opens and closes the badge's details.
 //
 //   node panel_badge_test.js        (or: make test)
 //
@@ -7,6 +7,13 @@
 // object that panelday::writeStatus() writes for each client (TankAlarm_PanelDay.h), in the
 // forms that tests/host/panel_day checks that function to write. The page's own escapeHtml() and
 // formatEpoch() are replaced by plain ones, and the clock (Date.now()) is the test's.
+//
+// The badge is a button. Pressing it (a click, a tap, or Enter or Space while it has the focus)
+// shows its details on a line of their own below the client's badges, and pressing it again hides
+// them; the page keeps them shown when it draws its cards again. The listener that does this is on
+// the badge's line of the page, and the test hands it made-up elements. The badge's colours, and
+// that of its details, are checked against the card that they sit on, with the values of the
+// page's stylesheet (STYLE_CSS): small text needs a contrast of 4.5:1.
 
 'use strict';
 
@@ -31,53 +38,86 @@ function checkEq(name, actual, expected) {
 // The function, from the sketch
 // ---------------------------------------------------------------------------
 
+const TEXT = fs.readFileSync(SKETCH, 'utf8');
+
+// A page of the sketch, as the server sends it.
+function sketchPage(name) {
+  const head = 'static const char ' + name + '[] PROGMEM = R"HTML(';
+  const start = TEXT.indexOf(head);
+  if (start < 0) throw new Error(name + ' not found in ' + SKETCH);
+  const end = TEXT.indexOf(')HTML";', start);
+  if (end < 0) throw new Error(name + ' is not terminated');
+  // A page is written as raw string literals side by side, which the compiler joins.
+  return TEXT.slice(start + head.length, end).split(')HTML" R"HTML(').join('');
+}
+
+const PAGE = sketchPage('SITE_CONFIG_HTML');
+const CSS = sketchPage('STYLE_CSS');
+
 function loadBadge() {
-  const text = fs.readFileSync(SKETCH, 'utf8');
-  const start = text.indexOf('static const char SITE_CONFIG_HTML[] PROGMEM = R"HTML(');
-  if (start < 0) throw new Error('SITE_CONFIG_HTML not found in ' + SKETCH);
-  const end = text.indexOf(')HTML";', start);
-  if (end < 0) throw new Error('SITE_CONFIG_HTML is not terminated');
-  // The page is written as raw string literals side by side, which the compiler joins.
-  const page = text.slice(start, end).split(')HTML" R"HTML(').join('');
-  // The function has a line of the page to itself.
-  const lines = page.split('\n').filter(l => l.startsWith('function panelBadge('));
+  // The function, and the listener after it, have a line of the page to themselves.
+  const lines = PAGE.split('\n').filter(l => l.startsWith('function panelBadge('));
   if (lines.length !== 1) throw new Error('expected one line with panelBadge() in SITE_CONFIG_HTML, found ' + lines.length);
   // The page shows a client's badges side by side, and hands each the client.
-  if (page.split('${panelBadge(client)}').length !== 2) throw new Error('the page does not show panelBadge(client) once');
-  if (page.split('pan:c.pan||null').length !== 3) throw new Error('the page does not hand "pan" on to the client in both places');
+  if (PAGE.split('${panelBadge(client)}').length !== 2) throw new Error('the page does not show panelBadge(client) once');
+  if (PAGE.split('pan:c.pan||null').length !== 3) throw new Error('the page does not hand "pan" on to the client in both places');
   return lines[0];
 }
 
 const NOW = 1797400000;  // the test's clock, UTC seconds
 
 function makePage(source) {
+  const listeners = [];
   const sandbox = {
     Date: { now: () => NOW * 1000 },
     escapeHtml: t => String(t).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'),
     formatEpoch: e => 'T' + e,
+    document: { addEventListener: (type, fn) => listeners.push({ type: type, fn: fn }) },
   };
   vm.createContext(sandbox);
   vm.runInContext(source + '\nthis.panelBadge = panelBadge;', sandbox);
-  return sandbox.panelBadge;
+  return { badge: sandbox.panelBadge, listeners: listeners };
 }
 
-// What the badge is made of: its label, its colour and its tooltip.
+// What the badge is made of: a button with its label, its colour and a mark that says whether its
+// details are shown, then the details on a line of their own.
+const BADGE_RE = new RegExp(
+  '^ <button type="button" class="panel-badge" data-uid="([^"]*)" aria-expanded="(true|false)" ' +
+  'style="font:inherit;font-size:0\\.7rem;color:([^;]+);background:none;border:1px solid ([^;]+);border-radius:3px;' +
+  'margin:0 0 0 8px;padding:1px 6px;white-space:nowrap;transform:none;box-shadow:none;">([^<]*) ' +
+  '<span aria-hidden="true">(&#9662;|&#9652;)</span></button>' +
+  '<div( hidden)? style="flex-basis:100%;font-size:0\\.8rem;font-weight:400;color:([^;]+);margin-top:2px;">([^<]*)</div>$');
+
 function parts(html) {
   if (html === '') return null;
-  const m = /^ <span title="([^"]*)" style="font-size:0\.7rem;color:([^;]+);margin-left:8px;padding:1px 6px;border:1px solid ([^;]+);border-radius:3px;white-space:nowrap;">([^<]*)<\/span>$/.exec(html);
+  const m = BADGE_RE.exec(html);
   if (!m) return { broken: html };
-  if (m[2] !== m[3]) return { broken: html };
-  return { label: m[4], colour: m[2], tip: m[1] };
+  // The label and the border are in one colour.
+  if (m[3] !== m[4]) return { broken: html };
+  // The button says the details are shown, its mark points up and the details are not hidden, or
+  // none of the three.
+  const open = m[2] === 'true';
+  if ((m[6] === '&#9652;') !== open || (m[7] === undefined) !== open) return { broken: html };
+  return { uid: m[1], open: open, colour: m[3], label: m[5], detailsColour: m[8], details: m[9] };
 }
 
-function checkBadge(name, badge, pan, label, colour, tip) {
+const COLOURS = new Set();  // every colour that a badge was seen to use, for (h)
+
+function checkBadge(name, badge, pan, label, colour, details) {
   const got = parts(badge({ uid: 'dev:1', pan: pan }));
   checkEq(name + ': label', got && got.label, label);
   checkEq(name + ': colour', got && got.colour, colour);
-  checkEq(name + ': tooltip', got && got.tip, tip);
+  checkEq(name + ': details', got && got.details, details);
+  // Shown only when the badge is pressed, in the colour of the card's other small print.
+  checkEq(name + ': details hidden', got && got.open, false);
+  checkEq(name + ': details colour', got && got.detailsColour, 'var(--muted)');
+  checkEq(name + ': client', got && got.uid, 'dev:1');
+  if (got && got.colour) COLOURS.add(got.colour);
+  if (got && got.detailsColour) COLOURS.add(got.detailsColour);
 }
 
-const badge = makePage(loadBadge());
+const page = makePage(loadBadge());
+const badge = page.badge;
 const RECENT = NOW - 3600;
 const FIGURES = ' In its last day it read 19.2 V at most and gave 54.9 W at best.';
 
@@ -90,13 +130,13 @@ checkEq('(a) a status this page does not know', badge({ uid: 'dev:1', pan: { st:
 
 // (b) a healthy panel, before and after there are days enough for a usual figure
 checkBadge('(b) ok, first day', badge, { st: 'ok', at: RECENT, sun: 829, v: 19.2, w: 54.9 },
-           'Panel OK', '#10b981', 'Sun on the solar panel for 13.8 h in its last day.' + FIGURES);
+           'Panel OK', 'var(--ok)', 'Sun on the solar panel for 13.8 h in its last day.' + FIGURES);
 checkBadge('(b) ok, with a usual figure', badge, { st: 'ok', at: RECENT, sun: 600, v: 19.2, w: 54.9, usual: 829 },
-           'Panel OK', '#10b981',
+           'Panel OK', 'var(--ok)',
            'Sun on the solar panel for 10.0 h in its last day. 13.8 h of sun a day is usual for it.' + FIGURES);
 // Whole numbers arrive without a decimal.
 checkBadge('(b) ok, whole numbers', badge, { st: 'ok', at: RECENT, sun: 1440, v: 200, w: 0 },
-           'Panel OK', '#10b981',
+           'Panel OK', 'var(--ok)',
            'Sun on the solar panel for 24.0 h in its last day. In its last day it read 200.0 V at most and gave 0.0 W at best.');
 
 // (c) a last day that readings covered for under 20 hours is not called OK
@@ -106,11 +146,11 @@ checkBadge('(c) not judged', badge, { st: 'ok', at: RECENT, v: 19.2, w: 54.9, us
 
 // (d) dropping out
 checkBadge('(d) dropping out', badge, { st: 'drop', at: RECENT, sun: 250, v: 19.2, w: 54.9, usual: 829 },
-           'Panel: dropping out', '#f59e0b',
+           'Panel: dropping out', 'var(--warn)',
            'The solar panel shows sun for much less of the day than is usual for it: 4.2 h in its last day.' +
            ' 13.8 h of sun a day is usual for it.' + FIGURES);
 checkBadge('(d) dropping out, last day not judged', badge, { st: 'drop', at: RECENT, v: 19.2, w: 54.9, usual: 829 },
-           'Panel: dropping out', '#f59e0b',
+           'Panel: dropping out', 'var(--warn)',
            'The solar panel shows sun for much less of the day than is usual for it.' +
            ' 13.8 h of sun a day is usual for it.' + FIGURES);
 
@@ -150,7 +190,7 @@ checkBadge('(f) no steady sun, no day yet', badge, { st: 'noSun', at: RECENT, h:
 
 // (g) nothing heard for over 48 hours: the badge says so, with what it said before
 checkBadge('(g) 48 hours old is still shown', badge, { st: 'ok', at: NOW - 172800, sun: 829, v: 19.2, w: 54.9 },
-           'Panel OK', '#10b981', 'Sun on the solar panel for 13.8 h in its last day.' + FIGURES);
+           'Panel OK', 'var(--ok)', 'Sun on the solar panel for 13.8 h in its last day.' + FIGURES);
 checkBadge('(g) older than that', badge, { st: 'ok', at: NOW - 172801, sun: 829, v: 19.2, w: 54.9 },
            'Panel: no recent day', 'var(--muted)',
            'Nothing heard of the solar panel since T' + (NOW - 172801) + '. Before that: Panel OK.');
@@ -159,9 +199,137 @@ checkBadge('(g) an old alarm', badge, { st: 'noSun', at: NOW - 400000, h: 50 },
            'Nothing heard of the solar panel since T' + (NOW - 400000) + '. Before that: Panel: NO STEADY SUN 50 h.');
 // A day that ends after the browser's clock (the client's clock runs ahead) is not old.
 checkBadge('(g) ahead of the clock', badge, { st: 'ok', at: NOW + 500, sun: 829, v: 19.2, w: 54.9 },
-           'Panel OK', '#10b981', 'Sun on the solar panel for 13.8 h in its last day.' + FIGURES);
+           'Panel OK', 'var(--ok)', 'Sun on the solar panel for 13.8 h in its last day.' + FIGURES);
 // "none" stays without a badge however old.
 checkEq('(g) nothing to say, and old', badge({ uid: 'dev:1', pan: { st: 'none', at: NOW - 400000 } }), '');
+
+// ---------------------------------------------------------------------------
+// (h) the colours, against the card the badge sits on
+// ---------------------------------------------------------------------------
+
+// The stylesheet's own values (its :root block).
+const VARS = {};
+{
+  const root = /:root\{([^}]*)\}/.exec(CSS);
+  if (!root) throw new Error('no :root block in STYLE_CSS');
+  for (const decl of root[1].split(';')) {
+    const i = decl.indexOf(':');
+    if (i > 0) VARS[decl.slice(0, i).trim()] = decl.slice(i + 1).trim();
+  }
+}
+
+function resolve(value, depth) {
+  const m = /^var\((--[\w-]+)\)$/.exec(value);
+  if (!m) return value;
+  if (!(m[1] in VARS) || (depth || 0) > 10) throw new Error('STYLE_CSS gives no value for ' + value);
+  return resolve(VARS[m[1]], (depth || 0) + 1);
+}
+
+// WCAG 2's relative luminance and contrast ratio.
+function luminance(hex) {
+  const m = /^#([0-9a-f]{6}|[0-9a-f]{3})$/i.exec(hex);
+  if (!m) throw new Error('not a colour this test reads: ' + hex);
+  const h = m[1].length === 3 ? m[1].split('').map(c => c + c).join('') : m[1];
+  const lin = [0, 2, 4].map(i => parseInt(h.slice(i, i + 2), 16) / 255)
+                       .map(c => (c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4)));
+  return 0.2126 * lin[0] + 0.7152 * lin[1] + 0.0722 * lin[2];
+}
+
+function contrast(a, b) {
+  const la = luminance(a);
+  const lb = luminance(b);
+  return (Math.max(la, lb) + 0.05) / (Math.min(la, lb) + 0.05);
+}
+
+// The ratios of known pairs, and the badge's old colours, which had too little.
+checkEq('(h) black on white', contrast('#000000', '#ffffff').toFixed(2), '21.00');
+checkEq('(h) #777 on white', contrast('#777777', '#ffffff').toFixed(2), '4.48');
+checkEq('(h) the old green on white', contrast('#10b981', '#ffffff').toFixed(2), '2.54');
+checkEq('(h) the old amber on white', contrast('#f59e0b', '#ffffff').toFixed(2), '2.15');
+
+// The card's background, from the page's own style.
+const cardRule = /\.client-card\{background:([^;}]+)[;}]/.exec(PAGE);
+checkEq('(h) the page gives its cards a background', !!cardRule, true);
+const CARD = resolve(cardRule ? cardRule[1] : 'var(--card)');
+checkEq('(h) the cards are white', CARD, '#ffffff');
+// Each of the badge's states was seen above, and each colour has 4.5:1 or more on the card.
+checkEq('(h) colours seen', [...COLOURS].sort().join(' '), 'var(--danger) var(--muted) var(--ok) var(--warn)');
+for (const colour of [...COLOURS].sort()) {
+  const ratio = contrast(resolve(colour), CARD);
+  checkEq('(h) ' + colour + ' (' + resolve(colour) + ') on the card: ' + ratio.toFixed(2) + ':1, 4.5:1 or more', ratio >= 4.5, true);
+}
+
+// ---------------------------------------------------------------------------
+// (i) pressing the badge
+// ---------------------------------------------------------------------------
+
+const clicks = page.listeners.filter(l => l.type === 'click');
+checkEq('(i) one listener, for clicks', page.listeners.length + ' ' + clicks.length, '1 1');
+const onClick = clicks.length ? clicks[0].fn : () => {};
+
+// A button as the browser makes it of the badge's text: the mark is its one span, and the details
+// are the element after it.
+function madeUpBadge(uid) {
+  const parsed = parts(badge({ uid: uid, pan: PAN }));
+  const attrs = { 'aria-expanded': String(parsed.open) };
+  const mark = { innerHTML: parsed.open ? '&#9652;' : '&#9662;' };
+  const details = { hidden: !parsed.open };
+  return {
+    attrs: attrs, mark: mark, details: details,
+    el: {
+      dataset: { uid: uid },
+      getAttribute: n => (n in attrs ? attrs[n] : null),
+      setAttribute: (n, v) => { attrs[n] = String(v); },
+      querySelector: s => (s === 'span' ? mark : null),
+      nextElementSibling: details,
+    },
+  };
+}
+
+// A click on the badge (or on its mark, which is inside it), and one somewhere else.
+function press(b) { onClick({ target: { closest: s => (s === '.panel-badge' ? b.el : null) } }); }
+function clickElsewhere() { onClick({ target: { closest: () => null } }); }
+
+function state(b) { return b.attrs['aria-expanded'] + ' ' + b.mark.innerHTML + ' ' + (b.details.hidden ? 'hidden' : 'shown'); }
+function drawn(uid) {
+  const p = parts(badge({ uid: uid, pan: PAN }));
+  return !p ? null : p.broken ? 'broken' : p.open ? 'open' : 'closed';
+}
+
+const PAN = { st: 'drop', at: RECENT, sun: 250, v: 19.2, w: 54.9, usual: 829 };
+const b7 = madeUpBadge('dev:7');
+const b8 = madeUpBadge('dev:8');
+checkEq('(i) closed at first', state(b7), 'false &#9662; hidden');
+press(b7);
+checkEq('(i) pressed: shown', state(b7), 'true &#9652; shown');
+checkEq('(i) pressed: drawn open again', drawn('dev:7'), 'open');
+checkEq('(i) pressed: the next client stays closed', drawn('dev:8'), 'closed');
+// The page draws its cards again every 30 seconds: what it draws of an open badge is open.
+const again = parts(badge({ uid: 'dev:7', pan: PAN }));
+checkEq('(i) drawn open: label', again && again.label, 'Panel: dropping out');
+checkEq('(i) drawn open: details', again && again.details,
+        'The solar panel shows sun for much less of the day than is usual for it: 4.2 h in its last day.' +
+        ' 13.8 h of sun a day is usual for it.' + FIGURES);
+clickElsewhere();
+onClick({ target: {} });     // an element without closest() (none the page has)
+onClick({ target: null });
+checkEq('(i) a click elsewhere changes nothing', state(b7) + ' ' + drawn('dev:7') + ' ' + drawn('dev:8'), 'true &#9652; shown open closed');
+press(b8);
+checkEq('(i) two open', drawn('dev:7') + ' ' + drawn('dev:8'), 'open open');
+press(b7);
+checkEq('(i) pressed again: hidden', state(b7), 'false &#9662; hidden');
+checkEq('(i) pressed again: drawn closed, the other one still open', drawn('dev:7') + ' ' + drawn('dev:8'), 'closed open');
+// A badge drawn open after the cards were drawn again starts from there.
+const b8again = madeUpBadge('dev:8');
+checkEq('(i) drawn again open', state(b8again), 'true &#9652; shown');
+press(b8again);
+checkEq('(i) and closes', state(b8again) + ' ' + drawn('dev:8'), 'false &#9662; hidden closed');
+// A client's uid in the page's text is escaped; the browser hands the listener the uid itself.
+const odd = 'dev:"a<b>"';
+const oddParts = parts(badge({ uid: odd, pan: PAN }));
+checkEq('(i) an odd client uid, escaped', oddParts && oddParts.uid, 'dev:&quot;a&lt;b&gt;&quot;');
+press(madeUpBadge(odd));
+checkEq('(i) an odd client uid, opened', drawn(odd), 'open');
 
 console.log('panel_badge: ' + checks + ' checks, ' + failures + ' failures');
 process.exit(failures === 0 ? 0 : 1);
