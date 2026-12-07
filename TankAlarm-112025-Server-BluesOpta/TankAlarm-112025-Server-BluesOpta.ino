@@ -14213,6 +14213,11 @@ static PanelClient *takePanelArrival(const panelday::Arrival &arrival) {
   return held;
 }
 
+// The serial lines of sendOwedPanelAlerts(), savePanelDaysIfDirty() and loadPanelDays() give the
+// time until the next try in whole minutes. The client README gives the 5 minutes too.
+static_assert(PANEL_ALERT_RETRY_MS % 60000UL == 0 && PANEL_DAYS_RETRY_MS % 60000UL == 0,
+              "the panel's serial lines give the time until the next try in whole minutes");
+
 // Sends the alert emails that a client's panel still owes (panelday::ClientPanel::owed): that it
 // began to drop out. The email names `siteName` (the site a report gives), else the site the
 // server knows, else the client. An email is no longer owed once the Notecard has its note, and
@@ -14232,7 +14237,9 @@ static bool sendOwedPanelAlerts(PanelClient &client, const char *siteName) {
   if (failed) {
     Serial.print(F("Solar panel alert for "));
     Serial.print(client.clientUid);
-    Serial.println(F(" not sent, trying again in 5 minutes"));
+    Serial.print(F(" not sent, trying again in "));
+    Serial.print(PANEL_ALERT_RETRY_MS / 60000UL);
+    Serial.println(F(" minutes"));
     return false;
   }
   client.panel.told(panelday::OWED_DROP);
@@ -14241,10 +14248,10 @@ static bool sendOwedPanelAlerts(PanelClient &client, const char *siteName) {
 
 // From loop(): the panel alert emails that are still owed, every PANEL_ALERT_RETRY_MS since the
 // last try, until one of them cannot be sent. What is owed is in the file of panel days, so this
-// also sends, five minutes after a start, an alert that a restart cut off. Not while the server
-// is paused or its Notecard is known not to answer: the alert stays owed, and goes out once that
-// is over. And not while the file of panel days is still to be taken up: a day that waits for it
-// may be the one that ends the dropping out, and then there is nothing to say any more.
+// also sends, PANEL_ALERT_RETRY_MS after a start, an alert that a restart cut off. Not while the
+// server is paused or its Notecard is known not to answer: the alert stays owed, and goes out once
+// that is over. And not while the file of panel days is still to be taken up: a day that waits for
+// it may be the one that ends the dropping out, and then there is nothing to say any more.
 static void retryOwedPanelAlerts() {
   if (gPaused || !gNotecardAvailable || !gPanelDaysTaken) {
     return;
@@ -14332,6 +14339,18 @@ static void addPanelStatus(JsonObject clientObj, const char *clientUid) {
     panelday::writeStatus(held->panel, clientObj["pan"].to<JsonObject>());
   }
 }
+
+// The badge (panelBadge() in SITE_CONFIG_HTML) writes three of the header's figures out on its own,
+// as the page is a fixed string that gets only each panel's own values: in its words, a day without
+// sun had "under half an hour" of it (panelday::DARK_DAY_SUN_MIN) and a day not judged was covered
+// by "under 20 hours" of readings (panelday::JUDGED_SEEN_MIN); in its script, the badge is old once
+// more than 172800 s (48 hours) have passed without a word of the panel (panelday::FRESH_SEC). This
+// pins the three at those values, so that a change of one of them stops the build here: change the
+// page with it, then the values below. tests/host/panel_badge holds the page to the same words and
+// edge, and the READMEs and the routes tutorial give the figures too.
+static_assert(panelday::DARK_DAY_SUN_MIN == 30 && panelday::JUDGED_SEEN_MIN == 20 * 60 &&
+                  panelday::FRESH_SEC == 172800UL,
+              "the site page's panel badge (panelBadge()) writes these figures out: change it with them");
 
 // The solar panels of the clients in the client list (sendClientDataJson()), each by
 // addPanelStatus(): of every client in it, also one that has a configuration and no sensor
@@ -14459,7 +14478,9 @@ static void savePanelDaysIfDirty(bool force) {
   if (savePanelDays()) {
     gPanelDaysDirty = false;
   } else {
-    Serial.println(F("ERROR: Panel days not saved, trying again in 5 minutes"));
+    Serial.print(F("ERROR: Panel days not saved, trying again in "));
+    Serial.print(PANEL_DAYS_RETRY_MS / 60000UL);
+    Serial.println(F(" minutes"));
   }
 }
 
@@ -14615,7 +14636,9 @@ static void loadPanelDays() {
   if (gPanelDaysLoadTries == 1) {
     addServerSerialLog("Panel days file not read whole, trying again", "warn", "panel");
   }
-  Serial.println(F("WARNING: Panel days file kept as it is, trying again in 5 minutes"));
+  Serial.print(F("WARNING: Panel days file kept as it is, trying again in "));
+  Serial.print(PANEL_DAYS_RETRY_MS / 60000UL);
+  Serial.println(F(" minutes"));
 }
 
 // From loop(): the next try at a file of panel days that is still to be taken up.

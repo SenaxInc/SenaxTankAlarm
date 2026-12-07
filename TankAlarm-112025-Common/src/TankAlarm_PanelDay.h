@@ -1640,10 +1640,11 @@ inline void describeDropAlert(const ClientPanel &panel, const char *site, char *
     snprintf(lastDay, sizeof(lastDay), " (%u.%u h in the last day)", last / 10U, last % 10U);
   }
   const int written = snprintf(out, size,
-                               "%s: the solar panel is dropping out. On 2 of the last 3 days it showed sun for less than "
-                               "%u%% of the usual %u.%u h a day%s. Cloud alone should not do this: "
+                               "%s: the solar panel is dropping out. On %u of the last %u days it showed sun for less "
+                               "than %u%% of the usual %u.%u h a day%s. Cloud alone should not do this: "
                                "look for a loose or corroded connection, a failing panel or new shade.",
-                               site, (unsigned)DROP_PERCENT, usual / 10U, usual % 10U, lastDay);
+                               site, (unsigned)DROP_DAYS, (unsigned)DROP_OF_DAYS, (unsigned)DROP_PERCENT, usual / 10U,
+                               usual % 10U, lastDay);
   if (!fits(written, size)) {
     snprintf(out, size, "%s: the solar panel is dropping out", site);
   }
