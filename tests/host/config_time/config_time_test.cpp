@@ -486,6 +486,8 @@ static int snapshotSaves = 0;
 // brings back. saveClientConfigSnapshots() writes it (below the lifted code, whose
 // gClientConfigs it reads).
 static std::map<std::string, double> cacheFileTimes;
+// The cache file as each save wrote it: what a restart right after that save brings back.
+static std::vector<std::vector<ClientConfigSnapshot>> cacheFiles;
 static void saveClientConfigSnapshots();
 static int prunes = 0;
 static void pruneOrphanedSensorRecords(const char *) { ++prunes; }
@@ -587,6 +589,17 @@ static void saveClientConfigSnapshots() {
   for (uint8_t i = 0; i < gClientConfigCount; ++i) {
     cacheFileTimes[gClientConfigs[i].uid] = gClientConfigs[i].lastDispatchEpoch;
   }
+  cacheFiles.push_back(std::vector<ClientConfigSnapshot>(gClientConfigs, gClientConfigs + gClientConfigCount));
+}
+
+// A restart: the snapshots come back as `file` holds them, and nothing has been sent since.
+static void restartFrom(const std::vector<ClientConfigSnapshot> &file) {
+  memset(gClientConfigs, 0, sizeof(gClientConfigs));
+  gClientConfigCount = (uint8_t)file.size();
+  for (size_t i = 0; i < file.size(); ++i) {
+    gClientConfigs[i] = file[i];
+  }
+  sent.clear();
 }
 
 static void start() {
@@ -596,6 +609,7 @@ static void start() {
   sent.clear();
   snapshotSaves = 0;
   cacheFileTimes.clear();
+  cacheFiles.clear();
   prunes = 0;
   otaResults = 0;
   notecardTakes = true;
@@ -871,6 +885,40 @@ static void testAckOthers() {
   CHECK(unchanged(snap, "", 0.0) && serverLog.empty());
 }
 
+// Review round 7: a new config reaches the cache file in one save, with its version,
+// pendingDispatch and time. Its payload was saved alone before them (cacheClientConfigFromBuffer()),
+// so a restart between the two saves brought back the new config with the version, status and
+// time of the one before (testRestartWhileANewConfigIsSaved() follows it to the client).
+static void testNewConfigInOneSave() {
+  start();
+  hostNow = 1780000500.25;
+  dispatch("dev:c1", "{\"site\":\"A\"}");
+  CHECK(sent.size() == 1);
+  if (sent.size() != 1) {
+    return;
+  }
+  ack(("{\"c\":\"dev:c1\",\"st\":\"applied\",\"cv\":\"" + sent[0].cv + "\"}").c_str());
+  CHECK(!gClientConfigs[0].pendingDispatch && strcmp(gClientConfigs[0].lastAckStatus, "applied") == 0);
+  cacheFiles.clear();
+  hostNow = 1780000600.5;
+  dispatch("dev:c1", "{\"site\":\"B\"}");
+  CHECK(sent.size() == 2 && strstr(gClientConfigs[0].payload, "\"B\"") != nullptr);
+  CHECK(!cacheFiles.empty());
+  if (sent.size() != 2) {
+    return;
+  }
+  // Every save made for it holds it whole.
+  for (const std::vector<ClientConfigSnapshot> &file : cacheFiles) {
+    CHECK(file.size() == 1);
+    if (file.size() != 1) {
+      continue;
+    }
+    CHECK(strcmp(file[0].payload, gClientConfigs[0].payload) == 0);
+    CHECK(file[0].configVersion == sent[1].cv && file[0].pendingDispatch);
+    CHECK(file[0].lastDispatchEpoch == 1780000600.0);
+  }
+}
+
 }  // namespace server
 
 // The configs of server::testRestartAfterARetry(): the retry reaches the client first, then the
@@ -902,6 +950,59 @@ static void testRestartToClient() {
   }
   CHECK(client::applied.size() == 4 && client::gConfig.configEpoch == 1780009003u);
   CHECK(client::acks.empty() && client::inbox.empty());
+}
+
+// Review round 7: the server restarts right after a save made for a new config, before its note
+// goes. Whatever that save wrote, the client gets the new config when the server sends it again,
+// by the hourly retry alone or after the page's retry, whose answer reaches the server first.
+static void testRestartWhileANewConfigIsSaved() {
+  // The config before it, applied by the client, saved, and acknowledged.
+  server::start();
+  server::hostNow = 1780000500.25;
+  server::dispatch("dev:client", "{\"site\":\"A\"}");
+  CHECK(server::sent.size() == 1);
+  if (server::sent.size() != 1) {
+    return;
+  }
+  const std::string cvA = server::sent[0].cv;
+  server::ack(("{\"c\":\"dev:client\",\"st\":\"applied\",\"cv\":\"" + cvA + "\"}").c_str());
+  server::cacheFiles.clear();
+  server::hostNow = 1780000600.5;
+  server::dispatch("dev:client", "{\"site\":\"B\"}");
+  const std::vector<std::vector<server::ClientConfigSnapshot>> files = server::cacheFiles;
+  CHECK(!files.empty());
+  for (const std::vector<server::ClientConfigSnapshot> &file : files) {
+    for (int pageRetry = 0; pageRetry < 2; ++pageRetry) {
+      server::restartFrom(file);
+      server::hostNow = 1780004200.5;
+      client::start(1780000500u);  // holds the config before, of the time it went with
+      server::ClientConfigSnapshot *snap = server::findClientConfigSnapshot("dev:client");
+      CHECK(snap != nullptr);
+      if (!snap) {
+        break;
+      }
+      if (pageRetry) {
+        // handleConfigRetryPost(): the config held, as it is; then pending again.
+        CHECK(server::sendConfigViaNotecard("dev:client", snap->payload));
+        snap->pendingDispatch = true;
+        snap->dispatchAttempts = 1;
+        client::inbox.push_back(server::sent.back().text);
+        client::pollForConfigUpdates();
+        for (const client::Ack &a : client::acks) {
+          server::ack(("{\"c\":\"dev:client\",\"st\":\"" + a.st + "\",\"cv\":\"" + a.cv + "\"}").c_str());
+        }
+        client::acks.clear();
+      }
+      const size_t before = server::sent.size();
+      server::dispatchPendingConfigs();  // the hourly retry
+      for (size_t i = before; i < server::sent.size(); ++i) {
+        client::inbox.push_back(server::sent[i].text);
+        client::pollForConfigUpdates();
+      }
+      CHECK(!client::applied.empty() && client::applied.back().find("\"site\":\"B\"") != std::string::npos);
+      CHECK(snap->pendingDispatch && strcmp(snap->configVersion, cvA.c_str()) != 0);
+    }
+  }
 }
 
 // Review round 5: the page sends the config a client holds again as it is (handleConfigRetryPost():
@@ -986,6 +1087,7 @@ int main() {
   server::testDispatchTimes();
   server::testRetryTimes();
   server::testSendAgainKeepsTime();
+  server::testNewConfigInOneSave();
   server::testTimeInJson();
   server::testAckForAnotherConfig();
   server::testAckForTheCurrentConfig();
@@ -993,6 +1095,7 @@ int main() {
   testRestartToClient();
   testRestartAfterARetryToClient();
   testResendWhileUnsaved();
+  testRestartWhileANewConfigIsSaved();
   testServerToClient();
 
   if (failures) {

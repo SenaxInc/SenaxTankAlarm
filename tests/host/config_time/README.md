@@ -31,13 +31,16 @@ This suite tests the code that now does it:
   of the config only when it names the version the server holds: one for another version, or for
   none, is logged and changes nothing (no status, no time, no prune, no save). `/api/clients`
   gives the time as an integer (`addEpochSeconds()`): ArduinoJson would write a whole time that a
-  float holds exactly, one in 128, with 7 digits.
+  float holds exactly, one in 128, with 7 digits. A new config goes to the cache file in one save,
+  with its version, pending flag and time: its payload is not saved alone before them.
 - **Both**: the server's notes, as the Notecard writes them, go into the client's inbox: two configs
   sent within one second are both applied, in order, and the first one delivered again late is set
   aside, and its ACK does not touch the server's record of the newer one. The config a client holds
   and has not saved, sent again as it is, gets no answer, and the server keeps it pending. Configs
   sent after a restart, before the clock is set, and after a clock that comes back behind a time
-  sent before, are all applied, in order.
+  sent before, are all applied, in order. After a restart right after any save made for a new
+  config, the client gets it when the server sends it again: by the hourly retry, alone or after
+  the page's retry, whose answer reaches the server first.
 
 The code under test is the sketches' own text: `../tools/lift_from_sketch.py` copies what the
 `Makefile` names out of the two `.ino` files into the build folder, and the test includes it. A

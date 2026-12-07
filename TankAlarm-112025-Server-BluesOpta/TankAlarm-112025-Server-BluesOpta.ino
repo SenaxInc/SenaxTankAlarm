@@ -17471,7 +17471,11 @@ static bool cacheClientConfigFromBuffer(const char *clientUid, const char *buffe
   memcpy(snapshot->payload, buffer, len);
   snapshot->payload[len] = '\0';
 
-  saveClientConfigSnapshots();
+  // Not saved here: dispatchClientConfig() saves the payload with its version, pendingDispatch
+  // and time, in one write. A save here put the new payload in the cache file beside the
+  // version, status and time of the config before it, which a restart between the two saves
+  // brought back: a config the hourly retry does not send (not pending), and that the page's
+  // retry sends with the time of the one before, which a client sets aside, answering "applied".
   return true;
 }
 
