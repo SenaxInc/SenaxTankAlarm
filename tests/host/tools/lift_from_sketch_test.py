@@ -22,8 +22,6 @@ HEADER = "// Lifted from sketch.ino by lift_from_sketch.py. Not to be edited or 
 TIME_LIMIT_S = 20
 USAGE = ("usage: lift_from_sketch.py <sketch .ino> <output file> [--define NAME]... "
          "[--variable NAME]... [--function NAME]...")
-DOES_NOT_END = ("a quote opens a literal that does not end on its line, so the function's end "
-                "cannot be told")
 
 checks = 0
 failed = 0
@@ -203,22 +201,29 @@ def check_literals(work):
                 "static int f(int x) {\n  const char *s = \"a\\\\\nn}\";\n  return s[x];\n}")
     lifts_whole(work, "an escape whose character comes two line splices after its backslash",
                 "static int f(int x) {\n  const char *s = \"a\\\\\n\\\nn}\";\n  return s[x];\n}")
-    # ... but where the line after those splices is empty, the escape's backslash comes right
-    # before a line's end and escapes nothing: the string does not end on its line.
-    stops(work, "an escape whose line splices lead to an empty line",
-          "static int f(int x) {\n  const char *s = \"a\\\\\n\n}\";\n  return s[x];\n}\n", LIFT_F,
-          "function f: line 2: " + DOES_NOT_END)
-    stops(work, "a string carried on by a backslash that does not end on the next line",
-          "static int f(int x) {\n  const char *s = \"a\\\nb;\n  return s[x];\n}\n", LIFT_F,
-          "function f: line 2: " + DOES_NOT_END)
+    # A literal that does not end on its line makes, as for GCC, one piece of text of the rest of
+    # that line (and of the lines that splices join to it): a brace or a comment opener in it does
+    # not count, and the next line is read as code. Where the line after an escape's splices is
+    # empty, the escape's backslash comes right before a line's end and escapes nothing: the
+    # string does not end on its line, and the brace on the next line closes the function.
+    writes(work, "an escape whose line splices lead to an empty line",
+           "static int f(int x) {\n  const char *s = \"a\\\\\n\n}\";\n  return s[x];\n}\n", LIFT_F,
+           "\nstatic int f(int x);\n\nstatic int f(int x) {\n  const char *s = \"a\\\\\n\n}\n")
+    lifts_whole(work, "a string carried on by a backslash that does not end on the next line",
+                "static int f(int x) {\n  const char *s = \"a\\\nb; }\n  return s[x];\n}")
     # An escape that is not a backslash at a line's end carries nothing on: "\n" and then the
     # line's end leave the string open.
-    stops(work, "a string whose line ends in an escape",
-          "static int f(int x) {\n  const char *s = \"a\\n\n}\";\n  return s[x];\n}\n", LIFT_F,
-          "function f: line 2: " + DOES_NOT_END)
-    stops(work, "a string that does not end on its line",
-          "static int f(int x) {\n  const char *s = \"a\\ b\n\";\n  return s[x];\n}", LIFT_F,
-          "function f: line 2: " + DOES_NOT_END)
+    writes(work, "a string whose line ends in an escape",
+           "static int f(int x) {\n  const char *s = \"a\\n\n}\";\n  return s[x];\n}\n", LIFT_F,
+           "\nstatic int f(int x);\n\nstatic int f(int x) {\n  const char *s = \"a\\n\n}\n")
+    lifts_whole(work, "a string that does not end on its line, with a brace after it",
+                "static int f(int x) {\n  const char *s = \"a\\ b {\n\";\n  return s[x];\n}")
+    lifts_whole(work, "a string that does not end on its line, with a comment opener after it",
+                "static int f(int x) {\n  const char *s = \"a /* {\n\";\n  return s[x];\n}")
+    lifts_whole(work, "a quote at the start of a line that opens a literal that does not end",
+                "static int f(int x) {\n  return x +\n'a; /* {\n}")
+    lifts_whole(work, "an apostrophe in a #warning line, before a comment opener",
+                "static int f(int x) {\n#warning it's x /* {\n  return x;\n}")
     stops(work, "a function that ends in a backslash in a literal",
           "static int f(int x) {\n  return '\\", LIFT_F, "function f: no closing brace found")
     lifts_whole(work, "a raw string that holds a brace",
@@ -228,6 +233,17 @@ def check_literals(work):
     lifts_whole(work, "a raw string with a delimiter of 16 characters",
                 "static int f(int x) {\n  const char *s = R\"0123456789abcdef(\" })0123456789abcdef\";\n"
                 "  return s[x];\n}")
+    # GCC takes in a delimiter the characters that C++ allows there: letters, digits, _, these, and
+    # the quotes.
+    for c in "{}[]#<>%:;.?*+-/^&|~!=,'_Z":
+        lifts_whole(work, "a raw string whose delimiter is " + c,
+                    "static int f(int x) {\n  const char *s = R\"%s(\")%s\"; if (x) {\n    return 1;\n"
+                    "  }\n  return s[x];\n}" % (c, c))
+    lifts_whole(work, "a raw string whose delimiter is {, in a block",
+                "static int f(int x) {\n  if (x) { const char *s = R\"{(\"){\"; return s[0]; }\n  return 1;\n}")
+    lifts_whole(work, "a raw string whose delimiter holds a quote",
+                "static int f(int x) {\n  const char *s = R\"a\"(})a\"\"; if (x) {\n    return 1;\n"
+                "  }\n  return s[x];\n}")
     lifts_whole(work, "an empty raw string",
                 "static int f(int x) {\n  const char *s = R\"()\";\n  if (x) {\n    return s[0];\n"
                 "  }\n  return 0;\n}")
@@ -247,29 +263,275 @@ def check_literals(work):
                 "static int f(int x) {\n  const char *s = FOOR\"(\\\")}\";\n  return s[x];\n}")
     lifts_whole(work, "a string after a name that ends in a digit and R",
                 "static int f(int x) {\n  const char *s = X2R\"(\\\")}\";\n  return s[x];\n}")
-    # ... and so do FOO_R, $R and an R after a letter that is not ASCII: GCC's names may hold $ and
-    # such letters.
-    for name in ("FOO_R", "$R", "\u00e9R"):
+    # ... and so do FOO_R, $R and an R after a letter that is not ASCII (GCC's names may hold $ and
+    # such letters), and a lower-case r.
+    for name in ("FOO_R", "$R", "\u00e9R", "r"):
         lifts_whole(work, "a string after the name " + name,
                     "static int f(int x) {\n  const char *s = " + name + "\"(\\\")}\";\n  return s[x];\n}")
     # Nor does an R that ends its line, before a string at the start of the next one (R here is
     # a name, such as a macro's: a raw string's R touches its quote).
     lifts_whole(work, "an R at a line's end, before a string on the next line",
                 "static int f(int x) {\n  const char *s = R\n\"(\\\")}\";\n  return s[x];\n}")
-    # A delimiter of more than 16 characters opens no raw string: the quote opens an ordinary
-    # literal.
-    stops(work, "a raw string with a delimiter of 17 characters",
-          "static int f(int x) {\n  const char *s = R\"0123456789abcdefg(\")0123456789abcdefg\";\n"
-          "  return s[x];\n}\n", LIFT_F, "function f: line 2: " + DOES_NOT_END)
+    # Nor does an R that follows a quote: it is the suffix of the literal before it, or a part of
+    # a number. "(" is then an ordinary string, and the last quote opens a literal that does not
+    # end on its line, which hides the brace after it.
+    for text in ("\"a\"R", "'a'R", "0x'R"):
+        lifts_whole(work, "%s before a string" % text,
+                    "static int f(int x) {\n  const char *s = %s\"(\")\"; if (x) {\n  return s[x];\n}" % text)
+    lifts_whole(work, "a character literal right after an R", "static int f(int x) {\n  return x == R'}';\n}")
+    # GCC refuses a delimiter of more than 16 characters, or one with a character that it does not
+    # take in one, and reads on to the first quote after the character that it stops at (on that
+    # line or a later one).
+    lifts_whole(work, "a raw string with a delimiter of 17 characters",
+                "static int f(int x) {\n  const char *s = R\"0123456789abcdefg(\")0123456789abcdefg\"; }\n"
+                "  return s[x];\n}")
+    lifts_whole(work, "a raw string whose delimiter's 17th character is a quote",
+                "static int f(int x) {\n  const char *s = R\"0123456789abcdef\"x\"; if (x) {\n    return 1;\n"
+                "  }\n  return s[x];\n}")
+    lifts_whole(work, "a raw string whose delimiter holds a quote and then a blank",
+                "static int f(int x) {\n  const char *s = R\"a\"b c\"; if (x) {\n    return 1;\n"
+                "  }\n  return s[x];\n}")
+    for c, name in (("@", "an @"), ("$", "a $"), ("`", "a backtick"), ("\\", "a backslash"), (")", "a )"),
+                    (" ", "a space"), ("\t", "a tab"), (chr(0xe9), "a letter that is not ASCII")):
+        lifts_whole(work, "a raw string whose delimiter holds " + name,
+                    "static int f(int x) {\n  const char *s = R\"%s(\")%s\"; if (x) {\n"
+                    "  return s[x];\n}" % (c, c))
+    lifts_whole(work, "a raw string whose delimiter is cut by a line's end",
+                "static int f(int x) {\n  const char *s = R\"\nx\"; /* {\n  } */\n  return s[x];\n}")
     stops(work, "a raw string that does not end",
           "static int f(int x) {\n  const char *s = R\"(};\n  return s[x];\n}\n", LIFT_F,
           "function f: no closing brace found")
-    # A quote that opens no literal: what follows on its line is skipped, and where the line has
-    # no quote of the same kind, the script stops with that line.
-    stops(work, "a digit separator", BEFORE + "static int f(int x) {\n  return x + 1'000;\n}" + AFTER,
-          LIFT_F, "function f: line 5: " + DOES_NOT_END)
-    stops(work, "a quote at the start of a line that opens a literal that does not end",
-          "static int f(int x) {\n  return x +\n'a;\n}\n", LIFT_F, "function f: line 3: " + DOES_NOT_END)
+    # A number is read whole, as GCC reads one: a quote in it is a digit separator, which opens
+    # no literal, so a comment opener after the number opens a comment.
+    for number in ("1'000", "1'000'000", "0x1'F", "0b1'0", ".5'0", "1'000.0'5", "1e+5'0", "0x1p-1'0",
+                   "1'a", "1'_", "1$2'3", "1''2", "1'''2", "1e+'a", "0x1P-'0", "1.'a"):
+        lifts_whole(work, "the number %s, then a comment" % number,
+                    "static int f(int x) {\n  return x + %s; /* {\n  } */\n}" % number)
+    # A quote that ends a number, or that a dot, a $ or a letter that is not ASCII follows, or that
+    # follows a name or a sign after a letter other than e or p, is no digit separator: it opens a
+    # literal, which here does not end on its line. The brace on the next line closes the function.
+    for text in ("1'", "1'.0", "1'$", "1'" + chr(0xe9), "1a+'b", "x1'000", "$1'000", "u8'a"):
+        writes(work, "%s, then a comment opener" % text,
+               "static int f(int x) {\n  return x + %s; /* {\n  } */\n}\n" % text, LIFT_F,
+               "\nstatic int f(int x);\n\nstatic int f(int x) {\n  return x + %s; /* {\n  }\n" % text)
+    lifts_whole(work, "a character literal with the prefix u8, then a comment",
+                "static int f(int x) {\n  return x + u8'a'; /* {\n  } */\n}")
+
+
+
+def check_what_is_read(work):
+    # Definitions are looked for outside comments, literals and the #if branches that GCC never
+    # reads: a copy kept in one of those is no definition. The live one is then lifted alone, and
+    # where the copy is all that is left, the name is not found (a suite does not go on testing
+    # code that is gone).
+    function = "static int f(int x) {\n  return x;\n}"
+    lifted_f = "\nstatic int f(int x);\n\n" + function + "\n"
+    old = "static int f(int x) {\n  return 0;\n}"
+    for what, text in (
+            ("a block comment", "/*\n" + old + "\n*/\n"),
+            ("a block comment that starts /*/", "/*/\n" + old + "\n*/\n"),
+            ("a raw string", "static const char *page = R\"(\n" + old + "\n)\";\n"),
+            ("a raw string with a delimiter", "static const char *page = R\"js(\n" + old + "\n)js\";\n"),
+            ("a string carried over lines by backslashes",
+             "static const char *s = \"\\\n" + old.replace("\n", "\\\n") + "\";\n"),
+            ("an #if 0 branch", "#if 0\n" + old + "\n#endif\n"),
+            ("an #if 0 branch with a comment after the 0", "#if 0  // the old one\n" + old + "\n#endif\n"),
+            ("an #if 0 branch written with blanks", "  #  if 0\n" + old + "\n  #  endif\n"),
+            ("an #if 0 branch written with tabs", "\t#\tif 0\n" + old + "\n\t#\tendif\n"),
+            ("an #if 0 branch that holds an #if", "#if 0\n#ifdef X\n#endif\n" + old + "\n#endif\n"),
+            ("an #if 0 branch that holds an #ifndef", "#if 0\n#ifndef X\n#endif\n" + old + "\n#endif\n"),
+            ("an #if 0 branch whose #endif is in a comment", "#if 0\n/*\n#endif\n*/\n" + old + "\n#endif\n"),
+            ("an #ifdef inside an #if 0 branch", "#if 0\n#ifdef X\n" + old + "\n#endif\n#endif\n"),
+            ("an #if 0 branch inside an #ifdef", "#ifdef X\n#if 0\n" + old + "\n#endif\n#endif\n"),
+            ("the #else of #if 1", "#if 1\n#else\n" + old + "\n#endif\n"),
+            ("an #elif after #if 1", "#if 1\n#elif defined(X)\n" + old + "\n#endif\n"),
+            ("the #else after #if 1 and an #elif", "#if 1\n#elif defined(X)\n#else\n" + old + "\n#endif\n"),
+            ("the #else after #elif 1", "#ifdef X\n#elif 1\n#else\n" + old + "\n#endif\n"),
+            ("an #elif 0", "#ifdef X\n#elif 0\n" + old + "\n#endif\n")):
+        writes(work, "a function's old copy in %s, and the function" % what, text + function + "\n",
+               LIFT_F, lifted_f)
+        stops(work, "a function only in %s" % what, text, LIFT_F,
+              "function f: found 0 definitions, expected one")
+    # The other branches are read: the #else of #if 0, a branch whose condition is not worked out.
+    writes(work, "a function in an #if 1 branch", "#if 1\n" + function + "\n#else\n" + old + "\n#endif\n",
+           LIFT_F, lifted_f)
+    writes(work, "a function in the #else of #if 0", "#if 0\n" + old + "\n#else\n" + function + "\n#endif\n",
+           LIFT_F, lifted_f)
+    writes(work, "a function in an #elif after #if 0", "#if 0\n" + old + "\n#elif X > 1\n" + function
+           + "\n#endif\n", LIFT_F, lifted_f)
+    writes(work, "a function after an #endif of no #if", "#endif\n" + function + "\n", LIFT_F, lifted_f)
+    # A word glued to "if" makes no #if: GCC skips such a line in a dead branch.
+    writes(work, "a function after an #if 0 branch that holds #if0", "#if 0\n#if0\n" + old + "\n#endif\n"
+           + function + "\n", LIFT_F, lifted_f)
+    stops(work, "a function in both branches of an #ifdef", "#ifdef X\n" + function + "\n#else\n" + old
+          + "\n#endif\n", LIFT_F, "function f: found 2 definitions, expected one")
+    stops(work, "a function after an #if 0 that does not end", "#if 0\n" + old + "\n" + function + "\n",
+          LIFT_F, "function f: found 0 definitions, expected one")
+    stops(work, "a function after a comment that does not close", "/* no end\n" + function + "\n", LIFT_F,
+          "function f: found 0 definitions, expected one")
+    # In a function, the lines of a dead branch do not count either.
+    lifts_whole(work, "an #if 0 branch that holds an opening brace",
+                "static int f(int x) {\n#if 0\n  if (x) {\n#else\n  if (x > 1) {\n#endif\n    return 1;\n"
+                "  }\n  return 0;\n}")
+    lifts_whole(work, "an #if 0 branch that holds a closing brace",
+                "static int f(int x) {\n#if 0\n  }\n#endif\n  return x;\n}")
+    # Quotes before the function are read as GCC reads them: a digit separator opens no literal
+    # (the comment after it holds the old copy), and a literal that does not end on its line hides
+    # the comment opener after it.
+    writes(work, "a digit separator before a comment that holds an apostrophe and an old copy",
+           "static long big = 1'000; /* it's\n" + old + "\n*/\n" + function + "\n", LIFT_F, lifted_f)
+    writes(work, "an apostrophe in a #warning line before a comment opener",
+           "#warning don't /* use the old one\n" + function + "\n", LIFT_F, lifted_f)
+    # The declaration ends where the function's head does, before a comment.
+    writes(work, "a // comment between a function's parameters and its brace",
+           "static int f(int x)  // f\n{\n  return x;\n}\n", LIFT_F,
+           "\nstatic int f(int x);\n\nstatic int f(int x)  // f\n{\n  return x;\n}\n")
+    writes(work, "a string in a function's head", "static int f(int x) __attribute__((section(\".t\"))) {\n"
+           "  return x;\n}\n", LIFT_F, "\nstatic int f(int x) __attribute__((section(\".t\")));\n\n"
+           "static int f(int x) __attribute__((section(\".t\"))) {\n  return x;\n}\n")
+    writes(work, "a comment that holds = before a function's brace",
+           "static int f(int x) /* x = 0 */ {\n  return x;\n}\n", LIFT_F,
+           "\nstatic int f(int x);\n\nstatic int f(int x) /* x = 0 */ {\n  return x;\n}\n")
+
+    pin = "\n#ifndef PIN\n#define PIN 4\n#endif\n"
+    lift_pin = ["@SKETCH", "@OUT", "--define", "PIN"]
+    for what, text in (("a block comment", "/*\n#define PIN 3\n*/\n"),
+                       ("a raw string", "static const char *s = R\"(\n#define PIN 3\n)\";\n"),
+                       ("an #if 0 branch", "#if 0\n#define PIN 3\n#endif\n"),
+                       ("the #else of #if 1", "#if 1\n#else\n#define PIN 3\n#endif\n")):
+        writes(work, "a #define's old copy in %s, and the #define" % what, text + "#define PIN 4\n",
+               lift_pin, pin)
+        stops(work, "a #define only in %s" % what, text, lift_pin, "#define PIN: found 0 times, expected once")
+    # A comment after the value is not lifted with it: one that goes on over lines would not end.
+    writes(work, "a #define with a // comment after its value", "#define PIN 4  // the pin\n", lift_pin, pin)
+    writes(work, "a #define with a comment after its value", "#define PIN 4 /* the pin */\n", lift_pin, pin)
+    writes(work, "a #define with a comment after its value that goes on over lines",
+           "#define PIN 4 /* the\n   pin */\n", lift_pin, pin)
+    writes(work, "a #define with a comment inside its value", "#define PIN (4 /* the pin */ + 0)\n", lift_pin,
+           "\n#ifndef PIN\n#define PIN (4 /* the pin */ + 0)\n#endif\n")
+    writes(work, "a #define whose value is a string that holds // and /*", "#define PATH \"/cfg//a/*b\"\n",
+           ["@SKETCH", "@OUT", "--define", "PATH"], "\n#ifndef PATH\n#define PATH \"/cfg//a/*b\"\n#endif\n")
+    writes(work, "a #define whose // comment is carried on by a backslash", "#define PIN 4 // the \\\n  pin\n",
+           lift_pin, pin)
+    stops(work, "a #define whose string is carried on by a backslash", "#define PATH \"a\\\nb\"\n",
+          ["@SKETCH", "@OUT", "--define", "PATH"], "#define PATH goes over more than one line")
+    stops(work, "a #define whose value is only a comment", "#define PIN /* none */\n", lift_pin,
+          "#define PIN: found 0 times, expected once")
+
+    gA = "\nstatic int gA = 3;\n"
+    lift_gA = ["@SKETCH", "@OUT", "--variable", "gA"]
+    for what, text in (("a block comment", "/*\nstatic int gA = 2;\n*/\n"),
+                       ("a raw string", "static const char *s = R\"(\nstatic int gA = 2;\n)\";\n"),
+                       ("an #if 0 branch", "#if 0\nstatic int gA = 2;\n#endif\n")):
+        writes(work, "a variable's old copy in %s, and the variable" % what, text + "static int gA = 3;\n",
+               lift_gA, gA)
+        stops(work, "a variable only in %s" % what, text, lift_gA,
+              "variable gA: found 0 definitions, expected one")
+    # A name in a value, a string or an array's size is no definition of it.
+    writes(work, "a variable named in another's value", "static int gA = 3;\nstatic int gB = gA;\n", lift_gA,
+           gA)
+    writes(work, "a variable named in a value before its definition",
+           "static int gB = gA + 1;\nstatic int gA = 3;\n", lift_gA, gA)
+    writes(work, "a variable named in the value of a line's second variable",
+           "static int gB = 1, gC = gA;\nstatic int gA = 3;\n", lift_gA, gA)
+    writes(work, "a variable named after a literal in another's value",
+           "static int gA = 3;\nstatic int gB = 'a' + gA;\n", lift_gA, gA)
+    writes(work, "a variable named in a string", "static const char *gB = \"gA\";\nstatic int gA = 3;\n",
+           lift_gA, gA)
+    writes(work, "a variable named in an array's size", "static const int gA = 3;\nstatic int gB[gA];\n",
+           lift_gA, "\nstatic const int gA = 3;\n")
+    stops(work, "a variable named only in another's value", "static int gB = gA;\n", lift_gA,
+          "variable gA: found 0 definitions, expected one")
+    # Where a line declares more than one variable, the whole line is lifted.
+    writes(work, "a variable declared second on its line", "static int gB = 1, gA = 2;\n", lift_gA,
+           "\nstatic int gB = 1, gA = 2;\n")
+    writes(work, "a variable declared second on its line, after an array", "static int gB[2], gA;\n", lift_gA,
+           "\nstatic int gB[2], gA;\n")
+    writes(work, "a variable declared first on its line and named in the second's value",
+           "static int gA = 1, gB = gA;\n", lift_gA, "\nstatic int gA = 1, gB = gA;\n")
+    writes(work, "an array with an attribute after its size", "static const char gA[] PROGMEM = \"a\";\n",
+           lift_gA, "\nstatic const char gA[] PROGMEM = \"a\";\n")
+    stops(work, "an attribute named as a variable", "static const char gB[] PROGMEM = \"b\";\n",
+          ["@SKETCH", "@OUT", "--variable", "PROGMEM"], "variable PROGMEM: found 0 definitions, expected one")
+    writes(work, "a variable whose value is a string that holds a semicolon",
+           "static const char *gA = \"a;b\";\n", lift_gA, "\nstatic const char *gA = \"a;b\";\n")
+    writes(work, "a comment between a variable's name and its value", "static int gA /* count */ = 3;\n",
+           lift_gA, "\nstatic int gA /* count */ = 3;\n")
+    # What the script does not tell apart (see its notes): a name in a type, and one after a comma
+    # in a value (between a template's arguments), count as declared. Where the variable is declared
+    # as well, it is found twice, and the script stops.
+    stops(work, "a variable named in another's type", "static int gA = 3;\nstatic Foo<gA> gB;\n", lift_gA,
+          "variable gA: found 2 definitions, expected one")
+    stops(work, "a variable named after a comma in another's value", "static int gA = 3;\n"
+          "static int gB = f<1, gA>;\n", lift_gA, "variable gA: found 2 definitions, expected one")
+
+
+def check_joined_lines(work):
+    # GCC joins the lines that a line splice joins before it reads anything else: what a splice
+    # cuts in two is read as one.
+    lifts_whole(work, "a comment opener cut in two by a splice",
+                "static int f(int x) {\n  /\\\n* } */\n  return x;\n}")
+    lifts_whole(work, "a comment closer cut in two by a splice",
+                "static int f(int x) {\n  /* } *\\\n/ if (x) {\n    return 1;\n  }\n  return x;\n}")
+    lifts_whole(work, "a number cut in two by a splice, then a comment",
+                "static int f(int x) {\n  return x + 1'\\\n000; /* {\n  } */\n}")
+    # FOO and R"... joined: FOOR, and an ordinary string "(\")}" that holds the brace.
+    lifts_whole(work, "a name cut from the R after it by a splice",
+                "static int f(int x) {\n  const char *s = FOO\\\nR\"(\\\")}\";\n  return s[x];\n}")
+    # R and "(")" joined: a raw string that holds a quote, and the brace after it counts.
+    lifts_whole(work, "a raw string's R cut from its quote by a splice",
+                "static int f(int x) {\n  const char *s = R\\\n\"(\")\"; if (x) {\n    return s[0];\n"
+                "  }\n  return 0;\n}")
+    function = "static int f(int x) {\n  return x;\n}"
+    lifted_f = "\nstatic int f(int x);\n\n" + function + "\n"
+    old = "static int f(int x) {\n  return 0;\n}"
+    writes(work, "an #if 0 cut in two by a splice, around an old copy", "#if \\\n0\n" + old + "\n#endif\n"
+           + function + "\n", LIFT_F, lifted_f)
+    writes(work, "an #if 0 whose # is cut from its if by a splice, around an old copy",
+           "#\\\nif 0\n" + old + "\n#endif\n" + function + "\n", LIFT_F, lifted_f)
+    # A line end in a comment or a raw string ends no directive: GCC reads on over it. An #if's
+    # condition that goes on after a comment is not a bare 1 (here it is 1 && 0), so every branch
+    # is read; a #define's value that goes on is not lifted.
+    writes(work, "a function in the #else of an #if 1 that goes on after a comment",
+           "#if 1 /* one\n  more */ && 0\n#else\n" + function + "\n#endif\n", LIFT_F, lifted_f)
+    stops(work, "a #define's value that goes on after a comment", "#define PIN 4 /* a\n  b */ + 1\n",
+          ["@SKETCH", "@OUT", "--define", "PIN"], "#define PIN goes over more than one line")
+    stops(work, "a #define's value that goes on in a raw string", "#define PAGE R\"(a\nb)\"\n",
+          ["@SKETCH", "@OUT", "--define", "PAGE"], "#define PAGE goes over more than one line")
+    writes(work, "a #define with a comment over two lines before its value", "#define PIN /* a\n  b */ 4\n",
+           ["@SKETCH", "@OUT", "--define", "PIN"], "\n#ifndef PIN\n#define PIN 4\n#endif\n")
+    writes(work, "an #if 0 after a comment that starts its line, around an old copy",
+           "/* old\n */ #if 0\n" + old + "\n#endif\n" + function + "\n", LIFT_F, lifted_f)
+    writes(work, "an #if 0 whose # and if stand on either side of a comment, around an old copy",
+           "# /* a\n */ if 0\n" + old + "\n#endif\n" + function + "\n", LIFT_F, lifted_f)
+    pin = "\n#ifndef PIN\n#define PIN 4\n#endif\n"
+    for what, text in (("after a comment that starts its line", "/* a\n */ #define PIN 4\n"),
+                       ("whose # and define stand on either side of a comment", "# /* a\n */ define PIN 4\n"),
+                       ("whose name comes after a comment", "#define /* a\n */ PIN 4\n")):
+        writes(work, "a #define " + what, text, ["@SKETCH", "@OUT", "--define", "PIN"], pin)
+    # GCC keeps a raw string's lines apart: its end must stand in the sketch as it is.
+    stops(work, "a raw string whose end is cut in two by a splice",
+          "static int f(int x) {\n  const char *s = R\"(})\\\n\";\n  return s[x];\n}\n", LIFT_F,
+          "function f: no closing brace found")
+    lifts_whole(work, "a raw string after a splice, just before a closing brace",
+                "static int f(int x) {\n  const char *t[] = {R\\\n\"(a)\"};\n  return t[0][x];\n}")
+    lifts_whole(work, "a raw string that holds a backslash at a line's end",
+                "static int f(int x) {\n  const char *s = R\"(}\\\n{)\";\n  if (x) {\n    return s[0];\n"
+                "  }\n  return 0;\n}")
+    # What is lifted is copied with its splices.
+    writes(work, "a function whose head goes on over a splice", "static int \\\nf(int x) {\n  return x;\n}\n",
+           LIFT_F, "\nstatic int \\\nf(int x);\n\nstatic int \\\nf(int x) {\n  return x;\n}\n")
+    writes(work, "a function whose static is cut in two by a splice",
+           "sta\\\ntic int f(int x) {\n  return x;\n}\n", LIFT_F,
+           "\nsta\\\ntic int f(int x);\n\nsta\\\ntic int f(int x) {\n  return x;\n}\n")
+    writes(work, "a variable that goes on over a splice", "static int gA = \\\n  3;\n",
+           ["@SKETCH", "@OUT", "--variable", "gA"], "\nstatic int gA = \\\n  3;\n")
+    writes(work, "a #define whose name is on the line after the splice", "#define \\\nPIN 4\n",
+           ["@SKETCH", "@OUT", "--define", "PIN"], "\n#ifndef PIN\n#define PIN 4\n#endif\n")
+    writes(work, "a #define whose value is on the line after the splice", "#define PIN \\\n4\n",
+           ["@SKETCH", "@OUT", "--define", "PIN"], "\n#ifndef PIN\n#define PIN 4\n#endif\n")
+    writes(work, "a variable whose line ends in a splice", "static int gA = 3;\\\nstatic int gB = 4;\n",
+           ["@SKETCH", "@OUT", "--variable", "gA"], "\nstatic int gA = 3;\n")
 
 
 def check_names(work):
@@ -280,7 +542,7 @@ def check_names(work):
     writes(work, "defines, variables, declarations and functions, each in the order named", sketch,
            ["@SKETCH", "@OUT", "--function", "b", "--define", "TWO", "--variable", "gB",
             "--function", "a", "--define", "ONE", "--variable", "gA"],
-           "\n#ifndef TWO\n#define TWO (ONE + 1)  // two\n#endif\n"
+           "\n#ifndef TWO\n#define TWO (ONE + 1)\n#endif\n"
            "\n#ifndef ONE\n#define ONE 1\n#endif\n"
            "\nstatic const char *gB = \"b\";\n\nstatic int gA = 3;\n"
            "\nstatic int b(int x);\n\nstatic int a(int x);\n"
@@ -321,6 +583,9 @@ def check_names(work):
     stops(work, "a variable defined over two lines", "static unsigned long\ngLast = 0;\n",
           ["@SKETCH", "@OUT", "--variable", "gLast"],
           "variable gLast: found 0 definitions, expected one")
+    stops(work, "a variable whose value is on the next line", "static unsigned long gLast\n  = 0;\n",
+          ["@SKETCH", "@OUT", "--variable", "gLast"],
+          "variable gLast: found 0 definitions, expected one")
     stops(work, "a function's declaration named as a variable", "static int level(int x);\n",
           ["@SKETCH", "@OUT", "--variable", "level"],
           "variable level: found 0 definitions, expected one")
@@ -342,6 +607,11 @@ def check_names(work):
     function = "static int f(int x) {\n  return x;\n}"
     writes(work, "a definition on a // line is not counted", "// " + function + "\n" + function + "\n",
            LIFT_F, "\nstatic int f(int x);\n\n" + function + "\n")
+    writes(work, "a function declared before its definition", "static int f(int x);\n\n" + function + "\n",
+           LIFT_F, "\nstatic int f(int x);\n\n" + function + "\n")
+    stops(work, "a function only declared, before another's definition",
+          "static int f(int x);\nstatic int g(int y) {\n  return y;\n}\n", LIFT_F,
+          "function f: found 0 definitions, expected one")
     lifted = ["@SKETCH", "@OUT", "--function"]
     stops(work, "a function that is not there", sketch, lifted + ["c"],
           "function c: found 0 definitions, expected one")
@@ -422,6 +692,8 @@ def main():
     with tempfile.TemporaryDirectory() as work:
         check_comments(work)
         check_literals(work)
+        check_what_is_read(work)
+        check_joined_lines(work)
         check_names(work)
         check_arguments(work)
     if failed:
