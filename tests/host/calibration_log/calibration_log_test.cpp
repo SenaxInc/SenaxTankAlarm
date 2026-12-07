@@ -857,7 +857,8 @@ static void testRequestNotes() {
       R"({"notes":"a\tb\r\nc\u0001d\u001fe\u007ff"})",
       R"({"notes":"ok\ndev:864475040000002\t2\t1765090000\t4.00\t999.00\t70.0\tforged"})",
       R"({"notes":"a\u0000b"})",
-      R"({"notes":"  é 😀"})",
+      R"({"notes":"\u2028 \u00e9 \ud83d\ude00"})",
+      "{\"notes\":\"\xE2\x80\xA8 \xC3\xA9 \xF0\x9F\x98\x80\"}",
       R"({"notes":42})",
       R"({"notes":null})",
       R"({})",
@@ -876,8 +877,9 @@ static void testRequestNotes() {
         "dev:864475040000001\t1\t1765000000\t12.50\t40.00\t51.0\ta b  c d e f\n");
   CHECK(entryFromRequest(kBodies[4]) ==
         "dev:864475040000001\t1\t1765000000\t12.50\t40.00\t51.0\t"
-        "\xE2\x80\xA8 \xC3\xA9 \xF0\x9F\x98\x80\n");  // U+2028 is not a line break here
-  CHECK(entryFromRequest(kBodies[5]) == "dev:864475040000001\t1\t1765000000\t12.50\t40.00\t51.0\t\n");
+        "\xE2\x80\xA8 \xC3\xA9 \xF0\x9F\x98\x80\n");  // U+2028 does not end a line for fgets()
+  CHECK(entryFromRequest(kBodies[5]) == entryFromRequest(kBodies[4]));  // the same, unescaped
+  CHECK(entryFromRequest(kBodies[6]) == "dev:864475040000001\t1\t1765000000\t12.50\t40.00\t51.0\t\n");
 }
 
 // ---------------------------------------------------------------------------------------------
