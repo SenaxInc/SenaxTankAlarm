@@ -1,14 +1,14 @@
 // Host tests for the client's note buffer, in the client sketch: bufferNoteForRetry(),
-// flushBufferedNotes() with loop()'s flush once a wait is over (flushBufferedNotesAfterWait()),
-// and pruneNoteBufferIfNeeded(), with what a start does for the buffer
-// (recoverOrphanedTmpFiles()). See README.md.
+// flushBufferedNotes() with loop()'s flush once a wait is over or the retry is due
+// (flushBufferedNotesAfterWait(), and the retry's helpers), and pruneNoteBufferIfNeeded(), with
+// what a start does for the buffer (recoverOrphanedTmpFiles()). See README.md.
 //
 // The code under test is the sketch's own text: ../tools/lift_from_sketch.py copies it, by name,
 // into the build folder, and this file includes that copy with the Common library's
 // TankAlarm_Platform.h.
 // A folder on the PC stands for "/cfg": the files are real, and each file call can be made to fail
 // in the ways LittleFS on the Opta fails. The Notecard is faked: it takes so many notes, then
-// refuses. millis() is the test's to set.
+// refuses (or refuses every note to one file). millis() is the test's to set.
 //
 // Two files: pending_notes.log (the buffer) and pending_notes.tmp (what a flush or a prune
 // rewrites the buffer through, and what takes the buffer's place in one rename). Besides its
@@ -592,13 +592,14 @@ struct FakeNotecard {
   std::vector<std::string> sent;  // "file body", with " sync" after it for a note sent with sync
   int accept = 1000000;
   Refusal refusal = NO_ANSWER;
+  std::string refusedFile;  // where named: every note to this file is refused
   J *newRequest(const char *) {
     if (accept <= 0 && refusal == NO_REQUEST) return nullptr;
     return new J;
   }
   J *requestAndResponse(J *req) {
     J *rsp = nullptr;
-    if (accept > 0) {
+    if (accept > 0 && req->s["file"] != refusedFile) {
       --accept;
       sent.push_back(req->s["file"] + " " + (req->body ? req->body->text : "") +
                      (req->sync ? " sync" : ""));
@@ -750,6 +751,7 @@ static void clean(const char *name) {
   notecard.sent.clear();
   notecard.accept = 1000000;
   notecard.refusal = FakeNotecard::NO_ANSWER;
+  notecard.refusedFile.clear();
   gNotecardAvailable = true;
   gCase = name;
   gRenames = 0;
@@ -759,9 +761,14 @@ static void clean(const char *name) {
   gLogReads = 0;
   gStats = 0;
   Serial.printed.clear();
-  // No wait is left over from the case before, and each case has a time of its own.
+  // No wait or retry is left over from the case before (a client that has run for a while with no
+  // note waiting, so that a note brings a pass forward), and each case has a time of its own.
   gNoteFlushFailedMillis = 0;
   gNoteFlushHoldMs = 0;
+  gNoteFlushRetryFromMillis = 0;
+  gNoteFlushRetryMs = 0;
+  gNoteFlushRetryMovedByNote = false;
+  gNoteFlushRetrySoonPaused = false;
   later(1000);
 }
 static std::string line(int i) { return "alarm.qo\t1\t{\"n\":" + std::to_string(i) + "}\n"; }
@@ -781,6 +788,13 @@ static void note(int i) {
   bufferNoteForRetry("alarm.qo", payload(i).c_str(), true);
   noneOpen("a note");
 }
+// A note the Notecard refuses for ever, and how the buffer holds it.
+static void refusedNote(int i) {
+  notecard.refusedFile = "refused.qo";
+  bufferNoteForRetry("refused.qo", payload(i).c_str(), true);
+  noneOpen("a note");
+}
+static std::string refusedLine(int i) { return "refused.qo\t1\t{\"n\":" + std::to_string(i) + "}\n"; }
 static void flush() {
   flushBufferedNotes();
   noneOpen("a flush");
@@ -820,6 +834,13 @@ static bool endsWith(const std::string &text, const std::string &end) {
 static void start() {
   gNoteFlushFailedMillis = 0;
   gNoteFlushHoldMs = 0;
+  // The retry a start makes for notes buffered before it (the sketch's own first values, which
+  // main() asks for before any case runs): due NOTE_FLUSH_RETRY_START_MS after the start, which is
+  // when millis() is 0 on the client.
+  gNoteFlushRetryFromMillis = hostMillis;
+  gNoteFlushRetryMs = NOTE_FLUSH_RETRY_START_MS;
+  gNoteFlushRetryMovedByNote = false;
+  gNoteFlushRetrySoonPaused = true;  // notes bring no pass forward until a pass sends one, or no note waits
   gInStart = true;
   recoverOrphanedTmpFiles();
   gInStart = false;
@@ -898,8 +919,12 @@ int main(int argc, char **argv) {
   LOG = gDir + "/pending_notes.log";
   TMP = gDir + "/pending_notes.tmp";
 
-  // As the sketch starts, the flush waits for nothing.
+  // As the sketch starts, the flush waits for nothing, and loop() makes a pass
+  // NOTE_FLUSH_RETRY_START_MS after the start (millis() is 0 then), for notes buffered before it.
+  // Notes bring no pass forward until a pass sends one, or no note waits.
   CHECK(gNoteFlushHoldMs == 0);
+  CHECK(gNoteFlushRetryMs == NOTE_FLUSH_RETRY_START_MS && gNoteFlushRetryFromMillis == 0);
+  CHECK(gNoteFlushRetrySoonPaused && !gNoteFlushRetryMovedByNote);
 
   // 1. Notes go into the buffer, and a flush sends them and leaves no file.
   clean("1 notes buffered and sent");
@@ -1842,7 +1867,8 @@ int main(int argc, char **argv) {
   clean("7 loop() makes the pass when the wait is over");
   for (int i = 1; i <= 3; ++i) note(i);
   {
-    // With no wait, loop() makes no pass and asks the file system nothing: a publish flushes.
+    // With no wait, loop() makes no pass before the retry for the notes is due (see 12), and asks
+    // the file system nothing: a publish flushes them.
     const int callsBefore = gFileCalls;
     loopPass();
     CHECK(notecard.sent.empty() && gFileCalls == callsBefore);
@@ -1866,7 +1892,8 @@ int main(int argc, char **argv) {
   loopPass();
   CHECK(order() == "1 1 2 3" && files(NONE, NONE) && gNoteFlushHoldMs == 0);
   {
-    // ... once: that pass ended the wait, and the next pass of loop() makes none.
+    // ... once: that pass ended the wait and sent every note, and the next pass of loop() makes
+    // none (the retry for a note buffered now is not due yet).
     note(4);
     const int callsBefore = gFileCalls;
     loopPass();
@@ -2899,7 +2926,991 @@ int main(int argc, char **argv) {
   flush();
   CHECK(order() == "1" && files(NONE, NONE));
 
-  // 12. Whatever happened above, the firmware never read a pending_notes.tmp, never wrote one
+  // 12. The retry. Notes also wait where no pass failed: a note was buffered, a pass left some (more
+  //     than one pass sends, or the Notecard refused them), a flush could not make its pass, or
+  //     the client started. loop() then makes the next pass as well: NOTE_FLUSH_RETRY_START_MS
+  //     after a start, and otherwise twice as long as the time before, NOTE_FLUSH_RETRY_MAX_MS at
+  //     most. A pass that sent notes and stopped at its limit brings the next to
+  //     NOTE_FLUSH_RETRY_MS from then, and so does a note that is buffered, at the latest; neither
+  //     changes the time the next doubles from. A note does not bring it forward after a start,
+  //     nor where the next pass after a note brought it forward sent none, until a pass sends one
+  //     or no note waits (a pass that fails, and a flush that could not make its pass, change
+  //     neither).
+  clean("12 a note waits, and loop() makes the pass");
+  note(1);
+  CHECK(gNoteFlushRetryMs == NOTE_FLUSH_RETRY_MS && gNoteFlushHoldMs == 0);
+  {
+    const int callsBefore = gFileCalls;
+    loopPass();
+    later(NOTE_FLUSH_RETRY_MS - 1);
+    loopPass();
+    CHECK(notecard.sent.empty() && gFileCalls == callsBefore);
+  }
+  later(1);
+  loopPass();
+  CHECK(order() == "1" && files(NONE, NONE) && gNoteFlushRetryMs == 0 && gNoteFlushHoldMs == 0);
+  {
+    // ... once: no note waits, and loop() asks nothing more.
+    const int callsBefore = gFileCalls;
+    later(NOTE_FLUSH_RETRY_MAX_MS);
+    loopPass();
+    CHECK(gFileCalls == callsBefore && order() == "1");
+  }
+  // ... where a publish has flushed them first, loop() has nothing to do,
+  clean("12 a publish flushes the notes first");
+  note(1);
+  flush();
+  CHECK(order() == "1" && files(NONE, NONE) && gNoteFlushRetryMs == 0);
+  {
+    const int callsBefore = gFileCalls;
+    later(NOTE_FLUSH_RETRY_MS);
+    loopPass();
+    CHECK(gFileCalls == callsBefore && order() == "1");
+  }
+  // ... and a note that comes while a pass is due sooner leaves it where it is: notes that come
+  // often do not put it off.
+  clean("12 a second note leaves the retry as it is");
+  note(1);
+  later(NOTE_FLUSH_RETRY_MS - 1);
+  note(2);
+  loopPass();
+  CHECK(notecard.sent.empty());
+  later(1);
+  loopPass();
+  CHECK(order() == "1 2" && files(NONE, NONE));
+  // A note brings a pass that is due later to NOTE_FLUSH_RETRY_MS after it, and leaves the time the
+  // next pass doubles from as it is: a note costs one pass at most.
+  clean("12 a note brings a later pass forward");
+  refusedNote(1);
+  later(NOTE_FLUSH_RETRY_MS);
+  loopPass();
+  later(2 * NOTE_FLUSH_RETRY_MS);
+  loopPass();
+  CHECK(gRenames == 2 && notecard.sent.empty() && gNoteFlushRetryMs == 4 * NOTE_FLUSH_RETRY_MS);
+  later(NOTE_FLUSH_RETRY_MS);
+  note(2);  // the pass was due 3 * NOTE_FLUSH_RETRY_MS from now
+  CHECK(gNoteFlushRetryMs == 4 * NOTE_FLUSH_RETRY_MS);
+  {
+    const int callsBefore = gFileCalls;
+    later(NOTE_FLUSH_RETRY_MS - 1);
+    loopPass();
+    CHECK(gFileCalls == callsBefore && notecard.sent.empty());
+  }
+  later(1);
+  loopPass();
+  CHECK(order() == "2" && gRenames == 3 && files(refusedLine(1), NONE) &&
+        gNoteFlushRetryMs == 8 * NOTE_FLUSH_RETRY_MS);
+  // ... and a pass due sooner stays where it is.
+  later(8 * NOTE_FLUSH_RETRY_MS - NOTE_FLUSH_RETRY_MS / 2);
+  note(3);
+  later(NOTE_FLUSH_RETRY_MS / 2 - 1);
+  loopPass();
+  CHECK(order() == "2" && gRenames == 3);
+  later(1);
+  loopPass();
+  CHECK(order() == "2 3" && gRenames == 4 && files(refusedLine(1), NONE) &&
+        gNoteFlushRetryMs == 16 * NOTE_FLUSH_RETRY_MS);
+  // ... and a pass that no note brought forward and that sends none leaves notes to bring the next
+  // forward.
+  later(16 * NOTE_FLUSH_RETRY_MS);
+  loopPass();
+  CHECK(order() == "2 3" && gRenames == 5 && gNoteFlushRetryMs == 32 * NOTE_FLUSH_RETRY_MS);
+  later(NOTE_FLUSH_RETRY_MS);
+  note(4);
+  later(NOTE_FLUSH_RETRY_MS);
+  loopPass();
+  CHECK(order() == "2 3 4" && gRenames == 6);
+  // So does a pass that a note did not bring forward (it was due sooner) and that sends none.
+  clean("12 a pass that a note did not bring forward sends none");
+  refusedNote(1);
+  later(NOTE_FLUSH_RETRY_MS);
+  loopPass();
+  later(2 * NOTE_FLUSH_RETRY_MS - NOTE_FLUSH_RETRY_MS / 2);
+  notecard.accept = 0;
+  note(2);  // the pass is due NOTE_FLUSH_RETRY_MS / 2 from now
+  later(NOTE_FLUSH_RETRY_MS / 2);
+  loopPass();
+  CHECK(gRenames == 2 && notecard.sent.empty() && gNoteFlushRetryMs == 4 * NOTE_FLUSH_RETRY_MS);
+  notecard.accept = 1000000;
+  later(NOTE_FLUSH_RETRY_MS);
+  note(3);  // the pass was due 3 * NOTE_FLUSH_RETRY_MS from now
+  later(NOTE_FLUSH_RETRY_MS);
+  loopPass();
+  CHECK(order() == "2 3" && gRenames == 3);
+  // A note when the pass is due NOTE_FLUSH_RETRY_MS from then brings nothing forward either: where
+  // that pass sends none, notes still bring passes forward.
+  clean("12 a note NOTE_FLUSH_RETRY_MS before the pass brings none forward");
+  refusedNote(1);
+  later(NOTE_FLUSH_RETRY_MS);
+  loopPass();
+  later(2 * NOTE_FLUSH_RETRY_MS);
+  loopPass();
+  later(3 * NOTE_FLUSH_RETRY_MS);
+  refusedNote(2);  // the pass is due NOTE_FLUSH_RETRY_MS from now
+  later(NOTE_FLUSH_RETRY_MS);
+  loopPass();
+  CHECK(gRenames == 3 && notecard.sent.empty() && gNoteFlushRetryMs == 8 * NOTE_FLUSH_RETRY_MS);
+  later(NOTE_FLUSH_RETRY_MS);
+  note(3);
+  later(NOTE_FLUSH_RETRY_MS);
+  loopPass();
+  CHECK(order() == "3" && gRenames == 4);
+  // A pass that a note brought forward and that sent none: the Notecard refuses notes as they come,
+  // and each would bring a pass that rewrites the buffer. Notes bring passes forward no more, and
+  // the passes go on doubling,
+  clean("12 a pass that a note brought forward sends none");
+  refusedNote(1);
+  later(NOTE_FLUSH_RETRY_MS);
+  loopPass();
+  later(2 * NOTE_FLUSH_RETRY_MS);
+  loopPass();
+  CHECK(gRenames == 2 && gNoteFlushRetryMs == 4 * NOTE_FLUSH_RETRY_MS);
+  notecard.accept = 0;
+  later(NOTE_FLUSH_RETRY_MS);
+  note(2);  // the pass was due 3 * NOTE_FLUSH_RETRY_MS from now
+  later(NOTE_FLUSH_RETRY_MS);
+  loopPass();
+  CHECK(gRenames == 3 && notecard.sent.empty() && gNoteFlushRetryMs == 8 * NOTE_FLUSH_RETRY_MS);
+  later(NOTE_FLUSH_RETRY_MS);
+  note(3);
+  {
+    const int callsBefore = gFileCalls;
+    later(7 * NOTE_FLUSH_RETRY_MS - 1);
+    loopPass();
+    CHECK(gRenames == 3 && gFileCalls == callsBefore);
+  }
+  // ... until a pass sends a note: then they do again.
+  notecard.accept = 1000000;
+  later(1);
+  loopPass();
+  CHECK(order() == "2 3" && gRenames == 4 && files(refusedLine(1), NONE) &&
+        gNoteFlushRetryMs == 16 * NOTE_FLUSH_RETRY_MS);
+  later(NOTE_FLUSH_RETRY_MS);
+  note(4);
+  later(NOTE_FLUSH_RETRY_MS - 1);
+  loopPass();
+  CHECK(order() == "2 3" && gRenames == 4);
+  later(1);
+  loopPass();
+  CHECK(order() == "2 3 4" && gRenames == 5 && gNoteFlushRetryMs == 32 * NOTE_FLUSH_RETRY_MS);
+  later(NOTE_FLUSH_RETRY_MS);
+  note(5);
+  later(NOTE_FLUSH_RETRY_MS);
+  loopPass();
+  CHECK(order() == "2 3 4 5" && gRenames == 6);
+  // A note's pass that leaves no note, or finds no buffer (here one taken away), ends what the note
+  // brought forward: a later note's first pass that sends none does not stop notes from bringing
+  // passes forward.
+  for (int how = 0; how < 2; ++how) {
+    clean(how == 0 ? "12 a note's pass that leaves no note"
+                   : "12 a note's pass that finds no buffer");
+    notecard.accept = 0;
+    note(1);
+    later(NOTE_FLUSH_RETRY_MS);
+    loopPass();
+    later(2 * NOTE_FLUSH_RETRY_MS);
+    loopPass();
+    CHECK(gRenames == 2 && gNoteFlushRetryMs == 4 * NOTE_FLUSH_RETRY_MS);
+    notecard.accept = 1000000;
+    later(NOTE_FLUSH_RETRY_MS);
+    note(2);  // the pass was due 3 * NOTE_FLUSH_RETRY_MS from now
+    if (how == 1) remove(LOG.c_str());
+    later(NOTE_FLUSH_RETRY_MS);
+    loopPass();
+    CHECK(order() == (how == 0 ? "1 2" : "") && files(NONE, NONE) && gNoteFlushRetryMs == 0);
+    notecard.sent.clear();
+    notecard.accept = 0;
+    note(3);
+    later(NOTE_FLUSH_RETRY_MS);
+    loopPass();
+    later(2 * NOTE_FLUSH_RETRY_MS);
+    loopPass();
+    CHECK(notecard.sent.empty() && gNoteFlushRetryMs == 4 * NOTE_FLUSH_RETRY_MS);
+    notecard.accept = 1000000;
+    later(NOTE_FLUSH_RETRY_MS);
+    note(4);  // the pass was due 3 * NOTE_FLUSH_RETRY_MS from now
+    later(NOTE_FLUSH_RETRY_MS);
+    loopPass();
+    CHECK(order() == "3 4" && files(NONE, NONE));
+  }
+  // ... and so does a note's pass that cannot be made (here the buffer does not open): the pass
+  // after it, which no note brought forward and which sends none, does not stop notes from
+  // bringing passes forward.
+  clean("12 a note's pass that cannot be made");
+  refusedNote(1);
+  later(NOTE_FLUSH_RETRY_MS);
+  loopPass();
+  later(2 * NOTE_FLUSH_RETRY_MS);
+  loopPass();
+  later(NOTE_FLUSH_RETRY_MS);
+  refusedNote(2);  // the pass was due 3 * NOTE_FLUSH_RETRY_MS from now
+  later(NOTE_FLUSH_RETRY_MS);
+  gFopenFails = P_LOG;
+  loopPass();
+  gFopenFails.clear();
+  CHECK(gRenames == 2 && gNoteFlushHoldMs == 0 && gNoteFlushRetryMs == 8 * NOTE_FLUSH_RETRY_MS);
+  later(8 * NOTE_FLUSH_RETRY_MS);
+  loopPass();
+  CHECK(gRenames == 3 && notecard.sent.empty() && gNoteFlushRetryMs == 16 * NOTE_FLUSH_RETRY_MS);
+  later(NOTE_FLUSH_RETRY_MS);
+  note(3);
+  later(NOTE_FLUSH_RETRY_MS);
+  loopPass();
+  CHECK(order() == "3" && gRenames == 4 && files(refusedLine(1) + refusedLine(2), NONE));
+  // A note while a pass is due and not made yet (here the Notecard is away) leaves it due.
+  clean("12 a note while a pass is overdue leaves it due");
+  note(1);
+  gNotecardAvailable = false;
+  later(NOTE_FLUSH_RETRY_MS);
+  loopPass();
+  later(1000);
+  note(2);
+  gNotecardAvailable = true;
+  loopPass();
+  CHECK(order() == "1 2" && files(NONE, NONE) && gNoteFlushRetryMs == 0);
+
+  // A note that cannot be added: the notes that were there wait (here in a .tmp that was all there
+  // was, and cannot go into the buffer's place while renames fail).
+  clean("12 a note that cannot be added: the notes in the .tmp wait");
+  put(TMP, line(1) + line(2));
+  gRenamesFail = true;
+  note(3);
+  CHECK(files(NONE, line(1) + line(2)) && gNoteFlushRetryMs == NOTE_FLUSH_RETRY_MS);
+  later(NOTE_FLUSH_RETRY_MS);
+  loopPass();
+  // ... the .tmp still cannot go into place: no pass is made, and the next is due twice as long after.
+  CHECK(notecard.sent.empty() && files(NONE, line(1) + line(2)) && gNoteFlushHoldMs == 0 &&
+        gNoteFlushRetryMs == 2 * NOTE_FLUSH_RETRY_MS && !printed("next flush"));
+  gRenamesFail = false;
+  {
+    const int callsBefore = gFileCalls;
+    later(2 * NOTE_FLUSH_RETRY_MS - 1);
+    loopPass();
+    CHECK(notecard.sent.empty() && gFileCalls == callsBefore);
+  }
+  later(1);
+  loopPass();
+  CHECK(order() == "1 2" && files(NONE, NONE) && gNoteFlushRetryMs == 0);
+
+  // More notes than one pass sends: a pass every NOTE_FLUSH_RETRY_MS until they have all gone,
+  clean("12 more notes than one pass sends");
+  for (int i = 1; i <= 45; ++i) note(i);
+  later(NOTE_FLUSH_RETRY_MS);
+  loopPass();
+  CHECK(notecard.sent.size() == 20 && gNoteFlushRetryMs == NOTE_FLUSH_RETRY_MS);
+  later(NOTE_FLUSH_RETRY_MS - 1);
+  loopPass();
+  CHECK(notecard.sent.size() == 20);
+  later(1);
+  loopPass();
+  CHECK(notecard.sent.size() == 40);
+  later(NOTE_FLUSH_RETRY_MS);
+  loopPass();
+  {
+    std::string all;
+    for (int i = 1; i <= 45; ++i) all += (i > 1 ? " " : "") + std::to_string(i);
+    CHECK(order() == all && files(NONE, NONE) && gNoteFlushRetryMs == 0 && gRenames == 2);
+  }
+  // ... but where the Notecard took none of them, whichever way it refused them, the pass sent none:
+  // the next is due twice as long after (the notes it did not get to are no note that went),
+  for (int how = 0; how < 3; ++how) {
+    clean(how == 0 ? "12 more notes than one pass sends, none taken"
+                   : how == 1 ? "12 more notes than one pass sends, each answered with an error"
+                              : "12 more notes than one pass sends, no request made for any");
+    for (int i = 1; i <= 25; ++i) note(i);
+    notecard.accept = 0;
+    notecard.refusal = how == 0 ? FakeNotecard::NO_ANSWER
+                                : how == 1 ? FakeNotecard::ERROR_ANSWER : FakeNotecard::NO_REQUEST;
+    later(NOTE_FLUSH_RETRY_MS);
+    loopPass();
+    CHECK(gRenames == 1 && notecard.sent.empty() && gNoteFlushRetryMs == 2 * NOTE_FLUSH_RETRY_MS);
+  }
+  // ... and where it took some, the next is due NOTE_FLUSH_RETRY_MS after, and the time it doubles
+  // from stays as it is (here a note it refuses is the first, and the retry has grown).
+  clean("12 a pass that sends notes and stops at its limit");
+  refusedNote(1);
+  later(NOTE_FLUSH_RETRY_MS);
+  loopPass();
+  later(2 * NOTE_FLUSH_RETRY_MS);
+  loopPass();
+  CHECK(gRenames == 2 && gNoteFlushRetryMs == 4 * NOTE_FLUSH_RETRY_MS);
+  for (int i = 2; i <= 26; ++i) note(i);
+  later(NOTE_FLUSH_RETRY_MS);
+  loopPass();
+  {
+    std::string first;
+    for (int i = 2; i <= 20; ++i) first += (i > 2 ? " " : "") + std::to_string(i);
+    CHECK(order() == first && gRenames == 3 && gNoteFlushRetryMs == 4 * NOTE_FLUSH_RETRY_MS &&
+          millis() - gNoteFlushRetryFromMillis == 3 * NOTE_FLUSH_RETRY_MS);
+  }
+  later(NOTE_FLUSH_RETRY_MS);
+  loopPass();
+  {
+    std::string all;
+    for (int i = 2; i <= 26; ++i) all += (i > 2 ? " " : "") + std::to_string(i);
+    CHECK(order() == all && gRenames == 4 && files(refusedLine(1), NONE) &&
+          gNoteFlushRetryMs == 8 * NOTE_FLUSH_RETRY_MS);
+  }
+
+  // A note the Notecard keeps refusing: each pass that sends none makes the next due twice as long
+  // after, up to NOTE_FLUSH_RETRY_MAX_MS. No pass failed: there is no wait, nothing is given up,
+  // and nothing is printed of a next flush.
+  clean("12 a note the Notecard keeps refusing");
+  note(1);
+  notecard.accept = 0;
+  {
+    unsigned long retry = NOTE_FLUSH_RETRY_MS;
+    for (int pass = 1; pass <= 12; ++pass) {
+      later(retry - 1);
+      loopPass();
+      CHECK(gRenames == pass - 1);
+      later(1);
+      loopPass();
+      CHECK(gRenames == pass && notecard.sent.empty());
+      retry = nextWait(retry);
+      CHECK(gNoteFlushRetryMs == retry);
+    }
+    CHECK(retry == NOTE_FLUSH_RETRY_MAX_MS);
+  }
+  CHECK(files(line(1), NONE) && gNoteFlushHoldMs == 0);
+  CHECK(!printed("next flush") && !printed("given up") && !printed("buffer kept"));
+  // ... a note that comes leaves the retry at its longest, and a publish flushes all the same: the
+  // retry holds no flush back,
+  later(NOTE_FLUSH_RETRY_MAX_MS / 2);
+  note(2);
+  CHECK(gNoteFlushRetryMs == NOTE_FLUSH_RETRY_MAX_MS);
+  flush();
+  CHECK(gRenames == 13 && notecard.sent.empty() && files(line(1) + line(2), NONE));
+  later(NOTE_FLUSH_RETRY_MAX_MS - 1);
+  loopPass();
+  CHECK(gRenames == 13);
+  // ... a pass that fails then starts the wait at NOTE_FLUSH_RETRY_MS and gives nothing up: the
+  // time the retry has reached tells of no pass that failed,
+  later(1);
+  notecard.accept = 1000000;
+  gLogReadsFailAfter = 0;
+  loopPass();
+  gLogReadsFailAfter = -1;
+  CHECK(notecard.sent.empty() && gRenames == 13 && files(line(1) + line(2), NONE));
+  CHECK(gNoteFlushHoldMs == NOTE_FLUSH_RETRY_MS && printed(nextFlushIn(NOTE_FLUSH_RETRY_MS)) &&
+        printed("buffer kept") && !printed("given up"));
+  // ... the pass after the wait, which sends none, leaves the retry at its longest,
+  later(NOTE_FLUSH_RETRY_MS);
+  notecard.accept = 0;
+  loopPass();
+  CHECK(gRenames == 14 && notecard.sent.empty() && files(line(1) + line(2), NONE) && gNoteFlushHoldMs == 0 &&
+        gNoteFlushRetryMs == NOTE_FLUSH_RETRY_MAX_MS);
+  // ... and so does a pass that sends a note and leaves one the Notecard refused: the note that is
+  // left is a refused one.
+  later(NOTE_FLUSH_RETRY_MAX_MS);
+  notecard.accept = 1;
+  loopPass();
+  CHECK(order() == "1" && files(line(2), NONE) && gNoteFlushHoldMs == 0 &&
+        gNoteFlushRetryMs == NOTE_FLUSH_RETRY_MAX_MS);
+  notecard.accept = 1000000;
+  later(NOTE_FLUSH_RETRY_MAX_MS - 1);
+  loopPass();
+  CHECK(order() == "1");
+  later(1);
+  loopPass();
+  CHECK(order() == "1 2" && files(NONE, NONE) && gNoteFlushRetryMs == 0);
+  // The Notecard refuses a note in its other ways as well (an answer that names an error, or no
+  // request for it): the next pass is due twice as long after, as for a note with no answer.
+  for (int how = 0; how < 2; ++how) {
+    clean(how == 0 ? "12 a note answered with an error, again and again"
+                   : "12 a note for which no request can be made, again and again");
+    note(1);
+    notecard.accept = 0;
+    notecard.refusal = how == 0 ? FakeNotecard::ERROR_ANSWER : FakeNotecard::NO_REQUEST;
+    later(NOTE_FLUSH_RETRY_MS);
+    loopPass();
+    CHECK(gRenames == 1 && notecard.sent.empty() && gNoteFlushRetryMs == 2 * NOTE_FLUSH_RETRY_MS);
+    later(2 * NOTE_FLUSH_RETRY_MS - 1);
+    loopPass();
+    CHECK(gRenames == 1);
+    later(1);
+    loopPass();
+    CHECK(gRenames == 2 && notecard.sent.empty() && files(line(1), NONE) &&
+          gNoteFlushRetryMs == 4 * NOTE_FLUSH_RETRY_MS);
+  }
+  // A pass that fails leaves the retry as it was: the pass after the wait, which sends none, makes
+  // the next due twice as long as the time before the failure.
+  clean("12 a pass that fails leaves the retry as it was");
+  note(1);
+  note(2);
+  notecard.accept = 0;
+  later(NOTE_FLUSH_RETRY_MS);
+  loopPass();
+  CHECK(gRenames == 1 && gNoteFlushRetryMs == 2 * NOTE_FLUSH_RETRY_MS);
+  gTmpCloseFails = true;
+  flush();
+  gTmpCloseFails = false;
+  CHECK(gRenames == 1 && printed("buffer kept") && gNoteFlushHoldMs == NOTE_FLUSH_RETRY_MS &&
+        gNoteFlushRetryMs == 2 * NOTE_FLUSH_RETRY_MS);
+  later(NOTE_FLUSH_RETRY_MS);
+  loopPass();
+  CHECK(gRenames == 2 && gNoteFlushHoldMs == 0 && gNoteFlushRetryMs == 4 * NOTE_FLUSH_RETRY_MS);
+  notecard.accept = 1000000;
+  later(4 * NOTE_FLUSH_RETRY_MS - 1);
+  loopPass();
+  CHECK(notecard.sent.empty());
+  later(1);
+  loopPass();
+  CHECK(order() == "1 2" && files(NONE, NONE));
+  // ... and so do a pass that failed and a flush after its wait that could not make its pass: here
+  // the retry stays due NOTE_FLUSH_RETRY_MS after the notes.
+  clean("12 a failed pass and a flush that made none leave the retry as it was");
+  note(1);
+  note(2);
+  {
+    const unsigned long notedAt = hostMillis;
+    notecard.accept = 1;
+    gTmpCloseFails = true;
+    flush();
+    gTmpCloseFails = false;
+    notecard.accept = 1000000;
+    CHECK(order() == "1" && gNoteFlushHoldMs == NOTE_FLUSH_RETRY_MS &&
+          gNoteFlushRetryMs == NOTE_FLUSH_RETRY_MS && gNoteFlushRetryFromMillis == notedAt);
+    later(NOTE_FLUSH_RETRY_MS);
+    gFopenFails = P_LOG;
+    flush();
+    gFopenFails.clear();
+    CHECK(order() == "1" && gNoteFlushHoldMs == NOTE_FLUSH_RETRY_MS &&
+          gNoteFlushRetryMs == NOTE_FLUSH_RETRY_MS && gNoteFlushRetryFromMillis == notedAt);
+  }
+  later(NOTE_FLUSH_RETRY_MS);
+  loopPass();
+  CHECK(order() == "1 1 2" && files(NONE, NONE) && gNoteFlushHoldMs == 0 && gNoteFlushRetryMs == 0);
+  // ... and what a note brought forward: the pass after the wait is the pass after the note, and
+  // where it sends none, notes bring passes forward no more,
+  clean("12 a failed pass and a flush that made none leave what a note brought forward");
+  refusedNote(1);
+  later(NOTE_FLUSH_RETRY_MS);
+  loopPass();
+  later(2 * NOTE_FLUSH_RETRY_MS);
+  loopPass();
+  later(NOTE_FLUSH_RETRY_MS);
+  refusedNote(2);  // the pass was due 3 * NOTE_FLUSH_RETRY_MS from now
+  later(NOTE_FLUSH_RETRY_MS);
+  gTmpCloseFails = true;
+  loopPass();
+  gTmpCloseFails = false;
+  CHECK(gRenames == 2 && printed("buffer kept") && gNoteFlushHoldMs == NOTE_FLUSH_RETRY_MS);
+  later(NOTE_FLUSH_RETRY_MS);
+  gFopenFails = P_LOG;
+  loopPass();
+  gFopenFails.clear();
+  CHECK(gRenames == 2 && gNoteFlushHoldMs == NOTE_FLUSH_RETRY_MS);
+  later(NOTE_FLUSH_RETRY_MS);
+  loopPass();
+  CHECK(gRenames == 3 && gNoteFlushHoldMs == 0 && notecard.sent.empty() &&
+        gNoteFlushRetryMs == 8 * NOTE_FLUSH_RETRY_MS);
+  later(NOTE_FLUSH_RETRY_MS);
+  note(3);
+  {
+    const int callsBefore = gFileCalls;
+    later(7 * NOTE_FLUSH_RETRY_MS - 1);
+    loopPass();
+    CHECK(gFileCalls == callsBefore && notecard.sent.empty());
+  }
+  later(1);
+  loopPass();
+  CHECK(order() == "3" && gRenames == 4);
+  // ... and a pass that fails after it sent a note does not end the pause: here after a start,
+  // where the pass after its wait sends none.
+  clean("12 a pass that fails after it sent a note leaves the pause as it was");
+  start();
+  note(1);
+  later(NOTE_FLUSH_RETRY_START_MS);
+  gRemovesFail = true;
+  loopPass();
+  gRemovesFail = false;
+  CHECK(order() == "1" && gNoteFlushHoldMs == NOTE_FLUSH_RETRY_MS &&
+        gNoteFlushRetryMs == NOTE_FLUSH_RETRY_START_MS);
+  notecard.accept = 0;
+  later(NOTE_FLUSH_RETRY_MS);
+  loopPass();
+  CHECK(order() == "1" && gRenames == 1 && gNoteFlushHoldMs == 0 &&
+        gNoteFlushRetryMs == 2 * NOTE_FLUSH_RETRY_START_MS);
+  notecard.accept = 1000000;
+  later(NOTE_FLUSH_RETRY_MS);
+  note(2);
+  {
+    const int callsBefore = gFileCalls;
+    later(2 * NOTE_FLUSH_RETRY_START_MS - NOTE_FLUSH_RETRY_MS - 1);
+    loopPass();
+    CHECK(gFileCalls == callsBefore && order() == "1");
+  }
+  later(1);
+  loopPass();
+  CHECK(order() == "1 1 2" && files(NONE, NONE));
+  // Over ten days loop() rewrites the buffer for such a note 17 times (passes at 5, 15, 35, 75,
+  // 155, 315, 635, 1275 and 2555 minutes, then once a day): every rewrite wears the flash.
+  clean("12 ten days of a note the Notecard refuses");
+  note(1);
+  notecard.accept = 0;
+  for (int minute = 1; minute <= 10 * 24 * 60; ++minute) {
+    later(60000UL);
+    loopPass();
+  }
+  CHECK(gRenames == 17 && notecard.sent.empty() && files(line(1), NONE) && gNoteFlushHoldMs == 0);
+  // ... and as often where the Notecard refuses every note as it comes (here with an answer that
+  // names an error, while it is still taken to be there), a note every 30 minutes.
+  clean("12 ten days of notes the Notecard refuses as they come");
+  notecard.accept = 0;
+  notecard.refusal = FakeNotecard::ERROR_ANSWER;
+  note(0);
+  for (int minute = 1; minute <= 10 * 24 * 60; ++minute) {
+    later(60000UL);
+    if (minute % 30 == 0) note(minute / 30);
+    loopPass();
+  }
+  CHECK(gRenames == 17 && notecard.sent.empty() && gNoteFlushHoldMs == 0 &&
+        gNoteFlushRetryMs == NOTE_FLUSH_RETRY_MAX_MS);
+  // ... and 13 times where it is buffered in the hour after a start: its passes double from
+  // NOTE_FLUSH_RETRY_START_MS.
+  clean("12 ten days of a note the Notecard refuses, buffered in the hour after a start");
+  start();
+  later(10 * 60000UL);
+  notecard.accept = 0;
+  note(1);
+  for (int minute = 1; minute <= 10 * 24 * 60; ++minute) {
+    later(60000UL);
+    loopPass();
+  }
+  CHECK(gRenames == 13 && notecard.sent.empty() && files(line(1), NONE));
+  // A give-up at the longest wait that keeps a note (the Notecard refused it): the note waits for
+  // loop()'s retry, which comes with no publish.
+  clean("12 a give-up that keeps a note: loop() sends it");
+  threeNotesAtTheLongestWait();
+  notecard.accept = 0;
+  gLogReadsFailAfter = 1;
+  flush();
+  gLogReadsFailAfter = -1;
+  CHECK(files(line(1), NONE) && printed("the notes it lacks are given up") && gNoteFlushHoldMs == 0);
+  CHECK(gNoteFlushRetryMs == 2 * NOTE_FLUSH_RETRY_MS);
+  notecard.accept = 1000000;
+  later(2 * NOTE_FLUSH_RETRY_MS);
+  loopPass();
+  CHECK(order() == "1" && files(NONE, NONE) && gNoteFlushRetryMs == 0);
+
+  // A flush that could not make its pass, with no wait: the next pass is due as after one that
+  // sent no note, and loop() asks nothing before. Here the buffer does not open, the rewrite does
+  // not open, or the look at the buffer fails twice (see tankalarm_posix_put_tmp_in_place()).
+  for (int how = 0; how < 3; ++how) {
+    clean(how == 0 ? "12 no pass: the buffer does not open"
+                   : how == 1 ? "12 no pass: the rewrite does not open" : "12 no pass: the look at the buffer fails");
+    note(1);
+    later(NOTE_FLUSH_RETRY_MS);
+    if (how == 0) gFopenFails = P_LOG;
+    if (how == 1) gFopenFails = P_TMP;
+    if (how == 2) {
+      gStatFails = P_LOG;
+      gStatFailsTimes = 2;
+    }
+    loopPass();
+    gFopenFails.clear();
+    CHECK(gStatFails.empty() && notecard.sent.empty() && files(line(1), NONE));
+    CHECK(gNoteFlushHoldMs == 0 && gNoteFlushRetryMs == 2 * NOTE_FLUSH_RETRY_MS && !printed("next flush"));
+    {
+      const int callsBefore = gFileCalls;
+      later(2 * NOTE_FLUSH_RETRY_MS - 1);
+      loopPass();
+      CHECK(notecard.sent.empty() && gFileCalls == callsBefore);
+    }
+    later(1);
+    loopPass();
+    CHECK(order() == "1" && files(NONE, NONE) && gNoteFlushRetryMs == 0);
+  }
+  // ... where none was due (here a buffer that was there all along, which an open had said was not,
+  // so that the client knew of no note), the next is due NOTE_FLUSH_RETRY_MS after it,
+  clean("12 no pass where no retry was due");
+  put(LOG, line(1));
+  gFopenFails = P_LOG;
+  flush();
+  gFopenFails.clear();
+  CHECK(notecard.sent.empty() && gNoteFlushHoldMs == 0 && gNoteFlushRetryMs == NOTE_FLUSH_RETRY_MS);
+  later(NOTE_FLUSH_RETRY_MS - 1);
+  loopPass();
+  CHECK(notecard.sent.empty());
+  later(1);
+  loopPass();
+  CHECK(order() == "1" && files(NONE, NONE) && gNoteFlushRetryMs == 0);
+  // ... as it is where no note waits and a publish's flush cannot look at the buffer,
+  clean("12 no pass where no note waits: the look at the buffer fails");
+  gStatFails = P_LOG;
+  gStatFailsTimes = 2;
+  flush();
+  CHECK(gStatFails.empty() && notecard.sent.empty() && files(NONE, NONE));
+  CHECK(gNoteFlushRetryMs == NOTE_FLUSH_RETRY_MS && gNoteFlushHoldMs == 0 &&
+        gNoteFlushRetryFromMillis == hostMillis);
+  later(NOTE_FLUSH_RETRY_MS);
+  loopPass();
+  CHECK(gNoteFlushRetryMs == 0 && gNoteFlushHoldMs == 0 && files(NONE, NONE));
+  // ... and where the wait after a pass that failed is over, a flush that could not make its pass
+  // starts that wait again, as long as before: the flush a publish makes as well as loop()'s,
+  clean("12 a publish flush after the wait, and the buffer does not open");
+  note(1);
+  note(2);
+  notecard.accept = 1;
+  gTmpCloseFails = true;
+  flush();
+  gTmpCloseFails = false;
+  notecard.accept = 1000000;
+  later(NOTE_FLUSH_RETRY_MS);
+  gFopenFails = P_LOG;
+  flush();
+  gFopenFails.clear();
+  CHECK(order() == "1" && gNoteFlushHoldMs == NOTE_FLUSH_RETRY_MS && !printed(nextFlushIn(2 * NOTE_FLUSH_RETRY_MS)));
+  {
+    const int callsBefore = gFileCalls;
+    later(NOTE_FLUSH_RETRY_MS - 1);
+    loopPass();
+    CHECK(order() == "1" && gFileCalls == callsBefore);
+  }
+  later(1);
+  loopPass();
+  CHECK(order() == "1 1 2" && files(NONE, NONE) && gNoteFlushHoldMs == 0 && gNoteFlushRetryMs == 0);
+  // ... and at the longest wait as well: it starts again as long as before, the longest.
+  clean("12 the longest wait, and the buffer does not open");
+  threeNotesAtTheLongestWait();
+  notecard.accept = 1000000;
+  gFopenFails = P_LOG;
+  loopPass();
+  gFopenFails.clear();
+  CHECK(notecard.sent.empty() && gNoteFlushHoldMs == NOTE_FLUSH_RETRY_MAX_MS);
+  later(NOTE_FLUSH_RETRY_MAX_MS - 1);
+  loopPass();
+  CHECK(notecard.sent.empty());
+  later(1);
+  loopPass();
+  CHECK(order() == "1 2 3" && files(NONE, NONE));
+  // A flush that could not make its pass leaves notes as they were: after a start they bring no
+  // pass forward,
+  clean("12 no pass after a start: notes still bring no pass forward");
+  start();
+  note(1);
+  later(NOTE_FLUSH_RETRY_START_MS);
+  gFopenFails = P_LOG;
+  loopPass();
+  gFopenFails.clear();
+  CHECK(notecard.sent.empty() && gNoteFlushRetryMs == 2 * NOTE_FLUSH_RETRY_START_MS);
+  later(NOTE_FLUSH_RETRY_MS);
+  note(2);
+  {
+    const int callsBefore = gFileCalls;
+    later(2 * NOTE_FLUSH_RETRY_START_MS - NOTE_FLUSH_RETRY_MS - 1);
+    loopPass();
+    CHECK(notecard.sent.empty() && gFileCalls == callsBefore);
+  }
+  later(1);
+  loopPass();
+  CHECK(order() == "1 2" && files(NONE, NONE));
+  // ... and where they bring passes forward, they still do.
+  clean("12 no pass where notes bring passes forward: they still do");
+  refusedNote(1);
+  later(NOTE_FLUSH_RETRY_MS);
+  loopPass();
+  later(2 * NOTE_FLUSH_RETRY_MS);
+  loopPass();
+  gFopenFails = P_LOG;
+  flush();
+  gFopenFails.clear();
+  CHECK(gRenames == 2 && gNoteFlushHoldMs == 0 && gNoteFlushRetryMs == 8 * NOTE_FLUSH_RETRY_MS);
+  later(NOTE_FLUSH_RETRY_MS);
+  note(2);
+  later(NOTE_FLUSH_RETRY_MS);
+  loopPass();
+  CHECK(order() == "2" && gRenames == 3);
+
+  // The wait after a pass that failed holds the retry back: here the retry for the notes is due
+  // half way through it.
+  clean("12 the wait after a pass that failed holds the retry back");
+  note(1);
+  note(2);
+  later(NOTE_FLUSH_RETRY_MS / 2);
+  notecard.accept = 1;
+  gTmpCloseFails = true;
+  flush();
+  gTmpCloseFails = false;
+  notecard.accept = 1000000;
+  CHECK(order() == "1" && gNoteFlushHoldMs == NOTE_FLUSH_RETRY_MS);
+  {
+    const int callsBefore = gFileCalls;
+    later(NOTE_FLUSH_RETRY_MS / 2);
+    loopPass();
+    later(NOTE_FLUSH_RETRY_MS / 2 - 1);
+    loopPass();
+    CHECK(order() == "1" && gFileCalls == callsBefore);
+  }
+  later(1);
+  loopPass();
+  CHECK(order() == "1 1 2" && files(NONE, NONE) && gNoteFlushHoldMs == 0 && gNoteFlushRetryMs == 0);
+
+  // A start: nothing in memory tells of notes buffered before it, so loop() makes a pass
+  // NOTE_FLUSH_RETRY_START_MS after it, an hour,
+  clean("12 a start with notes buffered before it");
+  CHECK(NOTE_FLUSH_RETRY_START_MS == 60UL * 60UL * 1000UL);
+  note(1);
+  note(2);
+  start();
+  {
+    const int callsBefore = gFileCalls;
+    later(NOTE_FLUSH_RETRY_START_MS - 1);
+    loopPass();
+    CHECK(notecard.sent.empty() && gFileCalls == callsBefore);
+  }
+  later(1);
+  loopPass();
+  CHECK(order() == "1 2" && files(NONE, NONE) && gNoteFlushRetryMs == 0);
+  // ... where there are none, that pass finds no buffer, and loop() asks nothing more,
+  clean("12 a start with no note buffered");
+  start();
+  later(NOTE_FLUSH_RETRY_START_MS);
+  {
+    const int callsBefore = gFileCalls;
+    loopPass();
+    CHECK(gFileCalls > callsBefore && gNoteFlushRetryMs == 0 && gNoteFlushHoldMs == 0);
+  }
+  {
+    const int callsBefore = gFileCalls;
+    later(NOTE_FLUSH_RETRY_MAX_MS);
+    loopPass();
+    CHECK(gFileCalls == callsBefore && notecard.sent.empty() && files(NONE, NONE));
+  }
+  // ... nor where the client has no file system (its mount failed at the start): the pass due then
+  // ends the retry, and loop() asks nothing more,
+  clean("12 a start with no file system");
+  start();
+  mbedFS = nullptr;
+  later(NOTE_FLUSH_RETRY_START_MS);
+  {
+    const int callsBefore = gFileCalls;
+    loopPass();
+    CHECK(gFileCalls == callsBefore && gNoteFlushRetryMs == 0 && gNoteFlushHoldMs == 0);
+  }
+  mbedFS = &gFsToken;
+  // ... and a client that restarts more often makes no such pass: here a note the Notecard refuses,
+  // and a start every 59 minutes for a day.
+  clean("12 a client that keeps restarting");
+  refusedNote(1);
+  start();
+  for (int minute = 1; minute <= 24 * 60; ++minute) {
+    later(60000UL);
+    if (minute % 59 == 0) start();
+    loopPass();
+  }
+  CHECK(gRenames == 0 && notecard.sent.empty() && files(refusedLine(1), NONE));
+  // ... nor one that buffers a note at each start that the Notecard refuses: notes bring no pass
+  // forward after a start, until a pass sends one or no note waits,
+  clean("12 a client that keeps restarting, with a note at each start that is refused");
+  notecard.accept = 0;
+  start();
+  note(0);
+  for (int minute = 1; minute <= 24 * 60; ++minute) {
+    later(60000UL);
+    if (minute % 59 == 0) {
+      start();
+      note(minute / 59);
+    }
+    loopPass();
+  }
+  CHECK(gRenames == 0 && notecard.sent.empty());
+  // ... and where it restarts less often, it makes the pass each start makes, and no other: once an
+  // hour at most.
+  clean("12 a client that restarts every 61 minutes, with a note at each start that is refused");
+  notecard.accept = 0;
+  start();
+  note(0);
+  for (int minute = 1; minute <= 24 * 60; ++minute) {
+    later(60000UL);
+    if (minute % 61 == 0) {
+      start();
+      note(minute / 61);
+    }
+    loopPass();
+  }
+  CHECK(gRenames == 23 && notecard.sent.empty());
+  // Where no note waits, notes bring passes forward again: here after a start whose pass finds no
+  // buffer, or leaves no note (the buffer held only a line that is no note).
+  for (int how = 0; how < 2; ++how) {
+    clean(how == 0 ? "12 a start whose pass finds no buffer: notes bring passes forward again"
+                   : "12 a start whose pass leaves no note: notes bring passes forward again");
+    start();
+    if (how == 1) put(LOG, "no note\n");
+    later(NOTE_FLUSH_RETRY_START_MS);
+    loopPass();
+    CHECK(files(NONE, NONE) && notecard.sent.empty() && gNoteFlushRetryMs == 0);
+    refusedNote(1);
+    later(NOTE_FLUSH_RETRY_MS);
+    loopPass();
+    later(2 * NOTE_FLUSH_RETRY_MS);
+    loopPass();
+    CHECK(gRenames == 2 && gNoteFlushRetryMs == 4 * NOTE_FLUSH_RETRY_MS);
+    later(NOTE_FLUSH_RETRY_MS);
+    note(2);  // the pass was due 3 * NOTE_FLUSH_RETRY_MS from now
+    later(NOTE_FLUSH_RETRY_MS);
+    loopPass();
+    CHECK(order() == "2" && gRenames == 3 && files(refusedLine(1), NONE));
+  }
+  // So they do after a pass that sends notes: here one that stops at its limit, also where the
+  // pass after it sends none.
+  clean("12 a start whose pass stops at its limit: notes bring passes forward again");
+  start();
+  for (int i = 1; i <= 25; ++i) note(i);
+  later(NOTE_FLUSH_RETRY_START_MS);
+  loopPass();
+  CHECK(notecard.sent.size() == 20 && gNoteFlushRetryMs == NOTE_FLUSH_RETRY_START_MS);
+  notecard.accept = 0;
+  later(NOTE_FLUSH_RETRY_MS);
+  loopPass();
+  CHECK(notecard.sent.size() == 20 && gNoteFlushRetryMs == 2 * NOTE_FLUSH_RETRY_START_MS);
+  notecard.accept = 1000000;
+  later(NOTE_FLUSH_RETRY_MS);
+  note(26);
+  later(NOTE_FLUSH_RETRY_MS);
+  loopPass();
+  CHECK(notecard.sent.size() == 26 && files(NONE, NONE));
+
+  // The retry counts its time across the wrap of millis() as well,
+  clean("12 the retry across the wrap of millis()");
+  hostMillis = ~0UL - NOTE_FLUSH_RETRY_MS / 2;
+  note(1);
+  loopPass();
+  later(NOTE_FLUSH_RETRY_MS - 1);
+  CHECK(millis() < NOTE_FLUSH_RETRY_MS);  // the clock has wrapped
+  loopPass();
+  CHECK(notecard.sent.empty());
+  later(1);
+  loopPass();
+  CHECK(order() == "1" && files(NONE, NONE));
+  // ... and so does a note that brings the pass forward.
+  clean("12 a note brings the pass forward across the wrap of millis()");
+  hostMillis = ~0UL - 10 * NOTE_FLUSH_RETRY_MS;
+  refusedNote(1);
+  later(NOTE_FLUSH_RETRY_MS);
+  loopPass();
+  later(2 * NOTE_FLUSH_RETRY_MS);
+  loopPass();
+  later(4 * NOTE_FLUSH_RETRY_MS);
+  loopPass();
+  CHECK(gRenames == 3 && gNoteFlushRetryMs == 8 * NOTE_FLUSH_RETRY_MS);
+  later(4 * NOTE_FLUSH_RETRY_MS);
+  CHECK(millis() < NOTE_FLUSH_RETRY_MS);  // the clock has wrapped
+  note(2);
+  later(NOTE_FLUSH_RETRY_MS - 1);
+  loopPass();
+  CHECK(gRenames == 3 && notecard.sent.empty());
+  later(1);
+  loopPass();
+  CHECK(order() == "2" && gRenames == 4 && files(refusedLine(1), NONE));
+  // ... and a note that comes before the wrap brings forward a pass that is due after it.
+  clean("12 a note before the wrap of millis() brings forward a pass due after it");
+  hostMillis = ~0UL - 10 * NOTE_FLUSH_RETRY_MS;
+  refusedNote(1);
+  later(NOTE_FLUSH_RETRY_MS);
+  loopPass();
+  later(2 * NOTE_FLUSH_RETRY_MS);
+  loopPass();
+  later(4 * NOTE_FLUSH_RETRY_MS);
+  loopPass();
+  CHECK(gRenames == 3 && gNoteFlushRetryMs == 8 * NOTE_FLUSH_RETRY_MS);
+  later(NOTE_FLUSH_RETRY_MS);
+  CHECK(millis() > ~0UL - 3 * NOTE_FLUSH_RETRY_MS);  // the clock has not wrapped; the pass is due after it has
+  note(2);
+  later(NOTE_FLUSH_RETRY_MS - 1);
+  loopPass();
+  CHECK(gRenames == 3 && notecard.sent.empty());
+  later(1);
+  loopPass();
+  CHECK(order() == "2" && gRenames == 4 && files(refusedLine(1), NONE));
+
+  // Without the Notecard loop() makes no pass, and the pass stays due however long the Notecard is
+  // away: the time since the retry was set grows no further (on the client millis() starts again
+  // from 0 after 49.7 days, and a pass due for longer would seem to wait again). It is made as soon
+  // as the Notecard is back.
+  clean("12 the retry while the Notecard is away");
+  note(1);
+  gNotecardAvailable = false;
+  {
+    const int callsBefore = gFileCalls;
+    later(NOTE_FLUSH_RETRY_MS);
+    loopPass();
+    later(NOTE_FLUSH_RETRY_MAX_MS);
+    loopPass();
+    CHECK(notecard.sent.empty() && gFileCalls == callsBefore && gNoteFlushRetryMs == NOTE_FLUSH_RETRY_MS);
+    CHECK(millis() - gNoteFlushRetryFromMillis == NOTE_FLUSH_RETRY_MS);
+  }
+  gNotecardAvailable = true;
+  loopPass();
+  CHECK(order() == "1" && files(NONE, NONE));
+  // ... while one that is not due yet when the Notecard goes away keeps its time: the Notecard's
+  // return (here by a way that makes no flush) brings it no nearer.
+  clean("12 a retry not due yet while the Notecard is away");
+  refusedNote(1);
+  later(NOTE_FLUSH_RETRY_MS);
+  loopPass();
+  CHECK(gRenames == 1 && notecard.sent.empty() && gNoteFlushRetryMs == 2 * NOTE_FLUSH_RETRY_MS);
+  gNotecardAvailable = false;
+  later(NOTE_FLUSH_RETRY_MS);
+  loopPass();
+  gNotecardAvailable = true;
+  loopPass();
+  later(NOTE_FLUSH_RETRY_MS - 1);
+  loopPass();
+  CHECK(gRenames == 1);
+  later(1);
+  loopPass();
+  CHECK(gRenames == 2 && gNoteFlushRetryMs == 4 * NOTE_FLUSH_RETRY_MS);
+  // So does a wait after a pass that failed, once it is over: the flush the Notecard's return makes
+  // is not held back either.
+  clean("12 a wait that ends while the Notecard is away stays over");
+  note(1);
+  note(2);
+  notecard.accept = 1;
+  gTmpCloseFails = true;
+  flush();
+  gTmpCloseFails = false;
+  notecard.accept = 1000000;
+  CHECK(order() == "1" && gNoteFlushHoldMs == NOTE_FLUSH_RETRY_MS);
+  gNotecardAvailable = false;
+  {
+    const int callsBefore = gFileCalls;
+    later(NOTE_FLUSH_RETRY_MS);
+    loopPass();
+    later(NOTE_FLUSH_RETRY_MAX_MS);
+    loopPass();
+    CHECK(order() == "1" && gFileCalls == callsBefore && gNoteFlushHoldMs == NOTE_FLUSH_RETRY_MS);
+    CHECK(millis() - gNoteFlushFailedMillis == NOTE_FLUSH_RETRY_MS);
+  }
+  gNotecardAvailable = true;
+  flush();
+  CHECK(order() == "1 1 2" && files(NONE, NONE) && gNoteFlushHoldMs == 0 && gNoteFlushRetryMs == 0);
+  // ... while one that is not over yet when the Notecard goes away runs on: it holds back the flush
+  // that the Notecard's return makes.
+  clean("12 a wait not over yet while the Notecard is away");
+  note(1);
+  note(2);
+  notecard.accept = 1;
+  gTmpCloseFails = true;
+  flush();
+  gTmpCloseFails = false;
+  notecard.accept = 1000000;
+  CHECK(order() == "1" && gNoteFlushHoldMs == NOTE_FLUSH_RETRY_MS);
+  gNotecardAvailable = false;
+  later(NOTE_FLUSH_RETRY_MS / 2);
+  loopPass();
+  gNotecardAvailable = true;
+  flush();
+  CHECK(order() == "1" && gNoteFlushHoldMs == NOTE_FLUSH_RETRY_MS);
+  later(NOTE_FLUSH_RETRY_MS / 2 - 1);
+  loopPass();
+  CHECK(order() == "1");
+  later(1);
+  loopPass();
+  CHECK(order() == "1 1 2" && files(NONE, NONE));
+
+  // 13. Whatever happened above, the firmware never read a pending_notes.tmp, never wrote one
   //     while there was no buffer beside it, started no new buffer beside a .tmp that was all
   //     there was, renamed nothing but the .tmp into the buffer's place,
   //     a start opened no buffer and removed no .tmp that was all there was, no call read the

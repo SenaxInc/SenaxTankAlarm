@@ -1,5 +1,6 @@
 # Host tests for the client's note buffer: bufferNoteForRetry(), flushBufferedNotes() with
-# flushBufferedNotesAfterWait() (loop()'s flush once a wait is over), and pruneNoteBufferIfNeeded() in
+# flushBufferedNotesAfterWait() (loop()'s flush once a wait is over or the retry is due, with the
+# retry's helpers), and pruneNoteBufferIfNeeded() in
 # TankAlarm-112025-Client-BluesOpta/TankAlarm-112025-Client-BluesOpta.ino, with what a start does
 # for the buffer (recoverOrphanedTmpFiles()). See README.md.
 #
@@ -34,10 +35,13 @@ OPTIMIZE := -O2
 # What is lifted out of the sketch, by name. When one of these is renamed, split or moved into a
 # header, the lifting stops the build and names it: these lists then follow the sketch.
 LIFT_DEFINES   := NOTE_BUFFER_MAX_BYTES NOTE_BUFFER_MIN_HEADROOM NOTE_FLUSH_RETRY_MS \
-                  NOTE_FLUSH_RETRY_MAX_MS NOTE_REPLAY_LINE_MAX FIRMWARE_MARKER_FILE
-LIFT_VARIABLES := gNoteFlushFailedMillis gNoteFlushHoldMs
+                  NOTE_FLUSH_RETRY_MAX_MS NOTE_REPLAY_LINE_MAX FIRMWARE_MARKER_FILE \
+                  NOTE_FLUSH_RETRY_START_MS
+LIFT_VARIABLES := gNoteFlushFailedMillis gNoteFlushHoldMs gNoteFlushRetryFromMillis \
+                  gNoteFlushRetryMs gNoteFlushRetryMovedByNote gNoteFlushRetrySoonPaused
 LIFT_FUNCTIONS := recoverOrphanedTmpFiles bufferNoteForRetry readNoteBufferLine flushBufferedNotes \
-                  flushBufferedNotesAfterWait pruneNoteBufferIfNeeded
+                  flushBufferedNotesAfterWait pruneNoteBufferIfNeeded \
+                  scheduleNoteFlushRetry noteFlushRetrySoon noteFlushNotMade
 
 LIFT   := $(SUITE_DIR)/../tools/lift_from_sketch.py
 LIFTED := $(BUILD_DIR)/note_buffer_lifted.inc

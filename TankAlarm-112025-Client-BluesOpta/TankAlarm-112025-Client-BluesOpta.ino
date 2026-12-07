@@ -264,11 +264,32 @@ static inline float roundTo(float val, int decimals) { return tankalarm_roundTo(
 // every publish, the flush then waits: NOTE_FLUSH_RETRY_MS after the first such pass, twice as long
 // after each one that follows, NOTE_FLUSH_RETRY_MAX_MS at most. Once a wait is over, loop() makes
 // the next pass (flushBufferedNotesAfterWait()).
+// Notes also wait in the buffer where no pass failed: a note was buffered, a pass left some (more
+// than one pass sends, or notes the Notecard refused), a flush could not make its pass (a buffer
+// left only in its .tmp could not be put back in place, a look at the buffer failed, or it or its
+// rewrite did not open), or the client has started. loop() then makes the next pass as well
+// (scheduleNoteFlushRetry()): NOTE_FLUSH_RETRY_START_MS after a start, and otherwise twice as long
+// as the time before, NOTE_FLUSH_RETRY_MAX_MS at most. A pass that sent notes and stopped at its
+// limit brings the next to NOTE_FLUSH_RETRY_MS from then, and a note that is buffered brings it
+// there at the latest; neither makes the time the next doubles from shorter. A note does not bring
+// it forward after a start, nor where the next pass after a note brought it forward sent none (the
+// Notecard refuses notes as they come), until a pass sends one or no note waits. Every rewrite
+// wears the folder's blocks on the flash: for a note the Notecard keeps refusing, buffered where no
+// pass was due, these passes rewrite the buffer 17 times in the ten days after it where no other
+// note comes (13 where the pass a start makes is due then, more where the client starts again in
+// those days, once an hour at most where it keeps restarting), as often (once more at most) where
+// the Notecard refuses every note as it comes, and once more at most for each pass that other notes
+// bring. The flushes that a publish that goes through and the Notecard's return make, and the prune
+// of a full buffer, rewrite it as well, as they did before these passes. That retry holds no flush
+// back, and is held back by the wait above, which it leaves as it is.
 #ifndef NOTE_FLUSH_RETRY_MS
 #define NOTE_FLUSH_RETRY_MS 300000UL  // 5 minutes
 #endif
 #ifndef NOTE_FLUSH_RETRY_MAX_MS
 #define NOTE_FLUSH_RETRY_MAX_MS 86400000UL  // 24 hours
+#endif
+#ifndef NOTE_FLUSH_RETRY_START_MS
+#define NOTE_FLUSH_RETRY_START_MS 3600000UL  // 1 hour
 #endif
 
 // How often the start reads a saved configuration that is there and does not read, and how long
@@ -991,9 +1012,20 @@ static unsigned long gLastSuccessfulNotecardComm = 0;
 static unsigned long gLastSuccessfulNoteSend = 0;  // Last successful note.add (separate from card.wireless)
 #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
 // The wait after a pass of flushBufferedNotes() that left the notes it sent in the buffer (see
-// NOTE_FLUSH_RETRY_MS). In memory only: a restart tries at once.
+// NOTE_FLUSH_RETRY_MS). In memory only: after a restart no wait holds a flush back.
 static unsigned long gNoteFlushFailedMillis = 0;
 static unsigned long gNoteFlushHoldMs = 0;  // 0: no wait
+// The next pass of loop()'s for notes that wait in the buffer where no pass failed (see
+// NOTE_FLUSH_RETRY_MS): so long after gNoteFlushRetryFromMillis, 0 where none is due. A start
+// makes one NOTE_FLUSH_RETRY_START_MS after it, for notes buffered before it.
+static unsigned long gNoteFlushRetryFromMillis = 0;
+static unsigned long gNoteFlushRetryMs = NOTE_FLUSH_RETRY_START_MS;
+// Whether a note brought that pass forward (noteFlushRetrySoon()) since it was set. And whether
+// notes bring it forward no more: so after a start, and where the next pass after a note brought it
+// forward sent none, until a pass sends a note or no note waits. Only a pass that takes its notes
+// out counts: one that fails changes neither, and the pass after its wait is the next.
+static bool gNoteFlushRetryMovedByNote = false;
+static bool gNoteFlushRetrySoonPaused = true;
 #endif
 static uint8_t gNotecardFailureCount = 0;
 static bool gNotecardAvailable = true;
@@ -4842,11 +4874,19 @@ static void pollForConfigUpdates() {
             // run. A part of a configuration would be merged into them and then saved in the place
             // of the one that is still there, and every setting it does not name would be lost.
             // Neither its contents nor its time can be compared with it. So it is refused, and the
-            // server is told; a whole one is taken.
+            // server is told; a whole one is taken. The note stays in config.qi until the Notecard
+            // has taken the answer: the next poll refuses it again and sends the answer again (the
+            // serial port prints the refusal at each poll, the log that the server can ask for
+            // keeps it only when its answer is taken), and a start that reads the saved
+            // configuration merges it, unless its time is read and is not later than the saved
+            // configuration's. While the answer fails, the notes after it wait, the server's
+            // hourly resends of this part among them; once answers are taken, the notes are taken
+            // one a poll, and each part is refused and answered.
             Serial.println(F("Partial config refused: the saved configuration could not be read"));
-            addSerialLog("Partial config refused: saved config unreadable");
-            sendConfigAck(false, "Not applied: saved config unreadable; send the whole config", cv);
-            ackSent = true;
+            ackSent = sendConfigAck(false, "Not applied: saved config unreadable; send the whole config", cv);
+            if (ackSent) {
+              addSerialLog("Partial config refused: saved config unreadable");
+            }
           } else if (inboundTs > 0 && inboundTs <= gConfig.configEpoch) {
             Serial.print(F("Ignoring obsolete queued config (newer version already active). Inbound TS: "));
             Serial.print(inboundTs);
@@ -8960,6 +9000,66 @@ static void publishNote(const char *fileName, JsonDocument &doc, bool syncNow) {
   if (dynamicBuf) free(dynamicBuf);
 }
 
+#if defined(FILESYSTEM_AVAILABLE) && (defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED))
+// Notes wait in the buffer where no pass failed: loop() makes the next pass (see
+// NOTE_FLUSH_RETRY_MS). Where the pass that left them sent notes and stopped at its limit (more can
+// go), it is due NOTE_FLUSH_RETRY_MS from now, and the time the next doubles from stays as it is.
+// Otherwise it is due twice as long from now as the time before (NOTE_FLUSH_RETRY_MS where none was
+// due), NOTE_FLUSH_RETRY_MAX_MS at most.
+// (tests/host/note_buffer lifts this function from this file by name, and runs it.)
+static void scheduleNoteFlushRetry(bool moreCanGo) {
+  gNoteFlushRetryMovedByNote = false;
+  if (moreCanGo && gNoteFlushRetryMs > NOTE_FLUSH_RETRY_MS) {
+    gNoteFlushRetryFromMillis = millis() - (gNoteFlushRetryMs - NOTE_FLUSH_RETRY_MS);
+    return;
+  }
+  if (moreCanGo || gNoteFlushRetryMs == 0) {
+    gNoteFlushRetryMs = NOTE_FLUSH_RETRY_MS;
+  } else if (gNoteFlushRetryMs <= NOTE_FLUSH_RETRY_MAX_MS / 2) {
+    gNoteFlushRetryMs *= 2;
+  } else {
+    gNoteFlushRetryMs = NOTE_FLUSH_RETRY_MAX_MS;
+  }
+  gNoteFlushRetryFromMillis = millis();
+}
+
+// A note was buffered: the next pass is due NOTE_FLUSH_RETRY_MS from now at the latest, unless
+// notes bring it forward no more (gNoteFlushRetrySoonPaused), or the wait after a pass that failed
+// runs (that wait holds it back until it is over). One that is due sooner stays as it is (notes
+// that come often would otherwise put it off for ever), and so does the time the next pass doubles
+// from: a note costs one pass at most, and with it one rewrite of the notes the Notecard refuses.
+// (tests/host/note_buffer lifts this function from this file by name, and runs it.)
+static void noteFlushRetrySoon() {
+  const unsigned long now = millis();
+  if (gNoteFlushRetryMs == 0) {
+    gNoteFlushRetryMs = NOTE_FLUSH_RETRY_MS;
+    gNoteFlushRetryFromMillis = now;
+    return;
+  }
+  if (gNoteFlushRetrySoonPaused) {
+    return;
+  }
+  const unsigned long waited = now - gNoteFlushRetryFromMillis;
+  if (waited < gNoteFlushRetryMs && gNoteFlushRetryMs - waited > NOTE_FLUSH_RETRY_MS) {
+    gNoteFlushRetryFromMillis = now - (gNoteFlushRetryMs - NOTE_FLUSH_RETRY_MS);
+    gNoteFlushRetryMovedByNote = true;
+  }
+}
+
+// A flush that could not make its pass (a buffer left only in its .tmp could not be put back in
+// place, a look at the buffer failed, or the buffer or its rewrite did not open): the notes wait
+// where they are. After a pass that failed, its wait starts again, as long as before; otherwise the
+// next pass is due twice as long from now as the time before (NOTE_FLUSH_RETRY_MS where none was).
+// (tests/host/note_buffer lifts this function from this file by name, and runs it.)
+static void noteFlushNotMade() {
+  if (gNoteFlushHoldMs != 0) {
+    gNoteFlushFailedMillis = millis();
+  } else {
+    scheduleNoteFlushRetry(false);
+  }
+}
+#endif
+
 static void bufferNoteForRetry(const char *fileName, const char *payload, bool syncNow) {
 #ifdef FILESYSTEM_AVAILABLE
   #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
@@ -8967,6 +9067,9 @@ static void bufferNoteForRetry(const char *fileName, const char *payload, bool s
       Serial.println(F("Warning: Filesystem not available; note dropped"));
       return;
     }
+    // A note waits, and with it any the buffer holds (also where this one cannot be added): loop()
+    // makes a pass for them, soon where notes bring it forward.
+    noteFlushRetrySoon();
     // A buffer left only in its .tmp goes back in place first: a new buffer beside it would leave
     // the .tmp to be written over by the next flush, or removed at the next start.
     if (!tankalarm_posix_put_tmp_in_place("/cfg/pending_notes.log", "/cfg/pending_notes.tmp")) {
@@ -9031,6 +9134,7 @@ static void flushBufferedNotes() {
   }
   #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
     if (!mbedFS) {
+      gNoteFlushRetryMs = 0;  // no file system (its mount failed at the start): no note waits
       return;
     }
     if (gNoteFlushHoldMs != 0 && (unsigned long)(millis() - gNoteFlushFailedMillis) < gNoteFlushHoldMs) {
@@ -9039,15 +9143,22 @@ static void flushBufferedNotes() {
     
     // A buffer left only in its .tmp goes back in place first, as the rewrite below writes there.
     if (!tankalarm_posix_put_tmp_in_place("/cfg/pending_notes.log", "/cfg/pending_notes.tmp")) {
-      return;  // the notes wait where they are
+      noteFlushNotMade();  // the notes wait where they are
+      return;
     }
     errno = 0;
     FILE *src = fopen("/cfg/pending_notes.log", "r");
     if (!src) {
       if (errno == ENOENT) {
         // No buffer (the looks before this open went through, so that is believed): no note
-        // waits, and none that is buffered from now on is held back by a wait.
+        // waits, and none that is buffered from now on is held back by a wait, nor kept from
+        // bringing a pass forward.
         gNoteFlushHoldMs = 0;
+        gNoteFlushRetryMs = 0;
+        gNoteFlushRetryMovedByNote = false;
+        gNoteFlushRetrySoonPaused = false;
+      } else {
+        noteFlushNotMade();
       }
       return;
     }
@@ -9055,10 +9166,13 @@ static void flushBufferedNotes() {
     FILE *tmp = fopen("/cfg/pending_notes.tmp", "w");
     if (!tmp) {
       fclose(src);
+      noteFlushNotMade();
       return;
     }
     
     bool wroteFailures = false;
+    bool sentNote = false;
+    bool stoppedAtCap = false;
     uint8_t flushCount = 0;
     char lineBuffer[NOTE_REPLAY_LINE_MAX];  // sized to the max publishable payload (see define)
     while (readNoteBufferLine(lineBuffer, sizeof(lineBuffer), src) != nullptr) {
@@ -9079,6 +9193,7 @@ static void flushBufferedNotes() {
           fprintf(tmp, "%s", lineBuffer);
         }
         wroteFailures = true;
+        stoppedAtCap = true;
         break;
       }
       // Check if line was truncated (no newline at end of non-empty buffer)
@@ -9142,6 +9257,8 @@ static void flushBufferedNotes() {
           wroteFailures = true;
           *tab1 = '\t'; *tab2 = '\t';  // restore tabs for re-serialization
           fprintf(tmp, "%s\n", lineBuffer);
+        } else {
+          sentNote = true;
         }
         notecard.deleteResponse(addRsp);
       }
@@ -9222,6 +9339,23 @@ static void flushBufferedNotes() {
     }
     if (taken) {
       gNoteFlushHoldMs = 0;
+      if (sentNote) {
+        gNoteFlushRetrySoonPaused = false;
+      } else if (gNoteFlushRetryMovedByNote) {
+        // A note brought the pass forward since it was set, and this pass, the next after that
+        // note, sent none: the Notecard refuses notes as they come. Each would bring a pass that
+        // rewrites the buffer, so notes bring passes forward no more until a pass sends one, or no
+        // note waits.
+        gNoteFlushRetrySoonPaused = true;
+      }
+      if (wroteFailures) {
+        // Notes are left in the buffer: more than one pass sends, or notes the Notecard refused.
+        scheduleNoteFlushRetry(sentNote && stoppedAtCap);
+      } else {
+        gNoteFlushRetryMs = 0;  // none
+        gNoteFlushRetryMovedByNote = false;
+        gNoteFlushRetrySoonPaused = false;
+      }
     } else {
       gNoteFlushFailedMillis = millis();
       if (gNoteFlushHoldMs == 0) {
@@ -9351,24 +9485,34 @@ static void flushBufferedNotes() {
 #endif
 }
 
-// The wait after a pass that left the notes it sent in the buffer (NOTE_FLUSH_RETRY_MS) also holds
-// back the flushes that a publish and the Notecard's return make (checkNotecardHealth()), and
-// neither comes again by itself when the wait is over. So loop() then makes the flush: a client
-// that publishes nothing for a long time would otherwise keep the notes until it next does.
-// Without the Notecard no flush is made (its return makes one). Where no pass could start (a look
-// at the buffer failed, or the buffer or its rewrite did not open), the wait starts again, as long
-// as before; where no buffer is left, the flush ends the wait.
+// The flush that loop() makes by itself, for notes that wait in the buffer (NOTE_FLUSH_RETRY_MS):
+// a client that publishes nothing for a long time would otherwise keep them until it next does.
+// While the wait after a pass that left the notes it sent in the buffer runs, none is made (that
+// wait also holds back the flushes that a publish and the Notecard's return make); once it is over,
+// one is. Where no pass failed, one is made when the retry for the notes that wait is due. Without
+// the Notecard none is made, and the pass stays due until it is back: millis() starts again from 0
+// after 49.7 days, and a pass due for longer would seem to wait again. A flush that could not make
+// its pass sets when the next is due (noteFlushNotMade()); one that finds no buffer ends the wait
+// and the retry, and one with no file system the retry.
 // (tests/host/note_buffer lifts this function from this file by name, and runs it.)
 static void flushBufferedNotesAfterWait() {
 #if defined(FILESYSTEM_AVAILABLE) && (defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED))
-  if (gNoteFlushHoldMs == 0 || !gNotecardAvailable ||
-      (unsigned long)(millis() - gNoteFlushFailedMillis) < gNoteFlushHoldMs) {
+  if (gNoteFlushHoldMs != 0) {
+    if ((unsigned long)(millis() - gNoteFlushFailedMillis) < gNoteFlushHoldMs) {
+      return;  // the wait is not over
+    }
+  } else if (gNoteFlushRetryMs == 0 || (unsigned long)(millis() - gNoteFlushRetryFromMillis) < gNoteFlushRetryMs) {
+    return;  // no retry is due
+  }
+  if (!gNotecardAvailable) {
+    if (gNoteFlushHoldMs != 0) {
+      gNoteFlushFailedMillis = millis() - gNoteFlushHoldMs;
+    } else {
+      gNoteFlushRetryFromMillis = millis() - gNoteFlushRetryMs;
+    }
     return;
   }
   flushBufferedNotes();
-  if (gNoteFlushHoldMs != 0 && (unsigned long)(millis() - gNoteFlushFailedMillis) >= gNoteFlushHoldMs) {
-    gNoteFlushFailedMillis = millis();  // no pass was made
-  }
 #endif
 }
 

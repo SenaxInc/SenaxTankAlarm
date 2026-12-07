@@ -131,14 +131,21 @@ static unsigned long gPendingConfigAckRetryDelayMs = 0;
 static int ackSends = 0;
 static void attemptPendingConfigAckSend() { ++ackSends; }
 
-// The answers that go out at once (sendConfigAck()), as the server gets them.
+// The answers that go out at once (sendConfigAck()), as the server gets them. While acksFail is
+// set, the Notecard takes none: sendConfigAck() says so, and failedAcks counts them.
 struct Ack {
   bool success;
   std::string message;
   std::string version;
 };
 static std::vector<Ack> acks;
+static bool acksFail = false;
+static int failedAcks = 0;
 static bool sendConfigAck(bool success, const char *message, const char *configVersion) {
+  if (acksFail) {
+    ++failedAcks;
+    return false;
+  }
   acks.push_back(Ack{success, message ? message : "", configVersion ? configVersion : ""});
   return true;
 }
@@ -349,16 +356,22 @@ static void test() {
   saveWorks = true;
 }
 
-// A configuration from the server: pollForConfigUpdates() takes the oldest note of config.qi, and
-// removes it once it has been answered.
-static void receive(const std::string &body) {
-  inbox.assign(1, body);
+// A poll: pollForConfigUpdates() takes the oldest note of config.qi (inbox), and removes it once it
+// has been answered.
+static void poll() {
   requests.clear();
   acks.clear();
+  failedAcks = 0;
   applied.clear();
   logLines.clear();
   Serial.printed.clear();
   pollForConfigUpdates();
+}
+
+// A configuration from the server, the one note in config.qi, and a poll.
+static void receive(const std::string &body) {
+  inbox.assign(1, body);
+  poll();
 }
 
 // The note was answered and taken out of config.qi.
@@ -466,6 +479,57 @@ static void testPoll() {
   start({UNREAD});
   receive(wholeWith("sensors", "[]"));
   CHECK(taken("0000AA01") && !gConfigUnread);
+
+  // Where the Notecard does not take the answer that refuses it, the note stays in config.qi until
+  // a poll's answer goes out: nothing is applied, and each poll refuses it and sends the answer
+  // again. The client's log keeps the refusal only when its answer goes. (The server would send
+  // the configuration again, and in the end give it up, as it does where no answer came.)
+  start({UNREAD});
+  acksFail = true;
+  receive(kPart);
+  CHECK(applied.empty() && acks.empty() && failedAcks == 1 && !gPendingConfigAck && logLines.empty());
+  CHECK(inbox == std::vector<std::string>({kPart}) && requests == std::vector<std::string>({"note.get config.qi"}));
+  CHECK(printed("Partial config refused") && printed("keeping config.qi for retry"));
+  CHECK(gConfigUnread && !gConfigDirty && gConfig.what == DEFAULTS && gConfig.configEpoch == 0);
+  poll();
+  CHECK(applied.empty() && failedAcks == 1 && inbox.size() == 1 && printed("keeping config.qi for retry") &&
+        logLines.empty());
+  acksFail = false;
+  poll();
+  CHECK(refused("0000AA02") && !printed("keeping config.qi"));
+  CHECK(gConfigUnread && gConfig.what == DEFAULTS && gConfig.configEpoch == 0);
+  // ... the notes behind it (the server's resends of the part, or a whole one) wait until it has
+  // gone, and are then taken one a poll,
+  start({UNREAD});
+  acksFail = true;
+  inbox = {kPart, kPart, kWhole};
+  poll();
+  CHECK(applied.empty() && failedAcks == 1 && inbox == std::vector<std::string>({kPart, kPart, kWhole}));
+  acksFail = false;
+  poll();
+  CHECK(applied.empty() && acks.size() == 1 && !acks[0].success && acks[0].version == "0000AA02");
+  CHECK(inbox == std::vector<std::string>({kPart, kWhole}) && logLines.size() == 1);
+  poll();
+  CHECK(applied.empty() && acks.size() == 1 && !acks[0].success && acks[0].version == "0000AA02");
+  CHECK(inbox == std::vector<std::string>({kWhole}) && logLines.size() == 1);
+  CHECK(requests == std::vector<std::string>({"note.get config.qi", "note.get config.qi delete"}));
+  poll();
+  CHECK(taken("0000AA01") && applied[0] == kWhole && !gConfigUnread && gConfig.configEpoch == 1000);
+  // ... and after a start that reads the saved configuration, the part is merged into it.
+  start({UNREAD});
+  acksFail = true;
+  receive(kPart);
+  CHECK(failedAcks == 1 && inbox.size() == 1 && applied.empty());
+  acksFail = false;
+  start({LOADED});
+  poll();
+  CHECK(taken("0000AA02") && applied[0] == kPart && gConfig.configEpoch == 1001);
+  // A note that is not JSON is taken out of config.qi all the same: it is of no use.
+  start({UNREAD});
+  acksFail = true;
+  receive("{\"sampleSeconds\":");
+  CHECK(applied.empty() && acks.empty() && failedAcks == 1 && removed() && !printed("keeping config.qi"));
+  acksFail = false;
 
   // No note in config.qi: the look is all that is made.
   start({UNREAD});
