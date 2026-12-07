@@ -12,10 +12,11 @@ sketch's own text, not a copy that someone has to keep in step.
               in the sketch, without a comment that follows the value.
   --variable  "static <type> NAME = value;" on one line, with the value the sketch starts from.
               NAME is a name the line declares (where it declares more than one, the whole line is
-              lifted): one that stands before a declarator's =, not in its value or in an array's
-              size. The script does not tell a type from a variable, or a comma in a value (between
-              a template's arguments) from one between declarators: a name in either place counts
-              as declared.
+              lifted, and only once: in the place of the first of its names that is asked for):
+              one that stands before a declarator's =, not in its value or in an array's size. The
+              script does not tell a type from a variable, or a comma in a value (between a
+              template's arguments) from one between declarators: a name in either place counts as
+              declared.
   --function  "static ... NAME(...) {", to the brace that closes it.
 
 Each starts a line. A name that is not found exactly once, as a definition, stops the script (and
@@ -234,6 +235,7 @@ def lift_define(src, where, code, name):
 
 
 def lift_variable(src, where, code, name):
+    """Where the line that declares NAME starts in `code`, and the line."""
     # NAME stands in a declarator of the line (the first, or one after a comma), before its = and
     # outside the brackets of an array's size: no =, [ or ] stands between it and "static" or the
     # last comma before it. Anything may follow it on the line (an array's size, an attribute such
@@ -242,7 +244,7 @@ def lift_variable(src, where, code, name):
                              code, re.M))
     if len(found) != 1:
         fail("variable %s: found %d definitions, expected one" % (name, len(found)))
-    return in_sketch(src, where, found[0].start(), found[0].end()) + "\n"
+    return found[0].start(), in_sketch(src, where, found[0].start(), found[0].end()) + "\n"
 
 
 BRACE = re.compile(r"[{}]")
@@ -306,7 +308,13 @@ def main():
     code = code_of(text, src, where)
     parts = ["// Lifted from %s by %s. Not to be edited or kept.\n" % (sketch.replace("\\", "/").split("/")[-1], TOOL)]
     parts += [lift_define(src, where, code, name) for name in names["--define"]]
-    parts += [lift_variable(src, where, code, name) for name in names["--variable"]]
+    # A line that declares more than one of the variables named is written once, where the first of
+    # them was named: twice, it would define each of its variables twice.
+    lines = {}
+    for name in names["--variable"]:
+        start, line = lift_variable(src, where, code, name)
+        lines.setdefault(start, line)
+    parts += list(lines.values())
     # Each function is declared first, as the sketch's are before its first function: they call
     # each other.
     lifted = [lift_function(src, where, code, name) for name in names["--function"]]
