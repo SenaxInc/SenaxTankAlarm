@@ -4782,9 +4782,18 @@ static void pollForConfigUpdates() {
             Serial.print(inboundTs);
             Serial.print(F(" Active TS: "));
             Serial.println(gConfig.configEpoch);
-            // Send config ACK indicating that we took it but bypassed it to prevent overwriting.
-            // The note stays in config.qi until the ACK is queued: the next poll takes it again.
-            ackSent = sendConfigAck(true, "Config bypassed: newer version already exists", cv);
+            if (gConfigDirty) {
+              // The config held is not in flash yet (persistConfigIfDirty()): an "applied" answer
+              // would end the server's sending of a config that a restart would lose. The ACK owed
+              // for the config held goes once it is saved, and the server sends again what has no
+              // answer. The note goes all the same, so that a newer one behind it is taken.
+              Serial.println(F("Not answered: the config held is not saved yet"));
+              ackSent = true;
+            } else {
+              // Send config ACK indicating that we took it but bypassed it to prevent overwriting.
+              // The note stays in config.qi until the ACK is queued: the next poll takes it again.
+              ackSent = sendConfigAck(true, "Config bypassed: newer version already exists", cv);
+            }
           } else {
             if (inboundTs > 0) {
               gConfig.configEpoch = inboundTs;  // saved with the config (persistConfigIfDirty())

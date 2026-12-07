@@ -15,8 +15,10 @@ This suite tests the code that now does it:
   `_ts`, or one below 1 or above what `configEpoch` holds, is no time and the config is applied. A
   config whose second is not later than the one held is set aside and answered as before, and its
   note stays in `config.qi` until that answer is queued (the next poll takes it again; a newer note
-  behind it waits). An applied config's time is kept in `configEpoch` with the config marked to be
-  saved.
+  behind it waits). While the config held is not saved (`gConfigDirty`), one set aside is not
+  answered, since an "applied" would end the server's sending of a config that a restart would
+  lose; its note goes, and a newer one behind it is taken. An applied config's time is kept in
+  `configEpoch` with the config marked to be saved.
 - **Server** (`nextConfigDispatchEpoch()`, `dispatchClientConfig()` with
   `cacheClientConfigFromBuffer()`, `sendConfigViaNotecard()`, `dispatchPendingConfigs()`,
   `handleConfigAck()`): each config sent to a client goes with a whole second, at least a second
@@ -32,9 +34,10 @@ This suite tests the code that now does it:
   float holds exactly, one in 128, with 7 digits.
 - **Both**: the server's notes, as the Notecard writes them, go into the client's inbox: two configs
   sent within one second are both applied, in order, and the first one delivered again late is set
-  aside, and its ACK does not touch the server's record of the newer one. Configs sent after a
-  restart, before the clock is set, and after a clock that comes back behind a time sent before,
-  are all applied, in order.
+  aside, and its ACK does not touch the server's record of the newer one. The config a client holds
+  and has not saved, sent again as it is, gets no answer, and the server keeps it pending. Configs
+  sent after a restart, before the clock is set, and after a clock that comes back behind a time
+  sent before, are all applied, in order.
 
 The code under test is the sketches' own text: `../tools/lift_from_sketch.py` copies what the
 `Makefile` names out of the two `.ino` files into the build folder, and the test includes it. A

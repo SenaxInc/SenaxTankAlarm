@@ -273,6 +273,7 @@ static void testTimeWithAFraction() {
   CHECK(applied.size() == 2);
   CHECK(gConfig.configEpoch == 1780000123u);
   CHECK(strcmp(gPendingConfigAckVersion, "C0000002") == 0);
+  gConfigDirty = false;  // saved (persistConfigIfDirty()); its ACK has not gone yet
 
   // The first one again, late: it is older than the config held, and set aside. Its ACK goes at
   // once, with its own version. The ACK owed for the config held is left as it is.
@@ -383,6 +384,37 @@ static void testSetAsideAckNotQueued() {
     CHECK(applied.size() == 1 && gConfig.configEpoch == 1780000300u);
     CHECK(inbox.empty() && deletes() == 2);
   }
+}
+
+// While the config held is not saved (gConfigDirty: the flash is not there, or its save failed),
+// a config set aside is not answered: an "applied" would end the server's sending of a config
+// that a restart would lose (review round 5). Its note goes all the same, and a newer one behind
+// it is taken. The ACK owed for the config held is left as it is, to go once it is saved.
+static void testSetAsideWhileUnsaved() {
+  // The config held, applied and not saved, sent again as it is (the page's retry); a newer one
+  // behind it.
+  start(0);
+  inbox.push_back("{\"_cv\":\"C0000002\",\"_ts\":1780000123,\"site\":\"B\"}");
+  pollForConfigUpdates();
+  CHECK(applied.size() == 1 && gConfigDirty && gPendingConfigAck && acks.empty());
+  inbox.push_back("{\"_cv\":\"C0000002\",\"_ts\":1780000123,\"site\":\"B\"}");
+  inbox.push_back("{\"_cv\":\"C0000003\",\"_ts\":1780000300,\"site\":\"C\"}");
+  pollForConfigUpdates();
+  CHECK(applied.size() == 1 && gConfig.configEpoch == 1780000123u);
+  CHECK(acks.empty() && inbox.size() == 1 && deletes() == 2);
+  CHECK(gPendingConfigAck && strcmp(gPendingConfigAckVersion, "C0000002") == 0 && gPendingConfigAckSuccess);
+  CHECK(printed("Ignoring obsolete queued config"));
+  pollForConfigUpdates();
+  CHECK(applied.size() == 2 && gConfig.configEpoch == 1780000300u && inbox.empty() && deletes() == 3);
+  CHECK(acks.empty() && strcmp(gPendingConfigAckVersion, "C0000003") == 0);
+
+  // An older one, late, while the config held is not saved: no answer either.
+  start(1780000123u);
+  gConfigDirty = true;
+  inbox.push_back("{\"_cv\":\"C0000001\",\"_ts\":1780000000,\"site\":\"A\"}");
+  pollForConfigUpdates();
+  CHECK(applied.empty() && acks.empty() && inbox.empty() && deletes() == 1);
+  CHECK(gConfig.configEpoch == 1780000123u);
 }
 
 // A note that does not parse is answered "failed", with no version, and taken away (as before).
@@ -872,6 +904,40 @@ static void testRestartToClient() {
   CHECK(client::acks.empty() && client::inbox.empty());
 }
 
+// Review round 5: the page sends the config a client holds again as it is (handleConfigRetryPost():
+// sendConfigViaNotecard(), with the time it has) while the client could not save it. No answer
+// reaches the server, which keeps the config pending and sends it again; the client's own ACK for
+// the config goes once it is saved.
+static void testResendWhileUnsaved() {
+  server::start();
+  server::hostNow = 1780000500.25;
+  server::dispatch("dev:client", "{\"site\":\"A\"}");
+  CHECK(server::sent.size() == 1);
+  if (server::sent.size() != 1) {
+    return;
+  }
+  client::start(0);
+  client::inbox.push_back(server::sent[0].text);
+  client::pollForConfigUpdates();  // applied; the flash is not there, so it is not saved
+  CHECK(client::applied.size() == 1 && client::gConfigDirty && client::acks.empty());
+  CHECK(server::sendConfigViaNotecard("dev:client", server::gClientConfigs[0].payload));
+  CHECK(server::sent.size() == 2 && server::sent[1].time == server::sent[0].time);
+  if (server::sent.size() != 2) {
+    return;
+  }
+  client::inbox.push_back(server::sent[1].text);
+  client::pollForConfigUpdates();
+  CHECK(client::applied.size() == 1 && client::acks.empty() && client::inbox.empty());
+  CHECK(client::gPendingConfigAck && server::sent[0].cv == client::gPendingConfigAckVersion);
+  // Whatever the client answered goes to the server.
+  for (const client::Ack &a : client::acks) {
+    std::string json = "{\"c\":\"dev:client\",\"st\":\"" + a.st + "\",\"cv\":\"" + a.cv + "\"}";
+    server::ack(json.c_str());
+  }
+  server::ClientConfigSnapshot *snap = server::findClientConfigSnapshot("dev:client");
+  CHECK(snap && snap->pendingDispatch && snap->lastAckStatus[0] == '\0');
+}
+
 // The server's config notes, as the client takes them: a config delivered late is set aside,
 // one sent within the same second as the one before is not.
 static void testServerToClient() {
@@ -889,6 +955,7 @@ static void testServerToClient() {
   client::inbox.push_back(server::sent[1].text);
   client::pollForConfigUpdates();
   client::pollForConfigUpdates();
+  client::gConfigDirty = false;  // saved (persistConfigIfDirty())
   CHECK(client::applied.size() == 2 && client::gConfig.configEpoch == 1780000501u);
   CHECK(client::acks.empty());
   // The first one again, late.
@@ -912,6 +979,7 @@ int main() {
   client::testSameSecond();
   client::testNoTime();
   client::testSetAsideAckNotQueued();
+  client::testSetAsideWhileUnsaved();
   client::testInvalidJson();
   client::testReadBeforeThisChange();
   server::testNextTime();
@@ -924,6 +992,7 @@ int main() {
   server::testAckOthers();
   testRestartToClient();
   testRestartAfterARetryToClient();
+  testResendWhileUnsaved();
   testServerToClient();
 
   if (failures) {
