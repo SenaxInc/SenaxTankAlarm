@@ -772,6 +772,12 @@ static void clean(const char *name) {
   later(1000);
 }
 static std::string line(int i) { return "alarm.qo\t1\t{\"n\":" + std::to_string(i) + "}\n"; }
+// A buffered note of `size` bytes, its line end among them, with `i` in it.
+static std::string noteOfSize(int i, size_t size) {
+  const std::string head = "alarm.qo\t1\t{\"n\":" + std::to_string(i) + ",\"p\":\"";
+  const std::string tail = "\"}\n";
+  return head + std::string(size - head.size() - tail.size(), 'x') + tail;
+}
 static std::string sent(int i) { return "alarm.qo {\"n\":" + std::to_string(i) + "} sync"; }
 static std::string payload(int i) { return "{\"n\":" + std::to_string(i) + "}"; }
 // A call of the firmware's has ended: it has closed what it opened.
@@ -2567,7 +2573,9 @@ int main(int argc, char **argv) {
   // close that went through.
   CHECK(gStats == 2 && gStatsAtRewriteClose == 2);
   gTmpWritesFail = false;
-  gLogReadsFailAfter = 610;  // past the 600 reads that find the start of a whole note, into the copy
+  // Past the 601 reads that find the start of a whole note (from the byte before the cut through
+  // the end of the note that holds it), into the copy.
+  gLogReadsFailAfter = 611;
   gStats = 0;
   gRemoves = 0;
   Serial.printed.clear();
@@ -2579,7 +2587,7 @@ int main(int argc, char **argv) {
   CHECK(gStatsAtRewriteClose == 2 && gStats == 2 && gRemoves == 1);
   // A rewrite that nothing was copied to (the copy's first read fails) is closed at once, and the
   // folder is looked at after the close, before the .tmp is removed.
-  gLogReadsFailAfter = 600;
+  gLogReadsFailAfter = 601;
   gStats = 0;
   gRemoves = 0;
   Serial.printed.clear();
@@ -2588,7 +2596,7 @@ int main(int argc, char **argv) {
   CHECK(gStatsAtRewriteClose == 1 && gStats == 2 && gRemoves == 1);
   gLogReadsFailAfter = -1;
   // ... also when that read hands on a part of what was asked: the part is the last that is read.
-  gLogReadsFailAfter = 610;
+  gLogReadsFailAfter = 611;
   gLogFailedReadGivesAPart = true;
   Serial.printed.clear();
   prune();
@@ -2618,7 +2626,7 @@ int main(int argc, char **argv) {
   gStatFails.clear();
   // ... after a read that failed in the copy, with a part copied: where the look before the close
   // fails, the rewrite is closed all the same, and the .tmp is removed after a second look,
-  gLogReadsFailAfter = 610;
+  gLogReadsFailAfter = 611;
   gLookAfterReadFails = true;
   gStatFailsTimes = 1;
   gRemoves = 0;
@@ -2629,7 +2637,7 @@ int main(int argc, char **argv) {
   CHECK(gStatsAtRewriteClose == 2 && gStats == 3 && gStatFails.empty());
   // ... and stays where that one fails too: the close went through, and the .tmp holds the part
   // that was copied.
-  gLogReadsFailAfter = 610;
+  gLogReadsFailAfter = 611;
   gStatFailsTimes = -1;
   gRemoves = 0;
   gStats = 0;
@@ -2641,7 +2649,7 @@ int main(int argc, char **argv) {
   gStatFails.clear();
   // With nothing copied, the .tmp stays where the look after the close fails. One look that fails
   // is enough for that,
-  gLogReadsFailAfter = 600;
+  gLogReadsFailAfter = 601;
   gStatFailsTimes = 1;
   gRemoves = 0;
   gStats = 0;
@@ -2652,7 +2660,7 @@ int main(int argc, char **argv) {
   CHECK(gStatsAtRewriteClose == 1 && gStats == 2 && gStatFails.empty());
   // ... and the next prune writes over it, and removes it once its own look goes through.
   gLookAfterReadFails = false;
-  gLogReadsFailAfter = 610;
+  gLogReadsFailAfter = 611;
   Serial.printed.clear();
   prune();
   CHECK(files(big, NONE) && gRemoves == 1 && gRenames == 0 && printed("Failed to copy note buffer"));
@@ -2700,18 +2708,40 @@ int main(int argc, char **argv) {
         big.compare(big.size() - pruned.size(), std::string::npos, pruned) == 0);
   CHECK(pruned.compare(0, 9, "alarm.qo\t") == 0);  // from the start of a note
   CHECK(printed("Note buffer pruned"));
+  // The notes that stay are those that begin at the cut or after it: the cut is the buffer's size
+  // less what a prune keeps (NOTE_BUFFER_MAX_BYTES less NOTE_BUFFER_MIN_HEADROOM, 14 KiB as these
+  // cases take it). With 17 notes of 1024 bytes it falls on the first byte of the fourth note,
+  // which stays,
+  CHECK(NOTE_BUFFER_MAX_BYTES - NOTE_BUFFER_MIN_HEADROOM == 14 * 1024);
+  std::string notes;
+  for (int i = 0; i < 16; ++i) notes += noteOfSize(i, 1024);
+  clean("11 a prune: the cut on a note's first byte");
+  put(LOG, notes + noteOfSize(16, 1024));
+  prune();
+  CHECK(files((notes + noteOfSize(16, 1024)).substr(3 * 1024), NONE) && printed("Note buffer pruned"));
+  // ... and so does the fourth where the cut falls on the third's line end (the last note a byte
+  // shorter),
+  clean("11 a prune: the cut on a note's line end");
+  put(LOG, notes + noteOfSize(16, 1023));
+  prune();
+  CHECK(files((notes + noteOfSize(16, 1023)).substr(3 * 1024), NONE) && printed("Note buffer pruned"));
+  // ... but not where it falls on the fourth's second byte (the last note a byte longer).
+  clean("11 a prune: the cut on a note's second byte");
+  put(LOG, notes + noteOfSize(16, 1025));
+  prune();
+  CHECK(files((notes + noteOfSize(16, 1025)).substr(4 * 1024), NONE) && printed("Note buffer pruned"));
   // A copy whose first read fails, so that nothing is copied, and the close of the rewrite fails
   // as well: the look comes after the close, and the .tmp is removed once it went through,
   clean("11 a prune's rewrite: nothing copied, and its close fails");
   put(LOG, big);
-  gLogReadsFailAfter = 600;
+  gLogReadsFailAfter = 601;
   gTmpCloseFails = true;
   gStats = 0;
   prune();
   CHECK(files(big, NONE) && gRemoves == 1 && gRenames == 0 && printed("Failed to copy note buffer"));
   CHECK(gStatsAtRewriteClose == 1 && gStats == 2);
   // ... and stays where that look fails.
-  gLogReadsFailAfter = 600;
+  gLogReadsFailAfter = 601;
   gLookAfterCloseFails = true;
   gRemoves = 0;
   gStats = 0;
@@ -2744,7 +2774,7 @@ int main(int argc, char **argv) {
   // folder is looked at before the close, as after any write that failed.
   clean("11 a prune's rewrite: a read hands on a part, and its write fails");
   put(LOG, big);
-  gLogReadsFailAfter = 600;
+  gLogReadsFailAfter = 601;
   gLogFailedReadGivesAPart = true;
   gTmpWritesFail = true;
   gTmpWriteErrno = EIO;
@@ -2766,7 +2796,7 @@ int main(int argc, char **argv) {
   // ... and with a read that fails and hands on a part, whose write is the one that fails.
   clean("11 a prune's rewrite: after a part was copied a read hands on a part, and its write fails");
   put(LOG, big);
-  gLogReadsFailAfter = 610;
+  gLogReadsFailAfter = 611;
   gLogFailedReadGivesAPart = true;
   gTmpWritesFail = true;
   gTmpWriteErrno = EIO;

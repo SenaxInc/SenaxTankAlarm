@@ -9562,13 +9562,16 @@ static void pruneNoteBufferIfNeeded() {
     }
     long startOffset = (size > (long)targetSize) ? (size - (long)targetSize) : 0;
 
-    if (fseek(file, startOffset, SEEK_SET) != 0) {
+    // The notes that stay are those that begin at startOffset or after it: the line that holds the
+    // byte before startOffset is read through its end, and the copy begins after it. Where that
+    // byte ends a line, the note that begins at startOffset stays (read from startOffset itself,
+    // that note would be taken for the end of the one before it).
+    if (fseek(file, startOffset > 0 ? startOffset - 1 : 0, SEEK_SET) != 0) {
       fclose(file);
       remove("/cfg/pending_notes.log");
       return;
     }
 
-    // Skip partial line if we seeked into the middle
     if (startOffset > 0 && !ferror(file)) {
       char ch;
       while (fread(&ch, 1, 1, file) == 1 && ch != '\n') {
@@ -9652,7 +9655,8 @@ static void pruneNoteBufferIfNeeded() {
     }
     size_t startOffset = (size > targetSize) ? (size - targetSize) : 0;
 
-    if (!file.seek(startOffset)) {
+    // As above: the notes that begin at startOffset or after it stay.
+    if (!file.seek(startOffset > 0 ? startOffset - 1 : 0)) {
       file.close();
       LittleFS.remove(NOTE_BUFFER_PATH);
       return;
