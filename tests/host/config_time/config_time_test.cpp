@@ -201,6 +201,13 @@ static HostNotecard notecard;
 // applyConfigUpdate() is not run here (it sets up the hardware): below, it keeps what it was given.
 static void applyConfigUpdate(const JsonDocument &doc);
 
+// What the open PR #339 brings into pollForConfigUpdates() (a part of a config is refused while
+// the saved one could not be read), so that this suite builds whichever of the two merges first.
+// The saved config was read here: that branch is not taken.
+__attribute__((unused)) static bool gConfigUnread = false;
+__attribute__((unused)) static bool isWholeClientConfig(const JsonDocument &) { return true; }
+__attribute__((unused)) static void addSerialLog(const char *) {}
+
 #define strlcpy hostStrlcpy
 #include <client_time_lifted.inc>  // made by lift_from_sketch.py, in the build folder
 #undef strlcpy
@@ -420,7 +427,8 @@ struct ClientConfigSnapshot {
   uint8_t dispatchAttempts;
   double lastDispatchEpoch;
 };
-enum class ConfigDispatchStatus { Ok, OkWithPurge, PayloadTooLarge, NotecardFailure, CachedOnly };
+// StorageUnread is the open PR #344's (see storeUsable() below).
+enum class ConfigDispatchStatus { Ok, OkWithPurge, PayloadTooLarge, NotecardFailure, StorageUnread, CachedOnly };
 struct SensorRecord {
   bool alarmActive;
   char alarmType[24];
@@ -453,6 +461,14 @@ static void injectCalibrationIntoConfig(const char *, JsonDocument &) {}  // no 
 static SensorRecord *findSensorByHash(const char *, uint8_t) { return nullptr; }
 static void clearAlarmEvent(const char *, uint8_t) {}
 static ClientMetadata *findClientMetadata(const char *) { return nullptr; }
+
+// What open PRs bring into the lifted functions, so that this suite builds whichever merges
+// first: #344's stored files (dispatchClientConfig() takes a config only while the stored
+// configurations and calibrations were read: here they were), and #334's charger reports
+// (handleConfigAck() hands on an ACK whose status starts with "chg-": none does here).
+enum ServerStoreId : uint8_t { STORE_CLIENT_CONFIGS = 4, STORE_CALIBRATION = 5 };
+__attribute__((unused)) static bool storeUsable(uint8_t) { return true; }
+__attribute__((unused)) static void handleChargerReport(const char *, const char *, JsonDocument &) {}
 
 // The Notecard, as sendConfigViaNotecard() uses it: a note.add to command.qo is a config note
 // that goes out, as its body's JSON (JParse()) and the fields added to it.
