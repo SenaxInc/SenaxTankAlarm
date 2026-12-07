@@ -176,16 +176,13 @@ inline bool plausibleWatts(JsonVariantConst value) {
 // leaves room for two that failed between two that succeeded, however far apart the client
 // takes them: the solar reader tries a poll once, not three times, after one that failed, so a
 // second failure in a row is the likely one. In CRITICAL_HIBERNATE, where the client's loop
-// sleeps 5 minutes between passes, that is 17.5 minutes; polls a minute apart have the 15
-// minutes, in which thirteen may fail. (The room is there while the client keeps to one power
-// state. Around a change of state a poll can come up to one sleep of the slower state late, and
-// the watch is told how far apart the polls come in the state at the poll alone, whatever
-// state the polls before it came in: two failures just then can pass for a gap, and the time
-// since the poll before them is then not counted, once. Only the 5 minutes of
-// CRITICAL_HIBERNATE are long enough for that. As the client changes its state, it happens
-// right after the client left that state with polls set to between 5 and about 7 minutes, and
-// costs 20 to about 25 minutes; on the way into that state it takes a config update that moves
-// the power thresholds between two polls. See solarPollSpacingMs() in the client's sketch.)
+// sleeps 5 minutes between passes, that is 17.5 minutes at the least; polls a minute apart have
+// the 15 minutes, in which thirteen may fail. (The client tells the watch what its settings
+// give, or how far apart its last three tries at a poll really came where that is more, an
+// hour at the most. So the time of two polls that failed between two that succeeded is within
+// what the watch allows in any power state, around a change of state, and where a pass of the
+// client's loop takes long, up to three and a half hours. See panelPollSpacingMs() in the
+// client's sketch.)
 // A poll that comes later than that stands for no time, as the first one after a start does: the
 // link was down, or the client off, and what the panel did meanwhile is not known. (Sun at such a
 // poll still counts as a second of sun, see Watch::addPoll().) Were such a
@@ -268,7 +265,9 @@ class Watch {
   // The time from one poll to the next as the client takes them now, which may be an hour: a poll
   // then stands for up to three and a half times that (see STEP_CAP_MS). It is the time between
   // the polls, not the interval they are set to, where the two differ: a client that looks only
-  // every 5 minutes whether a poll is due takes polls set to a minute 5 minutes apart.
+  // every 5 minutes whether a poll is due takes polls set to a minute 5 minutes apart, and one
+  // whose pass takes a quarter of an hour takes them that far apart (the client measures how far
+  // apart its tries came, panelPollSpacingMs() in its sketch).
   // It is what holds at the poll: when the client sets its polls further apart, the time since
   // the poll before would be judged by the new spacing, and hours of polls that failed could
   // count once the polls are set to an hour. So the client says pollsStopped() with that change.

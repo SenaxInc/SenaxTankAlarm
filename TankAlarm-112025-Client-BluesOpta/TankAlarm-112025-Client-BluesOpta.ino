@@ -940,6 +940,25 @@ static uint8_t gPanelDayLoadTries = 0;          // tries so far that could not r
 static bool gPanelDayReportPassed = false;      // a daily report went by in this run
 static bool gPanelDayHeldOver = false;          // the report did not carry the day: see finishPanelDay()
 static uint32_t gPanelDayCopyDarkSec = 0;       // see PANEL_DAY_COPY_UNKNOWN
+// How far apart the client's tries at a solar poll really came: the last SOLAR_TRY_GAPS times
+// from one try to the next, the newest first, whether the try succeeded or failed
+// (timeSolarPoll()); 0 where there has been none yet in this run. The watch is told a third of
+// what they add up to, where that is more than the settings give (panelPollSpacingMs()). Three,
+// as the watch leaves room for two polls that fail between two that succeed, which are three
+// such times (panelday::STEP_CAP_MS). What it is told of them is never more than
+// SOLAR_TRY_SPACING_MAX_MS, an hour, which is the furthest apart that polls can be set: so no
+// reading stands for more than three and a half hours, as none did before the tries were timed.
+#define SOLAR_TRY_GAPS 3
+#define SOLAR_TRY_SPACING_MAX_MS 3600000UL
+static bool gSolarTryTimed = false;          // a try has been timed in this run
+static unsigned long gSolarTryAtMillis = 0;  // ... and when the last one was
+static uint32_t gSolarTryGapsMs[SOLAR_TRY_GAPS] = {0, 0, 0};
+// The last reading of the charger that has been dealt with, by the time it was taken: given to
+// notePanelPoll(), or a start's reading that was only timed while the flash copy was still to be
+// read, or let go at a new poll interval (dropPanelStartRead()). A good reading that the solar
+// reader holds and that is not this one was not taken by a poll: see notePanelStartRead().
+static bool gPanelReadNoted = false;
+static unsigned long gPanelNotedReadMillis = 0;
 // A daily report whose first part had no memory is not sent (sendDailyReport()). It stays due,
 // and loop() tries it again this long after, and again, until it has been tried
 // DAILY_REPORT_TRIES times: a shortage that passes then costs the report a quarter of an hour,
@@ -1584,6 +1603,9 @@ static void sendSerialAck(const char *status);
 static void evaluateUnload(uint8_t idx);
 static void sendUnloadEvent(uint8_t idx, float peakInches, float currentValue, double peakEpoch);
 static void sendSolarAlarm(SolarAlertType alertType);
+static void timeSolarPoll();
+static void notePanelStartRead();
+static void dropPanelStartRead();
 static void notePanelPoll();
 static bool sendPanelAlarm(const panelday::Change &change);
 static bool solarBlockInDailyReport();
@@ -2404,8 +2426,14 @@ void loop() {
   // While the charger is not polled (solar monitoring is switched off, or its reader did not
   // start) the solar panel's watch is told so in every pass: the time until the next poll is
   // then not time that polls covered, however short it is (panelday::Watch::pollsStopped()).
+  // While it is polled, a reading that the solar reader took as it started goes to the watch
+  // here, ahead of the poll that the pass may make (notePanelStartRead()); one that a pass of
+  // the daily report took after this point goes as the report ends the panel's day
+  // (finishPanelDay()), or here in the next pass where the report holds the day over.
   if (!gSolarManager.isEnabled()) {
     gPanelWatch.pollsStopped();
+  } else {
+    notePanelStartRead();
   }
 
   // Poll solar charger for battery health data (SunSaver MPPT via RS-485)
@@ -2449,7 +2477,8 @@ void loop() {
         gLastSolarAlert = SOLAR_ALERT_NONE;  // Clear last alert state
       }
 
-      // The panel's watch takes every poll that succeeded, and sends its own alarm.
+      // The panel's watch times every try at a poll, takes every poll that succeeded, and
+      // sends its own alarm.
       notePanelPoll();
 
       // Optional serial output for hardware bring-up.
@@ -5244,7 +5273,10 @@ static void applyConfigUpdate(const JsonDocument &doc) {
         gSolarManager.forcePollSoon();
         // The watch judges the time since the poll before by how far apart the polls come now:
         // the first one at the new interval stands for no time (panelday::Watch::pollsStopped()).
+        // A reading of the reader's start that is still to go to the watch was taken before
+        // this, and is let go (dropPanelStartRead()).
         gPanelWatch.pollsStopped();
+        dropPanelStartRead();
       }
       Serial.println(F("Solar: runtime config refreshed (no transport restart)"));
     }
@@ -7625,25 +7657,18 @@ static bool appendSolarDataToDaily(JsonDocument &doc) {
 // The solar panel's watch (TankAlarm_PanelDay.h)
 // ============================================================================
 
-// How far apart the solar polls come, in milliseconds. A poll is taken at the first pass of
-// loop() that is at least the poll interval after the last one (SolarManager::poll()), and a
-// pass takes the sleep of the power state the client is in, and a little more. So in NORMAL the
-// polls come an interval apart, and in CRITICAL_HIBERNATE, which sleeps 5 minutes, polls set to
-// a minute come 5 minutes apart and polls set to 7 minutes come 10 apart. That is while the
-// state stays as it is. The first poll after a change of it can come up to one pass of the
-// slower state later, and the polls before a change came as the state before it had them:
-// the watch is told neither, only how far apart the polls come in the state at each poll, so
-// that two polls which fail just then can pass for a gap (see STEP_CAP_MS). When that happens
-// follows from how the state changes: three passes in a row have to ask for another state
-// (updatePowerState()), and what they ask goes by the battery's voltage as the charger's last
-// good poll read it. So the way into CRITICAL_HIBERNATE comes within two passes of a good
-// poll, and the watch keeps its room. The way out comes two of that state's passes, 10
-// minutes, after the good poll that read the voltage for it: with polls set to between 5 and
-// about 7 minutes, two polls that fail from then on cost the time since that good poll, 20 to
-// about 25 minutes, which is not counted, once. (On the way in, two polls that fail can pass
-// for a gap only when a config update moves the power thresholds between two good polls, and
-// with other figures: polls set to between about 2 and 5 minutes cost 17.5 to about 20.5
-// minutes, and polls set to 10 minutes or just under cost 35 to about 35.5.)
+// How far apart the solar polls come by the settings, in milliseconds. A poll is taken at the
+// first pass of loop() that is at least the poll interval after the last one
+// (SolarManager::poll()), and a pass takes the sleep of the power state the client is in, and
+// a little more. So in NORMAL the polls come an interval apart, and in CRITICAL_HIBERNATE, which
+// sleeps 5 minutes, polls set to a minute come 5 minutes apart and polls set to 7 minutes come
+// 10 apart. That is while the state stays as it is, and while a pass takes little more than its
+// sleep. The first poll after a change of state can come up to one pass of the slower state
+// later, and the polls before a change came as the state before it had them. And a pass in
+// which tank sensors warm up takes as long as they do, which is minutes where they are set so
+// (sampleMonitors()): polls set to a minute then come as far apart as the passes. So this is the
+// least that the watch is told, and what it is told beside it is measured: see
+// panelPollSpacingMs().
 static uint32_t solarPollSpacingMs() {
   const uint32_t pollMs = (uint32_t)gConfig.solarCharger.pollIntervalSec * 1000UL;
   const uint32_t passMs = (uint32_t)getPowerStateSleepMs(gPowerState);
@@ -7652,6 +7677,133 @@ static uint32_t solarPollSpacingMs() {
   }
   const uint32_t passes = (pollMs + passMs - 1UL) / passMs;
   return (passes > 0 ? passes : 1UL) * passMs;
+}
+
+// For every try at a solar poll, whether it succeeded or failed: how long after the try before
+// it this one came. A poll that succeeded is timed when its read ended, which is the time that
+// the watch is given for it (SolarData::lastReadMillis), and one that failed at this call, which
+// notePanelPoll() makes in the pass of the try. So the times between the tries from one good
+// poll to the next add up to the time that the watch has between the two.
+static void timeSolarPoll() {
+  const SolarData &data = gSolarManager.getData();
+  const unsigned long at = data.lastPollOk ? (unsigned long)data.lastReadMillis : millis();
+  if (gSolarTryTimed) {
+    for (uint8_t i = SOLAR_TRY_GAPS - 1; i > 0; --i) {
+      gSolarTryGapsMs[i] = gSolarTryGapsMs[i - 1];
+    }
+    gSolarTryGapsMs[0] = (uint32_t)(at - gSolarTryAtMillis);
+  }
+  gSolarTryTimed = true;
+  gSolarTryAtMillis = at;
+}
+
+// How far apart the polls come, as the watch is told at each poll that it is given
+// (panelday::Watch::setPollInterval()): what the settings give (solarPollSpacingMs()), or how
+// far apart the last tries really came where that is more, which is a third of what the last
+// three times from one try to the next add up to, and an hour at the most
+// (SOLAR_TRY_SPACING_MAX_MS). A poll stands for the time since the poll before it when that is
+// no more than three and a half times what the watch is told (panelday::STEP_CAP_MS). So:
+//  - A client whose passes take long is judged by its passes. Polls that come 16 minutes apart,
+//    because four tank sensors warm up for 4 minutes each, stand for their 16 minutes. By the
+//    settings alone (polls set to a minute: 15 minutes at the most) every one of them came
+//    after a gap, and the watch counted no time at all: the daily report then says nothing of
+//    the panel, and no alarm comes for one that is dead.
+//  - Two polls that fail between two that succeed do not pass for a gap, in any power state
+//    and around any change of it. The three times between those four tries are the three that
+//    are kept here, and the time between the two good polls is their sum: the watch is told a
+//    third of that, and allows three and a half times as much. (By the settings alone this was
+//    open around CRITICAL_HIBERNATE, where polls come no closer than 5 minutes apart whatever
+//    they are set to, and the watch was told the spacing of the state at the poll alone.) A
+//    poll that the watch passes over for want of a reading counts as one that failed here. The
+//    same holds with one such poll between, and with none.
+//  - Three polls that fail in a row can still pass for a gap, as they did: they make four such
+//    times, of which the oldest is not kept, and of the tries the watch allows the other three
+//    and a sixth of them more. Where the polls come evenly that is less than the four. (What
+//    the settings give and the 15 minutes are allowed as they were.)
+// The hour is the limit to it: a poll never stands for more than three and a half hours. So
+// two polls that fail in a row pass for a gap after all once the three times add up to more
+// than that, which is with tries more than 70 minutes apart on average. That takes passes of
+// loop() that last minutes: a poll is due by the time its pass began and is timed when its read
+// ended, so the three times can add up to three poll intervals and four passes. With polls set
+// to an hour that is over seven and a half minutes a pass, and with polls set to a minute, over
+// fifty-one and three quarters.
+// A time that is kept from before the polls stopped or started over changes nothing. The first
+// poll after that stands for no time whatever the watch is told (pollsStopped()). At a later
+// poll such a time is still kept only while fewer than three tries came since that first poll:
+// the times since are then one or two, and the watch allows those whatever is kept beside
+// them, up to the three and a half hours.
+static uint32_t panelPollSpacingMs() {
+  uint32_t spacingMs = solarPollSpacingMs();
+  uint64_t tookMs = 0;
+  for (uint8_t i = 0; i < SOLAR_TRY_GAPS; ++i) {
+    tookMs += gSolarTryGapsMs[i];
+  }
+  uint64_t cameMs = tookMs / SOLAR_TRY_GAPS;
+  if (cameMs > SOLAR_TRY_SPACING_MAX_MS) {
+    cameMs = SOLAR_TRY_SPACING_MAX_MS;
+  }
+  if (cameMs > spacingMs) {
+    spacingMs = (uint32_t)cameMs;
+  }
+  return spacingMs;
+}
+
+// The solar reader takes a reading of the charger as it starts (SolarManager::begin()): at the
+// client's start, when a config update switches solar monitoring on or starts the reader again
+// for new line settings, and after a firmware update that failed. No poll follows it up, so
+// loop() looks for it here in every pass in which the charger is polled, before it asks for a
+// poll: a good reading that the reader holds and that notePanelPoll() has not been given is that
+// one. It is timed as the try it was, and goes to the watch as a poll of the time it was taken
+// (notePanelPoll() does both). It stands for no time, as the first poll after a start or after
+// pollsStopped() does, and the first poll that is due after it then stands for the time since
+// it. Before, the watch had nothing until that poll and counted from the one after it: with
+// polls set to an hour, the first hour after every start of the client was not counted (after a
+// start of the reader alone, up to an hour), and the alarm of a panel that stays dark came that
+// much later for each restart in its 26 hours. In all else it is a poll too, and brings what a
+// poll of that time would: an alarm that is owed from before a restart is told at it unless it
+// shows sun (it used to wait for the first poll), and so is an alarm or a repeat that fell due
+// at polls with sun that did not last; with sun, it can begin the 10 minutes that end an alarm;
+// the 6-hourly write of the flash copy can fall on it; and the day holds it, so where solar
+// monitoring is switched off before the day ends, that end writes the copy even when every poll
+// between failed (finishPanelDay()). Each of these can be a note or a write that the polls
+// alone would not have made. (An owed alarm told at a dark start's reading, with the sun back
+// after it, is one note and one write more than the polls alone, which would have sent the
+// sun's return in the alarm's place.)
+// While the flash copy is still to be read the reading is not given, as no poll is
+// (panelDayReady()), and no try at the copy is made for it: those stay with the polls, a poll
+// interval apart. It is timed and marked all the same.
+// A config update that sets the polls to another interval before the reading is given lets it
+// go (dropPanelStartRead()): it was taken before that stop. Where a daily report ends the
+// panel's day before the next pass (a firmware update that failed in the report's pass took the
+// reading, after the solar block), it is given as the day ends, as a poll of that day
+// (finishPanelDay()). A start of the reader before it is given takes a reading in its place
+// (none where that read fails), and while solar monitoring is off it is not looked for.
+static void notePanelStartRead() {
+  const SolarData &data = gSolarManager.getData();
+  if (!data.lastPollOk || (gPanelReadNoted && gPanelNotedReadMillis == (unsigned long)data.lastReadMillis)) {
+    return;
+  }
+  if (!gPanelDayReady) {
+    timeSolarPoll();
+    gPanelReadNoted = true;
+    gPanelNotedReadMillis = (unsigned long)data.lastReadMillis;
+    return;
+  }
+  notePanelPoll();
+}
+
+// A reading of a start that is still to go to the watch is let go. The polls start over while
+// the reader runs on (a config update sets another poll interval, pollsStopped()), and the
+// reading was taken before that: given afterwards, it would pass for the first poll after the
+// stop, and the poll after it would stand for the time since it, across the stop. Without it
+// that poll is the first, and stands for no time. (Where the reader itself stops, its next
+// start takes a new reading in this one's place, or none.)
+static void dropPanelStartRead() {
+  const SolarData &data = gSolarManager.getData();
+  if (data.lastPollOk) {
+    gPanelReadNoted = true;
+    gPanelNotedReadMillis = (unsigned long)data.lastReadMillis;
+  }
 }
 
 // After each solar poll: one that succeeded goes to the panel's watch, which says when the panel
@@ -7688,18 +7840,28 @@ static uint32_t solarPollSpacingMs() {
 //
 // Nothing goes to the watch while its flash copy is still to be read (panelDayReady()): a watch
 // that started from nothing would be written over a copy that is good.
+//
+// Every call is a try at a poll, good or failed, and is timed first (timeSolarPoll()): loop()
+// calls after each poll, and notePanelStartRead() for the reading of a start.
 static void notePanelPoll() {
+  // A try at a poll, good or failed: the watch goes by how far apart they come.
+  timeSolarPoll();
+  const SolarData &data = gSolarManager.getData();
+  if (data.lastPollOk) {
+    // This reading has been here, whether or not the watch can take it now (notePanelStartRead()).
+    gPanelReadNoted = true;
+    gPanelNotedReadMillis = (unsigned long)data.lastReadMillis;
+  }
   if (!panelDayReady()) {
     return;
   }
-  const SolarData &data = gSolarManager.getData();
   if (!data.lastPollOk) {
     return;
   }
   // A poll stands for the time since the one before, unless that is longer than a few polls
   // that failed between the two leave it (panelday::STEP_CAP_MS). How long that is goes by how
   // far apart the polls come now, which the watch is told here.
-  gPanelWatch.setPollInterval(solarPollSpacingMs());
+  gPanelWatch.setPollInterval(panelPollSpacingMs());
   // A poll that succeeded may still lack a reading: an array voltage or a charge current out
   // of range is not taken, and the value of an earlier poll stays in its place. That is no
   // reading of this poll, and the watch does not get it: taken for one, the sun of an earlier
@@ -7892,6 +8054,15 @@ static void finishPanelDay() {
     if (panelday::empty(gPanelWatch.today()) && gPanelDayCopyDarkSec != PANEL_DAY_COPY_UNKNOWN) {
       return;
     }
+  } else {
+    // A reading that the solar reader took as it started and that is still to go to the watch
+    // was taken in the day that ends here: a firmware update that failed in this pass took it,
+    // after the solar block (enableDfuMode()). It goes to the watch now, as a poll of this day
+    // (notePanelStartRead()), so that the first poll of the next day stands for the time since
+    // it. Given in the next pass, it would count in the next day, with its panel voltage and
+    // power among that day's figures. The report has gone without it. (There is none to give at
+    // almost every report: then this does nothing.)
+    notePanelStartRead();
   }
   gPanelWatch.finishDay();
   savePanelDay();

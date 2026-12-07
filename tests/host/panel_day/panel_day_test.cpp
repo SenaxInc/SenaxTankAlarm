@@ -436,8 +436,9 @@ static void testStepCap() {
   asClient.after(kMinuteMs, kSun);  // ten minutes after the run's first poll
   CHECK(asClient.back == 1 && !asClient.watch.alert());
   // What the client says can also be another spacing than at the poll before, with no stop: it
-  // names the spacing of its power state (solarPollSpacingMs()), and that state changes while
-  // the polls go on. Nothing starts over with that either. Here the battery recovers as the sun
+  // names the spacing of its power state, or how far apart its last tries at a poll came where
+  // that is more (panelPollSpacingMs()), and both change while the polls go on. Nothing starts
+  // over with that either. Here the battery recovers as the sun
   // comes back: the run's first two polls are the last of those that came 5 minutes apart, the
   // polls after them come a minute apart, and the sun is steady 10 minutes after the run's first
   // poll: the 5 minutes that the run had before the change count, and so does the half second
