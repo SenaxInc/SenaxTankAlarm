@@ -417,16 +417,22 @@ static void initializeNetConfigStorage() {
     return;
   }
   gNetCfgFS = new LittleFileSystem("vcfg");
-  int err = gNetCfgFS->mount(gNetCfgPart);
-  if (err) {
-    Serial.println(F("Net config: mount failed, formatting partition 4..."));
-    err = gNetCfgFS->reformat(gNetCfgPart);
-    if (err) {
-      Serial.println(F("Net config: format failed - profile will not persist"));
-      delete gNetCfgFS;
-      gNetCfgFS = nullptr;
-      return;
-    }
+  // Only a partition that holds no file system is formatted (tankalarm_mount_or_format()).
+  // A mount that fails for another reason leaves the partition, and the profile on it, as
+  // they are: the profile does not persist until the next start.
+  int err = 0;
+  const TankAlarmMount mounted = tankalarm_mount_or_format(*gNetCfgFS, gNetCfgPart, &err);
+  if (mounted == TANKALARM_MOUNT_FORMATTED) {
+    Serial.println(F("Net config: no file system on partition 4, a new one was formatted"));
+  } else if (mounted != TANKALARM_MOUNT_MOUNTED) {
+    Serial.print(mounted == TANKALARM_MOUNT_FORMAT_FAILED
+                     ? F("Net config: format failed (error ")
+                     : F("Net config: mount failed, partition 4 left as it is (error "));
+    Serial.print(err);
+    Serial.println(F(") - profile will not persist"));
+    delete gNetCfgFS;
+    gNetCfgFS = nullptr;
+    return;
   }
   gNetCfgStorageOk = true;
   Serial.println(F("Net config storage ready (QSPI p4)"));
