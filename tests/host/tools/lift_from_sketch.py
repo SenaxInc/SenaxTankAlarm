@@ -15,15 +15,21 @@ sketch's own text, not a copy that someone has to keep in step.
 
 A name that is not found exactly once, as a definition, stops the script (and the build): it was
 renamed, split or moved into a header, and the suite's list of names must follow it. So does a
-function whose end cannot be told: the script reads comments and literals, not C++. A quote that
-opens no literal (a digit separator like 1'000, an apostrophe in an #error line) is read as the
-start of one. The literal it opens ends at the next quote of the same kind on its line, whatever
-that one is (another such quote, the quote of a real literal, an apostrophe in a comment), and
-what stands between is skipped; where the line has none, the script stops with that line. Where
-what is skipped holds a brace, the function's end is found in the wrong place or not at all. That
-mostly ends in "no closing brace found" or in a compiler error on the lifted file, but it can also
-lift more than the function and still build. Keep such quotes out of a function that a suite
-lifts.
+function whose end cannot be told: the script reads comments and literals, not C++. A backslash at
+the end of a line, with nothing after it on its line or only spaces, tabs, form feeds, vertical tabs
+or NULs (GCC reads each as a line splice), carries a // comment or a literal on into the next line,
+also where it is the second half of an escaped backslash pair (GCC joins the lines before it reads
+escapes). The script joins no other lines: what a splice cuts in two (a comment's opener or closer,
+a raw string's R and its quote) is not seen as one. It reads every branch of an #if: where a
+branch's braces do not pair up within it, the function's end can be found in the wrong place or not
+at all. A quote that opens no literal (a digit separator like 1'000, an apostrophe in an #error
+line) is read as the start of one. The literal it opens ends at the next quote of the same kind on
+its line, whatever that one is (another such quote, the quote of a real literal, an apostrophe in a
+comment), and what stands between is skipped; where the line has none, the script stops with that
+line. Where what is skipped holds a brace, the function's end is found in the wrong place or not at
+all. That mostly ends in "no closing brace found" or in a compiler error on the lifted file, but it
+can also lift more than the function and still build. Keep such quotes, splices and branches out of
+a function that a suite lifts.
 """
 import re
 import sys
@@ -53,8 +59,10 @@ def lift_variable(src, name):
 
 
 # What stands before the quote that opens a raw string literal: R, with or without an encoding
-# prefix, and no part of a longer name.
-RAW_STRING_PREFIX = re.compile(r"(?<![A-Za-z0-9_])(?:u8|u|U|L)?R$")
+# prefix, and no part of a longer name (GCC's names may hold $ and letters that are not ASCII, as
+# \w does). It touches the quote (\Z, not $, which also matches before a line's end: an R that ends
+# a line is no prefix of a string on the next one).
+RAW_STRING_PREFIX = re.compile(r"(?<![\w$])(?:u8|u|U|L)?R\Z")
 # ... and what follows that quote: the delimiter, and the opening parenthesis.
 RAW_STRING_OPENING = re.compile(r'"([^ ()\\\t\v\f\n]{0,16})\(')
 
@@ -72,6 +80,28 @@ def raw_string_end(src, quote):
     return len(src) if end < 0 else end + len(opening.group(1)) + 2
 
 
+# What may stand between a backslash and the end of its line for GCC to read the two as a line
+# splice (libcpp's "is_nvspace"): the line then goes on in the next one.
+SPLICE_SPACE = " \t\f\v\0"
+
+
+def line_ends_in_splice(src, newline):
+    """Whether the line that ends at `newline` ends in a line splice."""
+    i = newline - 1
+    while i >= 0 and src[i] in SPLICE_SPACE:
+        i -= 1
+    return i >= 0 and src[i] == "\\"
+
+
+def splice_end(src, backslash):
+    """The index after the line's end where the backslash at `backslash` starts a line splice;
+    -1 where it does not."""
+    i = backslash + 1
+    while i < len(src) and src[i] in SPLICE_SPACE:
+        i += 1
+    return i + 1 if i < len(src) and src[i] == "\n" else -1
+
+
 class LiteralDoesNotEnd(Exception):
     """A quote at index `at` opens a string or character literal that does not end on its line."""
 
@@ -83,7 +113,7 @@ class LiteralDoesNotEnd(Exception):
 def closing_brace(src, opening):
     """The index of the brace that closes the one at `opening`, or -1. Braces in comments, in
     string literals (raw ones too) and in character literals do not count. An ordinary literal
-    ends on the line it begins on (a backslash before the line's end carries it over): one that
+    ends on the line it begins on (a line splice at the line's end carries it over): one that
     does not is no literal, and what follows it cannot be told (LiteralDoesNotEnd)."""
     depth = 0
     i = opening
@@ -91,13 +121,13 @@ def closing_brace(src, opening):
         c = src[i]
         if src.startswith("//", i):
             i = src.find("\n", i)
-            while i > 0 and src[i - 1] == "\\":  # the comment goes on in the next line
+            while i > 0 and line_ends_in_splice(src, i):  # the comment goes on in the next line
                 i = src.find("\n", i + 1)
             if i < 0:
                 break
             continue
         if src.startswith("/*", i):
-            i = src.find("*/", i)
+            i = src.find("*/", i + 2)  # from after the opener: "/*/" ends no comment
             if i < 0:
                 break
             i += 2
@@ -112,7 +142,21 @@ def closing_brace(src, opening):
             while i < len(src) and src[i] != c:
                 if src[i] == "\n":
                     raise LiteralDoesNotEnd(quote)
-                i += 2 if src[i] == "\\" else 1
+                if src[i] == "\\":
+                    after = splice_end(src, i)
+                    if after < 0:
+                        # An escape: the backslash and the character after it, which comes after
+                        # any line splices that stand between the two (GCC joins lines first).
+                        # Where the line ends there instead, the backslash escapes nothing: the
+                        # literal does not end on its line.
+                        after = i + 1
+                        while src.startswith("\\", after) and splice_end(src, after) >= 0:
+                            after = splice_end(src, after)
+                        if after < len(src) and src[after] != "\n":
+                            after += 1
+                    i = after
+                else:
+                    i += 1
             i += 1
             continue
         if c == "{":
