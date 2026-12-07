@@ -17536,7 +17536,11 @@ static TankAlarmStored readClientConfigSnapshots() {
     // Account for all struct field sizes plus tab separators to avoid silent truncation
     static const size_t EXTENDED_FIELDS_MAX = 1 + 1 + 1 + 16 + 1 + 14 + 1 + 16 + 1 + 3 + 1 + 14;  // ~70 bytes
     char lineBuffer[sizeof(((ClientConfigSnapshot*)0)->uid) + 1 + sizeof(((ClientConfigSnapshot*)0)->payload) + EXTENDED_FIELDS_MAX + 2];
-    while (fgets(lineBuffer, sizeof(lineBuffer), file) != nullptr && gClientConfigCount < MAX_CLIENT_CONFIG_SNAPSHOTS) {
+    // A read that failed ends the loop: what fgets() handed on then is a part of a line, and a
+    // file whose read failed is not read again (tankalarm_posix_file_size()). The cache then
+    // counts as not read (below).
+    while (fgets(lineBuffer, sizeof(lineBuffer), file) != nullptr && !ferror(file) &&
+           gClientConfigCount < MAX_CLIENT_CONFIG_SNAPSHOTS) {
       // Check if line was truncated (no newline at end of non-empty buffer)
       size_t buflen = strlen(lineBuffer);
       if (buflen == sizeof(lineBuffer) - 1 && lineBuffer[sizeof(lineBuffer) - 2] != '\n') {
@@ -17545,6 +17549,9 @@ static TankAlarmStored readClientConfigSnapshots() {
         // Skip the rest of the truncated line
         int c;
         while ((c = fgetc(file)) != '\n' && c != EOF) { }
+        if (ferror(file)) {
+          break;  // as above: not read again
+        }
         continue;
       }
       String line = String(lineBuffer);
@@ -19982,7 +19989,11 @@ static void recalculateCalibration(SensorCalibration *cal) {
     
     bool logUnread = false;  // a read failed, or there was no memory for a line
     char lineBuffer[256];
-    while (fgets(lineBuffer, sizeof(lineBuffer), file) != nullptr && totalCount < MAX_CALIBRATION_ENTRIES) {
+    // A read that failed ends the loop: what fgets() handed on then is a part of a line, and a
+    // file whose read failed is not read again (tankalarm_posix_file_size()). Read on, the log
+    // can stop the device (an assertion of LittleFS) or hand on bytes that are not its own.
+    while (fgets(lineBuffer, sizeof(lineBuffer), file) != nullptr && !ferror(file) &&
+           totalCount < MAX_CALIBRATION_ENTRIES) {
       const size_t rawLen = strlen(lineBuffer);
       String line = String(lineBuffer);
       if (line.length() != rawLen) {
@@ -20473,7 +20484,11 @@ static TankAlarmStored readCalibrationData() {
     uint16_t linesSeen = 0;  // lines that are not empty
     
     char lineBuffer[384];
-    while (fgets(lineBuffer, sizeof(lineBuffer), file) != nullptr && gSensorCalibrationCount < MAX_CALIBRATION_SENSORS) {
+    // A read that failed ends the loop: what fgets() handed on then is a part of a line, and a
+    // file whose read failed is not read again (tankalarm_posix_file_size()). The file then
+    // counts as not read (below).
+    while (fgets(lineBuffer, sizeof(lineBuffer), file) != nullptr && !ferror(file) &&
+           gSensorCalibrationCount < MAX_CALIBRATION_SENSORS) {
       const size_t rawLen = strlen(lineBuffer);
       String line = String(lineBuffer);
       if (line.length() != rawLen) {

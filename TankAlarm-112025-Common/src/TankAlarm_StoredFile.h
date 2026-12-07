@@ -118,8 +118,8 @@ static inline FILE *tankalarm_posix_fopen_stored(const char *path, const char *m
     // Not there, by a look: the file after all, or its .tmp when that is its only copy.
     return tankalarm_posix_fopen_saved(path, mode);
   }
-  // The look found the file. tankalarm_posix_fopen_saved() would go on to the .tmp if this
-  // open said "not there", and a .tmp beside a file is not the file.
+  // The look found the file. tankalarm_posix_fopen_saved() reads the .tmp where its open, and a
+  // look after it, say "not there", and a .tmp beside a file is not the file.
   FILE *fp = fopen(path, mode);
   if (fp == nullptr && errno == ENOENT) {
     // The look found the file and the open did not: one of the two answers is wrong.
@@ -166,9 +166,10 @@ static inline TankAlarmStored tankalarm_posix_read_saved(const char *path, size_
 
   const char *why = nullptr;
   char *text = nullptr;
+  // -1 also where the place could not be put back at the start, or a read inside the look failed:
+  // the file is then not read from anywhere (tankalarm_posix_file_size()).
   const long size = tankalarm_posix_file_size(fp);
-  // The look at the size may have left the place anywhere: read from the start, or not at all.
-  if (size < 0 || fseek(fp, 0, SEEK_SET) != 0) {
+  if (size < 0) {
     why = "its size cannot be told";
   } else if (size == 0) {
     // An empty file holds nothing that a save could lose. A read confirms that it is empty.

@@ -560,13 +560,7 @@ static void testReadFails(const std::string &path) {
   CHECK(fault::fseeks == 2);
   CHECK(got.stored == TANKALARM_STORED_UNREAD);
   CHECK(!got.gaveText);
-  // ... and where its own seek to the start fails, nothing is read from wherever the place is.
-  clear(path);
-  put(path, "kept");
-  fault::fseekFailAt = 3;
-  got = load(path, 100);
-  CHECK(got.stored == TANKALARM_STORED_UNREAD);
-  CHECK(!got.gaveText);
+  // ... and where the way there fails.
   clear(path);
   put(path, "kept");
   fault::fseekFailAt = 1;
@@ -597,10 +591,12 @@ static void testReadFails(const std::string &path) {
   fault::reset();
   CHECK(contents(path) == "kept");
 
-  // The same file reads once the trouble is over.
+  // The same file reads once the trouble is over, with the place where the look at the size put
+  // it back: two seeks in all.
   got = load(path, 100);
   CHECK(got.stored == TANKALARM_STORED_READ);
   CHECK(got.text == "kept");
+  CHECK(fault::fseeks == 2);
 }
 
 static void testReadLooksFirst(const std::string &path) {
