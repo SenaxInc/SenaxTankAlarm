@@ -3591,7 +3591,9 @@ static bool loadConfigFromFlash(ClientConfig &cfg) {
     : 0;
 
   // Load config epoch timestamp
-  cfg.configEpoch = doc["configEpoch"].is<int>() ? (uint32_t)doc["configEpoch"].as<int>() : 0;
+  // Saved as a uint32_t (saveConfigToFlash()). is<int>() would load 0 for a time from 2038 on
+  // (2^31), and a negative number as a time past every config's.
+  cfg.configEpoch = doc["configEpoch"] | (uint32_t)0;
 
   // Support both "sensors" (from server) and "monitors" (local config) array names
   JsonArray monitorsArray = doc["sensors"].as<JsonArray>();

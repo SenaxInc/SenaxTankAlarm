@@ -12375,8 +12375,9 @@ static ConfigDispatchStatus dispatchClientConfig(const char *clientUid, JsonVari
   return ConfigDispatchStatus::CachedOnly;
 }
 
-// Retry sending any cached configs that previously failed Notecard dispatch.
-// Called automatically from loop() every 60 seconds and manually via /api/config/retry.
+// Sends again each cached config that its client has not answered for yet (pendingDispatch):
+// one the Notecard did not take, and one sent and not acknowledged yet (M-43). Called from loop()
+// every 60 minutes; /api/config/retry sends again with handleConfigRetryPost().
 static void dispatchPendingConfigs() {
   for (uint8_t i = 0; i < gClientConfigCount; ++i) {
     if (!gClientConfigs[i].pendingDispatch) continue;
