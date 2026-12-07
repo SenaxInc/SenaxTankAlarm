@@ -28,6 +28,10 @@
 // C-T01: pure alarm debounce / rate-window helpers (no Arduino deps; host-tested in tests/host)
 #include "TankAlarm_AlarmDebounce.h"
 
+// The solar-only state kept on flash: its fields, its JSON text, and what a running client takes
+// from a stored copy (no Arduino deps; host-tested in tests/host/solar_state)
+#include "TankAlarm_SolarState.h"
+
 #include <Arduino.h>
 #include <Wire.h>
 
@@ -904,6 +908,26 @@ static bool gFirmwareJustUpdated = false;
 static unsigned long gSolarOnlyBatFailLastIncrMillis = 0; // When bat-fail count was last incremented
 static bool gSolarOnlyStateSaved = false;         // Has state been saved during sunset?
 
+// The solar-only state file. It is named here, beside the mount it is on, and the build stops if
+// it is anywhere else: it used to be "/fs/solar_state.json" (TankAlarm_Battery.h), which on this
+// client is the update partition's FAT volume, mounted by the MCUboot core. FAT's rename() does
+// not replace a file, so only the first save took the file's place and every later one failed.
+// The old file and its .tmp are left where they are: taking them away would mean more writes to
+// the update partition, and they never held more than the first save and the last attempt.
+#if defined(POSIX_FILE_IO_AVAILABLE)
+  #define SOLAR_STATE_FILE POSIX_FS_PREFIX "/solar_state.json"
+  static_assert(solarstate::pathIsUnder(SOLAR_STATE_FILE, POSIX_FS_PREFIX),
+                "SOLAR_STATE_FILE must be on the client's own file system");
+#else
+  #define SOLAR_STATE_FILE "/solar_state.json"
+#endif
+
+// What the solar state file holds, when this run knows it: set by a read or a save that worked,
+// so that a state that has not changed is not written again (a save wears the flash, whatever
+// its size). Not known after a save that failed or a file that could not be read.
+static solarstate::State gSolarStateOnFlash = solarstate::none();
+static bool gSolarStateOnFlashKnown = false;
+
 // 24-hour decay period for battery failure counter (prevents long-term false accumulation)
 #ifndef SOLAR_BAT_FAIL_DECAY_MS
 #define SOLAR_BAT_FAIL_DECAY_MS (24UL * 60UL * 60UL * 1000UL)  // 24 hours
@@ -1519,7 +1543,9 @@ static void sendPowerStateChange(PowerState oldState, PowerState newState, float
 static const char* getPowerStateDescription(PowerState state);
 static unsigned long getPowerStateSleepMs(PowerState state);
 // Solar-only (no battery) mode
+static bool readSolarStateFile();
 static void loadSolarStateFromFlash();
+static void takeStoredSolarCounters();
 static void saveSolarStateToFlash();
 // Firmware-update detection: compares persisted build seq to FIRMWARE_BUILD_SEQ at boot
 static void checkFirmwareUpdateMarker();
@@ -2505,10 +2531,10 @@ void loop() {
       // Opportunistic reporting: send ASAP if overdue by configured threshold
       double nowEpoch = currentEpoch();
       if (nowEpoch > 0.0 && gSolarOnlyStartupComplete && isSensorVoltageGateOpen()) {
-        double hoursSinceLastReport = 9999.0;
-        if (gSolarOnlyLastReportEpoch > 0.0) {
-          hoursSinceLastReport = (nowEpoch - gSolarOnlyLastReportEpoch) / 3600.0;
-        }
+        // "Long ago" when no report time is known, and when the stored one is more than a day
+        // ahead of the clock (see solarstate::hoursSinceReport()).
+        const double hoursSinceLastReport =
+            solarstate::hoursSinceReport(nowEpoch, gSolarOnlyLastReportEpoch);
         if (hoursSinceLastReport >= (double)gConfig.solarOnlyConfig.opportunisticReportHours) {
           reportDue = true;
         }
@@ -5142,7 +5168,9 @@ static void applyConfigUpdate(const JsonDocument &doc) {
       gSolarOnlySensorsReady = true;
       gSolarOnlySunsetActive = false;
       gSolarOnlyStateSaved = false;
-      loadSolarStateFromFlash();
+      // The stored boot count and report time only. A full load here put the stored sunset
+      // flag back over the one cleared two lines up, and an older report time over this run's.
+      takeStoredSolarCounters();
       Serial.println(F("Solar-only mode enabled (runtime)"));
       addSerialLog("Solar-only mode enabled via config update");
     } else if (!gConfig.solarOnlyConfig.enabled && wasEnabled) {
@@ -7792,95 +7820,141 @@ static void sendPowerStateChange(PowerState oldState, PowerState newState, float
 // ============================================================================
 
 /**
- * Load persisted solar-only state from flash.
- * Restores last report epoch and boot count across power cycles.
+ * Read the solar state file into gSolarStateOnFlash. Returns false when there is no state to
+ * take: no file, a file that cannot be read, text that is not a state, or no memory to read it.
+ *
+ * A file that cannot be read is treated like no file, and the next save writes over it. Nothing
+ * waits for such a file to come back: every field is written again within a day (the report
+ * time at the next daily report, the flags at the next sunset or battery event), so what a lost
+ * file costs is one early daily report and a boot count that starts again. Holding the saves
+ * back until the file reads again would leave the state stuck instead.
  */
-static void loadSolarStateFromFlash() {
+static bool readSolarStateFile() {
+  gSolarStateOnFlashKnown = false;
 #ifdef FILESYSTEM_AVAILABLE
+  if (!isStorageAvailable()) {
+    return false;
+  }
+  char buf[solarstate::kTextSize];
+  size_t len = 0;
   #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
-    if (!mbedFS) return;
+    errno = 0;
     FILE *file = fopen(SOLAR_STATE_FILE, "r");
     if (!file) {
-      Serial.println(F("No solar state file found - first boot"));
-      return;
+      if (errno == ENOENT) {
+        Serial.println(F("No solar state file found"));
+      } else {
+        Serial.print(F("Warning: solar state file did not open, errno "));
+        Serial.println(errno);
+      }
+      return false;
     }
-    char buf[256];
-    size_t len = fread(buf, 1, sizeof(buf) - 1, file);
+    len = fread(buf, 1, sizeof(buf) - 1, file);
+    const bool readFailed = (ferror(file) != 0);
     fclose(file);
-    buf[len] = '\0';
-    
-    JsonDocument doc;
-    if (deserializeJson(doc, buf) == DeserializationError::Ok) {
-      gSolarOnlyLastReportEpoch = doc["lastReportEpoch"].is<double>() ? doc["lastReportEpoch"].as<double>() : 0.0;
-      gSolarOnlyBootCount = doc["bootCount"].is<unsigned long>() ? doc["bootCount"].as<unsigned long>() : 0;
-      gSolarOnlyBatteryFailed = doc["batteryFailed"].is<bool>() ? doc["batteryFailed"].as<bool>() : false;
-      gSolarOnlySunsetActive = doc["sunsetActive"].is<bool>() ? doc["sunsetActive"].as<bool>() : false;
-      Serial.println(F("Solar state loaded from flash"));
+    if (readFailed) {
+      Serial.println(F("Warning: solar state file could not be read"));
+      return false;
     }
   #else
     // STM32 LittleFS path
     if (!LittleFS.exists(SOLAR_STATE_FILE)) {
-      Serial.println(F("No solar state file found - first boot"));
-      return;
+      Serial.println(F("No solar state file found"));
+      return false;
     }
     File file = LittleFS.open(SOLAR_STATE_FILE, "r");
     if (!file) {
-      Serial.println(F("No solar state file found - first boot"));
-      return;
+      Serial.println(F("Warning: solar state file did not open"));
+      return false;
     }
-    char buf[256];
-    size_t len = file.readBytes(buf, sizeof(buf) - 1);
+    len = file.readBytes(buf, sizeof(buf) - 1);
     file.close();
-    buf[len] = '\0';
-    
-    JsonDocument doc;
-    if (deserializeJson(doc, buf) == DeserializationError::Ok) {
-      gSolarOnlyLastReportEpoch = doc["lastReportEpoch"].is<double>() ? doc["lastReportEpoch"].as<double>() : 0.0;
-      gSolarOnlyBootCount = doc["bootCount"].is<unsigned long>() ? doc["bootCount"].as<unsigned long>() : 0;
-      gSolarOnlyBatteryFailed = doc["batteryFailed"].is<bool>() ? doc["batteryFailed"].as<bool>() : false;
-      gSolarOnlySunsetActive = doc["sunsetActive"].is<bool>() ? doc["sunsetActive"].as<bool>() : false;
-      Serial.println(F("Solar state loaded from flash (LittleFS)"));
-    }
   #endif
+  buf[len] = '\0';
+
+  solarstate::State stored;
+  if (!solarstate::decode(buf, &stored)) {
+    // Not a state, or no memory to read it as one.
+    Serial.println(F("Warning: solar state file did not read as a solar state - starting a new one"));
+    return false;
+  }
+  gSolarStateOnFlash = stored;
+  gSolarStateOnFlashKnown = true;
+  return true;
+#else
+  return false;
 #endif
 }
 
 /**
+ * A start in solar-only mode: take the whole stored state (last report time, boot count and
+ * both flags) across the power cycle. Only setup() calls this, before this run has set anything
+ * of its own. A client that is already running calls takeStoredSolarCounters() instead.
+ */
+static void loadSolarStateFromFlash() {
+  if (!readSolarStateFile()) {
+    return;
+  }
+  gSolarOnlyLastReportEpoch = gSolarStateOnFlash.lastReportEpoch;
+  gSolarOnlyBootCount = gSolarStateOnFlash.bootCount;
+  gSolarOnlyBatteryFailed = gSolarStateOnFlash.batteryFailed;
+  gSolarOnlySunsetActive = gSolarStateOnFlash.sunsetActive;
+  Serial.println(F("Solar state loaded from flash"));
+}
+
+/**
+ * Solar-only behaviour begins while the client runs (the battery-failure fallback, or solar-only
+ * switched on by a new configuration): take the stored boot count and last report time where
+ * they are ahead of this run's, and leave both flags as this run has them. See
+ * solarstate::takeStoredCounters().
+ */
+static void takeStoredSolarCounters() {
+  if (!readSolarStateFile()) {
+    return;
+  }
+  solarstate::takeStoredCounters(gSolarStateOnFlash, &gSolarOnlyLastReportEpoch,
+                                 &gSolarOnlyBootCount);
+}
+
+/**
  * Save solar-only state to flash for persistence across power cycles.
+ * Nothing is written when the file is known to hold this state already.
  */
 static void saveSolarStateToFlash() {
 #ifdef FILESYSTEM_AVAILABLE
+  if (!isStorageAvailable()) {
+    return;
+  }
+  const solarstate::State state = {gSolarOnlyLastReportEpoch, gSolarOnlyBootCount,
+                                   gSolarOnlyBatteryFailed, gSolarOnlySunsetActive};
+  if (gSolarStateOnFlashKnown && solarstate::same(state, gSolarStateOnFlash)) {
+    return;
+  }
+
+  char buf[solarstate::kTextSize];
+  const size_t len = solarstate::encode(state, buf, sizeof(buf));
+  if (len == 0) {
+    // Out of memory for the JSON document: what there is of it must not replace the file.
+    Serial.println(F("Warning: Failed to save solar state (no memory)"));
+    return;
+  }
+
+  // Not known again until this write is known to have taken the file's place.
+  gSolarStateOnFlashKnown = false;
   #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
-    if (!mbedFS) return;
-    JsonDocument doc;
-    doc["lastReportEpoch"] = gSolarOnlyLastReportEpoch;
-    doc["bootCount"] = gSolarOnlyBootCount;
-    doc["batteryFailed"] = gSolarOnlyBatteryFailed;
-    doc["sunsetActive"] = gSolarOnlySunsetActive;
-    
-    char buf[256];
-    size_t len = serializeJson(doc, buf, sizeof(buf));
-    
     // Use atomic write to prevent corruption on power loss/brownout
-    if (!tankalarm_posix_write_file_atomic(SOLAR_STATE_FILE, buf, len)) {
-      Serial.println(F("Warning: Failed to save solar state"));
-    }
+    const bool saved = tankalarm_posix_write_file_atomic(SOLAR_STATE_FILE, buf, len);
   #else
     // STM32 LittleFS path
-    JsonDocument doc;
-    doc["lastReportEpoch"] = gSolarOnlyLastReportEpoch;
-    doc["bootCount"] = gSolarOnlyBootCount;
-    doc["batteryFailed"] = gSolarOnlyBatteryFailed;
-    doc["sunsetActive"] = gSolarOnlySunsetActive;
-    
-    char buf[256];
-    size_t len = serializeJson(doc, buf, sizeof(buf));
-    
-    if (!tankalarm_littlefs_write_file_atomic(SOLAR_STATE_FILE,
-            (const uint8_t *)buf, len)) {
-      Serial.println(F("Warning: Failed to save solar state (LittleFS)"));
-    }
+    const bool saved = tankalarm_littlefs_write_file_atomic(SOLAR_STATE_FILE,
+            (const uint8_t *)buf, len);
   #endif
+  if (!saved) {
+    Serial.println(F("Warning: Failed to save solar state"));
+    return;
+  }
+  gSolarStateOnFlash = state;
+  gSolarStateOnFlashKnown = true;
 #endif
 }
 
@@ -8394,8 +8468,10 @@ static void updatePowerState() {
           publishNote(ALARM_FILE, doc, true);
         }
         
-        // Load solar state if not already loaded
-        loadSolarStateFromFlash();
+        // Take the boot count and report time that an earlier solar-only spell left on flash,
+        // never its flags. A full load here put the stored batteryFailed (false) back over the
+        // flag raised above, so every pass in CRITICAL raised it and sent this alarm again.
+        takeStoredSolarCounters();
         saveSolarStateToFlash();
       }
     } else if (gPowerState < POWER_STATE_CRITICAL_HIBERNATE) {

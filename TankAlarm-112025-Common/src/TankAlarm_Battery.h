@@ -308,8 +308,10 @@ struct SolarOnlyConfig {
 #define SOLAR_ONLY_DEFAULT_REPORT_HOURS        20      // Report if >20h since last
 #define SOLAR_ONLY_DEFAULT_FAILURE_THRESHOLD   10      // 10 consecutive critical readings
 
-// State persistence file for solar-only mode (survives power cycles)
-#define SOLAR_STATE_FILE "/fs/solar_state.json"
+// The state persistence file for solar-only mode (survives power cycles) is named by the client
+// sketch, SOLAR_STATE_FILE, beside the mount it is on. It was named here as
+// "/fs/solar_state.json": on the client "/fs" is the update partition's FAT volume, where a save
+// could not replace the file.
 
 /**
  * Initialize SolarOnlyConfig with defaults.
