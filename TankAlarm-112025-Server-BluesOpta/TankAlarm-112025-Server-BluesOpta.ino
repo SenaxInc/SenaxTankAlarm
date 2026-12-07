@@ -546,7 +546,14 @@ struct ClientMetadata {
   // Last system-level alarm (solar/battery/power) — stored here, not on SensorRecord
   char lastSystemAlarmType[16];  // "solar", "battery", "power", "battery_failure", "solar_sunset", "i2c-error-rate", or ""
   double lastSystemAlarmEpoch;   // When the last system alarm was received
-  double lastSystemSmsEpoch;     // When the last system-alarm SMS was sent (per-client rate limit)
+  double lastSystemSmsEpoch;     // When the last system-alarm text and email went out (per-client limit),
+                                 // but for the solar panel's alarm, which has rules of its own (handleAlarm()):
+  double lastPanelSmsEpoch;      // when its last text and email went out,
+  bool lastPanelSmsDark;         // whether that one was "panel_dark",
+  bool lastPanelAlarmDark;       // whether the newest of its alarms was "panel_dark",
+  uint32_t lastPanelAlarmAt;     // and that one's time (panelday::noteTime(): its "t", else when it reached
+                                 // Notehub). Like lastSystemSmsEpoch, these are kept in RAM only: a restart,
+                                 // or the record giving way to another client's, starts them over.
   // Cellular signal strength (from client daily reports)
   int8_t signalBars;         // 0-4 bars, -1 = unknown
   int16_t signalRssi;        // RSSI in dBm
@@ -13223,11 +13230,44 @@ static void handleAlarm(JsonDocument &doc, double epoch) {
     // the per-sensor rate limiter, allowing SMS floods from rapid power transitions.
     // v1.6.15 (P1-4): rate-limit per-client (stored on ClientMetadata) instead of a single
     // fleet-wide static, so one chatty client can no longer suppress alarms from others.
+    // The solar panel's alarm has rules of its own, apart from the limit that the client's other
+    // system alarms share. Under that one it lost its text and its email to any of them (a
+    // battery alarm, say) that had a text in the five minutes before it, and took theirs in the
+    // five minutes after it, while a panel_dark is told again only a day later, and a panel_ok
+    // not at all (but when a restart of the client sends it a second time). A panel alarm is told
+    // unless it is older than the newest panel alarm before it (it came late), or as old and says
+    // the same (the same note again), or it says the same as the last one told (dark, or not)
+    // within five minutes of it, as two of a client's notes that arrive together can, or the
+    // second sending of one. So a panel_dark and the panel_ok after it are both told, also when
+    // they arrive together, or have one time (notes without the client's time that reached
+    // Notehub in the same second). The order counts every panel alarm, also one that asks for
+    // no text. It and the five minutes are kept in RAM (ClientMetadata), so they hold within one
+    // run of the server, while it keeps the client's record. As for the other system alarms,
+    // nothing is told while the server's clock is not set.
     bool smsRequested = doc["se"] | false;
+    bool panelNotNewer = false;
+    if (isPanelAlarm && meta) {
+      // The alarm's time (panelday::noteTime(): its "t", or when it reached Notehub where the "t"
+      // is missing or too far ahead; 0 when it has no time at all, and then it is not ordered).
+      // notePanelAlarm() orders it by the same time, and of two notes of one time takes the later
+      // (ClientPanel::say()): here the later is held back only when it says the same.
+      const uint32_t at = panelday::noteTime(doc["t"] | 0.0, epoch, currentEpoch());
+      panelNotNewer = at != 0 && (at < meta->lastPanelAlarmAt ||
+                                  (at == meta->lastPanelAlarmAt && panelAlert.dark == meta->lastPanelAlarmDark));
+      if (at != 0 && !panelNotNewer) {
+        meta->lastPanelAlarmAt = at;
+        meta->lastPanelAlarmDark = panelAlert.dark;
+      }
+    }
     if (smsRequested) {
       double smsNow = currentEpoch();
       double lastSms = meta ? meta->lastSystemSmsEpoch : 0.0;
-      if (smsNow - lastSms >= MIN_SMS_ALERT_INTERVAL_SECONDS) {
+      if (isPanelAlarm && meta) {
+        lastSms = (meta->lastPanelSmsDark == panelAlert.dark) ? meta->lastPanelSmsEpoch : 0.0;
+      }
+      if (panelNotNewer) {
+        Serial.println(F("Solar panel alarm text and email not sent: no newer than one before it"));
+      } else if (smsNow - lastSms >= MIN_SMS_ALERT_INTERVAL_SECONDS) {
         const char *siteName = doc["s"] | "";
         char message[160];
         int written = 0;
@@ -13265,9 +13305,16 @@ static void handleAlarm(JsonDocument &doc, double epoch) {
         sendSmsAlert(message);
         sendEmailAlert("TankAlarm Alert", message);  // per-contact email channel
         if (meta) {
-          meta->lastSystemSmsEpoch = smsNow;
+          if (isPanelAlarm) {
+            meta->lastPanelSmsEpoch = smsNow;
+            meta->lastPanelSmsDark = panelAlert.dark;
+          } else {
+            meta->lastSystemSmsEpoch = smsNow;
+          }
           gClientMetadataDirty = true;
         }
+      } else if (isPanelAlarm) {
+        Serial.println(F("Solar panel alarm text and email suppressed by rate limit"));
       } else {
         Serial.println(F("System alarm SMS suppressed by rate limit"));
       }

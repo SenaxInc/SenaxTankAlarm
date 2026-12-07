@@ -885,6 +885,20 @@ static unsigned long gLastBatteryPollMillis = 0;
 static unsigned long gLastBatteryAlarmMillis = 0;
 static BatteryAlertType gLastBatteryAlert = BATTERY_ALERT_NONE;
 static float gLastBatteryAlertVoltage = 0.0f;
+// The battery's lowest and highest voltage of the day (gBatteryData's voltageMin and voltageMax,
+// the daily report's battery vMin and vMax) are those that its samples took of readings made
+// after the last daily report, and, until the first such sample, of the last reading before it.
+// pollBatteryVoltage() samples its source's last reading (getEffectiveBatteryVoltage()) every few
+// minutes and at each daily report, and that reading can be older than the report: the charger's
+// last good poll can be an hour old (its pollIntervalSec), older after polls that failed, and so
+// can the Vin divider's last reading. So these hold each source's last reading when the day began
+// (the charger's by the time of its read, the divider's by the count of its readings), and
+// whether a sample of a newer one has come. Until one has, samples of the older readings stand
+// in, so that a report that comes first still has figures when its source answers, as the solar
+// block's bvMin and bvMax keep the last voltage (SolarManager::resetDailyStats()).
+static uint32_t gBatteryDayMpptRead = 0;  // SolarData::lastReadMillis (0: no read yet)
+static uint32_t gBatteryDayVinRead = 0;   // gVinReadCount
+static bool gBatteryDayFresh = false;
 
 // The solar panel's watch (TankAlarm_PanelDay.h), fed every solar poll that succeeded. It keeps
 // the day's panel figures for the daily report, and the time without steady sun, which becomes
@@ -986,6 +1000,7 @@ static uint8_t gDailyReportTries = 0;                // ... and how many tries i
 
 // Analog Vin voltage divider monitoring
 static float gVinVoltage = 0.0f;          // Last reading from voltage divider (actual battery V)
+static uint32_t gVinReadCount = 0;        // Readings of the divider since the start (readVinDividerVoltage())
 static unsigned long gLastVinPollMillis = 0;
 
 // Solar-Only (No Battery) runtime state
@@ -7898,12 +7913,12 @@ static void notePanelPoll() {
 }
 
 // The panel's alarm, as a solar alarm note: "panel_dark" after 26 hours without steady sun and
-// every 24 hours while that lasts, "panel_ok" when the sun is back. The server sends a text for
-// it when "se" is set, which follows the low-battery setting: whoever is told of a flat battery
-// is told of the dead panel that comes weeks before it. In CRITICAL_HIBERNATE the first alarm
-// and "panel_ok" still go out, as each is sent once; the daily repeats are left out, as the
-// other solar alarms are, to save power. A first alarm that is still owed when its repeat falls
-// due stays the first alarm (panelday::Watch::owed()), so it is not left out with them.
+// every 24 hours while that lasts, "panel_ok" when the sun is back. The server sends a text and an
+// email for it when "se" is set, which follows the low-battery setting: whoever is told of a flat
+// battery is told of the dead panel that comes weeks before it. In CRITICAL_HIBERNATE the first
+// alarm and "panel_ok" still go out, as each is sent once; the daily repeats are left out, as the
+// other solar alarms are, to save power. A first alarm that is still owed when its repeat falls due
+// stays the first alarm (panelday::Watch::owed()), so it is not left out with them.
 // True when the alarm needs no more telling: its note went to publishNote(), or it is a repeat
 // that is left out. False when the note could not be built whole, for lack of memory: the watch
 // then keeps owing the alarm, and notePanelPoll() tries again.
@@ -8215,6 +8230,27 @@ static bool savePanelDay() {
 // analog Vin divider as fallback). Notecard card.voltage is never used (Fix 11).
 // ============================================================================
 
+// The battery's day begins again (see gBatteryDayFresh). sendDailyReport() calls this once a
+// report has gone out.
+static void startBatteryDay() {
+  gBatteryData.voltageMin = 0.0f;
+  gBatteryData.voltageMax = 0.0f;
+  gBatteryDayMpptRead = gSolarManager.getData().lastReadMillis;
+  gBatteryDayVinRead = gVinReadCount;
+  gBatteryDayFresh = false;
+}
+
+// Whether the reading that pollBatteryVoltage() got from `src` (gEffectiveVoltageSource) was made
+// after the battery's day began: a read of the charger at another time than the one noted then,
+// or a later reading of the Vin divider. (Only a read of the charger exactly 2^32 ms, 49.7 days,
+// after the one noted, millis() having gone round, would pass for it, and the next would not.)
+static bool batteryReadSinceDayStart(const char *src) {
+  if (strcmp(src, "mppt") == 0) {
+    return gSolarManager.getData().lastReadMillis != gBatteryDayMpptRead;
+  }
+  return gVinReadCount != gBatteryDayVinRead;
+}
+
 /**
  * Poll battery voltage from the active source (MPPT or Vin divider) and update BatteryData.
  * Returns true if a valid voltage was sampled, false otherwise.
@@ -8223,8 +8259,8 @@ static bool savePanelDay() {
  * card.voltage is the regulated ~5V DC-DC rail (not the 12V battery) and so was unusable.
  * This function now reads getEffectiveBatteryVoltage(), which honors strict priority
  * MPPT > Vin divider (Fix 9). Trend statistics (weekly/monthly/SOC) that the Notecard used
- * to provide are not reconstructed in firmware; running min/max are tracked since the last
- * daily report.
+ * to provide are not reconstructed in firmware; the lowest and highest voltage are kept of the
+ * readings made since the last daily report (see gBatteryDayFresh).
  */
 static bool pollBatteryVoltage(BatteryData &data, const BatteryConfig &cfg) {
   float v = getEffectiveBatteryVoltage();
@@ -8246,14 +8282,22 @@ static bool pollBatteryVoltage(BatteryData &data, const BatteryConfig &cfg) {
   data.usbPowered = false;
   data.uptimeMinutes = (uint32_t)(millis() / 60000UL);
 
-  // Running min/max since the last daily report (sendDailyReport() sets both to 0 once a report
-  // has gone out). voltageMin starts at 0 (memset) which would otherwise permanently win the min
-  // comparison — seed it on first valid sample.
-  if (data.voltageMin <= 0.0f || data.voltage < data.voltageMin) {
+  // The day's lowest and highest voltage (see gBatteryDayFresh): of the readings made since the
+  // last daily report, the first of which starts them over, and until one comes, of the older
+  // ones. voltageMin starts at 0 (memset, startBatteryDay()), which would otherwise always be the
+  // lowest: the day's first sample sets it.
+  const bool madeSinceDayStart = batteryReadSinceDayStart(src);
+  if (madeSinceDayStart && !gBatteryDayFresh) {
     data.voltageMin = data.voltage;
-  }
-  if (data.voltage > data.voltageMax) {
     data.voltageMax = data.voltage;
+    gBatteryDayFresh = true;
+  } else if (madeSinceDayStart || !gBatteryDayFresh) {
+    if (data.voltageMin <= 0.0f || data.voltage < data.voltageMin) {
+      data.voltageMin = data.voltage;
+    }
+    if (data.voltage > data.voltageMax) {
+      data.voltageMax = data.voltage;
+    }
   }
   // No firmware-side trend tracking yet — leave dailyChange/weeklyChange/monthlyChange at 0,
   // which the alarm/daily emitters already skip via `if (... != 0.0f)` gates.
@@ -8411,8 +8455,13 @@ static bool appendBatteryDataToDaily(JsonDocument &doc) {
     return false;
   }
   
-  if (!gBatteryData.valid) {
-    // Try to get fresh data
+  // A sample now, when the battery's source answers, so that the report gives its last reading,
+  // and the day's lowest and highest take it in: loop() samples every few minutes, and a poll of
+  // the charger or a reading of the divider can come after its last sample. startBatteryDay()
+  // then leaves the reading out of the next day's, but for standing in. When no source answers,
+  // none is made and loop()'s last sample stands. If that one found no source either, the report
+  // has no battery block (below), and the day's lowest and highest go unreported.
+  if (getEffectiveBatteryVoltage() > 0.0f) {
     pollBatteryVoltage(gBatteryData, gConfig.batteryMonitor);
   }
   
@@ -8431,7 +8480,7 @@ static bool appendBatteryDataToDaily(JsonDocument &doc) {
     battery["src"] = (const char *)gBatteryData.mode;
   }
   
-  // Stats over analysis period
+  // The day's lowest and highest voltage (see gBatteryDayFresh)
   if (gBatteryData.voltageMin > 0.0f) {
     battery["vMin"] = roundTo(gBatteryData.voltageMin, 2);
     battery["vMax"] = roundTo(gBatteryData.voltageMax, 2);
@@ -9405,10 +9454,12 @@ static void sendDailyReport() {
   // adjacent I2C error reset pattern.
   gSolarManager.resetModbusErrorStats();
   // The battery's lowest and highest voltage (solar bvMin/bvMax, battery vMin/vMax) start over
-  // with the next reading too, so that each report covers its own day and not the time since boot.
+  // too, so that each report covers its own day and not the time since boot: with the first
+  // reading made after this report, and until it comes, what was read before stands in. For the
+  // battery's vMin/vMax that is the first sample of such a reading, which can come some samples
+  // after the report, as those before it can be of an older reading (startBatteryDay()).
   gSolarManager.resetDailyStats();
-  gBatteryData.voltageMin = 0.0f;
-  gBatteryData.voltageMax = 0.0f;
+  startBatteryDay();
 }
 
 static bool appendDailyMonitor(JsonDocument &doc, JsonArray &array, uint8_t monitorIndex, size_t payloadLimit) {
@@ -11164,7 +11215,7 @@ static void pollForTelemetryRequests() {
  *
  * @return Battery voltage in volts, or 0.0 if Vin monitor is disabled or ratio is invalid.
  */
-static float readVinDividerVoltage() {
+static float measureVinDividerVoltage() {
   if (!gConfig.vinMonitor.enabled) return 0.0f;
 
   float ratio = vinDividerRatio(&gConfig.vinMonitor);
@@ -11196,6 +11247,16 @@ static float readVinDividerVoltage() {
   }
 
   return batteryVoltage;
+}
+
+// Reads the divider (measureVinDividerVoltage()) and keeps what it read in gVinVoltage, its last
+// reading, which getEffectiveBatteryVoltage() takes. Each call is a reading (gVinReadCount): the
+// battery's day tells by the count whether gVinVoltage was read since the last daily report
+// (batteryReadSinceDayStart()).
+static float readVinDividerVoltage() {
+  gVinVoltage = measureVinDividerVoltage();
+  ++gVinReadCount;
+  return gVinVoltage;
 }
 
 // ============================================================================

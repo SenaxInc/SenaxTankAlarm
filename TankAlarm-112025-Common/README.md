@@ -97,13 +97,13 @@ Battery voltage monitoring sourced from the SunSaver MPPT (Modbus RS-485) or an 
 
 - `BatteryType` - Enum (LEAD_ACID_12V, LIFEPO4_12V, LIPO, CUSTOM)
 - `BatteryAlertType` - Alert levels (NONE, LOW, CRITICAL, HIGH, DECLINING, USB_LOST, RECOVERED)
-- `BatteryData` - Voltage from the active source, source identifier (`mode` = "mppt" | "vin-divider"), running min/max stats, validity flag
+- `BatteryData` - Voltage from the active source, source identifier (`mode` = "mppt" | "vin-divider"), the day's lowest and highest voltage (`voltageMin`, `voltageMax`), validity flag
 - `BatteryConfig` - Thresholds, poll interval, alert enable
 - `initBatteryConfig()` - Initialize config with defaults for battery type
 - `getBatteryStateDescription()` - User-friendly battery state description
 
 **Features:**
-- Running min/max voltage since the last daily report, included in the daily report
+- The lowest and highest voltage sampled from readings made since the last daily report (until the first of them, the last reading before it stands in), included in the daily report
 - Low / critical / high / recovery alerts (suppressed when MPPT is the active source so the
   alert path does not duplicate `solarCharger.alertOnLowBattery`)
 - Daily-report battery section tagged with the active source (`battery.src`)
