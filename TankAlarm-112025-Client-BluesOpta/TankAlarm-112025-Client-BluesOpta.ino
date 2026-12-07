@@ -8020,7 +8020,9 @@ static void appendPanelDayToDaily(JsonDocument &doc) {
 // a client without a monitor in it, which is then that block's part alone (sendDailyReport()).
 // It ends as well when the report has no solar block (includeInDaily is off): the day is then
 // not sent, and the next one starts from nothing all the same. The time without steady sun runs
-// on.
+// on. The next day begins at the report: the first poll after it stands in that day only for
+// the time since the report, and the time from the day's last poll to the report is in neither
+// day (panelday::Watch::finishDay()).
 // While the flash copy is still to be read this ends nothing and writes nothing
 // (savePanelDay()), unless the try that it makes for a charger that is not polled settles the
 // copy (below). The copy's day was not in the report, and ends with it all the same: it is
@@ -8040,8 +8042,10 @@ static void appendPanelDayToDaily(JsonDocument &doc) {
 // after two late hours shows about a thirteenth less per 24 hours when they were dark. A
 // report can be later than that (DAILY_REPORT_TRIES has the cases): the day after one
 // that was more than four hours late, when the next report comes at its hour, has under
-// panelday::JUDGED_SEEN_MIN, and the server does not judge it. (A restart before that report
-// brings the day back from the flash copy as it was last written, as it does on any day.)
+// panelday::JUDGED_SEEN_MIN, and the server does not judge it (with polls set to an hour, so
+// can the day after one that was more than three hours late, as a day lacks the time from its
+// last poll to the report that ends it). (A restart before that report brings the day back from
+// the flash copy as it was last written, as it does on any day.)
 //
 // While the charger is not polled (solar monitoring is switched off, or its library did not
 // start: SolarManager::isEnabled()) there is nothing to end or to write: but the day that was
@@ -8079,7 +8083,7 @@ static void finishPanelDay() {
     // almost every report: then this does nothing.)
     notePanelStartRead();
   }
-  gPanelWatch.finishDay();
+  gPanelWatch.finishDay((uint32_t)millis());
   savePanelDay();
 }
 
@@ -8170,7 +8174,7 @@ static bool panelDayReady() {
     if (gPanelDayReportPassed && !panelday::empty(gPanelWatch.today())) {
       Serial.println(F("Solar panel: a daily report went by before the flash copy was read, so its day ends unsent"));
       addSerialLog("Solar panel: flash copy read after a report, its day ends unsent");
-      gPanelWatch.finishDay();
+      gPanelWatch.finishDay((uint32_t)millis());
       savePanelDay();
     }
     return true;

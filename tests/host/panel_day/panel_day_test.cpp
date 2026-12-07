@@ -303,7 +303,7 @@ static void testEmptyDay() {
   // The day's end leaves the next one with nothing in it.
   rig.run(kSun, 5);
   CHECK(!empty(rig.watch.today()));
-  rig.watch.finishDay();
+  rig.watch.finishDay(rig.nowMs);
   CHECK(empty(rig.watch.today()));
 }
 
@@ -758,7 +758,7 @@ static void testDayFigures() {
   CHECK(near(rig.watch.today().panelMaxV, 21.2, 1e-4));
 
   // The day ends at the daily report, and the next one starts from nothing.
-  const Day done = rig.watch.finishDay();
+  const Day done = rig.watch.finishDay(rig.nowMs);
   CHECK(done.seenSec == kDaySec + 120);
   CHECK(done.sunSec == 600 * 60 + 120);
   CHECK(near(done.panelMaxV, 21.2, 1e-4));
@@ -791,7 +791,7 @@ static void testHealthyDaysNeverAlert() {
   rig.start(kNight);
   for (int day = 0; day < 40; ++day) {
     runDay(rig, healthyDay);
-    rig.watch.finishDay();
+    rig.watch.finishDay(rig.nowMs);
   }
   CHECK(rig.events() == 0);
   CHECK(!rig.watch.alert());
@@ -1162,7 +1162,7 @@ static void testPollsFarApart() {
     CHECK(near(rig.watch.today().bestW, 13.6 * 2.4, 1e-3));
     JsonDocument report;
     writeDay(rig.watch.today(), rig.watch.alert(), rig.watch.darkSec(), report.to<JsonObject>());
-    rig.watch.finishDay();
+    rig.watch.finishDay(rig.nowMs);
     DayMark mark;
     uint16_t darkHours = 0xFFFF;
     CHECK(readDay(report.as<JsonObjectConst>(), 1796371200UL + (uint32_t)day * 86400UL, &mark, &darkHours));
@@ -1190,7 +1190,7 @@ static void testPollsFarApart() {
     }
     CHECK(twelve.watch.today().seenSec == kDaySec);
     CHECK(twelve.watch.today().sunSec == 600 * 60);
-    twelve.watch.finishDay();
+    twelve.watch.finishDay(twelve.nowMs);
   }
   CHECK(twelve.events() == 0);
   CHECK(twelve.watch.darkSec() == 7 * kHourSec);  // the night at the end of the day
@@ -1329,7 +1329,7 @@ static void testFinishDayKeepsTheDarkTime() {
   rig.start(kDead);
   rig.run(kDead, 20 * 60 - 30);
   rig.run(sampleOf(12.6f, 10.4f, 0.0f), 30);
-  const Day day = rig.watch.finishDay();
+  const Day day = rig.watch.finishDay(rig.nowMs);
   CHECK(day.seenSec == 20 * kHourSec);
   CHECK(day.sunSec == 0);
   // The day's highest panel voltage is that of any poll, with sun or without.
@@ -1352,7 +1352,7 @@ static void testRunOfSunEndsWithTheDay() {
   rig.run(kDead, 60);
   rig.run(kSun, 6);
   CHECK(rig.watch.darkSec() == 66 * 60);
-  const Day first = rig.watch.finishDay();
+  const Day first = rig.watch.finishDay(rig.nowMs);
   CHECK(first.sunSec == 6 * 60 && first.seenSec == 66 * 60);
   rig.run(kSun, 6);
   CHECK(rig.watch.darkSec() == 72 * 60);
@@ -1366,7 +1366,7 @@ static void testRunOfSunEndsWithTheDay() {
   CHECK(rig.watch.today().sunSec == 11 * 60);
   // Steady sun that goes on over a report has to show again in the new day: the time without it
   // counts from the report until then.
-  rig.watch.finishDay();
+  rig.watch.finishDay(rig.nowMs);
   rig.run(kSun, 10);
   CHECK(rig.watch.darkSec() == 10 * 60 && rig.events() == 0);
   rig.run(kSun, 1);
@@ -1379,7 +1379,7 @@ static void testRunOfSunEndsWithTheDay() {
   back.run(kDead, 26 * 60);
   CHECK(back.dark == 1);
   back.run(kSun, 4);
-  back.watch.finishDay();
+  back.watch.finishDay(back.nowMs);
   back.run(kSun, 10);
   CHECK(back.back == 0 && back.watch.alert());
   back.run(kSun, 1);
@@ -1399,7 +1399,7 @@ static void testRunOfSunEndsWithTheDay() {
     Rig r((seed >> 8) % 100000UL);
     r.start(kDead);
     r.run(kDead, 30);
-    r.watch.finishDay();
+    r.watch.finishDay(r.nowMs);
     bool sun = false;
     uint32_t left = 0;
     for (int day = 0; day < 40; ++day) {
@@ -1426,7 +1426,7 @@ static void testRunOfSunEndsWithTheDay() {
         }
       }
       const uint32_t darkAfter = r.watch.darkSec();
-      const Day d = r.watch.finishDay();
+      const Day d = r.watch.finishDay(r.nowMs);
       // The day as the server has it, were it one that polls covered whole.
       DayMark mark;
       memset(&mark, 0, sizeof(mark));
@@ -1450,6 +1450,290 @@ static void testRunOfSunEndsWithTheDay() {
     }
   }
   CHECK(shortDays > 3000 && steadyDays > 300 && across > 1500);
+}
+
+// What two watches keep in their state besides their days: the time without steady sun, the
+// time since the alarm, the alarm's figures so far, whether the alarm is on, and the event that is
+// owed. (Their runs of sun are held by the events they give.)
+static bool sameBesidesTheDay(const Watch &a, const Watch &b) {
+  const State &x = a.state();
+  const State &y = b.state();
+  return x.darkSec == y.darkSec && x.sinceAlertSec == y.sinceAlertSec && x.windowSunSec == y.windowSunSec &&
+         x.windowMaxV == y.windowMaxV && x.alert == y.alert && x.owed.event == y.owed.event &&
+         x.owed.darkSec == y.owed.darkSec && x.owed.panelMaxV == y.owed.panelMaxV && x.owed.sunSec == y.owed.sunSec;
+}
+
+// A day begins at the daily report that ends the day before (the review's twelfth round): the
+// first poll after that report stands in the new day only for the time since it. The time from
+// the last poll before the report to the report is in neither day, and the time without steady
+// sun counts all of it.
+// (Before, the first poll after a report gave the new day the whole of its time: with polls an
+// hour apart and a report at 06:59, a poll with sun at 07:00 gave a day of one minute an hour of
+// sun.)
+static void testDayBeginsAtItsReport() {
+  // The review's case: polls an hour apart at "06:00" and "07:00", the report at "06:59".
+  {
+    Rig rig;
+    rig.watch.setPollInterval(3600000UL);
+    rig.start(kNight);
+    rig.after(3600000UL, kSun);  // 06:00, the hour before it with sun
+    const Day ended = rig.watch.finishDay(rig.nowMs + 59UL * kMinuteMs);
+    CHECK(ended.seenSec == 3600 && ended.sunSec == 3600);
+    CHECK(empty(rig.watch.today()));
+    CHECK(rig.watch.darkSec() == 3600);
+    rig.after(3600000UL, kSun);  // 07:00
+    CHECK(rig.watch.today().seenSec == 60);
+    CHECK(rig.watch.today().sunSec == 60);
+    // Its readings are the new day's.
+    CHECK(near(rig.watch.today().panelMaxV, 18.5, 1e-4));
+    CHECK(near(rig.watch.today().bestW, 13.6 * 2.4, 1e-3));
+    // The time without steady sun takes its whole hour, as before: a run of sun starts over with
+    // the day, so this poll begins one.
+    CHECK(rig.watch.darkSec() == 7200);
+    // The next poll stands for its own hour in the day, and makes the sun steady.
+    rig.after(3600000UL, kSun);
+    CHECK(rig.watch.today().seenSec == 3660 && rig.watch.today().sunSec == 3660);
+    CHECK(rig.watch.darkSec() == 0);
+    // Without sun at 07:00 the day has the minute, without sun.
+    Rig dark;
+    dark.watch.setPollInterval(3600000UL);
+    dark.start(kNight);
+    dark.after(3600000UL, kSun);
+    dark.watch.finishDay(dark.nowMs + 59UL * kMinuteMs);
+    dark.after(3600000UL, kDead);
+    CHECK(dark.watch.today().seenSec == 60 && dark.watch.today().sunSec == 0);
+    CHECK(dark.watch.darkSec() == 7200);
+  }
+
+  // A report at the time of the last poll: the next poll's time is all the new day's.
+  {
+    Rig rig;
+    rig.start(kNight);
+    rig.run(kNight, 3);
+    rig.watch.finishDay(rig.nowMs);
+    rig.run(kSun, 1);
+    CHECK(rig.watch.today().seenSec == 60 && rig.watch.today().sunSec == 60);
+  }
+  // A report at the very time of the next poll: none of it. That poll's sun is then before the
+  // day has covered any time, and is not counted (Watch::addPoll()); its readings are.
+  {
+    Rig rig;
+    rig.start(kNight);
+    rig.run(kNight, 3);
+    rig.watch.finishDay(rig.nowMs + kMinuteMs);
+    rig.run(kSun, 1);
+    CHECK(rig.watch.today().seenSec == 0 && rig.watch.today().sunSec == 0);
+    CHECK(near(rig.watch.today().panelMaxV, 18.5, 1e-4));
+    CHECK(rig.watch.darkSec() == 4 * 60);
+    rig.run(kSun, 1);
+    CHECK(rig.watch.today().seenSec == 60 && rig.watch.today().sunSec == 60);
+  }
+  // A report a second before the next poll: that second.
+  {
+    Rig rig;
+    rig.start(kNight);
+    rig.run(kNight, 3);
+    rig.watch.finishDay(rig.nowMs + kMinuteMs - 1000UL);
+    rig.run(kSun, 1);
+    CHECK(rig.watch.today().seenSec == 1 && rig.watch.today().sunSec == 1);
+  }
+  // A report whose time is not between the poll before and the poll after changes nothing: one
+  // that is after the poll, and one before the poll before. (The client gives the watch a poll
+  // after a report that came after the poll's reading only where its flash copy reads late, just
+  // after restore(), when that poll stands for no time whatever the report.)
+  for (int way = 0; way < 2; ++way) {
+    Rig rig;
+    rig.start(kNight);
+    rig.run(kNight, 3);
+    rig.watch.finishDay(way == 0 ? rig.nowMs + 2 * kMinuteMs : rig.nowMs - 30000UL);
+    rig.run(kSun, 1);
+    CHECK(rig.watch.today().seenSec == 60 && rig.watch.today().sunSec == 60);
+  }
+  // The poll after the report comes after a gap: it stands for no time, in either sense, and the
+  // poll after it for its own minute.
+  {
+    Rig rig;
+    rig.start(kNight);
+    rig.run(kNight, 3);
+    rig.watch.finishDay(rig.nowMs + 30000UL);
+    rig.after(STEP_CAP_MS + 1, kSun);
+    CHECK(rig.watch.today().seenSec == 0 && rig.watch.today().sunSec == 0);
+    CHECK(rig.watch.darkSec() == 3 * 60);
+    rig.run(kSun, 1);
+    CHECK(rig.watch.today().seenSec == 60 && rig.watch.today().sunSec == 60);
+  }
+  // Two reports between two polls: the day begins at the later one, and the day between them
+  // holds nothing.
+  {
+    Rig rig;
+    rig.start(kNight);
+    rig.run(kNight, 3);
+    rig.watch.finishDay(rig.nowMs + 10000UL);
+    const Day between = rig.watch.finishDay(rig.nowMs + 40000UL);
+    CHECK(empty(between));
+    rig.run(kNight, 1);
+    CHECK(rig.watch.today().seenSec == 20);
+    CHECK(rig.watch.darkSec() == 4 * 60);
+  }
+  // A poll that is passed over between the report and the next poll (it has no battery
+  // voltage) leaves the report where it is: the poll after it stands in the day for the time
+  // since the report.
+  {
+    Rig rig;
+    rig.start(kNight);
+    rig.run(kNight, 3);
+    rig.watch.finishDay(rig.nowMs + 20000UL);
+    rig.after(kMinuteMs, sampleOf(NAN, 18.5f, 2.4f));
+    CHECK(empty(rig.watch.today()));
+    rig.after(kMinuteMs, kSun);
+    CHECK(rig.watch.today().seenSec == 100 && rig.watch.today().sunSec == 100);
+    CHECK(rig.watch.darkSec() == 5 * 60);
+  }
+  // After a restart (restore()) or a stop of the polls (pollsStopped()) the first poll stands for
+  // no time whatever the report: and the poll after it for its own minute, all of it the day's.
+  for (int way = 0; way < 2; ++way) {
+    Rig rig;
+    rig.start(kNight);
+    rig.run(kNight, 3);
+    rig.watch.finishDay(rig.nowMs + 20000UL);
+    if (way == 0) {
+      const State kept = rig.watch.state();
+      rig.watch.restore(kept);
+    } else {
+      rig.watch.pollsStopped();
+    }
+    rig.run(kSun, 1);
+    CHECK(rig.watch.today().seenSec == 0);
+    rig.run(kSun, 1);
+    CHECK(rig.watch.today().seenSec == 60 && rig.watch.today().sunSec == 60);
+  }
+  // A report begins the day once: the poll after it is the first after the report, and no later
+  // one is. A client that sends no report for 49.7 days (2^32 ms, after which millis() comes round
+  // to the report's time again) counts the poll that comes round to it whole.
+  {
+    Rig rig;
+    rig.start(kNight);
+    rig.run(kNight, 3);
+    rig.watch.finishDay(rig.nowMs + 20000UL);
+    rig.run(kNight, 1);
+    CHECK(rig.watch.today().seenSec == 40);
+    // 71,583 polls a minute apart: the last of them is the first after the report's time comes
+    // round (71,583.12 minutes after the poll before the report).
+    rig.run(kNight, 71583UL);
+    CHECK(rig.watch.today().seenSec == 40UL + 71583UL * 60UL);
+  }
+  // Parts of a second: with polls 61.5 seconds apart the watch counts 61 and 62 seconds in turn,
+  // carrying the half second over. A report 0.7 seconds after a poll that left half a second
+  // over: a whole second ends before the report, so the new day has 61 of the next poll's 62.
+  {
+    Rig rig;
+    rig.start(kNight);
+    rig.after(61500UL, kNight);
+    CHECK(rig.watch.today().seenSec == 61);
+    rig.watch.finishDay(rig.nowMs + 700UL);
+    rig.after(61500UL, kNight);
+    CHECK(rig.watch.today().seenSec == 61);
+    CHECK(rig.watch.darkSec() == 123);
+    rig.after(61500UL, kNight);
+    CHECK(rig.watch.today().seenSec == 122);
+    // A report 0.3 seconds after it: no whole second ends before the report, and the day has
+    // all 62.
+    Rig other;
+    other.start(kNight);
+    other.after(61500UL, kNight);
+    other.watch.finishDay(other.nowMs + 300UL);
+    other.after(61500UL, kNight);
+    CHECK(other.watch.today().seenSec == 62);
+  }
+
+  // Reports at half past the hour with polls on the hour, day after day: each day after the first
+  // has 23.5 hours of polls, the half hour from its last poll to its report being in neither, and
+  // the server judges it. All else is the same as with reports at the polls: the time without
+  // steady sun, the alarm and its repeats, and their figures.
+  {
+    Rig rig;
+    rig.watch.setPollInterval(3600000UL);
+    Rig atPolls;
+    atPolls.watch.setPollInterval(3600000UL);
+    rig.start(kDead);
+    atPolls.start(kDead);
+    for (int day = 0; day < 5; ++day) {
+      for (int hour = 0; hour < 24; ++hour) {
+        rig.after(3600000UL, kDead);
+        atPolls.after(3600000UL, kDead);
+        CHECK(sameBesidesTheDay(rig.watch, atPolls.watch));
+      }
+      const Day d = rig.watch.finishDay(rig.nowMs + 1800000UL);
+      const Day p = atPolls.watch.finishDay(atPolls.nowMs);
+      CHECK(p.seenSec == 24 * kHourSec);
+      CHECK(d.seenSec == (day == 0 ? 24 * kHourSec : 24 * kHourSec - 1800));
+      CHECK(rig.watch.darkSec() == atPolls.watch.darkSec());
+      CHECK(rig.dark == atPolls.dark && rig.stillDark == atPolls.stillDark);
+      DayMark mark;
+      memset(&mark, 0, sizeof(mark));
+      mark.seenMin = (uint16_t)minutesOf(d.seenSec);
+      CHECK(judged(mark));
+    }
+    CHECK(rig.dark == 1 && rig.stillDark == 3);  // at 26 hours, then at 50, 74 and 98
+  }
+
+  // By chance: two watches given the same polls, whole seconds apart, and their reports at the
+  // last poll or up to a minute after it. What they keep besides their days is the same in both
+  // (sameBesidesTheDay()), and so are the events they give. The day of the watch whose report
+  // came later than its last poll lacks the seconds from that poll to the report, with sun when
+  // the poll after showed it, and only those: unless the poll after came after a gap, which
+  // stands for no time in either.
+  uint32_t seed = 20261207UL;
+  unsigned split = 0;
+  unsigned gaps = 0;
+  for (int round = 0; round < 50; ++round) {
+    seed = seed * 1664525UL + 1013904223UL;
+    Rig a((seed >> 8) % 100000UL * 1000UL);
+    Rig b(a.nowMs);
+    a.start(kDead);
+    b.start(kDead);
+    bool sun = false;
+    uint32_t left = 0;
+    uint32_t reportSec = 0;  // how long after its last poll b's report came
+    for (int day = 0; day < 30; ++day) {
+      seed = seed * 1664525UL + 1013904223UL;
+      const uint32_t polls = 20 + (seed >> 8) % 400;
+      for (uint32_t i = 0; i < polls; ++i) {
+        if (left == 0) {
+          sun = !sun;
+          seed = seed * 1664525UL + 1013904223UL;
+          left = 1 + (seed >> 8) % 90;
+        }
+        --left;
+        seed = seed * 1664525UL + 1013904223UL;
+        const uint32_t chance = (seed >> 8) % 1000;
+        const uint32_t stepSec = chance < 15 ? 901 + chance * 60 : 60 + chance % 200;
+        const Day aBefore = a.watch.today();
+        const Day bBefore = b.watch.today();
+        a.after(stepSec * 1000UL, sun ? kSun : kDead);
+        b.after(stepSec * 1000UL, sun ? kSun : kDead);
+        CHECK(sameBesidesTheDay(a.watch, b.watch) && a.events() == b.events());
+        if (i == 0) {
+          const bool gap = stepSec > 900;
+          const uint32_t lacks = gap ? 0 : reportSec;
+          CHECK(a.watch.today().seenSec - aBefore.seenSec == (gap ? 0 : stepSec));
+          CHECK(b.watch.today().seenSec - bBefore.seenSec == (gap ? 0 : stepSec - lacks));
+          CHECK(a.watch.today().sunSec - b.watch.today().sunSec == (sun ? lacks : 0));
+          if (lacks > 0) ++split;
+          if (gap) ++gaps;
+        } else {
+          CHECK(a.watch.today().seenSec - aBefore.seenSec == b.watch.today().seenSec - bBefore.seenSec);
+        }
+      }
+      seed = seed * 1664525UL + 1013904223UL;
+      reportSec = (seed >> 8) % 60;  // before the next poll, which comes a minute or more after
+      const Day da = a.watch.finishDay(a.nowMs);
+      const Day db = b.watch.finishDay(b.nowMs + reportSec * 1000UL);
+      CHECK(db.seenSec <= da.seenSec && db.sunSec <= da.sunSec);
+      CHECK(db.sunSec <= db.seenSec);
+    }
+  }
+  CHECK(split > 1300 && gaps > 10);
 }
 
 static void testCountersDoNotWrap() {
@@ -1499,7 +1783,7 @@ static void testStateRoundTrip() {
   Rig rig;
   rig.start(kNight);
   runDay(rig, healthyDay);
-  rig.watch.finishDay();
+  rig.watch.finishDay(rig.nowMs);
   rig.run(kDead, 19 * 60);
   CHECK(rig.dark == 1);
   rig.run(sampleOf(12.4f, 10.37f, 0.0f), 30);
@@ -1861,7 +2145,7 @@ static void testOwedEvent() {
   }
   // Hours of sun and the end of the day leave what is owed as it is.
   next.run(kSun, 300);
-  next.watch.finishDay();
+  next.watch.finishDay(next.nowMs);
   CHECK(next.watch.owed().event == EVENT_BACK && next.watch.owed().darkSec == 74 * kHourSec + 660);
   next.run(kDead, 26 * 60 - 1);
   CHECK(next.watch.owed().event == EVENT_BACK);
@@ -2251,6 +2535,7 @@ static void testWatchWalk() {
   unsigned toldLate = 0, toldMore = 0, returnsTold = 0, heldBack = 0, heldTold = 0, heldReplaced = 0;
   unsigned overReturn = 0, waitPassedOver = 0, waitNeither = 0, waitStops = 0, waitDayEnds = 0;
   unsigned waitShifts = 0, waitRestarts = 0, steadyRuns = 0, steadyPastNeither = 0, steadyPastShift = 0;
+  unsigned splitByReport = 0;  // first polls after a report that stood in the new day for less than their time
   for (uint32_t seed = 1; seed <= 6; ++seed) {
     uint32_t x = seed * 2654435761UL;
     const auto pick = [&x](uint32_t n) -> uint32_t {
@@ -2280,6 +2565,8 @@ static void testWatchWalk() {
     bool pollBefore = true;      // the start's poll
     uint64_t sinceTakenMs = 0;
     uint32_t leftMs = 0;         // what was left over of a second at the last poll that it took
+    bool dayEndedSince = false;  // the day ended since that poll, ...
+    uint64_t dayEndedAfterMs = 0;  // ... this long after it
     bool runOn = false;
     uint32_t runSec = 0;
     bool runPastNeither = false;  // a poll with neither reading was passed over in it
@@ -2457,8 +2744,13 @@ static void testWatchWalk() {
         const bool gap = !pollBefore || sinceTakenMs > (longest > STEP_CAP_MS ? longest : (uint64_t)STEP_CAP_MS);
         const uint64_t wholeMs = gap ? 0 : sinceTakenMs + leftMs;
         const uint32_t stood = (uint32_t)(wholeMs / 1000U);
+        // Where the day ended since the last poll that the watch took, the poll stands in the new
+        // day only for the seconds that end after the day's end.
+        const uint32_t beforeDay = (gap || !dayEndedSince) ? 0 : (uint32_t)((dayEndedAfterMs + leftMs) / 1000U);
+        if (beforeDay > 0) ++splitByReport;
         leftMs = (uint32_t)(wholeMs % 1000U);
-        CHECK(after.day.seenSec == before.day.seenSec + stood);
+        dayEndedSince = false;
+        CHECK(after.day.seenSec == before.day.seenSec + stood - beforeDay);
         const bool sun = sunOn(s.panelVolts, s.batteryVolts, s.chargeAmps);
         const bool steadyBefore = runOn && runSec >= SUN_BACK_SEC;
         if (sun && runOn && !gap) {
@@ -2627,8 +2919,10 @@ static void testWatchWalk() {
       if (dayMs >= 1440UL * kMinuteMs || (waitsNow && pick(8) == 0)) {
         const Change toTell = rig.watch.owedNow();
         dayMs = 0;
-        rig.watch.finishDay();
+        rig.watch.finishDay(rig.nowMs);
         runOn = false;  // a run of sun starts over with the day
+        dayEndedSince = true;
+        dayEndedAfterMs = sinceTakenMs;  // the day ends with the last poll that was given
         CHECK(sameChange(rig.watch.owedNow(), toTell));
         if (waitsNow) {
           ++waitDayEnds;
@@ -2694,6 +2988,7 @@ static void testWatchWalk() {
   CHECK(waitPassedOver >= 150 && waitNeither >= 75 && waitStops >= 75 && waitDayEnds >= 75);
   CHECK(waitShifts >= 40 && waitRestarts >= 15);
   CHECK(steadyRuns >= 400 && steadyPastNeither >= 60 && steadyPastShift >= 20);
+  CHECK(splitByReport >= 25U);
   printf("  (the watch's walk: %u alarms, %u repeats of which %u joined what was owed (%u a first alarm), %u returns, "
          "%u told with more hours than they fell due with (%u of them with more sun or a higher voltage as well), "
          "%u returns told with the next time's figures already counted, %u tellings held back while the sun was on "
@@ -2709,6 +3004,8 @@ static void testWatchWalk() {
          "reading and %u past another spacing of the polls with no stop; while the watch held an alarm or a repeat "
          "back, the spacing changed so %u times and the client restarted %u times)\n",
          steadyRuns, steadyPastNeither, steadyPastShift, waitShifts, waitRestarts);
+  printf("  (the walk's days: %u first polls after a day's end stood in the new day for less than their time)\n",
+         splitByReport);
 }
 
 static void testWriteDay() {
@@ -5582,7 +5879,7 @@ static void testAlarmToldLate() {
   held.run(kDead, 30 * 60);
   held.run(kSun, 2);
   CHECK(sameChange(held.watch.owedNow(), Change()));
-  held.watch.finishDay();
+  held.watch.finishDay(held.nowMs);
   CHECK(sameChange(held.watch.owedNow(), Change()) && held.watch.owed().event == EVENT_DARK);
   held.watch.pollsStopped();
   CHECK(sameChange(held.watch.owedNow(), Change()));
@@ -5808,6 +6105,8 @@ static void testWhatLeavesATellingAlone() {
   unsigned first[8][4];
   memset(first, 0, sizeof(first));
   unsigned stoodForNone = 0, stoodForTime = 0;
+  // First polls that counted after a day's end and stood in the new day for less than their time.
+  unsigned splitByReport = 0;
   unsigned passedOverTheEnd = 0, countedOverTheEnd = 0, timeOverTheEnd = 0;  // after the clock started over
   static const float kNoNumber[] = {NAN, INFINITY, -INFINITY};
   uint32_t x = 990274311UL;
@@ -5839,6 +6138,7 @@ static void testWhatLeavesATellingAlone() {
     uint32_t spacing = kMinuteMs;   // the polls so far came a minute apart
     uint32_t roomMs = STEP_CAP_MS;  // what a poll may stand for at that spacing
     uint64_t sinceCountedMs = 0;    // since the last poll that counted
+    uint64_t reportAfterMs = 0;     // ... until the day last ended, if it did
     bool stopped = false;
     bool dayEnded = false;
     const unsigned steps = 1 + pick(5);
@@ -5892,14 +6192,17 @@ static void testWhatLeavesATellingAlone() {
         stopped = true;
         ++met[st][7];
       } else {
-        // The day ends, for both watches: each gives the day that was and starts an empty one.
+        // The day ends, for both watches: each gives the day that was and starts an empty one,
+        // at the time of the last poll given, which can be later than the last that counted.
+        // The first poll that counts after it stands in the new day for the time since then.
         const Day was = all.watch.today();
-        const Day a = all.watch.finishDay();
-        const Day c = counted.watch.finishDay();
+        const Day a = all.watch.finishDay(all.nowMs);
+        const Day c = counted.watch.finishDay(counted.nowMs);
         CHECK(a.seenSec == was.seenSec && a.sunSec == was.sunSec && a.panelMaxV == was.panelMaxV && a.bestW == was.bestW);
         CHECK(c.seenSec == was.seenSec && c.sunSec == was.sunSec && c.panelMaxV == was.panelMaxV && c.bestW == was.bestW);
         memset(&before.day, 0, sizeof(before.day));
         dayEnded = true;
+        reportAfterMs = sinceCountedMs;
         ++met[st][8];
       }
       CHECK(sameChange(all.watch.owedNow(), toTell) && sameChange(counted.watch.owedNow(), toTell));
@@ -5927,8 +6230,9 @@ static void testWhatLeavesATellingAlone() {
       sinceCountedMs += wait;
       const bool none = stopped || sinceCountedMs > roomMs;
       const uint32_t sec = none ? 0 : (uint32_t)(sinceCountedMs / 1000U);
-      CHECK(all.watch.today().seenSec == seenBefore + sec);
+      CHECK(all.watch.today().seenSec == seenBefore + (none ? 0 : sec - (uint32_t)(reportAfterMs / 1000U)));
       ++(none ? stoodForNone : stoodForTime);
+      if (!none && reportAfterMs >= 1000U) ++splitByReport;
       if (b >= 8 && all.nowMs < 0x80000000UL) {
         ++countedOverTheEnd;
         if (!none) ++timeOverTheEnd;
@@ -5990,6 +6294,7 @@ static void testWhatLeavesATellingAlone() {
   CHECK(least >= 480);
   CHECK(leastTold >= 1600 && leastHeld >= 1200 && leastSteady >= 110 && leastKept >= 3000);
   CHECK(stoodForNone >= 16000 && stoodForTime >= 7000);
+  CHECK(splitByReport >= 800U);
   CHECK(passedOverTheEnd >= 13000 && countedOverTheEnd >= 9500 && timeOverTheEnd >= 2000);
   printf("  (the trials of what leaves a telling alone: %u trials; %u polls passed over, %u of them after a stop or "
          "later than a poll may stand for; the spacing named again %u times, another with the same room %u times, "
@@ -6001,6 +6306,9 @@ static void testWhatLeavesATellingAlone() {
          kTrials, sums[0] + sums[1] + sums[2] + sums[3], sums[1] + sums[3], sums[4], sums[5], sums[6], sums[7], sums[8],
          least, passedOverTheEnd, countedOverTheEnd, timeOverTheEnd, stoodForNone, stoodForTime, told, held, steady,
          kept);
+  printf("  (of those first polls that counted, %u came after the end of a day and stood in the new one for less "
+         "than their time)\n",
+         splitByReport);
 }
 
 static void statusText(const ClientPanel &panel, char *out, size_t size) {
@@ -6586,7 +6894,7 @@ struct Site {
     }
     JsonDocument report;
     writeDay(rig.watch.today(), rig.watch.alert(), rig.watch.darkSec(), report["solar"]["panel"].to<JsonObject>());
-    rig.watch.finishDay();
+    rig.watch.finishDay(rig.nowMs);
     char wire[256];
     serializeJson(report, wire, sizeof(wire));
     JsonDocument received;
@@ -6871,7 +7179,7 @@ static unsigned minutesUntilDarkAlarm(unsigned upMinutes, unsigned maxMinutes) {
   Rig rig;
   rig.start(kNight);
   runDay(rig, healthyDay);
-  rig.watch.finishDay();
+  rig.watch.finishDay(rig.nowMs);
   JsonDocument saved;
   writeState(rig.watch, saved.to<JsonObject>());
   unsigned sinceCopy = 0;
@@ -6884,7 +7192,7 @@ static unsigned minutesUntilDarkAlarm(unsigned upMinutes, unsigned maxMinutes) {
     ++sinceCopy;
     ++up;
     if (minute % 1440 == 0) {
-      rig.watch.finishDay();
+      rig.watch.finishDay(rig.nowMs);
     }
     if (minute % 1440 == 0 || sinceCopy >= 360) {
       saved.clear();
@@ -7258,7 +7566,7 @@ static void testEndedLongDark() {
         CHECK(doc["dark"].as<uint32_t>() == 0 && doc["dSun"].as<uint32_t>() == 0);
       }
     }
-    rig.watch.finishDay();
+    rig.watch.finishDay(rig.nowMs);
   }
   CHECK(ended == 7);
   CHECK(rig.events() == 0);
@@ -7282,7 +7590,7 @@ static void testEndedLongDark() {
         CHECK(minute == 430);
       }
     }
-    broken.watch.finishDay();
+    broken.watch.finishDay(broken.nowMs);
   }
   CHECK(ends == 60);
   CHECK(ended == 3);
@@ -7499,6 +7807,7 @@ int main() {
   testPollsThatFailBetween();
   testFinishDayKeepsTheDarkTime();
   testRunOfSunEndsWithTheDay();
+  testDayBeginsAtItsReport();
   testCountersDoNotWrap();
   testStateRoundTrip();
   testStateRejects();

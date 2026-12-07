@@ -1455,6 +1455,13 @@ static uint32_t gPanelDaysLackUntil = 0;
 // after the last try. See retryOwedPanelAlerts().
 static unsigned long gPanelAlertTryMillis = 0;
 #define PANEL_ALERT_RETRY_MS 300000UL
+// The client in gPanelClients[] that retryOwedPanelAlerts() begins with: the one after the last
+// whose alert it could not send. A removal of a client before it moves it down with that client
+// (removePanelClient()). Where there is no client after that one (it was the table's last, or it
+// was removed and was the last), the turn is one past the end of the table, which a pass takes
+// modulo the count: the pass begins with the first client, or with one that the table takes in
+// at its end before then.
+static uint8_t gPanelAlertFirst = 0;
 
 // POSIX file helpers - use tankalarm_ prefixed versions from shared library
 // Keep posix_write_file and posix_read_file locally as they have custom implementations
@@ -14058,6 +14065,14 @@ static bool removePanelClient(const char *clientUid) {
     memcpy(&gPanelClients[j], &gPanelClients[j + 1], sizeof(PanelClient));
   }
   gPanelClientCount--;
+  // The turn of the retries of the owed alerts (gPanelAlertFirst). Where the removed client was
+  // before it, the client that the next pass begins with moved down with the rest and keeps its
+  // turn, and a turn one past the end stays so. Where the removed client held the turn, the
+  // client after it has moved into its place, and the turn; where it was the table's last, the
+  // turn is now one past the end.
+  if (at < gPanelAlertFirst) {
+    --gPanelAlertFirst;
+  }
   gPanelDaysDirty = true;
   return had;
 }
@@ -14247,7 +14262,11 @@ static bool sendOwedPanelAlerts(PanelClient &client, const char *siteName) {
 }
 
 // From loop(): the panel alert emails that are still owed, every PANEL_ALERT_RETRY_MS since the
-// last try, until one of them cannot be sent. What is owed is in the file of panel days, so this
+// last try, until one of them cannot be sent. The next pass begins with the client after that
+// one (gPanelAlertFirst), and goes round to the clients before it: so an email that cannot be
+// sent while the others can (one whose longer site name needs more memory than there is, say)
+// does not hold them back. Each email that is owed gets a try in at most as many passes as
+// there are emails owed. What is owed is in the file of panel days, so this
 // also sends, PANEL_ALERT_RETRY_MS after a start, an alert that a restart cut off. Not while the
 // server is paused or its Notecard is known not to answer: the alert stays owed, and goes out once
 // that is over. And not while the file of panel days is still to be taken up: a day that waits for
@@ -14267,14 +14286,19 @@ static void retryOwedPanelAlerts() {
     return;
   }
   bool told = false;
-  for (uint8_t i = 0; i < gPanelClientCount; ++i) {
+  const uint8_t count = gPanelClientCount;
+  for (uint8_t n = 0; n < count; ++n) {
+    const uint8_t i = (uint8_t)((gPanelAlertFirst + n) % count);
     PanelClient &held = gPanelClients[i];
     if (held.panel.owed == 0) {
       continue;
     }
     if (!sendOwedPanelAlerts(held, "")) {
-      // Not sent. The next client's would fare no better now, and each try holds loop() for as
-      // long as the Notecard takes to refuse twice: the rest wait for the next pass.
+      // Not sent. The next client's would most often fare no better now, and each try holds
+      // loop() for as long as the Notecard takes to refuse twice: the rest wait for the next
+      // pass, which begins with the client after this one (one past the end of the table, where
+      // this is the last: see gPanelAlertFirst).
+      gPanelAlertFirst = (uint8_t)(i + 1);
       break;
     }
     told = true;

@@ -25,6 +25,11 @@
  *   - the day's figures, from one daily report to the next: the minutes covered by polls, the
  *     minutes of them with sun on the panel, the highest panel voltage and the best power
  *     (battery voltage x charge current). They go into the daily report's solar block as "panel".
+ *     A day begins at the daily report that ends the day before: the first poll after that
+ *     report stands in the new day only for the time since the report. A poll stands for the
+ *     time before it (below), so the time from the last poll before a report to the report is
+ *     read only by the poll after the report, when the day it belongs to has gone out without
+ *     it: that time is in neither day. The time without steady sun counts all of it.
  *   - the time without steady sun. Steady sun is SUN_BACK_SEC of polls with sun in a row, within
  *     one day; until then the time counts as dark, so that one stray reading does not hide a dead
  *     panel. Only time covered by polls counts: the hours the client was off, or its RS-485 link
@@ -258,7 +263,7 @@ class Watch {
  public:
   Watch()
       : sunRunSec_(0), inRun_(false), sunAtLastPoll_(false), havePrev_(false), prevMs_(0), remainderMs_(0),
-        stepCapMs_(STEP_CAP_MS) {
+        stepCapMs_(STEP_CAP_MS), dayBeganMs_(0), dayBeganAfterPoll_(false) {
     memset(&state_, 0, sizeof(state_));
   }
 
@@ -285,6 +290,9 @@ class Watch {
   // voltage or only the charge current counts, with what it has: its time is covered, and it
   // shows sun when the reading it has shows it. An event that this gives is owed until said()
   // (a repeat joins an alarm that is still owed: see owed()).
+  // The first poll after a daily report (finishDay()) stands in the new day only for the time
+  // since the report: the time before it was the day's that ended, which went out without it.
+  // The time without steady sun takes the whole of its time, as at any poll.
   Change addPoll(uint32_t nowMs, const Sample &s) {
     Change change;
     change.event = EVENT_NONE;
@@ -302,6 +310,18 @@ class Watch {
     // count, and the time before it is not known. What was left over of a second before the gap
     // belongs to that time, and goes with it.
     const bool gap = !havePrev_ || stepMs > stepCapMs_;
+    // A daily report came since the poll before (finishDay()): what of the time came before the
+    // report is not the new day's. (A report whose time is not between the two polls changes
+    // nothing here. The client makes one so only where its flash copy reads after a daily report,
+    // just after restore(): the poll after it is then the first after a start, a gap.)
+    uint32_t beforeDayMs = 0;
+    if (dayBeganAfterPoll_ && !gap) {
+      const uint32_t reportMs = (uint32_t)(dayBeganMs_ - prevMs_);
+      if (reportMs <= stepMs) {
+        beforeDayMs = reportMs;
+      }
+    }
+    dayBeganAfterPoll_ = false;
     if (gap) {
       stepMs = 0;
       remainderMs_ = 0;
@@ -312,6 +332,9 @@ class Watch {
     // minute apart would otherwise lose minutes a day.
     const uint64_t totalMs = (uint64_t)stepMs + remainderMs_;
     const uint32_t sec = (uint32_t)(totalMs / 1000U);
+    // The day's seconds: those of `sec` that end after the report. What was left over before
+    // this poll came before the report, so the seconds up to the report are counted with it.
+    const uint32_t daySec = sec - (uint32_t)(((uint64_t)beforeDayMs + remainderMs_) / 1000U);
     remainderMs_ = (uint32_t)(totalMs % 1000U);
 
     // A reading that was not taken is never the highest, never sun, and gives no power, and
@@ -329,13 +352,15 @@ class Watch {
     // covered any time that no other poll with sun follows, and a day that polls covered for
     // under half a minute, whose report has no minutes at all (writeDay()).
     const uint32_t sunStepSec = sec > 0 ? sec : 1UL;
+    // ... and in the day, of the time that is the day's (above): its readings are the day's.
+    const uint32_t daySunSec = daySec > 0 ? daySec : 1UL;
 
     Day &day = state_.day;
     if (panelV > day.panelMaxV) day.panelMaxV = panelV;
     if (watts > day.bestW) day.bestW = watts;
-    day.seenSec = addCapped(day.seenSec, sec);
+    day.seenSec = addCapped(day.seenSec, daySec);
     if (sun) {
-      day.sunSec = addCapped(day.sunSec, sunStepSec);
+      day.sunSec = addCapped(day.sunSec, daySunSec);
       if (day.sunSec > day.seenSec) day.sunSec = day.seenSec;
       // A run of sun is as long as the time from its first poll to this one. Its first poll adds
       // nothing to it, whatever time that poll stands for, and a poll after a gap starts the run
@@ -417,15 +442,19 @@ class Watch {
     return change;
   }
 
-  // Ends the day (at a daily report) and starts the next one. The time without steady sun runs
-  // on. A run of sun does not: it starts over with the day, so that steady sun is SUN_BACK_SEC of sun
-  // within one day, and never some minutes at the end of one and the rest in the next. The
-  // server goes by that (noSteadySun()): a day with fewer minutes of sun than that in it had no
-  // steady sun, and all the time that polls covered of it was time without.
-  Day finishDay() {
+  // Ends the day at a daily report, made at `nowMs` (by the clock that addPoll() is given), and
+  // starts the next one there: the first poll after it stands in the new day only for the time
+  // since the report (addPoll()). The time without steady sun runs on. A run of sun does not: it
+  // starts over with the day, so that steady sun is SUN_BACK_SEC of sun within one day, and
+  // never some minutes at the end of one and the rest in the next. The server goes by that
+  // (noSteadySun()): a day with fewer minutes of sun than that in it had no steady sun, and all
+  // the time that polls covered of it was time without.
+  Day finishDay(uint32_t nowMs) {
     const Day day = state_.day;
     memset(&state_.day, 0, sizeof(state_.day));
     inRun_ = false;
+    dayBeganMs_ = nowMs;
+    dayBeganAfterPoll_ = true;
     return day;
   }
 
@@ -528,6 +557,9 @@ class Watch {
   uint32_t prevMs_;
   uint32_t remainderMs_;
   uint32_t stepCapMs_;
+  uint32_t dayBeganMs_;     // the daily report that began the day under way (finishDay())
+  bool dayBeganAfterPoll_;  // ... came after the last poll that counted: the next one stands in
+                            // this day only for the time since it
 };
 
 // Whether a poll ended a long time without steady sun: `before` and `after` are
@@ -749,16 +781,19 @@ inline bool judged(const DayMark &mark) { return mark.seenMin >= JUDGED_SEEN_MIN
 // A day is not always 24 hours. A daily report that goes out late ends a longer day and
 // begins a shorter one. The client tries a report that it lacks the memory for over a little
 // more than two hours (each try comes a quarter of an hour after the one before was made),
-// which makes days of about 26 hours and about 22: the sun of the late hours counts to the
-// long day, and where they were dark, the long day shows about a thirteenth less here than
-// its sun, and the short one, with a day's sun in 22 hours, about an eleventh more: little
-// against the rule for a panel that drops out, which asks for under DROP_PERCENT of the
-// usual on DROP_DAYS days. A report can be later than that: the tries are not made while the
-// client is in its lowest power state and do not end in its solar-only mode, and a report
-// whose hour passes in the lowest power state waits for the end of that. The day after a
-// report that was more than four hours late, when the next report comes at its hour, has
-// under JUDGED_SEEN_MIN, and is not judged. A day that the client held over goes out with
-// the next one as one day of 48 hours, and shows the mean of the two.
+// which makes days of about 26 hours and about 22 (up to an hour less with polls set to an
+// hour, as a day lacks the time from its last poll to the report that ends it): the sun of
+// the late hours counts to the long day, and where they were dark, the long day shows about
+// a thirteenth less here than its sun, and the short one, with a day's sun in 22 hours, about
+// an eleventh more: little against the rule for a panel that drops out, which asks for under
+// DROP_PERCENT of the usual on DROP_DAYS days. A report can be later than that: the tries
+// are not made while the client is in its lowest power state and do not end in its
+// solar-only mode, and a report whose hour passes in the lowest power state waits for the
+// end of that. The day after a report that was more than four hours late, when the next
+// report comes at its hour, has under JUDGED_SEEN_MIN, and is not judged (with polls set to
+// an hour, so can the day after one that was more than three hours late). A day that the
+// client held over goes out with the next one as one day of 48 hours, and shows the mean of
+// the two.
 inline uint16_t sunPerDay(const DayMark &mark) {
   if (mark.seenMin == 0) {
     return 0;
