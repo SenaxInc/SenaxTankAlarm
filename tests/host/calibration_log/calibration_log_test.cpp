@@ -6,8 +6,10 @@
 // at a time. The tests cover the notes as the header makes them one line, the entries it
 // formats (every field at its longest, and a sweep), the log written and read back the way the
 // sketch writes and reads it (with the writer from before for comparison), a request's notes as
-// handleCalibrationPost() takes them from its JSON, and the sketch lines the header relies on.
-// The sketch path can be overridden: calibration_log_test [server.ino].
+// handleCalibrationPost() takes them from its JSON, a request's time through the handler's own
+// lines (built in from the sketch by the Makefile), and the sketch lines the header relies on.
+// The sketch whose lines are read can be overridden: calibration_log_test [server.ino]; the
+// handler's time lines are always those of the sketch the test was built with.
 
 #include <ctype.h>
 #include <float.h>
@@ -883,6 +885,127 @@ static void testRequestNotes() {
 }
 
 // ---------------------------------------------------------------------------------------------
+// A request's time, through handleCalibrationPost()'s own lines: the Makefile copies them out of
+// the sketch it builds with (handler_time.awk, into build/handler_time.inc), and take() runs them
+// with stand-ins for what they call.
+// ---------------------------------------------------------------------------------------------
+
+namespace handler_time {
+struct Client {};
+static double gNow = 0.0;  // what currentEpoch() answers
+static int gStatus = 0;    // what the lines answered the request with, 0 when they went on
+static bool gWentOn = false;  // whether they went on past the time check
+static double currentEpoch() { return gNow; }
+static void respondStatus(Client &, int status, const char *) { gStatus = status; }
+#define F(text) (text)
+// The time the handler goes on with; gStatus and gWentOn say whether it refused the request.
+static double take(JsonDocument &doc) {
+  Client client;
+  double taken = -1.0;
+  gStatus = 0;
+  gWentOn = false;
+  [&]() {
+#include "handler_time.inc"
+    taken = timestamp;
+    gWentOn = true;
+  }();
+  return taken;
+}
+#undef F
+}  // namespace handler_time
+
+static void testRequestTime() {
+  using handler_time::gNow;
+  using handler_time::gStatus;
+  using handler_time::gWentOn;
+  const double kNow = 1765090000.0;
+  struct Case {
+    const char *body;
+    double now;
+    int status;    // 400 when refused
+    double taken;  // the time it goes on with, when not
+  };
+  static const Case kCases[] = {
+      {R"({})", kNow, 0, kNow},  // no time: now
+      {R"({"timestamp":null})", kNow, 0, kNow},
+      {R"({"timestamp":0})", kNow, 0, kNow},
+      {R"({"timestamp":-0.0})", kNow, 0, kNow},
+      {R"({"timestamp":-1})", kNow, 0, kNow},
+      {R"({"timestamp":-1e308})", kNow, 0, kNow},
+      {R"({"timestamp":1e-400})", kNow, 0, kNow},  // reads as 0
+      {R"({"timestamp":-1e999})", kNow, 400, 0},  // reads as minus infinity: no time at all
+      {R"({"timestamp":1e999})", kNow, 400, 0},   // plus infinity
+      {R"({"timestamp":1e308})", kNow, 400, 0},
+      {R"({"timestamp":1e10})", kNow, 400, 0},
+      {R"({"timestamp":4294967296})", kNow, 400, 0},
+      {R"({"timestamp":4294967295.5})", kNow, 400, 0},
+      {R"({"timestamp":4294967295})", kNow, 0, 4294967295.0},  // the latest time GET hands on
+      {R"({"timestamp":1765000000})", kNow, 0, 1765000000.0},
+      {R"({"timestamp":1})", kNow, 0, 1.0},
+      {R"({})", 0.0, 0, 0.0},             // no time known yet: 0, as before
+      {R"({})", 4294967296.0, 400, 0},    // "now" is held to the same bound
+      {R"({"timestamp":-5})", INFINITY, 400, 0},
+  };
+  for (size_t i = 0; i < COUNT_OF(kCases); ++i) {
+    JsonDocument doc;
+    CHECK(deserializeJson(doc, kCases[i].body) == DeserializationError::Ok);
+    gNow = kCases[i].now;
+    const double taken = handler_time::take(doc);
+    CHECK(gStatus == kCases[i].status);
+    CHECK(gWentOn == (gStatus == 0));  // a refusal ends the request
+    if (kCases[i].status == 0) {
+      CHECK(taken == kCases[i].taken);
+    }
+    if (gStatus != kCases[i].status || (kCases[i].status == 0 && taken != kCases[i].taken)) {
+      printf("  time case %zu: %s with now %.0f: status %d, time %.17g\n", i, kCases[i].body,
+             kCases[i].now, gStatus, taken);
+    }
+  }
+  // The premise of the -1e999 case: ArduinoJson reads it as minus infinity.
+  {
+    JsonDocument doc;
+    CHECK(deserializeJson(doc, R"({"timestamp":-1e999})") == DeserializationError::Ok);
+    const double t = doc["timestamp"].as<double>();
+    CHECK(isinf(t) && t < 0.0);
+  }
+  // JSON has no NaN, but whatever the document holds: NaN and the infinities are refused.
+  static const double kNotTimes[] = {NAN, -NAN, INFINITY, -INFINITY};
+  for (size_t i = 0; i < COUNT_OF(kNotTimes); ++i) {
+    JsonDocument doc;
+    doc["timestamp"] = kNotTimes[i];
+    gNow = kNow;
+    handler_time::take(doc);
+    CHECK(gStatus == 400);
+    CHECK(!gWentOn);
+  }
+  // Any double: refused, or a time of 0 to CALIBRATION_TIMESTAMP_MAX that prints in 10 digits at
+  // most (the room CALIBRATION_LOG_FIXED_MAX gives it), whatever "now" is.
+  for (int i = 0; i < 20000; ++i) {
+    const uint64_t bits = (static_cast<uint64_t>(nextRandom()) << 32) | nextRandom();
+    double value;
+    memcpy(&value, &bits, sizeof(value));
+    if (i % 4 == 1) value = static_cast<double>(nextRandom()) * ((i % 8 == 1) ? 1.0 : 2.0);
+    if (i % 4 == 2) value = -static_cast<double>(nextRandom());
+    JsonDocument doc;
+    doc["timestamp"] = value;
+    gNow = (i % 3 == 0) ? kNow : (i % 3 == 1) ? 0.0 : static_cast<double>(nextRandom()) * 2.0;
+    const double taken = handler_time::take(doc);
+    CHECK(gStatus == 0 || gStatus == 400);
+    CHECK(gWentOn == (gStatus == 0));
+    if (gStatus == 0) {
+      char printed[400];
+      const int n = snprintf(printed, sizeof(printed), "%.0f", taken);
+      CHECK(isfinite(taken) && taken >= 0.0 && taken <= CALIBRATION_TIMESTAMP_MAX);
+      CHECK(n >= 1 && n <= 10 && printed[0] != '-');
+      CHECK(taken == ((isfinite(value) && value <= 0.0) ? gNow : value));
+    } else {
+      const double wanted = (isfinite(value) && value <= 0.0) ? gNow : value;
+      CHECK(!isfinite(wanted) || wanted > CALIBRATION_TIMESTAMP_MAX);
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
 // The sketch lines the header relies on.
 // ---------------------------------------------------------------------------------------------
 
@@ -1020,6 +1143,7 @@ int main(int argc, char **argv) {
   testFormatEntry();
   testLogReadBack();
   testRequestNotes();
+  testRequestTime();
   testSketch(sketch);
   printf("calibration_log: %lu checks, %lu failed\n", gChecks, gFailures);
   return gFailures == 0 ? 0 : 1;

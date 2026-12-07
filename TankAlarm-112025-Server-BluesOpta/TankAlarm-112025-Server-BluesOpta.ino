@@ -19975,7 +19975,9 @@ static void handleCalibrationPost(EthernetClient &client, const String &body) {
   }
   
   double timestamp = doc["timestamp"].as<double>();
-  if (timestamp <= 0.0) {
+  // No time, or a finite one of 0 or less, means now. Minus infinity (-1e999 in the JSON reads as
+  // that) is no time at all and goes on to the check below, like NaN and plus infinity.
+  if (isfinite(timestamp) && timestamp <= 0.0) {
     timestamp = currentEpoch();
   }
   // An entry's time is an epoch second that fits in 32 bits, as GET /api/calibration hands it on.
