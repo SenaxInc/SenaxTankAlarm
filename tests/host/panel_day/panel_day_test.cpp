@@ -17,6 +17,7 @@
 #include <unistd.h>
 
 #include <map>
+#include <vector>
 
 #include <ArduinoJson.h>
 
@@ -12397,8 +12398,12 @@ static void testProfilesEndToEnd() {
 
 #include "battery_server.inc"
 #include "verdict_days.inc"
+#include "estimates.inc"
 
 int main() {
+  // First of all, before any estimate code has run: the walks of testEstimatesTellNothing()
+  // without an estimate, for it to compare its walks with.
+  walkWithoutEstimates();
   testSunTest();
   testFirstPollStandsForNoTime();
   testEmptyDay();
@@ -12580,6 +12585,29 @@ int main() {
   testWholeDaysEndWhatCutDaysHeld();
   testFileLineWeakWithMargin();
   testRatedPowerOfTwoPanels();
+  testEstimateSizes();
+  testHalfOf();
+  testEstimateKindsMatchReadDays();
+  testHarvestDaysSetPower();
+  testEstimateDisqualifiers();
+  testFoldOncePerDay();
+  testUncountedCloseDay();
+  testHalfYears();
+  testCountChangeClears();
+  testEstimateInputsOf();
+  testShownAfterThreeDays();
+  testAmps();
+  testWpRule();
+  testEnteredHides();
+  testEstimateStatusKeys();
+  testEstimateLineRoundTrip();
+  testEstimateLineRejects();
+  testEstimateLineOpenForLaterKeys();
+  testEstimateLines();
+  testEstimateMerge();
+  testEstimateSaveDue();
+  testEstimateFileBound();
+  testEstimatesTellNothing();
 
   printf("panel_day: %lu checks, %lu failures\n", gChecks, gFailures);
   return gFailures == 0 ? 0 : 1;

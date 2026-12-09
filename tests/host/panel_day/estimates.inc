@@ -1,0 +1,1913 @@
+// Host tests for the estimates of a panel's figures where none are entered, in
+// TankAlarm_PanelDay.h: the kinds of day that a record counts (estimateKinds(), held to
+// readDays()'s counts), the fold of a client's days into its record by half-years (foldPanel()),
+// the settings read into it, what the site page is given (writeEstimateStatus()), the file's head
+// and lines and their sizes, the merge of a record that a restore brings (mergeEstimate()), the
+// timed save, and that nothing that is told of a panel changes with an estimate beside it
+// (testEstimatesTellNothing()).
+//
+// Included by panel_day_test.cpp after verdict_days.inc. It uses the suite's own helpers: markOf(),
+// markOfSimDay(), setProfile(), makeProfile(), dayEnd(), kDay0, kDaySec, kHourSec, labelOnly(),
+// heapLeft(), gHeap, breakReads(), kLongestId, kFortnights and SimDay, the profiles kHillProfile
+// and kTableProfile, and the walks' pseudo-random sequence (x = x * 1664525 + 1013904223).
+
+// ---------------------------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------------------------
+
+// A record with the figures given: [0] and [1] of the best power, of the harvest days, of the fill
+// days and of the Voc, then the settings as last read.
+static Estimate estimateOf(uint32_t lastEnd, uint16_t pk0, uint16_t pk1, uint8_t harvest0, uint8_t harvest1,
+                           uint8_t fill0, uint8_t fill1, uint16_t voc0, uint16_t voc1, uint8_t count = 0,
+                           uint8_t entered = 0, uint8_t volts = 0, uint8_t known = 0) {
+  Estimate est;
+  memset(&est, 0, sizeof(est));
+  est.lastEnd = lastEnd;
+  est.pkTenths[0] = pk0;
+  est.pkTenths[1] = pk1;
+  est.harvestDays[0] = harvest0;
+  est.harvestDays[1] = harvest1;
+  est.fillDays[0] = fill0;
+  est.fillDays[1] = fill1;
+  est.vocTenths[0] = voc0;
+  est.vocTenths[1] = voc1;
+  est.count = count;
+  est.entered = entered;
+  est.volts = volts;
+  est.known = known;
+  return est;
+}
+
+// A record before its first day, as the server's table holds it once cleared.
+static Estimate noEstimate() { return estimateOf(0, 0, 0, 0, 0, 0, 0, 0, 0); }
+
+static bool sameEstimate(const Estimate &a, const Estimate &b) { return memcmp(&a, &b, sizeof(a)) == 0; }
+
+// A day of `prof` that ended at `end`, its best half hour at `peakWTenths`, its highest panel
+// voltage `maxVTenths`, covered for `seenMin` (judged from 1200 on).
+static DayMark estimateDay(uint32_t end, const char *prof, uint16_t peakWTenths, uint16_t maxVTenths = 205,
+                           uint16_t seenMin = 1440) {
+  DayMark m = markOf(end, seenMin, 600, maxVTenths);
+  CHECK(setProfile(&m, prof, peakWTenths, (uint16_t)(peakWTenths / 2U)));
+  return m;
+}
+
+// The record as the site page is given it (writeEstimateStatus()), serialized into `out`.
+static void peText(const Estimate &est, char *out, size_t size) {
+  JsonDocument doc;
+  writeEstimateStatus(est, doc.to<JsonObject>());
+  serializeJson(doc, out, size);
+}
+
+// A made-up client id of `length` characters: "dev:" and digits, the last of them those of `n`;
+// digits alone where "dev:" and a digit do not fit.
+static void clientIdOf(size_t length, unsigned n, char *out) {
+  memset(out, '0', length);
+  out[length] = '\0';
+  const size_t first = length > 4 ? 4 : 0;
+  if (first > 0) {
+    memcpy(out, "dev:", 4);
+  }
+  for (size_t k = length; k > first && n > 0; --k) {
+    out[k - 1] = (char)('0' + n % 10U);
+    n /= 10U;
+  }
+}
+
+// A size that the compiler cannot see, for a call that is meant not to fit: GCC warns of a
+// truncation that it can foresee in snprintf() (-Wformat-truncation), which -Werror makes an error.
+static size_t unseen(size_t size) {
+  volatile size_t held = size;
+  return held;
+}
+
+// The bytes that the test heap holds now: the blocks that JSON documents took and have not given
+// back.
+static size_t heapHeld() {
+  size_t held = 0;
+  for (std::map<uintptr_t, size_t>::const_iterator block = gHeap.sizes.begin(); block != gHeap.sizes.end(); ++block) {
+    held += block->second;
+  }
+  return held;
+}
+
+// The days of a strip of each kind that a record counts (estimateKinds()).
+struct KindCounts {
+  unsigned harvest;
+  unsigned full;
+  unsigned filled;
+};
+
+static KindCounts kindCounts(const Strip &strip) {
+  KindCounts n = {0, 0, 0};
+  for (uint8_t i = 0; i < strip.size(); ++i) {
+    const uint8_t kinds = estimateKinds(strip, i);
+    n.harvest += (kinds & ESTIMATE_HARVEST) != 0 ? 1U : 0U;
+    n.full += (kinds & ESTIMATE_FULL) != 0 ? 1U : 0U;
+    n.filled += (kinds & ESTIMATE_FILLED) != 0 ? 1U : 0U;
+  }
+  return n;
+}
+
+static bool countsAre(const KindCounts &n, const Reading &r) {
+  return n.harvest == r.harvestDays && n.full == r.fullDays && n.filled == r.filledDays;
+}
+
+// A day for the walks, at `end`: one of the simulated fortnights' days at another power, or a day
+// without a profile, covered for a day or for less, with minutes of sun, a highest panel voltage,
+// a best poll and a use of the site's of its own.
+template <typename Pick>
+static DayMark walkDay(uint32_t end, Pick &pick) {
+  static const uint16_t kSeen[] = {1440, 1440, 1440, 1440, 1320, 1200, 1199, 960};
+  const uint16_t seen = kSeen[pick(8)];
+  const uint16_t sun = (uint16_t)pick((uint32_t)seen + 1U);
+  const uint16_t maxV = (uint16_t)(150U + pick(80));
+  const uint16_t bestW = (uint16_t)(50U + pick(900));
+  DayMark m = markOf(end, seen, sun, maxV, bestW);
+  if (pick(10) != 0) {
+    const uint32_t fortnights = (uint32_t)(sizeof(kFortnights) / sizeof(kFortnights[0]));
+    const uint32_t f = pick(fortnights);
+    const SimDay &d = kFortnights[f].days[pick(14)];
+    const uint16_t peak = (uint16_t)((uint32_t)d.peakWTenths * (40U + pick(121)) / 100U);
+    const uint16_t wattHours = (uint16_t)((uint32_t)d.wattHours * (40U + pick(121)) / 100U);
+    setProfile(&m, d.prof, peak, wattHours);
+  }
+  m.useWh = pick(3) == 0 ? (uint16_t)0 : (uint16_t)(20U + pick(600));
+  return m;
+}
+
+// ---------------------------------------------------------------------------------------------
+// The record, the head and the lines: sizes
+// ---------------------------------------------------------------------------------------------
+
+static void testEstimateSizes() {
+  CHECK(sizeof(Estimate) == 20);
+  CHECK(alignof(Estimate) == 4);
+  CHECK(offsetof(Estimate, lastEnd) == 0 && offsetof(Estimate, pkTenths) == 4 && offsetof(Estimate, vocTenths) == 8);
+  CHECK(offsetof(Estimate, harvestDays) == 12 && offsetof(Estimate, fillDays) == 14 && offsetof(Estimate, count) == 16);
+  CHECK(offsetof(Estimate, entered) == 17 && offsetof(Estimate, volts) == 18 && offsetof(Estimate, known) == 19);
+  CHECK(sizeof(EstimateInputs) == 3);
+  CHECK(ESTIMATE_HARVEST == 1 && ESTIMATE_FULL == 2 && ESTIMATE_FILLED == 4);
+  CHECK(ENTERED_WATTS == 1 && ENTERED_VOC == 2);
+  CHECK(ESTIMATE_PANEL_DAYS == 3 && ESTIMATE_FILLS_PER_HARVEST == 2);
+  CHECK(ESTIMATE_VERSION == 1 && ESTIMATE_SAVE_SEC == 86400UL);
+  CHECK(ESTIMATE_HEAD_MAX == 23 && ESTIMATE_LINE_FIXED == 81 && ESTIMATE_LINE_MAX == 320);
+
+  // The widest head: its time at the last that is one, with its newline. It needs a byte more for
+  // the terminating zero.
+  char head[ESTIMATE_HEAD_MAX + 8] = "";
+  CHECK(writeEstimateHead(3999999999UL, head, sizeof(head)) == ESTIMATE_HEAD_MAX);
+  CHECK(strlen(head) == ESTIMATE_HEAD_MAX);
+  CHECK(writeEstimateHead(3999999999UL, head, ESTIMATE_HEAD_MAX + 1) == ESTIMATE_HEAD_MAX);
+  CHECK(writeEstimateHead(3999999999UL, head, unseen(ESTIMATE_HEAD_MAX)) == 0);
+  CHECK(writeEstimateHead(0, head, sizeof(head)) == 14);  // {"v":1,"t":0} and the newline
+  CHECK(writeEstimateHead(1796792700UL, nullptr, 0) == 0);
+
+  // The widest line: every figure at the most its field holds, the count at PANELS_MAX, the volts
+  // at 24 and both figures entered. ESTIMATE_LINE_FIXED and the id, with the newline.
+  const Estimate widest = estimateOf(3999999999UL, 65535, 65535, 255, 255, 255, 255, 65535, 65535, PANELS_MAX,
+                                     ENTERED_WATTS | ENTERED_VOC, 24, 1);
+  const size_t kLengths[] = {1, 19, 20, CLIENT_ID_MAX};
+  for (size_t length : kLengths) {
+    char uid[CLIENT_ID_MAX + 1];
+    clientIdOf(length, 7, uid);
+    CHECK(strlen(uid) == length && plainClientId(uid));
+    char line[ESTIMATE_LINE_MAX + 1] = "";
+    CHECK(writeEstimateLine(uid, widest, line, sizeof(line)) == ESTIMATE_LINE_FIXED + length);
+    CHECK(strlen(line) == ESTIMATE_LINE_FIXED + length);
+    // The terminating zero needs room too.
+    CHECK(writeEstimateLine(uid, widest, line, ESTIMATE_LINE_FIXED + length + 1) == ESTIMATE_LINE_FIXED + length);
+    CHECK(writeEstimateLine(uid, widest, line, unseen(ESTIMATE_LINE_FIXED + length)) == 0);
+  }
+  CHECK(ESTIMATE_LINE_FIXED + CLIENT_ID_MAX + 1 <= ESTIMATE_LINE_MAX);
+
+  // What "pe" takes of the server's JSON document of the client list as it is built, at its
+  // widest: 11 slots for each client (keys, values and elements), measured on 20 clients beside
+  // what they take without it.
+  const Estimate shown = estimateOf(3999999999UL, 65535, 65535, 255, 255, 255, 255, 65535, 65535, 1, 0, 12, 1);
+  size_t bytes[2] = {0, 0};
+  for (int with = 0; with < 2; ++with) {
+    const size_t before = heapHeld();
+    JsonDocument doc;
+    JsonArray clients = doc["clients"].to<JsonArray>();
+    for (unsigned c = 0; c < 20; ++c) {
+      JsonObject client = clients.add<JsonObject>();
+      client["n"] = c;
+      if (with != 0) {
+        writeEstimateStatus(shown, client["pe"].to<JsonObject>());
+      }
+    }
+    CHECK(!doc.overflowed());
+    doc.shrinkToFit();
+    bytes[with] = heapHeld() - before;
+  }
+  const size_t slot = ArduinoJson::detail::ResourceManager::slotSize;
+  CHECK(bytes[1] > bytes[0] && (bytes[1] - bytes[0]) % slot == 0);
+  const size_t slots = (bytes[1] - bytes[0]) / slot;
+  CHECK(slots == 20U * 11U);
+  printf("  (\"pe\" at its widest: %u slots of the client list's JSON document for each client, %u bytes on this "
+         "host)\n",
+         (unsigned)(slots / 20U), (unsigned)((bytes[1] - bytes[0]) / 20U));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Half-years
+// ---------------------------------------------------------------------------------------------
+
+static void testHalfOf() {
+  CHECK(halfOf(1609459199UL) == 1);  // 2020-12-31 23:59:59
+  CHECK(halfOf(1609459200UL) == 2);  // 2021-01-01 00:00:00
+  CHECK(halfOf(1625097599UL) == 2);  // 2021-06-30 23:59:59
+  CHECK(halfOf(1625097600UL) == 3);  // 2021-07-01 00:00:00
+  CHECK(halfOf(1709208000UL) == 8);  // 2024-02-29 12:00:00
+  CHECK(halfOf(1796792400UL) == 13);  // 2026-12-09 05:00:00
+  CHECK(halfOf(3999999999UL) == 153);  // 2096-10-02 07:06:39
+  CHECK(halfOf(1600000001UL) == 1);   // 2020-09-13, the first time that is one
+  // Not a time (isTime()).
+  CHECK(halfOf(0) == 0);
+  CHECK(halfOf(1600000000UL) == 0);
+  CHECK(halfOf(4000000000UL) == 0);
+  CHECK(halfOf(0xFFFFFFFFUL) == 0);
+  // Every 1 January and 1 July that is a time, to the second, and every day between at noon, by
+  // a calendar walked a day at a time.
+  uint32_t january = 1609459200UL;  // 2021-01-01 00:00:00
+  unsigned wrong = 0;
+  for (int year = 2021; year <= 2096; ++year) {
+    const bool leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    const uint32_t firstHalfDays = leap ? 182U : 181U;  // 1 January to 1 July
+    const uint32_t yearDays = leap ? 366U : 365U;
+    const uint8_t first = (uint8_t)((year - 2020) * 2);
+    if (halfOf(january) != first || halfOf(january - 1U) != first - 1) ++wrong;
+    const uint32_t july = january + firstHalfDays * kDaySec;
+    if (halfOf(july) != first + 1 || halfOf(july - 1U) != first) ++wrong;
+    for (uint32_t day = 0; day < yearDays; ++day) {
+      const uint32_t noon = january + day * kDaySec + 12U * kHourSec;
+      if (isTime((double)noon) && halfOf(noon) != (day < firstHalfDays ? first : first + 1)) ++wrong;
+    }
+    january += yearDays * kDaySec;
+  }
+  CHECK(wrong == 0);
+}
+
+// ---------------------------------------------------------------------------------------------
+// The kinds of day: readDays()'s classes without the rated power
+// ---------------------------------------------------------------------------------------------
+
+// Over the simulated fortnights after each of their days, over random strips and over strips at
+// the edges of each test, the days of each kind are readDays()'s counts with no rated power
+// (Reading::harvestDays, fullDays and filledDays). So they are on the strips whose counts a rated
+// power of 70 W changes as well: an estimate does not rest on the figure that it may stand in for.
+static void testEstimateKindsMatchReadDays() {
+  unsigned strips = 0;
+  unsigned rated = 0;  // strips that readDays() counts otherwise with a rated power of 70 W
+  unsigned long harvest = 0;
+  unsigned long full = 0;
+  unsigned long filled = 0;
+  const auto compare = [&](const Strip &strip, const char *what, unsigned index) {
+    ++strips;
+    const KindCounts n = kindCounts(strip);
+    const Reading r = readDays(strip, 0);
+    const bool same = countsAre(n, r);
+    CHECK(same);
+    if (!same) {
+      printf("  (%s %u: %u, %u and %u days of each kind; readDays() %u, %u and %u)\n", what, index, n.harvest, n.full,
+             n.filled, (unsigned)r.harvestDays, (unsigned)r.fullDays, (unsigned)r.filledDays);
+    }
+    rated += countsAre(n, readDays(strip, 70)) ? 0U : 1U;
+    harvest += n.harvest;
+    full += n.full;
+    filled += n.filled;
+    // What estimateKinds() reads of the strip for itself, given; no day both a harvest day and a
+    // fill day; nothing past the strip's end.
+    const uint16_t read = daysRead(strip);
+    uint32_t envelope[SLOTS];
+    powerEnvelope(strip, read, envelope);
+    const uint16_t best = bestReadTenths(strip, read);
+    CHECK(best == r.bestWTenths);
+    unsigned odd = 0;
+    for (uint8_t i = 0; i <= strip.size(); ++i) {
+      const uint8_t kinds = estimateKinds(strip, i);
+      if (kinds != estimateKindsOf(strip, i, read, best, envelope)) ++odd;
+      if ((kinds & ESTIMATE_HARVEST) != 0 && (kinds & (ESTIMATE_FULL | ESTIMATE_FILLED)) != 0) ++odd;
+      if (i == strip.size() && kinds != 0) ++odd;
+    }
+    CHECK(odd == 0);
+  };
+
+  // The fortnights, after each day.
+  const size_t fortnights = sizeof(kFortnights) / sizeof(kFortnights[0]);
+  for (size_t f = 0; f < fortnights; ++f) {
+    Strip strip{};
+    for (int i = 0; i < 14; ++i) {
+      CHECK(strip.add(markOfSimDay(kFortnights[f].days[i])));
+      compare(strip, "fortnight day", (unsigned)(f * 14 + (size_t)i));
+    }
+  }
+
+  // Random strips: days of the fortnights at other powers and days without a profile, 16 to 30
+  // hours apart (under 20 hours, only the newer of two is read), covered for a day or less.
+  uint32_t x = 2026120901UL;
+  const auto pick = [&x](uint32_t n) -> uint32_t {
+    x = x * 1664525UL + 1013904223UL;
+    return (x >> 10) % n;
+  };
+  for (unsigned s = 0; s < 2000; ++s) {
+    Strip strip{};
+    const unsigned days = 1U + pick(20);
+    uint32_t end = kDay0 + pick(86400);
+    for (unsigned d = 0; d < days; ++d) {
+      strip.add(walkDay(end, pick));
+      end += (16U + pick(15)) * kHourSec;
+      end += pick(3600);
+    }
+    compare(strip, "random strip", s);
+  }
+
+  // The edges.
+  unsigned edge = 0;
+  {
+    // No day, and one.
+    Strip strip{};
+    compare(strip, "edge", edge++);
+    CHECK(strip.add(estimateDay(dayEnd(0), kHillProfile, 600)));
+    compare(strip, "edge", edge++);
+    CHECK(estimateKinds(strip, 0) == ESTIMATE_HARVEST);
+  }
+  {
+    // A day at SUNNY_PERCENT of the best is sunny, and one a tenth of a watt under it is not.
+    Strip strip{};
+    CHECK(strip.add(estimateDay(dayEnd(0), kHillProfile, 1000)));
+    CHECK(strip.add(estimateDay(dayEnd(1), kHillProfile, 900)));
+    CHECK(strip.add(estimateDay(dayEnd(2), kHillProfile, 899)));
+    compare(strip, "edge", edge++);
+    CHECK(estimateKinds(strip, 1) == ESTIMATE_HARVEST && estimateKinds(strip, 2) == 0);
+    CHECK(kindCounts(strip).harvest == 2);
+  }
+  for (uint32_t more = 0; more < 2; ++more) {
+    // A day of a battery full by mid-morning, SMALL_WINDOW_SEC before the newest and a second
+    // more, among harvest days of the same power: it shows the battery filling only up to that
+    // far back, and is a sunny day on which the battery filled all the same.
+    Strip strip{};
+    const uint32_t first = dayEnd(0);
+    CHECK(strip.add(estimateDay(first, kTableProfile, 600)));
+    for (uint32_t k = 1; k <= 6; ++k) {
+      CHECK(strip.add(estimateDay(first + k * 26U * kHourSec + (k == 6 ? more : 0U), kHillProfile, 600)));
+    }
+    CHECK(strip.newest()->end - first == SMALL_WINDOW_SEC + more);
+    compare(strip, "edge", edge++);
+    CHECK(estimateKinds(strip, 0) == (more == 0 ? (ESTIMATE_FULL | ESTIMATE_FILLED) : ESTIMATE_FILLED));
+  }
+  for (uint32_t more = 0; more < 2; ++more) {
+    // A harvest day, or a sunny day on which the battery filled, USUAL_WINDOW_SEC before the
+    // newest and a second more.
+    for (int table = 0; table < 2; ++table) {
+      Strip strip{};
+      const uint32_t first = dayEnd(0);
+      CHECK(strip.add(estimateDay(first, table != 0 ? kTableProfile : kHillProfile, 600)));
+      for (uint32_t k = 1; k <= 12; ++k) {
+        CHECK(strip.add(estimateDay(first + k * 28U * kHourSec + (k == 12 ? more : 0U), kHillProfile, 600)));
+      }
+      CHECK(strip.newest()->end - first == USUAL_WINDOW_SEC + more);
+      compare(strip, "edge", edge++);
+      const uint8_t kind = table != 0 ? ESTIMATE_FILLED : ESTIMATE_HARVEST;
+      CHECK(estimateKinds(strip, 0) == (more == 0 ? kind : 0));
+    }
+  }
+  {
+    // Days not judged: no harvest day and no sunny day, but one can show the battery filling.
+    Strip strip{};
+    CHECK(strip.add(estimateDay(dayEnd(0), kHillProfile, 600)));
+    CHECK(strip.add(estimateDay(dayEnd(1), kHillProfile, 600, 205, 1199)));
+    CHECK(strip.add(estimateDay(dayEnd(2), kTableProfile, 600, 205, 1199)));
+    CHECK(strip.add(estimateDay(dayEnd(3), kHillProfile, 600)));
+    compare(strip, "edge", edge++);
+    CHECK(estimateKinds(strip, 1) == 0 && estimateKinds(strip, 2) == ESTIMATE_FULL);
+    CHECK(estimateKinds(strip, 0) == ESTIMATE_HARVEST && estimateKinds(strip, 3) == ESTIMATE_HARVEST);
+  }
+  {
+    // A day without its start: of no kind.
+    char cut[SLOTS + 1];
+    makeProfile(cut, '-', 18, "56789876543210");
+    Strip strip{};
+    CHECK(strip.add(estimateDay(dayEnd(0), kHillProfile, 600)));
+    CHECK(strip.add(estimateDay(dayEnd(1), cut, 600)));
+    compare(strip, "edge", edge++);
+    CHECK(shapeOf(strip.at(1)).kind == SHAPE_CUT && estimateKinds(strip, 1) == 0);
+  }
+  {
+    // Harvest days at under half of a rated power of 70 W: readDays() with that power counts none,
+    // and the record counts each.
+    Strip strip{};
+    for (int day = 0; day < 4; ++day) {
+      CHECK(strip.add(estimateDay(dayEnd(day), kHillProfile, 300)));
+    }
+    compare(strip, "edge", edge++);
+    CHECK(kindCounts(strip).harvest == 4 && readDays(strip, 70).harvestDays == 0);
+  }
+  CHECK(strips == fortnights * 14 + 2000 + edge);
+  CHECK(harvest >= 1000 && full >= 500 && filled >= 100 && rated >= 100);
+  printf("  (the kinds of day over %u strips: %lu harvest days, %lu that show the battery filling, %lu sunny days on "
+         "which it filled; %u strips counted otherwise by readDays() with a rated power)\n",
+         strips, harvest, full, filled, rated);
+}
+
+// ---------------------------------------------------------------------------------------------
+// The fold
+// ---------------------------------------------------------------------------------------------
+
+// A harvest day gives the power and is counted, a fill day gives the Voc and is counted, and each
+// only that, in the half-year of its end.
+static void testHarvestDaysSetPower() {
+  Strip strip{};
+  Estimate est = noEstimate();
+  CHECK(strip.add(estimateDay(dayEnd(0), kHillProfile, 600, 205)));
+  CHECK(estimateKinds(strip, 0) == ESTIMATE_HARVEST);
+  CHECK(foldPanel(strip, &est));
+  CHECK(sameEstimate(est, estimateOf(dayEnd(0), 600, 0, 1, 0, 0, 0, 0, 0)));
+  // A battery full by mid-morning, on a day under 90% of the best: it shows the battery filling
+  // (Reading::fullDays) and is no sunny day.
+  CHECK(strip.add(estimateDay(dayEnd(1), kTableProfile, 500, 212)));
+  CHECK(estimateKinds(strip, 1) == ESTIMATE_FULL);
+  CHECK(foldPanel(strip, &est));
+  CHECK(sameEstimate(est, estimateOf(dayEnd(1), 600, 0, 1, 0, 1, 0, 212, 0)));
+  // A brighter harvest day raises the power.
+  CHECK(strip.add(estimateDay(dayEnd(2), kHillProfile, 640, 199)));
+  CHECK(foldPanel(strip, &est));
+  CHECK(sameEstimate(est, estimateOf(dayEnd(2), 640, 0, 2, 0, 1, 0, 212, 0)));
+  // An overcast day, with a higher voltage: it moves lastEnd and nothing else.
+  CHECK(strip.add(estimateDay(dayEnd(3), kHillProfile, 200, 230)));
+  CHECK(estimateKinds(strip, 3) == 0);
+  CHECK(foldPanel(strip, &est));
+  CHECK(sameEstimate(est, estimateOf(dayEnd(3), 640, 0, 2, 0, 1, 0, 212, 0)));
+  // A day without a profile, the same.
+  CHECK(strip.add(markOf(dayEnd(4), 1440, 600, 240, 700)));
+  CHECK(foldPanel(strip, &est));
+  CHECK(sameEstimate(est, estimateOf(dayEnd(4), 640, 0, 2, 0, 1, 0, 212, 0)));
+  // A sunny day on which the battery filled (fellFromBest()), alone, so that it shows nothing
+  // against other days: the Voc and its count, and no power, at the best power of all.
+  Strip alone{};
+  Estimate filled = noEstimate();
+  CHECK(alone.add(estimateDay(dayEnd(0), kTableProfile, 700, 214)));
+  CHECK(estimateKinds(alone, 0) == ESTIMATE_FILLED);
+  CHECK(foldPanel(alone, &filled));
+  CHECK(sameEstimate(filled, estimateOf(dayEnd(0), 0, 0, 0, 0, 1, 0, 214, 0)));
+  // The settings as last read are the record's own: the fold keeps them.
+  Estimate kept = estimateOf(dayEnd(0) - kDaySec, 0, 0, 0, 0, 0, 0, 0, 0, 2, ENTERED_VOC, 24, 1);
+  CHECK(foldPanel(alone, &kept));
+  CHECK(sameEstimate(kept, estimateOf(dayEnd(0), 0, 0, 0, 0, 1, 0, 214, 0, 2, ENTERED_VOC, 24, 1)));
+}
+
+// What keeps a day from being a harvest day, beside a harvest day at 100.0 W: the charger held
+// its power after its best, it has no start, it was overcast, it gave under 90% of the best, or
+// polls covered under 20 hours of it. At 90% and at 20 hours it is one.
+static void testEstimateDisqualifiers() {
+  char held[SLOTS + 1];
+  makeProfile(held, '.', 14, "012346789999864444410");
+  char cut[SLOTS + 1];
+  makeProfile(cut, '-', 18, "56789876543210");
+  struct Case {
+    const char *what;
+    DayMark day;
+    bool harvest;
+  };
+  const Case kCases[] = {
+      {"a day the charger held", estimateDay(dayEnd(1), held, 1000), false},
+      {"a day without its start", estimateDay(dayEnd(1), cut, 1000), false},
+      {"an overcast day", estimateDay(dayEnd(1), kHillProfile, 300), false},
+      {"a day at 89.9% of the best", estimateDay(dayEnd(1), kHillProfile, 899), false},
+      {"a day at 90% of the best", estimateDay(dayEnd(1), kHillProfile, 900), true},
+      {"a day of 1199 minutes", estimateDay(dayEnd(1), kHillProfile, 1000, 205, 1199), false},
+      {"a day of 1200 minutes", estimateDay(dayEnd(1), kHillProfile, 1000, 205, 1200), true},
+  };
+  CHECK(!shapeOf(kCases[0].day).allDay && shapeOf(kCases[0].day).kind == SHAPE_WHOLE);
+  for (const Case &c : kCases) {
+    Strip strip{};
+    Estimate est = noEstimate();
+    CHECK(strip.add(estimateDay(dayEnd(0), kHillProfile, 1000)));
+    CHECK(foldPanel(strip, &est) && est.harvestDays[0] == 1);
+    CHECK(strip.add(c.day));
+    const bool kind = (estimateKinds(strip, 1) & ESTIMATE_HARVEST) != 0;
+    CHECK(foldPanel(strip, &est));
+    const bool counted = est.harvestDays[0] == 2;
+    CHECK(kind == c.harvest && counted == c.harvest && est.pkTenths[0] == 1000);
+    if (kind != c.harvest || counted != c.harvest) {
+      printf("  (%s)\n", c.what);
+    }
+  }
+}
+
+// Each day is folded once: lastEnd is a watermark.
+static void testFoldOncePerDay() {
+  Strip strip{};
+  for (int day = 0; day < 5; ++day) {
+    CHECK(strip.add(estimateDay(dayEnd(day), kHillProfile, (uint16_t)(500 + 10 * day), 205)));
+  }
+  CHECK(strip.add(estimateDay(dayEnd(5), kTableProfile, 520, 210)));
+  Estimate est = noEstimate();
+  CHECK(foldPanel(strip, &est));
+  const Estimate once = est;
+  CHECK(sameEstimate(once, estimateOf(dayEnd(5), 540, 0, 5, 0, 1, 0, 210, 0)));
+  // The same strip again: nothing changes, and nothing moved.
+  CHECK(!foldPanel(strip, &est));
+  CHECK(sameEstimate(est, once));
+  // The newest day again, brighter and with a higher voltage (its report handled twice, or one
+  // corrected): it takes the place of the day of its end, and is not folded again.
+  CHECK(strip.add(estimateDay(dayEnd(5), kTableProfile, 900, 230)));
+  CHECK(strip.size() == 6 && (estimateKinds(strip, 5) & ESTIMATE_FILLED) != 0);
+  CHECK(!foldPanel(strip, &est));
+  CHECK(sameEstimate(est, once));
+  // So for an older day taken again.
+  CHECK(strip.add(estimateDay(dayEnd(4), kHillProfile, 950, 230)));
+  CHECK(!foldPanel(strip, &est));
+  CHECK(sameEstimate(est, once));
+  // A day that arrives late, older than lastEnd: not folded.
+  CHECK(strip.add(estimateDay(dayEnd(3) - 2 * kHourSec, kHillProfile, 990, 240)));
+  CHECK(strip.size() == 7);
+  CHECK(!foldPanel(strip, &est));
+  CHECK(sameEstimate(est, once));
+  // A copy of the first strip with the record set back two days: those two days are folded once
+  // more, and only they.
+  Strip copy{};
+  for (int day = 0; day < 5; ++day) {
+    CHECK(copy.add(estimateDay(dayEnd(day), kHillProfile, (uint16_t)(500 + 10 * day), 205)));
+  }
+  CHECK(copy.add(estimateDay(dayEnd(5), kTableProfile, 520, 210)));
+  Estimate back = once;
+  back.lastEnd = dayEnd(3);
+  CHECK(foldPanel(copy, &back));
+  CHECK(sameEstimate(back, estimateOf(dayEnd(5), 540, 0, 6, 0, 2, 0, 210, 0)));
+  // A record ahead of the strip (a clock set back since): nothing is folded.
+  Estimate ahead = once;
+  ahead.lastEnd = dayEnd(9);
+  CHECK(!foldPanel(copy, &ahead));
+  CHECK(ahead.lastEnd == dayEnd(9) && ahead.harvestDays[0] == 5);
+  // A strip without a day, and a day whose end is not a time: nothing.
+  Strip none{};
+  Estimate empty = noEstimate();
+  CHECK(!foldPanel(none, &empty) && sameEstimate(empty, noEstimate()));
+  Strip untimed{};
+  CHECK(untimed.add(estimateDay(1000, kHillProfile, 600)));
+  CHECK(!foldPanel(untimed, &empty) && sameEstimate(empty, noEstimate()));
+}
+
+// Two days less than PROFILE_APART_SEC apart are counted once: readDays() reads only the newer of
+// the two. The newer still raises the figures. A close day is measured from lastEnd whatever that
+// day is now: after a day without a profile the record has a day less than readDays(), and never
+// one more.
+static void testUncountedCloseDay() {
+  CHECK(PROFILE_APART_SEC == 20 * kHourSec);
+  for (uint32_t apart = PROFILE_APART_SEC - 1U; apart <= PROFILE_APART_SEC; ++apart) {
+    const unsigned both = apart == PROFILE_APART_SEC ? 2U : 1U;
+    // Harvest days.
+    Strip strip{};
+    Estimate est = noEstimate();
+    CHECK(strip.add(estimateDay(dayEnd(0), kHillProfile, 580, 205)));
+    CHECK(foldPanel(strip, &est));
+    CHECK(strip.add(estimateDay(dayEnd(0) + apart, kHillProfile, 600, 211)));
+    CHECK(estimateKinds(strip, 1) == ESTIMATE_HARVEST);
+    CHECK(foldPanel(strip, &est));
+    CHECK(sameEstimate(est, estimateOf(dayEnd(0) + apart, 600, 0, (uint8_t)both, 0, 0, 0, 0, 0)));
+    CHECK(readDays(strip, 0).harvestDays == both);
+    // Fill days.
+    Strip fills{};
+    Estimate voc = noEstimate();
+    CHECK(fills.add(estimateDay(dayEnd(0), kTableProfile, 600, 205)));
+    CHECK(foldPanel(fills, &voc));
+    CHECK(fills.add(estimateDay(dayEnd(0) + apart, kTableProfile, 600, 214)));
+    CHECK((estimateKinds(fills, 1) & ESTIMATE_FILLED) != 0);
+    CHECK(foldPanel(fills, &voc));
+    CHECK(sameEstimate(voc, estimateOf(dayEnd(0) + apart, 0, 0, 0, 0, (uint8_t)both, 0, 214, 0)));
+  }
+  const uint32_t close = PROFILE_APART_SEC - kHourSec;
+  // A harvest day 19 hours after a day without a profile: readDays() reads it and counts it, as
+  // the day before it is not read, and the record does not count it. A day less.
+  {
+    Strip strip{};
+    Estimate est = noEstimate();
+    CHECK(strip.add(estimateDay(dayEnd(0), kHillProfile, 600)));
+    CHECK(foldPanel(strip, &est));
+    CHECK(strip.add(markOf(dayEnd(1), 1440, 600, 240, 700)));  // no profile
+    CHECK(estimateKinds(strip, 1) == 0);
+    CHECK(foldPanel(strip, &est));
+    CHECK(strip.add(estimateDay(dayEnd(1) + close, kHillProfile, 610)));
+    CHECK(estimateKinds(strip, 2) == ESTIMATE_HARVEST);
+    CHECK(foldPanel(strip, &est));
+    CHECK(sameEstimate(est, estimateOf(dayEnd(1) + close, 610, 0, 1, 0, 0, 0, 0, 0)));
+    CHECK(readDays(strip, 0).harvestDays == 2);
+  }
+  // Two harvest days 19 hours apart with a day without a profile between them: readDays() reads
+  // only the newer, and the record counts the older. Counted whenever the day at lastEnd has no
+  // profile, the newer would make it two.
+  {
+    Strip strip{};
+    Estimate est = noEstimate();
+    CHECK(strip.add(estimateDay(dayEnd(0), kHillProfile, 600)));
+    CHECK(foldPanel(strip, &est));
+    CHECK(strip.add(markOf(dayEnd(0) + 10U * kHourSec, 600, 300, 240, 700)));  // no profile
+    CHECK(foldPanel(strip, &est));
+    CHECK(strip.add(estimateDay(dayEnd(0) + close, kHillProfile, 610)));
+    CHECK(foldPanel(strip, &est));
+    CHECK(sameEstimate(est, estimateOf(dayEnd(0) + close, 610, 0, 1, 0, 0, 0, 0, 0)));
+    CHECK(readDays(strip, 0).harvestDays == 1);
+  }
+  // A harvest day counted, then handled again without its profile, and a harvest day 19 hours
+  // after it: readDays() now reads the first day and the last, and the record holds the same two.
+  // Measured from the newest day with a profile that the strip holds now, the first, the last day
+  // would be counted as well: three, of which readDays() never read more than two.
+  {
+    Strip strip{};
+    Estimate est = noEstimate();
+    CHECK(strip.add(estimateDay(dayEnd(0), kHillProfile, 600)));
+    CHECK(strip.add(estimateDay(dayEnd(1), kHillProfile, 600)));
+    CHECK(foldPanel(strip, &est));
+    CHECK(est.harvestDays[0] == 2 && readDays(strip, 0).harvestDays == 2);
+    CHECK(strip.add(markOf(dayEnd(1), 1440, 600, 240, 700)));  // the same day again, without its profile
+    CHECK(strip.size() == 2 && !foldPanel(strip, &est));
+    CHECK(strip.add(estimateDay(dayEnd(1) + close, kHillProfile, 610)));
+    CHECK(foldPanel(strip, &est));
+    CHECK(sameEstimate(est, estimateOf(dayEnd(1) + close, 610, 0, 2, 0, 0, 0, 0, 0)));
+    CHECK(readDays(strip, 0).harvestDays == 2);
+  }
+}
+
+// The two half-years move on with the days: on 1 July and 1 January [0] goes into [1], and a
+// half-year skipped clears both.
+static void testHalfYears() {
+  const uint32_t kJuly2026 = 1782864000UL;     // 2026-07-01 00:00:00
+  const uint32_t kJanuary2025 = 1735689600UL;  // 2025-01-01 00:00:00
+  const uint32_t kJanuary2026 = 1767225600UL;  // 2026-01-01 00:00:00
+  const uint32_t kJanuary2027 = 1798761600UL;  // 2027-01-01 00:00:00
+  CHECK(halfOf(kJuly2026 - 1U) == 12 && halfOf(kJuly2026) == 13);
+  CHECK(halfOf(kJanuary2027 - 1U) == 13 && halfOf(kJanuary2027) == 14);
+  {
+    // A day that ended on 30 June at 23:59:59, and one on 1 July at 00:00:00. The second is a
+    // second after the first, and is not counted.
+    Strip strip{};
+    Estimate est = noEstimate();
+    CHECK(strip.add(estimateDay(kJuly2026 - 1U, kHillProfile, 500)));
+    CHECK(foldPanel(strip, &est));
+    CHECK(sameEstimate(est, estimateOf(kJuly2026 - 1U, 500, 0, 1, 0, 0, 0, 0, 0)));
+    CHECK(strip.add(estimateDay(kJuly2026, kHillProfile, 400)));
+    CHECK(foldPanel(strip, &est));
+    CHECK(sameEstimate(est, estimateOf(kJuly2026, 400, 500, 0, 1, 0, 0, 0, 0)));
+  }
+  {
+    // Days that ended on 30 June at 00:00:00 and at 23:59:59 stay in one half-year; the next, on 1
+    // July at 23:59:59, moves it on.
+    Strip strip{};
+    Estimate est = noEstimate();
+    CHECK(strip.add(estimateDay(kJuly2026 - kDaySec, kHillProfile, 500, 201)));
+    CHECK(strip.add(estimateDay(kJuly2026 - 1U, kTableProfile, 500, 207)));
+    CHECK(foldPanel(strip, &est));
+    CHECK(sameEstimate(est, estimateOf(kJuly2026 - 1U, 500, 0, 1, 0, 1, 0, 207, 0)));
+    CHECK(strip.add(estimateDay(kJuly2026 + kDaySec - 1U, kHillProfile, 510)));
+    CHECK(foldPanel(strip, &est));
+    CHECK(sameEstimate(est, estimateOf(kJuly2026 + kDaySec - 1U, 510, 500, 1, 1, 0, 1, 0, 207)));
+  }
+  {
+    // December, then January.
+    Strip strip{};
+    Estimate est = noEstimate();
+    CHECK(strip.add(estimateDay(kJanuary2027 - 12U * kHourSec, kTableProfile, 450, 215)));
+    CHECK(foldPanel(strip, &est));
+    CHECK(sameEstimate(est, estimateOf(kJanuary2027 - 12U * kHourSec, 0, 0, 0, 0, 1, 0, 215, 0)));
+    CHECK(strip.add(estimateDay(kJanuary2027 + 12U * kHourSec, kHillProfile, 460, 220)));
+    CHECK(foldPanel(strip, &est));
+    CHECK(sameEstimate(est, estimateOf(kJanuary2027 + 12U * kHourSec, 460, 0, 1, 0, 0, 1, 0, 215)));
+  }
+  {
+    // January 2025, then January 2026: the half-year between is skipped, and nothing of the first
+    // is kept.
+    Strip strip{};
+    Estimate est = noEstimate();
+    CHECK(strip.add(estimateDay(kJanuary2025 + 14U * kDaySec, kHillProfile, 450, 215)));
+    CHECK(foldPanel(strip, &est));
+    CHECK(sameEstimate(est, estimateOf(kJanuary2025 + 14U * kDaySec, 450, 0, 1, 0, 0, 0, 0, 0)));
+    CHECK(strip.add(estimateDay(kJanuary2026 + 14U * kDaySec, kHillProfile, 460, 220)));
+    CHECK(foldPanel(strip, &est));
+    CHECK(sameEstimate(est, estimateOf(kJanuary2026 + 14U * kDaySec, 460, 0, 1, 0, 0, 0, 0, 0)));
+  }
+  // rollHalves() itself: to the next half-year, to one further on, to the same, to an earlier one,
+  // and for a record without a day. lastEnd stays where it is.
+  const Estimate half13 = estimateOf(dayEnd(0), 500, 400, 3, 2, 4, 5, 200, 190, 1, 1, 12, 1);
+  CHECK(halfOf(dayEnd(0)) == 13);
+  Estimate est = half13;
+  rollHalves(&est, 13);
+  CHECK(sameEstimate(est, half13));
+  rollHalves(&est, 12);
+  CHECK(sameEstimate(est, half13));
+  rollHalves(&est, 0);
+  CHECK(sameEstimate(est, half13));
+  rollHalves(&est, 14);
+  CHECK(sameEstimate(est, estimateOf(dayEnd(0), 0, 500, 0, 3, 0, 4, 0, 200, 1, 1, 12, 1)));
+  est = half13;
+  rollHalves(&est, 15);
+  CHECK(sameEstimate(est, estimateOf(dayEnd(0), 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 12, 1)));
+  est = half13;
+  rollHalves(&est, 153);
+  CHECK(sameEstimate(est, estimateOf(dayEnd(0), 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 12, 1)));
+  Estimate none = noEstimate();
+  none.pkTenths[0] = 7;  // nothing a record holds without a day, but it shows that nothing moves
+  rollHalves(&none, 14);
+  CHECK(none.pkTenths[0] == 7 && none.pkTenths[1] == 0 && none.lastEnd == 0);
+}
+
+// ---------------------------------------------------------------------------------------------
+// The settings
+// ---------------------------------------------------------------------------------------------
+
+// Two counts of panels entered that differ clear both half-years. A count of none entered (0)
+// never clears and never takes the place of one, and a first count clears nothing.
+static void testCountChangeClears() {
+  const Estimate one = estimateOf(dayEnd(3), 500, 480, 4, 6, 7, 9, 205, 210, 1, 0, 12, 0);
+  Estimate est = one;
+  EstimateInputs in = {2, 0, 12};
+  CHECK(noteEstimateInputs(&est, in));
+  CHECK(sameEstimate(est, estimateOf(dayEnd(3), 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 12, 1)));
+  // 2, then none.
+  const Estimate two = estimateOf(dayEnd(3), 500, 480, 4, 6, 7, 9, 205, 210, 2, 0, 12, 0);
+  est = two;
+  in.count = 0;
+  CHECK(!noteEstimateInputs(&est, in));
+  CHECK(sameEstimate(est, estimateOf(dayEnd(3), 500, 480, 4, 6, 7, 9, 205, 210, 2, 0, 12, 1)));
+  // None, then 2: the first count entered.
+  est = estimateOf(dayEnd(3), 500, 480, 4, 6, 7, 9, 205, 210, 0, 0, 12, 0);
+  in.count = 2;
+  CHECK(noteEstimateInputs(&est, in));
+  CHECK(sameEstimate(est, estimateOf(dayEnd(3), 500, 480, 4, 6, 7, 9, 205, 210, 2, 0, 12, 1)));
+  // The same again: only `known`, which says that they were read, and false.
+  est = two;
+  CHECK(!noteEstimateInputs(&est, in));
+  CHECK(sameEstimate(est, estimateOf(dayEnd(3), 500, 480, 4, 6, 7, 9, 205, 210, 2, 0, 12, 1)));
+  // Another figure entered, or another voltage: taken, and nothing cleared.
+  in.entered = ENTERED_VOC;
+  CHECK(noteEstimateInputs(&est, in));
+  CHECK(sameEstimate(est, estimateOf(dayEnd(3), 500, 480, 4, 6, 7, 9, 205, 210, 2, ENTERED_VOC, 12, 1)));
+  in.volts = 24;
+  CHECK(noteEstimateInputs(&est, in));
+  CHECK(sameEstimate(est, estimateOf(dayEnd(3), 500, 480, 4, 6, 7, 9, 205, 210, 2, ENTERED_VOC, 24, 1)));
+  // A record without a day takes the settings as well.
+  est = noEstimate();
+  in.count = 3;
+  CHECK(noteEstimateInputs(&est, in));
+  CHECK(sameEstimate(est, estimateOf(0, 0, 0, 0, 0, 0, 0, 0, 0, 3, ENTERED_VOC, 24, 1)));
+}
+
+static EstimateInputs inputsText(const char *json) {
+  JsonDocument doc;
+  CHECK(deserializeJson(doc, json) == DeserializationError::Ok);
+  return estimateInputsOf(doc.as<JsonVariantConst>());
+}
+
+static bool isInputs(const EstimateInputs &in, uint8_t count, uint8_t entered, uint8_t volts) {
+  return in.count == count && in.entered == entered && in.volts == volts;
+}
+
+// What a client's config gives its record: the figures entered are the numbers above 0, whatever
+// labelWatts() makes of them; the count is a whole number from 1 to PANELS_MAX; the voltage is
+// readSettings()'s.
+static void testEstimateInputsOf() {
+  CHECK(isInputs(inputsText("{\"solarPanel\":{\"watts\":70}}"), 0, ENTERED_WATTS, 0));
+  CHECK(isInputs(inputsText("{\"solarPanel\":{\"watts\":70.5}}"), 0, ENTERED_WATTS, 0));
+  CHECK(isInputs(inputsText("{\"solarPanel\":{\"watts\":0}}"), 0, 0, 0));
+  CHECK(isInputs(inputsText("{\"solarPanel\":{\"watts\":-5}}"), 0, 0, 0));
+  CHECK(isInputs(inputsText("{\"solarPanel\":{\"watts\":\"70\"}}"), 0, 0, 0));
+  CHECK(isInputs(inputsText("{\"solarPanel\":{}}"), 0, 0, 0));
+  CHECK(isInputs(inputsText("{}"), 0, 0, 0));
+  CHECK(isInputs(inputsText("null"), 0, 0, 0));
+  CHECK(isInputs(inputsText("{\"solarPanel\":{\"voc\":21.5}}"), 0, ENTERED_VOC, 0));
+  CHECK(isInputs(inputsText("{\"solarPanel\":{\"voc\":0}}"), 0, 0, 0));
+  CHECK(isInputs(inputsText("{\"solarPanel\":{\"voc\":\"21.5\"}}"), 0, 0, 0));
+  CHECK(isInputs(inputsText("{\"solarPanel\":{\"watts\":70,\"voc\":21.5,\"count\":2}}"), 2,
+                 ENTERED_WATTS | ENTERED_VOC, 0));
+  CHECK(isInputs(inputsText("{\"solarPanel\":{\"count\":2}}"), 2, 0, 0));
+  CHECK(isInputs(inputsText("{\"solarPanel\":{\"count\":100}}"), 100, 0, 0));
+  CHECK(isInputs(inputsText("{\"solarPanel\":{\"count\":0}}"), 0, 0, 0));
+  CHECK(isInputs(inputsText("{\"solarPanel\":{\"count\":101}}"), 0, 0, 0));
+  CHECK(isInputs(inputsText("{\"solarPanel\":{\"count\":\"2\"}}"), 0, 0, 0));
+  CHECK(isInputs(inputsText("{\"solarPanel\":{\"count\":2.5}}"), 0, 0, 0));
+  CHECK(isInputs(inputsText("{\"solarPanel\":{\"count\":-2}}"), 0, 0, 0));
+  // Watts entered beside a count out of range: no rated power (labelWatts()), and entered all the
+  // same, so that no estimate stands beside the figure the client was given.
+  JsonDocument doc;
+  CHECK(deserializeJson(doc, "{\"solarPanel\":{\"watts\":70,\"count\":101}}") == DeserializationError::Ok);
+  CHECK(readSettings(doc.as<JsonVariantConst>()).labelW == 0);
+  CHECK(isInputs(estimateInputsOf(doc.as<JsonVariantConst>()), 0, ENTERED_WATTS, 0));
+  // The battery's nominal voltage.
+  CHECK(isInputs(inputsText("{\"batteryConfig\":{}}"), 0, 0, 12));
+  CHECK(isInputs(inputsText("{\"batteryConfig\":{\"nominalVoltage\":24}}"), 0, 0, 24));
+  CHECK(isInputs(inputsText("{\"batteryConfig\":{\"nominalVoltage\":12}}"), 0, 0, 12));
+  CHECK(isInputs(inputsText("{\"batteryConfig\":{\"nominalVoltage\":48}}"), 0, 0, 0));
+  CHECK(isInputs(inputsText("{\"solarPanel\":{\"watts\":70,\"count\":2},\"batteryConfig\":{\"nominalVoltage\":24}}"),
+                 2, ENTERED_WATTS, 24));
+}
+
+// ---------------------------------------------------------------------------------------------
+// What the page is given
+// ---------------------------------------------------------------------------------------------
+
+// The power and its current with ESTIMATE_PANEL_DAYS harvest days, counted over both half-years,
+// and the Voc with as many fill days.
+static void testShownAfterThreeDays() {
+  char text[128];
+  peText(estimateOf(dayEnd(0), 500, 0, 2, 0, 0, 0, 0, 0, 0, 0, 12, 1), text, sizeof(text));
+  CHECK_TEXT(text, "{\"wp\":\"n\",\"wo\":\"n\"}");
+  peText(estimateOf(dayEnd(0), 500, 0, 3, 0, 0, 0, 0, 0, 0, 0, 12, 1), text, sizeof(text));
+  CHECK_TEXT(text, "{\"p\":[500,37,3],\"wo\":\"n\"}");
+  peText(estimateOf(dayEnd(0), 400, 500, 1, 2, 0, 0, 0, 0, 0, 0, 12, 1), text, sizeof(text));
+  CHECK_TEXT(text, "{\"p\":[500,37,3],\"wo\":\"n\"}");
+  peText(estimateOf(dayEnd(0), 520, 500, 1, 2, 0, 0, 0, 0, 0, 0, 12, 1), text, sizeof(text));
+  CHECK_TEXT(text, "{\"p\":[520,39,3],\"wo\":\"n\"}");
+  peText(estimateOf(dayEnd(0), 0, 0, 0, 0, 2, 0, 210, 0, 0, 0, 12, 1), text, sizeof(text));
+  CHECK_TEXT(text, "{\"wp\":\"n\",\"wo\":\"n\"}");
+  peText(estimateOf(dayEnd(0), 0, 0, 0, 0, 3, 0, 210, 0, 0, 0, 12, 1), text, sizeof(text));
+  CHECK_TEXT(text, "{\"wp\":\"f\",\"o\":[210,3]}");
+  peText(estimateOf(dayEnd(0), 0, 0, 0, 0, 1, 2, 200, 210, 0, 0, 12, 1), text, sizeof(text));
+  CHECK_TEXT(text, "{\"wp\":\"f\",\"o\":[210,3]}");
+  peText(estimateOf(dayEnd(0), 0, 0, 0, 0, 1, 1, 200, 210, 0, 0, 12, 1), text, sizeof(text));
+  CHECK_TEXT(text, "{\"wp\":\"n\",\"wo\":\"n\"}");
+}
+
+// The current into the battery at the best half hour: the power over 13.2 V for each 12 V of the
+// battery, in tenths of an amp, rounded down; none without a voltage of 12 or 24.
+static void testAmps() {
+  CHECK(estimateAmpsTenths(521, 12) == 39);
+  CHECK(estimateAmpsTenths(521, 24) == 19);
+  CHECK(estimateAmpsTenths(521, 0) == 0);
+  CHECK(estimateAmpsTenths(521, 48) == 0);
+  CHECK(estimateAmpsTenths(521, 13) == 0);
+  CHECK(estimateAmpsTenths(65535, 12) == 4964);
+  CHECK(estimateAmpsTenths(65535, 24) == 2482);
+  CHECK(estimateAmpsTenths(0, 12) == 0);
+  CHECK(estimateAmpsTenths(132, 12) == 10);  // 13.2 W at 13.2 V: 1.0 A
+  CHECK(estimateAmpsTenths(131, 12) == 9);
+  char text[128];
+  peText(estimateOf(dayEnd(0), 521, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 1), text, sizeof(text));
+  CHECK_TEXT(text, "{\"p\":[521,0,3],\"wo\":\"n\"}");
+  peText(estimateOf(dayEnd(0), 521, 0, 3, 0, 0, 0, 0, 0, 0, 0, 24, 1), text, sizeof(text));
+  CHECK_TEXT(text, "{\"p\":[521,19,3],\"wo\":\"n\"}");
+}
+
+// Until the power is shown: "f" where the battery fills before the panel's best hours (fill days
+// ESTIMATE_PANEL_DAYS or more and at least ESTIMATE_FILLS_PER_HARVEST times the harvest days),
+// "n" otherwise.
+static void testWpRule() {
+  struct Case {
+    uint8_t harvest;
+    uint8_t fill;
+    const char *wp;
+  };
+  const Case kCases[] = {{0, 3, "f"}, {1, 2, "n"}, {2, 4, "f"}, {2, 3, "n"}, {0, 0, "n"},
+                         {1, 3, "f"}, {0, 2, "n"}, {2, 5, "f"}, {1, 255, "f"}};
+  for (const Case &c : kCases) {
+    char text[128];
+    peText(estimateOf(dayEnd(0), 500, 0, c.harvest, 0, c.fill, 0, 200, 0, 0, ENTERED_VOC, 12, 1), text,
+           sizeof(text));
+    char want[32];
+    CHECK(snprintf(want, sizeof(want), "{\"wp\":\"%s\"}", c.wp) > 0);
+    CHECK_TEXT(text, want);
+  }
+}
+
+// An entered figure hides its estimate: the watts hide the power and the current, and the Voc
+// the Voc. With both entered there is nothing to say.
+static void testEnteredHides() {
+  char text[128];
+  peText(estimateOf(dayEnd(0), 500, 0, 5, 0, 5, 0, 200, 0, 0, ENTERED_WATTS, 12, 1), text, sizeof(text));
+  CHECK_TEXT(text, "{\"o\":[200,5]}");
+  peText(estimateOf(dayEnd(0), 500, 0, 0, 0, 5, 0, 200, 0, 0, ENTERED_WATTS, 12, 1), text, sizeof(text));
+  CHECK_TEXT(text, "{\"o\":[200,5]}");
+  peText(estimateOf(dayEnd(0), 500, 0, 5, 0, 5, 0, 200, 0, 0, ENTERED_VOC, 12, 1), text, sizeof(text));
+  CHECK_TEXT(text, "{\"p\":[500,37,5]}");
+  peText(estimateOf(dayEnd(0), 500, 0, 5, 0, 0, 0, 200, 0, 0, ENTERED_VOC, 12, 1), text, sizeof(text));
+  CHECK_TEXT(text, "{\"p\":[500,37,5]}");
+  peText(estimateOf(dayEnd(0), 500, 0, 5, 0, 5, 0, 200, 0, 0, ENTERED_WATTS | ENTERED_VOC, 12, 1), text,
+         sizeof(text));
+  CHECK_TEXT(text, "{}");
+  // Whether there is anything to say: the settings read, a day folded, and not both entered.
+  CHECK(estimateSays(estimateOf(dayEnd(0), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 12, 1)));
+  CHECK(estimateSays(estimateOf(dayEnd(0), 0, 0, 0, 0, 0, 0, 0, 0, 0, ENTERED_WATTS, 12, 1)));
+  CHECK(estimateSays(estimateOf(dayEnd(0), 0, 0, 0, 0, 0, 0, 0, 0, 0, ENTERED_VOC, 12, 1)));
+  CHECK(!estimateSays(estimateOf(dayEnd(0), 0, 0, 0, 0, 0, 0, 0, 0, 0, ENTERED_WATTS | ENTERED_VOC, 12, 1)));
+  CHECK(!estimateSays(estimateOf(dayEnd(0), 500, 0, 5, 0, 5, 0, 200, 0, 0, 0, 12, 0)));
+  CHECK(!estimateSays(estimateOf(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 12, 1)));
+}
+
+// The "pe" of the build plan's examples, to the character, and its sizes in the client list with
+// the comma before it.
+static void testEstimateStatusKeys() {
+  const Estimate first = estimateOf(1796792400UL, 521, 498, 14, 9, 22, 30, 209, 206, 1, 0, 12, 1);
+  const Estimate second = estimateOf(1796788800UL, 0, 0, 0, 0, 3, 1, 212, 205, 0, ENTERED_WATTS, 24, 1);
+  const Estimate fresh = estimateOf(1796792400UL, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 12, 1);
+  const Estimate fillsFirst = estimateOf(1796792400UL, 300, 0, 0, 1, 30, 11, 214, 200, 0, 0, 12, 1);
+  const Estimate widest = estimateOf(3999999999UL, 65535, 0, 255, 255, 255, 255, 65535, 0, 1, 0, 12, 1);
+  struct Case {
+    const Estimate *est;
+    const char *json;
+    size_t listed;  // with ,"pe": before it
+  };
+  const Case kCases[] = {
+      {&first, "{\"p\":[521,39,23],\"o\":[209,52]}", 36},
+      {&second, "{\"o\":[212,4]}", 19},
+      {&fresh, "{\"wp\":\"n\",\"wo\":\"n\"}", 25},
+      {&fillsFirst, "{\"wp\":\"f\",\"o\":[214,41]}", 29},
+      {&widest, "{\"p\":[65535,4964,510],\"o\":[65535,510]}", 44},
+  };
+  for (const Case &c : kCases) {
+    char text[128];
+    peText(*c.est, text, sizeof(text));
+    CHECK_TEXT(text, c.json);
+    CHECK(strlen(",\"pe\":") + strlen(text) == c.listed);
+    CHECK(estimateSays(*c.est));
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The file
+// ---------------------------------------------------------------------------------------------
+
+// A record written as a line and read back is the same record, but for `known`, which is not
+// written, and for bits of `entered` other than the two. The line is what ArduinoJson makes of
+// the same object.
+static void testEstimateLineRoundTrip() {
+  const char *const kUid = "dev:860000000000001";
+  const Estimate kRecords[] = {
+      estimateOf(1600000001UL, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
+      estimateOf(1796792400UL, 521, 498, 14, 9, 22, 30, 209, 206, 1, 0, 12, 1),
+      estimateOf(1796788800UL, 0, 0, 0, 0, 3, 1, 212, 205, 0, ENTERED_WATTS, 24, 1),
+      estimateOf(1796792400UL, 1, 2, 3, 4, 5, 6, 7, 8, 9, ENTERED_VOC, 12, 0),
+      estimateOf(1796792400UL, 300, 0, 0, 1, 30, 11, 214, 200, 0, 0xFF, 12, 1),
+      estimateOf(3999999999UL, 65535, 65535, 255, 255, 255, 255, 65535, 65535, PANELS_MAX,
+                 ENTERED_WATTS | ENTERED_VOC, 24, 1),
+  };
+  for (const Estimate &est : kRecords) {
+    char line[ESTIMATE_LINE_MAX + 1] = "";
+    const size_t length = writeEstimateLine(kUid, est, line, sizeof(line));
+    CHECK(length > 1 && length == strlen(line) && line[length - 1] == '\n');
+    JsonDocument doc;
+    doc["c"] = kUid;
+    JsonArray e = doc["e"].to<JsonArray>();
+    e.add(est.lastEnd);
+    e.add(est.count);
+    e.add(est.entered & (ENTERED_WATTS | ENTERED_VOC));
+    e.add(est.volts);
+    JsonArray p = doc["p"].to<JsonArray>();
+    p.add(est.pkTenths[0]);
+    p.add(est.pkTenths[1]);
+    p.add(est.harvestDays[0]);
+    p.add(est.harvestDays[1]);
+    p.add(est.fillDays[0]);
+    p.add(est.fillDays[1]);
+    p.add(est.vocTenths[0]);
+    p.add(est.vocTenths[1]);
+    char built[ESTIMATE_LINE_MAX + 1] = "";
+    const size_t builtLength = serializeJson(doc, built, sizeof(built));
+    CHECK(builtLength + 1 == length && length > 0 && strncmp(line, built, builtLength) == 0);
+    char uid[CLIENT_ID_MAX + 1] = "as it was";
+    Estimate back;
+    memset(&back, 0x5A, sizeof(back));
+    bool noMemory = true;
+    CHECK(readEstimateLine(line, uid, sizeof(uid), &back, &noMemory) && !noMemory);
+    Estimate want = est;
+    want.known = 0;
+    want.entered = (uint8_t)(est.entered & (ENTERED_WATTS | ENTERED_VOC));
+    CHECK(sameEstimate(back, want));
+    CHECK_TEXT(uid, kUid);
+  }
+  // The build plan's example, to the character.
+  char line[ESTIMATE_LINE_MAX + 1] = "";
+  CHECK(writeEstimateLine(kUid, kRecords[1], line, sizeof(line)) == 85);
+  CHECK_TEXT(line, "{\"c\":\"dev:860000000000001\",\"e\":[1796792400,1,0,12],\"p\":[521,498,14,9,22,30,209,206]}\n");
+  CHECK(writeEstimateLine(kUid, kRecords[2], line, sizeof(line)) == 78);
+  CHECK(writeEstimateLine(kUid, estimateOf(1796792400UL, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 12, 1), line,
+                          sizeof(line)) == 74);
+  // The widest with ids of 19, 20 and 47 characters.
+  const size_t kLengths[] = {19, 20, 47};
+  const size_t kBytes[] = {100, 101, 128};
+  for (size_t k = 0; k < 3; ++k) {
+    char id[CLIENT_ID_MAX + 1];
+    clientIdOf(kLengths[k], 1, id);
+    CHECK(writeEstimateLine(id, kRecords[5], line, sizeof(line)) == kBytes[k]);
+    char uid[CLIENT_ID_MAX + 1];
+    Estimate back = noEstimate();
+    CHECK(readEstimateLine(line, uid, sizeof(uid), &back));
+    CHECK_TEXT(uid, id);
+  }
+  // Nothing to write: a record without a day, an id that cannot go into a line as it is, no room.
+  CHECK(writeEstimateLine(kUid, noEstimate(), line, sizeof(line)) == 0);
+  CHECK(writeEstimateLine(kUid, estimateOf(1000, 5, 0, 0, 0, 0, 0, 0, 0), line, sizeof(line)) == 0);
+  CHECK(writeEstimateLine("dev:86 0001", kRecords[1], line, sizeof(line)) == 0);
+  CHECK(writeEstimateLine("dev:86\"0001", kRecords[1], line, sizeof(line)) == 0);
+  CHECK(writeEstimateLine("", kRecords[1], line, sizeof(line)) == 0);
+  CHECK(writeEstimateLine(nullptr, kRecords[1], line, sizeof(line)) == 0);
+  CHECK(writeEstimateLine(kUid, kRecords[1], nullptr, 0) == 0);
+  char longest[CLIENT_ID_MAX + 2];
+  clientIdOf(CLIENT_ID_MAX + 1, 1, longest);
+  CHECK(writeEstimateLine(longest, kRecords[1], line, sizeof(line)) == 0);
+  CHECK(writeEstimateLine(kUid, kRecords[1], line, unseen(85)) == 0);
+  // Which ids go into a line as they are.
+  CHECK(plainClientId("dev:860000000000001") && plainClientId("dev:a_B-1.2") && plainClientId("7"));
+  CHECK(!plainClientId(nullptr) && !plainClientId("") && !plainClientId("dev: 1") && !plainClientId("dev:\"1"));
+  CHECK(!plainClientId("dev:\\1") && !plainClientId("dev:1/2") && !plainClientId("dev:\xc3\xa9") &&
+        !plainClientId("dev:1\n"));
+  CHECK(plainClientId(kLongestId) && !plainClientId(longest));
+}
+
+// A line that is not one is refused whole, with the id and the record as they were, and not for
+// lack of memory. A good line is refused only for lack of memory when there is none.
+static void testEstimateLineRejects() {
+  const char *const kGood =
+      "{\"c\":\"dev:860000000000001\",\"e\":[1796792400,1,0,12],\"p\":[521,498,14,9,22,30,209,206]}\n";
+  const char *const kBad[] = {
+      "{\"c\":\"dev:860000000000001\",\"e\":[0,1,0,12],\"p\":[521,498,14,9,22,30,209,206]}",
+      "{\"c\":\"dev:860000000000001\",\"e\":[1600000000,1,0,12],\"p\":[521,498,14,9,22,30,209,206]}",
+      "{\"c\":\"dev:860000000000001\",\"e\":[4000000000,1,0,12],\"p\":[521,498,14,9,22,30,209,206]}",
+      "{\"c\":\"dev:860000000000001\",\"e\":[1796792400.5,1,0,12],\"p\":[521,498,14,9,22,30,209,206]}",
+      "{\"c\":\"dev:860000000000001\",\"e\":[\"1796792400\",1,0,12],\"p\":[521,498,14,9,22,30,209,206]}",
+      "{\"c\":\"dev:860000000000001\",\"e\":[1796792400,101,0,12],\"p\":[521,498,14,9,22,30,209,206]}",
+      "{\"c\":\"dev:860000000000001\",\"e\":[1796792400,-1,0,12],\"p\":[521,498,14,9,22,30,209,206]}",
+      "{\"c\":\"dev:860000000000001\",\"e\":[1796792400,1.5,0,12],\"p\":[521,498,14,9,22,30,209,206]}",
+      "{\"c\":\"dev:860000000000001\",\"e\":[1796792400,1,256,12],\"p\":[521,498,14,9,22,30,209,206]}",
+      "{\"c\":\"dev:860000000000001\",\"e\":[1796792400,1,-1,12],\"p\":[521,498,14,9,22,30,209,206]}",
+      "{\"c\":\"dev:860000000000001\",\"e\":[1796792400,1,true,12],\"p\":[521,498,14,9,22,30,209,206]}",
+      "{\"c\":\"dev:860000000000001\",\"e\":[1796792400,1,0,13],\"p\":[521,498,14,9,22,30,209,206]}",
+      "{\"c\":\"dev:860000000000001\",\"e\":[1796792400,1,0,48],\"p\":[521,498,14,9,22,30,209,206]}",
+      "{\"c\":\"dev:860000000000001\",\"e\":[1796792400,1,0,12.0],\"p\":[521,498,14,9,22,30,209,206]}",
+      "{\"c\":\"dev:860000000000001\",\"e\":[1796792400,1,0,12],\"p\":[65536,498,14,9,22,30,209,206]}",
+      "{\"c\":\"dev:860000000000001\",\"e\":[1796792400,1,0,12],\"p\":[521,65536,14,9,22,30,209,206]}",
+      "{\"c\":\"dev:860000000000001\",\"e\":[1796792400,1,0,12],\"p\":[521,498,256,9,22,30,209,206]}",
+      "{\"c\":\"dev:860000000000001\",\"e\":[1796792400,1,0,12],\"p\":[521,498,14,256,22,30,209,206]}",
+      "{\"c\":\"dev:860000000000001\",\"e\":[1796792400,1,0,12],\"p\":[521,498,14,9,256,30,209,206]}",
+      "{\"c\":\"dev:860000000000001\",\"e\":[1796792400,1,0,12],\"p\":[521,498,14,9,22,256,209,206]}",
+      "{\"c\":\"dev:860000000000001\",\"e\":[1796792400,1,0,12],\"p\":[521,498,14,9,22,30,65536,206]}",
+      "{\"c\":\"dev:860000000000001\",\"e\":[1796792400,1,0,12],\"p\":[521,498,14,9,22,30,209,65536]}",
+      "{\"c\":\"dev:860000000000001\",\"e\":[1796792400,1,0,12],\"p\":[-1,498,14,9,22,30,209,206]}",
+      "{\"c\":\"dev:860000000000001\",\"e\":[1796792400,1,0,12],\"p\":[521,498,14,9,-1,30,209,206]}",
+      "{\"c\":\"dev:860000000000001\",\"e\":[1796792400,1,0,12],\"p\":[521,498,1.5,9,22,30,209,206]}",
+      "{\"c\":\"dev:860000000000001\",\"e\":[1796792400,1,0,12],\"p\":[521,498,14,9,22,30,209,20.6]}",
+      "{\"c\":\"dev:860000000000001\",\"e\":[1796792400,1,0,12],\"p\":[521,498,14,9,22,30,209,null]}",
+      "{\"c\":\"dev:860000000000001\",\"e\":[1796792400,1,0,12],\"p\":[521,498,14,9,22,30,\"209\",206]}",
+      "{\"c\":\"\",\"e\":[1796792400,1,0,12],\"p\":[521,498,14,9,22,30,209,206]}",
+      "{\"c\":\"dev:80000000000000000000000000000000000000000001\",\"e\":[1796792400,1,0,12],\"p\":[521,498,14,9,22,30,"
+      "209,206]}",
+      "{\"c\":\"dev:86000 000001\",\"e\":[1796792400,1,0,12],\"p\":[521,498,14,9,22,30,209,206]}",
+      "{\"c\":\"dev:86000\\\"000001\",\"e\":[1796792400,1,0,12],\"p\":[521,498,14,9,22,30,209,206]}",
+      "{\"c\":\"dev:860000000000001\\u0000x y\",\"e\":[1796792400,1,0,12],\"p\":[521,498,14,9,22,30,209,206]}",
+      "{\"c\":\"dev:860000000000001\\u0000\",\"e\":[1796792400,1,0,12],\"p\":[521,498,14,9,22,30,209,206]}",
+      "{\"c\":860000000000001,\"e\":[1796792400,1,0,12],\"p\":[521,498,14,9,22,30,209,206]}",
+      "{\"c\":null,\"e\":[1796792400,1,0,12],\"p\":[521,498,14,9,22,30,209,206]}",
+      "{\"e\":[1796792400,1,0,12],\"p\":[521,498,14,9,22,30,209,206]}",
+      "{\"c\":\"dev:860000000000001\",\"e\":[1796792400,1,0],\"p\":[521,498,14,9,22,30,209,206]}",
+      "{\"c\":\"dev:860000000000001\",\"e\":[1796792400,1,0,12],\"p\":[521,498,14,9,22,30,209]}",
+      "{\"c\":\"dev:860000000000001\",\"p\":[521,498,14,9,22,30,209,206]}",
+      "{\"c\":\"dev:860000000000001\",\"e\":[1796792400,1,0,12]}",
+      "{\"c\":\"dev:860000000000001\",\"e\":{\"0\":1796792400},\"p\":[521,498,14,9,22,30,209,206]}",
+      "{\"c\":\"dev:860000000000001\",\"e\":[1796792400,1,0,12],\"p\":\"521,498,14,9,22,30,209,206\"}",
+      "[\"dev:860000000000001\",[1796792400,1,0,12],[521,498,14,9,22,30,209,206]]",
+      "\"dev:860000000000001\"",
+      "5",
+      "null",
+      "{",
+      "",
+      "not a line of this file",
+      "{\"v\":1,\"t\":1796792700}",
+  };
+  for (const char *bad : kBad) {
+    char uid[CLIENT_ID_MAX + 1] = "as it was";
+    Estimate out;
+    memset(&out, 0x5A, sizeof(out));
+    Estimate marker;
+    memset(&marker, 0x5A, sizeof(marker));
+    bool noMemory = true;
+    const bool taken = readEstimateLine(bad, uid, sizeof(uid), &out, &noMemory);
+    CHECK(!taken && !noMemory);
+    CHECK_TEXT(uid, "as it was");
+    CHECK(sameEstimate(out, marker));
+    if (taken) {
+      printf("  (taken: %s)\n", bad);
+    }
+  }
+  {
+    bool noMemory = true;
+    Estimate out = noEstimate();
+    char uid[CLIENT_ID_MAX + 1];
+    CHECK(!readEstimateLine(nullptr, uid, sizeof(uid), &out, &noMemory) && !noMemory);
+  }
+  // The good line, and its id in a buffer just large enough, and one byte short.
+  {
+    char uid[CLIENT_ID_MAX + 1];
+    Estimate out = noEstimate();
+    CHECK(readEstimateLine(kGood, uid, sizeof(uid), &out));
+    CHECK(sameEstimate(out, estimateOf(1796792400UL, 521, 498, 14, 9, 22, 30, 209, 206, 1, 0, 12, 0)));
+    char fits[20] = "";
+    CHECK(readEstimateLine(kGood, fits, sizeof(fits), &out));
+    CHECK_TEXT(fits, "dev:860000000000001");
+    char shorter[19] = "as it was";
+    bool noMemory = true;
+    CHECK(!readEstimateLine(kGood, shorter, sizeof(shorter), &out, &noMemory) && !noMemory);
+    CHECK_TEXT(shorter, "as it was");
+  }
+  // Without memory: refused, and noMemory says so, with the id and the record as they were, until
+  // there is memory enough.
+  Estimate marker;
+  memset(&marker, 0x5A, sizeof(marker));
+  long enough = -1;
+  for (long works = 0; works < 40 && enough < 0; ++works) {
+    char uid[CLIENT_ID_MAX + 1] = "as it was";
+    Estimate out = marker;
+    bool noMemory = false;
+    heapLeft(works);
+    const bool taken = readEstimateLine(kGood, uid, sizeof(uid), &out, &noMemory);
+    heapLeft(-1);
+    if (taken) {
+      CHECK(!noMemory);
+      CHECK_TEXT(uid, "dev:860000000000001");
+      enough = works;
+    } else {
+      CHECK(noMemory);
+      CHECK_TEXT(uid, "as it was");
+      CHECK(sameEstimate(out, marker));
+    }
+  }
+  CHECK(enough > 0);
+}
+
+// A later version may add keys, and elements at the end of "e" and "p": this one reads the same
+// record from such a line, and writes back only what it knows.
+static void testEstimateLineOpenForLaterKeys() {
+  const char *const kPlain =
+      "{\"c\":\"dev:860000000000001\",\"e\":[1796792400,1,0,12],\"p\":[521,498,14,9,22,30,209,206]}\n";
+  const char *const kLater[] = {
+      "{\"c\":\"dev:860000000000001\",\"s\":[1,2],\"e\":[1796792400,1,0,12,7,8,9,10,11],\"b\":[[1]],"
+      "\"p\":[521,498,14,9,22,30,209,206,1,2],\"zz\":0}\n",
+      "{\"zz\":{\"a\":[1,2,3]},\"p\":[521,498,14,9,22,30,209,206,-1,1.5,\"x\",null,[],{}],"
+      "\"e\":[1796792400,1,0,12,\"later\",-7,2.5],\"c\":\"dev:860000000000001\"}\n",
+  };
+  char uid[CLIENT_ID_MAX + 1];
+  Estimate plain = noEstimate();
+  CHECK(readEstimateLine(kPlain, uid, sizeof(uid), &plain));
+  CHECK(sameEstimate(plain, estimateOf(1796792400UL, 521, 498, 14, 9, 22, 30, 209, 206, 1, 0, 12, 0)));
+  for (const char *later : kLater) {
+    Estimate read = noEstimate();
+    char id[CLIENT_ID_MAX + 1] = "";
+    bool noMemory = true;
+    CHECK(readEstimateLine(later, id, sizeof(id), &read, &noMemory) && !noMemory);
+    CHECK(sameEstimate(read, plain));
+    CHECK_TEXT(id, "dev:860000000000001");
+    char back[ESTIMATE_LINE_MAX + 1] = "";
+    CHECK(writeEstimateLine(id, read, back, sizeof(back)) > 0);
+    CHECK_TEXT(back, kPlain);
+  }
+  // Bits of `entered` that a later version may use: read, and not written back.
+  const char *const kMoreBits =
+      "{\"c\":\"dev:860000000000001\",\"e\":[1796792400,1,255,12],\"p\":[521,498,14,9,22,30,209,206]}\n";
+  Estimate bits = noEstimate();
+  CHECK(readEstimateLine(kMoreBits, uid, sizeof(uid), &bits));
+  CHECK(bits.entered == (ENTERED_WATTS | ENTERED_VOC));
+  char back[ESTIMATE_LINE_MAX + 1] = "";
+  CHECK(writeEstimateLine(uid, bits, back, sizeof(back)) > 0);
+  CHECK_TEXT(back,
+             "{\"c\":\"dev:860000000000001\",\"e\":[1796792400,1,3,12],\"p\":[521,498,14,9,22,30,209,206]}\n");
+}
+
+struct EstimatesRead {
+  unsigned refused;
+  bool whole;
+  uint32_t savedAt;
+  unsigned taken;
+  char uid[4][CLIENT_ID_MAX + 1];
+  Estimate est[4];
+};
+
+// The text as a file of estimates, read with a buffer of `bufSize`, as readWhole() reads one of
+// panel days: `during(fp, n)` is called before the first read (n is 0) and after each line taken
+// (n is their number so far), with a stream that has no buffer of its own. `wholeBefore` is what
+// the answer holds before the read, and savedAt holds 77, neither of which may show in it.
+template <typename During>
+static EstimatesRead readEstimatesText(const char *text, size_t bufSize, During during, bool wholeBefore = false) {
+  EstimatesRead result;
+  memset(&result, 0, sizeof(result));
+  result.refused = 9999;
+  result.whole = wholeBefore;
+  result.savedAt = 77;
+  FILE *fp = tmpfile();
+  CHECK(fp != nullptr);
+  if (fp == nullptr) {
+    return result;
+  }
+  setvbuf(fp, nullptr, _IONBF, 0);
+  fputs(text, fp);
+  rewind(fp);
+  during(fp, 0);
+  char buf[ESTIMATE_LINE_MAX + 1];
+  CHECK(bufSize <= sizeof(buf));
+  result.refused = readEstimateLines(
+      fp, buf, bufSize,
+      [&result, fp, &during](const char *uid, const Estimate &est) {
+        if (result.taken < 4) {
+          strcpy(result.uid[result.taken], uid);
+          result.est[result.taken] = est;
+        }
+        ++result.taken;
+        during(fp, (int)result.taken);
+      },
+      &result.savedAt, &result.whole);
+  fclose(fp);
+  return result;
+}
+
+// A line for client `dev:860000000000004` with a key "zz" whose text makes the line `length`
+// characters long, its newline included.
+static void paddedLine(size_t length, char *out) {
+  const char *const kStart =
+      "{\"c\":\"dev:860000000000004\",\"e\":[1796792400,1,0,12],\"p\":[521,498,14,9,22,30,209,206],\"zz\":\"";
+  const size_t start = strlen(kStart);
+  memcpy(out, kStart, start);
+  memset(out + start, 'x', length - start - 3U);
+  memcpy(out + length - 3U, "\"}\n", 4);
+}
+
+// The file read back: the head gives the time of the save and says that the lines are of this
+// version, and each line after it that is one is taken.
+static void testEstimateLines() {
+  const char *const kHead = "{\"v\":1,\"t\":1796792700}\n";
+  const char *const kLine1 =
+      "{\"c\":\"dev:860000000000001\",\"e\":[1796792400,1,0,12],\"p\":[521,498,14,9,22,30,209,206]}\n";
+  const char *const kLine2 =
+      "{\"c\":\"dev:860000000000002\",\"e\":[1796788800,0,1,24],\"p\":[0,0,0,0,3,1,212,205]}\n";
+  const char *const kLine3 = "{\"c\":\"dev:860000000000003\",\"e\":[1796700000,2,2,0],\"p\":[300,0,1,0,0,0,0,0]}\n";
+  const auto nothing = [](FILE *, int) {};
+  char text[4096];
+  const size_t room = ESTIMATE_LINE_MAX + 1;
+
+  // A head and three lines.
+  CHECK(snprintf(text, sizeof(text), "%s%s%s%s", kHead, kLine1, kLine2, kLine3) > 0);
+  EstimatesRead read = readEstimatesText(text, room, nothing);
+  CHECK(read.whole && read.refused == 0 && read.taken == 3 && read.savedAt == 1796792700UL);
+  CHECK_TEXT(read.uid[0], "dev:860000000000001");
+  CHECK_TEXT(read.uid[2], "dev:860000000000003");
+  CHECK(sameEstimate(read.est[0], estimateOf(1796792400UL, 521, 498, 14, 9, 22, 30, 209, 206, 1, 0, 12, 0)));
+  CHECK(sameEstimate(read.est[1], estimateOf(1796788800UL, 0, 0, 0, 0, 3, 1, 212, 205, 0, ENTERED_WATTS, 24, 0)));
+  CHECK(sameEstimate(read.est[2], estimateOf(1796700000UL, 300, 0, 1, 0, 0, 0, 0, 0, 2, ENTERED_VOC, 0, 0)));
+  // A head of version 2, or of a version that is not a whole number: no line is taken, and each
+  // line counts, the head too.
+  const char *const kOtherHeads[] = {"{\"v\":2,\"t\":1796792700}\n", "{\"v\":1.5,\"t\":1796792700}\n",
+                                     "{\"v\":\"1\",\"t\":1796792700}\n", "{\"t\":1796792700}\n", "[1,1796792700]\n"};
+  for (const char *head : kOtherHeads) {
+    CHECK(snprintf(text, sizeof(text), "%s%s%s%s", head, kLine1, kLine2, kLine3) > 0);
+    read = readEstimatesText(text, room, nothing);
+    CHECK(read.whole && read.refused == 4 && read.taken == 0 && read.savedAt == 0);
+  }
+  // No head: the first line is taken for one, and is not.
+  CHECK(snprintf(text, sizeof(text), "%s%s%s", kLine1, kLine2, kLine3) > 0);
+  read = readEstimatesText(text, room, nothing);
+  CHECK(read.whole && read.refused == 3 && read.taken == 0 && read.savedAt == 0);
+  // A head with keys of a later version, and a time that is none or is not one: the lines are
+  // taken.
+  const char *const kTimes[] = {"{\"v\":1,\"t\":1796792700,\"zz\":[1]}\n", "{\"v\":1}\n", "{\"v\":1,\"t\":0}\n",
+                                "{\"v\":1,\"t\":1000}\n", "{\"v\":1,\"t\":4000000000}\n", "{\"v\":1,\"t\":-5}\n",
+                                "{\"v\":1,\"t\":1796792700.5}\n", "{\"v\":1,\"t\":\"1796792700\"}\n"};
+  for (size_t k = 0; k < sizeof(kTimes) / sizeof(kTimes[0]); ++k) {
+    CHECK(snprintf(text, sizeof(text), "%s%s%s%s", kTimes[k], kLine1, kLine2, kLine3) > 0);
+    read = readEstimatesText(text, room, nothing);
+    CHECK(read.whole && read.refused == 0 && read.taken == 3 && read.savedAt == (k == 0 ? 1796792700UL : 0UL));
+  }
+  // An empty file, and one with the head alone.
+  read = readEstimatesText("", room, nothing);
+  CHECK(read.whole && read.refused == 0 && read.taken == 0 && read.savedAt == 0);
+  read = readEstimatesText(kHead, room, nothing);
+  CHECK(read.whole && read.refused == 0 && read.taken == 0 && read.savedAt == 1796792700UL);
+  // An empty line is not counted; a line that is not one is, and the lines around it are taken.
+  CHECK(snprintf(text, sizeof(text), "%s\n%s\nnot a line of this file\n%s\n%s", kHead, kLine1, kLine2, kLine3) > 0);
+  read = readEstimatesText(text, room, nothing);
+  CHECK(read.whole && read.refused == 1 && read.taken == 3 && read.savedAt == 1796792700UL);
+  // A line of ESTIMATE_LINE_MAX characters with its newline is read; one a character longer is
+  // passed over whole and counted.
+  char at[ESTIMATE_LINE_MAX + 2];
+  char over[ESTIMATE_LINE_MAX + 3];
+  paddedLine(ESTIMATE_LINE_MAX, at);
+  paddedLine(ESTIMATE_LINE_MAX + 1, over);
+  CHECK(strlen(at) == ESTIMATE_LINE_MAX && strlen(over) == ESTIMATE_LINE_MAX + 1);
+  CHECK(snprintf(text, sizeof(text), "%s%s%s%s%s", kHead, kLine1, at, over, kLine2) > 0);
+  read = readEstimatesText(text, room, nothing);
+  CHECK(read.whole && read.refused == 1 && read.taken == 3);
+  CHECK_TEXT(read.uid[1], "dev:860000000000004");
+  CHECK_TEXT(read.uid[2], "dev:860000000000002");
+  // An over-long first line is the head, and not one.
+  CHECK(snprintf(text, sizeof(text), "%s%s%s", over, kLine1, kLine2) > 0);
+  read = readEstimatesText(text, room, nothing);
+  CHECK(read.whole && read.refused == 3 && read.taken == 0 && read.savedAt == 0);
+  // So a head of this version after it is a line that is not one, and no line after that is taken.
+  CHECK(snprintf(text, sizeof(text), "%s%s%s", over, kHead, kLine1) > 0);
+  read = readEstimatesText(text, room, nothing);
+  CHECK(read.whole && read.refused == 3 && read.taken == 0 && read.savedAt == 0);
+  // A last line cut short, as a power cut during a write can leave it: the lines before it are
+  // taken.
+  CHECK(snprintf(text, sizeof(text), "%s%s%s{\"c\":\"dev:860000000000003\",\"e\":[17967", kHead, kLine1, kLine2) > 0);
+  read = readEstimatesText(text, room, nothing);
+  CHECK(read.whole && read.refused == 1 && read.taken == 2);
+
+  // The allocations that reading the head and the first line take.
+  const unsigned long madeBefore = gHeap.made;
+  uint32_t savedAt = 0;
+  CHECK(readEstimateHead(kHead, &savedAt) && savedAt == 1796792700UL);
+  const long headTakes = (long)(gHeap.made - madeBefore);
+  char uid[CLIENT_ID_MAX + 1];
+  Estimate est = noEstimate();
+  CHECK(readEstimateLine(kLine1, uid, sizeof(uid), &est));
+  const long lineTakes = (long)(gHeap.made - madeBefore) - headTakes;
+  CHECK(headTakes > 0 && lineTakes > 0);
+  // No memory for the second line, and memory again for the third: the lines around it are taken,
+  // it is not counted, and the file is not read whole.
+  CHECK(snprintf(text, sizeof(text), "%s%s%s%s", kHead, kLine1, kLine2, kLine3) > 0);
+  heapLeft(headTakes + lineTakes, 1);
+  read = readEstimatesText(text, room, nothing, true);
+  heapLeft(-1);
+  CHECK(!read.whole && read.refused == 0 && read.taken == 2 && read.savedAt == 1796792700UL);
+  CHECK_TEXT(read.uid[1], "dev:860000000000003");
+  // No memory for the head: the read stops there, and is not whole.
+  for (long works = 0; works < headTakes; ++works) {
+    heapLeft(works);
+    read = readEstimatesText(text, room, nothing, true);
+    heapLeft(-1);
+    CHECK(!read.whole && read.refused == 0 && read.taken == 0 && read.savedAt == 0);
+  }
+  // A read error after the first line: what was read is taken, and the file is not whole.
+  read = readEstimatesText(
+      text, room,
+      [](FILE *fp, int count) {
+        if (count == 1) {
+          breakReads(fp);
+        }
+      },
+      true);
+  CHECK(!read.whole && read.refused == 0 && read.taken == 1 && read.savedAt == 1796792700UL);
+  // A buffer that holds nothing reads nothing, which is not a file read whole.
+  read = readEstimatesText(text, 1, nothing, true);
+  CHECK(!read.whole && read.refused == 0 && read.taken == 0 && read.savedAt == 0);
+
+  // The head by itself.
+  bool noMemory = true;
+  savedAt = 5;
+  CHECK(!readEstimateHead("{\"v\":2,\"t\":1796792700}", &savedAt, &noMemory) && !noMemory && savedAt == 5);
+  CHECK(!readEstimateHead(nullptr, &savedAt, &noMemory) && !noMemory && savedAt == 5);
+  CHECK(!readEstimateHead("", &savedAt, &noMemory) && !noMemory && savedAt == 5);
+  heapLeft(0);
+  CHECK(!readEstimateHead(kHead, &savedAt, &noMemory) && noMemory && savedAt == 5);
+  heapLeft(-1);
+  // Written and read back.
+  char head[ESTIMATE_HEAD_MAX + 1] = "";
+  CHECK(writeEstimateHead(1796792700UL, head, sizeof(head)) == strlen(kHead));
+  CHECK_TEXT(head, kHead);
+  CHECK(readEstimateHead(head, &savedAt, &noMemory) && !noMemory && savedAt == 1796792700UL);
+  CHECK(writeEstimateHead(0, head, sizeof(head)) == 14);
+  CHECK(readEstimateHead(head, &savedAt) && savedAt == 0);
+}
+
+// ---------------------------------------------------------------------------------------------
+// The merge of a restored record, and the saves
+// ---------------------------------------------------------------------------------------------
+
+// A record read from a restored file (`kept`) taken into RAM's record of the same client (`held`),
+// in the nine cases of the build's lead decisions.
+static void testEstimateMerge() {
+  const uint32_t h13a = dayEnd(4);       // 2026-12-08, half-year 13
+  const uint32_t h13b = dayEnd(5);       // 2026-12-09, half-year 13
+  const uint32_t h14 = 1800000000UL;     // 2027-01-15, half-year 14
+  const uint32_t h15 = 1820000000UL;     // 2027-09-03, half-year 15
+  const uint32_t h16 = 1835000000UL;     // 2028-02-24, half-year 16
+  CHECK(halfOf(h13a) == 13 && halfOf(h13b) == 13 && halfOf(h14) == 14 && halfOf(h15) == 15 && halfOf(h16) == 16);
+  {
+    // 1. Nothing in RAM: the file's record whole, but for `known`.
+    Estimate held = estimateOf(0, 0, 0, 0, 0, 0, 0, 0, 0, 2, ENTERED_WATTS, 24, 1);
+    const Estimate kept = estimateOf(h13a, 500, 400, 3, 2, 4, 5, 200, 190, 1, 0, 12, 0);
+    CHECK(mergeEstimate(&held, kept));
+    CHECK(sameEstimate(held, estimateOf(h13a, 500, 400, 3, 2, 4, 5, 200, 190, 1, 0, 12, 1)));
+    Estimate unknown = noEstimate();
+    CHECK(mergeEstimate(&unknown, kept));
+    CHECK(sameEstimate(unknown, kept));
+  }
+  {
+    // 2. The same half-year and count: the larger of each figure and count of days, lastEnd the
+    // later, `entered` and the volts RAM's. Once more: nothing changes (no sums).
+    Estimate held = estimateOf(h13a, 500, 300, 2, 6, 9, 1, 180, 210, 1, ENTERED_WATTS, 12, 1);
+    const Estimate kept = estimateOf(h13b, 400, 450, 5, 3, 4, 7, 200, 190, 1, ENTERED_VOC, 24, 0);
+    CHECK(mergeEstimate(&held, kept));
+    const Estimate merged = estimateOf(h13b, 500, 450, 5, 6, 9, 7, 200, 210, 1, ENTERED_WATTS, 12, 1);
+    CHECK(sameEstimate(held, merged));
+    CHECK(!mergeEstimate(&held, kept));
+    CHECK(sameEstimate(held, merged));
+    // RAM the later: lastEnd stays RAM's.
+    Estimate later = estimateOf(h13b, 400, 450, 5, 3, 4, 7, 200, 190, 1, 0, 12, 1);
+    CHECK(mergeEstimate(&later, estimateOf(h13a, 500, 300, 2, 6, 9, 1, 180, 210, 1, 0, 12, 0)));
+    CHECK(sameEstimate(later, estimateOf(h13b, 500, 450, 5, 6, 9, 7, 200, 210, 1, 0, 12, 1)));
+    // A record merged with itself: nothing changes.
+    Estimate same = merged;
+    CHECK(!mergeEstimate(&same, merged));
+    CHECK(sameEstimate(same, merged));
+  }
+  {
+    // 3. RAM a half-year ahead: the file's [0] goes into RAM's [1], and its [1], two half-years
+    // back, adds nothing.
+    Estimate held = estimateOf(h14, 100, 300, 1, 2, 1, 2, 100, 150, 1, 0, 12, 1);
+    CHECK(mergeEstimate(&held, estimateOf(h13b, 400, 999, 5, 99, 6, 99, 200, 999, 1, 0, 12, 0)));
+    CHECK(sameEstimate(held, estimateOf(h14, 100, 400, 1, 5, 1, 6, 100, 200, 1, 0, 12, 1)));
+  }
+  {
+    // 4. The file a half-year ahead: RAM's [0] goes into [1] beside the file's [1], [0] is the
+    // file's, and so is lastEnd.
+    Estimate held = estimateOf(h13b, 400, 999, 5, 99, 6, 99, 200, 999, 1, 0, 12, 1);
+    CHECK(mergeEstimate(&held, estimateOf(h14, 100, 300, 1, 2, 1, 2, 100, 150, 1, 0, 12, 0)));
+    CHECK(sameEstimate(held, estimateOf(h14, 100, 400, 1, 5, 1, 6, 100, 200, 1, 0, 12, 1)));
+  }
+  {
+    // 5. Two half-years apart or more: the older record adds nothing, and lastEnd is the later.
+    const Estimate newer = estimateOf(h15, 100, 300, 1, 2, 1, 2, 100, 150, 1, 0, 12, 1);
+    Estimate held = newer;
+    CHECK(!mergeEstimate(&held, estimateOf(h13b, 400, 999, 5, 99, 6, 99, 200, 999, 1, 0, 12, 0)));
+    CHECK(sameEstimate(held, newer));
+    held = estimateOf(h13b, 400, 999, 5, 99, 6, 99, 200, 999, 1, ENTERED_VOC, 24, 1);
+    CHECK(mergeEstimate(&held, estimateOf(h15, 100, 300, 1, 2, 1, 2, 100, 150, 1, 0, 12, 0)));
+    CHECK(sameEstimate(held, estimateOf(h15, 100, 300, 1, 2, 1, 2, 100, 150, 1, ENTERED_VOC, 24, 1)));
+    held = estimateOf(h13b, 400, 999, 5, 99, 6, 99, 200, 999, 1, 0, 12, 1);
+    CHECK(mergeEstimate(&held, estimateOf(h16, 100, 300, 1, 2, 1, 2, 100, 150, 1, 0, 12, 0)));
+    CHECK(sameEstimate(held, estimateOf(h16, 100, 300, 1, 2, 1, 2, 100, 150, 1, 0, 12, 1)));
+  }
+  {
+    // 6. Counts of panels entered on both that differ: the newer whole, the file's when it is newer
+    // (`known` as it was), RAM's at the same lastEnd or a later one.
+    Estimate held = estimateOf(h13a, 500, 300, 2, 6, 9, 1, 180, 210, 1, ENTERED_WATTS, 12, 1);
+    const Estimate kept = estimateOf(h13b, 400, 450, 5, 3, 4, 7, 200, 190, 2, ENTERED_VOC, 24, 0);
+    CHECK(mergeEstimate(&held, kept));
+    CHECK(sameEstimate(held, estimateOf(h13b, 400, 450, 5, 3, 4, 7, 200, 190, 2, ENTERED_VOC, 24, 1)));
+    const Estimate newer = estimateOf(h13b, 500, 300, 2, 6, 9, 1, 180, 210, 1, 0, 12, 1);
+    held = newer;
+    CHECK(!mergeEstimate(&held, estimateOf(h13a, 400, 450, 5, 3, 4, 7, 200, 190, 2, 0, 12, 0)));
+    CHECK(sameEstimate(held, newer));
+    CHECK(!mergeEstimate(&held, estimateOf(h13b, 400, 450, 5, 3, 4, 7, 200, 190, 2, 0, 12, 0)));
+    CHECK(sameEstimate(held, newer));
+  }
+  {
+    // 7. A count of none entered on one side: the same panels, and the count the one entered,
+    // RAM's where RAM has one.
+    Estimate held = estimateOf(h13a, 500, 0, 2, 0, 0, 0, 0, 0, 0, 0, 12, 1);
+    CHECK(mergeEstimate(&held, estimateOf(h13b, 400, 0, 5, 0, 0, 0, 0, 0, 3, 0, 12, 0)));
+    CHECK(sameEstimate(held, estimateOf(h13b, 500, 0, 5, 0, 0, 0, 0, 0, 3, 0, 12, 1)));
+    Estimate own = estimateOf(h13a, 500, 0, 2, 0, 0, 0, 0, 0, 4, 0, 12, 1);
+    CHECK(mergeEstimate(&own, estimateOf(h13b, 400, 0, 5, 0, 0, 0, 0, 0, 0, 0, 12, 0)));
+    CHECK(sameEstimate(own, estimateOf(h13b, 500, 0, 5, 0, 0, 0, 0, 0, 4, 0, 12, 1)));
+  }
+  {
+    // 8. A record from the file whose lastEnd is not a time: nothing, and false.
+    const Estimate before = estimateOf(h13a, 500, 0, 2, 0, 0, 0, 0, 0, 0, 0, 12, 1);
+    const uint32_t kNotTimes[] = {0, 1000, 1600000000UL, 4000000000UL};
+    for (uint32_t end : kNotTimes) {
+      Estimate held = before;
+      CHECK(!mergeEstimate(&held, estimateOf(end, 900, 0, 9, 0, 0, 0, 0, 0, 0, 0, 12, 0)));
+      CHECK(sameEstimate(held, before));
+      Estimate empty = noEstimate();
+      CHECK(!mergeEstimate(&empty, estimateOf(end, 900, 0, 9, 0, 0, 0, 0, 0, 0, 0, 12, 0)));
+      CHECK(sameEstimate(empty, noEstimate()));
+    }
+  }
+  {
+    // 9. A server put in another's place: in RAM 2 harvest days and 1 fill day of this half-year,
+    // in the file 5 and 30 over two half-years, with an earlier lastEnd in this half-year. After
+    // the merge the power is shown, which it was not.
+    Estimate held = estimateOf(h13b, 480, 0, 2, 0, 1, 0, 205, 0, 1, 0, 12, 1);
+    char text[128];
+    peText(held, text, sizeof(text));
+    CHECK_TEXT(text, "{\"wp\":\"n\",\"wo\":\"n\"}");
+    CHECK(mergeEstimate(&held, estimateOf(h13a, 500, 520, 3, 2, 10, 20, 200, 210, 1, 0, 12, 0)));
+    CHECK(sameEstimate(held, estimateOf(h13b, 500, 520, 3, 2, 10, 20, 205, 210, 1, 0, 12, 1)));
+    peText(held, text, sizeof(text));
+    CHECK_TEXT(text, "{\"p\":[520,39,5],\"o\":[210,30]}");
+  }
+}
+
+// The file is saved at most once a day by the time in its head, and at once when it has none or
+// one later than now (the clock was set back); never while the clock is not set.
+static void testEstimateSaveDue() {
+  const uint32_t at = 1796792700UL;
+  CHECK(estimateSaveDue(0, (double)at));
+  CHECK(!estimateSaveDue(at, (double)at));
+  CHECK(!estimateSaveDue(at, (double)at + 86399.0));
+  CHECK(estimateSaveDue(at, (double)at + 86400.0));
+  CHECK(estimateSaveDue(at, (double)at + 400000.0));
+  CHECK(estimateSaveDue(at + 1U, (double)at));
+  CHECK(!estimateSaveDue(0, 0.0));
+  CHECK(!estimateSaveDue(0, 1000.0));
+  CHECK(!estimateSaveDue(at, 1.6e9));
+  CHECK(!estimateSaveDue(at, 4.0e9));
+  CHECK(!estimateSaveDue(at - 100000U, 1000.0));
+}
+
+// The file at its widest, of real lines: 20 clients (the server's MAX_CLIENT_METADATA) at every
+// figure's most, with ids of 19 characters as a Notecard's are, fits the 2,046 bytes that both
+// restore paths take today. With ids of 20 characters it still does; with 21 it does not.
+static void testEstimateFileBound() {
+  const size_t kRestoreTakes = 2046;
+  const Estimate widest = estimateOf(3999999999UL, 65535, 65535, 255, 255, 255, 255, 65535, 65535, PANELS_MAX,
+                                     ENTERED_WATTS | ENTERED_VOC, 24, 1);
+  const size_t kLengths[] = {19, 20, 21};
+  const size_t kFile[] = {2023, 2043, 2063};
+  for (size_t k = 0; k < 3; ++k) {
+    char text[4096] = "";
+    size_t length = writeEstimateHead(3999999999UL, text, sizeof(text));
+    for (unsigned c = 1; c <= 20; ++c) {
+      char uid[CLIENT_ID_MAX + 1];
+      clientIdOf(kLengths[k], c, uid);
+      length += writeEstimateLine(uid, widest, text + length, sizeof(text) - length);
+    }
+    CHECK(length == kFile[k] && strlen(text) == length);
+    CHECK((length <= kRestoreTakes) == (kLengths[k] <= 20));
+    CHECK(ESTIMATE_HEAD_MAX + 20U * (ESTIMATE_LINE_FIXED + kLengths[k]) == kFile[k]);
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// What the server tells of a panel does not change with an estimate beside it (E2)
+// ---------------------------------------------------------------------------------------------
+
+// What the server tells of a panel and keeps of it, in words and lines: all it can say of it, the
+// text of its status, its alerts (one for each verdict, and the dropping out), the site page's
+// JSON and the panel's line in the file of panel days.
+struct ToldOf {
+  char verdicts[VERDICTS_TEXT_MAX];
+  char attention[ATTENTION_TEXT_MAX];
+  char drop[DROP_ALERT_TEXT_MAX];
+  char alerts[7][VERDICT_ALERT_TEXT_MAX];
+  char status[2048];
+  char line[CLIENT_LINE_MAX + 1];
+  bool attentionSaid;
+  bool statusWritten;
+  size_t lineLength;
+};
+
+static void toldOf(const ClientPanel &panel, ToldOf *out) {
+  memset(out, 0, sizeof(*out));
+  describeVerdicts(panel, VERDICT_ALL, -360, out->verdicts, sizeof(out->verdicts));
+  out->attentionSaid = describeAttention(panel, out->attention, sizeof(out->attention), -360);
+  describeDropAlert(panel, "Silas", out->drop, sizeof(out->drop));
+  for (uint8_t k = 0; k < 7; ++k) {
+    describeVerdictAlert(panel, (uint8_t)(1U << k), "Silas", -360, out->alerts[k], sizeof(out->alerts[k]));
+  }
+  JsonDocument doc;
+  out->statusWritten = writeStatus(panel, doc.to<JsonObject>(), -360);
+  serializeJson(doc, out->status, sizeof(out->status));
+  out->lineLength = writeClientLine("dev:860000000000001", panel, out->line, sizeof(out->line));
+}
+
+// What differs between two tellings, by its name; null when nothing does.
+static const char *toldDiffers(const ToldOf &a, const ToldOf &b) {
+  if (strcmp(a.verdicts, b.verdicts) != 0) return "describeVerdicts()";
+  if (a.attentionSaid != b.attentionSaid || strcmp(a.attention, b.attention) != 0) return "describeAttention()";
+  if (strcmp(a.drop, b.drop) != 0) return "describeDropAlert()";
+  for (int k = 0; k < 7; ++k) {
+    if (strcmp(a.alerts[k], b.alerts[k]) != 0) return "describeVerdictAlert()";
+  }
+  if (a.statusWritten != b.statusWritten || strcmp(a.status, b.status) != 0) return "writeStatus()";
+  if (a.lineLength != b.lineLength || strcmp(a.line, b.line) != 0) return "writeClientLine()";
+  return nullptr;
+}
+
+// A client's config for the walks: a panel with or without its rated power, its count and its Voc,
+// and a battery or none, each at random, as the server keeps it; and what the server reads of it
+// for the panel's rules and for its estimate.
+template <typename Pick>
+static void walkConfig(Pick &pick, Settings *settings, EstimateInputs *inputs) {
+  JsonDocument doc;
+  doc.to<JsonObject>();
+  if (pick(5) != 0) {
+    JsonObject panel = doc["solarPanel"].to<JsonObject>();
+    static const uint16_t kWatts[] = {0, 20, 70, 70, 140};
+    const uint32_t watts = pick(7);
+    if (watts < 5) {
+      panel["watts"] = kWatts[watts];
+    }
+    const uint32_t count = pick(6);
+    if (count < 4) {
+      panel["count"] = count;
+    }
+    if (pick(3) == 0) {
+      panel["voc"] = 21.5;
+    }
+  }
+  if (pick(4) != 0) {
+    JsonObject battery = doc["batteryConfig"].to<JsonObject>();
+    static const uint8_t kVolts[] = {12, 12, 24, 48};
+    battery["nominalVoltage"] = kVolts[pick(4)];
+    static const uint16_t kAh[] = {0, 35, 75, 100, 400};
+    const uint16_t ah = kAh[pick(5)];
+    if (ah > 0) {
+      battery["capacityAh"] = ah;
+    }
+    battery["batteryType"] = 1U + pick(8);
+    if (pick(6) == 0) {
+      battery["enabled"] = false;
+    }
+  }
+  *settings = readSettings(doc.as<JsonVariantConst>());
+  *inputs = estimateInputsOf(doc.as<JsonVariantConst>());
+}
+
+// Two servers' panels of one client, A without an estimate and B with one beside it.
+struct TwoServers {
+  ClientPanel a;
+  ClientPanel b;
+  Estimate est;
+  Settings settings;
+  EstimateInputs inputs;
+};
+
+struct EstimateWalkCounts {
+  unsigned long days;
+  unsigned long folded;     // days on which B's record moved on
+  unsigned long power;      // ... after which "pe" gave the power
+  unsigned long voc;        // ... the Voc
+  unsigned long fillsFirst; // ... the battery filling before the panel's best hours
+  unsigned long rolled;     // ... that moved the record to another half-year
+  unsigned long cleared;    // ... settings whose count of panels cleared the record
+  unsigned long lines;      // ... lines written of it
+  unsigned long told;       // days on which the tellings were compared
+  unsigned long alone;      // events compared with the walk without estimates
+};
+
+// The days of the walks, given in turn to `walker`, which holds one client's panel or panels:
+// every simulated fortnight with its rated power, then 10,000 walks of 16 to 40 days by a fixed
+// pseudo-random sequence (days at random powers and coverage, reports handled twice, days that
+// arrive late, alarms, and the panel's and the battery's settings changed on random days). The
+// walker is told of each: start(settings, inputs) for a new client, change(settings, inputs) when
+// its settings change, say(at, hours) for an alarm note, and day(mark, darkHours, texts) for a
+// day, with `texts` on every 4th day and the last. strip() is its panel's days so far, from which
+// the walks take the days that come again.
+template <typename Walker>
+static void walkEstimateDays(Walker &walker) {
+  // The fortnights, with their rated powers.
+  const size_t fortnights = sizeof(kFortnights) / sizeof(kFortnights[0]);
+  for (size_t f = 0; f < fortnights; ++f) {
+    EstimateInputs inputs;
+    memset(&inputs, 0, sizeof(inputs));
+    inputs.entered = kFortnights[f].labelW > 0 ? ENTERED_WATTS : 0;
+    walker.start(labelOnly(kFortnights[f].labelW), inputs);
+    for (int i = 0; i < 14; ++i) {
+      walker.day(markOfSimDay(kFortnights[f].days[i]), 0, i % 4 == 3 || i == 13);
+    }
+  }
+  // The walks.
+  const uint32_t kWalks = 10000;
+  for (uint32_t walk = 0; walk < kWalks; ++walk) {
+    uint32_t x = walk * 2654435761UL + 77U;
+    const auto pick = [&x](uint32_t n) -> uint32_t {
+      x = x * 1664525UL + 1013904223UL;
+      return (x >> 10) % n;
+    };
+    Settings settings;
+    EstimateInputs inputs;
+    walkConfig(pick, &settings, &inputs);
+    walker.start(settings, inputs);
+    const unsigned length = 16U + pick(25);
+    uint32_t newest = 1735689600UL + pick(730) * kDaySec;  // in 2025 and 2026
+    newest += pick(86400);
+    for (unsigned day = 0; day < length; ++day) {
+      if (pick(10) == 0) {
+        walkConfig(pick, &settings, &inputs);
+        walker.change(settings, inputs);
+      }
+      const Strip &strip = walker.strip();
+      const uint32_t kind = pick(12);
+      uint32_t end = newest;
+      if (kind == 0 && strip.size() > 0) {
+        end = strip.at((uint8_t)pick(strip.size())).end;  // a day again, with other figures
+      } else if (kind == 1 && strip.size() > 0) {
+        end = newest - 1U - pick(15U * kDaySec);  // late
+      } else {
+        newest += (16U + pick(15)) * kHourSec;
+        newest += pick(3600);
+        end = newest;
+      }
+      if (pick(16) == 0) {
+        // An alarm note between the reports.
+        const uint32_t at = newest + pick(20U * kHourSec);
+        const uint16_t hours = pick(2) == 0 ? (uint16_t)0 : (uint16_t)(1U + pick(40));
+        walker.say(at, hours);
+      }
+      const DayMark m = walkDay(end, pick);
+      const uint16_t dark = pick(8) == 0 ? (uint16_t)(1U + pick(40)) : (uint16_t)0;
+      walker.day(m, dark, day % 4 == 3 || day + 1 == length);
+    }
+  }
+}
+
+// The digest of `size` bytes (64-bit FNV-1a), carried on from `h`.
+static uint64_t digestOf(const void *data, size_t size, uint64_t h = 14695981039346656037ULL) {
+  const unsigned char *bytes = (const unsigned char *)data;
+  for (size_t k = 0; k < size; ++k) {
+    h = (h ^ bytes[k]) * 1099511628211ULL;
+  }
+  return h;
+}
+
+// The digest of a day given to a panel: what addDay() answered, and the panel's bytes after it.
+static uint64_t dayDigest(bool took, uint16_t changes, const ClientPanel &panel) {
+  const uint8_t tookByte = took ? 1 : 0;
+  uint64_t h = digestOf(&tookByte, sizeof(tookByte));
+  h = digestOf(&changes, sizeof(changes), h);
+  return digestOf(&panel, sizeof(panel), h);
+}
+
+// The digest of what is told of a panel (toldOf()): each text to its end, and what was answered.
+static uint64_t toldDigest(const ToldOf &told) {
+  uint64_t h = digestOf(told.verdicts, strlen(told.verdicts) + 1);
+  h = digestOf(told.attention, strlen(told.attention) + 1, h);
+  h = digestOf(told.drop, strlen(told.drop) + 1, h);
+  for (int k = 0; k < 7; ++k) {
+    h = digestOf(told.alerts[k], strlen(told.alerts[k]) + 1, h);
+  }
+  h = digestOf(told.status, strlen(told.status) + 1, h);
+  h = digestOf(told.line, strlen(told.line) + 1, h);
+  const uint8_t answers = (uint8_t)((told.attentionSaid ? 1U : 0U) | (told.statusWritten ? 2U : 0U));
+  const uint64_t lineLength = (uint64_t)told.lineLength;
+  h = digestOf(&answers, sizeof(answers), h);
+  return digestOf(&lineLength, sizeof(lineLength), h);
+}
+
+// The walks with one server's panel of each client and no estimate, a digest of each event in
+// turn: of each alarm note's answer, of each day (dayDigest()), and of what is told of the panel
+// after it on the days of `texts` (toldDigest()). The first pass of testEstimatesTellNothing().
+struct WalkAlone {
+  ClientPanel panel;
+  Settings settings;
+  std::vector<uint64_t> *digests;
+  ToldOf *told;
+
+  void start(const Settings &s, const EstimateInputs &) {
+    memset(&panel, 0, sizeof(panel));
+    settings = s;
+  }
+  void change(const Settings &s, const EstimateInputs &) { settings = s; }
+  const Strip &strip() const { return panel.strip; }
+  void say(uint32_t at, uint16_t hours) {
+    const uint16_t said = panel.say(at, hours);
+    digests->push_back(digestOf(&said, sizeof(said)));
+  }
+  void day(const DayMark &m, uint16_t darkHours, bool texts) {
+    uint16_t changes = 0xFFFF;
+    const bool took = panel.addDay(m, darkHours, &changes, settings);
+    digests->push_back(dayDigest(took, changes, panel));
+    if (texts) {
+      toldOf(panel, told);
+      digests->push_back(toldDigest(*told));
+    }
+  }
+};
+
+// What the walks gave without an estimate (WalkAlone), and whether they ran before any estimate
+// code had: main() runs walkWithoutEstimates() first of all.
+static std::vector<uint64_t> gWalkAlone;
+static bool gWalkAloneFirst = false;
+
+// The first pass of testEstimatesTellNothing(), which main() runs before anything else, so that
+// no estimate code has run in this process yet: whatever an estimate might leave in memory that
+// the panels' code reads (a static or a cache) is not there.
+static void walkWithoutEstimates() {
+  static ToldOf told;
+  gWalkAloneFirst = gChecks == 0;
+  gWalkAlone.clear();
+  gWalkAlone.reserve(400000);
+  WalkAlone walker;
+  memset(&walker.panel, 0, sizeof(walker.panel));
+  walker.digests = &gWalkAlone;
+  walker.told = &told;
+  walkEstimateDays(walker);
+}
+
+// The walks with two servers' panels of each client, A without an estimate and B with one beside
+// it, as the server keeps it: after each day B's record is folded, the settings are read into it,
+// and its "pe" and its line are written. Their panels and what is told of them are compared after
+// each event, and each of B's events with the same event of the walks without estimates
+// (gWalkAlone).
+struct WalkBeside {
+  TwoServers s;
+  EstimateWalkCounts *n;
+  ToldOf *toldA;
+  ToldOf *toldB;
+  size_t next;              // the event of gWalkAlone that B's next one is compared with
+  unsigned long otherwise;  // events of B's that differ from it
+
+  void start(const Settings &settings, const EstimateInputs &inputs) {
+    memset(&s, 0, sizeof(s));
+    s.settings = settings;
+    s.inputs = inputs;
+  }
+  void change(const Settings &settings, const EstimateInputs &inputs) {
+    s.settings = settings;
+    s.inputs = inputs;
+  }
+  const Strip &strip() const { return s.a.strip; }
+  // B's event against the same one without estimates.
+  void alike(uint64_t digest, const char *what) {
+    const bool same = next < gWalkAlone.size() && gWalkAlone[next] == digest;
+    ++n->alone;
+    CHECK(same);
+    if (!same && ++otherwise <= 3) {
+      printf("  (event %lu: %s differs from the walks without estimates)\n", (unsigned long)next, what);
+    }
+    ++next;
+  }
+  void say(uint32_t at, uint16_t hours) {
+    const uint16_t saidA = s.a.say(at, hours);
+    const uint16_t saidB = s.b.say(at, hours);
+    CHECK(saidA == saidB);
+    alike(digestOf(&saidB, sizeof(saidB)), "an alarm note's answer");
+  }
+  void day(const DayMark &m, uint16_t darkHours, bool texts) {
+    ++n->days;
+    uint16_t changesA = 0xFFFF;
+    uint16_t changesB = 0xFFFF;
+    const bool tookA = s.a.addDay(m, darkHours, &changesA, s.settings);
+    const bool tookB = s.b.addDay(m, darkHours, &changesB, s.settings);
+    // B's estimate, as the server keeps it beside the panel.
+    const uint8_t half = halfOf(s.est.lastEnd);
+    if (foldPanel(s.b.strip, &s.est)) {
+      ++n->folded;
+      n->rolled += half != 0 && halfOf(s.est.lastEnd) != half ? 1U : 0U;
+    }
+    const unsigned daysBefore = (unsigned)s.est.harvestDays[0] + s.est.harvestDays[1] + s.est.fillDays[0] +
+                                s.est.fillDays[1];
+    noteEstimateInputs(&s.est, s.inputs);
+    const unsigned daysAfter = (unsigned)s.est.harvestDays[0] + s.est.harvestDays[1] + s.est.fillDays[0] +
+                               s.est.fillDays[1];
+    n->cleared += daysBefore > 0 && daysAfter == 0 ? 1U : 0U;
+    {
+      JsonDocument doc;
+      writeEstimateStatus(s.est, doc.to<JsonObject>());
+      if (estimateSays(s.est)) {
+        n->power += doc["p"].is<JsonArrayConst>() ? 1U : 0U;
+        n->voc += doc["o"].is<JsonArrayConst>() ? 1U : 0U;
+        n->fillsFirst += doc["wp"] == "f" ? 1U : 0U;
+      }
+    }
+    char line[ESTIMATE_LINE_MAX + 1];
+    n->lines += writeEstimateLine("dev:860000000000001", s.est, line, sizeof(line)) > 0 ? 1U : 0U;
+    // Nothing of the panels differs.
+    CHECK(tookA == tookB && changesA == changesB);
+    CHECK(s.a.verdicts == s.b.verdicts);
+    CHECK(s.a.owed == s.b.owed);
+    CHECK(s.a.raisedAt == s.b.raisedAt);
+    CHECK(s.a.shadeKept() == s.b.shadeKept() &&
+          memcmp(s.a.shadeShoulders, s.b.shadeShoulders, sizeof(s.a.shadeShoulders)) == 0 &&
+          s.a.usualSunMin == s.b.usualSunMin);
+    CHECK(memcmp(&s.a, &s.b, sizeof(ClientPanel)) == 0);
+    alike(dayDigest(tookB, changesB, s.b), "a day of the panel");
+    if (texts) {
+      ++n->told;
+      toldOf(s.a, toldA);
+      toldOf(s.b, toldB);
+      const char *differs = toldDiffers(*toldA, *toldB);
+      CHECK(differs == nullptr);
+      if (differs != nullptr) {
+        printf("  (%s differs)\n", differs);
+      }
+      alike(toldDigest(*toldB), "what is told of the panel");
+    }
+  }
+};
+
+// Over every simulated fortnight and 10,000 walks of 16 to 40 days (walkEstimateDays()), two
+// servers' panels of one client are given the same days, and one keeps an estimate beside its
+// panel, folds each day into it, reads the settings into it, and writes its "pe" and its line.
+// Their panels stay the same to the byte, what is said of them begins and ends alike, and every
+// 4th day and the last their words, status and line in the file of panel days are the same: no
+// estimate writes into a panel or its days. And each event of B's, a day, what is told after it
+// or an alarm note's answer, is the same as in the walks that main() ran before any estimate code
+// (walkWithoutEstimates()), by its digest: no estimate reaches a panel through memory that both
+// servers' panels read either, as a static or a cache would be, which would change A as it
+// changed B.
+static void testEstimatesTellNothing() {
+  static ToldOf toldA;
+  static ToldOf toldB;
+  EstimateWalkCounts counts;
+  memset(&counts, 0, sizeof(counts));
+  // The walks without estimates ran first, before any estimate code.
+  CHECK(gWalkAloneFirst && !gWalkAlone.empty());
+  WalkBeside walker;
+  memset(&walker.s, 0, sizeof(walker.s));
+  walker.n = &counts;
+  walker.toldA = &toldA;
+  walker.toldB = &toldB;
+  walker.next = 0;
+  walker.otherwise = 0;
+  walkEstimateDays(walker);
+  // As many events as without estimates, each compared.
+  CHECK(walker.next == gWalkAlone.size() && counts.alone == gWalkAlone.size());
+  // The estimates were made and shown, and moved with the half-years and the settings.
+  CHECK(counts.folded > counts.days / 2 && counts.lines > counts.days / 2);
+  CHECK(counts.power > 2000 && counts.voc > 5000 && counts.fillsFirst > 2000);
+  CHECK(counts.rolled > 500 && counts.cleared > 1000);
+  printf("  (the estimates beside the panels: %lu days, %lu folded, %lu with the power shown, %lu with the Voc, %lu "
+         "with a battery that fills first; %lu moved on a half-year, %lu cleared by a count of panels; %lu lines; the "
+         "tellings compared on %lu days; %lu events the same as in the walks without estimates, %lu not)\n",
+         counts.days, counts.folded, counts.power, counts.voc, counts.fillsFirst, counts.rolled, counts.cleared,
+         counts.lines, counts.told, counts.alone - walker.otherwise, walker.otherwise);
+}
