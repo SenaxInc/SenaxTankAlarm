@@ -10977,14 +10977,19 @@ static void testVerdictTexts() {
   CHECK(strlen(text) == 187);
   // ... and in the server's serial line when weak begins, as the sketch writes it into its line of
   // 160 characters with the end, for an id of CLIENT_ID_MAX characters: 148, whole. Weak begins only
-  // with days read, so its words with none are never written there.
+  // with days read, so its words with none, which would not fit beside this id, are never written
+  // there: the words are asked for here only with days read, as when weak begins. Asked for without
+  // that test, GCC 14 and newer at -O2 see the id's length and warn that those words would be cut.
   const char *const longestId = "dev:8600000000000010000000000000000000000000001";
   CHECK(strlen(longestId) == CLIENT_ID_MAX);
   char serialLine[160];
   const int serialHead = snprintf(serialLine, sizeof(serialLine), "Solar panel of %s looks weak: ", longestId);
   CHECK(fits(serialHead, sizeof(serialLine)));
-  describeWeak(wideWeak, readDays(wideWeak.strip, wideWeak.labelW), serialLine + serialHead,
-               sizeof(serialLine) - (size_t)serialHead);
+  const Reading wideRead = readDays(wideWeak.strip, wideWeak.labelW);
+  CHECK(wideRead.profiledDays == 14);
+  if (wideRead.profiledDays > 0) {
+    describeWeak(wideWeak, wideRead, serialLine + serialHead, sizeof(serialLine) - (size_t)serialHead);
+  }
   CHECK_TEXT(serialLine + serialHead, "its best half hour in 14 days gave 6553.5 W, under half its rated 65535 W");
   CHECK(strlen(serialLine) == 148);
   // ... too small with the same shade, which is longer:
