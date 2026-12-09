@@ -12592,12 +12592,14 @@ int main() {
   testEstimateDisqualifiers();
   testFoldOncePerDay();
   testUncountedCloseDay();
+  testFillDaysNeedAVoltage();
   testHalfYears();
   testCountChangeClears();
   testEstimateInputsOf();
   testShownAfterThreeDays();
   testAmps();
   testWpRule();
+  testZeroNeverShown();
   testEnteredHides();
   testEstimateStatusKeys();
   testEstimateLineRoundTrip();

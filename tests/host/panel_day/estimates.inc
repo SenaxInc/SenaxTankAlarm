@@ -630,6 +630,125 @@ static void testUncountedCloseDay() {
   }
 }
 
+// A fill day gives the Voc and is counted only where its polls read a panel voltage (maxVTenths
+// above 0). A day of either kind without one still shows the battery filling, as readDays()
+// counts it, but it has no voltage to give, and the Voc's words say how many days it rests on.
+// So the battery is said to fill before the panel's best hours only by fill days with a voltage.
+// A harvest day needs none: its power is its best half hour, above 0 on each day read.
+static void testFillDaysNeedAVoltage() {
+  char text[128];
+  // The settings as read: a panel and a battery of 12 V, and no figure entered.
+  const Estimate fresh = estimateOf(0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 12, 1);
+  {
+    // Three days that show the battery filling and are no sunny days, without a panel voltage,
+    // after a brighter day that polls covered for less than 20 hours: no harvest day and no fill
+    // day, so neither figure, and no reason to say that the battery fills first. Then one with a
+    // voltage.
+    Strip strip{};
+    Estimate est = fresh;
+    CHECK(strip.add(estimateDay(dayEnd(0), kHillProfile, 1000, 205, 1199)));
+    CHECK(estimateKinds(strip, 0) == 0);
+    CHECK(foldPanel(strip, &est));
+    for (int day = 1; day <= 3; ++day) {
+      CHECK(strip.add(estimateDay(dayEnd(day), kTableProfile, 600, 0)));
+      CHECK(estimateKinds(strip, (uint8_t)day) == ESTIMATE_FULL);
+      CHECK(foldPanel(strip, &est));
+    }
+    CHECK(readDays(strip, 0).fullDays == 3);
+    CHECK(sameEstimate(est, estimateOf(dayEnd(3), 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 12, 1)));
+    peText(est, text, sizeof(text));
+    CHECK_TEXT(text, "{\"wp\":\"n\",\"wo\":\"n\"}");
+    CHECK(strip.add(estimateDay(dayEnd(4), kTableProfile, 600, 212)));
+    CHECK(estimateKinds(strip, 4) == ESTIMATE_FULL);
+    CHECK(foldPanel(strip, &est));
+    CHECK(sameEstimate(est, estimateOf(dayEnd(4), 0, 0, 0, 0, 1, 0, 212, 0, 1, 0, 12, 1)));
+  }
+  {
+    // Three sunny days on which the battery filled, alike, so that none shows it against the
+    // others, without a panel voltage. Then one with a voltage.
+    Strip strip{};
+    Estimate est = fresh;
+    for (int day = 0; day < 3; ++day) {
+      CHECK(strip.add(estimateDay(dayEnd(day), kTableProfile, 700, 0)));
+      CHECK(estimateKinds(strip, (uint8_t)day) == ESTIMATE_FILLED);
+      CHECK(foldPanel(strip, &est));
+    }
+    CHECK(readDays(strip, 0).filledDays == 3);
+    CHECK(sameEstimate(est, estimateOf(dayEnd(2), 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 12, 1)));
+    peText(est, text, sizeof(text));
+    CHECK_TEXT(text, "{\"wp\":\"n\",\"wo\":\"n\"}");
+    CHECK(strip.add(estimateDay(dayEnd(3), kTableProfile, 700, 211)));
+    CHECK(estimateKinds(strip, 3) == ESTIMATE_FILLED);
+    CHECK(foldPanel(strip, &est));
+    CHECK(sameEstimate(est, estimateOf(dayEnd(3), 0, 0, 0, 0, 1, 0, 211, 0, 1, 0, 12, 1)));
+  }
+  {
+    // Harvest days without a panel voltage give the power and are counted. A day of both kinds of
+    // fill day without one is not counted, and one with a voltage is.
+    Strip strip{};
+    Estimate est = fresh;
+    for (int day = 0; day < 3; ++day) {
+      CHECK(strip.add(estimateDay(dayEnd(day), kHillProfile, (uint16_t)(580 + 10 * day), 0)));
+      CHECK(estimateKinds(strip, (uint8_t)day) == ESTIMATE_HARVEST);
+      CHECK(foldPanel(strip, &est));
+    }
+    CHECK(strip.add(estimateDay(dayEnd(3), kTableProfile, 600, 0)));
+    CHECK(estimateKinds(strip, 3) == (ESTIMATE_FULL | ESTIMATE_FILLED));
+    CHECK(foldPanel(strip, &est));
+    CHECK(sameEstimate(est, estimateOf(dayEnd(3), 600, 0, 3, 0, 0, 0, 0, 0, 1, 0, 12, 1)));
+    peText(est, text, sizeof(text));
+    CHECK_TEXT(text, "{\"p\":[600,45,3],\"wo\":\"n\"}");
+    CHECK(strip.add(estimateDay(dayEnd(4), kTableProfile, 600, 212)));
+    CHECK(estimateKinds(strip, 4) == (ESTIMATE_FULL | ESTIMATE_FILLED));
+    CHECK(foldPanel(strip, &est));
+    CHECK(sameEstimate(est, estimateOf(dayEnd(4), 600, 0, 3, 0, 1, 0, 212, 0, 1, 0, 12, 1)));
+  }
+  {
+    // Two fill days with a voltage and one without, between them: two days, and the higher Voc of
+    // the two, which is not yet shown. A third with a voltage, lower than the first, shows it.
+    Strip strip{};
+    Estimate est = fresh;
+    const uint16_t kVolts[] = {214, 0, 209, 212};
+    for (int day = 0; day < 4; ++day) {
+      CHECK(strip.add(estimateDay(dayEnd(day), kTableProfile, 700, kVolts[day])));
+      CHECK(estimateKinds(strip, (uint8_t)day) == ESTIMATE_FILLED);
+      CHECK(foldPanel(strip, &est));
+      if (day == 2) {
+        CHECK(sameEstimate(est, estimateOf(dayEnd(2), 0, 0, 0, 0, 2, 0, 214, 0, 1, 0, 12, 1)));
+        peText(est, text, sizeof(text));
+        CHECK_TEXT(text, "{\"wp\":\"n\",\"wo\":\"n\"}");
+      }
+    }
+    CHECK(sameEstimate(est, estimateOf(dayEnd(3), 0, 0, 0, 0, 3, 0, 214, 0, 1, 0, 12, 1)));
+    peText(est, text, sizeof(text));
+    CHECK_TEXT(text, "{\"wp\":\"f\",\"o\":[214,3]}");
+  }
+  {
+    // A fill day 19 hours after one without a voltage: it raises the Voc, and is not counted, as
+    // the newer of two close days (testUncountedCloseDay()). readDays() reads the newer alone and
+    // counts it: the record has a day less, and never one more.
+    Strip strip{};
+    Estimate est = fresh;
+    CHECK(strip.add(estimateDay(dayEnd(0), kTableProfile, 700, 0)));
+    CHECK(foldPanel(strip, &est));
+    const uint32_t close = dayEnd(0) + PROFILE_APART_SEC - kHourSec;
+    CHECK(strip.add(estimateDay(close, kTableProfile, 700, 214)));
+    CHECK(estimateKinds(strip, 1) == ESTIMATE_FILLED);
+    CHECK(foldPanel(strip, &est));
+    CHECK(sameEstimate(est, estimateOf(close, 0, 0, 0, 0, 0, 0, 214, 0, 1, 0, 12, 1)));
+    CHECK(readDays(strip, 0).filledDays == 1);
+  }
+  {
+    // A tenth of a volt is a voltage read.
+    Strip strip{};
+    Estimate est = fresh;
+    CHECK(strip.add(estimateDay(dayEnd(0), kTableProfile, 700, 1)));
+    CHECK(estimateKinds(strip, 0) == ESTIMATE_FILLED);
+    CHECK(foldPanel(strip, &est));
+    CHECK(sameEstimate(est, estimateOf(dayEnd(0), 0, 0, 0, 0, 1, 0, 1, 0, 1, 0, 12, 1)));
+  }
+}
+
 // The two half-years move on with the days: on 1 July and 1 January [0] goes into [1], and a
 // half-year skipped clears both.
 static void testHalfYears() {
@@ -866,6 +985,43 @@ static void testWpRule() {
     char want[32];
     CHECK(snprintf(want, sizeof(want), "{\"wp\":\"%s\"}", c.wp) > 0);
     CHECK_TEXT(text, want);
+  }
+}
+
+// The page is never given a figure of 0, which it would show as about 0 W or about 0 V: the power
+// only where it is above 0, and the Voc the same. No fold makes a record with the days and no
+// figure, but one read from a file that was edited by hand or damaged can be one. The page is then
+// given the reasons as with too few days: "wp" by its rule, and "wo" "n".
+static void testZeroNeverShown() {
+  struct Case {
+    Estimate est;
+    const char *json;
+  };
+  const Case kCases[] = {
+      // Fill days and no Voc, in one half-year or over both.
+      {estimateOf(dayEnd(0), 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 12, 1), "{\"wp\":\"f\",\"wo\":\"n\"}"},
+      {estimateOf(dayEnd(0), 0, 0, 0, 0, 1, 2, 0, 0, 0, 0, 12, 1), "{\"wp\":\"f\",\"wo\":\"n\"}"},
+      {estimateOf(dayEnd(0), 500, 0, 3, 0, 255, 255, 0, 0, 0, 0, 12, 1), "{\"p\":[500,37,3],\"wo\":\"n\"}"},
+      // Harvest days and no power: "wp" by its rule, "f" with twice as many fill days or more.
+      {estimateOf(dayEnd(0), 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 12, 1), "{\"wp\":\"n\",\"wo\":\"n\"}"},
+      {estimateOf(dayEnd(0), 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 12, 1), "{\"wp\":\"n\",\"wo\":\"n\"}"},
+      {estimateOf(dayEnd(0), 0, 0, 2, 1, 5, 0, 210, 0, 0, 0, 12, 1), "{\"wp\":\"n\",\"o\":[210,5]}"},
+      {estimateOf(dayEnd(0), 0, 0, 2, 1, 6, 0, 210, 0, 0, 0, 12, 1), "{\"wp\":\"f\",\"o\":[210,6]}"},
+      // Neither figure, with the days of both.
+      {estimateOf(dayEnd(0), 0, 0, 3, 0, 6, 0, 0, 0, 0, 0, 24, 1), "{\"wp\":\"f\",\"wo\":\"n\"}"},
+      // A figure in either half-year is one, and the higher of the two is given.
+      {estimateOf(dayEnd(0), 0, 500, 3, 0, 3, 0, 0, 210, 0, 0, 12, 1), "{\"p\":[500,37,3],\"o\":[210,3]}"},
+      {estimateOf(dayEnd(0), 500, 0, 0, 3, 0, 3, 210, 0, 0, 0, 12, 1), "{\"p\":[500,37,3],\"o\":[210,3]}"},
+      // A tenth is above 0.
+      {estimateOf(dayEnd(0), 1, 0, 3, 0, 3, 0, 1, 0, 0, 0, 12, 1), "{\"p\":[1,0,3],\"o\":[1,3]}"},
+      // An entered figure hides its reason as well (testEnteredHides()).
+      {estimateOf(dayEnd(0), 0, 0, 3, 0, 3, 0, 0, 0, 0, ENTERED_WATTS, 12, 1), "{\"wo\":\"n\"}"},
+      {estimateOf(dayEnd(0), 0, 0, 3, 0, 3, 0, 0, 0, 0, ENTERED_VOC, 12, 1), "{\"wp\":\"n\"}"},
+  };
+  for (const Case &c : kCases) {
+    char text[128];
+    peText(c.est, text, sizeof(text));
+    CHECK_TEXT(text, c.json);
   }
 }
 
