@@ -120,6 +120,14 @@ static const uint32_t kMinuteMs = 60000UL;
 static const uint32_t kHourSec = 3600UL;
 static const uint32_t kDaySec = 86400UL;
 
+// The client's settings with the panel's label alone, as the server had them before the battery's.
+static Settings labelOnly(uint16_t labelW) {
+  Settings s;
+  memset(&s, 0, sizeof(s));
+  s.labelW = labelW;
+  return s;
+}
+
 // ---------------------------------------------------------------------------------------------
 // Feeding polls
 // ---------------------------------------------------------------------------------------------
@@ -1168,7 +1176,7 @@ static void testPollsFarApart() {
     CHECK(readDay(report.as<JsonObjectConst>(), 1796371200UL + (uint32_t)day * 86400UL, &mark, &darkHours));
     CHECK(mark.seenMin == 0 && mark.sunMin == 0 && mark.maxVTenths == 185 && darkHours == 0);
     CHECK(!judged(mark) && !darkDay(mark));
-    uint8_t changes = 0xFF;
+    uint16_t changes = 0xFFFF;
     CHECK(panel.addDay(mark, darkHours, &changes) && changes == 0);
     CHECK(panel.status() == STATUS_OK);
   }
@@ -1793,11 +1801,27 @@ static bool sameChange(const Change &a, const Change &b) {
            sameReading(a.back.chargeAmps, b.back.chargeAmps)));
 }
 
+// The half hours, with the watt-seconds as the flash copy keeps them: whole.
+static bool sameSlots(const Slots &a, const Slots &b) {
+  if (a.hand != b.hand || a.nowSeenSec != b.nowSeenSec || a.nowSunSec != b.nowSunSec ||
+      !near(a.nowWattSec, b.nowWattSec, 0.51)) {
+    return false;
+  }
+  for (uint8_t i = 0; i < SLOTS; ++i) {
+    if (a.seenSec[i] != b.seenSec[i] || a.sunSec[i] != b.sunSec[i] || !near(a.wattSec[i], b.wattSec[i], 0.51)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 static bool sameState(const State &a, const State &b) {
   return a.day.seenSec == b.day.seenSec && a.day.sunSec == b.day.sunSec &&
          near(a.day.panelMaxV, b.day.panelMaxV, 0.006) && near(a.day.bestW, b.day.bestW, 0.006) &&
+         a.day.useSec == b.day.useSec && near(a.day.useWattSec, b.day.useWattSec, 0.51) &&
          a.darkSec == b.darkSec && a.sinceAlertSec == b.sinceAlertSec && a.windowSunSec == b.windowSunSec &&
-         near(a.windowMaxV, b.windowMaxV, 0.006) && a.alert == b.alert && sameChange(a.owed, b.owed);
+         near(a.windowMaxV, b.windowMaxV, 0.006) && a.alert == b.alert && sameChange(a.owed, b.owed) &&
+         sameSlots(a.slots, b.slots);
 }
 
 static bool nothingOwed(const Watch &watch) {
@@ -3192,6 +3216,7 @@ static void testWatchWalk() {
 
 static void testWriteDay() {
   Day day;
+  memset(&day, 0, sizeof(day));  // no LOAD reading: no use (use_client.inc)
   day.seenSec = 86220;       // 1437 minutes
   day.sunSec = 36749;        // 612 minutes and 29 s: 612
   day.panelMaxV = 19.2449f;
@@ -3215,6 +3240,7 @@ static void testWriteDay() {
 
   // Figures out of range are held to it.
   Day wild;
+  memset(&wild, 0, sizeof(wild));
   wild.seenSec = 60;
   wild.sunSec = 60;
   wild.panelMaxV = 5000.0f;
@@ -3260,11 +3286,36 @@ static void testWriteAlert() {
   CHECK(noneObj.size() == 0);
 }
 
+// A day's profile with every level in it: night, a hill from 08:00 to 17:30 UTC, night.
+static const char *const kHillProfile = "................0123456789876543210.............";
+
+// Keeps the half hours `halves` to hold shade, each of their shadows (shadeRuns()) with the
+// highest shoulder there is.
+static void keepShadeAtHighest(ClientPanel &panel, uint64_t halves) {
+  uint64_t runs[SHADE_SHOULDERS];
+  const uint8_t count = shadeRuns(halves, runs);
+  uint16_t highest[SHADE_SHOULDERS];
+  for (uint8_t k = 0; k < SHADE_SHOULDERS; ++k) {
+    highest[k] = k < count ? SHADE_SHOULDER_MAX : (uint16_t)0;
+  }
+  panel.keepShade(halves, highest);
+}
+
+// Shade held by three runs of half hours, from 00:00, from 01:00 and from 02:00 to 23:30 UTC, in
+// 15 digits: as many runs as have a shoulder of their own, and with the highest shoulder each,
+// their shoulders take 15 digits too (the widest line).
+static const uint64_t kWidestShade = 0x7FFFFFFFFFF5ULL;
+static void keepWidestShade(ClientPanel &panel) { keepShadeAtHighest(panel, kWidestShade); }
+
 static void testSizes() {
-  // The day in the daily report, with its key: the longest it can be.
+  // The day in the daily report, with its key: the longest it can be, with the use at the most
+  // that is told with a tenth (479999.9 Wh: WATT_HOURS_MAX is told as 480000).
   Day day;
+  memset(&day, 0, sizeof(day));
   day.seenSec = 0xFFFFFFFFUL;
   day.sunSec = 0xFFFFFFFFUL;
+  day.useSec = 0xFFFFFFFFUL;
+  day.useWattSec = 479999.9f * 3600.0f;
   size_t longest = 0;
   const float kVolts[] = {199.94f, 200.0f, 99.9f};
   const float kWatts[] = {19999.9f, 20000.0f, 9999.9f};
@@ -3278,9 +3329,10 @@ static void testSizes() {
       if (length > longest) longest = length;
     }
   }
-  CHECK(longest == 81);
-  // A usual day takes about 55.
+  CHECK(longest == 96);
+  // A usual day takes about 55, and 66 with the use of the field's TankAlarm on LOAD.
   Day usual;
+  memset(&usual, 0, sizeof(usual));
   usual.seenSec = kDaySec;
   usual.sunSec = 36000;
   usual.panelMaxV = 19.2f;
@@ -3288,6 +3340,11 @@ static void testSizes() {
   JsonDocument usualDoc;
   writeDay(usual, false, 0, usualDoc["panel"].to<JsonObject>());
   CHECK(measureJson(usualDoc) - 2 == 55);
+  usual.useSec = kDaySec;
+  usual.useWattSec = 28.8f * 3600.0f;
+  JsonDocument usedDoc;
+  writeDay(usual, false, 0, usedDoc["panel"].to<JsonObject>());
+  CHECK(measureJson(usedDoc) - 2 == 66);
 
   // The flash copy.
   State s;
@@ -3340,26 +3397,38 @@ static void testSizes() {
   panel.darkHours = 65535;
   panel.saidAt = 4294967295UL;
   panel.owed = OWED_ALL;
+  panel.verdicts = VERDICT_ALL;
+  panel.labelW = 65535;
+  panel.batteryAh = BATTERY_AH_MAX;
+  panel.batteryType = BATTERY_TYPE_CUSTOM;
+  panel.nominalV = 24;
+  panel.raisedAt = 4000000013UL;  // the newest day's end: a later one is not read back
+  keepWidestShade(panel);
   for (uint8_t i = 0; i < STRIP_DAYS; ++i) {
     DayMark m;
+    memset(&m, 0, sizeof(m));
     m.end = 4000000000UL + i;
     m.seenMin = 65535;
     m.sunMin = 65535;
     m.maxVTenths = 2000;
     m.bestWTenths = 65535;
+    m.useWh = 65535;
+    CHECK(setProfile(&m, kHillProfile, 65535, 65535));
     CHECK(panel.strip.add(m));
   }
   JsonDocument clientDoc;
   writeClient(panel, clientDoc.to<JsonArray>());
+  CHECK(measureJson(clientDoc) == 1534);
   CHECK(measureJson(clientDoc) <= CLIENT_JSON_MAX);
-  CHECK(measureJson(clientDoc) == 503);
-  // 12 bytes a day, and 184 for a client.
-  CHECK(sizeof(DayMark) == 12);
-  CHECK(sizeof(ClientPanel) == 184);
-  // 64 bytes for what waits for the file, and 40 of them at the most: the READMEs say the 40.
+  // The header's rule: the widest + 1, rounded up to 16.
+  CHECK(CLIENT_JSON_MAX == (measureJson(clientDoc) + 1 + 15) / 16 * 16);
+  // 44 bytes a day, and 652 for a client.
+  CHECK(sizeof(DayMark) == 44);
+  CHECK(sizeof(ClientPanel) == 652);
+  // 96 bytes for what waits for the file, and 40 of them at the most: the READMEs say the 40.
   CHECK(ARRIVALS_MAX == 40);
-  CHECK(sizeof(Arrival) == 64);
-  CHECK(sizeof(Arrivals) == 2564);
+  CHECK(sizeof(Arrival) == 96);
+  CHECK(sizeof(Arrivals) == 3844);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -3450,6 +3519,7 @@ static void testReadDay() {
 static DayMark markOf(uint32_t end, uint16_t seenMin, uint16_t sunMin, uint16_t maxVTenths = 192,
                       uint16_t bestWTenths = 549) {
   DayMark m;
+  memset(&m, 0, sizeof(m));
   m.end = end;
   m.seenMin = seenMin;
   m.sunMin = sunMin;
@@ -3601,16 +3671,16 @@ static void testUsualSun() {
 // ---------------------------------------------------------------------------------------------
 
 // Adds a day and gives what it changed.
-static uint8_t addDay(ClientPanel &panel, int day, uint16_t sunMin, uint16_t seenMin = 1440, uint16_t darkHours = 0) {
-  uint8_t changes = 0xFF;
+static uint16_t addDay(ClientPanel &panel, int day, uint16_t sunMin, uint16_t seenMin = 1440, uint16_t darkHours = 0) {
+  uint16_t changes = 0xFFFF;
   CHECK(panel.addDay(markOf(dayEnd(day), seenMin, sunMin), darkHours, &changes));
   return changes;
 }
 
 // A day of 20 covered hours that ended `n` times 20 hours after day 5's end: the days of a
 // client whose reports come 20 hours apart.
-static uint8_t addDay20(ClientPanel &panel, int n, uint16_t sunMin, uint16_t seenMin = 1200) {
-  uint8_t changes = 0xFF;
+static uint16_t addDay20(ClientPanel &panel, int n, uint16_t sunMin, uint16_t seenMin = 1200) {
+  uint16_t changes = 0xFFFF;
   CHECK(panel.addDay(markOf(dayEnd(5) + (uint32_t)n * 20UL * kHourSec, seenMin, sunMin), 0, &changes));
   return changes;
 }
@@ -3735,7 +3805,7 @@ static void testDroppingWindow() {
   ClientPanel c;
   memset(&c, 0, sizeof(c));
   for (int day = 0; day < 6; ++day) addDay(c, day, 800);
-  uint8_t changes = 0;
+  uint16_t changes = 0;
   CHECK(c.addDay(markOf(dayEnd(6) - 3600, 1440, 300), 0, &changes) && changes == 0);
   CHECK(c.addDay(markOf(dayEnd(7), 1440, 800), 0, &changes) && changes == 0);
   CHECK(c.addDay(markOf(dayEnd(8) + 3600, 1440, 300), 0, &changes) && changes == CHANGE_DROP_BEGAN);
@@ -4040,7 +4110,7 @@ static void testLateAndRepeatedDays() {
   CHECK(ending.status() == STATUS_OK);
   // A day older than all the days held is not kept.
   for (int day = 11; day < 30; ++day) addDay(panel, day, 829);
-  uint8_t changes = 0xFF;
+  uint16_t changes = 0xFFFF;
   CHECK(!panel.addDay(markOf(dayEnd(1), 1440, 0), 5, &changes));
   CHECK(changes == 0);
   CHECK(panel.darkHours == 0);
@@ -4073,19 +4143,36 @@ static void testLateAndRepeatedDays() {
   // What a late day says of the alarm is not taken, whatever the panel holds: also not by one
   // whose line in the file says less than its days do (no line that the server writes does, and
   // the reader takes one).
-  {
+  // (A line as this version writes it, and one as the version before the profiles wrote it.)
+  for (int version = CLIENT_VERSION_1; version <= CLIENT_VERSION; ++version) {
     JsonDocument doc;
     JsonArray line = doc.to<JsonArray>();
-    line.add(CLIENT_VERSION);
+    line.add(version);
     line.add(0);
     line.add(0);
     line.add(dayEnd(1));  // said at day 1's end ...
     line.add(0);
+    if (version == CLIENT_VERSION) {
+      line.add(0);  // no verdict
+      line.add(0);  // no label
+      line.add(0);  // no battery: no capacity, kind or voltage
+      line.add(0);
+      line.add(0);
+      line.add(0);  // no rise of the rated power
+      line.add(0);  // no half hours that hold shade, and no shoulder of theirs
+      line.add(0);
+    }
     line.add(dayEnd(3));  // ... and a day that ended two days after it
     line.add(1440);
     line.add(829);
     line.add(192);
     line.add(300);
+    if (version == CLIENT_VERSION) {
+      line.add(0);  // no profile: no best half hour, no energy, and an empty text
+      line.add(0);
+      line.add("");
+      line.add(0);  // no use
+    }
     ClientPanel odd;
     CHECK(readClient(doc.as<JsonArrayConst>(), &odd));
     CHECK(odd.saidAt == dayEnd(1) && odd.strip.size() == 1 && odd.darkHours == 0);
@@ -4119,7 +4206,7 @@ static void testOwedAlert() {
   char line[CLIENT_LINE_MAX + 1];
   CHECK(writeClientLine("dev:1", panel, line, sizeof(line)) > 0);
   char head[64];
-  snprintf(head, sizeof(head), "{\"c\":\"dev:1\",\"pd\":[1,829,0,%lu,1,", (unsigned long)dayEnd(9));
+  snprintf(head, sizeof(head), "{\"c\":\"dev:1\",\"pd\":[2,829,0,%lu,1,0,0,", (unsigned long)dayEnd(9));
   CHECK(strncmp(line, head, strlen(head)) == 0);
   char uid[CLIENT_ID_MAX + 1];
   ClientPanel read;
@@ -4170,7 +4257,7 @@ static void testOwedAlert() {
   CHECK(addDay(old, 28, 266) == CHANGE_DROP_BEGAN);
   for (int day = 29; day < 34; ++day) addDay(old, day, 266);
   CHECK(old.strip.size() == STRIP_DAYS && old.owed == OWED_DROP);
-  uint8_t changes = 0xFF;
+  uint16_t changes = 0xFFFF;
   CHECK(!old.addDay(markOf(dayEnd(1), 1440, 829), 0, &changes));
   CHECK(changes == 0 && old.owed == OWED_DROP);
 }
@@ -4203,7 +4290,7 @@ static void testSay() {
   CHECK(panel.darkHours == 33);
   CHECK(panel.say(dayEnd(1) + 7 * kHourSec, 0));
   CHECK(panel.darkHours == 0);
-  uint8_t changes = 0;
+  uint16_t changes = 0;
   CHECK(panel.addDay(markOf(dayEnd(1) - 60, 1440, 0), 31, &changes));
   CHECK(panel.darkHours == 0);
   // The next daily report, without "dark": a day with sun.
@@ -4235,6 +4322,9 @@ static void testSay() {
 
 static bool samePanel(const ClientPanel &a, const ClientPanel &b) {
   if (a.saidAt != b.saidAt || a.darkHours != b.darkHours || a.usualSunMin != b.usualSunMin || a.owed != b.owed ||
+      a.verdicts != b.verdicts || a.labelW != b.labelW || a.batteryAh != b.batteryAh ||
+      a.batteryType != b.batteryType || a.nominalV != b.nominalV || a.raisedAt != b.raisedAt ||
+      a.shadeKept() != b.shadeKept() || memcmp(a.shadeShoulders, b.shadeShoulders, sizeof(a.shadeShoulders)) != 0 ||
       a.strip.size() != b.strip.size()) {
     return false;
   }
@@ -4242,7 +4332,8 @@ static bool samePanel(const ClientPanel &a, const ClientPanel &b) {
     const DayMark &x = a.strip.at(i);
     const DayMark &y = b.strip.at(i);
     if (x.end != y.end || x.seenMin != y.seenMin || x.sunMin != y.sunMin || x.maxVTenths != y.maxVTenths ||
-        x.bestWTenths != y.bestWTenths) {
+        x.bestWTenths != y.bestWTenths || x.peakWTenths != y.peakWTenths || x.wattHours != y.wattHours ||
+        x.useWh != y.useWh || memcmp(x.prof, y.prof, sizeof(x.prof)) != 0) {
       return false;
     }
   }
@@ -4273,13 +4364,13 @@ static void testClientRoundTrip() {
   CHECK(read.status() == STATUS_NO_SUN);
   CHECK(read.usualSunMin == panel.usualSunMin && read.usualSunMin > 0);
 
-  // An empty panel: five numbers, and it reads back empty.
+  // An empty panel: thirteen numbers, and it reads back empty.
   ClientPanel none;
   memset(&none, 0, sizeof(none));
   JsonDocument noneDoc;
   writeClient(none, noneDoc.to<JsonArray>());
   serializeJson(noneDoc, text, sizeof(text));
-  CHECK_TEXT(text, "[1,0,0,0,0]");
+  CHECK_TEXT(text, "[2,0,0,0,0,0,0,0,0,0,0,0,0]");
   CHECK(readClient(noneDoc.as<JsonArrayConst>(), &read));
   CHECK(empty(read));
   CHECK(read.status() == STATUS_NONE);
@@ -4374,8 +4465,21 @@ static ClientPanel widestPanel() {
   panel.usualSunMin = 1440;
   panel.darkHours = 65535;
   panel.saidAt = 4294967295UL;
+  // As much as can be said and owed at once, in the most digits: weak and too small are never
+  // both said, nor too big and on the big side, and the margin is never said with too small.
+  panel.owed = OWED_DROP | OWED_SHADE | OWED_BIG | OWED_MARGIN | OWED_BACKUP;
+  panel.verdicts = VERDICT_SHADE | VERDICT_BIG | VERDICT_MARGIN | VERDICT_BACKUP;
+  panel.labelW = 65535;
+  panel.batteryAh = BATTERY_AH_MAX;
+  panel.batteryType = BATTERY_TYPE_AGM;
+  panel.nominalV = 24;
+  panel.raisedAt = 4000000013UL;  // the newest day's end: a later one is not read back
+  keepWidestShade(panel);          // shade said, and held
   for (uint8_t i = 0; i < STRIP_DAYS; ++i) {
-    panel.strip.add(markOf(4000000000UL + i, 65535, 65535, 2000, 65535));
+    DayMark m = markOf(4000000000UL + i, 65535, 65535, 2000, 65535);
+    CHECK(setProfile(&m, kHillProfile, 65535, 65535));
+    m.useWh = 65535;
+    panel.strip.add(m);
   }
   return panel;
 }
@@ -4403,7 +4507,7 @@ static void testClientLine() {
   CHECK(strlen(line) == length);
   CHECK(line[length - 1] == '\n');
   CHECK(strchr(line, '\n') == line + length - 1);  // one line
-  CHECK(strncmp(line, "{\"c\":\"dev:860000000000001\",\"pd\":[1,", 35) == 0);
+  CHECK(strncmp(line, "{\"c\":\"dev:860000000000001\",\"pd\":[2,", 35) == 0);
   CHECK(line[length - 2] == '}');
 
   char uid[CLIENT_ID_MAX + 1];
@@ -4425,8 +4529,8 @@ static void testClientLine() {
   memset(&said, 0, sizeof(said));
   said.say(1796371260UL, 27);
   length = writeClientLine("dev:1", said, line, sizeof(line));
-  CHECK_TEXT(line, "{\"c\":\"dev:1\",\"pd\":[1,0,27,1796371260,0]}\n");
-  CHECK(length == 41);
+  CHECK_TEXT(line, "{\"c\":\"dev:1\",\"pd\":[2,0,27,1796371260,0,0,0,0,0,0,0,0,0]}\n");
+  CHECK(length == 57);
   CHECK(readClientLine(line, uid, sizeof(uid), &read));
   CHECK_TEXT(uid, "dev:1");
   CHECK(samePanel(read, said));
@@ -4435,8 +4539,10 @@ static void testClientLine() {
   CHECK(strlen(kLongestId) == CLIENT_ID_MAX);
   const ClientPanel widest = widestPanel();
   length = writeClientLine(kLongestId, widest, line, sizeof(line));
-  CHECK(length == 565);
+  CHECK(length == 1596);
   CHECK(length <= CLIENT_LINE_MAX);
+  // The header's rule: the widest + 1, rounded up to 16.
+  CHECK(CLIENT_LINE_MAX == (length + 1 + 15) / 16 * 16);
   CHECK(readClientLine(line, uid, sizeof(uid), &read));
   CHECK_TEXT(uid, kLongestId);
   CHECK(samePanel(read, widest));
@@ -4528,7 +4634,7 @@ static void testEmpty() {
   CHECK(!empty(panel));
   char line[CLIENT_LINE_MAX + 1];
   CHECK(writeClientLine("dev:1", panel, line, sizeof(line)) > 0);
-  CHECK_TEXT(line, "{\"c\":\"dev:1\",\"pd\":[1,0,0,0,0,1796371200,1440,600,192,549]}\n");
+  CHECK_TEXT(line, "{\"c\":\"dev:1\",\"pd\":[2,0,0,0,0,0,0,0,0,0,0,0,0,1796371200,1440,600,192,549,0,0,\"\",0]}\n");
   // The usual sun alone, which is only kept while a panel with days drops out, is nothing.
   memset(&panel, 0, sizeof(panel));
   panel.usualSunMin = 829;
@@ -5108,8 +5214,8 @@ static bool sameArrival(const Arrival &a, const Arrival &b) {
 
 // One arrival into its client's panel, as the server takes it: a removal leaves nothing of the
 // panel, and anything else goes to takeArrival().
-static uint8_t takeOne(const Arrival &arrival, ClientPanel *panel) {
-  uint8_t changes = 0;
+static uint16_t takeOne(const Arrival &arrival, ClientPanel *panel) {
+  uint16_t changes = 0;
   if (arrival.kind == ARRIVAL_GONE) {
     memset(panel, 0, sizeof(*panel));
   } else {
@@ -5163,33 +5269,33 @@ static void testArrival() {
 
   // A day is taken as addDay() takes it, with what its report says of the alarm ...
   ClientPanel panel = clearWeek();
-  uint8_t changes = 0xFF;
+  uint16_t changes = 0xFFFF;
   CHECK(takeArrival(dayArrival(kUid, 7, 266, 27), &panel, &changes));
   CHECK(changes == 0 && panel.strip.size() == 8 && panel.darkHours == 27 && panel.saidAt == dayEnd(7));
   ClientPanel byHand = clearWeek();
-  uint8_t byHandChanges = 0;
+  uint16_t byHandChanges = 0;
   CHECK(byHand.addDay(markOf(dayEnd(7), 1440, 266), 27, &byHandChanges));
   CHECK(samePanel(panel, byHand));
   // ... and gives the change that addDay() gives.
-  changes = 0xFF;
+  changes = 0xFFFF;
   CHECK(takeArrival(dayArrival(kUid, 8, 266), &panel, &changes));
   CHECK(changes == CHANGE_DROP_BEGAN && panel.owed == OWED_DROP && panel.usualSunMin == 829);
-  changes = 0xFF;
+  changes = 0xFFFF;
   CHECK(takeArrival(dayArrival(kUid, 9, 829), &panel, &changes));
   CHECK(changes == 0);
-  changes = 0xFF;
+  changes = 0xFFFF;
   CHECK(takeArrival(dayArrival(kUid, 10, 829), &panel, &changes));
   CHECK(changes == CHANGE_DROP_ENDED && panel.owed == 0 && panel.usualSunMin == 0);
   // What an alarm note said is taken as say() takes it, and changes nothing else.
   ClientPanel before = panel;
-  changes = 0xFF;
+  changes = 0xFFFF;
   CHECK(takeArrival(saidArrival(kUid, dayEnd(10) + 600, 26), &panel, &changes));
   CHECK(changes == 0 && panel.darkHours == 26 && panel.saidAt == dayEnd(10) + 600);
   before.say(dayEnd(10) + 600, 26);
   CHECK(samePanel(panel, before));
   // Nothing is kept of something said before what is held ...
   before = panel;
-  changes = 0xFF;
+  changes = 0xFFFF;
   CHECK(!takeArrival(saidArrival(kUid, dayEnd(10) + 599, 0), &panel, &changes));
   CHECK(changes == 0 && samePanel(panel, before));
   // ... of a day older than all the days of a full strip ...
@@ -5198,24 +5304,24 @@ static void testArrival() {
     addDay(full, day, 829);
   }
   before = full;
-  changes = 0xFF;
+  changes = 0xFFFF;
   CHECK(!takeArrival(dayArrival(kUid, 2, 266, 30), &full, &changes));
   CHECK(changes == 0 && samePanel(full, before));
   // ... or of an arrival of no kind.
   Arrival noKind = dayArrival(kUid, 30, 266, 30);
   noKind.kind = 0;
-  changes = 0xFF;
+  changes = 0xFFFF;
   CHECK(!takeArrival(noKind, &full, &changes));
   CHECK(changes == 0 && samePanel(full, before));
   noKind.kind = 4;
-  changes = 0xFF;
+  changes = 0xFFFF;
   CHECK(!takeArrival(noKind, &full, &changes));
   CHECK(changes == 0 && samePanel(full, before));
   // A removal is none for a panel either: the server drops the client's entry for it, and the
   // panel itself is not touched here, whatever the removal carries.
   CHECK(ARRIVAL_DAY == 1 && ARRIVAL_SAID == 2 && ARRIVAL_GONE == 3);
   noKind.kind = ARRIVAL_GONE;
-  changes = 0xFF;
+  changes = 0xFFFF;
   CHECK(!takeArrival(noKind, &full, &changes));
   CHECK(changes == 0 && samePanel(full, before));
   const Arrival gone = goneArrival(kUid);
@@ -5228,7 +5334,7 @@ static void testArrival() {
   dropping.say(dayEnd(8) + 60, 27);
   CHECK(dropping.owed == OWED_DROP && dropping.darkHours == 27);
   before = dropping;
-  changes = 0xFF;
+  changes = 0xFFFF;
   CHECK(!takeArrival(gone, &dropping, &changes));
   CHECK(changes == 0 && samePanel(dropping, before));
 }
@@ -5510,7 +5616,7 @@ static void testArrivalsInOrder() {
     for (int c = 0; c < 2; ++c) {
       const int days = (int)(next() % 13U);
       for (int day = 0; day < days; ++day) {
-        uint8_t changes = 0;
+        uint16_t changes = 0;
         kept[c].addDay(markOf(dayEnd(day), 1440, kSunMin[next() % 8U]), 0, &changes);
       }
       if (days > 0 && next() % 3U == 0) {
@@ -5580,7 +5686,7 @@ static void testArrivalsInOrder() {
         goneBefore[c] = false;
         ++anewAfter;
       }
-      const uint8_t changes = takeOne(arrival, &panel);
+      const uint16_t changes = takeOne(arrival, &panel);
       began += (changes & CHANGE_DROP_BEGAN) != 0 ? 1U : 0U;
       recovered += (changes & CHANGE_DROP_ENDED) != 0 ? 1U : 0U;
     }
@@ -6546,7 +6652,7 @@ static void statusText(const ClientPanel &panel, char *out, size_t size) {
 }
 
 static void testWriteStatus() {
-  char text[192];
+  char text[512];
   ClientPanel panel;
   memset(&panel, 0, sizeof(panel));
   // Nothing for a panel with nothing in it.
@@ -6576,7 +6682,7 @@ static void testWriteStatus() {
   statusText(panel, text, sizeof(text));
   CHECK_TEXT(text, "{\"st\":\"drop\",\"at\":1797235200,\"day\":1797235200,\"v\":19.2,\"w\":54.9,\"usual\":829}");
   // A day without sun, with what the panel read.
-  uint8_t changes = 0;
+  uint16_t changes = 0;
   panel.addDay(markOf(dayEnd(11), 1440, 3, 104, 0), 0, &changes);
   statusText(panel, text, sizeof(text));
   CHECK_TEXT(text, "{\"st\":\"darkDay\",\"at\":1797321600,\"day\":1797321600,\"sun\":3,\"v\":10.4,\"w\":0,\"usual\":829}");
@@ -6627,10 +6733,14 @@ static void testWriteStatus() {
   statusText(longDrop, text, sizeof(text));
   CHECK_TEXT(text, "{\"st\":\"drop\",\"at\":1797840000,\"day\":1797840000,\"sun\":250,\"v\":19.2,\"w\":54.9,\"usual\":829}");
 
-  // The longest it gets.
-  const ClientPanel widest = widestPanel();
+  // The longest it gets without anything said from the profiles (testVerdictTexts() has the
+  // longest with).
+  ClientPanel widest = widestPanel();
+  widest.owed = OWED_DROP;
+  widest.verdicts = 0;
   statusText(widest, text, sizeof(text));
-  CHECK_TEXT(text, "{\"st\":\"noSun\",\"at\":4294967295,\"h\":65535,\"day\":4000000013,\"sun\":1440,\"v\":200,\"w\":6553.5,\"usual\":1440}");
+  CHECK_TEXT(text, "{\"st\":\"noSun\",\"at\":4294967295,\"h\":65535,\"day\":4000000013,\"sun\":1440,\"v\":200,\"w\":6553.5,\"usual\":1440,"
+                   "\"pk\":6553.5,\"lbl\":65535,\"bah\":5000,\"use\":1460,\"bk\":41}");
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -6993,7 +7103,7 @@ static void testAttentionTexts() {
 
   // A day without sun is one with under half an hour of it: the text gives the minutes when
   // there were any, per 24 hours covered, as the email alert of a dropping out does in hours.
-  uint8_t changes = 0;
+  uint16_t changes = 0;
   panel.addDay(markOf(dayEnd(11), 1440, 3, 104, 0), 0, &changes);
   CHECK(describeAttention(panel, text, sizeof(text)));
   CHECK_TEXT(text, "only 3 min of sun on the solar panel in the last day (it read 10.4 V at most)");
@@ -7096,7 +7206,7 @@ struct Site {
   uint32_t clock;       // UTC seconds, in step with the rig's millis
   unsigned texts;
   char lastText[SMS_TEXT_MAX];
-  uint8_t lastChanges;
+  uint16_t lastChanges;
 
   Site() : clock(kDay0), texts(0), lastChanges(0) {
     memset(&panel, 0, sizeof(panel));
@@ -7680,7 +7790,7 @@ static void testSunAtPollsThatStandForNoTime() {
   CHECK(readDayText(wire, dayEnd(1), &mark, &darkHours));
   ClientPanel panel;
   memset(&panel, 0, sizeof(panel));
-  uint8_t changes = 0;
+  uint16_t changes = 0;
   CHECK(panel.addDay(mark, darkHours, &changes));
   CHECK(panel.status() == STATUS_DARK_DAY);
   char line[ATTENTION_TEXT_MAX];
@@ -8038,6 +8148,4256 @@ static void testDroppingOutFromTheStart() {
   CHECK(shortly.usualSunMin == 600);
 }
 
+// ---------------------------------------------------------------------------------------------
+// The client: the last 24 hours by the half hour
+// ---------------------------------------------------------------------------------------------
+
+static const uint32_t kMidnight = 1796083200UL;  // 2026-12-01 00:00 UTC
+static const uint32_t kHalfSec = 1800UL;
+static const char *const kNoProfile = "------------------------------------------------";
+
+// A watch with a clock: millis and UTC seconds in step.
+struct ClockRig {
+  Watch watch;
+  uint32_t nowMs;
+  uint32_t epoch;
+  char text[SLOTS + 1];
+
+  explicit ClockRig(uint32_t startEpoch, uint32_t startMs = 5000UL) : nowMs(startMs), epoch(startEpoch) {
+    text[0] = '\0';
+  }
+
+  // The first poll after a start, which stands for no time.
+  void start(const Sample &s) { watch.addPoll(nowMs, s, epoch); }
+
+  // One poll, `sec` seconds after the one before.
+  void after(uint32_t sec, const Sample &s) {
+    nowMs += sec * 1000UL;
+    epoch += sec;
+    watch.addPoll(nowMs, s, epoch);
+  }
+
+  // Polls a minute apart until the clock reads `until`.
+  void runTo(uint32_t until, const Sample &s) {
+    while (epoch < until) {
+      after(60, s);
+    }
+  }
+
+  // The clock is set to `to` between two polls: the next poll, `sec` later, reads it.
+  void setClock(uint32_t to, uint32_t sec, const Sample &s) {
+    nowMs += sec * 1000UL;
+    epoch = to;
+    watch.addPoll(nowMs, s, epoch);
+  }
+
+  const Slots &slots() const { return watch.slots(); }
+  // Of the half hour `half` of the UTC day, among those held.
+  uint16_t seen(uint32_t half) const { return watch.slots().seenSec[half % SLOTS]; }
+  uint16_t sun(uint32_t half) const { return watch.slots().sunSec[half % SLOTS]; }
+  float wattSec(uint32_t half) const { return watch.slots().wattSec[half % SLOTS]; }
+
+  // The profile as the daily report has it, or "none" when no half hour is known.
+  const char *profile() {
+    float peakW = 0.0f;
+    float wattHours = 0.0f;
+    return profileOf(watch.slots(), text, &peakW, &wattHours) ? text : "none";
+  }
+};
+
+static bool emptySlots(const Slots &sl) {
+  for (uint8_t i = 0; i < SLOTS; ++i) {
+    if (sl.seenSec[i] != 0 || sl.sunSec[i] != 0 || sl.wattSec[i] != 0.0f) {
+      return false;
+    }
+  }
+  return sl.nowSeenSec == 0 && sl.nowSunSec == 0 && sl.nowWattSec == 0.0f;
+}
+
+static void testHalfHoursNeedAClock() {
+  // Without a clock (the client's is not set yet) the polls count for the day and for no half
+  // hour, and the daily report has no profile.
+  Rig rig;
+  rig.start(kSun);
+  rig.run(kSun, 120);
+  CHECK(rig.watch.today().seenSec == 7200 && rig.watch.today().sunSec == 7200);
+  CHECK(rig.watch.slots().hand == 0 && emptySlots(rig.watch.slots()));
+  char prof[SLOTS + 1];
+  float peakW = 1.0f;
+  float wattHours = 1.0f;
+  CHECK(!profileOf(rig.watch.slots(), prof, &peakW, &wattHours));
+  CHECK_TEXT(prof, kNoProfile);
+  CHECK(peakW == 0.0f && wattHours == 0.0f);
+  JsonDocument doc;
+  JsonObject obj = doc.to<JsonObject>();
+  CHECK(!writeProfile(rig.watch.slots(), obj));
+  CHECK(obj.size() == 0);
+
+  // A clock that is no time is none either.
+  const uint32_t kNoTimes[] = {0UL, 1UL, 1600000000UL, 4000000000UL, 0xFFFFFFFFUL};
+  for (size_t i = 0; i < sizeof(kNoTimes) / sizeof(kNoTimes[0]); ++i) {
+    Watch watch;
+    watch.addPoll(1000UL, kSun, kNoTimes[i]);
+    watch.addPoll(61000UL, kSun, kNoTimes[i]);
+    CHECK(watch.today().seenSec == 60);
+    CHECK(watch.slots().hand == 0 && emptySlots(watch.slots()));
+  }
+  // The first and the last second that are one.
+  const uint32_t kTimes[] = {1600000001UL, 3999999999UL};
+  for (size_t i = 0; i < sizeof(kTimes) / sizeof(kTimes[0]); ++i) {
+    Watch watch;
+    watch.addPoll(1000UL, kSun, kTimes[i] - 60UL);
+    watch.addPoll(61000UL, kSun, kTimes[i]);
+    CHECK(watch.slots().hand == kTimes[i] / kHalfSec);
+    CHECK(!emptySlots(watch.slots()));
+  }
+
+  // Once the clock is set, the polls go to their half hours. What came before is in the day's
+  // figures and in no half hour.
+  Watch late;
+  late.addPoll(1000UL, kSun, 0);
+  late.addPoll(61000UL, kSun, 0);
+  late.addPoll(121000UL, kSun, kMidnight + 600);
+  CHECK(late.today().seenSec == 120);
+  CHECK(late.slots().hand == kMidnight / kHalfSec && late.slots().nowSeenSec == 60);
+  // ... and when it is lost again, they stay where they are.
+  late.addPoll(181000UL, kSun, 0);
+  CHECK(late.today().seenSec == 180);
+  CHECK(late.slots().hand == kMidnight / kHalfSec && late.slots().nowSeenSec == 60);
+}
+
+static void testHalfHoursOfADay() {
+  // Polls a minute apart from midnight UTC: night, sun from 07:00 to 17:00, night.
+  ClockRig rig(kMidnight);
+  rig.start(kNight);
+  CHECK(rig.slots().hand == kMidnight / kHalfSec && emptySlots(rig.slots()));
+  for (uint32_t minute = 0; minute < 1440; ++minute) {
+    rig.after(60, healthyDay(minute));
+  }
+  // The last poll came at midnight to the second: it stands for the minute before, so the day's
+  // 48 half hours are all over and whole, and the one that is on has nothing yet.
+  CHECK(rig.epoch == kMidnight + kDaySec);
+  CHECK(rig.slots().hand == kMidnight / kHalfSec + 48);
+  CHECK(rig.slots().nowSeenSec == 0 && rig.slots().nowSunSec == 0 && rig.slots().nowWattSec == 0.0f);
+  const float kSunWattSec = 13.6f * 2.4f * 1800.0f;
+  for (uint32_t half = 0; half < SLOTS; ++half) {
+    const bool sun = half >= 14 && half < 34;
+    CHECK(rig.seen(half) == 1800);
+    CHECK(rig.sun(half) == (sun ? 1800 : 0));
+    // A half hour without sun holds no energy: the 0.03 A that the charge current reads at
+    // night never went into the battery.
+    CHECK(sun ? near(rig.wattSec(half), kSunWattSec, 1.0) : rig.wattSec(half) == 0.0f);
+  }
+  CHECK_TEXT(rig.profile(), "..............99999999999999999999..............");
+  char prof[SLOTS + 1];
+  float peakW = 0.0f;
+  float wattHours = 0.0f;
+  CHECK(profileOf(rig.slots(), prof, &peakW, &wattHours));
+  CHECK(near(peakW, 13.6 * 2.4, 1e-3));
+  // 10 hours of 32.64 W. The 0.38 W that the charge current reads through the 14 hours of the
+  // night count for nothing: with them the day would have 331.8 Wh.
+  CHECK(near(wattHours, 10.0 * 13.6 * 2.4, 0.01));
+  JsonDocument doc;
+  CHECK(writeProfile(rig.slots(), doc.to<JsonObject>()));
+  char json[160];
+  serializeJson(doc, json, sizeof(json));
+  CHECK_TEXT(json, "{\"wh\":326.4,\"pk\":32.6,\"prof\":\"..............99999999999999999999..............\"}");
+  // The day's figures are the same day, counted the other way.
+  CHECK(rig.watch.today().seenSec == kDaySec && rig.watch.today().sunSec == 36000);
+
+  // The half hour that is on is not in the profile, however far it has come: its place still
+  // has the half hour of a day before.
+  rig.runTo(kMidnight + kDaySec + 1740, kSun);
+  CHECK(rig.slots().hand == kMidnight / kHalfSec + 48);
+  CHECK(rig.slots().nowSeenSec == 1740 && rig.slots().nowSunSec == 1740);
+  CHECK(near(rig.slots().nowWattSec, 13.6 * 2.4 * 1740.0, 1.0));
+  CHECK(rig.seen(0) == 1800 && rig.sun(0) == 0);
+  CHECK_TEXT(rig.profile(), "..............99999999999999999999..............");
+  // When it is over it takes that place. The poll at 00:30:00 stands for its last minute.
+  rig.after(60, kSun);
+  CHECK(rig.slots().hand == kMidnight / kHalfSec + 49);
+  CHECK(rig.slots().nowSeenSec == 0 && rig.slots().nowSunSec == 0 && rig.slots().nowWattSec == 0.0f);
+  CHECK(rig.seen(0) == 1800 && rig.sun(0) == 1800 && near(rig.wattSec(0), kSunWattSec, 1.0));
+  CHECK_TEXT(rig.profile(), "9.............99999999999999999999..............");
+  // ... and the poll a second into the next half hour is of both.
+  rig.after(1, kNight);
+  rig.runTo(kMidnight + kDaySec + 3541, kNight);
+  rig.after(60, kNight);
+  CHECK(rig.epoch == kMidnight + kDaySec + 3601);
+  CHECK(rig.slots().hand == kMidnight / kHalfSec + 50);
+  CHECK(rig.seen(1) == 1800 && rig.slots().nowSeenSec == 1);  // its last 59 seconds are of this poll
+
+  // The daily report ends the day and leaves the half hours as they are.
+  const Slots before = rig.slots();
+  const Day day = rig.watch.finishDay(rig.nowMs);
+  CHECK(day.seenSec > kDaySec && rig.watch.today().seenSec == 0);
+  CHECK(memcmp(&before, &rig.slots(), sizeof(before)) == 0);
+}
+
+static void testAPollStandsForTheTimeBeforeIt() {
+  // Polls 50 minutes apart, as in a low-power state: the poll at 01:10 after one at 00:20 stands
+  // for the 10 minutes left of the first half hour, all of the second and 10 minutes of the third.
+  ClockRig rig(kMidnight + 1200);
+  rig.watch.setPollInterval(3000000UL);
+  rig.start(kSun);
+  rig.after(3000, kSun);
+  const uint32_t first = kMidnight / kHalfSec;
+  CHECK(rig.slots().hand == first + 2);
+  CHECK(rig.seen(0) == 600 && rig.sun(0) == 600);
+  CHECK(rig.seen(1) == 1800 && rig.sun(1) == 1800);
+  CHECK(rig.slots().nowSeenSec == 600 && rig.slots().nowSunSec == 600);
+  CHECK(near(rig.wattSec(0), 13.6 * 2.4 * 600.0, 0.5));
+  CHECK(near(rig.wattSec(1), 13.6 * 2.4 * 1800.0, 0.5));
+  CHECK(near(rig.slots().nowWattSec, 13.6 * 2.4 * 600.0, 0.5));
+  CHECK(rig.watch.today().seenSec == 3000);
+  // The next, without sun: the 20 minutes left of the third, and 30 of the fourth.
+  rig.after(3000, kNight);
+  CHECK(rig.slots().hand == first + 4);
+  CHECK(rig.seen(2) == 1800 && rig.sun(2) == 600);
+  CHECK(rig.seen(3) == 1800 && rig.sun(3) == 0);
+  CHECK(rig.slots().nowSeenSec == 0);
+  // The 20 minutes without sun add no energy to the third.
+  CHECK(near(rig.wattSec(2), 13.6 * 2.4 * 600.0, 0.5));
+  // The first half hour has 10 minutes, which is enough to be known. The third had sun for a
+  // third of it, the fourth none, and the fifth is the one that is on.
+  CHECK(strncmp(rig.profile(), "993.-", 5) == 0);
+
+  // Without the longer interval a poll stands for 15 minutes at most (STEP_CAP_MS), and one that
+  // comes later than that after the poll before it for no time at all: the hand moves on with
+  // the clock, and the half hours it passes have nothing.
+  ClockRig capped(kMidnight + 1200);
+  capped.start(kSun);
+  capped.after(3000, kSun);
+  CHECK(capped.slots().hand == first + 2);
+  CHECK(capped.seen(0) == 0 && capped.seen(1) == 0 && capped.slots().nowSeenSec == 0);
+  CHECK(capped.watch.today().seenSec == 0);
+  // 15 minutes to the second are still one poll's time: the 10 minutes of its own half hour and
+  // the last 5 of the one before.
+  ClockRig atCap(kMidnight + 1500);
+  atCap.start(kSun);
+  atCap.after(900, kSun);
+  CHECK(atCap.slots().hand == first + 1);
+  CHECK(atCap.seen(0) == 300 && atCap.sun(0) == 300 && atCap.slots().nowSeenSec == 600);
+  CHECK(atCap.watch.today().seenSec == 900);
+  // ... and a second more is a gap.
+  ClockRig overCap(kMidnight + 1500);
+  overCap.start(kSun);
+  overCap.after(901, kSun);
+  CHECK(overCap.slots().hand == first + 1);
+  CHECK(overCap.seen(0) == 0 && overCap.slots().nowSeenSec == 0 && overCap.watch.today().seenSec == 0);
+
+  // A poll that stands for longer than the half hours held: the day it is of is counted whole,
+  // the half hours take the last 24 hours of it and the one that is on its own part.
+  ClockRig far(kMidnight + 600);
+  far.watch.setPollInterval(100UL * 3600UL * 1000UL);
+  far.start(kSun);
+  far.after(30UL * 3600UL, kSun);
+  CHECK(far.watch.today().seenSec == 30UL * 3600UL);
+  CHECK(far.slots().hand == first + 60 && far.slots().nowSeenSec == 600);
+  for (uint32_t half = 0; half < SLOTS; ++half) {
+    CHECK(far.seen(half) == 1800 && far.sun(half) == 1800);
+  }
+  CHECK_TEXT(far.profile(), "999999999999999999999999999999999999999999999999");
+}
+
+static void testHalfHoursOfTheLastDay() {
+  // A day of sun around the clock, then a day without: each half hour of the first day stays
+  // until the same half hour of the second is over.
+  ClockRig rig(kMidnight);
+  rig.start(kSun);
+  rig.runTo(kMidnight + kDaySec, kSun);
+  CHECK_TEXT(rig.profile(), "999999999999999999999999999999999999999999999999");
+  rig.runTo(kMidnight + kDaySec + 12 * kHourSec, kNight);
+  CHECK_TEXT(rig.profile(), "........................999999999999999999999999");
+  CHECK(rig.seen(23) == 1800 && rig.sun(23) == 0 && rig.sun(24) == 1800);
+  rig.runTo(kMidnight + 2 * kDaySec, kNight);
+  CHECK_TEXT(rig.profile(), "................................................");
+  // The energy is that of the half hours held: none by now, as a poll without sun gives none.
+  char prof[SLOTS + 1];
+  float peakW = 1.0f;
+  float wattHours = 0.0f;
+  CHECK(profileOf(rig.slots(), prof, &peakW, &wattHours));
+  CHECK(peakW == 0.0f && wattHours == 0.0f);
+}
+
+static void testHalfHoursWithGaps() {
+  // The link is down from 10:00 to 13:00 (no poll succeeds). The poll at 13:00 comes later than a
+  // poll may stand for, so it stands for no time: the half hours from 10:00 to 13:00 have nothing.
+  ClockRig rig(kMidnight);
+  rig.start(kSun);
+  rig.runTo(kMidnight + 10 * kHourSec, kSun);
+  rig.after(3 * kHourSec, kSun);
+  CHECK(rig.slots().hand == kMidnight / kHalfSec + 26);
+  for (uint32_t half = 20; half < 26; ++half) {
+    CHECK(rig.seen(half) == 0 && rig.sun(half) == 0 && rig.wattSec(half) == 0.0f);
+  }
+  CHECK(rig.seen(19) == 1800 && rig.slots().nowSeenSec == 0);
+  CHECK_TEXT(rig.profile(), "99999999999999999999----------------------------");
+  // The polls after it count again, each for its minute.
+  rig.runTo(kMidnight + 13 * kHourSec + 1800, kSun);
+  CHECK(rig.seen(26) == 1800 && rig.sun(26) == 1800);
+  CHECK_TEXT(rig.profile(), "99999999999999999999------9---------------------");
+  // A half hour takes what the polls in it stand for and no more: 299 s, then 900 s of a poll that
+  // comes as late as a poll may, and nothing of the one that comes a second later than that.
+  ClockRig edge(kMidnight);
+  edge.start(kSun);
+  edge.after(299, kSun);
+  edge.after(900, kSun);  // 00:19:59
+  CHECK(edge.slots().nowSeenSec == 1199);
+  edge.after(901, kSun);  // 00:35:00: the half hour is over, with what it had
+  CHECK(edge.seen(0) == 1199 && edge.slots().nowSeenSec == 0);
+  // A half hour is known with 5 minutes of polls and not with a second less.
+  ClockRig thin(kMidnight + 1500);
+  thin.start(kSun);
+  thin.after(299, kSun);
+  thin.after(60, kSun);  // 00:30:59, 59 s into the next half hour
+  CHECK(thin.seen(0) == 300 && thin.slots().nowSeenSec == 59);
+  CHECK(strncmp(thin.profile(), "9-", 2) == 0);
+  ClockRig thinner(kMidnight + 1501);  // a second later
+  thinner.start(kSun);
+  thinner.after(299, kSun);
+  thinner.after(60, kSun);
+  CHECK(thinner.seen(0) == 299 && thinner.slots().nowSeenSec == 60);
+  CHECK_TEXT(thinner.profile(), "none");
+
+  // The client is off for about a day: of the half hours it held, only those of the last 24 hours
+  // stay.
+  ClockRig off(kMidnight + 600);
+  off.start(kSun);
+  off.runTo(kMidnight + 6 * kHourSec, kSun);
+  CHECK(off.seen(11) == 1800);
+  off.after(kDaySec - 1800, kSun);  // 05:30 the next day: the hand is 47 half hours on
+  CHECK(off.slots().hand == kMidnight / kHalfSec + 12 + 47);
+  // The one half hour still held is the last before the client went off. The poll that came
+  // back stands for no time, so the half hour before it has nothing either.
+  CHECK(off.seen(11) == 1800 && off.seen(12) == 0 && off.seen(10) == 0);
+  off.after(60, kSun);
+  CHECK(off.slots().nowSeenSec == 60);
+  off.after(kDaySec - 60, kSun);  // 05:30 the day after: 48 half hours on
+  CHECK(off.slots().hand == kMidnight / kHalfSec + 12 + 47 + 48);
+  CHECK(off.slots().nowSeenSec == 0);
+  // The half hour that was on when it went off again is the oldest of the 24 hours before the one
+  // that is on now: it is held with what it had, and nothing else is.
+  for (uint32_t half = 0; half < SLOTS; ++half) {
+    CHECK(off.seen(half) == (half == 11 ? 60 : 0) && off.sun(half) == (half == 11 ? 60 : 0));
+  }
+  CHECK(near(off.wattSec(11), 13.6 * 2.4 * 60.0, 0.1));
+  // Half an hour later it is not of the last 24 hours any more, and nothing is held.
+  off.after(1800, kSun);
+  CHECK(off.slots().hand == kMidnight / kHalfSec + 12 + 47 + 49);
+  CHECK(emptySlots(off.slots()));
+}
+
+static void testHalfHoursTurnWithoutAPoll() {
+  // A day of sun around the clock, then the link goes down at 10:00 of the next day and no poll
+  // comes any more. The daily report at 13:00 would show the sun of the day before at the places
+  // of 10:00 to 13:00, told a second time: the half hours held are still the 24 hours before the
+  // last poll.
+  ClockRig rig(kMidnight);
+  rig.start(kSun);
+  rig.runTo(kMidnight + kDaySec + 10 * kHourSec, kSun);
+  const uint32_t first = kMidnight / kHalfSec;
+  CHECK(rig.slots().hand == first + 48 + 20 && rig.slots().nowSeenSec == 0);
+  CHECK_TEXT(rig.profile(), "999999999999999999999999999999999999999999999999");
+  // Turned to the report's time they are the 24 hours before 13:00, with nothing where no poll came.
+  const State before = rig.watch.state();
+  CHECK(rig.watch.turnTo(kMidnight + kDaySec + 13 * kHourSec));
+  CHECK(rig.slots().hand == first + 48 + 26);
+  CHECK(rig.slots().nowSeenSec == 0 && rig.slots().nowSunSec == 0 && rig.slots().nowWattSec == 0.0f);
+  for (uint32_t half = 0; half < SLOTS; ++half) {
+    const bool down = half >= 20 && half < 26;
+    CHECK(rig.seen(half) == (down ? 0 : 1800) && rig.sun(half) == (down ? 0 : 1800));
+    CHECK(down ? rig.wattSec(half) == 0.0f : rig.wattSec(half) > 0.0f);
+  }
+  CHECK_TEXT(rig.profile(), "99999999999999999999------9999999999999999999999");
+  // Nothing else of the watch moves: the day's figures, the time without steady sun, what is owed.
+  const State &after = rig.watch.state();
+  CHECK(memcmp(&before.day, &after.day, sizeof(before.day)) == 0);
+  CHECK(before.darkSec == after.darkSec && before.sinceAlertSec == after.sinceAlertSec);
+  CHECK(before.windowSunSec == after.windowSunSec && before.windowMaxV == after.windowMaxV);
+  CHECK(before.alert == after.alert && memcmp(&before.owed, &after.owed, sizeof(before.owed)) == 0);
+  // A second turn to the same time, or to a later one in the same half hour, changes nothing.
+  const Slots turned = rig.slots();
+  CHECK(rig.watch.turnTo(kMidnight + kDaySec + 13 * kHourSec));
+  CHECK(rig.watch.turnTo(kMidnight + kDaySec + 13 * kHourSec + 1799));
+  CHECK(memcmp(&turned, &rig.slots(), sizeof(turned)) == 0);
+  // ... and a second later the next half hour is on, and the one before it had no poll.
+  CHECK(rig.watch.turnTo(kMidnight + kDaySec + 13 * kHourSec + 1800));
+  CHECK(rig.slots().hand == first + 48 + 27 && rig.seen(26) == 0);
+  CHECK_TEXT(rig.profile(), "99999999999999999999-------999999999999999999999");
+  // With no poll for a day from the last one, nothing is known of the last 24 hours.
+  CHECK(rig.watch.turnTo(kMidnight + 2 * kDaySec + 10 * kHourSec - 1));
+  CHECK_TEXT(rig.profile(), "-------------------9----------------------------");  // 09:30 to 10:00 is left
+  CHECK(rig.watch.turnTo(kMidnight + 2 * kDaySec + 10 * kHourSec));
+  CHECK_TEXT(rig.profile(), "none");
+  CHECK(rig.slots().hand == first + 96 + 20 && emptySlots(rig.slots()));
+
+  // The half hour that is on takes its place with what it has, when it is over and not before.
+  ClockRig part(kMidnight);
+  part.start(kSun);
+  part.runTo(kMidnight + 10 * kHourSec + 1200, kSun);  // 10:20
+  CHECK(part.slots().hand == first + 20 && part.slots().nowSeenSec == 1200);
+  CHECK(part.watch.turnTo(kMidnight + 10 * kHourSec + 1799));
+  CHECK(part.slots().hand == first + 20 && part.slots().nowSeenSec == 1200 && part.seen(20) == 0);
+  CHECK(part.watch.turnTo(kMidnight + 10 * kHourSec + 1800));
+  CHECK(part.slots().hand == first + 21 && part.slots().nowSeenSec == 0);
+  CHECK(part.seen(20) == 1200 && part.sun(20) == 1200);
+  CHECK(near(part.wattSec(20), 13.6 * 2.4 * 1200.0, 1.0));
+  // A poll that comes after the turn still stands for its time, in the half hours it is of: the one
+  // at 10:31, 11 minutes after the poll before it, adds ten minutes to the half hour that the turn
+  // put in its place, and a minute to the one that is on.
+  part.after(660, kNight);
+  CHECK(part.slots().hand == first + 21 && part.slots().nowSeenSec == 60 && part.slots().nowSunSec == 0);
+  CHECK(part.seen(20) == 1800 && part.sun(20) == 1200);
+  CHECK(part.watch.today().seenSec == 10 * kHourSec + 1860);
+
+  // A clock that is no time turns nothing, and says so: the client then sends no profile.
+  ClockRig unset(kMidnight);
+  unset.start(kSun);
+  unset.runTo(kMidnight + 10 * kHourSec, kSun);
+  const Slots held = unset.slots();
+  const uint32_t kNoTimes[] = {0UL, 1UL, 1600000000UL, 4000000000UL, 0xFFFFFFFFUL};
+  for (size_t i = 0; i < sizeof(kNoTimes) / sizeof(kNoTimes[0]); ++i) {
+    CHECK(!unset.watch.turnTo(kNoTimes[i]));
+    CHECK(memcmp(&held, &unset.slots(), sizeof(held)) == 0);
+  }
+  // The first and the last second that are one.
+  const uint32_t kTimes[] = {1600000001UL, 3999999999UL};
+  for (size_t i = 0; i < sizeof(kTimes) / sizeof(kTimes[0]); ++i) {
+    Watch watch;
+    CHECK(watch.turnTo(kTimes[i]));
+    CHECK(watch.slots().hand == kTimes[i] / kHalfSec && emptySlots(watch.slots()));
+  }
+
+  // A watch that never had a clock gets its hand from the turn, and still has no profile.
+  ClockRig fresh(kMidnight + 600);
+  CHECK(fresh.watch.slots().hand == 0);
+  CHECK(fresh.watch.turnTo(kMidnight + 600));
+  CHECK(fresh.slots().hand == first && emptySlots(fresh.slots()));
+  CHECK_TEXT(fresh.profile(), "none");
+  // ... and the polls go on from there.
+  fresh.start(kSun);
+  fresh.runTo(kMidnight + 1800, kSun);
+  CHECK(fresh.slots().hand == first + 1 && fresh.seen(0) == 1200);
+
+  // A clock set back by less than a day leaves the hand where it is, as it does at a poll, and one
+  // that is a day or more back, or more than a day on, leaves nothing held.
+  ClockRig back(kMidnight);
+  back.start(kSun);
+  back.runTo(kMidnight + 12 * kHourSec + 600, kSun);
+  const Slots noon = back.slots();
+  CHECK(back.watch.turnTo(kMidnight + 10 * kHourSec));
+  CHECK(back.watch.turnTo(kMidnight + 12 * kHourSec - 47 * kHalfSec));
+  CHECK(memcmp(&noon, &back.slots(), sizeof(noon)) == 0);
+  CHECK(back.watch.turnTo(kMidnight + 12 * kHourSec + 47 * kHalfSec));
+  CHECK(back.slots().hand == first + 24 + 47 && back.slots().nowSeenSec == 0);
+  CHECK(back.seen(24) == 600 && back.seen(23) == 1800 && back.seen(22) == 0);  // 11:30 to 12:10 is left
+  const uint32_t kJumps[] = {kMidnight + 12 * kHourSec - 48 * kHalfSec, kMidnight - 10 * kDaySec,
+                             kMidnight + 12 * kHourSec + 49 * kHalfSec, kMidnight + 400 * kDaySec};
+  for (size_t i = 0; i < sizeof(kJumps) / sizeof(kJumps[0]); ++i) {
+    ClockRig jump(kMidnight);
+    jump.start(kSun);
+    jump.runTo(kMidnight + 12 * kHourSec + 600, kSun);
+    CHECK(jump.watch.turnTo(kJumps[i]));
+    CHECK(jump.slots().hand == kJumps[i] / kHalfSec && emptySlots(jump.slots()));
+  }
+  // A day on, the half hour that was on is the oldest of the 24 hours before the one that is on
+  // now: it takes its place with what it has, as at a turn of less than a day, and is all that is
+  // left.
+  ClockRig dayOn(kMidnight);
+  dayOn.start(kSun);
+  dayOn.runTo(kMidnight + 12 * kHourSec + 600, kSun);
+  CHECK(dayOn.watch.turnTo(kMidnight + 12 * kHourSec + 48 * kHalfSec));
+  CHECK(dayOn.slots().hand == first + 24 + 48);
+  CHECK(dayOn.slots().nowSeenSec == 0 && dayOn.slots().nowSunSec == 0 && dayOn.slots().nowWattSec == 0.0f);
+  for (uint32_t half = 0; half < SLOTS; ++half) {
+    CHECK(dayOn.seen(half) == (half == 24 ? 600 : 0) && dayOn.sun(half) == (half == 24 ? 600 : 0));
+  }
+  CHECK(near(dayOn.wattSec(24), 13.6 * 2.4 * 600.0, 1.0));
+  CHECK_TEXT(dayOn.profile(), "------------------------9-----------------------");  // 12:00 to 12:10
+  // ... the same as when the clock gets there by way of the half hour before.
+  ClockRig twice(kMidnight);
+  twice.start(kSun);
+  twice.runTo(kMidnight + 12 * kHourSec + 600, kSun);
+  CHECK(twice.watch.turnTo(kMidnight + 12 * kHourSec + 47 * kHalfSec));
+  CHECK(twice.watch.turnTo(kMidnight + 12 * kHourSec + 48 * kHalfSec));
+  CHECK(memcmp(&dayOn.slots(), &twice.slots(), sizeof(Slots)) == 0);
+  // Half an hour later it is not of the last 24 hours any more.
+  CHECK(dayOn.watch.turnTo(kMidnight + 12 * kHourSec + 49 * kHalfSec));
+  CHECK(dayOn.slots().hand == first + 24 + 49 && emptySlots(dayOn.slots()));
+}
+
+static void testClockSetBack() {
+  // The clock is set back by two hours at 12:00:30. The hand stays where it was, and the polls go
+  // to the half hours of the new clock, on top of what those hold.
+  ClockRig rig(kMidnight);
+  rig.start(kSun);
+  rig.runTo(kMidnight + 12 * kHourSec, kSun);
+  rig.after(30, kSun);
+  const uint32_t hand = kMidnight / kHalfSec + 24;
+  CHECK(rig.slots().hand == hand && rig.slots().nowSeenSec == 30);
+  rig.setClock(kMidnight + 10 * kHourSec + 90, 60, kNight);  // 10:01:30
+  CHECK(rig.slots().hand == hand && rig.slots().nowSeenSec == 30);
+  CHECK(rig.seen(20) == 1860 && rig.sun(20) == 1800);
+  rig.runTo(kMidnight + 10 * kHourSec + 1830, kNight);  // 10:30:30
+  CHECK(rig.seen(20) == 1800 + 1770 && rig.seen(21) == 1800 + 30);
+  // Back at the hand's half hour, the polls go on in it.
+  rig.runTo(kMidnight + 12 * kHourSec + 30, kNight);
+  CHECK(rig.slots().hand == hand && rig.slots().nowSeenSec == 60);
+  rig.after(60, kNight);
+  CHECK(rig.slots().nowSeenSec == 120);
+  CHECK(rig.seen(23) == 3600 && rig.sun(23) == 1800);
+
+  // Set back by a day or more, or on by more than a day: nothing held is of the last 24 hours.
+  const uint32_t kJumps[] = {kMidnight - 12 * kHourSec, kMidnight - 10 * kDaySec,
+                             kMidnight + 36 * kHourSec + kHalfSec, kMidnight + 400 * kDaySec};
+  for (size_t i = 0; i < sizeof(kJumps) / sizeof(kJumps[0]); ++i) {
+    ClockRig jump(kMidnight);
+    jump.start(kSun);
+    jump.runTo(kMidnight + 12 * kHourSec, kSun);
+    jump.setClock(kJumps[i] + 600, 60, kSun);
+    CHECK(jump.slots().hand == (kJumps[i] + 600) / kHalfSec);
+    CHECK(jump.slots().nowSeenSec == 60);
+    for (uint32_t half = 0; half < SLOTS; ++half) {
+      CHECK(jump.seen(half) == 0 && jump.sun(half) == 0 && jump.wattSec(half) == 0.0f);
+    }
+  }
+  // 47 half hours back or on is still within them.
+  ClockRig back(kMidnight);
+  back.start(kSun);
+  back.runTo(kMidnight + 12 * kHourSec, kSun);
+  back.setClock(kMidnight + 12 * kHourSec - 47 * kHalfSec + 60, 60, kSun);
+  CHECK(back.slots().hand == kMidnight / kHalfSec + 24);
+  CHECK(back.seen(24 + 48 - 47) == 60 && back.seen(23) == 1800);
+  ClockRig on(kMidnight);
+  on.start(kSun);
+  on.runTo(kMidnight + 12 * kHourSec, kSun);
+  on.setClock(kMidnight + 12 * kHourSec + 47 * kHalfSec + 60, 60, kSun);
+  CHECK(on.slots().hand == kMidnight / kHalfSec + 24 + 47);
+  CHECK(on.slots().nowSeenSec == 60);
+  CHECK(on.seen(23) == 1800 && on.seen(22) == 0 && on.seen(24) == 0);  // 11:30 to 12:00 is the only one left
+  // On by a day, the half hour that was on is the oldest of them: it stays with what it had.
+  ClockRig dayOn(kMidnight);
+  dayOn.start(kSun);
+  dayOn.runTo(kMidnight + 12 * kHourSec, kSun);
+  dayOn.after(30, kSun);
+  dayOn.setClock(kMidnight + 12 * kHourSec + 48 * kHalfSec + 60, 60, kSun);
+  CHECK(dayOn.slots().hand == kMidnight / kHalfSec + 24 + 48);
+  CHECK(dayOn.slots().nowSeenSec == 60);
+  for (uint32_t half = 0; half < SLOTS; ++half) {
+    CHECK(dayOn.seen(half) == (half == 24 ? 30 : 0));  // 12:00 to 12:00:30 is the only one left
+  }
+}
+
+static void testHalfHourCounters() {
+  // The seconds of a half hour stop at 0xFFFF (they get there only with a clock that is set back
+  // again and again), with no more sun than polls.
+  State s;
+  memset(&s, 0, sizeof(s));
+  s.slots.hand = kMidnight / kHalfSec + 10;
+  s.slots.nowSeenSec = 65500;
+  s.slots.nowSunSec = 65490;
+  s.slots.seenSec[9] = 65500;
+  s.slots.sunSec[9] = 65490;
+  Watch watch;
+  watch.restore(s);
+  watch.addPoll(1000UL, kSun, kMidnight + 10 * kHalfSec + 100);
+  watch.addPoll(61000UL, kSun, kMidnight + 10 * kHalfSec + 160);
+  CHECK(watch.slots().nowSeenSec == 0xFFFF && watch.slots().nowSunSec == 0xFFFF);
+  watch.addPoll(121000UL, kSun, kMidnight + 9 * kHalfSec + 160);  // set back by half an hour
+  CHECK(watch.slots().seenSec[9] == 0xFFFF && watch.slots().sunSec[9] == 0xFFFF);
+  watch.addPoll(181000UL, kNight, kMidnight + 9 * kHalfSec + 220);
+  CHECK(watch.slots().seenSec[9] == 0xFFFF && watch.slots().sunSec[9] == 0xFFFF);
+
+  // A power no panel gives counts as the most one may give, so that the energy stays a number.
+  const Sample kWild[] = {sampleOf(1000.0f, 1100.0f, 1000.0f), sampleOf(3.0e38f, 3.0e38f, 10.0f)};
+  for (size_t i = 0; i < sizeof(kWild) / sizeof(kWild[0]); ++i) {
+    ClockRig rig(kMidnight + 60);
+    rig.start(kSun);
+    rig.after(60, kWild[i]);
+    CHECK(rig.slots().nowWattSec == WATTS_MAX * 60.0f);
+    rig.runTo(kMidnight + 1800, kSun);
+    char prof[SLOTS + 1];
+    float peakW = 0.0f;
+    float wattHours = 0.0f;
+    CHECK(profileOf(rig.slots(), prof, &peakW, &wattHours));
+    CHECK(isfinite(peakW) && isfinite(wattHours));
+    CHECK(near(wattHours, (WATTS_MAX * 60.0 + 13.6 * 2.4 * 1680.0) / 3600.0, 0.01));
+    // ... and the flash copy is one that is read back.
+    JsonDocument doc;
+    writeState(rig.watch, doc.to<JsonObject>());
+    Watch back;
+    CHECK(readState(doc.as<JsonObjectConst>(), &back));
+    CHECK(near(back.slots().wattSec[0], WATTS_MAX * 60.0 + 13.6 * 2.4 * 1680.0, 4.0));
+  }
+  // A reading below zero gives no power and takes none away.
+  ClockRig below(kMidnight + 60);
+  below.start(kSun);
+  below.after(60, sampleOf(13.0f, 18.0f, -5.0f));
+  below.after(60, sampleOf(-13.0f, 18.0f, 5.0f));
+  CHECK(below.slots().nowSeenSec == 120 && below.slots().nowWattSec == 0.0f);
+}
+
+// A half hour of `seenSec`, `sunSec` of them with sun, and a mean power of `watts` over the
+// time covered.
+static void setHalf(Slots *sl, uint8_t i, uint16_t seenSec, uint16_t sunSec, float watts) {
+  sl->seenSec[i] = seenSec;
+  sl->sunSec[i] = sunSec;
+  sl->wattSec[i] = watts * (float)seenSec;
+}
+
+static void profileText(const Slots &sl, char *out, size_t size) {
+  JsonDocument doc;
+  JsonObject obj = doc.to<JsonObject>();
+  if (!writeProfile(sl, obj)) {
+    snprintf(out, size, "none");
+    return;
+  }
+  serializeJson(doc, out, size);
+}
+
+// Writes a profile from half hours that are gone when it returns.
+static void profileOfLocalSlots(JsonObject out) {
+  Slots sl;
+  memset(&sl, 0, sizeof(sl));
+  for (uint8_t i = 0; i < SLOTS; ++i) {
+    setHalf(&sl, i, 1800, 1800, (float)(i + 1));
+  }
+  CHECK(writeProfile(sl, out));
+}
+
+static void scribbleOnTheStack() {
+  volatile char junk[2048];
+  for (size_t i = 0; i < sizeof(junk); ++i) {
+    junk[i] = 'X';
+  }
+  CHECK(junk[100] == 'X');
+}
+
+static void testProfileLevels() {
+  Slots sl;
+  memset(&sl, 0, sizeof(sl));
+  sl.hand = kMidnight / kHalfSec;
+  // Known with 300 s of polls, sun with 300 s of sun.
+  setHalf(&sl, 0, 299, 299, 100.0f);
+  setHalf(&sl, 1, 300, 299, 100.0f);
+  setHalf(&sl, 2, 300, 300, 100.0f);
+  setHalf(&sl, 3, 1800, 1800, 100.0f);
+  // The levels: the mean power in tenths of the best half hour's, rounded down.
+  setHalf(&sl, 4, 1800, 1800, 99.9f);
+  setHalf(&sl, 5, 1800, 1800, 90.0f);
+  setHalf(&sl, 6, 1800, 1800, 89.0f);
+  setHalf(&sl, 7, 1800, 1800, 50.0f);
+  setHalf(&sl, 8, 1800, 1800, 10.0f);
+  setHalf(&sl, 9, 1800, 1800, 9.0f);
+  setHalf(&sl, 10, 1800, 1800, 0.0f);  // sun and no power
+  // The mean is over the time covered by polls, not over the time with sun.
+  sl.seenSec[11] = 1800;
+  sl.sunSec[11] = 900;
+  sl.wattSec[11] = 100.0f * 900.0f;
+  // No sun, though a little went in (a charge current under the sun test's).
+  setHalf(&sl, 12, 1800, 0, 2.0f);
+  // The half hour that is on is not in it.
+  sl.nowSeenSec = 1800;
+  sl.nowSunSec = 1800;
+  sl.nowWattSec = 500.0f * 1800.0f;
+
+  char prof[SLOTS + 1];
+  float peakW = 0.0f;
+  float wattHours = 0.0f;
+  CHECK(profileOf(sl, prof, &peakW, &wattHours));
+  CHECK_TEXT(prof, "-.9999851005.-----------------------------------");
+  CHECK(near(peakW, 100.0, 1e-3));
+  // The energy is of every half hour held: with sun, without, and not known too.
+  CHECK(near(wattHours, 989720.0 / 3600.0, 0.01));
+  char json[160];
+  profileText(sl, json, sizeof(json));
+  CHECK_TEXT(json, "{\"wh\":274.9,\"pk\":100,\"prof\":\"-.9999851005.-----------------------------------\"}");
+
+  // Half hours that are known, none with sun: a profile all the same, with no best half hour.
+  Slots night;
+  memset(&night, 0, sizeof(night));
+  for (uint8_t i = 0; i < SLOTS; ++i) {
+    setHalf(&night, i, 1800, i == 5 ? 299 : 0, 1.0f);
+  }
+  profileText(night, json, sizeof(json));
+  CHECK_TEXT(json, "{\"wh\":24,\"pk\":0,\"prof\":\"................................................\"}");
+  // One half hour known is enough for one, ...
+  Slots one;
+  memset(&one, 0, sizeof(one));
+  setHalf(&one, 47, 300, 0, 0.0f);
+  profileText(one, json, sizeof(json));
+  CHECK_TEXT(json, "{\"wh\":0,\"pk\":0,\"prof\":\"-----------------------------------------------.\"}");
+  // ... and the half hour that is on is not: none is over yet.
+  Slots on;
+  memset(&on, 0, sizeof(on));
+  on.hand = kMidnight / kHalfSec;
+  on.nowSeenSec = 1740;
+  on.nowSunSec = 1740;
+  on.nowWattSec = 50000.0f;
+  profileText(on, json, sizeof(json));
+  CHECK_TEXT(json, "none");
+  // Sun and no power at all (a controller that does not charge): every level is 0.
+  Slots idle;
+  memset(&idle, 0, sizeof(idle));
+  for (uint8_t i = 20; i < 30; ++i) {
+    setHalf(&idle, i, 1800, 1800, 0.0f);
+  }
+  profileText(idle, json, sizeof(json));
+  CHECK_TEXT(json, "{\"wh\":0,\"pk\":0,\"prof\":\"--------------------0000000000------------------\"}");
+
+  // More than a panel may give: both figures stop at their limits.
+  Slots wild;
+  memset(&wild, 0, sizeof(wild));
+  for (uint8_t i = 0; i < SLOTS; ++i) {
+    wild.seenSec[i] = 1800;
+    wild.sunSec[i] = 1800;
+    wild.wattSec[i] = 1.0e9f;
+  }
+  profileText(wild, json, sizeof(json));
+  CHECK_TEXT(json, "{\"wh\":480000,\"pk\":20000,\"prof\":\"999999999999999999999999999999999999999999999999\"}");
+
+  // The characters are copied into the document: they are a local array of writeProfile().
+  JsonDocument doc;
+  profileOfLocalSlots(doc.to<JsonObject>());
+  scribbleOnTheStack();
+  serializeJson(doc, json, sizeof(json));
+  CHECK_TEXT(json, "{\"wh\":588,\"pk\":48,\"prof\":\"000011111222223333344445555566666777778888899999\"}");
+}
+
+static void testProfileSizes() {
+  // The profile in the daily report: the longest it can be, with its three keys.
+  Slots sl;
+  memset(&sl, 0, sizeof(sl));
+  size_t longest = 0;
+  const float kPeaks[] = {12345.6f, 19999.9f, 20000.0f, 9999.9f};
+  const float kEnergies[] = {123456.7f, 479999.9f, 480000.0f, 99999.9f};
+  for (size_t p = 0; p < 4; ++p) {
+    for (size_t e = 0; e < 4; ++e) {
+      // One half hour at the peak, and the rest of the energy over the others.
+      const double rest = ((double)kEnergies[e] * 3600.0 - (double)kPeaks[p] * 1800.0) / 47.0;
+      for (uint8_t i = 0; i < SLOTS; ++i) {
+        sl.seenSec[i] = 1800;
+        sl.sunSec[i] = 1800;
+        sl.wattSec[i] = i == 0 ? kPeaks[p] * 1800.0f : (float)rest;
+      }
+      JsonDocument doc;
+      CHECK(writeProfile(sl, doc.to<JsonObject>()));
+      const size_t length = measureJson(doc) - 2;  // without the braces around it
+      if (length > longest) longest = length;
+    }
+  }
+  CHECK(longest == 84);
+  // With the day's figures before it, in "panel": 96 for those at the most, with the use
+  // (testSizes()), a comma and these.
+  Day day;
+  memset(&day, 0, sizeof(day));
+  day.seenSec = 0xFFFFFFFFUL;
+  day.sunSec = 0xFFFFFFFFUL;
+  day.panelMaxV = 199.94f;
+  day.bestW = 19999.9f;
+  day.useSec = 0xFFFFFFFFUL;
+  day.useWattSec = 479999.9f * 3600.0f;
+  for (uint8_t i = 0; i < SLOTS; ++i) {
+    sl.wattSec[i] = i == 0 ? 12345.6f * 1800.0f : (float)((123456.7 * 3600.0 - 12345.6 * 1800.0) / 47.0);
+  }
+  JsonDocument both;
+  JsonObject panel = both["panel"].to<JsonObject>();
+  writeDay(day, true, 0xFFFFFFFFUL, panel);
+  CHECK(writeProfile(sl, panel));
+  CHECK(measureJson(both) - 2 == 96 + 1 + 84);
+  // A usual day's takes 78, after the 55 of the day's figures (66 with the use, testSizes()) and a
+  // comma.
+  ClockRig rig(kMidnight);
+  rig.start(kNight);
+  for (uint32_t minute = 0; minute < 1440; ++minute) {
+    rig.after(60, healthyDay(minute));
+  }
+  JsonDocument usual;
+  CHECK(writeProfile(rig.slots(), usual.to<JsonObject>()));
+  CHECK(measureJson(usual) - 2 == 78);
+}
+
+static void stateText(const Watch &watch, char *out, size_t size) {
+  JsonDocument doc;
+  writeState(watch, doc.to<JsonObject>());
+  CHECK(!doc.overflowed());
+  const size_t length = serializeJson(doc, out, size);
+  CHECK(length > 0 && length < size);
+}
+
+static bool readStateText(const char *json, Watch *watch) {
+  JsonDocument doc;
+  if (deserializeJson(doc, json) != DeserializationError::Ok) {
+    return false;
+  }
+  return readState(doc.as<JsonObjectConst>(), watch);
+}
+
+static void testStateWithHalfHours() {
+  // A day and a half of polls with a clock, the last of them 10 minutes into a half hour.
+  ClockRig rig(kMidnight);
+  rig.start(kNight);
+  for (uint32_t minute = 0; minute < 2170; ++minute) {
+    rig.after(60, healthyDay(minute % 1440));
+  }
+  const State before = rig.watch.state();
+  CHECK(before.slots.hand == kMidnight / kHalfSec + 72 && before.slots.nowSeenSec == 600);
+  char text[STATE_JSON_MAX + 1];
+  stateText(rig.watch, text, sizeof(text));
+  CHECK(strstr(text, "\"hand\":997896,\"sl\":[1800,0,0,") != nullptr);
+  CHECK(strstr(text, ",1800,1800,58752,") != nullptr);
+  // The half hour that is on comes last: 10 minutes of sun.
+  CHECK(strcmp(text + strlen(text) - 18, ",600,600,19584]}") == 0 || strstr(text, ",600,600,19584]}") != nullptr);
+  JsonDocument parsed;
+  CHECK(deserializeJson(parsed, text) == DeserializationError::Ok);
+  CHECK(parsed["sl"].as<JsonArrayConst>().size() == 147);
+
+  Watch restored;
+  CHECK(readStateText(text, &restored));
+  CHECK(sameState(restored.state(), before));
+  // What is read back writes the same copy again.
+  char again[STATE_JSON_MAX + 1];
+  stateText(restored, again, sizeof(again));
+  CHECK_TEXT(again, text);
+
+  // After the restart the first poll stands for no time, and the hand moves on from where it
+  // was: the half hour that was on takes its place with what it had, and those the client was
+  // off for have nothing.
+  restored.addPoll(777000UL, kSun, rig.epoch + 2 * kHourSec);  // 14:10
+  const Slots &sl = restored.slots();
+  CHECK(sl.hand == kMidnight / kHalfSec + 76 && sl.nowSeenSec == 0);
+  CHECK(sl.seenSec[24] == 600 && sl.sunSec[24] == 600 && near(sl.wattSec[24], 19584.0, 0.51));
+  CHECK(sl.seenSec[25] == 0 && sl.seenSec[26] == 0 && sl.seenSec[27] == 0);
+  CHECK(sl.seenSec[23] == 1800 && sl.seenSec[28] == 1800);  // 28: yesterday's 14:00 to 14:30, until this one is over
+  restored.addPoll(837000UL, kSun, rig.epoch + 2 * kHourSec + 60);
+  CHECK(restored.slots().nowSeenSec == 60);
+
+  // Without a clock the copy has no half hours, ...
+  Rig plain;
+  plain.start(kNight);
+  plain.run(kSun, 30);
+  stateText(plain.watch, text, sizeof(text));
+  CHECK(strstr(text, "hand") == nullptr && strstr(text, "sl") == nullptr);
+  // ... and a watch that reads one has none: it takes the place of all the watch held.
+  Watch had = rig.watch;
+  CHECK(had.slots().hand != 0);
+  CHECK(readStateText(text, &had));
+  CHECK(had.slots().hand == 0 && emptySlots(had.slots()));
+  CHECK(sameState(had.state(), plain.watch.state()));
+  // So is a copy that the firmware before the half hours wrote.
+  Watch old;
+  CHECK(readStateText("{\"ver\":1,\"seen\":7200,\"sun\":3600,\"vMax\":18.5,\"wMax\":32.64,\"dark\":3600,\"al\":0,"
+                      "\"rep\":0,\"dV\":0,\"dSun\":0}",
+                      &old));
+  CHECK(old.today().seenSec == 7200 && old.darkSec() == 3600);
+  CHECK(old.slots().hand == 0 && emptySlots(old.slots()));
+}
+
+// The flash copy of a watch with half hours, with one member set to `value` (JSON) or, for a
+// null `value`, taken out; `index` >= 0 sets that number of "sl" instead.
+static bool readChangedState(const char *text, const char *key, int index, const char *value, const Watch &from) {
+  JsonDocument doc;
+  CHECK(deserializeJson(doc, text) == DeserializationError::Ok);
+  if (value == nullptr) {
+    doc.remove(key);
+  } else {
+    JsonDocument val;
+    CHECK(deserializeJson(val, value) == DeserializationError::Ok);
+    if (index >= 0) {
+      doc[key][index] = val.as<JsonVariantConst>();
+    } else {
+      doc[key] = val.as<JsonVariantConst>();
+    }
+  }
+  Watch watch = from;
+  const bool read = readState(doc.as<JsonObjectConst>(), &watch);
+  if (!read) {
+    // Refused: the watch is as it was.
+    CHECK(sameState(watch.state(), from.state()));
+  }
+  return read;
+}
+
+static void testStateWithHalfHoursRejects() {
+  ClockRig rig(kMidnight);
+  rig.start(kNight);
+  for (uint32_t minute = 0; minute < 730; ++minute) {
+    rig.after(60, healthyDay(minute));
+  }
+  Watch other;  // what a refused copy must leave alone
+  other.addPoll(1000UL, kSun, kMidnight + 5 * kDaySec);
+  other.addPoll(61000UL, kSun, kMidnight + 5 * kDaySec + 60);
+  char text[STATE_JSON_MAX + 1];
+  stateText(rig.watch, text, sizeof(text));
+  CHECK(readChangedState(text, "seen", -1, "43800", other));  // as it is: read
+
+  // The hand and the half hours come together.
+  CHECK(!readChangedState(text, "hand", -1, nullptr, other));
+  CHECK(!readChangedState(text, "sl", -1, nullptr, other));
+  // The hand is a half hour of a time.
+  CHECK(!readChangedState(text, "hand", -1, "0", other));
+  CHECK(!readChangedState(text, "hand", -1, "888888", other));
+  CHECK(readChangedState(text, "hand", -1, "888889", other));
+  CHECK(readChangedState(text, "hand", -1, "2222222", other));
+  CHECK(!readChangedState(text, "hand", -1, "2222223", other));
+  CHECK(!readChangedState(text, "hand", -1, "-997896", other));
+  CHECK(!readChangedState(text, "hand", -1, "997896.5", other));
+  CHECK(!readChangedState(text, "hand", -1, "\"997896\"", other));
+  CHECK(!readChangedState(text, "hand", -1, "4294967296", other));
+  // Three numbers for each of the half hours held and for the one that is on.
+  CHECK(!readChangedState(text, "sl", -1, "[]", other));
+  CHECK(!readChangedState(text, "sl", -1, "7", other));
+  CHECK(!readChangedState(text, "sl", -1, "\"1800,0,691\"", other));
+  {
+    JsonDocument doc;
+    CHECK(deserializeJson(doc, text) == DeserializationError::Ok);
+    JsonArray sl = doc["sl"].as<JsonArray>();
+    Watch watch = other;
+    sl.add(0);
+    CHECK(sl.size() == 148 && !readState(doc.as<JsonObjectConst>(), &watch));
+    sl.add(0);
+    sl.add(0);
+    CHECK(sl.size() == 150 && !readState(doc.as<JsonObjectConst>(), &watch));
+    for (int i = 0; i < 4; ++i) sl.remove(sl.size() - 1);
+    CHECK(sl.size() == 146 && !readState(doc.as<JsonObjectConst>(), &watch));
+    sl.remove(sl.size() - 1);
+    sl.remove(sl.size() - 1);
+    CHECK(sl.size() == 144 && !readState(doc.as<JsonObjectConst>(), &watch));  // as without the one that is on
+    CHECK(sameState(watch.state(), other.state()));
+  }
+  // The numbers of a half hour: the 15th, which had sun (07:00 to 07:30), and the last, which is on.
+  const int kTriples[] = {14 * 3, 48 * 3};
+  for (size_t t = 0; t < 2; ++t) {
+    const int at = kTriples[t];
+    CHECK(readChangedState(text, "sl", at, "65535", other));
+    CHECK(!readChangedState(text, "sl", at, "65536", other));
+    CHECK(!readChangedState(text, "sl", at, "-1", other));
+    CHECK(!readChangedState(text, "sl", at, "1800.5", other));
+    CHECK(!readChangedState(text, "sl", at, "\"1800\"", other));
+    CHECK(!readChangedState(text, "sl", at, "null", other));
+    CHECK(!readChangedState(text, "sl", at + 1, "65536", other));
+    CHECK(!readChangedState(text, "sl", at + 1, "-1", other));
+    CHECK(!readChangedState(text, "sl", at + 1, "0.5", other));
+    CHECK(!readChangedState(text, "sl", at + 2, "-1", other));
+    CHECK(!readChangedState(text, "sl", at + 2, "4294967296", other));
+    CHECK(!readChangedState(text, "sl", at + 2, "58752.5", other));
+    CHECK(!readChangedState(text, "sl", at + 2, "true", other));
+  }
+  // No more sun than polls: the 15th half hour has 1800 s of both.
+  CHECK(readChangedState(text, "sl", 14 * 3 + 1, "1800", other));
+  CHECK(!readChangedState(text, "sl", 14 * 3 + 1, "1801", other));
+  CHECK(!readChangedState(text, "sl", 14 * 3, "1799", other));
+  // No more power than a panel may give for the seconds covered: 20 kW for 1800 s.
+  CHECK(readChangedState(text, "sl", 14 * 3 + 2, "36000000", other));
+  CHECK(!readChangedState(text, "sl", 14 * 3 + 2, "36000001", other));
+  // ... and the same of the half hour that is on, which has 600 s by now (12:10).
+  CHECK(readChangedState(text, "sl", 48 * 3 + 1, "600", other));
+  CHECK(!readChangedState(text, "sl", 48 * 3 + 1, "601", other));
+  CHECK(readChangedState(text, "sl", 48 * 3 + 2, "12000000", other));
+  CHECK(!readChangedState(text, "sl", 48 * 3 + 2, "12000001", other));
+  // A half hour without polls has neither sun nor energy.
+  CHECK(!readChangedState(text, "sl", 30 * 3 + 1, "1", other));
+  CHECK(!readChangedState(text, "sl", 30 * 3 + 2, "1", other));
+}
+
+static void testStateSizes() {
+  // The flash copy at its longest: every counter and every half hour at its limit, the day's use
+  // too, and the sun's return still to be told, with the three readings of the poll that brought
+  // it back, each as long as writeReading() makes one.
+  State s;
+  memset(&s, 0, sizeof(s));
+  s.day.seenSec = 0xFFFFFFFFUL;
+  s.day.sunSec = 0xFFFFFFFFUL;
+  s.day.useSec = 0xFFFFFFFFUL;
+  s.day.useWattSec = 3.0e38f;  // more than is kept: 32 bits
+  s.day.panelMaxV = 199.99f;
+  s.day.bestW = 19999.99f;
+  s.darkSec = 0xFFFFFFFFUL;
+  s.sinceAlertSec = 0xFFFFFFFFUL;
+  s.windowSunSec = 0xFFFFFFFFUL;
+  s.windowMaxV = 199.99f;
+  s.alert = false;  // the sun's return is owed with the alarm off (readState())
+  s.owed.event = EVENT_BACK;
+  s.owed.darkSec = 0xFFFFFFFFUL;
+  s.owed.panelMaxV = 199.99f;
+  s.owed.sunSec = 0xFFFFFFFFUL;
+  s.owed.back = sampleOf(199.99f, 199.99f, 199.99f);
+  s.slots.hand = 2222222UL;
+  for (uint8_t i = 0; i < SLOTS; ++i) {
+    s.slots.seenSec[i] = 0xFFFF;
+    s.slots.sunSec[i] = 0xFFFF;
+    s.slots.wattSec[i] = 3.0e9f;  // more than is kept: 20 kW for 65535 s
+  }
+  s.slots.nowSeenSec = 0xFFFF;
+  s.slots.nowSunSec = 0xFFFF;
+  s.slots.nowWattSec = 3.0e38f;
+  Watch watch;
+  watch.restore(s);
+  JsonDocument doc;
+  writeState(watch, doc.to<JsonObject>());
+  CHECK(!doc.overflowed());
+  CHECK(measureJson(doc) == 1423);
+  CHECK(measureJson(doc) <= STATE_JSON_MAX);
+  char text[STATE_JSON_MAX + 1];
+  CHECK(serializeJson(doc, text, sizeof(text)) == 1423);
+  CHECK(strstr(text, ",\"wMax\":19999.99,\"use\":4294967295,\"useS\":4294967295,\"dark\":4294967295,") != nullptr);
+  CHECK(strstr(text, ",\"ev\":3,\"evD\":4294967295,\"evV\":199.99,\"evS\":4294967295,\"evB\":199.99,"
+                     "\"evA\":199.99,\"evI\":199.99,\"hand\":2222222,"
+                     "\"sl\":[65535,65535,1310700000,65535,65535,1310700000,") != nullptr);
+  CHECK(strcmp(text + strlen(text) - 25, ",65535,65535,1310700000]}") == 0);
+  Watch back;
+  CHECK(readStateText(text, &back));
+  CHECK(back.owed().event == EVENT_BACK && near(back.owed().back.batteryVolts, 199.99, 1e-3) &&
+        near(back.owed().back.panelVolts, 199.99, 1e-3) && near(back.owed().back.chargeAmps, 199.99, 1e-3));
+  CHECK(back.slots().hand == 2222222UL && back.slots().nowSeenSec == 0xFFFF);
+  CHECK(back.slots().wattSec[47] == 1310700000.0f && back.slots().nowWattSec == 1310700000.0f);
+  CHECK(back.today().useSec == 0xFFFFFFFFUL && back.today().useWattSec == 4294967295.0f);
+  // An alarm or a repeat still to be told has the same figures without the readings: 39
+  // characters fewer.
+  s.alert = true;
+  s.owed.event = EVENT_STILL_DARK;
+  watch.restore(s);
+  JsonDocument alarmDoc;
+  writeState(watch, alarmDoc.to<JsonObject>());
+  CHECK(!alarmDoc.overflowed());
+  CHECK(measureJson(alarmDoc) == 1384);
+  CHECK(readState(alarmDoc.as<JsonObjectConst>(), &back));
+  CHECK(back.owed().event == EVENT_STILL_DARK && back.slots().hand == 2222222UL);
+  // A usual copy, of a client that has run a day with its clock set, is about 700 characters.
+  ClockRig rig(kMidnight);
+  rig.start(kNight);
+  for (uint32_t minute = 0; minute < 1450; ++minute) {
+    rig.after(60, healthyDay(minute % 1440));
+  }
+  JsonDocument usual;
+  writeState(rig.watch, usual.to<JsonObject>());
+  CHECK(measureJson(usual) == 704);
+}
+
+#include "use_client.inc"
+
+// ---------------------------------------------------------------------------------------------
+// The server: a day's profile
+// ---------------------------------------------------------------------------------------------
+
+// A profile with `fill` at every half hour but for `levels`, which run on from half hour `first`,
+// around the clock.
+static const char *makeProfile(char *out, char fill, uint8_t first, const char *levels) {
+  memset(out, fill, SLOTS);
+  out[SLOTS] = '\0';
+  for (size_t k = 0; levels[k] != '\0'; ++k) {
+    out[(first + k) % SLOTS] = levels[k];
+  }
+  return out;
+}
+
+static void testDayProfile() {
+  // A day with nothing in it has no profile.
+  DayMark m = markOf(dayEnd(0), 1440, 600);
+  CHECK(!hasProfile(m) && !profiled(m));
+  for (uint8_t slot = 0; slot < SLOTS; ++slot) {
+    CHECK(levelAt(m, slot) == LEVEL_UNKNOWN);
+  }
+  char text[SLOTS + 1];
+  memset(text, 'x', sizeof(text));
+  profileText(m, text);
+  CHECK_TEXT(text, "");
+
+  // Every level at every half hour, and its neighbours stay as they are.
+  const int8_t kLevels[] = {LEVEL_UNKNOWN, LEVEL_NO_SUN, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9};
+  for (uint8_t slot = 0; slot < SLOTS; ++slot) {
+    for (size_t l = 0; l < sizeof(kLevels); ++l) {
+      for (uint8_t other = 0; other < SLOTS; ++other) {
+        setLevel(&m, other, 5);
+      }
+      setLevel(&m, slot, kLevels[l]);
+      bool others = true;
+      for (uint8_t other = 0; other < SLOTS; ++other) {
+        others = others && (other == slot || levelAt(m, other) == 5);
+      }
+      CHECK(levelAt(m, slot) == kLevels[l] && others);
+    }
+  }
+  // What is no level is kept as not known, and so is read what no level writes.
+  const int8_t kNoLevels[] = {10, 11, 12, 127, -3, -128};
+  for (size_t l = 0; l < sizeof(kNoLevels); ++l) {
+    setLevel(&m, 7, 5);
+    setLevel(&m, 7, kNoLevels[l]);
+    CHECK(levelAt(m, 7) == LEVEL_UNKNOWN && levelAt(m, 6) == 5 && levelAt(m, 8) == 5);
+  }
+  m.prof[0] = 0xFC;
+  m.prof[1] = 0xDE;
+  CHECK(levelAt(m, 0) == LEVEL_UNKNOWN && levelAt(m, 1) == LEVEL_UNKNOWN);
+  CHECK(levelAt(m, 2) == LEVEL_UNKNOWN && levelAt(m, 3) == LEVEL_UNKNOWN);
+
+  // A level as its character, and back.
+  for (size_t l = 0; l < sizeof(kLevels); ++l) {
+    int8_t back = 99;
+    CHECK(charLevel(levelChar(kLevels[l]), &back) && back == kLevels[l]);
+  }
+  CHECK(levelChar(LEVEL_UNKNOWN) == '-' && levelChar(LEVEL_NO_SUN) == '.' && levelChar(0) == '0' && levelChar(9) == '9');
+  CHECK(levelChar(10) == '-' && levelChar(-3) == '-');
+  const char kNoChars[] = {' ', '/', ':', 'a', 'x', '+', ',', '_', '\0', '\n'};
+  for (size_t c = 0; c < sizeof(kNoChars); ++c) {
+    int8_t level = 99;
+    CHECK(!charLevel(kNoChars[c], &level));
+  }
+
+  // A profile as the daily report has it.
+  m = markOf(dayEnd(0), 1440, 600);
+  CHECK(setProfile(&m, kHillProfile, 326, 332));
+  CHECK(hasProfile(m) && profiled(m) && m.peakWTenths == 326 && m.wattHours == 332);
+  profileText(m, text);
+  CHECK_TEXT(text, kHillProfile);
+  CHECK(levelAt(m, 15) == LEVEL_NO_SUN && levelAt(m, 16) == 0 && levelAt(m, 25) == 9);
+  CHECK(levelAt(m, 34) == 0 && levelAt(m, 35) == LEVEL_NO_SUN && levelAt(m, 47) == LEVEL_NO_SUN);
+  // The day's other figures are left alone.
+  CHECK(m.end == dayEnd(0) && m.seenMin == 1440 && m.sunMin == 600 && m.maxVTenths == 192 && m.bestWTenths == 549);
+  char mixed[SLOTS + 1];
+  CHECK(setProfile(&m, makeProfile(mixed, '-', 40, "..0123456789.."), 65535, 65535));
+  profileText(m, text);
+  CHECK_TEXT(text, "6789..----------------------------------..012345");
+  CHECK(m.peakWTenths == 65535 && m.wattHours == 65535);
+
+  // What is no profile is refused, and the day is left without one: the one it had is gone too.
+  char longer[SLOTS + 2];
+  memset(longer, '.', SLOTS + 1);
+  longer[SLOTS + 1] = '\0';
+  char shorter[SLOTS];
+  memset(shorter, '.', SLOTS - 1);
+  shorter[SLOTS - 1] = '\0';
+  char letter[SLOTS + 1];
+  makeProfile(letter, '.', 20, "0123x56");
+  char space[SLOTS + 1];
+  makeProfile(space, '.', 47, " ");
+  const char *const kNoProfiles[] = {nullptr, "", "9", shorter, longer, letter, space, kNoProfile};
+  for (size_t i = 0; i < sizeof(kNoProfiles) / sizeof(kNoProfiles[0]); ++i) {
+    CHECK(setProfile(&m, kHillProfile, 326, 332));
+    CHECK(!setProfile(&m, kNoProfiles[i], 326, 332));
+    CHECK(!hasProfile(m) && !profiled(m) && m.peakWTenths == 0 && m.wattHours == 0);
+    CHECK(m.end == dayEnd(0) && m.seenMin == 1440 && m.sunMin == 600 && m.maxVTenths == 192 && m.bestWTenths == 549);
+  }
+  // A best half hour and no half hour with sun do not go together. Without one, a profile with
+  // no sun in it is one: a day without sun.
+  const char *const kNightOnly = "................................................";
+  CHECK(!setProfile(&m, kNightOnly, 1, 0));
+  CHECK(!hasProfile(m));
+  CHECK(setProfile(&m, kNightOnly, 0, 9));
+  CHECK(hasProfile(m) && !profiled(m) && m.wattHours == 9);
+  // Sun and no power is a profile too. It says nothing of the panel.
+  CHECK(setProfile(&m, "--------------------0000000000------------------", 0, 0));
+  CHECK(hasProfile(m) && !profiled(m));
+  // One half hour known is enough.
+  CHECK(setProfile(&m, "-----------------------------------------------.", 0, 0));
+  CHECK(hasProfile(m) && !profiled(m) && levelAt(m, 47) == LEVEL_NO_SUN && levelAt(m, 46) == LEVEL_UNKNOWN);
+  CHECK(setProfile(&m, "9-----------------------------------------------", 1, 0));
+  CHECK(hasProfile(m) && profiled(m));
+  clearProfile(&m);
+  CHECK(!hasProfile(m) && !profiled(m) && m.peakWTenths == 0 && m.wattHours == 0);
+  profileText(m, text);
+  CHECK_TEXT(text, "");
+}
+
+// The day of a daily report with `extra` after its figures.
+static bool readDayWith(const char *extra, DayMark *mark) {
+  char json[320];
+  snprintf(json, sizeof(json), "{\"seen\":1440,\"sun\":600,\"vMax\":19.2,\"wMax\":54.9%s}", extra);
+  uint16_t darkHours = 0;
+  return readDayText(json, dayEnd(1), mark, &darkHours);
+}
+
+static void testReadDayWithProfile() {
+  DayMark m;
+  memset(&m, 0x55, sizeof(m));
+  char text[SLOTS + 1];
+  CHECK(readDayWith(",\"wh\":331.8,\"pk\":32.6,\"prof\":\"................0123456789876543210.............\"", &m));
+  CHECK(m.end == dayEnd(1) && m.seenMin == 1440 && m.sunMin == 600 && m.maxVTenths == 192 && m.bestWTenths == 549);
+  CHECK(m.peakWTenths == 326 && m.wattHours == 332 && hasProfile(m));
+  profileText(m, text);
+  CHECK_TEXT(text, kHillProfile);
+  // The best half hour to a tenth of a watt, the energy to a watt-hour.
+  CHECK(readDayWith(",\"wh\":331.4,\"pk\":32.64,\"prof\":\"................0123456789876543210.............\"", &m));
+  CHECK(m.peakWTenths == 326 && m.wattHours == 331);
+  CHECK(readDayWith(",\"wh\":331.6,\"pk\":32.66,\"prof\":\"................0123456789876543210.............\"", &m));
+  CHECK(m.peakWTenths == 327 && m.wattHours == 332);
+  CHECK(readDayWith(",\"wh\":0,\"pk\":0.04,\"prof\":\"................0123456789876543210.............\"", &m));
+  CHECK(m.peakWTenths == 0 && m.wattHours == 0 && hasProfile(m) && !profiled(m));
+  // Both stop at what the day keeps.
+  CHECK(readDayWith(",\"wh\":480000,\"pk\":20000,\"prof\":\"................0123456789876543210.............\"", &m));
+  CHECK(m.peakWTenths == 65535 && m.wattHours == 65535);
+  CHECK(readDayWith(",\"wh\":65534.4,\"pk\":6553.44,\"prof\":\"................0123456789876543210.............\"", &m));
+  CHECK(m.peakWTenths == 65534 && m.wattHours == 65534);
+  // A day without sun.
+  CHECK(readDayWith(",\"wh\":9.2,\"pk\":0,\"prof\":\"................................................\"", &m));
+  CHECK(hasProfile(m) && !profiled(m) && m.wattHours == 9);
+
+  // A day whose profile is not one this version reads is taken all the same, without it.
+  const char *const kRefused[] = {
+      "",
+      ",\"wh\":331.8,\"pk\":32.6",
+      ",\"pk\":32.6,\"prof\":\"................0123456789876543210.............\"",
+      ",\"wh\":331.8,\"prof\":\"................0123456789876543210.............\"",
+      ",\"wh\":-1,\"pk\":32.6,\"prof\":\"................0123456789876543210.............\"",
+      ",\"wh\":480000.5,\"pk\":32.6,\"prof\":\"................0123456789876543210.............\"",
+      ",\"wh\":\"331.8\",\"pk\":32.6,\"prof\":\"................0123456789876543210.............\"",
+      ",\"wh\":331.8,\"pk\":-0.1,\"prof\":\"................0123456789876543210.............\"",
+      ",\"wh\":331.8,\"pk\":20000.5,\"prof\":\"................0123456789876543210.............\"",
+      ",\"wh\":331.8,\"pk\":null,\"prof\":\"................0123456789876543210.............\"",
+      ",\"wh\":331.8,\"pk\":32.6,\"prof\":48",
+      ",\"wh\":331.8,\"pk\":32.6,\"prof\":[\"................0123456789876543210.............\"]",
+      ",\"wh\":331.8,\"pk\":32.6,\"prof\":\"...............0123456789876543210.............\"",
+      ",\"wh\":331.8,\"pk\":32.6,\"prof\":\".................0123456789876543210.............\"",
+      ",\"wh\":331.8,\"pk\":32.6,\"prof\":\"................0123456789x76543210.............\"",
+      ",\"wh\":331.8,\"pk\":32.6,\"prof\":\"------------------------------------------------\"",
+      ",\"wh\":331.8,\"pk\":32.6,\"prof\":\"................................................\"",
+  };
+  for (size_t i = 0; i < sizeof(kRefused) / sizeof(kRefused[0]); ++i) {
+    memset(&m, 0x55, sizeof(m));
+    CHECK(readDayWith(kRefused[i], &m));
+    CHECK(m.seenMin == 1440 && m.sunMin == 600 && m.maxVTenths == 192 && m.bestWTenths == 549);
+    CHECK(!hasProfile(m) && m.peakWTenths == 0 && m.wattHours == 0);
+  }
+  // A profile is no day by itself.
+  uint16_t darkHours = 0;
+  CHECK(!readDayText("{\"wh\":331.8,\"pk\":32.6,\"prof\":\"................0123456789876543210.............\"}", dayEnd(1),
+                     &m, &darkHours));
+  // readProfile() by itself: what the day had is gone when the report has none.
+  CHECK(setProfile(&m, kHillProfile, 326, 332));
+  JsonDocument none;
+  none["seen"] = 1440;
+  CHECK(!readProfile(none.as<JsonObjectConst>(), &m));
+  CHECK(!hasProfile(m) && m.peakWTenths == 0 && m.wattHours == 0);
+}
+
+// ---------------------------------------------------------------------------------------------
+// The server: the shape of a day
+// ---------------------------------------------------------------------------------------------
+
+// The half hours of a profile with sun, as bits.
+static uint64_t sunBits(const char *prof) {
+  uint64_t bits = 0;
+  for (uint8_t i = 0; i < SLOTS; ++i) {
+    if (prof[i] >= '0' && prof[i] <= '9') {
+      bits |= 1ULL << i;
+    }
+  }
+  return bits;
+}
+
+static void testSunSpan() {
+  uint8_t first = 99;
+  // No sun at all, or sun around the clock: no sun's time to speak of.
+  CHECK(sunSpan(0, &first) == 0 && first == 0);
+  first = 99;
+  CHECK(sunSpan((1ULL << SLOTS) - 1ULL, &first) == 0 && first == 0);
+  // Bits beyond the day's half hours are not looked at.
+  CHECK(sunSpan(~0ULL, &first) == 0 && first == 0);
+  CHECK(sunSpan(1ULL << 50, &first) == 0 && first == 0);
+  CHECK(sunSpan((1ULL << 50) | (1ULL << 7), &first) == 1 && first == 7);
+
+  CHECK(sunSpan(sunBits(kHillProfile), &first) == 19 && first == 16);
+  // One half hour with sun, and one without.
+  CHECK(sunSpan(1ULL << 0, &first) == 1 && first == 0);
+  CHECK(sunSpan(1ULL << 47, &first) == 1 && first == 47);
+  CHECK(sunSpan(((1ULL << SLOTS) - 1ULL) & ~(1ULL << 0), &first) == 47 && first == 1);
+  CHECK(sunSpan(((1ULL << SLOTS) - 1ULL) & ~(1ULL << 47), &first) == 47 && first == 0);
+  CHECK(sunSpan(((1ULL << SLOTS) - 1ULL) & ~(1ULL << 20), &first) == 47 && first == 21);
+  // The sun's time runs over midnight UTC, as it does east of Greenwich.
+  char prof[SLOTS + 1];
+  CHECK(sunSpan(sunBits(makeProfile(prof, '.', 42, "012345543210")), &first) == 12 && first == 42);
+  CHECK(sunSpan(sunBits(makeProfile(prof, '.', 47, "99")), &first) == 2 && first == 47);
+  CHECK(sunSpan(sunBits(makeProfile(prof, '.', 1, "99")), &first) == 2 && first == 1);
+  // A stretch without sun inside it: the night is the longest stretch, the others are of the day.
+  CHECK(sunSpan(sunBits(makeProfile(prof, '.', 10, "99999...9999999999999")), &first) == 21 && first == 10);
+  CHECK(sunSpan(sunBits(makeProfile(prof, '.', 40, "9.......9999999")), &first) == 15 && first == 40);
+  // Half hours that are not known have no sun here: a client that is off at night.
+  CHECK(sunSpan(sunBits(makeProfile(prof, '-', 20, "5678999876543210")), &first) == 16 && first == 20);
+  // Of two stretches without sun of one length, the first from 00:00 on is the night.
+  for (uint8_t i = 0; i < SLOTS; ++i) prof[i] = i < 12 || (i >= 24 && i < 36) ? '9' : '.';
+  CHECK(sunSpan(sunBits(prof), &first) == 36 && first == 24);
+  for (uint8_t i = 0; i < SLOTS; ++i) prof[i] = (i >= 6 && i < 18) || (i >= 30 && i < 42) ? '9' : '.';
+  CHECK(sunSpan(sunBits(prof), &first) == 36 && first == 30);  // the stretch from 09:00 is the first: the one over midnight starts at 21:00
+}
+
+static DayShape shapeOfText(const char *prof, uint16_t peakWTenths = 500) {
+  DayMark m = markOf(dayEnd(0), 1440, 600);
+  CHECK(setProfile(&m, prof, peakWTenths, 300));
+  return shapeOf(m);
+}
+
+static bool isShape(const DayShape &shape, Shape kind, bool working, bool allDay) {
+  return shape.kind == kind && shape.working == working && shape.allDay == allDay;
+}
+
+static void testDayShapes() {
+  char prof[SLOTS + 1];
+  // A hill from dawn to dusk: the battery took all the panel gave, all day.
+  CHECK(isShape(shapeOfText(kHillProfile), SHAPE_WHOLE, true, true));
+  // A day without a profile, without sun, or with sun around the clock: nothing is read.
+  CHECK(isShape(shapeOf(markOf(dayEnd(0), 1440, 600)), SHAPE_NONE, false, false));
+  CHECK(isShape(shapeOfText("................................................", 0), SHAPE_NONE, false, false));
+  CHECK(isShape(shapeOfText("999999999999999999999999999999999999999999999999"), SHAPE_NONE, false, false));
+
+  // The sun's time is read from 12 half hours on.
+  CHECK(isShape(shapeOfText(makeProfile(prof, '.', 20, "15799975310")), SHAPE_NONE, false, false));
+  CHECK(isShape(shapeOfText(makeProfile(prof, '.', 20, "157999975310")), SHAPE_WHOLE, true, false));
+  // ... and only when every half hour of it is known. One that is not known, outside it, is no matter.
+  CHECK(isShape(shapeOfText(makeProfile(prof, '.', 16, "012345678-876543210")), SHAPE_NONE, false, false));
+  CHECK(isShape(shapeOfText(makeProfile(prof, '.', 16, "0-23456789876543210")), SHAPE_NONE, false, false));
+  makeProfile(prof, '.', 16, "0123456789876543210");
+  prof[5] = '-';
+  prof[40] = '-';
+  CHECK(isShape(shapeOfText(prof), SHAPE_WHOLE, true, true));
+  // Over midnight UTC it reads the same.
+  CHECK(isShape(shapeOfText(makeProfile(prof, '.', 40, "0123456789876543210")), SHAPE_WHOLE, true, true));
+
+  // A table and not a hill: the battery was full by mid-morning and set the power from then on.
+  CHECK(isShape(shapeOfText("..............299997555555555555552............."), SHAPE_WHOLE, false, false));
+  CHECK(isShape(shapeOfText(makeProfile(prof, '.', 14, "0499999999999999940")), SHAPE_WHOLE, false, false));
+  // 60% of the sun's time at 8 tenths or more is still a hill (12 of 20), a half hour more is not.
+  CHECK(isShape(shapeOfText(makeProfile(prof, '.', 14, "01578888888888887510")), SHAPE_WHOLE, true, true));
+  CHECK(isShape(shapeOfText(makeProfile(prof, '.', 14, "01588888888888887510")), SHAPE_WHOLE, false, false));
+  CHECK(isShape(shapeOfText(makeProfile(prof, '.', 14, "01577777777777777510")), SHAPE_WHOLE, true, true));
+
+  // Working: half of the middle third at 7 tenths or more. Of 12 half hours the middle third is
+  // the 5th to the 8th.
+  CHECK(isShape(shapeOfText(makeProfile(prof, '.', 20, "157977665421")), SHAPE_WHOLE, true, false));
+  CHECK(isShape(shapeOfText(makeProfile(prof, '.', 20, "157976665421")), SHAPE_WHOLE, false, false));
+  CHECK(isShape(shapeOfText(makeProfile(prof, '.', 20, "999966667999")), SHAPE_WHOLE, false, false));
+  // ... of 13, the 5th to the 9th: 3 of the 5.
+  CHECK(isShape(shapeOfText(makeProfile(prof, '.', 20, "1579777665421")), SHAPE_WHOLE, true, false));
+  CHECK(isShape(shapeOfText(makeProfile(prof, '.', 20, "1579776665421")), SHAPE_WHOLE, false, false));
+
+  // Until evening: the later half of the sun's time gave 80% of the earlier half. Here the
+  // earlier six sum to 38.
+  CHECK(isShape(shapeOfText(makeProfile(prof, '.', 20, "157997777631")), SHAPE_WHOLE, true, true));   // 31
+  CHECK(isShape(shapeOfText(makeProfile(prof, '.', 20, "157997777531")), SHAPE_WHOLE, true, false));  // 30
+  // With an odd number the middle half hour is of neither half.
+  CHECK(isShape(shapeOfText(makeProfile(prof, '.', 20, "1579970777631")), SHAPE_WHOLE, true, true));
+  CHECK(isShape(shapeOfText(makeProfile(prof, '.', 20, "1579979777531")), SHAPE_WHOLE, true, false));
+  // A half hour without sun inside the sun's time counts as nothing given.
+  CHECK(isShape(shapeOfText(makeProfile(prof, '.', 20, "157997.77763100")), SHAPE_WHOLE, true, false));
+
+  // The start was not seen: the client had no polls before a first half hour that is no dawn.
+  CHECK(isShape(shapeOfText(makeProfile(prof, '-', 20, "5678999876543210")), SHAPE_CUT, true, false));
+  makeProfile(prof, '.', 20, "5678999876543210");
+  prof[19] = '-';
+  CHECK(isShape(shapeOfText(prof), SHAPE_CUT, true, false));
+  // A first half hour at 1 tenth or under is dawn, whatever came before it, ...
+  CHECK(isShape(shapeOfText(makeProfile(prof, '-', 20, "1678999876543210")), SHAPE_WHOLE, true, false));
+  CHECK(isShape(shapeOfText(makeProfile(prof, '-', 20, "0678999876543210")), SHAPE_WHOLE, true, false));
+  CHECK(isShape(shapeOfText(makeProfile(prof, '-', 20, "2678999876543210")), SHAPE_CUT, true, false));
+  // ... and so is any first half hour after one that had no sun.
+  CHECK(isShape(shapeOfText(makeProfile(prof, '.', 20, "5678999876543210")), SHAPE_WHOLE, true, false));
+  // A day without its start is never one that worked until evening, however it ended.
+  CHECK(isShape(shapeOfText(makeProfile(prof, '-', 20, "567899999999")), SHAPE_NONE, false, false));
+  makeProfile(prof, '-', 20, "567777777777");
+  prof[32] = '.';
+  CHECK(isShape(shapeOfText(prof), SHAPE_CUT, true, false));
+
+  // The end was not seen (the client lost power before dusk): nothing is read from the day.
+  CHECK(isShape(shapeOfText(makeProfile(prof, '-', 16, "01234567899876")), SHAPE_NONE, false, false));
+  makeProfile(prof, '.', 16, "01234567899876");
+  prof[30] = '-';
+  CHECK(isShape(shapeOfText(prof), SHAPE_NONE, false, false));
+  // A last half hour at 1 tenth or under is dusk.
+  CHECK(isShape(shapeOfText(makeProfile(prof, '-', 16, "01234567899871")), SHAPE_WHOLE, true, true));
+  CHECK(isShape(shapeOfText(makeProfile(prof, '-', 16, "01234567899872")), SHAPE_NONE, false, false));
+}
+
+// ---------------------------------------------------------------------------------------------
+// The server: what the profiles say, against the simulation
+// ---------------------------------------------------------------------------------------------
+
+// One day of a simulated fortnight, and what tests/host/panel_day/sim/rules_sim.py reads after it.
+struct SimDay {
+  uint32_t end;
+  uint16_t peakWTenths;
+  uint16_t wattHours;
+  const char *prof;
+  uint8_t said;       // VERDICT_... after this day
+  uint16_t best;      // the reading of the days held: Reading::bestWTenths, ...
+  uint8_t below;
+  uint8_t workDays;
+  uint8_t smallDays;
+  uint8_t cutDays;
+  uint64_t firm;      // the shaded half hours with WITNESS_DAYS witnesses
+  uint64_t kept;      // ... and with SHADE_END_DAYS at NOTCH_HOLD_PERCENT, which keep it said
+  uint8_t kind;       // the day's own shape: Shape, ...
+  uint8_t working;
+  uint8_t allDay;
+};
+
+struct SimFortnight {
+  const char *name;
+  uint16_t labelW;
+  SimDay days[14];
+};
+
+static const SimFortnight kFortnights[] = {
+#include "fortnights.inc"
+};
+
+static const SimFortnight *fortnightNamed(const char *name) {
+  for (size_t i = 0; i < sizeof(kFortnights) / sizeof(kFortnights[0]); ++i) {
+    if (strcmp(kFortnights[i].name, name) == 0) {
+      return &kFortnights[i];
+    }
+  }
+  CHECK(false);
+  return &kFortnights[0];
+}
+
+static DayMark markOfSimDay(const SimDay &d) {
+  DayMark m = markOf(d.end, 1440, 600);
+  // A day whose client was off around the clock has no profile.
+  const bool taken = setProfile(&m, d.prof, d.peakWTenths, d.wattHours);
+  CHECK(taken == (strcmp(d.prof, kNoProfile) != 0));
+  return m;
+}
+
+// The panel after the first `days` days of a fortnight.
+static ClientPanel panelAfter(const SimFortnight &f, int days = 14) {
+  ClientPanel panel;
+  memset(&panel, 0, sizeof(panel));
+  for (int i = 0; i < days; ++i) {
+    uint16_t changes = 0;
+    CHECK(panel.addDay(markOfSimDay(f.days[i]), 0, &changes, labelOnly(f.labelW)));
+  }
+  return panel;
+}
+
+static void testFortnights() {
+  const size_t count = sizeof(kFortnights) / sizeof(kFortnights[0]);
+  CHECK(count == 39);
+  unsigned weak = 0;
+  unsigned small = 0;
+  unsigned shade = 0;
+  unsigned held = 0;  // days on which shade is said with no half hour that shows it
+  for (size_t f = 0; f < count; ++f) {
+    const SimFortnight &fortnight = kFortnights[f];
+    ClientPanel panel;
+    memset(&panel, 0, sizeof(panel));
+    uint8_t saidBefore = 0;
+    uint8_t owed = 0;
+    unsigned wrong = 0;
+    for (int i = 0; i < 14; ++i) {
+      const SimDay &d = fortnight.days[i];
+      const DayMark m = markOfSimDay(d);
+      // The day's own shape.
+      const DayShape shape = shapeOf(m);
+      if (shape.kind != d.kind || shape.working != (d.working != 0) || shape.allDay != (d.allDay != 0)) ++wrong;
+      uint16_t changes = 0xFFFF;
+      CHECK(panel.addDay(m, 0, &changes, labelOnly(fortnight.labelW)));
+      // What is said after it, and what the days held read as.
+      if (panel.verdicts != d.said || panel.labelW != fortnight.labelW) ++wrong;
+      const Reading r = readDays(panel.strip, fortnight.labelW);
+      if (r.bestWTenths != d.best || r.below != (d.below != 0) || r.workDays != d.workDays ||
+          r.smallDays != d.smallDays || r.cutDays != d.cutDays) {
+        ++wrong;
+      }
+      if (r.weak != (r.below && r.workDays >= 3) || r.small != (fortnight.labelW > 0 && !r.below && r.smallDays >= 5)) {
+        ++wrong;
+      }
+      if (shadeSlots(panel.strip, WITNESS_DAYS) != d.firm ||
+          shadeSlots(panel.strip, SHADE_END_DAYS, NOTCH_HOLD_PERCENT) != d.kept) {
+        ++wrong;
+      }
+      if (shadeSlotsToTell(panel.strip) != (d.firm != 0 ? d.firm : d.kept)) ++wrong;
+      if ((d.said & VERDICT_SHADE) != 0 && d.firm == 0 && d.kept == 0) ++held;
+      // What begins and ends with it, and what is owed from then on.
+      uint8_t expected = 0;
+      const uint8_t kVerdicts[] = {VERDICT_WEAK, VERDICT_SMALL, VERDICT_SHADE};
+      const uint8_t kBegan[] = {CHANGE_WEAK_BEGAN, CHANGE_SMALL_BEGAN, CHANGE_SHADE_BEGAN};
+      const uint8_t kEnded[] = {CHANGE_WEAK_ENDED, CHANGE_SMALL_ENDED, CHANGE_SHADE_ENDED};
+      const uint8_t kOwed[] = {OWED_WEAK, OWED_SMALL, OWED_SHADE};
+      for (int v = 0; v < 3; ++v) {
+        const bool was = (saidBefore & kVerdicts[v]) != 0;
+        const bool is = (d.said & kVerdicts[v]) != 0;
+        if (is && !was) {
+          expected |= kBegan[v];
+          owed |= kOwed[v];
+        } else if (was && !is) {
+          expected |= kEnded[v];
+          owed &= (uint8_t)~kOwed[v];
+        }
+      }
+      if (changes != expected || panel.owed != owed) ++wrong;
+      saidBefore = d.said;
+      if (wrong != 0) {
+        printf("  (fortnight \"%s\", day %d: the C++ and the simulation differ)\n", fortnight.name, i);
+        break;
+      }
+    }
+    CHECK(wrong == 0);
+    // Weak and too small are never said together, and neither without a label.
+    CHECK((panel.verdicts & (VERDICT_WEAK | VERDICT_SMALL)) != (VERDICT_WEAK | VERDICT_SMALL));
+    CHECK(fortnight.labelW > 0 || (panel.verdicts & (VERDICT_WEAK | VERDICT_SMALL)) == 0);
+    weak += (panel.verdicts & VERDICT_WEAK) != 0 ? 1U : 0U;
+    small += (panel.verdicts & VERDICT_SMALL) != 0 ? 1U : 0U;
+    shade += (panel.verdicts & VERDICT_SHADE) != 0 ? 1U : 0U;
+
+    // The panel through the server's file and back, and judged again from what was read: the
+    // same is said.
+    char line[CLIENT_LINE_MAX + 1];
+    const size_t length = writeClientLine("dev:860000000000001", panel, line, sizeof(line));
+    CHECK(length > 0);
+    char uid[CLIENT_ID_MAX + 1];
+    ClientPanel read;
+    CHECK(readClientLine(line, uid, sizeof(uid), &read));
+    CHECK(samePanel(read, panel));
+    CHECK(judge(read.verdicts, read.strip, read.labelW, nullptr, read.labelW, read.raisedAt, read.shadeKept(),
+                read.shadeShoulders) == panel.verdicts);
+    // The same day again (its report handled twice) changes nothing.
+    uint16_t again = 0xFFFF;
+    const ClientPanel before = panel;
+    CHECK(panel.addDay(markOfSimDay(fortnight.days[13]), 0, &again, labelOnly(fortnight.labelW)));
+    CHECK(again == 0 && samePanel(panel, before));
+  }
+  // What the 39 end as: the fully grey fortnight is the one that reads as weak and is not.
+  CHECK(weak == 6 && small == 10 && shade == 7);
+  // Two of them reach the hold of the half hours kept (ClientPanel::shadeKept()): a clear day and
+  // the 8 days of grey after it, and a clear day, then a dim one after what shaded the panel was
+  // taken away.
+  CHECK(held == 11);
+  // One of them by its name, whole and in part, as the tests below take them.
+  const SimFortnight *shaded = fortnightNamed("shade 10:30 to 11:45, hungry, clear winter");
+  CHECK(panelAfter(*shaded).verdicts == (VERDICT_SMALL | VERDICT_SHADE));
+  CHECK(panelAfter(*shaded, 3).strip.size() == 3 && panelAfter(*shaded, 3).verdicts == 0);
+}
+
+// ---------------------------------------------------------------------------------------------
+// The server: what the profiles say, by hand
+// ---------------------------------------------------------------------------------------------
+
+// A table: the battery was full by mid-morning.
+static const char *const kTableProfile = "..............299997555555555555552.............";
+// The hill with a notch from 11:00 to 12:00 UTC.
+static const char *const kNotchProfile = "................0123452289876543210.............";
+// The same dip read shallower: the day's best held down by the battery (3 tenths between 6 and
+// 9), or haze that half fills it (3 tenths between 5 and 8).
+static const char *const kShallowNotch = "................0123463399876543210.............";
+static const char *const kShallowerNotch = "................0123453389876543210.............";
+
+static DayMark profileDay(int day, const char *prof, uint16_t peakWTenths, uint16_t wattHours, uint16_t sunMin = 600) {
+  DayMark m = markOf(dayEnd(day), 1440, sunMin);
+  CHECK(setProfile(&m, prof, peakWTenths, wattHours));
+  return m;
+}
+
+// Adds a day with a profile and gives what it changed.
+static uint16_t addProfileDay(ClientPanel &panel, int day, const char *prof, uint16_t peakWTenths, uint16_t wattHours,
+                              uint16_t label, uint16_t sunMin = 600) {
+  uint16_t changes = 0xFFFF;
+  CHECK(panel.addDay(profileDay(day, prof, peakWTenths, wattHours, sunMin), 0, &changes, labelOnly(label)));
+  return changes;
+}
+
+static void testWeakPanel() {
+  // A 70 W label, and a panel that gives 18.1 W at its best while the battery takes all it
+  // gives: weak from the third such day on.
+  ClientPanel panel;
+  memset(&panel, 0, sizeof(panel));
+  CHECK(addProfileDay(panel, 0, kHillProfile, 181, 111, 70) == 0);
+  CHECK(addProfileDay(panel, 1, kHillProfile, 181, 111, 70) == 0);
+  CHECK(panel.verdicts == 0 && panel.owed == 0 && panel.status() == STATUS_OK && panel.labelW == 70);
+  CHECK(addProfileDay(panel, 2, kHillProfile, 181, 111, 70) == CHANGE_WEAK_BEGAN);
+  CHECK(panel.verdicts == VERDICT_WEAK && panel.owed == OWED_WEAK && panel.status() == STATUS_WEAK);
+  Reading r;
+  CHECK(judge(panel.verdicts, panel.strip, 70, &r) == VERDICT_WEAK);
+  CHECK(r.bestWTenths == 181 && r.mostWattHours == 111 && r.profiledDays == 3 && r.workDays == 3 && r.below && r.weak &&
+        !r.small);
+  // It is said once.
+  CHECK(addProfileDay(panel, 3, kHillProfile, 181, 111, 70) == 0);
+  panel.told(OWED_WEAK);
+  CHECK(panel.owed == 0 && panel.verdicts == VERDICT_WEAK);
+  // A better day that is still under half the label: the days at its level are now too few, and
+  // it stays said all the same.
+  CHECK(addProfileDay(panel, 4, kHillProfile, 349, 200, 70) == 0);
+  CHECK(readDays(panel.strip, 70).workDays == 1 && !readDays(panel.strip, 70).weak && readDays(panel.strip, 70).below);
+  CHECK(panel.verdicts == VERDICT_WEAK);
+  // WEAK_END_PERCENT of the rated power at its best (38.5 W of 70 W): no longer weak.
+  CHECK(addProfileDay(panel, 5, kHillProfile, 385, 200, 70) == CHANGE_WEAK_ENDED);
+  CHECK(panel.verdicts == 0 && panel.owed == 0 && panel.status() == STATUS_OK);
+
+  // An end takes back an alert that was not sent yet.
+  memset(&panel, 0, sizeof(panel));
+  for (int day = 0; day < 3; ++day) addProfileDay(panel, day, kHillProfile, 181, 111, 70);
+  CHECK(panel.owed == OWED_WEAK);
+  CHECK(addProfileDay(panel, 3, kHillProfile, 400, 250, 70) == CHANGE_WEAK_ENDED);
+  CHECK(panel.owed == 0);
+
+  // A low best says nothing while the battery fills by mid-morning: it sets the power then.
+  memset(&panel, 0, sizeof(panel));
+  for (int day = 0; day < 14; ++day) {
+    CHECK(addProfileDay(panel, day, kTableProfile, 85, 52, 70) == 0);
+  }
+  CHECK(readDays(panel.strip, 70).below && readDays(panel.strip, 70).workDays == 0);
+  CHECK(panel.verdicts == 0 && panel.status() == STATUS_OK);
+  // Two working days among them are not enough, a third is.
+  memset(&panel, 0, sizeof(panel));
+  const char *const kTwoOfFive[] = {kHillProfile, kTableProfile, kTableProfile, kHillProfile, kTableProfile};
+  for (int day = 0; day < 5; ++day) {
+    CHECK(addProfileDay(panel, day, kTwoOfFive[day], 181, 111, 70) == 0);
+  }
+  CHECK(addProfileDay(panel, 5, kHillProfile, 181, 111, 70) == CHANGE_WEAK_BEGAN);
+
+  // Days at the panel's level: a working day counts with a best half hour of 75% of the best of
+  // all, and, as a whole day, with 85% of the most energy of any.
+  memset(&panel, 0, sizeof(panel));
+  addProfileDay(panel, 0, kTableProfile, 200, 100, 70);  // the best and the most
+  addProfileDay(panel, 1, kHillProfile, 150, 85, 70);
+  addProfileDay(panel, 2, kHillProfile, 150, 85, 70);
+  CHECK(addProfileDay(panel, 3, kHillProfile, 149, 85, 70) == 0);  // 74.5% of the best
+  CHECK(addProfileDay(panel, 4, kHillProfile, 150, 84, 70) == 0);  // 84% of the most
+  CHECK(readDays(panel.strip, 70).workDays == 2);
+  CHECK(addProfileDay(panel, 5, kHillProfile, 150, 85, 70) == CHANGE_WEAK_BEGAN);
+  // A day without its start has less energy whatever the panel gave, so only its best counts.
+  memset(&panel, 0, sizeof(panel));
+  char cut[SLOTS + 1];
+  makeProfile(cut, '-', 20, "5678999876543210");
+  addProfileDay(panel, 0, kTableProfile, 200, 100, 70);
+  addProfileDay(panel, 1, cut, 150, 40, 70);
+  addProfileDay(panel, 2, cut, 150, 40, 70);
+  CHECK(addProfileDay(panel, 3, cut, 149, 40, 70) == 0);
+  CHECK(addProfileDay(panel, 4, cut, 150, 1, 70) == CHANGE_WEAK_BEGAN);
+
+  // Under half the label, to the tenth of a watt: 18.1 W is under half of 37 W and not of 36 W.
+  for (uint16_t label = 35; label <= 38; ++label) {
+    memset(&panel, 0, sizeof(panel));
+    for (int day = 0; day < 3; ++day) addProfileDay(panel, day, kHillProfile, 181, 111, label);
+    CHECK((panel.verdicts == VERDICT_WEAK) == (label >= 37));
+    CHECK(panel.labelW == label);
+  }
+  // Without a label nothing is weak.
+  memset(&panel, 0, sizeof(panel));
+  for (int day = 0; day < 14; ++day) {
+    CHECK(addProfileDay(panel, day, kHillProfile, 181, 111, 0) == 0);
+  }
+  CHECK(panel.verdicts == 0 && panel.labelW == 0 && !readDays(panel.strip, 0).below);
+  // The rated power is entered. A first one may come with another panel, so the days held before
+  // it begin no weak: weak is said on the third work day after it. Corrected to 30 W, the day after
+  // takes it back: 18.1 W is more than half of that, and a panel that gives what its label says to
+  // a battery that takes it all day is too small.
+  CHECK(addProfileDay(panel, 14, kHillProfile, 181, 111, 70) == 0);
+  CHECK(panel.labelW == 70 && panel.owed == 0 && panel.raisedAt == dayEnd(13));
+  CHECK(addProfileDay(panel, 15, kHillProfile, 181, 111, 70) == 0);
+  CHECK(addProfileDay(panel, 16, kHillProfile, 181, 111, 70) == CHANGE_WEAK_BEGAN);
+  CHECK(panel.labelW == 70 && panel.owed == OWED_WEAK);
+  CHECK(addProfileDay(panel, 17, kHillProfile, 181, 111, 30) == (CHANGE_WEAK_ENDED | CHANGE_SMALL_BEGAN));
+  CHECK(panel.labelW == 30 && panel.owed == OWED_SMALL && panel.verdicts == VERDICT_SMALL);
+  // Back to 70 W: too small ends, its best now under half. A rated power raised from one entered
+  // is also what a bigger panel brings, so the days held before it begin no weak: weak begins on
+  // the third work day after the rise. Then taken out with the verdict on: it ends too.
+  CHECK(addProfileDay(panel, 18, kHillProfile, 181, 111, 70) == CHANGE_SMALL_ENDED);
+  CHECK(panel.owed == 0 && panel.verdicts == 0 && panel.raisedAt == dayEnd(17));
+  CHECK(addProfileDay(panel, 19, kHillProfile, 181, 111, 70) == 0);
+  CHECK(addProfileDay(panel, 20, kHillProfile, 181, 111, 70) == CHANGE_WEAK_BEGAN);
+  CHECK(panel.owed == OWED_WEAK && panel.verdicts == VERDICT_WEAK);
+  CHECK(addProfileDay(panel, 21, kHillProfile, 181, 111, 0) == CHANGE_WEAK_ENDED);
+  CHECK(panel.labelW == 0 && panel.verdicts == 0 && panel.owed == 0);
+  // The largest label there is.
+  memset(&panel, 0, sizeof(panel));
+  for (int day = 0; day < 3; ++day) addProfileDay(panel, day, kHillProfile, 65535, 65535, 65535);
+  CHECK(panel.verdicts == VERDICT_WEAK);  // 6553.5 W of 65535 W
+}
+
+// The days on which the charger, not the panel, set the power after the best (shapeOf()). After
+// the day's first half hour at its best level, a stretch of half hours within one level of each
+// other, at 3 tenths of the best or more (PLATEAU_LEVEL), while the sun's course fell by half
+// (PLATEAU_COURSE_PERCENT). Or, right after the half hours from there on at 8 tenths or more (the
+// battery's absorption), a stretch at one level, at 3 tenths or more, while the course fell to two
+// thirds (FLOAT_COURSE_PERCENT: the float). A battery that took all the panel gave would have
+// followed the sun down, so such a day is neither a working day nor one on which the battery took
+// all it gave until evening.
+static void testDaysTheChargerHeld() {
+  char prof[SLOTS + 1];
+  // 21 half hours of sun from 07:00 UTC; after the best, 4 tenths from the 15th to the 19th, while
+  // the sun's course fell to 49% of what it was at the 15th (185 of 377): held. Before, this was a
+  // day on which the battery took all the panel gave, all day.
+  CHECK(isShape(shapeOfText(makeProfile(prof, '.', 14, "012346789999864444410")), SHAPE_WHOLE, false, false));
+  // Held from half an hour later, while the course fell to 54% (185 of 341): the battery may still
+  // have taken all, and nothing is taken from the day.
+  CHECK(isShape(shapeOfText(makeProfile(prof, '.', 14, "012346789999876444410")), SHAPE_WHOLE, true, true));
+  // At 3 tenths it is held; at 2 it is not.
+  CHECK(isShape(shapeOfText(makeProfile(prof, '.', 14, "012346789999863333310")), SHAPE_WHOLE, false, false));
+  CHECK(isShape(shapeOfText(makeProfile(prof, '.', 14, "012346789999862222210")), SHAPE_WHOLE, true, false));
+  // One level apart it is held; two apart it is not.
+  CHECK(isShape(shapeOfText(makeProfile(prof, '.', 14, "012346789999864343410")), SHAPE_WHOLE, false, false));
+  CHECK(isShape(shapeOfText(makeProfile(prof, '.', 14, "012346789999865353510")), SHAPE_WHOLE, true, true));
+  // Only after the day's best: haze that thins as the sun goes down can hold a hungry battery's
+  // power at 8 tenths until its best, late in the afternoon.
+  CHECK(isShape(shapeOfText(makeProfile(prof, '.', 14, "024677777788888888940")), SHAPE_WHOLE, true, true));
+  // A day without its start (no polls at sunrise) is held all the same, and is no working day.
+  CHECK(isShape(shapeOfText(makeProfile(prof, '-', 18, "46789999988655551")), SHAPE_CUT, false, false));
+  // A day of 15 hours of sun, at 4 and then 3 tenths while the course fell to 51% (459 of 899):
+  // not held. (A weak panel's day in the simulation, on which its battery was full.)
+  CHECK(isShape(shapeOfText(makeProfile(prof, '.', 11, "001234678999887444444333332100")), SHAPE_WHOLE, true, false));
+
+  // The float after the absorption. Fog until 13:00 in winter, on a full battery: the battery
+  // filled at the day's best, the charger held that through its absorption until 16:00, and then
+  // its float, at 6 tenths for two half hours while the course fell to 63% (117 of 185): held.
+  // Before, this was a day on which the battery took all the panel gave, all day: neither the hold
+  // at the best (to 60% of the course, 245 of 405) nor the float fell to half.
+  CHECK(isShape(shapeOfText(makeProfile(prof, '.', 14, "012345678888999999663")), SHAPE_WHOLE, false, false));
+  CHECK(isShape(shapeOfText(makeProfile(prof, '.', 14, "012345678888999999553")), SHAPE_WHOLE, false, false));
+  CHECK(isShape(shapeOfText(makeProfile(prof, '.', 14, "001234566777999999442")), SHAPE_WHOLE, false, false));
+  // The absorption's power can fall a level as the battery tops up: the float after it is seen all
+  // the same.
+  CHECK(isShape(shapeOfText(makeProfile(prof, '.', 14, "012345678999999988663")), SHAPE_WHOLE, false, false));
+  // At 3 tenths it is held; at 2 it is not.
+  CHECK(isShape(shapeOfText(makeProfile(prof, '.', 14, "012345678888999999331")), SHAPE_WHOLE, false, false));
+  CHECK(isShape(shapeOfText(makeProfile(prof, '.', 14, "012345678888999999221")), SHAPE_WHOLE, true, true));
+  // Two thirds is the bar: 5 tenths from the 15th half hour to the 18th, while the course fell to
+  // 65% (245 of 377), is held; from the 12th to the 17th, while it fell to 68% (297 of 437), it is
+  // not. Nor is a float of two half hours an hour before dusk (to 76%, 185 of 245).
+  CHECK(isShape(shapeOfText(makeProfile(prof, '.', 14, "012345678999995555321")), SHAPE_WHOLE, false, false));
+  CHECK(isShape(shapeOfText(makeProfile(prof, '.', 14, "012345678995555554321")), SHAPE_WHOLE, true, true));
+  CHECK(isShape(shapeOfText(makeProfile(prof, '.', 14, "012345678899999995531")), SHAPE_WHOLE, true, true));
+  // Only right after the best's half hours: later on, a hungry battery's power can stay at one
+  // level for a while under cloud that thins as the sun goes down.
+  CHECK(isShape(shapeOfText(makeProfile(prof, '.', 14, "012345678999975555321")), SHAPE_WHOLE, true, true));
+  CHECK(isShape(shapeOfText(makeProfile(prof, '.', 14, "012345678999999987441")), SHAPE_WHOLE, true, true));
+  // A float that steps down from 7 tenths to 6 right after the absorption and stays there while the
+  // course falls to 56% from its first half hour (459 to 259), and to 54% from the course's highest
+  // within it (483 to 259): an overcast winter afternoon of a site whose battery stays
+  // full (in the simulated seasons, 140 W at 24 V with a light load). Within 6 and 7 tenths a power
+  // that followed the sun keeps three quarters of its highest: held (STEP_COURSE_PERCENT). Before,
+  // a working day.
+  CHECK(isShape(shapeOfText(makeProfile(prof, '.', 13, "0258999977766666666410")), SHAPE_WHOLE, false, false));
+  CHECK(isShape(shapeOfText(makeProfile(prof, '.', 13, "0148999977766666666410")), SHAPE_WHOLE, false, false));
+  // Such a day of the simulated seasons now, their charger passing no more than the panel gives: 7
+  // tenths for eight half hours after the absorption, then 6, while the course falls to 59% from
+  // the float's first half hour (391 to 231), and to 58% from the course's highest within it (399
+  // to 231): held with a bar of 58% or more. Without the rule, two or three such days said weak of
+  // a healthy panel in each of six winters.
+  CHECK(isShape(shapeOfText(makeProfile(prof, '.', 14, "01479999777777776410")), SHAPE_WHOLE, false, false));
+  // ... but not one that the sun brings under while the course is still at 69% (315 of 459): the
+  // gap that the header's top comment names, pinned.
+  CHECK(isShape(shapeOfText(makeProfile(prof, '.', 13, "0258999977766666664410")), SHAPE_WHOLE, true, false));
+  // What it cannot see (the header's top comment, "What none of this sees"): an absorption that
+  // ends a little after 16:00, so that its float fills one whole half hour only. The half hour it
+  // shares with the absorption is at 6 or 7 tenths, the float at 5: still a day on which the
+  // battery took all the panel gave.
+  CHECK(isShape(shapeOfText(makeProfile(prof, '.', 14, "012345678888999999653")), SHAPE_WHOLE, true, true));
+  CHECK(isShape(shapeOfText(makeProfile(prof, '.', 14, "012345678888999999753")), SHAPE_WHOLE, true, true));
+  CHECK(isShape(shapeOfText(makeProfile(prof, '.', 14, "002345677888999999653")), SHAPE_WHOLE, true, true));
+  // The simulation's day now (the header's example), its charger passing no more than the panel
+  // gives: the same, with the foggy morning at 7 tenths and not 8.
+  CHECK(isShape(shapeOfText(makeProfile(prof, '.', 14, "012345667777999999653")), SHAPE_WHOLE, true, true));
+  // ... and the other kind that the header names: an absorption of 170 minutes that ends at 15:50,
+  // whose last half hour is at 7 tenths, under TABLE_LEVEL, so that the float is taken to begin
+  // there. Its two half hours at 5 tenths, over which the course falls only to 63% (185 to 117),
+  // are not held either: a working day, all day.
+  CHECK(isShape(shapeOfText(makeProfile(prof, '.', 14, "012345667777999997553")), SHAPE_WHOLE, true, true));
+
+  // Clear days of panels turned toward the west, or that follow the sun, from a model of clear days
+  // in air of average clarity (the air the light goes through, and the sky's own light) at 30 to 48
+  // degrees of latitude. Their power stays near its best into the afternoon and then falls fast, and
+  // none of them is held: they are days on which the battery took all the panel gave. A bar of 70%
+  // for any stretch at 8 or 9 tenths would hold each of these.
+  static const char *const kClearTurned[] = {
+      "...............00000124578999998630.............",  // 30 degrees, winter, tilted 45, facing west
+      "...............00000012457899999740.............",  // 30, winter, a wall facing 240 degrees
+      ".............000000123567899999987520...........",  // 30, equinox, tilted 45, facing west
+      "..........000000000012345778999999875410........",  // 40, summer, tilted 60, facing west
+      "............0246788999999999998876520...........",  // 40, equinox, following the sun
+      "..........02456788999999999999988765420.........",  // 30, summer, following the sun
+  };
+  for (const char *const turned : kClearTurned) {
+    CHECK(isShape(shapeOfText(turned), SHAPE_WHOLE, true, true));
+  }
+  // In clean air (a second model of clear days), a steep panel turned well west of south stays at 8
+  // or 9 tenths so late into the afternoon that the course falls by half meanwhile, and its clear
+  // days can be held, as the header's top comment says: the gap, pinned.
+  // 46 degrees, 12 February, a wall facing 240 degrees: held.
+  CHECK(isShape(shapeOfText("..............00011113467899999851.............."), SHAPE_WHOLE, false, false));
+  // 42 degrees, 23 April, tilted 50 degrees, facing west: held.
+  CHECK(isShape(shapeOfText("...........000000111234577899999988641.........."), SHAPE_WHOLE, false, false));
+  // The same day of a wall facing south: not held.
+  CHECK(isShape(shapeOfText("..............02467889999998875420.............."), SHAPE_WHOLE, true, true));
+
+  // A day whose power follows the sun is never held, whatever the length of its sun: within one
+  // level, at 3 tenths or more, the power stays above three fifths, and the course falls to half.
+  // The sun's course as shapeOf() takes it (a parabola over the sun's time), and a sine.
+  for (uint8_t n = WINDOW_MIN; n < SLOTS; ++n) {
+    char parabola[SLOTS + 1];
+    char sine[SLOTS + 1];
+    uint32_t top = 0;
+    for (uint8_t k = 0; k < n; ++k) {
+      const uint32_t course = (2UL * k + 1UL) * (2UL * n - 2UL * k - 1UL);
+      if (course > top) top = course;
+    }
+    for (uint8_t k = 0; k < n; ++k) {
+      const uint32_t course = (2UL * k + 1UL) * (2UL * n - 2UL * k - 1UL);
+      const uint32_t level = 10UL * course / top;
+      parabola[k] = (char)('0' + (level > 9UL ? 9UL : level));
+      const int s = (int)(10.0 * sin(3.14159265358979 * ((double)k + 0.5) / (double)n) /
+                          sin(3.14159265358979 * ((double)(n / 2U) + 0.5) / (double)n));
+      sine[k] = (char)('0' + (s > 9 ? 9 : s));
+    }
+    parabola[n] = '\0';
+    sine[n] = '\0';
+    const uint8_t first = (uint8_t)((SLOTS - n) / 2U);
+    CHECK(isShape(shapeOfText(makeProfile(prof, '.', first, parabola)), SHAPE_WHOLE, true, true));
+    CHECK(isShape(shapeOfText(makeProfile(prof, '.', first, sine)), SHAPE_WHOLE, true, true));
+    // The same days with the battery full at the end of their best, the charger holding the power
+    // at `hold` tenths of it until the sun gives less: the charger set the power on all of them.
+    // At 3 tenths that is seen on every day, and at 4 and 5 on most: on some (the shortest sine day
+    // at 4, days of either course at 5) the sun gives less than the hold before the course has
+    // fallen to half, and the day reads as one on which the battery took all the panel gave. At 2,
+    // 6 and 7 tenths it is seen on none: 2 is under PLATEAU_LEVEL, and at 6 and 7 the sun soon gives
+    // less than the hold, before the course has fallen to two thirds of where the flat stretch
+    // began. The gap that the header's top comment names ("What none of this sees"), pinned here.
+    const char *const courses[2] = {parabola, sine};
+    for (uint8_t c = 0; c < 2; ++c) {
+      const bool ofSine = c == 1;
+      uint8_t lastBest = 0;
+      for (uint8_t k = 0; k < n; ++k) {
+        if (courses[c][k] == '9') lastBest = k;
+      }
+      for (char hold = '2'; hold <= '7'; ++hold) {
+        char levels[SLOTS + 1];
+        memcpy(levels, courses[c], sizeof(levels));
+        for (uint8_t k = (uint8_t)(lastBest + 1U); k < n; ++k) {
+          if (levels[k] > hold) levels[k] = hold;
+        }
+        const DayShape shape = shapeOfText(makeProfile(prof, '.', first, levels));
+        if (hold == '3' || (hold == '4' && !(ofSine && n == WINDOW_MIN)) || (hold == '5' && !ofSine && n >= 25)) {
+          CHECK(!shape.working && !shape.allDay);
+        } else if (hold != '5') {
+          CHECK(shape.working);  // the gap, pinned
+        }
+      }
+    }
+  }
+}
+
+// Weak is not read from days on which a full battery set the power. A healthy panel of 70 W in a
+// simulated winter, the site's use cut from 2 A to 0.2 A: a fortnight from ten days after it, fog
+// days, on which the battery filled at about 10 W and the charger then held about half of that
+// while the sun went down, and clear ones, on which it was full by mid-morning and gave 13 W at
+// its best. Before, the fog days were days on which the battery took all the panel gave through
+// the middle of the day, and once the hungry days of before the cut were no longer held, weak was
+// said of the panel: 13.3 W at its best in 14 days, against its rated 70 W.
+struct StripDay {
+  const char *prof;
+  uint16_t peakWTenths;
+  uint16_t wattHours;
+  uint16_t sunMin;
+};
+static const StripDay kFogAfterCut[14] = {
+    {"..............012345788999999865551.............", 107, 71, 620},
+    {"..............012346789999999866551.............", 103, 70, 620},
+    {"..............012346789999999866552.............", 101, 69, 620},
+    {"..............179987555544444444441.............", 133, 75, 626},
+    {"..............012346789999987555551.............", 102, 66, 620},
+    {"..............012346789999988655551.............", 102, 67, 620},
+    {"..............012346789999998655551.............", 102, 68, 620},
+    {"..............179987555544444444441.............", 129, 74, 626},
+    {"..............012346789999987555551.............", 102, 66, 620},
+    {"..............012346789999988655551.............", 102, 67, 620},
+    {"..............012346789999998655551.............", 102, 68, 620},
+    {"..............179987555544444444441.............", 129, 74, 626},
+    {"..............012346789999987555551.............", 102, 66, 620},
+    {"..............012346789999988655551.............", 102, 67, 620},
+};
+
+// A healthy panel of 70 W, a light load (0.1 A), 75 Ah, in a simulated winter: a hungry clear day,
+// a week of clear days on which the battery was full at the best and the charger held the power,
+// two weeks of heavy overcast whose hills the battery took, which read as a weak panel (the
+// header's top comment), and then clear days with the battery full again. Its day `day`.
+static const StripDay &overcastFortnightDay(int day) {
+  static const StripDay kDays[3] = {
+      {"..............013467896432111111110.............", 533, 195, 626},  // hungry
+      {"..............299996555555555555552.............", 85, 52, 626},    // full
+      {"..............012346789999987643210.............", 67, 39, 605},    // heavy overcast
+  };
+  return kDays[day == 0 ? 0 : (day < 8 || day >= 22) ? 1 : 2];
+}
+
+static void testWeakNotFromHeldDays() {
+  ClientPanel panel;
+  memset(&panel, 0, sizeof(panel));
+  uint16_t changed = 0;
+  for (int day = 0; day < 14; ++day) {
+    const StripDay &d = kFogAfterCut[day];
+    changed |= addProfileDay(panel, day, d.prof, d.peakWTenths, d.wattHours, 70, d.sunMin);
+    // Neither kind of day is one on which the battery took all the panel gave.
+    CHECK(!shapeOfText(d.prof, d.peakWTenths).working && !shapeOfText(d.prof, d.peakWTenths).allDay);
+  }
+  CHECK(changed == 0 && panel.verdicts == 0 && panel.owed == 0 && panel.status() == STATUS_OK);
+  Reading r = readDays(panel.strip, 70);
+  CHECK(r.profiledDays == 14 && r.bestWTenths == 133 && r.below && r.workDays == 0 && r.smallDays == 0 && !r.weak &&
+        !r.small);
+
+  // A weak panel's hungry days still say weak: a simulated panel that gives 24 W of its rated
+  // 70 W, a load that its battery never fills for, and fog until noon and clear days in turn.
+  // Weak from the third clear day, as before.
+  memset(&panel, 0, sizeof(panel));
+  for (int day = 0; day < 6; ++day) {
+    const bool fog = day % 2 == 0;
+    const uint16_t changes =
+        addProfileDay(panel, day,
+                      fog ? "..............000001111111998754210............." :
+                            "..............012456789999987654210.............",
+                      fog ? 225 : 240, fog ? 69 : 148, 70, fog ? 614 : 624);
+    CHECK(changes == (day == 5 ? CHANGE_WEAK_BEGAN : 0));
+  }
+  r = readDays(panel.strip, 70);
+  CHECK(panel.verdicts == VERDICT_WEAK && r.workDays == 3 && r.weak);
+  // ... and so do its days on which the power held near flat for a while, but not while the sun's
+  // course fell by half: broken cloud (6 and 5 tenths while it fell to 65%), and patchy cloud in
+  // summer (3 tenths while it fell to 69%).
+  const StripDay kNearlyHeld[2] = {
+      {"..............012356486948736565200.............", 112, 57, 620},
+      {"...........00122235678789988643576333200........", 143, 102, 843},
+  };
+  for (const StripDay &d : kNearlyHeld) {
+    memset(&panel, 0, sizeof(panel));
+    for (int day = 0; day < 3; ++day) {
+      CHECK(addProfileDay(panel, day, d.prof, d.peakWTenths, d.wattHours, 70, d.sunMin) ==
+            (day == 2 ? CHANGE_WEAK_BEGAN : 0));
+    }
+  }
+
+  // The float after the absorption: a healthy panel of 70 W with a light load (0.1 A) that is
+  // never cut, 200 Ah, in a simulated winter. Clear days, on which the battery is full by
+  // mid-morning, and thick fog until 13:00, in turn. On the fog days the battery filled at about
+  // 6 W, the charger held that through its absorption of 180 minutes, and then its float until
+  // dusk. Before, the fog days were days on which the battery took all the panel gave, and weak was
+  // said from the sixth day on: 6.7 W at its best, against its rated 70 W.
+  const StripDay kFogFloat[2] = {
+      {"..............399999855555555555552.............", 67, 44, 626},
+      {"..............012345678888999999663.............", 57, 40, 615},
+  };
+  memset(&panel, 0, sizeof(panel));
+  changed = 0;
+  for (int day = 0; day < 14; ++day) {
+    const StripDay &d = kFogFloat[day % 2];
+    changed |= addProfileDay(panel, day, d.prof, d.peakWTenths, d.wattHours, 70, d.sunMin);
+    CHECK(!shapeOfText(d.prof, d.peakWTenths).working);
+  }
+  r = readDays(panel.strip, 70);
+  CHECK(changed == 0 && panel.verdicts == 0 && r.profiledDays == 14 && r.bestWTenths == 67 && r.below &&
+        r.workDays == 0 && !r.weak && !r.small);
+
+  // A float that steps down a level right after the absorption and holds through the afternoon: a
+  // healthy panel of 140 W at 24 V, 75 Ah and a light load (1.2 W), in a simulated winter, its
+  // battery full all along. The fortnight before a false weak of the simulated seasons: before,
+  // weak was said on its last day, 16.4 W at its best in 12 days, against its rated 140 W.
+  const StripDay kFloatStepsDown[14] = {
+      {"..............49999776666666666663..............", 153, 108, 603},
+      {"..............39999877777666666663..............", 147, 106, 605},
+      {"..............01245789999977654210..............", 139, 80, 595},
+      {"..............01245789999977754210..............", 139, 81, 598},
+      {"..............01245789999977754210..............", 139, 81, 600},
+      {"................................................", 0, 0, 0},
+      {"................................................", 0, 0, 0},
+      {"..............01245789999988654210..............", 50, 29, 591},
+      {".............001245688999998654210..............", 141, 83, 609},
+      {".............0147999876666666666310.............", 164, 103, 619},
+      {".............0588999777777777767730.............", 142, 105, 627},
+      {".............0148999977766666666410.............", 146, 100, 625},
+      {".............0258999977766666666410.............", 146, 100, 627},
+      {".............0258999977766666666410.............", 145, 100, 629},
+  };
+  memset(&panel, 0, sizeof(panel));
+  changed = 0;
+  for (int day = 0; day < 14; ++day) {
+    const StripDay &d = kFloatStepsDown[day];
+    changed |= addProfileDay(panel, day, d.prof, d.peakWTenths, d.wattHours, 140, d.sunMin);
+  }
+  r = readDays(panel.strip, 140);
+  CHECK(changed == 0 && panel.verdicts == 0 && r.profiledDays == 12 && r.bestWTenths == 164 && r.below &&
+        r.workDays == 0 && !r.weak);
+
+  // The cost (the header's top comment, "What none of this sees"): a weak panel whose battery
+  // fills at its best shows its charger and not itself on those days, and nothing is said of it.
+  // A simulated panel that gives 45% of its rated 70 W, a light load (0.1 A), 75 Ah, in summer,
+  // with fog until 13:00 and clear days in turn: its battery fills at its best on both. Before the
+  // days that the charger held were set aside, weak was said from the fifth day on.
+  const StripDay kWeakButFull[4] = {
+      {"............01123345566777999955555555540.......", 58, 44, 849},
+      {"...........048999855444444444444444444430.......", 64, 48, 878},
+      {"............01123455677888999955555556640.......", 50, 42, 849},
+      {"...........048999855444444444444444444430.......", 63, 48, 878},
+  };
+  memset(&panel, 0, sizeof(panel));
+  changed = 0;
+  for (int day = 0; day < 14; ++day) {
+    const StripDay &d = kWeakButFull[day < 2 ? day : 2 + day % 2];
+    changed |= addProfileDay(panel, day, d.prof, d.peakWTenths, d.wattHours, 70, d.sunMin);
+  }
+  r = readDays(panel.strip, 70);
+  CHECK(changed == 0 && panel.verdicts == 0 && r.profiledDays == 14 && r.bestWTenths == 64 && r.below &&
+        r.workDays == 0 && !r.weak);
+
+  // What it cannot see (the header's top comment, "What none of this sees"): the same fog with an
+  // absorption that ends so late that its float fills one whole half hour only (in the simulation:
+  // an absorption of 185 to 195 minutes that ends between 16:05 and 16:15, and a float of 13.4 or
+  // 13.5 V). Such fog days still read as days on which the battery took all the panel gave, and
+  // weak is said from the third of them on, the fifth day, as before.
+  const StripDay kFogShortFloat[3] = {
+      {"..............002345677888999999653.............", 60, 41, 615},
+      {"..............399998865544444444442.............", 72, 46, 626},
+      {"..............012345678888999999653.............", 59, 41, 615},
+  };
+  memset(&panel, 0, sizeof(panel));
+  for (int day = 0; day < 14; ++day) {
+    const StripDay &d = kFogShortFloat[day == 0 ? 0 : 2 - day % 2];
+    CHECK(addProfileDay(panel, day, d.prof, d.peakWTenths, d.wattHours, 70, d.sunMin) ==
+          (day == 4 ? CHANGE_WEAK_BEGAN : 0));
+  }
+  r = readDays(panel.strip, 70);
+  CHECK(panel.verdicts == VERDICT_WEAK && r.bestWTenths == 72 && r.workDays == 7 && r.weak);
+
+  // Nor a charger that holds under 3 tenths of the day's best once the battery is full, as with a
+  // light load on days of thin fog. Such days still read as days on which the battery took all the
+  // panel gave, and three of them under half the rated power say weak, as before.
+  memset(&panel, 0, sizeof(panel));
+  for (int day = 0; day < 3; ++day) {
+    CHECK(addProfileDay(panel, day, "..............012346789998652222221.............", 150, 70, 70, 620) ==
+          (day == 2 ? CHANGE_WEAK_BEGAN : 0));
+  }
+  CHECK(panel.verdicts == VERDICT_WEAK);
+
+  // What this leaves (the header's top comment, "What none of this sees"): once said, weak is held
+  // while the best of the days read is under half the rated power, and where the battery is full by
+  // the best of every bright day, that best is the full battery's. The overcast fortnight
+  // (overcastFortnightDay()) says weak of a healthy panel on its last day, with its email, and the
+  // 40 clear days after it, with the battery full again, hold it, though the panel gives 53.3 W.
+  // Pinned. (Taking it back once no day read is a working day would end it on the 14th of them,
+  // and a weak panel's just as well, below.)
+  memset(&panel, 0, sizeof(panel));
+  unsigned saidOnFull = 0;
+  unsigned emails = 0;
+  for (int day = 0; day < 62; ++day) {
+    const StripDay &d = overcastFortnightDay(day);
+    CHECK(addProfileDay(panel, day, d.prof, d.peakWTenths, d.wattHours, 70, d.sunMin) ==
+          (day == 21 ? CHANGE_WEAK_BEGAN : 0));
+    if (day >= 22 && panel.verdicts == VERDICT_WEAK) {
+      ++saidOnFull;
+    }
+    if ((panel.owed & OWED_WEAK) != 0) {
+      ++emails;
+      panel.told(OWED_WEAK);
+    }
+  }
+  CHECK(saidOnFull == 40 && emails == 1 && panel.verdicts == VERDICT_WEAK);
+  // The same hold keeps a weak panel said where its battery is full every day. A simulated panel
+  // that gives 45% of its rated 70 W, a light load (0.13 A), 75 Ah: hungry days, on which weak is
+  // said, with its email; 40 clear days on which the battery was full at the best and the charger
+  // held the power; then three hungry days again (shorter days, or a heavier load). Weak is held
+  // throughout, with its one email.
+  const StripDay kWeakThenFull[6] = {
+      {"..............012456789999987654210.............", 268, 166, 624},
+      {"..............012456789999987653210.............", 66, 40, 610},
+      {"..............012456789999987654210.............", 268, 167, 623},
+      {"..............012356789999987653210.............", 25, 15, 587},
+      {"..............012356789998654222210.............", 300, 151, 622},
+      {"..............048998855555444444430.............", 95, 56, 622},  // full
+  };
+  memset(&panel, 0, sizeof(panel));
+  saidOnFull = 0;
+  emails = 0;
+  for (int day = 0; day < 48; ++day) {
+    const StripDay &d = kWeakThenFull[day < 5 ? day : day < 45 ? 5 : 0];
+    CHECK(addProfileDay(panel, day, d.prof, d.peakWTenths, d.wattHours, 70, d.sunMin) ==
+          (day == 4 ? CHANGE_WEAK_BEGAN : 0));
+    if (day >= 5 && day < 45 && panel.verdicts == VERDICT_WEAK) {
+      ++saidOnFull;
+    }
+    if ((panel.owed & OWED_WEAK) != 0) {
+      ++emails;
+      panel.told(OWED_WEAK);
+    }
+  }
+  CHECK(saidOnFull == 40 && emails == 1 && panel.verdicts == VERDICT_WEAK);
+}
+
+static void testPanelTooSmall() {
+  // A panel that gives what its label says (55.5 W of 70 W), on a site where the battery takes
+  // all of it from morning to evening: too small, from the fifth such day of a week on.
+  ClientPanel panel;
+  memset(&panel, 0, sizeof(panel));
+  for (int day = 0; day < 4; ++day) {
+    CHECK(addProfileDay(panel, day, kHillProfile, 555, 353, 70) == 0);
+  }
+  CHECK(readDays(panel.strip, 70).smallDays == 4 && readDays(panel.strip, 70).workDays == 4);
+  CHECK(addProfileDay(panel, 4, kHillProfile, 555, 353, 70) == CHANGE_SMALL_BEGAN);
+  CHECK(panel.verdicts == VERDICT_SMALL && panel.owed == OWED_SMALL && panel.status() == STATUS_SMALL);
+  Reading r;
+  CHECK(judge(panel.verdicts, panel.strip, 70, &r) == VERDICT_SMALL);
+  CHECK(r.smallDays == 5 && r.cutDays == 0 && !r.below && r.small && !r.weak);
+  CHECK(addProfileDay(panel, 5, kHillProfile, 555, 353, 70) == 0);
+  CHECK(addProfileDay(panel, 6, kHillProfile, 555, 353, 70) == 0);
+  // Of the last 7 days: the newest and the six before it.
+  CHECK(readDays(panel.strip, 70).smallDays == 7);
+  CHECK(addProfileDay(panel, 7, kHillProfile, 555, 353, 70) == 0);
+  CHECK(readDays(panel.strip, 70).smallDays == 7 && readDays(panel.strip, 70).workDays == 8);
+  panel.told(OWED_SMALL);
+  // The battery fills again (the load is gone): it stays said while more than 2 of the last 7
+  // days still show it.
+  CHECK(addProfileDay(panel, 8, kTableProfile, 555, 353, 70) == 0);
+  CHECK(addProfileDay(panel, 9, kTableProfile, 555, 353, 70) == 0);
+  CHECK(readDays(panel.strip, 70).smallDays == 5);
+  CHECK(addProfileDay(panel, 10, kTableProfile, 555, 353, 70) == 0);
+  CHECK(readDays(panel.strip, 70).smallDays == 4 && !readDays(panel.strip, 70).small && panel.verdicts == VERDICT_SMALL);
+  CHECK(addProfileDay(panel, 11, kTableProfile, 555, 353, 70) == 0);
+  CHECK(readDays(panel.strip, 70).smallDays == 3 && panel.verdicts == VERDICT_SMALL);
+  CHECK(addProfileDay(panel, 12, kTableProfile, 555, 353, 70) == CHANGE_SMALL_ENDED);
+  CHECK(readDays(panel.strip, 70).smallDays == 2 && panel.verdicts == 0 && panel.status() == STATUS_OK);
+  // Three or four such days do not begin it.
+  memset(&panel, 0, sizeof(panel));
+  const char *const kFourOfSeven[] = {kHillProfile,  kTableProfile, kHillProfile, kTableProfile,
+                                      kHillProfile,  kTableProfile, kHillProfile};
+  for (int day = 0; day < 7; ++day) {
+    CHECK(addProfileDay(panel, day, kFourOfSeven[day], 555, 353, 70) == 0);
+  }
+  CHECK(readDays(panel.strip, 70).smallDays == 4 && panel.verdicts == 0);
+
+  // Days that ended more than 6.5 days before the newest are not of the last week: five such
+  // days with gaps of two days between them never come together.
+  memset(&panel, 0, sizeof(panel));
+  for (int i = 0; i < 7; ++i) {
+    CHECK(addProfileDay(panel, 2 * i, kHillProfile, 555, 353, 70) == 0);
+  }
+  CHECK(readDays(panel.strip, 70).smallDays == 4 && readDays(panel.strip, 70).workDays == 7);
+  // ... and to the second: a day that ended 156 hours before the newest counts, one a second older does not.
+  for (uint32_t extra = 0; extra < 2; ++extra) {
+    memset(&panel, 0, sizeof(panel));
+    uint16_t changes = 0;
+    DayMark old = profileDay(0, kHillProfile, 555, 353);
+    old.end = dayEnd(6) + 12 * kHourSec - 156 * kHourSec - extra;
+    CHECK(panel.addDay(old, 0, &changes, labelOnly(70)));
+    for (int day = 3; day < 6; ++day) addProfileDay(panel, day, kHillProfile, 555, 353, 70);
+    DayMark newest = profileDay(6, kHillProfile, 555, 353);
+    newest.end = dayEnd(6) + 12 * kHourSec;
+    CHECK(panel.addDay(newest, 0, &changes, labelOnly(70)));
+    CHECK(readDays(panel.strip, 70).smallDays == (extra == 0 ? 5 : 4));
+    CHECK(changes == (extra == 0 ? CHANGE_SMALL_BEGAN : 0));
+  }
+
+  // A panel under half its label is never too small, whatever the battery takes: it is weak.
+  memset(&panel, 0, sizeof(panel));
+  for (int day = 0; day < 7; ++day) addProfileDay(panel, day, kHillProfile, 349, 250, 70);
+  CHECK(panel.verdicts == VERDICT_WEAK && readDays(panel.strip, 70).smallDays == 7 && !readDays(panel.strip, 70).small);
+  // At half the label it is too small and not weak.
+  memset(&panel, 0, sizeof(panel));
+  for (int day = 0; day < 7; ++day) addProfileDay(panel, day, kHillProfile, 350, 250, 70);
+  CHECK(panel.verdicts == VERDICT_SMALL);
+  // When a better day shows that the panel is not weak after all (WEAK_END_PERCENT of the rated
+  // power), weak ends and too small begins.
+  memset(&panel, 0, sizeof(panel));
+  for (int day = 0; day < 6; ++day) addProfileDay(panel, day, kHillProfile, 349, 250, 70);
+  CHECK(panel.verdicts == VERDICT_WEAK);
+  CHECK(addProfileDay(panel, 6, kHillProfile, 385, 250, 70) == (CHANGE_WEAK_ENDED | CHANGE_SMALL_BEGAN));
+  CHECK(panel.verdicts == VERDICT_SMALL && panel.owed == OWED_SMALL);
+  // Without a label nothing is too small, and with the label taken out it ends.
+  memset(&panel, 0, sizeof(panel));
+  for (int day = 0; day < 7; ++day) CHECK(addProfileDay(panel, day, kHillProfile, 555, 353, 0) == 0);
+  CHECK(panel.verdicts == 0 && readDays(panel.strip, 0).smallDays == 7);
+  CHECK(addProfileDay(panel, 7, kHillProfile, 555, 353, 70) == CHANGE_SMALL_BEGAN);
+  CHECK(addProfileDay(panel, 8, kHillProfile, 555, 353, 0) == CHANGE_SMALL_ENDED);
+
+  // A hill that ends early (the battery filled in the afternoon) is a working day and not a small one.
+  memset(&panel, 0, sizeof(panel));
+  char early[SLOTS + 1];
+  makeProfile(early, '.', 20, "157997777531");
+  for (int day = 0; day < 7; ++day) CHECK(addProfileDay(panel, day, early, 555, 353, 70) == 0);
+  CHECK(readDays(panel.strip, 70).workDays == 7 && readDays(panel.strip, 70).smallDays == 0);
+  // Days without their start (the client had no power at sunrise) count when they worked through
+  // the middle of the day, and are told apart.
+  memset(&panel, 0, sizeof(panel));
+  char cut[SLOTS + 1];
+  makeProfile(cut, '-', 20, "5678999876543210");
+  for (int day = 0; day < 4; ++day) CHECK(addProfileDay(panel, day, cut, 555, 200, 70) == 0);
+  CHECK(addProfileDay(panel, 4, kHillProfile, 555, 353, 70) == CHANGE_SMALL_BEGAN);
+  CHECK(readDays(panel.strip, 70).smallDays == 5 && readDays(panel.strip, 70).cutDays == 4);
+}
+
+static void testShade() {
+  // A dip from 11:00 to 12:00 UTC, on every clear day: shade from the fourth such day on.
+  ClientPanel panel;
+  memset(&panel, 0, sizeof(panel));
+  for (int day = 0; day < 3; ++day) {
+    CHECK(addProfileDay(panel, day, kNotchProfile, 555, 300, 0) == 0);
+  }
+  CHECK(shadeSlots(panel.strip, 3) == 0xC00000ULL && shadeSlots(panel.strip, 4) == 0);
+  CHECK(addProfileDay(panel, 3, kNotchProfile, 555, 300, 0) == CHANGE_SHADE_BEGAN);
+  CHECK(panel.verdicts == VERDICT_SHADE && panel.owed == OWED_SHADE && panel.status() == STATUS_SHADE);
+  CHECK(shadeSlots(panel.strip, WITNESS_DAYS) == 0xC00000ULL && shadeSlotsToTell(panel.strip) == 0xC00000ULL);
+  CHECK(panel.shadeKept() == 0xC00000ULL && panel.shadeShoulders[0] == 305);  // 30.5 W, from 10:30 to 11:00
+  panel.told(OWED_SHADE);
+  // Overcast days after it neither show the dip nor fill it: the four clear days stay the witnesses.
+  for (int day = 4; day < 14; ++day) {
+    CHECK(addProfileDay(panel, day, kHillProfile, 100, 60, 0) == 0);
+  }
+  CHECK(shadeSlots(panel.strip, WITNESS_DAYS) == 0xC00000ULL);
+  // As they leave the 14 days it stays said down to two of them, and is told from those.
+  CHECK(addProfileDay(panel, 14, kHillProfile, 100, 60, 0) == 0);
+  CHECK(shadeSlots(panel.strip, WITNESS_DAYS) == 0 && shadeSlots(panel.strip, 3) == 0xC00000ULL);
+  CHECK(shadeSlotsToTell(panel.strip) == 0xC00000ULL && panel.verdicts == VERDICT_SHADE);
+  CHECK(addProfileDay(panel, 15, kHillProfile, 100, 60, 0) == 0);
+  CHECK(shadeSlots(panel.strip, SHADE_END_DAYS, NOTCH_HOLD_PERCENT) == 0xC00000ULL && shadeSlots(panel.strip, 3) == 0);
+  // With one left, and then none, the overcast days still could not show the dip: the half hours
+  // that last bore it out hold it, and are the ones told.
+  CHECK(addProfileDay(panel, 16, kHillProfile, 100, 60, 0) == 0);
+  CHECK(addProfileDay(panel, 17, kHillProfile, 100, 60, 0) == 0);
+  CHECK(shadeSlots(panel.strip, 1) == 0 && shadeSlotsToTell(panel.strip) == 0);
+  CHECK(panel.verdicts == VERDICT_SHADE && panel.status() == STATUS_SHADE && panel.owed == 0);
+  CHECK(panel.shadeKept() == 0xC00000ULL && panel.shadeShoulders[0] == 305 && shadeSlotsToTell(panel) == 0xC00000ULL);
+  char text[ATTENTION_TEXT_MAX];
+  CHECK(describeAttention(panel, text, sizeof(text)));
+  CHECK_TEXT(text, "the solar panel looks shaded from 11:00 to 12:00 (UTC)");
+  // Through the server's file and back (a restart) the hold is the same, ...
+  char line[CLIENT_LINE_MAX + 1];
+  CHECK(writeClientLine("dev:860000000000001", panel, line, sizeof(line)) > 0);
+  char uid[CLIENT_ID_MAX + 1];
+  ClientPanel read;
+  memset(&read, 0x77, sizeof(read));
+  CHECK(readClientLine(line, uid, sizeof(uid), &read) && samePanel(read, panel));
+  panel = read;
+  // ... however many such days come.
+  for (int day = 18; day < 40; ++day) {
+    CHECK(addProfileDay(panel, day, kHillProfile, 100, 60, 0) == 0);
+  }
+  CHECK(panel.verdicts == VERDICT_SHADE && panel.shadeKept() == 0xC00000ULL);
+  // When the clear days come back with the dip, it is not said again: no second email.
+  for (int day = 40; day < 44; ++day) {
+    CHECK(addProfileDay(panel, day, kNotchProfile, 555, 300, 0) == 0);
+  }
+  CHECK(panel.verdicts == VERDICT_SHADE && panel.owed == 0 && shadeSlotsToTell(panel.strip) == 0xC00000ULL);
+  // A clear working day without the dip ends it at once: whatever stood there is gone.
+  CHECK(addProfileDay(panel, 44, kHillProfile, 555, 353, 0) == CHANGE_SHADE_ENDED);
+  CHECK(panel.verdicts == 0 && panel.status() == STATUS_OK && panel.owed == 0);
+  CHECK(panel.shadeKept() == 0 && panel.shadeShoulders[0] == 0);
+  // Two or three witnesses, once that day has left the 14, do not begin it again.
+  for (int day = 45; day < 58; ++day) {
+    CHECK(addProfileDay(panel, day, kHillProfile, 100, 60, 0) == 0);
+  }
+  CHECK(addProfileDay(panel, 58, kNotchProfile, 555, 300, 0) == 0);
+  CHECK(addProfileDay(panel, 59, kNotchProfile, 555, 300, 0) == 0);
+  CHECK(addProfileDay(panel, 60, kNotchProfile, 555, 300, 0) == 0);
+  CHECK(shadeSlots(panel.strip, 3) == 0xC00000ULL && panel.verdicts == 0);
+
+  // One clear day without the dip fills it: whatever stood there is gone, and it ends at once.
+  memset(&panel, 0, sizeof(panel));
+  for (int day = 0; day < 6; ++day) addProfileDay(panel, day, kNotchProfile, 555, 300, 0);
+  CHECK(panel.verdicts == VERDICT_SHADE && panel.owed == OWED_SHADE);
+  CHECK(addProfileDay(panel, 6, kHillProfile, 555, 353, 0) == CHANGE_SHADE_ENDED);
+  CHECK(panel.owed == 0 && shadeSlots(panel.strip, 1) == 0);
+
+  // A day with the same dip read shallower, its best held down by the battery to 46.1 W (the
+  // envelope there is 52.9% of its shoulder), does not take shade back while its witnesses stand,
+  // and they are still the half hours told: the envelope may be up to NOTCH_HOLD_PERCENT of its
+  // shoulder while shade is said. Nor is the same shade said a second time when that day leaves.
+  memset(&panel, 0, sizeof(panel));
+  for (int day = 0; day < 4; ++day) addProfileDay(panel, day, kNotchProfile, 555, 300, 0);
+  CHECK(panel.verdicts == VERDICT_SHADE && panel.owed == OWED_SHADE);
+  panel.told(OWED_SHADE);
+  CHECK(addProfileDay(panel, 4, kShallowNotch, 461, 264, 0) == 0);
+  CHECK(panel.verdicts == VERDICT_SHADE && shadeSlots(panel.strip, WITNESS_DAYS) == 0);
+  CHECK(shadeSlotsToTell(panel.strip) == 0xC00000ULL);
+  for (int day = 5; day < 19; ++day) {
+    CHECK(addProfileDay(panel, day, kNotchProfile, 555, 300, 0) == 0);
+    CHECK(shadeSlotsToTell(panel.strip) == 0xC00000ULL);
+  }
+  CHECK(panel.verdicts == VERDICT_SHADE && panel.owed == 0);
+  // The same once the day that set the shoulder leaves the 14: the envelope's dip, which a day
+  // with a shallower one set, is then 63.6% of the shoulder that is left.
+  memset(&panel, 0, sizeof(panel));
+  CHECK(addProfileDay(panel, 0, kNotchProfile, 555, 300, 0) == 0);
+  CHECK(addProfileDay(panel, 1, kNotchProfile, 400, 216, 0) == 0);
+  CHECK(addProfileDay(panel, 2, kNotchProfile, 400, 216, 0) == 0);
+  CHECK(addProfileDay(panel, 3, kNotchProfile, 400, 216, 0) == CHANGE_SHADE_BEGAN);
+  panel.told(OWED_SHADE);
+  CHECK(addProfileDay(panel, 4, kShallowerNotch, 400, 230, 0) == 0);
+  for (int day = 5; day < 22; ++day) {
+    CHECK(addProfileDay(panel, day, kNotchProfile, 400, 216, 0) == 0);
+    CHECK(panel.verdicts == VERDICT_SHADE && shadeSlotsToTell(panel.strip) == 0xC00000ULL);
+    CHECK((shadeSlots(panel.strip, WITNESS_DAYS) == 0) == (day >= 14 && day < 18));
+  }
+  CHECK(panel.owed == 0);
+  // A day of thin haze without the dip, at a little over half the clear days' power, gives the
+  // half hours lit. With the clear days' witnesses in the 14 it does not take shade back: the
+  // envelope is 63.9% of its shoulder from 11:00, and 73.7% from 11:30, which is told no more.
+  // The half hours kept are still the clear days' (no dip of half or less is left). Nor would
+  // this day end the hold that they keep: it gave them under three quarters of the shoulder kept.
+  memset(&panel, 0, sizeof(panel));
+  for (int day = 0; day < 4; ++day) addProfileDay(panel, day, kNotchProfile, 555, 300, 0);
+  CHECK(addProfileDay(panel, 4, kHillProfile, 300, 190, 0) == 0);
+  CHECK(panel.verdicts == VERDICT_SHADE && shadeSlotsToTell(panel.strip) == 0x400000ULL);
+  CHECK(shadeSlotsToKeep(panel.strip) == 0 && panel.shadeKept() == 0xC00000ULL && panel.shadeShoulders[0] == 305);
+  CHECK(shadeSlotsLit(panel.strip, panel.shadeKept(), panel.shadeShoulders[0]) == 0);
+
+  // It needs no label, and goes with either of the other two.
+  memset(&panel, 0, sizeof(panel));
+  for (int day = 0; day < 3; ++day) addProfileDay(panel, day, kNotchProfile, 555, 300, 70);
+  CHECK(addProfileDay(panel, 3, kNotchProfile, 555, 300, 70) == CHANGE_SHADE_BEGAN);
+  CHECK(addProfileDay(panel, 4, kNotchProfile, 555, 300, 70) == CHANGE_SMALL_BEGAN);
+  CHECK(panel.verdicts == (VERDICT_SMALL | VERDICT_SHADE) && panel.status() == STATUS_SMALL);
+  memset(&panel, 0, sizeof(panel));
+  for (int day = 0; day < 2; ++day) addProfileDay(panel, day, kNotchProfile, 181, 100, 70);
+  CHECK(addProfileDay(panel, 2, kNotchProfile, 181, 100, 70) == CHANGE_WEAK_BEGAN);
+  CHECK(addProfileDay(panel, 3, kNotchProfile, 181, 100, 70) == CHANGE_SHADE_BEGAN);
+  CHECK(panel.verdicts == (VERDICT_WEAK | VERDICT_SHADE) && panel.status() == STATUS_WEAK);
+  CHECK(panel.owed == (OWED_WEAK | OWED_SHADE));
+  panel.told(OWED_WEAK);
+  CHECK(panel.owed == OWED_SHADE);
+}
+
+// A strip of `count` days with the same profile and best half hour.
+static Strip stripOf(const char *prof, uint8_t count, uint16_t peakWTenths = 555) {
+  Strip strip{};
+  for (uint8_t i = 0; i < count; ++i) {
+    CHECK(strip.add(profileDay(i, prof, peakWTenths, 300)));
+  }
+  return strip;
+}
+
+static void testShadeSlots() {
+  char prof[SLOTS + 1];
+  Strip none{};
+  CHECK(shadeSlots(none, 1) == 0 && shadeSlots(none, 0) == 0);
+  // Days without a profile, or with one that has no best half hour, are not looked at.
+  Strip plain{};
+  for (int day = 0; day < 5; ++day) plain.add(markOf(dayEnd(day), 1440, 600));
+  CHECK(shadeSlots(plain, 1) == 0);
+  CHECK(shadeSlots(stripOf(kNotchProfile, 5, 0), 1) == 0);
+  // A hill has none.
+  CHECK(shadeSlots(stripOf(kHillProfile, 14), 1) == 0);
+  CHECK(shadeSlots(stripOf(kTableProfile, 14), 1) == 0);
+
+  // A notch: at most half of the lower shoulder. Next to a shoulder of 5 tenths (11 twentieths of
+  // the best) 2 tenths (5) is one and 3 tenths (7) is not.
+  CHECK(shadeSlots(stripOf(makeProfile(prof, '.', 16, "0123452789876543210"), 4), 4) == 1ULL << 22);
+  CHECK(shadeSlots(stripOf(makeProfile(prof, '.', 16, "0123453789876543210"), 4), 4) == 0);
+  // The lower shoulder counts: after the peak, a dip to 2 tenths between 9 and 5 tenths is one,
+  // and between 9 and 4 tenths (9 twentieths) it is not.
+  CHECK(shadeSlots(stripOf(makeProfile(prof, '.', 16, "0123456789825432100"), 4), 4) == 1ULL << 27);
+  CHECK(shadeSlots(stripOf(makeProfile(prof, '.', 16, "0123456789824321000"), 4), 4) == 0);
+  // The shoulders are the highest before and after, not the neighbours: a wide dip is one all along.
+  CHECK(shadeSlots(stripOf(makeProfile(prof, '.', 16, "0123456711119876543"), 4), 4) == 0xFULL << 24);
+  // No sun at all at that time is shade as well.
+  CHECK(shadeSlots(stripOf(makeProfile(prof, '.', 16, "01234567..987654321"), 4), 4) == 0x3ULL << 24);
+  // The lower shoulder has to be 30% of the best that any half hour gave: a dip at dawn or dusk
+  // is none. Here the left shoulder is 2 tenths (5 of 19), and with 3 tenths (7 of 19) it is one.
+  CHECK(shadeSlots(stripOf(makeProfile(prof, '.', 16, "0120456789876543210"), 4), 4) == 0);
+  CHECK(shadeSlots(stripOf(makeProfile(prof, '.', 16, "0130456789876543210"), 4), 4) == 1ULL << 19);
+  // The first and the last half hour of the sun's time are never shade.
+  CHECK(shadeSlots(stripOf(makeProfile(prof, '.', 16, "0999999999999999990"), 4), 4) == 0);
+
+  // Over midnight UTC the half hours are the same ones of the day.
+  CHECK(shadeSlots(stripOf(makeProfile(prof, '.', 40, "0123452289876543210"), 4), 4) == ((1ULL << 46) | (1ULL << 47)));
+  CHECK(shadeSlots(stripOf(makeProfile(prof, '.', 41, "0123452289876543210"), 4), 4) == ((1ULL << 47) | (1ULL << 0)));
+  CHECK(shadeSlots(stripOf(makeProfile(prof, '.', 42, "0123452289876543210"), 4), 4) == 0x3ULL);
+
+  // As many days as asked for have to show it themselves.
+  for (uint8_t days = 1; days <= 5; ++days) {
+    const Strip strip = stripOf(kNotchProfile, days);
+    for (uint8_t minDays = 1; minDays <= 6; ++minDays) {
+      CHECK((shadeSlots(strip, minDays) != 0) == (minDays <= days));
+    }
+  }
+  // A witness has shoulders of its own that are half of the best days': a dim day with the same
+  // dip is none at 36% and is one at 54%.
+  Strip dim = stripOf(kNotchProfile, 3);
+  dim.add(profileDay(3, kNotchProfile, 200, 100));
+  CHECK(shadeSlots(dim, 4) == 0 && shadeSlots(dim, 3) == 0xC00000ULL);
+  Strip bright = stripOf(kNotchProfile, 3);
+  bright.add(profileDay(3, kNotchProfile, 300, 150));
+  CHECK(shadeSlots(bright, 4) == 0xC00000ULL);
+  // A day that does not know that half hour is none, and neither is one whose dip is not there.
+  Strip unknown = stripOf(kNotchProfile, 3);
+  unknown.add(profileDay(3, "................012345--89876543210.............", 555, 300));
+  CHECK(shadeSlots(unknown, 4) == 0 && shadeSlots(unknown, 3) == 0xC00000ULL);
+  // A day that was bright in one of the two half hours: that one is no shade any more, whatever
+  // the other days show, and the other half hour has its four days.
+  Strip half = stripOf(kNotchProfile, 3);
+  half.add(profileDay(3, "................0123452789876543210.............", 555, 300));
+  CHECK(shadeSlots(half, 4) == 1ULL << 22 && shadeSlots(half, 1) == 1ULL << 22);
+  // ... and one that had no sun at all in it: shade there too.
+  Strip dark = stripOf(kNotchProfile, 3);
+  dark.add(profileDay(3, "................0123452.89876543210.............", 555, 300));
+  CHECK(shadeSlots(dark, 4) == 0xC00000ULL);
+
+  // Cloud comes at another time each day: every day has a dip, and no half hour is low on all.
+  Strip cloud{};
+  for (uint8_t day = 0; day < 8; ++day) {
+    makeProfile(prof, '.', 16, "0123456789876543210");
+    prof[20 + day] = '1';
+    prof[21 + day] = '1';
+    cloud.add(profileDay(day, prof, 555, 300));
+  }
+  CHECK(shadeSlots(cloud, 1) == 0);
+  // ... but the same two half hours on four of the eight days are not shade either, because the
+  // other four days were bright then.
+  Strip mixed{};
+  for (uint8_t day = 0; day < 8; ++day) {
+    mixed.add(profileDay(day, day % 2 == 0 ? kNotchProfile : kHillProfile, 555, 300));
+  }
+  CHECK(shadeSlots(mixed, 1) == 0);
+}
+
+static void testLateDaysAndVerdicts() {
+  // What the profiles say is read again for every day that is taken, also one that arrives late:
+  // the third working day here is the one of the middle.
+  ClientPanel panel;
+  memset(&panel, 0, sizeof(panel));
+  CHECK(addProfileDay(panel, 0, kHillProfile, 181, 111, 70) == 0);
+  CHECK(addProfileDay(panel, 2, kHillProfile, 181, 111, 70) == 0);
+  CHECK(addProfileDay(panel, 1, kHillProfile, 181, 111, 70) == CHANGE_WEAK_BEGAN);
+  CHECK(panel.verdicts == VERDICT_WEAK && panel.owed == OWED_WEAK && panel.strip.size() == 3);
+  CHECK(panel.saidAt == dayEnd(2));  // what the client said of its alarm is the newest day's still
+  // A late day can take it back as well: a day on which the panel gave half its label, which
+  // arrives after the day that followed it.
+  CHECK(addProfileDay(panel, 3, kHillProfile, 181, 111, 70) == 0);
+  CHECK(addProfileDay(panel, 5, kHillProfile, 181, 111, 70) == 0);
+  uint16_t changes = 0xFFFF;
+  CHECK(panel.addDay(profileDay(4, kHillProfile, 400, 250), 0, &changes, labelOnly(70)));
+  CHECK(changes == CHANGE_WEAK_ENDED && panel.verdicts == 0 && panel.owed == 0);
+  // A late day says nothing of the dropping out, which looks at the newest days only. The first
+  // rated power it brings marks the days held up to the newest as days that begin no weak.
+  ClientPanel drop;
+  memset(&drop, 0, sizeof(drop));
+  for (int day = 0; day < 7; ++day) addProfileDay(drop, day, kHillProfile, 181, 111, 0, 829);
+  CHECK(addProfileDay(drop, 9, kHillProfile, 181, 111, 0, 266) == 0);
+  CHECK(addProfileDay(drop, 8, kHillProfile, 181, 111, 70, 266) == 0);
+  CHECK(drop.usualSunMin == 0 && drop.owed == 0 && drop.labelW == 70 && drop.raisedAt == dayEnd(9));
+
+  // A day older than all 14 held is not taken, and changes nothing: not the label either.
+  ClientPanel full;
+  memset(&full, 0, sizeof(full));
+  for (int day = 1; day <= 14; ++day) addProfileDay(full, day, kHillProfile, 181, 111, 70);
+  CHECK(full.verdicts == VERDICT_WEAK);
+  const ClientPanel before = full;
+  changes = 0xFFFF;
+  CHECK(!full.addDay(profileDay(0, kHillProfile, 800, 500), 0, &changes, labelOnly(30)));
+  CHECK(changes == 0 && samePanel(full, before));
+  // The newest day again, with the label corrected in between: read again, against the new label.
+  changes = 0xFFFF;
+  CHECK(full.addDay(profileDay(14, kHillProfile, 181, 111), 0, &changes, labelOnly(30)));
+  CHECK(changes == (CHANGE_WEAK_ENDED | CHANGE_SMALL_BEGAN) && full.labelW == 30 && full.strip.size() == 14);
+
+  // A day can begin the dropping out and a verdict at once.
+  ClientPanel both;
+  memset(&both, 0, sizeof(both));
+  for (int day = 0; day < 5; ++day) addProfileDay(both, day, kHillProfile, 100, 60, 0, 829);
+  addProfileDay(both, 5, kNotchProfile, 555, 300, 0, 829);
+  addProfileDay(both, 6, kNotchProfile, 555, 300, 0, 829);
+  CHECK(addProfileDay(both, 7, kNotchProfile, 555, 300, 0, 266) == 0);
+  CHECK(addProfileDay(both, 8, kNotchProfile, 555, 300, 0, 266) == (CHANGE_DROP_BEGAN | CHANGE_SHADE_BEGAN));
+  CHECK(both.owed == (OWED_DROP | OWED_SHADE) && both.status() == STATUS_DROPPING);
+  both.told(OWED_DROP);
+  CHECK(both.owed == OWED_SHADE);
+  both.told(OWED_ALL);
+  CHECK(both.owed == 0 && both.verdicts == VERDICT_SHADE && both.usualSunMin == 829);
+}
+
+// The label's power from the settings, as the server's page writes them and as a person may
+// have written them by hand.
+static uint16_t labelOf(const char *settings) {
+  JsonDocument doc;
+  const DeserializationError err = deserializeJson(doc, settings);
+  CHECK(err == DeserializationError::Ok);
+  return labelWatts(doc["solarPanel"]);
+}
+
+#define CHECK_LABEL(settings, want)                                                             \
+  do {                                                                                          \
+    const unsigned got_ = labelOf(settings);                                                    \
+    ++gChecks;                                                                                  \
+    if (got_ != (unsigned)(want)) {                                                             \
+      ++gFailures;                                                                              \
+      printf("FAIL %s:%d: label %u W, want %u W\n", __FILE__, __LINE__, got_, (unsigned)(want)); \
+    }                                                                                           \
+  } while (0)
+
+static void testLabelWatts() {
+  // As the page writes it: every figure of the label, and how many panels.
+  CHECK_LABEL("{\"site\":\"A\",\"solarPanel\":{\"model\":\"KC70\",\"watts\":70,\"vmp\":16.9,\"imp\":4.14,"
+              "\"voc\":21.5,\"isc\":4.35,\"count\":1}}",
+              70);
+  CHECK_LABEL("{\"solarPanel\":{\"watts\":70,\"count\":2}}", 140);
+  CHECK_LABEL("{\"solarPanel\":{\"watts\":70.4,\"count\":3}}", 211);    // 211.2
+  CHECK_LABEL("{\"solarPanel\":{\"watts\":70.5}}", 71);                 // rounded, one panel
+  CHECK_LABEL("{\"solarPanel\":{\"watts\":0.6}}", 1);
+  CHECK_LABEL("{\"solarPanel\":{\"watts\":200,\"count\":100}}", 20000);  // WATTS_MAX, and PANELS_MAX
+  // No label: no "solarPanel", none in it, or no power in it.
+  CHECK_LABEL("{\"site\":\"A\"}", 0);
+  CHECK_LABEL("{\"solarPanel\":null}", 0);
+  CHECK_LABEL("{\"solarPanel\":{}}", 0);
+  CHECK_LABEL("{\"solarPanel\":{\"model\":\"KC70\",\"vmp\":16.9,\"count\":1}}", 0);
+  CHECK_LABEL("{\"solarPanel\":70}", 0);
+  // Figures that are no label to judge against.
+  CHECK_LABEL("{\"solarPanel\":{\"watts\":0}}", 0);
+  CHECK_LABEL("{\"solarPanel\":{\"watts\":0.4}}", 0);       // under half a watt
+  CHECK_LABEL("{\"solarPanel\":{\"watts\":-70}}", 0);
+  CHECK_LABEL("{\"solarPanel\":{\"watts\":\"70\"}}", 0);    // text, not a number
+  CHECK_LABEL("{\"solarPanel\":{\"watts\":true}}", 0);
+  CHECK_LABEL("{\"solarPanel\":{\"watts\":70,\"count\":0}}", 0);
+  CHECK_LABEL("{\"solarPanel\":{\"watts\":70,\"count\":101}}", 0);
+  CHECK_LABEL("{\"solarPanel\":{\"watts\":70,\"count\":-1}}", 0);
+  CHECK_LABEL("{\"solarPanel\":{\"watts\":70,\"count\":256}}", 0);  // not taken as 0 or 1 either
+  CHECK_LABEL("{\"solarPanel\":{\"watts\":70,\"count\":1.5}}", 0);
+  CHECK_LABEL("{\"solarPanel\":{\"watts\":70,\"count\":\"2\"}}", 0);
+  CHECK_LABEL("{\"solarPanel\":{\"watts\":70,\"count\":null}}", 70);  // as if not given
+  CHECK_LABEL("{\"solarPanel\":{\"watts\":200.01,\"count\":100}}", 0);  // over WATTS_MAX
+  CHECK_LABEL("{\"solarPanel\":{\"watts\":20000.5}}", 0);
+  CHECK_LABEL("{\"solarPanel\":{\"watts\":1e300}}", 0);
+  // Read with a filter, as the server reads it out of the client's whole settings.
+  JsonDocument filter;
+  filter["solarPanel"]["watts"] = true;
+  filter["solarPanel"]["count"] = true;
+  JsonDocument doc;
+  CHECK(deserializeJson(doc, "{\"site\":\"A\",\"sensors\":[{\"t\":1}],\"solarPanel\":{\"model\":\"KC70\",\"watts\":70,"
+                             "\"count\":2}}",
+                        DeserializationOption::Filter(filter)) == DeserializationError::Ok);
+  CHECK(labelWatts(doc["solarPanel"]) == 140);
+  CHECK(doc["site"].isNull() && doc["solarPanel"]["model"].isNull());
+}
+
+static void testStatusOrder() {
+  // The one that needs a look first: no sun, a day without sun, dropping out, then weak, too
+  // small, shade.
+  ClientPanel panel;
+  memset(&panel, 0, sizeof(panel));
+  panel.verdicts = VERDICT_SHADE;
+  CHECK(panel.status() == STATUS_NONE);  // no day yet
+  panel.strip.add(markOf(dayEnd(0), 1440, 600));
+  CHECK(panel.status() == STATUS_SHADE);
+  panel.verdicts = VERDICT_SMALL | VERDICT_SHADE;
+  CHECK(panel.status() == STATUS_SMALL);
+  panel.verdicts = VERDICT_WEAK | VERDICT_SHADE;
+  CHECK(panel.status() == STATUS_WEAK);
+  panel.verdicts = VERDICT_ALL;
+  CHECK(panel.status() == STATUS_WEAK);
+  panel.usualSunMin = 829;
+  CHECK(panel.status() == STATUS_DROPPING);
+  panel.strip.add(markOf(dayEnd(1), 1440, 3));
+  CHECK(panel.status() == STATUS_DARK_DAY);
+  panel.darkHours = 27;
+  CHECK(panel.status() == STATUS_NO_SUN);
+  CHECK_TEXT(statusName(STATUS_WEAK), "weak");
+  CHECK_TEXT(statusName(STATUS_SMALL), "small");
+  CHECK_TEXT(statusName(STATUS_SHADE), "shade");
+  CHECK_TEXT(statusName(STATUS_OK), "ok");
+  CHECK_TEXT(statusName((Status)11), "none");
+}
+
+// ---------------------------------------------------------------------------------------------
+// The server: the words for what the profiles say
+// ---------------------------------------------------------------------------------------------
+
+// `count` half hours from `first` on, around the clock, as bits.
+static uint64_t halfHours(unsigned first, unsigned count) {
+  uint64_t bits = 0;
+  for (unsigned k = 0; k < count; ++k) {
+    bits |= 1ULL << ((first + k) % SLOTS);
+  }
+  return bits;
+}
+
+static const char *hoursText(uint64_t slots, int offsetMin) {
+  static char text[HOURS_TEXT_MAX];
+  memset(text, 0x7F, sizeof(text));
+  describeHours(slots, offsetMin, text, sizeof(text));
+  return text;
+}
+
+static void testDescribeHours() {
+  CHECK_TEXT(hoursText(0, 0), "");
+  CHECK_TEXT(hoursText(halfHours(0, 48), 0), "all day");
+  CHECK_TEXT(hoursText(halfHours(0, 48), -360), "all day");
+  CHECK_TEXT(hoursText(halfHours(21, 3), 0), "10:30 to 12:00");
+  CHECK_TEXT(hoursText(halfHours(21, 1), 0), "10:30 to 11:00");
+  // On a clock ahead of UTC or behind it, by hours, half hours and quarters.
+  CHECK_TEXT(hoursText(halfHours(21, 3), -360), "04:30 to 06:00");
+  CHECK_TEXT(hoursText(halfHours(21, 3), -300), "05:30 to 07:00");
+  CHECK_TEXT(hoursText(halfHours(21, 3), 330), "16:00 to 17:30");
+  CHECK_TEXT(hoursText(halfHours(21, 3), 345), "16:15 to 17:45");
+  CHECK_TEXT(hoursText(halfHours(21, 3), -210), "07:00 to 08:30");
+  CHECK_TEXT(hoursText(halfHours(21, 3), 840), "00:30 to 02:00");
+  CHECK_TEXT(hoursText(halfHours(21, 3), -720), "22:30 to 00:00");
+  // An offset of more than a day is the same clock.
+  CHECK_TEXT(hoursText(halfHours(21, 3), 1440), "10:30 to 12:00");
+  CHECK_TEXT(hoursText(halfHours(21, 3), -1440), "10:30 to 12:00");
+  CHECK_TEXT(hoursText(halfHours(21, 3), 1500), "11:30 to 13:00");
+  CHECK_TEXT(hoursText(halfHours(21, 3), -1500), "09:30 to 11:00");
+  CHECK_TEXT(hoursText(halfHours(21, 3), -360 - 2880), "04:30 to 06:00");
+
+  // Two stretches, and more than two.
+  CHECK_TEXT(hoursText(halfHours(21, 3) | halfHours(28, 1), 0), "10:30 to 12:00 and 14:00 to 14:30");
+  CHECK_TEXT(hoursText(halfHours(21, 3) | halfHours(28, 1) | halfHours(32, 2), 0),
+             "10:30 to 12:00 and 14:00 to 14:30 and other times");
+  CHECK_TEXT(hoursText(0x555555555555ULL, 0), "00:00 to 00:30 and 01:00 to 01:30 and other times");
+  CHECK_TEXT(hoursText(0xAAAAAAAAAAAAULL, 0), "00:30 to 01:00 and 01:30 to 02:00 and other times");
+  // In the order of the clock's day: 01:00 UTC is the evening before in Chicago, 15:00 UTC the morning.
+  CHECK_TEXT(hoursText(halfHours(2, 2) | halfHours(30, 2), 0), "01:00 to 02:00 and 15:00 to 16:00");
+  CHECK_TEXT(hoursText(halfHours(2, 2) | halfHours(30, 2), -360), "09:00 to 10:00 and 19:00 to 20:00");
+  CHECK_TEXT(hoursText(halfHours(2, 2) | halfHours(30, 2) | halfHours(12, 1), -360),
+             "00:00 to 00:30 and 09:00 to 10:00 and other times");
+  // On a clock a quarter off, the day's first stretch is the first that begins after its midnight.
+  CHECK_TEXT(hoursText(halfHours(36, 1) | halfHours(38, 1), 345), "00:45 to 01:15 and 23:45 to 00:15");
+
+  // Over midnight, up to it and from it.
+  CHECK_TEXT(hoursText(halfHours(46, 4), 0), "23:00 to 01:00");
+  CHECK_TEXT(hoursText(halfHours(44, 4), 0), "22:00 to 00:00");
+  CHECK_TEXT(hoursText(halfHours(0, 2), 0), "00:00 to 01:00");
+  CHECK_TEXT(hoursText(halfHours(46, 4) | halfHours(10, 2), 0), "05:00 to 06:00 and 23:00 to 01:00");
+  CHECK_TEXT(hoursText(halfHours(11, 3), -360), "23:30 to 01:00");
+  CHECK_TEXT(hoursText(halfHours(6, 47), 0), "03:00 to 02:30");
+  // Bits beyond the day's half hours are not looked at.
+  CHECK_TEXT(hoursText((1ULL << 50) | halfHours(21, 3), 0), "10:30 to 12:00");
+  CHECK_TEXT(hoursText(1ULL << 50, 0), "");
+  CHECK_TEXT(hoursText(~0ULL, 0), "all day");
+
+  // The longest there is fills the buffer to its last character.
+  CHECK(strlen(hoursText(halfHours(21, 3) | halfHours(28, 1) | halfHours(32, 2), 0)) == HOURS_TEXT_MAX - 1);
+  // A buffer too small cuts the text and does not run over.
+  char small[24];
+  memset(small, 0x7F, sizeof(small));
+  describeHours(halfHours(21, 3) | halfHours(28, 1), 0, small, 8);
+  CHECK_TEXT(small, "10:30 t");
+  CHECK(small[8] == 0x7F);
+  describeHours(halfHours(21, 3) | halfHours(28, 1), 0, small, 20);
+  CHECK_TEXT(small, "10:30 to 12:00 and ");
+  describeHours(halfHours(21, 3), 0, small, 1);
+  CHECK_TEXT(small, "");
+  small[0] = 'x';
+  describeHours(halfHours(21, 3), 0, small, 0);
+  CHECK(small[0] == 'x');
+  CHECK_TEXT(clockName(0), "UTC");
+  CHECK_TEXT(clockName(-360), "server time");
+  CHECK_TEXT(clockName(60), "server time");
+}
+
+// A hill with three dips in it that still works all day: from 08:00 UTC, with the dips at 11:00,
+// 12:30 and 14:00.
+static const char *const kThreeDips = "................0135792992992975310.............";
+// 63 characters, the longest site name the server keeps.
+static const char *const kLongestSite = "Silas Solar Site With A Name That Is As Long As Any Name May Be";
+
+// Fourteen days PROFILE_APART_SEC apart, as close as days are all read (daysRead()), so that eight
+// of them ended within the last week (SMALL_WINDOW_SEC): each with `prof`, the best half hour and
+// the energy as large as a day keeps, judged against `label`.
+static ClientPanel crowdedPanel(const char *prof, uint16_t label) {
+  ClientPanel panel;
+  memset(&panel, 0, sizeof(panel));
+  for (uint32_t i = 0; i < STRIP_DAYS; ++i) {
+    DayMark m = markOf(dayEnd(0) + i * PROFILE_APART_SEC, 1440, 1440);
+    CHECK(setProfile(&m, prof, 65535, 65535));
+    uint16_t changes = 0;
+    CHECK(panel.addDay(m, 0, &changes, labelOnly(label)));
+  }
+  return panel;
+}
+
+static void testVerdictTexts() {
+  char text[ATTENTION_TEXT_MAX];
+  char alert[VERDICT_ALERT_TEXT_MAX];
+  memset(text, 0x7F, sizeof(text));
+  memset(alert, 0x7F, sizeof(alert));
+
+  // A weak panel.
+  const ClientPanel weak = panelAfter(*fortnightNamed("weak panel (30%), load 0.5 A, clear winter"));
+  CHECK(weak.verdicts == VERDICT_WEAK && weak.status() == STATUS_WEAK);
+  CHECK(describeAttention(weak, text, sizeof(text)));
+  CHECK_TEXT(text, "the solar panel looks weak: its best half hour in 14 days gave 18.0 W, under half its rated 70 W");
+  describeVerdictAlert(weak, VERDICT_WEAK, "Silas", 0, alert, sizeof(alert));
+  CHECK_TEXT(alert,
+             "Silas: the solar panel looks weak: its best half hour in 14 days gave 18.0 W, under half its rated 70 W. "
+             "On 14 of those days the battery took all the panel gave through the middle of the day, so the panel set "
+             "that figure and not the battery. Look for dirt or damage on the panel, a failed bypass diode or a poor "
+             "connection, and check the label figures in the client's settings.");
+  CHECK(plainAscii(alert));
+  // The first day it is said: the third.
+  const ClientPanel weak3 = panelAfter(*fortnightNamed("weak panel (30%), load 0.5 A, clear winter"), 3);
+  CHECK(weak3.owed == OWED_WEAK);
+  describeVerdictAlert(weak3, VERDICT_WEAK, "Silas", -360, alert, sizeof(alert));
+  CHECK(strncmp(alert, "Silas: the solar panel looks weak: its best half hour in 3 days gave 18.0 W, under half its "
+                       "rated 70 W. On 3 of those days the battery took",
+                139) == 0);
+  // While it stays said with a best that no working day gave, the alert gives the share of the
+  // rated power that the best half hour gave, and neither the figure nor that the panel set it:
+  // here a table, on which the battery was full by mid-morning, gave 34.9 W, under half. (Before:
+  // "34.9 W at its best in 4 days ... That is the mean of its best half hour.") ...
+  ClientPanel kept;
+  memset(&kept, 0, sizeof(kept));
+  for (int day = 0; day < 3; ++day) addProfileDay(kept, day, kHillProfile, 181, 111, 70);
+  addProfileDay(kept, 3, kTableProfile, 349, 200, 70);
+  CHECK(kept.verdicts == VERDICT_WEAK && readDays(kept.strip, 70).workDays == 0);
+  CHECK(readDays(kept.strip, 70).bestWTenths == 349 && !shapeOfText(kTableProfile).working);
+  describeVerdictAlert(kept, VERDICT_WEAK, "Silas", 0, alert, sizeof(alert));
+  CHECK_TEXT(alert,
+             "Silas: the solar panel looks weak: its best half hour in 4 days gave under half its rated 70 W. Look "
+             "for dirt or damage on the panel, a failed bypass diode or a poor connection, and check the label "
+             "figures in the client's settings.");
+  // ... and with one day left that has a profile, it is one day.
+  memset(&kept, 0, sizeof(kept));
+  for (int day = 0; day < 3; ++day) addProfileDay(kept, day, kHillProfile, 181, 111, 70);
+  for (int day = 3; day < 16; ++day) {
+    uint16_t changes = 0;
+    CHECK(kept.addDay(markOf(dayEnd(day), 1440, 600), 0, &changes, labelOnly(70)) && changes == 0);
+  }
+  CHECK(describeAttention(kept, text, sizeof(text)));
+  CHECK_TEXT(text, "the solar panel looks weak: its best half hour in 1 day gave 18.1 W, under half its rated 70 W");
+  // When no day held has a profile any more, the days without one show what the panel gave at
+  // their polls: 54.9 W, more than half its rated 70 W, which ends it. (Days that show under half,
+  // or none, hold it: testWeakHeldThroughDaysWithNothingRead().)
+  uint16_t ended = 0;
+  CHECK(kept.addDay(markOf(dayEnd(16), 1440, 600), 0, &ended, labelOnly(70)) && ended == CHANGE_WEAK_ENDED);
+  CHECK(kept.verdicts == 0 && readDays(kept.strip, 70).profiledDays == 0);
+  CHECK(!describeAttention(kept, text, sizeof(text)));
+  CHECK_TEXT(text, "");
+
+  // A panel too small for its site.
+  const ClientPanel small = panelAfter(*fortnightNamed("panel too small: load 2 A, clear winter"));
+  CHECK(small.verdicts == VERDICT_SMALL && small.status() == STATUS_SMALL);
+  CHECK(describeAttention(small, text, sizeof(text)));
+  CHECK_TEXT(text, "the solar panel looks too small for this site: the battery took all it gave on 7 days of the last week");
+  describeVerdictAlert(small, VERDICT_SMALL, "Silas", 0, alert, sizeof(alert));
+  CHECK_TEXT(alert,
+             "Silas: the solar panel looks too small for this site: the battery took all it gave on 7 days of the last "
+             "week. It took everything from morning to evening, so it did not fill. The panel itself is not the weak "
+             "part: its best half hour gave 54.8 W, against its rated 70 W. The site uses more than the panel puts "
+             "back: a bigger panel or a smaller load.");
+  CHECK(plainAscii(alert));
+  // ... where the client loses power every night: the battery is named too.
+  const ClientPanel cut = panelAfter(*fortnightNamed("too small, cut off each night: load 2 A, clear winter"));
+  describeVerdictAlert(cut, VERDICT_SMALL, "Silas", 0, alert, sizeof(alert));
+  CHECK_TEXT(alert,
+             "Silas: the solar panel looks too small for this site: the battery took all it gave on 7 days of the last "
+             "week. It took everything from morning to evening, so it did not fill. The panel itself is not the weak "
+             "part: its best half hour gave 54.8 W, against its rated 70 W. The site uses more than the panel puts "
+             "back: a bigger panel or a smaller load. On 7 of those days the client had no power when the sun came up, "
+             "so the battery may also no longer hold a night's worth.");
+
+  // Shade, alone and with one of the other two, on UTC and on the server's clock.
+  const ClientPanel shade = panelAfter(*fortnightNamed("shade 13:00 to 15:30, hungry, mixed winter"));
+  CHECK(shade.verdicts == VERDICT_SHADE && shade.status() == STATUS_SHADE);
+  CHECK(describeAttention(shade, text, sizeof(text)));
+  CHECK_TEXT(text, "the solar panel looks shaded from 13:00 to 15:30 (UTC)");
+  CHECK(describeAttention(shade, text, sizeof(text), -360));
+  CHECK_TEXT(text, "the solar panel looks shaded from 07:00 to 09:30 (server time)");
+  describeVerdictAlert(shade, VERDICT_SHADE, "Silas", -360, alert, sizeof(alert));
+  CHECK_TEXT(alert,
+             "Silas: the solar panel looks shaded from 07:00 to 09:30 (server time). At that time it gave half or less "
+             "of what it gave before and after, on at least 4 of the last 14 days. Cloud does not keep to the clock: "
+             "look for a pole, a tank, a tree or a building in the sun's path.");
+  CHECK(plainAscii(alert));
+  const ClientPanel both = panelAfter(*fortnightNamed("shade 10:30 to 11:45, hungry, clear winter"));
+  CHECK(both.verdicts == (VERDICT_SMALL | VERDICT_SHADE));
+  CHECK(describeAttention(both, text, sizeof(text)));
+  CHECK_TEXT(text, "the solar panel looks too small for this site: the battery took all it gave on 7 days of the last week; "
+                   "it looks shaded from 10:30 to 11:30 (UTC)");
+  // Each alert tells of its own verdict only.
+  describeVerdictAlert(both, VERDICT_SHADE, "Silas", 0, alert, sizeof(alert));
+  CHECK(strncmp(alert, "Silas: the solar panel looks shaded from 10:30 to 11:30 (UTC). At that time", 75) == 0);
+  CHECK(strstr(alert, "too small") == nullptr);
+  describeVerdictAlert(both, VERDICT_SMALL, "Silas", 0, alert, sizeof(alert));
+  CHECK(strncmp(alert, "Silas: the solar panel looks too small for this site: the battery took all it gave on 7 days of "
+                       "the last week. It took",
+                118) == 0);
+  CHECK(strstr(alert, "shaded") == nullptr);
+  // Kept said by two or three days: the alert, when it goes out that late, says as many.
+  ClientPanel late;
+  memset(&late, 0, sizeof(late));
+  for (int day = 0; day < 4; ++day) addProfileDay(late, day, kNotchProfile, 555, 300, 0);
+  for (int day = 4; day < 15; ++day) addProfileDay(late, day, kHillProfile, 100, 60, 0);
+  CHECK(late.verdicts == VERDICT_SHADE && late.owed == OWED_SHADE && shadeSlots(late.strip, WITNESS_DAYS) == 0);
+  describeVerdictAlert(late, VERDICT_SHADE, "Silas", 0, alert, sizeof(alert));
+  CHECK(strncmp(alert, "Silas: the solar panel looks shaded from 11:00 to 12:00 (UTC). At that time it gave half or less of "
+                       "what it gave before and after, on at least 2 of the last 14 days.",
+                165) == 0);
+
+  // With the dropping out, the profiles' words follow it; with the alarm on or a day without sun
+  // those come alone, as the more urgent.
+  ClientPanel drop;
+  memset(&drop, 0, sizeof(drop));
+  for (int day = 0; day < 5; ++day) addProfileDay(drop, day, kHillProfile, 100, 60, 0, 829);
+  addProfileDay(drop, 5, kNotchProfile, 555, 300, 0, 829);
+  addProfileDay(drop, 6, kNotchProfile, 555, 300, 0, 829);
+  addProfileDay(drop, 7, kNotchProfile, 555, 300, 0, 266);
+  addProfileDay(drop, 8, kNotchProfile, 555, 300, 0, 266);
+  CHECK(drop.status() == STATUS_DROPPING && drop.verdicts == VERDICT_SHADE);
+  CHECK(describeAttention(drop, text, sizeof(text), -360));
+  CHECK_TEXT(text, "the solar panel drops out: sun on it for 4.4 h in the last day, 13.8 h is usual; it looks shaded from "
+                   "05:00 to 06:00 (server time)");
+  uint16_t changes = 0;
+  drop.addDay(profileDay(9, kNotchProfile, 555, 300, 3), 0, &changes, labelOnly(0));
+  CHECK(drop.status() == STATUS_DARK_DAY && drop.verdicts == VERDICT_SHADE);
+  CHECK(describeAttention(drop, text, sizeof(text)));
+  CHECK_TEXT(text, "only 3 min of sun on the solar panel in the last day (it read 19.2 V at most)");
+  drop.say(dayEnd(9) + 60, 27);
+  CHECK(describeAttention(drop, text, sizeof(text)));
+  CHECK_TEXT(text, "no steady sun on the solar panel for 27 h");
+
+  // describeVerdicts() by itself: the verdicts asked for, after what the text has.
+  char clause[VERDICTS_TEXT_MAX];
+  clause[0] = '\0';
+  describeVerdicts(both, VERDICT_SHADE, 0, clause, sizeof(clause));
+  CHECK_TEXT(clause, "the solar panel looks shaded from 10:30 to 11:30 (UTC)");
+  snprintf(clause, sizeof(clause), "first");
+  describeVerdicts(both, VERDICT_ALL, 0, clause, sizeof(clause));
+  CHECK_TEXT(clause, "first; it looks too small for this site: the battery took all it gave on 7 days of the last week; it "
+                     "looks shaded from 10:30 to 11:30 (UTC)");
+  snprintf(clause, sizeof(clause), "first");
+  describeVerdicts(both, VERDICT_WEAK, 0, clause, sizeof(clause));
+  CHECK_TEXT(clause, "first");
+  describeVerdicts(both, 0, 0, clause, sizeof(clause));
+  CHECK_TEXT(clause, "first");
+  describeVerdicts(both, VERDICT_ALL, 0, clause, 0);
+  CHECK_TEXT(clause, "first");
+  // Said of a panel whose days no longer show which half hours (a file written by hand): no times.
+  ClientPanel byHand;
+  memset(&byHand, 0, sizeof(byHand));
+  byHand.strip.add(markOf(dayEnd(0), 1440, 600));
+  byHand.verdicts = VERDICT_SHADE;
+  CHECK(describeAttention(byHand, text, sizeof(text)));
+  CHECK_TEXT(text, "the solar panel looks shaded for part of the day");
+  // Its alert, if still owed, names no time, so it gives no figure a day must reach before and
+  // after it, and says nothing of the days since (shadeBarOf() gives 0).
+  CHECK(shadeBarOf(byHand) == 0);
+  describeVerdictAlert(byHand, VERDICT_SHADE, "Silas", 0, alert, sizeof(alert));
+  CHECK_TEXT(alert, "Silas: the solar panel looks shaded for part of the day. At that time it gave half or less of "
+                    "what it gave before and after on days with sun. Cloud does not keep to the clock: look for a "
+                    "pole, a tank, a tree or a building in the sun's path.");
+  ClientPanel oneDay;
+  memset(&oneDay, 0, sizeof(oneDay));
+  oneDay.strip.add(profileDay(0, kHillProfile, 555, 353));
+  oneDay.verdicts = VERDICT_SMALL;
+  oneDay.labelW = 70;
+  CHECK(describeAttention(oneDay, text, sizeof(text)));
+  CHECK_TEXT(text, "the solar panel looks too small for this site: the battery took all it gave on most days of a week, "
+                   "and too few days since have shown it filling");
+
+  // No alert for a verdict that is not said, or for what is no single verdict.
+  const uint8_t kNone[] = {VERDICT_WEAK, VERDICT_SHADE, 0, VERDICT_WEAK | VERDICT_SMALL, VERDICT_ALL, 8, 0xFF};
+  for (size_t i = 0; i < sizeof(kNone); ++i) {
+    memset(alert, 0x7F, sizeof(alert));
+    describeVerdictAlert(small, kNone[i], "Silas", 0, alert, sizeof(alert));
+    CHECK_TEXT(alert, "");
+  }
+
+  // The longest of each. Weak with shade at three times of day, on the server's clock:
+  const ClientPanel wideWeak = crowdedPanel(kThreeDips, 65535);
+  CHECK(wideWeak.verdicts == (VERDICT_WEAK | VERDICT_SHADE));
+  CHECK(describeAttention(wideWeak, text, sizeof(text), -360));
+  CHECK_TEXT(text, "the solar panel looks weak: its best half hour in 14 days gave 6553.5 W, under half its rated "
+                   "65535 W; it looks shaded from 05:00 to 05:30 and 06:30 to 07:00 and other times (server time)");
+  CHECK(strlen(text) == 187);
+  // ... and in the server's serial line when weak begins, as the sketch writes it into its line of
+  // 160 characters with the end, for an id of CLIENT_ID_MAX characters: 148, whole. Weak begins only
+  // with days read, so its words with none, which would not fit beside this id, are never written
+  // there: the words are asked for here only with days read, as when weak begins. Asked for without
+  // that test, GCC 14 and newer at -O2 see the id's length and warn that those words would be cut.
+  const char *const longestId = "dev:8600000000000010000000000000000000000000001";
+  CHECK(strlen(longestId) == CLIENT_ID_MAX);
+  char serialLine[160];
+  const int serialHead = snprintf(serialLine, sizeof(serialLine), "Solar panel of %s looks weak: ", longestId);
+  CHECK(fits(serialHead, sizeof(serialLine)));
+  const Reading wideRead = readDays(wideWeak.strip, wideWeak.labelW);
+  CHECK(wideRead.profiledDays == 14);
+  if (wideRead.profiledDays > 0) {
+    describeWeak(wideWeak, wideRead, serialLine + serialHead, sizeof(serialLine) - (size_t)serialHead);
+  }
+  CHECK_TEXT(serialLine + serialHead, "its best half hour in 14 days gave 6553.5 W, under half its rated 65535 W");
+  CHECK(strlen(serialLine) == 148);
+  // ... too small with the same shade, which is longer:
+  const ClientPanel wideSmall = crowdedPanel(kThreeDips, 13107);
+  CHECK(wideSmall.verdicts == (VERDICT_SMALL | VERDICT_SHADE) && readDays(wideSmall.strip, 13107).smallDays == 8);
+  CHECK(describeAttention(wideSmall, text, sizeof(text), -360));
+  CHECK_TEXT(text, "the solar panel looks too small for this site: the battery took all it gave on 8 days of the last week; "
+                   "it looks shaded from 05:00 to 05:30 and 06:30 to 07:00 and other times (server time)");
+  CHECK(strlen(text) == 188);
+  CHECK(strlen(text) < VERDICTS_TEXT_MAX);
+  // ... and after the dropping out, the longest line of the daily email:
+  ClientPanel wideDrop = wideSmall;
+  wideDrop.usualSunMin = 1440;
+  CHECK(wideDrop.status() == STATUS_DROPPING);
+  CHECK(describeAttention(wideDrop, text, sizeof(text), -360));
+  CHECK(strncmp(text, "the solar panel drops out: sun on it for 24.0 h in the last day, 24.0 h is usual; it looks too small "
+                      "for this site",
+                114) == 0);
+  CHECK(strlen(text) == 257);
+  CHECK(strlen(text) < ATTENTION_TEXT_MAX);
+  CHECK(plainAscii(text));
+
+  // The three alerts at their longest, for the longest site name.
+  CHECK(strlen(kLongestSite) == 63);
+  describeVerdictAlert(wideWeak, VERDICT_WEAK, kLongestSite, -360, alert, sizeof(alert));
+  CHECK(strstr(alert, "On 14 of those days the battery took") != nullptr && strstr(alert, "client's settings.") != nullptr);
+  CHECK(strlen(alert) == 440);
+  describeVerdictAlert(wideWeak, VERDICT_SHADE, kLongestSite, -360, alert, sizeof(alert));
+  CHECK(strstr(alert, "and other times (server time). At that time") != nullptr && strstr(alert, "sun's path.") != nullptr);
+  CHECK(strlen(alert) == 365);
+  char cutProfile[SLOTS + 1];
+  makeProfile(cutProfile, '-', 20, "5678999876543210");
+  const ClientPanel wideCut = crowdedPanel(cutProfile, 13107);
+  CHECK(wideCut.verdicts == VERDICT_SMALL && readDays(wideCut.strip, 13107).cutDays == 8);
+  describeVerdictAlert(wideCut, VERDICT_SMALL, kLongestSite, -360, alert, sizeof(alert));
+  CHECK(strstr(alert, "The panel itself is not the weak part: its best half hour gave 6553.5 W, against its rated "
+                      "13107 W.") != nullptr);
+  CHECK(strstr(alert, "On 8 of those days the client had no power") != nullptr && strstr(alert, "night's worth.") != nullptr);
+  CHECK(strlen(alert) == 532);
+  CHECK(strlen(alert) < VERDICT_ALERT_TEXT_MAX);
+  CHECK(plainAscii(alert));
+
+  // A buffer too small for an alert gets the site and what is said, cut where it ends.
+  char tight[80];
+  memset(tight, 0x7F, sizeof(tight));
+  describeVerdictAlert(shade, VERDICT_SHADE, "Silas", 0, tight, 70);
+  CHECK_TEXT(tight, "Silas: the solar panel looks shaded from 13:00 to 15:30 (UTC)");
+  CHECK(tight[70] == 0x7F);
+  memset(tight, 0x7F, sizeof(tight));
+  describeVerdictAlert(shade, VERDICT_SHADE, "Silas", 0, tight, 20);
+  CHECK_TEXT(tight, "Silas: the solar pa");
+  CHECK(tight[20] == 0x7F);
+  tight[0] = 'x';
+  describeVerdictAlert(shade, VERDICT_SHADE, "Silas", 0, tight, 0);
+  CHECK(tight[0] == 'x');
+  // ... and one too small for the daily email's line cuts it.
+  memset(tight, 0x7F, sizeof(tight));
+  CHECK(describeAttention(both, tight, 40));
+  CHECK_TEXT(tight, "the solar panel looks too small for thi");
+  CHECK(tight[40] == 0x7F);
+  memset(tight, 0x7F, sizeof(tight));
+  CHECK(describeAttention(wideDrop, tight, 30, -360));
+  CHECK_TEXT(tight, "the solar panel drops out: su");
+  CHECK(tight[30] == 0x7F);
+}
+
+// ---------------------------------------------------------------------------------------------
+// The server's file: version 2, and version 1 read
+// ---------------------------------------------------------------------------------------------
+
+static void clientText(const ClientPanel &panel, char *out, size_t size) {
+  JsonDocument doc;
+  writeClient(panel, doc.to<JsonArray>());
+  CHECK(!doc.overflowed());
+  const size_t length = serializeJson(doc, out, size);
+  CHECK(length > 0 && length < size);
+}
+
+// Shade said of four clear days with the dip from 11:00 to 12:00 UTC (and told), then 14 overcast
+// days, which could not show it: held by the half hours that last bore it out.
+static ClientPanel heldShade() {
+  ClientPanel panel;
+  memset(&panel, 0, sizeof(panel));
+  for (int day = 0; day < 4; ++day) addProfileDay(panel, day, kNotchProfile, 555, 300, 0);
+  panel.told(OWED_SHADE);
+  for (int day = 4; day < 18; ++day) CHECK(addProfileDay(panel, day, kHillProfile, 100, 60, 0) == 0);
+  CHECK(panel.verdicts == VERDICT_SHADE && panel.owed == 0 && shadeSlots(panel.strip, 1) == 0);
+  CHECK(panel.shadeKept() == 0xC00000ULL && panel.shadeShoulders[0] == 305);
+  return panel;
+}
+
+// Whether the held shade alert's "No day since ..." (`alert`, of describeVerdictAlert()) is true of
+// the days read: none on which the battery took all the panel gave (shapeOf()), with the figure of
+// the words or more before and after a half hour named (shadeSlotsToTell()), gave that half hour
+// three quarters of the lower of those or more. A day's power before and after is taken within the
+// sun's time of the days read, as the rules take it: a day read has no sun outside it. True when
+// the alert does not say it, and false when it says it without a figure.
+static bool heldWordsHold(const ClientPanel &panel, const char *alert) {
+  static const char kSince[] = " No day since on which the battery took all the panel gave, with ";
+  const char *const at = strstr(alert, kSince);
+  if (at == nullptr) {
+    return strstr(alert, "No day since") == nullptr;
+  }
+  unsigned whole = 0;
+  unsigned tenth = 0;
+  if (sscanf(at + sizeof(kSince) - 1, "%u.%u", &whole, &tenth) != 2 || tenth > 9) {
+    return false;
+  }
+  const uint64_t bar = ((uint64_t)whole * 10U + tenth) * 20U;  // as slotPower() gives it
+  const uint64_t named = shadeSlotsToTell(panel);
+  const uint16_t read = daysRead(panel.strip);
+  uint32_t envelope[SLOTS];
+  uint8_t first = 0;
+  const uint8_t n = shadeSpan(panel.strip, read, envelope, &first);
+  for (uint8_t d = 0; d < panel.strip.size(); ++d) {
+    const DayMark &m = panel.strip.at(d);
+    if (!isRead(read, d) || !shapeOf(m).working) {
+      continue;
+    }
+    for (uint8_t i = 1; i + 1 < n; ++i) {
+      const uint8_t slot = (uint8_t)((first + i) % SLOTS);
+      const int32_t here = slotPower(m, slot);
+      if (((named >> slot) & 1ULL) == 0 || here < 0) {
+        continue;
+      }
+      const uint32_t left = highestPower(m, first, i);
+      const uint32_t right = highestPower(m, (uint8_t)((first + i + 1U) % SLOTS), (uint8_t)(n - i - 1U));
+      const uint32_t lower = left < right ? left : right;
+      if (lower >= bar && (uint64_t)here * 100U >= (uint64_t)lower * NEAR_PERCENT) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+static void testShadeHeld() {
+  // While shade is said the envelope may be up to NOTCH_HOLD_PERCENT of its lower shoulder; the
+  // witnesses still have at most half of theirs. Next to 5 tenths (11 twentieths of the best) a
+  // day's 3 tenths there (7: 63.6%) leaves a notch at that bar, and 4 tenths (9: 81.8%) does not.
+  Strip strip = stripOf(kNotchProfile, 3);
+  strip.add(profileDay(3, kShallowerNotch, 555, 300));
+  CHECK(shadeSlots(strip, 3) == 0 && shadeSlots(strip, 3, NOTCH_HOLD_PERCENT) == 0xC00000ULL);
+  CHECK(shadeSlots(strip, 4, NOTCH_HOLD_PERCENT) == 0);  // the shallower day is no witness
+  strip = stripOf(kNotchProfile, 3);
+  strip.add(profileDay(3, "................0123454489876543210.............", 555, 300));
+  CHECK(shadeSlots(strip, 3, NOTCH_HOLD_PERCENT) == 0);
+
+  // Days that could not show the dip hold it, each by itself: ...
+  char cut[SLOTS + 1];
+  makeProfile(cut, '-', 24, "9876543210");
+  struct Holding {
+    const char *prof;
+    uint16_t peakWTenths;
+  };
+  const Holding kHolding[] = {
+      {kNoProfile, 0},         // the client off around the clock: no profile
+      {kHillProfile, 30},      // snow on the panel: a glow of 3 W
+      {kHillProfile, 234},     // a dim day of sun: its shoulders there under half the one kept
+      // An overcast day at a little over half the clear days' power: its shoulders there are over
+      // half the one kept, but it gave those half hours under three quarters of it, 22.8 W of
+      // 30.5 W from 11:30. Under a grey sky a pole or a tank hardly darkens the panel.
+      {kHillProfile, 304},
+      {kShallowerNotch, 400},  // haze that half fills the dip: 63.6% of its own shoulder there
+      {kTableProfile, 555},    // the battery full before 11:00: its charger, not the sun, set the power
+      {cut, 555},              // the client back at noon after the low voltage disconnect
+      // The battery full at 13:00, after those half hours: they are lit, and the sun set the power
+      // there, but only a working day ends the hold (the header's top comment, "What none of this
+      // sees").
+      {"................0123456789733333310.............", 555},
+  };
+  for (size_t i = 0; i < sizeof(kHolding) / sizeof(kHolding[0]); ++i) {
+    ClientPanel panel = heldShade();
+    uint16_t changes = 0xFFFF;
+    DayMark m = markOf(dayEnd(18), 1440, 600);
+    if (kHolding[i].peakWTenths > 0) {
+      CHECK(setProfile(&m, kHolding[i].prof, kHolding[i].peakWTenths, 100));
+    }
+    CHECK(panel.addDay(m, 0, &changes, labelOnly(0)));
+    CHECK(changes == 0 && panel.verdicts == VERDICT_SHADE && panel.shadeKept() == 0xC00000ULL);
+    if (changes != 0) {
+      printf("  ended by: %s at %u\n", kHolding[i].prof, (unsigned)kHolding[i].peakWTenths);
+    }
+  }
+  // ... and a day of sun that gives either half hour lit at three quarters of the shoulder kept
+  // or more ends it: a tree felled, or a sun that has moved past what shades the panel.
+  ClientPanel panel = heldShade();
+  CHECK(addProfileDay(panel, 18, kHillProfile, 305, 186, 0) == CHANGE_SHADE_ENDED);
+  CHECK(panel.verdicts == 0 && panel.shadeKept() == 0 && panel.shadeShoulders[0] == 0);
+  panel = heldShade();
+  CHECK(addProfileDay(panel, 18, "................0123456289876543210.............", 555, 300, 0) == CHANGE_SHADE_ENDED);
+
+  // The half hours held are the ones the days last showed. The dip narrowed to 11:30 to 12:00
+  // before the overcast days; a clear day with 11:00 lit and 11:30 still dark holds it.
+  memset(&panel, 0, sizeof(panel));
+  for (int day = 0; day < 4; ++day) addProfileDay(panel, day, kNotchProfile, 555, 300, 0);
+  for (int day = 4; day < 8; ++day) {
+    CHECK(addProfileDay(panel, day, "................0123456289876543210.............", 555, 300, 0) == 0);
+  }
+  CHECK(panel.verdicts == VERDICT_SHADE && panel.shadeKept() == 0x800000ULL && panel.shadeShoulders[0] == 361);
+  for (int day = 8; day < 22; ++day) CHECK(addProfileDay(panel, day, kHillProfile, 100, 60, 0) == 0);
+  CHECK(panel.verdicts == VERDICT_SHADE && shadeSlotsToTell(panel.strip) == 0 && panel.shadeKept() == 0x800000ULL);
+  CHECK(addProfileDay(panel, 22, "................0123456289876543210.............", 555, 300, 0) == 0);
+  CHECK(addProfileDay(panel, 23, kHillProfile, 555, 353, 0) == CHANGE_SHADE_ENDED);
+
+  // Shade said with no half hours kept, as only a file written by hand has it, is held only while
+  // the days show it.
+  panel = heldShade();
+  panel.keepShade(0, nullptr);
+  CHECK(addProfileDay(panel, 18, kHillProfile, 100, 60, 0) == CHANGE_SHADE_ENDED);
+
+  // The words: the half hours held, on either clock, ...
+  panel = heldShade();
+  char text[ATTENTION_TEXT_MAX];
+  CHECK(describeAttention(panel, text, sizeof(text), -360));
+  CHECK_TEXT(text, "the solar panel looks shaded from 05:00 to 06:00 (server time)");
+  statusText(panel, text, sizeof(text));
+  CHECK(strstr(text, "\"txt\":\"the solar panel looks shaded from 11:00 to 12:00 (UTC)\"") != nullptr);
+  // ... and an alert still owed when the hold began, which counts no days: those that showed the
+  // dip may have left the 14.
+  memset(&panel, 0, sizeof(panel));
+  for (int day = 0; day < 4; ++day) addProfileDay(panel, day, kNotchProfile, 555, 300, 0);
+  for (int day = 4; day < 18; ++day) addProfileDay(panel, day, kHillProfile, 100, 60, 0);
+  CHECK(panel.verdicts == VERDICT_SHADE && panel.owed == OWED_SHADE && shadeSlotsToTell(panel.strip) == 0);
+  char alert[VERDICT_ALERT_TEXT_MAX];
+  describeVerdictAlert(panel, VERDICT_SHADE, "Silas", 0, alert, sizeof(alert));
+  CHECK_TEXT(alert,
+             "Silas: the solar panel looks shaded from 11:00 to 12:00 (UTC). At that time it gave half or less of what "
+             "it gave before and after on days with sun. No day since on which the battery took all the panel gave, "
+             "with 30.5 W or more before and after that time, has given that time three quarters of what it gave "
+             "before and after it. Cloud does not keep to the clock: look for a pole, a tank, a tree or a building in "
+             "the sun's path.");
+  CHECK(plainAscii(alert) && heldWordsHold(panel, alert));
+  // The longest such alert: three dips, on the server's clock, for the longest site name.
+  ClientPanel wide;
+  memset(&wide, 0, sizeof(wide));
+  for (int day = 0; day < 4; ++day) addProfileDay(wide, day, kThreeDips, 65535, 65535, 0);
+  for (int day = 4; day < 18; ++day) addProfileDay(wide, day, kHillProfile, 100, 60, 0);
+  CHECK(wide.verdicts == VERDICT_SHADE && shadeSlotsToTell(wide.strip) == 0);
+  CHECK(wide.shadeKept() == ((1ULL << 22) | (1ULL << 25) | (1ULL << 28)));
+  CHECK(wide.shadeShoulders[0] == SHADE_SHOULDER_MAX && wide.shadeShoulders[1] == SHADE_SHOULDER_MAX &&
+        wide.shadeShoulders[2] == SHADE_SHOULDER_MAX);
+  describeVerdictAlert(wide, VERDICT_SHADE, kLongestSite, -360, alert, sizeof(alert));
+  CHECK(strstr(alert, "and other times (server time). At that time") != nullptr && strstr(alert, "sun's path.") != nullptr);
+  CHECK(strstr(alert, " with 6225.8 W or more before and after that time, ") != nullptr && heldWordsHold(wide, alert));
+  CHECK(strlen(alert) == 528);
+  CHECK(strlen(alert) < VERDICT_ALERT_TEXT_MAX);
+}
+
+// The half hours kept, and their shoulder, are taken where the envelope's dip is half its
+// shoulder or less (shadeSlotsToKeep()), as when shade began, and not where a shallower one keeps
+// it said: once the clear day that set the shoulder leaves, a day that half fills the dip leaves
+// one of 63.6% of the dimmer days' shoulder, and a shoulder taken there, 22.0 W against the clear
+// day's 30.5 W, would let a dim day end the hold.
+static void testShadeKeptAtHalf() {
+  ClientPanel panel;
+  memset(&panel, 0, sizeof(panel));
+  CHECK(addProfileDay(panel, 0, kNotchProfile, 555, 300, 0) == 0);
+  CHECK(addProfileDay(panel, 1, kNotchProfile, 400, 216, 0) == 0);
+  CHECK(addProfileDay(panel, 2, kNotchProfile, 400, 216, 0) == 0);
+  CHECK(addProfileDay(panel, 3, kNotchProfile, 400, 216, 0) == CHANGE_SHADE_BEGAN);
+  CHECK(panel.shadeKept() == 0xC00000ULL && panel.shadeShoulders[0] == 305);
+  panel.told(OWED_SHADE);
+  CHECK(addProfileDay(panel, 4, kShallowerNotch, 400, 230, 0) == 0);
+  for (int day = 5; day < 15; ++day) CHECK(addProfileDay(panel, day, kHillProfile, 100, 60, 0) == 0);
+  // Day 0 has left: the dip that keeps it said is the shallower day's.
+  CHECK(panel.verdicts == VERDICT_SHADE && shadeSlotsToTell(panel.strip) == 0xC00000ULL);
+  CHECK(shadeSlotsToKeep(panel.strip) == 0 && shadeShoulderOf(panel.strip, 0xC00000ULL) == 220);
+  CHECK(panel.shadeKept() == 0xC00000ULL && panel.shadeShoulders[0] == 305);
+  CHECK(addProfileDay(panel, 15, kHillProfile, 100, 60, 0) == 0);
+  CHECK(addProfileDay(panel, 16, kHillProfile, 100, 60, 0) == 0);
+  CHECK(panel.verdicts == VERDICT_SHADE && shadeSlotsToTell(panel.strip) == 0);
+  // A dim day of sun, 25 W at its best: it gave 11:30 at 18.8 W, over three quarters of 22.0 W
+  // and under three quarters of 30.5 W. It holds.
+  CHECK(addProfileDay(panel, 17, kHillProfile, 250, 150, 0) == 0);
+  CHECK(panel.verdicts == VERDICT_SHADE && panel.owed == 0 && panel.shadeKept() == 0xC00000ULL);
+  CHECK(shadeSlotsLit(panel.strip, 0xC00000ULL, 220) == 0x800000ULL && shadeSlotsLit(panel.strip, 0xC00000ULL, 305) == 0);
+  // A clear one ends it.
+  CHECK(addProfileDay(panel, 18, kHillProfile, 555, 353, 0) == CHANGE_SHADE_ENDED);
+  CHECK(panel.shadeKept() == 0 && panel.shadeShoulders[0] == 0);
+
+  // Dips of half or less on dimmer days take the shoulder down with them: they are the days that
+  // bear it out then.
+  memset(&panel, 0, sizeof(panel));
+  for (int day = 0; day < 4; ++day) addProfileDay(panel, day, kNotchProfile, 555, 300, 0);
+  for (int day = 4; day < 18; ++day) CHECK(addProfileDay(panel, day, kNotchProfile, 400, 216, 0) == 0);
+  CHECK(panel.verdicts == VERDICT_SHADE && panel.shadeKept() == 0xC00000ULL && panel.shadeShoulders[0] == 220);
+}
+
+// The held shade alert gives a figure, the shoulder kept or more, and says that no day since with
+// that much or more before and after the half hours named has given them three quarters of what it
+// gave before and after. The shoulder kept is the lower of the most that the days held gave before
+// them and the most after them, when the days last showed the dip (shadeShoulderOf()). Days that
+// did not show it can set that above every day that did: here a bright morning clouded over from
+// 11:00, and a bright afternoon after cloud until 12:00, at 57.0 W, beside four days that showed
+// the dip at 38.0 W. A later day as bright as those four, which gave 11:00 30.0 W, 79% of its
+// 38.0 W before and after, does not end the hold, and the words do not say that no such day came:
+// they say that none came with 57.0 W or more before and after that time. One that did, and gave
+// 11:00 three quarters of it, ends it.
+static void testHeldShadeWordsGiveTheBar() {
+  const char *const kDip = "................0135792297654321................";
+  const char *const kMorning = "................0135791111111111................";
+  const char *const kAfternoon = "................0111111199876543................";
+  const char *const kLitAt11 = "................0135797797654321................";
+  ClientPanel panel;
+  memset(&panel, 0, sizeof(panel));
+  for (int day = 0; day < 3; ++day) CHECK(addProfileDay(panel, day, kDip, 400, 280, 0) == 0);
+  CHECK(addProfileDay(panel, 3, kDip, 400, 280, 0) == CHANGE_SHADE_BEGAN);
+  CHECK(panel.shadeKept() == 0xC00000ULL && panel.shadeShoulders[0] == 380);
+  CHECK(addProfileDay(panel, 4, kMorning, 600, 200, 0) == 0);
+  CHECK(addProfileDay(panel, 5, kAfternoon, 600, 200, 0) == 0);
+  CHECK(panel.shadeKept() == 0xC00000ULL && panel.shadeShoulders[0] == 570);
+  // Two weeks of overcast, with the email still owed: the days that showed the dip have left.
+  for (int day = 6; day < 20; ++day) CHECK(addProfileDay(panel, day, kHillProfile, 100, 60, 0) == 0);
+  CHECK(panel.verdicts == VERDICT_SHADE && panel.owed == OWED_SHADE && shadeSlotsToTell(panel.strip) == 0);
+  CHECK(panel.shadeKept() == 0xC00000ULL && panel.shadeShoulders[0] == 570);
+  const char *const kWords =
+      "Silas: the solar panel looks shaded from 11:00 to 12:00 (UTC). At that time it gave half or less of what it "
+      "gave before and after on days with sun. No day since on which the battery took all the panel gave, with 57.0 W "
+      "or more before and after that time, has given that time three quarters of what it gave before and after it. "
+      "Cloud does not keep to the clock: look for a pole, a tank, a tree or a building in the sun's path.";
+  char alert[VERDICT_ALERT_TEXT_MAX];
+  describeVerdictAlert(panel, VERDICT_SHADE, "Silas", 0, alert, sizeof(alert));
+  CHECK_TEXT(alert, kWords);
+  CHECK(heldWordsHold(panel, alert));
+  // The day as bright as those that showed the dip: 11:00 lit at 30.0 W, 38.0 W before and after.
+  ClientPanel dim = panel;
+  CHECK(addProfileDay(dim, 20, kLitAt11, 400, 290, 0) == 0);
+  CHECK(dim.verdicts == VERDICT_SHADE && dim.shadeKept() == 0xC00000ULL && dim.shadeShoulders[0] == 570);
+  CHECK(shadeSlotsLit(dim.strip, 0xC00000ULL, 570) == 0 && shapeOf(dim.strip.at(dim.strip.size() - 1U)).working);
+  describeVerdictAlert(dim, VERDICT_SHADE, "Silas", 0, alert, sizeof(alert));
+  CHECK_TEXT(alert, kWords);
+  CHECK(heldWordsHold(dim, alert));
+  // A day with 57.0 W before and after 11:00 that gave it 39.0 W, 68% of that, holds it too ...
+  ClientPanel under = panel;
+  CHECK(addProfileDay(under, 20, "................0135796697654321................", 600, 430, 0) == 0);
+  CHECK(under.verdicts == VERDICT_SHADE && under.shadeKept() == 0xC00000ULL);
+  describeVerdictAlert(under, VERDICT_SHADE, "Silas", 0, alert, sizeof(alert));
+  CHECK_TEXT(alert, kWords);
+  CHECK(heldWordsHold(under, alert));
+  // ... and one that gave it 45.0 W, 79%, ends it.
+  ClientPanel bright = panel;
+  CHECK(addProfileDay(bright, 20, kLitAt11, 600, 430, 0) == CHANGE_SHADE_ENDED);
+  CHECK(bright.verdicts == 0 && bright.shadeKept() == 0 && bright.owed == 0);
+}
+
+// The held shade alert's words on a walk by a fixed pseudo-random sequence of days, with the alert
+// owed throughout: clear days with what shades the panel at 11:00 or at 14:00 UTC or both, taken
+// away on some day or never; days of a bright morning clouded over from 11:00, or of a bright
+// afternoon after cloud until 12:00, which can set the shoulder kept above every day that showed a
+// dip; days with the shaded times half lit; overcast days; a battery full by mid-morning; and days
+// without a report, all at any brightness. Each day that shade is said, its words are held to the
+// days read (heldWordsHold()).
+static void testHeldShadeWordsWalk() {
+  static const char kCourse[] = "02356789999998765320";  // 08:00 to 18:00 UTC on a clear day
+  unsigned shaded = 0;
+  unsigned held = 0;
+  unsigned untrue = 0;
+  for (uint32_t seed = 1; seed <= 400; ++seed) {
+    uint32_t x = seed * 2654435761UL;
+    const auto pick = [&x](uint32_t n) -> uint32_t {
+      x = x * 1664525UL + 1013904223UL;
+      return (x >> 10) % n;
+    };
+    const uint32_t where = 1U + pick(3);  // 1: at 11:00, 2: at 14:00, 3: both
+    const int takenAway = pick(3) == 0 ? 1000 : 10 + (int)pick(35);
+    ClientPanel panel;
+    memset(&panel, 0, sizeof(panel));
+    uint32_t kind = 0;
+    int stretch = 0;
+    for (int day = 0; day < 50; ++day) {
+      if (stretch == 0) {
+        kind = pick(7);
+        stretch = 1 + (int)pick(5);
+      }
+      --stretch;
+      if (kind == 6) {
+        continue;  // no report
+      }
+      const bool there = day < takenAway;
+      char prof[SLOTS + 1];
+      memset(prof, '.', SLOTS);
+      prof[SLOTS] = '\0';
+      memcpy(prof + 16, kCourse, sizeof(kCourse) - 1U);
+      if (kind == 0 && there && (where & 1U) != 0) {
+        prof[22] = '2';
+        prof[23] = '3';
+      }
+      if ((kind == 0 || kind == 2) && there && (where & 2U) != 0) {
+        prof[28] = '3';
+        prof[29] = '2';
+      }
+      if (kind == 1) {
+        memset(prof + 22, '1', 13);
+      } else if (kind == 2) {
+        memset(prof + 17, '1', 7);
+      } else if (kind == 4) {
+        memset(prof + 22, '6', 2);
+        memset(prof + 28, '5', 2);
+      } else if (kind == 5) {
+        memcpy(prof, kTableProfile, SLOTS);
+      }
+      const uint16_t peak = (uint16_t)(kind == 3 ? 60U + pick(200) : 150U + pick(550));
+      addProfileDay(panel, day, prof, peak, (uint16_t)(peak / 2U + 20U), 0);
+      if ((panel.verdicts & VERDICT_SHADE) == 0) {
+        continue;
+      }
+      ++shaded;
+      char alert[VERDICT_ALERT_TEXT_MAX];
+      describeVerdictAlert(panel, VERDICT_SHADE, "Silas", 0, alert, sizeof(alert));
+      held += strstr(alert, "No day since") != nullptr ? 1U : 0U;
+      untrue += heldWordsHold(panel, alert) ? 0U : 1U;
+    }
+  }
+  CHECK(untrue == 0 && held > 1000);
+  printf("  (the held shade words on the walk: shade said on %u days, the held sentence on %u, untrue on %u)\n", shaded,
+         held, untrue);
+}
+
+// What ends shade that the half hours kept hold (shadeSlotsLit()): a working day read that gives
+// one of them at three quarters of the shoulder kept or more, with its own shoulders there at half
+// of it or more and the half hour at three quarters of the lower of them.
+static void testShadeLitDays() {
+  // A day on which the battery filled about noon (from a simulated winter): its charger then let
+  // through what the site used, at 4 and 5 tenths of the day's best from 13:30, a stretch too
+  // short for the sun's course to fall to half over it (chargerHeld()), so the day reads as a
+  // working one. At 14:00, the half hour kept, its shoulders are over half the 24.0 W kept and
+  // the half hour three quarters of the lower of them, but it gave 10.6 W, under three quarters
+  // of the shoulder kept. It holds.
+  const char *const kDipAt14 = "...............012345678998725420...............";
+  const char *const kGreyAt14 = "...............012345678998765420...............";
+  const char *const kFloat = "...............015861119987445520...............";
+  ClientPanel panel;
+  memset(&panel, 0, sizeof(panel));
+  for (int day = 0; day < 3; ++day) CHECK(addProfileDay(panel, day, kDipAt14, 436, 250, 0) == 0);
+  CHECK(addProfileDay(panel, 3, kDipAt14, 436, 250, 0) == CHANGE_SHADE_BEGAN);
+  panel.told(OWED_SHADE);
+  for (int day = 4; day < 18; ++day) CHECK(addProfileDay(panel, day, kGreyAt14, 100, 60, 0) == 0);
+  CHECK(panel.verdicts == VERDICT_SHADE && panel.shadeKept() == (1ULL << 28) && panel.shadeShoulders[0] == 240);
+  CHECK(shapeOf(profileDay(18, kFloat, 235, 110)).working);
+  ClientPanel held = panel;
+  CHECK(addProfileDay(held, 18, kFloat, 235, 110, 0) == 0);
+  CHECK(held.verdicts == VERDICT_SHADE && held.owed == 0 && held.shadeKept() == (1ULL << 28));
+  // A clear day without the dip ends it.
+  CHECK(addProfileDay(panel, 18, kGreyAt14, 436, 300, 0) == CHANGE_SHADE_ENDED);
+
+  // A day of sun from dawn at 06:00 to 11:30, and of cloud after it: it gave 11:00 at 28.5 W,
+  // over three quarters of the 30.5 W kept, and its shoulder before that half hour is as high,
+  // but the one after it, 13.5 W, is under half the shoulder kept: the sun was not out there as
+  // on the days that showed the dip. It holds. With 19.5 W after 11:30, it ends.
+  panel = heldShade();
+  CHECK(addProfileDay(panel, 18, "............0246789999943210....................", 300, 150, 0) == 0);
+  CHECK(panel.verdicts == VERDICT_SHADE && panel.shadeKept() == 0xC00000ULL);
+  panel = heldShade();
+  CHECK(addProfileDay(panel, 18, "............0246789999963210....................", 300, 150, 0) ==
+        CHANGE_SHADE_ENDED);
+
+  // A clear day without the dip whose report came less than 20 hours before the newest one is not
+  // read (daysRead()): the newest's profile carries the most of its sun. It holds. 20 hours before
+  // the newest, it is read and ends it.
+  panel = heldShade();
+  uint16_t changes = 0xFFFF;
+  DayMark late = profileDay(17, kHillProfile, 555, 353);
+  late.end = dayEnd(17) - 19UL * kHourSec;
+  CHECK(panel.addDay(late, 0, &changes, labelOnly(0)));
+  CHECK(changes == 0 && panel.verdicts == VERDICT_SHADE && panel.shadeKept() == 0xC00000ULL);
+  panel = heldShade();
+  late.end = dayEnd(17) - 20UL * kHourSec;
+  CHECK(panel.addDay(late, 0, &changes, labelOnly(0)));
+  CHECK(changes == CHANGE_SHADE_ENDED);
+}
+
+// Two shadows held together: a day that gives a half hour of one of them lit lets the half hours
+// of that one go, and the other's still hold shade (shadeSlotsGone()).
+static void testTwoShadesHeld() {
+  // Dips from 11:00 to 12:00 and from 14:00 to 15:00 UTC, then two weeks of overcast.
+  const char *const kTwoDips = "................0123452289871143210.............";
+  const uint64_t kFirst = 0xC00000ULL;     // 11:00 to 12:00
+  const uint64_t kSecond = 0x30000000ULL;  // 14:00 to 15:00
+  ClientPanel panel;
+  memset(&panel, 0, sizeof(panel));
+  for (int day = 0; day < 3; ++day) CHECK(addProfileDay(panel, day, kTwoDips, 555, 300, 0) == 0);
+  CHECK(addProfileDay(panel, 3, kTwoDips, 555, 300, 0) == CHANGE_SHADE_BEGAN);
+  panel.told(OWED_SHADE);
+  for (int day = 4; day < 18; ++day) CHECK(addProfileDay(panel, day, kHillProfile, 100, 60, 0) == 0);
+  CHECK(panel.verdicts == VERDICT_SHADE && panel.shadeKept() == (kFirst | kSecond));
+  CHECK(panel.shadeShoulders[0] == 305 && panel.shadeShoulders[1] == 250 && panel.shadeShoulders[2] == 0);
+  char text[ATTENTION_TEXT_MAX];
+  CHECK(describeAttention(panel, text, sizeof(text)));
+  CHECK_TEXT(text, "the solar panel looks shaded from 11:00 to 12:00 and 14:00 to 15:00 (UTC)");
+  // A clear day with the first dip and not the second: what shaded the panel from 14:00 is gone,
+  // and what shades it from 11:00 still holds shade, with no second email, and is all that is
+  // told. The server's file keeps it so.
+  ClientPanel one = panel;
+  CHECK(addProfileDay(one, 18, kNotchProfile, 555, 300, 0) == 0);
+  CHECK(one.verdicts == VERDICT_SHADE && one.owed == 0 && one.shadeKept() == kFirst);
+  CHECK(one.shadeShoulders[0] == 305 && one.shadeShoulders[1] == 0);
+  CHECK(describeAttention(one, text, sizeof(text)));
+  CHECK_TEXT(text, "the solar panel looks shaded from 11:00 to 12:00 (UTC)");
+  char line[CLIENT_LINE_MAX + 1];
+  CHECK(writeClientLine("dev:860000000000002", one, line, sizeof(line)) > 0);
+  char uid[CLIENT_ID_MAX + 1];
+  ClientPanel read;
+  memset(&read, 0x77, sizeof(read));
+  CHECK(readClientLine(line, uid, sizeof(uid), &read) && samePanel(read, one) && read.shadeKept() == kFirst);
+  // Days that cannot show the dip go on holding it, and a day that gives 11:00 lit ends it.
+  for (int day = 19; day < 25; ++day) CHECK(addProfileDay(one, day, kHillProfile, 100, 60, 0) == 0);
+  CHECK(one.verdicts == VERDICT_SHADE && one.shadeKept() == kFirst);
+  CHECK(addProfileDay(one, 25, kHillProfile, 555, 353, 0) == CHANGE_SHADE_ENDED);
+  CHECK(one.shadeKept() == 0 && one.shadeShoulders[0] == 0);
+  // Half hours side by side are taken for one shadow's: 14:00 lit and 14:30 still dark, as when
+  // what shades the panel has moved with the season, lets both go.
+  ClientPanel two = panel;
+  CHECK(addProfileDay(two, 18, "................0123452289876143210.............", 555, 300, 0) == 0);
+  CHECK(two.verdicts == VERDICT_SHADE && two.shadeKept() == kFirst);
+  // The second dip and not the first: the other way round.
+  two = panel;
+  CHECK(addProfileDay(two, 18, "................0123456789871143210.............", 555, 300, 0) == 0);
+  CHECK(two.verdicts == VERDICT_SHADE && two.shadeKept() == kSecond);
+  CHECK(describeAttention(two, text, sizeof(text)));
+  CHECK_TEXT(text, "the solar panel looks shaded from 14:00 to 15:00 (UTC)");
+  // A day that gives both lit ends it.
+  two = panel;
+  CHECK(addProfileDay(two, 18, kHillProfile, 555, 353, 0) == CHANGE_SHADE_ENDED);
+
+  // Around the clock: where noon is near midnight UTC, half hours 47 and 0 are side by side. A day
+  // that gives 23:30 lit, with dips at 00:00 and at 02:30, shows the shadow of 23:30 and 00:00
+  // gone, and not the one of 02:30.
+  Strip strip{};
+  CHECK(strip.add(profileDay(0, "29876143210.............................01234567", 555, 300)));
+  CHECK(shapeOf(strip.at(0)).working);
+  const uint64_t kept = (1ULL << 47) | 1ULL | (1ULL << 5);
+  CHECK(shadeSlotsLit(strip, kept, 400) == (1ULL << 47));
+  CHECK(shadeSlotsGone(strip, kept, 400) == ((1ULL << 47) | 1ULL));
+  CHECK(shadeSlotsGone(strip, kept, 600) == 0);  // 23:30 at 41.6 W: under three quarters of 60.0 W
+}
+
+// Of two shadows held, one that the days held no longer show, while the other's still bear shade
+// out, stays kept beside it until a day shows it gone (verdictChange()): nothing has shown that what
+// shades the panel there went. A dip that moved to the half hour next to the ones kept is the same
+// shadow's, and the half hours kept move with it.
+static void testTwoShadesKeptApart() {
+  // Dips from 11:00 to 12:00 and from 14:00 to 15:00 UTC; then six days of clear mornings and cloud
+  // from 13:30, which show the first dip and neither show the second nor give its time lit; then two
+  // weeks of overcast. On day 14 the second dip has 3 days held to the first's 9, and on day 17 none.
+  const char *const kTwoDips = "................0123452289871143210.............";
+  const char *const kCloudFrom1330 = "................0123452289821111110.............";
+  const char *const kSecondDip = "................0123456789871143210.............";
+  const uint64_t kFirst = 0xC00000ULL;     // 11:00 to 12:00
+  const uint64_t kSecond = 0x30000000ULL;  // 14:00 to 15:00
+  ClientPanel panel;
+  memset(&panel, 0, sizeof(panel));
+  for (int day = 0; day < 3; ++day) CHECK(addProfileDay(panel, day, kTwoDips, 555, 300, 0) == 0);
+  CHECK(addProfileDay(panel, 3, kTwoDips, 555, 300, 0) == CHANGE_SHADE_BEGAN);
+  panel.told(OWED_SHADE);
+  for (int day = 4; day < 10; ++day) CHECK(addProfileDay(panel, day, kCloudFrom1330, 555, 250, 0) == 0);
+  CHECK(panel.verdicts == VERDICT_SHADE && panel.shadeKept() == (kFirst | kSecond));
+  CHECK(panel.shadeShoulders[0] == 305 && panel.shadeShoulders[1] == 250 && panel.shadeShoulders[2] == 0);
+  // A clear day with the first dip and the second's time lit, while the first's days bear shade out:
+  // what shaded the panel from 14:00 is gone, and its half hours go.
+  ClientPanel lit = panel;
+  CHECK(addProfileDay(lit, 10, kNotchProfile, 555, 300, 0) == 0);
+  CHECK(lit.verdicts == VERDICT_SHADE && lit.shadeKept() == kFirst);
+  CHECK(lit.shadeShoulders[0] == 305 && lit.shadeShoulders[1] == 0);
+  // What shaded the panel from 11:00 goes while its days still show it. Once the second's days
+  // have left the two weeks, a day with sun to 70 W and 11:00 at 60% of its shoulder (neither
+  // dipped nor lit) leaves the first's days showing it at up to NOTCH_HOLD_PERCENT and none
+  // bearing it out, so its shoulder kept stays 30.5 W. Then a clear day as bright as those that
+  // showed the dip, with the second's dip, gives 11:00 and 11:30 lit at 25.0 W against its 30.5 W
+  // before them: under 70% of the brighter day's 38.9 W, so the first's days hold it until they
+  // leave the two weeks, with the second held beside it. An alert still owed then names both, and
+  // does not say that no day since has given that time three quarters of what it gave before and
+  // after it.
+  ClientPanel gone = panel;
+  for (int day = 10; day < 18; ++day) CHECK(addProfileDay(gone, day, kHillProfile, 100, 60, 0) == 0);
+  CHECK(addProfileDay(gone, 18, "................0123453389821111110.............", 700, 300, 0) == 0);
+  CHECK(shadeSlotsToKeep(gone.strip) == 0 && shadeSlotsToTell(gone.strip) == kFirst);
+  CHECK(gone.shadeKept() == (kFirst | kSecond) && gone.shadeShoulders[0] == 305 && gone.shadeShoulders[1] == 250);
+  CHECK(addProfileDay(gone, 19, "................0123454489871143210.............", 555, 250, 0) == 0);
+  CHECK(gone.verdicts == VERDICT_SHADE && gone.shadeKept() == (kFirst | kSecond));
+  CHECK(gone.shadeShoulders[0] == 305 && gone.shadeShoulders[1] == 250);
+  CHECK(shadeSlotsToKeep(gone.strip) == 0 && shadeSlotsToTell(gone.strip) == kFirst);
+  CHECK(shadeSlotsToTell(gone) == (kFirst | kSecond));
+  CHECK(shadeSlotsLit(gone.strip, kFirst, 305) == kFirst && shadeSlotsLit(gone.strip, kSecond, 250) == 0);
+  char goneAlert[VERDICT_ALERT_TEXT_MAX];
+  describeVerdictAlert(gone, VERDICT_SHADE, "Silas", 0, goneAlert, sizeof(goneAlert));
+  CHECK_TEXT(goneAlert,
+             "Silas: the solar panel looks shaded from 11:00 to 12:00 and 14:00 to 15:00 (UTC). At that time it gave "
+             "half or less of what it gave before and after on days with sun. Cloud does not keep to the clock: look "
+             "for a pole, a tank, a tree or a building in the sun's path.");
+  CHECK(heldWordsHold(gone, goneAlert));
+  // The words name both all along, also while the first's days still show it and the second's no
+  // longer do (from day 14), and so does an alert still owed then, which counts no days. Its figure
+  // is the first's shoulder as those days show it, 30.525 W, rounded up, above the 30.5 W kept.
+  bool both = true;
+  bool named = true;
+  char text[ATTENTION_TEXT_MAX];
+  char alert[VERDICT_ALERT_TEXT_MAX];
+  for (int day = 10; day < 24; ++day) {
+    CHECK(addProfileDay(panel, day, kHillProfile, 100, 60, 0) == 0);
+    both = both && panel.verdicts == VERDICT_SHADE && panel.shadeKept() == (kFirst | kSecond) &&
+           panel.shadeShoulders[0] == 305 && panel.shadeShoulders[1] == 250;
+    named = named && describeAttention(panel, text, sizeof(text)) &&
+            strcmp(text, "the solar panel looks shaded from 11:00 to 12:00 and 14:00 to 15:00 (UTC)") == 0;
+    if (day == 15) {
+      CHECK(shadeSlotsToTell(panel.strip) == kFirst && shadeSlotsToTell(panel) == (kFirst | kSecond));
+      describeVerdictAlert(panel, VERDICT_SHADE, "Silas", 0, alert, sizeof(alert));
+      CHECK_TEXT(alert,
+                 "Silas: the solar panel looks shaded from 11:00 to 12:00 and 14:00 to 15:00 (UTC). At that time it "
+                 "gave half or less of what it gave before and after on days with sun. No day since on which the "
+                 "battery took all the panel gave, with 30.6 W or more before and after that time, has given that "
+                 "time three quarters of what it gave before and after it. Cloud does not keep to the clock: look for "
+                 "a pole, a tank, a tree or a building in the sun's path.");
+      CHECK(heldWordsHold(panel, alert));
+    }
+  }
+  CHECK(both);
+  CHECK(named);
+  CHECK(shadeSlotsToTell(panel.strip) == 0);
+  CHECK(describeAttention(panel, text, sizeof(text)));
+  CHECK_TEXT(text, "the solar panel looks shaded from 11:00 to 12:00 and 14:00 to 15:00 (UTC)");
+  // What shaded the panel from 11:00 is gone: clear days without the first dip and with the second
+  // hold shade with the second alone, and owe no second email.
+  bool second = true;
+  for (int day = 24; day < 30; ++day) {
+    const uint16_t changes = addProfileDay(panel, day, kSecondDip, 555, 300, 0);
+    second = second && changes == 0 && panel.verdicts == VERDICT_SHADE && panel.owed == 0 &&
+             panel.shadeKept() == kSecond;
+  }
+  CHECK(second);
+  CHECK(describeAttention(panel, text, sizeof(text)));
+  CHECK_TEXT(text, "the solar panel looks shaded from 14:00 to 15:00 (UTC)");
+
+  // A dip that moved half an hour later, to 11:30 to 12:30, with 11:00 at 63.6% of its lower
+  // shoulder (neither dipped nor lit): the half hours kept are the moved ones, and not 11:00 with
+  // them, which a day that gave 11:00 lit would take back with the dip.
+  panel = heldShade();
+  for (int day = 18; day < 22; ++day) {
+    CHECK(addProfileDay(panel, day, "................0123453229876543210.............", 555, 300, 0) == 0);
+  }
+  CHECK(panel.verdicts == VERDICT_SHADE && panel.shadeKept() == 0x1800000ULL);
+
+  // Each keeps its own shoulder. Days that show the second dip and neither show the first nor give
+  // its time lit (cloud until 12:30): once the first's days have left the two weeks, the second's
+  // bear shade out with their own shoulder, 25.0 W, and the first's are kept beside them with
+  // theirs, 30.5 W, so that a day must still give 11:00 three quarters of that.
+  const char *const kCloudUntil1230 = "................1111111189871143210.............";
+  ClientPanel other;
+  memset(&other, 0, sizeof(other));
+  for (int day = 0; day < 4; ++day) addProfileDay(other, day, kTwoDips, 555, 300, 0);
+  other.told(OWED_SHADE);
+  for (int day = 4; day < 10; ++day) CHECK(addProfileDay(other, day, kCloudUntil1230, 555, 250, 0) == 0);
+  for (int day = 10; day < 15; ++day) CHECK(addProfileDay(other, day, kHillProfile, 100, 60, 0) == 0);
+  CHECK(shadeSlotsToKeep(other.strip) == kSecond && shadeShoulderOf(other.strip, kSecond) == 250);
+  CHECK(other.verdicts == VERDICT_SHADE && other.shadeKept() == (kFirst | kSecond));
+  CHECK(other.shadeShoulders[0] == 305 && other.shadeShoulders[1] == 250);
+  // A brighter day that bears the first dip out, 70 W at its best, while the second is kept apart:
+  // the first's shoulder rises with it, and the second keeps its own.
+  ClientPanel brighter;
+  memset(&brighter, 0, sizeof(brighter));
+  for (int day = 0; day < 4; ++day) addProfileDay(brighter, day, kTwoDips, 555, 300, 0);
+  brighter.told(OWED_SHADE);
+  for (int day = 4; day < 10; ++day) CHECK(addProfileDay(brighter, day, kCloudFrom1330, 555, 250, 0) == 0);
+  for (int day = 10; day < 14; ++day) CHECK(addProfileDay(brighter, day, kHillProfile, 100, 60, 0) == 0);
+  CHECK(addProfileDay(brighter, 14, kCloudFrom1330, 700, 320, 0) == 0);
+  CHECK(shadeSlotsToKeep(brighter.strip) == kFirst && shadeShoulderOf(brighter.strip, kFirst) == 385);
+  CHECK(brighter.verdicts == VERDICT_SHADE && brighter.shadeKept() == (kFirst | kSecond));
+  CHECK(brighter.shadeShoulders[0] == 385 && brighter.shadeShoulders[1] == 250);
+  // A day of 35.0 W with the first dip gives 14:00 at 22.8 W and 14:30 at 19.3 W, over three
+  // quarters of the second's own 25.0 W and under three quarters of the first's 38.5 W: the
+  // second is gone, and the first still bears shade out.
+  CHECK(addProfileDay(brighter, 15, kNotchProfile, 350, 189, 0) == 0);
+  CHECK(brighter.verdicts == VERDICT_SHADE && brighter.owed == 0 && brighter.shadeKept() == kFirst);
+  CHECK(brighter.shadeShoulders[0] == 385 && brighter.shadeShoulders[1] == 0);
+
+  // A clear day that half fills the first dip, to 63.6% of its shoulder, and gives the second's time
+  // lit: the first's days keep shade said (the envelope there is under NOTCH_HOLD_PERCENT) and no
+  // longer bear it out (it is over NOTCH_PERCENT), and the second's half hours go at once, as they
+  // would beside days that bear shade out. Its alert, still owed, names the first alone, which its
+  // days show.
+  const char *const kFirstHalfFilled = "................0123453389875543210.............";
+  ClientPanel filled;
+  memset(&filled, 0, sizeof(filled));
+  for (int day = 0; day < 4; ++day) addProfileDay(filled, day, kTwoDips, 555, 300, 0);
+  CHECK(filled.owed == OWED_SHADE && filled.shadeKept() == (kFirst | kSecond));
+  CHECK(addProfileDay(filled, 4, kFirstHalfFilled, 555, 300, 0) == 0);
+  CHECK(shadeSlotsToKeep(filled.strip) == 0 && shadeSlots(filled.strip, SHADE_END_DAYS, NOTCH_HOLD_PERCENT) == kFirst);
+  CHECK(shadeSlotsLit(filled.strip, kSecond, 250) == kSecond);
+  CHECK(filled.verdicts == VERDICT_SHADE && filled.shadeKept() == kFirst);
+  CHECK(filled.shadeShoulders[0] == 305 && filled.shadeShoulders[1] == 0);
+  CHECK(shadeSlotsToTell(filled) == kFirst);
+  describeVerdictAlert(filled, VERDICT_SHADE, "Silas", 0, alert, sizeof(alert));
+  CHECK_TEXT(alert,
+             "Silas: the solar panel looks shaded from 11:00 to 12:00 (UTC). At that time it gave half or less of what "
+             "it gave before and after, on at least 2 of the last 5 days. Cloud does not keep to the clock: look for a "
+             "pole, a tank, a tree or a building in the sun's path.");
+
+  // The runs kept apart from given half hours: a run that holds or touches one of them is the same
+  // shadow's, also around the clock (half hours 47 and 0 are side by side).
+  CHECK(shadeSlotsApart(kFirst | kSecond, kFirst) == kSecond);
+  CHECK(shadeSlotsApart(kFirst | kSecond, 0x1800000ULL) == kSecond);  // 11:30 to 12:30 touches 11:00
+  CHECK(shadeSlotsApart(kFirst, 0x6000000ULL) == kFirst);              // 12:30 to 13:30 does not
+  CHECK(shadeSlotsApart(kFirst | kSecond, 0) == (kFirst | kSecond));
+  CHECK(shadeSlotsApart(0, kFirst) == 0);
+  const uint64_t around = (1ULL << 47) | 1ULL | (1ULL << 5);
+  CHECK(shadeSlotsApart(around, 1ULL << 1) == (1ULL << 5));
+  CHECK(shadeSlotsApart(around, 1ULL << 46) == (1ULL << 5));
+  CHECK(shadeSlotsApart(around, 1ULL << 6) == ((1ULL << 47) | 1ULL));
+}
+
+// Each run of half hours kept has a shoulder of its own (ClientPanel::shadeShoulders): a day shows
+// a shadow gone against the shoulder of that shadow's own half hours, taken when the days last
+// showed it (shadeShoulderOf()), and not against the brightest of those kept beside it.
+static void testEachShadowItsOwnShoulder() {
+  const char *const kTwoDips = "................0123452289871143210.............";
+  const char *const kDimAfternoon = "................0123456789875543210.............";
+  const char *const kFirstDipDimAfternoon = "................0123452289875543210.............";
+  const uint64_t kFirst = 0xC00000ULL;     // 11:00 to 12:00
+  const uint64_t kSecond = 0x30000000ULL;  // 14:00 to 15:00
+  // Both dips on four clear days, then two weeks of overcast: each is kept with the lower shoulder
+  // of its own days, 30.5 W at 10:30 for the first and 25.0 W at 15:00 for the second.
+  ClientPanel panel;
+  memset(&panel, 0, sizeof(panel));
+  for (int day = 0; day < 3; ++day) CHECK(addProfileDay(panel, day, kTwoDips, 555, 300, 0) == 0);
+  CHECK(addProfileDay(panel, 3, kTwoDips, 555, 300, 0) == CHANGE_SHADE_BEGAN);
+  panel.told(OWED_SHADE);
+  for (int day = 4; day < 18; ++day) CHECK(addProfileDay(panel, day, kHillProfile, 100, 60, 0) == 0);
+  CHECK(panel.verdicts == VERDICT_SHADE && panel.shadeKept() == (kFirst | kSecond));
+  CHECK(panel.shadeShoulders[0] == 305 && panel.shadeShoulders[1] == 250 && panel.shadeShoulders[2] == 0);
+  // Both taken away: a clear day of 38.0 W at its best, a little dimmer after 13:30, gives 11:00
+  // at 24.7 W and 14:00 at 20.9 W, each over three quarters of its own shoulder (22.9 W and
+  // 18.8 W), and ends shade. Against the higher shoulder alone, 14:00 would need 22.9 W, and shade
+  // would stay said for a shadow that is gone.
+  ClientPanel gone = panel;
+  CHECK(addProfileDay(gone, 18, kDimAfternoon, 380, 230, 0) == CHANGE_SHADE_ENDED);
+  CHECK(gone.verdicts == 0 && gone.shadeKept() == 0 && gone.shadeShoulders[0] == 0 && gone.shadeShoulders[1] == 0);
+  CHECK(shadeSlotsLit(gone.strip, kSecond, 250) == kSecond && shadeSlotsLit(gone.strip, kSecond, 305) == 0);
+  // The same day with the first dip: the second goes, and the first holds shade with its shoulder.
+  ClientPanel first = panel;
+  CHECK(addProfileDay(first, 18, kFirstDipDimAfternoon, 380, 210, 0) == 0);
+  CHECK(first.verdicts == VERDICT_SHADE && first.owed == 0 && first.shadeKept() == kFirst);
+  CHECK(first.shadeShoulders[0] == 305 && first.shadeShoulders[1] == 0);
+  // Through the server's file and back each keeps its own: 305 and 250, 16 bits each.
+  char line[CLIENT_LINE_MAX + 1];
+  CHECK(writeClientLine("dev:860000000000003", panel, line, sizeof(line)) > 0);
+  CHECK(strstr(line, ",817889280,16384305,") != nullptr);
+  char uid[CLIENT_ID_MAX + 1];
+  ClientPanel read;
+  memset(&read, 0x77, sizeof(read));
+  CHECK(readClientLine(line, uid, sizeof(uid), &read) && samePanel(read, panel));
+  CHECK(addProfileDay(read, 18, kDimAfternoon, 380, 230, 0) == CHANGE_SHADE_ENDED);
+
+  // What holds shade (shadeSlotsHeld()): each run not shown gone against its own shoulder, and no
+  // run without one.
+  const uint16_t kOwn[SHADE_SHOULDERS] = {305, 250};
+  const uint16_t kHigher[SHADE_SHOULDERS] = {305, 305};
+  const uint16_t kFirstOnly[SHADE_SHOULDERS] = {305};
+  CHECK(shadeSlotsHeld(gone.strip, kFirst | kSecond, kOwn) == 0);
+  CHECK(shadeSlotsHeld(gone.strip, kFirst | kSecond, kHigher) == kSecond);
+  CHECK(shadeSlotsHeld(panel.strip, kFirst | kSecond, kOwn) == (kFirst | kSecond));
+  CHECK(shadeSlotsHeld(panel.strip, kFirst | kSecond, kFirstOnly) == kFirst);
+  CHECK(shadeSlotsHeld(panel.strip, kFirst | kSecond, nullptr) == 0);
+
+  // The runs, in the order of the clock from midnight UTC; one across midnight comes last.
+  uint64_t runs[SHADE_SHOULDERS];
+  CHECK(shadeRuns(0, runs) == 0 && runs[0] == 0 && runs[1] == 0 && runs[2] == 0);
+  CHECK(shadeRuns(kSecond | kFirst, runs) == 2 && runs[0] == kFirst && runs[1] == kSecond && runs[2] == 0);
+  const uint64_t around = (1ULL << 47) | 1ULL | (1ULL << 5);
+  CHECK(shadeRuns(around, runs) == 2 && runs[0] == (1ULL << 5) && runs[1] == ((1ULL << 47) | 1ULL));
+  const uint64_t all = (1ULL << SLOTS) - 1ULL;
+  CHECK(shadeRuns(all, runs) == 1 && runs[0] == all && runs[1] == 0);
+  // Runs past the third go with it, and share its shoulder.
+  CHECK(shadeRuns((1ULL << 2) | (1ULL << 6) | (3ULL << 10) | (1ULL << 20), runs) == 3 && runs[0] == (1ULL << 2) &&
+        runs[1] == (1ULL << 6) && runs[2] == ((3ULL << 10) | (1ULL << 20)));
+  // Four dips, at 09:30, 11:00, 13:00 and 14:30 UTC, the first and the last by shoulders of
+  // 25.0 W, the other two by 47.2 W: the fourth is kept with the third's.
+  const char *const kFourDips = "................02416839993861420...............";
+  ClientPanel four;
+  memset(&four, 0, sizeof(four));
+  for (int day = 0; day < 3; ++day) CHECK(addProfileDay(four, day, kFourDips, 555, 300, 0) == 0);
+  CHECK(addProfileDay(four, 3, kFourDips, 555, 300, 0) == CHANGE_SHADE_BEGAN);
+  CHECK(four.shadeKept() == ((1ULL << 19) | (1ULL << 22) | (1ULL << 26) | (1ULL << 29)));
+  CHECK(four.shadeShoulders[0] == 250 && four.shadeShoulders[1] == 472 && four.shadeShoulders[2] == 472);
+
+  // A dip that moved with the season, to the half hours next to those kept, is the same shadow's,
+  // and takes the shoulder of the days held now at its half hours (shadeShoulderOf()): 22.0 W, set
+  // by the days of 40.0 W that show it, where the clear days of 55.5 W that first showed it gave
+  // 30.5 W.
+  panel = heldShade();
+  for (int day = 18; day < 22; ++day) {
+    CHECK(addProfileDay(panel, day, "................0123453229876543210.............", 400, 216, 0) == 0);
+  }
+  CHECK(panel.verdicts == VERDICT_SHADE && panel.shadeKept() == 0x1800000ULL);
+  CHECK(panel.shadeShoulders[0] == 220 && panel.shadeShoulders[1] == 0);
+}
+
+// Shade said with no half hours kept (ClientPanel::verdictChange()). What shaded the panel from
+// 11:00 bore shade out and was kept. A dip from 14:00 shows on two days and keeps shade said, but
+// never bears it out: days that half fill it hold the envelope there over NOTCH_PERCENT, and under
+// NOTCH_HOLD_PERCENT. A day that shows the first shadow gone takes it back, and nothing is left
+// kept. The dip's two days then hold shade by themselves: the words name the dip, the server's
+// file keeps the panel as it is, and shade ends once those days leave the two weeks.
+static void testShadeHeldByItsDaysAlone() {
+  // 11:00 to 12:00 dipped, and 14:00 to 15:00 half filled: 5 of the 9 of its lower shoulder
+  // (55.6%). Then both dipped. Then 11:00 lit, and 14:00 half filled again.
+  const char *const kFirstDipSecondHalf = "................0123452289872243210.............";
+  const char *const kTwoDips = "................0123452289871143210.............";
+  const char *const kSecondHalf = "................0123456789872243210.............";
+  const uint64_t kFirst = 0xC00000ULL;     // 11:00 to 12:00
+  const uint64_t kSecond = 0x30000000ULL;  // 14:00 to 15:00
+  ClientPanel panel;
+  memset(&panel, 0, sizeof(panel));
+  for (int day = 0; day < 3; ++day) CHECK(addProfileDay(panel, day, kFirstDipSecondHalf, 555, 300, 0) == 0);
+  CHECK(addProfileDay(panel, 3, kFirstDipSecondHalf, 555, 300, 0) == CHANGE_SHADE_BEGAN);
+  CHECK(panel.shadeKept() == kFirst && panel.shadeShoulders[0] == 305);
+  // Two clear days with both dips: the first still bears shade out, and is all that is kept. The
+  // second's two days show it at up to NOTCH_HOLD_PERCENT, and not at NOTCH_PERCENT.
+  for (int day = 4; day < 6; ++day) CHECK(addProfileDay(panel, day, kTwoDips, 555, 300, 0) == 0);
+  CHECK(shadeSlotsToKeep(panel.strip) == kFirst && panel.shadeKept() == kFirst);
+  CHECK(shadeSlots(panel.strip, SHADE_END_DAYS, NOTCH_HOLD_PERCENT) == (kFirst | kSecond));
+  // A clear day that gives 11:00 lit and half fills 14:00: what shaded the panel from 11:00 is
+  // gone, and no half hour bears shade out. The second's two days still show it, and hold shade
+  // with nothing kept: no end, and no second email.
+  CHECK(addProfileDay(panel, 6, kSecondHalf, 555, 300, 0) == 0);
+  CHECK(panel.verdicts == VERDICT_SHADE && panel.owed == OWED_SHADE && panel.shadeKept() == 0);
+  CHECK(panel.shadeShoulders[0] == 0 && panel.shadeShoulders[1] == 0 && panel.shadeShoulders[2] == 0);
+  CHECK(shadeSlotsToKeep(panel.strip) == 0 && shadeSlots(panel.strip, SHADE_END_DAYS, NOTCH_HOLD_PERCENT) == kSecond);
+  CHECK(shadeSlotsToTell(panel) == kSecond);
+  // The words name the dip that the days show, on the site page and in the daily email, ...
+  char text[ATTENTION_TEXT_MAX];
+  CHECK(describeAttention(panel, text, sizeof(text)));
+  CHECK_TEXT(text, "the solar panel looks shaded from 14:00 to 15:00 (UTC)");
+  statusText(panel, text, sizeof(text));
+  CHECK(strstr(text, "\"txt\":\"the solar panel looks shaded from 14:00 to 15:00 (UTC)\"") != nullptr);
+  // ... and so does the alert, still owed, with the days that show it.
+  char alert[VERDICT_ALERT_TEXT_MAX];
+  describeVerdictAlert(panel, VERDICT_SHADE, "Silas", 0, alert, sizeof(alert));
+  CHECK_TEXT(alert,
+             "Silas: the solar panel looks shaded from 14:00 to 15:00 (UTC). At that time it gave half or less of what "
+             "it gave before and after, on at least 2 of the last 7 days. Cloud does not keep to the clock: look for a "
+             "pole, a tank, a tree or a building in the sun's path.");
+  // The server's file keeps it so: shade said, and no half hours kept and no shoulder (the last two
+  // numbers of the head). readClient() takes the line back, as it takes the array alone.
+  char line[CLIENT_LINE_MAX + 1];
+  CHECK(writeClientLine("dev:860000000000004", panel, line, sizeof(line)) > 0);
+  char head[64];
+  snprintf(head, sizeof(head), "\"pd\":[2,0,0,%lu,%u,%u,0,0,0,0,0,0,0,", (unsigned long)dayEnd(6),
+           (unsigned)OWED_SHADE, (unsigned)VERDICT_SHADE);
+  CHECK(strstr(line, head) != nullptr);
+  char uid[CLIENT_ID_MAX + 1];
+  ClientPanel read;
+  memset(&read, 0x77, sizeof(read));
+  CHECK(readClientLine(line, uid, sizeof(uid), &read) && samePanel(read, panel));
+  CHECK_TEXT(uid, "dev:860000000000004");
+  char json[CLIENT_JSON_MAX];
+  clientText(panel, json, sizeof(json));
+  ClientPanel array;
+  memset(&array, 0x77, sizeof(array));
+  CHECK(readClientText(json, &array) && samePanel(array, panel));
+  // Overcast days, which cannot show the dip, go on holding it, in memory and as read back from
+  // the file, with the words as they were, while both of its days are held: to day 17, when the
+  // first of them, day 4, is the oldest day held. With day 18 it leaves the two weeks, and shade
+  // ends: one day is left that shows the dip, and nothing is kept.
+  bool held = true;
+  for (int day = 7; day < 18; ++day) {
+    const uint16_t changes = addProfileDay(panel, day, kHillProfile, 100, 60, 0);
+    held = held && changes == 0 && addProfileDay(read, day, kHillProfile, 100, 60, 0) == 0 &&
+           panel.verdicts == VERDICT_SHADE && panel.shadeKept() == 0 && samePanel(read, panel) &&
+           describeAttention(panel, text, sizeof(text)) &&
+           strcmp(text, "the solar panel looks shaded from 14:00 to 15:00 (UTC)") == 0;
+  }
+  CHECK(held);
+  CHECK(panel.strip.size() == STRIP_DAYS && panel.strip.at(0).end == dayEnd(4));
+  CHECK(shadeSlots(panel.strip, SHADE_END_DAYS, NOTCH_HOLD_PERCENT) == kSecond);
+  CHECK(addProfileDay(panel, 18, kHillProfile, 100, 60, 0) == CHANGE_SHADE_ENDED);
+  CHECK(panel.verdicts == 0 && panel.owed == 0 && panel.shadeKept() == 0 && panel.strip.at(0).end == dayEnd(5));
+  CHECK(shadeSlots(panel.strip, 1, NOTCH_HOLD_PERCENT) == kSecond);
+  CHECK(addProfileDay(read, 18, kHillProfile, 100, 60, 0) == CHANGE_SHADE_ENDED && samePanel(read, panel));
+}
+
+// "[head,day]" of version 2, with what is left out (null) as a line has it that is read.
+static bool readHeadAndDay(const char *head, const char *day, ClientPanel *panel) {
+  char json[512];
+  snprintf(json, sizeof(json), "[%s,%s]", head != nullptr ? head : "2,0,0,1796371260,0,0,70,0,0,0,0,0,0",
+           day != nullptr ? day
+                          : "1796371200,1440,600,192,549,555,300,"
+                            "\"................0123456789876543210.............\",0");
+  memset(panel, 0x77, sizeof(*panel));
+  return readClientText(json, panel);
+}
+
+static void testClientFileVersions() {
+  // Version 2: what the profiles say, the label, the battery's figures and the half hours that
+  // hold shade in the head, and for each day its best half hour, its energy, its profile and its
+  // use.
+  ClientPanel panel;
+  memset(&panel, 0, sizeof(panel));
+  char cut[SLOTS + 1];
+  panel.strip.add(markOf(dayEnd(0), 1440, 600));
+  panel.strip.add(profileDay(1, kNotchProfile, 555, 300));
+  panel.strip.add(profileDay(2, makeProfile(cut, '-', 20, "5678999876543210"), 181, 75));
+  panel.saidAt = dayEnd(2);
+  panel.verdicts = VERDICT_SMALL | VERDICT_SHADE;
+  panel.owed = OWED_SHADE;
+  panel.labelW = 70;
+  const uint16_t kShoulder[SHADE_SHOULDERS] = {527};
+  panel.keepShade((1ULL << 22) | (1ULL << 23), kShoulder);
+  char text[CLIENT_JSON_MAX + 1];
+  clientText(panel, text, sizeof(text));
+  CHECK_TEXT(text, "[2,0,0,1796544000,8,6,70,0,0,0,0,12582912,527,"
+                   "1796371200,1440,600,192,549,0,0,\"\",0,"
+                   "1796457600,1440,600,192,549,555,300,\"................0123452289876543210.............\",0,"
+                   "1796544000,1440,600,192,549,181,75,\"--------------------5678999876543210------------\",0]");
+  ClientPanel read;
+  memset(&read, 0x77, sizeof(read));
+  CHECK(readClientText(text, &read));
+  CHECK(samePanel(read, panel));
+  CHECK(read.verdicts == (VERDICT_SMALL | VERDICT_SHADE) && read.owed == OWED_SHADE && read.labelW == 70);
+  CHECK(read.shadeKept() == ((1ULL << 22) | (1ULL << 23)) && read.shadeShoulders[0] == 527);
+  // Each day has its own profile back: the texts are copied into the document one by one.
+  char prof[SLOTS + 1];
+  profileText(read.strip.at(0), prof);
+  CHECK_TEXT(prof, "");
+  profileText(read.strip.at(1), prof);
+  CHECK_TEXT(prof, kNotchProfile);
+  profileText(read.strip.at(2), prof);
+  CHECK_TEXT(prof, cut);
+  CHECK(read.strip.at(1).peakWTenths == 555 && read.strip.at(1).wattHours == 300 && read.strip.at(2).wattHours == 75);
+
+  // Version 1, which the firmware before the profiles wrote: read, with nothing said by the
+  // profiles, no label, and days without a profile.
+  CHECK(readClientText("[1,829,0,1796371260,1,1796284800,1440,829,192,549,1796371200,1440,266,203,121]", &read));
+  CHECK(read.verdicts == 0 && read.labelW == 0 && read.owed == OWED_DROP && read.usualSunMin == 829);
+  CHECK(read.strip.size() == 2 && read.status() == STATUS_DROPPING);
+  for (uint8_t i = 0; i < read.strip.size(); ++i) {
+    CHECK(!hasProfile(read.strip.at(i)) && read.strip.at(i).peakWTenths == 0 && read.strip.at(i).wattHours == 0);
+  }
+  // Written again it is version 2.
+  clientText(read, text, sizeof(text));
+  CHECK_TEXT(text, "[2,829,0,1796371260,1,0,0,0,0,0,0,0,0,1796284800,1440,829,192,549,0,0,\"\",0,"
+                   "1796371200,1440,266,203,121,0,0,\"\",0]");
+  // The numbers of one version are not a line of the other.
+  CHECK(!readClientText("[2,829,0,1796371260,1,1796284800,1440,829,192,549,1796371200,1440,266,203,121]", &read));
+  CHECK(!readClientText("[1,0,0,1796371260,0,0,70,0,0,0,0,0,0,1796371200,1440,600,192,549,555,300,"
+                        "\"................0123456789876543210.............\",0]",
+                        &read));
+  CHECK(!readClientText("[3,0,0,1796371260,0,0,70,0,0,0,0,0,0]", &read));
+  // A rise of the rated power is of days held: none without one.
+  CHECK(readClientText("[2,0,0,1796371260,0,0,70,0,0,0,0,0,0]", &read) && read.raisedAt == 0);
+  CHECK(!readClientText("[2,0,0,1796371260,0,0,70,0,0,0,1,0,0]", &read));
+
+  // The head of version 2.
+  CHECK(readHeadAndDay(nullptr, nullptr, &read));
+  CHECK(read.strip.size() == 1 && read.labelW == 70 && read.verdicts == 0 && profiled(*read.strip.newest()));
+  const char *const kHeads[] = {
+      "2,0,0,1796371260,2,1,70,0,0,0,0,0,0",   // weak, and its alert owed
+      "2,0,0,1796371260,4,2,70,0,0,0,0,0,0",   // too small
+      "2,0,0,1796371260,8,4,0,0,0,0,0,0,0",    // shade needs no label
+      "2,0,0,1796371260,10,5,70,0,0,0,0,0,0",  // weak and shade
+      "2,0,0,1796371260,12,6,70,0,0,0,0,0,0",  // too small and shade
+      "2,829,0,1796371260,13,6,70,0,0,0,0,0,0",
+      "2,0,0,1796371260,0,6,65535,0,0,0,0,0,0",
+      "2,0,0,1796371260,0,0,0,0,0,0,0,0,0",
+      "2,0,0,1796371260,0,0,70,0,0,0,1796371200,0,0",          // the rated power raised as the day ended
+      "2,0,0,1796371260,0,0,140,0,0,0,1,0,0",                  // ... or long before it
+      "2,0,0,1796371260,8,4,0,0,0,0,0,12582912,527",           // shade held by two half hours, ...
+      "2,0,0,1796371260,0,4,0,0,0,0,0,281474976710655,62258",  // ... by all 48, at the highest shoulder
+      // Two runs, from 11:00 and from 14:00, with 30.5 W and 25.0 W: 16 bits each, the first lowest.
+      "2,0,0,1796371260,8,4,0,0,0,0,0,817889280,16384305",
+      // Three, each at the highest shoulder; four, the third and fourth with the third's.
+      "2,0,0,1796371260,0,4,0,0,0,0,0,140737488355317,267400154116914",
+      "2,0,0,1796371260,0,4,0,0,0,0,0,1049668,12885032961",
+  };
+  for (size_t i = 0; i < sizeof(kHeads) / sizeof(kHeads[0]); ++i) {
+    const bool taken = readHeadAndDay(kHeads[i], nullptr, &read);
+    CHECK(taken);
+    if (!taken) {
+      printf("  not taken: %s\n", kHeads[i]);
+    }
+  }
+  const char *const kBadHeads[] = {
+      // What the profiles say: a number, of the bits this version knows.
+      "2,0,0,1796371260,0,128,70,0,0,0,0,0,0",
+      "2,0,0,1796371260,0,255,70,0,0,0,0,0,0",
+      "2,0,0,1796371260,0,-1,70,0,0,0,0,0,0",
+      "2,0,0,1796371260,0,1.5,70,0,0,0,0,0,0",
+      "2,0,0,1796371260,0,\"1\",70,0,0,0,0,0,0",
+      "2,0,0,1796371260,0,256,70,0,0,0,0,0,0",
+      "2,0,0,1796371260,0,null,70,0,0,0,0,0,0",
+      // The label: watts, up to 65535.
+      "2,0,0,1796371260,0,0,-1,0,0,0,0,0,0",
+      "2,0,0,1796371260,0,0,65536,0,0,0,0,0,0",
+      "2,0,0,1796371260,0,0,70.5,0,0,0,0,0,0",
+      "2,0,0,1796371260,0,0,\"70\",0,0,0,0,0,0",
+      "2,0,0,1796371260,0,0,null,0,0,0,0,0,0",
+      // An alert is owed only for what is said, and only the alerts this version knows.
+      "2,0,0,1796371260,128,0,70,0,0,0,0,0,0",
+      "2,0,0,1796371260,2,0,70,0,0,0,0,0,0",
+      "2,0,0,1796371260,2,2,70,0,0,0,0,0,0",
+      "2,0,0,1796371260,4,1,70,0,0,0,0,0,0",
+      "2,0,0,1796371260,4,4,70,0,0,0,0,0,0",
+      "2,0,0,1796371260,8,2,70,0,0,0,0,0,0",
+      "2,0,0,1796371260,14,6,70,0,0,0,0,0,0",
+      "2,0,0,1796371260,1,6,70,0,0,0,0,0,0",
+      // Weak and too small are said against a label, and never both.
+      "2,0,0,1796371260,0,1,0,0,0,0,0,0,0",
+      "2,0,0,1796371260,0,2,0,0,0,0,0,0,0",
+      "2,0,0,1796371260,0,5,0,0,0,0,0,0,0",
+      "2,0,0,1796371260,0,6,0,0,0,0,0,0,0",
+      "2,0,0,1796371260,0,3,70,0,0,0,0,0,0",
+      "2,0,0,1796371260,0,7,70,0,0,0,0,0,0",
+      // When the rated power last rose: a time, of a day held (verdictChange()).
+      "2,0,0,1796371260,0,0,70,0,0,0,1796371201,0,0",
+      "2,0,0,1796371260,0,0,70,0,0,0,-1,0,0",
+      "2,0,0,1796371260,0,0,70,0,0,0,4294967296,0,0",
+      "2,0,0,1796371260,0,0,70,0,0,0,1.5,0,0",
+      "2,0,0,1796371260,0,0,70,0,0,0,\"0\",0,0",
+      "2,0,0,1796371260,0,0,70,0,0,0,null,0,0",
+      // The half hours that hold shade: a whole number of a day's 48 bits, with a shoulder for each
+      // run of them up to the third (shadeRuns()), in tenths of a watt up to SHADE_SHOULDER_MAX, and
+      // all only while shade is said (verdictChange()).
+      "2,0,0,1796371260,0,0,0,0,0,0,0,12582912,527",
+      "2,0,0,1796371260,0,2,70,0,0,0,0,12582912,527",
+      "2,0,0,1796371260,0,4,0,0,0,0,0,12582912,0",
+      "2,0,0,1796371260,0,4,0,0,0,0,0,0,527",
+      "2,0,0,1796371260,0,4,0,0,0,0,0,281474976710656,527",
+      "2,0,0,1796371260,0,4,0,0,0,0,0,18446744073709551615,527",
+      "2,0,0,1796371260,0,4,0,0,0,0,0,18446744073709551616,527",
+      "2,0,0,1796371260,0,4,0,0,0,0,0,-1,527",
+      "2,0,0,1796371260,0,4,0,0,0,0,0,1.5,527",
+      "2,0,0,1796371260,0,4,0,0,0,0,0,\"12582912\",527",
+      "2,0,0,1796371260,0,4,0,0,0,0,0,null,527",
+      "2,0,0,1796371260,0,4,0,0,0,0,0,12582912,65536",
+      "2,0,0,1796371260,0,4,0,0,0,0,0,12582912,-1",
+      "2,0,0,1796371260,0,4,0,0,0,0,0,12582912,null",
+      "2,0,0,1796371260,0,4,0,0,0,0,0,12582912,62259",            // over the highest
+      "2,0,0,1796371260,0,4,0,0,0,0,0,281474976710655,65535",     // ... as all 48 at 65535
+      "2,0,0,1796371260,0,4,0,0,0,0,0,817889280,305",             // a run without its shoulder
+      "2,0,0,1796371260,0,4,0,0,0,0,0,817889280,16384000",        // ... the first
+      "2,0,0,1796371260,0,4,0,0,0,0,0,12582912,16384305",         // a shoulder without its run
+      "2,0,0,1796371260,0,4,0,0,0,0,0,12582912,281474976710656",  // past three shoulders
+      "2,0,0,1796371260,0,4,0,0,0,0,0,12582912,1.5",
+      "2,0,0,1796371260,0,4,0,0,0,0,0,140737488355317,267404449084210",  // the third over the highest
+      // A number short, and one too many.
+      "2,0,0,1796371260,0,0,70,0,0,0,0,0",
+      "2,0,0,1796371260,0,0,70,0,0,0,0,0,0,0",
+      "3,0,0,1796371260,0,0,70,0,0,0,0,0,0",
+  };
+  for (size_t i = 0; i < sizeof(kBadHeads) / sizeof(kBadHeads[0]); ++i) {
+    const bool taken = readHeadAndDay(kBadHeads[i], nullptr, &read);
+    CHECK(!taken);
+    if (taken) {
+      printf("  taken: %s\n", kBadHeads[i]);
+    }
+    CHECK(empty(read) && read.verdicts == 0 && read.owed == 0 && read.labelW == 0 && read.shadeKept() == 0);
+    for (uint8_t k = 0; k < SHADE_SHOULDERS; ++k) {
+      CHECK(read.shadeShoulders[k] == 0);
+    }
+  }
+
+  // A day of version 2.
+  const char *const kDays[] = {
+      "1796371200,1440,600,192,549,0,0,\"\",0",
+      "1796371200,1440,600,192,549,0,9,\"................................................\",0",
+      "1796371200,1440,600,192,549,0,0,\"--------------------0000000000------------------\",0",
+      "1796371200,1440,600,192,549,65535,65535,\"................0123456789876543210.............\",0",
+      "1796371200,1440,600,192,549,1,0,\"9-----------------------------------------------\",0",
+  };
+  for (size_t i = 0; i < sizeof(kDays) / sizeof(kDays[0]); ++i) {
+    const bool taken = readHeadAndDay(nullptr, kDays[i], &read);
+    CHECK(taken);
+    if (!taken) {
+      printf("  not taken: %s\n", kDays[i]);
+    }
+  }
+  const char *const kBadDays[] = {
+      // Its nine values.
+      "1796371200,1440,600,192,549,555,300,\"................0123456789876543210.............\"",
+      "1796371200,1440,600,192,549,555,300,\"................0123456789876543210.............\",0,0",
+      // The profile: a text, and one that is a profile.
+      "1796371200,1440,600,192,549,555,300,48,0",
+      "1796371200,1440,600,192,549,555,300,null,0",
+      "1796371200,1440,600,192,549,555,300,[\"................0123456789876543210.............\"],0",
+      "1796371200,1440,600,192,549,555,300,\"...............0123456789876543210.............\",0",
+      "1796371200,1440,600,192,549,555,300,\".................0123456789876543210.............\",0",
+      "1796371200,1440,600,192,549,555,300,\"................0123456789x76543210.............\",0",
+      "1796371200,1440,600,192,549,555,300,\"------------------------------------------------\",0",
+      "1796371200,1440,600,192,549,0,0,\"------------------------------------------------\",0",
+      // A best half hour goes with a half hour of sun, and both figures with a profile.
+      "1796371200,1440,600,192,549,1,300,\"................................................\",0",
+      "1796371200,1440,600,192,549,1,0,\"\",0",
+      "1796371200,1440,600,192,549,0,1,\"\",0",
+      // The two figures: whole numbers up to 65535.
+      "1796371200,1440,600,192,549,-1,300,\"................0123456789876543210.............\",0",
+      "1796371200,1440,600,192,549,65536,300,\"................0123456789876543210.............\",0",
+      "1796371200,1440,600,192,549,55.5,300,\"................0123456789876543210.............\",0",
+      "1796371200,1440,600,192,549,\"555\",300,\"................0123456789876543210.............\",0",
+      "1796371200,1440,600,192,549,555,-1,\"................0123456789876543210.............\",0",
+      "1796371200,1440,600,192,549,555,65536,\"................0123456789876543210.............\",0",
+      "1796371200,1440,600,192,549,555,300.5,\"................0123456789876543210.............\",0",
+      "1796371200,1440,600,192,549,555,null,\"................0123456789876543210.............\",0",
+      // What a day of version 1 is refused for is refused here too.
+      "0,1440,600,192,549,555,300,\"................0123456789876543210.............\",0",
+      "1796371200,1440,1441,192,549,555,300,\"................0123456789876543210.............\",0",
+      "1796371200,1440,600,2001,549,555,300,\"................0123456789876543210.............\",0",
+      "1796371200,1440,600,192,70000,555,300,\"................0123456789876543210.............\",0",
+  };
+  for (size_t i = 0; i < sizeof(kBadDays) / sizeof(kBadDays[0]); ++i) {
+    const bool taken = readHeadAndDay(nullptr, kBadDays[i], &read);
+    CHECK(!taken);
+    if (taken) {
+      printf("  taken: %s\n", kBadDays[i]);
+    }
+    CHECK(empty(read) && read.labelW == 0);
+  }
+  // Fourteen days are read, fifteen are one too many; and they come the oldest first.
+  for (int days = 14; days <= 15; ++days) {
+    JsonDocument doc;
+    JsonArray arr = doc.to<JsonArray>();
+    arr.add(2);
+    for (int i = 0; i < 12; ++i) arr.add(0);
+    for (int day = 0; day < days; ++day) {
+      arr.add(dayEnd(day));
+      arr.add(1440);
+      arr.add(600);
+      arr.add(190);
+      arr.add(500);
+      arr.add(555);
+      arr.add(300);
+      arr.add(kHillProfile);
+      arr.add(0);
+    }
+    CHECK(readClient(doc.as<JsonArrayConst>(), &read) == (days == 14));
+    CHECK(read.strip.size() == (days == 14 ? 14 : 0));
+  }
+  CHECK(!readClientText("[2,0,0,1796371260,0,0,70,0,0,0,0,0,0,"
+                        "1796457600,1440,600,192,549,0,0,\"\",0,1796371200,1440,600,192,549,0,0,\"\",0]",
+                        &read));
+  CHECK(!readClientText("[2,0,0,1796371260,0,0,70,0,0,0,0,0,0,"
+                        "1796371200,1440,600,192,549,0,0,\"\",0,1796371200,1440,600,192,549,0,0,\"\",0]",
+                        &read));
+}
+
+// ---------------------------------------------------------------------------------------------
+// The server's site page: the status with what the profiles say
+// ---------------------------------------------------------------------------------------------
+
+// Writes a status from a panel that is gone when it returns.
+static void statusOfLocalPanel(JsonObject out) {
+  const ClientPanel panel = panelAfter(*fortnightNamed("shade 13:00 to 15:30, hungry, mixed winter"));
+  CHECK(writeStatus(panel, out, -360));
+}
+
+static void testStatusWithVerdicts() {
+  char text[640];
+  // Too small and shaded: the status of the first, both in "vd", and the words.
+  const ClientPanel both = panelAfter(*fortnightNamed("shade 10:30 to 11:45, hungry, clear winter"));
+  statusText(both, text, sizeof(text));
+  CHECK_TEXT(text, "{\"st\":\"small\",\"at\":1797138000,\"day\":1797138000,\"sun\":600,\"v\":19.2,\"w\":54.9,\"usual\":600,\"vd\":6,"
+                   "\"txt\":\"the solar panel looks too small for this site: the battery took all it gave on 7 days of "
+                   "the last week; it looks shaded from 10:30 to 11:30 (UTC)\",\"pk\":54.8,\"lbl\":70}");
+  // The shaded hours on the server's clock.
+  JsonDocument doc;
+  CHECK(writeStatus(both, doc.to<JsonObject>(), -360));
+  CHECK_TEXT(doc["txt"].as<const char *>(),
+             "the solar panel looks too small for this site: the battery took all it gave on 7 days of the last week; "
+             "it looks shaded from 04:30 to 05:30 (server time)");
+  // Weak, and shade without a label.
+  const ClientPanel weak = panelAfter(*fortnightNamed("weak panel (30%), load 0.5 A, clear winter"));
+  statusText(weak, text, sizeof(text));
+  CHECK_TEXT(text, "{\"st\":\"weak\",\"at\":1797138000,\"day\":1797138000,\"sun\":600,\"v\":19.2,\"w\":54.9,\"usual\":600,\"vd\":1,"
+                   "\"txt\":\"the solar panel looks weak: its best half hour in 14 days gave 18.0 W, under half its "
+                   "rated 70 W\",\"pk\":18,\"lbl\":70}");
+  const ClientPanel noLabel = panelAfter(*fortnightNamed("no label set: weak panel, shade 13:00 to 15:30"));
+  statusText(noLabel, text, sizeof(text));
+  CHECK_TEXT(text, "{\"st\":\"shade\",\"at\":1797138000,\"day\":1797138000,\"sun\":600,\"v\":19.2,\"w\":54.9,\"usual\":600,\"vd\":4,"
+                   "\"txt\":\"the solar panel looks shaded from 13:00 to 15:30 (UTC)\",\"pk\":18}");
+  // Nothing said: the label all the same, for the page to show, and the best half hour when a
+  // working day gave it. Here none did: the battery was full by mid-morning on each, and their best
+  // of 27.7 W is the full battery's, not the panel's.
+  const ClientPanel healthy = panelAfter(*fortnightNamed("healthy, light load, clear winter"));
+  CHECK(readDays(healthy.strip, 70).bestWTenths == 277);
+  for (uint8_t i = 0; i < healthy.strip.size(); ++i) {
+    CHECK(!shapeOf(healthy.strip.at(i)).working);
+  }
+  statusText(healthy, text, sizeof(text));
+  CHECK_TEXT(text, "{\"st\":\"ok\",\"at\":1797138000,\"day\":1797138000,\"sun\":600,\"v\":19.2,\"w\":54.9,\"usual\":600,\"lbl\":70}");
+  // Days without a profile: no best half hour.
+  ClientPanel plain;
+  memset(&plain, 0, sizeof(plain));
+  uint16_t changes = 0;
+  plain.addDay(markOf(dayEnd(0), 1440, 600), 0, &changes, labelOnly(70));
+  statusText(plain, text, sizeof(text));
+  CHECK_TEXT(text, "{\"st\":\"ok\",\"at\":1796371200,\"day\":1796371200,\"sun\":600,\"v\":19.2,\"w\":54.9,\"lbl\":70}");
+  // With the alarm on, the status is the alarm's and the profiles' words are there still.
+  ClientPanel alarm = both;
+  alarm.say(1797138060UL, 27);
+  statusText(alarm, text, sizeof(text));
+  CHECK(strncmp(text,
+                "{\"st\":\"noSun\",\"at\":1797138060,\"h\":27,\"day\":1797138000,\"sun\":600,\"v\":19.2,\"w\":54.9,"
+                "\"usual\":600,\"vd\":6,\"txt\":\"the solar panel looks too small",
+                139) == 0);
+
+  // The longest status there is.
+  ClientPanel wide = crowdedPanel(kThreeDips, 13107);
+  wide.usualSunMin = 1440;
+  wide.say(4294967295UL, 65535);
+  JsonDocument wideDoc;
+  CHECK(writeStatus(wide, wideDoc.to<JsonObject>(), -360));
+  CHECK(!wideDoc.overflowed());
+  CHECK(measureJson(wideDoc) == 327);
+  // The words are copied into the document: they are a local array of writeStatus().
+  JsonDocument local;
+  statusOfLocalPanel(local.to<JsonObject>());
+  scribbleOnTheStack();
+  CHECK_TEXT(local["txt"].as<const char *>(), "the solar panel looks shaded from 07:00 to 09:30 (server time)");
+}
+
+// ---------------------------------------------------------------------------------------------
+// From the client's polls to what the server says of the panel
+// ---------------------------------------------------------------------------------------------
+
+// A site with a clock: the client's watch, its daily report at 05:00 UTC, and the server's days.
+struct ProfileSite {
+  ClockRig rig;
+  ClientPanel panel;
+  uint16_t label;
+  float scale;        // of the panel's power: 1 for a healthy one
+  bool hungry;        // the battery takes all the panel gives, all day
+  bool shaded;        // an obstruction from 11:00 to 12:00 UTC
+  uint16_t lastChanges;
+  char lastProfile[SLOTS + 1];
+
+  ProfileSite(uint16_t labelW, float powerScale, bool takesAll, bool obstruction)
+      : rig(kMidnight + 5 * kHourSec), label(labelW), scale(powerScale), hungry(takesAll), shaded(obstruction),
+        lastChanges(0) {
+    memset(&panel, 0, sizeof(panel));
+    lastProfile[0] = '\0';
+    rig.start(kNight);
+  }
+
+  // What the controller reads at `minute` of the UTC day: sun from 07:00 to 17:00, the charge
+  // current a hill of up to 4 A, or, with a battery that fills, 0.5 A from 09:30 on.
+  Sample at(uint32_t minute) const {
+    if (minute < 420 || minute >= 1020) {
+      return kNight;
+    }
+    float amps = 4.0f * scale * (float)sin(3.14159265 * ((double)minute - 420.0) / 600.0);
+    if (shaded && minute >= 660 && minute < 720) {
+      amps *= 0.15f;
+    }
+    if (!hungry && minute >= 570 && amps > 0.5f) {
+      amps = 0.5f;
+    }
+    return sampleOf(13.0f, 17.5f, amps);
+  }
+
+  // A day of polls a minute apart from 05:00 UTC, then the daily report and the server's reading.
+  void day() {
+    for (uint32_t i = 0; i < 1440; ++i) {
+      const uint32_t minute = ((rig.epoch - kMidnight) / 60U) % 1440U;
+      rig.after(60, at(minute));
+    }
+    report();
+  }
+
+  void report() {
+    JsonDocument note;
+    JsonObject out = note["solar"]["panel"].to<JsonObject>();
+    writeDay(rig.watch.today(), rig.watch.alert(), rig.watch.darkSec(), out);
+    writeProfile(rig.watch.slots(), out);
+    rig.watch.finishDay(rig.nowMs);
+    // Through text, as it goes through Notehub.
+    char wire[384];
+    const size_t length = serializeJson(note, wire, sizeof(wire));
+    CHECK(length > 0 && length < sizeof(wire));
+    JsonDocument received;
+    CHECK(deserializeJson(received, wire) == DeserializationError::Ok);
+    DayMark mark;
+    uint16_t darkHours = 0;
+    CHECK(readDay(received["solar"]["panel"].as<JsonObjectConst>(), rig.epoch, &mark, &darkHours));
+    profileText(mark, lastProfile);
+    CHECK(panel.addDay(mark, darkHours, &lastChanges, labelOnly(label)));
+  }
+
+  // The client restarts: its watch comes back from the flash copy, `offSec` later.
+  void restart(uint32_t offSec) {
+    char text[STATE_JSON_MAX + 1];
+    stateText(rig.watch, text, sizeof(text));
+    Watch fresh;
+    CHECK(readStateText(text, &fresh));
+    rig.watch = fresh;
+    rig.nowMs = 3000UL;
+    rig.epoch += offSec;
+    rig.start(at(((rig.epoch - kMidnight) / 60U) % 1440U));
+  }
+};
+
+static void testProfilesEndToEnd() {
+  char text[ATTENTION_TEXT_MAX];
+  // A healthy 52 W of a 70 W label, on a site whose battery never fills: too small on the fifth day.
+  ProfileSite small(70, 1.0f, true, false);
+  for (int day = 1; day <= 4; ++day) {
+    small.day();
+    CHECK(small.lastChanges == 0);
+  }
+  CHECK_TEXT(small.lastProfile, "..............02356789999998765320..............");
+  CHECK(small.panel.strip.newest()->peakWTenths == 518 && small.panel.strip.newest()->wattHours == 331);
+  CHECK(isShape(shapeOf(*small.panel.strip.newest()), SHAPE_WHOLE, true, true));
+  small.day();
+  CHECK(small.lastChanges == CHANGE_SMALL_BEGAN && small.panel.status() == STATUS_SMALL);
+  CHECK(describeAttention(small.panel, text, sizeof(text)));
+  CHECK_TEXT(text, "the solar panel looks too small for this site: the battery took all it gave on 5 days of the last week");
+
+  // The same panel where the battery fills by mid-morning: nothing is said in two weeks.
+  ProfileSite full(70, 1.0f, false, false);
+  for (int day = 1; day <= 14; ++day) {
+    full.day();
+    CHECK(full.lastChanges == 0);
+  }
+  CHECK_TEXT(full.lastProfile, "..............13589111111111111111..............");
+  CHECK(isShape(shapeOf(*full.panel.strip.newest()), SHAPE_WHOLE, false, false));
+  CHECK(full.panel.status() == STATUS_OK && !describeAttention(full.panel, text, sizeof(text)));
+
+  // A panel that gives 30% of that: weak on the third day.
+  ProfileSite weak(70, 0.3f, true, false);
+  weak.day();
+  weak.day();
+  CHECK(weak.lastChanges == 0);
+  weak.day();
+  CHECK(weak.lastChanges == CHANGE_WEAK_BEGAN && weak.panel.status() == STATUS_WEAK);
+  CHECK(describeAttention(weak.panel, text, sizeof(text)));
+  CHECK_TEXT(text, "the solar panel looks weak: its best half hour in 3 days gave 15.5 W, under half its rated 70 W");
+
+  // An obstruction from 11:00 to 12:00 UTC: shade on the fourth day, and too small on the fifth.
+  ProfileSite shade(70, 1.0f, true, true);
+  for (int day = 1; day <= 3; ++day) {
+    shade.day();
+    CHECK(shade.lastChanges == 0);
+  }
+  CHECK_TEXT(shade.lastProfile, "..............02356789119998765320..............");
+  shade.day();
+  CHECK(shade.lastChanges == CHANGE_SHADE_BEGAN && shade.panel.status() == STATUS_SHADE);
+  shade.day();
+  CHECK(shade.lastChanges == CHANGE_SMALL_BEGAN && shade.panel.status() == STATUS_SMALL);
+  CHECK(describeAttention(shade.panel, text, sizeof(text), -360));
+  CHECK_TEXT(text, "the solar panel looks too small for this site: the battery took all it gave on 5 days of the last week; "
+                   "it looks shaded from 05:00 to 06:00 (server time)");
+
+  // The client restarts at noon on the third day and is off for ten minutes: the half hour it
+  // was off in is still known, and the day counts like the others.
+  ProfileSite restarted(70, 1.0f, true, false);
+  restarted.day();
+  restarted.day();
+  for (uint32_t i = 0; i < 7 * 60; ++i) {
+    restarted.rig.after(60, restarted.at(((restarted.rig.epoch - kMidnight) / 60U) % 1440U));
+  }
+  restarted.restart(600);
+  while ((restarted.rig.epoch - kMidnight) % kDaySec != 5 * kHourSec) {
+    restarted.rig.after(60, restarted.at(((restarted.rig.epoch - kMidnight) / 60U) % 1440U));
+  }
+  restarted.report();
+  CHECK_TEXT(restarted.lastProfile, "..............02356789999998765320..............");
+  CHECK(restarted.panel.strip.newest()->seenMin == 1430);
+  restarted.day();
+  CHECK(restarted.lastChanges == 0);
+  restarted.day();
+  CHECK(restarted.lastChanges == CHANGE_SMALL_BEGAN);
+  // Off for three hours over noon, the day has half hours that are not known and is not read:
+  // the fifth day is then only the fourth that counts.
+  ProfileSite off(70, 1.0f, true, false);
+  off.day();
+  off.day();
+  for (uint32_t i = 0; i < 6 * 60; ++i) {
+    off.rig.after(60, off.at(((off.rig.epoch - kMidnight) / 60U) % 1440U));
+  }
+  off.restart(3 * kHourSec);
+  while ((off.rig.epoch - kMidnight) % kDaySec != 5 * kHourSec) {
+    off.rig.after(60, off.at(((off.rig.epoch - kMidnight) / 60U) % 1440U));
+  }
+  off.report();
+  CHECK_TEXT(off.lastProfile, "..............02457899------875420..............");
+  CHECK(isShape(shapeOf(*off.panel.strip.newest()), SHAPE_NONE, false, false));
+  off.day();
+  off.day();
+  CHECK(off.lastChanges == 0 && readDays(off.panel.strip, 70).smallDays == 4);
+  off.day();
+  CHECK(off.lastChanges == CHANGE_SMALL_BEGAN);
+}
+
+#include "battery_server.inc"
+#include "verdict_days.inc"
+
 int main() {
   testSunTest();
   testFirstPollStandsForNoTime();
@@ -8118,6 +12478,108 @@ int main() {
   testEndedLongDark();
   testGivesWay();
   testDroppingOutFromTheStart();
+  testHalfHoursNeedAClock();
+  testHalfHoursOfADay();
+  testAPollStandsForTheTimeBeforeIt();
+  testHalfHoursOfTheLastDay();
+  testHalfHoursWithGaps();
+  testHalfHoursTurnWithoutAPoll();
+  testClockSetBack();
+  testHalfHourCounters();
+  testProfileLevels();
+  testProfileSizes();
+  testStateWithHalfHours();
+  testStateWithHalfHoursRejects();
+  testStateSizes();
+  testUseSums();
+  testUseKey();
+  testUseFlashCopy();
+  testUseSizes();
+  testUseWalk();
+  testDayProfile();
+  testReadDayWithProfile();
+  testSunSpan();
+  testDayShapes();
+  testFortnights();
+  testWeakPanel();
+  testDaysTheChargerHeld();
+  testWeakNotFromHeldDays();
+  testWeakWordsOfAFullBattery();
+  testWeakWordsInEveryPlace();
+  testPanelTooSmall();
+  testShade();
+  testShadeSlots();
+  testShadeLitDays();
+  testTwoShadesHeld();
+  testTwoShadesKeptApart();
+  testEachShadowItsOwnShoulder();
+  testShadeHeldByItsDaysAlone();
+  testShadeHeld();
+  testShadeKeptAtHalf();
+  testHeldShadeWordsGiveTheBar();
+  testHeldShadeWordsWalk();
+  testLateDaysAndVerdicts();
+  testLabelWatts();
+  testStatusOrder();
+  testDescribeHours();
+  testVerdictTexts();
+  testClientFileVersions();
+  testStatusWithVerdicts();
+  testProfilesEndToEnd();
+  testReadDayUse();
+  testUsePerDay();
+  testReadSettings();
+  testChargeRate();
+  testBigBattery();
+  testSettingsKept();
+  testUseOf();
+  testMargin();
+  testMarginHarvest();
+  testMarginHeldThroughDaysThatShowNothing();
+  testMarginHeldOnceSaid();
+  testMarginEndsWhenThePanelKeepsUp();
+  testDaysThatShowNothingOfTheUse();
+  testDisconnectEndToEnd();
+  testFellFromBest();
+  testMarginNotEndedByBrokenCloud();
+  testMarginGapAtEveryCount();
+  testHeldMarginTexts();
+  testBackup();
+  testUseAtDisconnect();
+  testBackupDaysWithTheMarginAlone();
+  testBatteryWorkedCases();
+  testBatteryBits();
+  testStatusOrderOfEveryPair();
+  testBatteryFile();
+  testBatteryTexts();
+  testBatteryTextSizes();
+  testBatteryStatus();
+  testBatteryFreshness();
+  testBatteryLateDays();
+  testBatteryEndToEnd();
+  testDaysRead();
+  testReportHourMovedEarlier();
+  testAllHungryWithAMovedReport();
+  testSolarOnlyReports();
+  testSharedHalfHoursCountOnce();
+  testReportHourMovedEndToEnd();
+  testMarginWithAMovedReport();
+  testSmallHeldThroughDaysThatSayNothing();
+  testSmallEndsWithTheBatteryFilling();
+  testFillShown();
+  testSmallHeldThroughHalfOvercastDays();
+  testHeldSmallTexts();
+  testWeakHeldThroughDaysWithNothingRead();
+  testWeakHeldThroughSettingsAndPolls();
+  testWeakEndsOverItsLine();
+  testWeakNotBegunByDaysBeforeAHigherRatedPower();
+  testRaisedAtThroughTheFile();
+  testWeakOverHalfThenNothingRead();
+  testCutDaysNeverEndTheWarnings();
+  testCutDaysThroughSettingsChanges();
+  testWholeDaysEndWhatCutDaysHeld();
+  testFileLineWeakWithMargin();
+  testRatedPowerOfTwoPanels();
 
   printf("panel_day: %lu checks, %lu failures\n", gChecks, gFailures);
   return gFailures == 0 ? 0 : 1;

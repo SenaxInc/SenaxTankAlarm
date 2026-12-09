@@ -466,15 +466,26 @@ entry for each such panel and a line of text that is ready to print:
 A panel needs a look when its client's alarm is on (no steady sun for 26 hours), when its
 last day had under half an hour of sun (for a day of which the client's polls covered 20
 hours or more), or when it drops out (sun for much less of the day than is usual for it).
+It also needs one when the server reads from the days' half-hourly profiles that it looks
+weak (its best half hour under half its rated power; once said, under 55% of it), too small
+for its site (the battery took all it gave on most days of the last week) or shaded for part
+of the day, and when the battery's figures in the client's settings say that the battery is
+too big for the panel (a lead-acid battery charged at C/21 or slower at a clear noon), that
+the panel barely keeps up with the site's use (its best sunny day on which the battery took
+all it gave put back under 2.5 days of it, 2.1 for lithium) or that the battery lasts under 3
+days of that use. These come in the same `text`, joined with "; ", so `panels` has no new key;
+a line about the alarm or a day with little sun leaves them out. The note of a battery on the
+big side, which the site page shows, is not in the daily email.
 A panel that the server has not heard of for more than two days is left out, and so is a line
-about a panel's last day or its dropping out once that day ended more than two days ago, also
-when the client's alarm notes came since (its daily reports then bring no day of the panel).
+about a panel's last day, its dropping out or what its days say once that day ended more than
+two days ago, also when the client's alarm notes came since (its daily reports then bring no
+day of the panel).
 `panels` is left out when no panel does, and `site` is left out when the server knows none
 for the client. The Apps Script bridge (Option B) prints these lines under **Solar panels:**.
 The SendGrid template of Option A below prints the `sensors` only: an email sent through it
 does not show them unless you add `body.panels` to the template. Each site's page on the
 server shows its panel's badge either way. A report that does not fit the server's buffer
-with these lines is sent without them.
+even without its `id` (below) is sent without these lines.
 
 **Alarm / unload / test alert** (event-driven, v2.2.1+, sent to contacts with the
 **Email alerts** checkbox enabled on the /contacts page):
@@ -487,13 +498,26 @@ with these lines is sent without them.
 
 Use `body.type = "alarm"` in your template to distinguish the two shapes.
 
+The email alerts about a solar panel and its battery have this shape too, `type` "alarm"
+included, with the subject "TankAlarm Solar Panel" when a panel begins to drop out, to look
+weak, too small for its site or shaded for part of the day, or to barely keep up with the
+site's use, and "TankAlarm Battery" when its battery begins to look too big for it or to last
+too few days of that use. They go to every contact with **Email alerts** enabled, whatever
+alarms the contact is associated with.
+
 Both shapes carry `id`, a message ID (`<server device UID>-<epoch seconds>-<counter>`) that is
 unique per email and stays the same when the server retries its `note.add`. (`server` replaces
 the UID if it is unknown, and `u<microseconds since boot>` replaces the epoch before the clock
 is set.) The Apps Script bridge (Option B) uses it to skip repeats; other templates can
-ignore the field. A note that would not fit the server's buffer with `id` (1 KB for an
-alert, 16 KB for a daily report) is sent without it. The bridge then still recognises
-Notehub's retries by event ID, but not the server's own `note.add` retry.
+ignore the field. A note that would not fit the server's buffer with `id` (2,304 bytes for an
+alert, with its recipients' addresses, and 16 KB for a daily report) is sent without it,
+unless it is a daily report that does not fit without it either: its solar panel lines (above)
+are then left out, and `id` goes back in where the report then fits with it. Without `id` the
+bridge still recognises Notehub's retries by event ID, but not the server's own `note.add`
+retry. An alert that does not fit even then is not sent: the server's serial monitor and its
+Transmission Log ("Alert payload too large") show it, and an alert about a solar panel or its
+battery that is dropped so counts as sent, and is not tried again. Nothing limits the length
+of an address, so very long ones can do this.
 
 ### Option A — Route configuration (SendGrid)
 

@@ -901,9 +901,10 @@ static uint32_t gBatteryDayVinRead = 0;   // gVinReadCount
 static bool gBatteryDayFresh = false;
 
 // The solar panel's watch (TankAlarm_PanelDay.h), fed every solar poll that succeeded. It keeps
-// the day's panel figures for the daily report, and the time without steady sun, which becomes
-// the "panel_dark" solar alarm after 26 hours. Its flash copy lets both outlast a restart, and
-// an alarm that was not sent yet.
+// the day's panel figures for the daily report, the last 24 hours by the half hour for the
+// report's profile of them (once the clock is set), and the time without steady sun, which
+// becomes the "panel_dark" solar alarm after 26 hours. Its flash copy lets all three outlast a
+// restart, and an alarm that was not sent yet.
 #ifndef PANEL_DAY_FILE
 #define PANEL_DAY_FILE "/cfg/panel_day.json"
 #endif
@@ -919,8 +920,9 @@ static bool gBatteryDayFresh = false;
 // directory's two blocks at every change to the directory, and a write by .tmp and rename
 // changes it five times, whatever the file's size.
 // Once an hour would take those two blocks to the 100,000 erases the chip is rated for in
-// under five years. So a restart loses up to 6 hours of the day's figures and of the time
-// without sun. An alarm is written at once, and is not lost. Neither is the morning's sun:
+// under five years. So a restart loses up to 6 hours of the day's figures, of the half hours
+// (which the profile then shows as not known) and of the time without sun. An alarm is written
+// at once, and is not lost. Neither is the morning's sun:
 // without that write a restart later in the day would bring back the night before it from a
 // copy made at night, and the night after would add to it, up to the alarm of a panel that
 // is well. (What the copy holds of a time without steady sun that the sun has since ended
@@ -1621,6 +1623,7 @@ static void sendSolarAlarm(SolarAlertType alertType);
 static void timeSolarPoll();
 static void notePanelStartRead();
 static void dropPanelStartRead();
+static uint32_t panelEpochAgo(uint32_t agoMs);
 static void notePanelPoll();
 static bool sendPanelAlarm(const panelday::Change &change);
 static bool solarBlockInDailyReport();
@@ -1982,7 +1985,8 @@ void setup() {
     pollBatteryVoltage(gBatteryData, gConfig.batteryMonitor);
   }
 
-  // The solar panel's day so far and its time without sun, as they were before the restart.
+  // The solar panel's day so far, its half hours and its time without sun, as they were before
+  // the restart.
   panelDayReady();
 
   // Initialize analog Vin voltage divider monitoring
@@ -7821,6 +7825,20 @@ static void dropPanelStartRead() {
   }
 }
 
+// The clock `agoMs` before now, in whole UTC seconds, for the panel's half hours: 0 while the
+// clock is not set, and the watch then puts nothing into a half hour (panelday::isTime()).
+// By millis() and the time of the last sync, as currentEpoch() goes, so a time from before that
+// sync comes out right as well: the reading of a start, taken before the clock was first set,
+// goes to the half hour it was taken in.
+static uint32_t panelEpochAgo(uint32_t agoMs) {
+  const double now = currentEpoch();
+  if (!(now > 0.0)) {
+    return 0;
+  }
+  const double at = now - (double)agoMs / 1000.0;
+  return (at > 0.0 && at < 4294967295.0) ? (uint32_t)at : 0UL;
+}
+
 // After each solar poll: one that succeeded goes to the panel's watch, which says when the panel
 // has shown no steady sun for 26 hours of polls, every 24 hours while that lasts, and when the
 // sun is back. What it says is owed until its alarm note is made. The watch goes to flash at
@@ -7891,8 +7909,18 @@ static void notePanelPoll() {
   sample.batteryVolts = data.batteryVoltage;
   sample.panelVolts = data.arrayVoltageRead ? data.arrayVoltage : NAN;
   sample.chargeAmps = data.chargeCurrentRead ? data.chargeCurrent : NAN;
+  // The same goes for the current out of the charger's LOAD output, of which the watch sums the
+  // site's use over the day's time: kept from an earlier poll, it would count for this poll's
+  // time. A day with a second that had no reading goes out without its use
+  // (panelday::writeDay()).
+  const float loadAmps = data.loadCurrentRead ? data.loadCurrent : NAN;
+  // The poll also goes to the half hour in which its read ended, by the clock: by now that read
+  // can be minutes old (an alarm note and a first read of the flash copy can come before this,
+  // and the reading of a start waits for the next pass, notePanelStartRead()). To none while the
+  // clock is not set.
+  const uint32_t readEpoch = panelEpochAgo((uint32_t)millis() - (uint32_t)data.lastReadMillis);
   const uint32_t darkBefore = gPanelWatch.darkSec();
-  const panelday::Change change = gPanelWatch.addPoll((uint32_t)data.lastReadMillis, sample);
+  const panelday::Change change = gPanelWatch.addPoll((uint32_t)data.lastReadMillis, sample, readEpoch, loadAmps);
   // An event goes to flash at once. So does the end of a long time without steady sun, which is
   // no event while the alarm is off, when the flash copy still holds such a time: a restart
   // would bring it back with the sun that ended it forgotten (panelday::endedLongDark()). A
@@ -7998,7 +8026,9 @@ static bool solarBlockInDailyReport() {
 }
 
 // The panel's day so far, into the daily report's solar block as "panel": the minutes covered
-// by polls, the minutes of them with sun, the highest voltage and the best power.
+// by polls, the minutes of them with sun, the highest voltage and the best power, and what the
+// charger's LOAD output gave where the polls read its current for all of the day's time
+// (panelday::writeDay()).
 // sendDailyReport() calls this once appendSolarDataToDaily() has made that block, and after
 // all else that the server acts on is in the report. A link that is down has its block too, and
 // the figures then cover the part of the day it was up. Left out of a report without a solar
@@ -8007,11 +8037,28 @@ static bool solarBlockInDailyReport() {
 // (panelDayReady()): the day's figures are in the copy, and the watch holds nothing until then.
 // They are not sent later either: that day ends with this report (finishPanelDay()).
 //
-// The figures go into the report whole or not at all. A document that has no memory for all of
-// them would carry a part, which the server reads as another day or not at all: they are taken
-// out again, and the day is held over (gPanelDayHeldOver): it does not end with this report,
-// and the next one carries it as one longer day. A document that had run out of memory before
-// gets none of it, for the same reason: what it lacks cannot be told from here.
+// With them goes the profile of the last 24 hours by the half hour: the energy into the
+// battery, the best half hour's power, and a character for each half hour
+// (panelday::writeProfile()), from which the server tells shade at the same hour on several
+// days. The watch's half hours are turned to the clock first (panelday::Watch::turnTo()): where
+// the polls stopped hours before the report, with the charger's link down, the hours since then
+// are not known, and are not the day before told a second time. Left out while the clock is
+// not set, when what the half hours hold may be of any age, and while polls with a clock have
+// covered none of them. The profile is of the 24 hours before the report, whenever it goes
+// out, and the half hours are not ended with the day: a report tried again a quarter of an hour
+// later has the profile of then, and one that carries a day held over (below) the profile of
+// its last 24 hours alone. So a report that goes out sooner after the one before (the hour of
+// the report moved earlier, or the one before went out late) carries some of that one's sun
+// again: of two days less than 20 hours apart the server reads only the newer one's profile
+// (panelday::daysRead()), and of two 20 to 24 hours apart, which share up to 4 hours, it counts
+// a half hour of those once for shade (panelday::shadeSlots()).
+//
+// The figures and the profile go into the report whole or not at all. A document that has no
+// memory for all of them would carry a part, which the server reads as another day or not at
+// all: they are taken out again, and the day is held over (gPanelDayHeldOver): it does not end
+// with this report, and the next one carries it as one longer day, its use with it. A document
+// that had run out of memory before gets none of it, for the same reason: what it lacks cannot
+// be told from here.
 static void appendPanelDayToDaily(JsonDocument &doc) {
   const panelday::Day &day = gPanelWatch.today();
   JsonObject solar = doc["solar"].as<JsonObject>();
@@ -8019,7 +8066,11 @@ static void appendPanelDayToDaily(JsonDocument &doc) {
     return;
   }
   if (!doc.overflowed()) {
-    panelday::writeDay(day, gPanelWatch.alert(), gPanelWatch.darkSec(), solar["panel"].to<JsonObject>());
+    JsonObject panel = solar["panel"].to<JsonObject>();
+    panelday::writeDay(day, gPanelWatch.alert(), gPanelWatch.darkSec(), panel);
+    if (gPanelWatch.turnTo(panelEpochAgo(0))) {
+      panelday::writeProfile(gPanelWatch.slots(), panel);
+    }
     if (!doc.overflowed()) {
       return;
     }
@@ -8106,11 +8157,12 @@ static void finishPanelDay() {
 // the copy is not one this version reads, so that the day and the time without sun start from
 // nothing and the next write takes the copy's place. False when the copy could not be read for a
 // reason that may pass: it is there and did not open, reading it failed, or there was no memory
-// to read it with. The copy may then be a good one, with a day's figures, the time without sun
-// and an alarm still to send in it, so nothing is written over it; see panelDayReady().
+// to read it with. The copy may then be a good one, with a day's figures, its half hours, the
+// time without sun and an alarm still to send in it, so nothing is written over it; see
+// panelDayReady().
 // The copy is not on the list of recoverOrphanedTmpFiles(): only its very first write, cut short
 // before the rename, leaves it in its .tmp alone, and that costs what the watch held by then:
-// 6 hours of the day at the most.
+// 6 hours of the day and of its half hours at the most.
 static bool loadPanelDay() {
 #if defined(POSIX_FILE_IO_AVAILABLE)
   if (!isStorageAvailable()) {
@@ -8175,7 +8227,8 @@ static bool loadPanelDay() {
 // A copy that reads only after a daily report of this run (gPanelDayReportPassed) has its day
 // ended here, unsent, and is written so at once (a day that holds nothing needs neither):
 // the report ended that day, and could not carry it. What the copy holds beside the day is
-// kept: the time without sun, an alarm that is on, and one that is still to send. (Only this
+// kept: the half hours, the time without sun, an alarm that is on, and one that is still to
+// send. (Only this
 // run knows of that report: after a restart that comes while the copy is still to be read,
 // or after that write failed and before one that succeeds, the copy's day is the one under
 // way again.)
@@ -9355,9 +9408,9 @@ static void sendDailyReport() {
       }
       // The solar panel's day, into the solar block that appendSolarDataToDaily() made. It is
       // the last of the first part's block: all of the block that the server acts on is whole
-      // by now, and the day's figures are taken out again when they do not fit. The document
-      // then stays marked as out of memory, and each monitor's entry, which comes after, goes
-      // into a later part (appendDailyMonitor()).
+      // by now, and the day's figures and its profile are taken out again when they do not
+      // fit. The document then stays marked as out of memory, and each monitor's entry, which
+      // comes after, goes into a later part (appendDailyMonitor()).
       appendPanelDayToDaily(doc);
     }
 

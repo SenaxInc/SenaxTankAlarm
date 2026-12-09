@@ -26,7 +26,7 @@ SANITIZE := -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-o
 OPTIMIZE := -O2 -Werror
 
 SRC  := $(SUITE_DIR)/panel_day_test.cpp
-DEPS := $(SRC) $(COMMON_DIR)/TankAlarm_PanelDay.h
+DEPS := $(SRC) $(wildcard $(SUITE_DIR)/*.inc) $(COMMON_DIR)/TankAlarm_PanelDay.h $(COMMON_DIR)/TankAlarm_Battery.h
 
 TEST_SAN := $(BUILD_DIR)/panel_day_test_san
 TEST_O2  := $(BUILD_DIR)/panel_day_test_o2

@@ -497,10 +497,11 @@ bool SolarManager::readRegisters() {
       nextData.arrayVoltage   = (arrV <= 80.0f)  ? arrV : nextData.arrayVoltage;
       nextData.chargeCurrent  = (chgI <= 100.0f) ? chgI : nextData.chargeCurrent;
       nextData.loadCurrent    = (lodI <= 100.0f) ? lodI : nextData.loadCurrent;
-      // Whether the array voltage and the charge current are this poll's own, or were left as
-      // an earlier poll had them (SolarData::arrayVoltageRead).
+      // Whether the array voltage and the two currents are this poll's own, or were left as an
+      // earlier poll had them (SolarData::arrayVoltageRead).
       nextData.arrayVoltageRead  = (arrV <= 80.0f);
       nextData.chargeCurrentRead = (chgI <= 100.0f);
+      nextData.loadCurrentRead   = (lodI <= 100.0f);
       // v2.1.3: classify the bank on every plausible read (tracking only, no alert).
       nextData.systemNominalV = (battV > SOLAR_24V_SYSTEM_MIN_V) ? 24 : 12;
       sSolarLastReadImplausible = false;
