@@ -5,7 +5,10 @@ Controller model (buck MPPT): at night the array input reads the panel's open-ci
 (0 without light). It charges when the panel's open-circuit voltage is at least START_MARGIN
 above the battery. In bulk it holds the array at the voltage of most power that is at least
 PASS_DROP above the battery. At absorption and float it takes only what the battery accepts,
-which moves the array towards its open-circuit voltage.
+which moves the array towards its open-circuit voltage, or all the panel gives when that is less.
+All the panel gives is solved with the battery's voltage (charge_all()): the current times the
+battery's voltage is the panel's power after EFF, that voltage rises with the current, and the
+array stays PASS_DROP above it.
 """
 import math
 import numpy as np
@@ -16,6 +19,7 @@ START_MARGIN = 1.0
 PASS_DROP = 0.3
 EFF = 0.95
 LOAD_A = 0.10                      # the TankAlarm's draw, on the battery posts
+R_DISCHARGE = 0.03                 # the battery's resistance while the load takes more than the charge
 CAP_AH = 75.0
 STEP_S = 60
 
@@ -52,6 +56,34 @@ def r_charge(soc):
     return 0.03 + 5.3 * (max(0.0, min(1.0, soc) - 0.8) / 0.2) ** 3
 
 
+def charge_all(v, i, soc, load, ocv_of=ocv, r_of=r_charge, r_dis=R_DISCHARGE):
+    """What the controller gives the battery when it passes on all the panel can give: (ic, va,
+    vb, p), its output current, the array's voltage, the battery's voltage and the power, with
+    ic * vb = p. v, i: the panel's curve (iv()); load: the current drawn on the battery posts.
+    The battery's voltage rises with the current, so the two are solved together: at each point
+    of the curve the battery takes the point's power after EFF, p, at vb = ocv + (ic - load) * r,
+    with r the resistance to charge (r_of) while ic >= load and r_dis below it, so that ic is the
+    positive root of r * ic^2 + (ocv - load * r) * ic - p = 0. The controller works at the point
+    of most power that is at least PASS_DROP above the battery's voltage which that point's own
+    power makes: where finding the power above the battery's voltage and that voltage from the
+    power, in turn, would settle (with a full battery's high resistance such rounds can swing
+    without settling)."""
+    ocv_v = ocv_of(soc)
+    p = v * i * EFF
+    r = np.where(p >= load * ocv_v, r_of(soc), r_dis)
+    b = ocv_v - load * r
+    root = np.sqrt(b * b + 4.0 * r * p)
+    with np.errstate(divide="ignore", invalid="ignore"):     # each form where it does not cancel
+        ic = np.where(b > 0.0, 2.0 * p / (b + root), (root - b) / (2.0 * r))
+    vb = ocv_v + (ic - load) * r
+    ok = v >= vb + PASS_DROP
+    if not ok.any():
+        return 0.0, float(v[-1]), ocv_v - load * r_dis, 0.0
+    k = int(np.argmax(np.where(ok, p, -1.0)))
+    assert ic[k] * vb[k] <= p[k] * (1.0 + 1e-9), "more into the battery than the panel gives"
+    return float(ic[k]), float(v[k]), float(vb[k]), float(p[k])
+
+
 def run_day(name, g_peak, cloud, t_min, t_max, soc0, sunrise=6.0, sunset=20.0, cells=36, extra_rs=0.0,
             open_from=None, open_to=None, derate=1.0, dead=False, absorb_v=14.4, float_v=13.7, absorb_min=120):
     soc = soc0
@@ -78,7 +110,7 @@ def run_day(name, g_peak, cloud, t_min, t_max, soc0, sunrise=6.0, sunset=20.0, c
         else:
             v, i = iv(g, tcell, cells=cells, extra_rs=extra_rs)
         voc = float(v[-1]) if len(v) > 1 else 0.0
-        vb_rest = ocv(soc) - LOAD_A * 0.03
+        vb_rest = ocv(soc) - LOAD_A * R_DISCHARGE
         tcomp = -0.030 * (amb - 25.0)          # the controller's temperature compensation, lead-acid
         v_abs = min(15.0, absorb_v + tcomp)
         v_flt = float_v + tcomp
@@ -89,22 +121,23 @@ def run_day(name, g_peak, cloud, t_min, t_max, soc0, sunrise=6.0, sunset=20.0, c
             if state == "night":
                 state = "bulk"
                 absorb_left = absorb_min * 60
-            # the most the panel can put into the battery: its best point at or above the battery
-            ok = v >= vb_rest + PASS_DROP
-            p = v[ok] * i[ok] * EFF
-            k = int(np.argmax(p))
-            i_max = p[k] / max(vb_rest, 1.0)
-            vb_all = ocv(soc) + (i_max - LOAD_A) * r_charge(soc)
+            # the most the panel can put into the battery, and the battery's voltage with it
+            ic_all, va_all, vb_all, _ = charge_all(v, i, soc, LOAD_A)
             if state == "bulk" and vb_all >= v_abs:
                 state = "absorb"
             if state == "bulk":
-                ic, va, vb = i_max, float(v[ok][k]), max(vb_all, vb_rest)
+                ic, va, vb = ic_all, va_all, vb_all
             else:
                 target = v_abs if state == "absorb" else v_flt
                 i_need = max(0.0, (target - ocv(soc)) / r_charge(soc) + LOAD_A)
-                if i_need >= i_max:
-                    ic, va, vb = i_max, float(v[ok][k]), max(vb_all, vb_rest)   # the panel cannot hold the target
+                if i_need >= ic_all:
+                    ic, va, vb = ic_all, va_all, vb_all   # the panel cannot hold the target
                 else:
+                    # from the panel's best point above the battery at rest towards its open-circuit
+                    # voltage, to the first point that gives no more than the battery takes
+                    ok = v >= vb_rest + PASS_DROP
+                    p = v[ok] * i[ok] * EFF
+                    k = int(np.argmax(p))
                     need_w = i_need * target / EFF
                     right = v[ok] >= v[ok][k]
                     pw = v[ok][right] * i[ok][right]

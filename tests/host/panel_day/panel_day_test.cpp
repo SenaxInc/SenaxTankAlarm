@@ -9860,12 +9860,19 @@ static void testDaysTheChargerHeld() {
   CHECK(isShape(shapeOfText(makeProfile(prof, '.', 14, "012345678999975555321")), SHAPE_WHOLE, true, true));
   CHECK(isShape(shapeOfText(makeProfile(prof, '.', 14, "012345678999999987441")), SHAPE_WHOLE, true, true));
   // A float that steps down from 7 tenths to 6 right after the absorption and stays there while the
-  // course falls to 56% (459 to 259): an overcast winter afternoon of a site whose battery stays
+  // course falls to 56% from its first half hour (459 to 259), and to 54% from the course's highest
+  // within it (483 to 259): an overcast winter afternoon of a site whose battery stays
   // full (in the simulated seasons, 140 W at 24 V with a light load). Within 6 and 7 tenths a power
   // that followed the sun keeps three quarters of its highest: held (STEP_COURSE_PERCENT). Before,
-  // a working day, and three of them said weak of a healthy panel.
+  // a working day.
   CHECK(isShape(shapeOfText(makeProfile(prof, '.', 13, "0258999977766666666410")), SHAPE_WHOLE, false, false));
   CHECK(isShape(shapeOfText(makeProfile(prof, '.', 13, "0148999977766666666410")), SHAPE_WHOLE, false, false));
+  // Such a day of the simulated seasons now, their charger passing no more than the panel gives: 7
+  // tenths for eight half hours after the absorption, then 6, while the course falls to 59% from
+  // the float's first half hour (391 to 231), and to 58% from the course's highest within it (399
+  // to 231): held with a bar of 58% or more. Without the rule, two or three such days said weak of
+  // a healthy panel in each of six winters.
+  CHECK(isShape(shapeOfText(makeProfile(prof, '.', 14, "01479999777777776410")), SHAPE_WHOLE, false, false));
   // ... but not one that the sun brings under while the course is still at 69% (315 of 459): the
   // gap that the header's top comment names, pinned.
   CHECK(isShape(shapeOfText(makeProfile(prof, '.', 13, "0258999977766666664410")), SHAPE_WHOLE, true, false));
@@ -9876,6 +9883,14 @@ static void testDaysTheChargerHeld() {
   CHECK(isShape(shapeOfText(makeProfile(prof, '.', 14, "012345678888999999653")), SHAPE_WHOLE, true, true));
   CHECK(isShape(shapeOfText(makeProfile(prof, '.', 14, "012345678888999999753")), SHAPE_WHOLE, true, true));
   CHECK(isShape(shapeOfText(makeProfile(prof, '.', 14, "002345677888999999653")), SHAPE_WHOLE, true, true));
+  // The simulation's day now (the header's example), its charger passing no more than the panel
+  // gives: the same, with the foggy morning at 7 tenths and not 8.
+  CHECK(isShape(shapeOfText(makeProfile(prof, '.', 14, "012345667777999999653")), SHAPE_WHOLE, true, true));
+  // ... and the other kind that the header names: an absorption of 170 minutes that ends at 15:50,
+  // whose last half hour is at 7 tenths, under TABLE_LEVEL, so that the float is taken to begin
+  // there. Its two half hours at 5 tenths, over which the course falls only to 63% (185 to 117),
+  // are not held either: a working day, all day.
+  CHECK(isShape(shapeOfText(makeProfile(prof, '.', 14, "012345667777999997553")), SHAPE_WHOLE, true, true));
 
   // Clear days of panels turned toward the west, or that follow the sun, from a model of clear days
   // in air of average clarity (the air the light goes through, and the sky's own light) at 30 to 48
@@ -10120,10 +10135,10 @@ static void testWeakNotFromHeldDays() {
         r.workDays == 0 && !r.weak);
 
   // What it cannot see (the header's top comment, "What none of this sees"): the same fog with an
-  // absorption that ends a little after 16:00, so that its float fills one whole half hour only (in
-  // the simulation: an absorption of 185 to 200 minutes, and a float of 13.4 or 13.5 V). Such fog
-  // days still read as days on which the battery took all the panel gave, and weak is said from
-  // the third of them on, the fifth day, as before.
+  // absorption that ends so late that its float fills one whole half hour only (in the simulation:
+  // an absorption of 185 to 195 minutes that ends between 16:05 and 16:15, and a float of 13.4 or
+  // 13.5 V). Such fog days still read as days on which the battery took all the panel gave, and
+  // weak is said from the third of them on, the fifth day, as before.
   const StripDay kFogShortFloat[3] = {
       {"..............002345677888999999653.............", 60, 41, 615},
       {"..............399998865544444444442.............", 72, 46, 626},
@@ -10791,10 +10806,10 @@ static void testVerdictTexts() {
   const ClientPanel weak = panelAfter(*fortnightNamed("weak panel (30%), load 0.5 A, clear winter"));
   CHECK(weak.verdicts == VERDICT_WEAK && weak.status() == STATUS_WEAK);
   CHECK(describeAttention(weak, text, sizeof(text)));
-  CHECK_TEXT(text, "the solar panel looks weak: its best half hour in 14 days gave 18.1 W, under half its rated 70 W");
+  CHECK_TEXT(text, "the solar panel looks weak: its best half hour in 14 days gave 18.0 W, under half its rated 70 W");
   describeVerdictAlert(weak, VERDICT_WEAK, "Silas", 0, alert, sizeof(alert));
   CHECK_TEXT(alert,
-             "Silas: the solar panel looks weak: its best half hour in 14 days gave 18.1 W, under half its rated 70 W. "
+             "Silas: the solar panel looks weak: its best half hour in 14 days gave 18.0 W, under half its rated 70 W. "
              "On 14 of those days the battery took all the panel gave through the middle of the day, so the panel set "
              "that figure and not the battery. Look for dirt or damage on the panel, a failed bypass diode or a poor "
              "connection, and check the label figures in the client's settings.");
@@ -10848,7 +10863,7 @@ static void testVerdictTexts() {
   CHECK_TEXT(alert,
              "Silas: the solar panel looks too small for this site: the battery took all it gave on 7 days of the last "
              "week. It took everything from morning to evening, so it did not fill. The panel itself is not the weak "
-             "part: its best half hour gave 55.5 W, against its rated 70 W. The site uses more than the panel puts "
+             "part: its best half hour gave 54.8 W, against its rated 70 W. The site uses more than the panel puts "
              "back: a bigger panel or a smaller load.");
   CHECK(plainAscii(alert));
   // ... where the client loses power every night: the battery is named too.
@@ -10857,7 +10872,7 @@ static void testVerdictTexts() {
   CHECK_TEXT(alert,
              "Silas: the solar panel looks too small for this site: the battery took all it gave on 7 days of the last "
              "week. It took everything from morning to evening, so it did not fill. The panel itself is not the weak "
-             "part: its best half hour gave 55.5 W, against its rated 70 W. The site uses more than the panel puts "
+             "part: its best half hour gave 54.8 W, against its rated 70 W. The site uses more than the panel puts "
              "back: a bigger panel or a smaller load. On 7 of those days the client had no power when the sun came up, "
              "so the battery may also no longer hold a night's worth.");
 
@@ -12150,7 +12165,7 @@ static void testStatusWithVerdicts() {
   statusText(both, text, sizeof(text));
   CHECK_TEXT(text, "{\"st\":\"small\",\"at\":1797138000,\"day\":1797138000,\"sun\":600,\"v\":19.2,\"w\":54.9,\"usual\":600,\"vd\":6,"
                    "\"txt\":\"the solar panel looks too small for this site: the battery took all it gave on 7 days of "
-                   "the last week; it looks shaded from 10:30 to 11:30 (UTC)\",\"pk\":55.5,\"lbl\":70}");
+                   "the last week; it looks shaded from 10:30 to 11:30 (UTC)\",\"pk\":54.8,\"lbl\":70}");
   // The shaded hours on the server's clock.
   JsonDocument doc;
   CHECK(writeStatus(both, doc.to<JsonObject>(), -360));
@@ -12161,17 +12176,17 @@ static void testStatusWithVerdicts() {
   const ClientPanel weak = panelAfter(*fortnightNamed("weak panel (30%), load 0.5 A, clear winter"));
   statusText(weak, text, sizeof(text));
   CHECK_TEXT(text, "{\"st\":\"weak\",\"at\":1797138000,\"day\":1797138000,\"sun\":600,\"v\":19.2,\"w\":54.9,\"usual\":600,\"vd\":1,"
-                   "\"txt\":\"the solar panel looks weak: its best half hour in 14 days gave 18.1 W, under half its "
-                   "rated 70 W\",\"pk\":18.1,\"lbl\":70}");
+                   "\"txt\":\"the solar panel looks weak: its best half hour in 14 days gave 18.0 W, under half its "
+                   "rated 70 W\",\"pk\":18,\"lbl\":70}");
   const ClientPanel noLabel = panelAfter(*fortnightNamed("no label set: weak panel, shade 13:00 to 15:30"));
   statusText(noLabel, text, sizeof(text));
   CHECK_TEXT(text, "{\"st\":\"shade\",\"at\":1797138000,\"day\":1797138000,\"sun\":600,\"v\":19.2,\"w\":54.9,\"usual\":600,\"vd\":4,"
-                   "\"txt\":\"the solar panel looks shaded from 13:00 to 15:30 (UTC)\",\"pk\":18.1}");
+                   "\"txt\":\"the solar panel looks shaded from 13:00 to 15:30 (UTC)\",\"pk\":18}");
   // Nothing said: the label all the same, for the page to show, and the best half hour when a
   // working day gave it. Here none did: the battery was full by mid-morning on each, and their best
-  // of 27.8 W is the full battery's, not the panel's.
+  // of 27.7 W is the full battery's, not the panel's.
   const ClientPanel healthy = panelAfter(*fortnightNamed("healthy, light load, clear winter"));
-  CHECK(readDays(healthy.strip, 70).bestWTenths == 278);
+  CHECK(readDays(healthy.strip, 70).bestWTenths == 277);
   for (uint8_t i = 0; i < healthy.strip.size(); ++i) {
     CHECK(!shapeOf(healthy.strip.at(i)).working);
   }

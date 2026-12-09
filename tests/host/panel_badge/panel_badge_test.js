@@ -390,14 +390,14 @@ checkBadge('(j) a day ahead of the clock', badge, { st: 'ok', at: NOW + 600, day
 // ---------------------------------------------------------------------------
 
 // In the forms that testStatusWithVerdicts() in tests/host/panel_day checks writeStatus() to
-// write, at this test's times: what the profiles say as bits ("vd") and in the server's words
-// ("txt"), the best half hour of the days held ("pk", W) and the rated power ("lbl", W, when a
-// label is entered). The badge gives the words with a capital and a full stop, then the best half
-// hour against the rated power where it has both, then the newest day's figures. A weak panel's
-// words give the best half hour against the rated power already, and the badge does not say it
-// twice. Its words name the best half hour of the days read, and the newest day's best poll
-// beside them may be higher, here 54.9 W, at half the rated power and more: a poll is not a half
-// hour, and with days read the server judges their half hours alone.
+// write, with figures of its own and at this test's times: what the profiles say as bits ("vd")
+// and in the server's words ("txt"), the best half hour of the days held ("pk", W) and the rated
+// power ("lbl", W, when a label is entered). The badge gives the words with a capital and a full
+// stop, then the best half hour against the rated power where it has both, then the newest day's
+// figures. A weak panel's words give the best half hour against the rated power already, and the
+// badge does not say it twice. Its words name the best half hour of the days read, and the newest
+// day's best poll beside them may be higher, here 54.9 W, at half the rated power and more: a poll
+// is not a half hour, and with days read the server judges their half hours alone.
 const WEAK_WORDS = 'the solar panel looks weak: its best half hour in 14 days gave 18.1 W, under half its rated 70 W';
 const SMALL_WORDS = 'the solar panel looks too small for this site: the battery took all it gave on 7 days of the ' +
                     'last week';
@@ -478,8 +478,8 @@ checkBadge('(k) weak, no day read, dropping out', badge,
 // give no figure, only the share of the rated power that the best half hour of the days read gave:
 // under half, or from half up, about half. The badge gives them as they are, and adds no best half
 // hour either. The newest day's best poll beside them may be at half the rated power or over it, as
-// on a full battery's day of the simulated seasons (42.8 W of 70 W): the words name the half hours,
-// which the poll does not contradict.
+// on a day of patchy cloud in the simulated seasons (42.4 W of 70 W): the words name the half
+// hours, which the poll does not contradict.
 const FULL_BEST = { st: 'weak', vd: 1, lbl: 70, w: 8.5,
                     txt: 'the solar panel looks weak: its best half hour in 14 days gave under half its rated 70 W' };
 const FULL_BEST_SAYS = 'The solar panel looks weak: its best half hour in 14 days gave under half its rated 70 W.';

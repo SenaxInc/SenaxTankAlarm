@@ -635,9 +635,9 @@ static void testFillShown() {
 }
 
 // Days that the weather cut in two, after a week of hungry days that said too small. The profiles
-// are those of the suite's own stand-ins (sim/day_sim.py): the 70 W panel on a 75 Ah battery at
-// half charge under a 1.2 A load. On none of these days did the charger leave bulk: the battery
-// took all the panel gave, and never came near full.
+// are modelled on those of the suite's own stand-ins (sim/day_sim.py): the 70 W panel on a 75 Ah
+// battery at half charge under a 1.2 A load. On none of these days did the charger leave bulk: the
+// battery took all the panel gave, and never came near full.
 static void testSmallHeldThroughHalfOvercastDays() {
   const char *const kHungry = "..............013457899999988654210.............";          // 55.4 W, 353 Wh
   const char *const kFogUntilOne = "..............000001111111998764310.............";    // 52.5 W, 168 Wh

@@ -3,8 +3,10 @@
 
 It uses the panel and controller stand-ins of day_sim.py (a 70 W panel on a 75 Ah battery behind a
 buck MPPT controller), with a load on the battery posts, an obstruction that can be set, the
-controller's low-voltage disconnect, and a client that is off for a time. A sanity check of the
-rules against textbook behaviour, not field data.
+controller's low-voltage disconnect, and a client that is off for a time. The controller's output
+is solved with the battery's voltage (day_sim.charge_all()), so the charge watts are never more
+than the panel gives after the converter's losses. A sanity check of the rules against textbook
+behaviour, not field data.
 
     python3 profile_sim.py          # single days: the profile and what is read from its shape
 """
@@ -59,7 +61,7 @@ def simulate(g_peak, cloud, t_min, t_max, soc0, sunrise, sunset, load_a=0.10, de
         tcell = amb + 0.03 * g
         v, i = ds.iv(g, tcell)
         voc = float(v[-1]) if len(v) > 1 else 0.0
-        vb_rest = ds.ocv(soc) - load_a * 0.03
+        vb_rest = ds.ocv(soc) - load_a * ds.R_DISCHARGE
         tcomp = -0.030 * (amb - 25.0)
         v_abs = min(15.0, absorb_v + tcomp)
         v_flt = float_v + tcomp
@@ -68,21 +70,22 @@ def simulate(g_peak, cloud, t_min, t_max, soc0, sunrise, sunset, load_a=0.10, de
             if state == "night":
                 state = "bulk"
                 absorb_left = absorb_min * 60
-            ok = v >= vb_rest + ds.PASS_DROP
-            p = v[ok] * i[ok] * ds.EFF
-            k = int(np.argmax(p))
-            i_max = p[k] / max(vb_rest, 1.0)
-            vb_all = ds.ocv(soc) + (i_max - load_a) * ds.r_charge(soc)
+            ic_all, va_all, vb_all, _ = ds.charge_all(v, i, soc, load_a)
             if state == "bulk" and vb_all >= v_abs:
                 state = "absorb"
             if state == "bulk":
-                ic, va, vb = i_max, float(v[ok][k]), max(vb_all, vb_rest)
+                ic, va, vb = ic_all, va_all, vb_all
             else:
                 target = v_abs if state == "absorb" else v_flt
                 i_need = max(0.0, (target - ds.ocv(soc)) / ds.r_charge(soc) + load_a)
-                if i_need >= i_max:
-                    ic, va, vb = i_max, float(v[ok][k]), max(vb_all, vb_rest)
+                if i_need >= ic_all:
+                    ic, va, vb = ic_all, va_all, vb_all   # the panel cannot hold the target
                 else:
+                    # from the panel's best point above the battery at rest towards its open-circuit
+                    # voltage, to the first point that gives no more than the battery takes
+                    ok = v >= vb_rest + ds.PASS_DROP
+                    p = v[ok] * i[ok] * ds.EFF
+                    k = int(np.argmax(p))
                     need_w = i_need * target / ds.EFF
                     right = v[ok] >= v[ok][k]
                     pw = v[ok][right] * i[ok][right]

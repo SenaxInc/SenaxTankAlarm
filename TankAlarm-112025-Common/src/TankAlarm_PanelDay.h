@@ -165,22 +165,26 @@
  * two thirds for a float at one level right after the absorption, 62% for one that steps between
  * six and seven tenths), as it mostly does at six or seven tenths and does on some days at four or
  * five; and an absorption that ends so late that its float stays at one level for less than two
- * whole half hours before dusk, as in '012345678888999999653' (in the simulation: winter fog until
- * 13:00, an absorption of 185 to 200 minutes that ends a little after 16:00, and a float of 13.4
+ * whole half hours before dusk, as in '012345667777999999653', or whose last half hour is under
+ * eight tenths, so that the float is taken to begin there, as in '012345667777999997553' (in the
+ * simulation: winter fog until 13:00, then an absorption of 185 to 195 minutes that ends between
+ * 16:05 and 16:15, or of 170 minutes that ends at 15:50, and a float of 13.4
  * or 13.5 V). A weak panel whose battery fills at its best (a light load, long summer days) shows
  * its charger and not itself on those days, and is said to be weak later, or not at all. A full
  * battery's best and an overcast day's can stay under the share of the rated power that takes weak
  * back (WEAK_END_PERCENT, a little over half): so a weak that those holds, or two weeks of heavy
- * overcast, say of a healthy panel at a light load stays said until a day read gives that share.
- * In the simulated winters that was 15 to 44 days at 0.25 A, ending in spring but for one begun in
- * March, which lasted to the end of the run, and at 0.1 A the last 112 days of the run; in fog at
- * 0.05 and 0.15 A, 42 to 44 days, to the end of the run.
+ * overcast, say of a healthy panel at a light load stays said until a day read gives that share,
+ * as does a weak panel's weak after its repair. In the simulated winters that was 14 to 40 days at
+ * 0.25 A, ending in spring, and 44 days for three begun in March, which lasted to the end of the
+ * run; at 0.15 A the last 122 days of one run, and the 117 days after their repair of two weak
+ * panels; in fog at 0.05 to 0.15 A, 11 to 44 days, to the end of the run.
  * Taking weak back once no day read shows the battery taking all through the middle of the day
- * would shorten some of those (two of the six winters' and those in fog, though not their emails,
- * which go out at the start), but it would end a weak panel's weak too where its battery fills day
- * after day (a light load, long days): in all the simulations it took back about four days of weak
- * panels' weak for each day of a healthy one's, and said weak again, with a second email, of three
- * weak panels. While no working day gave the best, a full battery may have set it: the words then
+ * would shorten some of those (three of the winters', the repaired panels', and two in fog, though
+ * not their first emails, which go out at the start), but it would end a weak panel's weak too
+ * where its battery fills day after day (a light load, long days): in all the simulations it took
+ * back nearly three days of weak panels' weak for each day of a healthy one's (2.7), and said weak
+ * again, with a second email, of two weak panels and of two healthy panels in fog. While no working
+ * day gave the best, a full battery may have set it: the words then
  * give no figure, only its share of the rated power. The other way, haze that thins as the sun goes
  * down can hold a hungry battery's power as a charger would, and such a day counts for neither weak
  * nor too small. A clear day of a steep panel turned well west of south can be held in clean air:
@@ -207,7 +211,8 @@
  * days that showed the dip need not end the hold. At a site whose battery fills on days of
  * sun, that is one on which it did not, as after a cloudy spell, which can take weeks, in summer
  * too where the battery fills before the shaded hours on every sunny day: in simulated summers at
- * half load none came in the 20 to 60 days left after a tree was felled. A shadow that moved to
+ * half load, of 13 seasons that said shade when a tree was felled, 6 saw no such day in the 20 to
+ * 60 days left, and 7 saw one 0 to 57 days after. A shadow that moved to
  * another time of day meanwhile is taken for gone on the first such day that gives its old time
  * lit, and is said again, with its email, once four days show it at its new time and no day held
  * still gives that time lit, up to two weeks after it moved. A shadow one half hour wide that moves
@@ -222,12 +227,12 @@
  * (at latitude 47, 6:30 to 7:30 by the sun is dark from late November to late January) not before
  * spring: it is said to shade the panel all winter. In simulated autumns at latitudes 41.6 to 49,
  * each of 38 shadows near the ends of the day taken away in October or November was still said in
- * mid-December, at the end of the run; in simulated years at latitude 47, of 4 taken away in
- * October, 1 was shown gone at the end of March and 3 were still said at the end of June. Dropping
+ * mid-December, at the end of the run; in simulated years at latitude 47, each of 4 taken away in
+ * October was said all winter, and shown gone between the end of March and early May. Dropping
  * the half hours that no day held gives sun would end such holds in November, but in the dark a
- * shadow still there looks the same: in those autumns it also ended 40 holds of shadows still
- * there, 27 of them while part of the shadow's time still had sun, and in 7 of 8 simulated years
- * with the shadow still there it said shade again in spring, with a second email.
+ * shadow still there looks the same: in those autumns it also ended 39 holds of shadows still
+ * there, 25 of them while part of the shadow's time still had sun, and in each of 8 simulated
+ * years with the shadow still there it said shade again in spring, with a second email.
  * Under a grey sky a pole or a tank hardly darkens the panel, so an overcast day can give the
  * shaded half hours as much as it gave before and after them. It ends shade only where that is
  * three quarters of the shoulder kept, which takes a shoulder kept from dim days: then shade ends
@@ -239,8 +244,9 @@
  * hungry days are back. And a full battery's best half hour is its absorption, whose power the
  * battery sets: cloud in the morning, or the size of the panel, can put that half hour where the
  * other days gave far more, and the day then shows nothing. So after the site's use is cut, too
- * small can stay said about twice as long in cloudy weather as in clear, up to about two weeks,
- * until the hungry days are no longer among those held. The margin ends on sunny days whose power
+ * small can stay said about one and a half times as long in cloudy weather as in clear (more than
+ * twice in fog until the afternoon), up to about two weeks after the battery first fills, until the
+ * hungry days are no longer among those held. The margin ends on sunny days whose power
  * fell from the best and did not come back (fellFromBest()), as a full battery's mostly does: cloud
  * before the best followed by a steady fall, or a clear morning with heavy cloud after it, reads so
  * on a hungry battery as well, and a few such days among too few harvest days end the margin, which
@@ -1830,10 +1836,10 @@ static_assert(PLATEAU_LEVEL * 100 > (PLATEAU_LEVEL + 2) * PLATEAU_COURSE_PERCENT
 // A stretch that steps between STEP_LEVEL and the level above it, 6 and 7 tenths, is held once the
 // course has fallen to STEP_COURSE_PERCENT: there a power that followed the sun falls to no less
 // than STEP_LEVEL / (STEP_LEVEL + 2) of its highest, three quarters, and the bar is five sixths of
-// that, as PLATEAU_COURSE_PERCENT is of three fifths. A full battery's float can step down from 7
-// tenths to 6 right after the absorption and stay there through an overcast winter afternoon while
-// the course falls to 56% (in the simulated seasons, a site at 24 V with a light load, on which
-// three such days said weak of a healthy panel).
+// that, as PLATEAU_COURSE_PERCENT is of three fifths. A full battery's float can stay at 7 tenths
+// through an overcast winter afternoon and then step down to 6, while the course falls to 58 or
+// 59% (in the simulated seasons, a site at 24 V with a light load, where without this rule two or
+// three such days said weak of a healthy panel in each of six winters).
 static const int8_t STEP_LEVEL = 6;
 static const uint8_t STEP_COURSE_PERCENT = 62;
 static_assert(STEP_LEVEL * 100 > (STEP_LEVEL + 2) * STEP_COURSE_PERCENT,
@@ -1847,9 +1853,9 @@ static_assert(STEP_LEVEL * 100 > (STEP_LEVEL + 2) * STEP_COURSE_PERCENT,
 // highest, three quarters. Over the two half hours before the sun's last the course falls to under
 // two thirds, so a float that fills them is seen. The bar is two thirds and not near three quarters
 // to leave room for a sun that does not quite keep to the course (in the simulation, 70% took weak
-// from more weak panels and saw no more of the floats). And it is only right after the absorption,
-// where a float begins: later on, a hungry battery's power can stay at one level for a while under
-// cloud that thins as the sun goes down.
+// from one more weak panel and saw no more of the floats). And it is only right after the
+// absorption, where a float begins: later on, a hungry battery's power can stay at one level for a
+// while under cloud that thins as the sun goes down.
 static const uint8_t FLOAT_COURSE_PERCENT = 67;
 static_assert(PLATEAU_LEVEL * 100 > (PLATEAU_LEVEL + 1) * FLOAT_COURSE_PERCENT,
               "a power that follows the sun cannot stay at one level while its course falls that far");
@@ -2482,10 +2488,11 @@ inline uint64_t shadeSlotsToTell(const Strip &strip) {
 // dimmer day half fills (haze, a lower sun), and the shoulder taken with it, once the clear days
 // that set the deeper one have left the days held, is a dim day's: an overcast day, under which a
 // pole or a tank hardly darkens the panel, could then show the half hour lit (shadeSlotsLit()).
-// Kept at that bar, 3 of 200 simulated seasons of a shaded site said shade again that way, with a
-// second email, while a day at half the shoulder kept could end the hold; kept at this one, none
-// did. Now that a day takes three quarters of it, none of the 200 does either way, but one of 270
-// more, whose shadow moves with the season, still does kept at that bar and not at this one.
+// Kept at that bar, 4 of 200 simulated seasons of a shaded site said shade again that way, with a
+// second email, while a day at half the shoulder kept could end the hold; kept at this one, 1 did.
+// Now that a day takes three quarters of it, none of the 200 does either way; of 270 more, one
+// still does kept at that bar and not at this one, and one does at this one and not at that one,
+// each with a shadow that moves with the season.
 inline uint64_t shadeSlotsToKeep(const Strip &strip) {
   const uint64_t firm = shadeSlots(strip, WITNESS_DAYS);
   return firm != 0 ? firm : shadeSlots(strip, SHADE_END_DAYS);
@@ -3415,7 +3422,7 @@ struct ClientPanel {
     // them, the one it had. So a day shows a shadow gone against its own shoulder, and a shadow at
     // a dimmer time of day is not held to a brighter one's: with one shoulder for all, the
     // highest, simulated winters with a tree at 9:00 and a pole at noon both taken away still said
-    // shade at the end in 8 of 10 runs, and with one each in none. Nothing once it is no longer
+    // shade at the end in 7 of 10 runs, and with one each in none. Nothing once it is no longer
     // said.
     if ((panelNow & VERDICT_SHADE) == 0) {
       keepShade(0, nullptr);
