@@ -12595,6 +12595,7 @@ int main() {
   testFillDaysNeedAVoltage();
   testHalfYears();
   testCountChangeClears();
+  testEstimateOtherPanels();
   testEstimateInputsOf();
   testShownAfterThreeDays();
   testAmps();

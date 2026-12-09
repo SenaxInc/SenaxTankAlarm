@@ -5094,14 +5094,23 @@ inline EstimateInputs estimateInputsOf(JsonVariantConst config) {
   return in;
 }
 
-// Takes the settings read now into the record. Two counts of panels entered that differ clear
-// both half-years, as their figures are of other panels, and lastEnd stays, so that the next day
-// is folded into a clean record. A count of 0 (none entered) never clears the record and never
-// takes the place of one, and a first count entered clears nothing: it is of the panels that gave
-// the figures. Sets `known`. True when anything but `known` changed.
+// Whether the settings read now enter another count of panels than the record's: both counts
+// entered (not 0), and not the same. The record's figures are then of other panels, and
+// noteEstimateInputs() clears them. A count of 0 (none entered) is never another count, and nor
+// is a first count entered: it is of the panels that gave the figures. The server asks it before
+// it takes the settings, to have the clear written soon.
+inline bool estimateOtherPanels(const Estimate &est, const EstimateInputs &in) {
+  return in.count != 0 && est.count != 0 && in.count != est.count;
+}
+
+// Takes the settings read now into the record. Another count of panels (estimateOtherPanels())
+// clears both half-years, as their figures are of other panels, and lastEnd stays, so that the
+// next day is folded into a clean record. A count of 0 (none entered) never clears the record
+// and never takes the place of one, and a first count entered clears nothing. Sets `known`. True
+// when anything but `known` changed.
 inline bool noteEstimateInputs(Estimate *est, const EstimateInputs &in) {
   bool changed = false;
-  if (in.count != 0 && est->count != 0 && in.count != est->count) {
+  if (estimateOtherPanels(*est, in)) {
     memset(est->pkTenths, 0, sizeof(est->pkTenths));
     memset(est->vocTenths, 0, sizeof(est->vocTenths));
     memset(est->harvestDays, 0, sizeof(est->harvestDays));

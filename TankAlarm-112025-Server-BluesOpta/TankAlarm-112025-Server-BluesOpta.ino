@@ -1476,7 +1476,8 @@ static uint32_t gPanelDaysLackUntil = 0;
 // loadPanelEstimates(), which mirror the panel days' and use their two constants.
 static bool gPanelEstimatesDirty = false;         // a record changed since the last write that worked
 static bool gPanelEstimatesFailed = false;        // the last write failed: try again, whatever the time
-static bool gPanelEstimatesSaveSoon = false;      // a removal or a restore asks for a write soon
+static bool gPanelEstimatesSaveSoon = false;      // a removal, a restore or a change of the number
+                                                  // of panels asks for a write soon
 static bool gPanelEstimatesTaken = false;         // the file was read, found absent or given up
 static bool gPanelEstimatesRestored = false;      // a restore wrote the file (performFtpRestoreDetailed())
 static uint8_t gPanelEstimatesLoadTries = 0;      // tries so far that could not read the file whole
@@ -5377,9 +5378,9 @@ void loop() {
   retryOwedPanelAlerts();
 
   // The panel estimates: their file when it could not be read whole when the panel days were
-  // taken up, the settings of the estimates not read since the start or a restore, and the
-  // file's write (once a day by the file's own time, or after a write that failed, a removal
-  // or a restore)
+  // taken up, the settings of the estimates not read since the start or a restore (and then the
+  // days that waited for them), and the file's write (once a day by the file's own time, or
+  // after a write that failed, a removal, a restore or a change of the number of panels)
   retryPanelEstimatesLoad();
   notePanelEstimateInputsDue();
   savePanelEstimatesIfDue(false);
@@ -15468,9 +15469,22 @@ static void retryPanelDaysLoad() {
 }
 
 // Folds the client's kept days into its estimate (panelday::foldPanel()): not before the file of
-// estimates is taken up (settlePanelEstimates() catches up then).
+// estimates is taken up (settlePanelEstimates() catches up then). A record that holds a count of
+// panels and whose settings were not read since the start or the last restore (known 0) has them
+// read first (notePanelEstimateInputs()), so that a count changed since the file was written
+// clears the record before the new panels' days fold into it. A record without a count is folded
+// without that read: no settings can clear it (panelday::estimateOtherPanels()), and nothing else
+// they give changes a fold, so loop()'s pass reads them after (notePanelEstimateInputsDue()).
+// With no memory for the read the record is not folded now: its days wait in the strip (lastEnd
+// does not move), and loop()'s pass is paused as when it runs out of memory itself, and reads the
+// settings and folds those days PANEL_DAYS_RETRY_MS later.
 static void foldPanelEstimates(PanelClient &held) {
   if (!gPanelEstimatesTaken) {
+    return;
+  }
+  if (held.estimate.known == 0 && held.estimate.count != 0 && !notePanelEstimateInputs(held)) {
+    gPanelEstimateInputsRefused = true;
+    gPanelEstimateInputsRefusedMillis = millis();
     return;
   }
   if (panelday::foldPanel(held.panel.strip, &held.estimate)) {
@@ -15480,7 +15494,10 @@ static void foldPanelEstimates(PanelClient &held) {
 
 // The client's settings for its estimate, from its config snapshot. False only when there was no
 // memory (try again later). With no snapshot, an empty one, or one that does not read as a JSON
-// object, the record keeps what it had and counts as known.
+// object, the record keeps what it had and counts as known. Another count of panels clears the
+// record (panelday::noteEstimateInputs()), and where it has a day folded that clear asks for a
+// write soon, as in notePanelEstimateConfig(); no other change asks for one before the daily
+// write.
 static bool notePanelEstimateInputs(PanelClient &held) {
   const ClientConfigSnapshot *config = findClientConfigSnapshot(held.clientUid);
   if (!config || config->payload[0] == '\0') {
@@ -15510,15 +15527,23 @@ static bool notePanelEstimateInputs(PanelClient &held) {
     held.estimate.known = 1;
     return true;
   }
-  if (panelday::noteEstimateInputs(&held.estimate, panelday::estimateInputsOf(doc.as<JsonVariantConst>())) &&
-      held.estimate.lastEnd != 0) {
+  const panelday::EstimateInputs in = panelday::estimateInputsOf(doc.as<JsonVariantConst>());
+  const bool otherPanels = panelday::estimateOtherPanels(held.estimate, in);
+  if (panelday::noteEstimateInputs(&held.estimate, in) && held.estimate.lastEnd != 0) {
     gPanelEstimatesDirty = true;
+    if (otherPanels) {
+      gPanelEstimatesSaveSoon = true;
+    }
   }
   return true;
 }
 
-// From loop(): the settings of every estimate with days that were not read since the start or a
-// restore. A pass that runs out of memory stops, and none follows for PANEL_DAYS_RETRY_MS.
+// From loop(): each record whose settings were not read since the start or a restore, and that
+// has a day folded or days in its strip, has them read, and then its days that waited fold
+// (foldPanelEstimates(), which takes only the days after lastEnd: nothing when none waited): a
+// record without a count of panels, whose days fold before the read, one whose read at a fold
+// found no memory, and one that no day reached since a restore. A pass that runs out of memory
+// stops, and none follows for PANEL_DAYS_RETRY_MS after it, or after such a fold.
 static void notePanelEstimateInputsDue() {
   if (!gPanelEstimatesTaken) {
     return;
@@ -15531,7 +15556,7 @@ static void notePanelEstimateInputsDue() {
   }
   for (uint8_t i = 0; i < gPanelClientCount; ++i) {
     PanelClient &held = gPanelClients[i];
-    if (held.estimate.known != 0 || held.estimate.lastEnd == 0) {
+    if (held.estimate.known != 0 || (held.estimate.lastEnd == 0 && held.panel.strip.size() == 0)) {
       continue;
     }
     if (!notePanelEstimateInputs(held)) {
@@ -15539,18 +15564,31 @@ static void notePanelEstimateInputsDue() {
       gPanelEstimateInputsRefusedMillis = millis();
       return;
     }
+    foldPanelEstimates(held);
   }
 }
 
-// From cacheClientConfigFromBuffer(): a client's new settings, at once.
+// From cacheClientConfigFromBuffer(): a client's new settings, at once. Another count of panels
+// clears the record (panelday::estimateOtherPanels(), panelday::noteEstimateInputs()), and where it
+// has a day folded the clear is written soon (gPanelEstimatesSaveSoon), so that a restart before
+// the daily write neither brings the old figures back nor folds the old panels' later days into
+// the new record. That is a write for each change of the count, an owner's action; no other
+// change of the settings asks for one before the daily write.
 static void notePanelEstimateConfig(const char *clientUid, JsonVariantConst config) {
   if (!gPanelEstimatesTaken) {
     return;  // the records are read after the file, with known 0 (notePanelEstimateInputsDue())
   }
   PanelClient *held = findPanelClient(clientUid);
-  if (held && panelday::noteEstimateInputs(&held->estimate, panelday::estimateInputsOf(config)) &&
-      held->estimate.lastEnd != 0) {
+  if (!held) {
+    return;
+  }
+  const panelday::EstimateInputs in = panelday::estimateInputsOf(config);
+  const bool otherPanels = panelday::estimateOtherPanels(held->estimate, in);
+  if (panelday::noteEstimateInputs(&held->estimate, in) && held->estimate.lastEnd != 0) {
     gPanelEstimatesDirty = true;
+    if (otherPanels) {
+      gPanelEstimatesSaveSoon = true;
+    }
   }
 }
 
@@ -15614,8 +15652,9 @@ static bool savePanelEstimates(uint32_t savedAt) {
 // Writes the file of panel estimates when a record changed: at once when `force` is set (removal,
 // before a firmware update, the FTP backup, a restore), and otherwise from loop() once a day by
 // the file's own head time (panelday::estimateSaveDue()), or sooner after a write that failed or
-// when a removal or restore asked for one, never sooner than PANEL_DAYS_RETRY_MS after the last
-// try. Nothing before the file is taken up (loadPanelEstimates()).
+// when a removal, a restore or a change of the number of panels asked for one
+// (gPanelEstimatesSaveSoon), never sooner than PANEL_DAYS_RETRY_MS after the last try. Nothing
+// before the file is taken up (loadPanelEstimates()).
 static void savePanelEstimatesIfDue(bool force) {
   if (!gPanelEstimatesDirty || !gPanelEstimatesTaken) {
     return;
@@ -15735,11 +15774,13 @@ static bool readPanelEstimates() {
 
 // The file of panel estimates is settled (read, found absent, or given up): each client's days
 // that ended after its record's lastEnd fold now, once, and from here on the file is written.
-// A write that a removal or a restore asked for (gPanelEstimatesSaveSoon) is left to loop(), or
-// to the restore's take-up (takeUpRestoredPanelEstimates()), and not made here: as the panel
-// days settle, the removals that waited for them are carried out after this (settlePanelDays()),
-// and a write here would still hold their clients' lines, and hold back the write without them
-// by PANEL_DAYS_RETRY_MS.
+// Each fold reads the settings first where the record holds a count of panels
+// (foldPanelEstimates()), so that a count changed since the file was written clears the record
+// before those days fold into it. A write that a removal, a restore or such a clear asked for
+// (gPanelEstimatesSaveSoon) is left to loop(), or to the restore's take-up
+// (takeUpRestoredPanelEstimates()), and not made here: as the panel days settle, the removals
+// that waited for them are carried out after this (settlePanelDays()), and a write here would
+// still hold their clients' lines, and hold back the write without them by PANEL_DAYS_RETRY_MS.
 static void settlePanelEstimates() {
   gPanelEstimatesTaken = true;
   for (uint8_t i = 0; i < gPanelClientCount; ++i) {
@@ -15787,10 +15828,13 @@ static void retryPanelEstimatesLoad() {
 }
 
 // After either restore path has reloaded the config snapshots: every record's settings are read
-// again (the restore may have brought other ones), and a restored file of estimates is merged by
-// uid (both records' days are kept, see panelday::mergeEstimate()) and written at once, or by
-// loop() after a later try when it does not read whole now. While the panel days are still to be
-// taken up there is nothing to merge: they read the restored file when they settle.
+// again (the restore may have brought other ones), before the record's next fold where it holds
+// a count of panels, so that another count clears it first (foldPanelEstimates()), and otherwise
+// by loop()'s pass (notePanelEstimateInputsDue()). A restored file of estimates is merged by uid
+// (both records' days are kept, see panelday::mergeEstimate()), settles (its folds read those
+// settings first), and is written at once, with the clears that they made, or by loop() after a
+// later try when it does not read whole now. While the panel days are still to be taken up there
+// is nothing to merge: they read the restored file when they settle.
 static void takeUpRestoredPanelEstimates() {
   const bool restored = gPanelEstimatesRestored;
   gPanelEstimatesRestored = false;

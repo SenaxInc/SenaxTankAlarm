@@ -872,6 +872,52 @@ static void testCountChangeClears() {
   CHECK(sameEstimate(est, estimateOf(0, 0, 0, 0, 0, 0, 0, 0, 0, 3, ENTERED_VOC, 24, 1)));
 }
 
+// Another count of panels (estimateOtherPanels()): the record's count and the one that the
+// settings enter now, both entered and not the same. It reads the two counts alone: not the
+// figures, the days, the other settings or whether they were read. noteEstimateInputs() clears
+// the record exactly where it holds before the settings are taken (the server asks it then, to
+// have the clear written soon), and once they are taken it holds no more.
+static void testEstimateOtherPanels() {
+  const Estimate one = estimateOf(dayEnd(3), 500, 480, 4, 6, 7, 9, 205, 210, 1, 0, 12, 1);
+  const EstimateInputs two = {2, 0, 12};
+  CHECK(estimateOtherPanels(one, two));
+  // The other way, and up to PANELS_MAX.
+  const Estimate twoHeld = estimateOf(dayEnd(3), 500, 480, 4, 6, 7, 9, 205, 210, 2, 0, 12, 1);
+  const EstimateInputs oneNow = {1, 0, 12};
+  const EstimateInputs most = {PANELS_MAX, 0, 12};
+  CHECK(estimateOtherPanels(twoHeld, oneNow));
+  CHECK(estimateOtherPanels(one, most));
+  // The same count, none entered now, and a first count entered: none is another count.
+  CHECK(!estimateOtherPanels(twoHeld, two));
+  const EstimateInputs none = {0, 0, 12};
+  CHECK(!estimateOtherPanels(twoHeld, none));
+  const Estimate noCount = estimateOf(dayEnd(3), 500, 480, 4, 6, 7, 9, 205, 210, 0, 0, 12, 1);
+  CHECK(!estimateOtherPanels(noCount, two));
+  // Every pair of counts, against a record with days, settings other than the ones read and
+  // `known` set, and against one without a day that was never read: the rule, the clear where it
+  // holds and nowhere else, and no other count once the settings are taken.
+  static const uint8_t kCounts[] = {0, 1, 2, 3, 99, PANELS_MAX};
+  for (const uint8_t had : kCounts) {
+    for (const uint8_t now : kCounts) {
+      const bool other = had != 0 && now != 0 && had != now;
+      const EstimateInputs read = {now, ENTERED_WATTS, 12};
+      const uint8_t taken = now != 0 ? now : had;
+      for (int days = 0; days < 2; ++days) {
+        const Estimate est = days != 0 ? estimateOf(dayEnd(3), 500, 480, 4, 6, 7, 9, 205, 210, had, ENTERED_VOC, 24, 1)
+                                       : estimateOf(0, 0, 0, 0, 0, 0, 0, 0, 0, had, 0, 0, 0);
+        CHECK(estimateOtherPanels(est, read) == other);
+        Estimate noted = est;
+        CHECK(noteEstimateInputs(&noted, read));
+        const Estimate want =
+            other || days == 0 ? estimateOf(est.lastEnd, 0, 0, 0, 0, 0, 0, 0, 0, taken, ENTERED_WATTS, 12, 1)
+                               : estimateOf(est.lastEnd, 500, 480, 4, 6, 7, 9, 205, 210, taken, ENTERED_WATTS, 12, 1);
+        CHECK(sameEstimate(noted, want));
+        CHECK(!estimateOtherPanels(noted, read));
+      }
+    }
+  }
+}
+
 static EstimateInputs inputsText(const char *json) {
   JsonDocument doc;
   CHECK(deserializeJson(doc, json) == DeserializationError::Ok);
