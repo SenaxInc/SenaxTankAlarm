@@ -1054,6 +1054,45 @@ static void testEstimateOtherPanels() {
   }
 }
 
+// After another count of panels the new panels' days are judged against the strip, which still
+// holds the old panels' days: a clear day is a harvest day where its best half hour is near the
+// best of the strip's days (estimateKinds()). Fewer panels give less than the old ones did, so
+// their days are no harvest days until the last of the old panels' days has left the strip
+// (STRIP_DAYS after it), and the power comes back three harvest days after that: here after day
+// 29, sixteen days after the old panels' last day. More panels than before give more than any
+// day of the strip, and their days count at once.
+static void testFewerPanelsWaitForTheStrip() {
+  CHECK(STRIP_DAYS == 14);
+  Strip strip{};
+  Estimate est = noEstimate();
+  CHECK(noteEstimateInputs(&est, EstimateInputs{2, 0, 12}));
+  // Two panels, 100.0 W at best on 14 clear days.
+  for (uint8_t d = 0; d < 14; ++d) {
+    CHECK(strip.add(estimateDay(dayEnd(d), kHillProfile, 1000, 205)));
+    CHECK(foldPanel(strip, &est));
+  }
+  CHECK(sameEstimate(est, estimateOf(dayEnd(13), 1000, 0, 14, 0, 0, 0, 0, 0, 2, 0, 12, 1)));
+  char text[128];
+  // One of them taken off: the record is cleared, and the one panel gives 50.0 W at best.
+  CHECK(noteEstimateInputs(&est, EstimateInputs{1, 0, 12}));
+  for (uint8_t d = 14; d < 30; ++d) {
+    CHECK(strip.add(estimateDay(dayEnd(d), kHillProfile, 500, 205)));
+    CHECK(estimateKinds(strip, (uint8_t)(strip.size() - 1)) == (d >= 27 ? ESTIMATE_HARVEST : 0));
+    CHECK(foldPanel(strip, &est));
+    peText(est, text, sizeof(text));
+    CHECK_TEXT(text, d < 29 ? "{\"wp\":\"n\",\"wo\":\"n\"}" : "{\"p\":[500,37,3],\"wo\":\"n\"}");
+  }
+  // Two panels again: their first three clear days are harvest days, and the power is back.
+  CHECK(noteEstimateInputs(&est, EstimateInputs{2, 0, 12}));
+  for (uint8_t d = 30; d < 33; ++d) {
+    CHECK(strip.add(estimateDay(dayEnd(d), kHillProfile, 1000, 205)));
+    CHECK(estimateKinds(strip, (uint8_t)(strip.size() - 1)) == ESTIMATE_HARVEST);
+    CHECK(foldPanel(strip, &est));
+  }
+  peText(est, text, sizeof(text));
+  CHECK_TEXT(text, "{\"p\":[1000,75,3],\"wo\":\"n\"}");
+}
+
 static EstimateInputs inputsText(const char *json) {
   JsonDocument doc;
   CHECK(deserializeJson(doc, json) == DeserializationError::Ok);

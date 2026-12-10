@@ -12596,6 +12596,7 @@ int main() {
   testHalfYears();
   testCountChangeClears();
   testEstimateOtherPanels();
+  testFewerPanelsWaitForTheStrip();
   testEstimateInputsOf();
   testShownAfterThreeDays();
   testAmps();
