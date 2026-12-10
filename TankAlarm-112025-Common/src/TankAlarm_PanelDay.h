@@ -5107,7 +5107,8 @@ inline EstimateInputs estimateInputsOf(JsonVariantConst config) {
 // entered (not 0), and not the same. The record's figures are then of other panels, and
 // noteEstimateInputs() clears them. A count of 0 (none entered) is never another count, and nor
 // is a first count entered: it is of the panels that gave the figures. The server asks it before
-// it takes the settings, to have the clear written soon.
+// it takes the settings, to have the clear written: at once at a save of the settings, and soon
+// where it reads them at a start or after a restore.
 inline bool estimateOtherPanels(const Estimate &est, const EstimateInputs &in) {
   return in.count != 0 && est.count != 0 && in.count != est.count;
 }

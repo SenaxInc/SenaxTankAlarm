@@ -953,7 +953,8 @@ static void testCountChangeClears() {
 // settings enter now, both entered and not the same. It reads the two counts alone: not the
 // figures, the days, the other settings or whether they were read. noteEstimateInputs() clears
 // the record exactly where it holds before the settings are taken (the server asks it then, to
-// have the clear written soon), and once they are taken it holds no more.
+// have the clear written: at once at a save, and soon where it reads them at a start or after a
+// restore), and once they are taken it holds no more.
 static void testEstimateOtherPanels() {
   const Estimate one = estimateOf(dayEnd(3), 500, 480, 4, 6, 7, 9, 205, 210, 1, 0, 12, 1);
   const EstimateInputs two = {2, 0, 12};
