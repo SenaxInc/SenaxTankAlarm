@@ -1210,13 +1210,14 @@ static void testWpRule() {
 }
 
 // The page is never given a power of 0 or a Voc under 3.0 V. The power is given from a tenth of a
-// watt: a harvest day is read (daysRead()), so its best half hour was measured and is above 0. A
-// panel that gave under half a watt at best on its clear days has failed, and the page says so
-// as about 0 W. The Voc is given only from 3.0 V (OPEN_INPUT_V, as a fill day counts): under it a
-// panel input has nothing behind it, and the day has no reading of the panel's voltage. No fold
-// makes a record with the days and a power of 0 or a Voc under 3.0 V, but one read from a file
-// that was edited by hand or damaged can be one. The page is then given the reasons as with too
-// few days: "wp" by its rule, and "wo" "n".
+// watt: a harvest day is read (daysRead()), so its best half hour was measured and is above 0.
+// Under half a watt at best on the days counted the page says about 0 W, as for a panel that has
+// failed, or one whose days counted were all dim (clear only beside one another). The Voc is given
+// only from 3.0 V (OPEN_INPUT_V, as a fill day counts): under it a panel input has nothing behind
+// it, and the day has no reading of the panel's voltage. No fold makes a record with the days and
+// a power of 0 or a Voc under 3.0 V, but one read from a file that was edited by hand or damaged
+// can be one. The page is then given the reasons as with too few days: "wp" by its rule, and "wo"
+// "n".
 static void testZeroNeverShown() {
   CHECK(ESTIMATE_LEAST_VOC_TENTHS == 30);
   struct Case {
