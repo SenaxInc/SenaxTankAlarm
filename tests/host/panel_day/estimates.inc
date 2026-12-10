@@ -1244,6 +1244,7 @@ static void testZeroNeverShown() {
       // page shows 3.0 V as about 3 V.
       {estimateOf(dayEnd(0), 1, 0, 3, 0, 3, 0, 1, 0, 0, 0, 12, 1), "{\"p\":[1,0,3],\"wo\":\"n\"}"},
       {estimateOf(dayEnd(0), 0, 1, 0, 3, 0, 3, 0, 29, 0, 0, 12, 1), "{\"p\":[1,0,3],\"wo\":\"n\"}"},
+      {estimateOf(dayEnd(0), 1, 0, 3, 0, 3, 0, 29, 0, 0, 0, 24, 1), "{\"p\":[1,0,3],\"wo\":\"n\"}"},
       {estimateOf(dayEnd(0), 4, 0, 3, 0, 3, 0, 29, 0, 0, 0, 24, 1), "{\"p\":[4,0,3],\"wo\":\"n\"}"},
       {estimateOf(dayEnd(0), 4, 0, 3, 0, 6, 0, 29, 0, 0, 0, 12, 1), "{\"p\":[4,0,3],\"wo\":\"n\"}"},
       {estimateOf(dayEnd(0), 5, 0, 3, 0, 3, 0, 30, 0, 0, 0, 12, 1), "{\"p\":[5,0,3],\"o\":[30,3]}"},
@@ -1789,7 +1790,7 @@ static void testEstimateLines() {
 // ---------------------------------------------------------------------------------------------
 
 // A record read from a restored file (`kept`) taken into RAM's record of the same client (`held`),
-// in the nine cases of the build's lead decisions.
+// in the nine cases of the build's lead decisions, and figures that no counted day gave.
 static void testEstimateMerge() {
   const uint32_t h13a = dayEnd(4);       // 2026-12-08, half-year 13
   const uint32_t h13b = dayEnd(5);       // 2026-12-09, half-year 13
@@ -1902,6 +1903,14 @@ static void testEstimateMerge() {
     CHECK(sameEstimate(held, estimateOf(h13b, 500, 520, 3, 2, 10, 20, 205, 210, 1, 0, 12, 1)));
     peText(held, text, sizeof(text));
     CHECK_TEXT(text, "{\"p\":[520,39,5],\"o\":[210,30]}");
+  }
+  {
+    // 10. Figures that a day raised and did not count (a day close after the one before it,
+    // foldPanel()): the file's half-years hold a power and a Voc with no day counted. Each
+    // half-year takes the higher figure whatever the days, and the larger count of days.
+    Estimate held = estimateOf(h13b, 400, 300, 1, 2, 1, 2, 200, 190, 1, 0, 12, 1);
+    CHECK(mergeEstimate(&held, estimateOf(h13a, 500, 350, 0, 0, 0, 0, 210, 195, 1, 0, 12, 0)));
+    CHECK(sameEstimate(held, estimateOf(h13b, 500, 350, 1, 2, 1, 2, 210, 195, 1, 0, 12, 1)));
   }
 }
 
