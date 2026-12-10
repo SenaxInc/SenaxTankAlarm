@@ -1057,15 +1057,16 @@ static void testEstimateOtherPanels() {
 
 // After another count of panels the new panels' days are judged against the strip, which still
 // holds the old panels' days: a clear day is a harvest day where its best half hour is near the
-// best of the strip's days (estimateKinds()). Fewer panels give less than the old ones did, so
-// their days are no harvest days until the last of the old panels' days has left the strip
-// (STRIP_DAYS after it), and the power comes back three harvest days after that: here after day
-// 29, sixteen days after the old panels' last day. More panels than before give more than any
-// day of the strip, and their days count at once. A fill day is judged against the strip too:
+// best of the strip's days (estimateKinds()). Fewer panels give less than the old ones did, and
+// where that is under SUNNY_PERCENT of the old panels' best half hour (two panels to one, as here;
+// three to two too), their days are no harvest days until the last of the old panels' days has left
+// the strip (STRIP_DAYS after it), and the power comes back three harvest days after that: here
+// after day 29, sixteen days after the old panels' last day. More panels than before give more than
+// any day of the strip, and their days count at once. A fill day is judged against the strip too:
 // where the fewer panels give under FILL_PERCENT of what the old ones gave at their best (two
 // panels to one), no day of theirs is a fill day until the old panels' days have left the strip,
-// and the Voc comes back as late as the power; from FILL_PERCENT on (three panels to two), a day
-// on which their battery fills is one at once.
+// and the Voc comes back as late as the power; from FILL_PERCENT on (three panels to two), a day on
+// which their battery fills is one at once.
 static void testFewerPanelsWaitForTheStrip() {
   CHECK(STRIP_DAYS == 14);
   Strip strip{};
@@ -1976,9 +1977,11 @@ static void testEstimateSaveDue() {
   CHECK(!estimateSaveDue(at - 100000U, 1000.0));
 }
 
-// The file at its widest, of real lines: 20 clients (the server's MAX_CLIENT_METADATA) at every
-// figure's most, with ids of 19 characters as a Notecard's are, fits the 2,046 bytes that both
-// restore paths take today. With ids of 20 characters it still does; with 21 it does not.
+// The file at its widest by its format: 20 clients (the server's MAX_CLIENT_METADATA) at every
+// field's most, with ids of 19 characters as a Notecard's are, fits the 2,046 bytes that both
+// restore paths take today. With ids of 20 characters it still does; with 21 it does not. The
+// server's own lines are 2 bytes shorter at their widest, as it holds no Voc over VOLTS_MAX (a
+// line with one is not read, readEstimateLine()), so the bound is on the safe side.
 static void testEstimateFileBound() {
   const size_t kRestoreTakes = 2046;
   const Estimate widest = estimateOf(3999999999UL, 65535, 65535, 255, 255, 255, 255, 65535, 65535, PANELS_MAX,
