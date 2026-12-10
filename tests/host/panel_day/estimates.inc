@@ -1345,7 +1345,7 @@ static void testEstimateLineRoundTrip() {
       estimateOf(1796788800UL, 0, 0, 0, 0, 3, 1, 212, 205, 0, ENTERED_WATTS, 24, 1),
       estimateOf(1796792400UL, 1, 2, 3, 4, 5, 6, 7, 8, 9, ENTERED_VOC, 12, 0),
       estimateOf(1796792400UL, 300, 0, 0, 1, 30, 11, 214, 200, 0, 0xFF, 12, 1),
-      estimateOf(3999999999UL, 65535, 65535, 255, 255, 255, 255, 65535, 65535, PANELS_MAX,
+      estimateOf(3999999999UL, 65535, 65535, 255, 255, 255, 255, 2000, 2000, PANELS_MAX,
                  ENTERED_WATTS | ENTERED_VOC, 24, 1),
   };
   for (const Estimate &est : kRecords) {
@@ -1389,9 +1389,10 @@ static void testEstimateLineRoundTrip() {
   CHECK(writeEstimateLine(kUid, kRecords[2], line, sizeof(line)) == 78);
   CHECK(writeEstimateLine(kUid, estimateOf(1796792400UL, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 12, 1), line,
                           sizeof(line)) == 74);
-  // The widest with ids of 19, 20 and 47 characters.
+  // The widest line that is read, with ids of 19, 20 and 47 characters: each figure at the most its
+  // field holds, but the Voc at VOLTS_MAX, two digits shorter than the widest line written.
   const size_t kLengths[] = {19, 20, 47};
-  const size_t kBytes[] = {100, 101, 128};
+  const size_t kBytes[] = {98, 99, 126};
   for (size_t k = 0; k < 3; ++k) {
     char id[CLIENT_ID_MAX + 1];
     clientIdOf(kLengths[k], 1, id);
@@ -1449,6 +1450,8 @@ static void testEstimateLineRejects() {
       "{\"c\":\"dev:860000000000001\",\"e\":[1796792400,1,0,12],\"p\":[521,498,14,9,22,256,209,206]}",
       "{\"c\":\"dev:860000000000001\",\"e\":[1796792400,1,0,12],\"p\":[521,498,14,9,22,30,65536,206]}",
       "{\"c\":\"dev:860000000000001\",\"e\":[1796792400,1,0,12],\"p\":[521,498,14,9,22,30,209,65536]}",
+      "{\"c\":\"dev:860000000000001\",\"e\":[1796792400,1,0,12],\"p\":[521,498,14,9,22,30,2001,206]}",
+      "{\"c\":\"dev:860000000000001\",\"e\":[1796792400,1,0,12],\"p\":[521,498,14,9,22,30,209,2001]}",
       "{\"c\":\"dev:860000000000001\",\"e\":[1796792400,1,0,12],\"p\":[-1,498,14,9,22,30,209,206]}",
       "{\"c\":\"dev:860000000000001\",\"e\":[1796792400,1,0,12],\"p\":[521,498,14,9,-1,30,209,206]}",
       "{\"c\":\"dev:860000000000001\",\"e\":[1796792400,1,0,12],\"p\":[521,498,1.5,9,22,30,209,206]}",
@@ -1514,6 +1517,15 @@ static void testEstimateLineRejects() {
     bool noMemory = true;
     CHECK(!readEstimateLine(kGood, shorter, sizeof(shorter), &out, &noMemory) && !noMemory);
     CHECK_TEXT(shorter, "as it was");
+  }
+  // The highest figures a line may hold: a power of 65535 tenths, and a Voc of VOLTS_MAX (200.0 V),
+  // the highest panel voltage that a day of the file of panel days may hold (readClient()).
+  {
+    char uid[CLIENT_ID_MAX + 1];
+    Estimate out = noEstimate();
+    CHECK(readEstimateLine("{\"c\":\"dev:1\",\"e\":[1796792400,1,0,12],\"p\":[65535,65535,14,9,22,30,2000,2000]}",
+                           uid, sizeof(uid), &out));
+    CHECK(sameEstimate(out, estimateOf(1796792400UL, 65535, 65535, 14, 9, 22, 30, 2000, 2000, 1, 0, 12, 0)));
   }
   // Without memory: refused, and noMemory says so, with the id and the record as they were, until
   // there is memory enough.

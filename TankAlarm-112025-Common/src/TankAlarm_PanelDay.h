@@ -5319,9 +5319,10 @@ inline size_t writeEstimateLine(const char *uid, const Estimate &est, char *out,
 // ("c") that plainClientId() takes, whole (with no NUL in it), and that fits `uidSize`, an "e" of
 // four elements or more and a "p" of eight or more, and each of those elements a whole number in
 // its field's range: lastEnd a time, the count at most PANELS_MAX, `entered` at most 255 (of
-// which only ENTERED_WATTS and ENTERED_VOC are kept), the volts 0, 12 or 24, the powers and the
-// voltages at most 65535 and the day counts at most 255. Other keys, and elements past those, are
-// passed over: a later version may add them.
+// which only ENTERED_WATTS and ENTERED_VOC are kept), the volts 0, 12 or 24, the powers at most
+// 65535, the voltages at most VOLTS_MAX, as readClient() takes a day's panel voltage, and the day
+// counts at most 255. Other keys, and elements past those, are passed over: a later version may
+// add them.
 inline bool readEstimateLine(const char *line, char *uid, size_t uidSize, Estimate *out,
                              bool *noMemory = nullptr) {
   if (noMemory != nullptr) {
@@ -5362,6 +5363,10 @@ inline bool readEstimateLine(const char *line, char *uid, size_t uidSize, Estima
   }
   if (!p[0].is<uint16_t>() || !p[1].is<uint16_t>() || !p[2].is<uint8_t>() || !p[3].is<uint8_t>() ||
       !p[4].is<uint8_t>() || !p[5].is<uint8_t>() || !p[6].is<uint16_t>() || !p[7].is<uint16_t>()) {
+    return false;
+  }
+  const uint16_t vocMost = (uint16_t)(VOLTS_MAX * 10.0f);
+  if (p[6].as<uint16_t>() > vocMost || p[7].as<uint16_t>() > vocMost) {
     return false;
   }
   Estimate est;
