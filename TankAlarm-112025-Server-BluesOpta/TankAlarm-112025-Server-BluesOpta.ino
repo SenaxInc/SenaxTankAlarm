@@ -15575,23 +15575,29 @@ static void notePanelEstimateInputsDue() {
 
 // From cacheClientConfigFromBuffer(): a client's new settings, at once. Another count of panels
 // clears the record (panelday::estimateOtherPanels(), panelday::noteEstimateInputs()), and the
-// days that ended before this save are the old panels': lastEnd moves on to the time of the save
-// by the server's clock (currentEpoch()), so that none of them folds into the new record, however
-// late its report arrives (a client that was off while its panels were changed sends the reports
-// it held when it is back), and past the days that wait in the strip (a fold that found no memory
-// for the settings, foldPanelEstimates()). While the clock is not set those days are all it has to
-// go by. The cost: lastEnd is then no day's end, and the first day that ends less than
-// PROFILE_APART_SEC after the save raises the figures but is not counted (panelday::foldPanel()'s
-// rule for a day close after the one before it), so the new record needs a day more before the
-// page shows a figure. The day under way at the save ends after it, and so folds into the new
-// record with its best half hour, which is the old panels' where they were changed after it. A
-// record that holds no day (none folded and none in its strip: an entry from an alarm note) keeps
-// lastEnd 0, so that the file holds no line of it: its days fold into the new record whenever
-// their reports arrive, as after a first count. Where the record then has a lastEnd the clear is
-// written at once, as a removal is, so that a restart before the daily write neither brings the
-// old figures back nor folds the old panels' later days into the new record; a write that fails
-// is tried again soon (gPanelEstimatesSaveSoon). That is a write for each change of the count, an
-// owner's action; no other change of the settings asks for one before the daily write.
+// days that hold hours before this save are the old panels': lastEnd moves on to a day past the
+// time of the save by the server's clock (currentEpoch()), as a day's profile holds the SLOTS half
+// hours before its report (panelday::heldHalf()), so that none of them folds into the new record:
+// not the day under way at the save, whose best half hour can be the old panels', nor a day that
+// ended before it, however late its report arrives (a client that was off while its panels were
+// changed sends the reports it held when it is back), nor the days that wait in the strip (a fold
+// that found no memory for the settings, foldPanelEstimates()). While the clock is not set those
+// days are all it has to go by: lastEnd moves to the strip's newest day, and the day under way
+// folds into the new record. The cost: lastEnd is then no day's end, the day under way is not
+// counted, and nor is the day after it where that one ends less than PROFILE_APART_SEC after
+// lastEnd (a save less than that before the day under way ends): it raises the figures but is not
+// counted (panelday::foldPanel()'s rule for a day close after the one before it). So the first day
+// that the new record counts is the second or the third that ends after the save, and with three
+// harvest days the page shows the power after the fourth or the fifth. Fewer panels than before
+// take longer: their days are judged against the strip, which holds the old panels' days for
+// STRIP_DAYS (panelday::estimateKinds()). A record that holds no day (none folded and none in its
+// strip: an entry from an alarm note) keeps lastEnd 0, so that the file holds no line of it: its
+// days fold into the new record whenever their reports arrive, as after a first count. Where the
+// record then has a lastEnd the clear is written at once, as a removal is, so that a restart
+// before the daily write neither brings the old figures back nor folds the old panels' later days
+// into the new record; a write that fails is tried again soon (gPanelEstimatesSaveSoon). That is a
+// write for each change of the count, an owner's action; no other change of the settings asks for
+// one before the daily write.
 static void notePanelEstimateConfig(const char *clientUid, JsonVariantConst config) {
   if (!gPanelEstimatesTaken) {
     // The file is still to be read: after a start, and after a restore until the restored file is
@@ -15615,8 +15621,11 @@ static void notePanelEstimateConfig(const char *clientUid, JsonVariantConst conf
       held->estimate.lastEnd = newest->end;
     }
     const double now = currentEpoch();
-    if (panelday::isTime(now) && (uint32_t)now > held->estimate.lastEnd) {
-      held->estimate.lastEnd = (uint32_t)now;
+    if (panelday::isTime(now)) {
+      const uint32_t past = (uint32_t)now + (uint32_t)panelday::SLOTS * panelday::SLOT_SEC;
+      if (past > held->estimate.lastEnd) {
+        held->estimate.lastEnd = past;
+      }
     }
   }
   if (panelday::noteEstimateInputs(&held->estimate, in) && held->estimate.lastEnd != 0) {
@@ -15629,8 +15638,8 @@ static void notePanelEstimateConfig(const char *clientUid, JsonVariantConst conf
 }
 
 // The file of panel estimates: a head with the time of the save (`savedAt`), then a line for each
-// client whose estimate has a day folded (panelday::writeEstimateLine()). True once the file holds
-// them all.
+// client whose estimate has a lastEnd: a day folded, or a save of another count that moved it on
+// (panelday::writeEstimateLine()). True once the file holds them all.
 static bool savePanelEstimates(uint32_t savedAt) {
 #ifdef FILESYSTEM_AVAILABLE
   #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
