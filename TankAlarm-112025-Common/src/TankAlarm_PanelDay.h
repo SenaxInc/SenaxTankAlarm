@@ -4906,7 +4906,9 @@ static const uint8_t ESTIMATE_FILLS_PER_HARVEST = 2;
 // ClientPanel, so that nothing that reads a ClientPanel sees it. [0] is the half-year of lastEnd
 // (halfOf()) and [1] the half-year before it: each holds what the days folded in it gave.
 struct Estimate {
-  uint32_t lastEnd;        // the end of the newest day folded, UTC seconds; 0 before any
+  uint32_t lastEnd;        // the end of the newest day folded, UTC seconds; 0 before any. The server
+                           // moves it on to the time of a save of the settings that enters another
+                           // count of panels, past the old panels' days (notePanelEstimateConfig())
   uint16_t pkTenths[2];    // the best half hour of a harvest day (DayMark::peakWTenths), tenths of a watt
   uint16_t vocTenths[2];   // the highest panel voltage of a fill day (DayMark::maxVTenths), tenths of a volt
   uint8_t harvestDays[2];  // the harvest days counted, 255 at the most
@@ -5040,7 +5042,10 @@ inline void rollHalves(Estimate *est, uint8_t half) {
 // read, and readDays() counts a day that ended close after it, where the record does not. Either
 // way the record has a day less, and never one twice: the day at lastEnd is taken as it was
 // folded, whatever the strip holds of it now, as a report handled again can take a day's profile
-// away after the day was counted. True when lastEnd moved.
+// away after the day was counted. lastEnd can also be the time of a save of the settings that
+// entered another count of panels (Estimate::lastEnd): the first day that ends less than
+// PROFILE_APART_SEC after that save raises the figures and is not counted either, so the new record
+// needs a day more before its figures are shown. True when lastEnd moved.
 inline bool foldPanel(const Strip &strip, Estimate *est) {
   const uint32_t was = est->lastEnd;
   // The classes read the strip once: each day is classed against the strip as it is now, also
@@ -5108,17 +5113,19 @@ inline EstimateInputs estimateInputsOf(JsonVariantConst config) {
 // entered (not 0), and not the same. The record's figures are then of other panels, and
 // noteEstimateInputs() clears them. A count of 0 (none entered) is never another count, and nor
 // is a first count entered: it is of the panels that gave the figures. The server asks it before
-// it takes the settings, to have the clear written: at once at a save of the settings, and soon
-// where it reads them at a start or after a restore.
+// it takes the settings, to have the clear written: at once at a save of the settings, where it
+// also moves lastEnd on to the time of the save, and soon where it reads them at a start or after
+// a restore.
 inline bool estimateOtherPanels(const Estimate &est, const EstimateInputs &in) {
   return in.count != 0 && est.count != 0 && in.count != est.count;
 }
 
 // Takes the settings read now into the record. Another count of panels (estimateOtherPanels())
-// clears both half-years, as their figures are of other panels, and lastEnd stays, so that the
-// next day is folded into a clean record. A count of 0 (none entered) never clears the record
-// and never takes the place of one, and a first count entered clears nothing. Sets `known`. True
-// when anything but `known` changed.
+// clears both half-years, as their figures are of other panels, and lastEnd stays (at a save of
+// the settings the server has moved it on to the time of the save), so that the next day is
+// folded into a clean record. A count of 0 (none entered) never clears the record and never takes
+// the place of one, and a first count entered clears nothing. Sets `known`. True when anything but
+// `known` changed.
 inline bool noteEstimateInputs(Estimate *est, const EstimateInputs &in) {
   bool changed = false;
   if (estimateOtherPanels(*est, in)) {
