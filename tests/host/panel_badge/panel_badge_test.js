@@ -1011,5 +1011,18 @@ checkBadgePe('(o10) 20.4 V', PE_PAN, { wp: 'n', o: [204, 3] }, 'Panel OK', 'var(
              PE_OK + PE_NO_POWER_YET +
              ' Estimated from 3 days the battery filled: the panel\'s open-circuit voltage is about 20 V.');
 
+// The server gives the power from a tenth of a watt: under half a watt the badge says about 0 W,
+// with no current (under a tenth of an amp), which is what a panel that has failed gave at its
+// best on its clear days; at half a watt it says about 1 W.
+for (const tenths of [1, 4]) {
+  checkBadgePe('(o12) ' + tenths / 10 + ' W', PE_PAN, { p: [tenths, 0, 3], wo: 'n' }, 'Panel OK', 'var(--ok)',
+               PE_OK + ' Estimated from 3 clear days: about 0 W went into the battery for half an hour at its' +
+               ' best. This is not the panel\'s rated power: enter the rated power printed on the panel.' +
+               PE_NO_VOC_YET);
+}
+checkBadgePe('(o12) 0.5 W', PE_PAN, { p: [5, 0, 3], wo: 'n' }, 'Panel OK', 'var(--ok)',
+             PE_OK + ' Estimated from 3 clear days: about 1 W went into the battery for half an hour at its best.' +
+             ' This is not the panel\'s rated power: enter the rated power printed on the panel.' + PE_NO_VOC_YET);
+
 console.log('panel_badge: ' + checks + ' checks, ' + failures + ' failures');
 process.exit(failures === 0 ? 0 : 1);

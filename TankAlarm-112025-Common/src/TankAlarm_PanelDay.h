@@ -4858,10 +4858,12 @@ inline void describeVerdictAlert(const ClientPanel &panel, uint8_t verdict, cons
 // power, and the highest panel voltage of a fill day (a day on which the charger held the panel
 // back), for its Voc. A fill day whose polls read no panel voltage has none to give, and is not
 // counted: one under OPEN_INPUT_V, as a panel input with nothing behind it reads, is taken as
-// none. The power is what reached the battery, not the panel's rated power: it is below that
-// by what the charger and the wires lose, and by the heat and the sun's angle. A site whose
-// battery fills before the panel's best hours has no harvest day, and the page then says so in
-// place of the power.
+// none. A harvest day's best half hour is always measured (the day is read), so the power is
+// shown from a tenth of a watt: a panel that gives under half a watt at its best has failed, and
+// the page's "about 0 W" says so. The power is what reached the battery, not the panel's rated
+// power: it is below that by what the charger and the wires lose, and by the heat and the sun's
+// angle. A site whose battery fills before the panel's best hours has no harvest day, and the
+// page then says so in place of the power.
 //
 // The server keeps a record of each client (Estimate) and folds each day of its strip into it
 // once (foldPanel()). The record holds two calendar half-years, so that the figures of the best
@@ -4885,16 +4887,15 @@ static const uint8_t ESTIMATE_FILLED = 4;
 static const uint8_t ENTERED_WATTS = 1;
 static const uint8_t ENTERED_VOC = 2;
 // The power and the current are shown once the two half-years hold this many harvest days
-// between them, and the Voc once they hold this many fill days, where the figure is one that the
-// page can show: from the two edges below on (writeEstimateStatus()).
+// between them, with a best half hour above 0, and the Voc once they hold this many fill days,
+// with a Voc at the edge below or over it (writeEstimateStatus()).
 static const uint8_t ESTIMATE_PANEL_DAYS = 3;
 // A fill day's polls read the panel's voltage where its highest is this many tenths of a volt or
 // more: OPEN_INPUT_V, under which a panel input is taken to have nothing behind it. A fill day
 // under it gives no Voc and is not counted (foldPanel()), and the page is given no Voc under it.
+// The power has no such edge: a harvest day is read (daysRead()), so its best half hour was
+// measured, and the page is given it from a tenth of a watt.
 static const uint16_t ESTIMATE_LEAST_VOC_TENTHS = 30;
-// The least best half hour that the page is given, in tenths of a watt: it shows the power in
-// whole watts, rounded, and half a watt is the least that it shows as 1 W.
-static const uint16_t ESTIMATE_LEAST_POWER_TENTHS = 5;
 // Until the power is shown the page gives its reason: the battery fills before the panel's best
 // hours, where the fill days are ESTIMATE_PANEL_DAYS or more and at least this many times the
 // harvest days, and otherwise that there are not enough days yet. The fill days are those that
@@ -5163,8 +5164,8 @@ inline uint16_t estimateAmpsTenths(uint16_t pkTenths, uint8_t volts) {
 // The record as the site page reads it (the server's "pe" of a client):
 //   "p"   the best half hour of the two half-years in tenths of a watt, its current into the
 //         battery in tenths of an amp (estimateAmpsTenths()) and the harvest days of both, once
-//         they are ESTIMATE_PANEL_DAYS or more and that half hour is ESTIMATE_LEAST_POWER_TENTHS
-//         or more;
+//         they are ESTIMATE_PANEL_DAYS or more and that half hour is above 0 (a tenth of a watt
+//         or more);
 //   "wp"  without "p": "f" where the battery fills before the panel's best hours (fill days
 //         ESTIMATE_PANEL_DAYS or more, and at least ESTIMATE_FILLS_PER_HARVEST times the harvest
 //         days; the fill days counted, whose polls read a panel voltage), and "n" where there
@@ -5173,22 +5174,24 @@ inline uint16_t estimateAmpsTenths(uint16_t pkTenths, uint8_t volts) {
 //         both, once they are ESTIMATE_PANEL_DAYS or more and that voltage is
 //         ESTIMATE_LEAST_VOC_TENTHS or more;
 //   "wo"  "n" without "o".
-// No fold makes a record with the fill days and a Voc under ESTIMATE_LEAST_VOC_TENTHS
-// (foldPanel()), but one read from a file that was edited by hand or damaged can be one; and the
-// power is under ESTIMATE_LEAST_POWER_TENTHS where the panel gave under half a watt at best. The
-// page is not given such a figure, which it would show as about 0 W, or as a Voc that no panel
-// has, but the reason, as with too few days. A client whose polls never read the panel's voltage
-// (its charger does not give it) has no fill day counted, and "wo" stays "n" for good: the page
-// says that the Voc is not estimated yet. Neither "p" nor "wp" where watts are entered, and
-// neither "o" nor "wo" where the Voc is. The server writes it only for a record of which
-// estimateSays() holds.
+// The power is shown from a tenth of a watt: a harvest day is read (daysRead()), so its best half
+// hour was measured, and a panel that gave under half a watt at best on its clear days has
+// failed, which the page shows as about 0 W. No fold makes a record with the harvest days and a
+// power of 0, or with the fill days and a Voc under ESTIMATE_LEAST_VOC_TENTHS (foldPanel()), but
+// one read from a file that was edited by hand or damaged can be one. The page is not given such
+// a figure, a power of 0 or a Voc that no panel has, but the reason, as with too few days: so the
+// reason is given only where too few days are counted, or for such a record. A client whose polls
+// never read the panel's voltage (its charger does not give it) has no fill day counted, and "wo"
+// stays "n" for good: the page says that the Voc is not estimated yet. Neither "p" nor "wp" where
+// watts are entered, and neither "o" nor "wo" where the Voc is. The server writes it only for a
+// record of which estimateSays() holds.
 inline void writeEstimateStatus(const Estimate &est, JsonObject out) {
   const unsigned harvest = (unsigned)est.harvestDays[0] + est.harvestDays[1];
   const unsigned fill = (unsigned)est.fillDays[0] + est.fillDays[1];
   const uint16_t pk = est.pkTenths[0] > est.pkTenths[1] ? est.pkTenths[0] : est.pkTenths[1];
   const uint16_t voc = est.vocTenths[0] > est.vocTenths[1] ? est.vocTenths[0] : est.vocTenths[1];
   if ((est.entered & ENTERED_WATTS) == 0) {
-    if (harvest >= ESTIMATE_PANEL_DAYS && pk >= ESTIMATE_LEAST_POWER_TENTHS) {
+    if (harvest >= ESTIMATE_PANEL_DAYS && pk > 0) {
       JsonArray p = out["p"].to<JsonArray>();
       p.add(pk);
       p.add(estimateAmpsTenths(pk, est.volts));

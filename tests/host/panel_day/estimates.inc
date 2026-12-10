@@ -1112,13 +1112,15 @@ static void testWpRule() {
   }
 }
 
-// The page is never given a figure it would show as about 0 W or about 0 V: the power only where
-// it is half a watt or more (the page rounds it to whole watts), and the Voc only where it is
-// 3.0 V or more (OPEN_INPUT_V, as a fill day counts). No fold makes a record with the days and a
-// Voc under that, but one read from a file that was edited by hand or damaged can be one. The page
-// is then given the reasons as with too few days: "wp" by its rule, and "wo" "n".
+// The page is never given a power of 0 or a Voc under 3.0 V. The power is given from a tenth of a
+// watt: a harvest day is read (daysRead()), so its best half hour was measured and is above 0. A
+// panel that gave under half a watt at best on its clear days has failed, and the page says so
+// as about 0 W. The Voc is given only from 3.0 V (OPEN_INPUT_V, as a fill day counts): under it a
+// panel input has nothing behind it, and the day has no reading of the panel's voltage. No fold
+// makes a record with the days and a power of 0 or a Voc under 3.0 V, but one read from a file
+// that was edited by hand or damaged can be one. The page is then given the reasons as with too
+// few days: "wp" by its rule, and "wo" "n".
 static void testZeroNeverShown() {
-  CHECK(ESTIMATE_LEAST_POWER_TENTHS == 5);
   CHECK(ESTIMATE_LEAST_VOC_TENTHS == 30);
   struct Case {
     Estimate est;
@@ -1139,11 +1141,14 @@ static void testZeroNeverShown() {
       // A figure in either half-year is one, and the higher of the two is given.
       {estimateOf(dayEnd(0), 0, 500, 3, 0, 3, 0, 0, 210, 0, 0, 12, 1), "{\"p\":[500,37,3],\"o\":[210,3]}"},
       {estimateOf(dayEnd(0), 500, 0, 0, 3, 0, 3, 210, 0, 0, 0, 12, 1), "{\"p\":[500,37,3],\"o\":[210,3]}"},
-      // Under the least that is given, as the page would show about 0 W, and 2.9 V is under
-      // OPEN_INPUT_V; at it, the page shows about 1 W and about 3 V.
-      {estimateOf(dayEnd(0), 1, 0, 3, 0, 3, 0, 1, 0, 0, 0, 12, 1), "{\"wp\":\"n\",\"wo\":\"n\"}"},
-      {estimateOf(dayEnd(0), 4, 0, 3, 0, 3, 0, 29, 0, 0, 0, 12, 1), "{\"wp\":\"n\",\"wo\":\"n\"}"},
-      {estimateOf(dayEnd(0), 4, 0, 3, 0, 6, 0, 29, 0, 0, 0, 12, 1), "{\"wp\":\"f\",\"wo\":\"n\"}"},
+      // The power from a tenth of a watt, in either half-year, which the page shows as about 0 W
+      // up to 4 tenths (with no current, under a tenth of an amp), also where the fill days are
+      // twice the harvest days or more. The Voc from 3.0 V: 2.9 V is under OPEN_INPUT_V, and the
+      // page shows 3.0 V as about 3 V.
+      {estimateOf(dayEnd(0), 1, 0, 3, 0, 3, 0, 1, 0, 0, 0, 12, 1), "{\"p\":[1,0,3],\"wo\":\"n\"}"},
+      {estimateOf(dayEnd(0), 0, 1, 0, 3, 0, 3, 0, 29, 0, 0, 12, 1), "{\"p\":[1,0,3],\"wo\":\"n\"}"},
+      {estimateOf(dayEnd(0), 4, 0, 3, 0, 3, 0, 29, 0, 0, 0, 24, 1), "{\"p\":[4,0,3],\"wo\":\"n\"}"},
+      {estimateOf(dayEnd(0), 4, 0, 3, 0, 6, 0, 29, 0, 0, 0, 12, 1), "{\"p\":[4,0,3],\"wo\":\"n\"}"},
       {estimateOf(dayEnd(0), 5, 0, 3, 0, 3, 0, 30, 0, 0, 0, 12, 1), "{\"p\":[5,0,3],\"o\":[30,3]}"},
       {estimateOf(dayEnd(0), 0, 5, 0, 3, 0, 3, 0, 30, 0, 0, 12, 1), "{\"p\":[5,0,3],\"o\":[30,3]}"},
       // An entered figure hides its reason as well (testEnteredHides()).
@@ -1155,6 +1160,24 @@ static void testZeroNeverShown() {
     peText(c.est, text, sizeof(text));
     CHECK_TEXT(text, c.json);
   }
+  // From the days: three clear days of a panel that gave a tenth of a watt at best are harvest
+  // days, and the page is given that power. A day of the same shape whose best half hour is 0 is
+  // not read (daysRead()), so it is no harvest day: no fold counts a harvest day with a power of 0.
+  Strip strip{};
+  Estimate est = noEstimate();
+  for (uint8_t d = 0; d < 3; ++d) {
+    CHECK(strip.add(estimateDay(dayEnd(d), kHillProfile, 1, 205)));
+    CHECK(estimateKinds(strip, d) == ESTIMATE_HARVEST);
+  }
+  CHECK(foldPanel(strip, &est));
+  CHECK(sameEstimate(est, estimateOf(dayEnd(2), 1, 0, 3, 0, 0, 0, 0, 0)));
+  char text[128];
+  peText(est, text, sizeof(text));
+  CHECK_TEXT(text, "{\"p\":[1,0,3],\"wo\":\"n\"}");
+  CHECK(strip.add(estimateDay(dayEnd(3), kHillProfile, 0, 205)));
+  CHECK(estimateKinds(strip, 3) == 0);
+  CHECK(foldPanel(strip, &est));
+  CHECK(sameEstimate(est, estimateOf(dayEnd(3), 1, 0, 3, 0, 0, 0, 0, 0)));
 }
 
 // An entered figure hides its estimate: the watts hide the power and the current, and the Voc
