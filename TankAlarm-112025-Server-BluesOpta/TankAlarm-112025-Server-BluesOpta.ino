@@ -15593,9 +15593,10 @@ static void notePanelEstimateInputsDue() {
 // power after the fourth or the fifth. While the clock is not set the strip's days are all it has
 // to go by: lastEnd moves to the strip's newest day, and the day under way folds into the new
 // record and is counted, so that the page can show the power after the third day that ends after
-// the save. Fewer panels than before take longer: their days are judged against the strip, which
-// holds the old panels' days for STRIP_DAYS (panelday::estimateKinds()). Their clear days are no
-// harvest days until then, and nor are their days on which the battery fills fill days where they
+// the save. Fewer panels than before can take longer: their days are judged against the strip,
+// which holds the old panels' days for STRIP_DAYS (panelday::estimateKinds()). Their clear days are
+// no harvest days until then, where they give under SUNNY_PERCENT of the old panels' best half hour
+// (three panels to two), and nor are their days on which the battery fills fill days where they
 // give under FILL_PERCENT of what the old panels gave at that time of day at their best (two panels
 // to one), so the Voc can wait as long as the power. A record that holds no day (none folded and
 // none in its strip: an entry from an alarm note) keeps lastEnd 0, so that the file holds no line
