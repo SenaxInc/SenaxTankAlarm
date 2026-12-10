@@ -2002,18 +2002,52 @@ static const char *toldDiffers(const ToldOf &a, const ToldOf &b) {
 }
 
 // The walks read a client's settings for its estimate through walkInputsOf(), which counts its
-// calls: testEstimatesTellNothing() holds that the walks without estimates make none. After it the
-// name estimateInputsOf does not compile, to the end of this file, so that no walk reads them in
-// another way; nor does the name Estimate, to the end of walkWithoutEstimates(), so that
-// walkConfig(), walkEstimateDays() and the walks without estimates (WalkAlone) hold no record of
-// an estimate to fold, show or write.
+// calls: testEstimatesTellNothing() holds that the walks without estimates make none. After it
+// neither estimateInputsOf() nor inputsText() compiles, to the end of this file, so that no walk
+// reads them in another way. Nor, to the end of walkWithoutEstimates(), does any other name of the
+// header's estimates but the settings' type (EstimateInputs) and the constants: not the record's
+// type (Estimate), nor any function, whether it takes a record or not; nor any helper of this file
+// that makes, holds, shows or writes a record or calls such a function. So walkConfig(),
+// walkEstimateDays() and the walks without estimates (WalkAlone, walkWithoutEstimates()) call no
+// estimate function but walkInputsOf(), and hold no record of an estimate: none can be made,
+// handed to them or named there without one of those names. The panel's functions that they call
+// come before the estimates in the header, and call none of them.
 static unsigned long gWalkInputsRead = 0;
 static EstimateInputs walkInputsOf(JsonVariantConst config) {
   ++gWalkInputsRead;
   return estimateInputsOf(config);
 }
 #define estimateInputsOf walks_read_the_settings_only_through_walkInputsOf
-#define Estimate no_record_in_the_walks_without_estimates
+#define inputsText walks_read_the_settings_only_through_walkInputsOf
+// To the end of walkWithoutEstimates(): the header's record and functions, then this file's ones.
+#define Estimate no_estimate_code_in_the_walks_without_estimates
+#define halfOf no_estimate_code_in_the_walks_without_estimates
+#define bestReadTenths no_estimate_code_in_the_walks_without_estimates
+#define estimateKindsOf no_estimate_code_in_the_walks_without_estimates
+#define estimateKinds no_estimate_code_in_the_walks_without_estimates
+#define rollHalves no_estimate_code_in_the_walks_without_estimates
+#define foldPanel no_estimate_code_in_the_walks_without_estimates
+#define estimateOtherPanels no_estimate_code_in_the_walks_without_estimates
+#define noteEstimateInputs no_estimate_code_in_the_walks_without_estimates
+#define estimateSays no_estimate_code_in_the_walks_without_estimates
+#define estimateAmpsTenths no_estimate_code_in_the_walks_without_estimates
+#define writeEstimateStatus no_estimate_code_in_the_walks_without_estimates
+#define plainClientId no_estimate_code_in_the_walks_without_estimates
+#define writeEstimateHead no_estimate_code_in_the_walks_without_estimates
+#define readEstimateHead no_estimate_code_in_the_walks_without_estimates
+#define writeEstimateLine no_estimate_code_in_the_walks_without_estimates
+#define readEstimateLine no_estimate_code_in_the_walks_without_estimates
+#define readEstimateLines no_estimate_code_in_the_walks_without_estimates
+#define mergeEstimate no_estimate_code_in_the_walks_without_estimates
+#define estimateSaveDue no_estimate_code_in_the_walks_without_estimates
+#define estimateOf no_estimate_code_in_the_walks_without_estimates
+#define noEstimate no_estimate_code_in_the_walks_without_estimates
+#define sameEstimate no_estimate_code_in_the_walks_without_estimates
+#define peText no_estimate_code_in_the_walks_without_estimates
+#define lineText no_estimate_code_in_the_walks_without_estimates
+#define kindCounts no_estimate_code_in_the_walks_without_estimates
+#define EstimatesRead no_estimate_code_in_the_walks_without_estimates
+#define readEstimatesText no_estimate_code_in_the_walks_without_estimates
 
 // Whether `in` is all 0, as the walks without estimates are given it.
 static bool noInputs(const EstimateInputs &in) {
@@ -2193,9 +2227,9 @@ static uint64_t toldDigest(const ToldOf &told) {
 // The walks with one server's panel of each client and no estimate, a digest of each event in
 // turn: of each alarm note's answer, of each day (dayDigest()), and of what is told of the panel
 // after it on the days of `texts` (toldDigest()). The first pass of testEstimatesTellNothing(). It
-// holds no record of an estimate (the name Estimate does not compile here: see walkInputsOf()).
-// With `kEstimates` false the walks read no inputs of an estimate for it and give it inputs of all
-// 0 (walkConfig()), and it counts any it is given that are not.
+// calls no estimate function and holds no record of an estimate (no name of either compiles here:
+// see walkInputsOf()). With `kEstimates` false the walks read no inputs of an estimate for it and
+// give it inputs of all 0 (walkConfig()), and it counts any it is given that are not.
 struct WalkAlone {
   static const bool kEstimates = false;
   ClientPanel panel;
@@ -2240,10 +2274,10 @@ static unsigned long gWalkAloneInputsGiven = 0;
 
 // The first pass of testEstimatesTellNothing(), which main() runs before anything else, so that
 // no estimate code has run in this process yet: whatever an estimate might leave in memory that
-// the panels' code reads (a static or a cache) is not there. Nor does it fold, show or write an
-// estimate itself: it holds no record of one (the name Estimate does not compile here, see
-// walkInputsOf()), and its walker reads no estimate inputs (walkInputsOf() counts each read) and
-// is given none, which testEstimatesTellNothing() checks.
+// the panels' code reads (a static or a cache) is not there. Nor does it run any itself: it calls
+// no estimate function and holds no record of an estimate to fold, show or write (no name of
+// either compiles here, see walkInputsOf()), and its walker reads no estimate inputs
+// (walkInputsOf() counts each read) and is given none, which testEstimatesTellNothing() checks.
 static void walkWithoutEstimates() {
   static ToldOf told;
   gWalkAloneFirst = gChecks == 0;
@@ -2259,7 +2293,35 @@ static void walkWithoutEstimates() {
   gWalkAloneInputsRead = gWalkInputsRead - read;
   gWalkAloneInputsGiven = walker.given;
 }
+// The names that the walks without estimates cannot use (walkInputsOf()) are free again from here.
 #undef Estimate
+#undef halfOf
+#undef bestReadTenths
+#undef estimateKindsOf
+#undef estimateKinds
+#undef rollHalves
+#undef foldPanel
+#undef estimateOtherPanels
+#undef noteEstimateInputs
+#undef estimateSays
+#undef estimateAmpsTenths
+#undef writeEstimateStatus
+#undef plainClientId
+#undef writeEstimateHead
+#undef readEstimateHead
+#undef writeEstimateLine
+#undef readEstimateLine
+#undef readEstimateLines
+#undef mergeEstimate
+#undef estimateSaveDue
+#undef estimateOf
+#undef noEstimate
+#undef sameEstimate
+#undef peText
+#undef lineText
+#undef kindCounts
+#undef EstimatesRead
+#undef readEstimatesText
 
 // Two servers' panels of one client, A without an estimate and B with one beside it.
 struct TwoServers {
@@ -2381,8 +2443,9 @@ struct WalkBeside {
 // or an alarm note's answer, is the same as in the walks that main() ran before any estimate code
 // (walkWithoutEstimates()), by its digest: no estimate reaches a panel through memory that both
 // servers' panels read either, as a static or a cache would be, which would change A as it
-// changed B. That first pass holds no record of an estimate (it does not compile with one), it
-// reads no estimate inputs, and its walker is given none (WalkAlone).
+// changed B. That first pass calls no estimate function and holds no record of an estimate (it
+// does not compile with the name of either, see walkInputsOf()), it reads no estimate inputs,
+// and its walker is given none (WalkAlone).
 static void testEstimatesTellNothing() {
   static ToldOf toldA;
   static ToldOf toldB;
@@ -2418,3 +2481,4 @@ static void testEstimatesTellNothing() {
          counts.lines, counts.told, counts.alone - walker.otherwise, walker.otherwise);
 }
 #undef estimateInputsOf
+#undef inputsText
