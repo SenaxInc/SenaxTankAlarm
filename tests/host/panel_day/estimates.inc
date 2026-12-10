@@ -1859,10 +1859,28 @@ static const char *toldDiffers(const ToldOf &a, const ToldOf &b) {
   return nullptr;
 }
 
+// The walks read a client's settings for its estimate through walkInputsOf(), which counts its
+// calls: testEstimatesTellNothing() holds that the walks without estimates make none.
+static unsigned long gWalkInputsRead = 0;
+static EstimateInputs walkInputsOf(JsonVariantConst config) {
+  ++gWalkInputsRead;
+  return estimateInputsOf(config);
+}
+
+// Whether `in` is all 0, as the walks without estimates are given it.
+static bool noInputs(const EstimateInputs &in) {
+  EstimateInputs none;
+  memset(&none, 0, sizeof(none));
+  return memcmp(&in, &none, sizeof(in)) == 0;
+}
+
 // A client's config for the walks: a panel with or without its rated power, its count and its Voc,
 // and a battery or none, each at random, as the server keeps it; and what the server reads of it
-// for the panel's rules and for its estimate.
-template <typename Pick>
+// for the panel's rules, and for its estimate where the walker keeps one (its flag `kEstimates`).
+// A walker without an estimate is given inputs of all 0, read from nothing: no estimate function
+// is called for it. estimateInputsOf() makes no pick, so the walks' days and settings are the same
+// either way.
+template <bool kEstimates, typename Pick>
 static void walkConfig(Pick &pick, Settings *settings, EstimateInputs *inputs) {
   JsonDocument doc;
   doc.to<JsonObject>();
@@ -1896,7 +1914,11 @@ static void walkConfig(Pick &pick, Settings *settings, EstimateInputs *inputs) {
     }
   }
   *settings = readSettings(doc.as<JsonVariantConst>());
-  *inputs = estimateInputsOf(doc.as<JsonVariantConst>());
+  if (kEstimates) {
+    *inputs = walkInputsOf(doc.as<JsonVariantConst>());
+  } else {
+    memset(inputs, 0, sizeof(*inputs));
+  }
 }
 
 // Two servers' panels of one client, A without an estimate and B with one beside it.
@@ -1930,7 +1952,9 @@ struct EstimateWalkCounts {
 // walker is told of each: start(settings, inputs) for a new client, change(settings, inputs) when
 // its settings change, say(at, hours) for an alarm note, and day(mark, darkHours, texts) for a
 // day, with `texts` on every 4th day and the last. strip() is its panel's days so far, from which
-// the walks take the days that come again.
+// the walks take the days that come again. The inputs of an estimate are read only for a walker
+// whose `kEstimates` is true (walkConfig()): one without an estimate (WalkAlone) is given inputs
+// of all 0, the fortnights' too, and so the walks call no estimate function for it.
 template <typename Walker>
 static void walkEstimateDays(Walker &walker) {
   // The fortnights, with their rated powers.
@@ -1938,7 +1962,7 @@ static void walkEstimateDays(Walker &walker) {
   for (size_t f = 0; f < fortnights; ++f) {
     EstimateInputs inputs;
     memset(&inputs, 0, sizeof(inputs));
-    inputs.entered = kFortnights[f].labelW > 0 ? ENTERED_WATTS : 0;
+    inputs.entered = (Walker::kEstimates && kFortnights[f].labelW > 0) ? ENTERED_WATTS : 0;
     walker.start(labelOnly(kFortnights[f].labelW), inputs);
     for (int i = 0; i < 14; ++i) {
       walker.day(markOfSimDay(kFortnights[f].days[i]), 0, i % 4 == 3 || i == 13);
@@ -1954,14 +1978,14 @@ static void walkEstimateDays(Walker &walker) {
     };
     Settings settings;
     EstimateInputs inputs;
-    walkConfig(pick, &settings, &inputs);
+    walkConfig<Walker::kEstimates>(pick, &settings, &inputs);
     walker.start(settings, inputs);
     const unsigned length = 16U + pick(25);
     uint32_t newest = 1735689600UL + pick(730) * kDaySec;  // in 2025 and 2026
     newest += pick(86400);
     for (unsigned day = 0; day < length; ++day) {
       if (pick(10) == 0) {
-        walkConfig(pick, &settings, &inputs);
+        walkConfig<Walker::kEstimates>(pick, &settings, &inputs);
         walker.change(settings, inputs);
       }
       const Strip &strip = walker.strip();
@@ -2029,18 +2053,26 @@ static uint64_t toldDigest(const ToldOf &told) {
 
 // The walks with one server's panel of each client and no estimate, a digest of each event in
 // turn: of each alarm note's answer, of each day (dayDigest()), and of what is told of the panel
-// after it on the days of `texts` (toldDigest()). The first pass of testEstimatesTellNothing().
+// after it on the days of `texts` (toldDigest()). The first pass of testEstimatesTellNothing(). It
+// calls no estimate function: with `kEstimates` false the walks read no inputs of an estimate for
+// it and give it inputs of all 0 (walkConfig()), and it counts any it is given that are not.
 struct WalkAlone {
+  static const bool kEstimates = false;
   ClientPanel panel;
   Settings settings;
   std::vector<uint64_t> *digests;
   ToldOf *told;
+  unsigned long given;  // estimate inputs given to it that were not all 0
 
-  void start(const Settings &s, const EstimateInputs &) {
+  void start(const Settings &s, const EstimateInputs &in) {
     memset(&panel, 0, sizeof(panel));
     settings = s;
+    given += noInputs(in) ? 0U : 1U;
   }
-  void change(const Settings &s, const EstimateInputs &) { settings = s; }
+  void change(const Settings &s, const EstimateInputs &in) {
+    settings = s;
+    given += noInputs(in) ? 0U : 1U;
+  }
   const Strip &strip() const { return panel.strip; }
   void say(uint32_t at, uint16_t hours) {
     const uint16_t said = panel.say(at, hours);
@@ -2061,10 +2093,16 @@ struct WalkAlone {
 // code had: main() runs walkWithoutEstimates() first of all.
 static std::vector<uint64_t> gWalkAlone;
 static bool gWalkAloneFirst = false;
+// The reads of the estimate inputs that the walks without estimates made (walkInputsOf()), and the
+// inputs that were not all 0 that their walker was given.
+static unsigned long gWalkAloneInputsRead = 0;
+static unsigned long gWalkAloneInputsGiven = 0;
 
 // The first pass of testEstimatesTellNothing(), which main() runs before anything else, so that
 // no estimate code has run in this process yet: whatever an estimate might leave in memory that
-// the panels' code reads (a static or a cache) is not there.
+// the panels' code reads (a static or a cache) is not there. Nor does it run any itself: its
+// walker reads no estimate inputs (walkInputsOf() counts each read) and is given none, which
+// testEstimatesTellNothing() checks.
 static void walkWithoutEstimates() {
   static ToldOf told;
   gWalkAloneFirst = gChecks == 0;
@@ -2074,7 +2112,11 @@ static void walkWithoutEstimates() {
   memset(&walker.panel, 0, sizeof(walker.panel));
   walker.digests = &gWalkAlone;
   walker.told = &told;
+  walker.given = 0;
+  const unsigned long read = gWalkInputsRead;
   walkEstimateDays(walker);
+  gWalkAloneInputsRead = gWalkInputsRead - read;
+  gWalkAloneInputsGiven = walker.given;
 }
 
 // The walks with two servers' panels of each client, A without an estimate and B with one beside
@@ -2085,6 +2127,7 @@ static void walkWithoutEstimates() {
 // is told of them are compared after each event, and each of B's events with the same event of
 // the walks without estimates (gWalkAlone).
 struct WalkBeside {
+  static const bool kEstimates = true;
   TwoServers s;
   EstimateWalkCounts *n;
   ToldOf *toldA;
@@ -2186,14 +2229,19 @@ struct WalkBeside {
 // or an alarm note's answer, is the same as in the walks that main() ran before any estimate code
 // (walkWithoutEstimates()), by its digest: no estimate reaches a panel through memory that both
 // servers' panels read either, as a static or a cache would be, which would change A as it
-// changed B.
+// changed B. That first pass calls no estimate function: it reads no estimate inputs, and its
+// walker is given none (WalkAlone).
 static void testEstimatesTellNothing() {
   static ToldOf toldA;
   static ToldOf toldB;
   EstimateWalkCounts counts;
   memset(&counts, 0, sizeof(counts));
-  // The walks without estimates ran first, before any estimate code.
+  // The walks without estimates ran first, before any estimate code, and called none: they read no
+  // estimate inputs, and their walker was given none.
   CHECK(gWalkAloneFirst && !gWalkAlone.empty());
+  CHECK(gWalkAloneInputsRead == 0);
+  CHECK(gWalkAloneInputsGiven == 0);
+  const unsigned long read = gWalkInputsRead;
   WalkBeside walker;
   memset(&walker.s, 0, sizeof(walker.s));
   walker.n = &counts;
@@ -2202,6 +2250,9 @@ static void testEstimatesTellNothing() {
   walker.next = 0;
   walker.otherwise = 0;
   walkEstimateDays(walker);
+  // These walks read the inputs at the start of each of the 10,000 walks and at each change of
+  // their settings.
+  CHECK(gWalkInputsRead - read >= 10000);
   // As many events as without estimates, each compared.
   CHECK(walker.next == gWalkAlone.size() && counts.alone == gWalkAlone.size());
   // The estimates were made and shown, and moved with the half-years and the settings.
