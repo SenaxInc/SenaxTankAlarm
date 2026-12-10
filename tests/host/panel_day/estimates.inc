@@ -8,8 +8,9 @@
 //
 // Included by panel_day_test.cpp after verdict_days.inc. It uses the suite's own helpers: markOf(),
 // markOfSimDay(), setProfile(), makeProfile(), dayEnd(), kDay0, kDaySec, kHourSec, labelOnly(),
-// heapLeft(), gHeap, breakReads(), kLongestId, kFortnights and SimDay, the profiles kHillProfile
-// and kTableProfile, and the walks' pseudo-random sequence (x = x * 1664525 + 1013904223).
+// heapLeft(), gHeap, breakReads(), kLongestId, kFortnights and SimDay, the profiles kHillProfile,
+// kTableProfile and kAfternoonFillProfile, and the walks' pseudo-random sequence
+// (x = x * 1664525 + 1013904223).
 
 // ---------------------------------------------------------------------------------------------
 // Helpers
@@ -1060,7 +1061,11 @@ static void testEstimateOtherPanels() {
 // their days are no harvest days until the last of the old panels' days has left the strip
 // (STRIP_DAYS after it), and the power comes back three harvest days after that: here after day
 // 29, sixteen days after the old panels' last day. More panels than before give more than any
-// day of the strip, and their days count at once.
+// day of the strip, and their days count at once. A fill day is judged against the strip too:
+// where the fewer panels give under FILL_PERCENT of what the old ones gave at their best (two
+// panels to one), no day of theirs is a fill day until the old panels' days have left the strip,
+// and the Voc comes back as late as the power; from FILL_PERCENT on (three panels to two), a day
+// on which their battery fills is one at once.
 static void testFewerPanelsWaitForTheStrip() {
   CHECK(STRIP_DAYS == 14);
   Strip strip{};
@@ -1091,6 +1096,44 @@ static void testFewerPanelsWaitForTheStrip() {
   }
   peText(est, text, sizeof(text));
   CHECK_TEXT(text, "{\"p\":[1000,75,3],\"wo\":\"n\"}");
+  // The fill days are judged against the strip too. The one panel's days on which the battery
+  // fills in the afternoon give half of what the two gave at their best: under FILL_PERCENT of the
+  // most that the strip's days gave then, they show no battery filling (fillShown()), nor are they
+  // sunny days that fell from their best (SUNNY_PERCENT), until the two panels' days have left the
+  // strip. So the Voc comes back as late as the power, here after day 29 as well.
+  Strip fills{};
+  Estimate voc = noEstimate();
+  CHECK(noteEstimateInputs(&voc, EstimateInputs{2, 0, 12}));
+  for (uint8_t d = 0; d < 14; ++d) {
+    CHECK(fills.add(estimateDay(dayEnd(d), kHillProfile, 1000, 205)));
+    CHECK(foldPanel(fills, &voc));
+  }
+  CHECK(noteEstimateInputs(&voc, EstimateInputs{1, 0, 12}));
+  for (uint8_t d = 14; d < 30; ++d) {
+    CHECK(fills.add(estimateDay(dayEnd(d), kAfternoonFillProfile, 500, 209)));
+    CHECK(estimateKinds(fills, (uint8_t)(fills.size() - 1)) == (d >= 27 ? ESTIMATE_FILLED : 0));
+    CHECK(foldPanel(fills, &voc));
+    peText(voc, text, sizeof(text));
+    CHECK_TEXT(text, d < 29 ? "{\"wp\":\"n\",\"wo\":\"n\"}" : "{\"wp\":\"f\",\"o\":[209,3]}");
+  }
+  // Three panels to two: their best half hour gives two thirds of what the three gave, which is
+  // FILL_PERCENT or more, so a day of theirs on which the battery fills shows it against the three
+  // panels' days at once (it is no sunny day beside them), and the Voc is back after the third.
+  Strip three{};
+  Estimate fewer = noEstimate();
+  CHECK(noteEstimateInputs(&fewer, EstimateInputs{3, 0, 12}));
+  for (uint8_t d = 0; d < 14; ++d) {
+    CHECK(three.add(estimateDay(dayEnd(d), kHillProfile, 1500, 205)));
+    CHECK(foldPanel(three, &fewer));
+  }
+  CHECK(noteEstimateInputs(&fewer, EstimateInputs{2, 0, 12}));
+  for (uint8_t d = 14; d < 17; ++d) {
+    CHECK(three.add(estimateDay(dayEnd(d), kAfternoonFillProfile, 1000, 209)));
+    CHECK(estimateKinds(three, (uint8_t)(three.size() - 1)) == ESTIMATE_FULL);
+    CHECK(foldPanel(three, &fewer));
+  }
+  peText(fewer, text, sizeof(text));
+  CHECK_TEXT(text, "{\"wp\":\"f\",\"o\":[209,3]}");
 }
 
 static EstimateInputs inputsText(const char *json) {
