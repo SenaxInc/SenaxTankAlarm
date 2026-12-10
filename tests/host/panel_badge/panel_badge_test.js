@@ -941,7 +941,8 @@ checkEq('(n) the badge says "label" nowhere', /label/i.test(BADGE.replace(/\blbl
 // tests/host/panel_day checks panelday::writeEstimateStatus() to write:
 // "p" is the best half hour that went into the battery (in tenths of a watt), its current (in
 // tenths of an amp, 0 without a battery of 12 or 24 V) and the clear days it rests on; "o" is the
-// panel's highest voltage on the days the battery filled (in tenths of a volt) and those days;
+// panel's highest voltage on the days the battery filled whose polls read it, 3.0 V or more (in
+// tenths of a volt), and those days;
 // "wp" and "wo" say why there is no "p" or no "o" yet. The badge gives them after every sentence
 // of its own and of the server's, the power first.
 function checkBadgePe(name, pan, pe, label, colour, details) {

@@ -4857,7 +4857,8 @@ inline void describeVerdictAlert(const ClientPanel &panel, uint8_t verdict, cons
 // battery took all the panel gave from morning to evening), the current into the battery at that
 // power, and the highest panel voltage of a fill day (a day on which the charger held the panel
 // back), for its Voc. A fill day whose polls read no panel voltage has none to give, and is not
-// counted. The power is what reached the battery, not the panel's rated power: it is below that
+// counted: one under OPEN_INPUT_V, as a panel input with nothing behind it reads, is taken as
+// none. The power is what reached the battery, not the panel's rated power: it is below that
 // by what the charger and the wires lose, and by the heat and the sun's angle. A site whose
 // battery fills before the panel's best hours has no harvest day, and the page then says so in
 // place of the power.
@@ -4884,9 +4885,16 @@ static const uint8_t ESTIMATE_FILLED = 4;
 static const uint8_t ENTERED_WATTS = 1;
 static const uint8_t ENTERED_VOC = 2;
 // The power and the current are shown once the two half-years hold this many harvest days
-// between them, and the Voc once they hold this many fill days, where the figure is above 0
-// (writeEstimateStatus()).
+// between them, and the Voc once they hold this many fill days, where the figure is one that the
+// page can show: from the two edges below on (writeEstimateStatus()).
 static const uint8_t ESTIMATE_PANEL_DAYS = 3;
+// A fill day's polls read the panel's voltage where its highest is this many tenths of a volt or
+// more: OPEN_INPUT_V, under which a panel input is taken to have nothing behind it. A fill day
+// under it gives no Voc and is not counted (foldPanel()), and the page is given no Voc under it.
+static const uint16_t ESTIMATE_LEAST_VOC_TENTHS = 30;
+// The least best half hour that the page is given, in tenths of a watt: it shows the power in
+// whole watts, rounded, and half a watt is the least that it shows as 1 W.
+static const uint16_t ESTIMATE_LEAST_POWER_TENTHS = 5;
 // Until the power is shown the page gives its reason: the battery fills before the panel's best
 // hours, where the fill days are ESTIMATE_PANEL_DAYS or more and at least this many times the
 // harvest days, and otherwise that there are not enough days yet. The fill days are those that
@@ -5015,22 +5023,23 @@ inline void rollHalves(Estimate *est, uint8_t half) {
 // moves lastEnd to it. So a day is folded once: one that takes the place of a day with the same
 // end is not folded again, and a day that arrives late, older than lastEnd, is never folded. A
 // harvest day can raise the power of its half-year and is counted there, and a fill day does the
-// same for the Voc where its polls read a panel voltage (maxVTenths above 0). A fill day that read
-// none still shows the battery filling, as readDays() counts it, but it has no voltage to give,
-// and the Voc's words say how many days it rests on: it is folded as a day of no kind. So the
-// battery is said to fill before the panel's best hours (writeEstimateStatus()) by the fill days
-// with a voltage alone: a count of all fill days beside theirs would make the record longer than
-// its 20 bytes, and the file at its widest longer than a restore takes (testEstimateFileBound()).
-// The power needs no such test: a harvest day is read (daysRead()), and so has a best half hour
-// above 0. Each day is classed against the strip as it is at the fold (estimateKindsOf()), as
-// readDays() would count it then. A day that ended less than PROFILE_APART_SEC after lastEnd, the
-// end of the day folded before it, raises the figures but is not counted. Of two such days with a
-// profile readDays() reads only the newer, and the record counts the pair once, or not at all
-// where the older one is not counted (it is of no kind, or a fill day without a voltage). A day
-// without a profile is not read, and readDays() counts a day that ended close after it, where the
-// record does not. Either way the record has a day less, and never one twice: the day at lastEnd
-// is taken as it was folded, whatever the strip holds of it now, as a report handled again can
-// take a day's profile away after the day was counted. True when lastEnd moved.
+// same for the Voc where its polls read a panel voltage (maxVTenths ESTIMATE_LEAST_VOC_TENTHS or
+// more: under OPEN_INPUT_V the input has nothing behind it). A fill day that read none still shows
+// the battery filling, as readDays() counts it, but it has no voltage to give, and the Voc's words
+// say how many days it rests on: it is folded as a day of no kind. So the battery is said to fill
+// before the panel's best hours (writeEstimateStatus()) by the fill days with a voltage alone: a
+// count of all fill days beside theirs would make the record longer than its 20 bytes, and the
+// file at its widest longer than a restore takes (testEstimateFileBound()). The power needs no
+// such test: a harvest day is read (daysRead()), and so has a best half hour above 0. Each day is
+// classed against the strip as it is at the fold (estimateKindsOf()), as readDays() would count it
+// then. A day that ended less than PROFILE_APART_SEC after lastEnd, the end of the day folded
+// before it, raises the figures but is not counted. Of two such days with a profile readDays()
+// reads only the newer, and the record counts the pair once, or not at all where the older one is
+// not counted (it is of no kind, or a fill day without a voltage). A day without a profile is not
+// read, and readDays() counts a day that ended close after it, where the record does not. Either
+// way the record has a day less, and never one twice: the day at lastEnd is taken as it was
+// folded, whatever the strip holds of it now, as a report handled again can take a day's profile
+// away after the day was counted. True when lastEnd moved.
 inline bool foldPanel(const Strip &strip, Estimate *est) {
   const uint32_t was = est->lastEnd;
   // The classes read the strip once: each day is classed against the strip as it is now, also
@@ -5057,7 +5066,7 @@ inline bool foldPanel(const Strip &strip, Estimate *est) {
         ++est->harvestDays[0];
       }
     }
-    if ((kinds & (ESTIMATE_FULL | ESTIMATE_FILLED)) != 0 && m.maxVTenths > 0) {
+    if ((kinds & (ESTIMATE_FULL | ESTIMATE_FILLED)) != 0 && m.maxVTenths >= ESTIMATE_LEAST_VOC_TENTHS) {
       if (m.maxVTenths > est->vocTenths[0]) {
         est->vocTenths[0] = m.maxVTenths;
       }
@@ -5153,26 +5162,32 @@ inline uint16_t estimateAmpsTenths(uint16_t pkTenths, uint8_t volts) {
 // The record as the site page reads it (the server's "pe" of a client):
 //   "p"   the best half hour of the two half-years in tenths of a watt, its current into the
 //         battery in tenths of an amp (estimateAmpsTenths()) and the harvest days of both, once
-//         they are ESTIMATE_PANEL_DAYS or more and that half hour is above 0;
+//         they are ESTIMATE_PANEL_DAYS or more and that half hour is ESTIMATE_LEAST_POWER_TENTHS
+//         or more;
 //   "wp"  without "p": "f" where the battery fills before the panel's best hours (fill days
 //         ESTIMATE_PANEL_DAYS or more, and at least ESTIMATE_FILLS_PER_HARVEST times the harvest
 //         days; the fill days counted, whose polls read a panel voltage), and "n" where there
 //         are not enough days yet;
 //   "o"   the highest fill-day panel voltage of the two in tenths of a volt and the fill days of
-//         both, once they are ESTIMATE_PANEL_DAYS or more and that voltage is above 0;
+//         both, once they are ESTIMATE_PANEL_DAYS or more and that voltage is
+//         ESTIMATE_LEAST_VOC_TENTHS or more;
 //   "wo"  "n" without "o".
-// No fold makes a record with the days and a figure of 0 (foldPanel()), but one read from a file
-// that was edited by hand or damaged can be one. The page is not given that figure, which it would
-// show as about 0 W or about 0 V, but the reason, as with too few days. Neither "p" nor "wp" where
-// watts are entered, and neither "o" nor "wo" where the Voc is. The server writes it only for a
-// record of which estimateSays() holds.
+// No fold makes a record with the fill days and a Voc under ESTIMATE_LEAST_VOC_TENTHS
+// (foldPanel()), but one read from a file that was edited by hand or damaged can be one; and the
+// power is under ESTIMATE_LEAST_POWER_TENTHS where the panel gave under half a watt at best. The
+// page is not given such a figure, which it would show as about 0 W, or as a Voc that no panel
+// has, but the reason, as with too few days. A client whose polls never read the panel's voltage
+// (its charger does not give it) has no fill day counted, and "wo" stays "n" for good: the page
+// says that the Voc is not estimated yet. Neither "p" nor "wp" where watts are entered, and
+// neither "o" nor "wo" where the Voc is. The server writes it only for a record of which
+// estimateSays() holds.
 inline void writeEstimateStatus(const Estimate &est, JsonObject out) {
   const unsigned harvest = (unsigned)est.harvestDays[0] + est.harvestDays[1];
   const unsigned fill = (unsigned)est.fillDays[0] + est.fillDays[1];
   const uint16_t pk = est.pkTenths[0] > est.pkTenths[1] ? est.pkTenths[0] : est.pkTenths[1];
   const uint16_t voc = est.vocTenths[0] > est.vocTenths[1] ? est.vocTenths[0] : est.vocTenths[1];
   if ((est.entered & ENTERED_WATTS) == 0) {
-    if (harvest >= ESTIMATE_PANEL_DAYS && pk > 0) {
+    if (harvest >= ESTIMATE_PANEL_DAYS && pk >= ESTIMATE_LEAST_POWER_TENTHS) {
       JsonArray p = out["p"].to<JsonArray>();
       p.add(pk);
       p.add(estimateAmpsTenths(pk, est.volts));
@@ -5182,7 +5197,7 @@ inline void writeEstimateStatus(const Estimate &est, JsonObject out) {
     }
   }
   if ((est.entered & ENTERED_VOC) == 0) {
-    if (fill >= ESTIMATE_PANEL_DAYS && voc > 0) {
+    if (fill >= ESTIMATE_PANEL_DAYS && voc >= ESTIMATE_LEAST_VOC_TENTHS) {
       JsonArray o = out["o"].to<JsonArray>();
       o.add(voc);
       o.add(fill);

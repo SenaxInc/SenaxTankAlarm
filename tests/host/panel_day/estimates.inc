@@ -415,8 +415,9 @@ static void testEstimateKindsMatchReadDays() {
 // The fold
 // ---------------------------------------------------------------------------------------------
 
-// A harvest day gives the power and is counted, a fill day gives the Voc and is counted, and each
-// only that, in the half-year of its end.
+// A harvest day gives the power and is counted, a fill day whose polls read the panel's voltage
+// (testFillDaysNeedAVoltage()) gives the Voc and is counted, and each only that, in the half-year
+// of its end.
 static void testHarvestDaysSetPower() {
   Strip strip{};
   Estimate est = noEstimate();
@@ -630,11 +631,13 @@ static void testUncountedCloseDay() {
   }
 }
 
-// A fill day gives the Voc and is counted only where its polls read a panel voltage (maxVTenths
-// above 0). A day of either kind without one still shows the battery filling, as readDays()
-// counts it, but it has no voltage to give, and the Voc's words say how many days it rests on.
-// So the battery is said to fill before the panel's best hours only by fill days with a voltage.
-// A harvest day needs none: its power is its best half hour, above 0 on each day read.
+// A fill day gives the Voc and is counted only where its polls read the panel's voltage: 3.0 V or
+// more (OPEN_INPUT_V), as under that the panel's input has nothing behind it. A day of either kind
+// without one still shows the battery filling, as readDays() counts it, but it has no voltage to
+// give, and the Voc's words say how many days it rests on. So the battery is said to fill before
+// the panel's best hours only by fill days with a voltage. A harvest day needs none: its power is
+// its best half hour, above 0 on each day read. Each day goes by its own voltage, also where one
+// fold takes several days, and the fold leaves the strip as it was.
 static void testFillDaysNeedAVoltage() {
   char text[128];
   // The settings as read: a panel and a battery of 12 V, and no figure entered.
@@ -739,13 +742,87 @@ static void testFillDaysNeedAVoltage() {
     CHECK(readDays(strip, 0).filledDays == 1);
   }
   {
-    // A tenth of a volt is a voltage read.
+    // The edge is OPEN_INPUT_V in tenths: a day whose panel read a tenth of a volt at most is not
+    // counted, nor one that read 2.9 V, and one that read 3.0 V is.
+    CHECK(ESTIMATE_LEAST_VOC_TENTHS == 30 && (float)ESTIMATE_LEAST_VOC_TENTHS == OPEN_INPUT_V * 10.0f);
     Strip strip{};
     Estimate est = fresh;
-    CHECK(strip.add(estimateDay(dayEnd(0), kTableProfile, 700, 1)));
-    CHECK(estimateKinds(strip, 0) == ESTIMATE_FILLED);
+    const uint16_t kVolts[] = {1, 29, 30};
+    for (int day = 0; day < 3; ++day) {
+      CHECK(strip.add(estimateDay(dayEnd(day), kTableProfile, 700, kVolts[day])));
+      CHECK(estimateKinds(strip, (uint8_t)day) == ESTIMATE_FILLED);
+      CHECK(foldPanel(strip, &est));
+    }
+    CHECK(sameEstimate(est, estimateOf(dayEnd(2), 0, 0, 0, 0, 1, 0, 30, 0, 1, 0, 12, 1)));
+  }
+  {
+    // Fill days folded several at once, as at a start's catch-up, after a restore, or after days
+    // that waited in the strip for the settings: each goes by its own voltage, as when they are
+    // folded one by one, and the fold leaves the strip as it was.
+    struct Case {
+      uint16_t volts[4];
+      uint8_t fill;
+      uint16_t voc;
+    };
+    const Case kCases[] = {
+        {{214, 0, 209, 212}, 3, 214}, {{0, 29, 0, 211}, 1, 211}, {{214, 209, 29, 0}, 2, 214}, {{30, 0, 1, 0}, 1, 30}};
+    for (const Case &c : kCases) {
+      Strip strip{};
+      Estimate dayByDay = fresh;
+      for (int day = 0; day < 4; ++day) {
+        CHECK(strip.add(estimateDay(dayEnd(day), kTableProfile, 700, c.volts[day])));
+        CHECK(foldPanel(strip, &dayByDay));
+      }
+      for (uint8_t day = 0; day < 4; ++day) {
+        CHECK(estimateKinds(strip, day) == ESTIMATE_FILLED);
+      }
+      const Estimate want = estimateOf(dayEnd(3), 0, 0, 0, 0, c.fill, 0, c.voc, 0, 1, 0, 12, 1);
+      CHECK(sameEstimate(dayByDay, want));
+      Estimate atOnce = fresh;
+      const Strip before = strip;
+      CHECK(foldPanel(strip, &atOnce));
+      CHECK(sameEstimate(atOnce, want));
+      CHECK(memcmp(&before, &strip, sizeof(strip)) == 0);
+    }
+    // Two days folded, and then four more at once.
+    Strip strip{};
+    Estimate est = fresh;
+    const uint16_t kVolts[] = {212, 0, 29, 215, 0, 213};
+    for (int day = 0; day < 6; ++day) {
+      CHECK(strip.add(estimateDay(dayEnd(day), kTableProfile, 700, kVolts[day])));
+      if (day < 2) {
+        CHECK(foldPanel(strip, &est));
+      }
+    }
+    const Strip before = strip;
     CHECK(foldPanel(strip, &est));
-    CHECK(sameEstimate(est, estimateOf(dayEnd(0), 0, 0, 0, 0, 1, 0, 1, 0, 1, 0, 12, 1)));
+    CHECK(sameEstimate(est, estimateOf(dayEnd(5), 0, 0, 0, 0, 3, 0, 215, 0, 1, 0, 12, 1)));
+    CHECK(memcmp(&before, &strip, sizeof(strip)) == 0);
+  }
+  {
+    // As the client reports them (readDay(), which takes a "vMax" from 0 on): three sunny days on
+    // which the battery filled, whose panel read 0.0 V, 2.9 V and 3.0 V at most. One counts.
+    Strip strip{};
+    Estimate est = fresh;
+    const char *const kVMax[] = {"0.0", "2.9", "3.0"};
+    const uint16_t kTenths[] = {0, 29, 30};
+    for (int day = 0; day < 3; ++day) {
+      char json[160];
+      CHECK(snprintf(json, sizeof(json),
+                     "{\"seen\":1440,\"sun\":600,\"vMax\":%s,\"wMax\":70.0,\"pk\":70.0,\"wh\":350,"
+                     "\"prof\":\"%s\"}",
+                     kVMax[day], kTableProfile) > 0);
+      DayMark m;
+      memset(&m, 0, sizeof(m));
+      uint16_t dark = 0;
+      CHECK(readDayText(json, dayEnd(day), &m, &dark) && m.maxVTenths == kTenths[day]);
+      CHECK(strip.add(m));
+      CHECK(estimateKinds(strip, (uint8_t)day) == ESTIMATE_FILLED);
+      CHECK(foldPanel(strip, &est));
+    }
+    CHECK(sameEstimate(est, estimateOf(dayEnd(2), 0, 0, 0, 0, 1, 0, 30, 0, 1, 0, 12, 1)));
+    peText(est, text, sizeof(text));
+    CHECK_TEXT(text, "{\"wp\":\"n\",\"wo\":\"n\"}");
   }
 }
 
@@ -1034,11 +1111,14 @@ static void testWpRule() {
   }
 }
 
-// The page is never given a figure of 0, which it would show as about 0 W or about 0 V: the power
-// only where it is above 0, and the Voc the same. No fold makes a record with the days and no
-// figure, but one read from a file that was edited by hand or damaged can be one. The page is then
-// given the reasons as with too few days: "wp" by its rule, and "wo" "n".
+// The page is never given a figure it would show as about 0 W or about 0 V: the power only where
+// it is half a watt or more (the page rounds it to whole watts), and the Voc only where it is
+// 3.0 V or more (OPEN_INPUT_V, as a fill day counts). No fold makes a record with the days and a
+// Voc under that, but one read from a file that was edited by hand or damaged can be one. The page
+// is then given the reasons as with too few days: "wp" by its rule, and "wo" "n".
 static void testZeroNeverShown() {
+  CHECK(ESTIMATE_LEAST_POWER_TENTHS == 5);
+  CHECK(ESTIMATE_LEAST_VOC_TENTHS == 30);
   struct Case {
     Estimate est;
     const char *json;
@@ -1058,8 +1138,13 @@ static void testZeroNeverShown() {
       // A figure in either half-year is one, and the higher of the two is given.
       {estimateOf(dayEnd(0), 0, 500, 3, 0, 3, 0, 0, 210, 0, 0, 12, 1), "{\"p\":[500,37,3],\"o\":[210,3]}"},
       {estimateOf(dayEnd(0), 500, 0, 0, 3, 0, 3, 210, 0, 0, 0, 12, 1), "{\"p\":[500,37,3],\"o\":[210,3]}"},
-      // A tenth is above 0.
-      {estimateOf(dayEnd(0), 1, 0, 3, 0, 3, 0, 1, 0, 0, 0, 12, 1), "{\"p\":[1,0,3],\"o\":[1,3]}"},
+      // Under the least that is given, as the page would show about 0 W, and 2.9 V is under
+      // OPEN_INPUT_V; at it, the page shows about 1 W and about 3 V.
+      {estimateOf(dayEnd(0), 1, 0, 3, 0, 3, 0, 1, 0, 0, 0, 12, 1), "{\"wp\":\"n\",\"wo\":\"n\"}"},
+      {estimateOf(dayEnd(0), 4, 0, 3, 0, 3, 0, 29, 0, 0, 0, 12, 1), "{\"wp\":\"n\",\"wo\":\"n\"}"},
+      {estimateOf(dayEnd(0), 4, 0, 3, 0, 6, 0, 29, 0, 0, 0, 12, 1), "{\"wp\":\"f\",\"wo\":\"n\"}"},
+      {estimateOf(dayEnd(0), 5, 0, 3, 0, 3, 0, 30, 0, 0, 0, 12, 1), "{\"p\":[5,0,3],\"o\":[30,3]}"},
+      {estimateOf(dayEnd(0), 0, 5, 0, 3, 0, 3, 0, 30, 0, 0, 12, 1), "{\"p\":[5,0,3],\"o\":[30,3]}"},
       // An entered figure hides its reason as well (testEnteredHides()).
       {estimateOf(dayEnd(0), 0, 0, 3, 0, 3, 0, 0, 0, 0, ENTERED_WATTS, 12, 1), "{\"wo\":\"n\"}"},
       {estimateOf(dayEnd(0), 0, 0, 3, 0, 3, 0, 0, 0, 0, ENTERED_VOC, 12, 1), "{\"wp\":\"n\"}"},
@@ -1838,7 +1923,9 @@ struct EstimateWalkCounts {
 // The days of the walks, given in turn to `walker`, which holds one client's panel or panels:
 // every simulated fortnight with its rated power, then 10,000 walks of 16 to 40 days by a fixed
 // pseudo-random sequence (days at random powers and coverage, reports handled twice, days that
-// arrive late, alarms, and the panel's and the battery's settings changed on random days). The
+// arrive late, alarms, and the panel's and the battery's settings changed on random days). One
+// day in 20 of the walks has the panel at 0, 1.5, 2.9 or 3.0 V at most, so that fill days whose
+// polls read no panel voltage (under OPEN_INPUT_V) are folded too (testFillDaysNeedAVoltage()). The
 // walker is told of each: start(settings, inputs) for a new client, change(settings, inputs) when
 // its settings change, say(at, hours) for an alarm note, and day(mark, darkHours, texts) for a
 // day, with `texts` on every 4th day and the last. strip() is its panel's days so far, from which
@@ -1894,7 +1981,12 @@ static void walkEstimateDays(Walker &walker) {
         const uint16_t hours = pick(2) == 0 ? (uint16_t)0 : (uint16_t)(1U + pick(40));
         walker.say(at, hours);
       }
-      const DayMark m = walkDay(end, pick);
+      DayMark m = walkDay(end, pick);
+      if (m.maxVTenths < 154) {
+        // Of walkDay()'s 150 to 229 tenths, the lowest four, with no other pick made.
+        static const uint16_t kLow[] = {0, 15, 29, 30};
+        m.maxVTenths = kLow[m.maxVTenths - 150];
+      }
       const uint16_t dark = pick(8) == 0 ? (uint16_t)(1U + pick(40)) : (uint16_t)0;
       walker.day(m, dark, day % 4 == 3 || day + 1 == length);
     }
@@ -1985,10 +2077,12 @@ static void walkWithoutEstimates() {
 }
 
 // The walks with two servers' panels of each client, A without an estimate and B with one beside
-// it, as the server keeps it: after each day B's record is folded, the settings are read into it,
-// and its "pe" and its line are written. Their panels and what is told of them are compared after
-// each event, and each of B's events with the same event of the walks without estimates
-// (gWalkAlone).
+// it, as the server keeps it: new settings are read into B's record when they come, as a save of
+// them is (notePanelEstimateConfig()), so that another count of panels clears it before the next
+// day folds; and after each day B's record is folded, the settings are read into it (a first
+// count, as loop()'s pass reads it), and its "pe" and its line are written. Their panels and what
+// is told of them are compared after each event, and each of B's events with the same event of
+// the walks without estimates (gWalkAlone).
 struct WalkBeside {
   TwoServers s;
   EstimateWalkCounts *n;
@@ -2005,8 +2099,18 @@ struct WalkBeside {
   void change(const Settings &settings, const EstimateInputs &inputs) {
     s.settings = settings;
     s.inputs = inputs;
+    note();
   }
   const Strip &strip() const { return s.a.strip; }
+  // The settings read into B's record, and a clear by another count of panels counted.
+  void note() {
+    const unsigned daysBefore = (unsigned)s.est.harvestDays[0] + s.est.harvestDays[1] + s.est.fillDays[0] +
+                                s.est.fillDays[1];
+    noteEstimateInputs(&s.est, s.inputs);
+    const unsigned daysAfter = (unsigned)s.est.harvestDays[0] + s.est.harvestDays[1] + s.est.fillDays[0] +
+                               s.est.fillDays[1];
+    n->cleared += daysBefore > 0 && daysAfter == 0 ? 1U : 0U;
+  }
   // B's event against the same one without estimates.
   void alike(uint64_t digest, const char *what) {
     const bool same = next < gWalkAlone.size() && gWalkAlone[next] == digest;
@@ -2035,12 +2139,7 @@ struct WalkBeside {
       ++n->folded;
       n->rolled += half != 0 && halfOf(s.est.lastEnd) != half ? 1U : 0U;
     }
-    const unsigned daysBefore = (unsigned)s.est.harvestDays[0] + s.est.harvestDays[1] + s.est.fillDays[0] +
-                                s.est.fillDays[1];
-    noteEstimateInputs(&s.est, s.inputs);
-    const unsigned daysAfter = (unsigned)s.est.harvestDays[0] + s.est.harvestDays[1] + s.est.fillDays[0] +
-                               s.est.fillDays[1];
-    n->cleared += daysBefore > 0 && daysAfter == 0 ? 1U : 0U;
+    note();
     {
       JsonDocument doc;
       writeEstimateStatus(s.est, doc.to<JsonObject>());
@@ -2078,7 +2177,8 @@ struct WalkBeside {
 
 // Over every simulated fortnight and 10,000 walks of 16 to 40 days (walkEstimateDays()), two
 // servers' panels of one client are given the same days, and one keeps an estimate beside its
-// panel, folds each day into it, reads the settings into it, and writes its "pe" and its line.
+// panel, reads the settings into it when they change, folds each day into it, reads the settings
+// into it again, and writes its "pe" and its line.
 // Their panels stay the same to the byte, what is said of them begins and ends alike, and every
 // 4th day and the last their words, status and line in the file of panel days are the same: no
 // estimate writes into a panel or its days. And each event of B's, a day, what is told after it
