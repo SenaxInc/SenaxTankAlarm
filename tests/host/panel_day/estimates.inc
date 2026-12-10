@@ -59,6 +59,21 @@ static void peText(const Estimate &est, char *out, size_t size) {
   serializeJson(doc, out, size);
 }
 
+// The record's line in the file of estimates for the client "dev:1" (writeEstimateLine()), in
+// `out`: "" where it gives none.
+static void lineText(const Estimate &est, char *out, size_t size) {
+  if (writeEstimateLine("dev:1", est, out, size) == 0) {
+    out[0] = '\0';
+  }
+}
+
+// The line that the file holds of a record of "dev:1" with a panel and a battery of 12 V, no
+// figure entered, and no figure yet, whose newest day ended at `lastEnd`.
+static void noFiguresLine(uint32_t lastEnd, char *out, size_t size) {
+  CHECK(snprintf(out, size, "{\"c\":\"dev:1\",\"e\":[%lu,1,0,12],\"p\":[0,0,0,0,0,0,0,0]}\n",
+                 (unsigned long)lastEnd) > 0);
+}
+
 // A made-up client id of `length` characters: "dev:" and digits, the last of them those of `n`;
 // digits alone where "dev:" and a digit do not fit.
 static void clientIdOf(size_t length, unsigned n, char *out) {
@@ -637,9 +652,12 @@ static void testUncountedCloseDay() {
 // give, and the Voc's words say how many days it rests on. So the battery is said to fill before
 // the panel's best hours only by fill days with a voltage. A harvest day needs none: its power is
 // its best half hour, above 0 on each day read. Each day goes by its own voltage, also where one
-// fold takes several days, and the fold leaves the strip as it was.
+// fold takes several days, and the fold leaves the strip as it was. A fill day under the edge
+// leaves the Voc as it was, in the record and in its line of the file, also where it is not
+// counted for another reason (a day close after the one before it).
 static void testFillDaysNeedAVoltage() {
   char text[128];
+  char want[128];
   // The settings as read: a panel and a battery of 12 V, and no figure entered.
   const Estimate fresh = estimateOf(0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 12, 1);
   {
@@ -665,6 +683,23 @@ static void testFillDaysNeedAVoltage() {
     CHECK(estimateKinds(strip, 4) == ESTIMATE_FULL);
     CHECK(foldPanel(strip, &est));
     CHECK(sameEstimate(est, estimateOf(dayEnd(4), 0, 0, 0, 0, 1, 0, 212, 0, 1, 0, 12, 1)));
+  }
+  {
+    // The same three days with their panel at 2.9 V, under the edge: no Voc, and the record and
+    // its line keep the Voc as it was.
+    Strip strip{};
+    Estimate est = fresh;
+    CHECK(strip.add(estimateDay(dayEnd(0), kHillProfile, 1000, 205, 1199)));
+    CHECK(foldPanel(strip, &est));
+    for (int day = 1; day <= 3; ++day) {
+      CHECK(strip.add(estimateDay(dayEnd(day), kTableProfile, 600, 29)));
+      CHECK(estimateKinds(strip, (uint8_t)day) == ESTIMATE_FULL);
+      CHECK(foldPanel(strip, &est));
+    }
+    CHECK(sameEstimate(est, estimateOf(dayEnd(3), 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 12, 1)));
+    lineText(est, text, sizeof(text));
+    noFiguresLine(dayEnd(3), want, sizeof(want));
+    CHECK_TEXT(text, want);
   }
   {
     // Three sunny days on which the battery filled, alike, so that none shows it against the
@@ -742,8 +777,25 @@ static void testFillDaysNeedAVoltage() {
     CHECK(readDays(strip, 0).filledDays == 1);
   }
   {
+    // The same close day with its panel at 2.9 V, under the edge: not counted, as the newer of two
+    // close days, and no Voc either. The record keeps the Voc as it was, and so does its line.
+    Strip strip{};
+    Estimate est = fresh;
+    CHECK(strip.add(estimateDay(dayEnd(0), kTableProfile, 700, 0)));
+    CHECK(foldPanel(strip, &est));
+    const uint32_t close = dayEnd(0) + PROFILE_APART_SEC - kHourSec;
+    CHECK(strip.add(estimateDay(close, kTableProfile, 700, 29)));
+    CHECK(estimateKinds(strip, 1) == ESTIMATE_FILLED);
+    CHECK(foldPanel(strip, &est));
+    CHECK(sameEstimate(est, estimateOf(close, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 12, 1)));
+    lineText(est, text, sizeof(text));
+    noFiguresLine(close, want, sizeof(want));
+    CHECK_TEXT(text, want);
+  }
+  {
     // The edge is OPEN_INPUT_V in tenths: a day whose panel read a tenth of a volt at most is not
-    // counted, nor one that read 2.9 V, and one that read 3.0 V is.
+    // counted, nor one that read 2.9 V, and one that read 3.0 V is. The two days under the edge
+    // leave the Voc as it was (none yet), in the record and in its line of the file.
     CHECK(ESTIMATE_LEAST_VOC_TENTHS == 30 && (float)ESTIMATE_LEAST_VOC_TENTHS == OPEN_INPUT_V * 10.0f);
     Strip strip{};
     Estimate est = fresh;
@@ -752,6 +804,12 @@ static void testFillDaysNeedAVoltage() {
       CHECK(strip.add(estimateDay(dayEnd(day), kTableProfile, 700, kVolts[day])));
       CHECK(estimateKinds(strip, (uint8_t)day) == ESTIMATE_FILLED);
       CHECK(foldPanel(strip, &est));
+      if (day < 2) {
+        CHECK(sameEstimate(est, estimateOf(dayEnd(day), 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 12, 1)));
+        lineText(est, text, sizeof(text));
+        noFiguresLine(dayEnd(day), want, sizeof(want));
+        CHECK_TEXT(text, want);
+      }
     }
     CHECK(sameEstimate(est, estimateOf(dayEnd(2), 0, 0, 0, 0, 1, 0, 30, 0, 1, 0, 12, 1)));
   }
