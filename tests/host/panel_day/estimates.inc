@@ -1992,12 +1992,18 @@ static const char *toldDiffers(const ToldOf &a, const ToldOf &b) {
 }
 
 // The walks read a client's settings for its estimate through walkInputsOf(), which counts its
-// calls: testEstimatesTellNothing() holds that the walks without estimates make none.
+// calls: testEstimatesTellNothing() holds that the walks without estimates make none. After it the
+// name estimateInputsOf does not compile, to the end of this file, so that no walk reads them in
+// another way; nor does the name Estimate, to the end of walkWithoutEstimates(), so that
+// walkConfig(), walkEstimateDays() and the walks without estimates (WalkAlone) hold no record of
+// an estimate to fold, show or write.
 static unsigned long gWalkInputsRead = 0;
 static EstimateInputs walkInputsOf(JsonVariantConst config) {
   ++gWalkInputsRead;
   return estimateInputsOf(config);
 }
+#define estimateInputsOf walks_read_the_settings_only_through_walkInputsOf
+#define Estimate no_record_in_the_walks_without_estimates
 
 // Whether `in` is all 0, as the walks without estimates are given it.
 static bool noInputs(const EstimateInputs &in) {
@@ -2009,8 +2015,8 @@ static bool noInputs(const EstimateInputs &in) {
 // A client's config for the walks: a panel with or without its rated power, its count and its Voc,
 // and a battery or none, each at random, as the server keeps it; and what the server reads of it
 // for the panel's rules, and for its estimate where the walker keeps one (its flag `kEstimates`).
-// A walker without an estimate is given inputs of all 0, read from nothing: no estimate function
-// is called for it. estimateInputsOf() makes no pick, so the walks' days and settings are the same
+// A walker without an estimate is given inputs of all 0, read from nothing: walkInputsOf() is not
+// called for it. estimateInputsOf() makes no pick, so the walks' days and settings are the same
 // either way.
 template <bool kEstimates, typename Pick>
 static void walkConfig(Pick &pick, Settings *settings, EstimateInputs *inputs) {
@@ -2053,15 +2059,6 @@ static void walkConfig(Pick &pick, Settings *settings, EstimateInputs *inputs) {
   }
 }
 
-// Two servers' panels of one client, A without an estimate and B with one beside it.
-struct TwoServers {
-  ClientPanel a;
-  ClientPanel b;
-  Estimate est;
-  Settings settings;
-  EstimateInputs inputs;
-};
-
 struct EstimateWalkCounts {
   unsigned long days;
   unsigned long folded;     // days on which B's record moved on
@@ -2086,7 +2083,7 @@ struct EstimateWalkCounts {
 // day, with `texts` on every 4th day and the last. strip() is its panel's days so far, from which
 // the walks take the days that come again. The inputs of an estimate are read only for a walker
 // whose `kEstimates` is true (walkConfig()): one without an estimate (WalkAlone) is given inputs
-// of all 0, the fortnights' too, and so the walks call no estimate function for it.
+// of all 0, the fortnights' too, and so the walks read no settings for an estimate for it.
 template <typename Walker>
 static void walkEstimateDays(Walker &walker) {
   // The fortnights, with their rated powers.
@@ -2186,8 +2183,9 @@ static uint64_t toldDigest(const ToldOf &told) {
 // The walks with one server's panel of each client and no estimate, a digest of each event in
 // turn: of each alarm note's answer, of each day (dayDigest()), and of what is told of the panel
 // after it on the days of `texts` (toldDigest()). The first pass of testEstimatesTellNothing(). It
-// calls no estimate function: with `kEstimates` false the walks read no inputs of an estimate for
-// it and give it inputs of all 0 (walkConfig()), and it counts any it is given that are not.
+// holds no record of an estimate (the name Estimate does not compile here: see walkInputsOf()).
+// With `kEstimates` false the walks read no inputs of an estimate for it and give it inputs of all
+// 0 (walkConfig()), and it counts any it is given that are not.
 struct WalkAlone {
   static const bool kEstimates = false;
   ClientPanel panel;
@@ -2232,9 +2230,10 @@ static unsigned long gWalkAloneInputsGiven = 0;
 
 // The first pass of testEstimatesTellNothing(), which main() runs before anything else, so that
 // no estimate code has run in this process yet: whatever an estimate might leave in memory that
-// the panels' code reads (a static or a cache) is not there. Nor does it run any itself: its
-// walker reads no estimate inputs (walkInputsOf() counts each read) and is given none, which
-// testEstimatesTellNothing() checks.
+// the panels' code reads (a static or a cache) is not there. Nor does it fold, show or write an
+// estimate itself: it holds no record of one (the name Estimate does not compile here, see
+// walkInputsOf()), and its walker reads no estimate inputs (walkInputsOf() counts each read) and
+// is given none, which testEstimatesTellNothing() checks.
 static void walkWithoutEstimates() {
   static ToldOf told;
   gWalkAloneFirst = gChecks == 0;
@@ -2250,14 +2249,25 @@ static void walkWithoutEstimates() {
   gWalkAloneInputsRead = gWalkInputsRead - read;
   gWalkAloneInputsGiven = walker.given;
 }
+#undef Estimate
+
+// Two servers' panels of one client, A without an estimate and B with one beside it.
+struct TwoServers {
+  ClientPanel a;
+  ClientPanel b;
+  Estimate est;
+  Settings settings;
+  EstimateInputs inputs;
+};
 
 // The walks with two servers' panels of each client, A without an estimate and B with one beside
 // it, as the server keeps it: new settings are read into B's record when they come, as a save of
-// them is (notePanelEstimateConfig()), so that another count of panels clears it before the next
-// day folds; and after each day B's record is folded, the settings are read into it (a first
-// count, as loop()'s pass reads it), and its "pe" and its line are written. Their panels and what
-// is told of them are compared after each event, and each of B's events with the same event of
-// the walks without estimates (gWalkAlone).
+// them is (notePanelEstimateConfig(), but for its move of lastEnd past the days before the save,
+// which no panel sees), so that another count of panels clears it before the next day folds; and
+// after each day B's record is folded, the settings are read into it (a first count, as loop()'s
+// pass reads it), and its "pe" and its line are written. Their panels and what is told of them
+// are compared after each event, and each of B's events with the same event of the walks without
+// estimates (gWalkAlone).
 struct WalkBeside {
   static const bool kEstimates = true;
   TwoServers s;
@@ -2361,8 +2371,8 @@ struct WalkBeside {
 // or an alarm note's answer, is the same as in the walks that main() ran before any estimate code
 // (walkWithoutEstimates()), by its digest: no estimate reaches a panel through memory that both
 // servers' panels read either, as a static or a cache would be, which would change A as it
-// changed B. That first pass calls no estimate function: it reads no estimate inputs, and its
-// walker is given none (WalkAlone).
+// changed B. That first pass holds no record of an estimate (it does not compile with one), it
+// reads no estimate inputs, and its walker is given none (WalkAlone).
 static void testEstimatesTellNothing() {
   static ToldOf toldA;
   static ToldOf toldB;
@@ -2397,3 +2407,4 @@ static void testEstimatesTellNothing() {
          counts.days, counts.folded, counts.power, counts.voc, counts.fillsFirst, counts.rolled, counts.cleared,
          counts.lines, counts.told, counts.alone - walker.otherwise, walker.otherwise);
 }
+#undef estimateInputsOf
