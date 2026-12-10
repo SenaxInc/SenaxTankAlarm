@@ -6,7 +6,8 @@
 // The function is read from the sketch, so the test covers what the page runs. It is fed the
 // object that panelday::writeStatus() writes for each client (TankAlarm_PanelDay.h), in the
 // forms that tests/host/panel_day checks that function to write: of the panel, and of its
-// battery and the site's use. The page's own escapeHtml() and formatEpoch() are replaced by plain
+// battery and the site's use; and beside it the panel's estimates ("pe",
+// panelday::writeEstimateStatus()). The page's own escapeHtml() and formatEpoch() are replaced by plain
 // ones, and the clock (Date.now()) is the test's. The badge writes some of the header's figures
 // out on its own, which a static_assert in the sketch pins: the test holds that static_assert to
 // the badge's figures and to the header's values.
@@ -64,6 +65,10 @@ function loadBadge() {
   // The page shows a client's badges side by side, and hands each the client.
   if (PAGE.split('${panelBadge(client)}').length !== 2) throw new Error('the page does not show panelBadge(client) once');
   if (PAGE.split('pan:c.pan||null').length !== 3) throw new Error('the page does not hand "pan" on to the client in both places');
+  // And the panel's estimates with it (o11).
+  if (PAGE.split('pan:c.pan||null,pe:c.pe||null').length !== 3) {
+    throw new Error('the page does not hand "pe" on to the client in both places');
+  }
   return lines[0];
 }
 
@@ -844,8 +849,10 @@ function headerFigure(name) {
 
 // The figures, as the badge writes them: in its words a day without sun had "under half an hour"
 // of sun, a day not judged was covered by "under 20 hours" of readings, the best half hour is a
-// power given "for half an hour", and the use is measured with "readings on 3 days of the last
-// week"; in its script, a badge is old after 172800 s, and it reads the bits 1, 32 and 64 of "vd".
+// power given "for half an hour", the use is measured with "readings on 3 days of the last
+// week", and an estimate of the panel's power or Voc "takes 3 clear days" or 3 days on which the
+// battery fills; in its script, a badge is old after 172800 s, and it reads the bits 1, 32 and 64
+// of "vd".
 const BADGE = loadBadge();
 const WRITTEN = {
   DARK_DAY_SUN_MIN: ['Under half an hour of sun', 30],
@@ -856,11 +863,14 @@ const WRITTEN = {
   VERDICT_WEAK: ['(p.vd&1)', 1],
   VERDICT_BACKUP: ['p.vd&64', 64],
   VERDICT_MARGIN: ['!(p.vd&32)', 32],
+  ESTIMATE_PANEL_DAYS: ['that takes 3 clear days', 3],
 };
 for (const name of Object.keys(WRITTEN)) {
   checkEq('(m) the badge writes ' + JSON.stringify(WRITTEN[name][0]), BADGE.includes(WRITTEN[name][0]), true);
 }
 checkEq('(m) the badge writes 172800 s for the newest day as well', BADGE.includes('now-p.day>172800'), true);
+checkEq('(m) the badge writes the days of an estimate of the Voc as well',
+        BADGE.includes('that takes ' + headerFigure('ESTIMATE_PANEL_DAYS') + ' days on which the battery fills'), true);
 
 const ASSERTS = [...TEXT.matchAll(/static_assert\(([^;]*?),\s*"([^"]*)"\);/g)]
   .filter(m => m[2].includes('panelBadge()'));
@@ -921,6 +931,98 @@ checkBadge('(n) OK', badge, verdictPan({ st: 'ok', pk: 111, lbl: 140 }), 'Panel 
            OK_DAY + TWO_BEST + FIGURES);
 // Nothing that the badge writes of its own calls a power the label's.
 checkEq('(n) the badge says "label" nowhere', /label/i.test(BADGE.replace(/\blbl\b/g, '')), false);
+
+// ---------------------------------------------------------------------------
+// (o) the panel's estimates ("pe"), after all else that the badge says
+// ---------------------------------------------------------------------------
+
+// Where a client's settings give neither the panel's rated power nor its open-circuit voltage, the
+// server estimates them from the panel's days and writes them beside the badge, in the forms that
+// tests/host/panel_day checks panelday::writeEstimateStatus() to write:
+// "p" is the best half hour that went into the battery (in tenths of a watt), its current (in
+// tenths of an amp, 0 without a battery of 12 or 24 V) and the clear days it rests on; "o" is the
+// panel's highest voltage on the days the battery filled whose polls read it, 3.0 V or more (in
+// tenths of a volt), and those days;
+// "wp" and "wo" say why there is no "p" or no "o" yet. The badge gives them after every sentence
+// of its own and of the server's, the power first.
+function checkBadgePe(name, pan, pe, label, colour, details) {
+  const got = parts(badge({ uid: 'dev:1', pan: pan, pe: pe }));
+  checkEq(name + ': label', got && got.label, label);
+  checkEq(name + ': colour', got && got.colour, colour);
+  checkEq(name + ': details', got && got.details, details);
+}
+const PE_PAN = { st: 'ok', at: RECENT, day: RECENT, sun: 829, v: 19.2, w: 54.9 };
+const PE_OK = 'Sun on the solar panel for 13.8 h in its last day.' + FIGURES;
+const PE_POWER = ' Estimated from 23 clear days: about 52 W went into the battery for half an hour at its best' +
+                 ' (about 3.9 A). This is not the panel\'s rated power: enter the rated power printed on the panel.';
+const PE_VOC = ' Estimated from 52 days the battery filled: the panel\'s open-circuit voltage is about 21 V.';
+const PE_NO_POWER_YET = ' Its power is not estimated yet: that takes 3 clear days on which the battery takes all the' +
+                        ' panel gives.';
+const PE_NO_VOC_YET = ' Its open-circuit voltage is not estimated yet: that takes 3 days on which the battery fills.';
+const PE_BOTH = { p: [521, 39, 23], o: [209, 52] };
+
+checkBadgePe('(o1) the power and the Voc', PE_PAN, PE_BOTH, 'Panel OK', 'var(--ok)', PE_OK + PE_POWER + PE_VOC);
+checkBadgePe('(o2) the power without its current', PE_PAN, { p: [521, 0, 23] }, 'Panel OK', 'var(--ok)',
+             PE_OK + ' Estimated from 23 clear days: about 52 W went into the battery for half an hour at its best.' +
+             ' This is not the panel\'s rated power: enter the rated power printed on the panel.');
+checkBadgePe('(o3) a battery that fills first', PE_PAN, { wp: 'f', o: [214, 41] }, 'Panel OK', 'var(--ok)',
+             PE_OK + ' Its power is not estimated: the battery fills before the panel\'s best hours.' +
+             ' Estimated from 41 days the battery filled: the panel\'s open-circuit voltage is about 21 V.');
+checkBadgePe('(o4) neither yet', PE_PAN, { wp: 'n', wo: 'n' }, 'Panel OK', 'var(--ok)',
+             PE_OK + PE_NO_POWER_YET + PE_NO_VOC_YET);
+checkBadgePe('(o5) the Voc alone (the rated power entered)', PE_PAN, { o: [212, 4] }, 'Panel OK', 'var(--ok)',
+             PE_OK + ' Estimated from 4 days the battery filled: the panel\'s open-circuit voltage is about 21 V.');
+
+// What a later server may add (other keys, more elements, other words of "wp" and "wo") changes
+// nothing.
+checkEq('(o6) keys and elements the badge does not know',
+        badge({ uid: 'dev:1', pan: PE_PAN, pe: { p: [521, 39, 23, 7], o: [209, 52, 1], b: [1, 2], wb: 'n', n: 3, zz: true } }),
+        badge({ uid: 'dev:1', pan: PE_PAN, pe: PE_BOTH }));
+checkEq('(o6) words of "wp" and "wo" the badge does not know',
+        badge({ uid: 'dev:1', pan: PE_PAN, pe: { wp: 'x', wo: 'x' } }), badge({ uid: 'dev:1', pan: PE_PAN, pe: {} }));
+checkEq('(o6) and those add nothing', parts(badge({ uid: 'dev:1', pan: PE_PAN, pe: { wp: 'x', wo: 'x' } })).details, PE_OK);
+
+// Without "pe" the badge is what it was.
+const PE_STALE = { st: 'ok', at: NOW - 172801, day: NOW - 172801, sun: 829, v: 19.2, w: 54.9 };
+for (const [name, pan] of [['OK', PE_PAN], ['weak', verdictPan(WEAK)], ['no recent day', PE_STALE]]) {
+  const without = badge({ uid: 'dev:1', pan: pan });
+  checkEq('(o7) ' + name + ', "pe" undefined', badge({ uid: 'dev:1', pan: pan, pe: undefined }), without);
+  checkEq('(o7) ' + name + ', "pe" null', badge({ uid: 'dev:1', pan: pan, pe: null }), without);
+}
+
+// An old badge says that it is old, and then the estimates.
+checkBadgePe('(o8) no recent day', PE_STALE, PE_BOTH, 'Panel: no recent day', 'var(--muted)',
+             'Nothing heard of the solar panel since T' + (NOW - 172801) + '. Before that: Panel OK.' + PE_POWER + PE_VOC);
+
+// No badge, no estimate.
+checkEq('(o9) "pe" without "pan"', badge({ uid: 'dev:1', pe: PE_BOTH }), '');
+checkEq('(o9) "pe" with "pan" null', badge({ uid: 'dev:1', pan: null, pe: PE_BOTH }), '');
+
+// The figures, to whole watts and volts and tenths of an amp, halves up.
+checkBadgePe('(o10) 52.5 W and 4.0 A', PE_PAN, { p: [525, 40, 3], wo: 'n' }, 'Panel OK', 'var(--ok)',
+             PE_OK + ' Estimated from 3 clear days: about 53 W went into the battery for half an hour at its best' +
+             ' (about 4.0 A). This is not the panel\'s rated power: enter the rated power printed on the panel.' +
+             PE_NO_VOC_YET);
+checkBadgePe('(o10) 52.4 W and 20.5 V', PE_PAN, { p: [524, 39, 3], o: [205, 3] }, 'Panel OK', 'var(--ok)',
+             PE_OK + ' Estimated from 3 clear days: about 52 W went into the battery for half an hour at its best' +
+             ' (about 3.9 A). This is not the panel\'s rated power: enter the rated power printed on the panel.' +
+             ' Estimated from 3 days the battery filled: the panel\'s open-circuit voltage is about 21 V.');
+checkBadgePe('(o10) 20.4 V', PE_PAN, { wp: 'n', o: [204, 3] }, 'Panel OK', 'var(--ok)',
+             PE_OK + PE_NO_POWER_YET +
+             ' Estimated from 3 days the battery filled: the panel\'s open-circuit voltage is about 20 V.');
+
+// The server gives the power from a tenth of a watt: under half a watt the badge says about 0 W,
+// with no current (under a tenth of an amp), which is what a panel that has failed gave at its
+// best on its clear days; at half a watt it says about 1 W.
+for (const tenths of [1, 4]) {
+  checkBadgePe('(o12) ' + tenths / 10 + ' W', PE_PAN, { p: [tenths, 0, 3], wo: 'n' }, 'Panel OK', 'var(--ok)',
+               PE_OK + ' Estimated from 3 clear days: about 0 W went into the battery for half an hour at its' +
+               ' best. This is not the panel\'s rated power: enter the rated power printed on the panel.' +
+               PE_NO_VOC_YET);
+}
+checkBadgePe('(o12) 0.5 W', PE_PAN, { p: [5, 0, 3], wo: 'n' }, 'Panel OK', 'var(--ok)',
+             PE_OK + ' Estimated from 3 clear days: about 1 W went into the battery for half an hour at its best.' +
+             ' This is not the panel\'s rated power: enter the rated power printed on the panel.' + PE_NO_VOC_YET);
 
 console.log('panel_badge: ' + checks + ' checks, ' + failures + ' failures');
 process.exit(failures === 0 ? 0 : 1);

@@ -265,6 +265,7 @@
 #ifndef TANKALARM_PANEL_DAY_H
 #define TANKALARM_PANEL_DAY_H
 
+#include <ctype.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -4844,6 +4845,690 @@ inline void describeVerdictAlert(const ClientPanel &panel, uint8_t verdict, cons
   if (!fits(written, size)) {
     snprintf(out, size, "%s: %s", site, said);
   }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Estimates of a panel's figures where none are entered
+// ---------------------------------------------------------------------------------------------
+//
+// Where a client's settings enter no rated power or no Voc for its panel, the site page gives
+// what the days held measured in their place, and says that it is an estimate and what it rests
+// on: the best half hour that went into the battery on a harvest day (a clear day on which the
+// battery took all the panel gave from morning to evening), the current into the battery at that
+// power, and the highest panel voltage of a fill day (a day on which the charger held the panel
+// back), for its Voc. A fill day whose polls read no panel voltage has none to give, and is not
+// counted: one under OPEN_INPUT_V, as a panel input with nothing behind it reads, is taken as
+// none. A harvest day's best half hour is always measured (the day is read), so the power is
+// shown from a tenth of a watt: under half a watt at best on the days counted, the page says about
+// 0 W, as for a panel that has failed, or one whose days counted were all dim (a clear day is
+// clear beside the other days of its strip, so days under snow can be such days). The power is
+// what reached the battery, not the panel's rated power: it is below that by what the charger and
+// the wires lose, and by the heat and the sun's angle. A site whose battery fills before the
+// panel's best hours has no harvest day, and the page then says so in place of the power.
+//
+// The server keeps a record of each client (Estimate) and folds each day of its strip into it
+// once (foldPanel()). The record holds two calendar half-years, so that the figures of the best
+// season outlast the dull one after it, and it is kept in a file of its own (writeEstimateHead(),
+// writeEstimateLine()). Nothing that judges the panel or the battery reads it, nor does anything
+// that tells of them (a status, a text, an email or a line of the daily email) or the file of
+// panel days, and it never enters a client's settings.
+
+// The kinds of day that a record counts (estimateKinds()), as bits: a harvest day, as readDays()
+// counts its harvestDays; a whole day that shows the battery filling, as it counts fullDays; and a
+// sunny day that fell from its best, as it counts filledDays. A harvest day gives the power, and
+// the other two are fill days, which give the Voc where their polls read a panel voltage
+// (foldPanel()). No day is both a harvest day and a fill day: a harvest day is of the shape of one
+// that the battery took all of from morning to evening (DayShape::allDay), and a fill day is not.
+static const uint8_t ESTIMATE_HARVEST = 1;
+static const uint8_t ESTIMATE_FULL = 2;
+static const uint8_t ESTIMATE_FILLED = 4;
+// The figures of the panel that a client's settings enter, as bits (estimateInputsOf()): its
+// "watts" and its "voc", each where it is a number above 0. An entered figure hides its estimate
+// at once: the watts hide the power and the current, and the Voc hides the Voc.
+static const uint8_t ENTERED_WATTS = 1;
+static const uint8_t ENTERED_VOC = 2;
+// The power and the current are shown once the two half-years hold this many harvest days
+// between them, with a best half hour above 0, and the Voc once they hold this many fill days,
+// with a Voc of ESTIMATE_LEAST_VOC_TENTHS (below) or more (writeEstimateStatus()).
+static const uint8_t ESTIMATE_PANEL_DAYS = 3;
+// A fill day's polls read the panel's voltage where its highest is this many tenths of a volt or
+// more: OPEN_INPUT_V, under which a panel input is taken to have nothing behind it. A fill day
+// under it gives no Voc and is not counted (foldPanel()), and the page is given no Voc under it.
+// The power has no such edge: a harvest day is read (daysRead()), so its best half hour was
+// measured, and the page is given it from a tenth of a watt.
+static const uint16_t ESTIMATE_LEAST_VOC_TENTHS = 30;
+// Until the power is shown the page gives its reason: the battery fills before the panel's best
+// hours, where the fill days are ESTIMATE_PANEL_DAYS or more and at least this many times the
+// harvest days, and otherwise that there are not enough days yet. The fill days are those that
+// the record counts, whose polls read a panel voltage (foldPanel()).
+static const uint8_t ESTIMATE_FILLS_PER_HARVEST = 2;
+
+// A client's estimate, which the server keeps beside its panel in its table, and not in the
+// ClientPanel, so that nothing that reads a ClientPanel sees it. [0] is the half-year of lastEnd
+// (halfOf()) and [1] the half-year before it: each holds what the days folded in it gave.
+struct Estimate {
+  uint32_t lastEnd;        // the end of the newest day folded, UTC seconds; 0 before any. A save of
+                           // the settings that enters another count of panels moves it on: to a
+                           // day past the time of the save where the server's clock is set, or to
+                           // the strip's newest day where that is later, as while the clock is not
+                           // set (notePanelEstimateConfig())
+  uint16_t pkTenths[2];    // the best half hour of a harvest day (DayMark::peakWTenths), tenths of a watt
+  uint16_t vocTenths[2];   // the highest panel voltage of a fill day (DayMark::maxVTenths), tenths of a volt
+  uint8_t harvestDays[2];  // the harvest days counted, 255 at the most
+  uint8_t fillDays[2];     // the fill days counted, those whose polls read a panel voltage, 255 at the most
+  uint8_t count;           // the last count of panels that the settings entered, 1 to PANELS_MAX: 0 until
+                           // one is entered, and kept when it is taken away (noteEstimateInputs())
+  uint8_t entered;         // ENTERED_WATTS and ENTERED_VOC, as the settings were last read
+  uint8_t volts;           // the battery's nominal voltage as the settings were last read: 12, 24 or 0
+  uint8_t known;           // in RAM only, never in the file: 1 once the settings were read since the start
+                           // or the last restore
+};
+static_assert(sizeof(Estimate) == 20, "a panel estimate takes 20 bytes of each PanelClient");
+
+// What a client's settings give its estimate (estimateInputsOf(), noteEstimateInputs()).
+struct EstimateInputs {
+  uint8_t count;    // 1 to PANELS_MAX, or 0 when none is entered
+  uint8_t entered;  // ENTERED_WATTS and ENTERED_VOC
+  uint8_t volts;    // readSettings()'s nominalV: 12, 24 or 0
+};
+
+// The calendar half-year of a time in UTC seconds: (year - 2020) x 2, and 1 more from 1 July on.
+// 0 for a time that is not one (isTime()), and 1 to 153 for one that is.
+inline uint8_t halfOf(uint32_t t) {
+  if (!isTime((double)t)) {
+    return 0;
+  }
+  // The date by the Gregorian calendar, counted in eras of 400 years that begin on 1 March (the
+  // civil_from_days() of Howard Hinnant's date algorithms): a year there runs from March to
+  // February, so that a leap day is the last day of its year, and January and February then go
+  // back to the year that they are named by.
+  const int32_t z = (int32_t)(t / 86400UL) + 719468;
+  const int32_t era = z / 146097;
+  const uint32_t doe = (uint32_t)(z - era * 146097);
+  const uint32_t yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+  const uint32_t doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+  const uint32_t mp = (5 * doy + 2) / 153;
+  const uint32_t month = mp < 10 ? mp + 3 : mp - 9;
+  const int32_t year = (int32_t)yoe + era * 400 + (month <= 2 ? 1 : 0);
+  return (uint8_t)((year - 2020) * 2 + (month >= 7 ? 1 : 0));
+}
+
+// The best half hour of the days read (`read`, daysRead()), in tenths of a watt, as readDays()
+// takes it (Reading::bestWTenths). 0 without a day read.
+inline uint16_t bestReadTenths(const Strip &strip, uint16_t read) {
+  uint16_t best = 0;
+  for (uint8_t i = 0; i < strip.size(); ++i) {
+    if (isRead(read, i) && strip.at(i).peakWTenths > best) {
+      best = strip.at(i).peakWTenths;
+    }
+  }
+  return best;
+}
+
+// The kinds of day i of the strip (ESTIMATE_HARVEST, ESTIMATE_FULL, ESTIMATE_FILLED) by
+// readDays()'s tests, against the strip as it is now, but without its test against the rated
+// power: an estimate must not rest on the figure that it may stand in for. `read`, `bestTenths`
+// and `envelope` are the strip's daysRead(), bestReadTenths() and powerEnvelope(). 0 for a day
+// that is not read, and for an i past the strip's end.
+inline uint8_t estimateKindsOf(const Strip &strip, uint8_t i, uint16_t read, uint16_t bestTenths,
+                               const uint32_t *envelope) {
+  if (i >= strip.size() || !isRead(read, i)) {
+    return 0;
+  }
+  const DayMark &m = strip.at(i);
+  const uint32_t newestEnd = strip.newest()->end;
+  const DayShape shape = shapeOf(m);
+  uint8_t kinds = 0;
+  // The day shows the battery filling, as readDays() counts its fullDays, whatever its level.
+  if (newestEnd - m.end <= SMALL_WINDOW_SEC && shape.kind == SHAPE_WHOLE && !shape.allDay &&
+      fillShown(m, envelope)) {
+    kinds = (uint8_t)(kinds | ESTIMATE_FULL);
+  }
+  // The day is a sunny day, as readDays() counts its sunny days: a harvest day, or one that fell
+  // from its best (filledDays).
+  if (newestEnd - m.end <= USUAL_WINDOW_SEC && judged(m) && shape.kind == SHAPE_WHOLE &&
+      (uint32_t)m.peakWTenths * 100UL >= (uint32_t)bestTenths * SUNNY_PERCENT) {
+    if (shape.allDay) {
+      kinds = (uint8_t)(kinds | ESTIMATE_HARVEST);
+    } else if (fellFromBest(m)) {
+      kinds = (uint8_t)(kinds | ESTIMATE_FILLED);
+    }
+  }
+  return kinds;
+}
+
+// estimateKindsOf() of day i, with what it needs read from the strip.
+inline uint8_t estimateKinds(const Strip &strip, uint8_t i) {
+  const uint16_t read = daysRead(strip);
+  uint32_t envelope[SLOTS];
+  powerEnvelope(strip, read, envelope);
+  return estimateKindsOf(strip, i, read, bestReadTenths(strip, read), envelope);
+}
+
+// Moves the record's half-years on to `half` (halfOf()): to the next one, [0] goes into [1] and
+// [0] is cleared, and further on both are cleared, as a half-year skipped has nothing to give.
+// Nothing changes for a `half` that is not later than lastEnd's, nor for a record without a day.
+// lastEnd stays where it is: whoever moves the halves on moves it.
+inline void rollHalves(Estimate *est, uint8_t half) {
+  const uint8_t cur = halfOf(est->lastEnd);
+  if (cur == 0 || half <= cur) {
+    return;
+  }
+  const bool next = half == cur + 1;
+  est->pkTenths[1] = next ? est->pkTenths[0] : (uint16_t)0;
+  est->vocTenths[1] = next ? est->vocTenths[0] : (uint16_t)0;
+  est->harvestDays[1] = next ? est->harvestDays[0] : (uint8_t)0;
+  est->fillDays[1] = next ? est->fillDays[0] : (uint8_t)0;
+  est->pkTenths[0] = 0;
+  est->vocTenths[0] = 0;
+  est->harvestDays[0] = 0;
+  est->fillDays[0] = 0;
+}
+
+// Folds into the record each day of the strip that ended after its lastEnd, the oldest first, and
+// moves lastEnd to it. So a day is folded once: one that takes the place of a day with the same
+// end is not folded again, and a day that arrives late, older than lastEnd, is never folded. A
+// harvest day can raise the power of its half-year and is counted there, and a fill day does the
+// same for the Voc where its polls read a panel voltage (maxVTenths ESTIMATE_LEAST_VOC_TENTHS or
+// more: under OPEN_INPUT_V the input has nothing behind it). A fill day that read none still shows
+// the battery filling, as readDays() counts it, but it has no voltage to give, and the Voc's words
+// say how many days it rests on: it is folded as a day of no kind. So the battery is said to fill
+// before the panel's best hours (writeEstimateStatus()) by the fill days with a voltage alone: a
+// count of all fill days beside theirs would make the record longer than its 20 bytes, and the
+// file at its widest longer than a restore takes (testEstimateFileBound()). The power needs no
+// such test: a harvest day is read (daysRead()), and so has a best half hour above 0. Each day is
+// classed against the strip as it is at the fold (estimateKindsOf()), as readDays() would count it
+// then. A day that ended less than PROFILE_APART_SEC after lastEnd, the end of the day folded
+// before it, raises the figures but is not counted. Of two such days with a profile readDays()
+// reads only the newer, and the record counts the pair once, or not at all where the older one is
+// not counted (it is of no kind, or a fill day without a voltage). A day without a profile is not
+// read, and readDays() counts a day that ended close after it, where the record does not. Either
+// way the record has a day less, and never one twice: the day at lastEnd is taken as it was
+// folded, whatever the strip holds of it now, as a report handled again can take a day's profile
+// away after the day was counted. lastEnd can also be a day past the time of a save of the settings
+// that entered another count of panels (Estimate::lastEnd): a day that ends less than
+// PROFILE_APART_SEC after it raises the figures and is not counted either. True when lastEnd moved.
+inline bool foldPanel(const Strip &strip, Estimate *est) {
+  const uint32_t was = est->lastEnd;
+  // The classes read the strip once: each day is classed against the strip as it is now, also
+  // when a restart has several days to catch up on.
+  const uint16_t read = daysRead(strip);
+  const uint16_t best = bestReadTenths(strip, read);
+  uint32_t envelope[SLOTS];
+  powerEnvelope(strip, read, envelope);
+  for (uint8_t i = 0; i < strip.size(); ++i) {
+    const DayMark &m = strip.at(i);
+    if (!isTime((double)m.end) || m.end <= est->lastEnd) {
+      continue;
+    }
+    rollHalves(est, halfOf(m.end));
+    // Of a pair of close days the newer one is not counted (see above): a day less where the
+    // older one was not counted, and never one twice.
+    const bool counted = est->lastEnd == 0 || m.end - est->lastEnd >= PROFILE_APART_SEC;
+    const uint8_t kinds = estimateKindsOf(strip, i, read, best, envelope);
+    if ((kinds & ESTIMATE_HARVEST) != 0) {
+      if (m.peakWTenths > est->pkTenths[0]) {
+        est->pkTenths[0] = m.peakWTenths;
+      }
+      if (counted && est->harvestDays[0] < 255) {
+        ++est->harvestDays[0];
+      }
+    }
+    if ((kinds & (ESTIMATE_FULL | ESTIMATE_FILLED)) != 0 && m.maxVTenths >= ESTIMATE_LEAST_VOC_TENTHS) {
+      if (m.maxVTenths > est->vocTenths[0]) {
+        est->vocTenths[0] = m.maxVTenths;
+      }
+      if (counted && est->fillDays[0] < 255) {
+        ++est->fillDays[0];
+      }
+    }
+    est->lastEnd = m.end;
+  }
+  return est->lastEnd != was;
+}
+
+// What a client's config, as the server keeps it, gives its estimate: which of the panel's
+// figures are entered ("solarPanel"'s "watts" and "voc", each where it is a number above 0,
+// whatever labelWatts() makes of the watts), the count of panels ("count", a whole number from 1
+// to PANELS_MAX; 0 for none or any other) and the battery's nominal voltage (readSettings()).
+inline EstimateInputs estimateInputsOf(JsonVariantConst config) {
+  EstimateInputs in;
+  memset(&in, 0, sizeof(in));
+  JsonVariantConst panel = config["solarPanel"];
+  JsonVariantConst watts = panel["watts"];
+  if (watts.is<float>() && watts.as<float>() > 0.0f) {
+    in.entered = (uint8_t)(in.entered | ENTERED_WATTS);
+  }
+  JsonVariantConst voc = panel["voc"];
+  if (voc.is<float>() && voc.as<float>() > 0.0f) {
+    in.entered = (uint8_t)(in.entered | ENTERED_VOC);
+  }
+  JsonVariantConst count = panel["count"];
+  if (count.is<uint8_t>() && count.as<uint8_t>() >= 1 && count.as<uint8_t>() <= PANELS_MAX) {
+    in.count = count.as<uint8_t>();
+  }
+  in.volts = readSettings(config).nominalV;
+  return in;
+}
+
+// Whether the settings read now enter another count of panels than the record's: both counts
+// entered (not 0), and not the same. The record's figures are then of other panels, and
+// noteEstimateInputs() clears them. A count of 0 (none entered) is never another count, and nor
+// is a first count entered: it is of the panels that gave the figures. The server asks it before
+// it takes the settings, to have the clear written: at once at a save of the settings, where it
+// also moves lastEnd on (Estimate::lastEnd), and soon where it reads them at a start or after a
+// restore.
+inline bool estimateOtherPanels(const Estimate &est, const EstimateInputs &in) {
+  return in.count != 0 && est.count != 0 && in.count != est.count;
+}
+
+// Takes the settings read now into the record. Another count of panels (estimateOtherPanels())
+// clears both half-years, as their figures are of other panels, and lastEnd stays (at a save of
+// the settings the server has moved it on first), so that the next day is folded into a clean
+// record. A count of 0 (none entered) never clears the record and never takes the place of one,
+// and a first count entered clears nothing. Sets `known`. True when anything but `known` changed.
+inline bool noteEstimateInputs(Estimate *est, const EstimateInputs &in) {
+  bool changed = false;
+  if (estimateOtherPanels(*est, in)) {
+    memset(est->pkTenths, 0, sizeof(est->pkTenths));
+    memset(est->vocTenths, 0, sizeof(est->vocTenths));
+    memset(est->harvestDays, 0, sizeof(est->harvestDays));
+    memset(est->fillDays, 0, sizeof(est->fillDays));
+    changed = true;
+  }
+  if (in.count != 0 && in.count != est->count) {
+    est->count = in.count;
+    changed = true;
+  }
+  if (in.entered != est->entered) {
+    est->entered = in.entered;
+    changed = true;
+  }
+  if (in.volts != est->volts) {
+    est->volts = in.volts;
+    changed = true;
+  }
+  est->known = 1;
+  return changed;
+}
+
+// Whether the record has anything for the page: the settings were read since the start or the
+// last restore, it has a lastEnd (a day was folded, or a save of another count of panels moved it
+// on), and not both the rated power and the Voc are entered.
+inline bool estimateSays(const Estimate &est) {
+  return est.known != 0 && est.lastEnd != 0 &&
+         (est.entered & (ENTERED_WATTS | ENTERED_VOC)) != (ENTERED_WATTS | ENTERED_VOC);
+}
+
+// The current into the battery at a power of `pkTenths` (tenths of a watt), in tenths of an amp,
+// rounded down: the power over 13.2 V for each 12 V of the battery's nominal voltage. 0 without a
+// nominal voltage of 12 or 24.
+inline uint16_t estimateAmpsTenths(uint16_t pkTenths, uint8_t volts) {
+  if (volts != 12 && volts != 24) {
+    return 0;
+  }
+  return (uint16_t)((uint32_t)pkTenths * 120UL / (132UL * volts));
+}
+
+// The record as the site page reads it (the server's "pe" of a client):
+//   "p"   the best half hour of the two half-years in tenths of a watt, its current into the
+//         battery in tenths of an amp (estimateAmpsTenths()) and the harvest days of both, once
+//         they are ESTIMATE_PANEL_DAYS or more and that half hour is above 0 (a tenth of a watt
+//         or more);
+//   "wp"  without "p": "f" where the battery fills before the panel's best hours (fill days
+//         ESTIMATE_PANEL_DAYS or more, and at least ESTIMATE_FILLS_PER_HARVEST times the harvest
+//         days; the fill days counted, whose polls read a panel voltage), and "n" where there
+//         are not enough days yet;
+//   "o"   the highest fill-day panel voltage of the two in tenths of a volt and the fill days of
+//         both, once they are ESTIMATE_PANEL_DAYS or more and that voltage is
+//         ESTIMATE_LEAST_VOC_TENTHS or more;
+//   "wo"  "n" without "o".
+// The power is shown from a tenth of a watt: a harvest day is read (daysRead()), so its best half
+// hour was measured. Under half a watt at best on the days counted the page shows about 0 W: a
+// panel that has failed gives that, and so does one whose days counted were all dim, as a clear
+// day is clear beside the other days of its strip. No fold makes a record with the harvest days
+// and a power of 0, or with the fill days and a Voc under ESTIMATE_LEAST_VOC_TENTHS (foldPanel()),
+// but one read from a file that was edited by hand or damaged can be one. The page is not given
+// such a figure but the reason, as with too few days: so the reason is given only where too few
+// days are counted, or for such a record. (A line with a Voc over VOLTS_MAX is not read at all:
+// readEstimateLine().) A client whose polls never read the panel's voltage (its charger does not
+// give it) has no fill day counted, and "wo" stays "n" for good: the page says that the Voc is not
+// estimated yet. Neither "p" nor "wp" where watts are entered, and neither "o" nor "wo" where the
+// Voc is. The server writes it only for a record of which estimateSays() holds.
+inline void writeEstimateStatus(const Estimate &est, JsonObject out) {
+  const unsigned harvest = (unsigned)est.harvestDays[0] + est.harvestDays[1];
+  const unsigned fill = (unsigned)est.fillDays[0] + est.fillDays[1];
+  const uint16_t pk = est.pkTenths[0] > est.pkTenths[1] ? est.pkTenths[0] : est.pkTenths[1];
+  const uint16_t voc = est.vocTenths[0] > est.vocTenths[1] ? est.vocTenths[0] : est.vocTenths[1];
+  if ((est.entered & ENTERED_WATTS) == 0) {
+    if (harvest >= ESTIMATE_PANEL_DAYS && pk > 0) {
+      JsonArray p = out["p"].to<JsonArray>();
+      p.add(pk);
+      p.add(estimateAmpsTenths(pk, est.volts));
+      p.add(harvest);
+    } else {
+      out["wp"] = (fill >= ESTIMATE_PANEL_DAYS && fill >= ESTIMATE_FILLS_PER_HARVEST * harvest) ? "f" : "n";
+    }
+  }
+  if ((est.entered & ENTERED_VOC) == 0) {
+    if (fill >= ESTIMATE_PANEL_DAYS && voc >= ESTIMATE_LEAST_VOC_TENTHS) {
+      JsonArray o = out["o"].to<JsonArray>();
+      o.add(voc);
+      o.add(fill);
+    } else {
+      out["wo"] = "n";
+    }
+  }
+}
+
+// The server's file of estimates: a head, then a line for each client whose record has a lastEnd
+// (a day folded, or a save of another count of panels that moved it on), in the order of the
+// server's table, each with a newline:
+//   {"v":1,"t":<the time of the save>}
+//   {"c":"<the client's id>","e":[lastEnd,count,entered,volts],"p":[pk0,pk1,harvest0,harvest1,
+//    fill0,fill1,voc0,voc1]}   (one line)
+// with [0] and [1] the half-years of the record (Estimate), times in UTC seconds, powers in
+// tenths of a watt and voltages in tenths of a volt. "t" is 0 when the clock was not set and no
+// earlier time was known. Both are written with snprintf(), and so of a width known to the byte:
+// ESTIMATE_HEAD_MAX for the widest head, and ESTIMATE_LINE_FIXED and the id for the widest line,
+// each with its newline (testEstimateSizes()). A later version may add keys, and elements at the
+// end of "e" and "p", which this one passes over and does not write back. It changes "v" only for
+// a change that this version would misread, and a file of another version is not read.
+static const uint8_t ESTIMATE_VERSION = 1;
+static const size_t ESTIMATE_HEAD_MAX = 23;
+static const size_t ESTIMATE_LINE_FIXED = 81;
+// The longest line that is read, with its newline: room for what a later version adds.
+static const size_t ESTIMATE_LINE_MAX = 320;
+static_assert(ESTIMATE_LINE_MAX >= ESTIMATE_LINE_FIXED + CLIENT_ID_MAX,
+              "a line of the longest id at the widest figures is read");
+// The file is saved at most this often, by the time in its head (estimateSaveDue()).
+static const uint32_t ESTIMATE_SAVE_SEC = 86400UL;
+
+// Whether a client's id can go into a line of the file as it is, with nothing to escape: 1 to
+// CLIENT_ID_MAX characters, each a letter, a digit or one of ":_-.".
+inline bool plainClientId(const char *id) {
+  if (id == nullptr || id[0] == '\0' || strlen(id) > CLIENT_ID_MAX) {
+    return false;
+  }
+  for (const char *c = id; *c != '\0'; ++c) {
+    if (!(isalnum((unsigned char)*c) || *c == ':' || *c == '_' || *c == '-' || *c == '.')) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// The head of the file, its newline included, into `out`: the length written, or 0 when it does
+// not fit `size`.
+inline size_t writeEstimateHead(uint32_t savedAt, char *out, size_t size) {
+  if (out == nullptr) {
+    return 0;
+  }
+  const int written =
+      snprintf(out, size, "{\"v\":%u,\"t\":%lu}\n", (unsigned)ESTIMATE_VERSION, (unsigned long)savedAt);
+  return fits(written, size) ? (size_t)written : 0;
+}
+
+// A head of writeEstimateHead() back: true for a JSON object whose "v" is a whole number equal to
+// ESTIMATE_VERSION, and *savedAt is then its "t" where that is a time (isTime()) and 0 where it
+// is not. Other keys are passed over. False for any other line, and also when there was no memory
+// to read the line with: `noMemory`, when given, tells the two apart, as in readClientLine().
+inline bool readEstimateHead(const char *line, uint32_t *savedAt, bool *noMemory = nullptr) {
+  if (noMemory != nullptr) {
+    *noMemory = false;
+  }
+  if (line == nullptr) {
+    return false;
+  }
+  JsonDocument doc;
+  const DeserializationError error = deserializeJson(doc, line);
+  if (error != DeserializationError::Ok) {
+    if (noMemory != nullptr) {
+      *noMemory = error == DeserializationError::NoMemory;
+    }
+    return false;
+  }
+  JsonObjectConst obj = doc.as<JsonObjectConst>();
+  if (!obj["v"].is<uint8_t>() || obj["v"].as<uint8_t>() != ESTIMATE_VERSION) {
+    return false;
+  }
+  JsonVariantConst t = obj["t"];
+  if (savedAt != nullptr) {
+    *savedAt = (t.is<uint32_t>() && isTime((double)t.as<uint32_t>())) ? t.as<uint32_t>() : 0UL;
+  }
+  return true;
+}
+
+// A client's line, its newline included, into `out`: the length written. 0 when there is nothing
+// to write (an id that plainClientId() refuses, or a record whose lastEnd is not a time) or the
+// line does not fit `size`. Of `entered` only ENTERED_WATTS and ENTERED_VOC are written, and
+// `known` is not.
+inline size_t writeEstimateLine(const char *uid, const Estimate &est, char *out, size_t size) {
+  if (!plainClientId(uid) || !isTime((double)est.lastEnd) || out == nullptr) {
+    return 0;
+  }
+  const int written = snprintf(out, size, "{\"c\":\"%s\",\"e\":[%lu,%u,%u,%u],\"p\":[%u,%u,%u,%u,%u,%u,%u,%u]}\n", uid,
+                               (unsigned long)est.lastEnd, (unsigned)est.count,
+                               (unsigned)(est.entered & (ENTERED_WATTS | ENTERED_VOC)), (unsigned)est.volts,
+                               (unsigned)est.pkTenths[0], (unsigned)est.pkTenths[1], (unsigned)est.harvestDays[0],
+                               (unsigned)est.harvestDays[1], (unsigned)est.fillDays[0], (unsigned)est.fillDays[1],
+                               (unsigned)est.vocTenths[0], (unsigned)est.vocTenths[1]);
+  return fits(written, size) ? (size_t)written : 0;
+}
+
+// A line of writeEstimateLine() back: the client's id into `uid` (CLIENT_ID_MAX + 1 characters
+// hold any) and its record into *out, with `known` 0. False, with both unchanged, for a line that
+// is not one, and also when there was no memory to read the line with: `noMemory`, when given,
+// tells the two apart, as in readClientLine(). A line is one when it is a JSON object with an id
+// ("c") that plainClientId() takes, whole (with no NUL in it), and that fits `uidSize`, an "e" of
+// four elements or more and a "p" of eight or more, and each of those elements a whole number in
+// its field's range: lastEnd a time, the count at most PANELS_MAX, `entered` at most 255 (of
+// which only ENTERED_WATTS and ENTERED_VOC are kept), the volts 0, 12 or 24, the powers at most
+// 65535, the voltages at most VOLTS_MAX, as readClient() takes a day's panel voltage, and the day
+// counts at most 255. Other keys, and elements past those, are passed over: a later version may
+// add them.
+inline bool readEstimateLine(const char *line, char *uid, size_t uidSize, Estimate *out,
+                             bool *noMemory = nullptr) {
+  if (noMemory != nullptr) {
+    *noMemory = false;
+  }
+  if (line == nullptr) {
+    return false;
+  }
+  JsonDocument doc;
+  const DeserializationError error = deserializeJson(doc, line);
+  if (error != DeserializationError::Ok) {
+    if (noMemory != nullptr) {
+      *noMemory = error == DeserializationError::NoMemory;
+    }
+    return false;
+  }
+  JsonObjectConst obj = doc.as<JsonObjectConst>();
+  // The id with the length that it was read with: an escaped NUL ("\u0000") in it ends it early as
+  // a C string, and what comes before that could be another client's id.
+  const JsonString c = obj["c"].as<JsonString>();
+  const char *id = c.c_str();
+  if (!plainClientId(id) || strlen(id) != c.size() || strlen(id) + 1 > uidSize || !obj["e"].is<JsonArrayConst>() ||
+      !obj["p"].is<JsonArrayConst>()) {
+    return false;
+  }
+  JsonArrayConst e = obj["e"].as<JsonArrayConst>();
+  JsonArrayConst p = obj["p"].as<JsonArrayConst>();
+  if (e.size() < 4 || p.size() < 8) {
+    return false;
+  }
+  if (!e[0].is<uint32_t>() || !isTime((double)e[0].as<uint32_t>()) || !e[1].is<uint8_t>() ||
+      e[1].as<uint8_t>() > PANELS_MAX || !e[2].is<uint8_t>() || !e[3].is<uint8_t>()) {
+    return false;
+  }
+  const uint8_t volts = e[3].as<uint8_t>();
+  if (volts != 0 && volts != 12 && volts != 24) {
+    return false;
+  }
+  if (!p[0].is<uint16_t>() || !p[1].is<uint16_t>() || !p[2].is<uint8_t>() || !p[3].is<uint8_t>() ||
+      !p[4].is<uint8_t>() || !p[5].is<uint8_t>() || !p[6].is<uint16_t>() || !p[7].is<uint16_t>()) {
+    return false;
+  }
+  const uint16_t vocMost = (uint16_t)(VOLTS_MAX * 10.0f);
+  if (p[6].as<uint16_t>() > vocMost || p[7].as<uint16_t>() > vocMost) {
+    return false;
+  }
+  Estimate est;
+  memset(&est, 0, sizeof(est));
+  est.lastEnd = e[0].as<uint32_t>();
+  est.count = e[1].as<uint8_t>();
+  est.entered = (uint8_t)(e[2].as<uint8_t>() & (ENTERED_WATTS | ENTERED_VOC));
+  est.volts = volts;
+  est.pkTenths[0] = p[0].as<uint16_t>();
+  est.pkTenths[1] = p[1].as<uint16_t>();
+  est.harvestDays[0] = p[2].as<uint8_t>();
+  est.harvestDays[1] = p[3].as<uint8_t>();
+  est.fillDays[0] = p[4].as<uint8_t>();
+  est.fillDays[1] = p[5].as<uint8_t>();
+  est.vocTenths[0] = p[6].as<uint16_t>();
+  est.vocTenths[1] = p[7].as<uint16_t>();
+  memcpy(uid, id, strlen(id) + 1);
+  *out = est;
+  return true;
+}
+
+// The server's file of estimates, read a line at a time from `fp` into `buf` (ESTIMATE_LINE_MAX
+// + 1 characters hold the longest line that is read, with its newline), as readClientLines()
+// reads the file of panel days. Its first line is the head (readEstimateHead()), which gives
+// *savedAt (0 until a head is read, and for a head without a time), and take(uid, est) is called
+// for each line after it that is one (readEstimateLine()). A file whose first line is not a head
+// of ESTIMATE_VERSION (one of another version, or no head) gives nothing, and each of its lines
+// that is not empty is counted, the first one too. A line longer than `buf` is passed over whole.
+// The number of lines that were not one, empty lines aside.
+//
+// `whole`, when given, is false when the file was not read to its end (a read error), or when a
+// line could not be read for lack of memory; a head that could not be read so stops the reading
+// there. As with readClientLines(), whoever would write the file again from what was taken has to
+// read it again first.
+template <typename Take>
+inline unsigned readEstimateLines(FILE *fp, char *buf, size_t bufSize, Take take, uint32_t *savedAt,
+                                  bool *whole = nullptr) {
+  if (savedAt != nullptr) {
+    *savedAt = 0;
+  }
+  unsigned refused = 0;
+  bool unread = bufSize <= 1;  // a line that there was no memory to read, or nothing read at all
+  bool skipping = false;       // in the rest of a line longer than `buf`
+  bool head = true;            // the next line is the head
+  bool ours = false;           // the head was one of ESTIMATE_VERSION
+  while (bufSize > 1 && fgets(buf, (int)bufSize, fp) != nullptr) {
+    const size_t len = strlen(buf);
+    const bool ends = len > 0 && buf[len - 1] == '\n';
+    if (skipping || (!ends && len + 1 >= bufSize)) {
+      if (!skipping) {
+        ++refused;
+        head = false;
+      }
+      skipping = !ends;
+      continue;
+    }
+    bool noMemory = false;
+    if (head) {
+      head = false;
+      uint32_t at = 0;
+      if (readEstimateHead(buf, &at, &noMemory)) {
+        ours = true;
+        if (savedAt != nullptr) {
+          *savedAt = at;
+        }
+      } else if (noMemory) {
+        // Without the head no line can be taken, and a line read later would not tell.
+        unread = true;
+        break;
+      } else if (len > (ends ? 1u : 0u)) {
+        ++refused;
+      }
+      continue;
+    }
+    char uid[CLIENT_ID_MAX + 1];
+    Estimate est;
+    if (ours && readEstimateLine(buf, uid, sizeof(uid), &est, &noMemory)) {
+      take((const char *)uid, (const Estimate &)est);
+    } else if (noMemory) {
+      unread = true;
+    } else if (len > (ends ? 1u : 0u)) {
+      ++refused;
+    }
+  }
+  if (whole != nullptr) {
+    *whole = !unread && ferror(fp) == 0;
+  }
+  return refused;
+}
+
+// Takes a record read from the file (`kept`) into RAM's record of the same client (`held`). A
+// record whose lastEnd is not a time changes nothing. With no record in RAM (lastEnd 0) it takes
+// the file's. When both were made with a count of panels entered and the two counts differ, the
+// newer one (by lastEnd, and RAM's at an equal one) stays whole. Otherwise both describe the same
+// panels: they are put on the newer one's half-years (rollHalves()), and each half-year takes the
+// higher best power and Voc and the larger of each count of days, so that a restore keeps both
+// the backup's longer history and RAM's newer days. (A count of days is then the least that the
+// two hold together: neither says which days the other has.) lastEnd becomes the later one, the
+// count of panels is RAM's, or the file's while RAM has none, and `entered` and `volts` stay
+// RAM's (they are read again after a restore). `known` is never changed. True when `held`
+// changed.
+inline bool mergeEstimate(Estimate *held, const Estimate &kept) {
+  if (!isTime((double)kept.lastEnd)) {
+    return false;
+  }
+  const uint8_t known = held->known;
+  const bool otherPanels = kept.count != 0 && held->count != 0 && kept.count != held->count;
+  if (held->lastEnd == 0 || (otherPanels && kept.lastEnd > held->lastEnd)) {
+    *held = kept;
+    held->known = known;
+    return true;
+  }
+  if (otherPanels) {
+    return false;
+  }
+  Estimate merged = *held;
+  Estimate other = kept;
+  const uint8_t heldHalf = halfOf(merged.lastEnd);
+  const uint8_t keptHalf = halfOf(other.lastEnd);
+  if (heldHalf < keptHalf) {
+    rollHalves(&merged, keptHalf);
+  } else if (keptHalf < heldHalf) {
+    rollHalves(&other, heldHalf);
+  }
+  for (uint8_t k = 0; k < 2; ++k) {
+    if (other.pkTenths[k] > merged.pkTenths[k]) {
+      merged.pkTenths[k] = other.pkTenths[k];
+    }
+    if (other.vocTenths[k] > merged.vocTenths[k]) {
+      merged.vocTenths[k] = other.vocTenths[k];
+    }
+    if (other.harvestDays[k] > merged.harvestDays[k]) {
+      merged.harvestDays[k] = other.harvestDays[k];
+    }
+    if (other.fillDays[k] > merged.fillDays[k]) {
+      merged.fillDays[k] = other.fillDays[k];
+    }
+  }
+  if (other.lastEnd > merged.lastEnd) {
+    merged.lastEnd = other.lastEnd;
+  }
+  if (merged.count == 0) {
+    merged.count = other.count;
+  }
+  if (memcmp(&merged, held, sizeof(merged)) == 0) {
+    return false;
+  }
+  *held = merged;
+  return true;
+}
+
+// Whether the file of estimates is due to be saved at `now` (UTC seconds) by the time in its head
+// (`savedAt`, readEstimateHead()): never while the clock is not set (isTime()), and otherwise when
+// the file has no time, when its time is later than now (the clock was set back), or when it is
+// ESTIMATE_SAVE_SEC or more before now.
+inline bool estimateSaveDue(uint32_t savedAt, double now) {
+  return isTime(now) &&
+         (savedAt == 0 || (double)savedAt > now || now - (double)savedAt >= (double)ESTIMATE_SAVE_SEC);
 }
 
 }  // namespace panelday
