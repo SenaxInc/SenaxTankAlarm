@@ -4909,8 +4909,9 @@ static const uint8_t ESTIMATE_FILLS_PER_HARVEST = 2;
 struct Estimate {
   uint32_t lastEnd;        // the end of the newest day folded, UTC seconds; 0 before any. A save of
                            // the settings that enters another count of panels moves it on: to a
-                           // day past the time of the save where the server's clock is set, and
-                           // otherwise to the strip's newest day (notePanelEstimateConfig())
+                           // day past the time of the save where the server's clock is set, or to
+                           // the strip's newest day where that is later, as while the clock is not
+                           // set (notePanelEstimateConfig())
   uint16_t pkTenths[2];    // the best half hour of a harvest day (DayMark::peakWTenths), tenths of a watt
   uint16_t vocTenths[2];   // the highest panel voltage of a fill day (DayMark::maxVTenths), tenths of a volt
   uint8_t harvestDays[2];  // the harvest days counted, 255 at the most
@@ -5220,8 +5221,9 @@ inline void writeEstimateStatus(const Estimate &est, JsonObject out) {
   }
 }
 
-// The server's file of estimates: a head, then a line for each client whose record has a day
-// folded, in the order of the server's table, each with a newline:
+// The server's file of estimates: a head, then a line for each client whose record has a lastEnd
+// (a day folded, or a save of another count of panels that moved it on), in the order of the
+// server's table, each with a newline:
 //   {"v":1,"t":<the time of the save>}
 //   {"c":"<the client's id>","e":[lastEnd,count,entered,volts],"p":[pk0,pk1,harvest0,harvest1,
 //    fill0,fill1,voc0,voc1]}   (one line)

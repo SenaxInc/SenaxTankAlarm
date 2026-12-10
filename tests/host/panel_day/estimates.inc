@@ -1337,7 +1337,8 @@ static void testEnteredHides() {
   peText(estimateOf(dayEnd(0), 500, 0, 5, 0, 5, 0, 200, 0, 0, ENTERED_WATTS | ENTERED_VOC, 12, 1), text,
          sizeof(text));
   CHECK_TEXT(text, "{}");
-  // Whether there is anything to say: the settings read, a day folded, and not both entered.
+  // Whether there is anything to say: the settings read, a lastEnd (a day folded, or a save of
+  // another count that moved it on), and not both entered.
   CHECK(estimateSays(estimateOf(dayEnd(0), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 12, 1)));
   CHECK(estimateSays(estimateOf(dayEnd(0), 0, 0, 0, 0, 0, 0, 0, 0, 0, ENTERED_WATTS, 12, 1)));
   CHECK(estimateSays(estimateOf(dayEnd(0), 0, 0, 0, 0, 0, 0, 0, 0, 0, ENTERED_VOC, 12, 1)));
