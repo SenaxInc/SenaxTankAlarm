@@ -69,10 +69,14 @@
  *   - the last STRIP_DAYS days of each client (Strip): 44 bytes a day, 14 days.
  *   - a day without sun (DARK_DAY_SUN_MIN), for the daily email and the site page, in case the
  *     client's alarm did not arrive.
- *   - a panel that drops out: on 2 of the last 3 days that were judged it showed sun for less
- *     than DROP_PERCENT of what is usual for it (the median of the days kept that ended in the
- *     two weeks up to the newest: a day from before a client was away for longer is of another
- *     season, and says nothing of what is usual now). There is a usual figure only with
+ *   - a panel that drops out: on 2 of the last 3 days that were judged, of those that ended in
+ *     the 60 hours up to the newest (DROP_WINDOW_SEC), it showed sun for less than DROP_PERCENT
+ *     of what is usual for it (the median of the days kept that ended in the two weeks up to the
+ *     newest: a day from before a client was away for longer is of another season, and says
+ *     nothing of what is usual now). A day in those 60 hours that was not judged is neither
+ *     short nor good, and lets no older day in: then both of the others must be short, and the
+ *     alert can come a day later than the last 3 days that were judged would give it, or, while
+ *     no two days that were judged end within 60 hours of each other, not at all. There is a usual figure only with
  *     DROP_MIN_DAYS such days that were judged and had DARK_DAY_SUN_MIN of sun or more, and a
  *     median of DROP_MIN_USUAL_MIN or more: until then nothing is compared. So the rule tells
  *     of a change, not of a panel that was never better: one that drops out from the first days
@@ -86,7 +90,7 @@
  *     A day with too little sun for any of it to have been steady is not one of the two: such
  *     days are the client's alarm's to report (noSteadySun(), which also says when the alarm
  *     does not reach one). Once the dropping out is said it stays said, against the same usual
- *     figure, until 2 of the last 3 days are good again: otherwise two weeks of short days
+ *     figure, until 2 of the last 3 days (as above) are good again: otherwise two weeks of short days
  *     would become the usual ones. That holds through a silence of the client too, however
  *     long: a panel that was dropping out when its client went quiet is not taken to be well
  *     when the client is back. (After months the figure is that of another season, and the days
@@ -492,7 +496,10 @@ struct Change {
   uint32_t darkSec;  // how long without steady sun: so far, or for EVENT_BACK until it came back
   // For EVENT_DARK and EVENT_STILL_DARK, over the day before it (from DARK_SETTLE_SEC in, or
   // since the event before, or since that one was told where it was told late: Watch::said()):
-  float panelMaxV;   // the panel's highest voltage
+  float panelMaxV;   // the panel's highest voltage, of the polls that read it
+  bool voltsRead;    // a poll of that time read the panel's voltage. Without one (each poll read the
+                     // charge current alone), panelMaxV is 0 and no reading: writeAlert() leaves it
+                     // out, and the server's text names no voltage
   uint32_t sunSec;   // the time with sun on it, in runs too short to be steady (a second for a
                      // poll with sun that stands for no time)
   // For EVENT_BACK: what the poll that brought the sun back read, with not a number for a
@@ -510,6 +517,7 @@ struct State {
   uint32_t sinceAlertSec;  // since EVENT_DARK or the last EVENT_STILL_DARK
   uint32_t windowSunSec;   // Change::sunSec so far
   float windowMaxV;        // Change::panelMaxV so far
+  bool windowVoltsRead;    // Change::voltsRead so far
   bool alert;              // EVENT_DARK was given, and EVENT_BACK not yet
   Change owed;             // the event that is still to be told (Watch::owed()); EVENT_NONE: none
   Slots slots;             // the last 24 hours by the half hour
@@ -518,8 +526,8 @@ struct State {
 class Watch {
  public:
   Watch()
-      : sunRunSec_(0), inRun_(false), sunAtLastPoll_(false), havePrev_(false), prevMs_(0), remainderMs_(0),
-        stepCapMs_(STEP_CAP_MS), dayBeganMs_(0), dayBeganAfterPoll_(false) {
+      : sunRunSec_(0), inRun_(false), sunAtLastPoll_(false), lastTryEmpty_(false), havePrev_(false), prevMs_(0),
+        remainderMs_(0), stepCapMs_(STEP_CAP_MS), dayBeganMs_(0), dayBeganAfterPoll_(false) {
     memset(&state_, 0, sizeof(state_));
   }
 
@@ -562,6 +570,7 @@ class Watch {
     change.event = EVENT_NONE;
     change.darkSec = state_.darkSec;
     change.panelMaxV = 0.0f;
+    change.voltsRead = false;
     change.sunSec = 0;
     change.back.batteryVolts = NAN;
     change.back.panelVolts = NAN;
@@ -657,6 +666,7 @@ class Watch {
     }
     inRun_ = sun;
     sunAtLastPoll_ = sun;
+    lastTryEmpty_ = false;
 
     if (sun && sunRunSec_ >= SUN_BACK_SEC) {
       // Steady sun.
@@ -672,6 +682,7 @@ class Watch {
       state_.sinceAlertSec = 0;
       state_.windowSunSec = 0;
       state_.windowMaxV = 0.0f;
+      state_.windowVoltsRead = false;
       state_.alert = false;
       return change;
     }
@@ -683,6 +694,7 @@ class Watch {
     }
     if (state_.alert || state_.darkSec >= DARK_SETTLE_SEC) {
       if (panelV > state_.windowMaxV) state_.windowMaxV = panelV;
+      if (haveVolts) state_.windowVoltsRead = true;
       if (sun) {
         // Of a poll that stands for time from before DARK_SETTLE_SEC in and from after, only the
         // time after: the time before is the day's last light, and its sun is not the alarm's
@@ -716,10 +728,12 @@ class Watch {
       change.event = EVENT_STILL_DARK;
     }
     change.panelMaxV = state_.windowMaxV;
+    change.voltsRead = state_.windowVoltsRead;
     change.sunSec = state_.windowSunSec;
     state_.sinceAlertSec = 0;
     state_.windowSunSec = 0;
     state_.windowMaxV = 0.0f;
+    state_.windowVoltsRead = false;
     if (change.event == EVENT_STILL_DARK &&
         (state_.owed.event == EVENT_DARK || state_.owed.event == EVENT_STILL_DARK)) {
       // A repeat falls due while the alarm before it, or the repeat before it, is still to be
@@ -732,6 +746,7 @@ class Watch {
       // day without any, whose text would say "no sun" of the whole time.
       state_.owed.darkSec = change.darkSec;
       if (change.panelMaxV > state_.owed.panelMaxV) state_.owed.panelMaxV = change.panelMaxV;
+      if (change.voltsRead) state_.owed.voltsRead = true;
       state_.owed.sunSec = addCapped(state_.owed.sunSec, change.sunSec);
       if (state_.owed.sunSec > state_.owed.darkSec) state_.owed.sunSec = state_.owed.darkSec;
     } else {
@@ -794,10 +809,16 @@ class Watch {
   // next poll without sun tells the alarm, with the run's sun as the burst that it then was.
   // The day's end leaves this as it is (finishDay() starts the run over, and the sun is on all
   // the same); so do polls that are passed over and polls that stop.
+  // Nor is an alarm or a repeat told at a try that gave the watch nothing: one that failed
+  // (tried()), or a poll that addPoll() passed over, which read neither of the panel's readings
+  // or no battery voltage. The panel's state is not known then: after a restart no poll may have
+  // read it yet, and an alarm whose note found no memory as it fell due would be told of a time
+  // that the try cannot say goes on. The next poll that counts tells it, unless it shows sun.
+  // (Before any try since a restart (restore()), this gives what the copy owes.)
   Change owedNow() const {
     Change told = state_.owed;
     if (told.event == EVENT_DARK || told.event == EVENT_STILL_DARK) {
-      if (sunAtLastPoll_) {
+      if (sunAtLastPoll_ || lastTryEmpty_) {
         return Change();
       }
       if (state_.darkSec > told.darkSec) {
@@ -805,6 +826,9 @@ class Watch {
       }
       if (state_.windowMaxV > told.panelMaxV) {
         told.panelMaxV = state_.windowMaxV;
+      }
+      if (state_.windowVoltsRead) {
+        told.voltsRead = true;
       }
       told.sunSec = addCapped(told.sunSec, state_.windowSunSec);
       if (told.sunSec > told.darkSec) {
@@ -823,6 +847,7 @@ class Watch {
     if (state_.owed.event == EVENT_DARK || state_.owed.event == EVENT_STILL_DARK) {
       state_.windowSunSec = 0;
       state_.windowMaxV = 0.0f;
+      state_.windowVoltsRead = false;
     }
     state_.owed = Change();
   }
@@ -830,12 +855,13 @@ class Watch {
   // From the flash copy (readState()). The time of the last poll is not kept: millis() starts
   // over with the client. So the first poll after it stands for no time and, as after any gap,
   // starts a run of sun over: steady sun has to show again. What the last poll showed is not
-  // kept either: no poll has shown sun yet, and what is owed is told (owedNow()) unless the
-  // first poll shows sun.
+  // kept either: no poll has shown sun yet, and what is owed is told (owedNow()) at the first
+  // poll that counts, unless it shows sun.
   void restore(const State &saved) {
     state_ = saved;
     havePrev_ = false;
     sunAtLastPoll_ = false;
+    lastTryEmpty_ = false;
   }
 
   // The polls stop, or start over: the charger's monitoring is switched off, its reader is
@@ -855,8 +881,10 @@ class Watch {
   // of sun over, however soon after the last one the clock, which may have started over since,
   // makes it look. Before that, a try changes nothing: a poll stands for the time since the last
   // one that counted, failed tries between or none. Nor does it where no poll has counted since
-  // a start or a stop. Everything else stays, as with pollsStopped().
+  // a start or a stop. Everything else stays, as with pollsStopped(), but that an alarm or a
+  // repeat that is owed is not told until a poll counts again (owedNow()).
   void tried(uint32_t nowMs) {
+    lastTryEmpty_ = true;
     const uint32_t sinceMs = (uint32_t)(nowMs - prevMs_);
     if (havePrev_ && sinceMs > WRAP_GUARD_MS && sinceMs > stepCapMs_) {
       havePrev_ = false;
@@ -961,6 +989,8 @@ class Watch {
   bool inRun_;          // the last poll had sun, in this day: a run is on
   bool sunAtLastPoll_;  // the last poll that counted showed sun, in this day or the one before
                         // (owedNow())
+  bool lastTryEmpty_;   // the last try at a poll gave the watch nothing: it failed, or addPoll()
+                        // passed it over (owedNow())
   bool havePrev_;
   uint32_t prevMs_;
   uint32_t remainderMs_;
@@ -1138,7 +1168,11 @@ inline bool writeAlert(const Change &change, JsonObject out) {
   out["alert"] = change.event == EVENT_BACK ? ALERT_OK : ALERT_DARK;
   out["h"] = hours > 0xFFFFUL ? 0xFFFFUL : hours;
   if (change.event != EVENT_BACK) {
-    out["avMax"] = tenths(change.panelMaxV < VOLTS_MAX ? change.panelMaxV : VOLTS_MAX);
+    // The highest voltage only where a poll read one: 0 V would be taken for a reading, and the
+    // server would tell of an input with nothing behind it (describeAlert()).
+    if (change.voltsRead) {
+      out["avMax"] = tenths(change.panelMaxV < VOLTS_MAX ? change.panelMaxV : VOLTS_MAX);
+    }
     const uint32_t sunMin = sunMinutesOf(change.sunSec);
     if (sunMin > 0) {
       out["sunM"] = sunMin > 0xFFFFUL ? 0xFFFFUL : sunMin;
@@ -1159,6 +1193,8 @@ inline bool writeAlert(const Change &change, JsonObject out) {
 // and lose the day, the time without sun and an alarm still owed). A restart loses the time
 // since the last copy from the day's time and its use alike, so the day still goes out with its
 // use.
+// The panel's highest voltage of the time that an alarm tells of ("dV" so far, "evV" of the owed
+// alarm) is there only where a poll of that time read the panel's voltage (Change::voltsRead).
 // Once the clock is set the copy also has the last 24 hours by the half hour: "hand", and in
 // "sl" three numbers for each half hour (the seconds covered by polls, the seconds of them with
 // sun, and the watt-seconds into the battery), the SLOTS that are held and after them the one
@@ -1167,7 +1203,7 @@ inline bool writeAlert(const Change &change, JsonObject out) {
 // and STATE_JSON_MAX at the very most (testStateSizes()). The version before the use reads no
 // more than 256 characters of the copy, and a copy cut short is none. So of a copy of this one it
 // reads only one without half hours (written before the clock was first set) and no longer than
-// that, and passes over the use there. One with half hours, 399 characters at the least
+// that, and passes over the use there. One with half hours, 392 characters at the least
 // (testUseSizes()), it does not read, as it would not read one of another version: going back to
 // it starts the day and the time without sun from nothing, and an alarm that is on, or one still
 // owed, goes with them.
@@ -1221,12 +1257,16 @@ inline void writeState(const Watch &watch, JsonObject out) {
   out["dark"] = s.darkSec;
   out["al"] = s.alert ? 1 : 0;
   out["rep"] = s.sinceAlertSec;
-  out["dV"] = hundredths(s.windowMaxV < VOLTS_MAX ? s.windowMaxV : VOLTS_MAX);
+  if (s.windowVoltsRead) {
+    out["dV"] = hundredths(s.windowMaxV < VOLTS_MAX ? s.windowMaxV : VOLTS_MAX);
+  }
   out["dSun"] = s.windowSunSec;
   if (s.owed.event != EVENT_NONE) {
     out["ev"] = (uint8_t)s.owed.event;
     out["evD"] = s.owed.darkSec;
-    out["evV"] = hundredths(s.owed.panelMaxV < VOLTS_MAX ? s.owed.panelMaxV : VOLTS_MAX);
+    if (s.owed.voltsRead) {
+      out["evV"] = hundredths(s.owed.panelMaxV < VOLTS_MAX ? s.owed.panelMaxV : VOLTS_MAX);
+    }
     out["evS"] = s.owed.sunSec;
     if (s.owed.event == EVENT_BACK) {
       writeReading(out, "evB", s.owed.back.batteryVolts, VOLTS_MAX);
@@ -1263,8 +1303,11 @@ inline bool readState(JsonObjectConst in, Watch *watch) {
       return false;
     }
   }
-  if (!plausibleVolts(in["vMax"]) || !plausibleWatts(in["wMax"]) || !plausibleVolts(in["dV"]) ||
-      !in["al"].is<int>() || (in["al"].as<int>() != 0 && in["al"].as<int>() != 1)) {
+  // "dV" and "evV" are left out where no poll read the panel's voltage, and are voltages where
+  // they are there.
+  if (!plausibleVolts(in["vMax"]) || !plausibleWatts(in["wMax"]) ||
+      (!in["dV"].isNull() && !plausibleVolts(in["dV"])) || !in["al"].is<int>() ||
+      (in["al"].as<int>() != 0 && in["al"].as<int>() != 1)) {
     return false;
   }
   State s;
@@ -1276,7 +1319,10 @@ inline bool readState(JsonObjectConst in, Watch *watch) {
   s.darkSec = in["dark"].as<uint32_t>();
   s.alert = in["al"].as<int>() == 1;
   s.sinceAlertSec = in["rep"].as<uint32_t>();
-  s.windowMaxV = in["dV"].as<float>();
+  if (!in["dV"].isNull()) {
+    s.windowMaxV = in["dV"].as<float>();
+    s.windowVoltsRead = true;
+  }
   s.windowSunSec = in["dSun"].as<uint32_t>();
   if (s.day.sunSec > s.day.seenSec || s.sinceAlertSec > s.darkSec || s.windowSunSec > s.darkSec) {
     return false;
@@ -1296,7 +1342,7 @@ inline bool readState(JsonObjectConst in, Watch *watch) {
   }
   // The event still to be told: a copy without "ev" owes none.
   if (!in["ev"].isNull()) {
-    if (!in["ev"].is<int>() || !in["evD"].is<uint32_t>() || !plausibleVolts(in["evV"]) ||
+    if (!in["ev"].is<int>() || !in["evD"].is<uint32_t>() || (!in["evV"].isNull() && !plausibleVolts(in["evV"])) ||
         !in["evS"].is<uint32_t>()) {
       return false;
     }
@@ -1306,7 +1352,10 @@ inline bool readState(JsonObjectConst in, Watch *watch) {
     }
     s.owed.event = (Event)event;
     s.owed.darkSec = in["evD"].as<uint32_t>();
-    s.owed.panelMaxV = in["evV"].as<float>();
+    if (!in["evV"].isNull()) {
+      s.owed.panelMaxV = in["evV"].as<float>();
+      s.owed.voltsRead = true;
+    }
     s.owed.sunSec = in["evS"].as<uint32_t>();
     // The sun's return is owed with the alarm off, the other two with it on.
     if ((s.owed.event == EVENT_BACK) == s.alert || s.owed.sunSec > s.owed.darkSec) {
@@ -1396,6 +1445,16 @@ static const uint8_t DROP_PERCENT = 60;
 // they ended within DROP_WINDOW_SEC of the newest: after a client was away, a day from before is
 // not one of the last three. The count is needed beside the time: days of 20 hours, as when the
 // hour of the report is moved, put four of them into the 60 hours.
+// A day in the 60 hours that was not judged is neither short nor good, and does not let an older
+// day in, though that day may be one of the last three that were judged. With reports 24 hours
+// apart, one such day leaves two, both of which must then be short to begin the dropping out (or
+// good to end it), and two leave one, which begins and ends nothing. So the alert can come a day
+// later than the last three days that were judged would give it (short, good, a day not judged
+// and short begin nothing, as the first short day ended 72 hours before the newest; a short day
+// after them does), and a panel of which no two days that were judged end within 60 hours of
+// each other (two days in three not judged, say) is not said to drop out at all: only the sun
+// and the usual figure in its badge's details then show its short days. A dropping out that was
+// said stays said in the same way.
 static const uint8_t DROP_DAYS = 2;
 static const uint8_t DROP_OF_DAYS = 3;
 static const uint32_t DROP_WINDOW_SEC = 60UL * 3600UL;
@@ -1737,7 +1796,8 @@ class Strip {
   // Of the last DROP_OF_DAYS days that were judged, as far as they ended within DROP_WINDOW_SEC
   // of the newest: how many showed less than DROP_PERCENT of `usual` (`shortDays`; `alarmDays` of
   // them cannot have had steady sun, noSteadySun()), and how many showed that much or more
-  // (`goodDays`). A day that was not judged is passed over, and is not one of the three.
+  // (`goodDays`). A day that was not judged is passed over, and is not one of the three; it still
+  // takes its time of the 60 hours, so a day before them is not looked at in its place.
   void lastDays(uint16_t usual, uint8_t *shortDays, uint8_t *alarmDays, uint8_t *goodDays) const {
     *shortDays = 0;
     *alarmDays = 0;
@@ -4397,7 +4457,9 @@ static const float OPEN_INPUT_V = 3.0f;
 struct Alert {
   bool dark;          // "panel_dark"; false for "panel_ok"
   uint16_t hours;     // without steady sun
-  float panelMaxV;    // the panel's highest voltage over the day before (dark only)
+  float panelMaxV;    // the panel's highest voltage over the day before (dark only) ...
+  bool voltsRead;     // ... which the note gave ("avMax"): a poll of that day read the panel's
+                      // voltage. Without it panelMaxV is 0, and no reading.
   uint16_t sunMin;    // minutes of sun in that day, in short runs (dark only)
 };
 
@@ -4416,10 +4478,14 @@ inline bool readAlert(JsonObjectConst in, Alert *alert) {
   alert->dark = strcmp(name, ALERT_DARK) == 0;
   alert->hours = in["h"].as<uint16_t>();
   if (alert->dark) {
-    if (!plausibleVolts(in["avMax"])) {
-      return false;
+    // The highest voltage is left out where no poll of that day read the panel's voltage.
+    if (!in["avMax"].isNull()) {
+      if (!plausibleVolts(in["avMax"])) {
+        return false;
+      }
+      alert->panelMaxV = in["avMax"].as<float>();
+      alert->voltsRead = true;
     }
-    alert->panelMaxV = in["avMax"].as<float>();
     if (!in["sunM"].isNull()) {
       if (!in["sunM"].is<uint16_t>()) {
         return false;
@@ -4443,7 +4509,11 @@ inline bool fits(int written, size_t size) { return written >= 0 && (size_t)writ
 // sun in bursts says "no steady sun" in every one of its wordings, the bursts' minutes in all
 // but the last, and "no sun" is said only of an alarm without any. (The last wording has 26
 // characters at the most, 27 bytes with the zero that ends it: a buffer smaller than that cuts
-// it short, as it would any text.) In plain ASCII, so that a text message holds all 160 of them.
+// it short, as it would any text.) An alarm without sun whose note has no highest voltage (no
+// poll of its day read the panel's voltage, Alert::voltsRead) names none, nor what a voltage
+// would tell of the panel's input: it says that only the charge current was read, and its
+// shorter wording goes without a voltage. In plain ASCII, so that a text message holds all 160
+// of them.
 inline void describeAlert(const Alert &alert, const char *site, float batteryVolts, float panelVolts, char *out,
                           size_t size) {
   if (size == 0) {
@@ -4473,6 +4543,11 @@ inline void describeAlert(const Alert &alert, const char *site, float batteryVol
                          "%s: no steady sun on the solar panel for %u h, only %u min in bursts (battery %.1fV)", site,
                          hours, (unsigned)alert.sunMin, (double)batteryVolts);
     }
+  } else if (!alert.voltsRead) {
+    written = snprintf(out, size,
+                       "%s: no sun on the solar panel for %u h (battery %.1fV). Its voltage was not read, only "
+                       "its charge current.",
+                       site, hours, (double)batteryVolts);
   } else if (alert.panelMaxV < OPEN_INPUT_V) {
     written = snprintf(out, size,
                        "%s: no sun on the solar panel for %u h: it read %.1fV at most (battery %.1fV). "
@@ -4485,8 +4560,13 @@ inline void describeAlert(const Alert &alert, const char *site, float batteryVol
                        site, hours, (double)alert.panelMaxV, (double)batteryVolts);
   }
   if (alert.dark && alert.sunMin == 0 && !fits(written, size)) {
-    written = snprintf(out, size, "%s: no sun on the solar panel for %u h (%.1fV at most, battery %.1fV)", site, hours,
-                       (double)alert.panelMaxV, (double)batteryVolts);
+    if (alert.voltsRead) {
+      written = snprintf(out, size, "%s: no sun on the solar panel for %u h (%.1fV at most, battery %.1fV)", site,
+                         hours, (double)alert.panelMaxV, (double)batteryVolts);
+    } else {
+      written = snprintf(out, size, "%s: no sun on the solar panel for %u h (battery %.1fV)", site, hours,
+                         (double)batteryVolts);
+    }
   }
   if (!fits(written, size)) {
     snprintf(out, size, "Solar panel: %s",

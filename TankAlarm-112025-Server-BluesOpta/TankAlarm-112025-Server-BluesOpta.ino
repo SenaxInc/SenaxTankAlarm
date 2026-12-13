@@ -14289,7 +14289,8 @@ static void handleAlarm(JsonDocument &doc, double epoch) {
         int written = 0;
         if (isPanelAlarm) {
           // In words, with what the panel's input read, which tells an open fuse or a panel
-          // under snow from a panel that lost part of its cells (TankAlarm_PanelDay.h). It
+          // under snow from a panel that lost part of its cells (TankAlarm_PanelDay.h); an alarm
+          // whose note has no highest voltage, as no poll of its day read one, names none. It
           // always fits: a text too long for the buffer is put more briefly. A note without
           // "av" gives a text without. The client leaves "av" out when the poll whose readings
           // the note gives did not read the panel's voltage (for panel_ok, the poll that brought
@@ -15168,15 +15169,16 @@ static int panelOffsetMinutes() {
 
 // The panel's day that a daily report carries, which ended at `end` (panelday::noteTime(): the
 // report's own time, else the note's; 0 when neither is one). When the day begins a dropping out
-// (on 2 of the last 3 days the panel showed sun for less than 60% of what is usual for it), when
-// the days' profiles begin to say that the panel looks weak, too small for its site or shaded
-// for part of the day, or when the battery's settings begin to say with the days that the
-// battery looks too big for its panel, that the panel barely keeps up with the site's use or
-// that the battery lasts too few days of it, an email alert goes to the contacts that take them,
-// one for each. It is owed until the Notecard has its note (sendOwedPanelAlerts()). A day that
-// arrives late, or a second time, begins no dropping out; what the profiles and the battery say
-// is read again at every day, a late one too (panelday::ClientPanel::addDay()). While the file
-// of panel days is still to be taken up, the day waits for it (holdPanelArrival()).
+// (on 2 of the last 3 days that were judged, in the 60 hours up to the newest, the panel showed
+// sun for less than 60% of what is usual for it: panelday::Strip::lastDays()), when the days'
+// profiles begin to say that the panel looks weak, too small for its site or shaded for part of
+// the day, or when the battery's settings begin to say with the days that the battery looks too
+// big for its panel, that the panel barely keeps up with the site's use or that the battery
+// lasts too few days of it, an email alert goes to the contacts that take them, one for each.
+// It is owed until the Notecard has its note (sendOwedPanelAlerts()). A day that arrives late,
+// or a second time, begins no dropping out; what the profiles and the battery say is read again
+// at every day, a late one too (panelday::ClientPanel::addDay()). While the file of panel days
+// is still to be taken up, the day waits for it (holdPanelArrival()).
 // `report` is the hash of the report's body (panelday::reportHash()), which the server keeps once
 // the day is taken into the table (takePanelArrival()); a day that waits holds it till then.
 // True when the day was taken: into the table of panels, or to wait for the file. A report whose
@@ -15469,21 +15471,21 @@ static_assert(panelday::VERDICT_ALERT_TEXT_MAX >= panelday::DROP_ALERT_TEXT_MAX,
 // use. An email names `siteName` (the site a report gives), else the site the server knows, else
 // the client. An email is no longer owed once the Notecard has its note, and also when there is
 // nobody to send it to or it is too long to send: it would never go out. One that is not sent (the
-// Notecard did not take it, the contacts file did not open or read, or memory ran short) stays
-// owed, in the file of panel days too, and so do the client's emails after it, which would most
-// often fare no better now: its kind goes into *refused (PANEL_ALERT_KINDS when none was), and
-// retryOwedPanelAlerts() tries them again no sooner than PANEL_ALERT_RETRY_MS after this try. The
-// time of this try is the client's own: it has no say in when another client's emails are due.
-// But where a pass of the retries makes this try and an email is not sent, no pass follows for
+// Notecard did not take it, the contacts file did not open or read or does not parse, or memory ran
+// short) stays owed, in the file of panel days too, and so do the client's emails after it, which
+// would most often fare no better now: its kind goes into *refused (PANEL_ALERT_KINDS when none
+// was), and retryOwedPanelAlerts() tries them again no sooner than PANEL_ALERT_RETRY_MS after this
+// try. The time of this try is the client's own: it has no say in when another client's emails are
+// due. But where a pass of the retries makes this try and an email is not sent, no pass follows for
 // PANEL_ALERT_RETRY_MS, and the next begins with the email after that one (see
 // retryOwedPanelAlerts()). A try at the client's daily report (`atReport`) that is refused at an
-// email before another that the client owes leaves the client's time as it was before the try:
-// the emails after the refused one, which it did not try, are not held back by it. Held back, they
-// would be passed over by a pass in the next PANEL_ALERT_RETRY_MS, and a refusal in that pass
-// would move the turn past them: they would wait a round of the owed emails more. A report's try
-// that is refused at the last email that the client owes has tried them all, and holds that one
-// back as a pass's try does. Returns the emails (OWED_...) that are no longer owed, so that the
-// file needs writing when that is any.
+// email before another that the client owes leaves the client's time as it was before the try: the
+// emails after the refused one, which it did not try, are not held back by it. Held back, they
+// would be passed over by a pass in the next PANEL_ALERT_RETRY_MS, and a refusal in that pass would
+// move the turn past them: they would wait a round of the owed emails more. A report's try that is
+// refused at the last email that the client owes has tried them all, and holds that one back as a
+// pass's try does. Returns the emails (OWED_...) that are no longer owed, so that the file needs
+// writing when that is any.
 //
 // An email whose verdict reads a figure of the client's settings (kPanelAlertReads[]) that is no
 // longer the one that the days were last judged against, as the server has the settings now
@@ -15689,9 +15691,13 @@ static bool notePanelAlarm(const char *clientUid, JsonDocument &doc, double epoc
     return false;
   }
   char line[160];
-  if (alert->dark) {
+  if (alert->dark && alert->voltsRead) {
     snprintf(line, sizeof(line), "Solar panel of %s: no steady sun for %u h (it read %.1f V at most)", clientUid,
              (unsigned)alert->hours, (double)alert->panelMaxV);
+  } else if (alert->dark) {
+    // No poll of the alarm's day read the panel's voltage: the note has no highest.
+    snprintf(line, sizeof(line), "Solar panel of %s: no steady sun for %u h (its voltage was not read)", clientUid,
+             (unsigned)alert->hours);
   } else {
     snprintf(line, sizeof(line), "Solar panel of %s: sun again after %u h", clientUid, (unsigned)alert->hours);
   }
@@ -17098,7 +17104,9 @@ static void buildEmailMessageId(char *out, size_t outLen) {
 // are strictly opt-in per contact — the legacy dailyEmail field remains daily-report-only.
 // Returns 1 when a note was queued, 0 otherwise. `failed`, when given, tells the two kinds of 0
 // apart: true when the contacts could not be read (the file did not open or did not read, or
-// there was no memory for it), the email could not be made for lack of memory, or the Notecard
+// there was no memory for it) or do not parse (until a save of the contacts moves the file aside
+// and starts a new one: who opted in is not known before that), the email could not be made for
+// lack of memory, or the Notecard
 // did not take its note (worth another try later); false when there was nothing to send, nobody
 // to send it to, or an email too large for its buffer (which another try would not change).
 // When there is no memory for all of the recipients' addresses, a caller that gives `failed`
@@ -17152,9 +17160,12 @@ static uint8_t sendEmailAlert(const char *subject, const char *message, const ch
   JsonDocument contactsDoc;
   const TankAlarmStored contactsFound = readContactsConfig(contactsDoc);
   const bool unread = (contactsFound == TANKALARM_STORED_UNREAD);
+  const bool damaged = (contactsFound == TANKALARM_STORED_DAMAGED);
   const bool loaded = (contactsFound == TANKALARM_STORED_READ);
-  if (unread || contactsDoc.overflowed()) {
-    // The contacts could not be read: who opted in is not known, which is not "nobody".
+  if (unread || damaged || contactsDoc.overflowed()) {
+    // The contacts could not be read, or do not parse: who opted in is not known, which is not
+    // "nobody". A file that does not parse reads the same at every try, until the contacts are
+    // saved again: a caller that tries again then sends what it owes.
     if (failed) {
       *failed = true;
     }

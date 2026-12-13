@@ -8086,7 +8086,10 @@ static uint32_t panelEpochAgo(uint32_t agoMs) {
 // restart found it in the flash copy) is not told at a poll that shows sun: the watch gives
 // nothing to tell then, and nothing is said or written for it. The sun may be coming back, and
 // then its return is the one note, in the alarm's place; when it does not last, the next poll
-// without sun tells the alarm, with that sun as a burst.
+// without sun tells the alarm, with that sun as a burst. Nor is it told at a poll that the
+// watch passes over, which read neither the panel's voltage nor the charge current: nothing is
+// known of the panel then (after a restart, nothing at all yet). The next poll that reads
+// either tells it, unless it shows sun.
 // Nothing is written for a try at the note, or a client that is short of memory would write
 // its flash at every poll. So until the write that follows the telling, the flash copy is one
 // that still owes the alarm: the one made when it fell due, or a later one, as the watch goes
@@ -8164,7 +8167,8 @@ static void notePanelPoll() {
   }
   // What is owed: this poll's event, or one from before (also from before a restart) whose note
   // is not made yet, as it is told now. Nothing, while the watch holds an alarm back for the
-  // sun, which the last poll that it counted showed. By value, as said() clears it.
+  // sun, which the last poll that it counted showed, or for a reading: this poll was passed
+  // over. By value, as said() clears it.
   const panelday::Change owed = gPanelWatch.owedNow();
   if (owed.event != panelday::EVENT_NONE && sendPanelAlarm(owed)) {
     gPanelWatch.said();
@@ -8233,9 +8237,14 @@ static bool sendPanelAlarm(const panelday::Change &change) {
   } else if (change.event == panelday::EVENT_BACK) {
     snprintf(logMsg, sizeof(logMsg), "Solar panel: sun again after %lu h (panel %.2fV)",
              (unsigned long)(change.darkSec / 3600UL), told.panelVolts);
-  } else {
+  } else if (change.voltsRead) {
     snprintf(logMsg, sizeof(logMsg), "Solar panel: no steady sun for %lu h (panel %.2fV at most, battery %.2fV)",
              (unsigned long)(change.darkSec / 3600UL), change.panelMaxV, told.batteryVolts);
+  } else {
+    // No poll of the alarm's time read the panel's voltage: its highest is no reading, and the
+    // note goes without it (panelday::writeAlert()).
+    snprintf(logMsg, sizeof(logMsg), "Solar panel: no steady sun for %lu h (panel voltage not read, battery %.2fV)",
+             (unsigned long)(change.darkSec / 3600UL), told.batteryVolts);
   }
   Serial.println(logMsg);
   addSerialLog(logMsg);
@@ -9631,6 +9640,13 @@ static void sendDailyReport() {
     doc["s"] = gConfig.siteName;
     doc["t"] = reportEpoch;
     doc["p"] = part;  // 0-based part number
+    // Whether more parts follow, which is set as the part goes out: its place is taken here. The
+    // server takes a part without it for the report's last, and then does not miss a part after
+    // it that never came. Setting a value in place asks for no memory, and a document that had no
+    // memory for it ran out: a first part is then not sent (below), and a later one takes no
+    // monitor (appendDailyMonitor()). False, the longer of the two values, so that the size an
+    // entry is measured by (appendDailyMonitor()) is never short of the part's.
+    doc["m"] = false;
 
     // Include VIN voltage in the first part of the daily report
     if (part == 0 && vinVoltage > 0.0f) {
@@ -9707,9 +9723,9 @@ static void sendDailyReport() {
       }
       // The solar panel's day, into the solar block that appendSolarDataToDaily() made. It is
       // the last of the first part's block: all of the block that the server acts on is whole
-      // by now, and the day's figures and its profile are taken out again when they do not
-      // fit. The document then stays marked as out of memory, and each monitor's entry, which
-      // comes after, goes into a later part (appendDailyMonitor()).
+      // by now, and so is the mark of more parts, and the day's figures and its profile are taken
+      // out again when they do not fit. The document then stays marked as out of memory, and each
+      // monitor's entry, which comes after, goes into a later part (appendDailyMonitor()).
       appendPanelDayToDaily(doc);
     }
 
@@ -9758,7 +9774,7 @@ static void sendDailyReport() {
       continue;
     }
 
-    doc["m"] = (monitorCursor < eligibleCount);  // more parts follow
+    doc["m"] = (monitorCursor < eligibleCount);  // more parts follow (its place taken above)
     bool syncNow = (monitorCursor >= eligibleCount);
     publishNote(DAILY_FILE, doc, syncNow);
     queuedAny = true;

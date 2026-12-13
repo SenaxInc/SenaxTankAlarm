@@ -2020,6 +2020,39 @@ static void testOwedAlertEmail() {
     CHECK(fileText().rfind(kSilasHead + "0,", 0) == 0);
   }
 
+  // A contacts' file that reads whole and does not parse (TANKALARM_STORED_DAMAGED, the review's
+  // twenty-first round): who takes email alerts is not known either, until a save of the contacts
+  // moves it aside and starts a new file. Owed, also over a restart, and sent once the file is
+  // mended. Before, it counted as nobody, and the alert was dropped for good.
+  freshServer();
+  for (int d = 0; d < 7; ++d) dailyReport(kSilas, "Silas", kDay0 + (uint32_t)d * kDaySec, 829);
+  dailyReport(kSilas, "Silas", kDay0 + 7UL * kDaySec, 266);
+  setContacts("{\"contacts\":[{\"id\":\"c1\",");
+  gSerial.clear();
+  dailyReport(kSilas, "Silas", kDay0 + 8UL * kDaySec, 250);
+  CHECK(gEmails.empty() && gCardRequests == 0);
+  CHECK(panelOf(kSilas).owed == panelday::OWED_DROP);
+  CHECK(gSerial.find("Solar panel alert for dev:860000000000001 not sent, trying again in 5 minutes") != std::string::npos);
+  CHECK(fileText().rfind(kSilasHead + "1,", 0) == 0 && !gPanelDaysDirty);
+  // Another try reads the same bytes: still owed, and still after a restart.
+  gMillis += 300000;
+  loopPanels();
+  CHECK(gEmails.empty() && gCardRequests == 0 && panelOf(kSilas).owed == panelday::OWED_DROP);
+  restartServer({kSilas});
+  CHECK(panelOf(kSilas).owed == panelday::OWED_DROP && panelOf(kSilas).usualSunMin == 829);
+  gMillis += 300000;
+  loopPanels();
+  CHECK(gEmails.empty() && gCardRequests == 0 && panelOf(kSilas).owed == panelday::OWED_DROP);
+  // The contacts are saved again: sent, at the next try.
+  setContacts(kContactsOne);
+  gMillis += 300000;
+  loopPanels();
+  CHECK(gEmails.size() == 1 && panelOf(kSilas).owed == 0);
+  CHECK_TEXT(gEmails.empty() ? "" : gEmails[0].to, "ops@example.com");
+  CHECK(gEmails.empty() || gEmails[0].message.rfind("dev:860000000000001: the solar panel is dropping out.", 0) == 0);
+  CHECK(fileText().rfind(kSilasHead + "0,", 0) == 0);
+  CHECK(gOpenFiles == 0 && gLiveJ == 0);
+
   // No memory for the list of recipients: the same.
   freshServer();
   for (int d = 0; d < 7; ++d) dailyReport(kSilas, "Silas", kDay0 + (uint32_t)d * kDaySec, 829);
@@ -7059,20 +7092,44 @@ static void testAlarmWithoutPanelVoltage() {
             1796389260.0);
   CHECK(gSms.size() == 1);
   CHECK_TEXT(gSms.empty() ? "" : gSms[0], "Silas: sun on the solar panel again after 38 h (panel 0.0V, battery 13.4V).");
-  // No sun, and no poll of the day read a panel voltage: the day's highest is 0, and the note
-  // has no "av". As the client writes it (the client harness has this note).
+  // No sun, and no poll of the day read a panel voltage, only the charge current: the note has
+  // no highest ("avMax") and no "av". As the client writes it (the client harness has this
+  // note). The text names no voltage, nor what one would tell of the panel's input (the
+  // review's 21st round): 0 V there read as an input with nothing behind it.
   freshServer();
   gNow = 1796371290.0;
   alarmNote("{\"c\":\"dev:860000000000001\",\"s\":\"Silas\",\"y\":\"solar\",\"t\":1796371200,\"alert\":\"panel_dark\","
-            "\"h\":26,\"avMax\":0,\"bv\":12.6,\"ic\":0,\"se\":true}",
+            "\"h\":26,\"bv\":12.6,\"ic\":0,\"se\":true}",
             1796371260.0);
   CHECK(gSms.size() == 1 && gEmails.size() == 1);
   CHECK_TEXT(gSms.empty() ? "" : gSms[0],
+             "Silas: no sun on the solar panel for 26 h (battery 12.6V). Its voltage was not read, only its charge "
+             "current.");
+  CHECK_TEXT(gEmails.empty() ? "" : gEmails[0].message, gSms.empty() ? "?" : gSms[0]);
+  CHECK(panelOf(kSilas).darkHours == 26 && panelOf(kSilas).saidAt == 1796371200UL);
+  CHECK(logHas("Solar panel of dev:860000000000001: no steady sun for 26 h (its voltage was not read)", "warn"));
+  CHECK(gSerial.find("V at most") == std::string::npos);
+  CHECK_TEXT(fileText(), "{\"c\":\"dev:860000000000001\",\"pd\":[2,0,26,1796371200,0,0,0,0,0,0,0,0,0]}\n");
+  // A highest of 0.0 is a voltage that a poll read: an input with nothing behind it.
+  freshServer();
+  gNow = 1796371290.0;
+  alarmNote("{\"c\":\"dev:860000000000001\",\"s\":\"Silas\",\"y\":\"solar\",\"t\":1796371200,\"alert\":\"panel_dark\","
+            "\"h\":26,\"avMax\":0,\"bv\":12.6,\"av\":0,\"ic\":0,\"se\":true}",
+            1796371260.0);
+  CHECK(gSms.size() == 1);
+  CHECK_TEXT(gSms.empty() ? "" : gSms[0],
              "Silas: no sun on the solar panel for 26 h: it read 0.0V at most (battery 12.6V). Check for snow, then "
              "its fuse, breaker and cable.");
-  CHECK(panelOf(kSilas).darkHours == 26 && panelOf(kSilas).saidAt == 1796371200UL);
   CHECK(logHas("Solar panel of dev:860000000000001: no steady sun for 26 h (it read 0.0 V at most)", "warn"));
-  CHECK_TEXT(fileText(), "{\"c\":\"dev:860000000000001\",\"pd\":[2,0,26,1796371200,0,0,0,0,0,0,0,0,0]}\n");
+  // A highest that is no voltage leaves the note unread, as before.
+  freshServer();
+  gNow = 1796371290.0;
+  alarmNote("{\"c\":\"dev:860000000000001\",\"s\":\"Silas\",\"y\":\"solar\",\"t\":1796371200,\"alert\":\"panel_dark\","
+            "\"h\":26,\"avMax\":\"0\",\"bv\":12.6,\"ic\":0,\"se\":true}",
+            1796371260.0);
+  CHECK(gSerial.find("Solar panel alarm from dev:860000000000001 is not in a layout this server reads") !=
+        std::string::npos);
+  CHECK(panelOf(kSilas).darkHours == 0);
 }
 
 // An alarm note that says something older than what the server holds is kept nowhere, and so
