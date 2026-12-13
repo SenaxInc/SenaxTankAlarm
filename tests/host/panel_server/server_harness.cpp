@@ -11026,9 +11026,112 @@ static void testRemovedWhileEstimatesUnread() {
   loopEstimates();
   CHECK(gPanelEstimatesTaken && gPanelEstimatesGoneCount == 0);
   CHECK(sameEstimate(estimateOf("dev:1"), kept1) && sameEstimate(estimateOf("dev:2"), kept2));  // read as written
-  // A removal once the file is taken up marks nothing: its own write takes the line out.
+  // A removal once the file is taken up marks nothing: its own write takes the line out
+  // (testEstimateSavesAtOnce()).
   CHECK(removeClientMetadata("dev:2"));
   CHECK(gPanelEstimatesGoneCount == 0 && hostText(kEstimatesFile).find("\"c\":\"dev:2\"") == npos);
+  removeEstimatesFiles();
+}
+
+// The writes of the estimates that do not wait for the daily one (Copilot's review 6 of PR 348): a
+// save of the settings with another count of panels (notePanelEstimateConfig()) writes the cleared
+// record at once, its lastEnd moved on to a day after the save, and a write that fails is tried
+// again by loop() PANEL_DAYS_RETRY_MS later; the same count changes nothing and writes nothing;
+// while the file is still to be read nothing is written, and the record takes the count when the
+// file is taken up. The removal of a client with an estimate (removeClientData()) writes the file at
+// once without its line; that of a client whose record holds no day writes nothing.
+static void testEstimateSavesAtOnce() {
+  const size_t npos = std::string::npos;
+  const auto noteSettings = [](const char *uid, const char *payload) {
+    JsonDocument doc;
+    CHECK(deserializeJson(doc, payload) == DeserializationError::Ok);
+    notePanelEstimateConfig(uid, doc.as<JsonVariantConst>());
+  };
+  freshServer();
+  setSettings(0, "dev:1", kTwoPanels);
+  setSettings(1, "dev:2", kOnePanel);
+  for (int d = 0; d < 3; ++d) {
+    profileReport("dev:1", d, kHillProf, "18.1", 111);
+    profileReport("dev:2", d, kHillProf, "18.1", 111);
+  }
+  gMillis += 300000;
+  loopEstimates();
+  dfuPanels();
+  const panelday::Estimate kept1 = estimateOf("dev:1");
+  CHECK(linesIn(hostText(kEstimatesFile)) == 3 && kept1.count == 2 && kept1.harvestDays[0] + kept1.harvestDays[1] > 1);
+  CHECK(!gPanelEstimatesDirty);
+
+  // Three panels, saved an hour after the last report: written at once, whatever the file's daily
+  // time, and a restart takes up the record as it was written.
+  gNow += 3600.0;
+  gMillis += 60000;
+  gEstimateWrites = 0;
+  setSettings(0, "dev:1", kThreePanels);
+  noteSettings("dev:1", kThreePanels);
+  const panelday::Estimate three = estimateOf("dev:1");
+  CHECK(gEstimateWrites == 1 && !gPanelEstimatesDirty && !gPanelEstimatesSaveSoon && !gPanelEstimatesFailed);
+  CHECK(three.count == 3 && three.lastEnd == (uint32_t)gNow + kDaySec);
+  CHECK(three.pkTenths[0] == 0 && three.pkTenths[1] == 0 && three.vocTenths[0] == 0 && three.vocTenths[1] == 0);
+  CHECK(three.harvestDays[0] + three.harvestDays[1] == 0 && three.fillDays[0] + three.fillDays[1] == 0);
+  loseRam({});
+  loadPanelDays();
+  CHECK(gPanelEstimatesTaken && sameEstimate(estimateOf("dev:1"), three));
+  // The same count again: nothing changes, nothing is written.
+  noteSettings("dev:1", kThreePanels);
+  CHECK(gEstimateWrites == 1 && !gPanelEstimatesDirty && sameEstimate(estimateOf("dev:1"), three));
+  // Two panels an hour later, and the write fails: loop() tries it again PANEL_DAYS_RETRY_MS after
+  // the try, not sooner, and the record waits in memory meanwhile.
+  gNow += 3600.0;
+  setSettings(0, "dev:1", kTwoPanels);
+  gEstimateWritesToFail = 1;
+  gSerial.clear();
+  noteSettings("dev:1", kTwoPanels);
+  const panelday::Estimate two = estimateOf("dev:1");
+  CHECK(gEstimateWrites == 2 && gPanelEstimatesDirty && gPanelEstimatesFailed);
+  CHECK(gSerial.find("ERROR: Panel estimates not saved, trying again in 5 minutes\n") != npos);
+  CHECK(two.count == 2 && two.lastEnd == (uint32_t)gNow + kDaySec);
+  gMillis += 299999;
+  loopEstimates();
+  CHECK(gEstimateWrites == 2 && gPanelEstimatesDirty);
+  gMillis += 1;
+  loopEstimates();
+  CHECK(gEstimateWrites == 3 && !gPanelEstimatesDirty && !gPanelEstimatesFailed && !gPanelEstimatesSaveSoon);
+  loseRam({});
+  loadPanelDays();
+  CHECK(sameEstimate(estimateOf("dev:1"), two));
+
+  // While the file is still to be read a save of another count changes nothing and writes nothing;
+  // the record reads the settings when the file is taken up (foldPanelEstimates()), and that clear
+  // asks for the write, which loop() makes.
+  loseRam({});
+  gEstimateOpensToFail = 1;
+  loadPanelDays();
+  CHECK(!gPanelEstimatesTaken);
+  gEstimateWrites = 0;
+  setSettings(0, "dev:1", kOnePanel);
+  noteSettings("dev:1", kOnePanel);
+  CHECK(gEstimateWrites == 0 && estimateOf("dev:1").lastEnd == 0 && estimateOf("dev:1").count == 0);
+  gMillis += 300000;
+  loopEstimates();
+  const panelday::Estimate one = estimateOf("dev:1");
+  CHECK(gPanelEstimatesTaken && gEstimateWrites == 1 && !gPanelEstimatesDirty);
+  CHECK(one.count == 1 && one.lastEnd == two.lastEnd && one.harvestDays[0] + one.harvestDays[1] == 0);
+
+  // The removal of a client with an estimate: the file is written at once, without its line.
+  gEstimateWrites = 0;
+  CHECK(removeClientMetadata("dev:2"));
+  dropSettings("dev:2");
+  const std::string without = hostText(kEstimatesFile);
+  CHECK(gEstimateWrites == 1 && !gPanelEstimatesDirty && !gPanelEstimatesSaveSoon);
+  CHECK(linesIn(without) == 2 && without.find("\"c\":\"dev:2\"") == npos && estimateLineOf(without, "dev:1") != "");
+  // That of a client whose record holds no day (an entry made by its alarm note): no write of the
+  // estimates, and the panel days' at once.
+  panelNote("dev:4", (uint32_t)gNow, 26);
+  CHECK(findPanelClient("dev:4") != nullptr && estimateOf("dev:4").lastEnd == 0);
+  gWrites = 0;
+  CHECK(removeClientMetadata("dev:4"));
+  CHECK(gEstimateWrites == 1 && gWrites == 1 && hostText(kEstimatesFile) == without);
+  CHECK(fileText().find("\"c\":\"dev:4\"") == npos);
   removeEstimatesFiles();
 }
 
@@ -11073,6 +11176,7 @@ int main() {
   testEstimatesWaitForUnreadSettings();
   testEstimateSettingsWaitWhileUnread();
   testRemovedWhileEstimatesUnread();
+  testEstimateSavesAtOnce();
   testLateReadAsFirst();
   testTooManyWait();
   testLateReadIntoFullTable();
