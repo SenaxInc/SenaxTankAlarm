@@ -1,0 +1,267 @@
+#!/usr/bin/env python3
+"""Lifts the server sketch's panel code out of the sketch, for server_harness.cpp.
+
+    extract.py <repo> <out file>
+
+Whole functions by name, the per-client record, the table of panels, and the parts of loop(),
+enableDfuMode(), handleAlarm(), handleDaily(), removeClientData(), sendDailyEmail(), the site
+page's JSON and handleConfigPost() (its answer to settings too large to keep) that the panel work
+touches, each wrapped in a function of its own. Every marker must be found exactly once, so a
+change to the sketch that moves one stops the build instead of testing something else.
+"""
+import os, re, sys
+# PANEL_EXTRACT_LOOSE=1: for sketches with a planted mistake (mutate_server.py), which may lack
+# what the asserts below look for.
+LOOSE = os.environ.get('PANEL_EXTRACT_LOOSE') == '1'
+repo, out_path = sys.argv[1], sys.argv[2]
+s = open(repo + '/TankAlarm-112025-Server-BluesOpta/TankAlarm-112025-Server-BluesOpta.ino').read()
+
+def body_end(start):
+    depth = 0
+    k = s.index('{', start)
+    while True:
+        c = s[k]
+        if c == '{':
+            depth += 1
+        elif c == '}':
+            depth -= 1
+            if depth == 0:
+                return k + 1
+        k += 1
+
+def function(name):
+    found = list(re.finditer(r'\nstatic [^\n;]*\b' + name + r'\([^;{]*\)\s*\{', s))
+    assert len(found) == 1, (name, len(found))
+    start = found[0].start() + 1
+    return s[start:body_end(start)]
+
+def between(first, last, keep_last=False):
+    assert s.count(first) == 1, (first[:60], s.count(first))
+    i = s.index(first)
+    j = s.index(last, i)
+    assert s.count(last, i) >= 1, last[:60]
+    return s[i:j + (len(last) if keep_last else 0)]
+
+parts = []
+# The per-client record.
+i = s.index('\nstruct ClientMetadata {') + 1
+parts.append(s[i:s.index('\n};\n', i) + 4])
+parts.append('static ClientMetadata gClientMetadata[MAX_CLIENT_METADATA];\nstatic uint8_t gClientMetadataCount = 0;\n')
+# (Its comments may name panelday's functions: what it must not hold is a panel's type.)
+assert 'panelday::' not in re.sub(r'//[^\n]*', '', parts[0]), 'the client metadata holds a panel again'
+# The table of panels, which is not part of the metadata.
+# ... with what waits for the file, which is declared right after it.
+parts.append(between('struct PanelClient {\n', 'static panelday::Arrivals gPanelWaiting;\n', True))
+assert parts[-1].count('static uint8_t gPanelClientCount = 0;\n') == 1
+# The panel's globals, whole: the file's state, its tries, and the alert emails' retry and turn.
+# (up to the end of the lines that hold the turn, whatever they set the retry to: the harness tests
+# the time)
+assert s.count('static bool gPanelDaysDirty = false;\n') == 1 and s.count('\nstatic uint8_t gPanelAlertFirst = 0;\n') == 1
+_i = s.index('static bool gPanelDaysDirty = false;\n')
+_j = s.index('\nstatic uint8_t gPanelAlertFirst = 0;\n', _i) + len('\nstatic uint8_t gPanelAlertFirst = 0;\n')
+# The turn's kind of email, which follows the turn's client. A sketch from before the turn went by
+# emails (to run the cases on it that are new with that) has none: a stand-in that it never reads.
+KIND_TURN = 'static uint8_t gPanelAlertFirstKind = 0;\n'
+if s.startswith(KIND_TURN, _j):
+    parts.append(s[_i:_j + len(KIND_TURN)])
+else:
+    assert s.count('gPanelAlertFirstKind') == 0
+    parts.append(s[_i:_j] + KIND_TURN)
+for name in ['gPanelDaysTryMillis', 'PANEL_DAYS_RETRY_MS', 'gPanelDaysTaken', 'gPanelDaysLoadTries', 'gPanelDaysLoadMillis',
+             'PANEL_DAYS_LOAD_TRIES', 'gPanelAlertRefused', 'gPanelAlertRefusedMillis', 'PANEL_ALERT_RETRY_MS',
+             'gPanelDaysLackUntil']:
+    assert name in parts[-1], name
+parts.append(between('#ifndef PANEL_DAYS_PATH\n', '#endif\n', True))
+# The file of panel estimates (PR 348), beside it.
+parts.append(between('#ifndef PANEL_ESTIMATES_PATH\n', '#endif\n', True))
+# The stored files (PR 344, on master since 2026-12-13): the paths its table names, the table with
+# the file of panel days in it, what each load found, and the functions that a load, a save and the
+# contacts' reader go through. The table is lifted whole, so a file added to it is built here too.
+for name in ['SENSOR_REGISTRY_PATH', 'CLIENT_METADATA_CACHE_PATH', 'CLIENT_CONFIG_CACHE_PATH', 'CONTACTS_CONFIG_PATH',
+             'MAX_HISTORY_SETTINGS_FILE_SIZE']:
+    found = re.findall(r'\n#define ' + name + r' ("[^"\n]*"|[^\s/]+)[ \t]*(?://[^\n]*)?\n', s)
+    assert len(found) == 1, (name, found)
+    parts.append('#define %s %s\n' % (name, found[0]))
+stores = between('enum ServerStoreId : uint8_t {\n', '#define STORE_RETRY_INTERVAL_MS 60000UL\n', True)
+assert LOOSE or stores.count('{ "/fs" PANEL_DAYS_PATH,            "panel days",            0UL,     true  }') == 1
+assert LOOSE or stores.count('{ "/fs" PANEL_ESTIMATES_PATH,       "panel estimates",       0UL,     true  }') == 1
+parts.append(stores)
+parts.append('static void storeNoteLoad(uint8_t store, TankAlarmStored found);\n'
+             'static bool storeMaySave(uint8_t store);\n'
+             'static bool loadStoreJson(uint8_t store, JsonDocument &doc, uint8_t attempts, bool wantArray);\n'
+             'static TankAlarmStored readContactsConfig(JsonDocument &doc);\n')
+protos = between('static const char *panelSiteName(const char *clientUid);\n', 'static void retryPanelDaysLoad();\n', True)
+parts.append('static ClientMetadata *findClientMetadata(const char *clientUid);\n'
+             'static ClientMetadata *findOrCreateClientMetadata(const char *clientUid);\n' + protos)
+# The contacts, as the email alert reads them (readContactsConfig(), master's since PR 344): the
+# declaration of the reader for callers that only read, and the functions themselves further down.
+parts.append(between('static bool loadContactsConfig(JsonDocument &doc);\n', '\n', True))
+# Whether a file that did not open is not there.
+parts.append(function('posix_no_such_file'))
+# The email alert, whole: its declaration with the default arguments, its recipient cap, itself.
+parts.append(between('static uint8_t sendEmailAlert(const char *subject, const char *message, const char *alarmId = nullptr,\n',
+                     'bool *failed = nullptr);\n', True))
+parts.append(between('#ifndef MAX_EMAIL_ALERT_RECIPIENTS\n', '#endif\n', True))
+# The kinds of alert email a panel can owe, in the order they are tried, with what each tells of.
+parts.append(between('// The alert emails that a client\'s panel can owe (panelday::ClientPanel::owed), each an email of\n',
+                     '"sendOwedPanelAlerts() writes both kinds of email into one buffer");\n', True))
+for name in ['isValidClientUid', 'findClientMetadata', 'findOrCreateClientMetadata', 'findPanelClient',
+             'findOrCreatePanelClient', 'removePanelClient', 'panelSiteName', 'panelSettingsFor',
+             'panelOffsetMinutes', 'notePanelDay', 'holdPanelArrival',
+             'takePanelArrival', 'sendOwedPanelAlerts',
+             'retryOwedPanelAlerts', 'notePanelAlarm', 'addPanelsToDailyEmail', 'savePanelDays', 'savePanelDaysIfDirty',
+             'readPanelDays', 'settlePanelDays', 'loadPanelDays', 'retryPanelDaysLoad', 'storeNoteLoad', 'storeMaySave',
+             'loadStoreJson', 'readContactsConfig', 'loadContactsConfig',
+             'emailListHas', 'addToEmailList', 'sendEmailAlert', 'addPanelStatus', 'addPanelsToClientList',
+             'addEpochSeconds',  # (master's, since PR 345: the list's configurations give their times with it)
+             # The panel estimates (PR 348), whole.
+             'unlinkPanelClient', 'foldPanelEstimates', 'notePanelEstimateInputs', 'notePanelEstimateInputsDue',
+             'notePanelEstimateConfig', 'addPanelEstimateStatus', 'savePanelEstimates', 'savePanelEstimatesIfDue',
+             'readPanelEstimates', 'settlePanelEstimates', 'loadPanelEstimates', 'retryPanelEstimatesLoad',
+             'takeUpRestoredPanelEstimates']:
+    parts.append(function(name))
+
+# The answer to a client's settings that are too large to keep (handleConfigPost()), with the
+# kinds of outcome of their dispatch and the size that the answer's words give.
+parts.append(between('enum class ConfigDispatchStatus {\n', '};\n', True))
+parts.append(between('#define CLIENT_CONFIG_SNAPSHOT_PAYLOAD_MAX ', '\n', True))
+too_large = between('      if (status == ConfigDispatchStatus::PayloadTooLarge) {\n', '        return;\n      }\n',
+                    True)
+assert LOOSE or 'respondStatus(client, 413,' in too_large
+parts.append('static void answerConfigDispatch(EthernetClient &client, ConfigDispatchStatus status) {\n' + too_large +
+             '}\n')
+
+# setup() takes up the file of panel days, once.
+start = '  loadPanelDays();  // Each client\'s solar panel days\n'
+assert LOOSE or (s.count(start) == 1 and s.index('\nvoid setup() {') < s.index(start) < s.index('\nvoid loop() {'))
+# loop(): the file when it is still to be taken up, then its write, then the owed alerts.
+# (the lines from the first one's comment to the empty line after them, so that a planted mistake
+# in one of them is still lifted, and run)
+passes = between('  // The file of panel days, when it could not be read whole at the start\n', '\n\n') + '\n'
+assert LOOSE or passes == ('  // The file of panel days, when it could not be read whole at the start\n'
+                           '  retryPanelDaysLoad();\n'
+                           '  // The panel days, when their last write failed, or when what waited for the file was taken\n'
+                           '  savePanelDaysIfDirty(false);\n'
+                           '  // The panel alert emails that were not sent, and those that days which waited owe\n'
+                           '  retryOwedPanelAlerts();\n'), passes
+assert s.index('\nvoid loop() {') < s.index(passes)
+parts.append('static void loopPanels() {\n' + passes + '}\n')
+# loop()'s passes of the panel estimates (PR 348), which follow those of the panel days.
+est_passes = between('  // The panel estimates: their file when it could not be read whole when the panel days were\n', '\n\n') + '\n'
+assert LOOSE or est_passes.endswith('  retryPanelEstimatesLoad();\n'
+                                    '  notePanelEstimateInputsDue();\n'
+                                    '  savePanelEstimatesIfDue(false);\n'), est_passes
+assert s.index(passes) < s.index(est_passes) < s.index('\nstatic void recoverOrphanedTmpFiles() {')
+parts.append('static void loopEstimates() {\n' + est_passes + '}\n')
+# enableDfuMode(): a last try at the file, then its write, before the firmware update restarts.
+# (the lines between the save before them and the update itself)
+dfu_fn = function('enableDfuMode')
+assert dfu_fn.count('  saveHistorySettings();\n') == 1 and dfu_fn.count('\n\n#if defined(TANKALARM_DFU_MCUBOOT)\n  bool success') == 1
+_i = dfu_fn.index('  saveHistorySettings();\n') + len('  saveHistorySettings();\n')
+dfu = dfu_fn[_i:dfu_fn.index('\n#if defined(TANKALARM_DFU_MCUBOOT)\n  bool success', _i)]
+assert LOOSE or dfu == ('  // A last try at a file of panel days that is still to be taken up: it is not written before,\n'
+                        '  // and what waits for it would be lost with the restart. This try is not one of\n'
+                        '  // loadPanelDays()\'s. A file that does not read whole now is left as it is: the server that\n'
+                        '  // starts next has all its tries at it, where giving it up here would lose the lines not read,\n'
+                        '  // two weeks of days, for what waited in these minutes.\n'
+                        '  if (!gPanelDaysTaken) {\n'
+                        '    const TankAlarmStored panelDaysFound = readPanelDays();\n'
+                        '    storeNoteLoad(STORE_PANEL_DAYS, panelDaysFound);\n'
+                        '    if (panelDaysFound != TANKALARM_STORED_UNREAD) {\n'
+                        '      settlePanelDays();\n'
+                        '    }\n'
+                        '  }\n'
+                        '  savePanelDaysIfDirty(true);\n'
+                        '  // The panel estimates, whatever their file\'s daily time, once that file is taken up\n'
+                        '  // (savePanelEstimatesIfDue()).\n'
+                        '  savePanelEstimatesIfDue(true);\n'), dfu
+parts.append('static void dfuPanels() {\n' + dfu + '}\n')
+
+# handleAlarm(): the system alarms, up to where the sensor alarms begin.
+alarm = between('static void handleAlarm(JsonDocument &doc, double epoch) {\n',
+                '  uint8_t sensorIndex = doc["k"].as<uint8_t>();\n  SensorRecord *rec = upsertSensorRecord(clientUid, sensorIndex);\n')
+parts.append(alarm + '  sensorAlarms++;\n}\n')
+
+# handleDaily(): up to the alarm summary.
+daily = between('static void handleDaily(JsonDocument &doc, double epoch) {\n',
+                '  // Process alarm summary from daily report (backup notification path).\n')
+assert LOOSE or 'notePanelDay(clientUid' in daily
+parts.append(daily + '}\n')
+
+# removeClientData(): the metadata's removal and the panel's, which follows it. The sensor
+# records' removal before the two is left out.
+whole = function('removeClientData')
+removal = between('  // Remove client metadata\n', '\n  // Remove client config snapshot')  # master's comment goes on
+assert whole.count(removal) == 1
+assert LOOSE or ('removePanelClient(clientUid)' in removal and 'savePanelDaysIfDirty(true);' in removal)
+parts.append('static bool removeClientMetadata(const char *clientUid) {\n  bool removedAny = false;\n' + removal +
+             '  return removedAny;\n}\n')
+
+# The client list's JSON (sendClientDataJson()): its clients that have a configuration and no
+# sensor record, the whole loop ...
+page_fn = function('sendClientDataJson')
+only = between('  // Include clients that have cached configs but no telemetry data yet.\n',
+               '  // In summary mode, return server metadata + client list but skip config payloads\n')
+assert page_fn.count(only) == 1
+parts.append('static void pageConfigOnlyClients(JsonArray clientsArr, const String &clientFilter) {\n' + only + '}\n')
+# ... and its end, from there to the function's last line: the check that the list is whole, the
+# panels' badges, the answer, for the summary and for the list with the configurations.
+tail_at = page_fn.index('  // In summary mode, return server metadata + client list but skip config payloads\n')
+tail = page_fn[tail_at:]
+assert tail.endswith('}')
+parts.append('#define MAX_CONFIG_DISPATCH_RETRIES ' +
+             re.search(r'\n#define MAX_CONFIG_DISPATCH_RETRIES (\d+)\n', s).group(1) + '\n'
+             'static void pageTail(EthernetClient &client, JsonDocument &doc, JsonArray clientsArr, const String &clientFilter,\n'
+             '                     const bool summaryOnly) {\n' + tail + '\n')
+# The badges are added by the pass alone, and the pass comes after each check that the list is
+# whole and right before its answer: twice, once for the summary and once for the full list.
+code = '\n'.join(line for line in s.split('\n') if not line.lstrip().startswith('//'))
+if not LOOSE:
+    assert code.count('addPanelStatus(') == 3, code.count('addPanelStatus(')            # prototype, definition, the pass
+    assert code.count('addPanelsToClientList(') == 4, code.count('addPanelsToClientList(')  # prototype, definition, two calls
+    assert page_fn.count('addPanelsToClientList(doc, clientsArr);') == 2
+    assert tail.count('addPanelsToClientList(doc, clientsArr);') == 2 and tail.count('doc.overflowed()') == 2
+    assert tail.count('respondJson(client, doc);') == 2 and page_fn.count('respondJson(client, doc);') == 2
+    for which in (str.index, str.rindex):
+        check_at = which(tail, 'doc.overflowed()')
+        pass_at = which(tail, 'addPanelsToClientList(doc, clientsArr);')
+        answer_at = which(tail, 'respondJson(client, doc);')
+        assert check_at < pass_at < answer_at, 'the badges are not added between the check and the answer'
+        between_them = [line.strip() for line in tail[pass_at:answer_at].split('\n')[1:] if line.strip()]
+        assert between_them == [], ('something stands between the badges and the answer', between_them)
+    # Nothing is added to a client's entry before the check any more.
+    assert 'pan' not in re.findall(r'clientObj\["(\w+)"\]', page_fn), 'a "pan" is written outside the pass'
+
+# sendDailyEmail(): from the check of the document that holds the levels, over the panels' lines,
+# to what is left out when the email is too large.
+lines = between('  // Check if JSON document overflowed during population\n',
+                '  buffer[len] = \'\\0\';\n\n  J *req = notecard.newRequest("note.add");\n')
+assert LOOSE or (lines.count('doc.remove("panels");') == 2 and 'doc.remove("id");' in lines and
+                 lines.count('addPanelsToDailyEmail(doc, now);') == 1 and lines.count('doc.overflowed()') == 2)
+# The levels' check comes before the panels' lines, and the panels' own after them.
+assert LOOSE or lines.index('doc.overflowed()') < lines.index('addPanelsToDailyEmail(doc, now);') < lines.rindex('doc.overflowed()')
+lines = lines.replace('    return;\n', '    return 0;\n')
+assert LOOSE or lines.count('return 0;') == 2
+# The message id that the sketch sets the document's id from (and puts back in where the body fits
+# with it once the panels' lines are out): here, the id that the document comes in with.
+assert LOOSE or function('sendDailyEmail').count(
+    '  char messageId[80];\n  buildEmailMessageId(messageId, sizeof(messageId));\n  doc["id"] = messageId;') == 1
+parts.append('static size_t dailyEmailBody(JsonDocument &doc, double now, char *out, size_t outSize) {\n'
+             '  char messageId[80];\n'
+             '  snprintf(messageId, sizeof(messageId), "%s", doc["id"] | "");\n' + lines +
+             '  buffer[len] = \'\\0\';\n  if (len < outSize) memcpy(out, buffer, len + 1);\n  return len;\n}\n')
+
+# The contacts' copy in memory is a std::string here (server_harness.cpp), which a String() is not.
+for i, part in enumerate(parts):
+    if part.startswith('static TankAlarmStored readContactsConfig(JsonDocument &doc) {'):
+        assert part.count('    gContactsCache = String();\n') == 1
+        parts[i] = part.replace('    gContactsCache = String();\n', '    gContactsCache = std::string();\n')
+
+# The Opta's unsigned long is 32 bits, and so is a constant written with UL there: here the lifted
+# code's longs are 32 bits (server_harness.cpp), and its UL constants are written with U, so that
+# a sum with one wraps here as it does there.
+LONG_CONSTANT = r'\b(0[xX][0-9A-Fa-f]+|0[bB][01]+|\d+)'
+text = re.sub(LONG_CONSTANT + r'UL\b', r'\1U', '\n'.join(parts))
+assert not re.search(LONG_CONSTANT + r'[uU]?[lL]+[uU]?\b', text), 'a long constant that the harness does not make 32 bits'
+open(out_path, 'w').write(text)
+print('lifted', len(parts), 'parts')

@@ -10361,8 +10361,9 @@ static void testPanelTooSmall() {
   makeProfile(early, '.', 20, "157997777531");
   for (int day = 0; day < 7; ++day) CHECK(addProfileDay(panel, day, early, 555, 353, 70) == 0);
   CHECK(readDays(panel.strip, 70).workDays == 7 && readDays(panel.strip, 70).smallDays == 0);
-  // Days without their start (the client had no power at sunrise) count when they worked through
-  // the middle of the day, and are told apart.
+  // Days without their start (no readings when the sun came up: the client had no power then, or
+  // could not read the charger) count when they worked through the middle of the day, and are told
+  // apart.
   memset(&panel, 0, sizeof(panel));
   char cut[SLOTS + 1];
   makeProfile(cut, '-', 20, "5678999876543210");
@@ -10996,15 +10997,18 @@ static void testVerdictTexts() {
              "part: its best half hour gave 54.8 W, against its rated 70 W. The site uses more than the panel puts "
              "back: a bigger panel or a smaller load.");
   CHECK(plainAscii(alert));
-  // ... where the client loses power every night: the battery is named too.
+  // ... where the client loses power every night: its readings miss the sunrise, and the battery is
+  // named as what may be at fault if it had no power then. A client that had power and could not
+  // read the charger until later in the morning (its link down) sends the same profile, so the
+  // words say no more than the readings show.
   const ClientPanel cut = panelAfter(*fortnightNamed("too small, cut off each night: load 2 A, clear winter"));
   describeVerdictAlert(cut, VERDICT_SMALL, "Silas", 0, alert, sizeof(alert));
   CHECK_TEXT(alert,
              "Silas: the solar panel looks too small for this site: the battery took all it gave on 7 days of the last "
              "week. It took everything from morning to evening, so it did not fill. The panel itself is not the weak "
              "part: its best half hour gave 54.8 W, against its rated 70 W. The site uses more than the panel puts "
-             "back: a bigger panel or a smaller load. On 7 of those days the client had no power when the sun came up, "
-             "so the battery may also no longer hold a night's worth.");
+             "back: a bigger panel or a smaller load. On 7 of those days the client's readings missed the sunrise: if "
+             "it had no power then, the battery may also no longer hold a night's worth.");
 
   // Shade, alone and with one of the other two, on UTC and on the server's clock.
   const ClientPanel shade = panelAfter(*fortnightNamed("shade 13:00 to 15:30, hungry, mixed winter"));
@@ -11172,8 +11176,9 @@ static void testVerdictTexts() {
   describeVerdictAlert(wideCut, VERDICT_SMALL, kLongestSite, -360, alert, sizeof(alert));
   CHECK(strstr(alert, "The panel itself is not the weak part: its best half hour gave 6553.5 W, against its rated "
                       "13107 W.") != nullptr);
-  CHECK(strstr(alert, "On 8 of those days the client had no power") != nullptr && strstr(alert, "night's worth.") != nullptr);
-  CHECK(strlen(alert) == 532);
+  CHECK(strstr(alert, "On 8 of those days the client's readings missed the sunrise: if it had no power then") != nullptr &&
+        strstr(alert, "night's worth.") != nullptr);
+  CHECK(strlen(alert) == 550);
   CHECK(strlen(alert) < VERDICT_ALERT_TEXT_MAX);
   CHECK(plainAscii(alert));
 
