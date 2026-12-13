@@ -8311,6 +8311,13 @@ static bool sendPanelAlarm(const panelday::Change &change) {
   // The note is the Notecard's from here, or the note buffer's in flash when the Notecard does
   // not take it. publishNote() gives no result to go by.
   publishNote(ALARM_FILE, doc, true);
+  // publishNote() kicks the watchdog before its request, which can hold the loop for up to the
+  // Notecard library's 30 seconds while the modem is busy. The pass can then go on to safeSleep()
+  // with no other kick, and safeSleep() kicks first after its first piece of sleep (5 seconds in
+  // ECO, 15 in LOW_POWER and CRITICAL_HIBERNATE), with the flash copy written before that
+  // (notePanelPoll()): the watchdog's 30 seconds would run out, and the client restart. Kicked
+  // here, they start again once the note has gone or been buffered.
+  dfuKickWatchdog();
   return true;
 }
 
