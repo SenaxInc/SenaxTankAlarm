@@ -140,7 +140,9 @@ static void publishNote(const char *fileName, JsonDocument &doc, bool syncNow) {
 // request in a case that does not look for one fails there. (And the hub settings, which
 // testChargerOnlyIsConfigured() looks at: what a request was given is noted as "key=value;".
 // Its name also goes into gCardTrace, among the kicks of the watchdog, which
-// testHubSettingsKickTheWatchdog() looks at.)
+// testHubSettingsKickTheWatchdog() and testSyncWhenTheLastIsLeftOut() look at.) A request holds
+// the loop for gRequestMs, which a case can set to the Notecard library's 29 seconds, and the
+// time of the last kick is kept.
 struct J {
   std::string name;
   std::string fields;
@@ -155,12 +157,17 @@ static unsigned long gRequestsEver = 0, gRequestsExpected = 0;
 static bool gNoRequestMemory = false;  // newRequest() gives none
 static bool gRequestFails = false;     // sendRequest() says that it failed
 static std::string gCardTrace;
-static void dfuKickWatchdog() { gCardTrace += "kick "; }
+static unsigned long gRequestMs = 0, gLastKickMillis = 0;
+static void dfuKickWatchdog() {
+  gCardTrace += "kick ";
+  gLastKickMillis = gMillis;
+}
 struct NotecardStub {
   J *newRequest(const char *name) { return gNoRequestMemory ? nullptr : new J{name, ""}; }
   bool sendRequest(J *req) {
     gRequests.push_back({req->name, gNotes.size(), req->fields});
     gCardTrace += req->name + " ";
+    gMillis += gRequestMs;
     ++gRequestsEver;
     delete req;
     return !gRequestFails;
@@ -169,6 +176,7 @@ struct NotecardStub {
   J *requestAndResponse(J *req) {
     gRequests.push_back({req->name, gNotes.size(), req->fields});
     gCardTrace += req->name + " ";
+    gMillis += gRequestMs;
     ++gRequestsEver;
     delete req;
     return new J{"answer", ""};
@@ -343,6 +351,9 @@ static void start(uint8_t monitors, bool dailyOn) {
   gNow = 1796400030.5;
   gNotes.clear();
   gRequests.clear();
+  gCardTrace.clear();
+  gRequestMs = 0;
+  gLastKickMillis = 0;
   gNotecardAvailable = true;
   gNoRequestMemory = false;
   gRequestFails = false;
@@ -1990,6 +2001,7 @@ static void testSyncWhenTheLastIsLeftOut() {
   }
   CHECK(!checkSync());
   CHECK_NUM(countText(gSerial, kSyncFailedPrint), 0);
+  CHECK_TEXT(gCardTrace, "");
 
   // One allocation fails, each in turn.
   unsigned passes = 0, lastOut = 0;
@@ -2009,6 +2021,7 @@ static void testSyncWhenTheLastIsLeftOut() {
     if (gDailyReportGivenUp) {
       CHECK_NUM(gNotes.size(), 0);
       CHECK_NUM(gRequests.size(), 0);
+      CHECK_TEXT(gCardTrace, "");
       continue;
     }
     CHECK_NUM(countNotes(ALARM_FILE), 0);
@@ -2017,6 +2030,9 @@ static void testSyncWhenTheLastIsLeftOut() {
     const bool asked = checkSync();
     CHECK(asked == sixthOut);
     CHECK_NUM(countText(gSerial, kSyncFailedPrint), 0);
+    // The watchdog is kicked before the request and right after it (below), and not at all
+    // where there is none.
+    CHECK_TEXT(gCardTrace, asked ? "kick hub.sync kick " : "");
     if (!asked) {
       continue;
     }
@@ -2067,6 +2083,7 @@ static void testSyncWhenTheLastIsLeftOut() {
   CHECK_NUM(gRequests.size(), 0);
   CHECK_NUM(countText(gSerial, kSyncFailedPrint), 0);
   CHECK_NUM(gCurrentLoopI2cErrors, 0);
+  CHECK_TEXT(gCardTrace, "");
 
   // The Notecard does not take the request: it was made once, the serial port says what
   // becomes of the report, and the report's end runs as ever.
@@ -2081,6 +2098,7 @@ static void testSyncWhenTheLastIsLeftOut() {
   CHECK(!gDailyReportGivenUp);
   CHECK_NUM(gCurrentLoopI2cErrors, 0);
   CHECK_NUM(gSchedules, 1);
+  CHECK_TEXT(gCardTrace, "kick hub.sync kick ");
 
   // No memory for the request either: none is sent, and the serial port says the same.
   clientSixMonitors();
@@ -2095,6 +2113,7 @@ static void testSyncWhenTheLastIsLeftOut() {
   CHECK(!gDailyReportGivenUp);
   CHECK_NUM(gCurrentLoopI2cErrors, 0);
   CHECK_NUM(gSchedules, 1);
+  CHECK_TEXT(gCardTrace, "kick kick ");
 
   // With the day's I2C errors at the threshold their alarm follows the report, with a sync of
   // its own. The client asks for the report's sync all the same, before that alarm is made.
@@ -2108,6 +2127,31 @@ static void testSyncWhenTheLastIsLeftOut() {
   CHECK(checkSync());
   if (gRequests.size() == 1) {
     CHECK_NUM(gRequests[0].notesBefore, 1);
+  }
+  CHECK_TEXT(gCardTrace, "kick hub.sync kick ");
+
+  // The request takes the Notecard library's 29 seconds, as when the Notecard does not answer
+  // (Copilot's twenty-ninth review), answered in the end or not. Kicked only before it, the
+  // watchdog would have gone those 29 seconds without a kick by the end of the pass, which then
+  // goes on to safeSleep() with no other: that kicks first after its first piece of sleep, 5
+  // seconds in ECO and 15 in LOW_POWER, and the watchdog's 30 seconds would run out. It is kicked
+  // right after the request, and the pass ends with the time since then none.
+  for (int refused = 0; refused < 2; ++refused) {
+    clientSixMonitors();
+    gRequestFails = refused == 1;
+    gRequestMs = 29000;
+    heapLeft(firstK, 1);
+    const unsigned long before = gMillis;
+    reportPass(true);
+    heapLeft(-1);
+    CHECK_NUM(gNotes.size(), 1);
+    CHECK(checkSync());
+    CHECK_NUM(countText(gSerial, kSyncFailedPrint), refused);
+    CHECK(!gDailyReportGivenUp);
+    CHECK_NUM(gSchedules, 1);
+    CHECK_TEXT(gCardTrace, "kick hub.sync kick ");
+    CHECK_NUM(gMillis - before, 29000);
+    CHECK_NUM(gMillis - gLastKickMillis, 0);
   }
 }
 

@@ -405,27 +405,28 @@ assert report_code.count('leftOutForMemory') == 4, report_code.count('leftOutFor
 # The report's last part asks the Notecard for the sync. Whether the last part that went out
 # did is kept at the one place that publishes a part, and asked once, after the parts and before
 # the report's end: when it did not, the client asks the Notecard itself, if that takes notes.
+# The watchdog is kicked before that request and right after it, answered or not (Copilot's
+# twenty-ninth review): the request can take the Notecard library's 29 seconds, and the pass can
+# then go on to safeSleep() with no other kick. Every kick of the report is dfuKickWatchdog(),
+# which daily_harness.cpp traces (testSyncWhenTheLastIsLeftOut() runs the request slow).
 once(report_code, '    bool syncNow = (monitorCursor >= eligibleCount);\n    publishNote(DAILY_FILE, doc, syncNow);\n'
                   '    queuedAny = true;\n    lastPartSynced = syncNow;\n    ++part;\n  }\n', 'sendDailyReport()')
 once(report_code, '  bool lastPartSynced = false;', 'sendDailyReport()')
 assert report_code.count('lastPartSynced') == 3, report_code.count('lastPartSynced')  # defined, set, asked
 sync_code = ('  if (!lastPartSynced && gNotecardAvailable) {\n'
-             '#ifdef TANKALARM_WATCHDOG_AVAILABLE\n'
-             '    #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)\n'
-             '      mbedWatchdog.kick();\n'
-             '    #else\n'
-             '      IWatchdog.reload();\n'
-             '    #endif\n'
-             '#endif\n'
+             '    dfuKickWatchdog();\n'
              '    J *syncReq = notecard.newRequest("hub.sync");\n'
              '    if (syncReq == nullptr || !notecard.sendRequest(syncReq)) {\n'
              '      Serial.println(F("Daily report: sync request failed; it goes with the Notecard\'s next sync"));\n'
              '    }\n'
+             '    dfuKickWatchdog();\n'
              '  }\n')
 once(report_code, sync_code, 'sendDailyReport()')
 assert report_code.index('    lastPartSynced = syncNow;\n') < report_code.index(sync_code) \
     < report_code.index('    publishNote(ALARM_FILE, doc, true);\n'), 'where the sync is asked for'
 assert report_code.count('notecard.') == 2, report_code.count('notecard.')
+assert report_code.count('dfuKickWatchdog();') == 2, report_code.count('dfuKickWatchdog();')
+assert 'Watchdog.' not in report_code and 'WATCHDOG' not in report_code, 'a kick that the trace does not see'
 # What is owed is told with the hours of its telling.
 once(note, '  const panelday::Change owed = gPanelWatch.owedNow();\n'
            '  if (owed.event != panelday::EVENT_NONE && sendPanelAlarm(owed)) {\n    gPanelWatch.said();\n', 'notePanelPoll()')

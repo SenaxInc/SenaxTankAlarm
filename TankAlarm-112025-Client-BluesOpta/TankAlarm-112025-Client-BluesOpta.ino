@@ -8283,12 +8283,12 @@ static bool sendPanelAlarm(const panelday::Change &change) {
   // The note is the Notecard's from here, or the note buffer's in flash when the Notecard does
   // not take it. publishNote() gives no result to go by.
   publishNote(ALARM_FILE, doc, true);
-  // publishNote() kicks the watchdog before its request, which can hold the loop for up to the
-  // Notecard library's 30 seconds while the modem is busy. The pass can then go on to safeSleep()
-  // with no other kick, and safeSleep() kicks first after its first piece of sleep (5 seconds in
-  // ECO, 15 in LOW_POWER and CRITICAL_HIBERNATE), with the flash copy written before that
-  // (notePanelPoll()): the watchdog's 30 seconds would run out, and the client restart. Kicked
-  // here, they start again once the note has gone or been buffered.
+  // publishNote() kicks the watchdog before its request, which can hold the loop for up to 29
+  // seconds (the Notecard library's time limit for a request) while the modem is busy. The pass
+  // can then go on to safeSleep() with no other kick, and safeSleep() kicks first after its first
+  // piece of sleep (5 seconds in ECO, 15 in LOW_POWER and CRITICAL_HIBERNATE), with the flash
+  // copy written before that (notePanelPoll()): the watchdog's 30 seconds would run out, and the
+  // client restart. Kicked here, they start again once the note has gone or been buffered.
   dfuKickWatchdog();
   return true;
 }
@@ -9811,18 +9811,19 @@ static void sendDailyReport() {
   // of a Notecard that takes no notes: the parts are then in the note buffer, and go to the
   // Notecard later without that sync.)
   if (!lastPartSynced && gNotecardAvailable) {
-#ifdef TANKALARM_WATCHDOG_AVAILABLE
-    // As before each note above: a request to the Notecard can take long.
-    #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
-      mbedWatchdog.kick();
-    #else
-      IWatchdog.reload();
-    #endif
-#endif
+    // As before each note above: a request to the Notecard can hold the loop for up to 29
+    // seconds (the Notecard library's time limit for a request) while the modem is busy. So the
+    // watchdog is kicked after the request too, answered or not. Where no I2C alarm follows
+    // (below), the pass can go on to safeSleep() at the end of loop() with no other kick, and
+    // safeSleep() kicks first after its first piece of sleep (5 seconds in ECO, 15 in LOW_POWER),
+    // with the panel's day written to flash before that as a rule (finishPanelDay()): the
+    // watchdog's 30 seconds would run out, and the client restart.
+    dfuKickWatchdog();
     J *syncReq = notecard.newRequest("hub.sync");
     if (syncReq == nullptr || !notecard.sendRequest(syncReq)) {
       Serial.println(F("Daily report: sync request failed; it goes with the Notecard's next sync"));
     }
+    dfuKickWatchdog();
   }
 
   // I2C error rate alerting — notify operators of degrading connections

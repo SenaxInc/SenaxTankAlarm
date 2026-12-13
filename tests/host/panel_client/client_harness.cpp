@@ -993,7 +993,7 @@ static void testHibernate() {
 }
 
 // publishNote() kicks the watchdog before its request to the Notecard, which can hold the loop
-// for up to 30 seconds. In CRITICAL_HIBERNATE the pass can then go on to safeSleep() with no other
+// for up to 29 seconds. In CRITICAL_HIBERNATE the pass can then go on to safeSleep() with no other
 // kick, and that kicks first after 15 seconds of sleep: so the watchdog is kicked again right after
 // each note of the panel's alarm, before the flash copy is written. A repeat that is left out
 // makes no note, and needs no kick.
