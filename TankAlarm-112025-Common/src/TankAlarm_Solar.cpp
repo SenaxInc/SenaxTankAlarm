@@ -16,12 +16,47 @@
 #include <ArduinoRS485.h>
 #include <ArduinoModbus.h>
 
+// The RS-485 port that ArduinoModbus talks to the charger through, with a time limit on each
+// request. libmodbus reads a reply in parts and waits for each part in turn: the Modbus timeout
+// for the first, its byte timeout of 500 ms for each part after that, and the stream's read
+// timeout of 1 s for each byte that a part lacks. A reply whose bytes came one at a time, each
+// inside those waits, would hold one request for minutes, past the watchdog. So every request
+// goes out under a limit (SolarRequestLimit): once its time is up the port reads as empty, and
+// libmodbus gives the request up within its own waits (sunsaver::modbusReplyLimitMs()). What came
+// too late stays in the buffer for the drain before the next request (drainRS485Rx()). Without a
+// limit the port reads as RS485Class does.
+class SolarRS485 : public RS485Class {
+ public:
+  using RS485Class::RS485Class;
+
+  void limit(uint32_t ms) {
+    _limitFrom = (uint32_t)millis();
+    _limitMs = ms;
+    _limited = true;
+  }
+  void unlimit() { _limited = false; }
+
+  int available() override { return timeUp() ? 0 : RS485Class::available(); }
+  int peek() override { return timeUp() ? -1 : RS485Class::peek(); }
+  int read() override { return timeUp() ? -1 : RS485Class::read(); }
+
+ private:
+  bool timeUp() const { return _limited && (uint32_t)((uint32_t)millis() - _limitFrom) >= _limitMs; }
+
+  uint32_t _limitFrom = 0;
+  uint32_t _limitMs = 0;
+  bool _limited = false;
+};
+
 #if defined(ARDUINO_OPTA)
-static RS485Class sSolarRS485(Serial2, PB_10, PB_14, PB_13);
-#define TANKALARM_SOLAR_RS485 sSolarRS485
+static SolarRS485 sSolarRS485(Serial2, PB_10, PB_14, PB_13);
+#elif defined(RS485_SERIAL_PORT)
+// The serial port and pins of ArduinoRS485's own RS485.
+static SolarRS485 sSolarRS485(RS485_SERIAL_PORT, RS485_DEFAULT_TX_PIN, RS485_DEFAULT_DE_PIN, RS485_DEFAULT_RE_PIN);
 #else
-#define TANKALARM_SOLAR_RS485 RS485
+static SolarRS485 sSolarRS485(SERIAL_PORT_HARDWARE, RS485_DEFAULT_TX_PIN, RS485_DEFAULT_DE_PIN, RS485_DEFAULT_RE_PIN);
 #endif
+#define TANKALARM_SOLAR_RS485 sSolarRS485
 
 // Static message buffers for descriptions (avoid dynamic allocation)
 static char _faultDescBuffer[128];
@@ -100,6 +135,30 @@ static bool          sSolarMissSeen = false;
 static unsigned long sSolarTimeoutMs = 0;      // the timeout ModbusRTUClient was last given
 static uint8_t       sSolarPollMisses = 0;     // misses since the poll under way began: see pollMayGoOn()
 
+// What the line may still owe. The rest covers one Modbus timeout after a miss. A reply can come
+// later than that, and a reply to a request that was answered by an earlier one's late reply
+// comes after that answer. The poll and the charger check read on all the same: they change
+// nothing in the controller. Charger programming writes by what it reads, and takes a reply for
+// its request's own only on a line that owes none (sunsaver::Programmer). So every request on
+// this link is noted as it ends, the poll's, the startup probe's, the charger check's and a
+// run's: when, and whether it was answered, by a reply or by a refusal. A run's first request
+// goes out no sooner than sunsaver::SETTLE_MS after the last request before it ended
+// (ChargerProgramPort::settleMs()), and a run that waits for a poll starts only when that
+// request was answered (SolarManager::chargerProgramLine()). A request that was not sent is
+// none. Only a build with programming keeps this: nothing else asks for it.
+#if TANKALARM_SUNSAVER_PROGRAMMING
+static uint32_t sSolarLastRequestMillis = 0;  // when the last request on the link ended
+static bool     sSolarRequestSeen = false;    // one has, and SETTLE_MS since may not be over
+static bool     sSolarReplyOwed = false;      // it went without an answer: one may still come
+static void noteSolarRequest(bool answered) {
+  sSolarReplyOwed = !answered;
+  sSolarLastRequestMillis = (uint32_t)millis();
+  sSolarRequestSeen = true;
+}
+#else
+static inline void noteSolarRequest(bool) {}
+#endif
+
 // True for the text of a Modbus exception that the controller itself answered with: exception
 // codes 1 to 8, as ModbusRTUClient.lastError() words them (libmodbus's modbus_strerror()). The
 // controller is there and has answered, if only to say it is busy, and the line is free again.
@@ -137,6 +196,114 @@ static void drainRS485Rx() {
   }
 }
 
+// A request under the port's time limit (SolarRS485), from just before it is sent to the end of
+// the scope: every request on this link goes out under one, the poll's, the startup probe's, the
+// charger check's and a programming run's.
+class SolarRequestLimit {
+ public:
+  SolarRequestLimit() { TANKALARM_SOLAR_RS485.limit(sunsaver::modbusReplyLimitMs((uint16_t)sSolarTimeoutMs)); }
+  ~SolarRequestLimit() { TANKALARM_SOLAR_RS485.unlimit(); }
+  SolarRequestLimit(const SolarRequestLimit &) = delete;
+  SolarRequestLimit &operator=(const SolarRequestLimit &) = delete;
+};
+
+#if TANKALARM_SUNSAVER_PROGRAMMING
+// The three functions of the wait for a quiet line. Only a programming run waits so
+// (ChargerProgramPort), and a build without programming leaves them out: nothing in it calls them.
+
+// The silence Modbus RTU wants on the line before a frame (Modbus over Serial Line V1.02,
+// 2.5.1.1): 3.5 characters of 11 bits, as the client sends them (8N2), and at least 1750 us,
+// the figure the standard sets above 19200 baud. In microseconds, rounded up: 4011 at 9600 baud.
+static uint32_t modbusFrameGapUs(uint32_t baud) {
+  if (baud == 0) {
+    baud = SOLAR_DEFAULT_BAUD_RATE;
+  }
+  const uint32_t gapUs = (38500000UL + baud - 1UL) / baud;
+  return gapUs < 1750UL ? 1750UL : gapUs;
+}
+
+// Whether a byte is coming in on the RS-485 port now. A byte shows in available() only once it is
+// whole, a character after it began (1.15 ms at 9600 baud). On the Opta, Serial2 is USART3 (RX on
+// PB_11, as the core's pin map gives it), whose BUSY flag the USART sets once it has taken a
+// start bit, within a bit after the line falls, and clears when the byte has come in, whole or
+// not. Reading the flag changes nothing. Elsewhere it is not known: only whole bytes are seen.
+static bool solarLineBusy() {
+#if defined(ARDUINO_OPTA)
+  return (USART3->ISR & USART_ISR_BUSY) != 0UL;
+#else
+  return false;
+#endif
+}
+
+// Before a request of charger programming: drops what comes in until the line has been quiet for
+// the frame gap `gapUs`, watched from the call on and counted again from each byte that comes in.
+// True then; false when sunsaver::MODBUS_QUIET_WAIT_MS pass first. ArduinoModbus keeps no silence
+// between two frames, and the RS-485 pre-delay is 0 (startModbusLink()), so a request sent at
+// once after the one before could start inside the silence that ends the reply. And the run rests
+// a Modbus timeout after a request without a reply (ChargerProgramPort::rest()), and the port
+// stops reading a reply once the request's time is up (SolarRS485), but a reply that comes later
+// still may be on the line when the next request is due: sent into it, or without the gap after
+// it, the request would reach the controller cut or run together with its tail. A byte only shows
+// once it is whole, a character after it began, so a line that shows nothing may be carrying one:
+// the wait watches it for a whole gap however long it has been quiet, and while a byte is coming
+// in (solarLineBusy()) the line is not quiet, so a byte that begins in the last character of the
+// gap holds the request back too. Unseen are only one that begins after the last look, in the
+// time it takes the request's first bit to go out, and on the Opta within the bit the USART takes
+// to see it begin. A reply to this client's requests that starts within that gap is over within
+// the wait. A line that carries more than that (one that never goes quiet: noise, or another
+// master) gets no request, which would only collide with what is on it: the port answers
+// sunsaver::SSIO_NOT_SENT once the wait is up, within sunsaver::modbusRequestLimitMs(), and the run
+// rests and asks again (sunsaver::Bus). The poll and the charger check send as they did.
+static bool waitForQuietLine(uint32_t gapUs) {
+  const uint32_t startUs = (uint32_t)micros();
+  const uint32_t boundUs = (uint32_t)sunsaver::MODBUS_QUIET_WAIT_MS * 1000UL;
+  uint32_t quietFromUs = startUs;
+  for (;;) {
+    bool heard = false;
+    while (TANKALARM_SOLAR_RS485.available() > 0) {
+      (void)TANKALARM_SOLAR_RS485.read();
+      heard = true;
+    }
+    if (solarLineBusy()) {
+      heard = true;  // a byte is coming in
+    }
+    const uint32_t nowUs = (uint32_t)micros();
+    if (heard) {
+      quietFromUs = nowUs;
+    }
+    const uint32_t quietUs = nowUs - quietFromUs;
+    if (quietUs >= gapUs) {
+      return true;
+    }
+    const uint32_t waitedUs = nowUs - startUs;
+    if (waitedUs >= boundUs) {
+      return false;
+    }
+    uint32_t stepUs = gapUs - quietUs;
+    if (stepUs > boundUs - waitedUs) {
+      stepUs = boundUs - waitedUs;
+    }
+    // Looks again within 50 us, so a byte is seen within 50 us of showing, and one that is coming
+    // in is seen while it does: a character lasts longer, 95 us at 115200 baud.
+    delayMicroseconds((unsigned int)(stepUs < 50UL ? stepUs : 50UL));
+  }
+}
+
+// What is left of sunsaver::SETTLE_MS since the last request on the link ended, in milliseconds:
+// 0 once it is over, and while no request has been made (see noteSolarRequest()).
+static uint16_t solarSettleLeftMs() {
+  if (!sSolarRequestSeen) {
+    return 0;
+  }
+  const uint32_t since = (uint32_t)millis() - sSolarLastRequestMillis;  // across the wrap of millis() too
+  if (since >= (uint32_t)sunsaver::SETTLE_MS) {
+    sSolarRequestSeen = false;  // over, and for good: millis() comes round to this moment again
+    return 0;
+  }
+  return (uint16_t)((uint32_t)sunsaver::SETTLE_MS - since);
+}
+#endif  // TANKALARM_SUNSAVER_PROGRAMMING
+
 // True while the line rests after a request that got no usable reply (see above).
 static bool solarLineResting() {
   if (!sSolarMissSeen) {
@@ -155,8 +322,10 @@ static bool solarLineResting() {
 // replies look alike for every register: after a miss on the array voltage and a refusal of the
 // other function code, the retry 100 ms later could take the array voltage for the battery's.
 // The charger check waits outside, without holding loop() (SolarManager::lineResting()), and ends
-// its step at a miss, so it never waits here. A poll waits here at most SOLAR_POLL_MAX_MISSES - 1
-// times: pollMayGoOn().
+// its step at a miss, so it never waits here. A programming run starts only on a line that does
+// not rest, rests at least one Modbus timeout after a miss before its next request
+// (ChargerProgramPort::rest()) and asks with its other function only after a refusal, so it does
+// not wait here either. A poll waits here at most SOLAR_POLL_MAX_MISSES - 1 times: pollMayGoOn().
 static void waitForLineRest() {
   while (solarLineResting()) {
 #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
@@ -193,7 +362,9 @@ static void captureSolarModbusError(uint16_t address, uint16_t elapsedMs) {
   // (incremented once per logical failure in readRegistersWithFallback) picks the
   // right bucket, and so the client can emit "scErr" without re-running the classifier.
   classifyModbusErrorTag(sSolarLastModbusError);
-  if (!solarErrorIsRefusal(sSolarLastModbusError)) {
+  const bool refused = solarErrorIsRefusal(sSolarLastModbusError);
+  noteSolarRequest(refused);  // a refusal is the controller's answer: nothing more is to come
+  if (!refused) {
     sSolarLastMissMillis = millis();  // the line rests from now (see lineResting())
     sSolarMissRestMs = sSolarTimeoutMs;
     sSolarMissSeen = true;
@@ -205,8 +376,10 @@ static void captureSolarModbusError(uint16_t address, uint16_t elapsedMs) {
 
 static bool readHoldingRegisters(uint8_t slaveId, uint16_t startAddress, uint8_t count, uint16_t *buffer) {
   waitForLineRest();
+  const SolarRequestLimit limit;
   unsigned long _t0 = millis();
-  if (!ModbusRTUClient.requestFrom(slaveId, HOLDING_REGISTERS, startAddress, count)) {
+  const int got = ModbusRTUClient.requestFrom(slaveId, HOLDING_REGISTERS, startAddress, count);
+  if (!got) {
     captureSolarModbusError(startAddress, (uint16_t)(millis() - _t0));
     return false;
   }
@@ -226,13 +399,16 @@ static bool readHoldingRegisters(uint8_t slaveId, uint16_t startAddress, uint8_t
   }
 
   sSolarLastResponseMs = (uint16_t)(millis() - _t0);
+  noteSolarRequest(true);
   return true;
 }
 
 static bool readInputRegisters(uint8_t slaveId, uint16_t startAddress, uint8_t count, uint16_t *buffer) {
   waitForLineRest();
+  const SolarRequestLimit limit;
   unsigned long _t0 = millis();
-  if (!ModbusRTUClient.requestFrom(slaveId, INPUT_REGISTERS, startAddress, count)) {
+  const int got = ModbusRTUClient.requestFrom(slaveId, INPUT_REGISTERS, startAddress, count);
+  if (!got) {
     captureSolarModbusError(startAddress, (uint16_t)(millis() - _t0));
     return false;
   }
@@ -252,6 +428,7 @@ static bool readInputRegisters(uint8_t slaveId, uint16_t startAddress, uint8_t c
   }
 
   sSolarLastResponseMs = (uint16_t)(millis() - _t0);
+  noteSolarRequest(true);
   return true;
 }
 
@@ -334,10 +511,10 @@ static bool readRegistersIndividually(uint8_t slaveId, uint16_t startAddress, ui
 }
 
 SolarManager::SolarManager() 
-  : _initialized(false), _lastPollMillis(0), _noChargeConsecutivePolls(0), _cachedHoldingFC(0),
+  : _initialized(false), _lastPollMillis(0), _pollForced(false), _noChargeConsecutivePolls(0), _cachedHoldingFC(0),
     _floatReferenceV(0.0f), _readingFactor((float)sunsaver::readingFactor(sunsaver::SCALE_UNKNOWN, SS_VOLTAGE_SCALE_ID)),
     _packVolts(0), _packChemistry(sunsaver::CHEMISTRY_NOT_JUDGED), _chargerCheckStepMillis(0), _chargerCheckGapMs(0),
-    _chargerCheckCompleted(false), _chargerSettingsRead(false) {
+    _chargerCheckCompleted(false), _chargerSettingsRead(false), _runHook(nullptr) {
   memset(&_data, 0, sizeof(SolarData));
   memset(&_config, 0, sizeof(SolarConfig));
   
@@ -360,6 +537,53 @@ SolarManager::SolarManager()
   _config.includeInDailyReport = true;
 }
 
+// RS-485 timing fix per Arduino forum thread #1421875 post #18:
+// The Opta needs a post-TX delay of one full character time before DE drops,
+// otherwise the last byte of the Modbus query is corrupted on the wire and
+// the slave silently rejects it. setDelays(pre, post) is in microseconds.
+//
+// Fix S1 (v2.0.49): the post-delay must SCALE WITH BAUD RATE. The previous
+// hardcoded 1200 us was safe at 9600 baud (1 char time = 1146 us) but at the higher
+// baud rates the sanitizer also permits (19200..115200) it held DE active past the
+// Modbus 3.5-char inter-frame gap and caused bus contention with a fast slave's
+// response. One 11-bit character time (8N2) = 11,000,000 / baud microseconds, clamped
+// to a safe floor (150 us protects 115200 from underrunning the DE FET) and ceiling
+// (1500 us is more than enough for the slowest supported baud).
+//
+// Note on truncation margin: we add 50 microseconds of safety margin to the raw quotient
+// (11,000,000 / 9600 = 1145 us) to ensure integer truncation doesn't drop the DE pin
+// 0.83 microseconds BEFORE the stop bits have fully completed transmitting. This scales
+// 9600 to 1195 us (matching the stable 1200 us baseline).
+static uint32_t modbusPostDelayUs(uint16_t baud) {
+  uint32_t postDelayUs = (11000000UL / baud) + 50UL;
+  if (postDelayUs < 150)  postDelayUs = 150;
+  if (postDelayUs > 1500) postDelayUs = 1500;
+  return postDelayUs;
+}
+
+bool SolarManager::startModbusLink() {
+  // Arduino Opta RS485 uses the built-in RS485 interface.
+  // Modbus RTU spec requires 8N2 when no parity is used; SunSaver MPPT
+  // (and Morningstar MRC-1 adapter) expect 8N2. ArduinoModbus default is
+  // 8N1, which often appears to work but produces intermittent CRC errors.
+  if (!ModbusRTUClient.begin(TANKALARM_SOLAR_RS485, _config.modbusBaudRate, SERIAL_8N2)) {
+    return false;
+  }
+
+  // Set read timeout. Clamp to >=500 ms because SunSaver MPPT can take several
+  // hundred ms to assemble a reply over the MRC-1 MeterBus->RS-485 bridge,
+  // and the default 200 ms in older saved configs causes the client to
+  // give up before the reply arrives.
+  if (_config.modbusTimeoutMs < 500) {
+    _config.modbusTimeoutMs = 500;
+  }
+  ModbusRTUClient.setTimeout(_config.modbusTimeoutMs);
+  sSolarTimeoutMs = _config.modbusTimeoutMs;
+
+  TANKALARM_SOLAR_RS485.setDelays(0, modbusPostDelayUs(_config.modbusBaudRate));
+  return true;
+}
+
 bool SolarManager::begin(const SolarConfig& config) {
   // A charger check that was under way belongs to the link as it was, and so does what the
   // last one found: another charger may be on the line now, or none.
@@ -375,48 +599,11 @@ bool SolarManager::begin(const SolarConfig& config) {
   
   setConfig(config);
   
-  // Initialize Modbus RTU Client
-  // Arduino Opta RS485 uses the built-in RS485 interface.
-  // Modbus RTU spec requires 8N2 when no parity is used; SunSaver MPPT
-  // (and Morningstar MRC-1 adapter) expect 8N2. ArduinoModbus default is
-  // 8N1, which often appears to work but produces intermittent CRC errors.
-  if (!ModbusRTUClient.begin(TANKALARM_SOLAR_RS485, _config.modbusBaudRate, SERIAL_8N2)) {
+  if (!startModbusLink()) {
     Serial.println(F("Solar: Failed to initialize Modbus RTU Client"));
     _initialized = false;
     return false;
   }
-  
-  // Set read timeout. Clamp to >=500 ms because SunSaver MPPT can take several
-  // hundred ms to assemble a reply over the MRC-1 MeterBus->RS-485 bridge,
-  // and the default 200 ms in older saved configs causes the client to
-  // give up before the reply arrives.
-  if (_config.modbusTimeoutMs < 500) {
-    _config.modbusTimeoutMs = 500;
-  }
-  ModbusRTUClient.setTimeout(_config.modbusTimeoutMs);
-  sSolarTimeoutMs = _config.modbusTimeoutMs;
-
-  // RS-485 timing fix per Arduino forum thread #1421875 post #18:
-  // The Opta needs a post-TX delay of one full character time before DE drops,
-  // otherwise the last byte of the Modbus query is corrupted on the wire and
-  // the slave silently rejects it. setDelays(pre, post) is in microseconds.
-  //
-  // Fix S1 (v2.0.49): the post-delay must SCALE WITH BAUD RATE. The previous
-  // hardcoded 1200 us was safe at 9600 baud (1 char time = 1146 us) but at the higher
-  // baud rates the sanitizer also permits (19200..115200) it held DE active past the
-  // Modbus 3.5-char inter-frame gap and caused bus contention with a fast slave's
-  // response. One 11-bit character time (8N2) = 11,000,000 / baud microseconds, clamped
-  // to a safe floor (150 us protects 115200 from underrunning the DE FET) and ceiling
-  // (1500 us is more than enough for the slowest supported baud).
-  //
-  // Note on truncation margin: we add 50 microseconds of safety margin to the raw quotient
-  // (11,000,000 / 9600 = 1145 us) to ensure integer truncation doesn't drop the DE pin
-  // 0.83 microseconds BEFORE the stop bits have fully completed transmitting. This scales
-  // 9600 to 1195 us (matching the stable 1200 us baseline).
-  uint32_t postDelayUs = (11000000UL / _config.modbusBaudRate) + 50UL;
-  if (postDelayUs < 150)  postDelayUs = 150;
-  if (postDelayUs > 1500) postDelayUs = 1500;
-  TANKALARM_SOLAR_RS485.setDelays(0, postDelayUs);
   
   Serial.print(F("Solar: Modbus RTU initialized at "));
   Serial.print(_config.modbusBaudRate);
@@ -425,7 +612,7 @@ bool SolarManager::begin(const SolarConfig& config) {
   Serial.print(F(", timeout "));
   Serial.print(_config.modbusTimeoutMs);
   Serial.print(F(" ms, postDelay "));
-  Serial.print(postDelayUs);
+  Serial.print(modbusPostDelayUs(_config.modbusBaudRate));
   Serial.println(F(" us"));
   
   _initialized = true;
@@ -477,14 +664,18 @@ void SolarManager::setConfig(const SolarConfig& config) {
   _config = config;
 }
 
+void SolarManager::forcePollSoon() {
+  _pollForced = true;
+}
+
 bool SolarManager::poll(unsigned long nowMillis) {
   if (!_config.enabled || !_initialized) {
     return false;  // Not active — no data
   }
   
-  // Check if it's time to poll
+  // Check if it's time to poll. A forced one is, whatever `nowMillis` says (forcePollSoon()).
   unsigned long intervalMs = (unsigned long)_config.pollIntervalSec * 1000UL;
-  if (nowMillis - _lastPollMillis < intervalMs) {
+  if (!_pollForced && nowMillis - _lastPollMillis < intervalMs) {
     return false;  // Not due yet — use isCommunicationOk() to distinguish from failure
   }
   // A request went unanswered a moment ago (one of the charger check, say): the poll stays due
@@ -494,6 +685,7 @@ bool SolarManager::poll(unsigned long nowMillis) {
   }
   
   _lastPollMillis = nowMillis;
+  _pollForced = false;
   sSolarPollMisses = 0;
   readRegisters();
   return true;
@@ -1085,6 +1277,38 @@ void SolarManager::resetDailyStats() {
 
 namespace {
 
+// The poll's diagnostics (scErr, scMaddr, scResMs in the telemetry) describe the polls. A request
+// of the charger check or of charger programming puts them back as it found them: a register
+// that an older controller refuses there is no failing link. The line rest that a request
+// without a usable reply starts (captureSolarModbusError()) is not put back: it holds for
+// everything that sends on the link.
+class KeptPollDiagnostics {
+ public:
+  KeptPollDiagnostics() : _address(sSolarLastFailAddress), _responseMs(sSolarLastResponseMs) {
+    memcpy(_error, sSolarLastModbusError, sizeof(_error));
+    memcpy(_tag, sSolarLastErrorTag, sizeof(_tag));
+    sSolarLastModbusError[0] = '\0';
+  }
+  ~KeptPollDiagnostics() {
+    memcpy(sSolarLastModbusError, _error, sizeof(_error));
+    memcpy(sSolarLastErrorTag, _tag, sizeof(_tag));
+    sSolarLastFailAddress = _address;
+    sSolarLastResponseMs = _responseMs;
+  }
+
+ private:
+  char _error[sizeof(sSolarLastModbusError)];
+  char _tag[sizeof(sSolarLastErrorTag)];
+  uint16_t _address;
+  uint16_t _responseMs;
+};
+
+// The status of a request that failed: the controller answered with a Modbus exception, or
+// nothing usable came back. Read while the request's own error text is in place.
+sunsaver::IoStatus failedRequestStatus() {
+  return solarErrorIsRefusal(sSolarLastModbusError) ? sunsaver::SSIO_REFUSED : sunsaver::SSIO_NO_REPLY;
+}
+
 // How the charger check reads: one register per request, with the function code the poll found
 // to work. The other function code is not tried, so a register this controller does not have
 // costs one request and no more.
@@ -1094,33 +1318,15 @@ class ChargerCheckBus : public sunsaver::Reader {
 
   sunsaver::IoStatus readRegister(uint16_t addr, uint16_t *raw) override {
     TANKALARM_WATCHDOG_KICK(Watchdog::get_instance());
-
-    // The poll's diagnostics (scErr, scMaddr, scResMs in the telemetry) describe the polls. A
-    // register that an older controller refuses here is no failing link, so they are put back.
-    char keptError[sizeof(sSolarLastModbusError)];
-    char keptTag[sizeof(sSolarLastErrorTag)];
-    memcpy(keptError, sSolarLastModbusError, sizeof(keptError));
-    memcpy(keptTag, sSolarLastErrorTag, sizeof(keptTag));
-    const uint16_t keptAddress = sSolarLastFailAddress;
-    const uint16_t keptResponseMs = sSolarLastResponseMs;
-
-    sSolarLastModbusError[0] = '\0';
+    KeptPollDiagnostics kept;
     uint16_t word = 0;
     const bool ok = (_functionCode == 4) ? readInputRegisters(_slaveId, addr, 1, &word)
                                          : readHoldingRegisters(_slaveId, addr, 1, &word);
-    sunsaver::IoStatus status = sunsaver::SSIO_OK;
-    if (ok) {
-      *raw = word;
-    } else {
-      // The controller answered with a Modbus exception, or nothing usable came back.
-      status = solarErrorIsRefusal(sSolarLastModbusError) ? sunsaver::SSIO_REFUSED : sunsaver::SSIO_NO_REPLY;
+    if (!ok) {
+      return failedRequestStatus();
     }
-
-    memcpy(sSolarLastModbusError, keptError, sizeof(keptError));
-    memcpy(sSolarLastErrorTag, keptTag, sizeof(keptTag));
-    sSolarLastFailAddress = keptAddress;
-    sSolarLastResponseMs = keptResponseMs;
-    return status;
+    *raw = word;
+    return sunsaver::SSIO_OK;
   }
 
  private:
@@ -1128,12 +1334,142 @@ class ChargerCheckBus : public sunsaver::Reader {
   uint8_t _functionCode;
 };
 
+#if TANKALARM_SUNSAVER_PROGRAMMING
+// What a programming run talks through: the reads of the charger check, writes with function 6,
+// the restart coil with function 5, the rest between requests and the clock. A request without a
+// usable reply starts the line rest like any other, so the poll and the charger check leave the
+// line alone after the run as well. `function` says which read function the controller answers,
+// or which one to ask first while the port finds that out (sunsaver::FunctionChoice,
+// sunsaver::Supervisor::readFunctionChoice()). Before every request it sends, the second request
+// of a read that looks for its function too, it waits until the line has been quiet for the frame
+// gap at `baud` (waitForQuietLine()), since a run that goes well sends its requests with no rest
+// between them, and a reply that came late may still be on the line after a rest. A request the
+// line leaves no such gap for is not sent: it comes back sunsaver::SSIO_NOT_SENT, and starts no
+// line rest, since no reply to it can come. A run's first request waits until sunsaver::SETTLE_MS
+// have passed since the last request on the link, whoever made it (settleMs()). Wherever it
+// feeds the watchdog, before every request and while it rests, it calls `hook` too
+// (SolarManager::setChargerRunHook()). It feeds the watchdog nowhere else, and nobody does while
+// the run's journal goes to flash: a watchdog that runs is all that limits those writes
+// (sunsaver::runHoldLimitMs()), and on a client without one nothing does.
+class ChargerProgramPort : public sunsaver::Port, private sunsaver::FunctionReader {
+ public:
+  ChargerProgramPort(uint8_t slaveId, const sunsaver::FunctionChoice &function, uint16_t timeoutMs, uint32_t baud,
+                     SolarManager::ChargerRunHook hook)
+      : _function(function), _slaveId(slaveId), _timeoutMs(timeoutMs), _gapUs(modbusFrameGapUs(baud)),
+        _hook(hook) {}
+
+  uint16_t timeoutMs() const override { return _timeoutMs; }
+
+  // ArduinoModbus may hold a request a timeout longer than _timeoutMs, and more for a reply that
+  // stops part way (sunsaver::modbusRequestLimitMs()); a read that looks for the function may ask
+  // twice (sunsaver::FunctionChoice). A run keeps to its time limit by this.
+  uint32_t requestLimitMs() const override {
+    return _function.readLimitMs(sunsaver::modbusRequestLimitMs(_timeoutMs));
+  }
+
+  sunsaver::IoStatus readRegister(uint16_t addr, uint16_t *raw) override { return _function.read(*this, addr, raw); }
+
+  uint8_t readFunction() const override { return _function.function(); }
+
+  // ArduinoModbus checks that the acknowledgement comes from this slave with this function and a
+  // good CRC, not which address and value it names. The run goes by what the register reads
+  // back, not by the acknowledgement (see sunsaver::Bus).
+  sunsaver::IoStatus writeRegister(uint16_t addr, uint16_t raw) override {
+    tick();
+    KeptPollDiagnostics kept;
+    if (!waitForQuietLine(_gapUs)) {
+      return sunsaver::SSIO_NOT_SENT;
+    }
+    drainRS485Rx();
+    const SolarRequestLimit limit;
+    const unsigned long t0 = millis();
+    const int done = ModbusRTUClient.holdingRegisterWrite(_slaveId, addr, raw);
+    if (done == 1) {
+      noteSolarRequest(true);
+      return sunsaver::SSIO_OK;
+    }
+    captureSolarModbusError(addr, (uint16_t)(millis() - t0));
+    return failedRequestStatus();
+  }
+
+  sunsaver::IoStatus writeCoil(uint16_t addr) override {
+    tick();
+    KeptPollDiagnostics kept;
+    if (!waitForQuietLine(_gapUs)) {
+      return sunsaver::SSIO_NOT_SENT;
+    }
+    drainRS485Rx();
+    const SolarRequestLimit limit;
+    const unsigned long t0 = millis();
+    const int done = ModbusRTUClient.coilWrite(_slaveId, addr, 1);
+    if (done == 1) {
+      noteSolarRequest(true);
+      return sunsaver::SSIO_OK;
+    }
+    captureSolarModbusError(addr, (uint16_t)(millis() - t0));
+    return failedRequestStatus();
+  }
+
+  void rest(uint16_t ms, bool afterMiss) override {
+    unsigned long wait = ms;
+    if (afterMiss && wait < _timeoutMs) {
+      wait = _timeoutMs;
+    }
+    const unsigned long start = millis();
+    for (;;) {
+      tick();
+      const unsigned long waited = (unsigned long)(millis() - start);
+      if (waited >= wait) {
+        break;
+      }
+      const unsigned long left = wait - waited;
+      delay(left > 100UL ? 100UL : left);
+    }
+  }
+
+  uint32_t millisNow() override { return (uint32_t)millis(); }
+
+  // The last request on the link, the poll's or the charger check's say, ended less than
+  // sunsaver::SETTLE_MS ago: what is left of that time. The run's first step asks, and rests
+  // for it before its first request (rest()): what the line still owed after that request has
+  // come in by then, and every request here drops what came in before it is sent.
+  uint16_t settleMs() override { return solarSettleLeftMs(); }
+
+  uint8_t controller() const override { return _slaveId; }
+
+ private:
+  sunsaver::IoStatus readWith(uint8_t function, uint16_t addr, uint16_t *raw) override {
+    tick();  // ChargerCheckBus feeds the watchdog as well
+    if (!waitForQuietLine(_gapUs)) {
+      return sunsaver::SSIO_NOT_SENT;
+    }
+    return ChargerCheckBus(_slaveId, function).readRegister(addr, raw);
+  }
+
+  void tick() {
+    TANKALARM_WATCHDOG_KICK(Watchdog::get_instance());
+    if (_hook != nullptr) {
+      _hook();
+    }
+  }
+
+  sunsaver::FunctionChoice _function;
+  uint8_t _slaveId;
+  uint16_t _timeoutMs;
+  uint32_t _gapUs;
+  SolarManager::ChargerRunHook _hook;
+};
+#endif  // TANKALARM_SUNSAVER_PROGRAMMING
+
 }  // namespace
 
 bool SolarManager::startChargerCheck() {
   // The poll comes first: it finds the function code, and a link it cannot use is not fit for
-  // 49 more requests.
-  if (!_config.enabled || !_initialized || !_data.lastPollOk || (_cachedHoldingFC != 3 && _cachedHoldingFC != 4)) {
+  // 49 more requests. So does a poll that was asked for and has yet to run: after a turn of
+  // charger programming the last poll's answer is from before the turn, and the client asks for
+  // its next check in the pass of the turn. A check started then would be under way when that
+  // poll finds no controller, and go on to its five requests without a reply all the same.
+  if (!_config.enabled || !_initialized || !pollAnswerStands()) {
     return false;
   }
   _chargerCheck.start();
@@ -1172,14 +1508,148 @@ bool SolarManager::serviceChargerCheck(unsigned long nowMillis) {
   return ended;
 }
 
+// ---------------------------------------------------------------------------------------------
+// Charger programming
+// ---------------------------------------------------------------------------------------------
+
+void SolarManager::beginChargerProgramming(const sunsaver::Journal &journal, ChargerJournalWriter writer) {
+  _journalFile.writer = writer;
+  // A build without programming never talks to the controller for it (serviceChargerProgramming()
+  // only writes a journal that flash did not take), but keeps what an earlier build left owed, and
+  // to which controller: a build with programming that comes after it still settles that.
+  _programming.begin(journal, &_journalFile, (uint32_t)millis());
+}
+
+bool SolarManager::takeKeptChargerDuty(const sunsaver::Journal &kept, uint32_t check) {
+  return _programming.takeKeptDuty(kept, check, (uint32_t)millis());
+}
+
+sunsaver::Line SolarManager::chargerProgramLine(bool allowed) const {
+  // The poll comes first here too: it finds the function code and shows that the link works, for
+  // the controller the config names. One that was asked for and has yet to run comes first as
+  // well (pollAnswerStands()): the client's loop gives it the first pass with a free line after a
+  // turn, and this does not count on that.
+  sunsaver::Line line;
+  line.free = allowed && !lineResting();
+  line.polling = _config.enabled && _initialized;
+  line.pollAnswered = line.polling && pollAnswerStands();
+#if TANKALARM_SUNSAVER_PROGRAMMING
+  // And the last request on the link was answered (noteSolarRequest()). A poll that stands ended
+  // on such a request, but a charger check may have asked since, and a request of its that went
+  // without a reply may still be answered when the line's rest is over: a run would take that
+  // reply for its own. The check asks again after the rest, and the next poll asks once the
+  // check has given up: the answer to either lets a run start. (A poll built with
+  // SOLAR_ENABLE_UNVERIFIED_REGISTERS, for the bench, can end on a request without a reply and
+  // stand all the same: where each of them does, a request for programming waits until it is
+  // given up.)
+  line.pollAnswered = line.pollAnswered && !sSolarReplyOwed;
+#endif
+  line.configured = _config.modbusSlaveId;
+  return line;
+}
+
+bool SolarManager::requestChargerProgram(uint32_t requestId, const sunsaver::Profile &profile, uint16_t profileErrors,
+                                         uint32_t clientRefusals, bool loadCurrentAllowed, double epochNow,
+                                         uint32_t askedAt) {
+#if !TANKALARM_SUNSAVER_PROGRAMMING
+  clientRefusals |= sunsaver::REFUSE_NOT_BUILT;  // whatever the caller says: such a request never waits
+#endif
+  return _programming.request(requestId, profile, profileErrors, clientRefusals, loadCurrentAllowed, epochNow,
+                              (uint32_t)millis(), askedAt);
+}
+
+bool SolarManager::withdrawChargerProgram(uint32_t refusals, double epochNow) {
+  // Without programming no request ever waits, and this does nothing.
+  return _programming.withdraw(refusals, epochNow, (uint32_t)millis());
+}
+
+bool SolarManager::bindChargerDuty(uint8_t controller) {
+  // In every build: what the journal says is owed stays in it, for a build that can settle it.
+  return _programming.bindDuty(controller, (uint32_t)millis());
+}
+
+void SolarManager::chargerProgramReportTaken(uint32_t sentEpoch) {
+  _programming.reportTaken(sentEpoch, (uint32_t)millis());
+}
+
+bool SolarManager::chargerProgramReportSending(uint32_t sentEpoch) {
+  return _programming.reportSending(sentEpoch, (uint32_t)millis());
+}
+
+bool SolarManager::serviceChargerProgramming(double epochNow, bool allowed) {
+#if TANKALARM_SUNSAVER_PROGRAMMING
+  sunsaver::Line line = chargerProgramLine(allowed);
+  // A duty goes to the controller its run talked to, should the config name another one now, and
+  // finds its read function again, asking first with the one that run read it with. A request
+  // reads with the function the poll found (readFunctionChoice()).
+  ChargerProgramPort port(_programming.controllerToUse(_config.modbusSlaveId),
+                          _programming.readFunctionChoice(_config.modbusSlaveId,
+                                                          line.pollAnswered ? _cachedHoldingFC : (uint8_t)0),
+                          _config.modbusTimeoutMs, _config.modbusBaudRate, _runHook);
+  // No poll runs: the charger is off in the config, or the link did not start. A duty whose turn
+  // has come is given a link all the same. Where the manager's own is up (the charger went off
+  // by setConfig() alone, without end()), the duty talks on that one, as it is, and it stays up:
+  // the manager counts it as up, and a poll that the config turns on again talks on it. Stopped
+  // here, it would leave that poll a link that is closed. Where none is up, one is started for
+  // the duty on the settings the config holds, and stopped again after it. Then service() talks
+  // only on a link that is up for it: a turn that comes after wantsLine() said no, in this same
+  // pass, waits for the next pass, and costs no try.
+  const bool linkForDuty = !line.polling && _programming.mayTalk(port, line) &&
+                           _programming.wantsLine(epochNow, (uint32_t)millis());
+  const bool ownLink = linkForDuty && !_initialized;
+  if (ownLink && !startModbusLink()) {
+    // The link does not start. The duty's turn is taken all the same, on a port that reaches no
+    // controller: the try counts, its result goes out (the client could not ask the controller),
+    // and the next try comes on the duty's timetable, not in the next pass. Nothing talked to the
+    // controller, so no check is dropped and no poll is asked for: neither runs without the
+    // poll's link. The caller hears of the turn all the same, as of one that talked: it wrote
+    // the journal, which held loop() for as long as flash took, and what came due meanwhile is
+    // the caller's to do now.
+    sunsaver::NoLinkPort none(port.controller(), port.readFunction(), (uint32_t)millis());
+    return _programming.service(none, epochNow, true);
+  }
+  const bool talked = line.polling ? _programming.service(port, epochNow, line)
+                                   : _programming.service(port, epochNow, linkForDuty);
+  if (ownLink) {
+    ModbusRTUClient.end();
+  }
+  if (talked) {
+    _chargerCheck.cancel();  // it read the controller as it was before
+    forcePollSoon();         // and the poll reads it as it is now, before a check starts again
+  }
+  return talked;
+#else
+  // Nothing to talk about with the controller, but a journal that flash did not take is written
+  // again: it holds the refusals and results that have yet to go out.
+  (void)epochNow;
+  (void)allowed;
+  _programming.maintain((uint32_t)millis());
+  return false;
+#endif
+}
+
+bool SolarManager::chargerProgrammingWantsLine(double epochNow) const {
+#if TANKALARM_SUNSAVER_PROGRAMMING
+  // Only while a poll runs: without one there is no pass to give up. And only for a pass in which
+  // programming may talk: after a poll that got no answer, while one that was asked for has yet
+  // to run, and while the last request on the link went without an answer, a request waits for
+  // one that is answered, and the pass is the poll's or the charger check's.
+  return _config.enabled && _initialized &&
+         _programming.wantsPass(epochNow, (uint32_t)millis(), chargerProgramLine(true));
+#else
+  (void)epochNow;
+  return false;
+#endif
+}
+
 #else // Platform not supported
 
 // Stub implementation for non-RS485 platforms
 SolarManager::SolarManager()
-  : _initialized(false), _lastPollMillis(0), _noChargeConsecutivePolls(0), _cachedHoldingFC(0),
+  : _initialized(false), _lastPollMillis(0), _pollForced(false), _noChargeConsecutivePolls(0), _cachedHoldingFC(0),
     _floatReferenceV(0.0f), _readingFactor(1.0f), _packVolts(0), _packChemistry(sunsaver::CHEMISTRY_NOT_JUDGED),
     _chargerCheckStepMillis(0), _chargerCheckGapMs(0),
-    _chargerCheckCompleted(false), _chargerSettingsRead(false) {
+    _chargerCheckCompleted(false), _chargerSettingsRead(false), _runHook(nullptr) {
   memset(&_data, 0, sizeof(SolarData));
   memset(&_config, 0, sizeof(SolarConfig));
 }
@@ -1192,6 +1662,7 @@ bool SolarManager::begin(const SolarConfig& config) {
 
 void SolarManager::end() {}
 void SolarManager::setConfig(const SolarConfig& config) { _config = config; }
+void SolarManager::forcePollSoon() { _pollForced = true; }
 bool SolarManager::poll(unsigned long nowMillis) { (void)nowMillis; return false; }
 bool SolarManager::lineResting() const { return false; }
 SolarAlertType SolarManager::checkAlerts() const { return SOLAR_ALERT_NONE; }
@@ -1220,5 +1691,43 @@ uint32_t SolarManager::getModbusErrOther()        const { return 0; }
 bool SolarManager::startChargerCheck() { return false; }
 void SolarManager::cancelChargerCheck() {}
 bool SolarManager::serviceChargerCheck(unsigned long nowMillis) { (void)nowMillis; return false; }
+void SolarManager::beginChargerProgramming(const sunsaver::Journal &journal, ChargerJournalWriter writer) {
+  _journalFile.writer = writer;
+  // Nothing here talks to a controller, but what the journal says is owed stays in it, for a
+  // build that can settle it.
+  _programming.begin(journal, &_journalFile, (uint32_t)millis());
+}
+bool SolarManager::takeKeptChargerDuty(const sunsaver::Journal &kept, uint32_t check) {
+  return _programming.takeKeptDuty(kept, check, (uint32_t)millis());
+}
+bool SolarManager::requestChargerProgram(uint32_t requestId, const sunsaver::Profile &profile, uint16_t profileErrors,
+                                         uint32_t clientRefusals, bool loadCurrentAllowed, double epochNow,
+                                         uint32_t askedAt) {
+  // No RS-485 here: refused as a charger that is not there.
+  return _programming.request(requestId, profile, profileErrors, clientRefusals | sunsaver::REFUSE_NO_CHARGER,
+                              loadCurrentAllowed, epochNow, (uint32_t)millis(), askedAt);
+}
+bool SolarManager::withdrawChargerProgram(uint32_t refusals, double epochNow) {
+  return _programming.withdraw(refusals, epochNow, (uint32_t)millis());
+}
+bool SolarManager::bindChargerDuty(uint8_t controller) {
+  return _programming.bindDuty(controller, (uint32_t)millis());
+}
+void SolarManager::chargerProgramReportTaken(uint32_t sentEpoch) {
+  _programming.reportTaken(sentEpoch, (uint32_t)millis());
+}
+bool SolarManager::chargerProgramReportSending(uint32_t sentEpoch) {
+  return _programming.reportSending(sentEpoch, (uint32_t)millis());
+}
+bool SolarManager::serviceChargerProgramming(double epochNow, bool allowed) {
+  (void)epochNow;
+  (void)allowed;
+  _programming.maintain((uint32_t)millis());  // as in firmware without programming
+  return false;
+}
+bool SolarManager::chargerProgrammingWantsLine(double epochNow) const {
+  (void)epochNow;
+  return false;
+}
 
 #endif // Platform check

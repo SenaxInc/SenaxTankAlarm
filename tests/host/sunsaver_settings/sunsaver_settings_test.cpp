@@ -676,6 +676,38 @@ static void testText() {
 // ============================================================================
 // One pass over the registers
 // ============================================================================
+
+// A Reader on a line that is not always quiet: while `unsent` is above 0, a request does not go
+// out (SSIO_NOT_SENT, as from the client's port during a programming run) and reaches nothing.
+struct LineReader : ss::Reader {
+  ss::Reader &inner;
+  unsigned unsent;
+  std::vector<uint16_t> asked;
+  std::vector<ss::IoStatus> status;
+
+  explicit LineReader(ss::Reader &r) : inner(r), unsent(0) {}
+
+  ss::IoStatus readRegister(uint16_t addr, uint16_t *raw) override {
+    asked.push_back(addr);
+    ss::IoStatus result = ss::SSIO_NOT_SENT;
+    if (unsent > 0) {
+      --unsent;
+    } else {
+      result = inner.readRegister(addr, raw);
+    }
+    status.push_back(result);
+    return result;
+  }
+
+  size_t reached() const {
+    size_t n = 0;
+    for (size_t i = 0; i < status.size(); ++i) {
+      n += status[i] != ss::SSIO_NOT_SENT ? 1 : 0;
+    }
+    return n;
+  }
+};
+
 static void testReader() {
   {
     Bare b;
@@ -1027,6 +1059,83 @@ static void testReader() {
       none.status[i] = ss::SSIO_OK;
     }
     CHECK(!ss::anySettingRead(none));
+  }
+  {
+    // A request that did not go out (the line was not quiet for it) reached no controller, so it
+    // is neither a try nor a miss. The step ends on it, the line rests as after a miss, and the
+    // same register is asked again in the next step, as often as it takes: more of them than a
+    // register has tries, or than a pass puts up with misses, leave the pass whole.
+    Bare b;
+    BusReader wire(b.master);
+    LineReader bus(wire);
+    ss::SnapshotReader reader;
+    reader.start();
+    CHECK(!reader.step(bus, 2));
+    CHECK(!reader.missed());
+    const unsigned many = 2u * (ss::SnapshotReader::MISSES_PER_PASS + 1u);
+    bus.unsent = many;
+    for (unsigned n = 0; n < many; ++n) {
+      CHECK(!reader.step(bus, 4));
+      CHECK(reader.missed() && reader.active() && !reader.failed());
+      CHECK_EQ(reader.progress(), 2);
+      CHECK_EQ(bus.asked.size(), 3u + n);  // one request a step
+      CHECK_EQ(bus.asked.back(), kLayout1[2]);
+    }
+    CHECK_EQ(b.sim.requests.size(), 2);  // none of them reached the controller
+    CHECK(!reader.step(bus, 4));
+    CHECK(!reader.missed());
+    CHECK_EQ(reader.progress(), 6);
+    CHECK(reader.step(bus, 255));
+    CHECK(reader.done() && !reader.failed());
+    CHECK(sameSnapshot(reader.snapshot(), snapshotOf(b.sim)));  // every register read
+    CHECK_EQ(b.sim.requests.size(), ss::ITEM_COUNT);
+    CHECK_EQ(bus.reached(), ss::ITEM_COUNT);
+  }
+  {
+    // Between misses they change no count: a register is noted as silent at its second miss, and
+    // the fifth miss of a pass still ends it.
+    Bare b;
+    BusReader wire(b.master);
+    LineReader bus(wire);
+    ss::SnapshotReader reader;
+    const unsigned many = 2u * (ss::SnapshotReader::MISSES_PER_PASS + 1u);
+    reader.start();
+    b.sim.failNext(SimSunSaver::FAULT_NO_REPLY);
+    CHECK(!reader.step(bus, 4));  // the first register's first miss
+    CHECK(reader.missed());
+    CHECK_EQ(reader.progress(), 0);
+    bus.unsent = 3;
+    for (int n = 0; n < 3; ++n) {
+      CHECK(!reader.step(bus, 4));
+      CHECK(reader.missed());
+      CHECK_EQ(reader.progress(), 0);
+    }
+    b.sim.failNext(SimSunSaver::FAULT_NO_REPLY);
+    CHECK(!reader.step(bus, 4));  // its second miss: noted as silent
+    CHECK(reader.missed());
+    CHECK_EQ(reader.progress(), 1);
+    CHECK_EQ(reader.snapshot().status[0], ss::SSIO_NO_REPLY);
+    b.sim.failNext(SimSunSaver::FAULT_NO_REPLY, 2);
+    CHECK(!reader.step(bus, 4));  // the second register's first miss, the pass's third
+    CHECK_EQ(reader.progress(), 1);
+    bus.unsent = 2;
+    CHECK(!reader.step(bus, 4));
+    CHECK(!reader.step(bus, 4));
+    CHECK_EQ(reader.progress(), 1);
+    CHECK(!reader.step(bus, 4));  // its second miss, the pass's fourth
+    CHECK_EQ(reader.progress(), 2);
+    CHECK_EQ(reader.snapshot().status[1], ss::SSIO_NO_REPLY);
+    bus.unsent = many;
+    for (unsigned n = 0; n < many; ++n) {
+      CHECK(!reader.step(bus, 4));
+      CHECK(reader.missed() && reader.active() && !reader.failed());
+    }
+    CHECK_EQ(reader.progress(), 2);
+    CHECK_EQ(bus.reached(), 4);
+    b.sim.failNext(SimSunSaver::FAULT_NO_REPLY);
+    CHECK(reader.step(bus, 4));  // the fifth miss
+    CHECK(reader.failed() && !reader.active());
+    CHECK_EQ(bus.reached(), 5);
   }
 }
 

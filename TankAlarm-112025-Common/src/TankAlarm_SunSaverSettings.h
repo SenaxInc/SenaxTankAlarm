@@ -56,7 +56,8 @@ enum IoStatus : uint8_t {
   SSIO_OK = 0,
   SSIO_REFUSED = 1,   // the controller answered with a Modbus exception
   SSIO_NO_REPLY = 2,  // nothing usable came back
-  SSIO_NOT_READ = 3   // not asked
+  SSIO_NOT_READ = 3,  // not asked
+  SSIO_NOT_SENT = 4   // the request did not go out: the line never went quiet for it
 };
 
 class Reader {
@@ -365,6 +366,12 @@ inline bool anySettingRead(const Snapshot &snapshot) {
 // must not keep the rest from being judged. More than MISSES_PER_PASS requests without a reply
 // end the pass as failed: the link is not fit to judge a charger by. A register the controller
 // refuses (an older firmware may lack one) is noted as refused, without a second request.
+//
+// A request that did not go out (SSIO_NOT_SENT: the line did not go quiet for it) reached no
+// controller, so it is neither a try nor a miss: the step ends on it, and the register is asked
+// again in the next step. Nothing in the pass ends that, so a caller whose bus can leave a request
+// unsent bounds the pass in time: a programming run does, with its time limit. The charger
+// check's bus sends every request.
 class SnapshotReader {
  public:
   static const uint8_t ATTEMPTS_PER_REGISTER = 2;
@@ -402,6 +409,12 @@ class SnapshotReader {
       --budget;
       uint16_t raw = 0;
       const IoStatus status = bus.readRegister(item(next_).addr, &raw);
+      if (status == SSIO_NOT_SENT) {
+        // No request: the line rests as after a miss, and the same register is asked again in
+        // the next step, without a try or a miss counted against it.
+        missed_ = true;
+        return false;
+      }
       if (status != SSIO_OK && status != SSIO_REFUSED) {
         // No reply. The step ends here whatever follows, so that the line is quiet for a while
         // before the next request.
@@ -436,8 +449,9 @@ class SnapshotReader {
   bool active() const { return state_ == PASS_READING; }
   bool done() const { return state_ == PASS_DONE; }
   bool failed() const { return state_ == PASS_FAILED; }
-  // The last step ended on a request that got no reply. A late reply may still be on its way:
-  // leave the line alone for one Modbus timeout before the next step.
+  // The last step ended on a request that got no reply, or on one that did not go out. A late
+  // reply may still be on its way, or the line is still busy: leave it alone for one Modbus
+  // timeout before the next step.
   bool missed() const { return missed_; }
   uint8_t progress() const { return next_; }
   // Complete only when done(). A register can be in it as refused or as without a reply.
