@@ -5044,9 +5044,9 @@ static const uint8_t ESTIMATE_FILLS_PER_HARVEST = 2;
 struct Estimate {
   uint32_t lastEnd;        // the end of the newest day folded, UTC seconds; 0 before any. A save of
                            // the settings that enters another count of panels moves it on: to a
-                           // day past the time of the save where the server's clock is set, or to
-                           // the strip's newest day where that is later, as while the clock is not
-                           // set (notePanelEstimateConfig())
+                           // day past the end of the save's half hour where the server's clock is
+                           // set, or to the strip's newest day where that is later, as while the
+                           // clock is not set (notePanelEstimateConfig())
   uint16_t pkTenths[2];    // the best half hour of a harvest day (DayMark::peakWTenths), tenths of a watt
   uint16_t vocTenths[2];   // the highest panel voltage of a fill day (DayMark::maxVTenths), tenths of a volt
   uint8_t harvestDays[2];  // the harvest days counted, 255 at the most
@@ -5180,9 +5180,10 @@ inline void rollHalves(Estimate *est, uint8_t half) {
 // read, and readDays() counts a day that ended close after it, where the record does not. Either
 // way the record has a day less, and never one twice: the day at lastEnd is taken as it was
 // folded, whatever the strip holds of it now, as a report handled again can take a day's profile
-// away after the day was counted. lastEnd can also be a day past the time of a save of the settings
-// that entered another count of panels (Estimate::lastEnd): a day that ends less than
-// PROFILE_APART_SEC after it raises the figures and is not counted either. True when lastEnd moved.
+// away after the day was counted. lastEnd can also be a day past the end of the half hour of a save
+// of the settings that entered another count of panels (Estimate::lastEnd): a day that ends less
+// than PROFILE_APART_SEC after it raises the figures and is not counted either. True when lastEnd
+// moved.
 inline bool foldPanel(const Strip &strip, Estimate *est) {
   const uint32_t was = est->lastEnd;
   // The classes read the strip once: each day is classed against the strip as it is now, also

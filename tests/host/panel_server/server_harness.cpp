@@ -11226,7 +11226,8 @@ static void testRemovedWhileEstimatesUnread() {
 
 // The writes of the estimates that do not wait for the daily one (Copilot's review 6 of PR 348): a
 // save of the settings with another count of panels (notePanelEstimateConfig()) writes the cleared
-// record at once, its lastEnd moved on to a day after the save, and a write that fails is tried
+// record at once, its lastEnd moved on to a day past the end of the save's half hour (review 7:
+// testEstimateSaveRoundsToTheHalfHour()), and a write that fails is tried
 // again by loop() PANEL_DAYS_RETRY_MS later; the same count changes nothing and writes nothing;
 // while the file is still to be read nothing is written, and the record takes the count when the
 // file is taken up. The removal of a client with an estimate (removeClientData()) writes the file at
@@ -11252,8 +11253,9 @@ static void testEstimateSavesAtOnce() {
   CHECK(linesIn(hostText(kEstimatesFile)) == 3 && kept1.count == 2 && kept1.harvestDays[0] + kept1.harvestDays[1] > 1);
   CHECK(!gPanelEstimatesDirty);
 
-  // Three panels, saved an hour after the last report: written at once, whatever the file's daily
-  // time, and a restart takes up the record as it was written.
+  // Three panels, saved an hour after the last report, at 09:00:40 UTC: written at once, whatever
+  // the file's daily time, and a restart takes up the record as it was written. lastEnd is a day
+  // past 09:30, the end of the save's half hour.
   gNow += 3600.0;
   gMillis += 60000;
   gEstimateWrites = 0;
@@ -11261,7 +11263,7 @@ static void testEstimateSavesAtOnce() {
   noteSettings("dev:1", kThreePanels);
   const panelday::Estimate three = estimateOf("dev:1");
   CHECK(gEstimateWrites == 1 && !gPanelEstimatesDirty && !gPanelEstimatesSaveSoon && !gPanelEstimatesFailed);
-  CHECK(three.count == 3 && three.lastEnd == (uint32_t)gNow + kDaySec);
+  CHECK(three.count == 3 && three.lastEnd == kDay0 + 3 * kDaySec + 3UL * 1800UL);
   CHECK(three.pkTenths[0] == 0 && three.pkTenths[1] == 0 && three.vocTenths[0] == 0 && three.vocTenths[1] == 0);
   CHECK(three.harvestDays[0] + three.harvestDays[1] == 0 && three.fillDays[0] + three.fillDays[1] == 0);
   loseRam({});
@@ -11270,8 +11272,9 @@ static void testEstimateSavesAtOnce() {
   // The same count again: nothing changes, nothing is written.
   noteSettings("dev:1", kThreePanels);
   CHECK(gEstimateWrites == 1 && !gPanelEstimatesDirty && sameEstimate(estimateOf("dev:1"), three));
-  // Two panels an hour later, and the write fails: loop() tries it again PANEL_DAYS_RETRY_MS after
-  // the try, not sooner, and the record waits in memory meanwhile.
+  // Two panels an hour later (10:00:40, the half hour ends at 10:30), and the write fails: loop()
+  // tries it again PANEL_DAYS_RETRY_MS after the try, not sooner, and the record waits in memory
+  // meanwhile.
   gNow += 3600.0;
   setSettings(0, "dev:1", kTwoPanels);
   gEstimateWritesToFail = 1;
@@ -11280,7 +11283,7 @@ static void testEstimateSavesAtOnce() {
   const panelday::Estimate two = estimateOf("dev:1");
   CHECK(gEstimateWrites == 2 && gPanelEstimatesDirty && gPanelEstimatesFailed);
   CHECK(gSerial.find("ERROR: Panel estimates not saved, trying again in 5 minutes\n") != npos);
-  CHECK(two.count == 2 && two.lastEnd == (uint32_t)gNow + kDaySec);
+  CHECK(two.count == 2 && two.lastEnd == kDay0 + 3 * kDaySec + 5UL * 1800UL);
   gMillis += 299999;
   loopEstimates();
   CHECK(gEstimateWrites == 2 && gPanelEstimatesDirty);
@@ -11326,6 +11329,58 @@ static void testEstimateSavesAtOnce() {
   removeEstimatesFiles();
 }
 
+// A save of another count of panels moves lastEnd on to a day past the end of the half hour that
+// the save falls in (Copilot's review 7 of PR 348). A day's profile holds the SLOTS whole half hours
+// before the one its report went out in (panelday::heldHalf()), so a report a day and 30 seconds
+// after a save made a minute before a half hour's end still holds that half hour, which the old
+// panels gave for all but that minute: it is not folded, and neither raises the figures nor is
+// counted. (Before, lastEnd was a day past the save itself, and that report raised the power to
+// the old panels' best.) After a save at a half hour's start no half hour of the old panels is in
+// a report that ends past a day after it, and one 30 seconds past that day folds, as a day close
+// after lastEnd: it raises the figures and is not counted.
+static void testEstimateSaveRoundsToTheHalfHour() {
+  const auto noteSettings = [](const char *uid, const char *payload) {
+    JsonDocument doc;
+    CHECK(deserializeJson(doc, payload) == DeserializationError::Ok);
+    notePanelEstimateConfig(uid, doc.as<JsonVariantConst>());
+  };
+  // 13:00 UTC on the day of the third report: the end of the half hour of 12:30, the old panels'
+  // best (kHillProf's highest level).
+  const uint32_t halfEnd = kDay0 + 2UL * kDaySec + 5UL * 3600UL;
+  char more[128];
+  snprintf(more, sizeof(more), ",\"pk\":18.1,\"wh\":111,\"prof\":\"%s\"", kHillProf);
+  for (int way = 0; way < 2; ++way) {
+    freshServer();
+    setSettings(0, "dev:1", kTwoPanels);
+    for (int d = 0; d < 3; ++d) profileReport("dev:1", d, kHillProf, "18.1", 111);
+    gMillis += 300000;
+    loopEstimates();
+    const panelday::Estimate kept = estimateOf("dev:1");
+    CHECK(gPanelEstimatesTaken && kept.count == 2 && kept.lastEnd == kDay0 + 2UL * kDaySec);
+    CHECK(kept.pkTenths[0] == 181 && kept.harvestDays[0] + kept.harvestDays[1] > 1);
+    // One panel, saved a minute before 13:00 (way 0) or at 13:00 (way 1).
+    const uint32_t save = way == 0 ? halfEnd - 60UL : halfEnd;
+    gNow = (double)save;
+    setSettings(0, "dev:1", kOnePanel);
+    noteSettings("dev:1", kOnePanel);
+    const panelday::Estimate one = estimateOf("dev:1");
+    CHECK(one.count == 1 && one.lastEnd == halfEnd + kDaySec);
+    CHECK(one.pkTenths[0] == 0 && one.pkTenths[1] == 0 && one.harvestDays[0] + one.harvestDays[1] == 0);
+    // The report 30 seconds past a day after the save, whose best half hour is the old panels'.
+    const uint32_t end = save + kDaySec + 30UL;
+    CHECK(panelday::heldHalf(end, 25) == (halfEnd - 1800UL) / 1800UL + (way == 0 ? 0UL : 48UL));
+    dailyReport("dev:1", "", end, 829, 1440, more);
+    CHECK(panelOf("dev:1").strip.size() == 4);  // the day is taken
+    const panelday::Estimate after = estimateOf("dev:1");
+    if (way == 0) {
+      CHECK(after.lastEnd == one.lastEnd && after.pkTenths[0] == 0 && after.pkTenths[1] == 0);
+    } else {
+      CHECK(after.lastEnd == end && after.pkTenths[0] == 181);
+    }
+    CHECK(after.harvestDays[0] + after.harvestDays[1] == 0 && after.count == 1);
+  }
+}
+
 int main() {
   const char *const tmp = getenv("TMPDIR");
   snprintf(gDir, sizeof(gDir), "%s/panelharnessXXXXXX", (tmp != nullptr && tmp[0] != '\0') ? tmp : "/tmp");
@@ -11368,6 +11423,7 @@ int main() {
   testEstimateSettingsWaitWhileUnread();
   testRemovedWhileEstimatesUnread();
   testEstimateSavesAtOnce();
+  testEstimateSaveRoundsToTheHalfHour();
   testLateReadAsFirst();
   testTooManyWait();
   testLateReadIntoFullTable();
