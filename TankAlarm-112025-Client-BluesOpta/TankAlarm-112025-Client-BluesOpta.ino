@@ -964,9 +964,10 @@ static bool gSolarOnlyStateSaved = false;         // Has state been saved during
   #define SOLAR_STATE_FILE "/solar_state.json"
 #endif
 
-// What the solar state file holds, when this run knows it: set by a read or a save that worked,
-// so that a state that has not changed is not written again (a save wears the flash, whatever
-// its size). Not known after a save that failed or a file that could not be read.
+// What the solar state file holds (or its .tmp, while that is the state's only copy), when this
+// run knows it: set by a read or a save that worked, so that a state that has not changed is not
+// written again (a save wears the flash, whatever its size). Not known after a save that failed
+// or a file that could not be read.
 static solarstate::State gSolarStateOnFlash = solarstate::none();
 static bool gSolarStateOnFlashKnown = false;
 
@@ -2751,8 +2752,8 @@ static float getEffectiveSpecificGravity(const MonitorConfig &cfg) {
  * made and never written: it is removed, not put in the file's place.)
  * If BOTH exist, the original is still valid — delete stale .tmp.
  * A .tmp whose rename fails here too is the file's only copy, and stays:
- * the configuration and the firmware marker are read from it
- * (tankalarm_posix_fopen_saved()), the note buffer waits in it, unread,
+ * the configuration, the firmware marker and the solar state are read from
+ * it (tankalarm_posix_fopen_saved()), the note buffer waits in it, unread,
  * until the rename works, and each is put in place before anything writes
  * there (tankalarm_posix_put_tmp_in_place(), which
  * tankalarm_posix_write_file_atomic() and the note buffer call first).
@@ -2783,11 +2784,12 @@ static void recoverOrphanedTmpFiles() {
     // never took the file's place, and whoever saved was told so.
     { "/cfg/client_config.json", "/cfg/client_config.json.tmp" },
     { FIRMWARE_MARKER_FILE, FIRMWARE_MARKER_FILE ".tmp" },
+    // The solar-only state (saveSolarStateToFlash()), which is on this file system like the
+    // others. What older firmware left at "/fs/solar_state.json", on the update partition's FAT
+    // volume, is not looked at (see SOLAR_STATE_FILE).
+    { SOLAR_STATE_FILE, SOLAR_STATE_FILE ".tmp" },
     // The note buffer's own rewrites (flushBufferedNotes(), pruneNoteBufferIfNeeded()).
     { "/cfg/pending_notes.log", "/cfg/pending_notes.tmp" },
-    // SOLAR_STATE_FILE is left out on purpose. It is on "/fs", which the MCUboot update library
-    // mounts as the FAT volume of the update partition, where rename() does not replace a file:
-    // beside that file the .tmp is the newer save, not a stale one to remove.
   };
 
   for (size_t i = 0; i < sizeof(criticalFiles) / sizeof(criticalFiles[0]); ++i) {
@@ -7962,11 +7964,18 @@ static void sendPowerStateChange(PowerState oldState, PowerState newState, float
  * Read the solar state file into gSolarStateOnFlash. Returns false when there is no state to
  * take: no file, a file that cannot be read, text that is not a state, or no memory to read it.
  *
- * A file that cannot be read is treated like no file, and the next save writes over it. Nothing
- * waits for such a file to come back: every field is written again within a day (the report
- * time at the next daily report, the flags at the next sunset or battery event), so what a lost
- * file costs is one early daily report and a boot count that starts again. Holding the saves
- * back until the file reads again would leave the state stuck instead.
+ * A state that is only in its .tmp is read from there: a save whose rename failed while the file
+ * was not there (the state's first save, as a rule) left the only copy in it. A start puts such
+ * a .tmp in the file's place (recoverOrphanedTmpFiles()), and so does the next save before it
+ * writes (tankalarm_posix_write_file_atomic()); the state is read where it is until one of them
+ * could. A .tmp beside the file is a save that never took the file's place, and is not read.
+ *
+ * A file that cannot be read is treated like no file, and the next save writes over it: it is
+ * not kept back or moved aside, as the files that TankAlarm_StoredFile.h was written for are.
+ * Nothing waits for such a file to come back: every field is written again within a day (the
+ * report time at the next daily report, the flags at the next sunset or battery event), so what
+ * a lost file costs is one early daily report and a boot count that starts again. Holding the
+ * saves back until the file reads again would leave the state stuck instead.
  */
 static bool readSolarStateFile() {
   gSolarStateOnFlashKnown = false;
@@ -7977,12 +7986,19 @@ static bool readSolarStateFile() {
   char buf[solarstate::kTextSize];
   size_t len = 0;
   #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
+    // tankalarm_posix_fopen_stored() looks at the folder before it opens anything. What is read
+    // here goes into the next save (the boot count, the report time), and on LittleFS the first
+    // look into a folder after a file call that failed can be answered from the folder as it
+    // was one change earlier: with an older state, or with none (see TankAlarm_StoredFile.h).
+    // Where the file is not there, it opens the file's .tmp.
     errno = 0;
-    FILE *file = fopen(SOLAR_STATE_FILE, "r");
+    FILE *file = tankalarm_posix_fopen_stored(SOLAR_STATE_FILE, "r");
     if (!file) {
       if (errno == ENOENT) {
+        // Neither the file nor a .tmp that holds anything.
         Serial.println(F("No solar state file found"));
       } else {
+        // The look or the open failed: whether a state is saved is not known.
         Serial.print(F("Warning: solar state file did not open, errno "));
         Serial.println(errno);
       }

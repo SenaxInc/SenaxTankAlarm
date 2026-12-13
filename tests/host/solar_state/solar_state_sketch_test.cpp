@@ -1,9 +1,10 @@
 // Host tests for the client sketch's own solar state code. The lines under test are the
 // sketch's: lift_sketch.py copies them out of TankAlarm-112025-Client-BluesOpta.ino (the state
-// file's name, the solar-only variables, the functions that load and save the state, and the
-// pieces of setup(), loop(), applyConfigUpdate() and updatePowerState() that use them), and the
-// Makefile gives this file the result as solar_state_lifted.inc. The writer is the repository's
-// own tankalarm_posix_write_file_atomic().
+// file's name, the solar-only variables, the functions that load and save the state, the
+// pieces of setup(), loop(), applyConfigUpdate() and updatePowerState() that use them, and what a
+// start does first for files left in their .tmp, recoverOrphanedTmpFiles()), and the Makefile
+// gives this file the result as solar_state_lifted.inc. The writer, the opener and the recovery
+// of a .tmp are the repository's own (TankAlarm_Platform.h, TankAlarm_StoredFile.h).
 //
 // What these lines must do, and did not:
 //   - save the state where a save can take the file's place. The file was on "/fs", which on the
@@ -12,7 +13,11 @@
 //   - leave that volume alone from now on, the old file and its .tmp included;
 //   - keep the battery-failure flag raised once the fallback has raised it. A full load right
 //     after put the stored flag back, and every pass sent the alarm again;
-//   - likewise keep the flags when solar-only is switched on while the client runs.
+//   - likewise keep the flags when solar-only is switched on while the client runs;
+//   - treat the file as the client's other files that are saved through a .tmp: a state that is
+//     only in its .tmp (a save whose rename failed while there was no file) is put in the file's
+//     place at a start, is read from the .tmp while that cannot be done, and is not written over;
+//     and the file is looked for before it is opened.
 //
 // The board's two file systems are folders of this test's own, behind the wrappers below: "/cfg"
 // renames like LittleFS, "/fs" like FAT. The rest of the sketch is stood in for by a few lines
@@ -89,16 +94,39 @@ struct Counts {
 static std::string root;    // holds a folder for each board
 static std::string folder;  // the board in use: <root>/<name>, with "cfg" and "fs" inside
 static Counts counts[3];
+// The file calls since the counts were last cleared, in their order: "stat <path>", "read <path>"
+// (an open to read), "write <path>" (an open to write), "rename <from>" and "remove <path>".
+static std::vector<std::string> calls;
 
-// Faults, each for the next call of its kind only.
-static int failOpenToRead = 0;   // fopen() for reading fails with this errno
-static int failOpenToWrite = 0;  // fopen() for writing fails with this errno
-static int failRename = 0;       // rename() fails with this errno and moves nothing
-static bool failRead = false;    // fread() reads nothing and leaves the stream in error
-static bool failWrite = false;   // fwrite() writes nothing and leaves the stream in error
+// Faults, each for the next call of its kind only, or for as many as its "Times" says.
+static int failOpenToRead = 0;        // fopen() for reading fails with this errno, ...
+static std::string failOpenToReadOf;  // ... when this is set, only the open of this path
+static int failOpenToWrite = 0;       // fopen() for writing fails with this errno
+static int failRename = 0;            // rename() fails with this errno and moves nothing, ...
+static int failRenameTimes = 1;       // ... so many times in a row
+static int failStat = 0;              // stat() fails with this errno, ...
+static int failStatTimes = 1;         // ... so many times in a row
+static bool failRead = false;         // fread() reads nothing and leaves the stream in error
+static bool failWrite = false;        // fwrite() writes nothing and leaves the stream in error
 static FILE *inError = nullptr;
 
-static void clearCounts() { memset(counts, 0, sizeof(counts)); }
+static void clearCounts() {
+  memset(counts, 0, sizeof(counts));
+  calls.clear();
+}
+
+// A fault that is set fails this call, and is used up after the last of its times.
+static bool faultHits(int *fault, int *times) {
+  if (*fault == 0) {
+    return false;
+  }
+  errno = *fault;
+  if (--*times <= 0) {
+    *fault = 0;
+    *times = 1;
+  }
+  return true;
+}
 
 static Volume volumeOf(const char *path, std::string *host) {
   const std::string name = path;
@@ -122,14 +150,18 @@ static FILE *openFile(const char *path, const char *mode) {
   } else {
     ++counts[volume].opensToRead;
   }
+  calls.push_back(std::string(writes ? "write " : "read ") + path);
   if (volume == kNowhere) {
     errno = ENODEV;
     return nullptr;
   }
   int *fault = writes ? &failOpenToWrite : &failOpenToRead;
-  if (*fault != 0) {
+  if (*fault != 0 && (writes || failOpenToReadOf.empty() || failOpenToReadOf == path)) {
     errno = *fault;
     *fault = 0;
+    if (!writes) {
+      failOpenToReadOf.clear();
+    }
     return nullptr;
   }
   return fopen(host.c_str(), mode);
@@ -141,6 +173,7 @@ static int renameFile(const char *from, const char *to) {
   const Volume volume = volumeOf(from, &hostFrom);
   const Volume volumeTo = volumeOf(to, &hostTo);
   ++counts[volume].renames;
+  calls.push_back(std::string("rename ") + from);
   if (volume == kNowhere || volumeTo == kNowhere) {
     errno = ENODEV;
     return -1;
@@ -149,9 +182,7 @@ static int renameFile(const char *from, const char *to) {
     errno = EXDEV;
     return -1;
   }
-  if (failRename != 0) {
-    errno = failRename;
-    failRename = 0;
+  if (faultHits(&failRename, &failRenameTimes)) {
     return -1;
   }
   if (volume == kFs) {
@@ -173,6 +204,7 @@ static int removeFile(const char *path) {
   std::string host;
   const Volume volume = volumeOf(path, &host);
   ++counts[volume].removes;
+  calls.push_back(std::string("remove ") + path);
   if (volume == kNowhere) {
     errno = ENODEV;
     return -1;
@@ -180,13 +212,17 @@ static int removeFile(const char *path) {
   return remove(host.c_str());
 }
 
-// Not every version of the writer asks stat(); one that does must be answered from the board.
-__attribute__((unused)) static int statFile(const char *path, struct stat *st) {
+// The looks of the writer, of the opener and of a start's recovery.
+static int statFile(const char *path, struct stat *st) {
   std::string host;
   const Volume volume = volumeOf(path, &host);
   ++counts[volume].stats;
+  calls.push_back(std::string("stat ") + path);
   if (volume == kNowhere) {
     errno = ENODEV;
+    return -1;
+  }
+  if (faultHits(&failStat, &failStatTimes)) {
     return -1;
   }
   return stat(host.c_str(), st);
@@ -235,9 +271,11 @@ static int closeFile(FILE *file) {
 #define ferror board::errorOf
 #define fclose board::closeFile
 
-// The repository's own writer. Its POSIX part compiles without the Mbed headers.
+// The repository's own writer, its recovery of a .tmp, and its opener for a stored file. Their
+// POSIX parts compile without the Mbed headers.
 #define TANKALARM_POSIX_FILE_IO_AVAILABLE
 #include "TankAlarm_Platform.h"
+#include "TankAlarm_StoredFile.h"
 
 // What the sketch has around the lifted lines, as far as they use it.
 #define FILESYSTEM_AVAILABLE
@@ -333,6 +371,7 @@ static void performStartupDebounce() {
 // The test's own tools.
 // ---------------------------------------------------------------------------------------------
 static const char *const kState = SOLAR_STATE_FILE;
+static const char *const kStateTmp = SOLAR_STATE_FILE ".tmp";  // what a save writes, then renames
 static const char *const kOldState = "/fs/solar_state.json";  // where it was
 
 static std::string hostPath(const std::string &path) { return board::folder + path; }
@@ -378,8 +417,12 @@ static void newBoard(const char *name) {
   }
   board::clearCounts();
   board::failOpenToRead = 0;
+  board::failOpenToReadOf.clear();
   board::failOpenToWrite = 0;
   board::failRename = 0;
+  board::failRenameTimes = 1;
+  board::failStat = 0;
+  board::failStatTimes = 1;
   board::failRead = false;
   board::failWrite = false;
   gStorageUp = true;
@@ -408,11 +451,16 @@ static bool printed(const char *text) { return Serial.printed.find(text) != std:
 
 static int savesTaken() { return board::counts[board::kCfg].renamed; }
 
-// The client starts: new RAM, then setup()'s solar-only lines.
+// The client starts: new RAM, then what setup() runs for the state. First the recovery of files
+// left in their .tmp, which initializeStorage() makes after a mount that worked, then setup()'s
+// solar-only lines.
 static void powerUp() {
   liftedRestartRam();
   gHostMillis = 0;
   Serial.printed.clear();
+  if (gStorageUp) {
+    recoverOrphanedTmpFiles();
+  }
   liftedStartBlock();
 }
 
@@ -660,9 +708,10 @@ static void testOnlyAChangedStateIsWritten() {
   CHECK(gSolarOnlyBootCount == 13);
   CHECK(gSolarOnlyLastReportEpoch == kDawn + 1.0);
   CHECK(gSolarOnlyBatteryFailed && !gSolarOnlySunsetActive);
-  // The .tmp that the failed save left is written over by the start's save.
+  // The .tmp that the failed save left is gone: the start's recovery removed it.
+  CHECK(printed("tmp cleanup: removed orphan /cfg/solar_state.json.tmp"));
   CHECK(textOf(kState) == stateText(kDawn + 1.0, 13, true, false));
-  CHECK(!exists(std::string(kState) + ".tmp"));
+  CHECK(!exists(kStateTmp));
 
   // A read tells the client what the file holds: a start whose state equals it writes nothing.
   put(kState, stateText(kDawn, 4294967295UL, false, false));
@@ -839,14 +888,14 @@ static void testAStartWithoutAUsableFile() {
   powerUp();
   CHECK(printed("Warning: solar state file did not read as a solar state") && gSolarOnlyBootCount == 1);
 
-  // A .tmp beside the file (a save that was cut before its rename) is not read, and the next
-  // save writes over it.
+  // A .tmp beside the file (a save that was cut before its rename) is not read: the start's
+  // recovery removes it. (More of this in testAStateLeftInItsTmp().)
   put(kState, stateText(kDawn, 20, false, false));
-  put(std::string(kState) + ".tmp", "{\"lastReportEpoch\":17800");
+  put(kStateTmp, "{\"lastReportEpoch\":17800");
   powerUp();
   CHECK(gSolarOnlyBootCount == 21);
   CHECK(textOf(kState) == stateText(kDawn, 21, false, false));
-  CHECK(!exists(std::string(kState) + ".tmp"));
+  CHECK(!exists(kStateTmp));
 }
 
 // The client's own file system is not there (the board has no partition 4, or the mount failed):
@@ -892,8 +941,10 @@ static void testTheFallbackKeepsItsFlag() {
   put(kState, stateText(kDawn - 30.0 * kDay, 12, false, true));
   gClock = kDawn;
   powerUp();
-  // Not solar-only: the start loads nothing and saves nothing.
-  CHECK(board::counts[board::kCfg].calls() == 0);
+  // Not solar-only: the start loads nothing and saves nothing. (Its recovery of files left in
+  // their .tmp looks at the folder, as at every start, and finds nothing to do.)
+  CHECK(board::counts[board::kCfg].opensToRead == 0 && board::counts[board::kCfg].changes() == 0);
+  board::clearCounts();
   CHECK(gSolarOnlyStartupComplete && gSolarOnlySensorsReady);
   CHECK(gSolarOnlyBootCount == 0);
   // It has sent a daily report since it started; loop() notes the time on every client.
@@ -1028,6 +1079,7 @@ static void testTheFallbackAndTheStoredState() {
   gConfig.solarOnlyConfig.batteryFailureFallback = false;
   gClock = kDawn;
   powerUp();
+  board::clearCounts();
   criticalPasses(30);
   CHECK(!gSolarOnlyBatteryFailed && gNotes.empty() && board::counts[board::kCfg].calls() == 0);
   gConfig.solarOnlyConfig.batteryFailureFallback = true;
@@ -1107,6 +1159,252 @@ static void testSwitchedOnWhileRunning() {
   gConfig.solarOnlyConfig.enabled = false;
   liftedSolarOnlySwitchedBlock(false);
   CHECK(board::counts[board::kCfg].calls() == 0);
+}
+
+// ---------------------------------------------------------------------------------------------
+// A state that is only in its .tmp: its save's rename failed while there was no file.
+// ---------------------------------------------------------------------------------------------
+static void testAStateLeftInItsTmp() {
+  // The state's first save fails at its rename. The state is in the .tmp, and there is no file.
+  newBoard("tmp-only");
+  gConfig.solarOnlyConfig.enabled = true;
+  gClock = kDawn;
+  board::failRename = EIO;
+  powerUp();
+  CHECK(gSolarOnlyBootCount == 1);
+  CHECK(printed("Warning: Failed to save solar state"));
+  CHECK(!exists(kState) && textOf(kStateTmp) == stateText(0, 1, false, false));
+  // The next save of that run puts the .tmp in the file's place, and then takes that place.
+  CHECK(reportIfDue());
+  CHECK(printed("Put its .tmp in its place: /cfg/solar_state.json"));
+  CHECK(textOf(kState) == stateText(kDawn, 1, false, false) && !exists(kStateTmp));
+
+  // No save follows in that run: the next start's recovery puts the .tmp in the file's place,
+  // and the start goes on from the state in it. (The solar state's pair is on the start's list.)
+  newBoard("tmp-only-next-start");
+  gConfig.solarOnlyConfig.enabled = true;
+  gClock = kDawn;
+  board::failRename = EIO;
+  powerUp();
+  CHECK(!exists(kState) && textOf(kStateTmp) == stateText(0, 1, false, false));
+  powerUp();
+  CHECK(printed("tmp cleanup: recovered /cfg/solar_state.json"));
+  CHECK(printed("Solar state loaded from flash"));
+  CHECK(gSolarOnlyBootCount == 2);
+  CHECK(textOf(kState) == stateText(0, 2, false, false) && !exists(kStateTmp));
+  CHECK(board::counts[board::kFs].calls() == 0);
+
+  // The start's recovery cannot rename it either: the state is read from the .tmp, and the
+  // start's save puts the .tmp in the file's place before it writes.
+  newBoard("tmp-only-recovery-fails");
+  gConfig.solarOnlyConfig.enabled = true;
+  gClock = kDawn + kDay;
+  put(kStateTmp, stateText(kDawn, 6, false, true));
+  board::failRename = EIO;  // the recovery's
+  powerUp();
+  CHECK(printed("tmp cleanup: rename failed, read from its .tmp: /cfg/solar_state.json"));
+  CHECK(printed("Only in its .tmp, which could not be renamed; read from there: /cfg/solar_state.json"));
+  CHECK(printed("Solar state loaded from flash"));
+  CHECK(gSolarOnlyBootCount == 7 && gSolarOnlyLastReportEpoch == kDawn);
+  CHECK(!gSolarOnlyBatteryFailed && gSolarOnlySunsetActive);
+  CHECK(printed("Put its .tmp in its place: /cfg/solar_state.json"));
+  CHECK(textOf(kState) == stateText(kDawn, 7, false, true) && !exists(kStateTmp));
+  CHECK(board::counts[board::kCfg].renamed == 2);  // the .tmp into the file's place, then the save
+
+  // Renames go on failing: the state is read from the .tmp at each start, and nothing is written
+  // over it, the only copy, while it cannot be put in the file's place.
+  newBoard("tmp-only-renames-fail");
+  gConfig.solarOnlyConfig.enabled = true;
+  gClock = kDawn + kDay;
+  put(kStateTmp, stateText(kDawn, 6, false, true));
+  for (int start = 0; start < 3; ++start) {
+    board::failRename = EIO;
+    board::failRenameTimes = 2;  // the recovery's and the save's
+    board::clearCounts();
+    powerUp();
+    CHECK(printed("Solar state loaded from flash"));
+    CHECK(gSolarOnlyBootCount == 7 && gSolarOnlyLastReportEpoch == kDawn && gSolarOnlySunsetActive);
+    CHECK(printed("Only in its .tmp, which could not be renamed, so nothing is written: /cfg/solar_state.json"));
+    CHECK(printed("Warning: Failed to save solar state"));
+    CHECK(!exists(kState) && textOf(kStateTmp) == stateText(kDawn, 6, false, true));
+    CHECK(board::counts[board::kCfg].opensToWrite == 0 && board::counts[board::kCfg].removes == 0);
+    CHECK(board::counts[board::kCfg].renames == 2 && board::counts[board::kCfg].renamed == 0);
+  }
+  // The flash takes a rename again: the next save puts the .tmp in place, and writes.
+  saveSolarStateToFlash();
+  CHECK(textOf(kState) == stateText(kDawn, 7, false, true) && !exists(kStateTmp));
+
+  // A .tmp with nothing in it (a first save that was cut before it was closed) is no state. The
+  // start's recovery removes it, and the first state is saved.
+  newBoard("tmp-empty");
+  gConfig.solarOnlyConfig.enabled = true;
+  put(kStateTmp, "");
+  powerUp();
+  CHECK(printed("tmp cleanup: removed empty /cfg/solar_state.json.tmp"));
+  CHECK(printed("No solar state file found") && !printed("Warning"));
+  CHECK(gSolarOnlyBootCount == 1);
+  CHECK(textOf(kState) == stateText(0, 1, false, false) && !exists(kStateTmp));
+  // Read while it is still there (the load by itself): no state, no warning, and the save that
+  // follows takes the file's place.
+  newBoard("tmp-empty-load");
+  put(kStateTmp, "");
+  liftedRestartRam();
+  Serial.printed.clear();
+  loadSolarStateFromFlash();
+  CHECK(printed("No solar state file found") && !printed("Warning"));
+  CHECK(gSolarOnlyBootCount == 0);
+  saveSolarStateToFlash();
+  CHECK(textOf(kState) == stateText(0, 0, false, false) && !exists(kStateTmp));
+
+  // A .tmp beside the file is a save that never took the file's place, whatever it holds: the
+  // file is the state. The load opens the file alone, and a start's recovery removes the .tmp.
+  newBoard("tmp-beside");
+  gConfig.solarOnlyConfig.enabled = true;
+  gClock = kDawn + kDay;
+  put(kState, stateText(kDawn, 20, false, false));
+  put(kStateTmp, stateText(kDawn + 3600.0, 90, true, true));
+  liftedRestartRam();
+  board::clearCounts();
+  loadSolarStateFromFlash();
+  CHECK(gSolarOnlyBootCount == 20 && gSolarOnlyLastReportEpoch == kDawn);
+  CHECK(!gSolarOnlyBatteryFailed && !gSolarOnlySunsetActive);
+  CHECK(board::counts[board::kCfg].opensToRead == 1 && board::counts[board::kCfg].changes() == 0);
+  CHECK(textOf(kStateTmp) == stateText(kDawn + 3600.0, 90, true, true));
+  powerUp();
+  CHECK(printed("tmp cleanup: removed orphan /cfg/solar_state.json.tmp"));
+  CHECK(gSolarOnlyBootCount == 21 && !gSolarOnlyBatteryFailed && !gSolarOnlySunsetActive);
+  CHECK(textOf(kState) == stateText(kDawn, 21, false, false) && !exists(kStateTmp));
+
+  // A lone .tmp that does not open is a state that cannot be read: nothing is taken, it is said
+  // with the errno, and the start's save writes a new state (after the .tmp went into the file's
+  // place, which it then takes).
+  newBoard("tmp-only-unread");
+  gConfig.solarOnlyConfig.enabled = true;
+  gClock = kDawn + kDay;
+  put(kStateTmp, stateText(kDawn, 6, false, true));
+  board::failRename = EIO;  // the recovery's
+  board::failOpenToRead = EIO;
+  board::failOpenToReadOf = kStateTmp;
+  powerUp();
+  CHECK(printed("Warning: solar state file did not open, errno 5"));
+  CHECK(!printed("No solar state file found") && !printed("Solar state loaded from flash"));
+  CHECK(gSolarOnlyBootCount == 1 && gSolarOnlyLastReportEpoch == 0.0 && !gSolarOnlySunsetActive);
+  CHECK(textOf(kState) == stateText(0, 1, false, false) && !exists(kStateTmp));
+
+  // A lone .tmp that is not a state (it cannot be a cut one: what a .tmp holds reaches the folder
+  // when it is closed) is no state either, and is written over in the same way.
+  newBoard("tmp-only-not-a-state");
+  gConfig.solarOnlyConfig.enabled = true;
+  put(kStateTmp, "[1,2,3]");
+  board::failRename = EIO;  // the recovery's
+  powerUp();
+  CHECK(printed("Warning: solar state file did not read as a solar state"));
+  CHECK(gSolarOnlyBootCount == 1);
+  CHECK(textOf(kState) == stateText(0, 1, false, false) && !exists(kStateTmp));
+
+  // The battery-failure fallback reads the same way: it takes the counters of a state that is
+  // only in its .tmp, and its save puts that .tmp in place first.
+  newBoard("tmp-only-fallback");
+  gConfig.solarOnlyConfig.batteryFailureFallback = true;
+  gConfig.solarOnlyConfig.batteryFailureThreshold = 2;
+  gClock = kDawn;
+  put(kStateTmp, stateText(kDawn - kDay, 5, false, true));
+  board::failRename = EIO;  // the recovery's
+  powerUp();
+  CHECK(!exists(kState) && exists(kStateTmp));
+  criticalPasses(2);
+  CHECK(gSolarOnlyBatteryFailed && gNotes.size() == 1);
+  CHECK(gSolarOnlyBootCount == 5 && gSolarOnlyLastReportEpoch == kDawn - kDay);
+  CHECK(textOf(kState) == stateText(kDawn - kDay, 5, true, false) && !exists(kStateTmp));
+
+  // So does a configuration that switches solar-only on. It writes nothing, so the .tmp stays
+  // where it is, for the next save or the next start.
+  newBoard("tmp-only-switched");
+  gClock = kDawn;
+  put(kStateTmp, stateText(kDawn - 1800.0, 2, false, false));
+  board::failRename = EIO;  // the recovery's
+  powerUp();
+  board::clearCounts();
+  gConfig.solarOnlyConfig.enabled = true;
+  liftedSolarOnlySwitchedBlock(false);
+  CHECK(gSolarOnlyLastReportEpoch == kDawn - 1800.0 && gSolarOnlyBootCount == 2);
+  CHECK(board::counts[board::kCfg].changes() == 0);
+  CHECK(!exists(kState) && textOf(kStateTmp) == stateText(kDawn - 1800.0, 2, false, false));
+  powerUp();
+  CHECK(gSolarOnlyBootCount == 3);
+  CHECK(textOf(kState) == stateText(kDawn - 1800.0, 3, false, false) && !exists(kStateTmp));
+}
+
+// ---------------------------------------------------------------------------------------------
+// The state is looked for before it is opened, and nothing is opened where the look fails.
+// (What is read goes into the next save, and on the board the first file call after one that
+// failed can be shown the folder as it was one change earlier: TankAlarm_StoredFile.h.)
+// ---------------------------------------------------------------------------------------------
+static void testTheLookBeforeTheOpen() {
+  newBoard("look-first");
+  gConfig.solarOnlyConfig.enabled = true;
+  gClock = kDawn + kDay;
+  const std::string look = std::string("stat ") + kState;
+  const std::string open = std::string("read ") + kState;
+
+  // A file that is there: the look, then the open of the file, and nothing else.
+  put(kState, stateText(kDawn, 7, true, true));
+  liftedRestartRam();
+  board::clearCounts();
+  loadSolarStateFromFlash();
+  CHECK(gSolarOnlyBootCount == 7);
+  CHECK(board::calls.size() == 2 && board::calls[0] == look && board::calls[1] == open);
+
+  // The same where a running client reads it (the fallback, a new configuration).
+  board::clearCounts();
+  takeStoredSolarCounters();
+  CHECK(board::calls.size() == 2 && board::calls[0] == look && board::calls[1] == open);
+
+  // No file and no .tmp: the first call is the look all the same.
+  remove(hostPath(kState).c_str());
+  liftedRestartRam();
+  board::clearCounts();
+  Serial.printed.clear();
+  loadSolarStateFromFlash();
+  CHECK(!board::calls.empty() && board::calls[0] == look);
+  CHECK(printed("No solar state file found"));
+
+  // The look fails: nothing is opened, no state is taken, and it is said with the look's errno.
+  put(kState, stateText(kDawn, 7, true, true));
+  put(kStateTmp, stateText(kDawn, 8, true, true));
+  liftedRestartRam();
+  board::clearCounts();
+  Serial.printed.clear();
+  board::failStat = EIO;
+  loadSolarStateFromFlash();
+  CHECK(board::calls.size() == 1 && board::calls[0] == look);
+  CHECK(printed("Warning: solar state file did not open, errno 5"));
+  CHECK(!printed("No solar state file found") && !printed("Solar state loaded from flash"));
+  CHECK(gSolarOnlyBootCount == 0 && gSolarOnlyLastReportEpoch == 0.0);
+  CHECK(!gSolarOnlyBatteryFailed && !gSolarOnlySunsetActive);
+  // The client does not know what the file holds, so its next save writes, and the state that
+  // could not be looked for is written over, as one that cannot be read is.
+  saveSolarStateToFlash();
+  CHECK(textOf(kState) == stateText(0, 0, false, false) && !exists(kStateTmp));
+
+  // A start while the folder cannot be looked at: no state is taken, and the save is refused as
+  // well (the writer looks before it writes), so the state is there for the start after it.
+  put(kState, stateText(kDawn, 7, true, true));
+  board::failStat = EIO;
+  board::failStatTimes = 1000;
+  board::clearCounts();
+  powerUp();
+  CHECK(printed("Warning: solar state file did not open, errno 5"));
+  CHECK(gSolarOnlyBootCount == 1 && !gSolarOnlyBatteryFailed && !gSolarOnlySunsetActive);
+  CHECK(printed("Warning: Failed to save solar state"));
+  CHECK(board::counts[board::kCfg].opensToRead == 0 && board::counts[board::kCfg].changes() == 0);
+  CHECK(textOf(kState) == stateText(kDawn, 7, true, true));
+  board::failStat = 0;
+  board::failStatTimes = 1;
+  powerUp();
+  CHECK(printed("Solar state loaded from flash"));
+  CHECK(gSolarOnlyBootCount == 8 && gSolarOnlyBatteryFailed && gSolarOnlySunsetActive);
+  CHECK(textOf(kState) == stateText(kDawn, 8, true, true));
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1269,6 +1567,8 @@ int main(int argc, char **argv) {
   testTheFallbackKeepsItsFlag();
   testTheFallbackAndTheStoredState();
   testSwitchedOnWhileRunning();
+  testAStateLeftInItsTmp();
+  testTheLookBeforeTheOpen();
   testDaysOfASolarOnlyClient();
   testARestartAtSunset();
   testAStoredTimeAheadOfTheClock();

@@ -1,6 +1,6 @@
-// The little of Arduino.h that TankAlarm_Platform.h and the sketch lines lifted for
-// solar_state_sketch_test.cpp use: F(), millis() on a clock the test moves, and a Serial that
-// keeps what is printed.
+// The little of Arduino.h that TankAlarm_Platform.h, TankAlarm_StoredFile.h and the sketch lines
+// lifted for solar_state_sketch_test.cpp use: F(), millis() on a clock the test moves, a delay()
+// that moves that clock, and a Serial that keeps what is printed.
 #ifndef SOLAR_STATE_TEST_ARDUINO_H
 #define SOLAR_STATE_TEST_ARDUINO_H
 
@@ -44,5 +44,7 @@ static HostSerial Serial;
 // unsigned long is not, so the tests keep it far below the 49.7 days at which the board's wraps.
 static unsigned long gHostMillis = 0;
 static inline unsigned long millis() { return gHostMillis; }
+// Only TankAlarm_StoredFile.h's mount helper waits, and no test here mounts anything.
+static inline void delay(unsigned long ms) { gHostMillis += ms; }
 
 #endif

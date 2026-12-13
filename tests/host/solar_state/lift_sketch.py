@@ -5,9 +5,11 @@
 
 solar_state_sketch_test.cpp includes the output, so that the test runs the lines the firmware
 runs: the state's file name, the solar-only variables, the functions that load and save the
-state, and the four places in setup(), loop(), the configuration handler and updatePowerState()
-that use them. A piece inside a larger function is lifted from its first line to its closing
-brace and wrapped in a function of its own.
+state, the four places in setup(), loop(), the configuration handler and updatePowerState()
+that use them, and what a start does first for the files that are saved through a .tmp
+(recoverOrphanedTmpFiles(), with the firmware marker's file name, which its list uses). A piece
+inside a larger function is lifted from its first line to its closing brace and wrapped in a
+function of its own.
 
 Every piece must be found exactly once. If the sketch changes so that one is not, this stops with
 the piece's name, and the lists below are what to bring up to date. A lifted piece that begins to
@@ -39,6 +41,7 @@ GLOBALS = [
 
 # Whole functions, by name.
 FUNCTIONS = [
+    'recoverOrphanedTmpFiles',
     'isSolarOnlyActive',
     'readSolarStateFile',
     'loadSolarStateFromFlash',
@@ -142,6 +145,10 @@ def main():
     piece(found.start(), found.group(0))
     found = only(text, r'^#ifndef SOLAR_BAT_FAIL_DECAY_MS\n.*?^#endif[^\n]*$', 'SOLAR_BAT_FAIL_DECAY_MS',
                  re.M | re.S)
+    piece(found.start(), found.group(0))
+    # Another file on the start's list of files to recover: the lifted list names it.
+    found = only(text, r'^#ifndef FIRMWARE_MARKER_FILE\n#define FIRMWARE_MARKER_FILE "[^"\n]*"[ \t]*\n#endif[^\n]*$',
+                 'FIRMWARE_MARKER_FILE')
     piece(found.start(), found.group(0))
     found = only(text, r'^enum PowerState\b[^{;]*\{[^}]*\};', 'enum PowerState')
     piece(found.start(), found.group(0))

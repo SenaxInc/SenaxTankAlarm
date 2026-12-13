@@ -7,11 +7,16 @@
 #   solar_state_test         TankAlarm-112025-Client-BluesOpta/TankAlarm_SolarState.h, the header
 #                            with the state's text and rules;
 #   solar_state_sketch_test  the sketch's own lines that load and save the state and that use it
-#                            (setup(), loop(), applyConfigUpdate(), updatePowerState()). They are
-#                            copied out of the .ino by lift_sketch.py, which needs python3, and
-#                            run with the repository's own tankalarm_posix_write_file_atomic().
-#                            If a lifted piece is renamed or moved in the sketch, the build stops
-#                            with its name: bring the list in lift_sketch.py up to date.
+#                            (setup(), loop(), applyConfigUpdate(), updatePowerState()), and what
+#                            a start does first for files left in their .tmp
+#                            (recoverOrphanedTmpFiles()). They are copied out of the .ino by
+#                            lift_sketch.py, which needs python3, and run with the repository's
+#                            own writer, recovery and opener (TankAlarm_Platform.h,
+#                            TankAlarm_StoredFile.h). If a lifted piece is renamed or moved in the
+#                            sketch, the build stops with its name: bring the list in
+#                            lift_sketch.py up to date. A lifted piece that begins to use
+#                            another name of the sketch needs it lifted too, or a stand-in in the
+#                            test.
 #
 # Each program is built twice and both builds are run: with AddressSanitizer and
 # UndefinedBehaviorSanitizer at -O1, and plain at -O2. Only the plain build has -Werror: the
@@ -46,7 +51,8 @@ DEPS := $(SRC) $(HEADER)
 SKETCH_SRC      := $(SUITE_DIR)/solar_state_sketch_test.cpp
 SKETCH_CPPFLAGS  = $(CPPFLAGS) -I$(SUITE_DIR)/stub -I$(BUILD_DIR) -I$(COMMON_DIR)
 SKETCH_DEPS     := $(SKETCH_SRC) $(LIFTED) $(HEADER) $(SUITE_DIR)/stub/Arduino.h \
-                   $(COMMON_DIR)/TankAlarm_Platform.h $(COMMON_DIR)/TankAlarm_Battery.h
+                   $(COMMON_DIR)/TankAlarm_Platform.h $(COMMON_DIR)/TankAlarm_StoredFile.h \
+                   $(COMMON_DIR)/TankAlarm_Battery.h
 
 TEST_SAN        := $(BUILD_DIR)/solar_state_test_san
 TEST_O2         := $(BUILD_DIR)/solar_state_test_o2
