@@ -1982,6 +1982,39 @@ static void testOwedAlertEmail() {
     CHECK(fileText().rfind(kSilasHead + "0,", 0) == 0);
   }
 
+  // A contacts' file that reads whole and does not parse (TANKALARM_STORED_DAMAGED, the review's
+  // twenty-first round): who takes email alerts is not known either, until a save of the contacts
+  // moves it aside and starts a new file. Owed, also over a restart, and sent once the file is
+  // mended. Before, it counted as nobody, and the alert was dropped for good.
+  freshServer();
+  for (int d = 0; d < 7; ++d) dailyReport(kSilas, "Silas", kDay0 + (uint32_t)d * kDaySec, 829);
+  dailyReport(kSilas, "Silas", kDay0 + 7UL * kDaySec, 266);
+  setContacts("{\"contacts\":[{\"id\":\"c1\",");
+  gSerial.clear();
+  dailyReport(kSilas, "Silas", kDay0 + 8UL * kDaySec, 250);
+  CHECK(gEmails.empty() && gCardRequests == 0);
+  CHECK(panelOf(kSilas).owed == panelday::OWED_DROP);
+  CHECK(gSerial.find("Solar panel alert for dev:860000000000001 not sent, trying again in 5 minutes") != std::string::npos);
+  CHECK(fileText().rfind(kSilasHead + "1,", 0) == 0 && !gPanelDaysDirty);
+  // Another try reads the same bytes: still owed, and still after a restart.
+  gMillis += 300000;
+  loopPanels();
+  CHECK(gEmails.empty() && gCardRequests == 0 && panelOf(kSilas).owed == panelday::OWED_DROP);
+  restartServer({kSilas});
+  CHECK(panelOf(kSilas).owed == panelday::OWED_DROP && panelOf(kSilas).usualSunMin == 829);
+  gMillis += 300000;
+  loopPanels();
+  CHECK(gEmails.empty() && gCardRequests == 0 && panelOf(kSilas).owed == panelday::OWED_DROP);
+  // The contacts are saved again: sent, at the next try.
+  setContacts(kContactsOne);
+  gMillis += 300000;
+  loopPanels();
+  CHECK(gEmails.size() == 1 && panelOf(kSilas).owed == 0);
+  CHECK_TEXT(gEmails.empty() ? "" : gEmails[0].to, "ops@example.com");
+  CHECK(gEmails.empty() || gEmails[0].message.rfind("dev:860000000000001: the solar panel is dropping out.", 0) == 0);
+  CHECK(fileText().rfind(kSilasHead + "0,", 0) == 0);
+  CHECK(gOpenFiles == 0 && gLiveJ == 0);
+
   // No memory for the list of recipients: the same.
   freshServer();
   for (int d = 0; d < 7; ++d) dailyReport(kSilas, "Silas", kDay0 + (uint32_t)d * kDaySec, 829);
