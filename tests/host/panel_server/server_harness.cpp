@@ -151,7 +151,9 @@ static void buildEmailMessageId(char *out, size_t outLen) { snprintf(out, outLen
 // The server's id, which its Notecard gives (hub.get's "device"; empty while it has given none).
 static const char *const kServerUid = "dev:860000000099999";
 static char gServerUid[48] = "";
-static void dfuKickWatchdog() {}
+// What the Notecard was asked, in order, with each kick of the watchdog among the requests.
+static std::string gCardTrace;
+static void dfuKickWatchdog() { gCardTrace += "kick "; }
 static unsigned long gDelayed = 0;
 static void delay(unsigned long ms) { gDelayed += ms; }
 struct Transmission {
@@ -283,6 +285,7 @@ struct NotecardStub {
     ++gCardRequests;
     const bool taken = reply == CARD_OK || reply == CARD_LOST;
     const std::string name = req->name;
+    gCardTrace += name + " ";
     const bool lookup = name == "hub.get" || name == "card.version";
     gUidLookups += lookup;
     if (lookup) {
@@ -698,6 +701,7 @@ static void freshServer() {
   gHubDevice = kServerUid;
   gVersionDevice = kServerUid;
   gUidLookups = 0;
+  gCardTrace.clear();
   gNewRequestsToFail = 0;
   gParsesToFail = 0;
   gFileAddsToFail = 0;
@@ -2895,10 +2899,14 @@ static void testOwedAlertWaitsForServerUid() {
   gVersionDevice.clear();
   gCardRequests = 0;
   gMillis = 300000;
+  gCardTrace.clear();
   retryOwedPanelAlerts();
   // Not tried: the Notecard was asked for its UID, by hub.get and then by card.version, and gave
-  // none. The email is still owed, in the file too.
+  // none. The email is still owed, in the file too. Either request can take the Notecard library's
+  // 29 seconds when the Notecard does not answer, and loop() kicked the watchdog only before them:
+  // it is kicked before each, and after the last (the twenty-sixth review).
   CHECK(gEmails.size() == 2 && gCardRequests == 2 && gUidLookups == 2 && gServerUid[0] == '\0');
+  CHECK_TEXT(gCardTrace, "kick hub.get kick card.version kick ");
   CHECK(panelOf(kSilas).owed == panelday::OWED_DROP);
   CHECK(fileText().rfind(kSilasHead + "1," + day8 + ",", 0) == 0);
   CHECK(gSerial.find(waits) != std::string::npos);
@@ -2910,14 +2918,19 @@ static void testOwedAlertWaitsForServerUid() {
   // tries before the restart.
   gHubDevice = kServerUid;
   gMillis += 1;
+  gCardTrace.clear();
   retryOwedPanelAlerts();
   CHECK(gEmails.size() == 3 && gEmails[2].id == want && panelOf(kSilas).owed == 0);
   CHECK(strcmp(gServerUid, kServerUid) == 0 && gUidLookups == 3 && gCardRequests == 4);
+  // hub.get gave it: no card.version, a kick after hub.get, and the email's own before its note.
+  CHECK_TEXT(gCardTrace, "kick hub.get kick kick note.add ");
   CHECK(fileText().rfind(kSilasHead + "0,", 0) == 0);
   // Known from then on: another client's email asks for no UID.
+  gCardTrace.clear();
   dropBegins("dev:2", "");
   CHECK(gEmails.size() == 4 && gEmails[3].id == std::string(kServerUid) + "-drop-dev:2-" + day8);
   CHECK(gUidLookups == 3 && gCardRequests == 5);
+  CHECK_TEXT(gCardTrace, "kick note.add ");
 
   // At a client's report: the email that the report begins waits too, with the try's time its own.
   // Two clients owe; a pass tries the first, which waits, and the second waits for the next pass.
@@ -2940,8 +2953,10 @@ static void testOwedAlertWaitsForServerUid() {
   gVersionDevice = kServerUid;
   gCardReplies = {CARD_ERR};
   gMillis += 300000;
+  gCardTrace.clear();
   retryOwedPanelAlerts();
   CHECK(strcmp(gServerUid, kServerUid) == 0 && gUidLookups == 8);
+  CHECK_TEXT(gCardTrace, "kick hub.get kick card.version kick kick note.add kick note.add ");
   CHECK(gEmails.size() == 2 && panelOf(kSilas).owed == 0 && panelOf("dev:2").owed == 0);
   CHECK(gEmails.size() == 2 && gEmails[0].id == std::string(kServerUid) + "-drop-dev:2-" + day8);
   CHECK(gEmails.size() == 2 && gEmails[1].id == want);
@@ -2951,6 +2966,12 @@ static void testOwedAlertWaitsForServerUid() {
   gCardReplies = {CARD_SILENT, CARD_SILENT};
   dropBegins(kSilas, "Silas");
   CHECK(gEmails.empty() && gUidLookups == 2 && gServerUid[0] == '\0' && panelOf(kSilas).owed == panelday::OWED_DROP);
+  // The start's call, before the watchdog is started (initializeNotecard() passes false), kicks
+  // nothing, and keeps the UID it learns.
+  gHubDevice.clear();
+  gCardTrace.clear();
+  CHECK(learnServerUid(false) && strcmp(gServerUid, kServerUid) == 0);
+  CHECK_TEXT(gCardTrace, "hub.get card.version ");
   CHECK(gLiveJ == 0);
 }
 
@@ -9066,17 +9087,22 @@ static void testVerdictAlertWaitsForServerUid() {
   CHECK(findPanelClient("dev:1") != nullptr && findPanelClient("dev:1")->alertTryMillis == 1000000);
   // A pass 5 minutes on asks again and waits again, and no pass follows for 5 minutes. Then
   // card.version gives the UID (hub.get still none): the pass 5 minutes on sends the email, with
-  // the UID in its id.
+  // the UID in its id. Each lookup kicks the watchdog before each request and after the last, as
+  // the dropping-out email's does.
   gMillis += 300000;
+  gCardTrace.clear();
   retryOwedPanelAlerts();
   CHECK(gEmailTries.empty() && gUidLookups == 4 && gPanelAlertRefused);
+  CHECK_TEXT(gCardTrace, "kick hub.get kick card.version kick ");
   gVersionDevice = kServerUid;
   gMillis += 299999;
   retryOwedPanelAlerts();
   CHECK(gEmailTries.empty() && gUidLookups == 4);
   gMillis += 1;
+  gCardTrace.clear();
   retryOwedPanelAlerts();
   CHECK(gUidLookups == 6 && strcmp(gServerUid, kServerUid) == 0);
+  CHECK_TEXT(gCardTrace, "kick hub.get kick card.version kick kick note.add ");
   CHECK(gEmails.size() == 1 &&
         gEmails[0].id == std::string(kServerUid) + "-big-dev:1-" + std::to_string((unsigned long)kDay0));
   CHECK(panelOf("dev:1").owed == 0 && fileOwed("dev:1") == 0);
@@ -9099,7 +9125,9 @@ static void testVerdictAlertWaitsForServerUid() {
     held->alertTryMillis = 1500000;
     uint8_t refused = PANEL_ALERT_KINDS;
     gSerial.clear();
+    gCardTrace.clear();
     CHECK(sendOwedPanelAlerts(*held, "", 0, PANEL_ALERT_KINDS, &refused, true) == 0);
+    CHECK_TEXT(gCardTrace, "kick hub.get kick card.version kick ");
     CHECK(refused == 0 && held->alertTryMillis == 1500000 && gUidLookups == 2 && gEmailTries.empty());
     CHECK(countOf(gSerial, "Solar panel alert for dev:2 waits for this server's device UID, trying again in 5 "
                            "minutes\n") == 1);
@@ -9130,8 +9158,10 @@ static void testVerdictAlertWaitsForServerUid() {
   gHubDevice.clear();
   gVersionDevice.clear();
   gMillis += 300000;
+  gCardTrace.clear();
   retryOwedPanelAlerts();
   CHECK(gEmailTries.empty() && gUidLookups == 0 && !gPanelAlertRefused && panelOf("dev:1").owed == panelday::OWED_BIG);
+  CHECK_TEXT(gCardTrace, "");
 }
 
 // (h) The turns over the battery's kinds: a refusal moves the turn to the kind after the refused

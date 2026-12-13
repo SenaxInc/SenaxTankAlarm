@@ -1775,11 +1775,12 @@ static unsigned long gPanelDaysLoadMillis = 0;  // when it was last tried
 // this time (UTC seconds; 0 when none was dropped). In RAM only. See settlePanelDays().
 static uint32_t gPanelDaysLackUntil = 0;
 // An alert email about a panel that was not sent (the Notecard did not take it, the contacts file
-// did not open or read or does not parse, or memory ran short) is owed. It is tried again with each
-// daily report of its client whose panel day the server takes in as it arrives, and in between no
-// sooner than this long after the last try of its client's emails (PanelClient::alertTryMillis). A
-// pass of those retries that cannot send one stops there, and no pass follows for this long after
-// it: gPanelAlertRefused, since gPanelAlertRefusedMillis. See retryOwedPanelAlerts().
+// did not open or read or does not parse, memory ran short, or the server has no device UID yet for
+// its id) is owed. It is tried again with each daily report of its client whose panel day the
+// server takes in as it arrives, and in between no sooner than this long after the last try of its
+// client's emails (PanelClient::alertTryMillis). A pass of those retries that cannot send one stops
+// there, and no pass follows for this long after it: gPanelAlertRefused, since
+// gPanelAlertRefusedMillis. See retryOwedPanelAlerts().
 #define PANEL_ALERT_RETRY_MS 300000UL
 // The kinds of alert email that a panel can owe: dropping out, weak, too small, shaded, a battery
 // too big for the panel, a panel that barely keeps up with the site's use, and a battery of few
@@ -3275,7 +3276,7 @@ static double loadServerHeartbeatEpoch();
 static bool saveServerHeartbeatEpoch(double epoch);
 static void printHardwareRequirements();
 static void initializeNotecard();
-static bool learnServerUid();
+static bool learnServerUid(bool kickWatchdog);
 static void ensureTimeSync();
 static double currentEpoch();
 static void scheduleNextDailyEmail();
@@ -9870,9 +9871,17 @@ static void printHardwareRequirements() {
 // card.version's. A UID already known stays where the Notecard gives none. True when the server
 // has a UID. initializeNotecard() asks at the start; sendOwedPanelAlerts() asks again while the
 // server has none (a Notecard that was slow to start, say), as the id of the email it sends has to
-// name the server the same way at every try, also after a restart.
-static bool learnServerUid() {
+// name the server the same way at every try, also after a restart. A request that is not answered
+// takes the Notecard library's time limit, 29 seconds by default: from loop() (`kickWatchdog`) the
+// watchdog is kicked before each request and after the last, as two such requests would outlast
+// its 30 seconds and restart the server. initializeNotecard() kicks nothing, as at the start the
+// watchdog is not yet started; none of its requests kicks it either when a Product UID changed in
+// the settings calls it again from loop().
+static bool learnServerUid(bool kickWatchdog) {
   // Retrieve the Notecard device UID via hub.get (returns "device" field)
+  if (kickWatchdog) {
+    dfuKickWatchdog();
+  }
   J *req = notecard.newRequest("hub.get");
   if (req) {
     J *rsp = notecard.requestAndResponse(req);
@@ -9892,6 +9901,9 @@ static bool learnServerUid() {
 
   // Fallback: try card.version if hub.get didn't return a device UID
   if (gServerUid[0] == '\0') {
+    if (kickWatchdog) {
+      dfuKickWatchdog();
+    }
     req = notecard.newRequest("card.version");
     if (req) {
       J *rsp = notecard.requestAndResponse(req);
@@ -9903,6 +9915,9 @@ static bool learnServerUid() {
         notecard.deleteResponse(rsp);
       }
     }
+  }
+  if (kickWatchdog) {
+    dfuKickWatchdog();
   }
   return gServerUid[0] != '\0';
 }
@@ -9952,7 +9967,7 @@ static void initializeNotecard() {
     }
   }
 
-  learnServerUid();
+  learnServerUid(false);
 
   Serial.print(F("Server Device UID: "));
   Serial.println(gServerUid[0] != '\0' ? gServerUid : "(not available)");
@@ -15578,7 +15593,7 @@ static uint8_t sendOwedPanelAlerts(PanelClient &client, const char *siteName, ui
     // Notecard gave none at the start), the Notecard is asked again, and the email waits for it as
     // one that was not sent: with a stand-in for the UID, a try after a restart that has the UID
     // would have another id, and the bridge would send the email again.
-    const bool uidKnown = gServerUid[0] != '\0' || learnServerUid();
+    const bool uidKnown = gServerUid[0] != '\0' || learnServerUid(true);
     bool sendFailed = !uidKnown;
     if (uidKnown) {
       char message[panelday::VERDICT_ALERT_TEXT_MAX];
