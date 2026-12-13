@@ -9579,6 +9579,13 @@ static void sendDailyReport() {
     doc["s"] = gConfig.siteName;
     doc["t"] = reportEpoch;
     doc["p"] = part;  // 0-based part number
+    // Whether more parts follow, which is set as the part goes out: its place is taken here. The
+    // server takes a part without it for the report's last, and then does not miss a part after
+    // it that never came. Setting a value in place asks for no memory, and a document that had no
+    // memory for it ran out: a first part is then not sent (below), and a later one takes no
+    // monitor (appendDailyMonitor()). False, the longer of the two values, so that the size an
+    // entry is measured by (appendDailyMonitor()) is never short of the part's.
+    doc["m"] = false;
 
     // Include VIN voltage in the first part of the daily report
     if (part == 0 && vinVoltage > 0.0f) {
@@ -9655,9 +9662,9 @@ static void sendDailyReport() {
       }
       // The solar panel's day, into the solar block that appendSolarDataToDaily() made. It is
       // the last of the first part's block: all of the block that the server acts on is whole
-      // by now, and the day's figures are taken out again when they do not fit. The document
-      // then stays marked as out of memory, and each monitor's entry, which comes after, goes
-      // into a later part (appendDailyMonitor()).
+      // by now, and so is the mark of more parts, and the day's figures are taken out again when
+      // they do not fit. The document then stays marked as out of memory, and each monitor's
+      // entry, which comes after, goes into a later part (appendDailyMonitor()).
       appendPanelDayToDaily(doc);
     }
 
@@ -9706,7 +9713,7 @@ static void sendDailyReport() {
       continue;
     }
 
-    doc["m"] = (monitorCursor < eligibleCount);  // more parts follow
+    doc["m"] = (monitorCursor < eligibleCount);  // more parts follow (its place taken above)
     bool syncNow = (monitorCursor >= eligibleCount);
     publishNote(DAILY_FILE, doc, syncNow);
     queuedAny = true;

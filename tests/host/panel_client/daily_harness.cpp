@@ -491,11 +491,11 @@ static void testNoMonitors() {
     CHECK_TEXT(gNotes[0].file, DAILY_FILE);
     CHECK(gNotes[0].sync);
     CHECK_TEXT(gNotes[0].json,
-               "{\"c\":\"dev:860000000000001\",\"s\":\"Silas\",\"t\":1796486400,\"p\":0,\"v\":12.6,\"vs\":\"mppt\","
+               "{\"c\":\"dev:860000000000001\",\"s\":\"Silas\",\"t\":1796486400,\"p\":0,\"m\":false,\"v\":12.6,\"vs\":\"mppt\","
                "\"solar\":{\"commOk\":1,\"scInit\":1,\"bv\":12.6,\"av\":0.3,\"ic\":0,\"bvMin\":12.6,\"bvMax\":13.2,"
                "\"panel\":{\"seen\":1439,\"sun\":599,\"vMax\":18.4,\"wMax\":39.6}},"
                "\"sig\":{\"bars\":3,\"rssi\":-71,\"rsrp\":-99,\"rsrq\":-11,\"rat\":\"lte\"},\"alarms\":[],\"sensors\":[],"
-               "\"m\":false,\"_sv\":1,\"fv\":\"2.2.16\"}");
+               "\"_sv\":1,\"fv\":\"2.2.16\"}");
   }
 }
 
@@ -518,7 +518,8 @@ static void testMonitorsNotDaily() {
   if (gNotes.size() == 2) {
     CHECK_TEXT(gNotes[0].file, DAILY_FILE);
     CHECK(gNotes[0].json.find("\"panel\":{\"seen\":1439,\"sun\":479,") != std::string::npos);
-    CHECK(gNotes[0].json.find("\"alarms\":[{\"k\":2,\"hi\":true,\"lo\":false}],\"sensors\":[],\"m\":false") != std::string::npos);
+    CHECK(gNotes[0].json.find("\"p\":0,\"m\":false,") != std::string::npos);
+    CHECK(gNotes[0].json.find("\"alarms\":[{\"k\":2,\"hi\":true,\"lo\":false}],\"sensors\":[],\"_sv\"") != std::string::npos);
     CHECK(gNotes[0].json.find("\"merr\":4,\"merrTo\":4") != std::string::npos);
     CHECK_TEXT(gNotes[1].file, ALARM_FILE);
     CHECK(gNotes[1].json.find("\"y\":\"i2c-error-rate\",\"errs\":61,\"recs\":2") != std::string::npos);
@@ -543,12 +544,12 @@ static void testOneMonitor() {
     CHECK_TEXT(gNotes[0].file, DAILY_FILE);
     CHECK(gNotes[0].sync);
     CHECK_TEXT(gNotes[0].json,
-               "{\"c\":\"dev:860000000000001\",\"s\":\"Silas\",\"t\":1796486400,\"p\":0,\"v\":12.6,\"vs\":\"mppt\","
+               "{\"c\":\"dev:860000000000001\",\"s\":\"Silas\",\"t\":1796486400,\"p\":0,\"m\":false,\"v\":12.6,\"vs\":\"mppt\","
                "\"solar\":{\"commOk\":1,\"scInit\":1,\"bv\":12.6,\"av\":0.3,\"ic\":0,\"bvMin\":12.6,\"bvMax\":13.2,"
                "\"panel\":{\"seen\":1439,\"sun\":599,\"vMax\":18.4,\"wMax\":39.6}},"
                "\"sig\":{\"bars\":3,\"rssi\":-71,\"rsrp\":-99,\"rsrq\":-11,\"rat\":\"lte\"},\"alarms\":[],"
                "\"sensors\":[{\"n\":\"Tank 1\",\"k\":1,\"ot\":\"tank\",\"st\":\"analog\",\"vt\":2.5,\"lvl\":40,\"cap\":96,\"t\":1796399880}],"
-               "\"m\":false,\"_sv\":1,\"fv\":\"2.2.16\"}");
+               "\"_sv\":1,\"fv\":\"2.2.16\"}");
   }
   CHECK_NUM(gPanelWatch.today().seenSec, 0);
   CHECK_NUM(gModbusResets, 1);
@@ -628,7 +629,8 @@ static void testNothingOfTheDay() {
   if (gNotes.size() == 1) {
     CHECK(gNotes[0].json.find("\"panel\"") == std::string::npos);
     CHECK(gNotes[0].json.find("\"solar\":{\"commOk\":0,\"scInit\":1,\"errs\":9,") != std::string::npos);
-    CHECK(gNotes[0].json.find("\"sensors\":[],\"m\":false") != std::string::npos);
+    CHECK(gNotes[0].json.find("\"p\":0,\"m\":false,") != std::string::npos);
+    CHECK(gNotes[0].json.find("\"sensors\":[],\"_sv\"") != std::string::npos);
     CHECK(gNotes[0].json.find("\"v\":") == std::string::npos);  // no voltage either
   }
 
@@ -1487,6 +1489,7 @@ struct MemoryTally {
   unsigned leftOut;  // of those sent: with a monitor that no part had the memory for
   unsigned movedOn;  // of those sent: with every monitor, in more parts than the report has with all its memory
   unsigned asked;    // of those sent: the last monitor was left out, and the client asked for the sync itself
+  unsigned unmarked; // parts sent without their mark of whether more follow (none should be)
 };
 
 // The monitors' entries of a report, as they went out in its parts: each entry's text and number.
@@ -1585,6 +1588,35 @@ static unsigned checkEntries(const Entries &whole) {
   return leftOut;
 }
 
+// The mark of each part of a report that went out: whether more parts follow ("m"). The server
+// takes a part without one for the report's last (handleDaily(): "m" | false), and then misses
+// the parts after it that never came. Every part has it, true or false: true on each part but
+// the last, and on the last too when every monitor after it was left out for lack of memory
+// (the part was made before they were tried). Returns how many parts went without one.
+static unsigned checkMoreMarks(const std::vector<Note> &notes, bool lastLeftOut) {
+  size_t parts = 0;
+  for (const Note &note : notes) {
+    if (note.file == DAILY_FILE) ++parts;
+  }
+  size_t part = 0;
+  unsigned unmarked = 0;
+  for (const Note &note : notes) {
+    if (note.file != DAILY_FILE) {
+      continue;
+    }
+    TestJsonDocument doc;
+    CHECK(!deserializeJson(doc, note.json));
+    const bool want = part + 1 < parts || lastLeftOut;
+    if (!doc["m"].is<bool>()) {
+      ++unmarked;
+      printf("  part %u of %u went out without its mark: %s\n", (unsigned)part, (unsigned)parts, note.json.c_str());
+    }
+    CHECK(doc["m"].is<bool>() && doc["m"].as<bool>() == want);
+    ++part;
+  }
+  return unmarked;
+}
+
 // The report of one client with every one of its allocations failing in turn: for good from
 // there on (a heap that is used up), and once (one block that was not to be had). What goes out
 // is either nothing at all, and then nothing of the day was started over and the report is as
@@ -1610,6 +1642,7 @@ static void sweepFirstPart(const char *title, void (*make)(), const char *alarms
   const Entries wholeEntries = entriesOf(whole);
   CHECK(wholeEntries.parse && wholeEntries.inOrder);
   CHECK_NUM(checkEntries(wholeEntries), 0);
+  CHECK_NUM(checkMoreMarks(whole, false), 0);
   // Its last part asks for the sync, so the client has nothing to ask the Notecard itself.
   CHECK(!checkSync());
   {
@@ -1744,6 +1777,8 @@ static void sweepFirstPart(const char *title, void (*make)(), const char *alarms
           !wholeEntries.numbers.empty() && (sent.numbers.empty() || sent.numbers.back() != wholeEntries.numbers.back());
       const bool asked = checkSync();
       CHECK(asked == lastLeftOut);
+      // Each part says whether more follow, whatever memory the report lacked.
+      tally.unmarked += checkMoreMarks(gNotes, lastLeftOut);
       CHECK_NUM(countText(gSerial, kSyncFailedPrint), 0);
       if (asked) {
         ++tally.asked;
@@ -1838,15 +1873,16 @@ static void testFirstPartWithoutMemory() {
        "[{\"k\":3,\"hi\":true,\"lo\":false},{\"k\":7,\"hi\":false,\"lo\":true}]"},
       {"no monitor at all", clientNoMonitors, "[]"},
   };
-  MemoryTally all = {0, 0, 0, 0, 0, 0, 0};
+  MemoryTally all = {0, 0, 0, 0, 0, 0, 0, 0};
   for (const Client &client : kClients) {
-    MemoryTally tally = {0, 0, 0, 0, 0, 0, 0};
+    MemoryTally tally = {0, 0, 0, 0, 0, 0, 0, 0};
     sweepFirstPart(client.title, client.make, client.alarms, tally);
     printf("  %u passes with a failed allocation: %u not sent, %u sent with the panel's day, %u sent without it;"
            " of those sent, %u left a monitor out and %u took more parts; in %u the client asked for the sync itself\n",
            tally.runs, tally.givenUp, tally.withDay, tally.withoutDay, tally.leftOut, tally.movedOn, tally.asked);
     CHECK(tally.givenUp > 0);
     CHECK(tally.withDay > 0);
+    CHECK_NUM(tally.unmarked, 0);
     CHECK_NUM(tally.givenUp + tally.withDay + tally.withoutDay, tally.runs);
     CHECK(tally.asked <= tally.leftOut);
     if (client.make == clientEightMonitors) {
@@ -1875,10 +1911,12 @@ static void testFirstPartWithoutMemory() {
     all.withoutDay += tally.withoutDay;
     all.leftOut += tally.leftOut;
     all.movedOn += tally.movedOn;
+    all.unmarked += tally.unmarked;
   }
   printf("  pools of %d slots: %u passes in all, %u not sent, %u with the day, %u without; %u left a monitor out, %u took more parts;"
-         " in %u the client asked for the sync itself\n",
-         (int)ARDUINOJSON_POOL_CAPACITY, all.runs, all.givenUp, all.withDay, all.withoutDay, all.leftOut, all.movedOn, all.asked);
+         " in %u the client asked for the sync itself; %u parts went without their mark of more to follow\n",
+         (int)ARDUINOJSON_POOL_CAPACITY, all.runs, all.givenUp, all.withDay, all.withoutDay, all.leftOut, all.movedOn, all.asked,
+         all.unmarked);
 #if ARDUINOJSON_POOL_CAPACITY <= 16
   // With pools this small the panel's block always reaches into another pool, so some pass
   // runs out of memory inside it.
@@ -1914,7 +1952,7 @@ static void testSyncWhenTheLastIsLeftOut() {
   if (gNotes.size() == 2) {
     CHECK(!gNotes[0].sync && gNotes[1].sync);
     CHECK(gNotes[0].json.find("\"m\":true") != std::string::npos);
-    CHECK(gNotes[1].json.find("\"p\":1,\"sensors\":[{\"n\":\"North battery tank no 6\",\"k\":6,") != std::string::npos);
+    CHECK(gNotes[1].json.find("\"p\":1,\"m\":false,\"sensors\":[{\"n\":\"North battery tank no 6\",\"k\":6,") != std::string::npos);
     CHECK(gNotes[1].json.find("\"m\":false") != std::string::npos);
   }
   CHECK(!checkSync());
@@ -2235,8 +2273,12 @@ static void testLargestEntryFits() {
   CHECK(sent.parts >= 2);
   for (const Note &note : gNotes) {
     if (note.file == DAILY_FILE) {
-      // What publishNote() adds to a part after the size was looked at ("_sv", "fv", and "m").
+      // What publishNote() adds to a part after the size was looked at ("_sv" and "fv"; the mark
+      // of more parts has its place in the part from the start, as false, the longer value).
       CHECK(note.json.size() <= DAILY_NOTE_PAYLOAD_LIMIT + 48U);
+      // The part without those two, as it was looked at: within the limit, its mark set.
+      const size_t added = note.json.rfind(",\"_sv\":");
+      CHECK(added != std::string::npos && added + 1 <= DAILY_NOTE_PAYLOAD_LIMIT);
     }
   }
   CHECK_NUM(countText(gSerial, "Daily report entry skipped; single monitor exceeds payload limit\n"), 0);
@@ -2330,13 +2372,13 @@ static void testReportTriedAgain() {
     CHECK(gNotes[0].sync);
     // The report of 17:30, with the panel's 89 minutes and the list of alarms.
     CHECK_TEXT(gNotes[0].json,
-               "{\"c\":\"dev:860000000000001\",\"s\":\"Silas\",\"t\":1796405400,\"p\":0,\"v\":13.2,\"vs\":\"mppt\","
+               "{\"c\":\"dev:860000000000001\",\"s\":\"Silas\",\"t\":1796405400,\"p\":0,\"m\":false,\"v\":13.2,\"vs\":\"mppt\","
                "\"solar\":{\"commOk\":1,\"scInit\":1,\"bv\":13.2,\"av\":18.4,\"ic\":3,\"bvMin\":13.2,\"bvMax\":13.2,"
                "\"panel\":{\"seen\":89,\"sun\":89,\"vMax\":18.4,\"wMax\":39.6}},"
                "\"sig\":{\"bars\":3,\"rssi\":-71,\"rsrp\":-99,\"rsrq\":-11,\"rat\":\"lte\"},"
                "\"alarms\":[{\"k\":1,\"hi\":true,\"lo\":false}],"
                "\"sensors\":[{\"n\":\"Tank 1\",\"k\":1,\"ot\":\"tank\",\"st\":\"analog\",\"vt\":2.5,\"lvl\":40,\"cap\":96,\"t\":1796399880}],"
-               "\"m\":false,\"_sv\":1,\"fv\":\"2.2.16\"}");
+               "\"_sv\":1,\"fv\":\"2.2.16\"}");
   }
   CHECK_NUM(gSchedules, 3);
   CHECK(gNextDailyReportEpoch == 1796403600.0 + 86400.0);  // tomorrow's, not the day after's
@@ -2405,7 +2447,8 @@ static void testReportTriedAgain() {
   CHECK_NUM(gNotes.size(), 1);
   if (gNotes.size() == 1) {
     CHECK(gNotes[0].json.find("\"panel\":{\"seen\":46,\"sun\":46,") != std::string::npos);
-    CHECK(gNotes[0].json.find("\"alarms\":[],\"sensors\":[],\"m\":false") != std::string::npos);
+    CHECK(gNotes[0].json.find("\"p\":0,\"m\":false,") != std::string::npos);
+    CHECK(gNotes[0].json.find("\"alarms\":[],\"sensors\":[],\"_sv\"") != std::string::npos);
   }
   CHECK_NUM(gSolarStateSaves, 1);
   CHECK(gSolarOnlyLastReportEpoch == gNow);

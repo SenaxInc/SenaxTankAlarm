@@ -265,9 +265,14 @@ panel_at = report.index('      appendPanelDayToDaily(doc);\n')
 sensors_at = report.index('    JsonArray sensors = doc["sensors"].to<JsonArray>();\n')
 assert solar_at < alarms_at < check_at < panel_at < sensors_at, 'the order of the first part'
 for earlier in ['      appendBatteryDataToDaily(doc);\n', '        JsonObject powerObj = doc["power"].to<JsonObject>();\n',
-                '        JsonObject sigObj = doc["sig"].to<JsonObject>();\n', '    doc["p"] = part;  // 0-based part number\n']:
+                '        JsonObject sigObj = doc["sig"].to<JsonObject>();\n', '    doc["p"] = part;  // 0-based part number\n',
+                '    doc["m"] = false;\n']:
     once(report, earlier, 'sendDailyReport()')
     assert report.index(earlier) < check_at, earlier
+# The mark of more parts has its place in every part before anything else of it, and is set in
+# that place as the part goes out (daily_harness.cpp runs it with memory that fails).
+assert report.index('    doc["p"] = part;  // 0-based part number\n') < report.index('    doc["m"] = false;\n') < solar_at
+assert report.count('doc["m"] = ') == 2, report.count('doc["m"] = ')
 # Between the check and the panel's day there is nothing but comment, and the day is the last
 # of the block: the block ends right after it, and the sensors follow.
 between_them = report[check_at + len(give_up):panel_at]
