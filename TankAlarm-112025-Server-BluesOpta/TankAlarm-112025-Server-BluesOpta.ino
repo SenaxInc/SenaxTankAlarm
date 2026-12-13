@@ -1769,7 +1769,7 @@ static unsigned long gPanelDaysLoadMillis = 0;  // when it was last tried
 // this time (UTC seconds; 0 when none was dropped). In RAM only. See settlePanelDays().
 static uint32_t gPanelDaysLackUntil = 0;
 // An alert email about a panel that was not sent (the Notecard did not take it, the contacts file
-// did not open or read, or memory ran short) is owed. It is tried again with each daily report of
+// did not open or read or does not parse, or memory ran short) is owed. It is tried again with each daily report of
 // its client whose panel day the server takes in as it arrives, and in between no sooner than this
 // long after its own last try (PanelClient::alertTryMillis). A pass of those retries that cannot
 // send one stops there, and no pass follows for this long after it: gPanelAlertRefused, since
@@ -14861,10 +14861,11 @@ static const char *panelSiteName(const char *clientUid) {
 // The panel's day that a daily report carries, which ended at `end` (panelday::noteTime(): the
 // report's own time, else the note's; 0 when neither is one). When the day begins a dropping out
 // (on 2 of the last 3 days that were judged, in the 60 hours up to the newest, the panel showed
-// sun for less than 60% of what is usual for it: panelday::Strip::lastDays()), an
-// email alert goes to the contacts that take them. It is owed until the Notecard has its note
-// (sendOwedPanelAlerts()). A day that arrives late, or a second time, alerts nothing new. While
-// the file of panel days is still to be taken up, the day waits for it (holdPanelArrival()).
+// sun for less than 60% of what is usual for it: panelday::Strip::lastDays()), an email alert
+// goes to the contacts that take them. It is owed until the Notecard has its note
+// (sendOwedPanelAlerts()). A day that arrives late is looked at as a new one is, and may begin
+// or end a dropping out; one that arrives a second time alerts nothing new. While the file of
+// panel days is still to be taken up, the day waits for it (holdPanelArrival()).
 // `report` is the hash of the report's body (panelday::reportHash()), which the server keeps once
 // the day is taken into the table (takePanelArrival()); a day that waits holds it till then.
 // True when the day was taken: into the table of panels, or to wait for the file. A report whose
@@ -16496,9 +16497,9 @@ static void buildEmailMessageId(char *out, size_t outLen) {
 // apart: true when the contacts could not be read (the file did not open or did not read, or
 // there was no memory for it) or do not parse (until a save of the contacts moves the file aside
 // and starts a new one: who opted in is not known before that), the email could not be made for
-// lack of memory, or the Notecard
-// did not take its note (worth another try later); false when there was nothing to send, nobody
-// to send it to, or an email too large for its buffer (which another try would not change).
+// lack of memory, or the Notecard did not take its note (worth another try later); false when
+// there was nothing to send, nobody to send it to, or an email too large for its buffer (which
+// another try would not change).
 // When there is no memory for all of the recipients' addresses, a caller that gives `failed`
 // gets true and no email, and tries again; for a caller that does not, the email goes to the
 // addresses there was memory for. The same goes for the message id alone: a caller that gives
