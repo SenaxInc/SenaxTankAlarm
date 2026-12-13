@@ -1006,9 +1006,12 @@ WAITING.push(['(b2)', async () => {
   checkEq('(c) AMPS_MAX', page.constant('SOLAR_PANEL_FIGURE_MAX'), constant('AMPS_MAX'));
   // The model's length, as the input's maxlength (a).
   checkEq('(c) the model\'s length', page.constant('SOLAR_PANEL_MODEL_MAX'), 40);
-  // The least: labelWatts() rounds the total half up, so that under half a watt in all is 0 W, no
-  // label, which the page refuses (f).
-  check('(c) labelWatts() rounds the total half up', HEADER_TEXT.includes('return (uint16_t)(total + 0.5f);'));
+  // The least: labelWatts() sums the panels in whole tenths of a watt, as the page does, and rounds
+  // the total half up, so that under half a watt in all is 0 W, no label, which the page refuses (f).
+  // The header's suite runs it on every label within the page's limits
+  // (testLabelWattsAsThePageSumsThem()).
+  check('(c) labelWatts() sums whole tenths', HEADER_TEXT.includes('const uint32_t tenths = (uint32_t)lround(each * 10.0) * count;'));
+  check('(c) labelWatts() rounds the total half up', HEADER_TEXT.includes('return (uint16_t)((tenths + 5UL) / 10UL);'));
 }
 
 // ---------------------------------------------------------------------------
@@ -1930,8 +1933,9 @@ const WARNING_50 = 'Warning: this battery is too big for the panel. At a clear n
 {
   // The header's whole-number rules (TankAlarm_PanelDay.h), with its constants: chargeRate() and
   // judgeBattery()'s rule of the battery's size, noonTenths(), rateTenths(), rateWatts(),
-  // nearRate() and goodRate(); and labelWatts(), which takes the exact total of the panels, rounded
-  // half up, of every label that the page saves (labelWatts() was run on all 1,037,431 of them).
+  // nearRate() and goodRate(); and labelWatts(), which sums the panels in whole tenths of a watt as the
+  // page does, rounded half up (the header's suite runs it on all 1,037,431 labels within the page's
+  // limits, as the page writes them and as doubles: testLabelWattsAsThePageSumsThem()).
   const C = name => BigInt(headerConstant(name));
   const words = (type, volts, ah, count, tenths) => {
     const w = (BigInt(tenths) * BigInt(count) + 5n) / 10n;

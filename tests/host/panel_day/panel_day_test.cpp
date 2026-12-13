@@ -1124,6 +1124,51 @@ static void testWindowVoltage() {
   CHECK(near(rig.last.panelMaxV, 0.2, 1e-4));
 }
 
+// Sun at a poll that stands for time from before two hours into the time without steady sun and
+// from after: only the time after counts toward the alarm's bursts, as the time before is the last
+// light of the day (the header's top comment). A poll from 1 h 10 min to 2 h 10 min is 10 minutes
+// of sun, not 60 (the review of 2026-12-13). Polls an hour apart, as a client whose polls are set
+// to an hour takes them (setPollInterval()).
+static void testSunAcrossTheSettleMark() {
+  struct Case {
+    uint32_t firstMin;  // minutes from the start to the poll before the sunny one
+    uint32_t sunSec;    // the sun that the sunny poll, 60 minutes on, adds to the alarm's day
+  };
+  const Case kCases[] = {
+      {70, 10 * 60},   // from 1 h 10 min to 2 h 10 min: the 10 minutes after the mark
+      {119, 59 * 60},  // from 1 h 59 min: 59 minutes
+      {60, 1},         // ends at the mark: it counts, with a second (a minute in the text)
+      {59, 0},         // ends a minute before it: none
+      {120, 60 * 60},  // from the mark on: all of it
+      {130, 60 * 60},
+  };
+  for (const Case &c : kCases) {
+    Rig rig;
+    rig.watch.setPollInterval(60 * kMinuteMs);
+    rig.start(kDead);
+    rig.after(c.firstMin * kMinuteMs, kDead);
+    rig.after(60 * kMinuteMs, kSun);  // one poll with sun: a run that is never steady
+    CHECK(rig.watch.darkSec() == (c.firstMin + 60) * 60);
+    CHECK(rig.watch.state().windowSunSec == c.sunSec);
+    if (rig.watch.state().windowSunSec != c.sunSec) {
+      printf("  from %u min: %u s of sun in the alarm's day, want %u\n", (unsigned)c.firstMin,
+             (unsigned)rig.watch.state().windowSunSec, (unsigned)c.sunSec);
+    }
+    // The poll's voltage counts where the poll is at the mark or after it.
+    CHECK((rig.watch.state().windowMaxV > 0.0f) == (c.firstMin + 60 >= 120));
+    // The alarm, 26 hours in, tells of that sun in bursts and no more.
+    while (rig.dark == 0) rig.after(60 * kMinuteMs, kDead);
+    CHECK(rig.last.sunSec == c.sunSec && rig.last.darkSec >= DARK_ALERT_SEC);
+  }
+  // With the alarm on, all of the time counts, as before.
+  Rig on;
+  on.watch.setPollInterval(60 * kMinuteMs);
+  on.start(kDead);
+  while (on.dark == 0) on.after(60 * kMinuteMs, kDead);
+  on.after(60 * kMinuteMs, kSun);
+  CHECK(on.watch.state().windowSunSec == 60 * 60);
+}
+
 static void testOutagesAreNotCounted() {
   // 20 hours without sun, the RS-485 link down for 10 (no polls), and 5 h 59 min more: the
   // watch has seen 20 h + 5 h 59 min, which is a minute short of 26 hours. The first poll after
@@ -2743,6 +2788,7 @@ static void testWatchWalk() {
   unsigned overReturn = 0, waitPassedOver = 0, waitNeither = 0, waitStops = 0, waitDayEnds = 0;
   unsigned waitShifts = 0, waitRestarts = 0, steadyRuns = 0, steadyPastNeither = 0, steadyPastShift = 0;
   unsigned splitByReport = 0;  // first polls after a report that stood in the new day for less than their time
+  unsigned sunAcrossMark = 0;  // polls with sun that stood for time from before the two hours and after
   for (uint32_t seed = 1; seed <= 6; ++seed) {
     uint32_t x = seed * 2654435761UL;
     const auto pick = [&x](uint32_t n) -> uint32_t {
@@ -2991,19 +3037,23 @@ static void testWatchWalk() {
       }
       // The walk's account of this poll, by the rules and not by the watch's window: a poll
       // that the watch takes counts from two hours into the time without steady sun, or while
-      // the alarm is on, with its voltage and, when it shows sun, with the time it stands for (a
-      // second where that is none). Steady sun starts the account over.
+      // the alarm is on, with its voltage and, when it shows sun, with the time it stands for
+      // after the two hours (all of it while the alarm is on; a second where that is none).
+      // Steady sun starts the account over.
       if (after.darkSec == 0) {
         sunSinceTold = 0;
         maxVSinceTold = 0.0f;
       } else if (isfinite(s.batteryVolts) && (isfinite(s.panelVolts) || isfinite(s.chargeAmps)) &&
                  (before.alert || after.darkSec >= DARK_SETTLE_SEC)) {
         const uint32_t stood = after.darkSec - before.darkSec;
+        const uint32_t afterMark = after.darkSec - DARK_SETTLE_SEC;
+        const uint32_t counted = (!before.alert && afterMark < stood) ? afterMark : stood;
         if (isfinite(s.panelVolts) && s.panelVolts > maxVSinceTold) {
           maxVSinceTold = s.panelVolts;
         }
         if (sunOn(s.panelVolts, s.batteryVolts, s.chargeAmps)) {
-          sunSinceTold += stood > 0 ? stood : 1;
+          sunSinceTold += counted > 0 ? counted : 1;
+          if (counted < stood) ++sunAcrossMark;
         }
       }
       if (taken) {
@@ -3196,6 +3246,7 @@ static void testWatchWalk() {
   CHECK(waitShifts >= 40 && waitRestarts >= 15);
   CHECK(steadyRuns >= 400 && steadyPastNeither >= 60 && steadyPastShift >= 20);
   CHECK(splitByReport >= 25U);
+  CHECK(sunAcrossMark >= 2U);
   printf("  (the watch's walk: %u alarms, %u repeats of which %u joined what was owed (%u a first alarm), %u returns, "
          "%u told with more hours than they fell due with (%u of them with more sun or a higher voltage as well), "
          "%u returns told with the next time's figures already counted, %u tellings held back while the sun was on "
@@ -3211,8 +3262,9 @@ static void testWatchWalk() {
          "reading and %u past another spacing of the polls with no stop; while the watch held an alarm or a repeat "
          "back, the spacing changed so %u times and the client restarted %u times)\n",
          steadyRuns, steadyPastNeither, steadyPastShift, waitShifts, waitRestarts);
-  printf("  (the walk's days: %u first polls after a day's end stood in the new day for less than their time)\n",
-         splitByReport);
+  printf("  (the walk's days: %u first polls after a day's end stood in the new day for less than their time; "
+         "%u polls with sun stood for time from before two hours into the time without steady sun and from after)\n",
+         splitByReport, sunAcrossMark);
 }
 
 static void testWriteDay() {
@@ -10646,9 +10698,28 @@ static void testLabelWatts() {
   CHECK_LABEL("{\"solarPanel\":{\"watts\":70,\"count\":1.5}}", 0);
   CHECK_LABEL("{\"solarPanel\":{\"watts\":70,\"count\":\"2\"}}", 0);
   CHECK_LABEL("{\"solarPanel\":{\"watts\":70,\"count\":null}}", 70);  // as if not given
-  CHECK_LABEL("{\"solarPanel\":{\"watts\":200.01,\"count\":100}}", 0);  // over WATTS_MAX
+  CHECK_LABEL("{\"solarPanel\":{\"watts\":200.1,\"count\":100}}", 0);  // over WATTS_MAX
   CHECK_LABEL("{\"solarPanel\":{\"watts\":20000.5}}", 0);
   CHECK_LABEL("{\"solarPanel\":{\"watts\":1e300}}", 0);
+  // The total is the page's (batterySizingText()): each panel's power to the nearest tenth of a
+  // watt, as the page saves it and shows a figure written by hand, times the count, in whole
+  // tenths, rounded half up to watts. Halves of a watt in all go up, whatever float the parser
+  // made of the figure: ArduinoJson reads "16.3" as 163 times 0.1f, which is 16.3000011, and a
+  // product of floats would carry its error across the half.
+  CHECK_LABEL("{\"solarPanel\":{\"watts\":4.1,\"count\":15}}", 62);    // 61.5
+  CHECK_LABEL("{\"solarPanel\":{\"watts\":16.3,\"count\":15}}", 245);  // 244.5
+  CHECK_LABEL("{\"solarPanel\":{\"watts\":16.299999999999997,\"count\":15}}", 245);  // held as a double
+  CHECK_LABEL("{\"solarPanel\":{\"watts\":200.01,\"count\":100}}", 20000);  // 200.0 a panel, as the page shows it
+  CHECK_LABEL("{\"solarPanel\":{\"watts\":20000.04}}", 20000);
+  CHECK_LABEL("{\"solarPanel\":{\"watts\":20000.06}}", 0);              // 20000.1: over WATTS_MAX
+  CHECK_LABEL("{\"solarPanel\":{\"watts\":0.04,\"count\":100}}", 0);   // 0.0 a panel: the page refuses it
+  CHECK_LABEL("{\"solarPanel\":{\"watts\":0.1,\"count\":5}}", 1);      // 0.5 W in all
+  CHECK_LABEL("{\"solarPanel\":{\"watts\":0.1,\"count\":4}}", 0);      // 0.4 W in all
+  // More digits than a float holds: read as a double, 16.3 a panel as the page shows it (a float
+  // would make it 16.35, and 16.4).
+  CHECK_LABEL("{\"solarPanel\":{\"watts\":16.349999999,\"count\":10}}", 163);
+  // Over WATTS_MAX, and not 5 W from tenths past 2^32 (4294967346) that wrap.
+  CHECK_LABEL("{\"solarPanel\":{\"watts\":429496734.6}}", 0);
   // Read with a filter, as the server reads it out of the client's whole settings.
   JsonDocument filter;
   filter["solarPanel"]["watts"] = true;
@@ -10659,6 +10730,64 @@ static void testLabelWatts() {
                         DeserializationOption::Filter(filter)) == DeserializationError::Ok);
   CHECK(labelWatts(doc["solarPanel"]) == 140);
   CHECK(doc["site"].isNull() && doc["solarPanel"]["model"].isNull());
+  // A label that a document holds as a double, or as a float, comes to the same.
+  JsonDocument held;
+  held["solarPanel"]["watts"] = 16.3;
+  held["solarPanel"]["count"] = 15;
+  CHECK(labelWatts(held["solarPanel"]) == 245);
+  held["solarPanel"]["watts"] = 16.3f;
+  CHECK(labelWatts(held["solarPanel"]) == 245);
+  held["solarPanel"]["watts"] = 4.1;
+  CHECK(labelWatts(held["solarPanel"]) == 62);
+}
+
+// labelWatts() against the page's sum (batterySizingText(): Math.floor((Math.round(watts*10)*count+5)/10))
+// over the limits of the page's save (collectSolarPanel()): each rated power in tenths of a watt, k
+// from 1, and each count c from 1 to PANELS_MAX, with k*c tenths at most WATTS_MAX, 1,037,431 of
+// them. The page saves all but the 8 under half a watt in all, which are no label to either (0 W).
+// Each as the page writes it (JSON.stringify() of k/10: "16.3", "70") and read as the server reads
+// it, and as a document that holds k/10 as a double. Just over WATTS_MAX, for each count, is no
+// label.
+static void testLabelWattsAsThePageSumsThem() {
+  const uint32_t most = (uint32_t)WATTS_MAX * 10UL;
+  unsigned long labels = 0, wrongText = 0, wrongDouble = 0, wrongOver = 0;
+  JsonDocument doc;
+  JsonDocument held;
+  char text[64];
+  for (uint32_t count = 1; count <= PANELS_MAX; ++count) {
+    held["count"] = count;
+    for (uint32_t k = 1; k * count <= most + count; ++k) {
+      const bool over = k * count > most;
+      const unsigned want = over ? 0U : (unsigned)((k * count + 5UL) / 10UL);
+      if (k % 10U == 0U) {
+        snprintf(text, sizeof(text), "{\"watts\":%lu,\"count\":%lu}", (unsigned long)(k / 10U), (unsigned long)count);
+      } else {
+        snprintf(text, sizeof(text), "{\"watts\":%lu.%lu,\"count\":%lu}", (unsigned long)(k / 10U),
+                 (unsigned long)(k % 10U), (unsigned long)count);
+      }
+      if (deserializeJson(doc, text) != DeserializationError::Ok) {
+        ++wrongText;
+        continue;
+      }
+      held["watts"] = (double)k / 10.0;
+      const unsigned fromText = labelWatts(doc.as<JsonVariantConst>());
+      const unsigned fromDouble = labelWatts(held.as<JsonVariantConst>());
+      if (over) {
+        wrongOver += (fromText != 0U || fromDouble != 0U) ? 1UL : 0UL;
+      } else {
+        ++labels;
+        wrongText += fromText != want ? 1UL : 0UL;
+        wrongDouble += fromDouble != want ? 1UL : 0UL;
+      }
+      if ((fromText != want || fromDouble != want) && wrongText + wrongDouble + wrongOver <= 5) {
+        printf("  %s: %u W as text, %u W as a double, want %u W\n", text, fromText, fromDouble, want);
+      }
+    }
+  }
+  CHECK(labels == 1037431UL);
+  CHECK(wrongText == 0);
+  CHECK(wrongDouble == 0);
+  CHECK(wrongOver == 0);
 }
 
 static void testStatusOrder() {
@@ -12421,6 +12550,7 @@ int main() {
   testNothingIsSaidDuringARunOfSun();
   testOneReadingIsNotSteadySun();
   testWindowVoltage();
+  testSunAcrossTheSettleMark();
   testOutagesAreNotCounted();
   testPollsFarApart();
   testPollsThatFailBetween();
@@ -12525,6 +12655,7 @@ int main() {
   testHeldShadeWordsWalk();
   testLateDaysAndVerdicts();
   testLabelWatts();
+  testLabelWattsAsThePageSumsThem();
   testStatusOrder();
   testDescribeHours();
   testVerdictTexts();
