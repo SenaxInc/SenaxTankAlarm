@@ -407,7 +407,10 @@ static void testDaysOfTheTwoWeeks() {
 
   // The same day by day, after 0, 11, 12 and 30 days away: weak on the third day back once none of
   // the days before is of the two weeks (12 days away: the third day back ended 15 days after the
-  // last of them), and nothing while one of them is.
+  // last of them), and nothing while one of them is. The days cannot tell a panel that failed while
+  // the client was away from three dim days back on a healthy one, as a new client's first three
+  // cannot: weak is said of those too, and a day back at WEAK_END_PERCENT of the rated power or
+  // more, 40.0 W here, ends it.
   static const int kAway[] = {0, 11, 12, 30};
   for (int away : kAway) {
     ClientPanel panel;
@@ -425,6 +428,9 @@ static void testDaysOfTheTwoWeeks() {
     if (third != (away >= 12 ? CHANGE_WEAK_BEGAN : 0)) {
       printf("  %d days away: 0x%04X on the third day back\n", away, third);
     }
+    CHECK(400U * 100U >= 70U * 10U * WEAK_END_PERCENT);
+    CHECK(addProfileDay(panel, back + 3, kHillProfile, 400, 250, 70) == (away >= 12 ? CHANGE_WEAK_ENDED : 0));
+    CHECK(panel.verdicts == 0);
   }
 
   // Weak said, then a month away. Overcast days back hold it: their best is under its line. A day
