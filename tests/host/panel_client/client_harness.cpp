@@ -5,8 +5,9 @@
 //   make -C tests/host/panel_client test ARDUINOJSON_DIR=/path/to/ArduinoJson/src
 //
 // Not covered: the wrap of millis() in the 6-hourly save (unsigned long has 64 bits on a PC, 32 on
-// the Opta; the watch's own wrap is in tests/host/panel_day), and anything that needs the
-// SunSaver, the Notecard or the Opta's flash.
+// the Opta; the watch's own wrap is in tests/host/panel_day, and the tries that failed across
+// one, which the sketch tells the watch of, in testFailedPollsAcrossTheClockWrap()), and
+// anything that needs the SunSaver, the Notecard or the Opta's flash.
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
@@ -1540,6 +1541,60 @@ static void testOneSunnyPollAfterAnOutage() {
   CHECK_NUM(gNotes.size(), 1);
   poll(ms + kMin, kSunB, kSunP, kSunA);
   CHECK_NUM(gNotes.size(), 2);
+  CHECK(!gPanelWatch.alert());
+}
+
+// A client in CRITICAL_HIBERNATE whose charger does not answer for 49.7 days and a few minutes.
+// It sends no daily report there, so nothing ends the panel's day, and millis() wraps in that
+// time: by its 32-bit clock the next good poll comes 5 minutes after the last. The tries that
+// failed let the last good poll go once it is more than half of those 49.7 days old
+// (panelday::Watch::tried()), so the next one is the first after a gap: it stands for no time,
+// and its sun does not carry on the run of sun from before the outage. Without that, one poll
+// with sun after weeks without a reading made the 5 minutes that the run had before them steady
+// sun, and "panel_ok" went out.
+static void testFailedPollsAcrossTheClockWrap() {
+  start();
+  wipeFlash();
+  gPowerState = POWER_STATE_CRITICAL_HIBERNATE;
+  unsigned long ms = polls(5 * kMin, 5 * kMin, 313, kDarkB, kDarkP, kDarkA);  // 26 h
+  CHECK_NUM(gNotes.size(), 1);  // the alarm
+  CHECK(gPanelWatch.alert());
+  ms += 5 * kMin;
+  poll(ms, kSunB, kSunP, kSunA);  // a run of sun begins ...
+  ms += 5 * kMin;
+  poll(ms, kSunB, kSunP, kSunA);  // ... and has 5 of its 10 minutes
+  CHECK_NUM(gNotes.size(), 1);
+  const unsigned long seenBefore = gPanelWatch.today().seenSec;
+  const unsigned long sunBefore = gPanelWatch.today().sunSec;
+  const unsigned long darkBefore = gPanelWatch.darkSec();
+  CHECK_NUM(seenBefore, 26 * 3600 + 600);
+  // The charger does not answer: a try every 5 minutes, the last of them 2^32 ms and a little
+  // after the last good poll.
+  const unsigned long lastGoodMs = ms;
+  unsigned tries = 0;
+  for (unsigned long at = lastGoodMs + 5 * kMin; at < lastGoodMs + 0x100000000UL + 5 * kMin; at += 5 * kMin) {
+    failedPoll(at);
+    ++tries;
+  }
+  CHECK_NUM(tries, 14317);
+  ms = lastGoodMs + 0x100000000UL + 5 * kMin;
+  CHECK_NUM((uint32_t)ms - (uint32_t)lastGoodMs, 300000UL);  // 5 minutes by the client's clock
+  poll(ms, kSunB, kSunP, kSunA);
+  CHECK_NUM(gNotes.size(), 1);  // no "panel_ok"
+  CHECK(gPanelWatch.alert());
+  CHECK_NUM(gPanelWatch.today().seenSec, seenBefore);  // it stands for no time ...
+  CHECK_NUM(gPanelWatch.today().sunSec, sunBefore + 1);  // ... and its sun is a second
+  CHECK_NUM(gPanelWatch.darkSec(), darkBefore);
+  // The run that it begins is steady sun 10 minutes later.
+  ms += 5 * kMin;
+  poll(ms, kSunB, kSunP, kSunA);
+  CHECK_NUM(gNotes.size(), 1);
+  ms += 5 * kMin;
+  poll(ms, kSunB, kSunP, kSunA);
+  CHECK_NUM(gNotes.size(), 2);
+  if (gNotes.size() == 2) {
+    CHECK(gNotes[1].json.find("\"alert\":\"panel_ok\",\"h\":26,") != std::string::npos);
+  }
   CHECK(!gPanelWatch.alert());
 }
 
@@ -6676,6 +6731,7 @@ int main() {
   testMonitoringSwitchedOff();
   testSwitchedOffWithCopyUnread();
   testOneSunnyPollAfterAnOutage();
+  testFailedPollsAcrossTheClockWrap();
   testUnreadableCopy();
   testCopyNotReadYet();
   testCopyAfterAFailedCall();

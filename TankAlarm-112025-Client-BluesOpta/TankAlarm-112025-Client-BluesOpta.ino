@@ -7889,6 +7889,16 @@ static bool appendSolarDataToDaily(JsonDocument &doc) {
 // The solar panel's watch (TankAlarm_PanelDay.h)
 // ============================================================================
 
+// The watch lets the last poll go at a try that failed long enough after it, before millis()
+// can start over (panelday::WRAP_GUARD_MS). It takes no time that a poll could stand for while
+// none can stand for that long: polls set to 65,535 seconds apart, in the power state that
+// sleeps longest, stand for three and a half times that at the most (solarPollSpacingMs(),
+// panelPollSpacingMs(), panelday::Watch::setPollInterval()). The sum of the sleeps is more than
+// the longest of them.
+static_assert(((uint64_t)UINT16_MAX * 1000ULL + POWER_NORMAL_SLEEP_MS + POWER_ECO_SLEEP_MS + POWER_LOW_SLEEP_MS +
+               POWER_CRITICAL_SLEEP_MS) * 7ULL / 2ULL < (uint64_t)panelday::WRAP_GUARD_MS,
+              "a solar poll could stand for longer than the watch keeps it after polls that failed");
+
 // How far apart the solar polls come by the settings, in milliseconds. A poll is taken at the
 // first pass of loop() that is at least the poll interval after the last one
 // (SolarManager::poll()), and a pass takes the sleep of the power state the client is in, and
@@ -8093,6 +8103,9 @@ static void notePanelPoll() {
     return;
   }
   if (!data.lastPollOk) {
+    // A try that failed: once the last poll that counted is so far back that millis() may start
+    // over before the next one, the watch lets it go (panelday::WRAP_GUARD_MS).
+    gPanelWatch.tried((uint32_t)millis());
     return;
   }
   // A poll stands for the time since the one before, unless that is longer than a few polls
