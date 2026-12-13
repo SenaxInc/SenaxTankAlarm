@@ -6,7 +6,7 @@ Where that logic is in a sketch and in no header, a suite builds it from the ske
 
 Each suite lives in its own folder, `tests/host/<suite>/`, with a `Makefile` that has a `test` target. The `host-tests` job in `.github/workflows/arduino-ci-112025.yml` runs `make -C tests/host/<suite> test` for every suite and fails the workflow if any test fails. `build-firmware` waits for this job.
 
-Suites that need ArduinoJson receive its `src` folder as `ARDUINOJSON_DIR`. The host tests pin ArduinoJson v7.4.3, which CI clones; the firmware jobs install the latest release. `panel_server` also receives the `api` folder of ArduinoCore-API (the Arduino API that the Opta's core is built on) as `ARDUINO_API_DIR`, which CI fetches at a fixed commit.
+Suites that need ArduinoJson receive its `src` folder as `ARDUINOJSON_DIR`. The host tests pin ArduinoJson v7.4.3, which CI clones; the firmware jobs install the latest release. `panel_server` also needs ArduinoCore-API (the Arduino API that the Opta's core is built on), which it receives in a folder as `ARDUINO_HOST_DIR` (see below).
 
 A suite may use another tool the Ubuntu runner provides. `email_bridge` runs the Google Apps Script email bridge from the server's `/email-setup` page under node (18 or later), with stubs for the Apps Script services; run it with `node tests/host/email_bridge/email_bridge_test.js`. `optaview` runs the OptaView headers against a simulated SunSaver MPPT in two test programs, one for the Modbus core and the console and one for the web server, and first uses python3 to lint the register profile and to check that the copies of the profile and of the web page that are embedded in the sketch are current. Its `browser-test` target drives OptaView's web page in Chromium and needs Node.js and Playwright, so it is not part of `test`: the `optaview-page` job of the same workflow runs it (see `OptaView/README.md`).
 
@@ -25,13 +25,11 @@ git clone --depth 1 --branch v7.4.3 https://github.com/bblanchon/ArduinoJson.git
 make -C tests/host/<suite> test ARDUINOJSON_DIR=/tmp/ArduinoJson/src
 ```
 
-`panel_server` also needs ArduinoCore-API, at the commit that CI fetches:
+`panel_server` also needs ArduinoCore-API, at the release that CI clones (its `String.h` and `String.cpp` are the ones the Opta's core brings):
 
 ```bash
-git init /tmp/ArduinoCore-API
-git -C /tmp/ArduinoCore-API fetch --depth 1 https://github.com/arduino/ArduinoCore-API.git 0f4e57ea193a00163ae59f0f0ff478feae7eb5db
-git -C /tmp/ArduinoCore-API checkout FETCH_HEAD
-make -C tests/host/panel_server test ARDUINOJSON_DIR=/tmp/ArduinoJson/src ARDUINO_API_DIR=/tmp/ArduinoCore-API/api
+git clone --depth 1 --branch 1.5.2 https://github.com/arduino/ArduinoCore-API.git /tmp/arduino-host/ArduinoCore-API
+make -C tests/host/panel_server test ARDUINOJSON_DIR=/tmp/ArduinoJson/src ARDUINO_HOST_DIR=/tmp/arduino-host
 ```
 
 Most C++ suites test headers with no Arduino or mbed dependencies: the code under test lives in small sketch-local headers that the sketch includes, so the tests exercise the same source the firmware compiles. Other suites test code that lives in a sketch: those that `tools/lift_from_sketch.py` builds (above); `email_bridge`, which extracts the Apps Script from the `/email-setup` page in the server sketch; `panel_client` and `panel_server`, which lift the sketches' panel code with scripts of their own (above); and `client_config`, which lifts the client's config functions out of the client sketch with a script of its own (below).

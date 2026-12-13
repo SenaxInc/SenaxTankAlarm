@@ -1,9 +1,9 @@
 // The server sketch's panel code, lifted out of the sketch (extract.py) and run on a PC against
 // stand-ins for the rest of the sketch. What it covers is listed at main().
 //
-//   make -C tests/host/panel_server test ARDUINOJSON_DIR=<ArduinoJson's src> ARDUINO_API_DIR=<api>
+//   make -C tests/host/panel_server test ARDUINOJSON_DIR=<ArduinoJson's src> ARDUINO_HOST_DIR=<dir>
 //
-// (<api>: the api folder of ArduinoCore-API, whose String the Opta's core is built on.)
+// (<dir>: a folder that holds ArduinoCore-API 1.5.2, whose String the Opta's core brings.)
 #include <ctype.h>
 #include <errno.h>
 #include <math.h>

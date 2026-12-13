@@ -2,7 +2,7 @@
 # the sketch and run on a PC against stand-ins for the rest of it.
 #
 #   make -C tests/host/panel_server test ARDUINOJSON_DIR=/path/to/ArduinoJson/src \
-#        ARDUINO_API_DIR=/path/to/ArduinoCore-API/api
+#        ARDUINO_HOST_DIR=/path/to/arduino-host
 #
 # server_harness is built from the server sketch's own functions, which extract.py copies out of
 # the .ino by their text (python3): the panel's alarm notes and their texts, the days the server
@@ -16,8 +16,12 @@
 # Notecard that refuses. It runs the sketch's own sendEmailAlert() and loadContactsConfig() on
 # Arduino's own String: the String.h and String.cpp of ArduinoCore-API, which the Opta's core is
 # built on, with String.cpp built unchanged (string_prefix.h is put in front of it, so that its
-# realloc() is the harness's, which can refuse). ARDUINO_API_DIR is that repository's api folder;
-# CI fetches it at a fixed commit.
+# realloc() is the harness's, which can refuse). ARDUINO_HOST_DIR is a folder that holds that
+# repository at the release the suite is pinned to, which CI clones into it:
+#
+#   git clone --depth 1 --branch 1.5.2 https://github.com/arduino/ArduinoCore-API.git
+#
+# (Its String.h and String.cpp are the ones that the Opta's core brings.)
 # extract.py finds each piece by a marker that has to be there exactly once, so a change to the
 # sketch that renames or moves a lifted piece stops the build with its name instead of testing
 # something else: bring the script up to date. A lifted piece that begins to use another name of
@@ -37,14 +41,15 @@ SERVER_DIR := $(REPO_ROOT)/TankAlarm-112025-Server-BluesOpta
 COMMON_DIR := $(REPO_ROOT)/TankAlarm-112025-Common/src
 BUILD_DIR  ?= $(SUITE_DIR)/build
 
-ARDUINOJSON_DIR ?=
-ARDUINO_API_DIR ?=
+ARDUINOJSON_DIR  ?=
+ARDUINO_HOST_DIR ?=
+API_DIR := $(abspath $(ARDUINO_HOST_DIR))/ArduinoCore-API/api
 
 CXX      ?= g++
 PYTHON   ?= python3
 CXXFLAGS := -std=gnu++14 -Wall -Wextra -Wno-unused-function -Wno-unused-variable
 CPPFLAGS  = -isystem $(ARDUINOJSON_DIR) -I$(SUITE_DIR) -I$(SUITE_DIR)/stub -I$(BUILD_DIR) -I$(COMMON_DIR) \
-            -DARDUINO_STRING_H='"$(ARDUINO_API_DIR)/String.h"'
+            -DARDUINO_STRING_H='"$(API_DIR)/String.h"'
 SANITIZE := -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer \
             -Wno-maybe-uninitialized
 OPTIMIZE := -O2 -Werror
@@ -73,7 +78,7 @@ test: all
 
 check-libraries:
 	@[ -f "$(ARDUINOJSON_DIR)/ArduinoJson.h" ] || { echo "Set ARDUINOJSON_DIR to the src folder of ArduinoJson v7.4.3"; exit 1; }
-	@[ -f "$(ARDUINO_API_DIR)/String.cpp" ] || { echo "Set ARDUINO_API_DIR to the api folder of ArduinoCore-API"; exit 1; }
+	@[ -f "$(API_DIR)/String.cpp" ] || { echo "Set ARDUINO_HOST_DIR to a folder that holds ArduinoCore-API 1.5.2"; exit 1; }
 
 $(LIFTED): $(SKETCH) $(SUITE_DIR)/extract.py
 	@mkdir -p $(BUILD_DIR)
@@ -81,11 +86,11 @@ $(LIFTED): $(SKETCH) $(SUITE_DIR)/extract.py
 
 $(STRING_SAN): $(SUITE_DIR)/string_prefix.h | check-libraries
 	@mkdir -p $(BUILD_DIR)
-	$(CXX) -std=gnu++14 $(SANITIZE) -include $(SUITE_DIR)/string_prefix.h -I$(ARDUINO_API_DIR) -c $(ARDUINO_API_DIR)/String.cpp -o $@
+	$(CXX) -std=gnu++14 $(SANITIZE) -include $(SUITE_DIR)/string_prefix.h -I$(API_DIR) -c $(API_DIR)/String.cpp -o $@
 
 $(STRING_O2): $(SUITE_DIR)/string_prefix.h | check-libraries
 	@mkdir -p $(BUILD_DIR)
-	$(CXX) -std=gnu++14 -O2 -include $(SUITE_DIR)/string_prefix.h -I$(ARDUINO_API_DIR) -c $(ARDUINO_API_DIR)/String.cpp -o $@
+	$(CXX) -std=gnu++14 -O2 -include $(SUITE_DIR)/string_prefix.h -I$(API_DIR) -c $(API_DIR)/String.cpp -o $@
 
 $(STUBS_SAN): $(SUITE_DIR)/arduino_stubs.cpp | check-libraries
 	@mkdir -p $(BUILD_DIR)
