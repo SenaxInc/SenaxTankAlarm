@@ -1769,11 +1769,12 @@ static unsigned long gPanelDaysLoadMillis = 0;  // when it was last tried
 // this time (UTC seconds; 0 when none was dropped). In RAM only. See settlePanelDays().
 static uint32_t gPanelDaysLackUntil = 0;
 // An alert email about a panel that was not sent (the Notecard did not take it, the contacts file
-// did not open or read or does not parse, or memory ran short) is owed. It is tried again with each
-// daily report of its client whose panel day the server takes in as it arrives, and in between no
-// sooner than this long after its own last try (PanelClient::alertTryMillis). A pass of those
-// retries that cannot send one stops there, and no pass follows for this long after it:
-// gPanelAlertRefused, since gPanelAlertRefusedMillis. See retryOwedPanelAlerts().
+// did not open or read or does not parse, memory ran short, or the server has no device UID yet for
+// its id) is owed. It is tried again with each daily report of its client whose panel day the
+// server takes in as it arrives, and in between no sooner than this long after its own last try
+// (PanelClient::alertTryMillis). A pass of those retries that cannot send one stops there, and no
+// pass follows for this long after it: gPanelAlertRefused, since gPanelAlertRefusedMillis. See
+// retryOwedPanelAlerts().
 #define PANEL_ALERT_RETRY_MS 300000UL
 static bool gPanelAlertRefused = false;
 static unsigned long gPanelAlertRefusedMillis = 0;
