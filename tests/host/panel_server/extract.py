@@ -88,12 +88,14 @@ parts.append(between('static bool loadContactsConfig(JsonDocument &doc);\n', '\n
 parts.append(function('posix_no_such_file'))
 # The email alert, whole: its declaration with the default arguments, its recipient cap, itself.
 parts.append(between('static uint8_t sendEmailAlert(const char *subject, const char *message, const char *alarmId = nullptr,\n',
-                     'bool *failed = nullptr);\n', True))
+                     'bool *failed = nullptr, const char *messageId = nullptr);\n', True))
 parts.append(between('#ifndef MAX_EMAIL_ALERT_RECIPIENTS\n', '#endif\n', True))
 for name in ['isValidClientUid', 'findClientMetadata', 'findOrCreateClientMetadata', 'findPanelClient',
              'findOrCreatePanelClient', 'removePanelClient', 'panelSiteName', 'notePanelDay', 'holdPanelArrival',
              'takePanelArrival', 'sendOwedPanelAlerts',
-             'retryOwedPanelAlerts', 'notePanelAlarm', 'addPanelsToDailyEmail', 'savePanelDays', 'savePanelDaysIfDirty',
+             'retryOwedPanelAlerts', 'notePanelAlarm', 'panelSaidOtherwiseSince', 'addPanelsToDailyEmail',
+             'savePanelDays',
+             'savePanelDaysIfDirty',
              'readPanelDays', 'settlePanelDays', 'loadPanelDays', 'retryPanelDaysLoad', 'storeNoteLoad', 'storeMaySave',
              'loadStoreJson', 'readContactsConfig', 'loadContactsConfig',
              'emailListHas', 'addToEmailList', 'sendEmailAlert', 'addPanelStatus', 'addPanelsToClientList',

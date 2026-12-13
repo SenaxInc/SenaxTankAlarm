@@ -495,6 +495,12 @@ ignore the field. A note that would not fit the server's buffer with `id` (1 KB 
 alert, 16 KB for a daily report) is sent without it. The bridge then still recognises
 Notehub's retries by event ID, but not the server's own `note.add` retry.
 
+The email alert that a solar panel is dropping out has an id of its own,
+`<server device UID>-drop-<client device UID>-<end of the day that began it, epoch seconds>`.
+The server tries that email again every 5 minutes until the Notecard takes its note, also
+after a restart, and every try has this id: where a try reached the Notecard and its answer
+was lost, the bridge sends the email once (within the 6 hours that it remembers an id).
+
 ### Option A — Route configuration (SendGrid)
 
 | Setting | Value |

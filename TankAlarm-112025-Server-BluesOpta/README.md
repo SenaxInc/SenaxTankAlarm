@@ -227,7 +227,9 @@ The server generates daily reports:
    - Can be routed to SendGrid or other email provider
    - Each note carries a message `id` (left out only if the note would not fit with it); the
      Apps Script bridge on `/email-setup` uses it and the Notehub event ID to skip route
-     retries of an email it has already sent
+     retries of an email it has already sent. The solar panel's dropping-out alert keeps one
+     id over all of its tries, also after a restart, so a try whose answer was lost is not
+     sent twice
 
 ## Troubleshooting
 

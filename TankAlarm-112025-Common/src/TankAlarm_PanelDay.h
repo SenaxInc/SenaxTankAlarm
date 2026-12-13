@@ -1184,6 +1184,7 @@ struct ClientPanel {
   uint32_t saidAt;       // when the client last said whether its alarm is on, UTC seconds
   uint16_t darkHours;    // ... and for how many hours it then had no steady sun; 0: the alarm is off
   uint16_t usualSunMin;  // while it drops out: the usual sun it is held against; 0 otherwise
+  uint32_t dropAt;       // ... and the end of the day that began it, UTC seconds; 0 otherwise
   uint8_t owed;          // the alerts still to send (OWED_...), until told()
 
   // What the client says of its alarm at `at`, in an alarm note (or in a daily report, through
@@ -1227,14 +1228,17 @@ struct ClientPanel {
       say(mark.end, reportedDarkHours);
     }
     if (!again) {
-      *changes = dropChange();
+      *changes = dropChange(mark.end);
     }
     return true;
   }
 
-  // The dropping out, after a day that was not held (the newest or a late one): CHANGE_DROP_BEGAN,
-  // CHANGE_DROP_ENDED or 0.
-  uint8_t dropChange() {
+  // The dropping out, after a day that was not held (the newest or a late one) and ended at `at`:
+  // CHANGE_DROP_BEGAN, CHANGE_DROP_ENDED or 0. The end of the day that begins it is kept while it
+  // lasts (dropAt). The server makes the alert's email id of it, so that every try at the email
+  // has one id, also after a restart: one before the file was written has the server handle the
+  // report again, and the same day then begins it again.
+  uint8_t dropChange(uint32_t at) {
     uint8_t shortDays = 0;
     uint8_t alarmDays = 0;
     uint8_t goodDays = 0;
@@ -1247,6 +1251,7 @@ struct ClientPanel {
       // without (darkDay()): the alarm does not come while the sun is steady once a day.
       if (shortDays - alarmDays >= DROP_DAYS) {
         usualSunMin = usual;
+        dropAt = at;
         owed |= OWED_DROP;
         return CHANGE_DROP_BEGAN;
       }
@@ -1255,6 +1260,7 @@ struct ClientPanel {
     strip.lastDays(usualSunMin, &shortDays, &alarmDays, &goodDays);
     if (goodDays >= DROP_DAYS) {
       usualSunMin = 0;
+      dropAt = 0;
       owed &= (uint8_t)~OWED_DROP;
       return CHANGE_DROP_ENDED;
     }
@@ -1450,14 +1456,14 @@ class ReportsTaken {
 //
 // A client's panel in its line of the server's file of panel days (writeClientLine()): an array
 // of numbers,
-//   [version, usualSunMin, darkHours, saidAt, owed, then for each day: end, seenMin, sunMin,
-//    maxVTenths, bestWTenths]
+//   [version, usualSunMin, darkHours, saidAt, owed, dropAt, then for each day: end, seenMin,
+//    sunMin, maxVTenths, bestWTenths]
 // CLIENT_JSON_MAX characters at the most (testSizes()). An array, not objects, because the
 // server writes the lines of up to 20 clients from one buffer.
 static const uint8_t CLIENT_VERSION = 1;
-static const size_t CLIENT_HEAD = 5;
+static const size_t CLIENT_HEAD = 6;
 static const size_t CLIENT_PER_DAY = 5;
-static const size_t CLIENT_JSON_MAX = 512;
+static const size_t CLIENT_JSON_MAX = 528;
 
 inline bool empty(const ClientPanel &panel) {
   return panel.strip.size() == 0 && panel.darkHours == 0 && panel.saidAt == 0;
@@ -1469,6 +1475,7 @@ inline void writeClient(const ClientPanel &panel, JsonArray out) {
   out.add(panel.darkHours);
   out.add(panel.saidAt);
   out.add(panel.owed);
+  out.add(panel.dropAt);
   for (uint8_t i = 0; i < panel.strip.size(); ++i) {
     const DayMark &m = panel.strip.at(i);
     out.add(m.end);
@@ -1488,7 +1495,7 @@ inline bool readClient(JsonArrayConst in, ClientPanel *panel) {
     return false;
   }
   if (!in[0].is<int>() || in[0].as<int>() != CLIENT_VERSION || !in[1].is<uint16_t>() || !in[2].is<uint16_t>() ||
-      !in[3].is<uint32_t>() || !in[4].is<uint8_t>()) {
+      !in[3].is<uint32_t>() || !in[4].is<uint8_t>() || !in[5].is<uint32_t>()) {
     return false;
   }
   ClientPanel read;
@@ -1497,8 +1504,11 @@ inline bool readClient(JsonArrayConst in, ClientPanel *panel) {
   read.darkHours = in[2].as<uint16_t>();
   read.saidAt = in[3].as<uint32_t>();
   read.owed = in[4].as<uint8_t>();
-  // Only alerts this version knows, and the one for dropping out only while the panel does.
-  if ((read.owed & (uint8_t)~OWED_ALL) != 0 || ((read.owed & OWED_DROP) != 0 && read.usualSunMin == 0)) {
+  read.dropAt = in[5].as<uint32_t>();
+  // Only alerts this version knows, and the one for dropping out only while the panel does. A
+  // panel that drops out has the day that began it, and one that does not has none.
+  if ((read.owed & (uint8_t)~OWED_ALL) != 0 || ((read.owed & OWED_DROP) != 0 && read.usualSunMin == 0) ||
+      (read.usualSunMin == 0) != (read.dropAt == 0)) {
     return false;
   }
   uint32_t before = 0;
