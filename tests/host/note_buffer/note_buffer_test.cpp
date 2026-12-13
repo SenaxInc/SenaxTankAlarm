@@ -621,6 +621,11 @@ static int gFsToken;
 static int *mbedFS = &gFsToken;
 #define FILESYSTEM_AVAILABLE
 #define TANKALARM_POSIX_FILE_IO_AVAILABLE
+// The solar state file, which is on the start's list (recoverOrphanedTmpFiles()). The sketch has
+// two definitions of the name, one for each kind of file system, and the lifting takes a name that
+// is defined once: this is the Opta's, written out (tests/host/solar_state builds the sketch's
+// own, and runs the start's list with it).
+#define SOLAR_STATE_FILE "/cfg/solar_state.json"
 
 #define fopen h_fopen
 #define fclose h_fclose
@@ -711,6 +716,8 @@ static void clean(const char *name) {
   remove((gDir + "/fw_marker.json.tmp").c_str());
   remove((gDir + "/client_config.json").c_str());
   remove((gDir + "/client_config.json.tmp").c_str());
+  remove((gDir + "/solar_state.json").c_str());
+  remove((gDir + "/solar_state.json.tmp").c_str());
   remove((gDir + "/older_view_of_the_buffer").c_str());
   gRenamesFail = false;
   gRenamesMoveThenFail = false;
@@ -2162,7 +2169,7 @@ int main(int argc, char **argv) {
   note(2);
   CHECK(files(line(1) + line(2), NONE) && gRenames == 1);
 
-  // 9. The firmware marker and the config are recovered at the start as before.
+  // 9. The firmware marker, the config and the solar state are recovered at the start as well.
   clean("9 the other files at a start");
   put(gDir + "/fw_marker.json.tmp", "{\"seq\":7}");
   start();
@@ -2182,6 +2189,18 @@ int main(int argc, char **argv) {
   start();
   CHECK(contents(gDir + "/client_config.json") == "{\"site\":\"A\"}" &&
         !exists(gDir + "/client_config.json.tmp"));
+  put(gDir + "/solar_state.json.tmp", "{\"bootCount\":1}");
+  start();
+  CHECK(contents(gDir + "/solar_state.json") == "{\"bootCount\":1}" &&
+        !exists(gDir + "/solar_state.json.tmp"));
+  put(gDir + "/solar_state.json.tmp", "{\"bootCount\":2}");
+  start();
+  CHECK(contents(gDir + "/solar_state.json") == "{\"bootCount\":1}" &&
+        !exists(gDir + "/solar_state.json.tmp"));
+  remove((gDir + "/solar_state.json").c_str());
+  put(gDir + "/solar_state.json.tmp", "");
+  start();
+  CHECK(!exists(gDir + "/solar_state.json") && !exists(gDir + "/solar_state.json.tmp"));
 
   // 10. A flush whose rewrite did not take the notes that were not sent. In the buffer's place
   //     it would lose them: the buffer stays as it is, and a later flush sends them.
