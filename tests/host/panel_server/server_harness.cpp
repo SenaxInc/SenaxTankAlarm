@@ -5938,6 +5938,50 @@ static void testEstimatesStoreRules() {
   gPanelEstimatesDirty = true;
   dfuPanels();
   CHECK(gRenames == 0 && linesIn(hostText(kEstimatesFile)) == 3);
+  // A file whose only record reads as one, but whose id is not a client's (isValidClientUid()),
+  // as with the file of panel days: no line of it is a client's estimate either. It is damaged and
+  // kept as .bad by the next write, not read and written over, and its line is counted with those
+  // not read.
+  {
+    const size_t headEnd = file.find('\n') + 1;
+    const size_t oneAt = file.find("{\"c\":\"dev:1\"");
+    CHECK(headEnd > 0 && oneAt != npos && oneAt >= headEnd);
+    std::string notOne = file.substr(oneAt, file.find('\n', oneAt) + 1 - oneAt);
+    notOne.replace(0, strlen("{\"c\":\"dev:1\""), "{\"c\":\"bad\"");
+    const std::string notId = file.substr(0, headEnd) + notOne;
+    removeEstimatesFiles();
+    writeEstimatesText(notId);
+    loseRam({});
+    gLog.clear();
+    gRenames = 0;
+    gEstimateWrites = 0;
+    loadPanelDays();
+    CHECK(gPanelEstimatesTaken && gPanelEstimatesLoadTries == 0);
+    CHECK(gStored[STORE_PANEL_ESTIMATES] == TANKALARM_STORED_DAMAGED);
+    CHECK(gSerial.find("WARNING: Panel estimates lines not read: 1\n") != npos);
+    CHECK(gSerial.find("Panel estimates taken up for clients: 0\n") != npos);
+    CHECK(storeLogHas("Stored panel estimates file is damaged: the next save moves it aside as .bad", "error"));
+    CHECK(hostText(kEstimatesFile) == notId && gPanelEstimatesDirty);
+    dfuPanels();
+    CHECK(gRenames == 1 && hostText(badPath) == notId && gEstimateWrites == 1 && !gPanelEstimatesDirty);
+    CHECK(gStored[STORE_PANEL_ESTIMATES] == TANKALARM_STORED_READ && linesIn(hostText(kEstimatesFile)) == 3);
+    CHECK(hostText(kEstimatesFile).find("\"c\":\"bad\"") == npos);
+    // Beside the lines of clients, the file is read: those lines are taken, and the other is
+    // counted among those not read and is lost at the next write, as a line that does not read is.
+    removeEstimatesFiles();
+    writeEstimatesText(file + notOne);
+    loseRam({});
+    gRenames = 0;
+    gEstimateWrites = 0;
+    loadPanelDays();
+    CHECK(gStored[STORE_PANEL_ESTIMATES] == TANKALARM_STORED_READ);
+    CHECK(gSerial.find("WARNING: Panel estimates lines not read: 1\n") != npos);
+    CHECK(gSerial.find("Panel estimates taken up for clients: 2\n") != npos);
+    gPanelEstimatesDirty = true;
+    dfuPanels();
+    CHECK(gRenames == 0 && gEstimateWrites == 1 && linesIn(hostText(kEstimatesFile)) == 3);
+    CHECK(hostText(kEstimatesFile).find("\"c\":\"bad\"") == npos && hostText(badPath) == "(no file)");
+  }
 
   // The move aside fails: nothing is written to the file until a restart, however often loop()
   // tries, and the file stays as it is. The next start reads it again, and its first write moves

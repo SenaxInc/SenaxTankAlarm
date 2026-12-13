@@ -16650,9 +16650,9 @@ static void savePanelEstimatesIfDue(bool force) {
 // (gPanelEstimatesSaveSoon), which leaves the line out. (No read is made while the saved settings
 // are unread, when memory holds none of them: loadPanelEstimates() waits.) Answers what it found
 // (kServerStores), as readPanelDays() does: NONE (no file, nor its .tmp), READ (read whole),
-// DAMAGED (read whole, and no line of it is a client's estimate: a head of another version, say)
-// or UNREAD (there, and not read whole, for a reason that may pass). NONE, READ and DAMAGED
-// settle the file; UNREAD does not.
+// DAMAGED (read whole, and no line of it is a client's estimate: a head of another version, say,
+// or lines that read but whose ids are not clients') or UNREAD (there, and not read whole, for a
+// reason that may pass). NONE, READ and DAMAGED settle the file; UNREAD does not.
 static TankAlarmStored readPanelEstimates() {
 #ifdef FILESYSTEM_AVAILABLE
   #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
@@ -16680,13 +16680,22 @@ static TankAlarmStored readPanelEstimates() {
       return TANKALARM_STORED_UNREAD;
     }
     uint8_t taken = 0;
-    unsigned lines = 0;  // lines that are a client's estimate, taken or not
+    unsigned lines = 0;   // lines that are a client's estimate, taken or not
+    unsigned notIds = 0;  // lines that read, but whose id is not a client's
     bool whole = false;
     bool dropped = false;
     uint32_t savedAt = 0;
-    const unsigned refused = panelday::readEstimateLines(
+    unsigned refused = panelday::readEstimateLines(
         fp, line, panelday::ESTIMATE_LINE_MAX + 1,
-        [&taken, &dropped, &lines](const char *uid, const panelday::Estimate &kept) {
+        [&taken, &dropped, &lines, &notIds](const char *uid, const panelday::Estimate &kept) {
+          // A line whose id is not a client's (isValidClientUid()) is no client's estimate, as one
+          // that does not read is not: it is counted with those, so that a file of such lines
+          // alone is DAMAGED, kept as .bad, and not READ and written over (as readPanelDays()
+          // counts them).
+          if (!isValidClientUid(uid)) {
+            ++notIds;
+            return;
+          }
           ++lines;
           // A client removed while the file waited: its line goes, though an entry of it may be
           // back by now (a daily report since), or its settings (read since).
@@ -16720,6 +16729,7 @@ static TankAlarmStored readPanelEstimates() {
           }
         },
         &savedAt, &whole);
+    refused += notIds;
     fclose(fp);
     free(line);
     gPanelEstimatesFileT = savedAt;
