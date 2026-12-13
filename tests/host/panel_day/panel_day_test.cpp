@@ -4537,19 +4537,21 @@ static void testLateAndRepeatedDays() {
   memset(&panel, 0, sizeof(panel));
   for (int day = 0; day < 7; ++day) addDay(panel, day, 829);
   CHECK(addDay(panel, 9, 266) == 0);
-  // The day before arrives late: it is kept, but says nothing.
-  CHECK(addDay(panel, 8, 266) == 0);
-  CHECK(panel.status() == STATUS_OK);
+  CHECK(panel.saidAt == dayEnd(9));
+  // The day before arrives late. It is kept and looked at as a new day is (the review's
+  // twenty-second round): with it two of the last three days are short, and the dropping out
+  // begins. What its report says of the alarm is older than what is held, and is not taken.
+  CHECK(addDay(panel, 8, 266, 1440, 31) == CHANGE_DROP_BEGAN);
+  CHECK(panel.status() == STATUS_DROPPING && panel.usualSunMin == 829 && panel.owed == OWED_DROP);
   CHECK(panel.strip.size() == 9);
-  // The newest day's report is handled a second time (the server restarted while it handled
-  // it). Two of the last three days are short now, and still nothing begins.
+  CHECK(panel.darkHours == 0 && panel.saidAt == dayEnd(9));
+  // Either report handled a second time (the server restarted while it handled it) begins
+  // nothing again, and neither does the next day, also short.
   CHECK(addDay(panel, 9, 266) == 0);
-  CHECK(panel.status() == STATUS_OK);
-  CHECK(panel.usualSunMin == 0);
+  CHECK(addDay(panel, 8, 266) == 0);
+  CHECK(panel.status() == STATUS_DROPPING && panel.usualSunMin == 829 && panel.owed == OWED_DROP);
   CHECK(panel.strip.size() == 9);
-  // The next day sees both.
-  CHECK(addDay(panel, 10, 266) == CHANGE_DROP_BEGAN);
-  // The same report handled twice begins nothing twice.
+  CHECK(addDay(panel, 10, 266) == 0);
   CHECK(addDay(panel, 10, 266) == 0);
   CHECK(panel.status() == STATUS_DROPPING);
   CHECK(panel.strip.size() == 10);
@@ -4562,19 +4564,19 @@ static void testLateAndRepeatedDays() {
   CHECK(addDay(panel, 10, 266) == 0);
   CHECK(panel.darkHours == 26);
   CHECK(panel.say(dayEnd(10), 0));
-  // The end of a dropping out is no different: a good day, the good day before it arriving
-  // late, and the first of the two a second time end nothing. The next day does.
+  // The end of a dropping out is no different: a good day, then the good day before it arriving
+  // late, end it. The first of the two a second time, and the next day, end or begin nothing.
   ClientPanel ending;
   memset(&ending, 0, sizeof(ending));
   for (int day = 0; day < 7; ++day) addDay(ending, day, 829);
   addDay(ending, 7, 266);
   CHECK(addDay(ending, 8, 266) == CHANGE_DROP_BEGAN);
   CHECK(addDay(ending, 10, 829) == 0);
-  CHECK(addDay(ending, 9, 829) == 0);
-  CHECK(addDay(ending, 10, 829) == 0);
   CHECK(ending.status() == STATUS_DROPPING);
-  CHECK(ending.usualSunMin == 829);
-  CHECK(addDay(ending, 11, 829) == CHANGE_DROP_ENDED);
+  CHECK(addDay(ending, 9, 829) == CHANGE_DROP_ENDED);
+  CHECK(ending.status() == STATUS_OK && ending.usualSunMin == 0 && ending.owed == 0);
+  CHECK(addDay(ending, 10, 829) == 0);
+  CHECK(addDay(ending, 11, 829) == 0);
   CHECK(ending.status() == STATUS_OK);
   // A day older than all the days held is not kept.
   for (int day = 11; day < 30; ++day) addDay(panel, day, 829);
@@ -4583,19 +4585,19 @@ static void testLateAndRepeatedDays() {
   CHECK(changes == 0);
   CHECK(panel.darkHours == 0);
 
-  // A late day into a full strip is no different. It pushes the oldest day out and begins
-  // nothing, though two of the last three days are short with it. The next day does.
+  // A late day into a full strip is no different: it pushes the oldest day out, and with it two
+  // of the last three days are short.
   ClientPanel full;
   memset(&full, 0, sizeof(full));
   for (int day = 0; day < 12; ++day) addDay(full, day, 829);
   CHECK(addDay(full, 13, 266) == 0);
   CHECK(addDay(full, 14, 829) == 0);
   CHECK(full.strip.size() == STRIP_DAYS && full.strip.at(0).end == dayEnd(0));
-  CHECK(addDay(full, 12, 266) == 0);
+  CHECK(addDay(full, 12, 266) == CHANGE_DROP_BEGAN);
   CHECK(full.strip.size() == STRIP_DAYS && full.strip.at(0).end == dayEnd(1));
-  CHECK(full.status() == STATUS_OK && full.usualSunMin == 0 && full.owed == 0);
-  CHECK(addDay(full, 15, 266) == CHANGE_DROP_BEGAN);
-  // And it ends nothing: a good day late, which makes two good days of the last three.
+  CHECK(full.status() == STATUS_DROPPING && full.usualSunMin == 829 && full.owed == OWED_DROP);
+  CHECK(addDay(full, 15, 266) == 0);
+  // And it ends one: a good day late, which makes two good days of the last three.
   ClientPanel fullEnding;
   memset(&fullEnding, 0, sizeof(fullEnding));
   for (int day = 0; day < 11; ++day) addDay(fullEnding, day, 829);
@@ -4603,10 +4605,42 @@ static void testLateAndRepeatedDays() {
   CHECK(addDay(fullEnding, 12, 266) == CHANGE_DROP_BEGAN);
   CHECK(addDay(fullEnding, 14, 829) == 0);
   CHECK(fullEnding.strip.size() == STRIP_DAYS);
-  CHECK(addDay(fullEnding, 13, 829) == 0);
+  CHECK(addDay(fullEnding, 13, 829) == CHANGE_DROP_ENDED);
   CHECK(fullEnding.strip.size() == STRIP_DAYS && fullEnding.strip.at(0).end == dayEnd(1));
-  CHECK(fullEnding.status() == STATUS_DROPPING && fullEnding.usualSunMin == 829 && fullEnding.owed == OWED_DROP);
-  CHECK(addDay(fullEnding, 15, 829) == CHANGE_DROP_ENDED);
+  CHECK(fullEnding.status() == STATUS_OK && fullEnding.usualSunMin == 0 && fullEnding.owed == 0);
+  CHECK(addDay(fullEnding, 15, 829) == 0);
+
+  // A late day that ended before the last 60 hours is looked at too: it can be the fifth day
+  // that gives a usual figure, and the days after it are then short against it.
+  ClientPanel fifth;
+  memset(&fifth, 0, sizeof(fifth));
+  CHECK(addDay(fifth, 2, 829) == 0);
+  CHECK(addDay(fifth, 3, 829) == 0);
+  CHECK(addDay(fifth, 5, 266) == 0);
+  CHECK(addDay(fifth, 6, 266) == 0);
+  CHECK(fifth.strip.usualSunMin() == 0);
+  CHECK(addDay(fifth, 1, 829) == CHANGE_DROP_BEGAN);
+  CHECK(fifth.usualSunMin == 829 && fifth.owed == OWED_DROP && fifth.saidAt == dayEnd(6));
+
+  // A report handled a second time is not looked at again: its day is held, and it begins or
+  // ends nothing, as it did not the first time. So also right after its day ended a dropping
+  // out, when the days held now have a higher usual figure than the one the dropping out was
+  // held against. Days of 5 hours of sun were usual, and the panel dropped out. Its client then
+  // reported only every third day, days of 13.8 hours, so that no two good days ended it. Two
+  // days of 6.7 hours do, and are short against the 13.8 hours usual now: the next day begins
+  // it again, and not the day's report a second time.
+  ClientPanel twice;
+  memset(&twice, 0, sizeof(twice));
+  for (int day = 0; day < 7; ++day) addDay(twice, day, 300);
+  addDay(twice, 7, 100);
+  CHECK(addDay(twice, 8, 100) == CHANGE_DROP_BEGAN && twice.usualSunMin == 300);
+  for (int day = 11; day <= 20; day += 3) CHECK(addDay(twice, day, 829) == 0);
+  CHECK(addDay(twice, 23, 400) == 0);
+  CHECK(addDay(twice, 24, 400) == CHANGE_DROP_ENDED);
+  CHECK(twice.strip.usualSunMin() == 829);
+  CHECK(addDay(twice, 24, 400) == 0);
+  CHECK(twice.usualSunMin == 0 && twice.owed == 0 && twice.status() == STATUS_OK);
+  CHECK(addDay(twice, 25, 400) == CHANGE_DROP_BEGAN && twice.usualSunMin == 829);
 
   // What a late day says of the alarm is not taken, whatever the panel holds: also not by one
   // whose line in the file says less than its days do (no line that the server writes does, and
@@ -6101,30 +6135,42 @@ static void testArrivalsInOrder() {
   const ClientPanel week = clearWeek();
 
   // The file holds a clear week. A short day arrives, and then the short day before it, late.
-  // At a server that holds the week the late day begins nothing: the first of the two was judged
-  // without it, and a day that arrives late is not judged. So it is when the two waited.
+  // At a server that holds the week the late day begins the dropping out: it is looked at as a
+  // new day is. So it is when the two waited.
   Arrivals waiting{};
   waiting.add(dayArrival(kUid, 9, 266));
   waiting.add(dayArrival(kUid, 8, 266));
   ClientPanel late = week;
   takeAll(waiting, kUid, &late);
   CHECK(late.strip.size() == 9 && late.strip.at(7).end == dayEnd(8) && late.strip.at(8).end == dayEnd(9));
-  CHECK(late.usualSunMin == 0 && late.owed == 0 && late.status() == STATUS_OK);
+  CHECK(late.usualSunMin == 829 && late.owed == OWED_DROP && late.status() == STATUS_DROPPING);
   ClientPanel atOnce = week;
   CHECK(addDay(atOnce, 9, 266) == 0);
-  CHECK(addDay(atOnce, 8, 266) == 0);
+  CHECK(addDay(atOnce, 8, 266) == CHANGE_DROP_BEGAN);
   CHECK(samePanel(late, atOnce));
-  // The next day sees both.
-  CHECK(addDay(late, 10, 829) == CHANGE_DROP_BEGAN);
-  // In the order of the days the second of them begins the dropping out: the order they arrived
-  // in is not to be had back from the days.
+  // The order the days arrived in is not to be had back from the days: a dropping out is held
+  // against the usual figure of the days held when it begins. A week of 11.7 to 13.7 hours of
+  // sun, two short days and then a day of 16.7 hours: in the order of the days the second short
+  // day begins it, against the 12.3 hours of the week and the first of them; arriving the other
+  // way round, the first short day begins it, with all of them held (12.5 hours).
+  ClientPanel rising;
+  memset(&rising, 0, sizeof(rising));
+  for (int day = 0; day < 7; ++day) addDay(rising, day, (uint16_t)(700 + 20 * day));
   waiting.clear();
+  waiting.add(dayArrival(kUid, 7, 266));
   waiting.add(dayArrival(kUid, 8, 266));
-  waiting.add(dayArrival(kUid, 9, 266));
-  ClientPanel inOrder = week;
+  waiting.add(dayArrival(kUid, 9, 1000));
+  ClientPanel inOrder = rising;
   takeAll(waiting, kUid, &inOrder);
-  CHECK(inOrder.usualSunMin == 829 && inOrder.owed == OWED_DROP && inOrder.status() == STATUS_DROPPING);
-  CHECK(!samePanel(inOrder, late));
+  CHECK(inOrder.usualSunMin == 740 && inOrder.owed == OWED_DROP && inOrder.status() == STATUS_DROPPING);
+  waiting.clear();
+  waiting.add(dayArrival(kUid, 9, 1000));
+  waiting.add(dayArrival(kUid, 8, 266));
+  waiting.add(dayArrival(kUid, 7, 266));
+  ClientPanel backwards = rising;
+  takeAll(waiting, kUid, &backwards);
+  CHECK(backwards.usualSunMin == 750 && backwards.owed == OWED_DROP && backwards.status() == STATUS_DROPPING);
+  CHECK(!samePanel(inOrder, backwards));
 
   // The file holds a day whose report said the alarm was off, and the alarm note of the same
   // minute, which came after it and said that it is on. The report arrives a second time: its
@@ -7806,16 +7852,16 @@ static void testAttentionTexts() {
   CHECK(strstr(alertText, "in the last day") == nullptr);
   CHECK(strstr(alertText, "usual 13.8 h a day. Cloud") != nullptr);
   {
-    // The dropping out can begin with a day that was not judged: a short day, then the short day
-    // before it (late: it changes nothing by itself), then a day of 11 hours covered. The alert
-    // it then owes says nothing of that day's sun.
+    // The dropping out can begin while the newest day was not judged: a short day, a day of 11
+    // hours covered, then the short day before the first (late). The alert it then owes says
+    // nothing of the newest day's sun.
     ClientPanel late;
     memset(&late, 0, sizeof(late));
     for (int day = 0; day < 7; ++day) addDay(late, day, 829);
     CHECK(addDay(late, 8, 266) == 0);
-    CHECK(addDay(late, 7, 266) == 0);
+    CHECK(addDay(late, 9, 600, 660) == 0);
     CHECK(late.usualSunMin == 0 && late.owed == 0);
-    CHECK(addDay(late, 9, 600, 660) == CHANGE_DROP_BEGAN);
+    CHECK(addDay(late, 7, 266) == CHANGE_DROP_BEGAN);
     CHECK(late.owed == OWED_DROP && !judged(*late.strip.newest()));
     describeDropAlert(late, "Silas", alertText, sizeof(alertText));
     CHECK_TEXT(alertText,
@@ -7826,6 +7872,75 @@ static void testAttentionTexts() {
     CHECK(addDay(late, 10, 250) == 0);
     describeDropAlert(late, "Silas", alertText, sizeof(alertText));
     CHECK(strstr(alertText, "usual 13.8 h a day (4.2 h in the last day). Cloud") != nullptr);
+  }
+  {
+    // An alert that is still owed while later days arrive tells of the last 3 days only while 2
+    // of them are short (the review's twenty-second round). Two good days that ended 72 hours
+    // apart, more than the 60 hours of the last days, do not end the dropping out, and leave no
+    // short day among them: the alert then tells of the earlier days. The next good day ends it.
+    ClientPanel owed;
+    memset(&owed, 0, sizeof(owed));
+    for (int day = 0; day < 7; ++day) addDay(owed, day, 829);
+    addDay(owed, 7, 266);
+    CHECK(addDay(owed, 8, 266) == CHANGE_DROP_BEGAN);
+    CHECK(addDay(owed, 9, 829) == 0);
+    describeDropAlert(owed, "Silas", alertText, sizeof(alertText));
+    CHECK(strstr(alertText, "out. On 2 of the last 3 days it showed sun for less than 60% of the usual 13.8 h a day "
+                            "(13.8 h in the last day). Cloud") != nullptr);
+    CHECK(addDay(owed, 12, 829) == 0);
+    CHECK(owed.status() == STATUS_DROPPING && owed.owed == OWED_DROP);
+    describeDropAlert(owed, "Silas", alertText, sizeof(alertText));
+    CHECK_TEXT(alertText,
+               "Silas: the solar panel is dropping out. Earlier, on 2 of 3 days, it showed sun for less than 60% of "
+               "the usual 13.8 h a day (13.8 h in the last day). Cloud alone should not do this: look for a loose or "
+               "corroded connection, a failing panel or new shade.");
+    CHECK(addDay(owed, 13, 829) == CHANGE_DROP_ENDED && owed.owed == 0);
+    // One short day among them, and a day between that is missing (its report was lost), is not
+    // 2 either.
+    ClientPanel lost;
+    memset(&lost, 0, sizeof(lost));
+    for (int day = 0; day < 7; ++day) addDay(lost, day, 829);
+    addDay(lost, 7, 266);
+    CHECK(addDay(lost, 8, 266) == CHANGE_DROP_BEGAN);
+    CHECK(addDay(lost, 10, 829) == 0);
+    describeDropAlert(lost, "Silas", alertText, sizeof(alertText));
+    CHECK(strstr(alertText, "out. Earlier, on 2 of 3 days, it showed sun for less than 60% of the usual 13.8 h a day "
+                            "(13.8 h in the last day). Cloud") != nullptr);
+    // Nor are days that were not judged: one of them leaves the 2 short days that began it in
+    // the last 60 hours, two do not.
+    ClientPanel unjudged;
+    memset(&unjudged, 0, sizeof(unjudged));
+    for (int day = 0; day < 7; ++day) addDay(unjudged, day, 829);
+    addDay(unjudged, 7, 266);
+    CHECK(addDay(unjudged, 8, 266) == CHANGE_DROP_BEGAN);
+    CHECK(addDay(unjudged, 9, 300, 700) == 0);
+    describeDropAlert(unjudged, "Silas", alertText, sizeof(alertText));
+    CHECK(strstr(alertText, "out. On 2 of the last 3 days it showed sun for less than 60% of the usual 13.8 h a day. "
+                            "Cloud") != nullptr);
+    CHECK(addDay(unjudged, 10, 300, 700) == 0);
+    describeDropAlert(unjudged, "Silas", alertText, sizeof(alertText));
+    CHECK_TEXT(alertText,
+               "Silas: the solar panel is dropping out. Earlier, on 2 of 3 days, it showed sun for less than 60% of "
+               "the usual 13.8 h a day. Cloud alone should not do this: look for a loose or corroded connection, a "
+               "failing panel or new shade.");
+    // The last days are held against the usual figure the dropping out was said against, as the
+    // text names it, and not against the usual figure of the days held now: after a week of short
+    // days that is theirs, against which they are not short.
+    ClientPanel week;
+    memset(&week, 0, sizeof(week));
+    for (int day = 0; day < 7; ++day) addDay(week, day, 829);
+    for (int day = 7; day < 15; ++day) addDay(week, day, 266);
+    CHECK(week.usualSunMin == 829 && week.strip.usualSunMin() == 266 && week.owed == OWED_DROP);
+    describeDropAlert(week, "Silas", alertText, sizeof(alertText));
+    CHECK(strstr(alertText, "out. On 2 of the last 3 days it showed sun for less than 60% of the usual 13.8 h a day "
+                            "(4.4 h in the last day). Cloud") != nullptr);
+    // Days on which the sun cannot have been steady (noSteadySun()) count as short in the text:
+    // they had less than 60% of the usual sun, though they do not begin a dropping out.
+    CHECK(addDay(unjudged, 11, 5) == 0);
+    CHECK(addDay(unjudged, 12, 5) == 0);
+    describeDropAlert(unjudged, "Silas", alertText, sizeof(alertText));
+    CHECK(strstr(alertText, "out. On 2 of the last 3 days it showed sun for less than 60% of the usual 13.8 h a day "
+                            "(0.1 h in the last day). Cloud") != nullptr);
   }
   {
     // With no day at all (never so when an alert is owed) there is no last day to tell of.
@@ -7882,7 +7997,8 @@ static void testAttentionTexts() {
   CHECK(describeAttention(panel, text, sizeof(text)));
   CHECK_TEXT(text, "no steady sun on the solar panel for 31 h");
 
-  // The longest of each fits its buffer.
+  // The longest of each fits its buffer. The alert's is one that tells of the earlier days,
+  // which is a character longer than one of the last 3 days.
   ClientPanel wide;
   memset(&wide, 0, sizeof(wide));
   for (int day = 0; day < 6; ++day) {
@@ -7896,9 +8012,24 @@ static void testAttentionTexts() {
   site[63] = '\0';
   memset(alertText, 0x7F, sizeof(alertText));
   describeDropAlert(wide, site, alertText, sizeof(alertText));
-  CHECK(strnlen(alertText, sizeof(alertText)) == 308);
+  CHECK(strnlen(alertText, sizeof(alertText)) == 309);
+  CHECK(strstr(alertText, "out. Earlier, on 2 of 3 days, it showed") != nullptr);
+  CHECK(strstr(alertText, "usual 24.0 h a day (24.0 h in the last day). Cloud") != nullptr);
   CHECK(strstr(alertText, "new shade.") != nullptr);
   CHECK(plainAscii(alertText));
+  {
+    ClientPanel lastThree;
+    memset(&lastThree, 0, sizeof(lastThree));
+    for (int day = 0; day < 5; ++day) addDay(lastThree, day, 1440);
+    addDay(lastThree, 5, 500);
+    CHECK(addDay(lastThree, 6, 500) == CHANGE_DROP_BEGAN && lastThree.usualSunMin == 1440);
+    CHECK(addDay(lastThree, 7, 1440) == 0);
+    memset(alertText, 0x7F, sizeof(alertText));
+    describeDropAlert(lastThree, site, alertText, sizeof(alertText));
+    CHECK(strnlen(alertText, sizeof(alertText)) == 308);
+    CHECK(strstr(alertText, "out. On 2 of the last 3 days it showed") != nullptr);
+    CHECK(strstr(alertText, "usual 24.0 h a day (24.0 h in the last day). Cloud") != nullptr);
+  }
   wide.addDay(markOf(dayEnd(6), 1440, 0, 2000, 0), 0, &changes);
   CHECK(describeAttention(wide, text, sizeof(text)));
   CHECK(strlen(text) == 67);
@@ -11298,14 +11429,15 @@ static void testLateDaysAndVerdicts() {
   uint16_t changes = 0xFFFF;
   CHECK(panel.addDay(profileDay(4, kHillProfile, 400, 250), 0, &changes, labelOnly(70)));
   CHECK(changes == CHANGE_WEAK_ENDED && panel.verdicts == 0 && panel.owed == 0);
-  // A late day says nothing of the dropping out, which looks at the newest days only. The first
-  // rated power it brings marks the days held up to the newest as days that begin no weak.
+  // A late day is looked at for the dropping out as a new one is: with it held, 2 of the last 3
+  // days are short, and it begins. The first rated power it brings marks the days held up to the
+  // newest as days that begin no weak.
   ClientPanel drop;
   memset(&drop, 0, sizeof(drop));
   for (int day = 0; day < 7; ++day) addProfileDay(drop, day, kHillProfile, 181, 111, 0, 829);
   CHECK(addProfileDay(drop, 9, kHillProfile, 181, 111, 0, 266) == 0);
-  CHECK(addProfileDay(drop, 8, kHillProfile, 181, 111, 70, 266) == 0);
-  CHECK(drop.usualSunMin == 0 && drop.owed == 0 && drop.labelW == 70 && drop.raisedAt == dayEnd(9));
+  CHECK(addProfileDay(drop, 8, kHillProfile, 181, 111, 70, 266) == CHANGE_DROP_BEGAN);
+  CHECK(drop.usualSunMin == 829 && drop.owed == OWED_DROP && drop.labelW == 70 && drop.raisedAt == dayEnd(9));
 
   // A day older than all 14 held is not taken, and changes nothing: not the label either.
   ClientPanel full;

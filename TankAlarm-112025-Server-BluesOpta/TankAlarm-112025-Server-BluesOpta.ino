@@ -1814,11 +1814,11 @@ static const uint8_t PANEL_ESTIMATES_GONE_MAX = MAX_CLIENT_METADATA;
 static char gPanelEstimatesGone[PANEL_ESTIMATES_GONE_MAX][panelday::CLIENT_ID_MAX + 1];
 static uint8_t gPanelEstimatesGoneCount = 0;
 // An alert email about a panel that was not sent (the Notecard did not take it, the contacts file
-// did not open or read, or memory ran short) is owed. It is tried again with each daily report of
-// its client whose panel day the server takes in as it arrives, and in between no sooner than this
-// long after the last try of its client's emails (PanelClient::alertTryMillis). A pass of those
-// retries that cannot send one stops there, and no pass follows for this long after it:
-// gPanelAlertRefused, since gPanelAlertRefusedMillis. See retryOwedPanelAlerts().
+// did not open or read or does not parse, or memory ran short) is owed. It is tried again with each
+// daily report of its client whose panel day the server takes in as it arrives, and in between no
+// sooner than this long after the last try of its client's emails (PanelClient::alertTryMillis). A
+// pass of those retries that cannot send one stops there, and no pass follows for this long after
+// it: gPanelAlertRefused, since gPanelAlertRefusedMillis. See retryOwedPanelAlerts().
 #define PANEL_ALERT_RETRY_MS 300000UL
 // The kinds of alert email that a panel can owe: dropping out, weak, too small, shaded, a battery
 // too big for the panel, a panel that barely keeps up with the site's use, and a battery of few
@@ -15340,16 +15340,17 @@ static int panelOffsetMinutes() {
 
 // The panel's day that a daily report carries, which ended at `end` (panelday::noteTime(): the
 // report's own time, else the note's; 0 when neither is one). When the day begins a dropping out
-// (on 2 of the last 3 days that were judged, in the 60 hours up to the newest, the panel showed
-// sun for less than 60% of what is usual for it: panelday::Strip::lastDays()), when the days'
-// profiles begin to say that the panel looks weak, too small for its site or shaded for part of
-// the day, or when the battery's settings begin to say with the days that the battery looks too
-// big for its panel, that the panel barely keeps up with the site's use or that the battery
-// lasts too few days of it, an email alert goes to the contacts that take them, one for each.
-// It is owed until the Notecard has its note (sendOwedPanelAlerts()). A day that arrives late,
-// or a second time, begins no dropping out; what the profiles and the battery say is read again
-// at every day, a late one too (panelday::ClientPanel::addDay()). While the file of panel days
-// is still to be taken up, the day waits for it (holdPanelArrival()).
+// (on 2 of the last 3 days that were judged, in the 60 hours up to the newest, the panel showed sun
+// for less than 60% of what is usual for it: panelday::Strip::lastDays()), when the days' profiles
+// begin to say that the panel looks weak, too small for its site or shaded for part of the day, or
+// when the battery's settings begin to say with the days that the battery looks too big for its
+// panel, that the panel barely keeps up with the site's use or that the battery lasts too few days
+// of it, an email alert goes to the contacts that take them, one for each. It is owed until the
+// Notecard has its note (sendOwedPanelAlerts()). A day that arrives late is looked at as a new one
+// is, and may begin or end a dropping out; one that arrives a second time begins or ends none. What
+// the profiles and the battery say is read again at every day, a late one too
+// (panelday::ClientPanel::addDay()). While the file of panel days is still to be taken up, the day
+// waits for it (holdPanelArrival()).
 // `report` is the hash of the report's body (panelday::reportHash()), which the server keeps once
 // the day is taken into the table (takePanelArrival()); a day that waits holds it till then.
 // True when the day was taken: into the table of panels, or to wait for the file. A report whose
@@ -17818,9 +17819,9 @@ static void buildEmailMessageId(char *out, size_t outLen) {
 // apart: true when the contacts could not be read (the file did not open or did not read, or
 // there was no memory for it) or do not parse (until a save of the contacts moves the file aside
 // and starts a new one: who opted in is not known before that), the email could not be made for
-// lack of memory, or the Notecard
-// did not take its note (worth another try later); false when there was nothing to send, nobody
-// to send it to, or an email too large for its buffer (which another try would not change).
+// lack of memory, or the Notecard did not take its note (worth another try later); false when
+// there was nothing to send, nobody to send it to, or an email too large for its buffer (which
+// another try would not change).
 // When there is no memory for all of the recipients' addresses, a caller that gives `failed`
 // gets true and no email, and tries again; for a caller that does not, the email goes to the
 // addresses there was memory for. The same goes for the message id alone: a caller that gives

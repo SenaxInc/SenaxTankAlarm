@@ -1859,20 +1859,27 @@ static void testDroppingOut() {
   CHECK(gEmails.size() == 2);
   CHECK_TEXT(fileText().c_str(), fileAfter.c_str());
 
-  // A short day, the short day before it arriving late, and the first of the two a second
-  // time: two of the last three days are short, and no report was the one to begin it. No
-  // alert, until the next day's report.
+  // A short day, then the short day before it arriving late: with it two of the last three days
+  // are short, and its report begins the dropping out (the review's twenty-second round). The
+  // email gives the newest day's sun. The first of the two a second time, and the next day's
+  // report, alert nothing more.
   freshServer();
   for (int d = 0; d < 7; ++d) dailyReport(kSilas, "Silas", kDay0 + (uint32_t)d * kDaySec, 829);
   dailyReport(kSilas, "Silas", kDay0 + 9UL * kDaySec, 266);
-  dailyReport(kSilas, "Silas", kDay0 + 8UL * kDaySec, 250);
-  dailyReport(kSilas, "Silas", kDay0 + 9UL * kDaySec, 266);
   CHECK(gEmails.empty());
-  CHECK(panelOf(kSilas).usualSunMin == 0 && panelOf(kSilas).strip.size() == 9);
-  CHECK(!logHas("is dropping out", "warn"));
+  gLog.clear();
+  dailyReport(kSilas, "Silas", kDay0 + 8UL * kDaySec, 250);
+  CHECK(gEmails.size() == 1);
+  CHECK(panelOf(kSilas).usualSunMin == 829 && panelOf(kSilas).owed == 0 && panelOf(kSilas).strip.size() == 9);
+  CHECK(logHas("Solar panel of dev:860000000000001 is dropping out", "warn"));
+  CHECK_TEXT(gEmails.empty() ? "" : gEmails[0].message,
+             "Silas: the solar panel is dropping out. On 2 of the last 3 days it showed sun for less than 60% of the "
+             "usual 13.8 h a day (4.4 h in the last day). Cloud alone should not do this: look for a loose or "
+             "corroded connection, a failing panel or new shade.");
+  dailyReport(kSilas, "Silas", kDay0 + 9UL * kDaySec, 266);
   dailyReport(kSilas, "Silas", kDay0 + 10UL * kDaySec, 829);
   CHECK(gEmails.size() == 1);
-  CHECK(panelOf(kSilas).usualSunMin == 829);
+  CHECK(panelOf(kSilas).usualSunMin == 829 && panelOf(kSilas).owed == 0);
 
   // The alert names the report's site, else the config's, else a sensor's (also when the
   // config has none), else the client.
@@ -1978,6 +1985,29 @@ static void testOwedAlertEmail() {
   dailyReport(kSilas, "Silas", kDay0 + 9UL * kDaySec, 240);
   CHECK(gCardRequests == 5 && gEmails.size() == 1 && gWrites == writes + 2);
   CHECK(gLiveJ == 0);
+
+  // An email still owed while later days arrive (the review's twenty-second round). A good day,
+  // and another 72 hours later, more than the 60 hours of the last days: they do not end the
+  // dropping out, and leave no short day among the last days. The email that goes out then tells
+  // of the earlier days that began it.
+  freshServer();
+  for (int d = 0; d < 7; ++d) dailyReport(kSilas, "Silas", kDay0 + (uint32_t)d * kDaySec, 829);
+  dailyReport(kSilas, "Silas", kDay0 + 7UL * kDaySec, 266);
+  gCardReplies = {CARD_ERR, CARD_ERR};
+  dailyReport(kSilas, "Silas", kDay0 + 8UL * kDaySec, 250);
+  CHECK(gEmails.empty() && panelOf(kSilas).owed == panelday::OWED_DROP);
+  gCardReplies = {CARD_ERR, CARD_ERR};
+  dailyReport(kSilas, "Silas", kDay0 + 9UL * kDaySec, 829);
+  CHECK(gCardRequests == 4 && gEmails.empty() && panelOf(kSilas).owed == panelday::OWED_DROP);
+  dailyReport(kSilas, "Silas", kDay0 + 12UL * kDaySec, 829);
+  CHECK(gCardRequests == 5 && gEmails.size() == 1);
+  CHECK(panelOf(kSilas).owed == 0 && panelOf(kSilas).usualSunMin == 829);
+  CHECK_TEXT(gEmails.empty() ? "" : gEmails[0].message,
+             "Silas: the solar panel is dropping out. Earlier, on 2 of 3 days, it showed sun for less than 60% of the "
+             "usual 13.8 h a day (13.8 h in the last day). Cloud alone should not do this: look for a loose or "
+             "corroded connection, a failing panel or new shade.");
+  dailyReport(kSilas, "Silas", kDay0 + 13UL * kDaySec, 829);
+  CHECK(panelOf(kSilas).usualSunMin == 0 && gEmails.size() == 1);
 
   // One refusal: the email alert's own second try sends it, and nothing is owed.
   freshServer();
@@ -6022,10 +6052,10 @@ static void testLateReadAsFirst() {
   for (int d = 0; d < 7; ++d) dailyReport(kSilas, "Silas", kDay0 + (uint32_t)d * kDaySec, 829);
   const std::string week = fileText();
 
-  // The day after next arrives, short, and then the day before it, short as well and late. A
-  // late day begins nothing: the dropping out begins with the next new day. (Taken into a table
-  // without the week and put together with it afterwards, the two came out in the order of
-  // their days, and the later of them began it.)
+  // The day after next arrives, short, and then the day before it, short as well and late. The
+  // late day is looked at as a new one is (the review's twenty-second round): with it two of the
+  // last three days are short, and the dropping out begins, at either server. The next day's
+  // report tells nothing more.
   {
     const Notes lateDay = {
         [=] { dailyReport(kSilas, "Silas", day8, 250); },
@@ -6034,10 +6064,11 @@ static void testLateReadAsFirst() {
     Outcome got[2];
     for (int late = 0; late < 2; ++late) {
       got[late] = serverAfter(week, lateDay, late == 1);
-      CHECK(got[late].emails == 0);
-      CHECK(panelOf(kSilas).strip.size() == 9 && panelOf(kSilas).usualSunMin == 0);
-      CHECK(pageJson(kSilas).find("\"st\":\"drop\"") == std::string::npos);
-      CHECK(fileText().find(",\"pd\":[2,0,0,1797062400,0,") != std::string::npos);
+      CHECK(got[late].emails == 1);
+      CHECK(panelOf(kSilas).strip.size() == 9 && panelOf(kSilas).usualSunMin == 829);
+      CHECK(pageJson(kSilas).find("\"st\":\"drop\"") != std::string::npos);
+      CHECK(fileText().find(",\"pd\":[2,829,0,1797062400,0,") != std::string::npos);
+      CHECK(gEmails.size() == 1 && gEmails[0].message.find("(4.2 h in the last day)") != std::string::npos);
       dailyReport(kSilas, "Silas", day9, 240);
       CHECK(gEmails.size() == 1 && panelOf(kSilas).usualSunMin == 829 && panelOf(kSilas).owed == 0);
     }
