@@ -52,9 +52,16 @@
 //    leaves out values of another: `> 0.0f` every place west of Greenwich, `> 0` a report of
 //    zero bars;
 //  - under a condition, a field's write is known when the condition asks whether that field
-//    itself is set (what is not set needs no write), or the field that is named below as the
-//    one it is saved with, and not after an `else`. So the alarm state's write fails under
-//    `if (rec.sensorMa > 0.0f)`, where it would be left out while no reading is known;
+//    itself is set (what is not set needs no write), or for the fields that are named below
+//    as what it is saved with, and not after an `else`. So the alarm state's write fails
+//    under `if (rec.sensorMa > 0.0f)`, where it would be left out while no reading is known;
+//  - where a field is saved with several others, the condition asks for each of them. A
+//    client's place is known while its latitude or its longitude is not 0, so the place's
+//    time is saved with both: under `if (meta.latitude != 0.0f)` alone it would be left out
+//    for a place on the equator. And one condition around such a write asks for just the
+//    fields that are named. Where each asks for more, the sketch and the list below do not
+//    say the same of the field: with a list that names too little, a condition that later
+//    left the unnamed field out would pass;
 //  - a field that only a condition names is saved when the condition is that field alone,
 //    `if (rec.field)`, and a write is done whenever it holds, under no further condition and
 //    not after its `else`: a flag, which that write tells of.
@@ -86,7 +93,9 @@
 // whether a restart reads back what was saved is not its question, nor whether a field that
 // was left unwritten because it was not set comes back as not set. What a field holds while
 // it is not set is said below by a person, as the readings are: the test holds each
-// condition to that, and cannot tell whether it was said rightly. And it does not ask how
+// condition to that, and cannot tell whether it was said rightly. What a field is saved
+// with is said by a person too: the test holds that list and the sketch's conditions to
+// each other, and cannot tell when both are wrong in the same way. And it does not ask how
 // ArduinoJson spells a number: a `double` is written with nine decimal places at most, and
 // with six when a `float` holds its value exactly.
 //
@@ -183,34 +192,42 @@ static const char *const kMetadataReadings[] = {
 // the field below: the one that decides its write as well.
 static const char *const kMetadataKnownOrNot[] = {"vinVoltage", "signalBars"};
 
-// Fields that are saved only together with another one. Their writes stand under a condition
-// that asks whether that other field is set, and not whether they are themselves: a time's
+// Fields that are saved only together with something else. Their writes stand under a
+// condition that asks whether that is set, and not whether they are themselves: a time's
 // value, a count since that time, the parts of one report mean something only then. Under
 // any other condition a field that the test counts as saved could stay unwritten while it
-// is set, so each such pair is named: the field, and the one it is saved with.
+// is set, so each such field is named with what it is saved with: one field, or several
+// where the thing they make up is known while any one of them is set. A client's place is
+// known while its latitude or its longitude is not 0, so the place's time is saved with
+// both: under a condition that asks for the latitude alone, the time of a place on the
+// equator would be left out.
+// The sketch and this list have to say the same. A condition around such a write asks for
+// every field that is named here, and one of the conditions for just these. Where the
+// sketch's condition asks for more, a list that names too little would go unnoticed, and
+// with it a later condition that leaves the unnamed field out.
 struct SavedWith {
   const char *field;
-  const char *with;
+  std::vector<const char *> with;
 };
 static const SavedWith kRegistrySavedWith[] = {
-  {"previousValue", "previousLevelEpoch"},          // the earlier level, with its time
-  {"smsAlertsInLastHour", "lastSmsAlertEpoch"},     // the SMS count of the hour that began then
+  {"previousValue", {"previousLevelEpoch"}},          // the earlier level, with its time
+  {"smsAlertsInLastHour", {"lastSmsAlertEpoch"}},     // the SMS count of the hour that began then
 };
 static const SavedWith kMetadataSavedWith[] = {
-  {"vinVoltageEpoch", "vinVoltage"},                // the supply voltage's time
-  {"locationEpoch", "latitude"},                    // since when the client is at its place
-  {"nwsGridOffice", "nwsGridValid"},                // the weather grid's parts
-  {"nwsGridX", "nwsGridValid"},
-  {"nwsGridY", "nwsGridValid"},
-  {"otaStateEpoch", "otaState"},                    // an update's state: its time, detail and tries
-  {"otaDetail", "otaState"},
-  {"otaAttempts", "otaState"},
-  {"signalRssi", "signalBars"},                     // one signal report
-  {"signalRsrp", "signalBars"},
-  {"signalRsrq", "signalBars"},
-  {"signalRat", "signalBars"},
-  {"signalEpoch", "signalBars"},
-  {"lastSystemAlarmEpoch", "lastSystemAlarmType"},  // the last system alarm's time
+  {"vinVoltageEpoch", {"vinVoltage"}},                // the supply voltage's time
+  {"locationEpoch", {"latitude", "longitude"}},       // since when the client is at its place
+  {"nwsGridOffice", {"nwsGridValid"}},                // the weather grid's parts
+  {"nwsGridX", {"nwsGridValid"}},
+  {"nwsGridY", {"nwsGridValid"}},
+  {"otaStateEpoch", {"otaState"}},                    // an update's state: its time, detail and tries
+  {"otaDetail", {"otaState"}},
+  {"otaAttempts", {"otaState"}},
+  {"signalRssi", {"signalBars"}},                     // one signal report
+  {"signalRsrp", {"signalBars"}},
+  {"signalRsrq", {"signalBars"}},
+  {"signalRat", {"signalBars"}},
+  {"signalEpoch", {"signalBars"}},
+  {"lastSystemAlarmEpoch", {"lastSystemAlarmType"}},  // the last system alarm's time
 };
 
 // How a condition around a write asks whether a field is set: for each field one question
@@ -279,7 +296,7 @@ struct SavedFile {
   const char *waitsFor;      // how long a reading of this file may wait
   std::set<std::string> readings;
   std::set<std::string> knownOrNot;              // what the hash reads only as known or not
-  std::map<std::string, std::string> savedWith;  // a field, and the one it is saved with
+  std::map<std::string, std::set<std::string>> savedWith;  // a field, and what it is saved with
   std::map<std::string, SetTest> setTests;       // a field, and how it is asked whether it is set
   std::set<std::string> inSeconds;               // the times that are saved in whole seconds
 };
@@ -289,10 +306,12 @@ template <size_t R, size_t W, size_t T, size_t S>
 static void knownFields(SavedFile &file, const char *const (&readings)[R], const SavedWith (&savedWith)[W],
                         const SetTest (&setTests)[T], const char *const (&inSeconds)[S]) {
   file.readings = std::set<std::string>(readings, readings + R);
-  for (const SavedWith &pair : savedWith) {
-    check(file.savedWith.count(pair.field) == 0, "flash_save_fields_test.cpp names two fields that %s.%s is saved with",
-          file.var, pair.field);
-    file.savedWith[pair.field] = pair.with;
+  for (const SavedWith &named : savedWith) {
+    check(file.savedWith.count(named.field) == 0, "flash_save_fields_test.cpp names twice what %s.%s is saved with",
+          file.var, named.field);
+    // With nothing named, every condition would ask for all of it
+    check(!named.with.empty(), "flash_save_fields_test.cpp names nothing that %s.%s is saved with", file.var, named.field);
+    file.savedWith[named.field] = std::set<std::string>(named.with.begin(), named.with.end());
   }
   for (const SetTest &test : setTests) {
     check(file.setTests.count(test.field) == 0, "flash_save_fields_test.cpp names two questions for whether %s.%s is set",
@@ -802,11 +821,12 @@ static std::set<std::string> setOf(const char *const (&names)[N]) {
   return std::set<std::string>(names, names + N);
 }
 
-static std::string listed(const std::set<std::string> &names) {
+// The names with commas between them, each with `before` in front of it
+static std::string listed(const std::set<std::string> &names, const std::string &before = "") {
   std::string out;
   for (const std::string &name : names) {
     if (!out.empty()) out += ", ";
-    out += name;
+    out += before + name;
   }
   return out;
 }
@@ -1261,11 +1281,16 @@ static int readSaveStatement(const SavedFile &file, const std::vector<Token> &t,
   return 1;
 }
 
-// Whether `field` is saved whenever it is set, at a place under conditions: each of them
-// has to ask whether the field itself is set, or the one it is saved with, so that what is
-// set is written, and nothing may come after an `else`. Says what is wrong when it is not
-// so. `how` is what stands there: "writes" for a write of the field's value, "saves the
-// flag" for the condition that is the flag alone.
+// Whether `field` is saved whenever it is set, at a place under conditions. Each of them has
+// to ask whether the field itself is set, or for every field that it is saved with (it
+// means something while any one of those is set), so that what is set is written, and
+// nothing may come after an `else`. And where a condition counts by what the field is saved
+// with, one of the conditions around the place asks for just those fields. Where each asks
+// for more, the sketch writes the field while none of them is set: it and the list of this
+// test do not say the same of the field, and a list that names too little would let pass a
+// condition that leaves the unnamed field out. Says what is wrong when it is not so. `how`
+// is what stands there: "writes" for a write of the field's value, "saves the flag" for the
+// condition that is the flag alone.
 static bool heldAtItsPlace(const SavedFile &file, const std::vector<Token> &t, const SaveRead &read, const char *how,
                            const std::string &field, const Place &place, int line) {
   check(!place.afterElse,
@@ -1274,27 +1299,77 @@ static bool heldAtItsPlace(const SavedFile &file, const std::vector<Token> &t, c
         "Write the field another way, or teach flash_save_fields_test.cpp what that form saves.",
         file.saveFunction, how, file.var, field.c_str(), line);
   if (place.afterElse) return false;
+  const std::string var = file.var;
+  static const std::set<std::string> kNothing;
   const auto with = file.savedWith.find(field);
+  const bool named = with != file.savedWith.end();
+  const std::set<std::string> &group = named ? with->second : kNothing;  // what the field is saved with
+  const std::string namedAs = listed(group, var + ".");
   bool held = true;
+  bool justThose = false;                            // a condition asks for what the field is saved with, and no more
+  std::vector<const SaveRead::Condition *> forMore;  // the conditions that ask for that, and for other fields
   for (const size_t n : place.under) {
     const SaveRead::Condition &c = read.conditions[n];
     if (!c.known) {
       held = false;  // what it asks was not read, and that was said
       continue;
     }
-    const bool asks = c.fields.count(field) == 1 || (with != file.savedWith.end() && c.fields.count(with->second) == 1);
-    check(asks,
+    const bool itself = c.fields.count(field) == 1;
+    std::set<std::string> leftOut;  // of what the field is saved with
+    for (const std::string &other : group) {
+      if (c.fields.count(other) == 0) leftOut.insert(other);
+    }
+    const bool together = named && leftOut.empty();
+    const std::string partly = !named ? ""
+                                      : ", nor for all that flash_save_fields_test.cpp names as saved with it (" + namedAs +
+                                            "): it leaves out " + listed(leftOut, var + ".");
+    check(itself || together,
           "%s() %s %s.%s only while `if(%s)` holds, in line %d (the condition is in line %d), and that "
-          "condition does not ask whether %s.%s is set. This test counts the field as saved, and it would "
+          "condition does not ask whether %s.%s is set%s. This test counts the field as saved, and it would "
           "stay unwritten while it is set.\n  Under a condition the test knows a field's write when the "
-          "condition asks whether that field itself is set (what is not set needs no write), or the field "
-          "that flash_save_fields_test.cpp names as the one it is saved with. If %s.%s means something only "
-          "together with a field that the condition asks for, name the two there. If not, take it out of "
-          "the condition.",
+          "condition asks whether that field itself is set (what is not set needs no write), or for every "
+          "field that flash_save_fields_test.cpp names as saved with it. The field means something while "
+          "any one of those is set, so a condition that leaves one out leaves the write undone while that "
+          "one alone is set: one that asks for a place's latitude alone leaves out the time of a place on "
+          "the equator. If %s.%s means something only together with what the condition asks for, name that "
+          "there. If not, take it out of the condition.",
           file.saveFunction, how, file.var, field.c_str(), joined(t, c.begin, c.end).c_str(), line, c.line, file.var,
-          field.c_str(), file.var, field.c_str());
-    if (!asks) held = false;
+          field.c_str(), partly.c_str(), file.var, field.c_str());
+    if (!itself && !together) {
+      held = false;
+      continue;
+    }
+    if (itself) continue;
+    if (c.fields == group) {
+      justThose = true;
+    } else {
+      forMore.push_back(&c);
+    }
   }
+  // The sketch and the list say the same: one condition asks for just what is named
+  std::string more;  // what the conditions ask for beyond that, where none asks for just that
+  if (!justThose) {
+    for (const SaveRead::Condition *c : forMore) {
+      std::set<std::string> beyond;
+      for (const std::string &asked : c->fields) {
+        if (group.count(asked) == 0) beyond.insert(asked);
+      }
+      if (!more.empty()) more += ", and ";
+      more += "`if(" + joined(t, c->begin, c->end) + ")` in line " + std::to_string(c->line) + " asks for " +
+              listed(beyond, var + ".") + " as well";
+    }
+  }
+  check(more.empty(),
+        "%s() %s %s.%s under a condition that asks for more than flash_save_fields_test.cpp names as saved "
+        "with that field (%s), in line %d: %s. No condition around it asks for just what is named, so the "
+        "sketch and the test do not say the same of %s.%s, and the test cannot tell which is right.\n  If "
+        "the field means something while one of those other fields alone is set, name that one as saved "
+        "with it too: a condition that later leaves it out then fails, as one that asks for a place's "
+        "latitude alone has to for the place's time. If it does not, put it under a condition that asks "
+        "for %s alone.",
+        file.saveFunction, how, file.var, field.c_str(), namedAs.c_str(), line, more.c_str(), file.var, field.c_str(),
+        namedAs.c_str());
+  if (!more.empty()) held = false;
   return held;
 }
 
@@ -1568,9 +1643,10 @@ static bool checkFile(const std::string &sketch, const SavedFile &file, FieldSet
 // A small model of a record, its hash and its save function, with every form the reading
 // knows: fields read by their value, two read as known or not (volts, bars), one saved as a
 // flag by a condition alone (removalPending), readings (level, voltsEpoch), a place whose
-// two parts are saved while either is set, members that are not saved, one of which only a
-// comment and a message name, and code around the loop. As it stands the reading has to
-// pass it. Each case below changes it in one place.
+// two parts are saved while either is set, and the place's time with them (placeEpoch,
+// which is saved with both parts), members that are not saved, one of which only a comment
+// and a message name, and code around the loop. As it stands the reading has to pass it.
+// Each case below changes it in one place.
 static const char kModelSketch[] = R"MODEL(
 struct ModelRecord {
   char clientUid[48];
@@ -1582,6 +1658,7 @@ struct ModelRecord {
   double voltsEpoch;
   float latitude;        // 0 at both: no place known. Below zero south of the equator
   float longitude;       // and west of Greenwich
+  double placeEpoch;     // since when it is there: a reading, saved with the place
   int8_t bars;           // -1: not known. 0 bars is a report
   bool removalPending;   // saved by a condition alone
   bool muted;            // not saved
@@ -1634,6 +1711,7 @@ static void saveModel() {
     if (rec.latitude != 0.0f || rec.longitude != 0.0f) {
       obj["lat"] = rec.latitude;
       obj["lon"] = rec.longitude;
+      obj["pe"] = (uint32_t)rec.placeEpoch;
     }
     if (rec.bars >= 0) obj["b"] = rec.bars;
   }
@@ -1644,11 +1722,12 @@ static void saveModel() {
 )MODEL";
 
 // What the test knows of the model's fields, as of the sketch's above
-static const char *const kModelReadings[] = {"level", "voltsEpoch", "readingEpoch", "removalEpoch"};
+static const char *const kModelReadings[] = {"level", "voltsEpoch", "placeEpoch", "readingEpoch", "removalEpoch"};
 static const char *const kModelKnownOrNot[] = {"volts", "bars"};
 static const SavedWith kModelSavedWith[] = {
-  {"voltsEpoch", "volts"},
-  {"removalEpoch", "removalPending"},
+  {"voltsEpoch", {"volts"}},
+  {"placeEpoch", {"latitude", "longitude"}},  // a place is known while either part is not 0
+  {"removalEpoch", {"removalPending"}},
 };
 static const SetTest kModelSetTests[] = {
   {"label", "[0]!='\\0'", "an empty text"},
@@ -1665,11 +1744,11 @@ static const SetTest kModelSetTests[] = {
   {"muted", "", "false"},
   {"readingEpoch", ">0.0", "0: no time"},
 };
-static const char *const kModelInSeconds[] = {"voltsEpoch", "removalEpoch", "readingEpoch"};
+static const char *const kModelInSeconds[] = {"voltsEpoch", "placeEpoch", "removalEpoch", "readingEpoch"};
 
 // What the reading has to take from the model as it stands
-static const char *const kModelSaved[] = {"clientUid", "label",     "level",    "alarmActive", "volts",
-                                          "voltsEpoch", "latitude", "longitude", "bars",       "removalPending"};
+static const char *const kModelSaved[] = {"clientUid",  "label",    "level",     "alarmActive", "volts",         "voltsEpoch",
+                                          "latitude",   "longitude", "placeEpoch", "bars",        "removalPending"};
 static const char *const kModelHashed[] = {"clientUid", "label", "alarmActive", "volts", "latitude", "longitude", "bars",
                                            "removalPending"};
 
@@ -1690,7 +1769,7 @@ static const OwnCase kOwnCases[] = {
    "modelKeyHash() has a statement in its loop that this test does not read"},
   {"a second skip after a block comment over two lines, told with its line", "obj[\"l\"] = rec.level;",
    "/* the level,\n       as it was reported */\n    if (rec.kind == 1) continue;\n    obj[\"l\"] = rec.level;",
-   "saveModel() has a statement in its loop that this test does not read, in line 54: `continue;`"},
+   "saveModel() has a statement in its loop that this test does not read, in line 55: `continue;`"},
   {"a second skip in the save function", "obj[\"c\"] = rec.clientUid;",
    "if (rec.kind == 1) continue;\n    obj[\"c\"] = rec.clientUid;",
    "saveModel() has a statement in its loop that this test does not read"},
@@ -1732,14 +1811,14 @@ static const OwnCase kOwnCases[] = {
   {"another record's field in the hash", "h.text(rec.label);", "h.text(spare.label);",
    "modelKeyHash() has a statement in its loop that this test does not read"},
   {"a text read with h.flag(), which keeps only whether it is set", "h.text(rec.label);", "h.flag(rec.label);",
-   "modelKeyHash() reads rec.label with h.flag(), in line 27, which keeps only whether a value is set, and "
+   "modelKeyHash() reads rec.label with h.flag(), in line 28, which keeps only whether a value is set, and "
    "`struct ModelRecord` does not declare label as a `bool`"},
   {"a flag that became an array", "bool removalPending;", "bool removalPending[2];",
    "modelKeyHash() reads rec.removalPending with h.flag()"},
   {"a flag that became an array, between two flags in one line", "bool alarmActive;", "bool spare, alarmActive[2], last;",
    "modelKeyHash() reads rec.alarmActive with h.flag()"},
   {"a member that keeps its value somewhere else, read by its own bytes", "float latitude;", "String latitude;",
-   "modelKeyHash() reads rec.latitude with h.number(), in line 30, which reads the bytes of the member itself, and "
+   "modelKeyHash() reads rec.latitude with h.number(), in line 31, which reads the bytes of the member itself, and "
    "`struct ModelRecord` does not declare latitude as a number"},
   {"a pointer, read by its own bytes", "float latitude;", "const float *latitude;",
    "modelKeyHash() reads rec.latitude with h.number()"},
@@ -1775,7 +1854,7 @@ static const OwnCase kOwnCases[] = {
    "saveModel() writes obj[\"n\"] a second time"},
   // A write's value that is not the field's value, or not only that
   {"a field named only inside sizeof", "obj[\"a\"] = rec.alarmActive;", "obj[\"a\"] = sizeof(rec.alarmActive);",
-   "saveModel() writes obj[\"a\"] with a value that this test does not read, in line 53: `sizeof(rec.alarmActive)`\n"},
+   "saveModel() writes obj[\"a\"] with a value that this test does not read, in line 54: `sizeof(rec.alarmActive)`\n"},
   {"a field before a comma in parentheses, whose value is thrown away", "obj[\"a\"] = rec.alarmActive;",
    "obj[\"a\"] = (rec.alarmActive, false);", "saveModel() writes obj[\"a\"] with a value that this test does not read"},
   {"a field that only chooses between two constants", "obj[\"a\"] = rec.alarmActive;", "obj[\"a\"] = rec.alarmActive ? 1 : 1;",
@@ -1803,22 +1882,22 @@ static const OwnCase kOwnCases[] = {
   // A form that is known for one field, used for another
   {"a field that the hash reads, written through the cast for times", "obj[\"a\"] = rec.alarmActive;",
    "obj[\"a\"] = (uint32_t)rec.alarmActive;",
-   "saveModel() writes obj[\"a\"] as `(uint32_t)rec.alarmActive`, in line 53, and this test does not name rec.alarmActive as a "
+   "saveModel() writes obj[\"a\"] as `(uint32_t)rec.alarmActive`, in line 54, and this test does not name rec.alarmActive as a "
    "time"},
   {"a level written through the cast for times, which keeps 12 of 12.7", "obj[\"l\"] = rec.level;",
    "obj[\"l\"] = (uint32_t)rec.level;",
-   "saveModel() writes obj[\"l\"] as `(uint32_t)rec.level`, in line 52, and this test does not name rec.level as a time"},
+   "saveModel() writes obj[\"l\"] as `(uint32_t)rec.level`, in line 53, and this test does not name rec.level as a time"},
   {"a time written without its cast", "obj[\"ve\"] = (uint32_t)rec.voltsEpoch;", "obj[\"ve\"] = rec.voltsEpoch;",
-   "saveModel() writes obj[\"ve\"] as `rec.voltsEpoch`, in line 56, and this test names rec.voltsEpoch as a time"},
+   "saveModel() writes obj[\"ve\"] as `rec.voltsEpoch`, in line 57, and this test names rec.voltsEpoch as a time"},
   {"an array of bytes written as it is, which ArduinoJson writes as a text up to the first zero byte", "float level;",
    "uint8_t level[4];",
-   "saveModel() writes obj[\"l\"] as `rec.level`, in line 52, and `struct ModelRecord` does not declare level as one number"},
+   "saveModel() writes obj[\"l\"] as `rec.level`, in line 53, and `struct ModelRecord` does not declare level as one number"},
   {"a text that became an array of texts, written as it is", "char label[24];", "char label[2][24];",
-   "saveModel() writes obj[\"n\"] as `rec.label`, in line 51, and `struct ModelRecord` does not declare label as one number"},
+   "saveModel() writes obj[\"n\"] as `rec.label`, in line 52, and `struct ModelRecord` does not declare label as one number"},
   {"an array of flags written as it is, of which one value is written", "bool alarmActive;", "bool spare, alarmActive[2];",
    "saveModel() writes obj[\"a\"] as `rec.alarmActive`"},
   {"a time that became an array, written through the cast: its address", "double voltsEpoch;", "double voltsEpoch[2];",
-   "saveModel() writes obj[\"ve\"] as `(uint32_t)rec.voltsEpoch`, in line 56, and `struct ModelRecord` does not declare "
+   "saveModel() writes obj[\"ve\"] as `(uint32_t)rec.voltsEpoch`, in line 57, and `struct ModelRecord` does not declare "
    "voltsEpoch as one number"},
   {"a time that became a text, written through the cast: its address", "double voltsEpoch;", "char voltsEpoch[8];",
    "saveModel() writes obj[\"ve\"] as `(uint32_t)rec.voltsEpoch`"},
@@ -1833,7 +1912,7 @@ static const OwnCase kOwnCases[] = {
    "It asks `rec.longitude>0.0f`, and the question whether rec.longitude is set is `rec.longitude!=0.0f`. While it is not "
    "set, the field holds 0, and the latitude too: no place is known. West of Greenwich it is below zero."},
   {"the place's block asks `> 0.0f` of the longitude", "|| rec.longitude != 0.0f) {", "|| rec.longitude > 0.0f) {",
-   "saveModel() has a condition that this test does not read, in line 61: "
+   "saveModel() has a condition that this test does not read, in line 62: "
    "`if(rec.latitude!=0.0f||rec.longitude>0.0f)`\n  It asks `rec.longitude>0.0f`, and the question whether rec.longitude is "
    "set is `rec.longitude!=0.0f`."},
   {"the place's block asks `> 0.0f` of the latitude, which leaves out every place south of the equator",
@@ -1869,7 +1948,9 @@ static const OwnCase kOwnCases[] = {
    "Its part `!rec.removalPending` does not begin with a field of the record, as `rec.field`."},
   {"a field that is saved with another, under a third one's condition", "      obj[\"ve\"] = (uint32_t)rec.voltsEpoch;\n    }",
    "    }\n    if (rec.level > 0.0f) obj[\"ve\"] = (uint32_t)rec.voltsEpoch;",
-   "saveModel() writes rec.voltsEpoch only while `if(rec.level>0.0f)` holds"},
+   "saveModel() writes rec.voltsEpoch only while `if(rec.level>0.0f)` holds, in line 58 (the condition is in line 58), and "
+   "that condition does not ask whether rec.voltsEpoch is set, nor for all that flash_save_fields_test.cpp names as saved "
+   "with it (rec.volts): it leaves out rec.volts. This test counts"},
   {"inside a field's own condition, a second one that asks for another field", "obj[\"v\"] = rec.volts;",
    "if (rec.alarmActive) obj[\"v\"] = rec.volts;", "saveModel() writes rec.volts only while `if(rec.alarmActive)` holds"},
   {"a field's own condition inside one that asks for another field", "if (rec.label[0] != '\\0') obj[\"n\"] = rec.label;",
@@ -1883,6 +1964,61 @@ static const OwnCase kOwnCases[] = {
    "      obj[\"ve\"] = (uint32_t)rec.voltsEpoch;\n    }\n    if (rec.removalPending) {",
    "      obj[\"ve\"] = (uint32_t)rec.voltsEpoch;\n    } else if (rec.removalPending) {",
    "saveModel() saves the flag rec.removalPending after an `else`"},
+  // A field that is saved with two others, which make up one thing that is known while either
+  // is set: a condition that leaves one of the two out
+  {"a place's time under the latitude's question alone, inside the place's block: left out for a place on the equator",
+   "      obj[\"pe\"] = (uint32_t)rec.placeEpoch;", "      if (rec.latitude != 0.0f) obj[\"pe\"] = (uint32_t)rec.placeEpoch;",
+   "saveModel() writes rec.placeEpoch only while `if(rec.latitude!=0.0f)` holds, in line 65 (the condition is in line 65), "
+   "and that condition does not ask whether rec.placeEpoch is set, nor for all that flash_save_fields_test.cpp names as "
+   "saved with it (rec.latitude, rec.longitude): it leaves out rec.longitude. This test counts"},
+  {"a place's time under the longitude's question alone: left out for a place on the meridian of Greenwich",
+   "      obj[\"pe\"] = (uint32_t)rec.placeEpoch;", "      if (rec.longitude != 0.0f) obj[\"pe\"] = (uint32_t)rec.placeEpoch;",
+   "saveModel() writes rec.placeEpoch only while `if(rec.longitude!=0.0f)` holds, in line 65 (the condition is in line 65), "
+   "and that condition does not ask whether rec.placeEpoch is set, nor for all that flash_save_fields_test.cpp names as "
+   "saved with it (rec.latitude, rec.longitude): it leaves out rec.latitude. This test counts"},
+  {"a place's time in a block of its own, which asks for the latitude alone", "      obj[\"pe\"] = (uint32_t)rec.placeEpoch;\n    }",
+   "    }\n    if (rec.latitude != 0.0f) obj[\"pe\"] = (uint32_t)rec.placeEpoch;",
+   "saveModel() writes rec.placeEpoch only while `if(rec.latitude!=0.0f)` holds, in line 66 (the condition is in line 66), "
+   "and that condition does not ask whether rec.placeEpoch is set, nor for all that"},
+  {"the place's block asks for the latitude alone: the longitude is left out on the equator",
+   "if (rec.latitude != 0.0f || rec.longitude != 0.0f) {", "if (rec.latitude != 0.0f) {",
+   "saveModel() writes rec.longitude only while `if(rec.latitude!=0.0f)` holds, in line 64 (the condition is in line 62), "
+   "and that condition does not ask whether rec.longitude is set. This test counts"},
+  {"the place's block asks for the latitude alone: the place's time is left out with the longitude",
+   "if (rec.latitude != 0.0f || rec.longitude != 0.0f) {", "if (rec.latitude != 0.0f) {",
+   "saveModel() writes rec.placeEpoch only while `if(rec.latitude!=0.0f)` holds, in line 65 (the condition is in line 62), "
+   "and that condition does not ask whether rec.placeEpoch is set, nor for all that"},
+  {"a place's time under a condition that asks for the latitude and for a field that is no part of the place",
+   "      obj[\"pe\"] = (uint32_t)rec.placeEpoch;",
+   "      if (rec.latitude != 0.0f || rec.volts > 0.0f) obj[\"pe\"] = (uint32_t)rec.placeEpoch;",
+   "saveModel() writes rec.placeEpoch only while `if(rec.latitude!=0.0f||rec.volts>0.0f)` holds, in line 65 (the condition "
+   "is in line 65), and that condition does not ask whether rec.placeEpoch is set, nor for all that "
+   "flash_save_fields_test.cpp names as saved with it (rec.latitude, rec.longitude): it leaves out rec.longitude."},
+  // A condition that asks for more than what the field under it is saved with, and none that
+  // asks for just that: the model and the list no longer say the same of the field
+  {"a block's condition that asks for a second field as well, around a field that is saved with the first alone",
+   "if (rec.volts > 0.0f) {", "if (rec.volts > 0.0f || rec.level > 0.0f) {",
+   "saveModel() writes rec.voltsEpoch under a condition that asks for more than flash_save_fields_test.cpp names as saved "
+   "with that field (rec.volts), in line 57: `if(rec.volts>0.0f||rec.level>0.0f)` in line 55 asks for rec.level as well. No "
+   "condition around it asks for just what is named, so the sketch and the test do not say the same of rec.voltsEpoch, and"},
+  {"the place's block asks for a field that is no part of the place as well", "|| rec.longitude != 0.0f) {",
+   "|| rec.longitude != 0.0f || rec.volts > 0.0f) {",
+   "saveModel() writes rec.placeEpoch under a condition that asks for more than flash_save_fields_test.cpp names as saved "
+   "with that field (rec.latitude, rec.longitude), in line 65: "
+   "`if(rec.latitude!=0.0f||rec.longitude!=0.0f||rec.volts>0.0f)` in line 62 asks for rec.volts as well. No condition"},
+  {"two conditions around a write, and each asks for more than what the field is saved with",
+   "if (rec.volts > 0.0f) {\n      obj[\"v\"] = rec.volts;\n      obj[\"ve\"] = (uint32_t)rec.voltsEpoch;",
+   "if (rec.volts > 0.0f || rec.level > 0.0f) {\n      obj[\"v\"] = rec.volts;\n"
+   "      if (rec.volts > 0.0f || rec.bars >= 0 || rec.alarmActive) obj[\"ve\"] = (uint32_t)rec.voltsEpoch;",
+   "with that field (rec.volts), in line 57: `if(rec.volts>0.0f||rec.level>0.0f)` in line 55 asks for rec.level as well, "
+   "and `if(rec.volts>0.0f||rec.bars>=0||rec.alarmActive)` in line 57 asks for rec.alarmActive, rec.bars as well. No "
+   "condition"},
+  {"a field under its own question, inside a block that asks for more than what the field is saved with",
+   "if (rec.volts > 0.0f) {\n      obj[\"v\"] = rec.volts;\n      obj[\"ve\"] = (uint32_t)rec.voltsEpoch;",
+   "if (rec.volts > 0.0f || rec.level > 0.0f) {\n      obj[\"v\"] = rec.volts;\n"
+   "      if (rec.voltsEpoch > 0.0) obj[\"ve\"] = (uint32_t)rec.voltsEpoch;",
+   "with that field (rec.volts), in line 57: `if(rec.volts>0.0f||rec.level>0.0f)` in line 55 asks for rec.level as well. No "
+   "condition"},
   // A flag that its condition alone saves, and no write is done whenever the condition holds
   {"a flag whose only write stands under a further condition", "      obj[\"rp\"] = true;\n",
    "      if (rec.volts > 0.0f) obj[\"rp\"] = true;\n",
@@ -1907,7 +2043,7 @@ static const OwnCase kOwnCases[] = {
   // A condition under which a write could stay undone
   {"a write under a condition that is never true", "if (rec.label[0] != '\\0') obj[\"n\"] = rec.label;",
    "if (false) obj[\"n\"] = rec.label;",
-   "saveModel() has a condition that this test does not read, in line 51: `if(false)`\n  Its part `false` does not begin "
+   "saveModel() has a condition that this test does not read, in line 52: `if(false)`\n  Its part `false` does not begin "
    "with a field of the record"},
   {"a write under a condition that tests nothing of the record", "if (rec.label[0] != '\\0') obj[\"n\"] = rec.label;",
    "if (gVerbose) obj[\"n\"] = rec.label;", "Its part `gVerbose` does not begin with a field of the record"},
@@ -2011,7 +2147,7 @@ static const OwnCase kOwnCases[] = {
   {"a key spelled with a trigraph, which is a backslash to some compilers", "obj[\"l\"] = rec.level;",
    "obj[\"l\"] = rec.level;\n    obj[\"?\?/x6e\"] = \"\";",
    "saveModel() cannot be read by this test: it has a trigraph (`?\?` and a third character, which a compiler may read as one "
-   "other character) (line 53)"},
+   "other character) (line 54)"},
   {"a comment that ends with a trigraph, and takes the next line with it for some compilers", "h.flag(rec.alarmActive);",
    "// the alarm ?\?/\n    h.flag(rec.alarmActive);", "modelKeyHash() cannot be read by this test: it has a trigraph"},
   {"a string that ends with a trigraph for a bracket", "obj[\"l\"] = rec.level;",
@@ -2069,7 +2205,7 @@ static const OwnCase kOwnCases[] = {
    "`struct ModelRecord` has a declaration that this test does not read, in line 8: `bool spare = true ? "
    "alarmActive = 1.0f, alarmActive = 2.0f : false;`"},
   {"a flag with a first value of two tokens", "bool muted;", "bool muted = !true;",
-   "`struct ModelRecord` has a declaration that this test does not read, in line 14: `bool muted = !true;"},
+   "`struct ModelRecord` has a declaration that this test does not read, in line 15: `bool muted = !true;"},
   {"a flag with a first value that is a character", "bool muted;", "bool muted = 'y';",
    "`struct ModelRecord` has a declaration that this test does not read"},
   {"a pointer to a flag", "bool alarmActive;", "bool *alarmActive;",
@@ -2124,8 +2260,24 @@ static const OwnCase kOwnCases[] = {
    nullptr},
   {"a write under its own set test or another field's", "obj[\"a\"] = rec.alarmActive;",
    "if (rec.alarmActive || rec.level > 0.0f) obj[\"a\"] = rec.alarmActive;", nullptr},
-  {"a block's condition that asks for a second field as well", "if (rec.volts > 0.0f) {",
-   "if (rec.volts > 0.0f || rec.level > 0.0f) {", nullptr},
+  {"a block's condition that asks for a second field as well, around a field that is asked for itself",
+   "if (rec.volts > 0.0f) {\n      obj[\"v\"] = rec.volts;\n      obj[\"ve\"] = (uint32_t)rec.voltsEpoch;",
+   "if (rec.volts > 0.0f || rec.level > 0.0f) {\n      obj[\"v\"] = rec.volts;\n    }\n    if (rec.volts > 0.0f) {\n"
+   "      obj[\"ve\"] = (uint32_t)rec.voltsEpoch;",
+   nullptr},
+  {"a block's condition that asks for a second field as well, and inside it one that asks for just what the field is saved with",
+   "if (rec.volts > 0.0f) {\n      obj[\"v\"] = rec.volts;\n      obj[\"ve\"] = (uint32_t)rec.voltsEpoch;",
+   "if (rec.volts > 0.0f || rec.level > 0.0f) {\n      obj[\"v\"] = rec.volts;\n"
+   "      if (rec.volts > 0.0f) obj[\"ve\"] = (uint32_t)rec.voltsEpoch;",
+   nullptr},
+  {"inside the block that asks for just what a field is saved with, a condition that asks for more",
+   "      obj[\"ve\"] = (uint32_t)rec.voltsEpoch;",
+   "      if (rec.volts > 0.0f || rec.bars >= 0) obj[\"ve\"] = (uint32_t)rec.voltsEpoch;", nullptr},
+  {"a field that is saved with another, under its own question alone", "      obj[\"ve\"] = (uint32_t)rec.voltsEpoch;\n    }",
+   "    }\n    if (rec.voltsEpoch > 0.0) obj[\"ve\"] = (uint32_t)rec.voltsEpoch;", nullptr},
+  {"a place's time under both of the place's questions, in a block of its own and in the other order",
+   "      obj[\"pe\"] = (uint32_t)rec.placeEpoch;\n    }",
+   "    }\n    if (rec.longitude != 0.0f || rec.latitude != 0.0f) obj[\"pe\"] = (uint32_t)rec.placeEpoch;", nullptr},
   {"a reading that is saved with a flag, in the flag's block", "obj[\"rp\"] = true;",
    "obj[\"rp\"] = true;\n      obj[\"re\"] = (uint32_t)rec.removalEpoch;", nullptr},
   {"a flag's block with a write of its own and one under a further condition", "obj[\"rp\"] = true;",
@@ -2282,14 +2434,14 @@ static void ownCases() {
   static const WithNul kWithNul[] = {
     {"a NUL character after the backslash at a line's end, in a line comment",
      "obj[\"l\"] = rec.level;  // the level \\@\n    obj[\"o\"] = rec.owner;",
-     "saveModel() cannot be read by this test: it has a NUL character (line 52)"},
+     "saveModel() cannot be read by this test: it has a NUL character (line 53)"},
     {"a NUL character after the backslash at a line's end, in a block comment",
      "obj[\"l\"] = rec.level;  /* the level *\\@\n/ obj[\"o\"] = rec.owner;  /* and whose it is */",
-     "saveModel() cannot be read by this test: it has a NUL character (line 52)"},
+     "saveModel() cannot be read by this test: it has a NUL character (line 53)"},
     {"a NUL character inside a key, after the same key without one",
      "obj[\"l\"] = rec.level;\n    obj[\"l@\"] = 0;",
      "saveModel() cannot be read by this test: it has a string or a character literal that does not end on its line, "
-     "or holds a NUL character (line 53)"},
+     "or holds a NUL character (line 54)"},
   };
   for (const WithNul &c : kWithNul) {
     bool once = false;
@@ -2307,7 +2459,8 @@ static void ownCases() {
   }
 
   // What this test knows of the fields is held to itself as well: a field that is read as
-  // known or not has a question, and no field has two questions, or two fields it is saved with
+  // known or not has a question, and no field is named twice for its question or for what it
+  // is saved with, or with nothing that it is saved with
   {
     SavedFile noQuestion = model;
     noQuestion.setTests.erase("bars");
@@ -2323,7 +2476,7 @@ static void ownCases() {
           kWords, collected.failures == 0 ? "nothing, and passed it" : collected.said.c_str());
   }
   {
-    static const SavedWith kTwoWith[] = {{"voltsEpoch", "volts"}, {"voltsEpoch", "level"}};
+    static const SavedWith kTwoWith[] = {{"voltsEpoch", {"volts"}}, {"voltsEpoch", {"level"}}, {"removalEpoch", {}}};
     static const SetTest kTwoTests[] = {{"volts", ">0.0f", "0"}, {"level", ">0.0f", "0"}, {"volts", ">=0", "-1"}};
     SavedFile twice;
     twice.var = "rec";
@@ -2332,11 +2485,12 @@ static void ownCases() {
     knownFields(twice, kModelReadings, kTwoWith, kTwoTests, kModelInSeconds);
     gCollect = nullptr;
     ++mistakes;
-    check(collected.failures == 2 &&
-              collected.said.find("names two fields that rec.voltsEpoch is saved with") != std::string::npos &&
+    check(collected.failures == 3 &&
+              collected.said.find("names twice what rec.voltsEpoch is saved with") != std::string::npos &&
+              collected.said.find("names nothing that rec.removalEpoch is saved with") != std::string::npos &&
               collected.said.find("names two questions for whether rec.volts is set") != std::string::npos,
-          "the test's own case \"a field named twice in a list\" is a mistake, and has to fail for the pair and for "
-          "the question. It said: %s",
+          "the test's own case \"a field named twice in a list, or with nothing that it is saved with\" is a mistake, "
+          "and has to fail for each of the three. It said: %s",
           collected.failures == 0 ? "nothing, and passed it" : collected.said.c_str());
   }
 
