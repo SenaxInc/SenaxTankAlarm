@@ -18,14 +18,14 @@ A suite may use another tool the Ubuntu runner provides. `email_bridge` runs the
 
 `panel_server` tests the server sketch's own panel code the same way (`extract.py`): the panel's alarm notes and their texts, the days the server keeps for each client and the drop email, a daily report that reaches the server twice, the email that is owed when the Notecard does not take it and its retries (each client's by the time of its own last try, the turn after a refusal and after a removal, a restart between the email and the write of the file, which sends the email again rather than losing it), the file of panel days (written after the email, a file that cannot be read yet and what arrives meanwhile, a file with more lines than the table, a table that is full, removals, writes that fail), the daily email's lines and the site page's data, with memory, Strings and reads of the file that fail, a 32-bit clock that wraps and a Notecard that refuses. It runs the sketch's own `sendEmailAlert()` (whose email goes without its message id when there is no memory for the id alone and its caller does not try again) and `loadContactsConfig()` on Arduino's own `String`: the `String.h` and `String.cpp` of ArduinoCore-API, with `String.cpp` built unchanged (`string_prefix.h` is put in front of it, so that the `realloc()` it grows its Strings with is the harness's, which can refuse). It builds with the sanitizers and plain with `-Werror`.
 
-To run a suite locally (Linux, macOS or WSL, with g++ or clang++):
+To run a suite locally (Linux, macOS or WSL, with g++ or clang++; `panel_server` on Linux or WSL only, below):
 
 ```bash
 git clone --depth 1 --branch v7.4.3 https://github.com/bblanchon/ArduinoJson.git /tmp/ArduinoJson
 make -C tests/host/<suite> test ARDUINOJSON_DIR=/tmp/ArduinoJson/src
 ```
 
-`panel_server` also needs ArduinoCore-API, at the release that CI clones (its `String.h` and `String.cpp` are the ones the Opta's core brings):
+`panel_server` builds on Linux and WSL only, with glibc: its harness makes the files whose reads or seeks fail with glibc's `fopencookie()`, which macOS does not have. It also needs ArduinoCore-API, at the release that CI clones (its `String.h` and `String.cpp` are the ones the Opta's core brings):
 
 ```bash
 git clone --depth 1 --branch 1.5.2 https://github.com/arduino/ArduinoCore-API.git /tmp/arduino-host/ArduinoCore-API
