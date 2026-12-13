@@ -12689,6 +12689,7 @@ int main() {
   testBatteryLateDays();
   testBatteryEndToEnd();
   testDaysRead();
+  testDaysOfTheTwoWeeks();
   testReportHourMovedEarlier();
   testAllHungryWithAMovedReport();
   testSolarOnlyReports();

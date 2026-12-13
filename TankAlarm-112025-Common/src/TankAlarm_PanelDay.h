@@ -99,17 +99,18 @@
  *     more, a little over half, so that a day just over half does not take it back only for it to
  *     be said again once that day is no longer held. A day that lowers the rated power takes it
  *     back at half. Days with nothing to read (no profile, or snow on the panel) neither begin it
- *     nor end it, however many come; once no day held is read, a day that gave half at a poll ends
- *     it, and so does a lower rated power. The days held when a first or a higher rated power is
- *     entered, as for a bigger panel, begin no weak. A panel too small for its site: it is not
- *     weak, and on most of the last 7 days the battery took all it gave from morning to evening.
- *     It is taken back only once days show the battery filling: at its best the panel gave at
- *     least FILL_PERCENT of the most that any day read gave at that time of day, then less
+ *     nor end it, however many come; once no day held is read, one of the two weeks that gave half
+ *     at a poll ends it, and so does a lower rated power. The days held when a first or a higher
+ *     rated power is entered, as for a bigger panel, begin no weak. A panel too small for its site:
+ *     it is not weak, and on most of the last 7 days the battery took all it gave from morning to
+ *     evening. It is taken back only once days show the battery filling: at its best the panel gave
+ *     at least FILL_PERCENT of the most that any day read gave at that time of day, then less
  *     than that share while the sun was still well up, and the sun did not bring it back. Days
  *     that show nothing of it (no report, overcast, fog until the afternoon, snow on the
- *     panel) neither begin it nor end it, however many come. Only when the days held that gave
- *     power are all under WEAK_PERCENT of the rated power at their best (two weeks of heavy
- *     overcast, or a glow through snow) is that best a weak panel's, and too small ends. Some
+ *     panel) neither begin it nor end it, however many come. Only when the days read are all under
+ *     WEAK_PERCENT of the rated power at their best (two weeks of heavy overcast, a glow through
+ *     snow, or an overcast first day back after a client was away: below) is that best a weak
+ *     panel's, and too small ends. Some
  *     weather shows what a battery that filled shows, and some days on which it
  *     filled show nothing (below). Shade: at the same time of day, on several days, the panel
  *     gave half or less of what it gave before and after. Once said, it stays said while days
@@ -117,7 +118,7 @@
  *     through days that cannot show it (no report, overcast, snow on the panel, a day on which
  *     the battery filled, whose charger may have set the power then), however many come: the
  *     server keeps, also over a restart, the half hours where days last gave half or less and,
- *     for each shadow, its shoulder: the most that the days held then gave before those half
+ *     for each shadow, its shoulder: the most that the days read then gave before those half
  *     hours, or after them, whichever is less. Once no day shows it, a day that gives one of
  *     those half hours lit ends it: three quarters of the shoulder or more, and of what the day
  *     itself gave before and after it, which is half the shoulder or more, with the battery
@@ -130,7 +131,11 @@
  *     reports less than 24 hours apart carry some of the same sun (the hour of the report was
  *     moved earlier, or a report went out late): of two less than 20 hours apart only the newer
  *     one's profile is read (daysRead()), and the up to 4 hours that two read days 20 to 24
- *     hours apart share count once for shade (shadeSlots()).
+ *     hours apart share count once for shade (shadeSlots()). Only the days of the two weeks up to
+ *     the newest are read, as for the usual sun: the strip keeps STRIP_DAYS reports, and after a
+ *     client was away for longer, days from before would stand for a panel that may have failed
+ *     since, or been repaired. What was said is then held, or ended, by the days since alone, by
+ *     the rules above: an overcast first day back is all the days read, and ends too small.
  *   - what the battery's figures in the client's settings say with the days (judgeBattery()). A
  *     lead-acid battery too big for its panel: at a clear noon the panel's label gives it less
  *     than a twentieth of its capacity in amps, and it never quite fills. A panel that barely
@@ -159,7 +164,7 @@
  * day's best, in fog or with a light load, shows only in what its charger does after it: the
  * power holds flat while the sun goes down (chargerHeld()). A hold that cannot be told from the
  * sun's own fall leaves a day that reads as one on which the battery took all the panel gave, and
- * WEAK_DAYS such days at the level of the best of the days held, under half the rated power, read
+ * WEAK_DAYS such days at the level of the best of the days read, under half the rated power, read
  * as a weak panel: a hold under three tenths of the best (a light load on a day of thin fog); one
  * that the sun brings under before its course has fallen to the bar (half of where the hold began,
  * two thirds for a float at one level right after the absorption, 62% for one that steps between
@@ -201,7 +206,9 @@
  * days of average air, of panels facing east to west or following the sun. Nor is shade seen at the
  * ends of the day, where it looks like a later sunrise or an earlier sunset, and two weeks of heavy
  * overcast (or of a glow through snow) read as a weak panel, and end too small, which is said
- * again, with its email, once the hungry days are back. Weak begun by such a fortnight, on a panel
+ * again, with its email, once the hungry days are back. An overcast first day back after a client
+ * was away for longer than two weeks is all the days read then, and ends too small the same way.
+ * Weak begun by such a fortnight, on a panel
  * that gives 50 to 55% of the rated power at its best, never ends while the panel gives that (its
  * words then call its best half hour about half of it), and on one that gives 55 to 60%, only once
  * a day read shows that. What shaded the panel and was taken away while the days could not show it
@@ -214,7 +221,7 @@
  * half load, of 13 seasons that said shade when a tree was felled, 6 saw no such day in the 20 to
  * 60 days left, and 7 saw one 0 to 57 days after. A shadow that moved to
  * another time of day meanwhile is taken for gone on the first such day that gives its old time
- * lit, and is said again, with its email, once four days show it at its new time and no day held
+ * lit, and is said again, with its email, once four days show it at its new time and no day read
  * still gives that time lit, up to two weeks after it moved. A shadow one half hour wide that moves
  * with the season is so said again each time it moves into the next half hour. Two shadows at half
  * hours side by side are one to the hold (shadeSlotsGone()): a day that gives the half hours of one
@@ -246,7 +253,7 @@
  * other days gave far more, and the day then shows nothing. So after the site's use is cut, too
  * small can stay said about one and a half times as long in cloudy weather as in clear (more than
  * twice in fog until the afternoon), up to about two weeks after the battery first fills, until the
- * hungry days are no longer among those held. The margin ends on sunny days whose power
+ * hungry days are no longer among those read. The margin ends on sunny days whose power
  * fell from the best and did not come back (fellFromBest()), as a full battery's mostly does: cloud
  * before the best followed by a steady fall, or a clear morning with heavy cloud after it, reads so
  * on a hungry battery as well, and a few such days among too few harvest days end the margin, which
@@ -1356,7 +1363,9 @@ static const uint32_t DROP_WINDOW_SEC = 60UL * 3600UL;
 // The usual sun is the median of the days kept that had DARK_DAY_SUN_MIN of sun or more and that
 // ended within this long of the newest (two weeks). The strip keeps a number of days, not a span
 // of time: after a client was away it still holds days from before, and a summer's days are not
-// what is usual in winter.
+// what is usual in winter. The profiles of those days alone are read (daysRead()), and their polls
+// (Reading::polledWTenths), for the same reason: a panel that failed while its client was away is
+// not the one that the days from before show.
 static const uint32_t USUAL_WINDOW_SEC = (uint32_t)STRIP_DAYS * 86400UL;
 // There must be at least this many of them, ...
 static const uint8_t DROP_MIN_DAYS = 5;
@@ -1728,10 +1737,10 @@ class Strip {
 // The server's reading of the profiles
 // ---------------------------------------------------------------------------------------------
 //
-// Three things are read from the profiles of the days held, and each is said of a panel until
-// the days no longer bear it out:
+// Three things are read from the profiles of the days read (below), and each is said of a panel
+// until the days no longer bear it out:
 //
-//   weak     the panel's best half hour of all the days held is under WEAK_PERCENT of its label,
+//   weak     the panel's best half hour of all the days read is under WEAK_PERCENT of its label,
 //            and on WEAK_DAYS of the days at that level the battery took all the panel gave
 //            through the middle of the day. Without those days a low best says nothing, even of a
 //            weak panel: a battery that fills by mid-morning sets the power itself, and so does
@@ -1742,10 +1751,11 @@ class Strip {
 //            WEAK_END_PERCENT of the rated power (WEAK_PERCENT, on a day that lowers it), or no
 //            rated power is entered. Days with none to read (no profile, or snow on the panel) do
 //            not end it, however many come: two weeks of them leave no best, which shows nothing of
-//            the panel's power. Once none is read, a day whose best poll gave WEAK_PERCENT shows
-//            it, and a lower rated power, which nothing judges then, ends it too. A full battery
-//            can keep every day's best under WEAK_END_PERCENT, so weak said of a healthy panel at
-//            a light load can stay said for weeks or months (the header's top comment).
+//            the panel's power. Once none is read, a day of the two weeks whose best poll gave
+//            WEAK_PERCENT shows it, and a lower rated power, which nothing judges then, ends it
+//            too. A full battery can keep every day's best under WEAK_END_PERCENT, so weak said of
+//            a healthy panel at a light load can stay said for weeks or months (the header's top
+//            comment).
 //   small    weak is not said, the best is not under WEAK_PERCENT of the rated power, and on
 //            SMALL_DAYS of the days that ended within SMALL_WINDOW_SEC of the newest (the last 7)
 //            the battery took all the panel gave from morning to evening, and so did not fill. It
@@ -1756,12 +1766,13 @@ class Strip {
 //            neither do not end it, as they do not begin it, however many come: a client that sends
 //            no report while its battery is flat, overcast days, fog until the afternoon, snow on
 //            the panel. But once the days read are all under WEAK_PERCENT of the rated power at
-//            their best (two weeks of heavy overcast, or a glow through snow), the best is under
-//            that share, as a weak panel's is, and too small ends. Days of sun until about noon and
+//            their best (two weeks of heavy overcast, a glow through snow, or an overcast first
+//            day back after a client was away for longer), the best is under that share, as a weak
+//            panel's is, and too small ends. Days of sun until about noon and
 //            heavy cloud after it show the battery filling though it did not, and on cloudy days a
 //            battery that fills once the site's use is cut can show nothing (the header's top
 //            comment, "What none of this sees").
-//   shade    at the same half hour, on WITNESS_DAYS of the days held, the power was at most
+//   shade    at the same half hour, on WITNESS_DAYS of the days read, the power was at most
 //            NOTCH_PERCENT of what the day gave before and after it. It stays said while
 //            SHADE_END_DAYS of them show it (NOTCH_HOLD_PERCENT), and then until a day of sun
 //            on which the battery took all the panel gave through the middle of the day gives
@@ -1773,8 +1784,13 @@ class Strip {
 // The first two need the panel's label (its rated power, times the number of panels), which a
 // person enters with the client's settings; the third does not.
 //
-// The days read for all three are the days held with a profile, but of two that ended less than
-// PROFILE_APART_SEC apart only the newer one (daysRead()). A profile is of the 24 hours before its
+// The days read for all three are the days held with a profile that ended in the two weeks up to
+// the newest (USUAL_WINDOW_SEC), but of two that ended less than PROFILE_APART_SEC apart only the
+// newer one (daysRead()). The strip keeps STRIP_DAYS reports, not two weeks: after a client was
+// away for longer, the days from before would be taken for the panel now. Their best would hide a
+// panel that failed meanwhile, their envelope fill in the dip of a shadow that came, and their own
+// dips count as witnesses of the days since. So the days since are read alone, and what was said
+// is held, or ended, by them (judge()). A profile is of the 24 hours before its
 // report, so a report that comes sooner after the one before can carry the sun of that one again:
 // the hour of the report was moved earlier, or the client's solar-only mode sent a report 20 hours
 // after the one before and another at its hour. Counted twice, that sun would say what the days do
@@ -2029,14 +2045,14 @@ inline DayShape shapeOf(const DayMark &mark) {
   return shape;
 }
 
-// The days held. "Weak": the best half hour is under this share of the label.
+// The days read. "Weak": the best half hour is under this share of the label.
 static const uint8_t WEAK_PERCENT = 50;
 // Weak stays said until the best of the days read is this share of the rated power, so that a day
 // a little over half does not end it, and begin too small in its place, only for weak to be said
 // again, with a second email, once that day leaves the two weeks (judge()).
 static const uint8_t WEAK_END_PERCENT = 55;
-// A day at the panel's level: its best half hour is this share of the best of the days held,
-// and, when the day is whole, its energy this share of the most of any day held.
+// A day at the panel's level: its best half hour is this share of the best of the days read,
+// and, when the day is whole, its energy this share of the most of any day read.
 static const uint8_t NEAR_PERCENT = 75;
 static const uint8_t NEAR_WH_PERCENT = 85;
 static const uint8_t WEAK_DAYS = 3;
@@ -2051,7 +2067,7 @@ static const uint8_t SMALL_END_DAYS = 2;
 // gave on other days. Less than NEAR_PERCENT: a lead-acid battery near full already takes less
 // than the panel gives, and a day's best half hour can be one of those. The battery that fills on
 // a summer morning, while the sun is still low, holds the day's best down to a quarter of the
-// days on which it took all, so no share of the best of the days held would do.
+// days on which it took all, so no share of the best of the days read would do.
 static const uint8_t FILL_PERCENT = 60;
 // Shade: a half hour at this share of the lower shoulder or under, ...
 static const uint8_t NOTCH_PERCENT = 50;
@@ -2064,7 +2080,7 @@ static const uint8_t WITNESS_PERCENT = 50;
 static const uint8_t SHADE_END_DAYS = 2;
 // ... and the envelope there is at most this share of its lower shoulder. So a day that gave a
 // little more than NOTCH_PERCENT there, as one does whose best the battery held down, or one of
-// thin haze, and a day that set the shoulder leaving the days held, do not take it back while
+// thin haze, and a day that set the shoulder leaving the days read, do not take it back while
 // the days that show the dip stand. A clear day without the dip (all of its shoulder there, or
 // near it) on which the battery took all the panel gave still ends it at once. Once no half hour
 // has such days, the half hours that last bore it out at NOTCH_PERCENT hold it
@@ -2129,8 +2145,9 @@ static const uint8_t VERDICT_ALL = VERDICT_PANEL | VERDICT_BATTERY;
 static const uint32_t PROFILE_APART_SEC = (uint32_t)JUDGED_SEEN_MIN * 60UL;
 
 // The days held that are read for what the profiles say, as bits (bit i: day i of the strip):
-// those with a profile that says something (profiled()), from the newest back, each one that
-// ended PROFILE_APART_SEC or more before the one read after it. Of two closer than that the newer
+// those that ended in the two weeks up to the newest held, read or not (USUAL_WINDOW_SEC), with a
+// profile that says something (profiled()), from the newest back, each one that ended
+// PROFILE_APART_SEC or more before the one read after it. Of two closer than that the newer
 // one is read: it has the later hours, and the hours that it shares with the older one are the
 // same hours. Where the hour of the report was moved later, the older one's own earlier hours go
 // unread with it: a day less, and never one counted twice. A day without such a profile is not
@@ -2139,10 +2156,17 @@ static const uint32_t PROFILE_APART_SEC = (uint32_t)JUDGED_SEEN_MIN * 60UL;
 static_assert(STRIP_DAYS <= 16, "daysRead() has a bit for each day held");
 inline uint16_t daysRead(const Strip &strip) {
   uint16_t read = 0;
+  if (strip.size() == 0) {
+    return read;
+  }
+  const uint32_t newestEnd = strip.newest()->end;
   bool newer = false;
   uint32_t newerEnd = 0;
   for (int i = (int)strip.size() - 1; i >= 0; --i) {
     const DayMark &m = strip.at((uint8_t)i);
+    if (newestEnd - m.end > USUAL_WINDOW_SEC) {
+      break;  // the strip is in order of end (Strip::add()): the days before it ended earlier still
+    }
     if (!profiled(m) || (newer && newerEnd - m.end < PROFILE_APART_SEC)) {
       continue;
     }
@@ -2276,12 +2300,12 @@ inline bool fellFromBest(const DayMark &mark) {
   return best;
 }
 
-// What the days held say, before what was said of the panel is taken into account (judge()).
+// What the days read say, before what was said of the panel is taken into account (judge()).
 struct Reading {
   uint16_t bestWTenths;    // the best half hour of the days read; 0 without such a day
   uint16_t mostWattHours;  // the most energy of any of them
   uint16_t harvestWh;      // the most energy of the harvest days (SUNNY_PERCENT); 0 without one
-  uint16_t polledWTenths;  // the best power of one poll of all the days held, read or not
+  uint16_t polledWTenths;  // the best power of one poll of the days of the two weeks, read or not
   uint8_t profiledDays;    // the days read (daysRead())
   uint8_t workDays;        // days at the panel's level on which it worked through the middle
   uint8_t workDaysSince;   // ... of them, those that ended after readDays()'s `since`
@@ -2306,10 +2330,14 @@ struct Reading {
 inline Reading readDays(const Strip &strip, uint16_t labelW, uint32_t since = 0) {
   Reading r;
   memset(&r, 0, sizeof(r));
+  if (strip.size() == 0) {
+    return r;
+  }
   const uint16_t read = daysRead(strip);
+  const uint32_t newestEnd = strip.newest()->end;
   for (uint8_t i = 0; i < strip.size(); ++i) {
     const DayMark &m = strip.at(i);
-    if (m.bestWTenths > r.polledWTenths) {
+    if (newestEnd - m.end <= USUAL_WINDOW_SEC && m.bestWTenths > r.polledWTenths) {
       r.polledWTenths = m.bestWTenths;
     }
     if (!isRead(read, i)) {
@@ -2326,7 +2354,6 @@ inline Reading readDays(const Strip &strip, uint16_t labelW, uint32_t since = 0)
   if (r.profiledDays == 0) {
     return r;
   }
-  const uint32_t newestEnd = strip.newest()->end;
   uint32_t envelope[SLOTS];
   powerEnvelope(strip, read, envelope);
   for (uint8_t i = 0; i < strip.size(); ++i) {
@@ -2490,9 +2517,9 @@ inline uint64_t shadeSlots(const Strip &strip, uint8_t minDays, uint8_t notchPer
   return shade;
 }
 
-// The half hours to name as shaded while that is said of a panel, as the days held show them:
+// The half hours to name as shaded while that is said of a panel, as the days read show them:
 // those with WITNESS_DAYS witnesses, or, when no half hour has that many any more, those that
-// still keep it said. 0 when no half hour keeps it said: the days held can no longer show it, and
+// still keep it said. 0 when no half hour keeps it said: the days read can no longer show it, and
 // it is held by the half hours that last bore it out (ClientPanel::shadeKept()).
 inline uint64_t shadeSlotsToTell(const Strip &strip) {
   const uint64_t firm = shadeSlots(strip, WITNESS_DAYS);
@@ -2504,7 +2531,7 @@ inline uint64_t shadeSlotsToTell(const Strip &strip) {
 // those with SHADE_END_DAYS, where the envelope is NOTCH_PERCENT of its shoulder or less, as when
 // shade began, and not the NOTCH_HOLD_PERCENT that keeps it said. A shallower notch is one that a
 // dimmer day half fills (haze, a lower sun), and the shoulder taken with it, once the clear days
-// that set the deeper one have left the days held, is a dim day's: an overcast day, under which a
+// that set the deeper one have left the days read, is a dim day's: an overcast day, under which a
 // pole or a tank hardly darkens the panel, could then show the half hour lit (shadeSlotsLit()).
 // Kept at that bar, 4 of 200 simulated seasons of a shaded site said shade again that way, with a
 // second email, while a day at half the shoulder kept could end the hold; kept at this one, 1 did.
@@ -2706,7 +2733,7 @@ inline uint64_t shadeSlotsHeld(const Strip &strip, uint64_t kept, const uint16_t
   return held;
 }
 
-// What the days held say of the panel, given what was said of it before (`said`, bits of
+// What the days read say of the panel, given what was said of it before (`said`, bits of
 // VERDICT_...). Each stays said a while after the days stop showing it, so that one day that misses
 // the rule does not take it back and the next say it again: weak while the best is under
 // WEAK_END_PERCENT of the rated power, a little over the half that begins it, or while no day held
@@ -2714,11 +2741,11 @@ inline uint64_t shadeSlotsHeld(const Strip &strip, uint64_t kept, const uint16_t
 // line is WEAK_PERCENT with a rated power lower than `saidLabelW`, the one that the days were last
 // judged against (0 when none is given): a change of the settings is judged as the days stand now.
 // It ends on a day read at its line or over, or once no rated power is entered. While no day held
-// is read it also ends on a day whose best poll gave WEAK_PERCENT (Reading::polledWTenths), and
-// with a lower rated power, which may be less than twice what the panel gave: nothing judges that
-// then. A higher one keeps it said: what the days showed is less of it. A full battery can keep
-// every day's best under WEAK_END_PERCENT, so weak said of a healthy panel at a light load can stay
-// said for weeks or months (the header's top comment).
+// is read it also ends on a day of the two weeks whose best poll gave WEAK_PERCENT
+// (Reading::polledWTenths), and with a lower rated power, which may be less than twice what the
+// panel gave: nothing judges that then. A higher one keeps it said: what the days showed is less of
+// it. A full battery can keep every day's best under WEAK_END_PERCENT, so weak said of a healthy
+// panel at a light load can stay said for weeks or months (the header's top comment).
 // Weak begins only with WEAK_DAYS work days that ended after `raisedAt`, the end of the newest day
 // held when the rated power last rose, from none as from a figure (0 for no such day). A first
 // rated power, or a higher one, is also entered after another panel, or a bigger one, is fitted,
@@ -2731,8 +2758,9 @@ inline uint64_t shadeSlotsHeld(const Strip &strip, uint64_t kept, const uint16_t
 // profile) do not take too small back, however many come: it is not seen to fill on them, and two
 // weeks of them without a day read (no profile, or no sun) leave no best to be under that share. It
 // ends with such days only where the days read are all under that share at their best (two weeks of
-// heavy overcast, or a glow through snow): their best is a weak panel's, which a panel too small is
-// not. Days of sun until about noon and heavy cloud after it do take it back, though the battery
+// heavy overcast, a glow through snow, or an overcast first day back after a client was away for
+// longer, which is then all the days read): their best is a weak panel's, which a panel too small
+// is not. Days of sun until about noon and heavy cloud after it do take it back, though the battery
 // did not fill: they show what a battery that filled shows (fillShown()). Too small is never said
 // with weak: a day read between the two lines holds weak, and does not begin too small.
 // Shade while a half hour still has SHADE_END_DAYS witnesses (with the envelope there up to
@@ -3435,7 +3463,7 @@ struct ClientPanel {
     // a day that shows a shadow gone takes it back, whatever else keeps shade said. Where that is
     // only a dip that the days show and that never bore shade out, nothing may be left kept: those
     // days alone then hold shade, until they leave the two weeks or bear it out. Each shadow keeps
-    // a shoulder of its own (shadeShoulderOf()): one that bears shade out, that of the days held
+    // a shoulder of its own (shadeShoulderOf()): one that bears shade out, that of the days read
     // now at its half hours (where it is now, if it moved with the season), and one kept beside
     // them, the one it had. So a day shows a shadow gone against its own shoulder, and a shadow at
     // a dimmer time of day is not held to a brighter one's: with one shoulder for all, the
@@ -4734,9 +4762,10 @@ inline void describeVerdictAlert(const ClientPanel &panel, uint8_t verdict, cons
                "longer hold a night's worth.",
                (unsigned)reading.cutDays);
     }
-    // The panel's best half hour, while a day held gives one, named as weak's words name it
+    // The panel's best half hour, while a day read gives one, named as weak's words name it
     // (describeWeak()). Too small is held through days that show nothing of the battery (judge()),
-    // and after two weeks of them, with the email still owed, no day held gives one.
+    // and after two weeks of them, or days back without a profile after a client was away for
+    // longer, no day is read while the email may still be owed.
     char best[104];  // 100 characters at the most
     best[0] = '\0';
     if (reading.profiledDays > 0) {
