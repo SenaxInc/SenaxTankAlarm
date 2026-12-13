@@ -17112,7 +17112,17 @@ static void sendDailyEmail() {
     // Nor must the solar panel lines cost the levels: each site's page shows its panel too.
     Serial.println(F("Daily email too large with its solar panel lines - retrying without them"));
     doc.remove("panels");
-    len = serializeJson(doc, buffer, sizeof(buffer));
+    // Without them the id, left out above, may fit again: it goes back in where the report then
+    // fits with it, so that the bridge can still skip the server's own retry of the note (below)
+    // by it. Without the memory to put it back, it is null or not there, and is left out.
+    doc["id"] = messageId;
+    len = doc["id"].is<const char *>() ? serializeJson(doc, buffer, sizeof(buffer)) : 0;
+    if (len > 0 && len < sizeof(buffer)) {
+      Serial.println(F("Daily email fits without its solar panel lines - sending it with its message id"));
+    } else {
+      doc.remove("id");
+      len = serializeJson(doc, buffer, sizeof(buffer));
+    }
   }
   if (len == 0 || len >= sizeof(buffer)) {
     Serial.println(F("Daily email payload too large"));

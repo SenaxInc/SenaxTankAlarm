@@ -1115,6 +1115,51 @@ static void testWindowVoltage() {
   CHECK(near(rig.last.panelMaxV, 0.2, 1e-4));
 }
 
+// Sun at a poll that stands for time from before two hours into the time without steady sun and
+// from after: only the time after counts toward the alarm's bursts, as the time before is the last
+// light of the day (the header's top comment). A poll from 1 h 10 min to 2 h 10 min is 10 minutes
+// of sun, not 60 (the review of 2026-12-13). Polls an hour apart, as a client whose polls are set
+// to an hour takes them (setPollInterval()).
+static void testSunAcrossTheSettleMark() {
+  struct Case {
+    uint32_t firstMin;  // minutes from the start to the poll before the sunny one
+    uint32_t sunSec;    // the sun that the sunny poll, 60 minutes on, adds to the alarm's day
+  };
+  const Case kCases[] = {
+      {70, 10 * 60},   // from 1 h 10 min to 2 h 10 min: the 10 minutes after the mark
+      {119, 59 * 60},  // from 1 h 59 min: 59 minutes
+      {60, 1},         // ends at the mark: it counts, with a second (a minute in the text)
+      {59, 0},         // ends a minute before it: none
+      {120, 60 * 60},  // from the mark on: all of it
+      {130, 60 * 60},
+  };
+  for (const Case &c : kCases) {
+    Rig rig;
+    rig.watch.setPollInterval(60 * kMinuteMs);
+    rig.start(kDead);
+    rig.after(c.firstMin * kMinuteMs, kDead);
+    rig.after(60 * kMinuteMs, kSun);  // one poll with sun: a run that is never steady
+    CHECK(rig.watch.darkSec() == (c.firstMin + 60) * 60);
+    CHECK(rig.watch.state().windowSunSec == c.sunSec);
+    if (rig.watch.state().windowSunSec != c.sunSec) {
+      printf("  from %u min: %u s of sun in the alarm's day, want %u\n", (unsigned)c.firstMin,
+             (unsigned)rig.watch.state().windowSunSec, (unsigned)c.sunSec);
+    }
+    // The poll's voltage counts where the poll is at the mark or after it.
+    CHECK((rig.watch.state().windowMaxV > 0.0f) == (c.firstMin + 60 >= 120));
+    // The alarm, 26 hours in, tells of that sun in bursts and no more.
+    while (rig.dark == 0) rig.after(60 * kMinuteMs, kDead);
+    CHECK(rig.last.sunSec == c.sunSec && rig.last.darkSec >= DARK_ALERT_SEC);
+  }
+  // With the alarm on, all of the time counts, as before.
+  Rig on;
+  on.watch.setPollInterval(60 * kMinuteMs);
+  on.start(kDead);
+  while (on.dark == 0) on.after(60 * kMinuteMs, kDead);
+  on.after(60 * kMinuteMs, kSun);
+  CHECK(on.watch.state().windowSunSec == 60 * 60);
+}
+
 static void testOutagesAreNotCounted() {
   // 20 hours without sun, the RS-485 link down for 10 (no polls), and 5 h 59 min more: the
   // watch has seen 20 h + 5 h 59 min, which is a minute short of 26 hours. The first poll after
@@ -2718,6 +2763,7 @@ static void testWatchWalk() {
   unsigned overReturn = 0, waitPassedOver = 0, waitNeither = 0, waitStops = 0, waitDayEnds = 0;
   unsigned waitShifts = 0, waitRestarts = 0, steadyRuns = 0, steadyPastNeither = 0, steadyPastShift = 0;
   unsigned splitByReport = 0;  // first polls after a report that stood in the new day for less than their time
+  unsigned sunAcrossMark = 0;  // polls with sun that stood for time from before the two hours and after
   for (uint32_t seed = 1; seed <= 6; ++seed) {
     uint32_t x = seed * 2654435761UL;
     const auto pick = [&x](uint32_t n) -> uint32_t {
@@ -2966,19 +3012,23 @@ static void testWatchWalk() {
       }
       // The walk's account of this poll, by the rules and not by the watch's window: a poll
       // that the watch takes counts from two hours into the time without steady sun, or while
-      // the alarm is on, with its voltage and, when it shows sun, with the time it stands for (a
-      // second where that is none). Steady sun starts the account over.
+      // the alarm is on, with its voltage and, when it shows sun, with the time it stands for
+      // after the two hours (all of it while the alarm is on; a second where that is none).
+      // Steady sun starts the account over.
       if (after.darkSec == 0) {
         sunSinceTold = 0;
         maxVSinceTold = 0.0f;
       } else if (isfinite(s.batteryVolts) && (isfinite(s.panelVolts) || isfinite(s.chargeAmps)) &&
                  (before.alert || after.darkSec >= DARK_SETTLE_SEC)) {
         const uint32_t stood = after.darkSec - before.darkSec;
+        const uint32_t afterMark = after.darkSec - DARK_SETTLE_SEC;
+        const uint32_t counted = (!before.alert && afterMark < stood) ? afterMark : stood;
         if (isfinite(s.panelVolts) && s.panelVolts > maxVSinceTold) {
           maxVSinceTold = s.panelVolts;
         }
         if (sunOn(s.panelVolts, s.batteryVolts, s.chargeAmps)) {
-          sunSinceTold += stood > 0 ? stood : 1;
+          sunSinceTold += counted > 0 ? counted : 1;
+          if (counted < stood) ++sunAcrossMark;
         }
       }
       if (taken) {
@@ -3171,6 +3221,7 @@ static void testWatchWalk() {
   CHECK(waitShifts >= 40 && waitRestarts >= 15);
   CHECK(steadyRuns >= 400 && steadyPastNeither >= 60 && steadyPastShift >= 20);
   CHECK(splitByReport >= 25U);
+  CHECK(sunAcrossMark >= 2U);
   printf("  (the watch's walk: %u alarms, %u repeats of which %u joined what was owed (%u a first alarm), %u returns, "
          "%u told with more hours than they fell due with (%u of them with more sun or a higher voltage as well), "
          "%u returns told with the next time's figures already counted, %u tellings held back while the sun was on "
@@ -3186,8 +3237,9 @@ static void testWatchWalk() {
          "reading and %u past another spacing of the polls with no stop; while the watch held an alarm or a repeat "
          "back, the spacing changed so %u times and the client restarted %u times)\n",
          steadyRuns, steadyPastNeither, steadyPastShift, waitShifts, waitRestarts);
-  printf("  (the walk's days: %u first polls after a day's end stood in the new day for less than their time)\n",
-         splitByReport);
+  printf("  (the walk's days: %u first polls after a day's end stood in the new day for less than their time; "
+         "%u polls with sun stood for time from before two hours into the time without steady sun and from after)\n",
+         splitByReport, sunAcrossMark);
 }
 
 static void testWriteDay() {
@@ -8056,6 +8108,7 @@ int main() {
   testNothingIsSaidDuringARunOfSun();
   testOneReadingIsNotSteadySun();
   testWindowVoltage();
+  testSunAcrossTheSettleMark();
   testOutagesAreNotCounted();
   testPollsFarApart();
   testPollsThatFailBetween();
