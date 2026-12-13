@@ -134,8 +134,11 @@
  *     hours apart share count once for shade (shadeSlots()). Only the days of the two weeks up to
  *     the newest are read, as for the usual sun: the strip keeps STRIP_DAYS reports, and after a
  *     client was away for longer, days from before would stand for a panel that may have failed
- *     since, or been repaired. What was said is then held, or ended, by the days since alone, by
- *     the rules above: an overcast first day back is all the days read, and ends too small.
+ *     since, or been repaired. What was said is then held, or ended, by the days since alone, and
+ *     they begin what they show by the rules above, as a new client's first days do: three dim days
+ *     back say weak of a healthy panel as of one that failed while the client was away, until a
+ *     day back gives WEAK_END_PERCENT of the rated power, and an overcast first day back is all
+ *     the days read, and ends too small.
  *   - what the battery's figures in the client's settings say with the days (judgeBattery()). A
  *     lead-acid battery too big for its panel: at a clear noon the panel's label gives it less
  *     than a twentieth of its capacity in amps, and it never quite fills. A panel that barely
@@ -206,8 +209,10 @@
  * days of average air, of panels facing east to west or following the sun. Nor is shade seen at the
  * ends of the day, where it looks like a later sunrise or an earlier sunset, and two weeks of heavy
  * overcast (or of a glow through snow) read as a weak panel, and end too small, which is said
- * again, with its email, once the hungry days are back. An overcast first day back after a client
- * was away for longer than two weeks is all the days read then, and ends too small the same way.
+ * again, with its email, once the hungry days are back. After a client was away for longer than
+ * two weeks the days back are all the days read, as a new client's first days are: an overcast
+ * first one ends too small the same way, and three dim ones read as a weak panel, with its email,
+ * until a day back gives WEAK_END_PERCENT of the rated power.
  * Weak begun by such a fortnight, on a panel
  * that gives 50 to 55% of the rated power at its best, never ends while the panel gives that (its
  * words then call its best half hour about half of it), and on one that gives 55 to 60%, only once
