@@ -15,7 +15,8 @@
 // This test reads the sketch's text and holds the two lists against each other:
 //  - a field that a save function writes is read by the file's hash, or it is named below as
 //    a reading;
-//  - a hash reads no field that is not saved (it would ask for saves that change nothing);
+//  - a hash reads no field that is not saved, and none that is saved only in whole seconds:
+//    of such a field the file holds less than the value that the hash reads;
 //  - no field is named below as a reading and read by the hash as well;
 //  - the two fields that a hash reads only as "known or not" (a client's supply voltage and
 //    its signal bars) are read that way and no other.
@@ -31,14 +32,31 @@
 //    that is not saved, the same line in both functions;
 //  - in a hash: `h.text(rec.field);`, `h.number(rec.field);`, `h.flag(rec.field);` and the
 //    forms named below as known or not. Only these make a field one that the hash reads;
-//  - in a save function: `JsonObject obj = arr.add<JsonObject>();`, then `obj["key"] = <value>;`
-//    and `if (<condition>)`, with or without `else`, around such writes. A field is saved
-//    when a write's value names it. A field that only a condition names is saved when the
-//    condition is that field alone, `if (rec.field)`, and decides a write: a flag.
+//  - in a save function: `JsonObject obj = arr.add<JsonObject>();`, then writes,
+//    `obj["key"] = <value>;`, and `if (<condition>)`, with or without `else`, around writes.
+//
+// A field counts as saved only when its value reaches the file whenever it is set, so the
+// writes are read as closely:
+//  - a write's value is `rec.field` (the field as it is), `(uint32_t)rec.field` (a time in
+//    whole seconds) or one constant alone. Anything else can name a field and write
+//    something else: a call, a sum, a comparison, `sizeof`, a comma;
+//  - a key is spelled plainly, without a backslash, and written once: "\x6e" and "n" are one
+//    key to the compiler, and the later write takes the earlier one's place in the file;
+//  - a condition asks whether fields of the record are set: `rec.field`, `!rec.field`,
+//    `rec.field` with `> 0`, `> 0.0f`, `> 0.0`, `>= 0` or `!= 0.0f` after it,
+//    `rec.field[0] != '\0'`, and several of these with `||` between them;
+//  - under a condition, a field's write is known when the condition asks whether that field
+//    itself is set (what is not set needs no write), or the field that is named below as the
+//    one it is saved with, and not after an `else`. So the alarm state's write fails under
+//    `if (rec.sensorMa > 0.0f)`, where it would be left out while no reading is known;
+//  - a field that only a condition names is saved when the condition is that field alone,
+//    `if (rec.field)` or `if (!rec.field)`, and a write is done whenever it holds, under no
+//    further condition and not after its `else`: a flag, which that write tells of.
 // Of a flag only "set or not" reaches the hash or the file, so `h.flag(rec.field);` and a
 // condition alone count only for a field that the record's struct declares as a `bool`.
-// Anything else in such a loop fails the test, and so does the record's name, the records'
-// array or the loop's index in any other place: the test may not pass because it sees less
+// Anything else in such a loop fails the test, and so does the record's name other than as
+// rec.field in that loop, the records' array in any other place than the line that gets the
+// record, and the loop's index after that line: the test may not pass because it sees less
 // than is there. Whoever gives a function another shape teaches the test that shape. The
 // test's own cases, at the end of this file, hold the reading itself to that: a small model
 // of the two functions, and changes to it that have to fail, or to pass.
@@ -47,7 +65,10 @@
 // the same file, a second definition of one of the four that the preprocessor chooses, and
 // what a save function does outside its loop, preprocessor lines there included (there it
 // only may not name the record or the records' array). It does not read the loaders either:
-// whether a restart reads back what was saved is not its question.
+// whether a restart reads back what was saved is not its question, nor whether a field that
+// was left unwritten because it was not set comes back as not set. And it does not ask how
+// ArduinoJson spells a number: a `double` is written with nine decimal places at most, and
+// with six when a `float` holds its value exactly.
 //
 // The sketch is read as text because the four functions are part of it: they cannot be
 // compiled without the rest. `make test` passes the sketch's path (SERVER_SKETCH). A path
@@ -148,6 +169,36 @@ static const KnownOrNot kMetadataKnownOrNot[] = {
   {"signalBars", "h.flag(meta.signalBars>=0);"},
 };
 
+// Fields that are saved only together with another one. Their writes stand under a condition
+// that asks whether that other field is set, and not whether they are themselves: a time's
+// value, a count since that time, the parts of one report mean something only then. Under
+// any other condition a field that the test counts as saved could stay unwritten while it
+// is set, so each such pair is named: the field, and the one it is saved with.
+struct SavedWith {
+  const char *field;
+  const char *with;
+};
+static const SavedWith kRegistrySavedWith[] = {
+  {"previousValue", "previousLevelEpoch"},          // the earlier level, with its time
+  {"smsAlertsInLastHour", "lastSmsAlertEpoch"},     // the SMS count of the hour that began then
+};
+static const SavedWith kMetadataSavedWith[] = {
+  {"vinVoltageEpoch", "vinVoltage"},                // the supply voltage's time
+  {"locationEpoch", "latitude"},                    // since when the client is at its place
+  {"nwsGridOffice", "nwsGridValid"},                // the weather grid's parts
+  {"nwsGridX", "nwsGridValid"},
+  {"nwsGridY", "nwsGridValid"},
+  {"otaStateEpoch", "otaState"},                    // an update's state: its time, detail and tries
+  {"otaDetail", "otaState"},
+  {"otaAttempts", "otaState"},
+  {"signalRssi", "signalBars"},                     // one signal report
+  {"signalRsrp", "signalBars"},
+  {"signalRsrq", "signalBars"},
+  {"signalRat", "signalBars"},
+  {"signalEpoch", "signalBars"},
+  {"lastSystemAlarmEpoch", "lastSystemAlarmType"},  // the last system alarm's time
+};
+
 // What every hash and every save function has around the statements that name fields, in the
 // same form
 static const char kHashBegins[] = "{flashsave::Hash h;";               // then the loop
@@ -224,7 +275,8 @@ static bool isSign(const Token &token, const char *text) {
 // feed (it ends the line, and a comment with it), a NUL character, a raw string (it may hold
 // a quote), a digraph, and a backslash, a `$` or a character that is not ASCII outside of
 // comments and literals (it may be part of a name). And a literal or a comment that does
-// not end.
+// not end, and a trigraph anywhere: `??/` is a backslash to a compiler that is held to the
+// standard before C++17 (g++ -std=c++14; the sketch's own build, -std=gnu++14, leaves it).
 static bool tokensOfBody(const std::string &sketch, size_t open, std::vector<Token> &tokens, std::string &why) {
   static const char *const kTwoCharSigns[] = {"->", "::", "==", "!=", "<=", ">=", "&&", "||", "++", "--",
                                               "+=", "-=", "*=", "/=", "%=", "|=", "&=", "^=", "<<", ">>"};
@@ -236,6 +288,7 @@ static bool tokensOfBody(const std::string &sketch, size_t open, std::vector<Tok
   for (size_t i = 0; i < open && i < size; ++i) {
     if (sketch[i] == '\n') ++line;
   }
+  const int firstLine = line;
   const auto fail = [&why, &line](const char *what) {
     why = std::string(what) + " (line " + std::to_string(line) + ")";
     return false;
@@ -279,8 +332,8 @@ static bool tokensOfBody(const std::string &sketch, size_t open, std::vector<Tok
     }
     if (c == '\\') {
       size_t last;
-      const size_t end = lineEnds(i, last);
-      if (last == i + 1 || end == i + 1) return fail("a line that goes on in the next one, with a backslash at its end");
+      lineEnds(i, last);
+      if (last == i + 1) return fail("a line that goes on in the next one, with a backslash at its end");
     }
     if (c == '/' && next == '/') {
       size_t last;
@@ -390,10 +443,19 @@ static bool tokensOfBody(const std::string &sketch, size_t open, std::vector<Tok
     if (token.text == "{") {
       ++depth;
     } else if (token.text == "}") {
-      if (--depth == 0) return true;
+      if (--depth == 0) break;  // the brace that closes the function
     }
   }
-  return fail("no brace that closes it");
+  if (depth != 0 || tokens.empty()) return fail("no brace that closes it");
+  // A trigraph, in the code, in a literal or in a comment
+  line = firstLine;
+  for (size_t k = open; k + 2 < i; ++k) {
+    if (sketch[k] == '\n') ++line;
+    if (sketch[k] == '?' && sketch[k + 1] == '?' && sketch[k + 2] != '\0' && strchr("=/'()!<>-", sketch[k + 2]) != nullptr) {
+      return fail("a trigraph (`??` and a third character, which a compiler may read as one other character)");
+    }
+  }
+  return true;
 }
 
 // The tokens from `begin` to `end` in one line, with a blank only where two of them would
@@ -561,25 +623,68 @@ static size_t firstOtherUse(const std::vector<Token> &t, size_t begin, size_t en
   return end;
 }
 
-// True when the tokens from `begin` to `end` are an expression that this test takes fields
-// from: it does not name `obj`, changes nothing, and has no comma outside of brackets (of
-// what stands before such a comma, nothing would be written)
-static bool plainExpression(const std::vector<Token> &t, size_t begin, size_t end) {
-  static const char *const kNotPlain[] = {"=", "+=", "-=", "*=", "/=", "%=", "|=", "&=", "^=", "++", "--", "{", "}", ";"};
-  if (begin >= end) return false;
-  int depth = 0;
-  for (size_t i = begin; i < end; ++i) {
-    if (t[i].kind == Token::DIRECTIVE || isName(t[i], "obj")) return false;
-    if (t[i].kind != Token::SIGN) continue;
-    const std::string &sign = t[i].text;
-    for (const char *notPlain : kNotPlain) {
-      if (sign == notPlain) return false;
-    }
-    if (sign == "(" || sign == "[") ++depth;
-    else if (sign == ")" || sign == "]") --depth;
-    else if (sign == "," && depth == 0) return false;
+// What a write's value is, among the forms this test knows. Only with these is it the
+// field's value that reaches the file: a call, a sum, a comparison, `sizeof` or a comma can
+// name a field and write something else.
+enum class Written { UNKNOWN, WHOLE, SECONDS, CONSTANT };
+
+// The form of the value from `begin` to `end`: `rec.field` (the field as it is),
+// `(uint32_t)rec.field` (a time in whole seconds) or one constant alone. With the first two
+// the field's name comes back in `field`.
+static Written valueForm(const std::vector<Token> &t, size_t begin, size_t end, const std::string &var,
+                         std::string &field) {
+  field.clear();
+  if (end <= begin) return Written::UNKNOWN;
+  if (end - begin == 1) {
+    const Token &only = t[begin];
+    const bool constant = only.kind == Token::STRING || only.kind == Token::NUMBER || only.kind == Token::CHARACTER ||
+                          isName(only, "true") || isName(only, "false");
+    return constant ? Written::CONSTANT : Written::UNKNOWN;
   }
-  return true;
+  const bool cast = end - begin == 6 && isSign(t[begin], "(") && isName(t[begin + 1], "uint32_t") && isSign(t[begin + 2], ")");
+  const size_t at = cast ? begin + 3 : begin;
+  if (end - at != 3 || !isName(t[at], var) || !isSign(t[at + 1], ".") || t[at + 2].kind != Token::NAME) {
+    return Written::UNKNOWN;
+  }
+  field = t[at + 2].text;
+  return cast ? Written::SECONDS : Written::WHOLE;
+}
+
+// How a condition around writes may ask whether a field is set: what follows `rec.field`, as
+// joined() writes it. `!rec.field` is known too. A condition is one such test, or several
+// with `||` between them. Under any other condition (`if (false)`, a flag of the program, a
+// limit of its own) a write that this test counts could stay undone.
+static const char *const kSetTests[] = {"", ">0", ">0.0f", ">0.0", ">=0", "!=0.0f", "[0]!='\\0'"};
+
+// The fields that the condition from `begin` to `end` names, when it has a form this test
+// knows, and those of them of which it asks whether they are set: with such a field set, the
+// condition holds. A field behind a `!` is named and not asked for. False when the condition
+// has no form this test knows.
+static bool conditionForm(const std::vector<Token> &t, size_t begin, size_t end, const std::string &var,
+                          std::set<std::string> &fields, std::set<std::string> &asksSet) {
+  fields.clear();
+  asksSet.clear();
+  size_t at = begin;
+  for (;;) {
+    size_t stop = at;
+    while (stop < end && !isSign(t[stop], "||")) ++stop;
+    size_t name = at;
+    const bool negated = name < stop && isSign(t[name], "!");
+    if (negated) ++name;
+    if (stop < name + 3 || !isName(t[name], var) || !isSign(t[name + 1], ".") || t[name + 2].kind != Token::NAME) {
+      return false;
+    }
+    const std::string test = joined(t, name + 3, stop);
+    bool known = false;
+    for (const char *form : kSetTests) {
+      if (test == form && (!negated || test.empty())) known = true;  // `!` only before the field alone
+    }
+    if (!known) return false;
+    fields.insert(t[name + 2].text);
+    if (!negated) asksSet.insert(t[name + 2].text);
+    if (stop == end) return true;
+    at = stop + 1;  // after the `||`
+  }
 }
 
 template <size_t N>
@@ -597,9 +702,11 @@ static std::string listed(const std::set<std::string> &names) {
 }
 
 // The members that `struct <type> {` declares as a `bool`: of such a member, "set or not" is
-// the whole value. An array of them, a pointer or a function is none. False (and a failed
-// check) when the sketch has not exactly one line `struct <type> {`, or the struct has
-// something this test does not read.
+// the whole value. An array of them or a pointer is none. False (and a failed check) when
+// the sketch has not exactly one line `struct <type> {`, or the struct has something this
+// test does not read: what tokensOfBody() refuses, a preprocessor line (it could choose
+// between two types for one member) and parentheses or braces (after a function's body, the
+// members would not be told apart rightly).
 static bool flagsOf(const std::string &sketch, const char *type, std::set<std::string> &flags) {
   flags.clear();
   const std::string head = std::string("struct ") + type + " {";
@@ -628,33 +735,32 @@ static bool flagsOf(const std::string &sketch, const char *type, std::set<std::s
         type, why.c_str());
   if (!read) return false;
 
-  // Its declarations one by one, without the struct's braces and without preprocessor lines
-  std::vector<Token> t;
-  for (size_t i = 1; i + 1 < all.size(); ++i) {
-    if (all[i].kind != Token::DIRECTIVE) t.push_back(all[i]);
+  // Its declarations one by one, without the struct's braces
+  const std::vector<Token> t(all.begin() + 1, all.end() - 1);
+  const Token *notPlain = nullptr;
+  for (const Token &token : t) {
+    const bool bracket = isSign(token, "(") || isSign(token, ")") || isSign(token, "{") || isSign(token, "}");
+    if (notPlain == nullptr && (token.kind == Token::DIRECTIVE || bracket)) notPlain = &token;
   }
+  check(notPlain == nullptr,
+        "`struct %s` has more than plain members, in line %d: `%s`\n  This test takes from the struct "
+        "which fields are a `bool`, and it reads only members that are declared one after the other: no "
+        "preprocessor line, no function, no type of its own and no braces. Write that another way, or "
+        "teach flash_save_fields_test.cpp to read it.",
+        type, notPlain == nullptr ? 0 : notPlain->line, notPlain == nullptr ? "" : lineOf(sketch, *notPlain).c_str());
+  if (notPlain != nullptr) return false;
   size_t begin = 0;
   while (begin < t.size()) {
-    size_t end = begin;
-    int depth = 0;
-    for (; end < t.size(); ++end) {
-      if (t[end].kind != Token::SIGN) continue;
-      const std::string &sign = t[end].text;
-      if (sign == "(" || sign == "[" || sign == "{") ++depth;
-      else if (sign == ")" || sign == "]" || sign == "}") --depth;
-      else if (sign == ";" && depth == 0) break;
-    }
-    // `bool name;`, also with an initial value, and `bool one, two;`
+    size_t end = begin;  // the declaration's `;`
+    while (end < t.size() && !isSign(t[end], ";")) ++end;
+    // `bool name;`, also with a first value, and `bool one, two;`. A name between brackets is
+    // part of a first value or of an array's size.
     if (isName(t[begin], "bool")) {
-      depth = 0;
+      int brackets = 0;
       for (size_t i = begin + 1; i < end; ++i) {
-        if (t[i].kind == Token::SIGN) {
-          const std::string &sign = t[i].text;
-          if (sign == "(" || sign == "[" || sign == "{") ++depth;
-          else if (sign == ")" || sign == "]" || sign == "}") --depth;
-          continue;
-        }
-        const bool declared = t[i].kind == Token::NAME && depth == 0 && (i == begin + 1 || isSign(t[i - 1], ","));
+        if (isSign(t[i], "[")) ++brackets;
+        if (isSign(t[i], "]")) --brackets;
+        const bool declared = t[i].kind == Token::NAME && brackets == 0 && (i == begin + 1 || isSign(t[i - 1], ","));
         const bool alone = i + 1 >= end || isSign(t[i + 1], ",") || isSign(t[i + 1], "=");
         if (declared && alone) flags.insert(t[i].text);
       }
@@ -682,6 +788,7 @@ struct SavedFile {
   const char *waitsFor;      // how long a reading of this file may wait
   std::set<std::string> readings;
   std::vector<KnownOrNot> knownOrNot;
+  std::map<std::string, std::string> savedWith;  // a field, and the one it is saved with
 };
 
 // What the test took from the sketch for one file
@@ -820,76 +927,174 @@ static bool readRecordsLoop(const std::string &sketch, const SavedFile &file, co
   return inSight && oneWay;
 }
 
+// Where a statement of a save function's loop stands: the conditions it is under, by their
+// places in SaveRead::conditions, and whether it, or one of those, comes after an `else`
+struct Place {
+  std::vector<size_t> under;
+  bool afterElse = false;
+};
+
 // What a save function's loop holds, as far as it is read
 struct SaveRead {
   struct Condition {
-    size_t begin;
-    size_t end;
-    int line;
+    size_t begin = 0;
+    size_t end = 0;
+    int line = 0;
+    std::set<std::string> fields;      // the fields it names
+    std::set<std::string> asksSet;     // those of which it asks whether they are set
+    int ownWrites = 0;                 // the writes that are done whenever it holds
+    Place place;
   };
-  std::set<std::string> written;       // the fields that a write's value names
+  struct ValueWrite {                  // a write whose value is a field
+    std::string field;
+    int line = 0;
+    Place place;
+  };
+  std::set<std::string> written;       // the fields that a write's value is
+  std::set<std::string> inSeconds;     // those of them that are written as (uint32_t)rec.field
+  std::vector<ValueWrite> valueWrites; // each of those writes
   std::map<std::string, int> keys;     // how often each key is written
   std::vector<Condition> conditions;   // of every `if`
   bool shapes = true;                  // every statement was one this test knows
 };
 
+// How many of these statements are writes that are done whenever the statements are reached:
+// under no further condition, and not after an `else`. (What is neither a write nor an `if`
+// nor a block fails where it is read.)
+static int writesOfTheirOwn(const std::vector<Statement> &statements) {
+  int writes = 0;
+  for (const Statement &s : statements) {
+    if (s.kind == Statement::SIMPLE) ++writes;
+    if (s.kind == Statement::BLOCK) writes += writesOfTheirOwn(s.then);
+  }
+  return writes;
+}
+
 // Reads one statement of a save function's loop after the record's entry is made: a write,
 // or an `if` around writes. Returns how many writes it holds.
-static int readSaveStatement(const SavedFile &file, const std::vector<Token> &t, const Statement &s, SaveRead &read) {
+static int readSaveStatement(const SavedFile &file, const std::vector<Token> &t, const Statement &s, const Place &place,
+                             SaveRead &read) {
   const char *fn = file.saveFunction;
   const int line = t[s.begin].line;
   if (s.kind == Statement::BLOCK) {
     int writes = 0;
-    for (const Statement &inner : s.then) writes += readSaveStatement(file, t, inner, read);
+    for (const Statement &inner : s.then) writes += readSaveStatement(file, t, inner, place, read);
     return writes;
   }
   if (s.kind == Statement::IF) {
     const std::string condition = joined(t, s.condBegin, s.condEnd);
-    const bool plain = plainExpression(t, s.condBegin, s.condEnd);
-    check(plain,
-          "%s() has a condition that this test does not read, in line %d: `if(%s)`\n  A condition around a "
-          "write may not name `obj`, may not change anything and has no comma outside of brackets.",
-          fn, line, condition.c_str());
+    SaveRead::Condition c;
+    const bool known = conditionForm(t, s.condBegin, s.condEnd, file.var, c.fields, c.asksSet);
+    check(known,
+          "%s() has a condition that this test does not read, in line %d: `if(%s)`\n  Around a write the "
+          "test knows a test of whether a field of the record is set: `%s.field`, `!%s.field`, `%s.field` "
+          "with `> 0`, `> 0.0f`, `> 0.0`, `>= 0` or `!= 0.0f` after it, `%s.field[0] != '\\0'`, and several "
+          "of these with `||` between them. Under any other condition a write that this test counts "
+          "could stay undone. If the function is to decide a write another way, teach "
+          "flash_save_fields_test.cpp that form.",
+          fn, line, condition.c_str(), file.var, file.var, file.var, file.var);
+    c.begin = s.condBegin;
+    c.end = s.condEnd;
+    c.line = line;
+    c.ownWrites = writesOfTheirOwn(s.then);
+    c.place = place;
+    Place inside = place;  // of what the condition decides
+    inside.under.push_back(read.conditions.size());
+    Place otherwise = place;  // of what comes after its `else`
+    otherwise.afterElse = true;
+    read.conditions.push_back(c);
     int writes = 0;
-    for (const Statement &inner : s.then) writes += readSaveStatement(file, t, inner, read);
-    for (const Statement &inner : s.orElse) writes += readSaveStatement(file, t, inner, read);
+    for (const Statement &inner : s.then) writes += readSaveStatement(file, t, inner, inside, read);
+    for (const Statement &inner : s.orElse) writes += readSaveStatement(file, t, inner, otherwise, read);
     check(writes > 0,
           "%s() has a condition that decides no write, in line %d: `if(%s)`\n  This test takes a field "
           "that only a condition names for saved when the condition decides a write. If the write was "
           "taken out, take out the condition too.",
           fn, line, condition.c_str());
-    if (!plain || writes == 0) read.shapes = false;
-    SaveRead::Condition c;
-    c.begin = s.condBegin;
-    c.end = s.condEnd;
-    c.line = line;
-    read.conditions.push_back(c);
+    if (!known || writes == 0) read.shapes = false;
     return writes;
   }
   // A write: obj["key"] = <value>;
   const size_t b = s.begin;
   const bool write = s.end - b >= 7 && isName(t[b], "obj") && isSign(t[b + 1], "[") && t[b + 2].kind == Token::STRING &&
-                     isSign(t[b + 3], "]") && isSign(t[b + 4], "=") && plainExpression(t, b + 5, s.end - 1);
+                     isSign(t[b + 3], "]") && isSign(t[b + 4], "=");
   check(write,
         "%s() has a statement in its loop that this test does not read, in line %d: `%s`\n  After the "
         "record's entry is made, the test knows a write, `obj[\"key\"] = <value>;`, and `if (<condition>)`, "
-        "with or without `else`, around writes. A value may not name `obj`, may not change anything and "
-        "has no comma outside of brackets. If the function is to save a field another way, or to leave "
-        "out other records, teach flash_save_fields_test.cpp that.",
+        "with or without `else`, around writes. If the function is to save a field another way, or to "
+        "leave out other records, teach flash_save_fields_test.cpp that.",
         fn, line, joined(t, s.begin, s.end).c_str());
   if (!write) {
     read.shapes = false;
     return 0;
   }
-  const int times = ++read.keys[t[b + 2].text];
+  // The key as it is spelled is the key: "\x6e" and "n" are one key to the compiler and two here
+  const std::string &key = t[b + 2].text;
+  const bool plainKey = key.size() > 2 && key.find('\\') == std::string::npos;
+  check(plainKey,
+        "%s() writes obj[%s], in line %d: a key that this test does not read, because it is empty or has "
+        "a backslash. Two keys that are spelled differently can be one key to the compiler, and the "
+        "later write would take the earlier one's place in the file unseen. Spell the key plainly.",
+        fn, key.c_str(), line);
+  const int times = ++read.keys[key];
   check(times == 1,
         "%s() writes obj[%s] a second time, in line %d. The later write takes the earlier one's place in "
         "the file, and this test would count the fields of both as saved. Teach "
         "flash_save_fields_test.cpp which of the two counts.",
-        fn, t[b + 2].text.c_str(), line);
-  if (times != 1) read.shapes = false;
-  for (const std::string &field : fieldsIn(t, b + 5, s.end - 1, file.var)) read.written.insert(field);
+        fn, key.c_str(), line);
+  std::string field;
+  const Written written = valueForm(t, b + 5, s.end - 1, file.var, field);
+  check(written != Written::UNKNOWN,
+        "%s() writes obj[%s] with a value that this test does not read, in line %d: `%s`\n  The test knows "
+        "`%s.field` (the field as it is), `(uint32_t)%s.field` (a time in whole seconds) and one constant "
+        "alone. Only then is it the field's value that reaches the file: a call, a sum, a comparison, "
+        "`sizeof` or a comma can name a field and write something else. If a field is to be saved "
+        "another way, teach flash_save_fields_test.cpp that form.",
+        fn, key.c_str(), line, joined(t, b + 5, s.end - 1).c_str(), file.var, file.var);
+  if (!plainKey || times != 1 || written == Written::UNKNOWN) read.shapes = false;
+  if (written == Written::WHOLE || written == Written::SECONDS) {
+    read.written.insert(field);
+    SaveRead::ValueWrite valueWrite;
+    valueWrite.field = field;
+    valueWrite.line = line;
+    valueWrite.place = place;
+    read.valueWrites.push_back(valueWrite);
+  }
+  if (written == Written::SECONDS) read.inSeconds.insert(field);
   return 1;
+}
+
+// Whether `field` is saved whenever it is set, at a place under conditions: each of them
+// has to ask whether the field itself is set, or the one it is saved with, so that what is
+// set is written, and nothing may come after an `else`. Says what is wrong when it is not
+// so. `how` is what stands there: "writes" for a write of the field's value, "saves the
+// flag" for the condition that is the flag alone.
+static bool heldAtItsPlace(const SavedFile &file, const std::vector<Token> &t, const SaveRead &read, const char *how,
+                           const std::string &field, const Place &place, int line) {
+  check(!place.afterElse,
+        "%s() %s %s.%s after an `else`, in line %d: only while a condition does not hold. This test "
+        "does not read that form: a field that it counts as saved could stay unwritten while it is set. "
+        "Write the field another way, or teach flash_save_fields_test.cpp what that form saves.",
+        file.saveFunction, how, file.var, field.c_str(), line);
+  if (place.afterElse) return false;
+  const auto with = file.savedWith.find(field);
+  bool held = true;
+  for (const size_t n : place.under) {
+    const SaveRead::Condition &c = read.conditions[n];
+    const bool asks = c.asksSet.count(field) == 1 || (with != file.savedWith.end() && c.asksSet.count(with->second) == 1);
+    check(asks,
+          "%s() %s %s.%s only while `if(%s)` holds, in line %d (the condition is in line %d), and that "
+          "condition does not ask whether %s.%s is set. This test counts the field as saved, and it would "
+          "stay unwritten while it is set.\n  Under a condition the test knows a field's write when the "
+          "condition asks whether that field itself is set (what is not set needs no write), or the field "
+          "that flash_save_fields_test.cpp names as the one it is saved with. If %s.%s means something only "
+          "together with a field that the condition asks for, name the two there. If not, take it out of "
+          "the condition.",
+          file.saveFunction, how, file.var, field.c_str(), joined(t, c.begin, c.end).c_str(), line, c.line, file.var,
+          field.c_str(), file.var, field.c_str());
+    if (!asks) held = false;
+  }
+  return held;
 }
 
 // Holds a file's two lists against each other. True when both functions were read to their
@@ -980,12 +1185,17 @@ static bool checkFile(const std::string &sketch, const SavedFile &file, FieldSet
           "function.",
           file.saveFunction, kSaveEntry);
     if (!entry) shapes = false;
-    for (size_t n = 3; n < s.size(); ++n) readSaveStatement(file, t, s[n], saveLoop);
+    for (size_t n = 3; n < s.size(); ++n) readSaveStatement(file, t, s[n], Place(), saveLoop);
     if (!saveLoop.shapes) shapes = false;
+
+    // A write under a condition is done whenever its field is set
+    for (const SaveRead::ValueWrite &w : saveLoop.valueWrites) {
+      if (!heldAtItsPlace(file, t, saveLoop, "writes", w.field, w.place, w.line)) shapes = false;
+    }
 
     for (const SaveRead::Condition &c : saveLoop.conditions) {
       const std::string condition = joined(t, c.begin, c.end);
-      for (const std::string &field : fieldsIn(t, c.begin, c.end, var)) {
+      for (const std::string &field : c.fields) {
         if (saveLoop.written.count(field) == 1) continue;  // the condition decides whether it is written
         const bool alone = condition == var + "." + field || condition == "!" + var + "." + field;
         check(alone,
@@ -1001,7 +1211,15 @@ static bool checkFile(const std::string &sketch, const SavedFile &file, FieldSet
               "value that leaves it set would not be saved. Write the value, or take the field out of the "
               "condition.",
               file.saveFunction, file.var, field.c_str(), condition.c_str(), c.line, file.recordType, field.c_str());
-        if (alone && flag) {
+        // The file says whether the flag is set by a write that is done whenever the condition holds
+        const bool told = c.ownWrites > 0;
+        check(!alone || !flag || told,
+              "%s() saves the flag %s.%s by `if(%s)` alone, in line %d, and every write that this condition "
+              "decides stands under a further condition or after the `else`. While that one is not done, "
+              "nothing in the file says whether the flag is set, and this test would count the flag as "
+              "saved. Give the flag a write right under its own condition, as `obj[\"key\"] = true;`.",
+              file.saveFunction, file.var, field.c_str(), condition.c_str(), c.line);
+        if (alone && flag && told && heldAtItsPlace(file, t, saveLoop, "saves the flag", field, c.place, c.line)) {
           savedAsFlag.insert(field);
         } else {
           shapes = false;
@@ -1042,6 +1260,18 @@ static bool checkFile(const std::string &sketch, const SavedFile &file, FieldSet
           "it out of the hash, or out of the readings in flash_save_fields_test.cpp if a restart must "
           "not take it back.",
           file.hashFunction, file.var, field.c_str());
+  }
+
+  // What is saved in whole seconds is a time that the next report brings again: a reading.
+  // Of a field that the hash reads, the file has to hold the value.
+  for (const std::string &field : saveLoop.inSeconds) {
+    check(hashed.count(field) == 0,
+          "%s() saves %s.%s in whole seconds, as `(uint32_t)%s.%s`, and %s() reads the field. The file "
+          "then holds less than the value that the hash reads: a setting of 12.5 would come back as 12, "
+          "and a change that the cast drops would ask for a save that puts the same text on the chip. "
+          "Save the field as it is, or take it out of the hash. If it is a time of which only the whole "
+          "second counts, teach flash_save_fields_test.cpp that.",
+          file.saveFunction, file.var, field.c_str(), file.var, field.c_str(), file.hashFunction);
   }
 
   // The hash reads nothing that is not saved
@@ -1148,7 +1378,7 @@ static void saveModel() {
 }
 )MODEL";
 
-static const char *const kModelReadings[] = {"level", "voltsEpoch", "readingEpoch"};
+static const char *const kModelReadings[] = {"level", "voltsEpoch", "readingEpoch", "removalEpoch"};
 static const char *const kModelSaved[] = {"clientUid", "label", "level", "alarmActive", "volts", "voltsEpoch", "removalPending"};
 static const char *const kModelHashed[] = {"clientUid", "label", "alarmActive", "volts", "removalPending"};
 
@@ -1167,6 +1397,9 @@ static const OwnCase kOwnCases[] = {
    "modelKeyHash() no longer leaves out a record"},
   {"a second skip in the hash", "h.text(rec.label);", "if (rec.kind == 1) continue;\n    h.text(rec.label);",
    "modelKeyHash() has a statement in its loop that this test does not read"},
+  {"a second skip after a block comment over two lines, told with its line", "obj[\"l\"] = rec.level;",
+   "/* the level,\n       as it was reported */\n    if (rec.kind == 1) continue;\n    obj[\"l\"] = rec.level;",
+   "saveModel() has a statement in its loop that this test does not read, in line 45: `continue;`"},
   {"a second skip in the save function", "obj[\"c\"] = rec.clientUid;",
    "if (rec.kind == 1) continue;\n    obj[\"c\"] = rec.clientUid;",
    "saveModel() has a statement in its loop that this test does not read"},
@@ -1181,8 +1414,7 @@ static const OwnCase kOwnCases[] = {
    "obj[\"l\"] = rec.level;\n    obj[\"o\"] = rec  // whose it is\n        ./* */owner;",
    "saves rec.owner, which modelKeyHash() does not read"},
   {"a new saved field in an else", "obj[\"rp\"] = true;\n    }",
-   "obj[\"rp\"] = true;\n    } else {\n      obj[\"o\"] = rec.owner;\n    }",
-   "saves rec.owner, which modelKeyHash() does not read"},
+   "obj[\"rp\"] = true;\n    } else {\n      obj[\"o\"] = rec.owner;\n    }", "saveModel() writes rec.owner after an `else`"},
   {"a new field saved as a flag", "obj[\"l\"] = rec.level;", "obj[\"l\"] = rec.level;\n    if (rec.muted) obj[\"m\"] = true;",
    "saves rec.muted, which modelKeyHash() does not read"},
   // A field taken out of the hash, or only seemingly in it
@@ -1196,6 +1428,12 @@ static const OwnCase kOwnCases[] = {
    "modelKeyHash() has a statement in its loop that this test does not read"},
   {"a comment that takes the next line with it", "h.flag(rec.alarmActive);", "// the alarm \\\n    h.flag(rec.alarmActive);",
    "modelKeyHash() cannot be read by this test"},
+  {"a hashed field's line in a comment that begins with /*/", "h.text(rec.label);", "/*/ h.text(rec.label); /* */",
+   "saves rec.label, which modelKeyHash() does not read"},
+  {"a comment that takes the next line with it, with blanks after the backslash", "h.flag(rec.alarmActive);",
+   "// the alarm \\  \n    h.flag(rec.alarmActive);", "modelKeyHash() cannot be read by this test"},
+  {"a comment that takes the next line with it, with Windows line ends", "h.flag(rec.alarmActive);",
+   "// the alarm \\\r\n    h.flag(rec.alarmActive);", "modelKeyHash() cannot be read by this test"},
   {"a hashed field read through a cast", "h.text(rec.label);", "h.text((const char *)rec.label);",
    "modelKeyHash() has a statement in its loop that this test does not read"},
   {"a field handed to another hash", "h.text(rec.label);", "other.text(rec.label);",
@@ -1231,16 +1469,106 @@ static const OwnCase kOwnCases[] = {
   {"a flag's write is gone", "      obj[\"rp\"] = true;\n", "", "saveModel() has a condition that decides no write"},
   {"a number saved only as set or not", "if (rec.removalPending) {", "if (rec.kind) {",
    "saveModel() saves rec.kind only as set or not"},
-  {"a flag's condition names more than the flag", "if (rec.removalPending) {", "if (rec.removalPending && rec.level > 0.0f) {",
+  {"a flag's condition names more than the flag", "if (rec.removalPending) {", "if (rec.removalPending || rec.level > 0.0f) {",
    "saveModel() names rec.removalPending in a condition"},
   {"a key is written a second time", "obj[\"l\"] = rec.level;", "obj[\"l\"] = rec.level;\n    obj[\"n\"] = \"\";",
    "saveModel() writes obj[\"n\"] a second time"},
+  // A write's value that is not the field's value, or not only that
+  {"a field named only inside sizeof", "obj[\"a\"] = rec.alarmActive;", "obj[\"a\"] = sizeof(rec.alarmActive);",
+   "saveModel() writes obj[\"a\"] with a value that this test does not read"},
+  {"a field before a comma in parentheses, whose value is thrown away", "obj[\"a\"] = rec.alarmActive;",
+   "obj[\"a\"] = (rec.alarmActive, false);", "saveModel() writes obj[\"a\"] with a value that this test does not read"},
+  {"a field that only chooses between two constants", "obj[\"a\"] = rec.alarmActive;", "obj[\"a\"] = rec.alarmActive ? 1 : 1;",
+   "saveModel() writes obj[\"a\"] with a value that this test does not read"},
+  {"a field multiplied by zero", "obj[\"l\"] = rec.level;", "obj[\"l\"] = rec.level * 0;",
+   "saveModel() writes obj[\"l\"] with a value that this test does not read"},
+  {"a field compared, so that only set or not is written", "obj[\"l\"] = rec.level;", "obj[\"l\"] = rec.level > 0.0f;",
+   "saveModel() writes obj[\"l\"] with a value that this test does not read"},
+  {"a field handed to a function", "obj[\"l\"] = rec.level;", "obj[\"l\"] = roundf((float)rec.level * 10.0f) / 10.0f;",
+   "saveModel() writes obj[\"l\"] with a value that this test does not read"},
+  {"a field through a cast that keeps less of it", "obj[\"l\"] = rec.level;", "obj[\"l\"] = (bool)rec.level;",
+   "saveModel() writes obj[\"l\"] with a value that this test does not read"},
+  {"a write's value is a variable of the program", "obj[\"a\"] = rec.alarmActive;", "obj[\"a\"] = gLastAlarm;",
+   "saveModel() writes obj[\"a\"] with a value that this test does not read"},
+  {"a write's value is the field of something else", "obj[\"l\"] = rec.level;", "obj[\"l\"] = gSpare.level;",
+   "saveModel() writes obj[\"l\"] with a value that this test does not read"},
+  {"a write's value is a field in parentheses, a form the reading was not taught", "obj[\"l\"] = rec.level;",
+   "obj[\"l\"] = (rec.level);", "saveModel() writes obj[\"l\"] with a value that this test does not read"},
   {"a comma after a write's value", "obj[\"l\"] = rec.level;", "obj[\"l\"] = rec.level, rec.owner;",
-   "saveModel() has a statement in its loop that this test does not read"},
+   "saveModel() writes obj[\"l\"] with a value that this test does not read"},
   {"a write's value changes something on its way", "obj[\"a\"] = rec.alarmActive;", "obj[\"a\"] = gLastAlarm = rec.alarmActive;",
-   "saveModel() has a statement in its loop that this test does not read"},
+   "saveModel() writes obj[\"a\"] with a value that this test does not read"},
   {"a write's value is taken from the entry itself", "obj[\"a\"] = rec.alarmActive;", "obj[\"a\"] = obj[\"c\"];",
+   "saveModel() writes obj[\"a\"] with a value that this test does not read"},
+  {"a field that the hash reads, saved in whole seconds", "obj[\"a\"] = rec.alarmActive;",
+   "obj[\"a\"] = (uint32_t)rec.alarmActive;",
+   "saveModel() saves rec.alarmActive in whole seconds"},
+  // A write that its condition could leave undone while the field is set
+  {"a write under a condition that asks for another field", "obj[\"a\"] = rec.alarmActive;",
+   "if (rec.level > 0.0f) obj[\"a\"] = rec.alarmActive;",
+   "saveModel() writes rec.alarmActive only while `if(rec.level>0.0f)` holds"},
+  {"a write moved into the block of another field", "obj[\"a\"] = rec.alarmActive;\n    if (rec.volts > 0.0f) {\n",
+   "if (rec.volts > 0.0f) {\n      obj[\"a\"] = rec.alarmActive;\n",
+   "saveModel() writes rec.alarmActive only while `if(rec.volts>0.0f)` holds"},
+  {"a field written only while it is not set", "if (rec.volts > 0.0f) {", "if (!rec.volts) {",
+   "saveModel() writes rec.volts only while `if(!rec.volts)` holds"},
+  {"a field that is saved with another, under a third one's condition", "      obj[\"ve\"] = (uint32_t)rec.voltsEpoch;\n    }",
+   "    }\n    if (rec.level > 0.0f) obj[\"ve\"] = (uint32_t)rec.voltsEpoch;",
+   "saveModel() writes rec.voltsEpoch only while `if(rec.level>0.0f)` holds"},
+  {"inside a field's own condition, a second one that asks for another field", "obj[\"v\"] = rec.volts;",
+   "if (rec.alarmActive) obj[\"v\"] = rec.volts;", "saveModel() writes rec.volts only while `if(rec.alarmActive)` holds"},
+  {"a field's own condition inside one that asks for another field", "if (rec.label[0] != '\\0') obj[\"n\"] = rec.label;",
+   "if (rec.alarmActive) {\n      if (rec.label[0] != '\\0') obj[\"n\"] = rec.label;\n    }",
+   "saveModel() writes rec.label only while `if(rec.alarmActive)` holds"},
+  {"a flag saved inside another field's block",
+   "      obj[\"ve\"] = (uint32_t)rec.voltsEpoch;\n    }\n    if (rec.removalPending) {\n      obj[\"rp\"] = true;\n    }",
+   "      obj[\"ve\"] = (uint32_t)rec.voltsEpoch;\n      if (rec.removalPending) {\n        obj[\"rp\"] = true;\n      }\n    }",
+   "saveModel() saves the flag rec.removalPending only while `if(rec.volts>0.0f)` holds"},
+  {"a flag saved after another condition's else",
+   "      obj[\"ve\"] = (uint32_t)rec.voltsEpoch;\n    }\n    if (rec.removalPending) {",
+   "      obj[\"ve\"] = (uint32_t)rec.voltsEpoch;\n    } else if (rec.removalPending) {",
+   "saveModel() saves the flag rec.removalPending after an `else`"},
+  // A flag that its condition alone saves, and no write is done whenever the condition holds
+  {"a flag whose only write stands under a further condition", "      obj[\"rp\"] = true;\n",
+   "      if (rec.volts > 0.0f) obj[\"rp\"] = true;\n",
+   "saveModel() saves the flag rec.removalPending by `if(rec.removalPending)` alone"},
+  {"a flag whose only write stands after its else", "if (rec.removalPending) {\n      obj[\"rp\"] = true;\n    }",
+   "if (rec.removalPending) {\n    } else {\n      obj[\"rp\"] = true;\n    }",
+   "saveModel() saves the flag rec.removalPending by `if(rec.removalPending)` alone"},
+  // A key that is not spelled plainly
+  {"a key spelled with an escape, after the same key spelled plainly", "obj[\"l\"] = rec.level;",
+   "obj[\"l\"] = rec.level;\n    obj[\"\\x6e\"] = \"\";", "saveModel() writes obj[\"\\x6e\"], in line"},
+  {"a key spelled with an octal escape", "obj[\"l\"] = rec.level;", "obj[\"l\"] = rec.level;\n    obj[\"\\156\"] = \"\";",
+   "saveModel() writes obj[\"\\156\"], in line"},
+  {"a key spelled with a universal character name", "obj[\"l\"] = rec.level;",
+   "obj[\"l\"] = rec.level;\n    obj[\"\\u006e\"] = \"\";", "saveModel() writes obj[\"\\u006e\"], in line"},
+  {"an empty key", "obj[\"l\"] = rec.level;", "obj[\"\"] = rec.level;", "saveModel() writes obj[\"\"], in line"},
+  {"a key of two literals side by side", "obj[\"l\"] = rec.level;", "obj[\"l\"] = rec.level;\n    obj[\"\" \"n\"] = \"\";",
    "saveModel() has a statement in its loop that this test does not read"},
+  {"a key with a prefix", "obj[\"l\"] = rec.level;", "obj[\"l\"] = rec.level;\n    obj[u8\"n\"] = \"\";",
+   "saveModel() has a statement in its loop that this test does not read"},
+  {"a key that is a name", "obj[\"l\"] = rec.level;", "obj[\"l\"] = rec.level;\n    obj[kLabelKey] = \"\";",
+   "saveModel() has a statement in its loop that this test does not read"},
+  // A condition under which a write could stay undone
+  {"a write under a condition that is never true", "if (rec.label[0] != '\\0') obj[\"n\"] = rec.label;",
+   "if (false) obj[\"n\"] = rec.label;", "saveModel() has a condition that this test does not read"},
+  {"a write under a condition that tests nothing of the record", "if (rec.label[0] != '\\0') obj[\"n\"] = rec.label;",
+   "if (gVerbose) obj[\"n\"] = rec.label;", "saveModel() has a condition that this test does not read"},
+  {"a write under a set test of something else's field of the same name", "if (rec.label[0] != '\\0') obj[\"n\"] = rec.label;",
+   "if (gSpare.label[0] != '\\0') obj[\"n\"] = rec.label;", "saveModel() has a condition that this test does not read"},
+  {"a write under a set test with `&& false` after it", "if (rec.label[0] != '\\0') obj[\"n\"] = rec.label;",
+   "if (rec.label[0] != '\\0' && false) obj[\"n\"] = rec.label;",
+   "saveModel() has a condition that this test does not read"},
+  {"a write under a limit of its own", "if (rec.volts > 0.0f) {", "if (rec.volts > 5.0f) {",
+   "saveModel() has a condition that this test does not read"},
+  {"a write under a comparison with another character", "if (rec.label[0] != '\\0') obj[\"n\"] = rec.label;",
+   "if (rec.label[0] != 'X') obj[\"n\"] = rec.label;", "saveModel() has a condition that this test does not read"},
+  {"a condition in parentheses with a comma", "if (rec.label[0] != '\\0') obj[\"n\"] = rec.label;",
+   "if ((rec.label[0] != '\\0', false)) obj[\"n\"] = rec.label;", "saveModel() has a condition that this test does not read"},
+  {"a condition that ends with `||`", "if (rec.volts > 0.0f) {", "if (rec.volts > 0.0f || ) {",
+   "saveModel() has a condition that this test does not read"},
+  {"a negated set test", "if (rec.volts > 0.0f) {", "if (!rec.volts > 0.0f) {",
+   "saveModel() has a condition that this test does not read"},
   {"a write hidden in a condition", "if (rec.volts > 0.0f) {", "if (obj[\"o\"].set(rec.owner)) {",
    "saveModel() has a condition that this test does not read"},
   {"the record's entry is emptied again", "obj[\"a\"] = rec.alarmActive;", "obj[\"a\"] = rec.alarmActive;\n    obj.clear();",
@@ -1255,10 +1583,36 @@ static const OwnCase kOwnCases[] = {
    "saveModel() has a statement in its loop that this test does not read"},
   {"a loop inside the loop", "obj[\"l\"] = rec.level;", "for (int k = 0; k < 2; ++k) obj[\"l\"] = rec.level;",
    "saveModel() has something in its loop over the records that this test does not read"},
+  {"a loop right after a condition, without braces", "if (rec.label[0] != '\\0') obj[\"n\"] = rec.label;",
+   "if (rec.label[0] != '\\0') while (false) obj[\"n\"] = rec.label;",
+   "saveModel() has something in its loop over the records that this test does not read: a loop, a switch or a jump in line"},
+  {"a loop right after an else", "if (rec.label[0] != '\\0') obj[\"n\"] = rec.label;",
+   "if (rec.label[0] != '\\0') obj[\"n\"] = rec.label; else while (false) obj[\"x\"] = 1;",
+   "saveModel() has something in its loop over the records that this test does not read: a loop, a switch or a jump in line"},
+  {"a condition that the compiler decides", "if (rec.label[0] != '\\0') obj[\"n\"] = rec.label;",
+   "if constexpr (sizeof(int) > 8) obj[\"n\"] = rec.label;",
+   "saveModel() has something in its loop over the records that this test does not read: an `if` without a condition in "
+   "parentheses"},
+  {"a loop inside a condition", "obj[\"ve\"] = (uint32_t)rec.voltsEpoch;",
+   "for (int k = 0; k < 2; ++k) obj[\"ve\"] = (uint32_t)rec.voltsEpoch;",
+   "saveModel() has something in its loop over the records that this test does not read"},
+  {"a jump in an else", "obj[\"rp\"] = true;\n    }", "obj[\"rp\"] = true;\n    } else {\n      goto done;\n    }",
+   "saveModel() has something in its loop over the records that this test does not read"},
   // What a compiler reads another way than this test would
   {"a raw string that holds a quote, and a write after it", "obj[\"l\"] = rec.level;",
    "obj[\"l\"] = rec.level;\n    obj[\"x\"] = R\"(\")\"; obj[\"o\"] = rec.owner; //\"\n    ;",
    "saveModel() cannot be read by this test"},
+  {"a carriage return alone between two statements", "obj[\"l\"] = rec.level;", "obj[\"l\"] = rec.level;\r    obj[\"k1\"] = 1;",
+   "saveModel() cannot be read by this test: it has a carriage return without a line feed after it"},
+  {"a statement that goes on in the next line after a backslash", "obj[\"l\"] = rec.level;", "obj[\"l\"] = \\\n        rec.level;",
+   "saveModel() cannot be read by this test: it has a line that goes on in the next one"},
+  {"a string that goes on in the next line after a backslash", "obj[\"l\"] = rec.level;",
+   "obj[\"l\"] = rec.level;\n    obj[\"q\"] = \"the \\\nlevel\";",
+   "saveModel() cannot be read by this test: it has a string or a character literal that does not end on its line"},
+  {"a block comment that does not end", "writeModel(doc);\n#endif\n}", "writeModel(doc);  /* the end\n#endif\n}",
+   "saveModel() cannot be read by this test: it has a comment that does not end"},
+  {"the save function's last brace is missing", "writeModel(doc);\n#endif\n}", "writeModel(doc);\n#endif\n",
+   "saveModel() cannot be read by this test: it has no brace that closes it"},
   {"a comment that ends at a carriage return, and a write after it", "obj[\"l\"] = rec.level;",
    "obj[\"l\"] = rec.level;  // the level\r    obj[\"o\"] = rec.owner;", "saveModel() cannot be read by this test"},
   {"a comment whose end is split over two lines, and a write after it", "obj[\"l\"] = rec.level;",
@@ -1268,23 +1622,51 @@ static const OwnCase kOwnCases[] = {
    "obj[\"l\"] = rec.level;  /* the level *\\\r/ obj[\"o\"] = rec.owner;  /* and whose it is */",
    "saveModel() cannot be read by this test"},
   {"numbers with a ' between their digits, and a write between them", "obj[\"l\"] = rec.level;",
-   "obj[\"l\"] = rec.level * 1'000; obj[\"o\"] = rec.owner; obj[\"m\"] = 2'000;",
+   "obj[\"l\"] = rec.level;\n    obj[\"k1\"] = 1'000; obj[\"o\"] = rec.owner; obj[\"k2\"] = 2'000;",
    "saves rec.owner, which modelKeyHash() does not read"},
   {"strings that end with a backslash, and a write between them", "obj[\"l\"] = rec.level;",
    "obj[\"l\"] = rec.level;\n    obj[\"q\"] = \"\\\\\"; obj[\"o\"] = rec.owner; obj[\"r\"] = \"\\\\\";",
    "saves rec.owner, which modelKeyHash() does not read"},
+  {"a preprocessor line that ends at a carriage return, and a record's field written after it",
+   "  writeModel(doc);\n#endif",
+   "#endif\r  doc[0][\"o\"] = gModelRecords[0].owner;\n#ifdef FILESYSTEM_AVAILABLE\n  writeModel(doc);\n#endif",
+   "saveModel() cannot be read by this test"},
+  {"a preprocessor line that goes on in the next one", "#ifdef FILESYSTEM_AVAILABLE\n  if (gModelCount == 0) {",
+   "#if defined(FILESYSTEM_AVAILABLE) && \\\n    defined(MODEL)\n  if (gModelCount == 0) {",
+   "saveModel() cannot be read by this test"},
+  {"a comment that begins with /*/ on a preprocessor line and goes on", "#ifdef FILESYSTEM_AVAILABLE\n  if (gModelCount == 0) {",
+   "#ifdef FILESYSTEM_AVAILABLE /*/ only with\n  a file system */\n  if (gModelCount == 0) {",
+   "saveModel() cannot be read by this test"},
+  {"a comment that begins on a preprocessor line and goes on", "#ifdef FILESYSTEM_AVAILABLE\n  if (gModelCount == 0) {",
+   "#ifdef FILESYSTEM_AVAILABLE /* only with\n  a file system */\n  if (gModelCount == 0) {",
+   "saveModel() cannot be read by this test"},
   {"braces written as digraphs", "if (rec.removalPending) {\n      obj[\"rp\"] = true;\n    }",
    "if (rec.removalPending) <%\n      obj[\"rp\"] = true;\n    %>", "saveModel() cannot be read by this test"},
+  {"a key spelled with a trigraph, which is a backslash to some compilers", "obj[\"l\"] = rec.level;",
+   "obj[\"l\"] = rec.level;\n    obj[\"?\?/x6e\"] = \"\";",
+   "saveModel() cannot be read by this test: it has a trigraph (`?\?` and a third character, which a compiler may read as one "
+   "other character) (line 44)"},
+  {"a comment that ends with a trigraph, and takes the next line with it for some compilers", "h.flag(rec.alarmActive);",
+   "// the alarm ?\?/\n    h.flag(rec.alarmActive);", "modelKeyHash() cannot be read by this test: it has a trigraph"},
+  {"a string that ends with a trigraph for a bracket", "obj[\"l\"] = rec.level;",
+   "obj[\"l\"] = rec.level;\n    obj[\"q\"] = \"what?\?)\";",
+   "saveModel() cannot be read by this test: it has a trigraph"},
   // Fields and records out of the test's sight
   {"the record is taken from another array", "gModelRecords[i];\n    if (rec.clientUid[0] == '\\0') continue;\n",
    "gSpareRecords[i];\n    if (rec.clientUid[0] == '\\0') continue;\n", "saveModel() no longer gets its record as"},
   {"the record handed to another function, in the save function", "obj[\"l\"] = rec.level;", "writeLevel(obj, rec);",
+   "saveModel() uses `rec` other than as rec.field"},
+  {"the record handed to another function, first of two", "obj[\"l\"] = rec.level;", "writeLevel(rec, obj);",
    "saveModel() uses `rec` other than as rec.field"},
   {"the record handed to another function, in the hash", "h.text(rec.label);", "hashNames(h, rec);",
    "modelKeyHash() uses `rec` other than as rec.field"},
   {"a field through a pointer", "obj[\"l\"] = rec.level;", "obj[\"l\"] = (&rec)->level;",
    "saveModel() uses `rec` other than as rec.field"},
   {"a member of something else that has the record's name", "obj[\"l\"] = rec.level;", "obj[\"l\"] = gSpare.rec.level;",
+   "saveModel() uses `rec` other than as rec.field"},
+  {"a member of something else, through a pointer", "obj[\"l\"] = rec.level;", "obj[\"l\"] = gSpare->rec.level;",
+   "saveModel() uses `rec` other than as rec.field"},
+  {"a member of a namespace or a class", "obj[\"l\"] = rec.level;", "obj[\"l\"] = Spare::rec.level;",
    "saveModel() uses `rec` other than as rec.field"},
   {"the loop's index handed on", "obj[\"l\"] = rec.level;", "obj[\"l\"] = levelOf(i);", "saveModel() names `i` in its loop"},
   {"another record's field in the loop", "obj[\"l\"] = rec.level;", "obj[\"l\"] = gModelRecords[0].level;",
@@ -1301,6 +1683,21 @@ static const OwnCase kOwnCases[] = {
   {"a new field whose name goes on with a character outside ASCII", "obj[\"l\"] = rec.level;",
    "obj[\"l\"] = rec.level;\n    obj[\"o\"] = rec.level\xc3\xa9;", "saveModel() cannot be read by this test"},
   // The record's struct, the functions and their loops
+  {"the record's struct has something the reading refuses", "char label[24];",
+   "char label[24];  // the name \\\n  bool level;", "`struct ModelRecord` cannot be read by this test"},
+  {"the record's struct has a function, and two numbers declared in one line after it", "bool muted;",
+   "bool isMuted() const { return muted; }\n  float muted, removalPending2;", "`struct ModelRecord` has more than plain members"},
+  {"the record's struct declares a function", "bool muted;", "bool muted;\n  bool isMuted() const;",
+   "`struct ModelRecord` has more than plain members"},
+  {"the record's struct has a member with a first value in braces", "bool muted;", "bool muted{false};",
+   "`struct ModelRecord` has more than plain members"},
+  {"a flag that became a number, declared second in a line with a first value", "bool alarmActive;",
+   "uint8_t spare = 0, alarmActive = 0;", "modelKeyHash() reads rec.alarmActive with h.flag()"},
+  {"a flag that became a number, and that another flag's first value names between brackets", "bool alarmActive;",
+   "uint8_t alarmActive;\n  bool spare = kTable[0, alarmActive = 1];", "modelKeyHash() reads rec.alarmActive with h.flag()"},
+  {"the record's struct lets the preprocessor choose a member's type", "bool removalPending;",
+   "#ifdef MODEL_WIDE\n  uint8_t removalPending;\n#else\n  bool removalPending;\n#endif",
+   "`struct ModelRecord` has more than plain members"},
   {"the record's struct is renamed", "struct ModelRecord {", "struct ModelRecordV2 {", "0 lines `struct ModelRecord {`"},
   {"the record's struct is there twice", "struct ModelRecord {", "struct ModelRecord {\n};\nstruct ModelRecord {",
    "2 lines `struct ModelRecord {`"},
@@ -1324,20 +1721,44 @@ static const OwnCase kOwnCases[] = {
   {"other blanks and line breaks in the hash", "h.flag(rec.volts > 0.0f);", "h . flag ( rec.volts\n        >0.0f ) ;", nullptr},
   {"a write over two lines, with a comment between", "obj[\"l\"] = rec.level;", "obj[\"l\"] =  // the level\n        rec . level;",
    nullptr},
-  {"a call and a cast around a saved field", "obj[\"l\"] = rec.level;", "obj[\"l\"] = roundf((float)rec.level * 10.0f) / 10.0f;",
+  {"constants written beside the fields", "obj[\"l\"] = rec.level;",
+   "obj[\"l\"] = rec.level;\n    obj[\"ver\"] = 2;\n    obj[\"kind\"] = \"model\";\n    obj[\"sep\"] = ',';\n"
+   "    obj[\"old\"] = false;",
+   nullptr},
+  {"every set test the reading knows, with `||` between them", "obj[\"l\"] = rec.level;",
+   "if (rec.level != 0.0f || rec.level > 0 || rec.volts >= 0 || rec.voltsEpoch > 0.0) obj[\"l\"] = rec.level;", nullptr},
+  {"a write under its own set test or another field's", "obj[\"a\"] = rec.alarmActive;",
+   "if (rec.alarmActive || rec.level > 0.0f) obj[\"a\"] = rec.alarmActive;", nullptr},
+  {"a block's condition that asks for a second field as well", "if (rec.volts > 0.0f) {",
+   "if (rec.volts > 0.0f || rec.level > 0.0f) {", nullptr},
+  {"a reading that is saved with a flag, in the flag's block", "obj[\"rp\"] = true;",
+   "obj[\"rp\"] = true;\n      obj[\"re\"] = (uint32_t)rec.removalEpoch;", nullptr},
+  {"a flag's block with a write of its own and one under a further condition", "obj[\"rp\"] = true;",
+   "obj[\"rp\"] = true;\n      if (rec.removalEpoch > 0) obj[\"re\"] = (uint32_t)rec.removalEpoch;", nullptr},
+  {"a flag's only write in a block of its own", "      obj[\"rp\"] = true;\n", "      {\n        obj[\"rp\"] = true;\n      }\n",
+   nullptr},
+  {"a block comment over two lines", "obj[\"l\"] = rec.level;",
+   "obj[\"l\"] = rec.level;  /* the level,\n       as it was reported */",
    nullptr},
   {"the hash's lines in another order", "h.text(rec.label);\n    h.flag(rec.alarmActive);",
    "h.flag(rec.alarmActive);\n    h.text(rec.label);", nullptr},
   {"an else that writes too", "obj[\"rp\"] = true;\n    }",
    "obj[\"rp\"] = true;\n    } else {\n      obj[\"kept\"] = true;\n    }", nullptr},
   {"a flag saved when it is not set", "if (rec.removalPending) {", "if (!rec.removalPending) {", nullptr},
-  {"flags declared in one line, with their first values", "bool removalPending;",
-   "bool spare = true, removalPending = false;", nullptr},
+  {"flags declared in one line", "bool removalPending;", "bool spare, removalPending, last = true;", nullptr},
+  {"a flag with a first value", "bool alarmActive;", "bool alarmActive = false;", nullptr},
+  {"an empty block comment", "obj[\"l\"] = rec.level;", "obj[\"l\"] = /**/ rec.level;", nullptr},
+  {"an empty block comment on a preprocessor line", "#endif", "#endif /**/", nullptr},
+  {"a name that a raw string could begin with, and no string after it", "JsonDocument doc;", "JsonDocument doc;\n  int R = 0;",
+   nullptr},
+  {"a form feed and a vertical tab between tokens", "obj[\"l\"] = rec.level;", "obj[\"l\"] =\f\vrec.level;", nullptr},
+  {"blanks after the function's opening brace", "static void saveModel() {", "static void saveModel() { \t", nullptr},
   {"a condition inside a condition", "obj[\"ve\"] = (uint32_t)rec.voltsEpoch;",
    "if (rec.voltsEpoch > 0.0) obj[\"ve\"] = (uint32_t)rec.voltsEpoch;", nullptr},
   {"a reading that the test names and the model did not save", "obj[\"l\"] = rec.level;",
    "obj[\"l\"] = rec.level;\n    if (rec.readingEpoch > 0.0) obj[\"re\"] = (uint32_t)rec.readingEpoch;", nullptr},
   {"a field only a comment names", "obj[\"l\"] = rec.level;", "obj[\"l\"] = rec.level;  // rec.owner is not saved", nullptr},
+  {"two question marks that are no trigraph", "obj[\"l\"] = rec.level;", "obj[\"l\"] = rec.level;  // a reading?? yes", nullptr},
   {"a string that holds quotes and what looks like a write", "obj[\"l\"] = rec.level;",
    "obj[\"l\"] = rec.level;\n    obj[\"q\"] = \"\\\"; obj[\\\"o\\\"] = rec.owner; //\";", nullptr},
   {"the save function returns a value", "static void saveModel() {", "static bool saveModel() {", nullptr},
@@ -1368,6 +1789,8 @@ static void ownCases() {
   model.waitsFor = "an hour";
   model.readings = setOf(kModelReadings);
   model.knownOrNot.push_back({"volts", "h.flag(rec.volts>0.0f);"});
+  model.savedWith["voltsEpoch"] = "volts";
+  model.savedWith["removalEpoch"] = "removalPending";
 
   // As it stands, with the fields that are there and no others
   {
@@ -1426,18 +1849,52 @@ static void ownCases() {
           collected.said.c_str());
   }
 
-  // A NUL character cannot stand in a case's text above, so these two put one in, where the
-  // `@` is. With a NUL after the backslash at a line's end a compiler still joins the next
-  // line to it: the first comment goes on in that line, and the second one ends there, before
-  // a write.
-  static const char *const kWithNul[] = {
-    "obj[\"l\"] = rec.level;  // the level \\@\n    obj[\"o\"] = rec.owner;",
-    "obj[\"l\"] = rec.level;  /* the level *\\@\n/ obj[\"o\"] = rec.owner;  /* and whose it is */",
+  // The whole model with Windows line ends is no mistake either: a carriage return before a
+  // line feed is a blank, also at the end of a comment or of a preprocessor line
+  {
+    std::string sketch;
+    for (const char *c = kModelSketch; *c != '\0'; ++c) {
+      if (*c == '\n') sketch += '\r';
+      sketch += *c;
+    }
+    Collected collected;
+    FieldSets sets;
+    gCollect = &collected;
+    const bool compared = checkFile(sketch, model, &sets);
+    gCollect = nullptr;
+    ++none;
+    check(compared && collected.failures == 0 && sets.saved == setOf(kModelSaved) && sets.hashed == setOf(kModelHashed),
+          "the test's own case \"the model with Windows line ends\" is no mistake, and the reading has to pass "
+          "it with the same fields. It took %s for saved and %s for hashed, and said: %s",
+          listed(sets.saved).c_str(), listed(sets.hashed).c_str(),
+          collected.failures == 0 ? "nothing" : collected.said.c_str());
+  }
+
+  // A NUL character cannot stand in a case's text above, so these put one in, where the `@`
+  // is. With a NUL after the backslash at a line's end a compiler still joins the next line
+  // to it: the first comment goes on in that line, and the second one ends there, before a
+  // write. In a literal a NUL is kept, and what reads a key up to its first NUL takes "l" and
+  // "l", NUL for one key. Each is told with its line: the place that holds the NUL is looked at.
+  struct WithNul {
+    const char *what;
+    const char *to;
+    const char *words;
   };
-  for (const char *to : kWithNul) {
-    static const char kWords[] = "saveModel() cannot be read by this test: it has a NUL character";
+  static const WithNul kWithNul[] = {
+    {"a NUL character after the backslash at a line's end, in a line comment",
+     "obj[\"l\"] = rec.level;  // the level \\@\n    obj[\"o\"] = rec.owner;",
+     "saveModel() cannot be read by this test: it has a NUL character (line 43)"},
+    {"a NUL character after the backslash at a line's end, in a block comment",
+     "obj[\"l\"] = rec.level;  /* the level *\\@\n/ obj[\"o\"] = rec.owner;  /* and whose it is */",
+     "saveModel() cannot be read by this test: it has a NUL character (line 43)"},
+    {"a NUL character inside a key, after the same key without one",
+     "obj[\"l\"] = rec.level;\n    obj[\"l@\"] = 0;",
+     "saveModel() cannot be read by this test: it has a string or a character literal that does not end on its line, "
+     "or holds a NUL character (line 44)"},
+  };
+  for (const WithNul &c : kWithNul) {
     bool once = false;
-    std::string sketch = changed(kModelSketch, "obj[\"l\"] = rec.level;", to, once);
+    std::string sketch = changed(kModelSketch, "obj[\"l\"] = rec.level;", c.to, once);
     const size_t at = sketch.find('@');
     if (at != std::string::npos) sketch[at] = '\0';
     Collected collected;
@@ -1445,10 +1902,9 @@ static void ownCases() {
     checkFile(sketch, model, nullptr);
     gCollect = nullptr;
     ++mistakes;
-    check(once && at != std::string::npos && collected.failures > 0 && collected.said.find(kWords) != std::string::npos,
-          "the test's own case \"a NUL character after the backslash at a line's end, in a comment\" is a "
-          "mistake, and the reading has to fail it with the words \"%s\". It said: %s",
-          kWords, collected.failures == 0 ? "nothing, and passed it" : collected.said.c_str());
+    check(once && at != std::string::npos && collected.failures > 0 && collected.said.find(c.words) != std::string::npos,
+          "the test's own case \"%s\" is a mistake, and the reading has to fail it with the words \"%s\". It said: %s",
+          c.what, c.words, collected.failures == 0 ? "nothing, and passed it" : collected.said.c_str());
   }
 
   printf("%-22s a small model of the two functions, changed in one place each: %d mistakes that have to "
@@ -1480,6 +1936,7 @@ int main(int argc, char **argv) {
   registry.skip = "if(rec.clientUid[0]=='\\0')continue;";
   registry.waitsFor = "an hour";
   registry.readings = setOf(kRegistryReadings);
+  for (const SavedWith &pair : kRegistrySavedWith) registry.savedWith[pair.field] = pair.with;
 
   SavedFile metadata;
   metadata.what = "client metadata";
@@ -1495,6 +1952,7 @@ int main(int argc, char **argv) {
   metadata.waitsFor = "six hours";
   metadata.readings = setOf(kMetadataReadings);
   for (const KnownOrNot &k : kMetadataKnownOrNot) metadata.knownOrNot.push_back(k);
+  for (const SavedWith &pair : kMetadataSavedWith) metadata.savedWith[pair.field] = pair.with;
 
   checkFile(sketch, registry, nullptr);
   checkFile(sketch, metadata, nullptr);
