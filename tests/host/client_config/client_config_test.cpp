@@ -206,16 +206,22 @@ static size_t gConfigMaxBytes = 0;
 #undef fopen
 
 // Loads the saved config as a start does: true when one was loaded. Every check loads through
-// here. The loader is called with the parameters it has in the sketch: when it takes a second
-// one, through which it tells a start more than "loaded or not" (a bool *), it is given one, so
-// that this suite builds on the loader as it stands.
+// here. The loader is called with the parameters it has in the sketch, so that this suite builds
+// on the loader as it stands. Where it takes a second one (a bool *), it tells a start through
+// it that a config is there and was not loaded, and the start then does not save the defaults
+// over it: gLastUnread keeps that answer, 1 for a config there and not loaded and 0 otherwise,
+// and -1 after a loader without it.
+static int gLastUnread = -1;
 template <typename Loader>
 static auto loadWith(Loader loader, ClientConfig &cfg, int) -> decltype(loader(cfg, (bool *)nullptr)) {
-  bool more = false;
-  return loader(cfg, &more);
+  bool unread = false;
+  const bool loaded = loader(cfg, &unread);
+  gLastUnread = unread ? 1 : 0;
+  return loaded;
 }
 template <typename Loader>
 static auto loadWith(Loader loader, ClientConfig &cfg, long) -> decltype(loader(cfg)) {
+  gLastUnread = -1;
   return loader(cfg);
 }
 static bool loadConfig(ClientConfig &cfg) { return loadWith(loadConfigFromFlash, cfg, 0); }
@@ -655,13 +661,16 @@ static void aTextOverTheLimitIsNotWritten() {
   CHECK(flash::writes == 0);
   CHECK(fileBytes(kConfigFile) == smallText);
 
-  // The loader's side of the same limit: a file one byte over it is not loaded.
+  // The loader's side of the same limit: a file one byte over it is not loaded, and is a config
+  // that is there all the same, which a start does not write the defaults over.
   freshClient();
   putFile(kConfigFile, largeText);
   gConfigMaxBytes = largeText.size() - 1;
   CHECK(!loadConfig(*loaded));
+  CHECK(gLastUnread == 1);
   gConfigMaxBytes = largeText.size();
   CHECK(loadConfig(*loaded));
+  CHECK(gLastUnread == 0);
   CHECK(loaded->monitorCount == 3);
 }
 
@@ -669,6 +678,8 @@ static void aTextOverTheLimitIsNotWritten() {
 // monitors or more. A start does not load that file, with this firmware as with the one
 // before it, so such a client gets its config from the server again. Cut off after any other
 // number of bytes the text is not loaded either, nor is a file that holds no config at all.
+// The loader tells the start that a cut-off text, and a text that is no config, is a config
+// that is there, so that the start runs on the defaults without saving them over it.
 static void aFileThatWasCutOffIsNotLoaded() {
   std::unique_ptr<ClientConfig> cfg(new ClientConfig);
   std::unique_ptr<ClientConfig> loaded(new ClientConfig);
@@ -682,25 +693,32 @@ static void aFileThatWasCutOffIsNotLoaded() {
 
   putFile(kConfigFile, whole.substr(0, 4096));
   CHECK(!loadConfig(*loaded));
+  CHECK(gLastUnread == 1);
   CHECK(timesPrinted("Config deserialization failed") == 1);
 
   int notWritten = 0;
   int loadedCutOff = 0;
+  int takenForNone = 0;
   for (size_t length = 1; length < whole.size(); ++length) {
     if (!writeFile(kConfigFile, whole.substr(0, length))) {
       ++notWritten;
     } else if (loadConfig(*loaded)) {
       ++loadedCutOff;
       printf("  the text cut off after %zu of %zu bytes was loaded\n", length, whole.size());
+    } else if (gLastUnread != 1) {
+      ++takenForNone;
+      printf("  the text cut off after %zu of %zu bytes was taken for no config\n", length, whole.size());
     }
   }
   CHECK(notWritten == 0);
   CHECK(loadedCutOff == 0);
+  CHECK(takenForNone == 0);
 
   putFile(kConfigFile, "");
   CHECK(!loadConfig(*loaded));
   putFile(kConfigFile, "not a config");
   CHECK(!loadConfig(*loaded));
+  CHECK(gLastUnread == 1);
 
   // The whole text again: loaded as before.
   putFile(kConfigFile, whole);
