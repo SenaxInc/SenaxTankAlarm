@@ -12729,6 +12729,7 @@ int main() {
   testCountChangeClears();
   testEstimateOtherPanels();
   testFewerPanelsWaitForTheStrip();
+  testEstimateDaysOfTheTwoWeeks();
   testEstimateInputsOf();
   testShownAfterThreeDays();
   testAmps();

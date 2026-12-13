@@ -1060,8 +1060,10 @@ static void testEstimateOtherPanels() {
 // best of the strip's days (estimateKinds()). Fewer panels give less than the old ones did, and
 // where that is under SUNNY_PERCENT of the old panels' best half hour (two panels to one, as here;
 // three to two too), their days are no harvest days until the last of the old panels' days has left
-// the strip (STRIP_DAYS after it), and the power comes back three harvest days after that: here
-// after day 29, sixteen days after the old panels' last day. More panels than before give more than
+// the strip (STRIP_DAYS after it: with a report each day the strip lets it go a day before the two
+// weeks of the days read would, testEstimateDaysOfTheTwoWeeks()), and the power comes back three
+// harvest days after that: here after day 29, sixteen days after the old panels' last day. More
+// panels than before give more than
 // any day of the strip, and their days count at once. A fill day is judged against the strip too:
 // where the fewer panels give under FILL_PERCENT of what the old ones gave at their best (two
 // panels to one), no day of theirs is a fill day until the old panels' days have left the strip,
@@ -1135,6 +1137,93 @@ static void testFewerPanelsWaitForTheStrip() {
   }
   peText(fewer, text, sizeof(text));
   CHECK_TEXT(text, "{\"wp\":\"f\",\"o\":[209,3]}");
+}
+
+// The days that a record counts are read as readDays() reads them (daysRead()): only those that
+// ended in the two weeks up to the newest (USUAL_WINDOW_SEC). After a client was away for longer,
+// its days back are classed against the days since alone, as a new client's first days are. So the
+// old panels' days no longer keep fewer panels' days from being harvest days, though the strip still
+// holds them: the power comes back after the third day back, where the strip alone would have held
+// it until the old panels' days had left (testFewerPanelsWaitForTheStrip()). And an overcast first
+// day back, read alone, is a sunny day beside itself and a harvest day: it is counted, and the power
+// stays the best of the half-year. Days -60 on, all in the second half of 2026.
+static void testEstimateDaysOfTheTwoWeeks() {
+  CHECK(USUAL_WINDOW_SEC == 14 * kDaySec);
+  CHECK(halfOf(dayEnd(-60)) == halfOf(dayEnd(-20)));
+  char text[128];
+  char want[64];
+  // Two panels, 100.0 W at best on 14 clear days, then one of them taken off, and the client away:
+  // its first day back, with the one panel at 50.0 W, is a harvest day once the old panels' last
+  // day ended more than two weeks before it, to the second, and the next day back is one either way.
+  const uint32_t kAway[] = {14 * kDaySec, 14 * kDaySec + 1, 21 * kDaySec};
+  for (size_t a = 0; a < sizeof(kAway) / sizeof(kAway[0]); ++a) {
+    Strip strip{};
+    Estimate est = noEstimate();
+    CHECK(noteEstimateInputs(&est, EstimateInputs{2, 0, 12}));
+    for (int d = -60; d <= -47; ++d) {
+      CHECK(strip.add(estimateDay(dayEnd(d), kHillProfile, 1000, 205)));
+      CHECK(foldPanel(strip, &est));
+    }
+    CHECK(noteEstimateInputs(&est, EstimateInputs{1, 0, 12}));
+    const bool gone = kAway[a] > USUAL_WINDOW_SEC;
+    unsigned counted = 0;
+    for (uint32_t back = 1; back <= 4; ++back) {
+      CHECK(strip.add(estimateDay(dayEnd(-47) + kAway[a] + (back - 1) * kDaySec, kHillProfile, 500, 205)));
+      // The strip still holds the old panels' days: 13 of them after the first day back.
+      CHECK(strip.size() == STRIP_DAYS);
+      CHECK(strip.at(0).end == dayEnd(-60 + (int)back));
+      const bool harvest = gone || back > 1;
+      CHECK(estimateKinds(strip, (uint8_t)(strip.size() - 1)) == (harvest ? ESTIMATE_HARVEST : 0));
+      CHECK(countsAre(kindCounts(strip), readDays(strip, 0)));
+      CHECK(foldPanel(strip, &est));
+      counted += harvest ? 1U : 0U;
+      if (counted >= ESTIMATE_PANEL_DAYS) {
+        snprintf(want, sizeof(want), "{\"p\":[500,37,%u],\"wo\":\"n\"}", counted);
+      } else {
+        snprintf(want, sizeof(want), "{\"wp\":\"n\",\"wo\":\"n\"}");
+      }
+      peText(est, text, sizeof(text));
+      CHECK_TEXT(text, want);
+    }
+    CHECK(counted == (gone ? 4U : 3U));
+  }
+  // The same two panels all along. An overcast day, 30.0 W at best, is no sunny day beside the
+  // clear days before it, and a sunny day beside itself alone, as a client's first day is.
+  Strip near{};
+  for (int d = -60; d <= -47; ++d) {
+    CHECK(near.add(estimateDay(dayEnd(d), kHillProfile, 1000, 205)));
+  }
+  CHECK(near.add(estimateDay(dayEnd(-46), kHillProfile, 300, 205)));
+  CHECK(estimateKinds(near, (uint8_t)(near.size() - 1)) == 0);
+  CHECK(countsAre(kindCounts(near), readDays(near, 0)));
+  Strip first{};
+  CHECK(first.add(estimateDay(dayEnd(-46), kHillProfile, 300, 205)));
+  CHECK(estimateKinds(first, 0) == ESTIMATE_HARVEST);
+  // As the first day back after three weeks away it is read alone, and so a harvest day: counted,
+  // with the power still the best of the half-year. The next day, clear, makes it no sunny day of
+  // the strip as it is now (readDays() counts it no more), and the record keeps the count that it
+  // made at the fold.
+  Strip same{};
+  Estimate kept = noEstimate();
+  CHECK(noteEstimateInputs(&kept, EstimateInputs{2, 0, 12}));
+  for (int d = -60; d <= -47; ++d) {
+    CHECK(same.add(estimateDay(dayEnd(d), kHillProfile, 1000, 205)));
+    CHECK(foldPanel(same, &kept));
+  }
+  CHECK(sameEstimate(kept, estimateOf(dayEnd(-47), 1000, 0, 14, 0, 0, 0, 0, 0, 2, 0, 12, 1)));
+  CHECK(same.add(estimateDay(dayEnd(-26), kHillProfile, 300, 205)));
+  CHECK(estimateKinds(same, (uint8_t)(same.size() - 1)) == ESTIMATE_HARVEST);
+  CHECK(countsAre(kindCounts(same), readDays(same, 0)));
+  CHECK(foldPanel(same, &kept));
+  CHECK(sameEstimate(kept, estimateOf(dayEnd(-26), 1000, 0, 15, 0, 0, 0, 0, 0, 2, 0, 12, 1)));
+  peText(kept, text, sizeof(text));
+  CHECK_TEXT(text, "{\"p\":[1000,75,15],\"wo\":\"n\"}");
+  CHECK(same.add(estimateDay(dayEnd(-25), kHillProfile, 1000, 205)));
+  CHECK(estimateKinds(same, (uint8_t)(same.size() - 2)) == 0);
+  CHECK(estimateKinds(same, (uint8_t)(same.size() - 1)) == ESTIMATE_HARVEST);
+  CHECK(countsAre(kindCounts(same), readDays(same, 0)));
+  CHECK(foldPanel(same, &kept));
+  CHECK(sameEstimate(kept, estimateOf(dayEnd(-25), 1000, 0, 16, 0, 0, 0, 0, 0, 2, 0, 12, 1)));
 }
 
 static EstimateInputs inputsText(const char *json) {
