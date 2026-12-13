@@ -356,6 +356,158 @@ static uint16_t addPlainDay(ClientPanel &panel, int day, uint16_t label) {
   return changes;
 }
 
+// Only the days of the two weeks up to the newest day held are read (USUAL_WINDOW_SEC, the two
+// weeks of the usual sun): the strip holds STRIP_DAYS reports, which after a client was away reach
+// back past them, to days that say nothing of the panel now. What was said stays held by the rules
+// of judge(), on the days of the two weeks.
+static void testDaysOfTheTwoWeeks() {
+  // A day that ended exactly two weeks before the newest is read, and its polls count; a second
+  // more, and neither.
+  CHECK(USUAL_WINDOW_SEC == 14 * kDaySec);
+  for (uint32_t more = 0; more < 2; ++more) {
+    Strip strip{};
+    DayMark old = profileAt(dayEnd(0) - more, kHillProfile, 600, 353, 1440, 600);
+    old.bestWTenths = 620;
+    strip.add(old);
+    strip.add(profileDay(14, kHillProfile, 555, 353));
+    CHECK(daysRead(strip) == (more == 0 ? 0x03U : 0x02U));
+    const Reading r = readDays(strip, 70);
+    CHECK(r.bestWTenths == (more == 0 ? 600 : 555) && r.polledWTenths == (more == 0 ? 620 : 549));
+  }
+  // The two weeks are up to the newest day held, read or not: one without a profile, too.
+  Strip strip{};
+  strip.add(profileDay(0, kHillProfile, 555, 353));
+  strip.add(markOf(dayEnd(15), 1440, 600, 192, 200));
+  CHECK(daysRead(strip) == 0);
+  Reading r = readDays(strip, 70);
+  CHECK(r.profiledDays == 0 && r.bestWTenths == 0 && r.polledWTenths == 200);
+
+  // Copilot's case: eleven days at 60.0 W on a 70 W label, on which a full battery held the power
+  // from mid-morning, their polls 64.0 W at the most; then a month away, then three days at
+  // 18.0 W on which the battery took all the panel gave, their polls 19.0 W. The strip is full,
+  // and the three days since are read: their best is under half the rated power, and they are
+  // work days. The days before would hide it, set the bar of a sunny day at 54.0 W and give the
+  // polls' best.
+  strip = Strip{};
+  for (int day = 0; day < 11; ++day) {
+    DayMark m = profileDay(day, kTableProfile, 600, 300);
+    m.bestWTenths = 640;
+    CHECK(strip.add(m));
+  }
+  for (int day = 41; day < 44; ++day) {
+    DayMark m = profileDay(day, kHillProfile, 180, 111);
+    m.bestWTenths = 190;
+    CHECK(strip.add(m));
+  }
+  CHECK(strip.size() == STRIP_DAYS && daysRead(strip) == 0x3800);
+  r = readDays(strip, 70);
+  CHECK(r.profiledDays == 3 && r.bestWTenths == 180 && r.mostWattHours == 111 && r.polledWTenths == 190);
+  CHECK(r.workDays == 3 && r.below && r.weak && !r.small);
+  CHECK(readDays(strip, 0).sunnyDays == 3);
+
+  // The same day by day, after 0, 11, 12 and 30 days away: weak on the third day back once none of
+  // the days before is of the two weeks (12 days away: the third day back ended 15 days after the
+  // last of them), and nothing while one of them is.
+  static const int kAway[] = {0, 11, 12, 30};
+  for (int away : kAway) {
+    ClientPanel panel;
+    memset(&panel, 0, sizeof(panel));
+    for (int day = 0; day < 11; ++day) {
+      CHECK(addProfileDay(panel, day, kTableProfile, 600, 300, 70) == 0);
+    }
+    CHECK(panel.verdicts == 0);
+    const int back = 11 + away;
+    CHECK(addProfileDay(panel, back, kHillProfile, 180, 111, 70) == 0);
+    CHECK(addProfileDay(panel, back + 1, kHillProfile, 180, 111, 70) == 0);
+    const uint16_t third = addProfileDay(panel, back + 2, kHillProfile, 180, 111, 70);
+    CHECK(third == (away >= 12 ? CHANGE_WEAK_BEGAN : 0));
+    CHECK(panel.verdicts == (away >= 12 ? VERDICT_WEAK : 0));
+    if (third != (away >= 12 ? CHANGE_WEAK_BEGAN : 0)) {
+      printf("  %d days away: 0x%04X on the third day back\n", away, third);
+    }
+  }
+
+  // Weak said, then a month away. Overcast days back hold it: their best is under its line. A day
+  // back without a profile (snow on the panel, say) leaves no day of the two weeks read, and holds
+  // it while the polls of the two weeks stay under half the rated power, as two weeks without a
+  // profile do; one at half or more ends it. The polls of the days before are not taken either:
+  // theirs, 54.9 W (markOf()), would end it.
+  for (int poll = 0; poll < 3; ++poll) {
+    ClientPanel panel;
+    memset(&panel, 0, sizeof(panel));
+    for (int day = 0; day < 3; ++day) {
+      addProfileDay(panel, day, kHillProfile, 181, 111, 70);
+    }
+    CHECK(panel.verdicts == VERDICT_WEAK);
+    uint16_t changes = 0xFFFF;
+    if (poll == 0) {
+      changes = addProfileDay(panel, 33, kHillProfile, 100, 60, 70);
+      changes |= addProfileDay(panel, 34, kHillProfile, 100, 60, 70);
+      CHECK(changes == 0 && panel.verdicts == VERDICT_WEAK && readDays(panel.strip, 70).profiledDays == 2);
+      continue;
+    }
+    CHECK(panel.addDay(markOf(dayEnd(33), 1440, 600, 192, poll == 1 ? 200 : 400), 0, &changes, labelOnly(70)));
+    CHECK(changes == (poll == 1 ? 0 : CHANGE_WEAK_ENDED));
+    CHECK(panel.verdicts == (poll == 1 ? VERDICT_WEAK : 0));
+  }
+
+  // Shade: three days with the dip before a month away and one after it are not four witnesses;
+  // the fourth day back is.
+  ClientPanel panel;
+  memset(&panel, 0, sizeof(panel));
+  uint16_t seen = 0;
+  for (int day = 0; day < 3; ++day) {
+    seen |= addProfileDay(panel, day, kNotchProfile, 555, 300, 0);
+  }
+  for (int day = 33; day < 36; ++day) {
+    seen |= addProfileDay(panel, day, kNotchProfile, 555, 300, 0);
+  }
+  CHECK(seen == 0 && panel.verdicts == 0);
+  CHECK(addProfileDay(panel, 36, kNotchProfile, 555, 300, 0) == CHANGE_SHADE_BEGAN);
+  // Eleven days without the dip before a month away do not fill it in for the days since: shade
+  // on the fourth day back, as for a new client.
+  memset(&panel, 0, sizeof(panel));
+  seen = 0;
+  for (int day = 0; day < 11; ++day) {
+    seen |= addProfileDay(panel, day, kHillProfile, 555, 353, 0);
+  }
+  for (int day = 41; day < 44; ++day) {
+    seen |= addProfileDay(panel, day, kNotchProfile, 555, 300, 0);
+  }
+  CHECK(seen == 0 && panel.verdicts == 0);
+  CHECK(addProfileDay(panel, 44, kNotchProfile, 555, 300, 0) == CHANGE_SHADE_BEGAN);
+  // Shade held by the half hours that last bore it out, then a month away: overcast days back
+  // hold it, and a clear day back without the dip, on which the battery took all the panel gave,
+  // ends it.
+  panel = heldShade();
+  seen = 0;
+  for (int day = 48; day < 52; ++day) {
+    seen |= addProfileDay(panel, day, kHillProfile, 100, 60, 0);
+  }
+  CHECK(seen == 0 && panel.verdicts == VERDICT_SHADE && readDays(panel.strip, 0).profiledDays == 4);
+  CHECK(addProfileDay(panel, 52, kHillProfile, 555, 353, 0) == CHANGE_SHADE_ENDED);
+
+  // Too small, then a month away (a client whose battery is flat sends no report). A day back
+  // without a profile holds it, as days that show nothing of the battery do, and so does a day back
+  // at the panel's level, with an overcast day after it.
+  panel = tooSmallPanel();
+  CHECK(addPlainDay(panel, 40, 70) == 0);
+  CHECK(addProfileDay(panel, 41, kHillProfile, 555, 353, 70) == 0);
+  CHECK(addProfileDay(panel, 42, kHillProfile, 100, 60, 70) == 0);
+  CHECK(panel.verdicts == VERDICT_SMALL && panel.owed == 0);
+  // An overcast first day back ends it: it is all the days read, and under half the rated power at
+  // its best, as two weeks of heavy overcast are (judge()). The days since say it again once five
+  // of the last seven show it, and its alert goes out again.
+  panel = tooSmallPanel();
+  CHECK(addProfileDay(panel, 40, kHillProfile, 100, 60, 70) == CHANGE_SMALL_ENDED);
+  seen = 0;
+  for (int day = 41; day < 45; ++day) {
+    seen |= addProfileDay(panel, day, kHillProfile, 555, 353, 70);
+  }
+  CHECK(seen == 0 && panel.verdicts == 0);
+  CHECK(addProfileDay(panel, 45, kHillProfile, 555, 353, 70) == CHANGE_SMALL_BEGAN && panel.owed == OWED_SMALL);
+}
+
 static void testSmallHeldThroughDaysThatSayNothing() {
   char text[ATTENTION_TEXT_MAX];
   // Five days without a report (a client whose battery is flat sends none), then the same hungry

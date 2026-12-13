@@ -10,8 +10,9 @@ set); the battery's charge carries over from day to day, and so does a client th
 low-voltage disconnect has cut off. A sanity check against textbook behaviour, not field data.
 
 The rules are modelled in part. What a day's shape says (shape(), with the days the charger held)
-and what the days read say (read()) follow the header; of what holds a verdict once said (judge()),
-weak is held while the best is under WEAK_END_PERCENT of the rated power or no day is read (not
+and what the days read say (read(): those of the two weeks up to the newest, days_read()) follow
+the header; of what holds a verdict once said (judge()), weak is held while the best is under
+WEAK_END_PERCENT of the rated power or no day is read (not
 its ends, in the header, on a poll at half the rated power or on a lower rated power, nor the days
 before a higher rated power, which begin no weak there, as the days here carry no poll figure and
 a fortnight has one rated power), and too small, never said while weak is, while a day is read
@@ -149,16 +150,17 @@ def shape(prof):
 
 
 # ------------------------------------------------------------------------------------------
-# The days held
+# The days read
 # ------------------------------------------------------------------------------------------
 WEAK_PERCENT = 50       # of the label
 WEAK_END_PERCENT = 55   # weak stays said while the best is under this share of the rated power
-NEAR_PERCENT = 75       # of the best power of the days held, and ...
-NEAR_WH_PERCENT = 85    # ... of the most energy of any day held: a day "at the panel's level"
+NEAR_PERCENT = 75       # of the best power of the days read, and ...
+NEAR_WH_PERCENT = 85    # ... of the most energy of any day read: a day "at the panel's level"
 WEAK_DAYS = 3
 SMALL_DAYS = 5          # of the days that ended within SMALL_WINDOW_SEC of the newest (the last 7)
 SMALL_END_DAYS = 2      # "too small" stays said until no more than this many of them are left
 SMALL_WINDOW_SEC = 156 * 3600
+USUAL_WINDOW_SEC = 14 * 86400   # the days read: those that ended within this of the newest held
 NOTCH_PERCENT = 50      # of the lower shoulder
 NOTCH_HOLD_PERCENT = 70  # ... while "shade" is said: the envelope's notch, not the witnesses'
 BRIGHT_PERCENT = 30     # a shoulder, of the envelope's top
@@ -174,6 +176,14 @@ def profiled(day):
     return day['pk'] > 0 and any(c != '-' for c in day['prof'])
 
 
+def days_read(days):
+    """The days read: those with a profile that ended within USUAL_WINDOW_SEC of the newest held
+    (daysRead(), which also reads only the newer of two that ended less than 20 hours apart: the
+    fortnights here hold none)."""
+    newest_end = days[-1]['end'] if days else 0
+    return [d for d in days if profiled(d) and newest_end - d['end'] <= USUAL_WINDOW_SEC]
+
+
 def power(day):
     """Per half hour: the mean power in units of 1/200 of the day's best tenth of a watt (the
     middle of the level's band), None when not known."""
@@ -182,14 +192,14 @@ def power(day):
 
 
 def envelope(days):
-    """The best that any day held gave at each half hour, and the sun's time in it."""
-    per = [power(d) for d in days if profiled(d)]
+    """The best that any day read gave at each half hour, and the sun's time in it."""
+    per = [power(d) for d in days_read(days)]
     env = [max([p[k] for p in per if p[k] is not None], default=0) for k in range(SLOTS)]
     return per, env, sun_span([e > 0 for e in env])
 
 
 def shade_slots(days, min_days, notch_percent=NOTCH_PERCENT):
-    """The half hours with a notch in the best that any day held gave at each half hour (at most
+    """The half hours with a notch in the best that any day read gave at each half hour (at most
     notch_percent of its lower shoulder), seen on at least min_days of the days (each at most
     NOTCH_PERCENT of its own)."""
     per, env, span = envelope(days)
@@ -246,8 +256,8 @@ def lit_slots(days, kept, shoulder):
     hour at least NEAR_PERCENT of the lower of them and of `shoulder` (shadeSlotsLit())."""
     _, _, span = envelope(days)
     lit = 0
-    for d in days:
-        if not profiled(d) or not shape(d['prof'])[1]:
+    for d in days_read(days):
+        if not shape(d['prof'])[1]:
             continue
         p = power(d)
         for i in range(1, len(span) - 1):
@@ -320,7 +330,7 @@ def read(days, label_w):
     """days: oldest first, each {'end': s, 'pk': tenths of W, 'wh': Wh, 'prof': 48 chars}.
     label_w 0: no label. What the days say, before what was said before is taken into account."""
     out = dict(best=0, below=False, work_days=0, weak=False, small_days=0, small=False, cut_days=0)
-    held = [d for d in days if profiled(d)]
+    held = days_read(days)
     if not held:
         return out
     best = max(d['pk'] for d in held)
@@ -356,7 +366,7 @@ def judge(said, days, label_w, kept=0, shoulders=(0,) * SHADE_SHOULDERS):
     r = read(days, label_w)
     now = 0
     held_below = r['best'] > 0 and r['best'] * 100 < label_w * 10 * WEAK_END_PERCENT
-    if r['weak'] or (said & VERDICT_WEAK and label_w > 0 and (held_below or not any(profiled(d) for d in days))):
+    if r['weak'] or (said & VERDICT_WEAK and label_w > 0 and (held_below or not days_read(days))):
         now |= VERDICT_WEAK
     if not (now & VERDICT_WEAK) and (r['small'] or (said & VERDICT_SMALL and label_w > 0 and r['best'] > 0
                                                     and not r['below'] and r['small_days'] > SMALL_END_DAYS)):
