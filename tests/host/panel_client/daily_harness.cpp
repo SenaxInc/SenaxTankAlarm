@@ -137,28 +137,55 @@ static void publishNote(const char *fileName, JsonDocument &doc, bool syncNow) {
 // report whose last part did not ask for one. A request is noted when it is sent, with how many
 // notes had gone out by then. Every request ever sent is counted, and so is every one that a
 // check expected (checkSync()): main() holds the two against each other at the end, so a
-// request in a case that does not look for one fails there.
+// request in a case that does not look for one fails there. (And the hub settings, which
+// testChargerOnlyIsConfigured() looks at: what a request was given is noted as "key=value;".)
 struct J {
   std::string name;
+  std::string fields;
 };
 struct SentRequest {
   std::string name;
   size_t notesBefore;
+  std::string fields;
 };
 static std::vector<SentRequest> gRequests;
 static unsigned long gRequestsEver = 0, gRequestsExpected = 0;
 static bool gNoRequestMemory = false;  // newRequest() gives none
 static bool gRequestFails = false;     // sendRequest() says that it failed
 struct NotecardStub {
-  J *newRequest(const char *name) { return gNoRequestMemory ? nullptr : new J{name}; }
+  J *newRequest(const char *name) { return gNoRequestMemory ? nullptr : new J{name, ""}; }
   bool sendRequest(J *req) {
-    gRequests.push_back({req->name, gNotes.size()});
+    gRequests.push_back({req->name, gNotes.size(), req->fields});
     ++gRequestsEver;
     delete req;
     return !gRequestFails;
   }
+  // A request that waits for its answer: the answer has nothing in it (no "err").
+  J *requestAndResponse(J *req) {
+    gRequests.push_back({req->name, gNotes.size(), req->fields});
+    ++gRequestsEver;
+    delete req;
+    return new J{"answer", ""};
+  }
+  void deleteResponse(J *rsp) { delete rsp; }
 };
 static NotecardStub notecard;
+static void JAddStringToObject(J *req, const char *key, const char *value) {
+  req->fields += std::string(key) + "=" + value + ";";
+}
+static void JAddIntToObject(J *req, const char *key, int value) {
+  req->fields += std::string(key) + "=" + std::to_string(value) + ";";
+}
+static void JAddBoolToObject(J *req, const char *key, bool value) {
+  req->fields += std::string(key) + (value ? "=true;" : "=false;");
+}
+static const char *JGetString(J *, const char *) { return nullptr; }
+// What setup() and loop() do for a client's monitors and for a client that awaits its
+// configuration (testChargerOnlyIsConfigured()): counted, and the registrations' reasons kept.
+static int gSamples = 0;
+static void sampleMonitors() { ++gSamples; }
+static std::vector<std::string> gRegistrations;
+static void sendRegistration(const char *reason) { gRegistrations.push_back(reason); }
 static float gMonitorHeightStub = 96.0f;
 static float getMonitorHeight(const MonitorConfig &) { return gMonitorHeightStub; }
 static bool gSolarOnly = false;
@@ -2988,6 +3015,112 @@ static void testReportGivenUpForTheDay() {
   CHECK_NUM(gNotes.size(), 0);
 }
 
+// A client with a solar charger and no monitors is configured (Copilot's twenty-third review).
+// Every client without monitors was taken for one that awaits its configuration: a charger-only
+// client, which PR 340 made a configuration of its own (its daily report carries the solar block,
+// and it raises the panel's alarms), registered itself at its start and every 6 hours, asked for
+// inbound notes every minute in every power state, and had its Notecard look for them every 5
+// minutes instead of every hour. Run on the sketch's own code (daily_extract.py):
+// awaitingConfiguration(), setup()'s note at the start, loop()'s sample block and its interval for
+// inbound notes, the Notecard's hub settings and the end of a service window.
+static void testChargerOnlyIsConfigured() {
+  struct Kind {
+    const char *name;
+    uint8_t monitors;
+    bool charger;
+    bool awaiting;
+  };
+  const Kind kinds[] = {{"nothing configured", 0, false, true},
+                        {"a charger and no monitors", 0, true, false},
+                        {"a monitor", 1, false, false},
+                        {"a monitor and a charger", 1, true, false}};
+  const ClientConfig saved = gConfig;
+  for (const Kind &k : kinds) {
+    gConfig.monitorCount = k.monitors;
+    gConfig.solarCharger.enabled = k.charger;
+    CHECK(awaitingConfiguration() == k.awaiting);
+    // The interval for inbound notes: a minute in every power state while the client awaits its
+    // configuration; else an hour on solar power and 10 minutes on the grid, 4 and 12 times as
+    // long in ECO and LOW_POWER.
+    const PowerState states[] = {POWER_STATE_NORMAL, POWER_STATE_ECO, POWER_STATE_LOW_POWER};
+    const unsigned long times[] = {1, 4, 12};
+    for (int solar = 0; solar < 2; ++solar) {
+      gConfig.solarPowered = solar == 1;
+      for (int i = 0; i < 3; ++i) {
+        gPowerState = states[i];
+        const unsigned long want = k.awaiting ? 60000UL : (solar == 1 ? 3600000UL : 600000UL) * times[i];
+        CHECK_NUM(inboundIntervalPass(), want);
+      }
+    }
+    gPowerState = POWER_STATE_NORMAL;
+    // The note at the start: a registration only while the client awaits its configuration, and
+    // a sample where there are monitors.
+    gRegistrations.clear();
+    gSamples = 0;
+    gSolarOnly = false;
+    bootPass();
+    CHECK_NUM(gRegistrations.size(), k.awaiting ? 1 : 0);
+    if (k.awaiting && gRegistrations.size() == 1) {
+      CHECK_TEXT(gRegistrations[0], "boot");
+    }
+    CHECK_NUM(gSamples, k.monitors > 0 ? 1 : 0);
+    // 13 hours of passes a minute apart, with a sample due every 30 minutes: the monitors are
+    // sampled where there are any, a client that awaits its configuration says so every 6 hours,
+    // and a charger-only client does neither.
+    gConfig.sampleSeconds = 1800;
+    gLastTelemetryMillis = 0;
+    gLastHeartbeatMillis = 0;
+    gRegistrations.clear();
+    gSamples = 0;
+    for (unsigned long now = 60000UL; now <= 13 * 3600000UL; now += 60000UL) {
+      samplePass(now);
+    }
+    CHECK_NUM(gRegistrations.size(), k.awaiting ? 2 : 0);
+    for (const std::string &reason : gRegistrations) {
+      CHECK_TEXT(reason, "heartbeat");
+    }
+    CHECK_NUM(gSamples, k.monitors > 0 ? 26 : 0);
+    // The Notecard's hub settings on solar power: periodic, with inbound notes looked for every 5
+    // minutes while the client awaits its configuration and every hour once it has one; then the
+    // requests for the location and the motion, as always.
+    gConfig.solarPowered = true;
+    snprintf(gConfig.productUid, sizeof(gConfig.productUid), "com.example.tank");
+    gConfig.clientFleet[0] = '\0';
+    gNoRequestMemory = false;
+    gRequestFails = false;
+    gRequests.clear();
+    configureNotecardHubMode();
+    gRequestsExpected += 3;
+    CHECK_NUM(gRequests.size(), 3);
+    if (gRequests.size() == 3) {
+      CHECK_TEXT(gRequests[0].name, "hub.set");
+      CHECK_TEXT(gRequests[0].fields,
+                 std::string("product=com.example.tank;mode=periodic;outbound=360;inbound=") + (k.awaiting ? "5;" : "60;"));
+      CHECK_TEXT(gRequests[1].name, "card.location.mode");
+      CHECK_TEXT(gRequests[2].name, "card.motion.sync");
+    }
+    // ... and the end of a service window puts the same interval back.
+    gServiceWindowActive = true;
+    gServiceWindowUntil = 5000;
+    gNotecardAvailable = true;
+    gRequests.clear();
+    checkServiceWindowExpiry(5000);
+    gRequestsExpected += 1;
+    CHECK(!gServiceWindowActive);
+    CHECK_NUM(gRequests.size(), 1);
+    if (gRequests.size() == 1) {
+      CHECK_TEXT(gRequests[0].name, "hub.set");
+      CHECK_TEXT(gRequests[0].fields, std::string("mode=periodic;outbound=360;inbound=") + (k.awaiting ? "5;" : "60;"));
+    }
+  }
+  gConfig = saved;
+  gPowerState = POWER_STATE_NORMAL;
+  gRequests.clear();
+  gRegistrations.clear();
+  gSerial.clear();
+  gSerialLogs.clear();
+}
+
 int main() {
   const char *const tmp = getenv("TMPDIR");
   snprintf(gDir, sizeof(gDir), "%s/paneldailyXXXXXX", (tmp != nullptr && tmp[0] != '\0') ? tmp : "/tmp");
@@ -3027,6 +3160,7 @@ int main() {
   testLargestEntryFits();
   testReportTriedAgain();
   testReportGivenUpForTheDay();
+  testChargerOnlyIsConfigured();
   // Every request that went to the Notecard in any case above was one that a check expected.
   CHECK_NUM(gRequestsEver, gRequestsExpected);
   CHECK(gRequestsEver > 0);

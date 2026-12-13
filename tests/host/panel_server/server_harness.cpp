@@ -5576,6 +5576,41 @@ static void testPanelDaysStoreRules() {
   dailyReport("dev:1", "North", kDay0 + kDaySec, 700);
   CHECK(gRenames == 2 && hostText(badPath) == junk && linesIn(fileText()) == 1 && !gPanelDaysDirty);
 
+  // A file whose only line reads as one, but whose id is not a client's (isValidClientUid()), as
+  // in Copilot's review: no line of it is a client's panel either. It is damaged and kept as .bad
+  // by the next write, not read and written over, and its line is counted with those not read.
+  {
+    const std::string own = fileText();  // dev:1's line alone
+    CHECK(linesIn(own) == 1 && own.find("\"c\":\"dev:1\"") != npos);
+    std::string notId = own;
+    notId.replace(notId.find("\"c\":\"dev:1\""), strlen("\"c\":\"dev:1\""), "\"c\":\"bad\"");
+    writeFileText(notId);
+    loseRam({});
+    gLog.clear();
+    gSerial.clear();
+    gRenames = 0;
+    loadPanelDays();
+    CHECK(gPanelDaysTaken && gPanelDaysLoadTries == 0 && gPanelClientCount == 0);
+    CHECK(gStored[STORE_PANEL_DAYS] == TANKALARM_STORED_DAMAGED);
+    CHECK(gSerial.find("WARNING: Panel day lines not read: 1\n") != npos);
+    CHECK(storeLogHas("Stored panel days file is damaged: the next save moves it aside as .bad", "error"));
+    CHECK_TEXT(fileText(), notId);
+    dailyReport("dev:1", "North", kDay0 + 2UL * kDaySec, 700);
+    CHECK(gRenames == 1 && hostText(badPath) == notId && linesIn(fileText()) == 1);
+    CHECK(fileText().find("\"c\":\"dev:1\"") != npos && !gPanelDaysDirty);
+    // Beside a line of a client's, the file is read: that line is taken, and the other is counted
+    // among those not read and is lost at the next write, as a line that does not read is.
+    writeFileText(notId + fileText());
+    loseRam({});
+    gSerial.clear();
+    gRenames = 0;
+    loadPanelDays();
+    CHECK(gStored[STORE_PANEL_DAYS] == TANKALARM_STORED_READ && gPanelClientCount == 1);
+    CHECK(gSerial.find("WARNING: Panel day lines not read: 1\n") != npos);
+    dailyReport("dev:1", "North", kDay0 + 3UL * kDaySec, 700);
+    CHECK(gRenames == 0 && linesIn(fileText()) == 1 && fileText().find("\"c\":\"bad\"") == npos);
+  }
+
   // A firmware update while the file is still to be read: its one more try reads it, and the
   // file is written before the restart with what waited, nothing moved aside.
   writeFileText(file);

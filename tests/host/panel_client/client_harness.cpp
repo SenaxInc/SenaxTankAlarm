@@ -5,9 +5,10 @@
 //   make -C tests/host/panel_client test ARDUINOJSON_DIR=/path/to/ArduinoJson/src
 //
 // Not covered: the wrap of millis() in the 6-hourly save (unsigned long has 64 bits on a PC, 32 on
-// the Opta; the watch's own wrap is in tests/host/panel_day, and the tries that failed across
-// one, which the sketch tells the watch of, in testFailedPollsAcrossTheClockWrap()), and
-// anything that needs the SunSaver, the Notecard or the Opta's flash.
+// the Opta; the watch's own wrap is in tests/host/panel_day, the tries that failed across one,
+// which the sketch tells the watch of, in testFailedPollsAcrossTheClockWrap(), and the clock's,
+// whose time goes into the alarm notes, in testClockPastTheWrap()), and anything that needs the
+// SunSaver, the Notecard or the Opta's flash.
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
@@ -403,6 +404,39 @@ static void delay(unsigned long ms) { (void)ms; }  // TankAlarm_StoredFile.h nam
 // tankalarm_posix_fopen_saved() (TankAlarm_Platform.h, PR 339) when only that is there. They run
 // on the stand-ins above. The library's own atomic writer is renamed out of the way: the lifted
 // code calls the stand-in above.
+// The clock's own stand-ins (testClockPastTheWrap()): extract.py lifts the sketch's clock into this
+// namespace, with the Opta's 32-bit "long", where millis() and the Notecard are these. The
+// Notecard answers card.time with gAnswer, or not at all, and takes gAnswerTakesMs to do it.
+namespace clockcase {
+static uint32_t gMs = 0;
+static uint32_t millis() { return gMs; }
+struct J {
+  double time;
+  const char *err;
+};
+static J gAnswer = {0.0, nullptr};
+static bool gCardAnswers = true;
+static int gAsks = 0;  // card.time requests that went to the Notecard
+static uint32_t gAnswerTakesMs = 0;
+struct Card {
+  J *newRequest(const char *name) {
+    static J request;
+    return strcmp(name, "card.time") == 0 ? &request : nullptr;
+  }
+  J *requestAndResponse(J *) {
+    ++gAsks;
+    gMs += gAnswerTakesMs;
+    return gCardAnswers ? &gAnswer : nullptr;
+  }
+  void deleteResponse(J *) {}
+};
+static Card notecard;
+static const char *JGetString(J *rsp, const char *field) { return strcmp(field, "err") == 0 ? rsp->err : nullptr; }
+static double JGetNumber(J *rsp, const char *field) { return strcmp(field, "time") == 0 ? rsp->time : 0.0; }
+static uint8_t gNotecardFailureCount = 0;
+static unsigned long gLastSuccessfulNotecardComm = 0;
+}  // namespace clockcase
+
 #define TANKALARM_POSIX_FILE_IO_AVAILABLE
 #define tankalarm_posix_write_file_atomic tankalarm_posix_write_file_atomic_platform
 #include <TankAlarm_Platform.h>
@@ -6860,6 +6894,141 @@ static void testOldTimesChangeNothing() {
   CHECK(nToldOtherwiseCounted >= 300);
 }
 
+// The sketch's clock across the wrap of millis() (Copilot's twenty-third review). A client in
+// CRITICAL_HIBERNATE does not sync its clock (loop() skips ensureTimeSync() there), and its battery
+// can stay that low for weeks: the clock ran on as the Notecard's time at the last sync plus
+// millis() less its value then, in 32 bits, which lost 49.7 days at the wrap. A panel_dark told
+// before it and the panel_ok that ends it after it went to the server with the panel_ok dated
+// first, and the server took the panel_ok for an old note. Run on the sketch's own clock (the
+// namespace clockcase, lifted by extract.py), with loop()'s first step in every pass.
+static void testClockPastTheWrap() {
+  const double kT0 = 1796342400.0;  // the Notecard's time at the sync
+  const uint64_t kDay = 86400000ULL, kHour = 3600000ULL;
+  uint64_t elapsed = 0;
+  // Passes in CRITICAL_HIBERNATE, a pass every POWER_CRITICAL_SLEEP_MS, until `until` after the
+  // sync: no sync, and no look at the clock but loop()'s own.
+  auto hibernate = [&elapsed](uint64_t until) {
+    while (elapsed < until) {
+      clockcase::gMs += POWER_CRITICAL_SLEEP_MS;
+      elapsed += POWER_CRITICAL_SLEEP_MS;
+      clockcase::loopLook();
+    }
+  };
+  // The Notecard answers with its time, an hour before millis() wraps.
+  auto syncNow = [&elapsed](double time) {
+    clockcase::gLastSyncedEpoch = 0.0;  // no time yet, so the next look syncs
+    clockcase::gMs = (uint32_t)(0x100000000ULL - 3600000ULL);
+    clockcase::gAnswer = {time, nullptr};
+    clockcase::gCardAnswers = true;
+    clockcase::gAsks = 0;
+    clockcase::ensureTimeSync();
+    elapsed = 0;
+  };
+  syncNow(kT0);
+  CHECK_NUM(clockcase::gAsks, 1);
+  CHECK_NUM(clockcase::currentEpoch(), kT0);
+  // The panel goes dark on day 48 and comes back on day 51, after the wrap (49.7 days): the alarm
+  // notes' times are the clock's, as the sketch writes them.
+  hibernate(48 * kDay);
+  const double dark = clockcase::currentEpoch();
+  hibernate(51 * kDay);
+  const double back = clockcase::currentEpoch();
+  CHECK_NUM(clockcase::gAsks, 1);  // no sync in all that time
+  CHECK_NUM(dark, kT0 + 48 * 86400.0);
+  CHECK_NUM(back, kT0 + 51 * 86400.0);
+  CHECK(noteEpochMinute(back) > noteEpochMinute(dark));
+  CHECK_NUM(noteEpochMinute(back) - noteEpochMinute(dark), 3 * 86400);
+  hibernate(60 * kDay);
+  CHECK_NUM(clockcase::currentEpoch(), kT0 + 60 * 86400.0);
+  // Nothing but loop()'s own look between two looks 51 days apart: the panel goes dark a day
+  // after the sync and comes back on day 52.
+  syncNow(kT0);
+  hibernate(kDay);
+  const double darkOnDay1 = clockcase::currentEpoch();
+  hibernate(52 * kDay);
+  const double backOnDay52 = clockcase::currentEpoch();
+  CHECK_NUM(darkOnDay1, kT0 + 86400.0);
+  CHECK_NUM(backOnDay52, kT0 + 52 * 86400.0);
+  CHECK_NUM(noteEpochMinute(backOnDay52) - noteEpochMinute(darkOnDay1), 51 * 86400);
+
+  // Out of hibernation an hour past a wrap of the time since the sync, the first pass asks the
+  // Notecard (which the wrap had put off for another 6 hours), and its time is taken.
+  syncNow(kT0);
+  const uint64_t kWrapAndAnHour = 0x100000000ULL + kHour;
+  hibernate(kWrapAndAnHour - kWrapAndAnHour % POWER_CRITICAL_SLEEP_MS);
+  clockcase::gMs += (uint32_t)(kWrapAndAnHour % POWER_CRITICAL_SLEEP_MS);
+  clockcase::loopLook();
+  CHECK_NUM(clockcase::gAsks, 1);
+  CHECK_NUM(clockcase::currentEpoch(), kT0 + kWrapAndAnHour / 1000.0);
+  // The Notecard takes 2 s to answer: its time is that of its answer, and the clock counts on from
+  // there, not from the ask.
+  clockcase::gAnswer = {kT0 + 5000000.0, nullptr};
+  clockcase::gAnswerTakesMs = 2000;
+  clockcase::ensureTimeSync();
+  clockcase::gAnswerTakesMs = 0;
+  CHECK_NUM(clockcase::gAsks, 2);
+  CHECK_NUM(clockcase::currentEpoch(), kT0 + 5000000.0);
+  // The next pass, a second later, does not ask again: the sync started the 6 hours over.
+  clockcase::gMs += 1000;
+  clockcase::loopLook();
+  clockcase::ensureTimeSync();
+  CHECK_NUM(clockcase::gAsks, 2);
+  CHECK_NUM(clockcase::currentEpoch(), kT0 + 5000001.0);
+
+  // The time within a pass counts too: the clock is read later in a pass than loop()'s look (after
+  // a solar poll, or tank sensors that warm up), and currentEpoch() and ensureTimeSync() each look
+  // again. A pass that begins a second before the 6 hours since the sync are up, and asks 90 s
+  // later, asks the Notecard; and the time read 90 s into a pass is 90 s later than at its start.
+  syncNow(kT0);
+  clockcase::gMs += (uint32_t)(6 * kHour - 1000);
+  clockcase::loopLook();
+  clockcase::gMs += 90000;
+  clockcase::gAnswer = {kT0 + 6 * 3600.0 + 89.0, nullptr};
+  clockcase::ensureTimeSync();
+  CHECK_NUM(clockcase::gAsks, 2);
+  CHECK_NUM(clockcase::currentEpoch(), kT0 + 6 * 3600.0 + 89.0);
+  syncNow(kT0);
+  clockcase::gMs += (uint32_t)kHour;
+  clockcase::loopLook();
+  clockcase::gMs += 90000;
+  CHECK_NUM(clockcase::currentEpoch(), kT0 + 3600.0 + 90.0);
+  CHECK_NUM(clockcase::gAsks, 1);
+
+  // A Notecard that stops answering, outside hibernation: every pass after the 6 hours asks again,
+  // and the clock runs on from the last sync, across the wrap, never back.
+  clockcase::gLastSyncedEpoch = 0.0;
+  clockcase::gMs = 0xF0000000u;
+  clockcase::gAnswer = {kT0, nullptr};
+  clockcase::gAsks = 0;
+  clockcase::ensureTimeSync();
+  CHECK_NUM(clockcase::gAsks, 1);
+  clockcase::gCardAnswers = false;
+  elapsed = 0;
+  double before = kT0;
+  int backwards = 0;
+  long long asked = 0, passes = 0;
+  while (elapsed < 50 * kDay) {
+    clockcase::gMs += 10 * 60000;  // a pass every 10 minutes
+    elapsed += 10 * 60000;
+    clockcase::loopLook();
+    const int asksBefore = clockcase::gAsks;
+    clockcase::ensureTimeSync();
+    if (clockcase::gAsks != asksBefore) {
+      ++asked;
+    }
+    ++passes;
+    const double now = clockcase::currentEpoch();
+    if (now < before) {
+      ++backwards;
+    }
+    before = now;
+  }
+  CHECK_NUM(backwards, 0);
+  CHECK_NUM(clockcase::currentEpoch(), kT0 + 50 * 86400.0);
+  CHECK_NUM(asked, passes - 36);  // every pass after the first 6 hours (36 passes)
+  clockcase::gCardAnswers = true;
+}
+
 int main() {
   const char *const tmp = getenv("TMPDIR");
   snprintf(gDir, sizeof(gDir), "%s/panelclientXXXXXX", (tmp != nullptr && tmp[0] != '\0') ? tmp : "/tmp");
@@ -6931,6 +7100,7 @@ int main() {
   testReaderStartsAgain();
   testTriesAgainstTheRule();
   testOldTimesChangeNothing();
+  testClockPastTheWrap();
   CHECK_NUM(gOpensRightAfterAFailure, 0);
   wipeFlash();
   rmdir(gDir);

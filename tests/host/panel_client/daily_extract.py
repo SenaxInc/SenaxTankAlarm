@@ -197,6 +197,78 @@ vin = s[at:body_end(s, at)]
 assert vin.count('gVinVoltage = 0.0f;') == 2 and vin.count('gVinVoltage') == 2, 'the config update\'s divider block'
 code.append('static void vinConfigUpdate(const JsonDocument &doc) {\n' + vin + '\n}\n')
 
+# Whether the client awaits its configuration (Copilot's twenty-third review), and what goes by it:
+# setup()'s note at the start, loop()'s sample block with its heartbeat, loop()'s interval for
+# inbound notes, the Notecard's hub settings and the end of a service window, each lifted as the
+# sketch has it (testChargerOnlyIsConfigured()). A client without monitors is not taken for one
+# that awaits its configuration anywhere else: the question is asked in one way, by its function.
+code_only = '\n'.join(l for l in s.split('\n') if not l.lstrip().startswith('//'))
+assert code_only.count('monitorCount == 0') == 1, code_only.count('monitorCount == 0')
+def once_in(text, piece, where):
+    assert text.count(piece) == 1, (where, piece[:60], text.count(piece))
+once_in(function('awaitingConfiguration'), '  return gConfig.monitorCount == 0 && !gConfig.solarCharger.enabled;\n',
+        'awaitingConfiguration()')
+# The definition, setup(), the heartbeat, the inbound interval and its multipliers, the hub
+# settings, the end of a service window, and the config update twice (below).
+assert code_only.count('awaitingConfiguration()') == 9, code_only.count('awaitingConfiguration()')
+for d in ['#define AWAITING_CONFIG_INBOUND_INTERVAL_MS ', '#define AWAITING_CONFIG_SOLAR_INBOUND_MINUTES ',
+          '#define POWER_ECO_INBOUND_MULTIPLIER ', '#define POWER_LOW_INBOUND_MULTIPLIER ',
+          '#define POWER_ECO_SAMPLE_MULTIPLIER ', '#define POWER_LOW_SAMPLE_MULTIPLIER ',
+          '#define HEALTH_TELEMETRY_INTERVAL_MS ', '#define DEFAULT_PRODUCT_UID ']:
+    types.append(line(d))
+for d in ['#define SOLAR_INBOUND_INTERVAL_MINUTES ', '#define SOLAR_OUTBOUND_INTERVAL_MINUTES ']:
+    types.append(line(d, config))
+for g in ['static unsigned long gLastTelemetryMillis = ', 'static unsigned long gLastHeartbeatMillis = ',
+          'static unsigned long gServiceWindowUntil = ', 'static bool gServiceWindowActive = ']:
+    types.append(line(g))
+code.append(function('awaitingConfiguration'))
+code.append(function('configureNotecardHubMode'))
+code.append(function('checkServiceWindowExpiry'))
+# setup(): the note at the start, from the first line of its if to the end of its else.
+setup = function('setup')
+first = '  if (gConfig.monitorCount > 0) {\n    if (!isSolarOnlyActive()) {\n'
+last = '    sendRegistration("boot");\n  }\n'
+assert setup.count(first) == 1 and setup.count(last) == 1 and setup.index(first) < setup.index(last)
+code.append('static void bootPass() {\n' + setup[setup.index(first):setup.index(last) + len(last)] + '}\n')
+assert setup.count('sendRegistration(') == 1, 'setup() registers in one place'
+# loop(): the sample block with its heartbeat, from its comment to the end of the block that skips
+# it in CRITICAL_HIBERNATE.
+loop = function('loop')
+first = '  // ---- Power-state-aware sample interval ----\n'
+assert loop.count(first) == 1
+i = loop.index(first)
+gate = '  if (gPowerState != POWER_STATE_CRITICAL_HIBERNATE) {\n    if (now - gLastTelemetryMillis >= sampleInterval) {\n'
+assert loop.count(gate) == 1 and loop.index(gate) > i
+j = loop.index(gate)
+code.append('static void samplePass(unsigned long now) {\n' + loop[i:body_end(loop, j)] + '\n}\n')
+assert loop.count('sendRegistration(') == 1 and loop.count('sampleMonitors();') == 1
+# loop(): the interval for inbound notes, from its comment to where the polls begin.
+first = '  // ---- Power-state-aware polling intervals ----\n'
+last = '  // In CRITICAL_HIBERNATE, skip all inbound polling\n'
+assert loop.count(first) == 1 and loop.count(last) == 1
+interval = loop[loop.index(first):loop.index(last)]
+assert interval.count('unsigned long inboundInterval = baseInboundInterval;\n') == 1
+code.append('static unsigned long inboundIntervalPass() {\n' + interval + '  return inboundInterval;\n}\n')
+after = loop[loop.index(last):]
+# (config, relays, serial requests, location requests, telemetry requests)
+assert after.count('inboundInterval') == 5 and 'baseInboundInterval' not in after, 'the polls go by the interval alone'
+# The config update asks the Notecard for its hub settings again when the answer changes and the
+# hardware did not (reinitializeHardware() does then): the solar charger alone turned on or off.
+apply_code = '\n'.join(l for l in function('applyConfigUpdate').split('\n') if not l.lstrip().startswith('//'))
+once_in(apply_code, 'static void applyConfigUpdate(const JsonDocument &doc) {\n  bool hardwareChanged = false;\n'
+                    '  const bool wasAwaiting = awaitingConfiguration();\n', 'applyConfigUpdate()')
+once_in(apply_code, '  if (hardwareChanged) {\n    reinitializeHardware();\n', 'applyConfigUpdate()')
+once_in(apply_code, '  } else if (awaitingConfiguration() != wasAwaiting) {\n    configureNotecardHubMode();\n  }\n',
+        'applyConfigUpdate()')
+assert apply_code.index('    reinitializeHardware();\n') < apply_code.index('  } else if (awaitingConfiguration() != wasAwaiting) {\n')
+assert apply_code.count('return') == 0, 'applyConfigUpdate() returns before its end'
+once_in(function('reinitializeHardware'), '  configureNotecardHubMode();\n', 'reinitializeHardware()')
+# ... where only the monitors (the "sensors", which change the hardware) and the charger's
+# setting change what the answer goes by.
+assert apply_code.count('gConfig.monitorCount = ') == 1 and apply_code.count('gConfig.solarCharger.enabled = ') == 1
+sensors = apply_code[apply_code.index('  if (!doc["sensors"].isNull()) {\n'):]
+assert sensors.index('    hardwareChanged = true;') < sensors.index('gConfig.monitorCount = ')
+
 open(types_path, 'w', encoding='utf-8').write('\n'.join(types))
 open(code_path, 'w', encoding='utf-8').write('\n'.join(code))
 print('lifted', len(types), 'type parts and', len(code), 'code parts')
