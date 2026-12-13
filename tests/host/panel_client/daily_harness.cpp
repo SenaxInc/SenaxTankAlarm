@@ -138,7 +138,9 @@ static void publishNote(const char *fileName, JsonDocument &doc, bool syncNow) {
 // notes had gone out by then. Every request ever sent is counted, and so is every one that a
 // check expected (checkSync()): main() holds the two against each other at the end, so a
 // request in a case that does not look for one fails there. (And the hub settings, which
-// testChargerOnlyIsConfigured() looks at: what a request was given is noted as "key=value;".)
+// testChargerOnlyIsConfigured() looks at: what a request was given is noted as "key=value;".
+// Its name also goes into gCardTrace, among the kicks of the watchdog, which
+// testHubSettingsKickTheWatchdog() looks at.)
 struct J {
   std::string name;
   std::string fields;
@@ -152,10 +154,13 @@ static std::vector<SentRequest> gRequests;
 static unsigned long gRequestsEver = 0, gRequestsExpected = 0;
 static bool gNoRequestMemory = false;  // newRequest() gives none
 static bool gRequestFails = false;     // sendRequest() says that it failed
+static std::string gCardTrace;
+static void dfuKickWatchdog() { gCardTrace += "kick "; }
 struct NotecardStub {
   J *newRequest(const char *name) { return gNoRequestMemory ? nullptr : new J{name, ""}; }
   bool sendRequest(J *req) {
     gRequests.push_back({req->name, gNotes.size(), req->fields});
+    gCardTrace += req->name + " ";
     ++gRequestsEver;
     delete req;
     return !gRequestFails;
@@ -163,6 +168,7 @@ struct NotecardStub {
   // A request that waits for its answer: the answer has nothing in it (no "err").
   J *requestAndResponse(J *req) {
     gRequests.push_back({req->name, gNotes.size(), req->fields});
+    gCardTrace += req->name + " ";
     ++gRequestsEver;
     delete req;
     return new J{"answer", ""};
@@ -3089,7 +3095,7 @@ static void testChargerOnlyIsConfigured() {
     gNoRequestMemory = false;
     gRequestFails = false;
     gRequests.clear();
-    configureNotecardHubMode();
+    configureNotecardHubMode(true);
     gRequestsExpected += 3;
     CHECK_NUM(gRequests.size(), 3);
     if (gRequests.size() == 3) {
@@ -3119,6 +3125,38 @@ static void testChargerOnlyIsConfigured() {
   gRegistrations.clear();
   gSerial.clear();
   gSerialLogs.clear();
+}
+
+// The hub settings asked for from loop() (Copilot's twenty-seventh review): a config update that
+// turns the solar charger alone on or off on a client without monitors asks for them again while
+// the watchdog runs, as do one that changes the hardware and a Notecard that answers again
+// (checkNotecardHealth()). Each of the three requests can take the Notecard library's 29 seconds
+// when the Notecard does not answer: the watchdog is kicked before each and after the last, so
+// that the update is saved and its note deleted before 30 seconds run out. setup() calls
+// initializeNotecard() before it starts the watchdog, and that call kicks nothing
+// (daily_extract.py checks which call passes which).
+static void testHubSettingsKickTheWatchdog() {
+  const ClientConfig saved = gConfig;
+  gConfig.monitorCount = 0;
+  gConfig.solarCharger.enabled = true;
+  snprintf(gConfig.productUid, sizeof(gConfig.productUid), "com.example.tank");
+  gNoRequestMemory = false;
+  gRequestFails = false;
+  // On solar power and on the grid.
+  for (int solar = 0; solar < 2; ++solar) {
+    gConfig.solarPowered = solar == 1;
+    gCardTrace.clear();
+    configureNotecardHubMode(true);
+    gRequestsExpected += 3;
+    CHECK_TEXT(gCardTrace, "kick hub.set kick card.location.mode kick card.motion.sync kick ");
+    gCardTrace.clear();
+    configureNotecardHubMode(false);
+    gRequestsExpected += 3;
+    CHECK_TEXT(gCardTrace, "hub.set card.location.mode card.motion.sync ");
+  }
+  gConfig = saved;
+  gRequests.clear();
+  gCardTrace.clear();
 }
 
 int main() {
@@ -3161,6 +3199,7 @@ int main() {
   testReportTriedAgain();
   testReportGivenUpForTheDay();
   testChargerOnlyIsConfigured();
+  testHubSettingsKickTheWatchdog();
   // Every request that went to the Notecard in any case above was one that a check expected.
   CHECK_NUM(gRequestsEver, gRequestsExpected);
   CHECK(gRequestsEver > 0);

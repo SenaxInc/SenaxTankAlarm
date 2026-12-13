@@ -1404,7 +1404,8 @@ static void printHardwareRequirements(const ClientConfig &cfg);
 static bool i2cAck(uint8_t address);
 static uint8_t resolveCurrentLoopI2cAddress(uint8_t preferredAddress);
 static void initializeNotecard();
-static void configureNotecardHubMode();
+static void configureNotecardHubMode(bool kickWatchdog);
+static void dfuKickWatchdog();
 static void syncTimeFromNotecard();
 static void keepClock();
 static double currentEpoch();
@@ -4395,8 +4396,18 @@ static void printHardwareRequirements(const ClientConfig &cfg) {
   Serial.println(F("-----------------------------"));
 }
 
-static void configureNotecardHubMode() {
+// The Notecard's hub settings by the power source, then its location and motion tracking turned
+// off: three requests, each of which can take the Notecard library's time limit, 29 seconds by
+// default, when the Notecard does not answer. Called from loop() (`kickWatchdog`: a config update,
+// the hardware set up again, a Notecard that answers again), the watchdog is kicked before each
+// request and after the last, as two such requests would outlast its 30 seconds and restart the
+// client before a config update is saved and its note deleted. initializeNotecard() kicks nothing,
+// as setup() calls it before the watchdog is started.
+static void configureNotecardHubMode(bool kickWatchdog) {
   // Configure Notecard hub mode based on power source
+  if (kickWatchdog) {
+    dfuKickWatchdog();
+  }
   J *req = notecard.newRequest("hub.set");
   if (req) {
     // Use configurable product UID - allows fleet-specific deployments without recompilation
@@ -4451,6 +4462,9 @@ static void configureNotecardHubMode() {
   
   // Disable GPS location tracking for power savings
   // GPS is one of the most power-hungry components on the Notecard and is not used by this application
+  if (kickWatchdog) {
+    dfuKickWatchdog();
+  }
   req = notecard.newRequest("card.location.mode");
   if (req) {
     JAddStringToObject(req, "mode", "off");
@@ -4461,10 +4475,16 @@ static void configureNotecardHubMode() {
   // The accelerometer is not used by this sensor monitoring application
   // card.motion.sync controls motion-triggered syncing; stop prevents
   // the Notecard from syncing on motion detection.
+  if (kickWatchdog) {
+    dfuKickWatchdog();
+  }
   req = notecard.newRequest("card.motion.sync");
   if (req) {
     JAddBoolToObject(req, "stop", true);
     notecard.sendRequest(req);
+  }
+  if (kickWatchdog) {
+    dfuKickWatchdog();
   }
 }
 
@@ -4477,7 +4497,7 @@ static void initializeNotecard() {
   // Configure hub mode (fire-and-forget — if the Notecard isn't ready yet,
   // these will silently fail; checkNotecardHealth() reconfigures hub mode
   // when the Notecard next responds, ensuring inbound sync is established).
-  configureNotecardHubMode();
+  configureNotecardHubMode(false);
 
   // Enable user DFU before the first startup sync so Notehub firmware is
   // accepted into the host-pull channel instead of any persisted ODFU channel.
@@ -4604,7 +4624,7 @@ static bool checkNotecardHealth() {
     if (!gNotecardAvailable) {
       Serial.println(F("Notecard responding (I2C OK, wireless error) - online mode restored"));
       tankalarm_ensureNotecardBinding(notecard);
-      configureNotecardHubMode();
+      configureNotecardHubMode(true);
     }
     gNotecardAvailable = true;
     gNotecardFailureCount = 0;
@@ -4640,7 +4660,7 @@ static bool checkNotecardHealth() {
     // Reconfigure hub mode — the initial boot-time hub.set may have failed
     // silently while the Notecard was unresponsive, leaving it in "minimum"
     // mode which does not pull inbound notes (config.qi would stay on Notehub).
-    configureNotecardHubMode();
+    configureNotecardHubMode(true);
   }
   gNotecardAvailable = true;
   gNotecardFailureCount = 0;
@@ -5325,7 +5345,7 @@ static void reinitializeHardware() {
   tankalarm_ensureNotecardBinding(notecard);
 
   // Reconfigure Notecard hub settings (may have changed due to power mode)
-  configureNotecardHubMode();
+  configureNotecardHubMode(true);
   
   Serial.println(F("Hardware reinitialized after config update"));
 }
@@ -5776,7 +5796,7 @@ static void applyConfigUpdate(const JsonDocument &doc) {
   } else if (awaitingConfiguration() != wasAwaiting) {
     // The solar charger alone was turned on or off on a client without monitors: the Notecard's
     // inbound interval follows (reinitializeHardware() sets it whenever the hardware changed).
-    configureNotecardHubMode();
+    configureNotecardHubMode(true);
   }
   
   printHardwareRequirements(gConfig);

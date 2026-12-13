@@ -258,11 +258,22 @@ apply_code = '\n'.join(l for l in function('applyConfigUpdate').split('\n') if n
 once_in(apply_code, 'static void applyConfigUpdate(const JsonDocument &doc) {\n  bool hardwareChanged = false;\n'
                     '  const bool wasAwaiting = awaitingConfiguration();\n', 'applyConfigUpdate()')
 once_in(apply_code, '  if (hardwareChanged) {\n    reinitializeHardware();\n', 'applyConfigUpdate()')
-once_in(apply_code, '  } else if (awaitingConfiguration() != wasAwaiting) {\n    configureNotecardHubMode();\n  }\n',
+once_in(apply_code,
+        '  } else if (awaitingConfiguration() != wasAwaiting) {\n    configureNotecardHubMode(true);\n  }\n',
         'applyConfigUpdate()')
 assert apply_code.index('    reinitializeHardware();\n') < apply_code.index('  } else if (awaitingConfiguration() != wasAwaiting) {\n')
 assert apply_code.count('return') == 0, 'applyConfigUpdate() returns before its end'
-once_in(function('reinitializeHardware'), '  configureNotecardHubMode();\n', 'reinitializeHardware()')
+once_in(function('reinitializeHardware'), '  configureNotecardHubMode(true);\n', 'reinitializeHardware()')
+# The hub settings kick the watchdog when asked for from loop() (Copilot's twenty-seventh review,
+# testHubSettingsKickTheWatchdog()): every call but initializeNotecard()'s passes true, and setup()
+# makes that one before it starts the watchdog, its only call.
+assert code_only.count('configureNotecardHubMode(') == 7, code_only.count('configureNotecardHubMode(')
+assert code_only.count('configureNotecardHubMode(true);') == 4
+once_in(function('initializeNotecard'), '  configureNotecardHubMode(false);\n', 'initializeNotecard()')
+assert function('checkNotecardHealth').count('configureNotecardHubMode(true);') == 2
+assert code_only.count('initializeNotecard()') == 3, 'declared, defined, and called by setup() alone'
+once_in(setup, '  initializeNotecard();\n', 'setup()')
+assert setup.index('  initializeNotecard();\n') < setup.index('mbedWatchdog.start(') < setup.index('IWatchdog.begin(')
 # ... where only the monitors (the "sensors", which change the hardware) and the charger's
 # setting change what the answer goes by.
 assert apply_code.count('gConfig.monitorCount = ') == 1 and apply_code.count('gConfig.solarCharger.enabled = ') == 1
