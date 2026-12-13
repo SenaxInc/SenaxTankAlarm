@@ -83,6 +83,11 @@
 // declarations: `float name;`, several names with commas between them, an array and a first
 // value that is one constant. In a longer first value one compiler ends the declaration at a
 // comma where another reads on, and a name after it would be taken for a member.
+// The name of a type has to mean in the struct what it means everywhere, so the struct may
+// not declare a type: no `using`, `typedef`, `struct`, `class`, `union`, `enum` or `typename`
+// in it. After `using int32_t = char[24];` in the struct, `int32_t name;` is a text there.
+// The same holds for the four functions: after `using uint32_t = double;` in a save
+// function, `(uint32_t)rec.field` keeps every digit.
 // Anything else in such a loop fails the test, and so does the record's name other than as
 // rec.field in that loop, the records' array in any other place than the line that gets the
 // record, and the loop's index after that line: the test may not pass because it sees less
@@ -111,16 +116,16 @@
 // definition as its argument or that gives one of a definition's words another meaning),
 // what a file that the sketch includes holds, and what a save function does outside its
 // loop, preprocessor lines there included (there it only may not name the record or the
-// records' array): the loop stands in a `#if` block of its function today, and whether the
-// build takes that block this test does not ask. It does not read the loaders either:
-// whether a restart reads back what was saved is not its question, nor whether a field that
-// was left unwritten because it was not set comes back as not set. What a field holds while
-// it is not set is said below by a person, as the readings are: the test holds each
-// condition to that, and cannot tell whether it was said rightly. What a field is saved
-// with is said by a person too: the test holds that list and the sketch's conditions to
-// each other, and cannot tell when both are wrong in the same way. And it does not ask how
-// ArduinoJson spells a number: a `double` is written with nine decimal places at most, and
-// with six when a `float` holds its value exactly.
+// records' array, and not declare a type): the loop stands in a `#if` block of its function
+// today, and whether the build takes that block this test does not ask. It does not read
+// the loaders either: whether a restart reads back what was saved is not its question, nor
+// whether a field that was left unwritten because it was not set comes back as not set.
+// What a field holds while it is not set is said below by a person, as the readings are:
+// the test holds each condition to that, and cannot tell whether it was said rightly. What
+// a field is saved with is said by a person too: the test holds that list and the sketch's
+// conditions to each other, and cannot tell when both are wrong in the same way. And it
+// does not ask how ArduinoJson spells a number: a `double` is written with nine decimal
+// places at most, and with six when a `float` holds its value exactly.
 //
 // The sketch is read as text because the four functions are part of it: they cannot be
 // compiled without the rest. `make test` passes the sketch's path (SERVER_SKETCH). A path
@@ -998,6 +1003,10 @@ static bool isSign(const Token &token, const char *text) {
 // comments and literals (it may be part of a name). And a literal or a comment that does
 // not end, and a trigraph anywhere: `??/` is a backslash to a compiler that is held to the
 // standard before C++17 (g++ -std=c++14; the sketch's own build, -std=gnu++14, leaves it).
+// A comment that begins in a preprocessor line and goes on in the next one is not looked for
+// here: where a comment begins in such a line the reading of what is code knows (not in a
+// text, and not behind `//`), it ends at such a comment, and a definition that holds one is
+// then not read to its end (readToItsEnd()).
 static bool tokensOfBody(const std::string &sketch, size_t open, std::vector<Token> &tokens, std::string &why) {
   static const char *const kTwoCharSigns[] = {"->", "::", "==", "!=", "<=", ">=", "&&", "||", "++", "--",
                                               "+=", "-=", "*=", "/=", "%=", "|=", "&=", "^=", "<<", ">>"};
@@ -1090,9 +1099,7 @@ static bool tokensOfBody(const std::string &sketch, size_t open, std::vector<Tok
       const size_t end = lineEnds(i, last);
       token.kind = Token::DIRECTIVE;
       token.text = sketch.substr(i, last - i);
-      const size_t comment = token.text.rfind("/*");
-      const bool commentGoesOn = comment != std::string::npos && token.text.find("*/", comment + 2) == std::string::npos;
-      if (token.text.back() == '\\' || commentGoesOn) return fail("a preprocessor line that goes on in the next one");
+      if (token.text.back() == '\\') return fail("a preprocessor line that goes on in the next one");
       if (notRead(i, end) != nullptr) return fail(notRead(i, end));
       tokens.push_back(token);
       i = end;
@@ -1463,13 +1470,49 @@ static bool isText(const Members &members, const std::string &field) {
   return member != members.end() && member->second.type == "char" && member->second.dims == 1;
 }
 
+// The first of these tokens that is one of the words by which a declaration gives a name
+// the meaning of a type, or nullptr: `using` (an alias, or a name brought in from a
+// namespace), `typedef`, `struct`, `class`, `union` and `enum`, which declare a type also
+// without braces (`enum int32_t : bool;`), and `typename` (the type parameter of a template,
+// which a lambda can have too: `[]<typename uint32_t>`). This test goes by the names of
+// types: it takes what kind of a member a field is from the name of the member's type, and
+// it reads `(uint32_t)rec.field` as the field in whole seconds. In the scope that such a
+// declaration stands in, one of those names can mean something else from there on. After
+// `using int32_t = char[24];` in a record's struct, `int32_t name;` is a text there, and the
+// test would read one number. After `using uint32_t = double;` in a save function, the cast
+// keeps every digit. So a record's struct and the four functions may hold none of these
+// words: the test does not work out which name a declaration gives, or from where to where.
+// In the C++14 of the sketch's build (-std=gnu++14) a struct or a function declares a type's
+// name by one of these words and in no other way. `typename` is among them because g++ 9,
+// 13 and 14 and clang 18 take a lambda's type parameters with that standard as well. A
+// struct finds the types of a base class too, and a struct or a function those of a
+// `template <...>` ahead of it: the first line of each, a whole line that stands after `;`
+// or `}` (standsOnItsOwn()), admits neither.
+// (At the top level of the sketch a compiler refuses a second meaning for such a name
+// itself, where the first one is declared before it, as <stdint.h> does for the numbers'
+// names in every build of the sketch. `bool`, `char`, `float` and `double` cannot be declared
+// at all. A name that is declared as something else than a type, a member `float int32_t;`,
+// cannot stand for a type after that. What a macro makes of a name the test does not see.
+// And a lambda can name a type parameter after a concept's name alone, with none of these
+// words (`[&]<Any uint32_t = double>`): that takes C++20, or GCC's -fconcepts, and the
+// sketch's build has neither.)
+static const Token *typeDeclaredIn(const std::vector<Token> &t) {
+  static const char *const kDeclareAType[] = {"using", "typedef", "struct", "class", "union", "enum", "typename"};
+  for (const Token &token : t) {
+    for (const char *word : kDeclareAType) {
+      if (isName(token, word)) return &token;
+    }
+  }
+  return nullptr;
+}
+
 // The members of `struct <type> {` that are declared with one of the types above. False
 // (and a failed check) when the sketch has not exactly one line `struct <type> {`, or the
 // struct has something this test does not read: what tokensOfBody() refuses, a preprocessor
 // line (it could choose between two types for one member), parentheses or braces (after a
-// function's body, the members would not be told apart rightly), and a declaration that
-// begins with one of the types above and is not plain. A member of any other type is not
-// among them.
+// function's body, the members would not be told apart rightly), a word that declares a
+// type (typeDeclaredIn()), and a declaration that begins with one of the types above and is
+// not plain. A member of any other type is not among them.
 static bool membersOf(const std::string &sketch, const Code &code, const char *type, Members &members) {
   members.clear();
   const std::string head = std::string("struct ") + type + " {";
@@ -1521,6 +1564,18 @@ static bool membersOf(const std::string &sketch, const Code &code, const char *t
         "braces. Write that another way, or teach flash_save_fields_test.cpp to read it.",
         type, notPlain == nullptr ? 0 : notPlain->line, notPlain == nullptr ? "" : lineOf(sketch, *notPlain).c_str());
   if (notPlain != nullptr) return false;
+  // No type is declared in it: a member's kind is taken from the name of its type below
+  const Token *declares = typeDeclaredIn(t);
+  check(declares == nullptr,
+        "`struct %s` has `%s` in line %d: `%s`\n  A declaration with `using`, `typedef`, `struct`, `class`, "
+        "`union`, `enum` or `typename` can give a name the meaning of a type, and this test takes what kind "
+        "of a member each field is from the name of the member's type: after `using int32_t = char[24];` a "
+        "member `int32_t name;` is a text, and the test would read one number. It does not work out which "
+        "name such a declaration gives. Declare the type outside of the struct, or teach "
+        "flash_save_fields_test.cpp to read it.",
+        type, declares == nullptr ? "" : declares->text.c_str(), declares == nullptr ? 0 : declares->line,
+        declares == nullptr ? "" : lineOf(sketch, *declares).c_str());
+  if (declares != nullptr) return false;
   // Each declaration that begins with one of the types above, name by name: `float name;`,
   // `bool one, two;`, an array, `char name[24];`, and a first value of one token,
   // `bool name = false;`. Nothing else is read. A longer first value has no end that every
@@ -1628,7 +1683,8 @@ struct FunctionRead {
 };
 
 // The tokens of the one definition of `name`. False (and a failed check) when there is not
-// exactly one, or it has something this test does not read.
+// exactly one, or it has something this test does not read, or a word that declares a type
+// (typeDeclaredIn()).
 static bool oneFunction(const std::string &sketch, const Code &code, const char *name, std::vector<Token> &tokens) {
   const std::vector<size_t> at = definitionsOf(code, name);
   const std::string what = "definition of " + std::string(name) + "()";
@@ -1649,7 +1705,18 @@ static bool oneFunction(const std::string &sketch, const Code &code, const char 
         "%s() cannot be read by this test: it has %s. Write that another way, or teach "
         "flash_save_fields_test.cpp to read it.",
         name, why.c_str());
-  return read;
+  if (!read) return false;
+  // No type is declared in it: the lines of its loop are read by their words
+  const Token *declares = typeDeclaredIn(tokens);
+  check(declares == nullptr,
+        "%s() has `%s` in line %d: `%s`\n  A declaration with `using`, `typedef`, `struct`, `class`, `union`, "
+        "`enum` or `typename` can give a name the meaning of a type, and this test reads the lines of the "
+        "function's loop by their words: after `using uint32_t = double;` the cast `(uint32_t)` no longer "
+        "keeps the whole seconds of a time. The test does not work out which name such a declaration gives. "
+        "Declare the type outside of the function, or teach flash_save_fields_test.cpp to read it.",
+        name, declares == nullptr ? "" : declares->text.c_str(), declares == nullptr ? 0 : declares->line,
+        declares == nullptr ? "" : lineOf(sketch, *declares).c_str());
+  return declares == nullptr;
 }
 
 // Reads what a save function and a hash have alike: one loop over the records, which gets
@@ -2770,12 +2837,21 @@ static const OwnCase kOwnCases[] = {
    "saveModel() cannot be read by this test"},
   {"a comment that begins with /*/ on a preprocessor line and goes on", "#ifdef FILESYSTEM_AVAILABLE\n  if (gModelCount == 0) {",
    "#ifdef FILESYSTEM_AVAILABLE /*/ only with\n  a file system */\n  if (gModelCount == 0) {",
-   "saveModel() cannot be read by this test"},
+   "saveModel() cannot be read by this test: it has a preprocessor line that goes on in the next one, with a comment or a raw "
+   "string (line 40)"},
   {"a comment that begins on a preprocessor line and goes on", "#ifdef FILESYSTEM_AVAILABLE\n  if (gModelCount == 0) {",
    "#ifdef FILESYSTEM_AVAILABLE /* only with\n  a file system */\n  if (gModelCount == 0) {",
-   "saveModel() cannot be read by this test"},
+   "saveModel() cannot be read by this test: it has a preprocessor line that goes on in the next one, with a comment or a raw "
+   "string (line 40)"},
   {"braces written as digraphs", "if (rec.removalPending) {\n      obj[\"rp\"] = true;\n    }",
    "if (rec.removalPending) <%\n      obj[\"rp\"] = true;\n    %>", "saveModel() cannot be read by this test"},
+  {"a block comment that goes on in the next line after a backslash, with no `*` before it", "obj[\"l\"] = rec.level;",
+   "obj[\"l\"] = rec.level;  /* the level, and \\\n       whose it is */",
+   "saveModel() cannot be read by this test: it has a comment with a backslash at the end of a line (line 53)"},
+  {"an opening bracket written as a digraph, outside of the loop", "JsonDocument doc;",
+   "JsonDocument doc;\n  char note<:4] = \"\";", "saveModel() cannot be read by this test: it has a digraph (line 45)"},
+  {"a closing bracket written as a digraph, outside of the loop", "JsonDocument doc;",
+   "JsonDocument doc;\n  char note[4:> = \"\";", "saveModel() cannot be read by this test: it has a digraph (line 45)"},
   {"a key spelled with a trigraph, which is a backslash to some compilers", "obj[\"l\"] = rec.level;",
    "obj[\"l\"] = rec.level;\n    obj[\"?\?/x6e\"] = \"\";",
    "saveModel() cannot be read by this test: it has a trigraph (`?\?` and a third character, which a compiler may read as one "
@@ -2859,6 +2935,39 @@ static const OwnCase kOwnCases[] = {
   {"the record's struct lets the preprocessor choose a member's type", "bool removalPending;",
    "#ifdef MODEL_WIDE\n  uint8_t removalPending;\n#else\n  bool removalPending;\n#endif",
    "`struct ModelRecord` has more than plain members"},
+  // A type's name that is given another meaning inside the struct: the kinds of its members
+  // are taken from the names of their types
+  {"an alias in the record's struct that gives a number's name to a text", "uint8_t kind;",
+   "using uint8_t = char[4];\n  uint8_t kind;", "`struct ModelRecord` has `using` in line 5: `using uint8_t = char[4];`"},
+  {"the same alias as the struct's first declaration", "char clientUid[48];",
+   "using uint8_t = char[4];\n  char clientUid[48];",
+   "`struct ModelRecord` has `using` in line 3: `using uint8_t = char[4];`"},
+  {"an alias by a name of its own as the struct's last declaration", "double readingEpoch;",
+   "double readingEpoch;\n  typedef double Stamp;", "`struct ModelRecord` has `typedef` in line 20: `typedef double Stamp;`"},
+  {"the same with `typedef`", "uint8_t kind;", "typedef char uint8_t[4];\n  uint8_t kind;",
+   "`struct ModelRecord` has `typedef` in line 5: `typedef char uint8_t[4];`"},
+  {"`typedef` after the type's name, and a member of the alias in the same line", "uint8_t kind;",
+   "char typedef uint8_t[4]; uint8_t kind;",
+   "`struct ModelRecord` has `typedef` in line 5: `char typedef uint8_t[4]; uint8_t kind;"},
+  {"an enum without braces by a number's name", "uint8_t kind;", "enum uint8_t : bool;\n  uint8_t kind;",
+   "`struct ModelRecord` has `enum` in line 5: `enum uint8_t : bool;`"},
+  {"an alias for every type by a number's name", "uint8_t kind;",
+   "template <typename T> using uint8_t = T[4];\n  uint8_t<char> kind;",
+   "`struct ModelRecord` has `typename` in line 5: `template <typename T> using uint8_t = T[4];`"},
+  {"a struct that the record's struct declares", "bool muted;", "struct Spare;\n  bool muted;",
+   "`struct ModelRecord` has `struct` in line 15: `struct Spare;`"},
+  {"a class that the record's struct declares, behind `friend`", "bool muted;", "friend class ModelReader;\n  bool muted;",
+   "`struct ModelRecord` has `class` in line 15: `friend class ModelReader;`"},
+  {"a union that the record's struct declares", "bool muted;", "union Spare;\n  bool muted;",
+   "`struct ModelRecord` has `union` in line 15: `union Spare;`"},
+  {"a member template with a type parameter by a number's name: it holds for that declaration alone, and the test does "
+   "not work that out",
+   "bool muted;", "template <typename uint8_t> static uint8_t zero;\n  bool muted;",
+   "`struct ModelRecord` has `typename` in line 15: `template <typename uint8_t> static uint8_t zero;`"},
+  {"an alias by a name of its own in the record's struct, and a member of it that is not saved: the test does not work "
+   "out which name an alias gives",
+   "bool muted;", "using Stamp = double;\n  Stamp madeAt;\n  bool muted;",
+   "`struct ModelRecord` has `using` in line 15: `using Stamp = double;`"},
   {"the record's struct is renamed", "struct ModelRecord {", "struct ModelRecordV2 {", "0 lines `struct ModelRecord {`"},
   {"the record's struct is there twice", "struct ModelRecord {", "struct ModelRecord {\n};\nstruct ModelRecord {",
    "2 lines `struct ModelRecord {`"},
@@ -2877,6 +2986,35 @@ static const OwnCase kOwnCases[] = {
    "2 definitions of saveModel()"},
   {"the save function takes an argument", "static void saveModel() {", "static void saveModel(bool force) {",
    "0 definitions of saveModel()"},
+  // A type's name that is given another meaning inside a function: the lines of its loop are
+  // read by their words
+  {"an alias in the save function that gives the cast's type another meaning", "  JsonDocument doc;\n",
+   "  using uint32_t = double;\n  JsonDocument doc;\n", "saveModel() has `using` in line 44: `using uint32_t = double;`"},
+  {"the same with `typedef`", "  JsonDocument doc;\n", "  typedef double uint32_t;\n  JsonDocument doc;\n",
+   "saveModel() has `typedef` in line 44: `typedef double uint32_t;`"},
+  {"a namespace's type brought into the save function by the cast's name", "  JsonDocument doc;\n",
+   "  using wide::uint32_t;\n  JsonDocument doc;\n", "saveModel() has `using` in line 44: `using wide::uint32_t;`"},
+  {"a struct by the cast's name in the save function", "  JsonDocument doc;\n",
+   "  struct uint32_t {\n    double seconds;\n    uint32_t(double d) : seconds(d) {}\n"
+   "    operator double() const { return seconds; }\n  };\n  JsonDocument doc;\n",
+   "saveModel() has `struct` in line 44: `struct uint32_t {`"},
+  {"an enum by the cast's name in the save function", "  JsonDocument doc;\n",
+   "  enum uint32_t : bool { kNo, kYes };\n  JsonDocument doc;\n",
+   "saveModel() has `enum` in line 44: `enum uint32_t : bool { kNo, kYes };`"},
+  {"a lambda with a type parameter by the cast's name in the save function", "  JsonDocument doc;\n",
+   "  auto whole = [&]<typename uint32_t = double>(double d) { return (uint32_t)d; };\n  JsonDocument doc;\n",
+   "saveModel() has `typename` in line 44: `auto whole = [&]<typename uint32_t = double>(double d) { return (uint32_t)d; };`"},
+  {"a class that the save function declares", "  JsonDocument doc;\n", "  class Spare;\n  JsonDocument doc;\n",
+   "saveModel() has `class` in line 44: `class Spare;`"},
+  {"a union that the save function declares", "  JsonDocument doc;\n", "  union Spare;\n  JsonDocument doc;\n",
+   "saveModel() has `union` in line 44: `union Spare;`"},
+  {"an alias in the save function after its loop: the test does not work out from where to where a declaration holds",
+   "  writeModel(doc);\n", "  using Count = uint8_t;\n  writeModel(doc);\n",
+   "saveModel() has `using` in line 70: `using Count = uint8_t;`"},
+  {"an alias in the save function's loop", "obj[\"l\"] = rec.level;", "typedef float Level;\n    obj[\"l\"] = rec.level;",
+   "saveModel() has `typedef` in line 53: `typedef float Level;`"},
+  {"an alias in the hash", "flashsave::Hash h;", "using uint32_t = double;\n  flashsave::Hash h;",
+   "modelKeyHash() has `using` in line 23: `using uint32_t = double;`"},
 
   // A text read by all its bytes, and what is no text read as one
   {"a text read by all the bytes of its array", "h.text(rec.label);", "h.number(rec.label);",
@@ -3276,6 +3414,19 @@ static const OwnCase kOwnCases[] = {
   {"numbers declared in one line, the hashed one last", "float latitude;", "float spare = 0, north[2], latitude;", nullptr},
   {"a number of another type that holds its value", "float latitude;", "int32_t latitude;", nullptr},
   {"a member of a class that no hash reads", "char runtimeOnly[8];", "String runtimeOnly;\n  ns::Thing *other, more;", nullptr},
+  {"members whose names begin with the words that declare a type", "bool muted;",
+   "bool muted, usingBackup, typedefed, structural, classB, unionized, enumerated, typenames;", nullptr},
+  {"the words that declare a type in a comment of the record's struct", "bool alarmActive;",
+   "bool alarmActive;  // no typedef, using, struct, class, union, enum or typename is declared here", nullptr},
+  {"the words that declare a type in a comment, in a text and in names of the save function", "JsonDocument doc;",
+   "JsonDocument doc;  // no typedef, using, struct, class, union, enum or typename is declared here\n"
+   "  const char *words = \"using struct class union enum typedef typename\";\n"
+   "  bool usingFlash = true, classic = false, enumerate = false;",
+   nullptr},
+  {"`/*` behind `//` on a preprocessor line: no comment begins there", "  writeModel(doc);\n#endif\n}",
+   "  writeModel(doc);\n#endif  // of the block that begins with /* only with a file system\n}", nullptr},
+  {"`/*` in a text on a preprocessor line: no comment begins there", "#ifdef FILESYSTEM_AVAILABLE\n  if (gModelCount == 0) {",
+   "#ifdef FILESYSTEM_AVAILABLE\n#pragma message(\"/* no comment\")\n  if (gModelCount == 0) {", nullptr},
   {"an empty block comment", "obj[\"l\"] = rec.level;", "obj[\"l\"] = /**/ rec.level;", nullptr},
   {"an empty block comment on a preprocessor line", "#endif", "#endif /**/", nullptr},
   {"a name that a raw string could begin with, and no string after it", "JsonDocument doc;", "JsonDocument doc;\n  int R = 0;",
