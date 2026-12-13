@@ -12523,6 +12523,174 @@ static void testEstimateSaveWithClientClockAhead() {
   }
 }
 
+// An entry that holds an estimate alone takes its client's first day or alarm (Copilot's review 16
+// of PR 348): it moves to the end of the table, where a new entry goes (findOrCreatePanelClient()),
+// so that the file of panel days and the turn of the owed emails are as on a server without
+// estimates, also where owed emails lie on both sides of it and the turn is before it, at it, after
+// it or past the table's end. Each way is run twice, with the estimate and without, and the two
+// must agree.
+// ---------------------------------------------------------------------------------------------
+// The ids of a file's lines, in their order.
+static std::string idsOfLines(const std::string &text) {
+  std::string ids;
+  size_t at = 0;
+  while (at < text.size()) {
+    size_t end = text.find('\n', at);
+    end = end == std::string::npos ? text.size() : end;
+    if (text.compare(at, 6, "{\"c\":\"") == 0) {
+      const size_t from = at + 6;
+      ids += (ids.empty() ? "" : " ") + text.substr(from, text.find('"', from) - from);
+    }
+    at = end + 1;
+  }
+  return ids;
+}
+// The ids of the table of panels, in its order.
+static std::string tableIds() {
+  std::string ids;
+  for (uint8_t i = 0; i < gPanelClientCount; ++i) {
+    ids += (i == 0 ? "" : " ") + std::string(gPanelClients[i].clientUid);
+  }
+  return ids;
+}
+// Whose email the next pass of the owed emails begins with: the client's id and the email's kind
+// (turnAt()), or "end" for one past the end of the table.
+static std::string turnText() {
+  if (gPanelAlertFirst >= gPanelClientCount) return "end";
+  return std::string(gPanelClients[gPanelAlertFirst].clientUid) + " " + std::to_string(gPanelAlertFirstKind);
+}
+struct EstimateOnlyRun {
+  std::string before;  // the table before dev:2's first day or alarm
+  std::string table;   // ... and after it
+  std::string turn;    // the turn after it
+  std::string file;    // the file of panel days after it
+  std::string tried;   // what each of the next five passes of the owed emails tried, a line each
+  panelday::Estimate kept, after;  // dev:2's estimate before and after it
+};
+// dev:1 begins dropping out, and owes its email, which the file of panel days keeps over a restart.
+// dev:2 has three days with profiles, and so an estimate. After a restart the file of panel days
+// lacks dev:2 (its line damaged, say, and so not read): with `estimate`, the server takes dev:2's
+// estimate up from its own file, into an entry that holds it alone, after dev:1's; without, there
+// is no file of estimates, and dev:2 has no entry. Then dev:3 and dev:4 begin dropping out. The
+// Notecard refuses every panel email, so each pass of the owed emails tries one: `passes` of them
+// move the turn. `turnTo` (when not null) then puts it at a client's email of the kind `turnKind`
+// (by the client's id), or one past the end of the table ("end"). Then dev:2's first day arrives
+// (`byAlarm`: its first alarm instead).
+static EstimateOnlyRun estimateOnlyRun(bool estimate, int passes, const char *turnTo, uint8_t turnKind, bool byAlarm) {
+  EstimateOnlyRun run;
+  freshServer();
+  setSettings(0, "dev:1", kOnePanel);
+  setSettings(1, "dev:2", kOnePanel);
+  setSettings(2, "dev:3", kOnePanel);
+  setSettings(3, "dev:4", kOnePanel);
+  gCardRefusing = "the solar panel";  // in every panel email
+  gMillis = 1000000;
+  dropBegins("dev:1", "");
+  for (int d = 0; d < 3; ++d) profileReport("dev:2", d, kHillProf, "18.1", 111);
+  gMillis += 300000;
+  loopEstimates();
+  dfuPanels();
+  CHECK(estimateOf("dev:2").lastEnd == kDay0 + 2 * kDaySec);
+  writeFileText(withoutClientLines(fileText(), "dev:2"));
+  if (!estimate) removeEstimatesFiles();
+  restartServer({});
+  gCardRefusing = "the solar panel";
+  for (int n = 0; n < 2; ++n) {
+    gMillis += 300000;
+    loopEstimates();  // takes the file of estimates up
+  }
+  CHECK(gPanelEstimatesTaken && (findPanelClient("dev:2") != nullptr) == estimate);
+  dropBegins("dev:3", "");
+  dropBegins("dev:4", "");
+  CHECK(panelOf("dev:1").owed == panelday::OWED_DROP && panelOf("dev:3").owed == panelday::OWED_DROP &&
+        panelOf("dev:4").owed == panelday::OWED_DROP);
+  for (int n = 0; n < passes; ++n) {
+    gMillis += 300000;
+    retryOwedPanelAlerts();
+  }
+  if (turnTo != nullptr) {
+    const PanelClient *at = findPanelClient(turnTo);
+    CHECK(at != nullptr || strcmp(turnTo, "end") == 0);
+    gPanelAlertFirst = at != nullptr ? (uint8_t)(at - gPanelClients) : gPanelClientCount;
+    gPanelAlertFirstKind = turnKind;
+  }
+  run.before = tableIds();
+  run.kept = estimateOf("dev:2");
+  gMillis += 300000;
+  if (byAlarm) {
+    char note[256];
+    snprintf(note, sizeof(note),
+             "{\"c\":\"dev:2\",\"s\":\"\",\"y\":\"solar\",\"t\":%lu,\"alert\":\"panel_dark\",\"h\":26,\"avMax\":0.3,"
+             "\"bv\":12.64,\"av\":0.21,\"ic\":0,\"se\":true}",
+             (unsigned long)(kDay0 + 9 * kDaySec));
+    gNow = (double)(kDay0 + 9 * kDaySec) + 40.0;
+    alarmNote(note, (double)(kDay0 + 9 * kDaySec) + 30.0);
+  } else {
+    dailyReport("dev:2", "", kDay0 + 9 * kDaySec, 829);
+  }
+  run.table = tableIds();
+  run.turn = turnText();
+  run.after = estimateOf("dev:2");
+  dfuPanels();
+  run.file = idsOfLines(fileText());
+  for (int n = 0; n < 5; ++n) {
+    gMillis += 300000;
+    const size_t from = gEmailTries.size();
+    retryOwedPanelAlerts();
+    run.tried += alertsTriedSince(from) + "\n";
+  }
+  CHECK(gLiveJ == 0);
+  removeEstimatesFiles();
+  return run;
+}
+static void testEstimateOnlyEntryTakesItsFirstDay() {
+  // Where the turn is: where the passes leave it (none: at dev:1's first email; one: at dev:1's
+  // next kind; two and three: at dev:3's and dev:4's next kind), or put at dev:2 itself at a later
+  // kind (it owes nothing, so the pass would begin with dev:3's first email: on the server without
+  // it, the turn is put there), at dev:4's first email, or one past the end.
+  struct Way {
+    int passes;
+    const char *with;
+    uint8_t withKind;     // where the turn is put on the server with the estimate ...
+    const char *without;  // ... and on the one without (at the first kind)
+    const char *turn;     // the turn after dev:2's first day or alarm
+  };
+  const Way kWays[] = {
+      {0, nullptr, 0, nullptr, "dev:1 0"},  {1, nullptr, 0, nullptr, "dev:1 1"}, {2, nullptr, 0, nullptr, "dev:3 1"},
+      {3, nullptr, 0, nullptr, "dev:4 1"},  {0, "dev:2", 3, "dev:3", "dev:3 0"}, {0, "dev:4", 0, "dev:4", "dev:4 0"},
+      {0, "end", 0, "end", "dev:2 0"},
+  };
+  for (int byAlarm = 0; byAlarm < 2; ++byAlarm) {
+    for (const Way &way : kWays) {
+      const EstimateOnlyRun with = estimateOnlyRun(true, way.passes, way.with, way.withKind, byAlarm != 0);
+      const EstimateOnlyRun without = estimateOnlyRun(false, way.passes, way.without, 0, byAlarm != 0);
+      CHECK_TEXT(with.before, "dev:1 dev:2 dev:3 dev:4");
+      CHECK_TEXT(without.before, "dev:1 dev:3 dev:4");
+      CHECK_TEXT(with.table, "dev:1 dev:3 dev:4 dev:2");
+      CHECK_TEXT(without.table, "dev:1 dev:3 dev:4 dev:2");
+      CHECK_TEXT(with.turn, way.turn);
+      CHECK_TEXT(without.turn, way.turn);
+      CHECK_TEXT(with.file, "dev:1 dev:3 dev:4 dev:2");
+      CHECK_TEXT(without.file, with.file);
+      CHECK_TEXT(with.tried, without.tried);
+      // The estimate goes with the entry: kept whole at an alarm, and with the day folded in at a
+      // day of the same count of panels.
+      CHECK(with.kept.lastEnd == kDay0 + 2 * kDaySec);
+      if (byAlarm) {
+        CHECK(sameEstimate(with.after, with.kept));
+      } else {
+        CHECK(with.after.lastEnd == kDay0 + 9 * kDaySec && with.after.count == with.kept.count &&
+              memcmp(with.after.pkTenths, with.kept.pkTenths, sizeof(with.kept.pkTenths)) == 0);
+      }
+    }
+  }
+  // One way in full: two passes leave the turn at dev:3's next kind, and dev:2's first day arrives.
+  // The passes after it go on with dev:4's email, pass dev:2, which owes none, and go round to
+  // dev:1's and dev:3's.
+  const EstimateOnlyRun with = estimateOnlyRun(true, 2, nullptr, 0, false);
+  CHECK_TEXT(with.tried, "dev:4 drop\ndev:1 drop\ndev:3 drop\ndev:4 drop\ndev:1 drop\n");
+}
+
 // A day longer than the 24 hours of its profile, after a save of another count of panels
 // (Copilot's review 11 of PR 348). A report carries the panel's highest voltage of all the polls
 // since the report before it, and its half hours of the 24 hours before it; a report that could
@@ -12635,6 +12803,7 @@ int main() {
   testEstimateSavesAtOnce();
   testEstimateSaveRoundsToTheHalfHour();
   testEstimateSaveWithClientClockAhead();
+  testEstimateOnlyEntryTakesItsFirstDay();
   testHeldOverDayAfterCountChange();
   testLateReadAsFirst();
   testTooManyWait();
