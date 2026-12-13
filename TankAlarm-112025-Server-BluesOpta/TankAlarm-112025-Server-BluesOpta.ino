@@ -1791,7 +1791,8 @@ static uint8_t gPanelEstimatesLoadTries = 0;      // tries so far that could not
 static unsigned long gPanelEstimatesLoadMillis = 0;  // when it was last tried
 static unsigned long gPanelEstimatesTryMillis = 0;   // when it was last written or tried
 static uint32_t gPanelEstimatesFileT = 0;         // the head time of the file on flash, UTC seconds; 0: none
-static bool gPanelEstimateInputsRefused = false;  // no memory to read a client's settings ...
+static bool gPanelEstimateInputsRefused = false;  // a client's settings could not be read (no memory,
+                                                  // or the saved ones unread) ...
 static unsigned long gPanelEstimateInputsRefusedMillis = 0;  // ... at this time
 // An alert email about a panel that was not sent (the Notecard did not take it, the contacts file
 // did not open or read, or memory ran short) is owed. It is tried again with each daily report of
@@ -16238,9 +16239,10 @@ static void retryPanelDaysLoad() {
 // clears the record before the new panels' days fold into it. A record without a count is folded
 // without that read: no settings can clear it (panelday::estimateOtherPanels()), and nothing else
 // they give changes a fold, so loop()'s pass reads them after (notePanelEstimateInputsDue()).
-// With no memory for the read the record is not folded now: its days wait in the strip (lastEnd
-// does not move), and loop()'s pass is paused as when it runs out of memory itself, and reads the
-// settings and folds those days PANEL_DAYS_RETRY_MS later. A save of the settings in that pause
+// Where the read cannot be made now (no memory, or the saved client settings unread) the record is
+// not folded: its days wait in the strip (lastEnd does not move), and loop()'s pass is paused as
+// when its own read cannot be made, and reads the settings and folds those days PANEL_DAYS_RETRY_MS
+// later, or once the saved settings read. A save of the settings in that pause
 // reads them first: with another count of panels the days that waited are passed over, as the old
 // panels' (notePanelEstimateConfig()), and with the same count they fold with the client's next
 // day.
@@ -16258,9 +16260,13 @@ static void foldPanelEstimates(PanelClient &held) {
   }
 }
 
-// The client's settings for its estimate, from its config snapshot. False only when there was no
-// memory (try again later). With no snapshot, an empty one, or one that does not read as a JSON
-// object, the record keeps what it had and counts as known. Another count of panels clears the
+// The client's settings for its estimate, from its config snapshot. False when they cannot be read
+// now (try again later): there was no memory, or the saved client settings are there and were not
+// read (STORE_CLIENT_CONFIGS, tried again once a minute by serviceStoredFiles()). Memory then holds
+// none of them, and a client's are not "none": taken so, the record would count as known, and a
+// count of panels that they change (a restore's whose reload of them failed) would never clear it.
+// With no snapshot, an empty one, or one that does not read as a JSON object, the record keeps what
+// it had and counts as known. Another count of panels clears the
 // record (panelday::noteEstimateInputs()), and where it has a lastEnd (a day folded, or a save of
 // another count that moved it on) that clear asks for a write soon (a save of the settings writes
 // its clear at once, notePanelEstimateConfig()); no other change asks for one before the daily
@@ -16268,6 +16274,9 @@ static void foldPanelEstimates(PanelClient &held) {
 // record, the old panels' days among them where a save's clear did not reach the file (its writes
 // failed, or the file was still to be read).
 static bool notePanelEstimateInputs(PanelClient &held) {
+  if (gStored[STORE_CLIENT_CONFIGS] == TANKALARM_STORED_UNREAD) {
+    return false;
+  }
   const ClientConfigSnapshot *config = findClientConfigSnapshot(held.clientUid);
   if (!config || config->payload[0] == '\0') {
     held.estimate.known = 1;
@@ -16312,8 +16321,8 @@ static bool notePanelEstimateInputs(PanelClient &held) {
 // has them read, and then its days that waited fold (foldPanelEstimates(), which takes only the
 // days after lastEnd: nothing when none waited): a record without a count of panels, whose days
 // fold before the read, one whose read at a fold found no memory, and one that no day reached since
-// a restore. A pass that runs out of memory stops, and none follows for PANEL_DAYS_RETRY_MS after
-// it, or after such a fold.
+// a restore. A pass that cannot read a record's settings (no memory, or the saved client settings
+// unread) stops, and none follows for PANEL_DAYS_RETRY_MS after it, or after such a fold.
 static void notePanelEstimateInputsDue() {
   if (!gPanelEstimatesTaken) {
     return;
@@ -16519,7 +16528,8 @@ static void savePanelEstimatesIfDue(bool force) {
 // (panelday::mergeEstimate()). The line of a client without an entry and without settings, as a
 // removed client is (removeClientData() deletes its settings at once), asks for a write soon
 // (gPanelEstimatesSaveSoon), which leaves it out: while the file is still to be taken up, the
-// removal finds no estimate of the client in RAM and marks nothing. Answers what it found
+// removal finds no estimate of the client in RAM and marks nothing. (No read is made while the
+// saved settings are unread, when memory holds none of them: loadPanelEstimates() waits.) Answers what it found
 // (kServerStores), as readPanelDays() does: NONE (no file, nor its .tmp), READ (read whole),
 // DAMAGED (read whole, and no line of it is a client's estimate: a head of another version, say)
 // or UNREAD (there, and not read whole, for a reason that may pass). NONE, READ and DAMAGED
@@ -16634,12 +16644,23 @@ static void settlePanelEstimates() {
 // (retryPanelEstimatesLoad()), and then the file is given up. It stays unread
 // (STORE_PANEL_ESTIMATES), so its next write moves it aside to .unread and starts a new one
 // (storeMaySave()); a damaged file goes aside to .bad the same way. Each try's finding is taken
-// down by storeNoteLoad().
+// down by storeNoteLoad(). While the saved client settings are there and were not read
+// (STORE_CLIENT_CONFIGS, tried again once a minute by serviceStoredFiles()), memory holds none of
+// them, and the read could not tell the line of a client that has settings and no entry in the
+// table from a removed client's, which it drops (readPanelEstimates()): the file is not read, and
+// waits PANEL_DAYS_RETRY_MS as after a try, without a try counted, for as long as they stay unread.
+// The days that arrive meanwhile wait in their strips, as for a file still to be read.
 static void loadPanelEstimates() {
   if (gPanelEstimatesTaken) {
     return;
   }
   gPanelEstimatesLoadMillis = millis();
+  if (gStored[STORE_CLIENT_CONFIGS] == TANKALARM_STORED_UNREAD) {
+    Serial.print(F("Panel estimates wait for the saved client settings to be read, trying again in "));
+    Serial.print(PANEL_DAYS_RETRY_MS / 60000UL);
+    Serial.println(F(" minutes"));
+    return;
+  }
   const TankAlarmStored found = readPanelEstimates();
   storeNoteLoad(STORE_PANEL_ESTIMATES, found);
   if (found != TANKALARM_STORED_UNREAD) {
@@ -16676,8 +16697,10 @@ static void retryPanelEstimatesLoad() {
 // by loop()'s pass (notePanelEstimateInputsDue()). A restored file of estimates is merged by uid
 // (both records' days are kept, see panelday::mergeEstimate()), settles (its folds read those
 // settings first), and is written at once, with the clears that they made, or by loop() after a
-// later try when it does not read whole now. While the panel days are still to be taken up there
-// is nothing to merge: they read the restored file when they settle.
+// later try when it does not read whole now, or when the reload left the settings unread: the file
+// waits for them (loadPanelEstimates()), and so do the records' reads (notePanelEstimateInputs()).
+// While the panel days are still to be taken up there is nothing to merge: they read the restored
+// file when they settle.
 static void takeUpRestoredPanelEstimates() {
   const bool restored = gPanelEstimatesRestored;
   gPanelEstimatesRestored = false;
