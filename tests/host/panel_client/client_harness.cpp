@@ -216,10 +216,14 @@ struct Note {
   std::string flashThen;  // the flash copy as it was when the note was made
 };
 static std::vector<Note> gNotes;
+// What the panel's alarm did, in order (testAlarmNoteKicksTheWatchdog()): n a note went to
+// publishNote(), k the watchdog was kicked, w the atomic writer was called.
+static std::string gAlarmTrace;
 static void publishNote(const char *fileName, JsonDocument &doc, bool syncNow) {
   std::string json;
   serializeJson(doc, json);
   gNotes.push_back({fileName, json, syncNow, flash()});
+  gAlarmTrace += 'n';
 }
 
 // The flash: a folder on the PC stands for /cfg.
@@ -254,6 +258,7 @@ static bool isFlashCopy(const char *path) { return strcmp(path, "/cfg/panel_day.
 static bool tankalarm_posix_write_file_atomic(const char *path, const char *data, size_t len) {
   ++gWrites;
   gDfuOrder += 'p';
+  gAlarmTrace += 'w';
   // The library's writer looks at the folder before it changes anything (and asks twice where it
   // acts on the answer), so a write is never answered from an earlier folder.
   gLastCallFailed = false;
@@ -294,7 +299,7 @@ static void persistConfigIfDirty() {
   gConfigDirty = false;
   gDfuOrder += 'c';
 }
-static void dfuKickWatchdog() {}
+static void dfuKickWatchdog() { gAlarmTrace += 'k'; }
 struct DfuCall {
   std::string flash;  // the panel's flash copy as it was when the update was staged
   int writes;         // calls of the atomic writer until then
@@ -633,6 +638,7 @@ static void start() {
   gDfuCalls.clear();
   gDfuResult = false;
   gOtaReports.clear();
+  gAlarmTrace.clear();
 }
 
 // One pass of loop() at `ms` after the start, with a poll in it: what loop() does before the poll
@@ -984,6 +990,52 @@ static void testHibernate() {
     CHECK(gNotes[2].json.find("\"alert\":\"panel_ok\",\"h\":98,") != std::string::npos);
   }
   CHECK(!gPanelWatch.alert());
+}
+
+// publishNote() kicks the watchdog before its request to the Notecard, which can hold the loop
+// for up to 30 seconds. In CRITICAL_HIBERNATE the pass can then go on to safeSleep() with no other
+// kick, and that kicks first after 15 seconds of sleep: so the watchdog is kicked again right after
+// each note of the panel's alarm, before the flash copy is written. A repeat that is left out
+// makes no note, and needs no kick.
+static void testAlarmNoteKicksTheWatchdog() {
+  start();
+  wipeFlash();
+  gPowerState = POWER_STATE_CRITICAL_HIBERNATE;
+  unsigned long ms = polls(10 * kMin, 10 * kMin, 156, kDarkB, kDarkP, kDarkA);  // 25 h 50 min
+  CHECK_NUM(gNotes.size(), 0);
+  gAlarmTrace.clear();
+  ms += 10 * kMin;
+  poll(ms, kDarkB, kDarkP, kDarkA);  // 26 h: the first alarm
+  CHECK_NUM(gNotes.size(), 1);
+  // The event to flash, the note, the kick, and the note's being made to flash.
+  CHECK_TEXT(gAlarmTrace, "wnkw");
+  gAlarmTrace.clear();
+  ms = polls(ms + 10 * kMin, 10 * kMin, 144, kDarkB, kDarkP, kDarkA);  // 24 h more: the repeat
+  CHECK_NUM(gNotes.size(), 1);
+  CHECK(gAlarmTrace.find('n') == std::string::npos && gAlarmTrace.find('k') == std::string::npos);
+  CHECK(gAlarmTrace.find("ww") != std::string::npos);  // left out: its event and its end to flash
+  // The sun returns: two polls with sun in a row.
+  ms += 10 * kMin;
+  poll(ms, kSunB, kSunP, kSunA);
+  CHECK_NUM(gNotes.size(), 1);
+  gAlarmTrace.clear();
+  ms += 10 * kMin;
+  poll(ms, kSunB, kSunP, kSunA);
+  CHECK_NUM(gNotes.size(), 2);
+  if (gNotes.size() == 2) {
+    CHECK(gNotes[1].json.find("\"alert\":\"panel_ok\",") != std::string::npos);
+  }
+  CHECK_TEXT(gAlarmTrace, "wnkw");
+  // In LOW_POWER, which sleeps 30 seconds in two halves, the same: the kick follows the note in
+  // every power state.
+  gPowerState = POWER_STATE_LOW_POWER;
+  ms = polls(ms + 10 * kMin, 10 * kMin, 155, kDarkB, kDarkP, kDarkA);  // 25 h 50 min
+  CHECK_NUM(gNotes.size(), 2);
+  gAlarmTrace.clear();
+  ms += 10 * kMin;
+  poll(ms, kDarkB, kDarkP, kDarkA);
+  CHECK_NUM(gNotes.size(), 3);
+  CHECK_TEXT(gAlarmTrace, "wnkw");
 }
 
 // Polls that failed count for nothing, and an outage is not credited to the poll after it.
@@ -7061,6 +7113,7 @@ int main() {
   testDarkAlarm();
   testNoTextWanted();
   testHibernate();
+  testAlarmNoteKicksTheWatchdog();
   testFailedPollsAndGaps();
   testPollSpacing();
   testHibernateWithPollsThatFail();
