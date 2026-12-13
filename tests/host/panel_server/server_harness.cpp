@@ -858,6 +858,9 @@ static const panelday::ClientPanel &panelOf(const char *uid) {
   const PanelClient *held = findPanelClient(uid);
   return held ? held->panel : none;
 }
+// The hash of a report that the tests give notePanelDay() when they call it themselves, where
+// handleDaily() gives the hash of the report's body: none of their reports reaches the server twice.
+static const uint32_t kDirectReport = 0;
 // The day that a report of dailyReport() carries, as the server keeps it.
 static panelday::DayMark dayMark(uint32_t end, unsigned sunMin, unsigned seenMin = 1440) {
   panelday::DayMark mark;
@@ -4613,7 +4616,7 @@ static void testFullTable() {
     const std::string before = fileText();
     const int writes = gWrites;
     gSerial.clear();
-    notePanelDay("860000000000030", "Site", dayDoc.as<JsonObjectConst>(), kDay0 + 16UL * kDaySec);
+    notePanelDay("860000000000030", "Site", dayDoc.as<JsonObjectConst>(), kDay0 + 16UL * kDaySec, kDirectReport);
     CHECK(gPanelClientCount == MAX_CLIENT_METADATA && findPanelClient("860000000000030") == nullptr);
     CHECK(gWrites == writes && !gPanelDaysDirty);
     CHECK(gSerial.find("Panel days full") == std::string::npos && gSerial.find("Panel day from") == std::string::npos);
@@ -5263,21 +5266,21 @@ static void testFileNotReadYet() {
     PlainJsonDocument day;
     deserializeJson(day, "{\"seen\":1440,\"sun\":700,\"vMax\":19.2,\"wMax\":54.9}");
     gSerial.clear();
-    notePanelDay("860000000000009", "Nowhere", day.as<JsonObjectConst>(), day9);
+    notePanelDay("860000000000009", "Nowhere", day.as<JsonObjectConst>(), day9, kDirectReport);
     CHECK(gPanelWaiting.size() == 0 && gSerial.find("waits for the file") == npos);
-    notePanelDay("dev:9", "Somewhere", day.as<JsonObjectConst>(), day9);
+    notePanelDay("dev:9", "Somewhere", day.as<JsonObjectConst>(), day9, kDirectReport);
     CHECK(gPanelWaiting.size() == 1 && gSerial.find("Panel day from dev:9 waits for the file of panel days\n") != npos);
     // ... nor does one too long to be kept under, here or once the file is read.
     const std::string longId = "dev:" + std::string(44, '7');
-    notePanelDay(longId.c_str(), "Somewhere", day.as<JsonObjectConst>(), day9);
+    notePanelDay(longId.c_str(), "Somewhere", day.as<JsonObjectConst>(), day9, kDirectReport);
     CHECK(gPanelWaiting.size() == 1);
     gMillis += 300000;
     loopPanels();
     CHECK(gPanelDaysTaken && gPanelClientCount == 3 && panelOf("dev:9").strip.size() == 1);
     const int writes = gWrites;
-    notePanelDay(longId.c_str(), "Somewhere", day.as<JsonObjectConst>(), day9);
+    notePanelDay(longId.c_str(), "Somewhere", day.as<JsonObjectConst>(), day9, kDirectReport);
     CHECK(gPanelClientCount == 3 && gWrites == writes);
-    notePanelDay("860000000000009", "Nowhere", day.as<JsonObjectConst>(), day9);
+    notePanelDay("860000000000009", "Nowhere", day.as<JsonObjectConst>(), day9, kDirectReport);
     CHECK(gPanelClientCount == 3 && gWrites == writes);
   }
 
@@ -6973,14 +6976,14 @@ static void testRemovalAnswer() {
   CHECK(!removePanelClient("dev:7"));
   CHECK(gPanelWaiting.size() == 1);
   // A day of it arrives after that: yes, and then no.
-  notePanelDay("dev:7", "Seven", day.as<JsonObjectConst>(), kDay0 + kDaySec);
+  notePanelDay("dev:7", "Seven", day.as<JsonObjectConst>(), kDay0 + kDaySec, kDirectReport);
   CHECK(gPanelWaiting.size() == 2);
   CHECK(removePanelClient("dev:7"));
   CHECK(gPanelWaiting.size() == 3 && gPanelWaiting.at(2).kind == panelday::ARRIVAL_GONE);
   CHECK(!removePanelClient("dev:7"));
   CHECK(gPanelWaiting.size() == 3);
   // Something waits of a client of which no removal waits: yes, and then no.
-  notePanelDay("dev:8", "Eight", day.as<JsonObjectConst>(), kDay0 + kDaySec);
+  notePanelDay("dev:8", "Eight", day.as<JsonObjectConst>(), kDay0 + kDaySec, kDirectReport);
   CHECK(gPanelWaiting.size() == 4 && findPanelClient("dev:8") == nullptr);
   CHECK(removePanelClient("dev:8"));
   CHECK(gPanelWaiting.size() == 5 && findPanelClient("dev:8") == nullptr);
@@ -7015,7 +7018,7 @@ static void testRemovalAnswer() {
   CHECK(!removePanelClient("dev:1"));
   CHECK(gPanelWaiting.size() == 1);
   // A day of it arrives, and it is removed once more: yes again, for the day.
-  notePanelDay("dev:1", "North", day.as<JsonObjectConst>(), kDay0 + kDaySec);
+  notePanelDay("dev:1", "North", day.as<JsonObjectConst>(), kDay0 + kDaySec, kDirectReport);
   CHECK(removePanelClient("dev:1") && gPanelWaiting.size() == 3);
   CHECK(!removePanelClient("dev:1") && gPanelWaiting.size() == 3);
   writeFileText(file);
@@ -7112,13 +7115,13 @@ static void testDayOfNoClient() {
   deserializeJson(day, "{\"seen\":1440,\"sun\":700,\"vMax\":19.2,\"wMax\":54.9}");
   const std::string longId = "dev:" + std::string(60, '8');
   freshServer();
-  notePanelDay("dev:1", "North", day.as<JsonObjectConst>(), kDay0);
+  notePanelDay("dev:1", "North", day.as<JsonObjectConst>(), kDay0, kDirectReport);
   CHECK(gPanelClientCount == 1 && panelOf("dev:1").strip.size() == 1);
   const int writes = gWrites;
   const std::string file = fileText();
-  notePanelDay(longId.c_str(), "Long", day.as<JsonObjectConst>(), kDay0 + kDaySec);
+  notePanelDay(longId.c_str(), "Long", day.as<JsonObjectConst>(), kDay0 + kDaySec, kDirectReport);
   CHECK(gWrites == writes && gPanelClientCount == 1 && panelOf("dev:1").strip.size() == 1);
-  notePanelDay("", "None", day.as<JsonObjectConst>(), kDay0 + kDaySec);
+  notePanelDay("", "None", day.as<JsonObjectConst>(), kDay0 + kDaySec, kDirectReport);
   CHECK(gWrites == writes && gPanelClientCount == 1 && panelOf("dev:1").strip.size() == 1);
   CHECK(gEmails.empty());
   CHECK_TEXT(fileText(), file);
@@ -7128,11 +7131,11 @@ static void testDayOfNoClient() {
   gOpensToFail = 1;
   loadPanelDays();
   CHECK(!gPanelDaysTaken);
-  notePanelDay("dev:1", "North", day.as<JsonObjectConst>(), kDay0 + kDaySec);
+  notePanelDay("dev:1", "North", day.as<JsonObjectConst>(), kDay0 + kDaySec, kDirectReport);
   CHECK(gPanelWaiting.size() == 1);
-  notePanelDay(longId.c_str(), "Long", day.as<JsonObjectConst>(), kDay0 + 2 * kDaySec);
+  notePanelDay(longId.c_str(), "Long", day.as<JsonObjectConst>(), kDay0 + 2 * kDaySec, kDirectReport);
   CHECK(gPanelWaiting.size() == 1);
-  notePanelDay("", "None", day.as<JsonObjectConst>(), kDay0 + 2 * kDaySec);
+  notePanelDay("", "None", day.as<JsonObjectConst>(), kDay0 + 2 * kDaySec, kDirectReport);
   CHECK(gPanelWaiting.size() == 1);
   gMillis += 300000;
   loopPanels();
@@ -7162,7 +7165,7 @@ static void testRemovalFromFullTableNotReadYet() {
   for (int soon = 0; soon < 2; ++soon) {
     const uint32_t dayEnd = soon != 0 ? kDay0 + 9000UL : kDay0 + 3UL * kDaySec;
     const Notes notes = {
-        [&day, dayEnd] { notePanelDay("dev:30", "Thirty", day.as<JsonObjectConst>(), dayEnd); },
+        [&day, dayEnd] { notePanelDay("dev:30", "Thirty", day.as<JsonObjectConst>(), dayEnd, kDirectReport); },
         [] { removePanelClient("dev:30"); savePanelDaysIfDirty(true); },
         [] { removePanelClient("dev:30"); savePanelDaysIfDirty(true); },
         [] { removePanelClient("dev:21"); savePanelDaysIfDirty(true); },
@@ -7183,7 +7186,7 @@ static void testRemovalFromFullTableNotReadYet() {
     gReadFailAfter = (long)twenty;
     loadPanelDays();
     CHECK(!gPanelDaysTaken && gPanelClientCount == MAX_CLIENT_METADATA && findPanelClient("dev:21") == nullptr);
-    notePanelDay("dev:30", "Thirty", day.as<JsonObjectConst>(), dayEnd);
+    notePanelDay("dev:30", "Thirty", day.as<JsonObjectConst>(), dayEnd, kDirectReport);
     CHECK(gPanelWaiting.size() == 1 && findPanelClient("dev:30") == nullptr);
     CHECK(removePanelClient("dev:30"));
     CHECK(gPanelWaiting.size() == 2 && gPanelClientCount == MAX_CLIENT_METADATA && findPanelClient("dev:30") == nullptr);
@@ -9649,7 +9652,7 @@ static void testConfigTooLargeAnswer() {
 static void testBatterySizes() {
   CHECK(sizeof(panelday::DayMark) == 44 && sizeof(panelday::ClientPanel) == 652);
   CHECK(sizeof(PanelClient) == 704 && sizeof(gPanelClients) == 14080 && MAX_CLIENT_METADATA == 20);
-  CHECK(sizeof(panelday::Arrival) == 96 && sizeof(panelday::Arrivals) == 3844);
+  CHECK(sizeof(panelday::Arrival) == 100 && sizeof(panelday::Arrivals) == 4004);
   printf("  (an entry of the table of panels: %zu bytes, the table %zu, what waits for the file %zu)\n",
          sizeof(PanelClient), sizeof(gPanelClients), sizeof(panelday::Arrivals));
 }
@@ -10444,13 +10447,16 @@ static void testReportArrivesTwice() {
   reportNote(kSilas, (double)(kDay0 + kDaySec), (double)(kDay0 + kDaySec) + 30.0, 600);
   CHECK(panelOf(kSilas).strip.size() == 2 && gSerial.find("arrived again") == npos);
 
-  // While the file of panel days is still to be taken up, the repeat does not wait.
+  // While the file of panel days is still to be taken up, the repeat does not wait: the day of
+  // the first note does, and the repeat is known by it.
   freshServer();
   gPanelDaysTaken = false;
   reportNote(kSilas, 0.0, note, 600);
   reportNote(kSilas, 0.0, note + 30.0, 600);
   CHECK(gPanelWaiting.size() == 1);
-  CHECK(countOf(gSerial, kAgain) == 1);
+  CHECK(countOf(gSerial, "Daily report from dev:860000000000001 arrived again: its panel day waits for the file of "
+                         "panel days\n") == 1);
+  CHECK(gSerial.find(kAgain) == npos);
   gPanelDaysTaken = true;
 
   // How far back it knows a report: among the last REPORTS_TAKEN_MAX that brought a day. Here
@@ -10473,6 +10479,138 @@ static void testReportArrivesTwice() {
   restartServer({kSilas});
   reportNote(kSilas, 0.0, note + 60.0, 600);
   CHECK(panelOf(kSilas).strip.size() == 2 && gSerial.find("arrived again") == npos);
+}
+
+// (v) A daily report whose day waited for the file of panel days and was not taken in its turn
+// (the review's twentieth round). A report is known by its hash once its day is taken into the
+// table; while the day waits, the repeat finds it among what waits. Before, the hash was kept as
+// the day began to wait. A day that the full table then had no place for, or one that gave way
+// among more than wait, so left its report known: sent again once there was room, it brought no
+// day, though a report whose day the table had no place for is to be handled again when it comes
+// again (notePanelDay()), as at a server that read the file at its start.
+static void testReportOfADayNotTaken() {
+  const std::string::size_type npos = std::string::npos;
+  const char *const kAgain = "Daily report from dev:30 arrived again: its panel day was taken the first time\n";
+  const char *const kWaits = "Daily report from dev:30 arrived again: its panel day waits for the file of panel days\n";
+  // A table full of panels heard of within two days of the report's day, from a file that does
+  // not open at the start.
+  std::string twenty;
+  for (int c = 0; c < MAX_CLIENT_METADATA; ++c) {
+    char line[96];
+    snprintf(line, sizeof(line), "{\"c\":\"dev:%d\",\"pd\":[1,0,0,%lu,0]}\n", c + 1, (unsigned long)(kDay0 + (unsigned long)c));
+    twenty += line;
+  }
+  const double end = (double)(kDay0 + kDaySec);
+  freshServer();
+  writeFileText(twenty);
+  loseRam({});
+  gOpensToFail = 1;
+  loadPanelDays();
+  CHECK(!gPanelDaysTaken && gPanelClientCount == 0);
+  // dev:30's report, with a time of its own, waits; the route's repeat of it finds it waiting.
+  reportNote("dev:30", end, end + 30.0, 700);
+  reportNote("dev:30", end, end + 60.0, 700);
+  CHECK(gPanelWaiting.size() == 1 && countOf(gSerial, kWaits) == 1 && gSerial.find(kAgain) == npos);
+  // The file is read: its twenty panels were all heard of within two days of the day, and none
+  // gives way to it.
+  gSerial.clear();
+  gMillis += 300000;
+  loopPanels();
+  CHECK(gPanelDaysTaken && gPanelClientCount == MAX_CLIENT_METADATA && findPanelClient("dev:30") == nullptr);
+  CHECK(gSerial.find("WARNING: Panel days full (20) - those of dev:30 are not kept\n") != npos);
+  // Sent again while the table is full, the report is handled again, and not kept again.
+  gSerial.clear();
+  reportNote("dev:30", end, end + 90.0, 700);
+  CHECK(gSerial.find("arrived again") == npos);
+  CHECK(gSerial.find("WARNING: Panel days full (20) - those of dev:30 are not kept\n") != npos);
+  CHECK(findPanelClient("dev:30") == nullptr);
+  // A client is removed, which makes room: sent again, the report brings its day.
+  CHECK(removeClientMetadata("dev:5"));
+  gSerial.clear();
+  reportNote("dev:30", end, end + 120.0, 700);
+  CHECK(gSerial.find("arrived again") == npos);
+  CHECK(panelOf("dev:30").strip.size() == 1 && panelOf("dev:30").strip.newest() != nullptr &&
+        panelOf("dev:30").strip.newest()->end == (uint32_t)end);
+  // Its day is taken now, and the next repeat brings none.
+  reportNote("dev:30", end, end + 150.0, 700);
+  CHECK(countOf(gSerial, kAgain) == 1 && panelOf("dev:30").strip.size() == 1);
+
+  // A day that gives way among more than wait (ARRIVALS_MAX): its report is not known either,
+  // and sent again after the file is read it brings its day.
+  const std::string one = "{\"c\":\"dev:1\",\"pd\":[1,0,0," + std::to_string(kDay0) + ",0]}\n";
+  freshServer();
+  writeFileText(one);
+  loseRam({});
+  gOpensToFail = 1;
+  loadPanelDays();
+  reportNote("dev:30", end, end + 30.0, 700);
+  for (uint32_t i = 0; i < panelday::ARRIVALS_MAX; ++i) {
+    panelNote("dev:2", (uint32_t)end + 3600U + i * 60U, 26);
+  }
+  CHECK(gPanelWaiting.size() == panelday::ARRIVALS_MAX && gPanelWaiting.dropped() == 1);
+  CHECK(gPanelWaiting.lastOf("dev:30") == 0);  // the oldest: dev:30's day gave way
+  gMillis += 300000;
+  loopPanels();
+  CHECK(gPanelDaysTaken && findPanelClient("dev:30") == nullptr && findPanelClient("dev:2") != nullptr);
+  gSerial.clear();
+  reportNote("dev:30", end, end + 60.0, 700);
+  CHECK(gSerial.find("arrived again") == npos);
+  CHECK(panelOf("dev:30").strip.size() == 1 && panelOf("dev:30").strip.newest() != nullptr &&
+        panelOf("dev:30").strip.newest()->end == (uint32_t)end);
+
+  // A day that waits and is taken in its turn: from then on its report is known, also that of a
+  // client whose clock is not set, whose repeat would be a day of its own.
+  freshServer();
+  writeFileText(one);
+  loseRam({});
+  gOpensToFail = 1;
+  loadPanelDays();
+  reportNote("dev:30", 0.0, end + 30.0, 700);
+  gMillis += 300000;
+  loopPanels();
+  CHECK(gPanelDaysTaken && panelOf("dev:30").strip.size() == 1);
+  gSerial.clear();
+  reportNote("dev:30", 0.0, end + 90.0, 700);
+  CHECK(countOf(gSerial, kAgain) == 1 && panelOf("dev:30").strip.size() == 1);
+  // And so is the report of a day that is taken in its turn and then removed with its client, as
+  // at the server that read the file first.
+  freshServer();
+  writeFileText(one);
+  loseRam({});
+  gOpensToFail = 1;
+  loadPanelDays();
+  reportNote("dev:30", 0.0, end + 30.0, 700);
+  CHECK(removeClientMetadata("dev:30") && gPanelWaiting.size() == 2);  // the removal waits behind the day
+  gMillis += 300000;
+  loopPanels();
+  CHECK(gPanelDaysTaken && findPanelClient("dev:30") == nullptr && gPanelWaiting.size() == 0);
+  gSerial.clear();
+  reportNote("dev:30", 0.0, end + 90.0, 700);
+  CHECK(countOf(gSerial, kAgain) == 1 && findPanelClient("dev:30") == nullptr);
+
+  // A day older than all the days that its client's panel keeps is not taken either, here or in
+  // its turn after it waited: sent again, its report does what it did the first time.
+  const char *const kOld = "Panel day from dev:30 is older than the days this server keeps: not kept\n";
+  const double late = (double)(kDay0 + 16UL * kDaySec);
+  freshServer();
+  for (uint32_t d = 1; d <= panelday::STRIP_DAYS; ++d) dailyReport("dev:30", "Thirty", kDay0 + d * kDaySec, 700);
+  CHECK(panelOf("dev:30").strip.size() == panelday::STRIP_DAYS);
+  gSerial.clear();
+  reportNote("dev:30", (double)kDay0, late, 700);
+  reportNote("dev:30", (double)kDay0, late + 30.0, 700);
+  CHECK(countOf(gSerial, kOld) == 2 && gSerial.find("arrived again") == npos);
+  loseRam({});
+  gOpensToFail = 1;
+  loadPanelDays();
+  gSerial.clear();
+  reportNote("dev:30", (double)kDay0, late + 60.0, 700);
+  reportNote("dev:30", (double)kDay0, late + 90.0, 700);
+  CHECK(!gPanelDaysTaken && gPanelWaiting.size() == 1 && countOf(gSerial, kWaits) == 1);
+  gMillis += 300000;
+  loopPanels();
+  CHECK(gPanelDaysTaken && panelOf("dev:30").strip.size() == panelday::STRIP_DAYS && countOf(gSerial, kOld) == 1);
+  reportNote("dev:30", (double)kDay0, late + 120.0, 700);
+  CHECK(countOf(gSerial, kOld) == 2 && gSerial.find(kAgain) == npos);
 }
 
 // (t) The daily email that is too large leaves out its id, and then its solar panel lines. Once the
@@ -10660,6 +10798,7 @@ int main() {
   testWaitingEmailHoldsNothingBack();
   testDailyEmailIdBackWithoutTheLines();
   testReportArrivesTwice();
+  testReportOfADayNotTaken();
   CHECK(gOpenFiles == 0);
   remove(hostPath(kDaysFile).c_str());
   remove((hostPath(kDaysFile) + ".tmp").c_str());

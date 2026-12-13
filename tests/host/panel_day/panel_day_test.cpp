@@ -3609,10 +3609,10 @@ static void testSizes() {
   // 44 bytes a day, and 652 for a client.
   CHECK(sizeof(DayMark) == 44);
   CHECK(sizeof(ClientPanel) == 652);
-  // 96 bytes for what waits for the file, and 40 of them at the most: the READMEs say the 40.
+  // 100 bytes for what waits for the file, and 40 of them at the most: the READMEs say the 40.
   CHECK(ARRIVALS_MAX == 40);
-  CHECK(sizeof(Arrival) == 96);
-  CHECK(sizeof(Arrivals) == 3844);
+  CHECK(sizeof(Arrival) == 100);
+  CHECK(sizeof(Arrivals) == 4004);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -5519,6 +5519,7 @@ static void testArrival() {
   CHECK(arrival.kind == ARRIVAL_DAY && arrival.hours == 27 && arrival.day.end == dayEnd(3));
   CHECK(arrival.day.seenMin == 1440 && arrival.day.sunMin == 600 && arrival.day.maxVTenths == 201 &&
         arrival.day.bestWTenths == 432);
+  CHECK(arrival.report == 0);  // the server gives a day the hash of its report
   // The longest id fits; one character more, no id, and an empty one are no client's.
   char longest[CLIENT_ID_MAX + 2];
   memset(longest, 'a', sizeof(longest));
@@ -5763,6 +5764,47 @@ static void testArrivalsWait() {
   CHECK_TEXT(waiting.at(0).uid, "dev:860000000000102");
   CHECK_TEXT(waiting.at(ARRIVALS_MAX - 2).uid, kA);
   CHECK_TEXT(waiting.at(ARRIVALS_MAX - 1).uid, kB);
+}
+
+// A day that waits holds the hash of the daily report that brought it (the review's twentieth
+// round): a report sent again is known by it while it waits, and no longer once it gave way. An
+// alarm note or a removal stands for no report, whatever its `report` holds.
+static void testWaitingReports() {
+  Arrivals waiting{};
+  CHECK(!waiting.holdsReport(0) && !waiting.holdsReport(0x12345678u));
+  Arrival first = dayArrival("dev:1", 3, 600);
+  first.report = 0x12345678u;
+  CHECK(!waiting.add(first));
+  CHECK(waiting.holdsReport(0x12345678u) && !waiting.holdsReport(0x12345679u) && !waiting.holdsReport(0));
+  Arrival said = saidArrival("dev:2", dayEnd(3) + 60U, 26);
+  said.report = 0x0BADF00Du;
+  Arrival gone = goneArrival("dev:3");
+  gone.report = 0x0DDBA11u;
+  CHECK(!waiting.add(said) && !waiting.add(gone));
+  CHECK(!waiting.holdsReport(0x0BADF00Du) && !waiting.holdsReport(0x0DDBA11u));
+  // Days of other reports fill the rest. One more, and the oldest, the first day, gives way with
+  // its report's hash.
+  for (uint8_t i = waiting.size(); i < ARRIVALS_MAX; ++i) {
+    Arrival day = dayArrival("dev:4", 4 + i, 600);
+    day.report = 0xA0000000u + i;
+    CHECK(!waiting.add(day));
+  }
+  CHECK(waiting.size() == ARRIVALS_MAX && waiting.holdsReport(0x12345678u));
+  Arrival last = dayArrival("dev:5", 60, 600);
+  last.report = 0xFFFFFFFFu;
+  CHECK(waiting.add(last));
+  CHECK(!waiting.holdsReport(0x12345678u) && waiting.holdsReport(0xFFFFFFFFu));
+  CHECK(waiting.holdsReport(0xA0000003u) && waiting.holdsReport(0xA0000000u + ARRIVALS_MAX - 1));
+  // The alarm note gives way next, and then the day after the removal: the removal stays.
+  Arrival more = dayArrival("dev:5", 61, 600);
+  more.report = 0xFFFFFFFEu;
+  CHECK(waiting.add(more) && waiting.at(0).kind == ARRIVAL_GONE && waiting.holdsReport(0xA0000003u));
+  Arrival another = dayArrival("dev:5", 62, 600);
+  another.report = 0xFFFFFFFDu;
+  CHECK(waiting.add(another) && waiting.at(0).kind == ARRIVAL_GONE && !waiting.holdsReport(0xA0000003u));
+  CHECK(waiting.holdsReport(0xA0000004u) && waiting.holdsReport(0xFFFFFFFDu));
+  waiting.clear();
+  CHECK(!waiting.holdsReport(0xFFFFFFFFu) && !waiting.holdsReport(0xA0000004u));
 }
 
 // Why the arrivals wait, and are not taken into a panel with nothing in it that is put together
@@ -12814,6 +12856,7 @@ int main() {
   testFreshAndLastHeard();
   testArrival();
   testArrivalsWait();
+  testWaitingReports();
   testArrivalsInOrder();
   testReportAndAlarmOfOneMinute();
   testAlarmToldLate();

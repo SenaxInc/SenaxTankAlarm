@@ -708,7 +708,7 @@ static uint8_t gClientMetadataCount = 0;
 // On the Opta an entry takes 704 bytes, 616 of them its 14 days with their profiles and the site's
 // use (44 bytes a day), and the table of MAX_CLIENT_METADATA (20) entries 14,080 bytes; before
 // the profiles an entry took 236 bytes (12 bytes a day) and the table 4,720. What waits for the
-// file (gPanelWaiting) takes 3,844 bytes, 2,564 before.
+// file (gPanelWaiting) takes 4,004 bytes, 2,724 before.
 struct PanelClient {
   char clientUid[48];
   panelday::ClientPanel panel;  // zeroed, it holds nothing
@@ -722,9 +722,9 @@ struct PanelClient {
 };
 static PanelClient gPanelClients[MAX_CLIENT_METADATA];
 static uint8_t gPanelClientCount = 0;
-// The daily reports whose panel days were taken last (notePanelDay()), by the hashes of their
-// bodies: one that reaches the server again brings no day (handleDaily(), panelday::ReportsTaken).
-// In RAM only.
+// The daily reports whose panel days were taken last into the table (takePanelArrival()), by the
+// hashes of their bodies: one that reaches the server again brings no day (handleDaily(),
+// panelday::ReportsTaken), nor does one whose day waits for the file (gPanelWaiting). In RAM only.
 static panelday::ReportsTaken gPanelReportsTaken;
 static_assert(panelday::REPORTS_TAKEN_MAX >= MAX_CLIENT_METADATA,
               "the reports taken must hold a day of reports, one from each client the server keeps");
@@ -3410,7 +3410,8 @@ static ClientMetadata *findOrCreateClientMetadata(const char *clientUid);
 static const char *panelSiteName(const char *clientUid);
 static panelday::Settings panelSettingsFor(const char *clientUid, const panelday::ClientPanel &held);
 static int panelOffsetMinutes();
-static bool notePanelDay(const char *clientUid, const char *siteName, JsonObjectConst day, uint32_t end);
+static bool notePanelDay(const char *clientUid, const char *siteName, JsonObjectConst day, uint32_t end,
+                         uint32_t report);
 static bool notePanelAlarm(const char *clientUid, JsonDocument &doc, double epoch, panelday::Alert *alert);
 static void addPanelsToDailyEmail(JsonDocument &doc, double now);
 static void addPanelStatus(JsonObject clientObj, const char *clientUid);
@@ -14661,16 +14662,21 @@ static void handleDaily(JsonDocument &doc, double epoch) {
   // The solar panel's figures for the day this report ends: minutes with sun, highest voltage,
   // best power (a client with a SunSaver MPPT, in the report's solar block). Not of a report that
   // reached the server before: Notehub's route can bring one twice, in two notes with a time each
-  // (panelday::ReportsTaken).
+  // (panelday::ReportsTaken). Such a report is known by its day once that is taken
+  // (takePanelArrival()), and while it waits for the file of panel days.
   if (!dailySolar.isNull() && dailySolar["panel"].is<JsonObject>()) {
     const uint32_t report = panelday::reportHash(doc.as<JsonVariantConst>());
     if (gPanelReportsTaken.has(report)) {
       Serial.print(F("Daily report from "));
       Serial.print(clientUid);
       Serial.println(F(" arrived again: its panel day was taken the first time"));
-    } else if (notePanelDay(clientUid, doc["s"] | "", dailySolar["panel"].as<JsonObjectConst>(),
-                            panelday::noteTime(doc["t"] | 0.0, epoch, currentEpoch()))) {
-      gPanelReportsTaken.add(report);
+    } else if (gPanelWaiting.holdsReport(report)) {
+      Serial.print(F("Daily report from "));
+      Serial.print(clientUid);
+      Serial.println(F(" arrived again: its panel day waits for the file of panel days"));
+    } else {
+      notePanelDay(clientUid, doc["s"] | "", dailySolar["panel"].as<JsonObjectConst>(),
+                   panelday::noteTime(doc["t"] | 0.0, epoch, currentEpoch()), report);
     }
   }
 
@@ -15171,11 +15177,15 @@ static int panelOffsetMinutes() {
 // arrives late, or a second time, begins no dropping out; what the profiles and the battery say
 // is read again at every day, a late one too (panelday::ClientPanel::addDay()). While the file
 // of panel days is still to be taken up, the day waits for it (holdPanelArrival()).
+// `report` is the hash of the report's body (panelday::reportHash()), which the server keeps once
+// the day is taken into the table (takePanelArrival()); a day that waits holds it till then.
 // True when the day was taken: into the table of panels, or to wait for the file. A report whose
 // day was not (its layout is not read, it has no time, the table has no place for its client, or
-// it is older than all the days that its client's panel keeps) may come again: taken again, it
-// does what it did the first time, or finds room that has been made since.
-static bool notePanelDay(const char *clientUid, const char *siteName, JsonObjectConst day, uint32_t end) {
+// it is older than all the days that its client's panel keeps), here or in its turn after it
+// waited, may come again: taken again, it does what it did the first time, or finds room that
+// has been made since.
+static bool notePanelDay(const char *clientUid, const char *siteName, JsonObjectConst day, uint32_t end,
+                         uint32_t report) {
   panelday::DayMark mark;
   uint16_t darkHours = 0;
   if (!panelday::readDay(day, end, &mark, &darkHours)) {
@@ -15194,6 +15204,7 @@ static bool notePanelDay(const char *clientUid, const char *siteName, JsonObject
   if (!panelday::arrivalOf(clientUid, panelday::ARRIVAL_DAY, mark, darkHours, &arrival)) {
     return false;  // no id, or one too long to be a client's
   }
+  arrival.report = report;
   if (!gPanelDaysTaken) {
     holdPanelArrival(arrival);
     return true;
@@ -15252,7 +15263,8 @@ static void holdPanelArrival(const panelday::Arrival &arrival) {
 // held. A day is judged against the client's settings as this server has them when it is taken
 // (panelSettingsFor(): the label's power and the battery). One that begins a dropping out, or of
 // which the profiles or the battery begin to say something, leaves its email owed
-// (sendOwedPanelAlerts()). The caller writes the file.
+// (sendOwedPanelAlerts()). The caller writes the file. The report of a day that is kept is known
+// from then on, and brings no day again (gPanelReportsTaken, handleDaily()).
 //
 // In a full table only a day has a panel give way to its client, never an alarm note. A panel
 // gives way when the table shows it as not heard of for two days, and the table shows that
@@ -15299,6 +15311,7 @@ static PanelClient *takePanelArrival(const panelday::Arrival &arrival) {
     Serial.println(F(" is older than the days this server keeps: not kept"));
     return nullptr;
   }
+  gPanelReportsTaken.add(arrival.report);
   const panelday::DayMark &mark = arrival.day;
   // What the charger's LOAD output gave in the day, where the report has it: the site's use.
   char load[16] = "";
