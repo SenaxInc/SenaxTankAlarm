@@ -11337,7 +11337,11 @@ static void testEstimateSavesAtOnce() {
 // counted. (Before, lastEnd was a day past the save itself, and that report raised the power to
 // the old panels' best.) After a save at a half hour's start no half hour of the old panels is in
 // a report that ends past a day after it, and one 30 seconds past that day folds, as a day close
-// after lastEnd: it raises the figures and is not counted.
+// after lastEnd: it raises the figures and is not counted. The clock's fraction of a second counts
+// (Copilot's review 8): a save half a second after a half hour began falls in that half hour, and
+// a report 30 seconds past a day after it still holds it, so that report is not folded either.
+// (Before, the fraction was dropped before the rounding: the save counted as one at the half
+// hour's start, and that report raised the power to the old panels' best.)
 static void testEstimateSaveRoundsToTheHalfHour() {
   const auto noteSettings = [](const char *uid, const char *payload) {
     JsonDocument doc;
@@ -11349,7 +11353,7 @@ static void testEstimateSaveRoundsToTheHalfHour() {
   const uint32_t halfEnd = kDay0 + 2UL * kDaySec + 5UL * 3600UL;
   char more[128];
   snprintf(more, sizeof(more), ",\"pk\":18.1,\"wh\":111,\"prof\":\"%s\"", kHillProf);
-  for (int way = 0; way < 2; ++way) {
+  for (int way = 0; way < 3; ++way) {
     freshServer();
     setSettings(0, "dev:1", kTwoPanels);
     for (int d = 0; d < 3; ++d) profileReport("dev:1", d, kHillProf, "18.1", 111);
@@ -11358,21 +11362,22 @@ static void testEstimateSaveRoundsToTheHalfHour() {
     const panelday::Estimate kept = estimateOf("dev:1");
     CHECK(gPanelEstimatesTaken && kept.count == 2 && kept.lastEnd == kDay0 + 2UL * kDaySec);
     CHECK(kept.pkTenths[0] == 181 && kept.harvestDays[0] + kept.harvestDays[1] > 1);
-    // One panel, saved a minute before 13:00 (way 0) or at 13:00 (way 1).
-    const uint32_t save = way == 0 ? halfEnd - 60UL : halfEnd;
-    gNow = (double)save;
+    // One panel, saved a minute before 13:00 (way 0), at 13:00 (way 1) or half a second after it
+    // (way 2), whose half hour ends at 13:30.
+    const double save = way == 0 ? halfEnd - 60.0 : (way == 1 ? (double)halfEnd : halfEnd + 0.5);
+    gNow = save;
     setSettings(0, "dev:1", kOnePanel);
     noteSettings("dev:1", kOnePanel);
     const panelday::Estimate one = estimateOf("dev:1");
-    CHECK(one.count == 1 && one.lastEnd == halfEnd + kDaySec);
+    CHECK(one.count == 1 && one.lastEnd == halfEnd + (way == 2 ? 1800UL : 0UL) + kDaySec);
     CHECK(one.pkTenths[0] == 0 && one.pkTenths[1] == 0 && one.harvestDays[0] + one.harvestDays[1] == 0);
     // The report 30 seconds past a day after the save, whose best half hour is the old panels'.
-    const uint32_t end = save + kDaySec + 30UL;
+    const uint32_t end = (uint32_t)(save + kDaySec + 30.0);
     CHECK(panelday::heldHalf(end, 25) == (halfEnd - 1800UL) / 1800UL + (way == 0 ? 0UL : 48UL));
     dailyReport("dev:1", "", end, 829, 1440, more);
     CHECK(panelOf("dev:1").strip.size() == 4);  // the day is taken
     const panelday::Estimate after = estimateOf("dev:1");
-    if (way == 0) {
+    if (way != 1) {
       CHECK(after.lastEnd == one.lastEnd && after.pkTenths[0] == 0 && after.pkTenths[1] == 0);
     } else {
       CHECK(after.lastEnd == end && after.pkTenths[0] == 181);

@@ -16483,8 +16483,9 @@ static void notePanelEstimateConfig(const char *clientUid, JsonVariantConst conf
     const double now = currentEpoch();
     if (panelday::isTime(now)) {
       // The end of the save's half hour, then a day: a report that ends later holds no half hour
-      // that began before the save.
-      const uint32_t halfEnd = ((uint32_t)now + panelday::SLOT_SEC - 1U) / panelday::SLOT_SEC * panelday::SLOT_SEC;
+      // that began before the save. The clock's fraction of a second counts: a save at 13:00:00.5
+      // falls in the half hour of 13:00, which ends at 13:30.
+      const uint32_t halfEnd = (uint32_t)(ceil(now / panelday::SLOT_SEC) * panelday::SLOT_SEC);
       const uint32_t past = halfEnd + (uint32_t)panelday::SLOTS * panelday::SLOT_SEC;
       if (past > held->estimate.lastEnd) {
         held->estimate.lastEnd = past;
