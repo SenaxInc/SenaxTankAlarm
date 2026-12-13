@@ -193,6 +193,15 @@ static inline float roundTo(float val, int decimals) { return tankalarm_roundTo(
 #ifndef CLIENT_CONFIG_PATH
 #define CLIENT_CONFIG_PATH "/client_config.json"
 #endif
+// The largest config file a start loads (loadConfigFromFlash()), and so the largest one
+// saveConfigToFlash() writes. When this was set, a monitor took 1.0 to 1.2 KB of the file as a
+// site is set up, MAX_MONITORS of them with the rest 9 to 11 KB, and with every text and number
+// at its longest the file had 15.8 KB. The rest of the limit is room for keys added later.
+// tests/host/client_config prints the sizes as they are now, and fails when the longest config
+// is no longer saved and loaded.
+#ifndef CLIENT_CONFIG_MAX_BYTES
+#define CLIENT_CONFIG_MAX_BYTES 32768
+#endif
 
 // Persisted record of the firmware build sequence that last booted on this device.
 // Compared on boot to FIRMWARE_BUILD_SEQ to detect a just-installed firmware (OTA or USB)
@@ -3678,7 +3687,7 @@ static bool loadConfigFromFlash(ClientConfig &cfg, bool *unread) {
     
     // The saved file whole, or nothing: its .tmp when only that is there (loading none would
     // write the defaults over it), and *unread set when a config is there and was not read.
-    char *buffer = tankalarm_posix_read_whole("/cfg/client_config.json", 8192, unread);
+    char *buffer = tankalarm_posix_read_whole("/cfg/client_config.json", (long)CLIENT_CONFIG_MAX_BYTES, unread);
     if (!buffer) {
       return false;
     }
@@ -4144,36 +4153,52 @@ static bool saveConfigToFlash(const ClientConfig &cfg) {
   // Save config epoch
   doc["configEpoch"] = cfg.configEpoch;
 
+  // Nothing is written from a document that ran out of memory: it lacks what did not fit, and
+  // the next start would take that for the config. Nor a text longer than a start loads
+  // (CLIENT_CONFIG_MAX_BYTES): a start that cannot load the file runs on the defaults until the
+  // server sends the whole config again (ensureConfigLoaded()). The text goes into a buffer of
+  // its own size. The 4 KB buffer this had cut off a config of three monitors or more, which the
+  // next start could not load. A save that fails leaves the file as it was, and
+  // persistConfigIfDirty() tries again.
+  if (doc.overflowed()) {
+    Serial.println(F("Failed to serialize config: out of memory"));
+    return false;
+  }
+  const size_t need = measureJson(doc);
+  if (need == 0 || need > CLIENT_CONFIG_MAX_BYTES) {
+    static size_t reported = 0;  // once for each size: the save is tried in every pass of loop()
+    if (need != reported) {
+      Serial.print(F("Failed to serialize config: "));
+      Serial.print((unsigned long)need);
+      Serial.print(F(" bytes, more than the "));
+      Serial.print((unsigned long)CLIENT_CONFIG_MAX_BYTES);
+      Serial.println(F(" a start loads"));
+      reported = need;
+    }
+    return false;
+  }
+  char *jsonBuf = (char *)malloc(need + 1);
+  if (jsonBuf == nullptr) {
+    Serial.println(F("Failed to serialize config: out of memory"));
+    return false;
+  }
+  const size_t len = serializeJson(doc, jsonBuf, need + 1);
+  bool written = false;
+  if (len != need) {
+    Serial.println(F("Failed to serialize config"));
+  } else {
   #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
     // Mbed OS — atomic write-to-temp-then-rename
-    // Use fixed buffer instead of Arduino String to avoid heap fragmentation
-    char jsonBuf[4096];
-    size_t len = serializeJson(doc, jsonBuf, sizeof(jsonBuf));
-    if (len == 0) {
-      Serial.println(F("Failed to serialize config"));
-      return false;
-    }
-    if (!tankalarm_posix_write_file_atomic("/cfg/client_config.json",
-                                            jsonBuf, len)) {
-      Serial.println(F("Failed to write config"));
-      return false;
-    }
-    return true;
+    written = tankalarm_posix_write_file_atomic("/cfg/client_config.json", jsonBuf, len);
   #else
-    // Use fixed buffer instead of Arduino String to avoid heap fragmentation
-    char jsonBuf[4096];
-    size_t len = serializeJson(doc, jsonBuf, sizeof(jsonBuf));
-    if (len == 0) {
-      Serial.println(F("Failed to serialize config"));
-      return false;
-    }
-    if (!tankalarm_littlefs_write_file_atomic(CLIENT_CONFIG_PATH,
-            (const uint8_t *)jsonBuf, len)) {
-      Serial.println(F("Failed to write config"));
-      return false;
-    }
-    return true;
+    written = tankalarm_littlefs_write_file_atomic(CLIENT_CONFIG_PATH, (const uint8_t *)jsonBuf, len);
   #endif
+    if (!written) {
+      Serial.println(F("Failed to write config"));
+    }
+  }
+  free(jsonBuf);
+  return written;
 #else
   return false; // Filesystem not available
 #endif
@@ -8267,28 +8292,30 @@ static void finishPanelDay() {
 // the copy's; or there is no copy (a first start, a flash that lost its files, no storage); or
 // the copy is not one this version reads, so that the day and the time without sun start from
 // nothing and the next write takes the copy's place. False when the copy could not be read for a
-// reason that may pass: it is there and did not open, reading it failed, or there was no memory
-// to read it with. The copy may then be a good one, with a day's figures, the time without sun
-// and an alarm still to send in it, so nothing is written over it; see panelDayReady().
+// reason that may pass: it is there and did not open, the folder could not be looked at, reading
+// it failed, or there was no memory to read it with. The copy may then be a good one, with a
+// day's figures, the time without sun and an alarm still to send in it, so nothing is written
+// over it; see panelDayReady().
 // The copy is not on the list of recoverOrphanedTmpFiles(): only its very first write, cut short
-// before the rename, leaves it in its .tmp alone, and that costs what the watch held by then:
-// 6 hours of the day at the most.
+// before the rename, leaves it in its .tmp alone, and that .tmp is read here as the copy
+// (tankalarm_posix_fopen_saved()), and put in the copy's place by the next write
+// (tankalarm_posix_write_file_atomic()).
 static bool loadPanelDay() {
 #if defined(POSIX_FILE_IO_AVAILABLE)
   if (!isStorageAvailable()) {
     return true;  // nothing is kept, and savePanelDay() writes nothing
   }
-  errno = 0;
-  FILE *file = fopen(PANEL_DAY_FILE, "r");
+  FILE *file = tankalarm_posix_fopen_saved(PANEL_DAY_FILE, "r");
   if (file == nullptr) {
-    // Only a file that is not there is no copy. When fopen() does not say that, stat() is asked.
-    bool missing = errno == ENOENT;
-    if (!missing) {
-      struct stat st;
-      errno = 0;
-      missing = stat(PANEL_DAY_FILE, &st) != 0 && errno == ENOENT;
+    // Only a copy that is not there, nor its .tmp, is no copy: tankalarm_posix_fopen_saved()
+    // says "no such file" only then. When the open does not say that, the folder is asked, for
+    // both: where it finds neither, there is no copy either. A look that fails tells nothing, and
+    // the copy is taken to be there.
+    if (errno == ENOENT) {
+      return true;
     }
-    return missing;
+    return tankalarm_posix_path_state(PANEL_DAY_FILE) == 0 &&
+           tankalarm_posix_path_state(PANEL_DAY_FILE ".tmp") == 0;
   }
   char buf[panelday::STATE_JSON_MAX + 1];
   const size_t len = fread(buf, 1, sizeof(buf) - 1, file);

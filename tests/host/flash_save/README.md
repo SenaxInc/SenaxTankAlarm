@@ -1,0 +1,62 @@
+# flash_save
+
+Host tests for `TankAlarm-112025-Server-BluesOpta/TankAlarm_FlashSave.h`, which lets the server save the files it writes on its own schedule with fewer flash erases.
+
+```bash
+make -C tests/host/flash_save test      # the checks, about a minute
+make -C tests/host/flash_save report    # erases per save and per day, as tables
+```
+
+No ArduinoJson is needed. The suite builds with g++ or clang++ on Linux, macOS or WSL.
+
+## Why saves wear the flash
+
+The server's file system is LittleFS version 1 (`mbed::LittleFileSystem`). It keeps a folder in two flash blocks, and every change of the folder erases one of the two and writes it again. Nothing spreads that wear: the same two blocks take it for as long as they hold. All files directly in `/fs` share one such pair, and `/fs/history` has its own. What a file contains goes to fresh blocks at every save, so the size of a file does not matter. What matters is how often its folder changes.
+
+A flash block is usually rated for about 100,000 erases. That figure is the one the project has used so far and is not taken from the data sheet of the Opta's chip.
+
+## What is tested
+
+`flash_save_test.cpp` runs the header against LittleFS version 1 itself (`littlefs1/`, the code behind `mbed::LittleFileSystem`, unchanged from Mbed OS 6.17.0) on a flash chip in RAM (`lfs1_chip.h`). The chip counts erases, and it can lose its power, report an error or go wrong unnoticed at any one of its operations.
+
+- **Folder changes per save**, counted on the chip:
+
+  | Save | Folder changes |
+  |---|---|
+  | by .tmp and rename (`tankalarm_posix_write_file_atomic`), also a file's first save | 5 |
+  | in one step (`flashsave::rewriteInPlace`): open the file that is there, write it whole, close | 1 |
+  | a one-step save whose open or write fails (on a full disk it is the write) | 0 |
+  | a one-step save whose close reports an error | 0 or 1, counted as 1 |
+  | a save by .tmp and rename that fails on a full disk | 2 |
+
+- **Power cuts.** The power is cut at every operation of a one-step save, for files of many sizes, after thousands of saves in a row and in a folder long enough to need more than one pair of blocks. After each cut the file holds the old contents whole or the new ones whole, never a mix and never nothing, every other file is untouched, and the next save works.
+- **Chip faults.** A program, an erase or a read reports an error, once or from then on, or a program goes wrong without a report. A save that reports success has the new contents in place. One whose open or write failed (`FAILED`) has left the old contents, and the folder's two blocks took no erase. One whose close reported an error (`UNSURE`) has the old contents or the new ones, whole: the close is where the new contents take the old ones' place, and the error can come before that, in it or after it. The folder's blocks took one erase or none, never more, and the server counts one.
+- **A full disk.** A one-step save fails at the write and changes nothing. The file keeps what it had. That holds for a file of a few bytes too: LittleFS takes the block for the new contents at the write, not at the close.
+- **The helper's own rules**, with an I/O layer that answers what the test says: one write and no second one after a failure, the handle is always closed, only "no such file" sends the caller on to the save by .tmp and rename.
+- **The wait of a periodic save** (`SaveGate`): what must be right after a restart is saved once the file's last write is 5 minutes old; readings alone wait for an hour after that write and 5 minutes after the first of them; nothing is held before the file was written once; the clock's wrap after 49.7 days changes nothing. The lines of `loop()` around the gate are run for a day, in master's form and in the form pull request 331 gives them.
+- **A reading that may not wait.** The caller can tell the gate that one of the readings must not wait for the hour (the sketch does for a report that ends a long silence, `behindBy`). It then goes to the chip 5 minutes after the first reading arrived, so the parts of the report still go together, and at the gate's next look when readings have already waited that long. The gate asks at most once per look, and not at all before the file's first save or when something that must be right after a restart changed.
+- **A save made at once** (a snooze, a removal) lowers the file's flag. A flag left up after such a save makes the loop write the same contents once more when the wait ends, and a report in two parts that begins just before that end is then saved in two saves an hour apart. The lines of `loop()` are run both ways.
+- **The wait after a save that failed** (`Retry`).
+
+`flash_save_posix_test.cpp` runs the one-step save through the header's own I/O macros, as the Opta build has them, on files of the PC. It pins the flags of the open: a file that is there is written whole, also when the new contents are shorter, and a file that is not there is not made.
+
+Each test is built twice, with ASan and UBSan at `-O1` and plain at `-O2`, and all four programs run. The sanitizer build makes a shorter long run of power cuts.
+
+## What the report shows
+
+`make report` saves as often as a server does in a day and reads the erase counts from the chip. The day's numbers of saves are given, not worked out from the sketch: "quiet" stands for one client that reports a few times a day, "busy" for 20 clients that report all day.
+
+| A day of saves | Folder changes of /fs a day | Years to 100,000 erases on each of its two blocks |
+|---|---|---|
+| master, quiet | 160 | 3.4 |
+| this change, quiet | 20 | 27.4 |
+| master, busy | 3,010 | 0.2 |
+| this change, busy | 42 | 13.0 |
+
+One FTPS backup of 11 files saved the marker file 405 times on master (1,013 erases on each of the two blocks) and saves it 29 times now (17 erases).
+
+## What is not tested here
+
+- Nothing in this suite runs on an Opta. How the real chip fails when a block is worn is not known. In the tests, a block that no longer takes a program makes LittleFS move the folder to fresh blocks, and the file system goes on.
+- After a program error or a read error from the chip, LittleFS version 1 can be left unable to go on until the next restart, with any way of saving. `flash_save_test.cpp` says where (`afterFault`). The tests look at what is on the chip at that point, which is what the restart finds.
+- The sketch's own code around the header (which files are saved in one step, what counts as a reading, which report may not wait, which of its routines save without asking the gate, the counters in `/api/system-status`) is not part of this suite.
