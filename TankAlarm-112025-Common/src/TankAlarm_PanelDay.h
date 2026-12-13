@@ -76,27 +76,32 @@
  *     nothing of what is usual now). A day in those 60 hours that was not judged is neither
  *     short nor good, and lets no older day in: then both of the others must be short, and the
  *     alert can come a day later than the last 3 days that were judged would give it, or, while
- *     no two days that were judged end within 60 hours of each other, not at all. There is a usual figure only with
- *     DROP_MIN_DAYS such days that were judged and had DARK_DAY_SUN_MIN of sun or more, and a
- *     median of DROP_MIN_USUAL_MIN or more: until then nothing is compared. So the rule tells
- *     of a change, not of a panel that was never better: one that drops out from the first days
- *     the server hears of it (or from the first days after its client was away for more than
- *     two weeks) has its short days become the usual ones, and nothing is said of it. Three
- *     good days before the short ones are enough when the short days still have
- *     DARK_DAY_SUN_MIN of sun: they then make up the five. Short days with less do not count
- *     toward the five, so after fewer than five good days nothing is said of such a panel
- *     either: only the daily email's line and the badge tell of it. The client's alarm tells of
- *     a panel without steady sun whatever came before.
+ *     no two days that were judged end within 60 hours of each other, not at all. There is a
+ *     usual figure only with DROP_MIN_DAYS such days that were judged and had DARK_DAY_SUN_MIN
+ *     of sun or more, and a median of DROP_MIN_USUAL_MIN or more: until then nothing is
+ *     compared. So the rule tells of a change, not of a panel that was never better: one that
+ *     drops out from the first days the server hears of it (or from the first days after its
+ *     client was away for more than two weeks) has its short days become the usual ones, and
+ *     nothing is said of it. Three good days before the short ones are enough when the short
+ *     days still have DARK_DAY_SUN_MIN of sun: they then make up the five. Short days with less
+ *     do not count toward the five, so after fewer than five good days nothing is said of such a
+ *     panel either: only the daily email's line and the badge tell of it. The client's alarm
+ *     tells of a panel without steady sun whatever came before.
  *     A day with too little sun for any of it to have been steady is not one of the two: such
  *     days are the client's alarm's to report (noSteadySun(), which also says when the alarm
  *     does not reach one). Once the dropping out is said it stays said, against the same usual
- *     figure, until 2 of the last 3 days (as above) are good again: otherwise two weeks of short days
- *     would become the usual ones. That holds through a silence of the client too, however
+ *     figure, until 2 of the last 3 days (as above) are good again: otherwise two weeks of short
+ *     days would become the usual ones. That holds through a silence of the client too, however
  *     long: a panel that was dropping out when its client went quiet is not taken to be well
  *     when the client is back. (After months the figure is that of another season, and the days
  *     of a darker one may not reach it: the dropping out then stays said until they do.) Cloud
- *     does not do this (a panel under heavy overcast still shows sun by the test above); a
- *     loose or corroded connection, a failing panel or new shade does.
+ *     does not do this (a panel under heavy overcast still shows sun by the test above); a loose
+ *     or corroded connection, a failing panel or new shade does. A day whose report arrives late
+ *     is looked at as a new one is: with it held, the last 3 days may begin or end the dropping
+ *     out. A report that arrives a second time is not looked at again. The email that tells of a
+ *     dropping out can go out days after it began (the Notecard did not take it): it tells of
+ *     the last 3 days only while 2 of them are short, and else of the earlier days that began
+ *     it.
  *   - what the days' profiles say (judge()), each said until the days no longer bear it out. A
  *     weak panel: its best half hour is under WEAK_PERCENT of its label, on days when the battery
  *     took all it gave through the middle of the day. On some days the power held flat after the
@@ -1735,6 +1740,15 @@ class Strip {
   uint8_t size() const { return count_; }
   const DayMark &at(uint8_t i) const { return days_[i]; }
   const DayMark *newest() const { return count_ > 0 ? &days_[count_ - 1] : nullptr; }
+  // Whether a day with this end is held.
+  bool holds(uint32_t end) const {
+    for (uint8_t i = 0; i < count_; ++i) {
+      if (days_[i].end == end) {
+        return true;
+      }
+    }
+    return false;
+  }
 
   // Puts a day where its end puts it. A day with the end of one held is that day again (the
   // server handled its report twice) and replaces it. With STRIP_DAYS held the oldest goes, and a
@@ -3470,38 +3484,44 @@ struct ClientPanel {
   // `changes` gets the CHANGE_... of what the day begins or ends. A beginning is an alert that is
   // owed (OWED_...) until told(); an end takes that back, as there is then nothing to say.
   //
-  // The dropping out is looked at only for a day newer than every day held. A day that arrives
-  // late changes nothing that is said or owed of it, and neither does one that arrives a second
-  // time (a day with the end of one held: the server handled its report twice), whatever arrived
-  // between. What the profiles say (judge()) is read again for every day that is taken, a late
-  // one too, because its words give the figures of the days held as they are now. The same days
-  // and settings say the same again, so a day that arrives a second time changes nothing there.
+  // The dropping out is looked at for a day that the strip did not hold: the newest, or one that
+  // arrives late, older than the newest day held: with it held, the last 3 days may begin or end
+  // the dropping out. A day that arrives a second time (a day with the end of one held: the server
+  // handled its report twice) replaces the one held and begins or ends no dropping out, whatever
+  // arrived between: it was looked at the first time. (Looked at again right after it ended a
+  // dropping out, it could begin one at once, against the usual figure of the days held then.)
+  // What the profiles say (judge()) is read again for every day that is taken, a late one too,
+  // because its words give the figures of the days held as they are now. The same days and
+  // settings say the same again, so a day that arrives a second time changes nothing there.
   //
   // What a new day's report says of the alarm is taken when its time is later than what is
   // held, and not at the same time. Both times are whole minutes, and the server may handle an
   // alarm note before a report that the client made first. Of a report and an alarm note of one
   // minute the note therefore stands, whichever arrives first: either it is the later of the
-  // two, or the report was made after it and says the same of the alarm.
+  // two, or the report was made after it and says the same of the alarm. What a late day's
+  // report says of the alarm is not taken: it is older than what the newest day's said.
   bool addDay(const DayMark &mark, uint16_t reportedDarkHours, uint16_t *changes,
               const Settings &given = Settings()) {
     *changes = 0;
     const DayMark *held = strip.newest();
     const bool isNew = held == nullptr || mark.end > held->end;
+    const bool again = strip.holds(mark.end);
     const uint32_t heldEnd = held != nullptr ? held->end : 0;  // `held` may move with the day taken
     if (!strip.add(mark)) {
       return false;
     }
-    if (isNew) {
-      if (mark.end > saidAt) {
-        say(mark.end, reportedDarkHours);
-      }
+    if (isNew && mark.end > saidAt) {
+      say(mark.end, reportedDarkHours);
+    }
+    if (!again) {
       *changes = dropChange();
     }
     *changes = (uint16_t)(*changes | verdictChange(given, heldEnd));
     return true;
   }
 
-  // The dropping out, after a new newest day: CHANGE_DROP_BEGAN, CHANGE_DROP_ENDED or 0.
+  // The dropping out, after a day that was not held (the newest or a late one): CHANGE_DROP_BEGAN,
+  // CHANGE_DROP_ENDED or 0.
   uint16_t dropChange() {
     uint8_t shortDays = 0;
     uint8_t alarmDays = 0;
@@ -4250,15 +4270,15 @@ inline bool takeArrival(const Arrival &arrival, ClientPanel *panel, uint16_t *ch
 
 // The arrivals that wait for the server's file of panel days, in the order they arrived: for a
 // start at which the file could not be read at once. What an arrival does depends on what the
-// panel holds when it is taken. A day taken into a panel with nothing in it is the newest
-// there; on top of the file's days the same day may be one that came late, or one that is held
-// already, which says nothing of the alarm and begins or ends nothing. And what two arrivals do
-// depends on their order: a day that came late is not looked at for the dropping out, and of two
-// alarm notes for the same minute the one that arrived last stands. Two panels put together
-// afterwards cannot give that back. So until the file is read or given up nothing is
-// taken: the arrivals wait here, and are then taken in their order (takeArrival()). Each then
-// finds the panel as it would have found it at a server that had read the file at its start,
-// and leaves it so. When the server tells what a day began is another matter, and its own.
+// panel holds when it is taken. A day taken into a panel with nothing in it is the newest there;
+// on top of the file's days the same day may be one that came late, which says nothing of the
+// alarm, or one that is held already, which also begins or ends nothing. And what two arrivals do
+// depends on their order: a dropping out is held against the usual figure of the days held when
+// it begins, and of two alarm notes for the same minute the one that arrived last stands. Two
+// panels put together afterwards cannot give that back. So until the file is read or given up
+// nothing is taken: the arrivals wait here, and are then taken in their order (takeArrival()).
+// Each then finds the panel as it would have found it at a server that had read the file at its
+// start, and leaves it so. When the server tells what a day began is another matter, and its own.
 //
 // A client that the server removes meanwhile waits here as well, in its turn (ARRIVAL_GONE). What
 // arrived of it before goes with its panel then, and what arrives after begins a panel anew.
@@ -4442,7 +4462,7 @@ inline bool writeStatus(const ClientPanel &panel, JsonObject out, int offsetMin 
 // A text message holds this many characters with its terminating zero (the server's buffer).
 static const size_t SMS_TEXT_MAX = 160;
 // Room for the longest texts of describeAttention() (581 characters) and describeDropAlert()
-// (308), with their terminating zero, for a site name of up to 63 characters
+// (309), with their terminating zero, for a site name of up to 63 characters
 // (testBatteryTextSizes(), testAttentionTexts()), ...
 static const size_t ATTENTION_TEXT_MAX = 592;
 static const size_t DROP_ALERT_TEXT_MAX = 320;
@@ -4907,8 +4927,12 @@ inline bool describeAttention(const ClientPanel &panel, char *out, size_t size, 
 // The email alert when a panel begins to drop out (CHANGE_DROP_BEGAN, owed as OWED_DROP). It
 // gives the newest day's sun only when that day was judged, as describeAttention() does: the
 // newest day need not be one of the short ones. A day that the client's polls covered too little
-// of can begin the dropping out (after a short day that arrived late), and one can arrive while
-// the alert is still owed.
+// of can be the newest when the dropping out begins (with a short day that arrived late), and one
+// can arrive while the alert is still owed. The alert is told when it can be sent, which may be
+// days after the dropping out began, and later days may have been good or not judged: it says
+// that 2 of the last 3 days were short only while lastDays() still finds them, against the usual
+// figure the dropping out is held against (days on which the sun cannot have been steady count,
+// as they had less sun than that), and else tells of the earlier days that began it.
 inline void describeDropAlert(const ClientPanel &panel, const char *site, char *out, size_t size) {
   if (size == 0) {
     return;
@@ -4921,12 +4945,21 @@ inline void describeDropAlert(const ClientPanel &panel, const char *site, char *
     const unsigned last = hoursTenths(sunPerDay(*newest));
     snprintf(lastDay, sizeof(lastDay), " (%u.%u h in the last day)", last / 10U, last % 10U);
   }
+  uint8_t shortDays = 0;
+  uint8_t alarmDays = 0;
+  uint8_t goodDays = 0;
+  panel.strip.lastDays(panel.usualSunMin, &shortDays, &alarmDays, &goodDays);
+  char when[32];  // 27 characters at most
+  if (shortDays >= DROP_DAYS) {
+    snprintf(when, sizeof(when), "On %u of the last %u days it", (unsigned)DROP_DAYS, (unsigned)DROP_OF_DAYS);
+  } else {
+    snprintf(when, sizeof(when), "Earlier, on %u of %u days, it", (unsigned)DROP_DAYS, (unsigned)DROP_OF_DAYS);
+  }
   const int written = snprintf(out, size,
-                               "%s: the solar panel is dropping out. On %u of the last %u days it showed sun for less "
-                               "than %u%% of the usual %u.%u h a day%s. Cloud alone should not do this: "
-                               "look for a loose or corroded connection, a failing panel or new shade.",
-                               site, (unsigned)DROP_DAYS, (unsigned)DROP_OF_DAYS, (unsigned)DROP_PERCENT, usual / 10U,
-                               usual % 10U, lastDay);
+                               "%s: the solar panel is dropping out. %s showed sun for less than %u%% of the usual "
+                               "%u.%u h a day%s. Cloud alone should not do this: look for a loose or corroded "
+                               "connection, a failing panel or new shade.",
+                               site, when, (unsigned)DROP_PERCENT, usual / 10U, usual % 10U, lastDay);
   if (!fits(written, size)) {
     snprintf(out, size, "%s: the solar panel is dropping out", site);
   }
