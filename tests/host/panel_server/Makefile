@@ -6,8 +6,9 @@
 #
 # server_harness is built from the server sketch's own functions, which extract.py copies out of
 # the .ino by their text (python3): the panel's alarm notes and their texts, the days the server
-# keeps for each client and the drop email, the email that is owed when the Notecard does not
-# take it and its retries (each client's by the time of its own last try, the turn after a
+# keeps for each client and the drop email, a daily report that reaches the server twice, the
+# email that is owed when the Notecard does not take it and its retries (each client's by the
+# time of its own last try, the turn after a
 # refusal and after a removal, a restart between the email and the write of the file, which sends
 # the email again rather than losing it), the file of panel days (written after the email, a file
 # that cannot be read yet and what arrives meanwhile, a file with more lines than the table, a
