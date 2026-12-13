@@ -10645,9 +10645,28 @@ static void testLabelWatts() {
   CHECK_LABEL("{\"solarPanel\":{\"watts\":70,\"count\":1.5}}", 0);
   CHECK_LABEL("{\"solarPanel\":{\"watts\":70,\"count\":\"2\"}}", 0);
   CHECK_LABEL("{\"solarPanel\":{\"watts\":70,\"count\":null}}", 70);  // as if not given
-  CHECK_LABEL("{\"solarPanel\":{\"watts\":200.01,\"count\":100}}", 0);  // over WATTS_MAX
+  CHECK_LABEL("{\"solarPanel\":{\"watts\":200.1,\"count\":100}}", 0);  // over WATTS_MAX
   CHECK_LABEL("{\"solarPanel\":{\"watts\":20000.5}}", 0);
   CHECK_LABEL("{\"solarPanel\":{\"watts\":1e300}}", 0);
+  // The total is the page's (batterySizingText()): each panel's power to the nearest tenth of a
+  // watt, as the page saves it and shows a figure written by hand, times the count, in whole
+  // tenths, rounded half up to watts. Halves of a watt in all go up, whatever float the parser
+  // made of the figure: ArduinoJson reads "16.3" as 163 times 0.1f, which is 16.3000011, and a
+  // product of floats would carry its error across the half.
+  CHECK_LABEL("{\"solarPanel\":{\"watts\":4.1,\"count\":15}}", 62);    // 61.5
+  CHECK_LABEL("{\"solarPanel\":{\"watts\":16.3,\"count\":15}}", 245);  // 244.5
+  CHECK_LABEL("{\"solarPanel\":{\"watts\":16.299999999999997,\"count\":15}}", 245);  // held as a double
+  CHECK_LABEL("{\"solarPanel\":{\"watts\":200.01,\"count\":100}}", 20000);  // 200.0 a panel, as the page shows it
+  CHECK_LABEL("{\"solarPanel\":{\"watts\":20000.04}}", 20000);
+  CHECK_LABEL("{\"solarPanel\":{\"watts\":20000.06}}", 0);              // 20000.1: over WATTS_MAX
+  CHECK_LABEL("{\"solarPanel\":{\"watts\":0.04,\"count\":100}}", 0);   // 0.0 a panel: the page refuses it
+  CHECK_LABEL("{\"solarPanel\":{\"watts\":0.1,\"count\":5}}", 1);      // 0.5 W in all
+  CHECK_LABEL("{\"solarPanel\":{\"watts\":0.1,\"count\":4}}", 0);      // 0.4 W in all
+  // More digits than a float holds: read as a double, 16.3 a panel as the page shows it (a float
+  // would make it 16.35, and 16.4).
+  CHECK_LABEL("{\"solarPanel\":{\"watts\":16.349999999,\"count\":10}}", 163);
+  // Over WATTS_MAX, and not 5 W from tenths past 2^32 (4294967346) that wrap.
+  CHECK_LABEL("{\"solarPanel\":{\"watts\":429496734.6}}", 0);
   // Read with a filter, as the server reads it out of the client's whole settings.
   JsonDocument filter;
   filter["solarPanel"]["watts"] = true;
@@ -10658,6 +10677,64 @@ static void testLabelWatts() {
                         DeserializationOption::Filter(filter)) == DeserializationError::Ok);
   CHECK(labelWatts(doc["solarPanel"]) == 140);
   CHECK(doc["site"].isNull() && doc["solarPanel"]["model"].isNull());
+  // A label that a document holds as a double, or as a float, comes to the same.
+  JsonDocument held;
+  held["solarPanel"]["watts"] = 16.3;
+  held["solarPanel"]["count"] = 15;
+  CHECK(labelWatts(held["solarPanel"]) == 245);
+  held["solarPanel"]["watts"] = 16.3f;
+  CHECK(labelWatts(held["solarPanel"]) == 245);
+  held["solarPanel"]["watts"] = 4.1;
+  CHECK(labelWatts(held["solarPanel"]) == 62);
+}
+
+// labelWatts() against the page's sum (batterySizingText(): Math.floor((Math.round(watts*10)*count+5)/10))
+// over the limits of the page's save (collectSolarPanel()): each rated power in tenths of a watt, k
+// from 1, and each count c from 1 to PANELS_MAX, with k*c tenths at most WATTS_MAX, 1,037,431 of
+// them. The page saves all but the 8 under half a watt in all, which are no label to either (0 W).
+// Each as the page writes it (JSON.stringify() of k/10: "16.3", "70") and read as the server reads
+// it, and as a document that holds k/10 as a double. Just over WATTS_MAX, for each count, is no
+// label.
+static void testLabelWattsAsThePageSumsThem() {
+  const uint32_t most = (uint32_t)WATTS_MAX * 10UL;
+  unsigned long labels = 0, wrongText = 0, wrongDouble = 0, wrongOver = 0;
+  JsonDocument doc;
+  JsonDocument held;
+  char text[64];
+  for (uint32_t count = 1; count <= PANELS_MAX; ++count) {
+    held["count"] = count;
+    for (uint32_t k = 1; k * count <= most + count; ++k) {
+      const bool over = k * count > most;
+      const unsigned want = over ? 0U : (unsigned)((k * count + 5UL) / 10UL);
+      if (k % 10U == 0U) {
+        snprintf(text, sizeof(text), "{\"watts\":%lu,\"count\":%lu}", (unsigned long)(k / 10U), (unsigned long)count);
+      } else {
+        snprintf(text, sizeof(text), "{\"watts\":%lu.%lu,\"count\":%lu}", (unsigned long)(k / 10U),
+                 (unsigned long)(k % 10U), (unsigned long)count);
+      }
+      if (deserializeJson(doc, text) != DeserializationError::Ok) {
+        ++wrongText;
+        continue;
+      }
+      held["watts"] = (double)k / 10.0;
+      const unsigned fromText = labelWatts(doc.as<JsonVariantConst>());
+      const unsigned fromDouble = labelWatts(held.as<JsonVariantConst>());
+      if (over) {
+        wrongOver += (fromText != 0U || fromDouble != 0U) ? 1UL : 0UL;
+      } else {
+        ++labels;
+        wrongText += fromText != want ? 1UL : 0UL;
+        wrongDouble += fromDouble != want ? 1UL : 0UL;
+      }
+      if ((fromText != want || fromDouble != want) && wrongText + wrongDouble + wrongOver <= 5) {
+        printf("  %s: %u W as text, %u W as a double, want %u W\n", text, fromText, fromDouble, want);
+      }
+    }
+  }
+  CHECK(labels == 1037431UL);
+  CHECK(wrongText == 0);
+  CHECK(wrongDouble == 0);
+  CHECK(wrongOver == 0);
 }
 
 static void testStatusOrder() {
@@ -12520,6 +12597,7 @@ int main() {
   testHeldShadeWordsWalk();
   testLateDaysAndVerdicts();
   testLabelWatts();
+  testLabelWattsAsThePageSumsThem();
   testStatusOrder();
   testDescribeHours();
   testVerdictTexts();

@@ -1775,20 +1775,26 @@ class Strip {
 // of those hours once (shadeSlots()).
 
 // The label's power from a client's settings: their "solarPanel", with "watts" (the rated power
-// of one panel) and "count" (how many panels, 1 when it is not given). In watts, rounded; 0 when
-// no label is entered, and for one that is not a power above 0 for a whole number of panels from
-// 1 to PANELS_MAX, or that comes to more than WATTS_MAX in all or to under half a watt in all: no
-// label to judge against. The other figures of a panel's label that the settings hold (model, Vmp,
-// Imp, Voc, Isc) are for the person who reads them, and are not read here. The server's words call
-// this figure the panel's rated power ("its rated 140 W" for two panels of 70 W), and never the
-// label's: no label shows the total of two panels or more.
+// of one panel) and "count" (how many panels, 1 when it is not given). In watts: each panel's
+// power to the nearest tenth of a watt (half up), as the server's page saves it and shows a figure
+// written by hand, times the count, in whole tenths, rounded half up. That is the page's own sum
+// (batterySizingText()), so the two agree on every label, whatever the figure is held as. A product
+// of floats would not: ArduinoJson reads "16.3" as 163 times 0.1f, 16.3000011, and 15 panels of it
+// come to 244.50002 W, but the nearest float to 16.3, of a figure held as a double, is 16.2999992,
+// and 15 of those come to 244.49998 W: 245 W from the one, 244 W from the other. 0 when no label is
+// entered, and for one that is not a power above 0 for a whole number of panels from 1 to
+// PANELS_MAX, or that comes to more than WATTS_MAX in all or to under half a watt in all: no label
+// to judge against. The other figures of a panel's label that the settings hold (model, Vmp, Imp,
+// Voc, Isc) are for the person who reads them, and are not read here. The server's words call this
+// figure the panel's rated power ("its rated 140 W" for two panels of 70 W), and never the label's:
+// no label shows the total of two panels or more.
 static const uint8_t PANELS_MAX = 100;
 inline uint16_t labelWatts(JsonVariantConst solarPanel) {
   JsonVariantConst watts = solarPanel["watts"];
-  if (!watts.is<float>()) {
+  if (!watts.is<double>()) {
     return 0;
   }
-  const float each = watts.as<float>();
+  const double each = watts.as<double>();
   uint8_t count = 1;
   JsonVariantConst panels = solarPanel["count"];
   if (!panels.isNull()) {
@@ -1797,14 +1803,16 @@ inline uint16_t labelWatts(JsonVariantConst solarPanel) {
     }
     count = panels.as<uint8_t>();
   }
-  if (count < 1 || count > PANELS_MAX || !(each > 0.0f)) {
+  // A panel of more than a watt over WATTS_MAX is over it however it rounds, and keeps lround() in
+  // its range; the limit itself is on the tenths.
+  if (count < 1 || count > PANELS_MAX || !(each > 0.0) || !(each <= (double)WATTS_MAX + 1.0)) {
     return 0;
   }
-  const float total = each * (float)count;
-  if (!(total <= WATTS_MAX)) {
+  const uint32_t tenths = (uint32_t)lround(each * 10.0) * count;
+  if (tenths > (uint32_t)WATTS_MAX * 10UL) {
     return 0;
   }
-  return (uint16_t)(total + 0.5f);  // 0 for under half a watt in all: no label either
+  return (uint16_t)((tenths + 5UL) / 10UL);  // 0 for under half a watt in all: no label either
 }
 
 // One day's shape. The sun's time on the panel is the half hours from the end of the longest
