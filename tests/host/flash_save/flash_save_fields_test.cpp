@@ -45,8 +45,9 @@
 //
 // What it does not see: a function that the four call, a macro, another function that writes
 // the same file, a second definition of one of the four that the preprocessor chooses, and
-// what a save function does outside its loop (there it only may not name the record or the
-// records' array).
+// what a save function does outside its loop, preprocessor lines there included (there it
+// only may not name the record or the records' array). It does not read the loaders either:
+// whether a restart reads back what was saved is not its question.
 //
 // The sketch is read as text because the four functions are part of it: they cannot be
 // compiled without the rest. `make test` passes the sketch's path (SERVER_SKETCH). A path
@@ -292,11 +293,13 @@ static bool tokensOfBody(const std::string &sketch, size_t open, std::vector<Tok
     if (c == '/' && next == '*') {
       const size_t end = sketch.find("*/", i + 2);
       if (end == std::string::npos) return fail("a comment that does not end");
+      // The compiler joins the lines first: `*\` and `/` on the next line end the comment.
+      // A carriage return alone ends a line for it as well, so that one may not stand here
+      // either, and with a NUL between the two the line still goes on.
       for (size_t k = i; k < end; ++k) {
         if (sketch[k] == '\n') ++line;
-        if (sketch[k] == '\0') return fail(kNul);
+        if (notRead(k, k + 1) != nullptr) return fail(notRead(k, k + 1));
         if (sketch[k] != '\\') continue;
-        // The compiler joins the lines first: `*\` and `/` on the next line end the comment
         size_t last;
         lineEnds(k, last);
         if (last == k + 1) return fail("a comment with a backslash at the end of a line");
@@ -1261,6 +1264,9 @@ static const OwnCase kOwnCases[] = {
   {"a comment whose end is split over two lines, and a write after it", "obj[\"l\"] = rec.level;",
    "obj[\"l\"] = rec.level;  /* the level *\\\n/ obj[\"o\"] = rec.owner;  /* and whose it is */",
    "saveModel() cannot be read by this test"},
+  {"a comment whose end is split at a carriage return, and a write after it", "obj[\"l\"] = rec.level;",
+   "obj[\"l\"] = rec.level;  /* the level *\\\r/ obj[\"o\"] = rec.owner;  /* and whose it is */",
+   "saveModel() cannot be read by this test"},
   {"numbers with a ' between their digits, and a write between them", "obj[\"l\"] = rec.level;",
    "obj[\"l\"] = rec.level * 1'000; obj[\"o\"] = rec.owner; obj[\"m\"] = 2'000;",
    "saves rec.owner, which modelKeyHash() does not read"},
@@ -1292,6 +1298,8 @@ static const OwnCase kOwnCases[] = {
    "saveModel() cannot be read by this test"},
   {"a field whose name is written with an escape", "obj[\"l\"] = rec.level;", "obj[\"l\"] = rec.l\\u0065vel;",
    "saveModel() cannot be read by this test"},
+  {"a new field whose name goes on with a character outside ASCII", "obj[\"l\"] = rec.level;",
+   "obj[\"l\"] = rec.level;\n    obj[\"o\"] = rec.level\xc3\xa9;", "saveModel() cannot be read by this test"},
   // The record's struct, the functions and their loops
   {"the record's struct is renamed", "struct ModelRecord {", "struct ModelRecordV2 {", "0 lines `struct ModelRecord {`"},
   {"the record's struct is there twice", "struct ModelRecord {", "struct ModelRecord {\n};\nstruct ModelRecord {",
@@ -1416,6 +1424,31 @@ static void ownCases() {
           "the test's own case \"a new field in both lists\" is no mistake, and the reading has to pass it. "
           "It said: %s",
           collected.said.c_str());
+  }
+
+  // A NUL character cannot stand in a case's text above, so these two put one in, where the
+  // `@` is. With a NUL after the backslash at a line's end a compiler still joins the next
+  // line to it: the first comment goes on in that line, and the second one ends there, before
+  // a write.
+  static const char *const kWithNul[] = {
+    "obj[\"l\"] = rec.level;  // the level \\@\n    obj[\"o\"] = rec.owner;",
+    "obj[\"l\"] = rec.level;  /* the level *\\@\n/ obj[\"o\"] = rec.owner;  /* and whose it is */",
+  };
+  for (const char *to : kWithNul) {
+    static const char kWords[] = "saveModel() cannot be read by this test: it has a NUL character";
+    bool once = false;
+    std::string sketch = changed(kModelSketch, "obj[\"l\"] = rec.level;", to, once);
+    const size_t at = sketch.find('@');
+    if (at != std::string::npos) sketch[at] = '\0';
+    Collected collected;
+    gCollect = &collected;
+    checkFile(sketch, model, nullptr);
+    gCollect = nullptr;
+    ++mistakes;
+    check(once && at != std::string::npos && collected.failures > 0 && collected.said.find(kWords) != std::string::npos,
+          "the test's own case \"a NUL character after the backslash at a line's end, in a comment\" is a "
+          "mistake, and the reading has to fail it with the words \"%s\". It said: %s",
+          kWords, collected.failures == 0 ? "nothing, and passed it" : collected.said.c_str());
   }
 
   printf("%-22s a small model of the two functions, changed in one place each: %d mistakes that have to "
