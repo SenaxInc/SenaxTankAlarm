@@ -4,6 +4,9 @@
 #   make -C tests/host/panel_server test ARDUINOJSON_DIR=/path/to/ArduinoJson/src \
 #        ARDUINO_HOST_DIR=/path/to/arduino-host
 #
+# On Linux or WSL only, with glibc: the harness makes the files whose reads or seeks fail with
+# fopencookie(), which macOS does not have.
+#
 # server_harness is built from the server sketch's own functions, which extract.py copies out of
 # the .ino by their text (python3): the panel's alarm notes and their texts, the days the server
 # keeps for each client and the drop email, a daily report that reaches the server twice, the

@@ -544,6 +544,137 @@ static void testMillisWrap() {
   CHECK(rig.watch.today().sunSec == 300);
 }
 
+// A run of sun begun 5 minutes before an outage of 2^32 ms and 5 minutes more, with no daily
+// report in it (a client in CRITICAL_HIBERNATE sends none): millis() wraps in that time, so the
+// next good poll comes 5 minutes after the last one by the clock. The tries in the outage let
+// the last poll go (Watch::tried()), so that poll is the first after a gap: it stands for no
+// time, and does not carry on the run of sun, which one poll with sun would otherwise have made
+// steady sun, ending the alarm. The tries are polls that failed, which the client tells of
+// (way 0), or polls that the watch passes over for want of a reading (way 1), which addPoll()
+// takes for tries itself.
+static void testTriesAcrossTheWrap() {
+  for (int way = 0; way < 2; ++way) {
+    Rig rig;
+    rig.start(kNight);
+    for (int poll = 0; poll < 26 * 12; ++poll) {
+      rig.watch.setPollInterval(300000UL);
+      rig.after(300000UL, kDead);
+    }
+    CHECK(rig.dark == 1 && rig.watch.alert());
+    rig.after(300000UL, kSun);  // a run of sun begins ...
+    rig.after(300000UL, kSun);  // ... and has 5 of its 10 minutes
+    CHECK(rig.back == 0);
+    const Day before = rig.watch.today();
+    const uint32_t darkBefore = rig.watch.darkSec();
+    const uint32_t lastMs = rig.nowMs;
+    uint32_t tries = 0;
+    for (uint64_t t = 300000ULL; t < 0x100000000ULL + 300000ULL; t += 300000ULL) {
+      rig.nowMs = lastMs + (uint32_t)t;
+      if (way == 0) {
+        rig.watch.tried(rig.nowMs);
+      } else {
+        rig.poll(sampleOf(NAN, NAN, NAN));
+      }
+      ++tries;
+    }
+    CHECK(tries == 14317);
+    CHECK(rig.events() == 1 && rig.watch.today().seenSec == before.seenSec);
+    rig.nowMs = lastMs + 300000UL;  // 2^32 ms and 5 minutes after the last good poll
+    rig.poll(kSun);
+    CHECK(rig.back == 0 && rig.watch.alert());
+    CHECK(rig.watch.today().seenSec == before.seenSec);     // it stands for no time ...
+    CHECK(rig.watch.today().sunSec == before.sunSec + 1);   // ... and its sun is a second
+    CHECK(rig.watch.darkSec() == darkBefore);
+    // The run that it begins is steady sun 10 minutes later.
+    rig.after(300000UL, kSun);
+    CHECK(rig.back == 0);
+    rig.after(300000UL, kSun);
+    CHECK(rig.back == 1 && !rig.watch.alert());
+    CHECK(rig.last.darkSec == darkBefore + 600);
+  }
+}
+
+static bool sameState(const State &a, const State &b);  // below, with the flash copy's tests
+
+// A try lets the last poll that counted go only once that poll is further back than
+// WRAP_GUARD_MS, and than a poll may stand for, and it keeps everything else.
+static void testTriedLetsGoOnlyPastTheGuard() {
+  // Exactly WRAP_GUARD_MS after it, half of 2^32 ms, the poll is kept: the poll 2^32 ms and 5
+  // minutes after it, which the clock makes 5 minutes, stands for those 5 minutes. A millisecond
+  // later it is let go, and that poll stands for none. A try within what a poll may stand for
+  // changes nothing.
+  CHECK(WRAP_GUARD_MS == 0x80000000UL);
+  for (uint32_t past = 0; past < 2; ++past) {
+    Rig rig;
+    rig.start(kNight);
+    rig.watch.setPollInterval(300000UL);
+    rig.after(300000UL, kNight);
+    CHECK(rig.watch.today().seenSec == 300);
+    const uint32_t lastMs = rig.nowMs;
+    rig.watch.tried(lastMs + 300000UL);
+    rig.watch.tried(lastMs + 0x80000000UL + past);
+    rig.nowMs = lastMs + 300000UL;
+    rig.poll(kNight);
+    CHECK(rig.watch.today().seenSec == (past == 0 ? 600U : 300U));
+  }
+  // Nor does a try past what a poll may stand for as it comes, short of WRAP_GUARD_MS: the next
+  // poll is judged by what a poll may stand for at that poll, which the client may have set
+  // further by then (setPollInterval()). Polls set to a minute, which may stand for 15 minutes,
+  // tries every minute for 20 minutes, and the poll after them told an hour: it stands for the
+  // 20 minutes.
+  {
+    Rig rig;
+    rig.start(kNight);
+    rig.watch.setPollInterval(kMinuteMs);
+    rig.after(kMinuteMs, kNight);
+    const uint32_t lastMs = rig.nowMs;
+    for (uint32_t minute = 1; minute < 20; ++minute) {
+      rig.watch.tried(lastMs + minute * kMinuteMs);
+    }
+    rig.watch.setPollInterval(3600000UL);
+    rig.after(20 * kMinuteMs, kNight);
+    CHECK(rig.watch.today().seenSec == 60 + 20 * 60);
+  }
+  // Where a poll may stand for longer than WRAP_GUARD_MS (an interval that the client cannot
+  // have), a try lets the last poll go only past that as well.
+  {
+    Rig rig;
+    rig.watch.setPollInterval(0x40000000UL);  // a poll may stand for 0xE0000000 ms
+    rig.start(kNight);
+    const uint32_t firstMs = rig.nowMs;
+    rig.watch.tried(firstMs + WRAP_GUARD_MS + 1UL);
+    rig.watch.tried(firstMs + 0xE0000000UL);
+    rig.nowMs = firstMs + 0xE0000000UL;
+    rig.poll(kNight);
+    CHECK(rig.watch.today().seenSec == 3758096);  // the whole of it, as in testStepCap()
+    const uint32_t lastMs = rig.nowMs;
+    rig.watch.tried(lastMs + 0xE0000001UL);
+    rig.nowMs = lastMs + 300000UL;  // 2^32 ms and 5 minutes after it
+    rig.poll(kNight);
+    CHECK(rig.watch.today().seenSec == 3758096);
+  }
+  // What a try keeps, as pollsStopped() does: the day's figures, the time without steady sun,
+  // the alarm, and the event that is owed. The poll after it then counts as after a gap, with
+  // its readings and a second of sun.
+  {
+    Rig rig;
+    rig.start(kNight);
+    for (int poll = 0; poll < 26 * 12; ++poll) {
+      rig.watch.setPollInterval(300000UL);
+      rig.after(300000UL, kDead);
+    }
+    rig.after(300000UL, kSun);
+    CHECK(rig.dark == 1 && rig.watch.alert() && rig.watch.owed().event == EVENT_DARK);
+    const State before = rig.watch.state();
+    rig.watch.tried(rig.nowMs + WRAP_GUARD_MS + 1UL);
+    CHECK(sameState(before, rig.watch.state()));
+    rig.nowMs += 300000UL;
+    rig.poll(kSun);
+    CHECK(rig.watch.today().seenSec == before.day.seenSec && rig.watch.today().sunSec == before.day.sunSec + 1);
+    CHECK(rig.watch.darkSec() == before.darkSec && rig.watch.alert() && rig.watch.owed().event == EVENT_DARK);
+  }
+}
+
 static void testRemainderIsCarried() {
   // Polls 60.4 s apart for a day: 1430 of them cover 86372 s. Rounding each to a whole second
   // would lose 9.5 minutes of it.
@@ -12630,6 +12761,8 @@ int main() {
   testEmptyDay();
   testStepCap();
   testMillisWrap();
+  testTriesAcrossTheWrap();
+  testTriedLetsGoOnlyPastTheGuard();
   testRemainderIsCarried();
   testBadSamplesArePassedOver();
   testReadingsNotTaken();

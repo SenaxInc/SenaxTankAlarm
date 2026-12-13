@@ -4,6 +4,8 @@
 //   make -C tests/host/panel_server test ARDUINOJSON_DIR=<ArduinoJson's src> ARDUINO_HOST_DIR=<dir>
 //
 // (<dir>: a folder that holds ArduinoCore-API 1.5.2, whose String the Opta's core brings.)
+// On Linux or WSL only, with glibc: harnessFopen() makes a file that does not behave with
+// fopencookie(), which macOS does not have.
 #include <ctype.h>
 #include <errno.h>
 #include <math.h>
