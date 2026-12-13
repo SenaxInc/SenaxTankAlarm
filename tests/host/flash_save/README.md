@@ -45,9 +45,21 @@ A flash block is usually rated for about 100,000 erases. That figure is the one 
 - for a saved field that its hash does not read and that the test does not name as a reading. The message says what to decide: a field that a restart must not take back (a name, a setting, an alarm state, a time that a decision goes by) goes into the hash, and one that the client's next report brings again goes into the test's list of readings;
 - for a field that a hash reads and that is not saved, and for a reading that a hash reads;
 - when a client's supply voltage or its signal bars are read by the hash other than as "known or not" (their values are readings);
-- when a save function or a hash no longer gets its record the way the test reads it, or hands the record on to another function. The test then has to be taught the new shape.
+- when one of the four functions has a shape the test does not know. The test then has to be taught the new shape.
 
-It cannot tell whether a field was sorted rightly, only that it was sorted. A reading that the test names and the sketch does not save is no fault (`readingEpoch` is pull request 332's).
+The test may not pass because it sees less than is there, so it reads the four functions narrowly. Each is taken apart into its tokens (names, numbers, literals, signs): blanks, line breaks and comments mean nothing, a field named inside a literal is not a field that is used, and `'\0'` is not `'X'`. In each function the test reads the one loop over the records, statement by statement, and it knows only these statements:
+
+- first the line that gets the record (`const SensorRecord &rec = gSensorRecords[i];`), then the line that leaves out a record that is not saved, the same line in both functions of a file;
+- in a hash: `h.text(rec.field);`, `h.number(rec.field);`, `h.flag(rec.field);` and the two "known or not" forms. Only these make a field one that the hash reads: the line that leaves out a record names the client's UID, and that alone does not put the UID in the hash;
+- in a save function: `JsonObject obj = arr.add<JsonObject>();`, then writes, `obj["key"] = <value>;`, and `if (<condition>)`, with or without `else`, around writes. A field is saved when a write's value names it. A field that only a condition names is saved when the condition is that field alone (`if (meta.staleDeletionPending)`) and decides a write: a flag. A condition left behind without its write does not make its field a saved one.
+
+Of a flag only "set or not" reaches the hash or the file. So `h.flag(rec.field);` and a condition alone count only for a field that the record's struct (`struct SensorRecord {`, `struct ClientMetadata {`) declares as a `bool`. A number or a text that is read with `h.flag()` fails the test: it would stay in the list of hashed fields while a change of its value no longer changed the hash.
+
+Anything else in such a loop fails the test: a second line that leaves out records, a `break`, a field read or written another way, a key written twice, a preprocessor line. So does the record's name, the records' array or the loop's index in any other place (a record handed to another function, or reached another way, is out of the test's sight), and a hash that is fed, or left, outside its loop. And so does a function that a compiler may read another way than the test would: with a line that goes on in the next one after a backslash, a carriage return without a line feed, a raw string, a digraph, or a `$`, a backslash or a character outside ASCII in its code.
+
+The test carries its own cases, which run first: a small model of a hash and its save function, and changes to it in one place each. The mistakes among them have to fail with the right words, and the changes that are no mistakes have to pass. So a change to the reading that lets one of these through fails the suite.
+
+What the test does not see: a function that the four call, a macro, another function that writes the same file, a second definition of one of the four that the preprocessor chooses, and what a save function does outside its loop (there it only may not name the record or the records' array). And it cannot tell whether a field was sorted rightly, only that it was sorted. A reading that the test names and the sketch does not save is no fault (`readingEpoch` is pull request 332's).
 
 Each test is built twice, with ASan and UBSan at `-O1` and plain at `-O2`, and all six programs run. The sanitizer build makes a shorter long run of power cuts.
 
