@@ -5,11 +5,16 @@
 
 solar_state_sketch_test.cpp includes the output, so that the test runs the lines the firmware
 runs: the state's file name, the solar-only variables, the functions that load and save the
-state, the four places in setup(), loop(), the configuration handler and updatePowerState()
-that use them, and what a start does first for the files that are saved through a .tmp
+state, the places in setup(), loop(), the configuration handler and updatePowerState() that use
+them, and what a start does first for the files that are saved through a .tmp
 (recoverOrphanedTmpFiles(), with the firmware marker's file name, which its list uses). A piece
 inside a larger function is lifted from its first line to its closing brace and wrapped in a
 function of its own.
+
+loop()'s lines from the daily report to the sunset check are one piece, which runs from the
+first block to the closing brace of the second with every line between them: what the report
+saves depends on which of the two comes first, so the test takes their order from the sketch
+too. The two functions that set the time of the next scheduled report come with it.
 
 Every piece must be found exactly once. If the sketch changes so that one is not, this stops with
 the piece's name, and the lists below are what to bring up to date. A lifted piece that begins to
@@ -49,24 +54,32 @@ FUNCTIONS = [
     'saveSolarStateToFlash',
     'isSensorVoltageGateOpen',
     'checkSolarOnlySunsetProtocol',
+    'scheduleNextDailyReport',
+    'updateDailyScheduleIfNeeded',
 ]
 
 # Pieces of larger functions: (the wrapper's first line, the wrapper's last lines, the text the
-# piece begins with, whether the "else" parts that follow its closing brace belong to it).
+# piece begins with, whether the "else" parts that follow its closing brace belong to it, and,
+# for a piece that runs on to a later block of the same function, the text that block begins
+# with: the piece then ends at that block's closing brace and holds every line between the two).
 BLOCKS = [
     # setup(): a start in solar-only mode.
     ('static void liftedStartBlock() {', '}',
-     'if (isSolarOnlyActive()) {\n    loadSolarStateFromFlash();', True),
+     'if (isSolarOnlyActive()) {\n    loadSolarStateFromFlash();', True, None),
     # loop(): is the daily report due, by the solar-only rule?
     ('static bool liftedReportDueBlock() {\n  bool reportDue = false;', '  return reportDue;\n}',
-     'if (isSolarOnlyActive()) {\n      // Opportunistic reporting', False),
+     'if (isSolarOnlyActive()) {\n      // Opportunistic reporting', False, None),
+    # loop(): the daily report when it is due, then the sunset check, in loop()'s own order.
+    ('static void liftedReportAndSunsetBlock(unsigned long now) {', '}',
+     'if (gPowerState != POWER_STATE_CRITICAL_HIBERNATE) {\n    ensureTimeSync();', False,
+     'if (isSolarOnlyActive() && gSolarOnlyStartupComplete) {\n    checkSolarOnlySunsetProtocol(now);'),
     # applyConfigUpdate(): solar-only switched on or off while the client runs.
     ('static void liftedSolarOnlySwitchedBlock(bool wasEnabled) {', '}',
-     'if (gConfig.solarOnlyConfig.enabled && !wasEnabled) {', True),
+     'if (gConfig.solarOnlyConfig.enabled && !wasEnabled) {', True, None),
     # updatePowerState(): the battery-failure fallback.
     ('static void liftedBatteryFallbackBlock(float voltage) {', '}',
      'if (gConfig.solarOnlyConfig.batteryFailureFallback && !gConfig.solarOnlyConfig.enabled) {',
-     False),
+     False, None),
 ]
 
 
@@ -78,14 +91,11 @@ def fail(what):
     sys.exit(1)
 
 
-def after_brace(text, start):
-    """text[start] is '{': returns the index after the '}' that closes it. Braces in strings,
-    character constants and comments do not count."""
-    assert text[start] == '{'
-    depth = 0
+def braces(text, start, stop):
+    """The braces of text[start:stop], each as (its index, the brace), in their order. Braces in
+    strings, character constants and comments do not count."""
     i = start
-    n = len(text)
-    while i < n:
+    while i < stop:
         c = text[i]
         two = text[i:i + 2]
         if two == '//':
@@ -99,18 +109,35 @@ def after_brace(text, start):
             i += 2
         elif c == '"' or c == "'":
             i += 1
-            while i < n and text[i] != c:
+            while i < stop and text[i] != c:
                 i += 2 if text[i] == '\\' else 1
             i += 1
         else:
-            if c == '{':
-                depth += 1
-            elif c == '}':
-                depth -= 1
-                if depth == 0:
-                    return i + 1
+            if c == '{' or c == '}':
+                yield i, c
             i += 1
+
+
+def after_brace(text, start):
+    """text[start] is '{': returns the index after the '}' that closes it."""
+    assert text[start] == '{'
+    depth = 0
+    for i, c in braces(text, start, len(text)):
+        depth += 1 if c == '{' else -1
+        if depth == 0:
+            return i + 1
     fail('a brace opened at character %d is not closed' % start)
+
+
+def same_block(text, start, stop):
+    """Whether text[start:stop] neither leaves the block it begins in nor ends inside another:
+    what stands at start and what stands at stop are then lines of one block."""
+    depth = 0
+    for _, c in braces(text, start, stop):
+        depth += 1 if c == '{' else -1
+        if depth < 0:
+            return False
+    return depth == 0
 
 
 def only(text, pattern, name, flags=re.M):
@@ -174,7 +201,7 @@ def main():
     for index, body in bodies:
         piece(index, body)
 
-    for first, last, begins, with_else in BLOCKS:
+    for first, last, begins, with_else, through in BLOCKS:
         at = text.find(begins)
         if at < 0 or text.find(begins, at + 1) >= 0:
             fail('the piece that begins "%s": found %d times, not once'
@@ -185,6 +212,22 @@ def main():
             if more is None:
                 break
             end = after_brace(text, more.end() - 1)
+        if through is not None:
+            # The piece runs on to a later block. That block must follow the first one in the
+            # same block of the sketch, so that the lines between the two are whole statements.
+            ends = 'the piece that begins "%s" runs on to the block that begins "%s": ' % (
+                begins.split('\n')[0], through.split('\n')[0])
+            if text.count(through) != 1:
+                fail(ends + 'that block was found %d times, not once' % text.count(through))
+            to = text.find(through, end)
+            if to < 0:
+                fail(ends + 'that block no longer comes after the first one in the sketch. The '
+                     'tests take the order of the two from the sketch '
+                     '(liftedReportAndSunsetBlock() in solar_state_sketch_test.cpp), and their '
+                     'counts of saves go with it')
+            if not same_block(text, end, to):
+                fail(ends + 'the two are no longer lines of the same block of the sketch')
+            end = after_brace(text, text.index('{', to))
         out.append(first)
         piece(at, text[at:end])
         out.append(last)

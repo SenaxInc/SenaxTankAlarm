@@ -6,6 +6,12 @@
 // gives this file the result as solar_state_lifted.inc. The writer, the opener and the recovery
 // of a .tmp are the repository's own (TankAlarm_Platform.h, TankAlarm_StoredFile.h).
 //
+// A pass of loop() is the sketch's too, from the daily report to the sunset check
+// (liftedReportAndSunsetBlock()): the report's save writes the sunset flag as it stands, so how
+// often the flash is written depends on which of the two loop() runs first. An earlier version
+// of this file wrote those few lines out by hand, the sunset check first, and counted a save a
+// day too many for the days whose report goes on the first pass.
+//
 // What these lines must do, and did not:
 //   - save the state where a save can take the file's place. The file was on "/fs", which on the
 //     client is the update partition's FAT volume: its rename() does not replace a file, so only
@@ -27,6 +33,7 @@
 
 #include <errno.h>
 #include <ftw.h>
+#include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -55,6 +62,7 @@ static void *hostRealloc(void *block, size_t size) {
 
 #include "Arduino.h"
 #include "TankAlarm_Battery.h"
+#include "TankAlarm_Config.h"
 #include "TankAlarm_SolarState.h"
 
 static unsigned long gChecks = 0;
@@ -286,6 +294,8 @@ struct HostConfig {
   SolarOnlyConfig solarOnlyConfig;
   VinMonitorConfig vinMonitor;
   char siteName[32];
+  uint8_t reportHour;  // the scheduled daily report, UTC
+  uint8_t reportMinute;
 };
 static HostConfig gConfig;
 
@@ -295,8 +305,13 @@ static bool isStorageAvailable() { return gStorageUp; }
 static char gDeviceUID[48] = "dev:864475040000000";
 #define ALARM_FILE "alarm.qo"
 
-static double gClock = 0.0;  // UTC seconds; 0 = the clock is not set
-static double currentEpoch() { return gClock; }
+static double gClock = 0.0;      // UTC seconds; 0 = the clock is not set
+static bool gClockKnown = true;  // false: the time runs on, and the client has not got it yet
+static double currentEpoch() { return gClockKnown ? gClock : 0.0; }
+// The sketch keeps the time of its last sync with the Notecard, and takes "not 0" for "the clock
+// is set". Here that is the clock itself, and nothing has to fetch the time.
+#define gLastSyncedEpoch currentEpoch()
+static void ensureTimeSync() {}
 static uint32_t noteEpochMinute(double epoch) {
   if (!(epoch > 0.0)) {
     return 0;
@@ -347,6 +362,11 @@ static HostNotecard notecard;
 static const char *JGetString(J *, const char *) { return ""; }
 
 static void performStartupDebounce();
+
+// The daily report itself. loop()'s lines around it are lifted; what it sends is not this
+// suite's subject.
+static int gReportsSent = 0;
+static void sendDailyReport() { ++gReportsSent; }
 
 #include "solar_state_lifted.inc"
 
@@ -432,11 +452,16 @@ static void newBoard(const char *name) {
   gHubSyncs = 0;
   Serial.printed.clear();
   gClock = 0.0;
+  gClockKnown = true;
   gDebounceMs = 30000UL;
   memset(&gConfig, 0, sizeof(gConfig));
   initSolarOnlyConfig(&gConfig.solarOnlyConfig);
   initVinMonitorConfig(&gConfig.vinMonitor);
   strcpy(gConfig.siteName, "North Lease");
+  // 05:00 UTC: with kDawn at 07:00 UTC, a time of night at which a solar-only client is off.
+  gConfig.reportHour = DEFAULT_REPORT_HOUR;
+  gConfig.reportMinute = DEFAULT_REPORT_MINUTE;
+  gReportsSent = 0;
 }
 
 // The state file's text, written here by hand so that it does not lean on the header under test.
@@ -464,28 +489,19 @@ static void powerUp() {
   liftedStartBlock();
 }
 
-// loop()'s report lines, when the rule says the daily report is due. The rule is the sketch's;
-// the few lines that follow it are written out here, because they call into the rest of the
-// sketch (sendDailyReport(), scheduleNextDailyReport()).
-static int gReportsSent = 0;
+// loop()'s lines from the daily report to the sunset check, once, with the clock where it is:
+// the report when it is due, with what loop() does after it (the report time, the save, the next
+// scheduled time), and then the sunset check. All of it is the sketch's, in the sketch's order.
+// Returns whether a daily report went.
 static bool reportIfDue() {
-  if (!liftedReportDueBlock()) {
-    return false;
-  }
-  ++gReportsSent;  // sendDailyReport();
-  gSolarOnlyLastReportEpoch = currentEpoch();
-  if (isSolarOnlyActive()) {
-    saveSolarStateToFlash();
-  }
-  return true;
+  const int before = gReportsSent;
+  liftedReportAndSunsetBlock(millis());
+  return gReportsSent != before;
 }
 
 // One pass of loop(), a minute long, as far as solar-only mode goes.
 static void pass(float vin) {
   gVinVoltage = vin;
-  if (isSolarOnlyActive()) {
-    checkSolarOnlySunsetProtocol(millis());
-  }
   reportIfDue();
   gHostMillis += 60000UL;
   gClock += 60.0;
@@ -1411,20 +1427,28 @@ static void testTheLookBeforeTheOpen() {
 // Days of a solar-only client: what is sent, and how often the flash is written.
 // ---------------------------------------------------------------------------------------------
 
+// The first five passes after a start. With lateClock the client has not got the time yet on the
+// first two: the Notecard answers "time is not yet set" until it has it (syncTimeFromNotecard()),
+// and a solar-only client's Notecard starts when the client does. A report that is due then
+// waits for the third pass.
+static void firstPasses(float vin, bool lateClock) {
+  for (int i = 0; i < 5; ++i) {
+    gClockKnown = !(lateClock && i < 2);
+    pass(vin);
+  }
+  gClockKnown = true;
+}
+
 // From the morning's start to the evening's power loss, with a divider on Vin. Returns the saves.
-static int sunnyDay(double dawn, int extraPowerCycles) {
+static int sunnyDay(double dawn, int extraPowerCycles, bool lateClock) {
   const int before = savesTaken();
   gClock = dawn;
   powerUp();
-  for (int i = 0; i < 5; ++i) {
-    pass(13.4f);
-  }
+  firstPasses(13.4f, lateClock);
   for (int cycle = 0; cycle < extraPowerCycles; ++cycle) {  // a cloud takes the panel's power
     gClock += 1800.0;
     powerUp();
-    for (int i = 0; i < 5; ++i) {
-      pass(13.1f);
-    }
+    firstPasses(13.1f, lateClock);
   }
   gClock = dawn + 11.0 * 3600.0;
   float vin = 10.4f;
@@ -1436,57 +1460,243 @@ static int sunnyDay(double dawn, int extraPowerCycles) {
 }
 
 static void testDaysOfASolarOnlyClient() {
+  // The day's report goes on the first pass after the start: the client has the time, and the
+  // sensors their voltage.
   newBoard("days");
   gConfig.solarOnlyConfig.enabled = true;
   gConfig.vinMonitor.enabled = true;
-  gReportsSent = 0;
 
-  // Five days in a row. Each: the start (boot count), the daily report, the sunset's first
+  // The first day, three saves: the start (boot count), the daily report, the sunset's first
   // sign. The sunset's confirmation finds the state unchanged and writes nothing.
-  for (int day = 0; day < 5; ++day) {
+  CHECK(sunnyDay(kDawn, 0, false) == 3);
+  CHECK(gReportsSent == 1 && notesOfType("solar_sunset") == 1 && gHubSyncs == 1);
+  CHECK(textOf(kState) == stateText(kDawn, 1, false, true));
+
+  // Every day after it, two: the start and the report. loop() sends the report before it checks
+  // for sunset, so the report's save still carries the flag of the evening before, which the
+  // start loaded. The check then drops the flag, in memory only, and at dusk the file already
+  // says what the client sets.
+  for (int day = 1; day < 5; ++day) {
     const double dawn = kDawn + day * kDay;
-    CHECK(sunnyDay(dawn, 0) == 3);
+    CHECK(sunnyDay(dawn, 0, false) == 2);
     CHECK(gReportsSent == day + 1);
     CHECK(notesOfType("solar_sunset") == day + 1);
     CHECK(gHubSyncs == day + 1);
     CHECK(gSolarOnlyBootCount == (uint32_t)(day + 1));
-    // The report went on the morning's first pass, and the evening's flag is in the file.
     CHECK(textOf(kState) == stateText(dawn, (unsigned long)(day + 1), false, true));
   }
 
-  // The morning after, the start finds the sunset flag of the evening before, and the first
-  // pass with Vin back above the sunset voltage drops it, without a save.
-  gClock = kDawn + 5.0 * kDay;
+  // One such morning, pass by pass. The start finds the sunset flag of the evening before.
+  const double sixth = kDawn + 5.0 * kDay;
+  gClock = sixth;
+  powerUp();
+  CHECK(gSolarOnlySunsetActive && gSolarOnlyBootCount == 6);
+  CHECK(textOf(kState) == stateText(sixth - kDay, 6, false, true));
+  const int saves = savesTaken();
+  // The first pass: the report, saved with the flag still up, and then the sunset check, which
+  // takes the flag down without a save.
+  pass(13.4f);
+  CHECK(gReportsSent == 6);
+  CHECK(textOf(kState) == stateText(sixth, 6, false, true));
+  CHECK(!gSolarOnlySunsetActive);
+  pass(13.4f);
+  CHECK(savesTaken() == saves + 1);
+  // So the file says "sunset" all day. A start in daylight (a cloud took the panel's power)
+  // loads that, and its first pass takes the flag down again: one save, the boot count's, and
+  // no sunset is reported.
+  gClock += 1800.0;
+  powerUp();
+  CHECK(gSolarOnlySunsetActive && gSolarOnlyBootCount == 7);
+  pass(13.1f);
+  CHECK(!gSolarOnlySunsetActive);
+  CHECK(textOf(kState) == stateText(sixth, 7, false, true));
+  CHECK(savesTaken() == saves + 2);
+  CHECK(gReportsSent == 6 && notesOfType("solar_sunset") == 5);
+
+  // The report cannot go on the first pass, because the client has not got the time yet. The
+  // sunset check of that pass takes the flag down before the report is saved, the report's save
+  // writes it as down, and at dusk the flag is news again: three saves a day, every day.
+  newBoard("days-late-clock");
+  gConfig.solarOnlyConfig.enabled = true;
+  gConfig.vinMonitor.enabled = true;
+  for (int day = 0; day < 4; ++day) {
+    const double dawn = kDawn + day * kDay;
+    CHECK(sunnyDay(dawn, 0, true) == 3);
+    CHECK(gReportsSent == day + 1);
+    CHECK(notesOfType("solar_sunset") == day + 1);
+    // The report went on the third pass, two minutes after the start.
+    CHECK(textOf(kState) == stateText(dawn + 120.0, (unsigned long)(day + 1), false, true));
+  }
+
+  // The same where the client has the time and the sensors do not have their voltage yet: Vin
+  // is above the sunset voltage (10.0 V) and below the sensor gate's (11.0 V).
+  newBoard("days-gate");
+  gConfig.solarOnlyConfig.enabled = true;
+  gConfig.vinMonitor.enabled = true;
+  CHECK(sunnyDay(kDawn, 0, false) == 3);
+  gClock = kDawn + kDay;
   powerUp();
   CHECK(gSolarOnlySunsetActive);
-  const int saves = savesTaken();
-  gVinVoltage = 13.4f;
-  checkSolarOnlySunsetProtocol(millis());
-  CHECK(!gSolarOnlySunsetActive);
-  CHECK(savesTaken() == saves);
-  CHECK(notesOfType("solar_sunset") == 5);
+  const int atStart = savesTaken();
+  pass(10.5f);
+  CHECK(gReportsSent == 1 && !gSolarOnlySunsetActive && savesTaken() == atStart);
+  pass(13.4f);
+  CHECK(gReportsSent == 2);
+  CHECK(textOf(kState) == stateText(kDawn + kDay + 60.0, 2, false, false));
+  CHECK(savesTaken() == atStart + 1);
+  pass(9.9f);  // dusk
+  CHECK(gSolarOnlySunsetActive);
+  CHECK(textOf(kState) == stateText(kDawn + kDay + 60.0, 2, false, true));
+  CHECK(savesTaken() == atStart + 2);
 
   // A day of passing clouds: three more starts, each one save, and still one daily report.
   // (With the file stuck at its first save, every one of these starts sent a daily report.)
   newBoard("clouds");
   gConfig.solarOnlyConfig.enabled = true;
   gConfig.vinMonitor.enabled = true;
-  gReportsSent = 0;
-  CHECK(sunnyDay(kDawn, 0) == 3);
-  CHECK(sunnyDay(kDawn + kDay, 3) == 6);
+  CHECK(sunnyDay(kDawn, 0, false) == 3);
+  CHECK(sunnyDay(kDawn + kDay, 3, false) == 5);
   CHECK(gReportsSent == 2);
   CHECK(gSolarOnlyBootCount == 5);
   CHECK(notesOfType("solar_sunset") == 2);
+  CHECK(textOf(kState) == stateText(kDawn + kDay, 5, false, true));
+  // And where every start has to wait for the time: the report's save, the three starts' and
+  // the sunset's.
+  newBoard("clouds-late-clock");
+  gConfig.solarOnlyConfig.enabled = true;
+  gConfig.vinMonitor.enabled = true;
+  CHECK(sunnyDay(kDawn, 0, true) == 3);
+  CHECK(sunnyDay(kDawn + kDay, 3, true) == 6);
+  CHECK(gReportsSent == 2);
+  CHECK(gSolarOnlyBootCount == 5);
+  CHECK(notesOfType("solar_sunset") == 2);
+  CHECK(textOf(kState) == stateText(kDawn + kDay + 120.0, 5, false, true));
 
-  // Without a divider on Vin there is no sunset protocol: the start and the report, two saves.
+  // Without a divider on Vin there is no sunset protocol: the start and the report, two saves,
+  // whenever the report goes.
   newBoard("no-divider");
   gConfig.solarOnlyConfig.enabled = true;
   gConfig.vinMonitor.enabled = false;
-  gReportsSent = 0;
-  CHECK(sunnyDay(kDawn, 0) == 2);
-  CHECK(sunnyDay(kDawn + kDay, 0) == 2);
-  CHECK(gReportsSent == 2 && gNotes.empty());
-  CHECK(textOf(kState) == stateText(kDawn + kDay, 2, false, false));
+  CHECK(sunnyDay(kDawn, 0, false) == 2);
+  CHECK(sunnyDay(kDawn + kDay, 0, false) == 2);
+  CHECK(sunnyDay(kDawn + 2.0 * kDay, 0, true) == 2);
+  CHECK(gReportsSent == 3 && gNotes.empty());
+  CHECK(textOf(kState) == stateText(kDawn + 2.0 * kDay + 120.0, 3, false, false));
+}
+
+// What loop() leaves out of a pass: the daily report while the client is in CRITICAL_HIBERNATE,
+// and both the report and the sunset check until the start's debounce is over.
+static void testWhatAPassLeavesOut() {
+  newBoard("left-out");
+  gConfig.solarOnlyConfig.enabled = true;
+  gConfig.vinMonitor.enabled = true;
+  gClock = kDawn;
+  powerUp();
+  CHECK(textOf(kState) == stateText(0, 1, false, false));
+
+  // CRITICAL_HIBERNATE: the report is due and is not sent. The sunset check runs all the same.
+  gPowerState = POWER_STATE_CRITICAL_HIBERNATE;
+  pass(13.4f);
+  CHECK(liftedReportDueBlock() && gReportsSent == 0);
+  CHECK(gNextDailyReportEpoch == 0.0);
+  pass(9.9f);
+  CHECK(gSolarOnlySunsetActive && gReportsSent == 0);
+  CHECK(textOf(kState) == stateText(0, 1, false, true));
+  // Out of it again, the report goes on the next pass.
+  gPowerState = POWER_STATE_ECO;
+  pass(13.4f);
+  CHECK(gReportsSent == 1 && !gSolarOnlySunsetActive);
+  CHECK(textOf(kState) == stateText(kDawn + 120.0, 1, false, true));
+
+  // The debounce is not over (setup() ends it before loop() runs, so this is the sketch's own
+  // caution): neither the report nor the sunset check.
+  gClock = kDawn + kDay;
+  powerUp();
+  gSolarOnlyStartupComplete = false;
+  const int saves = savesTaken();
+  pass(13.4f);
+  // The flag that the start loaded is still up, and no Vin has been looked at.
+  CHECK(gSolarOnlySunsetActive && gSolarOnlyLastVin == 0.0f);
+  pass(9.9f);
+  pass(9.8f);
+  CHECK(gReportsSent == 1 && gSolarOnlySunsetActive && savesTaken() == saves);
+  CHECK(gSolarOnlyLastVin == 0.0f);
+  gSolarOnlyStartupComplete = true;
+  pass(13.4f);
+  CHECK(gReportsSent == 2 && !gSolarOnlySunsetActive && savesTaken() == saves + 1);
+
+  // A client on a battery has no sunset protocol, whatever its Vin does.
+  newBoard("left-out-battery");
+  gConfig.vinMonitor.enabled = true;
+  gClock = kDawn;
+  powerUp();
+  board::clearCounts();
+  pass(13.4f);
+  pass(9.9f);
+  pass(9.8f);
+  pass(9.7f);
+  pass(9.6f);
+  CHECK(!gSolarOnlySunsetActive && gSolarOnlyLastVin == 0.0f);
+  CHECK(gNotes.empty() && gHubSyncs == 0 && gReportsSent == 0);
+  CHECK(board::counts[board::kCfg].calls() == 0);
+}
+
+// The scheduled report time, which the solar-only rule honours beside its own twenty hours. The
+// lines that set it are the sketch's: after a report, the next one is a day on.
+static void testTheScheduledTime() {
+  newBoard("schedule");
+  gConfig.solarOnlyConfig.enabled = true;
+  gConfig.reportHour = 12;  // 12:00 UTC, five hours after this test's dawn
+  gConfig.reportMinute = 30;
+  const double scheduled = kDawn + 5.5 * 3600.0;
+  // The last report went ten hours before this start: the twenty hours' rule asks for none
+  // until well after the scheduled time.
+  put(kState, stateText(kDawn - 10.0 * 3600.0, 3, false, false));
+  gClock = kDawn;
+  powerUp();
+  CHECK(!reportIfDue());
+  CHECK(gNextDailyReportEpoch == scheduled);
+  gClock = scheduled - 60.0;
+  CHECK(!reportIfDue());
+  // At its time it goes, once, and the next is a day on.
+  gClock = scheduled;
+  CHECK(reportIfDue());
+  CHECK(gNextDailyReportEpoch == scheduled + kDay);
+  CHECK(textOf(kState) == stateText(scheduled, 4, false, false));
+  gClock = scheduled + 60.0;
+  CHECK(!reportIfDue());
+  CHECK(gReportsSent == 1 && savesTaken() == 2);
+
+  // A client that has not got the time has no scheduled time either, and sets one when it has.
+  newBoard("schedule-no-clock");
+  gConfig.solarOnlyConfig.enabled = true;
+  gClock = kDawn;
+  gClockKnown = false;
+  powerUp();
+  CHECK(!reportIfDue());
+  CHECK(gNextDailyReportEpoch == 0.0);
+  gClockKnown = true;
+  CHECK(reportIfDue());
+  // 05:00 UTC, the default: the next one is twenty-two hours after this test's dawn.
+  CHECK(gNextDailyReportEpoch == kDawn + 22.0 * 3600.0);
+
+  // A client on a battery reports at its scheduled time. loop() notes the time of the report
+  // there too, and writes no solar state for it.
+  newBoard("schedule-battery");
+  gConfig.reportHour = 12;
+  gConfig.reportMinute = 30;
+  gClock = kDawn;
+  powerUp();
+  board::clearCounts();
+  CHECK(!reportIfDue());
+  CHECK(gNextDailyReportEpoch == scheduled);
+  gClock = scheduled;
+  CHECK(reportIfDue());
+  CHECK(gSolarOnlyLastReportEpoch == scheduled);
+  CHECK(gNextDailyReportEpoch == scheduled + kDay);
+  CHECK(!reportIfDue());
+  CHECK(board::counts[board::kCfg].calls() == 0);
+  CHECK(!exists(kState));
 }
 
 // A restart inside the sunset's confirmation time finds the flag and goes on from it: the
@@ -1570,6 +1780,8 @@ int main(int argc, char **argv) {
   testAStateLeftInItsTmp();
   testTheLookBeforeTheOpen();
   testDaysOfASolarOnlyClient();
+  testWhatAPassLeavesOut();
+  testTheScheduledTime();
   testARestartAtSunset();
   testAStoredTimeAheadOfTheClock();
 

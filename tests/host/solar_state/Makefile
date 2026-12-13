@@ -52,7 +52,7 @@ SKETCH_SRC      := $(SUITE_DIR)/solar_state_sketch_test.cpp
 SKETCH_CPPFLAGS  = $(CPPFLAGS) -I$(SUITE_DIR)/stub -I$(BUILD_DIR) -I$(COMMON_DIR)
 SKETCH_DEPS     := $(SKETCH_SRC) $(LIFTED) $(HEADER) $(SUITE_DIR)/stub/Arduino.h \
                    $(COMMON_DIR)/TankAlarm_Platform.h $(COMMON_DIR)/TankAlarm_StoredFile.h \
-                   $(COMMON_DIR)/TankAlarm_Battery.h
+                   $(COMMON_DIR)/TankAlarm_Battery.h $(COMMON_DIR)/TankAlarm_Config.h
 
 TEST_SAN        := $(BUILD_DIR)/solar_state_test_san
 TEST_O2         := $(BUILD_DIR)/solar_state_test_o2
