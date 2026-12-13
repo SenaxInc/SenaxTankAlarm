@@ -3100,9 +3100,13 @@ struct BatterySite {
   bool hungry;
   float useWh;
   uint16_t lastChanges;
+  // The link is down for 25 minutes of each half hour from 10:00 to 14:00 UTC (no poll succeeds):
+  // see testEnergyOfHalfHoursInPart(). The use is a steady draw, of which the report has what the
+  // polls covered.
+  bool gaps;
 
   BatterySite(const Settings &s, bool takesAll, float use)
-      : rig(kMidnight + 5 * kHourSec), settings(s), hungry(takesAll), useWh(use), lastChanges(0) {
+      : rig(kMidnight + 5 * kHourSec), settings(s), hungry(takesAll), useWh(use), lastChanges(0), gaps(false) {
     memset(&panel, 0, sizeof(panel));
     rig.start(kNight);
   }
@@ -3123,6 +3127,11 @@ struct BatterySite {
   void day() {
     for (uint32_t i = 0; i < 1440; ++i) {
       const uint32_t minute = ((rig.epoch - kMidnight) / 60U) % 1440U;
+      if (gaps && minute >= 600 && minute < 840 && minute % 30 >= 6) {
+        rig.nowMs += 60000UL;
+        rig.epoch += 60U;
+        continue;
+      }
       rig.after(60, at(minute));
     }
     JsonDocument note;
@@ -3130,7 +3139,7 @@ struct BatterySite {
     writeDay(rig.watch.today(), rig.watch.alert(), rig.watch.darkSec(), out);
     writeProfile(rig.watch.slots(), out);
     if (useWh >= 0.0f) {
-      out["use"] = tenths(useWh);
+      out["use"] = tenths(gaps ? useWh * (float)rig.watch.today().seenSec / 86400.0f : useWh);
     }
     rig.watch.finishDay(rig.nowMs);
     char wire[400];
@@ -3181,6 +3190,36 @@ static void testBatteryEndToEnd() {
   CHECK(margin.lastChanges == CHANGE_MARGIN_BEGAN && margin.panel.verdicts == VERDICT_MARGIN);
   const Reading r = readDays(margin.panel.strip, 0);
   CHECK(r.harvestDays == 3 && r.sunnyDays == 3 && marginOf(margin.panel) < MARGIN_TENTHS);
+}
+
+// A panel that keeps up, with polls that miss most of each half hour through the middle of the day.
+// The hungry battery of testBatteryEndToEnd()'s margin site against 100 Wh a day, 110 with the
+// charger's own: a sunny day puts in 3.0 days' worth, over the line. With the gaps of
+// testEnergyOfHalfHoursInPart() polls cover 1240 minutes of each day, and 5 or 6 of each half hour
+// from 10:00 to 14:00: the days are whole, judged and harvest days all the same. Counted only where
+// polls covered them, their energy would be half the panel's, and the margin would be said on the
+// third day. Each half hour counts whole at the power its polls read (profileOf()), and the use is
+// per 24 hours covered (usePerDay()), so the site reads as the one without gaps.
+static void testMarginWithMiddayGaps() {
+  BatterySite whole(settingsOf(0, 75, BATTERY_TYPE_AGM, 12), true, 100.0f);
+  BatterySite gappy(settingsOf(0, 75, BATTERY_TYPE_AGM, 12), true, 100.0f);
+  gappy.gaps = true;
+  for (int day = 0; day < 7; ++day) {
+    whole.day();
+    gappy.day();
+    CHECK(whole.lastChanges == 0 && gappy.lastChanges == 0);
+    CHECK(gappy.panel.strip.newest()->seenMin == 1240 && whole.panel.strip.newest()->seenMin == 1440);
+  }
+  CHECK(whole.panel.verdicts == 0 && gappy.panel.verdicts == 0 && gappy.panel.owed == 0);
+  const Reading w = readDays(whole.panel.strip, 0);
+  const Reading g = readDays(gappy.panel.strip, 0);
+  CHECK(w.sunnyDays == 7 && w.harvestDays == 7 && g.sunnyDays == 7 && g.harvestDays == 7);
+  // The same harvest within 1% (the polls of a half hour in part read its start), and the same use.
+  const uint32_t wh = harvestOf(w);
+  const uint32_t gh = harvestOf(g);
+  CHECK(wh >= 320 && wh <= 340 && gh * 100UL >= wh * 99UL && gh * 100UL <= wh * 101UL);
+  CHECK(siteUse(whole.panel) == 110 && siteUse(gappy.panel) == 110);
+  CHECK(marginOf(whole.panel) >= 29 && marginOf(gappy.panel) >= 29);
 }
 
 // A site at the low voltage disconnect, from the client's polls to the server's verdicts, with the

@@ -2811,7 +2811,8 @@ static void testNoteWithoutMemory() {
   // takes its memory in pools of slots, so the block runs out of memory only where it reaches
   // from one pool into the next: the document is padded to every length around that.
   // The profile goes with the figures (the clock stands still here: the 29 minutes of polls lie
-  // across 16:00, and the half hour before it is the one of them that is held). Its text is
+  // across 16:00, and the half hour before it is the one of them that is held: it counts whole in
+  // the energy, at the power that its polls read, 19.8 Wh). Its text is
   // copied into the document, which takes memory of its own: where the figures had theirs and
   // the profile did not, the figures go out again with it. The heap allows a few more allocations
   // at each turn, so that every one of them is the one that fails somewhere.
@@ -2819,7 +2820,7 @@ static void testNoteWithoutMemory() {
   wipeFlash();
   polls(kMin, kMin, 30, kSunB, kSunP, kSunA);
   int wholeBlocks = 0, heldOver = 0, profileOnly = 0;
-  const std::string panelWhole = ",\"panel\":{\"seen\":29,\"sun\":29,\"vMax\":18.4,\"wMax\":39.6,\"wh\":9.6,\"pk\":39.6,"
+  const std::string panelWhole = ",\"panel\":{\"seen\":29,\"sun\":29,\"vMax\":18.4,\"wMax\":39.6,\"wh\":19.8,\"pk\":39.6,"
                                  "\"prof\":\"-------------------------------9----------------\"}}}";
   for (int allow = 0; allow <= 3; ++allow) {
     for (int pad = 0; pad <= ARDUINOJSON_POOL_CAPACITY + 8; ++pad) {
@@ -7076,8 +7077,10 @@ static void testHalfHoursOfPolls() {
     CHECK_NUM(sl.seenSec[31], 0);
     CHECK_NUM(sl.seenSec[35], 0);
   }
+  // The energy counts each of the three half hours whole, at the power that its polls read: 39.6 W
+  // for an hour and a half, 59.4 Wh, though polls covered 28.5 minutes of the first.
   CHECK_TEXT(daily(true), "{\"c\":\"dev:860000000000001\",\"solar\":{\"commOk\":1,\"panel\":{\"seen\":89,\"sun\":89,\"vMax\":18.4,"
-                          "\"wMax\":39.6,\"wh\":58.4,\"pk\":39.6,\"prof\":\"--------------------------------999-------------\"}}}");
+                          "\"wMax\":39.6,\"wh\":59.4,\"pk\":39.6,\"prof\":\"--------------------------------999-------------\"}}}");
   // The flash copy has them: the hand, and the seconds, the seconds of sun and the watt-seconds
   // of each half hour, the one that is on last.
   CHECK(savePanelDay());

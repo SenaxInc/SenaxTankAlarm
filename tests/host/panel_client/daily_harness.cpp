@@ -574,7 +574,7 @@ static void testNoMonitors() {
     CHECK_TEXT(gNotes[0].json,
                "{\"c\":\"dev:860000000000001\",\"s\":\"Silas\",\"t\":1796486400,\"p\":0,\"m\":false,\"v\":12.6,\"vs\":\"mppt\","
                "\"solar\":{\"commOk\":1,\"scInit\":1,\"bv\":12.6,\"av\":0.3,\"ic\":0,\"bvMin\":12.6,\"bvMax\":13.2,"
-               "\"panel\":{\"seen\":1439,\"sun\":599,\"vMax\":18.4,\"wMax\":39.6,\"wh\":395.3,\"pk\":39.6,"
+               "\"panel\":{\"seen\":1439,\"sun\":599,\"vMax\":18.4,\"wMax\":39.6,\"wh\":395.7,\"pk\":39.6,"
                "\"prof\":\"9999............................9999999999999999\"}},"
                "\"sig\":{\"bars\":3,\"rssi\":-71,\"rsrp\":-99,\"rsrq\":-11,\"rat\":\"lte\"},\"alarms\":[],\"sensors\":[],"
                "\"_sv\":1,\"fv\":\"2.2.16\"}");
@@ -628,7 +628,7 @@ static void testOneMonitor() {
     CHECK_TEXT(gNotes[0].json,
                "{\"c\":\"dev:860000000000001\",\"s\":\"Silas\",\"t\":1796486400,\"p\":0,\"m\":false,\"v\":12.6,\"vs\":\"mppt\","
                "\"solar\":{\"commOk\":1,\"scInit\":1,\"bv\":12.6,\"av\":0.3,\"ic\":0,\"bvMin\":12.6,\"bvMax\":13.2,"
-               "\"panel\":{\"seen\":1439,\"sun\":599,\"vMax\":18.4,\"wMax\":39.6,\"wh\":395.3,\"pk\":39.6,"
+               "\"panel\":{\"seen\":1439,\"sun\":599,\"vMax\":18.4,\"wMax\":39.6,\"wh\":395.7,\"pk\":39.6,"
                "\"prof\":\"9999............................9999999999999999\"}},"
                "\"sig\":{\"bars\":3,\"rssi\":-71,\"rsrp\":-99,\"rsrq\":-11,\"rat\":\"lte\"},\"alarms\":[],"
                "\"sensors\":[{\"n\":\"Tank 1\",\"k\":1,\"ot\":\"tank\",\"st\":\"analog\",\"vt\":2.5,\"lvl\":40,\"cap\":96,\"t\":1796399880}],"
@@ -660,7 +660,7 @@ static void testUseInTheReport() {
     CHECK_TEXT(gNotes[0].json,
                "{\"c\":\"dev:860000000000001\",\"s\":\"Silas\",\"t\":1796486400,\"p\":0,\"m\":false,\"v\":12.6,\"vs\":\"mppt\","
                "\"solar\":{\"commOk\":1,\"scInit\":1,\"bv\":12.6,\"av\":0.3,\"ic\":0,\"bvMin\":12.6,\"bvMax\":13.2,"
-               "\"panel\":{\"seen\":1439,\"sun\":599,\"vMax\":18.4,\"wMax\":39.6,\"use\":30.8,\"wh\":395.3,\"pk\":39.6,"
+               "\"panel\":{\"seen\":1439,\"sun\":599,\"vMax\":18.4,\"wMax\":39.6,\"use\":30.8,\"wh\":395.7,\"pk\":39.6,"
                "\"prof\":\"9999............................9999999999999999\"}},"
                "\"sig\":{\"bars\":3,\"rssi\":-71,\"rsrp\":-99,\"rsrq\":-11,\"rat\":\"lte\"},\"alarms\":[],"
                "\"sensors\":[{\"n\":\"Tank 1\",\"k\":1,\"ot\":\"tank\",\"st\":\"analog\",\"vt\":2.5,\"lvl\":40,\"cap\":96,\"t\":1796399880}],"
@@ -2093,12 +2093,14 @@ static void testProfileOfADayHeldOver() {
   printf("== the profile in the report that carries a day held over\n");
   // With all its memory, day A's report has day A's profile: sun from 16:00 to 18:00, and no
   // sun in the 22 hours after (16:00 to 16:30 lacks the half minute before its first poll's).
-  // 7140 s of sun at 39.6 W are 78.5 Wh.
+  // The energy counts each half hour with sun whole, at the power that its polls read: the one
+  // from 16:00 for all of its 1800 s, and the one to 18:00 for the 1770 s of its 1800 that had
+  // sun. 7170 s at 39.6 W are 78.9 Wh.
   wipeFlash();
   start(1, true);
   day(kMin, 120);
   reportPass(true);
-  const std::string kDayA = "{\"seen\":1439,\"sun\":119,\"vMax\":18.4,\"wMax\":39.6,\"wh\":78.5,\"pk\":39.6,"
+  const std::string kDayA = "{\"seen\":1439,\"sun\":119,\"vMax\":18.4,\"wMax\":39.6,\"wh\":78.9,\"pk\":39.6,"
                             "\"prof\":\"................................9999............\"}";
   CHECK_NUM(gNotes.size(), 1);
   if (!gNotes.empty()) {
@@ -2142,7 +2144,7 @@ static void testProfileOfADayHeldOver() {
       if (!gNotes.empty()) {
         std::string panel, alarms;
         actedOn(gNotes[0].json, panel, alarms);
-        CHECK_TEXT(panel, "{\"seen\":1454,\"sun\":119,\"vMax\":18.4,\"wMax\":39.6,\"wh\":78.5,\"pk\":39.6,"
+        CHECK_TEXT(panel, "{\"seen\":1454,\"sun\":119,\"vMax\":18.4,\"wMax\":39.6,\"wh\":78.9,\"pk\":39.6,"
                           "\"prof\":\"................................9999............\"}");
       }
       CHECK(!checkSync());
@@ -2774,11 +2776,12 @@ static void testReportTriedAgain() {
   if (gNotes.size() == 1) {
     CHECK_TEXT(gNotes[0].file, DAILY_FILE);
     CHECK(gNotes[0].sync);
-    // The report of 17:30, with the panel's 89 minutes and the list of alarms.
+    // The report of 17:30, with the panel's 89 minutes and the list of alarms. Its energy counts
+    // the three half hours of sun whole, at the power that their polls read: 59.4 Wh.
     CHECK_TEXT(gNotes[0].json,
                "{\"c\":\"dev:860000000000001\",\"s\":\"Silas\",\"t\":1796405400,\"p\":0,\"m\":false,\"v\":13.2,\"vs\":\"mppt\","
                "\"solar\":{\"commOk\":1,\"scInit\":1,\"bv\":13.2,\"av\":18.4,\"ic\":3,\"bvMin\":13.2,\"bvMax\":13.2,"
-               "\"panel\":{\"seen\":89,\"sun\":89,\"vMax\":18.4,\"wMax\":39.6,\"wh\":58.7,\"pk\":39.6,"
+               "\"panel\":{\"seen\":89,\"sun\":89,\"vMax\":18.4,\"wMax\":39.6,\"wh\":59.4,\"pk\":39.6,"
                "\"prof\":\"--------------------------------999-------------\"}},"
                "\"sig\":{\"bars\":3,\"rssi\":-71,\"rsrp\":-99,\"rsrq\":-11,\"rat\":\"lte\"},"
                "\"alarms\":[{\"k\":1,\"hi\":true,\"lo\":false}],"
