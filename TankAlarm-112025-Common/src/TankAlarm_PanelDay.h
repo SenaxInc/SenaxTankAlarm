@@ -1062,7 +1062,9 @@ inline void writeDay(const Day &day, bool alert, uint32_t darkSec, JsonObject ou
 
 // The last 24 hours by the half hour (the SLOTS half hours before the one that is on), next to
 // the day's figures in "panel":
-//   wh    the energy that went into the battery, Wh (of the polls with sun on the panel)
+//   wh    the energy that went into the battery, Wh: a half hour with sun counts whole, at the
+//         mean power of its polls (as its level does), so that polls that missed part of it take
+//         nothing from the day; any other half hour as its polls with sun on the panel read it
 //   pk    the best half hour's mean power, W
 //   prof  SLOTS characters, one for each half hour of the UTC day, the first for 00:00 to 00:30:
 //           '-'         not known: polls covered less than SLOT_MIN_SEC of it
@@ -1076,7 +1078,7 @@ static const char PROFILE_UNKNOWN = '-';
 static const char PROFILE_NO_SUN = '.';
 
 // The profile's characters into `prof` (SLOTS + 1 characters hold them), with the best half
-// hour's mean power and the energy. False when no half hour is known.
+// hour's mean power and the energy ("wh"). False when no half hour is known.
 inline bool profileOf(const Slots &slots, char *prof, float *peakW, float *wattHours) {
   float mean[SLOTS];
   float peak = 0.0f;
@@ -1089,7 +1091,10 @@ inline bool profileOf(const Slots &slots, char *prof, float *peakW, float *wattH
     prof[i] = known ? PROFILE_NO_SUN : PROFILE_UNKNOWN;
     any = any || known;
     if (slots.wattSec[i] > 0.0f) {
-      energy += (double)slots.wattSec[i];
+      // A half hour with sun at its mean power for all of SLOT_SEC: one that polls covered for 5
+      // minutes counts as much as one they covered whole, where the power was the same.
+      energy += sun ? (double)slots.wattSec[i] * (double)SLOT_SEC / (double)slots.seenSec[i]
+                    : (double)slots.wattSec[i];
     }
     if (sun) {
       mean[i] = slots.wattSec[i] > 0.0f ? slots.wattSec[i] / (float)slots.seenSec[i] : 0.0f;
@@ -1486,7 +1491,8 @@ struct DayMark {
   // The day's profile, as its daily report carried it (setProfile()). All three are zero for a
   // day whose report had none: one of a client without profiles, or whose clock was not set.
   uint16_t peakWTenths;     // the best half hour's mean power, in tenths of a watt (capped at 0xFFFF)
-  uint16_t wattHours;       // the energy into the battery, Wh (capped at 0xFFFF)
+  uint16_t wattHours;       // the energy into the battery, Wh: each half hour with sun whole
+                            // (profileOf()); capped at 0xFFFF
   // What the charger's LOAD output gave in the day, Wh, as its daily report carried it ("use",
   // readDay()): capped at 0xFFFF, and 1 at the least, so that 0 is a day without the figure.
   uint16_t useWh;
@@ -2208,17 +2214,19 @@ static const uint8_t NOTCH_HOLD_PERCENT = 70;
 // third on they share one, the highest of theirs. No simulated season held more than three at
 // once; each takes two bytes of a client's panel on the server.
 static const uint8_t SHADE_SHOULDERS = 3;
-// For the battery's rules (the margin, judgeBattery()): a sunny day is a whole day of the two
-// weeks up to the newest (USUAL_WINDOW_SEC) that was read (daysRead()) and judged, whose best half
-// hour is this share of the best of the days read, and, when a label is entered, WEAK_PERCENT of
-// the label or more: a panel under that is the weak verdict's to report, and with a label an
-// overcast fortnight has no sunny day. The margin gives way to weak (judgeBattery()), so the two
-// are never said together. A harvest day is a sunny day on which the battery took all the panel
-// gave from morning to evening, so that its energy is the panel's whole day. A battery that is
-// full by early afternoon cuts a sunny day's energy back to what it needed. A report that comes
-// less than PROFILE_APART_SEC after a day is read in that day's place and is not judged, as it
-// covers less than JUDGED_SEEN_MIN: the sun that the two carry is then no sunny day. A day less,
-// and never one counted twice.
+// For the battery's rules (the margin, judgeBattery()): a sunny day is a whole day of the two weeks
+// up to the newest (USUAL_WINDOW_SEC) that was read (daysRead()) and judged, whose best half hour
+// is this share of the best of the days read, and, when a label is entered, WEAK_PERCENT of the
+// label or more: a panel under that is the weak verdict's to report, and with a label an overcast
+// fortnight has no sunny day. The margin gives way to weak (judgeBattery()), so the two are never
+// said together. A harvest day is a sunny day on which the battery took all the panel gave from
+// morning to evening, so that its energy is the panel's whole day: each half hour with sun counts
+// whole in it, at the power that its polls read (profileOf()), so that polls missed through a link
+// that fails now and then take nothing from it, as they take nothing from the site's use, which is
+// per 24 hours covered (usePerDay()). A battery that is full by early afternoon cuts a sunny day's
+// energy back to what it needed. A report that comes less than PROFILE_APART_SEC after a day is
+// read in that day's place and is not judged, as it covers less than JUDGED_SEEN_MIN: the sun that
+// the two carry is then no sunny day. A day less, and never one counted twice.
 static const uint8_t SUNNY_PERCENT = 90;
 // The panel's harvest is read with this many harvest days, when they make up at least half of
 // the sunny days: where the battery fills on most sunny days the site has a surplus.

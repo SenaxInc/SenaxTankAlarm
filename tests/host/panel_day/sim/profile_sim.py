@@ -108,12 +108,16 @@ def simulate(g_peak, cloud, t_min, t_max, soc0, sunrise, sunset, load_a=0.10, de
 
 SLOT_MIN_SEC = 300     # a half hour is known with this much of it covered by polls, and has sun
                        # with this much sun
+SLOT_SEC = 1800
 
 
 def profile(polls):
     """What the client reports of the last 24 hours (panelday::writeProfile()): the best half hour's
-    mean power, the energy (of the polls with sun), and 48 characters by UTC half hour: '-' not known, '.' no sun, '0' to
-    '9' sun, the half hour's mean power in tenths of the best half hour's."""
+    mean power, the energy, and 48 characters by UTC half hour: '-' not known, '.' no sun, '0' to
+    '9' sun, the half hour's mean power in tenths of the best half hour's. The energy is counted as
+    panelday::profileOf() counts it: a half hour with sun whole, at its polls' mean power, so that
+    polls that missed part of it (a client that was off, or cut off by the low-voltage disconnect)
+    take nothing from the day; any other half hour as its polls with sun read it."""
     energy = [0.0] * 48
     seen = [0] * 48
     sun = [0] * 48
@@ -136,7 +140,8 @@ def profile(polls):
             chars.append('.')
         else:
             chars.append(str(min(9, int(10.0 * mean[b] / best)) if best > 0 else 0))
-    return best, sum(energy) / 3600.0, ''.join(chars)
+    wh = sum(mean[b] * SLOT_SEC if sunny[b] else energy[b] for b in range(48)) / 3600.0
+    return best, wh, ''.join(chars)
 
 
 if __name__ == '__main__':

@@ -9305,6 +9305,64 @@ static void testAPollStandsForTheTimeBeforeIt() {
   CHECK_TEXT(far.profile(), "999999999999999999999999999999999999999999999999");
 }
 
+// The day of testHalfHoursOfADay() with the link down for 25 minutes of each half hour from 10:00
+// to 14:00 UTC (no poll succeeds). The poll that comes back after each gap stands for no time, so
+// polls cover 6 minutes of the first of those half hours, 5 of each other, and 29 of the half hour
+// from 14:00: 1240 minutes of the day, which is enough to judge it. Each half hour is still known
+// and has sun, so the profile is the whole day's. In the energy each half hour with sun counts
+// whole, at the power that its polls read: 326.4 Wh, as for the whole day, where the polls alone
+// read 217.6 Wh. A panel's harvest for the margin is such a day's energy (Reading::harvestWh), and
+// the site's use is taken per 24 hours covered (usePerDay()): neither may be short by what the
+// polls missed, or the margin would be said of a panel that keeps up (testMarginWithMiddayGaps()).
+static void testEnergyOfHalfHoursInPart() {
+  ClockRig rig(kMidnight);
+  rig.start(kNight);
+  for (uint32_t minute = 0; minute < 1440; ++minute) {
+    if (minute >= 600 && minute < 840 && minute % 30 >= 6) {
+      rig.nowMs += 60000UL;  // the link is down: no poll
+      rig.epoch += 60U;
+      continue;
+    }
+    rig.after(60, healthyDay(minute));
+  }
+  // The day's sun has a second more for each of the 8 polls that came back after a gap: sun at a
+  // poll is a second of sun at the least.
+  CHECK(rig.watch.today().seenSec == 1240UL * 60UL && rig.watch.today().sunSec == 400UL * 60UL + 8UL);
+  CHECK(rig.seen(20) == 360 && rig.sun(20) == 360);
+  for (uint32_t half = 21; half < 28; ++half) {
+    CHECK(rig.seen(half) == 300 && rig.sun(half) == 300);
+  }
+  CHECK(rig.seen(28) == 1740 && rig.sun(28) == 1740);
+  CHECK(rig.seen(19) == 1800 && rig.seen(29) == 1800);
+  CHECK_TEXT(rig.profile(), "..............99999999999999999999..............");
+  char prof[SLOTS + 1];
+  float peakW = 0.0f;
+  float wattHours = 0.0f;
+  CHECK(profileOf(rig.slots(), prof, &peakW, &wattHours));
+  CHECK(near(peakW, 13.6 * 2.4, 1e-3));
+  CHECK(near(wattHours, 10.0 * 13.6 * 2.4, 0.01));
+  JsonDocument doc;
+  CHECK(writeProfile(rig.slots(), doc.to<JsonObject>()));
+  char json[160];
+  serializeJson(doc, json, sizeof(json));
+  CHECK_TEXT(json, "{\"wh\":326.4,\"pk\":32.6,\"prof\":\"..............99999999999999999999..............\"}");
+  // A half hour with sun and no power counts for nothing, however little of it polls covered; one
+  // with sun counts for 30 minutes at its mean power, whether polls covered 5 minutes of it or,
+  // after the clock was set back by 10 minutes, 40.
+  Slots sl;
+  memset(&sl, 0, sizeof(sl));
+  sl.seenSec[0] = 300;
+  sl.sunSec[0] = 300;
+  sl.seenSec[1] = 300;
+  sl.sunSec[1] = 300;
+  sl.wattSec[1] = 32.64f * 300.0f;
+  sl.seenSec[2] = 2400;
+  sl.sunSec[2] = 2400;
+  sl.wattSec[2] = 32.64f * 2400.0f;
+  CHECK(profileOf(sl, prof, &peakW, &wattHours));
+  CHECK(strncmp(prof, "099-", 4) == 0 && near(wattHours, 32.64, 0.01));
+}
+
 static void testHalfHoursOfTheLastDay() {
   // A day of sun around the clock, then a day without: each half hour of the first day stays
   // until the same half hour of the second is over.
@@ -9615,6 +9673,8 @@ static void testHalfHourCounters() {
   CHECK(watch.slots().seenSec[9] == 0xFFFF && watch.slots().sunSec[9] == 0xFFFF);
 
   // A power no panel gives counts as the most one may give, so that the energy stays a number.
+  // (The half hour has 29 minutes of polls, the first poll standing for no time, and counts for
+  // all 30 of them in the energy, at the power that its polls read.)
   const Sample kWild[] = {sampleOf(1000.0f, 1100.0f, 1000.0f), sampleOf(3.0e38f, 3.0e38f, 10.0f)};
   for (size_t i = 0; i < sizeof(kWild) / sizeof(kWild[0]); ++i) {
     ClockRig rig(kMidnight + 60);
@@ -9627,7 +9687,7 @@ static void testHalfHourCounters() {
     float wattHours = 0.0f;
     CHECK(profileOf(rig.slots(), prof, &peakW, &wattHours));
     CHECK(isfinite(peakW) && isfinite(wattHours));
-    CHECK(near(wattHours, (WATTS_MAX * 60.0 + 13.6 * 2.4 * 1680.0) / 3600.0, 0.01));
+    CHECK(near(wattHours, (WATTS_MAX * 60.0 + 13.6 * 2.4 * 1680.0) * 1800.0 / 1740.0 / 3600.0, 0.01));
     // ... and the flash copy is one that is read back.
     JsonDocument doc;
     writeState(rig.watch, doc.to<JsonObject>());
@@ -9713,11 +9773,13 @@ static void testProfileLevels() {
   CHECK(profileOf(sl, prof, &peakW, &wattHours));
   CHECK_TEXT(prof, "-.9999851005.-----------------------------------");
   CHECK(near(peakW, 100.0, 1e-3));
-  // The energy is of every half hour held: with sun, without, and not known too.
-  CHECK(near(wattHours, 989720.0 / 3600.0, 0.01));
+  // The energy is of every half hour held: one with sun counts whole, at the mean power of its
+  // polls, so the third's 5 minutes of polls give it 30 minutes' worth (150000 Ws more than they
+  // read); one without sun, and one not known, count as their polls read them.
+  CHECK(near(wattHours, 1139720.0 / 3600.0, 0.01));
   char json[160];
   profileText(sl, json, sizeof(json));
-  CHECK_TEXT(json, "{\"wh\":274.9,\"pk\":100,\"prof\":\"-.9999851005.-----------------------------------\"}");
+  CHECK_TEXT(json, "{\"wh\":316.6,\"pk\":100,\"prof\":\"-.9999851005.-----------------------------------\"}");
 
   // Half hours that are known, none with sun: a profile all the same, with no best half hour.
   Slots night;
@@ -13511,6 +13573,7 @@ int main() {
   testAPollStandsForTheTimeBeforeIt();
   testHalfHoursOfTheLastDay();
   testHalfHoursWithGaps();
+  testEnergyOfHalfHoursInPart();
   testHalfHoursTurnWithoutAPoll();
   testClockSetBack();
   testHalfHourCounters();
@@ -13587,6 +13650,7 @@ int main() {
   testBatteryFreshness();
   testBatteryLateDays();
   testBatteryEndToEnd();
+  testMarginWithMiddayGaps();
   testDaysRead();
   testDaysOfTheTwoWeeks();
   testReportHourMovedEarlier();

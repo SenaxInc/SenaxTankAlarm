@@ -138,7 +138,9 @@ static void publishNote(const char *fileName, JsonDocument &doc, bool syncNow) {
 // notes had gone out by then. Every request ever sent is counted, and so is every one that a
 // check expected (checkSync()): main() holds the two against each other at the end, so a
 // request in a case that does not look for one fails there. (And the hub settings, which
-// testChargerOnlyIsConfigured() looks at: what a request was given is noted as "key=value;".)
+// testChargerOnlyIsConfigured() looks at: what a request was given is noted as "key=value;".
+// Its name also goes into gCardTrace, among the kicks of the watchdog, which
+// testHubSettingsKickTheWatchdog() looks at.)
 struct J {
   std::string name;
   std::string fields;
@@ -152,10 +154,13 @@ static std::vector<SentRequest> gRequests;
 static unsigned long gRequestsEver = 0, gRequestsExpected = 0;
 static bool gNoRequestMemory = false;  // newRequest() gives none
 static bool gRequestFails = false;     // sendRequest() says that it failed
+static std::string gCardTrace;
+static void dfuKickWatchdog() { gCardTrace += "kick "; }
 struct NotecardStub {
   J *newRequest(const char *name) { return gNoRequestMemory ? nullptr : new J{name, ""}; }
   bool sendRequest(J *req) {
     gRequests.push_back({req->name, gNotes.size(), req->fields});
+    gCardTrace += req->name + " ";
     ++gRequestsEver;
     delete req;
     return !gRequestFails;
@@ -163,6 +168,7 @@ struct NotecardStub {
   // A request that waits for its answer: the answer has nothing in it (no "err").
   J *requestAndResponse(J *req) {
     gRequests.push_back({req->name, gNotes.size(), req->fields});
+    gCardTrace += req->name + " ";
     ++gRequestsEver;
     delete req;
     return new J{"answer", ""};
@@ -574,7 +580,7 @@ static void testNoMonitors() {
     CHECK_TEXT(gNotes[0].json,
                "{\"c\":\"dev:860000000000001\",\"s\":\"Silas\",\"t\":1796486400,\"p\":0,\"m\":false,\"v\":12.6,\"vs\":\"mppt\","
                "\"solar\":{\"commOk\":1,\"scInit\":1,\"bv\":12.6,\"av\":0.3,\"ic\":0,\"bvMin\":12.6,\"bvMax\":13.2,"
-               "\"panel\":{\"seen\":1439,\"sun\":599,\"vMax\":18.4,\"wMax\":39.6,\"wh\":395.3,\"pk\":39.6,"
+               "\"panel\":{\"seen\":1439,\"sun\":599,\"vMax\":18.4,\"wMax\":39.6,\"wh\":395.7,\"pk\":39.6,"
                "\"prof\":\"9999............................9999999999999999\"}},"
                "\"sig\":{\"bars\":3,\"rssi\":-71,\"rsrp\":-99,\"rsrq\":-11,\"rat\":\"lte\"},\"alarms\":[],\"sensors\":[],"
                "\"_sv\":1,\"fv\":\"2.2.16\"}");
@@ -628,7 +634,7 @@ static void testOneMonitor() {
     CHECK_TEXT(gNotes[0].json,
                "{\"c\":\"dev:860000000000001\",\"s\":\"Silas\",\"t\":1796486400,\"p\":0,\"m\":false,\"v\":12.6,\"vs\":\"mppt\","
                "\"solar\":{\"commOk\":1,\"scInit\":1,\"bv\":12.6,\"av\":0.3,\"ic\":0,\"bvMin\":12.6,\"bvMax\":13.2,"
-               "\"panel\":{\"seen\":1439,\"sun\":599,\"vMax\":18.4,\"wMax\":39.6,\"wh\":395.3,\"pk\":39.6,"
+               "\"panel\":{\"seen\":1439,\"sun\":599,\"vMax\":18.4,\"wMax\":39.6,\"wh\":395.7,\"pk\":39.6,"
                "\"prof\":\"9999............................9999999999999999\"}},"
                "\"sig\":{\"bars\":3,\"rssi\":-71,\"rsrp\":-99,\"rsrq\":-11,\"rat\":\"lte\"},\"alarms\":[],"
                "\"sensors\":[{\"n\":\"Tank 1\",\"k\":1,\"ot\":\"tank\",\"st\":\"analog\",\"vt\":2.5,\"lvl\":40,\"cap\":96,\"t\":1796399880}],"
@@ -660,7 +666,7 @@ static void testUseInTheReport() {
     CHECK_TEXT(gNotes[0].json,
                "{\"c\":\"dev:860000000000001\",\"s\":\"Silas\",\"t\":1796486400,\"p\":0,\"m\":false,\"v\":12.6,\"vs\":\"mppt\","
                "\"solar\":{\"commOk\":1,\"scInit\":1,\"bv\":12.6,\"av\":0.3,\"ic\":0,\"bvMin\":12.6,\"bvMax\":13.2,"
-               "\"panel\":{\"seen\":1439,\"sun\":599,\"vMax\":18.4,\"wMax\":39.6,\"use\":30.8,\"wh\":395.3,\"pk\":39.6,"
+               "\"panel\":{\"seen\":1439,\"sun\":599,\"vMax\":18.4,\"wMax\":39.6,\"use\":30.8,\"wh\":395.7,\"pk\":39.6,"
                "\"prof\":\"9999............................9999999999999999\"}},"
                "\"sig\":{\"bars\":3,\"rssi\":-71,\"rsrp\":-99,\"rsrq\":-11,\"rat\":\"lte\"},\"alarms\":[],"
                "\"sensors\":[{\"n\":\"Tank 1\",\"k\":1,\"ot\":\"tank\",\"st\":\"analog\",\"vt\":2.5,\"lvl\":40,\"cap\":96,\"t\":1796399880}],"
@@ -2093,12 +2099,14 @@ static void testProfileOfADayHeldOver() {
   printf("== the profile in the report that carries a day held over\n");
   // With all its memory, day A's report has day A's profile: sun from 16:00 to 18:00, and no
   // sun in the 22 hours after (16:00 to 16:30 lacks the half minute before its first poll's).
-  // 7140 s of sun at 39.6 W are 78.5 Wh.
+  // The energy counts each half hour with sun whole, at the power that its polls read: the one
+  // from 16:00 for all of its 1800 s, and the one to 18:00 for the 1770 s of its 1800 that had
+  // sun. 7170 s at 39.6 W are 78.9 Wh.
   wipeFlash();
   start(1, true);
   day(kMin, 120);
   reportPass(true);
-  const std::string kDayA = "{\"seen\":1439,\"sun\":119,\"vMax\":18.4,\"wMax\":39.6,\"wh\":78.5,\"pk\":39.6,"
+  const std::string kDayA = "{\"seen\":1439,\"sun\":119,\"vMax\":18.4,\"wMax\":39.6,\"wh\":78.9,\"pk\":39.6,"
                             "\"prof\":\"................................9999............\"}";
   CHECK_NUM(gNotes.size(), 1);
   if (!gNotes.empty()) {
@@ -2142,7 +2150,7 @@ static void testProfileOfADayHeldOver() {
       if (!gNotes.empty()) {
         std::string panel, alarms;
         actedOn(gNotes[0].json, panel, alarms);
-        CHECK_TEXT(panel, "{\"seen\":1454,\"sun\":119,\"vMax\":18.4,\"wMax\":39.6,\"wh\":78.5,\"pk\":39.6,"
+        CHECK_TEXT(panel, "{\"seen\":1454,\"sun\":119,\"vMax\":18.4,\"wMax\":39.6,\"wh\":78.9,\"pk\":39.6,"
                           "\"prof\":\"................................9999............\"}");
       }
       CHECK(!checkSync());
@@ -2774,11 +2782,12 @@ static void testReportTriedAgain() {
   if (gNotes.size() == 1) {
     CHECK_TEXT(gNotes[0].file, DAILY_FILE);
     CHECK(gNotes[0].sync);
-    // The report of 17:30, with the panel's 89 minutes and the list of alarms.
+    // The report of 17:30, with the panel's 89 minutes and the list of alarms. Its energy counts
+    // the three half hours of sun whole, at the power that their polls read: 59.4 Wh.
     CHECK_TEXT(gNotes[0].json,
                "{\"c\":\"dev:860000000000001\",\"s\":\"Silas\",\"t\":1796405400,\"p\":0,\"m\":false,\"v\":13.2,\"vs\":\"mppt\","
                "\"solar\":{\"commOk\":1,\"scInit\":1,\"bv\":13.2,\"av\":18.4,\"ic\":3,\"bvMin\":13.2,\"bvMax\":13.2,"
-               "\"panel\":{\"seen\":89,\"sun\":89,\"vMax\":18.4,\"wMax\":39.6,\"wh\":58.7,\"pk\":39.6,"
+               "\"panel\":{\"seen\":89,\"sun\":89,\"vMax\":18.4,\"wMax\":39.6,\"wh\":59.4,\"pk\":39.6,"
                "\"prof\":\"--------------------------------999-------------\"}},"
                "\"sig\":{\"bars\":3,\"rssi\":-71,\"rsrp\":-99,\"rsrq\":-11,\"rat\":\"lte\"},"
                "\"alarms\":[{\"k\":1,\"hi\":true,\"lo\":false}],"
@@ -3467,7 +3476,7 @@ static void testChargerOnlyIsConfigured() {
     gNoRequestMemory = false;
     gRequestFails = false;
     gRequests.clear();
-    configureNotecardHubMode();
+    configureNotecardHubMode(true);
     gRequestsExpected += 3;
     CHECK_NUM(gRequests.size(), 3);
     if (gRequests.size() == 3) {
@@ -3497,6 +3506,38 @@ static void testChargerOnlyIsConfigured() {
   gRegistrations.clear();
   gSerial.clear();
   gSerialLogs.clear();
+}
+
+// The hub settings asked for from loop() (Copilot's twenty-seventh review): a config update that
+// turns the solar charger alone on or off on a client without monitors asks for them again while
+// the watchdog runs, as do one that changes the hardware and a Notecard that answers again
+// (checkNotecardHealth()). Each of the three requests can take the Notecard library's 29 seconds
+// when the Notecard does not answer: the watchdog is kicked before each and after the last, so
+// that the update is saved and its note deleted before 30 seconds run out. setup() calls
+// initializeNotecard() before it starts the watchdog, and that call kicks nothing
+// (daily_extract.py checks which call passes which).
+static void testHubSettingsKickTheWatchdog() {
+  const ClientConfig saved = gConfig;
+  gConfig.monitorCount = 0;
+  gConfig.solarCharger.enabled = true;
+  snprintf(gConfig.productUid, sizeof(gConfig.productUid), "com.example.tank");
+  gNoRequestMemory = false;
+  gRequestFails = false;
+  // On solar power and on the grid.
+  for (int solar = 0; solar < 2; ++solar) {
+    gConfig.solarPowered = solar == 1;
+    gCardTrace.clear();
+    configureNotecardHubMode(true);
+    gRequestsExpected += 3;
+    CHECK_TEXT(gCardTrace, "kick hub.set kick card.location.mode kick card.motion.sync kick ");
+    gCardTrace.clear();
+    configureNotecardHubMode(false);
+    gRequestsExpected += 3;
+    CHECK_TEXT(gCardTrace, "hub.set card.location.mode card.motion.sync ");
+  }
+  gConfig = saved;
+  gRequests.clear();
+  gCardTrace.clear();
 }
 
 int main() {
@@ -3542,6 +3583,7 @@ int main() {
   testReportTriedAgain();
   testReportGivenUpForTheDay();
   testChargerOnlyIsConfigured();
+  testHubSettingsKickTheWatchdog();
   // Every request that went to the Notecard in any case above was one that a check expected.
   CHECK_NUM(gRequestsEver, gRequestsExpected);
   CHECK(gRequestsEver > 0);
