@@ -15045,13 +15045,13 @@ static_assert(PANEL_ALERT_RETRY_MS % 60000UL == 0 && PANEL_DAYS_RETRY_MS % 60000
 // began to drop out. The email names `siteName` (the site a report gives), else the site the server
 // knows, else the client. An email is no longer owed once the Notecard has its note, and also when
 // there is nobody to send it to or it is too long to send: it would never go out. One that is not
-// sent (the Notecard did not take it, the contacts file did not open or read or does not parse, or
-// memory ran short) stays owed, in the file of panel days too, and retryOwedPanelAlerts() tries it
-// again no sooner than PANEL_ALERT_RETRY_MS after this try. The time of this try is the client's
-// own: it has no say in when another client's email is due. But where a pass of the retries makes
-// this try and the email is not sent, no pass follows for PANEL_ALERT_RETRY_MS (see
-// retryOwedPanelAlerts()). True when something that was owed no longer is, so that the file needs
-// writing.
+// sent (the Notecard did not take it, the contacts file did not open or read or does not parse,
+// memory ran short, or the server has no device UID yet for its id) stays owed, in the file of
+// panel days too, and retryOwedPanelAlerts() tries it again no sooner than PANEL_ALERT_RETRY_MS
+// after this try. The time of this try is the client's own: it has no say in when another client's
+// email is due. But where a pass of the retries makes this try and the email is not sent, no pass
+// follows for PANEL_ALERT_RETRY_MS (see retryOwedPanelAlerts()). True when something that was owed
+// no longer is, so that the file needs writing.
 static bool sendOwedPanelAlerts(PanelClient &client, const char *siteName) {
   if ((client.panel.owed & panelday::OWED_DROP) == 0) {
     return false;
