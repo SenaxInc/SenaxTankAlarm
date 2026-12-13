@@ -14029,7 +14029,8 @@ static void handleAlarm(JsonDocument &doc, double epoch) {
         int written = 0;
         if (isPanelAlarm) {
           // In words, with what the panel's input read, which tells an open fuse or a panel
-          // under snow from a panel that lost part of its cells (TankAlarm_PanelDay.h). It
+          // under snow from a panel that lost part of its cells (TankAlarm_PanelDay.h); an alarm
+          // whose note has no highest voltage, as no poll of its day read one, names none. It
           // always fits: a text too long for the buffer is put more briefly. A note without
           // "av" gives a text without. The client leaves "av" out when the poll whose readings
           // the note gives did not read the panel's voltage (for panel_ok, the poll that brought
@@ -15120,9 +15121,13 @@ static bool notePanelAlarm(const char *clientUid, JsonDocument &doc, double epoc
     return false;
   }
   char line[160];
-  if (alert->dark) {
+  if (alert->dark && alert->voltsRead) {
     snprintf(line, sizeof(line), "Solar panel of %s: no steady sun for %u h (it read %.1f V at most)", clientUid,
              (unsigned)alert->hours, (double)alert->panelMaxV);
+  } else if (alert->dark) {
+    // No poll of the alarm's day read the panel's voltage: the note has no highest.
+    snprintf(line, sizeof(line), "Solar panel of %s: no steady sun for %u h (its voltage was not read)", clientUid,
+             (unsigned)alert->hours);
   } else {
     snprintf(line, sizeof(line), "Solar panel of %s: sun again after %u h", clientUid, (unsigned)alert->hours);
   }

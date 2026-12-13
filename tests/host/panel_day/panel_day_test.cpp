@@ -1964,7 +1964,7 @@ static bool sameReading(float a, float b) {
 // The return's readings count for EVENT_BACK only: the other events have none.
 static bool sameChange(const Change &a, const Change &b) {
   return a.event == b.event && a.darkSec == b.darkSec && near(a.panelMaxV, b.panelMaxV, 0.006) &&
-         a.sunSec == b.sunSec &&
+         a.voltsRead == b.voltsRead && a.sunSec == b.sunSec &&
          (a.event != EVENT_BACK ||
           (sameReading(a.back.batteryVolts, b.back.batteryVolts) && sameReading(a.back.panelVolts, b.back.panelVolts) &&
            sameReading(a.back.chargeAmps, b.back.chargeAmps)));
@@ -1974,12 +1974,14 @@ static bool sameState(const State &a, const State &b) {
   return a.day.seenSec == b.day.seenSec && a.day.sunSec == b.day.sunSec &&
          near(a.day.panelMaxV, b.day.panelMaxV, 0.006) && near(a.day.bestW, b.day.bestW, 0.006) &&
          a.darkSec == b.darkSec && a.sinceAlertSec == b.sinceAlertSec && a.windowSunSec == b.windowSunSec &&
-         near(a.windowMaxV, b.windowMaxV, 0.006) && a.alert == b.alert && sameChange(a.owed, b.owed);
+         near(a.windowMaxV, b.windowMaxV, 0.006) && a.windowVoltsRead == b.windowVoltsRead && a.alert == b.alert &&
+         sameChange(a.owed, b.owed);
 }
 
 static bool nothingOwed(const Watch &watch) {
   const Change &owed = watch.owed();
-  return owed.event == EVENT_NONE && owed.darkSec == 0 && owed.panelMaxV == 0.0f && owed.sunSec == 0;
+  return owed.event == EVENT_NONE && owed.darkSec == 0 && owed.panelMaxV == 0.0f && !owed.voltsRead &&
+         owed.sunSec == 0;
 }
 
 static void testStateRoundTrip() {
@@ -2105,8 +2107,7 @@ static void testReturnReadings() {
   writeState(rig.watch, doc.to<JsonObject>());
   char textBuf[STATE_JSON_MAX + 1];
   serializeJson(doc, textBuf, sizeof(textBuf));
-  CHECK(strstr(textBuf, ",\"ev\":3,\"evD\":97860,\"evV\":0,\"evS\":0,\"evB\":13.71,\"evA\":18.64,\"evI\":2.53}") !=
-        nullptr);
+  CHECK(strstr(textBuf, ",\"ev\":3,\"evD\":97860,\"evS\":0,\"evB\":13.71,\"evA\":18.64,\"evI\":2.53}") != nullptr);
   Watch read;
   CHECK(readState(doc.as<JsonObjectConst>(), &read));
   CHECK(sameChange(read.owed(), rig.watch.owed()));
@@ -2224,7 +2225,8 @@ static void testStateRejects() {
       {"seen", "\"x\""}, {"seen", "4294967296"}, {"sun", "null"}, {"sun", "999999999"}, {"vMax", "-0.1"},
       {"vMax", "200.5"}, {"vMax", "\"12\""}, {"wMax", "-1"},      {"wMax", "20001"},  {"dark", "-5"},
       {"dark", "true"},  {"al", "2"},        {"al", "-1"},        {"al", "\"1\""},    {"rep", "null"},
-      {"rep", "999999999"}, {"dV", "1e9"},   {"dV", "null"},      {"dSun", "-1"},     {"dSun", "999999999"},
+      {"rep", "999999999"}, {"dV", "1e9"},   {"dV", "\"0.3\""},   {"dV", "true"},     {"dV", "-0.1"},
+      {"dSun", "-1"},       {"dSun", "999999999"},
   };
   for (size_t i = 0; i < sizeof(kBad) / sizeof(kBad[0]); ++i) {
     JsonDocument doc;
@@ -2241,13 +2243,31 @@ static void testStateRejects() {
     CHECK(watch.state().darkSec == 0 && !watch.alert());
   }
   // A member missing.
-  const char *const kKeys[] = {"ver", "seen", "sun", "vMax", "wMax", "dark", "al", "rep", "dV", "dSun"};
+  const char *const kKeys[] = {"ver", "seen", "sun", "vMax", "wMax", "dark", "al", "rep", "dSun"};
   for (size_t i = 0; i < sizeof(kKeys) / sizeof(kKeys[0]); ++i) {
     JsonDocument doc;
     doc.set(good);
     doc.remove(kKeys[i]);
     Watch watch;
     CHECK(!readState(doc.as<JsonObjectConst>(), &watch));
+  }
+  // ... but for the highest voltage of an alarm's time, which is there only where a poll of it
+  // read the panel's voltage (here the telling has just ended that time, and the copy has none):
+  // without it, or null, none was.
+  CHECK(good["dV"].isNull());
+  for (int form = 0; form < 3; ++form) {
+    JsonDocument doc;
+    doc.set(good);
+    if (form == 1) {
+      doc["dV"] = nullptr;
+    } else if (form == 2) {
+      doc["dV"] = 0.3;
+    }
+    Watch watch;
+    CHECK(readState(doc.as<JsonObjectConst>(), &watch));
+    CHECK(watch.state().windowVoltsRead == (form == 2));
+    CHECK(near(watch.state().windowMaxV, form == 2 ? 0.3 : 0.0, 1e-6));
+    CHECK(watch.state().darkSec == good["dark"].as<uint32_t>());
   }
   // Not an object at all.
   JsonDocument empty;
@@ -2281,7 +2301,7 @@ static void testStateRejects() {
       {"ev", "0"},       {"ev", "4"},      {"ev", "-1"},      {"ev", "\"1\""},  {"ev", "1.5"},
       {"ev", "true"},    {"ev", "3"},      {"al", "0"},       {"evD", "-1"},     {"evD", "null"},
       {"evD", "\"x\""}, {"evD", "4294967296"}, {"evD", "179"}, {"evV", "-0.1"}, {"evV", "200.5"},
-      {"evV", "null"},   {"evV", "\"1\""}, {"evS", "-1"},     {"evS", "null"},   {"evS", "93601"},
+      {"evV", "true"},   {"evV", "\"1\""}, {"evS", "-1"},     {"evS", "null"},   {"evS", "93601"},
   };
   for (size_t i = 0; i < sizeof(kBadOwed) / sizeof(kBadOwed[0]); ++i) {
     JsonDocument doc;
@@ -2344,15 +2364,31 @@ static void testStateRejects() {
     CHECK(watch.owed().event == kFine[i].event);
     CHECK(watch.alert());
   }
-  // One of the three members that go with "ev" missing: not taken. "ev" itself missing: a copy
-  // that owes nothing, whatever else it holds.
-  const char *const kOwedKeys[] = {"evD", "evV", "evS"};
+  // One of the two members that go with "ev" missing: not taken. "evV", the alarm's highest
+  // voltage, is there only where a poll of its time read the panel's: without it (or null) the
+  // alarm is owed without one. "ev" itself missing: a copy that owes nothing, whatever else it
+  // holds.
+  const char *const kOwedKeys[] = {"evD", "evS"};
   for (size_t i = 0; i < sizeof(kOwedKeys) / sizeof(kOwedKeys[0]); ++i) {
     JsonDocument doc;
     doc.set(owes);
     doc.remove(kOwedKeys[i]);
     Watch watch;
     CHECK(!readState(doc.as<JsonObjectConst>(), &watch));
+  }
+  CHECK(owingRead.owed().voltsRead && !owes["evV"].isNull());
+  for (int asNull = 0; asNull < 2; ++asNull) {
+    JsonDocument doc;
+    doc.set(owes);
+    if (asNull) {
+      doc["evV"] = nullptr;
+    } else {
+      doc.remove("evV");
+    }
+    Watch watch;
+    CHECK(readState(doc.as<JsonObjectConst>(), &watch));
+    CHECK(watch.owed().event == EVENT_DARK && !watch.owed().voltsRead && watch.owed().panelMaxV == 0.0f);
+    CHECK(watch.owed().darkSec == owing.last.darkSec && watch.owed().sunSec == owing.last.sunSec);
   }
   {
     JsonDocument doc;
@@ -2441,7 +2477,9 @@ static void testOwedEvent() {
   JsonDocument toldDoc;
   writeState(restarted.watch, toldDoc.to<JsonObject>());
   CHECK(toldDoc["ev"].isNull() && toldDoc["evD"].isNull() && toldDoc["evV"].isNull() && toldDoc["evS"].isNull());
-  CHECK(toldDoc.as<JsonObject>().size() == 10);
+  // Nor the highest voltage of the alarm's time, which the telling ended (said()).
+  CHECK(toldDoc["dV"].isNull());
+  CHECK(toldDoc.as<JsonObject>().size() == 9);
   Watch told;
   CHECK(readState(toldDoc.as<JsonObjectConst>(), &told));
   CHECK(nothingOwed(told));
@@ -3338,6 +3376,7 @@ static void testWatchWalk() {
           }
           expected.windowSunSec = 0;
           expected.windowMaxV = 0.0f;
+          expected.windowVoltsRead = false;
           sunSinceTold = 0;
           maxVSinceTold = 0.0f;
         } else {
@@ -3425,6 +3464,7 @@ static void testWriteAlert() {
   change.event = EVENT_DARK;
   change.darkSec = 26 * kHourSec + 59;
   change.panelMaxV = 0.2449f;
+  change.voltsRead = true;
   change.sunSec = 0;
   JsonDocument doc;
   CHECK(writeAlert(change, doc.to<JsonObject>()));
@@ -3441,6 +3481,19 @@ static void testWriteAlert() {
   serializeJson(again, text, sizeof(text));
   CHECK_TEXT(text, "{\"alert\":\"panel_dark\",\"h\":50,\"avMax\":18.5,\"sunM\":19}");
 
+  // No poll of its time read the panel's voltage: no highest, whatever panelMaxV holds.
+  change.voltsRead = false;
+  JsonDocument unread;
+  CHECK(writeAlert(change, unread.to<JsonObject>()));
+  serializeJson(unread, text, sizeof(text));
+  CHECK_TEXT(text, "{\"alert\":\"panel_dark\",\"h\":50,\"sunM\":19}");
+  change.sunSec = 0;
+  JsonDocument unreadNoSun;
+  CHECK(writeAlert(change, unreadNoSun.to<JsonObject>()));
+  serializeJson(unreadNoSun, text, sizeof(text));
+  CHECK_TEXT(text, "{\"alert\":\"panel_dark\",\"h\":50}");
+  change.voltsRead = true;
+
   change.event = EVENT_BACK;
   change.darkSec = 74 * kHourSec + 600;
   JsonDocument back;
@@ -3453,6 +3506,197 @@ static void testWriteAlert() {
   JsonObject noneObj = none.to<JsonObject>();
   CHECK(!writeAlert(change, noneObj));
   CHECK(noneObj.size() == 0);
+}
+
+// The note of `change` as text ("" for none).
+static std::string noteOf(const Change &change) {
+  JsonDocument doc;
+  if (!writeAlert(change, doc.to<JsonObject>())) {
+    return "";
+  }
+  std::string text;
+  serializeJson(doc, text);
+  return text;
+}
+
+// The watch's flash copy as text.
+static std::string copyOf(const Watch &watch) {
+  JsonDocument doc;
+  writeState(watch, doc.to<JsonObject>());
+  std::string text;
+  serializeJson(doc, text);
+  return text;
+}
+
+// An alarm of a time in which no poll read the panel's voltage (each read the charge current
+// alone) has no highest voltage: its note has no "avMax", and the flash copy keeps none for it
+// (the review's 21st round). 0 V there was taken for a reading, and the server told of an input
+// with nothing behind it. The time is the alarm's own: a voltage read before it (in the first
+// two hours without steady sun), before steady sun ended a time, or in the time of the alarm
+// before is not its voltage. A voltage of 0.0 that a poll read is one.
+static void testAlarmWithoutTheVoltage() {
+  const Sample kCurrentOnly = sampleOf(12.6f, NAN, 0.0f);
+  const Sample kRead = sampleOf(12.6f, 0.3f, 0.0f);
+  const Sample kZero = sampleOf(12.6f, 0.0f, NAN);
+  const Sample kSun = sampleOf(13.2f, 18.4f, 3.0f);
+  const char *const kAlarm = "{\"alert\":\"panel_dark\",\"h\":26}";
+  const char *const kRepeat = "{\"alert\":\"panel_dark\",\"h\":50}";
+
+  // 26 hours of polls with the current alone, after steady sun.
+  Rig unread;
+  unread.start(kSun);
+  unread.run(kSun, 60);
+  unread.run(kCurrentOnly, 26 * 60);
+  CHECK(unread.dark == 1);
+  CHECK_TEXT(noteOf(unread.last).c_str(), kAlarm);
+  CHECK_TEXT(noteOf(unread.watch.owedNow()).c_str(), kAlarm);
+  // The flash copy owes it without a highest, and keeps none of the time since.
+  const std::string owing = copyOf(unread.watch);
+  CHECK(owing.find("\"ev\":1,") != std::string::npos);
+  CHECK(owing.find("\"evV\"") == std::string::npos && owing.find("\"dV\"") == std::string::npos);
+  // Read back, the alarm is still owed without one, also at a poll with the current alone ...
+  JsonDocument owingDoc;
+  CHECK(deserializeJson(owingDoc, owing) == DeserializationError::Ok);
+  Rig restarted;
+  CHECK(readState(owingDoc.as<JsonObjectConst>(), &restarted.watch));
+  CHECK_TEXT(copyOf(restarted.watch).c_str(), owing.c_str());
+  restarted.start(kCurrentOnly);
+  CHECK_TEXT(noteOf(restarted.watch.owedNow()).c_str(), kAlarm);
+  // ... and a poll that reads 0.0 V gives it that: a voltage that was read.
+  restarted.run(kZero, 1);
+  CHECK_TEXT(noteOf(restarted.watch.owedNow()).c_str(), "{\"alert\":\"panel_dark\",\"h\":26,\"avMax\":0}");
+  CHECK(copyOf(restarted.watch).find("\"dV\":0,") != std::string::npos);
+  // The server reads the note without a highest, and its text names no voltage.
+  JsonDocument note;
+  CHECK(deserializeJson(note, noteOf(unread.last)) == DeserializationError::Ok);
+  Alert alert;
+  CHECK(readAlert(note.as<JsonObjectConst>(), &alert));
+  char sms[SMS_TEXT_MAX];
+  describeAlert(alert, "Silas", 12.6f, NAN, sms, sizeof(sms));
+  CHECK_TEXT(sms, "Silas: no sun on the solar panel for 26 h (battery 12.6V). Its voltage was not read, only its "
+                  "charge current.");
+  // Told, the repeat a day later tells of that day alone: without a highest again.
+  unread.watch.said();
+  unread.run(kCurrentOnly, 24 * 60);
+  CHECK(unread.stillDark == 1);
+  CHECK_TEXT(noteOf(unread.last).c_str(), kRepeat);
+
+  // A voltage read before the alarm's time (the first hour without sun) is not the alarm's.
+  Rig before;
+  before.start(kSun);
+  before.run(kSun, 60);
+  before.run(kRead, 60);
+  before.run(kCurrentOnly, 25 * 60);
+  CHECK(before.dark == 1);
+  CHECK_TEXT(noteOf(before.last).c_str(), kAlarm);
+  // One read in its time is: 0.0 V at the tenth hour.
+  Rig zero;
+  zero.start(kSun);
+  zero.run(kSun, 60);
+  zero.run(kCurrentOnly, 10 * 60);
+  zero.run(kZero, 1);
+  zero.run(kCurrentOnly, 16 * 60 - 1);
+  CHECK(zero.dark == 1);
+  CHECK_TEXT(noteOf(zero.last).c_str(), "{\"alert\":\"panel_dark\",\"h\":26,\"avMax\":0}");
+  // Steady sun ends a time in which the voltage was read: the next alarm's time has none.
+  Rig ended;
+  ended.start(kSun);
+  ended.run(kSun, 60);
+  ended.run(kRead, 3 * 60);  // the alarm's time from the second hour, with 0.3 V
+  CHECK(copyOf(ended.watch).find("\"dV\":0.3,") != std::string::npos);
+  ended.run(kSun, 15);  // steady sun
+  CHECK(copyOf(ended.watch).find("\"dV\"") == std::string::npos);
+  ended.run(kCurrentOnly, 26 * 60);
+  CHECK(ended.dark == 1);
+  CHECK_TEXT(noteOf(ended.last).c_str(), kAlarm);
+  // The time of a told alarm ends with it: its repeat has none of its voltage.
+  Rig told;
+  told.start(kSun);
+  told.run(kSun, 60);
+  told.run(kRead, 26 * 60);
+  CHECK(told.dark == 1);
+  CHECK_TEXT(noteOf(told.last).c_str(), "{\"alert\":\"panel_dark\",\"h\":26,\"avMax\":0.3}");
+  told.watch.said();
+  told.run(kCurrentOnly, 24 * 60);
+  CHECK(told.stillDark == 1);
+  CHECK_TEXT(noteOf(told.last).c_str(), kRepeat);
+  // An alarm that is still owed when its repeat falls due tells of both times: a voltage read in
+  // either is its highest, ...
+  Rig joined;
+  joined.start(kSun);
+  joined.run(kSun, 60);
+  joined.run(kCurrentOnly, 26 * 60);
+  joined.run(kCurrentOnly, 10 * 60);
+  joined.run(sampleOf(12.6f, 0.4f, NAN), 1);
+  joined.run(kCurrentOnly, 14 * 60 - 1);
+  CHECK(joined.dark == 1 && joined.stillDark == 1);
+  CHECK(joined.watch.owed().event == EVENT_DARK);
+  CHECK_TEXT(noteOf(joined.watch.owedNow()).c_str(), "{\"alert\":\"panel_dark\",\"h\":50,\"avMax\":0.4}");
+  // ... in the first time as well, ...
+  Rig joinedRead;
+  joinedRead.start(kSun);
+  joinedRead.run(kSun, 60);
+  joinedRead.run(kRead, 26 * 60);
+  joinedRead.run(kCurrentOnly, 24 * 60);
+  CHECK(joinedRead.dark == 1 && joinedRead.stillDark == 1);
+  CHECK_TEXT(noteOf(joinedRead.watch.owedNow()).c_str(), "{\"alert\":\"panel_dark\",\"h\":50,\"avMax\":0.3}");
+  // ... and none in either is none.
+  Rig joinedUnread;
+  joinedUnread.start(kSun);
+  joinedUnread.run(kSun, 60);
+  joinedUnread.run(kCurrentOnly, 50 * 60);
+  CHECK(joinedUnread.dark == 1 && joinedUnread.stillDark == 1);
+  CHECK_TEXT(noteOf(joinedUnread.watch.owedNow()).c_str(), kRepeat);
+  // An owed alarm told later takes a voltage read since: ...
+  Rig late;
+  late.start(kSun);
+  late.run(kSun, 60);
+  late.run(kCurrentOnly, 26 * 60);
+  late.run(sampleOf(12.6f, 0.2f, NAN), 1);
+  CHECK_TEXT(noteOf(late.watch.owedNow()).c_str(), "{\"alert\":\"panel_dark\",\"h\":26,\"avMax\":0.2}");
+  // ... and a copy made then keeps it, as that time's highest.
+  const std::string lateCopy = copyOf(late.watch);
+  CHECK(lateCopy.find("\"dV\":0.2,") != std::string::npos && lateCopy.find("\"evV\"") == std::string::npos);
+  JsonDocument lateDoc;
+  CHECK(deserializeJson(lateDoc, lateCopy) == DeserializationError::Ok);
+  Watch lateRead;
+  CHECK(readState(lateDoc.as<JsonObjectConst>(), &lateRead));
+  CHECK_TEXT(noteOf(lateRead.owedNow()).c_str(), "{\"alert\":\"panel_dark\",\"h\":26,\"avMax\":0.2}");
+
+  // A copy without a highest of the alarm's time reads; one whose highest is no voltage does not.
+  const char *const kGood[] = {
+      "{\"ver\":1,\"seen\":600,\"sun\":0,\"vMax\":0,\"wMax\":0,\"dark\":93600,\"al\":1,\"rep\":0,\"dSun\":0,\"ev\":1,"
+      "\"evD\":93600,\"evS\":0}",
+      "{\"ver\":1,\"seen\":600,\"sun\":0,\"vMax\":0,\"wMax\":0,\"dark\":93600,\"al\":1,\"rep\":0,\"dV\":0,\"dSun\":0,\"ev\":1,"
+      "\"evD\":93600,\"evV\":0,\"evS\":0}",
+  };
+  for (size_t i = 0; i < sizeof(kGood) / sizeof(kGood[0]); ++i) {
+    JsonDocument doc;
+    CHECK(deserializeJson(doc, kGood[i]) == DeserializationError::Ok);
+    Watch watch;
+    CHECK(readState(doc.as<JsonObjectConst>(), &watch));
+    CHECK_TEXT(copyOf(watch).c_str(), kGood[i]);
+    CHECK_TEXT(noteOf(watch.owedNow()).c_str(), i == 0 ? kAlarm : "{\"alert\":\"panel_dark\",\"h\":26,\"avMax\":0}");
+  }
+  const char *const kBad[] = {
+      "{\"ver\":1,\"seen\":600,\"sun\":0,\"vMax\":0,\"wMax\":0,\"dark\":93600,\"al\":1,\"rep\":0,\"dV\":-1,\"dSun\":0}",
+      "{\"ver\":1,\"seen\":600,\"sun\":0,\"vMax\":0,\"wMax\":0,\"dark\":93600,\"al\":1,\"rep\":0,\"dV\":\"0\",\"dSun\":0}",
+      "{\"ver\":1,\"seen\":600,\"sun\":0,\"vMax\":0,\"wMax\":0,\"dark\":93600,\"al\":1,\"rep\":0,\"dV\":900,\"dSun\":0}",
+      "{\"ver\":1,\"seen\":600,\"sun\":0,\"vMax\":0,\"wMax\":0,\"dark\":93600,\"al\":1,\"rep\":0,\"dSun\":0,\"ev\":1,"
+      "\"evD\":93600,\"evV\":true,\"evS\":0}",
+      "{\"ver\":1,\"seen\":600,\"sun\":0,\"vMax\":0,\"wMax\":0,\"dark\":93600,\"al\":1,\"rep\":0,\"dSun\":0,\"ev\":1,"
+      "\"evD\":93600,\"evV\":-0.5,\"evS\":0}",
+  };
+  for (size_t i = 0; i < sizeof(kBad) / sizeof(kBad[0]); ++i) {
+    JsonDocument doc;
+    CHECK(deserializeJson(doc, kBad[i]) == DeserializationError::Ok);
+    Watch watch;
+    const bool taken = readState(doc.as<JsonObjectConst>(), &watch);
+    CHECK(!taken);
+    if (taken) {
+      printf("  taken: %s\n", kBad[i]);
+    }
+  }
 }
 
 static void testSizes() {
@@ -3495,6 +3739,7 @@ static void testSizes() {
   s.sinceAlertSec = 0xFFFFFFFFUL;
   s.windowSunSec = 0xFFFFFFFFUL;
   s.windowMaxV = 199.99f;
+  s.windowVoltsRead = true;
   s.alert = true;
   Watch watch;
   watch.restore(s);
@@ -3508,6 +3753,7 @@ static void testSizes() {
   s.owed.event = EVENT_STILL_DARK;
   s.owed.darkSec = 0xFFFFFFFFUL;
   s.owed.panelMaxV = 199.99f;
+  s.owed.voltsRead = true;
   s.owed.sunSec = 0xFFFFFFFFUL;
   watch.restore(s);
   JsonDocument owedDoc;
@@ -7046,14 +7292,17 @@ static bool plainAscii(const char *text) {
   return true;
 }
 
-static Alert alertOf(bool dark, uint16_t hours, float panelMaxV, uint16_t sunMin) {
+static Alert alertOf(bool dark, uint16_t hours, float panelMaxV, uint16_t sunMin, bool voltsRead = true) {
   Alert a;
   a.dark = dark;
   a.hours = hours;
   a.panelMaxV = panelMaxV;
+  a.voltsRead = voltsRead;
   a.sunMin = sunMin;
   return a;
 }
+// An alarm without sun whose note had no highest voltage: no poll of its day read the panel's.
+static Alert unreadAlertOf(uint16_t hours, uint16_t sunMin = 0) { return alertOf(true, hours, 0.0f, sunMin, false); }
 
 static void testReadAlert() {
   JsonDocument doc;
@@ -7065,10 +7314,27 @@ static void testReadAlert() {
   doc["sunM"] = 19;
   CHECK(readAlert(doc.as<JsonObjectConst>(), &alert));
   CHECK(alert.sunMin == 19);
+  CHECK(alert.voltsRead);
   JsonDocument ok;
   CHECK(deserializeJson(ok, "{\"alert\":\"panel_ok\",\"h\":74}") == DeserializationError::Ok);
   CHECK(readAlert(ok.as<JsonObjectConst>(), &alert));
   CHECK(!alert.dark && alert.hours == 74);
+  // No poll of the alarm's day read the panel's voltage: the note has no highest. A highest of
+  // 0.0 is a voltage that was read.
+  const char *const kUnread[] = {"{\"alert\":\"panel_dark\",\"h\":26}", "{\"alert\":\"panel_dark\",\"h\":26,\"avMax\":null}",
+                                 "{\"alert\":\"panel_dark\",\"h\":26,\"sunM\":19}"};
+  for (size_t i = 0; i < sizeof(kUnread) / sizeof(kUnread[0]); ++i) {
+    JsonDocument unread;
+    CHECK(deserializeJson(unread, kUnread[i]) == DeserializationError::Ok);
+    memset(&alert, 0x55, sizeof(alert));
+    CHECK(readAlert(unread.as<JsonObjectConst>(), &alert));
+    CHECK(alert.dark && alert.hours == 26 && !alert.voltsRead && alert.panelMaxV == 0.0f);
+    CHECK(alert.sunMin == (i == 2 ? 19 : 0));
+  }
+  JsonDocument zero;
+  CHECK(deserializeJson(zero, "{\"alert\":\"panel_dark\",\"h\":26,\"avMax\":0}") == DeserializationError::Ok);
+  CHECK(readAlert(zero.as<JsonObjectConst>(), &alert));
+  CHECK(alert.voltsRead && alert.panelMaxV == 0.0f);
 
   CHECK(isPanelAlert("panel_dark") && isPanelAlert("panel_ok"));
   CHECK(!isPanelAlert("battery_critical") && !isPanelAlert("") && !isPanelAlert(nullptr) &&
@@ -7079,7 +7345,8 @@ static void testReadAlert() {
       "{\"alert\":\"panel_dark\",\"avMax\":0.2}",
       "{\"alert\":\"panel_dark\",\"h\":-1,\"avMax\":0.2}",
       "{\"alert\":\"panel_dark\",\"h\":70000,\"avMax\":0.2}",
-      "{\"alert\":\"panel_dark\",\"h\":26}",
+      "{\"alert\":\"panel_dark\",\"h\":26,\"avMax\":\"0.2\"}",
+      "{\"alert\":\"panel_dark\",\"h\":26,\"avMax\":true}",
       "{\"alert\":\"panel_dark\",\"h\":26,\"avMax\":-3}",
       "{\"alert\":\"panel_dark\",\"h\":26,\"avMax\":900}",
       "{\"alert\":\"panel_dark\",\"h\":26,\"avMax\":0.2,\"sunM\":-4}",
@@ -7123,6 +7390,24 @@ static void testAlertTexts() {
   describeAlert(alertOf(true, 26, 0.2f, 0), "Silas", 12.6f, NAN, text, sizeof(text));
   CHECK_TEXT(text, "Silas: no sun on the solar panel for 26 h: it read 0.2V at most (battery 12.6V). "
                    "Check for snow, then its fuse, breaker and cable.");
+  // No poll of the alarm's day read the panel's voltage: the text names none, nor what one would
+  // tell of the input, whatever the note's "av" (the poll at which it was made) and the highest
+  // as kept (0 from a note without one). With sun in bursts, as any alarm with bursts.
+  const char *const kUnreadText =
+      "Silas: no sun on the solar panel for 26 h (battery 12.6V). Its voltage was not read, only its charge current.";
+  describeAlert(unreadAlertOf(26), "Silas", 12.6f, NAN, text, sizeof(text));
+  CHECK_TEXT(text, kUnreadText);
+  describeAlert(unreadAlertOf(26), "Silas", 12.6f, 0.1f, text, sizeof(text));
+  CHECK_TEXT(text, kUnreadText);
+  describeAlert(alertOf(true, 26, 18.5f, 0, false), "Silas", 12.6f, 0.1f, text, sizeof(text));
+  CHECK_TEXT(text, kUnreadText);
+  describeAlert(unreadAlertOf(26, 19), "Silas", 12.4f, NAN, text, sizeof(text));
+  CHECK_TEXT(text, "Silas: no steady sun on the solar panel for 26 h, only 19 min in bursts (battery 12.4V). "
+                   "Look for a loose or corroded connection.");
+  // ... and a highest of 0.0 that a poll read is an input with nothing behind it.
+  describeAlert(alertOf(true, 26, 0.0f, 0), "Silas", 12.6f, NAN, text, sizeof(text));
+  CHECK_TEXT(text, "Silas: no sun on the solar panel for 26 h: it read 0.0V at most (battery 12.6V). "
+                   "Check for snow, then its fuse, breaker and cable.");
   // The line between an input with nothing behind it and one with too little.
   describeAlert(alertOf(true, 26, 2.94f, 0), "S", 12.6f, 0.0f, text, sizeof(text));
   CHECK(strstr(text, "it read 2.9V at most") != nullptr && strstr(text, "Check for snow") != nullptr);
@@ -7138,7 +7423,7 @@ static void testAlertTexts() {
     site[nameLength] = '\0';
     const Alert kWide[] = {
         alertOf(true, 65535, 2.9f, 0), alertOf(true, 65535, 199.9f, 0), alertOf(true, 65535, 199.9f, 65535),
-        alertOf(false, 65535, 0.0f, 0),
+        alertOf(false, 65535, 0.0f, 0), unreadAlertOf(65535),
     };
     for (size_t i = 0; i < sizeof(kWide) / sizeof(kWide[0]); ++i) {
       memset(text, 0x7F, sizeof(text));
@@ -7158,11 +7443,12 @@ static void testAlertTexts() {
     }
     const Alert kUsual[] = {
         alertOf(true, 999, 2.9f, 0), alertOf(true, 999, 99.9f, 0), alertOf(true, 999, 99.9f, 1439),
-        alertOf(false, 999, 0.0f, 0),
+        alertOf(false, 999, 0.0f, 0), unreadAlertOf(999),
     };
     const char *const kAdvice[] = {"Check for snow, then its fuse, breaker and cable.",
                                    "Part of it may have failed, or snow covers it.",
-                                   "Look for a loose or corroded connection.", "again after 999 h (panel 99.9V"};
+                                   "Look for a loose or corroded connection.", "again after 999 h (panel 99.9V",
+                                   "Its voltage was not read, only its charge current."};
     for (size_t i = 0; i < sizeof(kUsual) / sizeof(kUsual[0]); ++i) {
       memset(text, 0x7F, sizeof(text));
       describeAlert(kUsual[i], site, 99.9f, 99.9f, text, sizeof(text));
@@ -7181,6 +7467,10 @@ static void testAlertTexts() {
   describeAlert(alertOf(true, 26, 0.2f, 0), site, 12.6f, 0.1f, text, sizeof(text));
   CHECK(strstr(text, ": no sun on the solar panel for 26 h (0.2V at most, battery 12.6V)") != nullptr);
   CHECK(strlen(text) == 60 + 66);
+  // ... and without a voltage, the short wording names none.
+  describeAlert(unreadAlertOf(26), site, 12.6f, 0.1f, text, sizeof(text));
+  CHECK(strncmp(text, site, 60) == 0);
+  CHECK_TEXT(text + 60, ": no sun on the solar panel for 26 h (battery 12.6V)");
   // A buffer with room for all but the terminating zero does not get a text cut short: the short
   // wording instead. One character more, and the full one.
   char full[SMS_TEXT_MAX];
@@ -7191,6 +7481,12 @@ static void testAlertTexts() {
   CHECK_TEXT(exact, "Silas: no sun on the solar panel for 26 h (0.2V at most, battery 12.6V)");
   describeAlert(alertOf(true, 26, 0.2f, 0), "Silas", 12.6f, 0.1f, exact, fullLength + 1);
   CHECK_TEXT(exact, full);
+  // The same for the text without a voltage.
+  CHECK(strlen(kUnreadText) == 109);
+  describeAlert(unreadAlertOf(26), "Silas", 12.6f, 0.1f, exact, 109);
+  CHECK_TEXT(exact, "Silas: no sun on the solar panel for 26 h (battery 12.6V)");
+  describeAlert(unreadAlertOf(26), "Silas", 12.6f, 0.1f, exact, 110);
+  CHECK_TEXT(exact, kUnreadText);
   // One minute of sun in bursts is bursts.
   describeAlert(alertOf(true, 26, 18.5f, 1), "Silas", 12.4f, 0.3f, text, sizeof(text));
   CHECK(strstr(text, "only 1 min in bursts") != nullptr);
@@ -7264,6 +7560,15 @@ static void testAlertTexts() {
           CHECK(without > 0 && without < SMS_TEXT_MAX && plainAscii(text));
           CHECK(strstr(text, "no sun") != nullptr && strstr(text, "steady") == nullptr &&
                 strstr(text, "bursts") == nullptr);
+          // Without a voltage read: no voltage of the panel in any wording, nor what it would tell.
+          memset(text, 0x7F, sizeof(text));
+          describeAlert(alertOf(true, kAlarmHours[h], 18.5f, 0, false), longSite, kBatteries[b], 0.3f, text,
+                        sizeof(text));
+          const size_t unread = strnlen(text, sizeof(text));
+          CHECK(unread > 0 && unread < SMS_TEXT_MAX && plainAscii(text));
+          CHECK(strstr(text, "no sun") != nullptr && strstr(text, "steady") == nullptr &&
+                strstr(text, "at most") == nullptr && strstr(text, "18.5") == nullptr && strstr(text, "0.3V") == nullptr &&
+                strstr(text, "fuse") == nullptr && strstr(text, "failed") == nullptr);
         }
       }
     }
@@ -7296,6 +7601,8 @@ static void testAlertTexts() {
   // A buffer too small for anything else.
   char tiny[24];
   describeAlert(alertOf(true, 26, 0.2f, 0), "Silas", 12.6f, 0.1f, tiny, sizeof(tiny));
+  CHECK_TEXT(tiny, "Solar panel: no sun");
+  describeAlert(unreadAlertOf(26), "Silas", 12.6f, 0.1f, tiny, sizeof(tiny));
   CHECK_TEXT(tiny, "Solar panel: no sun");
   describeAlert(alertOf(false, 26, 0.2f, 0), "A site with a long name", 12.6f, 0.1f, tiny, sizeof(tiny));
   CHECK_TEXT(tiny, "Solar panel: sun again");
@@ -7937,6 +8244,7 @@ static void testSunMinutes() {
   change.event = EVENT_DARK;
   change.darkSec = 26 * kHourSec;
   change.panelMaxV = 18.5f;
+  change.voltsRead = true;
   const uint32_t kSun[] = {1, 10, 25, 29, 30, 89};
   for (size_t i = 0; i < sizeof(kSun) / sizeof(kSun[0]); ++i) {
     change.sunSec = kSun[i];
@@ -8475,6 +8783,7 @@ int main() {
   testWatchWalk();
   testWriteDay();
   testWriteAlert();
+  testAlarmWithoutTheVoltage();
   testSizes();
   testReadDay();
   testJudging();

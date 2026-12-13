@@ -263,7 +263,10 @@ struct Change {
   uint32_t darkSec;  // how long without steady sun: so far, or for EVENT_BACK until it came back
   // For EVENT_DARK and EVENT_STILL_DARK, over the day before it (from DARK_SETTLE_SEC in, or
   // since the event before, or since that one was told where it was told late: Watch::said()):
-  float panelMaxV;   // the panel's highest voltage
+  float panelMaxV;   // the panel's highest voltage, of the polls that read it
+  bool voltsRead;    // a poll of that time read the panel's voltage. Without one (each poll read the
+                     // charge current alone), panelMaxV is 0 and no reading: writeAlert() leaves it
+                     // out, and the server's text names no voltage
   uint32_t sunSec;   // the time with sun on it, in runs too short to be steady (a second for a
                      // poll with sun that stands for no time)
   // For EVENT_BACK: what the poll that brought the sun back read, with not a number for a
@@ -281,6 +284,7 @@ struct State {
   uint32_t sinceAlertSec;  // since EVENT_DARK or the last EVENT_STILL_DARK
   uint32_t windowSunSec;   // Change::sunSec so far
   float windowMaxV;        // Change::panelMaxV so far
+  bool windowVoltsRead;    // Change::voltsRead so far
   bool alert;              // EVENT_DARK was given, and EVENT_BACK not yet
   Change owed;             // the event that is still to be told (Watch::owed()); EVENT_NONE: none
 };
@@ -324,6 +328,7 @@ class Watch {
     change.event = EVENT_NONE;
     change.darkSec = state_.darkSec;
     change.panelMaxV = 0.0f;
+    change.voltsRead = false;
     change.sunSec = 0;
     change.back.batteryVolts = NAN;
     change.back.panelVolts = NAN;
@@ -416,6 +421,7 @@ class Watch {
       state_.sinceAlertSec = 0;
       state_.windowSunSec = 0;
       state_.windowMaxV = 0.0f;
+      state_.windowVoltsRead = false;
       state_.alert = false;
       return change;
     }
@@ -427,6 +433,7 @@ class Watch {
     }
     if (state_.alert || state_.darkSec >= DARK_SETTLE_SEC) {
       if (panelV > state_.windowMaxV) state_.windowMaxV = panelV;
+      if (haveVolts) state_.windowVoltsRead = true;
       if (sun) {
         // Of a poll that stands for time from before DARK_SETTLE_SEC in and from after, only the
         // time after: the time before is the day's last light, and its sun is not the alarm's
@@ -460,10 +467,12 @@ class Watch {
       change.event = EVENT_STILL_DARK;
     }
     change.panelMaxV = state_.windowMaxV;
+    change.voltsRead = state_.windowVoltsRead;
     change.sunSec = state_.windowSunSec;
     state_.sinceAlertSec = 0;
     state_.windowSunSec = 0;
     state_.windowMaxV = 0.0f;
+    state_.windowVoltsRead = false;
     if (change.event == EVENT_STILL_DARK &&
         (state_.owed.event == EVENT_DARK || state_.owed.event == EVENT_STILL_DARK)) {
       // A repeat falls due while the alarm before it, or the repeat before it, is still to be
@@ -476,6 +485,7 @@ class Watch {
       // day without any, whose text would say "no sun" of the whole time.
       state_.owed.darkSec = change.darkSec;
       if (change.panelMaxV > state_.owed.panelMaxV) state_.owed.panelMaxV = change.panelMaxV;
+      if (change.voltsRead) state_.owed.voltsRead = true;
       state_.owed.sunSec = addCapped(state_.owed.sunSec, change.sunSec);
       if (state_.owed.sunSec > state_.owed.darkSec) state_.owed.sunSec = state_.owed.darkSec;
     } else {
@@ -554,6 +564,9 @@ class Watch {
       if (state_.windowMaxV > told.panelMaxV) {
         told.panelMaxV = state_.windowMaxV;
       }
+      if (state_.windowVoltsRead) {
+        told.voltsRead = true;
+      }
       told.sunSec = addCapped(told.sunSec, state_.windowSunSec);
       if (told.sunSec > told.darkSec) {
         told.sunSec = told.darkSec;
@@ -571,6 +584,7 @@ class Watch {
     if (state_.owed.event == EVENT_DARK || state_.owed.event == EVENT_STILL_DARK) {
       state_.windowSunSec = 0;
       state_.windowMaxV = 0.0f;
+      state_.windowVoltsRead = false;
     }
     state_.owed = Change();
   }
@@ -719,7 +733,11 @@ inline bool writeAlert(const Change &change, JsonObject out) {
   out["alert"] = change.event == EVENT_BACK ? ALERT_OK : ALERT_DARK;
   out["h"] = hours > 0xFFFFUL ? 0xFFFFUL : hours;
   if (change.event != EVENT_BACK) {
-    out["avMax"] = tenths(change.panelMaxV < VOLTS_MAX ? change.panelMaxV : VOLTS_MAX);
+    // The highest voltage only where a poll read one: 0 V would be taken for a reading, and the
+    // server would tell of an input with nothing behind it (describeAlert()).
+    if (change.voltsRead) {
+      out["avMax"] = tenths(change.panelMaxV < VOLTS_MAX ? change.panelMaxV : VOLTS_MAX);
+    }
     const uint32_t sunMin = sunMinutesOf(change.sunSec);
     if (sunMin > 0) {
       out["sunM"] = sunMin > 0xFFFFUL ? 0xFFFFUL : sunMin;
@@ -731,7 +749,9 @@ inline bool writeAlert(const Change &change, JsonObject out) {
 // The watch's flash copy: the day so far and the time without sun, in seconds, and the event
 // that is still to be told, while there is one ("ev", 1 to 3 as in Event, with what it says in
 // "evD", "evV" and "evS"; for the sun's return also what the poll that brought it back read, in
-// "evB", "evA" and "evI", each that the poll took). It takes STATE_JSON_MAX characters at the most
+// "evB", "evA" and "evI", each that the poll took). The panel's highest voltage of the time that an
+// alarm tells of ("dV" so far, "evV" of the owed alarm) is there only where a poll of that time
+// read the panel's voltage (Change::voltsRead). It takes STATE_JSON_MAX characters at the most
 // (testSizes()).
 static const uint8_t STATE_VERSION = 1;
 static const size_t STATE_JSON_MAX = 256;
@@ -772,12 +792,16 @@ inline void writeState(const Watch &watch, JsonObject out) {
   out["dark"] = s.darkSec;
   out["al"] = s.alert ? 1 : 0;
   out["rep"] = s.sinceAlertSec;
-  out["dV"] = hundredths(s.windowMaxV < VOLTS_MAX ? s.windowMaxV : VOLTS_MAX);
+  if (s.windowVoltsRead) {
+    out["dV"] = hundredths(s.windowMaxV < VOLTS_MAX ? s.windowMaxV : VOLTS_MAX);
+  }
   out["dSun"] = s.windowSunSec;
   if (s.owed.event != EVENT_NONE) {
     out["ev"] = (uint8_t)s.owed.event;
     out["evD"] = s.owed.darkSec;
-    out["evV"] = hundredths(s.owed.panelMaxV < VOLTS_MAX ? s.owed.panelMaxV : VOLTS_MAX);
+    if (s.owed.voltsRead) {
+      out["evV"] = hundredths(s.owed.panelMaxV < VOLTS_MAX ? s.owed.panelMaxV : VOLTS_MAX);
+    }
     out["evS"] = s.owed.sunSec;
     if (s.owed.event == EVENT_BACK) {
       writeReading(out, "evB", s.owed.back.batteryVolts, VOLTS_MAX);
@@ -798,8 +822,11 @@ inline bool readState(JsonObjectConst in, Watch *watch) {
       return false;
     }
   }
-  if (!plausibleVolts(in["vMax"]) || !plausibleWatts(in["wMax"]) || !plausibleVolts(in["dV"]) ||
-      !in["al"].is<int>() || (in["al"].as<int>() != 0 && in["al"].as<int>() != 1)) {
+  // "dV" and "evV" are left out where no poll read the panel's voltage, and are voltages where
+  // they are there.
+  if (!plausibleVolts(in["vMax"]) || !plausibleWatts(in["wMax"]) ||
+      (!in["dV"].isNull() && !plausibleVolts(in["dV"])) || !in["al"].is<int>() ||
+      (in["al"].as<int>() != 0 && in["al"].as<int>() != 1)) {
     return false;
   }
   State s;
@@ -811,14 +838,17 @@ inline bool readState(JsonObjectConst in, Watch *watch) {
   s.darkSec = in["dark"].as<uint32_t>();
   s.alert = in["al"].as<int>() == 1;
   s.sinceAlertSec = in["rep"].as<uint32_t>();
-  s.windowMaxV = in["dV"].as<float>();
+  if (!in["dV"].isNull()) {
+    s.windowMaxV = in["dV"].as<float>();
+    s.windowVoltsRead = true;
+  }
   s.windowSunSec = in["dSun"].as<uint32_t>();
   if (s.day.sunSec > s.day.seenSec || s.sinceAlertSec > s.darkSec || s.windowSunSec > s.darkSec) {
     return false;
   }
   // The event still to be told: a copy without "ev" owes none.
   if (!in["ev"].isNull()) {
-    if (!in["ev"].is<int>() || !in["evD"].is<uint32_t>() || !plausibleVolts(in["evV"]) ||
+    if (!in["ev"].is<int>() || !in["evD"].is<uint32_t>() || (!in["evV"].isNull() && !plausibleVolts(in["evV"])) ||
         !in["evS"].is<uint32_t>()) {
       return false;
     }
@@ -828,7 +858,10 @@ inline bool readState(JsonObjectConst in, Watch *watch) {
     }
     s.owed.event = (Event)event;
     s.owed.darkSec = in["evD"].as<uint32_t>();
-    s.owed.panelMaxV = in["evV"].as<float>();
+    if (!in["evV"].isNull()) {
+      s.owed.panelMaxV = in["evV"].as<float>();
+      s.owed.voltsRead = true;
+    }
     s.owed.sunSec = in["evS"].as<uint32_t>();
     // The sun's return is owed with the alarm off, the other two with it on.
     if ((s.owed.event == EVENT_BACK) == s.alert || s.owed.sunSec > s.owed.darkSec) {
@@ -1764,7 +1797,9 @@ static const float OPEN_INPUT_V = 3.0f;
 struct Alert {
   bool dark;          // "panel_dark"; false for "panel_ok"
   uint16_t hours;     // without steady sun
-  float panelMaxV;    // the panel's highest voltage over the day before (dark only)
+  float panelMaxV;    // the panel's highest voltage over the day before (dark only) ...
+  bool voltsRead;     // ... which the note gave ("avMax"): a poll of that day read the panel's
+                      // voltage. Without it panelMaxV is 0, and no reading.
   uint16_t sunMin;    // minutes of sun in that day, in short runs (dark only)
 };
 
@@ -1783,10 +1818,14 @@ inline bool readAlert(JsonObjectConst in, Alert *alert) {
   alert->dark = strcmp(name, ALERT_DARK) == 0;
   alert->hours = in["h"].as<uint16_t>();
   if (alert->dark) {
-    if (!plausibleVolts(in["avMax"])) {
-      return false;
+    // The highest voltage is left out where no poll of that day read the panel's voltage.
+    if (!in["avMax"].isNull()) {
+      if (!plausibleVolts(in["avMax"])) {
+        return false;
+      }
+      alert->panelMaxV = in["avMax"].as<float>();
+      alert->voltsRead = true;
     }
-    alert->panelMaxV = in["avMax"].as<float>();
     if (!in["sunM"].isNull()) {
       if (!in["sunM"].is<uint16_t>()) {
         return false;
@@ -1810,7 +1849,11 @@ inline bool fits(int written, size_t size) { return written >= 0 && (size_t)writ
 // sun in bursts says "no steady sun" in every one of its wordings, the bursts' minutes in all
 // but the last, and "no sun" is said only of an alarm without any. (The last wording has 26
 // characters at the most, 27 bytes with the zero that ends it: a buffer smaller than that cuts
-// it short, as it would any text.) In plain ASCII, so that a text message holds all 160 of them.
+// it short, as it would any text.) An alarm without sun whose note has no highest voltage (no
+// poll of its day read the panel's voltage, Alert::voltsRead) names none, nor what a voltage
+// would tell of the panel's input: it says that only the charge current was read, and its
+// shorter wording goes without a voltage. In plain ASCII, so that a text message holds all 160
+// of them.
 inline void describeAlert(const Alert &alert, const char *site, float batteryVolts, float panelVolts, char *out,
                           size_t size) {
   if (size == 0) {
@@ -1840,6 +1883,11 @@ inline void describeAlert(const Alert &alert, const char *site, float batteryVol
                          "%s: no steady sun on the solar panel for %u h, only %u min in bursts (battery %.1fV)", site,
                          hours, (unsigned)alert.sunMin, (double)batteryVolts);
     }
+  } else if (!alert.voltsRead) {
+    written = snprintf(out, size,
+                       "%s: no sun on the solar panel for %u h (battery %.1fV). Its voltage was not read, only "
+                       "its charge current.",
+                       site, hours, (double)batteryVolts);
   } else if (alert.panelMaxV < OPEN_INPUT_V) {
     written = snprintf(out, size,
                        "%s: no sun on the solar panel for %u h: it read %.1fV at most (battery %.1fV). "
@@ -1852,8 +1900,13 @@ inline void describeAlert(const Alert &alert, const char *site, float batteryVol
                        site, hours, (double)alert.panelMaxV, (double)batteryVolts);
   }
   if (alert.dark && alert.sunMin == 0 && !fits(written, size)) {
-    written = snprintf(out, size, "%s: no sun on the solar panel for %u h (%.1fV at most, battery %.1fV)", site, hours,
-                       (double)alert.panelMaxV, (double)batteryVolts);
+    if (alert.voltsRead) {
+      written = snprintf(out, size, "%s: no sun on the solar panel for %u h (%.1fV at most, battery %.1fV)", site,
+                         hours, (double)alert.panelMaxV, (double)batteryVolts);
+    } else {
+      written = snprintf(out, size, "%s: no sun on the solar panel for %u h (battery %.1fV)", site, hours,
+                         (double)batteryVolts);
+    }
   }
   if (!fits(written, size)) {
     snprintf(out, size, "Solar panel: %s",

@@ -731,12 +731,12 @@ static void testSunnyDay() {
   CHECK_TEXT(flash(), "(none)");
   poll(360 * kMin, kSunB, kSunP, kSunA);
   CHECK_NUM(gWrites, 1);  // 6 hours after the start
-  CHECK_TEXT(flash(), "{\"ver\":1,\"seen\":21540,\"sun\":21540,\"vMax\":18.4,\"wMax\":39.6,\"dark\":0,\"al\":0,\"rep\":0,\"dV\":0,\"dSun\":0}");
+  CHECK_TEXT(flash(), "{\"ver\":1,\"seen\":21540,\"sun\":21540,\"vMax\":18.4,\"wMax\":39.6,\"dark\":0,\"al\":0,\"rep\":0,\"dSun\":0}");
   polls(361 * kMin, kMin, 241, kSunB, kSunP, kSunA);  // up to 601 minutes after the start
   CHECK_NUM(gPanelWatch.today().seenSec, 36000);
   CHECK_NUM(gPanelWatch.today().sunSec, 36000);
   CHECK_NUM(gWrites, 1);  // and not again in the 4 hours since
-  CHECK_TEXT(flash(), "{\"ver\":1,\"seen\":21540,\"sun\":21540,\"vMax\":18.4,\"wMax\":39.6,\"dark\":0,\"al\":0,\"rep\":0,\"dV\":0,\"dSun\":0}");
+  CHECK_TEXT(flash(), "{\"ver\":1,\"seen\":21540,\"sun\":21540,\"vMax\":18.4,\"wMax\":39.6,\"dark\":0,\"al\":0,\"rep\":0,\"dSun\":0}");
   CHECK_NUM(gNotes.size(), 0);
   CHECK_NUM(gSerialLogs.size(), 0);
   CHECK_TEXT(gSerial, "");
@@ -761,7 +761,7 @@ static void testSunnyDay() {
   finishPanelDay();
   CHECK_NUM(gPanelWatch.today().seenSec, 0);
   CHECK_NUM(gWrites, 2);
-  CHECK_TEXT(flash(), "{\"ver\":1,\"seen\":0,\"sun\":0,\"vMax\":0,\"wMax\":0,\"dark\":0,\"al\":0,\"rep\":0,\"dV\":0,\"dSun\":0}");
+  CHECK_TEXT(flash(), "{\"ver\":1,\"seen\":0,\"sun\":0,\"vMax\":0,\"wMax\":0,\"dark\":0,\"al\":0,\"rep\":0,\"dSun\":0}");
   CHECK_TEXT(daily(true), "{\"c\":\"dev:860000000000001\",\"solar\":{\"commOk\":1}}");
   // The poll after it stands for the time since the one before the report.
   poll(602 * kMin, kSunB, 17.0f, 2.0f);
@@ -773,7 +773,7 @@ static void testSunnyDay() {
   CHECK_NUM(gWrites, 2);
   poll(961 * kMin, kSunB, 17.0f, 2.0f);  // 6 hours after the day's end
   CHECK_NUM(gWrites, 3);
-  CHECK_TEXT(flash(), "{\"ver\":1,\"seen\":21600,\"sun\":21600,\"vMax\":17,\"wMax\":26.4,\"dark\":0,\"al\":0,\"rep\":0,\"dV\":0,\"dSun\":0}");
+  CHECK_TEXT(flash(), "{\"ver\":1,\"seen\":21600,\"sun\":21600,\"vMax\":17,\"wMax\":26.4,\"dark\":0,\"al\":0,\"rep\":0,\"dSun\":0}");
 }
 
 // 26 hours without sun: one alarm note, again after 24 hours, and "panel_ok" when the sun is back.
@@ -811,11 +811,11 @@ static void testDarkAlarm() {
   CHECK_NUM(gWrites, 6);
   if (gNotes.size() == 1) {
     CHECK_TEXT(gNotes[0].flashThen,
-               "{\"ver\":1,\"seen\":93600,\"sun\":0,\"vMax\":0.3,\"wMax\":0,\"dark\":93600,\"al\":1,\"rep\":0,\"dV\":0,\"dSun\":0,"
+               "{\"ver\":1,\"seen\":93600,\"sun\":0,\"vMax\":0.3,\"wMax\":0,\"dark\":93600,\"al\":1,\"rep\":0,\"dSun\":0,"
                "\"ev\":1,\"evD\":93600,\"evV\":0.3,\"evS\":0}");
   }
   // ... and after it, without, so that a restart does not send it again.
-  CHECK_TEXT(flash(), "{\"ver\":1,\"seen\":93600,\"sun\":0,\"vMax\":0.3,\"wMax\":0,\"dark\":93600,\"al\":1,\"rep\":0,\"dV\":0,\"dSun\":0}");
+  CHECK_TEXT(flash(), "{\"ver\":1,\"seen\":93600,\"sun\":0,\"vMax\":0.3,\"wMax\":0,\"dark\":93600,\"al\":1,\"rep\":0,\"dSun\":0}");
   CHECK(gPanelWatch.owed().event == panelday::EVENT_NONE);
   // The daily report says the hours while the alarm is on.
   CHECK_TEXT(daily(true), "{\"c\":\"dev:860000000000001\",\"solar\":{\"commOk\":1,\"panel\":{\"seen\":1560,\"sun\":0,\"vMax\":0.3,\"wMax\":0,\"dark\":26}}}");
@@ -841,10 +841,10 @@ static void testDarkAlarm() {
   if (gSerialLogs.size() == 2) {
     CHECK_TEXT(gSerialLogs[1], "Solar panel: no steady sun for 50 h (panel 14.50V at most, battery 12.60V)");
   }
-  CHECK_TEXT(flash(), "{\"ver\":1,\"seen\":86400,\"sun\":240,\"vMax\":14.5,\"wMax\":1.26,\"dark\":180000,\"al\":1,\"rep\":0,\"dV\":0,\"dSun\":0}");
+  CHECK_TEXT(flash(), "{\"ver\":1,\"seen\":86400,\"sun\":240,\"vMax\":14.5,\"wMax\":1.26,\"dark\":180000,\"al\":1,\"rep\":0,\"dSun\":0}");
   if (gNotes.size() == 2) {
     CHECK_TEXT(gNotes[1].flashThen,
-               "{\"ver\":1,\"seen\":86400,\"sun\":240,\"vMax\":14.5,\"wMax\":1.26,\"dark\":180000,\"al\":1,\"rep\":0,\"dV\":0,\"dSun\":0,"
+               "{\"ver\":1,\"seen\":86400,\"sun\":240,\"vMax\":14.5,\"wMax\":1.26,\"dark\":180000,\"al\":1,\"rep\":0,\"dSun\":0,"
                "\"ev\":2,\"evD\":180000,\"evV\":14.5,\"evS\":240}");
   }
 
@@ -872,10 +872,10 @@ static void testDarkAlarm() {
   CHECK_NUM(gWrites, writesBefore + 2);  // written before the note and after it
   if (gNotes.size() == 3) {
     CHECK_TEXT(gNotes[2].flashThen,
-               "{\"ver\":1,\"seen\":87060,\"sun\":900,\"vMax\":18.4,\"wMax\":39.6,\"dark\":0,\"al\":0,\"rep\":0,\"dV\":0,\"dSun\":0,"
-               "\"ev\":3,\"evD\":180660,\"evV\":0,\"evS\":0,\"evB\":13.2,\"evA\":18.4,\"evI\":3}");
+               "{\"ver\":1,\"seen\":87060,\"sun\":900,\"vMax\":18.4,\"wMax\":39.6,\"dark\":0,\"al\":0,\"rep\":0,\"dSun\":0,"
+               "\"ev\":3,\"evD\":180660,\"evS\":0,\"evB\":13.2,\"evA\":18.4,\"evI\":3}");
   }
-  CHECK_TEXT(flash(), "{\"ver\":1,\"seen\":87060,\"sun\":900,\"vMax\":18.4,\"wMax\":39.6,\"dark\":0,\"al\":0,\"rep\":0,\"dV\":0,\"dSun\":0}");
+  CHECK_TEXT(flash(), "{\"ver\":1,\"seen\":87060,\"sun\":900,\"vMax\":18.4,\"wMax\":39.6,\"dark\":0,\"al\":0,\"rep\":0,\"dSun\":0}");
   // No "dark" in the daily report once the alarm is off.
   CHECK_TEXT(daily(true), "{\"c\":\"dev:860000000000001\",\"solar\":{\"commOk\":1,\"panel\":{\"seen\":1451,\"sun\":15,\"vMax\":18.4,\"wMax\":39.6}}}");
   CHECK_NUM(gOpenFiles, 0);
@@ -915,7 +915,7 @@ static void testHibernate() {
   CHECK_NUM(gNotes.size(), 1);       // the repeat is left out ...
   CHECK_NUM(gSerialLogs.size(), 1);  // ... and not logged as sent, ...
   CHECK(gPanelWatch.owed().event == panelday::EVENT_NONE);  // ... nor kept for later
-  CHECK_TEXT(flash(), "{\"ver\":1,\"seen\":180000,\"sun\":0,\"vMax\":0.3,\"wMax\":0,\"dark\":180000,\"al\":1,\"rep\":0,\"dV\":0,\"dSun\":0}");
+  CHECK_TEXT(flash(), "{\"ver\":1,\"seen\":180000,\"sun\":0,\"vMax\":0.3,\"wMax\":0,\"dark\":180000,\"al\":1,\"rep\":0,\"dSun\":0}");
   ms = polls(ms + 10 * kMin, 10 * kMin, 144, kDarkB, kDarkP, kDarkA);  // and 24 h more
   CHECK_NUM(gNotes.size(), 1);
   // Out of hibernation: the next repeat goes out again.
@@ -1254,17 +1254,21 @@ static void testKeptVoltageIsNoReading() {
   CHECK_NUM(gNotes.size(), 0);
   ms += kMin;
   pollRaw(ms, rawVolts(12.6), 0xFFFD, 0xFFF8);
-  // The alarm, after 26 hours of them. No poll of the day before read a voltage, so the highest
-  // is 0, and the note has no "av": the 18.4 V are not this poll's.
+  // The alarm, after 26 hours of them. No poll of the day before read a voltage, so the note has
+  // no highest ("avMax"), which would be 0 V and read as an input with nothing behind it, and no
+  // "av": the 18.4 V are not this poll's. Nor do the log and the flash copy give one.
   CHECK_NUM(gNotes.size(), 1);
   if (gNotes.size() == 1) {
     CHECK_TEXT(gNotes[0].json,
                "{\"c\":\"dev:860000000000001\",\"s\":\"Silas\",\"y\":\"solar\",\"t\":1796400000,\"alert\":\"panel_dark\",\"h\":26,"
-               "\"avMax\":0,\"bv\":12.6,\"ic\":0,\"se\":true}");
+               "\"bv\":12.6,\"ic\":0,\"se\":true}");
+    CHECK_TEXT(gNotes[0].flashThen,
+               "{\"ver\":1,\"seen\":97200,\"sun\":3600,\"vMax\":18.4,\"wMax\":39.61,\"dark\":93600,\"al\":1,\"rep\":0,\"dSun\":0,"
+               "\"ev\":1,\"evD\":93600,\"evS\":0}");
   }
   CHECK_NUM(gSerialLogs.size(), 1);
   if (gSerialLogs.size() == 1) {
-    CHECK_TEXT(gSerialLogs[0], "Solar panel: no steady sun for 26 h (panel 0.00V at most, battery 12.60V)");
+    CHECK_TEXT(gSerialLogs[0], "Solar panel: no steady sun for 26 h (panel voltage not read, battery 12.60V)");
   }
   // The day's highest voltage is that of the hour in the sun, and of no poll since.
   CHECK_TEXT(daily(true), "{\"c\":\"dev:860000000000001\",\"solar\":{\"commOk\":1,\"panel\":{\"seen\":1620,\"sun\":60,\"vMax\":18.4,\"wMax\":39.6,\"dark\":26}}}");
@@ -1443,7 +1447,7 @@ static void testRestartBeforeTheNote() {
   }
   CHECK(gPanelWatch.owed().event == panelday::EVENT_NONE);
   CHECK_NUM(gWrites, 1);  // the copy, without the alarm
-  CHECK_TEXT(flash(), "{\"ver\":1,\"seen\":93600,\"sun\":0,\"vMax\":0.3,\"wMax\":0,\"dark\":93600,\"al\":1,\"rep\":0,\"dV\":0,\"dSun\":0}");
+  CHECK_TEXT(flash(), "{\"ver\":1,\"seen\":93600,\"sun\":0,\"vMax\":0.3,\"wMax\":0,\"dark\":93600,\"al\":1,\"rep\":0,\"dSun\":0}");
   // The polls after it send nothing more, until the repeat.
   unsigned long ms = polls(3 * kMin, kMin, 1439, kDarkB, kDarkP, kDarkA);
   CHECK_NUM(gNotes.size(), 1);
@@ -1615,6 +1619,73 @@ static void testAlarmWaitsForAReading() {
   CHECK_NUM(gOpenFiles, 0);
 }
 
+// An alarm of a time in which no poll read the panel's voltage, only the charge current, gives no
+// highest voltage: not in the note ("avMax"), the log or the flash copy, and not after a restart.
+// 0 V would be taken for a reading, and the server would tell of an input with nothing behind it
+// (the review's 21st round). A voltage of 0.0 that a poll read is one.
+static void testAlarmWithoutTheVoltage() {
+  const std::string kHead =
+      "{\"c\":\"dev:860000000000001\",\"s\":\"Silas\",\"y\":\"solar\",\"t\":1796400000,\"alert\":\"panel_dark\",";
+  start();
+  wipeFlash();
+  unsigned long ms = 0;
+  for (unsigned i = 1; i <= 1561; ++i) {
+    ms = i * kMin;
+    pollWithout(ms, kDarkB, false, 0.0f, true, kDarkA);
+  }
+  CHECK_NUM(gNotes.size(), 1);
+  const std::string owing = gNotes.empty() ? "" : gNotes[0].flashThen;
+  if (gNotes.size() == 1) {
+    CHECK_TEXT(gNotes[0].json, kHead + "\"h\":26,\"bv\":12.6,\"ic\":0,\"se\":true}");
+  }
+  CHECK(owing.find("\"ev\":1,") != std::string::npos);
+  CHECK(owing.find("\"evV\"") == std::string::npos && owing.find("\"dV\"") == std::string::npos);
+  CHECK_NUM(gSerialLogs.size(), 1);
+  if (gSerialLogs.size() == 1) {
+    CHECK_TEXT(gSerialLogs[0], "Solar panel: no steady sun for 26 h (panel voltage not read, battery 12.60V)");
+  }
+  CHECK(flash().find("\"dV\"") == std::string::npos);
+  // Its repeat a day later, of a day that read the current alone too.
+  for (unsigned i = 0; i < 1440; ++i) {
+    ms += kMin;
+    pollWithout(ms, kDarkB, false, 0.0f, true, kDarkA);
+  }
+  CHECK_NUM(gNotes.size(), 2);
+  if (gNotes.size() == 2) {
+    CHECK_TEXT(gNotes[1].json, kHead + "\"h\":50,\"bv\":12.6,\"ic\":0,\"se\":true}");
+  }
+  CHECK_NUM(gSerialLogs.size(), 2);
+  if (gSerialLogs.size() == 2) {
+    CHECK_TEXT(gSerialLogs[1], "Solar panel: no steady sun for 50 h (panel voltage not read, battery 12.60V)");
+  }
+
+  // A restart before the first note: the copy owes an alarm without a highest, and the first
+  // poll after it that reads the current alone tells it without one ...
+  start();
+  putFlash(owing);
+  panelDayReady();
+  CHECK(gPanelWatch.owed().event == panelday::EVENT_DARK && !gPanelWatch.owed().voltsRead);
+  pollWithout(kMin, kDarkB, false, 0.0f, true, kDarkA);
+  CHECK_NUM(gNotes.size(), 1);
+  if (gNotes.size() == 1) {
+    CHECK_TEXT(gNotes[0].json, kHead + "\"h\":26,\"bv\":12.6,\"ic\":0,\"se\":true}");
+  }
+  // ... and one that reads the panel's 0.0 V tells it with that, a voltage that was read.
+  start();
+  putFlash(owing);
+  panelDayReady();
+  pollWithout(kMin, kDarkB, true, 0.0f, true, kDarkA);
+  CHECK_NUM(gNotes.size(), 1);
+  if (gNotes.size() == 1) {
+    CHECK_TEXT(gNotes[0].json, kHead + "\"h\":26,\"avMax\":0,\"bv\":12.6,\"av\":0,\"ic\":0,\"se\":true}");
+  }
+  CHECK_NUM(gSerialLogs.size(), 2);  // the restart's line, and the alarm's
+  if (gSerialLogs.size() == 2) {
+    CHECK_TEXT(gSerialLogs[1], "Solar panel: no steady sun for 26 h (panel 0.00V at most, battery 12.60V)");
+  }
+  CHECK_NUM(gOpenFiles, 0);
+}
+
 // One poll that reads sun after an outage is not steady sun: the alarm stays on, and no
 // "panel_ok" goes out.
 static void testOneSunnyPollAfterAnOutage() {
@@ -1701,22 +1772,27 @@ static void testFailedPollsAcrossTheClockWrap() {
 static void testUnreadableCopy() {
   const char *const kLog = "Solar panel: flash copy not readable, day starts from nothing";
   const char *const kGood =
-      "{\"ver\":1,\"seen\":7200,\"sun\":3600,\"vMax\":18.4,\"wMax\":39.6,\"dark\":600,\"al\":0,\"rep\":0,\"dV\":0,\"dSun\":0}";
+      "{\"ver\":1,\"seen\":7200,\"sun\":3600,\"vMax\":18.4,\"wMax\":39.6,\"dark\":600,\"al\":0,\"rep\":0,\"dSun\":0}";
   const std::string bad[] = {
       "",
       "garbage",
       "[1,2,3]",
-      "{\"ver\":2,\"seen\":7200,\"sun\":3600,\"vMax\":18.4,\"wMax\":39.6,\"dark\":600,\"al\":0,\"rep\":0,\"dV\":0,\"dSun\":0}",
-      "{\"ver\":1,\"seen\":3600,\"sun\":7200,\"vMax\":18.4,\"wMax\":39.6,\"dark\":600,\"al\":0,\"rep\":0,\"dV\":0,\"dSun\":0}",
+      "{\"ver\":2,\"seen\":7200,\"sun\":3600,\"vMax\":18.4,\"wMax\":39.6,\"dark\":600,\"al\":0,\"rep\":0,\"dSun\":0}",
+      "{\"ver\":1,\"seen\":3600,\"sun\":7200,\"vMax\":18.4,\"wMax\":39.6,\"dark\":600,\"al\":0,\"rep\":0,\"dSun\":0}",
       "{\"ver\":1,\"seen\":7200,\"sun\":3600,\"vMax\":18.4,\"wMax\":39.6,\"dark\":600,\"al\":0,\"rep\":0,\"dV\":0",
       // longer than a copy can be: read up to its limit, which cuts it short
-      std::string("{\"ver\":1,\"seen\":7200,\"sun\":3600,\"vMax\":18.4,\"wMax\":39.6,\"dark\":600,\"al\":0,\"rep\":0,\"dV\":0,\"dSun\":0,\"x\":\"") +
+      std::string("{\"ver\":1,\"seen\":7200,\"sun\":3600,\"vMax\":18.4,\"wMax\":39.6,\"dark\":600,\"al\":0,\"rep\":0,\"dSun\":0,\"x\":\"") +
           std::string(panelday::STATE_JSON_MAX, 'x') + "\"}",
       // an alarm owed with the alarm off, and one with a member missing
-      "{\"ver\":1,\"seen\":7200,\"sun\":3600,\"vMax\":18.4,\"wMax\":39.6,\"dark\":600,\"al\":0,\"rep\":0,\"dV\":0,\"dSun\":0,"
+      "{\"ver\":1,\"seen\":7200,\"sun\":3600,\"vMax\":18.4,\"wMax\":39.6,\"dark\":600,\"al\":0,\"rep\":0,\"dSun\":0,"
       "\"ev\":1,\"evD\":600,\"evV\":0.3,\"evS\":0}",
-      "{\"ver\":1,\"seen\":7200,\"sun\":3600,\"vMax\":18.4,\"wMax\":39.6,\"dark\":600,\"al\":1,\"rep\":0,\"dV\":0,\"dSun\":0,"
-      "\"ev\":1,\"evD\":600,\"evS\":0}",
+      "{\"ver\":1,\"seen\":7200,\"sun\":3600,\"vMax\":18.4,\"wMax\":39.6,\"dark\":600,\"al\":1,\"rep\":0,\"dSun\":0,"
+      "\"ev\":1,\"evD\":600,\"evV\":0.3}",
+      // a highest voltage of an alarm's time that is no voltage
+      "{\"ver\":1,\"seen\":7200,\"sun\":3600,\"vMax\":18.4,\"wMax\":39.6,\"dark\":7800,\"al\":0,\"rep\":0,\"dV\":-1,"
+      "\"dSun\":0}",
+      "{\"ver\":1,\"seen\":7200,\"sun\":3600,\"vMax\":18.4,\"wMax\":39.6,\"dark\":600,\"al\":1,\"rep\":0,\"dSun\":0,"
+      "\"ev\":1,\"evD\":600,\"evV\":\"0.3\",\"evS\":0}",
   };
   for (const std::string &text : bad) {
     start();
@@ -1734,7 +1810,7 @@ static void testUnreadableCopy() {
     CHECK_NUM(gPanelDayLoadTries, 0);
     // The next save writes a good copy over it.
     CHECK(savePanelDay());
-    CHECK_TEXT(flash(), "{\"ver\":1,\"seen\":0,\"sun\":0,\"vMax\":0,\"wMax\":0,\"dark\":0,\"al\":0,\"rep\":0,\"dV\":0,\"dSun\":0}");
+    CHECK_TEXT(flash(), "{\"ver\":1,\"seen\":0,\"sun\":0,\"vMax\":0,\"wMax\":0,\"dark\":0,\"al\":0,\"rep\":0,\"dSun\":0}");
   }
   // The good one reads, also at the size limit of a copy.
   start();
@@ -1829,7 +1905,7 @@ static void testCopyNotReadYet() {
     }
     CHECK(gPanelWatch.owed().event == panelday::EVENT_NONE);
     CHECK_NUM(gWrites, 1);
-    CHECK_TEXT(flash(), "{\"ver\":1,\"seen\":93600,\"sun\":0,\"vMax\":0.4,\"wMax\":0,\"dark\":93600,\"al\":1,\"rep\":0,\"dV\":0,\"dSun\":0}");
+    CHECK_TEXT(flash(), "{\"ver\":1,\"seen\":93600,\"sun\":0,\"vMax\":0.4,\"wMax\":0,\"dark\":93600,\"al\":1,\"rep\":0,\"dSun\":0}");
     // The copy is not asked for again.
     poll(2 * kMin, kDarkB, kDarkP, kDarkA);
     CHECK_NUM(gOpens, 2);
@@ -2016,7 +2092,7 @@ static void testCopyNotReadYet() {
   // ... and it took the copy's place at once, as it was before that poll (the third reading:
   // left on flash until the next write that is due, the copy could read at a later start).
   CHECK_NUM(gWrites, 1);
-  CHECK_TEXT(flash(), "{\"ver\":1,\"seen\":0,\"sun\":0,\"vMax\":0,\"wMax\":0,\"dark\":0,\"al\":0,\"rep\":0,\"dV\":0,\"dSun\":0}");
+  CHECK_TEXT(flash(), "{\"ver\":1,\"seen\":0,\"sun\":0,\"vMax\":0,\"wMax\":0,\"dark\":0,\"al\":0,\"rep\":0,\"dSun\":0}");
   CHECK_NUM(gPanelDayCopyDarkSec, 0);
   poll(5 * kMin, kSunB, kSunP, kSunA);
   CHECK_NUM(gPanelWatch.today().seenSec, 60);
@@ -2024,7 +2100,7 @@ static void testCopyNotReadYet() {
   CHECK_NUM(gWrites, 1);
   CHECK(savePanelDay());
   // (A minute of sun is not steady sun yet, so the time without it runs: "dark" is 60.)
-  CHECK_TEXT(flash(), "{\"ver\":1,\"seen\":60,\"sun\":60,\"vMax\":18.4,\"wMax\":39.6,\"dark\":60,\"al\":0,\"rep\":0,\"dV\":0,\"dSun\":0}");
+  CHECK_TEXT(flash(), "{\"ver\":1,\"seen\":60,\"sun\":60,\"vMax\":18.4,\"wMax\":39.6,\"dark\":60,\"al\":0,\"rep\":0,\"dSun\":0}");
 
   // One reason after another: the copy is read at the try that works, here the fifth.
   start();
@@ -2101,7 +2177,7 @@ static void testCopyAfterAFailedCall() {
   CHECK(owing.find("\"dark\":93600,\"al\":1,") != std::string::npos);
   // The one saved before it: 20 hours without sun, no alarm yet.
   const std::string older =
-      "{\"ver\":1,\"seen\":72000,\"sun\":0,\"vMax\":0.3,\"wMax\":0,\"dark\":72000,\"al\":0,\"rep\":0,\"dV\":0,\"dSun\":0}";
+      "{\"ver\":1,\"seen\":72000,\"sun\":0,\"vMax\":0.3,\"wMax\":0,\"dark\":72000,\"al\":0,\"rep\":0,\"dV\":0.3,\"dSun\":0}";
 
   // A read of the copy fails at the start. The try at the next poll is the next file call, and the
   // folder one change earlier holds the older copy, or no copy (its first save was that change).
@@ -2207,7 +2283,7 @@ static void testCopyAfterAFailedCall() {
 }
 
 static void testCopyReadsAfterAReport() {
-  const char *const kEmptyDay = "{\"ver\":1,\"seen\":0,\"sun\":0,\"vMax\":0,\"wMax\":0,\"dark\":0,\"al\":0,\"rep\":0,\"dV\":0,\"dSun\":0}";
+  const char *const kEmptyDay = "{\"ver\":1,\"seen\":0,\"sun\":0,\"vMax\":0,\"wMax\":0,\"dark\":0,\"al\":0,\"rep\":0,\"dSun\":0}";
   const char *const kUnsentLine = "Solar panel: a daily report went by before the flash copy was read, so its day ends unsent\n";
   const std::string kUnsentLog = "Solar panel: flash copy read after a report, its day ends unsent";
   const std::string whole =
@@ -2219,7 +2295,7 @@ static void testCopyReadsAfterAReport() {
   polls(kMin, kMin, 1561, kDarkB, kDarkP, kDarkA);
   CHECK_NUM(gNotes.size(), 1);
   const std::string owing = gNotes.empty() ? "" : gNotes[0].flashThen;
-  CHECK_TEXT(owing, "{\"ver\":1,\"seen\":93600,\"sun\":0,\"vMax\":0.3,\"wMax\":0,\"dark\":93600,\"al\":1,\"rep\":0,\"dV\":0,\"dSun\":0,"
+  CHECK_TEXT(owing, "{\"ver\":1,\"seen\":93600,\"sun\":0,\"vMax\":0.3,\"wMax\":0,\"dark\":93600,\"al\":1,\"rep\":0,\"dSun\":0,"
                     "\"ev\":1,\"evD\":93600,\"evV\":0.3,\"evS\":0}");
 
   // The charger is polled, and the report falls between two tries: it is no try itself, has no
@@ -2255,11 +2331,11 @@ static void testCopyReadsAfterAReport() {
   CHECK_NUM(gNotes.size(), 1);
   if (gNotes.size() == 1) {
     CHECK_TEXT(gNotes[0].json, whole);
-    CHECK_TEXT(gNotes[0].flashThen, "{\"ver\":1,\"seen\":0,\"sun\":0,\"vMax\":0,\"wMax\":0,\"dark\":93600,\"al\":1,\"rep\":0,\"dV\":0,\"dSun\":0,"
+    CHECK_TEXT(gNotes[0].flashThen, "{\"ver\":1,\"seen\":0,\"sun\":0,\"vMax\":0,\"wMax\":0,\"dark\":93600,\"al\":1,\"rep\":0,\"dSun\":0,"
                                     "\"ev\":1,\"evD\":93600,\"evV\":0.3,\"evS\":0}");
   }
   CHECK_NUM(gWrites, 2);
-  CHECK_TEXT(flash(), "{\"ver\":1,\"seen\":0,\"sun\":0,\"vMax\":0.4,\"wMax\":0,\"dark\":93600,\"al\":1,\"rep\":0,\"dV\":0,\"dSun\":0}");
+  CHECK_TEXT(flash(), "{\"ver\":1,\"seen\":0,\"sun\":0,\"vMax\":0.4,\"wMax\":0,\"dark\":93600,\"al\":1,\"rep\":0,\"dSun\":0}");
   // The next report has the minutes since, and nothing of the day before it.
   poll(2 * kMin, kDarkB, kDarkP, kDarkA);
   CHECK_TEXT(daily(true), "{\"c\":\"dev:860000000000001\",\"solar\":{\"commOk\":1,\"panel\":{\"seen\":1,\"sun\":0,\"vMax\":0.4,\"wMax\":0,\"dark\":26}}}");
@@ -2288,7 +2364,7 @@ static void testCopyReadsAfterAReport() {
   // A day that holds readings and no time is a day all the same (its one poll stood for none),
   // and ends too.
   start();
-  putFlash("{\"ver\":1,\"seen\":0,\"sun\":0,\"vMax\":17.5,\"wMax\":20,\"dark\":0,\"al\":0,\"rep\":0,\"dV\":0,\"dSun\":0}");
+  putFlash("{\"ver\":1,\"seen\":0,\"sun\":0,\"vMax\":17.5,\"wMax\":20,\"dark\":0,\"al\":0,\"rep\":0,\"dSun\":0}");
   gOpensToFail = 1;
   CHECK(!panelDayReady());
   finishPanelDay();
@@ -2449,7 +2525,7 @@ static void testSaveFails() {
   CHECK_TEXT(flash(), "(none)");
   CHECK_NUM(gPanelWatch.today().seenSec, 11940);  // the watch goes on in RAM
   // ... and a copy is not read without it.
-  putFlash("{\"ver\":1,\"seen\":7200,\"sun\":3600,\"vMax\":18.4,\"wMax\":39.6,\"dark\":600,\"al\":0,\"rep\":0,\"dV\":0,\"dSun\":0}");
+  putFlash("{\"ver\":1,\"seen\":7200,\"sun\":3600,\"vMax\":18.4,\"wMax\":39.6,\"dark\":600,\"al\":0,\"rep\":0,\"dSun\":0}");
   start();
   gStorage = false;
   panelDayReady();
@@ -2468,7 +2544,7 @@ static void testSaveFails() {
   CHECK_TEXT(flash(), "(none)");
   poll(1080 * kMin, kSunB, kSunP, kSunA);
   CHECK_NUM(gWrites, 3);
-  CHECK_TEXT(flash(), "{\"ver\":1,\"seen\":64740,\"sun\":64740,\"vMax\":18.4,\"wMax\":39.6,\"dark\":0,\"al\":0,\"rep\":0,\"dV\":0,\"dSun\":0}");
+  CHECK_TEXT(flash(), "{\"ver\":1,\"seen\":64740,\"sun\":64740,\"vMax\":18.4,\"wMax\":39.6,\"dark\":0,\"al\":0,\"rep\":0,\"dSun\":0}");
 
   // The copy's writes fail when the alarm is due: the alarm goes out all the same, once.
   start();
@@ -2495,7 +2571,7 @@ static void testSaveFails() {
   poll(1561 * kMin, kDarkB, kDarkP, kDarkA);
   CHECK_NUM(gNotes.size(), 1);
   CHECK_NUM(gWrites, writesBefore + 2);
-  CHECK_TEXT(flash(), "{\"ver\":1,\"seen\":93600,\"sun\":0,\"vMax\":0.3,\"wMax\":0,\"dark\":93600,\"al\":1,\"rep\":0,\"dV\":0,\"dSun\":0}");
+  CHECK_TEXT(flash(), "{\"ver\":1,\"seen\":93600,\"sun\":0,\"vMax\":0.3,\"wMax\":0,\"dark\":93600,\"al\":1,\"rep\":0,\"dSun\":0}");
 
   // No memory for the copy: not written, not even in part.
   start();
@@ -2511,7 +2587,7 @@ static void testSaveFails() {
       CHECK_TEXT(flash(), "(none)");
     } else {
       CHECK(saved);
-      CHECK_TEXT(flash(), "{\"ver\":1,\"seen\":1740,\"sun\":1740,\"vMax\":18.4,\"wMax\":39.6,\"dark\":0,\"al\":0,\"rep\":0,\"dV\":0,\"dSun\":0}");
+      CHECK_TEXT(flash(), "{\"ver\":1,\"seen\":1740,\"sun\":1740,\"vMax\":18.4,\"wMax\":39.6,\"dark\":0,\"al\":0,\"rep\":0,\"dSun\":0}");
       wipeFlash();
     }
   }
@@ -2717,7 +2793,7 @@ static void testNoteWithoutMemory() {
   CHECK(gPanelDayReportPassed);
   CHECK_NUM(gWrites, writes + 1);
   CHECK_NUM(gPanelWatch.today().seenSec, 0);
-  CHECK_TEXT(flash(), "{\"ver\":1,\"seen\":0,\"sun\":0,\"vMax\":0,\"wMax\":0,\"dark\":1860,\"al\":0,\"rep\":0,\"dV\":0,\"dSun\":0}");
+  CHECK_TEXT(flash(), "{\"ver\":1,\"seen\":0,\"sun\":0,\"vMax\":0,\"wMax\":0,\"dark\":1860,\"al\":0,\"rep\":0,\"dSun\":0}");
 }
 
 // Steady sun ends a night. That is no event while the alarm is off, and the copy goes to flash
@@ -2742,7 +2818,7 @@ static void testRestartAfterTheMorningsSun() {
   CHECK_NUM(gWrites, 3);
   CHECK_NUM(gNotes.size(), 0);
   CHECK_NUM(gSerialLogs.size(), 0);
-  CHECK_TEXT(flash(), "{\"ver\":1,\"seen\":51060,\"sun\":660,\"vMax\":18.4,\"wMax\":39.6,\"dark\":0,\"al\":0,\"rep\":0,\"dV\":0,\"dSun\":0}");
+  CHECK_TEXT(flash(), "{\"ver\":1,\"seen\":51060,\"sun\":660,\"vMax\":18.4,\"wMax\":39.6,\"dark\":0,\"al\":0,\"rep\":0,\"dSun\":0}");
   // Sun for three hours more. Nothing is written: the 6 hours count from the morning's write.
   ms = polls(ms + kMin, kMin, 180, kSunB, kSunP, kSunA);
   CHECK_NUM(gWrites, 3);
@@ -3091,7 +3167,7 @@ static void testWritesADay() {
 // ends with that report, unsent. Before, the copy stayed unread for as long as monitoring was
 // off, was read at the first poll after, and its day was in the first report then.
 static void testSwitchedOffWithCopyUnread() {
-  const char *const kEmptyDay = "{\"ver\":1,\"seen\":0,\"sun\":0,\"vMax\":0,\"wMax\":0,\"dark\":0,\"al\":0,\"rep\":0,\"dV\":0,\"dSun\":0}";
+  const char *const kEmptyDay = "{\"ver\":1,\"seen\":0,\"sun\":0,\"vMax\":0,\"wMax\":0,\"dark\":0,\"al\":0,\"rep\":0,\"dSun\":0}";
   // Ten hours of sun, the copy at 6 hours. Monitoring is switched off, and the client restarts
   // before the day's report.
   start();
@@ -3401,9 +3477,9 @@ static void testFirmwareUpdate() {
   unsigned long ms = polls(kMin, kMin, 601, kSunB, kSunP, kSunA);
   ms = polls(ms + kMin, kMin, 100, kDarkB, kDarkP, kDarkA);
   CHECK_NUM(gWrites, 1);
-  CHECK_TEXT(flash(), "{\"ver\":1,\"seen\":21540,\"sun\":21540,\"vMax\":18.4,\"wMax\":39.6,\"dark\":0,\"al\":0,\"rep\":0,\"dV\":0,\"dSun\":0}");
+  CHECK_TEXT(flash(), "{\"ver\":1,\"seen\":21540,\"sun\":21540,\"vMax\":18.4,\"wMax\":39.6,\"dark\":0,\"al\":0,\"rep\":0,\"dSun\":0}");
   const std::string now = watchText();
-  CHECK_TEXT(now, "{\"ver\":1,\"seen\":42000,\"sun\":36000,\"vMax\":18.4,\"wMax\":39.6,\"dark\":6000,\"al\":0,\"rep\":0,\"dV\":0,\"dSun\":0}");
+  CHECK_TEXT(now, "{\"ver\":1,\"seen\":42000,\"sun\":36000,\"vMax\":18.4,\"wMax\":39.6,\"dark\":6000,\"al\":0,\"rep\":0,\"dSun\":0}");
   // An update is ready. Its staging fails this time, so the function runs to its end.
   updateReady();
   enableDfuMode();
@@ -3440,7 +3516,7 @@ static void testFirmwareUpdate() {
   CHECK_NUM(gWrites, 0);
   CHECK_TEXT(flash(), "(none)");
   const std::string hour = watchText();
-  CHECK_TEXT(hour, "{\"ver\":1,\"seen\":3600,\"sun\":3600,\"vMax\":18.4,\"wMax\":39.6,\"dark\":0,\"al\":0,\"rep\":0,\"dV\":0,\"dSun\":0}");
+  CHECK_TEXT(hour, "{\"ver\":1,\"seen\":3600,\"sun\":3600,\"vMax\":18.4,\"wMax\":39.6,\"dark\":0,\"al\":0,\"rep\":0,\"dSun\":0}");
   updateReady();
   gConfigDirty = true;
   gDfuResult = true;
@@ -3495,7 +3571,7 @@ static void testFirmwareUpdate() {
   // While the flash copy is still to be read, nothing is written over it for an update either.
   start();
   wipeFlash();
-  const char *const kCopy = "{\"ver\":1,\"seen\":30000,\"sun\":12000,\"vMax\":18.4,\"wMax\":39.6,\"dark\":0,\"al\":0,\"rep\":0,\"dV\":0,\"dSun\":0}";
+  const char *const kCopy = "{\"ver\":1,\"seen\":30000,\"sun\":12000,\"vMax\":18.4,\"wMax\":39.6,\"dark\":0,\"al\":0,\"rep\":0,\"dSun\":0}";
   putFlash(kCopy);
   gOpensToFail = 1;
   CHECK(!panelDayReady());
@@ -3561,7 +3637,7 @@ static void testMonitoringSwitchedOff() {
   CHECK_NUM(gPanelWatch.today().sunSec, 0);
   CHECK(gPanelWatch.today().panelMaxV == 0.0f && gPanelWatch.today().bestW == 0.0f);
   CHECK_NUM(gWrites, 2);
-  CHECK_TEXT(flash(), "{\"ver\":1,\"seen\":0,\"sun\":0,\"vMax\":0,\"wMax\":0,\"dark\":0,\"al\":0,\"rep\":0,\"dV\":0,\"dSun\":0}");
+  CHECK_TEXT(flash(), "{\"ver\":1,\"seen\":0,\"sun\":0,\"vMax\":0,\"wMax\":0,\"dark\":0,\"al\":0,\"rep\":0,\"dSun\":0}");
   // The reports of the days it stays off write nothing more.
   for (int day = 0; day < 5; ++day) {
     CHECK_TEXT(daily(false), "{\"c\":\"dev:860000000000001\"}");
@@ -3589,7 +3665,7 @@ static void testMonitoringSwitchedOff() {
   finishPanelDay();
   CHECK_NUM(gPanelWatch.today().seenSec, 0);
   CHECK_NUM(gWrites, 1);
-  CHECK_TEXT(flash(), "{\"ver\":1,\"seen\":0,\"sun\":0,\"vMax\":0,\"wMax\":0,\"dark\":0,\"al\":0,\"rep\":0,\"dV\":0,\"dSun\":0}");
+  CHECK_TEXT(flash(), "{\"ver\":1,\"seen\":0,\"sun\":0,\"vMax\":0,\"wMax\":0,\"dark\":0,\"al\":0,\"rep\":0,\"dSun\":0}");
   finishPanelDay();
   CHECK_NUM(gWrites, 1);
 
@@ -3608,7 +3684,7 @@ static void testMonitoringSwitchedOff() {
   finishPanelDay();
   CHECK(panelday::empty(gPanelWatch.today()));
   CHECK_NUM(gWrites, 1);
-  CHECK_TEXT(flash(), "{\"ver\":1,\"seen\":0,\"sun\":0,\"vMax\":0,\"wMax\":0,\"dark\":0,\"al\":0,\"rep\":0,\"dV\":0,\"dSun\":0}");
+  CHECK_TEXT(flash(), "{\"ver\":1,\"seen\":0,\"sun\":0,\"vMax\":0,\"wMax\":0,\"dark\":0,\"al\":0,\"rep\":0,\"dSun\":0}");
   finishPanelDay();
   CHECK_NUM(gWrites, 1);
   gConfig.solarCharger.enabled = true;
@@ -4172,7 +4248,7 @@ static void testFirstAlarmNeverSent() {
       found = true;
       const std::string owing = flash();
       CHECK_TEXT(owing,
-                 "{\"ver\":1,\"seen\":180000,\"sun\":1200,\"vMax\":18.4,\"wMax\":1.26,\"dark\":180000,\"al\":1,\"rep\":0,\"dV\":0,"
+                 "{\"ver\":1,\"seen\":180000,\"sun\":1200,\"vMax\":18.4,\"wMax\":1.26,\"dark\":180000,\"al\":1,\"rep\":0,"
                  "\"dSun\":0,\"ev\":1,\"evD\":180000,\"evV\":18.4,\"evS\":1200}");
       start();
       gPowerState = POWER_STATE_CRITICAL_HIBERNATE;
@@ -5317,7 +5393,7 @@ static void testStartsReading() {
   // watch, which is not there yet: it is timed and marked as seen, and no try at the copy is
   // made for it, in the first pass or in any pass after. The first poll makes the next try at
   // the copy, as before, and is the first poll of the watch that the copy gives.
-  const char *const kCopy = "{\"ver\":1,\"seen\":30000,\"sun\":12000,\"vMax\":18.4,\"wMax\":39.6,\"dark\":0,\"al\":0,\"rep\":0,\"dV\":0,\"dSun\":0}";
+  const char *const kCopy = "{\"ver\":1,\"seen\":30000,\"sun\":12000,\"vMax\":18.4,\"wMax\":39.6,\"dark\":0,\"al\":0,\"rep\":0,\"dSun\":0}";
   putFlash(kCopy);
   setupAt(2000, goodRead(kDarkB, kDarkP, kDarkA), 3600, 1);
   gSolarManager.byInterval = true;
@@ -5652,7 +5728,7 @@ static void testDayEndsWithAStartsReading() {
   // it is in a pass, and no try at the copy is made for it: the copy stays as it is, and the next
   // poll makes the next try. The reading never reaches the watch.
   {
-    const char *const kCopy = "{\"ver\":1,\"seen\":30000,\"sun\":12000,\"vMax\":18.4,\"wMax\":39.6,\"dark\":0,\"al\":0,\"rep\":0,\"dV\":0,\"dSun\":0}";
+    const char *const kCopy = "{\"ver\":1,\"seen\":30000,\"sun\":12000,\"vMax\":18.4,\"wMax\":39.6,\"dark\":0,\"al\":0,\"rep\":0,\"dSun\":0}";
     putFlash(kCopy);
     setupAt(2000, failedRead(), 60, 3);
     CHECK(!gPanelDayReady);
@@ -6824,6 +6900,7 @@ int main() {
   testRestart();
   testRestartBeforeTheNote();
   testAlarmWaitsForAReading();
+  testAlarmWithoutTheVoltage();
   testRestartAfterTheMorningsSun();
   testWritesForTheSunsReturn();
   testWritesADay();

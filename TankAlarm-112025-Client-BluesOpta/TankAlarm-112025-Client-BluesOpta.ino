@@ -8209,9 +8209,14 @@ static bool sendPanelAlarm(const panelday::Change &change) {
   } else if (change.event == panelday::EVENT_BACK) {
     snprintf(logMsg, sizeof(logMsg), "Solar panel: sun again after %lu h (panel %.2fV)",
              (unsigned long)(change.darkSec / 3600UL), told.panelVolts);
-  } else {
+  } else if (change.voltsRead) {
     snprintf(logMsg, sizeof(logMsg), "Solar panel: no steady sun for %lu h (panel %.2fV at most, battery %.2fV)",
              (unsigned long)(change.darkSec / 3600UL), change.panelMaxV, told.batteryVolts);
+  } else {
+    // No poll of the alarm's time read the panel's voltage: its highest is no reading, and the
+    // note goes without it (panelday::writeAlert()).
+    snprintf(logMsg, sizeof(logMsg), "Solar panel: no steady sun for %lu h (panel voltage not read, battery %.2fV)",
+             (unsigned long)(change.darkSec / 3600UL), told.batteryVolts);
   }
   Serial.println(logMsg);
   addSerialLog(logMsg);
