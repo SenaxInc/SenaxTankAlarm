@@ -693,8 +693,11 @@ static void storesAtStart() {
   }
 }
 
-// What a start knows of the panel estimates (PR 348): nothing taken up, nothing to write.
+// What a start knows of the panel estimates (PR 348): nothing taken up, nothing to write, no client
+// removed while their file waits.
 static void estimatesAtStart() {
+  gPanelEstimatesGoneCount = 0;
+  memset(gPanelEstimatesGone, 0, sizeof(gPanelEstimatesGone));
   gPanelEstimatesDirty = false;
   gPanelEstimatesFailed = false;
   gPanelEstimatesSaveSoon = false;
@@ -10851,6 +10854,184 @@ static void testEstimateSettingsWaitWhileUnread() {
   removeEstimatesFiles();
 }
 
+// ---------------------------------------------------------------------------------------------
+// A client removed while the file of panel estimates waits to be read (Copilot's review 5 of PR
+// 348). A removal finds no estimate of the client in memory then (no day folds before the file is
+// taken up), so it marks nothing for the file, and the read that takes the file up later found the
+// client's line: it merged it into an entry of the client that a daily report had made since, or
+// made an entry for the client's settings, read since where they were unread at the removal, and
+// merged it there. The old panels' power, Voc and day counts were back. The read drops the line of
+// a client removed while the file waited, whatever the table holds of it by then, and the file is
+// written without it.
+// ---------------------------------------------------------------------------------------------
+// removeClientData()'s removal of the client's settings (its config snapshot), which
+// removeClientMetadata() leaves out: memory holds them no more.
+static void dropSettings(const char *uid) {
+  for (uint8_t i = 0; i < gClientConfigCount; ++i) {
+    if (strcmp(gClientConfigs[i].uid, uid) == 0) {
+      for (uint8_t j = i; j + 1 < gClientConfigCount; ++j) gClientConfigs[j] = gClientConfigs[j + 1];
+      --gClientConfigCount;
+      memset(&gClientConfigs[gClientConfigCount], 0, sizeof(gClientConfigs[0]));
+      return;
+    }
+  }
+}
+// The line of the client `uid` in a file of estimates, with its id taken out ("" for none).
+static std::string estimateLineOf(const std::string &text, const char *uid) {
+  const std::string key = std::string("\"c\":\"") + uid + "\"";
+  const size_t at = text.find(key);
+  if (at == std::string::npos) return "";
+  const size_t begin = text.rfind('\n', at) + 1;
+  const size_t end = text.find('\n', at);
+  std::string line = text.substr(begin, end - begin);
+  line.replace(line.find(key), key.size(), "\"c\":\"\"");
+  return line;
+}
+// After the try that takes the file up: dev:1, removed while the file waited and back since with
+// day 3, has the record of a client that is new with that day (dev:3), its line in the file is
+// dev:3's but for the id, and dev:2 kept its record.
+static void checkRemovedComesBackNew(const panelday::Estimate &kept2, const char *part) {
+  const unsigned long before = gFailures;
+  const panelday::Estimate back = estimateOf("dev:1");
+  CHECK(gPanelEstimatesTaken && findPanelClient("dev:1") != nullptr && findPanelClient("dev:3") != nullptr);
+  CHECK(sameEstimate(back, estimateOf("dev:3")));
+  CHECK(back.lastEnd == kDay0 + 3 * kDaySec && back.count == 0 && back.harvestDays[0] + back.harvestDays[1] <= 1);
+  CHECK(sameEstimate(estimateOf("dev:2"), kept2));
+  const std::string file = hostText(kEstimatesFile);
+  CHECK(linesIn(file) == 4 && estimateLineOf(file, "dev:1") != "");
+  CHECK(estimateLineOf(file, "dev:1") == estimateLineOf(file, "dev:3"));
+  if (gFailures != before) printf("  (in: %s)\n", part);
+}
+static void testRemovedWhileEstimatesUnread() {
+  const size_t npos = std::string::npos;
+  // Two clients' estimates in their file, and their days in theirs.
+  freshServer();
+  setSettings(0, "dev:1", kTwoPanels);
+  setSettings(1, "dev:2", kOnePanel);
+  for (int d = 0; d < 3; ++d) {
+    profileReport("dev:1", d, kHillProf, "18.1", 111);
+    profileReport("dev:2", d, kHillProf, "18.1", 111);
+  }
+  gMillis += 300000;
+  loopEstimates();  // the pass reads both records' settings
+  dfuPanels();
+  const std::string estimates = hostText(kEstimatesFile);
+  const std::string days = fileText();
+  const panelday::Estimate kept1 = estimateOf("dev:1");
+  const panelday::Estimate kept2 = estimateOf("dev:2");
+  CHECK(linesIn(estimates) == 3 && linesIn(days) == 2 && kept1.count == 2 && kept2.count == 1);
+  CHECK(kept1.lastEnd == kDay0 + 2 * kDaySec && kept1.harvestDays[0] + kept1.harvestDays[1] > 1);
+
+  // (1) A start whose read of the estimates fails: the panel days are taken up, the estimates wait
+  // for loop()'s next try. dev:1 is removed with its settings, and reports again before the try, as
+  // a new client, dev:3, does with the same day.
+  loseRam({});
+  gEstimateOpensToFail = 1;  // the look finds the file, and it does not open
+  gEstimateWrites = 0;
+  loadPanelDays();
+  CHECK(gPanelDaysTaken && !gPanelEstimatesTaken && findPanelClient("dev:1") != nullptr);
+  CHECK(estimateOf("dev:1").lastEnd == 0);  // nothing folds before the file is taken up
+  CHECK(removeClientMetadata("dev:1"));
+  dropSettings("dev:1");
+  CHECK(findPanelClient("dev:1") == nullptr && gEstimateWrites == 0 && hostText(kEstimatesFile) == estimates);
+  CHECK(fileText().find("\"c\":\"dev:1\"") == npos);  // the panel days are written at once
+  profileReport("dev:1", 3, kHillProf, "18.1", 111);
+  profileReport("dev:3", 3, kHillProf, "18.1", 111);
+  CHECK(findPanelClient("dev:1") != nullptr && estimateOf("dev:1").lastEnd == 0);
+  gMillis += 300000;
+  loopEstimates();
+  checkRemovedComesBackNew(kept2, "removed after the start's read failed");
+
+  // (2) The removal waits for the file of panel days (their read failed at the start), and the
+  // estimates' read fails as the days are taken up at loop()'s next try: the removal is carried out
+  // then, with the estimates still to be read.
+  writeFileText(days);
+  writeEstimatesText(estimates);
+  setSettings(0, "dev:1", kTwoPanels);
+  setSettings(1, "dev:2", kOnePanel);
+  loseRam({});
+  gOpensToFail = 1;
+  loadPanelDays();
+  CHECK(!gPanelDaysTaken && !gPanelEstimatesTaken);
+  removeClientMetadata("dev:1");  // it waits
+  dropSettings("dev:1");
+  CHECK(gPanelWaiting.size() == 1 && gPanelWaiting.at(0).kind == panelday::ARRIVAL_GONE);
+  gEstimateOpensToFail = 1;
+  gMillis += 300000;
+  loopPanels();
+  CHECK(gPanelDaysTaken && !gPanelEstimatesTaken && gPanelEstimatesLoadTries == 1);
+  CHECK(findPanelClient("dev:1") == nullptr && gPanelWaiting.size() == 0);
+  profileReport("dev:1", 3, kHillProf, "18.1", 111);
+  profileReport("dev:3", 3, kHillProf, "18.1", 111);
+  gMillis += 300000;
+  loopEstimates();
+  checkRemovedComesBackNew(kept2, "the removal waited for the panel days");
+
+  // (3) The removal while the saved client settings are unread: memory holds none to remove, so
+  // dev:1's stay in their file (removeClientData()), and are back when it reads, before the
+  // estimates' read. The file is not read while the settings are unread (loadPanelEstimates()).
+  writeFileText(days);
+  writeEstimatesText(estimates);
+  loseRam({});
+  settingsUnread();
+  loadPanelDays();
+  CHECK(gPanelDaysTaken && !gPanelEstimatesTaken && findPanelClient("dev:1") != nullptr);
+  CHECK(removeClientMetadata("dev:1"));
+  CHECK(findPanelClient("dev:1") == nullptr);
+  setSettings(0, "dev:1", kTwoPanels);
+  setSettings(1, "dev:2", kOnePanel);
+  gStored[STORE_CLIENT_CONFIGS] = TANKALARM_STORED_READ;
+  gEstimateWrites = 0;
+  gMillis += 300000;
+  loopEstimates();
+  CHECK(gPanelEstimatesTaken && findPanelClient("dev:1") == nullptr);
+  CHECK(sameEstimate(estimateOf("dev:2"), kept2));
+  const std::string after = hostText(kEstimatesFile);
+  CHECK(gEstimateWrites == 1 && linesIn(after) == 2 && after.find("\"c\":\"dev:1\"") == npos);
+  CHECK(estimateLineOf(after, "dev:2") == estimateLineOf(estimates, "dev:2"));
+  gStored[STORE_CLIENT_CONFIGS] = TANKALARM_STORED_NONE;
+
+  // (4) The marks (gPanelEstimatesGone): emptied once the file is taken up; one for each client
+  // however often it is removed; none for an id longer than a line's; and with more removals than
+  // they hold, the oldest gives way, said on the serial line and in the server log.
+  CHECK(gPanelEstimatesGoneCount == 0);  // after (3)'s take-up
+  writeFileText(days);
+  writeEstimatesText(estimates);
+  setSettings(0, "dev:1", kTwoPanels);
+  setSettings(1, "dev:2", kOnePanel);
+  loseRam({});
+  gEstimateOpensToFail = 1;
+  loadPanelDays();
+  CHECK(!gPanelEstimatesTaken && gPanelEstimatesGoneCount == 0);
+  gLog.clear();
+  gSerial.clear();
+  char uid[24];
+  for (int i = 0; i < PANEL_ESTIMATES_GONE_MAX; ++i) {
+    snprintf(uid, sizeof(uid), "dev:%d", 100 + i);
+    CHECK(!removeClientMetadata(uid));  // nothing of it here: its line, if any, goes at the read
+  }
+  CHECK(!removeClientMetadata("dev:101"));
+  CHECK(!removeClientMetadata("dev:12345678901234567890123456789012345678901234"));  // 48 characters
+  CHECK(gPanelEstimatesGoneCount == PANEL_ESTIMATES_GONE_MAX && panelEstimateGone("dev:100"));
+  CHECK(gSerial.find("WARNING: Panel estimates") == npos && gLog.empty());
+  const char *const longest = "dev:1234567890123456789012345678901234567890123";  // 47 characters, as a line's
+  CHECK(!removeClientMetadata(longest));
+  CHECK(gPanelEstimatesGoneCount == PANEL_ESTIMATES_GONE_MAX && !panelEstimateGone("dev:100"));
+  CHECK(panelEstimateGone("dev:101") && panelEstimateGone(longest));
+  CHECK(gSerial == "WARNING: Panel estimates: more clients removed than are kept while their file waits, this one's "
+                   "line may come back: dev:100\n");
+  CHECK(logHas("Panel estimates: a removed client's line may come back (too many removals while the file waits)",
+               "warn"));
+  gMillis += 300000;
+  loopEstimates();
+  CHECK(gPanelEstimatesTaken && gPanelEstimatesGoneCount == 0);
+  CHECK(sameEstimate(estimateOf("dev:1"), kept1) && sameEstimate(estimateOf("dev:2"), kept2));  // read as written
+  // A removal once the file is taken up marks nothing: its own write takes the line out.
+  CHECK(removeClientMetadata("dev:2"));
+  CHECK(gPanelEstimatesGoneCount == 0 && hostText(kEstimatesFile).find("\"c\":\"dev:2\"") == npos);
+  removeEstimatesFiles();
+}
+
 int main() {
   const char *const tmp = getenv("TMPDIR");
   snprintf(gDir, sizeof(gDir), "%s/panelharnessXXXXXX", (tmp != nullptr && tmp[0] != '\0') ? tmp : "/tmp");
@@ -10891,6 +11072,7 @@ int main() {
   testEstimatesStoreRules();
   testEstimatesWaitForUnreadSettings();
   testEstimateSettingsWaitWhileUnread();
+  testRemovedWhileEstimatesUnread();
   testLateReadAsFirst();
   testTooManyWait();
   testLateReadIntoFullTable();

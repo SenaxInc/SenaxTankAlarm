@@ -1794,6 +1794,19 @@ static uint32_t gPanelEstimatesFileT = 0;         // the head time of the file o
 static bool gPanelEstimateInputsRefused = false;  // a client's settings could not be read (no memory,
                                                   // or the saved ones unread) ...
 static unsigned long gPanelEstimateInputsRefusedMillis = 0;  // ... at this time
+// Clients removed while the file of panel estimates is still to be taken up (removePanelClient()):
+// the file is not written before then, and it may hold a line of such a client. The read that takes
+// it up drops those lines (readPanelEstimates()), whatever the table holds of the client by then (an
+// entry that a daily report made since the removal, or one made for its settings where they were
+// unread at the removal, which removeClientData() then cannot remove, and read since), and the write
+// that follows leaves them out. Emptied once the file is settled (settlePanelEstimates()): from then
+// on a removal takes its client's line out at the next write. With more removals than it holds, the
+// oldest gives way (said on the serial line and in the server log), and its client's line can come
+// back as before. In RAM only: a restart in between forgets it, and the read after the restart drops
+// the line only of a client with neither an entry nor settings.
+static const uint8_t PANEL_ESTIMATES_GONE_MAX = MAX_CLIENT_METADATA;
+static char gPanelEstimatesGone[PANEL_ESTIMATES_GONE_MAX][panelday::CLIENT_ID_MAX + 1];
+static uint8_t gPanelEstimatesGoneCount = 0;
 // An alert email about a panel that was not sent (the Notecard did not take it, the contacts file
 // did not open or read, or memory ran short) is owed. It is tried again with each daily report of
 // its client whose panel day the server takes in as it arrives, and in between no sooner than this
@@ -3442,6 +3455,8 @@ static PanelClient *findPanelClient(const char *clientUid);
 static PanelClient *findOrCreatePanelClient(const char *clientUid, uint32_t heardAt,
                                             const panelday::ClientPanel *fromFile = nullptr);
 static bool removePanelClient(const char *clientUid);
+static bool panelEstimateGone(const char *clientUid);
+static void notePanelEstimateGone(const char *clientUid);
 static void holdPanelArrival(const panelday::Arrival &arrival);
 static PanelClient *takePanelArrival(const panelday::Arrival &arrival);
 static uint8_t sendOwedPanelAlerts(PanelClient &client, const char *siteName, uint8_t fromKind, uint8_t toKind,
@@ -15161,6 +15176,38 @@ static void unlinkPanelClient(uint8_t at) {
   }
 }
 
+// Whether the client was removed while the file of panel estimates is still to be taken up
+// (gPanelEstimatesGone).
+static bool panelEstimateGone(const char *clientUid) {
+  for (uint8_t i = 0; i < gPanelEstimatesGoneCount; ++i) {
+    if (strcmp(gPanelEstimatesGone[i], clientUid) == 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Notes the client as removed while the file of panel estimates is still to be taken up
+// (gPanelEstimatesGone). An id longer than a line's (panelday::CLIENT_ID_MAX) has no line.
+static void notePanelEstimateGone(const char *clientUid) {
+  if (!clientUid || clientUid[0] == '\0' || strlen(clientUid) > panelday::CLIENT_ID_MAX ||
+      panelEstimateGone(clientUid)) {
+    return;
+  }
+  if (gPanelEstimatesGoneCount >= PANEL_ESTIMATES_GONE_MAX) {
+    Serial.print(F("WARNING: Panel estimates: more clients removed than are kept while their file waits, "
+                   "this one's line may come back: "));
+    serialPrintUntrusted(gPanelEstimatesGone[0]);
+    addServerSerialLog("Panel estimates: a removed client's line may come back (too many removals while the file waits)",
+                       "warn", "panel");
+    memmove(gPanelEstimatesGone[0], gPanelEstimatesGone[1],
+            (size_t)(PANEL_ESTIMATES_GONE_MAX - 1) * sizeof(gPanelEstimatesGone[0]));
+    --gPanelEstimatesGoneCount;
+  }
+  strlcpy(gPanelEstimatesGone[gPanelEstimatesGoneCount], clientUid, sizeof(gPanelEstimatesGone[0]));
+  ++gPanelEstimatesGoneCount;
+}
+
 // A client's panel goes from the table, and from the file at its next write (the caller writes
 // it). True when the server held days or an alarm of the client.
 // While the file is still to be taken up, the removal waits its turn among what arrives
@@ -15184,6 +15231,12 @@ static bool removePanelClient(const char *clientUid) {
       holdPanelArrival(gone);
     }
     return last != 0 || (found && !panelday::empty(found->panel));
+  }
+  // While the file of panel estimates is still to be taken up it is not written, and it may hold a
+  // line of the client that memory has no estimate for (no day folds before then): the read that
+  // takes it up drops that line (gPanelEstimatesGone), with or without an entry here.
+  if (!gPanelEstimatesTaken) {
+    notePanelEstimateGone(clientUid);
   }
   if (!found) {
     return false;
@@ -16156,7 +16209,9 @@ static TankAlarmStored readPanelDays() {
 // that the days that waited fold onto the estimates it holds, and a removal that waited takes
 // its client's estimate with it: the client's line goes with its entry (removePanelClient()),
 // or, where the client has none, is dropped as the file is read, its settings gone
-// (readPanelEstimates()). Either asks for the file's write, which loop() makes.
+// (readPanelEstimates()). Either asks for the file's write, which loop() makes. Where that read
+// fails, the removal marks the client, and the read that takes the file up later drops its line
+// (gPanelEstimatesGone).
 static void settlePanelDays() {
   gPanelDaysTaken = true;
   loadPanelEstimates();
@@ -16527,11 +16582,12 @@ static void savePanelEstimatesIfDue(bool force) {
 // One try at taking up the file of panel estimates, as readPanelDays() takes up the panel days.
 // A line is taken only for a client that has an entry in the table, or one that the server holds
 // settings of while the table has room; a client's line is merged with what RAM holds of it
-// (panelday::mergeEstimate()). The line of a client without an entry and without settings, as a
-// removed client is (removeClientData() deletes its settings at once), asks for a write soon
-// (gPanelEstimatesSaveSoon), which leaves it out: while the file is still to be taken up, the
-// removal finds no estimate of the client in RAM and marks nothing. (No read is made while the
-// saved settings are unread, when memory holds none of them: loadPanelEstimates() waits.) Answers what it found
+// (panelday::mergeEstimate()). The line of a client removed while the file waited
+// (gPanelEstimatesGone) is dropped, whatever the table holds of the client by then, and so is that
+// of a client without an entry and without settings, as a client removed before the start is
+// (removeClientData() deletes its settings at once): either asks for a write soon
+// (gPanelEstimatesSaveSoon), which leaves the line out. (No read is made while the saved settings
+// are unread, when memory holds none of them: loadPanelEstimates() waits.) Answers what it found
 // (kServerStores), as readPanelDays() does: NONE (no file, nor its .tmp), READ (read whole),
 // DAMAGED (read whole, and no line of it is a client's estimate: a head of another version, say)
 // or UNREAD (there, and not read whole, for a reason that may pass). NONE, READ and DAMAGED
@@ -16571,6 +16627,12 @@ static TankAlarmStored readPanelEstimates() {
         fp, line, panelday::ESTIMATE_LINE_MAX + 1,
         [&taken, &dropped, &lines](const char *uid, const panelday::Estimate &kept) {
           ++lines;
+          // A client removed while the file waited: its line goes, though an entry of it may be
+          // back by now (a daily report since), or its settings (read since).
+          if (panelEstimateGone(uid)) {
+            dropped = true;
+            return;
+          }
           PanelClient *held = findPanelClient(uid);
           if (!held) {
             // Only for a client the server still holds settings of, and only in a free slot:
@@ -16633,6 +16695,7 @@ static TankAlarmStored readPanelEstimates() {
 // still hold their clients' lines, and hold back the write without them by PANEL_DAYS_RETRY_MS.
 static void settlePanelEstimates() {
   gPanelEstimatesTaken = true;
+  gPanelEstimatesGoneCount = 0;  // their lines were dropped by the read, or the file is given up
   for (uint8_t i = 0; i < gPanelClientCount; ++i) {
     foldPanelEstimates(gPanelClients[i]);
   }
@@ -20186,8 +20249,8 @@ static bool removeClientData(const char *clientUid) {
   }
   savePanelDaysIfDirty(true);
   // And its panel estimate, from the file at once, whatever the file's daily time, or, while the
-  // file is still to be taken up, soon after it is: its read drops the line of a client without
-  // settings (readPanelEstimates()).
+  // file is still to be taken up, soon after it is: its read drops the line of a client removed
+  // meanwhile (gPanelEstimatesGone, readPanelEstimates()).
   savePanelEstimatesIfDue(true);
 
   // Remove client config snapshot. While the stored configurations were not read, memory

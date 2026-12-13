@@ -106,7 +106,8 @@ parts.append(between('#ifndef MAX_EMAIL_ALERT_RECIPIENTS\n', '#endif\n', True))
 parts.append(between('// The alert emails that a client\'s panel can owe (panelday::ClientPanel::owed), each an email of\n',
                      '"sendOwedPanelAlerts() writes both kinds of email into one buffer");\n', True))
 for name in ['isValidClientUid', 'findClientMetadata', 'findOrCreateClientMetadata', 'findPanelClient',
-             'findOrCreatePanelClient', 'removePanelClient', 'panelSiteName', 'panelSettingsFor',
+             'findOrCreatePanelClient', 'panelEstimateGone', 'notePanelEstimateGone', 'removePanelClient',
+             'panelSiteName', 'panelSettingsFor',
              'panelOffsetMinutes', 'notePanelDay', 'holdPanelArrival',
              'takePanelArrival', 'sendOwedPanelAlerts',
              'retryOwedPanelAlerts', 'notePanelAlarm', 'addPanelsToDailyEmail', 'savePanelDays', 'savePanelDaysIfDirty',
