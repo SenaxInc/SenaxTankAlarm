@@ -39,6 +39,7 @@
   #include <Ethernet.h>
 #endif
 #include <math.h>
+#include "TankAlarm_CalibrationLog.h"  // one line per calibration log entry (host-tested in tests/host/calibration_log)
 #include <string.h>
 #include <ctype.h>
 #include <time.h>
@@ -246,6 +247,16 @@
 
 #ifndef FTP_MAX_FILE_BYTES
 #define FTP_MAX_FILE_BYTES 24576UL
+#endif
+
+// How many times in all a saved configuration that is there and does not read is read (the
+// first read counts), and how long the wait in between is, before the server runs on the
+// defaults (which are then not saved).
+#ifndef CONFIG_LOAD_ATTEMPTS
+#define CONFIG_LOAD_ATTEMPTS 3
+#endif
+#ifndef CONFIG_LOAD_RETRY_MS
+#define CONFIG_LOAD_RETRY_MS 100
 #endif
 
 // Diagnostic switch: when enabled, skip watchdog kicks only inside the
@@ -983,6 +994,13 @@ static FtpResult performFtpRestoreDetailed();
 
 static ServerConfig gConfig;
 static bool gConfigDirty = false;
+// The saved configuration is there and could not be read (ensureConfigLoaded()): the defaults run,
+// and saveConfig() does not save them, or anything changed in them since, over it. Not a change
+// that waits in gConfigDirty, not a first PIN, not the contacts page's report time; a PIN change
+// is refused. One place saves all the same: where someone saves the server's settings
+// (handleServerSettingsPost(), through saveConfigOverUnread()), which puts those settings in its
+// place and lifts this.
+static bool gConfigUnread = false;
 static bool gPendingFtpBackup = false;
 static bool gPaused = false;  // When true, pause Notecard processing for maintenance
 
@@ -1184,6 +1202,7 @@ enum class ConfigDispatchStatus {
   OkWithPurge,        // Success — but older pending configs were purged from outbox
   PayloadTooLarge,
   NotecardFailure,
+  StorageUnread,      // Not taken: the stored configurations or calibrations could not be read
   CachedOnly          // Config saved locally but Notecard unavailable
 };
 
@@ -1704,9 +1723,10 @@ static bool posix_write_file(const char *path, const char *data, size_t len) {
   return ok;
 }
 
-// POSIX-compliant safe file read with error handling
+// POSIX-compliant safe file read with error handling. A file left only in its .tmp is read from
+// there (tankalarm_posix_fopen_saved()).
 static ssize_t posix_read_file(const char *path, char *buffer, size_t bufSize) {
-  FILE *fp = fopen(path, "r");
+  FILE *fp = tankalarm_posix_fopen_saved(path, "r");
   if (!fp) {
     posix_log_error("fopen", path);
     return -1;
@@ -1737,6 +1757,94 @@ static ssize_t posix_read_file(const char *path, char *buffer, size_t bufSize) {
   return (ssize_t)bytesRead;
 }
 #endif
+
+// ----------------------------------------------------------------------------
+// Stored files that a failed read must not cost (TankAlarm_StoredFile.h)
+// ----------------------------------------------------------------------------
+// A file that is there and was not read whole is never written over. Each file
+// below has one state, set by its loader: none (nothing was saved), read,
+// unread (there, and not read this time) or damaged (read whole, of no use).
+//
+//  - What the clients fill again by themselves (sensor registry, client
+//    metadata, hot tier): the load is tried TANKALARM_STORED_LOAD_ATTEMPTS
+//    times at the start. A file that is still unread is moved aside to
+//    <name>.unread by the first save, which starts a new file. While it cannot
+//    be moved, nothing is saved.
+//  - What a person set (contacts, client configurations, calibration data,
+//    history settings): nothing is saved while the file is unread. The load is
+//    tried again once a minute, and a person's request is answered with 503
+//    until it has worked.
+//  - A damaged file of either kind is moved aside to <name>.bad before the
+//    first save.
+//  - Once a move aside failed, nothing is saved to that file until a restart
+//    (gStoreMoveFailed): the failed rename may have hidden the file from every
+//    look, and a file saved under its name would not be found by it.
+//
+// maxBytes is one number for the loader and the saver: a saver does not write
+// a text that the loader would refuse. 0: the file is read line by line.
+enum ServerStoreId : uint8_t {
+  STORE_REGISTRY = 0,
+  STORE_METADATA,
+  STORE_HOT_TIER,
+  STORE_HISTORY_SETTINGS,
+  STORE_CLIENT_CONFIGS,
+  STORE_CALIBRATION,
+  STORE_CONTACTS,
+  STORE_COUNT
+};
+
+struct ServerStoreDef {
+  const char *path;
+  const char *name;    // for the log
+  uint32_t maxBytes;
+  bool refilled;       // true: the clients fill it again. false: a person set it.
+};
+
+static const ServerStoreDef kServerStores[STORE_COUNT] = {
+  { "/fs" SENSOR_REGISTRY_PATH,       "sensor registry",       32768UL, true  },
+  { "/fs" CLIENT_METADATA_CACHE_PATH, "client metadata",       16384UL, true  },
+  { "/fs/history/hot_tier.json",      "hot tier history",      65536UL, true  },
+  { "/fs/history_settings.json",      "history settings",      MAX_HISTORY_SETTINGS_FILE_SIZE, false },
+  { "/fs" CLIENT_CONFIG_CACHE_PATH,   "client configurations", 0UL,     false },
+  { "/fs/calibration_data.txt",       "calibration data",      0UL,     false },
+  { "/fs" CONTACTS_CONFIG_PATH,       "contacts",              32768UL, false }
+};
+
+// What each file's load found (TANKALARM_STORED_NONE until it has run).
+static TankAlarmStored gStored[STORE_COUNT];
+// A move aside of the file failed: nothing is saved to it until a restart (storeMaySave()).
+static bool gStoreMoveFailed[STORE_COUNT];
+// When a load of an unread file was last tried again (storeUsable()).
+static unsigned long gStoreRetryMillis[STORE_COUNT];
+static bool gStoreRetried[STORE_COUNT];
+#define STORE_RETRY_INTERVAL_MS 60000UL
+
+// What storeContactsConfig() did with a contacts document.
+#define CONTACTS_NOT_KEPT  0   // neither written nor kept in memory
+#define CONTACTS_IN_MEMORY 1   // kept in memory; the write to flash failed
+#define CONTACTS_WRITTEN   2   // written to flash
+
+// What setSmsOptOut() and setEmailOptOut() answer.
+#define OPTOUT_NO_CHANGE    0  // the list was already as asked
+#define OPTOUT_CHANGED      1  // the list changed
+#define OPTOUT_NOT_RECORDED 2  // the stored contacts were not read, or the change could not be kept
+
+// A STOP or START that arrived while the stored contacts could not be read. It is not built
+// into an empty contact list and saved over the file: it waits here, counts as the newest
+// word on its number or address (isSmsOptedOut(), isEmailOptedOut()), and is written once
+// the contacts read (applyHeldContactChanges(), once a minute). Lost at a restart.
+#define MAX_HELD_OPTOUTS 8
+struct HeldOptOut {
+  char value[64];   // phone number or e-mail address; no entry of the opt-out lists is longer
+  bool email;
+  bool optedOut;
+};
+static HeldOptOut gHeldOptOuts[MAX_HELD_OPTOUTS];
+static uint8_t gHeldOptOutCount = 0;
+// The newest contact list a viewer sent while the stored contacts could not be read (the
+// note's body), and the note's time. Applied once the contacts read.
+static String gHeldViewerContacts;
+static double gHeldViewerContactsEpoch = 0.0;
 
 // Wrapper for shared library roundTo function
 static inline float roundTo(float val, int decimals) { return tankalarm_roundTo(val, decimals); }
@@ -2218,8 +2326,8 @@ funct)HTML" R"HTML(ion removeSmsRecipient(recipientId){state.serverSmsRecipients
 funct)HTML" R"HTML(ion removeDailyRecipient(recipientId){state.dailyReportRecipients=state.dailyReportRecipients.filter(r=>r!==recipientId);renderDailyRecipients();saveContactsData();}
 funct)HTML" R"HTML(ion openContactSelectModal(mode){state.contactSelectMode=mode;const dropdown=mode==='sms'?els.contactSelectDropdown:els.dailyRecipientDropdown;dropdown.innerHTML='<option value="">Choose a contact...</option>';const existingRecipients=mode==='sms'?state.serverSmsRecipients:state.dailyReportRecipients;const filterField=mode==='sms'?'phone':'email';state.contacts.forEach(contact=>{if(contact[filterField]&&!existingRecipients.includes(contact.id)){const option=document.createElement('option');option.value=contact.id;option.textContent=`${contact.name} (${contact[filterField]})`;dropdown.appendChild(option);}});if(mode==='sms'){if(dropdown.options.length===1){showToast('No contacts with phone numbers available',true);return;}els.contactSelectTitle.textContent='Add SMS Recipient';els.contactSelectModal.classList.remove('hidden');}else{const dailyControls=getEl('dailyRecipientControls');const addNewLink=getEl('addNewContactLink');if(dropdown.options.length===1){if(dailyControls)dailyControls.style.display='none';if(addNewLink)addNewLink.style.display='inline-block';}else{if(dailyControls)dailyControls.style.display='flex';if(addNewLink)addNewLink.style.display='none';}}}
 window.closeContactSelectModal=funct)HTML" R"HTML(ion(){els.contactSelectModal.classList.add('hidden');state.contactSelectMode=null;};els.contactSelectForm.addEventListener('submit',(e)=>{e.preventDefault();const contactId=els.contactSelectDropdown.value;if(!contactId){showToast('Please select a contact',true);return;}if(state.contactSelectMode==='sms'){if(!state.serverSmsRecipients.includes(contactId)){state.serverSmsRecipients.push(contactId);renderSmsRecipients();saveContactsData();}}closeContactSelectModal();});els.addSmsRecipientBtn.addEventListener('click',()=>openContactSelectModal('sms'));const _tsb=document.getElementById('testSmsBtn');if(_tsb){_tsb.addEventListener('click',async()=>{_tsb.disabled=true;try{const r=await fetch('/api/sms/test',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});const d=await r.json();if(r.ok&&d.success){showToast('Test SMS queued to '+d.recipients+' recipient(s)');}else{showToast(d.message||'Test SMS failed',true);}}catch(e){showToast('Test SMS failed: '+e.message,true);}finally{_tsb.disabled=false;}});}const _teb=document.getElementById('testEmailBtn');if(_teb){_teb.addEventListener('click',async()=>{_teb.disabled=true;try{const r=await fetch('/api/email/test',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});const d=await r.json();if(r.ok&&d.success){showToast('Test email queued to '+d.recipients+' recipient(s)');}else{showToast(d.message||'Test email failed',true);}}catch(e){showToast('Test email failed: '+e.message,true);}finally{_teb.disabled=false;}});}if(els.addSelectedDailyRecipient){els.addSelectedDailyRecipient.addEventListener('click',()=>{const contactId=els.dailyRecipientDropdown.value;if(!contactId){showToast('Please select a contact',true);return;}if(!state.dailyReportRecipients.includes(contactId)){state.dailyReportRecipients.push(contactId);renderDailyRecipients();openContactSelectModal('daily');saveContactsData();}});})HTML"
-R"HTML(async funct)HTML" R"HTML(ion loadContactsData(){try{const res=await fetch('/api/contacts');if(!res.ok)throw new Error('Failed to load contacts');const data=await res.json();state.contacts=data.contacts||[];state.serverSmsRecipients=data.serverSmsRecipients||[];state.dailyReportRecipients=data.dailyReportRecipients||[];renderSmsRecipients();renderDailyRecipients();}catch(err){console.error('Failed to load contacts:',err);}}
-async funct)HTML" R"HTML(ion saveContactsData(){try{const res=await fetch('/api/contacts',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({contacts:state.contacts,serverSmsRecipients:state.serverSmsRecipients,dailyReportRecipients:state.dailyReportRecipients})});if(!res.ok)throw new Error('Failed to save contacts');let d=null;try{d=await res.json();}catch(_){}if(d&&d.saved===false){showToast('Recipients updated in memory only: writing to flash failed, so they will be lost at the next reboot',true);}else{showToast('Recipients updated');}}catch(err){showToast('Failed to save: '+err.message,true);}}
+R"HTML(async funct)HTML" R"HTML(ion loadContactsData(){try{const res=await fetch('/api/contacts');if(!res.ok){let m='Failed to load contacts';try{const e=await res.json();if(e&&e.error)m=e.error;}catch(_){}throw new Error(m);}const data=await res.json();state.contactsLoaded=true;state.contacts=data.contacts||[];state.serverSmsRecipients=data.serverSmsRecipients||[];state.dailyReportRecipients=data.dailyReportRecipients||[];renderSmsRecipients();renderDailyRecipients();}catch(err){console.error('Failed to load contacts:',err);showToast('Contacts not loaded: '+err.message,true);}}
+async funct)HTML" R"HTML(ion saveContactsData(){if(!state.contactsLoaded){showToast('The contacts were not loaded, so nothing was saved. Reload the page and try again.',true);return;}try{const res=await fetch('/api/contacts',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({contacts:state.contacts,serverSmsRecipients:state.serverSmsRecipients,dailyReportRecipients:state.dailyReportRecipients})});if(!res.ok){let m='Failed to save contacts';try{const e=await res.json();if(e&&e.error)m=e.error;}catch(_){}throw new Error(m);}let d=null;try{d=await res.json();}catch(_){}if(d&&d.saved===false){showToast('Recipients updated in memory only: writing to flash failed, so they will be lost at the next reboot',true);}else{showToast('Recipients updated');}}catch(err){showToast('Failed to save: '+err.message,true);}}
 async funct)HTML" R"HTML(ion loadSettings(){if(els.pinStatus){els.pinStatus.textContent='Loading...';els.pinStatus.style.color='var(--muted)';}try{const res=await fetch('/api/clients?summary=1');if(!res.ok)throw new Error('Server returned '+res.status);const data=await res.json();const s=(data&&data.srv)||{};const hour=typeof s.dh==='number'?s.dh:5;const minute=typeof s.dm==='number'?s.dm:0;const timeStr=String(hour).padStart(2,'0')+':'+String(minute).padStart(2,'0');state.pinConfigured=!!s.pc;state.paused=!!s.ps;updatePinButton();renderPauseButtons();if(els.productUid)els.productUid.value=s.pu||'';if(els.githubRouteAlias)els.githubRouteAlias.value=s.gra||'';if(els.serverDownSmsToggle)els.serverDownSmsToggle.checked=s.sds!==false;if(els.dailyEmailTime)els.dailyEmailTime.value=timeStr;const ftp=s.ftp||{};if(els.ftpEnabled)els.ftpEnabled.checked=!!ftp.enabled;if(els.ftpPassive)els.ftpPassive.checked=ftp.passive!==false;if(els.ftpsEnabled)els.ftpsEnabled.checked=!!ftp.ftpsEnabled;if(els.ftpsTrustMode)els.ftpsTrustMode.value=String(typeof ftp.ftpsTrustMode==='number'?ftp.ftpsTrustMode:0);if(els.ftpsFingerprint)els.ftpsFingerprint.value=ftp.ftpsFingerprint||'';if(els.ftpsTlsServerName)els.ftpsTlsServerName.value=ftp.ftpsTlsServerName||'';if(els.ftpBackupOnChange)els.ftpBackupOnChange.checked=!!ftp.backupOnChange;if(els.ftpRestoreOnBoot)els.ftpRestoreOnBoot.checked=!!ftp.restoreOnBoot;if(els.ftpArchiveEnabled)els.ftpArchiveEnabled.checked=ftp.archiveHistory!==false;if(els.ftpHost)els.ftpHost.value=ftp.host||'';if(els.ftpPort)els.ftpPort.value=ftp.port||21;if(els.ftpUser)els.ftpUser.value=ftp.user||'';if(els.ftpPath)els.ftpPath.value=ftp.path||'/tankalarm/server';if(els.ftpPass)els.ftpPass.value='';if(els.viewerEnabled)els.viewerEnabled.checked=!!s.ve;const vn=s.vn||{};if(els.viewerNetMode)els.viewerNetMode.value=String(vn.m||0);if(els.viewerNetIp)els.viewerNetIp.value=vn.ip||'';if(els.viewerNetGw)els.viewerNetGw.value=vn.gw||'';if(els.viewerNetSn)els.viewerNetSn.value=vn.sn||'';if(els.viewerNetDns)els.viewerNetDns.value=vn.dns||'';if(els.updatePolicy)els.updatePolicy.value=String(typeof s.up==='number'?s.up:0);if(els.checkClientVersionAlerts)els.checkClientVersionAlerts.checked=s.ccva!==false;if(els.checkViewerVersionAlerts)els.checkViewerVersionAlerts.checked=s.cvva!==false;await loadContactsData();}catch(err){showToast(err.message||'Failed to load settings',true);if(els.pinStatus){els.pinStatus.textContent='Failed to load';els.pinStatus.style.color='#ef4444';}}})HTML"
 R"HTML(async funct)HTML" R"HTML(ion saveSettingsImpl(){if(!els.productUid.value.trim()){showToast('Product UID is required',true);els.productUid.focus();return false;}if(needsFingerprintWarning()&&!confirmMissingFingerprint('save these settings'))return false;const ftpSettings={enabled:!!els.ftpEnabled.checked,passive:!!els.ftpPassive.checked,ftpsEnabled:!!(els.ftpsEnabled&&els.ftpsEnabled.checked),ftpsTrustMode:parseInt((els.ftpsTrustMode&&els.ftpsTrustMode.value)||'0',10)||0,ftpsFingerprint:(els.ftpsFingerprint&&els.ftpsFingerprint.value?els.ftpsFingerprint.value.trim().toUpperCase():''),ftpsTlsServerName:els.ftpsTlsServerName&&els.ftpsTlsServerName.value?els.ftpsTlsServerName.value.trim():'',backupOnChange:!!els.ftpBackupOnChange.checked,restoreOnBoot:!!els.ftpRestoreOnBoot.checked,archiveHistory:!!(els.ftpArchiveEnabled&&els.ftpArchiveEnabled.checked),host:els.ftpHost.value.trim(),port:parseInt(els.ftpPort.value,10)||21,user:els.ftpUser.value.trim(),path:els.ftpPath.value.trim()||'/tankalarm/server'};const ftpPass=els.ftpPass.value.trim();if(ftpPass){ftpSettings.pass=ftpPass;}const payload={server:{productUid:els.productUid.value.trim(),githubRouteAlias:(els.githubRouteAlias&&els.githubRouteAlias.value?els.githubRouteAlias.value.trim():''),serverDownSmsEnabled:!!(els.serverDownSmsToggle&&els.serverDownSmsToggle.checked),viewerEnabled:!!(els.viewerEnabled&&els.viewerEnabled.checked),viewerNet:{m:parseInt((els.viewerNetMode&&els.viewerNetMode.value)||'0',10)||0,ip:els.viewerNetIp?els.viewerNetIp.value.trim():'',gw:els.viewerNetGw?els.viewerNetGw.value.trim():'',sn:els.viewerNetSn?els.viewerNetSn.value.trim():'',dns:els.viewerNetDns?els.viewerNetDns.value.trim():''},updatePolicy:parseInt((els.updatePolicy&&els.updatePolicy.value)||'0',10),checkClientVersionAlerts:!!(els.checkClientVersionAlerts&&els.checkClientVersionAlerts.checked),checkViewerVersionAlerts:!!(els.checkViewerVersionAlerts&&els.checkViewerVersionAlerts.checked),ftp:ftpSettings}};try{const res=await fetch('/api/server-settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});if(!res.ok){const text=await res.text();throw new Error(text||'Server rejected settings');}showToast('Settings saved successfully');await loadSettings();return true;}catch(err){showToast(err.message||'Failed to save settings',true);return false;}}if(els.form)els.form.addEventListener('submit',(e)=>{e.preventDefault();saveSettingsImpl();});async funct)HTML" R"HTML(ion performFtpAction(kind){const payload={};)HTML"
 R"HTML(const endpoint=kind==='restore'?'/api/ftp-restore':'/api/ftp-backup';try{const res=await fetch(endpoint,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});if(!res.ok){const text=await res.text();throw new Error(text||`${kind} failed`);}const data=await res.json();if(data&&data.message){showToast(data.message,false);}else{showToast(kind==='restore'?'FTP restore completed':'FTP backup completed');}}catch(err){showToast(err.message||`FTP ${kind} failed`,true);}}if(els.ftpBackupNow)els.ftpBackupNow.addEventListener('click',()=>performFtpAction('backup'));if(els.ftpRestoreNow)els.ftpRestoreNow.addEventListener('click',()=>performFtpAction('restore'));if(els.ftpSaveBtn)els.ftpSaveBtn.addEventListener('click',async()=>{els.ftpSaveBtn.disabled=true;if(els.ftpSaveStatus){els.ftpSaveStatus.textContent='Saving...';els.ftpSaveStatus.style.color='var(--muted)';}const ok=await saveSettingsImpl();if(els.ftpSaveStatus){els.ftpSaveStatus.textContent=ok?'\u2713 Saved':'Save failed';els.ftpSaveStatus.style.color=ok?'#059669':'#dc2626';setTimeout(()=>{if(els.ftpSaveStatus)els.ftpSaveStatus.textContent='';},4000);}els.ftpSaveBtn.disabled=false;});async function performFtpTest(){if(!els.ftpTestNow)return;if(needsFingerprintWarning()&&!confirmMissingFingerprint('connect'))return;const saved=await saveSettingsImpl();if(!saved)return;els.ftpTestNow.disabled=true;const orig=els.ftpTestNow.textContent;els.ftpTestNow.textContent='Testing...';const s=els.ftpTestStatus;if(s){s.style.display='';s.style.background='#fef3c7';s.style.color='#92400e';s.textContent='Connecting, uploading, downloading, verifying...';}try{const res=await fetch('/api/ftp-test',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({})});const data=await res.json().catch(()=>({}));const ok=data&&data.ok;if(s){s.style.background=ok?'#d1fae5':'#fee2e2';s.style.color=ok?'#065f46':'#991b1b';const lines=[];lines.push((ok?'\u2713 ':'\u2717 ')+(data.message||data.error||(ok?'OK':'Failed')));if(data.host)lines.push('host: '+data.host+(data.port?(':'+data.port):'')+(data.ftps?' (FTPS)':' (plain FTP)'));if(data.testFile)lines.push('test file: '+data.testFile);if(typeof data.elapsedMs==='number')lines.push('total: '+data.elapsedMs+' ms');if(Array.isArray(data.steps)){data.steps.forEach(st=>{let line='  '+(st.ok?'\u2713 ':'\u2717 ')+st.step;if(typeof st.elapsedMs==='number')line+=' ('+st.elapsedMs+' ms)';if(typeof st.bytes==='number')line+=' \u2014 '+st.bytes+' bytes';if(st.error)line+=' \u2014 '+st.error;lines.push(line);});}s.textContent=lines.join('\n');}showToast(ok?(data.message||'FTP connection OK'):(data.error||'FTP test failed'),!ok);}catch(err){if(s){s.style.background='#fee2e2';s.style.color='#991b1b';s.textContent='\u2717 '+err.message;}showToast(err.message||'FTP test failed',true);}finally{els.ftpTestNow.disabled=false;els.ftpTestNow.textContent=orig;}}if(els.ftpTestNow)els.ftpTestNow.addEventListener('click',performFtpTest);function needsFingerprintWarning(){return els.ftpsEnabled&&els.ftpsEnabled.checked&&els.ftpsTrustMode&&els.ftpsTrustMode.value==='0'&&els.ftpsFingerprint&&!els.ftpsFingerprint.value.trim();}function confirmMissingFingerprint(action){return confirm('FTPS is enabled but no SHA-256 fingerprint is pinned.\n\nProceeding will '+action+' WITHOUT certificate validation, which means a network attacker could read or modify your backup data.\n\nClick \"Discover\" to capture the server fingerprint first.\n\nProceed anyway?');}async function performFtpDiscoverFingerprint(){if(!els.ftpsDiscoverFingerprintBtn)return;const host=els.ftpHost?els.ftpHost.value.trim():'';if(!host){alert('Enter FTP Host first, then click Discover.');return;}if(!confirm('Discover the SHA-256 fingerprint of the certificate served by '+host+'?\n\nThe device will connect, perform a TLS handshake WITHOUT validating the certificate, capture its fingerprint, and disconnect. Verify the value with the server administrator before saving.'))return;els.ftpsDiscoverFingerprintBtn.disabled=true;const orig=els.ftpsDiscoverFingerprintBtn.textContent;els.ftpsDiscoverFingerprintBtn.textContent='Discovering...';try{const res=await fetch('/api/ftp-discover-fingerprint',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({})});const data=await res.json().catch(()=>({}));if(!data.ok||!data.fingerprint){throw new Error(data.error||'Discovery failed');}const fp=String(data.fingerprint).toLowerCase();const grouped=fp.match(/.{2}/g).join(':').toUpperCase();if(confirm('Server '+(data.host||host)+(data.port?(':'+data.port):'')+' presented this SHA-256 fingerprint:\n\n'+grouped+'\n\nVerify with the server administrator before trusting it.\n\nPaste it into the SHA-256 Fingerprint field?')){if(els.ftpsFingerprint){els.ftpsFingerprint.value=fp;showToast('Fingerprint pasted into field. Click Save Settings to persist.',false);}}}catch(err){showToast(err.message||'Discovery failed',true);}finally{els.ftpsDiscoverFingerprintBtn.disabled=false;els.ftpsDiscoverFingerprintBtn.textContent=orig;}}if(els.ftpsDiscoverFingerprintBtn)els.ftpsDiscoverFingerprintBtn.addEventListener('click',performFtpDiscoverFingerprint);const ncEls={dot:getEl('notecardStatusDot'),label:getEl('notecardStatusLabel'),conn:getEl('ncConnStatus'),product:getEl('ncProductUid'),uid:getEl('ncServerUid'),mode:getEl('ncSyncMode'),refreshBtn:getEl('ncRefreshBtn')};async function loadNotecardStatus(){if(ncEls.label)ncEls.label.textContent='Checking...';if(ncEls.dot)ncEls.dot.style.background='#888';try{const res=await fetch('/api/notecard/status');if(!res.ok)throw new Error('Failed');const d=await res.json();const ok=d.connected;if(ncEls.dot)ncEls.dot.style.background=ok?'#10b981':'#ef4444';if(ncEls.label)ncEls.label.textContent=ok?'Connected':'Disconnected';if(ncEls.conn)ncEls.conn.textContent=ok?'I2C OK — Notecard responding':'I2C FAILED — no response from Notecard';if(ncEls.conn)ncEls.conn.style.color=ok?'#10b981':'#ef4444';if(ncEls.product)ncEls.product.textContent=d.productUid||'Not configured';if(ncEls.uid)ncEls.uid.textContent=d.serverUid||'Unknown';if(ncEls.mode)ncEls.mode.textContent=d.syncMode||'Unknown';if(!ok&&ncEls.product){ncEls.product.style.color='var(--muted)';}}catch(err){if(ncEls.dot)ncEls.dot.style.background='#f59e0b';if(ncEls.label)ncEls.label.textContent='Error: '+err.message;if(ncEls.conn)ncEls.conn.textContent='Could not reach server';}}if(ncEls.refreshBtn)ncEls.refreshBtn.addEventListener('click',loadNotecardStatus);const dfuEls={checkBtn:getEl('dfuCheckBtn'),enableBtn:getEl('dfuEnableBtn'),statusText:getEl('dfuStatusText'),fwVersion:getEl('fwVersionDisplay'),fwBuild:getEl('fwBuildDisplay'),voltage:getEl('serverVoltageDisplay'),serverTime:getEl('serverTimeDisplay'),fwLastUpdated:getEl('fwLastUpdatedDisplay')};function updateDfuUI(data){if(dfuEls.fwVersion)dfuEls.fwVersion.textContent='v'+data.currentVersion;if(dfuEls.fwBuild)dfuEls.fwBuild.textContent=data.buildDate||'Unknown';if(dfuEls.fwLastUpdated){if(data.buildDate){var updatedStr=data.buildDate;if(data.buildTime)updatedStr+=' '+data.buildTime.slice(0,5);dfuEls.fwLastUpdated.textContent=updatedStr;}else{dfuEls.fwLastUpdated.textContent='Unknown';}}if(dfuEls.voltage){var vParts=[];if(data.inputVoltage>0.5){vParts.push('Vin: '+data.inputVoltage.toFixed(2)+'V');}if(data.notecardVoltage>0){vParts.push('NC: '+data.notecardVoltage.toFixed(2)+'V');}dfuEls.voltage.textContent=vParts.length>0?vParts.join(' | '):'Not available';}if(dfuEls.serverTime){if(data.serverTime>0){const d=new Date(data.serverTime*1000);dfuEls.serverTime.textContent=d.toLocaleString(undefined,{year:'numeric',month:'numeric',day:'numeric',hour:'numeric',minute:'2-digit'});}else{dfuEls.serverTime.textContent='Not synced';}}var mode=data.dfuMode||'idle';if(data.dfuInProgress){if(dfuEls.statusText)dfuEls.statusText.textContent='Firmware update in progress... ('+mode+')';if(dfuEls.enableBtn)dfuEls.enableBtn.disabled=true;if(dfuEls.checkBtn)dfuEls.checkBtn.disabled=true;}else if(mode==='downloading'){if(dfuEls.statusText)dfuEls.statusText.textContent='Downloading firmware from Notehub...';if(dfuEls.enableBtn)dfuEls.enableBtn.disabled=true;if(dfuEls.checkBtn)dfuEls.checkBtn.disabled=false;}else if(mode==='ready'||data.updateAvailable){var verText=data.availableVersion||'';if(dfuEls.statusText)dfuEls.statusText.textContent=mode==='ready'?'Update ready to install: v'+verText:'Update available: v'+verText;if(dfuEls.enableBtn)dfuEls.enableBtn.disabled=false;if(dfuEls.checkBtn)dfuEls.checkBtn.disabled=false;}else if(mode==='error'){var errDetail=data.dfuError?' ('+data.dfuError+')':'';if(dfuEls.statusText)dfuEls.statusText.textContent='DFU error'+errDetail+' - try checking again';if(dfuEls.enableBtn)dfuEls.enableBtn.disabled=true;if(dfuEls.checkBtn)dfuEls.checkBtn.disabled=false;}else{if(dfuEls.statusText)dfuEls.statusText.textContent='Firmware is up to date (v'+data.currentVersion+')';if(dfuEls.enableBtn)dfuEls.enableBtn.disabled=true;if(dfuEls.checkBtn)dfuEls.checkBtn.disabled=false;}}async function loadDfuStatus(){try{const res=await fetch('/api/dfu/status');if(!res.ok)throw new Error('Failed to fetch DFU status');const data=await res.json();updateDfuUI(data);}catch(err){if(dfuEls.statusText)dfuEls.statusText.textContent='Error: '+err.message;if(dfuEls.fwVersion)dfuEls.fwVersion.textContent='Unknown';if(dfuEls.fwBuild)dfuEls.fwBuild.textContent='Unknown';if(dfuEls.fwLastUpdated)dfuEls.fwLastUpdated.textContent='Unknown';if(dfuEls.voltage)dfuEls.voltage.textContent='Not available';if(dfuEls.serverTime)dfuEls.serverTime.textContent='Not synced';if(dfuEls.enableBtn)dfuEls.enableBtn.disabled=true;if(dfuEls.checkBtn)dfuEls.checkBtn.disabled=false;}}if(dfuEls.checkBtn)dfuEls.checkBtn.addEventListener('click',async()=>{dfuEls.checkBtn.disabled=true;if(dfuEls.statusText)dfuEls.statusText.textContent='Querying Notecard for updates...';try{const res=await fetch('/api/dfu/check',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({})});if(!res.ok)throw new Error('Check failed');const data=await res.json();updateDfuUI(data);showToast(data.updateAvailable?'Update found: v'+data.availableVersion:'No updates available');}catch(err){if(dfuEls.statusText)dfuEls.statusText.textContent='Error checking: '+err.message;showToast('Failed to check for updates',true);}finally{if(dfuEls.checkBtn)dfuEls.checkBtn.disabled=false;}});if(dfuEls.enableBtn)dfuEls.enableBtn.addEventListener('click',async()=>{if(!confirm('Install firmware update using selected source? (May fall back to Notehub if configured)'))return;try{dfuEls.enableBtn.disabled=true;if(dfuEls.statusText)dfuEls.statusText.textContent='Starting firmware install...';const res=await fetch('/api/dfu/enable',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({})});if(!res.ok){const text=await res.text();throw new Error(text||'Failed to enable DFU');}const data=await res.json();showToast(data.message||'Firmware install started');if(dfuEls.statusText)dfuEls.statusText.textContent=data.message||'Firmware install started';setTimeout(loadDfuStatus,5000);}catch(err){showToast(err.message,true);if(dfuEls.enableBtn)dfuEls.enableBtn.disabled=false;if(dfuEls.statusText)dfuEls.statusText.textContent='Error: '+err.message;}});await loadDfuStatus();await loadNotecardStatus();await loadSettings();}catch(e){console.error(e);const t=document.getElementById('toast');if(t){t.innerText='Script Error! '+e.message;t.style.background='red';t.classList.add('show');}}});</script></body></html>)HTML";
@@ -2503,7 +2611,7 @@ document.getElementById('dailyOffsetSelect').addEventListener('change',renderDai
 window.removeMsgSection=function(id){const card=document.getElementById(`sensor-${id}`);card.querySelector('.msg-section').classList.remove('visible');card.querySelector('.add-msg-btn').classList.remove('hidden');};
 window.msgAssocChanged=function(id,cb){const cid=cb.dataset.cid;const aid=currentAlarmId(id);if(!aid){cb.checked=!cb.checked;return;}const c=dirContacts.find(x=>x.id===cid);if(!c)return;if(!Array.isArray(c.alarmAssociations))c.alarmAssociations=[];if(cb.checked){if(!c.alarmAssociations.includes(aid))c.alarmAssociations.push(aid);}else{c.alarmAssociations=c.alarmAssociations.filter(a=>a!==aid);}saveContactsDirectory();};
 window.msgChannelChanged=function(chan,cb){const cid=cb.dataset.cid;const list=chan==='sms'?dirSms:dirEmail;const i=list.indexOf(cid);if(cb.checked&&i<0)list.push(cid);if(!cb.checked&&i>=0)list.splice(i,1);saveContactsDirectory();};
-window.saveContactsDirectory=async function(){try{const r=await fetch('/api/contacts',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({contacts:dirContacts,smsAlertRecipients:dirSms,emailAlertRecipients:dirEmail,dailyReportRecipients:dirDaily})});const d=await r.json();if(d&&d.success){showToast('Contact alert settings saved');}else{showToast('Failed to save contact settings',true);loadContactsDirectory();}}catch(e){showToast('Failed to save contact settings',true);loadContactsDirectory();}};
+window.saveContactsDirectory=async function(){if(!dirLoaded){showToast('The contacts were not loaded, so nothing was saved. Reload the page and try again.',true);return;}try{const r=await fetch('/api/contacts',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({contacts:dirContacts,smsAlertRecipients:dirSms,emailAlertRecipients:dirEmail,dailyReportRecipients:dirDaily})});const d=await r.json();if(d&&d.success){showToast('Contact alert settings saved');}else{showToast((d&&d.error)||'Failed to save contact settings',true);loadContactsDirectory();}}catch(e){showToast('Failed to save contact settings',true);loadContactsDirectory();}};
 window.autoOpenMsgSections=function(){if(!dirLoaded)return;document.querySelectorAll('.sensor-card').forEach(card=>{const id=parseInt(card.id.replace('sensor-',''));const aid=currentAlarmId(id);if(!aid)return;const msgSection=card.querySelector('.msg-section');if(!msgSection||msgSection.classList.contains('visible'))return;const alarmVisible=card.querySelector('.alarm-section').classList.contains('visible');if(!alarmVisible)return;const anyAssoc=dirContacts.some(c=>Array.isArray(c.alarmAssociations)&&c.alarmAssociations.includes(aid));if(anyAssoc)toggleMsgSection(id);});};
 document.getElementById('clientUid').addEventListener('input',()=>{document.querySelectorAll('.msg-section.visible').forEach(sec=>{const card=sec.closest('.sensor-card');if(card)renderMsgContacts(parseInt(card.id.replace('sensor-','')));});});
 loadContactsDirectory();
@@ -2591,7 +2699,7 @@ async funct)HTML" R"HTML(ion requestClientLogs(clientUid,panelState){if(!clientU
 async funct)HTML" R"HTML(ion loadClients(){try{const res = await fetch('/api/clients?summary=1');if(!res.ok)throw new Error('Failed to fetch clients');const data = await res.json();const rawClients = data.cs || [];const unique = new Map();rawClients.forEach(c =>{if(c.c){unique.set(c.c,{uid:c.c,site:c.s || 'Unassigned',label:c.n || c.c});}});setClients(Array.from(unique.values()));renderSiteOptions();renderClientOptions();clientPanels.forEach((_,uid)=> updatePanelHeader(uid));}catch(err){console.error('Failed to load clients:',err);}}if(els.refreshServerBtn)els.refreshServerBtn.addEventListener('click',refreshServerLogs);if(els.clearServerBtn)els.clearServerBtn.addEventListener('click',()=>{els.serverLogs.innerHTML = '<div class="empty-state">Logs cleared</div>';});if(els.siteSelect)els.siteSelect.addEventListener('change',()=>{state.siteFilter = els.siteSelect.value;renderClientOptions();updateSiteButtons();});if(els.clientSelect)els.clientSelect.addEventListener('change',()=>{els.pinClientBtn.disabled = !els.clientSelect.value;});if(els.pinClientBtn)els.pinClientBtn.addEventListener('click',()=> pinClient(els.clientSelect.value));if(els.pinSiteBtn)els.pinSiteBtn.addEventListener('click',pinSiteClients);if(els.clearClientBtn)els.clearClientBtn.addEventListener('click',clearClientPanels);serverRefreshTimer = setInterval(refreshServerLogs,5000);await refreshServerLogs();ensureClientPanelPlaceholder();await loadClients();})();})();
 </script></body></html>)HTML";
 
-static const char CALIBRATION_HTML[] PROGMEM = R"HTML(<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Calibration - TankAlarm</title><link rel="stylesheet" href="/style.css"></head><body data-theme="light"><header><div class="bar"><div class="brand">TankAlarm</div><div class="header-actions"><button class="pause-btn" id="pauseBtn" aria-label="Resume data flow" style="display:none">Unpause</button><a class="pill secondary" href="/">Dashboard</a><a class="pill" href="/client-console">Client Console</a><a class="pill secondary" href="/historical">History</a><a class="pill secondary" href="/contacts">Contacts</a><a class="pill secondary" href="/server-settings">Server Settings</a><button class="pill secondary" onclick="fetch('/api/logout',{method:'POST'}).finally(()=>{localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login'})">Logout</button></div></div></header><main><div class="card"><h2>Add Calibration Reading</h2><p style="color: var(--muted); margin-bottom: 16px;"> Enter a manually verified sensor reading. For best results, take readings at different levels (e.g., 25%, 50%, 75%, full). Works with sensor levels, gas pressure gauges, or other 4-20mA sensors. </p><form id="calibrationForm"><div class="form-grid"><label class="field"><span>Select Sensor</span><select id="sensorSelect" required><option value="">-- Select a sensor --</option></select></label><label class="field"><span>Verified Level</span><div id="levelInputContainer"><div id="levelInputTank" class="level-input-group"><input type="number" id="levelFeet" min="0" max="100" placeholder="Feet"><span>'</span><input type="number" id="levelInches" min="0" max="11.9" step="0.1" placeholder="Inches"><span>"</span></div><div id="levelInputGeneric" style="display:none;"><div style="display:flex;gap:8px;align-items:center;"><input type="number" id="levelValue" step="0.01" placeholder="Value"><span id="levelUnitLabel">PSI</span></div></div></div></label><labe)HTML" R"HTML(l class="field"><span>Reading Timestamp</span><input type="datetime-local" id="readingTimestamp"></label></div><label class="field" style="margin-top: 12px;"><span>Notes (optional)</span><textarea id="notes" rows="2" placeholder="e.g., Measured with stick gauge at front of tank"></textarea></label><div style="margin-top: 16px;"><button type="submit">Submit Calibration Reading</button><button type="button" class="secondary" onclick="document.getElementById('calibrationForm').reset();">Clear Form</button></div></form><div class="info-box"><strong>How it works:</strong> Each calibration reading pairs a verified measurement (from a stick gauge, reference gauge, or other method) with the raw 4-20mA sensor reading from telemetry. With at least 2 data points at different levels, the system calculates a linear regression to determine the actual relationship between sensor output and measured value. This learned calibration replaces the theoretical range-based calculation. <br><br><strong>Temperature Compensation:</strong> When 5+ calibration readings with temperature data are collected across a 10°F+ temperature range, the system automatically learns a temperature coefficient. This allows predictions to account for thermal expansion/contraction effects on readings. The status will show "Calibrated+Temp" when temperature compensation is active. </div></div><div class="card"><h2>Calibration Status</h2><div id="calibrationStats" class="stats-row"><div class="stat-item"><span>Total Sensors</span><strong id="statTotalTanks">0</strong></div><div class="stat-item"><span>Calibrated</span><strong id="statCalibrated">0</strong></div><div class="stat-item"><span>Learning (1 point)</span><strong id="statLearning">0</strong></div><div class="stat-item"><span>Uncalibrated</span><strong id="statUncalibrated">0</strong></div></div><table><thead><tr><th>Sensor</th><th>Site</th><th>Status</th><th>Data Points</th><th>R2 Fit</th><th>Learned Slope</th><th>Temp Coef</th><th>Drift from Original</th><th>Last Calibration</th><th>Actions</th></tr></thead><tbody id="calibrationTableBody"></tbody></table></div><div class="card"><h2>Calibration Log</h2><div class="form-grid" style="margin-bottom: 12px;"><label class="field"><span>Filter by Sensor</span><select id="logSensorFilter"><option value="">All Sensors</option></select></label></div><table><thead><tr><th>Timestamp</th><th>Sensor</th><th>Sensor (mA)</th><th)HTML" R"HTML(>Verified Value</th><th>Temp °F</th><th>Notes</th></tr></thead><tbody id="logTableBody"></tbody></table></div><div class="card"><h2>Drift Analysis</h2><p style="color: var(--muted); margin-bottom: 16px;"> Shows how sensor accuracy has changed over time. High drift may indicate sensor degradation, tank modifications, or environmental factors. </p><div id="driftAnalysis"><p style="color: var(--muted);">Select a sensor with calibration data to view drift analysis.</p></div></div></main><div id="toast"></div><script>(async () => {const token=localStorage.getItem('tankalarm_token');const _s=localStorage.getItem('tankalarm_session');if(!token||!_s){window.location.href='/login?redirect='+encodeURIComponent(window.location.pathname);return;}const _F=window.fetch;window.fetch=function(u,o){if(!o)o={};if(!o.headers)o.headers={};if(o.headers instanceof Headers)o.headers.set('X-Session',_s);else o.headers['X-Session']=_s;return _F.call(window,u,o).then(function(r){if(r.status===401){localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login?reason=expired';}return r;});};async function _ckSess(){const sid=localStorage.getItem('tankalarm_session');if(!sid){window.location.href='/login?reason=expired';return;}try{const r=await fetch('/api/session/check');const d=await r.json();if(!d.valid){localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login?reason=expired';}}catch(e){}}document.addEventListener('visibilitychange',()=>{if(!document.hidden)_ckSess();});setInterval(_ckSess,30000);/* PAUSE LOGIC */const pause_els={btn:document.getElementById('pauseBtn'),toast:document.getElementById('toast')};
+static const char CALIBRATION_HTML[] PROGMEM = R"HTML(<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Calibration - TankAlarm</title><link rel="stylesheet" href="/style.css"></head><body data-theme="light"><header><div class="bar"><div class="brand">TankAlarm</div><div class="header-actions"><button class="pause-btn" id="pauseBtn" aria-label="Resume data flow" style="display:none">Unpause</button><a class="pill secondary" href="/">Dashboard</a><a class="pill" href="/client-console">Client Console</a><a class="pill secondary" href="/historical">History</a><a class="pill secondary" href="/contacts">Contacts</a><a class="pill secondary" href="/server-settings">Server Settings</a><button class="pill secondary" onclick="fetch('/api/logout',{method:'POST'}).finally(()=>{localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login'})">Logout</button></div></div></header><main><div class="card"><h2>Add Calibration Reading</h2><p style="color: var(--muted); margin-bottom: 16px;"> Enter a manually verified sensor reading. For best results, take readings at different levels (e.g., 25%, 50%, 75%, full). Works with sensor levels, gas pressure gauges, or other 4-20mA sensors. </p><form id="calibrationForm"><div class="form-grid"><label class="field"><span>Select Sensor</span><select id="sensorSelect" required><option value="">-- Select a sensor --</option></select></label><label class="field"><span>Verified Level</span><div id="levelInputContainer"><div id="levelInputTank" class="level-input-group"><input type="number" id="levelFeet" min="0" max="100" placeholder="Feet"><span>'</span><input type="number" id="levelInches" min="0" max="11.9" step="0.1" placeholder="Inches"><span>"</span></div><div id="levelInputGeneric" style="display:none;"><div style="display:flex;gap:8px;align-items:center;"><input type="number" id="levelValue" step="0.01" placeholder="Value"><span id="levelUnitLabel">PSI</span></div></div></div></label><labe)HTML" R"HTML(l class="field"><span>Reading Timestamp</span><input type="datetime-local" id="readingTimestamp"></label></div><label class="field" style="margin-top: 12px;"><span>Notes (optional)</span><textarea id="notes" rows="2" maxlength="99" placeholder="e.g., Measured with stick gauge at front of tank"></textarea></label><div style="margin-top: 16px;"><button type="submit">Submit Calibration Reading</button><button type="button" class="secondary" onclick="document.getElementById('calibrationForm').reset();">Clear Form</button></div></form><div class="info-box"><strong>How it works:</strong> Each calibration reading pairs a verified measurement (from a stick gauge, reference gauge, or other method) with the raw 4-20mA sensor reading from telemetry. With at least 2 data points at different levels, the system calculates a linear regression to determine the actual relationship between sensor output and measured value. This learned calibration replaces the theoretical range-based calculation. <br><br><strong>Temperature Compensation:</strong> When 5+ calibration readings with temperature data are collected across a 10°F+ temperature range, the system automatically learns a temperature coefficient. This allows predictions to account for thermal expansion/contraction effects on readings. The status will show "Calibrated+Temp" when temperature compensation is active. </div></div><div class="card"><h2>Calibration Status</h2><div id="calibrationStats" class="stats-row"><div class="stat-item"><span>Total Sensors</span><strong id="statTotalTanks">0</strong></div><div class="stat-item"><span>Calibrated</span><strong id="statCalibrated">0</strong></div><div class="stat-item"><span>Learning (1 point)</span><strong id="statLearning">0</strong></div><div class="stat-item"><span>Uncalibrated</span><strong id="statUncalibrated">0</strong></div></div><table><thead><tr><th>Sensor</th><th>Site</th><th>Status</th><th>Data Points</th><th>R2 Fit</th><th>Learned Slope</th><th>Temp Coef</th><th>Drift from Original</th><th>Last Calibration</th><th>Actions</th></tr></thead><tbody id="calibrationTableBody"></tbody></table></div><div class="card"><h2>Calibration Log</h2><div class="form-grid" style="margin-bottom: 12px;"><label class="field"><span>Filter by Sensor</span><select id="logSensorFilter"><option value="">All Sensors</option></select></label></div><table><thead><tr><th>Timestamp</th><th>Sensor</th><th>Sensor (mA)</th><th)HTML" R"HTML(>Verified Value</th><th>Temp °F</th><th>Notes</th></tr></thead><tbody id="logTableBody"></tbody></table></div><div class="card"><h2>Drift Analysis</h2><p style="color: var(--muted); margin-bottom: 16px;"> Shows how sensor accuracy has changed over time. High drift may indicate sensor degradation, tank modifications, or environmental factors. </p><div id="driftAnalysis"><p style="color: var(--muted);">Select a sensor with calibration data to view drift analysis.</p></div></div></main><div id="toast"></div><script>(async () => {const token=localStorage.getItem('tankalarm_token');const _s=localStorage.getItem('tankalarm_session');if(!token||!_s){window.location.href='/login?redirect='+encodeURIComponent(window.location.pathname);return;}const _F=window.fetch;window.fetch=function(u,o){if(!o)o={};if(!o.headers)o.headers={};if(o.headers instanceof Headers)o.headers.set('X-Session',_s);else o.headers['X-Session']=_s;return _F.call(window,u,o).then(function(r){if(r.status===401){localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login?reason=expired';}return r;});};async function _ckSess(){const sid=localStorage.getItem('tankalarm_session');if(!sid){window.location.href='/login?reason=expired';return;}try{const r=await fetch('/api/session/check');const d=await r.json();if(!d.valid){localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login?reason=expired';}}catch(e){}}document.addEventListener('visibilitychange',()=>{if(!document.hidden)_ckSess();});setInterval(_ckSess,30000);/* PAUSE LOGIC */const pause_els={btn:document.getElementById('pauseBtn'),toast:document.getElementById('toast')};
 const pause_state={paused:false};if(pause_els.btn)pause_els.btn.addEventListener('click',togglePauseFlow);if(pause_els.btn)pause_els.btn.addEventListener('mouseenter',()=>{if(pause_state.paused)pause_els.btn.textContent='Resume';});if(pause_els.btn)pause_els.btn.addEventListener('mouseleave',()=>{renderPauseBtn();});await fetch('/api/clients?summary=1').then(r=>r.json()).then(d=>{if(d&&d.srv){pause_state.paused=!!d.srv.ps;renderPauseBtn();}}).catch(e=>console.error('Failed to load pause state',e));
 funct)HTML" R"HTML(ion showPauseToast(message,isError){if(!pause_els.toast)return;const t=pause_els.toast;t.textContent=message;t.style.background=isError?'#dc2626':'#0284c7';t.classList.add('show');setTimeout(()=>t.classList.remove('show'),2500);}
 funct)HTML" R"HTML(ion renderPauseBtn(){const btn=pause_els.btn;if(!btn)return;if(pause_state.paused){btn.classList.add('paused');btn.style.display='';btn.textContent='Unpause';btn.title='Resume data flow';}else{btn.classList.remove('paused');btn.style.display='none';}}
@@ -2604,7 +2712,7 @@ async funct)HTML" R"HTML(ion loadCalibrationData(){try{const response = await fe
 funct)HTML" R"HTML(ion updateCalibrationStats(){const total = sensors.length > 0 ? new Set(sensors.map(t => `${t.client}:${t.sensorIndex}`)).size:0;const calibrated = calibrations.filter(c => c.hasLearnedCalibration).length;const learning = calibrations.filter(c => !c.hasLearnedCalibration && c.entryCount > 0).length;const uncalibrated = total - calibrated - learning;document.getElementById('statTotalTanks').textContent = total;document.getElementById('statCalibrated').textContent = calibrated;document.getElementById('statLearning').textContent = learning;document.getElementById('statUncalibrated').textContent = Math.max(0,uncalibrated);}
 document.getElementById('calibrationTableBody').addEventListener('click',e=>{const a=e.target.closest('a.sensor-link');if(a){e.preventDefault();viewTankPoints(a.dataset.key);return;}const b=e.target.closest('button.btn-reset');if(b)resetCalibration(b.dataset.uid,parseInt(b.dataset.idx,10));});
 function updateCalibrationTable(){const tbody = document.getElementById('calibrationTableBody');tbody.innerHTML = '';if(calibrations.length === 0){tbody.innerHTML = '<tr><td colspan="10" style="text-align:center;color:var(--muted);">No calibration data yet. Add readings to start learning.</td></tr>';return;}calibrations.forEach(cal =>{const tr = document.createElement('tr');const sensorInfo = sensors.find(t => t.client === cal.clientUid && t.sensorIndex === cal.sensorIndex);const sensorName = sensorInfo ? `${sensorInfo.label || 'Sensor ' + cal.sensorIndex}${sensorInfo.userNumber?' #'+sensorInfo.userNumber:''}`:`Sensor ${cal.sensorIndex}`;const site = sensorInfo ? sensorInfo.site:'--';let statusClass = 'uncalibrated';let statusText = 'Uncalibrated';let warnings = [];if(cal.hasLearnedCalibration){statusClass = 'calibrated';statusText = cal.hasTempCompensation ? 'Calibrated+Temp' : 'Calibrated';if(cal.rSquared < 0.95){warnings.push('Low R&sup2; fit (<95%)');}if(cal.entryCount === 2){warnings.push('Only 2 data points');}}else if(cal.entryCount > 0){statusClass = 'learning';statusText = 'Learning';if(cal.entryCount === 1){warnings.push('Need 1 more point');}}const sensorRange = cal.maxSensorMa - cal.minSensorMa;const levelRange = cal.maxLevelInches - cal.minLevelInches;if(cal.hasLearnedCalibration && sensorRange < 4){warnings.push('Narrow sensor range (<4mA)');}let driftText = '--';let driftClass = 'low';if(cal.hasLearnedCalibration && cal.originalMaxValue > 0){const originalSlope = cal.originalMaxValue / 16.0;const drift = Math.abs((cal.learnedSlope - originalSlope)/ originalSlope * 100);driftText = drift.toFixed(1)+ '%';if(drift > 10)driftClass = 'high';else if(drift > 5)driftClass = 'medium';}let tempCoefText = '--';if(cal.hasTempCompensation && cal.learnedTempCoef !== undefined){tempCoefText = cal.learnedTempCoef.toFixed(4) + ' '+getSensorUnit(cal.clientUid,cal.sensorIndex)+'/°F';}else if(cal.tempEntryCount > 0){tempCoefText = `(${cal.tempEntryCount} pts)`;}let rangeText = '--';if(cal.entryCount >= 1){rangeText = `${cal.minSensorMa.toFixed(1)}-${cal.maxSensorMa.toFixed(1)} mA`;}let warningHtml = '';if(warnings.length > 0){warningHtml = `<span class="quality-warning" title="${warnings.join(', ')}">&#x26A0;&#xFE0F;</span>`;}const sensorKey = `${cal.clientUid}:${cal.sensorIndex}`;tr.innerHTML = ` <td><a href="#" class="sensor-link" data-key="${escapeHtml(sensorKey)}" title="Click to view data points">${escapeHtml(sensorName)}</a>${warningHtml}</td><td>${escapeHtml(site)}</td><td><span class="calibration-status ${statusClass}">${statusText}</span></td><td title="Sensor range: ${rangeText}">${cal.entryCount}</td><td>${cal.hasLearnedCalibration ?(cal.rSquared * 100).toFixed(1)+ '%':'--'}</td><td>${cal.hasLearnedCalibration ? cal.learnedSlope.toFixed(3)+ ' '+getSensorUnit(cal.clientUid,cal.sensorIndex)+'/mA':'--'}</td><td title="Temperature coefficient (${getSensorUnit(cal.clientUid,cal.sensorIndex)} per °F deviation from 70°F)">${tempCoefText}</td><td><span class="drift-indicator ${driftClass}">${driftText}</span></td><td>${formatEpoch(cal.lastCalibrationEpoch)}</td><td><button class="btn-reset" data-uid="${escapeHtml(cal.clientUid)}" data-idx="${cal.sensorIndex}" title="Reset calibration for this sensor">Reset</button></td> `;tbody.appendChild(tr);});}
-funct)HTML" R"HTML(ion updateCalibrationLog(){const tbody = document.getElementById('logTableBody');const filter = document.getElementById('logSensorFilter').value;tbody.innerHTML = '';let filtered = calibrationLogs;if(filter){const sk=parseSensorKey(filter);filtered = sk?calibrationLogs.filter(log => log.clientUid === sk.clientUid && log.sensorIndex === sk.sensorIndex):[];}if(filtered.length === 0){tbody.innerHTML = '<tr><td colspan="6" style="text-align:center;color:var(--muted);">No calibration entries found.</td></tr>';return;}filtered.sort((a,b)=> b.timestamp - a.timestamp);filtered.forEach(log =>{const tr = document.createElement('tr');const sensorInfo = sensors.find(t => t.client === log.clientUid && t.sensorIndex === log.sensorIndex);const sensorName = sensorInfo ? `${sensorInfo.site} - ${sensorInfo.label || 'Sensor ' + log.sensorIndex}${sensorInfo.userNumber?' #'+sensorInfo.userNumber:''}`:`Sensor ${log.sensorIndex}`;const isValidReading = log.sensorReading >= 4 && log.sensorReading <= 20;const sensorDisplay = isValidReading ? log.sensorReading.toFixed(2)+ ' mA':(log.sensorReading ? `${log.sensorReading.toFixed(2)} mA (out of range)`:'-- (out of range)');const tempDisplay = log.temperatureF !== undefined && log.temperatureF !== null ? log.temperatureF.toFixed(1)+ '°F':'--';tr.innerHTML = ` <td>${formatEpoch(log.timestamp)}</td><td>${escapeHtml(sensorName)}</td><td title="${isValidReading ? '':'Not used for calibration(outside 4-20mA range)'}">${sensorDisplay}</td><td>${formatLevel(log.verifiedLevelInches,getSensorUnit(log.clientUid,log.sensorIndex))}</td><td>${tempDisplay}</td><td>${escapeHtml(log.notes || '--')}</td> `;if(!isValidReading){tr.style.opacity = '0.6';}tbody.appendChild(tr);});}document.getElementById('calibrationForm').addEventListener('submit',async(e)=>{e.preventDefault();const sensorKey = document.getElementById('sensorSelect').value;if(!sensorKey){showToast('Please select a sensor',true);return;}const sk=parseSensorKey(sensorKey);if(!sk){showToast('Invalid sensor selection',true);return;}const clientUid=sk.clientUid;const sensorIndex=sk.sensorIndex;const tank = sensors.find(t => t.client===clientUid && t.sensorIndex===sensorIndex);const isTankMode=document.getElementById('levelInputTank').style.display!=='none';const numField=id=>{const s=document.getElementById(id).value.trim();if(s==='')return null;const v=Number(s);return Number.isFinite(v)?v:NaN;};let totalValue;if(isTankMode){const ft=numField('levelFeet'),inch=numField('levelInches');if(ft===null&&inch===null){showToast('Enter the verified level in feet and/or inches (0 is a valid level)',true);return;}if(Number.isNaN(ft)||Number.isNaN(inch)){showToast('The verified level must be a number',true);return;}totalValue=(ft||0)*12+(inch||0);}else{const v=numField('levelValue');if(v===null||Number.isNaN(v)){showToast('Enter the verified value (0 is a valid value)',true);return;}totalValue=v;}const timestampInput = document.getElementById('readingTimestamp').value;const note)HTML" R"HTML(s = document.getElementById('notes').value.trim();if(totalValue < 0){showToast('Invalid level value',true);return;}const payload ={clientUid:clientUid,sensorIndex:sensorIndex,verifiedLevelInches:totalValue,notes:notes};if(tank && tank.sensorMa && tank.sensorMa >= 4 && tank.sensorMa <= 20){payload.sensorReading = tank.sensorMa;}if(timestampInput){payload.timestamp = Math.floor(new Date(timestampInput).getTime()/ 1000);}try{const response = await fetch('/api/calibration',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});if(!response.ok){const text = await response.text();throw new Error(text || 'Failed to submit calibration');}showToast('Calibration reading submitted successfully');document.getElementById('calibrationForm').reset();loadCalibrationData();}catch(err){console.error('Error submitting calibration:',err);showToast(err.message || 'Failed to submit calibration',true);}});document.getElementById('logSensorFilter').addEventListener('change',updateCalibrationLog);const now = new Date();now.setMinutes(now.getMinutes()- now.getTimezoneOffset());document.getElementById('readingTimestamp').value = now.toISOString().slice(0,16);await loadSensors();await loadCalibrationData();setInterval(loadCalibrationData,30000);funct)HTML" R"HTML(ion viewTankPoints(sensorKey){document.getElementById('logSensorFilter').value = sensorKey;updateCalibrationLog();document.getElementById('logTableBody').closest('.card').scrollIntoView({behavior:'smooth',block:'start'});showToast('Showing data points for selected tank');}async funct)HTML" R"HTML(ion resetCalibration(clientUid,sensorIndex){if(!confirm(`Reset calibration for sensor ${sensorIndex}? This will delete all calibration data for this sensor.`)){return;}try{const response = await fetch('/api/calibration',{method:'DELETE',headers:{'Content-Type':'application/json'},body:JSON.stringify({clientUid:clientUid,sensorIndex:sensorIndex})});if(!response.ok){const text = await response.text();throw new Error(text || 'Failed to reset calibration');}showToast('Calibration reset successfully');loadCalibrationData();}catch(err){console.error('Error resetting calibration:',err);showToast(err.message || 'Failed to reset calibration',true);}}})();})();
+funct)HTML" R"HTML(ion updateCalibrationLog(){const tbody = document.getElementById('logTableBody');const filter = document.getElementById('logSensorFilter').value;tbody.innerHTML = '';let filtered = calibrationLogs;if(filter){const sk=parseSensorKey(filter);filtered = sk?calibrationLogs.filter(log => log.clientUid === sk.clientUid && log.sensorIndex === sk.sensorIndex):[];}if(filtered.length === 0){tbody.innerHTML = '<tr><td colspan="6" style="text-align:center;color:var(--muted);">No calibration entries found.</td></tr>';return;}filtered.sort((a,b)=> b.timestamp - a.timestamp);filtered.forEach(log =>{const tr = document.createElement('tr');const sensorInfo = sensors.find(t => t.client === log.clientUid && t.sensorIndex === log.sensorIndex);const sensorName = sensorInfo ? `${sensorInfo.site} - ${sensorInfo.label || 'Sensor ' + log.sensorIndex}${sensorInfo.userNumber?' #'+sensorInfo.userNumber:''}`:`Sensor ${log.sensorIndex}`;const isValidReading = log.sensorReading >= 4 && log.sensorReading <= 20;const sensorDisplay = isValidReading ? log.sensorReading.toFixed(2)+ ' mA':(log.sensorReading ? `${log.sensorReading.toFixed(2)} mA (out of range)`:'-- (out of range)');const tempDisplay = log.temperatureF !== undefined && log.temperatureF !== null ? log.temperatureF.toFixed(1)+ '°F':'--';tr.innerHTML = ` <td>${formatEpoch(log.timestamp)}</td><td>${escapeHtml(sensorName)}</td><td title="${isValidReading ? '':'Not used for calibration(outside 4-20mA range)'}">${sensorDisplay}</td><td>${formatLevel(log.verifiedLevelInches,getSensorUnit(log.clientUid,log.sensorIndex))}</td><td>${tempDisplay}</td><td>${escapeHtml(log.notes || '--')}</td> `;if(!isValidReading){tr.style.opacity = '0.6';}tbody.appendChild(tr);});}document.getElementById('calibrationForm').addEventListener('submit',async(e)=>{e.preventDefault();const sensorKey = document.getElementById('sensorSelect').value;if(!sensorKey){showToast('Please select a sensor',true);return;}const sk=parseSensorKey(sensorKey);if(!sk){showToast('Invalid sensor selection',true);return;}const clientUid=sk.clientUid;const sensorIndex=sk.sensorIndex;const tank = sensors.find(t => t.client===clientUid && t.sensorIndex===sensorIndex);const isTankMode=document.getElementById('levelInputTank').style.display!=='none';const numField=id=>{const s=document.getElementById(id).value.trim();if(s==='')return null;const v=Number(s);return Number.isFinite(v)?v:NaN;};let totalValue;if(isTankMode){const ft=numField('levelFeet'),inch=numField('levelInches');if(ft===null&&inch===null){showToast('Enter the verified level in feet and/or inches (0 is a valid level)',true);return;}if(Number.isNaN(ft)||Number.isNaN(inch)){showToast('The verified level must be a number',true);return;}totalValue=(ft||0)*12+(inch||0);}else{const v=numField('levelValue');if(v===null||Number.isNaN(v)){showToast('Enter the verified value (0 is a valid value)',true);return;}totalValue=v;}const timestampInput = document.getElementById('readingTimestamp').value;const note)HTML" R"HTML(s = document.getElementById('notes').value.trim();if(totalValue < 0){showToast('Invalid level value',true);return;}if(new TextEncoder().encode(notes).length > 99){showToast('The notes are too long: at most 99 characters, fewer with accented letters or symbols such as °',true);return;}const payload ={clientUid:clientUid,sensorIndex:sensorIndex,verifiedLevelInches:totalValue,notes:notes};if(tank && tank.sensorMa && tank.sensorMa >= 4 && tank.sensorMa <= 20){payload.sensorReading = tank.sensorMa;}if(timestampInput){payload.timestamp = Math.floor(new Date(timestampInput).getTime()/ 1000);}try{const response = await fetch('/api/calibration',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});if(!response.ok){const text = await response.text();throw new Error(text || 'Failed to submit calibration');}showToast('Calibration reading submitted successfully');document.getElementById('calibrationForm').reset();loadCalibrationData();}catch(err){console.error('Error submitting calibration:',err);showToast(err.message || 'Failed to submit calibration',true);}});document.getElementById('logSensorFilter').addEventListener('change',updateCalibrationLog);const now = new Date();now.setMinutes(now.getMinutes()- now.getTimezoneOffset());document.getElementById('readingTimestamp').value = now.toISOString().slice(0,16);await loadSensors();await loadCalibrationData();setInterval(loadCalibrationData,30000);funct)HTML" R"HTML(ion viewTankPoints(sensorKey){document.getElementById('logSensorFilter').value = sensorKey;updateCalibrationLog();document.getElementById('logTableBody').closest('.card').scrollIntoView({behavior:'smooth',block:'start'});showToast('Showing data points for selected tank');}async funct)HTML" R"HTML(ion resetCalibration(clientUid,sensorIndex){if(!confirm(`Reset calibration for sensor ${sensorIndex}? This will delete all calibration data for this sensor.`)){return;}try{const response = await fetch('/api/calibration',{method:'DELETE',headers:{'Content-Type':'application/json'},body:JSON.stringify({clientUid:clientUid,sensorIndex:sensorIndex})});if(!response.ok){const text = await response.text();throw new Error(text || 'Failed to reset calibration');}showToast('Calibration reset successfully');loadCalibrationData();}catch(err){console.error('Error resetting calibration:',err);showToast(err.message || 'Failed to reset calibration',true);}}})();})();
 </script></body></html>)HTML";
 
 static const char HISTORICAL_DATA_HTML[] PROGMEM = R"HTML(<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>History - TankAlarm</title><script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script><script src="https://cdn.jsdelivr.net/npm/chartjs-adapter-date-fns@3.0.0/dist/chartjs-adapter-date-fns.bundle.min.js"></script><link rel="stylesheet" href="/style.css"></head><body data-theme="light"><header><div class="bar"><div class="brand">TankAlarm</div><div class="header-actions"><button class="pause-btn" id="pauseBtn" aria-label="Resume data flow" style="display:none">Unpause</button><a class="pill secondary" href="/">Dashboard</a><a class="pill secondary" href="/client-console">Client Console</a><a class="pill" href="/historical">History</a><a class="pill secondary" href="/contacts">Contacts</a><a class="pill secondary" href="/server-settings">Server Settings</a><button class="pill secondary" onclick="fetch('/api/logout',{method:'POST'}).finally(()=>{localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login'})">Logout</button></div></div></header><main><div class="card"><h2>Fleet Summary</h2><div class="stats-grid"><div class="stat-box"><div class="stat-value" id="statTotalTanks">0</div><div class="stat-label">Total Sensors</div></div><div class="stat-box"><div class="stat-value" id="statAlarmsToday">0</div><div class="stat-label">Alarms Today</div></div><div class="stat-box"><div class="stat-value" id="statAlarmsWeek">0</div><div class="stat-label">Alarms This Week</div></div></div><div id="dataSourceBanner" style="display:none;margin-top:12px;padding:8px 14px;border-radius:6px;font-size:0.85rem;background:#dbeafe;color:#1e40af;"></div></div><div class="card"><h2>Level Trends</h2><div class="controls"><select id="siteFilter"><option value="all")HTML" R"HTML(>All Sites</option></select><select id="sensorFilter"><option value="all">All Sensors</option></select><select id="rangeSelect"><option value="24h">Last 24 Hours</option><option value="7d">Last 7 Days</option><option value="30d" selected>Last 30 Days</option><option value="90d">Last 90 Days</option><option value="6mo">Last 6 Months</option><option value="1yr">Last Year</option><option value="2yr">Last 2 Years</option><option value="custom">Custom Range</option></select><input type="date" id="startDate" style="display:none;"><input type="date" id="endDate" style="display:none;"><button onclick="refreshData()">Refresh</button><button class="secondary" onclick="exportData()">Export CSV</button></div><div class="chart-container"><canvas id="levelChart"></canvas></div></div><div class="card"><h2>Alarm Frequency</h2><div class="chart-container"><canvas id="alarmChart"></canvas></div></div><div class="card"><h2>Sites &amp; Sensors</h2><p style="color:var(--muted);margin-bottom:16px;">Click on a site to expand and view individual tank details with mini sparklines.</p><div id="sitesContainer"></div></div><div class="card"><h2>VIN Voltage History</h2><p style="color:var(--muted);margin-bottom:16px;">Track power supply voltage trends to detect battery degradation or power issues early.</p><div class="chart-container"><canvas id="voltageChart"></canvas></div></div><div class="card" id="archivedCard" style="display:none"><h2>Archived Clients</h2><p style="color:var(--muted);margin-bottom:16px;">Previously removed clients archived to FTP. Click to load and view historical data.</p><div id="archivedList"></div><div class="chart-container" id="archivedChartWrap" style="display:none"><canvas id="archivedChart"></canvas></div></div></main><div id="toast"></div><script>(async () => {const token=localStorage.getItem('tankalarm_token');const _s=localStorage.getItem('tankalarm_session');if(!token||!_s){window.location.href='/login?redirect='+encodeURIComponent(window.location.pathname);return;}const _F=window.fetch;window.fetch=function(u,o){if(!o)o={};if(!o.headers)o.headers={};if(o.headers instanceof Headers)o.headers.set('X-Session',_s);else o.headers['X-Session']=_s;return _F.call(window,u,o).then(function(r){if(r.status===401){localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login?reason=expired';}return r;});};async function _ckSess(){const sid=localStorage.getItem('tankalarm_session');if(!sid){window.location.href='/login?reason=expired';return;}try{const r=await fetch('/api/session/check');const d=await r.json();if(!d.valid){localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login?reason=expired';}}catch(e){}}document.addEventListener('visibilitychange',()=>{if(!document.hidden)_ckSess();});setInterval(_ckSess,30000);/* PAUSE LOGIC */const pause_els={btn:document.getElementById('pauseBtn'),toast:document.getElementById('toast')};
@@ -2640,8 +2748,8 @@ const pause_state={paused:false};if(pause_els.btn)pause_els.btn.addEventListener
 funct)HTML" R"HTML(ion showPauseToast(message,isError){if(!pause_els.toast)return;const t=pause_els.toast;t.textContent=message;t.style.background=isError?'#dc2626':'#0284c7';t.classList.add('show');setTimeout(()=>t.classList.remove('show'),2500);}
 funct)HTML" R"HTML(ion renderPauseBtn(){const btn=pause_els.btn;if(!btn)return;if(pause_state.paused){btn.classList.add('paused');btn.style.display='';btn.textContent='Unpause';btn.title='Resume data flow';}else{btn.classList.remove('paused');btn.style.display='none';}}
 async funct)HTML" R"HTML(ion togglePauseFlow(){const targetPaused=!pause_state.paused;try{const res=await fetch('/api/pause',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({paused:targetPaused})});if(!res.ok){const text=await res.text();throw new Error(text||'Pause toggle failed');}const data=await res.json();pause_state.paused=!!data.paused;renderPauseBtn();showPauseToast(pause_state.paused?'Paused for maintenance':'Resumed');}catch(err){showPauseToast(err.message||'Pause toggle failed',true);}}let contacts = [];let dailyReportRecipients = [];let smsAlertRecipients = [];let emailAlertRecipients = [];let sites = [];let alarms = [];let editingContactId = null;let smsOptOut = [];let emailOptOut = [];let dailySchedule={hour:5,minute:0,tzOffsetMinutes:0,dst:false};function renderDailySchedule(){const t=document.getElementById('dailyTimeInput');const z=document.getElementById('dailyTzSelect');const d=document.getElementById('dailyDstToggle');if(!t||!z||!d)return;t.value=String(dailySchedule.hour||0).padStart(2,'0')+':'+String(dailySchedule.minute||0).padStart(2,'0');z.value=String(dailySchedule.tzOffsetMinutes||0);if(z.selectedIndex<0)z.value='0';d.checked=!!dailySchedule.dst;}function scheduleChanged(){const t=document.getElementById('dailyTimeInput');const z=document.getElementById('dailyTzSelect');const d=document.getElementById('dailyDstToggle');const parts=(t.value||'05:00').split(':');dailySchedule={hour:Math.min(23,Math.max(0,parseInt(parts[0],10)||0)),minute:Math.min(59,Math.max(0,parseInt(parts[1],10)||0)),tzOffsetMinutes:parseInt(z.value,10)||0,dst:!!d.checked};saveData();}function normEmail(e){return String(e||'').trim().toLowerCase();}function isEmailOptedOutJs(e){return emailOptOut.some(o=>normEmail(o)===normEmail(e));}function renderEmailOptOutList(){const container=document.getElementById('emailOptOutList');if(!container)return;if(emailOptOut.length===0){container.innerHTML='<div class="empty-state">No opted-out addresses.</div>';return;}container.innerHTML=emailOptOut.map(adr=>{const c=contacts.find(x=>x.email&&normEmail(x.email)===normEmail(adr));return ` <div class="daily-report-item"><div><strong>${escapeHtml(adr)}</strong>${c?` - ${escapeHtml(c.name)}`:''}</div><button class="btn btn-small btn-danger" data-optout-email="${escapeHtml(adr)}" data-action="remove-email-optout">Remove</button></div> `;}).join('');container.querySelectorAll('[data-action="remove-email-optout"]').forEach(btn=>{btn.addEventListener('click',()=>removeEmailOptOut(btn.dataset.optoutEmail));});}function removeEmailOptOut(email){if(!confirm('Remove '+email+' from the email opt-out list?'))return;fetch('/api/email/optout',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'remove',email:email})}).then(r=>r.json()).then(d=>{if(d&&d.success){showToast('Removed from email opt-out list');loadData();}else{showToast('Failed to update email opt-out list',true);}}).catch(e=>showToast('Failed:'+(e&&e.message?e.message:e),true));}function normPhone(p){return String(p||'').replace(/[^+0-9]/g,'');}function isOptedOut(p){return smsOptOut.some(o=>normPhone(o)===normPhone(p));}function renderOptOutList(){const container=document.getElementById('optOutList');if(!container)return;if(smsOptOut.length===0){container.innerHTML='<div class="empty-state">No opted-out numbers.</div>';return;}container.innerHTML=smsOptOut.map(num=>{const c=contacts.find(x=>x.phone&&normPhone(x.phone)===normPhone(num));return ` <div class="daily-report-item"><div><strong>${escapeHtml(num)}</strong>${c?` - ${escapeHtml(c.name)}`:''}</div><button class="btn btn-small btn-danger" data-optout-phone="${escapeHtml(num)}" data-action="remove-optout">Remove</button></div> `;}).join('');container.querySelectorAll('[data-action="remove-optout"]').forEach(btn=>{btn.addEventListener('click',()=>removeOptOut(btn.dataset.optoutPhone));});}function removeOptOut(phone){if(!confirm('Remove '+phone+' from the opt-out list? If they texted STOP, they must also text START before Twilio resumes delivery.'))return;fetch('/api/sms/optout',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'remove',phone:phone})}).then(r=>r.json()).then(d=>{if(d&&d.success){showToast('Removed from opt-out list');loadData();}else{showToast('Failed to update opt-out list',true);}}).catch(e=>showToast('Failed:'+(e&&e.message?e.message:e),true));}funct)HTML" R"HTML(ion showToast(message,isError){const toast = document.getElementById('toast');toast.textContent = message;toast.style.background=isError?'#dc2626':'#0284c7';toast.classList.add('show');setTimeout(()=>{toast.classList.remove('show');},3000);}
-funct)HTML" R"HTML(ion loadData(){fetch('/api/contacts').then(response => response.json()).then(data =>{contacts = data.contacts || [];dailyReportRecipients = data.dailyReportRecipients || [];smsAlertRecipients = data.smsAlertRecipients || [];emailAlertRecipients = data.emailAlertRecipients || [];smsOptOut = data.smsOptOut || [];emailOptOut = data.emailOptOut || [];dailySchedule = data.dailySchedule || dailySchedule;sites = data.sites || [];alarms = data.alarms || [];renderContacts();renderDailyReportRecipients();renderOptOutList();renderEmailOptOutList();renderDailySchedule();updateFilters();}).catch(err =>{console.error('Failed to load contacts:',err);showToast('Failed to load contacts data:' +(err && err.message ? err.message:err)+ '. Please check your network connection and try again.',true);});}
-funct)HTML" R"HTML(ion saveData(){fetch('/api/contacts',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({contacts:contacts,dailyReportRecipients:dailyReportRecipients,smsAlertRecipients:smsAlertRecipients,emailAlertRecipients:emailAlertRecipients,dailySchedule:dailySchedule})}).then(response => response.json()).then(data =>{if(data.success){if(data.saved===false){showToast('Saved in memory only: writing to flash failed, so these changes will be lost at the next reboot',true);}else{showToast('Changes saved successfully');}loadData();}else{showToast('Failed to save changes:' +(data.error || 'Unknown error'),true);}}).catch(err =>{console.error('Failed to save contacts:',err);showToast('Failed to save changes:' +(err && err.message ? err.message:err),true);});}document.getElementById('viewFilter').addEventListener('change',(e)=>{const view = e.target.value;document.getElementById('siteFilterGroup').style.display = view === 'site' ? 'block':'none';document.getElementById('alarmFilterGroup').style.display = view === 'alarm' ? 'block':'none';renderContacts();});document.getElementById('siteSelect').addEventListener('change',()=> renderContacts());document.getElementById('alarmSelect').addEventListener('change',()=> renderContacts());
+funct)HTML" R"HTML(ion loadData(){fetch('/api/contacts').then(response => response.json().then(data =>{if(!response.ok){const e=new Error((data&&data.error)||('HTTP '+response.status));e.http=true;throw e;}return data;})).then(data =>{loadData.ok=true;contacts = data.contacts || [];dailyReportRecipients = data.dailyReportRecipients || [];smsAlertRecipients = data.smsAlertRecipients || [];emailAlertRecipients = data.emailAlertRecipients || [];smsOptOut = data.smsOptOut || [];emailOptOut = data.emailOptOut || [];dailySchedule = data.dailySchedule || dailySchedule;sites = data.sites || [];alarms = data.alarms || [];renderContacts();renderDailyReportRecipients();renderOptOutList();renderEmailOptOutList();renderDailySchedule();updateFilters();}).catch(err =>{console.error('Failed to load contacts:',err);showToast('Failed to load contacts data: ' +(err && err.message ? err.message:err)+(err && err.http ? '':'. Please check your network connection and try again.'),true);});}
+funct)HTML" R"HTML(ion saveData(){if(!loadData.ok){showToast('The contacts were not loaded, so nothing was saved. Reload the page and try again.',true);return;}fetch('/api/contacts',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({contacts:contacts,dailyReportRecipients:dailyReportRecipients,smsAlertRecipients:smsAlertRecipients,emailAlertRecipients:emailAlertRecipients,dailySchedule:dailySchedule})}).then(response => response.json()).then(data =>{if(data.success){if(data.saved===false){showToast('Saved in memory only: writing to flash failed, so these changes will be lost at the next reboot',true);}else{showToast('Changes saved successfully');}loadData();}else{showToast('Failed to save changes:' +(data.error || 'Unknown error'),true);}}).catch(err =>{console.error('Failed to save contacts:',err);showToast('Failed to save changes:' +(err && err.message ? err.message:err),true);});}document.getElementById('viewFilter').addEventListener('change',(e)=>{const view = e.target.value;document.getElementById('siteFilterGroup').style.display = view === 'site' ? 'block':'none';document.getElementById('alarmFilterGroup').style.display = view === 'alarm' ? 'block':'none';renderContacts();});document.getElementById('siteSelect').addEventListener('change',()=> renderContacts());document.getElementById('alarmSelect').addEventListener('change',()=> renderContacts());
 funct)HTML" R"HTML(ion updateFilters(){const siteSelect = document.getElementById('siteSelect');const alarmSelect = document.getElementById('alarmSelect');siteSelect.innerHTML = '<option value="">All Sites</option>';sites.forEach(site =>{const option = document.createElement('option');option.value = site;option.textContent = site;siteSelect.appendChild(option);});alarmSelect.innerHTML = '<option value="">All Alarms</option>';alarms.forEach(alarm =>{const option = document.createElement('option');option.value = alarm.id;option.textContent = `${alarm.site}- ${alarm.label}(${alarm.type})`;alarmSelect.appendChild(option);});}
 funct)HTML" R"HTML(ion renderContacts(){const container = document.getElementById('contactsList');const viewFilter = document.getElementById('viewFilter').value;const siteFilter = document.getElementById('siteSelect').value;const alarmFilter = document.getElementById('alarmSelect').value;let filteredContacts = contacts;if(viewFilter === 'site' && siteFilter){filteredContacts = contacts.filter(c => c.alarmAssociations && c.alarmAssociations.some(a =>{const alarm = alarms.find(al => al.id === a);return alarm && alarm.site === siteFilter;}));}else if(viewFilter === 'alarm' && alarmFilter){filteredContacts = contacts.filter(c => c.alarmAssociations && c.alarmAssociations.includes(alarmFilter));}if(filteredContacts.length === 0){container.innerHTML = '<div class="empty-state">No contacts match the current filter.</div>';return;}const rows = filteredContacts.map(contact =>{const associatedAlarms =(contact.alarmAssociations || []).map(alarmId => alarms.find(a => a.id === alarmId)).filter(a => a);return `<tr><td class="ct-name"><span>${escapeHtml(contact.name)}${contact.cat==='viewer'?' <span style="font-size:0.65rem;background:var(--chip);padding:2px 8px;border-radius:10px;vertical-align:middle;letter-spacing:0.5px;">VIEWER</span>':''}${contact.phone&&isOptedOut(contact.phone)?' <span style="font-size:0.65rem;background:#fee2e2;color:#b91c1c;padding:2px 8px;border-radius:10px;vertical-align:middle;letter-spacing:0.5px;">SMS OPT-OUT</span>':''}${contact.email&&isEmailOptedOutJs(contact.email)?' <span style="font-size:0.65rem;background:#ffedd5;color:#9a3412;padding:2px 8px;border-radius:10px;vertical-align:middle;letter-spacing:0.5px;">EMAIL OPT-OUT</span>':''}</span></td><td>${contact.phone?escapeHtml(contact.phone):'<span class="ct-muted">&mdash;</span>'}</td><td class="ct-email">${contact.email?escapeHtml(contact.email):'<span class="ct-muted">&mdash;</span>'}</td><td class="ct-center"><input type="checkbox" class="chan-sms" title="SMS alerts" data-contact-id="${escapeHtml(contact.id)}"${smsAlertRecipients.includes(contact.id)?' checked':''}${contact.phone?'':' disabled'}></td><td class="ct-center"><input type="checkbox" class="chan-email" title="Email alerts" data-contact-id="${escapeHtml(contact.id)}"${emailAlertRecipients.includes(contact.id)?' checked':''}${contact.email?'':' disabled'}></td><td class="ct-center"><button class="icon-btn" title="Edit contact" aria-label="Edit contact" data-contact-id="${escapeHtml(contact.id)}" data-action="edit">&#x270F;&#xFE0F;</button></td><td class="ct-center"><button class="icon-btn icon-btn-danger" title="Delete contact" aria-label="Delete contact" data-contact-id="${escapeHtml(contact.id)}" data-action="delete">&#x1F5D1;&#xFE0F;</button></td></tr>${associatedAlarms.length > 0 ? `<tr class="ct-assoc-row"><td colspan="7"><div class="ct-assoc">${associatedAlarms.map(alarm => `<span class="association-tag">${escapeHtml(alarm.site)} &mdash; ${escapeHtml(alarm.label)} (${escapeHtml(alarm.type)})<button class="remove-tag" title="Stop sending this alarm to this contact" aria-label="Remove alarm association" data-contact-id="${escapeHtml(contact.id)}" data-alarm-id="${escapeHtml(alarm.id)}">&times;</button></span>`).join('')}</div></td></tr>`:''}`;}).join('');container.innerHTML='<table class="contact-table"><thead><tr><th>Name</th><th>Phone</th><th class="ct-email">Email</th><th class="ct-center">SMS</th><th class="ct-center">Email Alerts</th><th class="ct-center">Edit</th><th class="ct-center">Delete</th></tr></thead><tbody>'+rows+'</tbody></table>';container.querySelectorAll('[data-action="edit"]').forEach(btn =>{btn.addEventListener('click',()=> editContact(btn.dataset.contactId));});container.querySelectorAll('[data-action="delete"]').forEach(btn =>{btn.addEventListener('click',()=> deleteContact(btn.dataset.contactId));});container.querySelectorAll('.chan-sms').forEach(cb =>{cb.addEventListener('change',()=>{const id=cb.dataset.contactId;if(cb.checked){if(!smsAlertRecipients.includes(id))smsAlertRecipients.push(id);}else{smsAlertRecipients=smsAlertRecipients.filter(r=>r!==id);}saveData();});});container.querySelectorAll('.chan-email').forEach(cb =>{cb.addEventListener('change',()=>{const id=cb.dataset.contactId;if(cb.checked){if(!emailAlertRecipients.includes(id))emailAlertRecipients.push(id);}else{emailAlertRecipients=emailAlertRecipients.filter(r=>r!==id);}saveData();});});container.querySelectorAll('.remove-tag').forEach(btn =>{btn.addEventListener('click',funct)HTML" R"HTML(ion(){removeAlarmAssociation(this.dataset.contactId,this.dataset.alarmId);});});}
 funct)HTML" R"HTML(ion renderDailyReportRecipients(){const container = document.getElementById('dailyReportList');if(dailyReportRecipients.length === 0){container.innerHTML = '<div class="empty-state">No daily report recipients configured.</div>';return;}container.innerHTML = dailyReportRecipients.map(recipientId =>{const contact = contacts.find(c => c.id === recipientId);if(!contact)return '';return ` <div class="daily-report-item"><div><strong>${escapeHtml(contact.name)}</strong> ${contact.email ? ` - ${escapeHtml(contact.email)}`:''}</div><button class="btn btn-small btn-danger" data-recipient-id="${escapeHtml(recipientId)}" data-action="remove-recipient">Remove</button></div> `;}).filter(Boolean).join('');container.querySelectorAll('[data-action="remove-recipient"]').forEach(btn =>{btn.addEventListener('click',()=> removeDailyReportRecipient(btn.dataset.recipientId));});}
@@ -2809,7 +2917,9 @@ function solarBadge(c){if(!c||!c.sol)return '';var s=c.sol;var color,label,toolt
 static void initializeStorage();
 static void ensureConfigLoaded();
 static void createDefaultConfig(ServerConfig &cfg);
-static bool loadConfig(ServerConfig &cfg);
+static bool loadConfig(ServerConfig &cfg, bool *unread);
+static bool writeConfigFile(const ServerConfig &cfg);
+static bool saveConfigOverUnread(const ServerConfig &cfg);
 static bool saveConfig(const ServerConfig &cfg);
 static bool loadContactsConfig(JsonDocument &doc);
 static bool saveContactsConfig(const JsonDocument &doc);
@@ -2900,8 +3010,8 @@ static SensorCalibration *findSensorCalibration(const char *clientUid, uint8_t s
 static SensorCalibration *findOrCreateSensorCalibration(const char *clientUid, uint8_t sensorIndex);
 static void recalculateCalibration(SensorCalibration *cal);
 static void loadCalibrationData();
-static void saveCalibrationData();
-static void saveCalibrationEntry(const char *clientUid, uint8_t sensorIndex, double timestamp, float sensorReading, float verifiedLevelInches, float temperatureF, const char *notes);
+static bool saveCalibrationData();
+static bool saveCalibrationEntry(const char *clientUid, uint8_t sensorIndex, double timestamp, float sensorReading, float verifiedLevelInches, float temperatureF, const char *notes);
 static ConfigDispatchStatus dispatchClientConfig(const char *clientUid, JsonVariantConst cfgObj);
 static bool sendRelayCommand(const char *clientUid, uint8_t relayNum, bool state, const char *source);
 static void pollNotecard();
@@ -2955,7 +3065,7 @@ static void handleViewerRequest(JsonDocument &doc, double epoch);
 static void handleSmsInbound(JsonDocument &doc, double epoch);
 static bool samePhoneNumber(const char *a, const char *b);
 static bool isSmsOptedOut(const JsonDocument &contactsDoc, const char *phone);
-static bool setSmsOptOut(const char *phone, bool optedOut);
+static uint8_t setSmsOptOut(const char *phone, bool optedOut);
 static bool sendSingleSms(const char *phone, const char *message);
 static void resolveContactName(JsonDocument &contactsDoc, const char *phone, char *out, size_t outLen);
 static bool isKnownContactPhone(JsonDocument &contactsDoc, const char *phone);
@@ -2967,7 +3077,7 @@ static void sendWelcomeSmsForNewEnrollments(const JsonDocument &oldDoc, bool hav
 static void handleEmailInbound(JsonDocument &doc, double epoch);
 static bool sameEmailAddress(const char *a, const char *b);
 static bool isEmailOptedOut(const JsonDocument &contactsDoc, const char *email);
-static bool setEmailOptOut(const char *email, bool optedOut);
+static uint8_t setEmailOptOut(const char *email, bool optedOut);
 static void handleEmailOptOutPost(EthernetClient &client, const String &body);
 // Persistence: sensor registry and client metadata
 static void saveSensorRegistry();
@@ -2981,6 +3091,27 @@ static void checkStaleClients();
 static void pruneStaleOrphanSensors(const char *clientUid, double now);
 static bool removeClientData(const char *clientUid);
 static bool archiveClientToFtp(const char *clientUid);
+// Stored files: what a load found, and what a save may do (see kServerStores)
+static void storeNoteLoad(uint8_t store, TankAlarmStored found);
+static bool storeMaySave(uint8_t store);
+static bool storeFits(uint8_t store, size_t bytes);
+static bool storeUsable(uint8_t store);
+static bool loadStoreJson(uint8_t store, JsonDocument &doc, uint8_t attempts, bool wantArray);
+static TankAlarmStored loadStoredWithRetries(uint8_t store, TankAlarmStored (*readStore)());
+static TankAlarmStored readClientConfigSnapshots();
+static TankAlarmStored readCalibrationData();
+static size_t formatClientConfigLine(const ClientConfigSnapshot &snap, char *out, size_t outSize);
+static void serviceStoredFiles();
+static TankAlarmStored readContactsConfig(JsonDocument &doc);
+static uint8_t storeContactsConfig(const JsonDocument &doc);
+static bool editSmsOptOutList(JsonDocument &contactsDoc, const char *phone, bool optedOut);
+static bool editEmailOptOutList(JsonDocument &contactsDoc, const char *email, bool optedOut);
+static void holdOptOut(const char *value, bool email, bool optedOut);
+static int8_t heldOptOut(const char *value, bool email);
+static void holdViewerContacts(const JsonDocument &note, double epoch);
+static void applyHeldContactChanges();
+static void respondContactsUnread(EthernetClient &client);
+static void respondOptOutNotRecorded(EthernetClient &client);
 // Config push acknowledgment
 static void handleConfigAck(JsonDocument &doc, double epoch);
 // Client removal
@@ -5165,6 +5296,16 @@ void loop() {
     }
   }
 
+  // Once a minute: what a person set and was not read at the start is read again, and the
+  // contact changes that waited for the contacts are written (serviceStoredFiles()).
+  {
+    static unsigned long lastStoredFileService = 0;
+    if (millis() - lastStoredFileService >= STORE_RETRY_INTERVAL_MS) {
+      lastStoredFileService = millis();
+      serviceStoredFiles();
+    }
+  }
+
   if (gConfig.viewerEnabled && gNextViewerSummaryEpoch > 0.0 && currentEpoch() >= gNextViewerSummaryEpoch) {
     publishViewerSummary();
     scheduleNextViewerSummary();
@@ -5336,8 +5477,17 @@ void loop() {
  * Called once during initializeStorage() after filesystem mount.
  *
  * If a .tmp file exists but the target does NOT, the rename failed
- * after a write completed — complete the rename now.
+ * after a write completed — complete the rename now. (An empty .tmp was
+ * made and never written: it is removed, not put in the file's place.)
  * If BOTH exist, the original is still valid — delete stale .tmp.
+ * A .tmp whose rename fails here too is the file's only copy, and stays:
+ * the loaders read it (tankalarm_posix_fopen_saved()), and it is put in
+ * place before anything writes there (tankalarm_posix_put_tmp_in_place(),
+ * which tankalarm_posix_write_file_atomic() calls first).
+ * Both paths are looked at with stat(), and nothing is done while either
+ * cannot be told (tankalarm_posix_recover_tmp()): a file that fails to open
+ * would otherwise pass for none, and the .tmp beside it (an older save, or
+ * an empty one) would be renamed over it.
  */
 #ifdef POSIX_FILE_IO_AVAILABLE
 static void recoverOrphanedTmpFiles() {
@@ -5349,6 +5499,7 @@ static void recoverOrphanedTmpFiles() {
     "/fs/client_config_cache.txt",
     "/fs/calibration_data.txt",
     "/fs/email_format.json",
+    "/fs" FTP_BACKUP_MARKER_PATH,
     "/fs/history_settings.json",
     "/fs/server_heartbeat.json",
     "/fs/history/hot_tier.json",
@@ -5359,26 +5510,7 @@ static void recoverOrphanedTmpFiles() {
   for (int i = 0; criticalFiles[i] != nullptr; ++i) {
     char tmpPath[256];
     snprintf(tmpPath, sizeof(tmpPath), "%s.tmp", criticalFiles[i]);
-
-    if (tankalarm_posix_file_exists(tmpPath)) {
-      if (!tankalarm_posix_file_exists(criticalFiles[i])) {
-        // Target missing + tmp exists → rename was interrupted; complete it
-        if (rename(tmpPath, criticalFiles[i]) == 0) {
-          Serial.print(F("Recovered config from .tmp: "));
-          Serial.println(criticalFiles[i]);
-        } else {
-          Serial.print(F("ERROR: Could not recover: "));
-          Serial.println(criticalFiles[i]);
-        }
-      } else {
-        // Both exist → original is valid; clean up stale tmp
-        remove(tmpPath);
-        #ifdef DEBUG_MODE
-        Serial.print(F("Cleaned stale .tmp: "));
-        Serial.println(tmpPath);
-        #endif
-      }
-    }
+    tankalarm_posix_recover_tmp(criticalFiles[i], tmpPath);
   }
 }
 #endif // POSIX_FILE_IO_AVAILABLE
@@ -5395,16 +5527,26 @@ static void initializeStorage() {
     }
     
     mbedFS = new LittleFileSystem("fs");
-    int err = mbedFS->mount(mbedBD);
-    if (err) {
-      // Try to reformat if mount fails
-      Serial.println(F("Filesystem mount failed, attempting to reformat..."));
-      err = mbedFS->reformat(mbedBD);
-      if (err) {
-        Serial.println(F("LittleFS format failed; continuing without filesystem"));
-        delete mbedFS;
-        mbedFS = nullptr;
-      }
+    // A mount can fail while every file is still there (the flash did not answer, a read
+    // failed, no memory). Only a flash that holds no file system is formatted: see
+    // tankalarm_mount_or_format(). After any other failure the server runs without storage
+    // until the next start, and the flash is left as it is.
+    int err = 0;
+    const TankAlarmMount mounted = tankalarm_mount_or_format(*mbedFS, mbedBD, &err);
+    if (mounted == TANKALARM_MOUNT_FORMATTED) {
+      Serial.println(F("No file system found on the flash: a new one was formatted"));
+    } else if (mounted != TANKALARM_MOUNT_MOUNTED) {
+      Serial.print(mounted == TANKALARM_MOUNT_FORMAT_FAILED
+                       ? F("LittleFS format failed (error ")
+                       : F("Filesystem mount failed, flash left as it is (error "));
+      Serial.print(err);
+      Serial.println(F("); continuing without filesystem"));
+      addServerSerialLog(mounted == TANKALARM_MOUNT_FORMAT_FAILED
+                             ? "No file system on the flash and the format failed: no storage"
+                             : "Storage did not mount; flash left as it is. No storage until the next start",
+                         "error", "storage");
+      delete mbedFS;
+      mbedFS = nullptr;
     }
     if (mbedFS) {
       Serial.println(F("Mbed OS LittleFileSystem initialized"));
@@ -5422,11 +5564,32 @@ static void initializeStorage() {
 #endif
 }
 
+// (tests/host/config_start lifts this function from this file by name, and runs it.)
 static void ensureConfigLoaded() {
-  if (!loadConfig(gConfig)) {
+  // A configuration that is there and did not read is tried again: the next read may go through.
+  // Once a try has found one that it could not read, a later try that finds none is not believed
+  // (after a read that failed, the file system may not find what is there).
+  bool unread = false;
+  bool loaded = loadConfig(gConfig, &unread);
+  const bool sawUnread = unread;  // the first try's answer: only after it are there more tries
+  for (uint8_t attempt = 1; !loaded && unread && attempt < CONFIG_LOAD_ATTEMPTS; ++attempt) {
+    delay(CONFIG_LOAD_RETRY_MS);
+    loaded = loadConfig(gConfig, &unread);
+  }
+  gConfigUnread = !loaded && sawUnread;
+  if (!loaded) {
     createDefaultConfig(gConfig);
-    saveConfig(gConfig);
-    Serial.println(F("Default server configuration created"));
+    if (gConfigUnread) {
+      // Saving the defaults would put them in the place of a configuration that is still there
+      // (in the file, or in its .tmp once that can be renamed). They run until the next start,
+      // or until someone saves the settings. A save that was still owed is not theirs to make.
+      gConfigDirty = false;
+      Serial.println(F("Saved server configuration could not be read: running on defaults, which are not saved"));
+      addServerSerialLog("Saved settings could not be read: on defaults, not saved", "error", "config");
+    } else {
+      saveConfig(gConfig);
+      Serial.println(F("Default server configuration created"));
+    }
     gPaused = true;  // Start paused on fresh install to allow safe setup/restore
   }
 
@@ -5595,35 +5758,23 @@ static bool decodeFtpCredential(const char *encoded, const char *productUid, con
   return true;
 }
 
-static bool loadConfig(ServerConfig &cfg) {
+// false when no configuration was loaded. *unread (when given) then tells the two reasons apart:
+// false, there is none (a first start: neither the file nor its .tmp is there, or nothing was
+// ever saved in it), and the defaults are saved in its place; true, one is there and could not be
+// read or understood just now, and must not be written over with the defaults. (The build that is
+// not for Mbed has no .tmp to read and tells less: false only when the file is not there.)
+static bool loadConfig(ServerConfig &cfg, bool *unread) {
+  if (unread) *unread = false;
 #ifdef FILESYSTEM_AVAILABLE
   #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
     if (!mbedFS) return false;
     
-    FILE *file = fopen("/fs/server_config.json", "r");
-    if (!file) {
-      return false;
-    }
-    
-    // Read file into buffer
-    fseek(file, 0, SEEK_END);
-    long fileSize = ftell(file);
-    fseek(file, 0, SEEK_SET);
-    
-    if (fileSize <= 0 || fileSize > 4096) {
-      fclose(file);
-      return false;
-    }
-    
-    char *buffer = (char *)malloc(fileSize + 1);
+    // The saved file whole, or nothing: its .tmp when only that is there (loading none would
+    // write the defaults over it), and *unread set when a config is there and was not read.
+    char *buffer = tankalarm_posix_read_whole("/fs/server_config.json", 4096, unread);
     if (!buffer) {
-      fclose(file);
       return false;
     }
-    
-    size_t bytesRead = fread(buffer, 1, fileSize, file);
-    buffer[bytesRead] = '\0';
-    fclose(file);
     
     JsonDocument doc;  // ArduinoJson v7: auto-sizing
     DeserializationError err = deserializeJson(doc, buffer);
@@ -5632,6 +5783,7 @@ static bool loadConfig(ServerConfig &cfg) {
     if (!LittleFS.exists(SERVER_CONFIG_PATH)) {
       return false;
     }
+    if (unread) *unread = true;
 
     File file = LittleFS.open(SERVER_CONFIG_PATH, "r");
     if (!file) {
@@ -5644,9 +5796,11 @@ static bool loadConfig(ServerConfig &cfg) {
   #endif
 
   if (err) {
+    if (unread) *unread = true;  // a config that is there, and is not understood
     Serial.println(F("Server config parse failed"));
     return false;
   }
+  if (unread) *unread = false;
 
   memset(&cfg, 0, sizeof(ServerConfig));
 
@@ -5814,7 +5968,9 @@ static bool loadConfig(ServerConfig &cfg) {
 #endif
 }
 
-static bool saveConfig(const ServerConfig &cfg) {
+// Writes the configuration to its file, whatever is there. Called by saveConfig() and
+// saveConfigOverUnread() below, which say when.
+static bool writeConfigFile(const ServerConfig &cfg) {
 #ifdef FILESYSTEM_AVAILABLE
   #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
     if (!mbedFS) return false;
@@ -5947,6 +6103,29 @@ static bool saveConfig(const ServerConfig &cfg) {
 #endif
 }
 
+// Saves the configuration, unless the saved one is there and could not be read (gConfigUnread):
+// what is in memory then is the defaults, with whatever was changed in them since, and that is
+// not written over it. false then, as for a save that failed.
+// (tests/host/config_start lifts this function from this file by name, and runs it.)
+static bool saveConfig(const ServerConfig &cfg) {
+  if (gConfigUnread) {
+    return false;
+  }
+  return writeConfigFile(cfg);
+}
+
+// For the one place where someone saves the server's settings (handleServerSettingsPost()): they
+// take the place of a saved configuration that could not be read, and what is in memory is saved
+// again from then on. A save that fails leaves the flag as it was.
+// (tests/host/config_start lifts this function from this file by name, and runs it.)
+static bool saveConfigOverUnread(const ServerConfig &cfg) {
+  if (!writeConfigFile(cfg)) {
+    return false;
+  }
+  gConfigUnread = false;  // the file now holds what runs
+  return true;
+}
+
 static double loadServerHeartbeatEpoch() {
 #ifdef FILESYSTEM_AVAILABLE
   #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
@@ -6069,7 +6248,9 @@ static bool prepareLocalBackupFilesForFtp(FtpResult &result) {
   // flash erase/program cycle on every backup when nothing has changed in
   // memory since the last save. saveHistorySettings() is hash-gated
   // internally, so it can be called unconditionally with the same effect.
-  if (gConfigDirty) {
+  // (Not while the saved configuration could not be read: saveConfig() then saves nothing, and
+  // that is no reason to hold back the backup of the other files.)
+  if (gConfigDirty && !gConfigUnread) {
     if (!saveConfig(gConfig)) {
       strlcpy(result.errorMessage,
               "Failed to save server_config.json before FTP backup",
@@ -6079,7 +6260,9 @@ static bool prepareLocalBackupFilesForFtp(FtpResult &result) {
     gConfigDirty = false;
   }
 
-  if (!saveHistorySettings()) {
+  // History settings that were not read are not saved (saveHistorySettings()): the backup
+  // takes their file as it is.
+  if (gStored[STORE_HISTORY_SETTINGS] != TANKALARM_STORED_UNREAD && !saveHistorySettings()) {
     strlcpy(result.errorMessage,
             "Failed to save history_settings.json before FTP backup",
             sizeof(result.errorMessage));
@@ -6103,7 +6286,12 @@ static bool prepareLocalBackupFilesForFtp(FtpResult &result) {
 #endif
 }
 
-static bool readFileToBuffer(const char *relativePath, char *out, size_t outMax, size_t &outLen) {
+// false when the file was not read whole. readFailed then tells a file that is there and could not
+// be read (true: its open failed for another reason than "no such file", its size could not be
+// told, its read stopped short, or it holds more than its size said) from one that is not there or
+// does not fit the buffer (false).
+static bool readFileToBuffer(const char *relativePath, char *out, size_t outMax, size_t &outLen, bool &readFailed) {
+  readFailed = false;
 #ifndef FILESYSTEM_AVAILABLE
   return false;
 #else
@@ -6111,28 +6299,43 @@ static bool readFileToBuffer(const char *relativePath, char *out, size_t outMax,
   buildLocalPath(relativePath, fullPath, sizeof(fullPath));
 
 #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
-  FILE *file = fopen(fullPath, "rb");
+  // The file, or its .tmp when only that is there. What is read here takes the place of the last
+  // good backup, so it must be a whole saved file: a .tmp that was made and never closed is empty
+  // and is not read as the file (tankalarm_posix_fopen_saved()), one that was closed holds all of
+  // its save, and a read that stops short, or stops before the file's end, is refused below.
+  FILE *file = tankalarm_posix_fopen_saved(fullPath, "rb");
   if (!file) {
+    const int openErrno = errno;
+    readFailed = (openErrno != ENOENT);  // "no such file", for it and for its .tmp, is a file that is not there
     Serial.print(F("readFileToBuffer: fopen failed for "));
     Serial.print(fullPath);
     Serial.print(F(" errno="));
-    Serial.println(errno);
+    Serial.println(openErrno);
     return false;
   }
 
-  fseek(file, 0, SEEK_END);
-  long fileSize = ftell(file);
-  fseek(file, 0, SEEK_SET);
+  // -1 when the size cannot be told: the file is then skipped, not taken for an empty one.
+  long fileSize = tankalarm_posix_file_size(file);
 
   if (fileSize < 0 || fileSize >= (long)outMax) {
+    readFailed = (fileSize < 0);
     fclose(file);
     return false;
   }
 
   outLen = fread(out, 1, fileSize, file);
-  out[outLen] = 0;
+  // The size is not taken at its word: the file's end is read for (tankalarm_posix_read_whole()).
+  const bool whole = (outLen == (size_t)fileSize) && !ferror(file) && (fgetc(file) == EOF) && !ferror(file);
   fclose(file);
-  return true;
+  if (!whole) {
+    // The whole file, or nothing: a part is not handed on.
+    Serial.print(F("readFileToBuffer: could not read all of "));
+    Serial.println(fullPath);
+    readFailed = true;
+    outLen = 0;
+  }
+  out[outLen] = 0;
+  return whole;
 #else
   if (!LittleFS.exists(fullPath)) {
     return false;
@@ -6140,6 +6343,7 @@ static bool readFileToBuffer(const char *relativePath, char *out, size_t outMax,
 
   File file = LittleFS.open(fullPath, "r");
   if (!file) {
+    readFailed = true;
     return false;
   }
 
@@ -6150,9 +6354,14 @@ static bool readFileToBuffer(const char *relativePath, char *out, size_t outMax,
   }
 
   outLen = file.read((uint8_t*)out, fileSize);
-  out[outLen] = 0;
   file.close();
-  return true;
+  const bool whole = (outLen == fileSize);
+  if (!whole) {
+    readFailed = true;
+    outLen = 0;  // the whole file, or nothing (see above)
+  }
+  out[outLen] = 0;
+  return whole;
 #endif
 #endif
 }
@@ -6561,7 +6770,8 @@ static bool readFtpBackupMarker(char *out, size_t outSize) {
     if (!mbedFS) {
       return false;
     }
-    FILE *f = fopen("/fs" FTP_BACKUP_MARKER_PATH, "rb");
+    // Written through a .tmp like the other files: a marker left only there is the marker.
+    FILE *f = tankalarm_posix_fopen_saved("/fs" FTP_BACKUP_MARKER_PATH, "rb");
     if (!f) {
       return false;
     }
@@ -6612,6 +6822,31 @@ static void clearFtpBackupMarker() {
 #ifdef FILESYSTEM_AVAILABLE
   #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
     if (!mbedFS) {
+      return;
+    }
+    // Its .tmp goes first: left behind, the .tmp of an earlier stage would be read as the marker,
+    // and put in the marker's place by the next write. A call that failed is not followed by one
+    // that changes the folder (see "A file left only in its .tmp" in TankAlarm_Platform.h), and
+    // this can follow a write of the marker that failed, whose result is not kept: so the folder
+    // is looked at before anything is removed. Where the look fails, or the .tmp's removal, the
+    // marker stays too, beside its .tmp. A look that follows a call that failed can say "not
+    // there" of a .tmp that is there (the folder as it was one change earlier, or cut short), so
+    // that answer is asked for once more, after the look that went through.
+    // One .tmp no look finds: where a write's rename failed in its very last step, LittleFS
+    // keeps the .tmp's name out of sight for as long as the marker is there, and shows it again
+    // once the marker is gone. That .tmp is then read as the marker, with an earlier write's
+    // stage, until the next backup writes one (a restart puts it in the marker's place). The
+    // marker is a diagnostic only, and a look after the removal would not end it: each write
+    // made after that rename leaves one more such .tmp behind the first.
+    int tmp = tankalarm_posix_path_state("/fs" FTP_BACKUP_MARKER_PATH ".tmp");
+    if (tmp == 0) {
+      tmp = tankalarm_posix_path_state("/fs" FTP_BACKUP_MARKER_PATH ".tmp");
+    }
+    if (tmp == -1) {
+      return;
+    }
+    errno = 0;
+    if (tmp == 1 && remove("/fs" FTP_BACKUP_MARKER_PATH ".tmp") != 0 && errno != ENOENT) {
       return;
     }
     remove("/fs" FTP_BACKUP_MARKER_PATH);
@@ -6751,6 +6986,16 @@ static void handleSystemStatusGet(EthernetClient &client) {
   pools["clientMetadataBytes"] = (uint32_t)sizeof(gClientMetadata);
   pools["clientMetadataSlots"] = (uint16_t)MAX_CLIENT_METADATA;
   pools["ftpMaxFileBytes"] = (uint32_t)FTP_MAX_FILE_BYTES;
+
+  // What the load of each stored file found: "none" (nothing was saved yet), "read",
+  // "unread" (there, and not read: nothing is saved over it) or "damaged" (kServerStores).
+  JsonObject storedFiles = doc["storedFiles"].to<JsonObject>();
+  for (uint8_t s = 0; s < STORE_COUNT; ++s) {
+    const char *slash = strrchr(kServerStores[s].path, '/');
+    storedFiles[slash ? slash + 1 : kServerStores[s].path] = tankalarm_stored_name(gStored[s]);
+  }
+  // Contact changes that wait for the stored contacts to read (gHeldOptOuts)
+  doc["heldContactChanges"] = (uint8_t)(gHeldOptOutCount + (gHeldViewerContacts.length() > 0 ? 1 : 0));
 
   JsonObject features = doc["features"].to<JsonObject>();
   features["ftpEnabled"] = gConfig.ftpEnabled;
@@ -7319,6 +7564,14 @@ static bool ftpRestoreClientConfigs(FtpSession &session, bool useFtps, char *err
   // Accumulate cache content into a String, then write atomically
   String cacheContent;
   cacheContent.reserve(2048);
+  size_t expectedLen = 0;  // what cacheContent holds when every += had its memory
+  // 16 bits: a manifest of 2048 bytes can name more than 255 clients, and a count of them
+  // that came back to 0 would read as "none".
+  uint16_t listed = 0;     // clients the manifest names
+  uint16_t retrieved = 0;  // of those: retrieved from the backup
+  uint16_t keptLocal = 0;  // of those: not retrieved, and kept from the copy in memory
+  uint16_t missing = 0;    // of those: neither retrieved nor in memory
+  bool localNotKept = false;  // a copy in memory that could not be carried over
 
   // Parse manifest lines: uid \t site
   char *lineStart = manifest;
@@ -7349,6 +7602,8 @@ static bool ftpRestoreClientConfigs(FtpSession &session, bool useFtps, char *err
     while(p >= uid && isspace(*p)) *p-- = 0;
 
     if (strlen(uid) > 0) {
+        listed++;
+        bool have = false;
         char remotePath[192];
         char fileName[96];
         snprintf(fileName, sizeof(fileName), "clients/%s.json", uid);
@@ -7372,10 +7627,40 @@ static bool ftpRestoreClientConfigs(FtpSession &session, bool useFtps, char *err
                 cacheContent += '\t';
                 cacheContent += cStart;
                 cacheContent += '\n';
+                expectedLen += strlen(uid) + 1 + strlen(cStart) + 1;
                 restoredFiles++;
+                retrieved++;
+                have = true;
                 Serial.print(F("FTP restore client config: "));
                 Serial.println(remotePath);
             }
+        }
+        if (!have) {
+          // Not retrieved: the transfer failed, or the file is longer than the buffer above.
+          // The cache is rebuilt from this list, so the client would be gone from it: the
+          // copy this server still holds is kept in its place.
+          const ClientConfigSnapshot *local = findClientConfigSnapshot(uid);
+          if (local) {
+            char *localLine = (char *)malloc(CLIENT_CONFIG_CACHE_LINE_MAX);
+            const size_t localLen =
+                localLine ? formatClientConfigLine(*local, localLine, CLIENT_CONFIG_CACHE_LINE_MAX) : 0;
+            if (localLen > 0) {
+              cacheContent += localLine;
+              expectedLen += localLen;
+              keptLocal++;
+              have = true;
+              Serial.print(F("FTP restore: client config not retrieved, local copy kept: "));
+              Serial.println(uid);
+            } else {
+              localNotKept = true;  // held here, and no memory to carry it over
+            }
+            free(localLine);
+          }
+        }
+        if (!have) {
+          missing++;
+          Serial.print(F("FTP restore: client config not retrieved: "));
+          Serial.println(uid);
         }
     }
     
@@ -7384,12 +7669,44 @@ static bool ftpRestoreClientConfigs(FtpSession &session, bool useFtps, char *err
     lineStart = lineEnd + 1;
   }
   
+  // A manifest that names no client restores nothing: the stored cache stays. (A backup
+  // without client configurations writes no manifest, so this one is empty by accident.)
+  if (listed == 0) {
+    return true;
+  }
+  // The cache is written only when it is whole. A String that could not grow holds a part,
+  // and so does a cache without a copy that this server held and had no memory to carry over.
+  if (cacheContent.length() != expectedLen || localNotKept) {
+    restoredFiles = 0;
+    snprintf(error, errorSize, "No memory to rebuild the client config cache");
+    return false;
+  }
+  // The manifest names clients and none of their files came: nothing was restored, and a
+  // cache of the copies kept from memory alone (or an empty one) does not take the place of
+  // the stored one.
+  if (retrieved == 0) {
+    snprintf(error, errorSize, "No client config could be retrieved");
+    return false;
+  }
+  // The stored cache is there and was not read, so memory had no copy to keep for the clients
+  // that did not come: it is the only place that may still hold them, and stays.
+  if (missing > 0 && gStored[STORE_CLIENT_CONFIGS] == TANKALARM_STORED_UNREAD) {
+    restoredFiles = 0;
+    snprintf(error, errorSize, "%u client config(s) not retrieved; cache left as it is", (unsigned)missing);
+    return false;
+  }
+
   // Write accumulated cache content atomically
 #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
   if (!serverWriteFileAtomic("/fs/client_config_cache.txt",
                              cacheContent.c_str(), cacheContent.length())) {
+    restoredFiles = 0;
     snprintf(error, errorSize, "Failed to write cache file");
     return false;
+  }
+  if (keptLocal > 0) {
+    Serial.print(F("FTP restore: client configs kept from the local copy: "));
+    Serial.println(keptLocal);
   }
 #else
   if (!tankalarm_littlefs_write_file_atomic(CLIENT_CONFIG_CACHE_PATH,
@@ -7435,7 +7752,7 @@ static FtpResult performFtpBackupDetailed() {
   for (size_t i = 0; i < sizeof(kBackupFiles) / sizeof(kBackupFiles[0]); ++i) {
     char probe[96];
     buildLocalPath(kBackupFiles[i].localPath, probe, sizeof(probe));
-    FILE *f = fopen(probe, "rb");
+    FILE *f = tankalarm_posix_fopen_saved(probe, "rb");  // as readFileToBuffer() opens it
     if (f) {
       readable++;
       fclose(f);
@@ -7526,14 +7843,19 @@ static FtpResult performFtpBackupDetailed() {
     const BackupFileEntry &entry = kBackupFiles[i];
     static char contents[FTP_MAX_FILE_BYTES + 1];
     size_t len = 0;
-    if (!readFileToBuffer(entry.localPath, contents, sizeof(contents), len)) {
+    bool readFailed = false;
+    if (!readFileToBuffer(entry.localPath, contents, sizeof(contents), len, readFailed)) {
       // Log every skip so we can see why a backup produced no STORs.
       // Common causes: file absent on /fs, larger than buffer, or FS error.
-      Serial.print(F("FTP backup skip (unreadable): "));
+      Serial.print(readFailed ? F("FTP backup skip (read failed): ") : F("FTP backup skip (not there, or too big): "));
       Serial.print(entry.localPath);
       Serial.print(F(" -> "));
       Serial.println(entry.remoteName);
-      if (entry.required) {
+      // A file that is there and could not be read is counted and named whether it is required
+      // or not: the backup would otherwise report success with nothing to say that this file's
+      // copy on the server is an older one. One that is not there, or does not fit the buffer,
+      // fails only when it is required, as before.
+      if (entry.required || readFailed) {
         result.filesFailed++;
         result.addFailedFile(entry.remoteName);
       }
@@ -7810,6 +8132,12 @@ static FtpResult performFtpRestoreDetailed() {
   uint8_t clientRestored = 0;
   if (ftpRestoreClientConfigs(session, useFtps, err, sizeof(err), clientRestored)) {
     result.filesProcessed += clientRestored;
+  } else {
+    // Said, where it used to pass without a word: the cache was not rebuilt.
+    Serial.print(F("FTP restore: client configs not restored: "));
+    Serial.println(err);
+    result.filesFailed++;
+    result.addFailedFile("client configs");
   }
 
   if (useFtps) {
@@ -8124,6 +8452,12 @@ static bool archiveMonthToFtp(uint16_t year, uint8_t month) {
   if (!gConfig.ftpEnabled) {
     return false;
   }
+  // The last sync is kept with the history settings. While those are there and were not
+  // read it is 0 here, and last month's archive would be built again from what the server
+  // holds now, and stored over the one on the FTP server.
+  if (gStored[STORE_HISTORY_SETTINGS] == TANKALARM_STORED_UNREAD) {
+    return false;
+  }
   
   // Idempotency: skip if we already archived after the target month ended
   // Calculate first epoch of the month AFTER the target month
@@ -8409,11 +8743,21 @@ static bool saveHistorySettings() {
   #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
     if (!mbedFS) return false;
     
+    // Settings that are there and were not read are not written over: what is in memory is
+    // the initial values, with the archive switch on and no last sync (loadHistorySettings()).
+    if (gStored[STORE_HISTORY_SETTINGS] == TANKALARM_STORED_UNREAD) {
+      return false;
+    }
+
     JsonDocument doc;
     populateHistorySettingsJson(doc);
     
     String output;
     serializeJson(doc, output);
+    if (doc.overflowed() || output.length() == 0 || output.length() != measureJson(doc)) {
+      Serial.println(F("History settings not saved: no memory for the whole text"));
+      return false;
+    }
 
     uint32_t newHash = fnv1a32(output.c_str(), output.length());
     if (newHash == gHistorySettingsLastHash && gHistorySettingsLastHash != 0) {
@@ -8421,6 +8765,10 @@ static bool saveHistorySettings() {
       return true;  // No-op success: the on-disk file already matches.
     }
 
+    // storeMaySave() moves a damaged file aside first.
+    if (!storeFits(STORE_HISTORY_SETTINGS, output.length()) || !storeMaySave(STORE_HISTORY_SETTINGS)) {
+      return false;
+    }
     if (!serverWriteFileAtomic("/fs/history_settings.json",
                                output.c_str(), output.length())) {
       Serial.println(F("Failed to write history settings"));
@@ -8429,6 +8777,7 @@ static bool saveHistorySettings() {
       gHistorySettingsLastHash = 0;
       return false;
     }
+    gStored[STORE_HISTORY_SETTINGS] = TANKALARM_STORED_READ;  // the file is what memory holds
     gHistorySettingsLastHash = newHash;
     return true;
   #else
@@ -8468,46 +8817,17 @@ static void loadHistorySettings() {
   #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
     if (!mbedFS) return;
     
-    FILE *file = fopen("/fs/history_settings.json", "r");
-    if (!file) return;  // No file yet — not an error on first boot
-    
-    fseek(file, 0, SEEK_END);
-    long fileSize = ftell(file);
-    fseek(file, 0, SEEK_SET);
-    
-    if (fileSize <= 0 || fileSize > MAX_HISTORY_SETTINGS_FILE_SIZE) {
-      fclose(file);
-      Serial.println(F("History settings file size invalid"));
-      return;
-    }
-    
-    char *buffer = (char *)malloc(fileSize + 1);
-    if (!buffer) {
-      fclose(file);
-      Serial.println(F("ERROR: Cannot allocate history settings load buffer"));
-      return;
-    }
-    
-    size_t bytesRead = fread(buffer, 1, fileSize, file);
-    fclose(file);
-    
-    // Check if we read the expected amount
-    if (bytesRead != (size_t)fileSize) {
-      free(buffer);
-      Serial.println(F("History settings: short read"));
-      return;
-    }
-    buffer[bytesRead] = '\0';
-    
+    // No file yet is not an error on a first boot. Settings that are there and do not read
+    // are another matter: the initial values then run (archive on, no last sync, no last
+    // rollup) and nothing saves them over the file. While that lasts no month is archived
+    // (archiveMonthToFtp()), the switch cannot be set, and this load is tried again once a
+    // minute (storeUsable()). A late load only sets values: the rollup checks its whole
+    // window again whatever its last day says.
+    const bool firstLoad = (gStored[STORE_HISTORY_SETTINGS] != TANKALARM_STORED_UNREAD);
     JsonDocument doc;
-    DeserializationError err = deserializeJson(doc, buffer);
-    free(buffer);
-    
-    if (err == DeserializationError::Ok) {
+    if (loadStoreJson(STORE_HISTORY_SETTINGS, doc,
+                      firstLoad ? TANKALARM_STORED_LOAD_ATTEMPTS : 1, false)) {
       applyHistorySettingsFromJson(doc);
-    } else {
-      Serial.print(F("ERROR: History settings parse failed: "));
-      Serial.println(err.c_str());
     }
   #else
     File f = LittleFS.open("/history_settings.json", "r");
@@ -8916,7 +9236,15 @@ static bool saveHotTierSnapshot() {
     }
   }
   
+  if (doc.overflowed()) {
+    // A document that ran out of memory holds a part of the history, or none of it.
+    Serial.println(F("ERROR: Hot tier not saved: no memory for all of its history"));
+    return false;
+  }
   size_t jsonLen = measureJson(doc);
+  if (!storeFits(STORE_HOT_TIER, jsonLen)) {
+    return false;  // the loader would not read it back
+  }
   char *buf = (char *)malloc(jsonLen + 1);
   if (!buf) return false;
   serializeJson(doc, buf, jsonLen + 1);
@@ -8931,9 +9259,20 @@ static bool saveHotTierSnapshot() {
     return true;  // No-op success: the on-disk file already matches.
   }
 
-  mkdir("/fs/history", 0777);
+  // Not over a snapshot that is there and was not read: it is moved aside first.
+  if (!storeMaySave(STORE_HOT_TIER)) {
+    free(buf);
+    return false;
+  }
+
+  // The folder is made when it is not there, after a look: a change of the folder that is the
+  // first call after one that failed can undo the change before it (LittleFS v1).
+  if (tankalarm_posix_path_state("/fs/history") == 0) {
+    mkdir("/fs/history", 0777);
+  }
   bool ok = serverWriteFileAtomic("/fs/history/hot_tier.json", buf, jsonLen);
   if (ok) {
+    gStored[STORE_HOT_TIER] = TANKALARM_STORED_READ;  // the file is what memory holds
     gHotTierLastHash = newHash;
     Serial.print(F("Hot tier saved: "));
     Serial.print(gSensorHistoryCount);
@@ -8959,36 +9298,14 @@ static void loadHotTierSnapshot() {
   #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
   if (!mbedFS) return;
   
-  FILE *f = fopen("/fs/history/hot_tier.json", "r");
-  if (!f) return;
-  
-  fseek(f, 0, SEEK_END);
-  long sz = ftell(f);
-  fseek(f, 0, SEEK_SET);
-  
-  // Hot tier JSON could be large with 90 snapshots × 20 sensors
-  if (sz <= 0 || sz > 65536) {
-    fclose(f);
-    return;
-  }
-  
-  char *buf = (char *)malloc(sz + 1);
-  if (!buf) { fclose(f); return; }
-  
-  size_t bytesRead = fread(buf, 1, sz, f);
-  fclose(f);
-  if (bytesRead != (size_t)sz) {
-    free(buf);
-    return;
-  }
-  buf[bytesRead] = '\0';
-  
+  // Hot tier JSON could be large with 90 snapshots × 20 sensors (the limit is in kServerStores).
+  // A snapshot that is there and does not read is tried again here: the buffer is the largest
+  // this sketch asks for, and may be had at the second try. What stays unread is not written
+  // over: the first save moves it aside (storeMaySave()).
   JsonDocument doc;
-  if (deserializeJson(doc, buf) != DeserializationError::Ok) {
-    free(buf);
+  if (!loadStoreJson(STORE_HOT_TIER, doc, TANKALARM_STORED_LOAD_ATTEMPTS, true)) {
     return;
   }
-  free(buf);
   
   JsonArray arr = doc.as<JsonArray>();
   gSensorHistoryCount = 0;
@@ -10824,6 +11141,15 @@ static void sendUnloadLogJson(EthernetClient &client) {
   respondJson(client, doc);
 }
 
+// Adds a time in whole seconds to a JSON reply as an integer, as "u" goes, when it is one.
+// ArduinoJson keeps a double that a float holds exactly as a float and writes it with 7 digits:
+// one whole time in 128 near today's would read up to 500 s off.
+static void addEpochSeconds(JsonObject obj, const char *key, double epoch) {
+  if (epoch >= 1.0 && epoch < 4294967296.0) {
+    obj[key] = (uint32_t)epoch;
+  }
+}
+
 static void sendClientDataJson(EthernetClient &client, const String &query) {
   // Large JSON document; ArduinoJson allocates the backing store on the heap.
   JsonDocument doc;
@@ -11203,9 +11529,7 @@ static void sendClientDataJson(EthernetClient &client, const String &query) {
       cfgEntry["da"] = snap.dispatchAttempts;
       cfgEntry["mr"] = MAX_CONFIG_DISPATCH_RETRIES;
     }
-    if (snap.lastDispatchEpoch > 0.0) {
-      cfgEntry["de"] = snap.lastDispatchEpoch;
-    }
+    addEpochSeconds(cfgEntry, "de", snap.lastDispatchEpoch);
     if (snap.configVersion[0] != '\0') {
       cfgEntry["cv"] = snap.configVersion;
     }
@@ -11341,6 +11665,10 @@ static void handleConfigPost(EthernetClient &client, const String &body) {
         return;
       }
       ConfigDispatchStatus status = dispatchClientConfig(clientUid, doc["config"]);
+      if (status == ConfigDispatchStatus::StorageUnread) {
+        respondStatus(client, 503, F("The stored client configurations or calibrations could not be read just now, so this configuration was not saved or sent. Try again in a minute."));
+        return;
+      }
       if (status == ConfigDispatchStatus::PayloadTooLarge) {
         respondStatus(client, 413, F("Config payload too large"));
         return;
@@ -11706,6 +12034,12 @@ static void handlePinPost(EthernetClient &client, const String &body) {
       respondStatus(client, 400, F("PIN must be 4 digits"));
       return;
     }
+    if (gConfigUnread) {
+      // Saved, the new PIN would take the defaults with it over the configuration that could not
+      // be read. Kept in memory only, it would be gone at a restart with "PIN changed" on the page.
+      respondStatus(client, 503, F("PIN not changed: the saved settings could not be read, so the server is running on its defaults. Restart it to read them again, or save the Server Settings page to replace them."));
+      return;
+    }
     strlcpy(gConfig.configPin, newPin, sizeof(gConfig.configPin));
     gConfigDirty = true;
     sendPinResponse(client, F("PIN updated"));
@@ -12058,6 +12392,26 @@ static void handleFtpRestorePost(EthernetClient &client, const String &body) {
       char msg[64];
       snprintf(msg, sizeof(msg), "%d files restored from FTP", result.filesProcessed);
       resp["message"] = msg;
+    }
+    if (gConfigUnread) {
+      // The reload above could not read the server configuration that is on the flash now. The
+      // page shows the message, so that is where it is said, after the restore's own count of
+      // the files (and of those that failed).
+      char restored[sizeof(result.errorMessage)];
+      if (result.filesFailed > 0) {
+        strlcpy(restored, result.errorMessage, sizeof(restored));
+      } else {
+        snprintf(restored, sizeof(restored), "%d files restored", result.filesProcessed);
+      }
+      // (The defaults have no admin PIN, and the Server Settings page saves nothing without one.)
+      char msg[sizeof(restored) + 224];
+      snprintf(msg, sizeof(msg),
+               "%s, but the server settings could not be read afterwards: the server is running "
+               "on its defaults. Restart it to read them again, or set the admin PIN again and "
+               "save the Server Settings page to replace them.",
+               restored);
+      resp["message"] = msg;
+      resp["configUnread"] = true;
     }
   } else {
     resp["error"] = (strlen(result.errorMessage) > 0) ? result.errorMessage : "Restore failed";
@@ -12488,6 +12842,24 @@ static uint8_t purgePendingConfigNotes(const char *clientUid) {
   return purged;
 }
 
+// The time a config is sent with ("_ts"), in whole seconds, given the time the one before it went
+// to the same client with (`previous`, its lastDispatchEpoch). A client sets aside a config whose
+// second is not later than that of the config it holds (pollForConfigUpdates() in the client), so
+// each config sent to a client goes out at least a second after the one before it: also when two
+// leave within one second, the clock went back, or the clock is not set (after a restart, before
+// the Notecard gives the time). The time kept for a client never goes down, so a clock that comes
+// back behind a time sent before is still passed. Only while the clock is not set and this client
+// has had no config with a time, 0: the config goes out with no time, and the client applies it
+// and keeps the time it has (S-T03).
+static double nextConfigDispatchEpoch(double previous) {
+  const double now = floor(currentEpoch());
+  const double last = (previous > 0.0) ? floor(previous) : 0.0;
+  if (now > last) {
+    return now;
+  }
+  return (last > 0.0) ? last + 1.0 : 0.0;
+}
+
 // Send a cached config JSON payload to a specific client via Notecard note.add.
 // Returns true on success, false on failure (with error logged to Serial).
 // Automatically purges any stale pending config notes for the same client first.
@@ -12533,7 +12905,9 @@ static bool sendConfigViaNotecard(const char *clientUid, const char *jsonPayload
     if (snap->configVersion[0] != '\0') {
       JAddStringToObject(body, "_cv", snap->configVersion);
     }
-    JAddNumberToObject(body, "_ts", snap->lastDispatchEpoch > 0.0 ? snap->lastDispatchEpoch : currentEpoch());
+    // In whole seconds (nextConfigDispatchEpoch()), which the Notecard writes as an integer: a
+    // client reads no fraction there (H-01). 0 when no time was given: the client applies it.
+    JAddNumberToObject(body, "_ts", snap->lastDispatchEpoch > 0.0 ? floor(snap->lastDispatchEpoch) : 0.0);
   }
   stampSchemaVersion(body);
   JAddItemToObject(req, "body", body);
@@ -12592,6 +12966,19 @@ static void injectCalibrationIntoConfig(const char *clientUid, JsonDocument &doc
 }
 
 static ConfigDispatchStatus dispatchClientConfig(const char *clientUid, JsonVariantConst cfgObj) {
+  // While the stored configurations are there and were not read, memory holds none of them:
+  // one taken up now could not be saved, and would be gone when the load works. While the
+  // stored calibrations were not read, nothing would be added to this configuration, and the
+  // client would run without the calibration it has. So neither is built on. storeUsable()
+  // tries the load again; the two callers hold no pointer into either store when it does
+  // (redispatchConfigWithCalibration() gets here only with a snapshot, so with a store that read).
+  const bool configsUsable = storeUsable(STORE_CLIENT_CONFIGS);
+  const bool calibrationUsable = storeUsable(STORE_CALIBRATION);
+  if (!configsUsable || !calibrationUsable) {
+    Serial.println(F("Client config not taken: stored configurations or calibrations could not be read"));
+    return ConfigDispatchStatus::StorageUnread;
+  }
+
   // Use static buffer to avoid 8KB stack allocation (Mbed OS stack is only 4-8KB)
   static char buffer[8192];
   // Copy the (immutable) inbound config into a mutable document so the server's learned
@@ -12650,7 +13037,7 @@ static ConfigDispatchStatus dispatchClientConfig(const char *clientUid, JsonVari
     snprintf(snapPre->configVersion, sizeof(snapPre->configVersion), "%08lX", (unsigned long)hash);
     snapPre->pendingDispatch = true;
     snapPre->dispatchAttempts = 1;           // First dispatch attempt
-    snapPre->lastDispatchEpoch = currentEpoch();
+    snapPre->lastDispatchEpoch = nextConfigDispatchEpoch(snapPre->lastDispatchEpoch);
     saveClientConfigSnapshots();
   }
 
@@ -12679,8 +13066,9 @@ static ConfigDispatchStatus dispatchClientConfig(const char *clientUid, JsonVari
   return ConfigDispatchStatus::CachedOnly;
 }
 
-// Retry sending any cached configs that previously failed Notecard dispatch.
-// Called automatically from loop() every 60 seconds and manually via /api/config/retry.
+// Sends again each cached config that its client has not answered for yet (pendingDispatch):
+// one the Notecard did not take, and one sent and not acknowledged yet (M-43). Called from loop()
+// every 60 minutes; /api/config/retry sends again with handleConfigRetryPost().
 static void dispatchPendingConfigs() {
   for (uint8_t i = 0; i < gClientConfigCount; ++i) {
     if (!gClientConfigs[i].pendingDispatch) continue;
@@ -12722,7 +13110,11 @@ static void dispatchPendingConfigs() {
     // Increment attempt counter BEFORE sending so it advances even on failure.
     // This ensures auto-cancel triggers even if the Notecard I2C is down.
     gClientConfigs[i].dispatchAttempts++;
-    gClientConfigs[i].lastDispatchEpoch = currentEpoch();
+    gClientConfigs[i].lastDispatchEpoch = nextConfigDispatchEpoch(gClientConfigs[i].lastDispatchEpoch);
+    // Saved before the note goes, as dispatchClientConfig() does: a restart after the note is
+    // queued would otherwise bring back the time before it, and a config sent then, before the
+    // clock is set, would go with a time behind the one this note carries.
+    saveClientConfigSnapshots();
 
     if (sendConfigViaNotecard(gClientConfigs[i].uid, gClientConfigs[i].payload)) {
       // pendingDispatch stays true until config ACK received from client
@@ -12732,7 +13124,6 @@ static void dispatchPendingConfigs() {
       Serial.print(F("WARNING: Config dispatch failed for "));
       Serial.println(gClientConfigs[i].uid);
     }
-    saveClientConfigSnapshots();
   }
 }
 
@@ -14454,6 +14845,9 @@ static bool samePhoneNumber(const char *a, const char *b) {
 
 static bool isSmsOptedOut(const JsonDocument &contactsDoc, const char *phone) {
   if (!phone || phone[0] == '\0') return false;
+  // A STOP or START that waits for the stored contacts is the newest word on this number.
+  const int8_t held = heldOptOut(phone, false);
+  if (held >= 0) return held == 1;
   JsonArrayConst list = contactsDoc["smsOptOut"].as<JsonArrayConst>();
   if (list.isNull()) return false;
   for (JsonVariantConst v : list) {
@@ -14462,11 +14856,9 @@ static bool isSmsOptedOut(const JsonDocument &contactsDoc, const char *phone) {
   return false;
 }
 
-// Add/remove a number on the persisted opt-out list. Returns true when the list changed.
-static bool setSmsOptOut(const char *phone, bool optedOut) {
-  if (!phone || phone[0] == '\0') return false;
-  JsonDocument contactsDoc;
-  loadContactsConfig(contactsDoc);
+// Adds a number to the opt-out list of a contacts document, or takes it off. Returns true
+// when the list changed.
+static bool editSmsOptOutList(JsonDocument &contactsDoc, const char *phone, bool optedOut) {
   if (!contactsDoc["smsOptOut"].is<JsonArray>()) contactsDoc["smsOptOut"].to<JsonArray>();
   JsonArray list = contactsDoc["smsOptOut"].as<JsonArray>();
   if (optedOut) {
@@ -14489,12 +14881,24 @@ static bool setSmsOptOut(const char *phone, bool optedOut) {
     }
     if (!removed) return false;
   }
-  bool saved = saveContactsConfig(contactsDoc);
+  return true;
+}
+
+// Add/remove a number on the persisted opt-out list: OPTOUT_NO_CHANGE, OPTOUT_CHANGED or
+// OPTOUT_NOT_RECORDED. The list is edited only in contacts that were read. Edited in the
+// empty document that a failed read leaves, it would be saved over the file, and every
+// contact and earlier opt-out with it.
+static uint8_t setSmsOptOut(const char *phone, bool optedOut) {
+  if (!phone || phone[0] == '\0') return OPTOUT_NO_CHANGE;
+  JsonDocument contactsDoc;
+  if (readContactsConfig(contactsDoc) == TANKALARM_STORED_UNREAD) return OPTOUT_NOT_RECORDED;
+  if (!editSmsOptOutList(contactsDoc, phone, optedOut)) return OPTOUT_NO_CHANGE;
+  const uint8_t kept = storeContactsConfig(contactsDoc);
   Serial.print(F("SMS opt-out list: "));
   Serial.print(optedOut ? F("added ") : F("removed "));
   Serial.print(phone);
-  Serial.println(saved ? F("") : F(" (SAVE FAILED)"));
-  return true;
+  Serial.println(kept == CONTACTS_WRITTEN ? F("") : F(" (SAVE FAILED)"));
+  return (kept == CONTACTS_NOT_KEPT) ? OPTOUT_NOT_RECORDED : OPTOUT_CHANGED;
 }
 
 // Queue ONE sms.qo note to a single number (welcome/START confirmations). Mirrors
@@ -14614,12 +15018,16 @@ static void handleSmsInbound(JsonDocument &doc, double epoch) {
   char detail[96];
   if (!strcmp(word, "STOP") || !strcmp(word, "STOPALL") || !strcmp(word, "UNSUBSCRIBE") ||
       !strcmp(word, "CANCEL") || !strcmp(word, "END") || !strcmp(word, "QUIT")) {
-    setSmsOptOut(from, true);
+    if (setSmsOptOut(from, true) == OPTOUT_NOT_RECORDED) {
+      holdOptOut(from, false, true);  // honoured from memory, written once the contacts read
+    }
     snprintf(detail, sizeof(detail), "STOP from %s - opted out", from);
     logTransmission("", "", "sms", "optout", detail);
     addServerSerialLog("SMS opt-out received", "warn", "sms");
   } else if (!strcmp(word, "START") || !strcmp(word, "UNSTOP") || !strcmp(word, "YES")) {
-    setSmsOptOut(from, false);
+    if (setSmsOptOut(from, false) == OPTOUT_NOT_RECORDED) {
+      holdOptOut(from, false, false);
+    }
     sendSingleSms(from, SMS_WELCOME_MESSAGE);  // proves the round-trip end-to-end
     snprintf(detail, sizeof(detail), "START from %s - re-subscribed", from);
     logTransmission("", "", "sms", "optin", detail);
@@ -14685,10 +15093,14 @@ static void handleSmsOptOutPost(EthernetClient &client, const String &body) {
     respondStatus(client, 400, F("action must be add|remove with phone"));
     return;
   }
-  bool changed = setSmsOptOut(phone, strcmp(action, "add") == 0);
+  const uint8_t result = setSmsOptOut(phone, strcmp(action, "add") == 0);
+  if (result == OPTOUT_NOT_RECORDED) {
+    respondOptOutNotRecorded(client);
+    return;
+  }
   JsonDocument resp;
   resp["success"] = true;
-  resp["changed"] = changed;
+  resp["changed"] = (result == OPTOUT_CHANGED);
   String out;
   serializeJson(resp, out);
   respondJson(client, out);
@@ -14721,6 +15133,9 @@ static bool sameEmailAddress(const char *a, const char *b) {
 
 static bool isEmailOptedOut(const JsonDocument &contactsDoc, const char *email) {
   if (!email || email[0] == '\0') return false;
+  // A STOP or START that waits for the stored contacts is the newest word on this address.
+  const int8_t held = heldOptOut(email, true);
+  if (held >= 0) return held == 1;
   JsonArrayConst list = contactsDoc["emailOptOut"].as<JsonArrayConst>();
   if (list.isNull()) return false;
   for (JsonVariantConst v : list) {
@@ -14729,11 +15144,9 @@ static bool isEmailOptedOut(const JsonDocument &contactsDoc, const char *email) 
   return false;
 }
 
-// Add/remove an address on the persisted opt-out list. Returns true when it changed.
-static bool setEmailOptOut(const char *email, bool optedOut) {
-  if (!email || email[0] == '\0') return false;
-  JsonDocument contactsDoc;
-  loadContactsConfig(contactsDoc);
+// Adds an address to the opt-out list of a contacts document, or takes it off. Returns true
+// when the list changed.
+static bool editEmailOptOutList(JsonDocument &contactsDoc, const char *email, bool optedOut) {
   if (!contactsDoc["emailOptOut"].is<JsonArray>()) contactsDoc["emailOptOut"].to<JsonArray>();
   JsonArray list = contactsDoc["emailOptOut"].as<JsonArray>();
   if (optedOut) {
@@ -14756,12 +15169,22 @@ static bool setEmailOptOut(const char *email, bool optedOut) {
     }
     if (!removed) return false;
   }
-  bool saved = saveContactsConfig(contactsDoc);
+  return true;
+}
+
+// Add/remove an address on the persisted opt-out list: OPTOUT_NO_CHANGE, OPTOUT_CHANGED or
+// OPTOUT_NOT_RECORDED (see setSmsOptOut()).
+static uint8_t setEmailOptOut(const char *email, bool optedOut) {
+  if (!email || email[0] == '\0') return OPTOUT_NO_CHANGE;
+  JsonDocument contactsDoc;
+  if (readContactsConfig(contactsDoc) == TANKALARM_STORED_UNREAD) return OPTOUT_NOT_RECORDED;
+  if (!editEmailOptOutList(contactsDoc, email, optedOut)) return OPTOUT_NO_CHANGE;
+  const uint8_t kept = storeContactsConfig(contactsDoc);
   Serial.print(F("Email opt-out list: "));
   Serial.print(optedOut ? F("added ") : F("removed "));
   Serial.print(email);
-  Serial.println(saved ? F("") : F(" (SAVE FAILED)"));
-  return true;
+  Serial.println(kept == CONTACTS_WRITTEN ? F("") : F(" (SAVE FAILED)"));
+  return (kept == CONTACTS_NOT_KEPT) ? OPTOUT_NOT_RECORDED : OPTOUT_CHANGED;
 }
 
 // Handle inbound email replies forwarded by the optional Apps Script scanner (see
@@ -14788,12 +15211,16 @@ static void handleEmailInbound(JsonDocument &doc, double epoch) {
   char detail[112];
   if (!strcmp(word, "STOP") || !strcmp(word, "UNSUBSCRIBE") || !strcmp(word, "CANCEL") ||
       !strcmp(word, "END") || !strcmp(word, "QUIT") || !strcmp(word, "REMOVE")) {
-    setEmailOptOut(from, true);
+    if (setEmailOptOut(from, true) == OPTOUT_NOT_RECORDED) {
+      holdOptOut(from, true, true);  // honoured from memory, written once the contacts read
+    }
     snprintf(detail, sizeof(detail), "STOP from %s - email opted out", from);
     logTransmission("", "", "email", "optout", detail);
     addServerSerialLog("Email opt-out received", "warn", "email");
   } else if (!strcmp(word, "START") || !strcmp(word, "SUBSCRIBE") || !strcmp(word, "YES")) {
-    setEmailOptOut(from, false);
+    if (setEmailOptOut(from, false) == OPTOUT_NOT_RECORDED) {
+      holdOptOut(from, true, false);
+    }
     snprintf(detail, sizeof(detail), "START from %s - email re-subscribed", from);
     logTransmission("", "", "email", "optin", detail);
     addServerSerialLog("Email re-subscribe received", "info", "email");
@@ -14822,10 +15249,14 @@ static void handleEmailOptOutPost(EthernetClient &client, const String &body) {
     respondStatus(client, 400, F("action must be add|remove with email"));
     return;
   }
-  bool changed = setEmailOptOut(email, strcmp(action, "add") == 0);
+  const uint8_t result = setEmailOptOut(email, strcmp(action, "add") == 0);
+  if (result == OPTOUT_NOT_RECORDED) {
+    respondOptOutNotRecorded(client);
+    return;
+  }
   JsonDocument resp;
   resp["success"] = true;
-  resp["changed"] = changed;
+  resp["changed"] = (result == OPTOUT_CHANGED);
   String out;
   serializeJson(resp, out);
   respondJson(client, out);
@@ -15805,7 +16236,13 @@ static void handleViewerContacts(JsonDocument &doc, double epoch) {
   const char *viewerUid = doc["vi"] | "";
 
   JsonDocument contactsDoc;
-  loadContactsConfig(contactsDoc);
+  if (readContactsConfig(contactsDoc) == TANKALARM_STORED_UNREAD) {
+    // The viewer's list replaces a part of the stored contacts. Put into the empty document
+    // that a failed read leaves, it would be saved over all of them. It waits instead.
+    holdViewerContacts(doc, epoch);
+    return;
+  }
+  gHeldViewerContacts = String();  // this list is newer than one that still waited
   if (!contactsDoc["contacts"].is<JsonArray>()) contactsDoc["contacts"].to<JsonArray>();
   if (!contactsDoc["smsAlertRecipients"].is<JsonArray>()) contactsDoc["smsAlertRecipients"].to<JsonArray>();
   if (!contactsDoc["emailAlertRecipients"].is<JsonArray>()) contactsDoc["emailAlertRecipients"].to<JsonArray>();
@@ -16367,7 +16804,17 @@ static void saveSensorRegistry() {
     }
     
     // Serialize to buffer and write to file
+    if (doc.overflowed()) {
+      // A document that ran out of memory holds some of the records, or none of them.
+      Serial.println(F("ERROR: Sensor registry not saved: no memory for all of its records"));
+      return;
+    }
     size_t jsonLen = measureJson(doc);
+    // Not over a registry that is there and was not read (it is moved aside first), and not
+    // a text that the loader would not read back.
+    if (!storeFits(STORE_REGISTRY, jsonLen) || !storeMaySave(STORE_REGISTRY)) {
+      return;
+    }
     char *buf = (char *)malloc(jsonLen + 1);
     if (!buf) {
       Serial.println(F("ERROR: Cannot allocate sensor registry save buffer"));
@@ -16376,6 +16823,7 @@ static void saveSensorRegistry() {
     serializeJson(doc, buf, jsonLen + 1);
     
     if (posix_write_file("/fs" SENSOR_REGISTRY_PATH, buf, jsonLen)) {
+      gStored[STORE_REGISTRY] = TANKALARM_STORED_READ;  // the file is what memory holds
       Serial.print(F("Sensor registry saved: "));
       Serial.print(gSensorRecordCount);
       Serial.println(F(" records"));
@@ -16390,40 +16838,14 @@ static void loadSensorRegistry() {
   #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
     if (!mbedFS) return;
     
-    if (!posix_file_exists("/fs" SENSOR_REGISTRY_PATH)) {
-      Serial.println(F("No sensor registry file found - starting fresh"));
-      return;
-    }
-    
-    // Read file into buffer
-    FILE *fp = fopen("/fs" SENSOR_REGISTRY_PATH, "r");
-    if (!fp) {
-      posix_log_error("fopen", "/fs" SENSOR_REGISTRY_PATH);
-      return;
-    }
-    long fileSize = posix_file_size(fp);
-    if (fileSize <= 0 || fileSize > 32768) {
-      fclose(fp);
-      Serial.println(F("Sensor registry file size invalid"));
-      return;
-    }
-    fseek(fp, 0, SEEK_SET);
-    char *buf = (char *)malloc(fileSize + 1);
-    if (!buf) {
-      fclose(fp);
-      Serial.println(F("ERROR: Cannot allocate sensor registry load buffer"));
-      return;
-    }
-    size_t bytesRead = fread(buf, 1, fileSize, fp);
-    fclose(fp);
-    buf[bytesRead] = '\0';
-    
+    // The registry, or its .tmp when only that is there. A registry that is there and does
+    // not read is tried again here. What stays unread is not written over: the first save
+    // moves it aside (storeMaySave()), and the clients' reports fill a new one.
     JsonDocument doc;
-    DeserializationError err = deserializeJson(doc, buf);
-    free(buf);
-    if (err) {
-      Serial.print(F("ERROR: Sensor registry parse failed: "));
-      Serial.println(err.c_str());
+    if (!loadStoreJson(STORE_REGISTRY, doc, TANKALARM_STORED_LOAD_ATTEMPTS, true)) {
+      if (gStored[STORE_REGISTRY] == TANKALARM_STORED_NONE) {
+        Serial.println(F("No sensor registry file found - starting fresh"));
+      }
       return;
     }
     
@@ -16582,7 +17004,16 @@ static void saveClientMetadataCache() {
       // Note: cachedTemperatureF and staleAlertSent are runtime-only, not persisted
     }
     
+    if (doc.overflowed()) {
+      // A document that ran out of memory holds some of the clients, or none of them.
+      Serial.println(F("ERROR: Client metadata not saved: no memory for all of its entries"));
+      return;
+    }
     size_t jsonLen = measureJson(doc);
+    // As for the registry: not over a file that was not read, and no text too long to read back.
+    if (!storeFits(STORE_METADATA, jsonLen) || !storeMaySave(STORE_METADATA)) {
+      return;
+    }
     char *buf = (char *)malloc(jsonLen + 1);
     if (!buf) {
       Serial.println(F("ERROR: Cannot allocate metadata save buffer"));
@@ -16591,6 +17022,7 @@ static void saveClientMetadataCache() {
     serializeJson(doc, buf, jsonLen + 1);
     
     if (posix_write_file("/fs" CLIENT_METADATA_CACHE_PATH, buf, jsonLen)) {
+      gStored[STORE_METADATA] = TANKALARM_STORED_READ;  // the file is what memory holds
       Serial.print(F("Client metadata saved: "));
       Serial.print(gClientMetadataCount);
       Serial.println(F(" entries"));
@@ -16605,39 +17037,13 @@ static void loadClientMetadataCache() {
   #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
     if (!mbedFS) return;
     
-    if (!posix_file_exists("/fs" CLIENT_METADATA_CACHE_PATH)) {
-      Serial.println(F("No client metadata cache found - starting fresh"));
-      return;
-    }
-    
-    FILE *fp = fopen("/fs" CLIENT_METADATA_CACHE_PATH, "r");
-    if (!fp) {
-      posix_log_error("fopen", "/fs" CLIENT_METADATA_CACHE_PATH);
-      return;
-    }
-    long fileSize = posix_file_size(fp);
-    if (fileSize <= 0 || fileSize > 16384) {
-      fclose(fp);
-      Serial.println(F("Client metadata file size invalid"));
-      return;
-    }
-    fseek(fp, 0, SEEK_SET);
-    char *buf = (char *)malloc(fileSize + 1);
-    if (!buf) {
-      fclose(fp);
-      Serial.println(F("ERROR: Cannot allocate metadata load buffer"));
-      return;
-    }
-    size_t bytesRead = fread(buf, 1, fileSize, fp);
-    fclose(fp);
-    buf[bytesRead] = '\0';
-    
+    // The cache, or its .tmp when only that is there. As for the registry: tried again while
+    // it is there and does not read, and what stays unread is moved aside by the first save.
     JsonDocument doc;
-    DeserializationError err = deserializeJson(doc, buf);
-    free(buf);
-    if (err) {
-      Serial.print(F("ERROR: Client metadata parse failed: "));
-      Serial.println(err.c_str());
+    if (!loadStoreJson(STORE_METADATA, doc, TANKALARM_STORED_LOAD_ATTEMPTS, true)) {
+      if (gStored[STORE_METADATA] == TANKALARM_STORED_NONE) {
+        Serial.println(F("No client metadata cache found - starting fresh"));
+      }
       return;
     }
     
@@ -17006,15 +17412,32 @@ static void handleConfigAck(JsonDocument &doc, double epoch) {
     return;
   }
   
+  // An ACK answers the config whose version it names ("cv"). Only one for the config this server
+  // holds for the client now says anything of it: an ACK for an older config (one that was
+  // replaced before the client answered, or one the client set aside as older than the config it
+  // holds) can arrive after the newer config was sent, and would mark it failed or applied, and
+  // prune its sensors, while it is still pending (S-T03). Nor does an ACK that names no version
+  // (a config note the client could not parse). Such an ACK is logged and changes nothing.
+  if (version[0] == '\0' || strcmp(version, snap->configVersion) != 0) {
+    Serial.print(F("Config ACK from "));
+    Serial.print(clientUid);  // one this server knows (findClientConfigSnapshot())
+    Serial.print(F(" ignored: not for its current config "));
+    Serial.print(snap->configVersion[0] != '\0' ? snap->configVersion : "(none)");
+    Serial.print(F(". Its version: "));
+    serialPrintUntrusted(version[0] != '\0' ? version : "(none)");
+    addServerSerialLog(version[0] != '\0' ? "Config ACK for another config version ignored"
+                                          : "Config ACK without a config version ignored",
+                       "info", "config");
+    return;
+  }
+
   // Update ACK tracking fields
   snap->lastAckEpoch = (epoch > 0.0) ? epoch : currentEpoch();
   strlcpy(snap->lastAckStatus, status, sizeof(snap->lastAckStatus));
   
-  // If config version matches, clear pending flag
-  if (version[0] != '\0' && strcmp(version, snap->configVersion) == 0) {
-    snap->pendingDispatch = false;
-    snap->dispatchAttempts = 0;  // Reset retry counter on successful delivery
-  }
+  // The config version matches: clear pending flag
+  snap->pendingDispatch = false;
+  snap->dispatchAttempts = 0;  // Reset retry counter on successful delivery
   
   Serial.print(F("Config ACK received from "));
   Serial.print(clientUid);
@@ -17378,7 +17801,12 @@ static bool removeClientData(const char *clientUid) {
     }
   }
 
-  // Remove client config snapshot
+  // Remove client config snapshot. While the stored configurations were not read, memory
+  // holds none to remove: this client's stays in the file, and is back when the file reads.
+  if (!storeUsable(STORE_CLIENT_CONFIGS)) {
+    Serial.println(F("Stored client configurations are unread: this client's stays in them"));
+    addServerSerialLog("Client removed while the stored configurations were unread: its configuration stays", "warn", "storage");
+  }
   for (uint8_t i = 0; i < gClientConfigCount; ++i) {
     if (strcmp(gClientConfigs[i].uid, clientUid) == 0) {
       for (uint8_t j = i; j < gClientConfigCount - 1; ++j) {
@@ -17450,46 +17878,108 @@ static void handleClientDeleteRequest(EthernetClient &client, const String &body
   }
 }
 
+// Loads the stored client configurations, and takes down what was found (kServerStores).
+// While they are there and do not read, memory holds none of them, nothing saves over them,
+// and the load is tried again once a minute and when a person's request needs them.
 static void loadClientConfigSnapshots() {
+  loadStoredWithRetries(STORE_CLIENT_CONFIGS, readClientConfigSnapshots);
+}
+
+// Room for one number of a stored line. The longest that printf writes is 317 characters (the
+// largest double with six decimals and a sign), so a number this firmware wrote is never cut.
+#define STORED_NUMBER_ROOM 320
+
+// The text of one tab-separated field of a stored line, copied into buf: from the place
+// `from` up to the place `to` (to the end of the line when `to` is negative), cut to what buf
+// holds. It asks for no memory. line.substring() does, and the empty String that it returns
+// when it gets none reads as the number 0 or as an empty word: a value that a later save
+// would write over the stored one.
+static const char *storedField(const String &line, int from, int to, char *buf, size_t bufSize) {
+  if (bufSize == 0) {
+    return "";  // no room, not even for the end of the text
+  }
+  const int lineLen = (int)line.length();
+  const int end = (to < 0 || to > lineLen) ? lineLen : to;
+  size_t len = (from >= 0 && from < end) ? (size_t)(end - from) : 0;
+  if (len >= bufSize) {
+    len = bufSize - 1;
+  }
+  if (len > 0) {
+    memcpy(buf, line.c_str() + from, len);
+  }
+  buf[len] = '\0';
+  return buf;
+}
+
+// Reads the stored client configurations into memory:
+//   NONE     no cache was saved yet (or there is no storage)
+//   READ     memory holds every snapshot of the file
+//   UNREAD   the cache is there and was not read whole: it did not open, a read failed, or
+//            there was no memory for a line. Memory then holds none of it, so that nothing
+//            is built on a part of it.
+//   DAMAGED  it was read whole, and no line of it is a snapshot
+static TankAlarmStored readClientConfigSnapshots() {
   gClientConfigCount = 0;
 #ifdef FILESYSTEM_AVAILABLE
   #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
     if (!mbedFS) {
-      return;
+      return TANKALARM_STORED_NONE;
     }
     
-    FILE *file = fopen("/fs/client_config_cache.txt", "r");
+    FILE *file = tankalarm_posix_fopen_stored("/fs/client_config_cache.txt", "r");
     if (!file) {
-      return;
+      if (errno == ENOENT) {
+        return TANKALARM_STORED_NONE;  // neither the cache nor its .tmp
+      }
+      posix_log_error("fopen", "/fs/client_config_cache.txt");
+      return TANKALARM_STORED_UNREAD;
     }
+    bool unread = false;     // no memory for a line: the line is in the file all the same
+    uint16_t linesSeen = 0;  // lines that are not empty
     
     // Buffer size: uid + tab + payload + extended fields + newline + null terminator
     // Extended fields: \tpd\tconfigVersion\tepoch\tackStatus\tdispatchAttempts\tdispatchEpoch
     // Account for all struct field sizes plus tab separators to avoid silent truncation
     static const size_t EXTENDED_FIELDS_MAX = 1 + 1 + 1 + 16 + 1 + 14 + 1 + 16 + 1 + 3 + 1 + 14;  // ~70 bytes
     char lineBuffer[sizeof(((ClientConfigSnapshot*)0)->uid) + 1 + sizeof(((ClientConfigSnapshot*)0)->payload) + EXTENDED_FIELDS_MAX + 2];
-    while (fgets(lineBuffer, sizeof(lineBuffer), file) != nullptr && gClientConfigCount < MAX_CLIENT_CONFIG_SNAPSHOTS) {
+    // A read that failed ends the loop: what fgets() handed on then is a part of a line, and a
+    // file whose read failed is not read again (tankalarm_posix_file_size()). The cache then
+    // counts as not read (below).
+    while (fgets(lineBuffer, sizeof(lineBuffer), file) != nullptr && !ferror(file) &&
+           gClientConfigCount < MAX_CLIENT_CONFIG_SNAPSHOTS) {
       // Check if line was truncated (no newline at end of non-empty buffer)
       size_t buflen = strlen(lineBuffer);
       if (buflen == sizeof(lineBuffer) - 1 && lineBuffer[sizeof(lineBuffer) - 2] != '\n') {
         Serial.println(F("Warning: truncated line in client config cache"));
+        linesSeen++;
         // Skip the rest of the truncated line
         int c;
         while ((c = fgetc(file)) != '\n' && c != EOF) { }
+        if (ferror(file)) {
+          break;  // as above: not read again
+        }
         continue;
       }
       String line = String(lineBuffer);
+      if (line.length() != buflen) {
+        unread = true;  // a String that got no memory is empty: not an empty line
+        break;
+      }
       line.trim();
       if (line.length() == 0) {
         continue;
       }
+      linesSeen++;
       int sep = line.indexOf('\t');
       if (sep <= 0) {
         continue;
       }
 
       String uid = line.substring(0, sep);
-      String json = line.substring(sep + 1);
+      if (uid.length() != (unsigned int)sep) {
+        unread = true;  // as above: no memory for the id
+        break;
+      }
 
       if (!isValidClientUid(uid.c_str())) {
         Serial.print(F("Skipping config snapshot with invalid UID: "));
@@ -17500,11 +17990,14 @@ static void loadClientConfigSnapshots() {
       memset(&snap, 0, sizeof(ClientConfigSnapshot));
       strlcpy(snap.uid, uid.c_str(), sizeof(snap.uid));
 
-      size_t len = json.length();
+      // The rest of the line is read where it is, with no String of its own: the payload,
+      // and then the extended fields (storedField()).
+      const int payloadStart = sep + 1;
+      size_t len = line.length() - (size_t)payloadStart;
       if (len >= sizeof(snap.payload)) {
         len = sizeof(snap.payload) - 1;
       }
-      memcpy(snap.payload, json.c_str(), len);
+      memcpy(snap.payload, line.c_str() + payloadStart, len);
       snap.payload[len] = '\0';
 
       JsonDocument doc;
@@ -17517,39 +18010,36 @@ static void loadClientConfigSnapshots() {
       
       // Parse extended fields (pendingDispatch, configVersion, lastAckEpoch, lastAckStatus, dispatchAttempts, lastDispatchEpoch)
       // These are appended as additional tab-separated fields after the payload
-      int sep2 = json.indexOf('\t');
-      if (sep2 > 0) {
+      const int sep2 = line.indexOf('\t', payloadStart);
+      const size_t payloadLen = (sep2 > payloadStart) ? (size_t)(sep2 - payloadStart) : 0;
+      if (payloadLen > 0 && payloadLen < sizeof(snap.payload)) {
         // Trim payload to remove extended fields
-        snap.payload[sep2] = '\0';
-        String extended = json.substring(sep2 + 1);
+        snap.payload[payloadLen] = '\0';
         // Format: pendingDispatch\tconfigVersion\tlastAckEpoch\tlastAckStatus[\tdispatchAttempts\tlastDispatchEpoch]
-        int s1 = extended.indexOf('\t');
+        char field[STORED_NUMBER_ROOM];
+        const int s1 = line.indexOf('\t', sep2 + 1);
         if (s1 >= 0) {
-          snap.pendingDispatch = (extended.substring(0, s1) == "1");
-          String rest = extended.substring(s1 + 1);
-          int s2 = rest.indexOf('\t');
+          snap.pendingDispatch = (strcmp(storedField(line, sep2 + 1, s1, field, sizeof(field)), "1") == 0);
+          const int s2 = line.indexOf('\t', s1 + 1);
           if (s2 >= 0) {
-            strlcpy(snap.configVersion, rest.substring(0, s2).c_str(), sizeof(snap.configVersion));
-            String rest2 = rest.substring(s2 + 1);
-            int s3 = rest2.indexOf('\t');
+            storedField(line, s1 + 1, s2, snap.configVersion, sizeof(snap.configVersion));
+            const int s3 = line.indexOf('\t', s2 + 1);
             if (s3 >= 0) {
-              snap.lastAckEpoch = rest2.substring(0, s3).toDouble();
-              String rest3 = rest2.substring(s3 + 1);
+              snap.lastAckEpoch = atof(storedField(line, s2 + 1, s3, field, sizeof(field)));
               // Check for dispatchAttempts and lastDispatchEpoch (v3.1+ format)
-              int s4 = rest3.indexOf('\t');
+              const int s4 = line.indexOf('\t', s3 + 1);
               if (s4 >= 0) {
-                strlcpy(snap.lastAckStatus, rest3.substring(0, s4).c_str(), sizeof(snap.lastAckStatus));
-                String rest4 = rest3.substring(s4 + 1);
-                int s5 = rest4.indexOf('\t');
+                storedField(line, s3 + 1, s4, snap.lastAckStatus, sizeof(snap.lastAckStatus));
+                const int s5 = line.indexOf('\t', s4 + 1);
                 if (s5 >= 0) {
-                  snap.dispatchAttempts = (uint8_t)rest4.substring(0, s5).toInt();
-                  snap.lastDispatchEpoch = rest4.substring(s5 + 1).toDouble();
+                  snap.dispatchAttempts = (uint8_t)atol(storedField(line, s4 + 1, s5, field, sizeof(field)));
+                  snap.lastDispatchEpoch = atof(storedField(line, s5 + 1, -1, field, sizeof(field)));
                 } else {
-                  snap.dispatchAttempts = (uint8_t)rest4.toInt();
+                  snap.dispatchAttempts = (uint8_t)atol(storedField(line, s4 + 1, -1, field, sizeof(field)));
                 }
               } else {
-                // Old format: no dispatch fields, rest3 is just lastAckStatus
-                strlcpy(snap.lastAckStatus, rest3.c_str(), sizeof(snap.lastAckStatus));
+                // Old format: no dispatch fields, the rest is just lastAckStatus
+                storedField(line, s3 + 1, -1, snap.lastAckStatus, sizeof(snap.lastAckStatus));
               }
             }
           }
@@ -17557,15 +18047,28 @@ static void loadClientConfigSnapshots() {
       }
     }
 
+    // A read error ends fgets() like the end of the file does: only ferror() tells them apart.
+    if (ferror(file)) {
+      unread = true;
+    }
     fclose(file);
+    if (unread) {
+      gClientConfigCount = 0;  // a part of the cache is not a cache to work on
+      Serial.println(F("Client config cache was not read whole"));
+      return TANKALARM_STORED_UNREAD;
+    }
+    if (linesSeen > 0 && gClientConfigCount == 0) {
+      return TANKALARM_STORED_DAMAGED;
+    }
+    return TANKALARM_STORED_READ;
   #else
     if (!LittleFS.exists(CLIENT_CONFIG_CACHE_PATH)) {
-      return;
+      return TANKALARM_STORED_NONE;
     }
 
     File file = LittleFS.open(CLIENT_CONFIG_CACHE_PATH, "r");
     if (!file) {
-      return;
+      return TANKALARM_STORED_UNREAD;
     }
 
     while (file.available() && gClientConfigCount < MAX_CLIENT_CONFIG_SNAPSHOTS) {
@@ -17646,14 +18149,42 @@ static void loadClientConfigSnapshots() {
     }
 
     file.close();
+    return TANKALARM_STORED_READ;
   #endif
+#else
+  return TANKALARM_STORED_NONE;
 #endif
+}
+
+// One line of the client configuration cache, with its newline:
+// uid\tpayload\tpendingDispatch\tconfigVersion\tlastAckEpoch\tlastAckStatus\tdispatchAttempts\tlastDispatchEpoch
+// Returns its length, or 0 when it does not fit in outSize.
+static size_t formatClientConfigLine(const ClientConfigSnapshot &snap, char *out, size_t outSize) {
+  const int n = snprintf(out, outSize, "%s\t%s\t%d\t%s\t%.0f\t%s\t%u\t%.0f\n",
+                         snap.uid,
+                         snap.payload,
+                         snap.pendingDispatch ? 1 : 0,
+                         snap.configVersion,
+                         snap.lastAckEpoch,
+                         snap.lastAckStatus,
+                         (unsigned)snap.dispatchAttempts,
+                         snap.lastDispatchEpoch);
+  if (n <= 0 || (size_t)n >= outSize) {
+    return 0;
+  }
+  return (size_t)n;
 }
 
 static void saveClientConfigSnapshots() {
 #ifdef FILESYSTEM_AVAILABLE
   #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
     if (!mbedFS) {
+      return;
+    }
+    // Not over a cache that is there and was not read: memory holds none of it then
+    // (readClientConfigSnapshots()), and this save would leave a file without the
+    // configuration of any client. A damaged cache is moved aside first.
+    if (!storeMaySave(STORE_CLIENT_CONFIGS)) {
       return;
     }
     
@@ -17671,25 +18202,20 @@ static void saveClientConfigSnapshots() {
 
     size_t pos = 0;
     for (uint8_t i = 0; i < gClientConfigCount; ++i) {
-      // Format: uid\tpayload\tpendingDispatch\tconfigVersion\tlastAckEpoch\tlastAckStatus\tdispatchAttempts\tlastDispatchEpoch
-      int n = snprintf(buf + pos, bufSize - pos, "%s\t%s\t%d\t%s\t%.0f\t%s\t%u\t%.0f\n",
-                       gClientConfigs[i].uid,
-                       gClientConfigs[i].payload,
-                       gClientConfigs[i].pendingDispatch ? 1 : 0,
-                       gClientConfigs[i].configVersion,
-                       gClientConfigs[i].lastAckEpoch,
-                       gClientConfigs[i].lastAckStatus,
-                       (unsigned)gClientConfigs[i].dispatchAttempts,
-                       gClientConfigs[i].lastDispatchEpoch);
-      if (n < 0 || pos + (size_t)n >= bufSize) {
-        Serial.println(F("Config cache buffer overflow"));
-        break;
+      const size_t n = formatClientConfigLine(gClientConfigs[i], buf + pos, bufSize - pos);
+      if (n == 0) {
+        // The lines so far are a part of the cache: not written in the place of all of it.
+        Serial.println(F("Config cache buffer overflow: cache not written"));
+        free(buf);
+        return;
       }
-      pos += (size_t)n;
+      pos += n;
     }
 
     if (!serverWriteFileAtomic("/fs/client_config_cache.txt", buf, pos)) {
       Serial.println(F("Failed to write client config cache"));
+    } else {
+      gStored[STORE_CLIENT_CONFIGS] = TANKALARM_STORED_READ;  // the file is what memory holds
     }
     free(buf);
   #else
@@ -17775,7 +18301,11 @@ static bool cacheClientConfigFromBuffer(const char *clientUid, const char *buffe
   memcpy(snapshot->payload, buffer, len);
   snapshot->payload[len] = '\0';
 
-  saveClientConfigSnapshots();
+  // Not saved here: dispatchClientConfig() saves the payload with its version, pendingDispatch
+  // and time, in one write. A save here put the new payload in the cache file beside the
+  // version, status and time of the config before it, which a restart between the two saves
+  // brought back: a config the hourly retry does not send (not pending), and that the page's
+  // retry sends with the time of the one before, which a client sets aside, answering "applied".
   return true;
 }
 
@@ -18577,106 +19107,450 @@ static void handleArchivedClients(EthernetClient &client, const String &query) {
   serializeJson(doc, client);
 }
 
-static bool loadContactsConfig(JsonDocument &doc) {
-#ifdef FILESYSTEM_AVAILABLE
-  if (gContactsCacheValid) {
-    if (!deserializeJson(doc, gContactsCache)) {
-      return true;
-    }
+// ============================================================================
+// Stored files: what a load found, and what a save may do
+// ============================================================================
+// The rule and the files are at kServerStores, near the top of this sketch.
+
+// Takes down what a load found, and says so when it is not the usual.
+static void storeNoteLoad(uint8_t store, TankAlarmStored found) {
+  const TankAlarmStored before = gStored[store];
+  gStored[store] = found;
+  const ServerStoreDef &def = kServerStores[store];
+#ifdef POSIX_FILE_IO_AVAILABLE
+  if (found == TANKALARM_STORED_UNREAD) {
+    // A read of the flash may have failed, and after that the file system can answer the next
+    // look into the folder wrongly (tankalarm_posix_fopen_stored()). The loaders here are made
+    // for that; what runs after them may not be. This look takes that answer.
+    (void)tankalarm_posix_path_state(def.path);
   }
-  #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
-    if (!mbedFS) return false;
-    FILE *file = fopen("/fs/contacts_config.json", "r");
-    if (!file) {
-      if (gContactsCacheValid && !deserializeJson(doc, gContactsCache)) {
-        return true;
-      }
-      return false;
-    }
-
-    fseek(file, 0, SEEK_END);
-    long fileSize = ftell(file);
-    fseek(file, 0, SEEK_SET);
-
-    if (fileSize <= 0 || fileSize > 32768) {
-      fclose(file);
-      if (gContactsCacheValid && !deserializeJson(doc, gContactsCache)) {
-        return true;
-      }
-      return false;
-    }
-
-    char *buffer = (char *)malloc(fileSize + 1);
-    if (!buffer) {
-      fclose(file);
-      if (gContactsCacheValid && !deserializeJson(doc, gContactsCache)) {
-        return true;
-      }
-      return false;
-    }
-
-    size_t bytesRead = fread(buffer, 1, fileSize, file);
-    buffer[bytesRead] = '\0';
-    fclose(file);
-
-    DeserializationError err = deserializeJson(doc, buffer);
-    free(buffer);
-  #else
-    if (!LittleFS.exists(CONTACTS_CONFIG_PATH)) {
-      if (gContactsCacheValid && !deserializeJson(doc, gContactsCache)) {
-        return true;
-      }
-      return false;
-    }
-
-    File file = LittleFS.open(CONTACTS_CONFIG_PATH, "r");
-    if (!file) {
-      if (gContactsCacheValid && !deserializeJson(doc, gContactsCache)) {
-        return true;
-      }
-      return false;
-    }
-
-    DeserializationError err = deserializeJson(doc, file);
-    file.close();
-  #endif
-
-  if (err) {
-    if (gContactsCacheValid && !deserializeJson(doc, gContactsCache)) {
-      return true;
-    }
-    return false;
+#endif
+  if (found == before) {
+    return;  // said when it changed
   }
+  char msg[144];
+  if (found == TANKALARM_STORED_UNREAD) {
+    snprintf(msg, sizeof(msg),
+             def.refilled ? "Stored %s file could not be read: the next save moves it aside and starts a new one"
+                          : "Stored %s file could not be read: nothing is saved over it until it reads",
+             def.name);
+  } else if (found == TANKALARM_STORED_DAMAGED) {
+    snprintf(msg, sizeof(msg), "Stored %s file is damaged: the next save moves it aside as .bad", def.name);
+  } else if (before == TANKALARM_STORED_UNREAD && found == TANKALARM_STORED_READ) {
+    snprintf(msg, sizeof(msg), "Stored %s file read after all", def.name);
+  } else {
+    return;
+  }
+  Serial.println(msg);
+  addServerSerialLog(msg, (found == TANKALARM_STORED_READ) ? "info" : "error", "storage");
+}
 
-  return true;
+// Whether a save may write this file now (tankalarm_stored_may_save()). Call it before
+// anything is written. A file that is damaged, or was not read and is filled again by the
+// clients, is moved aside here, once. A file that a person set and that was not read stays.
+// Once a move aside failed, nothing is saved to the file until a restart: the rename may have
+// hidden the file from every look, and a save would then not be found by its name.
+static bool storeMaySave(uint8_t store) {
+#ifdef POSIX_FILE_IO_AVAILABLE
+  static bool refusalSaid[STORE_COUNT];
+  const ServerStoreDef &def = kServerStores[store];
+  const TankAlarmStored before = gStored[store];
+  const bool moveFailedBefore = gStoreMoveFailed[store];
+  const bool may = tankalarm_stored_may_save(def.path, &gStored[store], def.refilled, &gStoreMoveFailed[store]);
+  char msg[144];
+  if (may) {
+    refusalSaid[store] = false;
+    if (before != gStored[store]) {
+      const bool damaged = (before == TANKALARM_STORED_DAMAGED);
+      snprintf(msg, sizeof(msg), "Stored %s file %s: kept as %s, a new file is started", def.name,
+               damaged ? "was damaged" : "could not be read", damaged ? ".bad" : ".unread");
+      Serial.println(msg);
+      addServerSerialLog(msg, "error", "storage");
+    }
+  } else if (!refusalSaid[store] || (gStoreMoveFailed[store] && !moveFailedBefore)) {
+    refusalSaid[store] = true;
+    const char *why = "could not be read, and stays as it is";
+    if (gStoreMoveFailed[store]) {
+      why = "could not be moved aside, and nothing is saved to it until a restart";
+    } else if (before == TANKALARM_STORED_DAMAGED || def.refilled) {
+      why = "could not be moved aside";
+    }
+    snprintf(msg, sizeof(msg), "Not saved: the stored %s file %s", def.name, why);
+    Serial.println(msg);
+    addServerSerialLog(msg, "error", "storage");
+  }
+  return may;
 #else
-  return false;
+  (void)store;
+  return true;
 #endif
 }
 
-static bool saveContactsConfig(const JsonDocument &doc) {
-#ifdef FILESYSTEM_AVAILABLE
-  String output;
-  serializeJson(doc, output);
-  gContactsCache = output;
-  gContactsCacheValid = true;
+// Whether a text of this size may be saved to this file. The loader reads no more than
+// maxBytes, and a file that it does not read is of no use at the next start.
+static bool storeFits(uint8_t store, size_t bytes) {
+  static bool said[STORE_COUNT];
+  const ServerStoreDef &def = kServerStores[store];
+  if (def.maxBytes == 0 || bytes <= def.maxBytes) {
+    said[store] = false;
+    return true;
+  }
+  if (!said[store]) {
+    said[store] = true;
+    char msg[144];
+    snprintf(msg, sizeof(msg), "Not saved: the %s file would be %lu bytes, and at most %lu are read back", def.name,
+             (unsigned long)bytes, (unsigned long)def.maxBytes);
+    Serial.println(msg);
+    addServerSerialLog(msg, "error", "storage");
+  }
+  return false;
+}
 
+// Whether a store that holds what a person set can be worked with: its file was read (or is
+// damaged, and will be moved aside), or nothing was saved yet. While its file was not read,
+// memory holds none of it: nothing may be changed there and saved. The load is tried again
+// here, at most once a minute. Call it only where no pointer into the store's data is held:
+// a load that works puts the file's data in memory.
+static bool storeUsable(uint8_t store) {
+  if (gStored[store] != TANKALARM_STORED_UNREAD) {
+    return true;
+  }
+  const unsigned long nowMs = millis();
+  if (!gStoreRetried[store] || (nowMs - gStoreRetryMillis[store]) >= STORE_RETRY_INTERVAL_MS) {
+    gStoreRetried[store] = true;
+    gStoreRetryMillis[store] = nowMs;
+    switch (store) {
+      case STORE_HISTORY_SETTINGS: loadHistorySettings(); break;
+      case STORE_CLIENT_CONFIGS:   loadClientConfigSnapshots(); break;
+      case STORE_CALIBRATION:      loadCalibrationData(); break;
+      default: break;  // the contacts are read at every use; the others are moved aside by a save
+    }
+  }
+  return gStored[store] != TANKALARM_STORED_UNREAD;
+}
+
+// Reads one of the JSON files into doc and takes down what was found. While the file is there
+// and is not read, the read is tried up to `attempts` times. Returns true when doc holds the
+// file; doc is empty otherwise.
+static bool loadStoreJson(uint8_t store, JsonDocument &doc, uint8_t attempts, bool wantArray) {
+  TankAlarmStored found = TANKALARM_STORED_UNREAD;
+#ifdef POSIX_FILE_IO_AVAILABLE
+  const ServerStoreDef &def = kServerStores[store];
+  for (uint8_t attempt = 0; attempt < attempts; ++attempt) {
+    if (attempt > 0) {
+      delay(TANKALARM_STORED_LOAD_RETRY_MS);
+    }
+    char *text = nullptr;
+    size_t len = 0;
+    found = tankalarm_posix_read_saved(def.path, def.maxBytes, &text, &len);
+    if (found == TANKALARM_STORED_READ) {
+      doc.clear();
+      const DeserializationError err = deserializeJson(doc, text, len);
+      free(text);
+      if (err == DeserializationError::NoMemory) {
+        found = TANKALARM_STORED_UNREAD;  // not the file's fault: it may parse at the next try
+      } else if (err || (wantArray ? !doc.is<JsonArray>() : !doc.is<JsonObject>())) {
+        found = TANKALARM_STORED_DAMAGED;  // read whole, and not what this file holds
+      }
+      if (found != TANKALARM_STORED_READ) {
+        Serial.print(F("Stored "));
+        Serial.print(def.name);
+        Serial.print(F(" file does not parse: "));
+        Serial.println(err ? err.c_str() : "not the expected kind of document");
+      }
+    }
+    if (found != TANKALARM_STORED_UNREAD) {
+      break;
+    }
+  }
+#else
+  (void)attempts;
+  (void)wantArray;
+#endif
+  if (found != TANKALARM_STORED_READ) {
+    doc.clear();
+  }
+  storeNoteLoad(store, found);
+  return found == TANKALARM_STORED_READ;
+}
+
+// Loads a store that has a reader of its own (the line files), and takes down what was
+// found. While the file is there and does not read, the reader is called again: up to
+// TANKALARM_STORED_LOAD_ATTEMPTS times at a first load, once at a later one (storeUsable()
+// comes back every minute).
+static TankAlarmStored loadStoredWithRetries(uint8_t store, TankAlarmStored (*readStore)()) {
+  const uint8_t attempts =
+      (gStored[store] == TANKALARM_STORED_UNREAD) ? 1 : TANKALARM_STORED_LOAD_ATTEMPTS;
+  TankAlarmStored found = TANKALARM_STORED_UNREAD;
+  for (uint8_t attempt = 0; attempt < attempts; ++attempt) {
+    if (attempt > 0) {
+      delay(TANKALARM_STORED_LOAD_RETRY_MS);
+    }
+    found = readStore();
+    if (found != TANKALARM_STORED_UNREAD) {
+      break;
+    }
+  }
+  storeNoteLoad(store, found);
+  return found;
+}
+
+// Once a minute, from loop(): tries again to read what a person set and was not read, and
+// writes the contact changes that waited for the contacts to read.
+static void serviceStoredFiles() {
+  storeUsable(STORE_HISTORY_SETTINGS);
+  storeUsable(STORE_CLIENT_CONFIGS);
+  storeUsable(STORE_CALIBRATION);
+  applyHeldContactChanges();
+}
+
+// Keeps a STOP or START that could not be recorded in the contacts (see gHeldOptOuts).
+static void holdOptOut(const char *value, bool email, bool optedOut) {
+  if (!value || value[0] == '\0') {
+    return;
+  }
+  HeldOptOut *slot = nullptr;
+  for (uint8_t i = 0; i < gHeldOptOutCount; ++i) {
+    HeldOptOut &held = gHeldOptOuts[i];
+    if (held.email == email &&
+        (email ? sameEmailAddress(held.value, value) : samePhoneNumber(held.value, value))) {
+      slot = &held;  // the newer word replaces the older one
+      break;
+    }
+  }
+  if (!slot) {
+    if (gHeldOptOutCount >= MAX_HELD_OPTOUTS) {
+      // Room for the newest: the oldest goes.
+      Serial.print(F("Opt-out change dropped, too many wait: "));
+      Serial.println(gHeldOptOuts[0].value);
+      addServerSerialLog("An opt-out change that waited for the contacts was dropped", "error", "storage");
+      memmove(&gHeldOptOuts[0], &gHeldOptOuts[1], sizeof(HeldOptOut) * (MAX_HELD_OPTOUTS - 1));
+      gHeldOptOutCount = MAX_HELD_OPTOUTS - 1;
+    }
+    slot = &gHeldOptOuts[gHeldOptOutCount++];
+  }
+  strlcpy(slot->value, value, sizeof(slot->value));
+  slot->email = email;
+  slot->optedOut = optedOut;
+  Serial.print(F("Opt-out change held in memory until the contacts read: "));
+  Serial.println(slot->value);
+  addServerSerialLog("Opt-out change held in memory: the stored contacts could not be read", "warn", "storage");
+}
+
+// What a held STOP or START says about a number or an address: 1 opted out, 0 opted in,
+// -1 nothing is held for it.
+static int8_t heldOptOut(const char *value, bool email) {
+  for (uint8_t i = 0; i < gHeldOptOutCount; ++i) {
+    const HeldOptOut &held = gHeldOptOuts[i];
+    if (held.email == email &&
+        (email ? sameEmailAddress(held.value, value) : samePhoneNumber(held.value, value))) {
+      return held.optedOut ? 1 : 0;
+    }
+  }
+  return -1;
+}
+
+// Keeps the contact list a viewer sent while the stored contacts could not be read: the
+// newest one only, as the viewer always sends its whole list.
+static void holdViewerContacts(const JsonDocument &note, double epoch) {
+  String body;
+  serializeJson(note, body);
+  const bool whole = (body.length() > 0 && body.length() == measureJson(note));
+  if (whole) {
+    gHeldViewerContacts = body;
+  }
+  if (!whole || gHeldViewerContacts.length() != body.length()) {
+    gHeldViewerContacts = String();
+    Serial.println(F("Viewer contacts dropped: the stored contacts could not be read, and no memory to hold the list"));
+    addServerSerialLog("Viewer contacts dropped: stored contacts not read, no memory to hold them", "error", "storage");
+    return;
+  }
+  gHeldViewerContactsEpoch = epoch;
+  Serial.println(F("Viewer contacts held in memory until the stored contacts read"));
+  addServerSerialLog("Viewer contacts held in memory: the stored contacts could not be read", "warn", "storage");
+}
+
+// Writes the contact changes that waited for the stored contacts to read: all held opt-out
+// changes in one save, then the viewer's list. Called once a minute.
+static void applyHeldContactChanges() {
+  if (gHeldOptOutCount == 0 && gHeldViewerContacts.length() == 0) {
+    return;
+  }
+  if (gHeldOptOutCount > 0) {
+    JsonDocument contactsDoc;
+    if (readContactsConfig(contactsDoc) == TANKALARM_STORED_UNREAD) {
+      return;  // they go on waiting
+    }
+    bool changed = false;
+    for (uint8_t i = 0; i < gHeldOptOutCount; ++i) {
+      const HeldOptOut &held = gHeldOptOuts[i];
+      if (held.email ? editEmailOptOutList(contactsDoc, held.value, held.optedOut)
+                     : editSmsOptOutList(contactsDoc, held.value, held.optedOut)) {
+        changed = true;
+      }
+    }
+    if (changed && storeContactsConfig(contactsDoc) == CONTACTS_NOT_KEPT) {
+      return;  // kept nowhere else: they go on waiting
+    }
+    gHeldOptOutCount = 0;
+    Serial.println(F("Opt-out changes that waited for the contacts are recorded"));
+    addServerSerialLog("Opt-out changes that waited for the contacts are recorded", "info", "storage");
+  }
+  if (gHeldViewerContacts.length() > 0) {
+    JsonDocument note;
+    const DeserializationError err = deserializeJson(note, gHeldViewerContacts);
+    if (err == DeserializationError::NoMemory) {
+      return;  // at the next pass
+    }
+    const double epoch = gHeldViewerContactsEpoch;
+    gHeldViewerContacts = String();
+    if (!err) {
+      handleViewerContacts(note, epoch);  // holds the list again if the contacts still do not read
+    }
+  }
+}
+
+// The answer to a request that needs the stored contacts while they cannot be read. JSON,
+// because the pages read every answer of the contacts API as JSON.
+static void respondContactsUnread(EthernetClient &client) {
+  respondJson(client,
+              String(F("{\"success\":false,\"saved\":false,\"error\":\"The stored contacts could not be read just now, so nothing was changed. Try again in a minute.\"}")),
+              503);
+}
+
+// The answer to an opt-out change from a page that was not recorded: the stored contacts
+// could not be read, or the changed list could not be kept (setSmsOptOut()).
+static void respondOptOutNotRecorded(EthernetClient &client) {
+  respondJson(client,
+              String(F("{\"success\":false,\"saved\":false,\"error\":\"The opt-out list was not changed: the stored contacts could not be read just now, or the change could not be saved. Try again in a minute.\"}")),
+              503);
+}
+
+// Reads the contacts: from the copy in memory when there is one, else from the file.
+// TANKALARM_STORED_READ: doc holds them. Any other answer leaves doc empty:
+//   NONE     nothing was saved yet; a save starts the file
+//   UNREAD   they are there and were not read this time. Nothing may be built on doc and
+//            saved: it would take the place of every contact and opt-out in the file.
+//   DAMAGED  the file was read whole and does not parse; a save moves it aside first
+static TankAlarmStored readContactsConfig(JsonDocument &doc) {
+#ifdef FILESYSTEM_AVAILABLE
+  if (gContactsCacheValid) {
+    const DeserializationError cacheErr = deserializeJson(doc, gContactsCache);
+    if (!cacheErr) {
+      return TANKALARM_STORED_READ;
+    }
+    doc.clear();
+    if (cacheErr == DeserializationError::NoMemory) {
+      // The copy in memory is the newest there is: the file is older when its last write
+      // failed. So no reading of the file in its place.
+      return TANKALARM_STORED_UNREAD;
+    }
+    gContactsCacheValid = false;  // a copy that does not parse is of no use
+    gContactsCache = String();
+  }
   #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
-    if (!mbedFS) return false;
-    return serverWriteFileAtomic("/fs/contacts_config.json",
-                                 output.c_str(), output.length());
+    if (!mbedFS) {
+      doc.clear();
+      return TANKALARM_STORED_NONE;  // no storage: nothing to read, and nothing to write over
+    }
+    loadStoreJson(STORE_CONTACTS, doc, 1, false);
+    return gStored[STORE_CONTACTS];
   #else
-    return tankalarm_littlefs_write_file_atomic(CONTACTS_CONFIG_PATH,
-            (const uint8_t *)output.c_str(), output.length());
+    if (!LittleFS.exists(CONTACTS_CONFIG_PATH)) {
+      doc.clear();
+      return TANKALARM_STORED_NONE;
+    }
+    File file = LittleFS.open(CONTACTS_CONFIG_PATH, "r");
+    if (!file) {
+      doc.clear();
+      return TANKALARM_STORED_UNREAD;
+    }
+    DeserializationError err = deserializeJson(doc, file);
+    file.close();
+    if (!err) {
+      return TANKALARM_STORED_READ;
+    }
+    doc.clear();
+    return (err == DeserializationError::NoMemory) ? TANKALARM_STORED_UNREAD : TANKALARM_STORED_DAMAGED;
   #endif
 #else
-  return false;
+  doc.clear();
+  return TANKALARM_STORED_NONE;
 #endif
+}
+
+// For the callers that only read: true when doc holds the contacts.
+static bool loadContactsConfig(JsonDocument &doc) {
+  return readContactsConfig(doc) == TANKALARM_STORED_READ;
+}
+
+// Keeps a contacts document: as the copy in memory, and in the file. CONTACTS_WRITTEN,
+// CONTACTS_IN_MEMORY (the write failed: lost at the next restart) or CONTACTS_NOT_KEPT.
+// A text that is not the whole document is neither kept nor written, and nothing is written
+// over contacts that were not read (the callers do not come here with those: readContactsConfig()).
+static uint8_t storeContactsConfig(const JsonDocument &doc) {
+#ifdef FILESYSTEM_AVAILABLE
+  if (doc.overflowed()) {
+    Serial.println(F("Contacts not saved: the document ran out of memory"));
+    return CONTACTS_NOT_KEPT;
+  }
+  String output;
+  serializeJson(doc, output);
+  if (output.length() == 0 || output.length() != measureJson(doc)) {
+    Serial.println(F("Contacts not saved: no memory for the whole text"));
+    return CONTACTS_NOT_KEPT;
+  }
+  if (!storeFits(STORE_CONTACTS, output.length())) {
+    return CONTACTS_NOT_KEPT;
+  }
+  #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
+    if (mbedFS && !storeMaySave(STORE_CONTACTS)) {
+      return CONTACTS_NOT_KEPT;
+    }
+  #endif
+
+  gContactsCache = output;
+  gContactsCacheValid = (gContactsCache.length() == output.length());
+  if (!gContactsCacheValid) {
+    gContactsCache = String();  // no memory for the copy: the file is read instead
+  }
+
+  bool written = false;
+  #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
+    if (mbedFS) {
+      written = serverWriteFileAtomic("/fs" CONTACTS_CONFIG_PATH, output.c_str(), output.length());
+      if (written) {
+        gStored[STORE_CONTACTS] = TANKALARM_STORED_READ;  // the file is what memory holds
+      }
+    }
+  #else
+    written = tankalarm_littlefs_write_file_atomic(CONTACTS_CONFIG_PATH,
+            (const uint8_t *)output.c_str(), output.length());
+  #endif
+  if (written) {
+    return CONTACTS_WRITTEN;
+  }
+  return gContactsCacheValid ? CONTACTS_IN_MEMORY : CONTACTS_NOT_KEPT;
+#else
+  (void)doc;
+  return CONTACTS_NOT_KEPT;
+#endif
+}
+
+// true when the contacts were written to flash.
+static bool saveContactsConfig(const JsonDocument &doc) {
+  return storeContactsConfig(doc) == CONTACTS_WRITTEN;
 }
 
 static void handleContactsGet(EthernetClient &client) {
   JsonDocument doc;
-  bool loaded = loadContactsConfig(doc);
+  const TankAlarmStored storedState = readContactsConfig(doc);
+  if (storedState == TANKALARM_STORED_UNREAD) {
+    // Empty lists would pass for "no contacts", and the page would save them back.
+    respondContactsUnread(client);
+    return;
+  }
+  bool loaded = (storedState == TANKALARM_STORED_READ);
   
   // Use existing arrays if loaded, otherwise create empty ones
   // Note: .to<JsonArray>() would overwrite existing data, so we use conditional creation
@@ -18842,7 +19716,14 @@ static void handleContactsPost(EthernetClient &client, const String &body) {
   // explicitly present but empty in the request still clears the list — intended.)
   // v2.2.3: `stored` hoisted out of the block — also used for the welcome-SMS diff below.
   JsonDocument stored;
-  bool haveStored = loadContactsConfig(stored);
+  const TankAlarmStored storedState = readContactsConfig(stored);
+  if (storedState == TANKALARM_STORED_UNREAD) {
+    // The lists this request does not send, and both opt-out lists, come from the stored
+    // contacts. Without them this save would empty those lists in the file.
+    respondContactsUnread(client);
+    return;
+  }
+  bool haveStored = (storedState == TANKALARM_STORED_READ);
   {
     const char *mergeKeys[5] = { "contacts", "dailyReportRecipients", "smsAlertRecipients", "emailAlertRecipients", "serverSmsRecipients" };
     for (uint8_t i = 0; i < 5; ++i) {
@@ -18894,12 +19775,19 @@ static void handleContactsPost(EthernetClient &client, const String &body) {
     doc["emailOptOut"].to<JsonArray>();
   }
 
-  String cachePayload;
-  serializeJson(doc, cachePayload);
-  gContactsCache = cachePayload;
-  gContactsCacheValid = true;
-
-  bool saved = saveContactsConfig(doc);
+  // storeContactsConfig() makes the text the copy in memory once it is known to be whole.
+  const uint8_t kept = storeContactsConfig(doc);
+  if (kept == CONTACTS_NOT_KEPT) {
+    respondJson(client,
+                String(F("{\"success\":false,\"saved\":false,\"error\":\"The contacts could not be saved: the list is too large, or memory is short.\"}")),
+                500);
+    return;
+  }
+  bool saved = (kept == CONTACTS_WRITTEN);
+  bool scheduleSaved = true;
+  // A report time that this page set and that did not reach the flash. It is saved again by
+  // every later save of this page, changed or not, and the answer says so until one goes through.
+  static bool scheduleUnsaved = false;
 
   // v2.2.3: welcome-text newly enrolled SMS recipients (diff of enrolled phone sets
   // before/after this save; also catches an enrolled contact whose number was edited).
@@ -18926,7 +19814,7 @@ static void handleContactsPost(EthernetClient &client, const String &body) {
       gConfig.dailyMinute = (uint8_t)minute;
       gConfig.dailyTzOffsetMinutes = (int16_t)tz;
       gConfig.dailyDstEnabled = dst;
-      saveConfig(gConfig);
+      scheduleUnsaved = true;
       scheduleNextDailyEmail();
       Serial.print(F("Daily report schedule updated: "));
       Serial.print(hour);
@@ -18937,11 +19825,25 @@ static void handleContactsPost(EthernetClient &client, const String &body) {
       Serial.println(dst ? F(" DST") : F(""));
     }
   }
+  // The schedule is part of the server's configuration, which saveConfig() does not save over
+  // one that could not be read (see gConfigUnread). It then holds until a restart, as it does
+  // when the save fails, and the answer says that not all of this is on the flash.
+  if (scheduleUnsaved) {
+    scheduleUnsaved = !saveConfig(gConfig);
+    scheduleSaved = !scheduleUnsaved;
+  }
 
   JsonDocument response;
   response["success"] = true;
-  response["message"] = saved ? "Contacts saved successfully" : "Contacts saved in memory; persistence unavailable";
-  response["saved"] = saved;
+  if (!saved) {
+    response["message"] = "Contacts saved in memory; persistence unavailable";
+  } else if (!scheduleSaved) {
+    response["message"] = "Contacts saved; the daily report time is in memory only";
+  } else {
+    response["message"] = "Contacts saved successfully";
+  }
+  // The page warns of a loss at the next restart when this is false.
+  response["saved"] = saved && scheduleSaved;
   
   String responseStr;
   serializeJson(response, responseStr);
@@ -18960,7 +19862,7 @@ static bool loadEmailFormat(JsonDocument &doc) {
 #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
   if (!mbedFS) return false;
   
-  FILE *file = fopen("/fs/email_format.json", "r");
+  FILE *file = tankalarm_posix_fopen_saved("/fs/email_format.json", "r");
   if (!file) {
     return false;
   }
@@ -19135,6 +20037,19 @@ static void handleServerSettingsPost(EthernetClient &client, const String &body)
   if (settings.isNull()) {
     respondStatus(client, 400, "Missing settings object");
     return;
+  }
+
+  // The archive switch is kept with the history settings. While those are there and were
+  // not read it cannot be set: saving it would put the initial values over the file. Asked
+  // before anything of this request is applied. storeUsable() first: a load that works now
+  // brings the stored switch.
+  {
+    JsonVariantConst archiveSwitch = settings["ftp"]["archiveHistory"];
+    if (!archiveSwitch.isNull() && !storeUsable(STORE_HISTORY_SETTINGS) &&
+        (archiveSwitch | true) != gHistorySettings.ftpArchiveEnabled) {
+      respondStatus(client, 503, "The stored history settings could not be read just now, so the archive switch cannot be changed and nothing was saved. Try again in a minute.");
+      return;
+    }
   }
     
   // Update Notecard Product UID (requires reinitialization)
@@ -19360,7 +20275,8 @@ static void handleServerSettingsPost(EthernetClient &client, const String &body)
     }
   }
 
-  if (!saveConfig(gConfig)) {
+  // These settings take the place of a saved configuration that could not be read.
+  if (!saveConfigOverUnread(gConfig)) {
     respondStatus(client, 500, "Failed to save settings to local storage");
     return;
   }
@@ -19473,16 +20389,34 @@ static void recalculateCalibration(SensorCalibration *cal) {
   int tempCount = 0;
   
   #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
-    FILE *file = fopen("/fs/calibration_log.txt", "r");
+    FILE *file = tankalarm_posix_fopen_stored("/fs/calibration_log.txt", "r");
     if (!file) {
+      if (mbedFS && errno != ENOENT) {
+        // The log is there and did not open. That is not a sensor without entries: the
+        // calibration in memory stays as it is, where "not calibrated" would be saved and
+        // sent to the client in its place.
+        posix_log_error("fopen", "/fs/calibration_log.txt");
+        Serial.println(F("Calibration log could not be read: the calibration is kept as it was"));
+        return;
+      }
       cal->hasLearnedCalibration = false;
       cal->hasTempCompensation = false;
       return;
     }
     
+    bool logUnread = false;  // a read failed, or there was no memory for a line
     char lineBuffer[256];
-    while (fgets(lineBuffer, sizeof(lineBuffer), file) != nullptr && totalCount < MAX_CALIBRATION_ENTRIES) {
+    // A read that failed ends the loop: what fgets() handed on then is a part of a line, and a
+    // file whose read failed is not read again (tankalarm_posix_file_size()). Read on, the log
+    // can stop the device (an assertion of LittleFS) or hand on bytes that are not its own.
+    while (fgets(lineBuffer, sizeof(lineBuffer), file) != nullptr && !ferror(file) &&
+           totalCount < MAX_CALIBRATION_ENTRIES) {
+      const size_t rawLen = strlen(lineBuffer);
       String line = String(lineBuffer);
+      if (line.length() != rawLen) {
+        logUnread = true;  // a String that got no memory is empty: not an empty line
+        break;
+      }
       line.trim();
       if (line.length() == 0) continue;
       
@@ -19490,13 +20424,18 @@ static void recalculateCalibration(SensorCalibration *cal) {
       int pos1 = line.indexOf('\t');
       if (pos1 < 0) continue;
       String uid = line.substring(0, pos1);
+      if (uid.length() != (unsigned int)pos1) {
+        logUnread = true;  // as above
+        break;
+      }
       
       int pos2 = line.indexOf('\t', pos1 + 1);
       if (pos2 < 0) continue;
-      int sensorIdx = line.substring(pos1 + 1, pos2).toInt();
+      char field[STORED_NUMBER_ROOM];  // one number of the line, read where it is (storedField())
+      int sensorIdx = atol(storedField(line, pos1 + 1, pos2, field, sizeof(field)));
       
       // Check if this entry matches our sensor
-      if (uid != String(cal->clientUid) || sensorIdx != cal->sensorIndex) continue;
+      if (!uid.equals(cal->clientUid) || sensorIdx != cal->sensorIndex) continue;
       
       int pos3 = line.indexOf('\t', pos2 + 1);
       if (pos3 < 0) continue;
@@ -19504,7 +20443,7 @@ static void recalculateCalibration(SensorCalibration *cal) {
       
       int pos4 = line.indexOf('\t', pos3 + 1);
       if (pos4 < 0) continue;
-      float sensorReading = line.substring(pos3 + 1, pos4).toFloat();
+      float sensorReading = (float)atof(storedField(line, pos3 + 1, pos4, field, sizeof(field)));
       
       int pos5 = line.indexOf('\t', pos4 + 1);
       float verifiedLevel = 0.0f;
@@ -19512,21 +20451,21 @@ static void recalculateCalibration(SensorCalibration *cal) {
       
       if (pos5 < 0) {
         // Old format without temperature
-        verifiedLevel = line.substring(pos4 + 1).toFloat();
+        verifiedLevel = (float)atof(storedField(line, pos4 + 1, -1, field, sizeof(field)));
       } else {
-        verifiedLevel = line.substring(pos4 + 1, pos5).toFloat();
+        verifiedLevel = (float)atof(storedField(line, pos4 + 1, pos5, field, sizeof(field)));
         // Check for temperature field
         int pos6 = line.indexOf('\t', pos5 + 1);
         if (pos6 < 0) {
           // Could be temp only or notes only (old format)
-          String remaining = line.substring(pos5 + 1);
-          float tempVal = remaining.toFloat();
-          if (tempVal != 0.0f || remaining.startsWith("0") || remaining.startsWith("-")) {
+          const char *remaining = storedField(line, pos5 + 1, -1, field, sizeof(field));
+          float tempVal = (float)atof(remaining);
+          if (tempVal != 0.0f || remaining[0] == '0' || remaining[0] == '-') {
             temperature = tempVal;
           }
         } else {
           // New format with temperature and notes
-          temperature = line.substring(pos5 + 1, pos6).toFloat();
+          temperature = (float)atof(storedField(line, pos5 + 1, pos6, field, sizeof(field)));
         }
       }
       
@@ -19544,7 +20483,16 @@ static void recalculateCalibration(SensorCalibration *cal) {
       }
     }
     
+    // A read error ends fgets() like the end of the file does: only ferror() tells them apart.
+    if (ferror(file)) {
+      logUnread = true;
+    }
     fclose(file);
+    if (logUnread) {
+      // A fit from a part of the sensor's points is not its calibration.
+      Serial.println(F("Calibration log was not read whole: the calibration is kept as it was"));
+      return;
+    }
   #else
     if (!LittleFS.exists(CALIBRATION_LOG_PATH)) {
       cal->hasLearnedCalibration = false;
@@ -19848,115 +20796,203 @@ static void redispatchConfigWithCalibration(const char *clientUid) {
   dispatchClientConfig(clientUid, doc.as<JsonVariantConst>());
 }
 
-static void saveCalibrationEntry(const char *clientUid, uint8_t sensorIndex, double timestamp, 
+// Appends the entry to the calibration log, then has the sensor's calibration fitted again from
+// the log (recalculateCalibration(), which does not say whether it could read the log).
+// false when the append did not report success (nothing is then fitted, saved or sent to the
+// client): the caller says so, where it used to answer "saved" for an entry that was dropped.
+// After a close that reported an error the entry can be in the log all the same, and entering it
+// again then stores it twice: the caller's answer asks to look at the log first.
+static bool saveCalibrationEntry(const char *clientUid, uint8_t sensorIndex, double timestamp,
                                   float sensorReading, float verifiedLevelInches, float temperatureF, const char *notes) {
 #ifdef FILESYSTEM_AVAILABLE
   // Format: clientUid\tsensorIndex\ttimestamp\tsensorReading\tverifiedLevel\ttemperatureF\tnotes
-  char entry[256];
-  snprintf(entry, sizeof(entry), "%s\t%d\t%.0f\t%.2f\t%.2f\t%.1f\t%s\n",
-           clientUid, sensorIndex, timestamp, sensorReading, verifiedLevelInches, 
-           temperatureF, notes ? notes : "");
+  // One line per entry, whatever the notes hold: they go in as one line of text, cut so that the
+  // whole entry and its newline fit (TankAlarm_CalibrationLog.h).
+  char entry[CALIBRATION_LOG_LINE_MAX];
+  calibrationLogFormatEntry(entry, sizeof(entry), clientUid, sensorIndex, timestamp,
+                            sensorReading, verifiedLevelInches, temperatureF, notes);
   
   #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
-    FILE *file = fopen("/fs/calibration_log.txt", "a");
+    // A log left only in its .tmp goes back in place first: a new log beside it would leave the
+    // .tmp to be removed at the next start, with the entries it holds.
+    bool appended = false;
+    FILE *file = nullptr;
+    if (tankalarm_posix_put_tmp_in_place("/fs/calibration_log.txt", "/fs/calibration_log.txt.tmp")) {
+      file = fopen("/fs/calibration_log.txt", "a");
+    }
     if (file) {
-      fputs(entry, file);
-      fclose(file);
+      const bool written = fputs(entry, file) >= 0;
+      // The entry reaches the flash in fclose(): only when that returns 0 is it known to be in
+      // the log.
+      appended = (fclose(file) == 0) && written;
     }
   #else
+    bool appended = false;
     File file = LittleFS.open(CALIBRATION_LOG_PATH, "a");
     if (file) {
-      file.print(entry);
+      appended = file.print(entry) == strlen(entry);
       file.close();
     }
   #endif
+  if (!appended) {
+    Serial.println(F("Calibration entry could not be written to the log"));
+    return false;
+  }
   
   // Update calibration for this sensor
   SensorCalibration *cal = findOrCreateSensorCalibration(clientUid, sensorIndex);
   if (cal) {
     // recalculateCalibration will read the file and update entryCount
     recalculateCalibration(cal);
-    saveCalibrationData();
+    if (!saveCalibrationData()) {
+      // The entry is in the log, so the answer stays "saved", and what the fit made of the log is
+      // in memory. Only the saved figures are behind: a restart reads the earlier ones, and they
+      // stay until another entry for this sensor is fitted and saved.
+      Serial.println(F("Calibration figures could not be saved; the entry itself is in the log"));
+    }
     // Push the freshly fitted coefficients to the client so its locally-computed level matches
     // the server (P1-5). Only worth a config round-trip once we actually have a calibration.
     if (cal->hasLearnedCalibration) {
       redispatchConfigWithCalibration(clientUid);
     }
   }
+  return true;
+#else
+  return false;  // no file system: there is no log to add the entry to
 #endif
 }
 
+// Loads the stored calibrations, and takes down what was found (kServerStores). While they
+// are there and do not read, memory holds none of them, nothing saves over them, no point is
+// added and no calibration reset, and the load is tried again once a minute and when a
+// person's request needs them.
 static void loadCalibrationData() {
+  const TankAlarmStored found = loadStoredWithRetries(STORE_CALIBRATION, readCalibrationData);
+  if (found == TANKALARM_STORED_UNREAD) {
+    return;  // said by storeNoteLoad()
+  }
+  Serial.print(F("Loaded "));
+  Serial.print(gSensorCalibrationCount);
+  Serial.println(F(" sensor calibration records"));
+}
+
+// Reads the stored calibrations into memory:
+//   NONE     none were saved yet (or there is no storage)
+//   READ     memory holds every record of the file
+//   UNREAD   the file is there and was not read whole: it did not open, a read failed, or
+//            there was no memory for a line. Memory then holds none of it.
+//   DAMAGED  it was read whole, and no line of it is a record
+static TankAlarmStored readCalibrationData() {
   gSensorCalibrationCount = 0;
   
 #ifdef FILESYSTEM_AVAILABLE
   #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
-    FILE *file = fopen("/fs/calibration_data.txt", "r");
-    if (!file) return;
+    if (!mbedFS) {
+      return TANKALARM_STORED_NONE;
+    }
+    FILE *file = tankalarm_posix_fopen_stored("/fs/calibration_data.txt", "r");
+    if (!file) {
+      if (errno == ENOENT) {
+        return TANKALARM_STORED_NONE;  // neither the file nor its .tmp
+      }
+      posix_log_error("fopen", "/fs/calibration_data.txt");
+      return TANKALARM_STORED_UNREAD;
+    }
+    bool unread = false;     // no memory for a line: the line is in the file all the same
+    uint16_t linesSeen = 0;  // lines that are not empty
     
     char lineBuffer[384];
-    while (fgets(lineBuffer, sizeof(lineBuffer), file) != nullptr && gSensorCalibrationCount < MAX_CALIBRATION_SENSORS) {
+    // A read that failed ends the loop: what fgets() handed on then is a part of a line, and a
+    // file whose read failed is not read again (tankalarm_posix_file_size()). The file then
+    // counts as not read (below).
+    while (fgets(lineBuffer, sizeof(lineBuffer), file) != nullptr && !ferror(file) &&
+           gSensorCalibrationCount < MAX_CALIBRATION_SENSORS) {
+      const size_t rawLen = strlen(lineBuffer);
       String line = String(lineBuffer);
+      if (line.length() != rawLen) {
+        unread = true;  // a String that got no memory is empty: not an empty line
+        break;
+      }
       line.trim();
       if (line.length() == 0) continue;
+      linesSeen++;
       
       // Parse: clientUid\tsensorIndex\tslope\toffset\trSquared\tentryCount\thasCalibration\tlastEpoch\ttempCoef\thasTempComp\ttempEntryCount
       SensorCalibration &cal = gSensorCalibrations[gSensorCalibrationCount];
       memset(&cal, 0, sizeof(SensorCalibration));
+      char field[STORED_NUMBER_ROOM];  // one number of the line, read where it is (storedField())
       
       int pos1 = line.indexOf('\t');
       if (pos1 < 0) continue;
+      const String uidField = line.substring(0, pos1);
+      if (uidField.length() != (unsigned int)pos1) {
+        unread = true;  // as above
+        break;
+      }
       // validate the complete field before it is copied: a truncated overlong id must not pass
-      if (!isValidClientUid(line.substring(0, pos1).c_str())) continue;
-      strlcpy(cal.clientUid, line.substring(0, pos1).c_str(), sizeof(cal.clientUid));
+      if (!isValidClientUid(uidField.c_str())) continue;
+      strlcpy(cal.clientUid, uidField.c_str(), sizeof(cal.clientUid));
       
       int pos2 = line.indexOf('\t', pos1 + 1);
       if (pos2 < 0) continue;
-      cal.sensorIndex = line.substring(pos1 + 1, pos2).toInt();
+      cal.sensorIndex = atol(storedField(line, pos1 + 1, pos2, field, sizeof(field)));
       
       int pos3 = line.indexOf('\t', pos2 + 1);
       if (pos3 < 0) continue;
-      cal.learnedSlope = line.substring(pos2 + 1, pos3).toFloat();
+      cal.learnedSlope = (float)atof(storedField(line, pos2 + 1, pos3, field, sizeof(field)));
       
       int pos4 = line.indexOf('\t', pos3 + 1);
       if (pos4 < 0) continue;
-      cal.learnedOffset = line.substring(pos3 + 1, pos4).toFloat();
+      cal.learnedOffset = (float)atof(storedField(line, pos3 + 1, pos4, field, sizeof(field)));
       
       int pos5 = line.indexOf('\t', pos4 + 1);
       if (pos5 < 0) continue;
-      cal.rSquared = line.substring(pos4 + 1, pos5).toFloat();
+      cal.rSquared = (float)atof(storedField(line, pos4 + 1, pos5, field, sizeof(field)));
       
       int pos6 = line.indexOf('\t', pos5 + 1);
       if (pos6 < 0) continue;
-      cal.entryCount = line.substring(pos5 + 1, pos6).toInt();
+      cal.entryCount = atol(storedField(line, pos5 + 1, pos6, field, sizeof(field)));
       
       int pos7 = line.indexOf('\t', pos6 + 1);
       if (pos7 < 0) continue;
-      cal.hasLearnedCalibration = line.substring(pos6 + 1, pos7).toInt() == 1;
+      cal.hasLearnedCalibration = atol(storedField(line, pos6 + 1, pos7, field, sizeof(field))) == 1;
       
       int pos8 = line.indexOf('\t', pos7 + 1);
       if (pos8 < 0) continue;
-      cal.lastCalibrationEpoch = atof(line.substring(pos7 + 1, pos8).c_str());
+      cal.lastCalibrationEpoch = atof(storedField(line, pos7 + 1, pos8, field, sizeof(field)));
       
       int pos9 = line.indexOf('\t', pos8 + 1);
       if (pos9 < 0) continue;
-      cal.learnedTempCoef = line.substring(pos8 + 1, pos9).toFloat();
+      cal.learnedTempCoef = (float)atof(storedField(line, pos8 + 1, pos9, field, sizeof(field)));
       
       int pos10 = line.indexOf('\t', pos9 + 1);
       if (pos10 < 0) continue;
-      cal.hasTempCompensation = line.substring(pos9 + 1, pos10).toInt() == 1;
+      cal.hasTempCompensation = atol(storedField(line, pos9 + 1, pos10, field, sizeof(field))) == 1;
       
-      cal.tempEntryCount = line.substring(pos10 + 1).toInt();
+      cal.tempEntryCount = atol(storedField(line, pos10 + 1, -1, field, sizeof(field)));
       
       gSensorCalibrationCount++;
     }
     
+    // A read error ends fgets() like the end of the file does: only ferror() tells them apart.
+    if (ferror(file)) {
+      unread = true;
+    }
     fclose(file);
+    if (unread) {
+      gSensorCalibrationCount = 0;  // a part of the calibrations is not a set to work on
+      Serial.println(F("Calibration data was not read whole"));
+      return TANKALARM_STORED_UNREAD;
+    }
+    if (linesSeen > 0 && gSensorCalibrationCount == 0) {
+      return TANKALARM_STORED_DAMAGED;
+    }
+    return TANKALARM_STORED_READ;
   #else
-    if (!LittleFS.exists("/calibration_data.txt")) return;
+    if (!LittleFS.exists("/calibration_data.txt")) return TANKALARM_STORED_NONE;
     
     File file = LittleFS.open("/calibration_data.txt", "r");
-    if (!file) return;
+    if (!file) return TANKALARM_STORED_UNREAD;
     
     while (file.available() && gSensorCalibrationCount < MAX_CALIBRATION_SENSORS) {
       String line = file.readStringUntil('\n');
@@ -20015,20 +21051,27 @@ static void loadCalibrationData() {
     }
     
     file.close();
+    return TANKALARM_STORED_READ;
   #endif
+#else
+  return TANKALARM_STORED_NONE;
 #endif
-  
-  Serial.print(F("Loaded "));
-  Serial.print(gSensorCalibrationCount);
-  Serial.println(F(" sensor calibration records"));
 }
 
-static void saveCalibrationData() {
+// false when the calibration figures did not reach the file: a restart would then read the ones
+// that were saved before.
+static bool saveCalibrationData() {
 #ifdef FILESYSTEM_AVAILABLE
   #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
+    // Not over calibrations that are there and were not read: memory holds none of them
+    // then (readCalibrationData()). A damaged file is moved aside first.
+    if (mbedFS && !storeMaySave(STORE_CALIBRATION)) {
+      return false;
+    }
     // Accumulate into String, then atomic write (~80 bytes/line)
     String output;
     output.reserve(gSensorCalibrationCount * 100);
+    size_t expectedLen = 0;  // what output holds when every += had its memory
     for (uint8_t i = 0; i < gSensorCalibrationCount; ++i) {
       SensorCalibration &cal = gSensorCalibrations[i];
       // Format: uid\tsensorIndex\tslope\toffset\trSquared\tentryCount\thasLearned\tlastEpoch\ttempCoef\thasTempComp\ttempEntryCount
@@ -20039,13 +21082,25 @@ static void saveCalibrationData() {
                cal.lastCalibrationEpoch, cal.learnedTempCoef,
                cal.hasTempCompensation ? 1 : 0, cal.tempEntryCount);
       output += line;
+      expectedLen += strlen(line);
     }
-    serverWriteFileAtomic("/fs/calibration_data.txt",
-                          output.c_str(), output.length());
+    // Written only when it is whole: a String that could not grow holds a part of the lines,
+    // and that part would take the place of all of them.
+    if (output.length() != expectedLen) {
+      Serial.println(F("Calibration data not saved: no memory for the whole text"));
+      return false;
+    }
+    if (!serverWriteFileAtomic("/fs/calibration_data.txt",
+                               expectedLen ? output.c_str() : "", expectedLen)) {
+      return false;
+    }
+    gStored[STORE_CALIBRATION] = TANKALARM_STORED_READ;  // the file is what memory holds
+    return true;
   #else
     // LittleFS branch: accumulate into String, then atomic write
     String output;
     output.reserve(gSensorCalibrationCount * 100);
+    size_t expectedLen = 0;  // what output holds when every += had its memory
     for (uint8_t i = 0; i < gSensorCalibrationCount; ++i) {
       SensorCalibration &cal = gSensorCalibrations[i];
       char line[128];
@@ -20055,10 +21110,17 @@ static void saveCalibrationData() {
                cal.lastCalibrationEpoch, cal.learnedTempCoef,
                cal.hasTempCompensation ? 1 : 0, cal.tempEntryCount);
       output += line;
+      expectedLen += strlen(line);
     }
-    tankalarm_littlefs_write_file_atomic("/calibration_data.txt",
-            (const uint8_t *)output.c_str(), output.length());
+    if (output.length() != expectedLen) {  // a part of the lines is not the file (see above)
+      Serial.println(F("Calibration data not saved: no memory for the whole text"));
+      return false;
+    }
+    return tankalarm_littlefs_write_file_atomic("/calibration_data.txt",
+            (const uint8_t *)(expectedLen ? output.c_str() : ""), expectedLen);
   #endif
+#else
+  return false;
 #endif
 }
 
@@ -20102,11 +21164,23 @@ static void handleCalibrationGet(EthernetClient &client) {
   
 #ifdef FILESYSTEM_AVAILABLE
   #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
-    FILE *file = fopen("/fs/calibration_log.txt", "r");
+    // The page shows this log to tell whether an entry was saved (the answer to a POST whose save
+    // could not be confirmed asks for that check), and this open can be the file system's next
+    // call after that POST's close, which failed: LittleFS can then show it the log as it was one
+    // entry earlier (see "A file left only in its .tmp" in TankAlarm_Platform.h). A look that goes
+    // through uses that up, so the folder is looked at first, and once more where that look fails:
+    // the open would then follow a call that failed in its turn. Nothing that is read here is
+    // written back, so what the looks answer is not used further.
+    if (tankalarm_posix_path_state("/fs/calibration_log.txt") == -1) {
+      (void)tankalarm_posix_path_state("/fs/calibration_log.txt");
+    }
+    FILE *file = tankalarm_posix_fopen_saved("/fs/calibration_log.txt", "r");
     if (file) {
       char lineBuffer[256];
       int count = 0;
-      while (fgets(lineBuffer, sizeof(lineBuffer), file) != nullptr && count < 50) {
+      // A read that failed ends the loop: what it handed on is a part of a line, and a file
+      // whose read failed is not read again (tankalarm_posix_file_size()).
+      while (fgets(lineBuffer, sizeof(lineBuffer), file) != nullptr && !ferror(file) && count < 50) {
         String line = String(lineBuffer);
         line.trim();
         if (line.length() == 0) continue;
@@ -20267,6 +21341,13 @@ static void handleCalibrationPost(EthernetClient &client, const String &body) {
   if (!requireValidPin(client, pinValue)) {
     return;
   }
+
+  // While the stored calibrations are there and were not read, memory holds none of them:
+  // what this request saves would be the calibration of one sensor in the place of all.
+  if (!storeUsable(STORE_CALIBRATION)) {
+    respondStatus(client, 503, F("The stored calibrations could not be read just now, so nothing was changed. Try again in a minute."));
+    return;
+  }
   
   const char *clientUid = doc["clientUid"].as<const char *>();
   if (!clientUid || strlen(clientUid) == 0) {
@@ -20325,8 +21406,17 @@ static void handleCalibrationPost(EthernetClient &client, const String &body) {
   }
   
   double timestamp = doc["timestamp"].as<double>();
-  if (timestamp <= 0.0) {
+  // No time, or a finite one of 0 or less, means now. Minus infinity (-1e999 in the JSON reads as
+  // that) is no time at all and goes on to the check below, like NaN and plus infinity.
+  if (isfinite(timestamp) && timestamp <= 0.0) {
     timestamp = currentEpoch();
+  }
+  // An entry's time is an epoch second that fits in 32 bits, as GET /api/calibration hands it on.
+  // A later one would also make the entry too long for its line in the log
+  // (TankAlarm_CalibrationLog.h), and NaN or infinity is no time at all.
+  if (!isfinite(timestamp) || timestamp > CALIBRATION_TIMESTAMP_MAX) {
+    respondStatus(client, 400, F("Invalid timestamp (epoch seconds, at most 4294967295)"));
+    return;
   }
   
   const char *notes = doc["notes"].as<const char *>();
@@ -20358,8 +21448,15 @@ static void handleCalibrationPost(EthernetClient &client, const String &body) {
     Serial.println(F("NWS temperature data unavailable (API error)"));
   }
   
-  // Save the calibration entry with temperature
-  saveCalibrationEntry(clientUid, sensorIndex, timestamp, sensorReading, verifiedLevelInches, temperatureF, notes);
+  // Save the calibration entry with temperature. An entry that did not reach the log is not
+  // answered as saved: nothing was fitted from it, and the reading would be gone unnoticed.
+  // (After a close that reported an error it can be in the log all the same: hence the advice.
+  // A plain text, not F(): that one is made into a String first, which needs memory, and an open
+  // that found none is one way here.)
+  if (!saveCalibrationEntry(clientUid, sensorIndex, timestamp, sensorReading, verifiedLevelInches, temperatureF, notes)) {
+    respondStatus(client, 500, "Calibration entry not saved, or its save could not be confirmed. Reload the page and check the log before entering it again.");
+    return;
+  }
   
   Serial.print(F("Calibration entry added for "));
   Serial.print(clientUid);
@@ -20403,6 +21500,13 @@ static void handleCalibrationDelete(EthernetClient &client, const String &body) 
   if (!requireValidPin(client, pinValue)) {
     return;
   }
+
+  // While the stored calibrations are there and were not read, memory holds none of them:
+  // what this request saves would be the calibration of one sensor in the place of all.
+  if (!storeUsable(STORE_CALIBRATION)) {
+    respondStatus(client, 503, F("The stored calibrations could not be read just now, so nothing was changed. Try again in a minute."));
+    return;
+  }
   
   const char *clientUid = doc["clientUid"].as<const char *>();
   if (!clientUid || strlen(clientUid) == 0) {
@@ -20427,30 +21531,17 @@ static void handleCalibrationDelete(EthernetClient &client, const String &body) 
   Serial.print(F(" sensor "));
   Serial.println(sensorIndex);
   
-  // Find and reset the SensorCalibration entry
-  bool foundCalibration = false;
+  // Find the SensorCalibration entry. It is reset further down, once the sensor's entries are out
+  // of the log: a reset that left them there would be undone by the next fit from the log.
+  int calIdx = -1;
   for (uint8_t i = 0; i < gSensorCalibrationCount; ++i) {
     if (strcmp(gSensorCalibrations[i].clientUid, clientUid) == 0 && 
         gSensorCalibrations[i].sensorIndex == sensorIndex) {
-      // Reset calibration fields but keep identity
-      gSensorCalibrations[i].learnedSlope = 0.0f;
-      gSensorCalibrations[i].learnedOffset = 0.0f;
-      gSensorCalibrations[i].learnedTempCoef = 0.0f;
-      gSensorCalibrations[i].hasLearnedCalibration = false;
-      gSensorCalibrations[i].hasTempCompensation = false;
-      gSensorCalibrations[i].entryCount = 0;
-      gSensorCalibrations[i].tempEntryCount = 0;
-      gSensorCalibrations[i].rSquared = 0.0f;
-      gSensorCalibrations[i].lastCalibrationEpoch = 0.0;
-      gSensorCalibrations[i].minSensorMa = 0.0f;
-      gSensorCalibrations[i].maxSensorMa = 0.0f;
-      gSensorCalibrations[i].minLevelInches = 0.0f;
-      gSensorCalibrations[i].maxLevelInches = 0.0f;
-      foundCalibration = true;
-      Serial.println(F("SensorCalibration entry reset"));
+      calIdx = i;
       break;
     }
   }
+  const bool foundCalibration = (calIdx >= 0);
 
   // A pair with neither a live sensor record nor calibration data is unknown: nothing to reset,
   // and the calibration log is not rewritten for it.
@@ -20467,56 +21558,114 @@ static void handleCalibrationDelete(EthernetClient &client, const String &body) 
   #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
     // Read all entries, filter, then rewrite
     std::vector<String> keepEntries;
-    
-    FILE *file = fopen("/fs/calibration_log.txt", "r");
+    unsigned int keepBytes = 0;  // the kept lines as they go back into the log, a newline after each
+    // No log at all is nothing to remove. A log that is there and did not open, or that was read
+    // in part, is not rewritten: the part not read would be dropped from it.
+    bool logUnread = false;
+    // A String that gets no memory is empty, and says nothing. A line that came out empty would be
+    // skipped as a blank one and so dropped from the log, and a field that did would leave in the
+    // log an entry that was to go: every copy made here is measured against what it was made from.
+    // (The copies the vector makes of the kept lines when it grows are not: a line lost there
+    // shows in the length of the rewrite below, and nothing is written.)
+    bool noMemory = false;
+
+    // The log is read here to be written back, so the folder is looked at before the log is
+    // opened. Right after a call that failed, LittleFS can show the next call the folder as it was
+    // one change earlier (see "A file left only in its .tmp" in TankAlarm_Platform.h): an open
+    // would then read the log as it was before its last entry was added, with no error, and the
+    // rewrite would drop that entry. The look uses that up, whatever it answers. (This request,
+    // asked again right after a 500, can be that next call.) Where the look fails too, nothing is
+    // opened.
+    FILE *file = nullptr;
+    if (tankalarm_posix_path_state("/fs/calibration_log.txt") == -1) {
+      logUnread = true;
+    } else {
+      file = tankalarm_posix_fopen_saved("/fs/calibration_log.txt", "r");
+      if (!file) {
+        logUnread = (errno != ENOENT);
+      }
+    }
     if (file) {
       char lineBuffer[256];
-      while (fgets(lineBuffer, sizeof(lineBuffer), file) != nullptr) {
+      // A read that failed ends the loop: what it handed on is a part of a line, and a file
+      // whose read failed is not read again (tankalarm_posix_file_size()).
+      while (fgets(lineBuffer, sizeof(lineBuffer), file) != nullptr && !ferror(file)) {
         String line = String(lineBuffer);
+        if (line.length() != strlen(lineBuffer)) {
+          noMemory = true;
+          break;
+        }
         line.trim();
         if (line.length() == 0) continue;
         
-        // Parse clientUid and sensorIndex from entry
+        // Parse clientUid and sensorIndex from entry. A line without the two fields is kept.
+        bool remove = false;
         int pos1 = line.indexOf('\t');
-        if (pos1 < 0) {
-          keepEntries.push_back(line);
-          continue;
+        int pos2 = (pos1 < 0) ? -1 : line.indexOf('\t', pos1 + 1);
+        if (pos2 >= 0) {
+          String entryUid = line.substring(0, pos1);
+          String entrySensor = line.substring(pos1 + 1, pos2);
+          if (entryUid.length() != (unsigned int)pos1 ||
+              entrySensor.length() != (unsigned int)(pos2 - pos1 - 1)) {
+            noMemory = true;
+            break;
+          }
+          // Check if this entry matches the sensor to delete
+          remove = entryUid.equals(clientUid) && entrySensor.toInt() == (int)sensorIndex;
         }
-        String entryUid = line.substring(0, pos1);
-        
-        int pos2 = line.indexOf('\t', pos1 + 1);
-        if (pos2 < 0) {
-          keepEntries.push_back(line);
-          continue;
-        }
-        int entrySensor = line.substring(pos1 + 1, pos2).toInt();
-        
-        // Check if this entry matches the sensor to delete
-        if (entryUid == String(clientUid) && entrySensor == (int)sensorIndex) {
+        if (remove) {
           removedCount++;
-        } else {
-          keepEntries.push_back(line);
+          continue;
         }
+        keepEntries.push_back(line);
+        if (keepEntries.back().length() != line.length()) {
+          noMemory = true;
+          break;
+        }
+        keepBytes += line.length() + 1;
       }
+      logUnread = (ferror(file) != 0);
       fclose(file);
+    }
+    if (noMemory) {
+      Serial.println(F("No memory to read the calibration log; calibration not reset"));
+      // (This function's 500 answers are plain texts, not F(): that one is made into a String
+      // first, which needs memory too.)
+      respondStatus(client, 500, "Not enough memory to read the calibration log; calibration not reset");
+      return;
+    }
+    if (logUnread) {
+      Serial.println(F("Calibration log could not be read; calibration not reset"));
+      respondStatus(client, 500, "Failed to read the calibration log; calibration not reset");
+      return;
     }
     
     // Rewrite the file without the deleted entries — atomic write
     if (removedCount > 0) {
       String output;
-      output.reserve(keepEntries.size() * 128);
+      output.reserve(keepBytes);
       for (size_t i = 0; i < keepEntries.size(); i++) {
         output += keepEntries[i];
         output += '\n';
       }
+      // A String that could not grow leaves out what was added to it: such a text is not the log
+      // without the sensor's entries, and is not written.
+      if (output.length() != keepBytes) {
+        Serial.println(F("No memory to rewrite the calibration log; calibration not reset"));
+        respondStatus(client, 500, "Not enough memory to rewrite the calibration log; calibration not reset");
+        return;
+      }
       if (!serverWriteFileAtomic("/fs/calibration_log.txt",
                                  output.c_str(), output.length())) {
-        Serial.println(F("Failed to rewrite calibration log"));
-      } else {
-        Serial.print(F("Removed "));
-        Serial.print(removedCount);
-        Serial.println(F(" calibration log entries"));
+        // The entries are still in the log, and nothing was reset: answering "removed" would
+        // leave them to bring the old calibration back at the next fit.
+        Serial.println(F("Failed to rewrite calibration log; calibration not reset"));
+        respondStatus(client, 500, "Failed to rewrite the calibration log; calibration not reset");
+        return;
       }
+      Serial.print(F("Removed "));
+      Serial.print(removedCount);
+      Serial.println(F(" calibration log entries"));
     }
   #else
     // LittleFS implementation
@@ -20563,19 +21712,46 @@ static void handleCalibrationDelete(EthernetClient &client, const String &body) 
         }
         if (!tankalarm_littlefs_write_file_atomic(CALIBRATION_LOG_PATH,
                 (const uint8_t *)output.c_str(), output.length())) {
-          Serial.println(F("Failed to rewrite calibration log"));
-        } else {
-          Serial.print(F("Removed "));
-          Serial.print(removedCount);
-          Serial.println(F(" calibration log entries"));
+          Serial.println(F("Failed to rewrite calibration log; calibration not reset"));
+          respondStatus(client, 500, "Failed to rewrite the calibration log; calibration not reset");
+          return;
         }
+        Serial.print(F("Removed "));
+        Serial.print(removedCount);
+        Serial.println(F(" calibration log entries"));
       }
     }
   #endif
 #endif
   
-  // Save updated calibration data
-  saveCalibrationData();
+  // The log no longer holds the sensor's entries (or never did): reset the calibration fields
+  // but keep identity. (The build that is not for Mbed does not tell a log that it could not
+  // open or read from one that holds no such entries.)
+  if (foundCalibration) {
+    SensorCalibration &cal = gSensorCalibrations[calIdx];
+    cal.learnedSlope = 0.0f;
+    cal.learnedOffset = 0.0f;
+    cal.learnedTempCoef = 0.0f;
+    cal.hasLearnedCalibration = false;
+    cal.hasTempCompensation = false;
+    cal.entryCount = 0;
+    cal.tempEntryCount = 0;
+    cal.rSquared = 0.0f;
+    cal.lastCalibrationEpoch = 0.0;
+    cal.minSensorMa = 0.0f;
+    cal.maxSensorMa = 0.0f;
+    cal.minLevelInches = 0.0f;
+    cal.maxLevelInches = 0.0f;
+    Serial.println(F("SensorCalibration entry reset"));
+  }
+
+  // Save the reset. Where that fails it holds only until a restart, which reads the figures saved
+  // before: the caller is told, and can ask again. Without an entry nothing was reset, and there
+  // is nothing to save.
+  if (foundCalibration && !saveCalibrationData()) {
+    respondStatus(client, 500, "Calibration reset, but saving it failed; it may come back after a restart");
+    return;
+  }
   
   String responseMsg = F("Calibration reset for sensor ");
   responseMsg += String(sensorIndex);
