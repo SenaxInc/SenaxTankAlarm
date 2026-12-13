@@ -17,6 +17,7 @@
 #include <unistd.h>
 
 #include <map>
+#include <string>
 
 #include <ArduinoJson.h>
 
@@ -5032,6 +5033,92 @@ static void testNoteTime() {
   CHECK(!isTime(0.0));
 }
 
+// A daily report that reaches the server twice (the review's eighteenth round): the server knows
+// a report that brought a day by the hash of its body (reportHash()), among the last
+// REPORTS_TAKEN_MAX (ReportsTaken).
+static uint32_t fnvOf(const std::string &text) {
+  uint32_t h = 2166136261u;
+  for (unsigned char c : text) {
+    h ^= c;
+    h *= 16777619u;
+  }
+  return h;
+}
+static void testReportsTaken() {
+  // FNV-1a of the JSON that ArduinoJson writes of the body: "{}" for an empty one, a known value.
+  JsonDocument empty;
+  empty.to<JsonObject>();
+  CHECK(reportHash(empty.as<JsonVariantConst>()) == 0x5465b825u);
+  // The same body, read from two notes, has the same hash; it is that of its text as written.
+  const char *kBody =
+      "{\"c\":\"dev:860000000000001\",\"s\":\"Silas\",\"t\":0,\"p\":0,\"v\":12.84,"
+      "\"solar\":{\"bv\":12.84,\"panel\":{\"seen\":1440,\"sun\":266,\"vMax\":19.2,\"wMax\":54.9}},"
+      "\"sensors\":[{\"k\":0,\"l\":41.5}]}";
+  JsonDocument first;
+  JsonDocument second;
+  CHECK(deserializeJson(first, kBody) == DeserializationError::Ok);
+  CHECK(deserializeJson(second, kBody) == DeserializationError::Ok);
+  const uint32_t hash = reportHash(first.as<JsonVariantConst>());
+  CHECK(reportHash(second.as<JsonVariantConst>()) == hash);
+  std::string text;
+  serializeJson(first, text);
+  CHECK(hash == fnvOf(text));
+  // A body that differs in anything has another: a figure of the day, the client, the time, a
+  // reading of another part of the report, a value's type.
+  const char *kOthers[] = {"sun", "c", "t", "v", "l", "seen"};
+  for (const char *what : kOthers) {
+    JsonDocument other;
+    CHECK(deserializeJson(other, kBody) == DeserializationError::Ok);
+    if (strcmp(what, "sun") == 0) other["solar"]["panel"]["sun"] = 267;
+    if (strcmp(what, "c") == 0) other["c"] = "dev:860000000000002";
+    if (strcmp(what, "t") == 0) other["t"] = 1796371200UL;
+    if (strcmp(what, "v") == 0) other["v"] = 12.85;
+    if (strcmp(what, "l") == 0) other["sensors"][0]["l"] = 41.6;
+    if (strcmp(what, "seen") == 0) other["solar"]["panel"]["seen"] = "1440";
+    CHECK(reportHash(other.as<JsonVariantConst>()) != hash);
+  }
+
+  // Zeroed, as the server's global is, the list is empty: no hash is in it, 0 neither.
+  ReportsTaken taken;
+  memset(&taken, 0, sizeof(taken));
+  CHECK(!taken.has(0) && !taken.has(hash) && !taken.has(0xFFFFFFFFu));
+  taken.add(hash);
+  CHECK(taken.has(hash) && !taken.has(0));
+  // It keeps the last REPORTS_TAKEN_MAX: one more has the oldest give way, then the next oldest.
+  taken.clear();
+  CHECK(!taken.has(hash));
+  for (uint32_t i = 0; i < REPORTS_TAKEN_MAX; ++i) {
+    taken.add(1000u + i);
+  }
+  for (uint32_t i = 0; i < REPORTS_TAKEN_MAX; ++i) {
+    CHECK(taken.has(1000u + i));
+  }
+  for (uint32_t more = 0; more < 2u * REPORTS_TAKEN_MAX + 3u; ++more) {
+    taken.add(5000u + more);
+    // Held: the last REPORTS_TAKEN_MAX added, and nothing older.
+    uint32_t heldCount = 0;
+    for (uint32_t i = 0; i < REPORTS_TAKEN_MAX; ++i) {
+      heldCount += taken.has(1000u + i) ? 1u : 0u;
+    }
+    for (uint32_t j = 0; j <= more; ++j) {
+      heldCount += taken.has(5000u + j) ? 1u : 0u;
+    }
+    CHECK(heldCount == REPORTS_TAKEN_MAX);
+    CHECK(taken.has(5000u + more));
+    if (more < REPORTS_TAKEN_MAX) {
+      CHECK(!taken.has(1000u + more));
+      CHECK(more + 1 == REPORTS_TAKEN_MAX || taken.has(1000u + more + 1));
+    } else {
+      CHECK(!taken.has(5000u + more - REPORTS_TAKEN_MAX));
+      CHECK(taken.has(5000u + more - REPORTS_TAKEN_MAX + 1));
+    }
+  }
+  // A hash of 0 is one like any other.
+  taken.clear();
+  taken.add(0);
+  CHECK(taken.has(0) && !taken.has(1));
+}
+
 static void testFreshAndLastHeard() {
   ClientPanel panel;
   memset(&panel, 0, sizeof(panel));
@@ -8148,6 +8235,7 @@ int main() {
   testReadClientLineWithoutMemory();
   testClientLinesWhole();
   testNoteTime();
+  testReportsTaken();
   testFreshAndLastHeard();
   testArrival();
   testArrivalsWait();
