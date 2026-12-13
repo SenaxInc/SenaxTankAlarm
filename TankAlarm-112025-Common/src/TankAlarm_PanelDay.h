@@ -4759,12 +4759,17 @@ inline void describeVerdictAlert(const ClientPanel &panel, uint8_t verdict, cons
                        "and check the label figures in the client's settings.",
                        site, said, work);
   } else if (verdict == VERDICT_SMALL) {
-    char cut[128];
+    // Days without their start (SHAPE_CUT) show only that the client's polls did not cover the
+    // sunrise: a client with no power then (its battery flat overnight, its load cut at the low
+    // voltage disconnect) and one that had power and could not read the charger (its link down)
+    // send the same profile. So the words say what the readings show, and name the battery only as
+    // what may be at fault if the client had no power.
+    char cut[144];  // 141 characters at the most
     cut[0] = '\0';
     if (reading.cutDays > 0) {
       snprintf(cut, sizeof(cut),
-               " On %u of those days the client had no power when the sun came up, so the battery may also no "
-               "longer hold a night's worth.",
+               " On %u of those days the client's readings missed the sunrise: if it had no power then, the battery "
+               "may also no longer hold a night's worth.",
                (unsigned)reading.cutDays);
     }
     // The panel's best half hour, while a day read gives one, named as weak's words name it

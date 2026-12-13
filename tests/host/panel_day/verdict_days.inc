@@ -894,8 +894,8 @@ static void testHeldSmallTexts() {
   describeVerdictAlert(wideCut, VERDICT_SMALL, kLongestSite, -360, alert, sizeof(alert));
   CHECK(strstr(alert, "on most days of a week, and too few days since have shown it filling. It took everything") !=
         nullptr);
-  CHECK(strstr(alert, "On 2 of those days the client had no power") != nullptr);
-  CHECK(strlen(alert) == 574 && strlen(alert) < VERDICT_ALERT_TEXT_MAX && plainAscii(alert));
+  CHECK(strstr(alert, "On 2 of those days the client's readings missed the sunrise") != nullptr);
+  CHECK(strlen(alert) == 592 && strlen(alert) < VERDICT_ALERT_TEXT_MAX && plainAscii(alert));
   // ... and on the site page.
   JsonDocument doc;
   CHECK(writeStatus(wideDrop, doc.to<JsonObject>(), -360));
