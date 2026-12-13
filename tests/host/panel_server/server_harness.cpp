@@ -183,11 +183,15 @@ static void stringsWork() {
 }
 // The Notecard: a note.add of an email is taken (and the email counted as sent), refused with an
 // error, not answered at all, or taken with its answer lost on the way back (CARD_LOST: the email
-// goes out, and the sketch hears nothing of it).
+// goes out, and the sketch hears nothing of it). hub.get and card.version, which the server asks
+// for its own device UID (learnServerUid()), give gHubDevice and gVersionDevice, where they answer
+// without an error: an empty one is a Notecard that gives none.
 struct J {
   std::string text;
   std::string file;
   std::string err;
+  std::string name;    // a request's: "note.add", "hub.get", ...
+  std::string device;  // a response's "device"
   J *body = nullptr;
 };
 enum CardReply { CARD_OK, CARD_ERR, CARD_SILENT, CARD_LOST };
@@ -199,6 +203,8 @@ static int gParsesToFail = 0;
 static int gFileAddsToFail = 0;  // the next so many JAddStringToObject() have no memory for what they add
 static int gBodyAddsToFail = 0;  // the next so many JAddItemToObject() have none for the item's name
 static int gNotesMisfiled = 0;   // requests the Notecard took without an error that are no email: no file, or no body
+static std::string gHubDevice, gVersionDevice;  // what hub.get and card.version give as "device"
+static int gUidLookups = 0;                      // hub.get and card.version requests
 static int gLiveJ = 0;  // requests, bodies and responses that were made and not freed
 static void JDelete(J *j) {
   if (j == nullptr) return;
@@ -236,16 +242,22 @@ static void JAddItemToObject(J *j, const char *, J *item) {
   j->body = item;
 }
 static J *JGetObjectItem(const J *j, const char *key) { return strcmp(key, "body") == 0 ? j->body : nullptr; }
-static const char *JGetString(J *j, const char *key) { return strcmp(key, "err") == 0 ? j->err.c_str() : ""; }
+static const char *JGetString(J *j, const char *key) {
+  if (strcmp(key, "err") == 0) return j->err.c_str();
+  if (strcmp(key, "device") == 0) return j->device.c_str();
+  return "";
+}
 static void stampSchemaVersion(J *) {}
 struct NotecardStub {
-  J *newRequest(const char *) {
+  J *newRequest(const char *name) {
     if (gNewRequestsToFail > 0) {
       --gNewRequestsToFail;
       return nullptr;
     }
     ++gLiveJ;
-    return new J;
+    J *req = new J;
+    req->name = name;
+    return req;
   }
   // The request is the Notecard's from here, whatever becomes of it.
   J *requestAndResponse(J *req) {
@@ -258,7 +270,12 @@ struct NotecardStub {
     }
     ++gCardRequests;
     const bool taken = reply == CARD_OK || reply == CARD_LOST;
-    if (taken && req->file == "email.qo" && req->body != nullptr) {
+    const std::string name = req->name;
+    const bool lookup = name == "hub.get" || name == "card.version";
+    gUidLookups += lookup;
+    if (lookup) {
+      // Asked, not a note: nothing is added to the Notecard.
+    } else if (taken && req->file == "email.qo" && req->body != nullptr) {
       PlainJsonDocument note;  // the harness's own memory, not the lifted code's
       if (deserializeJson(note, req->body->text) == DeserializationError::Ok) {
         Email email;
@@ -281,7 +298,13 @@ struct NotecardStub {
     }
     ++gLiveJ;
     J *rsp = new J;
-    if (reply == CARD_ERR) rsp->err = "card is busy {io}";
+    if (reply == CARD_ERR) {
+      rsp->err = "card is busy {io}";
+    } else if (name == "hub.get") {
+      rsp->device = gHubDevice;
+    } else if (name == "card.version") {
+      rsp->device = gVersionDevice;
+    }
     return rsp;
   }
   void deleteResponse(J *rsp) { JDelete(rsp); }
@@ -650,6 +673,9 @@ static void freshServer() {
   gCardRefusing.clear();
   gCardRequests = 0;
   strcpy(gServerUid, kServerUid);
+  gHubDevice = kServerUid;
+  gVersionDevice = kServerUid;
+  gUidLookups = 0;
   gNewRequestsToFail = 0;
   gParsesToFail = 0;
   gFileAddsToFail = 0;
@@ -2799,11 +2825,6 @@ static void testOwedAlertKeepsItsId() {
   CHECK(panelOf(kSilas).saidAt == kDay0 + 9UL * kDaySec && panelOf(kSilas).dropAt == kDay0 + 8UL * kDaySec);
   CHECK(gEmails.size() == 2 && gEmails[0].id == want && gEmails[1].id == want);
 
-  // A server whose Notecard gave no id: "server" in its place.
-  freshServer();
-  gServerUid[0] = '\0';
-  dropBegins(kSilas, "Silas");
-  CHECK(gEmails.size() == 1 && gEmails[0].id == "server-drop-dev:860000000000001-" + day8);
   // The longest ids the server keeps, of 47 characters each, and a day's end of 10 digits: the id
   // has them whole, 111 characters.
   freshServer();
@@ -2813,6 +2834,92 @@ static void testOwedAlertKeepsItsId() {
   dropBegins(longest, "Silas");
   CHECK(gEmails.size() == 1 && gEmails[0].id == std::string(gServerUid) + "-drop-" + longest + "-" + day8);
   CHECK(gEmails.size() == 1 && gEmails[0].id.size() == 111);
+}
+
+// Round 25: the email's id names this server by its Notecard's device UID (hub.get's "device",
+// else card.version's). A start whose Notecard gave none, one that was slow to start, say, would
+// have had "server" in its place: a try after a restart that knew the UID would then have another
+// id than the tries before it (or the other way round), and the bridge would send the email twice.
+// Now the Notecard is asked again at each try while the server has no UID (learnServerUid()), and
+// the email waits for it, as one that was not sent.
+static void testOwedAlertWaitsForServerUid() {
+  const std::string day8 = std::to_string((unsigned long)(kDay0 + 8UL * kDaySec));
+  const std::string want = std::string(kServerUid) + "-drop-dev:860000000000001-" + day8;
+  const char *const waits =
+      "Solar panel alert for dev:860000000000001 waits for this server's device UID, trying again in 5 minutes\n";
+  // The review's case: both tries reach the Notecard and their answers are lost, and the start
+  // after the restart got no UID from its Notecard.
+  freshServer();
+  gMillis = 500000;
+  for (int d = 0; d < 7; ++d) dailyReport(kSilas, "Silas", kDay0 + (uint32_t)d * kDaySec, 829);
+  dailyReport(kSilas, "Silas", kDay0 + 7UL * kDaySec, 266);
+  gCardReplies = {CARD_LOST, CARD_LOST};
+  dailyReport(kSilas, "Silas", kDay0 + 8UL * kDaySec, 250);
+  CHECK(gEmails.size() == 2 && gEmails[0].id == want && gEmails[1].id == want);
+  CHECK(panelOf(kSilas).owed == panelday::OWED_DROP && gUidLookups == 0);
+  restartServer({kSilas});
+  gServerUid[0] = '\0';
+  gHubDevice.clear();
+  gVersionDevice.clear();
+  gCardRequests = 0;
+  gMillis = 300000;
+  retryOwedPanelAlerts();
+  // Not tried: the Notecard was asked for its UID, by hub.get and then by card.version, and gave
+  // none. The email is still owed, in the file too.
+  CHECK(gEmails.size() == 2 && gCardRequests == 2 && gUidLookups == 2 && gServerUid[0] == '\0');
+  CHECK(panelOf(kSilas).owed == panelday::OWED_DROP);
+  CHECK(fileText().rfind(kSilasHead + "1," + day8 + ",", 0) == 0);
+  CHECK(gSerial.find(waits) != std::string::npos);
+  // As after a refusal, no pass for 5 minutes.
+  gMillis += 299999;
+  retryOwedPanelAlerts();
+  CHECK(gCardRequests == 2 && gEmails.size() == 2);
+  // The Notecard gives its UID now: the server keeps it, and the email goes with the id of the
+  // tries before the restart.
+  gHubDevice = kServerUid;
+  gMillis += 1;
+  retryOwedPanelAlerts();
+  CHECK(gEmails.size() == 3 && gEmails[2].id == want && panelOf(kSilas).owed == 0);
+  CHECK(strcmp(gServerUid, kServerUid) == 0 && gUidLookups == 3 && gCardRequests == 4);
+  CHECK(fileText().rfind(kSilasHead + "0,", 0) == 0);
+  // Known from then on: another client's email asks for no UID.
+  dropBegins("dev:2", "");
+  CHECK(gEmails.size() == 4 && gEmails[3].id == std::string(kServerUid) + "-drop-dev:2-" + day8);
+  CHECK(gUidLookups == 3 && gCardRequests == 5);
+
+  // At a client's report: the email that the report begins waits too, with the try's time its own.
+  // Two clients owe; a pass tries the first, which waits, and the second waits for the next pass.
+  freshServer();
+  gServerUid[0] = '\0';
+  gHubDevice.clear();
+  gVersionDevice.clear();
+  gMillis = 1000000;
+  dropBegins(kSilas, "Silas");
+  CHECK(gEmails.empty() && gUidLookups == 2 && gCardRequests == 2 && panelOf(kSilas).owed == panelday::OWED_DROP);
+  CHECK(findPanelClient(kSilas) != nullptr && findPanelClient(kSilas)->alertTryMillis == 1000000);
+  CHECK(gSerial.find(waits) != std::string::npos);
+  dropBegins("dev:2", "");
+  CHECK(gEmails.empty() && gUidLookups == 4 && panelOf("dev:2").owed == panelday::OWED_DROP);
+  gMillis += 300000;
+  retryOwedPanelAlerts();
+  CHECK(gEmails.empty() && gUidLookups == 6 && gCardRequests == 6);
+  // hub.get fails, and card.version gives the UID: it is kept, and the next pass, which begins
+  // with the client after the one that waited, sends both.
+  gVersionDevice = kServerUid;
+  gCardReplies = {CARD_ERR};
+  gMillis += 300000;
+  retryOwedPanelAlerts();
+  CHECK(strcmp(gServerUid, kServerUid) == 0 && gUidLookups == 8);
+  CHECK(gEmails.size() == 2 && panelOf(kSilas).owed == 0 && panelOf("dev:2").owed == 0);
+  CHECK(gEmails.size() == 2 && gEmails[0].id == std::string(kServerUid) + "-drop-dev:2-" + day8);
+  CHECK(gEmails.size() == 2 && gEmails[1].id == want);
+  // A Notecard that does not answer the lookup at all: the email waits as well.
+  freshServer();
+  gServerUid[0] = '\0';
+  gCardReplies = {CARD_SILENT, CARD_SILENT};
+  dropBegins(kSilas, "Silas");
+  CHECK(gEmails.empty() && gUidLookups == 2 && gServerUid[0] == '\0' && panelOf(kSilas).owed == panelday::OWED_DROP);
+  CHECK(gLiveJ == 0);
 }
 
 // An owed email is tried again by its own last try (the thirteenth review). Before, every try,
@@ -8028,6 +8135,7 @@ int main() {
   testDroppingOut();
   testOwedAlertEmail();
   testOwedAlertKeepsItsId();
+  testOwedAlertWaitsForServerUid();
   testOwedAlertOwnTime();
   testContactsRead();
   testEmailAlertResult();

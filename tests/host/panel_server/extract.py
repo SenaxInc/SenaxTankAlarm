@@ -76,6 +76,7 @@ assert LOOSE or stores.count('{ "/fs" PANEL_DAYS_PATH,            "panel days", 
 parts.append(stores)
 parts.append('static void storeNoteLoad(uint8_t store, TankAlarmStored found);\n'
              'static bool storeMaySave(uint8_t store);\n'
+             'static bool learnServerUid();\n'
              'static bool loadStoreJson(uint8_t store, JsonDocument &doc, uint8_t attempts, bool wantArray);\n'
              'static TankAlarmStored readContactsConfig(JsonDocument &doc);\n')
 protos = between('static const char *panelSiteName(const char *clientUid);\n', 'static void retryPanelDaysLoad();\n', True)
@@ -93,7 +94,8 @@ parts.append(between('#ifndef MAX_EMAIL_ALERT_RECIPIENTS\n', '#endif\n', True))
 for name in ['isValidClientUid', 'findClientMetadata', 'findOrCreateClientMetadata', 'findPanelClient',
              'findOrCreatePanelClient', 'removePanelClient', 'panelSiteName', 'notePanelDay', 'holdPanelArrival',
              'takePanelArrival', 'sendOwedPanelAlerts',
-             'retryOwedPanelAlerts', 'notePanelAlarm', 'panelSaidOtherwiseSince', 'addPanelsToDailyEmail',
+             'learnServerUid', 'retryOwedPanelAlerts', 'notePanelAlarm', 'panelSaidOtherwiseSince',
+             'addPanelsToDailyEmail',
              'savePanelDays',
              'savePanelDaysIfDirty',
              'readPanelDays', 'settlePanelDays', 'loadPanelDays', 'retryPanelDaysLoad', 'storeNoteLoad', 'storeMaySave',
@@ -101,6 +103,10 @@ for name in ['isValidClientUid', 'findClientMetadata', 'findOrCreateClientMetada
              'emailListHas', 'addToEmailList', 'sendEmailAlert', 'addPanelStatus', 'addPanelsToClientList',
              'addEpochSeconds']:  # (master's, since PR 345: the list's configurations give their times with it)
     parts.append(function(name))
+
+# The start asks the Notecard for the server's device UID through learnServerUid(), the function
+# that sendOwedPanelAlerts() asks again with while the server has none.
+assert LOOSE or function('initializeNotecard').count('\n  learnServerUid();\n') == 1
 
 # setup() takes up the file of panel days, once.
 start = '  loadPanelDays();  // Each client\'s solar panel days\n'

@@ -3027,6 +3027,7 @@ static double loadServerHeartbeatEpoch();
 static bool saveServerHeartbeatEpoch(double epoch);
 static void printHardwareRequirements();
 static void initializeNotecard();
+static bool learnServerUid();
 static void ensureTimeSync();
 static double currentEpoch();
 static void scheduleNextDailyEmail();
@@ -9614,6 +9615,47 @@ static void printHardwareRequirements() {
   Serial.println(F("-----------------------------"));
 }
 
+// The Notecard's device UID, which is the server's (gServerUid): from hub.get's "device", else from
+// card.version's. A UID already known stays where the Notecard gives none. True when the server
+// has a UID. initializeNotecard() asks at the start; sendOwedPanelAlerts() asks again while the
+// server has none (a Notecard that was slow to start, say), as the id of the email it sends has to
+// name the server the same way at every try, also after a restart.
+static bool learnServerUid() {
+  // Retrieve the Notecard device UID via hub.get (returns "device" field)
+  J *req = notecard.newRequest("hub.get");
+  if (req) {
+    J *rsp = notecard.requestAndResponse(req);
+    if (rsp) {
+      const char *err = JGetString(rsp, "err");
+      if (err && err[0] != '\0') {
+        Serial.print(F("WARNING: hub.get failed: "));
+        Serial.println(err);
+      }
+      const char *uid = JGetString(rsp, "device");
+      if (uid && uid[0] != '\0') {
+        strlcpy(gServerUid, uid, sizeof(gServerUid));
+      }
+      notecard.deleteResponse(rsp);
+    }
+  }
+
+  // Fallback: try card.version if hub.get didn't return a device UID
+  if (gServerUid[0] == '\0') {
+    req = notecard.newRequest("card.version");
+    if (req) {
+      J *rsp = notecard.requestAndResponse(req);
+      if (rsp) {
+        const char *uid = JGetString(rsp, "device");
+        if (uid && uid[0] != '\0') {
+          strlcpy(gServerUid, uid, sizeof(gServerUid));
+        }
+        notecard.deleteResponse(rsp);
+      }
+    }
+  }
+  return gServerUid[0] != '\0';
+}
+
 static void initializeNotecard() {
 #ifdef DEBUG_MODE
   notecard.setDebugOutputStream(Serial);
@@ -9659,38 +9701,7 @@ static void initializeNotecard() {
     }
   }
 
-  // Retrieve the Notecard device UID via hub.get (returns "device" field)
-  req = notecard.newRequest("hub.get");
-  if (req) {
-    J *rsp = notecard.requestAndResponse(req);
-    if (rsp) {
-      const char *err = JGetString(rsp, "err");
-      if (err && err[0] != '\0') {
-        Serial.print(F("WARNING: hub.get failed: "));
-        Serial.println(err);
-      }
-      const char *uid = JGetString(rsp, "device");
-      if (uid && uid[0] != '\0') {
-        strlcpy(gServerUid, uid, sizeof(gServerUid));
-      }
-      notecard.deleteResponse(rsp);
-    }
-  }
-
-  // Fallback: try card.version if hub.get didn't return a device UID
-  if (gServerUid[0] == '\0') {
-    req = notecard.newRequest("card.version");
-    if (req) {
-      J *rsp = notecard.requestAndResponse(req);
-      if (rsp) {
-        const char *uid = JGetString(rsp, "device");
-        if (uid && uid[0] != '\0') {
-          strlcpy(gServerUid, uid, sizeof(gServerUid));
-        }
-        notecard.deleteResponse(rsp);
-      }
-    }
-  }
+  learnServerUid();
 
   Serial.print(F("Server Device UID: "));
   Serial.println(gServerUid[0] != '\0' ? gServerUid : "(not available)");
@@ -15045,17 +15056,30 @@ static bool sendOwedPanelAlerts(PanelClient &client, const char *siteName) {
   if ((client.panel.owed & panelday::OWED_DROP) == 0) {
     return false;
   }
+  // The id below names this server by its Notecard's device UID. While the server has none (its
+  // Notecard gave none at the start), the Notecard is asked again, and the email waits for it as
+  // one that was not sent: with a stand-in for the UID, a try after a restart that has the UID
+  // would have another id, and the bridge would send the email again.
+  if (gServerUid[0] == '\0' && !learnServerUid()) {
+    client.alertTryMillis = millis();
+    Serial.print(F("Solar panel alert for "));
+    Serial.print(client.clientUid);
+    Serial.print(F(" waits for this server's device UID, trying again in "));
+    Serial.print(PANEL_ALERT_RETRY_MS / 60000UL);
+    Serial.println(F(" minutes"));
+    return false;
+  }
   const char *site = (siteName && siteName[0] != '\0') ? siteName : panelSiteName(client.clientUid);
   char message[panelday::DROP_ALERT_TEXT_MAX];
   panelday::describeDropAlert(client.panel, site[0] != '\0' ? site : client.clientUid, message, sizeof(message));
-  // One message id for every try at this email, also after a restart: the day that began the
-  // dropping out is in the file of panel days (ClientPanel::dropAt). A try whose note the Notecard
-  // took, when no answer came back, leaves the email owed, and the bridge sends the next try's
-  // note only when it has not seen its id (in the 6 hours that it keeps one). With an id made
-  // anew at each try it would send the email again.
+  // One message id for every try at this email, also after a restart: the server's UID, the
+  // client's, and the day that began the dropping out, which is in the file of panel days
+  // (ClientPanel::dropAt). A try whose note the Notecard took, when no answer came back, leaves the
+  // email owed, and the bridge sends the next try's note only when it has not seen its id (in the
+  // 6 hours that it keeps one). With an id made anew at each try it would send the email again.
   char messageId[sizeof(gServerUid) + sizeof(client.clientUid) + 18];
-  snprintf(messageId, sizeof(messageId), "%s-drop-%s-%u", gServerUid[0] != '\0' ? gServerUid : "server",
-           client.clientUid, (unsigned)client.panel.dropAt);
+  snprintf(messageId, sizeof(messageId), "%s-drop-%s-%u", gServerUid, client.clientUid,
+           (unsigned)client.panel.dropAt);
   bool failed = false;
   sendEmailAlert("TankAlarm Solar Panel", message, nullptr, &failed, messageId);
   client.alertTryMillis = millis();
