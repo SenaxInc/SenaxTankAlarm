@@ -585,5 +585,38 @@ reader.append('// What SolarManager::readRegisters() makes of the four registers
               'static bool readerTakes(const uint16_t realtimeRegs[4], SolarData &nextData) {\n'
               '  bool success = true;\n  {\n' + block + '  }\n  return success;\n}\n')
 
+# The clock (currentEpoch()) across the wrap of millis(): its globals and its functions go into a
+# namespace of their own with the Opta's 32-bit "long", beside client_harness.cpp's stand-ins there
+# for millis() and the Notecard (testClockPastTheWrap()). The time since the sync is set to
+# nothing by a sync, added to by keepClock() alone, and read by currentEpoch() and
+# ensureTimeSync(), which look first: nothing else of the sketch touches it.
+clock_globals = between('static unsigned long gLastConfigCheckMillis = 0;\n', 'static double gLastSyncedEpoch = 0.0;')
+for line in ['static unsigned long gClockLookMillis = 0;\n', 'static uint64_t gSinceSyncMs = 0;\n']:
+    once(clock_globals, line, 'the clock\'s globals')
+assert code.count('gSinceSyncMs') == 5, code.count('gSinceSyncMs')  # defined, a sync, keepClock(), two reads
+assert code.count('gClockLookMillis') == 4, code.count('gClockLookMillis')  # defined, a sync, two in keepClock()
+assert code.count('gLastSyncedEpoch = ') == 2, code.count('gLastSyncedEpoch = ')  # defined, a sync
+once(function('syncTimeFromNotecard'), '    gLastSyncedEpoch = time;\n    gClockLookMillis = millis();\n'
+                                       '    gSinceSyncMs = 0;\n', 'syncTimeFromNotecard()')
+assert function('keepClock').count('gSinceSyncMs') == 1 and function('keepClock').count('gClockLookMillis') == 2
+for name in ['currentEpoch', 'ensureTimeSync']:
+    body = '\n'.join(l for l in function(name).split('\n') if not l.lstrip().startswith('//'))
+    assert body.count('keepClock();') == 1 and body.index('keepClock();') < body.index('gSinceSyncMs'), name
+# keepClock() is called there, in loop(), and nowhere else: the prototype, the definition, three calls.
+assert code.count('keepClock()') == 5, code.count('keepClock()')
+# loop() looks at the clock first of all in every pass, in every power state: right after it takes
+# the time, before anything that can end the pass.
+loop_code = '\n'.join(line for line in function('loop').split('\n') if not line.lstrip().startswith('//'))
+once(loop_code, '  unsigned long now = millis();\n  keepClock();\n', 'loop()')
+look_head = loop_code[:loop_code.index('  keepClock();\n')]
+for word in ['return', 'gPowerState', 'ensureTimeSync', 'currentEpoch']:
+    assert word not in look_head, (word, 'in loop() before its look at the clock')
+parts.append('// The clock, in a namespace of its own (client_harness.cpp, testClockPastTheWrap()).\n'
+             'namespace clockcase {\n#define long int\n' + clock_globals + '\n'
+             + function('syncTimeFromNotecard') + '\n' + function('keepClock') + '\n' + function('currentEpoch') + '\n'
+             + function('ensureTimeSync') + '\n'
+             + '// What loop() does first in every pass (above).\nstatic void loopLook() {\n  keepClock();\n}\n'
+             + '#undef long\n}  // namespace clockcase\n')
+
 open(out_path, 'w', encoding='utf-8').write('\n'.join(reader + parts))
 print('lifted', len(parts), 'parts of the sketch and', len(reader), 'of the solar reader')

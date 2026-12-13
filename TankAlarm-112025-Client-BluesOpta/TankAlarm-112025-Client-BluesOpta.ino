@@ -546,14 +546,14 @@ enum PowerState : uint8_t {
 #endif
 
 // Awaiting-config inbound poll interval (grid mode, software poll only)
-// Used when monitorCount == 0 — device is unconfigured and needs to receive
-// its first config from the server as quickly as possible.
+// Used while awaitingConfiguration() (no monitors and no solar charger): the device is
+// unconfigured and needs to receive its first config from the server as quickly as possible.
 #ifndef AWAITING_CONFIG_INBOUND_INTERVAL_MS
 #define AWAITING_CONFIG_INBOUND_INTERVAL_MS  60000UL  // 1 minute
 #endif
 
 // Awaiting-config Notecard inbound interval (solar/periodic mode only)
-// Overrides SOLAR_INBOUND_INTERVAL_MINUTES when monitorCount == 0 so the
+// Overrides SOLAR_INBOUND_INTERVAL_MINUTES while awaitingConfiguration() so the
 // Notecard wakes to check for inbound notes more aggressively during provisioning.
 // Restores to SOLAR_INBOUND_INTERVAL_MINUTES automatically once config arrives
 // (configureNotecardHubMode() is called by applyConfigUpdate).
@@ -1108,6 +1108,16 @@ static bool isSolarOnlyActive() {
   return gConfig.solarOnlyConfig.enabled || gSolarOnlyBatteryFailed;
 }
 
+// Whether the client awaits its configuration: it has nothing to watch, no monitor and no solar
+// charger. Only then does it register itself at its start and every 6 hours, and ask for its
+// configuration as often as AWAITING_CONFIG_INBOUND_INTERVAL_MS and
+// AWAITING_CONFIG_SOLAR_INBOUND_MINUTES say, not slowed in ECO or LOW_POWER. A client with a
+// solar charger and no monitor is configured: it polls the charger, watches its panel, sends its
+// daily report with the solar block, and asks for notes as a configured client does.
+static bool awaitingConfiguration() {
+  return gConfig.monitorCount == 0 && !gConfig.solarCharger.enabled;
+}
+
 // Power conservation state machine
 static PowerState gPowerState = POWER_STATE_NORMAL;
 static PowerState gPreviousPowerState = POWER_STATE_NORMAL;
@@ -1131,7 +1141,15 @@ static char gDeviceUID[48] = {0};
 static unsigned long gLastTelemetryMillis = 0;
 static unsigned long gLastHeartbeatMillis = 0;
 static unsigned long gLastConfigCheckMillis = 0;
-static unsigned long gLastTimeSyncMillis = 0;
+// The clock (currentEpoch()): the Notecard's time at the last sync, and the time since that sync,
+// which keepClock() adds up from millis() at every look. millis() wraps every 49.7 days, and a
+// client in CRITICAL_HIBERNATE does not sync (loop() skips ensureTimeSync() there), so the time
+// since the sync is kept in 64 bits: loop() looks at the start of every pass, far more often than
+// once in 49.7 days, so no wrap is lost. (The time since the sync taken as millis() less its
+// value at the sync, in 32 bits, lost 49.7 days at each wrap: a panel_ok sent after one was dated
+// before the panel_dark that it ends.)
+static unsigned long gClockLookMillis = 0;
+static uint64_t gSinceSyncMs = 0;
 static double gLastSyncedEpoch = 0.0;
 static double gNextDailyReportEpoch = 0.0;
 
@@ -1390,6 +1408,7 @@ static uint8_t resolveCurrentLoopI2cAddress(uint8_t preferredAddress);
 static void initializeNotecard();
 static void configureNotecardHubMode();
 static void syncTimeFromNotecard();
+static void keepClock();
 static double currentEpoch();
 static void scheduleNextDailyReport();
 static void checkForFirmwareUpdate();
@@ -2138,9 +2157,11 @@ void setup() {
   // instead of waiting for the first sample interval (default 30 min).
   // Solar-only clients with monitors configured skip this to avoid
   // wasting power on brownout reboots — they rely on the loop interval.
-  // However, unconfigured solar-only clients (monitorCount == 0) DO send
+  // However, unconfigured solar-only clients (awaitingConfiguration()) DO send
   // a registration note at boot because there is no other way for the
-  // server to discover them and push an initial configuration.
+  // server to discover them and push an initial configuration. A client with a
+  // solar charger and no monitors sends neither: it is configured, and its daily
+  // report and alarms come from the charger.
 #ifdef TANKALARM_WATCHDOG_AVAILABLE
   // Reset watchdog before boot telemetry — the Notecard I2C transaction
   // inside publishNote() can block for up to 30 s, which combined with
@@ -2158,7 +2179,7 @@ void setup() {
       sampleMonitors();
     }
     // Solar clients with monitors rely on loop sample interval
-  } else {
+  } else if (awaitingConfiguration()) {
     // No monitors configured — send a lightweight registration note
     // so the server discovers this device and can push a config to it.
     // This is safe for solar-only clients: the registration payload is
@@ -2217,6 +2238,8 @@ void loop() {
 #endif
 
   unsigned long now = millis();
+  // The clock counts every wrap of millis(), in CRITICAL_HIBERNATE too (gSinceSyncMs).
+  keepClock();
 
   logSolarHardwareTestHeartbeat(now);
 
@@ -2455,7 +2478,7 @@ void loop() {
       gLastTelemetryMillis = now;
       if (gConfig.monitorCount > 0) {
         sampleMonitors();
-      } else if (now - gLastHeartbeatMillis >= HEALTH_TELEMETRY_INTERVAL_MS) {
+      } else if (awaitingConfiguration() && now - gLastHeartbeatMillis >= HEALTH_TELEMETRY_INTERVAL_MS) {
         // No monitors configured — send infrequent heartbeat (every 6h)
         // so the server knows this device is still online and awaiting configuration.
         gLastHeartbeatMillis = now;
@@ -2466,10 +2489,10 @@ void loop() {
 
   // ---- Power-state-aware polling intervals ----
   // Determine base polling interval based on power source.
-  // When unconfigured (monitorCount == 0) use an aggressive interval regardless
+  // When unconfigured (awaitingConfiguration()) use an aggressive interval regardless
   // of power source — the device is idle and needs config as fast as possible.
   unsigned long baseInboundInterval;
-  if (gConfig.monitorCount == 0) {
+  if (awaitingConfiguration()) {
     baseInboundInterval = AWAITING_CONFIG_INBOUND_INTERVAL_MS;  // 1 min — awaiting first config
   } else if (gConfig.solarPowered) {
     baseInboundInterval = (unsigned long)SOLAR_INBOUND_INTERVAL_MINUTES * 60000UL;
@@ -2479,7 +2502,7 @@ void loop() {
 
   // Apply power-state multiplier (skipped when awaiting config)
   unsigned long inboundInterval = baseInboundInterval;
-  if (gConfig.monitorCount > 0) {
+  if (!awaitingConfiguration()) {
     if (gPowerState == POWER_STATE_ECO) {
       inboundInterval *= POWER_ECO_INBOUND_MULTIPLIER;
     } else if (gPowerState == POWER_STATE_LOW_POWER) {
@@ -4400,8 +4423,9 @@ static void configureNotecardHubMode() {
       // When unconfigured, use a short inbound interval so the Notecard wakes
       // frequently to receive the first config push from the server.
       // configureNotecardHubMode() is called again by applyConfigUpdate(), which
-      // restores SOLAR_INBOUND_INTERVAL_MINUTES once monitors are configured.
-      int inboundMinutes = (gConfig.monitorCount == 0)
+      // restores SOLAR_INBOUND_INTERVAL_MINUTES once a monitor or the solar charger is
+      // configured (awaitingConfiguration()).
+      int inboundMinutes = awaitingConfiguration()
           ? AWAITING_CONFIG_SOLAR_INBOUND_MINUTES
           : SOLAR_INBOUND_INTERVAL_MINUTES;
       JAddStringToObject(req, "mode", "periodic");
@@ -4704,19 +4728,28 @@ static void syncTimeFromNotecard() {
   double time = JGetNumber(rsp, "time");
   if (time > 0) {
     gLastSyncedEpoch = time;
-    gLastTimeSyncMillis = millis();
+    gClockLookMillis = millis();
+    gSinceSyncMs = 0;
     gLastSuccessfulNotecardComm = millis();
     gNotecardFailureCount = 0;
   }
   notecard.deleteResponse(rsp);
 }
 
+// Adds the time since the last look to the time since the sync (gSinceSyncMs). Two looks less
+// than 49.7 days apart count the time between them right, across a wrap of millis() too.
+static void keepClock() {
+  const unsigned long now = millis();
+  gSinceSyncMs += (unsigned long)(now - gClockLookMillis);
+  gClockLookMillis = now;
+}
+
 static double currentEpoch() {
   if (gLastSyncedEpoch <= 0.0) {
     return 0.0;
   }
-  unsigned long deltaMs = millis() - gLastTimeSyncMillis;
-  return gLastSyncedEpoch + (double)deltaMs / 1000.0;
+  keepClock();
+  return gLastSyncedEpoch + (double)gSinceSyncMs / 1000.0;
 }
 
 // Note times: whole minutes, truncated, so a reading never moves to another UTC day. Always
@@ -4732,7 +4765,8 @@ static uint32_t noteEpochMinute(double epoch) {
 }
 
 static void ensureTimeSync() {
-  if (millis() - gLastTimeSyncMillis > 6UL * 60UL * 60UL * 1000UL || gLastSyncedEpoch <= 0.0) {
+  keepClock();
+  if (gSinceSyncMs > 6ULL * 60ULL * 60ULL * 1000ULL || gLastSyncedEpoch <= 0.0) {
     syncTimeFromNotecard();
   }
 }
@@ -5349,6 +5383,7 @@ static void attemptPendingConfigAckSend() {
 
 static void applyConfigUpdate(const JsonDocument &doc) {
   bool hardwareChanged = false;
+  const bool wasAwaiting = awaitingConfiguration();
   
   if (!doc["site"].isNull()) {
     strlcpy(gConfig.siteName, doc["site"].as<const char *>(), sizeof(gConfig.siteName));
@@ -5742,6 +5777,10 @@ static void applyConfigUpdate(const JsonDocument &doc) {
     // Reset power state so voltage thresholds are re-evaluated cleanly
     gPowerState = POWER_STATE_NORMAL;
     gPowerStateDebounce = 0;
+  } else if (awaitingConfiguration() != wasAwaiting) {
+    // The solar charger alone was turned on or off on a client without monitors: the Notecard's
+    // inbound interval follows (reinitializeHardware() sets it whenever the hardware changed).
+    configureNotecardHubMode();
   }
   
   printHardwareRequirements(gConfig);
@@ -11438,7 +11477,7 @@ static void checkServiceWindowExpiry(unsigned long now) {
   if (gNotecardAvailable) {
     J *req = notecard.newRequest("hub.set");
     if (req) {
-      int inboundMinutes = (gConfig.monitorCount == 0)
+      int inboundMinutes = awaitingConfiguration()
           ? AWAITING_CONFIG_SOLAR_INBOUND_MINUTES
           : SOLAR_INBOUND_INTERVAL_MINUTES;
       JAddStringToObject(req, "mode", "periodic");
