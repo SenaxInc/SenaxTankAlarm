@@ -76,7 +76,7 @@ assert LOOSE or stores.count('{ "/fs" PANEL_DAYS_PATH,            "panel days", 
 parts.append(stores)
 parts.append('static void storeNoteLoad(uint8_t store, TankAlarmStored found);\n'
              'static bool storeMaySave(uint8_t store);\n'
-             'static bool learnServerUid();\n'
+             'static bool learnServerUid(bool kickWatchdog);\n'
              'static bool loadStoreJson(uint8_t store, JsonDocument &doc, uint8_t attempts, bool wantArray);\n'
              'static TankAlarmStored readContactsConfig(JsonDocument &doc);\n')
 protos = between('static const char *panelSiteName(const char *clientUid);\n', 'static void retryPanelDaysLoad();\n', True)
@@ -105,8 +105,9 @@ for name in ['isValidClientUid', 'findClientMetadata', 'findOrCreateClientMetada
     parts.append(function(name))
 
 # The start asks the Notecard for the server's device UID through learnServerUid(), the function
-# that sendOwedPanelAlerts() asks again with while the server has none.
-assert LOOSE or function('initializeNotecard').count('\n  learnServerUid();\n') == 1
+# that sendOwedPanelAlerts() asks again with while the server has none: before the watchdog is
+# started, so without kicking it.
+assert LOOSE or function('initializeNotecard').count('\n  learnServerUid(false);\n') == 1
 
 # setup() takes up the file of panel days, once.
 start = '  loadPanelDays();  // Each client\'s solar panel days\n'

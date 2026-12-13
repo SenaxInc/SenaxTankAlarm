@@ -3027,7 +3027,7 @@ static double loadServerHeartbeatEpoch();
 static bool saveServerHeartbeatEpoch(double epoch);
 static void printHardwareRequirements();
 static void initializeNotecard();
-static bool learnServerUid();
+static bool learnServerUid(bool kickWatchdog);
 static void ensureTimeSync();
 static double currentEpoch();
 static void scheduleNextDailyEmail();
@@ -9619,9 +9619,17 @@ static void printHardwareRequirements() {
 // card.version's. A UID already known stays where the Notecard gives none. True when the server
 // has a UID. initializeNotecard() asks at the start; sendOwedPanelAlerts() asks again while the
 // server has none (a Notecard that was slow to start, say), as the id of the email it sends has to
-// name the server the same way at every try, also after a restart.
-static bool learnServerUid() {
+// name the server the same way at every try, also after a restart. A request that is not answered
+// takes the Notecard library's time limit, 29 seconds by default: from loop() (`kickWatchdog`) the
+// watchdog is kicked before each request and after the last, as two such requests would outlast
+// its 30 seconds and restart the server. initializeNotecard() kicks nothing, as at the start the
+// watchdog is not yet started; none of its requests kicks it either when a Product UID changed in
+// the settings calls it again from loop().
+static bool learnServerUid(bool kickWatchdog) {
   // Retrieve the Notecard device UID via hub.get (returns "device" field)
+  if (kickWatchdog) {
+    dfuKickWatchdog();
+  }
   J *req = notecard.newRequest("hub.get");
   if (req) {
     J *rsp = notecard.requestAndResponse(req);
@@ -9641,6 +9649,9 @@ static bool learnServerUid() {
 
   // Fallback: try card.version if hub.get didn't return a device UID
   if (gServerUid[0] == '\0') {
+    if (kickWatchdog) {
+      dfuKickWatchdog();
+    }
     req = notecard.newRequest("card.version");
     if (req) {
       J *rsp = notecard.requestAndResponse(req);
@@ -9652,6 +9663,9 @@ static bool learnServerUid() {
         notecard.deleteResponse(rsp);
       }
     }
+  }
+  if (kickWatchdog) {
+    dfuKickWatchdog();
   }
   return gServerUid[0] != '\0';
 }
@@ -9701,7 +9715,7 @@ static void initializeNotecard() {
     }
   }
 
-  learnServerUid();
+  learnServerUid(false);
 
   Serial.print(F("Server Device UID: "));
   Serial.println(gServerUid[0] != '\0' ? gServerUid : "(not available)");
@@ -15060,7 +15074,7 @@ static bool sendOwedPanelAlerts(PanelClient &client, const char *siteName) {
   // Notecard gave none at the start), the Notecard is asked again, and the email waits for it as
   // one that was not sent: with a stand-in for the UID, a try after a restart that has the UID
   // would have another id, and the bridge would send the email again.
-  if (gServerUid[0] == '\0' && !learnServerUid()) {
+  if (gServerUid[0] == '\0' && !learnServerUid(true)) {
     client.alertTryMillis = millis();
     Serial.print(F("Solar panel alert for "));
     Serial.print(client.clientUid);
