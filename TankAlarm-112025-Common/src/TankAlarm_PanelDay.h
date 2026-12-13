@@ -653,7 +653,17 @@ class Watch {
     if (state_.alert || state_.darkSec >= DARK_SETTLE_SEC) {
       if (panelV > state_.windowMaxV) state_.windowMaxV = panelV;
       if (sun) {
-        state_.windowSunSec = addCapped(state_.windowSunSec, sunStepSec);
+        // Of a poll that stands for time from before DARK_SETTLE_SEC in and from after, only the
+        // time after: the time before is the day's last light, and its sun is not the alarm's
+        // (a poll from 1 h 10 min to 2 h 10 min is 10 minutes of sun, not 60). A second at the
+        // least, as for any poll with sun, also at one that ends at the mark. With the alarm on,
+        // all of the time is the alarm's.
+        const uint32_t afterMark = state_.darkSec - DARK_SETTLE_SEC;
+        uint32_t windowSec = sunStepSec;
+        if (!state_.alert && sec > afterMark) {
+          windowSec = afterMark > 0 ? afterMark : 1UL;
+        }
+        state_.windowSunSec = addCapped(state_.windowSunSec, windowSec);
         if (state_.windowSunSec > state_.darkSec) state_.windowSunSec = state_.darkSec;
       }
     }
