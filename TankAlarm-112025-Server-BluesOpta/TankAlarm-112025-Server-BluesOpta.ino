@@ -14860,7 +14860,8 @@ static const char *panelSiteName(const char *clientUid) {
 
 // The panel's day that a daily report carries, which ended at `end` (panelday::noteTime(): the
 // report's own time, else the note's; 0 when neither is one). When the day begins a dropping out
-// (on 2 of the last 3 days the panel showed sun for less than 60% of what is usual for it), an
+// (on 2 of the last 3 days that were judged, in the 60 hours up to the newest, the panel showed
+// sun for less than 60% of what is usual for it: panelday::Strip::lastDays()), an
 // email alert goes to the contacts that take them. It is owed until the Notecard has its note
 // (sendOwedPanelAlerts()). A day that arrives late, or a second time, alerts nothing new. While
 // the file of panel days is still to be taken up, the day waits for it (holdPanelArrival()).

@@ -4220,7 +4220,8 @@ static void testDroppingWindow() {
   CHECK(addDay20(e, 3, 100, 1000) == 0);
   CHECK(addDay20(e, 4, 250) == CHANGE_DROP_BEGAN);
   // The 60 hours still hold: of days 24 hours apart, the same four have the first short day
-  // 72 hours before the last, and it is not one of them.
+  // 72 hours before the last, and it is not one of them, though it is one of the last three
+  // that were judged. The alert waits for the next short day.
   ClientPanel f;
   memset(&f, 0, sizeof(f));
   for (int day = 0; day < 6; ++day) addDay(f, day, 800);
@@ -4229,6 +4230,32 @@ static void testDroppingWindow() {
   CHECK(addDay(f, 8, 100, 1000) == 0);
   CHECK(addDay(f, 9, 300) == 0);
   CHECK(f.status() == STATUS_OK);
+  CHECK(f.strip.newest()->end - f.strip.at(f.strip.size() - 4).end == DROP_WINDOW_SEC + 12UL * kHourSec);
+  CHECK(addDay(f, 10, 300) == CHANGE_DROP_BEGAN);
+  CHECK(f.usualSunMin == 800 && f.owed == OWED_DROP);
+  // With two days in three not judged, no two days that were judged end within 60 hours of each
+  // other, and a panel that is short on every day that was judged is not said to drop out.
+  ClientPanel f2;
+  memset(&f2, 0, sizeof(f2));
+  for (int day = 0; day < 6; ++day) addDay(f2, day, 800);
+  for (int day = 6; day <= 14; ++day) {
+    CHECK(addDay(f2, day, day % 3 == 2 ? 300 : 100, day % 3 == 2 ? 1440 : 1000) == 0);
+  }
+  CHECK(f2.status() == STATUS_OK && f2.usualSunMin == 0 && f2.owed == 0);
+  CHECK(f2.strip.usualSunMin() == 800);  // they are still short of what is usual
+  uint8_t shortDays = 0, alarmDays = 0, goodDays = 0;
+  f2.strip.lastDays(800, &shortDays, &alarmDays, &goodDays);
+  CHECK(shortDays == 1 && alarmDays == 0 && goodDays == 0);
+  // Nor does such a panel's dropping out end: two days in three not judged leave one good day.
+  ClientPanel f3;
+  memset(&f3, 0, sizeof(f3));
+  for (int day = 0; day < 6; ++day) addDay(f3, day, 800);
+  CHECK(addDay(f3, 6, 300) == 0);
+  CHECK(addDay(f3, 7, 300) == CHANGE_DROP_BEGAN);
+  for (int day = 8; day <= 16; ++day) {
+    CHECK(addDay(f3, day, day % 3 == 1 ? 800 : 100, day % 3 == 1 ? 1440 : 1000) == 0);
+  }
+  CHECK(f3.status() == STATUS_DROPPING && f3.usualSunMin == 800 && f3.owed == OWED_DROP);
   // However many days ended within the 60 hours, the last three are looked at. Here six did, 12
   // hours apart. (Days that are judged have 20 covered hours each, so a client's own clock does
   // not make that. The count does not lean on it.)

@@ -62,10 +62,14 @@
  *   - the last STRIP_DAYS days of each client (Strip): 12 bytes a day, 14 days.
  *   - a day without sun (DARK_DAY_SUN_MIN), for the daily email and the site page, in case the
  *     client's alarm did not arrive.
- *   - a panel that drops out: on 2 of the last 3 days that were judged it showed sun for less
- *     than DROP_PERCENT of what is usual for it (the median of the days kept that ended in the
- *     two weeks up to the newest: a day from before a client was away for longer is of another
- *     season, and says nothing of what is usual now). There is a usual figure only with
+ *   - a panel that drops out: on 2 of the last 3 days that were judged, of those that ended in
+ *     the 60 hours up to the newest (DROP_WINDOW_SEC), it showed sun for less than DROP_PERCENT
+ *     of what is usual for it (the median of the days kept that ended in the two weeks up to the
+ *     newest: a day from before a client was away for longer is of another season, and says
+ *     nothing of what is usual now). A day in those 60 hours that was not judged is neither
+ *     short nor good, and lets no older day in: then both of the others must be short, and the
+ *     alert can come a day later than the last 3 days that were judged would give it, or, while
+ *     no two days that were judged end within 60 hours of each other, not at all. There is a usual figure only with
  *     DROP_MIN_DAYS such days that were judged and had DARK_DAY_SUN_MIN of sun or more, and a
  *     median of DROP_MIN_USUAL_MIN or more: until then nothing is compared. So the rule tells
  *     of a change, not of a panel that was never better: one that drops out from the first days
@@ -79,7 +83,7 @@
  *     A day with too little sun for any of it to have been steady is not one of the two: such
  *     days are the client's alarm's to report (noSteadySun(), which also says when the alarm
  *     does not reach one). Once the dropping out is said it stays said, against the same usual
- *     figure, until 2 of the last 3 days are good again: otherwise two weeks of short days
+ *     figure, until 2 of the last 3 days (as above) are good again: otherwise two weeks of short days
  *     would become the usual ones. That holds through a silence of the client too, however
  *     long: a panel that was dropping out when its client went quiet is not taken to be well
  *     when the client is back. (After months the figure is that of another season, and the days
@@ -916,6 +920,16 @@ static const uint8_t DROP_PERCENT = 60;
 // they ended within DROP_WINDOW_SEC of the newest: after a client was away, a day from before is
 // not one of the last three. The count is needed beside the time: days of 20 hours, as when the
 // hour of the report is moved, put four of them into the 60 hours.
+// A day in the 60 hours that was not judged is neither short nor good, and does not let an older
+// day in, though that day may be one of the last three that were judged. With reports 24 hours
+// apart, one such day leaves two, both of which must then be short to begin the dropping out (or
+// good to end it), and two leave one, which begins and ends nothing. So the alert can come a day
+// later than the last three days that were judged would give it (short, good, a day not judged
+// and short begin nothing, as the first short day ended 72 hours before the newest; a short day
+// after them does), and a panel of which no two days that were judged end within 60 hours of
+// each other (two days in three not judged, say) is not said to drop out at all: only the sun
+// and the usual figure in its badge's details then show its short days. A dropping out that was
+// said stays said in the same way.
 static const uint8_t DROP_DAYS = 2;
 static const uint8_t DROP_OF_DAYS = 3;
 static const uint32_t DROP_WINDOW_SEC = 60UL * 3600UL;
@@ -1096,7 +1110,8 @@ class Strip {
   // Of the last DROP_OF_DAYS days that were judged, as far as they ended within DROP_WINDOW_SEC
   // of the newest: how many showed less than DROP_PERCENT of `usual` (`shortDays`; `alarmDays` of
   // them cannot have had steady sun, noSteadySun()), and how many showed that much or more
-  // (`goodDays`). A day that was not judged is passed over, and is not one of the three.
+  // (`goodDays`). A day that was not judged is passed over, and is not one of the three; it still
+  // takes its time of the 60 hours, so a day before them is not looked at in its place.
   void lastDays(uint16_t usual, uint8_t *shortDays, uint8_t *alarmDays, uint8_t *goodDays) const {
     *shortDays = 0;
     *alarmDays = 0;
