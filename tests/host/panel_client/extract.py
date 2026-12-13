@@ -138,8 +138,12 @@ note_code = '\n'.join(line for line in function('notePanelPoll').split('\n') if 
 assert note_code.startswith('static void notePanelPoll() {\n  timeSolarPoll();\n  const SolarData &data = gSolarManager.getData();\n'
                             '  if (data.lastPollOk) {\n    gPanelReadNoted = true;\n'
                             '    gPanelNotedReadMillis = (unsigned long)data.lastReadMillis;\n  }\n'
-                            '  if (!panelDayReady()) {\n    return;\n  }\n  if (!data.lastPollOk) {\n    return;\n  }\n'), \
+                            '  if (!panelDayReady()) {\n    return;\n  }\n  if (!data.lastPollOk) {\n'
+                            '    gPanelWatch.tried((uint32_t)millis());\n    return;\n  }\n'), \
     'how notePanelPoll() begins'
+# The watch hears of a try that failed there alone (by the clock that times the tries, which is
+# what timeSolarPoll() takes for a try that failed); of one that it passes over, from addPoll().
+assert code.count('.tried(') == 1, code.count('.tried(')
 # The watch is told how far apart the polls come, at every poll, before the poll is given to it.
 note = function('notePanelPoll')
 once(note, '  gPanelWatch.setPollInterval(panelPollSpacingMs());\n', 'notePanelPoll()')

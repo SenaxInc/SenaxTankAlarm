@@ -14,7 +14,7 @@ import os, re, sys
 # what the asserts below look for.
 LOOSE = os.environ.get('PANEL_EXTRACT_LOOSE') == '1'
 repo, out_path = sys.argv[1], sys.argv[2]
-s = open(repo + '/TankAlarm-112025-Server-BluesOpta/TankAlarm-112025-Server-BluesOpta.ino').read()
+s = open(repo + '/TankAlarm-112025-Server-BluesOpta/TankAlarm-112025-Server-BluesOpta.ino', encoding='utf-8').read()
 
 def body_end(start):
     depth = 0
@@ -245,5 +245,5 @@ for i, part in enumerate(parts):
 LONG_CONSTANT = r'\b(0[xX][0-9A-Fa-f]+|0[bB][01]+|\d+)'
 text = re.sub(LONG_CONSTANT + r'UL\b', r'\1U', '\n'.join(parts))
 assert not re.search(LONG_CONSTANT + r'[uU]?[lL]+[uU]?\b', text), 'a long constant that the harness does not make 32 bits'
-open(out_path, 'w').write(text)
+open(out_path, 'w', encoding='utf-8').write(text)
 print('lifted', len(parts), 'parts')

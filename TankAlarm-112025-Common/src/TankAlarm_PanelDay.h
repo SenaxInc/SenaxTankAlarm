@@ -40,9 +40,12 @@
  *     (STEP_CAP_MS): a link that brings a poll now and then covers no time, and cannot show
  *     steady sun either. Nor does the first poll after the client stopped polling, or started
  *     its solar reader again, stand for any time, however soon it comes (pollsStopped()): what
- *     the panel did meanwhile was not read. After DARK_ALERT_SEC (26 hours: the longest night
- *     in the lower 48 states is under 16) the client sends a solar alarm, "panel_dark", again
- *     every DARK_REPEAT_SEC while it lasts, and "panel_ok" when steady sun is back.
+ *     the panel did meanwhile was not read. Nor does the first good poll after the polls failed
+ *     for more than 24.8 days (WRAP_GUARD_MS): the clock of the polls starts over every 49.7
+ *     days, and could make it look minutes after the last. After DARK_ALERT_SEC (26 hours: the
+ *     longest night in the lower 48 states is under 16) the client sends a solar alarm,
+ *     "panel_dark", again every DARK_REPEAT_SEC while it lasts, and "panel_ok" when steady sun is
+ *     back.
  *   - the last 24 hours by the half hour (Slots), once the client's clock is set: for each half
  *     hour the time covered by polls, the time of it with sun, and the energy that went into the
  *     battery. They go into the daily report next to the day's figures as the day's profile: a
@@ -388,6 +391,21 @@ inline bool plausibleWattHours(JsonVariantConst value) {
 // covered hours of a day, all of them without steady sun, since each of its polls also starts a
 // run of sun over: the alarm of a panel that nobody watched.
 static const uint32_t STEP_CAP_MS = 900000UL;
+// The watch has the time of each poll as the client's millis() gives it, which starts over every
+// 49.7 days. A poll 49.7 days and 11 minutes after the last one that counted then looks 11
+// minutes after it, and would stand for those minutes. Where that last poll had sun and no daily
+// report ended the day since (the client sends none in CRITICAL_HIBERNATE, in which it still
+// polls), its run of sun would still be on, and one poll with sun would make it steady sun: it
+// would end the time without it, and send "panel_ok". So the client tells the watch of every try
+// at a poll that failed (Watch::tried()), as the watch tells itself of a poll that it passes
+// over: once the last poll that counted is further back than this, and than a poll may stand
+// for, it is let go, and the next poll comes after a gap, as the first one after a start does.
+// Until then a try changes nothing. This is half of the 49.7 days, and the tries come far more
+// often than the other half: polls cannot be set further apart than 65,535 seconds, about 18
+// hours. Nor does it take any time from a poll that the clock has not started over for: no poll
+// of the client stands for more than 3 days (three and a half times the spacing that it tells
+// the watch, Watch::setPollInterval()), so one that came this long after the last stood for none.
+static const uint32_t WRAP_GUARD_MS = 0x80000000UL;
 // This long without steady sun is the alarm, ...
 static const uint32_t DARK_ALERT_SEC = 26UL * 3600UL;
 // ... which is said again this long after, while it lasts.
@@ -522,12 +540,12 @@ class Watch {
 
   // After each poll that succeeded. The first poll after a start stands for no time, and neither
   // does the first one after the polls were stopped (pollsStopped()), nor one that comes later
-  // after the poll before it than a poll may stand for. A sample
-  // whose battery voltage is not a number, or that has neither a panel voltage nor a charge
-  // current (Sample), is passed over, as a poll that failed is. One that lacks only the panel
-  // voltage or only the charge current counts, with what it has: its time is covered, and it
-  // shows sun when the reading it has shows it. An event that this gives is owed until said()
-  // (a repeat joins an alarm that is still owed: see owed()).
+  // after the poll before it than a poll may stand for. A sample whose battery voltage is not a
+  // number, or that has neither a panel voltage nor a charge current (Sample), is passed over, as
+  // a poll that failed is (tried()). One that lacks only the panel voltage or only the charge
+  // current counts, with what it has: its time is covered, and it shows sun when the reading it
+  // has shows it. An event that this gives is owed until said() (a repeat joins an alarm that is
+  // still owed: see owed()).
   // The first poll after a daily report (finishDay()) stands in the new day only for the time
   // since the report: the time before it was the day's that ended, which went out without it.
   // The time without steady sun takes the whole of its time, as at any poll.
@@ -551,6 +569,7 @@ class Watch {
     const bool haveVolts = isfinite(s.panelVolts);
     const bool haveAmps = isfinite(s.chargeAmps);
     if (!isfinite(s.batteryVolts) || (!haveVolts && !haveAmps)) {
+      tried(nowMs);
       return change;
     }
     uint32_t stepMs = (uint32_t)(nowMs - prevMs_);
@@ -828,6 +847,21 @@ class Watch {
   // stays: the day's figures, the time without steady sun, an alarm that is on, and the event
   // that is owed.
   void pollsStopped() { havePrev_ = false; }
+
+  // A try at a poll that failed, at the time it was made, by the clock that the polls are timed
+  // by (addPoll() calls it for a poll that it passes over). Once the last poll that counted is
+  // further back than WRAP_GUARD_MS, and than a poll may stand for now (setPollInterval()), it
+  // is let go, as pollsStopped() lets it go: the next poll stands for no time and starts a run
+  // of sun over, however soon after the last one the clock, which may have started over since,
+  // makes it look. Before that, a try changes nothing: a poll stands for the time since the last
+  // one that counted, failed tries between or none. Nor does it where no poll has counted since
+  // a start or a stop. Everything else stays, as with pollsStopped().
+  void tried(uint32_t nowMs) {
+    const uint32_t sinceMs = (uint32_t)(nowMs - prevMs_);
+    if (havePrev_ && sinceMs > WRAP_GUARD_MS && sinceMs > stepCapMs_) {
+      havePrev_ = false;
+    }
+  }
 
   // The client's clock reads `epoch` (UTC seconds), and no poll comes with it: the half hours
   // move on to it as they do at a poll, so that those held are the 24 hours before the half hour
