@@ -8322,30 +8322,34 @@ static void finishPanelDay() {
 // the copy's; or there is no copy (a first start, a flash that lost its files, no storage); or
 // the copy is not one this version reads, so that the day and the time without sun start from
 // nothing and the next write takes the copy's place. False when the copy could not be read for a
-// reason that may pass: it is there and did not open, the folder could not be looked at, reading
-// it failed, or there was no memory to read it with. The copy may then be a good one, with a
-// day's figures, the time without sun and an alarm still to send in it, so nothing is written
-// over it; see panelDayReady().
+// reason that may pass: its open failed and did not say that there is no copy (it is there and
+// did not open, or nothing tells), the folder could not be looked at, reading it failed, or there
+// was no memory to read it with. The copy may then be a good one, with a day's figures, the time
+// without sun and an alarm still to send in it, so nothing is written over it; see
+// panelDayReady().
+// The copy is opened with tankalarm_posix_fopen_stored(), which looks at the folder before it
+// opens anything. What is read here is written back, and on LittleFS the first call into a folder
+// after a file call that failed can be answered from the folder as it was one change earlier: with
+// the copy as it was one save earlier (an older time without sun, an alarm sent since or not yet
+// owed then), or with no copy (see TankAlarm_StoredFile.h). Such a call can be this loader's own
+// open, at a start or at the try after one whose read failed. An open that does not say "no such
+// file" leaves the copy unread, with no look after it: that look would be the first call after
+// the one that failed, and a "not there" from it could be the earlier folder's.
 // The copy is not on the list of recoverOrphanedTmpFiles(): only its very first write, cut short
 // before the rename, leaves it in its .tmp alone, and that .tmp is read here as the copy
-// (tankalarm_posix_fopen_saved()), and put in the copy's place by the next write
-// (tankalarm_posix_write_file_atomic()).
+// (tankalarm_posix_fopen_stored() opens it where the copy is not there), and put in the copy's
+// place by the next write (tankalarm_posix_write_file_atomic()).
 static bool loadPanelDay() {
 #if defined(POSIX_FILE_IO_AVAILABLE)
   if (!isStorageAvailable()) {
     return true;  // nothing is kept, and savePanelDay() writes nothing
   }
-  FILE *file = tankalarm_posix_fopen_saved(PANEL_DAY_FILE, "r");
+  errno = 0;
+  FILE *file = tankalarm_posix_fopen_stored(PANEL_DAY_FILE, "r");
   if (file == nullptr) {
-    // Only a copy that is not there, nor its .tmp, is no copy: tankalarm_posix_fopen_saved()
-    // says "no such file" only then. When the open does not say that, the folder is asked, for
-    // both: where it finds neither, there is no copy either. A look that fails tells nothing, and
-    // the copy is taken to be there.
-    if (errno == ENOENT) {
-      return true;
-    }
-    return tankalarm_posix_path_state(PANEL_DAY_FILE) == 0 &&
-           tankalarm_posix_path_state(PANEL_DAY_FILE ".tmp") == 0;
+    // "No such file" only where neither the copy nor its .tmp is there (an empty .tmp is no copy
+    // either): then there is no copy. Anything else leaves the copy unread, to be tried again.
+    return errno == ENOENT;
   }
   char buf[panelday::STATE_JSON_MAX + 1];
   const size_t len = fread(buf, 1, sizeof(buf) - 1, file);
