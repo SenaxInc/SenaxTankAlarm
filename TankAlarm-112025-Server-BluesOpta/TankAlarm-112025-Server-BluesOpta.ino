@@ -16139,7 +16139,8 @@ static void savePanelDaysIfDirty(bool force) {
 // at a time (panelday::readClientLines()). Answers what it found (kServerStores):
 //   NONE     there is no file to take lines from, nor its .tmp (or there is no storage)
 //   READ     the file was read whole: every line that is one is in the table
-//   DAMAGED  it was read whole, and no line of it is a client's panel
+//   DAMAGED  it was read whole, and no line of it is a client's panel (a line that reads but whose
+//            id is not a client's is none either)
 //   UNREAD   the file is there and could not be read whole, for a reason that may pass: it did
 //            not open, there was no memory for the line or for a line's JSON, or the reading
 //            stopped on an error. What was read is in the table then, the rest is still in the
@@ -16179,23 +16180,32 @@ static TankAlarmStored readPanelDays() {
       return TANKALARM_STORED_UNREAD;
     }
     uint8_t taken = 0;
-    unsigned lines = 0;  // lines that are a client's panel, taken up now or before
+    unsigned lines = 0;   // lines that are a client's panel, taken up now or before
+    unsigned notIds = 0;  // lines that read, but whose id is not a client's
     bool whole = false;
-    const unsigned refused = panelday::readClientLines(
+    unsigned refused = panelday::readClientLines(
         fp, line, panelday::CLIENT_LINE_MAX + 1,
-        [&taken, &lines](const char *uid, const panelday::ClientPanel &kept) {
+        [&taken, &lines, &notIds](const char *uid, const panelday::ClientPanel &kept) {
+          // A line whose id is not a client's (isValidClientUid()) is no client's panel, as one
+          // that does not read is not: it is counted with those, so that a file of such lines
+          // alone is DAMAGED, kept as .bad, and not READ and written over.
+          if (!isValidClientUid(uid)) {
+            ++notIds;
+            return;
+          }
           ++lines;
           if (findPanelClient(uid)) {
             return;  // taken up by an earlier try
           }
           PanelClient *held = findOrCreatePanelClient(uid, 0, &kept);
           if (!held) {
-            return;  // not a client's id, or older than all a full table holds
+            return;  // older than all a full table holds
           }
           held->panel = kept;
           ++taken;
         },
         &whole);
+    refused += notIds;
     fclose(fp);
     free(line);
     Serial.print(F("Panel days taken up for clients: "));
