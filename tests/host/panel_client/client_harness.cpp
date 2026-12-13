@@ -1516,6 +1516,105 @@ static void testRestartBeforeTheNote() {
   CHECK_NUM(gOpenFiles, 0);
 }
 
+// An alarm that is owed is told at a poll that the watch counts, without sun: not at one that
+// read neither the panel's voltage nor the charge current, which the watch passes over. The
+// panel's state is not known then: after a restart no poll may have read it yet, and an alarm
+// whose note found no memory would be told of a time that this poll cannot say goes on. The
+// next poll that reads either tells it.
+static void testAlarmWaitsForAReading() {
+  start();
+  wipeFlash();
+  polls(kMin, kMin, 1561, kDarkB, kDarkP, kDarkA);
+  CHECK_NUM(gNotes.size(), 1);
+  const std::string owing = gNotes.empty() ? "" : gNotes[0].flashThen;
+  CHECK(owing.find("\"ev\":1,") != std::string::npos);
+
+  // A restart before the note: the first poll after it reads nothing of the panel.
+  start();
+  putFlash(owing);
+  panelDayReady();
+  CHECK(gPanelWatch.owed().event == panelday::EVENT_DARK);
+  pollWithout(kMin, kDarkB, false, 0.0f, false, 0.0f);
+  CHECK_NUM(gNotes.size(), 0);
+  CHECK_NUM(gSerialLogs.size(), 1);  // the restart's line alone
+  CHECK(gPanelWatch.owed().event == panelday::EVENT_DARK);
+  CHECK_NUM(gWrites, 0);
+  // Five more like it, a minute apart: still nothing.
+  for (unsigned i = 2; i <= 6; ++i) {
+    pollWithout(i * kMin, kDarkB, false, 0.0f, false, 0.0f);
+  }
+  CHECK_NUM(gNotes.size(), 0);
+  CHECK(gPanelWatch.owed().event == panelday::EVENT_DARK);
+  // The first poll that reads the panel's voltage, and no sun, tells it.
+  pollWithout(7 * kMin, 12.5f, true, 0.2f, false, 0.0f);
+  CHECK_NUM(gNotes.size(), 1);
+  if (gNotes.size() == 1) {
+    CHECK_TEXT(gNotes[0].json,
+               "{\"c\":\"dev:860000000000001\",\"s\":\"Silas\",\"y\":\"solar\",\"t\":1796400000,\"alert\":\"panel_dark\",\"h\":26,"
+               "\"avMax\":0.3,\"bv\":12.5,\"av\":0.2,\"se\":true}");
+  }
+  CHECK(gPanelWatch.owed().event == panelday::EVENT_NONE);
+  CHECK_NUM(gWrites, 1);
+
+  // The same with a charge current alone, which is a reading of the panel too.
+  start();
+  putFlash(owing);
+  panelDayReady();
+  pollWithout(kMin, kDarkB, false, 0.0f, false, 0.0f);
+  CHECK_NUM(gNotes.size(), 0);
+  pollWithout(2 * kMin, kDarkB, false, 0.0f, true, 0.0f);
+  CHECK_NUM(gNotes.size(), 1);
+  if (gNotes.size() == 1) {
+    CHECK(gNotes[0].json.find("\"alert\":\"panel_dark\",\"h\":26,") != std::string::npos);
+  }
+
+  // An alarm whose note found no memory as it fell due: the poll after, which reads nothing of
+  // the panel, does not tell it either; the one after that does.
+  start();
+  wipeFlash();
+  polls(kMin, kMin, 1560, kDarkB, kDarkP, kDarkA);
+  gStorage = false;  // so that only the note takes memory
+  heapLeft(0);
+  poll(1561 * kMin, kDarkB, kDarkP, kDarkA);
+  heapLeft(-1);
+  CHECK_NUM(gNotes.size(), 0);
+  CHECK(gPanelWatch.owed().event == panelday::EVENT_DARK);
+  pollWithout(1562 * kMin, kDarkB, false, 0.0f, false, 0.0f);
+  CHECK_NUM(gNotes.size(), 0);
+  CHECK(gPanelWatch.owed().event == panelday::EVENT_DARK);
+  poll(1563 * kMin, kDarkB, kDarkP, kDarkA);
+  CHECK_NUM(gNotes.size(), 1);
+  if (gNotes.size() == 1) {
+    CHECK_TEXT(gNotes[0].json,
+               "{\"c\":\"dev:860000000000001\",\"s\":\"Silas\",\"y\":\"solar\",\"t\":1796400000,\"alert\":\"panel_dark\",\"h\":26,"
+               "\"avMax\":0.3,\"bv\":12.6,\"av\":0.3,\"ic\":0,\"se\":true}");
+  }
+  CHECK(gPanelWatch.owed().event == panelday::EVENT_NONE);
+
+  // The sun's return is told at any poll that succeeded, with the readings of the poll that
+  // brought it back: it does not wait for a reading.
+  start();
+  wipeFlash();
+  unsigned long ms = polls(kMin, kMin, 1561, kDarkB, kDarkP, kDarkA);
+  CHECK_NUM(gNotes.size(), 1);
+  gStorage = false;
+  ms = polls(ms + kMin, kMin, 10, kSunB, kSunP, kSunA);
+  heapLeft(0);
+  poll(ms + kMin, kSunB, kSunP, kSunA);
+  heapLeft(-1);
+  CHECK_NUM(gNotes.size(), 1);
+  CHECK(gPanelWatch.owed().event == panelday::EVENT_BACK);
+  pollWithout(ms + 2 * kMin, kSunB, false, 0.0f, false, 0.0f);
+  CHECK_NUM(gNotes.size(), 2);
+  if (gNotes.size() == 2) {
+    CHECK_TEXT(gNotes[1].json,
+               "{\"c\":\"dev:860000000000001\",\"s\":\"Silas\",\"y\":\"solar\",\"t\":1796400000,\"alert\":\"panel_ok\",\"h\":26,"
+               "\"bv\":13.2,\"av\":18.4,\"ic\":3,\"se\":true}");
+  }
+  CHECK(gPanelWatch.owed().event == panelday::EVENT_NONE);
+  CHECK_NUM(gOpenFiles, 0);
+}
+
 // One poll that reads sun after an outage is not steady sun: the alarm stays on, and no
 // "panel_ok" goes out.
 static void testOneSunnyPollAfterAnOutage() {
@@ -6724,6 +6823,7 @@ int main() {
   testKeptVoltageIsNoReading();
   testRestart();
   testRestartBeforeTheNote();
+  testAlarmWaitsForAReading();
   testRestartAfterTheMorningsSun();
   testWritesForTheSunsReturn();
   testWritesADay();

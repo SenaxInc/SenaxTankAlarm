@@ -8068,7 +8068,10 @@ static void dropPanelStartRead() {
 // restart found it in the flash copy) is not told at a poll that shows sun: the watch gives
 // nothing to tell then, and nothing is said or written for it. The sun may be coming back, and
 // then its return is the one note, in the alarm's place; when it does not last, the next poll
-// without sun tells the alarm, with that sun as a burst.
+// without sun tells the alarm, with that sun as a burst. Nor is it told at a poll that the
+// watch passes over, which read neither the panel's voltage nor the charge current: nothing is
+// known of the panel then (after a restart, nothing at all yet). The next poll that reads
+// either tells it, unless it shows sun.
 // Nothing is written for a try at the note, or a client that is short of memory would write
 // its flash at every poll. So until the write that follows the telling, the flash copy is one
 // that still owes the alarm: the one made when it fell due, or a later one, as the watch goes
@@ -8136,7 +8139,8 @@ static void notePanelPoll() {
   }
   // What is owed: this poll's event, or one from before (also from before a restart) whose note
   // is not made yet, as it is told now. Nothing, while the watch holds an alarm back for the
-  // sun, which the last poll that it counted showed. By value, as said() clears it.
+  // sun, which the last poll that it counted showed, or for a reading: this poll was passed
+  // over. By value, as said() clears it.
   const panelday::Change owed = gPanelWatch.owedNow();
   if (owed.event != panelday::EVENT_NONE && sendPanelAlarm(owed)) {
     gPanelWatch.said();

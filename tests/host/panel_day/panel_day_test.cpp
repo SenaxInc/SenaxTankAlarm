@@ -2892,6 +2892,7 @@ static void testPollsStopped() {
 static void testWatchWalk() {
   unsigned alarms = 0, repeats = 0, returns = 0, joins = 0, joinedFirst = 0, restarts = 0, stops = 0, copies = 0;
   unsigned toldLate = 0, toldMore = 0, returnsTold = 0, heldBack = 0, heldTold = 0, heldReplaced = 0;
+  unsigned heldPassedOver = 0;  // polls passed over with an alarm or a repeat owed and the sun off
   unsigned overReturn = 0, waitPassedOver = 0, waitNeither = 0, waitStops = 0, waitDayEnds = 0;
   unsigned waitShifts = 0, waitRestarts = 0, steadyRuns = 0, steadyPastNeither = 0, steadyPastShift = 0;
   unsigned splitByReport = 0;  // first polls after a report that stood in the new day for less than their time
@@ -3183,8 +3184,9 @@ static void testWatchWalk() {
       // time without steady sun has reached, which are never fewer than it fell due with, and
       // with what the panel has shown since the event beside what is owed: the higher voltage,
       // and the sun of both, never more than the time. That is all the time since the telling
-      // before, as the walk has it. Not while the sun is on: then there is nothing to tell, and
-      // the alarm stays owed. The sun's return, and nothing, as they are.
+      // before, as the walk has it. Not while the sun is on, nor at a poll that the watch passed
+      // over: then there is nothing to tell, and the alarm stays owed. The sun's return, and
+      // nothing, as they are.
       const Change told = rig.watch.owedNow();
       const uint32_t sunToTell = sunSinceTold > after.darkSec ? after.darkSec : (uint32_t)sunSinceTold;
       if (owed.event == EVENT_DARK || owed.event == EVENT_STILL_DARK) {
@@ -3192,8 +3194,11 @@ static void testWatchWalk() {
         const uint32_t sunOwedNow = sun > after.darkSec ? after.darkSec : (uint32_t)sun;
         const float maxVOwedNow = after.windowMaxV > owed.panelMaxV ? after.windowMaxV : owed.panelMaxV;
         CHECK(owed.darkSec <= after.darkSec);
-        if (sunShowing) {
+        if (sunShowing || !taken) {
           CHECK(sameChange(told, Change()));
+          if (!sunShowing) {
+            ++heldPassedOver;
+          }
         } else {
           CHECK(told.event == owed.event && told.darkSec == after.darkSec);
           CHECK(told.panelMaxV == maxVOwedNow);
@@ -3296,13 +3301,16 @@ static void testWatchWalk() {
       const Change telling = rig.watch.owedNow();
       if (memory && held.owed.event != EVENT_NONE && telling.event == EVENT_NONE) {
         // The client could tell, and has nothing to: an alarm or a repeat, while the sun is on
-        // (also after the day's end, which leaves that as it is). Nothing changes.
-        CHECK(sunShowing && (held.owed.event == EVENT_DARK || held.owed.event == EVENT_STILL_DARK));
+        // (also after the day's end, which leaves that as it is), or at a poll that the watch
+        // passed over. Nothing changes.
+        CHECK((sunShowing || !taken) && (held.owed.event == EVENT_DARK || held.owed.event == EVENT_STILL_DARK));
         CHECK(sameState(rig.watch.state(), held));
-        if (!holding) {
-          ++heldBack;
+        if (sunShowing) {
+          if (!holding) {
+            ++heldBack;
+          }
+          holding = true;
         }
-        holding = true;
       } else if (memory && held.owed.event != EVENT_NONE) {
         // The client tells what is owed, as owedNow() gives it, and says so. An alarm or a
         // repeat takes what the panel showed since the event with it: the window starts over,
@@ -3319,9 +3327,10 @@ static void testWatchWalk() {
         State expected = held;
         expected.owed = Change();
         if (alarmOrRepeat) {
-          // Never while the sun is on. One that was held back for a run of sun is told when the
-          // run has broken off, and tells of it: a second of sun at the least.
-          CHECK(!sunShowing);
+          // Never while the sun is on, nor at a poll that was passed over. One that was held back
+          // for a run of sun is told when the run has broken off, and tells of it: a second of
+          // sun at the least.
+          CHECK(!sunShowing && taken);
           if (holding) {
             CHECK(telling.sunSec > 0);
             holding = false;
@@ -3348,6 +3357,7 @@ static void testWatchWalk() {
   CHECK(toldLate >= 5 && toldMore >= 3 && returnsTold >= 1);
   CHECK(heldBack >= 10 && heldTold >= 5 && heldReplaced >= 5);
   CHECK(heldTold + heldReplaced <= heldBack);
+  CHECK(heldPassedOver >= 20);
   CHECK(overReturn >= 3);
   CHECK(waitPassedOver >= 150 && waitNeither >= 75 && waitStops >= 75 && waitDayEnds >= 75);
   CHECK(waitShifts >= 40 && waitRestarts >= 15);
@@ -3363,8 +3373,9 @@ static void testWatchWalk() {
          restarts, stops, copies);
   printf("  (the walk, while the watch held an alarm or a repeat back for the sun: %u polls passed over (%u of them "
          "with the battery's voltage and neither reading, as a client's are), %u stops, %u day's ends; and %u alarms "
-         "took the place of a return that was never told)\n",
-         waitPassedOver, waitNeither, waitStops, waitDayEnds, overReturn);
+         "took the place of a return that was never told; %u polls passed over held back an alarm or a repeat with "
+         "the sun off)\n",
+         waitPassedOver, waitNeither, waitStops, waitDayEnds, overReturn, heldPassedOver);
   printf("  (the walk's own account of steady sun: %u runs of sun turned steady, %u of them past a poll with neither "
          "reading and %u past another spacing of the polls with no stop; while the watch held an alarm or a repeat "
          "back, the spacing changed so %u times and the client restarted %u times)\n",
@@ -6030,6 +6041,73 @@ static void testReportAndAlarmOfOneMinute() {
   CHECK(samePanel(waited, panel));
 }
 
+// An alarm or a repeat that is owed is told at a poll that the watch counted, without sun: not
+// at a try that gave it nothing, one that failed (tried()) or one that it passed over (no
+// battery voltage, or neither of the panel's readings). The panel's state is not known then:
+// after a restart no poll may have read it yet, and an alarm that waited for memory would be
+// told of a time that the try cannot say goes on. The next poll that counts, with either of the
+// panel's readings, tells it. The sun's return is told at any try, with its own readings.
+static void testOwedWaitsForAReading() {
+  Rig rig;
+  rig.start(kNight);
+  rig.run(kDead, 26 * 60);
+  CHECK(rig.dark == 1 && rig.watch.owed().event == EVENT_DARK);  // its note was not made
+  const Change owed = rig.watch.owedNow();
+  CHECK(owed.event == EVENT_DARK && owed.darkSec == 26 * kHourSec);
+  rig.after(kMinuteMs, sampleOf(12.6f, NAN, NAN));
+  CHECK(sameChange(rig.watch.owedNow(), Change()));
+  rig.after(kMinuteMs, sampleOf(NAN, 0.2f, 0.0f));
+  CHECK(sameChange(rig.watch.owedNow(), Change()));
+  rig.nowMs += kMinuteMs;
+  rig.watch.tried(rig.nowMs);
+  CHECK(sameChange(rig.watch.owedNow(), Change()));
+  // Still owed all the while, as it was.
+  CHECK(sameChange(rig.watch.owed(), owed) && rig.watch.darkSec() == 26 * kHourSec);
+  // A poll with the charge current alone counts: told, with the hours of now (the three tries
+  // and this poll's own minute).
+  rig.after(kMinuteMs, sampleOf(12.6f, NAN, 0.0f));
+  const Change told = rig.watch.owedNow();
+  CHECK(told.event == EVENT_DARK && told.darkSec == 26 * kHourSec + 4 * 60);
+  rig.watch.said();
+  CHECK(nothingOwed(rig.watch));
+
+  // A restart from a copy that owes it: before any try, owedNow() gives it as the copy has it;
+  // a first poll that is passed over does not tell it, and one with the panel's voltage alone
+  // does.
+  Rig owing;
+  owing.start(kNight);
+  owing.run(kDead, 26 * 60);
+  JsonDocument doc;
+  writeState(owing.watch, doc.to<JsonObject>());
+  Watch restarted;
+  CHECK(readState(doc.as<JsonObjectConst>(), &restarted));
+  CHECK(sameChange(restarted.owedNow(), owing.watch.owedNow()));
+  restarted.addPoll(5000UL, sampleOf(12.6f, NAN, NAN));
+  CHECK(sameChange(restarted.owedNow(), Change()));
+  restarted.addPoll(65000UL, sampleOf(12.6f, 0.2f, NAN));
+  CHECK(restarted.owedNow().event == EVENT_DARK && restarted.owedNow().darkSec == 26 * kHourSec);
+  // ... also when the restart comes in the middle: the watch the copy is read into knew of no
+  // try, whatever the one before it knew.
+  restarted.addPoll(125000UL, sampleOf(12.6f, NAN, NAN));
+  CHECK(sameChange(restarted.owedNow(), Change()));
+  CHECK(readState(doc.as<JsonObjectConst>(), &restarted));
+  CHECK(sameChange(restarted.owedNow(), owing.watch.owedNow()));
+
+  // The sun's return, owed: told at a try that gave nothing as well.
+  Rig back;
+  back.start(kNight);
+  back.run(kDead, 26 * 60);
+  back.watch.said();
+  back.run(kSun, 11);
+  CHECK(back.back == 1 && back.watch.owed().event == EVENT_BACK);
+  const Change returned = back.watch.owedNow();
+  back.after(kMinuteMs, sampleOf(13.6f, NAN, NAN));
+  CHECK(sameChange(back.watch.owedNow(), returned));
+  back.nowMs += kMinuteMs;
+  back.watch.tried(back.nowMs);
+  CHECK(sameChange(back.watch.owedNow(), returned));
+}
+
 // An alarm that is told late (the client had no memory for its note when it fell due) tells of
 // all the time until its telling (Watch::owedNow()). Its note carries the time of its making,
 // and of two words of the alarm the server keeps the later one: with the hours of the event,
@@ -6411,7 +6489,8 @@ static void testAlarmToldLate() {
   // Whether the sun is on goes by the last poll that counted. The day's end leaves it as it is
   // (the run starts over there, and the sun is on all the same), and so do polls that stop
   // and a poll that is passed over. A poll that counts with one reading shows what that one
-  // shows. And a poll that is passed over shows nothing, whatever it read.
+  // shows. And a poll that is passed over shows nothing, whatever it read: it holds the alarm
+  // back itself, as the panel's state at it is not known, until a poll counts again.
   Rig held;
   held.start(kNight);
   held.run(kDead, 30 * 60);
@@ -6446,7 +6525,8 @@ static void testAlarmToldLate() {
   CHECK(held.watch.owedNow().event == EVENT_DARK && held.watch.owedNow().darkSec == 30 * kHourSec + 120);
   CHECK(held.watch.owedNow().sunSec == 2 * 60 && near(held.watch.owedNow().panelMaxV, 18.5, 1e-4));
   held.run(sampleOf(NAN, 18.5f, 2.4f), 1);
-  CHECK(held.watch.owedNow().event == EVENT_DARK && held.watch.owedNow().sunSec == 2 * 60);
+  CHECK(sameChange(held.watch.owedNow(), Change()) && held.watch.owed().event == EVENT_DARK);
+  CHECK(held.watch.state().windowSunSec == 2 * 60);  // ... and adds no sun
   held.run(sampleOf(13.6f, NAN, 2.4f), 1);
   CHECK(sameChange(held.watch.owedNow(), Change()));
   // (That poll stood for the two minutes since the last one that counted.)
@@ -6507,9 +6587,10 @@ static void testAlarmToldLate() {
   CHECK(lapse.watch.owedNow().sunSec == 2 * 60 && near(lapse.watch.owedNow().panelMaxV, 18.5, 1e-4));
   CHECK(lapse.events() == 1);
 
-  // Another spacing makes no alarm wait that no sun holds back. A client names the spacing
-  // before a poll, and when the watch passes that poll over, the alarm is still what there is
-  // to tell, as it is before the poll and after the next change.
+  // Another spacing makes no alarm wait that no sun holds back: a client names the spacing
+  // before a poll, and the alarm is what there is to tell after the change as before it. The
+  // poll that the watch then passes over holds it back, as any such poll does, through the
+  // next change too; the poll after it, which counts, tells it.
   Rig named;
   named.start(kNight);
   for (int poll = 0; poll < 26 * 60; ++poll) {
@@ -6520,9 +6601,11 @@ static void testAlarmToldLate() {
   named.watch.setPollInterval(300000UL);
   CHECK(named.watch.owedNow().event == EVENT_DARK);
   named.after(300000UL, sampleOf(13.6f, NAN, NAN));
-  CHECK(named.watch.owedNow().event == EVENT_DARK && named.watch.owedNow().darkSec == 26 * kHourSec);
+  CHECK(sameChange(named.watch.owedNow(), Change()) && named.watch.owed().event == EVENT_DARK);
   named.watch.setPollInterval(kMinuteMs);
-  CHECK(named.watch.owedNow().event == EVENT_DARK);
+  CHECK(sameChange(named.watch.owedNow(), Change()));
+  named.after(kMinuteMs, kDead);
+  CHECK(named.watch.owedNow().event == EVENT_DARK && named.watch.owedNow().darkSec == 26 * kHourSec + 360);
 
   // After a restart the watch knows of no sun until a poll shows it: what its flash copy owes
   // is told at once, unless the first poll shows sun. That poll stands for no time and counts
@@ -6584,8 +6667,10 @@ static void testAlarmToldLate() {
 // battery's voltage, whatever its other readings would show, within what a poll may stand for
 // after the last one that counted or later; the spacing of the polls named with no stop, the
 // one that the watch has or another, which leaves a poll the same room or not; polls that
-// stop; and the end of a day. After each of these there is to tell what there was, and the
-// state that the watch saves is what it was (the end of a day empties its day, and no more).
+// stop; and the end of a day. After each of these there is to tell what there was, but that
+// from a poll that is passed over on, an alarm or a repeat is held back until a poll counts
+// (owedNow()); and the state that the watch saves is what it was (the end of a day empties its
+// day, and no more).
 // Two watches go through every trial. One is given all of it, and the other is not given the
 // polls that are passed over. The polls that count after it are the same for both, and so is
 // what they give and leave behind. The first of them stands for the time since the last poll
@@ -6679,6 +6764,7 @@ static void testWhatLeavesATellingAlone() {
     uint64_t reportAfterMs = 0;     // ... until the day last ended, if it did
     bool stopped = false;
     bool dayEnded = false;
+    bool passedOver = false;  // the last poll given was passed over
     const unsigned steps = 1 + pick(5);
     for (unsigned step = 0; step < steps; ++step) {
       const unsigned what = pick(9);
@@ -6707,6 +6793,7 @@ static void testWhatLeavesATellingAlone() {
         sinceCountedMs += wait;
         CHECK(given.event == EVENT_NONE && given.darkSec == before.darkSec &&
               all.events() == counted.events());
+        passedOver = true;
         const bool late = stopped || sinceCountedMs > roomMs;
         ++met[st][(lacking ? 2 : 0) + (late ? 1 : 0)];
         if (b >= 8 && all.nowMs < 0x80000000UL) ++passedOverTheEnd;
@@ -6743,7 +6830,8 @@ static void testWhatLeavesATellingAlone() {
         reportAfterMs = sinceCountedMs;
         ++met[st][8];
       }
-      CHECK(sameChange(all.watch.owedNow(), toTell) && sameChange(counted.watch.owedNow(), toTell));
+      const bool heldBack = passedOver && kind != kReturn;
+      CHECK(sameChange(all.watch.owedNow(), heldBack ? Change() : toTell) && sameChange(counted.watch.owedNow(), toTell));
       CHECK(sameState(all.watch.state(), before) && sameState(counted.watch.state(), before));
     }
     // Polls that count, the same for both watches: a first one at any time, then a minute apart.
@@ -8418,6 +8506,7 @@ int main() {
   testArrivalsInOrder();
   testReportAndAlarmOfOneMinute();
   testAlarmToldLate();
+  testOwedWaitsForAReading();
   testWhatLeavesATellingAlone();
   testWriteStatus();
   testReadAlert();

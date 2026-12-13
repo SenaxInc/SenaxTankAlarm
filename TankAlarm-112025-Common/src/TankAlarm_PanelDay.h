@@ -288,8 +288,8 @@ struct State {
 class Watch {
  public:
   Watch()
-      : sunRunSec_(0), inRun_(false), sunAtLastPoll_(false), havePrev_(false), prevMs_(0), remainderMs_(0),
-        stepCapMs_(STEP_CAP_MS), dayBeganMs_(0), dayBeganAfterPoll_(false) {
+      : sunRunSec_(0), inRun_(false), sunAtLastPoll_(false), lastTryEmpty_(false), havePrev_(false), prevMs_(0),
+        remainderMs_(0), stepCapMs_(STEP_CAP_MS), dayBeganMs_(0), dayBeganAfterPoll_(false) {
     memset(&state_, 0, sizeof(state_));
   }
 
@@ -400,6 +400,7 @@ class Watch {
     }
     inRun_ = sun;
     sunAtLastPoll_ = sun;
+    lastTryEmpty_ = false;
 
     if (sun && sunRunSec_ >= SUN_BACK_SEC) {
       // Steady sun.
@@ -535,10 +536,16 @@ class Watch {
   // next poll without sun tells the alarm, with the run's sun as the burst that it then was.
   // The day's end leaves this as it is (finishDay() starts the run over, and the sun is on all
   // the same); so do polls that are passed over and polls that stop.
+  // Nor is an alarm or a repeat told at a try that gave the watch nothing: one that failed
+  // (tried()), or a poll that addPoll() passed over, which read neither of the panel's readings
+  // or no battery voltage. The panel's state is not known then: after a restart no poll may have
+  // read it yet, and an alarm whose note found no memory as it fell due would be told of a time
+  // that the try cannot say goes on. The next poll that counts tells it, unless it shows sun.
+  // (Before any try since a restart (restore()), this gives what the copy owes.)
   Change owedNow() const {
     Change told = state_.owed;
     if (told.event == EVENT_DARK || told.event == EVENT_STILL_DARK) {
-      if (sunAtLastPoll_) {
+      if (sunAtLastPoll_ || lastTryEmpty_) {
         return Change();
       }
       if (state_.darkSec > told.darkSec) {
@@ -571,12 +578,13 @@ class Watch {
   // From the flash copy (readState()). The time of the last poll is not kept: millis() starts
   // over with the client. So the first poll after it stands for no time and, as after any gap,
   // starts a run of sun over: steady sun has to show again. What the last poll showed is not
-  // kept either: no poll has shown sun yet, and what is owed is told (owedNow()) unless the
-  // first poll shows sun.
+  // kept either: no poll has shown sun yet, and what is owed is told (owedNow()) at the first
+  // poll that counts, unless it shows sun.
   void restore(const State &state) {
     state_ = state;
     havePrev_ = false;
     sunAtLastPoll_ = false;
+    lastTryEmpty_ = false;
   }
 
   // The polls stop, or start over: the charger's monitoring is switched off, its reader is
@@ -596,8 +604,10 @@ class Watch {
   // of sun over, however soon after the last one the clock, which may have started over since,
   // makes it look. Before that, a try changes nothing: a poll stands for the time since the last
   // one that counted, failed tries between or none. Nor does it where no poll has counted since
-  // a start or a stop. Everything else stays, as with pollsStopped().
+  // a start or a stop. Everything else stays, as with pollsStopped(), but that an alarm or a
+  // repeat that is owed is not told until a poll counts again (owedNow()).
   void tried(uint32_t nowMs) {
+    lastTryEmpty_ = true;
     const uint32_t sinceMs = (uint32_t)(nowMs - prevMs_);
     if (havePrev_ && sinceMs > WRAP_GUARD_MS && sinceMs > stepCapMs_) {
       havePrev_ = false;
@@ -610,6 +620,8 @@ class Watch {
   bool inRun_;          // the last poll had sun, in this day: a run is on
   bool sunAtLastPoll_;  // the last poll that counted showed sun, in this day or the one before
                         // (owedNow())
+  bool lastTryEmpty_;   // the last try at a poll gave the watch nothing: it failed, or addPoll()
+                        // passed it over (owedNow())
   bool havePrev_;
   uint32_t prevMs_;
   uint32_t remainderMs_;
