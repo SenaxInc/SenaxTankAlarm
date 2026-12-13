@@ -2922,15 +2922,16 @@ static void testOwedAlertWaitsForServerUid() {
   retryOwedPanelAlerts();
   CHECK(gEmails.size() == 3 && gEmails[2].id == want && panelOf(kSilas).owed == 0);
   CHECK(strcmp(gServerUid, kServerUid) == 0 && gUidLookups == 3 && gCardRequests == 4);
-  // hub.get gave it: no card.version, a kick after hub.get, and the email's own before its note.
-  CHECK_TEXT(gCardTrace, "kick hub.get kick kick note.add ");
+  // hub.get gave it: no card.version, a kick after hub.get, the email's own before its note, and
+  // one after the email (testWatchdogKickedAfterAlertEmail()).
+  CHECK_TEXT(gCardTrace, "kick hub.get kick kick note.add kick ");
   CHECK(fileText().rfind(kSilasHead + "0,", 0) == 0);
   // Known from then on: another client's email asks for no UID.
   gCardTrace.clear();
   dropBegins("dev:2", "");
   CHECK(gEmails.size() == 4 && gEmails[3].id == std::string(kServerUid) + "-drop-dev:2-" + day8);
   CHECK(gUidLookups == 3 && gCardRequests == 5);
-  CHECK_TEXT(gCardTrace, "kick note.add ");
+  CHECK_TEXT(gCardTrace, "kick note.add kick ");
 
   // At a client's report: the email that the report begins waits too, with the try's time its own.
   // Two clients owe; a pass tries the first, which waits, and the second waits for the next pass.
@@ -2956,7 +2957,7 @@ static void testOwedAlertWaitsForServerUid() {
   gCardTrace.clear();
   retryOwedPanelAlerts();
   CHECK(strcmp(gServerUid, kServerUid) == 0 && gUidLookups == 8);
-  CHECK_TEXT(gCardTrace, "kick hub.get kick card.version kick kick note.add kick note.add ");
+  CHECK_TEXT(gCardTrace, "kick hub.get kick card.version kick kick note.add kick kick note.add kick ");
   CHECK(gEmails.size() == 2 && panelOf(kSilas).owed == 0 && panelOf("dev:2").owed == 0);
   CHECK(gEmails.size() == 2 && gEmails[0].id == std::string(kServerUid) + "-drop-dev:2-" + day8);
   CHECK(gEmails.size() == 2 && gEmails[1].id == want);
@@ -2972,6 +2973,48 @@ static void testOwedAlertWaitsForServerUid() {
   gCardTrace.clear();
   CHECK(learnServerUid(false) && strcmp(gServerUid, kServerUid) == 0);
   CHECK_TEXT(gCardTrace, "hub.get card.version ");
+  CHECK(gLiveJ == 0);
+}
+
+// The twenty-seventh review: sendEmailAlert() kicks the watchdog before each try at its note, and
+// a try can take the Notecard library's 29 seconds when the Notecard does not answer. At a
+// client's report, processNotefile() then deletes the report with a note.get of its own before
+// loop() kicks the watchdog again, and the two requests can outlast its 30 seconds. The watchdog
+// is kicked after the email, sent or not.
+static void testWatchdogKickedAfterAlertEmail() {
+  // Sent at the report that begins the dropping out.
+  freshServer();
+  gMillis = 1000000;
+  for (int d = 0; d < 7; ++d) dailyReport(kSilas, "Silas", kDay0 + (uint32_t)d * kDaySec, 829);
+  dailyReport(kSilas, "Silas", kDay0 + 7UL * kDaySec, 266);
+  gCardTrace.clear();
+  dailyReport(kSilas, "Silas", kDay0 + 8UL * kDaySec, 250);
+  CHECK(gEmails.size() == 1 && panelOf(kSilas).owed == 0);
+  CHECK_TEXT(gCardTrace, "kick note.add kick ");
+  // Refused at both of its tries: the kick comes after the second.
+  freshServer();
+  gMillis = 1000000;
+  for (int d = 0; d < 7; ++d) dailyReport(kSilas, "Silas", kDay0 + (uint32_t)d * kDaySec, 829);
+  dailyReport(kSilas, "Silas", kDay0 + 7UL * kDaySec, 266);
+  gCardReplies = {CARD_ERR, CARD_ERR};
+  gCardTrace.clear();
+  dailyReport(kSilas, "Silas", kDay0 + 8UL * kDaySec, 250);
+  CHECK(gEmails.empty() && panelOf(kSilas).owed == panelday::OWED_DROP);
+  CHECK_TEXT(gCardTrace, "kick note.add kick note.add kick ");
+  // Tried again from loop() and not answered at all (the library's time limit at each try): the
+  // same.
+  gCardReplies = {CARD_SILENT, CARD_SILENT};
+  gMillis += 300000;
+  gCardTrace.clear();
+  retryOwedPanelAlerts();
+  CHECK(gEmails.empty() && panelOf(kSilas).owed == panelday::OWED_DROP);
+  CHECK_TEXT(gCardTrace, "kick note.add kick note.add kick ");
+  // And sent at the next.
+  gMillis += 300000;
+  gCardTrace.clear();
+  retryOwedPanelAlerts();
+  CHECK(gEmails.size() == 1 && panelOf(kSilas).owed == 0);
+  CHECK_TEXT(gCardTrace, "kick note.add kick ");
   CHECK(gLiveJ == 0);
 }
 
@@ -9088,7 +9131,8 @@ static void testVerdictAlertWaitsForServerUid() {
   // A pass 5 minutes on asks again and waits again, and no pass follows for 5 minutes. Then
   // card.version gives the UID (hub.get still none): the pass 5 minutes on sends the email, with
   // the UID in its id. Each lookup kicks the watchdog before each request and after the last, as
-  // the dropping-out email's does.
+  // the dropping-out email's does, and each email is followed by a kick
+  // (testWatchdogKickedAfterAlertEmail()).
   gMillis += 300000;
   gCardTrace.clear();
   retryOwedPanelAlerts();
@@ -9102,7 +9146,7 @@ static void testVerdictAlertWaitsForServerUid() {
   gCardTrace.clear();
   retryOwedPanelAlerts();
   CHECK(gUidLookups == 6 && strcmp(gServerUid, kServerUid) == 0);
-  CHECK_TEXT(gCardTrace, "kick hub.get kick card.version kick kick note.add ");
+  CHECK_TEXT(gCardTrace, "kick hub.get kick card.version kick kick note.add kick ");
   CHECK(gEmails.size() == 1 &&
         gEmails[0].id == std::string(kServerUid) + "-big-dev:1-" + std::to_string((unsigned long)kDay0));
   CHECK(panelOf("dev:1").owed == 0 && fileOwed("dev:1") == 0);
@@ -9138,9 +9182,11 @@ static void testVerdictAlertWaitsForServerUid() {
   CHECK(findPanelClient("dev:1") != nullptr && findPanelClient("dev:1")->alertTryMillis == gMillis);
   gHubDevice = kServerUid;
   gMillis += 300000;
+  gCardTrace.clear();
   retryOwedPanelAlerts();
   CHECK(gUidLookups == 5 && strcmp(gServerUid, kServerUid) == 0);
   CHECK_TEXT(alertsSent(), "dev:2 drop, dev:2 weak, dev:1 big");
+  CHECK_TEXT(gCardTrace, "kick hub.get kick kick note.add kick kick note.add kick kick note.add kick ");
   std::string ids;
   for (const Email &email : gEmails) ids += (ids.empty() ? "" : " ") + email.id.substr(0, email.id.rfind('-'));
   CHECK_TEXT(ids, std::string(kServerUid) + "-drop-dev:2 " + kServerUid + "-weak-dev:2 " + kServerUid + "-big-dev:1");
@@ -11532,6 +11578,7 @@ int main() {
   testOwedAlertEmail();
   testOwedAlertKeepsItsId();
   testOwedAlertWaitsForServerUid();
+  testWatchdogKickedAfterAlertEmail();
   testOwedAlertOwnTime();
   testContactsRead();
   testEmailAlertResult();

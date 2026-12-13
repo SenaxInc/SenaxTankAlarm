@@ -15615,6 +15615,10 @@ static uint8_t sendOwedPanelAlerts(PanelClient &client, const char *siteName, ui
       snprintf(messageId, sizeof(messageId), "%s-%s-%s-%u", gServerUid, kPanelAlertIdWord[kind], client.clientUid,
                (unsigned)client.panel.alertAt(kind));
       sendEmailAlert(kPanelAlertSubject[kind], message, nullptr, &sendFailed, messageId);
+      // sendEmailAlert() kicks the watchdog before each try at its note, and a try can take the
+      // Notecard library's 29 seconds: at a client's report, processNotefile() then deletes the
+      // report with a request of its own before loop() kicks again. Kicked here, sent or not.
+      dfuKickWatchdog();
     }
     client.alertTryMillis = millis();
     if (sendFailed) {
