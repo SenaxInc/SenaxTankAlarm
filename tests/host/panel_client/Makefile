@@ -79,7 +79,7 @@ DAILY_O2   := $(BUILD_DIR)/daily_harness_o2
 DAILY_POOL8 := $(BUILD_DIR)/daily_harness_san_pool8
 DAILY_POOL5 := $(BUILD_DIR)/daily_harness_san_pool5
 
-.PHONY: test all clean check-arduinojson
+.PHONY: test all clean check-arduinojson FORCE
 
 all: $(CLIENT_SAN) $(CLIENT_O2) $(DAILY_SAN) $(DAILY_O2) $(DAILY_POOL8) $(DAILY_POOL5)
 
@@ -98,11 +98,16 @@ $(LIFTED): $(SKETCH) $(COMMON_DIR)/TankAlarm_Solar.cpp $(COMMON_DIR)/TankAlarm_S
 	@mkdir -p $(BUILD_DIR)
 	$(PYTHON) $(SUITE_DIR)/extract.py $(REPO_ROOT) $@ > /dev/null
 
-# daily_extract.py writes both files at once.
-$(DAILY_CODE): $(SKETCH) $(COMMON) $(SUITE_DIR)/daily_extract.py
+# daily_extract.py writes both files at once, from this one rule. With the types' file gone (the
+# code's still there), the rule runs all the same: FORCE, which is never up to date, is then a
+# prerequisite of it. (Not a grouped target, "&:", which GNU make has only from 4.3 on: macOS
+# comes with 3.81.)
+$(DAILY_CODE): $(SKETCH) $(COMMON) $(SUITE_DIR)/daily_extract.py $(if $(wildcard $(DAILY_TYPES)),,FORCE)
 	@mkdir -p $(BUILD_DIR)
 	$(PYTHON) $(SUITE_DIR)/daily_extract.py $(REPO_ROOT) $(DAILY_TYPES) $(DAILY_CODE) > /dev/null
 $(DAILY_TYPES): $(DAILY_CODE)
+
+FORCE:
 
 $(CLIENT_SAN): $(CLIENT_DEPS) | check-arduinojson
 	$(CXX) $(CXXFLAGS) $(SANITIZE) $(CPPFLAGS) $(CLIENT_SRC) -o $@

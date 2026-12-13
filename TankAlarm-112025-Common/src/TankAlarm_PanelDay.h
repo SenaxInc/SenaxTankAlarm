@@ -3691,7 +3691,8 @@ inline bool givesWayTo(const ClientPanel &held, uint32_t at) {
 // minute), unless that is no time or is more than CLOCK_AHEAD_SEC ahead of the reference, which
 // is the time the note reached Notehub, or the server's clock for a note without one (0: no
 // reference). Then it is the note's time at Notehub. Both stay the same when the server handles
-// a note twice, so that a day then replaces itself. 0 when neither is a time.
+// a note twice, so that a day then replaces itself. 0 when neither is a time. (A report that
+// reaches the server twice comes in two notes, each with its own time: see ReportsTaken.)
 static const double CLOCK_AHEAD_SEC = 600.0;
 
 inline uint32_t noteTime(double reported, double noteEpoch, double serverNow) {
@@ -3701,6 +3702,83 @@ inline uint32_t noteTime(double reported, double noteEpoch, double serverNow) {
   }
   return isTime(noteEpoch) ? (uint32_t)noteEpoch : 0;
 }
+
+// A daily report that reaches the server twice. Notehub's route from the clients to the server
+// (Route #1) passes the body of a client's note on, as it is, into a note of the server's own.
+// When Notehub repeats a call to it that did not answer in time but had added the note (the
+// route's automatic reroute on failure), or the call is sent again by hand from the route's log,
+// the server gets a second note of the report, with a time of its own. A report that has a time
+// of its own that the server takes (noteTime()) gives its day the same end in both notes, and
+// the day replaces itself. One without, from a client whose clock is not set or is too far
+// ahead, has the time of each note: its day would be kept twice, and a short day could count
+// twice toward a dropping out. So the server knows a report by its body. It keeps the hashes
+// (reportHash()) of the last REPORTS_TAKEN_MAX reports whose day it took, into its table of
+// panels or to wait for the file of them, in RAM, and a report whose body is among them brings
+// no day. One whose day was not taken (its client found no place in a full table, say) is not
+// among them: when it comes again it is handled again, and may find room made since.
+// What that cannot tell: a report sent again after REPORTS_TAKEN_MAX others were taken (each
+// client sends one a day, so with every client of a full table, more than a day later), or
+// after the server started again, is a day of its own once more. Two notes with the same body
+// are one report: when the client did send it twice (the day is then the same), and also when
+// the reports of two days from a client without a clock are the same in every figure, which
+// only chance does, as a report holds the battery's voltage, the signal's strength and more.
+// The second day is then not kept. And two reports that differ have the same hash about once
+// in four billion: the second one's day is then not kept either, as the day of a report lost
+// on the way is not.
+static const uint8_t REPORTS_TAKEN_MAX = 32;
+
+// FNV-1a, 32 bits, of what ArduinoJson writes of a note's body: ArduinoJson writes to any type
+// that has these two write()s.
+struct ReportHasher {
+  uint32_t hash;
+  size_t write(uint8_t c) {
+    hash = (uint32_t)((hash ^ c) * 16777619u);
+    return 1;
+  }
+  size_t write(const uint8_t *s, size_t n) {
+    for (size_t i = 0; i < n; ++i) {
+      write(s[i]);
+    }
+    return n;
+  }
+};
+
+inline uint32_t reportHash(JsonVariantConst report) {
+  ReportHasher hasher = {2166136261u};
+  serializeJson(report, hasher);
+  return hasher.hash;
+}
+
+// The hashes of the last REPORTS_TAKEN_MAX reports whose day was taken. Zeroed it is empty, and
+// it has no constructor (see Strip).
+class ReportsTaken {
+ public:
+  void clear() {
+    count_ = 0;
+    next_ = 0;
+  }
+  bool has(uint32_t hash) const {
+    for (uint8_t i = 0; i < count_; ++i) {
+      if (held_[i] == hash) {
+        return true;
+      }
+    }
+    return false;
+  }
+  // With REPORTS_TAKEN_MAX held, `hash` takes the place of the oldest.
+  void add(uint32_t hash) {
+    held_[next_] = hash;
+    next_ = (uint8_t)((next_ + 1) % REPORTS_TAKEN_MAX);
+    if (count_ < REPORTS_TAKEN_MAX) {
+      ++count_;
+    }
+  }
+
+ private:
+  uint32_t held_[REPORTS_TAKEN_MAX];
+  uint8_t count_;
+  uint8_t next_;
+};
 
 // ---------------------------------------------------------------------------------------------
 // The server's JSON

@@ -722,6 +722,12 @@ struct PanelClient {
 };
 static PanelClient gPanelClients[MAX_CLIENT_METADATA];
 static uint8_t gPanelClientCount = 0;
+// The daily reports whose panel days were taken last (notePanelDay()), by the hashes of their
+// bodies: one that reaches the server again brings no day (handleDaily(), panelday::ReportsTaken).
+// In RAM only.
+static panelday::ReportsTaken gPanelReportsTaken;
+static_assert(panelday::REPORTS_TAKEN_MAX >= MAX_CLIENT_METADATA,
+              "the reports taken must hold a day of reports, one from each client the server keeps");
 // The days and the alarms that arrive while the file of panel days is still to be taken up, in
 // the order they arrive. See holdPanelArrival() and settlePanelDays().
 static panelday::Arrivals gPanelWaiting;
@@ -3404,7 +3410,7 @@ static ClientMetadata *findOrCreateClientMetadata(const char *clientUid);
 static const char *panelSiteName(const char *clientUid);
 static panelday::Settings panelSettingsFor(const char *clientUid, const panelday::ClientPanel &held);
 static int panelOffsetMinutes();
-static void notePanelDay(const char *clientUid, const char *siteName, JsonObjectConst day, uint32_t end);
+static bool notePanelDay(const char *clientUid, const char *siteName, JsonObjectConst day, uint32_t end);
 static bool notePanelAlarm(const char *clientUid, JsonDocument &doc, double epoch, panelday::Alert *alert);
 static void addPanelsToDailyEmail(JsonDocument &doc, double now);
 static void addPanelStatus(JsonObject clientObj, const char *clientUid);
@@ -14653,10 +14659,19 @@ static void handleDaily(JsonDocument &doc, double epoch) {
   }
 
   // The solar panel's figures for the day this report ends: minutes with sun, highest voltage,
-  // best power (a client with a SunSaver MPPT, in the report's solar block)
+  // best power (a client with a SunSaver MPPT, in the report's solar block). Not of a report that
+  // reached the server before: Notehub's route can bring one twice, in two notes with a time each
+  // (panelday::ReportsTaken).
   if (!dailySolar.isNull() && dailySolar["panel"].is<JsonObject>()) {
-    notePanelDay(clientUid, doc["s"] | "", dailySolar["panel"].as<JsonObjectConst>(),
-                 panelday::noteTime(doc["t"] | 0.0, epoch, currentEpoch()));
+    const uint32_t report = panelday::reportHash(doc.as<JsonVariantConst>());
+    if (gPanelReportsTaken.has(report)) {
+      Serial.print(F("Daily report from "));
+      Serial.print(clientUid);
+      Serial.println(F(" arrived again: its panel day was taken the first time"));
+    } else if (notePanelDay(clientUid, doc["s"] | "", dailySolar["panel"].as<JsonObjectConst>(),
+                            panelday::noteTime(doc["t"] | 0.0, epoch, currentEpoch()))) {
+      gPanelReportsTaken.add(report);
+    }
   }
 
   // Process alarm summary from daily report (backup notification path).
@@ -15156,32 +15171,36 @@ static int panelOffsetMinutes() {
 // arrives late, or a second time, begins no dropping out; what the profiles and the battery say
 // is read again at every day, a late one too (panelday::ClientPanel::addDay()). While the file
 // of panel days is still to be taken up, the day waits for it (holdPanelArrival()).
-static void notePanelDay(const char *clientUid, const char *siteName, JsonObjectConst day, uint32_t end) {
+// True when the day was taken: into the table of panels, or to wait for the file. A report whose
+// day was not (its layout is not read, it has no time, the table has no place for its client, or
+// it is older than all the days that its client's panel keeps) may come again: taken again, it
+// does what it did the first time, or finds room that has been made since.
+static bool notePanelDay(const char *clientUid, const char *siteName, JsonObjectConst day, uint32_t end) {
   panelday::DayMark mark;
   uint16_t darkHours = 0;
   if (!panelday::readDay(day, end, &mark, &darkHours)) {
     Serial.print(F("Panel day from "));
     Serial.print(clientUid);
     Serial.println(F(" is not in a layout this server reads"));
-    return;
+    return false;
   }
   if (end == 0) {
     Serial.print(F("Panel day from "));
     Serial.print(clientUid);
     Serial.println(F(" has no time, and the note has none: not kept"));
-    return;
+    return false;
   }
   panelday::Arrival arrival;
   if (!panelday::arrivalOf(clientUid, panelday::ARRIVAL_DAY, mark, darkHours, &arrival)) {
-    return;  // no id, or one too long to be a client's
+    return false;  // no id, or one too long to be a client's
   }
   if (!gPanelDaysTaken) {
     holdPanelArrival(arrival);
-    return;
+    return true;
   }
   PanelClient *held = takePanelArrival(arrival);
   if (!held) {
-    return;
+    return false;
   }
   // The emails that this day's changes owe, or ones that an earlier try could not send, from the
   // first kind on. One that is not sent here holds no pass back and moves no turn, nor does it hold
@@ -15196,6 +15215,7 @@ static void notePanelDay(const char *clientUid, const char *siteName, JsonObject
   // would lose the email. An email that the Notecard did not take is in the file as owed.
   gPanelDaysDirty = true;
   savePanelDaysIfDirty(true);
+  return true;
 }
 
 // An arrival that comes while the file of panel days is still to be taken up waits for it
@@ -17070,7 +17090,9 @@ static void buildEmailMessageId(char *out, size_t outLen) {
 // to send it to, or an email too large for its buffer (which another try would not change).
 // When there is no memory for all of the recipients' addresses, a caller that gives `failed`
 // gets true and no email, and tries again; for a caller that does not, the email goes to the
-// addresses there was memory for.
+// addresses there was memory for. The same goes for the message id alone: a caller that gives
+// `failed` gets true and sends the email whole on its next try, and for one that does not, the
+// email goes without its id, as one too large with its id does for either caller.
 #ifndef MAX_EMAIL_ALERT_RECIPIENTS
 #define MAX_EMAIL_ALERT_RECIPIENTS 10  // cost/size guard per alert
 #endif
@@ -17202,9 +17224,6 @@ static uint8_t sendEmailAlert(const char *subject, const char *message, const ch
   doc["subject"] = subject ? subject : "TankAlarm Alert";
   doc["message"] = message;
   doc["type"] = "alarm";  // lets the Route #5 template distinguish alarms from daily reports
-  char messageId[80];
-  buildEmailMessageId(messageId, sizeof(messageId));
-  doc["id"] = messageId;  // char[] assignment copies into the document
   if (doc.overflowed()) {
     // Out of memory: an email that lacks its recipients or its message is not one to send.
     Serial.println(F("ERROR: out of memory for an email alert - not sent"));
@@ -17212,6 +17231,24 @@ static uint8_t sendEmailAlert(const char *subject, const char *message, const ch
       *failed = true;
     }
     return 0;
+  }
+  // The message id, by which the bridge skips the second try of the note.add below when the
+  // first one did reach the Notecard, goes in last. Without the memory for it, a caller that
+  // tries again (`failed`) is told so, as for the recipients, and its next try sends the email
+  // whole; for one that does not, the email goes without it, as it does when it is too large with
+  // it (below). overflowed() stays true once anything found no memory, so it is the id itself
+  // that is looked at.
+  char messageId[80];
+  buildEmailMessageId(messageId, sizeof(messageId));
+  doc["id"] = messageId;  // char[] assignment copies into the document
+  if (!doc["id"].is<const char *>()) {
+    if (failed) {
+      Serial.println(F("ERROR: out of memory for an email alert's message id - not sent, to be tried again"));
+      *failed = true;
+      return 0;
+    }
+    Serial.println(F("WARNING: out of memory for an email alert's message id - sent without it"));
+    doc.remove("id");
   }
 
   // Room for the longest message any caller gives, an alert of a solar panel or its battery of up

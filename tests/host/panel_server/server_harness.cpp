@@ -115,8 +115,9 @@ struct Email {
   std::string subject, message;
   std::string fileThen;  // the file of panel days as it was when the email was sent
   std::string to;
-  std::string id;           // "" when it went without one
+  std::string id;         // the message id, by which the bridge tells a second try of the note
   size_t bodyLength = 0;    // of its JSON, as sendEmailAlert() wrote it
+  bool idInBody = false;  // whether the body has an "id" at all (null or not)
 };
 static std::vector<Email> gEmails;
 static uint8_t sendSmsAlert(const char *message, const char *alarmId = nullptr, const char *listKey = "smsAlertRecipients") {
@@ -279,6 +280,7 @@ struct NotecardStub {
         email.to = note["to"] | "";
         email.id = note["id"] | "";
         email.bodyLength = req->body->text.size();
+        email.idInBody = req->body->text.find("\"id\":") != std::string::npos;
         gEmails.push_back(email);
       }
     } else if (reply == CARD_OK) {
@@ -646,6 +648,7 @@ static void freshServer() {
   memset(gPanelClients, 0, sizeof(gPanelClients));
   gPanelClientCount = 0;
   memset((void *)&gPanelWaiting, 0, sizeof(gPanelWaiting));  // nothing waits: as the sketch starts
+  memset((void *)&gPanelReportsTaken, 0, sizeof(gPanelReportsTaken));  // no report taken yet
   gPanelDaysTaken = false;
   gPanelDaysLoadTries = 0;
   gPanelDaysLoadMillis = 0;
@@ -711,6 +714,7 @@ static void loseRam(const std::vector<std::string> &cachedClients) {
   memset(gPanelClients, 0, sizeof(gPanelClients));
   gPanelClientCount = 0;
   memset((void *)&gPanelWaiting, 0, sizeof(gPanelWaiting));  // nothing waits: as the sketch starts
+  memset((void *)&gPanelReportsTaken, 0, sizeof(gPanelReportsTaken));  // no report taken yet
   gPanelDaysTaken = false;
   gPanelDaysLoadTries = 0;
   gPanelDaysLoadMillis = 0;
@@ -1610,11 +1614,12 @@ static void testDailyReport() {
   CHECK(panelOf(kSilas).strip.size() == 3);
   CHECK(panelOf(kSilas).strip.newest() && panelOf(kSilas).strip.newest()->end == 1796544030UL);
   // A note without a time at Notehub: the client's time is held against the server's clock.
-  // One far ahead of it is no time to keep the day at ...
+  // One far ahead of it is no time to keep the day at ... (A report of its own: the one before
+  // again would be known as such, and bring no day: testReportArrivesTwice().)
   gSerial.clear();
   gNow = 1796630500.0;
   dailyNote("{\"c\":\"dev:860000000000001\",\"s\":\"Silas\",\"t\":1899999999,\"p\":0,"
-            "\"solar\":{\"panel\":{\"seen\":1440,\"sun\":600,\"vMax\":19.2,\"wMax\":54.9}},\"sensors\":[]}",
+            "\"solar\":{\"panel\":{\"seen\":1440,\"sun\":601,\"vMax\":19.2,\"wMax\":54.9}},\"sensors\":[]}",
             0.0);
   CHECK(panelOf(kSilas).strip.size() == 3);
   CHECK(gSerial.find("has no time, and the note has none: not kept") != std::string::npos);
@@ -3152,11 +3157,20 @@ static void testEmailAlertResult() {
   CHECK(sendEmailAlert("Subject", "Message", nullptr, &failed) == 1 && !failed);
   CHECK(gEmails.size() == 3);
   // Out of memory at each allocation in turn: never an email without its parts, and a failure
-  // that is told as one, until the memory suffices.
+  // that is told as one, until the memory suffices. The message id is the last of them: for this
+  // caller, which tries again, memory that ran out there is a failure too, and its next try sends
+  // the email whole, id and all (the review's eighteenth round).
+  const std::string::size_type npos = std::string::npos;
+  const char *const kIdLacked = "WARNING: out of memory for an email alert's message id - sent without it\n";
+  const char *const kIdRetried = "ERROR: out of memory for an email alert's message id - not sent, to be tried again\n";
   int sent = 0;
   int failures = 0;
+  int withoutId = 0;
+  int idRetried = 0;
+  long idRun = -1;
   for (long left = 0; left < 200; ++left) {
     gEmails.clear();
+    gSerial.clear();
     heapLeft(left);
     failed = false;
     const uint8_t queued = sendEmailAlert("Subject", "Message of the alert", nullptr, &failed);
@@ -3167,14 +3181,71 @@ static void testEmailAlertResult() {
       CHECK_TEXT(gEmails.empty() ? "" : gEmails[0].message, "Message of the alert");
       CHECK_TEXT(gEmails.empty() ? "" : gEmails[0].subject, "Subject");
       CHECK_TEXT(gEmails.empty() ? "" : gEmails[0].to, "ops@example.com");
+      if (!gEmails.empty() && !gEmails[0].idInBody) {
+        ++withoutId;
+      } else {
+        CHECK(!gEmails.empty() && !gEmails[0].id.empty() && gSerial.find("message id") == npos);
+      }
     } else {
       ++failures;
       CHECK(failed && gEmails.empty());
       CHECK(sent == 0);  // once the memory suffices it keeps sufficing
+      if (gSerial.find(kIdRetried) != npos) {
+        ++idRetried;
+        idRun = left;
+      }
     }
   }
-  CHECK(sent > 150 && failures >= 3);
-  printf("  (the email alert out of memory: %d runs without the email, all told as failures; %d with it)\n", failures, sent);
+  CHECK(sent > 150 && failures >= 3 && withoutId == 0 && idRetried == 1);
+  CHECK(idRun == failures - 1);  // the last run without the email: the id is the last part
+  printf("  (the email alert out of memory: %d runs without the email, all told as failures, %d of them for its message id alone; %d with it, %d of them without its message id)\n",
+         failures, idRetried, sent, withoutId);
+  // One allocation alone fails, each in turn, for a caller that tries again and for one that
+  // does not (a tank alarm's, a battery's). The message id's: the email of the caller that does
+  // not try again goes without the id, and the one that does is told of a failure, to send the
+  // email whole on its next try. Any other is a failure for both, as above.
+  for (int asks = 0; asks < 2; ++asks) {
+    int lacked = 0;
+    int retried = 0;
+    int whole = 0;
+    int none = 0;
+    for (long left = 0; left < 200; ++left) {
+      gEmails.clear();
+      gSerial.clear();
+      heapLeft(left, 1);
+      failed = false;
+      const uint8_t queued = asks ? sendEmailAlert("Subject", "Message of the alert", nullptr, &failed)
+                                  : sendEmailAlert("Subject", "Message of the alert");
+      const bool ranOut = gAlloc.failed > 0;
+      heapLeft(-1);
+      if (queued == 1) {
+        CHECK(!failed && gEmails.size() == 1);
+        CHECK_TEXT(gEmails.empty() ? "" : gEmails[0].message, "Message of the alert");
+        CHECK_TEXT(gEmails.empty() ? "" : gEmails[0].to, "ops@example.com");
+        if (!gEmails.empty() && !gEmails[0].idInBody) {
+          ++lacked;
+          CHECK(ranOut && gSerial.find(kIdLacked) != npos && asks == 0);
+        } else {
+          ++whole;
+          CHECK(!ranOut && !gEmails.empty() && !gEmails[0].id.empty());
+        }
+      } else {
+        ++none;
+        CHECK(ranOut && gEmails.empty());
+        CHECK(failed == (asks == 1));  // told as a failure to the caller that tries again
+        CHECK(whole == 0);
+        if (gSerial.find(kIdRetried) != npos) {
+          ++retried;
+          CHECK(asks == 1 && gSerial.find(kIdLacked) == npos);
+        }
+      }
+    }
+    CHECK(lacked == (asks == 0 ? 1 : 0) && retried == (asks == 1 ? 1 : 0) && whole > 150 && none >= 3);
+    if (lacked != (asks == 0 ? 1 : 0) || retried != (asks == 1 ? 1 : 0)) {
+      printf("  (one allocation failing, %s: %d runs sent without the id, %d not sent for it)\n",
+             asks ? "a caller that tries again" : "nobody asks", lacked, retried);
+    }
+  }
   CHECK(gLiveJ == 0);
 }
 
@@ -5084,7 +5155,9 @@ static void testFileNotReadYet() {
     gSerial.clear();
     CHECK(!removeClientMetadata("dev:2"));  // a second time: its removal waits, and nothing of it arrived since
     CHECK(gPanelWaiting.size() == 4 && gSerial.find("waits for the file") == npos);
-    removed[5]();
+    // Another report of dev:2's day (removed[5] itself, which comes below, would be known when it
+    // came again, and would bring no day then).
+    dailyReport("dev:2", "East", day9 + kDaySec, 705);
     CHECK(gPanelWaiting.size() == 5 && gPanelClientCount == 0 && gWrites == 0);
     CHECK(removeClientMetadata("dev:2") && gPanelWaiting.size() == 6);  // ... and now something did
     CHECK(!removeClientMetadata("dev:2") && gPanelWaiting.size() == 6);
@@ -6547,10 +6620,10 @@ static void testMoreWaitedThanCan() {
     snprintf(uid, sizeof(uid), "dev:%d", c + 1);
     return std::string(uid);
   };
-  const auto report = [=](int d, int c, uint32_t late = 0) -> std::function<void()> {
+  const auto report = [=](int d, int c, uint32_t late = 0, unsigned sun = 700) -> std::function<void()> {
     const std::string uid = uidOf(c);
     const uint32_t end = kDay0 + (uint32_t)d * kDaySec + (uint32_t)c + (c == MAX_CLIENT_METADATA ? 3600UL : 0UL) + late;
-    return [=] { dailyReport(uid.c_str(), "Site", end, 700); };
+    return [=] { dailyReport(uid.c_str(), "Site", end, sun); };
   };
   // Two weeks of 20 clients, each at its second of the day.
   freshServer();
@@ -6700,7 +6773,8 @@ static void testMoreWaitedThanCan() {
     CHECK(fileText().find("\"c\":\"dev:21\"") == npos && linesIn(fileText()) == MAX_CLIENT_METADATA);
   }
   // A report that arrives after the file is settled finds the same table. Of 41 that wait, the
-  // oldest is dev:1's report of day 14 again (one of the others is there twice), and this time
+  // oldest is dev:1's report of day 14 again (dev:2 has two reports of day 15 among the others:
+  // one report twice would be known the second time, and would not wait), and this time
   // the newcomer's report of day 15 comes once the file is settled, before dev:1's own. The
   // table has dev:1 at day 13, two days and an hour before it, and dev:1 keeps its place.
   // The server's clock is not set as the file is settled: the time then goes by the newest
@@ -6710,7 +6784,7 @@ static void testMoreWaitedThanCan() {
     for (int c = 0; c < MAX_CLIENT_METADATA + 1; ++c) {
       oneDay.push_back(report(14, c));
     }
-    oneDay.push_back(report(15, 1));
+    oneDay.push_back(report(15, 1, 0, 699));
     for (int c = 1; c < MAX_CLIENT_METADATA; ++c) {
       oneDay.push_back(report(15, c));
     }
@@ -6786,7 +6860,8 @@ static void testMoreWaitedThanCan() {
   }
   // The newest of what still waits may be the first of it: a report on time, and after it the
   // late reports of clients that were away. With the server's clock not set the time goes by
-  // that first one. (dev:1's report of day 14 is the one dropped once more.)
+  // that first one. (dev:1's report of day 14 is the one dropped once more. dev:19 has two reports
+  // of day 15 among them: one report twice would be known the second time, and would not wait.)
   {
     Notes oneDay;
     oneDay.push_back(report(14, 0));
@@ -6798,7 +6873,7 @@ static void testMoreWaitedThanCan() {
       oneDay.push_back(report(15, c));
     }
     oneDay.push_back(report(15, MAX_CLIENT_METADATA));
-    oneDay.push_back(report(15, MAX_CLIENT_METADATA - 2));
+    oneDay.push_back(report(15, MAX_CLIENT_METADATA - 2, 0, 699));
     CHECK(oneDay.size() == 41);
     writeFileText(twoWeeks);
     loseRam({});
@@ -10282,6 +10357,122 @@ static void testWaitingEmailHoldsNothingBack() {
   CHECK(gLiveJ == 0);
 }
 
+// (u) A daily report that reaches the server twice (the review's eighteenth round). Notehub's
+// route from the clients passes the body of a client's note on, as it is, into a note of the
+// server's own. When it repeats a call that did not answer in time but had added the note, or the
+// call is sent again by hand from the route's log, the server gets a second note of the report,
+// with another time. A report whose time the server takes gives its day the same end in both,
+// and the day replaces itself. Before, one without (the client's clock not set, or ahead of the
+// note by more than ten minutes) had its day kept once at each note's time, and a short day so
+// counted twice or more toward the dropping out: here it began the dropping out on its own.
+static void reportNote(const char *uid, double t, double noteEpoch, unsigned sunMin, const char *volts = "12.9") {
+  char json[512];
+  snprintf(json, sizeof(json),
+           "{\"c\":\"%s\",\"s\":\"Silas\",\"t\":%.0f,\"p\":0,\"v\":%s,\"vs\":\"mppt\","
+           "\"solar\":{\"bv\":%s,\"av\":0.3,\"panel\":{\"seen\":1440,\"sun\":%u,\"vMax\":19.2,\"wMax\":54.9}},"
+           "\"sensors\":[],\"m\":false}",
+           uid, t, volts, volts, sunMin);
+  gNow = noteEpoch + 10.0;
+  dailyNote(json, noteEpoch);
+}
+static void testReportArrivesTwice() {
+  const std::string::size_type npos = std::string::npos;
+  const char *const kAgain = "Daily report from dev:860000000000001 arrived again: its panel day was taken the first time\n";
+  // A client whose clock is not set ("t" 0): seven good days of its own time before, then a short
+  // day that ends at its note's time. Notehub repeats the call 30 s, a minute and 5 minutes on.
+  freshServer();
+  for (int d = 0; d < 7; ++d) dailyReport(kSilas, "Silas", kDay0 + (uint32_t)d * kDaySec, 829);
+  const double first = (double)(kDay0 + 7UL * kDaySec) + 30.0;
+  gSerial.clear();
+  reportNote(kSilas, 0.0, first, 266);
+  CHECK(panelOf(kSilas).strip.size() == 8 && gSerial.find("arrived again") == npos);
+  reportNote(kSilas, 0.0, first + 30.0, 266);
+  reportNote(kSilas, 0.0, first + 90.0, 266);
+  reportNote(kSilas, 0.0, first + 390.0, 266);
+  // One day, the first note's; nothing begins; the file has it once.
+  CHECK(panelOf(kSilas).strip.size() == 8);
+  CHECK(panelOf(kSilas).strip.newest() != nullptr && panelOf(kSilas).strip.newest()->end == (uint32_t)first);
+  CHECK(panelOf(kSilas).usualSunMin == 0 && gEmails.empty());
+  CHECK(countOf(gSerial, kAgain) == 3);
+  CHECK(fileText().find(std::to_string((uint32_t)first + 30U)) == npos);
+  CHECK(fileText().find(std::to_string((uint32_t)first + 90U)) == npos);
+  CHECK(fileText().find(std::to_string((uint32_t)first + 390U)) == npos);
+  // The next day's report, another short day, is a report of its own: 2 of the last 3 days
+  // short, and the email goes out, once, also when that report comes twice.
+  reportNote(kSilas, 0.0, first + kDaySec, 250);
+  CHECK(panelOf(kSilas).strip.size() == 9 && panelOf(kSilas).usualSunMin == 829 && gEmails.size() == 1);
+  reportNote(kSilas, 0.0, first + kDaySec + 60.0, 250);
+  CHECK(panelOf(kSilas).strip.size() == 9 && gEmails.size() == 1);
+  CHECK(countOf(gSerial, kAgain) == 4);
+
+  // A clock more than ten minutes ahead of both notes: each note's time, before.
+  freshServer();
+  const double note = (double)kDay0 + 30.0;
+  reportNote(kSilas, note + 1200.0, note, 600);
+  reportNote(kSilas, note + 1200.0, note + 60.0, 600);
+  CHECK(panelOf(kSilas).strip.size() == 1 && panelOf(kSilas).strip.newest()->end == (uint32_t)note);
+  // Ahead of the first note by more than ten minutes, and of the repeat by less: the first has
+  // the note's time, the repeat its own.
+  freshServer();
+  reportNote(kSilas, note + 700.0, note, 600);
+  reportNote(kSilas, note + 700.0, note + 300.0, 600);
+  CHECK(panelOf(kSilas).strip.size() == 1 && panelOf(kSilas).strip.newest()->end == (uint32_t)note);
+
+  // A report with a time of its own the server takes: one day before as now, whether the second
+  // note is a repeat of the route's or the same note handled again.
+  freshServer();
+  dailyReport(kSilas, "Silas", kDay0, 600);
+  dailyReport(kSilas, "Silas", kDay0, 600);
+  reportNote(kSilas, (double)kDay0, (double)kDay0 + 300.0, 600);
+  CHECK(panelOf(kSilas).strip.size() == 1 && panelOf(kSilas).strip.newest()->end == kDay0);
+
+  // Reports that differ are a day each, also when they come seconds apart (a Notecard that sends
+  // two days' reports at once after a time without a link), and also when no more than the
+  // battery's voltage differs.
+  freshServer();
+  reportNote(kSilas, 0.0, note, 600);
+  reportNote(kSilas, 0.0, note + 5.0, 610);
+  reportNote(kSilas, 0.0, note + 10.0, 610, "12.8");
+  CHECK(panelOf(kSilas).strip.size() == 3);
+  CHECK(gSerial.find("arrived again") == npos);
+  // A report is known by the whole of its body, not by its solar block: two days of a client
+  // whose clock is set, with the same figures in that block, are two days.
+  freshServer();
+  reportNote(kSilas, (double)kDay0, (double)kDay0 + 30.0, 600);
+  reportNote(kSilas, (double)(kDay0 + kDaySec), (double)(kDay0 + kDaySec) + 30.0, 600);
+  CHECK(panelOf(kSilas).strip.size() == 2 && gSerial.find("arrived again") == npos);
+
+  // While the file of panel days is still to be taken up, the repeat does not wait.
+  freshServer();
+  gPanelDaysTaken = false;
+  reportNote(kSilas, 0.0, note, 600);
+  reportNote(kSilas, 0.0, note + 30.0, 600);
+  CHECK(gPanelWaiting.size() == 1);
+  CHECK(countOf(gSerial, kAgain) == 1);
+  gPanelDaysTaken = true;
+
+  // How far back it knows a report: among the last REPORTS_TAKEN_MAX that brought a day. Here
+  // the other client's reports, one a day, come between the first note and the repeat. (A limit
+  // named in the description: a repeat after more is a day of its own.)
+  freshServer();
+  reportNote(kSilas, 0.0, note, 600);
+  for (uint32_t d = 0; d + 1 < panelday::REPORTS_TAKEN_MAX; ++d) {
+    dailyReport("dev:2", "East", kDay0 + 3600U + d * kDaySec, 700);
+  }
+  reportNote(kSilas, 0.0, note + 60.0, 600);
+  CHECK(panelOf(kSilas).strip.size() == 1 && countOf(gSerial, kAgain) == 1);
+  dailyReport("dev:2", "East", kDay0 + 3600U + (panelday::REPORTS_TAKEN_MAX - 1U) * kDaySec, 700);
+  reportNote(kSilas, 0.0, note + 120.0, 600);
+  CHECK(panelOf(kSilas).strip.size() == 2 && countOf(gSerial, kAgain) == 1);
+
+  // Nor after a restart, which loses what RAM held (a limit named in the description).
+  freshServer();
+  reportNote(kSilas, 0.0, note, 600);
+  restartServer({kSilas});
+  reportNote(kSilas, 0.0, note + 60.0, 600);
+  CHECK(panelOf(kSilas).strip.size() == 2 && gSerial.find("arrived again") == npos);
+}
+
 // (t) The daily email that is too large leaves out its id, and then its solar panel lines. Once the
 // lines are out, the id may fit again: it then goes back in, so that the bridge can still tell the
 // server's own retry of the note.add from a second email. A report that fits with everything is as
@@ -10466,6 +10657,7 @@ int main() {
   testOwedEmailWaitsForChangedSettings();
   testWaitingEmailHoldsNothingBack();
   testDailyEmailIdBackWithoutTheLines();
+  testReportArrivesTwice();
   CHECK(gOpenFiles == 0);
   remove(hostPath(kDaysFile).c_str());
   remove((hostPath(kDaysFile) + ".tmp").c_str());
