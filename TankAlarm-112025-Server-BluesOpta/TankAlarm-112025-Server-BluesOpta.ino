@@ -16556,13 +16556,15 @@ static void notePanelEstimateInputsDue() {
 }
 
 // From cacheClientConfigFromBuffer(): a client's new settings, at once. Another count of panels
-// clears the record (panelday::estimateOtherPanels(), panelday::noteEstimateInputs()), and the
-// days that hold hours before this save are the old panels': lastEnd moves on to a day past the end
-// of the half hour that the save falls in by the server's clock (currentEpoch()), as a day's
-// profile holds the SLOTS whole half hours before the one its report went out in
-// (panelday::heldHalf()), so that none of them folds into the new record: not one whose profile
-// holds the half hour of the save, which the old panels gave until the save (a day past the save
-// itself would let a report a few seconds later fold with it), not the day under way at the save,
+// clears the record (panelday::estimateOtherPanels(), panelday::noteEstimateInputs()), and the days
+// that hold hours before this save are the old panels': lastEnd moves on to a day past the end of
+// the half hour that the save falls in by a clock CLOCK_AHEAD_SEC ahead of the server's
+// (currentEpoch()), the save's half hour below, as a day's profile holds the SLOTS whole half hours
+// before the one its report went out in (panelday::heldHalf()) by the client's clock, which can be
+// that much ahead of the server's while the server takes the report's time (panelday::noteTime()),
+// so that none of them folds into the new record: not one whose profile holds the half hour of the
+// save by the client's clock, which the old panels gave until the save (a day past the save itself
+// would let a report a few seconds later fold with it), not the day under way at the save,
 // whose best half hour can be the old panels', nor a day that ended before it, however late its
 // report arrives (a client that was off while its panels were changed sends the reports it held
 // when it is back), nor the days that wait in the strip (a fold that found no memory for the
@@ -16594,7 +16596,11 @@ static void notePanelEstimateInputsDue() {
 // as a removal is, so that a restart before the daily write neither brings the old figures back nor
 // folds the old panels' later days into the new record; a write that fails is tried again soon
 // (gPanelEstimatesSaveSoon). That is a write for each change of the count, an owner's action; no
-// other change of the settings asks for one before the daily write.
+// other change of the settings asks for one before the daily write. A client whose clock is more
+// than CLOCK_AHEAD_SEC ahead is a limit: the first day that folds can hold up to 20 minutes before
+// the save, more where its report waited on its Notecard (noteTime() then takes the time that the
+// report reached Notehub in place of the client's own, and places its half hours by that, as much
+// later than they were; or takes the client's own where the report waited long enough).
 static void notePanelEstimateConfig(const char *clientUid, JsonVariantConst config) {
   if (!gPanelEstimatesTaken) {
     // The file is still to be read: after a start, and after a restore until the restored file is
@@ -16619,10 +16625,13 @@ static void notePanelEstimateConfig(const char *clientUid, JsonVariantConst conf
     }
     const double now = currentEpoch();
     if (panelday::isTime(now)) {
-      // The end of the save's half hour, then a day: a report that ends later holds no half hour
-      // that began before the save. The clock's fraction of a second counts: a save at 13:00:00.5
-      // falls in the half hour of 13:00, which ends at 13:30.
-      const uint32_t halfEnd = (uint32_t)(ceil(now / panelday::SLOT_SEC) * panelday::SLOT_SEC);
+      // The end of the half hour that the save falls in by a clock CLOCK_AHEAD_SEC ahead of the
+      // server's, then a day: a report that ends later holds no half hour that began before the
+      // save, from a client whose clock is no more ahead than that (see above). The clock's
+      // fraction of a second counts: a save at 12:50:00.5 falls in the half hour of 13:00 by such a
+      // clock, which ends at 13:30.
+      const uint32_t halfEnd =
+          (uint32_t)(ceil((now + panelday::CLOCK_AHEAD_SEC) / panelday::SLOT_SEC) * panelday::SLOT_SEC);
       const uint32_t past = halfEnd + (uint32_t)panelday::SLOTS * panelday::SLOT_SEC;
       if (past > held->estimate.lastEnd) {
         held->estimate.lastEnd = past;

@@ -12367,18 +12367,20 @@ static void testEstimateSavesAtOnce() {
 }
 
 // A save of another count of panels moves lastEnd on to a day past the end of the half hour that
-// the save falls in (Copilot's review 7 of PR 348). A day's profile holds the SLOTS whole half hours
-// before the one its report went out in (panelday::heldHalf()), so a report a day and 30 seconds
-// after a save made a minute before a half hour's end still holds that half hour, which the old
-// panels gave for all but that minute: it is not folded, and neither raises the figures nor is
-// counted. (Before, lastEnd was a day past the save itself, and that report raised the power to
-// the old panels' best.) After a save at a half hour's start no half hour of the old panels is in
-// a report that ends past a day after it, and one 30 seconds past that day folds, as a day close
-// after lastEnd: it raises the figures and is not counted. The clock's fraction of a second counts
-// (Copilot's review 8): a save half a second after a half hour began falls in that half hour, and
-// a report 30 seconds past a day after it still holds it, so that report is not folded either.
-// (Before, the fraction was dropped before the rounding: the save counted as one at the half
-// hour's start, and that report raised the power to the old panels' best.)
+// the save falls in by a clock CLOCK_AHEAD_SEC (ten minutes) ahead of the server's, as a client's
+// clock can be (Copilot's reviews 7 and 15 of PR 348; testEstimateSaveWithClientClockAhead()). A
+// day's profile holds the SLOTS whole half hours before the one its report went out in
+// (panelday::heldHalf()), so after a save at 12:49:00, 12:59:00 by such a clock, a report at
+// 12:59:30 a day later still holds the half hour of 12:30, which the old panels gave for 19
+// minutes of it: it is not folded, and neither raises the figures nor is counted. (Before review
+// 7, lastEnd was a day past the save itself, and that report raised the power to the old panels'
+// best.) After a save at 12:50:00, 13:00:00 by such a clock, no half hour of the old panels is in a
+// report that ends past 13:00 a day later, and one at 13:00:30 folds, as a day close after lastEnd:
+// it raises the figures and is not counted. The clock's fraction of a second counts (Copilot's
+// review 8): a save at 12:50:00.5 falls in the half hour of 13:00 by a clock ten minutes ahead, and
+// the report at 13:00:30.5 a day later is not folded either, though by a clock that is right it
+// holds none of the old panels' half hours (the cost of the ten minutes). (Before review 15 that
+// save fell in the half hour of 12:30, and that report raised the power to the old panels' best.)
 static void testEstimateSaveRoundsToTheHalfHour() {
   const auto noteSettings = [](const char *uid, const char *payload) {
     JsonDocument doc;
@@ -12399,17 +12401,20 @@ static void testEstimateSaveRoundsToTheHalfHour() {
     const panelday::Estimate kept = estimateOf("dev:1");
     CHECK(gPanelEstimatesTaken && kept.count == 2 && kept.lastEnd == kDay0 + 2UL * kDaySec);
     CHECK(kept.pkTenths[0] == 181 && kept.harvestDays[0] + kept.harvestDays[1] > 1);
-    // One panel, saved a minute before 13:00 (way 0), at 13:00 (way 1) or half a second after it
-    // (way 2), whose half hour ends at 13:30.
-    const double save = way == 0 ? halfEnd - 60.0 : (way == 1 ? (double)halfEnd : halfEnd + 0.5);
+    // One panel, saved at 12:49:00 (way 0), 12:50:00 (way 1) or 12:50:00.5 (way 2): `fast` is the
+    // save's time by a clock ten minutes ahead, a minute before 13:00, at 13:00 or half a second
+    // after it, by which the save of way 2 falls in the half hour that ends at 13:30.
+    const double fast = way == 0 ? halfEnd - 60.0 : (way == 1 ? (double)halfEnd : halfEnd + 0.5);
+    const double save = fast - panelday::CLOCK_AHEAD_SEC;
     gNow = save;
     setSettings(0, "dev:1", kOnePanel);
     noteSettings("dev:1", kOnePanel);
     const panelday::Estimate one = estimateOf("dev:1");
     CHECK(one.count == 1 && one.lastEnd == halfEnd + (way == 2 ? 1800UL : 0UL) + kDaySec);
     CHECK(one.pkTenths[0] == 0 && one.pkTenths[1] == 0 && one.harvestDays[0] + one.harvestDays[1] == 0);
-    // The report 30 seconds past a day after the save, whose best half hour is the old panels'.
-    const uint32_t end = (uint32_t)(save + kDaySec + 30.0);
+    // The report 30 seconds past a day after `fast`, from a clock that is right, whose best half
+    // hour is the old panels'.
+    const uint32_t end = (uint32_t)(fast + kDaySec + 30.0);
     CHECK(panelday::heldHalf(end, 25) == (halfEnd - 1800UL) / 1800UL + (way == 0 ? 0UL : 48UL));
     dailyReport("dev:1", "", end, 829, 1440, more);
     CHECK(panelOf("dev:1").strip.size() == 4);  // the day is taken
@@ -12420,6 +12425,101 @@ static void testEstimateSaveRoundsToTheHalfHour() {
       CHECK(after.lastEnd == end && after.pkTenths[0] == 181);
     }
     CHECK(after.harvestDays[0] + after.harvestDays[1] == 0 && after.count == 1);
+  }
+}
+
+// A client whose clock runs ahead of the server's, after a save of another count of panels
+// (Copilot's review 15 of PR 348). The server takes a report's time from the client's clock where
+// that is no more than CLOCK_AHEAD_SEC (ten minutes) ahead of the time its note reached Notehub
+// (panelday::noteTime()), and the report's half hours are by the client's clock too, so lastEnd
+// moves on to a day past the end of the half hour that the save falls in by a clock that much
+// ahead of the server's. A clock two minutes ahead, and a save at 13:29:00 by the server's clock
+// (13:39:00 by one ten minutes ahead): the report at 13:31 a day later by the client's clock holds
+// its half hour of 13:30 on the day of the save, which began at 13:28 by the server's, before the
+// save, and is not folded; the report a day after it is. (Before, lastEnd was a day past 13:30, and
+// that report raised the power to the old panels' best.) A clock ten minutes ahead, the most that
+// the server takes: after a save at 13:19:59 the report at 13:30:30 a day later by that clock,
+// whose oldest half hour began a second after the save, folds, as a day close after lastEnd; after
+// a save at 13:20:00.5 it is not folded, as that half hour began half a second before the save. A
+// clock fifteen minutes ahead is a limit: the server takes the time that its note reached Notehub
+// in place of the client's own and places the client's half hours by it, fifteen minutes later
+// than they were, and the report at 13:45:40 a day after a save at 13:19:00, 13:31:10 by the
+// server's clock, folds, though its oldest half hour began at 13:15, before the save (pinned).
+static void testEstimateSaveWithClientClockAhead() {
+  const auto noteSettings = [](const char *uid, const char *payload) {
+    JsonDocument doc;
+    CHECK(deserializeJson(doc, payload) == DeserializationError::Ok);
+    notePanelEstimateConfig(uid, doc.as<JsonVariantConst>());
+  };
+  // dev:1's report of a day that ends at `t` by its own clock, from a clock `ahead` seconds ahead
+  // of the server's: it went out at t - ahead by the server's clock and reached Notehub 30 seconds
+  // later. Its best half hour is the old panels' (kHillProf's highest level, at 12:30 UTC).
+  const auto report = [](uint32_t t, double ahead) {
+    char json[512];
+    snprintf(json, sizeof(json),
+             "{\"c\":\"dev:1\",\"s\":\"\",\"t\":%lu,\"p\":0,\"v\":12.9,\"vs\":\"mppt\",\"solar\":{\"bv\":12.9,"
+             "\"av\":0.3,\"panel\":{\"seen\":1440,\"sun\":829,\"vMax\":19.2,\"wMax\":54.9,\"pk\":18.1,\"wh\":111,"
+             "\"prof\":\"%s\"}},\"sensors\":[],\"m\":false}",
+             (unsigned long)t, kHillProf);
+    gNow = (double)t - ahead + 40.0;
+    dailyNote(json, (double)t - ahead + 30.0);
+  };
+  // 13:00 UTC on the day of the third report, and the ways: how far the client's clock is ahead,
+  // the save by the server's clock, the report a day later by the client's clock, and whether it
+  // folds.
+  const uint32_t at13 = kDay0 + 2UL * kDaySec + 5UL * 3600UL;
+  struct Way {
+    double ahead;
+    double save;
+    uint32_t t;
+    bool folds;
+  };
+  const Way ways[] = {
+      {120.0, at13 + 29.0 * 60.0, at13 + kDaySec + 31UL * 60UL, false},
+      {600.0, at13 + 19.0 * 60.0 + 59.0, at13 + kDaySec + 30UL * 60UL + 30UL, true},
+      {600.0, at13 + 20.0 * 60.0 + 0.5, at13 + kDaySec + 30UL * 60UL + 30UL, false},
+      {900.0, at13 + 19.0 * 60.0, at13 + kDaySec + 45UL * 60UL + 40UL, true},
+  };
+  for (const Way &w : ways) {
+    freshServer();
+    setSettings(0, "dev:1", kTwoPanels);
+    for (int d = 0; d < 3; ++d) profileReport("dev:1", d, kHillProf, "18.1", 111);
+    gMillis += 300000;
+    loopEstimates();
+    const panelday::Estimate kept = estimateOf("dev:1");
+    CHECK(gPanelEstimatesTaken && kept.count == 2 && kept.lastEnd == kDay0 + 2UL * kDaySec);
+    CHECK(kept.pkTenths[0] == 181 && kept.harvestDays[0] + kept.harvestDays[1] > 1);
+    gNow = w.save;
+    setSettings(0, "dev:1", kOnePanel);
+    noteSettings("dev:1", kOnePanel);
+    // A day past 13:30, or past 14:00 where the save is later than 13:20 by the server's clock
+    // (13:30 by one ten minutes ahead).
+    const panelday::Estimate one = estimateOf("dev:1");
+    const uint32_t cut = at13 + (w.save - at13 <= 20.0 * 60.0 ? 1800UL : 3600UL) + kDaySec;
+    CHECK(one.count == 1 && one.lastEnd == cut && one.pkTenths[0] == 0 && one.pkTenths[1] == 0);
+    // The report's oldest half hour, 13:30 on the day of the save by the client's clock, and when
+    // it began by the server's.
+    const double oldest = (double)panelday::heldHalf(w.t, 27) * panelday::SLOT_SEC - w.ahead;
+    CHECK(panelday::heldHalf(w.t, 27) == (at13 + 1800UL) / 1800UL);
+    report(w.t, w.ahead);
+    // The day is taken, and ends at the client's time, or (fifteen minutes ahead) at the note's.
+    const bool ownTime = w.ahead <= panelday::CLOCK_AHEAD_SEC;
+    const uint32_t end = ownTime ? w.t : (uint32_t)((double)w.t - w.ahead + 30.0);
+    CHECK(panelOf("dev:1").strip.size() == 4 && panelOf("dev:1").strip.newest()->end == end);
+    CHECK(ownTime ? (oldest < w.save) != w.folds : (oldest < w.save && w.folds));
+    const panelday::Estimate after = estimateOf("dev:1");
+    if (w.folds) {
+      CHECK(after.lastEnd == end && after.pkTenths[0] == 181);
+    } else {
+      CHECK(after.lastEnd == one.lastEnd && after.pkTenths[0] == 0 && after.pkTenths[1] == 0);
+    }
+    CHECK(after.harvestDays[0] + after.harvestDays[1] == 0 && after.count == 1);
+    if (!w.folds) {
+      // The report a day later holds none of the old panels' half hours, and folds.
+      report(w.t + kDaySec, w.ahead);
+      const panelday::Estimate next = estimateOf("dev:1");
+      CHECK(next.lastEnd == w.t + kDaySec && next.pkTenths[0] == 181 && next.count == 1);
+    }
   }
 }
 
@@ -12534,6 +12634,7 @@ int main() {
   testRemovedWhileEstimatesUnread();
   testEstimateSavesAtOnce();
   testEstimateSaveRoundsToTheHalfHour();
+  testEstimateSaveWithClientClockAhead();
   testHeldOverDayAfterCountChange();
   testLateReadAsFirst();
   testTooManyWait();

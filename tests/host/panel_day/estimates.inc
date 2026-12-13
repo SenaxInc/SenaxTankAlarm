@@ -1144,13 +1144,14 @@ static void testFewerPanelsWaitForTheStrip() {
 // A fill day's Voc is the highest panel voltage of its whole day, and a day can be longer than the
 // 24 hours of its profile: one held over to the next report (its figures did not fit into the one
 // before), or one whose report went out late. A save of the settings that enters another count of
-// panels moves lastEnd on to a day past the end of the save's half hour (the server's
-// notePanelEstimateConfig(), done here by hand), and the first day that ends after it can so hold
-// hours before the save, the old panels', in its voltage, though not in its profile. It gives its
-// Voc only where the day before it in the strip ended no more than a day before lastEnd: at or
-// after the end of the save's half hour. A day that gives none is not counted as a fill day. Days
-// after a lastEnd that is the end of a day folded are not held back so (the day before them ended
-// at lastEnd or later), nor is a record's first day.
+// panels moves lastEnd on to a day past the end of the save's half hour, the half hour that the
+// save falls in by a clock CLOCK_AHEAD_SEC ahead (the server's notePanelEstimateConfig(), done here
+// by hand), and the first day that ends after it can so hold hours before the save, the old
+// panels', in its voltage, though not in its profile. It gives its Voc only where the day before it
+// in the strip ended no more than a day before lastEnd: at or after the end of the save's half
+// hour. A day that gives none is not counted as a fill day. Days after a lastEnd that is the end of
+// a day folded are not held back so (the day before them ended at lastEnd or later), nor is a
+// record's first day.
 static void testVocOfADayLongerThanItsProfile() {
   // Two panels in series, 44.0 V: a clear day, then two sunny ones on which the battery fills, all
   // 100.0 W at best. In their place one panel of the same power, 22.0 V.
@@ -1168,7 +1169,8 @@ static void testVocOfADayLongerThanItsProfile() {
   };
   const auto saveOnePanel = [](Estimate *est, uint32_t at) {
     CHECK(noteEstimateInputs(est, EstimateInputs{1, 0, 12}));
-    est->lastEnd = (at + SLOT_SEC - 1U) / SLOT_SEC * SLOT_SEC + (uint32_t)SLOTS * SLOT_SEC;
+    const uint32_t fast = at + (uint32_t)CLOCK_AHEAD_SEC;  // the save by a clock that much ahead
+    est->lastEnd = (fast + SLOT_SEC - 1U) / SLOT_SEC * SLOT_SEC + (uint32_t)SLOTS * SLOT_SEC;
   };
   {
     // Saved at 08:50, fifty minutes after day 2's report: lastEnd is a day past 09:00. The next
