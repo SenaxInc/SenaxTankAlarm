@@ -13557,6 +13557,7 @@ int main() {
   testCountChangeClears();
   testEstimateOtherPanels();
   testFewerPanelsWaitForTheStrip();
+  testVocOfADayLongerThanItsProfile();
   testEstimateDaysOfTheTwoWeeks();
   testEstimateInputsOf();
   testShownAfterThreeDays();

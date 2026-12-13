@@ -11614,6 +11614,69 @@ static void testEstimateSaveRoundsToTheHalfHour() {
   }
 }
 
+// A day longer than the 24 hours of its profile, after a save of another count of panels
+// (Copilot's review 11 of PR 348). A report carries the panel's highest voltage of all the polls
+// since the report before it, and its half hours of the 24 hours before it; a report that could
+// not carry the panel's day leaves it to the next one, which carries 48 hours of polls as one day.
+// After a save an hour past a report, the day that the next report but one carries ends past
+// lastEnd (a day past the end of the save's half hour), and its half hours are the new panel's,
+// but its highest voltage is the old panels', from the hour before the save. It gives no Voc and
+// is not counted as a fill day (panelday::foldPanel()), as the day before it in the strip ended
+// before the save's half hour did; the next day gives the new panel's. (Before, that day's 44.0 V
+// of two panels in series became the Voc of the one panel, the half-year's highest from then on.)
+static void testHeldOverDayAfterCountChange() {
+  const auto noteSettings = [](const char *uid, const char *payload) {
+    JsonDocument doc;
+    CHECK(deserializeJson(doc, payload) == DeserializationError::Ok);
+    notePanelEstimateConfig(uid, doc.as<JsonVariantConst>());
+  };
+  // dev:1's report of the day that ends `d` days after kDay0, covered for `seenMin` minutes with
+  // `sunMin` of sun, its highest panel voltage `vMax` (V) and its half hours `prof` at 18.1 W at
+  // best.
+  const auto report = [](int d, const char *prof, const char *vMax, unsigned seenMin, unsigned sunMin) {
+    char json[512];
+    snprintf(json, sizeof(json),
+             "{\"c\":\"dev:1\",\"s\":\"\",\"t\":%lu,\"p\":0,\"v\":12.9,\"vs\":\"mppt\",\"solar\":{\"bv\":12.9,"
+             "\"av\":0.3,\"panel\":{\"seen\":%u,\"sun\":%u,\"vMax\":%s,\"wMax\":54.9,\"pk\":18.1,\"wh\":111,"
+             "\"prof\":\"%s\"}},\"sensors\":[],\"m\":false}",
+             (unsigned long)(kDay0 + (uint32_t)d * kDaySec), seenMin, sunMin, vMax, prof);
+    gNow = (double)(kDay0 + (uint32_t)d * kDaySec) + 40.0;
+    dailyNote(json, gNow - 10.0);
+  };
+  freshServer();
+  setSettings(0, "dev:1", kTwoPanels);
+  // Two panels in series, 44.0 V at the most: a clear day, then two sunny days on which the
+  // battery fills.
+  report(0, kHillProf, "44.0", 1440, 829);
+  report(1, kTableProf, "44.0", 1440, 829);
+  report(2, kTableProf, "44.0", 1440, 829);
+  gMillis += 300000;
+  loopEstimates();
+  const panelday::Estimate two = estimateOf("dev:1");
+  CHECK(gPanelEstimatesTaken && two.count == 2 && two.lastEnd == kDay0 + 2 * kDaySec);
+  CHECK(two.vocTenths[0] == 440 && two.fillDays[0] == 2 && two.harvestDays[0] == 1);
+  // One panel of 22.0 V, saved an hour after the last report, at 09:00:40 UTC: lastEnd is a day
+  // past 09:30.
+  gNow += 3600.0;
+  setSettings(0, "dev:1", kOnePanel);
+  noteSettings("dev:1", kOnePanel);
+  const panelday::Estimate one = estimateOf("dev:1");
+  CHECK(one.count == 1 && one.lastEnd == kDay0 + 3 * kDaySec + 3UL * 1800UL);
+  CHECK(one.vocTenths[0] == 0 && one.fillDays[0] == 0 && one.harvestDays[0] == 0);
+  // Day 3's report could not carry the panel's day; day 4's carries 48 hours from day 2's report
+  // on, with 44.0 V from before the save.
+  report(4, kTableProf, "44.0", 2880, 1658);
+  CHECK(panelOf("dev:1").strip.size() == 4 && panelOf("dev:1").strip.newest()->seenMin == 2880);
+  const panelday::Estimate held = estimateOf("dev:1");
+  CHECK(held.lastEnd == kDay0 + 4 * kDaySec && held.vocTenths[0] == 0 && held.vocTenths[1] == 0);
+  CHECK(held.fillDays[0] == 0 && held.fillDays[1] == 0 && held.harvestDays[0] == 0 && held.count == 1);
+  // Day 5, 24 hours of the new panel: its Voc, counted.
+  report(5, kTableProf, "22.0", 1440, 829);
+  const panelday::Estimate next = estimateOf("dev:1");
+  CHECK(next.lastEnd == kDay0 + 5 * kDaySec && next.vocTenths[0] == 220 && next.fillDays[0] == 1);
+  CHECK(next.vocTenths[1] == 0 && next.fillDays[1] == 0 && next.harvestDays[0] == 0 && next.count == 1);
+}
+
 int main() {
   const char *const tmp = getenv("TMPDIR");
   snprintf(gDir, sizeof(gDir), "%s/panelharnessXXXXXX", (tmp != nullptr && tmp[0] != '\0') ? tmp : "/tmp");
@@ -11657,6 +11720,7 @@ int main() {
   testRemovedWhileEstimatesUnread();
   testEstimateSavesAtOnce();
   testEstimateSaveRoundsToTheHalfHour();
+  testHeldOverDayAfterCountChange();
   testLateReadAsFirst();
   testTooManyWait();
   testLateReadIntoFullTable();

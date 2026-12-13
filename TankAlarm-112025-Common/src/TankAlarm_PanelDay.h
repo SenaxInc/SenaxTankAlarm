@@ -5214,7 +5214,9 @@ struct Estimate {
                            // the settings that enters another count of panels moves it on: to a
                            // day past the end of the save's half hour where the server's clock is
                            // set, or to the strip's newest day where that is later, as while the
-                           // clock is not set (notePanelEstimateConfig())
+                           // clock is not set (notePanelEstimateConfig()). A fill day past it gives
+                           // its Voc only where the strip's day before that one ended no more than
+                           // a day before lastEnd (foldPanel())
   uint16_t pkTenths[2];    // the best half hour of a harvest day (DayMark::peakWTenths), tenths of a watt
   uint16_t vocTenths[2];   // the highest panel voltage of a fill day (DayMark::maxVTenths), tenths of a volt
   uint8_t harvestDays[2];  // the harvest days counted, 255 at the most
@@ -5350,8 +5352,18 @@ inline void rollHalves(Estimate *est, uint8_t half) {
 // folded, whatever the strip holds of it now, as a report handled again can take a day's profile
 // away after the day was counted. lastEnd can also be a day past the end of the half hour of a save
 // of the settings that entered another count of panels (Estimate::lastEnd): a day that ends less
-// than PROFILE_APART_SEC after it raises the figures and is not counted either. True when lastEnd
-// moved.
+// than PROFILE_APART_SEC after it raises the figures and is not counted either. A day's profile,
+// and so its best half hour, holds the SLOTS whole half hours before the one its report went out
+// in (heldHalf()), but its highest panel voltage is of all its polls since the report before it,
+// and a day can be longer than its profile: one held over to the next report (its figures did not
+// fit into the one before), or one whose report went out late. The first day that ends past such
+// a lastEnd can so hold hours before the save in its voltage, the old panels', though not in its
+// profile. So a fill day gives the Voc only where the day before it in the strip ended no more
+// than a day before lastEnd, at or after the end of the save's half hour, and one that gives none
+// is not counted, as one without a voltage is not. That holds of every day after a lastEnd that
+// is the end of a day folded, as the day before it ended at lastEnd or later, and of a record's
+// first day (lastEnd 0); a day with none before it in the strip (the strip was lost, or the
+// record waited for more days than the strip holds) gives none. True when lastEnd moved.
 inline bool foldPanel(const Strip &strip, Estimate *est) {
   const uint32_t was = est->lastEnd;
   // The classes read the strip once: each day is classed against the strip as it is now, also
@@ -5378,7 +5390,12 @@ inline bool foldPanel(const Strip &strip, Estimate *est) {
         ++est->harvestDays[0];
       }
     }
-    if ((kinds & (ESTIMATE_FULL | ESTIMATE_FILLED)) != 0 && m.maxVTenths >= ESTIMATE_LEAST_VOC_TENTHS) {
+    // A fill day's highest voltage is of all its polls since the report before it (see above),
+    // and is taken only where the day before it ended no more than a day before lastEnd. (No
+    // wrap: that day ended no later than this one, a time.)
+    const bool ownVolts = est->lastEnd == 0 ||
+                          (i > 0 && strip.at(i - 1).end + (uint32_t)SLOTS * SLOT_SEC >= est->lastEnd);
+    if ((kinds & (ESTIMATE_FULL | ESTIMATE_FILLED)) != 0 && m.maxVTenths >= ESTIMATE_LEAST_VOC_TENTHS && ownVolts) {
       if (m.maxVTenths > est->vocTenths[0]) {
         est->vocTenths[0] = m.maxVTenths;
       }

@@ -468,8 +468,10 @@ static void testHarvestDaysSetPower() {
   CHECK(estimateKinds(alone, 0) == ESTIMATE_FILLED);
   CHECK(foldPanel(alone, &filled));
   CHECK(sameEstimate(filled, estimateOf(dayEnd(0), 0, 0, 0, 0, 1, 0, 214, 0)));
-  // The settings as last read are the record's own: the fold keeps them.
-  Estimate kept = estimateOf(dayEnd(0) - kDaySec, 0, 0, 0, 0, 0, 0, 0, 0, 2, ENTERED_VOC, 24, 1);
+  // The settings as last read are the record's own: the fold keeps them. (Its first day: with a
+  // lastEnd and no day before it in the strip, the day would give no Voc, as foldPanel() cannot
+  // tell when it began: testVocOfADayLongerThanItsProfile().)
+  Estimate kept = estimateOf(0, 0, 0, 0, 0, 0, 0, 0, 0, 2, ENTERED_VOC, 24, 1);
   CHECK(foldPanel(alone, &kept));
   CHECK(sameEstimate(kept, estimateOf(dayEnd(0), 0, 0, 0, 0, 1, 0, 214, 0, 2, ENTERED_VOC, 24, 1)));
 }
@@ -1137,6 +1139,119 @@ static void testFewerPanelsWaitForTheStrip() {
   }
   peText(fewer, text, sizeof(text));
   CHECK_TEXT(text, "{\"wp\":\"f\",\"o\":[209,3]}");
+}
+
+// A fill day's Voc is the highest panel voltage of its whole day, and a day can be longer than the
+// 24 hours of its profile: one held over to the next report (its figures did not fit into the one
+// before), or one whose report went out late. A save of the settings that enters another count of
+// panels moves lastEnd on to a day past the end of the save's half hour (the server's
+// notePanelEstimateConfig(), done here by hand), and the first day that ends after it can so hold
+// hours before the save, the old panels', in its voltage, though not in its profile. It gives its
+// Voc only where the day before it in the strip ended no more than a day before lastEnd: at or
+// after the end of the save's half hour. A day that gives none is not counted as a fill day. Days
+// after a lastEnd that is the end of a day folded are not held back so (the day before them ended
+// at lastEnd or later), nor is a record's first day.
+static void testVocOfADayLongerThanItsProfile() {
+  // Two panels in series, 44.0 V: a clear day, then two sunny ones on which the battery fills, all
+  // 100.0 W at best. In their place one panel of the same power, 22.0 V.
+  const auto oldPanels = [](Strip *strip, Estimate *est) {
+    *est = noEstimate();
+    CHECK(noteEstimateInputs(est, EstimateInputs{2, 0, 12}));
+    CHECK(strip->add(estimateDay(dayEnd(0), kHillProfile, 1000, 440)));
+    CHECK(foldPanel(*strip, est));
+    for (int day = 1; day <= 2; ++day) {
+      CHECK(strip->add(estimateDay(dayEnd(day), kTableProfile, 1000, 440)));
+      CHECK(estimateKinds(*strip, (uint8_t)day) == (ESTIMATE_FULL | ESTIMATE_FILLED));
+      CHECK(foldPanel(*strip, est));
+    }
+    CHECK(est->vocTenths[0] == 440 && est->fillDays[0] == 2 && est->harvestDays[0] == 1);
+  };
+  const auto saveOnePanel = [](Estimate *est, uint32_t at) {
+    CHECK(noteEstimateInputs(est, EstimateInputs{1, 0, 12}));
+    est->lastEnd = (at + SLOT_SEC - 1U) / SLOT_SEC * SLOT_SEC + (uint32_t)SLOTS * SLOT_SEC;
+  };
+  {
+    // Saved at 08:50, fifty minutes after day 2's report: lastEnd is a day past 09:00. The next
+    // report could not carry the panel's day, so the one after it carries two days as one, 48
+    // hours of polls: its highest voltage is the old panels', from the morning of the save, and its
+    // profile (its last 24 hours) the new panel's. No Voc, and no fill day; the next day gives both.
+    Strip strip{};
+    Estimate est;
+    oldPanels(&strip, &est);
+    saveOnePanel(&est, dayEnd(2) + 50U * 60U);
+    CHECK(est.lastEnd == dayEnd(3) + 2U * SLOT_SEC && est.vocTenths[0] == 0 && est.fillDays[0] == 0);
+    CHECK(strip.add(estimateDay(dayEnd(4), kTableProfile, 1000, 440, 2880)));
+    CHECK(estimateKinds(strip, 3) == (ESTIMATE_FULL | ESTIMATE_FILLED));
+    CHECK(foldPanel(strip, &est));
+    CHECK(sameEstimate(est, estimateOf(dayEnd(4), 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 12, 1)));
+    CHECK(strip.add(estimateDay(dayEnd(5), kTableProfile, 1000, 220)));
+    CHECK(foldPanel(strip, &est));
+    CHECK(sameEstimate(est, estimateOf(dayEnd(5), 0, 0, 0, 0, 1, 0, 220, 0, 1, 0, 12, 1)));
+  }
+  {
+    // The day held over is a clear one: its power is of its profile, the new panel's, and is
+    // taken. A clear day gives no Voc in any case.
+    Strip strip{};
+    Estimate est;
+    oldPanels(&strip, &est);
+    saveOnePanel(&est, dayEnd(2) + 50U * 60U);
+    CHECK(strip.add(estimateDay(dayEnd(4), kHillProfile, 1000, 440, 2880)));
+    CHECK(estimateKinds(strip, 3) == ESTIMATE_HARVEST);
+    CHECK(foldPanel(strip, &est));
+    CHECK(sameEstimate(est, estimateOf(dayEnd(4), 1000, 0, 1, 0, 0, 0, 0, 0, 1, 0, 12, 1)));
+  }
+  {
+    // Saved at 08:10, ten minutes after day 2's report: lastEnd is a day past 08:30. Day 3's
+    // report goes out an hour late, so its day began ten minutes before the save, and its highest
+    // voltage can be the old panels'. It is past lastEnd, not counted (less than 20 hours after
+    // it), and gives no Voc. Day 4's, on time, began after the save.
+    Strip strip{};
+    Estimate est;
+    oldPanels(&strip, &est);
+    saveOnePanel(&est, dayEnd(2) + 10U * 60U);
+    CHECK(est.lastEnd == dayEnd(3) + SLOT_SEC);
+    CHECK(strip.add(estimateDay(dayEnd(3) + kHourSec, kTableProfile, 1000, 440)));
+    CHECK(foldPanel(strip, &est));
+    CHECK(sameEstimate(est, estimateOf(dayEnd(3) + kHourSec, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 12, 1)));
+    CHECK(strip.add(estimateDay(dayEnd(4), kTableProfile, 1000, 220)));
+    CHECK(foldPanel(strip, &est));
+    CHECK(sameEstimate(est, estimateOf(dayEnd(4), 0, 0, 0, 0, 1, 0, 220, 0, 1, 0, 12, 1)));
+  }
+  {
+    // Saved at 07:40, twenty minutes before day 2's report: lastEnd is a day past 08:00, the end of
+    // day 2 itself, so day 3 began at the end of the save's half hour. Its report goes out half a
+    // minute late: past lastEnd, not counted, and its Voc is taken.
+    Strip strip{};
+    Estimate est;
+    oldPanels(&strip, &est);
+    saveOnePanel(&est, dayEnd(2) - 20U * 60U);
+    CHECK(est.lastEnd == dayEnd(3));
+    CHECK(strip.add(estimateDay(dayEnd(3) + 30U, kTableProfile, 1000, 220)));
+    CHECK(foldPanel(strip, &est));
+    CHECK(sameEstimate(est, estimateOf(dayEnd(3) + 30U, 0, 0, 0, 0, 0, 0, 220, 0, 1, 0, 12, 1)));
+  }
+  {
+    // With no save between, a day held over gives its Voc: the panels are the same.
+    Strip strip{};
+    Estimate est;
+    oldPanels(&strip, &est);
+    CHECK(strip.add(estimateDay(dayEnd(4), kTableProfile, 1000, 450, 2880)));
+    CHECK(foldPanel(strip, &est));
+    CHECK(sameEstimate(est, estimateOf(dayEnd(4), 1000, 0, 1, 0, 3, 0, 450, 0, 2, 0, 12, 1)));
+  }
+  {
+    // The strip holds no day before it (the strip was lost while the record was kept): it is not
+    // known to have begun after the save, and gives no Voc. A record's first day gives its own.
+    Strip strip{};
+    Estimate est = estimateOf(0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 12, 1);
+    saveOnePanel(&est, dayEnd(2) + 50U * 60U);
+    CHECK(strip.add(estimateDay(dayEnd(4), kTableProfile, 1000, 440)));
+    CHECK(foldPanel(strip, &est));
+    CHECK(sameEstimate(est, estimateOf(dayEnd(4), 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 12, 1)));
+    Estimate first = estimateOf(0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 12, 1);
+    CHECK(foldPanel(strip, &first));
+    CHECK(sameEstimate(first, estimateOf(dayEnd(4), 0, 0, 0, 0, 1, 0, 440, 0, 1, 0, 12, 1)));
+  }
 }
 
 // The days that a record counts are read as readDays() reads them (daysRead()): only those that

@@ -16454,7 +16454,11 @@ static void notePanelEstimateInputsDue() {
 // report arrives (a client that was off while its panels were changed sends the reports it held
 // when it is back), nor the days that wait in the strip (a fold that found no memory for the
 // settings, foldPanelEstimates()), to whose newest day lastEnd moves where that is later (the
-// server's clock more than a day behind the client's). Where lastEnd is a day past the save's half
+// server's clock more than a day behind the client's). A day longer than the 24 hours of its
+// profile (held over to the next report, or one whose report went out late) can end past lastEnd
+// and still hold hours before the save in its highest voltage, though not in its profile: it gives
+// no Voc and is not counted as a fill day (panelday::foldPanel()), as the day before it in the
+// strip ended before the end of the save's half hour. Where lastEnd is a day past the save's half
 // hour, the cost: it is no day's end, the day under way is not counted, and nor is the day after it
 // where that one ends less than PROFILE_APART_SEC after lastEnd (the end of the save's half hour
 // less than that before the day under way ends): it raises the figures but is not counted
