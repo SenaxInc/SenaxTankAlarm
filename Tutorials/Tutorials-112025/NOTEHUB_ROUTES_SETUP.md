@@ -526,7 +526,8 @@ where the kind is `drop` (dropping out), `weak`, `small` (too small for its site
 days of backup). The server tries such an email again every 5 minutes until the Notecard takes
 its note, also after a restart, and every try has this id: where a try reached the Notecard and
 its answer was lost, the bridge sends the email once (within the 6 hours that it remembers an
-id).
+id). `server` never stands in for the UID here: while the server has no UID (its Notecard gave
+none at the start), it asks the Notecard again at each try, and the email waits for it.
 
 ### Option A — Route configuration (SendGrid)
 

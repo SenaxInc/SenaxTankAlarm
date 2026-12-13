@@ -85,6 +85,7 @@ assert LOOSE or stores.count('{ "/fs" PANEL_DAYS_PATH,            "panel days", 
 parts.append(stores)
 parts.append('static void storeNoteLoad(uint8_t store, TankAlarmStored found);\n'
              'static bool storeMaySave(uint8_t store);\n'
+             'static bool learnServerUid();\n'
              'static bool loadStoreJson(uint8_t store, JsonDocument &doc, uint8_t attempts, bool wantArray);\n'
              'static TankAlarmStored readContactsConfig(JsonDocument &doc);\n')
 protos = between('static const char *panelSiteName(const char *clientUid);\n', 'static void retryPanelDaysLoad();\n', True)
@@ -106,8 +107,8 @@ for name in ['isValidClientUid', 'findClientMetadata', 'findOrCreateClientMetada
              'findOrCreatePanelClient', 'removePanelClient', 'panelSiteName', 'panelSettingsFor',
              'panelOffsetMinutes', 'notePanelDay', 'holdPanelArrival',
              'takePanelArrival', 'sendOwedPanelAlerts',
-             'retryOwedPanelAlerts', 'notePanelAlarm', 'panelSaidOtherwiseSince', 'addPanelsToDailyEmail',
-             'savePanelDays', 'savePanelDaysIfDirty',
+             'learnServerUid', 'retryOwedPanelAlerts', 'notePanelAlarm', 'panelSaidOtherwiseSince',
+             'addPanelsToDailyEmail', 'savePanelDays', 'savePanelDaysIfDirty',
              'readPanelDays', 'settlePanelDays', 'loadPanelDays', 'retryPanelDaysLoad', 'storeNoteLoad', 'storeMaySave',
              'loadStoreJson', 'readContactsConfig', 'loadContactsConfig',
              'emailListHas', 'addToEmailList', 'sendEmailAlert', 'addPanelStatus', 'addPanelsToClientList',
@@ -123,6 +124,10 @@ too_large = between('      if (status == ConfigDispatchStatus::PayloadTooLarge) 
 assert LOOSE or 'respondStatus(client, 413,' in too_large
 parts.append('static void answerConfigDispatch(EthernetClient &client, ConfigDispatchStatus status) {\n' + too_large +
              '}\n')
+
+# The start asks the Notecard for the server's device UID through learnServerUid(), the function
+# that sendOwedPanelAlerts() asks again with while the server has none.
+assert LOOSE or function('initializeNotecard').count('\n  learnServerUid();\n') == 1
 
 # setup() takes up the file of panel days, once.
 start = '  loadPanelDays();  // Each client\'s solar panel days\n'

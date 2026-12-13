@@ -255,7 +255,9 @@ The server generates daily reports:
      Apps Script bridge on `/email-setup` uses it and the Notehub event ID to skip route
      retries of an email it has already sent. Each alert email about a solar panel or its
      battery keeps one id over all of its tries, also after a restart, so a try whose answer
-     was lost is not sent twice
+     was lost is not sent twice. The id names the server by its Notecard's device UID: while
+     the server has none (its Notecard gave none at the start), it asks the Notecard again at
+     each try, and the alert waits for the UID
 
 ## Troubleshooting
 

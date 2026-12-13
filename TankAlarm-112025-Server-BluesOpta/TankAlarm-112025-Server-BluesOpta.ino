@@ -3275,6 +3275,7 @@ static double loadServerHeartbeatEpoch();
 static bool saveServerHeartbeatEpoch(double epoch);
 static void printHardwareRequirements();
 static void initializeNotecard();
+static bool learnServerUid();
 static void ensureTimeSync();
 static double currentEpoch();
 static void scheduleNextDailyEmail();
@@ -9865,6 +9866,47 @@ static void printHardwareRequirements() {
   Serial.println(F("-----------------------------"));
 }
 
+// The Notecard's device UID, which is the server's (gServerUid): from hub.get's "device", else from
+// card.version's. A UID already known stays where the Notecard gives none. True when the server
+// has a UID. initializeNotecard() asks at the start; sendOwedPanelAlerts() asks again while the
+// server has none (a Notecard that was slow to start, say), as the id of the email it sends has to
+// name the server the same way at every try, also after a restart.
+static bool learnServerUid() {
+  // Retrieve the Notecard device UID via hub.get (returns "device" field)
+  J *req = notecard.newRequest("hub.get");
+  if (req) {
+    J *rsp = notecard.requestAndResponse(req);
+    if (rsp) {
+      const char *err = JGetString(rsp, "err");
+      if (err && err[0] != '\0') {
+        Serial.print(F("WARNING: hub.get failed: "));
+        Serial.println(err);
+      }
+      const char *uid = JGetString(rsp, "device");
+      if (uid && uid[0] != '\0') {
+        strlcpy(gServerUid, uid, sizeof(gServerUid));
+      }
+      notecard.deleteResponse(rsp);
+    }
+  }
+
+  // Fallback: try card.version if hub.get didn't return a device UID
+  if (gServerUid[0] == '\0') {
+    req = notecard.newRequest("card.version");
+    if (req) {
+      J *rsp = notecard.requestAndResponse(req);
+      if (rsp) {
+        const char *uid = JGetString(rsp, "device");
+        if (uid && uid[0] != '\0') {
+          strlcpy(gServerUid, uid, sizeof(gServerUid));
+        }
+        notecard.deleteResponse(rsp);
+      }
+    }
+  }
+  return gServerUid[0] != '\0';
+}
+
 static void initializeNotecard() {
 #ifdef DEBUG_MODE
   notecard.setDebugOutputStream(Serial);
@@ -9910,38 +9952,7 @@ static void initializeNotecard() {
     }
   }
 
-  // Retrieve the Notecard device UID via hub.get (returns "device" field)
-  req = notecard.newRequest("hub.get");
-  if (req) {
-    J *rsp = notecard.requestAndResponse(req);
-    if (rsp) {
-      const char *err = JGetString(rsp, "err");
-      if (err && err[0] != '\0') {
-        Serial.print(F("WARNING: hub.get failed: "));
-        Serial.println(err);
-      }
-      const char *uid = JGetString(rsp, "device");
-      if (uid && uid[0] != '\0') {
-        strlcpy(gServerUid, uid, sizeof(gServerUid));
-      }
-      notecard.deleteResponse(rsp);
-    }
-  }
-
-  // Fallback: try card.version if hub.get didn't return a device UID
-  if (gServerUid[0] == '\0') {
-    req = notecard.newRequest("card.version");
-    if (req) {
-      J *rsp = notecard.requestAndResponse(req);
-      if (rsp) {
-        const char *uid = JGetString(rsp, "device");
-        if (uid && uid[0] != '\0') {
-          strlcpy(gServerUid, uid, sizeof(gServerUid));
-        }
-        notecard.deleteResponse(rsp);
-      }
-    }
-  }
+  learnServerUid();
 
   Serial.print(F("Server Device UID: "));
   Serial.println(gServerUid[0] != '\0' ? gServerUid : "(not available)");
@@ -15493,21 +15504,21 @@ static_assert(panelday::VERDICT_ALERT_TEXT_MAX >= panelday::DROP_ALERT_TEXT_MAX,
 // use. An email names `siteName` (the site a report gives), else the site the server knows, else
 // the client. An email is no longer owed once the Notecard has its note, and also when there is
 // nobody to send it to or it is too long to send: it would never go out. One that is not sent (the
-// Notecard did not take it, the contacts file did not open or read or does not parse, or memory ran
-// short) stays owed, in the file of panel days too, and so do the client's emails after it, which
-// would most often fare no better now: its kind goes into *refused (PANEL_ALERT_KINDS when none
-// was), and retryOwedPanelAlerts() tries them again no sooner than PANEL_ALERT_RETRY_MS after this
-// try. The time of this try is the client's own: it has no say in when another client's emails are
-// due. But where a pass of the retries makes this try and an email is not sent, no pass follows for
-// PANEL_ALERT_RETRY_MS, and the next begins with the email after that one (see
-// retryOwedPanelAlerts()). A try at the client's daily report (`atReport`) that is refused at an
-// email before another that the client owes leaves the client's time as it was before the try: the
-// emails after the refused one, which it did not try, are not held back by it. Held back, they
-// would be passed over by a pass in the next PANEL_ALERT_RETRY_MS, and a refusal in that pass would
-// move the turn past them: they would wait a round of the owed emails more. A report's try that is
-// refused at the last email that the client owes has tried them all, and holds that one back as a
-// pass's try does. Returns the emails (OWED_...) that are no longer owed, so that the file needs
-// writing when that is any.
+// Notecard did not take it, the contacts file did not open or read or does not parse, memory ran
+// short, or the server has no device UID yet for its id) stays owed, in the file of panel days too,
+// and so do the client's emails after it, which would most often fare no better now: its kind goes
+// into *refused (PANEL_ALERT_KINDS when none was), and retryOwedPanelAlerts() tries them again no
+// sooner than PANEL_ALERT_RETRY_MS after this try. The time of this try is the client's own: it has
+// no say in when another client's emails are due. But where a pass of the retries makes this try
+// and an email is not sent, no pass follows for PANEL_ALERT_RETRY_MS, and the next begins with the
+// email after that one (see retryOwedPanelAlerts()). A try at the client's daily report
+// (`atReport`) that is refused at an email before another that the client owes leaves the client's
+// time as it was before the try: the emails after the refused one, which it did not try, are not
+// held back by it. Held back, they would be passed over by a pass in the next PANEL_ALERT_RETRY_MS,
+// and a refusal in that pass would move the turn past them: they would wait a round of the owed
+// emails more. A report's try that is refused at the last email that the client owes has tried them
+// all, and holds that one back as a pass's try does. Returns the emails (OWED_...) that are no
+// longer owed, so that the file needs writing when that is any.
 //
 // An email whose verdict reads a figure of the client's settings (kPanelAlertReads[]) that is no
 // longer the one that the days were last judged against, as the server has the settings now
@@ -15563,31 +15574,43 @@ static uint8_t sendOwedPanelAlerts(PanelClient &client, const char *siteName, ui
       client.alertTryMillis = millis();  // it waits for the client's next day (see above)
       continue;
     }
-    char message[panelday::VERDICT_ALERT_TEXT_MAX];
-    if (owed == panelday::OWED_DROP) {
-      panelday::describeDropAlert(client.panel, named, message, sizeof(message));
-    } else {
-      // An empty text, which sendEmailAlert() sends to nobody, only where the verdict is no longer
-      // said: then it is no longer owed either (panelday::ClientPanel::verdictStep()).
-      panelday::describeVerdictAlert(client.panel, kPanelAlertVerdict[kind], named, panelOffsetMinutes(), message,
-                                     sizeof(message));
+    // The id below names this server by its Notecard's device UID. While the server has none (its
+    // Notecard gave none at the start), the Notecard is asked again, and the email waits for it as
+    // one that was not sent: with a stand-in for the UID, a try after a restart that has the UID
+    // would have another id, and the bridge would send the email again.
+    const bool uidKnown = gServerUid[0] != '\0' || learnServerUid();
+    bool sendFailed = !uidKnown;
+    if (uidKnown) {
+      char message[panelday::VERDICT_ALERT_TEXT_MAX];
+      if (owed == panelday::OWED_DROP) {
+        panelday::describeDropAlert(client.panel, named, message, sizeof(message));
+      } else {
+        // An empty text, which sendEmailAlert() sends to nobody, only where the verdict is no
+        // longer said: then it is no longer owed either (panelday::ClientPanel::verdictStep()).
+        panelday::describeVerdictAlert(client.panel, kPanelAlertVerdict[kind], named, panelOffsetMinutes(), message,
+                                       sizeof(message));
+      }
+      // One message id for every try at this email, also after a restart: the server's UID, the
+      // email's kind, the client's UID, and the day that began what it tells of, which is in the
+      // file of panel days (ClientPanel::alertAt()). A try whose note the Notecard took, when no
+      // answer came back, leaves the email owed, and the bridge sends the next try's note only when
+      // it has not seen its id (in the 6 hours that it keeps one). With an id made anew at each try
+      // it would send the email again.
+      char messageId[sizeof(gServerUid) + sizeof(client.clientUid) + 20];
+      snprintf(messageId, sizeof(messageId), "%s-%s-%s-%u", gServerUid, kPanelAlertIdWord[kind], client.clientUid,
+               (unsigned)client.panel.alertAt(kind));
+      sendEmailAlert(kPanelAlertSubject[kind], message, nullptr, &sendFailed, messageId);
     }
-    // One message id for every try at this email, also after a restart: the day that began what it
-    // tells of is in the file of panel days (ClientPanel::alertAt()). A try whose note the Notecard
-    // took, when no answer came back, leaves the email owed, and the bridge sends the next try's
-    // note only when it has not seen its id (in the 6 hours that it keeps one). With an id made
-    // anew at each try it would send the email again.
-    char messageId[sizeof(gServerUid) + sizeof(client.clientUid) + 20];
-    snprintf(messageId, sizeof(messageId), "%s-%s-%s-%u", gServerUid[0] != '\0' ? gServerUid : "server",
-             kPanelAlertIdWord[kind], client.clientUid, (unsigned)client.panel.alertAt(kind));
-    bool sendFailed = false;
-    sendEmailAlert(kPanelAlertSubject[kind], message, nullptr, &sendFailed, messageId);
     client.alertTryMillis = millis();
     if (sendFailed) {
       const bool battery = kPanelAlertSubject[kind] == kBatterySubject;
       Serial.print(battery ? F("Battery alert for ") : F("Solar panel alert for "));
       Serial.print(client.clientUid);
-      Serial.print(F(" not sent, trying again in "));
+      if (uidKnown) {
+        Serial.print(F(" not sent, trying again in "));
+      } else {
+        Serial.print(F(" waits for this server's device UID, trying again in "));
+      }
       Serial.print(PANEL_ALERT_RETRY_MS / 60000UL);
       Serial.println(F(" minutes"));
       *refused = kind;
