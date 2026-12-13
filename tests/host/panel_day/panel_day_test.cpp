@@ -1973,7 +1973,7 @@ static bool sameReading(float a, float b) {
 // The return's readings count for EVENT_BACK only: the other events have none.
 static bool sameChange(const Change &a, const Change &b) {
   return a.event == b.event && a.darkSec == b.darkSec && near(a.panelMaxV, b.panelMaxV, 0.006) &&
-         a.sunSec == b.sunSec &&
+         a.voltsRead == b.voltsRead && a.sunSec == b.sunSec &&
          (a.event != EVENT_BACK ||
           (sameReading(a.back.batteryVolts, b.back.batteryVolts) && sameReading(a.back.panelVolts, b.back.panelVolts) &&
            sameReading(a.back.chargeAmps, b.back.chargeAmps)));
@@ -1998,13 +1998,14 @@ static bool sameState(const State &a, const State &b) {
          near(a.day.panelMaxV, b.day.panelMaxV, 0.006) && near(a.day.bestW, b.day.bestW, 0.006) &&
          a.day.useSec == b.day.useSec && near(a.day.useWattSec, b.day.useWattSec, 0.51) &&
          a.darkSec == b.darkSec && a.sinceAlertSec == b.sinceAlertSec && a.windowSunSec == b.windowSunSec &&
-         near(a.windowMaxV, b.windowMaxV, 0.006) && a.alert == b.alert && sameChange(a.owed, b.owed) &&
-         sameSlots(a.slots, b.slots);
+         near(a.windowMaxV, b.windowMaxV, 0.006) && a.windowVoltsRead == b.windowVoltsRead && a.alert == b.alert &&
+         sameChange(a.owed, b.owed) && sameSlots(a.slots, b.slots);
 }
 
 static bool nothingOwed(const Watch &watch) {
   const Change &owed = watch.owed();
-  return owed.event == EVENT_NONE && owed.darkSec == 0 && owed.panelMaxV == 0.0f && owed.sunSec == 0;
+  return owed.event == EVENT_NONE && owed.darkSec == 0 && owed.panelMaxV == 0.0f && !owed.voltsRead &&
+         owed.sunSec == 0;
 }
 
 static void testStateRoundTrip() {
@@ -2130,8 +2131,7 @@ static void testReturnReadings() {
   writeState(rig.watch, doc.to<JsonObject>());
   char textBuf[STATE_JSON_MAX + 1];
   serializeJson(doc, textBuf, sizeof(textBuf));
-  CHECK(strstr(textBuf, ",\"ev\":3,\"evD\":97860,\"evV\":0,\"evS\":0,\"evB\":13.71,\"evA\":18.64,\"evI\":2.53}") !=
-        nullptr);
+  CHECK(strstr(textBuf, ",\"ev\":3,\"evD\":97860,\"evS\":0,\"evB\":13.71,\"evA\":18.64,\"evI\":2.53}") != nullptr);
   Watch read;
   CHECK(readState(doc.as<JsonObjectConst>(), &read));
   CHECK(sameChange(read.owed(), rig.watch.owed()));
@@ -2249,7 +2249,8 @@ static void testStateRejects() {
       {"seen", "\"x\""}, {"seen", "4294967296"}, {"sun", "null"}, {"sun", "999999999"}, {"vMax", "-0.1"},
       {"vMax", "200.5"}, {"vMax", "\"12\""}, {"wMax", "-1"},      {"wMax", "20001"},  {"dark", "-5"},
       {"dark", "true"},  {"al", "2"},        {"al", "-1"},        {"al", "\"1\""},    {"rep", "null"},
-      {"rep", "999999999"}, {"dV", "1e9"},   {"dV", "null"},      {"dSun", "-1"},     {"dSun", "999999999"},
+      {"rep", "999999999"}, {"dV", "1e9"},   {"dV", "\"0.3\""},   {"dV", "true"},     {"dV", "-0.1"},
+      {"dSun", "-1"},       {"dSun", "999999999"},
   };
   for (size_t i = 0; i < sizeof(kBad) / sizeof(kBad[0]); ++i) {
     JsonDocument doc;
@@ -2266,13 +2267,31 @@ static void testStateRejects() {
     CHECK(watch.state().darkSec == 0 && !watch.alert());
   }
   // A member missing.
-  const char *const kKeys[] = {"ver", "seen", "sun", "vMax", "wMax", "dark", "al", "rep", "dV", "dSun"};
+  const char *const kKeys[] = {"ver", "seen", "sun", "vMax", "wMax", "dark", "al", "rep", "dSun"};
   for (size_t i = 0; i < sizeof(kKeys) / sizeof(kKeys[0]); ++i) {
     JsonDocument doc;
     doc.set(good);
     doc.remove(kKeys[i]);
     Watch watch;
     CHECK(!readState(doc.as<JsonObjectConst>(), &watch));
+  }
+  // ... but for the highest voltage of an alarm's time, which is there only where a poll of it
+  // read the panel's voltage (here the telling has just ended that time, and the copy has none):
+  // without it, or null, none was.
+  CHECK(good["dV"].isNull());
+  for (int form = 0; form < 3; ++form) {
+    JsonDocument doc;
+    doc.set(good);
+    if (form == 1) {
+      doc["dV"] = nullptr;
+    } else if (form == 2) {
+      doc["dV"] = 0.3;
+    }
+    Watch watch;
+    CHECK(readState(doc.as<JsonObjectConst>(), &watch));
+    CHECK(watch.state().windowVoltsRead == (form == 2));
+    CHECK(near(watch.state().windowMaxV, form == 2 ? 0.3 : 0.0, 1e-6));
+    CHECK(watch.state().darkSec == good["dark"].as<uint32_t>());
   }
   // Not an object at all.
   JsonDocument empty;
@@ -2306,7 +2325,7 @@ static void testStateRejects() {
       {"ev", "0"},       {"ev", "4"},      {"ev", "-1"},      {"ev", "\"1\""},  {"ev", "1.5"},
       {"ev", "true"},    {"ev", "3"},      {"al", "0"},       {"evD", "-1"},     {"evD", "null"},
       {"evD", "\"x\""}, {"evD", "4294967296"}, {"evD", "179"}, {"evV", "-0.1"}, {"evV", "200.5"},
-      {"evV", "null"},   {"evV", "\"1\""}, {"evS", "-1"},     {"evS", "null"},   {"evS", "93601"},
+      {"evV", "true"},   {"evV", "\"1\""}, {"evS", "-1"},     {"evS", "null"},   {"evS", "93601"},
   };
   for (size_t i = 0; i < sizeof(kBadOwed) / sizeof(kBadOwed[0]); ++i) {
     JsonDocument doc;
@@ -2369,15 +2388,31 @@ static void testStateRejects() {
     CHECK(watch.owed().event == kFine[i].event);
     CHECK(watch.alert());
   }
-  // One of the three members that go with "ev" missing: not taken. "ev" itself missing: a copy
-  // that owes nothing, whatever else it holds.
-  const char *const kOwedKeys[] = {"evD", "evV", "evS"};
+  // One of the two members that go with "ev" missing: not taken. "evV", the alarm's highest
+  // voltage, is there only where a poll of its time read the panel's: without it (or null) the
+  // alarm is owed without one. "ev" itself missing: a copy that owes nothing, whatever else it
+  // holds.
+  const char *const kOwedKeys[] = {"evD", "evS"};
   for (size_t i = 0; i < sizeof(kOwedKeys) / sizeof(kOwedKeys[0]); ++i) {
     JsonDocument doc;
     doc.set(owes);
     doc.remove(kOwedKeys[i]);
     Watch watch;
     CHECK(!readState(doc.as<JsonObjectConst>(), &watch));
+  }
+  CHECK(owingRead.owed().voltsRead && !owes["evV"].isNull());
+  for (int asNull = 0; asNull < 2; ++asNull) {
+    JsonDocument doc;
+    doc.set(owes);
+    if (asNull) {
+      doc["evV"] = nullptr;
+    } else {
+      doc.remove("evV");
+    }
+    Watch watch;
+    CHECK(readState(doc.as<JsonObjectConst>(), &watch));
+    CHECK(watch.owed().event == EVENT_DARK && !watch.owed().voltsRead && watch.owed().panelMaxV == 0.0f);
+    CHECK(watch.owed().darkSec == owing.last.darkSec && watch.owed().sunSec == owing.last.sunSec);
   }
   {
     JsonDocument doc;
@@ -2466,7 +2501,9 @@ static void testOwedEvent() {
   JsonDocument toldDoc;
   writeState(restarted.watch, toldDoc.to<JsonObject>());
   CHECK(toldDoc["ev"].isNull() && toldDoc["evD"].isNull() && toldDoc["evV"].isNull() && toldDoc["evS"].isNull());
-  CHECK(toldDoc.as<JsonObject>().size() == 10);
+  // Nor the highest voltage of the alarm's time, which the telling ended (said()).
+  CHECK(toldDoc["dV"].isNull());
+  CHECK(toldDoc.as<JsonObject>().size() == 9);
   Watch told;
   CHECK(readState(toldDoc.as<JsonObjectConst>(), &told));
   CHECK(nothingOwed(told));
@@ -2917,6 +2954,7 @@ static void testPollsStopped() {
 static void testWatchWalk() {
   unsigned alarms = 0, repeats = 0, returns = 0, joins = 0, joinedFirst = 0, restarts = 0, stops = 0, copies = 0;
   unsigned toldLate = 0, toldMore = 0, returnsTold = 0, heldBack = 0, heldTold = 0, heldReplaced = 0;
+  unsigned heldPassedOver = 0;  // polls passed over with an alarm or a repeat owed and the sun off
   unsigned overReturn = 0, waitPassedOver = 0, waitNeither = 0, waitStops = 0, waitDayEnds = 0;
   unsigned waitShifts = 0, waitRestarts = 0, steadyRuns = 0, steadyPastNeither = 0, steadyPastShift = 0;
   unsigned splitByReport = 0;  // first polls after a report that stood in the new day for less than their time
@@ -3208,8 +3246,9 @@ static void testWatchWalk() {
       // time without steady sun has reached, which are never fewer than it fell due with, and
       // with what the panel has shown since the event beside what is owed: the higher voltage,
       // and the sun of both, never more than the time. That is all the time since the telling
-      // before, as the walk has it. Not while the sun is on: then there is nothing to tell, and
-      // the alarm stays owed. The sun's return, and nothing, as they are.
+      // before, as the walk has it. Not while the sun is on, nor at a poll that the watch passed
+      // over: then there is nothing to tell, and the alarm stays owed. The sun's return, and
+      // nothing, as they are.
       const Change told = rig.watch.owedNow();
       const uint32_t sunToTell = sunSinceTold > after.darkSec ? after.darkSec : (uint32_t)sunSinceTold;
       if (owed.event == EVENT_DARK || owed.event == EVENT_STILL_DARK) {
@@ -3217,8 +3256,11 @@ static void testWatchWalk() {
         const uint32_t sunOwedNow = sun > after.darkSec ? after.darkSec : (uint32_t)sun;
         const float maxVOwedNow = after.windowMaxV > owed.panelMaxV ? after.windowMaxV : owed.panelMaxV;
         CHECK(owed.darkSec <= after.darkSec);
-        if (sunShowing) {
+        if (sunShowing || !taken) {
           CHECK(sameChange(told, Change()));
+          if (!sunShowing) {
+            ++heldPassedOver;
+          }
         } else {
           CHECK(told.event == owed.event && told.darkSec == after.darkSec);
           CHECK(told.panelMaxV == maxVOwedNow);
@@ -3321,13 +3363,16 @@ static void testWatchWalk() {
       const Change telling = rig.watch.owedNow();
       if (memory && held.owed.event != EVENT_NONE && telling.event == EVENT_NONE) {
         // The client could tell, and has nothing to: an alarm or a repeat, while the sun is on
-        // (also after the day's end, which leaves that as it is). Nothing changes.
-        CHECK(sunShowing && (held.owed.event == EVENT_DARK || held.owed.event == EVENT_STILL_DARK));
+        // (also after the day's end, which leaves that as it is), or at a poll that the watch
+        // passed over. Nothing changes.
+        CHECK((sunShowing || !taken) && (held.owed.event == EVENT_DARK || held.owed.event == EVENT_STILL_DARK));
         CHECK(sameState(rig.watch.state(), held));
-        if (!holding) {
-          ++heldBack;
+        if (sunShowing) {
+          if (!holding) {
+            ++heldBack;
+          }
+          holding = true;
         }
-        holding = true;
       } else if (memory && held.owed.event != EVENT_NONE) {
         // The client tells what is owed, as owedNow() gives it, and says so. An alarm or a
         // repeat takes what the panel showed since the event with it: the window starts over,
@@ -3344,9 +3389,10 @@ static void testWatchWalk() {
         State expected = held;
         expected.owed = Change();
         if (alarmOrRepeat) {
-          // Never while the sun is on. One that was held back for a run of sun is told when the
-          // run has broken off, and tells of it: a second of sun at the least.
-          CHECK(!sunShowing);
+          // Never while the sun is on, nor at a poll that was passed over. One that was held back
+          // for a run of sun is told when the run has broken off, and tells of it: a second of
+          // sun at the least.
+          CHECK(!sunShowing && taken);
           if (holding) {
             CHECK(telling.sunSec > 0);
             holding = false;
@@ -3354,6 +3400,7 @@ static void testWatchWalk() {
           }
           expected.windowSunSec = 0;
           expected.windowMaxV = 0.0f;
+          expected.windowVoltsRead = false;
           sunSinceTold = 0;
           maxVSinceTold = 0.0f;
         } else {
@@ -3373,6 +3420,7 @@ static void testWatchWalk() {
   CHECK(toldLate >= 5 && toldMore >= 3 && returnsTold >= 1);
   CHECK(heldBack >= 10 && heldTold >= 5 && heldReplaced >= 5);
   CHECK(heldTold + heldReplaced <= heldBack);
+  CHECK(heldPassedOver >= 20);
   CHECK(overReturn >= 3);
   CHECK(waitPassedOver >= 150 && waitNeither >= 75 && waitStops >= 75 && waitDayEnds >= 75);
   CHECK(waitShifts >= 40 && waitRestarts >= 15);
@@ -3388,8 +3436,9 @@ static void testWatchWalk() {
          restarts, stops, copies);
   printf("  (the walk, while the watch held an alarm or a repeat back for the sun: %u polls passed over (%u of them "
          "with the battery's voltage and neither reading, as a client's are), %u stops, %u day's ends; and %u alarms "
-         "took the place of a return that was never told)\n",
-         waitPassedOver, waitNeither, waitStops, waitDayEnds, overReturn);
+         "took the place of a return that was never told; %u polls passed over held back an alarm or a repeat with "
+         "the sun off)\n",
+         waitPassedOver, waitNeither, waitStops, waitDayEnds, overReturn, heldPassedOver);
   printf("  (the walk's own account of steady sun: %u runs of sun turned steady, %u of them past a poll with neither "
          "reading and %u past another spacing of the polls with no stop; while the watch held an alarm or a repeat "
          "back, the spacing changed so %u times and the client restarted %u times)\n",
@@ -3441,6 +3490,7 @@ static void testWriteAlert() {
   change.event = EVENT_DARK;
   change.darkSec = 26 * kHourSec + 59;
   change.panelMaxV = 0.2449f;
+  change.voltsRead = true;
   change.sunSec = 0;
   JsonDocument doc;
   CHECK(writeAlert(change, doc.to<JsonObject>()));
@@ -3456,6 +3506,19 @@ static void testWriteAlert() {
   CHECK(writeAlert(change, again.to<JsonObject>()));
   serializeJson(again, text, sizeof(text));
   CHECK_TEXT(text, "{\"alert\":\"panel_dark\",\"h\":50,\"avMax\":18.5,\"sunM\":19}");
+
+  // No poll of its time read the panel's voltage: no highest, whatever panelMaxV holds.
+  change.voltsRead = false;
+  JsonDocument unread;
+  CHECK(writeAlert(change, unread.to<JsonObject>()));
+  serializeJson(unread, text, sizeof(text));
+  CHECK_TEXT(text, "{\"alert\":\"panel_dark\",\"h\":50,\"sunM\":19}");
+  change.sunSec = 0;
+  JsonDocument unreadNoSun;
+  CHECK(writeAlert(change, unreadNoSun.to<JsonObject>()));
+  serializeJson(unreadNoSun, text, sizeof(text));
+  CHECK_TEXT(text, "{\"alert\":\"panel_dark\",\"h\":50}");
+  change.voltsRead = true;
 
   change.event = EVENT_BACK;
   change.darkSec = 74 * kHourSec + 600;
@@ -3491,6 +3554,197 @@ static void keepShadeAtHighest(ClientPanel &panel, uint64_t halves) {
 // their shoulders take 15 digits too (the widest line).
 static const uint64_t kWidestShade = 0x7FFFFFFFFFF5ULL;
 static void keepWidestShade(ClientPanel &panel) { keepShadeAtHighest(panel, kWidestShade); }
+
+// The note of `change` as text ("" for none).
+static std::string noteOf(const Change &change) {
+  JsonDocument doc;
+  if (!writeAlert(change, doc.to<JsonObject>())) {
+    return "";
+  }
+  std::string text;
+  serializeJson(doc, text);
+  return text;
+}
+
+// The watch's flash copy as text.
+static std::string copyOf(const Watch &watch) {
+  JsonDocument doc;
+  writeState(watch, doc.to<JsonObject>());
+  std::string text;
+  serializeJson(doc, text);
+  return text;
+}
+
+// An alarm of a time in which no poll read the panel's voltage (each read the charge current
+// alone) has no highest voltage: its note has no "avMax", and the flash copy keeps none for it
+// (the review's 21st round). 0 V there was taken for a reading, and the server told of an input
+// with nothing behind it. The time is the alarm's own: a voltage read before it (in the first
+// two hours without steady sun), before steady sun ended a time, or in the time of the alarm
+// before is not its voltage. A voltage of 0.0 that a poll read is one.
+static void testAlarmWithoutTheVoltage() {
+  const Sample kCurrentOnly = sampleOf(12.6f, NAN, 0.0f);
+  const Sample kRead = sampleOf(12.6f, 0.3f, 0.0f);
+  const Sample kZero = sampleOf(12.6f, 0.0f, NAN);
+  const Sample kSun = sampleOf(13.2f, 18.4f, 3.0f);
+  const char *const kAlarm = "{\"alert\":\"panel_dark\",\"h\":26}";
+  const char *const kRepeat = "{\"alert\":\"panel_dark\",\"h\":50}";
+
+  // 26 hours of polls with the current alone, after steady sun.
+  Rig unread;
+  unread.start(kSun);
+  unread.run(kSun, 60);
+  unread.run(kCurrentOnly, 26 * 60);
+  CHECK(unread.dark == 1);
+  CHECK_TEXT(noteOf(unread.last).c_str(), kAlarm);
+  CHECK_TEXT(noteOf(unread.watch.owedNow()).c_str(), kAlarm);
+  // The flash copy owes it without a highest, and keeps none of the time since.
+  const std::string owing = copyOf(unread.watch);
+  CHECK(owing.find("\"ev\":1,") != std::string::npos);
+  CHECK(owing.find("\"evV\"") == std::string::npos && owing.find("\"dV\"") == std::string::npos);
+  // Read back, the alarm is still owed without one, also at a poll with the current alone ...
+  JsonDocument owingDoc;
+  CHECK(deserializeJson(owingDoc, owing) == DeserializationError::Ok);
+  Rig restarted;
+  CHECK(readState(owingDoc.as<JsonObjectConst>(), &restarted.watch));
+  CHECK_TEXT(copyOf(restarted.watch).c_str(), owing.c_str());
+  restarted.start(kCurrentOnly);
+  CHECK_TEXT(noteOf(restarted.watch.owedNow()).c_str(), kAlarm);
+  // ... and a poll that reads 0.0 V gives it that: a voltage that was read.
+  restarted.run(kZero, 1);
+  CHECK_TEXT(noteOf(restarted.watch.owedNow()).c_str(), "{\"alert\":\"panel_dark\",\"h\":26,\"avMax\":0}");
+  CHECK(copyOf(restarted.watch).find("\"dV\":0,") != std::string::npos);
+  // The server reads the note without a highest, and its text names no voltage.
+  JsonDocument note;
+  CHECK(deserializeJson(note, noteOf(unread.last)) == DeserializationError::Ok);
+  Alert alert;
+  CHECK(readAlert(note.as<JsonObjectConst>(), &alert));
+  char sms[SMS_TEXT_MAX];
+  describeAlert(alert, "Silas", 12.6f, NAN, sms, sizeof(sms));
+  CHECK_TEXT(sms, "Silas: no sun on the solar panel for 26 h (battery 12.6V). Its voltage was not read, only its "
+                  "charge current.");
+  // Told, the repeat a day later tells of that day alone: without a highest again.
+  unread.watch.said();
+  unread.run(kCurrentOnly, 24 * 60);
+  CHECK(unread.stillDark == 1);
+  CHECK_TEXT(noteOf(unread.last).c_str(), kRepeat);
+
+  // A voltage read before the alarm's time (the first hour without sun) is not the alarm's.
+  Rig before;
+  before.start(kSun);
+  before.run(kSun, 60);
+  before.run(kRead, 60);
+  before.run(kCurrentOnly, 25 * 60);
+  CHECK(before.dark == 1);
+  CHECK_TEXT(noteOf(before.last).c_str(), kAlarm);
+  // One read in its time is: 0.0 V at the tenth hour.
+  Rig zero;
+  zero.start(kSun);
+  zero.run(kSun, 60);
+  zero.run(kCurrentOnly, 10 * 60);
+  zero.run(kZero, 1);
+  zero.run(kCurrentOnly, 16 * 60 - 1);
+  CHECK(zero.dark == 1);
+  CHECK_TEXT(noteOf(zero.last).c_str(), "{\"alert\":\"panel_dark\",\"h\":26,\"avMax\":0}");
+  // Steady sun ends a time in which the voltage was read: the next alarm's time has none.
+  Rig ended;
+  ended.start(kSun);
+  ended.run(kSun, 60);
+  ended.run(kRead, 3 * 60);  // the alarm's time from the second hour, with 0.3 V
+  CHECK(copyOf(ended.watch).find("\"dV\":0.3,") != std::string::npos);
+  ended.run(kSun, 15);  // steady sun
+  CHECK(copyOf(ended.watch).find("\"dV\"") == std::string::npos);
+  ended.run(kCurrentOnly, 26 * 60);
+  CHECK(ended.dark == 1);
+  CHECK_TEXT(noteOf(ended.last).c_str(), kAlarm);
+  // The time of a told alarm ends with it: its repeat has none of its voltage.
+  Rig told;
+  told.start(kSun);
+  told.run(kSun, 60);
+  told.run(kRead, 26 * 60);
+  CHECK(told.dark == 1);
+  CHECK_TEXT(noteOf(told.last).c_str(), "{\"alert\":\"panel_dark\",\"h\":26,\"avMax\":0.3}");
+  told.watch.said();
+  told.run(kCurrentOnly, 24 * 60);
+  CHECK(told.stillDark == 1);
+  CHECK_TEXT(noteOf(told.last).c_str(), kRepeat);
+  // An alarm that is still owed when its repeat falls due tells of both times: a voltage read in
+  // either is its highest, ...
+  Rig joined;
+  joined.start(kSun);
+  joined.run(kSun, 60);
+  joined.run(kCurrentOnly, 26 * 60);
+  joined.run(kCurrentOnly, 10 * 60);
+  joined.run(sampleOf(12.6f, 0.4f, NAN), 1);
+  joined.run(kCurrentOnly, 14 * 60 - 1);
+  CHECK(joined.dark == 1 && joined.stillDark == 1);
+  CHECK(joined.watch.owed().event == EVENT_DARK);
+  CHECK_TEXT(noteOf(joined.watch.owedNow()).c_str(), "{\"alert\":\"panel_dark\",\"h\":50,\"avMax\":0.4}");
+  // ... in the first time as well, ...
+  Rig joinedRead;
+  joinedRead.start(kSun);
+  joinedRead.run(kSun, 60);
+  joinedRead.run(kRead, 26 * 60);
+  joinedRead.run(kCurrentOnly, 24 * 60);
+  CHECK(joinedRead.dark == 1 && joinedRead.stillDark == 1);
+  CHECK_TEXT(noteOf(joinedRead.watch.owedNow()).c_str(), "{\"alert\":\"panel_dark\",\"h\":50,\"avMax\":0.3}");
+  // ... and none in either is none.
+  Rig joinedUnread;
+  joinedUnread.start(kSun);
+  joinedUnread.run(kSun, 60);
+  joinedUnread.run(kCurrentOnly, 50 * 60);
+  CHECK(joinedUnread.dark == 1 && joinedUnread.stillDark == 1);
+  CHECK_TEXT(noteOf(joinedUnread.watch.owedNow()).c_str(), kRepeat);
+  // An owed alarm told later takes a voltage read since: ...
+  Rig late;
+  late.start(kSun);
+  late.run(kSun, 60);
+  late.run(kCurrentOnly, 26 * 60);
+  late.run(sampleOf(12.6f, 0.2f, NAN), 1);
+  CHECK_TEXT(noteOf(late.watch.owedNow()).c_str(), "{\"alert\":\"panel_dark\",\"h\":26,\"avMax\":0.2}");
+  // ... and a copy made then keeps it, as that time's highest.
+  const std::string lateCopy = copyOf(late.watch);
+  CHECK(lateCopy.find("\"dV\":0.2,") != std::string::npos && lateCopy.find("\"evV\"") == std::string::npos);
+  JsonDocument lateDoc;
+  CHECK(deserializeJson(lateDoc, lateCopy) == DeserializationError::Ok);
+  Watch lateRead;
+  CHECK(readState(lateDoc.as<JsonObjectConst>(), &lateRead));
+  CHECK_TEXT(noteOf(lateRead.owedNow()).c_str(), "{\"alert\":\"panel_dark\",\"h\":26,\"avMax\":0.2}");
+
+  // A copy without a highest of the alarm's time reads; one whose highest is no voltage does not.
+  const char *const kGood[] = {
+      "{\"ver\":1,\"seen\":600,\"sun\":0,\"vMax\":0,\"wMax\":0,\"dark\":93600,\"al\":1,\"rep\":0,\"dSun\":0,\"ev\":1,"
+      "\"evD\":93600,\"evS\":0}",
+      "{\"ver\":1,\"seen\":600,\"sun\":0,\"vMax\":0,\"wMax\":0,\"dark\":93600,\"al\":1,\"rep\":0,\"dV\":0,\"dSun\":0,\"ev\":1,"
+      "\"evD\":93600,\"evV\":0,\"evS\":0}",
+  };
+  for (size_t i = 0; i < sizeof(kGood) / sizeof(kGood[0]); ++i) {
+    JsonDocument doc;
+    CHECK(deserializeJson(doc, kGood[i]) == DeserializationError::Ok);
+    Watch watch;
+    CHECK(readState(doc.as<JsonObjectConst>(), &watch));
+    CHECK_TEXT(copyOf(watch).c_str(), kGood[i]);
+    CHECK_TEXT(noteOf(watch.owedNow()).c_str(), i == 0 ? kAlarm : "{\"alert\":\"panel_dark\",\"h\":26,\"avMax\":0}");
+  }
+  const char *const kBad[] = {
+      "{\"ver\":1,\"seen\":600,\"sun\":0,\"vMax\":0,\"wMax\":0,\"dark\":93600,\"al\":1,\"rep\":0,\"dV\":-1,\"dSun\":0}",
+      "{\"ver\":1,\"seen\":600,\"sun\":0,\"vMax\":0,\"wMax\":0,\"dark\":93600,\"al\":1,\"rep\":0,\"dV\":\"0\",\"dSun\":0}",
+      "{\"ver\":1,\"seen\":600,\"sun\":0,\"vMax\":0,\"wMax\":0,\"dark\":93600,\"al\":1,\"rep\":0,\"dV\":900,\"dSun\":0}",
+      "{\"ver\":1,\"seen\":600,\"sun\":0,\"vMax\":0,\"wMax\":0,\"dark\":93600,\"al\":1,\"rep\":0,\"dSun\":0,\"ev\":1,"
+      "\"evD\":93600,\"evV\":true,\"evS\":0}",
+      "{\"ver\":1,\"seen\":600,\"sun\":0,\"vMax\":0,\"wMax\":0,\"dark\":93600,\"al\":1,\"rep\":0,\"dSun\":0,\"ev\":1,"
+      "\"evD\":93600,\"evV\":-0.5,\"evS\":0}",
+  };
+  for (size_t i = 0; i < sizeof(kBad) / sizeof(kBad[0]); ++i) {
+    JsonDocument doc;
+    CHECK(deserializeJson(doc, kBad[i]) == DeserializationError::Ok);
+    Watch watch;
+    const bool taken = readState(doc.as<JsonObjectConst>(), &watch);
+    CHECK(!taken);
+    if (taken) {
+      printf("  taken: %s\n", kBad[i]);
+    }
+  }
+}
 
 static void testSizes() {
   // The day in the daily report, with its key: the longest it can be, with the use at the most
@@ -3542,6 +3796,7 @@ static void testSizes() {
   s.sinceAlertSec = 0xFFFFFFFFUL;
   s.windowSunSec = 0xFFFFFFFFUL;
   s.windowMaxV = 199.99f;
+  s.windowVoltsRead = true;
   s.alert = true;
   Watch watch;
   watch.restore(s);
@@ -3555,6 +3810,7 @@ static void testSizes() {
   s.owed.event = EVENT_STILL_DARK;
   s.owed.darkSec = 0xFFFFFFFFUL;
   s.owed.panelMaxV = 199.99f;
+  s.owed.voltsRead = true;
   s.owed.sunSec = 0xFFFFFFFFUL;
   watch.restore(s);
   JsonDocument owedDoc;
@@ -4034,7 +4290,8 @@ static void testDroppingWindow() {
   CHECK(addDay20(e, 3, 100, 1000) == 0);
   CHECK(addDay20(e, 4, 250) == CHANGE_DROP_BEGAN);
   // The 60 hours still hold: of days 24 hours apart, the same four have the first short day
-  // 72 hours before the last, and it is not one of them.
+  // 72 hours before the last, and it is not one of them, though it is one of the last three
+  // that were judged. The alert waits for the next short day.
   ClientPanel f;
   memset(&f, 0, sizeof(f));
   for (int day = 0; day < 6; ++day) addDay(f, day, 800);
@@ -4043,6 +4300,32 @@ static void testDroppingWindow() {
   CHECK(addDay(f, 8, 100, 1000) == 0);
   CHECK(addDay(f, 9, 300) == 0);
   CHECK(f.status() == STATUS_OK);
+  CHECK(f.strip.newest()->end - f.strip.at(f.strip.size() - 4).end == DROP_WINDOW_SEC + 12UL * kHourSec);
+  CHECK(addDay(f, 10, 300) == CHANGE_DROP_BEGAN);
+  CHECK(f.usualSunMin == 800 && f.owed == OWED_DROP);
+  // With two days in three not judged, no two days that were judged end within 60 hours of each
+  // other, and a panel that is short on every day that was judged is not said to drop out.
+  ClientPanel f2;
+  memset(&f2, 0, sizeof(f2));
+  for (int day = 0; day < 6; ++day) addDay(f2, day, 800);
+  for (int day = 6; day <= 14; ++day) {
+    CHECK(addDay(f2, day, day % 3 == 2 ? 300 : 100, day % 3 == 2 ? 1440 : 1000) == 0);
+  }
+  CHECK(f2.status() == STATUS_OK && f2.usualSunMin == 0 && f2.owed == 0);
+  CHECK(f2.strip.usualSunMin() == 800);  // they are still short of what is usual
+  uint8_t shortDays = 0, alarmDays = 0, goodDays = 0;
+  f2.strip.lastDays(800, &shortDays, &alarmDays, &goodDays);
+  CHECK(shortDays == 1 && alarmDays == 0 && goodDays == 0);
+  // Nor does such a panel's dropping out end: two days in three not judged leave one good day.
+  ClientPanel f3;
+  memset(&f3, 0, sizeof(f3));
+  for (int day = 0; day < 6; ++day) addDay(f3, day, 800);
+  CHECK(addDay(f3, 6, 300) == 0);
+  CHECK(addDay(f3, 7, 300) == CHANGE_DROP_BEGAN);
+  for (int day = 8; day <= 16; ++day) {
+    CHECK(addDay(f3, day, day % 3 == 1 ? 800 : 100, day % 3 == 1 ? 1440 : 1000) == 0);
+  }
+  CHECK(f3.status() == STATUS_DROPPING && f3.usualSunMin == 800 && f3.owed == OWED_DROP);
   // However many days ended within the 60 hours, the last three are looked at. Here six did, 12
   // hours apart. (Days that are judged have 20 covered hours each, so a client's own clock does
   // not make that. The count does not lean on it.)
@@ -6137,6 +6420,73 @@ static void testReportAndAlarmOfOneMinute() {
   CHECK(samePanel(waited, panel));
 }
 
+// An alarm or a repeat that is owed is told at a poll that the watch counted, without sun: not
+// at a try that gave it nothing, one that failed (tried()) or one that it passed over (no
+// battery voltage, or neither of the panel's readings). The panel's state is not known then:
+// after a restart no poll may have read it yet, and an alarm that waited for memory would be
+// told of a time that the try cannot say goes on. The next poll that counts, with either of the
+// panel's readings, tells it. The sun's return is told at any try, with its own readings.
+static void testOwedWaitsForAReading() {
+  Rig rig;
+  rig.start(kNight);
+  rig.run(kDead, 26 * 60);
+  CHECK(rig.dark == 1 && rig.watch.owed().event == EVENT_DARK);  // its note was not made
+  const Change owed = rig.watch.owedNow();
+  CHECK(owed.event == EVENT_DARK && owed.darkSec == 26 * kHourSec);
+  rig.after(kMinuteMs, sampleOf(12.6f, NAN, NAN));
+  CHECK(sameChange(rig.watch.owedNow(), Change()));
+  rig.after(kMinuteMs, sampleOf(NAN, 0.2f, 0.0f));
+  CHECK(sameChange(rig.watch.owedNow(), Change()));
+  rig.nowMs += kMinuteMs;
+  rig.watch.tried(rig.nowMs);
+  CHECK(sameChange(rig.watch.owedNow(), Change()));
+  // Still owed all the while, as it was.
+  CHECK(sameChange(rig.watch.owed(), owed) && rig.watch.darkSec() == 26 * kHourSec);
+  // A poll with the charge current alone counts: told, with the hours of now (the three tries
+  // and this poll's own minute).
+  rig.after(kMinuteMs, sampleOf(12.6f, NAN, 0.0f));
+  const Change told = rig.watch.owedNow();
+  CHECK(told.event == EVENT_DARK && told.darkSec == 26 * kHourSec + 4 * 60);
+  rig.watch.said();
+  CHECK(nothingOwed(rig.watch));
+
+  // A restart from a copy that owes it: before any try, owedNow() gives it as the copy has it;
+  // a first poll that is passed over does not tell it, and one with the panel's voltage alone
+  // does.
+  Rig owing;
+  owing.start(kNight);
+  owing.run(kDead, 26 * 60);
+  JsonDocument doc;
+  writeState(owing.watch, doc.to<JsonObject>());
+  Watch restarted;
+  CHECK(readState(doc.as<JsonObjectConst>(), &restarted));
+  CHECK(sameChange(restarted.owedNow(), owing.watch.owedNow()));
+  restarted.addPoll(5000UL, sampleOf(12.6f, NAN, NAN));
+  CHECK(sameChange(restarted.owedNow(), Change()));
+  restarted.addPoll(65000UL, sampleOf(12.6f, 0.2f, NAN));
+  CHECK(restarted.owedNow().event == EVENT_DARK && restarted.owedNow().darkSec == 26 * kHourSec);
+  // ... also when the restart comes in the middle: the watch the copy is read into knew of no
+  // try, whatever the one before it knew.
+  restarted.addPoll(125000UL, sampleOf(12.6f, NAN, NAN));
+  CHECK(sameChange(restarted.owedNow(), Change()));
+  CHECK(readState(doc.as<JsonObjectConst>(), &restarted));
+  CHECK(sameChange(restarted.owedNow(), owing.watch.owedNow()));
+
+  // The sun's return, owed: told at a try that gave nothing as well.
+  Rig back;
+  back.start(kNight);
+  back.run(kDead, 26 * 60);
+  back.watch.said();
+  back.run(kSun, 11);
+  CHECK(back.back == 1 && back.watch.owed().event == EVENT_BACK);
+  const Change returned = back.watch.owedNow();
+  back.after(kMinuteMs, sampleOf(13.6f, NAN, NAN));
+  CHECK(sameChange(back.watch.owedNow(), returned));
+  back.nowMs += kMinuteMs;
+  back.watch.tried(back.nowMs);
+  CHECK(sameChange(back.watch.owedNow(), returned));
+}
+
 // An alarm that is told late (the client had no memory for its note when it fell due) tells of
 // all the time until its telling (Watch::owedNow()). Its note carries the time of its making,
 // and of two words of the alarm the server keeps the later one: with the hours of the event,
@@ -6518,7 +6868,8 @@ static void testAlarmToldLate() {
   // Whether the sun is on goes by the last poll that counted. The day's end leaves it as it is
   // (the run starts over there, and the sun is on all the same), and so do polls that stop
   // and a poll that is passed over. A poll that counts with one reading shows what that one
-  // shows. And a poll that is passed over shows nothing, whatever it read.
+  // shows. And a poll that is passed over shows nothing, whatever it read: it holds the alarm
+  // back itself, as the panel's state at it is not known, until a poll counts again.
   Rig held;
   held.start(kNight);
   held.run(kDead, 30 * 60);
@@ -6553,7 +6904,8 @@ static void testAlarmToldLate() {
   CHECK(held.watch.owedNow().event == EVENT_DARK && held.watch.owedNow().darkSec == 30 * kHourSec + 120);
   CHECK(held.watch.owedNow().sunSec == 2 * 60 && near(held.watch.owedNow().panelMaxV, 18.5, 1e-4));
   held.run(sampleOf(NAN, 18.5f, 2.4f), 1);
-  CHECK(held.watch.owedNow().event == EVENT_DARK && held.watch.owedNow().sunSec == 2 * 60);
+  CHECK(sameChange(held.watch.owedNow(), Change()) && held.watch.owed().event == EVENT_DARK);
+  CHECK(held.watch.state().windowSunSec == 2 * 60);  // ... and adds no sun
   held.run(sampleOf(13.6f, NAN, 2.4f), 1);
   CHECK(sameChange(held.watch.owedNow(), Change()));
   // (That poll stood for the two minutes since the last one that counted.)
@@ -6614,9 +6966,10 @@ static void testAlarmToldLate() {
   CHECK(lapse.watch.owedNow().sunSec == 2 * 60 && near(lapse.watch.owedNow().panelMaxV, 18.5, 1e-4));
   CHECK(lapse.events() == 1);
 
-  // Another spacing makes no alarm wait that no sun holds back. A client names the spacing
-  // before a poll, and when the watch passes that poll over, the alarm is still what there is
-  // to tell, as it is before the poll and after the next change.
+  // Another spacing makes no alarm wait that no sun holds back: a client names the spacing
+  // before a poll, and the alarm is what there is to tell after the change as before it. The
+  // poll that the watch then passes over holds it back, as any such poll does, through the
+  // next change too; the poll after it, which counts, tells it.
   Rig named;
   named.start(kNight);
   for (int poll = 0; poll < 26 * 60; ++poll) {
@@ -6627,9 +6980,11 @@ static void testAlarmToldLate() {
   named.watch.setPollInterval(300000UL);
   CHECK(named.watch.owedNow().event == EVENT_DARK);
   named.after(300000UL, sampleOf(13.6f, NAN, NAN));
-  CHECK(named.watch.owedNow().event == EVENT_DARK && named.watch.owedNow().darkSec == 26 * kHourSec);
+  CHECK(sameChange(named.watch.owedNow(), Change()) && named.watch.owed().event == EVENT_DARK);
   named.watch.setPollInterval(kMinuteMs);
-  CHECK(named.watch.owedNow().event == EVENT_DARK);
+  CHECK(sameChange(named.watch.owedNow(), Change()));
+  named.after(kMinuteMs, kDead);
+  CHECK(named.watch.owedNow().event == EVENT_DARK && named.watch.owedNow().darkSec == 26 * kHourSec + 360);
 
   // After a restart the watch knows of no sun until a poll shows it: what its flash copy owes
   // is told at once, unless the first poll shows sun. That poll stands for no time and counts
@@ -6691,8 +7046,10 @@ static void testAlarmToldLate() {
 // battery's voltage, whatever its other readings would show, within what a poll may stand for
 // after the last one that counted or later; the spacing of the polls named with no stop, the
 // one that the watch has or another, which leaves a poll the same room or not; polls that
-// stop; and the end of a day. After each of these there is to tell what there was, and the
-// state that the watch saves is what it was (the end of a day empties its day, and no more).
+// stop; and the end of a day. After each of these there is to tell what there was, but that
+// from a poll that is passed over on, an alarm or a repeat is held back until a poll counts
+// (owedNow()); and the state that the watch saves is what it was (the end of a day empties its
+// day, and no more).
 // Two watches go through every trial. One is given all of it, and the other is not given the
 // polls that are passed over. The polls that count after it are the same for both, and so is
 // what they give and leave behind. The first of them stands for the time since the last poll
@@ -6786,6 +7143,7 @@ static void testWhatLeavesATellingAlone() {
     uint64_t reportAfterMs = 0;     // ... until the day last ended, if it did
     bool stopped = false;
     bool dayEnded = false;
+    bool passedOver = false;  // the last poll given was passed over
     const unsigned steps = 1 + pick(5);
     for (unsigned step = 0; step < steps; ++step) {
       const unsigned what = pick(9);
@@ -6814,6 +7172,7 @@ static void testWhatLeavesATellingAlone() {
         sinceCountedMs += wait;
         CHECK(given.event == EVENT_NONE && given.darkSec == before.darkSec &&
               all.events() == counted.events());
+        passedOver = true;
         const bool late = stopped || sinceCountedMs > roomMs;
         ++met[st][(lacking ? 2 : 0) + (late ? 1 : 0)];
         if (b >= 8 && all.nowMs < 0x80000000UL) ++passedOverTheEnd;
@@ -6850,7 +7209,8 @@ static void testWhatLeavesATellingAlone() {
         reportAfterMs = sinceCountedMs;
         ++met[st][8];
       }
-      CHECK(sameChange(all.watch.owedNow(), toTell) && sameChange(counted.watch.owedNow(), toTell));
+      const bool heldBack = passedOver && kind != kReturn;
+      CHECK(sameChange(all.watch.owedNow(), heldBack ? Change() : toTell) && sameChange(counted.watch.owedNow(), toTell));
       CHECK(sameState(all.watch.state(), before) && sameState(counted.watch.state(), before));
     }
     // Polls that count, the same for both watches: a first one at any time, then a minute apart.
@@ -7069,14 +7429,17 @@ static bool plainAscii(const char *text) {
   return true;
 }
 
-static Alert alertOf(bool dark, uint16_t hours, float panelMaxV, uint16_t sunMin) {
+static Alert alertOf(bool dark, uint16_t hours, float panelMaxV, uint16_t sunMin, bool voltsRead = true) {
   Alert a;
   a.dark = dark;
   a.hours = hours;
   a.panelMaxV = panelMaxV;
+  a.voltsRead = voltsRead;
   a.sunMin = sunMin;
   return a;
 }
+// An alarm without sun whose note had no highest voltage: no poll of its day read the panel's.
+static Alert unreadAlertOf(uint16_t hours, uint16_t sunMin = 0) { return alertOf(true, hours, 0.0f, sunMin, false); }
 
 static void testReadAlert() {
   JsonDocument doc;
@@ -7088,10 +7451,27 @@ static void testReadAlert() {
   doc["sunM"] = 19;
   CHECK(readAlert(doc.as<JsonObjectConst>(), &alert));
   CHECK(alert.sunMin == 19);
+  CHECK(alert.voltsRead);
   JsonDocument ok;
   CHECK(deserializeJson(ok, "{\"alert\":\"panel_ok\",\"h\":74}") == DeserializationError::Ok);
   CHECK(readAlert(ok.as<JsonObjectConst>(), &alert));
   CHECK(!alert.dark && alert.hours == 74);
+  // No poll of the alarm's day read the panel's voltage: the note has no highest. A highest of
+  // 0.0 is a voltage that was read.
+  const char *const kUnread[] = {"{\"alert\":\"panel_dark\",\"h\":26}", "{\"alert\":\"panel_dark\",\"h\":26,\"avMax\":null}",
+                                 "{\"alert\":\"panel_dark\",\"h\":26,\"sunM\":19}"};
+  for (size_t i = 0; i < sizeof(kUnread) / sizeof(kUnread[0]); ++i) {
+    JsonDocument unread;
+    CHECK(deserializeJson(unread, kUnread[i]) == DeserializationError::Ok);
+    memset(&alert, 0x55, sizeof(alert));
+    CHECK(readAlert(unread.as<JsonObjectConst>(), &alert));
+    CHECK(alert.dark && alert.hours == 26 && !alert.voltsRead && alert.panelMaxV == 0.0f);
+    CHECK(alert.sunMin == (i == 2 ? 19 : 0));
+  }
+  JsonDocument zero;
+  CHECK(deserializeJson(zero, "{\"alert\":\"panel_dark\",\"h\":26,\"avMax\":0}") == DeserializationError::Ok);
+  CHECK(readAlert(zero.as<JsonObjectConst>(), &alert));
+  CHECK(alert.voltsRead && alert.panelMaxV == 0.0f);
 
   CHECK(isPanelAlert("panel_dark") && isPanelAlert("panel_ok"));
   CHECK(!isPanelAlert("battery_critical") && !isPanelAlert("") && !isPanelAlert(nullptr) &&
@@ -7102,7 +7482,8 @@ static void testReadAlert() {
       "{\"alert\":\"panel_dark\",\"avMax\":0.2}",
       "{\"alert\":\"panel_dark\",\"h\":-1,\"avMax\":0.2}",
       "{\"alert\":\"panel_dark\",\"h\":70000,\"avMax\":0.2}",
-      "{\"alert\":\"panel_dark\",\"h\":26}",
+      "{\"alert\":\"panel_dark\",\"h\":26,\"avMax\":\"0.2\"}",
+      "{\"alert\":\"panel_dark\",\"h\":26,\"avMax\":true}",
       "{\"alert\":\"panel_dark\",\"h\":26,\"avMax\":-3}",
       "{\"alert\":\"panel_dark\",\"h\":26,\"avMax\":900}",
       "{\"alert\":\"panel_dark\",\"h\":26,\"avMax\":0.2,\"sunM\":-4}",
@@ -7146,6 +7527,24 @@ static void testAlertTexts() {
   describeAlert(alertOf(true, 26, 0.2f, 0), "Silas", 12.6f, NAN, text, sizeof(text));
   CHECK_TEXT(text, "Silas: no sun on the solar panel for 26 h: it read 0.2V at most (battery 12.6V). "
                    "Check for snow, then its fuse, breaker and cable.");
+  // No poll of the alarm's day read the panel's voltage: the text names none, nor what one would
+  // tell of the input, whatever the note's "av" (the poll at which it was made) and the highest
+  // as kept (0 from a note without one). With sun in bursts, as any alarm with bursts.
+  const char *const kUnreadText =
+      "Silas: no sun on the solar panel for 26 h (battery 12.6V). Its voltage was not read, only its charge current.";
+  describeAlert(unreadAlertOf(26), "Silas", 12.6f, NAN, text, sizeof(text));
+  CHECK_TEXT(text, kUnreadText);
+  describeAlert(unreadAlertOf(26), "Silas", 12.6f, 0.1f, text, sizeof(text));
+  CHECK_TEXT(text, kUnreadText);
+  describeAlert(alertOf(true, 26, 18.5f, 0, false), "Silas", 12.6f, 0.1f, text, sizeof(text));
+  CHECK_TEXT(text, kUnreadText);
+  describeAlert(unreadAlertOf(26, 19), "Silas", 12.4f, NAN, text, sizeof(text));
+  CHECK_TEXT(text, "Silas: no steady sun on the solar panel for 26 h, only 19 min in bursts (battery 12.4V). "
+                   "Look for a loose or corroded connection.");
+  // ... and a highest of 0.0 that a poll read is an input with nothing behind it.
+  describeAlert(alertOf(true, 26, 0.0f, 0), "Silas", 12.6f, NAN, text, sizeof(text));
+  CHECK_TEXT(text, "Silas: no sun on the solar panel for 26 h: it read 0.0V at most (battery 12.6V). "
+                   "Check for snow, then its fuse, breaker and cable.");
   // The line between an input with nothing behind it and one with too little.
   describeAlert(alertOf(true, 26, 2.94f, 0), "S", 12.6f, 0.0f, text, sizeof(text));
   CHECK(strstr(text, "it read 2.9V at most") != nullptr && strstr(text, "Check for snow") != nullptr);
@@ -7161,7 +7560,7 @@ static void testAlertTexts() {
     site[nameLength] = '\0';
     const Alert kWide[] = {
         alertOf(true, 65535, 2.9f, 0), alertOf(true, 65535, 199.9f, 0), alertOf(true, 65535, 199.9f, 65535),
-        alertOf(false, 65535, 0.0f, 0),
+        alertOf(false, 65535, 0.0f, 0), unreadAlertOf(65535),
     };
     for (size_t i = 0; i < sizeof(kWide) / sizeof(kWide[0]); ++i) {
       memset(text, 0x7F, sizeof(text));
@@ -7181,11 +7580,12 @@ static void testAlertTexts() {
     }
     const Alert kUsual[] = {
         alertOf(true, 999, 2.9f, 0), alertOf(true, 999, 99.9f, 0), alertOf(true, 999, 99.9f, 1439),
-        alertOf(false, 999, 0.0f, 0),
+        alertOf(false, 999, 0.0f, 0), unreadAlertOf(999),
     };
     const char *const kAdvice[] = {"Check for snow, then its fuse, breaker and cable.",
                                    "Part of it may have failed, or snow covers it.",
-                                   "Look for a loose or corroded connection.", "again after 999 h (panel 99.9V"};
+                                   "Look for a loose or corroded connection.", "again after 999 h (panel 99.9V",
+                                   "Its voltage was not read, only its charge current."};
     for (size_t i = 0; i < sizeof(kUsual) / sizeof(kUsual[0]); ++i) {
       memset(text, 0x7F, sizeof(text));
       describeAlert(kUsual[i], site, 99.9f, 99.9f, text, sizeof(text));
@@ -7204,6 +7604,10 @@ static void testAlertTexts() {
   describeAlert(alertOf(true, 26, 0.2f, 0), site, 12.6f, 0.1f, text, sizeof(text));
   CHECK(strstr(text, ": no sun on the solar panel for 26 h (0.2V at most, battery 12.6V)") != nullptr);
   CHECK(strlen(text) == 60 + 66);
+  // ... and without a voltage, the short wording names none.
+  describeAlert(unreadAlertOf(26), site, 12.6f, 0.1f, text, sizeof(text));
+  CHECK(strncmp(text, site, 60) == 0);
+  CHECK_TEXT(text + 60, ": no sun on the solar panel for 26 h (battery 12.6V)");
   // A buffer with room for all but the terminating zero does not get a text cut short: the short
   // wording instead. One character more, and the full one.
   char full[SMS_TEXT_MAX];
@@ -7214,6 +7618,12 @@ static void testAlertTexts() {
   CHECK_TEXT(exact, "Silas: no sun on the solar panel for 26 h (0.2V at most, battery 12.6V)");
   describeAlert(alertOf(true, 26, 0.2f, 0), "Silas", 12.6f, 0.1f, exact, fullLength + 1);
   CHECK_TEXT(exact, full);
+  // The same for the text without a voltage.
+  CHECK(strlen(kUnreadText) == 109);
+  describeAlert(unreadAlertOf(26), "Silas", 12.6f, 0.1f, exact, 109);
+  CHECK_TEXT(exact, "Silas: no sun on the solar panel for 26 h (battery 12.6V)");
+  describeAlert(unreadAlertOf(26), "Silas", 12.6f, 0.1f, exact, 110);
+  CHECK_TEXT(exact, kUnreadText);
   // One minute of sun in bursts is bursts.
   describeAlert(alertOf(true, 26, 18.5f, 1), "Silas", 12.4f, 0.3f, text, sizeof(text));
   CHECK(strstr(text, "only 1 min in bursts") != nullptr);
@@ -7287,6 +7697,15 @@ static void testAlertTexts() {
           CHECK(without > 0 && without < SMS_TEXT_MAX && plainAscii(text));
           CHECK(strstr(text, "no sun") != nullptr && strstr(text, "steady") == nullptr &&
                 strstr(text, "bursts") == nullptr);
+          // Without a voltage read: no voltage of the panel in any wording, nor what it would tell.
+          memset(text, 0x7F, sizeof(text));
+          describeAlert(alertOf(true, kAlarmHours[h], 18.5f, 0, false), longSite, kBatteries[b], 0.3f, text,
+                        sizeof(text));
+          const size_t unread = strnlen(text, sizeof(text));
+          CHECK(unread > 0 && unread < SMS_TEXT_MAX && plainAscii(text));
+          CHECK(strstr(text, "no sun") != nullptr && strstr(text, "steady") == nullptr &&
+                strstr(text, "at most") == nullptr && strstr(text, "18.5") == nullptr && strstr(text, "0.3V") == nullptr &&
+                strstr(text, "fuse") == nullptr && strstr(text, "failed") == nullptr);
         }
       }
     }
@@ -7319,6 +7738,8 @@ static void testAlertTexts() {
   // A buffer too small for anything else.
   char tiny[24];
   describeAlert(alertOf(true, 26, 0.2f, 0), "Silas", 12.6f, 0.1f, tiny, sizeof(tiny));
+  CHECK_TEXT(tiny, "Solar panel: no sun");
+  describeAlert(unreadAlertOf(26), "Silas", 12.6f, 0.1f, tiny, sizeof(tiny));
   CHECK_TEXT(tiny, "Solar panel: no sun");
   describeAlert(alertOf(false, 26, 0.2f, 0), "A site with a long name", 12.6f, 0.1f, tiny, sizeof(tiny));
   CHECK_TEXT(tiny, "Solar panel: sun again");
@@ -7960,6 +8381,7 @@ static void testSunMinutes() {
   change.event = EVENT_DARK;
   change.darkSec = 26 * kHourSec;
   change.panelMaxV = 18.5f;
+  change.voltsRead = true;
   const uint32_t kSun[] = {1, 10, 25, 29, 30, 89};
   for (size_t i = 0; i < sizeof(kSun) / sizeof(kSun[0]); ++i) {
     change.sunSec = kSun[i];
@@ -9417,7 +9839,8 @@ static void testStateWithHalfHoursRejects() {
 static void testStateSizes() {
   // The flash copy at its longest: every counter and every half hour at its limit, the day's use
   // too, and the sun's return still to be told, with the three readings of the poll that brought
-  // it back, each as long as writeReading() makes one.
+  // it back, each as long as writeReading() makes one. The two highest voltages are there, as
+  // polls read the panel's voltage (a return that the copy of an older version owes has "evV").
   State s;
   memset(&s, 0, sizeof(s));
   s.day.seenSec = 0xFFFFFFFFUL;
@@ -9430,10 +9853,12 @@ static void testStateSizes() {
   s.sinceAlertSec = 0xFFFFFFFFUL;
   s.windowSunSec = 0xFFFFFFFFUL;
   s.windowMaxV = 199.99f;
+  s.windowVoltsRead = true;
   s.alert = false;  // the sun's return is owed with the alarm off (readState())
   s.owed.event = EVENT_BACK;
   s.owed.darkSec = 0xFFFFFFFFUL;
   s.owed.panelMaxV = 199.99f;
+  s.owed.voltsRead = true;
   s.owed.sunSec = 0xFFFFFFFFUL;
   s.owed.back = sampleOf(199.99f, 199.99f, 199.99f);
   s.slots.hand = 2222222UL;
@@ -12834,6 +13259,7 @@ int main() {
   testWatchWalk();
   testWriteDay();
   testWriteAlert();
+  testAlarmWithoutTheVoltage();
   testSizes();
   testReadDay();
   testJudging();
@@ -12865,6 +13291,7 @@ int main() {
   testArrivalsInOrder();
   testReportAndAlarmOfOneMinute();
   testAlarmToldLate();
+  testOwedWaitsForAReading();
   testWhatLeavesATellingAlone();
   testWriteStatus();
   testReadAlert();

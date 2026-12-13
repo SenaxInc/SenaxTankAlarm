@@ -323,7 +323,7 @@ static void testUseFlashCopy() {
   char text[STATE_JSON_MAX + 1];
   stateText(rig.watch, text, sizeof(text));
   CHECK_TEXT(text, "{\"ver\":1,\"seen\":5400,\"sun\":0,\"vMax\":0,\"wMax\":0.38,\"use\":6912,\"useS\":5400,"
-                   "\"dark\":5400,\"al\":0,\"rep\":0,\"dV\":0,\"dSun\":0}");
+                   "\"dark\":5400,\"al\":0,\"rep\":0,\"dSun\":0}");
   Watch read;
   CHECK(readStateText(text, &read));
   CHECK(sameState(read.state(), rig.watch.state()));
@@ -530,8 +530,8 @@ static void testUseSizes() {
   // The use adds 8 bytes to the day, and so to the watch's state and to the watch. The same on
   // the Opta, as none of these has a member of more than 4 bytes.
   CHECK(sizeof(Day) == 24);
-  CHECK(sizeof(State) == 468);
-  CHECK(sizeof(Watch) == 496);
+  CHECK(sizeof(State) == 472);
+  CHECK(sizeof(Watch) == 500);
   // A usual flash copy, of a client that has run a day with its clock set and 1.2 W on LOAD,
   // takes 26 characters more than without the use (testStateSizes()): 730.
   Watch watch;
@@ -554,22 +554,22 @@ static void testUseSizes() {
 
   // The version before the use reads no more than 256 characters of the copy (its
   // STATE_JSON_MAX), so it reads no copy that holds half hours. The shortest, of a watch whose
-  // clock is set, after its first poll, which read no charge current, takes 399: every figure 0,
+  // clock is set, after its first poll, which read no charge current, takes 392: every figure 0,
   // and the hand's 6 digits (7 from 15 January 2027 on). Cut to 256 characters it is no copy.
   Watch first;
   first.addPoll(5000UL, sampleOf(12.8f, 0.0f, 0.0f), kMidnight);
   JsonDocument firstDoc;
   writeState(first, firstDoc.to<JsonObject>());
   char shortest[STATE_JSON_MAX + 1];
-  CHECK(serializeJson(firstDoc, shortest, sizeof(shortest)) == 399);
-  CHECK(strstr(shortest, "{\"ver\":1,\"seen\":0,\"sun\":0,\"vMax\":0,\"wMax\":0,\"dark\":0,\"al\":0,\"rep\":0,\"dV\":0,"
+  CHECK(serializeJson(firstDoc, shortest, sizeof(shortest)) == 392);
+  CHECK(strstr(shortest, "{\"ver\":1,\"seen\":0,\"sun\":0,\"vMax\":0,\"wMax\":0,\"dark\":0,\"al\":0,\"rep\":0,"
                          "\"dSun\":0,\"hand\":997824,\"sl\":[0,0,0,") == shortest);
   shortest[256] = '\0';
   Watch cut;
   CHECK(!readStateText(shortest, &cut));
   // A copy without half hours, written before the clock was ever set, it reads when it is no
   // longer than that, and passes over the use there. With the use and an alarm still owed such a
-  // copy is far shorter: 169 characters after 40 hours without sun at 0.1 A on LOAD, and 194 with
+  // copy is far shorter: 169 characters after 40 hours without sun at 0.1 A on LOAD, and 179 with
   // the sun's return owed instead, with the readings of the poll that brought it back.
   Watch noClock;
   uint32_t ms = 5000UL;
@@ -591,7 +591,7 @@ static void testUseSizes() {
   CHECK(!noClock.alert() && noClock.owed().event == EVENT_BACK);
   JsonDocument backDoc;
   writeState(noClock, backDoc.to<JsonObject>());
-  CHECK(measureJson(backDoc) == 194 && measureJson(backDoc) <= 256);
+  CHECK(measureJson(backDoc) == 179 && measureJson(backDoc) <= 256);
   CHECK(backDoc["use"].is<uint32_t>() && backDoc["ev"].as<int>() == EVENT_BACK && backDoc["evI"].is<float>());
 }
 
