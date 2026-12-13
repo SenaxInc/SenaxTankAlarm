@@ -162,7 +162,10 @@ class TestJsonDocument : public ArduinoJson::JsonDocument {
 #define rename test_rename
 #define remove test_remove
 #define TANKALARM_POSIX_FILE_IO_AVAILABLE
+// The header reads a file whole into memory it takes itself: that malloc() is the test's too.
+#define malloc(size) heap::take(size)
 #include "TankAlarm_Platform.h"
+#undef malloc
 #undef stat
 #undef rename
 #undef remove
