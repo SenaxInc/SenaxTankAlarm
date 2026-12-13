@@ -71,7 +71,11 @@
 //    condition alone count only for a member that is one `bool`;
 //  - `h.number(rec.field);` reads the bytes of the member itself, so it counts only for a
 //    member that holds its value there: a number, a `bool`, a `char` or an array of these,
-//    and not a pointer or a `String`;
+//    and not a pointer or a `String`. And not for a text (`char name[N]`): of a text the file
+//    keeps what stands before its first zero byte, and h.number() reads the bytes after it
+//    as well, which can change the hash, and bring a save, while the file stays as it is;
+//  - `h.text(rec.field);` reads bytes up to the first zero byte, so it counts only for a
+//    text;
 //  - `obj["key"] = rec.field;` holds the value of one number, of one `bool` and of a text
 //    (`char name[N]`). An array of bytes would be written as a text, up to its first zero
 //    byte, and `(uint32_t)` of an array is its address.
@@ -86,10 +90,29 @@
 // test's own cases, at the end of this file, hold the reading itself to that: a small model
 // of the two functions, and changes to it that have to fail, or to pass.
 //
-// What it does not see: a function that the four call, a macro, another function that writes
-// the same file, a second definition of one of the four that the preprocessor chooses, and
-// what a save function does outside its loop, preprocessor lines there included (there it
-// only may not name the record or the records' array). It does not read the loaders either:
+// Where the four functions and the two structs are found. Each is looked for by its first
+// line, `static <type> <name>() {` or `struct <Record> {`, and read only where the compiler
+// takes that line as it stands: in what is code (no comment, no text, no macro of several
+// lines), at the top level of the sketch, outside of every `#if` block and after code that
+// ends a declaration, with its closing brace outside of every `#if` block as well. And with
+// no `#if` block in it whose parts each open or close a brace: the test counts the braces of
+// every part and the compiler those of one, so the test could take an earlier brace for the
+// definition's last and leave what follows unread. There has to be exactly one such line.
+// So an old copy of a function that is kept in a comment or under `#if 0`, beside the one
+// in use, is not read in the other's place: where the one in use is written in a way that
+// this test does not find, the test fails. For that the whole sketch is read for what is
+// code ("Reading the sketch: which of its text is code" below), up to the first thing that
+// a compiler can read another way than this test would: a backslash at a line's end, a
+// trigraph, the name of a file to include that is not plain, and the like. A definition is
+// looked for only before that place.
+//
+// What it does not see: a function that the four call, another function that writes the same
+// file, what a macro makes of the sketch's text (one that holds a brace, that takes a
+// definition as its argument or that gives one of a definition's words another meaning),
+// what a file that the sketch includes holds, and what a save function does outside its
+// loop, preprocessor lines there included (there it only may not name the record or the
+// records' array): the loop stands in a `#if` block of its function today, and whether the
+// build takes that block this test does not ask. It does not read the loaders either:
 // whether a restart reads back what was saved is not its question, nor whether a field that
 // was left unwritten because it was not set comes back as not set. What a field holds while
 // it is not set is said below by a person, as the readings are: the test holds each
@@ -351,25 +374,601 @@ static bool isBlank(char c) {
   return c == ' ' || c == '\t' || c == '\r' || c == '\f' || c == '\v';
 }
 
-// Where the definitions of `name` begin: the lines that start with "static " and end with
-// " <name>() {". The index of that last brace, for each.
-static std::vector<size_t> definitionsOf(const std::string &sketch, const char *name) {
+// The line of `text` that the character at `at` is in, counted from 1
+static int lineAt(const std::string &text, size_t at) {
+  int line = 1;
+  for (size_t i = 0; i < at && i < text.size(); ++i) {
+    if (text[i] == '\n') ++line;
+  }
+  return line;
+}
+
+// ---------------------------------------------------------------------------------------
+// Reading the sketch: which of its text is code, and where a definition stands
+// ---------------------------------------------------------------------------------------
+
+// A line `static void saveSensorRegistry() {` can stand in a comment, in a text or in a part
+// of the sketch that the compiler leaves out, beside the definition that the compiler takes
+// and that this test does not find, because its first line is written another way. Read in
+// its place, such a copy would let a new field of the real one pass unseen. So a definition
+// is looked for only in what is code, and it has to stand where the compiler takes it as it
+// is. For that the sketch is read from its first character on:
+//  - a comment, and what stands between the quotes of a string, of a character literal or of
+//    a raw string, is no code. In `text` below all of that is blank, at the same places;
+//  - a line whose first sign is `#` is a preprocessor line (`##` is another sign, and begins
+//    none). A brace in it opens nothing, and `#if`, `#ifdef`, `#ifndef` and `#endif` say what
+//    stands inside a `#if` block. Where it goes on in the next line, as a macro of several
+//    lines does, those lines are no code either;
+//  - the braces of the code say what stands inside a struct, a namespace or a function.
+// Some things are read as the compilers of the sketch's build and of this test read them
+// (GCC and clang, asked for each): a string or a character literal that does not end on its
+// line ends with the line, in a part that the preprocessor leaves out without a word; a
+// number goes on through letters, through the sign of an exponent and through a `'` between
+// its digits, so `0R"(` begins no raw string and `1'000` no character literal.
+//
+// The reading ends at the first thing that a compiler can read another way than this test
+// would (`read` is that place, `why` what stands there). A definition is looked for in what
+// stands before that place, and what the test read there of a comment or of a literal is
+// blank like the rest. From there on it cannot tell what is code:
+//  - a NUL character, and a carriage return without a line feed (it ends a line, and a
+//    comment with it);
+//  - a backslash at the end of a line (the compiler joins the two lines before it looks for
+//    the end of a comment or of a literal, also where another backslash stands before it),
+//    other than in a raw string, in a block comment, where only `*`, the backslash and `/` in
+//    the next line would end the comment early, and at the end of a preprocessor line that
+//    goes on plainly: a blank before the backslash, the line feed right after it, and the
+//    line's name before it (`#` and `if` may not be two lines apart);
+//  - `??=`, `??/`, `??'`, `??<` and `??>`, which a compiler that is held to the standard
+//    before C++17 reads as `#`, a backslash, `^` (and no quote) and braces, in a comment only
+//    `??/`; and `<%`, `%>` and `%:`, which every compiler reads as braces and `#`;
+//  - a comment or a raw string that does not end, and a raw string that has more between its
+//    quote and its parenthesis than letters, digits and `_`, 16 at most;
+//  - a raw string right after the second quote of another literal, `"a"R"(b)"`: there a
+//    compiler takes a name for the first literal's suffix, or it does not, by what the name
+//    is and what macros there are (GCC and clang do not read this one alike);
+//  - in the code a backslash, a `$`, a character that is not ASCII (each could be part of a
+//    name, and `xR"(` begins no raw string where `R"(` does), and a `#` that begins its line
+//    after a comment that began in an earlier line, behind code: it begins no preprocessor
+//    line;
+//  - in a preprocessor line, a comment or a raw string that goes on in the next line;
+//  - the name of a file to include, in a `#include` line or after `__has_include`, that is
+//    not plain: see fileNameEnds(). And `__has_include` outside of a preprocessor line;
+//  - a `'` in a number or right after one where an older GCC, a later GCC and clang do not
+//    end the number at the same place: see quoteNotReadAlike();
+//  - a closing brace with no brace open, and `#else`, `#elif` or `#endif` with no `#if` open;
+//  - a `#if` block whose parts do not all leave the same number of braces open, or that has
+//    no `#else` and does not close just the braces it opens: after it, what stands inside
+//    braces would depend on what the preprocessor takes.
+// What a macro makes of the text is not read: see the limits at the top of this file.
+struct Code {
+  std::string text;  // the sketch, blank where it is a comment or what a literal holds
+  size_t read = 0;   // how far it was read: up to the first thing that this test does not read
+  std::string why;   // what stands there, with its line. Empty when it was read to its end
+};
+
+// Where the number that begins at `i` ends, as the preprocessor of the sketch's build reads
+// one: with the letters that follow its digits (`0R"(` begins no raw string), an exponent's
+// sign and the ' between digits, which is then not the beginning of a character literal
+static size_t numberEnds(const std::string &text, size_t i) {
+  size_t j = i + 1;
+  while (j < text.size()) {
+    const char d = text[j];
+    const bool exponentSign = (d == '+' || d == '-') && strchr("eEpP", text[j - 1]) != nullptr;
+    const bool separator = d == '\'' && j + 1 < text.size() && isNameChar(text[j + 1]);
+    if (!isNameChar(d) && d != '.' && !exponentSign && !separator) break;
+    ++j;
+  }
+  return j;
+}
+
+// A `'` in the number at [begin, end), or right after it, that the compilers do not read
+// alike: before a `.` or a second `'` (GCC goes on with the number there, at the point only
+// an older GCC, and clang does not), and before `e+` or the like (an older GCC takes the sign
+// for the number's, a later GCC and clang do not). The older GCC that was asked is g++ 9, the
+// nearest at hand to the GCC 7 of the Opta's build. Its place, or std::string::npos.
+static size_t quoteNotReadAlike(const std::string &text, size_t begin, size_t end) {
+  for (size_t k = begin; k + 2 < end; ++k) {
+    const bool exponent = text[k + 1] == 'e' || text[k + 1] == 'E' || text[k + 1] == 'p' || text[k + 1] == 'P';
+    if (text[k] == '\'' && exponent && (text[k + 2] == '+' || text[k + 2] == '-')) return k;
+  }
+  if (end + 1 < text.size() && text[end] == '\'' && (text[end + 1] == '.' || text[end + 1] == '\'')) return end;
+  return std::string::npos;
+}
+
+// A backslash at `i` that ends its line: nothing but blanks between it and the line feed
+static bool endsItsLine(const std::string &text, size_t i) {
+  size_t j = i + 1;
+  while (j < text.size() && isBlank(text[j])) ++j;
+  return j == text.size() || text[j] == '\n';
+}
+
+// A trigraph at `i` that changes what is code: in a comment only the one for a backslash
+static bool isTrigraph(const std::string &text, size_t i, bool inComment) {
+  if (i + 2 >= text.size() || text[i] != '?' || text[i + 1] != '?') return false;
+  const char third = text[i + 2];
+  return third == '/' || (!inComment && (third == '=' || third == '\'' || third == '<' || third == '>'));
+}
+
+// Where the name of a file ends that begins at `i`, as `#include` and `__has_include()` take
+// one, when it is plain: `<name>` or `"name"`, the name of letters, digits, `_`, `.`, `+`, `-`
+// and single `/`. 0 when it is not. A compiler reads such a name by rules of its own (a quote,
+// `//` and `/*` begin nothing between `<` and `>`, and a backslash is no escape between the
+// quotes), and not every compiler by the same: a plain one reads the same by all of them.
+static size_t fileNameEnds(const std::string &text, size_t i) {
+  if (i >= text.size() || (text[i] != '<' && text[i] != '"')) return 0;
+  const char closes = (text[i] == '<') ? '>' : '"';
+  size_t j = i + 1;
+  while (j < text.size() && text[j] != '\0' && (isNameChar(text[j]) || strchr("./+-", text[j]) != nullptr) &&
+         !(text[j] == '/' && text[j - 1] == '/')) {
+    ++j;
+  }
+  return (j > i + 1 && j < text.size() && text[j] == closes) ? j + 1 : 0;
+}
+
+// Makes blank in `text`, a copy of the sketch, what is no code. False at the first thing
+// that is not read (see above), with its place and what it is.
+static bool blankWhatIsNoCode(const std::string &sketch, std::string &text, size_t &at, const char *&why) {
+  static const char *const kRawStrings[] = {"R", "LR", "uR", "UR", "u8R"};
+  static const char kTrigraph[] = "a trigraph (`??` and a third character, which a compiler may read as one other character)";
+  static const char kGoesOn[] = "a line that goes on in the next one, with a backslash at its end";
+  static const char kLineGoesOn[] = "a preprocessor line that goes on in the next one, with a comment or a raw string";
+  static const char kSuffix[] = "a raw string right after the closing quote of another literal (a compiler can take its `R` "
+                                "for the end of the first one, and then it is no raw string)";
+  static const char kFileName[] = "the name of a file to include that is not `<name>` or `\"name\"`, of letters, digits, `_`, "
+                                  "`.`, `+`, `-` and single `/` (a compiler reads such a name by rules of its own)";
+  static const char kFileLine[] = "a `#include` line with more in it than the file's name and a comment";
+  static const char kQuoteInNumber[] = "a `'` in or after a number that compilers do not read alike (before a `.`, before a "
+                                       "second `'` or before the sign of an exponent)";
+  static const char kFileAsked[] = "`__has_include` or the like outside of a preprocessor line (a compiler takes what follows "
+                                   "it for a file's name, also in the next line)";
+  const size_t size = sketch.size();
+  bool lineBegins = true;     // only blanks and comments on this line so far
+  bool inDirective = false;   // in a preprocessor line
+  size_t directiveAt = 0;     // where its `#` is
+  size_t goesOnFrom = size;   // where the further lines of a preprocessor line begin
+  bool fileNamed = false;     // in a `#include` line, after the file's name
+  const auto blank = [&text](size_t from, size_t to) {
+    for (size_t k = from; k < to; ++k) {
+      if (text[k] != '\n') text[k] = ' ';
+    }
+  };
+  // The reading ends at `where`. What it read of a comment or of a literal up to there, from
+  // `from` on, is no code, and neither are the further lines of a preprocessor line: a
+  // definition is looked for in everything before `where`.
+  const auto refuse = [&](size_t where, const char *what, size_t from = std::string::npos) {
+    if (from < where) blank(from, where);
+    if (goesOnFrom < where) blank(goesOnFrom, where);
+    at = where;
+    why = what;
+    return false;
+  };
+  size_t i = 0;
+  while (i < size) {
+    const char c = sketch[i];
+    const char next = (i + 1 < size) ? sketch[i + 1] : '\0';
+    if (c == '\n') {
+      blank(goesOnFrom, i);  // the further lines of a preprocessor line are no code of their own
+      goesOnFrom = size;
+      lineBegins = true;
+      inDirective = false;
+      fileNamed = false;
+      ++i;
+      continue;
+    }
+    if (isBlank(c)) {
+      ++i;
+      continue;
+    }
+    if (c == '/' && next == '/') {
+      size_t end = sketch.find('\n', i);
+      if (end == std::string::npos) end = size;
+      for (size_t k = i; k < end; ++k) {
+        if (sketch[k] == '\\' && endsItsLine(sketch, k)) {
+          return refuse(k, "a comment that goes on in the next line, with a backslash at its end", i);
+        }
+        if (isTrigraph(sketch, k, true)) return refuse(k, kTrigraph, i);
+      }
+      blank(i, end);
+      i = end;
+      continue;
+    }
+    if (c == '/' && next == '*') {
+      const size_t end = sketch.find("*/", i + 2);
+      if (end == std::string::npos) return refuse(i, "a comment that does not end");
+      for (size_t k = i + 2; k < end; ++k) {
+        if (sketch[k] == '\\' && sketch[k - 1] == '*' && endsItsLine(sketch, k)) {
+          return refuse(k, "a comment with `*` and a backslash at the end of a line", i);
+        }
+        if (isTrigraph(sketch, k, true)) return refuse(k, kTrigraph, i);
+        if (sketch[k] == '\n' && inDirective) return refuse(i, kLineGoesOn);
+      }
+      blank(i, end + 2);
+      i = end + 2;
+      continue;
+    }
+    if (fileNamed) return refuse(i, kFileLine);
+    if (c == '"' || c == '\'') {
+      // To its second quote, or to the end of its line: a compiler ends it there as well, in
+      // a part that the preprocessor leaves out without a word
+      size_t j = i + 1;
+      bool goesOn = false;
+      while (j < size && sketch[j] != c && sketch[j] != '\n' && !goesOn) {
+        // The lines are joined first: a backslash at the line's end is no part of the
+        // literal, also where another backslash stands before it
+        if (sketch[j] == '\\' && sketch[j + 1] == '\\' && endsItsLine(sketch, j + 1)) ++j;
+        if (sketch[j] == '\\' && endsItsLine(sketch, j)) {
+          goesOn = true;
+        } else {
+          j += (sketch[j] == '\\') ? 2 : 1;  // the character after a backslash ends nothing
+        }
+      }
+      for (size_t k = i; k < j; ++k) {
+        if (isTrigraph(sketch, k, false)) return refuse(k, kTrigraph, i + 1);
+      }
+      if (goesOn) return refuse(j, kGoesOn, i + 1);
+      blank(i + 1, j);
+      i = (j < size && sketch[j] == c) ? j + 1 : j;
+      lineBegins = false;
+      continue;
+    }
+    if (isdigit(static_cast<unsigned char>(c)) != 0 || (c == '.' && isdigit(static_cast<unsigned char>(next)) != 0)) {
+      const size_t end = numberEnds(sketch, i);
+      const size_t quote = quoteNotReadAlike(sketch, i, end);
+      if (quote != std::string::npos) return refuse(quote, kQuoteInNumber);
+      i = end;
+      lineBegins = false;
+      continue;
+    }
+    if (isNameChar(c)) {
+      size_t j = i + 1;
+      while (j < size && isNameChar(sketch[j])) ++j;
+      {
+        // `#include` and `__has_include()` name a file, and a compiler reads that name by
+        // rules of its own: see fileNameEnds(). In a `#include` line it reads the whole line
+        // so, and after `__has_include` the next word, or the one after a parenthesis.
+        const std::string name = sketch.substr(i, j - i);
+        bool first = inDirective;  // the line's own name: nothing but blanks between its `#` and it
+        for (size_t k = directiveAt + 1; first && k < i; ++k) {
+          if (!isBlank(text[k])) first = false;
+        }
+        const bool includes = first && (name == "include" || name == "include_next" || name == "import" || name == "embed");
+        const bool asks = name == "__has_include" || name == "__has_include_next" || name == "__has_embed";
+        if (asks && !inDirective) return refuse(i, kFileAsked);
+        size_t k = j;
+        while (k < size && isBlank(sketch[k])) ++k;
+        if (asks && k < size && sketch[k] == '(') {
+          ++k;
+          while (k < size && isBlank(sketch[k])) ++k;
+        }
+        const char begins = (k < size) ? sketch[k] : '\n';
+        size_t word = k;  // a name there with a quote right after it is a literal as well
+        while (word < size && isNameChar(sketch[word])) ++word;
+        const bool quoted = begins == '\'' || (word > k && word < size && (sketch[word] == '"' || sketch[word] == '\''));
+        const bool comment = begins == '/' && k + 1 < size && (sketch[k + 1] == '/' || sketch[k + 1] == '*');
+        if (includes || (asks && (begins == '<' || begins == '"' || begins == '\\' || quoted || comment))) {
+          const size_t end = fileNameEnds(sketch, k);
+          if (end == 0) return refuse(i, kFileName);
+          fileNamed = includes;
+          lineBegins = false;
+          i = end;
+          continue;
+        }
+      }
+      bool raw = false;
+      for (const char *prefix : kRawStrings) {
+        if (j < size && sketch[j] == '"' && sketch.compare(i, j - i, prefix) == 0) raw = true;
+      }
+      lineBegins = false;
+      if (!raw) {
+        i = j;
+        continue;
+      }
+      // Right after a literal's second quote a compiler takes a name for the literal's own
+      // suffix (`"a"R` and then `"(b)"`, an ordinary string), or it does not, by what the name
+      // is and what macros there are
+      if (i > 0 && (sketch[i - 1] == '"' || sketch[i - 1] == '\'')) return refuse(i, kSuffix);
+      // R"delimiter( ... )delimiter": nothing ends it but that last part, a quote does not
+      size_t open = j + 1;
+      while (open < size && open - j <= 16 && isNameChar(sketch[open])) ++open;
+      if (open >= size || sketch[open] != '(') {
+        return refuse(i, "a raw string that has more between its quote and its parenthesis than letters, digits and `_`, "
+                         "16 at most");
+      }
+      const std::string closes = ")" + sketch.substr(j + 1, open - (j + 1)) + "\"";
+      const size_t end = sketch.find(closes, open + 1);
+      if (end == std::string::npos) return refuse(i, "a raw string that does not end");
+      if (inDirective && sketch.find('\n', open) < end) return refuse(i, kLineGoesOn);
+      blank(j + 1, end + closes.size() - 1);
+      i = end + closes.size();
+      continue;
+    }
+    if (isTrigraph(sketch, i, false)) return refuse(i, kTrigraph);
+    if ((c == '<' && next == '%') || (c == '%' && (next == '>' || next == ':'))) {
+      return refuse(i, "a digraph (`<%`, `%>` or `%:`, which a compiler reads as a brace or as `#`)");
+    }
+    if (c == '\\' && endsItsLine(sketch, i)) {
+      // A preprocessor line may go on (a macro of several lines). It is read where a blank
+      // stands before the backslash and the line feed right after it, so that nothing is
+      // joined across the two lines, and where the line's name stands before it: `#` and
+      // `if` may not be two lines apart.
+      const size_t lineFeed = (next == '\r') ? i + 2 : i + 1;
+      const bool plain = lineFeed < size && sketch[lineFeed] == '\n' && i > 0 && isBlank(sketch[i - 1]);
+      bool named = false;
+      for (size_t k = directiveAt + 1; k < i; ++k) {
+        if (!isBlank(text[k])) named = true;
+      }
+      if (!inDirective || !named || !plain) return refuse(i, kGoesOn);
+      text[i] = ' ';
+      if (goesOnFrom == size) goesOnFrom = lineFeed + 1;
+      i = lineFeed + 1;
+      continue;
+    }
+    if (c == '\\' || c == '$' || c == '@' || c == '`' || static_cast<unsigned char>(c) >= 0x7f ||
+        static_cast<unsigned char>(c) < 0x20) {
+      return refuse(i, "a character outside of comments and literals that this test does not read");
+    }
+    if (c == '#' && next == '#') {
+      // `##` is one sign to the compiler wherever it stands, and it begins no preprocessor line
+      lineBegins = false;
+      i += 2;
+      continue;
+    }
+    if (c == '#' && lineBegins) {
+      inDirective = true;
+      directiveAt = i;
+    } else if (c == '#' && !inDirective) {
+      // Behind code it is no preprocessor line, whatever stands before it on its own line:
+      // a comment that began in an earlier line does. openAt() goes by the line.
+      size_t k = i;
+      while (k > 0 && text[k - 1] != '\n' && isBlank(text[k - 1])) --k;
+      if (k == 0 || text[k - 1] == '\n') {
+        return refuse(i, "a `#` that begins its line and no preprocessor line, after a comment that began behind code");
+      }
+    }
+    lineBegins = false;
+    ++i;
+  }
+  blank(goesOnFrom, size);
+  return true;
+}
+
+// What stands open at a place of the code: the braces and the `#if` blocks, each with the
+// line that opens it, and what the last code before the place was
+struct Open {
+  struct If {
+    int line = 0;
+    std::vector<int> braces;  // the braces that were open at its `#if`
+    bool hasPart = false;     // a part of it has ended
+    size_t partLeaves = 0;    // and left so many braces open
+    bool hasElse = false;
+  };
+  std::vector<int> braces;
+  std::vector<If> ifs;
+  char last = '\0';  // the last character of code that is not in a preprocessor line ('\0': none)
+  int lastLine = 0;
+  int choiceInDeclaration = 0;  // the line of `#if`, `#else`, `#endif` or the like that stands in the middle
+                                // of a declaration, since the last code outside of every `#if` block (0: none)
+};
+
+// Follows the braces and the `#if` blocks of `text`, which is code as blankWhatIsNoCode()
+// leaves it, from its beginning up to `to`. False at the first thing that is not read (see
+// above), with its place and what it is.
+static bool openAt(const std::string &text, size_t to, Open &open, size_t &at, std::string &why) {
+  open = Open();
+  const auto refuse = [&at, &why](size_t where, const std::string &what) {
+    at = where;
+    why = what;
+    return false;
+  };
+  int line = 0;
+  size_t lineStart = 0;
+  while (lineStart < to && lineStart < text.size()) {
+    ++line;
+    size_t lineEnd = text.find('\n', lineStart);
+    if (lineEnd == std::string::npos) lineEnd = text.size();
+    const size_t stop = (lineEnd < to) ? lineEnd : to;
+    size_t first = lineStart;
+    while (first < stop && isBlank(text[first])) ++first;
+    if (first < stop && text[first] == '#' && !(first + 1 < text.size() && text[first + 1] == '#')) {
+      size_t nameBegin = first + 1;
+      while (nameBegin < stop && isBlank(text[nameBegin])) ++nameBegin;
+      size_t nameEnd = nameBegin;
+      while (nameEnd < stop && isNameChar(text[nameEnd])) ++nameEnd;
+      const std::string name = text.substr(nameBegin, nameEnd - nameBegin);
+      const bool opens = name == "if" || name == "ifdef" || name == "ifndef";
+      const bool closes = name == "endif";
+      const bool nextPart = name == "elif" || name == "else" || name == "elifdef" || name == "elifndef";
+      if (opens || closes || nextPart) {
+        // Where the preprocessor chooses in the middle of a declaration, it chooses what the
+        // next line of code is part of
+        const bool declarationEnded = open.last == '\0' || open.last == ';' || open.last == '}';
+        if (!declarationEnded && open.choiceInDeclaration == 0) open.choiceInDeclaration = line;
+      }
+      if (opens) {
+        Open::If block;
+        block.line = line;
+        block.braces = open.braces;
+        open.ifs.push_back(block);
+      } else if (closes || nextPart) {
+        if (open.ifs.empty()) return refuse(first, "`#" + name + "` with no `#if` open");
+        // Whatever part the preprocessor takes, and when it takes none, the same number of
+        // braces has to be open after the block
+        Open::If &block = open.ifs.back();
+        const std::string ofLine = "the `#if` block of line " + std::to_string(block.line);
+        if (block.hasPart && block.partLeaves != open.braces.size()) {
+          return refuse(first, "a part of " + ofLine + " that leaves more or fewer braces open than the part before it");
+        }
+        block.hasPart = true;
+        block.partLeaves = open.braces.size();
+        if (name == "else") block.hasElse = true;
+        if (closes) {
+          if (!block.hasElse && block.partLeaves != block.braces.size()) {
+            return refuse(first, ofLine + ", which has no `#else` and does not close just the braces it opens");
+          }
+          open.ifs.pop_back();
+        } else {
+          open.braces = block.braces;  // the next part begins where the first one did
+        }
+      }
+    } else {
+      for (size_t k = first; k < stop; ++k) {
+        const char c = text[k];
+        if (isBlank(c)) continue;
+        if (c == '{') {
+          open.braces.push_back(line);
+        } else if (c == '}') {
+          if (open.braces.empty()) return refuse(k, "a closing brace with no brace open");
+          open.braces.pop_back();
+        }
+        open.last = c;
+        open.lastLine = line;
+        if (open.ifs.empty()) open.choiceInDeclaration = 0;
+      }
+    }
+    lineStart = lineEnd + 1;
+  }
+  return true;
+}
+
+// Reads the sketch for what of it is code, as far as this test reads it (see above)
+static void codeOf(const std::string &sketch, Code &code) {
+  code.text = sketch;
+  code.read = sketch.size();
+  code.why.clear();
+  size_t at = 0;
+  const char *what = nullptr;
+  std::string why;
+  if (!blankWhatIsNoCode(sketch, code.text, at, what)) {
+    code.read = at;
+    why = what;
+  }
+  // What may stand nowhere, also not in a comment or in a literal
+  for (size_t k = 0; k <= code.read && k < sketch.size(); ++k) {
+    const bool returnAlone = sketch[k] == '\r' && (k + 1 >= sketch.size() || sketch[k + 1] != '\n');
+    if (sketch[k] != '\0' && !returnAlone) continue;
+    code.read = k;
+    why = returnAlone ? "a carriage return without a line feed after it" : "a NUL character";
+    break;
+  }
+  Open open;
+  std::string notRead;
+  if (!openAt(code.text, code.read, open, at, notRead)) {
+    code.read = at;
+    why = notRead;
+  }
+  if (code.read < sketch.size()) code.why = why + " (line " + std::to_string(lineAt(sketch, code.read)) + ")";
+}
+
+// Where the definitions of `name` begin in the code that was read: the lines that are
+// `static `, a type and ` <name>() {` there, with nothing else but a comment. The index of
+// that last brace, for each. The type is names and `::`, `*`, `&`, `<`, `>`, `,` alone: a
+// line with a brace, a `;` or a parenthesis before the name can open something that the
+// definition would then stand inside of. And it does not end with `::`: then the line
+// defines the function by that name of a namespace or of a struct, `old:: saveModel()`.
+static std::vector<size_t> definitionsOf(const Code &code, const char *name) {
   std::vector<size_t> found;
+  const std::string &text = code.text;
   const std::string tail = std::string(" ") + name + "() {";
   size_t lineStart = 0;
-  while (lineStart < sketch.size()) {
-    size_t lineEnd = sketch.find('\n', lineStart);
-    if (lineEnd == std::string::npos) lineEnd = sketch.size();
+  while (lineStart < code.read) {
+    size_t lineEnd = text.find('\n', lineStart);
+    if (lineEnd == std::string::npos) lineEnd = text.size();
     size_t end = lineEnd;
-    while (end > lineStart && (sketch[end - 1] == '\r' || sketch[end - 1] == ' ' || sketch[end - 1] == '\t')) --end;
+    while (end > lineStart && isBlank(text[end - 1])) --end;
     const size_t length = end - lineStart;
-    if (length >= 7 + tail.size() && sketch.compare(lineStart, 7, "static ") == 0 &&
-        sketch.compare(end - tail.size(), tail.size(), tail) == 0) {
-      found.push_back(end - 1);
+    if (end <= code.read && length >= 7 + tail.size() && text.compare(lineStart, 7, "static ") == 0 &&
+        text.compare(end - tail.size(), tail.size(), tail) == 0) {
+      bool plain = true;
+      char last = ' ';  // the type's last character
+      for (size_t k = lineStart + 7; k < end - tail.size(); ++k) {
+        if (!isNameChar(text[k]) && !isBlank(text[k]) && strchr(":*&<>,", text[k]) == nullptr) plain = false;
+        if (!isBlank(text[k])) last = text[k];
+      }
+      if (plain && last != ':') found.push_back(end - 1);
     }
     lineStart = lineEnd + 1;
   }
   return found;
+}
+
+// Whether the definition whose first line ends with the brace at `at` stands where the
+// compiler takes it as it is: at the top level of the sketch (inside braces it is a function
+// or a type of a struct or of a namespace, and the sketch can have another one by that name
+// outside), outside of every `#if` block (inside one the preprocessor decides whether it is
+// there), and where a declaration has ended (after `template <typename T>` it would be a
+// template, which the sketch can have beside the function that it calls). If not, where it
+// stands.
+static bool standsOnItsOwn(const Code &code, size_t at, std::string &where) {
+  size_t lineStart = code.text.rfind('\n', at);
+  lineStart = (lineStart == std::string::npos) ? 0 : lineStart + 1;
+  Open open;
+  size_t notReadAt = 0;
+  if (!openAt(code.text, lineStart, open, notReadAt, where)) return false;
+  if (!open.braces.empty()) {
+    where = "inside the braces that open in line " + std::to_string(open.braces.back());
+  } else if (!open.ifs.empty()) {
+    where = "inside the `#if` block that begins in line " + std::to_string(open.ifs.back().line);
+  } else if (open.last != '\0' && open.last != ';' && open.last != '}') {
+    where = "after the code in line " + std::to_string(open.lastLine) + ", which does not end a declaration (with `;` or `}`)";
+  } else if (open.choiceInDeclaration != 0) {
+    where = "after the preprocessor's choice in line " + std::to_string(open.choiceInDeclaration) +
+            ", which stands in the middle of a declaration (after code that does not end with `;` or `}`)";
+  } else {
+    return true;
+  }
+  return false;
+}
+
+// Whether a definition that tokensOfBody() read from its first brace at `opens` up to its
+// closing brace at `close` ends where this test read the sketch as the compiler does: before
+// the first thing that is not read, outside of every `#if` block that begins in it (with the
+// closing brace inside one, the preprocessor would decide where the definition ends), and
+// at the brace that closes its first one. tokensOfBody() counts the braces of every part of
+// a `#if` block and the compiler those of the part it takes: where two parts each close a
+// brace, tokensOfBody() ends the definition one brace early, and what follows would go
+// unread. If not, what it has.
+static bool readToItsEnd(const Code &code, size_t opens, size_t close, std::string &why) {
+  if (close >= code.read) {
+    why = code.why;
+    return false;
+  }
+  Open open;
+  size_t notReadAt = 0;
+  if (!openAt(code.text, close, open, notReadAt, why)) return false;
+  if (!open.ifs.empty()) {
+    why = "its closing brace inside the `#if` block that begins in line " + std::to_string(open.ifs.back().line) +
+          ", so that the preprocessor decides where it ends";
+    return false;
+  }
+  // Right before its last brace only its first one is open
+  if (open.braces != std::vector<int>(1, lineAt(code.text, opens))) {
+    why = "braces that more than one part of a `#if` block opens or closes, so that this test cannot tell which brace "
+          "ends it (it counts the braces of every part, and the compiler those of one): it took the one in line " +
+          std::to_string(lineAt(code.text, close));
+    return false;
+  }
+  return true;
+}
+
+// What is said of a definition that does not stand on its own: what it is, its line, where
+// it stands
+static const char kNotOnItsOwn[] =
+    "%s is defined in line %d %s. This test reads a definition only where the compiler takes it as it "
+    "is: at the top level of the sketch, outside of every `#if` block, and where a declaration has "
+    "ended. Anywhere else another definition by that name can be the one that the sketch uses, and "
+    "this test would not see it. Move the definition there, or teach flash_save_fields_test.cpp to "
+    "read it where it is.";
+
+// False, and a failed check, when none of `what` was found (`count` is 0) and the sketch was
+// not read to its end: then the test cannot tell whether there is one further on.
+static bool found(const Code &code, size_t count, const char *what) {
+  const bool looked = count > 0 || code.why.empty();
+  check(looked,
+        "the sketch has %s, and up to there this test found no %s. From there on it cannot tell what "
+        "is code and what is a comment or a text, so it looks no further. Write that line another way, "
+        "or teach flash_save_fields_test.cpp to read it.",
+        code.why.c_str(), what);
+  return looked;
 }
 
 struct Token {
@@ -516,15 +1115,9 @@ static bool tokensOfBody(const std::string &sketch, size_t open, std::vector<Tok
       continue;
     }
     if (isdigit(static_cast<unsigned char>(c)) != 0 || (c == '.' && isdigit(static_cast<unsigned char>(next)) != 0)) {
-      // A number as the preprocessor reads one: with its suffix, an exponent's sign and the
-      // ' between digits, which is then not the beginning of a character literal
-      size_t j = i + 1;
-      while (j < size) {
-        const char d = sketch[j];
-        const bool exponentSign = (d == '+' || d == '-') && strchr("eEpP", sketch[j - 1]) != nullptr;
-        const bool separator = d == '\'' && j + 1 < size && isNameChar(sketch[j + 1]);
-        if (!isNameChar(d) && d != '.' && !exponentSign && !separator) break;
-        ++j;
+      const size_t j = numberEnds(sketch, i);
+      if (quoteNotReadAlike(sketch, i, j) != std::string::npos) {
+        return fail("a `'` in or after a number that compilers do not read alike");
       }
       token.kind = Token::NUMBER;
       token.text = sketch.substr(i, j - i);
@@ -877,28 +1470,37 @@ static bool isText(const Members &members, const std::string &field) {
 // function's body, the members would not be told apart rightly), and a declaration that
 // begins with one of the types above and is not plain. A member of any other type is not
 // among them.
-static bool membersOf(const std::string &sketch, const char *type, Members &members) {
+static bool membersOf(const std::string &sketch, const Code &code, const char *type, Members &members) {
   members.clear();
   const std::string head = std::string("struct ") + type + " {";
+  const std::string &text = code.text;
   std::vector<size_t> at;  // the brace of each such line
   size_t lineStart = 0;
-  while (lineStart < sketch.size()) {
-    size_t lineEnd = sketch.find('\n', lineStart);
-    if (lineEnd == std::string::npos) lineEnd = sketch.size();
+  while (lineStart < code.read) {
+    size_t lineEnd = text.find('\n', lineStart);
+    if (lineEnd == std::string::npos) lineEnd = text.size();
     size_t end = lineEnd;
-    while (end > lineStart && isBlank(sketch[end - 1])) --end;
-    if (end - lineStart == head.size() && sketch.compare(lineStart, head.size(), head) == 0) at.push_back(end - 1);
+    while (end > lineStart && isBlank(text[end - 1])) --end;
+    if (end <= code.read && end - lineStart == head.size() && text.compare(lineStart, head.size(), head) == 0) {
+      at.push_back(end - 1);
+    }
     lineStart = lineEnd + 1;
   }
+  const std::string what = "line `" + head + "`";
+  if (!found(code, at.size(), what.c_str())) return false;
   check(at.size() == 1,
-        "the sketch has %zu lines `%s`, and this test reads exactly one: it takes from the struct what "
-        "kind of a member each field is. If the struct was renamed or its first line changed, change "
-        "flash_save_fields_test.cpp with it.",
+        "the sketch has %zu lines `%s` in its code, and this test reads exactly one: it takes from the "
+        "struct what kind of a member each field is. If the struct was renamed or its first line is "
+        "written another way, change flash_save_fields_test.cpp with it. A copy counts wherever it "
+        "stands in the code, also inside a `#if` block: the test does not choose between two.",
         at.size(), head.c_str());
   if (at.size() != 1) return false;
-  std::vector<Token> all;
   std::string why;
-  const bool read = tokensOfBody(sketch, at[0], all, why);
+  const bool alone = standsOnItsOwn(code, at[0], why);
+  check(alone, kNotOnItsOwn, ("`struct " + std::string(type) + "`").c_str(), lineAt(sketch, at[0]), why.c_str());
+  if (!alone) return false;
+  std::vector<Token> all;
+  const bool read = tokensOfBody(sketch, at[0], all, why) && readToItsEnd(code, at[0], all.back().at, why);
   check(read,
         "`struct %s` cannot be read by this test: it has %s. Write that another way, or teach "
         "flash_save_fields_test.cpp to read it.",
@@ -1027,16 +1629,22 @@ struct FunctionRead {
 
 // The tokens of the one definition of `name`. False (and a failed check) when there is not
 // exactly one, or it has something this test does not read.
-static bool oneFunction(const std::string &sketch, const char *name, std::vector<Token> &tokens) {
-  const std::vector<size_t> at = definitionsOf(sketch, name);
+static bool oneFunction(const std::string &sketch, const Code &code, const char *name, std::vector<Token> &tokens) {
+  const std::vector<size_t> at = definitionsOf(code, name);
+  const std::string what = "definition of " + std::string(name) + "()";
+  if (!found(code, at.size(), what.c_str())) return false;
   check(at.size() == 1,
-        "the sketch has %zu definitions of %s() that begin with \"static \" and end with \" %s() {\", and "
-        "this test reads exactly one. If the function was renamed or its first line changed, change "
-        "flash_save_fields_test.cpp with it.",
+        "the sketch has %zu definitions of %s() in its code whose first line is \"static \", a type and "
+        "\" %s() {\", and this test reads exactly one. If the function was renamed or its first line is "
+        "written another way, change flash_save_fields_test.cpp with it. A copy counts wherever it stands "
+        "in the code, also inside a `#if` block: the test does not choose between two.",
         at.size(), name, name);
   if (at.size() != 1) return false;
   std::string why;
-  const bool read = tokensOfBody(sketch, at[0], tokens, why);
+  const bool alone = standsOnItsOwn(code, at[0], why);
+  check(alone, kNotOnItsOwn, (std::string(name) + "()").c_str(), lineAt(sketch, at[0]), why.c_str());
+  if (!alone) return false;
+  const bool read = tokensOfBody(sketch, at[0], tokens, why) && readToItsEnd(code, at[0], tokens.back().at, why);
   check(read,
         "%s() cannot be read by this test: it has %s. Write that another way, or teach "
         "flash_save_fields_test.cpp to read it.",
@@ -1049,8 +1657,9 @@ static bool oneFunction(const std::string &sketch, const char *name, std::vector
 // second, and in which the record is used only as rec.field. Then `rec.field` means the
 // same field in both functions, the same records are left out of both, and no record is
 // reached in a way this test does not see. False, with failed checks, when it is not so.
-static bool readRecordsLoop(const std::string &sketch, const SavedFile &file, const char *fn, FunctionRead &read) {
-  if (!oneFunction(sketch, fn, read.tokens)) return false;
+static bool readRecordsLoop(const std::string &sketch, const Code &code, const SavedFile &file, const char *fn,
+                            FunctionRead &read) {
+  if (!oneFunction(sketch, code, fn, read.tokens)) return false;
   const std::vector<Token> &t = read.tokens;
 
   const std::vector<Loop> loops = loopsOf(t, file.loop);
@@ -1376,11 +1985,13 @@ static bool heldAtItsPlace(const SavedFile &file, const std::vector<Token> &t, c
 // Holds a file's two lists against each other. True when both functions were read to their
 // ends, so that the lists were compared at all (whatever the comparison said).
 static bool checkFile(const std::string &sketch, const SavedFile &file, FieldSets *sets) {
+  Code code;  // what of the sketch is code: a definition is looked for in that alone
+  codeOf(sketch, code);
   FunctionRead save, hash;
-  const bool saveRead = readRecordsLoop(sketch, file, file.saveFunction, save);
-  const bool hashRead = readRecordsLoop(sketch, file, file.hashFunction, hash);
+  const bool saveRead = readRecordsLoop(sketch, code, file, file.saveFunction, save);
+  const bool hashRead = readRecordsLoop(sketch, code, file, file.hashFunction, hash);
   Members members;  // what kind of a member each field is, by the record's struct
-  const bool structRead = membersOf(sketch, file.recordType, members);
+  const bool structRead = membersOf(sketch, code, file.recordType, members);
   if (!saveRead || !hashRead || !structRead) return false;
   const std::string var = file.var;
   bool shapes = true;
@@ -1456,6 +2067,27 @@ static bool checkFile(const std::string &sketch, const SavedFile &file, FieldSet
               "flash_save_fields_test.cpp does not name yet, name the type there.",
               file.hashFunction, file.var, t[b + 6].text.c_str(), t[b].line, file.recordType, t[b + 6].text.c_str());
         if (!itsValue) shapes = false;
+        // Of a text h.number() reads more than its value: every byte of the array, where the
+        // file keeps the text up to its first zero byte
+        const bool noMore = !isName(t[b + 2], "number") || !isText(members, t[b + 6].text);
+        check(noMore,
+              "%s() reads %s.%s with h.number(), in line %d, and `struct %s` declares %s as a text (`char "
+              "%s[N]`). h.number() reads every byte of the array, and %s() writes the text up to its first "
+              "zero byte: what stands after that byte can change the hash while the file stays as it is, and "
+              "a save is then done for nothing.\n  Read a text with h.text().",
+              file.hashFunction, file.var, t[b + 6].text.c_str(), t[b].line, file.recordType, t[b + 6].text.c_str(),
+              t[b + 6].text.c_str(), file.saveFunction);
+        if (!noMore) shapes = false;
+        // h.text() reads bytes up to the first zero byte: the value of a text, and of nothing else
+        const bool aText = !isName(t[b + 2], "text") || isText(members, t[b + 6].text);
+        check(aText,
+              "%s() reads %s.%s with h.text(), in line %d, which reads bytes up to the first zero byte, and "
+              "`struct %s` does not declare %s as a text (`char %s[N]`) in a way that this test reads. Of a "
+              "number those bytes are not its value, and of a pointer the test cannot tell what they are.\n"
+              "  Read a number with h.number() and a `bool` with h.flag().",
+              file.hashFunction, file.var, t[b + 6].text.c_str(), t[b].line, file.recordType, t[b + 6].text.c_str(),
+              t[b + 6].text.c_str());
+        if (!aText) shapes = false;
       } else if (known != nullptr) {
         ++hashedKnown[known->field];
       } else {
@@ -1835,7 +2467,7 @@ static const OwnCase kOwnCases[] = {
    "rec.volts only as known or not"},
   {"known or not, no longer in the hash", "    h.flag(rec.volts > 0.0f);\n", "", "rec.volts only as known or not"},
   // A hash that reads what is not saved, or what only seems to be saved
-  {"the hash reads a field that is not saved", "h.text(rec.label);", "h.text(rec.label);\n    h.number(rec.runtimeOnly);",
+  {"the hash reads a field that is not saved", "h.text(rec.label);", "h.text(rec.label);\n    h.text(rec.runtimeOnly);",
    "reads rec.runtimeOnly, which saveModel() does not save"},
   {"the save function without the client's UID, which its skip still names", "    obj[\"c\"] = rec.clientUid;\n", "",
    "reads rec.clientUid, which saveModel() does not save"},
@@ -2246,6 +2878,350 @@ static const OwnCase kOwnCases[] = {
   {"the save function takes an argument", "static void saveModel() {", "static void saveModel(bool force) {",
    "0 definitions of saveModel()"},
 
+  // A text read by all its bytes, and what is no text read as one
+  {"a text read by all the bytes of its array", "h.text(rec.label);", "h.number(rec.label);",
+   "modelKeyHash() reads rec.label with h.number(), in line 28, and `struct ModelRecord` declares label as a text (`char "
+   "label[N]`). h.number() reads every byte of the array, and saveModel() writes the text up to its first zero byte"},
+  {"a number read as a text", "h.number(rec.latitude);", "h.text(rec.latitude);",
+   "modelKeyHash() reads rec.latitude with h.text(), in line 31, which reads bytes up to the first zero byte, and `struct "
+   "ModelRecord` does not declare latitude as a text (`char latitude[N]`) in a way that this test reads"},
+  {"a flag read as a text", "h.flag(rec.alarmActive);", "h.text(rec.alarmActive);",
+   "modelKeyHash() reads rec.alarmActive with h.text(), in line 29"},
+
+  // A definition's first line, and where it stands
+  {"a copy of the save function inside `#if 0`, beside the one in use", "static void saveModel() {",
+   "#if 0\nstatic void saveModel() {\n}\n#endif\nstatic void saveModel() {", "2 definitions of saveModel()"},
+  {"the save function's first line opens a namespace before it", "static void saveModel() {",
+   "static bool gOld; namespace old { static void saveModel() {", "0 definitions of saveModel()"},
+  {"the save function's first line defines another function before it", "static void saveModel() {",
+   "static void resetModel() { } static void saveModel() {", "0 definitions of saveModel()"},
+  {"the save function's first line opens a struct before it", "static void saveModel() {",
+   "static struct ModelAsItWas { static void saveModel() {", "0 definitions of saveModel()"},
+  {"the save function's first line names the function of a namespace", "static void saveModel() {",
+   "static void old:: saveModel() {", "0 definitions of saveModel()"},
+  {"the hash's first line names the function of a struct of a namespace", "static uint32_t modelKeyHash() {",
+   "static uint32_t old::Model ::\tmodelKeyHash() {", "0 definitions of modelKeyHash()"},
+  {"the save function's first line has an attribute with parentheses", "static void saveModel() {",
+   "static void __attribute__((noinline)) saveModel() {", "0 definitions of saveModel()"},
+  {"the save function's closing brace inside a `#if` block that begins in it", "  writeModel(doc);\n#endif\n}",
+   "  writeModel(doc);\n}\n#else\n}\n#endif",
+   "saveModel() cannot be read by this test: it has its closing brace inside the `#if` block that begins in line 40"},
+  {"a `#if` block in the save function with a part that leaves a brace open", "  writeModel(doc);\n#endif\n}",
+   "#if 0\n  {\n#endif\n  writeModel(doc);\n#if 0\n  }\n#endif\n#endif\n}",
+   "saveModel() cannot be read by this test: it has the `#if` block of line 70, which has no `#else` and does not close "
+   "just the braces it opens (line 72)"},
+  {"a `#` in the save function that begins no preprocessor line, after a comment over two lines", "  JsonDocument doc;",
+   "  JsonDocument doc; /*\n*/ #define MODEL_OLD",
+   "saveModel() cannot be read by this test: it has a `#` that begins its line and no preprocessor line, after a comment "
+   "that began behind code (line 45)"},
+
+  // What the sketch may not have before a definition: from there on the test cannot tell what is code
+  {"a closing brace too many before the save function", "static void saveModel() {", "}\nstatic void saveModel() {",
+   "the sketch has a closing brace with no brace open (line 39), and up to there this test found no definition of saveModel()"},
+  {"`#endif` with no `#if` before the save function", "static void saveModel() {", "#endif\nstatic void saveModel() {",
+   "the sketch has `#endif` with no `#if` open (line 39), and up to there this test found no definition of saveModel()"},
+  {"`#else` with no `#if` before the save function", "static void saveModel() {", "#else\nstatic void saveModel() {",
+   "the sketch has `#else` with no `#if` open (line 39)"},
+  {"notes right before the save function, in a part that the preprocessor leaves out", "static void saveModel() {",
+   "#if 0\n  the model's save function;\n#endif\nstatic void saveModel() {",
+   "saveModel() is defined in line 42 after the code in line 40, which does not end a declaration (with `;` or `}`)"},
+  {"a line comment that goes on in the save function's first line", "static void saveModel() {",
+   "// as it was: \\\nstatic void saveModel() {",
+   "the sketch has a comment that goes on in the next line, with a backslash at its end (line 39), and up to there "
+   "this test found no definition of saveModel()"},
+  {"a line comment that goes on in the save function's first line, with blanks after the backslash",
+   "static void saveModel() {", "// as it was: \\ \t\nstatic void saveModel() {",
+   "the sketch has a comment that goes on in the next line, with a backslash at its end (line 39)"},
+  {"a line comment that ends with the trigraph for a backslash", "static void saveModel() {",
+   "// as it was: ?\?/\nstatic void saveModel() {",
+   "the sketch has a trigraph (`?\?` and a third character, which a compiler may read as one other character) (line 39), "
+   "and up to there this test found no definition of saveModel()"},
+  {"a block comment that holds the trigraph for a backslash", "static void saveModel() {",
+   "/* as it was *?\?/\n/\nstatic void saveModel() {\n*/\nstatic void saveModel() {", "the sketch has a trigraph"},
+  {"a string that holds the trigraph for a backslash before its quote", "static void saveModel() {",
+   "static const char kOld[] = \"as it was ?\?/\";\nstatic void saveModel() {", "the sketch has a trigraph"},
+  {"a character literal whose quote is part of a trigraph", "static void saveModel() {",
+   "static const int kOld = '?\?';\nstatic void saveModel() {", "the sketch has a trigraph"},
+  {"a preprocessor line that goes on in the save function's first line", "static void saveModel() {",
+   "#define MODEL_OLD \\\nstatic void saveModel() {",
+   "the sketch has a closing brace with no brace open (line 73), and up to there this test found no definition of "
+   "saveModel()"},
+  {"a preprocessor line that goes on over two lines, the save function's first line the last of them",
+   "static void saveModel() {", "#define MODEL_OLD(x) \\\r\n  do { \\\nstatic void saveModel() {",
+   "the sketch has a closing brace with no brace open (line 74), and up to there this test found no definition of "
+   "saveModel()"},
+  {"a preprocessor line that goes on with blanks after its backslash", "static void saveModel() {",
+   "#define MODEL_OLD \\ \nstatic void saveModel() {",
+   "the sketch has a line that goes on in the next one, with a backslash at its end (line 39), and up to there this test "
+   "found no definition of saveModel()"},
+  {"a preprocessor line that goes on with no blank before its backslash", "static void saveModel() {",
+   "#define MODEL_OLD sta\\\ntic void saveModel() {\nstatic void saveModel() {",
+   "the sketch has a line that goes on in the next one, with a backslash at its end (line 39)"},
+  {"a preprocessor line whose name stands in its second line", "static void saveModel() {",
+   "# \\\nif 0\nstatic void saveModel() {\n}\n#endif\nstatic void\nsaveModel() {",
+   "the sketch has a line that goes on in the next one, with a backslash at its end (line 39)"},
+  {"a line of code that goes on in the next one", "static void saveModel() {",
+   "static const int kOld = 1 + \\\n    2;\nstatic void saveModel() {",
+   "the sketch has a line that goes on in the next one, with a backslash at its end (line 39)"},
+  {"a string that goes on in the save function's first line", "static void saveModel() {",
+   "static const char kOld[] = \"as it was \\\nstatic void saveModel() {\";\nstatic void saveModel() {",
+   "the sketch has a line that goes on in the next one, with a backslash at its end (line 39)"},
+  {"a `$` in the code before the save function", "static void saveModel() {", "static int gOld$R = 0;\nstatic void saveModel() {",
+   "the sketch has a character outside of comments and literals that this test does not read (line 39), and up to there "
+   "this test found no definition of saveModel()"},
+  {"an `@` in the code before the save function", "static void saveModel() {", "static int gOld = @0;\nstatic void saveModel() {",
+   "the sketch has a character outside of comments and literals that this test does not read (line 39)"},
+  {"a backquote in the code before the save function", "static void saveModel() {",
+   "static int gOld = `0;\nstatic void saveModel() {",
+   "the sketch has a character outside of comments and literals that this test does not read (line 39)"},
+  {"a backslash in the code before the save function", "static void saveModel() {",
+   "static int gOld\\u00e9 = 0;\nstatic void saveModel() {",
+   "the sketch has a character outside of comments and literals that this test does not read (line 39)"},
+  {"a character that is not ASCII in the code before the save function", "static void saveModel() {",
+   "static int gOld\xc3\xa9 = 0;\nstatic void saveModel() {",
+   "the sketch has a character outside of comments and literals that this test does not read (line 39)"},
+  {"a DEL character in the code before the save function", "static void saveModel() {",
+   "static int gOld = \x7f 0;\nstatic void saveModel() {",
+   "the sketch has a character outside of comments and literals that this test does not read (line 39)"},
+  {"a control character in the code before the save function", "static void saveModel() {",
+   "static int gOld = \x01 0;\nstatic void saveModel() {",
+   "the sketch has a character outside of comments and literals that this test does not read (line 39)"},
+  {"a carriage return alone in a block comment before the save function", "static void saveModel() {",
+   "/* as it was:\r*/\nstatic void saveModel() {",
+   "the sketch has a carriage return without a line feed after it (line 39), and up to there this test found no "
+   "definition of saveModel()"},
+  {"a carriage return alone in a raw string before the save function", "static void saveModel() {",
+   "static const char kOld[] = R\"OLD(as it was:\r)OLD\";\nstatic void saveModel() {",
+   "the sketch has a carriage return without a line feed after it (line 39)"},
+  {"a value that the preprocessor chooses right before the save function", "static void saveModel() {",
+   "static const int kOld =\n#ifdef MODEL_WIDE\n    2;\n#else\n    1;\n#endif\nstatic void saveModel() {",
+   "saveModel() is defined in line 45 after the preprocessor's choice in line 40, which stands in the middle of a "
+   "declaration (after code that does not end with `;` or `}`)"},
+  {"the save function as a template, when the preprocessor takes a part before it", "static void saveModel() {",
+   "#ifdef MODEL_AS_TEMPLATE\ntemplate <typename T>\n#endif\nstatic void saveModel() {",
+   "saveModel() is defined in line 42 after the code in line 40, which does not end a declaration (with `;` or `}`)"},
+
+  {"a raw string right behind a string's second quote, in a part that the preprocessor leaves out", "static void saveModel() {",
+   "#if 0\n  \"as it was:\"R\"OLD(the model's save function)OLD\";\n#endif\nstatic void saveModel() {",
+   "the sketch has a raw string right after the closing quote of another literal (a compiler can take its `R` for the"
+   " end of the first one, and then it is no raw string) (line 40), and up to there this test found no definition of "
+   "saveModel()"},
+  {"a raw string with a prefix right behind a character literal's second quote", "static void saveModel() {",
+   "#if 0\n  'y'u8R\"(as it was)\";\n#endif\nstatic void saveModel() {",
+   "the sketch has a raw string right after the closing quote of another literal"},
+  {"a raw string right behind another raw string's second quote", "static void saveModel() {",
+   "static const char kTwo[] = R\"(one)\"R\"(two)\";\nstatic void saveModel() {",
+   "the sketch has a raw string right after the closing quote of another literal (a compiler can take its `R` for the"
+   " end of the first one, and then it is no raw string) (line 39)"},
+  {"a raw string right behind the second quote of a file's name", "static void saveModel() {",
+   "#if __has_include(\"model.h\"R\"(x)\")\n#endif\nstatic void saveModel() {",
+   "the sketch has a raw string right after the closing quote of another literal"},
+  {"a `#include` line whose file's name holds `//`", "static void saveModel() {",
+   "#include <model//old.h>\nstatic void saveModel() {",
+   "the sketch has the name of a file to include that is not `<name>` or `\"name\"`, of letters, digits, `_`, `.`, `+"
+   "`, `-` and single `/` (a compiler reads such a name by rules of its own) (line 39), and up to there this test fou"
+   "nd no definition of saveModel()"},
+  {"a `#include` line whose file's name holds a quote", "static void saveModel() {",
+   "#include <model\"old.h>\nstatic void saveModel() {",
+   "the sketch has the name of a file to include that is not"},
+  {"a `#include` line whose file's name holds a backslash", "static void saveModel() {",
+   "#include \"model\\old.h\"\nstatic void saveModel() {",
+   "the sketch has the name of a file to include that is not"},
+  {"a `#include` line that names its file through a macro", "static void saveModel() {",
+   "#include MODEL_HEADER\nstatic void saveModel() {",
+   "the sketch has the name of a file to include that is not"},
+  {"a `#include` line with a comment before the file's name", "static void saveModel() {",
+   "#include /* the model */ <model.h>\nstatic void saveModel() {",
+   "the sketch has the name of a file to include that is not"},
+  {"a `#include` line with no file's name", "static void saveModel() {",
+   "#include\nstatic void saveModel() {",
+   "the sketch has the name of a file to include that is not"},
+  {"an `#include_next` line whose file's name holds a blank", "static void saveModel() {",
+   "#  include_next <model old.h>\nstatic void saveModel() {",
+   "the sketch has the name of a file to include that is not"},
+  {"an `#import` line whose file's name is empty", "static void saveModel() {",
+   "#import \"\"\nstatic void saveModel() {",
+   "the sketch has the name of a file to include that is not"},
+  {"an `#embed` line whose file's name holds `//`, in a part that the preprocessor leaves out",
+   "static void saveModel() {",
+   "#if 0\n#embed <model//old.bin>\n#endif\nstatic void saveModel() {",
+   "the sketch has the name of a file to include that is not `<name>` or `\"name\"`, of letters, digits, `_`, `.`, `+"
+   "`, `-` and single `/` (a compiler reads such a name by rules of its own) (line 40)"},
+  {"a `#include` line with more after the file's name", "static void saveModel() {",
+   "#include \"model.h\" extern\nstatic void saveModel() {",
+   "the sketch has a `#include` line with more in it than the file's name and a comment (line 39), and up to there th"
+   "is test found no definition of saveModel()"},
+  {"a `#include` line that goes on in the next one", "static void saveModel() {",
+   "#include <model.h> \\\n\nstatic void saveModel() {",
+   "the sketch has a `#include` line with more in it than the file's name and a comment (line 39)"},
+  {"a `#include` line with a second file's name", "static void saveModel() {",
+   "#include <model.h> <old.h>\nstatic void saveModel() {",
+   "the sketch has a `#include` line with more in it than the file's name and a comment (line 39)"},
+  {"`__has_include` with a file's name that holds `//`", "static void saveModel() {",
+   "#if __has_include(<model//old.h>)\n#endif\nstatic void saveModel() {",
+   "the sketch has the name of a file to include that is not `<name>` or `\"name\"`, of letters, digits, `_`, `.`, `+"
+   "`, `-` and single `/` (a compiler reads such a name by rules of its own) (line 39)"},
+  {"`__has_include` with a file's name that holds `/*`", "static void saveModel() {",
+   "#if __has_include(<model/*old.h>)\n#endif\nstatic void saveModel() {",
+   "the sketch has the name of a file to include that is not `<name>` or `\"name\"`, of letters, digits, `_`, `.`, `+"
+   "`, `-` and single `/` (a compiler reads such a name by rules of its own) (line 39)"},
+  {"`__has_include` with a comment before the file's name", "static void saveModel() {",
+   "#if __has_include( /* the model */ <model.h>)\n#endif\nstatic void saveModel() {",
+   "the sketch has the name of a file to include that is not"},
+  {"`__has_include` with a string of another kind", "static void saveModel() {",
+   "#if __has_include(u8\"model.h\")\n#endif\nstatic void saveModel() {",
+   "the sketch has the name of a file to include that is not"},
+  {"`__has_include` with a character literal", "static void saveModel() {",
+   "#if __has_include('m')\n#endif\nstatic void saveModel() {",
+   "the sketch has the name of a file to include that is not"},
+  {"`__has_include` whose file's name stands in the next line", "static void saveModel() {",
+   "#if __has_include( \\\n    <model.h>)\n#endif\nstatic void saveModel() {",
+   "the sketch has the name of a file to include that is not"},
+  {"`__has_include` without a parenthesis, and a file's name that holds a quote", "static void saveModel() {",
+   "#if __has_include <model\"old.h>\n#endif\nstatic void saveModel() {",
+   "the sketch has the name of a file to include that is not"},
+  {"`__has_include_next` with a backslash in the file's name", "static void saveModel() {",
+   "#if __has_include_next(\"model\\old.h\")\n#endif\nstatic void saveModel() {",
+   "the sketch has the name of a file to include that is not"},
+  {"`__has_include` outside of a preprocessor line", "static void saveModel() {",
+   "static const bool kHas = __has_include(<model.h>);\nstatic void saveModel() {",
+   "the sketch has `__has_include` or the like outside of a preprocessor line (a compiler takes what follows it for a "
+   "file's name, also in the next line) (line 39), and up to there this test found no definition of saveModel()"},
+  {"`__has_embed` at a line's end, outside of a preprocessor line", "static void saveModel() {",
+   "#if 0\n  see __has_embed\n  ;\n#endif\nstatic void saveModel() {",
+   "the sketch has `__has_include` or the like outside of a preprocessor line"},
+  {"a backslash that ends the sketch's first line, with nothing before it", "\nstruct ModelRecord {",
+   "\\\nstruct ModelRecord {",
+   "the sketch has a line that goes on in the next one, with a backslash at its end (line 1), and up to there this t"
+   "est found no line `struct ModelRecord {`."},
+  {"what would be a closing brace, spelled as a trigraph", "static void saveModel() {",
+   "namespace old {\n?\?>\nstatic void saveModel() {",
+   "the sketch has a trigraph"},
+  {"a `#include` line whose file's name begins with a quote", "static void saveModel() {",
+   "#include <\"model.h>\nstatic void saveModel() {",
+   "the sketch has the name of a file to include that is not `<name>` or `\"name\"`, of letters, digits, `_`, `.`, `+"
+   "`, `-` and single `/` (a compiler reads such a name by rules of its own) (line 39)"},
+  {"`__has_include` without a parenthesis, and a file's name that holds `//`", "static void saveModel() {",
+   "#if __has_include <model//old.h>\n#endif\nstatic void saveModel() {",
+   "the sketch has the name of a file to include that is not `<name>` or `\"name\"`, of letters, digits, `_`, `.`, `+"
+   "`, `-` and single `/` (a compiler reads such a name by rules of its own) (line 39)"},
+  {"`__has_include` with a character literal of a wide type", "static void saveModel() {",
+   "#if __has_include(L'm')\n#endif\nstatic void saveModel() {",
+   "the sketch has the name of a file to include that is not `<name>` or `\"name\"`, of letters, digits, `_`, `.`, `+"
+   "`, `-` and single `/` (a compiler reads such a name by rules of its own) (line 39)"},
+  {"`__has_include` with a line comment where the file's name is due", "static void saveModel() {",
+   "#if __has_include( // the model\n#endif\nstatic void saveModel() {",
+   "the sketch has the name of a file to include that is not `<name>` or `\"name\"`, of letters, digits, `_`, `.`, `+"
+   "`, `-` and single `/` (a compiler reads such a name by rules of its own) (line 39)"},
+  {"a line that goes on after a string and a `#`, in a part that the preprocessor leaves out", "static void saveModel() {",
+   "#if 0\n  \"as it was\" #define OLD \\\n#endif\nstatic void saveModel() {",
+   "the sketch has a line that goes on in the next one, with a backslash at its end (line 40), and up to there this t"
+   "est found no definition of saveModel()"},
+  {"a line that goes on after a number and a `#`, in a part that the preprocessor leaves out", "static void saveModel() {",
+   "#if 0\n  1 #define OLD \\\n#endif\nstatic void saveModel() {",
+   "the sketch has a line that goes on in the next one, with a backslash at its end (line 40), and up to there this t"
+   "est found no definition of saveModel()"},
+  {"a line that goes on after `##` and a `#`, in a part that the preprocessor leaves out", "static void saveModel() {",
+   "#if 0\n## #define OLD \\\n#endif\nstatic void saveModel() {",
+   "the sketch has a line that goes on in the next one, with a backslash at its end (line 40), and up to there this t"
+   "est found no definition of saveModel()"},
+  {"a line that goes on after a `;` and a `#`, in a part that the preprocessor leaves out", "static void saveModel() {",
+   "#if 0\n  ; #define OLD \\\n#endif\nstatic void saveModel() {",
+   "the sketch has a line that goes on in the next one, with a backslash at its end (line 40), and up to there this t"
+   "est found no definition of saveModel()"},
+  {"the save function's first line makes it a template", "static void saveModel() {",
+   "template <typename T> void saveModel() {",
+   "0 definitions of saveModel()"},
+  {"a string that ends its line with a backslash and a blank after it, in a part that the preprocessor leaves out",
+   "static void saveModel() {", "#if 0\n  it said \"no\\ \n  \";\n#endif\nstatic void saveModel() {",
+   "the sketch has a line that goes on in the next one, with a backslash at its end (line 40), and up to there this t"
+   "est found no definition of saveModel()"},
+  {"a `#include` line with a parenthesis before the file's name, in a part that the preprocessor leaves out",
+   "static void saveModel() {", "#if 0\n#include (<model.h>\n#endif\nstatic void saveModel() {",
+   "the sketch has the name of a file to include that is not"},
+  {"the save function's first line without a type", "static void saveModel() {", "static saveModel() {",
+   "0 definitions of saveModel() in its code"},
+  {"the record's struct with its first member on its first line", "struct ModelRecord {\n  char clientUid[48];\n",
+   "struct ModelRecord { char clientUid[48];\n", "0 lines `struct ModelRecord {` in its code"},
+  {"a preprocessor line in the struct after a comment that began behind code", "  bool muted;            // not saved\n",
+   "  bool muted; /* not\n  saved */ #define MODEL_MUTED 1\n",
+   "`struct ModelRecord` cannot be read by this test: it has a `#` that begins its line and no preprocessor line, aft"
+   "er a comment that began behind code (line 16)"},
+  {"two parts of a `#if` block in the save function each close a brace, and a second loop stands after the brace that "
+   "the test would take for the function's last", "  writeModel(doc);\n#endif\n}\n",
+   "  writeModel(doc);\n#endif\n  {\n    {\n#ifdef MODEL_OLD\n    }\n#else\n    }\n#endif\n  }\n  for (uint8_t n = 0; n < gM"
+   "odelCount; ++n) {\n    saveOwner(gModelRecords[n].owner);\n  }\n}\n",
+   "saveModel() cannot be read by this test: it has braces that more than one part of a `#if` block opens or closes, s"
+   "o that this test cannot tell which brace ends it (it counts the braces of every part, and the compiler those of on"
+   "e): it took the one in line 79"},
+  {"two parts of a `#if` block in the hash each open a brace, and two parts of one in the save function each close on"
+   "e: the test would end the hash at the save function's last brace",
+   "  return h.value;\n}\n\nstatic void saveModel() {\n#ifdef FILESYSTEM_AVAILABLE\n",
+   "#ifdef MODEL_OLD\n  if (gModelCount > 0) {\n#else\n  if (gModelCount != 0) {\n#endif\n    gModelHashed = true;\n  }\n  r"
+   "eturn h.value;\n}\n\nstatic void saveModel() {\n  {\n#ifdef MODEL_OLD\n  }\n#else\n  }\n#endif\n#ifdef FILESYSTEM_AVAILA"
+   "BLE\n",
+   "modelKeyHash() cannot be read by this test: it has braces that more than one part of a `#if` block opens or closes"
+   ", so that this test cannot tell which brace ends it (it counts the braces of every part, and the compiler those of"
+   " one): it took the one in line 85"},
+  {"two parts of a `#if` block in the save function each open a brace that is closed after the block",
+   "  if (gModelCount == 0) {\n    return;\n  }\n",
+   "#ifdef MODEL_OLD\n  if (gModelCount == 0) {\n#else\n  if (gModelCount < 1) {\n#endif\n    return;\n  }\n",
+   "saveModel() cannot be read by this test: it has no brace that closes it"},
+  {"a carriage return alone in the save function's first line", "static void saveModel() {",
+   "static void \r saveModel() {",
+   "the sketch has a carriage return without a line feed after it (line 39), and up to there this test found no defin"
+   "ition of saveModel()"},
+  {"a `$` in the code before the save function, and a carriage return alone after it", "static void saveModel() {",
+   "static int gOld$ = 0; /* \r */\nstatic void saveModel() {",
+   "the sketch has a character outside of comments and literals that this test does not read (line 39), and up to the"
+   "re this test found no definition of saveModel()"},
+  {"a string that ends its line with two backslashes", "static void saveModel() {",
+   "#if 0\n  \"as it was \\\\\n#endif\nstatic void saveModel() {",
+   "the sketch has a line that goes on in the next one, with a backslash at its end (line 40), and up to there this t"
+   "est found no definition of saveModel()"},
+  {"a character literal that ends its line with three backslashes", "static void saveModel() {",
+   "#if 0\n  'a\\\\\\\n#endif\nstatic void saveModel() {",
+   "the sketch has a line that goes on in the next one, with a backslash at its end (line 40)"},
+  {"a string that ends its line with four backslashes and a blank", "static void saveModel() {",
+   "#if 0\n  \"as it was \\\\\\\\ \n#endif\nstatic void saveModel() {",
+   "the sketch has a line that goes on in the next one, with a backslash at its end (line 40)"},
+  {"the save function's first line as it was, in a macro of several lines, before something that this test does not r"
+   "ead", "static void saveModel() {",
+   "#define MODEL_AS_IT_WAS \\\nstatic void saveModel() { \\\n  int gOld@; \\\n}\nstatic void saveModel() {",
+   "the sketch has a character outside of comments and literals that this test does not read (line 41), and up to the"
+   "re this test found no definition of saveModel()"},
+  {"a line that begins with `##` and opens a brace, in a part that the preprocessor leaves out", "static uint32_t modelKeyHash() {",
+   "#if 0\n## as it was {\n#endif\nstatic uint32_t modelKeyHash() {",
+   "the sketch has the `#if` block of line 22, which has no `#else` and does not close just the braces it opens (line"
+   " 24), and up to there this test found no definition of modelKeyHash()"},
+  {"a `'` and a point right after a number, in a part that the preprocessor leaves out", "static void saveModel() {",
+   "#if 0\n  1'.5;\n#endif\nstatic void saveModel() {",
+   "the sketch has a `'` in or after a number that compilers do not read alike (before a `.`, before a second `'` or "
+   "before the sign of an exponent) (line 40), and up to there this test found no definition of saveModel()"},
+  {"two `'` right after a number", "static void saveModel() {",
+   "#if 0\n  1''a'b;\n#endif\nstatic void saveModel() {",
+   "the sketch has a `'` in or after a number that compilers do not read alike (before a `.`, before a second `'` or "
+   "before the sign of an exponent) (line 40)"},
+  {"a `'` before an exponent's sign in a number", "static void saveModel() {",
+   "#if 0\n  1'e+'a';\n#endif\nstatic void saveModel() {",
+   "the sketch has a `'` in or after a number that compilers do not read alike (before a `.`, before a second `'` or "
+   "before the sign of an exponent) (line 40)"},
+  {"a `'` before an exponent's sign in a number, with a capital `E`", "static void saveModel() {",
+   "#if 0\n  1'E-'a';\n#endif\nstatic void saveModel() {",
+   "the sketch has a `'` in or after a number that compilers do not read alike (before a `.`, before a second `'` or "
+   "before the sign of an exponent) (line 40)"},
+  {"a `'` before a hexadecimal exponent's sign in a number, with a small `p`", "static void saveModel() {",
+   "#if 0\n  0x1'p+'a';\n#endif\nstatic void saveModel() {",
+   "the sketch has a `'` in or after a number that compilers do not read alike (before a `.`, before a second `'` or "
+   "before the sign of an exponent) (line 40)"},
+  {"a `'` before a hexadecimal exponent's sign in a number, after a `'` between digits", "static void saveModel() {",
+   "static const double kOld = 0x1'0'P-2;\nstatic void saveModel() {",
+   "the sketch has a `'` in or after a number that compilers do not read alike (before a `.`, before a second `'` or "
+   "before the sign of an exponent) (line 39)"},
+  {"a number with a `'` before its exponent's sign, in the save function", "obj[\"l\"] = rec.level;",
+   "obj[\"l\"] = rec.level;\n    obj[\"o\"] = 1'e+5;",
+   "saveModel() cannot be read by this test: it has a `'` in or after a number that compilers do not read alike (line"
+   " 54)"},
   // No mistakes: the reading has to pass these
   {"other blanks and line breaks in the hash", "h.flag(rec.volts > 0.0f);", "h . flag ( rec.volts\n        >0.0f ) ;", nullptr},
   {"a write over two lines, with a comment between", "obj[\"l\"] = rec.level;", "obj[\"l\"] =  // the level\n        rec . level;",
@@ -2316,6 +3292,385 @@ static const OwnCase kOwnCases[] = {
    "obj[\"l\"] = rec.level;\n    obj[\"q\"] = \"\\\"; obj[\\\"o\\\"] = rec.owner; //\";", nullptr},
   {"the save function returns a value", "static void saveModel() {", "static bool saveModel() {", nullptr},
   {"other code before the loop", "if (gModelCount == 0) {", "if (!gReady || gModelCount == 0) {", nullptr},
+
+  // What is code and what is not, before a definition and on its first line
+  {"a copy of the save function in a block comment, beside the one in use", "static void saveModel() {",
+   "/* as it was:\nstatic void saveModel() {\n}\n*/\nstatic void saveModel() {", nullptr},
+  {"a copy of the save function in a raw string, beside the one in use", "static void saveModel() {",
+   "static const char kAsItWas[] = R\"OLD(\nstatic void saveModel() {\n}\n)OLD\";\nstatic void saveModel() {", nullptr},
+  {"a copy of the record's struct in a block comment, beside the one in use", "struct ModelRecord {",
+   "/* as it was:\nstruct ModelRecord {\n  float alarmActive;\n};\n*/\nstruct ModelRecord {", nullptr},
+  {"a comment after the save function's first line", "static void saveModel() {", "static void saveModel() {  // saves the model",
+   nullptr},
+  {"a comment in the hash's first line, before its type", "static uint32_t modelKeyHash() {",
+   "static /* in this file alone */ uint32_t modelKeyHash() {", nullptr},
+  {"a comment after the struct's first line", "struct ModelRecord {", "struct ModelRecord {  /* one record */", nullptr},
+  {"a type with `::`, `<`, `,` and `*` in the save function's first line", "static void saveModel() {",
+   "static std::pair<bool, const char *> saveModel() {", nullptr},
+  {"a type with `&` in the hash's first line", "static uint32_t modelKeyHash() {",
+   "static const uint32_t & modelKeyHash() {", nullptr},
+  {"a string that holds what begins a comment", "static uint32_t modelKeyHash() {",
+   "static const char kNote[] = \"/* no comment\";\nstatic uint32_t modelKeyHash() {", nullptr},
+  {"a character literal that holds a quote, and one that holds an apostrophe", "static uint32_t modelKeyHash() {",
+   "static const char kQuote = '\"', kTick = '\\'';\nstatic uint32_t modelKeyHash() {", nullptr},
+  {"a string with a quote after a backslash, and a backslash before its end", "static uint32_t modelKeyHash() {",
+   "static const char kPath[] = \"C:\\\\\\\"model\\\\\";\nstatic uint32_t modelKeyHash() {", nullptr},
+  {"a raw string that holds a quote, braces, a comment's end, a preprocessor line and a parenthesis",
+   "static uint32_t modelKeyHash() {",
+   "static const char kPage[] = R\"HTML(<a href=\"x\">{ */ ) \"\n#if 0\n}}</a>)HTML\";\nstatic uint32_t modelKeyHash() {", nullptr},
+  {"a raw string with 16 characters between its quote and its parenthesis", "static uint32_t modelKeyHash() {",
+   "static const char kPage[] = u8R\"abcdefghijklmnop(\n{)abcdefghijklmnop\";\nstatic uint32_t modelKeyHash() {", nullptr},
+  {"a name that ends with R before a string that holds a parenthesis", "static uint32_t modelKeyHash() {",
+   "static const char kNote[] = MODEL_STR\"/* (\";\nstatic uint32_t modelKeyHash() {", nullptr},
+  {"a number with letters right before a string, in a part that the preprocessor leaves out", "static uint32_t modelKeyHash() {",
+   "#if 0\n  0R\"/*(\" 1.5e+R\"{(\";\n#endif\nstatic uint32_t modelKeyHash() {", nullptr},
+  {"an apostrophe in a part that the preprocessor leaves out, before what would begin a comment", "static uint32_t modelKeyHash() {",
+   "#if 0\n  the model's hash /* no comment\n#endif\nstatic bool gSpare;\nstatic uint32_t modelKeyHash() {", nullptr},
+  {"a quote in a part that the preprocessor leaves out, before what would begin a raw string", "static uint32_t modelKeyHash() {",
+   "#if 0\n  say \"the hash R\"OLD(\n#endif\nstatic bool gSpare;\nstatic uint32_t modelKeyHash() {", nullptr},
+  {"a macro of several lines with braces, a quote and a `#` in them", "static uint32_t modelKeyHash() {",
+   "#define MODEL_EACH(i) \\\n  for (uint8_t i = 0; i < gModelCount; ++i) { \\\r\n    Serial.println(#i \"}\"); \\\n  }\n"
+   "static uint32_t modelKeyHash() {",
+   nullptr},
+  {"a `#if` line that goes on in the next one", "static uint32_t modelKeyHash() {",
+   "#if defined(MODEL_WIDE) || \\\n    defined(MODEL_NARROW)\nstatic bool gSized = true;\n#endif\nstatic uint32_t modelKeyHash() {",
+   nullptr},
+  {"a `#` behind code, in a part that the preprocessor leaves out", "static uint32_t modelKeyHash() {",
+   "#if 0\n  see issue #12; /* and\n  more */ static bool gOld; #endif ;\n#endif\nstatic uint32_t modelKeyHash() {", nullptr},
+  {"a `#if` block in a function before the hash whose two parts each open a brace", "static uint32_t modelKeyHash() {",
+   "static int modelLimit() {\n#ifdef MODEL_WIDE\n  if (gWide) {\n#else\n  if (gNarrow) {\n#endif\n    return 16;\n  }\n"
+   "  return 8;\n}\nstatic uint32_t modelKeyHash() {",
+   nullptr},
+  {"a namespace before the hash that each part of a `#if` block closes", "static uint32_t modelKeyHash() {",
+   "namespace early {\nstatic bool gEarly;\n#ifdef MODEL_WIDE\n}\n#else\n}\n#endif\nstatic uint32_t modelKeyHash() {", nullptr},
+  {"a template in a part of a `#if` block, and a declaration outside of the block before the hash",
+   "static uint32_t modelKeyHash() {",
+   "#ifdef MODEL_AS_TEMPLATE\ntemplate <typename T>\n#endif\nstatic bool gPlain = true;\nstatic uint32_t modelKeyHash() {",
+   nullptr},
+  {"a number with an apostrophe between its digits, and a comment after it", "static uint32_t modelKeyHash() {",
+   "static const long kPerDay = 86'400; /* seconds */\nstatic uint32_t modelKeyHash() {", nullptr},
+  {"a `#if` block of three whole parts before the hash", "static uint32_t modelKeyHash() {",
+   "#ifdef MODEL_DEBUG\nstatic void debugModel() {\n}\n#elif defined(MODEL_QUIET)\nstatic bool gQuiet = true;\n#else\n"
+   "static bool gQuiet = false;\n#endif\nstatic uint32_t modelKeyHash() {",
+   nullptr},
+  {"a `#if` block inside a function before the hash, with braces that each part closes", "static uint32_t modelKeyHash() {",
+   "static int modelLimit() {\n#if defined(MODEL_WIDE)\n  if (gWide) {\n    return 16;\n  }\n#elifdef MODEL_NARROW\n "
+   " { return 4; }\n"
+   "#elifndef MODEL_PLAIN\n  { return 6; }\n#endif\n  return 8;\n}\nstatic uint32_t modelKeyHash() {",
+   nullptr},
+  {"braces in preprocessor lines", "static uint32_t modelKeyHash() {",
+   "#define MODEL_BEGIN {\n#define MODEL_END }\n#define MODEL_ENDS } }\nstatic uint32_t modelKeyHash() {", nullptr},
+  {"a preprocessor line after a comment on its line", "static uint32_t modelKeyHash() {",
+   "/* the debug build */ #ifdef MODEL_DEBUG\nstatic bool gDebug = true;\n#endif\nstatic uint32_t modelKeyHash() {", nullptr},
+  {"a preprocessor line after a comment over two lines that begins its line", "static uint32_t modelKeyHash() {",
+   "/* the debug\n   build */ #ifdef MODEL_DEBUG\nstatic bool gDebug = true;\n#endif\nstatic uint32_t modelKeyHash() {", nullptr},
+  {"`#` and `##` in a preprocessor line, and blanks before a preprocessor line's name", "static uint32_t modelKeyHash() {",
+   "#define MODEL_NAME(x) #x \"_\" x##_model\n#  ifdef MODEL_DEBUG\nstatic bool gDebug = true;\n #\tendif\nstatic uint32_t "
+   "modelKeyHash() {",
+   nullptr},
+  {"a comment and a raw string in a preprocessor line that end in it", "static uint32_t modelKeyHash() {",
+   "#define MODEL_PAGE /* the page */ R\"HTML(<p>)HTML\"\nstatic uint32_t modelKeyHash() {", nullptr},
+  {"a backslash at a line's end in a block comment and in a raw string", "static uint32_t modelKeyHash() {",
+   "/* a path: C:\\models\\\n   and a star * \\\n */\nstatic const char kArt[] = R\"ART(\\\n)ART\";\nstatic uint32_t "
+   "modelKeyHash() {",
+   nullptr},
+  {"question marks that change nothing, and what would be a digraph in a string", "static uint32_t modelKeyHash() {",
+   "static const char kAsk[] = \"what?\?! (?\?) <%= level %>\";  // really?\?) or ?\?' and ?\?=\nstatic uint32_t modelKeyHash() {",
+   nullptr},
+  {"the hash right after a `#if` block that holds only preprocessor lines", "static uint32_t modelKeyHash() {",
+   "#ifndef MODEL_MAX\n#define MODEL_MAX 8\n#endif\nstatic uint32_t modelKeyHash() {", nullptr},
+  {"a line comment that ends with a backslash and a letter", "static uint32_t modelKeyHash() {",
+   "// a path: C:\\models\\x\nstatic uint32_t modelKeyHash() {", nullptr},
+  {"a carriage return alone after the last definition's end, as the sketch's last character",
+   "writeModel(doc);\n#endif\n}\n", "writeModel(doc);\n#endif\n}\n\r", nullptr},
+  {"something that this test does not read, after the last definition's end", "writeModel(doc);\n#endif\n}\n",
+   "writeModel(doc);\n#endif\n}\n#define MODEL_LATER \\\n  1\n/* and a comment that does not end\n", nullptr},
+  {"`#include` lines in their plain forms, with comments", "static uint32_t modelKeyHash() {",
+   "#include <model/old.h>  // as it was\n#include \"model-old+1.h\" /* too */ // and so on\n#  include<Model_2.h>\n#"
+   " include_next <model.h>\nstatic uint32_t modelKeyHash() {",
+   nullptr},
+  {"`__has_include` in its plain forms, and where it names no file", "static uint32_t modelKeyHash() {",
+   "#if defined(__has_include) && __has_include(<model.h>)\n#include <model.h>\n#elif __has_include( \"model/old.h\" "
+   ") || __has_include_next(<model.h>)\n#endif\n#ifdef __has_include\n#define MODEL_HAS(x) __has_include(x) && !__has"
+   "_include()\n#endif\nstatic uint32_t modelKeyHash() {",
+   nullptr},
+  {"a name right behind a string's second quote that begins no raw string", "static uint32_t modelKeyHash() {",
+   "#if 0\n  \"the hash\"LR \"x\"xR\"(y)\" 'a'R 'b';\n#endif\nstatic uint32_t modelKeyHash() {",
+   nullptr},
+  {"a raw string after a blank behind another string's second quote", "static uint32_t modelKeyHash() {",
+   "static const char kTwo[] = \"one\" R\"(two { )\" \"three\"\n    R\"OLD(#if 0)OLD\";\nstatic uint32_t modelKeyHash"
+   "() {",
+   nullptr},
+  {"the word `include` where it names no file", "static uint32_t modelKeyHash() {",
+   "#define MODEL_INCLUDE include <model's.h>\nstatic bool include = false;\nstatic uint32_t modelKeyHash() {",
+   nullptr},
+  {"a string that ends with two backslashes before its second quote, and one that ends its line with a quote after a "
+   "backslash", "static uint32_t modelKeyHash() {",
+   "static const char kSlash[] = \"a\\\\\";\n#if 0\n  it said \"no\\\"\n  ;\n#endif\nstatic uint32_t modelKeyHash() {",
+   nullptr},
+  {"lines that begin with `##`, in a part that the preprocessor leaves out", "static uint32_t modelKeyHash() {",
+   "#if 0\n## as it was;\n### and before that;\n#endif\nstatic uint32_t modelKeyHash() {",
+   nullptr},
+  {"a hexadecimal number that ends with `E` before a closing brace, character literals after a sign, and a `'` after "
+   "a number that every compiler reads alike", "static uint32_t modelKeyHash() {",
+   "static const int kOdd[] = {1+'a', 2-'b', 0x1E};\nstatic const long kMask = 0xFFFF'E000;\n#if 0\n  1.'5' {\n  the "
+   "2' {\n  ;\n#endif\nstatic uint32_t modelKeyHash() {",
+   nullptr},
+  {"a question mark, one character and a slash; a brace right after a comment's end; `*` and a backslash inside a lin"
+   "e of a comment; a sign and `%`; a line that begins with a brace and goes on with a comment of two lines",
+   "static uint32_t modelKeyHash() {",
+   "static const int kHalf = gModelCount ?2/2 : (7)%2;\nnamespace old {/* nothing, and the pattern *\\d+ */}\nnamespa"
+   "ce older {\n} /* its end,\n   told in two lines */\nstatic uint32_t modelKeyHash() {",
+   nullptr},
+  {"a hexadecimal number that ends with `E` right before a comment, and a character literal after a member's name that "
+   "ends with `e` and a sign", "static uint32_t modelKeyHash() {",
+   "static const int kMore[] = {0x1E/* thirty, not `{` */, gFirst.code+'0'};\nstatic uint32_t modelKeyHash() {",
+   nullptr},
+  {"`__has_include` of something that is no file's name and begins no comment, in a part that the preprocessor leaves "
+   "out", "static uint32_t modelKeyHash() {",
+   "#if 0\n#if __has_include(M/2) || __has_include(M*2) || __has_include(/2)\n#endif\n#endif\nstatic uint32_t modelKeyH"
+   "ash() {",
+   nullptr},
+  {"a macro whose second line begins with `#`", "static uint32_t modelKeyHash() {",
+   "#define MODEL_TEXT(x) \\\n  #x\nstatic uint32_t modelKeyHash() {", nullptr},
+  {"`##` first on its line after a comment that began behind code, in a part that the preprocessor leaves out",
+   "static uint32_t modelKeyHash() {",
+   "#if 0\n  as it was; /* and\n  before */ ## more;\n#endif\nstatic uint32_t modelKeyHash() {", nullptr},
+  {"the sketch without a line feed at its end", "#endif\n}\n", "#endif\n}", nullptr},
+  {"the sketch ends with a line comment, and no line feed after it", "#endif\n}\n", "#endif\n}\n// the end", nullptr},
+  {"the sketch ends with a preprocessor line, and no line feed after it", "#endif\n}\n",
+   "#endif\n}\n#ifdef MODEL_MORE\n#endif", nullptr},
+  {"the sketch ends with a preprocessor line that has one apostrophe in it, and no line feed after it", "#endif\n}\n",
+   "#endif\n}\n#define MODEL_NOTE it's the end", nullptr},
+  {"the sketch ends with a macro of two lines whose second is the save function's first line, and no line feed after it",
+   "#endif\n}\n", "#endif\n}\n#define MODEL_OLD \\\nstatic void saveModel() {", nullptr},
+  {"a raw string that holds nothing, and a macro whose second line begins with a brace", "static uint32_t modelKeyHash() {",
+   "static const char kNone[] = R\"()\";\n#define MODEL_BLOCK \\\n{ }\nstatic uint32_t modelKeyHash() {",
+   nullptr},
+  {"a `#if` block before any code, and the struct right after it", "\nstruct ModelRecord {",
+   "\n#ifndef MODEL_H\n#define MODEL_H\n#endif\nstruct ModelRecord {",
+   nullptr},
+  {"a raw string as the sketch's very first characters", "\nstruct ModelRecord {",
+   "R\"(as it was)\";\nstruct ModelRecord {",
+   nullptr},
+  {"numbers with a `'` between their digits, before the hash", "static uint32_t modelKeyHash() {",
+   "static const long kBaud = 115'200;\nstatic const double kBig = 0x7fff'ffffL + 1'0e+1 + 1e+5;\n#if 0\n  it's 5 o'c"
+   "lock;\n#endif\nstatic uint32_t modelKeyHash() {",
+   nullptr},
+  {"a macro whose second line is empty, right before the hash", "static uint32_t modelKeyHash() {",
+   "#define MODEL_NONE \\\n\nstatic uint32_t modelKeyHash() {", nullptr},
+  {"`##` right before a string that holds a brace, in a part that the preprocessor leaves out", "static uint32_t modelKeyHash() {",
+   "#if 0\n  model ##\"}\";\n#endif\nstatic uint32_t modelKeyHash() {", nullptr},
+  {"a preprocessor line whose second word is `include`, with `//` in what follows it, in a part that the preprocessor leaves out",
+   "static uint32_t modelKeyHash() {", "#if 0\n#a include <model//old.h>\n#endif\nstatic uint32_t modelKeyHash() {", nullptr},
+  {"a preprocessor line with a name of one letter that goes on in the next line, which holds a brace",
+   "static uint32_t modelKeyHash() {", "#if 0\n#a \\\n  static bool gOld {\n#endif\nstatic uint32_t modelKeyHash() {", nullptr},
+};
+
+// A definition as it was, kept where the compiler does not take it, after the one in use,
+// whose first line is written in a way that this test does not find. Read in the other's
+// place, the copy would pass with fields that the sketch no longer has, or not yet. Each
+// case puts the definition in use and `opens` before the first line of one of the model's
+// three definitions, and `closes` after its end.
+struct CopyCase {
+  const char *what;
+  int of;              // 0: saveModel(), 1: modelKeyHash(), 2: struct ModelRecord
+  const char *opens;
+  const char *closes;
+  const char *words;   // what the reading has to say of it
+};
+
+static const char *const kCopyFirstLine[] = {"static void saveModel() {", "static uint32_t modelKeyHash() {",
+                                             "struct ModelRecord {"};
+static const char *const kCopyEnd[] = {"  writeModel(doc);\n#endif\n}\n", "  return h.value;\n}\n",
+                                       "  double readingEpoch;\n};\n"};
+static const char *const kCopyInUse[] = {
+  "static void\nsaveModel() {\n  saveModelAnotherWay();\n}\n",
+  "static uint32_t modelKeyHash()\n{\n  return hashModelAnotherWay();\n}\n",
+  "struct ModelRecord\n{\n  float alarmActive;  // and the other members\n};\n",
+};
+
+static const CopyCase kCopyCases[] = {
+  // Where the copy is no code at all
+  {"the save function as it was, in a block comment", 0, "/* as it was:\n", "*/\n", "0 definitions of saveModel() in its code"},
+  {"the hash as it was, in a block comment", 1, "/* as it was:\n", "*/\n", "0 definitions of modelKeyHash() in its code"},
+  {"the record's struct as it was, in a block comment", 2, "/* as it was:\n", "*/\n",
+   "0 lines `struct ModelRecord {` in its code"},
+  {"the save function as it was, in a block comment that begins with `/*/`", 0, "/*/ as it was:\n", "*/\n",
+   "0 definitions of saveModel() in its code"},
+  {"the save function as it was, in a raw string", 0, "static const char kAsItWas[] = R\"OLD(\n", ")OLD\";\n",
+   "0 definitions of saveModel() in its code"},
+  {"the record's struct as it was, in a raw string with a prefix", 2, "static const char16_t kAsItWas[] = uR\"OLD(\n",
+   ")OLD\";\n", "0 lines `struct ModelRecord {` in its code"},
+  {"the save function as it was, in a raw string of a wide type", 0, "static const wchar_t kAsItWas[] = LR\"(\n", ")\";\n",
+   "0 definitions of saveModel() in its code"},
+  {"the save function as it was, in a raw string of a 32-bit type", 0, "static const char32_t kAsItWas[] = UR\"_(\n", ")_\";\n",
+   "0 definitions of saveModel() in its code"},
+  {"the save function as it was, in a raw string with 16 characters between its quote and its parenthesis", 0,
+   "static const char kAsItWas[] = R\"abcdefghijklmnop(\n", ")abcdefghijklmnop\";\n", "0 definitions of saveModel() in its code"},
+  {"the save function as it was, in a comment that begins after a number with an apostrophe between its digits, in a "
+   "part that the preprocessor leaves out",
+   0, "#if 0\n  2's /* as it was:\n#endif\n", "*/\n#endif\n", "0 definitions of saveModel() in its code"},
+  // Where it is code that the compiler leaves out, or takes for something else
+  {"the save function as it was, inside `#if 0`", 0, "#if 0\n", "#endif\n",
+   "saveModel() is defined in line 44 inside the `#if` block that begins in line 43"},
+  {"the hash as it was, inside `#ifdef`", 1, "#ifdef MODEL_OLD\n", "#endif\n",
+   "modelKeyHash() is defined in line 27 inside the `#if` block that begins in line 26"},
+  {"the record's struct as it was, inside `#ifndef`", 2, "#ifndef MODEL_NEW\n", "#endif\n",
+   "`struct ModelRecord` is defined in line 7 inside the `#if` block that begins in line 6"},
+  {"the save function as it was, in the last part of a `#if` block", 0,
+   "#ifdef MODEL_NEW\nstatic bool gNew = true;\n#else\n", "#endif\n",
+   "saveModel() is defined in line 46 inside the `#if` block that begins in line 43"},
+  {"the save function as it was, inside `#if 0` after a comment on that line", 0, "/* off */ #  if 0\n", "#endif\n",
+   "saveModel() is defined in line 44 inside the `#if` block that begins in line 43"},
+  {"the save function as it was, as a function of a struct", 0, "struct OldModel {\n", "};\n",
+   "saveModel() is defined in line 44 inside the braces that open in line 43"},
+  {"the record's struct as it was, inside a namespace", 2, "namespace old {\n", "}\n",
+   "`struct ModelRecord` is defined in line 7 inside the braces that open in line 6"},
+  {"the hash as it was, inside a namespace in a namespace", 1, "namespace old { namespace older {\n", "} }\n",
+   "modelKeyHash() is defined in line 27 inside the braces that open in line 26"},
+  {"the save function as it was, as a template", 0, "template <typename T>\n", "",
+   "saveModel() is defined in line 44 after the code in line 43, which does not end a declaration (with `;` or `}`)"},
+  {"the record's struct as it was, as a template", 2, "template <typename T>\n", "",
+   "`struct ModelRecord` is defined in line 7 after the code in line 6, which does not end a declaration (with `;` or "
+   "`}`)"},
+  {"the save function as it was, as a template with a `#if` block that holds only preprocessor lines before it", 0,
+   "template <typename T>\n#ifndef MODEL_MAX\n#define MODEL_MAX 8\n#endif\n", "",
+   "saveModel() is defined in line 47 after the code in line 43, which does not end a declaration (with `;` or `}`)"},
+  {"the save function as it was, as a template in one part of a `#if` block", 0,
+   "#ifdef MODEL_AS_TEMPLATE\ntemplate <typename T>\n#else\nstatic bool gPlain = true;\n#endif\n", "",
+   "saveModel() is defined in line 48 after the preprocessor's choice in line 45, which stands in the middle of a "
+   "declaration (after code that does not end with `;` or `}`)"},
+  // Where the test cannot tell, because a compiler can read what stands before it another way
+  {"the save function as it was, inside `#if 0` that is spelled with a trigraph", 0, "?\?=if 0\n", "?\?=endif\n",
+   "the sketch has a trigraph (`?\?` and a third character, which a compiler may read as one other character) (line 43), "
+   "and up to there this test found no definition of saveModel()"},
+  {"the save function as it was, inside a namespace whose braces are trigraphs", 0, "namespace old ?\?<\n", "?\?>\n",
+   "the sketch has a trigraph"},
+  {"the save function as it was, behind a quote that a trigraph takes away", 0,
+   "static const int kOld = 1 ?\?'1'; /* as it was:\n", "*/ static const char kMore = '1';\n", "the sketch has a trigraph"},
+  {"the save function as it was, inside `#if 0` that is spelled with a digraph", 0, "%:if 0\n", "%:endif\n",
+   "the sketch has a digraph (`<%`, `%>` or `%:`, which a compiler reads as a brace or as `#`) (line 43), and up to there "
+   "this test found no definition of saveModel()"},
+  {"the save function as it was, inside a namespace whose brace is a digraph", 0, "namespace old <%\n", "}\n",
+   "the sketch has a digraph"},
+  {"the save function as it was, inside a namespace that a digraph closes after it", 0,
+   "static const int kOld = 1 %> 0;\nnamespace old {\n", "}\n", "the sketch has a digraph"},
+  {"the save function as it was, in a raw string that a comment's end hides, which a backslash splits over two lines", 0,
+   "/* as it was *\\\n/ static const char kAsItWas[] = R\"OLD( */\n", ")OLD\";\n",
+   "the sketch has a comment with `*` and a backslash at the end of a line (line 43), and up to there this test found no "
+   "definition of saveModel()"},
+  {"the save function as it was, in a comment that begins after a carriage return in a line comment", 0,
+   "// as it was: \r/*\n", "*/\n",
+   "the sketch has a carriage return without a line feed after it (line 43), and up to there this test found no "
+   "definition of saveModel()"},
+  {"the save function as it was, inside `#if 0` behind an `#endif` that begins no preprocessor line", 0,
+   "#if 0\nstatic int gOld; /*\n*/ #endif\n", "#endif\n",
+   "the sketch has a `#` that begins its line and no preprocessor line, after a comment that began behind code (line 45), "
+   "and up to there this test found no definition of saveModel()"},
+  {"the save function as it was, inside a namespace that a brace in a preprocessor line seems to close, after a comment", 0,
+   "namespace old {\n#define MODEL_OLD /*\n*/ }\n", "}\n",
+   "the sketch has a preprocessor line that goes on in the next one, with a comment or a raw string (line 44), and up to "
+   "there this test found no definition of saveModel()"},
+  {"the save function as it was, inside a namespace that a brace in a preprocessor line seems to close, after a raw string",
+   0, "namespace old {\n#define MODEL_OLD R\"OLD(\n)OLD\" }\n", "}\n",
+   "the sketch has a preprocessor line that goes on in the next one, with a comment or a raw string (line 44)"},
+  {"the save function as it was, inside a namespace that a part of `#if 0` seems to close", 0,
+   "namespace old {\n#if 0\n}\n#endif\n", "}\n",
+   "the sketch has the `#if` block of line 44, which has no `#else` and does not close just the braces it opens (line "
+   "46), and up to there this test found no definition of saveModel()"},
+  {"the save function as it was, inside a namespace that one part of a `#if` block opens and the next one closes (#else)", 0,
+   "#ifdef MODEL_OLD\nnamespace old {\n#else\n}\n#endif\n", "#ifdef MODEL_OLD\n}\n#endif\n",
+   "the sketch has a closing brace with no brace open (line 46), and up to there this test found no definition of "
+   "saveModel()"},
+  {"the same with #elif", 0, "#ifdef MODEL_OLD\nnamespace old {\n#elif defined(MODEL_OLDER)\n}\n#endif\n",
+   "#ifdef MODEL_OLD\n}\n#endif\n",
+   "the sketch has a closing brace with no brace open (line 46), and up to there this test found no definition of "
+   "saveModel()"},
+  {"the same with #elifdef", 0, "#ifdef MODEL_OLD\nnamespace old {\n#elifdef MODEL_OLDER\n}\n#endif\n",
+   "#ifdef MODEL_OLD\n}\n#endif\n",
+   "the sketch has a closing brace with no brace open (line 46), and up to there this test found no definition of "
+   "saveModel()"},
+  {"the same with #elifndef", 0, "#ifdef MODEL_OLD\nnamespace old {\n#elifndef MODEL_OLDER\n}\n#endif\n",
+   "#ifdef MODEL_OLD\n}\n#endif\n",
+   "the sketch has a closing brace with no brace open (line 46), and up to there this test found no definition of "
+   "saveModel()"},
+  {"the save function as it was, inside a namespace that only one part of a `#if` block opens", 0,
+   "#ifdef MODEL_OLD\nnamespace old {\n#else\n#endif\n", "#ifdef MODEL_OLD\n}\n#endif\n",
+   "the sketch has a part of the `#if` block of line 43 that leaves more or fewer braces open than the part before it "
+   "(line 46), and up to there this test found no definition of saveModel()"},
+  {"the save function as it was, inside a namespace that only the last of three parts does not open", 0,
+   "#ifdef MODEL_OLD\nnamespace old {\n#elif defined(MODEL_OLDER)\nnamespace older {\n#else\n#endif\n",
+   "#ifndef MODEL_NEW\n}\n#endif\n",
+   "the sketch has a part of the `#if` block of line 43 that leaves more or fewer braces open than the part before it "
+   "(line 48)"},
+  {"the save function as it was, inside a namespace that each part of a `#if` block opens", 0,
+   "#ifdef MODEL_OLD\nnamespace old {\n#else\nnamespace older {\n#endif\n", "}\n",
+   "saveModel() is defined in line 48 inside the braces that open in line 46"},
+  {"the save function as it was, in a comment that does not end", 0, "/* as it was:\n", "",
+   "the sketch has a comment that does not end (line 43), and up to there this test found no definition of saveModel()"},
+  {"the save function as it was, in a raw string that does not end", 0, "static const char kAsItWas[] = R\"OLD(\n", ")OLDER\";\n",
+   "the sketch has a raw string that does not end (line 43), and up to there this test found no definition of saveModel()"},
+  {"the save function as it was, in a raw string with a blank between its quote and its parenthesis", 0,
+   "static const char kAsItWas[] = R\"as it was(\n", ")as it was\";\n",
+   "the sketch has a raw string that has more between its quote and its parenthesis than letters, digits and `_`, 16 at "
+   "most (line 43), and up to there this test found no definition of saveModel()"},
+  {"the save function as it was, in a raw string with 17 characters between its quote and its parenthesis", 0,
+   "static const char kAsItWas[] = R\"abcdefghijklmnopq(\n", ")abcdefghijklmnopq\";\n",
+   "the sketch has a raw string that has more between its quote and its parenthesis than letters, digits and `_`, 16 at "
+   "most (line 43)"},
+  {"the save function as it was, behind a raw string that stands right after another string's second quote and holds "
+   "a `#if 0`: a compiler that takes the `R` for the first string's end reads that line",
+   0, "#if 0\n  \"as it was:\"R\"OLD(\n#if 0\n)OLD\"\n#endif\n", "#endif\n",
+   "the sketch has a raw string right after the closing quote of another literal"},
+  {"the save function as it was, in a comment that begins behind a file's name with `//` in it",
+   0, "#include <model//old.h> /* as it was:\n", "*/\n",
+   "the sketch has the name of a file to include that is not"},
+  {"the hash as it was, in a comment that begins behind a file's name with a backslash before its second quote",
+   1, "#include \"model\\\" /* as it was: \"\n", "*/\n",
+   "the sketch has the name of a file to include that is not"},
+  {"the save function as it was, in a comment that begins behind `__has_include()` of a file's name with `//` in it a"
+   "nd holds the `#endif`",
+   0, "#if __has_include(<model//old.h>) /* as it was:\n#endif\n", "*/\n#endif\n",
+   "the sketch has the name of a file to include that is not"},
+  {"the record's struct as it was, in a comment that begins behind a `#include` line's second file's name",
+   2, "#include <model.h> <old//.h> /* as it was:\n", "*/\n",
+   "the sketch has a `#include` line with more in it than the file's name and a comment"},
+  {"the save function as it was, after a string whose line ends with two backslashes and takes the `#endif` with it",
+   0, "#if 0\n  \"as it was: \\\\\n#endif\n", "#endif\n",
+   "the sketch has a line that goes on in the next one, with a backslash at its end (line 44), and up to there this t"
+   "est found no definition of saveModel()"},
+  {"the save function as it was, in a block comment with the trigraph for a backslash after it",
+   0, "/* as it was;\n", "?\?/ */\n",
+   "the sketch has a trigraph (`?\?` and a third character, which a compiler may read as one other character) (line 7"
+   "8), and up to there this test found no definition of saveModel()"},
+  {"the hash as it was, in a block comment that `*` and a backslash at a line's end close for the compiler",
+   1, "/* as it was;\n", "*\\\n/ static bool gOld; /* */\n",
+   "the sketch has a comment with `*` and a backslash at the end of a line (line 43), and up to there this test found"
+   " no definition of modelKeyHash()"},
+  {"the record's struct as it was, in a block comment with the trigraph for a backslash after it",
+   2, "/* as it was;\n", "?\?/ */\n",
+   "the sketch has a trigraph"},
+  {"the save function as it was, in a comment that begins behind a number with a `'` and a point after it, in a part "
+   "that the preprocessor leaves out: an older GCC (g++ 9) takes both for the number's, and reads the comment",
+   0, "#if 0\n  1'.5 /* as it was:\n#endif\n", "*/\n#endif\n",
+   "the sketch has a `'` in or after a number that compilers do not read alike (before a `.`, before a second `'` or "
+   "before the sign of an exponent) (line 44), and up to there this test found no definition of saveModel()"},
+  {"the save function as it was, in a comment that begins behind a string of a preprocessor line, which a backslash "
+   "carries into the next line",
+   0, "#define MODEL_OLD \"as it was \\\n\" /*\n", "*/\n",
+   "the sketch has a line that goes on in the next one, with a backslash at its end (line 43), and up to there this t"
+   "est found no definition of saveModel()"},
+  {"the save function as it was, in a comment that begins a macro's second line",
+   0, "#define MODEL_OLD \\\n/* as it was:\n", "*/\n",
+   "the sketch has a preprocessor line that goes on in the next one, with a comment or a raw string (line 44), and up to "
+   "there this test found no definition of saveModel()"},
+  {"the hash as it was, in a raw string that begins a macro's second line",
+   1, "#define MODEL_OLD \\\nR\"OLD(\n", ")OLD\"\n",
+   "the sketch has a preprocessor line that goes on in the next one, with a comment or a raw string (line 27), and up to "
+   "there this test found no definition of modelKeyHash()"},
+  {"the save function as it was, in a comment that begins right behind `##`, in a part that the preprocessor leaves out",
+   0, "#if 0\n  model ##/* as it was:\n#endif\n", "*/\n#endif\n", "0 definitions of saveModel() in its code"},
 };
 
 // `text` with `from`, which has to be in it once, replaced by `to`
@@ -2327,7 +3682,8 @@ static std::string changed(const std::string &text, const char *from, const char
   return text.substr(0, at) + to + text.substr(at + old.size());
 }
 
-static void ownCases() {
+// What the reading is told of the model
+static SavedFile modelFile() {
   SavedFile model;
   model.what = "the model";
   model.saveFunction = "saveModel";
@@ -2342,6 +3698,22 @@ static void ownCases() {
   model.waitsFor = "an hour";
   knownFields(model, kModelReadings, kModelSavedWith, kModelSetTests, kModelInSeconds);
   model.knownOrNot = setOf(kModelKnownOrNot);
+  return model;
+}
+
+// The model with a copy of one of its definitions kept as a case says
+static std::string withCopy(const CopyCase &c, bool &once) {
+  bool first = false, end = false;
+  const std::string firstLine = kCopyFirstLine[c.of];
+  const std::string withIt = std::string(kCopyInUse[c.of]) + c.opens + firstLine;
+  std::string sketch = changed(kModelSketch, firstLine.c_str(), withIt.c_str(), first);
+  sketch = changed(sketch, kCopyEnd[c.of], (std::string(kCopyEnd[c.of]) + c.closes).c_str(), end);
+  once = first && end;
+  return sketch;
+}
+
+static void ownCases() {
+  const SavedFile model = modelFile();
 
   // As it stands, with the fields that are there and no others
   {
@@ -2380,6 +3752,20 @@ static void ownCases() {
             "the test's own case \"%s\" is no mistake, and the reading has to pass it. It said: %s", c.what,
             collected.said.c_str());
     }
+  }
+
+  for (const CopyCase &c : kCopyCases) {
+    bool once = false;
+    const std::string sketch = withCopy(c, once);
+    Collected collected;
+    gCollect = &collected;
+    checkFile(sketch, model, nullptr);
+    gCollect = nullptr;
+    ++mistakes;
+    check(once && collected.failures > 0 && collected.said.find(c.words) != std::string::npos,
+          "the test's own case \"%s\" is a mistake, and the reading has to fail it with the words \"%s\". "
+          "It said: %s",
+          c.what, c.words, collected.failures == 0 ? "nothing, and passed it" : collected.said.c_str());
   }
 
   // A new field in both lists is no mistake either (two places of the model change)
@@ -2428,24 +3814,34 @@ static void ownCases() {
   // "l", NUL for one key. Each is told with its line: the place that holds the NUL is looked at.
   struct WithNul {
     const char *what;
+    const char *from;
     const char *to;
     const char *words;
   };
   static const WithNul kWithNul[] = {
-    {"a NUL character after the backslash at a line's end, in a line comment",
+    {"a NUL character after the backslash at a line's end, in a line comment", "obj[\"l\"] = rec.level;",
      "obj[\"l\"] = rec.level;  // the level \\@\n    obj[\"o\"] = rec.owner;",
      "saveModel() cannot be read by this test: it has a NUL character (line 53)"},
-    {"a NUL character after the backslash at a line's end, in a block comment",
+    {"a NUL character after the backslash at a line's end, in a block comment", "obj[\"l\"] = rec.level;",
      "obj[\"l\"] = rec.level;  /* the level *\\@\n/ obj[\"o\"] = rec.owner;  /* and whose it is */",
      "saveModel() cannot be read by this test: it has a NUL character (line 53)"},
-    {"a NUL character inside a key, after the same key without one",
+    {"a NUL character inside a key, after the same key without one", "obj[\"l\"] = rec.level;",
      "obj[\"l\"] = rec.level;\n    obj[\"l@\"] = 0;",
      "saveModel() cannot be read by this test: it has a string or a character literal that does not end on its line, "
      "or holds a NUL character (line 54)"},
+    {"a NUL character in a comment before the save function", "static void saveModel() {",
+     "// as it was@\nstatic void saveModel() {",
+     "the sketch has a NUL character (line 39), and up to there this test found no definition of saveModel()"},
+    {"a NUL character in a raw string before the save function", "static void saveModel() {",
+     "static const char kOld[] = R\"OLD(@)OLD\";\nstatic void saveModel() {",
+     "the sketch has a NUL character (line 39), and up to there this test found no definition of saveModel()"},
+    {"a NUL character in the code before the save function", "static void saveModel() {",
+     "static int gOld = @0;\nstatic void saveModel() {",
+     "the sketch has a NUL character (line 39), and up to there this test found no definition of saveModel()"},
   };
   for (const WithNul &c : kWithNul) {
     bool once = false;
-    std::string sketch = changed(kModelSketch, "obj[\"l\"] = rec.level;", c.to, once);
+    std::string sketch = changed(kModelSketch, c.from, c.to, once);
     const size_t at = sketch.find('@');
     if (at != std::string::npos) sketch[at] = '\0';
     Collected collected;

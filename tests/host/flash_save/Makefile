@@ -47,6 +47,10 @@ POSIX_DEPS := $(POSIX_SRC) $(SERVER_DIR)/TankAlarm_FlashSave.h
 FIELDS_SRC  := $(SUITE_DIR)/flash_save_fields_test.cpp
 SKETCH      := $(SERVER_DIR)/TankAlarm-112025-Server-BluesOpta.ino
 FIELDS_DEFS := -DSERVER_SKETCH='"$(SKETCH)"'
+# The reading goes through the sketch's text by index. Its sanitizer build has the standard
+# library's own checks on as well: a read outside of a text or of a list stops the test there,
+# also where ASan sees none (inside the storage of a short text, or of one with room left).
+FIELDS_SAN_DEFS := -D_GLIBCXX_DEBUG
 
 TEST_SAN := $(BUILD_DIR)/flash_save_test_san
 TEST_O2  := $(BUILD_DIR)/flash_save_test_o2
@@ -72,7 +76,7 @@ report: $(TEST_O2)
 
 $(FIELDS_SAN): $(FIELDS_SRC)
 	@mkdir -p $(BUILD_DIR)
-	$(CXX) $(CXXFLAGS) $(SANITIZE) $(FIELDS_DEFS) $(FIELDS_SRC) -o $@
+	$(CXX) $(CXXFLAGS) $(SANITIZE) $(FIELDS_SAN_DEFS) $(FIELDS_DEFS) $(FIELDS_SRC) -o $@
 
 $(FIELDS_O2): $(FIELDS_SRC)
 	@mkdir -p $(BUILD_DIR)
