@@ -1999,9 +1999,9 @@ static void testFileLineWeakWithMargin() {
   ClientPanel read;
   // Weak and the margin never go together (testBatteryFile() has the margin with too small): the
   // margin gives way to weak (judgeBattery(), testMarginHeldThroughDaysThatShowNothing()).
-  CHECK(!readHeadAndDay("2,0,0,1796371260,0,33,70,0,1,12,0,0,0", nullptr, &read));
+  CHECK(!readHeadAndDay("2,0,0,1796371260,0,0,33,70,0,1,12,0,0,0,1796371200,0,0,0,1796371200,0", nullptr, &read));
   CHECK(empty(read) && read.verdicts == 0);
   // The margin with shade is read.
-  CHECK(readHeadAndDay("2,0,0,1796371260,0,36,0,0,1,12,0,0,0", nullptr, &read));
+  CHECK(readHeadAndDay("2,0,0,1796371260,0,0,36,0,0,1,12,0,0,0,0,0,1796371200,0,1796371200,0", nullptr, &read));
   CHECK(read.verdicts == (VERDICT_MARGIN | VERDICT_SHADE));
 }

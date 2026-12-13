@@ -519,6 +519,15 @@ Transmission Log ("Alert payload too large") show it, and an alert about a solar
 battery that is dropped so counts as sent, and is not tried again. Nothing limits the length
 of an address, so very long ones can do this.
 
+Each email alert about a solar panel or its battery has an id of its own,
+`<server device UID>-<kind>-<client device UID>-<end of the day that began it, epoch seconds>`,
+where the kind is `drop` (dropping out), `weak`, `small` (too small for its site), `shade`,
+`big` (battery too big for the panel), `margin` (the panel barely keeps up) or `backup` (few
+days of backup). The server tries such an email again every 5 minutes until the Notecard takes
+its note, also after a restart, and every try has this id: where a try reached the Notecard and
+its answer was lost, the bridge sends the email once (within the 6 hours that it remembers an
+id).
+
 ### Option A — Route configuration (SendGrid)
 
 | Setting | Value |

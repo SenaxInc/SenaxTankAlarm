@@ -705,9 +705,9 @@ static uint8_t gClientMetadataCount = 0;
 // client, and is not part of the client metadata: what the file holds is taken up at a start
 // whatever the metadata cache then holds, so a start at which that cache was not read, or did
 // not hold a new client yet, loses no panel's days.
-// On the Opta an entry takes 704 bytes, 616 of them its 14 days with their profiles and the site's
-// use (44 bytes a day), and the table of MAX_CLIENT_METADATA (20) entries 14,080 bytes; before
-// the profiles an entry took 236 bytes (12 bytes a day) and the table 4,720. What waits for the
+// On the Opta an entry takes 732 bytes, 616 of them its 14 days with their profiles and the site's
+// use (44 bytes a day), and the table of MAX_CLIENT_METADATA (20) entries 14,640 bytes; before
+// the profiles an entry took 240 bytes (12 bytes a day) and the table 4,800. What waits for the
 // file (gPanelWaiting) takes 4,004 bytes, 2,724 before.
 struct PanelClient {
   char clientUid[48];
@@ -3380,7 +3380,7 @@ static SensorRecord *upsertSensorRecord(const char *clientUid, uint8_t sensorInd
 static uint8_t sendSmsAlert(const char *message, const char *alarmId = nullptr, const char *listKey = "smsAlertRecipients");
 static uint8_t sendServerSmsAlert(const char *message);
 static uint8_t sendEmailAlert(const char *subject, const char *message, const char *alarmId = nullptr,
-                              bool *failed = nullptr);
+                              bool *failed = nullptr, const char *messageId = nullptr);
 static void checkAlarmReminders();
 static void sendDailyEmail();
 static void loadClientConfigSnapshots();
@@ -3413,6 +3413,7 @@ static int panelOffsetMinutes();
 static bool notePanelDay(const char *clientUid, const char *siteName, JsonObjectConst day, uint32_t end,
                          uint32_t report);
 static bool notePanelAlarm(const char *clientUid, JsonDocument &doc, double epoch, panelday::Alert *alert);
+static bool panelSaidOtherwiseSince(const char *clientUid, uint32_t at, bool dark);
 static void addPanelsToDailyEmail(JsonDocument &doc, double now);
 static void addPanelStatus(JsonObject clientObj, const char *clientUid);
 static void addPanelsToClientList(JsonDocument &doc, JsonArray clientsArr);
@@ -14258,22 +14259,34 @@ static void handleAlarm(JsonDocument &doc, double epoch) {
     // they arrive together, or have one time (notes without the client's time that reached
     // Notehub in the same second). The order counts every panel alarm, also one that asks for
     // no text. It and the five minutes are kept in RAM (ClientMetadata), so they hold within one
-    // run of the server, while it keeps the client's record. As for the other system alarms,
-    // nothing is told while the server's clock is not set.
+    // run of the server, while it keeps the client's record. Nor is a panel alarm told when the
+    // client said otherwise after it (panelSaidOtherwiseSince()): a daily report or an alarm note
+    // of a later time, which reached the server first, says that the alarm is off where this one
+    // says it is on, or the other way round. The panel stays as that later word has it
+    // (ClientPanel::say()), and the text would say the opposite of the site page's badge: a late
+    // panel_ok after a report of no steady sun, say. A late alarm that the later word agrees with
+    // is told (a panel_dark that a report of no steady sun overtook). That rule goes by the
+    // client's panel, which the file of panel days keeps, so it holds over a restart; while the
+    // file is still to be taken up, by the lines read so far and what arrived since the start. As
+    // for the other system alarms, nothing is told while the server's clock is not set.
     bool smsRequested = doc["se"] | false;
     bool panelNotNewer = false;
-    if (isPanelAlarm && meta) {
+    bool panelOverruled = false;
+    if (isPanelAlarm) {
       // The alarm's time (panelday::noteTime(): its "t", or when it reached Notehub where the "t"
       // is missing or too far ahead; 0 when it has no time at all, and then it is not ordered).
       // notePanelAlarm() orders it by the same time, and of two notes of one time takes the later
       // (ClientPanel::say()): here the later is held back only when it says the same.
       const uint32_t at = panelday::noteTime(doc["t"] | 0.0, epoch, currentEpoch());
-      panelNotNewer = at != 0 && (at < meta->lastPanelAlarmAt ||
-                                  (at == meta->lastPanelAlarmAt && panelAlert.dark == meta->lastPanelAlarmDark));
-      if (at != 0 && !panelNotNewer) {
-        meta->lastPanelAlarmAt = at;
-        meta->lastPanelAlarmDark = panelAlert.dark;
+      if (meta) {
+        panelNotNewer = at != 0 && (at < meta->lastPanelAlarmAt ||
+                                    (at == meta->lastPanelAlarmAt && panelAlert.dark == meta->lastPanelAlarmDark));
+        if (at != 0 && !panelNotNewer) {
+          meta->lastPanelAlarmAt = at;
+          meta->lastPanelAlarmDark = panelAlert.dark;
+        }
       }
+      panelOverruled = at != 0 && panelSaidOtherwiseSince(clientUid, at, panelAlert.dark);
     }
     if (smsRequested) {
       double smsNow = currentEpoch();
@@ -14283,6 +14296,8 @@ static void handleAlarm(JsonDocument &doc, double epoch) {
       }
       if (panelNotNewer) {
         Serial.println(F("Solar panel alarm text and email not sent: no newer than one before it"));
+      } else if (panelOverruled) {
+        Serial.println(F("Solar panel alarm text and email not sent: the client said otherwise since"));
       } else if (smsNow - lastSms >= MIN_SMS_ALERT_INTERVAL_SECONDS) {
         const char *siteName = doc["s"] | "";
         char message[160];
@@ -15222,11 +15237,12 @@ static bool notePanelDay(const char *clientUid, const char *siteName, JsonObject
   // retryOwedPanelAlerts()).
   uint8_t refused = PANEL_ALERT_KINDS;
   sendOwedPanelAlerts(*held, siteName, 0, PANEL_ALERT_KINDS, &refused, true);
-  // Written at once, and after the email: the Notecard keeps the note until its handler returns.
-  // A restart before the file is written has the report handled again, as a day this server
-  // does not hold yet, and the email goes out a second time. Written before the email, the day
-  // would be one that is held and alerts nothing a second time, so a restart between the two
-  // would lose the email. An email that the Notecard did not take is in the file as owed.
+  // Written at once, and after the emails: the Notecard keeps the note until its handler returns.
+  // A restart before the file is written has the report handled again, as a day this server does
+  // not hold yet, and each email is tried a second time, with the message id of its first try
+  // (sendOwedPanelAlerts()): the bridge sends it once. Written before the emails, the day would be
+  // one that is held and alerts nothing a second time, so a restart between the two would lose
+  // them. An email that the Notecard did not take is in the file as owed.
   gPanelDaysDirty = true;
   savePanelDaysIfDirty(true);
   return true;
@@ -15447,6 +15463,11 @@ static const char kPanelSubject[] = "TankAlarm Solar Panel";
 static const char kBatterySubject[] = "TankAlarm Battery";
 static const char *const kPanelAlertSubject[PANEL_ALERT_KINDS] = {
     kPanelSubject, kPanelSubject, kPanelSubject, kPanelSubject, kBatterySubject, kPanelSubject, kBatterySubject};
+// The word for each in its emails' message id (sendOwedPanelAlerts()), "drop" as the firmware with
+// the dropping out alone has it, so that an email that it owed keeps its id after an update.
+static const char *const kPanelAlertIdWord[PANEL_ALERT_KINDS] = {"drop", "weak",   "small", "shade",
+                                                                 "big",  "margin", "backup"};
+static_assert(PANEL_ALERT_KINDS == panelday::ALERT_KINDS, "a kind for each alert that a panel can owe");
 // The figures of the client's settings that each one's verdict is judged with and its email gives
 // (panelday::Settings): the panels' rated power, the battery's capacity, and its type and voltage,
 // which a verdict reads together. The margin reads the rated power, through the sunny days that it
@@ -15551,8 +15572,16 @@ static uint8_t sendOwedPanelAlerts(PanelClient &client, const char *siteName, ui
       panelday::describeVerdictAlert(client.panel, kPanelAlertVerdict[kind], named, panelOffsetMinutes(), message,
                                      sizeof(message));
     }
+    // One message id for every try at this email, also after a restart: the day that began what it
+    // tells of is in the file of panel days (ClientPanel::alertAt()). A try whose note the Notecard
+    // took, when no answer came back, leaves the email owed, and the bridge sends the next try's
+    // note only when it has not seen its id (in the 6 hours that it keeps one). With an id made
+    // anew at each try it would send the email again.
+    char messageId[sizeof(gServerUid) + sizeof(client.clientUid) + 20];
+    snprintf(messageId, sizeof(messageId), "%s-%s-%s-%u", gServerUid[0] != '\0' ? gServerUid : "server",
+             kPanelAlertIdWord[kind], client.clientUid, (unsigned)client.panel.alertAt(kind));
     bool sendFailed = false;
-    sendEmailAlert(kPanelAlertSubject[kind], message, nullptr, &sendFailed);
+    sendEmailAlert(kPanelAlertSubject[kind], message, nullptr, &sendFailed, messageId);
     client.alertTryMillis = millis();
     if (sendFailed) {
       const bool battery = kPanelAlertSubject[kind] == kBatterySubject;
@@ -15723,6 +15752,38 @@ static bool notePanelAlarm(const char *clientUid, JsonDocument &doc, double epoc
   return true;
 }
 
+// Whether the client said otherwise of its panel alarm after `at` (UTC seconds), as far as the
+// server knows: its panel holds what the client said at a later time, in a daily report or an
+// alarm note, and that has the alarm off where `dark` is set, or on where it is not. After
+// notePanelAlarm() has taken an alarm note of the time `at`, so for one that came late: the panel
+// passed it over (ClientPanel::say()) for the later word. While the file of panel days is still
+// to be taken up, the panel is the one that settlePanelDays() would make of the lines read so far
+// and what waits of the client, the note itself last: what the lines not read yet hold is not
+// known then.
+static bool panelSaidOtherwiseSince(const char *clientUid, uint32_t at, bool dark) {
+  panelday::ClientPanel panel;
+  const PanelClient *held = findPanelClient(clientUid);
+  if (held) {
+    panel = held->panel;
+  } else {
+    memset(&panel, 0, sizeof(panel));
+  }
+  for (uint8_t i = 0; i < gPanelWaiting.size(); ++i) {  // none once the file is taken up
+    const panelday::Arrival &arrival = gPanelWaiting.at(i);
+    if (strcmp(arrival.uid, clientUid) != 0) {
+      continue;
+    }
+    if (arrival.kind == panelday::ARRIVAL_GONE) {
+      memset(&panel, 0, sizeof(panel));  // removed: what came after begins a panel anew
+    } else {
+      uint16_t changes = 0;
+      // What was said does not depend on the settings that the days are judged against.
+      panelday::takeArrival(arrival, &panel, &changes, panel.settings());
+    }
+  }
+  return panel.saidAt > at && (panel.darkHours > 0) != dark;
+}
+
 // The solar panel of a client in the client list ("pan"), from which the site page draws its
 // badge: no steady sun (the client's alarm), a day without sun, dropping out, weak, too small for
 // its site, a battery of few days of backup, a panel that barely keeps up with the site's use, a
@@ -15857,9 +15918,9 @@ static bool savePanelDays() {
     // had a panel.) Whether a file is there is not asked first: an open that fails need not
     // mean that there is none, and a file left as it is would bring the panel back at the next
     // start, with an alert it still owed.
-    // CLIENT_LINE_MAX for each client holds its line (1,596 characters at the most with the
+    // CLIENT_LINE_MAX for each client holds its line (1,655 characters at the most with the
     // newline, and one more for a line read with a usual sun over 1,440 minutes): for
-    // MAX_CLIENT_METADATA clients 32,001 bytes, while the file is written.
+    // MAX_CLIENT_METADATA clients 33,281 bytes, while the file is written.
     const size_t size = (size_t)clients * panelday::CLIENT_LINE_MAX + 1;
     char *buf = (char *)malloc(size);
     if (!buf) {
@@ -17160,7 +17221,8 @@ static bool addToEmailList(String &list, const char *email) {
   return true;
 }
 
-static uint8_t sendEmailAlert(const char *subject, const char *message, const char *alarmId, bool *failed) {
+static uint8_t sendEmailAlert(const char *subject, const char *message, const char *alarmId, bool *failed,
+                              const char *messageId) {
   if (failed) {
     *failed = false;
   }
@@ -17268,14 +17330,20 @@ static uint8_t sendEmailAlert(const char *subject, const char *message, const ch
     return 0;
   }
   // The message id, by which the bridge skips the second try of the note.add below when the
-  // first one did reach the Notecard, goes in last. Without the memory for it, a caller that
-  // tries again (`failed`) is told so, as for the recipients, and its next try sends the email
-  // whole; for one that does not, the email goes without it, as it does when it is too large with
-  // it (below). overflowed() stays true once anything found no memory, so it is the id itself
-  // that is looked at.
-  char messageId[80];
-  buildEmailMessageId(messageId, sizeof(messageId));
-  doc["id"] = messageId;  // char[] assignment copies into the document
+  // first one did reach the Notecard, goes in last: the caller's (`messageId`), else one made
+  // now. A caller that tries an email again until the Notecard takes it gives one id for all of
+  // its tries (sendOwedPanelAlerts()), as one of them may have reached the Notecard although no
+  // answer came back. Without the memory for it, a caller that tries again (`failed`) is told so,
+  // as for the recipients, and its next try sends the email whole; for one that does not, the
+  // email goes without it, as it does when it is too large with it (below). overflowed() stays
+  // true once anything found no memory, so it is the id itself that is looked at.
+  char madeId[80];
+  const char *id = messageId;
+  if (id == nullptr || id[0] == '\0') {
+    buildEmailMessageId(madeId, sizeof(madeId));
+    id = madeId;
+  }
+  doc["id"] = id;  // copied into the document (a const char *; only a string literal is not)
   if (!doc["id"].is<const char *>()) {
     if (failed) {
       Serial.println(F("ERROR: out of memory for an email alert's message id - not sent, to be tried again"));
@@ -17288,14 +17356,15 @@ static uint8_t sendEmailAlert(const char *subject, const char *message, const ch
 
   // Room for the longest message any caller gives, an alert of a solar panel or its battery of up
   // to 751 characters (panelday::VERDICT_ALERT_TEXT_MAX; the others give 159 at the most), with
-  // its id and the most recipients there may be (MAX_EMAIL_ALERT_RECIPIENTS, ten) at up to 120
-  // characters each: 2,118 bytes with the names and quotes of the JSON, and 185 more for the
+  // its id, which for such an alert is 113 characters at the most (sendOwedPanelAlerts(); one made
+  // here has 79), and the most recipients there may be (MAX_EMAIL_ALERT_RECIPIENTS, ten) at up to
+  // 120 characters each: 2,152 bytes with the names and quotes of the JSON, and 151 more for the
   // escapes of characters that need them, in a site's name say (a quote takes two). But nothing
   // limits an address's length: the contacts page and its save take one of any length. An email
   // that does not fit, with longer addresses, goes without its id, and failing that it is dropped,
   // as the serial monitor and the transmission log ("Alert payload too large") say. For the longest
-  // alert, with the longest id (79 characters) and nothing to escape, ten addresses of up to 138
-  // characters each leave room for the id, and of up to 147 for the alert without it. A dropped
+  // alert, with the longest id and nothing to escape, ten addresses of up to 135 characters each
+  // leave room for the id, and of up to 147 for the alert without it. A dropped
   // email is one that another try would not change, so `failed` stays false, and a panel's or a
   // battery's alert that is dropped counts as told (sendOwedPanelAlerts()): it is no longer owed,
   // in the file of panel days too, and is not tried again, while the site page and the daily email

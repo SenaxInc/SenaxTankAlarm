@@ -347,6 +347,7 @@ static void testBigBattery() {
   const Settings big = settingsOf(70, 150, BATTERY_TYPE_AGM, 12);
   CHECK(addWith(panel, profileDay(1, kTableProfile, 555, 300), big) == CHANGE_BIG_BEGAN);
   CHECK(panel.verdicts == VERDICT_BIG && panel.owed == OWED_BIG && panel.status() == STATUS_BIG);
+  CHECK(panel.alertAt(alertKind(OWED_BIG)) == dayEnd(1));
   CHECK_TEXT(statusName(panel.status()), "bigBattery");
   // The same day again changes nothing, and neither does the next one.
   const ClientPanel before = panel;
@@ -375,6 +376,72 @@ static void testBigBattery() {
   // An alarm note changes nothing of it.
   CHECK(addWith(panel, profileDay(10, kTableProfile, 555, 300), big) == CHANGE_BIG_BEGAN);
   CHECK(panel.say(dayEnd(10) + 60, 27) && panel.verdicts == VERDICT_BIG && panel.status() == STATUS_NO_SUN);
+}
+
+// The day that began what an alert tells of (ClientPanel::alertAt()), of which the server makes the
+// alert's email id, so that every try at the email has one id: kept while it is said, from the day
+// taken that began it, a late one too, and taken back as it ends.
+static void testAlertDays() {
+  // The alert of kind k is owed as the bit 1 << k, and tells of its verdict.
+  const uint8_t kVerdicts[] = {0,           VERDICT_WEAK,   VERDICT_SMALL, VERDICT_SHADE,
+                               VERDICT_BIG, VERDICT_MARGIN, VERDICT_BACKUP};
+  CHECK(ALERT_KINDS == sizeof(kVerdicts));
+  for (uint8_t kind = 0; kind < ALERT_KINDS; ++kind) {
+    CHECK(alertKind((uint8_t)(1U << kind)) == kind && VERDICT_OF_ALERT[kind] == kVerdicts[kind]);
+  }
+  // Each verdict keeps its own day, and none of another's.
+  for (uint8_t kind = 1; kind < ALERT_KINDS; ++kind) {
+    ClientPanel panel = emptyPanel();
+    const uint8_t owes = (uint8_t)(1U << kind);
+    panel.verdicts = kVerdicts[kind];
+    CHECK(panel.verdictStep(0, owes, 0x4000, 0x8000, dayEnd(3)) == 0x4000 && panel.owed == owes);
+    for (uint8_t other = 0; other < ALERT_KINDS; ++other) {
+      CHECK(panel.alertAt(other) == (other == kind ? dayEnd(3) : 0));
+    }
+    // Said on, it keeps the day that began it; it ends, and has none.
+    CHECK(panel.verdictStep(kVerdicts[kind], owes, 0x4000, 0x8000, dayEnd(4)) == 0 && panel.alertAt(kind) == dayEnd(3));
+    panel.verdicts = 0;
+    CHECK(panel.verdictStep(kVerdicts[kind], owes, 0x4000, 0x8000, dayEnd(5)) == 0x8000);
+    CHECK(panel.owed == 0 && panel.alertAt(kind) == 0);
+  }
+  // No kind past the last.
+  ClientPanel all = emptyPanel();
+  all.dropAt = 1;
+  for (uint8_t k = 0; k + 1U < ALERT_KINDS; ++k) all.verdictAt[k] = (uint32_t)(k + 2U);
+  all.raisedAt = 99;
+  for (uint8_t kind = 0; kind < ALERT_KINDS; ++kind) CHECK(all.alertAt(kind) == kind + 1U);
+  CHECK(all.alertAt(ALERT_KINDS) == 0 && all.alertAt(255) == 0);
+
+  // Through the days: too big begins with day 1, ...
+  ClientPanel panel = emptyPanel();
+  const Settings big = settingsOf(70, 150, BATTERY_TYPE_AGM, 12);
+  CHECK(addWith(panel, profileDay(0, kTableProfile, 555, 300), fieldSettings()) == 0);
+  CHECK(addWith(panel, profileDay(1, kTableProfile, 555, 300), big) == CHANGE_BIG_BEGAN);
+  CHECK(panel.alertAt(alertKind(OWED_BIG)) == dayEnd(1));
+  // ... and keeps that day over the days after it, the same day again, its alert told and the file.
+  CHECK(addWith(panel, profileDay(2, kTableProfile, 555, 300), big) == 0);
+  CHECK(addWith(panel, profileDay(1, kTableProfile, 555, 300), big) == 0);
+  panel.told(OWED_BIG);
+  CHECK(panel.alertAt(alertKind(OWED_BIG)) == dayEnd(1));
+  char text[CLIENT_JSON_MAX + 1];
+  clientText(panel, text, sizeof(text));
+  ClientPanel read;
+  CHECK(readClientText(text, &read) && samePanel(read, panel) && read.alertAt(alertKind(OWED_BIG)) == dayEnd(1));
+  // It ends, and has none.
+  CHECK(addWith(panel, profileDay(3, kTableProfile, 555, 300), fieldSettings()) == CHANGE_BIG_ENDED);
+  CHECK(panel.alertAt(alertKind(OWED_BIG)) == 0);
+  // A late day that begins it again: the late day's end, not the newest day's.
+  CHECK(addWith(panel, profileDay(5, kTableProfile, 555, 300), fieldSettings()) == 0);
+  CHECK(addWith(panel, profileDay(4, kTableProfile, 555, 300), big) == CHANGE_BIG_BEGAN);
+  CHECK(panel.alertAt(alertKind(OWED_BIG)) == dayEnd(4) && panel.strip.newest()->end == dayEnd(5));
+  // A report that the server handles again after a restart, before the file had its day, begins it
+  // again with the same day: the email keeps its id.
+  CHECK(addWith(panel, profileDay(6, kTableProfile, 555, 300), fieldSettings()) == CHANGE_BIG_ENDED);
+  const ClientPanel written = panel;
+  CHECK(addWith(panel, profileDay(7, kTableProfile, 555, 300), big) == CHANGE_BIG_BEGAN);
+  ClientPanel again = written;
+  CHECK(addWith(again, profileDay(7, kTableProfile, 555, 300), big) == CHANGE_BIG_BEGAN);
+  CHECK(panel.alertAt(alertKind(OWED_BIG)) == dayEnd(7) && samePanel(again, panel));
 }
 
 // The figures that the server keeps of the settings it was given: only those that its file reads
@@ -633,6 +700,7 @@ static void testMargin() {
   CHECK(changes[2] == CHANGE_MARGIN_BEGAN && changes[3] == 0);
   CHECK(changes[4] == (CHANGE_SMALL_BEGAN | CHANGE_MARGIN_ENDED));
   CHECK(panel.verdicts == VERDICT_SMALL && panel.owed == OWED_SMALL && panel.status() == STATUS_SMALL);
+  CHECK(panel.alertAt(alertKind(OWED_SMALL)) == dayEnd(4) && panel.alertAt(alertKind(OWED_MARGIN)) == 0);
   // While too small is said, the margin is not.
   addDays(panel, 5, 8, kHillProfile, 555, 99, 30, labelled, changes);
   for (int i = 0; i < 4; ++i) {
@@ -921,6 +989,8 @@ static void testMarginHeldThroughDaysThatShowNothing() {
     CHECK(readClientText(text, &read) && read.verdicts == panel.verdicts);
   }
   CHECK(changes == (CHANGE_WEAK_BEGAN | CHANGE_MARGIN_ENDED) && panel.verdicts == (VERDICT_WEAK | VERDICT_BIG_NEAR));
+  // Weak with the day that began it, and the margin's taken back with it.
+  CHECK(panel.alertAt(alertKind(OWED_WEAK)) == dayEnd(16) && panel.alertAt(alertKind(OWED_MARGIN)) == 0);
 }
 
 // Once said, the margin's harvest is read with HARVEST_END_DAYS harvest days that make up a quarter
@@ -1257,6 +1327,7 @@ static void testBackup() {
   CHECK(addWith(panel, usePlain(1, 141), agm) == 0);
   CHECK(addWith(panel, usePlain(2, 141), agm) == CHANGE_BACKUP_BEGAN);
   CHECK(panel.verdicts == VERDICT_BACKUP && panel.owed == OWED_BACKUP && panel.status() == STATUS_BACKUP);
+  CHECK(panel.alertAt(alertKind(OWED_BACKUP)) == dayEnd(2));
   CHECK_TEXT(statusName(STATUS_BACKUP), "backup");
   CHECK(siteUse(panel) == 151 && backupOf(panel) == 29);
   // It holds below 3.3 days. The use falls to 127 a day (3.28 days: held), then to 126 (3.30): the
@@ -2221,7 +2292,7 @@ static void testBatteryFile() {
   CHECK(panel.verdicts == (VERDICT_BIG_NEAR | VERDICT_BACKUP) && panel.owed == OWED_BACKUP);
   char text[CLIENT_JSON_MAX + 1];
   clientText(panel, text, sizeof(text));
-  CHECK_TEXT(text, "[2,0,0,1796630400,64,80,70,75,1,12,0,0,0,"
+  CHECK_TEXT(text, "[2,0,0,1796630400,64,0,80,70,75,1,12,0,0,0,0,0,0,0,0,1796630400,"
                    "1796371200,1440,600,192,549,0,0,\"\",141,"
                    "1796457600,1440,600,192,549,555,300,\"................0123456789876543210.............\",141,"
                    "1796544000,1440,600,192,549,555,75,\"..............299997555555555555552.............\",0,"
@@ -2232,9 +2303,11 @@ static void testBatteryFile() {
   CHECK(samePanel(read, panel));
   CHECK(isSettings(read.settings(), 70, 75, BATTERY_TYPE_AGM, 12) && read.strip.at(0).useWh == 141);
   CHECK(read.strip.at(2).useWh == 0 && read.status() == STATUS_BACKUP);
+  CHECK(read.alertAt(alertKind(OWED_BACKUP)) == dayEnd(3));  // the day that began it
 
   // Version 1: no battery and no use.
-  CHECK(readClientText("[1,829,0,1796371260,1,1796284800,1440,829,192,549,1796371200,1440,266,203,121]", &read));
+  CHECK(readClientText("[1,829,0,1796371260,1,1796371200,1796284800,1440,829,192,549,1796371200,1440,266,203,121]",
+                       &read));
   CHECK(isSettings(read.settings(), 0, 0, 0, 0) && read.strip.at(0).useWh == 0 && read.strip.at(1).useWh == 0);
   // Version 2 as it was before the battery's figures, which was never released: not read, with
   // no day, ...
@@ -2242,14 +2315,14 @@ static void testBatteryFile() {
   CHECK(!readClientText("[2,0,0,1796371260,0,0,70,1796371200,1440,600,192,549,555,300,"
                         "\"................0123456789876543210.............\"]",
                         &read));
-  // ... and with three days, whose numbers come to as many as two days of this version.
+  // ... and with five days, whose numbers come to as many as three days of this version.
   {
     JsonDocument doc;
     JsonArray arr = doc.to<JsonArray>();
     arr.add(2);
     for (int i = 0; i < 5; ++i) arr.add(0);
     arr.add(70);
-    for (int day = 0; day < 3; ++day) {
+    for (int day = 0; day < 5; ++day) {
       arr.add(dayEnd(day));
       arr.add(1440);
       arr.add(600);
@@ -2259,27 +2332,30 @@ static void testBatteryFile() {
       arr.add(300);
       arr.add(kHillProfile);
     }
-    CHECK(arr.size() == CLIENT_HEAD + 2 * CLIENT_PER_DAY);
+    CHECK(arr.size() == CLIENT_HEAD + 3 * CLIENT_PER_DAY);
     CHECK(!readClient(doc.as<JsonArrayConst>(), &read) && empty(read));
   }
 
   // The head's battery figures.
   const char *const kHeads[] = {
-      "2,0,0,1796371260,0,0,70,75,1,12,0,0,0",       // the field's figures, with nothing said
-      "2,0,0,1796371260,0,0,0,5000,8,24,0,0,0",      // the largest
-      "2,0,0,1796371260,0,0,0,0,0,0,0,0,0",          // none
-      "2,0,0,1796371260,0,0,0,75,7,0,0,0,0",         // LiPo, with no voltage
-      "2,0,0,1796371260,16,8,70,150,1,12,0,0,0",     // too big, and its alert owed
-      "2,0,0,1796371260,0,16,70,75,1,12,0,0,0",      // the note
-      "2,0,0,1796371260,0,16,140,75,2,24,0,0,0",     // ... of a flooded battery at 24 V
-      "2,0,0,1796371260,32,32,0,0,1,12,0,0,0",       // the margin needs neither label nor capacity
-      "2,0,0,1796371260,32,32,0,0,8,24,0,0,0",       // ... of a battery of custom thresholds
-      "2,0,0,1796371260,32,32,0,0,5,12,0,0,0",       // ... of lithium
-      "2,0,0,1796371260,64,64,0,75,6,12,0,0,0",      // the backup needs a capacity
-      "2,0,0,1796371260,112,104,70,150,1,12,0,0,0",  // too big, the margin and the backup, owed
-      "2,0,0,1796371260,0,69,70,150,1,12,0,0,0",     // weak and shade, too big and the backup
-      "2,0,0,1796371260,0,70,70,75,1,12,0,0,0",      // too small, the backup and shade
-      "2,0,0,1796371260,0,96,70,75,3,12,0,0,0",      // the margin and the backup of GEL
+      "2,0,0,1796371260,0,0,0,70,75,1,12,0,0,0,0,0,0,0,0,0",       // the field's figures, with nothing said
+      "2,0,0,1796371260,0,0,0,0,5000,8,24,0,0,0,0,0,0,0,0,0",      // the largest
+      "2,0,0,1796371260,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0",          // none
+      "2,0,0,1796371260,0,0,0,0,75,7,0,0,0,0,0,0,0,0,0,0",         // LiPo, with no voltage
+      "2,0,0,1796371260,16,0,8,70,150,1,12,0,0,0,0,0,0,1796371200,0,0",     // too big, and its alert owed
+      "2,0,0,1796371260,0,0,16,70,75,1,12,0,0,0,0,0,0,0,0,0",      // the note
+      "2,0,0,1796371260,0,0,16,140,75,2,24,0,0,0,0,0,0,0,0,0",     // ... of a flooded battery at 24 V
+      // The margin needs neither label nor capacity, of a battery of custom thresholds and of lithium too.
+      "2,0,0,1796371260,32,0,32,0,0,1,12,0,0,0,0,0,0,0,1796371200,0",
+      "2,0,0,1796371260,32,0,32,0,0,8,24,0,0,0,0,0,0,0,1796371200,0",
+      "2,0,0,1796371260,32,0,32,0,0,5,12,0,0,0,0,0,0,0,1796371200,0",
+      "2,0,0,1796371260,64,0,64,0,75,6,12,0,0,0,0,0,0,0,0,1796371200",  // the backup needs a capacity
+      // Too big, the margin and the backup, owed; weak and shade, too big and the backup; too small, the
+      // backup and shade; the margin and the backup of GEL.
+      "2,0,0,1796371260,112,0,104,70,150,1,12,0,0,0,0,0,0,1796371200,1796371200,1796371200",
+      "2,0,0,1796371260,0,0,69,70,150,1,12,0,0,0,1796371200,0,1796371200,0,0,1796371200",
+      "2,0,0,1796371260,0,0,70,70,75,1,12,0,0,0,0,1796371200,1796371200,0,0,1796371200",
+      "2,0,0,1796371260,0,0,96,70,75,3,12,0,0,0,0,0,0,0,1796371200,1796371200",
   };
   for (size_t i = 0; i < sizeof(kHeads) / sizeof(kHeads[0]); ++i) {
     const bool taken = readHeadAndDay(kHeads[i], nullptr, &read);
@@ -2290,58 +2366,58 @@ static void testBatteryFile() {
   }
   const char *const kBadHeads[] = {
       // The capacity: a whole number of Ah up to 5000.
-      "2,0,0,1796371260,0,0,70,5001,1,12,0,0,0",
-      "2,0,0,1796371260,0,0,70,65535,1,12,0,0,0",
-      "2,0,0,1796371260,0,0,70,65536,1,12,0,0,0",
-      "2,0,0,1796371260,0,0,70,-1,1,12,0,0,0",
-      "2,0,0,1796371260,0,0,70,75.5,1,12,0,0,0",
-      "2,0,0,1796371260,0,0,70,\"75\",1,12,0,0,0",
-      "2,0,0,1796371260,0,0,70,null,1,12,0,0,0",
+      "2,0,0,1796371260,0,0,0,70,5001,1,12,0,0,0,0,0,0,0,0,0",
+      "2,0,0,1796371260,0,0,0,70,65535,1,12,0,0,0,0,0,0,0,0,0",
+      "2,0,0,1796371260,0,0,0,70,65536,1,12,0,0,0,0,0,0,0,0,0",
+      "2,0,0,1796371260,0,0,0,70,-1,1,12,0,0,0,0,0,0,0,0,0",
+      "2,0,0,1796371260,0,0,0,70,75.5,1,12,0,0,0,0,0,0,0,0,0",
+      "2,0,0,1796371260,0,0,0,70,\"75\",1,12,0,0,0,0,0,0,0,0,0",
+      "2,0,0,1796371260,0,0,0,70,null,1,12,0,0,0,0,0,0,0,0,0",
       // The kind: 0 to 8.
-      "2,0,0,1796371260,0,0,70,75,9,12,0,0,0",
-      "2,0,0,1796371260,0,0,70,75,255,12,0,0,0",
-      "2,0,0,1796371260,0,0,70,75,256,12,0,0,0",
-      "2,0,0,1796371260,0,0,70,75,-1,12,0,0,0",
-      "2,0,0,1796371260,0,0,70,75,1.5,12,0,0,0",
-      "2,0,0,1796371260,0,0,70,75,null,12,0,0,0",
+      "2,0,0,1796371260,0,0,0,70,75,9,12,0,0,0,0,0,0,0,0,0",
+      "2,0,0,1796371260,0,0,0,70,75,255,12,0,0,0,0,0,0,0,0,0",
+      "2,0,0,1796371260,0,0,0,70,75,256,12,0,0,0,0,0,0,0,0,0",
+      "2,0,0,1796371260,0,0,0,70,75,-1,12,0,0,0,0,0,0,0,0,0",
+      "2,0,0,1796371260,0,0,0,70,75,1.5,12,0,0,0,0,0,0,0,0,0",
+      "2,0,0,1796371260,0,0,0,70,75,null,12,0,0,0,0,0,0,0,0,0",
       // The voltage: 0, 12 or 24.
-      "2,0,0,1796371260,0,0,70,75,1,6,0,0,0",
-      "2,0,0,1796371260,0,0,70,75,1,36,0,0,0",
-      "2,0,0,1796371260,0,0,70,75,1,256,0,0,0",
-      "2,0,0,1796371260,0,0,70,75,1,-12,0,0,0",
-      "2,0,0,1796371260,0,0,70,75,1,12.5,0,0,0",
-      "2,0,0,1796371260,0,0,70,75,1,\"12\",0,0,0",
-      "2,0,0,1796371260,0,0,70,75,1,null,0,0,0",
+      "2,0,0,1796371260,0,0,0,70,75,1,6,0,0,0,0,0,0,0,0,0",
+      "2,0,0,1796371260,0,0,0,70,75,1,36,0,0,0,0,0,0,0,0,0",
+      "2,0,0,1796371260,0,0,0,70,75,1,256,0,0,0,0,0,0,0,0,0",
+      "2,0,0,1796371260,0,0,0,70,75,1,-12,0,0,0,0,0,0,0,0,0",
+      "2,0,0,1796371260,0,0,0,70,75,1,12.5,0,0,0,0,0,0,0,0,0",
+      "2,0,0,1796371260,0,0,0,70,75,1,\"12\",0,0,0,0,0,0,0,0,0",
+      "2,0,0,1796371260,0,0,0,70,75,1,null,0,0,0,0,0,0,0,0,0",
       // An alert of the battery owed only while it is said.
-      "2,0,0,1796371260,16,0,70,150,1,12,0,0,0",
-      "2,0,0,1796371260,16,16,70,75,1,12,0,0,0",
-      "2,0,0,1796371260,32,0,0,0,1,12,0,0,0",
-      "2,0,0,1796371260,64,0,0,75,1,12,0,0,0",
-      "2,0,0,1796371260,64,32,0,75,1,12,0,0,0",
+      "2,0,0,1796371260,16,0,0,70,150,1,12,0,0,0,0,0,0,0,0,0",
+      "2,0,0,1796371260,16,0,16,70,75,1,12,0,0,0,0,0,0,0,0,0",
+      "2,0,0,1796371260,32,0,0,0,0,1,12,0,0,0,0,0,0,0,0,0",
+      "2,0,0,1796371260,64,0,0,0,75,1,12,0,0,0,0,0,0,0,0,0",
+      "2,0,0,1796371260,64,0,32,0,75,1,12,0,0,0,0,0,0,0,1796371200,0",
       // Too big and the note are never both said, and neither of a battery without a rate.
-      "2,0,0,1796371260,0,24,70,150,1,12,0,0,0",
-      "2,0,0,1796371260,0,8,0,150,1,12,0,0,0",
-      "2,0,0,1796371260,0,8,70,0,1,12,0,0,0",
-      "2,0,0,1796371260,0,8,70,150,5,12,0,0,0",
-      "2,0,0,1796371260,0,8,70,150,8,12,0,0,0",
-      "2,0,0,1796371260,0,8,70,150,1,0,0,0,0",
-      "2,0,0,1796371260,0,16,0,75,1,12,0,0,0",
-      "2,0,0,1796371260,0,16,70,75,6,12,0,0,0",
-      "2,0,0,1796371260,0,16,70,75,0,12,0,0,0",
+      "2,0,0,1796371260,0,0,24,70,150,1,12,0,0,0,0,0,0,1796371200,0,0",
+      "2,0,0,1796371260,0,0,8,0,150,1,12,0,0,0,0,0,0,1796371200,0,0",
+      "2,0,0,1796371260,0,0,8,70,0,1,12,0,0,0,0,0,0,1796371200,0,0",
+      "2,0,0,1796371260,0,0,8,70,150,5,12,0,0,0,0,0,0,1796371200,0,0",
+      "2,0,0,1796371260,0,0,8,70,150,8,12,0,0,0,0,0,0,1796371200,0,0",
+      "2,0,0,1796371260,0,0,8,70,150,1,0,0,0,0,0,0,0,1796371200,0,0",
+      "2,0,0,1796371260,0,0,16,0,75,1,12,0,0,0,0,0,0,0,0,0",
+      "2,0,0,1796371260,0,0,16,70,75,6,12,0,0,0,0,0,0,0,0,0",
+      "2,0,0,1796371260,0,0,16,70,75,0,12,0,0,0,0,0,0,0,0,0",
       // The margin never with too small.
-      "2,0,0,1796371260,0,34,70,0,1,12,0,0,0",
+      "2,0,0,1796371260,0,0,34,70,0,1,12,0,0,0,0,1796371200,0,0,1796371200,0",
       // The margin and the backup only of a battery with rules, the backup only with a capacity.
-      "2,0,0,1796371260,0,32,0,0,0,12,0,0,0",
-      "2,0,0,1796371260,0,32,0,0,7,12,0,0,0",
-      "2,0,0,1796371260,0,32,0,0,1,0,0,0,0",
-      "2,0,0,1796371260,0,64,0,75,0,12,0,0,0",
-      "2,0,0,1796371260,0,64,0,75,7,12,0,0,0",
-      "2,0,0,1796371260,0,64,0,75,1,0,0,0,0",
-      "2,0,0,1796371260,0,64,0,0,1,12,0,0,0",
+      "2,0,0,1796371260,0,0,32,0,0,0,12,0,0,0,0,0,0,0,1796371200,0",
+      "2,0,0,1796371260,0,0,32,0,0,7,12,0,0,0,0,0,0,0,1796371200,0",
+      "2,0,0,1796371260,0,0,32,0,0,1,0,0,0,0,0,0,0,0,1796371200,0",
+      "2,0,0,1796371260,0,0,64,0,75,0,12,0,0,0,0,0,0,0,0,1796371200",
+      "2,0,0,1796371260,0,0,64,0,75,7,12,0,0,0,0,0,0,0,0,1796371200",
+      "2,0,0,1796371260,0,0,64,0,75,1,0,0,0,0,0,0,0,0,0,1796371200",
+      "2,0,0,1796371260,0,0,64,0,0,1,12,0,0,0,0,0,0,0,0,1796371200",
       // Bits this version does not know.
-      "2,0,0,1796371260,128,0,70,75,1,12,0,0,0",
-      "2,0,0,1796371260,0,128,70,75,1,12,0,0,0",
-      "2,0,0,1796371260,0,127,70,150,1,12,0,0,0",
+      "2,0,0,1796371260,128,0,0,70,75,1,12,0,0,0,0,0,0,0,0,0",
+      "2,0,0,1796371260,0,0,128,70,75,1,12,0,0,0,0,0,0,0,0,0",
+      "2,0,0,1796371260,0,0,127,70,150,1,12,0,0,0,1796371200,1796371200,1796371200,1796371200,1796371200,1796371200",
   };
   for (size_t i = 0; i < sizeof(kBadHeads) / sizeof(kBadHeads[0]); ++i) {
     const bool taken = readHeadAndDay(kBadHeads[i], nullptr, &read);
@@ -2369,7 +2445,7 @@ static void testBatteryFile() {
     CHECK(empty(read));
   }
   // The longest array: the widest of each figure (testSizes()), within CLIENT_JSON_MAX.
-  CHECK(CLIENT_JSON_MAX == 1536 && CLIENT_LINE_MAX == 1600);
+  CHECK(CLIENT_JSON_MAX == 1616 && CLIENT_LINE_MAX == 1664);
 }
 
 // ---------------------------------------------------------------------------------------------

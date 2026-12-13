@@ -3836,8 +3836,10 @@ static void testSizes() {
   panel.usualSunMin = 1440;
   panel.darkHours = 65535;
   panel.saidAt = 4294967295UL;
+  panel.dropAt = 4294967295UL;
   panel.owed = OWED_ALL;
   panel.verdicts = VERDICT_ALL;
+  for (uint8_t k = 0; k + 1U < ALERT_KINDS; ++k) panel.verdictAt[k] = 4294967295UL;
   panel.labelW = 65535;
   panel.batteryAh = BATTERY_AH_MAX;
   panel.batteryType = BATTERY_TYPE_CUSTOM;
@@ -3858,13 +3860,13 @@ static void testSizes() {
   }
   JsonDocument clientDoc;
   writeClient(panel, clientDoc.to<JsonArray>());
-  CHECK(measureJson(clientDoc) == 1534);
+  CHECK(measureJson(clientDoc) == 1611);
   CHECK(measureJson(clientDoc) <= CLIENT_JSON_MAX);
   // The header's rule: the widest + 1, rounded up to 16.
   CHECK(CLIENT_JSON_MAX == (measureJson(clientDoc) + 1 + 15) / 16 * 16);
-  // 44 bytes a day, and 652 for a client.
+  // 44 bytes a day, and 680 for a client.
   CHECK(sizeof(DayMark) == 44);
-  CHECK(sizeof(ClientPanel) == 652);
+  CHECK(sizeof(ClientPanel) == 680);
   // 100 bytes for what waits for the file, and 40 of them at the most: the READMEs say the 40.
   CHECK(ARRIVALS_MAX == 40);
   CHECK(sizeof(Arrival) == 100);
@@ -4620,6 +4622,7 @@ static void testLateAndRepeatedDays() {
   CHECK(fifth.strip.usualSunMin() == 0);
   CHECK(addDay(fifth, 1, 829) == CHANGE_DROP_BEGAN);
   CHECK(fifth.usualSunMin == 829 && fifth.owed == OWED_DROP && fifth.saidAt == dayEnd(6));
+  CHECK(fifth.dropAt == dayEnd(1));
 
   // A report handled a second time is not looked at again: its day is held, and it begins or
   // ends nothing, as it did not the first time. So also right after its day ended a dropping
@@ -4632,14 +4635,14 @@ static void testLateAndRepeatedDays() {
   memset(&twice, 0, sizeof(twice));
   for (int day = 0; day < 7; ++day) addDay(twice, day, 300);
   addDay(twice, 7, 100);
-  CHECK(addDay(twice, 8, 100) == CHANGE_DROP_BEGAN && twice.usualSunMin == 300);
+  CHECK(addDay(twice, 8, 100) == CHANGE_DROP_BEGAN && twice.usualSunMin == 300 && twice.dropAt == dayEnd(8));
   for (int day = 11; day <= 20; day += 3) CHECK(addDay(twice, day, 829) == 0);
   CHECK(addDay(twice, 23, 400) == 0);
   CHECK(addDay(twice, 24, 400) == CHANGE_DROP_ENDED);
   CHECK(twice.strip.usualSunMin() == 829);
   CHECK(addDay(twice, 24, 400) == 0);
-  CHECK(twice.usualSunMin == 0 && twice.owed == 0 && twice.status() == STATUS_OK);
-  CHECK(addDay(twice, 25, 400) == CHANGE_DROP_BEGAN && twice.usualSunMin == 829);
+  CHECK(twice.usualSunMin == 0 && twice.dropAt == 0 && twice.owed == 0 && twice.status() == STATUS_OK);
+  CHECK(addDay(twice, 25, 400) == CHANGE_DROP_BEGAN && twice.usualSunMin == 829 && twice.dropAt == dayEnd(25));
 
   // What a late day says of the alarm is not taken, whatever the panel holds: also not by one
   // whose line in the file says less than its days do (no line that the server writes does, and
@@ -4653,6 +4656,7 @@ static void testLateAndRepeatedDays() {
     line.add(0);
     line.add(dayEnd(1));  // said at day 1's end ...
     line.add(0);
+    line.add(0);  // not dropping out
     if (version == CLIENT_VERSION) {
       line.add(0);  // no verdict
       line.add(0);  // no label
@@ -4662,6 +4666,7 @@ static void testLateAndRepeatedDays() {
       line.add(0);  // no rise of the rated power
       line.add(0);  // no half hours that hold shade, and no shoulder of theirs
       line.add(0);
+      for (uint8_t k = 0; k + 1U < ALERT_KINDS; ++k) line.add(0);  // no verdict began
     }
     line.add(dayEnd(3));  // ... and a day that ended two days after it
     line.add(1440);
@@ -4699,21 +4704,25 @@ static void testOwedAlert() {
   CHECK(panel.owed == 0);                       // one short day owes nothing
   CHECK(addDay(panel, 8, 266) == CHANGE_DROP_BEGAN);
   CHECK(panel.owed == OWED_DROP);
+  // The day that began it is kept while it lasts (the alert's email id is made of it).
+  CHECK(panel.dropAt == dayEnd(8));
   // It stays owed over the days that follow, and over the same report a second time, ...
   CHECK(addDay(panel, 9, 266) == 0);
   CHECK(addDay(panel, 9, 266) == 0);
-  CHECK(panel.owed == OWED_DROP);
+  CHECK(panel.owed == OWED_DROP && panel.dropAt == dayEnd(8));
   // ... and over the file.
   char line[CLIENT_LINE_MAX + 1];
   CHECK(writeClientLine("dev:1", panel, line, sizeof(line)) > 0);
   char head[64];
-  snprintf(head, sizeof(head), "{\"c\":\"dev:1\",\"pd\":[2,829,0,%lu,1,0,0,", (unsigned long)dayEnd(9));
+  snprintf(head, sizeof(head), "{\"c\":\"dev:1\",\"pd\":[2,829,0,%lu,1,%lu,0,0,", (unsigned long)dayEnd(9),
+           (unsigned long)dayEnd(8));
   CHECK(strncmp(line, head, strlen(head)) == 0);
   char uid[CLIENT_ID_MAX + 1];
   ClientPanel read;
   memset(&read, 0, sizeof(read));
   CHECK(readClientLine(line, uid, sizeof(uid), &read));
   CHECK(read.owed == OWED_DROP && read.usualSunMin == 829 && read.status() == STATUS_DROPPING);
+  CHECK(read.dropAt == dayEnd(8));
   // Telling something else leaves it owed; telling it does not.
   panel.told(0);
   CHECK(panel.owed == OWED_DROP);
@@ -4722,7 +4731,7 @@ static void testOwedAlert() {
   panel.told(OWED_DROP);
   CHECK(panel.owed == 0);
   CHECK(panel.status() == STATUS_DROPPING);     // what is said of the panel stays
-  CHECK(panel.usualSunMin == 829);
+  CHECK(panel.usualSunMin == 829 && panel.dropAt == dayEnd(8));
   // Once told it is not owed again while the dropping out lasts: not by more short days, not by
   // a day a second time, and not by a day that arrives late.
   CHECK(addDay(panel, 11, 266) == 0);
@@ -4731,23 +4740,23 @@ static void testOwedAlert() {
   CHECK(panel.owed == 0);
   CHECK(writeClientLine("dev:1", panel, line, sizeof(line)) > 0);
   CHECK(readClientLine(line, uid, sizeof(uid), &read));
-  CHECK(read.owed == 0 && read.usualSunMin == 829);
-  // It ends, and begins again: owed again.
+  CHECK(read.owed == 0 && read.usualSunMin == 829 && read.dropAt == dayEnd(8));
+  // It ends, and begins again: owed again, with the day that began it now.
   CHECK(addDay(panel, 12, 829) == 0);
   CHECK(addDay(panel, 13, 829) == CHANGE_DROP_ENDED);
-  CHECK(panel.owed == 0);
+  CHECK(panel.owed == 0 && panel.dropAt == 0);
   for (int day = 14; day < 30; ++day) addDay(panel, day, 829);
   CHECK(panel.owed == 0);
   CHECK(addDay(panel, 30, 200) == 0);
   CHECK(addDay(panel, 31, 200) == CHANGE_DROP_BEGAN);
-  CHECK(panel.owed == OWED_DROP);
+  CHECK(panel.owed == OWED_DROP && panel.dropAt == dayEnd(31));
 
   // A dropping out that ends before its alert could be told owes nothing any more: there is
   // nothing left to say.
   CHECK(addDay(panel, 32, 829) == 0);
   CHECK(panel.owed == OWED_DROP);               // one good day does not end it
   CHECK(addDay(panel, 33, 829) == CHANGE_DROP_ENDED);
-  CHECK(panel.owed == 0);
+  CHECK(panel.owed == 0 && panel.dropAt == 0);
   CHECK(panel.status() == STATUS_OK);
 
   // A day that is not kept changes nothing that is owed.
@@ -4757,10 +4766,10 @@ static void testOwedAlert() {
   addDay(old, 27, 266);
   CHECK(addDay(old, 28, 266) == CHANGE_DROP_BEGAN);
   for (int day = 29; day < 34; ++day) addDay(old, day, 266);
-  CHECK(old.strip.size() == STRIP_DAYS && old.owed == OWED_DROP);
+  CHECK(old.strip.size() == STRIP_DAYS && old.owed == OWED_DROP && old.dropAt == dayEnd(28));
   uint16_t changes = 0xFFFF;
   CHECK(!old.addDay(markOf(dayEnd(1), 1440, 829), 0, &changes));
-  CHECK(changes == 0 && old.owed == OWED_DROP);
+  CHECK(changes == 0 && old.owed == OWED_DROP && old.dropAt == dayEnd(28));
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -4822,11 +4831,11 @@ static void testSay() {
 // ---------------------------------------------------------------------------------------------
 
 static bool samePanel(const ClientPanel &a, const ClientPanel &b) {
-  if (a.saidAt != b.saidAt || a.darkHours != b.darkHours || a.usualSunMin != b.usualSunMin || a.owed != b.owed ||
-      a.verdicts != b.verdicts || a.labelW != b.labelW || a.batteryAh != b.batteryAh ||
-      a.batteryType != b.batteryType || a.nominalV != b.nominalV || a.raisedAt != b.raisedAt ||
-      a.shadeKept() != b.shadeKept() || memcmp(a.shadeShoulders, b.shadeShoulders, sizeof(a.shadeShoulders)) != 0 ||
-      a.strip.size() != b.strip.size()) {
+  if (a.saidAt != b.saidAt || a.darkHours != b.darkHours || a.usualSunMin != b.usualSunMin || a.dropAt != b.dropAt ||
+      a.owed != b.owed || a.verdicts != b.verdicts || memcmp(a.verdictAt, b.verdictAt, sizeof(a.verdictAt)) != 0 ||
+      a.labelW != b.labelW || a.batteryAh != b.batteryAh || a.batteryType != b.batteryType ||
+      a.nominalV != b.nominalV || a.raisedAt != b.raisedAt || a.shadeKept() != b.shadeKept() ||
+      memcmp(a.shadeShoulders, b.shadeShoulders, sizeof(a.shadeShoulders)) != 0 || a.strip.size() != b.strip.size()) {
     return false;
   }
   for (uint8_t i = 0; i < a.strip.size(); ++i) {
@@ -4865,13 +4874,13 @@ static void testClientRoundTrip() {
   CHECK(read.status() == STATUS_NO_SUN);
   CHECK(read.usualSunMin == panel.usualSunMin && read.usualSunMin > 0);
 
-  // An empty panel: thirteen numbers, and it reads back empty.
+  // An empty panel: twenty numbers, and it reads back empty.
   ClientPanel none;
   memset(&none, 0, sizeof(none));
   JsonDocument noneDoc;
   writeClient(none, noneDoc.to<JsonArray>());
   serializeJson(noneDoc, text, sizeof(text));
-  CHECK_TEXT(text, "[2,0,0,0,0,0,0,0,0,0,0,0,0]");
+  CHECK_TEXT(text, "[2,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]");
   CHECK(readClient(noneDoc.as<JsonArrayConst>(), &read));
   CHECK(empty(read));
   CHECK(read.status() == STATUS_NONE);
@@ -4887,43 +4896,60 @@ static bool readClientText(const char *json, ClientPanel *panel) {
 
 static void testClientRejects() {
   ClientPanel panel;
-  CHECK(readClientText("[1,829,0,1796371260,0,1796284800,1440,829,192,549,1796371200,1440,266,203,121]", &panel));
+  CHECK(readClientText("[1,829,0,1796371260,0,1796371200,1796284800,1440,829,192,549,1796371200,1440,266,203,121]",
+                       &panel));
   CHECK(panel.strip.size() == 2);
-  CHECK(panel.usualSunMin == 829);
+  CHECK(panel.usualSunMin == 829 && panel.dropAt == 1796371200UL);
   CHECK(panel.owed == 0);
   // The same with its alert still owed.
-  CHECK(readClientText("[1,829,0,1796371260,1,1796284800,1440,829,192,549,1796371200,1440,266,203,121]", &panel));
+  CHECK(readClientText("[1,829,0,1796371260,1,1796371200,1796284800,1440,829,192,549,1796371200,1440,266,203,121]",
+                       &panel));
   CHECK(panel.strip.size() == 2 && panel.usualSunMin == 829 && panel.owed == OWED_DROP);
+  CHECK(panel.dropAt == 1796371200UL);
+  // The day that began the dropping out may be one that the strip no longer holds.
+  CHECK(readClientText("[1,829,0,1796371260,0,4294967295,1796284800,1440,829,192,549]", &panel));
+  CHECK(panel.dropAt == 4294967295UL);
   const char *const kBad[] = {
       "[]",
-      "[1,0,0,0]",
-      "[2,0,0,0,0]",
-      "[0,0,0,0,0]",
-      "[\"1\",0,0,0,0]",
-      "[1,-1,0,0,0]",
-      "[1,0,70000,0,0]",
-      "[1,0,0,-5,0]",
+      "[1,0,0,0,0]",
+      "[2,0,0,0,0,0]",
+      "[0,0,0,0,0,0]",
+      "[\"1\",0,0,0,0,0]",
+      "[1,-1,0,0,0,0]",
+      "[1,0,70000,0,0,0]",
+      "[1,0,0,-5,0,0]",
       // What is owed: a number, of the alerts this version knows, and the one for dropping out
       // only for a panel that drops out.
-      "[1,0,0,0,-1]",
-      "[1,0,0,0,\"1\"]",
-      "[1,0,0,0,1.5]",
-      "[1,0,0,0,256]",
-      "[1,829,0,0,2,1796284800,1440,829,192,549]",
-      "[1,829,0,0,3,1796284800,1440,829,192,549]",
-      "[1,0,0,0,1]",
-      "[1,0,0,0,1,1796284800,1440,829,192,549]",
-      "[1,0,0,0,0,1796284800,1440,829,192]",
-      "[1,0,0,0,0,1796284800,1440,829,192,549,1796371200]",
-      "[1,0,0,0,0,1796284800,1440,1441,192,549]",
-      "[1,0,0,0,0,1796284800,1440,829,2001,549]",
-      "[1,0,0,0,0,1796284800,1440,829,192,70000]",
-      "[1,0,0,0,0,1796284800,1440,829,192.5,549]",
-      "[1,0,0,0,0,0,1440,829,192,549]",
-      "[1,0,0,0,0,1796371200,1440,829,192,549,1796284800,1440,829,192,549]",
-      "[1,0,0,0,0,1796284800,1440,829,192,549,1796284800,1440,829,192,549]",
-      // The layout before what is owed was kept: a day's five numbers after four, not five.
+      "[1,0,0,0,-1,0]",
+      "[1,0,0,0,\"1\",0]",
+      "[1,0,0,0,1.5,0]",
+      "[1,0,0,0,256,0]",
+      "[1,829,0,0,2,1796284800,1796284800,1440,829,192,549]",
+      "[1,829,0,0,3,1796284800,1796284800,1440,829,192,549]",
+      "[1,0,0,0,1,0]",
+      "[1,0,0,0,1,0,1796284800,1440,829,192,549]",
+      // The day that began the dropping out: a time, for a panel that drops out, and for no other.
+      "[1,0,0,0,0,1796284800,1796284800,1440,829,192,549]",
+      "[1,829,0,0,0,0,1796284800,1440,829,192,549]",
+      "[1,829,0,0,1,0,1796284800,1440,829,192,549]",
+      "[1,829,0,0,0,-1,1796284800,1440,829,192,549]",
+      "[1,829,0,0,0,\"1796284800\",1796284800,1440,829,192,549]",
+      "[1,829,0,0,0,1796284800.5,1796284800,1440,829,192,549]",
+      "[1,829,0,0,0,4294967296,1796284800,1440,829,192,549]",
+      "[1,0,0,0,0,0,1796284800,1440,829,192]",
+      "[1,0,0,0,0,0,1796284800,1440,829,192,549,1796371200]",
+      "[1,0,0,0,0,0,1796284800,1440,1441,192,549]",
+      "[1,0,0,0,0,0,1796284800,1440,829,2001,549]",
+      "[1,0,0,0,0,0,1796284800,1440,829,192,70000]",
+      "[1,0,0,0,0,0,1796284800,1440,829,192.5,549]",
+      "[1,0,0,0,0,0,0,1440,829,192,549]",
+      "[1,0,0,0,0,0,1796371200,1440,829,192,549,1796284800,1440,829,192,549]",
+      "[1,0,0,0,0,0,1796284800,1440,829,192,549,1796284800,1440,829,192,549]",
+      // The layouts before: before what is owed was kept, a day's five numbers after four; before
+      // the day that began the dropping out was kept, after five. Not six: neither is read.
       "[1,829,0,1796371260,1796284800,1440,829,192,549,1796371200,1440,266,203,121]",
+      "[1,829,0,1796371260,0,1796284800,1440,829,192,549,1796371200,1440,266,203,121]",
+      "[1,0,0,1796371260,0,1796284800,1440,829,192,549]",
       "{\"ver\":1}",
       "7",
   };
@@ -4934,12 +4960,13 @@ static void testClientRejects() {
     if (taken) {
       printf("  taken: %s\n", kBad[i]);
     }
-    CHECK(empty(panel) && panel.usualSunMin == 0 && panel.owed == 0);
+    CHECK(empty(panel) && panel.usualSunMin == 0 && panel.dropAt == 0 && panel.owed == 0);
   }
   // Fifteen days are one too many.
   JsonDocument doc;
   JsonArray arr = doc.to<JsonArray>();
   arr.add(1);
+  arr.add(0);
   arr.add(0);
   arr.add(0);
   arr.add(0);
@@ -4966,10 +4993,15 @@ static ClientPanel widestPanel() {
   panel.usualSunMin = 1440;
   panel.darkHours = 65535;
   panel.saidAt = 4294967295UL;
+  panel.dropAt = 4294967295UL;
   // As much as can be said and owed at once, in the most digits: weak and too small are never
-  // both said, nor too big and on the big side, and the margin is never said with too small.
+  // both said, nor too big and on the big side, and the margin is never said with too small or
+  // weak. A verdict with an alert keeps the day that began it while it is said.
   panel.owed = OWED_DROP | OWED_SHADE | OWED_BIG | OWED_MARGIN | OWED_BACKUP;
   panel.verdicts = VERDICT_SHADE | VERDICT_BIG | VERDICT_MARGIN | VERDICT_BACKUP;
+  for (uint8_t kind = 1; kind < ALERT_KINDS; ++kind) {
+    if ((panel.verdicts & VERDICT_OF_ALERT[kind]) != 0) panel.verdictAt[kind - 1] = 4294967295UL;
+  }
   panel.labelW = 65535;
   panel.batteryAh = BATTERY_AH_MAX;
   panel.batteryType = BATTERY_TYPE_AGM;
@@ -5030,8 +5062,8 @@ static void testClientLine() {
   memset(&said, 0, sizeof(said));
   said.say(1796371260UL, 27);
   length = writeClientLine("dev:1", said, line, sizeof(line));
-  CHECK_TEXT(line, "{\"c\":\"dev:1\",\"pd\":[2,0,27,1796371260,0,0,0,0,0,0,0,0,0]}\n");
-  CHECK(length == 57);
+  CHECK_TEXT(line, "{\"c\":\"dev:1\",\"pd\":[2,0,27,1796371260,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}\n");
+  CHECK(length == 71);
   CHECK(readClientLine(line, uid, sizeof(uid), &read));
   CHECK_TEXT(uid, "dev:1");
   CHECK(samePanel(read, said));
@@ -5040,7 +5072,7 @@ static void testClientLine() {
   CHECK(strlen(kLongestId) == CLIENT_ID_MAX);
   const ClientPanel widest = widestPanel();
   length = writeClientLine(kLongestId, widest, line, sizeof(line));
-  CHECK(length == 1596);
+  CHECK(length == 1655);
   CHECK(length <= CLIENT_LINE_MAX);
   // The header's rule: the widest + 1, rounded up to 16.
   CHECK(CLIENT_LINE_MAX == (length + 1 + 15) / 16 * 16);
@@ -5074,16 +5106,16 @@ static void testClientLine() {
       "[]",
       "7",
       "{\"c\":\"dev:1\"}",
-      "{\"pd\":[1,0,27,1796371260,0]}",
-      "{\"c\":\"\",\"pd\":[1,0,27,1796371260,0]}",
-      "{\"c\":7,\"pd\":[1,0,27,1796371260,0]}",
-      "{\"c\":\"dev:1\",\"pd\":[1,0,0,0,0]}",
-      "{\"c\":\"dev:1\",\"pd\":[2,0,27,1796371260,0]}",
+      "{\"pd\":[1,0,27,1796371260,0,0]}",
+      "{\"c\":\"\",\"pd\":[1,0,27,1796371260,0,0]}",
+      "{\"c\":7,\"pd\":[1,0,27,1796371260,0,0]}",
+      "{\"c\":\"dev:1\",\"pd\":[1,0,0,0,0,0]}",
+      "{\"c\":\"dev:1\",\"pd\":[2,0,27,1796371260,0,0]}",
       "{\"c\":\"dev:1\",\"pd\":{}}",
       "{\"c\":\"dev:1\",\"pd\":7}",
-      "{\"c\":\"dev:1\",\"pd\":[1,0,27,1796371260,0]",
-      "{\"c\":\"dev:1\",\"pd\":[1,0,27,1796371260,0,1796284800,1440,829,192]}",
-      "{\"c\":\"dev:86000000000000100000000000000000000000000000\",\"pd\":[1,0,27,1796371260,0]}",
+      "{\"c\":\"dev:1\",\"pd\":[1,0,27,1796371260,0,0]",
+      "{\"c\":\"dev:1\",\"pd\":[1,0,27,1796371260,0,0,1796284800,1440,829,192]}",
+      "{\"c\":\"dev:86000000000000100000000000000000000000000000\",\"pd\":[1,0,27,1796371260,0,0]}",
       "not a line of this file",
   };
   for (size_t i = 0; i < sizeof(kBad) / sizeof(kBad[0]); ++i) {
@@ -5101,21 +5133,21 @@ static void testClientLine() {
   // An id that the caller's buffer cannot hold is not cut short.
   char small[6];
   strcpy(small, "small");
-  CHECK(!readClientLine("{\"c\":\"dev:12\",\"pd\":[1,0,27,1796371260,0]}", small, sizeof(small), &read));
+  CHECK(!readClientLine("{\"c\":\"dev:12\",\"pd\":[1,0,27,1796371260,0,0]}", small, sizeof(small), &read));
   CHECK_TEXT(small, "small");
-  CHECK(readClientLine("{\"c\":\"dev:1\",\"pd\":[1,0,27,1796371260,0]}", small, sizeof(small), &read));
+  CHECK(readClientLine("{\"c\":\"dev:1\",\"pd\":[1,0,27,1796371260,0,0]}", small, sizeof(small), &read));
   CHECK_TEXT(small, "dev:1");
   // An id longer than any the server keeps is refused, also when the caller's buffer holds it.
   char wide[64];
   strcpy(wide, "wide");
-  CHECK(!readClientLine("{\"c\":\"dev:86000000000000100000000000000000000000000000\",\"pd\":[1,0,27,1796371260,0]}", wide,
-                        sizeof(wide), &read));
+  CHECK(!readClientLine("{\"c\":\"dev:86000000000000100000000000000000000000000000\",\"pd\":[1,0,27,1796371260,0,0]}",
+                        wide, sizeof(wide), &read));
   CHECK_TEXT(wide, "wide");
-  CHECK(readClientLine("{\"c\":\"dev:8600000000000010000000000000000000000000000\",\"pd\":[1,0,27,1796371260,0]}", wide,
-                       sizeof(wide), &read));
+  CHECK(readClientLine("{\"c\":\"dev:8600000000000010000000000000000000000000000\",\"pd\":[1,0,27,1796371260,0,0]}",
+                       wide, sizeof(wide), &read));
   CHECK_TEXT(wide, kLongestId);
   // An alarm said at no time (which the server does not keep) is still something: it is read.
-  CHECK(readClientLine("{\"c\":\"dev:1\",\"pd\":[1,0,26,0,0]}", wide, sizeof(wide), &read));
+  CHECK(readClientLine("{\"c\":\"dev:1\",\"pd\":[1,0,26,0,0,0]}", wide, sizeof(wide), &read));
   CHECK(read.darkHours == 26 && read.saidAt == 0 && read.status() == STATUS_NO_SUN);
 }
 
@@ -5135,10 +5167,16 @@ static void testEmpty() {
   CHECK(!empty(panel));
   char line[CLIENT_LINE_MAX + 1];
   CHECK(writeClientLine("dev:1", panel, line, sizeof(line)) > 0);
-  CHECK_TEXT(line, "{\"c\":\"dev:1\",\"pd\":[2,0,0,0,0,0,0,0,0,0,0,0,0,1796371200,1440,600,192,549,0,0,\"\",0]}\n");
-  // The usual sun alone, which is only kept while a panel with days drops out, is nothing.
+  CHECK_TEXT(line, "{\"c\":\"dev:1\",\"pd\":[2,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1796371200,1440,600,192,549,0,0,"
+                   "\"\",0]}\n");
+  // The usual sun alone, which is only kept while a panel with days drops out, is nothing, and
+  // so is the day that began the dropping out.
   memset(&panel, 0, sizeof(panel));
   panel.usualSunMin = 829;
+  CHECK(empty(panel));
+  panel.dropAt = dayEnd(8);
+  CHECK(empty(panel));
+  panel.usualSunMin = 0;
   CHECK(empty(panel));
 }
 
@@ -5209,7 +5247,7 @@ static void testClientLines() {
   memset(text + length, 'x', 3000);
   length += 3000;
   text[length++] = '\n';
-  length += (size_t)snprintf(text + length, sizeof(text) - length, "{\"c\":\"dev:3\",\"pd\":[1,0,27,1796371260,0]}");
+  length += (size_t)snprintf(text + length, sizeof(text) - length, "{\"c\":\"dev:3\",\"pd\":[1,0,27,1796371260,0,0]}");
   CHECK(readLines(text, CLIENT_LINE_MAX + 1, &taken) == 2);
   CHECK(taken.count == 3);
   CHECK_TEXT(taken.uid[0], "dev:1");
@@ -5221,18 +5259,18 @@ static void testClientLines() {
   // A line fits a buffer that holds it with its newline and a terminating zero. With a buffer of
   // 64, that is a line of 62 characters: the id below makes it that long, and one more character
   // makes it a line too long, passed over whole, with the line after it still read.
-  const char *const kFits = "{\"c\":\"dev:00000000000000000000001\",\"pd\":[1,0,27,1796371260,0]}\n";
-  const char *const kTooLong = "{\"c\":\"dev:000000000000000000000002\",\"pd\":[1,0,27,1796371260,0]}\n";
+  const char *const kFits = "{\"c\":\"dev:000000000000000000001\",\"pd\":[1,0,27,1796371260,0,0]}\n";
+  const char *const kTooLong = "{\"c\":\"dev:0000000000000000000002\",\"pd\":[1,0,27,1796371260,0,0]}\n";
   CHECK(strlen(kFits) == 63 && strlen(kTooLong) == 64);
-  snprintf(text, sizeof(text), "%s%s%s", kFits, kTooLong, "{\"c\":\"dev:3\",\"pd\":[1,0,27,1796371260,0]}\n");
+  snprintf(text, sizeof(text), "%s%s%s", kFits, kTooLong, "{\"c\":\"dev:3\",\"pd\":[1,0,27,1796371260,0,0]}\n");
   CHECK(readLines(text, 64, &taken) == 1);
   CHECK(taken.count == 2);
-  CHECK_TEXT(taken.uid[0], "dev:00000000000000000000001");
+  CHECK_TEXT(taken.uid[0], "dev:000000000000000000001");
   CHECK_TEXT(taken.uid[1], "dev:3");
   // With a buffer of 65 both fit.
   CHECK(readLines(text, 65, &taken) == 0);
   CHECK(taken.count == 3);
-  CHECK_TEXT(taken.uid[1], "dev:000000000000000000000002");
+  CHECK_TEXT(taken.uid[1], "dev:0000000000000000000002");
   // A line of twice the buffer and more is one line that is not read, not two or three.
   memset(text, 'x', 200);
   snprintf(text + 200, sizeof(text) - 200, "\n%s", kFits);
@@ -5390,7 +5428,7 @@ static void testReadClientLineWithoutMemory() {
   CHECK(samePanel(out, panel));
   // A line that is not one is refused, and not for lack of memory.
   static const char *const kNot[] = {"",   "not a line of this file", "{", "[]", "{\"c\":\"dev:1\"}",
-                                     "{\"pd\":[1,0,0,0,0]}"};
+                                     "{\"pd\":[1,0,0,0,0,0]}"};
   for (const char *bad : kNot) {
     bool noMemory = true;
     CHECK(!readClientLine(bad, uid, sizeof(uid), &out, &noMemory));
@@ -7862,6 +7900,7 @@ static void testAttentionTexts() {
     CHECK(late.usualSunMin == 0 && late.owed == 0);
     CHECK(addDay(late, 7, 266) == CHANGE_DROP_BEGAN);
     CHECK(late.owed == OWED_DROP && !judged(*late.strip.newest()));
+    CHECK(late.dropAt == dayEnd(7));  // the late day began it
     describeDropAlert(late, "Silas", alertText, sizeof(alertText));
     CHECK_TEXT(alertText,
                "Silas: the solar panel is dropping out. On 2 of the last 3 days it showed sun for less than 60% of "
@@ -12771,6 +12810,7 @@ static void testShadeHeldByItsDaysAlone() {
   for (int day = 0; day < 3; ++day) CHECK(addProfileDay(panel, day, kFirstDipSecondHalf, 555, 300, 0) == 0);
   CHECK(addProfileDay(panel, 3, kFirstDipSecondHalf, 555, 300, 0) == CHANGE_SHADE_BEGAN);
   CHECK(panel.shadeKept() == kFirst && panel.shadeShoulders[0] == 305);
+  CHECK(panel.alertAt(alertKind(OWED_SHADE)) == dayEnd(3));
   // Two clear days with both dips: the first still bears shade out, and is all that is kept. The
   // second's two days show it at up to NOTCH_HOLD_PERCENT, and not at NOTCH_PERCENT.
   for (int day = 4; day < 6; ++day) CHECK(addProfileDay(panel, day, kTwoDips, 555, 300, 0) == 0);
@@ -12797,13 +12837,13 @@ static void testShadeHeldByItsDaysAlone() {
              "Silas: the solar panel looks shaded from 14:00 to 15:00 (UTC). At that time it gave half or less of what "
              "it gave before and after, on at least 2 of the last 7 days. Cloud does not keep to the clock: look for a "
              "pole, a tank, a tree or a building in the sun's path.");
-  // The server's file keeps it so: shade said, and no half hours kept and no shoulder (the last two
-  // numbers of the head). readClient() takes the line back, as it takes the array alone.
+  // The server's file keeps it so: shade said, with the day that began it, and no half hours kept
+  // and no shoulder. readClient() takes the line back, as it takes the array alone.
   char line[CLIENT_LINE_MAX + 1];
   CHECK(writeClientLine("dev:860000000000004", panel, line, sizeof(line)) > 0);
-  char head[64];
-  snprintf(head, sizeof(head), "\"pd\":[2,0,0,%lu,%u,%u,0,0,0,0,0,0,0,", (unsigned long)dayEnd(6),
-           (unsigned)OWED_SHADE, (unsigned)VERDICT_SHADE);
+  char head[96];
+  snprintf(head, sizeof(head), "\"pd\":[2,0,0,%lu,%u,0,%u,0,0,0,0,0,0,0,0,0,%lu,0,0,0,", (unsigned long)dayEnd(6),
+           (unsigned)OWED_SHADE, (unsigned)VERDICT_SHADE, (unsigned long)dayEnd(3));
   CHECK(strstr(line, head) != nullptr);
   char uid[CLIENT_ID_MAX + 1];
   ClientPanel read;
@@ -12832,6 +12872,7 @@ static void testShadeHeldByItsDaysAlone() {
   CHECK(shadeSlots(panel.strip, SHADE_END_DAYS, NOTCH_HOLD_PERCENT) == kSecond);
   CHECK(addProfileDay(panel, 18, kHillProfile, 100, 60, 0) == CHANGE_SHADE_ENDED);
   CHECK(panel.verdicts == 0 && panel.owed == 0 && panel.shadeKept() == 0 && panel.strip.at(0).end == dayEnd(5));
+  CHECK(panel.alertAt(alertKind(OWED_SHADE)) == 0);
   CHECK(shadeSlots(panel.strip, 1, NOTCH_HOLD_PERCENT) == kSecond);
   CHECK(addProfileDay(read, 18, kHillProfile, 100, 60, 0) == CHANGE_SHADE_ENDED && samePanel(read, panel));
 }
@@ -12839,7 +12880,7 @@ static void testShadeHeldByItsDaysAlone() {
 // "[head,day]" of version 2, with what is left out (null) as a line has it that is read.
 static bool readHeadAndDay(const char *head, const char *day, ClientPanel *panel) {
   char json[512];
-  snprintf(json, sizeof(json), "[%s,%s]", head != nullptr ? head : "2,0,0,1796371260,0,0,70,0,0,0,0,0,0",
+  snprintf(json, sizeof(json), "[%s,%s]", head != nullptr ? head : "2,0,0,1796371260,0,0,0,70,0,0,0,0,0,0,0,0,0,0,0,0",
            day != nullptr ? day
                           : "1796371200,1440,600,192,549,555,300,"
                             "\"................0123456789876543210.............\",0");
@@ -12859,13 +12900,15 @@ static void testClientFileVersions() {
   panel.strip.add(profileDay(2, makeProfile(cut, '-', 20, "5678999876543210"), 181, 75));
   panel.saidAt = dayEnd(2);
   panel.verdicts = VERDICT_SMALL | VERDICT_SHADE;
+  panel.verdictAt[alertKind(OWED_SMALL) - 1] = dayEnd(1);  // each with the day that began it
+  panel.verdictAt[alertKind(OWED_SHADE) - 1] = dayEnd(2);
   panel.owed = OWED_SHADE;
   panel.labelW = 70;
   const uint16_t kShoulder[SHADE_SHOULDERS] = {527};
   panel.keepShade((1ULL << 22) | (1ULL << 23), kShoulder);
   char text[CLIENT_JSON_MAX + 1];
   clientText(panel, text, sizeof(text));
-  CHECK_TEXT(text, "[2,0,0,1796544000,8,6,70,0,0,0,0,12582912,527,"
+  CHECK_TEXT(text, "[2,0,0,1796544000,8,0,6,70,0,0,0,0,12582912,527,0,1796457600,1796544000,0,0,0,"
                    "1796371200,1440,600,192,549,0,0,\"\",0,"
                    "1796457600,1440,600,192,549,555,300,\"................0123452289876543210.............\",0,"
                    "1796544000,1440,600,192,549,181,75,\"--------------------5678999876543210------------\",0]");
@@ -12874,6 +12917,7 @@ static void testClientFileVersions() {
   CHECK(readClientText(text, &read));
   CHECK(samePanel(read, panel));
   CHECK(read.verdicts == (VERDICT_SMALL | VERDICT_SHADE) && read.owed == OWED_SHADE && read.labelW == 70);
+  CHECK(read.alertAt(alertKind(OWED_SMALL)) == dayEnd(1) && read.alertAt(alertKind(OWED_SHADE)) == dayEnd(2));
   CHECK(read.shadeKept() == ((1ULL << 22) | (1ULL << 23)) && read.shadeShoulders[0] == 527);
   // Each day has its own profile back: the texts are copied into the document one by one.
   char prof[SLOTS + 1];
@@ -12887,47 +12931,53 @@ static void testClientFileVersions() {
 
   // Version 1, which the firmware before the profiles wrote: read, with nothing said by the
   // profiles, no label, and days without a profile.
-  CHECK(readClientText("[1,829,0,1796371260,1,1796284800,1440,829,192,549,1796371200,1440,266,203,121]", &read));
+  CHECK(readClientText("[1,829,0,1796371260,1,1796371200,1796284800,1440,829,192,549,1796371200,1440,266,203,121]",
+                       &read));
   CHECK(read.verdicts == 0 && read.labelW == 0 && read.owed == OWED_DROP && read.usualSunMin == 829);
+  CHECK(read.dropAt == 1796371200UL && read.alertAt(0) == 1796371200UL);
   CHECK(read.strip.size() == 2 && read.status() == STATUS_DROPPING);
   for (uint8_t i = 0; i < read.strip.size(); ++i) {
     CHECK(!hasProfile(read.strip.at(i)) && read.strip.at(i).peakWTenths == 0 && read.strip.at(i).wattHours == 0);
   }
   // Written again it is version 2.
   clientText(read, text, sizeof(text));
-  CHECK_TEXT(text, "[2,829,0,1796371260,1,0,0,0,0,0,0,0,0,1796284800,1440,829,192,549,0,0,\"\",0,"
+  CHECK_TEXT(text, "[2,829,0,1796371260,1,1796371200,0,0,0,0,0,0,0,0,0,0,0,0,0,0,"
+                   "1796284800,1440,829,192,549,0,0,\"\",0,"
                    "1796371200,1440,266,203,121,0,0,\"\",0]");
   // The numbers of one version are not a line of the other.
-  CHECK(!readClientText("[2,829,0,1796371260,1,1796284800,1440,829,192,549,1796371200,1440,266,203,121]", &read));
-  CHECK(!readClientText("[1,0,0,1796371260,0,0,70,0,0,0,0,0,0,1796371200,1440,600,192,549,555,300,"
+  CHECK(!readClientText("[2,829,0,1796371260,1,1796371200,1796284800,1440,829,192,549,1796371200,1440,266,203,121]",
+                        &read));
+  CHECK(!readClientText("[1,0,0,1796371260,0,0,0,70,0,0,0,0,0,0,0,0,0,0,0,0,1796371200,1440,600,192,549,555,300,"
                         "\"................0123456789876543210.............\",0]",
                         &read));
-  CHECK(!readClientText("[3,0,0,1796371260,0,0,70,0,0,0,0,0,0]", &read));
+  CHECK(!readClientText("[3,0,0,1796371260,0,0,0,70,0,0,0,0,0,0,0,0,0,0,0,0]", &read));
   // A rise of the rated power is of days held: none without one.
-  CHECK(readClientText("[2,0,0,1796371260,0,0,70,0,0,0,0,0,0]", &read) && read.raisedAt == 0);
-  CHECK(!readClientText("[2,0,0,1796371260,0,0,70,0,0,0,1,0,0]", &read));
+  CHECK(readClientText("[2,0,0,1796371260,0,0,0,70,0,0,0,0,0,0,0,0,0,0,0,0]", &read) && read.raisedAt == 0);
+  CHECK(!readClientText("[2,0,0,1796371260,0,0,0,70,0,0,0,1,0,0,0,0,0,0,0,0]", &read));
 
   // The head of version 2.
   CHECK(readHeadAndDay(nullptr, nullptr, &read));
   CHECK(read.strip.size() == 1 && read.labelW == 70 && read.verdicts == 0 && profiled(*read.strip.newest()));
   const char *const kHeads[] = {
-      "2,0,0,1796371260,2,1,70,0,0,0,0,0,0",   // weak, and its alert owed
-      "2,0,0,1796371260,4,2,70,0,0,0,0,0,0",   // too small
-      "2,0,0,1796371260,8,4,0,0,0,0,0,0,0",    // shade needs no label
-      "2,0,0,1796371260,10,5,70,0,0,0,0,0,0",  // weak and shade
-      "2,0,0,1796371260,12,6,70,0,0,0,0,0,0",  // too small and shade
-      "2,829,0,1796371260,13,6,70,0,0,0,0,0,0",
-      "2,0,0,1796371260,0,6,65535,0,0,0,0,0,0",
-      "2,0,0,1796371260,0,0,0,0,0,0,0,0,0",
-      "2,0,0,1796371260,0,0,70,0,0,0,1796371200,0,0",          // the rated power raised as the day ended
-      "2,0,0,1796371260,0,0,140,0,0,0,1,0,0",                  // ... or long before it
-      "2,0,0,1796371260,8,4,0,0,0,0,0,12582912,527",           // shade held by two half hours, ...
-      "2,0,0,1796371260,0,4,0,0,0,0,0,281474976710655,62258",  // ... by all 48, at the highest shoulder
+      "2,0,0,1796371260,2,0,1,70,0,0,0,0,0,0,1796371200,0,0,0,0,0",   // weak, and its alert owed
+      "2,0,0,1796371260,4,0,2,70,0,0,0,0,0,0,0,1796371200,0,0,0,0",   // too small
+      "2,0,0,1796371260,8,0,4,0,0,0,0,0,0,0,0,0,1796371200,0,0,0",    // shade needs no label
+      "2,0,0,1796371260,10,0,5,70,0,0,0,0,0,0,1796371200,0,1796371200,0,0,0",  // weak and shade
+      "2,0,0,1796371260,12,0,6,70,0,0,0,0,0,0,0,1796371200,1796371200,0,0,0",  // too small and shade
+      "2,829,0,1796371260,13,1796371200,6,70,0,0,0,0,0,0,0,1796371200,1796371200,0,0,0",
+      "2,0,0,1796371260,0,0,6,65535,0,0,0,0,0,0,0,1796371200,1796371200,0,0,0",
+      "2,0,0,1796371260,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0",
+      "2,0,0,1796371260,2,0,1,70,0,0,0,0,0,0,4294967295,0,0,0,0,0",  // weak, of a day as late as a time goes
+      "2,0,0,1796371260,0,0,0,70,0,0,0,1796371200,0,0,0,0,0,0,0,0",          // the rated power raised as the day ended
+      "2,0,0,1796371260,0,0,0,140,0,0,0,1,0,0,0,0,0,0,0,0",                  // ... or long before it
+      // Shade held by two half hours, and by all 48 at the highest shoulder.
+      "2,0,0,1796371260,8,0,4,0,0,0,0,0,12582912,527,0,0,1796371200,0,0,0",
+      "2,0,0,1796371260,0,0,4,0,0,0,0,0,281474976710655,62258,0,0,1796371200,0,0,0",
       // Two runs, from 11:00 and from 14:00, with 30.5 W and 25.0 W: 16 bits each, the first lowest.
-      "2,0,0,1796371260,8,4,0,0,0,0,0,817889280,16384305",
+      "2,0,0,1796371260,8,0,4,0,0,0,0,0,817889280,16384305,0,0,1796371200,0,0,0",
       // Three, each at the highest shoulder; four, the third and fourth with the third's.
-      "2,0,0,1796371260,0,4,0,0,0,0,0,140737488355317,267400154116914",
-      "2,0,0,1796371260,0,4,0,0,0,0,0,1049668,12885032961",
+      "2,0,0,1796371260,0,0,4,0,0,0,0,0,140737488355317,267400154116914,0,0,1796371200,0,0,0",
+      "2,0,0,1796371260,0,0,4,0,0,0,0,0,1049668,12885032961,0,0,1796371200,0,0,0",
   };
   for (size_t i = 0; i < sizeof(kHeads) / sizeof(kHeads[0]); ++i) {
     const bool taken = readHeadAndDay(kHeads[i], nullptr, &read);
@@ -12938,71 +12988,86 @@ static void testClientFileVersions() {
   }
   const char *const kBadHeads[] = {
       // What the profiles say: a number, of the bits this version knows.
-      "2,0,0,1796371260,0,128,70,0,0,0,0,0,0",
-      "2,0,0,1796371260,0,255,70,0,0,0,0,0,0",
-      "2,0,0,1796371260,0,-1,70,0,0,0,0,0,0",
-      "2,0,0,1796371260,0,1.5,70,0,0,0,0,0,0",
-      "2,0,0,1796371260,0,\"1\",70,0,0,0,0,0,0",
-      "2,0,0,1796371260,0,256,70,0,0,0,0,0,0",
-      "2,0,0,1796371260,0,null,70,0,0,0,0,0,0",
+      "2,0,0,1796371260,0,0,128,70,0,0,0,0,0,0,0,0,0,0,0,0",
+      "2,0,0,1796371260,0,0,255,70,0,0,0,0,0,0,1796371200,1796371200,1796371200,1796371200,1796371200,1796371200",
+      "2,0,0,1796371260,0,0,-1,70,0,0,0,0,0,0,0,0,0,0,0,0",
+      "2,0,0,1796371260,0,0,1.5,70,0,0,0,0,0,0,0,0,0,0,0,0",
+      "2,0,0,1796371260,0,0,\"1\",70,0,0,0,0,0,0,0,0,0,0,0,0",
+      "2,0,0,1796371260,0,0,256,70,0,0,0,0,0,0,0,0,0,0,0,0",
+      "2,0,0,1796371260,0,0,null,70,0,0,0,0,0,0,0,0,0,0,0,0",
       // The label: watts, up to 65535.
-      "2,0,0,1796371260,0,0,-1,0,0,0,0,0,0",
-      "2,0,0,1796371260,0,0,65536,0,0,0,0,0,0",
-      "2,0,0,1796371260,0,0,70.5,0,0,0,0,0,0",
-      "2,0,0,1796371260,0,0,\"70\",0,0,0,0,0,0",
-      "2,0,0,1796371260,0,0,null,0,0,0,0,0,0",
+      "2,0,0,1796371260,0,0,0,-1,0,0,0,0,0,0,0,0,0,0,0,0",
+      "2,0,0,1796371260,0,0,0,65536,0,0,0,0,0,0,0,0,0,0,0,0",
+      "2,0,0,1796371260,0,0,0,70.5,0,0,0,0,0,0,0,0,0,0,0,0",
+      "2,0,0,1796371260,0,0,0,\"70\",0,0,0,0,0,0,0,0,0,0,0,0",
+      "2,0,0,1796371260,0,0,0,null,0,0,0,0,0,0,0,0,0,0,0,0",
       // An alert is owed only for what is said, and only the alerts this version knows.
-      "2,0,0,1796371260,128,0,70,0,0,0,0,0,0",
-      "2,0,0,1796371260,2,0,70,0,0,0,0,0,0",
-      "2,0,0,1796371260,2,2,70,0,0,0,0,0,0",
-      "2,0,0,1796371260,4,1,70,0,0,0,0,0,0",
-      "2,0,0,1796371260,4,4,70,0,0,0,0,0,0",
-      "2,0,0,1796371260,8,2,70,0,0,0,0,0,0",
-      "2,0,0,1796371260,14,6,70,0,0,0,0,0,0",
-      "2,0,0,1796371260,1,6,70,0,0,0,0,0,0",
+      "2,0,0,1796371260,128,0,0,70,0,0,0,0,0,0,0,0,0,0,0,0",
+      "2,0,0,1796371260,2,0,0,70,0,0,0,0,0,0,0,0,0,0,0,0",
+      "2,0,0,1796371260,2,0,2,70,0,0,0,0,0,0,0,1796371200,0,0,0,0",
+      "2,0,0,1796371260,4,0,1,70,0,0,0,0,0,0,1796371200,0,0,0,0,0",
+      "2,0,0,1796371260,4,0,4,70,0,0,0,0,0,0,0,0,1796371200,0,0,0",
+      "2,0,0,1796371260,8,0,2,70,0,0,0,0,0,0,0,1796371200,0,0,0,0",
+      "2,0,0,1796371260,14,0,6,70,0,0,0,0,0,0,0,1796371200,1796371200,0,0,0",
+      "2,0,0,1796371260,1,0,6,70,0,0,0,0,0,0,0,1796371200,1796371200,0,0,0",
       // Weak and too small are said against a label, and never both.
-      "2,0,0,1796371260,0,1,0,0,0,0,0,0,0",
-      "2,0,0,1796371260,0,2,0,0,0,0,0,0,0",
-      "2,0,0,1796371260,0,5,0,0,0,0,0,0,0",
-      "2,0,0,1796371260,0,6,0,0,0,0,0,0,0",
-      "2,0,0,1796371260,0,3,70,0,0,0,0,0,0",
-      "2,0,0,1796371260,0,7,70,0,0,0,0,0,0",
+      "2,0,0,1796371260,0,0,1,0,0,0,0,0,0,0,1796371200,0,0,0,0,0",
+      "2,0,0,1796371260,0,0,2,0,0,0,0,0,0,0,0,1796371200,0,0,0,0",
+      "2,0,0,1796371260,0,0,5,0,0,0,0,0,0,0,1796371200,0,1796371200,0,0,0",
+      "2,0,0,1796371260,0,0,6,0,0,0,0,0,0,0,0,1796371200,1796371200,0,0,0",
+      "2,0,0,1796371260,0,0,3,70,0,0,0,0,0,0,1796371200,1796371200,0,0,0,0",
+      "2,0,0,1796371260,0,0,7,70,0,0,0,0,0,0,1796371200,1796371200,1796371200,0,0,0",
       // When the rated power last rose: a time, of a day held (verdictChange()).
-      "2,0,0,1796371260,0,0,70,0,0,0,1796371201,0,0",
-      "2,0,0,1796371260,0,0,70,0,0,0,-1,0,0",
-      "2,0,0,1796371260,0,0,70,0,0,0,4294967296,0,0",
-      "2,0,0,1796371260,0,0,70,0,0,0,1.5,0,0",
-      "2,0,0,1796371260,0,0,70,0,0,0,\"0\",0,0",
-      "2,0,0,1796371260,0,0,70,0,0,0,null,0,0",
+      "2,0,0,1796371260,0,0,0,70,0,0,0,1796371201,0,0,0,0,0,0,0,0",
+      "2,0,0,1796371260,0,0,0,70,0,0,0,-1,0,0,0,0,0,0,0,0",
+      "2,0,0,1796371260,0,0,0,70,0,0,0,4294967296,0,0,0,0,0,0,0,0",
+      "2,0,0,1796371260,0,0,0,70,0,0,0,1.5,0,0,0,0,0,0,0,0",
+      "2,0,0,1796371260,0,0,0,70,0,0,0,\"0\",0,0,0,0,0,0,0,0",
+      "2,0,0,1796371260,0,0,0,70,0,0,0,null,0,0,0,0,0,0,0,0",
       // The half hours that hold shade: a whole number of a day's 48 bits, with a shoulder for each
       // run of them up to the third (shadeRuns()), in tenths of a watt up to SHADE_SHOULDER_MAX, and
       // all only while shade is said (verdictChange()).
-      "2,0,0,1796371260,0,0,0,0,0,0,0,12582912,527",
-      "2,0,0,1796371260,0,2,70,0,0,0,0,12582912,527",
-      "2,0,0,1796371260,0,4,0,0,0,0,0,12582912,0",
-      "2,0,0,1796371260,0,4,0,0,0,0,0,0,527",
-      "2,0,0,1796371260,0,4,0,0,0,0,0,281474976710656,527",
-      "2,0,0,1796371260,0,4,0,0,0,0,0,18446744073709551615,527",
-      "2,0,0,1796371260,0,4,0,0,0,0,0,18446744073709551616,527",
-      "2,0,0,1796371260,0,4,0,0,0,0,0,-1,527",
-      "2,0,0,1796371260,0,4,0,0,0,0,0,1.5,527",
-      "2,0,0,1796371260,0,4,0,0,0,0,0,\"12582912\",527",
-      "2,0,0,1796371260,0,4,0,0,0,0,0,null,527",
-      "2,0,0,1796371260,0,4,0,0,0,0,0,12582912,65536",
-      "2,0,0,1796371260,0,4,0,0,0,0,0,12582912,-1",
-      "2,0,0,1796371260,0,4,0,0,0,0,0,12582912,null",
-      "2,0,0,1796371260,0,4,0,0,0,0,0,12582912,62259",            // over the highest
-      "2,0,0,1796371260,0,4,0,0,0,0,0,281474976710655,65535",     // ... as all 48 at 65535
-      "2,0,0,1796371260,0,4,0,0,0,0,0,817889280,305",             // a run without its shoulder
-      "2,0,0,1796371260,0,4,0,0,0,0,0,817889280,16384000",        // ... the first
-      "2,0,0,1796371260,0,4,0,0,0,0,0,12582912,16384305",         // a shoulder without its run
-      "2,0,0,1796371260,0,4,0,0,0,0,0,12582912,281474976710656",  // past three shoulders
-      "2,0,0,1796371260,0,4,0,0,0,0,0,12582912,1.5",
-      "2,0,0,1796371260,0,4,0,0,0,0,0,140737488355317,267404449084210",  // the third over the highest
+      "2,0,0,1796371260,0,0,0,0,0,0,0,0,12582912,527,0,0,0,0,0,0",
+      "2,0,0,1796371260,0,0,2,70,0,0,0,0,12582912,527,0,1796371200,0,0,0,0",
+      "2,0,0,1796371260,0,0,4,0,0,0,0,0,12582912,0,0,0,1796371200,0,0,0",
+      "2,0,0,1796371260,0,0,4,0,0,0,0,0,0,527,0,0,1796371200,0,0,0",
+      "2,0,0,1796371260,0,0,4,0,0,0,0,0,281474976710656,527,0,0,1796371200,0,0,0",
+      "2,0,0,1796371260,0,0,4,0,0,0,0,0,18446744073709551615,527,0,0,1796371200,0,0,0",
+      "2,0,0,1796371260,0,0,4,0,0,0,0,0,18446744073709551616,527,0,0,1796371200,0,0,0",
+      "2,0,0,1796371260,0,0,4,0,0,0,0,0,-1,527,0,0,1796371200,0,0,0",
+      "2,0,0,1796371260,0,0,4,0,0,0,0,0,1.5,527,0,0,1796371200,0,0,0",
+      "2,0,0,1796371260,0,0,4,0,0,0,0,0,\"12582912\",527,0,0,1796371200,0,0,0",
+      "2,0,0,1796371260,0,0,4,0,0,0,0,0,null,527,0,0,1796371200,0,0,0",
+      "2,0,0,1796371260,0,0,4,0,0,0,0,0,12582912,65536,0,0,1796371200,0,0,0",
+      "2,0,0,1796371260,0,0,4,0,0,0,0,0,12582912,-1,0,0,1796371200,0,0,0",
+      "2,0,0,1796371260,0,0,4,0,0,0,0,0,12582912,null,0,0,1796371200,0,0,0",
+      "2,0,0,1796371260,0,0,4,0,0,0,0,0,12582912,62259,0,0,1796371200,0,0,0",            // over the highest
+      "2,0,0,1796371260,0,0,4,0,0,0,0,0,281474976710655,65535,0,0,1796371200,0,0,0",     // ... as all 48 at 65535
+      "2,0,0,1796371260,0,0,4,0,0,0,0,0,817889280,305,0,0,1796371200,0,0,0",             // a run without its shoulder
+      "2,0,0,1796371260,0,0,4,0,0,0,0,0,817889280,16384000,0,0,1796371200,0,0,0",        // ... the first
+      "2,0,0,1796371260,0,0,4,0,0,0,0,0,12582912,16384305,0,0,1796371200,0,0,0",         // a shoulder without its run
+      "2,0,0,1796371260,0,0,4,0,0,0,0,0,12582912,281474976710656,0,0,1796371200,0,0,0",  // past three shoulders
+      "2,0,0,1796371260,0,0,4,0,0,0,0,0,12582912,1.5,0,0,1796371200,0,0,0",
+      // The third over the highest.
+      "2,0,0,1796371260,0,0,4,0,0,0,0,0,140737488355317,267404449084210,0,0,1796371200,0,0,0",
+      // The day that began what an alert tells of: one while it is said, in its own place, and none
+      // otherwise (dropChange(), verdictStep()), a time.
+      "2,0,0,1796371260,8,0,4,0,0,0,0,0,12582912,527,0,0,0,0,0,0",
+      "2,0,0,1796371260,2,0,1,70,0,0,0,0,0,0,0,1796371200,0,0,0,0",
+      "2,0,0,1796371260,0,0,0,70,0,0,0,0,0,0,1796371200,0,0,0,0,0",
+      "2,0,0,1796371260,0,0,0,70,0,0,0,0,0,0,0,0,0,0,0,1796371200",
+      "2,829,0,1796371260,1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0",
+      "2,0,0,1796371260,0,1796371200,0,0,0,0,0,0,0,0,0,0,0,0,0,0",
+      "2,829,0,1796371260,1,-1,0,0,0,0,0,0,0,0,0,0,0,0,0,0",
+      "2,0,0,1796371260,2,0,1,70,0,0,0,0,0,0,-1,0,0,0,0,0",
+      "2,0,0,1796371260,2,0,1,70,0,0,0,0,0,0,4294967296,0,0,0,0,0",
+      "2,0,0,1796371260,2,0,1,70,0,0,0,0,0,0,1796371200.5,0,0,0,0,0",
+      "2,0,0,1796371260,2,0,1,70,0,0,0,0,0,0,\"1796371200\",0,0,0,0,0",
+      "2,0,0,1796371260,2,0,1,70,0,0,0,0,0,0,null,0,0,0,0,0",
       // A number short, and one too many.
-      "2,0,0,1796371260,0,0,70,0,0,0,0,0",
-      "2,0,0,1796371260,0,0,70,0,0,0,0,0,0,0",
-      "3,0,0,1796371260,0,0,70,0,0,0,0,0,0",
+      "2,0,0,1796371260,0,0,0,70,0,0,0,0,0,0,0,0,0,0,0",
+      "2,0,0,1796371260,0,0,0,70,0,0,0,0,0,0,0,0,0,0,0,0,0",
+      "3,0,0,1796371260,0,0,0,70,0,0,0,0,0,0,0,0,0,0,0,0",
   };
   for (size_t i = 0; i < sizeof(kBadHeads) / sizeof(kBadHeads[0]); ++i) {
     const bool taken = readHeadAndDay(kBadHeads[i], nullptr, &read);
@@ -13076,7 +13141,7 @@ static void testClientFileVersions() {
     JsonDocument doc;
     JsonArray arr = doc.to<JsonArray>();
     arr.add(2);
-    for (int i = 0; i < 12; ++i) arr.add(0);
+    for (int i = 0; i < 19; ++i) arr.add(0);
     for (int day = 0; day < days; ++day) {
       arr.add(dayEnd(day));
       arr.add(1440);
@@ -13091,10 +13156,10 @@ static void testClientFileVersions() {
     CHECK(readClient(doc.as<JsonArrayConst>(), &read) == (days == 14));
     CHECK(read.strip.size() == (days == 14 ? 14 : 0));
   }
-  CHECK(!readClientText("[2,0,0,1796371260,0,0,70,0,0,0,0,0,0,"
+  CHECK(!readClientText("[2,0,0,1796371260,0,0,0,70,0,0,0,0,0,0,0,0,0,0,0,0,"
                         "1796457600,1440,600,192,549,0,0,\"\",0,1796371200,1440,600,192,549,0,0,\"\",0]",
                         &read));
-  CHECK(!readClientText("[2,0,0,1796371260,0,0,70,0,0,0,0,0,0,"
+  CHECK(!readClientText("[2,0,0,1796371260,0,0,0,70,0,0,0,0,0,0,0,0,0,0,0,0,"
                         "1796371200,1440,600,192,549,0,0,\"\",0,1796371200,1440,600,192,549,0,0,\"\",0]",
                         &read));
 }
@@ -13490,6 +13555,7 @@ int main() {
   testReadSettings();
   testChargeRate();
   testBigBattery();
+  testAlertDays();
   testSettingsKept();
   testUseOf();
   testMargin();
