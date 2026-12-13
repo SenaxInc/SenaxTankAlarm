@@ -16479,7 +16479,9 @@ static void buildEmailMessageId(char *out, size_t outLen) {
 // to send it to, or an email too large for its buffer (which another try would not change).
 // When there is no memory for all of the recipients' addresses, a caller that gives `failed`
 // gets true and no email, and tries again; for a caller that does not, the email goes to the
-// addresses there was memory for.
+// addresses there was memory for. The same goes for the message id alone: a caller that gives
+// `failed` gets true and sends the email whole on its next try, and for one that does not, the
+// email goes without its id, as one too large with its id does for either caller.
 #ifndef MAX_EMAIL_ALERT_RECIPIENTS
 #define MAX_EMAIL_ALERT_RECIPIENTS 10  // cost/size guard per alert
 #endif
@@ -16611,9 +16613,6 @@ static uint8_t sendEmailAlert(const char *subject, const char *message, const ch
   doc["subject"] = subject ? subject : "TankAlarm Alert";
   doc["message"] = message;
   doc["type"] = "alarm";  // lets the Route #5 template distinguish alarms from daily reports
-  char messageId[80];
-  buildEmailMessageId(messageId, sizeof(messageId));
-  doc["id"] = messageId;  // char[] assignment copies into the document
   if (doc.overflowed()) {
     // Out of memory: an email that lacks its recipients or its message is not one to send.
     Serial.println(F("ERROR: out of memory for an email alert - not sent"));
@@ -16621,6 +16620,24 @@ static uint8_t sendEmailAlert(const char *subject, const char *message, const ch
       *failed = true;
     }
     return 0;
+  }
+  // The message id, by which the bridge skips the second try of the note.add below when the
+  // first one did reach the Notecard, goes in last. Without the memory for it, a caller that
+  // tries again (`failed`) is told so, as for the recipients, and its next try sends the email
+  // whole; for one that does not, the email goes without it, as it does when it is too large with
+  // it (below). overflowed() stays true once anything found no memory, so it is the id itself
+  // that is looked at.
+  char messageId[80];
+  buildEmailMessageId(messageId, sizeof(messageId));
+  doc["id"] = messageId;  // char[] assignment copies into the document
+  if (!doc["id"].is<const char *>()) {
+    if (failed) {
+      Serial.println(F("ERROR: out of memory for an email alert's message id - not sent, to be tried again"));
+      *failed = true;
+      return 0;
+    }
+    Serial.println(F("WARNING: out of memory for an email alert's message id - sent without it"));
+    doc.remove("id");
   }
 
   static char buffer[1024];

@@ -113,6 +113,8 @@ struct Email {
   std::string subject, message;
   std::string fileThen;  // the file of panel days as it was when the email was sent
   std::string to;
+  std::string id;         // the message id, by which the bridge tells a second try of the note
+  bool idInBody = false;  // whether the body has an "id" at all (null or not)
 };
 static std::vector<Email> gEmails;
 static uint8_t sendSmsAlert(const char *message, const char *alarmId = nullptr, const char *listKey = "smsAlertRecipients") {
@@ -257,6 +259,8 @@ struct NotecardStub {
         email.message = note["message"] | "";
         email.fileThen = fileText();
         email.to = note["to"] | "";
+        email.id = note["id"] | "";
+        email.idInBody = req->body->text.find("\"id\":") != std::string::npos;
         gEmails.push_back(email);
       }
     } else if (reply == CARD_OK) {
@@ -3104,11 +3108,20 @@ static void testEmailAlertResult() {
   CHECK(sendEmailAlert("Subject", "Message", nullptr, &failed) == 1 && !failed);
   CHECK(gEmails.size() == 3);
   // Out of memory at each allocation in turn: never an email without its parts, and a failure
-  // that is told as one, until the memory suffices.
+  // that is told as one, until the memory suffices. The message id is the last of them: for this
+  // caller, which tries again, memory that ran out there is a failure too, and its next try sends
+  // the email whole, id and all (the review's eighteenth round).
+  const std::string::size_type npos = std::string::npos;
+  const char *const kIdLacked = "WARNING: out of memory for an email alert's message id - sent without it\n";
+  const char *const kIdRetried = "ERROR: out of memory for an email alert's message id - not sent, to be tried again\n";
   int sent = 0;
   int failures = 0;
+  int withoutId = 0;
+  int idRetried = 0;
+  long idRun = -1;
   for (long left = 0; left < 200; ++left) {
     gEmails.clear();
+    gSerial.clear();
     heapLeft(left);
     failed = false;
     const uint8_t queued = sendEmailAlert("Subject", "Message of the alert", nullptr, &failed);
@@ -3119,14 +3132,71 @@ static void testEmailAlertResult() {
       CHECK_TEXT(gEmails.empty() ? "" : gEmails[0].message, "Message of the alert");
       CHECK_TEXT(gEmails.empty() ? "" : gEmails[0].subject, "Subject");
       CHECK_TEXT(gEmails.empty() ? "" : gEmails[0].to, "ops@example.com");
+      if (!gEmails.empty() && !gEmails[0].idInBody) {
+        ++withoutId;
+      } else {
+        CHECK(!gEmails.empty() && !gEmails[0].id.empty() && gSerial.find("message id") == npos);
+      }
     } else {
       ++failures;
       CHECK(failed && gEmails.empty());
       CHECK(sent == 0);  // once the memory suffices it keeps sufficing
+      if (gSerial.find(kIdRetried) != npos) {
+        ++idRetried;
+        idRun = left;
+      }
     }
   }
-  CHECK(sent > 150 && failures >= 3);
-  printf("  (the email alert out of memory: %d runs without the email, all told as failures; %d with it)\n", failures, sent);
+  CHECK(sent > 150 && failures >= 3 && withoutId == 0 && idRetried == 1);
+  CHECK(idRun == failures - 1);  // the last run without the email: the id is the last part
+  printf("  (the email alert out of memory: %d runs without the email, all told as failures, %d of them for its message id alone; %d with it, %d of them without its message id)\n",
+         failures, idRetried, sent, withoutId);
+  // One allocation alone fails, each in turn, for a caller that tries again and for one that
+  // does not (a tank alarm's, a battery's). The message id's: the email of the caller that does
+  // not try again goes without the id, and the one that does is told of a failure, to send the
+  // email whole on its next try. Any other is a failure for both, as above.
+  for (int asks = 0; asks < 2; ++asks) {
+    int lacked = 0;
+    int retried = 0;
+    int whole = 0;
+    int none = 0;
+    for (long left = 0; left < 200; ++left) {
+      gEmails.clear();
+      gSerial.clear();
+      heapLeft(left, 1);
+      failed = false;
+      const uint8_t queued = asks ? sendEmailAlert("Subject", "Message of the alert", nullptr, &failed)
+                                  : sendEmailAlert("Subject", "Message of the alert");
+      const bool ranOut = gAlloc.failed > 0;
+      heapLeft(-1);
+      if (queued == 1) {
+        CHECK(!failed && gEmails.size() == 1);
+        CHECK_TEXT(gEmails.empty() ? "" : gEmails[0].message, "Message of the alert");
+        CHECK_TEXT(gEmails.empty() ? "" : gEmails[0].to, "ops@example.com");
+        if (!gEmails.empty() && !gEmails[0].idInBody) {
+          ++lacked;
+          CHECK(ranOut && gSerial.find(kIdLacked) != npos && asks == 0);
+        } else {
+          ++whole;
+          CHECK(!ranOut && !gEmails.empty() && !gEmails[0].id.empty());
+        }
+      } else {
+        ++none;
+        CHECK(ranOut && gEmails.empty());
+        CHECK(failed == (asks == 1));  // told as a failure to the caller that tries again
+        CHECK(whole == 0);
+        if (gSerial.find(kIdRetried) != npos) {
+          ++retried;
+          CHECK(asks == 1 && gSerial.find(kIdLacked) == npos);
+        }
+      }
+    }
+    CHECK(lacked == (asks == 0 ? 1 : 0) && retried == (asks == 1 ? 1 : 0) && whole > 150 && none >= 3);
+    if (lacked != (asks == 0 ? 1 : 0) || retried != (asks == 1 ? 1 : 0)) {
+      printf("  (one allocation failing, %s: %d runs sent without the id, %d not sent for it)\n",
+             asks ? "a caller that tries again" : "nobody asks", lacked, retried);
+    }
+  }
   CHECK(gLiveJ == 0);
 }
 
