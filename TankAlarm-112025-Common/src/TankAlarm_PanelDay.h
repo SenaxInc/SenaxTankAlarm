@@ -3747,10 +3747,13 @@ inline uint32_t noteTime(double reported, double noteEpoch, double serverNow) {
 // the day replaces itself. One without, from a client whose clock is not set or is too far
 // ahead, has the time of each note: its day would be kept twice, and a short day could count
 // twice toward a dropping out. So the server knows a report by its body. It keeps the hashes
-// (reportHash()) of the last REPORTS_TAKEN_MAX reports whose day it took, into its table of
-// panels or to wait for the file of them, in RAM, and a report whose body is among them brings
-// no day. One whose day was not taken (its client found no place in a full table, say) is not
-// among them: when it comes again it is handled again, and may find room made since.
+// (reportHash()) of the last REPORTS_TAKEN_MAX reports whose day it took into its table of
+// panels, in RAM, and a report whose body is among them brings no day. Nor does one whose day
+// waits for the file of panel days: the day holds its report's hash (Arrival::report,
+// Arrivals::holdsReport()) until it is taken in its turn. One whose day was not taken (its client
+// found no place in a full table, say, also in its turn after it waited, or its day gave way
+// among more than wait) is not among them: when it comes again it is handled again, and may find
+// room made since.
 // What that cannot tell: a report sent again after REPORTS_TAKEN_MAX others were taken (each
 // client sends one a day, so with every client of a full table, more than a day later), or
 // after the server started again, is a day of its own once more. Two notes with the same body
@@ -4149,11 +4152,13 @@ static const uint8_t ARRIVAL_GONE = 3;  // the client was removed: its panel goe
 struct Arrival {
   char uid[CLIENT_ID_MAX + 1];  // the client
   DayMark day;
-  uint16_t hours;  // 0: the alarm is off
-  uint8_t kind;    // ARRIVAL_...
+  uint32_t report;  // of a day: the hash of the daily report that brought it (reportHash())
+  uint16_t hours;   // 0: the alarm is off
+  uint8_t kind;     // ARRIVAL_...
 };
 
-// Fills *arrival. False, and nothing filled, for an id that is none or longer than CLIENT_ID_MAX.
+// Fills *arrival, with a `report` of 0: the server gives a day its report's hash. False, and
+// nothing filled, for an id that is none or longer than CLIENT_ID_MAX.
 inline bool arrivalOf(const char *uid, uint8_t kind, const DayMark &day, uint16_t hours, Arrival *arrival) {
   if (uid == nullptr || uid[0] == '\0' || strlen(uid) > CLIENT_ID_MAX) {
     return false;
@@ -4212,6 +4217,12 @@ inline bool takeArrival(const Arrival &arrival, ClientPanel *panel, uint16_t *ch
 // taken into lacks reports of its own panels until their clients report again. So the server
 // then has no panel of a full table give way to a day that ends within FRESH_SEC of what it had
 // heard by then: a day that waited, or one that arrives in the two days after.
+//
+// A day holds the hash of the report that brought it (`report`). While the day waits, a report
+// sent again is known by it (holdsReport()) and brings no day; the server keeps the hash among
+// the reports taken (ReportsTaken) only once it takes the day in its turn. A day that gives way
+// here, or that its turn does not keep (no place for its client in a full table, say), takes the
+// hash with it: its report is handled again when it comes again.
 // Zeroed it is empty, and it has no constructor (see Strip).
 static const uint8_t ARRIVALS_MAX = 40;
 
@@ -4246,6 +4257,16 @@ class Arrivals {
     }
     held_[count_++] = arrival;
     return full;
+  }
+
+  // True when a day that waits came with the daily report whose hash is `report` (reportHash()).
+  bool holdsReport(uint32_t report) const {
+    for (uint8_t i = 0; i < count_; ++i) {
+      if (held_[i].kind == ARRIVAL_DAY && held_[i].report == report) {
+        return true;
+      }
+    }
+    return false;
   }
 
   // The kind of what waits last of the client, 0 when nothing of it waits. It tells what a
