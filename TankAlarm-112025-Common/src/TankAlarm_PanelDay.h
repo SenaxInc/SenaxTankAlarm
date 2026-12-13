@@ -3397,6 +3397,20 @@ static const uint8_t OWED_BIG = 0x10;     // the battery began to look too big f
 static const uint8_t OWED_MARGIN = 0x20;  // the panel began to barely keep up
 static const uint8_t OWED_BACKUP = 0x40;  // the battery began to last too few days
 static const uint8_t OWED_ALL = OWED_DROP | OWED_WEAK | OWED_SMALL | OWED_SHADE | OWED_BIG | OWED_MARGIN | OWED_BACKUP;
+// The kinds of alert, and the verdict that each tells of, none for the dropping out (kind 0).
+static const uint8_t ALERT_KINDS = 7;
+static const uint8_t VERDICT_OF_ALERT[ALERT_KINDS] = {0,           VERDICT_WEAK,   VERDICT_SMALL, VERDICT_SHADE,
+                                                      VERDICT_BIG, VERDICT_MARGIN, VERDICT_BACKUP};
+static_assert(OWED_ALL == (1U << ALERT_KINDS) - 1U, "the alert of kind k is owed as the bit 1 << k");
+
+// The kind of the alert owed as `owes`, one of the OWED_...: k for the bit 1 << k.
+inline uint8_t alertKind(uint8_t owes) {
+  uint8_t kind = 0;
+  while ((owes >>= 1) != 0) {
+    ++kind;
+  }
+  return kind;
+}
 
 // The one that needs a look first, when several apply: the later here, the sooner.
 enum Status : uint8_t {
@@ -3420,6 +3434,7 @@ struct ClientPanel {
   uint32_t saidAt;       // when the client last said whether its alarm is on, UTC seconds
   uint16_t darkHours;    // ... and for how many hours it then had no steady sun; 0: the alarm is off
   uint16_t usualSunMin;  // while it drops out: the usual sun it is held against; 0 otherwise
+  uint32_t dropAt;       // ... and the end of the day that began it, UTC seconds; 0 otherwise
   // The settings that the days were last judged against (Settings), each 0 for none: ...
   uint16_t labelW;       // the label's power, W
   uint16_t batteryAh;    // the battery's capacity, Ah
@@ -3427,6 +3442,10 @@ struct ClientPanel {
   uint8_t nominalV;      // its voltage, 12 or 24
   uint8_t owed;          // the alerts still to send (OWED_...), until told()
   uint8_t verdicts;      // what is said of the panel and battery (VERDICT_...), as of the last day taken
+  // While a verdict with an alert is said, the end of the day that began it, UTC seconds, as
+  // dropAt has it of the dropping out; 0 otherwise (verdictStep()). That of the alert of kind k
+  // (OWED_... 1 << k, VERDICT_OF_ALERT[k]) is at k - 1: alertAt().
+  uint32_t verdictAt[ALERT_KINDS - 1];
   // The end of the newest day held when the rated power last rose, from none as from a figure, UTC
   // seconds; 0 for no such day. The days up to it begin no weak (judge()).
   uint32_t raisedAt;
@@ -3454,6 +3473,13 @@ struct ClientPanel {
     for (uint8_t k = 0; k < SHADE_SHOULDERS; ++k) {
       shadeShoulders[k] = shoulders != nullptr ? shoulders[k] : (uint16_t)0;
     }
+  }
+
+  // While what the alert of kind `kind` (OWED_... 1 << kind) tells of is said, the end of the day
+  // that began it (dropAt, verdictAt[]); 0 otherwise. The server makes the alert's email id of it,
+  // so that every try at the email has one id (dropChange()).
+  uint32_t alertAt(uint8_t kind) const {
+    return kind == 0 ? dropAt : kind < ALERT_KINDS ? verdictAt[kind - 1] : 0;
   }
 
   // What the client says of its alarm at `at`, in an alarm note (or in a daily report, through
@@ -3515,15 +3541,18 @@ struct ClientPanel {
       say(mark.end, reportedDarkHours);
     }
     if (!again) {
-      *changes = dropChange();
+      *changes = dropChange(mark.end);
     }
-    *changes = (uint16_t)(*changes | verdictChange(given, heldEnd));
+    *changes = (uint16_t)(*changes | verdictChange(given, heldEnd, mark.end));
     return true;
   }
 
-  // The dropping out, after a day that was not held (the newest or a late one): CHANGE_DROP_BEGAN,
-  // CHANGE_DROP_ENDED or 0.
-  uint16_t dropChange() {
+  // The dropping out, after a day that was not held (the newest or a late one) and ended at `at`:
+  // CHANGE_DROP_BEGAN, CHANGE_DROP_ENDED or 0. The end of the day that begins it is kept while it
+  // lasts (dropAt). The server makes the alert's email id of it, so that every try at the email
+  // has one id, also after a restart: one before the file was written has the server handle the
+  // report again, and the same day then begins it again.
+  uint16_t dropChange(uint32_t at) {
     uint8_t shortDays = 0;
     uint8_t alarmDays = 0;
     uint8_t goodDays = 0;
@@ -3536,6 +3565,7 @@ struct ClientPanel {
       // without (darkDay()): the alarm does not come while the sun is steady once a day.
       if (shortDays - alarmDays >= DROP_DAYS) {
         usualSunMin = usual;
+        dropAt = at;
         owed |= OWED_DROP;
         return CHANGE_DROP_BEGAN;
       }
@@ -3544,6 +3574,7 @@ struct ClientPanel {
     strip.lastDays(usualSunMin, &shortDays, &alarmDays, &goodDays);
     if (goodDays >= DROP_DAYS) {
       usualSunMin = 0;
+      dropAt = 0;
       owed &= (uint8_t)~OWED_DROP;
       return CHANGE_DROP_ENDED;
     }
@@ -3558,8 +3589,9 @@ struct ClientPanel {
   // only where the change can only make it more true of them (judge()'s `saidLabelW`,
   // cutHoldsThrough()). A first rated power, or a higher one, marks the days held, up to
   // `heldEnd`, the end of the newest before the day taken, as days that begin no weak (raisedAt):
-  // they may be of a smaller panel than the one now fitted.
-  uint16_t verdictChange(const Settings &given, uint32_t heldEnd) {
+  // they may be of a smaller panel than the one now fitted. The day taken ended at `at`: a verdict
+  // that it begins keeps that while it is said (verdictStep()).
+  uint16_t verdictChange(const Settings &given, uint32_t heldEnd, uint32_t at) {
     const uint8_t before = verdicts;
     const Settings was = settings();
     if (given.labelW > was.labelW) {
@@ -3626,24 +3658,33 @@ struct ClientPanel {
       keepShade(next, shoulders);
     }
     uint16_t changes = 0;
-    changes |= verdictStep(before, VERDICT_WEAK, OWED_WEAK, CHANGE_WEAK_BEGAN, CHANGE_WEAK_ENDED);
-    changes |= verdictStep(before, VERDICT_SMALL, OWED_SMALL, CHANGE_SMALL_BEGAN, CHANGE_SMALL_ENDED);
-    changes |= verdictStep(before, VERDICT_SHADE, OWED_SHADE, CHANGE_SHADE_BEGAN, CHANGE_SHADE_ENDED);
-    changes |= verdictStep(before, VERDICT_BIG, OWED_BIG, CHANGE_BIG_BEGAN, CHANGE_BIG_ENDED);
-    changes |= verdictStep(before, VERDICT_MARGIN, OWED_MARGIN, CHANGE_MARGIN_BEGAN, CHANGE_MARGIN_ENDED);
-    changes |= verdictStep(before, VERDICT_BACKUP, OWED_BACKUP, CHANGE_BACKUP_BEGAN, CHANGE_BACKUP_ENDED);
+    changes |= verdictStep(before, OWED_WEAK, CHANGE_WEAK_BEGAN, CHANGE_WEAK_ENDED, at);
+    changes |= verdictStep(before, OWED_SMALL, CHANGE_SMALL_BEGAN, CHANGE_SMALL_ENDED, at);
+    changes |= verdictStep(before, OWED_SHADE, CHANGE_SHADE_BEGAN, CHANGE_SHADE_ENDED, at);
+    changes |= verdictStep(before, OWED_BIG, CHANGE_BIG_BEGAN, CHANGE_BIG_ENDED, at);
+    changes |= verdictStep(before, OWED_MARGIN, CHANGE_MARGIN_BEGAN, CHANGE_MARGIN_ENDED, at);
+    changes |= verdictStep(before, OWED_BACKUP, CHANGE_BACKUP_BEGAN, CHANGE_BACKUP_ENDED, at);
     return changes;
   }
 
-  uint16_t verdictStep(uint8_t before, uint8_t verdict, uint8_t owes, uint16_t began, uint16_t ended) {
+  // The verdict that the alert `owes` (one of the OWED_... after OWED_DROP) tells of, from what was
+  // said `before` the day taken, which ended at `at`, to what is said now: as it begins, the alert
+  // is owed and `at` kept (verdictAt[]), `began`; as it ends, both are taken back, `ended`; else 0.
+  // As of the dropping out (dropChange()), a report that the server handles again after a restart
+  // before the file was written begins it again with the same day, so the email keeps its id.
+  uint16_t verdictStep(uint8_t before, uint8_t owes, uint16_t began, uint16_t ended, uint32_t at) {
+    const uint8_t kind = alertKind(owes);
+    const uint8_t verdict = VERDICT_OF_ALERT[kind];
     const bool was = (before & verdict) != 0;
     const bool is = (verdicts & verdict) != 0;
     if (is && !was) {
       owed |= owes;
+      verdictAt[kind - 1] = at;
       return began;
     }
     if (was && !is) {
       owed &= (uint8_t)~owes;
+      verdictAt[kind - 1] = 0;
       return ended;
     }
     return 0;
@@ -3903,26 +3944,27 @@ class ReportsTaken {
 // ---------------------------------------------------------------------------------------------
 //
 // A client's panel in its line of the server's file of panel days (writeClientLine()): an array,
-//   [version, usualSunMin, darkHours, saidAt, owed, verdicts, labelW, batteryAh, batteryType,
-//    nominalV, raisedAt, shadeKept, shadeShoulders, then for each day: end, seenMin, sunMin,
-//    maxVTenths, bestWTenths, peakWTenths, wattHours, "its profile", useWh]
+//   [version, usualSunMin, darkHours, saidAt, owed, dropAt, verdicts, labelW, batteryAh,
+//    batteryType, nominalV, raisedAt, shadeKept, shadeShoulders, then the six of verdictAt, then
+//    for each day: end, seenMin, sunMin, maxVTenths, bestWTenths, peakWTenths, wattHours,
+//    "its profile", useWh]
 // with shadeKept the half hours that hold shade as one number (ClientPanel::shadeKept(): bit k for
 // the UTC half hour k), shadeShoulders their shadows' shoulders as one number, 16 bits each from
 // the lowest (ClientPanel::shadeShoulders), the profile as writeProfile() has it, and an empty text
-// for a day without one. 1534 characters at the most (testSizes()), and one more where a line read
+// for a day without one. 1611 characters at the most (testSizes()), and one more where a line read
 // from a file gave a usual sun over a day's 1440 minutes, which the server keeps and writes back.
 // An array, not objects, because the server writes the lines of up to 20 clients from one buffer.
 //
 // A line of version 1 is read as well. The firmware before the profiles wrote it: a head of the
-// first five, and for each day the first five. It has no battery figures, no rise of the rated
-// power, no half hours that hold shade and no use, which are then none.
+// first six, and for each day the first five. It has no verdicts, no battery figures, no rise of
+// the rated power, no half hours that hold shade and no use, which are then none.
 static const uint8_t CLIENT_VERSION = 2;
-static const size_t CLIENT_HEAD = 13;
+static const size_t CLIENT_HEAD = 20;
 static const size_t CLIENT_PER_DAY = 9;
 static const uint8_t CLIENT_VERSION_1 = 1;
-static const size_t CLIENT_HEAD_1 = 5;
+static const size_t CLIENT_HEAD_1 = 6;
 static const size_t CLIENT_PER_DAY_1 = 5;
-static const size_t CLIENT_JSON_MAX = 1536;
+static const size_t CLIENT_JSON_MAX = 1616;
 
 inline bool empty(const ClientPanel &panel) {
   return panel.strip.size() == 0 && panel.darkHours == 0 && panel.saidAt == 0;
@@ -3934,6 +3976,7 @@ inline void writeClient(const ClientPanel &panel, JsonArray out) {
   out.add(panel.darkHours);
   out.add(panel.saidAt);
   out.add(panel.owed);
+  out.add(panel.dropAt);
   out.add(panel.verdicts);
   out.add(panel.labelW);
   out.add(panel.batteryAh);
@@ -3946,6 +3989,9 @@ inline void writeClient(const ClientPanel &panel, JsonArray out) {
     shoulders |= (uint64_t)panel.shadeShoulders[k] << (16U * k);
   }
   out.add(shoulders);
+  for (uint8_t k = 0; k + 1U < ALERT_KINDS; ++k) {
+    out.add(panel.verdictAt[k]);
+  }
   for (uint8_t i = 0; i < panel.strip.size(); ++i) {
     const DayMark &m = panel.strip.at(i);
     out.add(m.end);
@@ -3964,8 +4010,10 @@ inline void writeClient(const ClientPanel &panel, JsonArray out) {
 
 // False, and the panel left empty, when `in` is not what writeClient() writes, now or as
 // version 1. A line of version 2 as the firmware wrote it before the battery figures (a head of
-// seven, and eight for each day), or before the rise of the rated power and the half hours that
-// hold shade (a head of ten), is not one: that firmware was never released.
+// seven, and eight for each day), before the rise of the rated power and the half hours that hold
+// shade (a head of ten), or before the days that began the dropping out and the verdicts (a head of
+// thirteen), is not one, nor a line of version 1 before the day that began the dropping out (a
+// head of five): that firmware was never released.
 inline bool readClient(JsonArrayConst in, ClientPanel *panel) {
   memset(panel, 0, sizeof(*panel));
   const size_t size = in.size();
@@ -3982,7 +4030,8 @@ inline bool readClient(JsonArrayConst in, ClientPanel *panel) {
   if (size < head || (size - head) % perDay != 0 || (size - head) / perDay > STRIP_DAYS) {
     return false;
   }
-  if (!in[1].is<uint16_t>() || !in[2].is<uint16_t>() || !in[3].is<uint32_t>() || !in[4].is<uint8_t>()) {
+  if (!in[1].is<uint16_t>() || !in[2].is<uint16_t>() || !in[3].is<uint32_t>() || !in[4].is<uint8_t>() ||
+      !in[5].is<uint32_t>()) {
     return false;
   }
   ClientPanel read;
@@ -3991,31 +4040,32 @@ inline bool readClient(JsonArrayConst in, ClientPanel *panel) {
   read.darkHours = in[2].as<uint16_t>();
   read.saidAt = in[3].as<uint32_t>();
   read.owed = in[4].as<uint8_t>();
+  read.dropAt = in[5].as<uint32_t>();
   if (!first) {
-    if (!in[5].is<uint8_t>() || !in[6].is<uint16_t>() || !in[7].is<uint16_t>() || !in[8].is<uint8_t>() ||
-        !in[9].is<uint8_t>() || !in[10].is<uint32_t>()) {
+    if (!in[6].is<uint8_t>() || !in[7].is<uint16_t>() || !in[8].is<uint16_t>() || !in[9].is<uint8_t>() ||
+        !in[10].is<uint8_t>() || !in[11].is<uint32_t>()) {
       return false;
     }
-    read.verdicts = in[5].as<uint8_t>();
-    read.labelW = in[6].as<uint16_t>();
-    read.batteryAh = in[7].as<uint16_t>();
-    read.batteryType = in[8].as<uint8_t>();
-    read.nominalV = in[9].as<uint8_t>();
-    read.raisedAt = in[10].as<uint32_t>();
+    read.verdicts = in[6].as<uint8_t>();
+    read.labelW = in[7].as<uint16_t>();
+    read.batteryAh = in[8].as<uint16_t>();
+    read.batteryType = in[9].as<uint8_t>();
+    read.nominalV = in[10].as<uint8_t>();
+    read.raisedAt = in[11].as<uint32_t>();
     // The battery figures as verdictChange() keeps them.
     if (read.batteryAh > BATTERY_AH_MAX || read.batteryType > BATTERY_TYPE_CUSTOM ||
         (read.nominalV != 0 && !knownVolts(read.settings()))) {
       return false;
     }
-    if (!in[11].is<uint64_t>() || !in[12].is<uint64_t>()) {
+    if (!in[12].is<uint64_t>() || !in[13].is<uint64_t>()) {
       return false;
     }
     // The half hours that hold shade as verdictChange() keeps them: half hours of a day, only while
     // shade is said, with a shoulder for each of their shadows (shadeRuns()) and none past the
     // last, each up to the highest there is.
     static_assert(SHADE_SHOULDERS * 16U <= 48U, "the shoulders are one number of 15 digits at the most");
-    const uint64_t kept = in[11].as<uint64_t>();
-    const uint64_t packed = in[12].as<uint64_t>();
+    const uint64_t kept = in[12].as<uint64_t>();
+    const uint64_t packed = in[13].as<uint64_t>();
     if ((kept >> SLOTS) != 0 || (packed >> (16U * SHADE_SHOULDERS)) != 0 ||
         (kept != 0 && (read.verdicts & VERDICT_SHADE) == 0)) {
       return false;
@@ -4030,6 +4080,12 @@ inline bool readClient(JsonArrayConst in, ClientPanel *panel) {
       }
     }
     read.keepShade(kept, shoulders);
+    for (uint8_t k = 0; k + 1U < ALERT_KINDS; ++k) {
+      if (!in[14U + k].is<uint32_t>()) {
+        return false;
+      }
+      read.verdictAt[k] = in[14U + k].as<uint32_t>();
+    }
   }
   // Only the alerts and verdicts this version knows, ...
   if ((read.owed & (uint8_t)~OWED_ALL) != 0 || (read.verdicts & (uint8_t)~VERDICT_ALL) != 0) {
@@ -4044,6 +4100,14 @@ inline bool readClient(JsonArrayConst in, ClientPanel *panel) {
       ((read.owed & OWED_MARGIN) != 0 && (read.verdicts & VERDICT_MARGIN) == 0) ||
       ((read.owed & OWED_BACKUP) != 0 && (read.verdicts & VERDICT_BACKUP) == 0)) {
     return false;
+  }
+  // ... the day that began what an alert tells of while it is said, and none otherwise
+  // (dropChange(), verdictStep()), ...
+  for (uint8_t kind = 0; kind < ALERT_KINDS; ++kind) {
+    const bool said = kind == 0 ? read.usualSunMin != 0 : (read.verdicts & VERDICT_OF_ALERT[kind]) != 0;
+    if (said != (read.alertAt(kind) != 0)) {
+      return false;
+    }
   }
   // ... weak or too small only against a label, and never both (judge()), ...
   const uint8_t againstLabel = (uint8_t)(read.verdicts & (VERDICT_WEAK | VERDICT_SMALL));
@@ -4114,11 +4178,11 @@ inline bool readClient(JsonArrayConst in, ClientPanel *panel) {
 
 // One line of the server's file of panel days: {"c": the client's id, "pd": writeClient()} and a
 // newline. A line for each client, so that the file is read and written a client at a time and
-// never has to fit in RAM as one document. 1596 characters at the most with the newline, for an id
+// never has to fit in RAM as one document. 1655 characters at the most with the newline, for an id
 // of up to CLIENT_ID_MAX characters (testClientLine()), and one more with a usual sun read from a
 // file (writeClient()).
 static const size_t CLIENT_ID_MAX = 47;
-static const size_t CLIENT_LINE_MAX = 1600;
+static const size_t CLIENT_LINE_MAX = 1664;
 
 // The length written, the newline included. 0 when there is nothing to write (no id, an id too
 // long, or a panel with nothing in it) or the line does not fit `size`.
