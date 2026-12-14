@@ -141,8 +141,8 @@ static void publishNote(const char *fileName, JsonDocument &doc, bool syncNow) {
 // testChargerOnlyIsConfigured() looks at: what a request was given is noted as "key=value;".
 // Its name also goes into gCardTrace, among the kicks of the watchdog, which
 // testHubSettingsKickTheWatchdog() and testSyncWhenTheLastIsLeftOut() look at.) A request holds
-// the loop for gRequestMs, which a case can set to the Notecard library's 29 seconds, and the
-// time of the last kick is kept.
+// the loop for gRequestMs, which a case can set to an answer late within the Notecard library's
+// 30 seconds a try, and the time of the last kick is kept.
 struct J {
   std::string name;
   std::string fields;
@@ -2130,8 +2130,8 @@ static void testSyncWhenTheLastIsLeftOut() {
   }
   CHECK_TEXT(gCardTrace, "kick hub.sync kick ");
 
-  // The request takes the Notecard library's 29 seconds, as when the Notecard does not answer
-  // (Copilot's twenty-ninth review), answered in the end or not. Kicked only before it, the
+  // The request takes 29 seconds, an answer late within the Notecard library's 30 seconds a try
+  // (Copilot's twenty-ninth review), and succeeds or fails. Kicked only before it, the
   // watchdog would have gone those 29 seconds without a kick by the end of the pass, which then
   // goes on to safeSleep() with no other: that kicks first after its first piece of sleep, 5
   // seconds in ECO and 15 in LOW_POWER, and the watchdog's 30 seconds would run out. It is kicked
@@ -3174,9 +3174,9 @@ static void testChargerOnlyIsConfigured() {
 // The hub settings asked for from loop() (Copilot's twenty-seventh review): a config update that
 // turns the solar charger alone on or off on a client without monitors asks for them again while
 // the watchdog runs, as do one that changes the hardware and a Notecard that answers again
-// (checkNotecardHealth()). Each of the three requests can take the Notecard library's 29 seconds
-// when the Notecard does not answer: the watchdog is kicked before each and after the last, so
-// that the update is saved and its note deleted before 30 seconds run out. setup() calls
+// (checkNotecardHealth()). The Notecard library waits up to 30 seconds a try for the answer to
+// each of the three requests: the watchdog is kicked before each and after the last, so that the
+// update is saved and its note deleted before 30 seconds run out. setup() calls
 // initializeNotecard() before it starts the watchdog, and that call kicks nothing
 // (daily_extract.py checks which call passes which).
 static void testHubSettingsKickTheWatchdog() {

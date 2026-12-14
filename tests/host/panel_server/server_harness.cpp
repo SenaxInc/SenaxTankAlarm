@@ -2870,9 +2870,9 @@ static void testOwedAlertWaitsForServerUid() {
   gCardTrace.clear();
   retryOwedPanelAlerts();
   // Not tried: the Notecard was asked for its UID, by hub.get and then by card.version, and gave
-  // none. The email is still owed, in the file too. Either request can take the Notecard library's
-  // 29 seconds when the Notecard does not answer, and loop() kicked the watchdog only before them:
-  // it is kicked before each, and after the last (the twenty-sixth review).
+  // none. The email is still owed, in the file too. The Notecard library waits up to 30 seconds
+  // for the answer to either request, and loop() kicked the watchdog only before them: it is
+  // kicked before each, and after the last (the twenty-sixth review).
   CHECK(gEmails.size() == 2 && gCardRequests == 2 && gUidLookups == 2 && gServerUid[0] == '\0');
   CHECK_TEXT(gCardTrace, "kick hub.get kick card.version kick ");
   CHECK(panelOf(kSilas).owed == panelday::OWED_DROP);
@@ -2945,10 +2945,10 @@ static void testOwedAlertWaitsForServerUid() {
 }
 
 // The twenty-seventh review: sendEmailAlert() kicks the watchdog before each try at its note, and
-// a try can take the Notecard library's 29 seconds when the Notecard does not answer. At a
-// client's report, processNotefile() then deletes the report with a note.get of its own before
-// loop() kicks the watchdog again, and the two requests can outlast its 30 seconds. The watchdog
-// is kicked after the email, sent or not.
+// the Notecard library waits up to 30 seconds for the answer to a try. At a client's report,
+// processNotefile() then deletes the report with a note.get of its own before loop() kicks the
+// watchdog again, and the two requests can outlast its 30 seconds. The watchdog is kicked after
+// the email, sent or not.
 static void testWatchdogKickedAfterAlertEmail() {
   // Sent at the report that begins the dropping out.
   freshServer();
