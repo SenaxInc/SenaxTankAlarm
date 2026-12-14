@@ -8,18 +8,29 @@ enableDfuMode(), handleAlarm(), handleDaily(), removeClientData(), sendDailyEmai
 page's JSON that the panel work touches, each wrapped in a function of its own. Every marker must be found exactly once, so a change to the
 sketch that moves one stops the build instead of testing something else.
 """
-import os, re, sys
+import functools, os, re, sys
+# The reading of what is code (../tools/lift_from_sketch.py).
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir, 'tools'))
+from lift_from_sketch import code_in_place
 # PANEL_EXTRACT_LOOSE=1: for sketches with a planted mistake (mutate_server.py), which may lack
 # what the asserts below look for.
 LOOSE = os.environ.get('PANEL_EXTRACT_LOOSE') == '1'
 repo, out_path = sys.argv[1], sys.argv[2]
 s = open(repo + '/TankAlarm-112025-Server-BluesOpta/TankAlarm-112025-Server-BluesOpta.ino', encoding='utf-8').read()
 
+@functools.lru_cache(maxsize=None)
+def as_code(text):
+    # `text` as GCC reads it, the same length: its comments, literals and dead #if branches blanked
+    # (code_in_place() of ../tools/lift_from_sketch.py). A brace in one of them counts for nothing
+    # where the end of a function or a block is looked for, and no function is found in one.
+    return code_in_place(text)
+
 def body_end(start):
+    code = as_code(s)
     depth = 0
-    k = s.index('{', start)
+    k = code.index('{', start)
     while True:
-        c = s[k]
+        c = code[k]
         if c == '{':
             depth += 1
         elif c == '}':
@@ -29,7 +40,7 @@ def body_end(start):
         k += 1
 
 def function(name):
-    found = list(re.finditer(r'\nstatic [^\n;]*\b' + name + r'\([^;{]*\)\s*\{', s))
+    found = list(re.finditer(r'\nstatic [^\n;]*\b' + name + r'\([^;{]*\)\s*\{', as_code(s)))
     assert len(found) == 1, (name, len(found))
     start = found[0].start() + 1
     return s[start:body_end(start)]

@@ -8,15 +8,26 @@ them where it should: after a solar poll, at the start, with the daily report an
 Every marker must be found exactly once, so a change to the sketch that moves one stops the
 build instead of testing something else.
 """
-import re, sys
+import functools, os, re, sys
+# The reading of what is code (../tools/lift_from_sketch.py).
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir, 'tools'))
+from lift_from_sketch import code_in_place
 repo, out_path = sys.argv[1], sys.argv[2]
 s = open(repo + '/TankAlarm-112025-Client-BluesOpta/TankAlarm-112025-Client-BluesOpta.ino', encoding='utf-8').read()
 
+@functools.lru_cache(maxsize=None)
+def as_code(text):
+    # `text` as GCC reads it, the same length: its comments, literals and dead #if branches blanked
+    # (code_in_place() of ../tools/lift_from_sketch.py). A brace in one of them counts for nothing
+    # where the end of a function or a block is looked for, and no function is found in one.
+    return code_in_place(text)
+
 def body_end(start):
+    code = as_code(s)
     depth = 0
-    k = s.index('{', start)
+    k = code.index('{', start)
     while True:
-        c = s[k]
+        c = code[k]
         if c == '{':
             depth += 1
         elif c == '}':
@@ -26,7 +37,7 @@ def body_end(start):
         k += 1
 
 def function(name):
-    found = list(re.finditer(r'\n(?:static [^\n;]*\b|void )' + name + r'\([^;{]*\)\s*\{', s))
+    found = list(re.finditer(r'\n(?:static [^\n;]*\b|void )' + name + r'\([^;{]*\)\s*\{', as_code(s)))
     assert len(found) == 1, (name, len(found))
     start = found[0].start() + 1
     return s[start:body_end(start)]
@@ -233,8 +244,8 @@ solar_tail = '      logSolarPollSnapshot(now, alert);\n    }\n  }\n'
 once(code_of(loop), solar_note + solar_tail, 'loop()')
 head_at = loop.index(solar_head)
 note_at2 = loop.index(solar_note, head_at)
-left_out = loop[head_at + len(solar_head):note_at2]
-left_code = '\n'.join(line for line in left_out.split('\n') if not line.lstrip().startswith('//'))
+# (Read as code, as_code(): a word or a brace in a comment or a literal counts for nothing.)
+left_code = as_code(loop)[head_at + len(solar_head):note_at2]
 # (The chemistry check's switch has a break for each of its four cases, and no other is there.)
 assert left_code.count('break;') == left_code.count('case SolarManager::CHEMISTRY_CHECK_') == 4, left_code.count('break;')
 for word in ['return', 'continue', 'goto', 'gPanel', 'gSolarTry', 'notePanel', 'timeSolarPoll', 'panelPollSpacing',

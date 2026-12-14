@@ -60,6 +60,8 @@ COMMON  := $(wildcard $(COMMON_DIR)/*.h) $(COMMON_DIR)/TankAlarm_Solar.cpp
 LIFTED  := $(BUILD_DIR)/lifted.inc
 DAILY_TYPES := $(BUILD_DIR)/lifted_types.inc
 DAILY_CODE  := $(BUILD_DIR)/lifted_code.inc
+# Both scripts read the sketch as this one does (its code_in_place()).
+READER      := $(SUITE_DIR)/../tools/lift_from_sketch.py
 
 CLIENT_SRC  := $(SUITE_DIR)/client_harness.cpp
 CLIENT_DEPS := $(CLIENT_SRC) $(LIFTED) $(COMMON) $(SUITE_DIR)/failing_alloc.h $(SUITE_DIR)/stub/Arduino.h
@@ -89,7 +91,7 @@ test: all
 check-arduinojson:
 	@[ -f "$(ARDUINOJSON_DIR)/ArduinoJson.h" ] || { echo "Set ARDUINOJSON_DIR to the src folder of ArduinoJson v7.4.3"; exit 1; }
 
-$(LIFTED): $(SKETCH) $(COMMON_DIR)/TankAlarm_Solar.cpp $(COMMON_DIR)/TankAlarm_Solar.h $(SUITE_DIR)/extract.py
+$(LIFTED): $(SKETCH) $(COMMON_DIR)/TankAlarm_Solar.cpp $(COMMON_DIR)/TankAlarm_Solar.h $(SUITE_DIR)/extract.py $(READER)
 	@mkdir -p $(BUILD_DIR)
 	$(PYTHON) $(SUITE_DIR)/extract.py $(REPO_ROOT) $@ > /dev/null
 
@@ -97,7 +99,7 @@ $(LIFTED): $(SKETCH) $(COMMON_DIR)/TankAlarm_Solar.cpp $(COMMON_DIR)/TankAlarm_S
 # code's still there), the rule runs all the same: FORCE, which is never up to date, is then a
 # prerequisite of it. (Not a grouped target, "&:", which GNU make has only from 4.3 on: macOS
 # comes with 3.81.)
-$(DAILY_CODE): $(SKETCH) $(COMMON) $(SUITE_DIR)/daily_extract.py $(if $(wildcard $(DAILY_TYPES)),,FORCE)
+$(DAILY_CODE): $(SKETCH) $(COMMON) $(SUITE_DIR)/daily_extract.py $(READER) $(if $(wildcard $(DAILY_TYPES)),,FORCE)
 	@mkdir -p $(BUILD_DIR)
 	$(PYTHON) $(SUITE_DIR)/daily_extract.py $(REPO_ROOT) $(DAILY_TYPES) $(DAILY_CODE) > /dev/null
 $(DAILY_TYPES): $(DAILY_CODE)
