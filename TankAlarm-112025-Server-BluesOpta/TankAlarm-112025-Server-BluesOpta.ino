@@ -16713,10 +16713,12 @@ static void notePanelEstimateInputsDue() {
 // folds the old panels' later days into the new record; a write that fails is tried again soon
 // (gPanelEstimatesSaveSoon). That is a write for each change of the count, an owner's action; no
 // other change of the settings asks for one before the daily write. A client whose clock is more
-// than CLOCK_AHEAD_SEC ahead is a limit: the first day that folds can hold up to 20 minutes before
-// the save, more where its report waited on its Notecard (noteTime() then takes the time that the
-// report reached Notehub in place of the client's own, and places its half hours by that, as much
-// later than they were; or takes the client's own where the report waited long enough).
+// than CLOCK_AHEAD_SEC ahead folds nothing into the record: noteTime() then takes the time that
+// the report reached Notehub in place of the client's own, and notePanelDay() keeps the day
+// without its profile, which is of the client's clock, so that the day is of no kind. (Where the
+// report waited long enough on its Notecard for the server to take the client's own time, the
+// first day that folds can hold as much time before the save as the clock is ahead by more than
+// CLOCK_AHEAD_SEC: a limit.)
 static void notePanelEstimateConfig(const char *clientUid, JsonVariantConst config) {
   if (!gPanelEstimatesTaken) {
     // The file is still to be read: after a start, and after a restore until the restored file is

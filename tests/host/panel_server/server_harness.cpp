@@ -12476,10 +12476,12 @@ static void testEstimateSaveRoundsToTheHalfHour() {
 // the server takes: after a save at 13:19:59 the report at 13:30:30 a day later by that clock,
 // whose oldest half hour began a second after the save, folds, as a day close after lastEnd; after
 // a save at 13:20:00.5 it is not folded, as that half hour began half a second before the save. A
-// clock fifteen minutes ahead is a limit: the server takes the time that its note reached Notehub
-// in place of the client's own and places the client's half hours by it, fifteen minutes later
-// than they were, and the report at 13:45:40 a day after a save at 13:19:00, 13:31:10 by the
-// server's clock, folds, though its oldest half hour began at 13:15, before the save (pinned).
+// clock fifteen minutes ahead: the server takes the time that its note reached Notehub in place of
+// the client's own, and keeps the day without its profile (notePanelDay()), so the report at
+// 13:45:40 a day after a save at 13:19:00, 13:31:10 by the server's clock, whose oldest half hour
+// began at 13:15, before the save, raises nothing, and nor does the report a day after it: their
+// days move lastEnd on as days of no kind. (Before PR 347 kept such a day's profile out, that
+// report folded, a limit.)
 static void testEstimateSaveWithClientClockAhead() {
   const auto noteSettings = [](const char *uid, const char *payload) {
     JsonDocument doc;
@@ -12513,7 +12515,7 @@ static void testEstimateSaveWithClientClockAhead() {
       {120.0, at13 + 29.0 * 60.0, at13 + kDaySec + 31UL * 60UL, false},
       {600.0, at13 + 19.0 * 60.0 + 59.0, at13 + kDaySec + 30UL * 60UL + 30UL, true},
       {600.0, at13 + 20.0 * 60.0 + 0.5, at13 + kDaySec + 30UL * 60UL + 30UL, false},
-      {900.0, at13 + 19.0 * 60.0, at13 + kDaySec + 45UL * 60UL + 40UL, true},
+      {900.0, at13 + 19.0 * 60.0, at13 + kDaySec + 45UL * 60UL + 40UL, false},
   };
   for (const Way &w : ways) {
     freshServer();
@@ -12537,23 +12539,27 @@ static void testEstimateSaveWithClientClockAhead() {
     const double oldest = (double)panelday::heldHalf(w.t, 27) * panelday::SLOT_SEC - w.ahead;
     CHECK(panelday::heldHalf(w.t, 27) == (at13 + 1800UL) / 1800UL);
     report(w.t, w.ahead);
-    // The day is taken, and ends at the client's time, or (fifteen minutes ahead) at the note's.
+    // The day is taken, and ends at the client's time, or (fifteen minutes ahead) at the note's,
+    // without its profile.
     const bool ownTime = w.ahead <= panelday::CLOCK_AHEAD_SEC;
     const uint32_t end = ownTime ? w.t : (uint32_t)((double)w.t - w.ahead + 30.0);
-    CHECK(panelOf("dev:1").strip.size() == 4 && panelOf("dev:1").strip.newest()->end == end);
-    CHECK(ownTime ? (oldest < w.save) != w.folds : (oldest < w.save && w.folds));
+    CHECK(panelOf("dev:1").strip.size() == 4 && panelOf("dev:1").strip.newest()->end == end &&
+          panelday::hasProfile(*panelOf("dev:1").strip.newest()) == ownTime);
+    CHECK(ownTime ? (oldest < w.save) != w.folds : (oldest < w.save && !w.folds));
     const panelday::Estimate after = estimateOf("dev:1");
     if (w.folds) {
       CHECK(after.lastEnd == end && after.pkTenths[0] == 181);
     } else {
-      CHECK(after.lastEnd == one.lastEnd && after.pkTenths[0] == 0 && after.pkTenths[1] == 0);
+      // Not folded: lastEnd stays, or (fifteen minutes ahead) moves on to the day, of no kind.
+      CHECK(after.lastEnd == (ownTime ? one.lastEnd : end) && after.pkTenths[0] == 0 && after.pkTenths[1] == 0);
     }
     CHECK(after.harvestDays[0] + after.harvestDays[1] == 0 && after.count == 1);
     if (!w.folds) {
-      // The report a day later holds none of the old panels' half hours, and folds.
+      // The report a day later holds none of the old panels' half hours, and folds; fifteen
+      // minutes ahead it has no profile either, and raises nothing.
       report(w.t + kDaySec, w.ahead);
       const panelday::Estimate next = estimateOf("dev:1");
-      CHECK(next.lastEnd == w.t + kDaySec && next.pkTenths[0] == 181 && next.count == 1);
+      CHECK(next.lastEnd == end + kDaySec && next.pkTenths[0] == (ownTime ? 181 : 0) && next.count == 1);
     }
   }
 }
