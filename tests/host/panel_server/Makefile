@@ -11,17 +11,17 @@
 # the .ino by their text (python3): the panel's alarm notes and their texts, the days the server
 # keeps for each client and the drop email, a daily report that reaches the server twice, the
 # email that is owed when the Notecard does not take it and its retries (each client's by the
-# time of its own last try, the turn after a
-# refusal and after a removal, a restart between the email and the write of the file, which sends
-# the email again rather than losing it), the file of panel days (written after the email, a file
-# that cannot be read yet and what arrives meanwhile, a file with more lines than the table, a
-# table that is full, removals, writes that fail), the daily email's lines and the site page's
-# data, with memory, Strings and reads of the file that fail, a 32-bit clock that wraps and a
-# Notecard that refuses. It runs the sketch's own sendEmailAlert() and loadContactsConfig() on
-# Arduino's own String: the String.h and String.cpp of ArduinoCore-API, which the Opta's core is
-# built on, with String.cpp built unchanged (string_prefix.h is put in front of it, so that its
-# realloc() is the harness's, which can refuse). ARDUINO_HOST_DIR is a folder that holds that
-# repository at the release the suite is pinned to, which CI clones into it:
+# time of its own last try, the turn after a refusal and after a removal, the email sent from
+# loop() once the report is handled, a restart on the way to it, which sends it once), the file of
+# panel days (written with the email owed before it goes out, a file that cannot be read yet and
+# what arrives meanwhile, a file with more lines than the table, a table that is full, removals,
+# writes that fail), the daily email's lines and the site page's data, with memory, Strings and
+# reads of the file that fail, a 32-bit clock that wraps and a Notecard that refuses. It runs the
+# sketch's own sendEmailAlert() and loadContactsConfig() on Arduino's own String: the String.h and
+# String.cpp of ArduinoCore-API, which the Opta's core is built on, with String.cpp built unchanged
+# (string_prefix.h is put in front of it, so that its realloc() is the harness's, which can
+# refuse). ARDUINO_HOST_DIR is a folder that holds that repository at the release the suite is
+# pinned to, which CI clones into it:
 #
 #   git clone --depth 1 --branch 1.5.2 https://github.com/arduino/ArduinoCore-API.git
 #

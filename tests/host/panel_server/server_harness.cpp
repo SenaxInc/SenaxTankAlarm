@@ -757,7 +757,9 @@ static void alarmNote(const char *json, double epoch) {
   }
   handleAlarm(doc, epoch);
 }
-static void dailyNote(const char *json, double epoch) {
+// A daily report handled (handleDaily()), and nothing after it: the server as it is when
+// processNotefile()'s handler has returned, before the note is deleted and loop() goes on.
+static void dailyHandled(const char *json, double epoch) {
   JsonDocument doc;
   if (deserializeJson(doc, json) != DeserializationError::Ok) {
     printf("bad test JSON: %s\n", json);
@@ -765,17 +767,34 @@ static void dailyNote(const char *json, double epoch) {
   }
   handleDaily(doc, epoch);
 }
+// A daily report as the server takes it: handled, deleted from the Notecard (processNotefile(),
+// which is not part of this harness and asks nothing of what is here), and then loop()'s panel
+// passes, which send an alert email that the report owes.
+static void dailyNote(const char *json, double epoch) {
+  dailyHandled(json, epoch);
+  loopPanels();
+}
 // A daily report of `uid` for the day that ends at `end`, as the client writes it.
-static void dailyReport(const char *uid, const char *site, uint32_t end, unsigned sunMin, unsigned seenMin = 1440,
-                        const char *more = "") {
+static std::string dailyJson(const char *uid, const char *site, uint32_t end, unsigned sunMin, unsigned seenMin = 1440,
+                             const char *more = "") {
   char json[512];
   snprintf(json, sizeof(json),
            "{\"c\":\"%s\",\"s\":\"%s\",\"t\":%lu,\"p\":0,\"v\":12.9,\"vs\":\"mppt\","
            "\"solar\":{\"bv\":12.9,\"av\":0.3,\"panel\":{\"seen\":%u,\"sun\":%u,\"vMax\":19.2,\"wMax\":54.9%s}},"
            "\"sensors\":[],\"m\":false}",
            uid, site, (unsigned long)end, seenMin, sunMin, more);
+  return json;
+}
+// That report, as the server takes it (dailyNote()).
+static void dailyReport(const char *uid, const char *site, uint32_t end, unsigned sunMin, unsigned seenMin = 1440,
+                        const char *more = "") {
   gNow = (double)end + 40.0;
-  dailyNote(json, (double)end + 30.0);
+  dailyNote(dailyJson(uid, site, end, sunMin, seenMin, more).c_str(), (double)end + 30.0);
+}
+// That report handled, and no more (dailyHandled()).
+static void reportHandled(const char *uid, const char *site, uint32_t end, unsigned sunMin) {
+  gNow = (double)end + 40.0;
+  dailyHandled(dailyJson(uid, site, end, sunMin).c_str(), (double)end + 30.0);
 }
 // What the client list's pass over its clients adds to the entry of the client `uid`: its
 // panel's badge, or nothing.
@@ -1886,6 +1905,26 @@ static void testAlarmSeenInDailyReport() {
   CHECK(panelOf(kSilas).darkHours == 26);
 }
 
+// Seven usual days and two short ones for a client: the second begins the dropping out.
+static void dropBegins(const char *uid, const char *site) {
+  for (int d = 0; d < 7; ++d) dailyReport(uid, site, kDay0 + (uint32_t)d * kDaySec, 829);
+  dailyReport(uid, site, kDay0 + 7UL * kDaySec, 266);
+  dailyReport(uid, site, kDay0 + 8UL * kDaySec, 250);
+}
+// The same for each of `uids`: first the reports of the days before for each, in turn, and then the
+// report of the day that begins the dropping out for each, in turn, handled with no loop() pass
+// after it (reportHandled()). Each of their emails is owed and due then, and none was tried.
+static void dropsBegun(const std::vector<std::string> &uids) {
+  for (const std::string &uid : uids) {
+    for (int d = 0; d < 7; ++d) dailyReport(uid.c_str(), "", kDay0 + (uint32_t)d * kDaySec, 829);
+    dailyReport(uid.c_str(), "", kDay0 + 7UL * kDaySec, 266);
+  }
+  for (const std::string &uid : uids) reportHandled(uid.c_str(), "", kDay0 + 8UL * kDaySec, 250);
+}
+// The head of kSilas's line in the file of panel days once its dropping out began at day 8, up to
+// what the panel owes.
+static const std::string kSilasHead = "{\"c\":\"dev:860000000000001\",\"pd\":[1,829,0,1797062400,";
+
 static void testDroppingOut() {
   freshServer();
   strcpy(gClientConfigs[0].uid, kSilas);
@@ -1897,25 +1936,26 @@ static void testDroppingOut() {
   CHECK(gEmails.empty());
   CHECK_TEXT(emailLines((double)(kDay0 + 7UL * kDaySec) + 100.0), "null");
   dailyReport(kSilas, "Silas", kDay0 + 8UL * kDaySec, 250);
-  // An email alert, once, to the contacts that take them; no text.
+  // An email alert, once, to the contacts that take them; no text. It names the site the server
+  // knows (the config's), not the report's: loop() sends it once the report is handled.
   CHECK(gEmails.size() == 1 && gSms.empty());
   CHECK_TEXT(gEmails.empty() ? "" : gEmails[0].subject, "TankAlarm Solar Panel");
   CHECK_TEXT(gEmails.empty() ? "" : gEmails[0].message,
-             "Silas: the solar panel is dropping out. On 2 of the last 3 days it showed sun for less than 60% of the "
-             "usual 13.8 h a day (4.2 h in the last day). Cloud alone should not do this: look for a loose or "
+             "Silas Config: the solar panel is dropping out. On 2 of the last 3 days it showed sun for less than 60% "
+             "of the usual 13.8 h a day (4.2 h in the last day). Cloud alone should not do this: look for a loose or "
              "corroded connection, a failing panel or new shade.");
   CHECK(logHas("Solar panel of dev:860000000000001 is dropping out", "warn"));
   CHECK(!logHas("shows its usual sun again", "info"));
   CHECK(panelOf(kSilas).usualSunMin == 829);
-  // The email went out before the file was written: the file was then the one of the day
-  // before, with nothing dropping out and without this day.
+  // The email went out after the file was written: the file then held this day, and the email as
+  // owed. Sent, it is written again, with nothing owed.
   const std::string day8 = std::to_string(kDay0 + 8UL * kDaySec);
   if (!gEmails.empty()) {
-    CHECK(gEmails[0].fileThen.rfind("{\"c\":\"dev:860000000000001\",\"pd\":[1,0,0,", 0) == 0);
-    CHECK(gEmails[0].fileThen.find(day8) == std::string::npos);
+    CHECK(gEmails[0].fileThen.rfind(kSilasHead + "1,", 0) == 0);
+    CHECK(gEmails[0].fileThen.find(day8) != std::string::npos);
   }
   CHECK(fileText().find(day8) != std::string::npos);
-  CHECK(fileText().rfind("{\"c\":\"dev:860000000000001\",\"pd\":[1,829,0,", 0) == 0);
+  CHECK(fileText().rfind(kSilasHead + "0,", 0) == 0);
   CHECK_TEXT(pageJson(kSilas),
              "{\"pan\":{\"st\":\"drop\",\"at\":1797062400,\"day\":1797062400,\"sun\":250,\"v\":19.2,\"w\":54.9,\"usual\":829}}");
   // The daily email names the site the server knows (the config's).
@@ -1938,40 +1978,92 @@ static void testDroppingOut() {
   CHECK(gEmails.size() == 1);
   CHECK_TEXT(emailLines((double)(kDay0 + 11UL * kDaySec) + 100.0), "null");
 
-  // A restart between the email and the write: the file is the one of the day before, so the
-  // report, which the Notecard still has, is handled again as a day the server does not hold.
-  // The email goes to the Notecard a second time, with the id of the first: the bridge sends it
-  // once.
-  freshServer();
-  for (int d = 0; d < 7; ++d) dailyReport(kSilas, "Silas", kDay0 + (uint32_t)d * kDaySec, 829);
-  dailyReport(kSilas, "Silas", kDay0 + 7UL * kDaySec, 266);
-  const std::string fileBefore = fileText();
-  dailyReport(kSilas, "Silas", kDay0 + 8UL * kDaySec, 250);
-  CHECK(gEmails.size() == 1);
-  const std::string fileAfter = fileText();
-  CHECK(fileAfter != fileBefore);
-  writeFileText(fileBefore);
-  restartServer({kSilas});
-  CHECK(panelOf(kSilas).usualSunMin == 0 && panelOf(kSilas).strip.size() == 8);
-  dailyReport(kSilas, "Silas", kDay0 + 8UL * kDaySec, 250);
-  CHECK(gEmails.size() == 2);
-  if (gEmails.size() == 2) {
-    CHECK_TEXT(gEmails[1].message.c_str(), gEmails[0].message.c_str());
-    CHECK(!gEmails[0].id.empty() && gEmails[1].id == gEmails[0].id);
+  // The report's handler asks nothing of the Notecard (the review's thirty-first round): it takes
+  // the day, and writes the file with the email owed, which loop() sends once the report is
+  // handled. The Notecard keeps a note until its handler returns, and a request that it does not
+  // answer holds the server past the watchdog's 30 seconds: with the email sent from the handler,
+  // a restart then had the report handled again at each start, and the email tried again. A
+  // restart (the watchdog's, say) on the way to the email loses nothing now, and sends it once:
+  // 0, before the file is written: the report, which the Notecard still has, is handled again as
+  //    a day the server does not hold, and owes the email again;
+  // 1, after it, before the Notecard deletes the report: the report is handled again, its day is
+  //    held then, and makes the email that the file owes due at once;
+  // 2, after the report is deleted: the file owes the email, and loop() sends it five minutes
+  //    after the start;
+  // 3, between the email and the write after it: the file still owes it, and it goes to the
+  //    Notecard a second time five minutes after the start, with the message id of the first
+  //    (sendOwedPanelAlerts()): the bridge sends it once.
+  for (int when = 0; when < 4; ++when) {
+    freshServer();
+    for (int d = 0; d < 7; ++d) dailyReport(kSilas, "Silas", kDay0 + (uint32_t)d * kDaySec, 829);
+    dailyReport(kSilas, "Silas", kDay0 + 7UL * kDaySec, 266);
+    const std::string fileBefore = fileText();
+    gCardRequests = 0;
+    gCardTrace.clear();
+    gMillis = 500000;
+    reportHandled(kSilas, "Silas", kDay0 + 8UL * kDaySec, 250);
+    CHECK(gCardRequests == 0 && gCardTrace.empty() && gEmails.empty());
+    CHECK(panelOf(kSilas).owed == panelday::OWED_DROP && !gPanelDaysDirty);
+    const std::string fileOwed = fileText();
+    CHECK(fileOwed.rfind(kSilasHead + "1,", 0) == 0 && fileOwed.find(day8) != std::string::npos);
+    if (when == 0) {
+      writeFileText(fileBefore);
+      restartServer({kSilas});
+      CHECK(panelOf(kSilas).usualSunMin == 0 && panelOf(kSilas).strip.size() == 8);
+      dailyReport(kSilas, "Silas", kDay0 + 8UL * kDaySec, 250);
+    } else if (when == 1) {
+      restartServer({kSilas});
+      CHECK(panelOf(kSilas).owed == panelday::OWED_DROP && panelOf(kSilas).strip.size() == 9);
+      loopPanels();
+      CHECK(gEmails.empty());
+      dailyReport(kSilas, "Silas", kDay0 + 8UL * kDaySec, 250);
+    } else if (when == 2) {
+      restartServer({kSilas});
+      gMillis = 299999;
+      loopPanels();
+      CHECK(gEmails.empty());
+      gMillis = 300000;
+      loopPanels();
+    } else {
+      gWritesToFail = 1;
+      loopPanels();
+      CHECK(gEmails.size() == 1 && gPanelDaysDirty);
+      CHECK_TEXT(fileText().c_str(), fileOwed.c_str());
+      restartServer({kSilas});
+      CHECK(panelOf(kSilas).owed == panelday::OWED_DROP);
+      gMillis = 299999;
+      loopPanels();
+      CHECK(gEmails.size() == 1);
+      gMillis = 300000;
+      loopPanels();
+    }
+    CHECK(gEmails.size() == (when == 3 ? 2u : 1u));
+    if (gEmails.size() == 2) {
+      CHECK_TEXT(gEmails[1].message.c_str(), gEmails[0].message.c_str());
+      CHECK(!gEmails[0].id.empty() && gEmails[1].id == gEmails[0].id);
+    }
+    CHECK(!gEmails.empty() && gEmails.back().fileThen.rfind(kSilasHead + "1,", 0) == 0);
+    CHECK(panelOf(kSilas).owed == 0 && !gPanelDaysDirty);
+    const std::string fileAfter = fileText();
+    CHECK(fileAfter.rfind(kSilasHead + "0,", 0) == 0 && fileAfter.find(day8) != std::string::npos);
+    // A restart after the write: the day is held, and its report alerts nothing a second time.
+    restartServer({kSilas});
+    CHECK(panelOf(kSilas).usualSunMin == 829 && panelOf(kSilas).strip.size() == 9 && panelOf(kSilas).owed == 0);
+    dailyReport(kSilas, "Silas", kDay0 + 8UL * kDaySec, 250);
+    gMillis += 300000;
+    loopPanels();
+    CHECK(gEmails.size() == (when == 3 ? 2u : 1u));
+    CHECK_TEXT(fileText().c_str(), fileAfter.c_str());
   }
-  CHECK_TEXT(fileText().c_str(), fileAfter.c_str());
-  // A restart after the write: the day is held, and its report alerts nothing a second time.
-  restartServer({kSilas});
-  CHECK(panelOf(kSilas).usualSunMin == 829 && panelOf(kSilas).strip.size() == 9);
-  dailyReport(kSilas, "Silas", kDay0 + 8UL * kDaySec, 250);
-  CHECK(gEmails.size() == 2);
-  CHECK_TEXT(fileText().c_str(), fileAfter.c_str());
 
   // A short day, then the short day before it arriving late: with it two of the last three days
   // are short, and its report begins the dropping out (the review's twenty-second round). The
   // email gives the newest day's sun. The first of the two a second time, and the next day's
   // report, alert nothing more.
   freshServer();
+  strcpy(gClientConfigs[0].uid, kSilas);
+  strcpy(gClientConfigs[0].site, "Silas");
+  gClientConfigCount = 1;
   for (int d = 0; d < 7; ++d) dailyReport(kSilas, "Silas", kDay0 + (uint32_t)d * kDaySec, 829);
   dailyReport(kSilas, "Silas", kDay0 + 9UL * kDaySec, 266);
   CHECK(gEmails.empty());
@@ -1989,9 +2081,11 @@ static void testDroppingOut() {
   CHECK(gEmails.size() == 1);
   CHECK(panelOf(kSilas).usualSunMin == 829 && panelOf(kSilas).owed == 0);
 
-  // The alert names the report's site, else the config's, else a sensor's (also when the
-  // config has none), else the client.
-  const char *const kWant[] = {"Report Site: the solar", "Silas Config: the solar", "Sensor Site: the solar",
+  // The alert names the site the server knows: the config's, else a sensor's (also when the config
+  // has none), else the client. Not the report's own (0): loop() sends the email once the report is
+  // handled. (handleDaily() gives the report's site to the client's sensors that the report holds,
+  // after the panel's day: a client with monitors has it among the sensors' then.)
+  const char *const kWant[] = {"dev:860000000000001: the solar", "Silas Config: the solar", "Sensor Site: the solar",
                                "dev:860000000000001: the solar", "Sensor Site: the solar",
                                "dev:860000000000001: the solar"};
   for (int which = 0; which < 6; ++which) {
@@ -2021,14 +2115,6 @@ static void testDroppingOut() {
     if (!gEmails.empty() && gEmails[0].message.rfind(kWant[which], 0) != 0) printf("  got: %s\n", gEmails[0].message.c_str());
   }
 }
-
-// Seven usual days and two short ones for a client: the second begins the dropping out.
-static void dropBegins(const char *uid, const char *site) {
-  for (int d = 0; d < 7; ++d) dailyReport(uid, site, kDay0 + (uint32_t)d * kDaySec, 829);
-  dailyReport(uid, site, kDay0 + 7UL * kDaySec, 266);
-  dailyReport(uid, site, kDay0 + 8UL * kDaySec, 250);
-}
-static const std::string kSilasHead = "{\"c\":\"dev:860000000000001\",\"pd\":[1,829,0,1797062400,";
 
 // The email about a panel that begins to drop out is owed until the Notecard has its note.
 static void testOwedAlertEmail() {
@@ -2097,7 +2183,8 @@ static void testOwedAlertEmail() {
   // An email still owed while later days arrive (the review's twenty-second round). A good day,
   // and another 72 hours later, more than the 60 hours of the last days: they do not end the
   // dropping out, and leave no short day among the last days. The email that goes out then tells
-  // of the earlier days that began it.
+  // of the earlier days that began it. (Each report five minutes after the last refusal: one
+  // that comes sooner waits for the pause, as the next case shows.)
   freshServer();
   for (int d = 0; d < 7; ++d) dailyReport(kSilas, "Silas", kDay0 + (uint32_t)d * kDaySec, 829);
   dailyReport(kSilas, "Silas", kDay0 + 7UL * kDaySec, 266);
@@ -2105,17 +2192,35 @@ static void testOwedAlertEmail() {
   dailyReport(kSilas, "Silas", kDay0 + 8UL * kDaySec, 250);
   CHECK(gEmails.empty() && panelOf(kSilas).owed == panelday::OWED_DROP);
   gCardReplies = {CARD_ERR, CARD_ERR};
+  gMillis += 300000;
   dailyReport(kSilas, "Silas", kDay0 + 9UL * kDaySec, 829);
   CHECK(gCardRequests == 4 && gEmails.empty() && panelOf(kSilas).owed == panelday::OWED_DROP);
+  gMillis += 300000;
   dailyReport(kSilas, "Silas", kDay0 + 12UL * kDaySec, 829);
   CHECK(gCardRequests == 5 && gEmails.size() == 1);
   CHECK(panelOf(kSilas).owed == 0 && panelOf(kSilas).usualSunMin == 829);
   CHECK_TEXT(gEmails.empty() ? "" : gEmails[0].message,
-             "Silas: the solar panel is dropping out. Earlier, on 2 of 3 days, it showed sun for less than 60% of the "
-             "usual 13.8 h a day (13.8 h in the last day). Cloud alone should not do this: look for a loose or "
-             "corroded connection, a failing panel or new shade.");
+             "dev:860000000000001: the solar panel is dropping out. Earlier, on 2 of 3 days, it showed sun for less "
+             "than 60% of the usual 13.8 h a day (13.8 h in the last day). Cloud alone should not do this: look for a "
+             "loose or corroded connection, a failing panel or new shade.");
   dailyReport(kSilas, "Silas", kDay0 + 13UL * kDaySec, 829);
   CHECK(panelOf(kSilas).usualSunMin == 0 && gEmails.size() == 1);
+  // A report that comes during the pause after a refusal makes its client's email due, and it
+  // waits for the pause like any other: no try until five minutes after the refusal, and the first
+  // pass after that sends it.
+  freshServer();
+  for (int d = 0; d < 7; ++d) dailyReport(kSilas, "Silas", kDay0 + (uint32_t)d * kDaySec, 829);
+  dailyReport(kSilas, "Silas", kDay0 + 7UL * kDaySec, 266);
+  gCardReplies = {CARD_ERR, CARD_ERR};
+  gMillis = 500000;
+  dailyReport(kSilas, "Silas", kDay0 + 8UL * kDaySec, 250);
+  CHECK(gCardRequests == 2 && gEmails.empty() && gPanelAlertRefused);
+  gMillis = 799999;
+  dailyReport(kSilas, "Silas", kDay0 + 9UL * kDaySec, 829);
+  CHECK(gCardRequests == 2 && gEmails.empty() && panelOf(kSilas).owed == panelday::OWED_DROP);
+  gMillis = 800000;
+  loopPanels();
+  CHECK(gCardRequests == 3 && gEmails.size() == 1 && panelOf(kSilas).owed == 0);
 
   // One refusal: the email alert's own second try sends it, and nothing is owed.
   freshServer();
@@ -2151,13 +2256,15 @@ static void testOwedAlertEmail() {
   }
 
   // No memory to read the contacts' file: who takes email alerts is not known then, which is
-  // not "nobody". Owed, and sent when the memory is there.
+  // not "nobody". Owed, and sent when the memory is there. (The memory fails once the report is
+  // handled: the file's write, which the handler makes, takes memory too.)
   freshServer();
   for (int d = 0; d < 7; ++d) dailyReport(kSilas, "Silas", kDay0 + (uint32_t)d * kDaySec, 829);
   dailyReport(kSilas, "Silas", kDay0 + 7UL * kDaySec, 266);
+  reportHandled(kSilas, "Silas", kDay0 + 8UL * kDaySec, 250);
   gMallocsToFail = 1;
   gSerial.clear();
-  dailyReport(kSilas, "Silas", kDay0 + 8UL * kDaySec, 250);
+  loopPanels();
   CHECK(gMallocsToFail == 0 && gOpenFiles == 0);
   CHECK(gEmails.empty() && gCardRequests == 0);
   CHECK(panelOf(kSilas).owed == panelday::OWED_DROP);
@@ -2346,14 +2453,19 @@ static void testOwedAlertEmail() {
   retryOwedPanelAlerts();
   CHECK(gEmails.size() == 1);
 
-  // The next day's report comes while the alert is owed: it is tried with the report, and
-  // names the report's site.
+  // The next day's report comes while the alert is owed, five minutes after the refusal: the pass
+  // after the report sends it, with the day that the report brought, and the site the server
+  // knows (its config's).
   freshServer();
+  strcpy(gClientConfigs[0].uid, kSilas);
+  strcpy(gClientConfigs[0].site, "Silas");
+  gClientConfigCount = 1;
   for (int d = 0; d < 7; ++d) dailyReport(kSilas, "Silas", kDay0 + (uint32_t)d * kDaySec, 829);
   dailyReport(kSilas, "Silas", kDay0 + 7UL * kDaySec, 266);
   gCardReplies = {CARD_ERR, CARD_ERR};
   dailyReport(kSilas, "Silas", kDay0 + 8UL * kDaySec, 250);
   CHECK(gEmails.empty());
+  gMillis += 300000;
   dailyReport(kSilas, "Silas", kDay0 + 9UL * kDaySec, 240);
   CHECK(gEmails.size() == 1 && panelOf(kSilas).owed == 0);
   CHECK(!gEmails.empty() && gEmails[0].message.find("(4.0 h in the last day)") != std::string::npos);
@@ -2365,8 +2477,10 @@ static void testOwedAlertEmail() {
   dailyReport(kSilas, "Silas", kDay0 + 7UL * kDaySec, 266);
   gCardReplies = {CARD_ERR, CARD_ERR, CARD_ERR, CARD_ERR, CARD_ERR, CARD_ERR};
   dailyReport(kSilas, "Silas", kDay0 + 8UL * kDaySec, 250);
+  gMillis += 300000;
   dailyReport(kSilas, "Silas", kDay0 + 9UL * kDaySec, 829);
   CHECK(gCardRequests == 4 && panelOf(kSilas).owed == panelday::OWED_DROP);
+  gMillis += 300000;
   dailyReport(kSilas, "Silas", kDay0 + 10UL * kDaySec, 829);
   CHECK(gCardRequests == 4);
   CHECK(panelOf(kSilas).owed == 0 && panelOf(kSilas).usualSunMin == 0);
@@ -2380,16 +2494,13 @@ static void testOwedAlertEmail() {
   // Two clients owe an alert: one pass of loop() sends both and writes the file once. A client
   // that owes nothing is left alone.
   freshServer();
-  gCardReplies = {CARD_ERR, CARD_ERR};
-  dropBegins("dev:1", "North");
-  gCardReplies = {CARD_ERR, CARD_ERR};
-  dropBegins("dev:2", "South");
   dropBegins("dev:3", "East");
-  CHECK(gEmails.size() == 1);                   // the third client's, which the Notecard took
+  CHECK(gEmails.size() == 1);                   // the first client's, which the Notecard took
+  dropsBegun({"dev:1", "dev:2"});
+  CHECK(gEmails.size() == 1 && gCardRequests == 1);
   CHECK(panelOf("dev:1").owed == panelday::OWED_DROP && panelOf("dev:2").owed == panelday::OWED_DROP);
   CHECK(panelOf("dev:3").owed == 0);
   writes = gWrites;
-  gMillis += 300000;
   retryOwedPanelAlerts();
   CHECK(gEmails.size() == 3);
   if (gEmails.size() == 3) {
@@ -2400,11 +2511,7 @@ static void testOwedAlertEmail() {
   CHECK(gWrites == writes + 1 && !gPanelDaysDirty);
   // One of two goes out, the other stays owed, and the next pass sends it.
   freshServer();
-  gCardReplies = {CARD_ERR, CARD_ERR};
-  dropBegins("dev:1", "North");
-  gCardReplies = {CARD_ERR, CARD_ERR};
-  dropBegins("dev:2", "South");
-  gMillis += 300000;
+  dropsBegun({"dev:1", "dev:2"});
   gCardReplies = {CARD_OK, CARD_ERR, CARD_ERR};
   retryOwedPanelAlerts();
   CHECK(gEmails.size() == 1 && panelOf("dev:1").owed == 0 && panelOf("dev:2").owed == panelday::OWED_DROP);
@@ -2418,36 +2525,28 @@ static void testOwedAlertEmail() {
   // The first of two cannot be sent: the second is not tried in that pass, as it would fare no
   // better and each try holds loop(). Both go out in the next.
   freshServer();
-  gCardReplies = {CARD_ERR, CARD_ERR};
-  dropBegins("dev:1", "North");
-  gCardReplies = {CARD_ERR, CARD_ERR};
-  dropBegins("dev:2", "South");
-  CHECK(gCardRequests == 4);
+  dropsBegun({"dev:1", "dev:2"});
+  CHECK(gCardRequests == 0);
   writes = gWrites;
-  gMillis += 300000;
   gCardReplies = {CARD_ERR, CARD_ERR};
   gSerial.clear();
   retryOwedPanelAlerts();
-  CHECK(gCardRequests == 6 && gEmails.empty() && gWrites == writes);
+  CHECK(gCardRequests == 2 && gEmails.empty() && gWrites == writes);
   CHECK(panelOf("dev:1").owed == panelday::OWED_DROP && panelOf("dev:2").owed == panelday::OWED_DROP);
   CHECK(gSerial.find("Solar panel alert for dev:1 not sent") != std::string::npos);
   CHECK(gSerial.find("Solar panel alert for dev:2") == std::string::npos);
   gMillis += 300000;
   retryOwedPanelAlerts();
-  CHECK(gCardRequests == 8 && gEmails.size() == 2 && gWrites == writes + 1);
+  CHECK(gCardRequests == 4 && gEmails.size() == 2 && gWrites == writes + 1);
   CHECK(panelOf("dev:1").owed == 0 && panelOf("dev:2").owed == 0);
   // Of three, the first goes out and the second does not: the third waits with it, and the
   // file has the first as sent.
   freshServer();
-  for (const char *uid : {"dev:1", "dev:2", "dev:3"}) {
-    gCardReplies = {CARD_ERR, CARD_ERR};
-    dropBegins(uid, "");
-  }
-  CHECK(gCardRequests == 6);
-  gMillis += 300000;
+  dropsBegun({"dev:1", "dev:2", "dev:3"});
+  CHECK(gCardRequests == 0);
   gCardReplies = {CARD_OK, CARD_ERR, CARD_ERR};
   retryOwedPanelAlerts();
-  CHECK(gCardRequests == 9 && gEmails.size() == 1);
+  CHECK(gCardRequests == 3 && gEmails.size() == 1);
   CHECK(panelOf("dev:1").owed == 0 && panelOf("dev:2").owed == panelday::OWED_DROP &&
         panelOf("dev:3").owed == panelday::OWED_DROP);
   {
@@ -2459,7 +2558,7 @@ static void testOwedAlertEmail() {
   }
   gMillis += 300000;
   retryOwedPanelAlerts();
-  CHECK(gCardRequests == 11 && gEmails.size() == 3);
+  CHECK(gCardRequests == 5 && gEmails.size() == 3);
   CHECK(panelOf("dev:2").owed == 0 && panelOf("dev:3").owed == 0);
 
   // An email that cannot be sent while the others can: one whose text needs more memory than
@@ -2468,17 +2567,13 @@ static void testOwedAlertEmail() {
   // (Before, every pass began with the first client and stopped there, and the others waited
   // for their clients' next daily reports.)
   freshServer();
-  for (const char *uid : {"dev:1", "dev:2", "dev:3"}) {
-    gCardReplies = {CARD_ERR, CARD_ERR};
-    dropBegins(uid, "");
-  }
-  CHECK(gCardRequests == 6 && gEmails.empty());
+  dropsBegun({"dev:1", "dev:2", "dev:3"});
+  CHECK(gCardRequests == 0 && gEmails.empty());
   gCardRefusing = "dev:1: the solar panel";
   writes = gWrites;
-  gMillis += 300000;
   gSerial.clear();
   retryOwedPanelAlerts();
-  CHECK(gCardRequests == 8 && gEmails.empty() && gWrites == writes);
+  CHECK(gCardRequests == 2 && gEmails.empty() && gWrites == writes);
   CHECK(gSerial.find("Solar panel alert for dev:1 not sent") != std::string::npos);
   CHECK(gSerial.find("Solar panel alert for dev:2") == std::string::npos);
   gMillis += 300000;
@@ -2489,7 +2584,7 @@ static void testOwedAlertEmail() {
     CHECK(gEmails[0].message.rfind("dev:2: the solar panel is dropping out.", 0) == 0);
     CHECK(gEmails[1].message.rfind("dev:3: the solar panel is dropping out.", 0) == 0);
   }
-  CHECK(gCardRequests == 12);  // dev:2's, dev:3's, and dev:1's two tries
+  CHECK(gCardRequests == 6);  // dev:2's, dev:3's, and dev:1's two tries
   CHECK(gSerial.find("Solar panel alert for dev:1 not sent") != std::string::npos);
   CHECK(panelOf("dev:1").owed == panelday::OWED_DROP && panelOf("dev:2").owed == 0 && panelOf("dev:3").owed == 0);
   CHECK(gWrites == writes + 1 && !gPanelDaysDirty);
@@ -2504,38 +2599,31 @@ static void testOwedAlertEmail() {
     gMillis += 300000;
     retryOwedPanelAlerts();
   }
-  CHECK(gCardRequests == 18 && gEmails.size() == 2 && gWrites == writes + 1);
+  CHECK(gCardRequests == 12 && gEmails.size() == 2 && gWrites == writes + 1);
   // It goes out once it can.
   gCardRefusing.clear();
   gMillis += 300000;
   retryOwedPanelAlerts();
-  CHECK(gEmails.size() == 3 && gCardRequests == 19);
+  CHECK(gEmails.size() == 3 && gCardRequests == 13);
   CHECK(!gEmails.empty() && gEmails.back().message.rfind("dev:1: the solar panel is dropping out.", 0) == 0);
   CHECK(panelOf("dev:1").owed == 0 && gWrites == writes + 2);
   // The one that fails is not the first of the table: the pass after it begins after it, and
   // goes round to the clients before it.
   freshServer();
-  for (const char *uid : {"dev:1", "dev:2", "dev:3"}) {
-    gCardReplies = {CARD_ERR, CARD_ERR};
-    dropBegins(uid, "");
-  }
+  dropsBegun({"dev:1", "dev:2", "dev:3"});
   gCardRefusing = "dev:2: the solar panel";
-  gMillis += 300000;
   retryOwedPanelAlerts();  // dev:1 goes out, dev:2 is refused
-  CHECK(gEmails.size() == 1 && gCardRequests == 9);
+  CHECK(gEmails.size() == 1 && gCardRequests == 3);
   CHECK(panelOf("dev:1").owed == 0 && panelOf("dev:3").owed == panelday::OWED_DROP);
   gMillis += 300000;
   retryOwedPanelAlerts();  // dev:3 first, then round to dev:2
-  CHECK(gEmails.size() == 2 && gCardRequests == 12);
+  CHECK(gEmails.size() == 2 && gCardRequests == 6);
   CHECK(!gEmails.empty() && gEmails.back().message.rfind("dev:3: the solar panel is dropping out.", 0) == 0);
   CHECK(panelOf("dev:2").owed == panelday::OWED_DROP && panelOf("dev:3").owed == 0);
   // When none can be sent (the Notecard refuses them all), each pass still makes one try, and
   // the passes take the clients in turn.
   freshServer();
-  for (const char *uid : {"dev:1", "dev:2", "dev:3"}) {
-    gCardReplies = {CARD_ERR, CARD_ERR};
-    dropBegins(uid, "");
-  }
+  dropsBegun({"dev:1", "dev:2", "dev:3"});
   for (int pass = 0; pass < 7; ++pass) {
     const char *const want[] = {"dev:1", "dev:2", "dev:3"};
     gMillis += 300000;
@@ -2546,7 +2634,7 @@ static void testOwedAlertEmail() {
     CHECK(at != std::string::npos);
     CHECK(gSerial.find("Solar panel alert for", at + 1) == std::string::npos);  // that one alone
   }
-  CHECK(gEmails.empty() && gCardRequests == 6 + 14);
+  CHECK(gEmails.empty() && gCardRequests == 14);
   // A restart begins the turn at the first client again (the turn is in RAM only).
   restartServer({});
   CHECK(panelOf("dev:1").owed == panelday::OWED_DROP && panelOf("dev:3").owed == panelday::OWED_DROP);
@@ -2565,10 +2653,7 @@ static void testOwedAlertEmail() {
   // way 6 another client is removed after that, and the turn stays one past the end.
   for (int way = 0; way < 7; ++way) {
     freshServer();
-    for (const char *uid : {"dev:1", "dev:2", "dev:3", "dev:4"}) {
-      gCardReplies = {CARD_ERR, CARD_ERR};
-      dropBegins(uid, "");
-    }
+    dropsBegun({"dev:1", "dev:2", "dev:3", "dev:4"});
     gCardRefusing = "the solar panel is dropping out";
     gMillis += 300000;
     gSerial.clear();
@@ -2594,8 +2679,7 @@ static void testOwedAlertEmail() {
     }
     if (way == 5) {
       // A client begins to drop out before the next pass: the table takes it in at its end,
-      // where the turn is. Its own report's email is refused too, and it is owed.
-      gCardReplies = {CARD_ERR, CARD_ERR};
+      // where the turn is. Its email waits for the pause, and it is owed.
       dropBegins("dev:5", "");
       CHECK(gPanelClientCount == 4 && findPanelClient("dev:5") == &gPanelClients[3]);
       CHECK(panelOf("dev:5").owed == panelday::OWED_DROP);
@@ -2613,10 +2697,7 @@ static void testOwedAlertEmail() {
   // first client at once would leave that one for the end of the pass.)
   for (int way = 0; way < 2; ++way) {
     freshServer();
-    for (const char *uid : {"dev:1", "dev:2", "dev:3", "dev:4"}) {
-      gCardReplies = {CARD_ERR, CARD_ERR};
-      dropBegins(uid, "");
-    }
+    dropsBegun({"dev:1", "dev:2", "dev:3", "dev:4"});
     gCardRefusing = "the solar panel is dropping out";
     for (const char *uid : {"dev:1", "dev:2", "dev:3", "dev:4"}) {
       gMillis += 300000;
@@ -2627,7 +2708,6 @@ static void testOwedAlertEmail() {
       CHECK(gSerial.find("Solar panel alert for", at + 1) == std::string::npos);
     }
     if (way == 1) {
-      gCardReplies = {CARD_ERR, CARD_ERR};
       dropBegins("dev:5", "");
       CHECK(gPanelClientCount == 5 && findPanelClient("dev:5") == &gPanelClients[4]);
       CHECK(panelOf("dev:5").owed == panelday::OWED_DROP);
@@ -2749,10 +2829,10 @@ static void testOwedAlertEmail() {
 
 // Round 24: the email that a panel began to drop out has a message id of its own: the server's id,
 // the client's, and the end of the day that began the dropping out (ClientPanel::dropAt). It is
-// the same at every try of the email, also after a restart, and when a restart before the file was
-// written has the same report begin the dropping out again. So the bridge sends the email once
-// where a try reached the Notecard and its answers were lost (CARD_LOST), within the 6 hours that
-// it remembers an id. Another dropping out is another email, with an id of its own.
+// the same at every try of the email, also after a restart: the file of panel days keeps the day.
+// So the bridge sends the email once where a try reached the Notecard and its answers were lost
+// (CARD_LOST), within the 6 hours that it remembers an id. Another dropping out is another email,
+// with an id of its own.
 static void testOwedAlertKeepsItsId() {
   const std::string day8 = std::to_string((unsigned long)(kDay0 + 8UL * kDaySec));
   const std::string want = std::string(kServerUid) + "-drop-dev:860000000000001-" + day8;
@@ -2799,24 +2879,27 @@ static void testOwedAlertKeepsItsId() {
   CHECK(gEmails.size() == 2 && panelOf(kSilas).owed == 0);
   CHECK(gEmails.size() == 2 && gEmails[1].id == gEmails[0].id && gEmails[1].id == want);
 
-  // A restart before the file was written after the email went out (the write failed): the
-  // report comes again, as a day the server does not hold, and begins the dropping out again with
-  // the same day. The email goes to the Notecard again, with the same id.
+  // A restart after the email went out, before the file says so (the write after the email
+  // failed): the file has the email owed, with the day that began the dropping out, and the try
+  // five minutes after the start has the same id.
   freshServer();
   for (int d = 0; d < 7; ++d) dailyReport(kSilas, "Silas", kDay0 + (uint32_t)d * kDaySec, 829);
   dailyReport(kSilas, "Silas", kDay0 + 7UL * kDaySec, 266);
+  reportHandled(kSilas, "Silas", kDay0 + 8UL * kDaySec, 250);
   gWritesToFail = 1;
-  dailyReport(kSilas, "Silas", kDay0 + 8UL * kDaySec, 250);
+  loopPanels();
   CHECK(gEmails.size() == 1 && panelOf(kSilas).owed == 0 && gPanelDaysDirty);
-  CHECK(fileText().find(day8) == std::string::npos);
+  CHECK(fileText().rfind(kSilasHead + "1," + day8 + ",", 0) == 0);
   restartServer({kSilas});
-  CHECK(panelOf(kSilas).strip.size() == 8 && panelOf(kSilas).usualSunMin == 0 && panelOf(kSilas).dropAt == 0);
-  dailyReport(kSilas, "Silas", kDay0 + 8UL * kDaySec, 250);
+  CHECK(panelOf(kSilas).strip.size() == 9 && panelOf(kSilas).owed == panelday::OWED_DROP);
+  CHECK(panelOf(kSilas).dropAt == kDay0 + 8UL * kDaySec);
+  gMillis = 300000;
+  loopPanels();
   CHECK(gEmails.size() == 2 && panelOf(kSilas).owed == 0);
   CHECK(gEmails.size() == 2 && gEmails[1].id == gEmails[0].id && gEmails[1].id == want);
 
-  // A later day while the email is still owed: the try at its report has the same id, of the day
-  // that began the dropping out, not of the newest day.
+  // A later day while the email is still owed: the try after its report has the same id, of the
+  // day that began the dropping out, not of the newest day.
   freshServer();
   for (int d = 0; d < 7; ++d) dailyReport(kSilas, "Silas", kDay0 + (uint32_t)d * kDaySec, 829);
   dailyReport(kSilas, "Silas", kDay0 + 7UL * kDaySec, 266);
@@ -2824,6 +2907,7 @@ static void testOwedAlertKeepsItsId() {
   dailyReport(kSilas, "Silas", kDay0 + 8UL * kDaySec, 250);
   CHECK(gEmails.size() == 1 && panelOf(kSilas).owed == panelday::OWED_DROP);
   gCardReplies = {CARD_LOST, CARD_ERR};
+  gMillis += 300000;
   dailyReport(kSilas, "Silas", kDay0 + 9UL * kDaySec, 250);
   CHECK(gEmails.size() == 2 && panelOf(kSilas).owed == panelday::OWED_DROP);
   CHECK(panelOf(kSilas).saidAt == kDay0 + 9UL * kDaySec && panelOf(kSilas).dropAt == kDay0 + 8UL * kDaySec);
@@ -2901,34 +2985,43 @@ static void testOwedAlertWaitsForServerUid() {
   CHECK(gUidLookups == 3 && gCardRequests == 5);
   CHECK_TEXT(gCardTrace, "kick note.add kick ");
 
-  // At a client's report: the email that the report begins waits too, with the try's time its own.
-  // Two clients owe; a pass tries the first, which waits, and the second waits for the next pass.
+  // The email that a report begins waits too, at the pass after the report, with the try's time
+  // its own. Two clients owe: a pass tries the first, which waits, and no pass follows for five
+  // minutes. The next begins with the client after the one that waited.
   freshServer();
   gServerUid[0] = '\0';
   gHubDevice.clear();
   gVersionDevice.clear();
   gMillis = 1000000;
-  dropBegins(kSilas, "Silas");
+  for (int d = 0; d < 7; ++d) dailyReport(kSilas, "Silas", kDay0 + (uint32_t)d * kDaySec, 829);
+  dailyReport(kSilas, "Silas", kDay0 + 7UL * kDaySec, 266);
+  reportHandled(kSilas, "Silas", kDay0 + 8UL * kDaySec, 250);
+  CHECK(gUidLookups == 0 && gCardRequests == 0 && gCardTrace.empty());  // the report's handler asks nothing
+  CHECK(panelOf(kSilas).owed == panelday::OWED_DROP && fileText().rfind(kSilasHead + "1,", 0) == 0);
+  loopPanels();
   CHECK(gEmails.empty() && gUidLookups == 2 && gCardRequests == 2 && panelOf(kSilas).owed == panelday::OWED_DROP);
   CHECK(findPanelClient(kSilas) != nullptr && findPanelClient(kSilas)->alertTryMillis == 1000000);
   CHECK(gSerial.find(waits) != std::string::npos);
   dropBegins("dev:2", "");
-  CHECK(gEmails.empty() && gUidLookups == 4 && panelOf("dev:2").owed == panelday::OWED_DROP);
+  CHECK(gEmails.empty() && gUidLookups == 2 && panelOf("dev:2").owed == panelday::OWED_DROP);
   gMillis += 300000;
+  gSerial.clear();
   retryOwedPanelAlerts();
-  CHECK(gEmails.empty() && gUidLookups == 6 && gCardRequests == 6);
+  CHECK(gEmails.empty() && gUidLookups == 4 && gCardRequests == 4);
+  CHECK(gSerial.find("Solar panel alert for dev:2 waits for this server's device UID") != std::string::npos);
+  CHECK(gSerial.find("Solar panel alert for dev:860000000000001") == std::string::npos);
   // hub.get fails, and card.version gives the UID: it is kept, and the next pass, which begins
-  // with the client after the one that waited, sends both.
+  // with the client after the one that waited (round to the first), sends both.
   gVersionDevice = kServerUid;
   gCardReplies = {CARD_ERR};
   gMillis += 300000;
   gCardTrace.clear();
   retryOwedPanelAlerts();
-  CHECK(strcmp(gServerUid, kServerUid) == 0 && gUidLookups == 8);
+  CHECK(strcmp(gServerUid, kServerUid) == 0 && gUidLookups == 6);
   CHECK_TEXT(gCardTrace, "kick hub.get kick card.version kick kick note.add kick kick note.add kick ");
   CHECK(gEmails.size() == 2 && panelOf(kSilas).owed == 0 && panelOf("dev:2").owed == 0);
-  CHECK(gEmails.size() == 2 && gEmails[0].id == std::string(kServerUid) + "-drop-dev:2-" + day8);
-  CHECK(gEmails.size() == 2 && gEmails[1].id == want);
+  CHECK(gEmails.size() == 2 && gEmails[0].id == want);
+  CHECK(gEmails.size() == 2 && gEmails[1].id == std::string(kServerUid) + "-drop-dev:2-" + day8);
   // A Notecard that does not answer the lookup at all: the email waits as well.
   freshServer();
   gServerUid[0] = '\0';
@@ -2945,12 +3038,12 @@ static void testOwedAlertWaitsForServerUid() {
 }
 
 // The twenty-seventh review: sendEmailAlert() kicks the watchdog before each try at its note, and
-// the Notecard library waits up to 30 seconds for the answer to a try. At a client's report,
-// processNotefile() then deletes the report with a note.get of its own before loop() kicks the
-// watchdog again, and the two requests can outlast its 30 seconds. The watchdog is kicked after
+// the Notecard library waits up to 30 seconds for the answer to a try. What came after the email
+// until loop() kicked the watchdog again could outlast its 30 seconds (processNotefile()'s deletion
+// of the report, while the email went out from the report's handler). The watchdog is kicked after
 // the email, sent or not.
 static void testWatchdogKickedAfterAlertEmail() {
-  // Sent at the report that begins the dropping out.
+  // Sent at the pass after the report that begins the dropping out.
   freshServer();
   gMillis = 1000000;
   for (int d = 0; d < 7; ++d) dailyReport(kSilas, "Silas", kDay0 + (uint32_t)d * kDaySec, 829);
@@ -2987,14 +3080,18 @@ static void testWatchdogKickedAfterAlertEmail() {
 }
 
 // An owed email is tried again by its own last try (the thirteenth review). Before, every try,
-// the one that a client's daily report makes at once too, set the one time that the retries
+// the one that a client's daily report made at once too, set the one time that the retries
 // counted from: emails that went out with other clients' reports put off the retry of one that
-// was owed, for as long as they came less than 5 minutes apart. loop() is called here every
-// half minute.
+// was owed, for as long as they came less than 5 minutes apart. Since the thirty-first review the
+// email goes out from loop() alone: a client's report makes its email due at once, and the pass
+// after the report sends it, unless a refused pass holds every email back for its 5 minutes.
+// loop() is called here every half minute.
 static void testOwedAlertOwnTime() {
-  // The review's case: dev:1's email is refused at its report, and the reports of fifteen other
-  // clients begin their dropping out every four minutes for an hour, each email going out at
-  // once. dev:1's is tried again 5 minutes after its own try, not after the last of theirs.
+  // The review's case: dev:1's email is refused, and the reports of fifteen other clients begin
+  // their dropping out every four minutes for an hour. Each of their emails goes out at the pass
+  // after its report, but for the first: its report comes during the pause after dev:1's refusal,
+  // and it goes out when the pause is over, ahead of dev:1's (in its turn). dev:1's is tried again
+  // 5 minutes after its own try, not after the last of theirs.
   freshServer();
   gMillis = 1000000;
   gCardReplies = {CARD_ERR, CARD_ERR};
@@ -3011,7 +3108,11 @@ static void testOwedAlertOwnTime() {
         snprintf(uid, sizeof(uid), "dev:%d", next++);
         const size_t before = gEmails.size();
         dropBegins(uid, "");
-        CHECK(panelOf(uid).owed == 0 && gEmails.size() == before + 1);  // its email went out at once
+        if (t < 300000) {
+          CHECK(panelOf(uid).owed == panelday::OWED_DROP && gEmails.size() == before);  // it waits for the pause
+        } else {
+          CHECK(panelOf(uid).owed == 0 && gEmails.size() == before + 1);  // its email went out at once
+        }
       }
       retryOwedPanelAlerts();
       if (sentAt == 0 && panelOf("dev:1").owed == 0) {
@@ -3021,20 +3122,21 @@ static void testOwedAlertOwnTime() {
     CHECK(sentAt == 300000);
     if (sentAt != 300000) printf("  dev:1's email went out %u ms after its refusal\n", (unsigned)sentAt);
     CHECK(next == 17 && gEmails.size() == 16 && gCardRequests == 18);
-    CHECK(gEmails.size() > 1 && gEmails[1].message.rfind("dev:1: the solar panel is dropping out.", 0) == 0);
+    CHECK(gEmails.size() > 1 && gEmails[0].message.rfind("dev:2: ", 0) == 0 &&
+          gEmails[1].message.rfind("dev:1: the solar panel is dropping out.", 0) == 0);
   }
 
-  // Other clients' emails that are refused at their reports do not put it off either, and each
-  // owed email is tried again 5 minutes after its own last try: dev:1 at 5 minutes, dev:2,
-  // refused a minute after it, at 6.
+  // A report during the pause after a refused pass makes its client's email due, and it waits for
+  // the pause to be over with the others: dev:2's report comes a minute after dev:1's refusal,
+  // and the pass at 5 minutes sends both, dev:2's first (the client after the refused one).
   freshServer();
   gMillis = 1000000;
   gCardReplies = {CARD_ERR, CARD_ERR};
   dropBegins("dev:1", "");
   gMillis += 60000;
-  gCardReplies = {CARD_ERR, CARD_ERR};
   dropBegins("dev:2", "");
-  CHECK(gCardRequests == 4 && panelOf("dev:1").owed == panelday::OWED_DROP && panelOf("dev:2").owed == panelday::OWED_DROP);
+  CHECK(gCardRequests == 2 && panelOf("dev:1").owed == panelday::OWED_DROP &&
+        panelOf("dev:2").owed == panelday::OWED_DROP);
   {
     uint32_t sent1 = 0, sent2 = 0;
     for (uint32_t t = 90000; t <= 900000; t += 30000) {  // from after dev:2's report
@@ -3043,64 +3145,113 @@ static void testOwedAlertOwnTime() {
       if (sent1 == 0 && panelOf("dev:1").owed == 0) sent1 = t;
       if (sent2 == 0 && panelOf("dev:2").owed == 0) sent2 = t;
     }
-    CHECK(sent1 == 300000 && sent2 == 360000);
-    if (sent1 != 300000 || sent2 != 360000) printf("  sent at %u and %u ms\n", (unsigned)sent1, (unsigned)sent2);
-    CHECK(gCardRequests == 6 && gEmails.size() == 2);
+    CHECK(sent1 == 300000 && sent2 == 300000);
+    if (sent1 != 300000 || sent2 != 300000) printf("  sent at %u and %u ms\n", (unsigned)sent1, (unsigned)sent2);
+    CHECK(gCardRequests == 4 && gEmails.size() == 2);
+    CHECK(gEmails.size() == 2 && gEmails[0].message.rfind("dev:2: ", 0) == 0 &&
+          gEmails[1].message.rfind("dev:1: ", 0) == 0);
   }
+  // The same where the report is the refused client's own: its email, due at once, waits for the
+  // pause as well, and goes out in its turn.
+  freshServer();
+  gMillis = 1000000;
+  dropsBegun({"dev:1", "dev:2"});
+  gCardReplies = {CARD_ERR, CARD_ERR};
+  retryOwedPanelAlerts();  // dev:1 refused: the pause, and the turn is dev:2's
+  CHECK(gCardRequests == 2 && gPanelAlertFirst == 1);
+  gMillis = 1000000 + 100000;
+  dailyReport("dev:1", "", kDay0 + 9UL * kDaySec, 240);
+  CHECK(gCardRequests == 2 && panelOf("dev:1").owed == panelday::OWED_DROP);
+  gMillis = 1000000 + 299999;
+  retryOwedPanelAlerts();
+  CHECK(gCardRequests == 2);
+  gMillis = 1000000 + 300000;
+  retryOwedPanelAlerts();  // dev:2, then dev:1
+  CHECK(gCardRequests == 4 && gEmails.size() == 2);
+  CHECK(gEmails.size() == 2 && gEmails[0].message.rfind("dev:2: ", 0) == 0 &&
+        gEmails[1].message.rfind("dev:1: ", 0) == 0);
 
   // A pass that is refused stops there, and the next comes 5 minutes after it, also for an email
   // that is due before then: each try holds loop() while the Notecard refuses.
   freshServer();
   gMillis = 1000000;
-  gCardReplies = {CARD_ERR, CARD_ERR};
-  dropBegins("dev:1", "");
-  gCardReplies = {CARD_ERR, CARD_ERR};
-  dropBegins("dev:2", "");
-  gMillis = 1000000 + 300000;
+  dropsBegun({"dev:1", "dev:2"});
+  CHECK(gCardRequests == 0);
   gCardReplies = {CARD_ERR, CARD_ERR};
   retryOwedPanelAlerts();  // dev:1 refused: dev:2, due as well, waits
-  CHECK(gCardRequests == 6 && panelOf("dev:1").owed == panelday::OWED_DROP && panelOf("dev:2").owed == panelday::OWED_DROP);
-  for (uint32_t t = 330000; t < 600000; t += 30000) {
+  CHECK(gCardRequests == 2 && panelOf("dev:1").owed == panelday::OWED_DROP &&
+        panelOf("dev:2").owed == panelday::OWED_DROP);
+  for (uint32_t t = 30000; t < 300000; t += 30000) {
     gMillis = 1000000 + t;
     retryOwedPanelAlerts();
   }
-  CHECK(gCardRequests == 6);
-  gMillis = 1000000 + 600000;
+  CHECK(gCardRequests == 2);
+  gMillis = 1000000 + 300000;
   retryOwedPanelAlerts();  // begins with dev:2, then dev:1
-  CHECK(gCardRequests == 8 && gEmails.size() == 2);
-  CHECK(gEmails.size() == 2 && gEmails[0].message.rfind("dev:2: ", 0) == 0 && gEmails[1].message.rfind("dev:1: ", 0) == 0);
-
-  // A client whose email was tried with its own report a moment ago is passed over, and keeps
-  // its turn: the pass goes on with the clients after it. Here dev:1's refusal in the pass at 5
-  // minutes gives the turn to dev:2, whose next report at 8 minutes is refused as well. At 10
-  // minutes the pass passes dev:2 over and sends dev:3's and dev:1's; dev:2's goes out at 13.
+  CHECK(gCardRequests == 4 && gEmails.size() == 2);
+  CHECK(gEmails.size() == 2 && gEmails[0].message.rfind("dev:2: ", 0) == 0 &&
+        gEmails[1].message.rfind("dev:1: ", 0) == 0);
+  // A report does not put its client's email first: once the pause is over, the pass after
+  // dev:3's report goes round from the turn, as any pass does.
   freshServer();
   gMillis = 1000000;
-  for (const char *uid : {"dev:1", "dev:2", "dev:3"}) {
-    gCardReplies = {CARD_ERR, CARD_ERR};
-    dropBegins(uid, "");
-  }
-  CHECK(gCardRequests == 6);
-  gMillis = 1000000 + 300000;
+  dropsBegun({"dev:1", "dev:2", "dev:3"});
   gCardReplies = {CARD_ERR, CARD_ERR};
+  retryOwedPanelAlerts();  // dev:1 refused: the turn is dev:2's
+  CHECK(gCardRequests == 2 && gPanelAlertFirst == 1);
+  gMillis = 1000000 + 300000;
+  dailyReport("dev:3", "", kDay0 + 9UL * kDaySec, 240);
+  CHECK(gCardRequests == 5 && gEmails.size() == 3);
+  CHECK(gEmails.size() == 3 && gEmails[0].message.rfind("dev:2: ", 0) == 0 &&
+        gEmails[1].message.rfind("dev:3: ", 0) == 0 &&
+        gEmails[2].message.rfind("dev:1: ", 0) == 0);
+
+  // After a start, the emails that the file owes wait 5 minutes (the Notecard's time to come up),
+  // each by its own time, and a client whose report comes in that time has its email due at once:
+  // the pass after the report sends it, and passes the others over. Only a refusal moves the turn,
+  // so the others keep theirs: dev:2's report at 2 minutes sends its email, and dev:1's and dev:3's
+  // go out at 5, dev:1's first.
+  freshServer();
+  gMillis = 1000000;
+  dropsBegun({"dev:1", "dev:2", "dev:3"});
+  restartServer({});
+  CHECK(panelOf("dev:1").owed == panelday::OWED_DROP && panelOf("dev:2").owed == panelday::OWED_DROP &&
+        panelOf("dev:3").owed == panelday::OWED_DROP && gMillis == 1000);
+  gMillis = 120000;
+  dailyReport("dev:2", "", kDay0 + 9UL * kDaySec, 240);
+  CHECK(gCardRequests == 1 && gEmails.size() == 1 && panelOf("dev:2").owed == 0 && gPanelAlertFirst == 0);
+  CHECK(panelOf("dev:1").owed == panelday::OWED_DROP && panelOf("dev:3").owed == panelday::OWED_DROP);
+  for (uint32_t t = 150000; t < 300000; t += 30000) {
+    gMillis = t;
+    retryOwedPanelAlerts();
+  }
+  CHECK(gCardRequests == 1);
+  gMillis = 300000;
   retryOwedPanelAlerts();
-  CHECK(gCardRequests == 8 && gEmails.empty());
-  gMillis = 1000000 + 480000;
+  CHECK(gCardRequests == 3 && gEmails.size() == 3);
+  CHECK(gEmails.size() == 3 && gEmails[1].message.rfind("dev:1: ", 0) == 0 &&
+        gEmails[2].message.rfind("dev:3: ", 0) == 0);
+  // Where a pass passes a client over and is refused at one after it, the turn goes to the client
+  // after the refused one: the client passed over comes after the clients that the pass did not
+  // reach. Here the pass after dev:2's report at 2 minutes passes dev:1 over and is refused at
+  // dev:2, and the pass at 7 minutes begins with dev:3, then dev:1 and dev:2.
+  freshServer();
+  gMillis = 1000000;
+  dropsBegun({"dev:1", "dev:2", "dev:3"});
+  restartServer({});
+  gMillis = 120000;
   gCardReplies = {CARD_ERR, CARD_ERR};
   dailyReport("dev:2", "", kDay0 + 9UL * kDaySec, 240);
-  CHECK(gCardRequests == 10 && panelOf("dev:2").owed == panelday::OWED_DROP);
-  gMillis = 1000000 + 600000;
+  CHECK(gCardRequests == 2 && gEmails.empty() && gPanelAlertFirst == 2);
+  gMillis = 419999;
   retryOwedPanelAlerts();
-  CHECK(panelOf("dev:3").owed == 0 && panelOf("dev:1").owed == 0 && panelOf("dev:2").owed == panelday::OWED_DROP);
-  CHECK(gCardRequests == 12 && gEmails.size() == 2);
-  CHECK(gEmails.size() == 2 && gEmails[0].message.rfind("dev:3: ", 0) == 0 && gEmails[1].message.rfind("dev:1: ", 0) == 0);
-  CHECK(gPanelAlertFirst == 1);  // dev:2's turn still: nothing was refused
-  gMillis = 1000000 + 779999;
+  CHECK(gCardRequests == 2);
+  gMillis = 420000;
   retryOwedPanelAlerts();
-  CHECK(gCardRequests == 12 && panelOf("dev:2").owed == panelday::OWED_DROP);
-  gMillis = 1000000 + 780000;
-  retryOwedPanelAlerts();
-  CHECK(gCardRequests == 13 && panelOf("dev:2").owed == 0 && gEmails.size() == 3);
+  CHECK(gCardRequests == 5 && gEmails.size() == 3);
+  CHECK(gEmails.size() == 3 && gEmails[0].message.rfind("dev:3: ", 0) == 0 &&
+        gEmails[1].message.rfind("dev:1: ", 0) == 0 &&
+        gEmails[2].message.rfind("dev:2: ", 0) == 0);
 
   // Across millis() coming round: refused 6 minutes before, tried again 5 minutes after, a
   // minute before it comes round; and one refused a minute before it comes round is tried 4
@@ -3128,92 +3279,53 @@ static void testOwedAlertOwnTime() {
     freshServer();
     const uint32_t start = way == 0 ? 1000000u : 0xFFFFFFFFu - 400000u;
     gMillis = start;
-    gCardReplies = {CARD_ERR, CARD_ERR};
-    dropBegins("dev:1", "");
-    gCardReplies = {CARD_ERR, CARD_ERR};
-    dropBegins("dev:2", "");
+    dropsBegun({"dev:1", "dev:2"});
     gMillis = start + 300000u;
     gCardReplies = {CARD_ERR, CARD_ERR};
     retryOwedPanelAlerts();  // dev:1 refused
-    CHECK(gCardRequests == 6);
+    CHECK(gCardRequests == 2);
     for (const uint32_t t : {301000u, 399999u, 400001u}) {  // in the second way, before millis() comes round and after it
       gMillis = start + t;
       retryOwedPanelAlerts();
     }
-    CHECK(gCardRequests == 6);
+    CHECK(gCardRequests == 2);
     gMillis = start + 599999u;
     retryOwedPanelAlerts();
-    CHECK(gCardRequests == 6);
+    CHECK(gCardRequests == 2);
     gMillis = start + 600000u;
     retryOwedPanelAlerts();
-    CHECK(gCardRequests == 8 && gEmails.size() == 2);
+    CHECK(gCardRequests == 4 && gEmails.size() == 2);
     CHECK(gEmails.size() == 2 && gEmails[0].message.rfind("dev:2: ", 0) == 0);
   }
 
-  // A removal moves each client's time of its last try with it: dev:2, refused at 0, goes out at
-  // 5 minutes and dev:3, refused at 3, at 8, after dev:1 before them was removed at 3.
+  // A removal moves each client's time of its last try with it. dev:1's email went out; the
+  // file owes dev:2's and dev:3's, and after a start dev:3's report makes its email due at once.
+  // dev:1 is removed before loop()'s next pass: the pass sends dev:3's, and dev:2's goes out 5
+  // minutes after the start.
   freshServer();
   gMillis = 1000000;
-  dropBegins("dev:1", "");
-  gCardReplies = {CARD_ERR, CARD_ERR};
-  dropBegins("dev:2", "");
-  gMillis = 1000000 + 180000;
-  gCardReplies = {CARD_ERR, CARD_ERR};
-  dropBegins("dev:3", "");
-  CHECK(gEmails.size() == 1 && gCardRequests == 5);
+  dropsBegun({"dev:1", "dev:2", "dev:3"});
+  gCardReplies = {CARD_OK, CARD_ERR, CARD_ERR};
+  retryOwedPanelAlerts();  // dev:1 sent, dev:2 refused
+  CHECK(gEmails.size() == 1 && panelOf("dev:1").owed == 0);
+  restartServer({});
+  gMillis = 120000;
+  reportHandled("dev:3", "", kDay0 + 9UL * kDaySec, 240);
   CHECK(removePanelClient("dev:1") && gPanelClientCount == 2 && findPanelClient("dev:2") == &gPanelClients[0] &&
         findPanelClient("dev:3") == &gPanelClients[1]);
-  gMillis = 1000000 + 299999;
+  CHECK(gPanelClients[0].alertTryMillis == 0 &&
+        gPanelClients[1].alertTryMillis == (uint32_t)(120000UL - PANEL_ALERT_RETRY_MS));
+  loopPanels();
+  CHECK(gEmails.size() == 2 && panelOf("dev:3").owed == 0 && panelOf("dev:2").owed == panelday::OWED_DROP);
+  gMillis = 299999;
   retryOwedPanelAlerts();
-  CHECK(gCardRequests == 5);
-  gMillis = 1000000 + 300000;
+  CHECK(gEmails.size() == 2);
+  gMillis = 300000;
   retryOwedPanelAlerts();
-  CHECK(gCardRequests == 6 && panelOf("dev:2").owed == 0 && panelOf("dev:3").owed == panelday::OWED_DROP);
-  gMillis = 1000000 + 479999;
-  retryOwedPanelAlerts();
-  CHECK(gCardRequests == 6);
-  gMillis = 1000000 + 480000;
-  retryOwedPanelAlerts();
-  CHECK(gCardRequests == 7 && panelOf("dev:3").owed == 0 && gEmails.size() == 3);
+  CHECK(gEmails.size() == 3 && panelOf("dev:2").owed == 0);
 
-  // A refusal at a report does not hold the passes back: with the Notecard refusing all, dev:3's
-  // report at 10 minutes is refused, and the pass that loop() makes right after it is refused
-  // at dev:2, which is due; nothing more is tried until 5 minutes later.
-  freshServer();
-  gMillis = 1000000;
-  for (const char *uid : {"dev:1", "dev:2", "dev:3"}) {
-    gCardReplies = {CARD_ERR, CARD_ERR};
-    dropBegins(uid, "");
-  }
-  gCardRefusing = "the solar panel is dropping out";
-  gMillis = 1000000 + 300000;
-  retryOwedPanelAlerts();  // dev:1 refused: the turn is dev:2's
-  CHECK(gCardRequests == 8);
-  gMillis = 1000000 + 600000;
-  gSerial.clear();
-  dailyReport("dev:3", "", kDay0 + 9UL * kDaySec, 240);
-  CHECK(gCardRequests == 10 && gSerial.find("Solar panel alert for dev:3 not sent") != std::string::npos);
-  retryOwedPanelAlerts();
-  CHECK(gCardRequests == 12 && gSerial.find("Solar panel alert for dev:2 not sent") != std::string::npos);
-  CHECK(gSerial.find("Solar panel alert for dev:1") == std::string::npos);
-  for (uint32_t t = 630000; t < 900000; t += 30000) {
-    gMillis = 1000000 + t;
-    retryOwedPanelAlerts();
-  }
-  CHECK(gCardRequests == 12);
-  gMillis = 1000000 + 900000;
-  gSerial.clear();
-  retryOwedPanelAlerts();  // the turn is dev:3's, tried 5 minutes ago: refused, as all are
-  CHECK(gCardRequests == 14 && gSerial.find("Solar panel alert for dev:3 not sent") != std::string::npos);
-  gCardRefusing.clear();
-  gMillis = 1000000 + 1200000;
-  retryOwedPanelAlerts();  // dev:1, then dev:2 and dev:3
-  CHECK(gCardRequests == 17 && gEmails.size() == 3);
-  CHECK(gEmails.size() == 3 && gEmails[0].message.rfind("dev:1: ", 0) == 0);
-
-  // The pause after a refused pass ends with that pass's 5 minutes, for good: when millis()
-  // comes round to the time of that refusal again, 49.7 days later, an email that is due then
-  // is not held back.
+  // The pause after a refused pass ends with its 5 minutes, for good: when millis() comes round to
+  // the time of that refusal again, 49.7 days later, an email that is due then is not held back.
   freshServer();
   gMillis = 1000000;
   gCardReplies = {CARD_ERR, CARD_ERR};
@@ -3225,49 +3337,9 @@ static void testOwedAlertOwnTime() {
   gMillis = 1000000 + 600000;
   retryOwedPanelAlerts();  // the pause is over: dev:1 goes out
   CHECK(gCardRequests == 5 && panelOf("dev:1").owed == 0);
-  gMillis = 1000000 + 300000 - 240000;  // millis() has come round: 49.7 days less 9 minutes later
-  gCardReplies = {CARD_ERR, CARD_ERR};
+  gMillis = 1000000 + 300000 + 30000;  // millis() has come round: half a minute after that refusal's time
   dropBegins("dev:2", "");
-  CHECK(gCardRequests == 7 && panelOf("dev:2").owed == panelday::OWED_DROP);
-  gMillis = 1000000 + 300000 + 59999;
-  retryOwedPanelAlerts();
-  CHECK(gCardRequests == 7);
-  gMillis = 1000000 + 300000 + 60000;   // 5 minutes after dev:2's try, a minute after the old refusal's time
-  retryOwedPanelAlerts();
-  CHECK(gCardRequests == 8 && panelOf("dev:2").owed == 0);
-
-  // Only a refusal moves the turn. Where a pass passes a client over and is refused at one after
-  // it, the turn goes to the client after the refused one: the client passed over, whose email
-  // its report tried a moment before, comes after the clients that the pass did not reach. Here
-  // the pass at 10 minutes passes dev:2 over (its report was refused at 9) and is refused at
-  // dev:3: the turn is one past the end, and the pass at 15 begins with dev:1, then dev:2's
-  // email, due since 14.
-  freshServer();
-  gMillis = 1000000;
-  for (const char *uid : {"dev:1", "dev:2", "dev:3"}) {
-    gCardReplies = {CARD_ERR, CARD_ERR};
-    dropBegins(uid, "");
-  }
-  gMillis = 1000000 + 300000;
-  gCardReplies = {CARD_ERR, CARD_ERR};
-  retryOwedPanelAlerts();  // dev:1 refused: the turn is dev:2's
-  CHECK(gCardRequests == 8 && gPanelAlertFirst == 1);
-  gMillis = 1000000 + 540000;
-  gCardReplies = {CARD_ERR, CARD_ERR};
-  dailyReport("dev:2", "", kDay0 + 9UL * kDaySec, 240);
-  CHECK(gCardRequests == 10 && panelOf("dev:2").owed == panelday::OWED_DROP && gPanelAlertFirst == 1);
-  gMillis = 1000000 + 600000;
-  gCardReplies = {CARD_ERR, CARD_ERR};
-  retryOwedPanelAlerts();  // dev:2 passed over, dev:3 refused
-  CHECK(gCardRequests == 12 && gPanelAlertFirst == 3 && gEmails.empty());
-  gMillis = 1000000 + 899999;
-  retryOwedPanelAlerts();
-  CHECK(gCardRequests == 12);
-  gMillis = 1000000 + 900000;
-  retryOwedPanelAlerts();
-  CHECK(gCardRequests == 15 && gEmails.size() == 3);
-  CHECK(gEmails.size() == 3 && gEmails[0].message.rfind("dev:1: ", 0) == 0 && gEmails[1].message.rfind("dev:2: ", 0) == 0 &&
-        gEmails[2].message.rfind("dev:3: ", 0) == 0);
+  CHECK(gCardRequests == 6 && panelOf("dev:2").owed == 0);
 
   // The pause after a refused pass runs out also while the server is paused, or while its
   // Notecard is known not to answer, so that it holds nothing back when millis() comes round to
@@ -3277,14 +3349,11 @@ static void testOwedAlertOwnTime() {
   for (int way = 0; way < 2; ++way) {
     freshServer();
     gMillis = 1000000;
-    gCardReplies = {CARD_ERR, CARD_ERR};
-    dropBegins("dev:1", "");
-    gCardReplies = {CARD_ERR, CARD_ERR};
-    dropBegins("dev:2", "");
+    dropsBegun({"dev:1", "dev:2"});
     gMillis = 1000000 + 300000;
     gCardReplies = {CARD_ERR, CARD_ERR};
     retryOwedPanelAlerts();  // dev:1 refused: no pass until 10 minutes
-    CHECK(gCardRequests == 6 && gPanelAlertFirst == 1);
+    CHECK(gCardRequests == 2 && gPanelAlertFirst == 1);
     if (way == 0) {
       gPaused = true;
     } else {
@@ -3294,40 +3363,36 @@ static void testOwedAlertOwnTime() {
       gMillis = 1000000 + t;
       retryOwedPanelAlerts();
     }
-    CHECK(gCardRequests == 6);
+    CHECK(gCardRequests == 2);
     gMillis = 1000000 + 300000 + 60000;  // 49.7 days on: a minute after the refusal's time
     gPaused = false;
     gNotecardAvailable = true;
     retryOwedPanelAlerts();
-    CHECK(gCardRequests == 7 && panelOf("dev:2").owed == 0 && panelOf("dev:1").owed == panelday::OWED_DROP);
+    CHECK(gCardRequests == 3 && panelOf("dev:2").owed == 0 && panelOf("dev:1").owed == panelday::OWED_DROP);
     gMillis = 1000000 + 599999;
     retryOwedPanelAlerts();
-    CHECK(gCardRequests == 7);
+    CHECK(gCardRequests == 3);
     gMillis = 1000000 + 600000;
     retryOwedPanelAlerts();
-    CHECK(gCardRequests == 8 && panelOf("dev:1").owed == 0);
+    CHECK(gCardRequests == 4 && panelOf("dev:1").owed == 0);
   }
 
   // A pass that sends an email and is then refused holds the passes back as well: dev:3's email,
   // due, is not tried at loop()'s next pass, but 5 minutes after the refusal.
   freshServer();
   gMillis = 1000000;
-  for (const char *uid : {"dev:1", "dev:2", "dev:3"}) {
-    gCardReplies = {CARD_ERR, CARD_ERR};
-    dropBegins(uid, "");
-  }
-  gMillis = 1000000 + 300000;
+  dropsBegun({"dev:1", "dev:2", "dev:3"});
   gCardReplies = {CARD_OK, CARD_ERR, CARD_ERR};
   retryOwedPanelAlerts();  // dev:1 sent, dev:2 refused
-  CHECK(gCardRequests == 9 && gEmails.size() == 1 && gPanelAlertFirst == 2);
+  CHECK(gCardRequests == 3 && gEmails.size() == 1 && gPanelAlertFirst == 2);
   gCardReplies = {CARD_ERR, CARD_ERR};
-  gMillis = 1000000 + 300001;
+  gMillis = 1000000 + 1;
   retryOwedPanelAlerts();
-  CHECK(gCardRequests == 9);
+  CHECK(gCardRequests == 3);
   gCardReplies.clear();
-  gMillis = 1000000 + 600000;
+  gMillis = 1000000 + 300000;
   retryOwedPanelAlerts();  // dev:3, then dev:2
-  CHECK(gCardRequests == 11 && gEmails.size() == 3);
+  CHECK(gCardRequests == 5 && gEmails.size() == 3);
   CHECK(gEmails.size() == 3 && gEmails[1].message.rfind("dev:3: ", 0) == 0 && gEmails[2].message.rfind("dev:2: ", 0) == 0);
 
   // A full table that takes a new client in the place of a quiet one leaves the turn where it is,
@@ -3341,72 +3406,27 @@ static void testOwedAlertOwnTime() {
       char uid[16];
       snprintf(uid, sizeof(uid), "dev:%d", k);
       if (k == 3 || k == 5) {
-        gCardReplies = {CARD_ERR, CARD_ERR};
-        dropBegins(uid, "");
+        for (int d = 0; d < 7; ++d) dailyReport(uid, "", kDay0 + (uint32_t)d * kDaySec, 829);
+        dailyReport(uid, "", kDay0 + 7UL * kDaySec, 266);
       } else {
         dailyReport(uid, "", k - 1 == at ? kDay0 : kDay0 + 8UL * kDaySec, 829);
       }
     }
-    CHECK(gPanelClientCount == 20 && gCardRequests == 4);
+    reportHandled("dev:3", "", kDay0 + 8UL * kDaySec, 250);
+    reportHandled("dev:5", "", kDay0 + 8UL * kDaySec, 250);
+    CHECK(gPanelClientCount == 20 && gCardRequests == 0);
     gMillis = 1000000 + 300000;
     gCardReplies = {CARD_ERR, CARD_ERR};
     retryOwedPanelAlerts();  // dev:3 refused: the turn is dev:4's
-    CHECK(gCardRequests == 6 && gPanelAlertFirst == 3);
+    CHECK(gCardRequests == 2 && gPanelAlertFirst == 3);
     dailyReport("dev:21", "", kDay0 + 9UL * kDaySec, 829);
     CHECK(gPanelClientCount == 20 && findPanelClient("dev:21") == &gPanelClients[at]);
     CHECK(gPanelAlertFirst == 3);
     gMillis = 1000000 + 600000;
     retryOwedPanelAlerts();  // dev:5, then round to dev:3
-    CHECK(gCardRequests == 8 && gEmails.size() == 2);
+    CHECK(gCardRequests == 4 && gEmails.size() == 2);
     CHECK(gEmails.size() == 2 && gEmails[0].message.rfind("dev:5: ", 0) == 0 && gEmails[1].message.rfind("dev:3: ", 0) == 0);
   }
-
-  // An email that goes out at its client's report during the pause after a refused pass does not
-  // end the pause: dev:2's email, due all along, waits for its end.
-  freshServer();
-  gMillis = 1000000;
-  for (const char *uid : {"dev:1", "dev:2"}) {
-    gCardReplies = {CARD_ERR, CARD_ERR};
-    dropBegins(uid, "");
-  }
-  gMillis = 1000000 + 300000;
-  gCardReplies = {CARD_ERR, CARD_ERR};
-  retryOwedPanelAlerts();  // dev:1 refused: the pause, and the turn is dev:2's
-  CHECK(gCardRequests == 6 && gPanelAlertFirst == 1);
-  gMillis = 1000000 + 400000;
-  dropBegins("dev:3", "");  // its email goes out at once
-  CHECK(gCardRequests == 7 && gEmails.size() == 1 && panelOf("dev:3").owed == 0);
-  retryOwedPanelAlerts();
-  gMillis = 1000000 + 599999;
-  retryOwedPanelAlerts();
-  CHECK(gCardRequests == 7 && panelOf("dev:2").owed == panelday::OWED_DROP);
-  gMillis = 1000000 + 600000;
-  retryOwedPanelAlerts();  // dev:2, then dev:1
-  CHECK(gCardRequests == 9 && gEmails.size() == 3);
-  CHECK(gEmails.size() == 3 && gEmails[1].message.rfind("dev:2: ", 0) == 0 && gEmails[2].message.rfind("dev:1: ", 0) == 0);
-
-  // The same with the refused client's own email going out at its report during the pause:
-  // dev:2's email, due all along, still waits for the pause's end.
-  freshServer();
-  gMillis = 1000000;
-  for (const char *uid : {"dev:1", "dev:2"}) {
-    gCardReplies = {CARD_ERR, CARD_ERR};
-    dropBegins(uid, "");
-  }
-  gMillis = 1000000 + 300000;
-  gCardReplies = {CARD_ERR, CARD_ERR};
-  retryOwedPanelAlerts();  // dev:1 refused: the pause, and the turn is dev:2's
-  CHECK(gCardRequests == 6 && gPanelAlertFirst == 1);
-  gMillis = 1000000 + 400000;
-  dailyReport("dev:1", "", kDay0 + 9UL * kDaySec, 240);  // its owed email goes out at once
-  CHECK(gCardRequests == 7 && gEmails.size() == 1 && panelOf("dev:1").owed == 0);
-  retryOwedPanelAlerts();
-  gMillis = 1000000 + 599999;
-  retryOwedPanelAlerts();
-  CHECK(gCardRequests == 7 && panelOf("dev:2").owed == panelday::OWED_DROP);
-  gMillis = 1000000 + 600000;
-  retryOwedPanelAlerts();
-  CHECK(gCardRequests == 8 && gEmails.size() == 2 && panelOf("dev:2").owed == 0);
 }
 
 // The contacts as the email alert reads them since the merge of master (PR 344): its
@@ -5116,7 +5136,7 @@ static void testFullTable() {
     const std::string before = fileText();
     const int writes = gWrites;
     gSerial.clear();
-    notePanelDay("860000000000030", "Site", dayDoc.as<JsonObjectConst>(), kDay0 + 16UL * kDaySec, kDirectReport);
+    notePanelDay("860000000000030", dayDoc.as<JsonObjectConst>(), kDay0 + 16UL * kDaySec, kDirectReport);
     CHECK(gPanelClientCount == MAX_CLIENT_METADATA && findPanelClient("860000000000030") == nullptr);
     CHECK(gWrites == writes && !gPanelDaysDirty);
     CHECK(gSerial.find("Panel days full") == std::string::npos && gSerial.find("Panel day from") == std::string::npos);
@@ -5766,21 +5786,21 @@ static void testFileNotReadYet() {
     PlainJsonDocument day;
     deserializeJson(day, "{\"seen\":1440,\"sun\":700,\"vMax\":19.2,\"wMax\":54.9}");
     gSerial.clear();
-    notePanelDay("860000000000009", "Nowhere", day.as<JsonObjectConst>(), day9, kDirectReport);
+    notePanelDay("860000000000009", day.as<JsonObjectConst>(), day9, kDirectReport);
     CHECK(gPanelWaiting.size() == 0 && gSerial.find("waits for the file") == npos);
-    notePanelDay("dev:9", "Somewhere", day.as<JsonObjectConst>(), day9, kDirectReport);
+    notePanelDay("dev:9", day.as<JsonObjectConst>(), day9, kDirectReport);
     CHECK(gPanelWaiting.size() == 1 && gSerial.find("Panel day from dev:9 waits for the file of panel days\n") != npos);
     // ... nor does one too long to be kept under, here or once the file is read.
     const std::string longId = "dev:" + std::string(44, '7');
-    notePanelDay(longId.c_str(), "Somewhere", day.as<JsonObjectConst>(), day9, kDirectReport);
+    notePanelDay(longId.c_str(), day.as<JsonObjectConst>(), day9, kDirectReport);
     CHECK(gPanelWaiting.size() == 1);
     gMillis += 300000;
     loopPanels();
     CHECK(gPanelDaysTaken && gPanelClientCount == 3 && panelOf("dev:9").strip.size() == 1);
     const int writes = gWrites;
-    notePanelDay(longId.c_str(), "Somewhere", day.as<JsonObjectConst>(), day9, kDirectReport);
+    notePanelDay(longId.c_str(), day.as<JsonObjectConst>(), day9, kDirectReport);
     CHECK(gPanelClientCount == 3 && gWrites == writes);
-    notePanelDay("860000000000009", "Nowhere", day.as<JsonObjectConst>(), day9, kDirectReport);
+    notePanelDay("860000000000009", day.as<JsonObjectConst>(), day9, kDirectReport);
     CHECK(gPanelClientCount == 3 && gWrites == writes);
   }
 
@@ -6313,10 +6333,10 @@ static void testLateReadAsFirst() {
     const std::string firstText = gEmails.size() == 1 ? gEmails[0].message : "?";
     const Outcome late = serverAfter(week, begins, true);
     CHECK(first.emails == 1 && late.emails == 1 && sameOutcome(first, late));
-    // The first server wrote at day 8, with the site its report gave. The late one writes when
-    // all three are taken, with the last of them as the last day, and names the client: it has no
-    // report at hand, and knows no site.
-    CHECK(firstText.rfind("Silas: the solar panel is dropping out. On 2 of the last 3 days", 0) == 0);
+    // The first server wrote at day 8, from loop() once that report was handled. The late one
+    // writes when all three are taken, with the last of them as the last day. Both name the
+    // client: neither knows a site.
+    CHECK(firstText.rfind("dev:860000000000001: the solar panel is dropping out. On 2 of the last 3 days", 0) == 0);
     CHECK(firstText.find("(4.2 h in the last day)") != std::string::npos);
     CHECK(gEmails.size() == 1 &&
           gEmails[0].message.rfind("dev:860000000000001: the solar panel is dropping out. On 2 of the last 3 days", 0) == 0);
@@ -7516,14 +7536,14 @@ static void testRemovalAnswer() {
   CHECK(!removePanelClient("dev:7"));
   CHECK(gPanelWaiting.size() == 1);
   // A day of it arrives after that: yes, and then no.
-  notePanelDay("dev:7", "Seven", day.as<JsonObjectConst>(), kDay0 + kDaySec, kDirectReport);
+  notePanelDay("dev:7", day.as<JsonObjectConst>(), kDay0 + kDaySec, kDirectReport);
   CHECK(gPanelWaiting.size() == 2);
   CHECK(removePanelClient("dev:7"));
   CHECK(gPanelWaiting.size() == 3 && gPanelWaiting.at(2).kind == panelday::ARRIVAL_GONE);
   CHECK(!removePanelClient("dev:7"));
   CHECK(gPanelWaiting.size() == 3);
   // Something waits of a client of which no removal waits: yes, and then no.
-  notePanelDay("dev:8", "Eight", day.as<JsonObjectConst>(), kDay0 + kDaySec, kDirectReport);
+  notePanelDay("dev:8", day.as<JsonObjectConst>(), kDay0 + kDaySec, kDirectReport);
   CHECK(gPanelWaiting.size() == 4 && findPanelClient("dev:8") == nullptr);
   CHECK(removePanelClient("dev:8"));
   CHECK(gPanelWaiting.size() == 5 && findPanelClient("dev:8") == nullptr);
@@ -7558,7 +7578,7 @@ static void testRemovalAnswer() {
   CHECK(!removePanelClient("dev:1"));
   CHECK(gPanelWaiting.size() == 1);
   // A day of it arrives, and it is removed once more: yes again, for the day.
-  notePanelDay("dev:1", "North", day.as<JsonObjectConst>(), kDay0 + kDaySec, kDirectReport);
+  notePanelDay("dev:1", day.as<JsonObjectConst>(), kDay0 + kDaySec, kDirectReport);
   CHECK(removePanelClient("dev:1") && gPanelWaiting.size() == 3);
   CHECK(!removePanelClient("dev:1") && gPanelWaiting.size() == 3);
   writeFileText(file);
@@ -7679,13 +7699,13 @@ static void testDayOfNoClient() {
   deserializeJson(day, "{\"seen\":1440,\"sun\":700,\"vMax\":19.2,\"wMax\":54.9}");
   const std::string longId = "dev:" + std::string(60, '8');
   freshServer();
-  notePanelDay("dev:1", "North", day.as<JsonObjectConst>(), kDay0, kDirectReport);
+  notePanelDay("dev:1", day.as<JsonObjectConst>(), kDay0, kDirectReport);
   CHECK(gPanelClientCount == 1 && panelOf("dev:1").strip.size() == 1);
   const int writes = gWrites;
   const std::string file = fileText();
-  notePanelDay(longId.c_str(), "Long", day.as<JsonObjectConst>(), kDay0 + kDaySec, kDirectReport);
+  notePanelDay(longId.c_str(), day.as<JsonObjectConst>(), kDay0 + kDaySec, kDirectReport);
   CHECK(gWrites == writes && gPanelClientCount == 1 && panelOf("dev:1").strip.size() == 1);
-  notePanelDay("", "None", day.as<JsonObjectConst>(), kDay0 + kDaySec, kDirectReport);
+  notePanelDay("", day.as<JsonObjectConst>(), kDay0 + kDaySec, kDirectReport);
   CHECK(gWrites == writes && gPanelClientCount == 1 && panelOf("dev:1").strip.size() == 1);
   CHECK(gEmails.empty());
   CHECK_TEXT(fileText(), file);
@@ -7695,11 +7715,11 @@ static void testDayOfNoClient() {
   gOpensToFail = 1;
   loadPanelDays();
   CHECK(!gPanelDaysTaken);
-  notePanelDay("dev:1", "North", day.as<JsonObjectConst>(), kDay0 + kDaySec, kDirectReport);
+  notePanelDay("dev:1", day.as<JsonObjectConst>(), kDay0 + kDaySec, kDirectReport);
   CHECK(gPanelWaiting.size() == 1);
-  notePanelDay(longId.c_str(), "Long", day.as<JsonObjectConst>(), kDay0 + 2 * kDaySec, kDirectReport);
+  notePanelDay(longId.c_str(), day.as<JsonObjectConst>(), kDay0 + 2 * kDaySec, kDirectReport);
   CHECK(gPanelWaiting.size() == 1);
-  notePanelDay("", "None", day.as<JsonObjectConst>(), kDay0 + 2 * kDaySec, kDirectReport);
+  notePanelDay("", day.as<JsonObjectConst>(), kDay0 + 2 * kDaySec, kDirectReport);
   CHECK(gPanelWaiting.size() == 1);
   gMillis += 300000;
   loopPanels();
@@ -7730,7 +7750,7 @@ static void testRemovalFromFullTableNotReadYet() {
   for (int soon = 0; soon < 2; ++soon) {
     const uint32_t dayEnd = soon != 0 ? kDay0 + 9000UL : kDay0 + 3UL * kDaySec;
     const Notes notes = {
-        [&day, dayEnd] { notePanelDay("dev:30", "Thirty", day.as<JsonObjectConst>(), dayEnd, kDirectReport); },
+        [&day, dayEnd] { notePanelDay("dev:30", day.as<JsonObjectConst>(), dayEnd, kDirectReport); },
         [] { removePanelClient("dev:30"); savePanelDaysIfDirty(true); },
         [] { removePanelClient("dev:30"); savePanelDaysIfDirty(true); },
         [] { removePanelClient("dev:21"); savePanelDaysIfDirty(true); },
@@ -7751,7 +7771,7 @@ static void testRemovalFromFullTableNotReadYet() {
     gReadFailAfter = (long)twenty;
     loadPanelDays();
     CHECK(!gPanelDaysTaken && gPanelClientCount == MAX_CLIENT_METADATA && findPanelClient("dev:21") == nullptr);
-    notePanelDay("dev:30", "Thirty", day.as<JsonObjectConst>(), dayEnd, kDirectReport);
+    notePanelDay("dev:30", day.as<JsonObjectConst>(), dayEnd, kDirectReport);
     CHECK(gPanelWaiting.size() == 1 && findPanelClient("dev:30") == nullptr);
     CHECK(removePanelClient("dev:30"));
     CHECK(gPanelWaiting.size() == 2 && gPanelClientCount == MAX_CLIENT_METADATA && findPanelClient("dev:30") == nullptr);

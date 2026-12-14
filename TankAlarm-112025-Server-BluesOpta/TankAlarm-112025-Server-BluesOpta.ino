@@ -718,7 +718,9 @@ struct PanelClient {
   // When the alert email that the panel owes was last tried (sendOwedPanelAlerts()), by
   // millis(): retryOwedPanelAlerts() tries it again no sooner than PANEL_ALERT_RETRY_MS after
   // that. 0 for no try since the start, so that the first comes no sooner than
-  // PANEL_ALERT_RETRY_MS after the start. In RAM only.
+  // PANEL_ALERT_RETRY_MS after the start. A daily report whose panel day is taken while the panel
+  // owes an email sets it that long before the report, so that the email is due at once
+  // (notePanelDay()). In RAM only.
   unsigned long alertTryMillis;
 };
 static PanelClient gPanelClients[MAX_CLIENT_METADATA];
@@ -1778,13 +1780,14 @@ static unsigned long gPanelDaysLoadMillis = 0;  // when it was last tried
 // holds, and the table lacks them: no panel of a full table gives way to a day that ends by
 // this time (UTC seconds; 0 when none was dropped). In RAM only. See settlePanelDays().
 static uint32_t gPanelDaysLackUntil = 0;
-// An alert email about a panel that was not sent (the Notecard did not take it, the contacts file
-// did not open or read or does not parse, memory ran short, or the server has no device UID yet for
-// its id) is owed. It is tried again with each daily report of its client whose panel day the
-// server takes in as it arrives, and in between no sooner than this long after its own last try
-// (PanelClient::alertTryMillis). A pass of those retries that cannot send one stops there, and no
-// pass follows for this long after it: gPanelAlertRefused, since gPanelAlertRefusedMillis. See
-// retryOwedPanelAlerts().
+// An alert email about a panel goes out from loop(), once the daily report that owes it is handled
+// (notePanelDay()). One that was not sent (the Notecard did not take it, the contacts file did not
+// open or read or does not parse, memory ran short, or the server has no device UID yet for its
+// id) is owed, and is tried again no sooner than this long after its own last try
+// (PanelClient::alertTryMillis), or once the next daily report of its client whose panel day the
+// server takes in as it arrives is handled. A pass of those tries that cannot send one stops
+// there, and no pass follows for this long after it: gPanelAlertRefused, since
+// gPanelAlertRefusedMillis. See retryOwedPanelAlerts().
 #define PANEL_ALERT_RETRY_MS 300000UL
 static bool gPanelAlertRefused = false;
 static unsigned long gPanelAlertRefusedMillis = 0;
@@ -3181,8 +3184,7 @@ static float resolveLevel(const char *clientUid, uint8_t sensorIndex, const char
 static ClientMetadata *findClientMetadata(const char *clientUid);
 static ClientMetadata *findOrCreateClientMetadata(const char *clientUid);
 static const char *panelSiteName(const char *clientUid);
-static bool notePanelDay(const char *clientUid, const char *siteName, JsonObjectConst day, uint32_t end,
-                         uint32_t report);
+static bool notePanelDay(const char *clientUid, JsonObjectConst day, uint32_t end, uint32_t report);
 static bool notePanelAlarm(const char *clientUid, JsonDocument &doc, double epoch, panelday::Alert *alert);
 static bool panelSaidOtherwiseSince(const char *clientUid, uint32_t at, bool dark);
 static void addPanelsToDailyEmail(JsonDocument &doc, double now);
@@ -3194,7 +3196,7 @@ static PanelClient *findOrCreatePanelClient(const char *clientUid, uint32_t hear
 static bool removePanelClient(const char *clientUid);
 static void holdPanelArrival(const panelday::Arrival &arrival);
 static PanelClient *takePanelArrival(const panelday::Arrival &arrival);
-static bool sendOwedPanelAlerts(PanelClient &client, const char *siteName);
+static bool sendOwedPanelAlerts(PanelClient &client);
 static void retryOwedPanelAlerts();
 static bool savePanelDays();
 static void savePanelDaysIfDirty(bool force);
@@ -14569,7 +14571,7 @@ static void handleDaily(JsonDocument &doc, double epoch) {
       Serial.print(clientUid);
       Serial.println(F(" arrived again: its panel day waits for the file of panel days"));
     } else {
-      notePanelDay(clientUid, doc["s"] | "", dailySolar["panel"].as<JsonObjectConst>(),
+      notePanelDay(clientUid, dailySolar["panel"].as<JsonObjectConst>(),
                    panelday::noteTime(doc["t"] | 0.0, epoch, currentEpoch()), report);
     }
   }
@@ -15015,10 +15017,10 @@ static const char *panelSiteName(const char *clientUid) {
 // report's own time, else the note's; 0 when neither is one). When the day begins a dropping out
 // (on 2 of the last 3 days that were judged, in the 60 hours up to the newest, the panel showed
 // sun for less than 60% of what is usual for it: panelday::Strip::lastDays()), an email alert
-// goes to the contacts that take them. It is owed until the Notecard has its note
-// (sendOwedPanelAlerts()). A day that arrives late is looked at as a new one is, and may begin
-// or end a dropping out; one that arrives a second time alerts nothing new. While the file of
-// panel days is still to be taken up, the day waits for it (holdPanelArrival()).
+// goes to the contacts that take them, from loop() once the report is handled. It is owed until
+// the Notecard has its note (sendOwedPanelAlerts()). A day that arrives late is looked at as a new
+// one is, and may begin or end a dropping out; one that arrives a second time alerts nothing new.
+// While the file of panel days is still to be taken up, the day waits for it (holdPanelArrival()).
 // `report` is the hash of the report's body (panelday::reportHash()), which the server keeps once
 // the day is taken into the table (takePanelArrival()); a day that waits holds it till then.
 // True when the day was taken: into the table of panels, or to wait for the file. A report whose
@@ -15026,8 +15028,7 @@ static const char *panelSiteName(const char *clientUid) {
 // it is older than all the days that its client's panel keeps), here or in its turn after it
 // waited, may come again: taken again, it does what it did the first time, or finds room that
 // has been made since.
-static bool notePanelDay(const char *clientUid, const char *siteName, JsonObjectConst day, uint32_t end,
-                         uint32_t report) {
+static bool notePanelDay(const char *clientUid, JsonObjectConst day, uint32_t end, uint32_t report) {
   panelday::DayMark mark;
   uint16_t darkHours = 0;
   if (!panelday::readDay(day, end, &mark, &darkHours)) {
@@ -15055,14 +15056,22 @@ static bool notePanelDay(const char *clientUid, const char *siteName, JsonObject
   if (!held) {
     return false;
   }
-  // The email that this day's change owes, or one that an earlier try could not send.
-  sendOwedPanelAlerts(*held, siteName);
-  // Written at once, and after the email: the Notecard keeps the note until its handler returns.
-  // A restart before the file is written has the report handled again, as a day this server
-  // does not hold yet, and the email is tried a second time, with the message id of the first
-  // (sendOwedPanelAlerts()): the bridge sends it once. Written before the email, the day would
-  // be one that is held and alerts nothing a second time, so a restart between the two would
-  // lose the email. An email that the Notecard did not take is in the file as owed.
+  // The email that this day's change owes, or one that an earlier try could not send, is due at
+  // once, and loop() sends it once this report is handled (retryOwedPanelAlerts()): not here. The
+  // Notecard keeps the report until its handler returns (processNotefile()), and a request that it
+  // does not answer holds the server for up to six tries of 30 seconds (the Notecard library's),
+  // past the watchdog's 30 seconds: a restart then would have the report handled again at the
+  // next start, the email tried again, and so on at every start. (millis() less the wait is a time
+  // from before the start where millis() is less than the wait: the difference to it is the wait
+  // all the same.)
+  if (held->panel.owed != 0) {
+    held->alertTryMillis = millis() - PANEL_ALERT_RETRY_MS;
+  }
+  // Written at once, with the email owed: a restart before the email goes out finds it in the
+  // file, and retryOwedPanelAlerts() sends it no sooner than PANEL_ALERT_RETRY_MS after the start,
+  // with the message id of any try before it (sendOwedPanelAlerts()), so that the bridge sends it
+  // once. A restart before the file is written has the report handled again, as a day this server
+  // does not hold yet, which owes the email again.
   gPanelDaysDirty = true;
   savePanelDaysIfDirty(true);
   return true;
@@ -15169,17 +15178,18 @@ static_assert(PANEL_ALERT_RETRY_MS % 60000UL == 0 && PANEL_DAYS_RETRY_MS % 60000
               "the panel's serial lines give the time until the next try in whole minutes");
 
 // Sends the alert emails that a client's panel still owes (panelday::ClientPanel::owed): that it
-// began to drop out. The email names `siteName` (the site a report gives), else the site the server
-// knows, else the client. An email is no longer owed once the Notecard has its note, and also when
-// there is nobody to send it to or it is too long to send: it would never go out. One that is not
-// sent (the Notecard did not take it, the contacts file did not open or read or does not parse,
-// memory ran short, or the server has no device UID yet for its id) stays owed, in the file of
-// panel days too, and retryOwedPanelAlerts() tries it again no sooner than PANEL_ALERT_RETRY_MS
-// after this try. The time of this try is the client's own: it has no say in when another client's
-// email is due. But where a pass of the retries makes this try and the email is not sent, no pass
-// follows for PANEL_ALERT_RETRY_MS (see retryOwedPanelAlerts()). True when something that was owed
-// no longer is, so that the file needs writing.
-static bool sendOwedPanelAlerts(PanelClient &client, const char *siteName) {
+// began to drop out. From loop() alone (retryOwedPanelAlerts()), never while a note is handled
+// (see notePanelDay()). The email names the site the server knows (panelSiteName()), else the
+// client. An email is no longer owed once the Notecard has its note, and also when there is nobody
+// to send it to or it is too long to send: it would never go out. One that is not sent (the
+// Notecard did not take it, the contacts file did not open or read or does not parse, memory ran
+// short, or the server has no device UID yet for its id) stays owed, in the file of panel days
+// too, and retryOwedPanelAlerts() tries it again no sooner than PANEL_ALERT_RETRY_MS after this
+// try. The time of this try is the client's own: it has no say in when another client's email is
+// due. But the pass that makes this try stops when the email is not sent, and no pass follows for
+// PANEL_ALERT_RETRY_MS (see retryOwedPanelAlerts()). True when something that was owed no longer
+// is, so that the file needs writing.
+static bool sendOwedPanelAlerts(PanelClient &client) {
   if ((client.panel.owed & panelday::OWED_DROP) == 0) {
     return false;
   }
@@ -15196,7 +15206,7 @@ static bool sendOwedPanelAlerts(PanelClient &client, const char *siteName) {
     Serial.println(F(" minutes"));
     return false;
   }
-  const char *site = (siteName && siteName[0] != '\0') ? siteName : panelSiteName(client.clientUid);
+  const char *site = panelSiteName(client.clientUid);
   char message[panelday::DROP_ALERT_TEXT_MAX];
   panelday::describeDropAlert(client.panel, site[0] != '\0' ? site : client.clientUid, message, sizeof(message));
   // One message id for every try at this email, also after a restart: the server's UID, the
@@ -15210,9 +15220,8 @@ static bool sendOwedPanelAlerts(PanelClient &client, const char *siteName) {
   bool failed = false;
   sendEmailAlert("TankAlarm Solar Panel", message, nullptr, &failed, messageId);
   // sendEmailAlert() kicks the watchdog before each try at its note, and the Notecard library
-  // waits up to 30 seconds for the answer to a try: at a client's report, processNotefile() then
-  // deletes the report with a request of its own before loop() kicks again. Kicked here, sent or
-  // not.
+  // waits up to 30 seconds for the answer to a try. Kicked here, sent or not, so that what loop()
+  // does after this pass, until it kicks again, has the watchdog's 30 seconds whole.
   dfuKickWatchdog();
   client.alertTryMillis = millis();
   if (failed) {
@@ -15227,22 +15236,21 @@ static bool sendOwedPanelAlerts(PanelClient &client, const char *siteName) {
   return true;
 }
 
-// From loop(): the panel alert emails that are still owed, each no sooner than PANEL_ALERT_RETRY_MS
-// after its own last try (PanelClient::alertTryMillis), which may be the one that its client's
-// daily report made (a report whose panel day the server takes in as it arrives tries the email at
-// once: notePanelDay()). The time of another client's try, at its report or here, has no say in
-// when an email is due, but a refusal here holds them all: the emails that are due are tried in
-// turn until one of them cannot be sent, and then no pass follows for PANEL_ALERT_RETRY_MS
-// (gPanelAlertRefused), also for an email that falls due in that time. The next pass begins with
-// the client after that one (gPanelAlertFirst) and goes round to the clients before it. A client
-// whose email is not due is passed over: in a pass, only a refusal moves the turn. So an email that
-// cannot be sent while the others can (one whose longer site name needs more memory than there is,
-// say) does not keep them from going out, and each email that is owed and due gets a try within as
-// many passes as there are emails owed while it waits, counting any that becomes owed meanwhile. A
-// refusal at a client's report does not hold the passes back, so one can follow it at once, with an
-// email that is due: one more refused try at the most for each report. What is owed is in the file
-// of panel days, so this also sends, no sooner than PANEL_ALERT_RETRY_MS after a start, an alert
-// that a restart cut off. Not while the server is paused or its Notecard is known not to answer:
+// From loop(): the panel alert emails that are owed, each no sooner than PANEL_ALERT_RETRY_MS after
+// its own last try (PanelClient::alertTryMillis). A daily report whose panel day the server takes
+// in as it arrives makes its client's email due at once (notePanelDay()): it goes out at the first
+// pass after the report is handled, unless a refusal holds the passes back. The time of another
+// client's try has no say in when an email is due, but a refusal holds them all: the emails that
+// are due are tried in turn until one of them cannot be sent, and then no pass follows for
+// PANEL_ALERT_RETRY_MS (gPanelAlertRefused), also for an email that falls due in that time. The
+// next pass begins with the client after that one (gPanelAlertFirst) and goes round to the clients
+// before it. A client whose email is not due is passed over: in a pass, only a refusal moves the
+// turn. So an email that cannot be sent while the others can (one whose longer site name needs
+// more memory than there is, say) does not keep them from going out, and each email that is owed
+// and due gets a try within as many passes as there are emails owed while it waits, counting any
+// that becomes owed meanwhile. What is owed is in the file of panel days, so this also sends, no
+// sooner than PANEL_ALERT_RETRY_MS after a start, an alert that a restart cut off. Not while the
+// server is paused or its Notecard is known not to answer:
 // the alert stays owed, and goes out once that is over. And not while the file of panel days is
 // still to be taken up: a day that waits for it may be the one that ends the dropping out, and then
 // there is nothing to say any more.
@@ -15264,12 +15272,12 @@ static void retryOwedPanelAlerts() {
   for (uint8_t n = 0; n < count; ++n) {
     const uint8_t i = (uint8_t)((gPanelAlertFirst + n) % count);
     PanelClient &held = gPanelClients[i];
-    // Nothing owed, or tried less than PANEL_ALERT_RETRY_MS ago (with its daily report, say):
-    // passed over, and the turn stays where it is.
+    // Nothing owed, or tried less than PANEL_ALERT_RETRY_MS ago: passed over, and the turn stays
+    // where it is.
     if (held.panel.owed == 0 || (millis() - held.alertTryMillis) < PANEL_ALERT_RETRY_MS) {
       continue;
     }
-    if (!sendOwedPanelAlerts(held, "")) {
+    if (!sendOwedPanelAlerts(held)) {
       // Not sent. The next client's would most often fare no better now, and each try holds
       // loop() for as long as the Notecard takes to refuse twice: the rest wait for the next
       // pass, PANEL_ALERT_RETRY_MS on, which begins with the client after this one (one past
@@ -15648,12 +15656,11 @@ static TankAlarmStored readPanelDays() {
 // those two days forgets it, and the table that is read from the file still lacks those
 // reports.)
 //
-// The alert emails are not what they would have been: that server sends one as the day arrives
-// that begins a dropping out. Here retryOwedPanelAlerts() sends them once all that waited is
-// taken, for the panels that owe one then, with the panel as it is then and the site as the
-// server knows it. A dropping out that began and ended among the days that waited is not told,
-// and an alert that the file still owed is not sent when a day that waited ended its dropping
-// out.
+// The alert emails are not what they would have been: that server sends one after the report
+// of the day that begins a dropping out. Here retryOwedPanelAlerts() sends them once all that
+// waited is taken, for the panels that owe one then, with the panel as it is then. A dropping out
+// that began and ended among the days that waited is not told, and an alert that the file still
+// owed is not sent when a day that waited ended its dropping out.
 static void settlePanelDays() {
   gPanelDaysTaken = true;
   const uint8_t waiting = gPanelWaiting.size();
