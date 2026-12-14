@@ -35,6 +35,19 @@ def function(name):
     start = found[0].start() + 1
     return s[start:body_end(start)]
 
+def code_of(text):
+    # `text` without its empty lines, the lines that hold nothing but a comment, and the comment
+    # after the code of a line that holds no quote: the code that a check below looks at, so that a
+    # comment of the sketch's can be worded anew. (A line with a quote keeps its comment: a string
+    # can hold "//".)
+    lines = []
+    for line in text.split('\n'):
+        if '"' not in line and "'" not in line:
+            line = re.sub(r'\s*//.*$', '', line)
+        if line.strip() and not line.lstrip().startswith('//'):
+            lines.append(line + '\n')
+    return ''.join(lines)
+
 def between(first, last, keep_last=False):
     assert s.count(first) == 1, (first[:60], s.count(first))
     i = s.index(first)
@@ -137,18 +150,19 @@ parts.append('static void answerConfigDispatch(EthernetClient &client, ConfigDis
 assert LOOSE or function('initializeNotecard').count('\n  learnServerUid(false);\n') == 1
 
 # setup() takes up the file of panel days, once.
-start = '  loadPanelDays();  // Each client\'s solar panel days\n'
-assert LOOSE or (s.count(start) == 1 and s.index('\nvoid setup() {') < s.index(start) < s.index('\nvoid loop() {'))
-# loop(): the file when it is still to be taken up, then its write, then the owed alerts.
-# (the lines from the first one's comment to the empty line after them, so that a planted mistake
-# in one of them is still lifted, and run)
-passes = between('  // The file of panel days, when it could not be read whole at the start\n', '\n\n') + '\n'
-assert LOOSE or passes == ('  // The file of panel days, when it could not be read whole at the start\n'
-                           '  retryPanelDaysLoad();\n'
-                           '  // The panel days, when their last write failed, or when what waited for the file was taken\n'
-                           '  savePanelDaysIfDirty(false);\n'
-                           '  // The panel alert emails that were not sent, and those that days which waited owe\n'
-                           '  retryOwedPanelAlerts();\n'), passes
+_i = s.index('\nvoid setup() {') + 1
+assert LOOSE or re.findall(r'\bloadPanelDays\(', code_of(s[_i:body_end(_i)])) == ['loadPanelDays(']
+# loop(): the file when it is still to be taken up, then its write, then the owed alerts. (all
+# that lies between master's stale client check and its save of the config, so that the comments
+# and empty lines among them can change, and a planted mistake in one of them is still lifted,
+# and run)
+stale_end = '    checkStaleClients();\n  }\n'
+assert s.count(stale_end) == 1, s.count(stale_end)
+_i = s.index(stale_end) + len(stale_end)
+passes = s[_i:s.index('  if (gConfigDirty) {\n', _i)]
+assert LOOSE or code_of(passes) == ('  retryPanelDaysLoad();\n'
+                                    '  savePanelDaysIfDirty(false);\n'
+                                    '  retryOwedPanelAlerts();\n'), passes
 assert s.index('\nvoid loop() {') < s.index(passes)
 parts.append('static void loopPanels() {\n' + passes + '}\n')
 # enableDfuMode(): a last try at the file, then its write, before the firmware update restarts.
@@ -157,19 +171,14 @@ dfu_fn = function('enableDfuMode')
 assert dfu_fn.count('  saveHistorySettings();\n') == 1 and dfu_fn.count('\n\n#if defined(TANKALARM_DFU_MCUBOOT)\n  bool success') == 1
 _i = dfu_fn.index('  saveHistorySettings();\n') + len('  saveHistorySettings();\n')
 dfu = dfu_fn[_i:dfu_fn.index('\n#if defined(TANKALARM_DFU_MCUBOOT)\n  bool success', _i)]
-assert LOOSE or dfu == ('  // A last try at a file of panel days that is still to be taken up: it is not written before,\n'
-                        '  // and what waits for it would be lost with the restart. This try is not one of\n'
-                        '  // loadPanelDays()\'s. A file that does not read whole now is left as it is: the server that\n'
-                        '  // starts next has all its tries at it, where giving it up here would lose the lines not read,\n'
-                        '  // two weeks of days, for what waited in these minutes.\n'
-                        '  if (!gPanelDaysTaken) {\n'
-                        '    const TankAlarmStored panelDaysFound = readPanelDays();\n'
-                        '    storeNoteLoad(STORE_PANEL_DAYS, panelDaysFound);\n'
-                        '    if (panelDaysFound != TANKALARM_STORED_UNREAD) {\n'
-                        '      settlePanelDays();\n'
-                        '    }\n'
-                        '  }\n'
-                        '  savePanelDaysIfDirty(true);\n'), dfu
+assert LOOSE or code_of(dfu) == ('  if (!gPanelDaysTaken) {\n'
+                                 '    const TankAlarmStored panelDaysFound = readPanelDays();\n'
+                                 '    storeNoteLoad(STORE_PANEL_DAYS, panelDaysFound);\n'
+                                 '    if (panelDaysFound != TANKALARM_STORED_UNREAD) {\n'
+                                 '      settlePanelDays();\n'
+                                 '    }\n'
+                                 '  }\n'
+                                 '  savePanelDaysIfDirty(true);\n'), dfu
 parts.append('static void dfuPanels() {\n' + dfu + '}\n')
 
 # handleAlarm(): the system alarms, up to where the sensor alarms begin.
@@ -179,15 +188,18 @@ parts.append(alarm + '  sensorAlarms++;\n}\n')
 
 # handleDaily(): up to the alarm summary.
 daily = between('static void handleDaily(JsonDocument &doc, double epoch) {\n',
-                '  // Process alarm summary from daily report (backup notification path).\n')
+                '  JsonArray dailyAlarms = doc["alarms"];\n')
 assert LOOSE or 'notePanelDay(clientUid' in daily
 parts.append(daily + '}\n')
 
 # removeClientData(): the metadata's removal and the panel's, which follows it. The sensor
 # records' removal before the two is left out.
+# (From master's loop over the metadata to its removal of the configuration that follows.)
 whole = function('removeClientData')
-removal = between('  // Remove client metadata\n', '\n  // Remove client config snapshot')  # master's comment goes on
-assert whole.count(removal) == 1
+first = '  for (uint8_t i = 0; i < gClientMetadataCount; ++i) {\n'
+last = '  if (!storeUsable(STORE_CLIENT_CONFIGS)) {\n'
+assert whole.count(first) == 1 and whole.count(last) == 1 and whole.index(first) < whole.index(last)
+removal = whole[whole.index(first):whole.index(last)]
 assert LOOSE or ('removePanelClient(clientUid)' in removal and 'savePanelDaysIfDirty(true);' in removal)
 parts.append('static bool removeClientMetadata(const char *clientUid) {\n  bool removedAny = false;\n' + removal +
              '  return removedAny;\n}\n')
@@ -195,13 +207,15 @@ parts.append('static bool removeClientMetadata(const char *clientUid) {\n  bool 
 # The client list's JSON (sendClientDataJson()): its clients that have a configuration and no
 # sensor record, the whole loop ...
 page_fn = function('sendClientDataJson')
-only = between('  // Include clients that have cached configs but no telemetry data yet.\n',
-               '  // In summary mode, return server metadata + client list but skip config payloads\n')
-assert page_fn.count(only) == 1
+first = ('  for (uint8_t i = 0; i < gClientConfigCount; ++i) {\n'
+         '    const ClientConfigSnapshot &snap = gClientConfigs[i];\n')
+last = '  if (summaryOnly) {\n'
+assert page_fn.count(first) == 1 and page_fn.count(last) == 1 and page_fn.index(first) < page_fn.index(last)
+only = page_fn[page_fn.index(first):page_fn.index(last)]
 parts.append('static void pageConfigOnlyClients(JsonArray clientsArr, const String &clientFilter) {\n' + only + '}\n')
 # ... and its end, from there to the function's last line: the check that the list is whole, the
 # panels' badges, the answer, for the summary and for the list with the configurations.
-tail_at = page_fn.index('  // In summary mode, return server metadata + client list but skip config payloads\n')
+tail_at = page_fn.index(last)
 tail = page_fn[tail_at:]
 assert tail.endswith('}')
 parts.append('#define MAX_CONFIG_DISPATCH_RETRIES ' +
@@ -229,7 +243,7 @@ if not LOOSE:
 
 # sendDailyEmail(): from the check of the document that holds the levels, over the panels' lines,
 # to what is left out when the email is too large.
-lines = between('  // Check if JSON document overflowed during population\n',
+lines = between('  if (doc.overflowed()) {\n    Serial.println(F("Daily email JSON document overflowed"));\n',
                 '  buffer[len] = \'\\0\';\n\n  J *req = notecard.newRequest("note.add");\n')
 assert LOOSE or (lines.count('doc.remove("panels");') == 2 and 'doc.remove("id");' in lines and
                  lines.count('addPanelsToDailyEmail(doc, now);') == 1 and lines.count('doc.overflowed()') == 2)
