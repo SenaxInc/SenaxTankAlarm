@@ -14,7 +14,7 @@ The TankAlarm 112025 Client monitors tanks, engines, pumps, and other equipment 
 - **Remote configuration** - Update settings from server web interface
 - **Persistent storage** - LittleFS internal flash (no SD card needed)
 - **Fleet-based communication** - Simplified device-to-device routing
-- **Watchdog protection** - Auto-recovery from hangs
+- **Watchdog protection** - Auto-recovery from hangs (30 seconds; once it runs, the Notecard library kicks it before and right after each request, so a request that the Notecard answers late does not restart the client)
 
 ## Architecture
 
