@@ -784,6 +784,10 @@ static unsigned long polls(unsigned long fromMs, unsigned long stepMs, unsigned 
 static const float kSunB = 13.2f, kSunP = 18.4f, kSunA = 3.0f;   // a panel in the sun
 static const float kDarkB = 12.6f, kDarkP = 0.3f, kDarkA = 0.0f;  // nothing on the panel's input
 
+// The time of a daily report made now, as sendDailyReport() takes it for all of the report
+// (its "t"), and gives it to appendPanelDayToDaily().
+static uint32_t reportTime() { return noteEpochMinute(currentEpoch()); }
+
 // The first part of a daily report as sendDailyReport() has it when it calls the hook.
 static std::string daily(bool withSolar) {
   TestJsonDocument doc;
@@ -791,7 +795,7 @@ static std::string daily(bool withSolar) {
   if (withSolar) {
     doc["solar"]["commOk"] = 1;
   }
-  appendPanelDayToDaily(doc);
+  appendPanelDayToDaily(doc, reportTime());
   std::string json;
   serializeJson(doc, json);
   return json;
@@ -862,10 +866,10 @@ static void testSunnyDay() {
   CHECK_TEXT(withoutProfile(daily(false)), "{\"c\":\"dev:860000000000001\"}");
   {
     TestJsonDocument doc;
-    appendPanelDayToDaily(doc);
+    appendPanelDayToDaily(doc, reportTime());
     CHECK(doc.isNull());  // a report without a solar block is left as it is, also an empty one
     doc["solar"] = "none";
-    appendPanelDayToDaily(doc);
+    appendPanelDayToDaily(doc, reportTime());
     std::string json;
     serializeJson(doc, json);
     CHECK_TEXT(json, "{\"solar\":\"none\"}");  // ... and a "solar" that is no block
@@ -2900,7 +2904,7 @@ static void testNoteWithoutMemory() {
           heapLeft(-1);
           continue;
         }
-        appendPanelDayToDaily(doc);
+        appendPanelDayToDaily(doc, reportTime());
         const long failed = gAlloc.failed;
         heapLeft(-1);
         std::string is;
@@ -2948,7 +2952,7 @@ static void testNoteWithoutMemory() {
     CHECK(doc.overflowed());
     std::string was;
     serializeJson(doc, was);
-    appendPanelDayToDaily(doc);
+    appendPanelDayToDaily(doc, reportTime());
     std::string is;
     serializeJson(doc, is);
     CHECK_TEXT(is, was);
@@ -2981,7 +2985,7 @@ static void testNoteWithoutMemory() {
       padding.add(i);
     }
     heapLeft(-1);
-    appendPanelDayToDaily(doc);
+    appendPanelDayToDaily(doc, reportTime());
   }
   CHECK(gPanelDayHeldOver);
   writes = gWrites;
@@ -7414,7 +7418,7 @@ static void testUseInTheDailyReport() {
       padding.add(i);
     }
     heapLeft(-1);
-    appendPanelDayToDaily(doc);
+    appendPanelDayToDaily(doc, reportTime());
     std::string json;
     serializeJson(doc, json);
     CHECK(json.find("panel") == std::string::npos);
@@ -7446,7 +7450,7 @@ static void testUseInTheDailyReport() {
       padding.add(i);
     }
     heapLeft(-1);
-    appendPanelDayToDaily(doc);
+    appendPanelDayToDaily(doc, reportTime());
   }
   CHECK(gPanelDayHeldOver);
   finishPanelDay();
@@ -7639,8 +7643,9 @@ static void testLongestCopy() {
 
 // The hand of the half hours (panelday::Slots::hand) is the half hour that is on, which no poll
 // need have come in. Polls a minute apart up to 04:59:30, then the daily report at 05:00:02 (the
-// default hour, 05:00 UTC): appendPanelDayToDaily() turns the half hours to the clock (turnTo()),
-// so the hand is the 05:00 one, one past the newest poll's, with nothing in it yet. The flash copy
+// default hour, 05:00 UTC): appendPanelDayToDaily() turns the half hours to the report's time,
+// 05:00 (turnTo()), so the hand is the 05:00 one, one past the newest poll's, with nothing in it
+// yet. The flash copy
 // written then holds that hand, and the half hour that is on as 0,0,0. After a restart the hand
 // reads back where it was.
 static void testVerifierHandAtTheDailyReport() {

@@ -1745,7 +1745,7 @@ static uint32_t panelEpochAgo(uint32_t agoMs);
 static void notePanelPoll();
 static bool sendPanelAlarm(const panelday::Change &change);
 static bool solarBlockInDailyReport();
-static void appendPanelDayToDaily(JsonDocument &doc);
+static void appendPanelDayToDaily(JsonDocument &doc, uint32_t reportEpoch);
 static void finishPanelDay();
 static bool loadPanelDay();
 static bool panelDayReady();
@@ -8371,21 +8371,26 @@ static bool solarBlockInDailyReport() {
 // With them goes the profile of the last 24 hours by the half hour: the energy into the
 // battery, the best half hour's power, and a character for each half hour
 // (panelday::writeProfile()), from which the server tells shade at the same hour on several
-// days. The watch's half hours are turned to the clock first (panelday::Watch::turnTo()): where
-// the polls stopped hours before the report, with the charger's link down, the hours since then
-// are not known, and are not the day before told a second time. Left out while the clock is
-// not set, when what the half hours hold may be of any age, while polls with a clock have
-// covered none of them, and while the clock is behind the half hour that is on, after it was
-// set back by less than a day: the half hours held then reach past the report, and the server
-// would take the ones past it for the same hours of the day before. The profile is of the 24
-// hours before the report, whenever it goes out, and the half hours are not ended with the day:
-// a report tried again a quarter of an hour later has the profile of then, and one that carries
-// a day held over (below) the profile of its last 24 hours alone. So a report that goes out
-// sooner after the one before (the hour of the report moved earlier, or the one before went out
-// late) carries some of that one's sun again: of two days less than 20 hours apart the server
-// reads only the newer one's profile (panelday::daysRead()), and of two 20 to 24 hours apart,
-// which share up to 4 hours, it counts a half hour of those once for shade
-// (panelday::shadeSlots()).
+// days. The watch's half hours are turned to the report's time first (reportEpoch, the report's
+// "t": panelday::Watch::turnTo()): where the polls stopped hours before the report, with the
+// charger's link down, the hours since then are not known, and are not the day before told a
+// second time. To the report's own time, by which the server places the half hours
+// (panelday::heldHalf()), and not to what the clock reads here: sendDailyReport() took that
+// time before it made the report's first part, and the clock may have passed into the next half
+// hour since. The half hour just ended would then be in the profile at its place in the day,
+// where the server reads the same half hour of the day before. Left out while the clock is not
+// set (the report's time is then 0), when what the half hours hold may be of any age, while
+// polls with a clock have covered none of them, and while the report's time is behind the half
+// hour that is on, after the clock was set back by less than a day: the half hours held then
+// reach past the report, and the server would take the ones past it for the same hours of the
+// day before. The profile is of the 24 hours before the report, whenever it goes out, and the
+// half hours are not ended with the day: a report tried again a quarter of an hour later has
+// the profile of then, and one that carries a day held over (below) the profile of its last 24
+// hours alone. So a report that goes out sooner after the one before (the hour of the report
+// moved earlier, or the one before went out late) carries some of that one's sun again: of two
+// days less than 20 hours apart the server reads only the newer one's profile
+// (panelday::daysRead()), and of two 20 to 24 hours apart, which share up to 4 hours, it counts
+// a half hour of those once for shade (panelday::shadeSlots()).
 //
 // The figures and the profile go into the report whole or not at all. A document that has no
 // memory for all of them would carry a part, which the server reads as another day or not at
@@ -8393,7 +8398,7 @@ static bool solarBlockInDailyReport() {
 // with this report, and the next one carries it as one longer day, its use with it. A document
 // that had run out of memory before gets none of it, for the same reason: what it lacks cannot
 // be told from here.
-static void appendPanelDayToDaily(JsonDocument &doc) {
+static void appendPanelDayToDaily(JsonDocument &doc, uint32_t reportEpoch) {
   const panelday::Day &day = gPanelWatch.today();
   JsonObject solar = doc["solar"].as<JsonObject>();
   if (day.seenSec == 0 || solar.isNull()) {
@@ -8402,7 +8407,7 @@ static void appendPanelDayToDaily(JsonDocument &doc) {
   if (!doc.overflowed()) {
     JsonObject panel = solar["panel"].to<JsonObject>();
     panelday::writeDay(day, gPanelWatch.alert(), gPanelWatch.darkSec(), panel);
-    if (gPanelWatch.turnTo(panelEpochAgo(0))) {
+    if (gPanelWatch.turnTo(reportEpoch)) {
       panelday::writeProfile(gPanelWatch.slots(), panel);
     }
     if (!doc.overflowed()) {
@@ -9821,7 +9826,7 @@ static void sendDailyReport() {
       // by now, and so is the mark of more parts, and the day's figures and its profile are taken
       // out again when they do not fit. The document then stays marked as out of memory, and each
       // monitor's entry, which comes after, goes into a later part (appendDailyMonitor()).
-      appendPanelDayToDaily(doc);
+      appendPanelDayToDaily(doc, reportEpoch);
     }
 
     JsonArray sensors = doc["sensors"].to<JsonArray>();
