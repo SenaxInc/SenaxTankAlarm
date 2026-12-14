@@ -1498,7 +1498,9 @@ struct DayMark {
   uint16_t bestWTenths; // the best power of one poll, in tenths of a watt (capped at 0xFFFF)
   // The day's profile, as its daily report carried it (setProfile()). All three are zero for a
   // day whose report had none: one of a client without profiles, or whose clock was not set or
-  // was behind the half hours it held, after it was set back (Watch::turnTo()).
+  // was behind the half hours it held, after it was set back (Watch::turnTo()). And for a day
+  // that the server ended at its note's time, not at the report's own (noteTime()): the server
+  // leaves its profile out (its notePanelDay()).
   uint16_t peakWTenths;     // the best half hour's mean power, in tenths of a watt (capped at 0xFFFF)
   uint16_t wattHours;       // the energy into the battery, Wh: each half hour with sun whole
                             // (profileOf()); capped at 0xFFFF

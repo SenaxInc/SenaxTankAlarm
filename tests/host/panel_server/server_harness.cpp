@@ -910,6 +910,9 @@ static const panelday::ClientPanel &panelOf(const char *uid) {
 // The hash of a report that the tests give notePanelDay() when they call it themselves, where
 // handleDaily() gives the hash of the report's body: none of their reports reaches the server twice.
 static const uint32_t kDirectReport = 0;
+// And whether the day ends at its report's own time, which the tests' days do: they keep their
+// profiles (testNoProfileAtTheNotesTime()).
+static const bool kOwnTime = true;
 // The day that a report of dailyReport() carries, as the server keeps it.
 static panelday::DayMark dayMark(uint32_t end, unsigned sunMin, unsigned seenMin = 1440) {
   panelday::DayMark mark;
@@ -5192,7 +5195,7 @@ static void testFullTable() {
     const std::string before = fileText();
     const int writes = gWrites;
     gSerial.clear();
-    notePanelDay("860000000000030", dayDoc.as<JsonObjectConst>(), kDay0 + 16UL * kDaySec, kDirectReport);
+    notePanelDay("860000000000030", dayDoc.as<JsonObjectConst>(), kDay0 + 16UL * kDaySec, kDirectReport, kOwnTime);
     CHECK(gPanelClientCount == MAX_CLIENT_METADATA && findPanelClient("860000000000030") == nullptr);
     CHECK(gWrites == writes && !gPanelDaysDirty);
     CHECK(gSerial.find("Panel days full") == std::string::npos && gSerial.find("Panel day from") == std::string::npos);
@@ -5842,21 +5845,21 @@ static void testFileNotReadYet() {
     PlainJsonDocument day;
     deserializeJson(day, "{\"seen\":1440,\"sun\":700,\"vMax\":19.2,\"wMax\":54.9}");
     gSerial.clear();
-    notePanelDay("860000000000009", day.as<JsonObjectConst>(), day9, kDirectReport);
+    notePanelDay("860000000000009", day.as<JsonObjectConst>(), day9, kDirectReport, kOwnTime);
     CHECK(gPanelWaiting.size() == 0 && gSerial.find("waits for the file") == npos);
-    notePanelDay("dev:9", day.as<JsonObjectConst>(), day9, kDirectReport);
+    notePanelDay("dev:9", day.as<JsonObjectConst>(), day9, kDirectReport, kOwnTime);
     CHECK(gPanelWaiting.size() == 1 && gSerial.find("Panel day from dev:9 waits for the file of panel days\n") != npos);
     // ... nor does one too long to be kept under, here or once the file is read.
     const std::string longId = "dev:" + std::string(44, '7');
-    notePanelDay(longId.c_str(), day.as<JsonObjectConst>(), day9, kDirectReport);
+    notePanelDay(longId.c_str(), day.as<JsonObjectConst>(), day9, kDirectReport, kOwnTime);
     CHECK(gPanelWaiting.size() == 1);
     gMillis += 300000;
     loopPanels();
     CHECK(gPanelDaysTaken && gPanelClientCount == 3 && panelOf("dev:9").strip.size() == 1);
     const int writes = gWrites;
-    notePanelDay(longId.c_str(), day.as<JsonObjectConst>(), day9, kDirectReport);
+    notePanelDay(longId.c_str(), day.as<JsonObjectConst>(), day9, kDirectReport, kOwnTime);
     CHECK(gPanelClientCount == 3 && gWrites == writes);
-    notePanelDay("860000000000009", day.as<JsonObjectConst>(), day9, kDirectReport);
+    notePanelDay("860000000000009", day.as<JsonObjectConst>(), day9, kDirectReport, kOwnTime);
     CHECK(gPanelClientCount == 3 && gWrites == writes);
   }
 
@@ -7592,14 +7595,14 @@ static void testRemovalAnswer() {
   CHECK(!removePanelClient("dev:7"));
   CHECK(gPanelWaiting.size() == 1);
   // A day of it arrives after that: yes, and then no.
-  notePanelDay("dev:7", day.as<JsonObjectConst>(), kDay0 + kDaySec, kDirectReport);
+  notePanelDay("dev:7", day.as<JsonObjectConst>(), kDay0 + kDaySec, kDirectReport, kOwnTime);
   CHECK(gPanelWaiting.size() == 2);
   CHECK(removePanelClient("dev:7"));
   CHECK(gPanelWaiting.size() == 3 && gPanelWaiting.at(2).kind == panelday::ARRIVAL_GONE);
   CHECK(!removePanelClient("dev:7"));
   CHECK(gPanelWaiting.size() == 3);
   // Something waits of a client of which no removal waits: yes, and then no.
-  notePanelDay("dev:8", day.as<JsonObjectConst>(), kDay0 + kDaySec, kDirectReport);
+  notePanelDay("dev:8", day.as<JsonObjectConst>(), kDay0 + kDaySec, kDirectReport, kOwnTime);
   CHECK(gPanelWaiting.size() == 4 && findPanelClient("dev:8") == nullptr);
   CHECK(removePanelClient("dev:8"));
   CHECK(gPanelWaiting.size() == 5 && findPanelClient("dev:8") == nullptr);
@@ -7634,7 +7637,7 @@ static void testRemovalAnswer() {
   CHECK(!removePanelClient("dev:1"));
   CHECK(gPanelWaiting.size() == 1);
   // A day of it arrives, and it is removed once more: yes again, for the day.
-  notePanelDay("dev:1", day.as<JsonObjectConst>(), kDay0 + kDaySec, kDirectReport);
+  notePanelDay("dev:1", day.as<JsonObjectConst>(), kDay0 + kDaySec, kDirectReport, kOwnTime);
   CHECK(removePanelClient("dev:1") && gPanelWaiting.size() == 3);
   CHECK(!removePanelClient("dev:1") && gPanelWaiting.size() == 3);
   writeFileText(file);
@@ -7756,13 +7759,13 @@ static void testDayOfNoClient() {
   deserializeJson(day, "{\"seen\":1440,\"sun\":700,\"vMax\":19.2,\"wMax\":54.9}");
   const std::string longId = "dev:" + std::string(60, '8');
   freshServer();
-  notePanelDay("dev:1", day.as<JsonObjectConst>(), kDay0, kDirectReport);
+  notePanelDay("dev:1", day.as<JsonObjectConst>(), kDay0, kDirectReport, kOwnTime);
   CHECK(gPanelClientCount == 1 && panelOf("dev:1").strip.size() == 1);
   const int writes = gWrites;
   const std::string file = fileText();
-  notePanelDay(longId.c_str(), day.as<JsonObjectConst>(), kDay0 + kDaySec, kDirectReport);
+  notePanelDay(longId.c_str(), day.as<JsonObjectConst>(), kDay0 + kDaySec, kDirectReport, kOwnTime);
   CHECK(gWrites == writes && gPanelClientCount == 1 && panelOf("dev:1").strip.size() == 1);
-  notePanelDay("", day.as<JsonObjectConst>(), kDay0 + kDaySec, kDirectReport);
+  notePanelDay("", day.as<JsonObjectConst>(), kDay0 + kDaySec, kDirectReport, kOwnTime);
   CHECK(gWrites == writes && gPanelClientCount == 1 && panelOf("dev:1").strip.size() == 1);
   CHECK(gEmails.empty());
   CHECK_TEXT(fileText(), file);
@@ -7772,11 +7775,11 @@ static void testDayOfNoClient() {
   gOpensToFail = 1;
   loadPanelDays();
   CHECK(!gPanelDaysTaken);
-  notePanelDay("dev:1", day.as<JsonObjectConst>(), kDay0 + kDaySec, kDirectReport);
+  notePanelDay("dev:1", day.as<JsonObjectConst>(), kDay0 + kDaySec, kDirectReport, kOwnTime);
   CHECK(gPanelWaiting.size() == 1);
-  notePanelDay(longId.c_str(), day.as<JsonObjectConst>(), kDay0 + 2 * kDaySec, kDirectReport);
+  notePanelDay(longId.c_str(), day.as<JsonObjectConst>(), kDay0 + 2 * kDaySec, kDirectReport, kOwnTime);
   CHECK(gPanelWaiting.size() == 1);
-  notePanelDay("", day.as<JsonObjectConst>(), kDay0 + 2 * kDaySec, kDirectReport);
+  notePanelDay("", day.as<JsonObjectConst>(), kDay0 + 2 * kDaySec, kDirectReport, kOwnTime);
   CHECK(gPanelWaiting.size() == 1);
   gMillis += 300000;
   loopPanels();
@@ -7807,7 +7810,7 @@ static void testRemovalFromFullTableNotReadYet() {
   for (int soon = 0; soon < 2; ++soon) {
     const uint32_t dayEnd = soon != 0 ? kDay0 + 9000UL : kDay0 + 3UL * kDaySec;
     const Notes notes = {
-        [&day, dayEnd] { notePanelDay("dev:30", day.as<JsonObjectConst>(), dayEnd, kDirectReport); },
+        [&day, dayEnd] { notePanelDay("dev:30", day.as<JsonObjectConst>(), dayEnd, kDirectReport, kOwnTime); },
         [] { removePanelClient("dev:30"); savePanelDaysIfDirty(true); },
         [] { removePanelClient("dev:30"); savePanelDaysIfDirty(true); },
         [] { removePanelClient("dev:21"); savePanelDaysIfDirty(true); },
@@ -7828,7 +7831,7 @@ static void testRemovalFromFullTableNotReadYet() {
     gReadFailAfter = (long)twenty;
     loadPanelDays();
     CHECK(!gPanelDaysTaken && gPanelClientCount == MAX_CLIENT_METADATA && findPanelClient("dev:21") == nullptr);
-    notePanelDay("dev:30", day.as<JsonObjectConst>(), dayEnd, kDirectReport);
+    notePanelDay("dev:30", day.as<JsonObjectConst>(), dayEnd, kDirectReport, kOwnTime);
     CHECK(gPanelWaiting.size() == 1 && findPanelClient("dev:30") == nullptr);
     CHECK(removePanelClient("dev:30"));
     CHECK(gPanelWaiting.size() == 2 && gPanelClientCount == MAX_CLIENT_METADATA && findPanelClient("dev:30") == nullptr);
@@ -8374,6 +8377,89 @@ static void testLabelFromSettings() {
   CHECK(panelOf("dev:1").labelW == 100 && panelOf("dev:1").verdicts == panelday::VERDICT_WEAK);
   CHECK(fileOwed("dev:1") == 0 && gEmails.size() == 2);
   CHECK(!gEmails.empty() && gEmails.back().message.find("under half its rated 100 W") != std::string::npos);
+}
+
+// A report whose own time the server does not take, as it is more than CLOCK_AHEAD_SEC ahead of
+// when its note reached Notehub (panelday::noteTime()): its day ends at the note's time, with its
+// other figures, and without its profile. The profile's half hours are of the client's clock,
+// turned to the report's own time (Watch::turnTo()), and the server places them from the day's
+// end (panelday::heldHalf()): from the note's time, those of a report stamped an hour and a half
+// ahead would stand in part for the day before. A report at most CLOCK_AHEAD_SEC ahead keeps its
+// own time and its profile, and so does one whose note has no time at Notehub, held against the
+// server's clock.
+static void testNoProfileAtTheNotesTime() {
+  freshServer();
+  const auto report = [](double own, double atNotehub, double serverNow, bool withProfile) {
+    char more[128] = "";
+    if (withProfile) {
+      snprintf(more, sizeof(more), ",\"pk\":18.1,\"wh\":111,\"prof\":\"%s\"", kHillProf);
+    }
+    gNow = serverNow;
+    char json[512];
+    snprintf(json, sizeof(json),
+             "{\"c\":\"dev:1\",\"s\":\"\",\"t\":%.0f,\"p\":0,\"v\":12.9,\"vs\":\"mppt\","
+             "\"solar\":{\"bv\":12.9,\"av\":0.3,\"panel\":{\"seen\":1440,\"sun\":600,\"vMax\":19.2,\"wMax\":54.9%s}},"
+             "\"sensors\":[],\"m\":false}",
+             own, more);
+    dailyNote(json, atNotehub);
+  };
+  const auto figuresKept = [](const panelday::DayMark *day, uint32_t end) {
+    return day != nullptr && day->end == end && day->seenMin == 1440 && day->sunMin == 600 &&
+           day->maxVTenths == 192 && day->bestWTenths == 549;
+  };
+  const auto withProfile = [](const panelday::DayMark *day) {
+    return day != nullptr && panelday::hasProfile(*day) && day->peakWTenths == 181 && day->wattHours == 111;
+  };
+  const auto without = [](const panelday::DayMark *day) {
+    return day != nullptr && !panelday::hasProfile(*day) && day->peakWTenths == 0 && day->wattHours == 0;
+  };
+  const char *const kLeftOut =
+      "Panel day from dev:1 ends at its note's time, not the report's: its profile is left out";
+  // The report's own time, the same as the note's: kept, with its profile.
+  uint32_t end = kDay0 + kDaySec;
+  gSerial.clear();
+  report((double)end, (double)end, (double)end + 40.0, true);
+  CHECK(figuresKept(panelOf("dev:1").strip.newest(), end) && withProfile(panelOf("dev:1").strip.newest()));
+  // CLOCK_AHEAD_SEC ahead of the note: the same.
+  end = kDay0 + 2UL * kDaySec;
+  report((double)end, (double)end - 600.0, (double)end + 40.0, true);
+  CHECK(figuresKept(panelOf("dev:1").strip.newest(), end) && withProfile(panelOf("dev:1").strip.newest()));
+  CHECK(gSerial.find(kLeftOut) == std::string::npos);
+  // A second more: the note's time, the day's other figures, and no profile, which is said.
+  end = kDay0 + 3UL * kDaySec;
+  report((double)end + 601.0, (double)end, (double)end + 40.0, true);
+  CHECK(figuresKept(panelOf("dev:1").strip.newest(), end) && without(panelOf("dev:1").strip.newest()));
+  CHECK(gSerial.find(kLeftOut) != std::string::npos);
+  // Stamped an hour and a half ahead.
+  end = kDay0 + 4UL * kDaySec;
+  report((double)end + 5400.0, (double)end, (double)end + 40.0, true);
+  CHECK(figuresKept(panelOf("dev:1").strip.newest(), end) && without(panelOf("dev:1").strip.newest()));
+  // No time of the report's own (a client whose clock is not set sends no profile: one that came
+  // with such a report would be left out all the same).
+  end = kDay0 + 5UL * kDaySec;
+  report(0.0, (double)end, (double)end + 40.0, true);
+  CHECK(figuresKept(panelOf("dev:1").strip.newest(), end) && without(panelOf("dev:1").strip.newest()));
+  // A report ahead without a profile: nothing is left out, and nothing said.
+  end = kDay0 + 6UL * kDaySec;
+  gSerial.clear();
+  report((double)end + 5400.0, (double)end, (double)end + 40.0, false);
+  CHECK(figuresKept(panelOf("dev:1").strip.newest(), end) && without(panelOf("dev:1").strip.newest()));
+  CHECK(gSerial.find(kLeftOut) == std::string::npos);
+  // A note without a time at Notehub: the report's time is held against the server's clock, and
+  // taken with its profile up to CLOCK_AHEAD_SEC ahead of it ...
+  end = kDay0 + 7UL * kDaySec;
+  report((double)end + 600.0, 0.0, (double)end, true);
+  CHECK(figuresKept(panelOf("dev:1").strip.newest(), end + 600) && withProfile(panelOf("dev:1").strip.newest()));
+  // ... while further ahead the day has no time, and is not kept (testDailyReport()).
+  report((double)end + 86400.0 + 601.0, 0.0, (double)end + 86400.0, true);
+  CHECK(panelOf("dev:1").strip.newest() && panelOf("dev:1").strip.newest()->end == end + 600);
+  CHECK(panelOf("dev:1").strip.size() == 7);
+  // The days without their profiles are written so, and read back so after a restart.
+  CHECK(!gPanelDaysDirty);
+  restartServer({"dev:1"});
+  const panelday::Strip &strip = panelOf("dev:1").strip;
+  CHECK(strip.size() == 7 && withProfile(&strip.at(0)) && withProfile(&strip.at(1)) && without(&strip.at(2)) &&
+        without(&strip.at(3)) && without(&strip.at(4)) && without(&strip.at(5)) && withProfile(&strip.at(6)));
 }
 
 // (e) The shaded hours are told on the server's clock: its time zone setting, which the daily
@@ -11569,6 +11655,7 @@ int main() {
   testShadeHeldOverRestart();
   testVerifierSnowFortnight();
   testFileWithProfiles();
+  testNoProfileAtTheNotesTime();
   testBatterySettingsFromSettings();
   testBatteryEmailKinds();
   testVerdictAlertKeepsItsId();
