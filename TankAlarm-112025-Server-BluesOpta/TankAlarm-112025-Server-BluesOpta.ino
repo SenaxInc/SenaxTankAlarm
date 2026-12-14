@@ -3474,7 +3474,7 @@ static ClientMetadata *findOrCreateClientMetadata(const char *clientUid);
 static const char *panelSiteName(const char *clientUid);
 static panelday::Settings panelSettingsFor(const char *clientUid, const panelday::ClientPanel &held);
 static int panelOffsetMinutes();
-static bool notePanelDay(const char *clientUid, JsonObjectConst day, uint32_t end, uint32_t report);
+static bool notePanelDay(const char *clientUid, JsonObjectConst day, uint32_t end, uint32_t report, bool ownTime);
 static bool notePanelAlarm(const char *clientUid, JsonDocument &doc, double epoch, panelday::Alert *alert);
 static bool panelSaidOtherwiseSince(const char *clientUid, uint32_t at, bool dark);
 static void addPanelsToDailyEmail(JsonDocument &doc, double now);
@@ -14920,8 +14920,12 @@ static void handleDaily(JsonDocument &doc, double epoch) {
       Serial.print(clientUid);
       Serial.println(F(" arrived again: its panel day waits for the file of panel days"));
     } else {
-      notePanelDay(clientUid, dailySolar["panel"].as<JsonObjectConst>(),
-                   panelday::noteTime(doc["t"] | 0.0, epoch, currentEpoch()), report);
+      // The day ends at the report's own time, else at the note's (panelday::noteTime()), and
+      // keeps its profile only at the report's own time (notePanelDay()).
+      const double reported = doc["t"] | 0.0;
+      const uint32_t end = panelday::noteTime(reported, epoch, currentEpoch());
+      notePanelDay(clientUid, dailySolar["panel"].as<JsonObjectConst>(), end, report,
+                   panelday::isTime(reported) && end == (uint32_t)reported);
     }
   }
 
@@ -15506,12 +15510,22 @@ static int panelOffsetMinutes() {
 // be taken up, the day waits for it (holdPanelArrival()).
 // `report` is the hash of the report's body (panelday::reportHash()), which the server keeps once
 // the day is taken into the table (takePanelArrival()); a day that waits holds it till then.
+// `ownTime` is whether `end` is the report's own time ("t"). When it is the note's time at Notehub
+// instead (the report's is no time, or is more than panelday::CLOCK_AHEAD_SEC ahead of the
+// note's: the client's clock runs fast), the day keeps its other figures and not its profile
+// (panelday::clearProfile()). The profile's half hours are of the client's clock, turned to the
+// report's own time (panelday::Watch::turnTo()), and the server places them from the day's end
+// (panelday::heldHalf()): of a report stamped 12:00 that reached Notehub at 10:30, they are of a
+// clock an hour and a half fast, and from 10:30 those from 10:30 to 12:00 would stand for the
+// same hours of the day before. Shade would be read at the wrong hours, and the day's overlap
+// with the profiles of the days next to it misjudged (panelday::daysRead(),
+// panelday::shadeSlots()).
 // True when the day was taken: into the table of panels, or to wait for the file. A report whose
 // day was not (its layout is not read, it has no time, the table has no place for its client, or
 // it is older than all the days that its client's panel keeps), here or in its turn after it
 // waited, may come again: taken again, it does what it did the first time, or finds room that
 // has been made since.
-static bool notePanelDay(const char *clientUid, JsonObjectConst day, uint32_t end, uint32_t report) {
+static bool notePanelDay(const char *clientUid, JsonObjectConst day, uint32_t end, uint32_t report, bool ownTime) {
   panelday::DayMark mark;
   uint16_t darkHours = 0;
   if (!panelday::readDay(day, end, &mark, &darkHours)) {
@@ -15525,6 +15539,12 @@ static bool notePanelDay(const char *clientUid, JsonObjectConst day, uint32_t en
     Serial.print(clientUid);
     Serial.println(F(" has no time, and the note has none: not kept"));
     return false;
+  }
+  if (!ownTime && panelday::hasProfile(mark)) {
+    panelday::clearProfile(&mark);
+    Serial.print(F("Panel day from "));
+    Serial.print(clientUid);
+    Serial.println(F(" ends at its note's time, not the report's: its profile is left out"));
   }
   panelday::Arrival arrival;
   if (!panelday::arrivalOf(clientUid, panelday::ARRIVAL_DAY, mark, darkHours, &arrival)) {
