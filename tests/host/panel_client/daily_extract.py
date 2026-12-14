@@ -96,7 +96,8 @@ protos = ('static void timeSolarPoll();\nstatic void notePanelStartRead();\nstat
           'static uint32_t panelEpochAgo(uint32_t agoMs);\n'
           'static void notePanelPoll();\nstatic bool sendPanelAlarm(const panelday::Change &change);\n'
           'static bool solarBlockInDailyReport();\n'
-          'static void appendPanelDayToDaily(JsonDocument &doc);\nstatic void finishPanelDay();\n'
+          'static void appendPanelDayToDaily(JsonDocument &doc, uint32_t reportEpoch);\n'
+          'static void finishPanelDay();\n'
           'static bool loadPanelDay();\nstatic bool panelDayReady();\nstatic bool savePanelDay();\n')
 assert s.count('\n' + protos) == 1, 'the prototypes of the panel functions'
 code.append(protos)

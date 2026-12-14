@@ -25,7 +25,9 @@
 #                   solar reader's daily low and high, the config update's block for the Vin
 #                   divider): a client with no monitor in the report, a first part that runs out of
 #                   memory at each allocation in turn, the report's nine tries and the day it is
-#                   given up, the panel's day held over, and the alarm summary that it carries.
+#                   given up, the panel's day held over, the profile of the 24 hours before the
+#                   report's own time (also when the clock passes into the next half hour while
+#                   the report is made), and the alarm summary that it carries.
 # The scripts find each piece by a marker that has to be there exactly once, so a change to the
 # sketch that renames or moves a lifted piece stops the build with its name instead of testing
 # something else: bring the script up to date. A lifted piece that begins to use another name of

@@ -98,7 +98,14 @@ static SerialStub Serial;
 static unsigned long gMillis = 0;
 static unsigned long millis() { return gMillis; }
 static double gNow = 0.0;
-static double currentEpoch() { return gNow; }
+// The clock stands still between the harness's own moves, or runs on by gClockStep at each
+// reading (testProfileAtTheReportsTime()): each reading is then later than the one before it.
+static double gClockStep = 0.0;
+static double currentEpoch() {
+  const double now = gNow;
+  gNow += gClockStep;
+  return now;
+}
 static std::vector<std::string> gSerialLogs;
 static void addSerialLog(const char *message) { gSerialLogs.push_back(message); }
 // As TankAlarm_Utils.h has it.
@@ -122,6 +129,7 @@ static char gDeviceUID[48] = "dev:860000000000001";
 struct Note {
   std::string file, json;
   bool sync;
+  double clock;  // where the clock stood as the note went out
 };
 static std::vector<Note> gNotes;
 // As the sketch's publishNote() begins (daily_extract.py checks that it does): the schema and the
@@ -131,7 +139,7 @@ static void publishNote(const char *fileName, JsonDocument &doc, bool syncNow) {
   doc["fv"] = FIRMWARE_VERSION;
   std::string json;
   serializeJson(doc, json);
-  gNotes.push_back({fileName, json, syncNow});
+  gNotes.push_back({fileName, json, syncNow, gNow});
 }
 // The Notecard, for the one request that sendDailyReport() makes of it itself: the sync of a
 // report whose last part did not ask for one. A request is noted when it is sent, with how many
@@ -394,6 +402,7 @@ static void start(uint8_t monitors, bool dailyOn) {
   gOpensToFail = 0;
   gMillis = 0;
   gNow = 1796400030.5;
+  gClockStep = 0.0;
   gNotes.clear();
   gRequests.clear();
   gCardTrace.clear();
@@ -2212,6 +2221,65 @@ static void testProfileOfADayHeldOver() {
   CHECK(heldOver);
 }
 
+// The profile is of the 24 hours before the report's own time, the "t" that the report takes
+// once for all of its parts and by which the server places the half hours (panelday::heldHalf()),
+// and not of those before the clock as it reads when the profile is made: making the report can
+// take the clock into the next half hour (Copilot's review of 8b6dcd4). Polls a minute apart from
+// 16:00:30 UTC, with sun on the first day until 17:00, dark until 15:00 on the second day and sun
+// from then on, the last poll at 15:59:30. The report is made with the clock a millisecond later
+// at each reading, from 8 starts a millisecond apart, the latest half a millisecond before 16:00,
+// and from one half a millisecond after it. In one of the first 8 at least, the report's time is
+// 15:59 and the clock has passed 16:00 when its first part goes out. A report of 15:59 has the 24
+// hours to 15:30, in which the half hour from 15:30 is the first day's, which no poll covered
+// ('-'). One of 16:00 has the 24 hours to 16:00, in which that half hour is the second day's, with
+// sun, and its energy with it: 71,280 watt-seconds, 19.8 Wh more.
+static void testProfileAtTheReportsTime() {
+  printf("== the profile of the 24 hours before the report's own time\n");
+  const double k1600 = 1796400000.0 + 86400.0;  // 16:00:00 UTC on the second day
+  const std::string kTo1530 = "{\"seen\":1439,\"sun\":119,\"vMax\":18.4,\"wMax\":39.6,\"wh\":59.4,\"pk\":39.6,"
+                              "\"prof\":\"..............................9-99..............\"}";
+  const std::string kTo1600 = "{\"seen\":1439,\"sun\":119,\"vMax\":18.4,\"wMax\":39.6,\"wh\":79.2,\"pk\":39.6,"
+                              "\"prof\":\"..............................9999..............\"}";
+  unsigned at1559 = 0, at1600 = 0, across = 0;
+  for (int k = 0; k <= 8; ++k) {
+    wipeFlash();
+    start(1, true);
+    for (unsigned i = 0; i < 1440; ++i) {
+      const bool sun = i < 60 || i >= 1380;
+      poll(kMin + (unsigned long)i * kMin, sun ? kSunB : kDarkB, sun ? kSunP : kDarkP, sun ? kSunA : kDarkA);
+      gNow += 60.0;
+    }
+    gNow = k < 8 ? k1600 - 0.0005 - 0.001 * k : k1600 + 0.0005;
+    gClockStep = 0.001;
+    reportPass(true);
+    gClockStep = 0.0;
+    CHECK_NUM(gNotes.size(), 1);
+    if (gNotes.empty()) {
+      continue;
+    }
+    TestJsonDocument note;
+    CHECK(!deserializeJson(note, gNotes[0].json));
+    const uint32_t t = note["t"] | 0UL;
+    std::string panel, alarms;
+    actedOn(gNotes[0].json, panel, alarms);
+    if (t == (uint32_t)k1600 - 60U) {
+      ++at1559;
+      CHECK_TEXT(panel, kTo1530);
+      if (gNotes[0].clock >= k1600) {
+        ++across;
+      }
+    } else {
+      CHECK_NUM(t, (uint32_t)k1600);
+      ++at1600;
+      CHECK_TEXT(panel, kTo1600);
+    }
+    CHECK(!checkSync());
+  }
+  CHECK(across > 0);
+  CHECK(at1600 > 0);
+  CHECK_NUM(at1559 + at1600, 9);
+}
+
 // A report whose last part did not ask the Notecard for a sync. Six monitors with long names:
 // the first part takes five, and the sixth is the first of a part of its own, where one
 // allocation that fails leaves it out. The part that went out before it had said that more
@@ -3620,6 +3688,7 @@ int main() {
   testBatteryDayAfterReport();
   testFirstPartWithoutMemory();
   testProfileOfADayHeldOver();
+  testProfileAtTheReportsTime();
   testSyncWhenTheLastIsLeftOut();
   testEntryWithoutASlot();
   testLargestEntryFits();

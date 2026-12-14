@@ -900,11 +900,12 @@ class Watch {
 
   // The client's clock reads `epoch` (UTC seconds), and no poll comes with it: the half hours
   // move on to it as they do at a poll, so that those held are the 24 hours before the half hour
-  // that is on now, with nothing in the ones that no poll came in. The client says this before it
-  // writes the day's profile (writeProfile()). Polls can have stopped hours before the daily
-  // report, with the charger's link down: the half hours held are then still the day before the
-  // last poll, and at the places of the hours that no poll covered today the profile would show
-  // the sun of the day before, told a second time.
+  // that is on now, with nothing in the ones that no poll came in. The client says this with the
+  // time of its daily report (the report's "t", by which the server places the half hours:
+  // heldHalf()) before it writes the day's profile (writeProfile()). Polls can have stopped hours
+  // before the daily report, with the charger's link down: the half hours held are then still the
+  // day before the last poll, and at the places of the hours that no poll covered today the
+  // profile would show the sun of the day before, told a second time.
   // False when `epoch` is no time (the clock is not set): the half hours stay as they are, and
   // what they hold may be of any age (they come back from the flash copy after a restart, and
   // polls without a clock do not move them), so the client then sends no profile.
@@ -1078,9 +1079,9 @@ inline void writeDay(const Day &day, bool alert, uint32_t darkSec, JsonObject ou
 //           '.'         no sun: less than SLOT_MIN_SEC of it had sun on the panel
 //           '0' to '9'  sun, and its mean power in tenths of pk (the best half hour has '9')
 // Left out (false) while no half hour is known, which is the case until the client's clock is
-// set. The client turns the half hours to its clock first (Watch::turnTo()), so that they are the
-// 24 hours before the report, and leaves the profile out while its clock is not set, and while
-// the clock is behind the half hours held, after it was set back.
+// set. The client turns the half hours to the report's time first (Watch::turnTo()), so that they
+// are the 24 hours before the report, and leaves the profile out while its clock is not set, and
+// while the report's time is behind the half hours held, after the clock was set back.
 // About 78 characters with the keys, and 84 at the very most (testProfileSizes()).
 static const char PROFILE_UNKNOWN = '-';
 static const char PROFILE_NO_SUN = '.';
