@@ -114,7 +114,7 @@ parts.append(between('static uint8_t sendEmailAlert(const char *subject, const c
                      'bool *failed = nullptr, const char *messageId = nullptr);\n', True))
 parts.append(between('#ifndef MAX_EMAIL_ALERT_RECIPIENTS\n', '#endif\n', True))
 # The kinds of alert email a panel can owe, in the order they are tried, with what each tells of.
-parts.append(between('// The alert emails that a client\'s panel can owe (panelday::ClientPanel::owed), each an email of\n',
+parts.append(between('static const uint8_t kPanelAlertOwed[PANEL_ALERT_KINDS] = {\n',
                      '"sendOwedPanelAlerts() writes both kinds of email into one buffer");\n', True))
 for name in ['isValidClientUid', 'findClientMetadata', 'findOrCreateClientMetadata', 'findPanelClient',
              'findOrCreatePanelClient', 'removePanelClient', 'panelSiteName', 'panelSettingsFor',
