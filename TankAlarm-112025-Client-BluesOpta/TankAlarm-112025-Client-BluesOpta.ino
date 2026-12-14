@@ -8374,15 +8374,18 @@ static bool solarBlockInDailyReport() {
 // days. The watch's half hours are turned to the clock first (panelday::Watch::turnTo()): where
 // the polls stopped hours before the report, with the charger's link down, the hours since then
 // are not known, and are not the day before told a second time. Left out while the clock is
-// not set, when what the half hours hold may be of any age, and while polls with a clock have
-// covered none of them. The profile is of the 24 hours before the report, whenever it goes
-// out, and the half hours are not ended with the day: a report tried again a quarter of an hour
-// later has the profile of then, and one that carries a day held over (below) the profile of
-// its last 24 hours alone. So a report that goes out sooner after the one before (the hour of
-// the report moved earlier, or the one before went out late) carries some of that one's sun
-// again: of two days less than 20 hours apart the server reads only the newer one's profile
-// (panelday::daysRead()), and of two 20 to 24 hours apart, which share up to 4 hours, it counts
-// a half hour of those once for shade (panelday::shadeSlots()).
+// not set, when what the half hours hold may be of any age, while polls with a clock have
+// covered none of them, and while the clock is behind the half hour that is on, after it was
+// set back by less than a day: the half hours held then reach past the report, and the server
+// would take the ones past it for the same hours of the day before. The profile is of the 24
+// hours before the report, whenever it goes out, and the half hours are not ended with the day:
+// a report tried again a quarter of an hour later has the profile of then, and one that carries
+// a day held over (below) the profile of its last 24 hours alone. So a report that goes out
+// sooner after the one before (the hour of the report moved earlier, or the one before went out
+// late) carries some of that one's sun again: of two days less than 20 hours apart the server
+// reads only the newer one's profile (panelday::daysRead()), and of two 20 to 24 hours apart,
+// which share up to 4 hours, it counts a half hour of those once for shade
+// (panelday::shadeSlots()).
 //
 // The figures and the profile go into the report whole or not at all. A document that has no
 // memory for all of them would carry a part, which the server reads as another day or not at

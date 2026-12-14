@@ -9544,13 +9544,21 @@ static void testHalfHoursTurnWithoutAPoll() {
   CHECK(fresh.slots().hand == first + 1 && fresh.seen(0) == 1200);
 
   // A clock set back by less than a day leaves the hand where it is, as it does at a poll, and one
-  // that is a day or more back, or more than a day on, leaves nothing held.
+  // that is a day or more back, or more than a day on, leaves nothing held. Until the clock is
+  // back in the hand's half hour the turn says no, and the client sends no profile: the half hours
+  // held reach past the clock's (testNoProfileWhileTheClockIsBehind()).
   ClockRig back(kMidnight);
   back.start(kSun);
   back.runTo(kMidnight + 12 * kHourSec + 600, kSun);
   const Slots noon = back.slots();
-  CHECK(back.watch.turnTo(kMidnight + 10 * kHourSec));
-  CHECK(back.watch.turnTo(kMidnight + 12 * kHourSec - 47 * kHalfSec));
+  const uint32_t kBehind[] = {kMidnight + 10 * kHourSec, kMidnight + 12 * kHourSec - 47 * kHalfSec,
+                              kMidnight + 12 * kHourSec - 1};
+  for (size_t i = 0; i < sizeof(kBehind) / sizeof(kBehind[0]); ++i) {
+    CHECK(!back.watch.turnTo(kBehind[i]));
+    CHECK(memcmp(&noon, &back.slots(), sizeof(noon)) == 0);
+  }
+  CHECK(back.watch.turnTo(kMidnight + 12 * kHourSec));
+  CHECK(back.watch.turnTo(kMidnight + 12 * kHourSec + 1799));
   CHECK(memcmp(&noon, &back.slots(), sizeof(noon)) == 0);
   CHECK(back.watch.turnTo(kMidnight + 12 * kHourSec + 47 * kHalfSec));
   CHECK(back.slots().hand == first + 24 + 47 && back.slots().nowSeenSec == 0);
@@ -9650,6 +9658,56 @@ static void testClockSetBack() {
   for (uint32_t half = 0; half < SLOTS; ++half) {
     CHECK(dayOn.seen(half) == (half == 24 ? 30 : 0));  // 12:00 to 12:00:30 is the only one left
   }
+}
+
+// The daily report's panel block as the client makes it at `epoch` by its clock
+// (appendPanelDayToDaily()), through text as it goes through Notehub, to the server's reading
+// (readDay()): `prof` gets the profile that the server read, empty when it read none.
+static void reportThrough(ClockRig &rig, uint32_t epoch, char *prof) {
+  JsonDocument note;
+  JsonObject out = note["solar"]["panel"].to<JsonObject>();
+  writeDay(rig.watch.today(), rig.watch.alert(), rig.watch.darkSec(), out);
+  if (rig.watch.turnTo(epoch)) {
+    writeProfile(rig.watch.slots(), out);
+  }
+  char wire[384];
+  const size_t length = serializeJson(note, wire, sizeof(wire));
+  CHECK(length > 0 && length < sizeof(wire));
+  JsonDocument received;
+  CHECK(deserializeJson(received, wire) == DeserializationError::Ok);
+  DayMark mark;
+  uint16_t darkHours = 0;
+  CHECK(readDay(received["solar"]["panel"].as<JsonObjectConst>(), epoch, &mark, &darkHours));
+  profileText(mark, prof);
+}
+
+static void testNoProfileWhileTheClockIsBehind() {
+  // Polls with sun from midnight; the clock reads 12:00:30 when it is set back by two hours, and
+  // the polls go on in the dark. The hand stays at 12:00, and the half hours held are still the
+  // 24 hours before it: those of 10:00 to 12:00 hold the polls of the clock as it was. The server
+  // reads a profile as the 24 hours before its report: in one sent at 10:30 it would take them for
+  // the same hours of the day before, of which no poll came. The report has none.
+  ClockRig rig(kMidnight);
+  rig.start(kSun);
+  rig.runTo(kMidnight + 12 * kHourSec, kSun);
+  rig.after(30, kSun);
+  const uint32_t hand = kMidnight / kHalfSec + 24;
+  rig.setClock(kMidnight + 10 * kHourSec + 30, 60, kNight);  // 10:00:30
+  rig.runTo(kMidnight + 10 * kHourSec + 1830, kNight);       // 10:30:30
+  char prof[SLOTS + 1];
+  reportThrough(rig, rig.epoch, prof);
+  CHECK_TEXT(prof, "");
+  CHECK(rig.slots().hand == hand);
+  // ... nor one up to the last second before the hand's half hour ...
+  rig.runTo(kMidnight + 12 * kHourSec - 30, kNight);  // 11:59:30
+  reportThrough(rig, kMidnight + 12 * kHourSec - 1, prof);
+  CHECK_TEXT(prof, "");
+  // ... and from the hand's half hour on, it has the 24 hours before it again: the half hours of
+  // 10:00 to 12:00 with the polls of both clocks, half of them in the sun ('5'), until those of
+  // the next day take their places.
+  reportThrough(rig, kMidnight + 12 * kHourSec, prof);
+  CHECK_TEXT(prof, "999999999999999999995555------------------------");
+  CHECK(rig.slots().hand == hand);
 }
 
 static void testHalfHourCounters() {
@@ -13576,6 +13634,7 @@ int main() {
   testEnergyOfHalfHoursInPart();
   testHalfHoursTurnWithoutAPoll();
   testClockSetBack();
+  testNoProfileWhileTheClockIsBehind();
   testHalfHourCounters();
   testProfileLevels();
   testProfileSizes();
