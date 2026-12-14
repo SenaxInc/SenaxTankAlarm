@@ -471,6 +471,10 @@ about a panel's last day or its dropping out once that day ended more than two d
 when the client's alarm notes came since (its daily reports then bring no day of the panel).
 `panels` is left out when no panel does, and `site` is left out when the server knows none
 for the client. The Apps Script bridge (Option B) prints these lines under **Solar panels:**.
+A bridge script installed before they came in (one with no `Solar panels:` line) prints none
+of them, and emails a report that has panel lines and no `sensors` as its raw JSON: paste the
+current version from the server's `/email-setup` page and deploy it as a new version, as
+"Retries and duplicates" under Option B says, so that the `/exec` URL stays the same.
 The SendGrid template of Option A below prints the `sensors` only: an email sent through it
 does not show them unless you add `body.panels` to the template. Each site's page on the
 server shows its panel's badge either way. A report that does not fit the server's buffer
