@@ -7243,6 +7243,36 @@ static void testProfileAfterTheLinkWentDown() {
   CHECK(!valueOf(daily(true), "seen").empty());  // the day's figures still go
 }
 
+// The clock set back by two hours at 18:00:30 (by the Notecard's time, say): the hand stays at the
+// half hour from 18:00, and the half hours held are still the 24 hours before it, those from 16:00
+// to 18:00 with the polls of the clock as it was. The server reads a profile as the 24 hours
+// before its report, and would take those for the same hours of the day before: until the clock
+// is back in the hand's half hour, a report has none. The day's figures still go.
+static void testNoProfileWhileTheClockIsBehind() {
+  start();
+  wipeFlash();
+  runClock(k1600 - 3600.0 + 30.5);
+  unsigned long ms = polls(kMin, kMin, 180, kSunB, kSunP, kSunA);  // sun from 15:00:30 to 18:00:30
+  const uint32_t hand = halfOf(k1600 + 7200.0);
+  CHECK_NUM(gPanelWatch.slots().hand, hand);
+  runClock(k1600 + 30.5);                                   // 16:00:30 again
+  ms = polls(ms + kMin, kMin, 30, kDarkB, kDarkP, kDarkA);  // dark to 16:30:30
+  const std::string report = daily(true);
+  CHECK(valueOf(report, "prof").empty() && valueOf(report, "pk").empty() && valueOf(report, "wh").empty());
+  CHECK(!valueOf(report, "seen").empty());
+  CHECK_NUM(gPanelWatch.slots().hand, hand);
+  // ... up to the last second before 18:00 ...
+  ms = polls(ms + kMin, kMin, 89, kDarkB, kDarkP, kDarkA);  // to 17:59:30
+  gMillis = ms + 29000;                                      // 17:59:59.5
+  CHECK(valueOf(daily(true), "prof").empty());
+  // ... and from 18:00 on the report has the 24 hours before it again: the half hours from 16:00
+  // to 18:00 with the polls of both clocks, half of them in the sun ('5').
+  gMillis = ms + 30000;  // 18:00:00.5
+  CHECK_TEXT(valueOf(daily(true), "prof"), "------------------------------995555------------");
+  CHECK_TEXT(valueOf(daily(true), "pk"), "39.6");
+  CHECK_NUM(gPanelWatch.slots().hand, hand);
+}
+
 // ---------------------------------------------------------------------------------------------
 // The site's use: the current out of the charger's LOAD output goes to the watch with each poll
 // that read it, and the day's use goes out in the daily report and into the flash copy
@@ -7849,6 +7879,7 @@ int main() {
   testHalfHoursOfPolls();
   testHalfHourOfTheRead();
   testProfileAfterTheLinkWentDown();
+  testNoProfileWhileTheClockIsBehind();
   testLoadCurrentGoesToTheWatch();
   testUseInTheDailyReport();
   testUseInTheFlashCopy();

@@ -455,9 +455,10 @@ static const uint16_t SLOT_MIN_SEC = 300;
 struct Slots {
   // The half hour that is on, UTC seconds / SLOT_SEC: that of the clock at the last poll or
   // turnTo() that moved it (moveHand()). No poll need have come in it yet: the daily report turns
-  // it to its own time. After the clock is set back by less than a day it stays where it was, and
-  // the polls go to the half hours before it. 0: none yet (no clock so far, or the flash copy read
-  // had no half hours).
+  // it to its own time. After the clock is set back by less than a day it stays where it was, the
+  // polls go to the half hours before it, and the daily report has no profile until the clock is
+  // back in its half hour (turnTo()). 0: none yet (no clock so far, or the flash copy read had no
+  // half hours).
   uint32_t hand;
   // The SLOTS half hours before the hand's:
   uint16_t seenSec[SLOTS];  // covered by polls, capped at 0xFFFF as is the next
@@ -906,12 +907,18 @@ class Watch {
   // False when `epoch` is no time (the clock is not set): the half hours stay as they are, and
   // what they hold may be of any age (they come back from the flash copy after a restart, and
   // polls without a clock do not move them), so the client then sends no profile.
+  // False too while `epoch` is before the hand's half hour, as after a clock set back by less
+  // than a day: the hand stays where it was (moveHand()), and the half hours held, the 24 hours
+  // before it, reach past `epoch`. The server reads a profile as the 24 hours before its report,
+  // and would take the half hours from that of `epoch` up to the hand's, which polls before the
+  // clock was set back filled, for the same hours of the day before. So the client sends no
+  // profile until its clock is back in the hand's half hour.
   bool turnTo(uint32_t epoch) {
     if (!isTime((double)epoch)) {
       return false;
     }
     moveHand(epoch / SLOT_SEC);
-    return true;
+    return epoch / SLOT_SEC >= state_.slots.hand;
   }
 
  private:
@@ -1071,7 +1078,8 @@ inline void writeDay(const Day &day, bool alert, uint32_t darkSec, JsonObject ou
 //           '0' to '9'  sun, and its mean power in tenths of pk (the best half hour has '9')
 // Left out (false) while no half hour is known, which is the case until the client's clock is
 // set. The client turns the half hours to its clock first (Watch::turnTo()), so that they are the
-// 24 hours before the report, and leaves the profile out while its clock is not set.
+// 24 hours before the report, and leaves the profile out while its clock is not set, and while
+// the clock is behind the half hours held, after it was set back.
 // About 78 characters with the keys, and 84 at the very most (testProfileSizes()).
 static const char PROFILE_UNKNOWN = '-';
 static const char PROFILE_NO_SUN = '.';
@@ -1488,7 +1496,8 @@ struct DayMark {
   uint16_t maxVTenths;  // the highest panel voltage, in tenths of a volt
   uint16_t bestWTenths; // the best power of one poll, in tenths of a watt (capped at 0xFFFF)
   // The day's profile, as its daily report carried it (setProfile()). All three are zero for a
-  // day whose report had none: one of a client without profiles, or whose clock was not set.
+  // day whose report had none: one of a client without profiles, or whose clock was not set or
+  // was behind the half hours it held, after it was set back (Watch::turnTo()).
   uint16_t peakWTenths;     // the best half hour's mean power, in tenths of a watt (capped at 0xFFFF)
   uint16_t wattHours;       // the energy into the battery, Wh: each half hour with sun whole
                             // (profileOf()); capped at 0xFFFF
