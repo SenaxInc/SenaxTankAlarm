@@ -10,14 +10,23 @@ for good, and the site page made up a sensor for it: a row "Sensor" with no valu
 
 This suite tests the code that now takes that note and shows such a client:
 
-- **Server, the note** (`takeRegistrationNote()`, `handleTelemetry()`,
+- **Server, the note** (`takeRegistrationNote()`, the start of `handleTelemetry()`,
   `noteClientFirmwareAndReconcile()`): the check-in of a client the server knows (it holds its
-  config or its metadata) is taken. Its firmware version is kept, and the time it was heard
-  (`lastHeardEpoch`: the latest of its notes' times, so a note that comes late leaves it; the time
-  the server takes the note when it has none; kept in RAM alone, so no save waits for it), and no
-  sensor record is made. The check-in of a device the server does not know takes no metadata slot,
-  as before. A note with a sensor (`"mc"` 0 too), and one that names no sensor and is no check-in
-  (`"mc"` other than the number 0), are handled as before.
+  config or its metadata) is taken, and goes no further. Its firmware version is kept, and the time
+  it was heard (`lastHeardEpoch`: the latest of its notes' times, so a note that comes late leaves
+  it; the time the server takes the note when it has none; kept in RAM alone, so no save waits for
+  it), and no sensor record is made. The check-in of a device the server does not know takes no
+  metadata slot, as before. A note with a sensor (`"mc"` 0 too), and one that names no sensor and is
+  no check-in (`"mc"` other than the number 0), go on, untouched, to the rest of
+  `handleTelemetry()`, as before; there a reading keeps the time its client was heard by
+  `noteClientFirmwareAndReconcile()`, which the test calls itself.
+- **Server, the alarms** (the start of `handleAlarm()`, `noteClientHeard()`): the client's own
+  alarms (solar, battery, power, a failed battery, sunset, I2C errors), which name no sensor and
+  which `handleAlarm()` keeps on its metadata and returns from before it looks for a sensor, keep
+  the time it was heard too, by the same rule: the latest of the alarms' and other notes' times,
+  and the time the server takes an alarm that has none. For a client without monitors they are,
+  with its check-ins, the notes it sends. A sensor's alarm makes nothing there, nor does an alarm
+  from an id that is no device's.
 - **Server, the list** (`addConfigOnlyClientFields()`, `configuredMonitorCount()`,
   `addClientMetadataFields()`): the entry of `/api/clients` for a client known only from its config
   carries the number of monitors its config gives it (`"cm"`: the size of its `"sensors"` list,
@@ -38,10 +47,17 @@ This suite tests the code that now takes that note and shows such a client:
 
 The C++ test runs the server sketch's own text: `../tools/lift_from_sketch.py` copies what the
 `Makefile` names out of the `.ino` file into the build folder, and the test includes it. A name that
-is no longer found stops the build. What the lifted code calls is faked in the test: the clock, the
-sensor records (a small table), and the rest, which count their calls. The structs it uses are
-written out in the test as the sketch has them; a field the lifted code comes to use and the test
-does not have fails the build.
+is no longer found stops the build. That script lifts whole functions only: `lift_starts.py` copies
+the starts of two note handlers, each from its first line to the end of a block, as a function of
+its own. `handleTelemetryStart()` is `handleTelemetry()` to the end of the block that takes a
+client's check-in; a note that goes on past it goes to `telemetryGoesOn()`, which the test defines
+and which keeps it. `handleAlarmStart()` is `handleAlarm()` to the end of the block that keeps a
+client's own alarm on its metadata. What comes after in each (a reading's sensor record; the alarm's
+text and email, and the sensors' alarms), and what other branches change there (a sensor's number, a
+reading's time, the solar panel's alarm), is not run, and needs no stand-in. A line it looks for and
+does not find stops the build too. What the lifted code calls is faked in the test: the clock, and
+the rest, which count their calls. The structs it uses are written out in the test as the sketch has
+them; a field the lifted code comes to use and the test does not have fails the build.
 
 The pages' test reads the three pages out of the sketch, as `check_web_pages.py` does, and runs the
 script of each in a node `vm` context with a stand-in for the browser: elements that keep what the

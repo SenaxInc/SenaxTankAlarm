@@ -9,11 +9,18 @@
 // firmware version and the time the client was heard, and makes no sensor record. The entry of
 // /api/clients for a client known only from its config carries that time ("lh", the later of it
 // and the last config ACK, which a restart keeps), the number of monitors its config gives it
-// ("cm"), and the metadata a client with readings gets (addConfigOnlyClientFields()).
+// ("cm"), and the metadata a client with readings gets (addConfigOnlyClientFields()). The client's
+// own alarms (solar, battery, power, ...) keep that time too: handleAlarm() keeps them on its
+// metadata (noteClientHeard()) and returns before the code that keeps it for a reading or a
+// sensor's alarm.
 //
 // The code under test is the sketch's own text: ../tools/lift_from_sketch.py copies it, by name,
-// into the build folder. What it calls is faked here: the clock is what the test sets, the sensor
-// records are a small table, and the rest counts its calls.
+// into the build folder, and lift_starts.py the starts of handleTelemetry() and handleAlarm(),
+// through the blocks that take a client's check-in and keep its own alarm (handleTelemetryStart()
+// and handleAlarmStart()). The rest of each (a reading's sensor record; an alarm's text and email,
+// and a sensor's alarm), which other branches change, is not run: a note that goes on past the
+// check-in's block is counted here instead (telemetryGoesOn()). What the lifted code calls is
+// faked here: the clock is what the test sets, and the rest counts its calls.
 
 #include <math.h>
 #include <stdint.h>
@@ -58,33 +65,6 @@ namespace server {
 
 // As in the server sketch (the structs are not lifted: the test fails to build when the lifted
 // code comes to use a field they do not have).
-struct SensorRecord {
-  char clientUid[48];
-  char site[32];
-  char label[24];
-  char contents[24];
-  uint8_t sensorIndex;
-  uint8_t userNumber;
-  float currentValue;
-  float sensorMa;
-  float sensorVoltage;
-  char sensorFault[16];
-  char objectType[16];
-  char sensorType[16];
-  char measurementUnit[8];
-  bool alarmActive;
-  char alarmType[24];
-  double lastUpdateEpoch;
-  double firstSeenEpoch;
-  float previousValue;
-  double previousLevelEpoch;
-  double lastSmsAlertEpoch;
-  uint8_t smsAlertsInLastHour;
-  double smsAlertTimestamps[10];
-  double reminderSnoozeEpoch;
-  double fileUpdateEpoch;
-};
-
 struct ClientMetadata {
   char clientUid[48];
   float vinVoltage;
@@ -165,38 +145,22 @@ static void reconcileClientOta(ClientMetadata *meta, double now) {
   reconciled.push_back(Reconciled{meta->clientUid, now});
 }
 
-// The sensor records, as far as handleTelemetry() goes with them: a note with a sensor makes one.
-static SensorRecord records[4];
-static int recordCount = 0;
-static int upserts = 0;
-static SensorRecord *upsertSensorRecord(const char *clientUid, uint8_t sensorIndex) {
-  ++upserts;
-  for (int i = 0; i < recordCount; ++i) {
-    if (strcmp(records[i].clientUid, clientUid) == 0 && records[i].sensorIndex == sensorIndex) {
-      return &records[i];
-    }
-  }
-  if (recordCount >= 4) {
-    return nullptr;
-  }
-  SensorRecord *rec = &records[recordCount++];
-  memset(rec, 0, sizeof(*rec));
-  hostStrlcpy(rec->clientUid, clientUid, sizeof(rec->clientUid));
-  rec->sensorIndex = sensorIndex;
-  return rec;
+// The rest of handleTelemetry(), past the check-in's block (a reading's sensor record), is not run:
+// each note that goes on to it is kept here, by the client id the start read, its time and its
+// sensor ("k", -1 when it names none).
+struct WentOn {
+  std::string uid;
+  double epoch;
+  int sensor;
+};
+static std::vector<WentOn> wentOn;
+static void telemetryGoesOn(const char *clientUid, JsonDocument &doc, double epoch) {
+  wentOn.push_back(WentOn{clientUid, epoch, doc["k"] | -1});
 }
-static float resolveLevel(const char *, uint8_t, const char *, JsonObjectConst src) { return src["l"] | 0.0f; }
-static int telemetrySnapshots = 0;  // recordTelemetrySnapshot(): a reading kept in the history
-static void recordTelemetrySnapshot(const char *, const char *, uint8_t, float, float, float, double) {
-  ++telemetrySnapshots;
-}
-static void clearAlarmEvent(const char *, uint8_t) {}
-static bool warmVinOnReadingDay(double, double, double) { return true; }
-static bool warmSameUtcDayWithin(double, double, double) { return true; }
-static int compareFirmwareVersions(const char *, const char *) { return 1; }
 
 #define strlcpy hostStrlcpy
 #include <monitorless_lifted.inc>  // made by lift_from_sketch.py, in the build folder
+#include <monitorless_starts.inc>  // made by lift_starts.py, there too
 #undef strlcpy
 
 }  // namespace server
@@ -212,14 +176,10 @@ static void reset() {
   gClientMetadataCount = 0;
   memset(gClientConfigs, 0, sizeof(gClientConfigs));
   gClientConfigCount = 0;
-  memset(records, 0, sizeof(records));
-  recordCount = 0;
-  upserts = 0;
-  telemetrySnapshots = 0;
+  wentOn.clear();
   reconciled.clear();
   serverLog.clear();
   gClientMetadataDirty = false;
-  gSensorRegistryDirty = false;
   Serial.printed.clear();
   hostNow = 1780000000.0;
 }
@@ -241,14 +201,24 @@ static const char *const TWO_MONITORS =
     "{\"site\":\"North Pad\",\"sensors\":[{\"number\":1,\"monitorType\":\"tank\"},"
     "{\"number\":2,\"monitorType\":\"gas\"}]}";
 
-// A note as processNotefile() hands it on: the body, and the time the Notecard gives it.
-static void note(const char *body, double epoch) {
-  JsonDocument doc;
+// A note as processNotefile() hands it on: the body, and the time the Notecard gives it. note()
+// is one of the telemetry file (to the start of handleTelemetry()), alarm() one of the alarm file
+// (to the start of handleAlarm()).
+static void parse(const char *body, JsonDocument &doc) {
   if (deserializeJson(doc, body) != DeserializationError::Ok) {
     fprintf(stderr, "bad note in the test: %s\n", body);
     exit(2);
   }
-  handleTelemetry(doc, epoch);
+}
+static void note(const char *body, double epoch) {
+  JsonDocument doc;
+  parse(body, doc);
+  handleTelemetryStart(doc, epoch);
+}
+static void alarm(const char *body, double epoch) {
+  JsonDocument doc;
+  parse(body, doc);
+  handleAlarmStart(doc, epoch);
 }
 
 // The client's check-in note, as sendRegistration() writes it.
@@ -262,7 +232,7 @@ static void registration(const char *uid, const char *reason, double epoch, cons
   if (fv) {
     doc["fv"] = fv;
   }
-  handleTelemetry(doc, epoch);
+  handleTelemetryStart(doc, epoch);
 }
 
 // The entry /api/clients gives a client known only from its config, as sendClientDataJson()
@@ -289,10 +259,7 @@ static void testCheckInOfAConfiguredClient() {
   const double t1 = 1780000100.0;
   registration("dev:solar1", "boot", t1);
 
-  CHECK(upserts == 0);  // no sensor record
-  CHECK(recordCount == 0);
-  CHECK(!gSensorRegistryDirty);
-  CHECK(!printed("Telemetry dropped"));
+  CHECK(wentOn.empty());  // taken: it goes on to no sensor record
   ClientMetadata *meta = findClientMetadata("dev:solar1");
   CHECK(meta != nullptr);
   if (!meta) return;
@@ -329,7 +296,7 @@ static void testHeardTimeIsTheLatestNotesTime() {
   registration("dev:solar1", "boot", t2 + 700.0, "2.3.2");
   CHECK(meta && strcmp(meta->firmwareVersion, "2.3.2") == 0);
   CHECK(gClientMetadataDirty);
-  CHECK(upserts == 0);
+  CHECK(wentOn.empty());
 }
 
 static void testCheckInOfADeviceTheServerDoesNotKnow() {
@@ -340,7 +307,7 @@ static void testCheckInOfADeviceTheServerDoesNotKnow() {
   CHECK(findClientMetadata("dev:stranger") == nullptr);  // no metadata slot, as before
   CHECK(gClientMetadataCount == 0);
   CHECK(!gClientMetadataDirty);
-  CHECK(upserts == 0);
+  CHECK(wentOn.empty());  // taken all the same: dropped, as no reading
   CHECK(reconciled.empty());
   CHECK(printed("Registration note dropped"));
 
@@ -348,7 +315,8 @@ static void testCheckInOfADeviceTheServerDoesNotKnow() {
   Serial.printed.clear();
   note("{\"s\":\"North Pad\",\"r\":\"boot\",\"mc\":0,\"fv\":\"2.3.1\"}", 1780000200.0);
   CHECK(gClientMetadataCount == 0);
-  CHECK(upserts == 0);
+  CHECK(wentOn.empty());
+  CHECK(printed("Registration note dropped"));
 }
 
 static void testCheckInOfAClientKnownByItsMetadata() {
@@ -362,43 +330,165 @@ static void testCheckInOfAClientKnownByItsMetadata() {
   registration("dev:old1", "heartbeat", 1780000300.0);
   CHECK(meta->lastHeardEpoch == 1780000300.0);
   CHECK(strcmp(meta->firmwareVersion, "2.3.1") == 0);
-  CHECK(upserts == 0);
+  CHECK(wentOn.empty());
 }
 
 static void testNotesThatAreNotCheckIns() {
+  // Every other note goes on, untouched, to the rest of handleTelemetry() (a reading's sensor
+  // record, which keeps the client's firmware and heard time by noteClientFirmwareAndReconcile();
+  // a note without a sensor it drops, as before).
   reset();
   configure("dev:tank1", TWO_MONITORS);
   const double t = 1780000400.0;
 
-  // A reading: a sensor record, and the client is heard by it too.
+  // A reading.
   note("{\"c\":\"dev:tank1\",\"s\":\"North Pad\",\"k\":1,\"l\":42.5,\"fv\":\"2.3.1\"}", t);
-  CHECK(upserts == 1 && recordCount == 1);
-  CHECK(recordCount == 1 && records[0].sensorIndex == 1 && records[0].currentValue == 42.5f);
-  CHECK(telemetrySnapshots == 1);
-  ClientMetadata *meta = findClientMetadata("dev:tank1");
-  CHECK(meta && meta->lastHeardEpoch == t);
+  CHECK(wentOn.size() == 1);
+  CHECK(!wentOn.empty() && wentOn[0].uid == "dev:tank1" && wentOn[0].epoch == t && wentOn[0].sensor == 1);
 
   // "mc" 0 with a sensor is a reading, not a check-in.
-  note("{\"c\":\"dev:tank1\",\"s\":\"North Pad\",\"k\":2,\"mc\":0,\"l\":3.0,\"fv\":\"2.3.1\"}", t + 60.0);
-  CHECK(upserts == 2 && recordCount == 2);
-  CHECK(meta && meta->lastHeardEpoch == t + 60.0);
+  note("{\"c\":\"dev:tank1\",\"s\":\"North Pad\",\"k\":2,\"mc\":0,\"l\":3.5,\"fv\":\"2.3.1\"}", t + 60.0);
+  CHECK(wentOn.size() == 2 && wentOn[1].sensor == 2 && wentOn[1].epoch == t + 60.0);
+  // So is one with a sensor that is no number, or 0: the rest drops it.
+  note("{\"c\":\"dev:tank1\",\"s\":\"North Pad\",\"k\":\"1\",\"mc\":0,\"fv\":\"2.3.1\"}", t + 90.0);
+  note("{\"c\":\"dev:tank1\",\"s\":\"North Pad\",\"k\":0,\"mc\":0,\"fv\":\"2.3.1\"}", t + 100.0);
+  CHECK(wentOn.size() == 4);
 
-  // A note with no sensor that is no check-in is dropped, as before.
-  Serial.printed.clear();
-  note("{\"c\":\"dev:tank1\",\"s\":\"North Pad\",\"l\":3.0}", t + 120.0);
-  CHECK(printed("Telemetry dropped: missing/invalid sensor index k"));
-  CHECK(upserts == 2);
-  CHECK(meta && meta->lastHeardEpoch == t + 60.0);
-
-  // Nor are a number of monitors other than 0, or one that is not a number, a check-in.
-  Serial.printed.clear();
+  // A note with no sensor that is no check-in: no number of monitors, one other than 0, or one
+  // that is not a whole number.
+  note("{\"c\":\"dev:tank1\",\"s\":\"North Pad\",\"l\":3.5}", t + 120.0);
   note("{\"c\":\"dev:tank1\",\"s\":\"North Pad\",\"mc\":2,\"fv\":\"2.3.1\"}", t + 180.0);
-  CHECK(printed("Telemetry dropped"));
-  Serial.printed.clear();
   note("{\"c\":\"dev:tank1\",\"s\":\"North Pad\",\"mc\":\"0\",\"fv\":\"2.3.1\"}", t + 240.0);
-  CHECK(printed("Telemetry dropped"));
-  CHECK(upserts == 2);
-  CHECK(meta && meta->lastHeardEpoch == t + 60.0);
+  note("{\"c\":\"dev:tank1\",\"s\":\"North Pad\",\"mc\":0.5,\"fv\":\"2.3.1\"}", t + 300.0);
+  note("{\"c\":\"dev:tank1\",\"s\":\"North Pad\",\"mc\":null,\"fv\":\"2.3.1\"}", t + 360.0);
+  CHECK(wentOn.size() == 9);
+  CHECK(wentOn.size() == 9 && wentOn[4].sensor == -1 && wentOn[8].uid == "dev:tank1" && wentOn[8].epoch == t + 360.0);
+
+  // The start keeps nothing for any of them: that is the rest's to do.
+  CHECK(gClientMetadataCount == 0);
+  CHECK(!gClientMetadataDirty);
+  CHECK(reconciled.empty());
+  CHECK(!printed("Registration note dropped"));
+
+  // A check-in after them is taken, and goes no further.
+  registration("dev:tank1", "heartbeat", t + 420.0);
+  CHECK(wentOn.size() == 9);
+  ClientMetadata *meta = findClientMetadata("dev:tank1");
+  CHECK(meta && meta->lastHeardEpoch == t + 420.0);
+}
+
+static void testReadingsAreHeard() {
+  // A reading, a sensor's alarm and a daily report keep the client's firmware and the time it was
+  // heard by noteClientFirmwareAndReconcile(), past the starts run here, as before this change.
+  reset();
+  const double t = 1780000400.0;
+
+  // With a firmware version, a client the server has not heard from gets a slot.
+  noteClientFirmwareAndReconcile("dev:tank1", "2.3.1", t);
+  ClientMetadata *meta = findClientMetadata("dev:tank1");
+  CHECK(meta != nullptr);
+  if (!meta) return;
+  CHECK(meta->lastHeardEpoch == t);
+  CHECK(strcmp(meta->firmwareVersion, "2.3.1") == 0);
+  CHECK(reconciled.size() == 1 && reconciled[0].now == t);
+
+  // A late note leaves the time; one without the Notecard's time is heard now.
+  noteClientFirmwareAndReconcile("dev:tank1", "2.3.1", t - 60.0);
+  CHECK(meta->lastHeardEpoch == t);
+  CHECK(reconciled.size() == 2 && reconciled[1].now == t - 60.0);
+  hostNow = t + 600.0;
+  noteClientFirmwareAndReconcile("dev:tank1", "2.3.1", 0.0);
+  CHECK(meta->lastHeardEpoch == t + 600.0);
+
+  // Without a firmware version: a client with a slot is heard, one without gets none.
+  noteClientFirmwareAndReconcile("dev:tank1", "", t + 1200.0);
+  CHECK(meta->lastHeardEpoch == t + 1200.0);
+  CHECK(strcmp(meta->firmwareVersion, "2.3.1") == 0);
+  noteClientFirmwareAndReconcile("dev:tank2", "", t + 1200.0);
+  CHECK(findClientMetadata("dev:tank2") == nullptr);
+  CHECK(gClientMetadataCount == 1);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Alarms
+// ---------------------------------------------------------------------------------------------
+
+// The client's own alarms name no sensor (handleAlarm()'s isSystemAlarm): they are kept on its
+// metadata, and handleAlarm() returns before it looks for a sensor. For a client without monitors
+// they are, with its check-ins, the notes it sends. (Their text and email, which come after, are
+// not run here.)
+static const char *const SYSTEM_ALARMS[] = {"solar", "battery", "power", "battery_failure", "solar_sunset",
+                                            "i2c-error-rate"};
+
+static void testSystemAlarmsAreHeard() {
+  reset();
+  ClientConfigSnapshot &snap = configure("dev:solar1", NO_MONITORS);
+  ClientConfigSnapshot &other = configure("dev:solar2", NO_MONITORS);
+  registration("dev:solar2", "boot", 1780000050.0);  // another client, heard first
+  double t = 1780000100.0;
+  for (const char *type : SYSTEM_ALARMS) {
+    char body[160];
+    snprintf(body, sizeof(body), "{\"c\":\"dev:solar1\",\"s\":\"North Pad\",\"y\":\"%s\",\"fv\":\"2.3.1\"}", type);
+    t += 600.0;
+    alarm(body, t);
+    ClientMetadata *meta = findClientMetadata("dev:solar1");
+    CHECK(meta != nullptr);
+    if (!meta) return;
+    CHECK(strcmp(meta->lastSystemAlarmType, type) == 0);
+    CHECK(meta->lastHeardEpoch == t);
+  }
+  CHECK(has(configOnlyEntry(snap), "\"cm\":0,\"lh\":1780003700}"));  // the last alarm's time
+  CHECK(has(configOnlyEntry(other), "\"cm\":0,\"lh\":1780000050}"));  // by its own note alone
+}
+
+static void testSystemAlarmHeardTimeIsTheLatest() {
+  reset();
+  ClientConfigSnapshot &snap = configure("dev:solar1", NO_MONITORS);
+  const double t1 = 1780000100.0, t2 = t1 + 3600.0;
+  alarm("{\"c\":\"dev:solar1\",\"s\":\"North Pad\",\"y\":\"power\",\"from\":\"NORMAL\",\"to\":\"ECO\",\"v\":12.1}",
+        t2);
+  ClientMetadata *meta = findClientMetadata("dev:solar1");
+  CHECK(meta != nullptr);
+  if (!meta) return;
+  CHECK(meta->lastHeardEpoch == t2);
+  CHECK(has(configOnlyEntry(snap), "\"lh\":1780003700}"));
+
+  // An alarm that comes late (one the client sent while it was out of reach) leaves the time.
+  alarm("{\"c\":\"dev:solar1\",\"s\":\"North Pad\",\"y\":\"battery\",\"alert\":\"low\",\"v\":11.6}", t1);
+  CHECK(strcmp(meta->lastSystemAlarmType, "battery") == 0);
+  CHECK(meta->lastHeardEpoch == t2);
+
+  // A check-in and an alarm keep the later of their times, whichever comes first.
+  registration("dev:solar1", "heartbeat", t2 + 600.0);
+  alarm("{\"c\":\"dev:solar1\",\"s\":\"North Pad\",\"y\":\"solar\",\"alert\":\"fault\",\"bv\":12.0}", t2 + 300.0);
+  CHECK(meta->lastHeardEpoch == t2 + 600.0);
+  alarm("{\"c\":\"dev:solar1\",\"s\":\"North Pad\",\"y\":\"solar\",\"alert\":\"ok\",\"bv\":12.9}", t2 + 900.0);
+  CHECK(meta->lastHeardEpoch == t2 + 900.0);
+  registration("dev:solar1", "heartbeat", t2 + 800.0);
+  CHECK(meta->lastHeardEpoch == t2 + 900.0);
+
+  // An alarm without the Notecard's time is taken as heard now.
+  hostNow = t2 + 7200.0;
+  alarm("{\"c\":\"dev:solar1\",\"s\":\"North Pad\",\"y\":\"battery_failure\",\"v\":10.9}", 0.0);
+  CHECK(meta->lastHeardEpoch == t2 + 7200.0);
+  CHECK(has(configOnlyEntry(snap), "\"lh\":1780010900}"));
+}
+
+static void testAlarmsThatAreNotTheClientsOwn() {
+  // A sensor's alarm is kept on its sensor's record, past the start of handleAlarm(): that part
+  // (not run here) hears the client by it as by a reading (noteClientFirmwareAndReconcile()).
+  reset();
+  configure("dev:tank1", TWO_MONITORS);
+  const double t = 1780000400.0;
+  alarm("{\"c\":\"dev:tank1\",\"s\":\"North Pad\",\"k\":1,\"y\":\"high\",\"l\":96.0,\"fv\":\"2.3.1\"}", t);
+  alarm("{\"c\":\"dev:tank1\",\"s\":\"North Pad\",\"k\":1,\"y\":\"sensor-fault\",\"fv\":\"2.3.1\"}", t);
+  CHECK(gClientMetadataCount == 0);
+  CHECK(!gClientMetadataDirty);
+
+  // An alarm from an id that is no device's makes nothing.
+  alarm("{\"c\":\"tank1\",\"s\":\"North Pad\",\"y\":\"battery\",\"v\":11.6}", t + 60.0);
+  CHECK(gClientMetadataCount == 0);
+  CHECK(printed("Rejected non-device UID"));
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -534,6 +624,10 @@ int main() {
   testCheckInOfADeviceTheServerDoesNotKnow();
   testCheckInOfAClientKnownByItsMetadata();
   testNotesThatAreNotCheckIns();
+  testReadingsAreHeard();
+  testSystemAlarmsAreHeard();
+  testSystemAlarmHeardTimeIsTheLatest();
+  testAlarmsThatAreNotTheClientsOwn();
   testEntryOfAClientWithoutMonitors();
   testEntryHeardByItsConfigAck();
   testEntryMonitorCount();

@@ -620,10 +620,11 @@ struct ClientMetadata {
   // (sensor lastUpdate > updateRequestedEpoch). RAM-only; not persisted.
   double updateRequestedEpoch;
 
-  // When a note of this client's was last taken: a reading, an alarm, a daily report, or the
-  // registration that a client without monitors sends at boot and every 6 hours
-  // (noteClientFirmwareAndReconcile()). For the pages, which have no reading to show such a client
-  // by. RAM-only; not persisted: after a restart they go by its last config ACK until it is heard.
+  // When a note of this client's was last taken: a reading, an alarm (a sensor's or the client's
+  // own: solar, battery, power, ...), a daily report, or the registration that a client without
+  // monitors sends at boot and every 6 hours (noteClientHeard()). For the pages, which have no
+  // reading to show such a client by. RAM-only; not persisted: after a restart they go by its last
+  // config ACK until it is heard.
   double lastHeardEpoch;
 
   // Fix 14 (v2.0.53): Solar/RS-485 telemetry state mirror.
@@ -3063,6 +3064,7 @@ static void dispatchPendingConfigs();
 static void handleConfigRetryPost(EthernetClient &client, const String &body);
 static void handleOtaExpectPost(EthernetClient &client, const String &body);
 static void reconcileClientOta(ClientMetadata *meta, double now);
+static void noteClientHeard(ClientMetadata *meta, double noteEpoch);
 static void noteClientFirmwareAndReconcile(const char *clientUid, const char *fwVer, double epoch);
 static bool takeRegistrationNote(JsonDocument &doc, double epoch);
 static void setClientOtaExpectation(ClientMetadata *meta, const char *ver, double now);
@@ -13423,9 +13425,20 @@ static void reconcileClientOta(ClientMetadata *meta, double now) {
   }
 }
 
-// For each note a client reports with (a reading, an alarm, a daily report, a registration): keeps
-// its firmware version and reconciles it against any expected OTA target, and keeps the time the
-// client was last heard (lastHeardEpoch: the latest of its notes' times, as a note can come late).
+// Keeps the time a client was last heard (lastHeardEpoch): the latest of its notes' times, as a
+// note can come late. RAM only: no save waits for it. Called for a reading, a sensor's alarm, a
+// daily report and a registration (by noteClientFirmwareAndReconcile()), and for a system alarm
+// (solar, battery, power, ...) by handleAlarm(), which returns before that. A config ACK keeps
+// its own time, on flash (lastAckEpoch): addConfigOnlyClientFields() gives the later of the two.
+static void noteClientHeard(ClientMetadata *meta, double noteEpoch) {
+  if (meta && noteEpoch > meta->lastHeardEpoch) {
+    meta->lastHeardEpoch = noteEpoch;
+  }
+}
+
+// For each note a client reports with (a reading, a sensor's alarm, a daily report, a
+// registration): keeps its firmware version and reconciles it against any expected OTA target,
+// and keeps the time the client was last heard (noteClientHeard()).
 static void noteClientFirmwareAndReconcile(const char *clientUid, const char *fwVer, double epoch) {
   if (!clientUid || clientUid[0] == '\0') return;
   // Only create a metadata slot when we actually have a version to record; otherwise just
@@ -13436,9 +13449,7 @@ static void noteClientFirmwareAndReconcile(const char *clientUid, const char *fw
       : findClientMetadata(clientUid);
   if (!meta) return;
   const double noteEpoch = (epoch > 0.0) ? epoch : currentEpoch();
-  if (noteEpoch > meta->lastHeardEpoch) {
-    meta->lastHeardEpoch = noteEpoch;  // RAM only: no save waits for it
-  }
+  noteClientHeard(meta, noteEpoch);
   if (fwVer && fwVer[0] != '\0' && strcmp(meta->firmwareVersion, fwVer) != 0) {
     strlcpy(meta->firmwareVersion, fwVer, sizeof(meta->firmwareVersion));
     gClientMetadataDirty = true;
@@ -13916,6 +13927,9 @@ static void handleAlarm(JsonDocument &doc, double epoch) {
     if (meta) {
       strlcpy(meta->lastSystemAlarmType, type, sizeof(meta->lastSystemAlarmType));
       meta->lastSystemAlarmEpoch = (epoch > 0.0) ? epoch : currentEpoch();
+      // The client is heard by it: this path returns before noteClientFirmwareAndReconcile(), and
+      // a client without monitors sends no reading.
+      noteClientHeard(meta, meta->lastSystemAlarmEpoch);
       gClientMetadataDirty = true;
     }
     Serial.print(F("System alarm from "));
