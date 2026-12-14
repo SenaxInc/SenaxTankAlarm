@@ -6,18 +6,29 @@
 Types and globals go to the first file, functions to the second, so that the harness can put
 its stand-ins between the two. Every marker must be found exactly once.
 """
-import re, sys
+import functools, os, re, sys
+# The reading of what is code (../tools/lift_from_sketch.py).
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir, 'tools'))
+from lift_from_sketch import code_in_place
 repo, types_path, code_path = sys.argv[1], sys.argv[2], sys.argv[3]
 s = open(repo + '/TankAlarm-112025-Client-BluesOpta/TankAlarm-112025-Client-BluesOpta.ino', encoding='utf-8').read()
 common = open(repo + '/TankAlarm-112025-Common/src/TankAlarm_Common.h', encoding='utf-8').read()
 config = open(repo + '/TankAlarm-112025-Common/src/TankAlarm_Config.h', encoding='utf-8').read()
 solar = open(repo + '/TankAlarm-112025-Common/src/TankAlarm_Solar.cpp', encoding='utf-8').read()
 
+@functools.lru_cache(maxsize=None)
+def as_code(text):
+    # `text` as GCC reads it, the same length: its comments, literals and dead #if branches blanked
+    # (code_in_place() of ../tools/lift_from_sketch.py). A brace in one of them counts for nothing
+    # where the end of a function or a block is looked for, and no function is found in one.
+    return code_in_place(text)
+
 def body_end(text, start):
+    code = as_code(text)
     depth = 0
-    k = text.index('{', start)
+    k = code.index('{', start)
     while True:
-        c = text[k]
+        c = code[k]
         if c == '{':
             depth += 1
         elif c == '}':
@@ -27,7 +38,7 @@ def body_end(text, start):
         k += 1
 
 def function(name):
-    found = list(re.finditer(r'\n(?:static [^\n;]*\b|void )' + name + r'\([^;{]*\)\s*\{', s))
+    found = list(re.finditer(r'\n(?:static [^\n;]*\b|void )' + name + r'\([^;{]*\)\s*\{', as_code(s)))
     assert len(found) == 1, (name, len(found))
     start = found[0].start() + 1
     return s[start:body_end(s, start)] + '\n'

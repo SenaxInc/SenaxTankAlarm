@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <functional>
+#include <initializer_list>
 #include <map>
 #include <set>
 #include <string>
@@ -2034,12 +2035,15 @@ static void dropBegins(const char *uid, const char *site) {
 // The same for each of `uids`: first the reports of the days before for each, in turn, and then the
 // report of the day that begins the dropping out for each, in turn, handled with no loop() pass
 // after it (reportHandled()). Each of their emails is owed and due then, and none was tried.
-static void dropsBegun(const std::vector<std::string> &uids) {
-  for (const std::string &uid : uids) {
-    for (int d = 0; d < 7; ++d) dailyReport(uid.c_str(), "", kDay0 + (uint32_t)d * kDaySec, 829);
-    dailyReport(uid.c_str(), "", kDay0 + 7UL * kDaySec, 266);
+// (A list of plain texts: GCC 15 at -O2 takes the end of a vector of std::string made for a call
+// in a loop for a free of memory that is not on the heap (-Wfree-nonheap-object), and -Werror
+// stops the build.)
+static void dropsBegun(std::initializer_list<const char *> uids) {
+  for (const char *uid : uids) {
+    for (int d = 0; d < 7; ++d) dailyReport(uid, "", kDay0 + (uint32_t)d * kDaySec, 829);
+    dailyReport(uid, "", kDay0 + 7UL * kDaySec, 266);
   }
-  for (const std::string &uid : uids) reportHandled(uid.c_str(), "", kDay0 + 8UL * kDaySec, 250);
+  for (const char *uid : uids) reportHandled(uid, "", kDay0 + 8UL * kDaySec, 250);
 }
 // The head of kSilas's line in the file of panel days once its dropping out began at day 8, up to
 // what the panel owes.
