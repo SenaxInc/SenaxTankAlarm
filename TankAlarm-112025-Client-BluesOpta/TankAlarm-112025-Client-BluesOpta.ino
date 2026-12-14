@@ -4401,12 +4401,14 @@ static void printHardwareRequirements(const ClientConfig &cfg) {
 }
 
 // The Notecard's hub settings by the power source, then its location and motion tracking turned
-// off: three requests, each of which can take the Notecard library's time limit, 29 seconds by
-// default, when the Notecard does not answer. Called from loop() (`kickWatchdog`: a config update,
-// the hardware set up again, a Notecard that answers again), the watchdog is kicked before each
-// request and after the last, as two such requests would outlast its 30 seconds and restart the
-// client before a config update is saved and its note deleted. initializeNotecard() kicks nothing,
-// as setup() calls it before the watchdog is started.
+// off: three requests, for each of which the Notecard library waits up to 30 seconds a try for an
+// answer. Called from loop() (`kickWatchdog`: a config update, the hardware set up again, a
+// Notecard that answers again), the watchdog is kicked before each request and after the last, as
+// two requests answered that late would outlast its 30 seconds and restart the client before a
+// config update is saved and its note deleted. (A Notecard that does not answer at all is tried up
+// to six times within one request: the watchdog then restarts the client inside it, whatever is
+// kicked outside the library.) initializeNotecard() kicks nothing, as setup() calls it before the
+// watchdog is started.
 static void configureNotecardHubMode(bool kickWatchdog) {
   // Configure Notecard hub mode based on power source
   if (kickWatchdog) {

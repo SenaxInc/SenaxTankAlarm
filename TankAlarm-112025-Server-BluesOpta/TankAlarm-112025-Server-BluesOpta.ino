@@ -9871,12 +9871,14 @@ static void printHardwareRequirements() {
 // card.version's. A UID already known stays where the Notecard gives none. True when the server
 // has a UID. initializeNotecard() asks at the start; sendOwedPanelAlerts() asks again while the
 // server has none (a Notecard that was slow to start, say), as the id of the email it sends has to
-// name the server the same way at every try, also after a restart. A request that is not answered
-// takes the Notecard library's time limit, 29 seconds by default: from loop() (`kickWatchdog`) the
-// watchdog is kicked before each request and after the last, as two such requests would outlast
-// its 30 seconds and restart the server. initializeNotecard() kicks nothing, as at the start the
-// watchdog is not yet started; none of its requests kicks it either when a Product UID changed in
-// the settings calls it again from loop().
+// name the server the same way at every try, also after a restart. The Notecard library waits up
+// to 30 seconds a try for an answer: from loop() (`kickWatchdog`) the watchdog is kicked before
+// each request and after the last, as two requests answered that late would outlast its 30 seconds
+// and restart the server. (A Notecard that does not answer at all is tried up to six times within
+// one request: the watchdog then restarts the server inside it, whatever is kicked outside the
+// library.) initializeNotecard() kicks nothing, as at the start the watchdog is not yet started;
+// none of its requests kicks it either when a Product UID changed in the settings calls it again
+// from loop().
 static bool learnServerUid(bool kickWatchdog) {
   // Retrieve the Notecard device UID via hub.get (returns "device" field)
   if (kickWatchdog) {
@@ -15615,9 +15617,10 @@ static uint8_t sendOwedPanelAlerts(PanelClient &client, const char *siteName, ui
       snprintf(messageId, sizeof(messageId), "%s-%s-%s-%u", gServerUid, kPanelAlertIdWord[kind], client.clientUid,
                (unsigned)client.panel.alertAt(kind));
       sendEmailAlert(kPanelAlertSubject[kind], message, nullptr, &sendFailed, messageId);
-      // sendEmailAlert() kicks the watchdog before each try at its note, and a try can take the
-      // Notecard library's 29 seconds: at a client's report, processNotefile() then deletes the
-      // report with a request of its own before loop() kicks again. Kicked here, sent or not.
+      // sendEmailAlert() kicks the watchdog before each try at its note, and the Notecard library
+      // waits up to 30 seconds for the answer to a try: at a client's report, processNotefile()
+      // then deletes the report with a request of its own before loop() kicks again. Kicked here,
+      // sent or not.
       dfuKickWatchdog();
     }
     client.alertTryMillis = millis();
