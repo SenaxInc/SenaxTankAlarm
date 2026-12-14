@@ -61,7 +61,7 @@ for d in ['#define MAX_MONITORS ', '#define MAX_ALARMS_PER_HOUR ', '#define POWE
 for e in ['PowerState', 'ObjectType', 'FluidType']:
     types.append(enum(e))
 # The monitor's configuration, the client's, the monitor's state, gConfig and gMonitorState.
-types.append(between('// Sensor interface types - how the measurement is taken\n', 'static MonitorRuntime gMonitorState[MAX_MONITORS];'))
+types.append(between('enum SensorInterface : uint8_t {\n', 'static MonitorRuntime gMonitorState[MAX_MONITORS];'))
 for g in ['static SolarManager gSolarManager;', 'static BatteryData gBatteryData;', 'static float gVinVoltage = ',
           'static uint32_t gBatteryDayMpptRead = ', 'static uint32_t gBatteryDayVinRead = ',
           'static bool gBatteryDayFresh = ', 'static uint32_t gVinReadCount = ',
@@ -114,8 +114,9 @@ assert pub.count('  doc["_sv"] = NOTEFILE_SCHEMA_VERSION;\n  doc["fv"] = FIRMWAR
 # loop(): what it does when the daily report is due, whole.
 loop = function('loop')
 # From the rule for a report that was given up (its mark makes it due, whatever `reportDue` says)
-# to the end of the block of a report that is due.
-first = '    // A report that was not sent for lack of memory (gDailyReportGivenUp) stays due until one\n'
+# to the end of the block of a report that is due: the rule is found by its code alone, so that its
+# comment can be worded anew.
+first = '    if (gDailyReportGivenUp) {\n      reportDue = '
 block = '\n    if (reportDue) {\n'
 assert loop.count(first) == 1 and loop.count(block) == 1
 i = loop.index(first)
@@ -172,7 +173,7 @@ code.append(solar[i:body_end(solar, i)] + '\n')
 
 # The solar reader's lowest and highest battery voltage of the day, as a read that succeeded keeps
 # them (SolarManager::readRegisters(), its production branch): the harness's poll() runs it.
-first = '  // Track daily min/max in software for production builds (Task 2.1 & SR-5)\n'
+first = '  if (success) {\n    if (!nextData.dailyStatsSeeded) {\n'
 assert solar.count(first) == 1, 'the reader\'s daily range'
 i = solar.index(first)
 block = solar[i:solar.index('\n#endif\n', i) + 1]
@@ -231,10 +232,10 @@ last = '    sendRegistration("boot");\n  }\n'
 assert setup.count(first) == 1 and setup.count(last) == 1 and setup.index(first) < setup.index(last)
 code.append('static void bootPass() {\n' + setup[setup.index(first):setup.index(last) + len(last)] + '}\n')
 assert setup.count('sendRegistration(') == 1, 'setup() registers in one place'
-# loop(): the sample block with its heartbeat, from its comment to the end of the block that skips
-# it in CRITICAL_HIBERNATE.
+# loop(): the sample block with its heartbeat, from its first line of code to the end of the block
+# that skips it in CRITICAL_HIBERNATE.
 loop = function('loop')
-first = '  // ---- Power-state-aware sample interval ----\n'
+first = '  unsigned long sampleInterval = (unsigned long)gConfig.sampleSeconds * 1000UL;\n'
 assert loop.count(first) == 1
 i = loop.index(first)
 gate = '  if (gPowerState != POWER_STATE_CRITICAL_HIBERNATE) {\n    if (now - gLastTelemetryMillis >= sampleInterval) {\n'
@@ -242,14 +243,15 @@ assert loop.count(gate) == 1 and loop.index(gate) > i
 j = loop.index(gate)
 code.append('static void samplePass(unsigned long now) {\n' + loop[i:body_end(loop, j)] + '\n}\n')
 assert loop.count('sendRegistration(') == 1 and loop.count('sampleMonitors();') == 1
-# loop(): the interval for inbound notes, from its comment to where the polls begin.
-first = '  // ---- Power-state-aware polling intervals ----\n'
-last = '  // In CRITICAL_HIBERNATE, skip all inbound polling\n'
-assert loop.count(first) == 1 and loop.count(last) == 1
-interval = loop[loop.index(first):loop.index(last)]
+# loop(): the interval for inbound notes, from its first line of code to where the polls begin.
+first = '  unsigned long baseInboundInterval;\n'
+last = '  if (gPowerState != POWER_STATE_CRITICAL_HIBERNATE) {\n'
+assert loop.count(first) == 1 and last in loop[loop.index(first):]
+polls_at = loop.index(last, loop.index(first))
+interval = loop[loop.index(first):polls_at]
 assert interval.count('unsigned long inboundInterval = baseInboundInterval;\n') == 1
 code.append('static unsigned long inboundIntervalPass() {\n' + interval + '  return inboundInterval;\n}\n')
-after = loop[loop.index(last):]
+after = loop[polls_at:]
 # (config, relays, serial requests, location requests, telemetry requests)
 assert after.count('inboundInterval') == 5 and 'baseInboundInterval' not in after, 'the polls go by the interval alone'
 # The config update asks the Notecard for its hub settings again when the answer changes and the

@@ -42,6 +42,19 @@ def between(first, last):
 def once(text, piece, where):
     assert text.count(piece) == 1, (where, piece[:60], text.count(piece))
 
+def code_of(text):
+    # `text` without its empty lines, the lines that hold nothing but a comment, and the comment
+    # after the code of a line that holds no quote: the code that a check below looks at, so that a
+    # comment of the sketch's can be worded anew. (A line with a quote keeps its comment: a string
+    # can hold "//".)
+    lines = []
+    for line in text.split('\n'):
+        if '"' not in line and "'" not in line:
+            line = re.sub(r'\s*//.*$', '', line)
+        if line.strip() and not line.lstrip().startswith('//'):
+            lines.append(line + '\n')
+    return ''.join(lines)
+
 parts = []
 # The watch's globals, up to the last of them (its comment is left behind).
 parts.append(between('#ifndef PANEL_DAY_FILE\n', 'static uint8_t gDailyReportTries = ') + '\n')
@@ -98,8 +111,7 @@ for state, value in [('POWER_STATE_NORMAL', 0), ('POWER_STATE_ECO', 1), ('POWER_
 
 # Where the sketch calls them.
 setup = function('setup')
-once(setup, '  // The solar panel\'s day so far and its time without sun, as they were before the restart.\n'
-            '  panelDayReady();\n', 'setup()')
+once(setup, '  panelDayReady();\n', 'setup()')
 # setup() begins the solar reader, which takes its first reading, before it reads the flash copy,
 # and gives the watch nothing itself (client_harness.cpp's setupAt() does it in that order).
 once(setup, '  if (gConfig.solarCharger.enabled) {\n    if (gSolarManager.begin(gConfig.solarCharger)) {\n', 'setup()')
@@ -214,13 +226,11 @@ assert code.count('gSolarManager.poll(') == 1, code.count('gSolarManager.poll(')
 # The block is lifted as loop() has it, with what it does for the charger's other alarms left
 # out (the chemistry check, checkAlerts() and sendSolarAlarm(), the serial snapshot): the poll,
 # the call for the panel's watch, their order and their conditions are the sketch's. What is left
-# out may not leave the block, nor touch anything of the panel's.
-solar_note = ('      // The panel\'s watch times every try at a poll, takes every poll that succeeded, and\n'
-              '      // sends its own alarm.\n'
-              '      notePanelPoll();\n')
-solar_tail = ('\n      // Optional serial output for hardware bring-up.\n'
-              '      logSolarPollSnapshot(now, alert);\n    }\n  }\n')
-once(loop, solar_note + solar_tail, 'loop()')
+# out may not leave the block, nor touch anything of the panel's. (The pieces are looked for in
+# loop()'s code without its comments, code_of(), so that those can be worded anew.)
+solar_note = '      notePanelPoll();\n'
+solar_tail = '      logSolarPollSnapshot(now, alert);\n    }\n  }\n'
+once(code_of(loop), solar_note + solar_tail, 'loop()')
 head_at = loop.index(solar_head)
 note_at2 = loop.index(solar_note, head_at)
 left_out = loop[head_at + len(solar_head):note_at2]
@@ -233,8 +243,7 @@ for word in ['return', 'continue', 'goto', 'gPanel', 'gSolarTry', 'notePanel', '
 assert left_code.count('{') == left_code.count('}'), 'what the block does between the two calls is not whole'
 parts.append('// The solar block of loop(), with what it does for the charger\'s other alarms left out.\n'
              'static void solarPass(unsigned long now) {\n' + solar_head + solar_note + '    }\n  }\n}\n')
-once(loop, '      sendDailyReport();\n      // The panel\'s day ends with the report, whose solar block carried its figures.\n'
-           '      finishPanelDay();\n', 'loop()')
+once(code_of(loop), '      sendDailyReport();\n      finishPanelDay();\n', 'loop()')
 # The poll goes to the watch inside the block of a poll that was made, whatever its condition is called.
 poll_at = loop.index('gSolarManager.poll(now)')
 note_at = loop.index('      notePanelPoll();\n')
@@ -265,13 +274,13 @@ panel_at = report.index('      appendPanelDayToDaily(doc);\n')
 sensors_at = report.index('    JsonArray sensors = doc["sensors"].to<JsonArray>();\n')
 assert solar_at < alarms_at < check_at < panel_at < sensors_at, 'the order of the first part'
 for earlier in ['      appendBatteryDataToDaily(doc);\n', '        JsonObject powerObj = doc["power"].to<JsonObject>();\n',
-                '        JsonObject sigObj = doc["sig"].to<JsonObject>();\n', '    doc["p"] = part;  // 0-based part number\n',
+                '        JsonObject sigObj = doc["sig"].to<JsonObject>();\n', '    doc["p"] = part;',
                 '    doc["m"] = false;\n']:
     once(report, earlier, 'sendDailyReport()')
     assert report.index(earlier) < check_at, earlier
 # The mark of more parts has its place in every part before anything else of it, and is set in
 # that place as the part goes out (daily_harness.cpp runs it with memory that fails).
-assert report.index('    doc["p"] = part;  // 0-based part number\n') < report.index('    doc["m"] = false;\n') < solar_at
+assert report.index('    doc["p"] = part;') < report.index('    doc["m"] = false;\n') < solar_at
 assert report.count('doc["m"] = ') == 2, report.count('doc["m"] = ')
 # Between the check and the panel's day there is nothing but comment, and the day is the last
 # of the block: the block ends right after it, and the sensors follow.
@@ -369,13 +378,13 @@ due_block = ('    if (gDailyReportGivenUp) {\n'
              '        gDailyReportTries = 0;\n'
              '        gSolarOnlyLastReportEpoch = currentEpoch();\n'
              '        if (isSolarOnlyActive()) {\n'
-             '          saveSolarStateToFlash();  // Persist last report epoch across power cycles\n'
+             '          saveSolarStateToFlash();\n'
              '        }\n'
              '        scheduleNextDailyReport();\n'
              '      }\n'
              '    }\n')
 loop_code = '\n'.join(line for line in loop.split('\n') if not line.lstrip().startswith('//'))
-once(loop_code, due_block, 'loop(): the report that is due')
+once(code_of(loop), code_of(due_block), 'loop(): the report that is due')
 assert code.count('sendDailyReport();') == 2, code.count('sendDailyReport();')  # the prototype and the one call
 assert code.count('scheduleNextDailyReport();') == 5, code.count('scheduleNextDailyReport();')
 assert loop.count('saveSolarStateToFlash();') == loop_code.count('saveSolarStateToFlash();')
@@ -461,14 +470,9 @@ once(loop, stopped, 'loop()')
 assert loop.index(stopped) < loop.index(solar_head), 'told after the poll'
 between_the_two = loop[loop.index(stopped) + len(stopped):loop.index(solar_head)]
 assert all(line.lstrip().startswith('//') for line in between_the_two.split('\n') if line.strip()), between_the_two
-# ... lifted as loop() has it, from the comment above it to the comment of the poll's block.
-stopped_from = '  // While the charger is not polled (solar monitoring is switched off, or its reader did not\n'
-stopped_to = '  // Poll solar charger for battery health data (SunSaver MPPT via RS-485)\n'
-once(loop, stopped_from, 'loop()')
-once(loop, stopped_to, 'loop()')
-before_poll = loop[loop.index(stopped_from):loop.index(stopped_to)]
-assert '\n'.join(l for l in before_poll.split('\n') if l.strip() and not l.lstrip().startswith('//')) + '\n' == stopped, before_poll
-parts.append('// What loop() does in every pass before it polls the charger.\nstatic void passBeforePoll() {\n' + before_poll + '}\n')
+# ... lifted as loop() has it: that code, with nothing but comments after it up to the poll's block.
+parts.append('// What loop() does in every pass before it polls the charger.\n'
+             'static void passBeforePoll() {\n' + stopped + '}\n')
 dfu = function('enableDfuMode')
 once(dfu, '  gPanelWatch.pollsStopped();\n', 'enableDfuMode()')
 assert dfu.index('    savePanelDay();\n  }\n') < dfu.index('  gPanelWatch.pollsStopped();\n') < dfu.index('    gSolarManager.end();\n') \
@@ -478,9 +482,8 @@ first = '  if (!doc["solarCharger"].isNull()) {\n'
 assert s.count(first) == 1, s.count(first)
 block_at = s.index(first)
 block = s[block_at:body_end(block_at)]
-once(block, '      gSolarManager.end();\n      // The polls start over, on a line that may be another one: for the solar panel\'s watch\n'
-            '      // the first of them stands for no time (panelday::Watch::pollsStopped()).\n'
-            '      gPanelWatch.pollsStopped();\n      if (gSolarManager.begin(gConfig.solarCharger)) {\n', 'the config update: the restart')
+once(code_of(block), '      gSolarManager.end();\n      gPanelWatch.pollsStopped();\n'
+                     '      if (gSolarManager.begin(gConfig.solarCharger)) {\n', 'the config update: the restart')
 assert block.count('gSolarManager.end();') == 2 and block.count('gSolarManager.begin(') == 1, 'the config update\'s stops'
 # ... and where a config update sets the polls to another interval, without a stop of the reader.
 block_code = '\n'.join(line for line in block.split('\n') if not line.lstrip().startswith('//'))
@@ -544,8 +547,9 @@ assert config_fields == ['bool enabled', 'uint8_t modbusSlaveId', 'uint16_t modb
                          'float batteryHighVoltage', 'bool alertOnLowBattery', 'bool alertOnFault',
                          'bool alertOnCommFailure', 'bool includeInDailyReport'], config_fields
 # What the stand-in's begin(), end(), setConfig() and forcePollSoon() do is the reader's.
-assert solar.count('bool SolarManager::begin(const SolarConfig& config) {\n  if (!config.enabled) {\n    _initialized = false;\n'
-                   '    return true;  // Not an error, just disabled\n  }\n  \n  setConfig(config);\n') == 1, 'SolarManager::begin()'
+assert code_of(solar).count('bool SolarManager::begin(const SolarConfig& config) {\n  if (!config.enabled) {\n'
+                            '    _initialized = false;\n    return true;\n  }\n  setConfig(config);\n') == 1, \
+    'SolarManager::begin()'
 assert solar.count('void SolarManager::end() {\n  if (_initialized) {\n    ModbusRTUClient.end();\n    _initialized = false;\n  }\n}\n') == 1
 assert solar.count('void SolarManager::setConfig(const SolarConfig& config) {\n  _config = config;\n}\n') == 1
 assert solar_h.count('  void forcePollSoon() { _lastPollMillis = 0; }\n') == 1
@@ -561,7 +565,7 @@ for name in ['scaleVoltage', 'scaleCurrent']:
     i = solar.index(head)
     reader.append('static float ' + name + '(uint16_t raw) {\n' + solar[i + len(head):solar.index('\n}\n', i) + 3])
 first = '    float battV = scaleVoltage(realtimeRegs[0]);\n'
-last = '  } else {\n    sSolarLastReadImplausible = false;  // genuine transport failure, not a value rejection\n'
+last = '  } else {\n    sSolarLastReadImplausible = false;'
 assert solar.count(first) == 1 and solar.count(last) == 1, 'the reader\'s block after its register reads'
 block = solar[solar.index(first):solar.index(last)]
 # readRegisters() works on a copy of its data, and takes it up only for a poll that succeeded.
