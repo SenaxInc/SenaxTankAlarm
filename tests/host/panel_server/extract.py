@@ -117,6 +117,12 @@ for name in ['isValidClientUid', 'findClientMetadata', 'findOrCreateClientMetada
              'loadStoreJson', 'readContactsConfig', 'loadContactsConfig',
              'emailListHas', 'addToEmailList', 'sendEmailAlert', 'addPanelStatus', 'addPanelsToClientList',
              'addEpochSeconds',  # (master's, since PR 345: the list's configurations give their times with it)
+             # What the list writes for a client known only from its configuration
+             # (master's, since the PR on clients without monitors): its metadata, its
+             # number of monitors, when it was heard; and noteClientHeard(), which
+             # handleAlarm()'s system alarms call since that PR.
+             'addClientMetadataFields', 'configuredMonitorCount', 'addConfigOnlyClientFields',
+             'noteClientHeard',
              # The panel estimates (PR 348), whole.
              'unlinkPanelClient', 'foldPanelEstimates', 'notePanelEstimateInputs', 'notePanelEstimateInputsDue',
              'notePanelEstimateConfig', 'addPanelEstimateStatus', 'savePanelEstimates', 'savePanelEstimatesIfDue',
