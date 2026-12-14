@@ -67,6 +67,8 @@ OPTIMIZE := -O2 -Werror
 SKETCH := $(SERVER_DIR)/TankAlarm-112025-Server-BluesOpta.ino
 COMMON := $(wildcard $(COMMON_DIR)/*.h)
 LIFTED := $(BUILD_DIR)/lifted.inc
+# extract.py reads the sketch as this script does (its code_in_place()).
+READER := $(SUITE_DIR)/../tools/lift_from_sketch.py
 
 SRC  := $(SUITE_DIR)/server_harness.cpp
 DEPS := $(SRC) $(LIFTED) $(COMMON) $(SUITE_DIR)/failing_alloc.h $(SUITE_DIR)/stub/Arduino.h
@@ -90,7 +92,7 @@ check-libraries:
 	@[ -f "$(ARDUINOJSON_DIR)/ArduinoJson.h" ] || { echo "Set ARDUINOJSON_DIR to the src folder of ArduinoJson v7.4.3"; exit 1; }
 	@[ -f "$(API_DIR)/String.cpp" ] || { echo "Set ARDUINO_HOST_DIR to a folder that holds ArduinoCore-API 1.5.2"; exit 1; }
 
-$(LIFTED): $(SKETCH) $(SUITE_DIR)/extract.py
+$(LIFTED): $(SKETCH) $(SUITE_DIR)/extract.py $(READER)
 	@mkdir -p $(BUILD_DIR)
 	$(PYTHON) $(SUITE_DIR)/extract.py $(REPO_ROOT) $@ > /dev/null
 

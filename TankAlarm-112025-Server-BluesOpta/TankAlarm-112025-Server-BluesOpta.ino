@@ -5818,7 +5818,8 @@ void loop() {
   retryPanelDaysLoad();
   // The panel days, when their last write failed, or when what waited for the file was taken
   savePanelDaysIfDirty(false);
-  // The panel alert emails that were not sent, and those that days which waited owe
+  // The panel alert emails that a daily report just made due (notePanelDay()), those that were
+  // not sent, and those that days which waited owe
   retryOwedPanelAlerts();
 
   if (gConfigDirty) {
@@ -15382,7 +15383,11 @@ static bool notePanelDay(const char *clientUid, JsonObjectConst day, uint32_t en
   // and retryOwedPanelAlerts() sends them no sooner than PANEL_ALERT_RETRY_MS after the start, each
   // with the message id of any try before it (sendOwedPanelAlerts()), so that the bridge sends it
   // once. A restart before the file is written has the report handled again, as a day this server
-  // does not hold yet, which owes the emails again.
+  // does not hold yet, which owes the emails again. A write that fails leaves the day and the
+  // emails in RAM only: the report is deleted all the same once this returns (processNotefile()),
+  // as with the rest of what the server takes from a report until its own save. loop() still sends
+  // the emails, and tries the write again every PANEL_DAYS_RETRY_MS (savePanelDaysIfDirty()); a
+  // restart before a write works loses the day, and the emails not sent yet.
   gPanelDaysDirty = true;
   savePanelDaysIfDirty(true);
   return true;

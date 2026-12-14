@@ -38,6 +38,10 @@ two branches define a name, it is found twice; where a branch's braces do not pa
 a function's end can be found in the wrong place or not at all. What is lifted is copied as it
 stands in the sketch, with its line splices and comments (but for a comment after a #define's
 value, or before a function's opening brace in its declaration).
+
+Another script may import it for that reading: code_in_place() gives the sketch's text as the
+searches read it, each character where it stands (the panel suites' extractors find a function's
+end by its braces in it).
 """
 import bisect
 import re
@@ -223,6 +227,20 @@ def code_of(text, src, where):
     return blank_dead_branches(blank_comments_and_literals(text, src, where))
 
 
+def code_in_place(src):
+    """`src` as the searches read it (code_of()), each character where it stands in `src`: the
+    same length, with the characters of its line splices as they are. A brace or a name in a
+    comment, a literal or a dead branch is blanked there."""
+    text, where = without_splices(src)
+    code = code_of(text, src, where)
+    if len(text) == len(src):
+        return code
+    out = list(src)
+    for i, c in enumerate(code):
+        out[where[i]] = c
+    return "".join(out)
+
+
 def lift_define(src, where, code, name):
     found = list(re.finditer(r"^[ \t]*#[ \t]*define[ \t]+" + name + r"[ \t]+(\S[^\n]*)$", code, re.M))
     if len(found) != 1:
@@ -327,4 +345,5 @@ def main():
         fail("cannot write %s: %s" % (output, error))
 
 
-main()
+if __name__ == "__main__":
+    main()
