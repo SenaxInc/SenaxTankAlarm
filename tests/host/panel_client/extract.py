@@ -412,8 +412,8 @@ assert report_code.count('leftOutForMemory') == 4, report_code.count('leftOutFor
 # did is kept at the one place that publishes a part, and asked once, after the parts and before
 # the report's end: when it did not, the client asks the Notecard itself, if that takes notes.
 # The watchdog is kicked before that request and right after it, answered or not (Copilot's
-# twenty-ninth review): the request can take the Notecard library's 29 seconds, and the pass can
-# then go on to safeSleep() with no other kick. Every kick of the report is dfuKickWatchdog(),
+# twenty-ninth review): the Notecard library waits up to 30 seconds for its answer, and the pass
+# can then go on to safeSleep() with no other kick. Every kick of the report is dfuKickWatchdog(),
 # which daily_harness.cpp traces (testSyncWhenTheLastIsLeftOut() runs the request slow).
 once(report_code, '    bool syncNow = (monitorCursor >= eligibleCount);\n    publishNote(DAILY_FILE, doc, syncNow);\n'
                   '    queuedAny = true;\n    lastPartSynced = syncNow;\n    ++part;\n  }\n', 'sendDailyReport()')
