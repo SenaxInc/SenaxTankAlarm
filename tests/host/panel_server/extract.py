@@ -151,13 +151,13 @@ assert dfu_fn.count('  saveHistorySettings();\n') == 1 and dfu_fn.count('\n\n#if
 _i = dfu_fn.index('  saveHistorySettings();\n') + len('  saveHistorySettings();\n')
 dfu = dfu_fn[_i:dfu_fn.index('\n#if defined(TANKALARM_DFU_MCUBOOT)\n  bool success', _i)]
 assert LOOSE or code_of(dfu) == ('  if (!gPanelDaysTaken) {\n'
-                        '    const TankAlarmStored panelDaysFound = readPanelDays();\n'
-                        '    storeNoteLoad(STORE_PANEL_DAYS, panelDaysFound);\n'
-                        '    if (panelDaysFound != TANKALARM_STORED_UNREAD) {\n'
-                        '      settlePanelDays();\n'
-                        '    }\n'
-                        '  }\n'
-                        '  savePanelDaysIfDirty(true);\n'), dfu
+                                 '    const TankAlarmStored panelDaysFound = readPanelDays();\n'
+                                 '    storeNoteLoad(STORE_PANEL_DAYS, panelDaysFound);\n'
+                                 '    if (panelDaysFound != TANKALARM_STORED_UNREAD) {\n'
+                                 '      settlePanelDays();\n'
+                                 '    }\n'
+                                 '  }\n'
+                                 '  savePanelDaysIfDirty(true);\n'), dfu
 parts.append('static void dfuPanels() {\n' + dfu + '}\n')
 
 # handleAlarm(): the system alarms, up to where the sensor alarms begin.
