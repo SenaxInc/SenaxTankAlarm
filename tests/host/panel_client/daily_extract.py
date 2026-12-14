@@ -307,14 +307,20 @@ assert apply_code.count('return') == 0, 'applyConfigUpdate() returns before its 
 once_in(function('reinitializeHardware'), '  configureNotecardHubMode(true);\n', 'reinitializeHardware()')
 # The hub settings kick the watchdog when asked for from loop() (Copilot's twenty-seventh review,
 # testHubSettingsKickTheWatchdog()): every call but initializeNotecard()'s passes true, and setup()
-# makes that one before it starts the watchdog, its only call.
+# makes that one before it starts the watchdog, its only call. setup() starts the watchdog with
+# startWatchdog() (master's, since PR 350), which nothing else calls; nothing else starts it.
 assert code_only.count('configureNotecardHubMode(') == 7, code_only.count('configureNotecardHubMode(')
 assert code_only.count('configureNotecardHubMode(true);') == 4
 once_in(function('initializeNotecard'), '  configureNotecardHubMode(false);\n', 'initializeNotecard()')
 assert function('checkNotecardHealth').count('configureNotecardHubMode(true);') == 2
 assert code_only.count('initializeNotecard()') == 3, 'declared, defined, and called by setup() alone'
 once_in(setup, '  initializeNotecard();\n', 'setup()')
-assert setup.index('  initializeNotecard();\n') < setup.index('mbedWatchdog.start(') < setup.index('IWatchdog.begin(')
+once_in(setup, '  startWatchdog();\n', 'setup()')
+assert setup.index('  initializeNotecard();\n') < setup.index('  startWatchdog();\n')
+assert code_only.count('startWatchdog()') == 3, 'declared, defined, and called by setup() alone'
+assert code_only.count('mbedWatchdog.start(') == 1 and code_only.count('IWatchdog.begin(') == 1
+once_in(function('startWatchdog'), 'mbedWatchdog.start(', 'startWatchdog()')
+once_in(function('startWatchdog'), 'IWatchdog.begin(', 'startWatchdog()')
 # ... where only the monitors (the "sensors", which change the hardware) and the charger's
 # setting change what the answer goes by.
 assert apply_code.count('gConfig.monitorCount = ') == 1 and apply_code.count('gConfig.solarCharger.enabled = ') == 1

@@ -1779,6 +1779,7 @@ static bool isSensorVoltageGateOpen();
 // Diagnostics
 static uint32_t freeRam();
 static void safeSleep(unsigned long ms);
+static void startWatchdog();
 #ifdef TANKALARM_HEALTH_TELEMETRY_ENABLED
 static void sendHealthTelemetry();
 #endif
@@ -1980,28 +1981,7 @@ void setup() {
   ensureTimeSync();
   scheduleNextDailyReport();
 
-#ifdef TANKALARM_WATCHDOG_AVAILABLE
-  // Initialize watchdog timer
-  #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
-    // Mbed OS Watchdog
-    uint32_t timeoutMs = WATCHDOG_TIMEOUT_SECONDS * 1000;
-    if (mbedWatchdog.start(timeoutMs)) {
-      Serial.print(F("Mbed Watchdog enabled: "));
-      Serial.print(WATCHDOG_TIMEOUT_SECONDS);
-      Serial.println(F(" seconds"));
-    } else {
-      Serial.println(F("Warning: Watchdog initialization failed"));
-    }
-  #else
-    // STM32duino Watchdog
-    IWatchdog.begin(WATCHDOG_TIMEOUT_SECONDS * 1000000UL);
-    Serial.print(F("Watchdog timer enabled: "));
-    Serial.print(WATCHDOG_TIMEOUT_SECONDS);
-    Serial.println(F(" seconds"));
-  #endif
-#else
-  Serial.println(F("Warning: Watchdog timer not available on this platform"));
-#endif
+  startWatchdog();
 
   // Initialize RPM sensor state arrays dynamically
   for (uint8_t i = 0; i < MAX_MONITORS; ++i) {
@@ -4950,6 +4930,50 @@ static void dfuKickWatchdog() {
   #else
     IWatchdog.reload();
   #endif
+#endif
+}
+
+// Starts the watchdog (setup()), and once it runs, has the Notecard library kick it before and
+// right after each of its transactions with the Notecard, answered or not: every request of this
+// sketch's and of the Common library's (the firmware update's dfu.get reads too), and those of
+// code still to come. The library waits up to 30 seconds for an answer to begin (29 plus 1, in
+// note-c's _noteTransaction_calculateTimeoutMs()), and a pass of loop() can go on from a request
+// to its safeSleep(), whose first kick comes only after the first piece of its sleep (5 s in ECO,
+// 15 s in LOW_POWER and CRITICAL_HIBERNATE): kicked only before the request, the watchdog could
+// restart the client between the two. Kicked at both ends, a request has the watchdog's 30
+// seconds to itself, and what follows it has them again.
+// The kick goes in as note-c's Notecard lock and unlock (NoteSetFnNoteMutex(), which note-c calls
+// around each transaction on every path out of it, and around its own hook setters). The sketch
+// uses the Notecard from loop() alone, so no lock is wanted there; Notecard::begin() and end()
+// leave the two as they are. They are set only once the watchdog has started: on the Opta a kick
+// before the start refreshes a watchdog handle that only the start fills in. A Notecard that does
+// not answer at all is tried again by note-c up to five more times inside the one call (after an
+// I/O error or a try with no answer), and the watchdog restarts the client during that call, as
+// it did before: no kick reaches it there.
+// (tests/host/notecard_kick lifts this function from this file by name, and runs it.)
+static void startWatchdog() {
+#ifdef TANKALARM_WATCHDOG_AVAILABLE
+  #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
+    // Mbed OS Watchdog
+    uint32_t timeoutMs = WATCHDOG_TIMEOUT_SECONDS * 1000;
+    if (mbedWatchdog.start(timeoutMs)) {
+      Serial.print(F("Mbed Watchdog enabled: "));
+      Serial.print(WATCHDOG_TIMEOUT_SECONDS);
+      Serial.println(F(" seconds"));
+      notecard.setFnNoteMutex(dfuKickWatchdog, dfuKickWatchdog);
+    } else {
+      Serial.println(F("Warning: Watchdog initialization failed"));
+    }
+  #else
+    // STM32duino Watchdog
+    IWatchdog.begin(WATCHDOG_TIMEOUT_SECONDS * 1000000UL);
+    Serial.print(F("Watchdog timer enabled: "));
+    Serial.print(WATCHDOG_TIMEOUT_SECONDS);
+    Serial.println(F(" seconds"));
+    notecard.setFnNoteMutex(dfuKickWatchdog, dfuKickWatchdog);
+  #endif
+#else
+  Serial.println(F("Warning: Watchdog timer not available on this platform"));
 #endif
 }
 

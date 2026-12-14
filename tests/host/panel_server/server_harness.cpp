@@ -4389,12 +4389,12 @@ static void testPageOfClientWithoutSensors() {
   strcpy(gClientConfigs[0].site, "Silas Config");
   // Nothing heard of it: in the list, without a badge.
   CHECK_TEXT(configOnlyJson(), "[{\"c\":\"dev:860000000000001\",\"s\":\"Silas Config\",\"a\":false,\"u\":0,\"tc\":0}]");
-  // Its panel alarm, and still no sensor record.
+  // Its panel alarm, and still no sensor record; the alarm is when it was last heard ("lh").
   alarmNote(kDarkNote, 1796371260.0);
   CHECK(gSensorRecordCount == 0 && findClientMetadata(kSilas) != nullptr);
   CHECK_TEXT(configOnlyJson(),
-             "[{\"c\":\"dev:860000000000001\",\"s\":\"Silas Config\",\"a\":false,\"u\":0,\"tc\":0,"
-             "\"pan\":{\"st\":\"noSun\",\"at\":1796371200,\"h\":26}}]");
+             "[{\"c\":\"dev:860000000000001\",\"s\":\"Silas Config\",\"a\":false,\"u\":0,\"lh\":1796371260,"
+             "\"tc\":0,\"pan\":{\"st\":\"noSun\",\"at\":1796371200,\"h\":26}}]");
   // The same status as for a client with sensor records.
   CHECK(configOnlyJson().find(pageJson(kSilas).substr(1, pageJson(kSilas).size() - 2)) != std::string::npos);
   // Asked for alone, and not when another client is asked for.
@@ -4417,12 +4417,14 @@ static void testPageOfClientWithoutSensors() {
   for (int day = 0; day < 7; ++day) dailyReport(kSilas, "Silas", 1796000400UL + (uint32_t)day * 86400UL, 829);
   const std::string one = "{\"c\":\"dev:1\",\"s\":\"One\",\"a\":false,\"u\":0,\"tc\":0}";
   CHECK_TEXT(configOnlyJson(),
-             "[" + one + ",{\"c\":\"dev:860000000000001\",\"s\":\"Silas Config\",\"a\":false,\"u\":0,\"tc\":0,"
-             "\"pan\":{\"st\":\"ok\",\"at\":1796518800,\"day\":1796518800,\"sun\":829,\"v\":19.2,\"w\":54.9,\"usual\":829}}]");
+             "[" + one + ",{\"c\":\"dev:860000000000001\",\"s\":\"Silas Config\",\"a\":false,\"u\":0,"
+             "\"v\":12.9,\"ve\":1.79651883e9,\"tc\":0,\"pan\":{\"st\":\"ok\",\"at\":1796518800,\"day\":1796518800,"
+             "\"sun\":829,\"v\":19.2,\"w\":54.9,\"usual\":829}}]");
   dailyReport(kSilas, "Silas", 1796000400UL + 7UL * 86400UL, 266);
   dailyReport(kSilas, "Silas", 1796000400UL + 8UL * 86400UL, 266);
   CHECK(gSensorRecordCount == 0);
-  CHECK(configOnlyJson().find("\"a\":false,\"u\":0,\"tc\":0,\"pan\":{\"st\":\"drop\",\"at\":1796691600,\"day\":1796691600,\"sun\":266,") != std::string::npos);
+  CHECK(configOnlyJson().find("\"tc\":0,\"pan\":{\"st\":\"drop\",\"at\":1796691600,\"day\":1796691600,"
+                              "\"sun\":266,") != std::string::npos);
   CHECK(configOnlyJson().find("\"usual\":829}}]") != std::string::npos);
   dailyReport(kSilas, "Silas", 1796000400UL + 9UL * 86400UL, 0);
   CHECK(configOnlyJson().find("\"pan\":{\"st\":\"darkDay\",") != std::string::npos);
@@ -4485,8 +4487,8 @@ static void testClientListEnd() {
       "{\"srv\":{\"n\":\"Server\"},\"cs\":[{\"c\":\"dev:1\",\"tc\":1,"
       "\"pan\":{\"st\":\"ok\",\"at\":1796371201,\"day\":1796371201,\"sun\":601,\"v\":19.2,\"w\":54.9}},{\"c\":\"dev:2\",\"tc\":1,\"pan\":{";
   const std::string tail =
-      ",{\"c\":\"dev:40\",\"tc\":1},{\"c\":\"dev:860000000000001\",\"s\":\"Silas Config\",\"a\":false,\"u\":0,\"tc\":0,"
-      "\"pan\":{\"st\":\"noSun\",\"at\":1796371200,\"h\":26}}]}";
+      ",{\"c\":\"dev:40\",\"tc\":1},{\"c\":\"dev:860000000000001\",\"s\":\"Silas Config\",\"a\":false,\"u\":0,"
+      "\"lh\":1796371260,\"tc\":0,\"pan\":{\"st\":\"noSun\",\"at\":1796371200,\"h\":26}}]}";
   CHECK_TEXT(summary.substr(0, head.size()), head);
   CHECK_TEXT(summary.size() >= tail.size() ? summary.substr(summary.size() - tail.size()) : summary, tail);
   {
@@ -4507,7 +4509,7 @@ static void testClientListEnd() {
   CHECK(withoutBadges(summary).find("\"pan\"") == npos);
   CHECK(withoutBadges(summary).find("{\"srv\":{\"n\":\"Server\"},\"cs\":[{\"c\":\"dev:1\",\"tc\":1},{\"c\":\"dev:2\",\"tc\":1},{\"c\":\"dev:3\",") == 0);
   CHECK(withoutBadges(summary).find(",{\"c\":\"dev:40\",\"tc\":1},{\"c\":\"dev:860000000000001\",\"s\":\"Silas Config\",\"a\":false,"
-                                    "\"u\":0,\"tc\":0}]}") != npos);
+                                    "\"u\":0,\"lh\":1796371260,\"tc\":0}]}") != npos);
 
   // The document ran out of memory while the list was built: the answer is the error, as before
   // this pull request, and the badges are not gone into.
