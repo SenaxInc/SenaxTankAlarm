@@ -662,6 +662,8 @@ static int harnessRename(const char *from, const char *to) {
 #undef rename
 #pragma pop_macro("ARDUINO_OPTA")
 #define POSIX_FILE_IO_AVAILABLE
+// handleDaily() asks the sketch's own header which part of a daily report is its first (#328).
+#include "../../../TankAlarm-112025-Server-BluesOpta/TankAlarm_DailyParts.h"
 // The Opta's long is 32 bits: the lifted code's clock arithmetic is the Opta's only when its
 // longs are 32 bits here as well. (The lifted code includes nothing.)
 #define long int
