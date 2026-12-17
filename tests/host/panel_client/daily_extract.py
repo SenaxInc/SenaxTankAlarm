@@ -93,9 +93,11 @@ types.append(between('#ifndef PANEL_DAY_FILE\n', 'static uint8_t gDailyReportTri
 
 code = []
 protos = ('static void timeSolarPoll();\nstatic void notePanelStartRead();\nstatic void dropPanelStartRead();\n'
+          'static uint32_t panelEpochAgo(uint32_t agoMs);\n'
           'static void notePanelPoll();\nstatic bool sendPanelAlarm(const panelday::Change &change);\n'
           'static bool solarBlockInDailyReport();\n'
-          'static void appendPanelDayToDaily(JsonDocument &doc);\nstatic void finishPanelDay();\n'
+          'static void appendPanelDayToDaily(JsonDocument &doc, uint32_t reportEpoch);\n'
+          'static void finishPanelDay();\n'
           'static bool loadPanelDay();\nstatic bool panelDayReady();\nstatic bool savePanelDay();\n')
 assert s.count('\n' + protos) == 1, 'the prototypes of the panel functions'
 code.append(protos)
@@ -109,7 +111,7 @@ for proto in ['static void sendDailyReport();\n',
     code.append(proto)
 code.append('static void buildSensorObject(JsonObject o, uint8_t idx);\n')
 for name in ['noteEpochMinute', 'getPowerStateSleepMs', 'solarPollSpacingMs', 'timeSolarPoll', 'panelPollSpacingMs',
-             'notePanelStartRead', 'dropPanelStartRead', 'notePanelPoll', 'sendPanelAlarm',
+             'notePanelStartRead', 'dropPanelStartRead', 'panelEpochAgo', 'notePanelPoll', 'sendPanelAlarm',
              'appendPanelDayToDaily', 'finishPanelDay', 'loadPanelDay', 'panelDayReady', 'savePanelDay',
              'measureVinDividerVoltage', 'readVinDividerVoltage', 'startBatteryDay', 'batteryReadSinceDayStart',
              'getEffectiveBatteryVoltage', 'pollBatteryVoltage', 'appendBatteryDataToDaily', 'solarBlockInDailyReport',
@@ -121,6 +123,46 @@ for name in ['noteEpochMinute', 'getPowerStateSleepMs', 'solarPollSpacingMs', 't
 # harness's stand-in does the same.
 pub = function('publishNote')
 assert pub.count('  doc["_sv"] = NOTEFILE_SCHEMA_VERSION;\n  doc["fv"] = FIRMWARE_VERSION;\n') == 1
+
+# The sizes of what a note goes through (testLargestFirstPartFits()): publishNote()'s own buffer,
+# which a longer note leaves for memory from the heap, and the Opta's line in which
+# flushBufferedNotes() reads back a note that waited in the note buffer, which skips a longer
+# line. The line holds the file's name, the sync's flag and the note, with a tab after each of
+# the first two and the line's end after the note (bufferNoteForRetry()).
+size = re.findall(r'\n  static char staticBuf\[(\d+)\];\n', pub)
+assert len(size) == 1, "publishNote()'s buffer"
+assert pub.count('\n  if (needed >= sizeof(staticBuf)) {\n') == 1
+types.append('#define PUBLISH_NOTE_BUFFER ' + size[0] + '\n')
+types.append(line('#define NOTE_REPLAY_LINE_MAX '))
+flush = function('flushBufferedNotes')
+assert flush.count('\n    char lineBuffer[NOTE_REPLAY_LINE_MAX];') == 1
+# (since PR 339 the loop reads through readNoteBufferLine(), which is fgets() of the same size)
+assert flush.count('\n    while (readNoteBufferLine(lineBuffer, sizeof(lineBuffer), src) != nullptr) {\n') == 1
+assert function('readNoteBufferLine').count('fgets(line, (int)lineSize, src)') == 1
+assert flush.count("\n      if (len == sizeof(lineBuffer) - 1 && lineBuffer[len - 1] != '\\n') {\n") == 1
+put = function('bufferNoteForRetry')
+assert put.count('\n    fprintf(file, "%s\\t%c\\t%s\\n", fileName, syncNow ? \'1\' : \'0\', payload);\n') == 1
+
+# The longest texts of the charger's faults and of its alarms: all the words that
+# getFaultDescription() and getAlarmDescription() put together, in their order and with a space
+# between, as with every bit set. None of their characters is written as more than one.
+def words(name, buffer):
+    head = 'const char* SolarManager::' + name + '() const {\n'
+    assert solar.count(head) == 1, name
+    i = solar.index(head)
+    body = solar[i:body_end(solar, i)]
+    found = re.findall(r'strlcat\(' + buffer + r', "([A-Za-z-]+) ", sizeof\(' + buffer + r'\)\);', body)
+    assert found and len(found) == body.count('strlcat('), name
+    whole = ' '.join(found)
+    room = re.findall(r'\nstatic char ' + buffer + r'\[(\d+)\];\n', solar)
+    assert len(room) == 1 and len(whole) < int(room[0]), (name, len(whole))
+    return whole
+types.append('#define SOLAR_ALL_FAULTS "' + words('getFaultDescription', '_faultDescBuffer') + '"\n')
+types.append('#define SOLAR_ALL_ALARMS "' + words('getAlarmDescription', '_alarmDescBuffer') + '"\n')
+# ... and the room of the reader's last Modbus error, which it copies from the library's text.
+room = re.findall(r'\nstatic char\s+sSolarLastModbusError\[(\d+)\] = \{0\};\n', solar)
+assert len(room) == 1, "the reader's last error"
+types.append('#define SOLAR_ERROR_TEXT_ROOM ' + room[0] + '\n')
 
 # loop(): what it does when the daily report is due, whole.
 loop = function('loop')

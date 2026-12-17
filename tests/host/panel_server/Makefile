@@ -7,21 +7,30 @@
 # On Linux or WSL only, with glibc: the harness makes the files whose reads or seeks fail with
 # fopencookie(), which macOS does not have.
 #
-# server_harness is built from the server sketch's own functions, which extract.py copies out of
-# the .ino by their text (python3): the panel's alarm notes and their texts, the days the server
-# keeps for each client and the drop email, a daily report that reaches the server twice, the
-# email that is owed when the Notecard does not take it and its retries (each client's by the
-# time of its own last try, the turn after a refusal and after a removal, the email sent from
-# loop() once the report is handled, a restart on the way to it, which sends it once), the file of
-# panel days (written with the email owed before it goes out, a file that cannot be read yet and
-# what arrives meanwhile, a file with more lines than the table, a table that is full, removals,
-# writes that fail), the daily email's lines and the site page's data, with memory, Strings and
-# reads of the file that fail, a 32-bit clock that wraps and a Notecard that refuses. It runs the
-# sketch's own sendEmailAlert() and loadContactsConfig() on Arduino's own String: the String.h and
-# String.cpp of ArduinoCore-API, which the Opta's core is built on, with String.cpp built unchanged
-# (string_prefix.h is put in front of it, so that its realloc() is the harness's, which can
-# refuse). ARDUINO_HOST_DIR is a folder that holds that repository at the release the suite is
-# pinned to, which CI clones into it:
+# server_harness is built from the server sketch's own functions, which extract.py copies out of the
+# .ino by their text (python3): the panel's alarm notes and their texts, the days the server keeps
+# for each client and the drop email, a daily report that reaches the server twice, the email that
+# is owed when the Notecard does not take it and its retries (each client's by the time of its own
+# last try, the turn after a refusal and after a removal, the email sent from loop() once the report
+# is handled, a restart on the way to it, which sends it once), the file of panel days (written with
+# the email owed before it goes out, a file that cannot be read yet and what arrives meanwhile, a
+# file with more lines than the table, a table that is full, removals, writes that fail), the daily
+# email's lines, the site page's data and what the profiles say (the label from the client's
+# settings; the emails owed for a weak panel, a shade and the battery, and their turns, one refused
+# again and again for its length, one that waits for settings that changed; a shade's hours on the
+# server's clock and shades held over a restart; the file's lines with profiles; the battery's
+# settings, emails and lines; fortnights of days through the sketch's own calls; the longest alert,
+# addresses longer than the buffer holds), the file of panel estimates (under the stored files'
+# rules, its wait for the saved client settings while they are unread, the writes at once after
+# another count of panels and after a removal, and the lines of clients removed while it waited,
+# which its read drops), with memory, Strings and reads of the file that fail, a 32-bit clock that
+# wraps and a Notecard that refuses.
+#
+# It runs the sketch's own sendEmailAlert() and loadContactsConfig() on Arduino's own String: the
+# String.h and String.cpp of ArduinoCore-API, which the Opta's core is built on, with String.cpp
+# built unchanged (string_prefix.h is put in front of it, so that its realloc() is the harness's,
+# which can refuse). ARDUINO_HOST_DIR is a folder that holds that repository at the release the
+# suite is pinned to, which CI clones into it:
 #
 #   git clone --depth 1 --branch 1.5.2 https://github.com/arduino/ArduinoCore-API.git
 #

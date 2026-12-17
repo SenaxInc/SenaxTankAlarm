@@ -80,9 +80,11 @@ for name in ['PANEL_DAY_SAVE_INTERVAL_MS', 'PANEL_DAY_LOAD_TRIES', 'PANEL_DAY_CO
              '#define DAILY_REPORT_TRIES 9\n', 'static uint8_t gDailyReportTries = 0;']:
     assert name in parts[-1], name
 protos = ('static void timeSolarPoll();\nstatic void notePanelStartRead();\nstatic void dropPanelStartRead();\n'
+          'static uint32_t panelEpochAgo(uint32_t agoMs);\n'
           'static void notePanelPoll();\nstatic bool sendPanelAlarm(const panelday::Change &change);\n'
           'static bool solarBlockInDailyReport();\n'
-          'static void appendPanelDayToDaily(JsonDocument &doc);\nstatic void finishPanelDay();\n'
+          'static void appendPanelDayToDaily(JsonDocument &doc, uint32_t reportEpoch);\n'
+          'static void finishPanelDay();\n'
           'static bool loadPanelDay();\nstatic bool panelDayReady();\nstatic bool savePanelDay();\n')
 assert s.count('\n' + protos) == 1, 'the prototypes of the panel functions'
 parts.append(protos)
@@ -94,7 +96,7 @@ for define in ['#define POWER_NORMAL_SLEEP_MS ', '#define POWER_ECO_SLEEP_MS ', 
     parts.append(found[0] + '\n')
 assert s.count('\nstatic unsigned long getPowerStateSleepMs(PowerState state);\n') == 1
 for name in ['noteEpochMinute', 'getPowerStateSleepMs', 'solarPollSpacingMs', 'timeSolarPoll', 'panelPollSpacingMs',
-             'notePanelStartRead', 'dropPanelStartRead', 'notePanelPoll', 'sendPanelAlarm',
+             'notePanelStartRead', 'dropPanelStartRead', 'panelEpochAgo', 'notePanelPoll', 'sendPanelAlarm',
              'appendPanelDayToDaily', 'finishPanelDay', 'loadPanelDay', 'panelDayReady', 'savePanelDay',
              'enableDfuMode']:
     # With the Opta's 32-bit clock where the code compares or subtracts times of millis(): "long"
@@ -260,7 +262,13 @@ poll_at = loop.index('gSolarManager.poll(now)')
 note_at = loop.index('      notePanelPoll();\n')
 assert poll_at < note_at < loop.index('      logSolarPollSnapshot(now, alert);\n', poll_at), 'notePanelPoll() is not in the poll block'
 report = function('sendDailyReport')
-once(report, '      appendPanelDayToDaily(doc);\n', 'sendDailyReport()')
+once(report, '      appendPanelDayToDaily(doc, reportEpoch);\n', 'sendDailyReport()')
+# ... with the report's own time, its "t", taken once for all of its parts before the first: the
+# profile's half hours are turned to it (testProfileAtTheReportsTime() in daily_harness.cpp).
+once(report, '  const uint32_t reportEpoch = noteEpochMinute(currentEpoch());\n', 'sendDailyReport()')
+once(report, '    doc["t"] = reportEpoch;\n', 'sendDailyReport()')
+assert as_code(report).count('reportEpoch') == 3, as_code(report).count('reportEpoch')  # taken, "t", the call
+assert report.index('  const uint32_t reportEpoch = ') < report.index('  while (monitorCursor < eligibleCount || part == 0) {\n')
 solar_at = report.index('      appendSolarDataToDaily(doc')
 # In the first part: all that master builds, the list of latched alarms last; then the document
 # is asked whether it ran out of memory, and a report that did is given up before anything is
@@ -281,7 +289,7 @@ once(report, give_up, 'sendDailyReport()')
 assert report.count('doc.overflowed()') == 2, report.count('doc.overflowed()')
 alarms_at = report.index('        JsonArray alarmsArr = doc["alarms"].to<JsonArray>();\n')
 check_at = report.index(give_up)
-panel_at = report.index('      appendPanelDayToDaily(doc);\n')
+panel_at = report.index('      appendPanelDayToDaily(doc, reportEpoch);\n')
 sensors_at = report.index('    JsonArray sensors = doc["sensors"].to<JsonArray>();\n')
 assert solar_at < alarms_at < check_at < panel_at < sensors_at, 'the order of the first part'
 for earlier in ['      appendBatteryDataToDaily(doc);\n', '        JsonObject powerObj = doc["power"].to<JsonObject>();\n',
@@ -297,7 +305,8 @@ assert report.count('doc["m"] = ') == 2, report.count('doc["m"] = ')
 # of the block: the block ends right after it, and the sensors follow.
 between_them = report[check_at + len(give_up):panel_at]
 assert all(line.lstrip().startswith('//') for line in between_them.split('\n') if line.strip()), between_them
-once(report, '      appendPanelDayToDaily(doc);\n    }\n\n    JsonArray sensors = doc["sensors"].to<JsonArray>();\n', 'sendDailyReport()')
+once(report, '      appendPanelDayToDaily(doc, reportEpoch);\n    }\n\n    JsonArray sensors = doc["sensors"].to<JsonArray>();\n',
+     'sendDailyReport()')
 # Nothing is published, counted or started over before the check.
 for later in ['    publishNote(DAILY_FILE, doc, syncNow);\n', '  gCurrentLoopI2cErrors = 0;\n', '  gSolarManager.resetModbusErrorStats();\n',
               '    publishNote(ALARM_FILE, doc, true);\n']:
@@ -314,7 +323,11 @@ assert report.index('\n    }\n\n    JsonArray sensors = doc["sensors"].to<JsonAr
 append = function('appendPanelDayToDaily')
 once(append, '  if (day.seenSec == 0 || solar.isNull()) {\n    return;\n  }\n'
              '  if (!doc.overflowed()) {\n'
-             '    panelday::writeDay(day, gPanelWatch.alert(), gPanelWatch.darkSec(), solar["panel"].to<JsonObject>());\n'
+             '    JsonObject panel = solar["panel"].to<JsonObject>();\n'
+             '    panelday::writeDay(day, gPanelWatch.alert(), gPanelWatch.darkSec(), panel);\n'
+             '    if (gPanelWatch.turnTo(reportEpoch)) {\n'
+             '      panelday::writeProfile(gPanelWatch.slots(), panel);\n'
+             '    }\n'
              '    if (!doc.overflowed()) {\n      return;\n    }\n'
              '    solar.remove("panel");\n  }\n'
              '  gPanelDayHeldOver = true;\n', 'appendPanelDayToDaily()')
@@ -462,8 +475,16 @@ assert ready.index('  if (loadPanelDay()) {\n') < ready.index('      gPanelWatch
 assert ready.index('  if (gPanelDayLoadTries >= PANEL_DAY_LOAD_TRIES) {\n') < ready.index('    gPanelDayReady = true;\n    savePanelDay();') \
     < ready.index('  if (gPanelDayLoadTries == 1) {\n'), 'the write of a copy that is given up'
 assert note.count('savePanelDay();') == 3, note.count('savePanelDay();')
-once(note, '  const uint32_t darkBefore = gPanelWatch.darkSec();\n'
-           '  const panelday::Change change = gPanelWatch.addPoll((uint32_t)data.lastReadMillis, sample);\n', 'notePanelPoll()')
+once(note, '  const uint32_t readEpoch = panelEpochAgo((uint32_t)millis() - (uint32_t)data.lastReadMillis);\n'
+           '  const uint32_t darkBefore = gPanelWatch.darkSec();\n'
+           '  const panelday::Change change = gPanelWatch.addPoll((uint32_t)data.lastReadMillis, sample, readEpoch, loadAmps);\n',
+     'notePanelPoll()')
+# The clock goes to the watch in two places: the time of a poll's read, and the report's time
+# that the half hours are turned to before the profile is written (the only call of each), which
+# sendDailyReport() took (above), not a reading of the clock as the profile is made.
+assert code.count('panelEpochAgo(') == 3, code.count('panelEpochAgo(')  # prototype, definition, the poll's
+assert code.count('gPanelWatch.turnTo(') == 1 and code.count('writeProfile(') == 1 and code.count('gPanelWatch.slots()') == 1
+assert code.count('gPanelWatch.addPoll(') == 1, code.count('gPanelWatch.addPoll(')
 once(function('finishPanelDay'), '  gPanelWatch.finishDay((uint32_t)millis());\n  savePanelDay();\n', 'finishPanelDay()')
 # The watch is told when the charger's polls stop or start over: in every pass of loop() that
 # does not poll it, before the firmware update stops the reader (which a failed update starts
@@ -567,7 +588,8 @@ assert solar_h.count('  void forcePollSoon() { _lastPollMillis = 0; }\n') == 1
 assert solar_h.count('  const SolarConfig& getConfig() const { return _config; }\n') == 1
 # The fields that the harness's stand-in for SolarData has, with their types.
 for field in ['  float batteryVoltage;', '  float arrayVoltage;', '  float chargeCurrent;', '  float loadCurrent;',
-              '  uint32_t lastReadMillis;', '  bool arrayVoltageRead;', '  bool chargeCurrentRead;', '  bool lastPollOk;',
+              '  uint32_t lastReadMillis;', '  bool arrayVoltageRead;', '  bool chargeCurrentRead;',
+              '  bool loadCurrentRead;', '  bool lastPollOk;',
               '  uint8_t systemNominalV;']:
     assert len([line for line in solar_h.split('\n') if line.startswith(field)]) == 1, field
 for name in ['scaleVoltage', 'scaleCurrent']:

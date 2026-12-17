@@ -98,7 +98,14 @@ static SerialStub Serial;
 static unsigned long gMillis = 0;
 static unsigned long millis() { return gMillis; }
 static double gNow = 0.0;
-static double currentEpoch() { return gNow; }
+// The clock stands still between the harness's own moves, or runs on by gClockStep at each
+// reading (testProfileAtTheReportsTime()): each reading is then later than the one before it.
+static double gClockStep = 0.0;
+static double currentEpoch() {
+  const double now = gNow;
+  gNow += gClockStep;
+  return now;
+}
 static std::vector<std::string> gSerialLogs;
 static void addSerialLog(const char *message) { gSerialLogs.push_back(message); }
 // As TankAlarm_Utils.h has it.
@@ -122,6 +129,7 @@ static char gDeviceUID[48] = "dev:860000000000001";
 struct Note {
   std::string file, json;
   bool sync;
+  double clock;  // where the clock stood as the note went out
 };
 static std::vector<Note> gNotes;
 // As the sketch's publishNote() begins (daily_extract.py checks that it does): the schema and the
@@ -131,7 +139,7 @@ static void publishNote(const char *fileName, JsonDocument &doc, bool syncNow) {
   doc["fv"] = FIRMWARE_VERSION;
   std::string json;
   serializeJson(doc, json);
-  gNotes.push_back({fileName, json, syncNow});
+  gNotes.push_back({fileName, json, syncNow, gNow});
 }
 // The Notecard, for the one request that sendDailyReport() makes of it itself: the sync of a
 // report whose last part did not ask for one. A request is noted when it is sent, with how many
@@ -219,26 +227,36 @@ static bool isSensorVoltageGateOpen() { return gVoltageGateOpen; }
 
 // The solar reader's diagnostics, as stand-ins that the tests set.
 static uint32_t sErrCount = 0, sErrTo = 0, sErrCrc = 0, sErrIda = 0, sErrIfu = 0, sErrOth = 0;
+// ... with the last error's text, address, time and plausibility, and the texts of the charger's
+// faults and alarms (testLargestFirstPartFits() sets them, and start() puts them back).
+static const char *sErrText = "Timeout";
+static uint16_t sErrAddress = 0, sErrMs = 0;
+static bool sErrImplausible = false;
+static const char *sFaultText = "fault", *sAlarmText = "alarm";
 static int gModbusResets = 0;
 SolarManager::SolarManager() : _initialized(false), _lastPollMillis(0), _noChargeConsecutivePolls(0), _cachedHoldingFC(0) {
   memset(&_config, 0, sizeof(_config));
   memset(&_data, 0, sizeof(_data));
 }
 uint32_t SolarManager::getModbusErrorCount() const { return sErrCount; }
-const char *SolarManager::getLastModbusError() const { return sErrCount > 0 ? "Timeout" : ""; }
-uint16_t SolarManager::getLastModbusFailAddress() const { return 0; }
-uint16_t SolarManager::getLastModbusResponseMs() const { return 0; }
-bool SolarManager::wasLastReadImplausible() const { return false; }
+const char *SolarManager::getLastModbusError() const { return sErrCount > 0 ? sErrText : ""; }
+uint16_t SolarManager::getLastModbusFailAddress() const { return sErrAddress; }
+uint16_t SolarManager::getLastModbusResponseMs() const { return sErrMs; }
+bool SolarManager::wasLastReadImplausible() const { return sErrImplausible; }
 uint32_t SolarManager::getModbusErrTimeout() const { return sErrTo; }
 uint32_t SolarManager::getModbusErrCrc() const { return sErrCrc; }
 uint32_t SolarManager::getModbusErrIllegalAddr() const { return sErrIda; }
 uint32_t SolarManager::getModbusErrIllegalFunc() const { return sErrIfu; }
 uint32_t SolarManager::getModbusErrOther() const { return sErrOth; }
-const char *SolarManager::getFaultDescription() const { return "fault"; }
-const char *SolarManager::getAlarmDescription() const { return "alarm"; }
+const char *SolarManager::getFaultDescription() const { return sFaultText; }
+const char *SolarManager::getAlarmDescription() const { return sAlarmText; }
+// As the reader's own (TankAlarm_Solar.cpp), which also empties the last error's text: it is not
+// given without a count here.
 void SolarManager::resetModbusErrorStats() {
   ++gModbusResets;
   sErrCount = sErrTo = sErrCrc = sErrIda = sErrIfu = sErrOth = 0;
+  sErrAddress = sErrMs = 0;
+  sErrImplausible = false;
 }
 
 // The flash: a folder on the PC stands for /cfg.
@@ -318,19 +336,54 @@ static std::string flash() {
   if (fp == nullptr) {
     return "(none)";
   }
-  char buf[1024];
+  char buf[4096];
   const size_t len = fread(buf, 1, sizeof(buf) - 1, fp);
   fclose(fp);
   return std::string(buf, len);
+}
+
+// The flash copy without its half hours ("hand" and "sl", which writeState() puts last): the
+// day, the time without sun and what is owed. The tests from before there were half hours check
+// those by their text; the half hours have tests of their own (client_harness.cpp).
+static std::string dayOf(const std::string &copy) {
+  const size_t at = copy.find(",\"hand\":");
+  if (at == std::string::npos) {
+    return copy;
+  }
+  const size_t sl = copy.find(",\"sl\":[", at);
+  const size_t end = sl == std::string::npos ? std::string::npos : copy.find(']', sl);
+  if (end == std::string::npos) {
+    return copy;  // not as writeState() makes a copy: compared whole, and so told apart
+  }
+  return copy.substr(0, at) + copy.substr(end + 1);
+}
+// A report's text without the panel's profile ("wh", "pk" and "prof", which appendPanelDayToDaily()
+// puts after the day's figures), for the same tests.
+static std::string withoutProfile(const std::string &text) {
+  const size_t at = text.find(",\"wh\":");
+  if (at == std::string::npos) {
+    return text;
+  }
+  const size_t prof = text.find(",\"prof\":\"", at);
+  const size_t end = prof == std::string::npos ? std::string::npos : text.find('"', prof + 9);
+  if (end == std::string::npos) {
+    return text;
+  }
+  return text.substr(0, at) + text.substr(end + 1);
 }
 
 static const unsigned long kMin = 60000UL;
 static const float kSunB = 13.2f, kSunP = 18.4f, kSunA = 3.0f;   // a panel in the sun
 static const float kDarkB = 12.6f, kDarkP = 0.3f, kDarkA = 0.0f;  // nothing on the panel's input
 
+// The current out of the charger's LOAD output that each poll reads, or not a number for polls
+// that do not read it (the reader then says so: SolarData::loadCurrentRead). start() sets none.
+static float gLoadAmps = NAN;
+
 // A client that has just started, with a SunSaver that answers and `monitors` monitors, each of
 // which is in the daily report or not.
 static void start(uint8_t monitors, bool dailyOn) {
+  gLoadAmps = NAN;
   gPanelWatch = panelday::Watch();
   gPanelDaySavedMillis = 0;
   gPanelDayReady = false;
@@ -349,6 +402,7 @@ static void start(uint8_t monitors, bool dailyOn) {
   gOpensToFail = 0;
   gMillis = 0;
   gNow = 1796400030.5;
+  gClockStep = 0.0;
   gNotes.clear();
   gRequests.clear();
   gCardTrace.clear();
@@ -366,6 +420,11 @@ static void start(uint8_t monitors, bool dailyOn) {
   gSchedules = 0;
   gModbusResets = 0;
   sErrCount = sErrTo = sErrCrc = sErrIda = sErrIfu = sErrOth = 0;
+  sErrText = "Timeout";
+  sErrAddress = sErrMs = 0;
+  sErrImplausible = false;
+  sFaultText = "fault";
+  sAlarmText = "alarm";
   gPowerState = POWER_STATE_NORMAL;
   gEffectiveBatteryVoltage = 0.0f;
   gEffectiveVoltageSource = nullptr;
@@ -425,6 +484,10 @@ static void poll(unsigned long ms, float batteryV, float panelV, float chargeA) 
   d.chargeCurrent = chargeA;
   d.arrayVoltageRead = true;
   d.chargeCurrentRead = true;
+  d.loadCurrentRead = !isnan(gLoadAmps);
+  if (d.loadCurrentRead) {
+    d.loadCurrent = gLoadAmps;
+  }
   d.lastReadMillis = (uint32_t)ms;
   d.lastPollOk = true;
   d.communicationOk = true;
@@ -537,7 +600,8 @@ static void testNoMonitors() {
     CHECK_TEXT(gNotes[0].json,
                "{\"c\":\"dev:860000000000001\",\"s\":\"Silas\",\"t\":1796486400,\"p\":0,\"m\":false,\"v\":12.6,\"vs\":\"mppt\","
                "\"solar\":{\"commOk\":1,\"scInit\":1,\"bv\":12.6,\"av\":0.3,\"ic\":0,\"bvMin\":12.6,\"bvMax\":13.2,"
-               "\"panel\":{\"seen\":1439,\"sun\":599,\"vMax\":18.4,\"wMax\":39.6}},"
+               "\"panel\":{\"seen\":1439,\"sun\":599,\"vMax\":18.4,\"wMax\":39.6,\"wh\":395.7,\"pk\":39.6,"
+               "\"prof\":\"9999............................9999999999999999\"}},"
                "\"sig\":{\"bars\":3,\"rssi\":-71,\"rsrp\":-99,\"rsrq\":-11,\"rat\":\"lte\"},\"alarms\":[],\"sensors\":[],"
                "\"_sv\":1,\"fv\":\"2.2.16\"}");
   }
@@ -590,13 +654,89 @@ static void testOneMonitor() {
     CHECK_TEXT(gNotes[0].json,
                "{\"c\":\"dev:860000000000001\",\"s\":\"Silas\",\"t\":1796486400,\"p\":0,\"m\":false,\"v\":12.6,\"vs\":\"mppt\","
                "\"solar\":{\"commOk\":1,\"scInit\":1,\"bv\":12.6,\"av\":0.3,\"ic\":0,\"bvMin\":12.6,\"bvMax\":13.2,"
-               "\"panel\":{\"seen\":1439,\"sun\":599,\"vMax\":18.4,\"wMax\":39.6}},"
+               "\"panel\":{\"seen\":1439,\"sun\":599,\"vMax\":18.4,\"wMax\":39.6,\"wh\":395.7,\"pk\":39.6,"
+               "\"prof\":\"9999............................9999999999999999\"}},"
                "\"sig\":{\"bars\":3,\"rssi\":-71,\"rsrp\":-99,\"rsrq\":-11,\"rat\":\"lte\"},\"alarms\":[],"
                "\"sensors\":[{\"n\":\"Tank 1\",\"k\":1,\"ot\":\"tank\",\"st\":\"analog\",\"vt\":2.5,\"lvl\":40,\"cap\":96,\"t\":1796399880}],"
                "\"_sv\":1,\"fv\":\"2.2.16\"}");
   }
   CHECK_NUM(gPanelWatch.today().seenSec, 0);
   CHECK_NUM(gModbusResets, 1);
+  CHECK(gMonitorState[0].lastDailySentValue == 40.0f);
+}
+
+// The field's TankAlarm on the charger's LOAD output, 0.1 A: the day's use goes out in the first
+// part, between the best power and the profile, with the one monitor beside it as before. 599
+// minutes in the sun at 13.2 V and 840 at 12.6 V: 110,944.8 watt-seconds, 30.8 Wh.
+// And with the panel's day and profile at their longest, the use among them, the first part of a
+// client like it still has room for its monitor: an entry goes into a part that stays within
+// DAILY_NOTE_PAYLOAD_LIMIT with it (appendDailyMonitor()).
+static void testUseInTheReport() {
+  printf("== the day's use in the daily report: one monitor, the TankAlarm on the charger's LOAD output\n");
+  wipeFlash();
+  start(1, true);
+  gLoadAmps = 0.1f;
+  day(kMin, 600);
+  reportPass(true);
+  printNotes("after the report");
+  CHECK_NUM(gNotes.size(), 1);
+  if (gNotes.size() == 1) {
+    CHECK_TEXT(gNotes[0].file, DAILY_FILE);
+    CHECK(gNotes[0].sync);
+    CHECK_TEXT(gNotes[0].json,
+               "{\"c\":\"dev:860000000000001\",\"s\":\"Silas\",\"t\":1796486400,\"p\":0,\"m\":false,\"v\":12.6,\"vs\":\"mppt\","
+               "\"solar\":{\"commOk\":1,\"scInit\":1,\"bv\":12.6,\"av\":0.3,\"ic\":0,\"bvMin\":12.6,\"bvMax\":13.2,"
+               "\"panel\":{\"seen\":1439,\"sun\":599,\"vMax\":18.4,\"wMax\":39.6,\"use\":30.8,\"wh\":395.7,\"pk\":39.6,"
+               "\"prof\":\"9999............................9999999999999999\"}},"
+               "\"sig\":{\"bars\":3,\"rssi\":-71,\"rsrp\":-99,\"rsrq\":-11,\"rat\":\"lte\"},\"alarms\":[],"
+               "\"sensors\":[{\"n\":\"Tank 1\",\"k\":1,\"ot\":\"tank\",\"st\":\"analog\",\"vt\":2.5,\"lvl\":40,\"cap\":96,\"t\":1796399880}],"
+               "\"_sv\":1,\"fv\":\"2.2.16\"}");
+  }
+  CHECK_NUM(gPanelWatch.today().seenSec, 0);
+  CHECK_NUM(gPanelWatch.today().useSec, 0);
+  CHECK(gMonitorState[0].lastDailySentValue == 40.0f);
+
+  // The panel's day and profile at their longest (testLargestFirstPartFits() has them), in the
+  // report of the same client.
+  wipeFlash();
+  start(1, true);
+  gLoadAmps = 0.1f;
+  poll(kMin, kSunB, kSunP, kSunA);
+  panelday::State s;
+  memset(&s, 0, sizeof(s));
+  s.day.seenSec = s.day.sunSec = s.day.useSec = 0xFFFFFFFFUL;
+  s.day.panelMaxV = 199.94f;
+  s.day.bestW = 19999.9f;
+  s.day.useWattSec = 479999.9f * 3600.0f;
+  s.darkSec = 0xFFFFFFFFUL;
+  s.alert = true;
+  for (uint8_t i = 0; i < panelday::SLOTS; ++i) {
+    s.slots.seenSec[i] = s.slots.sunSec[i] = 1800;
+    s.slots.wattSec[i] = i == 0 ? 12345.6f * 1800.0f : (float)((123456.7 * 3600.0 - 12345.6 * 1800.0) / 47.0);
+  }
+  s.slots.hand = (uint32_t)gNow / panelday::SLOT_SEC;
+  gPanelWatch.restore(s);
+  reportPass(true);
+  printNotes("after the report, with the longest panel day");
+  CHECK_NUM(gNotes.size(), 1);
+  if (gNotes.size() == 1) {
+    const std::string &json = gNotes[0].json;
+    CHECK(json.find(",\"wMax\":19999.9,\"use\":479999.9,\"dark\":65535,\"wh\":123456.7,\"pk\":12345.6,\"prof\":\"9" +
+                    std::string(47, '4') + "\"}},") != std::string::npos);
+    CHECK(json.find("\"sensors\":[{\"n\":\"Tank 1\",\"k\":1,") != std::string::npos);
+    // The part as appendDailyMonitor() measured it, before publishNote() and the report's end
+    // added "m", "_sv" and "fv".
+    TestJsonDocument part;
+    CHECK(deserializeJson(part, json) == DeserializationError::Ok);
+    part.remove("m");
+    part.remove("_sv");
+    part.remove("fv");
+    const size_t size = measureJson(part);
+    printf("  the first part with the longest panel day and one monitor: %u of %u bytes\n", (unsigned)size,
+           (unsigned)DAILY_NOTE_PAYLOAD_LIMIT);
+    CHECK_NUM(size, 523);
+    CHECK(size <= DAILY_NOTE_PAYLOAD_LIMIT);
+  }
   CHECK(gMonitorState[0].lastDailySentValue == 40.0f);
 }
 
@@ -717,7 +857,7 @@ static void testNothingOfTheDay() {
   printNotes("the day after a report that the flash copy missed");
   CHECK_NUM(gNotes.size(), 1);
   if (gNotes.size() == 1) {
-    CHECK(gNotes[0].json.find("\"panel\":{\"seen\":1440,\"sun\":600,\"vMax\":18.4,\"wMax\":39.6}") != std::string::npos);
+    CHECK(gNotes[0].json.find("\"panel\":{\"seen\":1440,\"sun\":600,\"vMax\":18.4,\"wMax\":39.6,\"wh\":") != std::string::npos);
   }
 }
 
@@ -858,7 +998,7 @@ static void testLibraryDownAndTheFlashCopy() {
   }
   CHECK_NUM(gPanelWatch.today().seenSec, 0);
   CHECK_NUM(gWrites, 1);
-  CHECK_TEXT(flash(), ended);
+  CHECK_TEXT(dayOf(flash()), ended);
   // The next two reports: the block without a day, and no write.
   for (int day = 0; day < 2; ++day) {
     gNotes.clear();
@@ -952,7 +1092,7 @@ static void testLibraryDownAndTheFlashCopy() {
   printNotes("library up after two reports, the copy read at the first poll");
   CHECK_NUM(gNotes.size(), 1);
   if (gNotes.size() == 1) {
-    CHECK(gNotes[0].json.find("\"panel\":{\"seen\":1440,\"sun\":600,\"vMax\":18.4,\"wMax\":39.6}") != std::string::npos);
+    CHECK(gNotes[0].json.find("\"panel\":{\"seen\":1440,\"sun\":600,\"vMax\":18.4,\"wMax\":39.6,\"wh\":") != std::string::npos);
   }
 }
 
@@ -1697,7 +1837,9 @@ static void sweepFirstPart(const char *title, void (*make)(), const char *alarms
     CHECK_NUM(wholeEntries.texts.size(), inReport);
   }
   bool shownLeftOut = false, shownMovedOn = false;
-  CHECK_TEXT(wholePanel, "{\"seen\":120,\"sun\":60,\"vMax\":18.4,\"wMax\":39.6}");
+  // (Here the clock stands still while the polls go on: the profile is not checked by its text.)
+  CHECK_TEXT(withoutProfile(wholePanel), "{\"seen\":120,\"sun\":60,\"vMax\":18.4,\"wMax\":39.6}");
+  CHECK(wholePanel.find(",\"prof\":\"") != std::string::npos);
   CHECK_NUM(gPanelWatch.today().seenSec, 0);
   CHECK_NUM(gSchedules, 1);
   const int solarStateSavesWhole = gSolarStateSaves;
@@ -1880,7 +2022,8 @@ static void sweepFirstPart(const char *title, void (*make)(), const char *alarms
           if (!gNotes.empty()) {
             std::string nextPanel, nextAlarms;
             actedOn(gNotes[0].json, nextPanel, nextAlarms);
-            CHECK_TEXT(nextPanel, "{\"seen\":180,\"sun\":60,\"vMax\":18.4,\"wMax\":39.6}");
+            CHECK_TEXT(withoutProfile(nextPanel), "{\"seen\":180,\"sun\":60,\"vMax\":18.4,\"wMax\":39.6}");
+            CHECK(nextPanel.find(",\"prof\":\"") != std::string::npos);
             CHECK_TEXT(nextAlarms, alarmsWant);
             CHECK(!checkSync());
           }
@@ -1966,6 +2109,175 @@ static void testFirstPartWithoutMemory() {
   // runs out of memory inside it.
   CHECK(all.withoutDay > 0);
 #endif
+}
+
+// The profile of the last 24 hours goes with the panel's day, whole or not at all
+// (appendPanelDayToDaily()), and the half hours run on through a report as they do through the
+// day: a report that does not carry the day does not end them either. Day A has two hours of sun
+// from 16:00 UTC, day B one hour; the clock moves on with the polls, a minute at each.
+static void testProfileOfADayHeldOver() {
+  printf("== the profile in the report that carries a day held over\n");
+  // With all its memory, day A's report has day A's profile: sun from 16:00 to 18:00, and no
+  // sun in the 22 hours after (16:00 to 16:30 lacks the half minute before its first poll's).
+  // The energy counts each half hour with sun whole, at the power that its polls read: the one
+  // from 16:00 for all of its 1800 s, and the one to 18:00 for the 1770 s of its 1800 that had
+  // sun. 7170 s at 39.6 W are 78.9 Wh.
+  wipeFlash();
+  start(1, true);
+  day(kMin, 120);
+  reportPass(true);
+  const std::string kDayA = "{\"seen\":1439,\"sun\":119,\"vMax\":18.4,\"wMax\":39.6,\"wh\":78.9,\"pk\":39.6,"
+                            "\"prof\":\"................................9999............\"}";
+  CHECK_NUM(gNotes.size(), 1);
+  if (!gNotes.empty()) {
+    std::string panel, alarms;
+    actedOn(gNotes[0].json, panel, alarms);
+    CHECK_TEXT(panel, kDayA);
+  }
+  CHECK(!checkSync());
+
+  // The same report with one allocation failing, each in turn.
+  bool triedAgain = false, heldOver = false;
+  for (long k = 0; k < 2000 && !(triedAgain && heldOver); ++k) {
+    wipeFlash();
+    start(1, true);
+    const unsigned long ms = day(kMin, 120);
+    const int writesBefore = gWrites;
+    heapLeft(k, 1);
+    reportPass(true);
+    const long failed = gAlloc.failed;
+    heapLeft(-1);
+    if (failed == 0) {
+      break;  // every allocation of the pass has had its turn
+    }
+    if (gDailyReportGivenUp) {
+      if (triedAgain) {
+        continue;
+      }
+      // Not sent at all, as its first part had no memory before the panel's day: it is tried
+      // again a quarter of an hour later, with the day as it is then, 15 minutes longer, and the
+      // profile of then (the half hours are the same 48 at that time, and the minutes since
+      // 16:00 are in the one that is on, which is not in it).
+      triedAgain = true;
+      CHECK_NUM(gNotes.size(), 0);
+      for (unsigned i = 1; i <= 15; ++i) {
+        poll(ms + (unsigned long)i * kMin, kDarkB, kDarkP, kDarkA);
+        gNow += 60.0;
+      }
+      reportPass(true);
+      CHECK(!gDailyReportGivenUp);
+      CHECK_NUM(gNotes.size(), 1);
+      if (!gNotes.empty()) {
+        std::string panel, alarms;
+        actedOn(gNotes[0].json, panel, alarms);
+        CHECK_TEXT(panel, "{\"seen\":1454,\"sun\":119,\"vMax\":18.4,\"wMax\":39.6,\"wh\":78.9,\"pk\":39.6,"
+                          "\"prof\":\"................................9999............\"}");
+      }
+      CHECK(!checkSync());
+      CHECK_NUM(gPanelWatch.today().seenSec, 0);
+      continue;
+    }
+    CHECK(!gNotes.empty());
+    if (gNotes.empty()) {
+      continue;
+    }
+    checkSync();
+    if (heldOver || gNotes[0].json.find("\"panel\"") != std::string::npos) {
+      continue;
+    }
+    // Sent without the panel's day, which did not fit: the day is held over, and none of the
+    // profile went out either. Nothing is written for the day's end, and the half hours still
+    // hold day A's sun.
+    heldOver = true;
+    CHECK(gNotes[0].json.find("\"wh\"") == std::string::npos);
+    CHECK(gNotes[0].json.find("\"pk\"") == std::string::npos);
+    CHECK(gNotes[0].json.find("\"prof\"") == std::string::npos);
+    CHECK_NUM(logsSaying(kHeldOverLog), 1);
+    CHECK_NUM(gPanelWatch.today().seenSec, 1439 * 60);
+    CHECK_NUM(gWrites, writesBefore);
+    CHECK_NUM(gPanelWatch.slots().sunSec[32], 1770);
+    CHECK_NUM(gPanelWatch.slots().sunSec[33], 1800);
+    CHECK_NUM(gPanelWatch.slots().sunSec[34], 1800);
+    CHECK_NUM(gPanelWatch.slots().sunSec[35], 1770);
+    // Day B, and its report with all its memory: the two days as one, and the profile of the
+    // last 24 hours, which are day B's: sun from 16:00 to 17:00, and none where day A had it
+    // until 18:00. 3570 s of sun at 39.6 W are 39.3 Wh.
+    gNotes.clear();
+    gRequests.clear();
+    day(ms + kMin, 60);
+    reportPass(true);
+    CHECK_NUM(gNotes.size(), 1);
+    if (!gNotes.empty()) {
+      std::string panel, alarms;
+      actedOn(gNotes[0].json, panel, alarms);
+      CHECK_TEXT(panel, "{\"seen\":2879,\"sun\":179,\"vMax\":18.4,\"wMax\":39.6,\"wh\":39.3,\"pk\":39.6,"
+                        "\"prof\":\"................................99..............\"}");
+    }
+    CHECK(!checkSync());
+    CHECK_NUM(gPanelWatch.today().seenSec, 0);
+    CHECK(gPanelDayReportPassed);
+  }
+  CHECK(triedAgain);
+  CHECK(heldOver);
+}
+
+// The profile is of the 24 hours before the report's own time, the "t" that the report takes
+// once for all of its parts and by which the server places the half hours (panelday::heldHalf()),
+// and not of those before the clock as it reads when the profile is made: making the report can
+// take the clock into the next half hour (Copilot's review of 8b6dcd4). Polls a minute apart from
+// 16:00:30 UTC, with sun on the first day until 17:00, dark until 15:00 on the second day and sun
+// from then on, the last poll at 15:59:30. The report is made with the clock a millisecond later
+// at each reading, from 8 starts a millisecond apart, the latest half a millisecond before 16:00,
+// and from one half a millisecond after it. In one of the first 8 at least, the report's time is
+// 15:59 and the clock has passed 16:00 when its first part goes out. A report of 15:59 has the 24
+// hours to 15:30, in which the half hour from 15:30 is the first day's, which no poll covered
+// ('-'). One of 16:00 has the 24 hours to 16:00, in which that half hour is the second day's, with
+// sun, and its energy with it: 71,280 watt-seconds, 19.8 Wh more.
+static void testProfileAtTheReportsTime() {
+  printf("== the profile of the 24 hours before the report's own time\n");
+  const double k1600 = 1796400000.0 + 86400.0;  // 16:00:00 UTC on the second day
+  const std::string kTo1530 = "{\"seen\":1439,\"sun\":119,\"vMax\":18.4,\"wMax\":39.6,\"wh\":59.4,\"pk\":39.6,"
+                              "\"prof\":\"..............................9-99..............\"}";
+  const std::string kTo1600 = "{\"seen\":1439,\"sun\":119,\"vMax\":18.4,\"wMax\":39.6,\"wh\":79.2,\"pk\":39.6,"
+                              "\"prof\":\"..............................9999..............\"}";
+  unsigned at1559 = 0, at1600 = 0, across = 0;
+  for (int k = 0; k <= 8; ++k) {
+    wipeFlash();
+    start(1, true);
+    for (unsigned i = 0; i < 1440; ++i) {
+      const bool sun = i < 60 || i >= 1380;
+      poll(kMin + (unsigned long)i * kMin, sun ? kSunB : kDarkB, sun ? kSunP : kDarkP, sun ? kSunA : kDarkA);
+      gNow += 60.0;
+    }
+    gNow = k < 8 ? k1600 - 0.0005 - 0.001 * k : k1600 + 0.0005;
+    gClockStep = 0.001;
+    reportPass(true);
+    gClockStep = 0.0;
+    CHECK_NUM(gNotes.size(), 1);
+    if (gNotes.empty()) {
+      continue;
+    }
+    TestJsonDocument note;
+    CHECK(!deserializeJson(note, gNotes[0].json));
+    const uint32_t t = note["t"] | 0UL;
+    std::string panel, alarms;
+    actedOn(gNotes[0].json, panel, alarms);
+    if (t == (uint32_t)k1600 - 60U) {
+      ++at1559;
+      CHECK_TEXT(panel, kTo1530);
+      if (gNotes[0].clock >= k1600) {
+        ++across;
+      }
+    } else {
+      CHECK_NUM(t, (uint32_t)k1600);
+      ++at1600;
+      CHECK_TEXT(panel, kTo1600);
+    }
+    CHECK(!checkSync());
+  }
+  CHECK(across > 0);
+  CHECK(at1600 > 0);
+  CHECK_NUM(at1559 + at1600, 9);
 }
 
 // A report whose last part did not ask the Notecard for a sync. Six monitors with long names:
@@ -2364,6 +2676,141 @@ static void testLargestEntryFits() {
   memcpy(gDeviceUID, uidBefore, sizeof(gDeviceUID));
 }
 
+// The first part at its longest, with the panel's profile in it. publishNote() writes a note into
+// a buffer of its own (PUBLISH_NOTE_BUFFER characters), and a longer one into memory from the
+// heap, which can fail. A note that waits in the note buffer for the Notecard is read back a line
+// at a time in NOTE_REPLAY_LINE_MAX characters, with the file's name, the sync's flag, two tabs
+// and the line's end, and a longer line is skipped. The first part has no limit of its own: the
+// monitors that do not fit beside its block go to the parts after it. So the part must fit both,
+// with every text at its full length (in quotes, written as two characters each, where the text
+// can hold any character), the numbers written long, all eight monitors with both alarms latched,
+// the charger's faults and alarms all on, and the panel's day (its use too) and profile at their
+// longest. Both
+// blocks that a charger can have are tried, the one of a link that answers and the one of a link
+// that is down, with the numbers of testLargestEntryFits() and the Vin divider's reading among
+// them.
+static void testLargestFirstPartFits() {
+  printf("== the longest first part of a daily report, with the panel's profile\n");
+  char uidBefore[sizeof(gDeviceUID)];
+  memcpy(uidBefore, gDeviceUID, sizeof(gDeviceUID));
+  memset(gDeviceUID, '"', sizeof(gDeviceUID) - 1);
+  gDeviceUID[sizeof(gDeviceUID) - 1] = '\0';
+  char errorText[SOLAR_ERROR_TEXT_ROOM];
+  memset(errorText, '"', sizeof(errorText) - 1);
+  errorText[sizeof(errorText) - 1] = '\0';
+  static const float kLong[] = {-1234567.9f, -0.12f, 3.0e38f, -1.234568e30f, 16777215.0f};
+  // The divider's reading goes into the report as it is read, without roundTo(), and is taken from
+  // 0.5 V up (getEffectiveBatteryVoltage()).
+  static const float kVin[] = {1234567.9f, 0.5123457f, 3.0e38f, 1.234568e30f, 16777215.0f};
+  size_t largest = 0;
+  std::string largestText;
+  unsigned tried = 0;
+  for (int up = 0; up <= 1; ++up) {
+    for (const float value : kLong) {
+      for (const float vin : kVin) {
+        wipeFlash();
+        start(MAX_MONITORS, false);  // no monitor in the report: its first part is alone, "m" false
+        memset(gConfig.siteName, '"', sizeof(gConfig.siteName) - 1);
+        gConfig.siteName[sizeof(gConfig.siteName) - 1] = '\0';
+        for (uint8_t i = 0; i < MAX_MONITORS; ++i) {
+          gConfig.monitors[i].sensorIndex = (uint8_t)(248 + i);
+          gMonitorState[i].highAlarmLatched = true;
+          gMonitorState[i].lowAlarmLatched = true;
+        }
+        batteryMonitorOn();
+        vinMonitorOn();
+        gVinVoltage = vin;
+        // The lowest power state, entered as long ago as the Opta's millis() counts.
+        gPowerState = POWER_STATE_CRITICAL_HIBERNATE;
+        gEffectiveBatteryVoltage = value;
+        gMillis = 0xFFFFFFFFUL;
+        gPowerStateChangeMillis = 1;
+        gSignalBars = 127;
+        gSignalRssi = gSignalRsrp = gSignalRsrq = -32768;
+        memset(gSignalRat, '"', sizeof(gSignalRat) - 1);
+        gSignalRat[sizeof(gSignalRat) - 1] = '\0';
+        // The charger: every count at the most it holds, and every reading at `value`. With a
+        // link that answers and a battery's voltage of 0.1 V or less, the divider's is the one
+        // the report gives.
+        sErrCount = sErrTo = sErrCrc = sErrIda = sErrIfu = sErrOth = 0xFFFFFFFFUL;
+        sErrText = errorText;
+        sErrAddress = sErrMs = 0xFFFF;
+        sErrImplausible = true;
+        sFaultText = SOLAR_ALL_FAULTS;
+        sAlarmText = SOLAR_ALL_ALARMS;
+        SolarData &d = gSolarManager._data;
+        d.communicationOk = up != 0;
+        d.batteryVoltage = d.arrayVoltage = d.chargeCurrent = value;
+        d.batteryVoltageMinDaily = d.batteryVoltageMaxDaily = fabsf(value);
+        d.hasFault = d.hasAlarm = true;
+        d.consecutiveErrors = 255;
+        d.firstReadMillis = 1;
+        // The panel's day and profile at their longest (the header's testSizes() and
+        // testProfileSizes()), with the alarm for the dark on and the half hours turned to now.
+        // The day's use is the most that is told with a tenth: 479999.9 Wh.
+        panelday::State s;
+        memset(&s, 0, sizeof(s));
+        s.day.seenSec = s.day.sunSec = 0xFFFFFFFFUL;
+        s.day.useSec = 0xFFFFFFFFUL;
+        s.day.useWattSec = 479999.9f * 3600.0f;
+        s.day.panelMaxV = 199.94f;
+        s.day.bestW = 19999.9f;
+        s.darkSec = 0xFFFFFFFFUL;
+        s.alert = true;
+        for (uint8_t i = 0; i < panelday::SLOTS; ++i) {
+          s.slots.seenSec[i] = s.slots.sunSec[i] = 1800;
+          s.slots.wattSec[i] =
+              i == 0 ? 12345.6f * 1800.0f : (float)((123456.7 * 3600.0 - 12345.6 * 1800.0) / 47.0);
+        }
+        s.slots.hand = (uint32_t)gNow / panelday::SLOT_SEC;
+        gPanelWatch.restore(s);
+        sendDailyReport();
+        ++tried;
+        CHECK(!gDailyReportGivenUp && !gPanelDayHeldOver);
+        CHECK_NUM(gNotes.size(), 1);
+        if (gNotes.size() != 1) {
+          continue;
+        }
+        const std::string &json = gNotes[0].json;
+        CHECK(gNotes[0].file == DAILY_FILE && gNotes[0].sync);
+        CHECK(json.find(",\"wMax\":19999.9,\"use\":479999.9,\"dark\":65535,\"wh\":123456.7,\"pk\":12345.6,\"prof\":\"9" +
+                        std::string(47, '4') + "\"}},") != std::string::npos);
+        CHECK(json.find("\"p\":0,\"m\":false,") != std::string::npos);
+        CHECK(json.find("\"sensors\":[],\"_sv\"") != std::string::npos);
+        if (json.size() > largest) {
+          largest = json.size();
+          largestText = json;
+        }
+      }
+    }
+  }
+  memcpy(gDeviceUID, uidBefore, sizeof(gDeviceUID));
+  const std::string line = std::string(DAILY_FILE) + "\t1\t" + largestText + "\n";
+  printf("  %u first parts tried; the longest has %u characters (%u without the profile), and its line in\n"
+         "  the note buffer %u:\n     %s\n",
+         tried, (unsigned)largest, (unsigned)withoutProfile(largestText).size(), (unsigned)line.size(),
+         largestText.c_str());
+  CHECK_NUM(tried, 2 * 5 * 5);
+  // It is the block of a link that answers, with the faults' and the alarms' texts. Every text is
+  // there at its full length: 47 quotes of the device's id, 31 of the site's name and 7 of the
+  // radio's technology, two characters each.
+  CHECK(largestText.find(std::string("\"faults\":\"") + SOLAR_ALL_FAULTS + "\",\"alarms\":\"" + SOLAR_ALL_ALARMS +
+                         "\",\"panel\":{") != std::string::npos);
+  CHECK_NUM(countText(largestText, "\\\""), 47 + 31 + 7);
+  CHECK_NUM(countText(largestText, "{\"k\":"), MAX_MONITORS);
+  // The profile at its longest, after a comma: 84 characters (testProfileSizes()).
+  CHECK_NUM(largestText.size() - withoutProfile(largestText).size(), 1 + 84);
+  // The use adds 15 characters to the 1439 that the longest part had without it (",\"use\":" and
+  // 479999.9).
+  CHECK_NUM(largest, 1454);
+  CHECK_NUM(line.size(), 1466);
+  // publishNote() takes memory from the heap for a note of PUBLISH_NOTE_BUFFER characters or more.
+  CHECK(largest < PUBLISH_NOTE_BUFFER);
+  // fgets() reads at most NOTE_REPLAY_LINE_MAX - 1 characters of a line, and a line that does not
+  // end in them is skipped.
+  CHECK(line.size() <= NOTE_REPLAY_LINE_MAX - 1);
+}
+
 // One minute of loop(): a poll, and the pass that looks whether a report is due (duePass(), which
 // is loop()'s own rules and what follows them).
 static unsigned long gMinuteMs = 0;
@@ -2447,11 +2894,13 @@ static void testReportTriedAgain() {
   if (gNotes.size() == 1) {
     CHECK_TEXT(gNotes[0].file, DAILY_FILE);
     CHECK(gNotes[0].sync);
-    // The report of 17:30, with the panel's 89 minutes and the list of alarms.
+    // The report of 17:30, with the panel's 89 minutes and the list of alarms. Its energy counts
+    // the three half hours of sun whole, at the power that their polls read: 59.4 Wh.
     CHECK_TEXT(gNotes[0].json,
                "{\"c\":\"dev:860000000000001\",\"s\":\"Silas\",\"t\":1796405400,\"p\":0,\"m\":false,\"v\":13.2,\"vs\":\"mppt\","
                "\"solar\":{\"commOk\":1,\"scInit\":1,\"bv\":13.2,\"av\":18.4,\"ic\":3,\"bvMin\":13.2,\"bvMax\":13.2,"
-               "\"panel\":{\"seen\":89,\"sun\":89,\"vMax\":18.4,\"wMax\":39.6}},"
+               "\"panel\":{\"seen\":89,\"sun\":89,\"vMax\":18.4,\"wMax\":39.6,\"wh\":59.4,\"pk\":39.6,"
+               "\"prof\":\"--------------------------------999-------------\"}},"
                "\"sig\":{\"bars\":3,\"rssi\":-71,\"rsrp\":-99,\"rsrq\":-11,\"rat\":\"lte\"},"
                "\"alarms\":[{\"k\":1,\"hi\":true,\"lo\":false}],"
                "\"sensors\":[{\"n\":\"Tank 1\",\"k\":1,\"ot\":\"tank\",\"st\":\"analog\",\"vt\":2.5,\"lvl\":40,\"cap\":96,\"t\":1796399880}],"
@@ -3228,6 +3677,7 @@ int main() {
   testNoMonitors();
   testMonitorsNotDaily();
   testOneMonitor();
+  testUseInTheReport();
   testDarkNoMonitors();
   testNoSolarBlock();
   testNothingOfTheDay();
@@ -3237,9 +3687,12 @@ int main() {
   testDayRangeStartsOver();
   testBatteryDayAfterReport();
   testFirstPartWithoutMemory();
+  testProfileOfADayHeldOver();
+  testProfileAtTheReportsTime();
   testSyncWhenTheLastIsLeftOut();
   testEntryWithoutASlot();
   testLargestEntryFits();
+  testLargestFirstPartFits();
   testReportTriedAgain();
   testReportGivenUpForTheDay();
   testChargerOnlyIsConfigured();

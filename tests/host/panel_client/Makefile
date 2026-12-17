@@ -13,14 +13,21 @@
 #                   does not open or read at a start, a look at the folder that fails, the answer
 #                   LittleFS can give right after a file call that failed, a copy only in its .tmp,
 #                   writes that fail), the alarm notes (no memory to make one, one told late, one
-#                   owed across a restart), the firmware update's write, and 36,000 random histories
+#                   owed across a restart), the firmware update's write, the half hours of the
+#                   day's profile (the half hour of each poll's read, the hours after the polls
+#                   stopped when the charger's link went down, the half hour that is on at the
+#                   daily report), the LOAD current and the day's use (a poll that did not read the
+#                   current gives none; the use in the daily report and in the flash copy, a copy
+#                   from before the use, the copy at its longest), and 36,000 random histories
 #                   held against the rule for how far apart the polls come.
 #   daily_harness   the daily report whole (sendDailyReport() with what it calls, the rule in
 #                   loop() by which a report is due, the battery's sampling after a report, the
 #                   solar reader's daily low and high, the config update's block for the Vin
 #                   divider): a client with no monitor in the report, a first part that runs out of
 #                   memory at each allocation in turn, the report's nine tries and the day it is
-#                   given up, the panel's day held over, and the alarm summary that it carries.
+#                   given up, the panel's day held over, the profile of the 24 hours before the
+#                   report's own time (also when the clock passes into the next half hour while
+#                   the report is made), and the alarm summary that it carries.
 # The scripts find each piece by a marker that has to be there exactly once, so a change to the
 # sketch that renames or moves a lifted piece stops the build with its name instead of testing
 # something else: bring the script up to date. A lifted piece that begins to use another name of

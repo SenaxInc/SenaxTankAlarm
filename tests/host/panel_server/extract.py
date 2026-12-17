@@ -4,9 +4,10 @@
     extract.py <repo> <out file>
 
 Whole functions by name, the per-client record, the table of panels, and the parts of loop(),
-enableDfuMode(), handleAlarm(), handleDaily(), removeClientData(), sendDailyEmail() and the site
-page's JSON that the panel work touches, each wrapped in a function of its own. Every marker must be found exactly once, so a change to the
-sketch that moves one stops the build instead of testing something else.
+enableDfuMode(), handleAlarm(), handleDaily(), removeClientData(), sendDailyEmail(), the site
+page's JSON and handleConfigPost() (its answer to settings too large to keep) that the panel work
+touches, each wrapped in a function of its own. Every marker must be found exactly once, so a
+change to the sketch that moves one stops the build instead of testing something else.
 """
 import functools, os, re, sys
 # The reading of what is code (../tools/lift_from_sketch.py).
@@ -77,16 +78,26 @@ assert 'panelday::' not in re.sub(r'//[^\n]*', '', parts[0]), 'the client metada
 parts.append(between('struct PanelClient {\n', 'static panelday::Arrivals gPanelWaiting;\n', True))
 assert parts[-1].count('static uint8_t gPanelClientCount = 0;\n') == 1
 # The panel's globals, whole: the file's state, its tries, and the alert emails' retry and turn.
-# (up to the end of the line that begins the turn, whatever it sets the retry to: the harness tests
+# (up to the end of the lines that hold the turn, whatever they set the retry to: the harness tests
 # the time)
 assert s.count('static bool gPanelDaysDirty = false;\n') == 1 and s.count('\nstatic uint8_t gPanelAlertFirst = 0;\n') == 1
 _i = s.index('static bool gPanelDaysDirty = false;\n')
-parts.append(s[_i:s.index('\nstatic uint8_t gPanelAlertFirst = 0;\n', _i) + len('\nstatic uint8_t gPanelAlertFirst = 0;\n')])
+_j = s.index('\nstatic uint8_t gPanelAlertFirst = 0;\n', _i) + len('\nstatic uint8_t gPanelAlertFirst = 0;\n')
+# The turn's kind of email, which follows the turn's client. A sketch from before the turn went by
+# emails (to run the cases on it that are new with that) has none: a stand-in that it never reads.
+KIND_TURN = 'static uint8_t gPanelAlertFirstKind = 0;\n'
+if s.startswith(KIND_TURN, _j):
+    parts.append(s[_i:_j + len(KIND_TURN)])
+else:
+    assert s.count('gPanelAlertFirstKind') == 0
+    parts.append(s[_i:_j] + KIND_TURN)
 for name in ['gPanelDaysTryMillis', 'PANEL_DAYS_RETRY_MS', 'gPanelDaysTaken', 'gPanelDaysLoadTries', 'gPanelDaysLoadMillis',
              'PANEL_DAYS_LOAD_TRIES', 'gPanelAlertRefused', 'gPanelAlertRefusedMillis', 'PANEL_ALERT_RETRY_MS',
              'gPanelDaysLackUntil']:
     assert name in parts[-1], name
 parts.append(between('#ifndef PANEL_DAYS_PATH\n', '#endif\n', True))
+# The file of panel estimates (PR 348), beside it.
+parts.append(between('#ifndef PANEL_ESTIMATES_PATH\n', '#endif\n', True))
 # The stored files (PR 344, on master since 2026-12-13): the paths its table names, the table with
 # the file of panel days in it, what each load found, and the functions that a load, a save and the
 # contacts' reader go through. The table is lifted whole, so a file added to it is built here too.
@@ -97,6 +108,7 @@ for name in ['SENSOR_REGISTRY_PATH', 'CLIENT_METADATA_CACHE_PATH', 'CLIENT_CONFI
     parts.append('#define %s %s\n' % (name, found[0]))
 stores = between('enum ServerStoreId : uint8_t {\n', '#define STORE_RETRY_INTERVAL_MS 60000UL\n', True)
 assert LOOSE or stores.count('{ "/fs" PANEL_DAYS_PATH,            "panel days",            0UL,     true  }') == 1
+assert LOOSE or stores.count('{ "/fs" PANEL_ESTIMATES_PATH,       "panel estimates",       0UL,     true  }') == 1
 parts.append(stores)
 parts.append('static void storeNoteLoad(uint8_t store, TankAlarmStored found);\n'
              'static bool storeMaySave(uint8_t store);\n'
@@ -115,13 +127,16 @@ parts.append(function('posix_no_such_file'))
 parts.append(between('static uint8_t sendEmailAlert(const char *subject, const char *message, const char *alarmId = nullptr,\n',
                      'bool *failed = nullptr, const char *messageId = nullptr);\n', True))
 parts.append(between('#ifndef MAX_EMAIL_ALERT_RECIPIENTS\n', '#endif\n', True))
+# The kinds of alert email a panel can owe, in the order they are tried, with what each tells of.
+parts.append(between('static const uint8_t kPanelAlertOwed[PANEL_ALERT_KINDS] = {\n',
+                     '"sendOwedPanelAlerts() writes both kinds of email into one buffer");\n', True))
 for name in ['isValidClientUid', 'findClientMetadata', 'findOrCreateClientMetadata', 'findPanelClient',
-             'findOrCreatePanelClient', 'removePanelClient', 'panelSiteName', 'notePanelDay', 'holdPanelArrival',
+             'findOrCreatePanelClient', 'panelEstimateGone', 'notePanelEstimateGone', 'removePanelClient',
+             'panelSiteName', 'panelSettingsFor',
+             'panelOffsetMinutes', 'notePanelDay', 'holdPanelArrival',
              'takePanelArrival', 'sendOwedPanelAlerts',
              'learnServerUid', 'retryOwedPanelAlerts', 'notePanelAlarm', 'panelSaidOtherwiseSince',
-             'addPanelsToDailyEmail',
-             'savePanelDays',
-             'savePanelDaysIfDirty',
+             'addPanelsToDailyEmail', 'savePanelDays', 'savePanelDaysIfDirty',
              'readPanelDays', 'settlePanelDays', 'loadPanelDays', 'retryPanelDaysLoad', 'storeNoteLoad', 'storeMaySave',
              'loadStoreJson', 'readContactsConfig', 'loadContactsConfig',
              'emailListHas', 'addToEmailList', 'sendEmailAlert', 'addPanelStatus', 'addPanelsToClientList',
@@ -131,8 +146,23 @@ for name in ['isValidClientUid', 'findClientMetadata', 'findOrCreateClientMetada
              # number of monitors, when it was heard; and noteClientHeard(), which
              # handleAlarm()'s system alarms call since that PR.
              'addClientMetadataFields', 'configuredMonitorCount', 'addConfigOnlyClientFields',
-             'noteClientHeard']:
+             'noteClientHeard',
+             # The panel estimates (PR 348), whole.
+             'unlinkPanelClient', 'foldPanelEstimates', 'notePanelEstimateInputs', 'notePanelEstimateInputsDue',
+             'notePanelEstimateConfig', 'addPanelEstimateStatus', 'savePanelEstimates', 'savePanelEstimatesIfDue',
+             'readPanelEstimates', 'settlePanelEstimates', 'loadPanelEstimates', 'retryPanelEstimatesLoad',
+             'takeUpRestoredPanelEstimates']:
     parts.append(function(name))
+
+# The answer to a client's settings that are too large to keep (handleConfigPost()), with the
+# kinds of outcome of their dispatch and the size that the answer's words give.
+parts.append(between('enum class ConfigDispatchStatus {\n', '};\n', True))
+parts.append(between('#define CLIENT_CONFIG_SNAPSHOT_PAYLOAD_MAX ', '\n', True))
+too_large = between('      if (status == ConfigDispatchStatus::PayloadTooLarge) {\n', '        return;\n      }\n',
+                    True)
+assert LOOSE or 'respondStatus(client, 413,' in too_large
+parts.append('static void answerConfigDispatch(EthernetClient &client, ConfigDispatchStatus status) {\n' + too_large +
+             '}\n')
 
 # The start asks the Notecard for the server's device UID through learnServerUid(), the function
 # that sendOwedPanelAlerts() asks again with while the server has none: before the watchdog is
@@ -149,12 +179,23 @@ assert LOOSE or re.findall(r'\bloadPanelDays\(', code_of(s[_i:body_end(_i)])) ==
 stale_end = '    checkStaleClients();\n  }\n'
 assert s.count(stale_end) == 1, s.count(stale_end)
 _i = s.index(stale_end) + len(stale_end)
-passes = s[_i:s.index('  if (gConfigDirty) {\n', _i)]
+_end = s.index('  if (gConfigDirty) {\n', _i)
+# The passes of the panel estimates (PR 348) follow those of the panel days in that stretch: they
+# begin on the line after retryOwedPanelAlerts().
+_owed = '  retryOwedPanelAlerts();\n'
+assert s.count(_owed, _i, _end) == 1, s.count(_owed, _i, _end)
+_mid = s.index(_owed, _i, _end) + len(_owed)
+passes = s[_i:_mid]
 assert LOOSE or code_of(passes) == ('  retryPanelDaysLoad();\n'
                                     '  savePanelDaysIfDirty(false);\n'
                                     '  retryOwedPanelAlerts();\n'), passes
 assert s.index('\nvoid loop() {') < s.index(passes)
 parts.append('static void loopPanels() {\n' + passes + '}\n')
+est_passes = s[_mid:_end]
+assert LOOSE or code_of(est_passes) == ('  retryPanelEstimatesLoad();\n'
+                                        '  notePanelEstimateInputsDue();\n'
+                                        '  savePanelEstimatesIfDue(false);\n'), est_passes
+parts.append('static void loopEstimates() {\n' + est_passes + '}\n')
 # enableDfuMode(): a last try at the file, then its write, before the firmware update restarts.
 # (the lines between the save before them and the update itself)
 dfu_fn = function('enableDfuMode')
@@ -168,7 +209,8 @@ assert LOOSE or code_of(dfu) == ('  if (!gPanelDaysTaken) {\n'
                                  '      settlePanelDays();\n'
                                  '    }\n'
                                  '  }\n'
-                                 '  savePanelDaysIfDirty(true);\n'), dfu
+                                 '  savePanelDaysIfDirty(true);\n'
+                                 '  savePanelEstimatesIfDue(true);\n'), dfu
 parts.append('static void dfuPanels() {\n' + dfu + '}\n')
 
 # handleAlarm(): the system alarms, up to where the sensor alarms begin.

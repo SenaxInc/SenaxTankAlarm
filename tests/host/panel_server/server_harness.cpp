@@ -19,6 +19,8 @@
 #include <algorithm>
 #include <functional>
 #include <initializer_list>
+#include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -117,6 +119,7 @@ struct Email {
   std::string fileThen;  // the file of panel days as it was when the email was sent
   std::string to;
   std::string id;         // the message id, by which the bridge tells a second try of the note
+  size_t bodyLength = 0;    // of its JSON, as sendEmailAlert() wrote it
   bool idInBody = false;  // whether the body has an "id" at all (null or not)
 };
 static std::vector<Email> gEmails;
@@ -200,6 +203,9 @@ struct J {
 enum CardReply { CARD_OK, CARD_ERR, CARD_SILENT, CARD_LOST };
 static std::vector<CardReply> gCardReplies;  // for the next requests, in order; CARD_OK after them
 static std::string gCardRefusing;  // a note whose body has this text is refused (CARD_ERR), always
+// The message of each email note that the Notecard was asked to add, whether it took it or not:
+// one that it refuses is asked for twice in a row (the email alert's own two tries).
+static std::vector<std::string> gEmailTries;
 static int gCardRequests = 0;
 static int gNewRequestsToFail = 0;
 static int gParsesToFail = 0;
@@ -264,6 +270,12 @@ struct NotecardStub {
   }
   // The request is the Notecard's from here, whatever becomes of it.
   J *requestAndResponse(J *req) {
+    if (req->file == "email.qo" && req->body != nullptr) {
+      PlainJsonDocument tried;  // the harness's own memory, not the lifted code's
+      if (deserializeJson(tried, req->body->text) == DeserializationError::Ok) {
+        gEmailTries.push_back(tried["message"] | "");
+      }
+    }
     CardReply reply = CARD_OK;
     if (!gCardRefusing.empty() && req->body != nullptr && req->body->text.find(gCardRefusing) != std::string::npos) {
       reply = CARD_ERR;
@@ -288,6 +300,7 @@ struct NotecardStub {
         email.fileThen = fileText();
         email.to = note["to"] | "";
         email.id = note["id"] | "";
+        email.bodyLength = req->body->text.size();
         email.idInBody = req->body->text.find("\"id\":") != std::string::npos;
         gEmails.push_back(email);
       }
@@ -316,11 +329,12 @@ struct NotecardStub {
 static NotecardStub notecard;
 
 // The fields that the client list reads (sendClientDataJson()), with their types; the payload is
-// shorter here than the sketch's.
+// shorter here than the sketch's (4096). panelSettingsFor() reads the panel's label and the
+// battery's figures out of it.
 struct ClientConfigSnapshot {
   char uid[48];
   char site[32];
-  char payload[64];
+  char payload[512];
   bool pendingDispatch;
   char configVersion[16];
   double lastAckEpoch;
@@ -336,6 +350,13 @@ static ClientConfigSnapshot *findClientConfigSnapshot(const char *clientUid) {
   }
   return nullptr;
 }
+// The server's settings, as far as the panel's code reads them: the time zone of the daily
+// email, which panelOffsetMinutes() gives the shaded hours on.
+struct ServerConfigStandIn {
+  int16_t dailyTzOffsetMinutes;
+  bool dailyDstEnabled;
+};
+static ServerConfigStandIn gConfig = {0, false};
 struct SensorRecord {
   char clientUid[48];
   char site[32];
@@ -369,6 +390,11 @@ static int gMbedFsObject = 0;
 static int *mbedFS = &gMbedFsObject;
 static int gWritesToFail = 0;
 static int gWrites = 0;
+// The file of panel estimates (PR 348) is counted apart, so that gWrites and gWritesToFail stay
+// the panel days' (and the other files'), as the cases before the estimates count them.
+static const char *const kEstimatesFile = "/fs/panel_estimates.ndjson";
+static int gEstimateWritesToFail = 0;
+static int gEstimateWrites = 0;
 static std::string hostPath(const char *path) {
   if (strncmp(path, "/fs/", 4) != 0) {
     printf("path outside /fs: %s\n", path);
@@ -435,7 +461,43 @@ static int oddClose(void *cookie) {
   delete f;
   return result;
 }
+// The file of panel estimates and its .tmp (PR 348) are opened and looked at with counters and
+// faults of their own, so that those above stay the panel days' (and the contacts'), as the cases
+// before the estimates count them.
+static bool isEstimatesPath(const char *path) {
+  const size_t n = strlen(kEstimatesFile);
+  return strncmp(path, kEstimatesFile, n) == 0 && (path[n] == '\0' || strcmp(path + n, ".tmp") == 0);
+}
+static int gEstimateOpens = 0;          // calls of fopen() for it
+static int gEstimateOpensToFail = 0;    // the next so many fail ...
+static int gEstimateOpenErrno = EIO;    // ... and leave this in errno
+static int gEstimateReadsToFail = 0;    // the next so many of its opens give a read error ...
+static long gEstimateReadFailAfter = 0; // ... after this many bytes
+static int gEstimateStats = 0;          // calls of stat() for it
+static int gEstimateStatErrno = -1;     // -1: it looks at the folder; otherwise it fails with this in errno
+static FILE *estimatesFopen(const char *path, const char *mode) {
+  ++gEstimateOpens;
+  if (gEstimateOpensToFail > 0) {
+    --gEstimateOpensToFail;
+    errno = gEstimateOpenErrno;
+    return nullptr;
+  }
+  FILE *real = fopen(hostPath(path).c_str(), mode);
+  if (!real) return nullptr;
+  ++gOpenFiles;
+  if (gEstimateReadsToFail == 0) return real;
+  --gEstimateReadsToFail;
+  OddFile *odd = new OddFile{real, gEstimateReadFailAfter, -1, -1, 0, 0};
+  cookie_io_functions_t io = {oddRead, nullptr, oddSeek, oddClose};
+  FILE *fp = fopencookie(odd, "r", io);
+  if (!fp) {
+    printf("no stream for %s\n", path);
+    exit(2);
+  }
+  return fp;
+}
 static FILE *harnessFopen(const char *path, const char *mode) {
+  if (isEstimatesPath(path)) return estimatesFopen(path, mode);
   ++gOpens;
   if (gOpensToFail > 0) {
     --gOpensToFail;
@@ -468,6 +530,14 @@ static int harnessFclose(FILE *fp) {
 static int gStats = 0;       // calls of it
 static int gStatErrno = -1;  // -1: it looks at the folder; otherwise it fails and leaves this in errno (0: errno stays as it was)
 static int harnessStat(const char *path, struct stat *st) {
+  if (isEstimatesPath(path)) {
+    ++gEstimateStats;
+    if (gEstimateStatErrno >= 0) {
+      errno = gEstimateStatErrno;
+      return -1;
+    }
+    return stat(hostPath(path).c_str(), st);
+  }
   ++gStats;
   if (gStatErrno >= 0) {
     if (gStatErrno != 0) errno = gStatErrno;
@@ -486,6 +556,11 @@ static void noFaults() {
   gSeekFails = -1;
   gSizeLie = 0;
   gStatErrno = -1;
+  gEstimateOpensToFail = 0;
+  gEstimateOpenErrno = EIO;
+  gEstimateReadsToFail = 0;
+  gEstimateReadFailAfter = 0;
+  gEstimateStatErrno = -1;
 }
 // malloc() in the lifted code: the next gMallocsToFail calls give nothing.
 static int gMallocsToFail = 0;
@@ -514,9 +589,12 @@ static bool posix_file_exists(const char *path) {
 static void posix_log_error(const char *op, const char *path) { gSerial += std::string("posix error ") + op + " " + path + "\n"; }
 // As the sketch's: to a .tmp, which then takes the file's place.
 static bool posix_write_file(const char *path, const char *data, size_t len) {
-  ++gWrites;
-  if (gWritesToFail > 0) {
-    --gWritesToFail;
+  const bool estimates = strcmp(path, kEstimatesFile) == 0;
+  int &writes = estimates ? gEstimateWrites : gWrites;
+  int &toFail = estimates ? gEstimateWritesToFail : gWritesToFail;
+  ++writes;
+  if (toFail > 0) {
+    --toFail;
     return false;
   }
   const std::string target = hostPath(path);
@@ -644,8 +722,34 @@ static void storesAtStart() {
   }
 }
 
+// What a start knows of the panel estimates (PR 348): nothing taken up, nothing to write, no client
+// removed while their file waits.
+static void estimatesAtStart() {
+  gPanelEstimatesGoneCount = 0;
+  memset(gPanelEstimatesGone, 0, sizeof(gPanelEstimatesGone));
+  gPanelEstimatesDirty = false;
+  gPanelEstimatesFailed = false;
+  gPanelEstimatesSaveSoon = false;
+  gPanelEstimatesTaken = false;
+  gPanelEstimatesRestored = false;
+  gPanelEstimatesLoadTries = 0;
+  gPanelEstimatesLoadMillis = 0;
+  gPanelEstimatesTryMillis = 0;
+  gPanelEstimatesFileT = 0;
+  gPanelEstimateInputsRefused = false;
+  gPanelEstimateInputsRefusedMillis = 0;
+}
+// The file of estimates and those beside it, gone.
+static void removeEstimatesFiles() {
+  for (const char *end : {"", ".tmp", ".unread", ".bad"}) {
+    remove((hostPath(kEstimatesFile) + end).c_str());
+  }
+}
+
 // The server as it is after a start with empty flash.
 static void freshServer() {
+  removeEstimatesFiles();
+  estimatesAtStart();
   remove(hostPath(kDaysFile).c_str());
   remove((hostPath(kDaysFile) + ".tmp").c_str());
   memset(gClientMetadata, 0, sizeof(gClientMetadata));
@@ -675,6 +779,7 @@ static void freshServer() {
   gNotecardAvailable = true;
   gCardReplies.clear();
   gCardRefusing.clear();
+  gEmailTries.clear();
   gCardRequests = 0;
   strcpy(gServerUid, kServerUid);
   gHubDevice = kServerUid;
@@ -692,17 +797,24 @@ static void freshServer() {
   gPanelAlertRefused = false;
   gPanelAlertRefusedMillis = 0;
   gPanelAlertFirst = 0;
+  gPanelAlertFirstKind = 0;
   gWritesToFail = 0;
   gWrites = 0;
+  gEstimateWritesToFail = 0;
+  gEstimateWrites = 0;
   gMallocsToFail = 0;
   gMallocs = 0;
   noFaults();
   gOpens = 0;
   gStats = 0;
+  gEstimateOpens = 0;
+  gEstimateStats = 0;
   sensorAlarms = 0;
   gFirmwareNotes = 0;
   mbedFS = &gMbedFsObject;
   heapLeft(-1);
+  heapRefusesSizes(0, 0);
+  gConfig = {0, false};
   storesAtStart();
   gRenames = 0;
   gRenamesToFail = 0;
@@ -716,6 +828,7 @@ static void freshServer() {
 // The server loses what RAM held: the files stay. The metadata cache, which is not part of this
 // harness, is stood in for by the ids it would hold. The table of panels takes nothing from it.
 static void loseRam(const std::vector<std::string> &cachedClients) {
+  estimatesAtStart();
   memset(gClientMetadata, 0, sizeof(gClientMetadata));
   gClientMetadataCount = 0;
   memset(gPanelClients, 0, sizeof(gPanelClients));
@@ -731,6 +844,7 @@ static void loseRam(const std::vector<std::string> &cachedClients) {
   gPanelAlertRefused = false;
   gPanelAlertRefusedMillis = 0;
   gPanelAlertFirst = 0;
+  gPanelAlertFirstKind = 0;
   gNotecardAvailable = true;
   gMillis = 1000;  // millis() starts over with the server
   gClientMetadataDirty = false;
@@ -873,6 +987,9 @@ static bool storeLogHas(const char *needle, const char *level) {
   }
   return false;
 }
+// Whether the next pass of the owed emails begins with the email of the kind `kind` (as in
+// kPanelAlertOwed[]: 0 for dropping out) of the client in the place `client` of the table.
+static bool turnAt(uint8_t client, uint8_t kind) { return gPanelAlertFirst == client && gPanelAlertFirstKind == kind; }
 static const panelday::ClientPanel &panelOf(const char *uid) {
   static panelday::ClientPanel none;
   const PanelClient *held = findPanelClient(uid);
@@ -881,9 +998,13 @@ static const panelday::ClientPanel &panelOf(const char *uid) {
 // The hash of a report that the tests give notePanelDay() when they call it themselves, where
 // handleDaily() gives the hash of the report's body: none of their reports reaches the server twice.
 static const uint32_t kDirectReport = 0;
+// And whether the day ends at its report's own time, which the tests' days do: they keep their
+// profiles (testNoProfileAtTheNotesTime()).
+static const bool kOwnTime = true;
 // The day that a report of dailyReport() carries, as the server keeps it.
 static panelday::DayMark dayMark(uint32_t end, unsigned sunMin, unsigned seenMin = 1440) {
   panelday::DayMark mark;
+  memset(&mark, 0, sizeof(mark));  // no profile
   mark.end = end;
   mark.seenMin = (uint16_t)seenMin;
   mark.sunMin = (uint16_t)sunMin;
@@ -929,7 +1050,8 @@ static void testDarkAlarm() {
   CHECK(panelOf(kSilas).darkHours == 26 && panelOf(kSilas).saidAt == 1796371200UL);
   CHECK(panelOf(kSilas).status() == panelday::STATUS_NO_SUN);
   CHECK(!gPanelDaysDirty);
-  CHECK_TEXT(fileText(), "{\"c\":\"dev:860000000000001\",\"pd\":[1,0,26,1796371200,0,0]}\n");
+  CHECK_TEXT(fileText(),
+             "{\"c\":\"dev:860000000000001\",\"pd\":[2,0,26,1796371200,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}\n");
   CHECK(logHas("Solar panel of dev:860000000000001: no steady sun for 26 h (it read 0.3 V at most)", "warn"));
   CHECK_TEXT(pageJson(kSilas), "{\"pan\":{\"st\":\"noSun\",\"at\":1796371200,\"h\":26}}");
   CHECK_TEXT(emailLines(1796371290.0),
@@ -970,7 +1092,7 @@ static void testDarkAlarm() {
   CHECK(panelOf(kSilas).darkHours == 0 && panelOf(kSilas).saidAt == 1796562000UL);
   CHECK(panelOf(kSilas).status() == panelday::STATUS_NONE);
   CHECK(logHas("Solar panel of dev:860000000000001: sun again after 79 h", "info"));
-  CHECK_TEXT(fileText(), "{\"c\":\"dev:860000000000001\",\"pd\":[1,0,0,1796562000,0,0]}\n");
+  CHECK_TEXT(fileText(), "{\"c\":\"dev:860000000000001\",\"pd\":[2,0,0,1796562000,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}\n");
   CHECK_TEXT(pageJson(kSilas), "{\"pan\":{\"st\":\"none\",\"at\":1796562000}}");
   CHECK_TEXT(emailLines(gNow), "null");
 }
@@ -1572,7 +1694,7 @@ static void testAlarmWithoutText() {
             1796371260.0);
   CHECK(gSms.empty() && gEmails.empty());
   CHECK(panelOf(kSilas).darkHours == 26);
-  CHECK(fileText().find("\"pd\":[1,0,26,1796371200,0,0]") != std::string::npos);
+  CHECK(fileText().find("\"pd\":[2,0,26,1796371200,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]") != std::string::npos);
   const ClientMetadata *meta = findClientMetadata(kSilas);
   CHECK(meta && meta->lastSystemSmsEpoch == 0.0 && meta->lastPanelSmsEpoch == 0.0);
 
@@ -1778,7 +1900,8 @@ static void testDailyReport() {
         day->bestWTenths == 549);
   CHECK(panelOf(kSilas).saidAt == kDay0 && panelOf(kSilas).darkHours == 0);
   CHECK(!gPanelDaysDirty);
-  CHECK_TEXT(fileText(), "{\"c\":\"dev:860000000000001\",\"pd\":[1,0,0,1796371200,0,0,1796371200,1437,612,192,549]}\n");
+  CHECK_TEXT(fileText(), "{\"c\":\"dev:860000000000001\",\"pd\":[2,0,0,1796371200,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,"
+                         "1796371200,1437,612,192,549,0,0,\"\",0]}\n");
   CHECK(gSerial.find("Panel day from dev:860000000000001: sun for 612 of 1437 min, 19.2 V at most, 54.9 W at best") !=
         std::string::npos);
   // The rest of the report is handled as before.
@@ -1927,7 +2050,7 @@ static void dropsBegun(std::initializer_list<const char *> uids) {
 }
 // The head of kSilas's line in the file of panel days once its dropping out began at day 8, up to
 // what the panel owes.
-static const std::string kSilasHead = "{\"c\":\"dev:860000000000001\",\"pd\":[1,829,0,1797062400,";
+static const std::string kSilasHead = "{\"c\":\"dev:860000000000001\",\"pd\":[2,829,0,1797062400,";
 
 static void testDroppingOut() {
   freshServer();
@@ -2493,7 +2616,7 @@ static void testOwedAlertEmail() {
   gMillis += 300000;
   retryOwedPanelAlerts();
   CHECK(gEmails.empty() && gCardRequests == 4);
-  CHECK(fileText().rfind("{\"c\":\"dev:860000000000001\",\"pd\":[1,0,0,1797235200,0,", 0) == 0);
+  CHECK(fileText().rfind("{\"c\":\"dev:860000000000001\",\"pd\":[2,0,0,1797235200,0,", 0) == 0);
 
   // Two clients owe an alert: one pass of loop() sends both and writes the file once. A client
   // that owes nothing is left alone.
@@ -2519,9 +2642,9 @@ static void testOwedAlertEmail() {
   gCardReplies = {CARD_OK, CARD_ERR, CARD_ERR};
   retryOwedPanelAlerts();
   CHECK(gEmails.size() == 1 && panelOf("dev:1").owed == 0 && panelOf("dev:2").owed == panelday::OWED_DROP);
-  // (owed, then the day that began the dropping out, then the first day)
-  CHECK(fileText().find(",0,1797062400,1796371200,") != std::string::npos &&
-        fileText().find(",1,1797062400,1796371200,") != std::string::npos);
+  // (owed, then the day that began the dropping out, the rest of the head, and the first day)
+  CHECK(fileText().find(",0,1797062400,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1796371200,") != std::string::npos &&
+        fileText().find(",1,1797062400,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1796371200,") != std::string::npos);
   gMillis += 300000;
   retryOwedPanelAlerts();
   CHECK(gEmails.size() == 2 && panelOf("dev:2").owed == 0);
@@ -2556,9 +2679,9 @@ static void testOwedAlertEmail() {
   {
     const std::string text = fileText();
     CHECK(linesIn(text) == 3);
-    CHECK(text.find("{\"c\":\"dev:1\",\"pd\":[1,829,0,1797062400,0,") != std::string::npos);
-    CHECK(text.find("{\"c\":\"dev:2\",\"pd\":[1,829,0,1797062400,1,") != std::string::npos);
-    CHECK(text.find("{\"c\":\"dev:3\",\"pd\":[1,829,0,1797062400,1,") != std::string::npos);
+    CHECK(text.find("{\"c\":\"dev:1\",\"pd\":[2,829,0,1797062400,0,") != std::string::npos);
+    CHECK(text.find("{\"c\":\"dev:2\",\"pd\":[2,829,0,1797062400,1,") != std::string::npos);
+    CHECK(text.find("{\"c\":\"dev:3\",\"pd\":[2,829,0,1797062400,1,") != std::string::npos);
   }
   gMillis += 300000;
   retryOwedPanelAlerts();
@@ -2594,9 +2717,9 @@ static void testOwedAlertEmail() {
   CHECK(gWrites == writes + 1 && !gPanelDaysDirty);
   {
     const std::string text = fileText();
-    CHECK(text.find("{\"c\":\"dev:1\",\"pd\":[1,829,0,1797062400,1,") != std::string::npos);
-    CHECK(text.find("{\"c\":\"dev:2\",\"pd\":[1,829,0,1797062400,0,") != std::string::npos);
-    CHECK(text.find("{\"c\":\"dev:3\",\"pd\":[1,829,0,1797062400,0,") != std::string::npos);
+    CHECK(text.find("{\"c\":\"dev:1\",\"pd\":[2,829,0,1797062400,1,") != std::string::npos);
+    CHECK(text.find("{\"c\":\"dev:2\",\"pd\":[2,829,0,1797062400,0,") != std::string::npos);
+    CHECK(text.find("{\"c\":\"dev:3\",\"pd\":[2,829,0,1797062400,0,") != std::string::npos);
   }
   // Left alone, it is the one try of each pass, and nothing is written for it.
   for (int pass = 0; pass < 3; ++pass) {
@@ -3161,8 +3284,9 @@ static void testOwedAlertOwnTime() {
   gMillis = 1000000;
   dropsBegun({"dev:1", "dev:2"});
   gCardReplies = {CARD_ERR, CARD_ERR};
-  retryOwedPanelAlerts();  // dev:1 refused: the pause, and the turn is dev:2's
-  CHECK(gCardRequests == 2 && gPanelAlertFirst == 1);
+  retryOwedPanelAlerts();  // dev:1 refused: the pause, and the turn is past its email
+  CHECK(gCardRequests == 2);
+  CHECK(turnAt(0, 1));
   gMillis = 1000000 + 100000;
   dailyReport("dev:1", "", kDay0 + 9UL * kDaySec, 240);
   CHECK(gCardRequests == 2 && panelOf("dev:1").owed == panelday::OWED_DROP);
@@ -3201,8 +3325,9 @@ static void testOwedAlertOwnTime() {
   gMillis = 1000000;
   dropsBegun({"dev:1", "dev:2", "dev:3"});
   gCardReplies = {CARD_ERR, CARD_ERR};
-  retryOwedPanelAlerts();  // dev:1 refused: the turn is dev:2's
-  CHECK(gCardRequests == 2 && gPanelAlertFirst == 1);
+  retryOwedPanelAlerts();  // dev:1 refused: the turn is past its email
+  CHECK(gCardRequests == 2);
+  CHECK(turnAt(0, 1));
   gMillis = 1000000 + 300000;
   dailyReport("dev:3", "", kDay0 + 9UL * kDaySec, 240);
   CHECK(gCardRequests == 5 && gEmails.size() == 3);
@@ -3223,7 +3348,8 @@ static void testOwedAlertOwnTime() {
         panelOf("dev:3").owed == panelday::OWED_DROP && gMillis == 1000);
   gMillis = 120000;
   dailyReport("dev:2", "", kDay0 + 9UL * kDaySec, 240);
-  CHECK(gCardRequests == 1 && gEmails.size() == 1 && panelOf("dev:2").owed == 0 && gPanelAlertFirst == 0);
+  CHECK(gCardRequests == 1 && gEmails.size() == 1 && panelOf("dev:2").owed == 0);
+  CHECK(turnAt(0, 0));
   CHECK(panelOf("dev:1").owed == panelday::OWED_DROP && panelOf("dev:3").owed == panelday::OWED_DROP);
   for (uint32_t t = 150000; t < 300000; t += 30000) {
     gMillis = t;
@@ -3235,10 +3361,10 @@ static void testOwedAlertOwnTime() {
   CHECK(gCardRequests == 3 && gEmails.size() == 3);
   CHECK(gEmails.size() == 3 && gEmails[1].message.rfind("dev:1: ", 0) == 0 &&
         gEmails[2].message.rfind("dev:3: ", 0) == 0);
-  // Where a pass passes a client over and is refused at one after it, the turn goes to the client
-  // after the refused one: the client passed over comes after the clients that the pass did not
-  // reach. Here the pass after dev:2's report at 2 minutes passes dev:1 over and is refused at
-  // dev:2, and the pass at 7 minutes begins with dev:3, then dev:1 and dev:2.
+  // Where a pass passes a client over and is refused at one after it, the turn goes past the
+  // refused email: the client passed over comes after the clients that the pass did not reach.
+  // Here the pass after dev:2's report at 2 minutes passes dev:1 over and is refused at dev:2,
+  // and the pass at 7 minutes begins with dev:3, then dev:1 and dev:2.
   freshServer();
   gMillis = 1000000;
   dropsBegun({"dev:1", "dev:2", "dev:3"});
@@ -3246,7 +3372,8 @@ static void testOwedAlertOwnTime() {
   gMillis = 120000;
   gCardReplies = {CARD_ERR, CARD_ERR};
   dailyReport("dev:2", "", kDay0 + 9UL * kDaySec, 240);
-  CHECK(gCardRequests == 2 && gEmails.empty() && gPanelAlertFirst == 2);
+  CHECK(gCardRequests == 2 && gEmails.empty());
+  CHECK(turnAt(1, 1));
   gMillis = 419999;
   retryOwedPanelAlerts();
   CHECK(gCardRequests == 2);
@@ -3357,7 +3484,8 @@ static void testOwedAlertOwnTime() {
     gMillis = 1000000 + 300000;
     gCardReplies = {CARD_ERR, CARD_ERR};
     retryOwedPanelAlerts();  // dev:1 refused: no pass until 10 minutes
-    CHECK(gCardRequests == 2 && gPanelAlertFirst == 1);
+    CHECK(gCardRequests == 2);
+    CHECK(turnAt(0, 1));
     if (way == 0) {
       gPaused = true;
     } else {
@@ -3388,7 +3516,8 @@ static void testOwedAlertOwnTime() {
   dropsBegun({"dev:1", "dev:2", "dev:3"});
   gCardReplies = {CARD_OK, CARD_ERR, CARD_ERR};
   retryOwedPanelAlerts();  // dev:1 sent, dev:2 refused
-  CHECK(gCardRequests == 3 && gEmails.size() == 1 && gPanelAlertFirst == 2);
+  CHECK(gCardRequests == 3 && gEmails.size() == 1);
+  CHECK(turnAt(1, 1));
   gCardReplies = {CARD_ERR, CARD_ERR};
   gMillis = 1000000 + 1;
   retryOwedPanelAlerts();
@@ -3400,9 +3529,9 @@ static void testOwedAlertOwnTime() {
   CHECK(gEmails.size() == 3 && gEmails[1].message.rfind("dev:3: ", 0) == 0 && gEmails[2].message.rfind("dev:2: ", 0) == 0);
 
   // A full table that takes a new client in the place of a quiet one leaves the turn where it is,
-  // whether that place is before the turn, at it or after it: the next pass still begins with the
-  // client after the refused one. Here dev:3's email is refused (the turn is dev:4's), and dev:21
-  // takes the place of dev:1, dev:4 or dev:6, quiet for nine days.
+  // whether that place is before the turn or after it: the next pass still begins with the email
+  // after the refused one. Here dev:3's email is refused (the turn is past it, and the next client
+  // is dev:4), and dev:21 takes the place of dev:1, dev:4 or dev:6, quiet for nine days.
   for (const int at : {0, 3, 5}) {
     freshServer();
     gMillis = 1000000;
@@ -3421,11 +3550,12 @@ static void testOwedAlertOwnTime() {
     CHECK(gPanelClientCount == 20 && gCardRequests == 0);
     gMillis = 1000000 + 300000;
     gCardReplies = {CARD_ERR, CARD_ERR};
-    retryOwedPanelAlerts();  // dev:3 refused: the turn is dev:4's
-    CHECK(gCardRequests == 2 && gPanelAlertFirst == 3);
+    retryOwedPanelAlerts();  // dev:3 refused: the turn is past its email
+    CHECK(gCardRequests == 2);
+    CHECK(turnAt(2, 1));
     dailyReport("dev:21", "", kDay0 + 9UL * kDaySec, 829);
     CHECK(gPanelClientCount == 20 && findPanelClient("dev:21") == &gPanelClients[at]);
-    CHECK(gPanelAlertFirst == 3);
+    CHECK(turnAt(2, 1));
     gMillis = 1000000 + 600000;
     retryOwedPanelAlerts();  // dev:5, then round to dev:3
     CHECK(gCardRequests == 4 && gEmails.size() == 2);
@@ -3653,9 +3783,10 @@ static void testEmailAlertResult() {
   failed = true;
   CHECK(sendEmailAlert("Subject", "Message", nullptr, &failed) == 0 && !failed);
   CHECK(gCardRequests == 2);
-  // Too large for the buffer: another try would not change that.
+  // Too large for the buffer (2304 bytes since the battery's alerts): another try would not change
+  // that.
   setContacts(kContactsOne);
-  const std::string huge(1100, 'x');
+  const std::string huge(2400, 'x');
   failed = true;
   CHECK(sendEmailAlert("Subject", huge.c_str(), nullptr, &failed) == 0 && !failed);
   CHECK(gCardRequests == 2);
@@ -4338,13 +4469,24 @@ static void testEmailLines() {
 // ---------------------------------------------------------------------------------------------
 // The file of panel days
 // ---------------------------------------------------------------------------------------------
+// Figure by figure: a DayMark has two bytes of padding at its end (44 bytes for 42 of figures),
+// which a day read from a report and the same day read back from the file need not share.
 static bool samePanel(const panelday::ClientPanel &a, const panelday::ClientPanel &b) {
   if (a.saidAt != b.saidAt || a.darkHours != b.darkHours || a.usualSunMin != b.usualSunMin || a.dropAt != b.dropAt ||
-      a.owed != b.owed || a.strip.size() != b.strip.size()) {
+      a.owed != b.owed || a.verdicts != b.verdicts || memcmp(a.verdictAt, b.verdictAt, sizeof(a.verdictAt)) != 0 ||
+      a.labelW != b.labelW || a.batteryAh != b.batteryAh || a.batteryType != b.batteryType ||
+      a.nominalV != b.nominalV || a.raisedAt != b.raisedAt || a.shadeKept() != b.shadeKept() ||
+      memcmp(a.shadeShoulders, b.shadeShoulders, sizeof(a.shadeShoulders)) != 0 || a.strip.size() != b.strip.size()) {
     return false;
   }
   for (uint8_t i = 0; i < a.strip.size(); ++i) {
-    if (memcmp(&a.strip.at(i), &b.strip.at(i), sizeof(panelday::DayMark)) != 0) return false;
+    const panelday::DayMark &x = a.strip.at(i);
+    const panelday::DayMark &y = b.strip.at(i);
+    if (x.end != y.end || x.seenMin != y.seenMin || x.sunMin != y.sunMin || x.maxVTenths != y.maxVTenths ||
+        x.bestWTenths != y.bestWTenths || x.peakWTenths != y.peakWTenths || x.wattHours != y.wattHours ||
+        x.useWh != y.useWh || memcmp(x.prof, y.prof, sizeof(x.prof)) != 0) {
+      return false;
+    }
   }
   return true;
 }
@@ -4805,7 +4947,8 @@ static void testWriteFailsAndRetries() {
   gMillis += 300000;
   loopPanels();
   CHECK(gWrites == writes + 3 && !gPanelDaysDirty);
-  CHECK(fileText().find("1796371200,1440,700,192,549,1796457600,1440,710,192,549,1796544000,1440,720,192,549") != std::string::npos);
+  CHECK(fileText().find("1796371200,1440,700,192,549,0,0,\"\",0,1796457600,1440,710,192,549,0,0,\"\",0,"
+                       "1796544000,1440,720,192,549,0,0,\"\",0]") != std::string::npos);
   gMillis += 900000;
   loopPanels();
   CHECK(gWrites == writes + 3);
@@ -5140,7 +5283,7 @@ static void testFullTable() {
     const std::string before = fileText();
     const int writes = gWrites;
     gSerial.clear();
-    notePanelDay("860000000000030", dayDoc.as<JsonObjectConst>(), kDay0 + 16UL * kDaySec, kDirectReport);
+    notePanelDay("860000000000030", dayDoc.as<JsonObjectConst>(), kDay0 + 16UL * kDaySec, kDirectReport, kOwnTime);
     CHECK(gPanelClientCount == MAX_CLIENT_METADATA && findPanelClient("860000000000030") == nullptr);
     CHECK(gWrites == writes && !gPanelDaysDirty);
     CHECK(gSerial.find("Panel days full") == std::string::npos && gSerial.find("Panel day from") == std::string::npos);
@@ -5295,7 +5438,7 @@ static void testFileNotReadYet() {
       [day9] { dailyReport("dev:3", "South", day9, 640); },
   };
   // What the server holds when it reads the file first and then hears that ...
-  uint8_t changes = 0;
+  uint16_t changes = 0;
   panelday::ClientPanel wantOne = one;
   CHECK(wantOne.addDay(dayMark(day9, 250), 0, &changes) && changes == 0);
   panelday::ClientPanel wantTwo = two;
@@ -5526,7 +5669,7 @@ static void testFileNotReadYet() {
   CHECK(samePanel(panelOf("dev:2"), wantTwo) && gSms.size() == 1 && gEmails.size() == 1);
   CHECK(pageJson("dev:2").find("\"pan\":{\"st\":\"noSun\"") != npos);
   CHECK(emailLines(0.0).find("\"client\":\"dev:2\"") != npos);
-  CHECK(fileText().find("\"c\":\"dev:2\",\"pd\":[1,0,26,") != npos);
+  CHECK(fileText().find("\"c\":\"dev:2\",\"pd\":[2,0,26,") != npos);
   gSms.clear();
 
   // The day that begins a dropping out arrives while the file is still to be read. The server
@@ -5790,21 +5933,21 @@ static void testFileNotReadYet() {
     PlainJsonDocument day;
     deserializeJson(day, "{\"seen\":1440,\"sun\":700,\"vMax\":19.2,\"wMax\":54.9}");
     gSerial.clear();
-    notePanelDay("860000000000009", day.as<JsonObjectConst>(), day9, kDirectReport);
+    notePanelDay("860000000000009", day.as<JsonObjectConst>(), day9, kDirectReport, kOwnTime);
     CHECK(gPanelWaiting.size() == 0 && gSerial.find("waits for the file") == npos);
-    notePanelDay("dev:9", day.as<JsonObjectConst>(), day9, kDirectReport);
+    notePanelDay("dev:9", day.as<JsonObjectConst>(), day9, kDirectReport, kOwnTime);
     CHECK(gPanelWaiting.size() == 1 && gSerial.find("Panel day from dev:9 waits for the file of panel days\n") != npos);
     // ... nor does one too long to be kept under, here or once the file is read.
     const std::string longId = "dev:" + std::string(44, '7');
-    notePanelDay(longId.c_str(), day.as<JsonObjectConst>(), day9, kDirectReport);
+    notePanelDay(longId.c_str(), day.as<JsonObjectConst>(), day9, kDirectReport, kOwnTime);
     CHECK(gPanelWaiting.size() == 1);
     gMillis += 300000;
     loopPanels();
     CHECK(gPanelDaysTaken && gPanelClientCount == 3 && panelOf("dev:9").strip.size() == 1);
     const int writes = gWrites;
-    notePanelDay(longId.c_str(), day.as<JsonObjectConst>(), day9, kDirectReport);
+    notePanelDay(longId.c_str(), day.as<JsonObjectConst>(), day9, kDirectReport, kOwnTime);
     CHECK(gPanelClientCount == 3 && gWrites == writes);
-    notePanelDay("860000000000009", day.as<JsonObjectConst>(), day9, kDirectReport);
+    notePanelDay("860000000000009", day.as<JsonObjectConst>(), day9, kDirectReport, kOwnTime);
     CHECK(gPanelClientCount == 3 && gWrites == writes);
   }
 
@@ -6162,6 +6305,250 @@ static void testPanelDaysStoreRules() {
   remove(hostPath(badPath.c_str()).c_str());
 }
 
+// The file of panel estimates (PR 348) under the stored files' rules (kServerStores), as the
+// panel days are (testPanelDaysStoreRules()): given up after its tries, it is moved aside to
+// .unread by its first write after that, which starts a new file; a damaged one (lines, and none
+// of them a client's estimate, as a file of another version) is settled at once and moved aside to
+// .bad in the same way; after a move aside that failed nothing is written to it until a restart.
+// A file that a later try reads, or that a restore brings, is not moved.
+static void writeEstimatesText(const std::string &text) {
+  FILE *fp = fopen(hostPath(kEstimatesFile).c_str(), "wb");
+  fwrite(text.data(), 1, text.size(), fp);
+  fclose(fp);
+}
+static void testEstimatesStoreRules() {
+  const size_t npos = std::string::npos;
+  const std::string unreadPath = std::string(kEstimatesFile) + ".unread";
+  const std::string badPath = std::string(kEstimatesFile) + ".bad";
+  // Two clients' estimates, as a server wrote them before a firmware update.
+  freshServer();
+  // (No file and no .tmp: the look finds none, the file is opened all the same, and on "no such
+  // file" looked for again, and its .tmp opened, as tankalarm_posix_fopen_stored() does.)
+  CHECK(gPanelEstimatesTaken && gStored[STORE_PANEL_ESTIMATES] == TANKALARM_STORED_NONE);
+  CHECK(gEstimateOpens == 2 && gEstimateStats == 2);
+  for (uint32_t d = 0; d < 3; ++d) {
+    dailyReport("dev:1", "North", kDay0 + d * kDaySec, 700);
+    dailyReport("dev:2", "South", kDay0 + d * kDaySec, 640);
+  }
+  CHECK(gPanelEstimatesDirty && gEstimateWrites == 0);
+  dfuPanels();
+  const std::string file = hostText(kEstimatesFile);
+  CHECK(linesIn(file) == 3 && file.find("\"c\":\"dev:1\"") != npos && file.find("\"c\":\"dev:2\"") != npos);
+  CHECK(gEstimateWrites == 1 && gRenames == 0 && gStored[STORE_PANEL_ESTIMATES] == TANKALARM_STORED_READ);
+
+  // Given up: every try fails at once (a read error). The file stays as it is through the tries,
+  // and the first write after them moves it aside, whole, before it writes the new one. That write
+  // comes with the sixth try's loop(): the days fold again into the records that the start lost,
+  // and the head of a file that was not read gives no time, so the daily write is due.
+  loseRam({});
+  gLog.clear();
+  gRenames = 0;
+  gEstimateWrites = 0;
+  gEstimateOpens = 0;
+  gEstimateReadsToFail = 100;
+  gEstimateReadFailAfter = 0;
+  loadPanelDays();
+  CHECK(gPanelDaysTaken && !gPanelEstimatesTaken && gPanelEstimatesLoadTries == 1);
+  CHECK(gStored[STORE_PANEL_ESTIMATES] == TANKALARM_STORED_UNREAD);
+  CHECK(logHas("Panel estimates file not read whole, trying again", "warn"));
+  CHECK(storeLogHas("Stored panel estimates file could not be read: the next save moves it aside and starts a new one",
+                    "error"));
+  for (int n = 2; n <= 5; ++n) {
+    gMillis += 300000;
+    loopEstimates();
+  }
+  CHECK(!gPanelEstimatesTaken && gPanelEstimatesLoadTries == 5 && gEstimateOpens == 5 && gEstimateWrites == 0);
+  CHECK(hostText(kEstimatesFile) == file && gRenames == 0);
+  gMillis += 300000;
+  loopEstimates();
+  CHECK(gPanelEstimatesTaken && gPanelEstimatesLoadTries == 6 && gEstimateOpens == 6);
+  noFaults();
+  CHECK(logHas("Panel estimates file could not be read, given up", "error"));
+  CHECK(gRenames == 1 && hostText(unreadPath) == file);
+  CHECK(storeLogHas("Stored panel estimates file could not be read: kept as .unread, a new file is started", "error"));
+  CHECK(gSerial.find("Moved aside, a new file is started in its place: /fs/panel_estimates.ndjson.unread") != npos);
+  CHECK(gEstimateWrites == 1 && !gPanelEstimatesDirty && gStored[STORE_PANEL_ESTIMATES] == TANKALARM_STORED_READ);
+  const std::string rewritten = hostText(kEstimatesFile);
+  CHECK(linesIn(rewritten) == 3 && rewritten.find("\"c\":\"dev:1\"") != npos && rewritten.find("\"c\":\"dev:2\"") != npos);
+  // The next write is a plain one.
+  gPanelEstimatesDirty = true;
+  dfuPanels();
+  CHECK(gRenames == 1 && gEstimateWrites == 2 && hostText(unreadPath) == file);
+
+  // A file that a later try reads is not moved: "read after all".
+  remove(hostPath(unreadPath.c_str()).c_str());
+  writeEstimatesText(file);
+  loseRam({});
+  gLog.clear();
+  gRenames = 0;
+  gEstimateWrites = 0;
+  gEstimateOpens = 0;
+  gEstimateStats = 0;
+  gEstimateOpensToFail = 1;  // the look finds it, and it does not open
+  loadPanelDays();
+  CHECK(!gPanelEstimatesTaken && gStored[STORE_PANEL_ESTIMATES] == TANKALARM_STORED_UNREAD);
+  CHECK(gEstimateOpens == 1 && gEstimateStats >= 1);
+  CHECK(gSerial.find("ERROR: Panel estimates file did not open, or could not be looked for") != npos);
+  gMillis += 300000;
+  loopEstimates();
+  CHECK(gPanelEstimatesTaken && gPanelEstimatesLoadTries == 1);
+  CHECK(gStored[STORE_PANEL_ESTIMATES] == TANKALARM_STORED_READ);
+  CHECK(storeLogHas("Stored panel estimates file read after all", "info"));
+  gPanelEstimatesDirty = true;
+  dfuPanels();
+  CHECK(gRenames == 0 && gEstimateWrites == 1 && hostText(unreadPath) == "(no file)");
+  // So with a look into the folder that fails: whether the file is there cannot be told.
+  writeEstimatesText(file);
+  loseRam({});
+  gRenames = 0;
+  gEstimateOpens = 0;
+  gEstimateStatErrno = EIO;
+  loadPanelDays();
+  CHECK(!gPanelEstimatesTaken && gStored[STORE_PANEL_ESTIMATES] == TANKALARM_STORED_UNREAD && gEstimateOpens == 0);
+  noFaults();
+  gMillis += 300000;
+  loopEstimates();
+  CHECK(gPanelEstimatesTaken && gStored[STORE_PANEL_ESTIMATES] == TANKALARM_STORED_READ && gRenames == 0);
+  // No file at all: nothing to read, and nothing tried again.
+  removeEstimatesFiles();
+  loseRam({});
+  gLog.clear();
+  loadPanelDays();
+  CHECK(gPanelEstimatesTaken && gPanelEstimatesLoadTries == 0 && gStored[STORE_PANEL_ESTIMATES] == TANKALARM_STORED_NONE);
+  CHECK(gLog.empty());
+
+  // Damaged: a file of another version, whose head is not one of version 1, and all of whose lines
+  // are passed over. There is nothing to try again for: settled at once, and the next write moves it
+  // aside to .bad.
+  const std::string other = "{\"v\":2,\"t\":1796371240}\n{\"c\":\"dev:1\",\"x\":[1]}\n";
+  writeEstimatesText(other);
+  loseRam({});
+  gLog.clear();
+  gRenames = 0;
+  gEstimateWrites = 0;
+  loadPanelDays();
+  CHECK(gPanelEstimatesTaken && gPanelEstimatesLoadTries == 0);
+  CHECK(gStored[STORE_PANEL_ESTIMATES] == TANKALARM_STORED_DAMAGED);
+  CHECK(gSerial.find("WARNING: Panel estimates lines not read: 2\n") != npos);
+  CHECK(storeLogHas("Stored panel estimates file is damaged: the next save moves it aside as .bad", "error"));
+  CHECK(hostText(kEstimatesFile) == other && gPanelEstimatesDirty);
+  dfuPanels();
+  CHECK(gRenames == 1 && hostText(badPath) == other && gEstimateWrites == 1 && !gPanelEstimatesDirty);
+  CHECK(storeLogHas("Stored panel estimates file was damaged: kept as .bad, a new file is started", "error"));
+  CHECK(gStored[STORE_PANEL_ESTIMATES] == TANKALARM_STORED_READ && linesIn(hostText(kEstimatesFile)) == 3);
+  // A head of version 1 alone is a file without a record, and an empty file is one as well: read.
+  for (const char *text : {"{\"v\":1,\"t\":1796371240}\n", ""}) {
+    writeEstimatesText(text);
+    loseRam({});
+    loadPanelDays();
+    CHECK(gPanelEstimatesTaken && gStored[STORE_PANEL_ESTIMATES] == TANKALARM_STORED_READ);
+  }
+  // A file with a record and a line that is not one is read: the line that is not is lost at the
+  // next write, as before.
+  writeEstimatesText(file + "not a line\n");
+  loseRam({});
+  gRenames = 0;
+  loadPanelDays();
+  CHECK(gStored[STORE_PANEL_ESTIMATES] == TANKALARM_STORED_READ);
+  CHECK(gSerial.find("WARNING: Panel estimates lines not read: 1\n") != npos);
+  gPanelEstimatesDirty = true;
+  dfuPanels();
+  CHECK(gRenames == 0 && linesIn(hostText(kEstimatesFile)) == 3);
+  // A file whose only record reads as one, but whose id is not a client's (isValidClientUid()),
+  // as with the file of panel days: no line of it is a client's estimate either. It is damaged and
+  // kept as .bad by the next write, not read and written over, and its line is counted with those
+  // not read.
+  {
+    const size_t headEnd = file.find('\n') + 1;
+    const size_t oneAt = file.find("{\"c\":\"dev:1\"");
+    CHECK(headEnd > 0 && oneAt != npos && oneAt >= headEnd);
+    std::string notOne = file.substr(oneAt, file.find('\n', oneAt) + 1 - oneAt);
+    notOne.replace(0, strlen("{\"c\":\"dev:1\""), "{\"c\":\"bad\"");
+    const std::string notId = file.substr(0, headEnd) + notOne;
+    removeEstimatesFiles();
+    writeEstimatesText(notId);
+    loseRam({});
+    gLog.clear();
+    gRenames = 0;
+    gEstimateWrites = 0;
+    loadPanelDays();
+    CHECK(gPanelEstimatesTaken && gPanelEstimatesLoadTries == 0);
+    CHECK(gStored[STORE_PANEL_ESTIMATES] == TANKALARM_STORED_DAMAGED);
+    CHECK(gSerial.find("WARNING: Panel estimates lines not read: 1\n") != npos);
+    CHECK(gSerial.find("Panel estimates taken up for clients: 0\n") != npos);
+    CHECK(storeLogHas("Stored panel estimates file is damaged: the next save moves it aside as .bad", "error"));
+    CHECK(hostText(kEstimatesFile) == notId && gPanelEstimatesDirty);
+    dfuPanels();
+    CHECK(gRenames == 1 && hostText(badPath) == notId && gEstimateWrites == 1 && !gPanelEstimatesDirty);
+    CHECK(gStored[STORE_PANEL_ESTIMATES] == TANKALARM_STORED_READ && linesIn(hostText(kEstimatesFile)) == 3);
+    CHECK(hostText(kEstimatesFile).find("\"c\":\"bad\"") == npos);
+    // Beside the lines of clients, the file is read: those lines are taken, and the other is
+    // counted among those not read and is lost at the next write, as a line that does not read is.
+    removeEstimatesFiles();
+    writeEstimatesText(file + notOne);
+    loseRam({});
+    gRenames = 0;
+    gEstimateWrites = 0;
+    loadPanelDays();
+    CHECK(gStored[STORE_PANEL_ESTIMATES] == TANKALARM_STORED_READ);
+    CHECK(gSerial.find("WARNING: Panel estimates lines not read: 1\n") != npos);
+    CHECK(gSerial.find("Panel estimates taken up for clients: 2\n") != npos);
+    gPanelEstimatesDirty = true;
+    dfuPanels();
+    CHECK(gRenames == 0 && gEstimateWrites == 1 && linesIn(hostText(kEstimatesFile)) == 3);
+    CHECK(hostText(kEstimatesFile).find("\"c\":\"bad\"") == npos && hostText(badPath) == "(no file)");
+  }
+
+  // The move aside fails: nothing is written to the file until a restart, however often loop()
+  // tries, and the file stays as it is. The next start reads it again, and its first write moves
+  // it.
+  removeEstimatesFiles();
+  writeEstimatesText(other);
+  loseRam({});
+  gLog.clear();
+  gRenames = 0;
+  gEstimateWrites = 0;
+  loadPanelDays();
+  gRenamesToFail = 1;
+  gSerial.clear();
+  dfuPanels();
+  CHECK(gRenames == 1 && gRenamesToFail == 0 && gStoreMoveFailed[STORE_PANEL_ESTIMATES]);
+  CHECK(gEstimateWrites == 0 && gPanelEstimatesDirty && gPanelEstimatesFailed && hostText(kEstimatesFile) == other);
+  CHECK(storeLogHas("Not saved: the stored panel estimates file could not be moved aside, and nothing is saved to it "
+                    "until a restart", "error"));
+  CHECK(gSerial.find("ERROR: Panel estimates not saved, trying again in 5 minutes") != npos);
+  for (int n = 0; n < 3; ++n) {
+    gMillis += 300000;
+    loopEstimates();
+  }
+  CHECK(gEstimateWrites == 0 && gRenames == 1 && gPanelEstimatesDirty && hostText(kEstimatesFile) == other);
+  restartServer({});
+  CHECK(gStored[STORE_PANEL_ESTIMATES] == TANKALARM_STORED_DAMAGED && !gStoreMoveFailed[STORE_PANEL_ESTIMATES]);
+  dfuPanels();
+  CHECK(gRenames == 2 && hostText(badPath) == other && gEstimateWrites == 1 && !gPanelEstimatesDirty);
+
+  // A restore that brings the file while it is still to be read: the restored file is read at
+  // once, merged, and written without a move (it is not the file that was not read, which the
+  // restore wrote over, as it writes over any stored file).
+  removeEstimatesFiles();
+  writeEstimatesText(file);
+  loseRam({});
+  gRenames = 0;
+  gEstimateWrites = 0;
+  gEstimateReadsToFail = 1;
+  gEstimateReadFailAfter = 0;
+  loadPanelDays();
+  CHECK(!gPanelEstimatesTaken && gStored[STORE_PANEL_ESTIMATES] == TANKALARM_STORED_UNREAD);
+  noFaults();
+  writeEstimatesText(file);  // performFtpRestoreDetailed()'s write of it
+  gPanelEstimatesRestored = true;
+  takeUpRestoredPanelEstimates();
+  CHECK(gPanelEstimatesTaken && gStored[STORE_PANEL_ESTIMATES] == TANKALARM_STORED_READ);
+  CHECK(gRenames == 0 && gEstimateWrites == 1 && hostText(unreadPath) == "(no file)");
+  CHECK(linesIn(hostText(kEstimatesFile)) == 3);
+  removeEstimatesFiles();
+}
+
 // The sixth round: an alarm note and the daily report of one minute, the alarm note handled
 // first, as pollNotecard() takes the alarm file before the daily one. The client built the
 // report as that minute began and made the alarm note at a poll after it, so the note's word of
@@ -6275,7 +6662,7 @@ static void testLateReadAsFirst() {
       CHECK(got[late].emails == 1);
       CHECK(panelOf(kSilas).strip.size() == 9 && panelOf(kSilas).usualSunMin == 829);
       CHECK(pageJson(kSilas).find("\"st\":\"drop\"") != std::string::npos);
-      CHECK(fileText().find(",\"pd\":[1,829,0,1797062400,0,") != std::string::npos);
+      CHECK(fileText().find(",\"pd\":[2,829,0,1797062400,0,") != std::string::npos);
       CHECK(gEmails.size() == 1 && gEmails[0].message.find("(4.2 h in the last day)") != std::string::npos);
       dailyReport(kSilas, "Silas", day9, 240);
       CHECK(gEmails.size() == 1 && panelOf(kSilas).usualSunMin == 829 && panelOf(kSilas).owed == 0);
@@ -7540,14 +7927,14 @@ static void testRemovalAnswer() {
   CHECK(!removePanelClient("dev:7"));
   CHECK(gPanelWaiting.size() == 1);
   // A day of it arrives after that: yes, and then no.
-  notePanelDay("dev:7", day.as<JsonObjectConst>(), kDay0 + kDaySec, kDirectReport);
+  notePanelDay("dev:7", day.as<JsonObjectConst>(), kDay0 + kDaySec, kDirectReport, kOwnTime);
   CHECK(gPanelWaiting.size() == 2);
   CHECK(removePanelClient("dev:7"));
   CHECK(gPanelWaiting.size() == 3 && gPanelWaiting.at(2).kind == panelday::ARRIVAL_GONE);
   CHECK(!removePanelClient("dev:7"));
   CHECK(gPanelWaiting.size() == 3);
   // Something waits of a client of which no removal waits: yes, and then no.
-  notePanelDay("dev:8", day.as<JsonObjectConst>(), kDay0 + kDaySec, kDirectReport);
+  notePanelDay("dev:8", day.as<JsonObjectConst>(), kDay0 + kDaySec, kDirectReport, kOwnTime);
   CHECK(gPanelWaiting.size() == 4 && findPanelClient("dev:8") == nullptr);
   CHECK(removePanelClient("dev:8"));
   CHECK(gPanelWaiting.size() == 5 && findPanelClient("dev:8") == nullptr);
@@ -7582,7 +7969,7 @@ static void testRemovalAnswer() {
   CHECK(!removePanelClient("dev:1"));
   CHECK(gPanelWaiting.size() == 1);
   // A day of it arrives, and it is removed once more: yes again, for the day.
-  notePanelDay("dev:1", day.as<JsonObjectConst>(), kDay0 + kDaySec, kDirectReport);
+  notePanelDay("dev:1", day.as<JsonObjectConst>(), kDay0 + kDaySec, kDirectReport, kOwnTime);
   CHECK(removePanelClient("dev:1") && gPanelWaiting.size() == 3);
   CHECK(!removePanelClient("dev:1") && gPanelWaiting.size() == 3);
   writeFileText(file);
@@ -7640,7 +8027,8 @@ static void testAlarmWithoutPanelVoltage() {
   CHECK(panelOf(kSilas).darkHours == 26 && panelOf(kSilas).saidAt == 1796371200UL);
   CHECK(logHas("Solar panel of dev:860000000000001: no steady sun for 26 h (its voltage was not read)", "warn"));
   CHECK(gSerial.find("V at most") == std::string::npos);
-  CHECK_TEXT(fileText(), "{\"c\":\"dev:860000000000001\",\"pd\":[1,0,26,1796371200,0,0]}\n");
+  CHECK_TEXT(fileText(),
+             "{\"c\":\"dev:860000000000001\",\"pd\":[2,0,26,1796371200,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}\n");
   // A highest of 0.0 is a voltage that a poll read: an input with nothing behind it.
   freshServer();
   gNow = 1796371290.0;
@@ -7703,13 +8091,13 @@ static void testDayOfNoClient() {
   deserializeJson(day, "{\"seen\":1440,\"sun\":700,\"vMax\":19.2,\"wMax\":54.9}");
   const std::string longId = "dev:" + std::string(60, '8');
   freshServer();
-  notePanelDay("dev:1", day.as<JsonObjectConst>(), kDay0, kDirectReport);
+  notePanelDay("dev:1", day.as<JsonObjectConst>(), kDay0, kDirectReport, kOwnTime);
   CHECK(gPanelClientCount == 1 && panelOf("dev:1").strip.size() == 1);
   const int writes = gWrites;
   const std::string file = fileText();
-  notePanelDay(longId.c_str(), day.as<JsonObjectConst>(), kDay0 + kDaySec, kDirectReport);
+  notePanelDay(longId.c_str(), day.as<JsonObjectConst>(), kDay0 + kDaySec, kDirectReport, kOwnTime);
   CHECK(gWrites == writes && gPanelClientCount == 1 && panelOf("dev:1").strip.size() == 1);
-  notePanelDay("", day.as<JsonObjectConst>(), kDay0 + kDaySec, kDirectReport);
+  notePanelDay("", day.as<JsonObjectConst>(), kDay0 + kDaySec, kDirectReport, kOwnTime);
   CHECK(gWrites == writes && gPanelClientCount == 1 && panelOf("dev:1").strip.size() == 1);
   CHECK(gEmails.empty());
   CHECK_TEXT(fileText(), file);
@@ -7719,11 +8107,11 @@ static void testDayOfNoClient() {
   gOpensToFail = 1;
   loadPanelDays();
   CHECK(!gPanelDaysTaken);
-  notePanelDay("dev:1", day.as<JsonObjectConst>(), kDay0 + kDaySec, kDirectReport);
+  notePanelDay("dev:1", day.as<JsonObjectConst>(), kDay0 + kDaySec, kDirectReport, kOwnTime);
   CHECK(gPanelWaiting.size() == 1);
-  notePanelDay(longId.c_str(), day.as<JsonObjectConst>(), kDay0 + 2 * kDaySec, kDirectReport);
+  notePanelDay(longId.c_str(), day.as<JsonObjectConst>(), kDay0 + 2 * kDaySec, kDirectReport, kOwnTime);
   CHECK(gPanelWaiting.size() == 1);
-  notePanelDay("", day.as<JsonObjectConst>(), kDay0 + 2 * kDaySec, kDirectReport);
+  notePanelDay("", day.as<JsonObjectConst>(), kDay0 + 2 * kDaySec, kDirectReport, kOwnTime);
   CHECK(gPanelWaiting.size() == 1);
   gMillis += 300000;
   loopPanels();
@@ -7754,7 +8142,7 @@ static void testRemovalFromFullTableNotReadYet() {
   for (int soon = 0; soon < 2; ++soon) {
     const uint32_t dayEnd = soon != 0 ? kDay0 + 9000UL : kDay0 + 3UL * kDaySec;
     const Notes notes = {
-        [&day, dayEnd] { notePanelDay("dev:30", day.as<JsonObjectConst>(), dayEnd, kDirectReport); },
+        [&day, dayEnd] { notePanelDay("dev:30", day.as<JsonObjectConst>(), dayEnd, kDirectReport, kOwnTime); },
         [] { removePanelClient("dev:30"); savePanelDaysIfDirty(true); },
         [] { removePanelClient("dev:30"); savePanelDaysIfDirty(true); },
         [] { removePanelClient("dev:21"); savePanelDaysIfDirty(true); },
@@ -7775,7 +8163,7 @@ static void testRemovalFromFullTableNotReadYet() {
     gReadFailAfter = (long)twenty;
     loadPanelDays();
     CHECK(!gPanelDaysTaken && gPanelClientCount == MAX_CLIENT_METADATA && findPanelClient("dev:21") == nullptr);
-    notePanelDay("dev:30", day.as<JsonObjectConst>(), dayEnd, kDirectReport);
+    notePanelDay("dev:30", day.as<JsonObjectConst>(), dayEnd, kDirectReport, kOwnTime);
     CHECK(gPanelWaiting.size() == 1 && findPanelClient("dev:30") == nullptr);
     CHECK(removePanelClient("dev:30"));
     CHECK(gPanelWaiting.size() == 2 && gPanelClientCount == MAX_CLIENT_METADATA && findPanelClient("dev:30") == nullptr);
@@ -7856,10 +8244,3342 @@ static void testOldDayAfterAlarmNotes() {
   CHECK_TEXT(emailLines((double)dropDay + 48.0 * 3600.0 + 1.0), "null");
 }
 
+// ---------------------------------------------------------------------------------------------
+// What the profiles say (the second panel pull request): the label from the settings, the
+// verdicts' owed emails and their turn, the shaded hours on the server's clock, and the file's
+// lines with profiles
+// ---------------------------------------------------------------------------------------------
+// The profiles of the header's suite (tests/host/panel_day): a clear day's hill, and the same hill
+// with a dip from 11:00 to 12:00 UTC.
+static const char *const kHillProf = "................0123456789876543210.............";
+static const char *const kNotchProf = "................0123452289876543210.............";
+// Settings with a panel's label of 70 W: two panels of 35 W.
+static const char *const kLabel70 = "{\"site\":\"North\",\"solarPanel\":{\"model\":\"SP-35\",\"watts\":35,\"count\":2}}";
+
+// The settings that the server holds of a client (its config snapshot), in the place `at`. The
+// snapshot has no site, so that the panel's emails name the client.
+static void setSettings(uint8_t at, const char *uid, const char *payload) {
+  ClientConfigSnapshot &config = gClientConfigs[at];
+  memset(&config, 0, sizeof(config));
+  snprintf(config.uid, sizeof(config.uid), "%s", uid);
+  snprintf(config.payload, sizeof(config.payload), "%s", payload);
+  if (gClientConfigCount <= at) gClientConfigCount = (uint8_t)(at + 1);
+}
+
+// The daily report of day `d` after kDay0, with a profile: its half hours `prof`, its best half
+// hour `pk` (W) and its energy `wh` (Wh).
+static void profileReport(const char *uid, int d, const char *prof, const char *pk, unsigned wh, unsigned sunMin = 829) {
+  char more[128];
+  snprintf(more, sizeof(more), ",\"pk\":%s,\"wh\":%u,\"prof\":\"%s\"", pk, wh, prof);
+  dailyReport(uid, "", kDay0 + (uint32_t)d * kDaySec, sunMin, 1440, more);
+}
+
+// The kind of a panel alert email by its words: drop, weak, small, shade, and of the battery big
+// (too big for the panel), margin (a panel that barely keeps up) and backup (few days of it), with
+// their figures or without them.
+static const char *alertKindOf(const std::string &m) {
+  const auto has = [&m](const char *words) { return m.find(words) != std::string::npos; };
+  if (has("is dropping out")) return "drop";
+  if (has("looks weak")) return "weak";
+  if (has("looks too small")) return "small";
+  if (has("looks shaded")) return "shade";
+  if (has("too big for the solar panel")) return "big";
+  if (has("covered only") || has("barely keeps up")) return "margin";
+  if (has("lasts only") || has("holds few days")) return "backup";
+  return "other";
+}
+// The panel alert emails tried since the Notecard's record held `from` notes, as "<who> <kind>":
+// whom the email names, and its kind (alertKindOf()). One that the Notecard refused counts once
+// (it is asked for twice in a row).
+static std::string alertsTriedSince(size_t from) {
+  std::string tried;
+  for (size_t i = from; i < gEmailTries.size(); ++i) {
+    if (i > from && gEmailTries[i] == gEmailTries[i - 1]) continue;
+    const std::string &m = gEmailTries[i];
+    tried += (tried.empty() ? "" : ", ") + m.substr(0, m.find(": ")) + " " + alertKindOf(m);
+  }
+  return tried;
+}
+// The panel alert emails sent, in the same words.
+static std::string alertsSent() {
+  std::string sent;
+  for (const Email &email : gEmails) {
+    const std::string &m = email.message;
+    sent += (sent.empty() ? "" : ", ") + m.substr(0, m.find(": ")) + " " + alertKindOf(m);
+  }
+  return sent;
+}
+// What the file of panel days holds of a client's owed emails (OWED_...): 0xFF without its line.
+static uint8_t fileOwed(const char *uid) {
+  const std::string text = fileText();
+  size_t at = 0;
+  while (at < text.size()) {
+    const size_t end = text.find('\n', at);
+    const std::string line = text.substr(at, end == std::string::npos ? std::string::npos : end - at);
+    char id[panelday::CLIENT_ID_MAX + 1];
+    panelday::ClientPanel panel;
+    if (panelday::readClientLine(line.c_str(), id, sizeof(id), &panel) && strcmp(id, uid) == 0) return panel.owed;
+    if (end == std::string::npos) break;
+    at = end + 1;
+  }
+  return 0xFF;
+}
 static size_t countOf(const std::string &text, const char *needle) {
   size_t n = 0;
   for (size_t at = text.find(needle); at != std::string::npos; at = text.find(needle, at + 1)) ++n;
   return n;
+}
+
+// (a) A client owes emails of two kinds, and the first of them cannot be sent, again and again:
+// the heap has no block for its long text (the weak panel's email, of about 400 characters),
+// while the other (the shade's, of about 260) can be sent. The other goes out on the next passes,
+// by the second pass after the report that made it owed. The first stays owed, in the file too,
+// is tried once in each pass (a report makes it due at once, for the pass after it), and goes out
+// once there is memory for it. That is what is promised, whatever the order in which a client's
+// emails are tried; the second half of the case follows this sketch's order.
+static void owedWeakAndShade() {
+  freshServer();
+  setSettings(0, "dev:1", kLabel70);
+  heapRefusesSizes(330, 4000);  // a document's block of slots, 4096 bytes here, is not refused
+  gMillis = 1000000;
+  for (int d = 0; d < 4; ++d) profileReport("dev:1", d, kNotchProf, "18.1", 100);
+  CHECK(panelOf("dev:1").verdicts == (panelday::VERDICT_WEAK | panelday::VERDICT_SHADE));
+}
+static void testOwedEmailRefusedAgainAndAgain() {
+  owedWeakAndShade();
+  // The pass after the report of day 2, which made the weak panel's email owed; the report of day 3
+  // comes in the pause after that refusal, and no pass follows it.
+  CHECK(countOf(gSerial, "ERROR: out of memory for an email alert - not sent") == 1);
+  for (int pass = 0; pass < 2; ++pass) {
+    gMillis += 300000;  // 5 minutes after the try before, whose refusal holds the passes back that long
+    retryOwedPanelAlerts();
+  }
+  CHECK_TEXT(alertsSent(), "dev:1 shade");
+  CHECK(panelOf("dev:1").owed == panelday::OWED_WEAK && fileOwed("dev:1") == panelday::OWED_WEAK);
+  CHECK(countOf(gSerial, "out of memory for an email alert") == 3);  // and once in each of the two passes
+  // Again and again: one try in each pass, and nothing more is sent.
+  for (int pass = 0; pass < 3; ++pass) {
+    gMillis += 300000;
+    gSerial.clear();
+    retryOwedPanelAlerts();
+    CHECK(countOf(gSerial, "out of memory for an email alert") == 1 && gEmails.size() == 1);
+  }
+  // A report meanwhile: the pass after it tries it as well, and sends nothing else.
+  gMillis += 300000;
+  gSerial.clear();
+  profileReport("dev:1", 4, kNotchProf, "18.1", 100);
+  CHECK(countOf(gSerial, "out of memory for an email alert") == 1 && gEmails.size() == 1);
+  // Memory again: the next pass sends it.
+  heapRefusesSizes(0, 0);
+  gMillis += 300000;
+  retryOwedPanelAlerts();
+  CHECK_TEXT(alertsSent(), "dev:1 shade, dev:1 weak");
+  CHECK(panelOf("dev:1").owed == 0 && fileOwed("dev:1") == 0);
+  CHECK(!gEmails.empty() && gEmails.back().message.find("looks weak: its best half hour in 5 days gave 18.1 W, under "
+                                                       "half its rated 70 W") != std::string::npos);
+  CHECK(gLiveJ == 0);
+
+  // In this sketch's order: the pass after the report of day 2 is refused at the weak panel's
+  // email, as every pass stops at a refused email, and moves the turn past it. The next pass, 5
+  // minutes later, begins with the shade's email, owed since the report of day 3, sends it, and is
+  // refused at the weak panel's again, at its end, which leaves the turn where it was.
+  owedWeakAndShade();
+  CHECK(gEmails.empty());  // the pass after day 2's report stopped at the weak panel's email
+  CHECK(panelOf("dev:1").owed == (panelday::OWED_WEAK | panelday::OWED_SHADE));
+  CHECK(fileOwed("dev:1") == (panelday::OWED_WEAK | panelday::OWED_SHADE));
+  CHECK(countOf(gSerial, "out of memory for an email alert") == 1);
+  CHECK(turnAt(0, 2));
+  gMillis += 299999;
+  retryOwedPanelAlerts();  // the pause after the refusal
+  CHECK(gEmails.empty() && countOf(gSerial, "out of memory for an email alert") == 1);
+  gMillis += 1;
+  gSerial.clear();
+  retryOwedPanelAlerts();  // the shade's email, then the weak panel's again at the end
+  CHECK_TEXT(alertsSent(), "dev:1 shade");
+  CHECK(countOf(gSerial, "out of memory for an email alert") == 1);
+  CHECK(turnAt(0, 2));
+  heapRefusesSizes(0, 0);
+}
+
+// (b) 340's turns with several clients that owe several emails each. The Notecard refuses every
+// panel email: dev:1 owes three (dropping out, weak, shaded), dev:2 and dev:3 one each (dropping
+// out). Each pass is refused at its first email, no pass follows for 5 minutes, also for the
+// emails of other clients that are due, and the turn goes past the refused email: the passes take
+// the five emails in turn, from where the pass after dev:1's report of day 2 left the turn (past
+// its weak email, refused there), and each is tried within five passes, as many as there are
+// emails owed. (With a turn that went on to the client after the refused one, each of dev:1's
+// passes would begin with its first email: here its weak and shaded emails would not be tried in
+// these six passes, behind its dropping-out email, refused each time.) Then the Notecard refuses
+// dev:1's dropping-out email only: the next pass sends the emails from the turn on and is refused
+// at it, at the end of its round, and the pass after it sends dev:1's two others.
+static void testOwedEmailsTakeTurns() {
+  freshServer();
+  setSettings(0, "dev:1", kLabel70);
+  gCardRefusing = "the solar panel";  // in every panel email
+  gMillis = 1000000;
+  for (int d = 0; d < 7; ++d) profileReport("dev:1", d, kNotchProf, "18.1", 100);
+  dailyReport("dev:1", "", kDay0 + 7UL * kDaySec, 266);
+  dailyReport("dev:1", "", kDay0 + 8UL * kDaySec, 250);
+  dropBegins("dev:2", "");
+  dropBegins("dev:3", "");
+  CHECK(panelOf("dev:1").owed == (panelday::OWED_DROP | panelday::OWED_WEAK | panelday::OWED_SHADE));
+  CHECK(panelOf("dev:2").owed == panelday::OWED_DROP && panelOf("dev:3").owed == panelday::OWED_DROP);
+  CHECK(gEmails.empty() && turnAt(0, 2));  // the pass after day 2's report tried dev:1's weak email
+  const char *const kTurns[] = {"dev:1 shade", "dev:2 drop", "dev:3 drop", "dev:1 drop", "dev:1 weak", "dev:1 shade"};
+  std::vector<std::string> triedBy;  // what each pass tried
+  for (int pass = 0; pass < 6; ++pass) {
+    gMillis += 300000;
+    const size_t from = gEmailTries.size();
+    retryOwedPanelAlerts();
+    triedBy.push_back(alertsTriedSince(from));
+    CHECK_TEXT(triedBy.back(), kTurns[pass]);
+    // The pause: a pass a minute later tries nothing, though the other emails are due.
+    const size_t before = gEmailTries.size();
+    gMillis += 60000;
+    retryOwedPanelAlerts();
+    gMillis -= 60000;
+    CHECK(gEmailTries.size() == before);
+  }
+  for (const char *alert : {"dev:1 drop", "dev:1 weak", "dev:1 shade", "dev:2 drop", "dev:3 drop"}) {
+    int first = 0;
+    for (int pass = 0; pass < 5 && first == 0; ++pass) {
+      if (triedBy[pass] == alert) first = pass + 1;
+    }
+    CHECK(first >= 1 && first <= 5);
+    if (first == 0) printf("  %s not tried in the first five passes\n", alert);
+  }
+  CHECK(gEmails.empty() && turnAt(0, 4));
+  // Only dev:1's dropping-out email is refused now: the next pass goes on from the turn, past
+  // dev:1's shaded email, and is refused at dev:1's dropping-out email, at the end of its round.
+  gCardRefusing = "dev:1: the solar panel is dropping out";
+  gMillis += 300000;
+  size_t from = gEmailTries.size();
+  retryOwedPanelAlerts();
+  CHECK_TEXT(alertsTriedSince(from), "dev:2 drop, dev:3 drop, dev:1 drop");
+  CHECK(panelOf("dev:2").owed == 0 && panelOf("dev:3").owed == 0 && fileOwed("dev:2") == 0 && turnAt(0, 1));
+  // That pass sent emails and was refused: it holds the passes back as well. The next begins after
+  // the refused email: dev:1's two others, and the refused one again at its end.
+  from = gEmailTries.size();
+  gMillis += 299999;
+  retryOwedPanelAlerts();
+  CHECK(gEmailTries.size() == from);
+  gMillis += 1;
+  retryOwedPanelAlerts();
+  CHECK_TEXT(alertsTriedSince(from), "dev:1 weak, dev:1 shade, dev:1 drop");
+  CHECK_TEXT(alertsSent(), "dev:2 drop, dev:3 drop, dev:1 weak, dev:1 shade");
+  CHECK(panelOf("dev:1").owed == panelday::OWED_DROP && fileOwed("dev:1") == panelday::OWED_DROP && turnAt(0, 1));
+
+  // A refusal moves the turn to the kind after the refused email: here dev:1's shaded email (it
+  // owes no other) is refused at the pass after the report that made it owed, the turn is at
+  // dev:1's next kind (a battery too big for its panel), which it does not owe, and the next pass
+  // begins with dev:2. (A refusal of a client's last kind, the battery's backup, moves it on to the
+  // next client's first: testBatteryEmailTurns().)
+  freshServer();
+  setSettings(0, "dev:1", "{}");
+  gCardRefusing = "the solar panel";
+  gMillis = 1000000;
+  from = gEmailTries.size();
+  for (int d = 0; d < 4; ++d) profileReport("dev:1", d, kNotchProf, "55.5", 300);
+  CHECK_TEXT(alertsTriedSince(from), "dev:1 shade");
+  dropBegins("dev:2", "");
+  CHECK(panelOf("dev:1").owed == panelday::OWED_SHADE && panelOf("dev:2").owed == panelday::OWED_DROP);
+  CHECK(turnAt(0, 4));
+  gMillis += 300000;
+  from = gEmailTries.size();
+  retryOwedPanelAlerts();
+  CHECK_TEXT(alertsTriedSince(from), "dev:2 drop");
+
+  // A removal of the client that holds the turn hands it to the client after it, from that one's
+  // first email on: dev:1's weak email is refused at the pass after the report that made it owed
+  // (the turn is at its next kind), dev:1 is removed, and the next pass begins with dev:2's
+  // dropping-out email, not with its weak one or dev:3's.
+  freshServer();
+  setSettings(0, "dev:1", kLabel70);
+  setSettings(1, "dev:2", kLabel70);
+  gCardRefusing = "the solar panel";
+  gMillis = 1000000;
+  for (int d = 0; d < 3; ++d) profileReport("dev:1", d, kHillProf, "18.1", 111);
+  for (int d = 0; d < 7; ++d) profileReport("dev:2", d, kHillProf, "18.1", 111);
+  dailyReport("dev:2", "", kDay0 + 7UL * kDaySec, 266);
+  dailyReport("dev:2", "", kDay0 + 8UL * kDaySec, 250);
+  dropBegins("dev:3", "");
+  CHECK(panelOf("dev:1").owed == panelday::OWED_WEAK);
+  CHECK(panelOf("dev:2").owed == (panelday::OWED_DROP | panelday::OWED_WEAK));
+  CHECK_TEXT(alertsTriedSince(0), "dev:1 weak");
+  CHECK(turnAt(0, 2));
+  CHECK(removePanelClient("dev:1") && findPanelClient("dev:2") == &gPanelClients[0] && turnAt(0, 0));
+  gMillis += 300000;
+  from = gEmailTries.size();
+  retryOwedPanelAlerts();
+  CHECK_TEXT(alertsTriedSince(from), "dev:2 drop");
+  CHECK(gLiveJ == 0);
+}
+
+// (b) at random: tables of 1 to 20 clients, each owing some of the four kinds of email (weak and
+// too small never both), all of which the Notecard refuses. Each pass then tries one email, the
+// next owed after the one that the pass before it was refused at, so the passes take the emails
+// in turn, and each is tried within as many passes as there are emails owed. (With a turn that
+// went on to the client after the refused one, a client that owed three emails had its last
+// tried only after two rounds of the clients.)
+static void testOwedEmailsTakeTurnsAtRandom() {
+  uint32_t seed = 20261208u;
+  auto random = [&seed](uint32_t n) {
+    seed = seed * 1664525u + 1013904223u;
+    return (seed >> 8) % n;
+  };
+  int tables = 0, emails = 0, late = 0;
+  for (int table = 0; table < 400; ++table) {
+    freshServer();
+    gCardRefusing = "the solar panel";
+    gMillis = 1000000;
+    const int clients = 1 + (int)random(20);
+    std::vector<std::string> owed;  // "<who> <kind>" of each email owed, in the order of the table
+    for (int c = 0; c < clients; ++c) {
+      char uid[16];
+      snprintf(uid, sizeof(uid), "dev:%d", c + 1);
+      PanelClient *held = findOrCreatePanelClient(uid, 0, nullptr);
+      CHECK(held != nullptr);
+      if (held == nullptr) continue;
+      panelday::ClientPanel &panel = held->panel;
+      panel.saidAt = kDay0;
+      const uint32_t which = random(16);
+      if ((which & 1) != 0) {
+        panel.owed |= panelday::OWED_DROP;
+        panel.usualSunMin = 829;
+        owed.push_back(std::string(uid) + " drop");
+      }
+      if ((which & 2) != 0) {
+        const bool small = (which & 4) != 0;
+        panel.owed |= small ? panelday::OWED_SMALL : panelday::OWED_WEAK;
+        panel.verdicts |= small ? panelday::VERDICT_SMALL : panelday::VERDICT_WEAK;
+        panel.labelW = 70;
+        owed.push_back(std::string(uid) + (small ? " small" : " weak"));
+      }
+      if ((which & 8) != 0) {
+        panel.owed |= panelday::OWED_SHADE;
+        panel.verdicts |= panelday::VERDICT_SHADE;
+        owed.push_back(std::string(uid) + " shade");
+      }
+    }
+    if (owed.empty()) continue;
+    ++tables;
+    emails += (int)owed.size();
+    std::vector<std::string> tried;  // what each pass tried
+    for (size_t pass = 0; pass < owed.size(); ++pass) {
+      gMillis += 300000;
+      const size_t from = gEmailTries.size();
+      retryOwedPanelAlerts();
+      tried.push_back(alertsTriedSince(from));
+      CHECK(!tried.back().empty() && tried.back().find(", ") == std::string::npos);  // one email
+    }
+    bool allTried = true;
+    for (const std::string &email : owed) {
+      allTried = allTried && std::find(tried.begin(), tried.end(), email) != tried.end();
+    }
+    CHECK(allTried);
+    late += allTried ? 0 : 1;
+    CHECK(gEmails.empty() && gLiveJ == 0);
+  }
+  printf("  (owed emails at random: %d tables, %d emails, %d tables with an email not tried in as many passes as "
+         "were owed)\n", tables, emails, late);
+}
+
+// (c) A verdict that ends before its email is sent: the email is no longer owed, and none goes
+// out, at the report that ends it or later (panelday::ClientPanel::verdictStep()). Way 0: the weak
+// panel's email is refused at its report, and the next day's best half hour is WEAK_END_PERCENT of
+// the rated power (38.5 W of 70 W).
+// Way 1: the label is taken out of the settings before the next day. Way 2: the shade's email is
+// refused at its report, and a clear day without the dip ends it at once.
+static void testVerdictEndsBeforeItsEmail() {
+  for (int way = 0; way < 3; ++way) {
+    freshServer();
+    setSettings(0, "dev:1", way == 2 ? "{}" : kLabel70);
+    gCardRefusing = "the solar panel";
+    gMillis = 1000000;
+    int days = 0;
+    if (way < 2) {
+      for (; days < 3; ++days) profileReport("dev:1", days, kHillProf, "18.1", 111);
+      CHECK(panelOf("dev:1").owed == panelday::OWED_WEAK && fileOwed("dev:1") == panelday::OWED_WEAK);
+    } else {
+      for (; days < 4; ++days) profileReport("dev:1", days, kNotchProf, "55.5", 300);
+      CHECK(panelOf("dev:1").owed == panelday::OWED_SHADE && fileOwed("dev:1") == panelday::OWED_SHADE);
+    }
+    CHECK(gEmails.empty() && !gEmailTries.empty());
+    // The Notecard would take the email now.
+    gCardRefusing.clear();
+    const size_t from = gEmailTries.size();
+    if (way == 0) {
+      profileReport("dev:1", days, kHillProf, "38.5", 200);
+    } else if (way == 1) {
+      setSettings(0, "dev:1", "{\"site\":\"North\"}");
+      profileReport("dev:1", days, kHillProf, "18.1", 111);
+    } else {
+      profileReport("dev:1", days, kHillProf, "55.5", 353);
+    }
+    CHECK(logHas(way < 2 ? "Solar panel of dev:1 no longer looks weak" : "Solar panel of dev:1 no longer looks shaded",
+                 "info"));
+    CHECK(panelOf("dev:1").verdicts == 0 && panelOf("dev:1").owed == 0 && fileOwed("dev:1") == 0);
+    CHECK(panelOf("dev:1").labelW == (way == 0 ? 70 : 0));
+    for (int pass = 0; pass < 3; ++pass) {
+      gMillis += 300000;
+      retryOwedPanelAlerts();
+    }
+    CHECK(gEmails.empty() && gEmailTries.size() == from);
+  }
+}
+
+// (d) The label's power comes from the client's settings as the server holds them (their
+// "solarPanel": two panels of 35 W, so 70 W), and stays as it was when they cannot be read: no
+// settings held (the server never set the client up, or gave them up to make room for another
+// client's), settings that are not a JSON object (empty, cut off, not JSON, or JSON of another
+// kind), or no memory to read them. Read as 0, the label would end the weak panel's verdict, and
+// it would begin again on the third work day after the label was read again, with a second email.
+// (Before, settings that are JSON of another kind, or some words that are not JSON, read as no
+// label: through the filter they read as nothing, with no error.)
+static void testLabelFromSettings() {
+  freshServer();
+  setSettings(0, "dev:1", kLabel70);
+  for (int d = 0; d < 3; ++d) profileReport("dev:1", d, kHillProf, "18.1", 111);
+  CHECK(panelOf("dev:1").labelW == 70 && panelOf("dev:1").verdicts == panelday::VERDICT_WEAK);
+  CHECK_TEXT(alertsSent(), "dev:1 weak");
+  CHECK(!gEmails.empty() && gEmails[0].message.find("under half its rated 70 W") != std::string::npos);
+  int day = 3;
+  const char *const kUnread[] = {nullptr, "", "{\"solarPanel\":{\"watts\":35,", "not JSON", "solarPanel: 35 W",
+                                 "[{\"solarPanel\":{\"watts\":35,\"count\":2}}]", "\"70 W\""};
+  for (const char *payload : kUnread) {
+    if (payload == nullptr) {
+      gClientConfigCount = 0;  // none held
+    } else {
+      setSettings(0, "dev:1", payload);
+    }
+    gLog.clear();
+    profileReport("dev:1", day++, kHillProf, "18.1", 111);
+    CHECK(panelOf("dev:1").labelW == 70 && panelOf("dev:1").verdicts == panelday::VERDICT_WEAK);
+    CHECK(!logHas("no longer looks weak", "info"));
+  }
+  // The settings are back, with no label: that is 0, and the verdict ends.
+  setSettings(0, "dev:1", "{\"site\":\"North\"}");
+  profileReport("dev:1", day++, kHillProf, "18.1", 111);
+  CHECK(panelOf("dev:1").labelW == 0 && panelOf("dev:1").verdicts == 0);
+  CHECK(logHas("Solar panel of dev:1 no longer looks weak", "info"));
+  CHECK_TEXT(alertsSent(), "dev:1 weak");
+  // No memory to read them: the read gives the label it was given to keep (55 here), and never 0,
+  // wherever the memory runs out; with memory it gives the settings' 100 W.
+  setSettings(0, "dev:1", "{\"site\":\"North\",\"solarPanel\":{\"model\":\"SP-50\",\"watts\":50,\"count\":2}}");
+  panelday::ClientPanel held55;
+  memset(&held55, 0, sizeof(held55));
+  held55.labelW = 55;
+  int kept = 0;
+  for (long works = 0; works < 40; ++works) {
+    heapLeft(works, 1);
+    const uint16_t label = panelSettingsFor("dev:1", held55).labelW;
+    const bool ranOut = gAlloc.failed > 0;
+    heapLeft(-1);
+    CHECK(label == (ranOut ? 55 : 100));
+    kept += ranOut ? 1 : 0;
+  }
+  CHECK(kept >= 2 && panelSettingsFor("dev:1", held55).labelW == 100);
+  // ... and so at a day: the first allocation of the read fails, and the day is judged against
+  // the label held (here 0, since the last day), then the next with the 100 W read.
+  {
+    char json[512];
+    snprintf(json, sizeof(json),
+             "{\"c\":\"dev:1\",\"s\":\"\",\"t\":%lu,\"p\":0,\"v\":12.9,\"vs\":\"mppt\","
+             "\"solar\":{\"bv\":12.9,\"av\":0.3,\"panel\":{\"seen\":1440,\"sun\":829,\"vMax\":19.2,\"wMax\":54.9,"
+             "\"pk\":18.1,\"wh\":111,\"prof\":\"%s\"}},"
+             "\"sensors\":[],\"m\":false}",
+             (unsigned long)(kDay0 + (uint32_t)day * kDaySec), kHillProf);
+    JsonDocument doc;
+    CHECK(deserializeJson(doc, json) == DeserializationError::Ok);
+    gNow = (double)(kDay0 + (uint32_t)day * kDaySec) + 40.0;
+    const uint8_t daysBefore = panelOf("dev:1").strip.size();
+    heapLeft(0, 1);
+    handleDaily(doc, gNow - 10.0);
+    CHECK(gAlloc.failed == 1);
+    heapLeft(-1);
+    ++day;
+    CHECK(panelOf("dev:1").labelW == 0 && panelOf("dev:1").strip.size() == daysBefore + 1);
+  }
+  // Entered again after none, the rated power marks the days held as a higher one does (they may
+  // be of another panel): weak is said again on the third work day after it.
+  profileReport("dev:1", day++, kHillProf, "18.1", 111);
+  CHECK(panelOf("dev:1").labelW == 100 && panelOf("dev:1").verdicts == 0 && gEmails.size() == 1);
+  profileReport("dev:1", day++, kHillProf, "18.1", 111);
+  profileReport("dev:1", day++, kHillProf, "18.1", 111);
+  CHECK(panelOf("dev:1").labelW == 100 && panelOf("dev:1").verdicts == panelday::VERDICT_WEAK);
+  CHECK(fileOwed("dev:1") == 0 && gEmails.size() == 2);
+  CHECK(!gEmails.empty() && gEmails.back().message.find("under half its rated 100 W") != std::string::npos);
+}
+
+// A report whose own time the server does not take, as it is more than CLOCK_AHEAD_SEC ahead of
+// when its note reached Notehub (panelday::noteTime()): its day ends at the note's time, with its
+// other figures, and without its profile. The profile's half hours are of the client's clock,
+// turned to the report's own time (Watch::turnTo()), and the server places them from the day's
+// end (panelday::heldHalf()): from the note's time, those of a report stamped an hour and a half
+// ahead would stand in part for the day before. A report at most CLOCK_AHEAD_SEC ahead keeps its
+// own time and its profile, and so does one whose note has no time at Notehub, held against the
+// server's clock.
+static void testNoProfileAtTheNotesTime() {
+  freshServer();
+  const auto report = [](double own, double atNotehub, double serverNow, bool withProfile) {
+    char more[128] = "";
+    if (withProfile) {
+      snprintf(more, sizeof(more), ",\"pk\":18.1,\"wh\":111,\"prof\":\"%s\"", kHillProf);
+    }
+    gNow = serverNow;
+    char json[512];
+    snprintf(json, sizeof(json),
+             "{\"c\":\"dev:1\",\"s\":\"\",\"t\":%.0f,\"p\":0,\"v\":12.9,\"vs\":\"mppt\","
+             "\"solar\":{\"bv\":12.9,\"av\":0.3,\"panel\":{\"seen\":1440,\"sun\":600,\"vMax\":19.2,\"wMax\":54.9%s}},"
+             "\"sensors\":[],\"m\":false}",
+             own, more);
+    dailyNote(json, atNotehub);
+  };
+  const auto figuresKept = [](const panelday::DayMark *day, uint32_t end) {
+    return day != nullptr && day->end == end && day->seenMin == 1440 && day->sunMin == 600 &&
+           day->maxVTenths == 192 && day->bestWTenths == 549;
+  };
+  const auto withProfile = [](const panelday::DayMark *day) {
+    return day != nullptr && panelday::hasProfile(*day) && day->peakWTenths == 181 && day->wattHours == 111;
+  };
+  const auto without = [](const panelday::DayMark *day) {
+    return day != nullptr && !panelday::hasProfile(*day) && day->peakWTenths == 0 && day->wattHours == 0;
+  };
+  const char *const kLeftOut =
+      "Panel day from dev:1 ends at its note's time, not the report's: its profile is left out";
+  // The report's own time, the same as the note's: kept, with its profile.
+  uint32_t end = kDay0 + kDaySec;
+  gSerial.clear();
+  report((double)end, (double)end, (double)end + 40.0, true);
+  CHECK(figuresKept(panelOf("dev:1").strip.newest(), end) && withProfile(panelOf("dev:1").strip.newest()));
+  // CLOCK_AHEAD_SEC ahead of the note: the same.
+  end = kDay0 + 2UL * kDaySec;
+  report((double)end, (double)end - 600.0, (double)end + 40.0, true);
+  CHECK(figuresKept(panelOf("dev:1").strip.newest(), end) && withProfile(panelOf("dev:1").strip.newest()));
+  CHECK(gSerial.find(kLeftOut) == std::string::npos);
+  // A second more: the note's time, the day's other figures, and no profile, which is said.
+  end = kDay0 + 3UL * kDaySec;
+  report((double)end + 601.0, (double)end, (double)end + 40.0, true);
+  CHECK(figuresKept(panelOf("dev:1").strip.newest(), end) && without(panelOf("dev:1").strip.newest()));
+  CHECK(gSerial.find(kLeftOut) != std::string::npos);
+  // Stamped an hour and a half ahead.
+  end = kDay0 + 4UL * kDaySec;
+  report((double)end + 5400.0, (double)end, (double)end + 40.0, true);
+  CHECK(figuresKept(panelOf("dev:1").strip.newest(), end) && without(panelOf("dev:1").strip.newest()));
+  // No time of the report's own (a client whose clock is not set sends no profile: one that came
+  // with such a report would be left out all the same).
+  end = kDay0 + 5UL * kDaySec;
+  report(0.0, (double)end, (double)end + 40.0, true);
+  CHECK(figuresKept(panelOf("dev:1").strip.newest(), end) && without(panelOf("dev:1").strip.newest()));
+  // A report ahead without a profile: nothing is left out, and nothing said.
+  end = kDay0 + 6UL * kDaySec;
+  gSerial.clear();
+  report((double)end + 5400.0, (double)end, (double)end + 40.0, false);
+  CHECK(figuresKept(panelOf("dev:1").strip.newest(), end) && without(panelOf("dev:1").strip.newest()));
+  CHECK(gSerial.find(kLeftOut) == std::string::npos);
+  // A note without a time at Notehub: the report's time is held against the server's clock, and
+  // taken with its profile up to CLOCK_AHEAD_SEC ahead of it ...
+  end = kDay0 + 7UL * kDaySec;
+  report((double)end + 600.0, 0.0, (double)end, true);
+  CHECK(figuresKept(panelOf("dev:1").strip.newest(), end + 600) && withProfile(panelOf("dev:1").strip.newest()));
+  // ... while further ahead the day has no time, and is not kept (testDailyReport()).
+  report((double)end + 86400.0 + 601.0, 0.0, (double)end + 86400.0, true);
+  CHECK(panelOf("dev:1").strip.newest() && panelOf("dev:1").strip.newest()->end == end + 600);
+  CHECK(panelOf("dev:1").strip.size() == 7);
+  // The days without their profiles are written so, and read back so after a restart.
+  CHECK(!gPanelDaysDirty);
+  restartServer({"dev:1"});
+  const panelday::Strip &strip = panelOf("dev:1").strip;
+  CHECK(strip.size() == 7 && withProfile(&strip.at(0)) && withProfile(&strip.at(1)) && without(&strip.at(2)) &&
+        without(&strip.at(3)) && without(&strip.at(4)) && without(&strip.at(5)) && withProfile(&strip.at(6)));
+}
+
+// (e) The shaded hours are told on the server's clock: its time zone setting, which the daily
+// email's schedule goes by, with an hour more while daylight saving time is set
+// (panelOffsetMinutes()). The dip is from 11:00 to 12:00 UTC: 05:00 to 06:00 at 6 hours behind
+// UTC, 06:00 to 07:00 with daylight saving time, 16:30 to 17:30 at 5.5 hours ahead, and in UTC
+// when no zone is set. The email, the serial log's line, the daily email's line and the site
+// page's badge all say the same. The daily email has the line while the newest day is recent,
+// for 48 hours after its end (panelday::fresh()). An email that was owed goes out with the hours
+// on the clock that the server has when it is sent.
+static void testShadedHoursOnServerClock() {
+  struct Zone {
+    int16_t offset;
+    bool dst;
+    const char *hours;
+  };
+  const Zone kZones[] = {{-360, false, "05:00 to 06:00 (server time)"},
+                         {-360, true, "06:00 to 07:00 (server time)"},
+                         {330, false, "16:30 to 17:30 (server time)"},
+                         {0, false, "11:00 to 12:00 (UTC)"}};
+  for (const Zone &zone : kZones) {
+    freshServer();
+    gConfig.dailyTzOffsetMinutes = zone.offset;
+    gConfig.dailyDstEnabled = zone.dst;
+    setSettings(0, "dev:1", "{}");
+    for (int d = 0; d < 4; ++d) profileReport("dev:1", d, kNotchProf, "55.5", 300);
+    CHECK_TEXT(alertsSent(), "dev:1 shade");
+    CHECK_TEXT(gEmails.empty() ? "" : gEmails[0].message,
+               std::string("dev:1: the solar panel looks shaded from ") + zone.hours +
+                   ". At that time it gave half or less of what it gave before and after, on at least 4 of the "
+                   "last 4 days. Cloud does not keep to the clock: look for a pole, a tank, a tree or a building in "
+                   "the sun's path.");
+    CHECK(logHas((std::string("Solar panel of dev:1 looks shaded from ") + zone.hours).c_str(), "warn"));
+    const double end = (double)(kDay0 + 3UL * kDaySec);
+    CHECK_TEXT(emailLines(end + 48.0 * 3600.0),
+               std::string("{\"panels\":[{\"client\":\"dev:1\",\"text\":\"the solar panel looks shaded from ") +
+                   zone.hours + "\"}]}");
+    CHECK_TEXT(emailLines(end + 48.0 * 3600.0 + 1.0), "null");
+    CHECK(pageJson("dev:1").find(std::string("\"txt\":\"the solar panel looks shaded from ") + zone.hours + "\"") !=
+          std::string::npos);
+  }
+  // Owed while the clock was UTC, sent once the server is 6 hours behind it.
+  freshServer();
+  setSettings(0, "dev:1", "{}");
+  gCardRefusing = "the solar panel";
+  gMillis = 1000000;
+  for (int d = 0; d < 4; ++d) profileReport("dev:1", d, kNotchProf, "55.5", 300);
+  CHECK(gEmails.empty() && !gEmailTries.empty());
+  CHECK(!gEmailTries.empty() && gEmailTries.back().find("from 11:00 to 12:00 (UTC)") != std::string::npos);
+  gCardRefusing.clear();
+  gConfig.dailyTzOffsetMinutes = -360;
+  gMillis += 300000;
+  retryOwedPanelAlerts();
+  CHECK(gEmails.size() == 1);
+  const std::string sent = gEmails.empty() ? "" : gEmails[0].message;
+  CHECK(sent.find("looks shaded from 05:00 to 06:00 (server time)") != std::string::npos);
+  gConfig = {0, false};
+}
+
+// The shade that was said is held through days that cannot show it (a grey fortnight leaves no
+// day that shows the dip), and the half hours that hold it are kept in the file of panel days
+// with their shoulder: a restart of the server during the hold reads them back, so the shade
+// stays said, the page tells its half hours, and the notch that shows again on days with sun is
+// not said again (no second email). A clear day that gives those half hours lit, with sun enough
+// before and after them to have shown the dip, ends it, and a restart then reads none.
+static size_t panelLogCount(const char *needle, const char *level) {
+  size_t n = 0;
+  for (const LogLine &l : gLog) {
+    if (l.message.find(needle) != std::string::npos && l.level == level && l.source == "panel") ++n;
+  }
+  return n;
+}
+static void testShadeHeldOverRestart() {
+  const std::string held = "," + std::to_string(panelday::VERDICT_SHADE) + ",0,0,0,0,0,12582912,305,";
+  for (int removed = 0; removed < 2; ++removed) {
+    freshServer();
+    setSettings(0, "dev:1", "{}");
+    for (int d = 0; d < 4; ++d) profileReport("dev:1", d, kNotchProf, "55.5", 300);
+    CHECK_TEXT(alertsSent(), "dev:1 shade");
+    // 11:00 to 12:00 UTC, and the lower shoulder of its days: 5 of 9 at 55.5 W, 30.5 W.
+    CHECK(panelOf("dev:1").shadeKept() == (3ULL << 22) && panelOf("dev:1").shadeShoulders[0] == 305);
+    // Fourteen grey days, 10 W at best: the days of the notch leave the strip, and none of these
+    // can show the dip or its half hours lit.
+    for (int d = 4; d < 18; ++d) profileReport("dev:1", d, kHillProf, "10.0", 60);
+    CHECK(panelOf("dev:1").verdicts == panelday::VERDICT_SHADE && panelOf("dev:1").owed == 0);
+    CHECK(panelday::shadeSlotsToTell(panelOf("dev:1").strip) == 0 && panelOf("dev:1").strip.size() == 14);
+    CHECK(panelLogCount("no longer looks shaded", "info") == 0);
+    CHECK(fileText().find(held) != std::string::npos);
+    restartServer({});
+    CHECK(gPanelDaysTaken && panelOf("dev:1").verdicts == panelday::VERDICT_SHADE &&
+          panelOf("dev:1").strip.size() == 14);
+    CHECK(panelOf("dev:1").shadeKept() == (3ULL << 22) && panelOf("dev:1").shadeShoulders[0] == 305);
+    CHECK(pageJson("dev:1").find("\"txt\":\"the solar panel looks shaded from 11:00 to 12:00 (UTC)\"") !=
+          std::string::npos);
+    for (int d = 18; d < 21; ++d) profileReport("dev:1", d, kHillProf, "10.0", 60);
+    CHECK(panelOf("dev:1").verdicts == panelday::VERDICT_SHADE && fileText().find(held) != std::string::npos);
+    if (removed == 0) {
+      // The obstacle is still there: the notch shows again on days with sun, and is not said again.
+      for (int d = 21; d < 25; ++d) profileReport("dev:1", d, kNotchProf, "55.5", 300);
+      CHECK_TEXT(alertsSent(), "dev:1 shade");
+      CHECK(panelLogCount("looks shaded from", "warn") == 1 && panelLogCount("no longer looks shaded", "info") == 0);
+      CHECK(panelOf("dev:1").verdicts == panelday::VERDICT_SHADE && panelOf("dev:1").shadeKept() == (3ULL << 22));
+    } else {
+      // It was taken away: the first clear day gives its half hours lit, and ends it.
+      profileReport("dev:1", 21, kHillProf, "55.5", 300);
+      CHECK(panelLogCount("no longer looks shaded", "info") == 1);
+      CHECK(panelOf("dev:1").verdicts == 0 && panelOf("dev:1").shadeKept() == 0 &&
+            panelOf("dev:1").shadeShoulders[0] == 0);
+      restartServer({});
+      CHECK(panelOf("dev:1").verdicts == 0 && panelOf("dev:1").shadeKept() == 0 &&
+            panelOf("dev:1").strip.size() == 14);
+      CHECK_TEXT(alertsSent(), "dev:1 shade");
+    }
+  }
+}
+
+// Two shadows, from 11:00 to 12:00 and from 14:00 to 15:00 UTC, are said of dev:1 and held by
+// their half hours through fourteen grey days. A clear day shows the first dip and not the second:
+// the half hours of the second go, the first's still hold shade with no second email, the site page
+// names the first alone, and the file keeps it so, also over a restart (shadeSlotsGone()). A clear
+// day without either dip ends it.
+static void testTwoShadesHeldOverRestart() {
+  static const char *const kTwoDipsProf = "................0123452289871143210.............";
+  const std::string head = "," + std::to_string(panelday::VERDICT_SHADE) + ",0,0,0,0,0,";
+  freshServer();
+  setSettings(0, "dev:1", "{}");
+  for (int d = 0; d < 4; ++d) profileReport("dev:1", d, kTwoDipsProf, "55.5", 300);
+  CHECK_TEXT(alertsSent(), "dev:1 shade");
+  for (int d = 4; d < 18; ++d) profileReport("dev:1", d, kHillProf, "10.0", 60);
+  CHECK(panelOf("dev:1").verdicts == panelday::VERDICT_SHADE && panelOf("dev:1").shadeKept() == 0x30C00000ULL);
+  CHECK(fileText().find(head + std::to_string(0x30C00000ULL) + ",16384305,") != std::string::npos);
+  CHECK(pageJson("dev:1").find("\"txt\":\"the solar panel looks shaded from 11:00 to 12:00 and 14:00 to 15:00 (UTC)\"") !=
+        std::string::npos);
+  profileReport("dev:1", 18, kNotchProf, "55.5", 300);
+  CHECK(panelOf("dev:1").verdicts == panelday::VERDICT_SHADE && panelOf("dev:1").shadeKept() == (3ULL << 22) &&
+        panelOf("dev:1").shadeShoulders[0] == 305 && panelOf("dev:1").shadeShoulders[1] == 0);
+  CHECK_TEXT(alertsSent(), "dev:1 shade");
+  CHECK(panelLogCount("no longer looks shaded", "info") == 0);
+  CHECK(fileText().find(head + "12582912,305,") != std::string::npos);
+  restartServer({});
+  CHECK(gPanelDaysTaken && panelOf("dev:1").verdicts == panelday::VERDICT_SHADE &&
+        panelOf("dev:1").shadeKept() == (3ULL << 22));
+  CHECK(pageJson("dev:1").find("\"txt\":\"the solar panel looks shaded from 11:00 to 12:00 (UTC)\"") != std::string::npos);
+  profileReport("dev:1", 19, kHillProf, "55.5", 300);
+  CHECK(panelOf("dev:1").verdicts == 0 && panelOf("dev:1").shadeKept() == 0);
+  CHECK(panelLogCount("no longer looks shaded", "info") == 1);
+  CHECK_TEXT(alertsSent(), "dev:1 shade");
+}
+
+// Two shadows of dev:1 said with one email, then six days of clear mornings and cloud from 13:30
+// (the first dip shows; the second's time is neither dipped nor lit), then fourteen grey days. The
+// second shadow's days leave the two weeks while the first's still show it: its half hours stay
+// kept beside the first's, in the file too, and the page names both. After a restart, clear days
+// without the first dip and with the second hold shade with the second, with no "no longer looks
+// shaded" log and no second email. (Before, the half hours kept became the first shadow's alone:
+// the first such day ended shade, and the fourth said it again, with a second email.)
+static void testTwoShadesKeptApartOverRestart() {
+  static const char *const kTwoDipsProf = "................0123452289871143210.............";
+  static const char *const kCloudFrom1330Prof = "................0123452289821111110.............";
+  static const char *const kSecondDipProf = "................0123456789871143210.............";
+  const std::string head = "," + std::to_string(panelday::VERDICT_SHADE) + ",0,0,0,0,0,";
+  freshServer();
+  setSettings(0, "dev:1", "{}");
+  for (int d = 0; d < 4; ++d) profileReport("dev:1", d, kTwoDipsProf, "55.5", 300);
+  CHECK_TEXT(alertsSent(), "dev:1 shade");
+  for (int d = 4; d < 10; ++d) profileReport("dev:1", d, kCloudFrom1330Prof, "55.5", 250);
+  for (int d = 10; d < 16; ++d) profileReport("dev:1", d, kHillProf, "10.0", 60);
+  // The first's days still show it, and the second's no longer do: the page names both.
+  CHECK(pageJson("dev:1").find("\"txt\":\"the solar panel looks shaded from 11:00 to 12:00 and 14:00 to 15:00 (UTC)\"") !=
+        std::string::npos);
+  for (int d = 16; d < 24; ++d) profileReport("dev:1", d, kHillProf, "10.0", 60);
+  CHECK(panelOf("dev:1").verdicts == panelday::VERDICT_SHADE && panelOf("dev:1").shadeKept() == 0x30C00000ULL);
+  CHECK(fileText().find(head + std::to_string(0x30C00000ULL) + ",16384305,") != std::string::npos);
+  restartServer({});
+  CHECK(gPanelDaysTaken && panelOf("dev:1").verdicts == panelday::VERDICT_SHADE &&
+        panelOf("dev:1").shadeKept() == 0x30C00000ULL);
+  CHECK(panelOf("dev:1").shadeShoulders[0] == 305 && panelOf("dev:1").shadeShoulders[1] == 250);
+  CHECK(pageJson("dev:1").find("\"txt\":\"the solar panel looks shaded from 11:00 to 12:00 and 14:00 to 15:00 (UTC)\"") !=
+        std::string::npos);
+  bool held = true;
+  for (int d = 24; d < 30; ++d) {
+    profileReport("dev:1", d, kSecondDipProf, "55.5", 300);
+    held = held && panelOf("dev:1").verdicts == panelday::VERDICT_SHADE && panelOf("dev:1").shadeKept() == 0x30000000ULL;
+  }
+  CHECK(held);
+  CHECK(panelLogCount("no longer looks shaded", "info") == 0);
+  CHECK_TEXT(alertsSent(), "dev:1 shade");
+  CHECK(pageJson("dev:1").find("\"txt\":\"the solar panel looks shaded from 14:00 to 15:00 (UTC)\"") != std::string::npos);
+}
+
+// Each of two shadows held is kept in the file with its own shoulder, and after a restart a day as
+// bright as each one's own days shows it gone: a clear day of 38.0 W, a little dimmer after 13:30,
+// gives 11:00 lit at over three quarters of the first's 30.5 W and 14:00 at over three quarters
+// of the second's 25.0 W, and ends shade, with a "no longer looks shaded" log and no second
+// email. (Held both to the higher shoulder, 14:00 at 20.9 W kept shade said.)
+static void testEachShadowItsOwnShoulderOverRestart() {
+  static const char *const kTwoDipsProf = "................0123452289871143210.............";
+  static const char *const kDimAfternoonProf = "................0123456789875543210.............";
+  freshServer();
+  setSettings(0, "dev:1", "{}");
+  for (int d = 0; d < 4; ++d) profileReport("dev:1", d, kTwoDipsProf, "55.5", 300);
+  CHECK_TEXT(alertsSent(), "dev:1 shade");
+  for (int d = 4; d < 18; ++d) profileReport("dev:1", d, kHillProf, "10.0", 60);
+  CHECK(panelOf("dev:1").verdicts == panelday::VERDICT_SHADE && panelOf("dev:1").shadeKept() == 0x30C00000ULL);
+  CHECK(fileText().find("," + std::to_string(0x30C00000ULL) + ",16384305,") != std::string::npos);
+  restartServer({});
+  CHECK(gPanelDaysTaken && panelOf("dev:1").verdicts == panelday::VERDICT_SHADE);
+  CHECK(panelOf("dev:1").shadeShoulders[0] == 305 && panelOf("dev:1").shadeShoulders[1] == 250);
+  profileReport("dev:1", 18, kDimAfternoonProf, "38.0", 230);
+  CHECK(panelOf("dev:1").verdicts == 0 && panelOf("dev:1").shadeKept() == 0);
+  CHECK(panelLogCount("no longer looks shaded", "info") == 1);
+  CHECK_TEXT(alertsSent(), "dev:1 shade");
+}
+
+// Too small is said of dev:1 (two panels of 35 W, the battery taking all they give), then 13 or 14
+// daily reports come with snow on the panel, then the same hungry days again. Days that show
+// nothing of the battery neither begin too small nor end it, however many come (the header's top
+// comment): it is held through the snow, also once no day held is read (the fourteenth report),
+// the site page keeps its words and the file its line, and its email goes out once. (Before, the
+// fourteenth such report ended it, the hungry days after showed a panel that was OK for four days,
+// and a second email said it again.)
+// The report of a day under snow, as the client writes it: every half hour known and none with
+// sun (writeProfile(): pk 0, wh 0, '.' throughout), the panel a couple of volts, the alarm on.
+static void verifierSnowDay(const char *uid, int d, unsigned darkHours) {
+  const uint32_t end = kDay0 + (uint32_t)d * kDaySec;
+  char json[640];
+  snprintf(json, sizeof(json),
+           "{\"c\":\"%s\",\"s\":\"\",\"t\":%lu,\"p\":0,\"v\":12.4,\"vs\":\"mppt\","
+           "\"solar\":{\"bv\":12.4,\"av\":2.1,\"panel\":{\"seen\":1440,\"sun\":0,\"vMax\":2.1,\"wMax\":0,"
+           "\"dark\":%u,\"wh\":0,\"pk\":0,\"prof\":\"................................................\"}},"
+           "\"sensors\":[],\"m\":false}",
+           uid, (unsigned long)end, darkHours);
+  gNow = (double)end + 40.0;
+  dailyNote(json, (double)end + 30.0);
+}
+
+static void testVerifierSnowFortnight() {
+  for (int snow : {13, 14}) {
+    freshServer();
+    setSettings(0, "dev:1", kLabel70);
+    int d = 0;
+    for (; d < 10; ++d) profileReport("dev:1", d, kHillProf, "55.5", 353, 600);
+    CHECK(panelOf("dev:1").verdicts == panelday::VERDICT_SMALL);
+    CHECK_TEXT(alertsSent(), "dev:1 small");
+    gLog.clear();
+    bool held = true;
+    for (int i = 0; i < snow; ++i, ++d) {
+      verifierSnowDay("dev:1", d, 24u * (unsigned)i + 26u);
+      held = held && panelOf("dev:1").verdicts == panelday::VERDICT_SMALL;
+    }
+    CHECK(held && !logHas("no longer looks too small", "info"));
+    CHECK(panelday::readDays(panelOf("dev:1").strip, 70).profiledDays == (snow == 14 ? 0 : 1));
+    // The site page: no steady sun, with the words of what is held; the best only while a day
+    // held gives one.
+    const std::string page = pageJson("dev:1");
+    CHECK(page.find("\"st\":\"noSun\"") != std::string::npos && page.find("\"vd\":2,") != std::string::npos);
+    CHECK(page.find("\"txt\":\"the solar panel looks too small for this site: the battery took all it gave on most "
+                    "days of a week, and too few days since have shown it filling\"") != std::string::npos);
+    CHECK((page.find("\"pk\":") != std::string::npos) == (snow == 13));
+    // The file's line is read back after a restart.
+    restartServer({"dev:1"});
+    CHECK(panelOf("dev:1").verdicts == panelday::VERDICT_SMALL && panelOf("dev:1").owed == 0);
+    for (int i = 0; i < 6; ++i, ++d) {
+      profileReport("dev:1", d, kHillProf, "55.5", 353, 600);
+      held = held && panelOf("dev:1").verdicts == panelday::VERDICT_SMALL &&
+             pageJson("dev:1").find("\"st\":\"small\"") != std::string::npos;
+    }
+    CHECK(held);
+    CHECK_TEXT(alertsSent(), "dev:1 small");
+    CHECK(!logHas("no longer looks too small", "info") && !logHas("looks too small for this site", "warn"));
+  }
+}
+
+// The file of panel days with the profiles' days and the battery's figures (version 2): its widest
+// line, 1597 characters with the newline, for an id of 47 characters, the battery's widest figures,
+// as much said and owed at once as a line can hold, three shadows held in 15 digits of half hours,
+// each with the highest shoulder, fourteen days with profiles of their own and the site's use at
+// the largest figures there are, and the most usual sun a line read from the file can give (the
+// header's suite measures 1596 with what a server can work out itself, 1440 minutes). A table of
+// twenty such clients is written and read back whole through the server's own buffers (one of
+// CLIENT_LINE_MAX for each client to write, and one of CLIENT_LINE_MAX + 1 to read a line). A line
+// that is cut off (the file ends in it) is not read and is counted, and the other lines are; so is
+// a line too long for the buffer that reads it. A file of 340's lines (version 1) is read whole:
+// its owed email goes out, and the file is written again in version 2.
+static panelday::ClientPanel widestPanel() {
+  panelday::ClientPanel panel;
+  memset(&panel, 0, sizeof(panel));
+  panel.usualSunMin = 65535;
+  panel.dropAt = 4294967295UL;
+  panel.darkHours = 65535;
+  panel.saidAt = 4294967295UL;
+  // Weak and too small are never said both, nor too big and on the big side, and the margin is
+  // never said with too small or weak. Each verdict with an alert has the day that began it.
+  panel.owed = panelday::OWED_DROP | panelday::OWED_SHADE | panelday::OWED_BIG | panelday::OWED_MARGIN |
+               panelday::OWED_BACKUP;
+  panel.verdicts =
+      panelday::VERDICT_SHADE | panelday::VERDICT_BIG | panelday::VERDICT_MARGIN | panelday::VERDICT_BACKUP;
+  for (uint8_t kind = 1; kind < panelday::ALERT_KINDS; ++kind) {
+    if ((panel.verdicts & panelday::VERDICT_OF_ALERT[kind]) != 0) panel.verdictAt[kind - 1] = 4294967295UL;
+  }
+  panel.labelW = 65535;
+  panel.batteryAh = panelday::BATTERY_AH_MAX;
+  panel.batteryType = BATTERY_TYPE_AGM;
+  panel.nominalV = 24;
+  panel.raisedAt = 4000000013UL;  // the newest day's end: a later one is not read back
+  // Three runs of half hours (from 00:00, from 01:00, and from 02:00 to 23:30), each with a
+  // shoulder of its own at the highest there is: 15 digits each.
+  uint16_t highest[panelday::SHADE_SHOULDERS];
+  for (uint8_t k = 0; k < panelday::SHADE_SHOULDERS; ++k) highest[k] = panelday::SHADE_SHOULDER_MAX;
+  panel.keepShade(0x7FFFFFFFFFF5ULL, highest);
+  for (uint8_t i = 0; i < panelday::STRIP_DAYS; ++i) {
+    panelday::DayMark m;
+    memset(&m, 0, sizeof(m));
+    m.end = 4000000000UL + i;
+    m.seenMin = 65535;
+    m.sunMin = 65535;
+    m.maxVTenths = 2000;
+    m.bestWTenths = 65535;
+    // A profile of its own for each day, as a panel's days have: the JSON documents keep one copy
+    // of a text that comes more than once, and would take less memory than they can.
+    char prof[panelday::SLOTS + 1];
+    memcpy(prof, kHillProf, sizeof(prof));
+    prof[i] = '-';
+    CHECK(panelday::setProfile(&m, prof, 65535, 65535));
+    m.useWh = 65535;
+    CHECK(panel.strip.add(m));
+  }
+  return panel;
+}
+static const size_t kWidestLine = 1656;  // with the newline
+static void testFileWithProfiles() {
+  freshServer();
+  const panelday::ClientPanel widest = widestPanel();
+  std::vector<std::string> ids;
+  for (int c = 0; c < MAX_CLIENT_METADATA; ++c) {
+    char id[64];
+    snprintf(id, sizeof(id), "dev:86000000000000100000000000000000000000000%02d", c);
+    CHECK(strlen(id) == panelday::CLIENT_ID_MAX);
+    ids.push_back(id);
+    PanelClient *held = findOrCreatePanelClient(id, 0, &widest);
+    CHECK(held != nullptr);
+    if (held != nullptr) held->panel = widest;
+  }
+  CHECK(gPanelClientCount == MAX_CLIENT_METADATA);
+  gPanelDaysDirty = true;
+  savePanelDaysIfDirty(true);
+  CHECK(!gPanelDaysDirty);
+  const std::string file = fileText();
+  CHECK(linesIn(file) == MAX_CLIENT_METADATA && file.size() == (size_t)MAX_CLIENT_METADATA * kWidestLine);
+  CHECK(file.find('\n') == kWidestLine - 1 && kWidestLine < panelday::CLIENT_LINE_MAX);
+  restartServer({});
+  CHECK(gPanelDaysTaken && gPanelClientCount == MAX_CLIENT_METADATA);
+  CHECK(gSerial.find("Panel days taken up for clients: 20\n") != std::string::npos);
+  CHECK(gSerial.find("lines not read") == std::string::npos && gSerial.find("ERROR") == std::string::npos);
+  for (const std::string &id : ids) CHECK(samePanel(panelOf(id.c_str()), widest));
+  gPanelDaysDirty = true;
+  savePanelDaysIfDirty(true);
+  CHECK_TEXT(fileText(), file);
+  // The JSON documents of the widest line take their memory from the heap while the line is
+  // written and while it is read: this much at the most on this PC, whose slots and string
+  // heads are twice the size of the Opta's.
+  {
+    char line[panelday::CLIENT_LINE_MAX + 1];
+    gAlloc.peak = gAlloc.live;
+    const size_t base = gAlloc.live;
+    const size_t len = panelday::writeClientLine(ids[0].c_str(), widest, line, sizeof(line));
+    const size_t toWrite = gAlloc.peak - base;
+    char id[panelday::CLIENT_ID_MAX + 1];
+    panelday::ClientPanel back;
+    gAlloc.peak = gAlloc.live;
+    CHECK(len == kWidestLine && panelday::readClientLine(line, id, sizeof(id), &back) && samePanel(back, widest));
+    const size_t toRead = gAlloc.peak - base;
+    CHECK(gAlloc.live == base);
+    printf("  (the widest line, %zu characters: its JSON takes %zu bytes of heap at the most to write and %zu to "
+           "read, on this PC)\n", len, toWrite, toRead);
+  }
+  // The last line cut off: it is not read, and the others are.
+  writeFileText(file.substr(0, file.size() - 700));
+  restartServer({});
+  CHECK(gPanelDaysTaken && gPanelClientCount == MAX_CLIENT_METADATA - 1);
+  CHECK(gSerial.find("WARNING: Panel day lines not read: 1\n") != std::string::npos);
+  CHECK(panelday::empty(panelOf(ids.back().c_str())) && samePanel(panelOf(ids[0].c_str()), widest));
+  // A line longer than the buffer that reads it (the widest with spaces in it): not read either.
+  CHECK(kWidestLine + 20 > panelday::CLIENT_LINE_MAX);
+  writeFileText(file.substr(0, kWidestLine - 1) + std::string(20, ' ') + file.substr(kWidestLine - 1));
+  restartServer({});
+  CHECK(gPanelClientCount == MAX_CLIENT_METADATA - 1);
+  CHECK(gSerial.find("WARNING: Panel day lines not read: 1\n") != std::string::npos);
+  CHECK(panelday::empty(panelOf(ids[0].c_str())) && samePanel(panelOf(ids[1].c_str()), widest));
+
+  // 340's file: a client that drops out with its email owed, with the day that began it, and one
+  // with its alarm on.
+  freshServer();
+  const std::string began = std::to_string((unsigned long)(kDay0 + 8UL * kDaySec));
+  std::string v1 = "{\"c\":\"dev:1\",\"pd\":[1,829,0," + began + ",1," + began;
+  for (int d = 0; d < 9; ++d) {
+    v1 += "," + std::to_string((unsigned long)(kDay0 + (uint32_t)d * kDaySec)) + ",1440," +
+          (d < 7 ? "829" : (d == 7 ? "266" : "250")) + ",192,549";
+  }
+  v1 += "]}\n{\"c\":\"dev:2\",\"pd\":[1,0,26,1797148800,0,0]}\n";
+  writeFileText(v1);
+  restartServer({});
+  CHECK(gSerial.find("Panel days taken up for clients: 2\n") != std::string::npos);
+  CHECK(gSerial.find("lines not read") == std::string::npos);
+  CHECK(panelOf("dev:1").usualSunMin == 829 && panelOf("dev:1").owed == panelday::OWED_DROP);
+  CHECK(panelOf("dev:1").dropAt == kDay0 + 8UL * kDaySec);
+  CHECK(panelOf("dev:1").strip.size() == 9 && panelOf("dev:1").verdicts == 0 && panelOf("dev:1").labelW == 0);
+  CHECK(panelOf("dev:2").darkHours == 26 && panelOf("dev:2").saidAt == 1797148800UL);
+  CHECK_TEXT(fileText(), v1);  // taking it up writes nothing
+  gMillis += 300000;
+  retryOwedPanelAlerts();
+  CHECK_TEXT(alertsSent(), "dev:1 drop");
+  // Its id is the one that 340 gives it: an email that it owed keeps its id over the update.
+  CHECK_TEXT(gEmails.empty() ? "" : gEmails[0].id, std::string(kServerUid) + "-drop-dev:1-" + began);
+  std::string v2 = "{\"c\":\"dev:1\",\"pd\":[2,829,0," + began + ",0," + began + ",0,0,0,0,0,0,0,0,0,0,0,0,0,0";
+  for (int d = 0; d < 9; ++d) {
+    v2 += "," + std::to_string((unsigned long)(kDay0 + (uint32_t)d * kDaySec)) + ",1440," +
+          (d < 7 ? "829" : (d == 7 ? "266" : "250")) + ",192,549,0,0,\"\",0";
+  }
+  v2 += "]}\n{\"c\":\"dev:2\",\"pd\":[2,0,26,1797148800,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}\n";
+  CHECK_TEXT(fileText(), v2);
+  restartServer({});
+  CHECK(panelOf("dev:1").usualSunMin == 829 && panelOf("dev:1").owed == 0 && panelOf("dev:1").strip.size() == 9);
+  CHECK(panelOf("dev:2").darkHours == 26);
+}
+
+// ---------------------------------------------------------------------------------------------
+// The battery's settings (the battery's pull request): what the server reads of them, the three
+// kinds of alert email that they add, with their subjects and turns, the daily email's lines, the
+// site page's figures, the serial log's lines, the answer to settings too large to keep, and the
+// sizes that grew with them
+// ---------------------------------------------------------------------------------------------
+// The field's settings as the config page saves them: a KC70 (70 W) on a YELLOWTOP D31T, 75 Ah of
+// AGM at 12 V. Its battery is on the big side for the panel, the quiet note, which is no alert.
+static const char *const kFieldSettings =
+    "{\"site\":\"North\",\"solarPanel\":{\"model\":\"Kyocera KC70\",\"watts\":70,\"count\":1},"
+    "\"batteryConfig\":{\"enabled\":true,\"batteryType\":1,\"nominalVoltage\":12,\"capacityAh\":75,"
+    "\"model\":\"YELLOWTOP D31T\"}}";
+// The same panel on 150 Ah of AGM at 12 V: about 3.7 A at a clear noon, C/40, too big.
+static const char *const kBigSettings =
+    "{\"solarPanel\":{\"watts\":70},\"batteryConfig\":{\"batteryType\":1,\"nominalVoltage\":12,\"capacityAh\":150}}";
+// A day on which the battery was full by mid-morning (the header's suite's table): the battery did
+// not take all that the panel gave.
+static const char *const kTableProf = "..............299997555555555555552.............";
+
+// The daily report of day `d` after kDay0 with a profile, as profileReport() gives it, and the
+// site's use that day: `use` Wh from the charger's LOAD output.
+static void useReport(const char *uid, int d, const char *prof, const char *pk, unsigned wh, unsigned use,
+                      unsigned sunMin = 829) {
+  char more[160];
+  snprintf(more, sizeof(more), ",\"pk\":%s,\"wh\":%u,\"prof\":\"%s\",\"use\":%u", pk, wh, prof, use);
+  dailyReport(uid, "", kDay0 + (uint32_t)d * kDaySec, sunMin, 1440, more);
+}
+static bool isSettings(const panelday::Settings &s, uint16_t labelW, uint16_t ah, uint8_t type, uint8_t volts) {
+  return s.labelW == labelW && s.batteryAh == ah && s.batteryType == type && s.nominalV == volts;
+}
+static std::string settingsText(const panelday::Settings &s) {
+  char text[64];
+  snprintf(text, sizeof(text), "%u W, %u Ah, kind %u, %u V", (unsigned)s.labelW, (unsigned)s.batteryAh,
+           (unsigned)s.batteryType, (unsigned)s.nominalV);
+  return text;
+}
+// The verdict of the alert of kind `kind` said by hand, with the day that began it, kDay0 as the
+// file needs (panelday::readClient()).
+static void sayByHand(panelday::ClientPanel &panel, uint8_t kind) {
+  if (kind == 0) {
+    panel.usualSunMin = 829;
+    panel.dropAt = kDay0;
+  } else if (kind < panelday::ALERT_KINDS) {
+    panel.verdicts |= panelday::VERDICT_OF_ALERT[kind];
+    panel.verdictAt[kind - 1] = kDay0;
+  }
+}
+// A client whose panel owes the emails `owed` and says the verdicts `verdicts`, set by hand, with
+// a label of 70 W and 150 Ah of AGM at 12 V, the figures that the file needs for the battery's
+// verdicts. The margin and the backup are told without their figures, which need days that the
+// panel does not have.
+static void owes(const char *uid, uint8_t owed, uint8_t verdicts) {
+  PanelClient *held = findOrCreatePanelClient(uid, 0, nullptr);
+  CHECK(held != nullptr);
+  if (held == nullptr) return;
+  held->panel.saidAt = kDay0;
+  held->panel.labelW = 70;
+  held->panel.batteryAh = 150;
+  held->panel.batteryType = BATTERY_TYPE_AGM;
+  held->panel.nominalV = 12;
+  held->panel.owed = owed;
+  held->panel.verdicts = 0;
+  memset(held->panel.verdictAt, 0, sizeof(held->panel.verdictAt));
+  for (uint8_t kind = 0; kind < panelday::ALERT_KINDS; ++kind) {
+    if (kind == 0 || (verdicts & panelday::VERDICT_OF_ALERT[kind]) != 0) sayByHand(held->panel, kind);
+  }
+  held->panel.verdicts = verdicts;  // and the quiet note, which has no alert
+}
+static std::string subjectsSent() {
+  std::string subjects;
+  for (const Email &email : gEmails) subjects += (subjects.empty() ? "" : ", ") + email.subject;
+  return subjects;
+}
+static bool startsWith(const std::string &text, const std::string &start) { return text.rfind(start, 0) == 0; }
+
+// (f) The battery's figures come from the client's settings as the server holds them, with the
+// label's power (panelSettingsFor()): its capacity, its kind and its voltage, as the header reads
+// them (panelday::readSettings()). All four stay as they were when the settings cannot be read:
+// none held, settings that are not a JSON object (empty, cut off, not JSON, or JSON of another
+// kind), or no memory to read them. Read as none, they would end the battery's verdicts, and the
+// next day read with them would begin them again, each with a second email. (Before, the server
+// read the label alone, and nothing of the battery.)
+static void testBatterySettingsFromSettings() {
+  freshServer();
+  panelday::ClientPanel held;
+  memset(&held, 0, sizeof(held));
+  held.labelW = 55;
+  held.batteryAh = 120;
+  held.batteryType = BATTERY_TYPE_FLOODED;
+  held.nominalV = 24;
+  struct Read {
+    const char *payload;
+    uint16_t labelW, ah;
+    uint8_t type, volts;
+  };
+  const Read kReads[] = {
+      {kFieldSettings, 70, 75, BATTERY_TYPE_AGM, 12},
+      {kBigSettings, 70, 150, BATTERY_TYPE_AGM, 12},
+      // A battery that is not watched has no kind; its other figures are kept.
+      {"{\"solarPanel\":{\"watts\":35,\"count\":2},\"batteryConfig\":{\"enabled\":false,\"batteryType\":2,"
+       "\"nominalVoltage\":24,\"capacityAh\":75}}",
+       70, 75, 0, 24},
+      // An empty block: AGM at 12 V, as the client takes it, and no capacity.
+      {"{\"batteryConfig\":{}}", 0, 0, BATTERY_TYPE_AGM, 12},
+      {"{\"batteryConfig\":{\"batteryType\":2,\"nominalVoltage\":24,\"capacityAh\":5000}}", 0, 5000,
+       BATTERY_TYPE_FLOODED, 24},
+      // Figures that are none: a kind past the last, a voltage other than 12 or 24, more than 5000 Ah.
+      {"{\"batteryConfig\":{\"batteryType\":9,\"nominalVoltage\":36,\"capacityAh\":5001}}", 0, 0, 0, 0},
+      // No battery block: no battery, and the label as ever.
+      {"{\"site\":\"North\",\"solarPanel\":{\"watts\":70}}", 70, 0, 0, 0},
+      {"{}", 0, 0, 0, 0},
+  };
+  for (const Read &r : kReads) {
+    setSettings(0, "dev:1", r.payload);
+    const panelday::Settings s = panelSettingsFor("dev:1", held);
+    CHECK(isSettings(s, r.labelW, r.ah, r.type, r.volts));
+    if (!isSettings(s, r.labelW, r.ah, r.type, r.volts)) printf("  %s: %s\n", r.payload, settingsText(s).c_str());
+  }
+  const char *const kUnread[] = {nullptr,
+                                 "",
+                                 "{\"batteryConfig\":{\"capacityAh\":75,",
+                                 "not JSON",
+                                 "batteryConfig: 75 Ah",
+                                 "[{\"batteryConfig\":{\"capacityAh\":75}}]",
+                                 "\"75 Ah\"",
+                                 "75",
+                                 "null"};
+  for (const char *payload : kUnread) {
+    if (payload == nullptr) {
+      gClientConfigCount = 0;  // none held
+    } else {
+      setSettings(0, "dev:1", payload);
+    }
+    const panelday::Settings s = panelSettingsFor("dev:1", held);
+    CHECK(isSettings(s, 55, 120, BATTERY_TYPE_FLOODED, 24));
+    if (!isSettings(s, 55, 120, BATTERY_TYPE_FLOODED, 24)) {
+      printf("  %s: %s\n", payload == nullptr ? "(none)" : payload, settingsText(s).c_str());
+    }
+  }
+  // Another client's settings are not this one's.
+  setSettings(0, "dev:2", kFieldSettings);
+  CHECK(isSettings(panelSettingsFor("dev:1", held), 55, 120, BATTERY_TYPE_FLOODED, 24));
+  // No memory to read them: the read gives the four it was given to keep, wherever the memory
+  // runs out, and with memory the settings' own.
+  setSettings(0, "dev:1", kFieldSettings);
+  int kept = 0;
+  for (long works = 0; works < 40; ++works) {
+    heapLeft(works, 1);
+    const panelday::Settings s = panelSettingsFor("dev:1", held);
+    const bool ranOut = gAlloc.failed > 0;
+    heapLeft(-1);
+    CHECK(ranOut ? isSettings(s, 55, 120, BATTERY_TYPE_FLOODED, 24) : isSettings(s, 70, 75, BATTERY_TYPE_AGM, 12));
+    kept += ranOut ? 1 : 0;
+  }
+  CHECK(kept >= 2 && isSettings(panelSettingsFor("dev:1", held), 70, 75, BATTERY_TYPE_AGM, 12));
+
+  // At a day: judged against the settings read, too big, with its email ...
+  freshServer();
+  setSettings(0, "dev:1", kBigSettings);
+  profileReport("dev:1", 0, kTableProf, "55.5", 75);
+  CHECK(isSettings(panelOf("dev:1").settings(), 70, 150, BATTERY_TYPE_AGM, 12));
+  CHECK(panelOf("dev:1").verdicts == panelday::VERDICT_BIG);
+  CHECK_TEXT(alertsSent(), "dev:1 big");
+  // ... and against the figures held while the settings cannot be read: still too big, and no
+  // second email.
+  int day = 1;
+  for (const char *payload : kUnread) {
+    if (payload == nullptr) {
+      gClientConfigCount = 0;
+    } else {
+      setSettings(0, "dev:1", payload);
+    }
+    gLog.clear();
+    profileReport("dev:1", day++, kTableProf, "55.5", 75);
+    CHECK(isSettings(panelOf("dev:1").settings(), 70, 150, BATTERY_TYPE_AGM, 12));
+    CHECK(panelOf("dev:1").verdicts == panelday::VERDICT_BIG && !logHas("no longer looks too big", "info"));
+  }
+  CHECK_TEXT(alertsSent(), "dev:1 big");
+  // An alarm note reads nothing: with the field's settings back, the note leaves the panel with
+  // 150 Ah, and the next day takes the 75: too big ends, and the battery is on the big side.
+  setSettings(0, "dev:1", kFieldSettings);
+  panelNote("dev:1", kDay0 + (uint32_t)(day - 1) * kDaySec + 3600U, 27);
+  CHECK(isSettings(panelOf("dev:1").settings(), 70, 150, BATTERY_TYPE_AGM, 12));
+  CHECK(panelOf("dev:1").verdicts == panelday::VERDICT_BIG);
+  profileReport("dev:1", day++, kTableProf, "55.5", 75);
+  CHECK(isSettings(panelOf("dev:1").settings(), 70, 75, BATTERY_TYPE_AGM, 12));
+  CHECK(panelOf("dev:1").verdicts == panelday::VERDICT_BIG_NEAR && panelOf("dev:1").owed == 0);
+  CHECK(logHas("Battery of dev:1 no longer looks too big for its solar panel", "info"));
+  CHECK_TEXT(alertsSent(), "dev:1 big");
+  CHECK(fileOwed("dev:1") == 0 && gLiveJ == 0);
+}
+
+// (g) The seven kinds of alert email, each with its subject, in their order: a client's in the
+// order of kPanelAlertOwed[] (dropping out, weak, too small, shaded, too big, barely keeps up, few
+// days of backup), the battery's two with the battery's subject and the others with the solar
+// panel's, the panel that barely keeps up too. Three clients owe the seven kinds between them, set
+// by hand (weak and too small are never said both, nor either of them with the margin, which the
+// file of panel days would not read back), and one pass sends them all.
+static void testBatteryEmailKinds() {
+  freshServer();
+  gMillis = 1000000;
+  owes("dev:1",
+       panelday::OWED_DROP | panelday::OWED_WEAK | panelday::OWED_SHADE | panelday::OWED_BIG | panelday::OWED_BACKUP,
+       panelday::VERDICT_WEAK | panelday::VERDICT_SHADE | panelday::VERDICT_BIG | panelday::VERDICT_BACKUP);
+  owes("dev:2", panelday::OWED_SMALL | panelday::OWED_BIG | panelday::OWED_BACKUP,
+       panelday::VERDICT_SMALL | panelday::VERDICT_BIG | panelday::VERDICT_BACKUP);
+  owes("dev:3", panelday::OWED_BIG | panelday::OWED_MARGIN | panelday::OWED_BACKUP,
+       panelday::VERDICT_BIG | panelday::VERDICT_MARGIN | panelday::VERDICT_BACKUP);
+  // A day of its own for each kind of each client, so that each email's id shows whose it took.
+  for (uint8_t c = 0; c < 3; ++c) {
+    PanelClient *held = findPanelClient(c == 0 ? "dev:1" : (c == 1 ? "dev:2" : "dev:3"));
+    for (uint8_t kind = 0; held != nullptr && kind < panelday::ALERT_KINDS; ++kind) {
+      uint32_t &at = kind == 0 ? held->panel.dropAt : held->panel.verdictAt[kind - 1];
+      at = at == 0 ? 0 : kDay0 + (uint32_t)(10 * c + kind) * kDaySec;
+    }
+  }
+  gMillis += 300000;
+  retryOwedPanelAlerts();
+  CHECK_TEXT(alertsSent(), "dev:1 drop, dev:1 weak, dev:1 shade, dev:1 big, dev:1 backup, dev:2 small, dev:2 big, "
+                           "dev:2 backup, dev:3 big, dev:3 margin, dev:3 backup");
+  // Each with its id: the server's, the kind's word, the client and the day that began it.
+  std::string ids;
+  for (const Email &email : gEmails) ids += (ids.empty() ? "" : " ") + email.id;
+  std::string want;
+  const struct {
+    const char *word;
+    int client, kind;
+  } kIds[] = {{"drop", 0, 0},  {"weak", 0, 1}, {"shade", 0, 3}, {"big", 0, 4},    {"backup", 0, 6}, {"small", 1, 2},
+              {"big", 1, 4},   {"backup", 1, 6}, {"big", 2, 4}, {"margin", 2, 5}, {"backup", 2, 6}};
+  for (const auto &id : kIds) {
+    want += (want.empty() ? "" : " ") + std::string(kServerUid) + "-" + id.word + "-dev:" +
+            std::to_string(id.client + 1) + "-" +
+            std::to_string((unsigned long)(kDay0 + (uint32_t)(10 * id.client + id.kind) * kDaySec));
+  }
+  CHECK_TEXT(ids, want);
+  CHECK_TEXT(subjectsSent(), "TankAlarm Solar Panel, TankAlarm Solar Panel, TankAlarm Solar Panel, TankAlarm Battery, "
+                             "TankAlarm Battery, TankAlarm Solar Panel, TankAlarm Battery, TankAlarm Battery, "
+                             "TankAlarm Battery, TankAlarm Solar Panel, TankAlarm Battery");
+  // The battery's words: too big with the figures of the settings, the others without theirs.
+  CHECK(gEmails.size() == 11);
+  if (gEmails.size() == 11) {
+    CHECK(startsWith(gEmails[3].message, "dev:1: the battery (150 Ah) is too big for the solar panel (rated 70 W): "
+                                         "about 3.7 A at a clear noon, C/40, "));
+    CHECK_TEXT(gEmails[9].message, "dev:3: the solar panel barely keeps up with the site's use");
+    CHECK_TEXT(gEmails[4].message, "dev:1: the battery holds few days of the site's use");
+  }
+  CHECK(panelOf("dev:1").owed == 0 && panelOf("dev:2").owed == 0 && panelOf("dev:3").owed == 0);
+  CHECK(fileOwed("dev:1") == 0 && fileOwed("dev:2") == 0 && fileOwed("dev:3") == 0);
+  CHECK(PANEL_ALERT_KINDS == 7 && gLiveJ == 0);
+}
+
+// An alert email of a verdict keeps one id over its tries and over a restart, as that of the
+// dropping out does (testOwedAlertKeepsItsId()): the server's id, the kind's word, the client and
+// the end of the day that began the verdict (panelday::ClientPanel::alertAt()), which the file of
+// panel days holds. A verdict that ends and begins again is another alert, with the day that began
+// it again. (Before, a verdict's email had no id of its own, and the bridge sent again an email
+// whose note the Notecard took when the answer was lost.)
+static void testVerdictAlertKeepsItsId() {
+  const std::string want = std::string(kServerUid) + "-big-dev:1-" + std::to_string((unsigned long)kDay0);
+  // Too big from the first day. Both tries of the note.add reach the Notecard and neither answer
+  // comes back: owed, and the retry five minutes on has the same id. The next day keeps the day
+  // that began it.
+  freshServer();
+  gMillis = 500000;
+  setSettings(0, "dev:1", kBigSettings);
+  gCardReplies = {CARD_LOST, CARD_LOST};
+  profileReport("dev:1", 0, kTableProf, "55.5", 75);
+  CHECK(panelOf("dev:1").verdicts == panelday::VERDICT_BIG && panelOf("dev:1").owed == panelday::OWED_BIG);
+  CHECK(panelOf("dev:1").alertAt(4) == kDay0);
+  CHECK(gEmails.size() == 2 && gEmails[0].id == want && gEmails[1].id == want);
+  gMillis += 300000;
+  retryOwedPanelAlerts();
+  CHECK(gEmails.size() == 3 && panelOf("dev:1").owed == 0 && gEmails[2].id == want);
+  profileReport("dev:1", 1, kTableProf, "55.5", 75);
+  CHECK(panelOf("dev:1").verdicts == panelday::VERDICT_BIG && panelOf("dev:1").alertAt(4) == kDay0);
+  // The field's 75 Ah end it (on the big side, a quiet note), and the 150 Ah begin it again: another
+  // email, with the day that began it again.
+  setSettings(0, "dev:1", kFieldSettings);
+  profileReport("dev:1", 2, kTableProf, "55.5", 75);
+  CHECK(panelOf("dev:1").verdicts == panelday::VERDICT_BIG_NEAR && panelOf("dev:1").alertAt(4) == 0);
+  setSettings(0, "dev:1", kBigSettings);
+  profileReport("dev:1", 3, kTableProf, "55.5", 75);
+  CHECK(panelOf("dev:1").verdicts == panelday::VERDICT_BIG && panelOf("dev:1").alertAt(4) == kDay0 + 3UL * kDaySec);
+  CHECK(gEmails.size() == 4 && gEmails[3].id == std::string(kServerUid) + "-big-dev:1-" +
+                                                    std::to_string((unsigned long)(kDay0 + 3UL * kDaySec)));
+  CHECK_TEXT(alertsSent(), "dev:1 big, dev:1 big, dev:1 big, dev:1 big");  // the two lost tries among them
+
+  // A restart while the email is owed, after the Notecard took a try and lost its answer: the
+  // file has the day that began the verdict, and the retry after the restart has the same id.
+  freshServer();
+  gMillis = 500000;
+  setSettings(0, "dev:1", kBigSettings);
+  gCardReplies = {CARD_LOST, CARD_ERR};
+  profileReport("dev:1", 0, kTableProf, "55.5", 75);
+  CHECK(gEmails.size() == 1 && panelOf("dev:1").owed == panelday::OWED_BIG);
+  restartServer({"dev:1"});
+  CHECK(panelOf("dev:1").owed == panelday::OWED_BIG && panelOf("dev:1").alertAt(4) == kDay0);
+  gMillis = 300000;
+  retryOwedPanelAlerts();
+  CHECK(gEmails.size() == 2 && panelOf("dev:1").owed == 0);
+  CHECK(gEmails.size() == 2 && gEmails[1].id == gEmails[0].id && gEmails[1].id == want);
+
+  // Weak from real reports, at the third day read: its own word and day.
+  freshServer();
+  setSettings(0, "dev:1", kLabel70);
+  for (int d = 0; d < 3; ++d) profileReport("dev:1", d, kHillProf, "18.1", 111);
+  CHECK(panelOf("dev:1").verdicts == panelday::VERDICT_WEAK && panelOf("dev:1").alertAt(1) == kDay0 + 2UL * kDaySec);
+  CHECK(gEmails.size() == 1 && gEmails[0].id == std::string(kServerUid) + "-weak-dev:1-" +
+                                                    std::to_string((unsigned long)(kDay0 + 2UL * kDaySec)));
+
+  // The longest ids the server keeps, of 47 characters each, the longest words (the margin's and
+  // the backup's) and a day's end of 10 digits: the id has them whole, 113 characters.
+  freshServer();
+  gMillis = 1000000;
+  strcpy(gServerUid, "dev:8600000000009990000000000000000000000000000");
+  const char *const longest = "dev:8600000000000010000000000000000000000000000";
+  CHECK(strlen(gServerUid) == 47 && strlen(longest) == 47);
+  owes(longest, panelday::OWED_MARGIN | panelday::OWED_BACKUP,
+       panelday::VERDICT_BIG | panelday::VERDICT_MARGIN | panelday::VERDICT_BACKUP);
+  gMillis += 300000;
+  retryOwedPanelAlerts();
+  const std::string day = std::to_string((unsigned long)kDay0);
+  CHECK_TEXT(alertsSent(), std::string(longest) + " margin, " + longest + " backup");
+  CHECK(gEmails.size() == 2 && gEmails[0].id == std::string(gServerUid) + "-margin-" + longest + "-" + day);
+  CHECK(gEmails.size() == 2 && gEmails[1].id == std::string(gServerUid) + "-backup-" + longest + "-" + day);
+  CHECK(gEmails.size() == 2 && gEmails[0].id.size() == 113 && gEmails[1].id.size() == 113);
+}
+
+// Every kind of alert email waits for the server's device UID, as the dropping-out one does
+// (testOwedAlertWaitsForServerUid()): while the server has none, the first email that a try would
+// send has the Notecard asked again, and waits as one that was not sent, as the email refused. Its
+// id never has "server" in the UID's place. (Before, an email tried while the server had no UID had
+// "server" in its id, and a try after a restart that had the UID another id: the bridge would send
+// the email again.)
+static void testVerdictAlertWaitsForServerUid() {
+  // A battery's email at the pass after its report, on a server that started without the UID: it
+  // waits, with the battery's serial line, and stays owed, in the file of panel days too. The try
+  // holds the client's emails back 5 minutes, and the wait holds the passes back as a refusal does.
+  freshServer();
+  gServerUid[0] = '\0';
+  gHubDevice.clear();
+  gVersionDevice.clear();
+  gMillis = 1000000;
+  setSettings(0, "dev:1", kBigSettings);
+  gSerial.clear();
+  profileReport("dev:1", 0, kTableProf, "55.5", 75);
+  CHECK(panelOf("dev:1").owed == panelday::OWED_BIG && fileOwed("dev:1") == panelday::OWED_BIG);
+  CHECK(gEmailTries.empty() && gUidLookups == 2 && gServerUid[0] == '\0');
+  CHECK(countOf(gSerial, "Battery alert for dev:1 waits for this server's device UID, trying again in 5 minutes\n") ==
+        1);
+  CHECK(findPanelClient("dev:1") != nullptr && findPanelClient("dev:1")->alertTryMillis == 1000000);
+  // A pass 5 minutes on asks again and waits again, and no pass follows for 5 minutes. Then
+  // card.version gives the UID (hub.get still none): the pass 5 minutes on sends the email, with
+  // the UID in its id. Each lookup kicks the watchdog before each request and after the last, as
+  // the dropping-out email's does, and each email is followed by a kick
+  // (testWatchdogKickedAfterAlertEmail()).
+  gMillis += 300000;
+  gCardTrace.clear();
+  retryOwedPanelAlerts();
+  CHECK(gEmailTries.empty() && gUidLookups == 4 && gPanelAlertRefused);
+  CHECK_TEXT(gCardTrace, "kick hub.get kick card.version kick ");
+  gVersionDevice = kServerUid;
+  gMillis += 299999;
+  retryOwedPanelAlerts();
+  CHECK(gEmailTries.empty() && gUidLookups == 4);
+  gMillis += 1;
+  gCardTrace.clear();
+  retryOwedPanelAlerts();
+  CHECK(gUidLookups == 6 && strcmp(gServerUid, kServerUid) == 0);
+  CHECK_TEXT(gCardTrace, "kick hub.get kick card.version kick kick note.add kick ");
+  CHECK(gEmails.size() == 1 &&
+        gEmails[0].id == std::string(kServerUid) + "-big-dev:1-" + std::to_string((unsigned long)kDay0));
+  CHECK(panelOf("dev:1").owed == 0 && fileOwed("dev:1") == 0);
+
+  // A pass's wait, at dev:1's too big email, the first in its turn, moves the turn to the email
+  // after it, as a refusal does: the pass tries none of dev:2's two emails, though they are due.
+  // Once hub.get gives the UID, one lookup serves the whole pass: dev:2's two emails, then dev:1's.
+  freshServer();
+  gMillis = 2000000;
+  owes("dev:1", panelday::OWED_BIG, panelday::VERDICT_BIG);
+  owes("dev:2", panelday::OWED_DROP | panelday::OWED_WEAK, panelday::VERDICT_WEAK);
+  gServerUid[0] = '\0';
+  gHubDevice.clear();
+  gVersionDevice.clear();
+  gSerial.clear();
+  gCardTrace.clear();
+  retryOwedPanelAlerts();
+  CHECK_TEXT(gCardTrace, "kick hub.get kick card.version kick ");
+  CHECK(gEmailTries.empty() && gUidLookups == 2 && gPanelAlertRefused && turnAt(0, 5));
+  CHECK(countOf(gSerial, "Battery alert for dev:1 waits for this server's device UID, trying again in 5 minutes\n") ==
+        1);
+  CHECK(gSerial.find("dev:2") == std::string::npos);
+  CHECK(findPanelClient("dev:1") != nullptr && findPanelClient("dev:1")->alertTryMillis == gMillis);
+  gHubDevice = kServerUid;
+  gMillis += 300000;
+  gCardTrace.clear();
+  retryOwedPanelAlerts();
+  CHECK(gUidLookups == 3 && strcmp(gServerUid, kServerUid) == 0);
+  CHECK_TEXT(alertsSent(), "dev:2 drop, dev:2 weak, dev:1 big");
+  CHECK_TEXT(gCardTrace, "kick hub.get kick kick note.add kick kick note.add kick kick note.add kick ");
+  std::string ids;
+  for (const Email &email : gEmails) ids += (ids.empty() ? "" : " ") + email.id.substr(0, email.id.rfind('-'));
+  CHECK_TEXT(ids, std::string(kServerUid) + "-drop-dev:2 " + kServerUid + "-weak-dev:2 " + kServerUid + "-big-dev:1");
+  CHECK(panelOf("dev:1").owed == 0 && panelOf("dev:2").owed == 0 && gLiveJ == 0);
+
+  // An email that waits for its client's next day, as a figure that its verdict reads has changed
+  // (testOwedEmailWaitsForChangedSettings()), is not one that a try would send: the Notecard is not
+  // asked, and the pass is no refusal. dev:1 owes the battery's too big email with 150 Ah, and its
+  // settings have the field's 75 Ah now.
+  freshServer();
+  gMillis = 1000000;
+  owes("dev:1", panelday::OWED_BIG, panelday::VERDICT_BIG);
+  setSettings(0, "dev:1", kFieldSettings);
+  gServerUid[0] = '\0';
+  gHubDevice.clear();
+  gVersionDevice.clear();
+  gMillis += 300000;
+  gCardTrace.clear();
+  retryOwedPanelAlerts();
+  CHECK(gEmailTries.empty() && gUidLookups == 0 && !gPanelAlertRefused && panelOf("dev:1").owed == panelday::OWED_BIG);
+  CHECK_TEXT(gCardTrace, "");
+}
+
+// (h) The turns over the battery's kinds: a refusal moves the turn to the kind after the refused
+// email, at kinds 4 and 5 to the same client's next kind, and at its last kind, 6, to the next
+// client's first. dev:1 owes the battery's three (too big, barely keeps up, few days of backup)
+// and dev:2 its dropping-out email; the Notecard refuses one of dev:1's. The pass after the
+// refusal begins after it and ends with it. The serial line names a battery's alert as the
+// battery's, and the panel that barely keeps up as the solar panel's.
+static void testBatteryEmailTurns() {
+  struct Way {
+    const char *refusing;                // the words of the email that the Notecard refuses
+    uint8_t refused;                     // its OWED_ bit
+    const char *firstPass, *secondPass;  // what each pass tried
+    const char *sent;                    // what was sent after the two
+    uint8_t turnClient, turnKind;        // the turn after each
+    const char *serial;                  // the line of the refusal
+  };
+  const Way kWays[] = {
+      {"dev:1: the battery (150 Ah) is too big", panelday::OWED_BIG, "dev:1 big",
+       "dev:1 margin, dev:1 backup, dev:2 drop, dev:1 big", "dev:1 margin, dev:1 backup, dev:2 drop", 0, 5,
+       "Battery alert for dev:1 not sent, trying again in 5 minutes\n"},
+      {"dev:1: the solar panel barely keeps up", panelday::OWED_MARGIN, "dev:1 big, dev:1 margin",
+       "dev:1 backup, dev:2 drop, dev:1 margin", "dev:1 big, dev:1 backup, dev:2 drop", 0, 6,
+       "Solar panel alert for dev:1 not sent, trying again in 5 minutes\n"},
+      {"dev:1: the battery holds few days", panelday::OWED_BACKUP, "dev:1 big, dev:1 margin, dev:1 backup",
+       "dev:2 drop, dev:1 backup", "dev:1 big, dev:1 margin, dev:2 drop", 1, 0,
+       "Battery alert for dev:1 not sent, trying again in 5 minutes\n"},
+  };
+  for (const Way &way : kWays) {
+    freshServer();
+    gMillis = 1000000;
+    owes("dev:1", panelday::OWED_BIG | panelday::OWED_MARGIN | panelday::OWED_BACKUP,
+         panelday::VERDICT_BIG | panelday::VERDICT_MARGIN | panelday::VERDICT_BACKUP);
+    owes("dev:2", panelday::OWED_DROP, 0);
+    gCardRefusing = way.refusing;
+    gMillis += 300000;
+    size_t from = gEmailTries.size();
+    gSerial.clear();
+    retryOwedPanelAlerts();
+    CHECK_TEXT(alertsTriedSince(from), way.firstPass);
+    CHECK(turnAt(way.turnClient, way.turnKind));
+    CHECK(countOf(gSerial, way.serial) == 1 && countOf(gSerial, " not sent, trying again") == 1);
+    gMillis += 300000;
+    from = gEmailTries.size();
+    retryOwedPanelAlerts();
+    CHECK_TEXT(alertsTriedSince(from), way.secondPass);
+    CHECK(turnAt(way.turnClient, way.turnKind));
+    CHECK_TEXT(alertsSent(), way.sent);
+    CHECK(panelOf("dev:1").owed == way.refused && fileOwed("dev:1") == way.refused);
+    CHECK(panelOf("dev:2").owed == 0 && fileOwed("dev:2") == 0);
+  }
+  // dev:2's last kind refused: the turn is one past the end of the table, which is the first
+  // client's first email.
+  freshServer();
+  gMillis = 1000000;
+  owes("dev:1", panelday::OWED_DROP, 0);
+  owes("dev:2", panelday::OWED_BACKUP, panelday::VERDICT_BACKUP);
+  gCardRefusing = "dev:2: the battery holds few days";
+  gMillis += 300000;
+  size_t from = gEmailTries.size();
+  retryOwedPanelAlerts();
+  CHECK_TEXT(alertsTriedSince(from), "dev:1 drop, dev:2 backup");
+  CHECK(turnAt(2, 0));
+  owes("dev:1", panelday::OWED_WEAK, panelday::VERDICT_WEAK);
+  gMillis += 300000;
+  from = gEmailTries.size();
+  retryOwedPanelAlerts();
+  CHECK_TEXT(alertsTriedSince(from), "dev:1 weak, dev:2 backup");
+  CHECK(turnAt(2, 0) && gLiveJ == 0);
+}
+
+// (i) The battery's alerts from real reports: the KC70 (70 W) on 150 Ah of AGM at 12 V, at a site
+// that takes 300 Wh a day from the charger's LOAD output. Too big from the first day (C/40); from
+// the third day measured, the panel's best sunny day on which the battery took all it gave, 99 Wh,
+// covers 0.3 days of the site's use (its 300 Wh and the charger's own 10), and the battery's 900
+// usable Wh last 2.9 days of it. The serial log tells each as it begins, and the day's line gives
+// the LOAD's energy. The Notecard refuses every email: the three stay owed, in the file too, over
+// a restart, and go out with their subjects and figures once it takes them. The site page's badge
+// gives the battery's capacity, the site's use and the days the battery lasts. The battery block
+// then goes from the settings: the three end, each with its line.
+static void testBatteryAlertsFromReports() {
+  freshServer();
+  setSettings(0, "dev:1", kBigSettings);
+  gCardRefusing = "TankAlarm";  // in every email's subject
+  gMillis = 1000000;
+  useReport("dev:1", 0, kHillProf, "55.5", 99, 300);
+  CHECK(panelOf("dev:1").verdicts == panelday::VERDICT_BIG && panelOf("dev:1").owed == panelday::OWED_BIG);
+  CHECK(logHas("Battery of dev:1 looks too big for its solar panel: about 3.7 A at a clear noon, C/40", "warn"));
+  CHECK(gSerial.find("Panel day from dev:1: sun for 829 of 1440 min, 19.2 V at most, 54.9 W at best, LOAD 300 Wh\n") !=
+        std::string::npos);
+  useReport("dev:1", 1, kHillProf, "55.5", 99, 300);
+  CHECK(panelOf("dev:1").verdicts == panelday::VERDICT_BIG);
+  useReport("dev:1", 2, kHillProf, "55.5", 99, 300);
+  const uint8_t kThree = panelday::OWED_BIG | panelday::OWED_MARGIN | panelday::OWED_BACKUP;
+  CHECK(panelOf("dev:1").verdicts == (panelday::VERDICT_BIG | panelday::VERDICT_MARGIN | panelday::VERDICT_BACKUP));
+  CHECK(panelOf("dev:1").owed == kThree && fileOwed("dev:1") == kThree);
+  CHECK(logHas("Solar panel of dev:1 barely keeps up: its best sunny day on which the battery took all it gave covered "
+               "0.3 days' use",
+               "warn"));
+  CHECK(logHas("Battery of dev:1 lasts only 2.9 days of the site's use", "warn"));
+  // The pass after the first report tried its email, and was refused: the reports after it came in
+  // the pause after that refusal, in which no pass tries any.
+  CHECK(countOf(gSerial, "Battery alert for dev:1 not sent, trying again in 5 minutes\n") == 1);
+  CHECK(gEmails.empty());
+  // The badge: the backup is the status, with its words and figures.
+  const std::string page = pageJson("dev:1");
+  CHECK(page.find("\"st\":\"backup\"") != std::string::npos && page.find("\"vd\":104,") != std::string::npos);
+  CHECK(page.find("\"pk\":55.5,\"lbl\":70,\"bah\":150,\"use\":310,\"bk\":2.9}") != std::string::npos);
+  if (page.find("\"bah\":150,\"use\":310,\"bk\":2.9}") == std::string::npos) printf("  page: %s\n", page.c_str());
+  // Over a restart.
+  const panelday::ClientPanel before = panelOf("dev:1");
+  restartServer({});
+  CHECK(samePanel(panelOf("dev:1"), before) && panelOf("dev:1").owed == kThree);
+  gCardRefusing.clear();
+  gMillis += 300000;
+  retryOwedPanelAlerts();
+  CHECK_TEXT(alertsSent(), "dev:1 big, dev:1 margin, dev:1 backup");
+  CHECK_TEXT(subjectsSent(), "TankAlarm Battery, TankAlarm Solar Panel, TankAlarm Battery");
+  CHECK(gEmails.size() == 3);
+  if (gEmails.size() == 3) {
+    CHECK(startsWith(gEmails[0].message,
+                     "dev:1: the battery (150 Ah) is too big for the solar panel (rated 70 W): about 3.7 A at a clear "
+                     "noon, C/40, under the C/20 a lead-acid battery needs to fill. "));
+    CHECK(startsWith(gEmails[1].message,
+                     "dev:1: the panel's best sunny day of the last two weeks on which the battery took all it gave "
+                     "covered only 0.3 days of the site's use: 99 Wh, against 310 Wh a day. On 3 of the 3 sunny days"));
+    CHECK(startsWith(gEmails[2].message, "dev:1: the battery (150 Ah) lasts only 2.9 days of the site's use (310 Wh a "
+                                         "day) on half its charge. "));
+  }
+  CHECK(panelOf("dev:1").owed == 0 && fileOwed("dev:1") == 0);
+  // The battery block goes from the settings: no battery, and the three end at the next day.
+  setSettings(0, "dev:1", "{\"solarPanel\":{\"watts\":70}}");
+  gLog.clear();
+  useReport("dev:1", 3, kHillProf, "55.5", 99, 300);
+  CHECK(panelOf("dev:1").verdicts == 0 && panelOf("dev:1").owed == 0);
+  CHECK(logHas("Battery of dev:1 no longer looks too big for its solar panel", "info"));
+  CHECK(logHas("Solar panel of dev:1 is no longer said to barely keep up", "info"));
+  CHECK(logHas("Battery of dev:1 no longer looks short of backup", "info"));
+  CHECK(gLog.size() == 3);
+  // Without a voltage the use is not reckoned: the badge has the label alone.
+  CHECK(pageJson("dev:1").find("\"lbl\":70}") != std::string::npos);
+  // A day without the LOAD's figure has none in its line. (A day on which the battery was full by
+  // mid-morning: a fifth day of the last week on which it took all the panel gave would say that
+  // the panel looks too small, against its label.)
+  gSerial.clear();
+  profileReport("dev:1", 4, kTableProf, "55.5", 75);
+  CHECK(gSerial.find("Panel day from dev:1: sun for 829 of 1440 min, 19.2 V at most, 54.9 W at best\n") !=
+        std::string::npos);
+  CHECK_TEXT(alertsSent(), "dev:1 big, dev:1 margin, dev:1 backup");
+  CHECK(gLiveJ == 0);
+}
+
+// (A1) The margin of an unchanged site through days that show nothing of its harvest (the second
+// reading's flap): the field's settings, 60 Wh a day on the LOAD output (70 with the charger's
+// own), and clear days on which the battery took all the panel gave (150 Wh: 2.1 days of the
+// use), with overcast days between (20 W at best: no sunny day). The figure never moves, so the
+// margin is said once, with one email and one line in the serial log, however the clear days fall:
+// on days 0, 1, 14 and 16, where day 15 holds a single harvest day, and on days 0 and 1 alone,
+// where from day 15 none is held. Then the site page, the daily email and the email that is still
+// owed say it without a figure, never one of 0.0 days. Days on which the battery filled end it,
+// once. (Before, the margin ended at day 15 and began again at day 16, with a second email, or
+// ended at day 14 where no clear day followed.)
+static const char *const kOvercastProf = "................0111234589854321110.............";
+static void testVerifierMarginFlap() {
+  const char *const kBegan =
+      "Solar panel of dev:1 barely keeps up: its best sunny day on which the battery took all it gave covered "
+      "2.1 days' use";
+  const char *const kEnded = "Solar panel of dev:1 is no longer said to barely keep up";
+  const char *const kNote =
+      "the battery (75 Ah) is on the big side for the solar panel (rated 70 W): about 3.7 A at a clear noon, C/20; a "
+      "lead-acid battery fills well with C/12 (6.3 A) or more";
+  const char *const kWords = "the solar panel barely keeps up with the site's use";
+  const char *const kFigure =
+      "the panel's best sunny day of the last two weeks on which the battery took all it gave covered only 2.1 days "
+      "of the site's use: 150 Wh, against 70 Wh a day";
+  for (int run = 0; run < 2; ++run) {
+    freshServer();
+    setSettings(0, "dev:1", kFieldSettings);
+    gMillis = 1000000;
+    // In the second run the Notecard takes no email until day 15's report is in: the margin's
+    // email is still owed then, and is built while no harvest day is held.
+    gCardRefusing = run == 1 ? "TankAlarm" : "";
+    size_t began = 0;
+    size_t ended = 0;
+    for (int d = 0; d < 20; ++d) {
+      gLog.clear();
+      const bool clear = d < 2 || (run == 0 && (d == 14 || d == 16));
+      if (clear) {
+        useReport("dev:1", d, kHillProf, "55.5", 150, 60);
+      } else {
+        useReport("dev:1", d, kOvercastProf, "20.0", 50, 60, 638);
+      }
+      began += logHas(kBegan, "warn") ? 1U : 0U;
+      ended += logHas(kEnded, "info") ? 1U : 0U;
+      const panelday::ClientPanel &panel = panelOf("dev:1");
+      CHECK(panel.verdicts == (d >= 2 ? (panelday::VERDICT_BIG_NEAR | panelday::VERDICT_MARGIN)
+                                      : panelday::VERDICT_BIG_NEAR));
+      const std::string page = pageJson("dev:1");
+      CHECK(page.find(d >= 2 ? "{\"pan\":{\"st\":\"margin\"," : "{\"pan\":{\"st\":\"ok\",") == 0);
+      CHECK(page.find("0.0 days") == std::string::npos);
+      if (d == 15) {
+        const panelday::Reading r = panelday::readDays(panel.strip, panel.labelW);
+        CHECK(r.harvestDays == (run == 0 ? 1U : 0U) && r.sunnyDays == (run == 0 ? 1U : 0U));
+        const std::string text = std::string(run == 0 ? kFigure : kWords);
+        // The best half hour of the days held: day 14's. Of overcast days alone, none of them a
+        // working day, none.
+        const std::string best = run == 0 ? ",\"pk\":55.5" : "";
+        CHECK(page.find("\"vd\":48,\"txt\":\"" + std::string(kNote) + "; " + text + "\"" + best +
+                        ",\"lbl\":70,\"bah\":75,\"use\":70,\"bk\":6.4}}") != std::string::npos);
+        if (page.find(text) == std::string::npos) printf("  page: %s\n", page.c_str());
+        const double now = (double)(kDay0 + 15UL * kDaySec) + 3600.0;
+        CHECK_TEXT(emailLines(now), "{\"panels\":[{\"client\":\"dev:1\",\"text\":\"" + text + "\"}]}");
+      }
+      if (run == 1 && d == 15) {
+        CHECK(gEmails.empty() && panel.owed == panelday::OWED_MARGIN && fileOwed("dev:1") == panelday::OWED_MARGIN);
+        gCardRefusing.clear();
+        gMillis += 300000;
+        retryOwedPanelAlerts();
+        CHECK(gEmails.size() == 1);
+        if (gEmails.size() == 1) CHECK_TEXT(gEmails[0].message, "dev:1: " + std::string(kWords));
+        CHECK(panelOf("dev:1").owed == 0 && fileOwed("dev:1") == 0);
+      }
+      gMillis += 86400000UL;
+    }
+    CHECK_TEXT(subjectsSent(), "TankAlarm Solar Panel");
+    CHECK_TEXT(alertsSent(), "dev:1 margin");
+    if (run == 0 && gEmails.size() == 1) {
+      CHECK(startsWith(gEmails[0].message, "dev:1: " + std::string(kFigure) + ". On 2 of the 2 sunny days"));
+    }
+    CHECK(began == 1 && ended == 0);
+    if (began != 1 || ended != 0) printf("  run %d: began %zu, ended %zu\n", run, began, ended);
+    // Then the battery fills on sunny days. The margin ends once its harvest days make up less than
+    // a quarter of the sunny days, with two or more on which the battery filled: at the seventh such
+    // day in the first run, as days 14 and 16 are still held (2 of 9), and at the second in the
+    // second (none of 2). The first day leaves it as it was.
+    const int last = run == 0 ? 26 : 21;
+    for (int d = 20; d <= last; ++d) {
+      gLog.clear();
+      useReport("dev:1", d, kTableProf, "55.5", 75, 60);
+      ended += logHas(kEnded, "info") ? 1U : 0U;
+      CHECK(panelOf("dev:1").verdicts ==
+            (d < last ? (panelday::VERDICT_BIG_NEAR | panelday::VERDICT_MARGIN) : panelday::VERDICT_BIG_NEAR));
+    }
+    CHECK(ended == 1 && gLog.size() == 1 && panelOf("dev:1").owed == 0);
+    CHECK(pageJson("dev:1").find("{\"pan\":{\"st\":\"ok\",") == 0);
+    CHECK_TEXT(emailLines((double)(kDay0 + (uint32_t)last * kDaySec) + 3600.0), "null");
+    CHECK_TEXT(alertsSent(), "dev:1 margin");
+  }
+  CHECK(gLiveJ == 0);
+}
+
+// (A2) The backup at the charger's low voltage disconnect (the second reading's R02): the field's
+// panel and battery (70 W on 75 Ah of AGM at 12 V), with 150 Wh a day from the LOAD output, 160
+// with the charger's own: 2.8 days of backup. From day 3 the disconnect cuts the client off every
+// night, and each report covers 14 hours, with 84 Wh in them (144 a day: 2.9 days), too short to
+// judge. The backup stays said through three weeks of them, with its badge and the daily email's
+// line, and once the battery is back nothing begins anew: one "TankAlarm Battery" email, and one
+// line in the serial log as it begins, none as it ends. (Before, it ended at day 9, when no whole
+// day was left in the week, and began again at day 26 with a second email.) From day 9 the days
+// cut short hold it alone, without judging it: the page gives their use without the days of
+// backup, and the daily email's line the backup's words without a figure.
+static void testVerifierBackupAtDisconnect() {
+  const char *const kBegan = "Battery of dev:1 lasts only 2.8 days of the site's use";
+  const char *const kEnded = "Battery of dev:1 no longer looks short of backup";
+  freshServer();
+  setSettings(0, "dev:1", kFieldSettings);
+  gMillis = 1000000;
+  size_t began = 0;
+  size_t ended = 0;
+  for (int d = 0; d < 28; ++d) {
+    gLog.clear();
+    const bool cut = d >= 3 && d < 24;
+    const uint32_t end = kDay0 + (uint32_t)d * kDaySec;
+    dailyReport("dev:1", "", end, cut ? 350 : 600, cut ? 840 : 1440, cut ? ",\"use\":84" : ",\"use\":150");
+    began += logHas(kBegan, "warn") ? 1U : 0U;
+    ended += logHas(kEnded, "info") ? 1U : 0U;
+    const panelday::ClientPanel &panel = panelOf("dev:1");
+    CHECK(panel.verdicts == (d >= 2 ? (panelday::VERDICT_BIG_NEAR | panelday::VERDICT_BACKUP)
+                                    : panelday::VERDICT_BIG_NEAR));
+    if (d < 2) {
+      gMillis += 86400000UL;
+      continue;
+    }
+    // The whole days give the figure while the week holds one of them.
+    const bool whole = d < 9 || d >= 24;
+    const std::string page = pageJson("dev:1");
+    CHECK(page.find("{\"pan\":{\"st\":\"backup\",") == 0);
+    const char *const figures = whole ? "\"lbl\":70,\"bah\":75,\"use\":160,\"bk\":2.8}}"
+                                      : "\"lbl\":70,\"bah\":75,\"use\":154}}";
+    CHECK(page.find(figures) != std::string::npos);
+    if (page.find(figures) == std::string::npos) printf("  day %d: %s\n", d, page.c_str());
+    CHECK_TEXT(emailLines((double)end + 3600.0),
+               std::string("{\"panels\":[{\"client\":\"dev:1\",\"text\":\"the battery ") +
+                   (whole ? "(75 Ah) lasts only 2.8 days of the site's use (160 Wh a day) on half its charge"
+                          : "holds few days of the site's use") +
+                   "\"}]}");
+    gMillis += 86400000UL;
+  }
+  CHECK(began == 1 && ended == 0);
+  if (began != 1 || ended != 0) printf("  began %zu, ended %zu\n", began, ended);
+  CHECK_TEXT(subjectsSent(), "TankAlarm Battery");
+  CHECK_TEXT(alertsSent(), "dev:1 backup");
+  CHECK(panelOf("dev:1").owed == 0 && fileOwed("dev:1") == 0);
+  CHECK(gLiveJ == 0);
+}
+
+// (E3) The same with a light on the LOAD output that draws most at night, which the days cut
+// short leave out: their 14 hours carry 50 Wh (86 a day, 96 with the charger's own: 4.6 days, over
+// the backup's line and its band). Read from them alone, that use would end the backup while the
+// battery is flat, and the whole days after it would begin it again with a second email. They
+// hold it and never end it: one "TankAlarm Battery" email, one line in the serial log as it
+// begins and none as it ends, and while they hold it alone the page gives their use without days
+// of backup, and the daily email's line the backup's words without a figure. (Before, it ended at
+// day 9, and began again at day 26 with a second email.)
+static void testVerifierBackupAtLowNights() {
+  const char *const kBegan = "Battery of dev:1 lasts only 2.8 days of the site's use";
+  const char *const kEnded = "Battery of dev:1 no longer looks short of backup";
+  freshServer();
+  setSettings(0, "dev:1", kFieldSettings);
+  gMillis = 1000000;
+  size_t began = 0;
+  size_t ended = 0;
+  bool held = true;
+  for (int d = 0; d < 28; ++d) {
+    gLog.clear();
+    const bool cut = d >= 3 && d < 24;
+    const uint32_t end = kDay0 + (uint32_t)d * kDaySec;
+    dailyReport("dev:1", "", end, cut ? 350 : 600, cut ? 840 : 1440, cut ? ",\"use\":50" : ",\"use\":150");
+    began += logHas(kBegan, "warn") ? 1U : 0U;
+    ended += logHas(kEnded, "info") ? 1U : 0U;
+    held = held && panelOf("dev:1").verdicts == (d >= 2 ? (panelday::VERDICT_BIG_NEAR | panelday::VERDICT_BACKUP)
+                                                         : panelday::VERDICT_BIG_NEAR);
+    if (d >= 9 && d < 24) {
+      const std::string page = pageJson("dev:1");
+      CHECK(page.find("{\"pan\":{\"st\":\"backup\",") == 0 &&
+            page.find("\"lbl\":70,\"bah\":75,\"use\":96}}") != std::string::npos);
+      if (page.find("\"use\":96}}") == std::string::npos) printf("  day %d: %s\n", d, page.c_str());
+      CHECK_TEXT(emailLines((double)end + 3600.0),
+                 "{\"panels\":[{\"client\":\"dev:1\",\"text\":\"the battery holds few days of the site's use\"}]}");
+    }
+    gMillis += 86400000UL;
+  }
+  CHECK(held && began == 1 && ended == 0);
+  if (!held || began != 1 || ended != 0) printf("  low nights: held %d, began %zu, ended %zu\n", held, began, ended);
+  CHECK(pageJson("dev:1").find("\"lbl\":70,\"bah\":75,\"use\":160,\"bk\":2.8}}") != std::string::npos);
+  CHECK_TEXT(subjectsSent(), "TankAlarm Battery");
+  CHECK_TEXT(alertsSent(), "dev:1 backup");
+  CHECK(panelOf("dev:1").owed == 0 && fileOwed("dev:1") == 0);
+  CHECK(gLiveJ == 0);
+}
+
+// (E3) Weak held through a fortnight of snow, as testVerifierSnowFortnight() holds too small:
+// three days at 18.1 W at their best against the rated 70 W say that the panel looks weak, then
+// fourteen daily reports come with snow on the panel, so that no day held is read, then the same
+// weak days again. Days with nothing to read neither begin weak nor end it: it is held through
+// the snow, the site page gives its words without a figure of no day (no 0.0 W in 0 days, and no
+// best half hour), the file keeps its line, and its email goes out once. (Before, the fourteenth
+// report of snow ended it, and the third weak day after said it again, with a second email.)
+static void testVerifierWeakSnowFortnight() {
+  freshServer();
+  setSettings(0, "dev:1", kLabel70);
+  int d = 0;
+  for (; d < 3; ++d) profileReport("dev:1", d, kHillProf, "18.1", 111, 600);
+  CHECK(panelOf("dev:1").verdicts == panelday::VERDICT_WEAK);
+  CHECK(logHas("Solar panel of dev:1 looks weak: its best half hour in 3 days gave 18.1 W, under half its rated 70 W",
+               "warn"));
+  CHECK_TEXT(alertsSent(), "dev:1 weak");
+  gLog.clear();
+  bool held = true;
+  for (int i = 0; i < 14; ++i, ++d) {
+    verifierSnowDay("dev:1", d, 24u * (unsigned)i + 26u);
+    held = held && panelOf("dev:1").verdicts == panelday::VERDICT_WEAK;
+  }
+  CHECK(held && !logHas("no longer looks weak", "info"));
+  CHECK(panelday::readDays(panelOf("dev:1").strip, 70).profiledDays == 0);
+  // The site page: no steady sun, with the words of what is held, and no best half hour.
+  const std::string page = pageJson("dev:1");
+  CHECK(page.find("\"st\":\"noSun\"") != std::string::npos && page.find("\"vd\":1,") != std::string::npos);
+  CHECK(page.find("\"txt\":\"the solar panel looks weak: its best half hour was about half its rated 70 W or less "
+                  "when last seen, and no day since has shown half of it\"") != std::string::npos);
+  CHECK(page.find("\"pk\":") == std::string::npos && page.find("0.0 W") == std::string::npos);
+  if (page.find("\"vd\":1,") == std::string::npos) printf("  page: %s\n", page.c_str());
+  // The file's line is read back after a restart.
+  restartServer({"dev:1"});
+  CHECK(panelOf("dev:1").verdicts == panelday::VERDICT_WEAK && panelOf("dev:1").owed == 0);
+  for (int i = 0; i < 6; ++i, ++d) {
+    profileReport("dev:1", d, kHillProf, "18.1", 111, 600);
+    held = held && panelOf("dev:1").verdicts == panelday::VERDICT_WEAK &&
+           pageJson("dev:1").find("\"st\":\"weak\"") != std::string::npos;
+  }
+  CHECK(held);
+  CHECK_TEXT(alertsSent(), "dev:1 weak");
+  CHECK_TEXT(subjectsSent(), "TankAlarm Solar Panel");
+  CHECK(!logHas("no longer looks weak", "info") && !logHas("looks weak", "warn"));
+  // The figure is back with the days read.
+  CHECK(pageJson("dev:1").find("\"txt\":\"the solar panel looks weak: its best half hour in 6 days gave 18.1 W, under "
+                               "half its rated 70 W\",\"pk\":18.1,\"lbl\":70}") != std::string::npos);
+}
+
+// (E3) Weak owed through a fortnight of snow (its email refused), and the rated power changed in
+// the settings meanwhile, as the weak email asks a person to check it. With no day read, nothing
+// judges the panel against a lower rated power: one panel of 35 W in the place of two, of which
+// the panel's 18.1 W is over half. The email waits for the next report (the second reading's R12),
+// which takes weak back: no email, and the serial log's line that it no longer looks weak. A
+// higher rated power keeps it said, as what the days showed is less of it: four panels of 35 W,
+// and its email goes out at that report with the new figure (what days read of new panels do to
+// it: testWeakSaidBeforeAddedPanel()). (Before, 35 W kept it said too, and the email went out to
+// say that the panel gave under half of 35 W.)
+static void testVerifierWeakRatedPowerChangedInSnow() {
+  for (int way = 0; way < 2; ++way) {
+    freshServer();
+    setSettings(0, "dev:1", kLabel70);
+    gMillis = 1000000;
+    gCardRefusing = "the solar panel";
+    int d = 0;
+    for (; d < 3; ++d) profileReport("dev:1", d, kHillProf, "18.1", 111, 600);
+    for (int i = 0; i < 14; ++i, ++d) verifierSnowDay("dev:1", d, 24u * (unsigned)i + 26u);
+    CHECK(panelOf("dev:1").verdicts == panelday::VERDICT_WEAK && panelOf("dev:1").owed == panelday::OWED_WEAK);
+    CHECK(panelday::readDays(panelOf("dev:1").strip, 70).profiledDays == 0 && gEmails.empty());
+    setSettings(0, "dev:1",
+                way == 0 ? "{\"site\":\"North\",\"solarPanel\":{\"model\":\"SP-35\",\"watts\":35,\"count\":1}}"
+                         : "{\"site\":\"North\",\"solarPanel\":{\"model\":\"SP-35\",\"watts\":35,\"count\":4}}");
+    gCardRefusing.clear();
+    for (int i = 0; i < 3; ++i) {  // three passes of the owed emails, as passesOf() makes them
+      gMillis += 300000;
+      retryOwedPanelAlerts();
+    }
+    CHECK(gEmails.empty() && panelOf("dev:1").owed == panelday::OWED_WEAK);
+    gLog.clear();
+    verifierSnowDay("dev:1", d, 24u * 14u + 26u);
+    const panelday::ClientPanel &panel = panelOf("dev:1");
+    if (way == 0) {
+      CHECK(panel.verdicts == 0 && panel.owed == 0 && fileOwed("dev:1") == 0 && panel.labelW == 35);
+      CHECK(logHas("Solar panel of dev:1 no longer looks weak", "info"));
+      CHECK(gEmails.empty() && pageJson("dev:1").find("weak") == std::string::npos);
+    } else {
+      CHECK(panel.verdicts == panelday::VERDICT_WEAK && panel.owed == 0 && fileOwed("dev:1") == 0);
+      CHECK(panel.labelW == 140 && !logHas("no longer looks weak", "info"));
+      CHECK_TEXT(subjectsSent(), "TankAlarm Solar Panel");
+      CHECK(gEmails.size() == 1 &&
+            gEmails[0].message == "dev:1: the solar panel looks weak: its best half hour was about half its rated "
+                                  "140 W or less when last seen, and no day since has shown half of it. Look for "
+                                  "dirt or damage on the panel, a failed bypass diode or a poor connection, and "
+                                  "check the label figures in the client's settings.");
+    }
+    for (const Email &e : gEmails) {
+      if (e.message.find("rated 140 W") == std::string::npos) printf("  way %d: %s\n", way, e.message.c_str());
+    }
+    CHECK(gLiveJ == 0);
+  }
+}
+
+// (L4) A second panel: the rated power raised from 70 W to 140 W (count 1 to 2). The 14 days held
+// are the single panel's, 55.4 W at their best on clear days while the battery took all it gave
+// (too small is said, with its email). The first report after the change is of an overcast day of
+// the two panels (29.7 W at best), and the next days are clear, of the two panels (90.4 W), then
+// of a battery that fills every morning (56.2 W, its charger holding the power). The days held
+// before the rise begin no weak: no email of it, nothing on the page, and the file keeps when the
+// rated power rose. (Before, weak began at the first report after the change, with an email that
+// the panel looked weak.)
+static const char *const kHungryClearProf = "..............013457899999988654210.............";
+static const char *const kHungryBrokenProf = "..............001356779978432244110.............";
+static const char *const kOvercast2xProf = "..............012456789999987654210.............";
+static const char *const kClear2xProf = "..............013567899999998765310.............";
+static const char *const kFull2xProf = "...........023589765433322222222222222210.......";
+static void singlePanelFortnight() {
+  freshServer();
+  setSettings(0, "dev:1", "{\"site\":\"North\",\"solarPanel\":{\"model\":\"KC70\",\"watts\":70,\"count\":1}}");
+  gMillis = 1000000;
+  for (int d = 0; d < 14; ++d) {
+    const bool broken = d == 2 || d == 6 || d == 10;
+    profileReport("dev:1", d, broken ? kHungryBrokenProf : kHungryClearProf, broken ? "50.2" : "55.4",
+                  broken ? 233 : 353, 626);
+  }
+  CHECK(panelOf("dev:1").labelW == 70 && panelOf("dev:1").verdicts == panelday::VERDICT_SMALL);
+  CHECK_TEXT(alertsSent(), "dev:1 small");
+  setSettings(0, "dev:1", "{\"site\":\"North\",\"solarPanel\":{\"model\":\"KC70\",\"watts\":70,\"count\":2}}");
+}
+static void testVerifierAddedPanel() {
+  singlePanelFortnight();
+  profileReport("dev:1", 14, kOvercast2xProf, "29.7", 184, 624);
+  const panelday::ClientPanel &panel = panelOf("dev:1");
+  CHECK(panel.labelW == 140 && (panel.verdicts & panelday::VERDICT_WEAK) == 0 &&
+        panel.raisedAt == kDay0 + 13UL * kDaySec);
+  CHECK(fileText().find(",140,0,0,0," + std::to_string((unsigned long)(kDay0 + 13UL * kDaySec)) + ",") !=
+        std::string::npos);
+  profileReport("dev:1", 15, kClear2xProf, "90.4", 615, 628);
+  for (int d = 16; d < 30; ++d) profileReport("dev:1", d, kFull2xProf, "56.2", 303, 640);
+  CHECK((panelOf("dev:1").verdicts & panelday::VERDICT_WEAK) == 0 && !logHas("looks weak", "warn"));
+  CHECK(pageJson("dev:1").find("weak") == std::string::npos);
+  CHECK_TEXT(alertsSent(), "dev:1 small");
+  CHECK(gLiveJ == 0);
+}
+
+// (L4) The same, with a restart the day after the rise: RAM is lost, and the file brings back when
+// the rated power rose, so the days before it still begin no weak. (A file without it would have
+// weak said at the next report, with its email.)
+static void testRaisedRatedPowerOverARestart() {
+  singlePanelFortnight();
+  profileReport("dev:1", 14, kOvercast2xProf, "29.7", 184, 624);
+  CHECK(panelOf("dev:1").raisedAt == kDay0 + 13UL * kDaySec);
+  restartServer({});
+  CHECK(panelOf("dev:1").raisedAt == kDay0 + 13UL * kDaySec && panelOf("dev:1").labelW == 140);
+  gMillis = 1000000;
+  for (int d = 15; d < 29; ++d) profileReport("dev:1", d, kFull2xProf, "56.2", 303, 640);
+  CHECK((panelOf("dev:1").verdicts & panelday::VERDICT_WEAK) == 0 && !logHas("looks weak", "warn"));
+  CHECK_TEXT(alertsSent(), "dev:1 small");
+  CHECK(gLiveJ == 0);
+}
+
+// (L4) A panel whose best sits at half its rated power, 34.9 W of 70 W, with one day a little
+// over half (35.1 W): weak is said once, with one email, and held by that day, whose words then
+// say that the best half hour gave about half the rated power; too small never begins, and weak
+// gets no second email as that day leaves the two weeks. (Before, the day at 35.1 W ended weak and
+// began too small, with an email, and weak came back with a second email two weeks later.)
+static void testVerifierWeakAtItsLine() {
+  freshServer();
+  setSettings(0, "dev:1", kLabel70);
+  gMillis = 1000000;
+  for (int d = 0; d < 21; ++d) {
+    gLog.clear();
+    profileReport("dev:1", d, kHillProf, d == 6 ? "35.1" : "34.9", 250, 600);
+    CHECK(panelOf("dev:1").verdicts == (d < 2 ? 0 : panelday::VERDICT_WEAK));
+    CHECK(!logHas("no longer looks weak", "info") && !logHas("looks too small", "warn"));
+    if (d == 10) {
+      CHECK(pageJson("dev:1").find("\"txt\":\"the solar panel looks weak: its best half hour in 11 days gave 35.1 W, "
+                                   "about half its rated 70 W\",\"pk\":35.1,\"lbl\":70}") != std::string::npos);
+    }
+  }
+  CHECK(pageJson("dev:1").find("\"txt\":\"the solar panel looks weak: its best half hour in 14 days gave 34.9 W, "
+                               "under half its rated 70 W\"") != std::string::npos);
+  CHECK_TEXT(alertsSent(), "dev:1 weak");
+  CHECK(gLiveJ == 0);
+}
+
+// (L4b) Weak held by days a little over half its rated power (36.0 W of 70 W), its email refused,
+// then a fortnight of snow: the site page says that its best half hour was about half its rated
+// power or less when last seen, and so does the email that goes out once the Notecard takes it.
+// (Before, both said that it gave under half its rated 70 W at its best.)
+static void testWeakOverHalfThenSnow() {
+  freshServer();
+  setSettings(0, "dev:1", kLabel70);
+  gMillis = 1000000;
+  gCardRefusing = "the solar panel";
+  int d = 0;
+  for (; d < 6; ++d) profileReport("dev:1", d, kHillProf, d < 3 ? "34.9" : "36.0", 250, 600);
+  CHECK(panelOf("dev:1").verdicts == panelday::VERDICT_WEAK && panelOf("dev:1").owed == panelday::OWED_WEAK);
+  CHECK(pageJson("dev:1").find("\"txt\":\"the solar panel looks weak: its best half hour in 6 days gave 36.0 W, about "
+                               "half its rated 70 W\"") != std::string::npos);
+  for (int i = 0; i < 14; ++i, ++d) verifierSnowDay("dev:1", d, 24u * (unsigned)i + 26u);
+  CHECK(panelOf("dev:1").verdicts == panelday::VERDICT_WEAK && panelOf("dev:1").owed == panelday::OWED_WEAK);
+  CHECK(panelday::readDays(panelOf("dev:1").strip, 70).profiledDays == 0 && gEmails.empty());
+  const std::string page = pageJson("dev:1");
+  CHECK(page.find("\"txt\":\"the solar panel looks weak: its best half hour was about half its rated 70 W or less "
+                  "when last seen, and no day since has shown half of it\"") != std::string::npos);
+  CHECK(page.find("under half") == std::string::npos);
+  gCardRefusing.clear();
+  for (int i = 0; i < 3; ++i) {  // passes of the owed emails, as passesOf() makes them
+    gMillis += 300000;
+    retryOwedPanelAlerts();
+  }
+  CHECK(panelOf("dev:1").owed == 0 && fileOwed("dev:1") == 0);
+  CHECK(gEmails.size() == 1 &&
+        gEmails[0].message == "dev:1: the solar panel looks weak: its best half hour was about half its rated 70 W or "
+                              "less when last seen, and no day since has shown half of it. Look for dirt or damage "
+                              "on the panel, a failed bypass diode or a poor connection, and check the label "
+                              "figures in the client's settings.");
+  for (const Email &e : gEmails) {
+    if (e.message.find("about half its rated 70 W or less") == std::string::npos) printf("  %s\n", e.message.c_str());
+  }
+  CHECK(gLiveJ == 0);
+}
+
+// (L4b) Weak said of a single panel (30.0 W of 70 W), then a second panel fitted and 140 W entered
+// (count 1 to 2). Days of the two panels on which the battery fills every morning (56.2 W at best,
+// the charger holding the power) are under WEAK_END_PERCENT of 140 W and keep it said; a clear day
+// on which the battery took all the two panels gave (90.4 W) ends it, with the serial log's line,
+// and no second email follows. An email of it that was refused before the rise waits for the first
+// report after it, and then goes out with the new rated power.
+static void testWeakSaidBeforeAddedPanel() {
+  for (int way = 0; way < 2; ++way) {
+    freshServer();
+    setSettings(0, "dev:1", "{\"site\":\"North\",\"solarPanel\":{\"model\":\"KC70\",\"watts\":70,\"count\":1}}");
+    gMillis = 1000000;
+    if (way == 1) gCardRefusing = "the solar panel";
+    int d = 0;
+    for (; d < 14; ++d) profileReport("dev:1", d, kHillProf, "30.0", 200, 600);
+    CHECK(panelOf("dev:1").verdicts == panelday::VERDICT_WEAK);
+    CHECK(panelOf("dev:1").owed == (way == 1 ? panelday::OWED_WEAK : 0));
+    CHECK(gEmails.size() == (way == 1 ? 0U : 1U));
+    setSettings(0, "dev:1", "{\"site\":\"North\",\"solarPanel\":{\"model\":\"KC70\",\"watts\":70,\"count\":2}}");
+    gCardRefusing.clear();
+    for (int i = 0; i < 3; ++i) {  // passes of the owed emails before the next report: it waits
+      gMillis += 300000;
+      retryOwedPanelAlerts();
+    }
+    CHECK(gEmails.size() == (way == 1 ? 0U : 1U));
+    bool held = true;
+    for (; d < 18; ++d) {
+      profileReport("dev:1", d, kFull2xProf, "56.2", 303, 640);
+      held = held && (panelOf("dev:1").verdicts & panelday::VERDICT_WEAK) != 0;
+    }
+    CHECK(held && panelOf("dev:1").labelW == 140 && panelOf("dev:1").owed == 0);
+    // Sent before the rise, of 70 W; or held to the first report after it, of 140 W.
+    CHECK(gEmails.size() == 1 &&
+          gEmails[0].message.find(way == 1 ? "rated 140 W" : "rated 70 W") != std::string::npos);
+    gLog.clear();
+    profileReport("dev:1", d, kClear2xProf, "90.4", 615, 628);
+    CHECK((panelOf("dev:1").verdicts & panelday::VERDICT_WEAK) == 0);
+    CHECK(logHas("Solar panel of dev:1 no longer looks weak", "info"));
+    CHECK(pageJson("dev:1").find("weak") == std::string::npos);
+    CHECK_TEXT(alertsSent(), "dev:1 weak");
+    CHECK(gLiveJ == 0);
+  }
+}
+
+// (L4b) The second panel of testVerifierAddedPanel() at a site whose rated power was never entered:
+// the single panel's fortnight is judged against none, and 140 W is the first rated power, entered
+// with the second panel. A first rated power marks the days held as a higher one does: no weak
+// email, nothing on the page, and the file keeps the mark. (Before, weak began at the first report
+// with 140 W, with an email that gave the single panel's 55.4 W as the best against 140 W, and it
+// was held on the days the battery filled.)
+static void testFirstRatedPowerWithAddedPanel() {
+  freshServer();
+  setSettings(0, "dev:1", "{\"site\":\"North\"}");
+  gMillis = 1000000;
+  for (int d = 0; d < 14; ++d) profileReport("dev:1", d, kHungryClearProf, "55.4", 353, 626);
+  CHECK(panelOf("dev:1").labelW == 0 && panelOf("dev:1").verdicts == 0 && gEmails.empty());
+  setSettings(0, "dev:1", "{\"site\":\"North\",\"solarPanel\":{\"model\":\"KC70\",\"watts\":70,\"count\":2}}");
+  profileReport("dev:1", 14, kOvercast2xProf, "29.7", 184, 624);
+  CHECK(panelOf("dev:1").labelW == 140 && panelOf("dev:1").verdicts == 0 &&
+        panelOf("dev:1").raisedAt == kDay0 + 13UL * kDaySec);
+  CHECK(fileText().find(",140,0,0,0," + std::to_string((unsigned long)(kDay0 + 13UL * kDaySec)) + ",") !=
+        std::string::npos);
+  for (int d = 15; d < 29; ++d) profileReport("dev:1", d, kFull2xProf, "56.2", 303, 640);
+  CHECK((panelOf("dev:1").verdicts & panelday::VERDICT_WEAK) == 0 && !logHas("looks weak", "warn"));
+  CHECK(pageJson("dev:1").find("weak") == std::string::npos);
+  CHECK_TEXT(alertsSent(), "");
+  CHECK(gLiveJ == 0);
+}
+
+// (V5) Weak's words in each case at the server, beside the polls that the site page and the serial
+// log give, and the same in every place: the serial log's line when weak begins, the site page,
+// the daily email's line and the email. Each report's best poll is 54.9 W, over half the rated
+// 70 W (dailyReport()): beside days read whose best half hour is under half, by a working day or a
+// full battery, or about half, the words name the half hours, which a poll does not contradict.
+// Only once no day held is read, after a fortnight of snow whose polls gave nothing, do they say
+// that no day since has shown half the rated power. (Before, the serial log's line said "18.1 W
+// at its best" right after the day's "54.9 W at best"; the page said that no day since had shown
+// half of it, and later "its best in 5 days was about half its rated 70 W", beside 54.9 W.)
+static void testWeakWordsBesidePolls() {
+  freshServer();
+  setSettings(0, "dev:1", kLabel70);
+  gMillis = 1000000;
+  const auto clause = [](const std::string &words) { return "the solar panel looks weak: " + words; };
+  const auto pageHas = [](const std::string &words, const char *pk, const char *poll) {
+    const std::string page = pageJson("dev:1");
+    const bool has = page.find("\"txt\":\"the solar panel looks weak: " + words + "\"," + pk + "\"lbl\":70}") !=
+                         std::string::npos &&
+                     page.find(poll) != std::string::npos;
+    if (!has) printf("  page: %s\n", page.c_str());
+    return has;
+  };
+  int d = 0;
+  gSerial.clear();
+  for (; d < 3; ++d) profileReport("dev:1", d, kHillProf, "18.1", 111, 600);
+  // Begun by working days under half: the day's poll in the serial log, then weak's words.
+  const std::string under = "its best half hour in 3 days gave 18.1 W, under half its rated 70 W";
+  CHECK(logHas(("Solar panel of dev:1 looks weak: " + under).c_str(), "warn"));
+  CHECK(countOf(gSerial, "Panel day from dev:1: sun for 600 of 1440 min, 19.2 V at most, 54.9 W at best") == 3);
+  CHECK(pageHas(under, "\"pk\":18.1,", "\"w\":54.9,"));
+  CHECK_TEXT(emailLines((double)(kDay0 + 2UL * kDaySec) + 3600.0),
+             "{\"panels\":[{\"client\":\"dev:1\",\"text\":\"" + clause(under) + "\"}]}");
+  CHECK_TEXT(alertsSent(), "dev:1 weak");
+  CHECK(!gEmails.empty() && gEmails[0].message.find("dev:1: " + clause(under) + ". On 3 of those days") == 0);
+  // A full battery's best under half (a table at 34.9 W): no figure, and no "no day since".
+  profileReport("dev:1", d++, kTableProf, "34.9", 200, 600);
+  const std::string full = "its best half hour in 4 days gave under half its rated 70 W";
+  CHECK(pageHas(full, "", "\"w\":54.9,"));
+  // ... and a little over half (a table at 36.0 W, under WEAK_END_PERCENT): about half.
+  profileReport("dev:1", d++, kTableProf, "36.0", 200, 600);
+  CHECK(panelOf("dev:1").verdicts == panelday::VERDICT_WEAK);
+  const std::string about = "its best half hour in 5 days gave about half its rated 70 W";
+  CHECK(pageHas(about, "", "\"w\":54.9,"));
+  CHECK_TEXT(emailLines((double)(kDay0 + 4UL * kDaySec) + 3600.0),
+             "{\"panels\":[{\"client\":\"dev:1\",\"text\":\"" + clause(about) + "\"}]}");
+  // A fortnight of snow: no day held is read, and no poll gave half.
+  for (int i = 0; i < 14; ++i, ++d) verifierSnowDay("dev:1", d, 24u * (unsigned)i + 26u);
+  CHECK(panelOf("dev:1").verdicts == panelday::VERDICT_WEAK);
+  CHECK(panelday::readDays(panelOf("dev:1").strip, 70).profiledDays == 0);
+  CHECK(pageHas("its best half hour was about half its rated 70 W or less when last seen, and no day since has shown "
+                "half of it",
+                "", "\"w\":0,"));
+  CHECK_TEXT(alertsSent(), "dev:1 weak");
+  CHECK(gLiveJ == 0);
+}
+
+// (E3) Weak held through days without a profile (a client whose clock was lost), whose polls
+// still give the panel's power: 54.9 W at their best, more than half the rated 70 W. While the
+// weak days are held they are read, and keep it said; once the last of them leaves the strip no
+// day held is read, and the polls show half the rated power: weak ends, with the serial log's line
+// that it no longer looks weak, and the page no longer says so. One email, as it began. (Before,
+// it was held with no end while no profile came, and the page said that no day had shown its
+// power beside the day's 54.9 W at best.)
+static void testVerifierWeakEndsOnPollsWithoutProfile() {
+  freshServer();
+  setSettings(0, "dev:1", kLabel70);
+  gMillis = 1000000;
+  int d = 0;
+  for (; d < 3; ++d) profileReport("dev:1", d, kHillProf, "18.1", 111, 600);
+  CHECK(panelOf("dev:1").verdicts == panelday::VERDICT_WEAK);
+  CHECK_TEXT(alertsSent(), "dev:1 weak");
+  int endedOn = -1;
+  for (; d < 17; ++d) {
+    gLog.clear();
+    dailyReport("dev:1", "", kDay0 + (uint32_t)d * kDaySec, 600);
+    if (logHas("Solar panel of dev:1 no longer looks weak", "info")) endedOn = d;
+    CHECK(panelOf("dev:1").verdicts == (d < 16 ? panelday::VERDICT_WEAK : 0));
+    gMillis += 86400000UL;
+  }
+  CHECK(endedOn == 16);
+  if (endedOn != 16) printf("  weak ended on day %d\n", endedOn);
+  CHECK(panelOf("dev:1").owed == 0 && fileOwed("dev:1") == 0);
+  const std::string page = pageJson("dev:1");
+  CHECK(page.find("weak") == std::string::npos && page.find("\"w\":54.9") != std::string::npos);
+  if (page.find("weak") != std::string::npos) printf("  page: %s\n", page.c_str());
+  CHECK_TEXT(alertsSent(), "dev:1 weak");
+  CHECK_TEXT(subjectsSent(), "TankAlarm Solar Panel");
+  CHECK(gLiveJ == 0);
+}
+
+// (P4) Weak said of a healthy panel at a light load by two weeks of heavy overcast, whose hills the
+// battery took: a hungry clear day, a week of clear days on which the battery was full at the best
+// and the charger held the power, the overcast fortnight, and then such clear days again. Weak is
+// said on the last overcast day, with the serial log's line and the email, which give the overcast
+// days' best: a working day's, which the panel set. Their best then stays under half the rated
+// power, so no day read takes weak back: it is held while the battery stays full (the gap that the
+// header's top comment names). From the first clear day on, a full battery set the best of the
+// days held, and the page and the daily email's line give no figure, only the share of the rated
+// power that the best half hour of the days read gave, and no best half hour. Beside them the
+// site page gives the day's best poll, 54.9 W, over half the rated power: a poll, not a half hour.
+// (Before, they gave the full battery's 8.5 W as the panel's best, and then said that no day since
+// had shown half of the rated power, beside that poll.)
+static void testVerifierWeakHeldOnFullBatteryDays() {
+  freshServer();
+  setSettings(0, "dev:1", kLabel70);
+  gMillis = 1000000;
+  int beganOn = -1;
+  bool ended = false;
+  const std::string words = "the solar panel looks weak: its best half hour in 14 days gave under half its rated 70 W";
+  for (int d = 0; d < 40; ++d) {
+    gLog.clear();
+    if (d == 0) {
+      profileReport("dev:1", d, "..............013467896432111111110.............", "53.3", 195, 626);
+    } else if (d < 8 || d >= 22) {
+      profileReport("dev:1", d, "..............299996555555555555552.............", "8.5", 52, 626);
+    } else {
+      profileReport("dev:1", d, "..............012346789999987643210.............", "6.7", 39, 605);
+    }
+    if (logHas("Solar panel of dev:1 looks weak: its best half hour in 14 days gave 6.7 W, under half its rated 70 W",
+               "warn")) {
+      beganOn = d;
+    }
+    if (logHas("no longer looks weak", "info")) ended = true;
+    CHECK(panelOf("dev:1").verdicts == (d >= 21 ? panelday::VERDICT_WEAK : 0));
+    if (d >= 22) {
+      const std::string page = pageJson("dev:1");
+      CHECK(page.find("\"st\":\"weak\"") != std::string::npos && page.find("\"txt\":\"" + words + "\",\"lbl\":70}") !=
+            std::string::npos && page.find("\"pk\"") == std::string::npos);
+      CHECK(page.find("\"w\":54.9,") != std::string::npos);
+      if (page.find("\"pk\"") != std::string::npos) printf("  day %d page: %s\n", d, page.c_str());
+      const double end = (double)(kDay0 + (uint32_t)d * kDaySec);
+      CHECK_TEXT(emailLines(end + 3600.0), "{\"panels\":[{\"client\":\"dev:1\",\"text\":\"" + words + "\"}]}");
+    }
+    gMillis += 86400000UL;
+  }
+  CHECK(beganOn == 21 && !ended);
+  if (beganOn != 21 || ended) printf("  weak began on day %d, ended: %d\n", beganOn, (int)ended);
+  CHECK_TEXT(alertsSent(), "dev:1 weak");
+  CHECK(!gEmails.empty() &&
+        gEmails[0].message.find("dev:1: the solar panel looks weak: its best half hour in 14 days gave 6.7 W, under "
+                                "half its rated 70 W. On 14 of those days the battery took all the panel gave through "
+                                "the middle of the day, so the panel set that figure and not the battery.") == 0);
+  CHECK(panelOf("dev:1").owed == 0 && fileOwed("dev:1") == 0);
+  CHECK(gLiveJ == 0);
+}
+
+// (P4) Weak said where a full battery set the best of the days held: the days before a false weak of
+// the simulated seasons (a healthy panel of 70 W, 100 Ah, a load of 0.25 A cut to 0.1 A, in
+// winter). Three working days at 14.1 to 14.8 W say it, beside days on which the battery was full
+// and the charger set the power, one of which gave 16.5 W. The serial log's line, the email, the
+// page and the daily email's line give no figure, only the share of the rated power that the best
+// half hour gave, in the same words. (Before, each gave 16.5 W, and the email said that the panel
+// set it.)
+static void testVerifierWeakBegunBesideAFullBattery() {
+  struct Day {
+    const char *prof;
+    const char *pk;
+    unsigned wh;
+    unsigned sunMin;
+  };
+  static const Day kDays[17] = {
+      {"..............01489987655454444420..............", "21.2", 110, 575},
+      {"..............04999876665555555540..............", "17.3", 102, 577},
+      {"..............05999876666555555540..............", "15.7", 95, 579},
+      {"..............01247999986666664210..............", "14.1", 79, 576},
+      {"..............01246899987666664210..............", "14.8", 82, 577},
+      {"..............02998876666555543510..............", "16.3", 92, 585},
+      {"..............01246899987666664210..............", "14.8", 82, 581},
+      {"..............15998866665555432100..............", "16.5", 86, 584},
+      {"..............01235678999987653210..............", "6.6", 37, 577},
+      {"..............01235688999987653210..............", "6.7", 38, 579},
+      {"..............01699786655555444420..............", "16.0", 86, 593},
+      {"..............28799977666665555530..............", "10.0", 63, 596},
+      {"..............02998977666666666661..............", "8.7", 57, 598},
+      {"..............28999876666666666662..............", "8.8", 61, 601},
+      {"..............27999876666666666651..............", "8.9", 59, 602},
+      {"..............49999766666666666663..............", "8.9", 62, 605},
+      {".............049999766666666666663..............", "8.9", 62, 608},
+  };
+  freshServer();
+  setSettings(0, "dev:1", kLabel70);
+  gMillis = 1000000;
+  for (int d = 0; d < 17; ++d) {
+    gLog.clear();
+    profileReport("dev:1", d, kDays[d].prof, kDays[d].pk, kDays[d].wh, kDays[d].sunMin);
+    CHECK(panelOf("dev:1").verdicts == (d == 16 ? panelday::VERDICT_WEAK : 0));
+    gMillis += 86400000UL;
+  }
+  CHECK(logHas("Solar panel of dev:1 looks weak: its best half hour in 14 days gave under half its rated 70 W",
+               "warn"));
+  CHECK(!logHas("16.5", "warn"));
+  const std::string words = "the solar panel looks weak: its best half hour in 14 days gave under half its rated 70 W";
+  CHECK_TEXT(alertsSent(), "dev:1 weak");
+  CHECK(!gEmails.empty() &&
+        gEmails[0].message == "dev:1: " + words + ". Look for dirt or damage on the panel, a failed bypass diode or "
+                                                  "a poor connection, and check the label figures in the client's "
+                                                  "settings.");
+  const std::string page = pageJson("dev:1");
+  CHECK(page.find("\"txt\":\"" + words + "\",\"lbl\":70}") != std::string::npos &&
+        page.find("\"pk\"") == std::string::npos);
+  if (page.find("\"pk\"") != std::string::npos) printf("  page: %s\n", page.c_str());
+  const double end = (double)(kDay0 + 16UL * kDaySec);
+  CHECK_TEXT(emailLines(end + 3600.0), "{\"panels\":[{\"client\":\"dev:1\",\"text\":\"" + words + "\"}]}");
+  CHECK(gLiveJ == 0);
+  // The serial log's line keeps within its 160 characters for an id of CLIENT_ID_MAX (47)
+  // characters and the widest rated power, as the one with the figure does (testWordsOfTwoPanels()).
+  freshServer();
+  const char *const uid = "dev:8600000000000010000000000000000000000000001";
+  CHECK(strlen(uid) == panelday::CLIENT_ID_MAX);
+  setSettings(0, uid, "{\"solarPanel\":{\"watts\":20000}}");
+  gLog.clear();
+  for (int d = 0; d < 17; ++d) profileReport(uid, d, kDays[d].prof, kDays[d].pk, kDays[d].wh, kDays[d].sunMin);
+  CHECK(panelOf(uid).labelW == 20000 && panelOf(uid).verdicts == panelday::VERDICT_WEAK);
+  const std::string line = std::string("Solar panel of ") + uid +
+                           " looks weak: its best half hour in 14 days gave under half its rated 20000 W";
+  CHECK(line.size() < 160 && logHas(line.c_str(), "warn"));
+  CHECK(gLiveJ == 0);
+}
+
+// (E3) A short backup owed (its email refused) while days cut short at the disconnect hold it
+// alone, and the battery's capacity changed in the settings meanwhile. A bigger battery has the
+// backup judged on the use of those days at the next report (the email waits for it): 400 Ah ends
+// it, its email goes nowhere, and the battery too big for its panel begins, with its own email. A
+// smaller battery only makes it more true: held, and its email goes out at that report with the new
+// capacity, and without a figure of the days cut short. (Before, 400 Ah kept the backup said, and
+// two emails went out: that the battery of 400 Ah was too big for its panel, and that it held few
+// days of the site's use.)
+static void testVerifierBackupCapacityChangedAtDisconnect() {
+  for (int way = 0; way < 2; ++way) {
+    freshServer();
+    setSettings(0, "dev:1", kFieldSettings);
+    gMillis = 1000000;
+    gCardRefusing = "battery";
+    for (int d = 0; d < 12; ++d) {
+      const bool cut = d >= 3;
+      dailyReport("dev:1", "", kDay0 + (uint32_t)d * kDaySec, cut ? 350 : 600, cut ? 840 : 1440,
+                  cut ? ",\"use\":84" : ",\"use\":150");
+      gMillis += 86400000UL;
+    }
+    CHECK(panelOf("dev:1").verdicts == (panelday::VERDICT_BIG_NEAR | panelday::VERDICT_BACKUP));
+    CHECK(panelOf("dev:1").owed == panelday::OWED_BACKUP && gEmails.empty());
+    setSettings(0, "dev:1",
+                way == 0 ? "{\"solarPanel\":{\"watts\":70},\"batteryConfig\":{\"batteryType\":1,\"nominalVoltage\":12,"
+                           "\"capacityAh\":400}}"
+                         : "{\"solarPanel\":{\"watts\":70},\"batteryConfig\":{\"batteryType\":1,\"nominalVoltage\":12,"
+                           "\"capacityAh\":60}}");
+    gCardRefusing.clear();
+    for (int i = 0; i < 3; ++i) {  // three passes of the owed emails, as passesOf() makes them
+      gMillis += 300000;
+      retryOwedPanelAlerts();
+    }
+    CHECK(gEmails.empty() && panelOf("dev:1").owed == panelday::OWED_BACKUP);
+    gLog.clear();
+    dailyReport("dev:1", "", kDay0 + 12u * kDaySec, 350, 840, ",\"use\":84");
+    const panelday::ClientPanel &panel = panelOf("dev:1");
+    const std::string page = pageJson("dev:1");
+    if (way == 0) {
+      CHECK(panel.verdicts == panelday::VERDICT_BIG && panel.owed == 0 && fileOwed("dev:1") == 0);
+      CHECK(logHas("Battery of dev:1 no longer looks short of backup", "info"));
+      CHECK(logHas("Battery of dev:1 looks too big for its solar panel", "warn"));
+      CHECK_TEXT(alertsSent(), "dev:1 big");
+      CHECK(page.find("{\"pan\":{\"st\":\"bigBattery\",") == 0 && page.find("few days") == std::string::npos);
+      if (page.find("few days") != std::string::npos) printf("  page: %s\n", page.c_str());
+    } else {
+      CHECK(panel.verdicts == (panelday::VERDICT_BIG_NEAR | panelday::VERDICT_BACKUP) && panel.owed == 0);
+      CHECK(!logHas("no longer looks short of backup", "info") && fileOwed("dev:1") == 0);
+      CHECK_TEXT(alertsSent(), "dev:1 backup");
+      CHECK(gEmails.size() == 1 &&
+            gEmails[0].message.find("dev:1: the battery (60 Ah) is on the big side") == std::string::npos &&
+            gEmails[0].message.find("dev:1: the battery holds few days of the site's use. A 12 V battery of 60 Ah "
+                                    "holds about 720 Wh, and a lead-acid battery should give no more than half of it "
+                                    "(360 Wh) to last.") == 0);
+      for (const Email &e : gEmails) {
+        if (e.message.find("60 Ah") == std::string::npos) printf("  way %d: %s\n", way, e.message.c_str());
+      }
+      CHECK(page.find("{\"pan\":{\"st\":\"backup\",") == 0 &&
+            page.find("\"lbl\":70,\"bah\":60,\"use\":154}}") != std::string::npos);
+      if (page.find("\"bah\":60,\"use\":154}}") == std::string::npos) printf("  page: %s\n", page.c_str());
+    }
+    CHECK_TEXT(subjectsSent(), "TankAlarm Battery");
+    CHECK(gLiveJ == 0);
+  }
+}
+
+// (B4) A week at the disconnect that shows nothing of the use: days that polls covered for 4 hours
+// (the client reports a few hours after the disconnect lets it back on in the morning, and is cut
+// off again before its next flash copy), 24 Wh in each. While the margin or the backup is said,
+// such a week begins nothing, and does not end it for want of a use: one email as it begins, one
+// line in the serial log and none as it ends, also over a restart of the server, whose file holds
+// it (what else still ends them is in tests/host/panel_day, testDaysThatShowNothingOfTheUse()).
+// Meanwhile the page has no use and no days of backup, and the daily email's line the words
+// without a figure.
+// (Before, both ended on day 9, when the week held no whole day, and began again with a second
+// email once three whole days were back.) The backup with the field's settings, and the margin
+// alone: 150 Ah of AGM, no label, clear days of 300 Wh on which the battery took all the panel
+// gave, against 141 Wh a day from the LOAD output (151 with the charger's own: 1.9 days).
+static void testVerifierWeekThatShowsNothingOfTheUse() {
+  for (int run = 0; run < 2; ++run) {
+    const bool backup = run == 0;
+    const char *const began = backup ? "Battery of dev:1 lasts only 2.8 days of the site's use" : "barely keeps up";
+    const char *const ended = backup ? "no longer looks short of backup" : "no longer said to barely keep up";
+    const int cutFrom = 3;
+    const int cutTo = backup ? 16 : 12;  // the first whole day back
+    const int last = cutTo + 2;
+    freshServer();
+    setSettings(0, "dev:1",
+                backup ? kFieldSettings
+                       : "{\"batteryConfig\":{\"batteryType\":1,\"nominalVoltage\":12,\"capacityAh\":150}}");
+    gMillis = 1000000;
+    size_t begins = 0;
+    size_t ends = 0;
+    for (int d = 0; d <= last; ++d) {
+      gLog.clear();
+      const uint32_t end = kDay0 + (uint32_t)d * kDaySec;
+      const bool cut = d >= cutFrom && d < cutTo;
+      if (cut) {
+        dailyReport("dev:1", "", end, 200, 240, ",\"use\":24");
+      } else if (backup) {
+        dailyReport("dev:1", "", end, 600, 1440, ",\"use\":150");
+      } else {
+        useReport("dev:1", d, kHillProf, "55.5", 300, 141);
+      }
+      begins += logHas(began, "warn") ? 1U : 0U;
+      ends += logHas(ended, "info") ? 1U : 0U;
+      const panelday::ClientPanel &panel = panelOf("dev:1");
+      const uint8_t said = backup ? (uint8_t)(panelday::VERDICT_BIG_NEAR | panelday::VERDICT_BACKUP)
+                                  : panelday::VERDICT_MARGIN;
+      CHECK(panel.verdicts == (d >= 2 ? said : (backup ? panelday::VERDICT_BIG_NEAR : 0)));
+      if (d < 2) {
+        gMillis += 86400000UL;
+        continue;
+      }
+      // The whole days give the figure while the week holds one of them (and the margin's page the
+      // days of backup with three of them).
+      const bool whole = d < 9 || d >= cutTo;
+      const std::string page = pageJson("dev:1");
+      CHECK(page.find(backup ? "{\"pan\":{\"st\":\"backup\"," : "{\"pan\":{\"st\":\"margin\",") == 0);
+      const char *const figures =
+          backup ? (whole ? "\"lbl\":70,\"bah\":75,\"use\":160,\"bk\":2.8}}" : "\"lbl\":70,\"bah\":75}}")
+                 : (whole ? "covered only 1.9 days of the site's use: 300 Wh, against 151 Wh a day\",\"pk\":55.5,"
+                            "\"bah\":150,\"use\":151"
+                          : "\"txt\":\"the solar panel barely keeps up with the site's use\",\"pk\":55.5,\"bah\":150}}");
+      CHECK(page.find(figures) != std::string::npos);
+      if (page.find(figures) == std::string::npos) printf("  run %d, day %d: %s\n", run, d, page.c_str());
+      const char *const words =
+          backup ? (whole ? "the battery (75 Ah) lasts only 2.8 days of the site's use (160 Wh a day) on half its charge"
+                          : "the battery holds few days of the site's use")
+                 : (whole ? "the panel's best sunny day of the last two weeks on which the battery took all it gave "
+                            "covered only 1.9 days of the site's use: 300 Wh, against 151 Wh a day"
+                          : "the solar panel barely keeps up with the site's use");
+      CHECK_TEXT(emailLines((double)end + 3600.0),
+                 std::string("{\"panels\":[{\"client\":\"dev:1\",\"text\":\"") + words + "\"}]}");
+      gMillis += 86400000UL;
+      // The server restarts while the week shows nothing of the use: its file holds what is said.
+      if (d == 10) {
+        restartServer({"dev:1"});
+        CHECK(panelOf("dev:1").verdicts == said && panelOf("dev:1").owed == 0);
+      }
+    }
+    CHECK(begins == 1 && ends == 0);
+    if (begins != 1 || ends != 0) printf("  run %d: began %zu, ended %zu\n", run, begins, ends);
+    CHECK_TEXT(subjectsSent(), backup ? "TankAlarm Battery" : "TankAlarm Solar Panel");
+    CHECK_TEXT(alertsSent(), backup ? "dev:1 backup" : "dev:1 margin");
+    CHECK(panelOf("dev:1").owed == 0 && fileOwed("dev:1") == 0);
+    CHECK(gLiveJ == 0);
+  }
+}
+
+// (B4) The margin through broken cloud and around four sunny days (the third reading's
+// battery-holds:1 and seasons:1), through the server: one email, one line in the serial log as it
+// begins and none as it ends. First the field's settings, 60 Wh a day on the LOAD output: clear
+// days 0 and 1 on which the battery took all the panel gave (2.1 days of the use: the margin from
+// day 2), overcast days, broken cloud on days 8 and 11 (sunny, but the power came back after the
+// best: the battery did not fill), and clear days again from day 16. (Before, the two days of
+// broken cloud ended it on day 15, once the clear days had left the strip, and the clear days
+// began it again on day 17, with a second email.) Then, with no label or capacity and 30 Wh a day,
+// the days of testMarginHeldOnceSaid() in tests/host/panel_day whose first harvest day leaves the
+// two weeks while they hold four sunny days: a hill (H), a fill in the afternoon (F), H, F, F, ten
+// overcast days, H. (Before, with one harvest day in three, it ended on day 14 and began again on
+// day 15, with a second email.)
+static void testVerifierMarginThroughBrokenCloud() {
+  const char *const kBrokenA = "................0125296389537941210.............";
+  const char *const kBrokenB = "................0136294179358296310.............";
+  const char *const kFillProf = "................0123456789873222110.............";
+  for (int run = 0; run < 2; ++run) {
+    freshServer();
+    setSettings(0, "dev:1",
+                run == 0 ? kFieldSettings : "{\"batteryConfig\":{\"batteryType\":1,\"nominalVoltage\":12}}");
+    gMillis = 1000000;
+    size_t began = 0;
+    size_t ended = 0;
+    const char *const days = run == 0 ? "HHdddddddBddBddddHHHH" : "HFHFFddddddddddH";
+    for (int d = 0; days[d] != '\0'; ++d) {
+      gLog.clear();
+      const char c = days[d];
+      const unsigned use = run == 0 ? 60 : 30;
+      if (c == 'H') {
+        useReport("dev:1", d, kHillProf, "55.5", run == 0 ? 150 : 80, use);
+      } else if (c == 'F') {
+        useReport("dev:1", d, kFillProf, "55.5", 60, use);
+      } else if (c == 'B') {
+        useReport("dev:1", d, d == 8 ? kBrokenA : kBrokenB, "52.0", 100, use);
+      } else if (run == 0) {
+        useReport("dev:1", d, kOvercastProf, "20.0", 50, use, 638);
+      } else {
+        useReport("dev:1", d, kHillProf, "20.0", 30, use);
+      }
+      began += logHas("barely keeps up", "warn") ? 1U : 0U;
+      ended += logHas("no longer said to barely keep up", "info") ? 1U : 0U;
+      const panelday::ClientPanel &panel = panelOf("dev:1");
+      CHECK(((panel.verdicts & panelday::VERDICT_MARGIN) != 0) == (d >= 2));
+      if (run == 0 && d == 15) {
+        const panelday::Reading r = panelday::readDays(panel.strip, panel.labelW);
+        CHECK(r.sunnyDays == 2 && r.harvestDays == 0 && r.filledDays == 0 && !panelday::harvestKeepsUp(r));
+        CHECK(pageJson("dev:1").find("\"txt\":\"the battery (75 Ah) is on the big side for the solar panel (rated "
+                                     "70 W): about 3.7 A at a clear noon, C/20; a lead-acid battery fills well with "
+                                     "C/12 (6.3 A) or more; the solar panel barely keeps up with the site's use\"") !=
+              std::string::npos);
+      }
+      if (run == 1 && d == 14) {
+        const panelday::Reading r = panelday::readDays(panel.strip, panel.labelW);
+        CHECK(r.sunnyDays == 4 && r.harvestDays == 1 && r.filledDays == 3 && panelday::harvestOf(r, true) == 80);
+      }
+      gMillis += 86400000UL;
+    }
+    CHECK(began == 1 && ended == 0);
+    if (began != 1 || ended != 0) printf("  run %d: began %zu, ended %zu\n", run, began, ended);
+    CHECK_TEXT(subjectsSent(), "TankAlarm Solar Panel");
+    CHECK_TEXT(alertsSent(), "dev:1 margin");
+    CHECK(panelOf("dev:1").owed == 0 && fileOwed("dev:1") == 0);
+    CHECK(gLiveJ == 0);
+  }
+}
+
+// (E3) The backup's days on the site page ("bk") with the margin alone (the second reading's R03),
+// as testBackupDaysWithTheMarginAlone() in tests/host/panel_day has them: 70 W on 40 Ah of AGM at
+// 12 V (240 Wh usable), 60 Wh a day on the LOAD output (70 with the charger's own: 3.4 days of
+// backup), clear days of 150 Wh on which the battery took all (2.1 days of the use: the margin
+// from the third day measured) and grey days between them. From day 5 some reports carry no use,
+// and day 9 has 120 Wh. On days 10 to 12 the last week has one or two days with the use (100, 130
+// and 100 Wh a day), which keep the margin said, and whose 2.4, 1.8 and 2.4 days of backup are
+// under the backup's line: the backup cannot judge a use of so few days, and the page gives the
+// use without them, so that days under the line never come without the backup's warning.
+static void testVerifierBackupDaysWithTheMarginAlone() {
+  freshServer();
+  setSettings(0, "dev:1",
+              "{\"solarPanel\":{\"watts\":70},\"batteryConfig\":{\"batteryType\":1,\"nominalVoltage\":12,"
+              "\"capacityAh\":40}}");
+  struct Plan {
+    bool clear;
+    unsigned use;  // 0: the report has none
+  };
+  const Plan kPlan[] = {{true, 60},  {false, 60}, {true, 60}, {false, 60}, {true, 60},  {false, 0}, {false, 0},
+                        {true, 0},   {false, 0},  {true, 120}, {false, 0}, {false, 0}, {true, 60}, {false, 60}};
+  // The use that the page gives (the margin's), and the backup's days, "" where none are given.
+  const unsigned kUse[] = {0, 0, 70, 70, 70, 70, 70, 70, 70, 70, 100, 130, 100, 70};
+  const char *const kBk[] = {"", "", "3.4", "3.4", "3.4", "3.4", "3.4", "3.4", "3.4", "3.4", "", "", "", "3.4"};
+  for (int d = 0; d < (int)(sizeof(kPlan) / sizeof(kPlan[0])); ++d) {
+    const char *const pk = kPlan[d].clear ? "55.5" : "20.0";
+    const unsigned wh = kPlan[d].clear ? 150 : 60;
+    if (kPlan[d].use > 0) {
+      useReport("dev:1", d, kHillProf, pk, wh, kPlan[d].use, 600);
+    } else {
+      profileReport("dev:1", d, kHillProf, pk, wh, 600);
+    }
+    CHECK(panelOf("dev:1").verdicts == (d >= 2 ? panelday::VERDICT_MARGIN : 0));
+    const std::string page = pageJson("dev:1");
+    std::string figures = "\"lbl\":70,\"bah\":40";
+    if (kUse[d] > 0) figures += ",\"use\":" + std::to_string(kUse[d]);
+    if (kBk[d][0] != '\0') figures += ",\"bk\":" + std::string(kBk[d]);
+    figures += "}}";
+    CHECK(page.find(figures) != std::string::npos);
+    if (page.find(figures) == std::string::npos) printf("  day %d: %s\n", d, page.c_str());
+    if (d == 11) {
+      CHECK(page.find("\"vd\":32,\"txt\":\"the panel's best sunny day of the last two weeks on which the battery "
+                      "took all it gave covered only 1.1 days of the site's use: 150 Wh, against 130 Wh a "
+                      "day\",\"pk\":55.5,\"lbl\":70,\"bah\":40,\"use\":130}}") != std::string::npos);
+    }
+  }
+  CHECK_TEXT(subjectsSent(), "TankAlarm Solar Panel");
+  CHECK_TEXT(alertsSent(), "dev:1 margin");
+  CHECK(gLiveJ == 0);
+}
+
+// (j) The daily email's lines of the battery: one for a battery too big for its panel, one for a
+// panel that barely keeps up, and one for a battery of few days of backup, in the order of the
+// table; none for a battery on the big side alone, the quiet note, which the site page shows. All
+// are left out once the newest day ended more than 48 hours before (panelday::fresh()), and the
+// email's guard holds with them: a body too large with them goes without them, with its levels.
+// Then each of the three ends alone, with its own line in the serial log and no other.
+static void testBatteryDailyEmailAndPage() {
+  freshServer();
+  setSettings(0, "dev:1", "{\"solarPanel\":{\"watts\":70},\"batteryConfig\":{\"capacityAh\":150}}");
+  setSettings(1, "dev:2", kFieldSettings);
+  setSettings(2, "dev:3", "{\"batteryConfig\":{\"batteryType\":1,\"nominalVoltage\":12,\"capacityAh\":75}}");
+  setSettings(3, "dev:4", "{\"batteryConfig\":{\"batteryType\":1,\"nominalVoltage\":12}}");
+  for (int d = 0; d < 3; ++d) {
+    profileReport("dev:1", d, kTableProf, "55.5", 75);
+    useReport("dev:2", d, kTableProf, "55.5", 75, 29);
+    useReport("dev:3", d, kTableProf, "55.5", 75, 150);
+    useReport("dev:4", d, kHillProf, "55.5", 110, 42);
+  }
+  CHECK(panelOf("dev:1").verdicts == panelday::VERDICT_BIG);
+  CHECK(panelOf("dev:2").verdicts == panelday::VERDICT_BIG_NEAR && panelOf("dev:2").owed == 0);
+  CHECK(panelOf("dev:3").verdicts == panelday::VERDICT_BACKUP);
+  CHECK(panelOf("dev:4").verdicts == panelday::VERDICT_MARGIN);
+  CHECK_TEXT(alertsSent(), "dev:1 big, dev:3 backup, dev:4 margin");
+  CHECK(gSerial.find("Panel day from dev:2: sun for 829 of 1440 min, 19.2 V at most, 54.9 W at best, LOAD 29 Wh\n") !=
+        std::string::npos);
+  // The serial log's lines, with figures of a day and more.
+  CHECK(logHas("Battery of dev:1 looks too big for its solar panel: about 3.7 A at a clear noon, C/40", "warn"));
+  CHECK(logHas("Battery of dev:3 lasts only 2.8 days of the site's use", "warn"));
+  CHECK(logHas("Solar panel of dev:4 barely keeps up: its best sunny day on which the battery took all it gave covered "
+               "2.1 days' use",
+               "warn"));
+  CHECK(!logHas("Battery of dev:2", "warn") && gLog.size() == 3);
+  const double end = (double)(kDay0 + 2UL * kDaySec);
+  const std::string lines =
+      "{\"panels\":[{\"client\":\"dev:1\",\"text\":\"the battery (150 Ah) is too big for the solar panel (rated 70 W): "
+      "about 3.7 A at a clear noon, C/40, under the C/20 a lead-acid battery needs to fill\"},"
+      "{\"client\":\"dev:3\",\"text\":\"the battery (75 Ah) lasts only 2.8 days of the site's use (160 Wh a day) on "
+      "half its charge\"},"
+      "{\"client\":\"dev:4\",\"text\":\"the panel's best sunny day of the last two weeks on which the battery took all "
+      "it gave covered only 2.1 days of the site's use: 110 Wh, against 52 Wh a day\"}]}";
+  CHECK_TEXT(emailLines(end + 3600.0), lines);
+  CHECK_TEXT(emailLines(end + 48.0 * 3600.0), lines);
+  CHECK_TEXT(emailLines(end + 48.0 * 3600.0 + 1.0), "null");
+  // The site page: each status with its words and the battery's figures where they are known. The
+  // best half hour only of dev:4's hills: the days of the others are tables, on which the battery
+  // was full by mid-morning, and their best is the full battery's.
+  std::string page = pageJson("dev:1");
+  CHECK(page.find("{\"pan\":{\"st\":\"bigBattery\",") == 0 && page.find("\"vd\":8,") != std::string::npos);
+  CHECK(page.find("\"txt\":\"the battery (150 Ah) is too big for the solar panel (rated 70 W)") != std::string::npos);
+  CHECK(page.find(",\"lbl\":70,\"bah\":150}}") != std::string::npos && page.find("\"pk\"") == std::string::npos);
+  page = pageJson("dev:2");
+  CHECK(page.find("{\"pan\":{\"st\":\"ok\",") == 0 && page.find("\"vd\":16,") != std::string::npos);
+  CHECK(page.find("\"txt\":\"the battery (75 Ah) is on the big side for the solar panel (rated 70 W): about 3.7 A "
+                  "at a clear noon, C/20; a lead-acid battery fills well with C/12 (6.3 A) or more\"") !=
+        std::string::npos);
+  CHECK(page.find(",\"lbl\":70,\"bah\":75,\"use\":39,\"bk\":11.5}}") != std::string::npos &&
+        page.find("\"pk\"") == std::string::npos);
+  page = pageJson("dev:3");
+  CHECK(page.find("{\"pan\":{\"st\":\"backup\",") == 0 && page.find("\"vd\":64,") != std::string::npos);
+  CHECK(page.find(",\"bah\":75,\"use\":160,\"bk\":2.8}}") != std::string::npos &&
+        page.find("\"pk\"") == std::string::npos);
+  page = pageJson("dev:4");
+  CHECK(page.find("{\"pan\":{\"st\":\"margin\",") == 0 && page.find("\"vd\":32,") != std::string::npos);
+  CHECK(page.find("\"pk\":55.5,\"use\":52}}") != std::string::npos);
+  // The guard: with 200 characters more, the body fits only without the lines, and with them out
+  // its id fits again.
+  JsonDocument doc;
+  fillEmail(doc, 200);
+  char body[MAX_EMAIL_BUFFER];
+  gSerial.clear();
+  const size_t len = dailyEmailBody(doc, end + 3600.0, body, sizeof(body));
+  CHECK(len > 0 && len < sizeof(body) && strstr(body, "\"panels\"") == nullptr);
+  CHECK(strstr(body, "\"levelInches\":43.8") != nullptr && strstr(body, "\"id\":\"srv-1796371200-1\"") != nullptr);
+  CHECK(gSerial.find("Daily email too large with its solar panel lines - retrying without them") != std::string::npos);
+  // ... and without it, with the lines.
+  fillEmail(doc, 0);
+  gSerial.clear();
+  CHECK(dailyEmailBody(doc, end + 3600.0, body, sizeof(body)) > 0 && gSerial.empty());
+  CHECK(strstr(body, "\"panels\":[{\"client\":\"dev:1\",\"text\":\"the battery (150 Ah) is too big") != nullptr);
+  // Each ends alone: dev:1's battery back to 75 Ah (on the big side, which is no alert), dev:3's
+  // capacity taken out of its settings, and dev:4's panel with a best sunny day of 200 Wh, on
+  // which the battery took all it gave: 3.8 days of the site's use.
+  setSettings(0, "dev:1", "{\"solarPanel\":{\"watts\":70},\"batteryConfig\":{\"capacityAh\":75}}");
+  setSettings(2, "dev:3", "{\"batteryConfig\":{\"batteryType\":1,\"nominalVoltage\":12}}");
+  gLog.clear();
+  profileReport("dev:1", 3, kTableProf, "55.5", 75);
+  useReport("dev:3", 3, kTableProf, "55.5", 75, 150);
+  useReport("dev:4", 3, kHillProf, "55.5", 200, 42);
+  CHECK(panelOf("dev:1").verdicts == panelday::VERDICT_BIG_NEAR);
+  CHECK(panelOf("dev:3").verdicts == 0 && panelOf("dev:4").verdicts == 0);
+  CHECK(logHas("Battery of dev:1 no longer looks too big for its solar panel", "info"));
+  CHECK(logHas("Battery of dev:3 no longer looks short of backup", "info"));
+  CHECK(logHas("Solar panel of dev:4 is no longer said to barely keep up", "info"));
+  CHECK(gLog.size() == 3);
+  CHECK_TEXT(emailLines(end + kDaySec + 3600.0), "null");
+  CHECK_TEXT(alertsSent(), "dev:1 big, dev:3 backup, dev:4 margin");
+  CHECK(gLiveJ == 0);
+}
+
+// (k) The battery's lines in the serial log, and the day's line with the LOAD's energy, for an id
+// of CLIENT_ID_MAX (47) characters: whole, within the serial log's 160 characters with the end.
+// The margin's line is the longest: its figure, under 2.5 days as it begins, has three characters.
+// The day's line is given at its widest figures: the most minutes a day keeps, the most volts and
+// watts a report may give, and the most Wh of use a day keeps.
+static void testBatteryLinesOfLongestId() {
+  freshServer();
+  const char *const uid = "dev:8600000000000010000000000000000000000000001";
+  CHECK(strlen(uid) == panelday::CLIENT_ID_MAX);
+  setSettings(0, uid, kBigSettings);
+  for (int d = 0; d < 3; ++d) useReport(uid, d, kHillProf, "55.5", 99, 300);
+  const std::string big =
+      std::string("Battery of ") + uid + " looks too big for its solar panel: about 3.7 A at a clear noon, C/40";
+  const std::string margin = std::string("Solar panel of ") + uid +
+                             " barely keeps up: its best sunny day on which the battery took all it gave covered 0.3 "
+                             "days' use";
+  const std::string backup = std::string("Battery of ") + uid + " lasts only 2.9 days of the site's use";
+  for (const std::string &line : {big, margin, backup}) {
+    CHECK(line.size() < 160 && logHas(line.c_str(), "warn"));
+  }
+  printf("  (the margin's line in the serial log for an id of 47 characters: %zu characters of 159)\n", margin.size());
+  // The day's line at its widest figures.
+  gSerial.clear();
+  char json[512];
+  snprintf(json, sizeof(json),
+           "{\"c\":\"%s\",\"s\":\"\",\"t\":%lu,\"p\":0,\"v\":12.9,\"vs\":\"mppt\",\"solar\":{\"bv\":12.9,\"av\":0.3,"
+           "\"panel\":{\"seen\":65535,\"sun\":65535,\"vMax\":200.0,\"wMax\":20000,\"use\":65535}},\"sensors\":[],"
+           "\"m\":false}",
+           uid, (unsigned long)(kDay0 + 3UL * kDaySec));
+  gNow = (double)(kDay0 + 3UL * kDaySec) + 40.0;
+  dailyNote(json, gNow - 10.0);
+  const std::string line = std::string("Panel day from ") + uid +
+                           ": sun for 65535 of 65535 min, 200.0 V at most, 6553.5 W at best, LOAD 65535 Wh";
+  CHECK(line.size() < 160 && gSerial.find(line + "\n") != std::string::npos);
+  printf("  (the day's line at its widest for an id of 47 characters: %zu characters of 159)\n", line.size());
+}
+
+// (l) Settings too large for the server to keep are answered with 413, in words that give the
+// most it keeps (CLIENT_CONFIG_SNAPSHOT_PAYLOAD_MAX without the end) and what may be left out: a
+// battery's model and the panel's figures can push a full config over. Other outcomes are not
+// answered here.
+static void testConfigTooLargeAnswer() {
+  EthernetClient client;
+  gPageStatus = 0;
+  gPageBody.clear();
+  answerConfigDispatch(client, ConfigDispatchStatus::PayloadTooLarge);
+  CHECK(gPageStatus == 413);
+  CHECK_TEXT(gPageBody, "Config payload too large: the server keeps at most 4,095 bytes of a client's settings. Leave "
+                        "out what is not needed: the battery's model, the solar panel's model and its figures other "
+                        "than the rated power, or optional sensor settings.");
+  CHECK(CLIENT_CONFIG_SNAPSHOT_PAYLOAD_MAX - 1 == 4095);
+  for (ConfigDispatchStatus status : {ConfigDispatchStatus::Ok, ConfigDispatchStatus::OkWithPurge,
+                                      ConfigDispatchStatus::NotecardFailure, ConfigDispatchStatus::CachedOnly}) {
+    gPageStatus = 0;
+    gPageBody.clear();
+    answerConfigDispatch(client, status);
+    CHECK(gPageStatus == 0 && gPageBody.empty());
+  }
+}
+
+// (m) The sizes that grew with the battery, on this harness's 32-bit layout (the lifted code's
+// longs are 32 bits here, as the Opta's are): a day (two bytes of padding at its end), a panel,
+// an entry of the table of panels and the table, and what waits for the file. The comment above
+// struct PanelClient gives them. An entry holds its panel's estimate as well (PR 348): 20 bytes.
+static void testBatterySizes() {
+  CHECK(sizeof(panelday::DayMark) == 44 && sizeof(panelday::ClientPanel) == 680);
+  CHECK(sizeof(panelday::Estimate) == 20);
+  CHECK(sizeof(PanelClient) == 752 && sizeof(gPanelClients) == 15040 && MAX_CLIENT_METADATA == 20);
+  CHECK(sizeof(panelday::Arrival) == 100 && sizeof(panelday::Arrivals) == 4004);
+  printf("  (an entry of the table of panels: %zu bytes, the table %zu, what waits for the file %zu)\n",
+         sizeof(PanelClient), sizeof(gPanelClients), sizeof(panelday::Arrivals));
+}
+
+// The longest message id that the server gives an email: that of a panel's or its battery's
+// alert, with the longest ids that the server keeps (47 characters), the longest kind's word and a
+// day's end of 10 digits, 113 characters (testVerdictAlertKeepsItsId()). An id that the sketch
+// makes (buildEmailMessageId()) has 79 at the most, and goes with an email of 159 at the most.
+static const std::string kLongestAlertId = std::string("dev:8600000000009990000000000000000000000000000-margin-") +
+                                           "dev:8600000000000010000000000000000000000000000-4294967295";
+
+// (n) The email alert's buffer, 2304 bytes: room for the longest alert of a panel or its battery
+// (751 characters, panelday::VERDICT_ALERT_TEXT_MAX less its end) with the longest subject, its id
+// at its longest (113 characters, kLongestAlertId) and ten recipients of 120 characters each,
+// 2,152 bytes of JSON, and 151 more for characters that the JSON escapes (a quote takes two): with
+// its id. One more goes without the id, as the sketch has it. (With the 2048 bytes before, the
+// longest alert went without its id.)
+static void testLongestAlertWithId() {
+  freshServer();
+  std::string contacts = "{\"contacts\":[";
+  std::string ids;
+  std::string all;
+  for (int i = 0; i < MAX_EMAIL_ALERT_RECIPIENTS; ++i) {
+    const std::string address = std::to_string(i) + std::string(107, 'a') + "@example.com";
+    CHECK(address.size() == 120);
+    contacts += std::string(i == 0 ? "" : ",") + "{\"id\":\"c" + std::to_string(i) + "\",";
+    contacts += "\"email\":\"" + address + "\"}";
+    ids += std::string(i == 0 ? "" : ",") + "\"c" + std::to_string(i) + "\"";
+    all += (all.empty() ? "" : ",") + address;
+  }
+  contacts += "],\"emailAlertRecipients\":[" + ids + "]}";
+  setContacts(contacts.c_str());
+  CHECK(kLongestAlertId.size() == 113);
+  for (size_t quotes : {(size_t)0, (size_t)151, (size_t)152}) {
+    std::string message(panelday::VERDICT_ALERT_TEXT_MAX - 1, 'x');
+    for (size_t q = 0; q < quotes; ++q) message[q] = '"';
+    gEmails.clear();
+    gSerial.clear();
+    bool failed = true;
+    CHECK(sendEmailAlert("TankAlarm Solar Panel", message.c_str(), nullptr, &failed, kLongestAlertId.c_str()) == 1 &&
+          !failed);
+    CHECK(gEmails.size() == 1);
+    if (gEmails.size() != 1) continue;
+    const Email &sent = gEmails[0];
+    CHECK(sent.message == message && sent.to == all && sent.subject == "TankAlarm Solar Panel");
+    const bool withId = quotes <= 151;
+    CHECK((gSerial.find("Email alert too large with its message id - retrying without it") == std::string::npos) ==
+          withId);
+    CHECK(sent.id == (withId ? kLongestAlertId : std::string()));
+    CHECK(sent.bodyLength == (withId ? 2152U + quotes : 2152U + quotes - 121U));
+    printf("  (the longest alert with %zu quotes: %zu bytes of JSON%s)\n", quotes, sent.bodyLength,
+           withId ? " with its id" : ", without its id");
+  }
+  setContacts(kContactsOne);
+  CHECK(gLiveJ == 0);
+}
+
+// (o) Two panels of 35 W (kLabel70): 70 W in all, a figure that no label shows, as the label of
+// each panel says 35 W. The serial log's line, the email, the daily email's line and the site
+// page's words give it as the panel's rated power, as the header's words do (tests/host/panel_day,
+// testRatedPowerOfTwoPanels()). The weak panel's line keeps within the serial log's 160
+// characters, whole, for an id of CLIENT_ID_MAX (47) characters at its widest, 148 characters:
+// weak begun with 14 days read, as when a better day leaves the two weeks, a best of 4999.9 W
+// against a rated 10000 W, as many characters as the most there can be (6553.5 W, the most that a
+// day holds, and 20000 W, the most that the settings may give).
+static void testWordsOfTwoPanels() {
+  const auto logged = [](const std::string &message) {
+    for (const LogLine &l : gLog) {
+      if (l.message == message && l.level == "warn" && l.source == "panel") return true;
+    }
+    return false;
+  };
+  freshServer();
+  setSettings(0, "dev:1", kLabel70);
+  for (int d = 0; d < 3; ++d) profileReport("dev:1", d, kHillProf, "18.1", 111);
+  CHECK(panelOf("dev:1").labelW == 70 && panelOf("dev:1").verdicts == panelday::VERDICT_WEAK);
+  CHECK(logged("Solar panel of dev:1 looks weak: its best half hour in 3 days gave 18.1 W, under half its rated 70 W"));
+  const std::string words =
+      "the solar panel looks weak: its best half hour in 3 days gave 18.1 W, under half its rated 70 W";
+  CHECK_TEXT(alertsSent(), "dev:1 weak");
+  CHECK(!gEmails.empty() && gEmails[0].message.find("dev:1: " + words + ". On 3 of those days") == 0);
+  // "Label" is said only of the figures of one panel, which the email asks to check.
+  CHECK(!gEmails.empty() && countOf(gEmails[0].message, "label") == 1 &&
+        gEmails[0].message.find("check the label figures in the client's settings.") != std::string::npos);
+  const double end = (double)(kDay0 + 2UL * kDaySec);
+  CHECK_TEXT(emailLines(end + 3600.0), "{\"panels\":[{\"client\":\"dev:1\",\"text\":\"" + words + "\"}]}");
+  CHECK(pageJson("dev:1").find("\"txt\":\"" + words + "\",\"pk\":18.1,\"lbl\":70}") != std::string::npos);
+
+  freshServer();
+  const char *const uid = "dev:8600000000000010000000000000000000000000001";
+  CHECK(strlen(uid) == panelday::CLIENT_ID_MAX);
+  setSettings(0, uid, "{\"solarPanel\":{\"watts\":10000}}");
+  profileReport(uid, 0, kHillProf, "6000.0", 60000);
+  for (int d = 1; d < 14; ++d) profileReport(uid, d, kHillProf, "4999.9", 60000);
+  CHECK((panelOf(uid).verdicts & panelday::VERDICT_WEAK) == 0);
+  gLog.clear();
+  profileReport(uid, 14, kHillProf, "4999.9", 60000);
+  CHECK(panelOf(uid).labelW == 10000 && panelOf(uid).verdicts == panelday::VERDICT_WEAK);
+  const std::string line = std::string("Solar panel of ") + uid +
+                           " looks weak: its best half hour in 14 days gave 4999.9 W, under half its rated 10000 W";
+  CHECK(line.size() == 148 && logged(line));
+  printf("  (the weak panel's line in the serial log for an id of 47 characters: %zu characters of 159)\n",
+         line.size());
+  CHECK(gLiveJ == 0);
+}
+
+// (p) A daily report tries none of its client's emails (the review's thirty-first round): it makes
+// every email that its client owes due at once (notePanelDay()), whatever its day changed, and the
+// pass of loop() after it tries them in the turn's order, with the other clients' that are due
+// (retryOwedPanelAlerts()). Three ways:
+//   - dev:2's report comes in the pause after a refused pass: nothing is tried until the pause is
+//     over, and that pass begins at the turn, with dev:2's weak email, not with its dropping-out
+//     email, the first of its two;
+//   - dev:2's third day, a minute after the pass that sent its battery's too big email, makes its
+//     margin's email and its backup's owed: the pass right after the report sends both, though the
+//     client's emails were tried a minute before;
+//   - the same with the margin's email refused: that pass stops there, as at any refusal, and the
+//     next, 5 minutes later, begins with the backup's, the email after it, and ends with the
+//     margin's.
+static void testReportMakesEmailsDue() {
+  // Every panel email is refused. dev:1 owes its dropping-out email, dev:2 its dropping-out email
+  // and its weak panel's. The pass after dev:1's report of day 8 is refused at its email, and
+  // dev:2's reports come in the pause after that refusal; then the passes, 5 minutes apart, take
+  // the three emails in turn.
+  freshServer();
+  setSettings(0, "dev:2", kLabel70);
+  gCardRefusing = "the solar panel";  // in every panel email
+  gMillis = 1000000;
+  dropBegins("dev:1", "");
+  for (int d = 0; d < 7; ++d) profileReport("dev:2", d, kHillProf, "18.1", 111);
+  dailyReport("dev:2", "", kDay0 + 7UL * kDaySec, 266);
+  dailyReport("dev:2", "", kDay0 + 8UL * kDaySec, 250);
+  CHECK_TEXT(alertsTriedSince(0), "dev:1 drop");
+  CHECK(panelOf("dev:1").owed == panelday::OWED_DROP);
+  CHECK(panelOf("dev:2").owed == (panelday::OWED_DROP | panelday::OWED_WEAK));
+  size_t from = 0;
+  for (const char *tried : {"dev:2 drop", "dev:2 weak", "dev:1 drop", "dev:2 drop"}) {
+    gMillis += 300000;
+    from = gEmailTries.size();
+    retryOwedPanelAlerts();
+    CHECK_TEXT(alertsTriedSince(from), tried);
+  }
+  CHECK(turnAt(1, 1));
+  // dev:2's next report, a minute after that pass, comes in the pause after its refusal: nothing is
+  // tried. The pass 4 minutes after the report, the first after the pause, begins at the turn, with
+  // dev:2's weak email.
+  gMillis += 60000;
+  from = gEmailTries.size();
+  gSerial.clear();
+  dailyReport("dev:2", "", kDay0 + 9UL * kDaySec, 250);
+  CHECK(gEmailTries.size() == from && gSerial.find(" not sent") == std::string::npos);
+  CHECK(panelOf("dev:2").owed == (panelday::OWED_DROP | panelday::OWED_WEAK) && turnAt(1, 1));
+  gMillis += 239999;
+  retryOwedPanelAlerts();
+  CHECK(gEmailTries.size() == from);
+  gMillis += 1;
+  retryOwedPanelAlerts();
+  CHECK_TEXT(alertsTriedSince(from), "dev:2 weak");
+  CHECK(turnAt(1, 2));
+  // Then on in turn, as the passes go without reports.
+  for (const char *tried : {"dev:1 drop", "dev:2 drop", "dev:2 weak"}) {
+    gMillis += 300000;
+    from = gEmailTries.size();
+    retryOwedPanelAlerts();
+    CHECK_TEXT(alertsTriedSince(from), tried);
+  }
+  CHECK(gEmails.empty() && gLiveJ == 0);
+
+  // dev:2 (kBigSettings) takes 300 Wh a day from the charger's LOAD output. Its first day owes the
+  // battery's too big email, which the pass after its report cannot send, and a pass 5 minutes on
+  // sends it. Its third day, a minute after that pass, owes the margin's email and the backup's:
+  // the pass right after the report sends both (way 0), or is refused at the margin's, and the next
+  // pass, 5 minutes later, sends the backup's and then the margin's (way 1).
+  for (int way = 0; way < 2; ++way) {
+    freshServer();
+    setSettings(0, "dev:2", kBigSettings);
+    gCardRefusing = "TankAlarm";  // in every email's subject
+    gMillis = 1000000;
+    useReport("dev:2", 0, kHillProf, "55.5", 99, 300);
+    useReport("dev:2", 1, kHillProf, "55.5", 99, 300);
+    CHECK_TEXT(alertsTriedSince(0), "dev:2 big");
+    CHECK(panelOf("dev:2").owed == panelday::OWED_BIG);
+    gCardRefusing.clear();
+    gMillis += 300000;
+    retryOwedPanelAlerts();
+    CHECK_TEXT(alertsSent(), "dev:2 big");
+    gMillis += 60000;
+    if (way == 1) gCardRefusing = "the panel's best sunny day";  // in the margin's email
+    from = gEmailTries.size();
+    useReport("dev:2", 2, kHillProf, "55.5", 99, 300);
+    if (way == 0) {
+      CHECK_TEXT(alertsTriedSince(from), "dev:2 margin, dev:2 backup");
+    } else {
+      CHECK_TEXT(alertsTriedSince(from), "dev:2 margin");
+      CHECK(panelOf("dev:2").owed == (panelday::OWED_MARGIN | panelday::OWED_BACKUP));
+      CHECK(fileOwed("dev:2") == (panelday::OWED_MARGIN | panelday::OWED_BACKUP) && turnAt(0, 6));
+      gCardRefusing.clear();
+      from = gEmailTries.size();
+      gMillis += 299999;
+      retryOwedPanelAlerts();
+      CHECK(gEmailTries.size() == from);
+      gMillis += 1;
+      retryOwedPanelAlerts();
+      CHECK_TEXT(alertsTriedSince(from), "dev:2 backup, dev:2 margin");
+    }
+    CHECK_TEXT(alertsSent(), way == 0 ? "dev:2 big, dev:2 margin, dev:2 backup"
+                                      : "dev:2 big, dev:2 backup, dev:2 margin");
+    CHECK(panelOf("dev:2").owed == 0 && fileOwed("dev:2") == 0 && gLiveJ == 0);
+  }
+}
+
+// (p) at random: tables of 2 to 8 clients, each owing some of the seven kinds of email (weak, too
+// small and the margin never two of them), all of which the Notecard refuses, over ten hours of
+// loop()'s passes, one a minute. The clients' daily reports come at random minutes, half of them
+// with an email newly owed, and each makes its client's emails due at once, as notePanelDay()
+// does; the minute's pass is the one after it. Each email that is owed and due is tried by a pass
+// within as many passes as there are emails owed while it waits (retryOwedPanelAlerts()), counted
+// from its last try: the passes that no refusal held back in which it was owed and its client
+// due, against the emails owed at any of them. (A report that held its client's emails back for 5
+// minutes instead, as a try does, would let a pass in that time move the turn past them: here 511
+// of 11,994 waits took more passes than there were emails owed.)
+static std::vector<std::string> listItems(const std::string &list) {
+  std::vector<std::string> items;
+  for (size_t at = 0; at < list.size();) {
+    const size_t end = list.find(", ", at);
+    items.push_back(list.substr(at, end == std::string::npos ? std::string::npos : end - at));
+    if (end == std::string::npos) break;
+    at = end + 2;
+  }
+  return items;
+}
+static void testReportMakesEmailsDueAtRandom() {
+  static const char *const kKinds[PANEL_ALERT_KINDS] = {"drop", "weak", "small", "shade", "big", "margin", "backup"};
+  uint32_t seed = 20261208u;
+  auto random = [&seed](uint32_t n) {
+    seed = seed * 1664525u + 1013904223u;
+    return (seed >> 8) % n;
+  };
+  // An email newly owed, with its verdict (the margin's and the backup's are told without their
+  // figures, which need days that the panel does not have: see owes()).
+  const auto owe = [](PanelClient &held, uint8_t kind) {
+    panelday::ClientPanel &panel = held.panel;
+    const uint8_t oneOf = panelday::VERDICT_WEAK | panelday::VERDICT_SMALL | panelday::VERDICT_MARGIN;
+    if ((kPanelAlertVerdict[kind] & oneOf) != 0 && (panel.verdicts & oneOf) != 0) return;
+    panel.owed |= kPanelAlertOwed[kind];
+    if ((panel.verdicts & kPanelAlertVerdict[kind]) == 0) sayByHand(panel, kind);  // the dropping out too
+  };
+  struct Wait {
+    int duePasses = 0;
+    std::set<std::string> owedSeen;
+  };
+  long reports = 0, waits = 0, late = 0;
+  for (int table = 0; table < 100; ++table) {
+    freshServer();
+    gCardRefusing = "TankAlarm";  // in every email's subject
+    gMillis = 1000000 + random(300000);
+    const int clients = 2 + (int)random(7);
+    for (int c = 0; c < clients; ++c) {
+      char uid[16];
+      snprintf(uid, sizeof(uid), "dev:%d", c + 1);
+      owes(uid, 0, 0);
+      PanelClient *held = findPanelClient(uid);
+      if (held == nullptr) continue;
+      for (uint8_t kind = 0; kind < PANEL_ALERT_KINDS; ++kind) {
+        if (random(3) == 0) owe(*held, kind);
+      }
+      held->alertTryMillis = gMillis;  // as if they had just been tried
+    }
+    std::map<std::string, Wait> waiting;  // by "<who> <kind>"
+    long lateHere = 0;
+    for (int minute = 0; minute < 600; ++minute) {
+      gMillis += 60000;
+      if (random(40) == 0) {
+        PanelClient &held = gPanelClients[random(gPanelClientCount)];
+        if (random(2) == 0) owe(held, (uint8_t)random(PANEL_ALERT_KINDS));
+        if (held.panel.owed != 0) held.alertTryMillis = (uint32_t)(gMillis - PANEL_ALERT_RETRY_MS);  // notePanelDay()
+        ++reports;
+      }
+      std::vector<std::string> owed;
+      for (uint8_t i = 0; i < gPanelClientCount; ++i) {
+        for (uint8_t kind = 0; kind < PANEL_ALERT_KINDS; ++kind) {
+          if ((gPanelClients[i].panel.owed & kPanelAlertOwed[kind]) != 0) {
+            owed.push_back(std::string(gPanelClients[i].clientUid) + " " + kKinds[kind]);
+          }
+        }
+      }
+      if (!gPanelAlertRefused || (uint32_t)(millis() - gPanelAlertRefusedMillis) >= PANEL_ALERT_RETRY_MS) {
+        for (const std::string &email : owed) {
+          Wait &wait = waiting[email];
+          const PanelClient *held = findPanelClient(email.substr(0, email.find(' ')).c_str());
+          if (held != nullptr && (uint32_t)(millis() - held->alertTryMillis) >= PANEL_ALERT_RETRY_MS) ++wait.duePasses;
+          wait.owedSeen.insert(owed.begin(), owed.end());
+        }
+      }
+      const size_t from = gEmailTries.size();
+      retryOwedPanelAlerts();
+      for (const std::string &email : listItems(alertsTriedSince(from))) {
+        const auto it = waiting.find(email);
+        if (it == waiting.end()) continue;
+        ++waits;
+        if (it->second.duePasses > (int)it->second.owedSeen.size()) ++lateHere;
+        waiting.erase(it);
+      }
+    }
+    CHECK(lateHere == 0);
+    CHECK(gEmails.empty() && gLiveJ == 0);
+    late += lateHere;
+  }
+  printf("  (owed emails with reports at random: %ld reports, %ld waits ended by a try, %ld of them with more passes "
+         "than emails owed)\n", reports, waits, late);
+}
+
+// (q) Nothing holds the addresses of the email alert's recipients to the 120 characters that its
+// buffer has room for (sendEmailAlert()). For the longest alert (751 characters, with the panel's
+// subject, the longest id, kLongestAlertId, and nothing to escape), ten addresses of up to 135
+// characters each leave room for its id, and of up to 147 for the alert without it. Longer still,
+// it is dropped: the serial log and the transmission log say so, and sendEmailAlert() gives 0 and
+// leaves `failed` false, as for an email that another try would not change. A panel's or a
+// battery's alert dropped so counts as told (sendOwedPanelAlerts()): it is no longer owed, in the
+// file of panel days too, and no pass tries it again, while the site page and the daily email
+// still say what it would have told. An alert of 159 characters, the longest of the others, goes
+// to the same ten addresses.
+static std::string tenRecipients(size_t length) {
+  std::string contacts = "{\"contacts\":[";
+  std::string ids;
+  for (int i = 0; i < 10; ++i) {
+    const std::string address = std::to_string(i) + std::string(length - 13, 'a') + "@example.com";
+    contacts += std::string(i == 0 ? "" : ",") + "{\"id\":\"c" + std::to_string(i) + "\",";
+    contacts += "\"email\":\"" + address + "\"}";
+    ids += std::string(i == 0 ? "" : ",") + "\"c" + std::to_string(i) + "\"";
+  }
+  return contacts + "],\"emailAlertRecipients\":[" + ids + "]}";
+}
+static void testAddressesLongerThanTheBufferHolds() {
+  const auto dropped = []() {
+    for (const Transmission &t : gTransmissions) {
+      if (t.type == "email" && t.status == "error" && t.detail == "Alert payload too large") return true;
+    }
+    return false;
+  };
+  freshServer();
+  CHECK(MAX_EMAIL_ALERT_RECIPIENTS == 10);
+  const std::string longest(panelday::VERDICT_ALERT_TEXT_MAX - 1, 'x');
+  struct Way {
+    size_t length;  // of each of the ten addresses
+    int sent;       // 1 with the id, 0 without it, -1 dropped
+    size_t bodyLength;
+  };
+  for (const Way &way : {Way{135, 1, 2302}, Way{136, 0, 2191}, Way{147, 0, 2301}, Way{148, -1, 0}}) {
+    setContacts(tenRecipients(way.length).c_str());
+    gEmails.clear();
+    gSerial.clear();
+    gTransmissions.clear();
+    const size_t tries = gEmailTries.size();
+    bool failed = true;
+    CHECK(sendEmailAlert("TankAlarm Solar Panel", longest.c_str(), nullptr, &failed, kLongestAlertId.c_str()) ==
+          (way.sent >= 0 ? 1 : 0));
+    CHECK(!failed);
+    CHECK((gSerial.find("Email alert too large with its message id - retrying without it") != std::string::npos) ==
+          (way.sent <= 0));
+    CHECK((gSerial.find("ERROR: email alert payload exceeds buffer - dropped") != std::string::npos) == (way.sent < 0));
+    CHECK(dropped() == (way.sent < 0));
+    CHECK(gEmails.size() == (way.sent >= 0 ? 1U : 0U));
+    CHECK(gEmailTries.size() == tries + (way.sent >= 0 ? 1U : 0U));  // a dropped one never reaches the Notecard
+    if (gEmails.size() != 1) continue;
+    CHECK(gEmails[0].message == longest && gEmails[0].id == (way.sent == 1 ? kLongestAlertId : std::string()));
+    CHECK(gEmails[0].bodyLength == way.bodyLength);
+    if (gEmails[0].bodyLength != way.bodyLength) printf("  %zu bytes of JSON\n", gEmails[0].bodyLength);
+  }
+
+  // Ten addresses of 200 characters: the weak panel's alert of dev:1 and the battery's too big
+  // alert of dev:2 are dropped at the reports that make them owed, and count as told.
+  freshServer();
+  setContacts(tenRecipients(200).c_str());
+  setSettings(0, "dev:1", kLabel70);
+  setSettings(1, "dev:2", kBigSettings);
+  gMillis = 1000000;
+  for (int d = 0; d < 3; ++d) profileReport("dev:1", d, kHillProf, "18.1", 111);
+  profileReport("dev:2", 2, kHillProf, "55.5", 99);
+  CHECK(panelOf("dev:1").verdicts == panelday::VERDICT_WEAK && panelOf("dev:2").verdicts == panelday::VERDICT_BIG);
+  CHECK(panelOf("dev:1").owed == 0 && panelOf("dev:2").owed == 0);
+  CHECK(fileOwed("dev:1") == 0 && fileOwed("dev:2") == 0);
+  CHECK(countOf(gSerial, "ERROR: email alert payload exceeds buffer - dropped\n") == 2);
+  CHECK(countOf(gSerial, " not sent, trying again") == 0);
+  CHECK(gEmails.empty() && gEmailTries.empty() && dropped());
+  for (int pass = 0; pass < 3; ++pass) {
+    gMillis += 300000;
+    retryOwedPanelAlerts();
+  }
+  CHECK(gEmailTries.empty() && countOf(gSerial, "exceeds buffer") == 2);
+  // The site page and the daily email still say both.
+  CHECK(pageJson("dev:1").find("\"st\":\"weak\"") != std::string::npos);
+  CHECK(pageJson("dev:2").find("\"st\":\"bigBattery\"") != std::string::npos);
+  const std::string lines = emailLines((double)(kDay0 + 2UL * kDaySec) + 3600.0);
+  CHECK(lines.find("the solar panel looks weak") != std::string::npos);
+  CHECK(lines.find("is too big for the solar panel") != std::string::npos);
+  // The longest of the other alerts goes to the same ten addresses, with its id.
+  const std::string other(159, 'y');
+  bool failed = true;
+  CHECK(sendEmailAlert("TankAlarm Alert", other.c_str(), nullptr, &failed) == 1 && !failed);
+  CHECK(gEmails.size() == 1 && !gEmails[0].id.empty());
+  setContacts(kContactsOne);
+  CHECK(gLiveJ == 0);
+}
+
+// ---------------------------------------------------------------------------------------------
+// An owed email and settings that changed after the client's last day; the daily email's id
+// ---------------------------------------------------------------------------------------------
+// Passes of the owed emails, each PANEL_ALERT_RETRY_MS after the one before.
+static void passesOf(int n) {
+  for (int i = 0; i < n; ++i) {
+    gMillis += 300000;
+    retryOwedPanelAlerts();
+  }
+}
+// The daily report of day `d` as profileReport() sends it, taken while the first allocation of
+// the lifted code fails, and the others work: the server's read of the settings at the day
+// (panelSettingsFor()), which then gives the settings held.
+static void profileReportFirstReadFails(const char *uid, int d, const char *prof, const char *pk, unsigned wh) {
+  char json[512];
+  snprintf(json, sizeof(json),
+           "{\"c\":\"%s\",\"s\":\"\",\"t\":%lu,\"p\":0,\"v\":12.9,\"vs\":\"mppt\","
+           "\"solar\":{\"bv\":12.9,\"av\":0.3,\"panel\":{\"seen\":1440,\"sun\":829,\"vMax\":19.2,\"wMax\":54.9,"
+           "\"pk\":%s,\"wh\":%u,\"prof\":\"%s\"}},\"sensors\":[],\"m\":false}",
+           uid, (unsigned long)(kDay0 + (uint32_t)d * kDaySec), pk, wh, prof);
+  JsonDocument doc;
+  CHECK(deserializeJson(doc, json) == DeserializationError::Ok);
+  gNow = (double)(kDay0 + (uint32_t)d * kDaySec) + 40.0;
+  heapLeft(0, 1);
+  handleDaily(doc, gNow - 10.0);
+  CHECK(gAlloc.failed == 1);
+  heapLeft(-1);
+}
+// The settings of kBigSettings with the capacity corrected to 75 Ah.
+static const char *const kBig75Settings =
+    "{\"solarPanel\":{\"watts\":70},\"batteryConfig\":{\"batteryType\":1,\"nominalVoltage\":12,\"capacityAh\":75}}";
+
+// (r) An owed email whose verdict reads a figure of the client's settings that a person changed
+// after the client's last day (kPanelAlertReads[]: the rated power, the battery's capacity, or its
+// type and voltage) is not sent with the old figure: it waits for the client's next day, which
+// judges the days with the new figures and takes it back, or sends it with them. It stays owed
+// meanwhile, in the file too, and over a restart. An email whose verdict reads none of the changed
+// figures goes out as before. Settings that cannot be read hold nothing back. (Before, a pass sent
+// "the battery (150 Ah) is too big ..." after the capacity was corrected to 75 Ah.)
+// Way 0: the weak panel's email is refused at the pass after its report, the rated power is taken
+// out, and the Notecard takes emails again before the next report: no email, and the next day takes
+// it back. Way 1: 150 Ah of AGM on 70 W with 300 Wh a day, all three battery emails owed (the
+// Notecard refuses them: the pass after the first report is refused at the too big email, and the
+// turn is past it), the capacity corrected to 75 Ah: the margin's email (which reads no capacity)
+// goes out at the next pass, the two that read the capacity wait; the next report takes back the
+// battery that is too big, and sends the backup's email with 75 Ah. Way 2: only figures that are
+// not judged change (the models, the site, and the rated power written as two panels of 35 W): all
+// three go out at the next pass. Way 3: the shade's email, which reads no setting, goes out at the
+// next pass after the rated power is taken out. Way 4: the battery's type changes (AGM to LiFePO4)
+// with the capacity as it was: all three wait, the settings are read again only when the client's
+// emails are next due, and the next report takes back the two that no longer hold and sends the
+// margin's with the lithium figures. Way 5: as way 1, with a restart while the two wait: they are
+// read back from the file and still wait. Way 6: as way 1, but the server no longer holds the
+// client's settings: nothing waits, and all three go out with the figures they were judged with.
+// Way 7: as way 1, but the pass's first read of the settings, for the margin's email, gets no
+// memory: that one and the backup's go out with the figures they were judged with, and the too big
+// email, which the pass comes to at the end of its round, has them read again, and waits. Way 8:
+// the server's read of the settings at a day gets no memory, so the day is judged with the rated
+// power held (70 W) where the settings have 30 W now, and the weak panel's verdict begins: its
+// email waits from the first pass after that very report, and the next day, judged with 30 W, takes
+// it back.
+static void testOwedEmailWaitsForChangedSettings() {
+  for (int way = 0; way < 9; ++way) {
+    freshServer();
+    gMillis = 1000000;
+    int days = 0;
+    if (way == 0 || way == 3) {
+      setSettings(0, "dev:1", kLabel70);
+      gCardRefusing = "the solar panel";
+      const int n = way == 0 ? 3 : 4;
+      for (; days < n; ++days) {
+        profileReport("dev:1", days, way == 0 ? kHillProf : kNotchProf, way == 0 ? "18.1" : "55.5", way == 0 ? 111 : 300);
+      }
+      CHECK(panelOf("dev:1").owed == (way == 0 ? panelday::OWED_WEAK : panelday::OWED_SHADE));
+      setSettings(0, "dev:1", "{\"site\":\"North\"}");
+    } else if (way == 8) {
+      setSettings(0, "dev:1", kLabel70);
+      for (; days < 2; ++days) profileReport("dev:1", days, kHillProf, "18.1", 111);
+      CHECK(panelOf("dev:1").verdicts == 0 && panelOf("dev:1").labelW == 70);
+      setSettings(0, "dev:1", "{\"solarPanel\":{\"watts\":30}}");
+      gLog.clear();
+      profileReportFirstReadFails("dev:1", days++, kHillProf, "18.1", 111);
+      CHECK(logHas("Solar panel of dev:1 looks weak: its best half hour in 3 days gave 18.1 W, under half its "
+                   "rated 70 W",
+                   "warn"));
+      CHECK(panelOf("dev:1").verdicts == panelday::VERDICT_WEAK && panelOf("dev:1").labelW == 70);
+      CHECK(panelOf("dev:1").owed == panelday::OWED_WEAK && fileOwed("dev:1") == panelday::OWED_WEAK);
+    } else {
+      setSettings(0, "dev:1", kBigSettings);
+      gCardRefusing = "TankAlarm";
+      for (; days < 3; ++days) useReport("dev:1", days, kHillProf, "55.5", 99, 300);
+      CHECK(panelOf("dev:1").owed == (panelday::OWED_BIG | panelday::OWED_MARGIN | panelday::OWED_BACKUP));
+      setSettings(0, "dev:1",
+                  way == 2   ? "{\"site\":\"South\",\"solarPanel\":{\"model\":\"KC35\",\"watts\":35,\"count\":2},"
+                               "\"batteryConfig\":{\"batteryType\":1,\"nominalVoltage\":12,\"capacityAh\":150,"
+                               "\"model\":\"D31T\"}}"
+                  : way == 4 ? "{\"solarPanel\":{\"watts\":70},\"batteryConfig\":{\"batteryType\":5,\"nominalVoltage\":12,"
+                               "\"capacityAh\":150}}"
+                             : kBig75Settings);
+      if (way == 5) {
+        restartServer({"dev:1"});
+        gMillis = 1000000;
+        CHECK(panelOf("dev:1").owed == (panelday::OWED_BIG | panelday::OWED_MARGIN | panelday::OWED_BACKUP));
+        CHECK(panelOf("dev:1").batteryAh == 150);
+      } else if (way == 6) {
+        gClientConfigCount = 0;  // none held
+      }
+    }
+    CHECK(gEmails.empty());
+    gCardRefusing.clear();
+    if (way == 7) {
+      heapLeft(0, 1);  // the first allocation of the pass, the read's, fails
+      passesOf(1);
+      CHECK(gAlloc.failed == 1);
+      heapLeft(-1);
+      passesOf(2);
+    } else {
+      passesOf(3);
+    }
+    const char *const kAtPass[] = {"",
+                                   "dev:1 margin",
+                                   "dev:1 margin, dev:1 backup, dev:1 big",
+                                   "dev:1 shade",
+                                   "",
+                                   "dev:1 margin",
+                                   "dev:1 margin, dev:1 backup, dev:1 big",
+                                   "dev:1 margin, dev:1 backup",
+                                   ""};
+    const uint8_t kOwedAfter[] = {panelday::OWED_WEAK,
+                                  panelday::OWED_BIG | panelday::OWED_BACKUP,
+                                  0,
+                                  0,
+                                  panelday::OWED_BIG | panelday::OWED_MARGIN | panelday::OWED_BACKUP,
+                                  panelday::OWED_BIG | panelday::OWED_BACKUP,
+                                  0,
+                                  panelday::OWED_BIG,
+                                  panelday::OWED_WEAK};
+    CHECK_TEXT(alertsSent(), kAtPass[way]);
+    CHECK(panelOf("dev:1").owed == kOwedAfter[way] && fileOwed("dev:1") == kOwedAfter[way]);
+    if (panelOf("dev:1").owed != kOwedAfter[way]) printf("  way %d: owed 0x%02x after the passes\n", way, panelOf("dev:1").owed);
+    for (const Email &e : gEmails) {
+      // With the capacity corrected, no email gives the old one: those that would wait.
+      CHECK((way != 1 && way != 5) || e.message.find("150 Ah") == std::string::npos);
+    }
+    if (way == 6) {
+      // Settings that the server does not hold: the emails go out with the figures they were judged
+      // with.
+      CHECK(gEmails.size() == 3 && gEmails[2].message.find("the battery (150 Ah) is too big") != std::string::npos);
+    } else if (way == 7) {
+      // Settings whose read got no memory: so do the emails that it was made for.
+      CHECK(gEmails.size() == 2 && gEmails[1].message.find("the battery (150 Ah) lasts only") != std::string::npos);
+    }
+    if (way == 4) {
+      // The settings are read again only when the client's emails are next due: not at each of the
+      // passes of loop() in between, which make no allocation at all, and then once.
+      heapLeft(1000000);
+      for (int i = 0; i < 50; ++i) retryOwedPanelAlerts();
+      gMillis += 299999;
+      retryOwedPanelAlerts();
+      CHECK(gAlloc.left == 1000000 && gAlloc.failed == 0);
+      gMillis += 1;
+      retryOwedPanelAlerts();
+      const long reads = 1000000 - gAlloc.left;
+      CHECK(reads > 0 && gAlloc.failed == 0);
+      for (int i = 0; i < 50; ++i) retryOwedPanelAlerts();
+      CHECK(1000000 - gAlloc.left == reads);
+      heapLeft(-1);
+      CHECK(gEmails.empty() && panelOf("dev:1").owed == kOwedAfter[way]);
+    }
+    gEmails.clear();
+    gLog.clear();
+    if (way == 0 || way == 8) {
+      profileReport("dev:1", days, kHillProf, "18.1", 111);
+      CHECK(logHas("Solar panel of dev:1 no longer looks weak", "info"));
+      CHECK(panelOf("dev:1").owed == 0 && fileOwed("dev:1") == 0 && panelOf("dev:1").verdicts == 0);
+      passesOf(3);
+      CHECK_TEXT(alertsSent(), "");
+    } else if (way == 1 || way == 5) {
+      useReport("dev:1", days, kHillProf, "55.5", 99, 300);
+      CHECK(logHas("Battery of dev:1 no longer looks too big for its solar panel", "info"));
+      CHECK_TEXT(alertsSent(), "dev:1 backup");
+      CHECK(gEmails.size() == 1 && gEmails[0].message.find("the battery (75 Ah) lasts only 1.4 days") != std::string::npos);
+      CHECK(panelOf("dev:1").owed == 0 && fileOwed("dev:1") == 0);
+    } else if (way == 4) {
+      useReport("dev:1", days, kHillProf, "55.5", 99, 300);
+      CHECK(logHas("Battery of dev:1 no longer looks too big for its solar panel", "info"));
+      CHECK(logHas("Battery of dev:1 no longer looks short of backup", "info"));
+      // Lithium: no rate rule, its own margin and usable share. The margin still holds, and its
+      // email gives the lithium figures.
+      CHECK_TEXT(alertsSent(), "dev:1 margin");
+      CHECK(gEmails.size() == 1 &&
+            gEmails[0].message.find("A lithium battery gives back about 95% of the charge it takes") != std::string::npos);
+      CHECK(panelOf("dev:1").owed == 0 && fileOwed("dev:1") == 0 && panelOf("dev:1").verdicts == panelday::VERDICT_MARGIN);
+    }
+  }
+}
+
+// (s) An email that waits for its client's next day keeps nothing else back: two clients owe the
+// battery's three emails, which the Notecard refused (the pass after the first one's first report,
+// at its too big email: the turn is past that), and the first one's capacity is corrected to 75 Ah.
+// At the next pass the first one's margin email goes out and its two others wait, the second one's
+// emails go in turn until its margin email is refused, and the turn moves past that one alone. At
+// the pass after, the second one's last two go out, the first one's two still wait, and the turn
+// stays where it was: an email that waits is not a refusal. The first one's next report takes back
+// its battery that is too big, and sends the backup's email with 75 Ah.
+static void testWaitingEmailHoldsNothingBack() {
+  freshServer();
+  setSettings(0, "dev:1", kBigSettings);
+  setSettings(1, "dev:2", kBigSettings);
+  gMillis = 1000000;
+  gCardRefusing = "TankAlarm";
+  for (int d = 0; d < 3; ++d) {
+    useReport("dev:1", d, kHillProf, "55.5", 99, 300);
+    useReport("dev:2", d, kHillProf, "55.5", 99, 300);
+  }
+  const uint8_t all = panelday::OWED_BIG | panelday::OWED_MARGIN | panelday::OWED_BACKUP;
+  CHECK(panelOf("dev:1").owed == all && panelOf("dev:2").owed == all && gEmails.empty());
+  CHECK_TEXT(alertsTriedSince(0), "dev:1 big");
+  CHECK(turnAt(0, 5));
+  setSettings(0, "dev:1", kBig75Settings);
+  gCardRefusing = "dev:2: the panel's best";  // the second client's margin email
+  passesOf(1);
+  CHECK_TEXT(alertsSent(), "dev:1 margin, dev:2 big");
+  CHECK(panelOf("dev:1").owed == (panelday::OWED_BIG | panelday::OWED_BACKUP));
+  CHECK(panelOf("dev:2").owed == (panelday::OWED_MARGIN | panelday::OWED_BACKUP));
+  CHECK(turnAt(1, 6) && gPanelAlertRefused);
+  CHECK(fileOwed("dev:1") == (panelday::OWED_BIG | panelday::OWED_BACKUP));
+  gEmails.clear();
+  gCardRefusing.clear();
+  passesOf(1);
+  CHECK_TEXT(alertsSent(), "dev:2 backup, dev:2 margin");
+  CHECK(panelOf("dev:1").owed == (panelday::OWED_BIG | panelday::OWED_BACKUP) && panelOf("dev:2").owed == 0);
+  CHECK(turnAt(1, 6) && !gPanelAlertRefused);
+  CHECK(fileOwed("dev:1") == (panelday::OWED_BIG | panelday::OWED_BACKUP) && fileOwed("dev:2") == 0);
+  gEmails.clear();
+  passesOf(3);
+  CHECK(gEmails.empty());
+  useReport("dev:1", 3, kHillProf, "55.5", 99, 300);
+  CHECK(logHas("Battery of dev:1 no longer looks too big for its solar panel", "info"));
+  CHECK_TEXT(alertsSent(), "dev:1 backup");
+  CHECK(gEmails.size() == 1 && gEmails[0].message.find("the battery (75 Ah) lasts only 1.4 days") != std::string::npos);
+  CHECK(panelOf("dev:1").owed == 0 && fileOwed("dev:1") == 0);
+  CHECK(gLiveJ == 0);
 }
 
 // (u) A daily report that reaches the server twice (the review's eighteenth round). Notehub's
@@ -8201,6 +11921,883 @@ static void testDailyEmailIdBackWithoutTheLines() {
   }
 }
 
+// ---------------------------------------------------------------------------------------------
+// The panel estimates while the saved client settings are there and not read (Copilot's review
+// of the master merge: STORE_CLIENT_CONFIGS unread, memory holding none of them)
+// ---------------------------------------------------------------------------------------------
+// A file's text without the lines of the client `uid`.
+static std::string withoutClientLines(const std::string &text, const char *uid) {
+  const std::string key = std::string("\"c\":\"") + uid + "\"";
+  std::string out;
+  size_t at = 0;
+  while (at < text.size()) {
+    size_t end = text.find('\n', at);
+    end = end == std::string::npos ? text.size() : end + 1;
+    const std::string line = text.substr(at, end - at);
+    if (line.find(key) == std::string::npos) out += line;
+    at = end;
+  }
+  return out;
+}
+// The estimate that the table holds of the client `uid` (an empty one when it has no entry).
+static panelday::Estimate estimateOf(const char *uid) {
+  panelday::Estimate none;
+  memset(&none, 0, sizeof(none));
+  const PanelClient *held = findPanelClient(uid);
+  return held ? held->estimate : none;
+}
+static bool sameEstimate(const panelday::Estimate &a, const panelday::Estimate &b) {
+  return a.lastEnd == b.lastEnd && memcmp(a.pkTenths, b.pkTenths, sizeof(a.pkTenths)) == 0 &&
+         memcmp(a.vocTenths, b.vocTenths, sizeof(a.vocTenths)) == 0 &&
+         memcmp(a.harvestDays, b.harvestDays, sizeof(a.harvestDays)) == 0 &&
+         memcmp(a.fillDays, b.fillDays, sizeof(a.fillDays)) == 0 && a.count == b.count && a.entered == b.entered &&
+         a.volts == b.volts;
+}
+static const char *const kTwoPanels = "{\"solarPanel\":{\"count\":2}}";
+static const char *const kThreePanels = "{\"solarPanel\":{\"count\":3}}";
+static const char *const kOnePanel = "{\"solarPanel\":{\"count\":1}}";
+// The saved client settings could not be read (loadClientConfigSnapshots()): memory holds none.
+static void settingsUnread() {
+  gClientConfigCount = 0;
+  memset(gClientConfigs, 0, sizeof(gClientConfigs));
+  gStored[STORE_CLIENT_CONFIGS] = TANKALARM_STORED_UNREAD;
+}
+
+// The file of estimates is not taken up while the settings are unread: its read would drop the
+// line of a client that has settings and no entry in the table of panels (its days file lost
+// it), as a removed client's (readPanelEstimates()). It waits, no try of its own is counted, it is
+// neither read nor written, and the days that arrive wait in their strips; once the settings read,
+// the next try takes it up with every line, and the days that waited fold. So after a restore
+// that brings the file and whose reload of the settings failed.
+static void testEstimatesWaitForUnreadSettings() {
+  const size_t npos = std::string::npos;
+  freshServer();
+  setSettings(0, "dev:1", kTwoPanels);
+  setSettings(1, "dev:2", kOnePanel);
+  for (int d = 0; d < 3; ++d) {
+    profileReport("dev:1", d, kHillProf, "18.1", 111);
+    profileReport("dev:2", d, kHillProf, "18.1", 111);
+  }
+  gMillis += 300000;
+  loopEstimates();  // the pass reads both records' settings
+  dfuPanels();
+  const std::string estimates = hostText(kEstimatesFile);
+  CHECK(linesIn(estimates) == 3 && estimates.find("\"c\":\"dev:1\"") != npos &&
+        estimates.find("\"c\":\"dev:2\"") != npos);
+  const panelday::Estimate kept1 = estimateOf("dev:1");
+  const panelday::Estimate kept2 = estimateOf("dev:2");
+  CHECK(kept2.lastEnd == kDay0 + 2 * kDaySec && kept2.count == 1 && kept2.known == 1);
+  CHECK(kept1.lastEnd == kDay0 + 2 * kDaySec && kept1.count == 2);
+  // The file of panel days without dev:2 (a file given up after its tries, say): its estimate is
+  // in the file of estimates alone.
+  writeFileText(withoutClientLines(fileText(), "dev:2"));
+
+  // A start with the settings unread.
+  loseRam({});
+  settingsUnread();
+  gLog.clear();
+  gRenames = 0;
+  gEstimateOpens = 0;
+  gEstimateWrites = 0;
+  loadPanelDays();
+  CHECK(gPanelDaysTaken && findPanelClient("dev:1") != nullptr && findPanelClient("dev:2") == nullptr);
+  CHECK(!gPanelEstimatesTaken && gPanelEstimatesLoadTries == 0 && gEstimateOpens == 0);
+  CHECK(gStored[STORE_PANEL_ESTIMATES] == TANKALARM_STORED_NONE);  // no try taken down
+  CHECK(gSerial.find("Panel estimates wait for the saved client settings to be read, trying again in 5 minutes\n") !=
+        npos);
+  CHECK(gLog.empty());
+  // Two hours of tries while they stay unread, and a day of dev:1 among them.
+  profileReport("dev:1", 3, kHillProf, "18.1", 111);
+  for (int n = 0; n < 24; ++n) {
+    gMillis += 300000;
+    loopEstimates();
+  }
+  dfuPanels();  // and a firmware update: nothing to write
+  CHECK(!gPanelEstimatesTaken && gPanelEstimatesLoadTries == 0 && gEstimateOpens == 0 && gEstimateWrites == 0);
+  CHECK(gRenames == 0 && hostText(kEstimatesFile) == estimates);
+  CHECK(estimateOf("dev:1").lastEnd == 0 && panelOf("dev:1").strip.size() == 4);  // the day waits in the strip
+  // They read (serviceStoredFiles()): the next try takes the file up, a try sooner is not made.
+  setSettings(0, "dev:1", kTwoPanels);
+  setSettings(1, "dev:2", kOnePanel);
+  gStored[STORE_CLIENT_CONFIGS] = TANKALARM_STORED_READ;
+  gMillis += 60000;
+  loopEstimates();
+  CHECK(!gPanelEstimatesTaken && gEstimateOpens == 0);
+  gMillis += 240000;
+  loopEstimates();
+  CHECK(gPanelEstimatesTaken && gPanelEstimatesLoadTries == 0 && gStored[STORE_PANEL_ESTIMATES] == TANKALARM_STORED_READ);
+  CHECK(findPanelClient("dev:2") != nullptr && sameEstimate(estimateOf("dev:2"), kept2));
+  CHECK(estimateOf("dev:1").lastEnd == kDay0 + 3 * kDaySec);  // the day that waited, folded
+  CHECK(estimateOf("dev:1").known == 1 && estimateOf("dev:2").known == 1);
+  dfuPanels();
+  const std::string after = hostText(kEstimatesFile);
+  CHECK(linesIn(after) == 3 && after.find("\"c\":\"dev:1\"") != npos && after.find("\"c\":\"dev:2\"") != npos);
+  CHECK(gRenames == 0);
+
+  // A restore that brings the file of estimates, and whose reload of the settings fails.
+  writeEstimatesText(estimates);  // performFtpRestoreDetailed()'s write of it
+  settingsUnread();
+  gEstimateOpens = 0;
+  gEstimateWrites = 0;
+  gSerial.clear();
+  gPanelEstimatesRestored = true;
+  takeUpRestoredPanelEstimates();
+  CHECK(!gPanelEstimatesTaken && gPanelEstimatesLoadTries == 0 && gEstimateOpens == 0 && gEstimateWrites == 0);
+  CHECK(gSerial.find("Panel estimates wait for the saved client settings to be read") != npos);
+  for (int n = 0; n < 3; ++n) {
+    gMillis += 300000;
+    loopEstimates();
+  }
+  CHECK(!gPanelEstimatesTaken && gEstimateOpens == 0 && gEstimateWrites == 0 && hostText(kEstimatesFile) == estimates);
+  setSettings(0, "dev:1", kTwoPanels);
+  setSettings(1, "dev:2", kOnePanel);
+  gStored[STORE_CLIENT_CONFIGS] = TANKALARM_STORED_READ;
+  gMillis += 300000;
+  loopEstimates();
+  CHECK(gPanelEstimatesTaken && gEstimateOpens >= 1 && gEstimateWrites == 1);  // merged, and written at once
+  const std::string merged = hostText(kEstimatesFile);
+  CHECK(linesIn(merged) == 3 && merged.find("\"c\":\"dev:2\"") != npos);
+  CHECK(estimateOf("dev:1").known == 1 && estimateOf("dev:2").known == 1);
+  removeEstimatesFiles();
+  gStored[STORE_CLIENT_CONFIGS] = TANKALARM_STORED_NONE;
+}
+
+// A record's settings are not taken as none while they are unread: after a restore whose reload
+// of them failed, a record that holds a count of panels does not fold the day that arrives (it
+// waits in its strip), loop()'s pass reads nothing and tries again PANEL_DAYS_RETRY_MS later, and
+// the page shows no estimate. Once they read, the pass takes the restored count, which clears the
+// record (another count of panels), and the day that waited folds into the cleared record. A
+// record without a count folds its day, and its settings are read once they can be.
+static void testEstimateSettingsWaitWhileUnread() {
+  freshServer();
+  setSettings(0, "dev:1", kTwoPanels);
+  setSettings(1, "dev:2", "{}");
+  for (int d = 0; d < 4; ++d) {
+    profileReport("dev:1", d, kHillProf, "18.1", 111);
+    profileReport("dev:2", d, kHillProf, "18.1", 111);
+  }
+  gMillis += 300000;
+  loopEstimates();
+  const panelday::Estimate before = estimateOf("dev:1");
+  CHECK(before.known == 1 && before.count == 2 && before.lastEnd == kDay0 + 3 * kDaySec);
+  CHECK(before.harvestDays[0] + before.harvestDays[1] > 0);
+  CHECK(estimateOf("dev:2").known == 1 && estimateOf("dev:2").count == 0);
+  CHECK(pageJson("dev:1").find("\"pe\"") != std::string::npos);
+  // A restore whose settings enter three panels, and whose reload of them fails. It brings no file
+  // of estimates: every record's settings are to be read again.
+  settingsUnread();
+  takeUpRestoredPanelEstimates();
+  CHECK(estimateOf("dev:1").known == 0 && estimateOf("dev:2").known == 0);
+  gPanelEstimateInputsRefused = false;
+  profileReport("dev:1", 4, kHillProf, "18.1", 111);
+  CHECK(gPanelEstimateInputsRefused);
+  CHECK(sameEstimate(estimateOf("dev:1"), before) && estimateOf("dev:1").known == 0);  // the day waits
+  CHECK(panelOf("dev:1").strip.size() == 5);
+  profileReport("dev:2", 4, kHillProf, "18.1", 111);
+  CHECK(estimateOf("dev:2").lastEnd == kDay0 + 4 * kDaySec && estimateOf("dev:2").known == 0);  // no count: folded
+  CHECK(pageJson("dev:1").find("\"pe\"") == std::string::npos);
+  for (int n = 0; n < 12; ++n) {
+    gMillis += 300000;
+    loopEstimates();
+  }
+  CHECK(sameEstimate(estimateOf("dev:1"), before) && estimateOf("dev:1").known == 0);
+  CHECK(estimateOf("dev:2").known == 0);
+  // They read: the next pass takes the three panels, clears the record, folds the day that waited.
+  setSettings(0, "dev:1", kThreePanels);
+  setSettings(1, "dev:2", "{}");
+  gStored[STORE_CLIENT_CONFIGS] = TANKALARM_STORED_READ;
+  gMillis += 300000;
+  loopEstimates();
+  const panelday::Estimate after = estimateOf("dev:1");
+  CHECK(after.known == 1 && after.count == 3 && after.lastEnd == kDay0 + 4 * kDaySec);
+  CHECK(after.harvestDays[0] + after.harvestDays[1] <= 1);  // cleared: the day that waited at the most
+  CHECK(estimateOf("dev:2").known == 1);
+  CHECK(!gPanelEstimateInputsRefused);
+  gStored[STORE_CLIENT_CONFIGS] = TANKALARM_STORED_NONE;
+  removeEstimatesFiles();
+}
+
+// ---------------------------------------------------------------------------------------------
+// A client removed while the file of panel estimates waits to be read (Copilot's review 5 of PR
+// 348). A removal finds no estimate of the client in memory then (no day folds before the file is
+// taken up), so it marks nothing for the file, and the read that takes the file up later found the
+// client's line: it merged it into an entry of the client that a daily report had made since, or
+// made an entry for the client's settings, read since where they were unread at the removal, and
+// merged it there. The old panels' power, Voc and day counts were back. The read drops the line of
+// a client removed while the file waited, whatever the table holds of it by then, and the file is
+// written without it.
+// ---------------------------------------------------------------------------------------------
+// removeClientData()'s removal of the client's settings (its config snapshot), which
+// removeClientMetadata() leaves out: memory holds them no more.
+static void dropSettings(const char *uid) {
+  for (uint8_t i = 0; i < gClientConfigCount; ++i) {
+    if (strcmp(gClientConfigs[i].uid, uid) == 0) {
+      for (uint8_t j = i; j + 1 < gClientConfigCount; ++j) gClientConfigs[j] = gClientConfigs[j + 1];
+      --gClientConfigCount;
+      memset(&gClientConfigs[gClientConfigCount], 0, sizeof(gClientConfigs[0]));
+      return;
+    }
+  }
+}
+// The line of the client `uid` in a file of estimates, with its id taken out ("" for none).
+static std::string estimateLineOf(const std::string &text, const char *uid) {
+  const std::string key = std::string("\"c\":\"") + uid + "\"";
+  const size_t at = text.find(key);
+  if (at == std::string::npos) return "";
+  const size_t begin = text.rfind('\n', at) + 1;
+  const size_t end = text.find('\n', at);
+  std::string line = text.substr(begin, end - begin);
+  line.replace(line.find(key), key.size(), "\"c\":\"\"");
+  return line;
+}
+// After the try that takes the file up: dev:1, removed while the file waited and back since with
+// day 3, has the record of a client that is new with that day (dev:3), its line in the file is
+// dev:3's but for the id, and dev:2 kept its record.
+static void checkRemovedComesBackNew(const panelday::Estimate &kept2, const char *part) {
+  const unsigned long before = gFailures;
+  const panelday::Estimate back = estimateOf("dev:1");
+  CHECK(gPanelEstimatesTaken && findPanelClient("dev:1") != nullptr && findPanelClient("dev:3") != nullptr);
+  CHECK(sameEstimate(back, estimateOf("dev:3")));
+  CHECK(back.lastEnd == kDay0 + 3 * kDaySec && back.count == 0 && back.harvestDays[0] + back.harvestDays[1] <= 1);
+  CHECK(sameEstimate(estimateOf("dev:2"), kept2));
+  const std::string file = hostText(kEstimatesFile);
+  CHECK(linesIn(file) == 4 && estimateLineOf(file, "dev:1") != "");
+  CHECK(estimateLineOf(file, "dev:1") == estimateLineOf(file, "dev:3"));
+  if (gFailures != before) printf("  (in: %s)\n", part);
+}
+static void testRemovedWhileEstimatesUnread() {
+  const size_t npos = std::string::npos;
+  // Two clients' estimates in their file, and their days in theirs.
+  freshServer();
+  setSettings(0, "dev:1", kTwoPanels);
+  setSettings(1, "dev:2", kOnePanel);
+  for (int d = 0; d < 3; ++d) {
+    profileReport("dev:1", d, kHillProf, "18.1", 111);
+    profileReport("dev:2", d, kHillProf, "18.1", 111);
+  }
+  gMillis += 300000;
+  loopEstimates();  // the pass reads both records' settings
+  dfuPanels();
+  const std::string estimates = hostText(kEstimatesFile);
+  const std::string days = fileText();
+  const panelday::Estimate kept1 = estimateOf("dev:1");
+  const panelday::Estimate kept2 = estimateOf("dev:2");
+  CHECK(linesIn(estimates) == 3 && linesIn(days) == 2 && kept1.count == 2 && kept2.count == 1);
+  CHECK(kept1.lastEnd == kDay0 + 2 * kDaySec && kept1.harvestDays[0] + kept1.harvestDays[1] > 1);
+
+  // (1) A start whose read of the estimates fails: the panel days are taken up, the estimates wait
+  // for loop()'s next try. dev:1 is removed with its settings, and reports again before the try, as
+  // a new client, dev:3, does with the same day.
+  loseRam({});
+  gEstimateOpensToFail = 1;  // the look finds the file, and it does not open
+  gEstimateWrites = 0;
+  loadPanelDays();
+  CHECK(gPanelDaysTaken && !gPanelEstimatesTaken && findPanelClient("dev:1") != nullptr);
+  CHECK(estimateOf("dev:1").lastEnd == 0);  // nothing folds before the file is taken up
+  CHECK(removeClientMetadata("dev:1"));
+  dropSettings("dev:1");
+  CHECK(findPanelClient("dev:1") == nullptr && gEstimateWrites == 0 && hostText(kEstimatesFile) == estimates);
+  CHECK(fileText().find("\"c\":\"dev:1\"") == npos);  // the panel days are written at once
+  profileReport("dev:1", 3, kHillProf, "18.1", 111);
+  profileReport("dev:3", 3, kHillProf, "18.1", 111);
+  CHECK(findPanelClient("dev:1") != nullptr && estimateOf("dev:1").lastEnd == 0);
+  gMillis += 300000;
+  loopEstimates();
+  checkRemovedComesBackNew(kept2, "removed after the start's read failed");
+
+  // (2) The removal waits for the file of panel days (their read failed at the start), and the
+  // estimates' read fails as the days are taken up at loop()'s next try: the removal is carried out
+  // then, with the estimates still to be read.
+  writeFileText(days);
+  writeEstimatesText(estimates);
+  setSettings(0, "dev:1", kTwoPanels);
+  setSettings(1, "dev:2", kOnePanel);
+  loseRam({});
+  gOpensToFail = 1;
+  loadPanelDays();
+  CHECK(!gPanelDaysTaken && !gPanelEstimatesTaken);
+  removeClientMetadata("dev:1");  // it waits
+  dropSettings("dev:1");
+  CHECK(gPanelWaiting.size() == 1 && gPanelWaiting.at(0).kind == panelday::ARRIVAL_GONE);
+  gEstimateOpensToFail = 1;
+  gMillis += 300000;
+  loopPanels();
+  CHECK(gPanelDaysTaken && !gPanelEstimatesTaken && gPanelEstimatesLoadTries == 1);
+  CHECK(findPanelClient("dev:1") == nullptr && gPanelWaiting.size() == 0);
+  profileReport("dev:1", 3, kHillProf, "18.1", 111);
+  profileReport("dev:3", 3, kHillProf, "18.1", 111);
+  gMillis += 300000;
+  loopEstimates();
+  checkRemovedComesBackNew(kept2, "the removal waited for the panel days");
+
+  // (3) The removal while the saved client settings are unread: memory holds none to remove, so
+  // dev:1's stay in their file (removeClientData()), and are back when it reads, before the
+  // estimates' read. The file is not read while the settings are unread (loadPanelEstimates()).
+  writeFileText(days);
+  writeEstimatesText(estimates);
+  loseRam({});
+  settingsUnread();
+  loadPanelDays();
+  CHECK(gPanelDaysTaken && !gPanelEstimatesTaken && findPanelClient("dev:1") != nullptr);
+  CHECK(removeClientMetadata("dev:1"));
+  CHECK(findPanelClient("dev:1") == nullptr);
+  setSettings(0, "dev:1", kTwoPanels);
+  setSettings(1, "dev:2", kOnePanel);
+  gStored[STORE_CLIENT_CONFIGS] = TANKALARM_STORED_READ;
+  gEstimateWrites = 0;
+  gMillis += 300000;
+  loopEstimates();
+  CHECK(gPanelEstimatesTaken && findPanelClient("dev:1") == nullptr);
+  CHECK(sameEstimate(estimateOf("dev:2"), kept2));
+  const std::string after = hostText(kEstimatesFile);
+  CHECK(gEstimateWrites == 1 && linesIn(after) == 2 && after.find("\"c\":\"dev:1\"") == npos);
+  CHECK(estimateLineOf(after, "dev:2") == estimateLineOf(estimates, "dev:2"));
+  gStored[STORE_CLIENT_CONFIGS] = TANKALARM_STORED_NONE;
+
+  // (4) The marks (gPanelEstimatesGone): emptied once the file is taken up; one for each client
+  // however often it is removed; none for an id longer than a line's; and with more removals than
+  // they hold, the oldest gives way, said on the serial line and in the server log.
+  CHECK(gPanelEstimatesGoneCount == 0);  // after (3)'s take-up
+  writeFileText(days);
+  writeEstimatesText(estimates);
+  setSettings(0, "dev:1", kTwoPanels);
+  setSettings(1, "dev:2", kOnePanel);
+  loseRam({});
+  gEstimateOpensToFail = 1;
+  loadPanelDays();
+  CHECK(!gPanelEstimatesTaken && gPanelEstimatesGoneCount == 0);
+  gLog.clear();
+  gSerial.clear();
+  char uid[24];
+  for (int i = 0; i < PANEL_ESTIMATES_GONE_MAX; ++i) {
+    snprintf(uid, sizeof(uid), "dev:%d", 100 + i);
+    CHECK(!removeClientMetadata(uid));  // nothing of it here: its line, if any, goes at the read
+  }
+  CHECK(!removeClientMetadata("dev:101"));
+  CHECK(!removeClientMetadata("dev:12345678901234567890123456789012345678901234"));  // 48 characters
+  CHECK(gPanelEstimatesGoneCount == PANEL_ESTIMATES_GONE_MAX && panelEstimateGone("dev:100"));
+  CHECK(gSerial.find("WARNING: Panel estimates") == npos && gLog.empty());
+  const char *const longest = "dev:1234567890123456789012345678901234567890123";  // 47 characters, as a line's
+  CHECK(!removeClientMetadata(longest));
+  CHECK(gPanelEstimatesGoneCount == PANEL_ESTIMATES_GONE_MAX && !panelEstimateGone("dev:100"));
+  CHECK(panelEstimateGone("dev:101") && panelEstimateGone(longest));
+  CHECK(gSerial == "WARNING: Panel estimates: more clients removed than are kept while their file waits, this one's "
+                   "line may come back: dev:100\n");
+  CHECK(logHas("Panel estimates: a removed client's line may come back (too many removals while the file waits)",
+               "warn"));
+  gMillis += 300000;
+  loopEstimates();
+  CHECK(gPanelEstimatesTaken && gPanelEstimatesGoneCount == 0);
+  CHECK(sameEstimate(estimateOf("dev:1"), kept1) && sameEstimate(estimateOf("dev:2"), kept2));  // read as written
+  // A removal once the file is taken up marks nothing: its own write takes the line out
+  // (testEstimateSavesAtOnce()).
+  CHECK(removeClientMetadata("dev:2"));
+  CHECK(gPanelEstimatesGoneCount == 0 && hostText(kEstimatesFile).find("\"c\":\"dev:2\"") == npos);
+  removeEstimatesFiles();
+}
+
+// The writes of the estimates that do not wait for the daily one (Copilot's review 6 of PR 348): a
+// save of the settings with another count of panels (notePanelEstimateConfig()) writes the cleared
+// record at once, its lastEnd moved on to a day past the end of the save's half hour (review 7:
+// testEstimateSaveRoundsToTheHalfHour()), and a write that fails is tried
+// again by loop() PANEL_DAYS_RETRY_MS later; the same count changes nothing and writes nothing;
+// while the file is still to be read nothing is written, and the record takes the count when the
+// file is taken up. The removal of a client with an estimate (removeClientData()) writes the file at
+// once without its line; that of a client whose record holds no day writes nothing.
+static void testEstimateSavesAtOnce() {
+  const size_t npos = std::string::npos;
+  const auto noteSettings = [](const char *uid, const char *payload) {
+    JsonDocument doc;
+    CHECK(deserializeJson(doc, payload) == DeserializationError::Ok);
+    notePanelEstimateConfig(uid, doc.as<JsonVariantConst>());
+  };
+  freshServer();
+  setSettings(0, "dev:1", kTwoPanels);
+  setSettings(1, "dev:2", kOnePanel);
+  for (int d = 0; d < 3; ++d) {
+    profileReport("dev:1", d, kHillProf, "18.1", 111);
+    profileReport("dev:2", d, kHillProf, "18.1", 111);
+  }
+  gMillis += 300000;
+  loopEstimates();
+  dfuPanels();
+  const panelday::Estimate kept1 = estimateOf("dev:1");
+  CHECK(linesIn(hostText(kEstimatesFile)) == 3 && kept1.count == 2 && kept1.harvestDays[0] + kept1.harvestDays[1] > 1);
+  CHECK(!gPanelEstimatesDirty);
+
+  // Three panels, saved an hour after the last report, at 09:00:40 UTC: written at once, whatever
+  // the file's daily time, and a restart takes up the record as it was written. lastEnd is a day
+  // past 09:30, the end of the save's half hour.
+  gNow += 3600.0;
+  gMillis += 60000;
+  gEstimateWrites = 0;
+  setSettings(0, "dev:1", kThreePanels);
+  noteSettings("dev:1", kThreePanels);
+  const panelday::Estimate three = estimateOf("dev:1");
+  CHECK(gEstimateWrites == 1 && !gPanelEstimatesDirty && !gPanelEstimatesSaveSoon && !gPanelEstimatesFailed);
+  CHECK(three.count == 3 && three.lastEnd == kDay0 + 3 * kDaySec + 3UL * 1800UL);
+  CHECK(three.pkTenths[0] == 0 && three.pkTenths[1] == 0 && three.vocTenths[0] == 0 && three.vocTenths[1] == 0);
+  CHECK(three.harvestDays[0] + three.harvestDays[1] == 0 && three.fillDays[0] + three.fillDays[1] == 0);
+  loseRam({});
+  loadPanelDays();
+  CHECK(gPanelEstimatesTaken && sameEstimate(estimateOf("dev:1"), three));
+  // The same count again: nothing changes, nothing is written.
+  noteSettings("dev:1", kThreePanels);
+  CHECK(gEstimateWrites == 1 && !gPanelEstimatesDirty && sameEstimate(estimateOf("dev:1"), three));
+  // Two panels an hour later (10:00:40, the half hour ends at 10:30), and the write fails: loop()
+  // tries it again PANEL_DAYS_RETRY_MS after the try, not sooner, and the record waits in memory
+  // meanwhile.
+  gNow += 3600.0;
+  setSettings(0, "dev:1", kTwoPanels);
+  gEstimateWritesToFail = 1;
+  gSerial.clear();
+  noteSettings("dev:1", kTwoPanels);
+  const panelday::Estimate two = estimateOf("dev:1");
+  CHECK(gEstimateWrites == 2 && gPanelEstimatesDirty && gPanelEstimatesFailed);
+  CHECK(gSerial.find("ERROR: Panel estimates not saved, trying again in 5 minutes\n") != npos);
+  CHECK(two.count == 2 && two.lastEnd == kDay0 + 3 * kDaySec + 5UL * 1800UL);
+  gMillis += 299999;
+  loopEstimates();
+  CHECK(gEstimateWrites == 2 && gPanelEstimatesDirty);
+  gMillis += 1;
+  loopEstimates();
+  CHECK(gEstimateWrites == 3 && !gPanelEstimatesDirty && !gPanelEstimatesFailed && !gPanelEstimatesSaveSoon);
+  loseRam({});
+  loadPanelDays();
+  CHECK(sameEstimate(estimateOf("dev:1"), two));
+
+  // While the file is still to be read a save of another count changes nothing and writes nothing;
+  // the record reads the settings when the file is taken up (foldPanelEstimates()), and that clear
+  // asks for the write, which loop() makes.
+  loseRam({});
+  gEstimateOpensToFail = 1;
+  loadPanelDays();
+  CHECK(!gPanelEstimatesTaken);
+  gEstimateWrites = 0;
+  setSettings(0, "dev:1", kOnePanel);
+  noteSettings("dev:1", kOnePanel);
+  CHECK(gEstimateWrites == 0 && estimateOf("dev:1").lastEnd == 0 && estimateOf("dev:1").count == 0);
+  gMillis += 300000;
+  loopEstimates();
+  const panelday::Estimate one = estimateOf("dev:1");
+  CHECK(gPanelEstimatesTaken && gEstimateWrites == 1 && !gPanelEstimatesDirty);
+  CHECK(one.count == 1 && one.lastEnd == two.lastEnd && one.harvestDays[0] + one.harvestDays[1] == 0);
+
+  // The removal of a client with an estimate: the file is written at once, without its line.
+  gEstimateWrites = 0;
+  CHECK(removeClientMetadata("dev:2"));
+  dropSettings("dev:2");
+  const std::string without = hostText(kEstimatesFile);
+  CHECK(gEstimateWrites == 1 && !gPanelEstimatesDirty && !gPanelEstimatesSaveSoon);
+  CHECK(linesIn(without) == 2 && without.find("\"c\":\"dev:2\"") == npos && estimateLineOf(without, "dev:1") != "");
+  // That of a client whose record holds no day (an entry made by its alarm note): no write of the
+  // estimates, and the panel days' at once.
+  panelNote("dev:4", (uint32_t)gNow, 26);
+  CHECK(findPanelClient("dev:4") != nullptr && estimateOf("dev:4").lastEnd == 0);
+  gWrites = 0;
+  CHECK(removeClientMetadata("dev:4"));
+  CHECK(gEstimateWrites == 1 && gWrites == 1 && hostText(kEstimatesFile) == without);
+  CHECK(fileText().find("\"c\":\"dev:4\"") == npos);
+  removeEstimatesFiles();
+}
+
+// A save of another count of panels moves lastEnd on to a day past the end of the half hour that
+// the save falls in by a clock CLOCK_AHEAD_SEC (ten minutes) ahead of the server's, as a client's
+// clock can be (Copilot's reviews 7 and 15 of PR 348; testEstimateSaveWithClientClockAhead()). A
+// day's profile holds the SLOTS whole half hours before the one its report went out in
+// (panelday::heldHalf()), so after a save at 12:49:00, 12:59:00 by such a clock, a report at
+// 12:59:30 a day later still holds the half hour of 12:30, which the old panels gave for 19
+// minutes of it: it is not folded, and neither raises the figures nor is counted. (Before review
+// 7, lastEnd was a day past the save itself, and that report raised the power to the old panels'
+// best.) After a save at 12:50:00, 13:00:00 by such a clock, no half hour of the old panels is in a
+// report that ends past 13:00 a day later, and one at 13:00:30 folds, as a day close after lastEnd:
+// it raises the figures and is not counted. The clock's fraction of a second counts (Copilot's
+// review 8): a save at 12:50:00.5 falls in the half hour of 13:00 by a clock ten minutes ahead, and
+// the report at 13:00:30.5 a day later is not folded either, though by a clock that is right it
+// holds none of the old panels' half hours (the cost of the ten minutes). (Before review 15 that
+// save fell in the half hour of 12:30, and that report raised the power to the old panels' best.)
+static void testEstimateSaveRoundsToTheHalfHour() {
+  const auto noteSettings = [](const char *uid, const char *payload) {
+    JsonDocument doc;
+    CHECK(deserializeJson(doc, payload) == DeserializationError::Ok);
+    notePanelEstimateConfig(uid, doc.as<JsonVariantConst>());
+  };
+  // 13:00 UTC on the day of the third report: the end of the half hour of 12:30, the old panels'
+  // best (kHillProf's highest level).
+  const uint32_t halfEnd = kDay0 + 2UL * kDaySec + 5UL * 3600UL;
+  char more[128];
+  snprintf(more, sizeof(more), ",\"pk\":18.1,\"wh\":111,\"prof\":\"%s\"", kHillProf);
+  for (int way = 0; way < 3; ++way) {
+    freshServer();
+    setSettings(0, "dev:1", kTwoPanels);
+    for (int d = 0; d < 3; ++d) profileReport("dev:1", d, kHillProf, "18.1", 111);
+    gMillis += 300000;
+    loopEstimates();
+    const panelday::Estimate kept = estimateOf("dev:1");
+    CHECK(gPanelEstimatesTaken && kept.count == 2 && kept.lastEnd == kDay0 + 2UL * kDaySec);
+    CHECK(kept.pkTenths[0] == 181 && kept.harvestDays[0] + kept.harvestDays[1] > 1);
+    // One panel, saved at 12:49:00 (way 0), 12:50:00 (way 1) or 12:50:00.5 (way 2): `fast` is the
+    // save's time by a clock ten minutes ahead, a minute before 13:00, at 13:00 or half a second
+    // after it, by which the save of way 2 falls in the half hour that ends at 13:30.
+    const double fast = way == 0 ? halfEnd - 60.0 : (way == 1 ? (double)halfEnd : halfEnd + 0.5);
+    const double save = fast - panelday::CLOCK_AHEAD_SEC;
+    gNow = save;
+    setSettings(0, "dev:1", kOnePanel);
+    noteSettings("dev:1", kOnePanel);
+    const panelday::Estimate one = estimateOf("dev:1");
+    CHECK(one.count == 1 && one.lastEnd == halfEnd + (way == 2 ? 1800UL : 0UL) + kDaySec);
+    CHECK(one.pkTenths[0] == 0 && one.pkTenths[1] == 0 && one.harvestDays[0] + one.harvestDays[1] == 0);
+    // The report 30 seconds past a day after `fast`, from a clock that is right, whose best half
+    // hour is the old panels'.
+    const uint32_t end = (uint32_t)(fast + kDaySec + 30.0);
+    CHECK(panelday::heldHalf(end, 25) == (halfEnd - 1800UL) / 1800UL + (way == 0 ? 0UL : 48UL));
+    dailyReport("dev:1", "", end, 829, 1440, more);
+    CHECK(panelOf("dev:1").strip.size() == 4);  // the day is taken
+    const panelday::Estimate after = estimateOf("dev:1");
+    if (way != 1) {
+      CHECK(after.lastEnd == one.lastEnd && after.pkTenths[0] == 0 && after.pkTenths[1] == 0);
+    } else {
+      CHECK(after.lastEnd == end && after.pkTenths[0] == 181);
+    }
+    CHECK(after.harvestDays[0] + after.harvestDays[1] == 0 && after.count == 1);
+  }
+}
+
+// A client whose clock runs ahead of the server's, after a save of another count of panels
+// (Copilot's review 15 of PR 348). The server takes a report's time from the client's clock where
+// that is no more than CLOCK_AHEAD_SEC (ten minutes) ahead of the time its note reached Notehub
+// (panelday::noteTime()), and the report's half hours are by the client's clock too, so lastEnd
+// moves on to a day past the end of the half hour that the save falls in by a clock that much
+// ahead of the server's. A clock two minutes ahead, and a save at 13:29:00 by the server's clock
+// (13:39:00 by one ten minutes ahead): the report at 13:31 a day later by the client's clock holds
+// its half hour of 13:30 on the day of the save, which began at 13:28 by the server's, before the
+// save, and is not folded; the report a day after it is. (Before, lastEnd was a day past 13:30, and
+// that report raised the power to the old panels' best.) A clock ten minutes ahead, the most that
+// the server takes: after a save at 13:19:59 the report at 13:30:30 a day later by that clock,
+// whose oldest half hour began a second after the save, folds, as a day close after lastEnd; after
+// a save at 13:20:00.5 it is not folded, as that half hour began half a second before the save. A
+// clock fifteen minutes ahead: the server takes the time that its note reached Notehub in place of
+// the client's own, and keeps the day without its profile (notePanelDay()), so the report at
+// 13:45:40 a day after a save at 13:19:00, 13:31:10 by the server's clock, whose oldest half hour
+// began at 13:15, before the save, raises nothing, and nor does the report a day after it: their
+// days move lastEnd on as days of no kind. (Before PR 347 kept such a day's profile out, that
+// report folded, a limit.)
+static void testEstimateSaveWithClientClockAhead() {
+  const auto noteSettings = [](const char *uid, const char *payload) {
+    JsonDocument doc;
+    CHECK(deserializeJson(doc, payload) == DeserializationError::Ok);
+    notePanelEstimateConfig(uid, doc.as<JsonVariantConst>());
+  };
+  // dev:1's report of a day that ends at `t` by its own clock, from a clock `ahead` seconds ahead
+  // of the server's: it went out at t - ahead by the server's clock and reached Notehub 30 seconds
+  // later. Its best half hour is the old panels' (kHillProf's highest level, at 12:30 UTC).
+  const auto report = [](uint32_t t, double ahead) {
+    char json[512];
+    snprintf(json, sizeof(json),
+             "{\"c\":\"dev:1\",\"s\":\"\",\"t\":%lu,\"p\":0,\"v\":12.9,\"vs\":\"mppt\",\"solar\":{\"bv\":12.9,"
+             "\"av\":0.3,\"panel\":{\"seen\":1440,\"sun\":829,\"vMax\":19.2,\"wMax\":54.9,\"pk\":18.1,\"wh\":111,"
+             "\"prof\":\"%s\"}},\"sensors\":[],\"m\":false}",
+             (unsigned long)t, kHillProf);
+    gNow = (double)t - ahead + 40.0;
+    dailyNote(json, (double)t - ahead + 30.0);
+  };
+  // 13:00 UTC on the day of the third report, and the ways: how far the client's clock is ahead,
+  // the save by the server's clock, the report a day later by the client's clock, and whether it
+  // folds.
+  const uint32_t at13 = kDay0 + 2UL * kDaySec + 5UL * 3600UL;
+  struct Way {
+    double ahead;
+    double save;
+    uint32_t t;
+    bool folds;
+  };
+  const Way ways[] = {
+      {120.0, at13 + 29.0 * 60.0, at13 + kDaySec + 31UL * 60UL, false},
+      {600.0, at13 + 19.0 * 60.0 + 59.0, at13 + kDaySec + 30UL * 60UL + 30UL, true},
+      {600.0, at13 + 20.0 * 60.0 + 0.5, at13 + kDaySec + 30UL * 60UL + 30UL, false},
+      {900.0, at13 + 19.0 * 60.0, at13 + kDaySec + 45UL * 60UL + 40UL, false},
+  };
+  for (const Way &w : ways) {
+    freshServer();
+    setSettings(0, "dev:1", kTwoPanels);
+    for (int d = 0; d < 3; ++d) profileReport("dev:1", d, kHillProf, "18.1", 111);
+    gMillis += 300000;
+    loopEstimates();
+    const panelday::Estimate kept = estimateOf("dev:1");
+    CHECK(gPanelEstimatesTaken && kept.count == 2 && kept.lastEnd == kDay0 + 2UL * kDaySec);
+    CHECK(kept.pkTenths[0] == 181 && kept.harvestDays[0] + kept.harvestDays[1] > 1);
+    gNow = w.save;
+    setSettings(0, "dev:1", kOnePanel);
+    noteSettings("dev:1", kOnePanel);
+    // A day past 13:30, or past 14:00 where the save is later than 13:20 by the server's clock
+    // (13:30 by one ten minutes ahead).
+    const panelday::Estimate one = estimateOf("dev:1");
+    const uint32_t cut = at13 + (w.save - at13 <= 20.0 * 60.0 ? 1800UL : 3600UL) + kDaySec;
+    CHECK(one.count == 1 && one.lastEnd == cut && one.pkTenths[0] == 0 && one.pkTenths[1] == 0);
+    // The report's oldest half hour, 13:30 on the day of the save by the client's clock, and when
+    // it began by the server's.
+    const double oldest = (double)panelday::heldHalf(w.t, 27) * panelday::SLOT_SEC - w.ahead;
+    CHECK(panelday::heldHalf(w.t, 27) == (at13 + 1800UL) / 1800UL);
+    report(w.t, w.ahead);
+    // The day is taken, and ends at the client's time, or (fifteen minutes ahead) at the note's,
+    // without its profile.
+    const bool ownTime = w.ahead <= panelday::CLOCK_AHEAD_SEC;
+    const uint32_t end = ownTime ? w.t : (uint32_t)((double)w.t - w.ahead + 30.0);
+    CHECK(panelOf("dev:1").strip.size() == 4 && panelOf("dev:1").strip.newest()->end == end &&
+          panelday::hasProfile(*panelOf("dev:1").strip.newest()) == ownTime);
+    CHECK(ownTime ? (oldest < w.save) != w.folds : (oldest < w.save && !w.folds));
+    const panelday::Estimate after = estimateOf("dev:1");
+    if (w.folds) {
+      CHECK(after.lastEnd == end && after.pkTenths[0] == 181);
+    } else {
+      // Not folded: lastEnd stays, or (fifteen minutes ahead) moves on to the day, of no kind.
+      CHECK(after.lastEnd == (ownTime ? one.lastEnd : end) && after.pkTenths[0] == 0 && after.pkTenths[1] == 0);
+    }
+    CHECK(after.harvestDays[0] + after.harvestDays[1] == 0 && after.count == 1);
+    if (!w.folds) {
+      // The report a day later holds none of the old panels' half hours, and folds; fifteen
+      // minutes ahead it has no profile either, and raises nothing.
+      report(w.t + kDaySec, w.ahead);
+      const panelday::Estimate next = estimateOf("dev:1");
+      CHECK(next.lastEnd == end + kDaySec && next.pkTenths[0] == (ownTime ? 181 : 0) && next.count == 1);
+    }
+  }
+}
+
+// An entry that holds an estimate alone takes its client's first day or alarm (Copilot's review 16
+// of PR 348): it moves to the end of the table, where a new entry goes (findOrCreatePanelClient()),
+// so that the file of panel days and the turn of the owed emails are as on a server without
+// estimates, also where owed emails lie on both sides of it and the turn is before it, at it, after
+// it or past the table's end. Each way is run twice, with the estimate and without, and the two
+// must agree.
+// ---------------------------------------------------------------------------------------------
+// The ids of a file's lines, in their order.
+static std::string idsOfLines(const std::string &text) {
+  std::string ids;
+  size_t at = 0;
+  while (at < text.size()) {
+    size_t end = text.find('\n', at);
+    end = end == std::string::npos ? text.size() : end;
+    if (text.compare(at, 6, "{\"c\":\"") == 0) {
+      const size_t from = at + 6;
+      ids += (ids.empty() ? "" : " ") + text.substr(from, text.find('"', from) - from);
+    }
+    at = end + 1;
+  }
+  return ids;
+}
+// The ids of the table of panels, in its order.
+static std::string tableIds() {
+  std::string ids;
+  for (uint8_t i = 0; i < gPanelClientCount; ++i) {
+    ids += (i == 0 ? "" : " ") + std::string(gPanelClients[i].clientUid);
+  }
+  return ids;
+}
+// Whose email the next pass of the owed emails begins with: the client's id and the email's kind
+// (turnAt()), or "end" for one past the end of the table.
+static std::string turnText() {
+  if (gPanelAlertFirst >= gPanelClientCount) return "end";
+  return std::string(gPanelClients[gPanelAlertFirst].clientUid) + " " + std::to_string(gPanelAlertFirstKind);
+}
+struct EstimateOnlyRun {
+  std::string before;  // the table before dev:2's first day or alarm
+  std::string table;   // ... and after it
+  std::string turn;    // the turn after it
+  std::string file;    // the file of panel days after it
+  std::string tried;   // what each of the next five passes of the owed emails tried, a line each
+  panelday::Estimate kept, after;  // dev:2's estimate before and after it
+};
+// dev:1 begins dropping out, and owes its email, which the file of panel days keeps over a restart.
+// dev:2 has three days with profiles, and so an estimate. After a restart the file of panel days
+// lacks dev:2 (its line damaged, say, and so not read): with `estimate`, the server takes dev:2's
+// estimate up from its own file, into an entry that holds it alone, after dev:1's; without, there
+// is no file of estimates, and dev:2 has no entry. Then dev:3 and dev:4 begin dropping out. The
+// Notecard refuses every panel email, so each pass of the owed emails tries one: the pass after
+// dev:3's report tries dev:1's (dev:4's report comes in the 5 minutes after it), and `passes` more
+// move the turn on. `turnTo` (when not null) then puts it at a client's email of the kind
+// `turnKind` (by the client's id), or one past the end of the table ("end"). Then dev:2's first day
+// is handled (`byAlarm`: its first alarm instead), and the turn is read before loop()'s passes
+// after it.
+static EstimateOnlyRun estimateOnlyRun(bool estimate, int passes, const char *turnTo, uint8_t turnKind, bool byAlarm) {
+  EstimateOnlyRun run;
+  freshServer();
+  setSettings(0, "dev:1", kOnePanel);
+  setSettings(1, "dev:2", kOnePanel);
+  setSettings(2, "dev:3", kOnePanel);
+  setSettings(3, "dev:4", kOnePanel);
+  gCardRefusing = "the solar panel";  // in every panel email
+  gMillis = 1000000;
+  dropBegins("dev:1", "");
+  for (int d = 0; d < 3; ++d) profileReport("dev:2", d, kHillProf, "18.1", 111);
+  gMillis += 300000;
+  loopEstimates();
+  dfuPanels();
+  CHECK(estimateOf("dev:2").lastEnd == kDay0 + 2 * kDaySec);
+  writeFileText(withoutClientLines(fileText(), "dev:2"));
+  if (!estimate) removeEstimatesFiles();
+  restartServer({});
+  gCardRefusing = "the solar panel";
+  for (int n = 0; n < 2; ++n) {
+    gMillis += 300000;
+    loopEstimates();  // takes the file of estimates up
+  }
+  CHECK(gPanelEstimatesTaken && (findPanelClient("dev:2") != nullptr) == estimate);
+  dropBegins("dev:3", "");
+  dropBegins("dev:4", "");
+  CHECK(panelOf("dev:1").owed == panelday::OWED_DROP && panelOf("dev:3").owed == panelday::OWED_DROP &&
+        panelOf("dev:4").owed == panelday::OWED_DROP);
+  for (int n = 0; n < passes; ++n) {
+    gMillis += 300000;
+    retryOwedPanelAlerts();
+  }
+  if (turnTo != nullptr) {
+    const PanelClient *at = findPanelClient(turnTo);
+    CHECK(at != nullptr || strcmp(turnTo, "end") == 0);
+    gPanelAlertFirst = at != nullptr ? (uint8_t)(at - gPanelClients) : gPanelClientCount;
+    gPanelAlertFirstKind = turnKind;
+  }
+  run.before = tableIds();
+  run.kept = estimateOf("dev:2");
+  gMillis += 300000;
+  if (byAlarm) {
+    char note[256];
+    snprintf(note, sizeof(note),
+             "{\"c\":\"dev:2\",\"s\":\"\",\"y\":\"solar\",\"t\":%lu,\"alert\":\"panel_dark\",\"h\":26,\"avMax\":0.3,"
+             "\"bv\":12.64,\"av\":0.21,\"ic\":0,\"se\":true}",
+             (unsigned long)(kDay0 + 9 * kDaySec));
+    gNow = (double)(kDay0 + 9 * kDaySec) + 40.0;
+    alarmNote(note, (double)(kDay0 + 9 * kDaySec) + 30.0);
+  } else {
+    reportHandled("dev:2", "", kDay0 + 9 * kDaySec, 829);
+  }
+  run.table = tableIds();
+  run.turn = turnText();
+  run.after = estimateOf("dev:2");
+  dfuPanels();
+  run.file = idsOfLines(fileText());
+  for (int n = 0; n < 5; ++n) {
+    gMillis += 300000;
+    const size_t from = gEmailTries.size();
+    retryOwedPanelAlerts();
+    run.tried += alertsTriedSince(from) + "\n";
+  }
+  CHECK(gLiveJ == 0);
+  removeEstimatesFiles();
+  return run;
+}
+static void testEstimateOnlyEntryTakesItsFirstDay() {
+  // Where the turn is: where the passes leave it (none: at dev:1's next kind, as the pass after
+  // dev:3's report tried dev:1's email; one and two: at dev:3's and dev:4's next kind), or put at
+  // dev:1's first email, at dev:2 itself at a later kind (it owes nothing, so the pass would begin
+  // with dev:3's first email: on the server without it, the turn is put there), at dev:4's first
+  // email, or one past the end.
+  struct Way {
+    int passes;
+    const char *with;
+    uint8_t withKind;     // where the turn is put on the server with the estimate ...
+    const char *without;  // ... and on the one without (at the first kind)
+    const char *turn;     // the turn after dev:2's first day or alarm
+  };
+  const Way kWays[] = {
+      {0, nullptr, 0, nullptr, "dev:1 1"},  {1, nullptr, 0, nullptr, "dev:3 1"}, {2, nullptr, 0, nullptr, "dev:4 1"},
+      {0, "dev:1", 0, "dev:1", "dev:1 0"},  {0, "dev:2", 3, "dev:3", "dev:3 0"}, {0, "dev:4", 0, "dev:4", "dev:4 0"},
+      {0, "end", 0, "end", "dev:2 0"},
+  };
+  for (int byAlarm = 0; byAlarm < 2; ++byAlarm) {
+    for (const Way &way : kWays) {
+      const EstimateOnlyRun with = estimateOnlyRun(true, way.passes, way.with, way.withKind, byAlarm != 0);
+      const EstimateOnlyRun without = estimateOnlyRun(false, way.passes, way.without, 0, byAlarm != 0);
+      CHECK_TEXT(with.before, "dev:1 dev:2 dev:3 dev:4");
+      CHECK_TEXT(without.before, "dev:1 dev:3 dev:4");
+      CHECK_TEXT(with.table, "dev:1 dev:3 dev:4 dev:2");
+      CHECK_TEXT(without.table, "dev:1 dev:3 dev:4 dev:2");
+      CHECK_TEXT(with.turn, way.turn);
+      CHECK_TEXT(without.turn, way.turn);
+      CHECK_TEXT(with.file, "dev:1 dev:3 dev:4 dev:2");
+      CHECK_TEXT(without.file, with.file);
+      CHECK_TEXT(with.tried, without.tried);
+      // The estimate goes with the entry: kept whole at an alarm, and with the day folded in at a
+      // day of the same count of panels.
+      CHECK(with.kept.lastEnd == kDay0 + 2 * kDaySec);
+      if (byAlarm) {
+        CHECK(sameEstimate(with.after, with.kept));
+      } else {
+        CHECK(with.after.lastEnd == kDay0 + 9 * kDaySec && with.after.count == with.kept.count &&
+              memcmp(with.after.pkTenths, with.kept.pkTenths, sizeof(with.kept.pkTenths)) == 0);
+      }
+    }
+  }
+  // One way in full: one pass leaves the turn at dev:3's next kind, and dev:2's first day arrives.
+  // The passes after it go on with dev:4's email, pass dev:2, which owes none, and go round to
+  // dev:1's and dev:3's.
+  const EstimateOnlyRun with = estimateOnlyRun(true, 1, nullptr, 0, false);
+  CHECK_TEXT(with.tried, "dev:4 drop\ndev:1 drop\ndev:3 drop\ndev:4 drop\ndev:1 drop\n");
+}
+
+// A day longer than the 24 hours of its profile, after a save of another count of panels
+// (Copilot's review 11 of PR 348). A report carries the panel's highest voltage of all the polls
+// since the report before it, and its half hours of the 24 hours before it; a report that could
+// not carry the panel's day leaves it to the next one, which carries 48 hours of polls as one day.
+// After a save an hour past a report, the day that the next report but one carries ends past
+// lastEnd (a day past the end of the save's half hour), and its half hours are the new panel's,
+// but its highest voltage is the old panels', from the hour before the save. It gives no Voc and
+// is not counted as a fill day (panelday::foldPanel()), as the day before it in the strip ended
+// before the save's half hour did; the next day gives the new panel's. (Before, that day's 44.0 V
+// of two panels in series became the Voc of the one panel, the half-year's highest from then on.)
+static void testHeldOverDayAfterCountChange() {
+  const auto noteSettings = [](const char *uid, const char *payload) {
+    JsonDocument doc;
+    CHECK(deserializeJson(doc, payload) == DeserializationError::Ok);
+    notePanelEstimateConfig(uid, doc.as<JsonVariantConst>());
+  };
+  // dev:1's report of the day that ends `d` days after kDay0, covered for `seenMin` minutes with
+  // `sunMin` of sun, its highest panel voltage `vMax` (V) and its half hours `prof` at 18.1 W at
+  // best.
+  const auto report = [](int d, const char *prof, const char *vMax, unsigned seenMin, unsigned sunMin) {
+    char json[512];
+    snprintf(json, sizeof(json),
+             "{\"c\":\"dev:1\",\"s\":\"\",\"t\":%lu,\"p\":0,\"v\":12.9,\"vs\":\"mppt\",\"solar\":{\"bv\":12.9,"
+             "\"av\":0.3,\"panel\":{\"seen\":%u,\"sun\":%u,\"vMax\":%s,\"wMax\":54.9,\"pk\":18.1,\"wh\":111,"
+             "\"prof\":\"%s\"}},\"sensors\":[],\"m\":false}",
+             (unsigned long)(kDay0 + (uint32_t)d * kDaySec), seenMin, sunMin, vMax, prof);
+    gNow = (double)(kDay0 + (uint32_t)d * kDaySec) + 40.0;
+    dailyNote(json, gNow - 10.0);
+  };
+  freshServer();
+  setSettings(0, "dev:1", kTwoPanels);
+  // Two panels in series, 44.0 V at the most: a clear day, then two sunny days on which the
+  // battery fills.
+  report(0, kHillProf, "44.0", 1440, 829);
+  report(1, kTableProf, "44.0", 1440, 829);
+  report(2, kTableProf, "44.0", 1440, 829);
+  gMillis += 300000;
+  loopEstimates();
+  const panelday::Estimate two = estimateOf("dev:1");
+  CHECK(gPanelEstimatesTaken && two.count == 2 && two.lastEnd == kDay0 + 2 * kDaySec);
+  CHECK(two.vocTenths[0] == 440 && two.fillDays[0] == 2 && two.harvestDays[0] == 1);
+  // One panel of 22.0 V, saved an hour after the last report, at 09:00:40 UTC: lastEnd is a day
+  // past 09:30.
+  gNow += 3600.0;
+  setSettings(0, "dev:1", kOnePanel);
+  noteSettings("dev:1", kOnePanel);
+  const panelday::Estimate one = estimateOf("dev:1");
+  CHECK(one.count == 1 && one.lastEnd == kDay0 + 3 * kDaySec + 3UL * 1800UL);
+  CHECK(one.vocTenths[0] == 0 && one.fillDays[0] == 0 && one.harvestDays[0] == 0);
+  // Day 3's report could not carry the panel's day; day 4's carries 48 hours from day 2's report
+  // on, with 44.0 V from before the save.
+  report(4, kTableProf, "44.0", 2880, 1658);
+  CHECK(panelOf("dev:1").strip.size() == 4 && panelOf("dev:1").strip.newest()->seenMin == 2880);
+  const panelday::Estimate held = estimateOf("dev:1");
+  CHECK(held.lastEnd == kDay0 + 4 * kDaySec && held.vocTenths[0] == 0 && held.vocTenths[1] == 0);
+  CHECK(held.fillDays[0] == 0 && held.fillDays[1] == 0 && held.harvestDays[0] == 0 && held.count == 1);
+  // Day 5, 24 hours of the new panel: its Voc, counted.
+  report(5, kTableProf, "22.0", 1440, 829);
+  const panelday::Estimate next = estimateOf("dev:1");
+  CHECK(next.lastEnd == kDay0 + 5 * kDaySec && next.vocTenths[0] == 220 && next.fillDays[0] == 1);
+  CHECK(next.vocTenths[1] == 0 && next.fillDays[1] == 0 && next.harvestDays[0] == 0 && next.count == 1);
+}
+
 int main() {
   const char *const tmp = getenv("TMPDIR");
   snprintf(gDir, sizeof(gDir), "%s/panelharnessXXXXXX", (tmp != nullptr && tmp[0] != '\0') ? tmp : "/tmp");
@@ -8243,6 +12840,15 @@ int main() {
   testFullTable();
   testFileNotReadYet();
   testPanelDaysStoreRules();
+  testEstimatesStoreRules();
+  testEstimatesWaitForUnreadSettings();
+  testEstimateSettingsWaitWhileUnread();
+  testRemovedWhileEstimatesUnread();
+  testEstimateSavesAtOnce();
+  testEstimateSaveRoundsToTheHalfHour();
+  testEstimateSaveWithClientClockAhead();
+  testEstimateOnlyEntryTakesItsFirstDay();
+  testHeldOverDayAfterCountChange();
   testLateReadAsFirst();
   testTooManyWait();
   testLateReadIntoFullTable();
@@ -8256,6 +12862,55 @@ int main() {
   testDayOfNoClient();
   testRemovalFromFullTableNotReadYet();
   testOldDayAfterAlarmNotes();
+  testOwedEmailRefusedAgainAndAgain();
+  testOwedEmailsTakeTurns();
+  testOwedEmailsTakeTurnsAtRandom();
+  testVerdictEndsBeforeItsEmail();
+  testLabelFromSettings();
+  testShadedHoursOnServerClock();
+  testTwoShadesHeldOverRestart();
+  testTwoShadesKeptApartOverRestart();
+  testEachShadowItsOwnShoulderOverRestart();
+  testShadeHeldOverRestart();
+  testVerifierSnowFortnight();
+  testFileWithProfiles();
+  testNoProfileAtTheNotesTime();
+  testBatterySettingsFromSettings();
+  testBatteryEmailKinds();
+  testVerdictAlertKeepsItsId();
+  testVerdictAlertWaitsForServerUid();
+  testBatteryEmailTurns();
+  testBatteryAlertsFromReports();
+  testVerifierMarginFlap();
+  testVerifierBackupAtDisconnect();
+  testVerifierWeakSnowFortnight();
+  testVerifierBackupDaysWithTheMarginAlone();
+  testVerifierBackupAtLowNights();
+  testVerifierWeakRatedPowerChangedInSnow();
+  testVerifierAddedPanel();
+  testRaisedRatedPowerOverARestart();
+  testVerifierWeakAtItsLine();
+  testWeakOverHalfThenSnow();
+  testWeakSaidBeforeAddedPanel();
+  testFirstRatedPowerWithAddedPanel();
+  testWeakWordsBesidePolls();
+  testVerifierWeakEndsOnPollsWithoutProfile();
+  testVerifierWeakHeldOnFullBatteryDays();
+  testVerifierWeakBegunBesideAFullBattery();
+  testVerifierBackupCapacityChangedAtDisconnect();
+  testVerifierWeekThatShowsNothingOfTheUse();
+  testVerifierMarginThroughBrokenCloud();
+  testBatteryDailyEmailAndPage();
+  testBatteryLinesOfLongestId();
+  testConfigTooLargeAnswer();
+  testBatterySizes();
+  testLongestAlertWithId();
+  testWordsOfTwoPanels();
+  testReportMakesEmailsDue();
+  testReportMakesEmailsDueAtRandom();
+  testAddressesLongerThanTheBufferHolds();
+  testOwedEmailWaitsForChangedSettings();
+  testWaitingEmailHoldsNothingBack();
   testDailyEmailIdBackWithoutTheLines();
   testReportArrivesTwice();
   testReportOfADayNotTaken();

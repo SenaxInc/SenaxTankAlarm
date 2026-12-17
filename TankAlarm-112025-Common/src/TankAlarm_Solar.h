@@ -184,12 +184,16 @@ struct SolarData {
   bool communicationOk;       // Last Modbus read successful (5-poll smoothed via SOLAR_COMM_FAILURE_THRESHOLD)
   uint32_t lastReadMillis;    // Timestamp of last successful read (millis() since boot; 0 = never)
   uint8_t consecutiveErrors;  // Count of consecutive read errors
-  // Whether arrayVoltage and chargeCurrent are the last successful poll's own readings. A value
-  // out of range (above 80 V, above 100 A) is not taken: the one of an earlier poll stays, 0
-  // when there was none, and the poll still counts as successful. Whoever follows the panel
-  // from poll to poll (the watch of TankAlarm_PanelDay.h) must not take that for a reading.
+  // Whether arrayVoltage, chargeCurrent and loadCurrent are the last successful poll's own
+  // readings. A value out of range (above 80 V, above 100 A) is not taken: the one of an earlier
+  // poll stays, 0 when there was none, and the poll still counts as successful. Whoever follows
+  // the panel from poll to poll (the watch of TankAlarm_PanelDay.h, which also sums the site's
+  // use from the LOAD current) must not take that for a reading. (As the reader reads them now,
+  // the two currents are always the poll's own: they are signed, and scale to under 79.16 A.
+  // Code that uses them goes by the flags all the same, should that change.)
   bool arrayVoltageRead;
   bool chargeCurrentRead;
+  bool loadCurrentRead;
 
   // R2 / R6 (v2.0.53): per-poll observability for ambiguous-failure disambiguation.
   bool lastPollOk;            // R6: most recent poll succeeded (NO smoothing); for realtime indicator
