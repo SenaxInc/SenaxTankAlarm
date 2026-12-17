@@ -270,7 +270,11 @@ to the voltage. The server looks it up from the National Weather Service
   once when a client is removed, so a reboot neither asks again early nor brings a
   removed client back. When the client metadata does not load at boot, the saved
   temperatures of clients it does not list are kept (NWS cannot give them back); one
-  is dropped only when a known client needs its slot.
+  is dropped only when a known client needs its slot. The file follows the stored-file
+  rules (`kServerStores`, "outdoor temperature"): a file that is there and does not read
+  is tried again at boot, then the store starts empty, and the first save moves the file
+  aside instead of writing over it: to `outdoor_temp.json.unread` when it could not be
+  read, or `.bad` when it was read whole but is not a JSON list. Its state shows in `/api/system-status` `storedFiles`.
 - **Limits.** At most one api.weather.gov request every 30 s across all clients: finding
   the stations (`/points`, then the station list) and asking the second station take one
   request each, 30 s apart. A response counts only when its JSON and its HTTP framing

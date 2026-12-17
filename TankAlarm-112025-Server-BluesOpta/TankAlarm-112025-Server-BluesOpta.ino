@@ -931,7 +931,8 @@ static SensorHourlyHistory gSensorHistory[MAX_HISTORY_SENSORS];
 static uint8_t gSensorHistoryCount = 0;
 
 // Outdoor temperature per client for the VIN Voltage History chart (NwsTemperature.h):
-// NWS observations matched to the client's readings, saved to NWS_TEMP_FILE.
+// NWS observations matched to the client's readings, saved to NWS_TEMP_FILE (the path that
+// kServerStores spells out for STORE_OUTDOOR_TEMP).
 #define NWS_TEMP_FILE "/fs/history/outdoor_temp.json"
 static NwsTempStore gNwsTemp;
 static bool gNwsTempDirty = false;
@@ -1958,7 +1959,9 @@ static bool posix_no_such_file(const char *path, int openErrno) {
 //    be moved, nothing is saved. The panel days and the panel estimates are of
 //    this kind too, with tries of their own: PANEL_DAYS_LOAD_TRIES,
 //    PANEL_DAYS_RETRY_MS apart, with no save in between (loadPanelDays(),
-//    loadPanelEstimates()).
+//    loadPanelEstimates()). So is the outdoor temperature (NWS_TEMP_FILE): the
+//    server gathers it again, but only as far back as NWS keeps observations
+//    (about a week), so its .unread file is all there is of the rest.
 //  - What a person set (contacts, client configurations, calibration data,
 //    history settings): nothing is saved while the file is unread. The load is
 //    tried again once a minute, and a person's request is answered with 503
@@ -1981,6 +1984,7 @@ enum ServerStoreId : uint8_t {
   STORE_CONTACTS,
   STORE_PANEL_DAYS,
   STORE_PANEL_ESTIMATES,
+  STORE_OUTDOOR_TEMP,
   STORE_COUNT
 };
 
@@ -2000,7 +2004,8 @@ static const ServerStoreDef kServerStores[STORE_COUNT] = {
   { "/fs/calibration_data.txt",       "calibration data",      0UL,     false },
   { "/fs" CONTACTS_CONFIG_PATH,       "contacts",              32768UL, false },
   { "/fs" PANEL_DAYS_PATH,            "panel days",            0UL,     true  },
-  { "/fs" PANEL_ESTIMATES_PATH,       "panel estimates",       0UL,     true  }
+  { "/fs" PANEL_ESTIMATES_PATH,       "panel estimates",       0UL,     true  },
+  { "/fs/history/outdoor_temp.json",  "outdoor temperature",   65536UL, true  }  // NWS_TEMP_FILE; a full store is about 33 KB
 };
 
 // What each file's load found (TANKALARM_STORED_NONE until it has run).
@@ -8200,21 +8205,34 @@ static void serviceOutdoorTemperature() {
 #endif
 }
 
-// Saved hourly with the hot tier, and skipped when nothing changed (hash gate)
+// Saved hourly with the hot tier, and skipped when nothing changed (hash gate). Not over a
+// file that is there and was not read: the first save moves it aside (storeMaySave()).
 static bool saveOutdoorTemperature() {
 #ifdef FILESYSTEM_AVAILABLE
   #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
   if (!mbedFS || !gNwsTempDirty) return true;
   const size_t len = nwsSerializeStore(gNwsTemp, nullptr, 0);
+  if (!storeFits(STORE_OUTDOOR_TEMP, len)) return false;  // the loader would not read it back
   char *buf = (char *)malloc(len + 1);
   if (!buf) return false;
   nwsSerializeStore(gNwsTemp, buf, len + 1);
   const uint32_t hash = fnv1a32(buf, len);
   bool ok = true;
   if (hash != gNwsTempLastHash) {
-    mkdir("/fs/history", 0777);
-    ok = serverWriteFileAtomic(NWS_TEMP_FILE, buf, len);
-    if (ok) gNwsTempLastHash = hash;
+    ok = storeMaySave(STORE_OUTDOOR_TEMP);
+    if (ok) {
+      // The folder is made only when it is not there (as for the hot tier: LittleFS v1)
+      if (tankalarm_posix_path_state("/fs/history") == 0) {
+        mkdir("/fs/history", 0777);
+      }
+      ok = serverWriteFileAtomic(NWS_TEMP_FILE, buf, len);
+      if (ok) {
+        gStored[STORE_OUTDOOR_TEMP] = TANKALARM_STORED_READ;  // the file is what memory holds
+        gNwsTempLastHash = hash;
+      } else {
+        gNwsTempLastHash = 0;  // a failed save may have put the text in place: the next one writes
+      }
+    }
   }
   free(buf);
   if (ok) gNwsTempDirty = false;
@@ -8233,24 +8251,10 @@ static void loadOutdoorTemperature() {
   #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
   memset(&gNwsTemp, 0, sizeof(gNwsTemp));
   if (!mbedFS) return;
-  FILE *f = fopen(NWS_TEMP_FILE, "r");
-  if (!f) return;
-  fseek(f, 0, SEEK_END);
-  const long size = ftell(f);
-  fseek(f, 0, SEEK_SET);
-  if (size <= 0 || size > 65536) {  // a full store is about 33 KB
-    fclose(f);
-    Serial.println(F("Weather: outdoor_temp.json size invalid; starting fresh"));
-    return;
-  }
+  // Tried again while it is there and does not read; what stays unread (or is damaged) starts
+  // an empty store and is moved aside by the first save, not written over (kServerStores).
   JsonDocument doc;
-  NwsFileReader reader = {f};
-  const DeserializationError err = deserializeJson(doc, reader);
-  fclose(f);
-  if (err) {
-    Serial.print(F("Weather: outdoor_temp.json unreadable ("));
-    Serial.print(err.c_str());
-    Serial.println(F("); starting fresh"));
+  if (!loadStoreJson(STORE_OUTDOOR_TEMP, doc, TANKALARM_STORED_LOAD_ATTEMPTS, true)) {
     return;
   }
   nwsLoadStore(gNwsTemp, doc.as<JsonArrayConst>(), currentEpoch());
