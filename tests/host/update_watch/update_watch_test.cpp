@@ -1,6 +1,6 @@
 // Host tests for the client's firmware update watch: a press of the USER button looks for a
-// firmware update at once and then once a minute for 30 minutes, in any power state, and applies
-// the first one that it finds. A look stands for the check that loop() makes in that power state
+// firmware update at once, then once a minute for 30 minutes and once more when they are up, in
+// any power state, and applies the first one that it finds. A look stands for the check that loop() makes in that power state
 // (the hourly one, or the daily one in LOW_POWER and CRITICAL_HIBERNATE), which counts its time
 // from it. See README.md.
 #include <cstdio>
@@ -239,21 +239,24 @@ static void testPressLooksAtOnce() {
 }
 
 // With no update, the watch looks once a minute (at the first pass a minute or more after the
-// last look) for 30 minutes from the press, and then ends. The hourly check counts its hour from
-// the watch's last look: it looks an hour after it, and not before.
+// last look) for 30 minutes from the press, then once more in the first pass after them, its last
+// look, and ends. The hourly check counts its hour from the watch's last look: it looks an hour
+// after it, and not before.
 static void testLooksEachMinuteForHalfAnHour() {
   reset("a look a minute for 30 min");
   const uint32_t pressAt = press(300);
   runFor(31UL * 60000UL);
-  CHECK_EQ(gLooks.size(), 30);
+  CHECK_EQ(gLooks.size(), 31);
   if (!gLooks.empty()) CHECK_EQ(gLooks[0], pressAt);
-  for (size_t k = 1; k < gLooks.size(); ++k) {
+  for (size_t k = 1; k + 1 < gLooks.size(); ++k) {
     CHECK(gLooks[k] - gLooks[k - 1] >= 60000UL);
     CHECK(gLooks[k] - gLooks[k - 1] < 60000UL + passMs());
   }
-  if (!gLooks.empty()) {
-    CHECK(gLooks.back() - pressAt < 1800000UL);
-    CHECK(gLooks.back() - pressAt >= 1800000UL - 60000UL - passMs());
+  if (gLooks.size() == 31) {
+    CHECK(gLooks[29] - pressAt < 1800000UL);
+    CHECK(gLooks[29] - pressAt >= 1800000UL - 60000UL - passMs());
+    CHECK(gLooks[30] - pressAt >= 1800000UL);  // the last look, in the first pass after them
+    CHECK(gLooks[30] - pressAt < 1800000UL + passMs());
   }
   CHECK(!gUpdateWatchOn);
   CHECK_EQ(printedTimes("USER button: no firmware update found, update watch ended\n"), 1);
@@ -264,10 +267,10 @@ static void testLooksEachMinuteForHalfAnHour() {
   CHECK_EQ(gLastDfuCheckMillis, lastLook);
   const uint32_t hourAt = lastLook + 3600000UL;
   runFor(hourAt - hostMillis);
-  CHECK_EQ(gLooks.size(), 30);
-  runFor(2UL * 60000UL);
   CHECK_EQ(gLooks.size(), 31);
-  if (gLooks.size() == 31) {
+  runFor(2UL * 60000UL);
+  CHECK_EQ(gLooks.size(), 32);
+  if (gLooks.size() == 32) {
     CHECK(gLooks.back() - lastLook > 3600000UL);
     CHECK(gLooks.back() - lastLook <= 3600000UL + passMs());
   }
@@ -433,7 +436,8 @@ static void testNoLookWhileStaging() {
 }
 
 // A press within 30 s of the last one is not taken: it starts nothing over. A later one starts the
-// watch over, with a look at once, and the watch then ends 30 min after that press.
+// watch over, with a look at once, and the watch then ends 30 min after that press (with its last
+// look, in the first pass after them).
 static void testThrottledPress() {
   reset("throttled press");
   const uint32_t firstAt = press(300);
@@ -457,25 +461,99 @@ static void testThrottledPress() {
   CHECK(!gLooks.empty() && gLooks.back() - firstAt >= 1800000UL);
   runFor(againAt + 1800000UL + 2UL * 60000UL - hostMillis);
   CHECK(!gUpdateWatchOn);
-  CHECK(!gLooks.empty() && gLooks.back() - againAt < 1800000UL);
-  CHECK_EQ(gLooks.size(), looksBefore + 30);
+  CHECK(!gLooks.empty() && gLooks.back() - againAt >= 1800000UL);
+  CHECK(!gLooks.empty() && gLooks.back() - againAt < 1800000UL + passMs());
+  CHECK_EQ(gLooks.size(), looksBefore + 31);
   CHECK_EQ(printedTimes("USER button: no firmware update found, update watch ended\n"), 1);
 }
 
 // The client's clock starts over after 49.7 days: a watch across that still looks once a minute
-// and ends 30 minutes after the press.
+// and ends 30 minutes after the press, with its last look.
 static void testAcrossTheClockWrap() {
   reset("across the clock's wrap", POWER_STATE_NORMAL, 0xFFFFFFFFUL - 90000UL);
   const uint32_t pressAt = press(300);
   runFor(31UL * 60000UL);
   CHECK(hostMillis < pressAt);  // the clock started over
-  CHECK_EQ(gLooks.size(), 30);
-  for (size_t k = 1; k < gLooks.size(); ++k) {
+  CHECK_EQ(gLooks.size(), 31);
+  for (size_t k = 1; k + 1 < gLooks.size(); ++k) {
     CHECK(gLooks[k] - gLooks[k - 1] >= 60000UL);
     CHECK(gLooks[k] - gLooks[k - 1] < 60000UL + passMs());
   }
+  if (!gLooks.empty()) {
+    CHECK(gLooks.back() - pressAt >= 1800000UL);
+    CHECK(gLooks.back() - pressAt < 1800000UL + passMs());
+  }
   CHECK(!gUpdateWatchOn);
   CHECK_EQ(printedTimes("USER button: no firmware update found, update watch ended\n"), 1);
+}
+
+// An update that the Notecard gets ready after the watch's last look a minute apart, and before
+// its 30 minutes are up, is found by the last look that the watch makes when they are up, in the
+// first pass after them: in each power state. (In CRITICAL_HIBERNATE, whose passes are 5 minutes
+// apart, the look before was more than 4.5 minutes earlier.)
+static void testReadyLateInTheWatch() {
+  const PowerState states[] = {POWER_STATE_NORMAL, POWER_STATE_ECO, POWER_STATE_LOW_POWER,
+                               POWER_STATE_CRITICAL_HIBERNATE};
+  const char *names[] = {"ready late in the watch: NORMAL", "ready late in the watch: ECO",
+                         "ready late in the watch: LOW_POWER",
+                         "ready late in the watch: CRITICAL_HIBERNATE"};
+  for (int i = 0; i < 4; ++i) {
+    reset(names[i], states[i]);
+    const uint32_t takenAt = hostMillis + passMs();  // the press's second pass takes it
+    gCard = CARD_DOWNLOADING;
+    gReadyAt = takenAt + UPDATE_WATCH_MS - 20000UL;  // 20 s before the 30 minutes are up
+    gReadyAtSet = true;
+    const uint32_t pressAt = press(passMs() + 1000);
+    CHECK_EQ(pressAt, takenAt);
+    runFor(UPDATE_WATCH_MS + 2UL * passMs());
+    // The look before the last came before the update was ready.
+    CHECK(gLooks.size() >= 2);
+    if (gLooks.size() >= 2) CHECK(static_cast<int32_t>(gReadyAt - gLooks[gLooks.size() - 2]) > 0);
+    CHECK_EQ(gApplies.size(), 1);
+    if (gApplies.size() == 1) {
+      CHECK(gApplies[0] - pressAt >= UPDATE_WATCH_MS);
+      CHECK(gApplies[0] - pressAt < UPDATE_WATCH_MS + passMs());
+    }
+    CHECK(gRestarted);
+    CHECK(!gUpdateWatchOn);
+    CHECK_EQ(printedTimes("update watch ended"), 0);
+  }
+  // In CRITICAL_HIBERNATE, an update ready 26 minutes after the press: the watch looked at 25.
+  reset("ready 26 min after the press: CRITICAL_HIBERNATE", POWER_STATE_CRITICAL_HIBERNATE);
+  const uint32_t takenAt = hostMillis + passMs();
+  gCard = CARD_DOWNLOADING;
+  gReadyAt = takenAt + 26UL * 60000UL;
+  gReadyAtSet = true;
+  const uint32_t pressAt = press(passMs() + 1000);
+  runFor(UPDATE_WATCH_MS + 2UL * passMs());
+  CHECK_EQ(gLooks.size(), 7);  // at 0, 5, 10, 15, 20 and 25 minutes (a pass each), and at 30
+  CHECK_EQ(gApplies.size(), 1);
+  if (gApplies.size() == 1) {
+    CHECK(gApplies[0] - pressAt >= UPDATE_WATCH_MS);
+    CHECK(gApplies[0] - pressAt < UPDATE_WATCH_MS + passMs());
+  }
+  CHECK_EQ(gLastDailyDfuCheckMillis, gApplies.empty() ? 0 : gApplies.back());
+}
+
+// When the Notecard does not answer in the first pass after the watch's 30 minutes are up, the
+// watch ends without its last look, and says so: it does not wait for the Notecard. The hourly
+// check comes an hour after the watch's last look, as before.
+static void testNoLastLookWithoutTheNotecard() {
+  reset("no last look without the Notecard");
+  const uint32_t pressAt = press(300);
+  runFor(pressAt + UPDATE_WATCH_MS - 30000UL - hostMillis);  // to 30 s before the end
+  CHECK_EQ(gLooks.size(), 30);
+  gNotecardAvailable = false;
+  runFor(60000UL);
+  CHECK(!gUpdateWatchOn);
+  CHECK_EQ(gLooks.size(), 30);
+  CHECK_EQ(printedTimes("USER button: update watch ended, no last look (Notecard unavailable)\n"), 1);
+  CHECK_EQ(printedTimes("USER button: no firmware update found, update watch ended\n"), 0);
+  gNotecardAvailable = true;
+  gCard = CARD_READY;
+  runFor(5UL * 60000UL);
+  CHECK_EQ(gLooks.size(), 30);
+  CHECK(gApplies.empty());
 }
 
 int main() {
@@ -490,6 +568,8 @@ int main() {
   testNoLookWhileStaging();
   testThrottledPress();
   testAcrossTheClockWrap();
+  testReadyLateInTheWatch();
+  testNoLastLookWithoutTheNotecard();
   std::printf("update_watch: %d checks, %d failed\n", gChecks, gFailures);
   return gFailures ? 1 : 0;
 }

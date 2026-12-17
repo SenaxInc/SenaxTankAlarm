@@ -1314,11 +1314,12 @@ static bool gServiceWindowActive = false;
 #define SERVICE_WINDOW_DURATION_MS 1800000UL  // 30 minutes
 
 // Firmware update watch, started by a press of the USER button (startUpdateWatch()): loop() looks
-// for a firmware update at once and then once a minute for UPDATE_WATCH_MS, in any power state
-// (runUpdateWatch()), so an update assigned to the client in Notehub is applied as soon as the
+// for a firmware update at once, then once a minute for UPDATE_WATCH_MS and once more when that
+// is up, in any power state (runUpdateWatch(); in CRITICAL_HIBERNATE, whose passes are 5 minutes
+// apart, at each pass), so an update assigned to the client in Notehub is applied as soon as the
 // Notecard has the image, which the press's hub.sync has it fetch, and not at the next hourly
 // check (daily in LOW_POWER and CRITICAL_HIBERNATE). The watch ends at the first update it finds,
-// whether that is applied or not, and when its time is up. (Outside BTN_USER, for loop().)
+// whether that is applied or not, and at its last look. (Outside BTN_USER, for loop().)
 static bool gUpdateWatchOn = false;
 static unsigned long gUpdateWatchStart = 0;     // millis() of the press
 static unsigned long gUpdateWatchLastLook = 0;  // millis() of the last look
@@ -11531,19 +11532,24 @@ static void startUpdateWatch(unsigned long now) {
 // staged, it looks, and applies an update that it finds (enableDfuMode(), which restarts the
 // client once the update is staged and comes back when that fails). The watch ends there either
 // way: a staging that fails is not tried again each minute, and another press tries it again.
+// A look is due a minute after the last one, and once more in the first pass after the watch's
+// time is up, its last look: that one finds an update that the Notecard got ready after the look
+// before, which in CRITICAL_HIBERNATE can be close to 5 minutes before it (the passes there are
+// that far apart, and the watch does not wake the client more often). The watch ends at its last
+// look, and without it when the Notecard does not answer in that pass.
 static void runUpdateWatch(unsigned long now) {
   if (!gUpdateWatchOn) {
     return;
   }
-  if (now - gUpdateWatchStart >= UPDATE_WATCH_MS) {
-    gUpdateWatchOn = false;
-    Serial.println(F("USER button: no firmware update found, update watch ended"));
-    return;
-  }
-  if (now - gUpdateWatchLastLook < UPDATE_WATCH_LOOK_MS) {
+  const bool timeUp = (now - gUpdateWatchStart >= UPDATE_WATCH_MS);
+  if (!timeUp && now - gUpdateWatchLastLook < UPDATE_WATCH_LOOK_MS) {
     return;
   }
   if (gDfuInProgress || !gNotecardAvailable) {
+    if (timeUp) {
+      gUpdateWatchOn = false;
+      Serial.println(F("USER button: update watch ended, no last look (Notecard unavailable)"));
+    }
     return;  // tried again in the next pass
   }
   gUpdateWatchLastLook = now;
@@ -11563,6 +11569,9 @@ static void runUpdateWatch(unsigned long now) {
     Serial.println(F("USER button: applying available firmware update (MCUboot)..."));
     addSerialLog("USER button: applying firmware update");
     enableDfuMode();
+  } else if (timeUp) {
+    gUpdateWatchOn = false;
+    Serial.println(F("USER button: no firmware update found, update watch ended"));
   }
 }
 
