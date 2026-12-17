@@ -307,6 +307,7 @@ static bool gDfuInProgress = false;
 static bool gConfigDirty = false;
 static uint32_t gDfuFirmwareLength = 0;
 static TankAlarmDfuStatus gDfuStatus;
+static bool gServiceWindowActive = false;  // no service window open (dfuRestoreHubMode(), lifted)
 static void persistConfigIfDirty() {
   gConfigDirty = false;
   gDfuOrder += 'c';

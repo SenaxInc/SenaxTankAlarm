@@ -98,7 +98,7 @@ assert s.count('\nstatic unsigned long getPowerStateSleepMs(PowerState state);\n
 for name in ['noteEpochMinute', 'getPowerStateSleepMs', 'solarPollSpacingMs', 'timeSolarPoll', 'panelPollSpacingMs',
              'notePanelStartRead', 'dropPanelStartRead', 'panelEpochAgo', 'notePanelPoll', 'sendPanelAlarm',
              'appendPanelDayToDaily', 'finishPanelDay', 'loadPanelDay', 'panelDayReady', 'savePanelDay',
-             'enableDfuMode']:
+             'dfuRestoreHubMode', 'enableDfuMode']:
     # With the Opta's 32-bit clock where the code compares or subtracts times of millis(): "long"
     # has 32 bits there and 64 on a PC, where a comparison that is wrong on the client would pass.
     if name in ('timeSolarPoll', 'panelPollSpacingMs', 'notePanelStartRead', 'dropPanelStartRead', 'notePanelPoll'):
@@ -110,6 +110,7 @@ for name in ['noteEpochMinute', 'getPowerStateSleepMs', 'solarPollSpacingMs', 't
 for line in ['static bool gDfuUpdateAvailable = false;', 'static char gDfuVersion[32] = {0};',
              'static bool gDfuInProgress = false;', 'static bool gConfigDirty = false;',
              'static uint32_t gDfuFirmwareLength = 0;', 'static TankAlarmDfuStatus gDfuStatus;',
+             'static bool gServiceWindowActive = false;',
              'static void persistConfigIfDirty();', 'static void enableDfuMode();',
              'static bool sendOtaReportNote(const char *st, const char *targetV, const char *reason);',
              '#define DEVICE_ROLE TANKALARM_ROLE_CLIENT']:

@@ -287,6 +287,8 @@ Typical update timeline for a device:
 
 **Total Time:** Typically 60-70 minutes from upload to completion
 
+**Faster at the site (Client firmware after v2.3.0):** press the client's USER button, the button on the front of the Opta. The Notecard syncs at once, and the client looks for a ready update straight away, then once a minute for 30 minutes, and once more when they are up, in any power state (in CRITICAL_HIBERNATE, where the client wakes only every 5 minutes, at each wake). An update that the Notecard already holds is applied at once; one that it still has to download is applied within about a minute of the download finishing (up to 5 minutes in CRITICAL_HIBERNATE), when the download finishes within the 30 minutes. Otherwise the client's regular check applies it: on solar power an hour after the last look in NORMAL and ECO (10 minutes on grid power), but in LOW_POWER and CRITICAL_HIBERNATE, which check once a day, not until a day after the last look, so there press the button again rather than wait. If the update fails to apply, the client does not try it again each minute: press the button again to retry at once, or the regular check tries it as above. A second press within 30 seconds of the last one is ignored. The client reads the button once in each pass of its loop and takes a press that it sees in two passes in a row, so in its power-saving states hold the button down: for about 10 seconds in ECO and about a minute in LOW_POWER (in CRITICAL_HIBERNATE it reads the button only every 5 minutes, so a press there must be held for 5 to 10 minutes). Clients on v2.3.0 and older only sync on a press and still wait for their hourly check.
+
 ### Monitoring Multiple Devices
 
 **Notehub Events View:**
@@ -375,7 +377,7 @@ Firmware Version: 1.1.2
 **Solutions:**
 - Verify cellular connection (check Notehub Events for recent activity)
 - Confirm device UID matches target list
-- Wait for next hourly check, or restart device to trigger immediate check
+- Wait for the next hourly check, or at the site press the Client's USER button (firmware after v2.3.0), which syncs and looks for the update at once and then for 30 minutes (see Update Timeline). A restart does not hurry it: the first check comes one interval after the start, an hour on solar power and 10 minutes on the grid (in LOW_POWER and CRITICAL_HIBERNATE the daily check comes 2 minutes after the start)
 - Check that `DFU_CHECK_INTERVAL_MS` is set correctly (default: 3600000 = 1 hour)
 
 ### Download Fails or Stalls
