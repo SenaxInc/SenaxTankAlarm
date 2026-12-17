@@ -37,13 +37,15 @@ OPTIMIZE := -O2
 # lifting stops the build and names it: these lists then follow the sketch.
 LIFT_DEFINES   := USER_BUTTON_DEBOUNCE_MS USER_BUTTON_SYNC_COOLDOWN_MS UPDATE_WATCH_MS \
                   UPDATE_WATCH_LOOK_MS DAILY_DFU_CHECK_INTERVAL_MS DAILY_DFU_BOOT_GRACE_MS \
-                  POWER_NORMAL_SLEEP_MS POWER_ECO_SLEEP_MS POWER_LOW_SLEEP_MS POWER_CRITICAL_SLEEP_MS
+                  POWER_NORMAL_SLEEP_MS POWER_ECO_SLEEP_MS POWER_LOW_SLEEP_MS POWER_CRITICAL_SLEEP_MS \
+                  SERVICE_WINDOW_DURATION_MS
 LIFT_VARIABLES := notecard gPowerState gNotecardAvailable gLastDfuCheckMillis \
                   gLastDailyDfuCheckMillis gDfuUpdateAvailable gDfuInProgress \
                   gUserButtonInitialized gUserButtonLastState gUserButtonChangeTime \
-                  gUserButtonLastSyncTime gUpdateWatchOn gUpdateWatchStart gUpdateWatchLastLook
+                  gUserButtonLastSyncTime gServiceWindowUntil gServiceWindowActive \
+                  gUpdateWatchOn gUpdateWatchStart gUpdateWatchLastLook
 LIFT_FUNCTIONS := dfuKickWatchdog getPowerStateSleepMs initializeUserButton checkUserButton \
-                  startUpdateWatch runUpdateWatch
+                  startUpdateWatch runUpdateWatch openServiceWindow dfuRestoreHubMode
 CONFIG_DEFINES := SOLAR_INBOUND_INTERVAL_MINUTES
 
 LIFT          := $(SUITE_DIR)/../tools/lift_from_sketch.py

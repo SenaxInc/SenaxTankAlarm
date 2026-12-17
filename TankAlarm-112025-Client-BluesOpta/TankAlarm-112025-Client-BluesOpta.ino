@@ -1319,7 +1319,8 @@ static bool gServiceWindowActive = false;
 // apart, at each pass), so an update assigned to the client in Notehub is applied as soon as the
 // Notecard has the image, which the press's hub.sync has it fetch, and not at the next hourly
 // check (daily in LOW_POWER and CRITICAL_HIBERNATE). The watch ends at the first update it finds,
-// whether that is applied or not, and at its last look. (Outside BTN_USER, for loop().)
+// whether that is applied or not, and at its last look. While it is on, loop()'s hourly and daily
+// checks wait. (Outside BTN_USER, for loop().)
 static bool gUpdateWatchOn = false;
 static unsigned long gUpdateWatchStart = 0;     // millis() of the press
 static unsigned long gUpdateWatchLastLook = 0;  // millis() of the last look
@@ -2665,14 +2666,17 @@ void loop() {
   // ---- Update power conservation state (after polling battery sources) ----
   updatePowerState();
   
-  // The firmware update watch that a press of the USER button starts, in any power state. A look
-  // that it makes counts for the check below that this power state makes (runUpdateWatch()).
+  // The firmware update watch that a press of the USER button starts, in any power state. While
+  // it is on, it alone looks: the hourly and the daily check below wait (a change of power state
+  // between two of its looks would otherwise let the other state's check stage an update, and
+  // the watch try it again at its next look). A look that it makes counts for the check below
+  // that this power state makes (runUpdateWatch()).
   runUpdateWatch(now);
 
   // Periodic firmware update check via Notecard host-pull MCUboot DFU
   // Interval matches inbound poll: 10 min (grid) / 1 hour (solar)
   // Skip in LOW_POWER and CRITICAL — firmware updates are not urgent
-  if (gPowerState <= POWER_STATE_ECO) {
+  if (gPowerState <= POWER_STATE_ECO && !gUpdateWatchOn) {
     unsigned long dfuInterval = gConfig.solarPowered
         ? (unsigned long)SOLAR_INBOUND_INTERVAL_MINUTES * 60000UL  // 1 hour (solar)
         : 600000UL;  // 10 minutes (grid)
@@ -2712,7 +2716,8 @@ void loop() {
   // voltage or power state, force a sync + DFU check and apply any pending update. The device
   // already wakes every POWER_CRITICAL_SLEEP_MS (5 min) even in hibernate, so this needs no RTC
   // alarm — it just runs on a normal loop iteration once the daily interval has elapsed.
-  if (gPowerState > POWER_STATE_ECO) {  // only LOW_POWER / CRITICAL_HIBERNATE (ECO/NORMAL handled above)
+  // It waits while the USER button's update watch is on, which looks in this state too.
+  if (gPowerState > POWER_STATE_ECO && !gUpdateWatchOn) {  // only LOW_POWER / CRITICAL_HIBERNATE (ECO/NORMAL handled above)
     bool dailyDfuDue = (gLastDailyDfuCheckMillis == 0)
         ? (now >= DAILY_DFU_BOOT_GRACE_MS)
         : (now - gLastDailyDfuCheckMillis >= DAILY_DFU_CHECK_INTERVAL_MS);
@@ -5043,6 +5048,15 @@ static void reportOtaOutcome() {
 #endif
 }
 
+// The Notecard hub mode that a staging of a firmware update puts back when it fails
+// (enableDfuMode(), tankalarm_performMcubootUpdate()): continuous on grid power, and on solar
+// power while a service window is open, so that the window keeps its continuous mode until
+// checkServiceWindowExpiry() ends it at its time (a press of the USER button opens one in the
+// pass in which its update watch can stage an update); periodic otherwise.
+static const char *dfuRestoreHubMode() {
+  return (!gConfig.solarPowered || gServiceWindowActive) ? "continuous" : "periodic";
+}
+
 static void enableDfuMode() {
   if (gDfuInProgress) {
     Serial.println(F("DFU already in progress"));
@@ -5068,7 +5082,7 @@ static void enableDfuMode() {
   // after that stands for no time, and starts a run of sun over.
   gPanelWatch.pollsStopped();
 
-  const char *restoreMode = gConfig.solarPowered ? "periodic" : "continuous";
+  const char *restoreMode = dfuRestoreHubMode();
 
   Serial.println(F("========================================"));
   Serial.println(F("MCUboot DFU: Staging update to QSPI..."));
@@ -11554,9 +11568,10 @@ static void runUpdateWatch(unsigned long now) {
   }
   gUpdateWatchLastLook = now;
   // The look stands for the check that loop() makes in this power state, which counts its time
-  // from it: the hourly one in NORMAL and ECO, the daily one in LOW_POWER and CRITICAL_HIBERNATE.
-  // So that check does not look again in this pass (after a staging that failed it would find the
-  // same update and try it a second time), nor while the watch looks.
+  // from it once the watch has ended: the hourly one in NORMAL and ECO, the daily one in LOW_POWER
+  // and CRITICAL_HIBERNATE. So that check does not look again in the pass in which the watch ends
+  // (after a staging that failed it would find the same update and try it a second time). While
+  // the watch is on, loop() holds both checks.
   if (gPowerState <= POWER_STATE_ECO) {
     gLastDfuCheckMillis = now;
   } else {

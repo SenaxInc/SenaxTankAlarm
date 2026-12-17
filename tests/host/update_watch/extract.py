@@ -8,8 +8,9 @@ The enum out file gets the sketch's PowerState enum as it stands. The loop out f
 of loop() that runs the firmware update checks, as the function dfuPass(now): from the line that
 calls runUpdateWatch() to the line before the call of persistConfigIfDirty() that follows it (the
 watch, then the hourly and the daily check). The script also checks what the test goes by: loop()
-reads the USER button (checkUserButton()) before that part, and nothing else calls
-startUpdateWatch() or runUpdateWatch(). Every marker is looked for in the code alone (not in a
+reads the USER button (checkUserButton()) before that part, nothing else calls
+startUpdateWatch() or runUpdateWatch(), and enableDfuMode() hands the staging the hub mode that
+dfuRestoreHubMode() gives, to put back when it fails. Every marker is looked for in the code alone (not in a
 comment or a literal) and must be found exactly once, so a change to the sketch that moves one
 stops the build instead of testing something else.
 
@@ -96,6 +97,14 @@ if not press_fn:
     fail('checkUserButton() not found')
 press_code = code[press_fn.start():block_end(press_fn.start())]
 once(press_code, 'startUpdateWatch(now);', 'checkUserButton()')
+# enableDfuMode() takes the hub mode that it puts back after a staging that fails from
+# dfuRestoreHubMode(), which the test lifts and checks, and hands that to the staging.
+stage_fn = re.search(r'\nstatic void enableDfuMode\(\) \{', code)
+if not stage_fn:
+    fail('enableDfuMode() not found')
+stage_code = code[stage_fn.start():block_end(stage_fn.start())]
+once(stage_code, 'const char *restoreMode = dfuRestoreHubMode();', 'enableDfuMode()')
+once(stage_code, 'notecard, gDfuStatus, restoreMode, DEVICE_ROLE, dfuKickWatchdog);', 'enableDfuMode()')
 calls = [m.start() for m in re.finditer(r'\brunUpdateWatch\s*\(', code)]
 defs = [m.start() for m in re.finditer(r'\bstatic void runUpdateWatch\s*\(', code)]
 if len(defs) != 2 or len(calls) != 3:  # its declaration, its definition and loop()'s call

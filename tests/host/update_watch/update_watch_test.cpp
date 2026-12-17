@@ -24,25 +24,32 @@ struct MbedWatchdogStandIn {
 };
 static MbedWatchdogStandIn mbedWatchdog;
 
-// ---- The Notecard library, as far as the requests go: it keeps their names in order ----
+// ---- The Notecard library, as far as the requests go: it keeps their names in order, and the
+// mode that each hub.set asks for ----
 struct J {
   std::string name;
+  std::string mode;
 };
+static void JAddStringToObject(J *req, const char *key, const char *value) {
+  if (std::string(key) == "mode") req->mode = value;
+}
 class Notecard {
  public:
-  J *newRequest(const char *name) { return new J{name}; }
+  J *newRequest(const char *name) { return new J{name, ""}; }
   bool sendRequest(J *req) {
     requests.push_back(req->name);
+    if (req->name == "hub.set") hubModes.push_back(req->mode);
     delete req;
     return true;
   }
   J *requestAndResponse(J *req) {
     requests.push_back(req->name);
     delete req;
-    return new J{"response"};
+    return new J{"response", ""};
   }
   void deleteResponse(J *rsp) { delete rsp; }
   std::vector<std::string> requests;
+  std::vector<std::string> hubModes;
 };
 
 // ---- The client's configuration, as far as the hourly check goes ----
@@ -55,11 +62,10 @@ static ClientConfig gConfig;
 static void checkForFirmwareUpdate();
 static void enableDfuMode();
 static void addSerialLog(const char *message);
-static void openServiceWindow(unsigned long now);
 
 // The sketch's code, with the Opta's 32-bit unsigned long: its times start over after 49.7 days.
 #define long int
-#include <update_watch_lifted.inc>  // the button, the watch and what they use, from the sketch
+#include <update_watch_lifted.inc>  // the button, the watch, the service window and what they use
 #include <update_watch_loop.inc>    // dfuPass(now): loop()'s firmware update checks, as it has them
 #undef long
 
@@ -73,7 +79,7 @@ static std::vector<uint32_t> gLooks;    // when checkForFirmwareUpdate() was cal
 static std::vector<uint32_t> gApplies;  // when enableDfuMode() was called
 static bool gStagingWorks = true;       // enableDfuMode() stages the update (or fails)
 static bool gRestarted = false;         // it did: the client restarts into the update
-static int gServiceWindows = 0;
+static std::vector<std::string> gRestoreModes;  // the hub mode that each try would put back
 static std::vector<std::string> gSerialLog;
 
 // checkForFirmwareUpdate(), as far as the sketch's sets its flag: an update that the Notecard has
@@ -88,9 +94,12 @@ static void checkForFirmwareUpdate() {
 }
 
 // enableDfuMode(): stages the update and restarts the client into it, or fails, clears the flag
-// and comes back, as the sketch's does.
+// and comes back, as the sketch's does. It keeps the hub mode that the sketch's would put back
+// when the staging fails, which the sketch's takes from dfuRestoreHubMode() as it begins
+// (extract.py checks that).
 static void enableDfuMode() {
   gApplies.push_back(hostMillis);
+  gRestoreModes.push_back(dfuRestoreHubMode());
   if (gStagingWorks) {
     gRestarted = true;
     return;
@@ -99,7 +108,6 @@ static void enableDfuMode() {
 }
 
 static void addSerialLog(const char *message) { gSerialLog.push_back(message); }
-static void openServiceWindow(unsigned long) { ++gServiceWindows; }
 
 static int gChecks = 0;
 static int gFailures = 0;
@@ -199,7 +207,9 @@ static void reset(const char *name, PowerState state = POWER_STATE_NORMAL, uint3
   gApplies.clear();
   gStagingWorks = true;
   gRestarted = false;
-  gServiceWindows = 0;
+  gRestoreModes.clear();
+  gServiceWindowActive = false;
+  gServiceWindowUntil = 0;
   gSerialLog.clear();
   hostButtonDown = false;
   hostButtonMode = -1;
@@ -219,7 +229,9 @@ static void testPressLooksAtOnce() {
   CHECK(gLooks.empty());  // no look without a press
   const uint32_t pressAt = press(300);
   CHECK_EQ(requestsNamed("hub.sync"), 1);
-  CHECK_EQ(gServiceWindows, 1);
+  CHECK(gServiceWindowActive);  // the press opened the service window: continuous mode
+  CHECK_EQ(notecard.hubModes.size(), 1);
+  if (notecard.hubModes.size() == 1) CHECK(notecard.hubModes[0] == "continuous");
   CHECK_EQ(gLooks.size(), 1);
   CHECK_EQ(gApplies.size(), 1);
   if (gLooks.size() == 1) CHECK_EQ(gLooks[0], pressAt);
@@ -231,10 +243,11 @@ static void testPressLooksAtOnce() {
                 "  Looking for a firmware update now and each minute for 30 min\n"
                 "  hub.sync command sent\n"));
   CHECK(printed("USER button: applying available firmware update (MCUboot)...\n"));
-  CHECK_EQ(gSerialLog.size(), 2);
-  if (gSerialLog.size() == 2) {
+  CHECK_EQ(gSerialLog.size(), 3);
+  if (gSerialLog.size() == 3) {
     CHECK(gSerialLog[0] == "USER button hub.sync triggered");
-    CHECK(gSerialLog[1] == "USER button: applying firmware update");
+    CHECK(gSerialLog[1] == "Service window opened (continuous mode)");
+    CHECK(gSerialLog[2] == "USER button: applying firmware update");
   }
 }
 
@@ -556,6 +569,103 @@ static void testNoLastLookWithoutTheNotecard() {
   CHECK(gApplies.empty());
 }
 
+// While the watch is on, it alone looks: the hourly and the daily check wait. Otherwise a change
+// of power state between two of its looks lets the other state's check, when it is due, stage
+// the update, and the watch try it a second time at its next look when the staging failed and
+// the Notecard still has the update. Each way here: the press, then the change of state 30 s
+// later with that state's check due, and the update ready 20 s after the press.
+static void testChecksWaitForTheWatch() {
+  // NORMAL, then LOW_POWER, with no daily check since the start (so it is due there).
+  reset("the checks wait for the watch: NORMAL, then LOW_POWER", POWER_STATE_NORMAL, 10UL * 3600000UL);
+  gLastDailyDfuCheckMillis = 0;
+  gStagingWorks = false;
+  gCard = CARD_DOWNLOADING;
+  const uint32_t takenAt = hostMillis + passMs();
+  gReadyAt = takenAt + 20000UL;
+  gReadyAtSet = true;
+  const uint32_t pressAt = press(300);
+  CHECK_EQ(pressAt, takenAt);
+  CHECK_EQ(gLooks.size(), 1);  // the press's look: not ready yet
+  runFor(pressAt + 30000UL - hostMillis);
+  gPowerState = POWER_STATE_LOW_POWER;
+  runFor(30UL * 60000UL);
+  CHECK_EQ(gApplies.size(), 1);  // one try for the press: the watch's, at its look a minute on
+  if (gApplies.size() == 1) {
+    CHECK(gApplies[0] - pressAt >= 60000UL);
+    CHECK(gApplies[0] - pressAt < 60000UL + passMs());
+    CHECK_EQ(gLastDailyDfuCheckMillis, gApplies[0]);  // that look stands for the daily check
+  }
+  CHECK(!printed("Daily DFU window"));
+  CHECK_EQ(requestsNamed("hub.sync"), 1);  // the press's
+  CHECK(!gUpdateWatchOn);
+
+  // LOW_POWER, then NORMAL, with the hourly check 2 hours late (so it is due there).
+  reset("the checks wait for the watch: LOW_POWER, then NORMAL", POWER_STATE_LOW_POWER, 10UL * 3600000UL);
+  gLastDfuCheckMillis = hostMillis - 2UL * 3600000UL;
+  gStagingWorks = false;
+  gCard = CARD_DOWNLOADING;
+  const uint32_t takenAt2 = hostMillis + passMs();
+  gReadyAt = takenAt2 + 20000UL;
+  gReadyAtSet = true;
+  const uint32_t pressAt2 = press(passMs() + 1000);  // ends at the pass 30 s after the press
+  CHECK_EQ(pressAt2, takenAt2);
+  CHECK_EQ(gLooks.size(), 1);
+  CHECK_EQ(hostMillis - pressAt2, passMs());
+  gPowerState = POWER_STATE_NORMAL;
+  runFor(30UL * 60000UL);
+  CHECK_EQ(gApplies.size(), 1);
+  if (gApplies.size() == 1) {
+    CHECK(gApplies[0] - pressAt2 >= 60000UL);
+    CHECK(gApplies[0] - pressAt2 < 60000UL + passMs());
+    CHECK_EQ(gLastDfuCheckMillis, gApplies[0]);  // that look stands for the hourly check
+  }
+  CHECK(!printed("Auto-DFU: Applying"));
+  CHECK(!gUpdateWatchOn);
+}
+
+// A staging that fails puts back the Notecard hub mode that dfuRestoreHubMode() gives: on a solar
+// client, continuous mode while the service window that a press opens is open, so the window
+// still has the Notecard take what comes in at once until its time is up, and periodic mode
+// otherwise; on grid power, continuous mode.
+static void testFailedStagingKeepsTheServiceWindow() {
+  // Solar, NORMAL: the press opens the window, and the watch's look at once stages the update.
+  reset("failed staging, service window open: solar, NORMAL");
+  gCard = CARD_READY;
+  gStagingWorks = false;
+  press(300);
+  CHECK(gServiceWindowActive);
+  CHECK_EQ(gRestoreModes.size(), 1);
+  if (gRestoreModes.size() == 1) CHECK(gRestoreModes[0] == "continuous");
+  // Solar, NORMAL, no press: the hourly check stages it, with no window open.
+  reset("failed staging, no service window: solar, NORMAL");
+  gCard = CARD_READY;
+  gStagingWorks = false;
+  gLastDfuCheckMillis = hostMillis - 3600000UL - 1UL;
+  runFor(1000);
+  CHECK(!gServiceWindowActive);
+  CHECK_EQ(gRestoreModes.size(), 1);
+  if (gRestoreModes.size() == 1) CHECK(gRestoreModes[0] == "periodic");
+  // Solar, ECO: the press opens no window there.
+  reset("failed staging, no service window: solar, ECO", POWER_STATE_ECO);
+  gCard = CARD_READY;
+  gStagingWorks = false;
+  press(passMs() + 1000);
+  CHECK(printed("  Service window: skipped (power state degraded)\n"));
+  CHECK(!gServiceWindowActive);
+  CHECK_EQ(gRestoreModes.size(), 1);
+  if (gRestoreModes.size() == 1) CHECK(gRestoreModes[0] == "periodic");
+  // Grid power: no window (the Notecard is in continuous mode already), and continuous mode back.
+  reset("failed staging: grid power");
+  gConfig.solarPowered = false;
+  gCard = CARD_READY;
+  gStagingWorks = false;
+  press(300);
+  CHECK(!gServiceWindowActive);
+  CHECK(notecard.hubModes.empty());
+  CHECK_EQ(gRestoreModes.size(), 1);
+  if (gRestoreModes.size() == 1) CHECK(gRestoreModes[0] == "continuous");
+}
+
 int main() {
   testPressLooksAtOnce();
   testLooksEachMinuteForHalfAnHour();
@@ -570,6 +680,8 @@ int main() {
   testAcrossTheClockWrap();
   testReadyLateInTheWatch();
   testNoLastLookWithoutTheNotecard();
+  testChecksWaitForTheWatch();
+  testFailedStagingKeepsTheServiceWindow();
   std::printf("update_watch: %d checks, %d failed\n", gChecks, gFailures);
   return gFailures ? 1 : 0;
 }
