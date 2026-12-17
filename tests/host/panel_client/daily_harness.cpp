@@ -603,7 +603,7 @@ static void testNoMonitors() {
                "\"panel\":{\"seen\":1439,\"sun\":599,\"vMax\":18.4,\"wMax\":39.6,\"wh\":395.7,\"pk\":39.6,"
                "\"prof\":\"9999............................9999999999999999\"}},"
                "\"sig\":{\"bars\":3,\"rssi\":-71,\"rsrp\":-99,\"rsrq\":-11,\"rat\":\"lte\"},\"alarms\":[],\"sensors\":[],"
-               "\"_sv\":1,\"fv\":\"2.2.16\"}");
+               "\"_sv\":1,\"fv\":\"" FIRMWARE_VERSION "\"}");
   }
 }
 
@@ -658,7 +658,7 @@ static void testOneMonitor() {
                "\"prof\":\"9999............................9999999999999999\"}},"
                "\"sig\":{\"bars\":3,\"rssi\":-71,\"rsrp\":-99,\"rsrq\":-11,\"rat\":\"lte\"},\"alarms\":[],"
                "\"sensors\":[{\"n\":\"Tank 1\",\"k\":1,\"ot\":\"tank\",\"st\":\"analog\",\"vt\":2.5,\"lvl\":40,\"cap\":96,\"t\":1796399880}],"
-               "\"_sv\":1,\"fv\":\"2.2.16\"}");
+               "\"_sv\":1,\"fv\":\"" FIRMWARE_VERSION "\"}");
   }
   CHECK_NUM(gPanelWatch.today().seenSec, 0);
   CHECK_NUM(gModbusResets, 1);
@@ -690,7 +690,7 @@ static void testUseInTheReport() {
                "\"prof\":\"9999............................9999999999999999\"}},"
                "\"sig\":{\"bars\":3,\"rssi\":-71,\"rsrp\":-99,\"rsrq\":-11,\"rat\":\"lte\"},\"alarms\":[],"
                "\"sensors\":[{\"n\":\"Tank 1\",\"k\":1,\"ot\":\"tank\",\"st\":\"analog\",\"vt\":2.5,\"lvl\":40,\"cap\":96,\"t\":1796399880}],"
-               "\"_sv\":1,\"fv\":\"2.2.16\"}");
+               "\"_sv\":1,\"fv\":\"" FIRMWARE_VERSION "\"}");
   }
   CHECK_NUM(gPanelWatch.today().seenSec, 0);
   CHECK_NUM(gPanelWatch.today().useSec, 0);
@@ -2800,10 +2800,10 @@ static void testLargestFirstPartFits() {
   CHECK_NUM(countText(largestText, "{\"k\":"), MAX_MONITORS);
   // The profile at its longest, after a comma: 84 characters (testProfileSizes()).
   CHECK_NUM(largestText.size() - withoutProfile(largestText).size(), 1 + 84);
-  // The use adds 15 characters to the 1439 that the longest part had without it (",\"use\":" and
-  // 479999.9).
-  CHECK_NUM(largest, 1454);
-  CHECK_NUM(line.size(), 1466);
+  // The use adds 15 characters to the 1433 that the longest part had without it (",\"use\":" and
+  // 479999.9), beside the firmware's version in "fv" (6 characters in 2.2.16, which made it 1454).
+  CHECK_NUM(largest, 1448 + strlen(FIRMWARE_VERSION));
+  CHECK_NUM(line.size(), 1460 + strlen(FIRMWARE_VERSION));
   // publishNote() takes memory from the heap for a note of PUBLISH_NOTE_BUFFER characters or more.
   CHECK(largest < PUBLISH_NOTE_BUFFER);
   // fgets() reads at most NOTE_REPLAY_LINE_MAX - 1 characters of a line, and a line that does not
@@ -2904,7 +2904,7 @@ static void testReportTriedAgain() {
                "\"sig\":{\"bars\":3,\"rssi\":-71,\"rsrp\":-99,\"rsrq\":-11,\"rat\":\"lte\"},"
                "\"alarms\":[{\"k\":1,\"hi\":true,\"lo\":false}],"
                "\"sensors\":[{\"n\":\"Tank 1\",\"k\":1,\"ot\":\"tank\",\"st\":\"analog\",\"vt\":2.5,\"lvl\":40,\"cap\":96,\"t\":1796399880}],"
-               "\"_sv\":1,\"fv\":\"2.2.16\"}");
+               "\"_sv\":1,\"fv\":\"" FIRMWARE_VERSION "\"}");
   }
   CHECK_NUM(gSchedules, 3);
   CHECK(gNextDailyReportEpoch == 1796403600.0 + 86400.0);  // tomorrow's, not the day after's
