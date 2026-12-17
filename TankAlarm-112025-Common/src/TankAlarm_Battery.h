@@ -18,7 +18,8 @@
  *   with 12V/24V pack scaling
  * - Low / critical / high / recovery alerts (gated to non-MPPT sources so the alert path
  *   does not duplicate solarCharger.alertOnLowBattery)
- * - Per-boot running min/max voltage stats included in the daily report
+ * - The lowest and highest voltage sampled from readings made since the last daily report (until
+ *   the first of them, the last reading before it stands in), in the daily report
  *
  * Hardware Requirements:
  * - SunSaver MPPT + Morningstar MRC-1 (MeterBus to EIA-485 Adapter) for the RS-485 source, OR
@@ -138,10 +139,12 @@ struct BatteryData {
   bool usbPowered;            // Legacy Notecard field — always false on MPPT/Vin sources.
   uint32_t uptimeMinutes;     // Device uptime in minutes (firmware-computed since Fix 11)
   
-  // Historical data: running min/max across the current boot session (no firmware-side
-  // multi-day persistence yet; voltageAvg/analysisHours are reserved and not populated).
-  float voltageMin;           // Minimum voltage observed this boot
-  float voltageMax;           // Maximum voltage observed this boot
+  // Historical data: the lowest and highest voltage sampled from readings made since the last
+  // daily report, which sets both to 0; until the first of them, the last reading before it
+  // stands in (the client's gBatteryDayFresh). No firmware-side multi-day persistence yet;
+  // voltageAvg and analysisHours are reserved and not populated.
+  float voltageMin;           // Lowest voltage sampled from readings made since the last daily report
+  float voltageMax;           // Highest voltage sampled from readings made since the last daily report
   float voltageAvg;           // Reserved — not populated by the current firmware
   uint16_t analysisHours;     // Reserved — not populated by the current firmware
   
@@ -308,8 +311,10 @@ struct SolarOnlyConfig {
 #define SOLAR_ONLY_DEFAULT_REPORT_HOURS        20      // Report if >20h since last
 #define SOLAR_ONLY_DEFAULT_FAILURE_THRESHOLD   10      // 10 consecutive critical readings
 
-// State persistence file for solar-only mode (survives power cycles)
-#define SOLAR_STATE_FILE "/fs/solar_state.json"
+// The state persistence file for solar-only mode (survives power cycles) is named by the client
+// sketch, SOLAR_STATE_FILE, beside the mount it is on. It was named here as
+// "/fs/solar_state.json": on the client "/fs" is the update partition's FAT volume, where a save
+// could not replace the file.
 
 /**
  * Initialize SolarOnlyConfig with defaults.

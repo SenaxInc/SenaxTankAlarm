@@ -29,7 +29,9 @@
 
 #include <Arduino.h>
 #include <Wire.h>
+#include "TankAlarm_FlashSave.h"  // fewer flash erases per save (host-tested in tests/host/flash_save)
 #include <ArduinoJson.h>
+#include "TankAlarm_DailyParts.h"  // S-D08: first part of a multi-part daily report (host-tested in tests/host/daily_parts)
 #include "WarmTierStore.h"  // S-D03: warm-tier daily summary storage (host-tested in tests/host/warm_store)
 #include "NwsTemperature.h"  // outdoor temperature for the VIN chart (host-tested in tests/host/nws_temp)
 #if defined(ARDUINO_OPTA) || defined(ARDUINO_PORTENTA_H7_M7) || defined(ARDUINO_PORTENTA_H7_M4)
@@ -39,6 +41,7 @@
   #include <Ethernet.h>
 #endif
 #include <math.h>
+#include "TankAlarm_CalibrationLog.h"  // one line per calibration log entry (host-tested in tests/host/calibration_log)
 #include <string.h>
 #include <ctype.h>
 #include <time.h>
@@ -52,6 +55,9 @@
 #include <errno.h>
 #include <sys/types.h>
 #include <vector>
+// Each client's solar panel, day by day, from its daily reports and its panel alarms (it needs
+// ArduinoJson, so TankAlarm_Common.h does not include it; host-tested in tests/host/panel_day)
+#include <TankAlarm_PanelDay.h>
 
 #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
   #include "netsocket/NetworkInterface.h"
@@ -112,7 +118,11 @@
 #endif
 
 #ifndef SERVER_HEARTBEAT_INTERVAL_SECONDS
-#define SERVER_HEARTBEAT_INTERVAL_SECONDS 3600UL  // Persist heartbeat once per hour
+// Every 6 hours, not hourly: each save wears the two flash blocks of the /fs folder
+// (TankAlarm_FlashSave.h). The file dates a power loss, so the "Offline for N hours" of
+// the power-loss text can read up to this much too high, and an outage this much
+// shorter than SERVER_DOWN_THRESHOLD_SECONDS can already bring the text.
+#define SERVER_HEARTBEAT_INTERVAL_SECONDS 21600UL
 #endif
 
 #ifndef SERVER_DOWN_THRESHOLD_SECONDS
@@ -148,6 +158,21 @@
 
 #ifndef SENSOR_REGISTRY_PATH
 #define SENSOR_REGISTRY_PATH "/sensor_registry.json"
+#endif
+
+// Each client's solar panel days (see gPanelClients[]): a line of JSON for each client
+// (panelday::writeClientLine()), so that the file is read and written a client at a time. It is
+// kept beside the metadata cache and not in it: that cache is read in one piece and refused
+// when it is over 16 KB, which 20 clients with 14 days each would pass.
+#ifndef PANEL_DAYS_PATH
+#define PANEL_DAYS_PATH "/panel_days.ndjson"
+#endif
+
+// Each client's panel estimate (PanelClient::estimate, panelday::Estimate): a head line with the
+// time of the save, then a line for each client (panelday::writeEstimateLine()). See
+// savePanelEstimatesIfDue().
+#ifndef PANEL_ESTIMATES_PATH
+#define PANEL_ESTIMATES_PATH "/panel_estimates.ndjson"
 #endif
 
 #ifndef CLIENT_METADATA_CACHE_PATH
@@ -191,6 +216,42 @@
 #define REGISTRY_SAVE_INTERVAL_MS 300000UL  // Save every 5 minutes if dirty
 #endif
 
+// Flash wear (TankAlarm_FlashSave.h). The periodic save above still runs every 5 minutes,
+// and still saves at once what must be right after a restart: a new sensor or client, an
+// alarm, a name, a firmware state. When all that changed is readings (levels, voltages,
+// signal, the times of reports), the save waits: for the sensor registry until an hour
+// after its last write, for the client metadata six hours. A restart brings the files
+// back as they were last saved: the reports of the last hour (six for the metadata) may
+// be missing, and each reading has its own, older time until its client reports again.
+// Set both to REGISTRY_SAVE_INTERVAL_MS to save as often as before.
+#ifndef FLASH_REGISTRY_READINGS_SAVE_MS
+#define FLASH_REGISTRY_READINGS_SAVE_MS 3600000UL   // sensor_registry.json: readings at most hourly
+#endif
+#ifndef FLASH_METADATA_READINGS_SAVE_MS
+#define FLASH_METADATA_READINGS_SAVE_MS 21600000UL  // client_metadata.json: readings at most every 6 hours
+#endif
+// A reading waits only while sensor_registry.json is at most this far behind its sensor's
+// last report. A report that comes later than that after the one the file knows of ends a
+// long silence: it is saved within about 5 minutes, as before this change, and does not
+// wait for the hour. checkStaleClients() goes by these times. After a restart that lost
+// such a report it would take the sensor for silent since the report before, alert for
+// its client at 49 hours and remove the sensor at 72 while another of that client is
+// fresh. With this limit the file is never further behind a sensor's last report than
+// this (beyond those 5 minutes), so a restart can make that check act early by this much
+// at most. Sensors that report more often than this are saved as the lines above say.
+#ifndef FLASH_REGISTRY_BEHIND_MAX_SECONDS
+#define FLASH_REGISTRY_BEHIND_MAX_SECONDS 21600UL  // 6 hours
+#endif
+// How often loop() looks at what is waiting to be saved (it hashes the records for that)
+#ifndef FLASH_SAVE_LOOK_MS
+#define FLASH_SAVE_LOOK_MS 30000UL
+#endif
+// After a save that failed, the next try waits this long. A save by .tmp and rename wears
+// the folder's blocks even when it fails, and loop() used to try again at every pass.
+#ifndef FLASH_SAVE_RETRY_MS
+#define FLASH_SAVE_RETRY_MS 300000UL
+#endif
+
 // CONFIG_ACK_INBOX_FILE is defined in TankAlarm_Common.h
 
 #ifndef FTP_PORT_DEFAULT
@@ -209,6 +270,16 @@
 #define FTP_MAX_FILE_BYTES 24576UL
 #endif
 
+// How many times in all a saved configuration that is there and does not read is read (the
+// first read counts), and how long the wait in between is, before the server runs on the
+// defaults (which are then not saved).
+#ifndef CONFIG_LOAD_ATTEMPTS
+#define CONFIG_LOAD_ATTEMPTS 3
+#endif
+#ifndef CONFIG_LOAD_RETRY_MS
+#define CONFIG_LOAD_RETRY_MS 100
+#endif
+
 // Diagnostic switch: when enabled, skip watchdog kicks only inside the
 // ftp-backup critical path to help distinguish watchdog resets from faults.
 #ifndef FTP_BACKUP_DISABLE_WATCHDOG_KICK_DIAG
@@ -217,6 +288,15 @@
 
 #ifndef FTP_BACKUP_MARKER_PATH
 #define FTP_BACKUP_MARKER_PATH "/ftp_backup_marker.txt"
+#endif
+
+// 1 saves the marker at every step the FTPS library reports as well (about 30 more saves
+// for each file of a backup): only to find the step at which a backup hangs and the
+// watchdog restarts the server. As shipped the marker is saved at the backup's own stages
+// and before and after the connection and each file; the library's steps are kept in RAM
+// (the "trace" of /api/ftp-backup-status), which a restart clears.
+#ifndef FTP_MARKER_EVERY_FTPS_PHASE
+#define FTP_MARKER_EVERY_FTPS_PHASE 0
 #endif
 
 // Diagnostic switch: when enabled for FTPS backups, reconnect for each file
@@ -511,6 +591,10 @@ struct SensorRecord {
   // Reminder snooze (v2.2.13): >0 = reminder engine muted for this sensor since this epoch.
   // Set/cleared via /api/alarm/snooze or SMS SNOOZE/UNSNOOZE; auto-reset when the alarm clears.
   double reminderSnoozeEpoch;
+  // Flash wear: lastUpdateEpoch as sensor_registry.json holds it, set at every save of the
+  // registry (flashNoteRamImageSaved). RAM only, and read only once the file has been saved
+  // since the start (sensorRegistryBehind). 0: the file has no time for this record.
+  double fileUpdateEpoch;
 };
 
 // Per-client metadata (VIN voltage, etc.)
@@ -548,7 +632,14 @@ struct ClientMetadata {
   // Last system-level alarm (solar/battery/power) — stored here, not on SensorRecord
   char lastSystemAlarmType[16];  // "solar", "battery", "power", "battery_failure", "solar_sunset", "i2c-error-rate", or ""
   double lastSystemAlarmEpoch;   // When the last system alarm was received
-  double lastSystemSmsEpoch;     // When the last system-alarm SMS was sent (per-client rate limit)
+  double lastSystemSmsEpoch;     // When the last system-alarm text and email went out (per-client limit),
+                                 // but for the solar panel's alarm, which has rules of its own (handleAlarm()):
+  double lastPanelSmsEpoch;      // when its last text and email went out,
+  bool lastPanelSmsDark;         // whether that one was "panel_dark",
+  bool lastPanelAlarmDark;       // whether the newest of its alarms was "panel_dark",
+  uint32_t lastPanelAlarmAt;     // and that one's time (panelday::noteTime(): its "t", else when it reached
+                                 // Notehub). Like lastSystemSmsEpoch, these are kept in RAM only: a restart,
+                                 // or the record giving way to another client's, starts them over.
   // Cellular signal strength (from client daily reports)
   int8_t signalBars;         // 0-4 bars, -1 = unknown
   int16_t signalRssi;        // RSSI in dBm
@@ -567,6 +658,13 @@ struct ClientMetadata {
   // the request as fulfilled once a fresher telemetry note arrives
   // (sensor lastUpdate > updateRequestedEpoch). RAM-only; not persisted.
   double updateRequestedEpoch;
+
+  // When a note of this client's was last taken: a reading, an alarm (a sensor's or the client's
+  // own: solar, battery, power, ...), a daily report, or the registration that a client without
+  // monitors sends at boot and every 6 hours (noteClientHeard()). For the pages, which have no
+  // reading to show such a client by. RAM-only; not persisted: after a restart they go by its last
+  // config ACK until it is heard.
+  double lastHeardEpoch;
 
   // Fix 14 (v2.0.53): Solar/RS-485 telemetry state mirror.
   // ALL fields are RAM-only and NOT persisted — they reflect the client's last
@@ -628,6 +726,42 @@ struct ClientSerialBuffer {
 
 static ClientMetadata gClientMetadata[MAX_CLIENT_METADATA];
 static uint8_t gClientMetadataCount = 0;
+
+// Each client's solar panel, day by day (TankAlarm_PanelDay.h): the figures its daily reports
+// carry (solar.panel) for the last two weeks, and what it last said of its panel alarm. See
+// notePanelDay() and notePanelAlarm(). The table is kept in PANEL_DAYS_PATH, a line for each
+// client, and is not part of the client metadata: what the file holds is taken up at a start
+// whatever the metadata cache then holds, so a start at which that cache was not read, or did
+// not hold a new client yet, loses no panel's days.
+// On the Opta an entry takes 752 bytes, 616 of them its 14 days with their profiles and the site's
+// use (44 bytes a day) and 20 its panel's estimate, and the table of MAX_CLIENT_METADATA (20)
+// entries 15,040 bytes; before the profiles an entry took 240 bytes (12 bytes a day) and the table
+// 4,800. What waits for the file (gPanelWaiting) takes 4,004 bytes, 2,724 before.
+struct PanelClient {
+  char clientUid[48];
+  panelday::ClientPanel panel;  // zeroed, it holds nothing
+  // Its panel's estimate where no figure is entered, never read by what the server tells
+  // (panelday::foldPanel()). Kept in PANEL_ESTIMATES_PATH, not with the panel's days.
+  panelday::Estimate estimate;
+  // When the alert emails that the panel owes were last tried, or one of them was found to wait for
+  // the client's next day (sendOwedPanelAlerts()), by millis(): retryOwedPanelAlerts() tries them
+  // again no sooner than PANEL_ALERT_RETRY_MS after that. 0 for no try since the start, so that the
+  // first comes no sooner than PANEL_ALERT_RETRY_MS after the start. A daily report whose panel day
+  // is taken while the panel owes emails sets it that long before the report, so that they are due
+  // at once (notePanelDay()). In RAM only.
+  unsigned long alertTryMillis;
+};
+static PanelClient gPanelClients[MAX_CLIENT_METADATA];
+static uint8_t gPanelClientCount = 0;
+// The daily reports whose panel days were taken last into the table (takePanelArrival()), by the
+// hashes of their bodies: one that reaches the server again brings no day (handleDaily(),
+// panelday::ReportsTaken), nor does one whose day waits for the file (gPanelWaiting). In RAM only.
+static panelday::ReportsTaken gPanelReportsTaken;
+static_assert(panelday::REPORTS_TAKEN_MAX >= MAX_CLIENT_METADATA,
+              "the reports taken must hold a day of reports, one from each client the server keeps");
+// The days and the alarms that arrive while the file of panel days is still to be taken up, in
+// the order they arrive. See holdPanelArrival() and settlePanelDays().
+static panelday::Arrivals gPanelWaiting;
 
 static ServerSerialBuffer gServerSerial;
 static ClientSerialBuffer gClientSerialBuffers[MAX_CLIENT_SERIAL_LOGS];
@@ -951,6 +1085,13 @@ static FtpResult performFtpRestoreDetailed();
 
 static ServerConfig gConfig;
 static bool gConfigDirty = false;
+// The saved configuration is there and could not be read (ensureConfigLoaded()): the defaults run,
+// and saveConfig() does not save them, or anything changed in them since, over it. Not a change
+// that waits in gConfigDirty, not a first PIN, not the contacts page's report time; a PIN change
+// is refused. One place saves all the same: where someone saves the server's settings
+// (handleServerSettingsPost(), through saveConfigOverUnread()), which puts those settings in its
+// place and lifts this.
+static bool gConfigUnread = false;
 static bool gPendingFtpBackup = false;
 static bool gPaused = false;  // When true, pause Notecard processing for maintenance
 
@@ -1152,6 +1293,7 @@ enum class ConfigDispatchStatus {
   OkWithPurge,        // Success — but older pending configs were purged from outbox
   PayloadTooLarge,
   NotecardFailure,
+  StorageUnread,      // Not taken: the stored configurations or calibrations could not be read
   CachedOnly          // Config saved locally but Notecard unavailable
 };
 
@@ -1372,6 +1514,8 @@ static unsigned long gLastStaleCheckMillis = 0;
 // Wraps tankalarm_posix_write_file_atomic() with counters so the dashboard
 // can show per-boot write activity. Hash-gate skips also tracked so we can
 // see how often the throttle is actually preventing redundant writes.
+// The files of kOneStepSaveFiles are rewritten in one step instead, which
+// wears the flash less (see there).
 //
 // IMPORTANT: All persistent writers in this sketch should call
 // serverWriteFileAtomic() instead of tankalarm_posix_write_file_atomic()
@@ -1386,10 +1530,18 @@ static unsigned long gLastFlashWriteMillis = 0;
 static char gLastFlashWriteFailurePath[64] = "";
 static unsigned long gLastFlashWriteFailureMillis = 0;
 
-// Records one flash write (also used by the warm-tier writers, which stream
-// instead of calling serverWriteFileAtomic). S-D03: the path is copied; callers
-// pass stack buffers that no longer exist when /api/system-status reads it.
-static void serverNoteFlashWrite(const char *path, uint32_t bytes, bool ok) {
+// What wears the chip is not the bytes but how often a save changes its folder: each
+// change erases one of the folder's two flash blocks (TankAlarm_FlashSave.h). Counted
+// here for the saves of the two folders the server writes to, /fs and /fs/history.
+// For a save that failed the count is an estimate (see DIR_UPDATES_ONE_STEP there).
+// Removals and appends change a folder once each and are not counted.
+static volatile uint32_t gFlashDirUpdatesRoot = 0;
+static volatile uint32_t gFlashDirUpdatesHistory = 0;
+
+// Records one flash save and how often it changed its folder. S-D03: the path is
+// copied; callers pass stack buffers that no longer exist when /api/system-status
+// reads it.
+static void serverNoteFlashSave(const char *path, uint32_t bytes, bool ok, uint8_t dirUpdates) {
   if (ok) {
     gFlashWritesSinceBoot++;
     gFlashBytesWrittenSinceBoot += bytes;
@@ -1400,12 +1552,238 @@ static void serverNoteFlashWrite(const char *path, uint32_t bytes, bool ok) {
     strlcpy(gLastFlashWriteFailurePath, path ? path : "", sizeof(gLastFlashWriteFailurePath));
     gLastFlashWriteFailureMillis = millis();
   }
+  if (flashsave::directlyIn(path, "/fs")) {
+    gFlashDirUpdatesRoot += dirUpdates;
+  } else if (flashsave::inFolder(path, "/fs/history")) {
+    gFlashDirUpdatesHistory += dirUpdates;
+  }
+}
+
+// Records one flash write by .tmp and rename (the warm-tier writers, which stream
+// instead of calling serverWriteFileAtomic, report theirs here).
+static void serverNoteFlashWrite(const char *path, uint32_t bytes, bool ok) {
+  serverNoteFlashSave(path, bytes, ok,
+                      ok ? flashsave::DIR_UPDATES_TMP_RENAME : flashsave::DIR_UPDATES_TMP_RENAME_FAILED);
+}
+
+// The files the server saves on its own schedule, without anyone changing a setting:
+// these are rewritten in one step, which changes the folder once where a save by .tmp
+// and rename changes it five times (flashsave::rewriteInPlace). A power loss or a failed
+// write during such a save leaves the old contents whole, as before. After a close that
+// reports an error the file has the old contents or the new ones. Files a person sets
+// (config, contacts, calibration, ...) are not here and are saved as before.
+static const char *const kOneStepSaveFiles[] = {
+  "/fs/server_heartbeat.json",
+  "/fs" SENSOR_REGISTRY_PATH,
+  "/fs" CLIENT_METADATA_CACHE_PATH,
+  "/fs/history/hot_tier.json",
+  "/fs" FTP_BACKUP_MARKER_PATH,
+  "/fs" PANEL_DAYS_PATH,  // at each client's daily report and panel alarm note
+  "/fs" PANEL_ESTIMATES_PATH,  // once a day while clients report (savePanelEstimatesIfDue())
+  nullptr
+};
+
+// What must be right in sensor_registry.json after a restart: which sensors there are,
+// their names and kinds, alarms, the text-message limits and snoozes. The readings (level,
+// mA, volts, the time of the last report, the 24-hour comparison) are left out: when only
+// those changed, the periodic save may wait (FLASH_REGISTRY_READINGS_SAVE_MS), unless a
+// report ended a long silence (sensorRegistryBehind() below). Every field that
+// saveSensorRegistry() saves is read here or is one of those readings: tests/host/flash_save
+// (flash_save_fields_test.cpp) holds the two lists against each other.
+static uint32_t sensorRegistryKeyHash() {
+  flashsave::Hash h;
+  for (uint8_t i = 0; i < gSensorRecordCount; ++i) {
+    const SensorRecord &rec = gSensorRecords[i];
+    if (rec.clientUid[0] == '\0') continue;  // not saved either
+    h.text(rec.clientUid);
+    h.number(rec.sensorIndex);
+    h.number(rec.userNumber);
+    h.text(rec.site);
+    h.text(rec.label);
+    h.text(rec.contents);
+    h.text(rec.objectType);
+    h.text(rec.sensorType);
+    h.text(rec.measurementUnit);
+    h.flag(rec.alarmActive);
+    h.text(rec.alarmType);
+    h.number(rec.firstSeenEpoch);
+    h.number(rec.lastSmsAlertEpoch);
+    h.number(rec.smsAlertsInLastHour);
+    h.number(rec.reminderSnoozeEpoch);
+  }
+  return h.value;
+}
+
+// For the registry's gate: true while the file is more than FLASH_REGISTRY_BEHIND_MAX_SECONDS
+// behind a sensor's last report. The reading that made it so may not wait an hour. The
+// gate asks only once the file has been saved since the start, which is when every
+// record's fileUpdateEpoch was set.
+static bool sensorRegistryBehind() {
+  for (uint8_t i = 0; i < gSensorRecordCount; ++i) {
+    const SensorRecord &rec = gSensorRecords[i];
+    if (rec.clientUid[0] == '\0') continue;  // not saved either
+    if (flashsave::behindBy(rec.lastUpdateEpoch, rec.fileUpdateEpoch, FLASH_REGISTRY_BEHIND_MAX_SECONDS)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// The same for client_metadata.json: which clients there are, their firmware and update
+// state, the last system alarm, a pending removal, where each client is, and whether a
+// voltage and a signal are known at all. The values of those two and their times are the
+// readings (FLASH_METADATA_READINGS_SAVE_MS): the clients' reports bring them again. A
+// location comes only when it is asked for, so one that a restart took back would stay
+// wrong, and a new one does not wait. The time of a location is a reading, and so is its
+// weather grid: a cache that is looked up again when it is missing. The same test holds this
+// list against what saveClientMetadataCache() saves.
+static uint32_t clientMetadataKeyHash() {
+  flashsave::Hash h;
+  for (uint8_t i = 0; i < gClientMetadataCount; ++i) {
+    const ClientMetadata &meta = gClientMetadata[i];
+    if (meta.clientUid[0] == '\0') continue;  // not saved either
+    h.text(meta.clientUid);
+    h.text(meta.firmwareVersion);
+    h.text(meta.expectedFirmwareVersion);
+    h.text(meta.otaState);
+    h.number(meta.otaStateEpoch);
+    h.text(meta.otaDetail);
+    h.number(meta.otaAttempts);
+    h.text(meta.lastSystemAlarmType);
+    h.number(meta.lastSystemAlarmEpoch);
+    h.flag(meta.staleDeletionPending);
+    h.flag(meta.vinVoltage > 0.0f);
+    h.number(meta.latitude);
+    h.number(meta.longitude);
+    h.flag(meta.signalBars >= 0);
+  }
+  return h.value;
+}
+
+static flashsave::SaveGate gRegistrySaveGate;
+static flashsave::SaveGate gMetadataSaveGate;
+static const flashsave::GateTimes kRegistrySaveTimes = {
+  REGISTRY_SAVE_INTERVAL_MS, FLASH_REGISTRY_READINGS_SAVE_MS, REGISTRY_SAVE_INTERVAL_MS, FLASH_SAVE_LOOK_MS
+};
+static const flashsave::GateTimes kMetadataSaveTimes = {
+  REGISTRY_SAVE_INTERVAL_MS, FLASH_METADATA_READINGS_SAVE_MS, REGISTRY_SAVE_INTERVAL_MS, FLASH_SAVE_LOOK_MS
+};
+static flashsave::Retry gHeartbeatSaveRetry;
+static flashsave::Retry gConfigSaveRetry;
+
+// The heartbeat's save and the configuration's are tried again after FLASH_SAVE_RETRY_MS
+// when they failed. True when such a save may be tried now. The time is millis() of this
+// moment and not loop()'s `now`, which is read before the Notecard poll.
+static bool flashSaveTryDue(flashsave::Retry &retry) {
+  return flashsave::retryDue(retry, (uint32_t)millis(), FLASH_SAVE_RETRY_MS);
+}
+
+// Takes the outcome of that try and hands it back, so that it can stand in a condition:
+//   if (flashSaveTryDue(retry) && flashSaveTried(retry, save())) { ...saved... }
+// The save is an argument of this call, so it has returned when millis() is read here,
+// and the wait counts from its return. Counted from loop()'s `now`, the wait was short by
+// what the pass had done since (the poll, the other saves) and by the save itself.
+static bool flashSaveTried(flashsave::Retry &retry, bool ok) {
+  return flashsave::retryResult(retry, ok, (uint32_t)millis());
+}
+
+// saveConfig() calls this when it has saved. loop() is not the only one that saves the
+// configuration: the settings page, the step before an FTP backup, a first login and a new
+// time for the daily report save at once. Whoever saved, the wait after a failed try of
+// loop()'s is over. Kept by loop()'s own tries alone, the wait outlived such a save: a
+// change made after it (a new PIN, which the page is told is updated) stayed unsaved for
+// the rest of FLASH_SAVE_RETRY_MS, and a restart in that time brought the old PIN back.
+// A save from elsewhere that fails changes nothing here: the wait counts from loop()'s try.
+static void flashConfigSaveWorked() {
+  gConfigSaveRetry = flashsave::Retry();
+}
+
+// For loop(), right before its periodic saves: true when the save of the sensor registry
+// should wait, with gSensorRegistryDirty lowered for the periodic block. loop() raises
+// the flag again right after the block. The time is millis() of this moment and not
+// loop()'s `now`: a handler may have saved the file since loop() read the clock, and the
+// wait counts from that save (flashNoteRamImageSaved). A report that ends a long silence
+// does not wait for the hour (sensorRegistryBehind).
+static bool flashHoldRegistrySave() {
+  return flashsave::holdFlag(gRegistrySaveGate, gSensorRegistryDirty, (uint32_t)millis(), sensorRegistryKeyHash,
+                             kRegistrySaveTimes, sensorRegistryBehind);
+}
+
+// The same for the client metadata and gClientMetadataDirty.
+static bool flashHoldMetadataSave() {
+  return flashsave::holdFlag(gMetadataSaveGate, gClientMetadataDirty, (uint32_t)millis(), clientMetadataKeyHash,
+                             kMetadataSaveTimes);
+}
+
+// For checkStaleClients(): true when the periodic save of the client metadata would go
+// ahead now if it were its turn. The flag is up and the gate does not make the save wait:
+// something that must be right after a restart is unsaved, or readings have waited their
+// time. The flag is left as it is.
+static bool flashMetadataSaveDue() {
+  return gClientMetadataDirty &&
+         !flashsave::gateHolds(gMetadataSaveGate, true, (uint32_t)millis(), clientMetadataKeyHash, kMetadataSaveTimes);
 }
 
 static inline bool serverWriteFileAtomic(const char *path, const char *data, size_t len) {
-  bool ok = tankalarm_posix_write_file_atomic(path, data, len);
-  serverNoteFlashWrite(path, (uint32_t)len, ok);
+  bool ok = false;
+  uint8_t dirUpdates = 0;
+  flashsave::Result oneStep = flashsave::NOT_THERE;
+  if (flashsave::inList(path, kOneStepSaveFiles)) {
+    oneStep = flashsave::rewriteInPlace(path, data, len);
+  }
+  if (oneStep == flashsave::NOT_THERE) {
+    // Not one of the list, or its first save: by .tmp and rename
+    ok = tankalarm_posix_write_file_atomic(path, data, len);
+    dirUpdates = ok ? flashsave::DIR_UPDATES_TMP_RENAME : flashsave::DIR_UPDATES_TMP_RENAME_FAILED;
+  } else {
+    ok = (oneStep == flashsave::SAVED);
+    dirUpdates = flashsave::dirUpdatesOneStep(oneStep);
+    if (!ok) {
+      // After a failed open or write the file keeps what it had. A close that reports an
+      // error may have put the new contents in place all the same (flashsave::UNSURE).
+      Serial.print(oneStep == flashsave::UNSURE
+                     ? F("Flash save failed at the close, the file has its old or its new contents: ")
+                     : F("Flash save failed, the file keeps what it had: "));
+      Serial.println(path);
+    }
+  }
+  serverNoteFlashSave(path, (uint32_t)len, ok, dirUpdates);
+  if (ok || oneStep == flashsave::UNSURE) {
+    // Whoever wrote one of the two files, an FTP restore for one: what it now holds is
+    // not taken as known, so its next periodic save does not wait. The saves of what is
+    // in RAM say more right after this (flashNoteRamImageSaved). After a close that
+    // failed it is not known either.
+    if (strcmp(path, "/fs" SENSOR_REGISTRY_PATH) == 0) {
+      gRegistrySaveGate = flashsave::SaveGate();
+    } else if (strcmp(path, "/fs" CLIENT_METADATA_CACHE_PATH) == 0) {
+      gMetadataSaveGate = flashsave::SaveGate();
+    }
+  }
   return ok;
+}
+
+// saveSensorRegistry() and saveClientMetadataCache() save through posix_write_file(),
+// which calls this after a save that worked: the file holds what is in RAM, and the wait
+// of its periodic save counts from here. Nothing of that file is unsaved now, so its dirty
+// flag goes down here, whoever saved. A save made at once (a snooze, the expected firmware
+// version) used to leave the flag up: a wait began with nothing to wait for, and the
+// periodic save wrote the same contents once more when it ended. For the registry, every
+// record also notes the time of its last report as the file now has it.
+static void flashNoteRamImageSaved(const char *path) {
+  if (path == nullptr) {
+    return;
+  }
+  const uint32_t nowMs = (uint32_t)millis();
+  if (strcmp(path, "/fs" SENSOR_REGISTRY_PATH) == 0) {
+    for (uint8_t i = 0; i < gSensorRecordCount; ++i) {
+      gSensorRecords[i].fileUpdateEpoch = gSensorRecords[i].lastUpdateEpoch;
+    }
+    flashsave::gateSaved(gRegistrySaveGate, sensorRegistryKeyHash(), nowMs);
+    gSensorRegistryDirty = false;
+  } else if (strcmp(path, "/fs" CLIENT_METADATA_CACHE_PATH) == 0) {
+    flashsave::gateSaved(gMetadataSaveGate, clientMetadataKeyHash(), nowMs);
+    gClientMetadataDirty = false;
+  }
 }
 
 // FNV-1a 32-bit hash. Used to gate periodic full-file rewrites: if the
@@ -1421,8 +1799,82 @@ static inline uint32_t fnv1a32(const char *data, size_t len) {
   return h;
 }
 
-// Last-saved hashes for hash-gated writers. 0 means "no prior save".
+// Last-saved hashes for hash-gated writers. 0 means "no prior save", and also that the
+// last save failed: the file may hold its text or the one before.
 static uint32_t gHotTierLastHash = 0;
+
+// The file of panel days (PANEL_DAYS_PATH) holds something that changed since its last write
+// that worked. See savePanelDaysIfDirty().
+static bool gPanelDaysDirty = false;
+static unsigned long gPanelDaysTryMillis = 0;  // when it was last written or tried
+#define PANEL_DAYS_RETRY_MS 300000UL           // after a write that failed
+// The file of panel days is taken up: its lines are in gPanelClients[], or there is nothing to
+// take. Until then the file is not written, as the table may lack what it holds, and what
+// arrives of the panels waits (gPanelWaiting). A file that could not be read whole for a reason
+// that may pass is tried PANEL_DAYS_LOAD_TRIES times, at the start and then every
+// PANEL_DAYS_RETRY_MS. See loadPanelDays().
+static bool gPanelDaysTaken = false;
+static uint8_t gPanelDaysLoadTries = 0;         // tries so far that could not read the file whole
+static unsigned long gPanelDaysLoadMillis = 0;  // when it was last tried
+#define PANEL_DAYS_LOAD_TRIES 6
+// Reports that waited for the file of panel days were dropped, as more waited than gPanelWaiting
+// holds, and the table lacks them: no panel of a full table gives way to a day that ends by
+// this time (UTC seconds; 0 when none was dropped). In RAM only. See settlePanelDays().
+static uint32_t gPanelDaysLackUntil = 0;
+// The file of panel estimates (PANEL_ESTIMATES_PATH). See savePanelEstimatesIfDue() and
+// loadPanelEstimates(), which mirror the panel days' and use their two constants.
+static bool gPanelEstimatesDirty = false;         // a record changed since the last write that worked
+static bool gPanelEstimatesFailed = false;        // the last write failed: try again, whatever the time
+static bool gPanelEstimatesSaveSoon = false;      // a removal, a restore or a change of the number
+                                                  // of panels asks for a write soon
+static bool gPanelEstimatesTaken = false;         // the file was read, found absent or given up
+static bool gPanelEstimatesRestored = false;      // a restore wrote the file (performFtpRestoreDetailed())
+static uint8_t gPanelEstimatesLoadTries = 0;      // tries so far that could not read the file whole
+static unsigned long gPanelEstimatesLoadMillis = 0;  // when it was last tried
+static unsigned long gPanelEstimatesTryMillis = 0;   // when it was last written or tried
+static uint32_t gPanelEstimatesFileT = 0;         // the head time of the file on flash, UTC seconds; 0: none
+static bool gPanelEstimateInputsRefused = false;  // a client's settings could not be read (no memory,
+                                                  // or the saved ones unread) ...
+static unsigned long gPanelEstimateInputsRefusedMillis = 0;  // ... at this time
+// Clients removed while the file of panel estimates is still to be taken up (removePanelClient()):
+// the file is not written before then, and it may hold a line of such a client. The read that takes
+// it up drops those lines (readPanelEstimates()), whatever the table holds of the client by then (an
+// entry that a daily report made since the removal, or one made for its settings where they were
+// unread at the removal, which removeClientData() then cannot remove, and read since), and the write
+// that follows leaves them out. Emptied once the file is settled (settlePanelEstimates()): from then
+// on a removal takes its client's line out at the next write. With more removals than it holds, the
+// oldest gives way (said on the serial line and in the server log), and its client's line can come
+// back as before. In RAM only: a restart in between forgets it, and the read after the restart drops
+// the line only of a client with neither an entry nor settings.
+static const uint8_t PANEL_ESTIMATES_GONE_MAX = MAX_CLIENT_METADATA;
+static char gPanelEstimatesGone[PANEL_ESTIMATES_GONE_MAX][panelday::CLIENT_ID_MAX + 1];
+static uint8_t gPanelEstimatesGoneCount = 0;
+// An alert email about a panel goes out from loop(), once the daily report that owes it is handled
+// (notePanelDay()). One that was not sent (the Notecard did not take it, the contacts file did not
+// open or read or does not parse, memory ran short, or the server has no device UID yet for its
+// id) is owed, and is tried again no sooner than this long after the last try of its client's
+// emails (PanelClient::alertTryMillis), or once the next daily report of its client whose panel
+// day the server takes in as it arrives is handled. A pass of those tries that cannot send one
+// stops there, and no pass follows for this long after it: gPanelAlertRefused, since
+// gPanelAlertRefusedMillis. See retryOwedPanelAlerts().
+#define PANEL_ALERT_RETRY_MS 300000UL
+// The kinds of alert email that a panel can owe: dropping out, weak, too small, shaded, a battery
+// too big for the panel, a panel that barely keeps up with the site's use, and a battery of few
+// days of that use (kPanelAlertOwed[], sendOwedPanelAlerts()).
+#define PANEL_ALERT_KINDS 7U
+static bool gPanelAlertRefused = false;
+static unsigned long gPanelAlertRefusedMillis = 0;
+// The email that retryOwedPanelAlerts() begins with: of the client gPanelAlertFirst in
+// gPanelClients[], the kind gPanelAlertFirstKind (0 to PANEL_ALERT_KINDS - 1, as in
+// kPanelAlertOwed[]). It is the one after the last email that a pass could not send, in the order
+// that the passes take them: the clients in the order of the table, and a client's emails in the
+// order of their kinds. A removal of a client before it moves it down with that client
+// (removePanelClient()). Where there is no email after that one (it was the last kind of the
+// table's last client), or its client was removed and was the table's last, the turn is one past
+// the end of the table, with the kind 0, which a pass takes modulo the count: the pass begins with
+// the first client, or with one that the table takes in at its end before then.
+static uint8_t gPanelAlertFirst = 0;
+static uint8_t gPanelAlertFirstKind = 0;
 
 // POSIX file helpers - use tankalarm_ prefixed versions from shared library
 // Keep posix_write_file and posix_read_file locally as they have custom implementations
@@ -1435,12 +1887,19 @@ static inline void posix_log_error(const char *op, const char *path) { tankalarm
 // to prevent data loss on power failure during save operations. Routed through
 // serverWriteFileAtomic() so writes are counted in /api/system-status.
 static bool posix_write_file(const char *path, const char *data, size_t len) {
-  return serverWriteFileAtomic(path, data, len);
+  // saveSensorRegistry(), saveClientMetadataCache(), savePanelDays() and savePanelEstimates()
+  // save here. Their files are of kOneStepSaveFiles: after their first save they are rewritten
+  // in one step, which keeps the old contents through a power failure just as the write to a
+  // .tmp and rename does.
+  const bool ok = serverWriteFileAtomic(path, data, len);
+  if (ok) flashNoteRamImageSaved(path);
+  return ok;
 }
 
-// POSIX-compliant safe file read with error handling
+// POSIX-compliant safe file read with error handling. A file left only in its .tmp is read from
+// there (tankalarm_posix_fopen_saved()).
 static ssize_t posix_read_file(const char *path, char *buffer, size_t bufSize) {
-  FILE *fp = fopen(path, "r");
+  FILE *fp = tankalarm_posix_fopen_saved(path, "r");
   if (!fp) {
     posix_log_error("fopen", path);
     return -1;
@@ -1470,7 +1929,115 @@ static ssize_t posix_read_file(const char *path, char *buffer, size_t bufSize) {
   buffer[bytesRead] = '\0';
   return (ssize_t)bytesRead;
 }
+
+// After an fopen() to read that failed with `openErrno`: true when the file is not there
+// (ENOENT, as fopen() said or, when it did not say that, as stat() says). False when the file is
+// there, or that cannot be told (an I/O error, no memory for the stream): whoever takes that for
+// "no file" reads nothing where there is something, and may write a new file over it.
+static bool posix_no_such_file(const char *path, int openErrno) {
+  if (openErrno == ENOENT) {
+    return true;
+  }
+  struct stat st;
+  errno = 0;
+  return stat(path, &st) != 0 && errno == ENOENT;
+}
 #endif
+
+// ----------------------------------------------------------------------------
+// Stored files that a failed read must not cost (TankAlarm_StoredFile.h)
+// ----------------------------------------------------------------------------
+// A file that is there and was not read whole is never written over. Each file
+// below has one state, set by its loader: none (nothing was saved), read,
+// unread (there, and not read this time) or damaged (read whole, of no use).
+//
+//  - What the clients fill again by themselves (sensor registry, client
+//    metadata, hot tier): the load is tried TANKALARM_STORED_LOAD_ATTEMPTS
+//    times at the start. A file that is still unread is moved aside to
+//    <name>.unread by the first save, which starts a new file. While it cannot
+//    be moved, nothing is saved. The panel days and the panel estimates are of
+//    this kind too, with tries of their own: PANEL_DAYS_LOAD_TRIES,
+//    PANEL_DAYS_RETRY_MS apart, with no save in between (loadPanelDays(),
+//    loadPanelEstimates()).
+//  - What a person set (contacts, client configurations, calibration data,
+//    history settings): nothing is saved while the file is unread. The load is
+//    tried again once a minute, and a person's request is answered with 503
+//    until it has worked.
+//  - A damaged file of either kind is moved aside to <name>.bad before the
+//    first save.
+//  - Once a move aside failed, nothing is saved to that file until a restart
+//    (gStoreMoveFailed): the failed rename may have hidden the file from every
+//    look, and a file saved under its name would not be found by it.
+//
+// maxBytes is one number for the loader and the saver: a saver does not write
+// a text that the loader would refuse. 0: the file is read line by line.
+enum ServerStoreId : uint8_t {
+  STORE_REGISTRY = 0,
+  STORE_METADATA,
+  STORE_HOT_TIER,
+  STORE_HISTORY_SETTINGS,
+  STORE_CLIENT_CONFIGS,
+  STORE_CALIBRATION,
+  STORE_CONTACTS,
+  STORE_PANEL_DAYS,
+  STORE_PANEL_ESTIMATES,
+  STORE_COUNT
+};
+
+struct ServerStoreDef {
+  const char *path;
+  const char *name;    // for the log
+  uint32_t maxBytes;
+  bool refilled;       // true: the clients fill it again. false: a person set it.
+};
+
+static const ServerStoreDef kServerStores[STORE_COUNT] = {
+  { "/fs" SENSOR_REGISTRY_PATH,       "sensor registry",       32768UL, true  },
+  { "/fs" CLIENT_METADATA_CACHE_PATH, "client metadata",       16384UL, true  },
+  { "/fs/history/hot_tier.json",      "hot tier history",      65536UL, true  },
+  { "/fs/history_settings.json",      "history settings",      MAX_HISTORY_SETTINGS_FILE_SIZE, false },
+  { "/fs" CLIENT_CONFIG_CACHE_PATH,   "client configurations", 0UL,     false },
+  { "/fs/calibration_data.txt",       "calibration data",      0UL,     false },
+  { "/fs" CONTACTS_CONFIG_PATH,       "contacts",              32768UL, false },
+  { "/fs" PANEL_DAYS_PATH,            "panel days",            0UL,     true  },
+  { "/fs" PANEL_ESTIMATES_PATH,       "panel estimates",       0UL,     true  }
+};
+
+// What each file's load found (TANKALARM_STORED_NONE until it has run).
+static TankAlarmStored gStored[STORE_COUNT];
+// A move aside of the file failed: nothing is saved to it until a restart (storeMaySave()).
+static bool gStoreMoveFailed[STORE_COUNT];
+// When a load of an unread file was last tried again (storeUsable()).
+static unsigned long gStoreRetryMillis[STORE_COUNT];
+static bool gStoreRetried[STORE_COUNT];
+#define STORE_RETRY_INTERVAL_MS 60000UL
+
+// What storeContactsConfig() did with a contacts document.
+#define CONTACTS_NOT_KEPT  0   // neither written nor kept in memory
+#define CONTACTS_IN_MEMORY 1   // kept in memory; the write to flash failed
+#define CONTACTS_WRITTEN   2   // written to flash
+
+// What setSmsOptOut() and setEmailOptOut() answer.
+#define OPTOUT_NO_CHANGE    0  // the list was already as asked
+#define OPTOUT_CHANGED      1  // the list changed
+#define OPTOUT_NOT_RECORDED 2  // the stored contacts were not read, or the change could not be kept
+
+// A STOP or START that arrived while the stored contacts could not be read. It is not built
+// into an empty contact list and saved over the file: it waits here, counts as the newest
+// word on its number or address (isSmsOptedOut(), isEmailOptedOut()), and is written once
+// the contacts read (applyHeldContactChanges(), once a minute). Lost at a restart.
+#define MAX_HELD_OPTOUTS 8
+struct HeldOptOut {
+  char value[64];   // phone number or e-mail address; no entry of the opt-out lists is longer
+  bool email;
+  bool optedOut;
+};
+static HeldOptOut gHeldOptOuts[MAX_HELD_OPTOUTS];
+static uint8_t gHeldOptOutCount = 0;
+// The newest contact list a viewer sent while the stored contacts could not be read (the
+// note's body), and the note's time. Applied once the contacts read.
+static String gHeldViewerContacts;
+static double gHeldViewerContactsEpoch = 0.0;
 
 // Wrapper for shared library roundTo function
 static inline float roundTo(float val, int decimals) { return tankalarm_roundTo(val, decimals); }
@@ -1952,8 +2519,8 @@ funct)HTML" R"HTML(ion removeSmsRecipient(recipientId){state.serverSmsRecipients
 funct)HTML" R"HTML(ion removeDailyRecipient(recipientId){state.dailyReportRecipients=state.dailyReportRecipients.filter(r=>r!==recipientId);renderDailyRecipients();saveContactsData();}
 funct)HTML" R"HTML(ion openContactSelectModal(mode){state.contactSelectMode=mode;const dropdown=mode==='sms'?els.contactSelectDropdown:els.dailyRecipientDropdown;dropdown.innerHTML='<option value="">Choose a contact...</option>';const existingRecipients=mode==='sms'?state.serverSmsRecipients:state.dailyReportRecipients;const filterField=mode==='sms'?'phone':'email';state.contacts.forEach(contact=>{if(contact[filterField]&&!existingRecipients.includes(contact.id)){const option=document.createElement('option');option.value=contact.id;option.textContent=`${contact.name} (${contact[filterField]})`;dropdown.appendChild(option);}});if(mode==='sms'){if(dropdown.options.length===1){showToast('No contacts with phone numbers available',true);return;}els.contactSelectTitle.textContent='Add SMS Recipient';els.contactSelectModal.classList.remove('hidden');}else{const dailyControls=getEl('dailyRecipientControls');const addNewLink=getEl('addNewContactLink');if(dropdown.options.length===1){if(dailyControls)dailyControls.style.display='none';if(addNewLink)addNewLink.style.display='inline-block';}else{if(dailyControls)dailyControls.style.display='flex';if(addNewLink)addNewLink.style.display='none';}}}
 window.closeContactSelectModal=funct)HTML" R"HTML(ion(){els.contactSelectModal.classList.add('hidden');state.contactSelectMode=null;};els.contactSelectForm.addEventListener('submit',(e)=>{e.preventDefault();const contactId=els.contactSelectDropdown.value;if(!contactId){showToast('Please select a contact',true);return;}if(state.contactSelectMode==='sms'){if(!state.serverSmsRecipients.includes(contactId)){state.serverSmsRecipients.push(contactId);renderSmsRecipients();saveContactsData();}}closeContactSelectModal();});els.addSmsRecipientBtn.addEventListener('click',()=>openContactSelectModal('sms'));const _tsb=document.getElementById('testSmsBtn');if(_tsb){_tsb.addEventListener('click',async()=>{_tsb.disabled=true;try{const r=await fetch('/api/sms/test',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});const d=await r.json();if(r.ok&&d.success){showToast('Test SMS queued to '+d.recipients+' recipient(s)');}else{showToast(d.message||'Test SMS failed',true);}}catch(e){showToast('Test SMS failed: '+e.message,true);}finally{_tsb.disabled=false;}});}const _teb=document.getElementById('testEmailBtn');if(_teb){_teb.addEventListener('click',async()=>{_teb.disabled=true;try{const r=await fetch('/api/email/test',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});const d=await r.json();if(r.ok&&d.success){showToast('Test email queued to '+d.recipients+' recipient(s)');}else{showToast(d.message||'Test email failed',true);}}catch(e){showToast('Test email failed: '+e.message,true);}finally{_teb.disabled=false;}});}if(els.addSelectedDailyRecipient){els.addSelectedDailyRecipient.addEventListener('click',()=>{const contactId=els.dailyRecipientDropdown.value;if(!contactId){showToast('Please select a contact',true);return;}if(!state.dailyReportRecipients.includes(contactId)){state.dailyReportRecipients.push(contactId);renderDailyRecipients();openContactSelectModal('daily');saveContactsData();}});})HTML"
-R"HTML(async funct)HTML" R"HTML(ion loadContactsData(){try{const res=await fetch('/api/contacts');if(!res.ok)throw new Error('Failed to load contacts');const data=await res.json();state.contacts=data.contacts||[];state.serverSmsRecipients=data.serverSmsRecipients||[];state.dailyReportRecipients=data.dailyReportRecipients||[];renderSmsRecipients();renderDailyRecipients();}catch(err){console.error('Failed to load contacts:',err);}}
-async funct)HTML" R"HTML(ion saveContactsData(){try{const res=await fetch('/api/contacts',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({contacts:state.contacts,serverSmsRecipients:state.serverSmsRecipients,dailyReportRecipients:state.dailyReportRecipients})});if(!res.ok)throw new Error('Failed to save contacts');let d=null;try{d=await res.json();}catch(_){}if(d&&d.saved===false){showToast('Recipients updated in memory only: writing to flash failed, so they will be lost at the next reboot',true);}else{showToast('Recipients updated');}}catch(err){showToast('Failed to save: '+err.message,true);}}
+R"HTML(async funct)HTML" R"HTML(ion loadContactsData(){try{const res=await fetch('/api/contacts');if(!res.ok){let m='Failed to load contacts';try{const e=await res.json();if(e&&e.error)m=e.error;}catch(_){}throw new Error(m);}const data=await res.json();state.contactsLoaded=true;state.contacts=data.contacts||[];state.serverSmsRecipients=data.serverSmsRecipients||[];state.dailyReportRecipients=data.dailyReportRecipients||[];renderSmsRecipients();renderDailyRecipients();}catch(err){console.error('Failed to load contacts:',err);showToast('Contacts not loaded: '+err.message,true);}}
+async funct)HTML" R"HTML(ion saveContactsData(){if(!state.contactsLoaded){showToast('The contacts were not loaded, so nothing was saved. Reload the page and try again.',true);return;}try{const res=await fetch('/api/contacts',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({contacts:state.contacts,serverSmsRecipients:state.serverSmsRecipients,dailyReportRecipients:state.dailyReportRecipients})});if(!res.ok){let m='Failed to save contacts';try{const e=await res.json();if(e&&e.error)m=e.error;}catch(_){}throw new Error(m);}let d=null;try{d=await res.json();}catch(_){}if(d&&d.saved===false){showToast('Recipients updated in memory only: writing to flash failed, so they will be lost at the next reboot',true);}else{showToast('Recipients updated');}}catch(err){showToast('Failed to save: '+err.message,true);}}
 async funct)HTML" R"HTML(ion loadSettings(){if(els.pinStatus){els.pinStatus.textContent='Loading...';els.pinStatus.style.color='var(--muted)';}try{const res=await fetch('/api/clients?summary=1');if(!res.ok)throw new Error('Server returned '+res.status);const data=await res.json();const s=(data&&data.srv)||{};const hour=typeof s.dh==='number'?s.dh:5;const minute=typeof s.dm==='number'?s.dm:0;const timeStr=String(hour).padStart(2,'0')+':'+String(minute).padStart(2,'0');state.pinConfigured=!!s.pc;state.paused=!!s.ps;updatePinButton();renderPauseButtons();if(els.productUid)els.productUid.value=s.pu||'';if(els.githubRouteAlias)els.githubRouteAlias.value=s.gra||'';if(els.serverDownSmsToggle)els.serverDownSmsToggle.checked=s.sds!==false;if(els.dailyEmailTime)els.dailyEmailTime.value=timeStr;const ftp=s.ftp||{};if(els.ftpEnabled)els.ftpEnabled.checked=!!ftp.enabled;if(els.ftpPassive)els.ftpPassive.checked=ftp.passive!==false;if(els.ftpsEnabled)els.ftpsEnabled.checked=!!ftp.ftpsEnabled;if(els.ftpsTrustMode)els.ftpsTrustMode.value=String(typeof ftp.ftpsTrustMode==='number'?ftp.ftpsTrustMode:0);if(els.ftpsFingerprint)els.ftpsFingerprint.value=ftp.ftpsFingerprint||'';if(els.ftpsTlsServerName)els.ftpsTlsServerName.value=ftp.ftpsTlsServerName||'';if(els.ftpBackupOnChange)els.ftpBackupOnChange.checked=!!ftp.backupOnChange;if(els.ftpRestoreOnBoot)els.ftpRestoreOnBoot.checked=!!ftp.restoreOnBoot;if(els.ftpArchiveEnabled)els.ftpArchiveEnabled.checked=ftp.archiveHistory!==false;if(els.ftpHost)els.ftpHost.value=ftp.host||'';if(els.ftpPort)els.ftpPort.value=ftp.port||21;if(els.ftpUser)els.ftpUser.value=ftp.user||'';if(els.ftpPath)els.ftpPath.value=ftp.path||'/tankalarm/server';if(els.ftpPass)els.ftpPass.value='';if(els.viewerEnabled)els.viewerEnabled.checked=!!s.ve;const vn=s.vn||{};if(els.viewerNetMode)els.viewerNetMode.value=String(vn.m||0);if(els.viewerNetIp)els.viewerNetIp.value=vn.ip||'';if(els.viewerNetGw)els.viewerNetGw.value=vn.gw||'';if(els.viewerNetSn)els.viewerNetSn.value=vn.sn||'';if(els.viewerNetDns)els.viewerNetDns.value=vn.dns||'';if(els.updatePolicy)els.updatePolicy.value=String(typeof s.up==='number'?s.up:0);if(els.checkClientVersionAlerts)els.checkClientVersionAlerts.checked=s.ccva!==false;if(els.checkViewerVersionAlerts)els.checkViewerVersionAlerts.checked=s.cvva!==false;await loadContactsData();}catch(err){showToast(err.message||'Failed to load settings',true);if(els.pinStatus){els.pinStatus.textContent='Failed to load';els.pinStatus.style.color='#ef4444';}}})HTML"
 R"HTML(async funct)HTML" R"HTML(ion saveSettingsImpl(){if(!els.productUid.value.trim()){showToast('Product UID is required',true);els.productUid.focus();return false;}if(needsFingerprintWarning()&&!confirmMissingFingerprint('save these settings'))return false;const ftpSettings={enabled:!!els.ftpEnabled.checked,passive:!!els.ftpPassive.checked,ftpsEnabled:!!(els.ftpsEnabled&&els.ftpsEnabled.checked),ftpsTrustMode:parseInt((els.ftpsTrustMode&&els.ftpsTrustMode.value)||'0',10)||0,ftpsFingerprint:(els.ftpsFingerprint&&els.ftpsFingerprint.value?els.ftpsFingerprint.value.trim().toUpperCase():''),ftpsTlsServerName:els.ftpsTlsServerName&&els.ftpsTlsServerName.value?els.ftpsTlsServerName.value.trim():'',backupOnChange:!!els.ftpBackupOnChange.checked,restoreOnBoot:!!els.ftpRestoreOnBoot.checked,archiveHistory:!!(els.ftpArchiveEnabled&&els.ftpArchiveEnabled.checked),host:els.ftpHost.value.trim(),port:parseInt(els.ftpPort.value,10)||21,user:els.ftpUser.value.trim(),path:els.ftpPath.value.trim()||'/tankalarm/server'};const ftpPass=els.ftpPass.value.trim();if(ftpPass){ftpSettings.pass=ftpPass;}const payload={server:{productUid:els.productUid.value.trim(),githubRouteAlias:(els.githubRouteAlias&&els.githubRouteAlias.value?els.githubRouteAlias.value.trim():''),serverDownSmsEnabled:!!(els.serverDownSmsToggle&&els.serverDownSmsToggle.checked),viewerEnabled:!!(els.viewerEnabled&&els.viewerEnabled.checked),viewerNet:{m:parseInt((els.viewerNetMode&&els.viewerNetMode.value)||'0',10)||0,ip:els.viewerNetIp?els.viewerNetIp.value.trim():'',gw:els.viewerNetGw?els.viewerNetGw.value.trim():'',sn:els.viewerNetSn?els.viewerNetSn.value.trim():'',dns:els.viewerNetDns?els.viewerNetDns.value.trim():''},updatePolicy:parseInt((els.updatePolicy&&els.updatePolicy.value)||'0',10),checkClientVersionAlerts:!!(els.checkClientVersionAlerts&&els.checkClientVersionAlerts.checked),checkViewerVersionAlerts:!!(els.checkViewerVersionAlerts&&els.checkViewerVersionAlerts.checked),ftp:ftpSettings}};try{const res=await fetch('/api/server-settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});if(!res.ok){const text=await res.text();throw new Error(text||'Server rejected settings');}showToast('Settings saved successfully');await loadSettings();return true;}catch(err){showToast(err.message||'Failed to save settings',true);return false;}}if(els.form)els.form.addEventListener('submit',(e)=>{e.preventDefault();saveSettingsImpl();});async funct)HTML" R"HTML(ion performFtpAction(kind){const payload={};)HTML"
 R"HTML(const endpoint=kind==='restore'?'/api/ftp-restore':'/api/ftp-backup';try{const res=await fetch(endpoint,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});if(!res.ok){const text=await res.text();throw new Error(text||`${kind} failed`);}const data=await res.json();if(data&&data.message){showToast(data.message,false);}else{showToast(kind==='restore'?'FTP restore completed':'FTP backup completed');}}catch(err){showToast(err.message||`FTP ${kind} failed`,true);}}if(els.ftpBackupNow)els.ftpBackupNow.addEventListener('click',()=>performFtpAction('backup'));if(els.ftpRestoreNow)els.ftpRestoreNow.addEventListener('click',()=>performFtpAction('restore'));if(els.ftpSaveBtn)els.ftpSaveBtn.addEventListener('click',async()=>{els.ftpSaveBtn.disabled=true;if(els.ftpSaveStatus){els.ftpSaveStatus.textContent='Saving...';els.ftpSaveStatus.style.color='var(--muted)';}const ok=await saveSettingsImpl();if(els.ftpSaveStatus){els.ftpSaveStatus.textContent=ok?'\u2713 Saved':'Save failed';els.ftpSaveStatus.style.color=ok?'#059669':'#dc2626';setTimeout(()=>{if(els.ftpSaveStatus)els.ftpSaveStatus.textContent='';},4000);}els.ftpSaveBtn.disabled=false;});async function performFtpTest(){if(!els.ftpTestNow)return;if(needsFingerprintWarning()&&!confirmMissingFingerprint('connect'))return;const saved=await saveSettingsImpl();if(!saved)return;els.ftpTestNow.disabled=true;const orig=els.ftpTestNow.textContent;els.ftpTestNow.textContent='Testing...';const s=els.ftpTestStatus;if(s){s.style.display='';s.style.background='#fef3c7';s.style.color='#92400e';s.textContent='Connecting, uploading, downloading, verifying...';}try{const res=await fetch('/api/ftp-test',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({})});const data=await res.json().catch(()=>({}));const ok=data&&data.ok;if(s){s.style.background=ok?'#d1fae5':'#fee2e2';s.style.color=ok?'#065f46':'#991b1b';const lines=[];lines.push((ok?'\u2713 ':'\u2717 ')+(data.message||data.error||(ok?'OK':'Failed')));if(data.host)lines.push('host: '+data.host+(data.port?(':'+data.port):'')+(data.ftps?' (FTPS)':' (plain FTP)'));if(data.testFile)lines.push('test file: '+data.testFile);if(typeof data.elapsedMs==='number')lines.push('total: '+data.elapsedMs+' ms');if(Array.isArray(data.steps)){data.steps.forEach(st=>{let line='  '+(st.ok?'\u2713 ':'\u2717 ')+st.step;if(typeof st.elapsedMs==='number')line+=' ('+st.elapsedMs+' ms)';if(typeof st.bytes==='number')line+=' \u2014 '+st.bytes+' bytes';if(st.error)line+=' \u2014 '+st.error;lines.push(line);});}s.textContent=lines.join('\n');}showToast(ok?(data.message||'FTP connection OK'):(data.error||'FTP test failed'),!ok);}catch(err){if(s){s.style.background='#fee2e2';s.style.color='#991b1b';s.textContent='\u2717 '+err.message;}showToast(err.message||'FTP test failed',true);}finally{els.ftpTestNow.disabled=false;els.ftpTestNow.textContent=orig;}}if(els.ftpTestNow)els.ftpTestNow.addEventListener('click',performFtpTest);function needsFingerprintWarning(){return els.ftpsEnabled&&els.ftpsEnabled.checked&&els.ftpsTrustMode&&els.ftpsTrustMode.value==='0'&&els.ftpsFingerprint&&!els.ftpsFingerprint.value.trim();}function confirmMissingFingerprint(action){return confirm('FTPS is enabled but no SHA-256 fingerprint is pinned.\n\nProceeding will '+action+' WITHOUT certificate validation, which means a network attacker could read or modify your backup data.\n\nClick \"Discover\" to capture the server fingerprint first.\n\nProceed anyway?');}async function performFtpDiscoverFingerprint(){if(!els.ftpsDiscoverFingerprintBtn)return;const host=els.ftpHost?els.ftpHost.value.trim():'';if(!host){alert('Enter FTP Host first, then click Discover.');return;}if(!confirm('Discover the SHA-256 fingerprint of the certificate served by '+host+'?\n\nThe device will connect, perform a TLS handshake WITHOUT validating the certificate, capture its fingerprint, and disconnect. Verify the value with the server administrator before saving.'))return;els.ftpsDiscoverFingerprintBtn.disabled=true;const orig=els.ftpsDiscoverFingerprintBtn.textContent;els.ftpsDiscoverFingerprintBtn.textContent='Discovering...';try{const res=await fetch('/api/ftp-discover-fingerprint',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({})});const data=await res.json().catch(()=>({}));if(!data.ok||!data.fingerprint){throw new Error(data.error||'Discovery failed');}const fp=String(data.fingerprint).toLowerCase();const grouped=fp.match(/.{2}/g).join(':').toUpperCase();if(confirm('Server '+(data.host||host)+(data.port?(':'+data.port):'')+' presented this SHA-256 fingerprint:\n\n'+grouped+'\n\nVerify with the server administrator before trusting it.\n\nPaste it into the SHA-256 Fingerprint field?')){if(els.ftpsFingerprint){els.ftpsFingerprint.value=fp;showToast('Fingerprint pasted into field. Click Save Settings to persist.',false);}}}catch(err){showToast(err.message||'Discovery failed',true);}finally{els.ftpsDiscoverFingerprintBtn.disabled=false;els.ftpsDiscoverFingerprintBtn.textContent=orig;}}if(els.ftpsDiscoverFingerprintBtn)els.ftpsDiscoverFingerprintBtn.addEventListener('click',performFtpDiscoverFingerprint);const ncEls={dot:getEl('notecardStatusDot'),label:getEl('notecardStatusLabel'),conn:getEl('ncConnStatus'),product:getEl('ncProductUid'),uid:getEl('ncServerUid'),mode:getEl('ncSyncMode'),refreshBtn:getEl('ncRefreshBtn')};async function loadNotecardStatus(){if(ncEls.label)ncEls.label.textContent='Checking...';if(ncEls.dot)ncEls.dot.style.background='#888';try{const res=await fetch('/api/notecard/status');if(!res.ok)throw new Error('Failed');const d=await res.json();const ok=d.connected;if(ncEls.dot)ncEls.dot.style.background=ok?'#10b981':'#ef4444';if(ncEls.label)ncEls.label.textContent=ok?'Connected':'Disconnected';if(ncEls.conn)ncEls.conn.textContent=ok?'I2C OK — Notecard responding':'I2C FAILED — no response from Notecard';if(ncEls.conn)ncEls.conn.style.color=ok?'#10b981':'#ef4444';if(ncEls.product)ncEls.product.textContent=d.productUid||'Not configured';if(ncEls.uid)ncEls.uid.textContent=d.serverUid||'Unknown';if(ncEls.mode)ncEls.mode.textContent=d.syncMode||'Unknown';if(!ok&&ncEls.product){ncEls.product.style.color='var(--muted)';}}catch(err){if(ncEls.dot)ncEls.dot.style.background='#f59e0b';if(ncEls.label)ncEls.label.textContent='Error: '+err.message;if(ncEls.conn)ncEls.conn.textContent='Could not reach server';}}if(ncEls.refreshBtn)ncEls.refreshBtn.addEventListener('click',loadNotecardStatus);const dfuEls={checkBtn:getEl('dfuCheckBtn'),enableBtn:getEl('dfuEnableBtn'),statusText:getEl('dfuStatusText'),fwVersion:getEl('fwVersionDisplay'),fwBuild:getEl('fwBuildDisplay'),voltage:getEl('serverVoltageDisplay'),serverTime:getEl('serverTimeDisplay'),fwLastUpdated:getEl('fwLastUpdatedDisplay')};function updateDfuUI(data){if(dfuEls.fwVersion)dfuEls.fwVersion.textContent='v'+data.currentVersion;if(dfuEls.fwBuild)dfuEls.fwBuild.textContent=data.buildDate||'Unknown';if(dfuEls.fwLastUpdated){if(data.buildDate){var updatedStr=data.buildDate;if(data.buildTime)updatedStr+=' '+data.buildTime.slice(0,5);dfuEls.fwLastUpdated.textContent=updatedStr;}else{dfuEls.fwLastUpdated.textContent='Unknown';}}if(dfuEls.voltage){var vParts=[];if(data.inputVoltage>0.5){vParts.push('Vin: '+data.inputVoltage.toFixed(2)+'V');}if(data.notecardVoltage>0){vParts.push('NC: '+data.notecardVoltage.toFixed(2)+'V');}dfuEls.voltage.textContent=vParts.length>0?vParts.join(' | '):'Not available';}if(dfuEls.serverTime){if(data.serverTime>0){const d=new Date(data.serverTime*1000);dfuEls.serverTime.textContent=d.toLocaleString(undefined,{year:'numeric',month:'numeric',day:'numeric',hour:'numeric',minute:'2-digit'});}else{dfuEls.serverTime.textContent='Not synced';}}var mode=data.dfuMode||'idle';if(data.dfuInProgress){if(dfuEls.statusText)dfuEls.statusText.textContent='Firmware update in progress... ('+mode+')';if(dfuEls.enableBtn)dfuEls.enableBtn.disabled=true;if(dfuEls.checkBtn)dfuEls.checkBtn.disabled=true;}else if(mode==='downloading'){if(dfuEls.statusText)dfuEls.statusText.textContent='Downloading firmware from Notehub...';if(dfuEls.enableBtn)dfuEls.enableBtn.disabled=true;if(dfuEls.checkBtn)dfuEls.checkBtn.disabled=false;}else if(mode==='ready'||data.updateAvailable){var verText=data.availableVersion||'';if(dfuEls.statusText)dfuEls.statusText.textContent=mode==='ready'?'Update ready to install: v'+verText:'Update available: v'+verText;if(dfuEls.enableBtn)dfuEls.enableBtn.disabled=false;if(dfuEls.checkBtn)dfuEls.checkBtn.disabled=false;}else if(mode==='error'){var errDetail=data.dfuError?' ('+data.dfuError+')':'';if(dfuEls.statusText)dfuEls.statusText.textContent='DFU error'+errDetail+' - try checking again';if(dfuEls.enableBtn)dfuEls.enableBtn.disabled=true;if(dfuEls.checkBtn)dfuEls.checkBtn.disabled=false;}else{if(dfuEls.statusText)dfuEls.statusText.textContent='Firmware is up to date (v'+data.currentVersion+')';if(dfuEls.enableBtn)dfuEls.enableBtn.disabled=true;if(dfuEls.checkBtn)dfuEls.checkBtn.disabled=false;}}async function loadDfuStatus(){try{const res=await fetch('/api/dfu/status');if(!res.ok)throw new Error('Failed to fetch DFU status');const data=await res.json();updateDfuUI(data);}catch(err){if(dfuEls.statusText)dfuEls.statusText.textContent='Error: '+err.message;if(dfuEls.fwVersion)dfuEls.fwVersion.textContent='Unknown';if(dfuEls.fwBuild)dfuEls.fwBuild.textContent='Unknown';if(dfuEls.fwLastUpdated)dfuEls.fwLastUpdated.textContent='Unknown';if(dfuEls.voltage)dfuEls.voltage.textContent='Not available';if(dfuEls.serverTime)dfuEls.serverTime.textContent='Not synced';if(dfuEls.enableBtn)dfuEls.enableBtn.disabled=true;if(dfuEls.checkBtn)dfuEls.checkBtn.disabled=false;}}if(dfuEls.checkBtn)dfuEls.checkBtn.addEventListener('click',async()=>{dfuEls.checkBtn.disabled=true;if(dfuEls.statusText)dfuEls.statusText.textContent='Querying Notecard for updates...';try{const res=await fetch('/api/dfu/check',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({})});if(!res.ok)throw new Error('Check failed');const data=await res.json();updateDfuUI(data);showToast(data.updateAvailable?'Update found: v'+data.availableVersion:'No updates available');}catch(err){if(dfuEls.statusText)dfuEls.statusText.textContent='Error checking: '+err.message;showToast('Failed to check for updates',true);}finally{if(dfuEls.checkBtn)dfuEls.checkBtn.disabled=false;}});if(dfuEls.enableBtn)dfuEls.enableBtn.addEventListener('click',async()=>{if(!confirm('Install firmware update using selected source? (May fall back to Notehub if configured)'))return;try{dfuEls.enableBtn.disabled=true;if(dfuEls.statusText)dfuEls.statusText.textContent='Starting firmware install...';const res=await fetch('/api/dfu/enable',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({})});if(!res.ok){const text=await res.text();throw new Error(text||'Failed to enable DFU');}const data=await res.json();showToast(data.message||'Firmware install started');if(dfuEls.statusText)dfuEls.statusText.textContent=data.message||'Firmware install started';setTimeout(loadDfuStatus,5000);}catch(err){showToast(err.message,true);if(dfuEls.enableBtn)dfuEls.enableBtn.disabled=false;if(dfuEls.statusText)dfuEls.statusText.textContent='Error: '+err.message;}});await loadDfuStatus();await loadNotecardStatus();await loadSettings();}catch(e){console.error(e);const t=document.getElementById('toast');if(t){t.innerText='Script Error! '+e.message;t.style.background='red';t.classList.add('show');}}});</script></body></html>)HTML";
@@ -2108,7 +2675,7 @@ document.addEventListener('DOMContentLoaded', () => {
 </script>
 )HTML";
 
-static const char EMAIL_SETUP_HTML[] PROGMEM = R"HTML(<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Email Setup - TankAlarm</title><link rel="stylesheet" href="/style.css"></head><body data-theme="light"><header><div class="bar"><div class="brand">TankAlarm</div><div class="header-actions"><button class="pause-btn" id="pauseBtn" aria-label="Resume data flow" style="display:none">Unpause</button><a class="pill secondary" href="/">Dashboard</a><a class="pill secondary" href="/client-console">Client Console</a><a class="pill secondary" href="/historical">History</a><a class="pill secondary" href="/contacts">Contacts</a><a class="pill" href="/server-settings">Server Settings</a><button class="pill secondary" onclick="fetch('/api/logout',{method:'POST'}).finally(()=>{localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login'})">Logout</button></div></div></header><main><div class="card"><h2>Email Delivery Setup &mdash; Google Workspace</h2><p>The server never contacts an email provider directly. Alarm and daily-report emails are published as <code>email.qo</code> notes to the Notecard, which syncs them to Blues Notehub even across cellular outages. A Notehub <b>Route</b> then delivers each note by HTTP. This guide wires that route to your <b>Google Workspace (Gmail)</b> account through a free Apps Script bridge, so alerts are sent from your real company mailbox. Nothing on this page changes server behavior &mdash; all setup happens at script.google.com and notehub.io.</p><p style="color:var(--muted);font-size:0.85rem;">Prefer a transactional provider instead? The SendGrid variant is documented in the repository tutorial <code>NOTEHUB_ROUTES_SETUP.md</code>, Step 7. Only the Route destination differs &mdash; the firmware and this server's settings are identical either way.</p></div><div class="card"><h2>Step 1 &mdash; Create the Apps Script</h2><ol style="line-height:1.7;"><li>Sign in at <b>script.google.com</b> with the Workspace account that should send the mail (e.g. <code>alerts@yourcompany.com</code>).</li><li>Click <b>New project</b> and name it <i>TankAlarm Email Bridge</i>.</li><li>Replace the contents of <code>Code.gs</code> with the script below.</li><li>Change <code>SECRET</code> to a long random string &mdash; it shields the endpoint from strangers who discover the URL.</li></ol><div class="actions" style="margin-bottom:8px;"><button type="button" class="secondary" id="copyBtn" onclick="copyCode()">Copy Script</button></div><pre id="code" style="background:var(--panel,#f6f8fa);border:1px solid var(--border,#d0d7de);padding:12px;border-radius:8px;overflow:auto;font-size:0.78rem;line-height:1.5;max-height:420px;"></pre><p style="color:var(--muted);font-size:0.85rem;"><b>Repeated calls:</b> Notehub retries a route call that has not answered within the route timeout, even while the script is still sending, and the server retries a note it could not confirm. The script remembers each email for 6 hours by its Notehub event ID and the server's message <code>id</code>. A repeat of an email already sent is answered <code>duplicate</code> instead of being sent again (the run's log under <b>Executions</b> shows <i>duplicate, not sent</i>). A repeat that arrives while the email is still being sent waits up to 20 seconds for that send. If the send fails, the repeat sends the email. If it is still running after 20 seconds, the repeat sends it too (log: <i>still sending elsewhere after 20 s, sent anyway</i>), because a rare duplicate beats a lost alert. <b>Installed the script before this check?</b> If your copy has no <code>CacheService</code> line, paste this version over your old <code>SECRET</code> line and <code>doPost</code> function (keep any other functions in the project, such as <code>checkStopReplies</code>), set <code>SECRET</code> back to the value after <code>?key=</code> in your route URL, and save. Then use <b>Deploy &rarr; Manage deployments &rarr; edit (pencil) &rarr; Version: New version &rarr; Deploy</b> so the <code>/exec</code> URL stays the same, and click <b>Send Test Email</b> (Step 4) to confirm.</p></div><div class="card"><h2>Step 2 &mdash; Deploy as a Web App</h2><ol style="line-height:1.7;"><li>Click <b>Deploy &rarr; New deployment</b>, choose type <b>Web app</b>.</li><li>Set <b>Execute as: Me</b> and <b>Who has access: Anyone</b>, then click <b>Deploy</b> and authorize when prompted.</li><li>Copy the <b>Web app URL</b> (it ends in <code>/exec</code>).</li></ol><p style="color:var(--muted);font-size:0.85rem;"><b>Updating later:</b> use <b>Deploy &rarr; Manage deployments &rarr; edit (pencil) &rarr; Version: New</b> so the URL stays the same. Creating a brand-new deployment issues a different URL and silently breaks the route.</p></div><div class="card"><h2>Step 3 &mdash; Create the Notehub Route</h2><ol style="line-height:1.7;"><li>In your Notehub project open <b>Routes &rarr; Create Route</b> and choose <b>General HTTP/HTTPS Request/Response</b>.</li><li>Name it <code>EmailRoute</code>.</li><li><b>URL:</b> paste the Web app URL and append <code>?key=YOUR_SECRET</code> (the same value as <code>SECRET</code> in the script).</li><li><b>Notefiles:</b> Selected Notefiles &rarr; <code>email.qo</code>.</li><li><b>Transform Data:</b> none required &mdash; the script reads the note <code>body</code> from the full event.</li><li>Optional: raise <b>Timeout</b> from the default 30 seconds to 60. Notehub retries a call that has not answered in time, and Apps Script sometimes takes longer than 30 seconds to send. The script skips a retry of an email it has already sent (see <b>Repeated calls</b> above), but a longer timeout avoids most retries.</li><li>Enable <b>Automatic reroute on failure</b> and save.</li></ol><p style="color:var(--muted);font-size:0.85rem;"><b>Route log shows HTTP 302?</b> That is normal &mdash; Apps Script answers every POST with a redirect. Actual send results live in the Apps Script editor under <b>Executions</b>.</p></div><div class="card"><h2>Step 4 &mdash; Verify</h2><ol style="line-height:1.7;"><li>Open <a href="/server-settings">Server Settings</a> and click <b>Send Test Email</b> (recipients need the <b>Email alerts</b> checkbox on the <a href="/contacts">Contacts</a> page).</li><li>Check the recipient inbox, the Apps Script <b>Executions</b> log, and the Notehub route log.</li></ol><p style="color:var(--muted);font-size:0.85rem;"><b>Quotas:</b> Google Workspace accounts may send to 1,500 recipients/day via Apps Script (consumer Gmail: 100/day) &mdash; far above normal alarm + daily-report volume. Daily-report layout options are on the <a href="/email-format">Daily Report Editor</a> page; the script receives them in the <code>fmt</code> field and the sample below prints company and server name from it.</p></div><div class="card"><h2>Optional &mdash; Reply-STOP unsubscribe handling</h2><p>Recipients can unsubscribe by replying <b>STOP</b> to any alert email. A second, time-driven Apps Script scans the sending mailbox and forwards STOP/START replies to this server, which maintains the <b>Email Opt-Out List</b> on the <a href="/contacts">Contacts</a> page and suppresses all email (including daily reports) to listed addresses. Without this, the admin manages the list manually on the Contacts page &mdash; fine for small teams.</p><ol style="line-height:1.7;"><li>In Notehub: <b>Settings &rarr; Programmatic API access</b> &rarr; create an OAuth client (or reuse the one from the SMS setup) and note the client ID and secret.</li><li>Add the function below to an Apps Script project on the <b>sending</b> account and fill in the four constants.</li><li>Add a trigger: <b>Triggers &rarr; Add Trigger &rarr; checkStopReplies &rarr; time-driven &rarr; every 15 minutes</b>.</li></ol><div class="actions" style="margin-bottom:8px;"><button type="button" class="secondary" id="copyBtn2" onclick="copyCode2()">Copy Script</button></div><pre id="code2" style="background:var(--panel,#f6f8fa);border:1px solid var(--border,#d0d7de);padding:12px;border-radius:8px;overflow:auto;font-size:0.78rem;line-height:1.5;max-height:420px;"></pre><p style="color:var(--muted);font-size:0.85rem;">Matched replies are marked read. STOP, UNSUBSCRIBE, CANCEL, END, QUIT, and REMOVE opt an address out; START, SUBSCRIBE, or YES opts it back in.</p></div></main><script>var CODE=["var SECRET = 'CHANGE-ME';","","function doPost(e) {","  try {","    if (!e || !e.parameter || e.parameter.key !== SECRET) {","      return ContentService.createTextOutput('forbidden');","    }","    var ev = JSON.parse(e.postData.contents);","    var b = ev.body || ev;","    var to = String(b.to || '').split(',').map(function(s){ return s.trim(); }).filter(String);","    if (!to.length) return ContentService.createTextOutput('no recipients');","    var subject = b.subject || 'TankAlarm';","    var text;","    if (b.message) {","      // Alarm / reminder / unload / test alert shape","      text = b.message;","    } else if (b.sensors && b.sensors.length) {","      // Daily report shape","      var lines = [];","      if (b.company) lines.push(b.company);","      if (b.serverName) lines.push(b.serverName);","      if (lines.length) lines.push('');","      b.sensors.forEach(function(s){","        var l = (s.site || '') + ' ' + (s.label || '') + ' #' + s.sensorIndex + ': ' + s.levelInches;","        if (s.sensorMa !== undefined) l += ' (' + s.sensorMa + ' mA)';","        if (s.alarm) l += '  ** ALARM: ' + (s.alarmType || '') + ' **';","        lines.push(l);","      });","      text = lines.join('\\n');","    } else {","      text = JSON.stringify(b, null, 2);","    }","    // Notehub retries a call that has not answered within the route timeout","    // (30 s by default) even while this script is still sending, and the server","    // retries a note it could not confirm. Remember each email for 6 hours (the","    // cache maximum) by Notehub event ID and server message id; skip repeats.","    var keys = [];","    if (ev.event) keys.push('ev:' + ev.event);","    if (b.id) keys.push('id:' + b.id);","    var cache = null;","    var lock = null;","    var lockWait = 10000;  // ms; 2 s once this call waits for another","    // Runs fn(cached values) under the script lock and returns its result;","    // undefined if the lock stays busy for lockWait or the lock or cache fails.","    var locked = function(fn) {","      var result;","      try {","        cache = cache || CacheService.getScriptCache();","        lock = lock || LockService.getScriptLock();","        if (lock.tryLock(lockWait)) {","          try {","            result = fn(cache.getAll(keys));","          } finally {","            lock.releaseLock();","          }","        }","      } catch (dedupeErr) {","        // lock or cache unavailable","      }","      return result;","    };","    var mark = function(value) {","      var values = {};","      keys.forEach(function(k){ values[k] = value; });","      cache.putAll(values, 21600);","    };","    // 'sent': a repeat of a sent email. 'sending': another call is sending it.","    // 'claimed': this call sends it.","    var check = function(found) {","      var seen = keys.map(function(k){ return found[k]; });","      if (seen.indexOf('sent') >= 0) return 'sent';","      if (seen.indexOf('sending') >= 0) return 'sending';","      mark('sending');","      return 'claimed';","    };","    var state;","    if (keys.length) {","      var waitUntil = Date.now() + 20000;","      state = locked(check);","      // Wait up to 20 s for the other call, so this one still answers within","      // the route timeout. If that send fails, its claim goes and this call sends.","      // Each check waits 2 s at most for the lock, and a check that fails counts","      // as still sending.","      if (state === 'sending') lockWait = 2000;","      while (state === 'sending' && Date.now() < waitUntil) {","        Utilities.sleep(1000);","        state = locked(check) || 'sending';","      }","      if (state === 'sent') {","        console.log('duplicate, not sent: ' + keys.join(' '));","        return ContentService.createTextOutput('duplicate');","      }","      if (state === 'sending') {","        console.log('still sending elsewhere after 20 s, sent anyway: ' + keys.join(' '));","      }","    }","    // Lock busy, lock or cache service failing, or the other call still sending:","    // send anyway. A rare duplicate beats a lost alert.","    var mail = { to: to.join(','), subject: subject, body: text };","    try {","      try {","        MailApp.sendEmail(mail);","      } catch (firstErr) {","        // MailApp fails now and then, and Notehub does not retry a call that","        // answered in time: try once more.","        Utilities.sleep(2000);","        MailApp.sendEmail(mail);","      }","    } catch (sendErr) {","      if (state === 'claimed') {","        // Let a waiting or later repeat send it, unless one already has.","        locked(function(found){","          var mine = keys.filter(function(k){ return found[k] === 'sending'; });","          if (mine.length) cache.removeAll(mine);","        });","      }","      throw sendErr;","    }","    if (state === 'claimed' || state === 'sending') {","      locked(function(){ mark('sent'); });  // repeats from now on are duplicates","    }","    return ContentService.createTextOutput('ok');","  } catch (err) {","    return ContentService.createTextOutput('error: ' + String(err));","  }","}"];document.getElementById('code').textContent=CODE.join("\n");function copyCode(){var t=document.createElement('textarea');t.value=CODE.join("\n");document.body.appendChild(t);t.select();try{document.execCommand('copy');var btn=document.getElementById('copyBtn');btn.textContent='Copied!';setTimeout(function(){btn.textContent='Copy Script';},2000);}catch(e){}document.body.removeChild(t);}var CODE2=["// Optional: scan the sending mailbox for STOP/START replies and forward them","// to the TankAlarm server via Blues Notehub (time-driven trigger, every 15 min).","var CLIENT_ID = 'your-notehub-oauth-client-id';","var CLIENT_SECRET = 'your-notehub-oauth-client-secret';","var PROJECT_UID = 'app:00000000-0000-0000-0000-000000000000';","var DEVICE_UID = 'dev:000000000000000';","","function checkStopReplies() {","  var threads = GmailApp.search('in:inbox is:unread newer_than:2d');","  threads.forEach(function (t) {","    t.getMessages().forEach(function (m) {","      if (!m.isUnread()) return;","      var word = (m.getPlainBody() || '').trim().toUpperCase().split(/\\s+/)[0] || '';","      var keywords = ['STOP','UNSUBSCRIBE','CANCEL','END','QUIT','REMOVE','START','SUBSCRIBE','YES'];","      if (keywords.indexOf(word) >= 0) {","        var from = m.getFrom();","        var email = from.indexOf('<') >= 0 ? from.replace(/^.*</, '').replace(/>.*$/, '') : from;","        forwardToNotehub(email.trim(), word);","        m.markRead();","      }","    });","  });","}","","function forwardToNotehub(from, word) {","  var tok = UrlFetchApp.fetch('https://notehub.io/oauth2/token', {","    method: 'post',","    payload: { grant_type: 'client_credentials', client_id: CLIENT_ID, client_secret: CLIENT_SECRET }","  });","  var access = JSON.parse(tok.getContentText()).access_token;","  UrlFetchApp.fetch('https://api.notehub.io/v1/projects/' + PROJECT_UID +","      '/devices/' + DEVICE_UID + '/notes/email_inbound.qi', {","    method: 'post',","    contentType: 'application/json',","    headers: { Authorization: 'Bearer ' + access },","    payload: JSON.stringify({ body: { from: from, body: word } })","  });","}"];document.getElementById('code2').textContent=CODE2.join("\n");function copyCode2(){var t=document.createElement('textarea');t.value=CODE2.join("\n");document.body.appendChild(t);t.select();try{document.execCommand('copy');var btn=document.getElementById('copyBtn2');btn.textContent='Copied!';setTimeout(function(){btn.textContent='Copy Script';},2000);}catch(e){}document.body.removeChild(t);}</script></body></html>)HTML";
+static const char EMAIL_SETUP_HTML[] PROGMEM = R"HTML(<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Email Setup - TankAlarm</title><link rel="stylesheet" href="/style.css"></head><body data-theme="light"><header><div class="bar"><div class="brand">TankAlarm</div><div class="header-actions"><button class="pause-btn" id="pauseBtn" aria-label="Resume data flow" style="display:none">Unpause</button><a class="pill secondary" href="/">Dashboard</a><a class="pill secondary" href="/client-console">Client Console</a><a class="pill secondary" href="/historical">History</a><a class="pill secondary" href="/contacts">Contacts</a><a class="pill" href="/server-settings">Server Settings</a><button class="pill secondary" onclick="fetch('/api/logout',{method:'POST'}).finally(()=>{localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login'})">Logout</button></div></div></header><main><div class="card"><h2>Email Delivery Setup &mdash; Google Workspace</h2><p>The server never contacts an email provider directly. Alarm and daily-report emails are published as <code>email.qo</code> notes to the Notecard, which syncs them to Blues Notehub even across cellular outages. A Notehub <b>Route</b> then delivers each note by HTTP. This guide wires that route to your <b>Google Workspace (Gmail)</b> account through a free Apps Script bridge, so alerts are sent from your real company mailbox. Nothing on this page changes server behavior &mdash; all setup happens at script.google.com and notehub.io.</p><p style="color:var(--muted);font-size:0.85rem;">Prefer a transactional provider instead? The SendGrid variant is documented in the repository tutorial <code>NOTEHUB_ROUTES_SETUP.md</code>, Step 7. Only the Route destination differs &mdash; the firmware and this server's settings are identical either way.</p></div><div class="card"><h2>Step 1 &mdash; Create the Apps Script</h2><ol style="line-height:1.7;"><li>Sign in at <b>script.google.com</b> with the Workspace account that should send the mail (e.g. <code>alerts@yourcompany.com</code>).</li><li>Click <b>New project</b> and name it <i>TankAlarm Email Bridge</i>.</li><li>Replace the contents of <code>Code.gs</code> with the script below.</li><li>Change <code>SECRET</code> to a long random string &mdash; it shields the endpoint from strangers who discover the URL.</li></ol><div class="actions" style="margin-bottom:8px;"><button type="button" class="secondary" id="copyBtn" onclick="copyCode()">Copy Script</button></div><pre id="code" style="background:var(--panel,#f6f8fa);border:1px solid var(--border,#d0d7de);padding:12px;border-radius:8px;overflow:auto;font-size:0.78rem;line-height:1.5;max-height:420px;"></pre><p style="color:var(--muted);font-size:0.85rem;"><b>Repeated calls:</b> Notehub retries a route call that has not answered within the route timeout, even while the script is still sending, and the server retries a note it could not confirm. The script remembers each email for 6 hours by its Notehub event ID and the server's message <code>id</code>. A repeat of an email already sent is answered <code>duplicate</code> instead of being sent again (the run's log under <b>Executions</b> shows <i>duplicate, not sent</i>). A repeat that arrives while the email is still being sent waits up to 20 seconds for that send. If the send fails, the repeat sends the email. If it is still running after 20 seconds, the repeat sends it too (log: <i>still sending elsewhere after 20 s, sent anyway</i>), because a rare duplicate beats a lost alert. <b>Installed the script before this check?</b> If your copy has no <code>CacheService</code> line, paste this version over your old <code>SECRET</code> line and <code>doPost</code> function (keep any other functions in the project, such as <code>checkStopReplies</code>), set <code>SECRET</code> back to the value after <code>?key=</code> in your route URL, and save. Then use <b>Deploy &rarr; Manage deployments &rarr; edit (pencil) &rarr; Version: New version &rarr; Deploy</b> so the <code>/exec</code> URL stays the same, and click <b>Send Test Email</b> (Step 4) to confirm.</p></div><div class="card"><h2>Step 2 &mdash; Deploy as a Web App</h2><ol style="line-height:1.7;"><li>Click <b>Deploy &rarr; New deployment</b>, choose type <b>Web app</b>.</li><li>Set <b>Execute as: Me</b> and <b>Who has access: Anyone</b>, then click <b>Deploy</b> and authorize when prompted.</li><li>Copy the <b>Web app URL</b> (it ends in <code>/exec</code>).</li></ol><p style="color:var(--muted);font-size:0.85rem;"><b>Updating later:</b> use <b>Deploy &rarr; Manage deployments &rarr; edit (pencil) &rarr; Version: New</b> so the URL stays the same. Creating a brand-new deployment issues a different URL and silently breaks the route.</p></div><div class="card"><h2>Step 3 &mdash; Create the Notehub Route</h2><ol style="line-height:1.7;"><li>In your Notehub project open <b>Routes &rarr; Create Route</b> and choose <b>General HTTP/HTTPS Request/Response</b>.</li><li>Name it <code>EmailRoute</code>.</li><li><b>URL:</b> paste the Web app URL and append <code>?key=YOUR_SECRET</code> (the same value as <code>SECRET</code> in the script).</li><li><b>Notefiles:</b> Selected Notefiles &rarr; <code>email.qo</code>.</li><li><b>Transform Data:</b> none required &mdash; the script reads the note <code>body</code> from the full event.</li><li>Optional: raise <b>Timeout</b> from the default 30 seconds to 60. Notehub retries a call that has not answered in time, and Apps Script sometimes takes longer than 30 seconds to send. The script skips a retry of an email it has already sent (see <b>Repeated calls</b> above), but a longer timeout avoids most retries.</li><li>Enable <b>Automatic reroute on failure</b> and save.</li></ol><p style="color:var(--muted);font-size:0.85rem;"><b>Route log shows HTTP 302?</b> That is normal &mdash; Apps Script answers every POST with a redirect. Actual send results live in the Apps Script editor under <b>Executions</b>.</p></div><div class="card"><h2>Step 4 &mdash; Verify</h2><ol style="line-height:1.7;"><li>Open <a href="/server-settings">Server Settings</a> and click <b>Send Test Email</b> (recipients need the <b>Email alerts</b> checkbox on the <a href="/contacts">Contacts</a> page).</li><li>Check the recipient inbox, the Apps Script <b>Executions</b> log, and the Notehub route log.</li></ol><p style="color:var(--muted);font-size:0.85rem;"><b>Quotas:</b> Google Workspace accounts may send to 1,500 recipients/day via Apps Script (consumer Gmail: 100/day) &mdash; far above normal alarm + daily-report volume. Daily-report layout options are on the <a href="/email-format">Daily Report Editor</a> page; the script receives them in the <code>fmt</code> field and the sample below prints company and server name from it.</p></div><div class="card"><h2>Optional &mdash; Reply-STOP unsubscribe handling</h2><p>Recipients can unsubscribe by replying <b>STOP</b> to any alert email. A second, time-driven Apps Script scans the sending mailbox and forwards STOP/START replies to this server, which maintains the <b>Email Opt-Out List</b> on the <a href="/contacts">Contacts</a> page and suppresses all email (including daily reports) to listed addresses. Without this, the admin manages the list manually on the Contacts page &mdash; fine for small teams.</p><ol style="line-height:1.7;"><li>In Notehub: <b>Settings &rarr; Programmatic API access</b> &rarr; create an OAuth client (or reuse the one from the SMS setup) and note the client ID and secret.</li><li>Add the function below to an Apps Script project on the <b>sending</b> account and fill in the four constants.</li><li>Add a trigger: <b>Triggers &rarr; Add Trigger &rarr; checkStopReplies &rarr; time-driven &rarr; every 15 minutes</b>.</li></ol><div class="actions" style="margin-bottom:8px;"><button type="button" class="secondary" id="copyBtn2" onclick="copyCode2()">Copy Script</button></div><pre id="code2" style="background:var(--panel,#f6f8fa);border:1px solid var(--border,#d0d7de);padding:12px;border-radius:8px;overflow:auto;font-size:0.78rem;line-height:1.5;max-height:420px;"></pre><p style="color:var(--muted);font-size:0.85rem;">Matched replies are marked read. STOP, UNSUBSCRIBE, CANCEL, END, QUIT, and REMOVE opt an address out; START, SUBSCRIBE, or YES opts it back in.</p></div></main><script>var CODE=["var SECRET = 'CHANGE-ME';","","function doPost(e) {","  try {","    if (!e || !e.parameter || e.parameter.key !== SECRET) {","      return ContentService.createTextOutput('forbidden');","    }","    var ev = JSON.parse(e.postData.contents);","    var b = ev.body || ev;","    var to = String(b.to || '').split(',').map(function(s){ return s.trim(); }).filter(String);","    if (!to.length) return ContentService.createTextOutput('no recipients');","    var subject = b.subject || 'TankAlarm';","    var text;","    if (b.message) {","      // Alarm / reminder / unload / test alert shape","      text = b.message;","    } else if ((b.sensors && b.sensors.length) || (b.panels && b.panels.length)) {","      // Daily report shape","      var lines = [];","      if (b.company) lines.push(b.company);","      if (b.serverName) lines.push(b.serverName);","      if (lines.length) lines.push('');","      (b.sensors || []).forEach(function(s){","        var l = (s.site || '') + ' ' + (s.label || '') + ' #' + s.sensorIndex + ': ' + s.levelInches;","        if (s.sensorMa !== undefined) l += ' (' + s.sensorMa + ' mA)';","        if (s.alarm) l += '  ** ALARM: ' + (s.alarmType || '') + ' **';","        lines.push(l);","      });","      if (b.panels && b.panels.length) {","        if (b.sensors && b.sensors.length) lines.push('');","        lines.push('Solar panels:');","        b.panels.forEach(function(p){","          lines.push((p.site || p.client || '') + ': ' + (p.text || ''));","        });","      }","      text = lines.join('\\n');","    } else {","      text = JSON.stringify(b, null, 2);","    }","    // Notehub retries a call that has not answered within the route timeout","    // (30 s by default) even while this script is still sending, and the server","    // retries a note it could not confirm. Remember each email for 6 hours (the","    // cache maximum) by Notehub event ID and server message id; skip repeats.","    var keys = [];","    if (ev.event) keys.push('ev:' + ev.event);","    if (b.id) keys.push('id:' + b.id);","    var cache = null;","    var lock = null;","    var lockWait = 10000;  // ms; 2 s once this call waits for another","    // Runs fn(cached values) under the script lock and returns its result;","    // undefined if the lock stays busy for lockWait or the lock or cache fails.","    var locked = function(fn) {","      var result;","      try {","        cache = cache || CacheService.getScriptCache();","        lock = lock || LockService.getScriptLock();","        if (lock.tryLock(lockWait)) {","          try {","            result = fn(cache.getAll(keys));","          } finally {","            lock.releaseLock();","          }","        }","      } catch (dedupeErr) {","        // lock or cache unavailable","      }","      return result;","    };","    var mark = function(value) {","      var values = {};","      keys.forEach(function(k){ values[k] = value; });","      cache.putAll(values, 21600);","    };","    // 'sent': a repeat of a sent email. 'sending': another call is sending it.","    // 'claimed': this call sends it.","    var check = function(found) {","      var seen = keys.map(function(k){ return found[k]; });","      if (seen.indexOf('sent') >= 0) return 'sent';","      if (seen.indexOf('sending') >= 0) return 'sending';","      mark('sending');","      return 'claimed';","    };","    var state;","    if (keys.length) {","      var waitUntil = Date.now() + 20000;","      state = locked(check);","      // Wait up to 20 s for the other call, so this one still answers within","      // the route timeout. If that send fails, its claim goes and this call sends.","      // Each check waits 2 s at most for the lock, and a check that fails counts","      // as still sending.","      if (state === 'sending') lockWait = 2000;","      while (state === 'sending' && Date.now() < waitUntil) {","        Utilities.sleep(1000);","        state = locked(check) || 'sending';","      }","      if (state === 'sent') {","        console.log('duplicate, not sent: ' + keys.join(' '));","        return ContentService.createTextOutput('duplicate');","      }","      if (state === 'sending') {","        console.log('still sending elsewhere after 20 s, sent anyway: ' + keys.join(' '));","      }","    }","    // Lock busy, lock or cache service failing, or the other call still sending:","    // send anyway. A rare duplicate beats a lost alert.","    var mail = { to: to.join(','), subject: subject, body: text };","    try {","      try {","        MailApp.sendEmail(mail);","      } catch (firstErr) {","        // MailApp fails now and then, and Notehub does not retry a call that","        // answered in time: try once more.","        Utilities.sleep(2000);","        MailApp.sendEmail(mail);","      }","    } catch (sendErr) {","      if (state === 'claimed') {","        // Let a waiting or later repeat send it, unless one already has.","        locked(function(found){","          var mine = keys.filter(function(k){ return found[k] === 'sending'; });","          if (mine.length) cache.removeAll(mine);","        });","      }","      throw sendErr;","    }","    if (state === 'claimed' || state === 'sending') {","      locked(function(){ mark('sent'); });  // repeats from now on are duplicates","    }","    return ContentService.createTextOutput('ok');","  } catch (err) {","    return ContentService.createTextOutput('error: ' + String(err));","  }","}"];document.getElementById('code').textContent=CODE.join("\n");function copyCode(){var t=document.createElement('textarea');t.value=CODE.join("\n");document.body.appendChild(t);t.select();try{document.execCommand('copy');var btn=document.getElementById('copyBtn');btn.textContent='Copied!';setTimeout(function(){btn.textContent='Copy Script';},2000);}catch(e){}document.body.removeChild(t);}var CODE2=["// Optional: scan the sending mailbox for STOP/START replies and forward them","// to the TankAlarm server via Blues Notehub (time-driven trigger, every 15 min).","var CLIENT_ID = 'your-notehub-oauth-client-id';","var CLIENT_SECRET = 'your-notehub-oauth-client-secret';","var PROJECT_UID = 'app:00000000-0000-0000-0000-000000000000';","var DEVICE_UID = 'dev:000000000000000';","","function checkStopReplies() {","  var threads = GmailApp.search('in:inbox is:unread newer_than:2d');","  threads.forEach(function (t) {","    t.getMessages().forEach(function (m) {","      if (!m.isUnread()) return;","      var word = (m.getPlainBody() || '').trim().toUpperCase().split(/\\s+/)[0] || '';","      var keywords = ['STOP','UNSUBSCRIBE','CANCEL','END','QUIT','REMOVE','START','SUBSCRIBE','YES'];","      if (keywords.indexOf(word) >= 0) {","        var from = m.getFrom();","        var email = from.indexOf('<') >= 0 ? from.replace(/^.*</, '').replace(/>.*$/, '') : from;","        forwardToNotehub(email.trim(), word);","        m.markRead();","      }","    });","  });","}","","function forwardToNotehub(from, word) {","  var tok = UrlFetchApp.fetch('https://notehub.io/oauth2/token', {","    method: 'post',","    payload: { grant_type: 'client_credentials', client_id: CLIENT_ID, client_secret: CLIENT_SECRET }","  });","  var access = JSON.parse(tok.getContentText()).access_token;","  UrlFetchApp.fetch('https://api.notehub.io/v1/projects/' + PROJECT_UID +","      '/devices/' + DEVICE_UID + '/notes/email_inbound.qi', {","    method: 'post',","    contentType: 'application/json',","    headers: { Authorization: 'Bearer ' + access },","    payload: JSON.stringify({ body: { from: from, body: word } })","  });","}"];document.getElementById('code2').textContent=CODE2.join("\n");function copyCode2(){var t=document.createElement('textarea');t.value=CODE2.join("\n");document.body.appendChild(t);t.select();try{document.execCommand('copy');var btn=document.getElementById('copyBtn2');btn.textContent='Copied!';setTimeout(function(){btn.textContent='Copy Script';},2000);}catch(e){}document.body.removeChild(t);}</script></body></html>)HTML";
 
 static const char SMS_SETUP_HTML[] PROGMEM = R"HTML(<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>SMS Setup - TankAlarm</title><link rel="stylesheet" href="/style.css"></head><body data-theme="light"><header><div class="bar"><div class="brand">TankAlarm</div><div class="header-actions"><button class="pause-btn" id="pauseBtn" aria-label="Resume data flow" style="display:none">Unpause</button><a class="pill secondary" href="/">Dashboard</a><a class="pill secondary" href="/client-console">Client Console</a><a class="pill secondary" href="/historical">History</a><a class="pill secondary" href="/contacts">Contacts</a><a class="pill" href="/server-settings">Server Settings</a><button class="pill secondary" onclick="fetch('/api/logout',{method:'POST'}).finally(()=>{localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login'})">Logout</button></div></div></header><main><div class="card"><h2>SMS Delivery Setup &mdash; Twilio</h2><p>The server never talks to Twilio directly. Each alert is published as one <code>sms.qo</code> note per recipient (<code>{message, to}</code>) to the Notecard, which syncs to Blues Notehub even across cellular outages. A Notehub <b>Twilio route</b> then delivers each note as a text message. This guide covers the outbound route, the inbound <b>STOP/START/HELP</b> reply webhook, and the automatic <b>welcome message</b> sent to newly enrolled recipients. Nothing on this page changes server behavior &mdash; setup happens at twilio.com and notehub.io.</p><p style="color:var(--muted);font-size:0.85rem;">If Twilio rejects your account or campaign, drop-in alternatives (Telnyx, Vonage, Plivo, AWS SNS) are cataloged in the repository doc <code>CODE REVIEW/EMAIL_DELIVERY_OPTIONS_07082026.md</code> &sect;A7 &mdash; only the Notehub route changes, never the firmware.</p></div><div class="card"><h2>Step 1 &mdash; Twilio account &amp; phone number</h2><ol style="line-height:1.7;"><li>Create an account at <b>twilio.com</b> and open the Console.</li><li>Buy an SMS-capable phone number. For automated alarm traffic a <b>Toll-Free number</b> is recommended: submit its <b>Toll-Free Verification</b> (a single use-case form, typically approved in days). Unverified/unregistered numbers get carrier-filtered in the US.</li><li>Note your <b>Account SID</b> and <b>Auth Token</b> from the Console home page.</li></ol></div><div class="card"><h2>Step 2 &mdash; Outbound route in Notehub (Route #4)</h2><ol style="line-height:1.7;"><li>In your Notehub project open <b>Routes &rarr; Create Route</b> and choose the <b>Twilio</b> route type.</li><li>Name it <code>TwilioSMS</code>.</li><li><b>Account SID</b> / <b>Auth Token</b>: from Step 1.</li><li><b>From Number:</b> your Twilio number in E.164 form (e.g. <code>+18005551234</code>).</li><li><b>To Number:</b> <code>[.body.to]</code> &nbsp;&mdash;&nbsp; <b>Message:</b> <code>[.body.message]</code> (the leading dot is required &mdash; without it Notehub passes the text through literally and Twilio fails with error 21265)</li><li><b>Notefiles:</b> Selected Notefiles &rarr; <code>sms.qo</code>.</li><li>Enable <b>Automatic reroute on failure</b> and save.</li></ol><p style="color:var(--muted);font-size:0.85rem;">The server queues <b>one note per recipient</b>, so <code>[.body.to]</code> fans out correctly &mdash; do not put a fixed number in the To field.</p></div><div class="card"><h2>Step 3 &mdash; Inbound replies (STOP / START / HELP)</h2><p>Replies to your Twilio number reach this server through a small <b>Twilio Function</b> that forwards each message to the Blues Notehub API, which drops it into <code>sms_inbound.qi</code> on this device.</p><ol style="line-height:1.7;"><li>In Notehub: <b>Settings &rarr; Programmatic API access</b> &rarr; create an OAuth client and copy the <b>client ID</b> and <b>client secret</b>.</li><li>In Twilio Console: <b>Functions &amp; Assets &rarr; Services &rarr; Create Service</b> (name it <i>tankalarm</i>), add a Function at path <code>/sms-inbound</code>, paste the code below, fill in the four constants, then <b>Deploy All</b>.</li><li>Under <b>Phone Numbers &rarr; your number &rarr; Messaging Configuration</b>, set <b>"A message comes in"</b> to <b>Function</b> and pick the service/function. Save.</li></ol><div class="actions" style="margin-bottom:8px;"><button type="button" class="secondary" id="copyBtn" onclick="copyCode()">Copy Function Code</button></div><pre id="code" style="background:var(--panel,#f6f8fa);border:1px solid var(--border,#d0d7de);padding:12px;border-radius:8px;overflow:auto;font-size:0.78rem;line-height:1.5;max-height:420px;"></pre><p style="color:var(--muted);font-size:0.85rem;"><code>PROJECT_UID</code> is on the Notehub project settings page (<code>app:...</code>); <code>DEVICE_UID</code> is <b>this server's</b> device UID (<code>dev:...</code>).</p></div><div class="card"><h2>Step 4 &mdash; What happens automatically</h2><ul style="line-height:1.8;"><li><b>Welcome message:</b> every newly enrolled SMS recipient (checkbox on <a href="/contacts">Contacts</a>, or a viewer-added contact) is texted: <i>&quot;You are now receiving alerts from TankAlarm. For help, reply HELP. To opt-out, reply STOP.&quot;</i></li><li><b>STOP</b> (also STOPALL/UNSUBSCRIBE/CANCEL/END/QUIT): Twilio blocks the number at the platform level, and this server adds it to the <b>SMS Opt-Out List</b> &mdash; the contact shows an <b>OPTED OUT</b> badge and all SMS to them is suppressed.</li><li><b>START</b> (also UNSTOP/YES): the server removes them from the list and re-sends the welcome message.</li><li><b>HELP</b>: answered by Twilio &mdash; set the reply text in Twilio Console &rarr; <b>Messaging &rarr; Opt-out management</b>. The server logs it.</li><li><b>SNOOZE / UNSNOOZE</b>: pauses/resumes the recurring reminder texts for every active alarm that texts the sender's number (alarm recipients only &mdash; unknown numbers are ignored). All of the alarm's recipients are notified of the change, and a snooze auto-resets when the sensor returns to normal.</li><li>The opt-out list is managed at the bottom of the <a href="/contacts">Contacts</a> page (admin can manually remove an entry).</li></ul></div><div class="card"><h2>Step 5 &mdash; Verify</h2><ol style="line-height:1.7;"><li>Open <a href="/server-settings">Server Settings</a> and click <b>Send Test SMS</b>.</li><li>Add your own number as a contact and tick its <b>SMS alerts</b> checkbox &mdash; the welcome text should arrive.</li><li>Reply <b>STOP</b>: within about a minute the <b>OPTED OUT</b> badge appears on the <a href="/contacts">Contacts</a> page and the number joins the opt-out list.</li><li>Reply <b>START</b>: the badge clears and the welcome message arrives again.</li></ol></div></main><script>var CODE=["// Twilio Function: forward inbound SMS to the TankAlarm server via Blues Notehub","// Wire it to your number's 'A message comes in' webhook (see Step 3).","const PROJECT_UID = 'app:00000000-0000-0000-0000-000000000000';","const DEVICE_UID = 'dev:000000000000000';","const CLIENT_ID = 'your-notehub-oauth-client-id';","const CLIENT_SECRET = 'your-notehub-oauth-client-secret';","","exports.handler = async function (context, event, callback) {","  const twiml = new Twilio.twiml.MessagingResponse();","  try {","    const tokenRes = await fetch('https://notehub.io/oauth2/token', {","      method: 'POST',","      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },","      body: 'grant_type=client_credentials&client_id=' + CLIENT_ID +","            '&client_secret=' + CLIENT_SECRET","    });","    const token = (await tokenRes.json()).access_token;","    await fetch('https://api.notehub.io/v1/projects/' + PROJECT_UID +","                '/devices/' + DEVICE_UID + '/notes/sms_inbound.qi', {","      method: 'POST',","      headers: { 'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json' },","      body: JSON.stringify({ body: { from: event.From, body: event.Body } })","    });","  } catch (err) {","    console.error('Notehub forward failed:', err);","  }","  return callback(null, twiml); // empty response - Twilio's opt-out engine sends STOP/HELP replies","};"];document.getElementById('code').textContent=CODE.join("\n");function copyCode(){var t=document.createElement('textarea');t.value=CODE.join("\n");document.body.appendChild(t);t.select();try{document.execCommand('copy');var btn=document.getElementById('copyBtn');btn.textContent='Copied!';setTimeout(function(){btn.textContent='Copy Function Code';},2000);}catch(e){}document.body.removeChild(t);}</script></body></html>)HTML";
 
@@ -2119,17 +2686,30 @@ static const char CONFIG_GENERATOR_HTML[] PROGMEM = R"HTML(<!DOCTYPE html><html 
   <div style="display:flex;gap:8px;"><button type="submit" form="generatorForm">Save to Device</button>
   <button type="button" id="downloadBtn" class="secondary">Download JSON</button></div>
 </div>
-<div id="configStatus" style="display:none;padding:12px;margin-bottom:16px;border-radius:var(--radius);background:#e6f2ff;border:1px solid #b3d9ff;color:#0066cc;"></div><form id="generatorForm"><div class="form-grid"><label class="field"><span>Product UID <span class="tooltip-icon" tabindex="0" data-tooltip="Blues Notehub Product UID. Must match the server's Product UID for client-server communication.">?</span></span><input id="productUid" type="text" placeholder="com.company.product:project" required></label><label class="field"><span>Device UID</span><input id="clientUid" type="text" placeholder="dev:xxxxxxxx"></label><label class="field"><span>Site Name</span><input id="siteName" type="text" placeholder="Site Name" required></label><label class="field"><span>Device Label</span><input id="deviceLabel" type="text" placeholder="Device Label" required></label><label class="field"><span>Client Fleet</span><input id="clientFleet" type="text" placeholder="Client Fleet"></label><label class="field"><span>Server Fleet</span><input id="serverFleet" type="text" value="tankalarm-server"></label><label class="field"><span>Sample Minutes</span><input id="sampleMinutes" type="number" value="30" min="1" max="1092"></label></div><h3>Daily Report Contacts</h3><p style="color: var(--muted); font-size: 0.9rem; margin-bottom: 12px;">Contacts who receive the fleet-wide daily summary email — this edits the same master list as the <a href="/contacts">Contacts</a> page, where the email send time and time zone are set. This client publishes its daily telemetry ahead of the email by the offset below; if you later change the email time, re-save this config so the client's send time follows it.</p><div class="form-grid" style="margin-bottom:8px;"><label class="field"><span>Client Data Send Time<span class="tooltip-icon" tabindex="0" data-tooltip="When this client takes and publishes its daily telemetry reading, expressed as time BEFORE the daily email. Ensures fresh data is on the server when the email is compiled.">?</span></span><select id="dailyOffsetSelect"><option value="0">T-0:00 (with the email)</option><option value="30">T-0:30</option><option value="60">T-1:00</option><option value="90">T-1:30</option><option value="120" selected>T-2:00 (default)</option><option value="150">T-2:30</option><option value="180">T-3:00</option><option value="210">T-3:30</option><option value="240">T-4:00</option><option value="270">T-4:30</option><option value="300">T-5:00</option><option value="330">T-5:30</option><option value="360">T-6:00</option><option value="390">T-6:30</option><option value="420">T-7:00</option><option value="450">T-7:30</option><option value="480">T-8:00</option></select></label><div class="field"><span>Daily Email Time</span><div id="dailyEmailTimeDisplay" style="padding:10px 12px;background:var(--chip);border:1px solid var(--card-border);">Loading...</div></div></div><p id="dailyOffsetHint" style="color:var(--muted);font-size:0.85rem;margin:0 0 12px;"></p><div id="dailyContactsList" style="display:flex;flex-direction:column;gap:4px;margin-bottom:16px;"></div><h3>Power Configuration</h3><div class="form-grid"><label class="field"><span>Power Source<span class="tooltip-icon" tabindex="0" data-tooltip="Primary power supply feeding the device. Battery selection is configured separately below.">?</span></span><select id="powerSource" onchange="updatePowerConfigInfo()"><option value="grid">Grid AC</option><option value="solar">Solar (Passive Charger)</option><option value="solar_mppt">Solar + Non-Monitored MPPT</option><option value="solar_modbus_mppt">Solar + Modbus MPPT (RS-485)</option></select></label><label class="field"><span>Battery<span class="tooltip-icon" tabindex="0" data-tooltip="Battery chemistry. Lead-acid variants share thresholds; Flooded uses a higher equalization ceiling. Select None for grid-only or solar-direct installs.">?</span></span><select id="batteryType" onchange="updatePowerConfigInfo()"><option value="none">None (no battery)</option><option value="agm" selected>AGM (Sealed)</option><option value="sla">SLA (Sealed Lead-Acid)</option><option value="flooded">Flooded (Wet Cell)</option><option value="gel">Gel</option><option value="lifepo4">LiFePO4</option><option value="li_ion">Li-ion (NMC)</option><option value="lipo">LiPo (single cell)</option><option value="custom">Custom (manual thresholds)</option></select></label><label class="field" id="batteryVoltageField"><span>Battery Pack Voltage<span class="tooltip-icon" tabindex="0" data-tooltip="Nominal pack voltage. 24V scales all thresholds 2x from the 12V baseline. 24V support is experimental — verify Vin divider headroom.">?</span></span><select id="batteryVoltage"><option value="12" selected>12V</option><option value="24">24V (experimental)</option></select></label><label class="field"><span>Voltage Monitor<span class="tooltip-icon" tabindex="0" data-tooltip="Selects which hardware reports the battery voltage. None: no voltage monitoring; Voltage Divider: external resistor divider on an Opta analog input; RS485: SunSaver MPPT read over Modbus RS-485. Voltage Divider is required for accurate solar-only sunset detection.">?</span></span><select id="voltageMonitor" onchange="updatePowerConfigInfo()"><option value="none">None</option><option value="vin-divider">Voltage Divider</option><option value="rs485">RS485 (SunSaver Modbus)</option></select></label></div><div id="powerCombinationWarning" style="display:none;background:#fff3cd;border:1px solid #ffc107;color:#856404;padding:10px 12px;margin-bottom:12px;border-radius:var(--radius);font-size:0.88rem;"></div><div id="powerConfigInfo" style="display:none;background:var(--chip);border:1px solid var(--card-border);padding:12px;margin-bottom:16px;font-size:0.9rem;color:var(--muted);"><strong>Hardware Requirement:</strong> Modbus MPPT requires Opta WiFi (AFX00002) or Opta RS485 (AFX00001). Opta Lite (AFX00003) needs an external RS485 transceiver.</div><div id="vinConfigSection" style="display:none;background:var(--chip);border:1px solid var(--card-border);padding:12px;margin-bottom:16px;border-radius:var(--radius);"><strong style="display:block;margin-bottom:8px;">Vin Monitor — Voltage Divider Configuration</strong><p style="font-size:0.85rem;color:var(--muted);margin:0 0 12px;">Wire a voltage divider from the battery to an Opta analog input: Battery+ → R1 → Pin → R2 → GND</p><div class="form-grid"><label class="field"><span>Analog Pin</span><select id="vinPin"><option value="0">A0</option><option value="1">A1</option><option value="2">A2</option><option value="3">A3</option><option value="4">A4</option><option value="5">A5</option><option value="6">A6</option><option value="7">A7</option></select></label><label class="field"><span>R1 High-side (kΩ)</span><input id="vinR1" type="number" value="22" min="1" max="1000" step="0.1" onchange="updateVinCalc()"></label><label class="field"><span>R2 Low-side (kΩ)</span><input id="vinR2" type="number" value="47" min="1" max="1000" step="0.1" onchange="updateVinCalc()"></label></div><div id="vinCalcInfo" style="margin-top:8px;font-size:0.85rem;color:var(--muted);"></div></div><div id="solarOnlyConfigSection" style="display:none;background:var(--chip);border:1px solid var(--card-border);padding:12px;margin-bottom:16px;border-radius:var(--radius);"><strong style="display:block;margin-bottom:8px;">Solar-Only (No Battery) Settings</strong><p style="font-size:0.85rem;color:var(--muted);margin:0 0 12px;">This device is powered directly by a solar panel without battery backup. It will only operate during daylight hours.</p><div class="form-grid"><label class="field" id="solarOnlyDebounceVField"><span>Startup Debounce Voltage (V)<span class="tooltip-icon" tabindex="0" data-tooltip="Minimum Vin voltage before the system considers power stable enough to start. Only applies when Vin divider is connected.">?</span></span><input id="solarOnlyDebounceV" type="number" value="10" min="5" max="20" step="0.5"></label><label class="field" id="solarOnlyDebounceSField"><span>Debounce Duration (sec)<span class="tooltip-icon" tabindex="0" data-tooltip="Number of seconds the voltage must remain above the debounce threshold. Only applies when Vin divider is connected.">?</span></span><input id="solarOnlyDebounceSec" type="number" value="30" min="5" max="300"></label><label class="field" id="solarOnlyWarmupField"><span>Startup Warmup (sec)<span class="tooltip-icon" tabindex="0" data-tooltip="Fixed warmup timer used when no Vin divider is installed. The device waits this long after boot before reading sensors.">?</span></span><input id="solarOnlyWarmupSec" type="number" value="60" min="10" max="600"></label><label class="field" id="solarOnlySensorGateField"><span>Sensor Gate Voltage (V)<span class="tooltip-icon" tabindex="0" data-tooltip="Minimum Vin voltage required before sensor readings are taken. 4-20mA sensors typically need at least 11V excitation. Only applies when Vin divider is connected.">?</span></span><input id="solarOnlySensorGateV" type="number" value="11" min="5" max="20" step="0.5"></label><label class="field" id="solarOnlySunsetVField"><span>Sunset Voltage (V)<span class="tooltip-icon" tabindex="0" data-tooltip="When Vin drops below this and continues declining, the device saves state and prepares for power loss. Only applies when Vin divider is connected.">?</span></span><input id="solarOnlySunsetV" type="number" value="10" min="5" max="20" step="0.5"></label><label class="field"><span>Sunset Confirm Duration (sec)<span class="tooltip-icon" tabindex="0" data-tooltip="How long voltage must be declining below sunset threshold before triggering shutdown save.">?</span></span><input id="solarOnlySunsetSec" type="number" value="120" min="30" max="600"></label><label class="field"><span>Opportunistic Report (hours)<span class="tooltip-icon" tabindex="0" data-tooltip="If more than this many hours have passed since the last daily report, send one immediately on startup. For solar-only, reports cannot be scheduled at a fixed time.">?</span></span><input id="solarOnlyReportHours" type="number" value="20" min="6" max="48"></label></div><div id="solarOnlyBatFailSection" style="display:none;margin-top:12px;border-top:1px solid var(--card-border);padding-top:12px;"><label class="check-box" style="margin-bottom:8px;"><input type="checkbox" id="solarOnlyBatFail"> Enable battery failure fallback<span class="tooltip-icon" tabindex="0" data-tooltip="For solar+battery setups: if the battery voltage stays critically low for extended time, automatically switch to solar-only behaviors (opportunistic reporting, sunset protocol).">?</span></label><label class="field"><span>Failure Threshold (readings)<span class="tooltip-icon" tabindex="0" data-tooltip="Number of consecutive critical-voltage readings before declaring battery failure.">?</span></span><input id="solarOnlyBatFailCount" type="number" value="10" min="3" max="50"></label></div></div><h3>Sensors</h3><div id="sensorsContainer"></div><div class="actions" style="margin-bottom: 24px;"><button type="button" id="addSensorBtn" class="secondary">+ Add Sensor</button></div><h3>Inputs (Buttons &amp; Switches)</h3><p style="color: var(--muted); font-size: 0.9rem; margin-bottom: 12px;">Configure physical inputs for actions like clearing relay alarms.</p><div id="inputsContainer"></div><div class="actions" style="margin-bottom: 24px;"><button type="button" id="addInputBtn" class="secondary">+ Add Input</button></div><div class="actions"><button type="submit" id="sendConfigBtn">Save Configuration to Device</button><button type="button" id="retryConfigBtn" class="secondary" style="display:none">Retry Send to Notecard</button><button type="button" id="syncRequestBtn" class="secondary" style="display:none" title="Force the client Notecard to sync inbound notes (useful for weak signal)">Request Client Sync</button></div></form></div></main><div id="toast"></div><div id="selectClientModal" class="modal hidden"><div class="modal-content"><div class="modal-header"><h2>Load Configuration</h2><button class="modal-close" onclick="closeSelectClientModal()">&times;</button></div><div id="clientList" class="client-list"><div class="empty-state">Loading clients...</div></div></div></div><datalist id="relayTargetSuggestions"></datalist><input type="file" id="importFileInput" accept=".json" style="display:none" />
+<div id="configStatus" style="display:none;padding:12px;margin-bottom:16px;border-radius:var(--radius);background:#e6f2ff;border:1px solid #b3d9ff;color:#0066cc;"></div><form id="generatorForm"><div class="form-grid"><label class="field"><span>Product UID <span class="tooltip-icon" tabindex="0" data-tooltip="Blues Notehub Product UID. Must match the server's Product UID for client-server communication.">?</span></span><input id="productUid" type="text" placeholder="com.company.product:project" required></label><label class="field"><span>Device UID</span><input id="clientUid" type="text" placeholder="dev:xxxxxxxx"></label><label class="field"><span>Site Name</span><input id="siteName" type="text" placeholder="Site Name" required></label><label class="field"><span>Device Label</span><input id="deviceLabel" type="text" placeholder="Device Label" required></label><label class="field"><span>Client Fleet</span><input id="clientFleet" type="text" placeholder="Client Fleet"></label><label class="field"><span>Server Fleet</span><input id="serverFleet" type="text" value="tankalarm-server"></label><label class="field"><span>Sample Minutes</span><input id="sampleMinutes" type="number" value="30" min="1" max="1092"></label></div><h3>Daily Report Contacts</h3><p style="color: var(--muted); font-size: 0.9rem; margin-bottom: 12px;">Contacts who receive the fleet-wide daily summary email — this edits the same master list as the <a href="/contacts">Contacts</a> page, where the email send time and time zone are set. This client publishes its daily telemetry ahead of the email by the offset below; if you later change the email time, re-save this config so the client's send time follows it.</p><div class="form-grid" style="margin-bottom:8px;"><label class="field"><span>Client Data Send Time<span class="tooltip-icon" tabindex="0" data-tooltip="When this client takes and publishes its daily telemetry reading, expressed as time BEFORE the daily email. Ensures fresh data is on the server when the email is compiled.">?</span></span><select id="dailyOffsetSelect"><option value="0">T-0:00 (with the email)</option><option value="30">T-0:30</option><option value="60">T-1:00</option><option value="90">T-1:30</option><option value="120" selected>T-2:00 (default)</option><option value="150">T-2:30</option><option value="180">T-3:00</option><option value="210">T-3:30</option><option value="240">T-4:00</option><option value="270">T-4:30</option><option value="300">T-5:00</option><option value="330">T-5:30</option><option value="360">T-6:00</option><option value="390">T-6:30</option><option value="420">T-7:00</option><option value="450">T-7:30</option><option value="480">T-8:00</option></select></label><div class="field"><span>Daily Email Time</span><div id="dailyEmailTimeDisplay" style="padding:10px 12px;background:var(--chip);border:1px solid var(--card-border);">Loading...</div></div></div><p id="dailyOffsetHint" style="color:var(--muted);font-size:0.85rem;margin:0 0 12px;"></p><div id="dailyContactsList" style="display:flex;flex-direction:column;gap:4px;margin-bottom:16px;"></div><h3>Power Configuration</h3><div class="form-grid"><label class="field"><span>Power Source<span class="tooltip-icon" tabindex="0" data-tooltip="Primary power supply feeding the device. Battery selection is configured separately below.">?</span></span><select id="powerSource" onchange="updatePowerConfigInfo()"><option value="grid">Grid AC</option><option value="solar">Solar (Passive Charger)</option><option value="solar_mppt">Solar + Non-Monitored MPPT</option><option value="solar_modbus_mppt">Solar + Modbus MPPT (RS-485)</option></select></label><label class="field"><span>Battery<span class="tooltip-icon" tabindex="0" data-tooltip="Battery chemistry. Lead-acid variants share thresholds; Flooded uses a higher equalization ceiling. Select None for grid-only or solar-direct installs.">?</span></span><select id="batteryType" onchange="updatePowerConfigInfo()"><option value="none">None (no battery)</option><option value="agm" selected>AGM (Sealed)</option><option value="sla">SLA (Sealed Lead-Acid)</option><option value="flooded">Flooded (Wet Cell)</option><option value="gel">Gel</option><option value="lifepo4">LiFePO4</option><option value="li_ion">Li-ion (NMC)</option><option value="lipo">LiPo (single cell)</option><option value="custom">Custom (manual thresholds)</option></select></label><label class="field" id="batteryVoltageField"><span>Battery Pack Voltage<span class="tooltip-icon" tabindex="0" data-tooltip="Nominal pack voltage. 24V scales all thresholds 2x from the 12V baseline. 24V support is experimental — verify Vin divider headroom.">?</span></span><select id="batteryVoltage"><option value="12" selected>12V</option><option value="24">24V (experimental)</option></select></label><label class="field" id="batteryCapacityField"><span>Battery Capacity (Ah)<span class="tooltip-icon" tabindex="0" data-tooltip="The whole battery bank's capacity in amp hours, from its label (for lead-acid, the 20-hour rate). Two 75 Ah batteries side by side make 150 Ah; two in series for 24 V make 75 Ah. The server judges the battery against the solar panel and the site's use with it. Leave it empty when it is not known: nothing is then judged against it.">?</span></span><input id="batteryCapacityAh" type="text" inputmode="decimal" placeholder="e.g. 75"></label><label class="field" id="batteryModelField"><span>Battery Model<span class="tooltip-icon" tabindex="0" data-tooltip="Make and model as printed on the battery, up to 40 characters. Kept for reference, and saved only with a capacity.">?</span></span><input id="batteryModel" type="text" maxlength="40" placeholder="e.g. Optima YELLOWTOP D31T"></label><label class="field"><span>Voltage Monitor<span class="tooltip-icon" tabindex="0" data-tooltip="Selects which hardware reports the battery voltage. None: no voltage monitoring; Voltage Divider: external resistor divider on an Opta analog input; RS485: SunSaver MPPT read over Modbus RS-485. Voltage Divider is required for accurate solar-only sunset detection.">?</span></span><select id="voltageMonitor" onchange="updatePowerConfigInfo()"><option value="none">None</option><option value="vin-divider">Voltage Divider</option><option value="rs485">RS485 (SunSaver Modbus)</option></select></label></div><div id="powerCombinationWarning" style="display:none;background:#fff3cd;border:1px solid #ffc107;color:#856404;padding:10px 12px;margin-bottom:12px;border-radius:var(--radius);font-size:0.88rem;"></div><div id="powerConfigInfo" style="display:none;background:var(--chip);border:1px solid var(--card-border);padding:12px;margin-bottom:16px;font-size:0.9rem;color:var(--muted);"><strong>Hardware Requirement:</strong> Modbus MPPT requires Opta WiFi (AFX00002) or Opta RS485 (AFX00001). Opta Lite (AFX00003) needs an external RS485 transceiver.</div><div id="vinConfigSection" style="display:none;background:var(--chip);border:1px solid var(--card-border);padding:12px;margin-bottom:16px;border-radius:var(--radius);"><strong style="display:block;margin-bottom:8px;">Vin Monitor — Voltage Divider Configuration</strong><p style="font-size:0.85rem;color:var(--muted);margin:0 0 12px;">Wire a voltage divider from the battery to an Opta analog input: Battery+ → R1 → Pin → R2 → GND</p><div class="form-grid"><label class="field"><span>Analog Pin</span><select id="vinPin"><option value="0">A0</option><option value="1">A1</option><option value="2">A2</option><option value="3">A3</option><option value="4">A4</option><option value="5">A5</option><option value="6">A6</option><option value="7">A7</option></select></label><label class="field"><span>R1 High-side (kΩ)</span><input id="vinR1" type="number" value="22" min="1" max="1000" step="0.1" onchange="updateVinCalc()"></label><label class="field"><span>R2 Low-side (kΩ)</span><input id="vinR2" type="number" value="47" min="1" max="1000" step="0.1" onchange="updateVinCalc()"></label></div><div id="vinCalcInfo" style="margin-top:8px;font-size:0.85rem;color:var(--muted);"></div></div><div id="solarOnlyConfigSection" style="display:none;background:var(--chip);border:1px solid var(--card-border);padding:12px;margin-bottom:16px;border-radius:var(--radius);"><strong style="display:block;margin-bottom:8px;">Solar-Only (No Battery) Settings</strong><p style="font-size:0.85rem;color:var(--muted);margin:0 0 12px;">This device is powered directly by a solar panel without battery backup. It will only operate during daylight hours.</p><div class="form-grid"><label class="field" id="solarOnlyDebounceVField"><span>Startup Debounce Voltage (V)<span class="tooltip-icon" tabindex="0" data-tooltip="Minimum Vin voltage before the system considers power stable enough to start. Only applies when Vin divider is connected.">?</span></span><input id="solarOnlyDebounceV" type="number" value="10" min="5" max="20" step="0.5"></label><label class="field" id="solarOnlyDebounceSField"><span>Debounce Duration (sec)<span class="tooltip-icon" tabindex="0" data-tooltip="Number of seconds the voltage must remain above the debounce threshold. Only applies when Vin divider is connected.">?</span></span><input id="solarOnlyDebounceSec" type="number" value="30" min="5" max="300"></label><label class="field" id="solarOnlyWarmupField"><span>Startup Warmup (sec)<span class="tooltip-icon" tabindex="0" data-tooltip="Fixed warmup timer used when no Vin divider is installed. The device waits this long after boot before reading sensors.">?</span></span><input id="solarOnlyWarmupSec" type="number" value="60" min="10" max="600"></label><label class="field" id="solarOnlySensorGateField"><span>Sensor Gate Voltage (V)<span class="tooltip-icon" tabindex="0" data-tooltip="Minimum Vin voltage required before sensor readings are taken. 4-20mA sensors typically need at least 11V excitation. Only applies when Vin divider is connected.">?</span></span><input id="solarOnlySensorGateV" type="number" value="11" min="5" max="20" step="0.5"></label><label class="field" id="solarOnlySunsetVField"><span>Sunset Voltage (V)<span class="tooltip-icon" tabindex="0" data-tooltip="When Vin drops below this and continues declining, the device saves state and prepares for power loss. Only applies when Vin divider is connected.">?</span></span><input id="solarOnlySunsetV" type="number" value="10" min="5" max="20" step="0.5"></label><label class="field"><span>Sunset Confirm Duration (sec)<span class="tooltip-icon" tabindex="0" data-tooltip="How long voltage must be declining below sunset threshold before triggering shutdown save.">?</span></span><input id="solarOnlySunsetSec" type="number" value="120" min="30" max="600"></label><label class="field"><span>Opportunistic Report (hours)<span class="tooltip-icon" tabindex="0" data-tooltip="If more than this many hours have passed since the last daily report, send one immediately on startup. For solar-only, reports cannot be scheduled at a fixed time.">?</span></span><input id="solarOnlyReportHours" type="number" value="20" min="6" max="48"></label></div><div id="solarOnlyBatFailSection" style="display:none;margin-top:12px;border-top:1px solid var(--card-border);padding-top:12px;"><label class="check-box" style="margin-bottom:8px;"><input type="checkbox" id="solarOnlyBatFail"> Enable battery failure fallback<span class="tooltip-icon" tabindex="0" data-tooltip="For solar+battery setups: if the battery voltage stays critically low for extended time, automatically switch to solar-only behaviors (opportunistic reporting, sunset protocol).">?</span></label><label class="field"><span>Failure Threshold (readings)<span class="tooltip-icon" tabindex="0" data-tooltip="Number of consecutive critical-voltage readings before declaring battery failure.">?</span></span><input id="solarOnlyBatFailCount" type="number" value="10" min="3" max="50"></label></div></div><div id="solarPanelSection" style="display:none;background:var(--chip);border:1px solid var(--card-border);padding:12px;margin-bottom:16px;border-radius:var(--radius);"><strong style="display:block;margin-bottom:8px;">Solar Panel</strong><p style="font-size:0.85rem;color:var(--muted);margin:0 0 12px;">Copy these from the label sticker on the back of the panel. The server compares the best half hour of charging with the rated power times the number of panels, to say when the panel looks weak or too small for its site. Leave them all empty when the label is not known: nothing is then judged against it. The other figures are kept for reference.</p><div class="form-grid"><label class="field"><span>Model<span class="tooltip-icon" tabindex="0" data-tooltip="Make and model as printed on the label, up to 40 characters.">?</span></span><input id="panelModel" type="text" maxlength="40" placeholder="e.g. Kyocera KC70"></label><label class="field"><span>Rated Power per Panel (W)<span class="tooltip-icon" tabindex="0" data-tooltip="Pmax on the label: the most power one panel gives, in watts, at standard test conditions. The other figures are saved only with it.">?</span></span><input id="panelWatts" type="text" inputmode="decimal" placeholder="e.g. 70"></label><label class="field"><span>Vmp (V)<span class="tooltip-icon" tabindex="0" data-tooltip="Voltage at maximum power, from the label.">?</span></span><input id="panelVmp" type="text" inputmode="decimal" placeholder="e.g. 16.9"></label><label class="field"><span>Imp (A)<span class="tooltip-icon" tabindex="0" data-tooltip="Current at maximum power, from the label.">?</span></span><input id="panelImp" type="text" inputmode="decimal" placeholder="e.g. 4.14"></label><label class="field"><span>Voc (V)<span class="tooltip-icon" tabindex="0" data-tooltip="Open-circuit voltage, from the label: the panel with nothing connected.">?</span></span><input id="panelVoc" type="text" inputmode="decimal" placeholder="e.g. 21.5"></label><label class="field"><span>Isc (A)<span class="tooltip-icon" tabindex="0" data-tooltip="Short-circuit current, from the label.">?</span></span><input id="panelIsc" type="text" inputmode="decimal" placeholder="e.g. 4.35"></label><label class="field"><span>Number of Panels<span class="tooltip-icon" tabindex="0" data-tooltip="How many panels of this model feed the charge controller, 1 to 100. Empty counts as 1.">?</span></span><input id="panelCount" type="text" inputmode="decimal" placeholder="1"></label></div><div id="batterySizingNote" role="status" style="display:none;background:#fff3cd;border:1px solid #ffc107;color:#856404;padding:10px 12px;margin-top:12px;border-radius:var(--radius);font-size:0.88rem;"></div></div><h3>Sensors</h3><div id="sensorsContainer"></div><div class="actions" style="margin-bottom: 24px;"><button type="button" id="addSensorBtn" class="secondary">+ Add Sensor</button></div><h3>Inputs (Buttons &amp; Switches)</h3><p style="color: var(--muted); font-size: 0.9rem; margin-bottom: 12px;">Configure physical inputs for actions like clearing relay alarms.</p><div id="inputsContainer"></div><div class="actions" style="margin-bottom: 24px;"><button type="button" id="addInputBtn" class="secondary">+ Add Input</button></div><div class="actions"><button type="submit" id="sendConfigBtn">Save Configuration to Device</button><button type="button" id="retryConfigBtn" class="secondary" style="display:none">Retry Send to Notecard</button><button type="button" id="syncRequestBtn" class="secondary" style="display:none" title="Force the client Notecard to sync inbound notes (useful for weak signal)">Request Client Sync</button></div></form></div></main><div id="toast"></div><div id="selectClientModal" class="modal hidden"><div class="modal-content"><div class="modal-header"><h2>Load Configuration</h2><button class="modal-close" onclick="closeSelectClientModal()">&times;</button></div><div id="clientList" class="client-list"><div class="empty-state">Loading clients...</div></div></div></div><datalist id="relayTargetSuggestions"></datalist><input type="file" id="importFileInput" accept=".json" style="display:none" />
 <script>
 (async () => {
 const token=localStorage.getItem('tankalarm_token');const _s=localStorage.getItem('tankalarm_session');if(!token||!_s){window.location.href='/login?redirect='+encodeURIComponent(window.location.pathname);return;}const _F=window.fetch;window.fetch=function(u,o){if(!o)o={};if(!o.headers)o.headers={};if(o.headers instanceof Headers)o.headers.set('X-Session',_s);else o.headers['X-Session']=_s;return _F.call(window,u,o).then(function(r){if(r.status===401){localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login?reason=expired';}return r;});};async function _ckSess(){const sid=localStorage.getItem('tankalarm_session');if(!sid){window.location.href='/login?reason=expired';return;}try{const r=await fetch('/api/session/check');const d=await r.json();if(!d.valid){localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login?reason=expired';}}catch(e){}}document.addEventListener('visibilitychange',()=>{if(!document.hidden)_ckSess();});setInterval(_ckSess,30000);
 const state={paused:false,clients:[]};
 const els={toast:document.getElementById('toast'),form:document.getElementById('generatorForm'),productUid:document.getElementById('productUid'),clientUid:document.getElementById('clientUid'),clientList:document.getElementById('clientList'),selectClientModal:document.getElementById('selectClientModal'),loadFromCloudBtn:document.getElementById('loadFromCloudBtn'),siteName:document.getElementById('siteName'),deviceLabel:document.getElementById('deviceLabel'),clientFleet:document.getElementById('clientFleet'),serverFleet:document.getElementById('serverFleet'),sampleMinutes:document.getElementById('sampleMinutes'),powerSource:document.getElementById('powerSource')};
-function showToast(m,e,dur){if(els.toast){els.toast.innerText=m;els.toast.style.background=e==='warn'?'#d97706':e?'#dc2626':'#0284c7';els.toast.classList.add('show');setTimeout(()=>els.toast.classList.remove('show'),dur||3000);}}
+/* A toast stays up as long as its words take to read: 300 ms a word (about 200 words a minute), never
+under 3 s, and longer where the caller asks for longer. The server's answer to a save that is too large
+says in some 40 words what may be left out. A toast shown while another is up takes its place with a
+time of its own: the other's timer would hide it early. */
+function showToast(m,e,dur){if(els.toast){clearTimeout(els.toast._t);els.toast.innerText=m;els.toast.style.background=e==='warn'?'#d97706':e?'#dc2626':'#0284c7';els.toast.classList.add('show');els.toast._t=setTimeout(()=>els.toast.classList.remove('show'),Math.max(dur||0,3000,String(m).split(/\s+/).length*300));}}
 
 const pauseBtn=document.getElementById('pauseBtn');function renderPauseBtn(){if(pauseBtn){pauseBtn.style.display=state.paused?'':'none';}}
 async function loadPauseState(){try{const r=await fetch('/api/clients?summary=1');const d=await r.json();if(d&&d.srv){state.paused=!!d.srv.ps;renderPauseBtn();}}catch(e){}}
 if(pauseBtn)pauseBtn.addEventListener('click',async()=>{try{const r=await fetch('/api/pause',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({paused:false})});if(r.ok){state.paused=false;renderPauseBtn();showToast('Resumed');}else throw new Error('Failed');}catch(e){showToast('Error resuming',true);}});
+/* Until the server's first answer the form has no handler of its own (submitConfig(), below): Save,
+or Enter in one of its fields, would have the browser load the page again, empty, and what was typed
+(or given back by a browser that brings the page back from its history) would be lost. So until then
+a save is stopped, and the toast says why. While the server does not answer, nothing can be saved,
+and nothing typed is lost. */
+const stopSave=e=>{e.preventDefault();showToast('The page is still loading, so nothing was saved. Try again in a moment.',true);};
+if(els.form)els.form.addEventListener('submit',stopSave);
+/* This wait for the server's first answer also holds basicInit() back until a browser that brings
+the page back from its history has given back the form: see basicInit(). */
 await loadPauseState();
 window.validatePowerCombination=function(){
   const ps=document.getElementById('powerSource').value||'grid';
@@ -2176,6 +2756,12 @@ window.updatePowerConfigInfo=function(){
   /* Hide battery voltage selector when no battery */
   const bvField=document.getElementById('batteryVoltageField');
   if(bvField)bvField.style.display=(bt==='none'||bt==='lipo')?'none':'flex';
+  /* ... and the battery's capacity and model with it: they are not sent then (collectBattery()), and
+  their inputs are disabled while they are hidden, as the panel's are (below) */
+  ['batteryCapacityField','batteryModelField'].forEach(fid=>{const el=document.getElementById(fid);
+    if(el)el.style.display=(bt==='none'||bt==='lipo')?'none':'flex';});
+  ['batteryCapacityAh','batteryModel'].forEach(id=>{const el=document.getElementById(id);
+    if(el)el.disabled=bt==='none'||bt==='lipo';});
   /* Hardware-requirement banner */
   const i=document.getElementById('powerConfigInfo');
   if(i){
@@ -2195,8 +2781,201 @@ window.updatePowerConfigInfo=function(){
   /* Battery failure fallback only meaningful when there IS a battery on solar */
   const batFailSec=document.getElementById('solarOnlyBatFailSection');
   if(batFailSec)batFailSec.style.display=(ps.startsWith('solar')&&bt!=='none')?'block':'none';
+  /* The panel's label: only for a SunSaver read over RS-485, whose polls give the days judged. While
+  the block is hidden its inputs are disabled, as the browser checks no disabled input before a save:
+  a model longer than its maxlength (from a stored or imported config, once edited) would otherwise
+  stop the save with no word of why, as the browser cannot show its message on a hidden input. A
+  disabled input keeps what it holds. The inputs are not disabled in their markup: a browser that
+  brings the page back from its history (Back, when it has not kept the page in its back/forward
+  cache, or a tab that it restores) gives back what each input held, but nothing to an input that is
+  disabled when it does so, and the figures typed would be lost. So this function must not run before
+  then (basicInit()). */
+  const sp=document.getElementById('solarPanelSection');if(sp)sp.style.display=vmon==='rs485'?'block':'none';
+  SOLAR_PANEL_FIELDS.forEach(f=>{const el=document.getElementById(f[0]);if(el)el.disabled=vmon!=='rs485';});
   validatePowerCombination();
+  /* The note of the battery against the panel's label, which goes by all of the above */
+  updateBatterySizingNote();
 };window.updateVinCalc=function(){const r1=parseFloat(document.getElementById('vinR1').value)||22;const r2=parseFloat(document.getElementById('vinR2').value)||47;const ratio=r2/(r1+r2);const maxV=(10.0/ratio).toFixed(1);const bleed=(12/(r1+r2)*1000).toFixed(1);document.getElementById('vinCalcInfo').innerHTML='Divider ratio: '+ratio.toFixed(4)+' — Max readable: '+maxV+'V — Quiescent draw at 12V: ~'+bleed+'µA';};
+/* SOLAR PANEL LABEL, kept in the config as "solarPanel". The server judges the panel's days by the
+rated power times the number of panels (panelday::labelWatts()); the other figures are for people,
+and the client takes no notice of any. The limits are TankAlarm_PanelDay.h's. Figures are rounded
+as a label gives them (the third member is the scale). The figures are typed into text inputs that
+bring up a keypad for numbers, not into number inputs, so that the page sees what was typed and says
+what is wrong with it: a number input gives the page nothing for what it cannot read ("70 W", "1e"),
+and Chrome in English takes "70,5" typed into one for 705. */
+const SOLAR_PANEL_FIELDS=[['panelModel','model'],['panelWatts','watts',10],['panelVmp','vmp',100],
+  ['panelImp','imp',100],['panelVoc','voc',100],['panelIsc','isc',100],['panelCount','count']];
+/* A phone's keypad for numbers may offer only its region's decimal separator: an iPhone set to a
+region that writes 16,9 is reported to show a comma and no point. So a figure of digits with one
+comma and one or two digits after it ("16,9", "4,14") is read with the comma as its point, in the
+panel's figures and count and in the battery's capacity. Any other comma is refused
+(collectSolarPanel(), collectBattery()): "1,000" may be a thousands separator, "1,000.5" and
+"1.000,5" have a point too, and "70," has no digit after it. Many of the regions that write 16,9
+write a thousand as "1.000", which would be read as 1. A label gives the rated power to a tenth at
+the most, and the capacity is whole Ah, so in these two a figure of one to three digits, the first
+not 0, a point and three digits ("1.000", "2.500") is refused too (thousandsPoint()). One with a 0
+before the point is no thousand: "0.449" is a rated power typed in kW, which has words of its own.
+The panel's other figures and count are read as they are, as their limits are under a thousand:
+"16.904" is a Vmp. */
+const decimalComma=s=>/^[0-9]*,[0-9]{1,2}$/.test(s)?s.replace(',','.'):s;
+const thousandsPoint=s=>/^[1-9][0-9]{0,2}\.[0-9]{3}$/.test(s);
+const SOLAR_PANEL_MODEL_MAX=40,SOLAR_PANEL_WATTS_MAX=20000,SOLAR_PANELS_MAX=100,SOLAR_PANEL_FIGURE_MAX=200;
+function fillSolarPanel(p){
+  const o=(p&&typeof p==='object'&&!Array.isArray(p))?p:{};
+  SOLAR_PANEL_FIELDS.forEach(f=>{const el=document.getElementById(f[0]);if(!el)return;const v=o[f[1]];
+    el.value=typeof v==='number'?String(f[2]?Math.round(v*f[2])/f[2]:v):(typeof v==='string'?v:'');});
+}
+function collectSolarPanel(){
+  const raw={},scale={},refuse=m=>({error:'Solar panel: '+m});
+  SOLAR_PANEL_FIELDS.forEach(f=>{const el=document.getElementById(f[0]);
+    const v=el&&el.value!=null?String(el.value).trim():'';raw[f[1]]=f[1]==='model'?v:decimalComma(v);
+    scale[f[1]]=f[2];});
+  const figure=k=>Math.round(Number(raw[k])*scale[k])/scale[k];
+  const model=Array.from(raw.model.replace(/[\x00-\x1f\x7f]/g,'')).slice(0,SOLAR_PANEL_MODEL_MAX).join('').trim();
+  if(!model&&['watts','vmp','imp','voc','isc','count'].every(k=>raw[k]===''))return {panel:null};
+  if(raw.watts==='')return refuse('enter the rated power from its label, or clear the other panel figures.');
+  /* A decimal comma was read as a point above (decimalComma()). Any other comma may be a thousands
+  separator ("1,000"), stands with a point ("1,000.5", "1.000,5") or has no digit after it ("70,"),
+  and Number() reads no number in any of them: the page names the first figure that has one, and
+  says how to write it, in words that can be followed on a keypad that has only a comma. A count
+  with such a comma is not a whole number, as the count's own refusal says. */
+  const comma=['watts','vmp','imp','voc','isc'].find(k=>raw[k].includes(','));
+  if(comma){
+    return refuse((comma==='watts'?'the rated power':comma.charAt(0).toUpperCase()+comma.slice(1))+
+      ' has a comma that is not a decimal one. Write decimals as 70.5 or 70,5, and no thousands '+
+      'separator, as 1000.');
+  }
+  if(thousandsPoint(raw.watts)){
+    return refuse('the rated power has a point that may be a thousands separator. Write a thousand as '+
+      '1000, and decimals as 70.5 or 70,5.');
+  }
+  const watts=figure('watts');
+  if(!(watts>0&&watts<=SOLAR_PANEL_WATTS_MAX)){
+    return refuse('the rated power must be a number of watts above 0 and at most '+SOLAR_PANEL_WATTS_MAX+'.');
+  }
+  const count=raw.count===''?1:Number(raw.count);
+  if(!Number.isInteger(count)||count<1||count>SOLAR_PANELS_MAX){
+    return refuse('the number of panels must be a whole number from 1 to '+SOLAR_PANELS_MAX+'.');
+  }
+  if(watts*count>SOLAR_PANEL_WATTS_MAX){
+    return refuse(count+' panels of '+watts+' W come to more than the '+SOLAR_PANEL_WATTS_MAX+
+      ' W in all that the server judges.');
+  }
+  /* Under half a watt in all is no label to the server either: panelday::labelWatts() rounds it to
+  0 W. The total is the exact one in tenths of a watt, rounded half up as batterySizingText() takes
+  it, so that the page refuses just the labels that the server reads as none. Such a label is most
+  likely a rated power typed in kW. */
+  if(Math.floor((Math.round(watts*10)*count+5)/10)<1){
+    return refuse((count===1?watts+' W is under half a watt':count+' panels of '+watts+
+      ' W come to under half a watt in all')+', which the server reads as no label. Enter the rated '+
+      'power in watts, not kW.');
+  }
+  const panel={};if(model)panel.model=model;panel.watts=watts;
+  for(const k of ['vmp','imp','voc','isc']){
+    if(raw[k]==='')continue;
+    const v=figure(k);
+    if(!(v>0&&v<=SOLAR_PANEL_FIGURE_MAX)){
+      return refuse(k.charAt(0).toUpperCase()+k.slice(1)+' must be a number above 0 and at most '+
+        SOLAR_PANEL_FIGURE_MAX+'.');
+    }
+    panel[k]=v;
+  }
+  if(panel.vmp!==undefined&&panel.voc!==undefined&&panel.vmp>panel.voc){
+    return refuse('Vmp is above Voc. On the label Vmp is the lower of the two.');
+  }
+  if(panel.imp!==undefined&&panel.isc!==undefined&&panel.imp>panel.isc){
+    return refuse('Imp is above Isc. On the label Imp is the lower of the two.');
+  }
+  panel.count=count;return {panel:panel};
+}
+/* BATTERY CAPACITY AND MODEL, kept in the config's "batteryConfig" beside the battery's type and
+voltage: "capacityAh", whole amp hours of the whole bank, and "model". The server judges the battery
+against the panel's label and the site's use with the capacity (panelday::readSettings()); the model is
+for people, and the client takes no notice of either. Neither is sent for no battery or LiPo, whose
+fields are hidden then (their inputs disabled, as the panel's are), nor a model without a capacity.
+The capacity is typed into a text input, as the panel's figures are, so that the page sees what was
+typed: a decimal comma in it is read as a point, and a thousand written with a point refused, as in
+the rated power (decimalComma(), thousandsPoint()). The limits, and the figures of the note below,
+are TankAlarm_PanelDay.h's, so that the note says what the server will. */
+const BATTERY_AH_MAX=5000,BATTERY_MODEL_MAX=40,LOSS_PERCENT=77,CHARGE_TENTHS_V=145,LEAST_RATE=20,BIG_RATE=21,
+  NEAR_RATE=13,NEAR_RATE_FLOODED=11,GOOD_RATE=12,GOOD_RATE_FLOODED=10;
+function fillBattery(b){
+  const o=(b&&typeof b==='object'&&!Array.isArray(b))?b:{};
+  const ah=document.getElementById('batteryCapacityAh'),model=document.getElementById('batteryModel');
+  if(ah)ah.value=typeof o.capacityAh==='number'?String(o.capacityAh):'';
+  if(model)model.value=typeof o.model==='string'?o.model:'';
+}
+function collectBattery(){
+  const bt=document.getElementById('batteryType').value||'agm';
+  if(bt==='none'||bt==='lipo')return {battery:{}};
+  const value=id=>{const el=document.getElementById(id);return el&&el.value!=null?String(el.value).trim():'';};
+  const raw=decimalComma(value('batteryCapacityAh'));
+  const clean=value('batteryModel').replace(/[\x00-\x1f\x7f]/g,'');
+  const model=Array.from(clean).slice(0,BATTERY_MODEL_MAX).join('').trim();
+  if(raw===''&&!model)return {battery:{}};
+  if(raw==='')return {error:'Battery: enter its capacity in Ah, or clear its model.'};
+  if(raw.includes(',')){
+    return {error:'Battery: the capacity has a comma that is not a decimal one. Write decimals as 75.5 or '+
+      '75,5, and no thousands separator, as 1000.'};
+  }
+  if(thousandsPoint(raw)){
+    return {error:'Battery: the capacity has a point that may be a thousands separator. Write a thousand as '+
+      '1000, and decimals as 75.5 or 75,5.'};
+  }
+  const ah=Math.round(Number(raw));
+  if(!(Number.isFinite(Number(raw))&&ah>=1&&ah<=BATTERY_AH_MAX)){
+    return {error:'Battery: the capacity must be a number of amp hours from 1 to '+BATTERY_AH_MAX+'.'};
+  }
+  const battery={capacityAh:ah};if(model)battery.model=model;return {battery:battery};
+}
+/* The note under the panel's figures while they are typed, which never stops a save. A lead-acid
+battery that the panel's label charges at under C/20 at a clear noon never quite fills, and sulfates:
+the server warns of it once the settings are saved (panelday::judgeBattery()). From C/13 (C/11 for a
+flooded battery) to C/20 it is on the big side, a quiet note. Only with the RS485 monitor, whose block
+holds the label, and for a lead-acid battery of 12 or 24 V with a capacity. The figures are whole
+numbers, worked as the server works them: the rate C/N rounded half up (panelday::chargeRate()), the
+current at a clear noon rounded down (noonTenths()), and the current and the panel that C/k takes
+rounded up (rateTenths(), rateWatts()). The label's watts are the exact total of the panels, rounded
+half up as panelday::labelWatts() gives them: 15 panels of 4.1 W are 61.5 W, which is 62, where
+Math.round() of the product of the two doubles (61.49999...) would give 61. */
+function updateBatterySizingNote(){
+  const note=document.getElementById('batterySizingNote');if(!note)return;
+  const text=batterySizingText();note.textContent=text;note.style.display=text?'block':'none';
+}
+function batterySizingText(){
+  const bt=document.getElementById('batteryType').value||'agm';
+  const v=parseInt(document.getElementById('batteryVoltage').value,10);
+  if((document.getElementById('voltageMonitor').value||'none')!=='rs485'||
+     ['agm','sla','gel','flooded'].indexOf(bt)<0||(v!==12&&v!==24))return '';
+  const bat=collectBattery(),sp=collectSolarPanel();
+  if(bat.error||!bat.battery.capacityAh||sp.error||!sp.panel)return '';
+  const ah=bat.battery.capacityAh,count=sp.panel.count,w=Math.floor((Math.round(sp.panel.watts*10)*count+5)/10);
+  if(w<1)return '';
+  const num=100*CHARGE_TENTHS_V*ah*v,den=120*LOSS_PERCENT*w,n=Math.floor((2*num+den)/(2*den));
+  const flooded=bt==='flooded',good=flooded?GOOD_RATE_FLOODED:GOOD_RATE;
+  if(n<(flooded?NEAR_RATE_FLOODED:NEAR_RATE))return '';
+  const amps=t=>Math.floor(t/10)+'.'+t%10,noon=Math.floor(12*LOSS_PERCENT*w/(CHARGE_TENTHS_V*v));
+  const panel=k=>Math.floor((num+120*LOSS_PERCENT*k-1)/(120*LOSS_PERCENT*k));
+  const at=' At a clear noon '+(count===1?'the '+w+' W panel charges':'the '+count+' panels ('+w+' W in all) charge')+
+    ' it at about '+amps(noon)+' A, about C/'+n+' for '+ah+' Ah (a panel gives about three quarters of its label in '+
+    'real sun).';
+  if(n>=BIG_RATE){
+    return 'Warning: this battery is too big for the panel.'+at+' A lead-acid battery that gets less than C/'+
+      LEAST_RATE+' never quite fills, and sulfates: it loses capacity year by year, and goes flat sooner in winter. '+
+      'About '+panel(LEAST_RATE)+' W of panel gives C/'+LEAST_RATE+', and '+panel(good)+' W C/'+good+'; a smaller '+
+      'battery also helps where the site\'s backup allows. Saved like this, the site page and an email will warn '+
+      'of it.';
+  }
+  return 'Note: this battery is on the big side for the panel.'+at+(flooded?' A flooded':' A lead-acid')+
+    ' battery fills well with C/'+good+' ('+amps(Math.floor((10*ah+good-1)/good))+' A) or more, which takes about '+
+    panel(good)+' W of panel here; under C/'+LEAST_RATE+' it never quite fills and sulfates.';
+}
+/* The note follows the figures that it reads as they are typed (any of the panel's: one that the save
+would refuse hides it), and the pack's voltage, which has no handler in the markup, as it is chosen */
+['batteryCapacityAh'].concat(SOLAR_PANEL_FIELDS.map(f=>f[0])).forEach(id=>{const el=document.getElementById(id);
+  if(el)el.addEventListener('input',()=>updateBatterySizingNote());});
+const batteryVoltageSelect=document.getElementById('batteryVoltage');
+if(batteryVoltageSelect)batteryVoltageSelect.addEventListener('change',()=>updatePowerConfigInfo());
 /* CONSTANTS */
 const sensorTypes=[{value:0,label:'Digital Input(Float Switch)'},{value:1,label:'Analog Input(0-10V)'},{value:2,label:'Current Loop(4-20mA)'},{value:3,label:'Hall Effect RPM'}];
 const currentLoopTypes=[{value:'pressure',label:'Pressure Sensor(Bottom-Mounted)'},{value:'ultrasonic',label:'Ultrasonic Sensor(Top-Mounted)'}];
@@ -2237,7 +3016,7 @@ document.getElementById('dailyOffsetSelect').addEventListener('change',renderDai
 window.removeMsgSection=function(id){const card=document.getElementById(`sensor-${id}`);card.querySelector('.msg-section').classList.remove('visible');card.querySelector('.add-msg-btn').classList.remove('hidden');};
 window.msgAssocChanged=function(id,cb){const cid=cb.dataset.cid;const aid=currentAlarmId(id);if(!aid){cb.checked=!cb.checked;return;}const c=dirContacts.find(x=>x.id===cid);if(!c)return;if(!Array.isArray(c.alarmAssociations))c.alarmAssociations=[];if(cb.checked){if(!c.alarmAssociations.includes(aid))c.alarmAssociations.push(aid);}else{c.alarmAssociations=c.alarmAssociations.filter(a=>a!==aid);}saveContactsDirectory();};
 window.msgChannelChanged=function(chan,cb){const cid=cb.dataset.cid;const list=chan==='sms'?dirSms:dirEmail;const i=list.indexOf(cid);if(cb.checked&&i<0)list.push(cid);if(!cb.checked&&i>=0)list.splice(i,1);saveContactsDirectory();};
-window.saveContactsDirectory=async function(){try{const r=await fetch('/api/contacts',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({contacts:dirContacts,smsAlertRecipients:dirSms,emailAlertRecipients:dirEmail,dailyReportRecipients:dirDaily})});const d=await r.json();if(d&&d.success){showToast('Contact alert settings saved');}else{showToast('Failed to save contact settings',true);loadContactsDirectory();}}catch(e){showToast('Failed to save contact settings',true);loadContactsDirectory();}};
+window.saveContactsDirectory=async function(){if(!dirLoaded){showToast('The contacts were not loaded, so nothing was saved. Reload the page and try again.',true);return;}try{const r=await fetch('/api/contacts',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({contacts:dirContacts,smsAlertRecipients:dirSms,emailAlertRecipients:dirEmail,dailyReportRecipients:dirDaily})});const d=await r.json();if(d&&d.success){showToast('Contact alert settings saved');}else{showToast((d&&d.error)||'Failed to save contact settings',true);loadContactsDirectory();}}catch(e){showToast('Failed to save contact settings',true);loadContactsDirectory();}};
 window.autoOpenMsgSections=function(){if(!dirLoaded)return;document.querySelectorAll('.sensor-card').forEach(card=>{const id=parseInt(card.id.replace('sensor-',''));const aid=currentAlarmId(id);if(!aid)return;const msgSection=card.querySelector('.msg-section');if(!msgSection||msgSection.classList.contains('visible'))return;const alarmVisible=card.querySelector('.alarm-section').classList.contains('visible');if(!alarmVisible)return;const anyAssoc=dirContacts.some(c=>Array.isArray(c.alarmAssociations)&&c.alarmAssociations.includes(aid));if(anyAssoc)toggleMsgSection(id);});};
 document.getElementById('clientUid').addEventListener('input',()=>{document.querySelectorAll('.msg-section.visible').forEach(sec=>{const card=sec.closest('.sensor-card');if(card)renderMsgContacts(parseInt(card.id.replace('sensor-','')));});});
 loadContactsDirectory();
@@ -2260,6 +3039,12 @@ function sensorKeyFromValue(value){switch(value){case 0:return 'digital';case 2:
 function collectConfig(){if(!validatePowerCombination()){showToast('Invalid power/battery combination — see warning above',true);return null;}if(!dirLoaded){showToast('The contacts directory has not loaded, so the daily report time cannot be computed yet. Reloading it; try again in a moment.',true);loadContactsDirectory();return null;}const sMinutes=Math.max(1,Math.min(1092,Math.trunc(Number(document.getElementById('sampleMinutes').value))||30));const dailyOffsetMinutes=parseInt(document.getElementById('dailyOffsetSelect').value,10)||0;const _cU=((emailUtcMinutes()-dailyOffsetMinutes)%1440+1440)%1440;const reportHour=Math.floor(_cU/60);const reportMinute=_cU%60;const psRaw=document.getElementById('powerSource').value||'grid';const btStr=document.getElementById('batteryType').value||'agm';const bvNominal=parseInt(document.getElementById('batteryVoltage').value,10)||12;const vmon=document.getElementById('voltageMonitor').value||'none';const hasVin=vmon==='vin-divider';const hasRs485=vmon==='rs485';const isSolarOnly=(btStr==='none'&&psRaw.startsWith('solar'));/* battery type enum value matching TankAlarm_Battery.h (chemistry only) */const btEnumMap={'none':0,'agm':1,'flooded':2,'gel':3,'sla':4,'lifepo4':5,'li_ion':6,'lipo':7,'custom':8};const btEnum=btEnumMap[btStr]!==undefined?btEnumMap[btStr]:1;const cfg={productUid:document.getElementById('productUid').value.trim(),deviceUid:(document.getElementById('clientUid').value||'').trim(),site:document.getElementById('siteName').value.trim(),deviceLabel:document.getElementById('deviceLabel').value.trim()||'Unconfigured Client',clientFleet:(document.getElementById('clientFleet').value||'').trim(),serverFleet:document.getElementById('serverFleet').value.trim()||'tankalarm-server',sampleSeconds:sMinutes*60,reportHour:reportHour,reportMinute:reportMinute,dailyEmail:'',dailyReportOffsetMinutes:dailyOffsetMinutes,powerSupply:psRaw,solarPowered:psRaw.startsWith('solar'),mpptEnabled:psRaw.includes('mppt'),solarCharger:{enabled:hasRs485},voltageMonitor:vmon,batteryConfig:{enabled:btStr!=='none',batteryType:btEnum,batteryTypeName:btStr,nominalVoltage:(btStr==='none'||btStr==='lipo')?0:bvNominal},vinMonitor:{enabled:hasVin,pin:hasVin?parseInt(document.getElementById('vinPin').value)||0:0,r1Kohm:hasVin?parseFloat(document.getElementById('vinR1').value)||22:22,r2Kohm:hasVin?parseFloat(document.getElementById('vinR2').value)||47:47},solarOnlyConfig:{enabled:isSolarOnly,startupDebounceVoltage:(isSolarOnly&&hasVin)?parseFloat(document.getElementById('solarOnlyDebounceV').value)||10:10,startupDebounceSec:(isSolarOnly&&hasVin)?parseInt(document.getElementById('solarOnlyDebounceSec').value)||30:30,startupWarmupSec:(isSolarOnly&&!hasVin)?parseInt(document.getElementById('solarOnlyWarmupSec').value)||60:60,sensorGateVoltage:(isSolarOnly&&hasVin)?parseFloat(document.getElementById('solarOnlySensorGateV').value)||11:11,sunsetVoltage:(isSolarOnly&&hasVin)?parseFloat(document.getElementById('solarOnlySunsetV').value)||10:10,sunsetConfirmSec:isSolarOnly?parseInt(document.getElementById('solarOnlySunsetSec').value)||120:120,opportunisticReportHours:isSolarOnly?parseInt(document.getElementById('solarOnlyReportHours').value)||20:20,batteryFailureFallback:(!isSolarOnly&&psRaw.startsWith('solar')&&btStr!=='none')?!!document.getElementById('solarOnlyBatFail').checked:false,batteryFailureThreshold:parseInt(document.getElementById('solarOnlyBatFailCount').value)||10},sensors:[],clearButtonPin:-1,clearButtonActiveHigh:false};
 const sensorCards=document.querySelectorAll('#sensorsContainer .sensor-card');if(!sensorCards.length){showToast('Add at least one sensor',true);return null;}
 sensorCards.forEach((card,index)=>{const monitorType=card.querySelector('.monitor-type').value;const type=parseInt(card.querySelector('.sensor-type').value);const pin=parseInt(card.querySelector('.sensor-pin').value);let userNum=parseInt(card.querySelector('.tank-num').value)||0;let name=card.querySelector('.tank-name').value;const contents=card.querySelector('.tank-contents')?.value||'';if(monitorType==='gas'){if(!name)name=`Gas System ${userNum||index+1}`;}else if(monitorType==='rpm'){if(!name)name=`Engine ${userNum||index+1}`;}else{if(!name)name=`Tank ${userNum||index+1}`;}const sensor=sensorKeyFromValue(type);const pulsesPerRev=Math.max(1,Math.min(255,parseInt(card.querySelector('.pulses-per-rev').value)||1));const switchMode=card.querySelector('.switch-mode').value;const alarmSectionVisible=card.querySelector('.alarm-section').classList.contains('visible');const highAlarmEnabled=card.querySelector('.high-alarm-enabled').checked;const lowAlarmEnabled=card.querySelector('.low-alarm-enabled').checked;const highAlarmValue=card.querySelector('.high-alarm').value;const lowAlarmValue=card.querySelector('.low-alarm').value;const tank={id:String.fromCharCode(65+index),monitorType:monitorType,name:name,contents:contents,number:index+1,userNumber:userNum,sensor:sensor,primaryPin:sensor==='current'?0:pin,secondaryPin:-1,loopChannel:sensor==='current'?pin:-1,rpmPin:sensor==='rpm'?pin:-1,hysteresis:sensor==='digital'?0:2.0,daily:true,upload:true,reportThreshold:parseFloat(card.querySelector('.report-threshold')?.value)||0,stuckDetection:card.querySelector('.stuck-detection').checked,calibrationEnabled:card.querySelector('.calibration-enabled').checked};if(sensor==='digital'){tank.digitalSwitchMode=switchMode;}let sUnit='';if(sensor==='current'){const currentLoopType=card.querySelector('.current-loop-type').value;const sensorMountHeight=parseFloat(card.querySelector('.sensor-mount-height').value)||0;const sMin=parseFloat(card.querySelector('.sensor-range-min').value)||0;const sMax=parseFloat(card.querySelector('.sensor-range-max').value)||5;sUnit=card.querySelector('.sensor-range-unit').value||'PSI';tank.currentLoopType=currentLoopType;tank.sensorMountHeight=sensorMountHeight;tank.sensorRangeMin=sMin;tank.sensorRangeMax=sMax;tank.sensorRangeUnit=sUnit;const lpVal=card.querySelector('.loop-power-enabled').value;tank.loopPowerEnabled=lpVal!=='false';tank.loopPowerMode=(lpVal==='pwm')?'pwm':'dac';tank.loopPowerPwmChannel=parseInt(card.querySelector('.loop-power-pwm-channel').value,10)||0;tank.loopPowerWarmup=parseInt(card.querySelector('.loop-power-warmup').value,10)||3000;tank.loopPowerSampleDelay=parseInt(card.querySelector('.loop-power-sample-delay').value,10)||300;tank.sensorMinVoltage=parseFloat(card.querySelector('.sensor-min-voltage').value)||10;}else if(sensor==='analog'){const sensorMountHeight=parseFloat(card.querySelector('.sensor-mount-height').value)||0;const sMin=parseFloat(card.querySelector('.sensor-range-min').value)||0;const sMax=parseFloat(card.querySelector('.sensor-range-max').value)||5;sUnit=card.querySelector('.sensor-range-unit').value||'PSI';tank.sensorMountHeight=sensorMountHeight;tank.sensorRangeMin=sMin;tank.sensorRangeMax=sMax;tank.sensorRangeUnit=sUnit;tank.analogVoltageMin=parseFloat(card.querySelector('.analog-voltage-min').value)||0;tank.analogVoltageMax=parseFloat(card.querySelector('.analog-voltage-max').value)||10;}if(monitorType==='tank'){const fluidSel=card.querySelector('.fluid-type');if(fluidSel){const fluidType=fluidSel.value;tank.fluidType=fluidType;if(fluidType==='custom'){const customSg=parseFloat(card.querySelector('.fluid-sg-custom').value);if(!isNaN(customSg)&&customSg>=0.3&&customSg<=2.0){tank.fluidSpecificGravity=customSg;}}}}if(monitorType==='gas'){tank.measurementUnit=sUnit?sUnit.toLowerCase():'psi';}else if(monitorType==='rpm'){tank.measurementUnit='rpm';}else if(monitorType==='flow'){tank.measurementUnit='gpm';}if(alarmSectionVisible){if(sensor==='digital'){const digitalTriggerState=card.querySelector('.digital-trigger-state').value;tank.digitalTrigger=digitalTriggerState;if(digitalTriggerState==='activated'){tank.highAlarm=1;}else{tank.lowAlarm=0;}tank.alarmsEnabled=true;tank.alarmSms=card.querySelector('.alarm-sms-enabled').checked;}else if(highAlarmEnabled||lowAlarmEnabled){if(highAlarmEnabled&&highAlarmValue!==''){const v=parseFloat(highAlarmValue);if(!isNaN(v))tank.highAlarm=v;}if(lowAlarmEnabled&&lowAlarmValue!==''){const v=parseFloat(lowAlarmValue);if(!isNaN(v))tank.lowAlarm=v;}tank.alarmsEnabled=true;tank.alarmSms=card.querySelector('.alarm-sms-enabled').checked;}else{tank.alarmsEnabled=false;tank.alarmSms=false;}}else{tank.alarmsEnabled=false;tank.alarmSms=false;}if(sensor==='rpm'){tank.pulsesPerRev=pulsesPerRev;}const relaySectionVisible=card.querySelector('.relay-section').classList.contains('visible');if(relaySectionVisible){let relayMask=0;['relay-1','relay-2','relay-3','relay-4'].forEach(cls=>{const cb=card.querySelector('.'+cls);if(cb.checked)relayMask|=parseInt(cb.value);});const relayTarget=card.querySelector('.relay-target').value.trim();const relayTrigger=card.querySelector('.relay-trigger').value;const relayMode=card.querySelector('.relay-mode').value;if(relayTarget){tank.relayTargetClient=relayTarget;tank.relayMask=relayMask;tank.relayTrigger=relayTrigger;tank.relayMode=relayMode;if(relayMode==='momentary'){tank.relayMomentaryDurations=[1,2,3,4].map(n=>Math.max(0,Math.min(65535,Math.trunc(Number(card.querySelector('.relay-duration-'+n).value))||0)));}if(relayMode==='manual_reset'){const maxOn=parseInt(card.querySelector('.relay-max-on').value)||0;if(maxOn>0)tank.relayMaxOnSeconds=Math.min(maxOn,604800);}}}const smsSectionVisible=false;if(smsSectionVisible){/* v2.2.5: legacy per-config SMS numbers removed - alarm messaging is contact-directory driven (alarmAssociations + channel lists); see Alarm Message Contacts picker */}cfg.sensors.push(tank);});if(cfg.sensors.length>CLIENT_MAX_MONITORS){showToast('A client supports at most '+CLIENT_MAX_MONITORS+' sensors; this configuration has '+cfg.sensors.length,true);return null;}
+/* The panel's label, only where its block is shown: figures left in a hidden block are not sent */
+if(hasRs485){const sp=collectSolarPanel();if(sp.error){showToast(sp.error,true);return null;}
+  if(sp.panel)cfg.solarPanel=sp.panel;}
+/* The battery's capacity and model, merged into batteryConfig: nothing for no battery or LiPo */
+const bat=collectBattery();if(bat.error){showToast(bat.error,true);return null;}
+Object.assign(cfg.batteryConfig,bat.battery);
 const inputCards=document.querySelectorAll('#inputsContainer .sensor-card');let clearButtonConfigured=false;inputCards.forEach(card=>{const inputAction=card.querySelector('.input-action').value;if(inputAction==='clear_relays'&&!clearButtonConfigured){cfg.clearButtonPin=parseInt(card.querySelector('.input-pin').value)||0;cfg.clearButtonActiveHigh=(card.querySelector('.input-mode').value==='active_high');clearButtonConfigured=true;}});return cfg;}
 /* SUBMIT & DOWNLOAD */
 const retryBtn=document.getElementById('retryConfigBtn');
@@ -2269,7 +3054,7 @@ if(retryBtn)retryBtn.addEventListener('click',retryConfig);
 const syncBtn=document.getElementById('syncRequestBtn');
 async function requestSync(){const clientUid=(els.clientUid&&els.clientUid.value?els.clientUid.value:'').trim();if(!clientUid){showToast('Device UID required',true);return;}try{const res=await fetch('/api/sync-request',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({client:clientUid})});const t=await res.text();if(res.ok){showToast(t||'Sync request sent');syncBtn.style.display='none';}else{showToast(t||'Sync request failed',true);}}catch(err){showToast('Error: '+err.message,true);}}
 if(syncBtn)syncBtn.addEventListener('click',requestSync);
-if(els.form)els.form.addEventListener('submit',submitConfig);
+if(els.form){els.form.removeEventListener('submit',stopSave);els.form.addEventListener('submit',submitConfig);}
 const downloadBtn=document.getElementById('downloadBtn');if(downloadBtn)downloadBtn.addEventListener('click',()=>{const cfg=collectConfig();if(!cfg)return;const blob=new Blob([JSON.stringify(cfg,null,2)],{type:'application/json'});const url=URL.createObjectURL(blob);const a=document.createElement('a');a.href=url;a.download='client_config.json';document.body.appendChild(a);a.click();document.body.removeChild(a);URL.revokeObjectURL(url);});
 /* LOAD CONFIG */
 window.loadConfig=function(c){if(els.siteName)els.siteName.value=c.site||'';if(els.clientUid)els.clientUid.value=c.deviceUid||'';if(els.deviceLabel)els.deviceLabel.value=c.deviceLabel||'';if(els.clientFleet)els.clientFleet.value=c.clientFleet||'';if(els.productUid)els.productUid.value=c.productUid||'';if(els.sampleMinutes)els.sampleMinutes.value=(c.sampleSeconds||1800)/60;{const sel=document.getElementById('dailyOffsetSelect');if(sel){let off=120;if(typeof c.dailyReportOffsetMinutes==='number'){off=c.dailyReportOffsetMinutes;}else if(typeof c.reportHour==='number'){let d=emailUtcMinutes()-(c.reportHour*60+(c.reportMinute||0));d=((d%1440)+1440)%1440;if(d%30===0&&d<=480)off=d;}if(off%30!==0||off<0||off>480)off=120;sel.value=String(off);if(sel.selectedIndex<0)sel.value='120';renderDailyTimeInfo();}}
@@ -2282,6 +3067,10 @@ const psEl=document.getElementById('powerSource');if(psEl)psEl.value=psSel;
 const btEl=document.getElementById('batteryType');if(btEl)btEl.value=btSel;
 const bvEl=document.getElementById('batteryVoltage');if(bvEl)bvEl.value=String(bvSel||12);
 const vmonEl=document.getElementById('voltageMonitor');if(vmonEl)vmonEl.value=vmonSel;
+/* The panel's label, or empty fields for a config without one (shown or hidden just below) */
+fillSolarPanel(c.solarPanel);
+/* ... and the battery's capacity and model, or empty fields, before the note is worked out */
+fillBattery(c.batteryConfig);
 updatePowerConfigInfo();
 if(c.vinMonitor){if(c.vinMonitor.pin!==undefined)document.getElementById('vinPin').value=c.vinMonitor.pin;if(c.vinMonitor.r1Kohm!==undefined)document.getElementById('vinR1').value=c.vinMonitor.r1Kohm;if(c.vinMonitor.r2Kohm!==undefined)document.getElementById('vinR2').value=c.vinMonitor.r2Kohm;updateVinCalc();}if(c.solarOnlyConfig){const so=c.solarOnlyConfig;if(so.startupDebounceVoltage!==undefined)document.getElementById('solarOnlyDebounceV').value=so.startupDebounceVoltage;if(so.startupDebounceSec!==undefined)document.getElementById('solarOnlyDebounceSec').value=so.startupDebounceSec;if(so.startupWarmupSec!==undefined)document.getElementById('solarOnlyWarmupSec').value=so.startupWarmupSec;if(so.sensorGateVoltage!==undefined)document.getElementById('solarOnlySensorGateV').value=so.sensorGateVoltage;if(so.sunsetVoltage!==undefined)document.getElementById('solarOnlySunsetV').value=so.sunsetVoltage;if(so.sunsetConfirmSec!==undefined)document.getElementById('solarOnlySunsetSec').value=so.sunsetConfirmSec;if(so.opportunisticReportHours!==undefined)document.getElementById('solarOnlyReportHours').value=so.opportunisticReportHours;if(so.batteryFailureFallback!==undefined)document.getElementById('solarOnlyBatFail').checked=so.batteryFailureFallback;if(so.batteryFailureThreshold!==undefined)document.getElementById('solarOnlyBatFailCount').value=so.batteryFailureThreshold;}document.getElementById('sensorsContainer').innerHTML='';sensorCount=0;if(c.sensors)c.sensors.forEach(t=>{addSensor();const card=document.getElementById(`sensor-${sensorCount-1}`);if(card){const monitorSel=card.querySelector('.monitor-type');if(t.monitorType){monitorSel.value=t.monitorType;}else if(t.name&&t.name.match(/gas/i)){monitorSel.value='gas';}else if(t.sensor==='rpm'){monitorSel.value='rpm';}else{monitorSel.value='tank';}updateMonitorFields(sensorCount-1);card.querySelector('.tank-num').value=t.userNumber||'';card.querySelector('.tank-name').value=t.name||'';card.querySelector('.tank-contents').value=t.contents||'';const sensorVal=t.sensor==='digital'?0:(t.sensor==='current'?2:(t.sensor==='rpm'?3:1));card.querySelector('.sensor-type').value=sensorVal;updatePinOptions(sensorCount-1);if(t.sensor==='current'){card.querySelector('.sensor-pin').value=t.loopChannel||0;const lpEn=(t.loopPowerEnabled!==undefined)?t.loopPowerEnabled:t.pwmGatingEnabled;const lpMode=(t.loopPowerMode!==undefined)?t.loopPowerMode:((t.loopPowerEnabled===undefined&&t.pwmGatingEnabled!==undefined)?'pwm':'dac');if(lpEn!==undefined){card.querySelector('.loop-power-enabled').value=lpEn?(lpMode==='pwm'?'pwm':'dac'):'false';}const lpCh=(t.loopPowerPwmChannel!==undefined)?t.loopPowerPwmChannel:t.pwmGatingChannel;if(lpCh!==undefined){card.querySelector('.loop-power-pwm-channel').value=lpCh;}const lpWu=(t.loopPowerWarmup!==undefined)?t.loopPowerWarmup:t.pwmGatingWarmup;if(lpWu!==undefined){card.querySelector('.loop-power-warmup').value=lpWu;}const lpSd=(t.loopPowerSampleDelay!==undefined)?t.loopPowerSampleDelay:t.pwmGatingSampleDelay;if(lpSd!==undefined){card.querySelector('.loop-power-sample-delay').value=lpSd;}if(t.sensorMinVoltage!==undefined){card.querySelector('.sensor-min-voltage').value=t.sensorMinVoltage;}updateLoopPowerVisibility(sensorCount-1);}else if(t.sensor==='rpm'){card.querySelector('.sensor-pin').value=t.rpmPin||0;}else{card.querySelector('.sensor-pin').value=t.primaryPin||0;}if(t.digitalSwitchMode)card.querySelector('.switch-mode').value=t.digitalSwitchMode;if(t.pulsesPerRev)card.querySelector('.pulses-per-rev').value=t.pulsesPerRev;if(t.reportThreshold!==undefined)card.querySelector('.report-threshold').value=t.reportThreshold;const wantAlarm=t.alarmsEnabled===true||(t.alarmsEnabled===undefined&&(t.highAlarm!==undefined||t.lowAlarm!==undefined||t.alarmSms===true||t.digitalTrigger!==undefined));if(wantAlarm){toggleAlarmSection(sensorCount-1);const smsCb=card.querySelector('.alarm-sms-enabled');if(smsCb)smsCb.checked=t.alarmSms!==false;const hasHigh=t.highAlarm!==undefined,hasLow=t.lowAlarm!==undefined;if(hasHigh)card.querySelector('.high-alarm').value=t.highAlarm;if(hasLow)card.querySelector('.low-alarm').value=t.lowAlarm;card.querySelector('.high-alarm-enabled').checked=hasHigh;card.querySelector('.low-alarm-enabled').checked=hasLow;if(t.sensor==='digital'){const dts=card.querySelector('.digital-trigger-state');const trig=t.digitalTrigger||(hasHigh?'activated':(hasLow?'not_activated':''));if(dts&&trig)dts.value=trig;}}if(t.relayTargetClient){toggleRelaySection(sensorCount-1);card.querySelector('.relay-target').value=t.relayTargetClient;if(t.relayTrigger)card.querySelector('.relay-trigger').value=t.relayTrigger;if(t.relayMode)card.querySelector('.relay-mode').value=t.relayMode;if(t.relayMask){if(t.relayMask&1)card.querySelector('.relay-1').checked=true;if(t.relayMask&2)card.querySelector('.relay-2').checked=true;if(t.relayMask&4)card.querySelector('.relay-3').checked=true;if(t.relayMask&8)card.querySelector('.relay-4').checked=true;}if(t.relayMomentaryDurations){card.querySelector('.relay-duration-1').value=t.relayMomentaryDurations[0]||0;card.querySelector('.relay-duration-2').value=t.relayMomentaryDurations[1]||0;card.querySelector('.relay-duration-3').value=t.relayMomentaryDurations[2]||0;card.querySelector('.relay-duration-4').value=t.relayMomentaryDurations[3]||0;}if(t.relayMaxOnSeconds){card.querySelector('.relay-max-on').value=t.relayMaxOnSeconds;}toggleRelayDurations(sensorCount-1);}updateSensorTypeFields(sensorCount-1);if(t.currentLoopType){const clt=card.querySelector('.current-loop-type');if(clt&&Array.from(clt.options).some(o=>o.value===t.currentLoopType)){clt.value=t.currentLoopType;updateCurrentLoopFields(sensorCount-1);}}if(t.sensorMountHeight!==undefined)card.querySelector('.sensor-mount-height').value=t.sensorMountHeight;if(t.sensorRangeMin!==undefined)card.querySelector('.sensor-range-min').value=t.sensorRangeMin;if(t.sensorRangeMax!==undefined)card.querySelector('.sensor-range-max').value=t.sensorRangeMax;if(t.sensorRangeUnit)card.querySelector('.sensor-range-unit').value=t.sensorRangeUnit;if(t.analogVoltageMin!==undefined)card.querySelector('.analog-voltage-min').value=t.analogVoltageMin;if(t.analogVoltageMax!==undefined)card.querySelector('.analog-voltage-max').value=t.analogVoltageMax;if(t.stuckDetection!==undefined)card.querySelector('.stuck-detection').checked=t.stuckDetection;if(t.calibrationEnabled!==undefined)card.querySelector('.calibration-enabled').checked=t.calibrationEnabled;if(t.fluidType){const fSel=card.querySelector('.fluid-type');if(fSel){fSel.value=t.fluidType;updateFluidTypeFields(sensorCount-1);}}if(t.fluidSpecificGravity!==undefined&&t.fluidSpecificGravity>0){const fSel=card.querySelector('.fluid-type');const fIn=card.querySelector('.fluid-sg-custom');if(fSel&&fIn){fSel.value='custom';fIn.value=t.fluidSpecificGravity;updateFluidTypeFields(sensorCount-1);}}updateFluidVisibility(sensorCount-1);}});if(dirLoaded)autoOpenMsgSections();showToast('Configuration loaded');};
 /* CLOUD & IMPORT */
@@ -2291,7 +3080,19 @@ window.fetchClientConfig=async(uid)=>{closeSelectClientModal();try{const r=await
 function startCommissioning(uid){if(els.clientUid)els.clientUid.value=uid;if(!document.querySelector('#sensorsContainer .sensor-card'))addSensor();showToast('No stored configuration for '+uid+' yet. Fill in this new configuration and send it to commission the client.');}
 const importInput=document.getElementById('importFileInput');const importBtn=document.getElementById('importBtn');if(importBtn&&importInput){importBtn.addEventListener('click',()=>importInput.click());importInput.addEventListener('change',(e)=>{const f=e.target.files[0];if(!f)return;const r=new FileReader();r.onload=(evt)=>{try{loadConfig(JSON.parse(evt.target.result));}catch(err){showToast('Invalid JSON',true);}};r.readAsText(f);});}
 function getQueryParam(name){const params=new URLSearchParams(window.location.search);return params.get(name)||'';}
-async function basicInit(){try{const r=await fetch('/api/clients?summary=1');const d=await r.json();if(d&&d.srv&&d.srv.pu)els.productUid.value=d.srv.pu;if(d&&d.srv&&d.srv.cf)els.clientFleet.value=d.srv.cf;window._siteClients=d;populateRelayTargets(d);}catch(e){}const urlUid=getQueryParam('uid');if(urlUid&&els.clientUid)els.clientUid.value=urlUid;const urlSite=getQueryParam('site');if(urlSite&&els.siteName)els.siteName.value=urlSite;if(urlUid){await fetchClientConfig(urlUid);}else{addSensor();}}function populateRelayTargets(d){const dl=document.getElementById('relayTargetSuggestions');if(!dl||!d||!d.cs)return;const seen=new Set();d.cs.forEach(c=>{const uid=c.c||'';if(uid&&!seen.has(uid)){seen.add(uid);const opt=document.createElement('option');const label=c.n||c.s||'';opt.value=uid;opt.label=label?label+' ('+uid+')':uid;dl.appendChild(opt);}});}basicInit();
+/* basicInit() first shows and hides the power section's blocks for the choices that the form holds
+(updatePowerConfigInfo()), and only then waits for the server. A browser that brings the page back
+from its history gives back what was chosen and typed, and runs no handler for it: Chromium does so
+only after the page's load event, just before pageshow, when this script has started. Run before
+then, updatePowerConfigInfo() would disable the panel's inputs for the markup's voltage monitor, and
+they would get nothing back. What holds basicInit() back is the wait at the top of this script for
+the server's first answer (await loadPauseState()), so the blocks follow what was given back once
+that answer comes: at once on Back when the browser has it in its cache, otherwise when the Opta
+answers. Until then the panel's block is hidden, as its markup has it, its inputs holding what was
+given back, and a save is stopped (stopSave). This needs that answer to come after the form is given
+back, as it did on every Back tried in Chromium (157), from its cache too; other browsers were not
+tried. */
+async function basicInit(){updatePowerConfigInfo();try{const r=await fetch('/api/clients?summary=1');const d=await r.json();if(d&&d.srv&&d.srv.pu)els.productUid.value=d.srv.pu;if(d&&d.srv&&d.srv.cf)els.clientFleet.value=d.srv.cf;window._siteClients=d;populateRelayTargets(d);}catch(e){}const urlUid=getQueryParam('uid');if(urlUid&&els.clientUid)els.clientUid.value=urlUid;const urlSite=getQueryParam('site');if(urlSite&&els.siteName)els.siteName.value=urlSite;if(urlUid){await fetchClientConfig(urlUid);}else{addSensor();}}function populateRelayTargets(d){const dl=document.getElementById('relayTargetSuggestions');if(!dl||!d||!d.cs)return;const seen=new Set();d.cs.forEach(c=>{const uid=c.c||'';if(uid&&!seen.has(uid)){seen.add(uid);const opt=document.createElement('option');const label=c.n||c.s||'';opt.value=uid;opt.label=label?label+' ('+uid+')':uid;dl.appendChild(opt);}});}basicInit();
 })();
 </script></body></html>)HTML";
 
@@ -2325,7 +3126,7 @@ async funct)HTML" R"HTML(ion requestClientLogs(clientUid,panelState){if(!clientU
 async funct)HTML" R"HTML(ion loadClients(){try{const res = await fetch('/api/clients?summary=1');if(!res.ok)throw new Error('Failed to fetch clients');const data = await res.json();const rawClients = data.cs || [];const unique = new Map();rawClients.forEach(c =>{if(c.c){unique.set(c.c,{uid:c.c,site:c.s || 'Unassigned',label:c.n || c.c});}});setClients(Array.from(unique.values()));renderSiteOptions();renderClientOptions();clientPanels.forEach((_,uid)=> updatePanelHeader(uid));}catch(err){console.error('Failed to load clients:',err);}}if(els.refreshServerBtn)els.refreshServerBtn.addEventListener('click',refreshServerLogs);if(els.clearServerBtn)els.clearServerBtn.addEventListener('click',()=>{els.serverLogs.innerHTML = '<div class="empty-state">Logs cleared</div>';});if(els.siteSelect)els.siteSelect.addEventListener('change',()=>{state.siteFilter = els.siteSelect.value;renderClientOptions();updateSiteButtons();});if(els.clientSelect)els.clientSelect.addEventListener('change',()=>{els.pinClientBtn.disabled = !els.clientSelect.value;});if(els.pinClientBtn)els.pinClientBtn.addEventListener('click',()=> pinClient(els.clientSelect.value));if(els.pinSiteBtn)els.pinSiteBtn.addEventListener('click',pinSiteClients);if(els.clearClientBtn)els.clearClientBtn.addEventListener('click',clearClientPanels);serverRefreshTimer = setInterval(refreshServerLogs,5000);await refreshServerLogs();ensureClientPanelPlaceholder();await loadClients();})();})();
 </script></body></html>)HTML";
 
-static const char CALIBRATION_HTML[] PROGMEM = R"HTML(<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Calibration - TankAlarm</title><link rel="stylesheet" href="/style.css"></head><body data-theme="light"><header><div class="bar"><div class="brand">TankAlarm</div><div class="header-actions"><button class="pause-btn" id="pauseBtn" aria-label="Resume data flow" style="display:none">Unpause</button><a class="pill secondary" href="/">Dashboard</a><a class="pill" href="/client-console">Client Console</a><a class="pill secondary" href="/historical">History</a><a class="pill secondary" href="/contacts">Contacts</a><a class="pill secondary" href="/server-settings">Server Settings</a><button class="pill secondary" onclick="fetch('/api/logout',{method:'POST'}).finally(()=>{localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login'})">Logout</button></div></div></header><main><div class="card"><h2>Add Calibration Reading</h2><p style="color: var(--muted); margin-bottom: 16px;"> Enter a manually verified sensor reading. For best results, take readings at different levels (e.g., 25%, 50%, 75%, full). Works with sensor levels, gas pressure gauges, or other 4-20mA sensors. </p><form id="calibrationForm"><div class="form-grid"><label class="field"><span>Select Sensor</span><select id="sensorSelect" required><option value="">-- Select a sensor --</option></select></label><label class="field"><span>Verified Level</span><div id="levelInputContainer"><div id="levelInputTank" class="level-input-group"><input type="number" id="levelFeet" min="0" max="100" placeholder="Feet"><span>'</span><input type="number" id="levelInches" min="0" max="11.9" step="0.1" placeholder="Inches"><span>"</span></div><div id="levelInputGeneric" style="display:none;"><div style="display:flex;gap:8px;align-items:center;"><input type="number" id="levelValue" step="0.01" placeholder="Value"><span id="levelUnitLabel">PSI</span></div></div></div></label><labe)HTML" R"HTML(l class="field"><span>Reading Timestamp</span><input type="datetime-local" id="readingTimestamp"></label></div><label class="field" style="margin-top: 12px;"><span>Notes (optional)</span><textarea id="notes" rows="2" placeholder="e.g., Measured with stick gauge at front of tank"></textarea></label><div style="margin-top: 16px;"><button type="submit">Submit Calibration Reading</button><button type="button" class="secondary" onclick="document.getElementById('calibrationForm').reset();">Clear Form</button></div></form><div class="info-box"><strong>How it works:</strong> Each calibration reading pairs a verified measurement (from a stick gauge, reference gauge, or other method) with the raw 4-20mA sensor reading from telemetry. With at least 2 data points at different levels, the system calculates a linear regression to determine the actual relationship between sensor output and measured value. This learned calibration replaces the theoretical range-based calculation. <br><br><strong>Temperature Compensation:</strong> When 5+ calibration readings with temperature data are collected across a 10°F+ temperature range, the system automatically learns a temperature coefficient. This allows predictions to account for thermal expansion/contraction effects on readings. The status will show "Calibrated+Temp" when temperature compensation is active. </div></div><div class="card"><h2>Calibration Status</h2><div id="calibrationStats" class="stats-row"><div class="stat-item"><span>Total Sensors</span><strong id="statTotalTanks">0</strong></div><div class="stat-item"><span>Calibrated</span><strong id="statCalibrated">0</strong></div><div class="stat-item"><span>Learning (1 point)</span><strong id="statLearning">0</strong></div><div class="stat-item"><span>Uncalibrated</span><strong id="statUncalibrated">0</strong></div></div><table><thead><tr><th>Sensor</th><th>Site</th><th>Status</th><th>Data Points</th><th>R2 Fit</th><th>Learned Slope</th><th>Temp Coef</th><th>Drift from Original</th><th>Last Calibration</th><th>Actions</th></tr></thead><tbody id="calibrationTableBody"></tbody></table></div><div class="card"><h2>Calibration Log</h2><div class="form-grid" style="margin-bottom: 12px;"><label class="field"><span>Filter by Sensor</span><select id="logSensorFilter"><option value="">All Sensors</option></select></label></div><table><thead><tr><th>Timestamp</th><th>Sensor</th><th>Sensor (mA)</th><th)HTML" R"HTML(>Verified Value</th><th>Temp °F</th><th>Notes</th></tr></thead><tbody id="logTableBody"></tbody></table></div><div class="card"><h2>Drift Analysis</h2><p style="color: var(--muted); margin-bottom: 16px;"> Shows how sensor accuracy has changed over time. High drift may indicate sensor degradation, tank modifications, or environmental factors. </p><div id="driftAnalysis"><p style="color: var(--muted);">Select a sensor with calibration data to view drift analysis.</p></div></div></main><div id="toast"></div><script>(async () => {const token=localStorage.getItem('tankalarm_token');const _s=localStorage.getItem('tankalarm_session');if(!token||!_s){window.location.href='/login?redirect='+encodeURIComponent(window.location.pathname);return;}const _F=window.fetch;window.fetch=function(u,o){if(!o)o={};if(!o.headers)o.headers={};if(o.headers instanceof Headers)o.headers.set('X-Session',_s);else o.headers['X-Session']=_s;return _F.call(window,u,o).then(function(r){if(r.status===401){localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login?reason=expired';}return r;});};async function _ckSess(){const sid=localStorage.getItem('tankalarm_session');if(!sid){window.location.href='/login?reason=expired';return;}try{const r=await fetch('/api/session/check');const d=await r.json();if(!d.valid){localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login?reason=expired';}}catch(e){}}document.addEventListener('visibilitychange',()=>{if(!document.hidden)_ckSess();});setInterval(_ckSess,30000);/* PAUSE LOGIC */const pause_els={btn:document.getElementById('pauseBtn'),toast:document.getElementById('toast')};
+static const char CALIBRATION_HTML[] PROGMEM = R"HTML(<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Calibration - TankAlarm</title><link rel="stylesheet" href="/style.css"></head><body data-theme="light"><header><div class="bar"><div class="brand">TankAlarm</div><div class="header-actions"><button class="pause-btn" id="pauseBtn" aria-label="Resume data flow" style="display:none">Unpause</button><a class="pill secondary" href="/">Dashboard</a><a class="pill" href="/client-console">Client Console</a><a class="pill secondary" href="/historical">History</a><a class="pill secondary" href="/contacts">Contacts</a><a class="pill secondary" href="/server-settings">Server Settings</a><button class="pill secondary" onclick="fetch('/api/logout',{method:'POST'}).finally(()=>{localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login'})">Logout</button></div></div></header><main><div class="card"><h2>Add Calibration Reading</h2><p style="color: var(--muted); margin-bottom: 16px;"> Enter a manually verified sensor reading. For best results, take readings at different levels (e.g., 25%, 50%, 75%, full). Works with sensor levels, gas pressure gauges, or other 4-20mA sensors. </p><form id="calibrationForm"><div class="form-grid"><label class="field"><span>Select Sensor</span><select id="sensorSelect" required><option value="">-- Select a sensor --</option></select></label><label class="field"><span>Verified Level</span><div id="levelInputContainer"><div id="levelInputTank" class="level-input-group"><input type="number" id="levelFeet" min="0" max="100" placeholder="Feet"><span>'</span><input type="number" id="levelInches" min="0" max="11.9" step="0.1" placeholder="Inches"><span>"</span></div><div id="levelInputGeneric" style="display:none;"><div style="display:flex;gap:8px;align-items:center;"><input type="number" id="levelValue" step="0.01" placeholder="Value"><span id="levelUnitLabel">PSI</span></div></div></div></label><labe)HTML" R"HTML(l class="field"><span>Reading Timestamp</span><input type="datetime-local" id="readingTimestamp"></label></div><label class="field" style="margin-top: 12px;"><span>Notes (optional)</span><textarea id="notes" rows="2" maxlength="99" placeholder="e.g., Measured with stick gauge at front of tank"></textarea></label><div style="margin-top: 16px;"><button type="submit">Submit Calibration Reading</button><button type="button" class="secondary" onclick="document.getElementById('calibrationForm').reset();">Clear Form</button></div></form><div class="info-box"><strong>How it works:</strong> Each calibration reading pairs a verified measurement (from a stick gauge, reference gauge, or other method) with the raw 4-20mA sensor reading from telemetry. With at least 2 data points at different levels, the system calculates a linear regression to determine the actual relationship between sensor output and measured value. This learned calibration replaces the theoretical range-based calculation. <br><br><strong>Temperature Compensation:</strong> When 5+ calibration readings with temperature data are collected across a 10°F+ temperature range, the system automatically learns a temperature coefficient. This allows predictions to account for thermal expansion/contraction effects on readings. The status will show "Calibrated+Temp" when temperature compensation is active. </div></div><div class="card"><h2>Calibration Status</h2><div id="calibrationStats" class="stats-row"><div class="stat-item"><span>Total Sensors</span><strong id="statTotalTanks">0</strong></div><div class="stat-item"><span>Calibrated</span><strong id="statCalibrated">0</strong></div><div class="stat-item"><span>Learning (1 point)</span><strong id="statLearning">0</strong></div><div class="stat-item"><span>Uncalibrated</span><strong id="statUncalibrated">0</strong></div></div><table><thead><tr><th>Sensor</th><th>Site</th><th>Status</th><th>Data Points</th><th>R2 Fit</th><th>Learned Slope</th><th>Temp Coef</th><th>Drift from Original</th><th>Last Calibration</th><th>Actions</th></tr></thead><tbody id="calibrationTableBody"></tbody></table></div><div class="card"><h2>Calibration Log</h2><div class="form-grid" style="margin-bottom: 12px;"><label class="field"><span>Filter by Sensor</span><select id="logSensorFilter"><option value="">All Sensors</option></select></label></div><table><thead><tr><th>Timestamp</th><th>Sensor</th><th>Sensor (mA)</th><th)HTML" R"HTML(>Verified Value</th><th>Temp °F</th><th>Notes</th></tr></thead><tbody id="logTableBody"></tbody></table></div><div class="card"><h2>Drift Analysis</h2><p style="color: var(--muted); margin-bottom: 16px;"> Shows how sensor accuracy has changed over time. High drift may indicate sensor degradation, tank modifications, or environmental factors. </p><div id="driftAnalysis"><p style="color: var(--muted);">Select a sensor with calibration data to view drift analysis.</p></div></div></main><div id="toast"></div><script>(async () => {const token=localStorage.getItem('tankalarm_token');const _s=localStorage.getItem('tankalarm_session');if(!token||!_s){window.location.href='/login?redirect='+encodeURIComponent(window.location.pathname);return;}const _F=window.fetch;window.fetch=function(u,o){if(!o)o={};if(!o.headers)o.headers={};if(o.headers instanceof Headers)o.headers.set('X-Session',_s);else o.headers['X-Session']=_s;return _F.call(window,u,o).then(function(r){if(r.status===401){localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login?reason=expired';}return r;});};async function _ckSess(){const sid=localStorage.getItem('tankalarm_session');if(!sid){window.location.href='/login?reason=expired';return;}try{const r=await fetch('/api/session/check');const d=await r.json();if(!d.valid){localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login?reason=expired';}}catch(e){}}document.addEventListener('visibilitychange',()=>{if(!document.hidden)_ckSess();});setInterval(_ckSess,30000);/* PAUSE LOGIC */const pause_els={btn:document.getElementById('pauseBtn'),toast:document.getElementById('toast')};
 const pause_state={paused:false};if(pause_els.btn)pause_els.btn.addEventListener('click',togglePauseFlow);if(pause_els.btn)pause_els.btn.addEventListener('mouseenter',()=>{if(pause_state.paused)pause_els.btn.textContent='Resume';});if(pause_els.btn)pause_els.btn.addEventListener('mouseleave',()=>{renderPauseBtn();});await fetch('/api/clients?summary=1').then(r=>r.json()).then(d=>{if(d&&d.srv){pause_state.paused=!!d.srv.ps;renderPauseBtn();}}).catch(e=>console.error('Failed to load pause state',e));
 funct)HTML" R"HTML(ion showPauseToast(message,isError){if(!pause_els.toast)return;const t=pause_els.toast;t.textContent=message;t.style.background=isError?'#dc2626':'#0284c7';t.classList.add('show');setTimeout(()=>t.classList.remove('show'),2500);}
 funct)HTML" R"HTML(ion renderPauseBtn(){const btn=pause_els.btn;if(!btn)return;if(pause_state.paused){btn.classList.add('paused');btn.style.display='';btn.textContent='Unpause';btn.title='Resume data flow';}else{btn.classList.remove('paused');btn.style.display='none';}}
@@ -2338,7 +3139,7 @@ async funct)HTML" R"HTML(ion loadCalibrationData(){try{const response = await fe
 funct)HTML" R"HTML(ion updateCalibrationStats(){const total = sensors.length > 0 ? new Set(sensors.map(t => `${t.client}:${t.sensorIndex}`)).size:0;const calibrated = calibrations.filter(c => c.hasLearnedCalibration).length;const learning = calibrations.filter(c => !c.hasLearnedCalibration && c.entryCount > 0).length;const uncalibrated = total - calibrated - learning;document.getElementById('statTotalTanks').textContent = total;document.getElementById('statCalibrated').textContent = calibrated;document.getElementById('statLearning').textContent = learning;document.getElementById('statUncalibrated').textContent = Math.max(0,uncalibrated);}
 document.getElementById('calibrationTableBody').addEventListener('click',e=>{const a=e.target.closest('a.sensor-link');if(a){e.preventDefault();viewTankPoints(a.dataset.key);return;}const b=e.target.closest('button.btn-reset');if(b)resetCalibration(b.dataset.uid,parseInt(b.dataset.idx,10));});
 function updateCalibrationTable(){const tbody = document.getElementById('calibrationTableBody');tbody.innerHTML = '';if(calibrations.length === 0){tbody.innerHTML = '<tr><td colspan="10" style="text-align:center;color:var(--muted);">No calibration data yet. Add readings to start learning.</td></tr>';return;}calibrations.forEach(cal =>{const tr = document.createElement('tr');const sensorInfo = sensors.find(t => t.client === cal.clientUid && t.sensorIndex === cal.sensorIndex);const sensorName = sensorInfo ? `${sensorInfo.label || 'Sensor ' + cal.sensorIndex}${sensorInfo.userNumber?' #'+sensorInfo.userNumber:''}`:`Sensor ${cal.sensorIndex}`;const site = sensorInfo ? sensorInfo.site:'--';let statusClass = 'uncalibrated';let statusText = 'Uncalibrated';let warnings = [];if(cal.hasLearnedCalibration){statusClass = 'calibrated';statusText = cal.hasTempCompensation ? 'Calibrated+Temp' : 'Calibrated';if(cal.rSquared < 0.95){warnings.push('Low R&sup2; fit (<95%)');}if(cal.entryCount === 2){warnings.push('Only 2 data points');}}else if(cal.entryCount > 0){statusClass = 'learning';statusText = 'Learning';if(cal.entryCount === 1){warnings.push('Need 1 more point');}}const sensorRange = cal.maxSensorMa - cal.minSensorMa;const levelRange = cal.maxLevelInches - cal.minLevelInches;if(cal.hasLearnedCalibration && sensorRange < 4){warnings.push('Narrow sensor range (<4mA)');}let driftText = '--';let driftClass = 'low';if(cal.hasLearnedCalibration && cal.originalMaxValue > 0){const originalSlope = cal.originalMaxValue / 16.0;const drift = Math.abs((cal.learnedSlope - originalSlope)/ originalSlope * 100);driftText = drift.toFixed(1)+ '%';if(drift > 10)driftClass = 'high';else if(drift > 5)driftClass = 'medium';}let tempCoefText = '--';if(cal.hasTempCompensation && cal.learnedTempCoef !== undefined){tempCoefText = cal.learnedTempCoef.toFixed(4) + ' '+getSensorUnit(cal.clientUid,cal.sensorIndex)+'/°F';}else if(cal.tempEntryCount > 0){tempCoefText = `(${cal.tempEntryCount} pts)`;}let rangeText = '--';if(cal.entryCount >= 1){rangeText = `${cal.minSensorMa.toFixed(1)}-${cal.maxSensorMa.toFixed(1)} mA`;}let warningHtml = '';if(warnings.length > 0){warningHtml = `<span class="quality-warning" title="${warnings.join(', ')}">&#x26A0;&#xFE0F;</span>`;}const sensorKey = `${cal.clientUid}:${cal.sensorIndex}`;tr.innerHTML = ` <td><a href="#" class="sensor-link" data-key="${escapeHtml(sensorKey)}" title="Click to view data points">${escapeHtml(sensorName)}</a>${warningHtml}</td><td>${escapeHtml(site)}</td><td><span class="calibration-status ${statusClass}">${statusText}</span></td><td title="Sensor range: ${rangeText}">${cal.entryCount}</td><td>${cal.hasLearnedCalibration ?(cal.rSquared * 100).toFixed(1)+ '%':'--'}</td><td>${cal.hasLearnedCalibration ? cal.learnedSlope.toFixed(3)+ ' '+getSensorUnit(cal.clientUid,cal.sensorIndex)+'/mA':'--'}</td><td title="Temperature coefficient (${getSensorUnit(cal.clientUid,cal.sensorIndex)} per °F deviation from 70°F)">${tempCoefText}</td><td><span class="drift-indicator ${driftClass}">${driftText}</span></td><td>${formatEpoch(cal.lastCalibrationEpoch)}</td><td><button class="btn-reset" data-uid="${escapeHtml(cal.clientUid)}" data-idx="${cal.sensorIndex}" title="Reset calibration for this sensor">Reset</button></td> `;tbody.appendChild(tr);});}
-funct)HTML" R"HTML(ion updateCalibrationLog(){const tbody = document.getElementById('logTableBody');const filter = document.getElementById('logSensorFilter').value;tbody.innerHTML = '';let filtered = calibrationLogs;if(filter){const sk=parseSensorKey(filter);filtered = sk?calibrationLogs.filter(log => log.clientUid === sk.clientUid && log.sensorIndex === sk.sensorIndex):[];}if(filtered.length === 0){tbody.innerHTML = '<tr><td colspan="6" style="text-align:center;color:var(--muted);">No calibration entries found.</td></tr>';return;}filtered.sort((a,b)=> b.timestamp - a.timestamp);filtered.forEach(log =>{const tr = document.createElement('tr');const sensorInfo = sensors.find(t => t.client === log.clientUid && t.sensorIndex === log.sensorIndex);const sensorName = sensorInfo ? `${sensorInfo.site} - ${sensorInfo.label || 'Sensor ' + log.sensorIndex}${sensorInfo.userNumber?' #'+sensorInfo.userNumber:''}`:`Sensor ${log.sensorIndex}`;const isValidReading = log.sensorReading >= 4 && log.sensorReading <= 20;const sensorDisplay = isValidReading ? log.sensorReading.toFixed(2)+ ' mA':(log.sensorReading ? `${log.sensorReading.toFixed(2)} mA (out of range)`:'-- (out of range)');const tempDisplay = log.temperatureF !== undefined && log.temperatureF !== null ? log.temperatureF.toFixed(1)+ '°F':'--';tr.innerHTML = ` <td>${formatEpoch(log.timestamp)}</td><td>${escapeHtml(sensorName)}</td><td title="${isValidReading ? '':'Not used for calibration(outside 4-20mA range)'}">${sensorDisplay}</td><td>${formatLevel(log.verifiedLevelInches,getSensorUnit(log.clientUid,log.sensorIndex))}</td><td>${tempDisplay}</td><td>${escapeHtml(log.notes || '--')}</td> `;if(!isValidReading){tr.style.opacity = '0.6';}tbody.appendChild(tr);});}document.getElementById('calibrationForm').addEventListener('submit',async(e)=>{e.preventDefault();const sensorKey = document.getElementById('sensorSelect').value;if(!sensorKey){showToast('Please select a sensor',true);return;}const sk=parseSensorKey(sensorKey);if(!sk){showToast('Invalid sensor selection',true);return;}const clientUid=sk.clientUid;const sensorIndex=sk.sensorIndex;const tank = sensors.find(t => t.client===clientUid && t.sensorIndex===sensorIndex);const isTankMode=document.getElementById('levelInputTank').style.display!=='none';const numField=id=>{const s=document.getElementById(id).value.trim();if(s==='')return null;const v=Number(s);return Number.isFinite(v)?v:NaN;};let totalValue;if(isTankMode){const ft=numField('levelFeet'),inch=numField('levelInches');if(ft===null&&inch===null){showToast('Enter the verified level in feet and/or inches (0 is a valid level)',true);return;}if(Number.isNaN(ft)||Number.isNaN(inch)){showToast('The verified level must be a number',true);return;}totalValue=(ft||0)*12+(inch||0);}else{const v=numField('levelValue');if(v===null||Number.isNaN(v)){showToast('Enter the verified value (0 is a valid value)',true);return;}totalValue=v;}const timestampInput = document.getElementById('readingTimestamp').value;const note)HTML" R"HTML(s = document.getElementById('notes').value.trim();if(totalValue < 0){showToast('Invalid level value',true);return;}const payload ={clientUid:clientUid,sensorIndex:sensorIndex,verifiedLevelInches:totalValue,notes:notes};if(tank && tank.sensorMa && tank.sensorMa >= 4 && tank.sensorMa <= 20){payload.sensorReading = tank.sensorMa;}if(timestampInput){payload.timestamp = Math.floor(new Date(timestampInput).getTime()/ 1000);}try{const response = await fetch('/api/calibration',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});if(!response.ok){const text = await response.text();throw new Error(text || 'Failed to submit calibration');}showToast('Calibration reading submitted successfully');document.getElementById('calibrationForm').reset();loadCalibrationData();}catch(err){console.error('Error submitting calibration:',err);showToast(err.message || 'Failed to submit calibration',true);}});document.getElementById('logSensorFilter').addEventListener('change',updateCalibrationLog);const now = new Date();now.setMinutes(now.getMinutes()- now.getTimezoneOffset());document.getElementById('readingTimestamp').value = now.toISOString().slice(0,16);await loadSensors();await loadCalibrationData();setInterval(loadCalibrationData,30000);funct)HTML" R"HTML(ion viewTankPoints(sensorKey){document.getElementById('logSensorFilter').value = sensorKey;updateCalibrationLog();document.getElementById('logTableBody').closest('.card').scrollIntoView({behavior:'smooth',block:'start'});showToast('Showing data points for selected tank');}async funct)HTML" R"HTML(ion resetCalibration(clientUid,sensorIndex){if(!confirm(`Reset calibration for sensor ${sensorIndex}? This will delete all calibration data for this sensor.`)){return;}try{const response = await fetch('/api/calibration',{method:'DELETE',headers:{'Content-Type':'application/json'},body:JSON.stringify({clientUid:clientUid,sensorIndex:sensorIndex})});if(!response.ok){const text = await response.text();throw new Error(text || 'Failed to reset calibration');}showToast('Calibration reset successfully');loadCalibrationData();}catch(err){console.error('Error resetting calibration:',err);showToast(err.message || 'Failed to reset calibration',true);}}})();})();
+funct)HTML" R"HTML(ion updateCalibrationLog(){const tbody = document.getElementById('logTableBody');const filter = document.getElementById('logSensorFilter').value;tbody.innerHTML = '';let filtered = calibrationLogs;if(filter){const sk=parseSensorKey(filter);filtered = sk?calibrationLogs.filter(log => log.clientUid === sk.clientUid && log.sensorIndex === sk.sensorIndex):[];}if(filtered.length === 0){tbody.innerHTML = '<tr><td colspan="6" style="text-align:center;color:var(--muted);">No calibration entries found.</td></tr>';return;}filtered.sort((a,b)=> b.timestamp - a.timestamp);filtered.forEach(log =>{const tr = document.createElement('tr');const sensorInfo = sensors.find(t => t.client === log.clientUid && t.sensorIndex === log.sensorIndex);const sensorName = sensorInfo ? `${sensorInfo.site} - ${sensorInfo.label || 'Sensor ' + log.sensorIndex}${sensorInfo.userNumber?' #'+sensorInfo.userNumber:''}`:`Sensor ${log.sensorIndex}`;const isValidReading = log.sensorReading >= 4 && log.sensorReading <= 20;const sensorDisplay = isValidReading ? log.sensorReading.toFixed(2)+ ' mA':(log.sensorReading ? `${log.sensorReading.toFixed(2)} mA (out of range)`:'-- (out of range)');const tempDisplay = log.temperatureF !== undefined && log.temperatureF !== null ? log.temperatureF.toFixed(1)+ '°F':'--';tr.innerHTML = ` <td>${formatEpoch(log.timestamp)}</td><td>${escapeHtml(sensorName)}</td><td title="${isValidReading ? '':'Not used for calibration(outside 4-20mA range)'}">${sensorDisplay}</td><td>${formatLevel(log.verifiedLevelInches,getSensorUnit(log.clientUid,log.sensorIndex))}</td><td>${tempDisplay}</td><td>${escapeHtml(log.notes || '--')}</td> `;if(!isValidReading){tr.style.opacity = '0.6';}tbody.appendChild(tr);});}document.getElementById('calibrationForm').addEventListener('submit',async(e)=>{e.preventDefault();const sensorKey = document.getElementById('sensorSelect').value;if(!sensorKey){showToast('Please select a sensor',true);return;}const sk=parseSensorKey(sensorKey);if(!sk){showToast('Invalid sensor selection',true);return;}const clientUid=sk.clientUid;const sensorIndex=sk.sensorIndex;const tank = sensors.find(t => t.client===clientUid && t.sensorIndex===sensorIndex);const isTankMode=document.getElementById('levelInputTank').style.display!=='none';const numField=id=>{const s=document.getElementById(id).value.trim();if(s==='')return null;const v=Number(s);return Number.isFinite(v)?v:NaN;};let totalValue;if(isTankMode){const ft=numField('levelFeet'),inch=numField('levelInches');if(ft===null&&inch===null){showToast('Enter the verified level in feet and/or inches (0 is a valid level)',true);return;}if(Number.isNaN(ft)||Number.isNaN(inch)){showToast('The verified level must be a number',true);return;}totalValue=(ft||0)*12+(inch||0);}else{const v=numField('levelValue');if(v===null||Number.isNaN(v)){showToast('Enter the verified value (0 is a valid value)',true);return;}totalValue=v;}const timestampInput = document.getElementById('readingTimestamp').value;const note)HTML" R"HTML(s = document.getElementById('notes').value.trim();if(totalValue < 0){showToast('Invalid level value',true);return;}if(new TextEncoder().encode(notes).length > 99){showToast('The notes are too long: at most 99 characters, fewer with accented letters or symbols such as °',true);return;}const payload ={clientUid:clientUid,sensorIndex:sensorIndex,verifiedLevelInches:totalValue,notes:notes};if(tank && tank.sensorMa && tank.sensorMa >= 4 && tank.sensorMa <= 20){payload.sensorReading = tank.sensorMa;}if(timestampInput){payload.timestamp = Math.floor(new Date(timestampInput).getTime()/ 1000);}try{const response = await fetch('/api/calibration',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});if(!response.ok){const text = await response.text();throw new Error(text || 'Failed to submit calibration');}showToast('Calibration reading submitted successfully');document.getElementById('calibrationForm').reset();loadCalibrationData();}catch(err){console.error('Error submitting calibration:',err);showToast(err.message || 'Failed to submit calibration',true);}});document.getElementById('logSensorFilter').addEventListener('change',updateCalibrationLog);const now = new Date();now.setMinutes(now.getMinutes()- now.getTimezoneOffset());document.getElementById('readingTimestamp').value = now.toISOString().slice(0,16);await loadSensors();await loadCalibrationData();setInterval(loadCalibrationData,30000);funct)HTML" R"HTML(ion viewTankPoints(sensorKey){document.getElementById('logSensorFilter').value = sensorKey;updateCalibrationLog();document.getElementById('logTableBody').closest('.card').scrollIntoView({behavior:'smooth',block:'start'});showToast('Showing data points for selected tank');}async funct)HTML" R"HTML(ion resetCalibration(clientUid,sensorIndex){if(!confirm(`Reset calibration for sensor ${sensorIndex}? This will delete all calibration data for this sensor.`)){return;}try{const response = await fetch('/api/calibration',{method:'DELETE',headers:{'Content-Type':'application/json'},body:JSON.stringify({clientUid:clientUid,sensorIndex:sensorIndex})});if(!response.ok){const text = await response.text();throw new Error(text || 'Failed to reset calibration');}showToast('Calibration reset successfully');loadCalibrationData();}catch(err){console.error('Error resetting calibration:',err);showToast(err.message || 'Failed to reset calibration',true);}}})();})();
 </script></body></html>)HTML";
 
 static const char HISTORICAL_DATA_HTML[] PROGMEM = R"HTML(<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>History - TankAlarm</title><script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script><script src="https://cdn.jsdelivr.net/npm/chartjs-adapter-date-fns@3.0.0/dist/chartjs-adapter-date-fns.bundle.min.js"></script><link rel="stylesheet" href="/style.css"></head><body data-theme="light"><header><div class="bar"><div class="brand">TankAlarm</div><div class="header-actions"><button class="pause-btn" id="pauseBtn" aria-label="Resume data flow" style="display:none">Unpause</button><a class="pill secondary" href="/">Dashboard</a><a class="pill secondary" href="/client-console">Client Console</a><a class="pill" href="/historical">History</a><a class="pill secondary" href="/contacts">Contacts</a><a class="pill secondary" href="/server-settings">Server Settings</a><button class="pill secondary" onclick="fetch('/api/logout',{method:'POST'}).finally(()=>{localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login'})">Logout</button></div></div></header><main><div class="card"><h2>Fleet Summary</h2><div class="stats-grid"><div class="stat-box"><div class="stat-value" id="statTotalTanks">0</div><div class="stat-label">Total Sensors</div></div><div class="stat-box"><div class="stat-value" id="statAlarmsToday">0</div><div class="stat-label">Alarms Today</div></div><div class="stat-box"><div class="stat-value" id="statAlarmsWeek">0</div><div class="stat-label">Alarms This Week</div></div></div><div id="dataSourceBanner" style="display:none;margin-top:12px;padding:8px 14px;border-radius:6px;font-size:0.85rem;background:#dbeafe;color:#1e40af;"></div></div><div class="card"><h2>Level Trends</h2><div class="controls"><select id="siteFilter"><option value="all")HTML" R"HTML(>All Sites</option></select><select id="sensorFilter"><option value="all">All Sensors</option></select><select id="rangeSelect"><option value="24h">Last 24 Hours</option><option value="7d">Last 7 Days</option><option value="30d" selected>Last 30 Days</option><option value="90d">Last 90 Days</option><option value="6mo">Last 6 Months</option><option value="1yr">Last Year</option><option value="2yr">Last 2 Years</option><option value="custom">Custom Range</option></select><input type="date" id="startDate" style="display:none;"><input type="date" id="endDate" style="display:none;"><button onclick="refreshData()">Refresh</button><button class="secondary" onclick="exportData()">Export CSV</button></div><div class="chart-container"><canvas id="levelChart"></canvas></div></div><div class="card"><h2>Alarm Frequency</h2><div class="chart-container"><canvas id="alarmChart"></canvas></div></div><div class="card"><h2>Sites &amp; Sensors</h2><p style="color:var(--muted);margin-bottom:16px;">Click on a site to expand and view individual tank details with mini sparklines.</p><div id="sitesContainer"></div></div><div class="card"><h2>VIN Voltage History</h2><p style="color:var(--muted);margin-bottom:16px;">Track power supply voltage trends to detect battery degradation or power issues early.</p><div class="controls"><select id="voltageClient" aria-label="Client"></select><label class="toggle" for="showTemp"><input type="checkbox" id="showTemp" checked> Show outdoor temperature</label></div><div class="chart-container"><canvas id="voltageChart"></canvas></div><p id="tempNote" style="color:var(--muted);font-size:0.85rem;margin-top:8px;"></p></div><div class="card" id="archivedCard" style="display:none"><h2>Archived Clients</h2><p style="color:var(--muted);margin-bottom:16px;">Previously removed clients archived to FTP. Click to load and view historical data.</p><div id="archivedList"></div><div class="chart-container" id="archivedChartWrap" style="display:none"><canvas id="archivedChart"></canvas></div></div></main><div id="toast"></div><script>(async () => {const token=localStorage.getItem('tankalarm_token');const _s=localStorage.getItem('tankalarm_session');if(!token||!_s){window.location.href='/login?redirect='+encodeURIComponent(window.location.pathname);return;}const _F=window.fetch;window.fetch=function(u,o){if(!o)o={};if(!o.headers)o.headers={};if(o.headers instanceof Headers)o.headers.set('X-Session',_s);else o.headers['X-Session']=_s;return _F.call(window,u,o).then(function(r){if(r.status===401){localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login?reason=expired';}return r;});};async function _ckSess(){const sid=localStorage.getItem('tankalarm_session');if(!sid){window.location.href='/login?reason=expired';return;}try{const r=await fetch('/api/session/check');const d=await r.json();if(!d.valid){localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login?reason=expired';}}catch(e){}}document.addEventListener('visibilitychange',()=>{if(!document.hidden)_ckSess();});setInterval(_ckSess,30000);/* PAUSE LOGIC */const pause_els={btn:document.getElementById('pauseBtn'),toast:document.getElementById('toast')};
@@ -2376,8 +3177,8 @@ const pause_state={paused:false};if(pause_els.btn)pause_els.btn.addEventListener
 funct)HTML" R"HTML(ion showPauseToast(message,isError){if(!pause_els.toast)return;const t=pause_els.toast;t.textContent=message;t.style.background=isError?'#dc2626':'#0284c7';t.classList.add('show');setTimeout(()=>t.classList.remove('show'),2500);}
 funct)HTML" R"HTML(ion renderPauseBtn(){const btn=pause_els.btn;if(!btn)return;if(pause_state.paused){btn.classList.add('paused');btn.style.display='';btn.textContent='Unpause';btn.title='Resume data flow';}else{btn.classList.remove('paused');btn.style.display='none';}}
 async funct)HTML" R"HTML(ion togglePauseFlow(){const targetPaused=!pause_state.paused;try{const res=await fetch('/api/pause',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({paused:targetPaused})});if(!res.ok){const text=await res.text();throw new Error(text||'Pause toggle failed');}const data=await res.json();pause_state.paused=!!data.paused;renderPauseBtn();showPauseToast(pause_state.paused?'Paused for maintenance':'Resumed');}catch(err){showPauseToast(err.message||'Pause toggle failed',true);}}let contacts = [];let dailyReportRecipients = [];let smsAlertRecipients = [];let emailAlertRecipients = [];let sites = [];let alarms = [];let editingContactId = null;let smsOptOut = [];let emailOptOut = [];let dailySchedule={hour:5,minute:0,tzOffsetMinutes:0,dst:false};function renderDailySchedule(){const t=document.getElementById('dailyTimeInput');const z=document.getElementById('dailyTzSelect');const d=document.getElementById('dailyDstToggle');if(!t||!z||!d)return;t.value=String(dailySchedule.hour||0).padStart(2,'0')+':'+String(dailySchedule.minute||0).padStart(2,'0');z.value=String(dailySchedule.tzOffsetMinutes||0);if(z.selectedIndex<0)z.value='0';d.checked=!!dailySchedule.dst;}function scheduleChanged(){const t=document.getElementById('dailyTimeInput');const z=document.getElementById('dailyTzSelect');const d=document.getElementById('dailyDstToggle');const parts=(t.value||'05:00').split(':');dailySchedule={hour:Math.min(23,Math.max(0,parseInt(parts[0],10)||0)),minute:Math.min(59,Math.max(0,parseInt(parts[1],10)||0)),tzOffsetMinutes:parseInt(z.value,10)||0,dst:!!d.checked};saveData();}function normEmail(e){return String(e||'').trim().toLowerCase();}function isEmailOptedOutJs(e){return emailOptOut.some(o=>normEmail(o)===normEmail(e));}function renderEmailOptOutList(){const container=document.getElementById('emailOptOutList');if(!container)return;if(emailOptOut.length===0){container.innerHTML='<div class="empty-state">No opted-out addresses.</div>';return;}container.innerHTML=emailOptOut.map(adr=>{const c=contacts.find(x=>x.email&&normEmail(x.email)===normEmail(adr));return ` <div class="daily-report-item"><div><strong>${escapeHtml(adr)}</strong>${c?` - ${escapeHtml(c.name)}`:''}</div><button class="btn btn-small btn-danger" data-optout-email="${escapeHtml(adr)}" data-action="remove-email-optout">Remove</button></div> `;}).join('');container.querySelectorAll('[data-action="remove-email-optout"]').forEach(btn=>{btn.addEventListener('click',()=>removeEmailOptOut(btn.dataset.optoutEmail));});}function removeEmailOptOut(email){if(!confirm('Remove '+email+' from the email opt-out list?'))return;fetch('/api/email/optout',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'remove',email:email})}).then(r=>r.json()).then(d=>{if(d&&d.success){showToast('Removed from email opt-out list');loadData();}else{showToast('Failed to update email opt-out list',true);}}).catch(e=>showToast('Failed:'+(e&&e.message?e.message:e),true));}function normPhone(p){return String(p||'').replace(/[^+0-9]/g,'');}function isOptedOut(p){return smsOptOut.some(o=>normPhone(o)===normPhone(p));}function renderOptOutList(){const container=document.getElementById('optOutList');if(!container)return;if(smsOptOut.length===0){container.innerHTML='<div class="empty-state">No opted-out numbers.</div>';return;}container.innerHTML=smsOptOut.map(num=>{const c=contacts.find(x=>x.phone&&normPhone(x.phone)===normPhone(num));return ` <div class="daily-report-item"><div><strong>${escapeHtml(num)}</strong>${c?` - ${escapeHtml(c.name)}`:''}</div><button class="btn btn-small btn-danger" data-optout-phone="${escapeHtml(num)}" data-action="remove-optout">Remove</button></div> `;}).join('');container.querySelectorAll('[data-action="remove-optout"]').forEach(btn=>{btn.addEventListener('click',()=>removeOptOut(btn.dataset.optoutPhone));});}function removeOptOut(phone){if(!confirm('Remove '+phone+' from the opt-out list? If they texted STOP, they must also text START before Twilio resumes delivery.'))return;fetch('/api/sms/optout',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'remove',phone:phone})}).then(r=>r.json()).then(d=>{if(d&&d.success){showToast('Removed from opt-out list');loadData();}else{showToast('Failed to update opt-out list',true);}}).catch(e=>showToast('Failed:'+(e&&e.message?e.message:e),true));}funct)HTML" R"HTML(ion showToast(message,isError){const toast = document.getElementById('toast');toast.textContent = message;toast.style.background=isError?'#dc2626':'#0284c7';toast.classList.add('show');setTimeout(()=>{toast.classList.remove('show');},3000);}
-funct)HTML" R"HTML(ion loadData(){fetch('/api/contacts').then(response => response.json()).then(data =>{contacts = data.contacts || [];dailyReportRecipients = data.dailyReportRecipients || [];smsAlertRecipients = data.smsAlertRecipients || [];emailAlertRecipients = data.emailAlertRecipients || [];smsOptOut = data.smsOptOut || [];emailOptOut = data.emailOptOut || [];dailySchedule = data.dailySchedule || dailySchedule;sites = data.sites || [];alarms = data.alarms || [];renderContacts();renderDailyReportRecipients();renderOptOutList();renderEmailOptOutList();renderDailySchedule();updateFilters();}).catch(err =>{console.error('Failed to load contacts:',err);showToast('Failed to load contacts data:' +(err && err.message ? err.message:err)+ '. Please check your network connection and try again.',true);});}
-funct)HTML" R"HTML(ion saveData(){fetch('/api/contacts',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({contacts:contacts,dailyReportRecipients:dailyReportRecipients,smsAlertRecipients:smsAlertRecipients,emailAlertRecipients:emailAlertRecipients,dailySchedule:dailySchedule})}).then(response => response.json()).then(data =>{if(data.success){if(data.saved===false){showToast('Saved in memory only: writing to flash failed, so these changes will be lost at the next reboot',true);}else{showToast('Changes saved successfully');}loadData();}else{showToast('Failed to save changes:' +(data.error || 'Unknown error'),true);}}).catch(err =>{console.error('Failed to save contacts:',err);showToast('Failed to save changes:' +(err && err.message ? err.message:err),true);});}document.getElementById('viewFilter').addEventListener('change',(e)=>{const view = e.target.value;document.getElementById('siteFilterGroup').style.display = view === 'site' ? 'block':'none';document.getElementById('alarmFilterGroup').style.display = view === 'alarm' ? 'block':'none';renderContacts();});document.getElementById('siteSelect').addEventListener('change',()=> renderContacts());document.getElementById('alarmSelect').addEventListener('change',()=> renderContacts());
+funct)HTML" R"HTML(ion loadData(){fetch('/api/contacts').then(response => response.json().then(data =>{if(!response.ok){const e=new Error((data&&data.error)||('HTTP '+response.status));e.http=true;throw e;}return data;})).then(data =>{loadData.ok=true;contacts = data.contacts || [];dailyReportRecipients = data.dailyReportRecipients || [];smsAlertRecipients = data.smsAlertRecipients || [];emailAlertRecipients = data.emailAlertRecipients || [];smsOptOut = data.smsOptOut || [];emailOptOut = data.emailOptOut || [];dailySchedule = data.dailySchedule || dailySchedule;sites = data.sites || [];alarms = data.alarms || [];renderContacts();renderDailyReportRecipients();renderOptOutList();renderEmailOptOutList();renderDailySchedule();updateFilters();}).catch(err =>{console.error('Failed to load contacts:',err);showToast('Failed to load contacts data: ' +(err && err.message ? err.message:err)+(err && err.http ? '':'. Please check your network connection and try again.'),true);});}
+funct)HTML" R"HTML(ion saveData(){if(!loadData.ok){showToast('The contacts were not loaded, so nothing was saved. Reload the page and try again.',true);return;}fetch('/api/contacts',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({contacts:contacts,dailyReportRecipients:dailyReportRecipients,smsAlertRecipients:smsAlertRecipients,emailAlertRecipients:emailAlertRecipients,dailySchedule:dailySchedule})}).then(response => response.json()).then(data =>{if(data.success){if(data.saved===false){showToast('Saved in memory only: writing to flash failed, so these changes will be lost at the next reboot',true);}else{showToast('Changes saved successfully');}loadData();}else{showToast('Failed to save changes:' +(data.error || 'Unknown error'),true);}}).catch(err =>{console.error('Failed to save contacts:',err);showToast('Failed to save changes:' +(err && err.message ? err.message:err),true);});}document.getElementById('viewFilter').addEventListener('change',(e)=>{const view = e.target.value;document.getElementById('siteFilterGroup').style.display = view === 'site' ? 'block':'none';document.getElementById('alarmFilterGroup').style.display = view === 'alarm' ? 'block':'none';renderContacts();});document.getElementById('siteSelect').addEventListener('change',()=> renderContacts());document.getElementById('alarmSelect').addEventListener('change',()=> renderContacts());
 funct)HTML" R"HTML(ion updateFilters(){const siteSelect = document.getElementById('siteSelect');const alarmSelect = document.getElementById('alarmSelect');siteSelect.innerHTML = '<option value="">All Sites</option>';sites.forEach(site =>{const option = document.createElement('option');option.value = site;option.textContent = site;siteSelect.appendChild(option);});alarmSelect.innerHTML = '<option value="">All Alarms</option>';alarms.forEach(alarm =>{const option = document.createElement('option');option.value = alarm.id;option.textContent = `${alarm.site}- ${alarm.label}(${alarm.type})`;alarmSelect.appendChild(option);});}
 funct)HTML" R"HTML(ion renderContacts(){const container = document.getElementById('contactsList');const viewFilter = document.getElementById('viewFilter').value;const siteFilter = document.getElementById('siteSelect').value;const alarmFilter = document.getElementById('alarmSelect').value;let filteredContacts = contacts;if(viewFilter === 'site' && siteFilter){filteredContacts = contacts.filter(c => c.alarmAssociations && c.alarmAssociations.some(a =>{const alarm = alarms.find(al => al.id === a);return alarm && alarm.site === siteFilter;}));}else if(viewFilter === 'alarm' && alarmFilter){filteredContacts = contacts.filter(c => c.alarmAssociations && c.alarmAssociations.includes(alarmFilter));}if(filteredContacts.length === 0){container.innerHTML = '<div class="empty-state">No contacts match the current filter.</div>';return;}const rows = filteredContacts.map(contact =>{const associatedAlarms =(contact.alarmAssociations || []).map(alarmId => alarms.find(a => a.id === alarmId)).filter(a => a);return `<tr><td class="ct-name"><span>${escapeHtml(contact.name)}${contact.cat==='viewer'?' <span style="font-size:0.65rem;background:var(--chip);padding:2px 8px;border-radius:10px;vertical-align:middle;letter-spacing:0.5px;">VIEWER</span>':''}${contact.phone&&isOptedOut(contact.phone)?' <span style="font-size:0.65rem;background:#fee2e2;color:#b91c1c;padding:2px 8px;border-radius:10px;vertical-align:middle;letter-spacing:0.5px;">SMS OPT-OUT</span>':''}${contact.email&&isEmailOptedOutJs(contact.email)?' <span style="font-size:0.65rem;background:#ffedd5;color:#9a3412;padding:2px 8px;border-radius:10px;vertical-align:middle;letter-spacing:0.5px;">EMAIL OPT-OUT</span>':''}</span></td><td>${contact.phone?escapeHtml(contact.phone):'<span class="ct-muted">&mdash;</span>'}</td><td class="ct-email">${contact.email?escapeHtml(contact.email):'<span class="ct-muted">&mdash;</span>'}</td><td class="ct-center"><input type="checkbox" class="chan-sms" title="SMS alerts" data-contact-id="${escapeHtml(contact.id)}"${smsAlertRecipients.includes(contact.id)?' checked':''}${contact.phone?'':' disabled'}></td><td class="ct-center"><input type="checkbox" class="chan-email" title="Email alerts" data-contact-id="${escapeHtml(contact.id)}"${emailAlertRecipients.includes(contact.id)?' checked':''}${contact.email?'':' disabled'}></td><td class="ct-center"><button class="icon-btn" title="Edit contact" aria-label="Edit contact" data-contact-id="${escapeHtml(contact.id)}" data-action="edit">&#x270F;&#xFE0F;</button></td><td class="ct-center"><button class="icon-btn icon-btn-danger" title="Delete contact" aria-label="Delete contact" data-contact-id="${escapeHtml(contact.id)}" data-action="delete">&#x1F5D1;&#xFE0F;</button></td></tr>${associatedAlarms.length > 0 ? `<tr class="ct-assoc-row"><td colspan="7"><div class="ct-assoc">${associatedAlarms.map(alarm => `<span class="association-tag">${escapeHtml(alarm.site)} &mdash; ${escapeHtml(alarm.label)} (${escapeHtml(alarm.type)})<button class="remove-tag" title="Stop sending this alarm to this contact" aria-label="Remove alarm association" data-contact-id="${escapeHtml(contact.id)}" data-alarm-id="${escapeHtml(alarm.id)}">&times;</button></span>`).join('')}</div></td></tr>`:''}`;}).join('');container.innerHTML='<table class="contact-table"><thead><tr><th>Name</th><th>Phone</th><th class="ct-email">Email</th><th class="ct-center">SMS</th><th class="ct-center">Email Alerts</th><th class="ct-center">Edit</th><th class="ct-center">Delete</th></tr></thead><tbody>'+rows+'</tbody></table>';container.querySelectorAll('[data-action="edit"]').forEach(btn =>{btn.addEventListener('click',()=> editContact(btn.dataset.contactId));});container.querySelectorAll('[data-action="delete"]').forEach(btn =>{btn.addEventListener('click',()=> deleteContact(btn.dataset.contactId));});container.querySelectorAll('.chan-sms').forEach(cb =>{cb.addEventListener('change',()=>{const id=cb.dataset.contactId;if(cb.checked){if(!smsAlertRecipients.includes(id))smsAlertRecipients.push(id);}else{smsAlertRecipients=smsAlertRecipients.filter(r=>r!==id);}saveData();});});container.querySelectorAll('.chan-email').forEach(cb =>{cb.addEventListener('change',()=>{const id=cb.dataset.contactId;if(cb.checked){if(!emailAlertRecipients.includes(id))emailAlertRecipients.push(id);}else{emailAlertRecipients=emailAlertRecipients.filter(r=>r!==id);}saveData();});});container.querySelectorAll('.remove-tag').forEach(btn =>{btn.addEventListener('click',funct)HTML" R"HTML(ion(){removeAlarmAssociation(this.dataset.contactId,this.dataset.alarmId);});});}
 funct)HTML" R"HTML(ion renderDailyReportRecipients(){const container = document.getElementById('dailyReportList');if(dailyReportRecipients.length === 0){container.innerHTML = '<div class="empty-state">No daily report recipients configured.</div>';return;}container.innerHTML = dailyReportRecipients.map(recipientId =>{const contact = contacts.find(c => c.id === recipientId);if(!contact)return '';return ` <div class="daily-report-item"><div><strong>${escapeHtml(contact.name)}</strong> ${contact.email ? ` - ${escapeHtml(contact.email)}`:''}</div><button class="btn btn-small btn-danger" data-recipient-id="${escapeHtml(recipientId)}" data-action="remove-recipient">Remove</button></div> `;}).filter(Boolean).join('');container.querySelectorAll('[data-action="remove-recipient"]').forEach(btn =>{btn.addEventListener('click',()=> removeDailyReportRecipient(btn.dataset.recipientId));});}
@@ -2466,15 +3267,19 @@ state.sparkData=map;state.sparkLoaded=true;state.sparkError=false;renderSparklin
 function renderSparklines(){
 document.querySelectorAll('.dc-sparkline[data-spark-key]').forEach(el=>{
 const key=el.dataset.sparkKey;const readings=state.sparkData[key];if(readings&&readings.length>=2){el.innerHTML='';drawSparkline(el,readings,el.dataset.sparkColor);}else if(state.sparkLoaded){const n=readings?readings.length:0;const msg=state.sparkError?'Trend unavailable':(n===0?'No trend data yet':(n===1?'1 reading recorded':'Need more readings'));el.innerHTML='<span class="spark-label">'+msg+'</span>';}});}
-function buildSiteModel(rawClients){const sites={};rawClients.forEach(c=>{const uid=c.c||'';const site=c.s||'Unknown Site';if(!sites[site])sites[site]={name:site,clients:{}};if(!sites[site].clients[uid])sites[site].clients[uid]={uid:uid,alarm:!!c.a,lastUpdate:c.u||0,vinVoltage:c.v,vinVoltageEpoch:c.ve,otaState:c.os||'',expectedFw:c.efv||'',otaDetail:c.od||'',sol:c.sol||null,updateRequestedEpoch:c.ureq||0,sensors:[]};const cl=sites[site].clients[uid];if(c.a)cl.alarm=true;if(c.u>cl.lastUpdate)cl.lastUpdate=c.u;if(c.ureq&&c.ureq>cl.updateRequestedEpoch)cl.updateRequestedEpoch=c.ureq;const sensors=Array.isArray(c.ts)?c.ts:[];if(sensors.length){sensors.forEach((t,idx)=>{cl.sensors.push({label:t.n||c.n||'Sensor',sensorIndex:t.k||'',userNumber:t.un||0,currentValue:t.l,sensorMa:t.ma,sensorType:t.st||'',objectType:t.ot||'tank',measurementUnit:t.mu||'',contents:t.ct||'',alarm:!!t.a,alarmType:t.at||'',snoozeEpoch:t.sz||0,lastUpdate:t.u||0,change24h:t.d,sensorIdx:idx,fault:t.flt||'',_clientUid:uid});});}else if(c.u){cl.sensors.push({label:c.n||'Sensor',sensorIndex:c.k||'',userNumber:c.un||0,currentValue:c.l,sensorMa:c.ma,sensorType:'',objectType:'tank',measurementUnit:'',contents:'',alarm:!!c.a,alarmType:c.at||'',snoozeEpoch:0,lastUpdate:c.u||0,change24h:undefined,sensorIdx:0,fault:c.flt||'',_clientUid:uid});}});return sites;}
+function buildSiteModel(rawClients){const sites={};rawClients.forEach(c=>{const uid=c.c||'';const site=c.s||'Unknown Site';if(!sites[site])sites[site]={name:site,clients:{}};if(!sites[site].clients[uid])sites[site].clients[uid]={uid:uid,alarm:!!c.a,lastUpdate:c.u||0,vinVoltage:c.v,vinVoltageEpoch:c.ve,otaState:c.os||'',expectedFw:c.efv||'',otaDetail:c.od||'',sol:c.sol||null,updateRequestedEpoch:c.ureq||0,monitors:c.cm,heard:c.lh||0,sensors:[]};const cl=sites[site].clients[uid];if(c.a)cl.alarm=true;if(c.u>cl.lastUpdate)cl.lastUpdate=c.u;if(c.ureq&&c.ureq>cl.updateRequestedEpoch)cl.updateRequestedEpoch=c.ureq;const sensors=Array.isArray(c.ts)?c.ts:[];if(sensors.length){sensors.forEach((t,idx)=>{cl.sensors.push({label:t.n||c.n||'Sensor',sensorIndex:t.k||'',userNumber:t.un||0,currentValue:t.l,sensorMa:t.ma,sensorType:t.st||'',objectType:t.ot||'tank',measurementUnit:t.mu||'',contents:t.ct||'',alarm:!!t.a,alarmType:t.at||'',snoozeEpoch:t.sz||0,lastUpdate:t.u||0,change24h:t.d,sensorIdx:idx,fault:t.flt||'',_clientUid:uid});});}else if(c.u){cl.sensors.push({label:c.n||'Sensor',sensorIndex:c.k||'',userNumber:c.un||0,currentValue:c.l,sensorMa:c.ma,sensorType:'',objectType:'tank',measurementUnit:'',contents:'',alarm:!!c.a,alarmType:c.at||'',snoozeEpoch:0,lastUpdate:c.u||0,change24h:undefined,sensorIdx:0,fault:c.flt||'',_clientUid:uid});}});return sites;}
 )HTML" R"HTML(
-function clientStatusColor(cl){if(cl.alarm)return'red';if(!cl.lastUpdate||isStale(cl.lastUpdate))return'yellow';return'green';}
+/* A client whose config gives it no monitors sends no readings: it goes by when it was last heard (lh). */
+function noMonitorsHeard(cl){return!cl.sensors.length&&cl.monitors===0&&cl.heard>0;}
+function lastSeen(cl){return noMonitorsHeard(cl)?cl.heard:cl.lastUpdate;}
+function clientStatusColor(cl){if(cl.alarm)return'red';const seen=lastSeen(cl);if(!seen||isStale(seen))return'yellow';return'green';}
 function solarHealthHtml(cl){if(!cl||!cl.sol)return'<span style="color:var(--muted);">--</span>';var s=cl.sol;var color,label,info='';if(!s.init){color='#dc2626';label='init FAIL';}else if(s.ok&&s.last){color='#10b981';label='OK';if(s.spv)info=' (setpoints verified)';}else if(s.ok&&!s.last){color='#f59e0b';label='last poll FAIL';if(s.err)info=' err='+s.err;}else{color='#dc2626';if(!s.ever){label='NEVER OK';}else{label='DOWN';if(s.lastOkS)label+=' '+s.lastOkS+'s';}if(s.err)info+=' err='+s.err;if(s.resMs)info+=' '+s.resMs+'ms';if(s.maddr)info+=' reg=0x'+s.maddr.toString(16);if(s.impl)info+=' [impl]';}return '<span style="color:'+color+';font-weight:500;" title="'+escapeHtml('RS-485 / SunSaver Modbus: '+label+info)+'">'+escapeHtml(label)+'</span>'+(info?'<span style="color:var(--muted);font-size:0.75rem;"> '+escapeHtml(info)+'</span>':'');}
 els.siteContainer.addEventListener('click',e=>{const b=e.target.closest('.dc-update,.dc-snooze,.dc-clear,.dc-remove');if(!b||b.disabled)return;const uid=b.dataset.uid||'';if(b.classList.contains('dc-update'))requestUpdate(uid);else if(b.classList.contains('dc-snooze'))snoozeAlarm(uid,parseInt(b.dataset.idx,10)||1,b.dataset.action);else if(b.classList.contains('dc-clear'))clearRelays(uid,parseInt(b.dataset.idx,10)||0);else deleteClient(uid);});
 function renderSites(){const container=els.siteContainer;container.innerHTML='';const siteNames=Object.keys(state.sites).sort();if(!siteNames.length){container.innerHTML='<div class="no-data">No telemetry available yet.</div>';return;}
-siteNames.forEach(siteName=>{const site=state.sites[siteName];const section=document.createElement('div');section.className='site-section';const clientList=Object.values(site.clients);const hasAlarm=clientList.some(c=>c.alarm);const head=document.createElement('div');head.className='site-head';if(hasAlarm)head.style.borderLeft='4px solid var(--danger)';const left=document.createElement('div');left.innerHTML=`<div class="site-name">${escapeHtml(siteName)}</div>`;const right=document.createElement('div');right.className='site-actions';const dots=document.createElement('div');dots.className='client-dots';dots.title='Client status indicators - click to expand';clientList.forEach(cl=>{const dot=document.createElement('span');dot.className='cdot '+clientStatusColor(cl);dot.title=cl.uid;dot.dataset.uid=cl.uid;dot.dataset.site=siteName;dot.addEventListener('click',()=>toggleDotInfo(section,cl,siteName));dots.appendChild(dot);});right.appendChild(dots);const manageBtn=document.createElement('a');manageBtn.className='pill secondary';manageBtn.style.cssText='font-size:0.75rem;padding:3px 10px;';manageBtn.href='/site-config?site='+encodeURIComponent(siteName);manageBtn.textContent='Manage';right.appendChild(manageBtn);head.appendChild(left);head.appendChild(right);section.appendChild(head);const infoSlot=document.createElement('div');infoSlot.className='cdot-info-slot';section.appendChild(infoSlot);const grid=document.createElement('div');grid.className='data-grid';const allSensors=[];clientList.forEach(cl=>{cl.sensors.forEach(t=>{t._clientUid=cl.uid;t._vinVoltage=cl.vinVoltage;t._updateRequestedEpoch=cl.updateRequestedEpoch||0;t._isSolar=!!cl.sol;allSensors.push(t);});if(!cl.sensors.length){allSensors.push({label:'Configured Client',sensorIndex:'',objectType:'pending',lastUpdate:0,_clientUid:cl.uid,_vinVoltage:cl.vinVoltage,_updateRequestedEpoch:cl.updateRequestedEpoch||0,_isSolar:!!cl.sol,alarm:false});}});const grouped={};allSensors.forEach(t=>{const ot=t.objectType||'tank';if(!grouped[ot])grouped[ot]=[];grouped[ot].push(t);});const typeOrder=['tank','gas','rpm','flow','engine','pump','pending'];typeOrder.forEach(ot=>{if(!grouped[ot])return;grouped[ot].forEach(t=>{grid.appendChild(renderDataCard(t,siteName));});});Object.keys(grouped).filter(ot=>!typeOrder.includes(ot)).forEach(ot=>{grouped[ot].forEach(t=>{grid.appendChild(renderDataCard(t,siteName));});});section.appendChild(grid);container.appendChild(section);});}
+siteNames.forEach(siteName=>{const site=state.sites[siteName];const section=document.createElement('div');section.className='site-section';const clientList=Object.values(site.clients);const hasAlarm=clientList.some(c=>c.alarm);const head=document.createElement('div');head.className='site-head';if(hasAlarm)head.style.borderLeft='4px solid var(--danger)';const left=document.createElement('div');left.innerHTML=`<div class="site-name">${escapeHtml(siteName)}</div>`;const right=document.createElement('div');right.className='site-actions';const dots=document.createElement('div');dots.className='client-dots';dots.title='Client status indicators - click to expand';clientList.forEach(cl=>{const dot=document.createElement('span');dot.className='cdot '+clientStatusColor(cl);dot.title=cl.uid;dot.dataset.uid=cl.uid;dot.dataset.site=siteName;dot.addEventListener('click',()=>toggleDotInfo(section,cl,siteName));dots.appendChild(dot);});right.appendChild(dots);const manageBtn=document.createElement('a');manageBtn.className='pill secondary';manageBtn.style.cssText='font-size:0.75rem;padding:3px 10px;';manageBtn.href='/site-config?site='+encodeURIComponent(siteName);manageBtn.textContent='Manage';right.appendChild(manageBtn);head.appendChild(left);head.appendChild(right);section.appendChild(head);const infoSlot=document.createElement('div');infoSlot.className='cdot-info-slot';section.appendChild(infoSlot);const grid=document.createElement('div');grid.className='data-grid';const allSensors=[];clientList.forEach(cl=>{cl.sensors.forEach(t=>{t._clientUid=cl.uid;t._vinVoltage=cl.vinVoltage;t._updateRequestedEpoch=cl.updateRequestedEpoch||0;t._isSolar=!!cl.sol;allSensors.push(t);});if(!cl.sensors.length){allSensors.push({label:'Configured Client',sensorIndex:'',objectType:'pending',lastUpdate:0,_clientUid:cl.uid,_vinVoltage:cl.vinVoltage,_updateRequestedEpoch:cl.updateRequestedEpoch||0,_isSolar:!!cl.sol,_noMonitors:noMonitorsHeard(cl),_heard:cl.heard||0,alarm:false});}});const grouped={};allSensors.forEach(t=>{const ot=t.objectType||'tank';if(!grouped[ot])grouped[ot]=[];grouped[ot].push(t);});const typeOrder=['tank','gas','rpm','flow','engine','pump','pending'];typeOrder.forEach(ot=>{if(!grouped[ot])return;grouped[ot].forEach(t=>{grid.appendChild(renderDataCard(t,siteName));});});Object.keys(grouped).filter(ot=>!typeOrder.includes(ot)).forEach(ot=>{grouped[ot].forEach(t=>{grid.appendChild(renderDataCard(t,siteName));});});section.appendChild(grid);container.appendChild(section);});}
 )HTML" R"HTML(
-function renderDataCard(t,siteName){const card=document.createElement('div');card.className='data-card';if(t.alarm)card.classList.add('alarm-card');if(t.objectType==='pending'){card.style.opacity='0.6';card.innerHTML=`<div class="dc-type">AWAITING DATA</div><div class="dc-name" style="font-size:0.9rem;">Configured Client</div><div style="font-size:0.85rem;color:var(--muted);margin-top:6px;"><code style="font-size:0.8rem;">${escapeHtml(t._clientUid)}</code></div><div class="dc-meta"><span>Awaiting first report</span><a class="pill secondary" style="font-size:0.7rem;padding:2px 8px;" href="/config-generator?uid=${encodeURIComponent(t._clientUid)}">Edit Config</a></div>`;return card;}
+function renderDataCard(t,siteName){const card=document.createElement('div');card.className='data-card';if(t.alarm)card.classList.add('alarm-card');if(t.objectType==='pending'&&t._noMonitors){const stale=isStale(t._heard);card.innerHTML=`<div class="dc-type">NO MONITORS ${stale?'<span class="status-pill stale">Stale</span>':''}</div><div class="dc-name" style="font-size:0.9rem;">Configured Client</div><div style="font-size:0.85rem;color:var(--muted);margin-top:6px;"><code style="font-size:0.8rem;">${escapeHtml(t._clientUid)}</code></div><div class="dc-meta"><span>Last heard ${timeAgo(t._heard)}</span><a class="pill secondary" style="font-size:0.7rem;padding:2px 8px;" href="/config-generator?uid=${encodeURIComponent(t._clientUid)}">Edit Config</a></div>`;return card;}
+if(t.objectType==='pending'){card.style.opacity='0.6';card.innerHTML=`<div class="dc-type">AWAITING DATA</div><div class="dc-name" style="font-size:0.9rem;">Configured Client</div><div style="font-size:0.85rem;color:var(--muted);margin-top:6px;"><code style="font-size:0.8rem;">${escapeHtml(t._clientUid)}</code></div><div class="dc-meta"><span>Awaiting first report</span><a class="pill secondary" style="font-size:0.7rem;padding:2px 8px;" href="/config-generator?uid=${encodeURIComponent(t._clientUid)}">Edit Config</a></div>`;return card;}
 const ot=t.objectType||'tank';const isDigital=t.sensorType==='digital';const mu=isDigital?'':unitLabel(t.measurementUnit,ot);const val=isDigital?formatSwitch(t.currentValue):formatValue(t.currentValue,t.measurementUnit,ot);const stale=isStale(t.lastUpdate);let changeHtml='';if(!isDigital&&typeof t.change24h==='number'){const cls=t.change24h>=0?'pos':'neg';const sign=t.change24h>=0?'+':'';changeHtml=`<span class="dc-change ${cls}">${sign}${t.change24h.toFixed(1)} ${mu}/24h</span>`;}
 let alarmHtml='';if(t.alarm)alarmHtml=`<div class="dc-alarm">ALARM: ${escapeHtml(t.alarmType)}${t.snoozeEpoch?' - reminders snoozed '+timeAgo(t.snoozeEpoch):''}</div>`;let snoozeHtml='';if(t.alarm)snoozeHtml=`<button class="secondary btn-small dc-snooze" data-uid="${escapeHtml(t._clientUid)}" data-idx="${Number(t.sensorIndex)||1}" data-action="${t.snoozeEpoch?'unsnooze':'snooze'}" ${state.refreshing?'disabled':''}>${t.snoozeEpoch?'Unsnooze':'Snooze Reminders'}</button>`;
 let contentsHtml='';if(t.contents)contentsHtml=`<div class="dc-contents">${escapeHtml(t.contents)}</div>`;
@@ -2482,7 +3287,7 @@ const staleBadge=stale&&t.lastUpdate?`<span class="status-pill stale">Stale</spa
 let sparkHtml='';if(!isDigital&&SPARKLINE_TYPES.has(ot)){const sparkKey=escapeHtml(t._clientUid)+'|'+(t.sensorIndex==null?1:t.sensorIndex);const sparkColor=ot==='gas'?'#f59e0b':ot==='flow'?'#10b981':'#2563eb';sparkHtml=`<div class="dc-sparkline" data-spark-key="${sparkKey}" data-spark-color="${sparkColor}"><span class="spark-label">Loading trend...</span></div>`;}
 card.innerHTML=`<div class="dc-type">${isDigital?'Float Switch':objectTypeLabel(ot)} ${staleBadge}</div><div class="dc-name">${escapeHtml(t.label||'Sensor')}${t.userNumber?' #'+t.userNumber:''}</div>${contentsHtml}${t.fault?`<div class="dc-value" style="color:var(--danger);">FAULT <small style="color:var(--danger);">${escapeHtml(t.fault)}</small></div>`:`<div class="dc-value">${val} <small>${escapeHtml(mu)}</small></div>${(typeof t.sensorMa==='number'&&t.sensorMa>0)?`<div style="font-size:0.75rem;color:var(--muted);margin-top:-2px;">${t.sensorMa.toFixed(2)} mA</div>`:''}`}${sparkHtml}${changeHtml}${alarmHtml}<div class="dc-meta"><span>${t.lastUpdate?'Updated '+timeAgo(t.lastUpdate):'No data yet'}</span>${t._vinVoltage&&t._vinVoltage>0?'<span>VIN: '+t._vinVoltage.toFixed(2)+'V</span>':''}</div><div class="dc-actions">${updateActionHtml(t)}${snoozeHtml}<button class="secondary btn-small dc-clear" data-uid="${escapeHtml(t._clientUid)}" data-idx="${t.sensorIdx||0}" ${state.refreshing?'disabled':''}>Clear Relay</button></div>`;return card;}
 )HTML" R"HTML(
-function toggleDotInfo(section,cl,siteName){const slot=section.querySelector('.cdot-info-slot');if(state.expandedDot===cl.uid){slot.innerHTML='';state.expandedDot=null;return;}state.expandedDot=cl.uid;const color=clientStatusColor(cl);const statusText=cl.alarm?'ALARM':isStale(cl.lastUpdate)?'Stale / No Data':'Online';const sensorCount=cl.sensors.length;slot.innerHTML=`<div class="cdot-info open"><div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;"><div><strong>${escapeHtml(cl.uid)}</strong><span class="status-pill ${color==='red'?'alarm':color==='yellow'?'stale':'ok'}" style="margin-left:8px;">${statusText}</span>${cl.otaState&&cl.otaState!=='ok'?'<span style="margin-left:8px;background:'+(cl.otaState==='pending'?'#f59e0b':'#dc2626')+';color:#fff;padding:1px 6px;border-radius:3px;font-size:0.72rem;" title="'+escapeHtml(cl.otaDetail||'')+'">OTA '+escapeHtml(cl.otaState)+(cl.expectedFw?'&rarr;v'+escapeHtml(cl.expectedFw):'')+'</span>':''}</div><div style="display:flex;gap:6px;"><a class="pill secondary" style="font-size:0.75rem;padding:2px 10px;" href="/config-generator?uid=${encodeURIComponent(cl.uid)}">Edit Config</a><a class="pill secondary" style="font-size:0.75rem;padding:2px 10px;" href="/site-config?site=${encodeURIComponent(siteName)}">Site Config</a><button class="pill secondary dc-remove" data-uid="${escapeHtml(cl.uid)}" style="font-size:0.75rem;padding:2px 10px;color:var(--danger);border-color:var(--danger);">Remove Client</button></div></div><div style="margin-top:6px;color:var(--muted);font-size:0.85rem;">${sensorCount} sensor${sensorCount!==1?'s':''} &middot; Last update: ${formatEpoch(cl.lastUpdate)} &middot; VIN: ${formatVoltage(cl.vinVoltage)} &middot; RS-485: ${solarHealthHtml(cl)}</div></div>`;}
+function toggleDotInfo(section,cl,siteName){const slot=section.querySelector('.cdot-info-slot');if(state.expandedDot===cl.uid){slot.innerHTML='';state.expandedDot=null;return;}state.expandedDot=cl.uid;const color=clientStatusColor(cl);const noMon=noMonitorsHeard(cl);const statusText=cl.alarm?'ALARM':isStale(lastSeen(cl))?'Stale / No Data':'Online';const sensorCount=cl.sensors.length;slot.innerHTML=`<div class="cdot-info open"><div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;"><div><strong>${escapeHtml(cl.uid)}</strong><span class="status-pill ${color==='red'?'alarm':color==='yellow'?'stale':'ok'}" style="margin-left:8px;">${statusText}</span>${cl.otaState&&cl.otaState!=='ok'?'<span style="margin-left:8px;background:'+(cl.otaState==='pending'?'#f59e0b':'#dc2626')+';color:#fff;padding:1px 6px;border-radius:3px;font-size:0.72rem;" title="'+escapeHtml(cl.otaDetail||'')+'">OTA '+escapeHtml(cl.otaState)+(cl.expectedFw?'&rarr;v'+escapeHtml(cl.expectedFw):'')+'</span>':''}</div><div style="display:flex;gap:6px;"><a class="pill secondary" style="font-size:0.75rem;padding:2px 10px;" href="/config-generator?uid=${encodeURIComponent(cl.uid)}">Edit Config</a><a class="pill secondary" style="font-size:0.75rem;padding:2px 10px;" href="/site-config?site=${encodeURIComponent(siteName)}">Site Config</a><button class="pill secondary dc-remove" data-uid="${escapeHtml(cl.uid)}" style="font-size:0.75rem;padding:2px 10px;color:var(--danger);border-color:var(--danger);">Remove Client</button></div></div><div style="margin-top:6px;color:var(--muted);font-size:0.85rem;">${noMon?'No monitors &middot; Last heard: '+formatEpoch(cl.heard):sensorCount+' sensor'+(sensorCount!==1?'s':'')+' &middot; Last update: '+formatEpoch(cl.lastUpdate)} &middot; VIN: ${formatVoltage(cl.vinVoltage)} &middot; RS-485: ${solarHealthHtml(cl)}</div></div>`;}
 function updateStats(){const allClients=Object.values(state.sites).flatMap(s=>Object.values(s.clients));const allSensors=allClients.flatMap(c=>c.sensors);const clientIds=new Set(allClients.map(c=>c.uid));if(els.statClients)els.statClients.textContent=clientIds.size;if(els.statTanks)els.statTanks.textContent=allSensors.length;if(els.statAlarms)els.statAlarms.textContent=allSensors.filter(t=>t.alarm).length;const stale=allSensors.filter(t=>isStale(t.lastUpdate)).length;if(els.statStale)els.statStale.textContent=stale;}
 )HTML" R"HTML(
 function renderPauseButton(){const btn=els.pauseBtn;if(!btn)return;if(state.paused){btn.classList.add('paused');btn.style.display='';btn.textContent='Unpause';btn.title='Resume data flow';}else{btn.classList.remove('paused');btn.style.display='none';}}
@@ -2524,13 +3329,13 @@ function showToast(message,isError){if(els.toast)els.toast.textContent= message;
 function formatNumber(value){return(typeof value === 'number' && isFinite(value))? value.toFixed(1):'--';}
 function formatEpoch(epoch){if(!epoch)return '--';const date = new Date(epoch * 1000);if(isNaN(date.getTime()))return '--';return date.toLocaleString(undefined,{year:'numeric',month:'numeric',day:'numeric',hour:'numeric',minute:'2-digit',hour12:true});}
 function signalIcon(sig){if(!sig||sig.bars==null||sig.bars<0)return'';const b=sig.bars;const c=b<=1?'#dc2626':b<=2?'#f59e0b':'#10b981';const lbl=b<=1?'Weak':b<=2?'Fair':b<=3?'Good':'Strong';return' <span title="'+lbl+' signal: '+b+'/4 bars'+(sig.rsrp?', RSRP: '+sig.rsrp+'dBm':'')+'" style="color:'+c+';font-size:0.7rem;font-weight:600;">&#x25A0;'+b+'/4</span>';}
-function renderTelemetry(){if(!els.telemetryContainer)return;els.telemetryContainer.innerHTML = '';if(!state.data || !state.data.clients)return;const sites ={};state.data.clients.forEach(client =>{const siteName = client.site || 'Unknown Site';if(!sites[siteName])sites[siteName]=[];sites[siteName].push(client);});Object.keys(sites).sort().forEach(siteName =>{const sensors = sites[siteName];const siteCard = document.createElement('div');siteCard.className = 'site-card';const header = document.createElement('div');header.className = 'site-header';header.innerHTML = `<span>${escapeHtml(siteName)}</span><span style="display:flex;align-items:center;gap:8px;"><span style="font-size:0.8rem;font-weight:400;color:var(--muted)">${sensors.length} device${sensors.length===1?'':'s'}</span><a class="pill secondary" href="/site-config?site=${encodeURIComponent(siteName)}" style="font-size:0.75rem;padding:3px 10px;">Manage Site</a></span>`;siteCard.appendChild(header);const grid = document.createElement('div');grid.className = 'site-sensors';sensors.forEach(tank =>{const tankDiv = document.createElement('div');tankDiv.className = 'site-tank';if(tank.alarm)tankDiv.classList.add('alarm');if(!tank.lastUpdate){tankDiv.style.opacity='0.7';tankDiv.innerHTML = `<div class="tank-meta"><strong>Configured Client</strong><code>${escapeHtml(tank.client)}</code></div><div class="tank-value" style="font-size:0.85rem;color:var(--muted);">Awaiting first report</div><div class="tank-footer"><button type="button" class="secondary cc-edit" data-uid="${escapeHtml(tank.client)}" style="padding:2px 10px;font-size:0.8rem;">Edit Config</button></div>`;}else{const ot=tank.objectType||'tank';const tlbl=tank.label||(ot==='tank'?'Tank':'Sensor');const tmu=tank.measurementUnit||'';const tUnit=(function(mu,o){const abr={inches:'in',psi:'psi',rpm:'rpm',gpm:'gpm'};if(mu){const k=mu.toLowerCase();return abr[k]||mu;}if(o==='gas')return'psi';if(o==='rpm')return'rpm';if(o==='flow')return'gpm';return'in';})(tmu,ot);tankDiv.innerHTML = `<div class="tank-meta"><strong>${escapeHtml(tlbl)}${tank.userNumber?' #'+tank.userNumber:''}</strong><code>${escapeHtml(tank.client).substring(0,8)}...</code>${signalIcon(tank.signal)}</div><div class="tank-value">${formatNumber(tank.currentValue)} <small style="font-size:0.7em;color:var(--muted)">${tUnit}</small></div><div class="tank-footer">${tank.alarm ? `<span style="color:var(--danger);font-weight:600">ALARM: ${escapeHtml(tank.alarmType)}</span>`:'Normal'}<span style="float:right">${formatEpoch(tank.lastUpdate)}</span></div>`;}grid.appendChild(tankDiv);});siteCard.appendChild(grid);els.telemetryContainer.appendChild(siteCard);});}
+function renderTelemetry(){if(!els.telemetryContainer)return;els.telemetryContainer.innerHTML = '';if(!state.data || !state.data.clients)return;const sites ={};state.data.clients.forEach(client =>{const siteName = client.site || 'Unknown Site';if(!sites[siteName])sites[siteName]=[];sites[siteName].push(client);});Object.keys(sites).sort().forEach(siteName =>{const sensors = sites[siteName];const siteCard = document.createElement('div');siteCard.className = 'site-card';const header = document.createElement('div');header.className = 'site-header';header.innerHTML = `<span>${escapeHtml(siteName)}</span><span style="display:flex;align-items:center;gap:8px;"><span style="font-size:0.8rem;font-weight:400;color:var(--muted)">${sensors.length} device${sensors.length===1?'':'s'}</span><a class="pill secondary" href="/site-config?site=${encodeURIComponent(siteName)}" style="font-size:0.75rem;padding:3px 10px;">Manage Site</a></span>`;siteCard.appendChild(header);const grid = document.createElement('div');grid.className = 'site-sensors';sensors.forEach(tank =>{const tankDiv = document.createElement('div');tankDiv.className = 'site-tank';if(tank.alarm)tankDiv.classList.add('alarm');if(!tank.lastUpdate){const noMon=tank.monitors===0&&tank.heard>0;if(!noMon)tankDiv.style.opacity='0.7';tankDiv.innerHTML = `<div class="tank-meta"><strong>Configured Client</strong><code>${escapeHtml(tank.client)}</code></div><div class="tank-value" style="font-size:0.85rem;color:var(--muted);">${noMon?'No monitors':'Awaiting first report'}</div><div class="tank-footer"><button type="button" class="secondary cc-edit" data-uid="${escapeHtml(tank.client)}" style="padding:2px 10px;font-size:0.8rem;">Edit Config</button>${noMon?'<span style="float:right">Last heard '+formatEpoch(tank.heard)+'</span>':''}</div>`;}else{const ot=tank.objectType||'tank';const tlbl=tank.label||(ot==='tank'?'Tank':'Sensor');const tmu=tank.measurementUnit||'';const tUnit=(function(mu,o){const abr={inches:'in',psi:'psi',rpm:'rpm',gpm:'gpm'};if(mu){const k=mu.toLowerCase();return abr[k]||mu;}if(o==='gas')return'psi';if(o==='rpm')return'rpm';if(o==='flow')return'gpm';return'in';})(tmu,ot);tankDiv.innerHTML = `<div class="tank-meta"><strong>${escapeHtml(tlbl)}${tank.userNumber?' #'+tank.userNumber:''}</strong><code>${escapeHtml(tank.client).substring(0,8)}...</code>${signalIcon(tank.signal)}</div><div class="tank-value">${formatNumber(tank.currentValue)} <small style="font-size:0.7em;color:var(--muted)">${tUnit}</small></div><div class="tank-footer">${tank.alarm ? `<span style="color:var(--danger);font-weight:600">ALARM: ${escapeHtml(tank.alarmType)}</span>`:'Normal'}<span style="float:right">${formatEpoch(tank.lastUpdate)}</span></div>`;}grid.appendChild(tankDiv);});siteCard.appendChild(grid);els.telemetryContainer.appendChild(siteCard);});}
 function renderNewSites(){if(!els.newSitesContainer)return;els.newSitesContainer.innerHTML='';if(!state.data||!state.data.clients){els.newSitesContainer.innerHTML='<div class="empty-state">No clients detected yet.</div>';return;}const unconfigured=state.data.clients.filter(client=>{if(!client.lastUpdate)return false;const hasNoSite=!client.site||client.site.trim()===''||client.site==='Unknown Site';const hasNoLabel=!client.label||client.label.trim()==='';const hasDefaultLabel=client.label&&(client.label==='Client-112025'||client.label==='Unconfigured Client'||client.label.includes('Tank A'));return hasNoSite||(hasNoLabel||hasDefaultLabel);});if(unconfigured.length===0){els.newSitesContainer.innerHTML='<div class="empty-state">No unconfigured clients detected.</div>';return;}unconfigured.forEach(client=>{const card=document.createElement('div');card.className='site-card';card.style.borderLeft='4px solid var(--warning)';const firmwareVersion=client.firmwareVersion||client.version||'unknown';const lastSeenEpoch=client.lastUpdate||0;const now=Date.now()/1000;const ageSeconds=now-lastSeenEpoch;let lastSeenDisplay='';if(ageSeconds<120){lastSeenDisplay='<span style="color:#10b981;">&#x2714; Active now</span>';}else if(ageSeconds<3600){const mins=Math.floor(ageSeconds/60);lastSeenDisplay=`Last seen ${mins} min${mins!==1?'s':''} ago`;}else if(ageSeconds<86400){const hours=Math.floor(ageSeconds/3600);lastSeenDisplay=`Last seen ${hours} hour${hours!==1?'s':''} ago`;}else{const days=Math.floor(ageSeconds/86400);lastSeenDisplay=`Last seen ${days} day${days!==1?'s':''} ago - ${formatEpoch(lastSeenEpoch)}`;}card.innerHTML=`<div style="display:flex;justify-content:space-between;align-items:center;"><div><strong style="color:var(--warning)">&#x26A0; Unconfigured Client</strong><div style="font-size:0.85rem;color:var(--muted);margin-top:4px;">UID: <code>${escapeHtml(client.client)}</code></div><div style="font-size:0.85rem;margin-top:4px;">${lastSeenDisplay}</div><div style="font-size:0.85rem;margin-top:4px;color:var(--muted);">Firmware: ${escapeHtml(firmwareVersion)}</div></div><button type="button" class="configure-btn" style="white-space:nowrap;">Configure &#x2192;</button></div>`;card.querySelector)HTML" R"HTML(('.configure-btn').addEventListener('click',()=>{window.location.href='/config-generator?uid='+encodeURIComponent(client.client);});els.newSitesContainer.appendChild(card);});}
 function populateClientList(){if(!els.clientList)return;els.clientList.innerHTML='';if(!state.data||!state.data.clients||!state.data.clients.length){els.clientList.innerHTML='<div style="padding:12px;color:var(--muted);text-align:center;">No clients available</div>';return;}const items=[];state.data.clients.forEach(c=>{items.push({uid:c.client,site:c.site||'Unknown Site',label:c.label||'',type:'telemetry',dp:c.dp});});if(state.data.configs){state.data.configs.forEach(entry=>{if(!items.find(i=>i.uid===entry.client)){items.push({uid:entry.client,site:entry.site||'Site',label:'Stored config',type:'config',dp:false});}});}if(!state.selected&&items.length){state.selected=items[0].uid;}items.forEach(item=>{const div=document.createElement('div');div.className='cl-item'+(state.selected===item.uid?' selected':'')+(item.dp?' stale-dp':'');div.dataset.uid=item.uid;const shortUid=item.uid.length>12?item.uid.substring(item.uid.length-8):item.uid;const warningBadge=item.dp?' <span style="color:#dc2626;font-weight:bold;font-size:0.75rem;">&#x26A0; STALE</span>':'';div.innerHTML='<div class="cl-site">'+escapeHtml(item.site)+warningBadge+'</div>'+(item.label&&item.type!=='config'?'<div class="cl-label">'+escapeHtml(item.label)+'</div>':'')+(item.type==='config'?'<div class="cl-label">Stored config</div>':'')+'<div class="cl-uid">'+escapeHtml(shortUid)+'</div>';div.addEventListener('click',()=>{state.selected=item.uid;els.clientList.querySelectorAll('.cl-item').forEach(el=>el.classList.remove('selected'));div.classList.add('selected');updateClientDetails(state.selected);fetchLocationInfo(state.selected);});els.clientList.appendChild(div);});updateClientDetails(state.selected);}
 function lookupClient(uid){if(!state.data || !state.data.clients)return null;return state.data.clients.find(c => c.client === uid)|| null;}
 function updateClientDetails(uid){if(!uid){els.clientDetails.textContent='Select a client';return;}const client = lookupClient(uid);const detailParts = [];if(client){detailParts.push(`<strong>Site:</strong> ${escapeHtml(client.site || 'Unknown')}`);const cOt=client.objectType||'';const dtLbl=client.label||(cOt==='tank'||!cOt?'Tank':'Sensor');const dtNum=client.userNumber?' #'+escapeHtml(String(client.userNumber)):'';detailParts.push(`<strong>Latest:</strong> ${escapeHtml(dtLbl)}${dtNum} at ${formatNumber(client.currentValue)}${client.measurementUnit||'in'}`);}else{detailParts.push('Client not in telemetry data');}detailParts.push(`<strong>UID:</strong><code>${escapeHtml(uid)}</code>`);let actionButtons=`<button type="button" class="secondary cc-edit" data-uid="${escapeHtml(uid)}" style="padding:4px 12px;font-size:0.85rem;">Edit Configuration</button>`;if(client&&client.dp){actionButtons+=` <button type="button" class="cc-approve" data-uid="${escapeHtml(uid)}" style="padding:4px 12px;font-size:0.85rem;background:#dc2626;color:white;border:none;border-radius:4px;cursor:pointer;font-weight:600;">&#x2714; Approve Deletion</button>`;}els.clientDetails.innerHTML = detailParts.join(' - ')+'<div style="margin-top:10px;display:flex;gap:8px;">'+actionButtons+'</div>';}
 document.addEventListener('click',e=>{const b=e.target.closest('.cc-edit,.cc-approve');if(!b)return;const uid=b.dataset.uid||'';if(b.classList.contains('cc-edit'))window.location.href='/config-generator?uid='+encodeURIComponent(uid);else approveDeletion(uid);});
-function normalizeApiData(data){var srv=data.srv||{};var result={server:{name:srv.n||'',smsPrimary:srv.sp||'',smsSecondary:srv.ss||'',productUid:srv.pu||'',pinConfigured:!!srv.pc,dailyEmail:srv.de||''},serverUid:data.si||'',nextDailyEmailEpoch:data.nde||0,clients:(data.cs||[]).map(function(c){return{client:c.c||'',site:c.s||'',label:c.n||'',sensorIndex:c.k||'',userNumber:c.un||0,alarm:!!c.a,alarmType:c.at||'',lastUpdate:c.u||0,currentValue:c.l,vinVoltage:c.v,firmwareVersion:c.fv||'',objectType:c.ot||'',measurementUnit:c.mu||'',signal:c.sig||null,dp:!!c.dp,sensors:(c.ts||[]).map(function(t){return{label:t.n||'',sensorIndex:t.k||'',userNumber:t.un||0,currentValue:t.l,heightInches:t.h,alarm:!!t.a,alarmType:t.at||'',lastUpdate:t.u||0,objectType:t.ot||'',measurementUnit:t.mu||''};})};})};result.configs=(data.cfgs||[]).map(function(cfg){return{client:cfg.c||'',site:cfg.s||'',configJson:cfg.cj||''};});return result;}
+function normalizeApiData(data){var srv=data.srv||{};var result={server:{name:srv.n||'',smsPrimary:srv.sp||'',smsSecondary:srv.ss||'',productUid:srv.pu||'',pinConfigured:!!srv.pc,dailyEmail:srv.de||''},serverUid:data.si||'',nextDailyEmailEpoch:data.nde||0,clients:(data.cs||[]).map(function(c){return{client:c.c||'',site:c.s||'',label:c.n||'',sensorIndex:c.k||'',userNumber:c.un||0,alarm:!!c.a,alarmType:c.at||'',lastUpdate:c.u||0,currentValue:c.l,vinVoltage:c.v,firmwareVersion:c.fv||'',objectType:c.ot||'',measurementUnit:c.mu||'',signal:c.sig||null,dp:!!c.dp,monitors:c.cm,heard:c.lh||0,sensors:(c.ts||[]).map(function(t){return{label:t.n||'',sensorIndex:t.k||'',userNumber:t.un||0,currentValue:t.l,heightInches:t.h,alarm:!!t.a,alarmType:t.at||'',lastUpdate:t.u||0,objectType:t.ot||'',measurementUnit:t.mu||''};})};})};result.configs=(data.cfgs||[]).map(function(cfg){return{client:cfg.c||'',site:cfg.s||'',configJson:cfg.cj||''};});return result;}
 function applyServerData(data,preferredUid){try{state.data=normalizeApiData(data);if(preferredUid){state.selected=preferredUid;}renderTelemetry();renderNewSites();populateClientList();}catch(e){console.error('applyServerData error:',e);if(els.telemetryContainer)els.telemetryContainer.innerHTML='<div class="empty-state" style="color:var(--danger);">Render error: '+e.message+'</div>';}}
 async function refreshData(preferredUid){try{const query=preferredUid?'&client='+encodeURIComponent(preferredUid):'';const ac=new AbortController();const tid=setTimeout(()=>ac.abort(),10000);const res=await fetch('/api/clients?summary=1'+query,{signal:ac.signal,headers:{'Cache-Control':'no-cache'}});clearTimeout(tid);if(!res.ok){throw new Error('Failed to fetch server data');}const data=await res.json();console.log('API response: cs=',data.cs?data.cs.length:0,'clients, cfgs=',data.cfgs?data.cfgs.length:0);applyServerData(data,preferredUid||state.selected);}catch(err){const msg=err.name==='AbortError'?'Request timed out (server busy)':err.message||'Initialization failed';console.error('refreshData error:',err);showToast(msg,true);if(els.telemetryContainer)els.telemetryContainer.innerHTML='<div class="empty-state" style="color:var(--danger);">'+escapeHtml(msg)+'</div>';}}
 async function triggerManualRefresh(targetUid){const payload = targetUid ?{client:targetUid}:{};try{const res = await fetch('/api/refresh',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});if(!res.ok){const text = await res.text();throw new Error(text || 'Refresh failed');}const data = await res.json();applyServerData(data,targetUid || state.selected);showToast(targetUid ? 'Selected site updated':'All sites updated');}catch(err){showToast(err.message || 'Refresh failed',true);}}
@@ -2540,12 +3345,15 @@ if(els.refreshSelectedBtn)els.refreshSelectedBtn.addEventListener('click',()=>{i
 </script></body></html>)HTML";
 
 static const char SITE_CONFIG_HTML[] PROGMEM = R"HTML(<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Site Configuration - TankAlarm</title><link rel="stylesheet" href="/style.css"><style>.site-title{font-size:1.5rem;font-weight:700;margin:0;}.site-subtitle{color:var(--muted);font-size:0.9rem;margin-top:4px;}.client-grid{display:grid;gap:16px;margin-top:16px;}.client-card{background:var(--card-bg);border:1px solid var(--card-border);border-radius:8px;padding:16px;}.client-card.has-alarm{border-left:4px solid var(--danger);}.client-header{display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:12px;}.client-name{font-weight:600;font-size:1.05rem;}.client-uid{font-family:monospace;font-size:0.8rem;color:var(--muted);margin-top:2px;}.sensor-list{display:grid;gap:8px;}.sensor-row{display:flex;justify-content:space-between;align-items:center;padding:8px 12px;background:var(--bg);border-radius:6px;font-size:0.9rem;}.sensor-row.alarm{background:rgba(220,38,38,0.08);}.sensor-level{font-weight:600;font-size:1.1rem;}.sensor-status{font-size:0.85rem;}.uid-table{width:100%;border-collapse:collapse;margin-top:12px;font-size:0.9rem;}.uid-table th,.uid-table td{padding:8px 12px;text-align:left;border-bottom:1px solid var(--card-border);}.uid-table th{font-weight:600;color:var(--muted);font-size:0.8rem;text-transform:uppercase;}.uid-table td code{font-size:0.85rem;cursor:pointer;}.uid-table td code:hover{color:var(--accent);}.copy-toast{position:fixed;bottom:20px;left:50%;transform:translateX(-50%);background:#10b981;color:#fff;padding:8px 16px;border-radius:6px;font-size:0.85rem;opacity:0;transition:opacity 0.3s;pointer-events:none;}.copy-toast.show{opacity:1;}</style></head><body data-theme="light"><header><div class="bar"><div class="brand">TankAlarm</div><div class="header-actions"><button class="pause-btn" id="pauseBtn" aria-label="Resume data flow" style="display:none">Unpause</button><a class="pill secondary" href="/">Dashboard</a><a class="pill" href="/client-console">Client Console</a><a class="pill secondary" href="/historical">History</a><a class="pill secondary" href="/contacts">Contacts</a><a class="pill secondary" href="/server-settings">Server Settings</a><button class="pill secondary" onclick="fetch('/api/logout',{method:'POST'}).finally(()=>{localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login'})">Logout</button></div></div></header><main><div class="card"><div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px;"><div><h1 class="site-title" id="siteTitle">Loading...</h1><p class="site-subtitle" id="siteSubtitle"></p></div><div style="display:flex;gap:8px;flex-wrap:wrap;"><button id="addClientBtn" class="pill">+ Add Client</button><button id="backBtn" class="pill secondary" onclick="window.location.href='/client-console'">Back to Console</button></div></div></div><div class="card"><h2 style="margin-top:0;">Client Devices</h2><div id="clientGrid" class="client-grid"><div class="empty-state">Loading site data...</div></div></div><div class="card"><h2 style="margin-top:0;">Client UID Quick Reference</h2><p style="color:var(--muted);font-size:0.9rem;margin-bottom:8px;">Click any UID to copy it. Use these UIDs for relay target configuration.</p><table class="uid-table"><thead><tr><th>Device Label</th><th>Client UID</th><th>Sensors</th><th>Firmware</th><th>Status</th></tr></thead><tbody id="uidTableBody"></tbody></table></div></main><div id="toast"></div><div class="copy-toast" id="copyToast">UID copied to clipboard</div>)HTML" R"HTML(<script>(async ()=>{const token=localStorage.getItem('tankalarm_token');const _s=localStorage.getItem('tankalarm_session');if(!token||!_s){window.location.href='/login?redirect='+encodeURIComponent(window.location.pathname);return;}const _F=window.fetch;window.fetch=function(u,o){if(!o)o={};if(!o.headers)o.headers={};if(o.headers instanceof Headers)o.headers.set('X-Session',_s);else o.headers['X-Session']=_s;return _F.call(window,u,o).then(function(r){if(r.status===401){localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login?reason=expired';}return r;});};async function _ckSess(){const sid=localStorage.getItem('tankalarm_session');if(!sid){window.location.href='/login?reason=expired';return;}try{const r=await fetch('/api/session/check');const d=await r.json();if(!d.valid){localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login?reason=expired';}}catch(e){}}document.addEventListener('visibilitychange',()=>{if(!document.hidden)_ckSess();});setInterval(_ckSess,30000);function escapeHtml(s){if(!s)return'';return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#039;');}function otaBadge(c){if(!c||!c.otaState||c.otaState==='ok')return '';var col=c.otaState==='pending'?'#f59e0b':'#dc2626';var tgt=c.expectedFw?'&rarr;v'+escapeHtml(c.expectedFw):'';return ' <span title="'+escapeHtml(c.otaDetail||'')+'" style="background:'+col+';color:#fff;padding:1px 5px;border-radius:3px;font-size:0.7rem;white-space:nowrap;">OTA '+escapeHtml(c.otaState)+tgt+'</span>';}
-function solarBadge(c){if(!c||!c.sol)return '';var s=c.sol;var color,label,tooltip='';if(!s.init){color='var(--danger)';label='RS-485 init FAIL';tooltip='Modbus library failed to initialize at boot. Check serial log.';}else if(s.ok&&s.last){color='#10b981';label='RS-485 OK';tooltip='Comm healthy. '+(s.spv?'Setpoints verified.':'Setpoints not yet read.')+(s.ever?' Link has succeeded since boot.':'');}else if(s.ok&&!s.last){color='#f59e0b';label='RS-485 last poll FAIL';tooltip='Last single poll failed but 5-poll smoothing still up. '+(s.err?'Err='+s.err:'')+(s.resMs?' ('+s.resMs+'ms)':'');}else{color='var(--danger)';if(!s.ever){label='RS-485 NEVER OK';tooltip='No successful poll since boot. '+(s.spv?'':'Setpoints not read. ')+(s.err?'Err='+s.err:'')+(s.maddr?' reg=0x'+s.maddr.toString(16):'');}else{label='RS-485 DOWN'+(s.lastOkS?' '+s.lastOkS+'s':'');tooltip='Link down. '+(s.err?'Err='+s.err:'')+(s.resMs?' ('+s.resMs+'ms)':'')+(s.impl?' [value implausible]':'');}}return ' <span title="'+escapeHtml(tooltip)+'" style="font-size:0.7rem;color:'+color+';margin-left:8px;padding:1px 6px;border:1px solid '+color+';border-radius:3px;white-space:nowrap;">'+escapeHtml(label)+'</span>';}async function expectUpdate(uid){const v=prompt('Expected firmware version for this client (leave blank to use the server build):');if(v===null)return;try{const r=await fetch('/api/ota/expect',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({client:uid,version:(v||'').trim()})});const t=await r.text();showToast(t||(r.ok?'Expectation set':'Failed'),!r.ok);if(r.ok)setTimeout(loadSiteData,500);}catch(e){showToast('Request failed',true);}}function formatNumber(v){return(typeof v==='number'&&isFinite(v))?v.toFixed(1):'--';}function formatEpoch(e){if(!e)return'--';const d=new Date(e*1000);if(isNaN(d.getTime()))return'--';return d.toLocaleString(undefined,{year:'numeric',month:'numeric',day:'numeric',hour:'numeric',minute:'2-digit',hour12:true});}function getQueryParam(n){return new URLSearchParams(window.location.search).get(n)||'';}const siteName=getQueryParam('site');if(!siteName){document.getElementById('siteTitle').textContent='No site specified';document.getElementById('clientGrid').innerHTML='<div class="empty-state">Use ?site=SiteName in the URL or navigate from the Client Console.</div>';return;}document.getElementById('siteTitle').textContent=siteName;document.title=siteName+' - Site Configuration';document.getElementById('addClientBtn').addEventListener('click',()=>{window.location.href='/config-generator?site='+encodeURIComponent(siteName);});function showToast(msg,isErr){const t=document.getElementById('toast');t.textContent=msg;t.style.background=isErr?'#dc2626':'#0284c7';t.classList.add('show');setTimeout(()=>t.classList.remove('show'),2500);}function copyUid(uid){navigator.clipboard.writeText(uid).then(()=>{const ct=document.getElementById('copyToast');ct.classList.add('show');setTimeout(()=>ct.classList.remove('show'),1500);}).catch(()=>{showToast('Copy failed',true);});}window.copyUid=copyUid;)HTML" R"HTML(async function loadSiteData(){try{const r=await fetch('/api/clients?summary=1');if(!r.ok)throw new Error('Failed to fetch');const raw=await r.json();const srv=raw.srv||{};const allClients=(raw.cs||[]).map(c=>({uid:c.c||'',site:c.s||'Unknown Site',label:c.n||'',sensorIndex:c.k||'',alarm:!!c.a,alarmType:c.at||'',lastUpdate:c.u||0,currentValue:c.l,sensorMa:c.ma,vinVoltage:c.v,vinVoltageEpoch:c.ve,firmwareVersion:c.fv||'',otaState:c.os||'',expectedFw:c.efv||'',otaDetail:c.od||'',sol:c.sol||null,sensorCount:c.tc||1,sensors:(c.ts||[]).map(t=>({label:t.n||'',sensorIndex:t.k||'',userNumber:t.un||0,currentValue:t.l,alarm:!!t.a,alarmType:t.at||'',lastUpdate:t.u||0,sensorType:t.st||'',objectType:t.ot||'',measurementUnit:t.mu||'',contents:t.ct||'',change24h:t.d,fault:t.flt||'',sensorMa:t.ma}))}));const siteClients=allClients.filter(c=>c.site===siteName);const uniqueMap=new Map();siteClients.forEach(c=>{if(!uniqueMap.has(c.uid)){uniqueMap.set(c.uid,{uid:c.uid,label:c.label,alarm:false,vinVoltage:c.vinVoltage,vinVoltageEpoch:c.vinVoltageEpoch,firmwareVersion:c.firmwareVersion,otaState:c.otaState,expectedFw:c.expectedFw,otaDetail:c.otaDetail,sol:c.sol||null,sensors:[]});}const entry=uniqueMap.get(c.uid);if(c.sensors&&c.sensors.length){c.sensors.forEach(t=>entry.sensors.push(t));}else{entry.sensors.push({label:c.label||'',sensorIndex:c.sensorIndex,currentValue:c.currentValue,alarm:c.alarm,alarmType:c.alarmType,lastUpdate:c.lastUpdate,objectType:'',measurementUnit:'',contents:''});}if(c.alarm)entry.alarm=true;entry.sensors.forEach(t=>{if(t.alarm)entry.alarm=true;});});const clients=Array.from(uniqueMap.values());document.getElementById('siteSubtitle').textContent=clients.length+' client device'+(clients.length===1?'':'s')+' at this site';renderClients(clients);renderUidTable(clients);}catch(e){console.error(e);document.getElementById('clientGrid').innerHTML='<div class="empty-state">Error loading site data.</div>';}}function objectTypeLabel(ot){const map={tank:'Tank',gas:'Gas Monitor',engine:'Engine',pump:'Pump',flow:'Flow Meter'};return map[ot]||'Sensor';}function sensorDisplayName(t){const ot=t.objectType||'';const lbl=t.label||objectTypeLabel(ot);return lbl+(t.userNumber?' #'+t.userNumber:'');}function unitLabel(mu,ot){const abr={inches:'in',psi:'psi',rpm:'rpm',gpm:'gpm'};if(mu){const k=mu.toLowerCase();return abr[k]||mu;}if(ot==='gas')return'psi';if(ot==='rpm')return'rpm';if(ot==='flow')return'gpm';return'in';}function renderClients(clients){const grid=document.getElementById('clientGrid');grid.innerHTML='';if(!clients.length){grid.innerHTML='<div class="empty-state">No client devices found at this site.</div>';return;})HTML" R"HTML(clients.forEach(client=>{const card=document.createElement('div');card.className='client-card'+(client.alarm?' has-alarm':'');let tanksHtml='';client.sensors.forEach(t=>{const alarmClass=t.alarm?' alarm':'';const statusHtml=t.alarm?`<span class="sensor-status" style="color:var(--danger);font-weight:600;">ALARM: ${escapeHtml(t.alarmType)}</span>`:'<span class="sensor-status status-ok">Normal</span>';const mu=unitLabel(t.measurementUnit,t.objectType);const changeHtml=(typeof t.change24h==='number')?`<span style="font-size:0.8rem;color:var(--muted);">${t.change24h>=0?'+':''}${t.change24h.toFixed(1)} ${mu}/24h</span>`:'';const contentsHtml=t.contents?`<span style="font-size:0.8rem;color:var(--muted);margin-left:6px;">(${escapeHtml(t.contents)})</span>`:'';tanksHtml+=`<div class="sensor-row${alarmClass}"><div><strong>${escapeHtml(sensorDisplayName(t))}</strong>${contentsHtml} ${changeHtml}</div><div style="text-align:right;">${t.fault?`<span class="sensor-level" style="color:var(--danger);">FAULT</span> <small style="color:var(--danger);">${escapeHtml(t.fault)}</small>`:`<span class="sensor-level">${t.sensorType==='digital'?(t.currentValue>0.5?'ON':'OFF'):formatNumber(t.currentValue)}</span> <small style="color:var(--muted)">${t.sensorType==='digital'?'':mu}</small>${(typeof t.sensorMa==='number'&&t.sensorMa>0)?`<div style="font-size:0.75rem;color:var(--muted);">${t.sensorMa.toFixed(2)} mA</div>`:''}`}<div style="font-size:0.8rem;color:var(--muted);">${formatEpoch(t.lastUpdate)}</div></div></div>`;});const voltageHtml=(typeof client.vinVoltage==='number'&&client.vinVoltage>=6.0)?`<span style="font-size:0.85rem;color:var(--muted);">VIN: ${client.vinVoltage.toFixed(2)}V</span>`:'';const versionHtml=client.firmwareVersion?`<span style="font-size:0.75rem;color:var(--muted);margin-left:8px;background:var(--chip);padding:2px 6px;text-transform:lowercase;font-weight:600;">v${escapeHtml(client.firmwareVersion)}</span>`:'';card.innerHTML=`<div class="client-header"><div><div class="client-name" style="display:flex;align-items:center;flex-wrap:wrap;">${escapeHtml(client.label||'Client Device')}${versionHtml}${otaBadge(client)}${solarBadge(client)}</div><div class="client-uid">${escapeHtml(client.uid)}</div>${voltageHtml}</div><div style="display:flex;gap:6px;"><button class="pill secondary sc-edit" data-uid="${escapeHtml(client.uid)}" style="font-size:0.8rem;padding:4px 12px;">Edit Config</button><button class="pill secondary sc-expect" data-uid="${escapeHtml(client.uid)}" style="font-size:0.8rem;padding:4px 12px;">Expect Update</button><button class="pill secondary sc-remove" data-uid="${escapeHtml(client.uid)}" style="font-size:0.8rem;padding:4px 12px;color:var(--danger);border-color:var(--danger);">Remove Client</button></div></div><div class="sensor-list">${tanksHtml}</div>`;grid.appendChild(card);});}async function deleteClient(uid){if(!confirm('Remove client '+uid+' and all its sensor data? This action cannot be undone.'))return;try{const res=await fetch('/api/client',{method:'DELETE',headers:{'Content-Type':'application/json'},body:JSON.stringify({client:uid})});if(!res.ok){throw new Error(await res.text()||'Delete failed');}showToast('Client removed successfully');loadSiteData();}catch(err){showToast(err.message||'Failed to remove client',true);}}document.addEventListener('click',e=>{const el=e.target.closest('.sc-edit,.sc-expect,.sc-remove,.sc-uid');if(!el)return;const uid=el.dataset.uid||'';if(el.classList.contains('sc-edit'))window.location.href='/config-generator?uid='+encodeURIComponent(uid);else if(el.classList.contains('sc-expect'))expectUpdate(uid);else if(el.classList.contains('sc-remove'))deleteClient(uid);else copyUid(uid);});function renderUidTable(clients){const tbody=document.getElementById('uidTableBody');tbody.innerHTML='';if(!clients.length){tbody.innerHTML='<tr><td colspan="5" style="text-align:center;color:var(--muted);">No clients at this site.</td></tr>';return;}clients.forEach(client=>{const tr=document.createElement('tr');const hasAlarm=client.sensors.some(t=>t.alarm);const statusHtml=hasAlarm?'<span style="color:var(--danger);font-weight:600;">ALARM</span>':'<span class="status-ok">Normal</span>';tr.innerHTML=`<td>${escapeHtml(client.label||'Client Device')}</td><td><code class="sc-uid" data-uid="${escapeHtml(client.uid)}" title="Click to copy">${escapeHtml(client.uid)}</code></td><td>${client.sensors.length}</td><td>${escapeHtml(client.firmwareVersion?'v'+client.firmwareVersion:'--')}${otaBadge(client)}</td><td>${statusHtml}</td>`;tbody.appendChild(tr);});}loadSiteData();setInterval(loadSiteData,30000);})();</script></body></html>)HTML";
+function panelBadge(c){if(!c||!c.pan)return '';var p=c.pan;var now=Date.now()/1000;var dayOld=p.day!==undefined&&now-p.day>172800;var hrs=function(m){return (m/60).toFixed(1)+' h';};var fig=p.v===undefined||dayOld?'':' In its last day it read '+p.v.toFixed(1)+' V at most and gave '+p.w.toFixed(1)+' W at best.';var usual=p.usual?' '+hrs(p.usual)+' of sun a day is usual for it.':'';var said=p.txt?' '+p.txt.charAt(0).toUpperCase()+p.txt.slice(1)+'.':'';var useS=p.vd&64?'':p.use?' The site uses about '+p.use+' Wh a day'+(p.bk!==undefined?', so the battery\'s usable charge lasts about '+p.bk.toFixed(1)+' days.':'.'):p.bah&&!(p.vd&32)?' The site\'s use is not measured: that takes the TankAlarm on the charger\'s LOAD output, with readings on 3 days of the last week.':'';var best=p.pk===undefined||!p.lbl||(p.vd&1)&&p.txt?'':' At its best it gave '+p.pk.toFixed(1)+' W for half an hour, against its rated '+p.lbl+' W.';var look=p.st==='weak'?'looks weak':p.st==='small'?'looks too small':p.st==='shade'?'looks shaded':'';var bat=p.st==='bigBattery'?['Battery: too big for the panel',' The battery looks too big for the solar panel.']:p.st==='margin'?['Panel: barely keeps up',' The solar panel barely keeps up with the site\'s use.']:p.st==='backup'?[p.bk!==undefined?'Battery: only '+p.bk.toFixed(1)+' days of backup':'Battery: little backup',' The battery holds few days of the site\'s use.']:null;var m;if(p.st==='noSun')m=['Panel: NO STEADY SUN '+p.h+' h','var(--danger)','No steady sun on the solar panel for '+p.h+' hours of readings.'+fig];else if(p.st==='darkDay')m=[p.sun>0?'Panel: '+p.sun+' min sun last day':'Panel: no sun last day','var(--danger)','Under half an hour of sun on the solar panel in its last day'+(p.sun>0?': '+p.sun+' min.':'.')+fig];else if(p.st==='drop')m=['Panel: dropping out','var(--warn)','The solar panel shows sun for much less of the day than is usual for it'+(p.sun===undefined?'.':': '+hrs(p.sun)+' in its last day.')+usual+said+useS+best+fig];else if(look)m=['Panel: '+look,'var(--warn)',(said||' The solar panel '+look+'.').slice(1)+useS+best+fig];else if(bat)m=[bat[0],'var(--warn)',(said||bat[1]).slice(1)+useS+best+fig];else if(p.st==='ok'&&p.sun===undefined)m=['Panel: not judged','var(--muted)','Readings covered under 20 hours of the last day of the solar panel, too little to judge it.'+said+useS+best+fig];else if(p.st==='ok')m=['Panel OK','var(--ok)','Sun on the solar panel for '+hrs(p.sun)+' in its last day.'+usual+said+useS+best+fig];else return '';if(p.at&&now-p.at>172800)m=['Panel: no recent day','var(--muted)','Nothing heard of the solar panel since '+formatEpoch(p.at)+'. Before that: '+m[0]+'.'];else if(dayOld&&p.st!=='noSun')m=['Panel: no recent day','var(--muted)','No daily report has brought a day of the solar panel since '+formatEpoch(p.day)+'. Before that: '+m[0]+'.'];var est=c.pe,ew='';if(est){if(est.p)ew+=' Estimated from '+est.p[2]+' clear days: about '+Math.round(est.p[0]/10)+' W went into the battery for half an hour at its best'+(est.p[1]>0?' (about '+(est.p[1]/10).toFixed(1)+' A)':'')+'. This is not the panel\'s rated power: enter the rated power printed on the panel.';else if(est.wp==='f')ew+=' Its power is not estimated: the battery fills before the panel\'s best hours.';else if(est.wp==='n')ew+=' Its power is not estimated yet: that takes 3 clear days on which the battery takes all the panel gives.';if(est.o)ew+=' Estimated from '+est.o[1]+' days the battery filled: the panel\'s open-circuit voltage is about '+Math.round(est.o[0]/10)+' V.';else if(est.wo==='n')ew+=' Its open-circuit voltage is not estimated yet: that takes 3 days on which the battery fills.';m[2]+=ew;}var open=panelOpen.has(c.uid);return ' <button type="button" class="panel-badge" data-uid="'+escapeHtml(c.uid)+'" aria-expanded="'+open+'" style="font:inherit;font-size:0.7rem;color:'+m[1]+';background:none;border:1px solid '+m[1]+';border-radius:3px;margin:0 0 0 8px;padding:1px 6px;white-space:nowrap;transform:none;box-shadow:none;">'+escapeHtml(m[0])+' <span aria-hidden="true">'+(open?'&#9652;':'&#9662;')+'</span></button><div'+(open?'':' hidden')+' style="flex-basis:100%;font-size:0.8rem;font-weight:400;color:var(--muted);margin-top:2px;">'+escapeHtml(m[2])+'</div>';}var panelOpen=new Set();document.addEventListener('click',function(e){var b=e.target&&e.target.closest?e.target.closest('.panel-badge'):null;if(!b)return;var open=b.getAttribute('aria-expanded')!=='true';b.setAttribute('aria-expanded',String(open));var g=b.querySelector('span');if(g)g.innerHTML=open?'&#9652;':'&#9662;';if(b.nextElementSibling)b.nextElementSibling.hidden=!open;if(open)panelOpen.add(b.dataset.uid);else panelOpen.delete(b.dataset.uid);});
+function solarBadge(c){if(!c||!c.sol)return '';var s=c.sol;var color,label,tooltip='';if(!s.init){color='var(--danger)';label='RS-485 init FAIL';tooltip='Modbus library failed to initialize at boot. Check serial log.';}else if(s.ok&&s.last){color='#10b981';label='RS-485 OK';tooltip='Comm healthy. '+(s.spv?'Setpoints verified.':'Setpoints not yet read.')+(s.ever?' Link has succeeded since boot.':'');}else if(s.ok&&!s.last){color='#f59e0b';label='RS-485 last poll FAIL';tooltip='Last single poll failed but 5-poll smoothing still up. '+(s.err?'Err='+s.err:'')+(s.resMs?' ('+s.resMs+'ms)':'');}else{color='var(--danger)';if(!s.ever){label='RS-485 NEVER OK';tooltip='No successful poll since boot. '+(s.spv?'':'Setpoints not read. ')+(s.err?'Err='+s.err:'')+(s.maddr?' reg=0x'+s.maddr.toString(16):'');}else{label='RS-485 DOWN'+(s.lastOkS?' '+s.lastOkS+'s':'');tooltip='Link down. '+(s.err?'Err='+s.err:'')+(s.resMs?' ('+s.resMs+'ms)':'')+(s.impl?' [value implausible]':'');}}return ' <span title="'+escapeHtml(tooltip)+'" style="font-size:0.7rem;color:'+color+';margin-left:8px;padding:1px 6px;border:1px solid '+color+';border-radius:3px;white-space:nowrap;">'+escapeHtml(label)+'</span>';}async function expectUpdate(uid){const v=prompt('Expected firmware version for this client (leave blank to use the server build):');if(v===null)return;try{const r=await fetch('/api/ota/expect',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({client:uid,version:(v||'').trim()})});const t=await r.text();showToast(t||(r.ok?'Expectation set':'Failed'),!r.ok);if(r.ok)setTimeout(loadSiteData,500);}catch(e){showToast('Request failed',true);}}function formatNumber(v){return(typeof v==='number'&&isFinite(v))?v.toFixed(1):'--';}function formatEpoch(e){if(!e)return'--';const d=new Date(e*1000);if(isNaN(d.getTime()))return'--';return d.toLocaleString(undefined,{year:'numeric',month:'numeric',day:'numeric',hour:'numeric',minute:'2-digit',hour12:true});}function getQueryParam(n){return new URLSearchParams(window.location.search).get(n)||'';}const siteName=getQueryParam('site');if(!siteName){document.getElementById('siteTitle').textContent='No site specified';document.getElementById('clientGrid').innerHTML='<div class="empty-state">Use ?site=SiteName in the URL or navigate from the Client Console.</div>';return;}document.getElementById('siteTitle').textContent=siteName;document.title=siteName+' - Site Configuration';document.getElementById('addClientBtn').addEventListener('click',()=>{window.location.href='/config-generator?site='+encodeURIComponent(siteName);});function showToast(msg,isErr){const t=document.getElementById('toast');t.textContent=msg;t.style.background=isErr?'#dc2626':'#0284c7';t.classList.add('show');setTimeout(()=>t.classList.remove('show'),2500);}function copyUid(uid){navigator.clipboard.writeText(uid).then(()=>{const ct=document.getElementById('copyToast');ct.classList.add('show');setTimeout(()=>ct.classList.remove('show'),1500);}).catch(()=>{showToast('Copy failed',true);});}window.copyUid=copyUid;)HTML" R"HTML(async function loadSiteData(){try{const r=await fetch('/api/clients?summary=1');if(!r.ok)throw new Error('Failed to fetch');const raw=await r.json();const srv=raw.srv||{};const allClients=(raw.cs||[]).map(c=>({uid:c.c||'',site:c.s||'Unknown Site',label:c.n||'',sensorIndex:c.k||'',alarm:!!c.a,alarmType:c.at||'',lastUpdate:c.u||0,monitors:c.cm,heard:c.lh||0,currentValue:c.l,sensorMa:c.ma,vinVoltage:c.v,vinVoltageEpoch:c.ve,firmwareVersion:c.fv||'',otaState:c.os||'',expectedFw:c.efv||'',otaDetail:c.od||'',sol:c.sol||null,pan:c.pan||null,pe:c.pe||null,sensorCount:c.tc||0,sensors:(c.ts||[]).map(t=>({label:t.n||'',sensorIndex:t.k||'',userNumber:t.un||0,currentValue:t.l,alarm:!!t.a,alarmType:t.at||'',lastUpdate:t.u||0,sensorType:t.st||'',objectType:t.ot||'',measurementUnit:t.mu||'',contents:t.ct||'',change24h:t.d,fault:t.flt||'',sensorMa:t.ma}))}));const siteClients=allClients.filter(c=>c.site===siteName);const uniqueMap=new Map();siteClients.forEach(c=>{if(!uniqueMap.has(c.uid)){uniqueMap.set(c.uid,{uid:c.uid,monitors:c.monitors,heard:c.heard,label:c.label,alarm:false,vinVoltage:c.vinVoltage,vinVoltageEpoch:c.vinVoltageEpoch,firmwareVersion:c.firmwareVersion,otaState:c.otaState,expectedFw:c.expectedFw,otaDetail:c.otaDetail,sol:c.sol||null,pan:c.pan||null,pe:c.pe||null,sensors:[]});}const entry=uniqueMap.get(c.uid);if(c.sensors&&c.sensors.length){c.sensors.forEach(t=>entry.sensors.push(t));}else if(c.lastUpdate){entry.sensors.push({label:c.label||'',sensorIndex:c.sensorIndex,currentValue:c.currentValue,alarm:c.alarm,alarmType:c.alarmType,lastUpdate:c.lastUpdate,objectType:'',measurementUnit:'',contents:''});}if(c.alarm)entry.alarm=true;entry.sensors.forEach(t=>{if(t.alarm)entry.alarm=true;});});const clients=Array.from(uniqueMap.values());document.getElementById('siteSubtitle').textContent=clients.length+' client device'+(clients.length===1?'':'s')+' at this site';renderClients(clients);renderUidTable(clients);}catch(e){console.error(e);document.getElementById('clientGrid').innerHTML='<div class="empty-state">Error loading site data.</div>';}}function objectTypeLabel(ot){const map={tank:'Tank',gas:'Gas Monitor',engine:'Engine',pump:'Pump',flow:'Flow Meter'};return map[ot]||'Sensor';}function sensorDisplayName(t){const ot=t.objectType||'';const lbl=t.label||objectTypeLabel(ot);return lbl+(t.userNumber?' #'+t.userNumber:'');}function unitLabel(mu,ot){const abr={inches:'in',psi:'psi',rpm:'rpm',gpm:'gpm'};if(mu){const k=mu.toLowerCase();return abr[k]||mu;}if(ot==='gas')return'psi';if(ot==='rpm')return'rpm';if(ot==='flow')return'gpm';return'in';}function noMonitorsHeard(c){return!c.sensors.length&&c.monitors===0&&c.heard>0;}function renderClients(clients){const grid=document.getElementById('clientGrid');grid.innerHTML='';if(!clients.length){grid.innerHTML='<div class="empty-state">No client devices found at this site.</div>';return;})HTML" R"HTML(clients.forEach(client=>{const card=document.createElement('div');card.className='client-card'+(client.alarm?' has-alarm':'');let tanksHtml='';client.sensors.forEach(t=>{const alarmClass=t.alarm?' alarm':'';const statusHtml=t.alarm?`<span class="sensor-status" style="color:var(--danger);font-weight:600;">ALARM: ${escapeHtml(t.alarmType)}</span>`:'<span class="sensor-status status-ok">Normal</span>';const mu=unitLabel(t.measurementUnit,t.objectType);const changeHtml=(typeof t.change24h==='number')?`<span style="font-size:0.8rem;color:var(--muted);">${t.change24h>=0?'+':''}${t.change24h.toFixed(1)} ${mu}/24h</span>`:'';const contentsHtml=t.contents?`<span style="font-size:0.8rem;color:var(--muted);margin-left:6px;">(${escapeHtml(t.contents)})</span>`:'';tanksHtml+=`<div class="sensor-row${alarmClass}"><div><strong>${escapeHtml(sensorDisplayName(t))}</strong>${contentsHtml} ${changeHtml}</div><div style="text-align:right;">${t.fault?`<span class="sensor-level" style="color:var(--danger);">FAULT</span> <small style="color:var(--danger);">${escapeHtml(t.fault)}</small>`:`<span class="sensor-level">${t.sensorType==='digital'?(t.currentValue>0.5?'ON':'OFF'):formatNumber(t.currentValue)}</span> <small style="color:var(--muted)">${t.sensorType==='digital'?'':mu}</small>${(typeof t.sensorMa==='number'&&t.sensorMa>0)?`<div style="font-size:0.75rem;color:var(--muted);">${t.sensorMa.toFixed(2)} mA</div>`:''}`}<div style="font-size:0.8rem;color:var(--muted);">${formatEpoch(t.lastUpdate)}</div></div></div>`;});if(!client.sensors.length){tanksHtml=noMonitorsHeard(client)?`<div class="sensor-row"><div><strong>No monitors</strong></div><div style="font-size:0.8rem;color:var(--muted);">Last heard ${formatEpoch(client.heard)}</div></div>`:'<div class="sensor-row"><div style="color:var(--muted);">Awaiting first report</div></div>';}const voltageHtml=(typeof client.vinVoltage==='number'&&client.vinVoltage>=6.0)?`<span style="font-size:0.85rem;color:var(--muted);">VIN: ${client.vinVoltage.toFixed(2)}V</span>`:'';const versionHtml=client.firmwareVersion?`<span style="font-size:0.75rem;color:var(--muted);margin-left:8px;background:var(--chip);padding:2px 6px;text-transform:lowercase;font-weight:600;">v${escapeHtml(client.firmwareVersion)}</span>`:'';card.innerHTML=`<div class="client-header"><div><div class="client-name" style="display:flex;align-items:center;flex-wrap:wrap;">${escapeHtml(client.label||'Client Device')}${versionHtml}${otaBadge(client)}${solarBadge(client)}${panelBadge(client)}</div><div class="client-uid">${escapeHtml(client.uid)}</div>${voltageHtml}</div><div style="display:flex;gap:6px;"><button class="pill secondary sc-edit" data-uid="${escapeHtml(client.uid)}" style="font-size:0.8rem;padding:4px 12px;">Edit Config</button><button class="pill secondary sc-expect" data-uid="${escapeHtml(client.uid)}" style="font-size:0.8rem;padding:4px 12px;">Expect Update</button><button class="pill secondary sc-remove" data-uid="${escapeHtml(client.uid)}" style="font-size:0.8rem;padding:4px 12px;color:var(--danger);border-color:var(--danger);">Remove Client</button></div></div><div class="sensor-list">${tanksHtml}</div>`;grid.appendChild(card);});}async function deleteClient(uid){if(!confirm('Remove client '+uid+' and all its sensor data? This action cannot be undone.'))return;try{const res=await fetch('/api/client',{method:'DELETE',headers:{'Content-Type':'application/json'},body:JSON.stringify({client:uid})});if(!res.ok){throw new Error(await res.text()||'Delete failed');}showToast('Client removed successfully');loadSiteData();}catch(err){showToast(err.message||'Failed to remove client',true);}}document.addEventListener('click',e=>{const el=e.target.closest('.sc-edit,.sc-expect,.sc-remove,.sc-uid');if(!el)return;const uid=el.dataset.uid||'';if(el.classList.contains('sc-edit'))window.location.href='/config-generator?uid='+encodeURIComponent(uid);else if(el.classList.contains('sc-expect'))expectUpdate(uid);else if(el.classList.contains('sc-remove'))deleteClient(uid);else copyUid(uid);});function renderUidTable(clients){const tbody=document.getElementById('uidTableBody');tbody.innerHTML='';if(!clients.length){tbody.innerHTML='<tr><td colspan="5" style="text-align:center;color:var(--muted);">No clients at this site.</td></tr>';return;}clients.forEach(client=>{const tr=document.createElement('tr');const hasAlarm=client.sensors.some(t=>t.alarm);const statusHtml=hasAlarm?'<span style="color:var(--danger);font-weight:600;">ALARM</span>':client.sensors.length?'<span class="status-ok">Normal</span>':'<span style="color:var(--muted);">'+(noMonitorsHeard(client)?'No monitors':'Awaiting first report')+'</span>';tr.innerHTML=`<td>${escapeHtml(client.label||'Client Device')}</td><td><code class="sc-uid" data-uid="${escapeHtml(client.uid)}" title="Click to copy">${escapeHtml(client.uid)}</code></td><td>${client.sensors.length}</td><td>${escapeHtml(client.firmwareVersion?'v'+client.firmwareVersion:'--')}${otaBadge(client)}</td><td>${statusHtml}</td>`;tbody.appendChild(tr);});}loadSiteData();setInterval(loadSiteData,30000);})();</script></body></html>)HTML";
 
 static void initializeStorage();
 static void ensureConfigLoaded();
 static void createDefaultConfig(ServerConfig &cfg);
-static bool loadConfig(ServerConfig &cfg);
+static bool loadConfig(ServerConfig &cfg, bool *unread);
+static bool writeConfigFile(const ServerConfig &cfg);
+static bool saveConfigOverUnread(const ServerConfig &cfg);
 static bool saveConfig(const ServerConfig &cfg);
 static bool loadContactsConfig(JsonDocument &doc);
 static bool saveContactsConfig(const JsonDocument &doc);
@@ -2553,6 +3361,7 @@ static double loadServerHeartbeatEpoch();
 static bool saveServerHeartbeatEpoch(double epoch);
 static void printHardwareRequirements();
 static void initializeNotecard();
+static bool learnServerUid(bool kickWatchdog);
 static void ensureTimeSync();
 static double currentEpoch();
 static void scheduleNextDailyEmail();
@@ -2636,8 +3445,8 @@ static SensorCalibration *findSensorCalibration(const char *clientUid, uint8_t s
 static SensorCalibration *findOrCreateSensorCalibration(const char *clientUid, uint8_t sensorIndex);
 static void recalculateCalibration(SensorCalibration *cal);
 static void loadCalibrationData();
-static void saveCalibrationData();
-static void saveCalibrationEntry(const char *clientUid, uint8_t sensorIndex, double timestamp, float sensorReading, float verifiedLevelInches, float temperatureF, const char *notes);
+static bool saveCalibrationData();
+static bool saveCalibrationEntry(const char *clientUid, uint8_t sensorIndex, double timestamp, float sensorReading, float verifiedLevelInches, float temperatureF, const char *notes);
 static ConfigDispatchStatus dispatchClientConfig(const char *clientUid, JsonVariantConst cfgObj);
 static bool sendRelayCommand(const char *clientUid, uint8_t relayNum, bool state, const char *source);
 static void pollNotecard();
@@ -2657,7 +3466,8 @@ static SerialRequestResult requestClientSerialLogs(const char *clientUid, String
 static SensorRecord *upsertSensorRecord(const char *clientUid, uint8_t sensorIndex);
 static uint8_t sendSmsAlert(const char *message, const char *alarmId = nullptr, const char *listKey = "smsAlertRecipients");
 static uint8_t sendServerSmsAlert(const char *message);
-static uint8_t sendEmailAlert(const char *subject, const char *message, const char *alarmId = nullptr);
+static uint8_t sendEmailAlert(const char *subject, const char *message, const char *alarmId = nullptr,
+                              bool *failed = nullptr, const char *messageId = nullptr);
 static void checkAlarmReminders();
 static void sendDailyEmail();
 static void loadClientConfigSnapshots();
@@ -2665,6 +3475,9 @@ static void saveClientConfigSnapshots();
 static bool cacheClientConfigFromBuffer(const char *clientUid, const char *buffer);
 static ClientConfigSnapshot *findClientConfigSnapshot(const char *clientUid);
 static void getConfiguredSensorDisplay(const char *clientUid, uint8_t sensorIndex, ConfiguredSensorDisplay &out);
+static void addClientMetadataFields(JsonObject clientObj, const ClientMetadata *meta);
+static int configuredMonitorCount(const char *payload);
+static void addConfigOnlyClientFields(JsonObject clientObj, const ClientConfigSnapshot &snap);
 static bool sendConfigViaNotecard(const char *clientUid, const char *jsonPayload);
 static void checkGitHubForUpdate();
 static uint8_t purgePendingConfigNotes(const char *clientUid);
@@ -2673,7 +3486,9 @@ static void dispatchPendingConfigs();
 static void handleConfigRetryPost(EthernetClient &client, const String &body);
 static void handleOtaExpectPost(EthernetClient &client, const String &body);
 static void reconcileClientOta(ClientMetadata *meta, double now);
+static void noteClientHeard(ClientMetadata *meta, double noteEpoch);
 static void noteClientFirmwareAndReconcile(const char *clientUid, const char *fwVer, double epoch);
+static bool takeRegistrationNote(JsonDocument &doc, double epoch);
 static void setClientOtaExpectation(ClientMetadata *meta, const char *ver, double now);
 static void handleOtaResult(const char *clientUid, const char *status, JsonDocument &doc, double now);
 static void handleConfigCancelPost(EthernetClient &client, const String &body);
@@ -2684,6 +3499,44 @@ static float convertMaToLevelWithTemp(const char *clientUid, uint8_t sensorIndex
 static float resolveLevel(const char *clientUid, uint8_t sensorIndex, const char *sensorType, JsonObjectConst src);
 static ClientMetadata *findClientMetadata(const char *clientUid);
 static ClientMetadata *findOrCreateClientMetadata(const char *clientUid);
+static const char *panelSiteName(const char *clientUid);
+static panelday::Settings panelSettingsFor(const char *clientUid, const panelday::ClientPanel &held);
+static int panelOffsetMinutes();
+static bool notePanelDay(const char *clientUid, JsonObjectConst day, uint32_t end, uint32_t report, bool ownTime);
+static bool notePanelAlarm(const char *clientUid, JsonDocument &doc, double epoch, panelday::Alert *alert);
+static bool panelSaidOtherwiseSince(const char *clientUid, uint32_t at, bool dark);
+static void addPanelsToDailyEmail(JsonDocument &doc, double now);
+static void addPanelStatus(JsonObject clientObj, const char *clientUid);
+static void addPanelsToClientList(JsonDocument &doc, JsonArray clientsArr);
+static PanelClient *findPanelClient(const char *clientUid);
+static PanelClient *findOrCreatePanelClient(const char *clientUid, uint32_t heardAt,
+                                            const panelday::ClientPanel *fromFile = nullptr);
+static bool removePanelClient(const char *clientUid);
+static bool panelEstimateGone(const char *clientUid);
+static void notePanelEstimateGone(const char *clientUid);
+static void holdPanelArrival(const panelday::Arrival &arrival);
+static PanelClient *takePanelArrival(const panelday::Arrival &arrival);
+static uint8_t sendOwedPanelAlerts(PanelClient &client, uint8_t fromKind, uint8_t toKind, uint8_t *refused);
+static void retryOwedPanelAlerts();
+static void unlinkPanelClient(uint8_t at);
+static void foldPanelEstimates(PanelClient &held);
+static bool notePanelEstimateInputs(PanelClient &held);
+static void notePanelEstimateInputsDue();
+static void notePanelEstimateConfig(const char *clientUid, JsonVariantConst config);
+static void addPanelEstimateStatus(JsonObject clientObj, const char *clientUid);
+static bool savePanelEstimates(uint32_t savedAt);
+static void savePanelEstimatesIfDue(bool force);
+static TankAlarmStored readPanelEstimates();
+static void settlePanelEstimates();
+static void loadPanelEstimates();
+static void retryPanelEstimatesLoad();
+static void takeUpRestoredPanelEstimates();
+static bool savePanelDays();
+static void savePanelDaysIfDirty(bool force);
+static TankAlarmStored readPanelDays();
+static void settlePanelDays();
+static void loadPanelDays();
+static void retryPanelDaysLoad();
 static bool checkSmsRateLimit(SensorRecord *rec, bool bypassMinimumInterval = false);
 static void publishViewerSummary();
 static void handleViewerContacts(JsonDocument &doc, double epoch);
@@ -2691,7 +3544,7 @@ static void handleViewerRequest(JsonDocument &doc, double epoch);
 static void handleSmsInbound(JsonDocument &doc, double epoch);
 static bool samePhoneNumber(const char *a, const char *b);
 static bool isSmsOptedOut(const JsonDocument &contactsDoc, const char *phone);
-static bool setSmsOptOut(const char *phone, bool optedOut);
+static uint8_t setSmsOptOut(const char *phone, bool optedOut);
 static bool sendSingleSms(const char *phone, const char *message);
 static void resolveContactName(JsonDocument &contactsDoc, const char *phone, char *out, size_t outLen);
 static bool isKnownContactPhone(JsonDocument &contactsDoc, const char *phone);
@@ -2703,7 +3556,7 @@ static void sendWelcomeSmsForNewEnrollments(const JsonDocument &oldDoc, bool hav
 static void handleEmailInbound(JsonDocument &doc, double epoch);
 static bool sameEmailAddress(const char *a, const char *b);
 static bool isEmailOptedOut(const JsonDocument &contactsDoc, const char *email);
-static bool setEmailOptOut(const char *email, bool optedOut);
+static uint8_t setEmailOptOut(const char *email, bool optedOut);
 static void handleEmailOptOutPost(EthernetClient &client, const String &body);
 // Persistence: sensor registry and client metadata
 static void saveSensorRegistry();
@@ -2717,6 +3570,27 @@ static void checkStaleClients();
 static void pruneStaleOrphanSensors(const char *clientUid, double now);
 static bool removeClientData(const char *clientUid);
 static bool archiveClientToFtp(const char *clientUid);
+// Stored files: what a load found, and what a save may do (see kServerStores)
+static void storeNoteLoad(uint8_t store, TankAlarmStored found);
+static bool storeMaySave(uint8_t store);
+static bool storeFits(uint8_t store, size_t bytes);
+static bool storeUsable(uint8_t store);
+static bool loadStoreJson(uint8_t store, JsonDocument &doc, uint8_t attempts, bool wantArray);
+static TankAlarmStored loadStoredWithRetries(uint8_t store, TankAlarmStored (*readStore)());
+static TankAlarmStored readClientConfigSnapshots();
+static TankAlarmStored readCalibrationData();
+static size_t formatClientConfigLine(const ClientConfigSnapshot &snap, char *out, size_t outSize);
+static void serviceStoredFiles();
+static TankAlarmStored readContactsConfig(JsonDocument &doc);
+static uint8_t storeContactsConfig(const JsonDocument &doc);
+static bool editSmsOptOutList(JsonDocument &contactsDoc, const char *phone, bool optedOut);
+static bool editEmailOptOutList(JsonDocument &contactsDoc, const char *email, bool optedOut);
+static void holdOptOut(const char *value, bool email, bool optedOut);
+static int8_t heldOptOut(const char *value, bool email);
+static void holdViewerContacts(const JsonDocument &note, double epoch);
+static void applyHeldContactChanges();
+static void respondContactsUnread(EthernetClient &client);
+static void respondOptOutNotRecorded(EthernetClient &client);
 // Config push acknowledgment
 static void handleConfigAck(JsonDocument &doc, double epoch);
 // Client removal
@@ -3211,6 +4085,9 @@ static void handleLocationResponse(JsonDocument &doc, double epoch) {
     Serial.print(latitude, 4);
     Serial.print(F(", "));
     Serial.println(longitude, 4);
+    // findOrCreateClientMetadata() marks the file for a new client only. The location of
+    // a client the server already has is saved too.
+    gClientMetadataDirty = true;
   }
 }
 
@@ -4585,6 +5462,7 @@ void setup() {
   loadClientMetadataCache();  // Restore client metadata from LittleFS
   loadOutdoorTemperature();   // Restore outdoor temperature samples (after the metadata it is checked against)
   printHardwareRequirements();
+  loadPanelDays();  // Each client's solar panel days
 
   Wire.begin();
   Wire.setTimeout(I2C_WIRE_TIMEOUT_MS);  // Guard against indefinite blocking on bus hang
@@ -4615,6 +5493,7 @@ void setup() {
       Serial.println(F("FTP restore on boot completed"));
       ensureConfigLoaded();
       loadClientConfigSnapshots();
+      takeUpRestoredPanelEstimates();
       loadCalibrationData();
       scheduleNextDailyEmail();
       if (gConfig.viewerEnabled) {
@@ -4897,7 +5776,9 @@ void loop() {
     }
 
     if (gLastHeartbeatPersistEpoch <= 0.0 || (nowEpoch - gLastHeartbeatPersistEpoch) >= SERVER_HEARTBEAT_INTERVAL_SECONDS) {
-      if (saveServerHeartbeatEpoch(nowEpoch)) {
+      // A save that failed is tried again after FLASH_SAVE_RETRY_MS, not at every pass
+      if (flashSaveTryDue(gHeartbeatSaveRetry) &&
+          flashSaveTried(gHeartbeatSaveRetry, saveServerHeartbeatEpoch(nowEpoch))) {
         gLastHeartbeatPersistEpoch = nowEpoch;
       }
     }
@@ -4915,6 +5796,16 @@ void loop() {
     if (millis() - gLastReminderScanMillis >= 60000UL) {
       gLastReminderScanMillis = millis();
       checkAlarmReminders();
+    }
+  }
+
+  // Once a minute: what a person set and was not read at the start is read again, and the
+  // contact changes that waited for the contacts are written (serviceStoredFiles()).
+  {
+    static unsigned long lastStoredFileService = 0;
+    if (millis() - lastStoredFileService >= STORE_RETRY_INTERVAL_MS) {
+      lastStoredFileService = millis();
+      serviceStoredFiles();
     }
   }
 
@@ -5004,6 +5895,14 @@ void loop() {
     gLastVoltageCheckMillis = now;
     checkServerVoltage();
   }
+
+  // Flash wear: when only readings wait to be saved, the two periodic saves below wait
+  // (TankAlarm_FlashSave.h). The flags are lowered for those saves alone and are raised
+  // again right after them. Everything else sees them up while readings wait, so nothing
+  // else that runs on a schedule may save for a raised flag alone: checkStaleClients()
+  // below asks the gate as well.
+  const bool registrySaveHeld = flashHoldRegistrySave();
+  const bool metadataSaveHeld = flashHoldMetadataSave();
   
   // Periodic sensor registry and client metadata save (when dirty, every 5 minutes). One
   // deadline for both: a registry save that reset it first would starve the metadata.
@@ -5019,14 +5918,36 @@ void loop() {
     }
   }
   
+  if (registrySaveHeld) gSensorRegistryDirty = true;
+  if (metadataSaveHeld) gClientMetadataDirty = true;
+
   // Periodic stale client check (every hour)
   if (now - gLastStaleCheckMillis > STALE_CHECK_INTERVAL_MS) {
     gLastStaleCheckMillis = now;
     checkStaleClients();
   }
 
+  // The file of panel days, when it could not be read whole at the start
+  retryPanelDaysLoad();
+  // The panel days, when their last write failed, or when what waited for the file was taken
+  savePanelDaysIfDirty(false);
+  // The panel alert emails that a daily report just made due (notePanelDay()), those that were
+  // not sent, and those that days which waited owe
+  retryOwedPanelAlerts();
+
+  // The panel estimates: their file when it could not be read whole when the panel days were
+  // taken up, the settings of the estimates not read since the start or a restore (and then the
+  // days that waited for them), and the file's write (once a day by the file's own time, or
+  // after a write that failed, a removal, a restore or a change of the number of panels)
+  retryPanelEstimatesLoad();
+  notePanelEstimateInputsDue();
+  savePanelEstimatesIfDue(false);
+
   if (gConfigDirty) {
-    if (saveConfig(gConfig)) {
+    // A save that failed is tried again after FLASH_SAVE_RETRY_MS, not at every pass (or
+    // at the next pass once a save from elsewhere has worked: flashConfigSaveWorked())
+    if (flashSaveTryDue(gConfigSaveRetry) &&
+        flashSaveTried(gConfigSaveRetry, saveConfig(gConfig))) {
       gConfigDirty = false;
       if (gConfig.ftpEnabled && gConfig.ftpBackupOnChange) {
         gPendingFtpBackup = true;
@@ -5080,8 +6001,17 @@ void loop() {
  * Called once during initializeStorage() after filesystem mount.
  *
  * If a .tmp file exists but the target does NOT, the rename failed
- * after a write completed — complete the rename now.
+ * after a write completed — complete the rename now. (An empty .tmp was
+ * made and never written: it is removed, not put in the file's place.)
  * If BOTH exist, the original is still valid — delete stale .tmp.
+ * A .tmp whose rename fails here too is the file's only copy, and stays:
+ * the loaders read it (tankalarm_posix_fopen_saved()), and it is put in
+ * place before anything writes there (tankalarm_posix_put_tmp_in_place(),
+ * which tankalarm_posix_write_file_atomic() calls first).
+ * Both paths are looked at with stat(), and nothing is done while either
+ * cannot be told (tankalarm_posix_recover_tmp()): a file that fails to open
+ * would otherwise pass for none, and the .tmp beside it (an older save, or
+ * an empty one) would be renamed over it.
  */
 #ifdef POSIX_FILE_IO_AVAILABLE
 static void recoverOrphanedTmpFiles() {
@@ -5093,37 +6023,21 @@ static void recoverOrphanedTmpFiles() {
     "/fs/client_config_cache.txt",
     "/fs/calibration_data.txt",
     "/fs/email_format.json",
+    "/fs" FTP_BACKUP_MARKER_PATH,
     "/fs/history_settings.json",
     "/fs/server_heartbeat.json",
     "/fs/history/hot_tier.json",
     NWS_TEMP_FILE,
     "/fs/archived_clients.json",
+    "/fs" PANEL_DAYS_PATH,
+    "/fs" PANEL_ESTIMATES_PATH,
     nullptr
   };
 
   for (int i = 0; criticalFiles[i] != nullptr; ++i) {
     char tmpPath[256];
     snprintf(tmpPath, sizeof(tmpPath), "%s.tmp", criticalFiles[i]);
-
-    if (tankalarm_posix_file_exists(tmpPath)) {
-      if (!tankalarm_posix_file_exists(criticalFiles[i])) {
-        // Target missing + tmp exists → rename was interrupted; complete it
-        if (rename(tmpPath, criticalFiles[i]) == 0) {
-          Serial.print(F("Recovered config from .tmp: "));
-          Serial.println(criticalFiles[i]);
-        } else {
-          Serial.print(F("ERROR: Could not recover: "));
-          Serial.println(criticalFiles[i]);
-        }
-      } else {
-        // Both exist → original is valid; clean up stale tmp
-        remove(tmpPath);
-        #ifdef DEBUG_MODE
-        Serial.print(F("Cleaned stale .tmp: "));
-        Serial.println(tmpPath);
-        #endif
-      }
-    }
+    tankalarm_posix_recover_tmp(criticalFiles[i], tmpPath);
   }
 }
 #endif // POSIX_FILE_IO_AVAILABLE
@@ -5140,16 +6054,26 @@ static void initializeStorage() {
     }
     
     mbedFS = new LittleFileSystem("fs");
-    int err = mbedFS->mount(mbedBD);
-    if (err) {
-      // Try to reformat if mount fails
-      Serial.println(F("Filesystem mount failed, attempting to reformat..."));
-      err = mbedFS->reformat(mbedBD);
-      if (err) {
-        Serial.println(F("LittleFS format failed; continuing without filesystem"));
-        delete mbedFS;
-        mbedFS = nullptr;
-      }
+    // A mount can fail while every file is still there (the flash did not answer, a read
+    // failed, no memory). Only a flash that holds no file system is formatted: see
+    // tankalarm_mount_or_format(). After any other failure the server runs without storage
+    // until the next start, and the flash is left as it is.
+    int err = 0;
+    const TankAlarmMount mounted = tankalarm_mount_or_format(*mbedFS, mbedBD, &err);
+    if (mounted == TANKALARM_MOUNT_FORMATTED) {
+      Serial.println(F("No file system found on the flash: a new one was formatted"));
+    } else if (mounted != TANKALARM_MOUNT_MOUNTED) {
+      Serial.print(mounted == TANKALARM_MOUNT_FORMAT_FAILED
+                       ? F("LittleFS format failed (error ")
+                       : F("Filesystem mount failed, flash left as it is (error "));
+      Serial.print(err);
+      Serial.println(F("); continuing without filesystem"));
+      addServerSerialLog(mounted == TANKALARM_MOUNT_FORMAT_FAILED
+                             ? "No file system on the flash and the format failed: no storage"
+                             : "Storage did not mount; flash left as it is. No storage until the next start",
+                         "error", "storage");
+      delete mbedFS;
+      mbedFS = nullptr;
     }
     if (mbedFS) {
       Serial.println(F("Mbed OS LittleFileSystem initialized"));
@@ -5167,11 +6091,32 @@ static void initializeStorage() {
 #endif
 }
 
+// (tests/host/config_start lifts this function from this file by name, and runs it.)
 static void ensureConfigLoaded() {
-  if (!loadConfig(gConfig)) {
+  // A configuration that is there and did not read is tried again: the next read may go through.
+  // Once a try has found one that it could not read, a later try that finds none is not believed
+  // (after a read that failed, the file system may not find what is there).
+  bool unread = false;
+  bool loaded = loadConfig(gConfig, &unread);
+  const bool sawUnread = unread;  // the first try's answer: only after it are there more tries
+  for (uint8_t attempt = 1; !loaded && unread && attempt < CONFIG_LOAD_ATTEMPTS; ++attempt) {
+    delay(CONFIG_LOAD_RETRY_MS);
+    loaded = loadConfig(gConfig, &unread);
+  }
+  gConfigUnread = !loaded && sawUnread;
+  if (!loaded) {
     createDefaultConfig(gConfig);
-    saveConfig(gConfig);
-    Serial.println(F("Default server configuration created"));
+    if (gConfigUnread) {
+      // Saving the defaults would put them in the place of a configuration that is still there
+      // (in the file, or in its .tmp once that can be renamed). They run until the next start,
+      // or until someone saves the settings. A save that was still owed is not theirs to make.
+      gConfigDirty = false;
+      Serial.println(F("Saved server configuration could not be read: running on defaults, which are not saved"));
+      addServerSerialLog("Saved settings could not be read: on defaults, not saved", "error", "config");
+    } else {
+      saveConfig(gConfig);
+      Serial.println(F("Default server configuration created"));
+    }
     gPaused = true;  // Start paused on fresh install to allow safe setup/restore
   }
 
@@ -5340,35 +6285,23 @@ static bool decodeFtpCredential(const char *encoded, const char *productUid, con
   return true;
 }
 
-static bool loadConfig(ServerConfig &cfg) {
+// false when no configuration was loaded. *unread (when given) then tells the two reasons apart:
+// false, there is none (a first start: neither the file nor its .tmp is there, or nothing was
+// ever saved in it), and the defaults are saved in its place; true, one is there and could not be
+// read or understood just now, and must not be written over with the defaults. (The build that is
+// not for Mbed has no .tmp to read and tells less: false only when the file is not there.)
+static bool loadConfig(ServerConfig &cfg, bool *unread) {
+  if (unread) *unread = false;
 #ifdef FILESYSTEM_AVAILABLE
   #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
     if (!mbedFS) return false;
     
-    FILE *file = fopen("/fs/server_config.json", "r");
-    if (!file) {
-      return false;
-    }
-    
-    // Read file into buffer
-    fseek(file, 0, SEEK_END);
-    long fileSize = ftell(file);
-    fseek(file, 0, SEEK_SET);
-    
-    if (fileSize <= 0 || fileSize > 4096) {
-      fclose(file);
-      return false;
-    }
-    
-    char *buffer = (char *)malloc(fileSize + 1);
+    // The saved file whole, or nothing: its .tmp when only that is there (loading none would
+    // write the defaults over it), and *unread set when a config is there and was not read.
+    char *buffer = tankalarm_posix_read_whole("/fs/server_config.json", 4096, unread);
     if (!buffer) {
-      fclose(file);
       return false;
     }
-    
-    size_t bytesRead = fread(buffer, 1, fileSize, file);
-    buffer[bytesRead] = '\0';
-    fclose(file);
     
     JsonDocument doc;  // ArduinoJson v7: auto-sizing
     DeserializationError err = deserializeJson(doc, buffer);
@@ -5377,6 +6310,7 @@ static bool loadConfig(ServerConfig &cfg) {
     if (!LittleFS.exists(SERVER_CONFIG_PATH)) {
       return false;
     }
+    if (unread) *unread = true;
 
     File file = LittleFS.open(SERVER_CONFIG_PATH, "r");
     if (!file) {
@@ -5389,9 +6323,11 @@ static bool loadConfig(ServerConfig &cfg) {
   #endif
 
   if (err) {
+    if (unread) *unread = true;  // a config that is there, and is not understood
     Serial.println(F("Server config parse failed"));
     return false;
   }
+  if (unread) *unread = false;
 
   memset(&cfg, 0, sizeof(ServerConfig));
 
@@ -5559,7 +6495,9 @@ static bool loadConfig(ServerConfig &cfg) {
 #endif
 }
 
-static bool saveConfig(const ServerConfig &cfg) {
+// Writes the configuration to its file, whatever is there. Called by saveConfig() and
+// saveConfigOverUnread() below, which say when.
+static bool writeConfigFile(const ServerConfig &cfg) {
 #ifdef FILESYSTEM_AVAILABLE
   #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
     if (!mbedFS) return false;
@@ -5670,6 +6608,7 @@ static bool saveConfig(const ServerConfig &cfg) {
       Serial.println(F("Failed to write server config"));
       return false;
     }
+    flashConfigSaveWorked();
     return true;
   #else
     String jsonStr;
@@ -5683,11 +6622,35 @@ static bool saveConfig(const ServerConfig &cfg) {
       Serial.println(F("Failed to write server config"));
       return false;
     }
+    flashConfigSaveWorked();
     return true;
   #endif
 #else
   return false; // Filesystem not available
 #endif
+}
+
+// Saves the configuration, unless the saved one is there and could not be read (gConfigUnread):
+// what is in memory then is the defaults, with whatever was changed in them since, and that is
+// not written over it. false then, as for a save that failed.
+// (tests/host/config_start lifts this function from this file by name, and runs it.)
+static bool saveConfig(const ServerConfig &cfg) {
+  if (gConfigUnread) {
+    return false;
+  }
+  return writeConfigFile(cfg);
+}
+
+// For the one place where someone saves the server's settings (handleServerSettingsPost()): they
+// take the place of a saved configuration that could not be read, and what is in memory is saved
+// again from then on. A save that fails leaves the flag as it was.
+// (tests/host/config_start lifts this function from this file by name, and runs it.)
+static bool saveConfigOverUnread(const ServerConfig &cfg) {
+  if (!writeConfigFile(cfg)) {
+    return false;
+  }
+  gConfigUnread = false;  // the file now holds what runs
+  return true;
 }
 
 static double loadServerHeartbeatEpoch() {
@@ -5789,8 +6752,17 @@ static const BackupFileEntry kBackupFiles[] = {
   { "/calibration_data.txt", "calibration_data.txt", false },
   { SENSOR_REGISTRY_PATH, "sensor_registry.json", false },
   { CLIENT_METADATA_CACHE_PATH, "client_metadata.json", false },
+  { PANEL_ESTIMATES_PATH, "panel_estimates.ndjson", false },
   { "/history_settings.json", "history_settings.json", true }
 };
+
+// The file of panel estimates restores whole into the restore's buffer (char contents[2048] in
+// performFtpRestoreDetailed(): plain FTP takes up to 2,047 bytes, FTPS up to 2,046), for
+// MAX_CLIENT_METADATA clients at the widest figures with Notecard device ids ("dev:" and 15
+// digits): 23 + 20 x 100 = 2,023 bytes. Ids of 20 characters fit too (2,043). With longer ids that
+// file alone can fail to restore, and the restore goes on with the others.
+static_assert(panelday::ESTIMATE_HEAD_MAX + MAX_CLIENT_METADATA * (panelday::ESTIMATE_LINE_FIXED + 19U) <= 2046U,
+              "the file of panel estimates must fit the FTP restore's buffer");
 
 static bool prepareLocalBackupFilesForFtp(FtpResult &result) {
 #ifndef FILESYSTEM_AVAILABLE
@@ -5812,7 +6784,9 @@ static bool prepareLocalBackupFilesForFtp(FtpResult &result) {
   // flash erase/program cycle on every backup when nothing has changed in
   // memory since the last save. saveHistorySettings() is hash-gated
   // internally, so it can be called unconditionally with the same effect.
-  if (gConfigDirty) {
+  // (Not while the saved configuration could not be read: saveConfig() then saves nothing, and
+  // that is no reason to hold back the backup of the other files.)
+  if (gConfigDirty && !gConfigUnread) {
     if (!saveConfig(gConfig)) {
       strlcpy(result.errorMessage,
               "Failed to save server_config.json before FTP backup",
@@ -5822,13 +6796,23 @@ static bool prepareLocalBackupFilesForFtp(FtpResult &result) {
     gConfigDirty = false;
   }
 
-  if (!saveHistorySettings()) {
+  // History settings that were not read are not saved (saveHistorySettings()): the backup
+  // takes their file as it is.
+  if (gStored[STORE_HISTORY_SETTINGS] != TANKALARM_STORED_UNREAD && !saveHistorySettings()) {
     strlcpy(result.errorMessage,
             "Failed to save history_settings.json before FTP backup",
             sizeof(result.errorMessage));
     return false;
   }
 
+  // The panel estimates as they are now, written even when no record changed, so that every
+  // backup carries the file (a restore counts a file that the backup lacks as failed): with no
+  // record, the head alone. Not before the file is taken up (savePanelEstimatesIfDue()). A failed
+  // write leaves the file as it was, which the backup then carries, and loop() tries again.
+  if (gPanelEstimatesTaken) {
+    gPanelEstimatesDirty = true;
+  }
+  savePanelEstimatesIfDue(true);
   return true;
 #endif
 }static void buildLocalPath(const char *relativePath, char *out, size_t outSize) {
@@ -5846,7 +6830,12 @@ static bool prepareLocalBackupFilesForFtp(FtpResult &result) {
 #endif
 }
 
-static bool readFileToBuffer(const char *relativePath, char *out, size_t outMax, size_t &outLen) {
+// false when the file was not read whole. readFailed then tells a file that is there and could not
+// be read (true: its open failed for another reason than "no such file", its size could not be
+// told, its read stopped short, or it holds more than its size said) from one that is not there or
+// does not fit the buffer (false).
+static bool readFileToBuffer(const char *relativePath, char *out, size_t outMax, size_t &outLen, bool &readFailed) {
+  readFailed = false;
 #ifndef FILESYSTEM_AVAILABLE
   return false;
 #else
@@ -5854,28 +6843,43 @@ static bool readFileToBuffer(const char *relativePath, char *out, size_t outMax,
   buildLocalPath(relativePath, fullPath, sizeof(fullPath));
 
 #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
-  FILE *file = fopen(fullPath, "rb");
+  // The file, or its .tmp when only that is there. What is read here takes the place of the last
+  // good backup, so it must be a whole saved file: a .tmp that was made and never closed is empty
+  // and is not read as the file (tankalarm_posix_fopen_saved()), one that was closed holds all of
+  // its save, and a read that stops short, or stops before the file's end, is refused below.
+  FILE *file = tankalarm_posix_fopen_saved(fullPath, "rb");
   if (!file) {
+    const int openErrno = errno;
+    readFailed = (openErrno != ENOENT);  // "no such file", for it and for its .tmp, is a file that is not there
     Serial.print(F("readFileToBuffer: fopen failed for "));
     Serial.print(fullPath);
     Serial.print(F(" errno="));
-    Serial.println(errno);
+    Serial.println(openErrno);
     return false;
   }
 
-  fseek(file, 0, SEEK_END);
-  long fileSize = ftell(file);
-  fseek(file, 0, SEEK_SET);
+  // -1 when the size cannot be told: the file is then skipped, not taken for an empty one.
+  long fileSize = tankalarm_posix_file_size(file);
 
   if (fileSize < 0 || fileSize >= (long)outMax) {
+    readFailed = (fileSize < 0);
     fclose(file);
     return false;
   }
 
   outLen = fread(out, 1, fileSize, file);
-  out[outLen] = 0;
+  // The size is not taken at its word: the file's end is read for (tankalarm_posix_read_whole()).
+  const bool whole = (outLen == (size_t)fileSize) && !ferror(file) && (fgetc(file) == EOF) && !ferror(file);
   fclose(file);
-  return true;
+  if (!whole) {
+    // The whole file, or nothing: a part is not handed on.
+    Serial.print(F("readFileToBuffer: could not read all of "));
+    Serial.println(fullPath);
+    readFailed = true;
+    outLen = 0;
+  }
+  out[outLen] = 0;
+  return whole;
 #else
   if (!LittleFS.exists(fullPath)) {
     return false;
@@ -5883,6 +6887,7 @@ static bool readFileToBuffer(const char *relativePath, char *out, size_t outMax,
 
   File file = LittleFS.open(fullPath, "r");
   if (!file) {
+    readFailed = true;
     return false;
   }
 
@@ -5893,9 +6898,14 @@ static bool readFileToBuffer(const char *relativePath, char *out, size_t outMax,
   }
 
   outLen = file.read((uint8_t*)out, fileSize);
-  out[outLen] = 0;
   file.close();
-  return true;
+  const bool whole = (outLen == fileSize);
+  if (!whole) {
+    readFailed = true;
+    outLen = 0;  // the whole file, or nothing (see above)
+  }
+  out[outLen] = 0;
+  return whole;
 #endif
 #endif
 }
@@ -6304,7 +7314,8 @@ static bool readFtpBackupMarker(char *out, size_t outSize) {
     if (!mbedFS) {
       return false;
     }
-    FILE *f = fopen("/fs" FTP_BACKUP_MARKER_PATH, "rb");
+    // Written through a .tmp like the other files: a marker left only there is the marker.
+    FILE *f = tankalarm_posix_fopen_saved("/fs" FTP_BACKUP_MARKER_PATH, "rb");
     if (!f) {
       return false;
     }
@@ -6355,6 +7366,31 @@ static void clearFtpBackupMarker() {
 #ifdef FILESYSTEM_AVAILABLE
   #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
     if (!mbedFS) {
+      return;
+    }
+    // Its .tmp goes first: left behind, the .tmp of an earlier stage would be read as the marker,
+    // and put in the marker's place by the next write. A call that failed is not followed by one
+    // that changes the folder (see "A file left only in its .tmp" in TankAlarm_Platform.h), and
+    // this can follow a write of the marker that failed, whose result is not kept: so the folder
+    // is looked at before anything is removed. Where the look fails, or the .tmp's removal, the
+    // marker stays too, beside its .tmp. A look that follows a call that failed can say "not
+    // there" of a .tmp that is there (the folder as it was one change earlier, or cut short), so
+    // that answer is asked for once more, after the look that went through.
+    // One .tmp no look finds: where a write's rename failed in its very last step, LittleFS
+    // keeps the .tmp's name out of sight for as long as the marker is there, and shows it again
+    // once the marker is gone. That .tmp is then read as the marker, with an earlier write's
+    // stage, until the next backup writes one (a restart puts it in the marker's place). The
+    // marker is a diagnostic only, and a look after the removal would not end it: each write
+    // made after that rename leaves one more such .tmp behind the first.
+    int tmp = tankalarm_posix_path_state("/fs" FTP_BACKUP_MARKER_PATH ".tmp");
+    if (tmp == 0) {
+      tmp = tankalarm_posix_path_state("/fs" FTP_BACKUP_MARKER_PATH ".tmp");
+    }
+    if (tmp == -1) {
+      return;
+    }
+    errno = 0;
+    if (tmp == 1 && remove("/fs" FTP_BACKUP_MARKER_PATH ".tmp") != 0 && errno != ENOENT) {
       return;
     }
     remove("/fs" FTP_BACKUP_MARKER_PATH);
@@ -6436,7 +7472,9 @@ static void printMemoryBudget() {
 
 // /api/system-status: surfaces the flash-write counters, free-heap snapshot,
 // uptime, and pool capacities. Intended for operators running the dashboard
-// to spot (a) flash wear (writes/sec trending up), (b) the hash-gate
+// to spot (a) flash wear (writes/sec trending up; dirUpdatesRoot per day is the
+// figure to watch: at 100,000 erases a block, the two flash blocks of the /fs folder
+// take about 200,000 of them), (b) the hash-gate
 // throttle firing as expected, and (c) heap headroom over time. Cheap
 // (no flash I/O), so safe to poll from the UI.
 
@@ -6451,6 +7489,11 @@ static void handleSystemStatusGet(EthernetClient &client) {
   flash["failures"] = gFlashWriteFailuresSinceBoot;
   flash["skippedHash"] = gFlashWritesSkippedHash;
   flash["bytesWritten"] = gFlashBytesWrittenSinceBoot;
+  // Folder changes by saves since the start: each one erases one of the folder's two
+  // flash blocks, which is what wears the chip (TankAlarm_FlashSave.h). Measured for a
+  // save that worked, an estimate for one that failed.
+  flash["dirUpdatesRoot"] = (uint32_t)gFlashDirUpdatesRoot;
+  flash["dirUpdatesHistory"] = (uint32_t)gFlashDirUpdatesHistory;
   flash["lastPath"] = gLastFlashWritePath;
   flash["lastMs"] = (uint32_t)gLastFlashWriteMillis;
   flash["lastFailurePath"] = gLastFlashWriteFailurePath;
@@ -6488,6 +7531,16 @@ static void handleSystemStatusGet(EthernetClient &client) {
   pools["clientMetadataSlots"] = (uint16_t)MAX_CLIENT_METADATA;
   pools["ftpMaxFileBytes"] = (uint32_t)FTP_MAX_FILE_BYTES;
 
+  // What the load of each stored file found: "none" (nothing was saved yet), "read",
+  // "unread" (there, and not read: nothing is saved over it) or "damaged" (kServerStores).
+  JsonObject storedFiles = doc["storedFiles"].to<JsonObject>();
+  for (uint8_t s = 0; s < STORE_COUNT; ++s) {
+    const char *slash = strrchr(kServerStores[s].path, '/');
+    storedFiles[slash ? slash + 1 : kServerStores[s].path] = tankalarm_stored_name(gStored[s]);
+  }
+  // Contact changes that wait for the stored contacts to read (gHeldOptOuts)
+  doc["heldContactChanges"] = (uint8_t)(gHeldOptOutCount + (gHeldViewerContacts.length() > 0 ? 1 : 0));
+
   JsonObject features = doc["features"].to<JsonObject>();
   features["ftpEnabled"] = gConfig.ftpEnabled;
   features["filesystemAvailable"] =
@@ -6504,14 +7557,18 @@ static void ftpsTraceCallback(const char *phase) {
   const char *p = phase ? phase : "?";
   Serial.print(F("FTPS phase: "));
   Serial.println(p);
-  // DIAG: Persist every phase to the on-disk backup marker so we can recover
-  // the last-executed FTPS phase across a watchdog reboot. Marker writes are
-  // atomic and rare (one per store()/connect() milestone), so this does not
-  // materially affect FTPS timing. NOTE: do NOT kick the watchdog here --
-  // kicking during closeData() converts a watchdog reset (recoverable) into
-  // a permanent indefinite hang because the underlying Mbed close still
-  // blocks forever.
+  // DIAG (FTP_MARKER_EVERY_FTPS_PHASE): persist every phase to the on-disk backup
+  // marker so we can recover the last-executed FTPS phase across a watchdog reboot.
+  // Off as shipped: the library reports about 30 phases for each stored file, and
+  // each marker save wears the flash blocks of the /fs folder. Without it the marker
+  // still has the backup's stage and the connect and store milestones
+  // (ftpsConnectAndLogin, ftpsStoreBuffer), and every phase is in the RAM trace below.
+  // NOTE: do NOT kick the watchdog here -- kicking during closeData() converts a
+  // watchdog reset (recoverable) into a permanent indefinite hang because the
+  // underlying Mbed close still blocks forever.
+#if FTP_MARKER_EVERY_FTPS_PHASE
   writeFtpBackupMarker(p);
+#endif
   // Also append to RAM buffer, with elapsed millis, separated by '|'.
   char line[96];
   int n = snprintf(line, sizeof(line), "%lu:%s|", (unsigned long)millis(), p);
@@ -7310,6 +8367,14 @@ static bool ftpRestoreClientConfigs(FtpSession &session, bool useFtps, char *err
   // Accumulate cache content into a String, then write atomically
   String cacheContent;
   cacheContent.reserve(2048);
+  size_t expectedLen = 0;  // what cacheContent holds when every += had its memory
+  // 16 bits: a manifest of 2048 bytes can name more than 255 clients, and a count of them
+  // that came back to 0 would read as "none".
+  uint16_t listed = 0;     // clients the manifest names
+  uint16_t retrieved = 0;  // of those: retrieved from the backup
+  uint16_t keptLocal = 0;  // of those: not retrieved, and kept from the copy in memory
+  uint16_t missing = 0;    // of those: neither retrieved nor in memory
+  bool localNotKept = false;  // a copy in memory that could not be carried over
 
   // Parse manifest lines: uid \t site
   char *lineStart = manifest;
@@ -7340,6 +8405,8 @@ static bool ftpRestoreClientConfigs(FtpSession &session, bool useFtps, char *err
     while(p >= uid && isspace(*p)) *p-- = 0;
 
     if (strlen(uid) > 0) {
+        listed++;
+        bool have = false;
         char remotePath[192];
         char fileName[96];
         snprintf(fileName, sizeof(fileName), "clients/%s.json", uid);
@@ -7363,10 +8430,40 @@ static bool ftpRestoreClientConfigs(FtpSession &session, bool useFtps, char *err
                 cacheContent += '\t';
                 cacheContent += cStart;
                 cacheContent += '\n';
+                expectedLen += strlen(uid) + 1 + strlen(cStart) + 1;
                 restoredFiles++;
+                retrieved++;
+                have = true;
                 Serial.print(F("FTP restore client config: "));
                 Serial.println(remotePath);
             }
+        }
+        if (!have) {
+          // Not retrieved: the transfer failed, or the file is longer than the buffer above.
+          // The cache is rebuilt from this list, so the client would be gone from it: the
+          // copy this server still holds is kept in its place.
+          const ClientConfigSnapshot *local = findClientConfigSnapshot(uid);
+          if (local) {
+            char *localLine = (char *)malloc(CLIENT_CONFIG_CACHE_LINE_MAX);
+            const size_t localLen =
+                localLine ? formatClientConfigLine(*local, localLine, CLIENT_CONFIG_CACHE_LINE_MAX) : 0;
+            if (localLen > 0) {
+              cacheContent += localLine;
+              expectedLen += localLen;
+              keptLocal++;
+              have = true;
+              Serial.print(F("FTP restore: client config not retrieved, local copy kept: "));
+              Serial.println(uid);
+            } else {
+              localNotKept = true;  // held here, and no memory to carry it over
+            }
+            free(localLine);
+          }
+        }
+        if (!have) {
+          missing++;
+          Serial.print(F("FTP restore: client config not retrieved: "));
+          Serial.println(uid);
         }
     }
     
@@ -7375,12 +8472,44 @@ static bool ftpRestoreClientConfigs(FtpSession &session, bool useFtps, char *err
     lineStart = lineEnd + 1;
   }
   
+  // A manifest that names no client restores nothing: the stored cache stays. (A backup
+  // without client configurations writes no manifest, so this one is empty by accident.)
+  if (listed == 0) {
+    return true;
+  }
+  // The cache is written only when it is whole. A String that could not grow holds a part,
+  // and so does a cache without a copy that this server held and had no memory to carry over.
+  if (cacheContent.length() != expectedLen || localNotKept) {
+    restoredFiles = 0;
+    snprintf(error, errorSize, "No memory to rebuild the client config cache");
+    return false;
+  }
+  // The manifest names clients and none of their files came: nothing was restored, and a
+  // cache of the copies kept from memory alone (or an empty one) does not take the place of
+  // the stored one.
+  if (retrieved == 0) {
+    snprintf(error, errorSize, "No client config could be retrieved");
+    return false;
+  }
+  // The stored cache is there and was not read, so memory had no copy to keep for the clients
+  // that did not come: it is the only place that may still hold them, and stays.
+  if (missing > 0 && gStored[STORE_CLIENT_CONFIGS] == TANKALARM_STORED_UNREAD) {
+    restoredFiles = 0;
+    snprintf(error, errorSize, "%u client config(s) not retrieved; cache left as it is", (unsigned)missing);
+    return false;
+  }
+
   // Write accumulated cache content atomically
 #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
   if (!serverWriteFileAtomic("/fs/client_config_cache.txt",
                              cacheContent.c_str(), cacheContent.length())) {
+    restoredFiles = 0;
     snprintf(error, errorSize, "Failed to write cache file");
     return false;
+  }
+  if (keptLocal > 0) {
+    Serial.print(F("FTP restore: client configs kept from the local copy: "));
+    Serial.println(keptLocal);
   }
 #else
   if (!tankalarm_littlefs_write_file_atomic(CLIENT_CONFIG_CACHE_PATH,
@@ -7426,7 +8555,7 @@ static FtpResult performFtpBackupDetailed() {
   for (size_t i = 0; i < sizeof(kBackupFiles) / sizeof(kBackupFiles[0]); ++i) {
     char probe[96];
     buildLocalPath(kBackupFiles[i].localPath, probe, sizeof(probe));
-    FILE *f = fopen(probe, "rb");
+    FILE *f = tankalarm_posix_fopen_saved(probe, "rb");  // as readFileToBuffer() opens it
     if (f) {
       readable++;
       fclose(f);
@@ -7517,14 +8646,19 @@ static FtpResult performFtpBackupDetailed() {
     const BackupFileEntry &entry = kBackupFiles[i];
     static char contents[FTP_MAX_FILE_BYTES + 1];
     size_t len = 0;
-    if (!readFileToBuffer(entry.localPath, contents, sizeof(contents), len)) {
+    bool readFailed = false;
+    if (!readFileToBuffer(entry.localPath, contents, sizeof(contents), len, readFailed)) {
       // Log every skip so we can see why a backup produced no STORs.
       // Common causes: file absent on /fs, larger than buffer, or FS error.
-      Serial.print(F("FTP backup skip (unreadable): "));
+      Serial.print(readFailed ? F("FTP backup skip (read failed): ") : F("FTP backup skip (not there, or too big): "));
       Serial.print(entry.localPath);
       Serial.print(F(" -> "));
       Serial.println(entry.remoteName);
-      if (entry.required) {
+      // A file that is there and could not be read is counted and named whether it is required
+      // or not: the backup would otherwise report success with nothing to say that this file's
+      // copy on the server is an older one. One that is not there, or does not fit the buffer,
+      // fails only when it is required, as before.
+      if (entry.required || readFailed) {
         result.filesFailed++;
         result.addFailedFile(entry.remoteName);
       }
@@ -7791,6 +8925,9 @@ static FtpResult performFtpRestoreDetailed() {
       result.filesProcessed++;
       Serial.print(F("FTP restore: "));
       Serial.println(entry.localPath);
+      if (strcmp(entry.localPath, PANEL_ESTIMATES_PATH) == 0) {
+        gPanelEstimatesRestored = true;  // merged by takeUpRestoredPanelEstimates()
+      }
     } else {
       result.filesFailed++;
       result.addFailedFile(entry.remoteName);
@@ -7801,6 +8938,12 @@ static FtpResult performFtpRestoreDetailed() {
   uint8_t clientRestored = 0;
   if (ftpRestoreClientConfigs(session, useFtps, err, sizeof(err), clientRestored)) {
     result.filesProcessed += clientRestored;
+  } else {
+    // Said, where it used to pass without a word: the cache was not rebuilt.
+    Serial.print(F("FTP restore: client configs not restored: "));
+    Serial.println(err);
+    result.filesFailed++;
+    result.addFailedFile("client configs");
   }
 
   if (useFtps) {
@@ -8115,6 +9258,12 @@ static bool archiveMonthToFtp(uint16_t year, uint8_t month) {
   if (!gConfig.ftpEnabled) {
     return false;
   }
+  // The last sync is kept with the history settings. While those are there and were not
+  // read it is 0 here, and last month's archive would be built again from what the server
+  // holds now, and stored over the one on the FTP server.
+  if (gStored[STORE_HISTORY_SETTINGS] == TANKALARM_STORED_UNREAD) {
+    return false;
+  }
   
   // Idempotency: skip if we already archived after the target month ended
   // Calculate first epoch of the month AFTER the target month
@@ -8400,11 +9549,21 @@ static bool saveHistorySettings() {
   #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
     if (!mbedFS) return false;
     
+    // Settings that are there and were not read are not written over: what is in memory is
+    // the initial values, with the archive switch on and no last sync (loadHistorySettings()).
+    if (gStored[STORE_HISTORY_SETTINGS] == TANKALARM_STORED_UNREAD) {
+      return false;
+    }
+
     JsonDocument doc;
     populateHistorySettingsJson(doc);
     
     String output;
     serializeJson(doc, output);
+    if (doc.overflowed() || output.length() == 0 || output.length() != measureJson(doc)) {
+      Serial.println(F("History settings not saved: no memory for the whole text"));
+      return false;
+    }
 
     uint32_t newHash = fnv1a32(output.c_str(), output.length());
     if (newHash == gHistorySettingsLastHash && gHistorySettingsLastHash != 0) {
@@ -8412,11 +9571,19 @@ static bool saveHistorySettings() {
       return true;  // No-op success: the on-disk file already matches.
     }
 
+    // storeMaySave() moves a damaged file aside first.
+    if (!storeFits(STORE_HISTORY_SETTINGS, output.length()) || !storeMaySave(STORE_HISTORY_SETTINGS)) {
+      return false;
+    }
     if (!serverWriteFileAtomic("/fs/history_settings.json",
                                output.c_str(), output.length())) {
       Serial.println(F("Failed to write history settings"));
+      // What the file holds is not known now (see saveHotTierSnapshot()): the next save
+      // is written whatever its text.
+      gHistorySettingsLastHash = 0;
       return false;
     }
+    gStored[STORE_HISTORY_SETTINGS] = TANKALARM_STORED_READ;  // the file is what memory holds
     gHistorySettingsLastHash = newHash;
     return true;
   #else
@@ -8456,46 +9623,17 @@ static void loadHistorySettings() {
   #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
     if (!mbedFS) return;
     
-    FILE *file = fopen("/fs/history_settings.json", "r");
-    if (!file) return;  // No file yet — not an error on first boot
-    
-    fseek(file, 0, SEEK_END);
-    long fileSize = ftell(file);
-    fseek(file, 0, SEEK_SET);
-    
-    if (fileSize <= 0 || fileSize > MAX_HISTORY_SETTINGS_FILE_SIZE) {
-      fclose(file);
-      Serial.println(F("History settings file size invalid"));
-      return;
-    }
-    
-    char *buffer = (char *)malloc(fileSize + 1);
-    if (!buffer) {
-      fclose(file);
-      Serial.println(F("ERROR: Cannot allocate history settings load buffer"));
-      return;
-    }
-    
-    size_t bytesRead = fread(buffer, 1, fileSize, file);
-    fclose(file);
-    
-    // Check if we read the expected amount
-    if (bytesRead != (size_t)fileSize) {
-      free(buffer);
-      Serial.println(F("History settings: short read"));
-      return;
-    }
-    buffer[bytesRead] = '\0';
-    
+    // No file yet is not an error on a first boot. Settings that are there and do not read
+    // are another matter: the initial values then run (archive on, no last sync, no last
+    // rollup) and nothing saves them over the file. While that lasts no month is archived
+    // (archiveMonthToFtp()), the switch cannot be set, and this load is tried again once a
+    // minute (storeUsable()). A late load only sets values: the rollup checks its whole
+    // window again whatever its last day says.
+    const bool firstLoad = (gStored[STORE_HISTORY_SETTINGS] != TANKALARM_STORED_UNREAD);
     JsonDocument doc;
-    DeserializationError err = deserializeJson(doc, buffer);
-    free(buffer);
-    
-    if (err == DeserializationError::Ok) {
+    if (loadStoreJson(STORE_HISTORY_SETTINGS, doc,
+                      firstLoad ? TANKALARM_STORED_LOAD_ATTEMPTS : 1, false)) {
       applyHistorySettingsFromJson(doc);
-    } else {
-      Serial.print(F("ERROR: History settings parse failed: "));
-      Serial.println(err.c_str());
     }
   #else
     File f = LittleFS.open("/history_settings.json", "r");
@@ -8904,7 +10042,15 @@ static bool saveHotTierSnapshot() {
     }
   }
   
+  if (doc.overflowed()) {
+    // A document that ran out of memory holds a part of the history, or none of it.
+    Serial.println(F("ERROR: Hot tier not saved: no memory for all of its history"));
+    return false;
+  }
   size_t jsonLen = measureJson(doc);
+  if (!storeFits(STORE_HOT_TIER, jsonLen)) {
+    return false;  // the loader would not read it back
+  }
   char *buf = (char *)malloc(jsonLen + 1);
   if (!buf) return false;
   serializeJson(doc, buf, jsonLen + 1);
@@ -8919,13 +10065,29 @@ static bool saveHotTierSnapshot() {
     return true;  // No-op success: the on-disk file already matches.
   }
 
-  mkdir("/fs/history", 0777);
+  // Not over a snapshot that is there and was not read: it is moved aside first.
+  if (!storeMaySave(STORE_HOT_TIER)) {
+    free(buf);
+    return false;
+  }
+
+  // The folder is made when it is not there, after a look: a change of the folder that is the
+  // first call after one that failed can undo the change before it (LittleFS v1).
+  if (tankalarm_posix_path_state("/fs/history") == 0) {
+    mkdir("/fs/history", 0777);
+  }
   bool ok = serverWriteFileAtomic("/fs/history/hot_tier.json", buf, jsonLen);
   if (ok) {
+    gStored[STORE_HOT_TIER] = TANKALARM_STORED_READ;  // the file is what memory holds
     gHotTierLastHash = newHash;
     Serial.print(F("Hot tier saved: "));
     Serial.print(gSensorHistoryCount);
     Serial.println(F(" sensors"));
+  } else {
+    // A save that failed can have put the new text in place all the same (a close or a
+    // rename that reports an error), so what the file holds is not known: the next save
+    // is written whatever its text.
+    gHotTierLastHash = 0;
   }
   free(buf);
   return ok;
@@ -8942,36 +10104,14 @@ static void loadHotTierSnapshot() {
   #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
   if (!mbedFS) return;
   
-  FILE *f = fopen("/fs/history/hot_tier.json", "r");
-  if (!f) return;
-  
-  fseek(f, 0, SEEK_END);
-  long sz = ftell(f);
-  fseek(f, 0, SEEK_SET);
-  
-  // Hot tier JSON could be large with 90 snapshots × 20 sensors
-  if (sz <= 0 || sz > 65536) {
-    fclose(f);
-    return;
-  }
-  
-  char *buf = (char *)malloc(sz + 1);
-  if (!buf) { fclose(f); return; }
-  
-  size_t bytesRead = fread(buf, 1, sz, f);
-  fclose(f);
-  if (bytesRead != (size_t)sz) {
-    free(buf);
-    return;
-  }
-  buf[bytesRead] = '\0';
-  
+  // Hot tier JSON could be large with 90 snapshots × 20 sensors (the limit is in kServerStores).
+  // A snapshot that is there and does not read is tried again here: the buffer is the largest
+  // this sketch asks for, and may be had at the second try. What stays unread is not written
+  // over: the first save moves it aside (storeMaySave()).
   JsonDocument doc;
-  if (deserializeJson(doc, buf) != DeserializationError::Ok) {
-    free(buf);
+  if (!loadStoreJson(STORE_HOT_TIER, doc, TANKALARM_STORED_LOAD_ATTEMPTS, true)) {
     return;
   }
-  free(buf);
   
   JsonArray arr = doc.as<JsonArray>();
   gSensorHistoryCount = 0;
@@ -9148,6 +10288,63 @@ static void printHardwareRequirements() {
   Serial.println(F("-----------------------------"));
 }
 
+// The Notecard's device UID, which is the server's (gServerUid): from hub.get's "device", else from
+// card.version's. A UID already known stays where the Notecard gives none. True when the server
+// has a UID. initializeNotecard() asks at the start; sendOwedPanelAlerts() asks again while the
+// server has none (a Notecard that was slow to start, say), as the id of the email it sends has to
+// name the server the same way at every try, also after a restart. The Notecard library waits up
+// to 30 seconds a try for an answer: from loop() (`kickWatchdog`) the watchdog is kicked before
+// each request and after the last, as two requests answered that late would outlast its 30 seconds
+// and restart the server. (A Notecard that does not answer at all is tried up to six times within
+// one request: the watchdog then restarts the server inside it, whatever is kicked outside the
+// library.) initializeNotecard() kicks nothing, as at the start the watchdog is not yet started;
+// none of its requests kicks it either when a Product UID changed in the settings calls it again
+// from loop().
+static bool learnServerUid(bool kickWatchdog) {
+  // Retrieve the Notecard device UID via hub.get (returns "device" field)
+  if (kickWatchdog) {
+    dfuKickWatchdog();
+  }
+  J *req = notecard.newRequest("hub.get");
+  if (req) {
+    J *rsp = notecard.requestAndResponse(req);
+    if (rsp) {
+      const char *err = JGetString(rsp, "err");
+      if (err && err[0] != '\0') {
+        Serial.print(F("WARNING: hub.get failed: "));
+        Serial.println(err);
+      }
+      const char *uid = JGetString(rsp, "device");
+      if (uid && uid[0] != '\0') {
+        strlcpy(gServerUid, uid, sizeof(gServerUid));
+      }
+      notecard.deleteResponse(rsp);
+    }
+  }
+
+  // Fallback: try card.version if hub.get didn't return a device UID
+  if (gServerUid[0] == '\0') {
+    if (kickWatchdog) {
+      dfuKickWatchdog();
+    }
+    req = notecard.newRequest("card.version");
+    if (req) {
+      J *rsp = notecard.requestAndResponse(req);
+      if (rsp) {
+        const char *uid = JGetString(rsp, "device");
+        if (uid && uid[0] != '\0') {
+          strlcpy(gServerUid, uid, sizeof(gServerUid));
+        }
+        notecard.deleteResponse(rsp);
+      }
+    }
+  }
+  if (kickWatchdog) {
+    dfuKickWatchdog();
+  }
+  return gServerUid[0] != '\0';
+}
+
 static void initializeNotecard() {
 #ifdef DEBUG_MODE
   notecard.setDebugOutputStream(Serial);
@@ -9193,38 +10390,7 @@ static void initializeNotecard() {
     }
   }
 
-  // Retrieve the Notecard device UID via hub.get (returns "device" field)
-  req = notecard.newRequest("hub.get");
-  if (req) {
-    J *rsp = notecard.requestAndResponse(req);
-    if (rsp) {
-      const char *err = JGetString(rsp, "err");
-      if (err && err[0] != '\0') {
-        Serial.print(F("WARNING: hub.get failed: "));
-        Serial.println(err);
-      }
-      const char *uid = JGetString(rsp, "device");
-      if (uid && uid[0] != '\0') {
-        strlcpy(gServerUid, uid, sizeof(gServerUid));
-      }
-      notecard.deleteResponse(rsp);
-    }
-  }
-
-  // Fallback: try card.version if hub.get didn't return a device UID
-  if (gServerUid[0] == '\0') {
-    req = notecard.newRequest("card.version");
-    if (req) {
-      J *rsp = notecard.requestAndResponse(req);
-      if (rsp) {
-        const char *uid = JGetString(rsp, "device");
-        if (uid && uid[0] != '\0') {
-          strlcpy(gServerUid, uid, sizeof(gServerUid));
-        }
-        notecard.deleteResponse(rsp);
-      }
-    }
-  }
+  learnServerUid(false);
 
   Serial.print(F("Server Device UID: "));
   Serial.println(gServerUid[0] != '\0' ? gServerUid : "(not available)");
@@ -9486,6 +10652,22 @@ static void enableDfuMode() {
   saveOutdoorTemperature();
   saveClientConfigSnapshots();
   saveHistorySettings();
+  // A last try at a file of panel days that is still to be taken up: it is not written before,
+  // and what waits for it would be lost with the restart. This try is not one of
+  // loadPanelDays()'s. A file that does not read whole now is left as it is: the server that
+  // starts next has all its tries at it, where giving it up here would lose the lines not read,
+  // two weeks of days, for what waited in these minutes.
+  if (!gPanelDaysTaken) {
+    const TankAlarmStored panelDaysFound = readPanelDays();
+    storeNoteLoad(STORE_PANEL_DAYS, panelDaysFound);
+    if (panelDaysFound != TANKALARM_STORED_UNREAD) {
+      settlePanelDays();
+    }
+  }
+  savePanelDaysIfDirty(true);
+  // The panel estimates, whatever their file's daily time, once that file is taken up
+  // (savePanelEstimatesIfDue()).
+  savePanelEstimatesIfDue(true);
 
 #if defined(TANKALARM_DFU_MCUBOOT)
   bool success = tankalarm_performMcubootUpdate(
@@ -10809,6 +11991,116 @@ static void sendUnloadLogJson(EthernetClient &client) {
   respondJson(client, doc);
 }
 
+// Adds a time in whole seconds to a JSON reply as an integer, as "u" goes, when it is one.
+// ArduinoJson keeps a double that a float holds exactly as a float and writes it with 7 digits:
+// one whole time in 128 near today's would read up to 500 s off.
+static void addEpochSeconds(JsonObject obj, const char *key, double epoch) {
+  if (epoch >= 1.0 && epoch < 4294967296.0) {
+    obj[key] = (uint32_t)epoch;
+  }
+}
+
+// Writes what the server keeps of a client (its metadata) into the client's entry of /api/clients:
+// battery voltage, firmware and update state, the deletion mark, an update request, cellular
+// signal and the solar link. The same for a client with readings and for one known only from its
+// config (sendClientDataJson()). Writes nothing for a client without metadata (meta null).
+static void addClientMetadataFields(JsonObject clientObj, const ClientMetadata *meta) {
+  // Fix 6/12/14: only expose a battery voltage that is both plausible (>= 6.0V, so the
+  // Notecard ~5V rail is never shown as a battery) and recent (<= 48h old). This ages out a
+  // stale value the client has stopped sending and stops one implausible reading from
+  // pinning the dashboard VIN forever.
+  if (meta && meta->vinVoltage >= 6.0f && meta->vinVoltageEpoch > 0.0) {
+    double vNow = currentEpoch();
+    double vAge = (vNow > 0.0) ? (vNow - meta->vinVoltageEpoch) : 0.0;
+    if (vAge >= 0.0 && vAge < 172800.0) {  // 48 hours
+      clientObj["v"] = meta->vinVoltage;
+      clientObj["ve"] = meta->vinVoltageEpoch;
+    }
+  }
+  // Add firmware version from client metadata
+  if (meta && meta->firmwareVersion[0] != '\0') {
+    clientObj["fv"] = meta->firmwareVersion;
+  }
+  // Add OTA update state (pending/stalled/reverted/stage-failed/ok) for operator visibility
+  if (meta && meta->otaState[0] != '\0') {
+    clientObj["os"] = meta->otaState;
+    if (meta->expectedFirmwareVersion[0] != '\0') clientObj["efv"] = meta->expectedFirmwareVersion;
+    if (meta->otaDetail[0] != '\0') clientObj["od"] = meta->otaDetail;
+  }
+  // Add stale-deletion-pending flag (operator approval workflow, v1.7.1)
+  if (meta && meta->staleDeletionPending) {
+    clientObj["dp"] = true;
+  }
+  // On-demand telemetry update request (dashboard "Update" button).
+  // Dashboard treats the request as fulfilled once the next telemetry note
+  // arrives (rec.lastUpdate > meta->updateRequestedEpoch).
+  if (meta && meta->updateRequestedEpoch > 0.0) {
+    clientObj["ureq"] = meta->updateRequestedEpoch;
+  }
+  // Add cellular signal strength from client metadata
+  if (meta && meta->signalBars >= 0) {
+    JsonObject sigObj = clientObj["sig"].to<JsonObject>();
+    sigObj["bars"] = meta->signalBars;
+    if (meta->signalRssi != 0) sigObj["rssi"] = meta->signalRssi;
+    if (meta->signalRsrp != 0) sigObj["rsrp"] = meta->signalRsrp;
+    if (meta->signalRsrq != 0) sigObj["rsrq"] = meta->signalRsrq;
+    if (meta->signalRat[0] != '\0') sigObj["rat"] = meta->signalRat;
+    sigObj["epoch"] = meta->signalEpoch;
+  }
+  // Fix 14 (v2.0.53): Solar/RS-485 telemetry mirror. Emitted whenever any solar
+  // field has been seen since server boot. Dashboard renders a status indicator
+  // and tooltip from this sub-object.
+  if (meta && meta->solarTelemetrySeen) {
+    JsonObject solObj = clientObj["sol"].to<JsonObject>();
+    solObj["init"]    = meta->solarInitOk      ? 1 : 0;
+    solObj["ok"]      = meta->solarCommOk      ? 1 : 0;
+    solObj["last"]    = meta->solarLastPollOk  ? 1 : 0;
+    solObj["spv"]     = meta->solarSetpointsOk ? 1 : 0;
+    solObj["ever"]    = meta->solarEverOk      ? 1 : 0;
+    if (meta->solarImplausible)         solObj["impl"]    = 1;
+    if (meta->solarErrTag[0] != '\0')   solObj["err"]     = meta->solarErrTag;
+    if (meta->solarLastResMs > 0)       solObj["resMs"]   = meta->solarLastResMs;
+    if (meta->solarLastMaddr > 0)       solObj["maddr"]   = meta->solarLastMaddr;
+    if (meta->solarLastOkAgoS > 0)      solObj["lastOkS"] = meta->solarLastOkAgoS;
+    solObj["epoch"]   = meta->solarTelemetryEpoch;
+  }
+}
+
+// The number of monitors a client's cached config gives it: the size of its "sensors" list, the
+// only list a client takes from a config the server sends (it keeps the monitors it has when the
+// config has none). -1 when that is not known: no payload, one that cannot be read, or no list.
+static int configuredMonitorCount(const char *payload) {
+  if (!payload || payload[0] == '\0') {
+    return -1;
+  }
+  JsonDocument cfgDoc;
+  if (deserializeJson(cfgDoc, payload) != DeserializationError::Ok) {
+    return -1;
+  }
+  JsonArrayConst sensors = cfgDoc["sensors"].as<JsonArrayConst>();
+  return sensors.isNull() ? -1 : (int)sensors.size();
+}
+
+// Fills the entry of a client known only from its config: one that has sent no reading since this
+// server started, such as a client without monitors. Beside its metadata it gets "cm", the monitors
+// its config gives it (left out when not known), and "lh", when it was last heard: the latest of
+// its last note (lastHeardEpoch, kept since the start) and its last config ACK (kept on flash), so
+// a restart does not lose it. The pages show a client whose config gives it no monitors and that
+// has been heard as such, not as awaiting its first report.
+static void addConfigOnlyClientFields(JsonObject clientObj, const ClientConfigSnapshot &snap) {
+  const ClientMetadata *meta = findClientMetadata(snap.uid);
+  addClientMetadataFields(clientObj, meta);
+  const int monitors = configuredMonitorCount(snap.payload);
+  if (monitors >= 0) {
+    clientObj["cm"] = monitors;
+  }
+  double heard = snap.lastAckEpoch;
+  if (meta && meta->lastHeardEpoch > heard) {
+    heard = meta->lastHeardEpoch;
+  }
+  addEpochSeconds(clientObj, "lh", heard);
+}
+
 static void sendClientDataJson(EthernetClient &client, const String &query) {
   // Large JSON document; ArduinoJson allocates the backing store on the heap.
   JsonDocument doc;
@@ -10950,67 +12242,9 @@ static void sendClientDataJson(EthernetClient &client, const String &query) {
       clientObj["a"] = false;
       clientObj["u"] = 0.0;
       
-      // Add VIN voltage from client metadata if available
+      // Battery voltage, firmware, update state, signal and solar link, from client metadata
       ClientMetadata *meta = findClientMetadata(rec.clientUid);
-      // Fix 6/12/14: only expose a battery voltage that is both plausible (>= 6.0V, so the
-      // Notecard ~5V rail is never shown as a battery) and recent (<= 48h old). This ages out a
-      // stale value the client has stopped sending and stops one implausible reading from
-      // pinning the dashboard VIN forever.
-      if (meta && meta->vinVoltage >= 6.0f && meta->vinVoltageEpoch > 0.0) {
-        double vNow = currentEpoch();
-        double vAge = (vNow > 0.0) ? (vNow - meta->vinVoltageEpoch) : 0.0;
-        if (vAge >= 0.0 && vAge < 172800.0) {  // 48 hours
-          clientObj["v"] = meta->vinVoltage;
-          clientObj["ve"] = meta->vinVoltageEpoch;
-        }
-      }
-      // Add firmware version from client metadata
-      if (meta && meta->firmwareVersion[0] != '\0') {
-        clientObj["fv"] = meta->firmwareVersion;
-      }
-      // Add OTA update state (pending/stalled/reverted/stage-failed/ok) for operator visibility
-      if (meta && meta->otaState[0] != '\0') {
-        clientObj["os"] = meta->otaState;
-        if (meta->expectedFirmwareVersion[0] != '\0') clientObj["efv"] = meta->expectedFirmwareVersion;
-        if (meta->otaDetail[0] != '\0') clientObj["od"] = meta->otaDetail;
-      }
-      // Add stale-deletion-pending flag (operator approval workflow, v1.7.1)
-      if (meta && meta->staleDeletionPending) {
-        clientObj["dp"] = true;
-      }
-      // On-demand telemetry update request (dashboard "Update" button).
-      // Dashboard treats the request as fulfilled once the next telemetry note
-      // arrives (rec.lastUpdate > meta->updateRequestedEpoch).
-      if (meta && meta->updateRequestedEpoch > 0.0) {
-        clientObj["ureq"] = meta->updateRequestedEpoch;
-      }
-      // Add cellular signal strength from client metadata
-      if (meta && meta->signalBars >= 0) {
-        JsonObject sigObj = clientObj["sig"].to<JsonObject>();
-        sigObj["bars"] = meta->signalBars;
-        if (meta->signalRssi != 0) sigObj["rssi"] = meta->signalRssi;
-        if (meta->signalRsrp != 0) sigObj["rsrp"] = meta->signalRsrp;
-        if (meta->signalRsrq != 0) sigObj["rsrq"] = meta->signalRsrq;
-        if (meta->signalRat[0] != '\0') sigObj["rat"] = meta->signalRat;
-        sigObj["epoch"] = meta->signalEpoch;
-      }
-      // Fix 14 (v2.0.53): Solar/RS-485 telemetry mirror. Emitted whenever any solar
-      // field has been seen since server boot. Dashboard renders a status indicator
-      // and tooltip from this sub-object.
-      if (meta && meta->solarTelemetrySeen) {
-        JsonObject solObj = clientObj["sol"].to<JsonObject>();
-        solObj["init"]    = meta->solarInitOk      ? 1 : 0;
-        solObj["ok"]      = meta->solarCommOk      ? 1 : 0;
-        solObj["last"]    = meta->solarLastPollOk  ? 1 : 0;
-        solObj["spv"]     = meta->solarSetpointsOk ? 1 : 0;
-        solObj["ever"]    = meta->solarEverOk      ? 1 : 0;
-        if (meta->solarImplausible)         solObj["impl"]    = 1;
-        if (meta->solarErrTag[0] != '\0')   solObj["err"]     = meta->solarErrTag;
-        if (meta->solarLastResMs > 0)       solObj["resMs"]   = meta->solarLastResMs;
-        if (meta->solarLastMaddr > 0)       solObj["maddr"]   = meta->solarLastMaddr;
-        if (meta->solarLastOkAgoS > 0)      solObj["lastOkS"] = meta->solarLastOkAgoS;
-        solObj["epoch"]   = meta->solarTelemetryEpoch;
-      }
+      addClientMetadataFields(clientObj, meta);
     }
 
     const char *existingSite = clientObj["s"] ? clientObj["s"].as<const char *>() : nullptr;
@@ -11132,7 +12366,8 @@ static void sendClientDataJson(EthernetClient &client, const String &query) {
   }
 
   // Include clients that have cached configs but no telemetry data yet.
-  // This ensures they appear in Active Sites even before their first report.
+  // This ensures they appear in Active Sites even before their first report, and that a client
+  // without monitors, which never sends a reading, appears with when it was last heard.
   for (uint8_t i = 0; i < gClientConfigCount; ++i) {
     const ClientConfigSnapshot &snap = gClientConfigs[i];
     if (snap.uid[0] == '\0') continue;
@@ -11156,6 +12391,8 @@ static void sendClientDataJson(EthernetClient &client, const String &query) {
       clientObj["s"] = snap.site;
       clientObj["a"] = false;
       clientObj["u"] = 0.0;
+      // As above, its metadata; and the monitors its config gives it, and when it was last heard
+      addConfigOnlyClientFields(clientObj, snap);
       clientObj["tc"] = 0;
     }
   }
@@ -11167,6 +12404,8 @@ static void sendClientDataJson(EthernetClient &client, const String &query) {
       respondStatus(client, 500, F("Client data too large"));
       return;
     }
+    // The solar panels' badges, last of all: the list is whole, and they must not cost it.
+    addPanelsToClientList(doc, clientsArr);
     respondJson(client, doc);
     return;
   }
@@ -11188,9 +12427,7 @@ static void sendClientDataJson(EthernetClient &client, const String &query) {
       cfgEntry["da"] = snap.dispatchAttempts;
       cfgEntry["mr"] = MAX_CONFIG_DISPATCH_RETRIES;
     }
-    if (snap.lastDispatchEpoch > 0.0) {
-      cfgEntry["de"] = snap.lastDispatchEpoch;
-    }
+    addEpochSeconds(cfgEntry, "de", snap.lastDispatchEpoch);
     if (snap.configVersion[0] != '\0') {
       cfgEntry["cv"] = snap.configVersion;
     }
@@ -11207,6 +12444,8 @@ static void sendClientDataJson(EthernetClient &client, const String &query) {
     return;
   }
 
+  // The solar panels' badges, last of all: the list is whole, and they must not cost it.
+  addPanelsToClientList(doc, clientsArr);
   respondJson(client, doc);
 }
 
@@ -11326,8 +12565,21 @@ static void handleConfigPost(EthernetClient &client, const String &body) {
         return;
       }
       ConfigDispatchStatus status = dispatchClientConfig(clientUid, doc["config"]);
+      if (status == ConfigDispatchStatus::StorageUnread) {
+        respondStatus(client, 503, F("The stored client configurations or calibrations could not be read just now, so this configuration was not saved or sent. Try again in a minute."));
+        return;
+      }
       if (status == ConfigDispatchStatus::PayloadTooLarge) {
-        respondStatus(client, 413, F("Config payload too large"));
+        // The settings are kept, and sent to the client, only while they are under
+        // CLIENT_CONFIG_SNAPSHOT_PAYLOAD_MAX bytes as this server writes them
+        // (cacheClientConfigFromBuffer()), and the stored ones stay as they were. The words give
+        // that figure and what may be left out to come under it; the config page shows them.
+        static_assert(CLIENT_CONFIG_SNAPSHOT_PAYLOAD_MAX == 4096,
+                      "the 413 answer's words give the most that a client's settings may be: change them with it");
+        respondStatus(client, 413,
+                      F("Config payload too large: the server keeps at most 4,095 bytes of a client's settings. "
+                        "Leave out what is not needed: the battery's model, the solar panel's model and its "
+                        "figures other than the rated power, or optional sensor settings."));
         return;
       }
       if (status == ConfigDispatchStatus::NotecardFailure) {
@@ -11691,6 +12943,12 @@ static void handlePinPost(EthernetClient &client, const String &body) {
       respondStatus(client, 400, F("PIN must be 4 digits"));
       return;
     }
+    if (gConfigUnread) {
+      // Saved, the new PIN would take the defaults with it over the configuration that could not
+      // be read. Kept in memory only, it would be gone at a restart with "PIN changed" on the page.
+      respondStatus(client, 503, F("PIN not changed: the saved settings could not be read, so the server is running on its defaults. Restart it to read them again, or save the Server Settings page to replace them."));
+      return;
+    }
     strlcpy(gConfig.configPin, newPin, sizeof(gConfig.configPin));
     gConfigDirty = true;
     sendPinResponse(client, F("PIN updated"));
@@ -12024,6 +13282,7 @@ static void handleFtpRestorePost(EthernetClient &client, const String &body) {
     // Reload in-memory views now that on-disk state changed
     ensureConfigLoaded();
     loadClientConfigSnapshots();
+    takeUpRestoredPanelEstimates();
     loadCalibrationData();
     scheduleNextDailyEmail();
     if (gConfig.viewerEnabled) {
@@ -12043,6 +13302,26 @@ static void handleFtpRestorePost(EthernetClient &client, const String &body) {
       char msg[64];
       snprintf(msg, sizeof(msg), "%d files restored from FTP", result.filesProcessed);
       resp["message"] = msg;
+    }
+    if (gConfigUnread) {
+      // The reload above could not read the server configuration that is on the flash now. The
+      // page shows the message, so that is where it is said, after the restore's own count of
+      // the files (and of those that failed).
+      char restored[sizeof(result.errorMessage)];
+      if (result.filesFailed > 0) {
+        strlcpy(restored, result.errorMessage, sizeof(restored));
+      } else {
+        snprintf(restored, sizeof(restored), "%d files restored", result.filesProcessed);
+      }
+      // (The defaults have no admin PIN, and the Server Settings page saves nothing without one.)
+      char msg[sizeof(restored) + 224];
+      snprintf(msg, sizeof(msg),
+               "%s, but the server settings could not be read afterwards: the server is running "
+               "on its defaults. Restart it to read them again, or set the admin PIN again and "
+               "save the Server Settings page to replace them.",
+               restored);
+      resp["message"] = msg;
+      resp["configUnread"] = true;
     }
   } else {
     resp["error"] = (strlen(result.errorMessage) > 0) ? result.errorMessage : "Restore failed";
@@ -12473,6 +13752,24 @@ static uint8_t purgePendingConfigNotes(const char *clientUid) {
   return purged;
 }
 
+// The time a config is sent with ("_ts"), in whole seconds, given the time the one before it went
+// to the same client with (`previous`, its lastDispatchEpoch). A client sets aside a config whose
+// second is not later than that of the config it holds (pollForConfigUpdates() in the client), so
+// each config sent to a client goes out at least a second after the one before it: also when two
+// leave within one second, the clock went back, or the clock is not set (after a restart, before
+// the Notecard gives the time). The time kept for a client never goes down, so a clock that comes
+// back behind a time sent before is still passed. Only while the clock is not set and this client
+// has had no config with a time, 0: the config goes out with no time, and the client applies it
+// and keeps the time it has (S-T03).
+static double nextConfigDispatchEpoch(double previous) {
+  const double now = floor(currentEpoch());
+  const double last = (previous > 0.0) ? floor(previous) : 0.0;
+  if (now > last) {
+    return now;
+  }
+  return (last > 0.0) ? last + 1.0 : 0.0;
+}
+
 // Send a cached config JSON payload to a specific client via Notecard note.add.
 // Returns true on success, false on failure (with error logged to Serial).
 // Automatically purges any stale pending config notes for the same client first.
@@ -12518,7 +13815,9 @@ static bool sendConfigViaNotecard(const char *clientUid, const char *jsonPayload
     if (snap->configVersion[0] != '\0') {
       JAddStringToObject(body, "_cv", snap->configVersion);
     }
-    JAddNumberToObject(body, "_ts", snap->lastDispatchEpoch > 0.0 ? snap->lastDispatchEpoch : currentEpoch());
+    // In whole seconds (nextConfigDispatchEpoch()), which the Notecard writes as an integer: a
+    // client reads no fraction there (H-01). 0 when no time was given: the client applies it.
+    JAddNumberToObject(body, "_ts", snap->lastDispatchEpoch > 0.0 ? floor(snap->lastDispatchEpoch) : 0.0);
   }
   stampSchemaVersion(body);
   JAddItemToObject(req, "body", body);
@@ -12577,6 +13876,19 @@ static void injectCalibrationIntoConfig(const char *clientUid, JsonDocument &doc
 }
 
 static ConfigDispatchStatus dispatchClientConfig(const char *clientUid, JsonVariantConst cfgObj) {
+  // While the stored configurations are there and were not read, memory holds none of them:
+  // one taken up now could not be saved, and would be gone when the load works. While the
+  // stored calibrations were not read, nothing would be added to this configuration, and the
+  // client would run without the calibration it has. So neither is built on. storeUsable()
+  // tries the load again; the two callers hold no pointer into either store when it does
+  // (redispatchConfigWithCalibration() gets here only with a snapshot, so with a store that read).
+  const bool configsUsable = storeUsable(STORE_CLIENT_CONFIGS);
+  const bool calibrationUsable = storeUsable(STORE_CALIBRATION);
+  if (!configsUsable || !calibrationUsable) {
+    Serial.println(F("Client config not taken: stored configurations or calibrations could not be read"));
+    return ConfigDispatchStatus::StorageUnread;
+  }
+
   // Use static buffer to avoid 8KB stack allocation (Mbed OS stack is only 4-8KB)
   static char buffer[8192];
   // Copy the (immutable) inbound config into a mutable document so the server's learned
@@ -12635,7 +13947,7 @@ static ConfigDispatchStatus dispatchClientConfig(const char *clientUid, JsonVari
     snprintf(snapPre->configVersion, sizeof(snapPre->configVersion), "%08lX", (unsigned long)hash);
     snapPre->pendingDispatch = true;
     snapPre->dispatchAttempts = 1;           // First dispatch attempt
-    snapPre->lastDispatchEpoch = currentEpoch();
+    snapPre->lastDispatchEpoch = nextConfigDispatchEpoch(snapPre->lastDispatchEpoch);
     saveClientConfigSnapshots();
   }
 
@@ -12664,8 +13976,9 @@ static ConfigDispatchStatus dispatchClientConfig(const char *clientUid, JsonVari
   return ConfigDispatchStatus::CachedOnly;
 }
 
-// Retry sending any cached configs that previously failed Notecard dispatch.
-// Called automatically from loop() every 60 seconds and manually via /api/config/retry.
+// Sends again each cached config that its client has not answered for yet (pendingDispatch):
+// one the Notecard did not take, and one sent and not acknowledged yet (M-43). Called from loop()
+// every 60 minutes; /api/config/retry sends again with handleConfigRetryPost().
 static void dispatchPendingConfigs() {
   for (uint8_t i = 0; i < gClientConfigCount; ++i) {
     if (!gClientConfigs[i].pendingDispatch) continue;
@@ -12707,7 +14020,11 @@ static void dispatchPendingConfigs() {
     // Increment attempt counter BEFORE sending so it advances even on failure.
     // This ensures auto-cancel triggers even if the Notecard I2C is down.
     gClientConfigs[i].dispatchAttempts++;
-    gClientConfigs[i].lastDispatchEpoch = currentEpoch();
+    gClientConfigs[i].lastDispatchEpoch = nextConfigDispatchEpoch(gClientConfigs[i].lastDispatchEpoch);
+    // Saved before the note goes, as dispatchClientConfig() does: a restart after the note is
+    // queued would otherwise bring back the time before it, and a config sent then, before the
+    // clock is set, would go with a time behind the one this note carries.
+    saveClientConfigSnapshots();
 
     if (sendConfigViaNotecard(gClientConfigs[i].uid, gClientConfigs[i].payload)) {
       // pendingDispatch stays true until config ACK received from client
@@ -12717,7 +14034,6 @@ static void dispatchPendingConfigs() {
       Serial.print(F("WARNING: Config dispatch failed for "));
       Serial.println(gClientConfigs[i].uid);
     }
-    saveClientConfigSnapshots();
   }
 }
 
@@ -12954,6 +14270,20 @@ static void reconcileClientOta(ClientMetadata *meta, double now) {
   }
 }
 
+// Keeps the time a client was last heard (lastHeardEpoch): the latest of its notes' times, as a
+// note can come late. RAM only: no save waits for it. Called for a reading, a sensor's alarm, a
+// daily report and a registration (by noteClientFirmwareAndReconcile()), and for a system alarm
+// (solar, battery, power, ...) by handleAlarm(), which returns before that. A config ACK keeps
+// its own time, on flash (lastAckEpoch): addConfigOnlyClientFields() gives the later of the two.
+static void noteClientHeard(ClientMetadata *meta, double noteEpoch) {
+  if (meta && noteEpoch > meta->lastHeardEpoch) {
+    meta->lastHeardEpoch = noteEpoch;
+  }
+}
+
+// For each note a client reports with (a reading, a sensor's alarm, a daily report, a
+// registration): keeps its firmware version and reconciles it against any expected OTA target,
+// and keeps the time the client was last heard (noteClientHeard()).
 static void noteClientFirmwareAndReconcile(const char *clientUid, const char *fwVer, double epoch) {
   if (!clientUid || clientUid[0] == '\0') return;
   // Only create a metadata slot when we actually have a version to record; otherwise just
@@ -12963,11 +14293,36 @@ static void noteClientFirmwareAndReconcile(const char *clientUid, const char *fw
       ? findOrCreateClientMetadata(clientUid)
       : findClientMetadata(clientUid);
   if (!meta) return;
+  const double noteEpoch = (epoch > 0.0) ? epoch : currentEpoch();
+  noteClientHeard(meta, noteEpoch);
   if (fwVer && fwVer[0] != '\0' && strcmp(meta->firmwareVersion, fwVer) != 0) {
     strlcpy(meta->firmwareVersion, fwVer, sizeof(meta->firmwareVersion));
     gClientMetadataDirty = true;
   }
-  reconcileClientOta(meta, (epoch > 0.0) ? epoch : currentEpoch());
+  reconcileClientOta(meta, noteEpoch);
+}
+
+// A client without monitors sends no readings. It registers at boot and every 6 hours with a
+// note in the telemetry file that names no sensor: "mc" 0 and no "k" (sendRegistration() in the
+// client). handleTelemetry() drops a note without "k" (#313-1a, v2.2.11); this one is taken first.
+// From a client this server knows (it holds its config or its metadata), its firmware version
+// and the time it was heard go to its metadata, and no sensor record is made. From any other,
+// nothing is kept, as before: a device the server was never told of takes no metadata slot (there
+// are 20; when they are full, a new one takes the stalest's) and its firmware is not counted on
+// the dashboard's banner of clients with outdated firmware.
+// Returns true for a registration note, taken or not, and false, having taken nothing, for any
+// other note.
+static bool takeRegistrationNote(JsonDocument &doc, double epoch) {
+  if (!doc["k"].isNull() || !doc["mc"].is<int>() || doc["mc"].as<int>() != 0) {
+    return false;
+  }
+  const char *clientUid = doc["c"] | "";
+  if (findClientConfigSnapshot(clientUid) || findClientMetadata(clientUid)) {
+    noteClientFirmwareAndReconcile(clientUid, doc["fv"] | "", epoch);
+  } else {
+    Serial.println(F("Registration note dropped: no config or metadata for its client"));
+  }
+  return true;
 }
 
 static void handleOtaResult(const char *clientUid, const char *status, JsonDocument &doc, double now) {
@@ -13083,6 +14438,9 @@ static const char CLIENT_EXACT_T_SINCE[] = "2.2.16";
 
 static void handleTelemetry(JsonDocument &doc, double epoch) {
   const char *clientUid = doc["c"] | "";
+  if (takeRegistrationNote(doc, epoch)) {
+    return;  // a client without monitors, heard: no sensor to record
+  }
   // Fix #313-1a: reject notes that do not identify a sensor. Client sensor
   // indexes are 1-based; a missing "k" used to default to 0 and create a
   // phantom sensor-0 record that polluted history/trend charts forever.
@@ -13414,8 +14772,17 @@ static void handleAlarm(JsonDocument &doc, double epoch) {
     if (meta) {
       strlcpy(meta->lastSystemAlarmType, type, sizeof(meta->lastSystemAlarmType));
       meta->lastSystemAlarmEpoch = (epoch > 0.0) ? epoch : currentEpoch();
+      // The client is heard by it: this path returns before noteClientFirmwareAndReconcile(), and
+      // a client without monitors sends no reading.
+      noteClientHeard(meta, meta->lastSystemAlarmEpoch);
       gClientMetadataDirty = true;
     }
+    // The solar panel's own alarm ("panel_dark" after 26 hours of polls without steady sun,
+    // "panel_ok" when the sun is back): what it says is kept with the client's panel days, for
+    // the site page and the daily email, also when the client asks for no text ("se").
+    panelday::Alert panelAlert;
+    const bool isPanelAlarm =
+        strcmp(type, "solar") == 0 && notePanelAlarm(clientUid, doc, epoch, &panelAlert);
     Serial.print(F("System alarm from "));
     Serial.print(clientUid);
     Serial.print(F(": "));
@@ -13426,15 +14793,74 @@ static void handleAlarm(JsonDocument &doc, double epoch) {
     // the per-sensor rate limiter, allowing SMS floods from rapid power transitions.
     // v1.6.15 (P1-4): rate-limit per-client (stored on ClientMetadata) instead of a single
     // fleet-wide static, so one chatty client can no longer suppress alarms from others.
+    // The solar panel's alarm has rules of its own, apart from the limit that the client's other
+    // system alarms share. Under that one it lost its text and its email to any of them (a
+    // battery alarm, say) that had a text in the five minutes before it, and took theirs in the
+    // five minutes after it, while a panel_dark is told again only a day later, and a panel_ok
+    // not at all (but when a restart of the client sends it a second time). A panel alarm is told
+    // unless it is older than the newest panel alarm before it (it came late), or as old and says
+    // the same (the same note again), or it says the same as the last one told (dark, or not)
+    // within five minutes of it, as two of a client's notes that arrive together can, or the
+    // second sending of one. So a panel_dark and the panel_ok after it are both told, also when
+    // they arrive together, or have one time (notes without the client's time that reached
+    // Notehub in the same second). The order counts every panel alarm, also one that asks for
+    // no text. It and the five minutes are kept in RAM (ClientMetadata), so they hold within one
+    // run of the server, while it keeps the client's record. Nor is a panel alarm told when the
+    // client said otherwise after it (panelSaidOtherwiseSince()): a daily report or an alarm note
+    // of a later time, which reached the server first, says that the alarm is off where this one
+    // says it is on, or the other way round. The panel stays as that later word has it
+    // (ClientPanel::say()), and the text would say the opposite of the site page's badge: a late
+    // panel_ok after a report of no steady sun, say. A late alarm that the later word agrees with
+    // is told (a panel_dark that a report of no steady sun overtook). That rule goes by the
+    // client's panel, which the file of panel days keeps, so it holds over a restart; while the
+    // file is still to be taken up, by the lines read so far and what arrived since the start. As
+    // for the other system alarms, nothing is told while the server's clock is not set.
     bool smsRequested = doc["se"] | false;
+    bool panelNotNewer = false;
+    bool panelOverruled = false;
+    if (isPanelAlarm) {
+      // The alarm's time (panelday::noteTime(): its "t", or when it reached Notehub where the "t"
+      // is missing or too far ahead; 0 when it has no time at all, and then it is not ordered).
+      // notePanelAlarm() orders it by the same time, and of two notes of one time takes the later
+      // (ClientPanel::say()): here the later is held back only when it says the same.
+      const uint32_t at = panelday::noteTime(doc["t"] | 0.0, epoch, currentEpoch());
+      if (meta) {
+        panelNotNewer = at != 0 && (at < meta->lastPanelAlarmAt ||
+                                    (at == meta->lastPanelAlarmAt && panelAlert.dark == meta->lastPanelAlarmDark));
+        if (at != 0 && !panelNotNewer) {
+          meta->lastPanelAlarmAt = at;
+          meta->lastPanelAlarmDark = panelAlert.dark;
+        }
+      }
+      panelOverruled = at != 0 && panelSaidOtherwiseSince(clientUid, at, panelAlert.dark);
+    }
     if (smsRequested) {
       double smsNow = currentEpoch();
       double lastSms = meta ? meta->lastSystemSmsEpoch : 0.0;
-      if (smsNow - lastSms >= MIN_SMS_ALERT_INTERVAL_SECONDS) {
+      if (isPanelAlarm && meta) {
+        lastSms = (meta->lastPanelSmsDark == panelAlert.dark) ? meta->lastPanelSmsEpoch : 0.0;
+      }
+      if (panelNotNewer) {
+        Serial.println(F("Solar panel alarm text and email not sent: no newer than one before it"));
+      } else if (panelOverruled) {
+        Serial.println(F("Solar panel alarm text and email not sent: the client said otherwise since"));
+      } else if (smsNow - lastSms >= MIN_SMS_ALERT_INTERVAL_SECONDS) {
         const char *siteName = doc["s"] | "";
         char message[160];
         int written = 0;
-        if (strcmp(type, "solar") == 0) {
+        if (isPanelAlarm) {
+          // In words, with what the panel's input read, which tells an open fuse or a panel
+          // under snow from a panel that lost part of its cells (TankAlarm_PanelDay.h); an alarm
+          // whose note has no highest voltage, as no poll of its day read one, names none. It
+          // always fits: a text too long for the buffer is put more briefly. A note without
+          // "av" gives a text without. The client leaves "av" out when the poll whose readings
+          // the note gives did not read the panel's voltage (for panel_ok, the poll that brought
+          // the sun back), and from a panel_ok that a flash copy of its older version owed
+          // (panelday::readingsToTell()).
+          panelday::describeAlert(panelAlert, siteName[0] != '\0' ? siteName : clientUid, doc["bv"] | 0.0f,
+                                  doc["av"] | (float)NAN, message, sizeof(message));
+          written = (int)strlen(message);
+        } else if (strcmp(type, "solar") == 0) {
           const char *alert = doc["alert"] | "unknown";
           float bv = doc["bv"] | 0.0f;
           written = snprintf(message, sizeof(message), "%s Solar: %s (%.1fV)", siteName, alert, bv);
@@ -13460,9 +14886,16 @@ static void handleAlarm(JsonDocument &doc, double epoch) {
         sendSmsAlert(message);
         sendEmailAlert("TankAlarm Alert", message);  // per-contact email channel
         if (meta) {
-          meta->lastSystemSmsEpoch = smsNow;
+          if (isPanelAlarm) {
+            meta->lastPanelSmsEpoch = smsNow;
+            meta->lastPanelSmsDark = panelAlert.dark;
+          } else {
+            meta->lastSystemSmsEpoch = smsNow;
+          }
           gClientMetadataDirty = true;
         }
+      } else if (isPanelAlarm) {
+        Serial.println(F("Solar panel alarm text and email suppressed by rate limit"));
       } else {
         Serial.println(F("System alarm SMS suppressed by rate limit"));
       }
@@ -13711,9 +15144,11 @@ static void handleDaily(JsonDocument &doc, double epoch) {
   noteClientFirmwareAndReconcile(clientUid, doc["fv"] | "", epoch);
 
   // Extract VIN voltage from daily report if present
-  // Check if this is part 0 (new) or part 1 (legacy) of the daily report
+  // S-D08: in a report that carries a schema version, only part 0 is the first part (the one
+  // with the voltage, signal and alarm list). A report without one keeps the old rule (part 0
+  // or 1). See TankAlarm_DailyParts.h.
   uint8_t part = doc["p"].as<uint8_t>();
-  bool isFirstPart = (part == 0 || part == 1);
+  bool isFirstPart = dailyIsFirstPart(doc["_sv"] | 0, part);
   // Prefer the SunSaver MPPT battery voltage (the real 12V pack, read over RS-485 Modbus)
   // over the top-level "v" field. On clients without a Vin divider, "v" can be the Notecard's
   // ~5V supply rail rather than the actual battery, which misrepresents the system voltage on
@@ -13784,6 +15219,31 @@ static void handleDaily(JsonDocument &doc, double epoch) {
         Serial.println(F(" — inbound note delivery may be unreliable"));
         addServerSerialLog("Weak signal warning", "warn", "signal");
       }
+    }
+  }
+
+  // The solar panel's figures for the day this report ends: minutes with sun, highest voltage,
+  // best power (a client with a SunSaver MPPT, in the report's solar block). Not of a report that
+  // reached the server before: Notehub's route can bring one twice, in two notes with a time each
+  // (panelday::ReportsTaken). Such a report is known by its day once that is taken
+  // (takePanelArrival()), and while it waits for the file of panel days.
+  if (!dailySolar.isNull() && dailySolar["panel"].is<JsonObject>()) {
+    const uint32_t report = panelday::reportHash(doc.as<JsonVariantConst>());
+    if (gPanelReportsTaken.has(report)) {
+      Serial.print(F("Daily report from "));
+      Serial.print(clientUid);
+      Serial.println(F(" arrived again: its panel day was taken the first time"));
+    } else if (gPanelWaiting.holdsReport(report)) {
+      Serial.print(F("Daily report from "));
+      Serial.print(clientUid);
+      Serial.println(F(" arrived again: its panel day waits for the file of panel days"));
+    } else {
+      // The day ends at the report's own time, else at the note's (panelday::noteTime()), and
+      // keeps its profile only at the report's own time (notePanelDay()).
+      const double reported = doc["t"] | 0.0;
+      const uint32_t end = panelday::noteTime(reported, epoch, currentEpoch());
+      notePanelDay(clientUid, dailySolar["panel"].as<JsonObjectConst>(), end, report,
+                   panelday::isTime(reported) && end == (uint32_t)reported);
     }
   }
 
@@ -14062,6 +15522,1885 @@ static void handleDaily(JsonDocument &doc, double epoch) {
   }
 }
 
+// ---------------------------------------------------------------------------------------------
+// The solar panel, day by day (SunSaver MPPT)
+// ---------------------------------------------------------------------------------------------
+// The daily report of a client with a SunSaver MPPT carries the panel's figures for the day that
+// has just ended (solar.panel): the minutes covered by polls, the minutes of them with sun on
+// the panel, the highest panel voltage and the best power. The client also sends a solar alarm
+// when its panel has shown no steady sun for 26 hours of polls ("panel_dark", again every 24
+// hours while that lasts) and when the sun is back ("panel_ok"). The server keeps each client's
+// last two weeks and what it last said of that alarm (gPanelClients[]) in PANEL_DAYS_PATH.
+// It shows them as a badge on the site page, lists the panels that need a look in the daily
+// email, words the alarm's text message, and sends an email alert when a panel begins to drop
+// out. The rules and the wording are in TankAlarm_PanelDay.h, tested in tests/host/panel_day.
+
+// A client's panel in the table, or null.
+static PanelClient *findPanelClient(const char *clientUid) {
+  if (!clientUid || clientUid[0] == '\0') {
+    return nullptr;
+  }
+  for (uint8_t i = 0; i < gPanelClientCount; ++i) {
+    if (strcmp(gPanelClients[i].clientUid, clientUid) == 0) {
+      return &gPanelClients[i];
+    }
+  }
+  return nullptr;
+}
+
+// A client's panel in the table, with a new entry for a client that has none yet. Null for an id
+// that is not a client's, and for a client that a full table has no room for.
+//
+// `heardAt` is when the server hears of the client by a day of its panel: the end of the day
+// that its daily report carries. For its alarm note it is 0, at which no panel gives way, and
+// so it is for a day while the table lacks reports that were dropped (takePanelArrival() says
+// why, for both). In a full table the panel that the server heard of longest ago gives way to
+// the client only when the server had not heard of that panel for more than two days before
+// then (panelday::givesWayTo()): its client went quiet or was taken out of service. Otherwise
+// the table has no room: the client gets no entry, nothing of its panel is kept, and the panels
+// in the table keep their days. (Were the panel heard of longest ago to give way whatever its
+// age, the first note of one client too many would take the place of the panel whose report is
+// due next, that report the place of the one due after it, and so on: within a day every panel
+// would have lost its days, and from then on each would hold a single day.) Of several that the
+// server heard of at the same time (clients that report at the same minute), the one with the
+// lowest id is the one to give way: which one it is must not depend on the order of the table,
+// which is another after a file that was read in more than one try (loadPanelDays()).
+//
+// `fromFile` is given for an entry that a line of the file asks for (readPanelDays()): the panel
+// as the file kept it. The file's panels are all the server's own, and of more than the table
+// holds, those heard of last are kept, whatever their age: in a full table the line's panel is
+// one of those among which the one heard of longest ago gives way, lowest id first. When it is
+// the line's own, there is no entry for it (null). So of a file with more lines than the table
+// holds, the same panels are kept in whatever order its lines are read. `heardAt` is not looked
+// at then.
+static PanelClient *findOrCreatePanelClient(const char *clientUid, uint32_t heardAt,
+                                            const panelday::ClientPanel *fromFile) {
+  PanelClient *found = findPanelClient(clientUid);
+  if (found) {
+    if (fromFile == nullptr && panelday::empty(found->panel) && found->estimate.lastEnd != 0) {
+      // An entry that holds an estimate alone (readPanelEstimates()) takes its first day or
+      // alarm: it moves to the end of the table, where a new entry goes, so that the table's
+      // order (the file of panel days, the turn of the owed alerts) is what it is without
+      // estimates.
+      char uid[sizeof(found->clientUid)];
+      strlcpy(uid, found->clientUid, sizeof(uid));
+      const panelday::Estimate kept = found->estimate;
+      unlinkPanelClient((uint8_t)(found - gPanelClients));
+      PanelClient *moved = &gPanelClients[gPanelClientCount++];
+      memset(moved, 0, sizeof(*moved));
+      strlcpy(moved->clientUid, uid, sizeof(moved->clientUid));
+      moved->estimate = kept;
+      return moved;
+    }
+    return found;
+  }
+  if (!isValidClientUid(clientUid)) {
+    return nullptr;
+  }
+  // In a full table an entry that holds an estimate alone gives way first, without a word: the
+  // table without estimates would have had this room.
+  if (gPanelClientCount >= MAX_CLIENT_METADATA) {
+    for (uint8_t i = 0; i < gPanelClientCount; ++i) {
+      if (panelday::empty(gPanelClients[i].panel) && gPanelClients[i].estimate.lastEnd != 0) {
+        unlinkPanelClient(i);
+        gPanelEstimatesDirty = true;  // its line goes from the file at its next write
+        break;
+      }
+    }
+  }
+  PanelClient *slot = nullptr;
+  if (gPanelClientCount < MAX_CLIENT_METADATA) {
+    slot = &gPanelClients[gPanelClientCount++];
+  } else {
+    slot = &gPanelClients[0];
+    for (uint8_t i = 1; i < gPanelClientCount; ++i) {
+      const uint32_t heard = panelday::lastHeard(gPanelClients[i].panel);
+      const uint32_t stalest = panelday::lastHeard(slot->panel);
+      if (heard < stalest || (heard == stalest && strcmp(gPanelClients[i].clientUid, slot->clientUid) < 0)) {
+        slot = &gPanelClients[i];
+      }
+    }
+    bool itself = false;
+    if (fromFile != nullptr) {
+      const uint32_t heard = panelday::lastHeard(*fromFile);
+      const uint32_t stalest = panelday::lastHeard(slot->panel);
+      itself = heard < stalest || (heard == stalest && strcmp(clientUid, slot->clientUid) < 0);
+    } else if (!panelday::givesWayTo(slot->panel, heardAt)) {
+      // Every panel in the table still reports. Nothing changes, so there is nothing to write.
+      Serial.print(F("WARNING: Panel days full ("));
+      Serial.print(MAX_CLIENT_METADATA);
+      Serial.print(F(") - those of "));
+      Serial.print(clientUid);
+      Serial.println(F(" are not kept"));
+      addServerSerialLog("Panel days not kept for a client (table full)", "warn", "panel");
+      return nullptr;
+    }
+    Serial.print(F("WARNING: Panel days full ("));
+    Serial.print(MAX_CLIENT_METADATA);
+    Serial.print(F(") - dropping those of "));
+    Serial.println(itself ? clientUid : slot->clientUid);
+    addServerSerialLog("Panel days dropped for a client (table full)", "warn", "panel");
+    gPanelDaysDirty = true;  // its line goes from the file
+    if (itself) {
+      return nullptr;
+    }
+    if (slot->estimate.lastEnd != 0) {
+      gPanelEstimatesDirty = true;  // its estimate goes with its days, and its line at the next write
+    }
+  }
+  // Nothing in it yet.
+  memset(slot, 0, sizeof(*slot));
+  strlcpy(slot->clientUid, clientUid, sizeof(slot->clientUid));
+  return slot;
+}
+
+// Takes the entry at `at` out of the table: those after it move down a place, and the turn of the
+// retries of the owed alerts with them (retryOwedPanelAlerts()).
+static void unlinkPanelClient(uint8_t at) {
+  for (uint8_t j = at; j + 1 < gPanelClientCount; ++j) {
+    memcpy(&gPanelClients[j], &gPanelClients[j + 1], sizeof(PanelClient));
+  }
+  gPanelClientCount--;
+  // The turn of the retries of the owed alerts (gPanelAlertFirst, gPanelAlertFirstKind). Where
+  // the removed client was before it, the client that the next pass begins with moved down with
+  // the rest and keeps its turn, and a turn one past the end stays so. Where the removed client
+  // held the turn, the client after it has moved into its place, and the turn, from its first
+  // email on; where it was the table's last, the turn is now one past the end.
+  if (at < gPanelAlertFirst) {
+    --gPanelAlertFirst;
+  } else if (at == gPanelAlertFirst) {
+    gPanelAlertFirstKind = 0;
+  }
+}
+
+// Whether the client was removed while the file of panel estimates is still to be taken up
+// (gPanelEstimatesGone).
+static bool panelEstimateGone(const char *clientUid) {
+  for (uint8_t i = 0; i < gPanelEstimatesGoneCount; ++i) {
+    if (strcmp(gPanelEstimatesGone[i], clientUid) == 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Notes the client as removed while the file of panel estimates is still to be taken up
+// (gPanelEstimatesGone). An id longer than a line's (panelday::CLIENT_ID_MAX) has no line.
+static void notePanelEstimateGone(const char *clientUid) {
+  if (!clientUid || clientUid[0] == '\0' || strlen(clientUid) > panelday::CLIENT_ID_MAX ||
+      panelEstimateGone(clientUid)) {
+    return;
+  }
+  if (gPanelEstimatesGoneCount >= PANEL_ESTIMATES_GONE_MAX) {
+    Serial.print(F("WARNING: Panel estimates: more clients removed than are kept while their file waits, "
+                   "this one's line may come back: "));
+    serialPrintUntrusted(gPanelEstimatesGone[0]);
+    addServerSerialLog("Panel estimates: a removed client's line may come back (too many removals while the file waits)",
+                       "warn", "panel");
+    memmove(gPanelEstimatesGone[0], gPanelEstimatesGone[1],
+            (size_t)(PANEL_ESTIMATES_GONE_MAX - 1) * sizeof(gPanelEstimatesGone[0]));
+    --gPanelEstimatesGoneCount;
+  }
+  strlcpy(gPanelEstimatesGone[gPanelEstimatesGoneCount], clientUid, sizeof(gPanelEstimatesGone[0]));
+  ++gPanelEstimatesGoneCount;
+}
+
+// A client's panel goes from the table, and from the file at its next write (the caller writes
+// it). True when the server held days or an alarm of the client.
+// While the file is still to be taken up, the removal waits its turn among what arrives
+// (holdPanelArrival()), and nothing is touched: the table may not have the client's line yet,
+// and what a day that arrived before the removal did to a full table has to be done before it.
+// settlePanelDays() carries it out. Until then the client's panel is as the file's lines read
+// so far have it. True then when the table holds something of the client or something of it
+// waits: whether the file has a line of it is not known yet. False, and nothing more waits, when
+// a removal of it waits already and nothing of it arrived since.
+static bool removePanelClient(const char *clientUid) {
+  PanelClient *found = findPanelClient(clientUid);
+  if (!gPanelDaysTaken) {
+    const uint8_t last = gPanelWaiting.lastOf(clientUid);
+    if (last == panelday::ARRIVAL_GONE) {
+      return false;
+    }
+    panelday::DayMark none;
+    memset(&none, 0, sizeof(none));
+    panelday::Arrival gone;
+    if (panelday::arrivalOf(clientUid, panelday::ARRIVAL_GONE, none, 0, &gone)) {
+      holdPanelArrival(gone);
+    }
+    return last != 0 || (found && !panelday::empty(found->panel));
+  }
+  // While the file of panel estimates is still to be taken up it is not written, and it may hold a
+  // line of the client that memory has no estimate for (no day folds before then): the read that
+  // takes it up drops that line (gPanelEstimatesGone), with or without an entry here.
+  if (!gPanelEstimatesTaken) {
+    notePanelEstimateGone(clientUid);
+  }
+  if (!found) {
+    return false;
+  }
+  const bool had = !panelday::empty(found->panel);
+  const bool estimated = found->estimate.lastEnd != 0;
+  unlinkPanelClient((uint8_t)(found - gPanelClients));
+  if (estimated) {
+    gPanelEstimatesDirty = true;
+    gPanelEstimatesSaveSoon = true;  // a removal reaches the file at once, or at loop()'s next pass
+  }
+  // An entry that held an estimate alone had no line in the file of panel days.
+  if (had || !estimated) {
+    gPanelDaysDirty = true;
+  }
+  return had;
+}
+
+// The site of a client, for the lines of the daily email: its config's, else its sensors'.
+static const char *panelSiteName(const char *clientUid) {
+  const ClientConfigSnapshot *config = findClientConfigSnapshot(clientUid);
+  if (config && config->site[0] != '\0') {
+    return config->site;
+  }
+  for (uint8_t i = 0; i < gSensorRecordCount; ++i) {
+    if (strcmp(gSensorRecords[i].clientUid, clientUid) == 0 && gSensorRecords[i].site[0] != '\0') {
+      return gSensorRecords[i].site;
+    }
+  }
+  return "";
+}
+
+// A client's settings as this server has them now (panelday::readSettings()), for a day of the
+// client's that is taken, and for the emails that its panel owes, each of which waits while a
+// figure that it reads is not the one held (sendOwedPanelAlerts()): the panels' rated power (their
+// "solarPanel", which the client config page writes) and the battery's type, voltage and capacity
+// (their "batteryConfig"), each 0 when the settings enter none. `held` is the client's panel, and
+// the settings that its days were last judged against (panelday::ClientPanel::settings()) stay,
+// all four figures, when the settings cannot be read now: the server holds none for the client (it
+// never set the client up, gave up its settings to make room for another client's, or could not
+// read the file of them at its start), they do not read as a JSON object (empty, cut off, not
+// JSON, or JSON of another kind), or there was no memory to read them. So no owed email waits
+// then. Read as none instead, a rated power or a battery would end what was said against it (weak,
+// too small, a battery too big for its panel, a panel that barely keeps up, few days of backup),
+// and the next day read with them would say it again, with a second email.
+static panelday::Settings panelSettingsFor(const char *clientUid, const panelday::ClientPanel &held) {
+  const ClientConfigSnapshot *config = findClientConfigSnapshot(clientUid);
+  if (!config || config->payload[0] == '\0') {
+    return held.settings();
+  }
+  // Only the figures that the days are judged against are read out of the whole settings: the two
+  // that make the label, and the battery's four.
+  JsonDocument filter;
+  filter["solarPanel"]["watts"] = true;
+  filter["solarPanel"]["count"] = true;
+  filter["batteryConfig"]["enabled"] = true;
+  filter["batteryConfig"]["batteryType"] = true;
+  filter["batteryConfig"]["nominalVoltage"] = true;
+  filter["batteryConfig"]["capacityAh"] = true;
+  if (filter.overflowed()) {
+    return held.settings();
+  }
+  JsonDocument doc;
+  // Through the filter, JSON that is not an object (an array, a text, a number) reads as nothing
+  // and without an error, and so do some words that are not JSON at all.
+  if (deserializeJson(doc, config->payload, DeserializationOption::Filter(filter)) != DeserializationError::Ok ||
+      !doc.is<JsonObject>()) {
+    return held.settings();
+  }
+  return panelday::readSettings(doc.as<JsonVariantConst>());
+}
+
+// The clock of the server for the shaded hours that the panel's words name: its time zone
+// setting, which the daily email's schedule goes by (scheduleNextDailyEmail()), in minutes ahead
+// of UTC. 0, and the words then say UTC, until one is set.
+static int panelOffsetMinutes() {
+  return (int)gConfig.dailyTzOffsetMinutes + (gConfig.dailyDstEnabled ? 60 : 0);
+}
+
+// The panel's day that a daily report carries, which ended at `end` (panelday::noteTime(): the
+// report's own time, else the note's; 0 when neither is one). When the day begins a dropping out
+// (on 2 of the last 3 days that were judged, in the 60 hours up to the newest, the panel showed sun
+// for less than 60% of what is usual for it: panelday::Strip::lastDays()), when the days' profiles
+// begin to say that the panel looks weak, too small for its site or shaded for part of the day, or
+// when the battery's settings begin to say with the days that the battery looks too big for its
+// panel, that the panel barely keeps up with the site's use or that the battery lasts too few days
+// of it, an email alert goes to the contacts that take them, one for each, from loop() once the
+// report is handled. It is owed until the Notecard has its note (sendOwedPanelAlerts()). A day that
+// arrives late is looked at as a new one is, and may begin or end a dropping out; one that arrives
+// a second time begins or ends none. What the profiles and the battery say is read again at every
+// day, a late one too (panelday::ClientPanel::addDay()). While the file of panel days is still to
+// be taken up, the day waits for it (holdPanelArrival()).
+// `report` is the hash of the report's body (panelday::reportHash()), which the server keeps once
+// the day is taken into the table (takePanelArrival()); a day that waits holds it till then.
+// `ownTime` is whether `end` is the report's own time ("t"). When it is the note's time at Notehub
+// instead (the report's is no time, or is more than panelday::CLOCK_AHEAD_SEC ahead of the
+// note's: the client's clock runs fast), the day keeps its other figures and not its profile
+// (panelday::clearProfile()). The profile's half hours are of the client's clock, turned to the
+// report's own time (panelday::Watch::turnTo()), and the server places them from the day's end
+// (panelday::heldHalf()): of a report stamped 12:00 that reached Notehub at 10:30, they are of a
+// clock an hour and a half fast, and from 10:30 those from 10:30 to 12:00 would stand for the
+// same hours of the day before. Shade would be read at the wrong hours, and the day's overlap
+// with the profiles of the days next to it misjudged (panelday::daysRead(),
+// panelday::shadeSlots()).
+// True when the day was taken: into the table of panels, or to wait for the file. A report whose
+// day was not (its layout is not read, it has no time, the table has no place for its client, or
+// it is older than all the days that its client's panel keeps), here or in its turn after it
+// waited, may come again: taken again, it does what it did the first time, or finds room that
+// has been made since.
+static bool notePanelDay(const char *clientUid, JsonObjectConst day, uint32_t end, uint32_t report, bool ownTime) {
+  panelday::DayMark mark;
+  uint16_t darkHours = 0;
+  if (!panelday::readDay(day, end, &mark, &darkHours)) {
+    Serial.print(F("Panel day from "));
+    Serial.print(clientUid);
+    Serial.println(F(" is not in a layout this server reads"));
+    return false;
+  }
+  if (end == 0) {
+    Serial.print(F("Panel day from "));
+    Serial.print(clientUid);
+    Serial.println(F(" has no time, and the note has none: not kept"));
+    return false;
+  }
+  if (!ownTime && panelday::hasProfile(mark)) {
+    panelday::clearProfile(&mark);
+    Serial.print(F("Panel day from "));
+    Serial.print(clientUid);
+    Serial.println(F(" ends at its note's time, not the report's: its profile is left out"));
+  }
+  panelday::Arrival arrival;
+  if (!panelday::arrivalOf(clientUid, panelday::ARRIVAL_DAY, mark, darkHours, &arrival)) {
+    return false;  // no id, or one too long to be a client's
+  }
+  arrival.report = report;
+  if (!gPanelDaysTaken) {
+    holdPanelArrival(arrival);
+    return true;
+  }
+  PanelClient *held = takePanelArrival(arrival);
+  if (!held) {
+    return false;
+  }
+  // The emails that this day's changes owe, or ones that an earlier try could not send, are due at
+  // once, and loop() sends them once this report is handled (retryOwedPanelAlerts()): not here.
+  // The Notecard keeps the report until its handler returns (processNotefile()), and a request that
+  // it does not answer holds the server for up to six tries of 30 seconds (the Notecard library's),
+  // past the watchdog's 30 seconds: a restart then would have the report handled again at the next
+  // start, the emails tried again, and so on at every start. (millis() less the wait is a time from
+  // before the start where millis() is less than the wait: the difference to it is the wait all the
+  // same.)
+  if (held->panel.owed != 0) {
+    held->alertTryMillis = millis() - PANEL_ALERT_RETRY_MS;
+  }
+  // Written at once, with the emails owed: a restart before they go out finds them in the file,
+  // and retryOwedPanelAlerts() sends them no sooner than PANEL_ALERT_RETRY_MS after the start, each
+  // with the message id of any try before it (sendOwedPanelAlerts()), so that the bridge sends it
+  // once. A restart before the file is written has the report handled again, as a day this server
+  // does not hold yet, which owes the emails again. A write that fails leaves the day and the
+  // emails in RAM only: the report is deleted all the same once this returns (processNotefile()),
+  // as with the rest of what the server takes from a report until its own save. loop() still sends
+  // the emails, and tries the write again every PANEL_DAYS_RETRY_MS (savePanelDaysIfDirty()); a
+  // restart before a write works loses the day, and the emails not sent yet.
+  gPanelDaysDirty = true;
+  savePanelDaysIfDirty(true);
+  return true;
+}
+
+// An arrival that comes while the file of panel days is still to be taken up waits for it
+// (gPanelWaiting), and so does the removal of a client (removePanelClient()). The table then
+// lacks the days and the alarm that the arrival goes on top of, and taken into an entry with
+// nothing in it, it would say, begin or end something else than on top of them.
+// settlePanelDays() takes what waits, in the order it arrived. Until then the site page and the
+// daily email show a panel as the file's lines read so far have it, and what waits is in RAM
+// only: a restart before the file is settled loses it, as it loses a day whose write failed, and
+// the panel of a client removed in that time is then back with the file's line. When more wait
+// than gPanelWaiting holds, the oldest day or alarm of them gives way.
+static void holdPanelArrival(const panelday::Arrival &arrival) {
+  if (!isValidClientUid(arrival.uid)) {
+    return;
+  }
+  Serial.print(arrival.kind == panelday::ARRIVAL_DAY
+                   ? F("Panel day from ")
+                   : (arrival.kind == panelday::ARRIVAL_GONE ? F("Removal of the panel days of ")
+                                                             : F("Panel alarm from ")));
+  Serial.print(arrival.uid);
+  Serial.println(F(" waits for the file of panel days"));
+  if (gPanelWaiting.add(arrival)) {
+    Serial.println(F("WARNING: Too many wait for the file of panel days - the oldest is dropped"));
+    if (gPanelWaiting.dropped() == 1) {
+      addServerSerialLog("Panel days waiting for their file: the oldest dropped (too many)", "warn", "panel");
+    }
+  }
+}
+
+// An arrival into the table: a client's day, or what its alarm note said, on top of what the
+// table holds of the client (panelday::takeArrival()). Its entry, or null when nothing of it is
+// kept: not a client's id, a client that a full table has no room for
+// (findOrCreatePanelClient()), a day older than the days held, or something said before what is
+// held. A day is judged against the client's settings as this server has them when it is taken
+// (panelSettingsFor(): the label's power and the battery). One that begins a dropping out, or of
+// which the profiles or the battery begin to say something, leaves its email owed
+// (sendOwedPanelAlerts()). The caller writes the file. The report of a day that is kept is known
+// from then on, and brings no day again (gPanelReportsTaken, handleDaily()).
+//
+// In a full table only a day has a panel give way to its client, never an alarm note. A panel
+// gives way when the table shows it as not heard of for two days, and the table shows that
+// truly only when it is up to date. For a day it is, as a rule: the daily reports are taken in
+// the order they reached the Notecard, so every report from before this one is in the table.
+// An alarm note does not wait its turn among them: pollNotecard() takes the alarm notes before
+// the daily reports in each pass. After the server was off or without a link for a day or more,
+// the alarm note of a client without an entry would so be held against a table that the reports
+// still waiting were about to bring up to date: a panel whose reports were among them would
+// give way to it, and with the table full of panels that report it would never be kept again.
+// So the alarm note of a client without an entry is kept only while the table has room. Its
+// text message and its email do not depend on that, and the client's next daily report says
+// the same of the alarm and can take a place.
+//
+// For a day the table is not up to date in two cases. In the first, more waited for the file of
+// panel days than gPanelWaiting holds, and the oldest of them were dropped (settlePanelDays()).
+// Reports of the table's panels may have been among those, and the table then shows such a
+// panel as heard of longer ago than it was, until its client's next report arrives. So no panel
+// gives way to a day that ends by gPanelDaysLackUntil either: such a day is kept only while the
+// table has room, and a later report of its client can take a place. In the second, the server
+// restarted while reports waited for the file: they are lost with the RAM that held them
+// (holdPanelArrival()), and the new run cannot tell. Nothing stands against that one: until
+// its client's next report arrives, a panel whose report was lost so can give way to a day
+// that ends more than two days after the last of its reports that was kept.
+static PanelClient *takePanelArrival(const panelday::Arrival &arrival) {
+  const bool tableUpToDate = arrival.day.end > gPanelDaysLackUntil;
+  const uint32_t heardAt = (tableUpToDate && arrival.kind == panelday::ARRIVAL_DAY) ? arrival.day.end : 0;
+  PanelClient *held = findOrCreatePanelClient(arrival.uid, heardAt);
+  if (!held) {
+    return nullptr;
+  }
+  uint16_t changes = 0;
+  // Only a day reads the settings again: an alarm note leaves the panel with the settings that its
+  // days were last judged against.
+  const panelday::Settings settings =
+      arrival.kind == panelday::ARRIVAL_DAY ? panelSettingsFor(arrival.uid, held->panel) : held->panel.settings();
+  const bool kept = panelday::takeArrival(arrival, &held->panel, &changes, settings);
+  if (arrival.kind != panelday::ARRIVAL_DAY) {
+    return kept ? held : nullptr;
+  }
+  if (!kept) {
+    Serial.print(F("Panel day from "));
+    Serial.print(arrival.uid);
+    Serial.println(F(" is older than the days this server keeps: not kept"));
+    return nullptr;
+  }
+  gPanelReportsTaken.add(arrival.report);
+  foldPanelEstimates(*held);
+  const panelday::DayMark &mark = arrival.day;
+  // What the charger's LOAD output gave in the day, where the report has it: the site's use.
+  char load[16] = "";
+  if (mark.useWh > 0) {
+    snprintf(load, sizeof(load), ", LOAD %u Wh", (unsigned)mark.useWh);
+  }
+  // The lines here, and those that the serial log keeps (160 characters with the end), fit with an
+  // id of CLIENT_ID_MAX (47) characters and the widest figures: weak's takes 148 at the most, as it
+  // begins only with days read (its words with none are wider).
+  char line[160];
+  snprintf(line, sizeof(line), "Panel day from %s: sun for %u of %u min, %u.%u V at most, %u.%u W at best%s",
+           arrival.uid, (unsigned)mark.sunMin, (unsigned)mark.seenMin, (unsigned)(mark.maxVTenths / 10),
+           (unsigned)(mark.maxVTenths % 10), (unsigned)(mark.bestWTenths / 10), (unsigned)(mark.bestWTenths % 10),
+           load);
+  Serial.println(line);
+  if ((changes & panelday::CHANGE_DROP_BEGAN) != 0) {
+    snprintf(line, sizeof(line), "Solar panel of %s is dropping out: sun for much less of the day than is usual",
+             arrival.uid);
+    addServerSerialLog(line, "warn", "panel");
+  }
+  if ((changes & panelday::CHANGE_DROP_ENDED) != 0) {
+    snprintf(line, sizeof(line), "Solar panel of %s shows its usual sun again", arrival.uid);
+    addServerSerialLog(line, "info", "panel");
+  }
+  // What the days' profiles begin or stop to say of the panel (panelday::judge()). A day can do
+  // more than one of these at once, a late day too.
+  const panelday::ClientPanel &panel = held->panel;
+  if ((changes & (panelday::CHANGE_WEAK_BEGAN | panelday::CHANGE_SMALL_BEGAN)) != 0) {
+    const panelday::Reading reading = panelday::readDays(panel.strip, panel.labelW);
+    if ((changes & panelday::CHANGE_WEAK_BEGAN) != 0) {
+      // The words of the site page and the emails (panelday::describeWeak()).
+      const int head = snprintf(line, sizeof(line), "Solar panel of %s looks weak: ", arrival.uid);
+      if (panelday::fits(head, sizeof(line))) {
+        panelday::describeWeak(panel, reading, line + head, sizeof(line) - (size_t)head);
+      }
+      addServerSerialLog(line, "warn", "panel");
+    }
+    if ((changes & panelday::CHANGE_SMALL_BEGAN) != 0) {
+      snprintf(line, sizeof(line),
+               "Solar panel of %s looks too small for this site: the battery took all it gave on %u day%s of the last week",
+               arrival.uid, (unsigned)reading.smallDays, reading.smallDays == 1 ? "" : "s");
+      addServerSerialLog(line, "warn", "panel");
+    }
+  }
+  if ((changes & panelday::CHANGE_SHADE_BEGAN) != 0) {
+    const int offsetMin = panelOffsetMinutes();
+    char hours[panelday::HOURS_TEXT_MAX];
+    panelday::describeHours(panelday::shadeSlotsToTell(panel.strip), offsetMin, hours, sizeof(hours));
+    if (hours[0] != '\0') {
+      snprintf(line, sizeof(line), "Solar panel of %s looks shaded from %s (%s)", arrival.uid, hours,
+               panelday::clockName(offsetMin));
+    } else {
+      snprintf(line, sizeof(line), "Solar panel of %s looks shaded for part of the day", arrival.uid);
+    }
+    addServerSerialLog(line, "warn", "panel");
+  }
+  if ((changes & panelday::CHANGE_WEAK_ENDED) != 0) {
+    snprintf(line, sizeof(line), "Solar panel of %s no longer looks weak", arrival.uid);
+    addServerSerialLog(line, "info", "panel");
+  }
+  if ((changes & panelday::CHANGE_SMALL_ENDED) != 0) {
+    snprintf(line, sizeof(line), "Solar panel of %s no longer looks too small for this site", arrival.uid);
+    addServerSerialLog(line, "info", "panel");
+  }
+  if ((changes & panelday::CHANGE_SHADE_ENDED) != 0) {
+    snprintf(line, sizeof(line), "Solar panel of %s no longer looks shaded", arrival.uid);
+    addServerSerialLog(line, "info", "panel");
+  }
+  // What the battery's settings begin or stop to say with the days (panelday::judgeBattery()),
+  // with the figures that the words of its email give. A battery on the big side, the quiet note,
+  // begins and ends nothing.
+  if ((changes & panelday::CHANGE_BIG_BEGAN) != 0) {
+    const panelday::Settings judged = panel.settings();
+    const uint32_t noon = panelday::noonTenths(judged);
+    snprintf(line, sizeof(line),
+             "Battery of %s looks too big for its solar panel: about %u.%u A at a clear noon, C/%u", arrival.uid,
+             (unsigned)(noon / 10U), (unsigned)(noon % 10U), (unsigned)panelday::chargeRate(judged));
+    addServerSerialLog(line, "warn", "panel");
+  }
+  if ((changes & panelday::CHANGE_MARGIN_BEGAN) != 0) {
+    // As it begins, the figure is under where it begins (panelday::marginTenthsOf(), a uint8_t),
+    // so a byte holds it, and the line keeps within the serial log's 160 characters.
+    const uint8_t days = (uint8_t)panelday::marginOf(panel);
+    snprintf(line, sizeof(line),
+             "Solar panel of %s barely keeps up: its best sunny day on which the battery took all it gave covered "
+             "%u.%u days' use",
+             arrival.uid, (unsigned)(days / 10U), (unsigned)(days % 10U));
+    addServerSerialLog(line, "warn", "panel");
+  }
+  if ((changes & panelday::CHANGE_BACKUP_BEGAN) != 0) {
+    const uint32_t days = panelday::backupOf(panel);
+    snprintf(line, sizeof(line), "Battery of %s lasts only %u.%u days of the site's use", arrival.uid,
+             (unsigned)(days / 10U), (unsigned)(days % 10U));
+    addServerSerialLog(line, "warn", "panel");
+  }
+  if ((changes & panelday::CHANGE_BIG_ENDED) != 0) {
+    snprintf(line, sizeof(line), "Battery of %s no longer looks too big for its solar panel", arrival.uid);
+    addServerSerialLog(line, "info", "panel");
+  }
+  if ((changes & panelday::CHANGE_MARGIN_ENDED) != 0) {
+    // In words that do not say that the panel keeps up now: too small or weak, which say more of
+    // such a panel, may have taken over at the same day.
+    snprintf(line, sizeof(line), "Solar panel of %s is no longer said to barely keep up", arrival.uid);
+    addServerSerialLog(line, "info", "panel");
+  }
+  if ((changes & panelday::CHANGE_BACKUP_ENDED) != 0) {
+    snprintf(line, sizeof(line), "Battery of %s no longer looks short of backup", arrival.uid);
+    addServerSerialLog(line, "info", "panel");
+  }
+  return held;
+}
+
+// The serial lines of sendOwedPanelAlerts(), savePanelDaysIfDirty() and loadPanelDays() give the
+// time until the next try in whole minutes. The client README gives the 5 minutes too.
+static_assert(PANEL_ALERT_RETRY_MS % 60000UL == 0 && PANEL_DAYS_RETRY_MS % 60000UL == 0,
+              "the panel's serial lines give the time until the next try in whole minutes");
+
+// The alert emails that a client's panel can owe (panelday::ClientPanel::owed), each an email of
+// its own, in the order that a client's are tried (the kind k is owed as the bit 1 << k), with the
+// verdict that each after the first tells of (panelday::describeVerdictAlert()) and the subject
+// that it goes out with: the battery's own two (too big for the panel, few days of backup) as
+// the battery's, and the others as the solar panel's, the panel that barely keeps up too.
+static const uint8_t kPanelAlertOwed[PANEL_ALERT_KINDS] = {
+    panelday::OWED_DROP, panelday::OWED_WEAK,   panelday::OWED_SMALL, panelday::OWED_SHADE,
+    panelday::OWED_BIG,  panelday::OWED_MARGIN, panelday::OWED_BACKUP};
+static const uint8_t kPanelAlertVerdict[PANEL_ALERT_KINDS] = {
+    0, panelday::VERDICT_WEAK, panelday::VERDICT_SMALL, panelday::VERDICT_SHADE, panelday::VERDICT_BIG,
+    panelday::VERDICT_MARGIN, panelday::VERDICT_BACKUP};
+static const char kPanelSubject[] = "TankAlarm Solar Panel";
+static const char kBatterySubject[] = "TankAlarm Battery";
+static const char *const kPanelAlertSubject[PANEL_ALERT_KINDS] = {
+    kPanelSubject, kPanelSubject, kPanelSubject, kPanelSubject, kBatterySubject, kPanelSubject, kBatterySubject};
+// The word for each in its emails' message id (sendOwedPanelAlerts()), "drop" as the firmware with
+// the dropping out alone has it, so that an email that it owed keeps its id after an update.
+static const char *const kPanelAlertIdWord[PANEL_ALERT_KINDS] = {"drop", "weak",   "small", "shade",
+                                                                 "big",  "margin", "backup"};
+static_assert(PANEL_ALERT_KINDS == panelday::ALERT_KINDS, "a kind for each alert that a panel can owe");
+// The figures of the client's settings that each one's verdict is judged with and its email gives
+// (panelday::Settings): the panels' rated power, the battery's capacity, and its type and voltage,
+// which a verdict reads together. The margin reads the rated power, through the sunny days that it
+// counts and through too small, which it gives way to, and not the capacity; the backup reads the
+// capacity and not the rated power. The dropping out and the shade read none. An email that is
+// owed waits while a figure that it reads is not the one that the days were last judged against
+// (sendOwedPanelAlerts()).
+static const uint8_t PANEL_READS_RATED = 0x01;
+static const uint8_t PANEL_READS_CAPACITY = 0x02;
+static const uint8_t PANEL_READS_TYPE = 0x04;
+static const uint8_t kPanelAlertReads[PANEL_ALERT_KINDS] = {
+    0, PANEL_READS_RATED, PANEL_READS_RATED, 0, PANEL_READS_RATED | PANEL_READS_CAPACITY | PANEL_READS_TYPE,
+    PANEL_READS_RATED | PANEL_READS_TYPE, PANEL_READS_CAPACITY | PANEL_READS_TYPE};
+static_assert(panelday::VERDICT_ALERT_TEXT_MAX >= panelday::DROP_ALERT_TEXT_MAX,
+              "sendOwedPanelAlerts() writes both kinds of email into one buffer");
+
+// Sends the alert emails that a client's panel still owes (panelday::ClientPanel::owed) of the
+// kinds from `fromKind` on and before `toKind` (as in kPanelAlertOwed[]), each in an email of its
+// own with its subject (kPanelAlertSubject[]): that it began to drop out, to look weak, to look
+// too small for its site, and to look shaded for part of the day (with the hours on the server's
+// clock, panelOffsetMinutes()), that its battery began to look too big for it, that it began to
+// barely keep up with the site's use, and that its battery began to last too few days of that
+// use. From loop() alone (retryOwedPanelAlerts()), never while a note is handled (see
+// notePanelDay()). An email names the site the server knows (panelSiteName()), else the client.
+// An email is no longer owed once the Notecard has its note, and also when there is
+// nobody to send it to or it is too long to send: it would never go out. One that is not sent (the
+// Notecard did not take it, the contacts file did not open or read or does not parse, memory ran
+// short, or the server has no device UID yet for its id) stays owed, in the file of panel days too,
+// and so do the client's emails after it, which would most often fare no better now: its kind goes
+// into *refused (PANEL_ALERT_KINDS when none was), and retryOwedPanelAlerts() tries them again no
+// sooner than PANEL_ALERT_RETRY_MS after this try. The time of this try is the client's own: it has
+// no say in when another client's emails are due. But the pass that makes this try stops when an
+// email is not sent, no pass follows for PANEL_ALERT_RETRY_MS, and the next begins with the email
+// after that one (see retryOwedPanelAlerts()). Returns the emails (OWED_...) that are no longer
+// owed, so that the file needs writing when that is any.
+//
+// An email whose verdict reads a figure of the client's settings (kPanelAlertReads[]) that is no
+// longer the one that the days were last judged against, as the server has the settings now
+// (panelSettingsFor()), is not sent: a person changed the panels' rated power or the battery after
+// the client's last day, and the email would give the old figure, of a verdict that may not hold
+// with the new one. It waits for the client's next day, which judges the days with the new figures
+// and takes it back, or keeps it owed with them. (Two weeks without a day read hold weak without
+// judging it, and days cut short at the low voltage disconnect hold the margin and the backup the
+// same way: they keep it through a change that can only make it more true of the panel and battery
+// they were days of, such as a higher rated power for weak or a battery of no more usable charge
+// for the backup, and with any other it ends, or is judged on what those days give:
+// panelday::judge(), panelday::cutHoldsThrough(). A higher rated power can also be that of a bigger
+// panel, fitted since: weak said of the panel before it is then kept until a day read gives a
+// little over half the new figure, panelday::WEAK_END_PERCENT of it. A day of the new panel on
+// which the battery filled need not, as its charger set the best. The email then gives no figure,
+// only its share of the rated power, panelday::Reading::bestWorking: only a hold that
+// panelday::shapeOf() cannot tell from the sun's fall puts such a day's best in it as the panel's.)
+// Meanwhile it stays owed, in the file of panel days too, and is passed over as one that is not
+// due: it is no refusal, so the client's other emails are tried, and no turn moves. It sets the
+// client's time all the same, so that loop() does not read the settings again at each pass: they
+// are read once for a try, at the first email owed that reads them. Right after a report nothing
+// waits as a rule: takePanelArrival() has just judged the day with the same settings (unless it had
+// no memory to read them, and this read has). Settings that cannot be read count as the ones held,
+// so nothing waits then either.
+static uint8_t sendOwedPanelAlerts(PanelClient &client, uint8_t fromKind, uint8_t toKind, uint8_t *refused) {
+  *refused = PANEL_ALERT_KINDS;
+  if (client.panel.owed == 0) {
+    return 0;
+  }
+  const char *site = panelSiteName(client.clientUid);
+  const char *named = site[0] != '\0' ? site : client.clientUid;
+  // The figures that verdicts read (kPanelAlertReads[]) which are not the ones held any more: read
+  // at the first email owed that reads any.
+  uint8_t moved = 0;
+  bool settingsRead = false;
+  uint8_t told = 0;
+  for (uint8_t kind = fromKind; kind < toKind && kind < PANEL_ALERT_KINDS; ++kind) {
+    const uint8_t owed = kPanelAlertOwed[kind];
+    if ((client.panel.owed & owed) == 0) {
+      continue;
+    }
+    if (kPanelAlertReads[kind] != 0 && !settingsRead) {
+      const panelday::Settings now = panelSettingsFor(client.clientUid, client.panel);
+      const panelday::Settings held = client.panel.settings();
+      moved = (uint8_t)((now.labelW != held.labelW ? PANEL_READS_RATED : 0U) |
+                        (now.batteryAh != held.batteryAh ? PANEL_READS_CAPACITY : 0U) |
+                        (now.batteryType != held.batteryType || now.nominalV != held.nominalV ? PANEL_READS_TYPE : 0U));
+      settingsRead = true;
+    }
+    if ((kPanelAlertReads[kind] & moved) != 0) {
+      client.alertTryMillis = millis();  // it waits for the client's next day (see above)
+      continue;
+    }
+    // The id below names this server by its Notecard's device UID. While the server has none (its
+    // Notecard gave none at the start), the Notecard is asked again, and the email waits for it as
+    // one that was not sent: with a stand-in for the UID, a try after a restart that has the UID
+    // would have another id, and the bridge would send the email again.
+    const bool uidKnown = gServerUid[0] != '\0' || learnServerUid(true);
+    bool sendFailed = !uidKnown;
+    if (uidKnown) {
+      char message[panelday::VERDICT_ALERT_TEXT_MAX];
+      if (owed == panelday::OWED_DROP) {
+        panelday::describeDropAlert(client.panel, named, message, sizeof(message));
+      } else {
+        // An empty text, which sendEmailAlert() sends to nobody, only where the verdict is no
+        // longer said: then it is no longer owed either (panelday::ClientPanel::verdictStep()).
+        panelday::describeVerdictAlert(client.panel, kPanelAlertVerdict[kind], named, panelOffsetMinutes(), message,
+                                       sizeof(message));
+      }
+      // One message id for every try at this email, also after a restart: the server's UID, the
+      // email's kind, the client's UID, and the day that began what it tells of, which is in the
+      // file of panel days (ClientPanel::alertAt()). A try whose note the Notecard took, when no
+      // answer came back, leaves the email owed, and the bridge sends the next try's note only when
+      // it has not seen its id (in the 6 hours that it keeps one). With an id made anew at each try
+      // it would send the email again.
+      char messageId[sizeof(gServerUid) + sizeof(client.clientUid) + 20];
+      snprintf(messageId, sizeof(messageId), "%s-%s-%s-%u", gServerUid, kPanelAlertIdWord[kind], client.clientUid,
+               (unsigned)client.panel.alertAt(kind));
+      sendEmailAlert(kPanelAlertSubject[kind], message, nullptr, &sendFailed, messageId);
+      // sendEmailAlert() kicks the watchdog before each try at its note, and the Notecard library
+      // waits up to 30 seconds for the answer to a try. Kicked here, sent or not, so that what
+      // loop() does after this email, until it kicks again, has the watchdog's 30 seconds whole.
+      dfuKickWatchdog();
+    }
+    client.alertTryMillis = millis();
+    if (sendFailed) {
+      const bool battery = kPanelAlertSubject[kind] == kBatterySubject;
+      Serial.print(battery ? F("Battery alert for ") : F("Solar panel alert for "));
+      Serial.print(client.clientUid);
+      if (uidKnown) {
+        Serial.print(F(" not sent, trying again in "));
+      } else {
+        Serial.print(F(" waits for this server's device UID, trying again in "));
+      }
+      Serial.print(PANEL_ALERT_RETRY_MS / 60000UL);
+      Serial.println(F(" minutes"));
+      *refused = kind;
+      break;
+    }
+    client.panel.told(owed);
+    told = (uint8_t)(told | owed);
+  }
+  return told;
+}
+
+// From loop(): the panel alert emails that are owed, a client's no sooner than PANEL_ALERT_RETRY_MS
+// after the last try of its emails (PanelClient::alertTryMillis). A daily report whose panel day
+// the server takes in as it arrives makes its client's emails due at once (notePanelDay()): they
+// go out at the first pass after the report is handled, in the turn's order, unless a refusal
+// holds the passes back. The time of another client's try has no say in when an email is due, but
+// a refusal holds them all: the emails that are due are tried in turn until one of them cannot be
+// sent, and then no pass follows for PANEL_ALERT_RETRY_MS (gPanelAlertRefused), also for an email
+// that falls due in that time.
+// The turn goes by emails, not by clients: the next pass begins with the email after the one
+// refused (gPanelAlertFirst, gPanelAlertFirstKind), which is the client's next kind, or else the
+// next client's first, and goes round to the emails before it, so that it ends with the refused
+// email and its client's emails before it. A client whose emails are not due is passed over: in a
+// pass, only a refusal moves the turn. So an email that cannot be sent while the others can (a
+// longer one that needs more memory than there is, say) does not keep them from going out, and
+// each email that is owed and due gets a try within as many passes as there are emails owed while
+// it waits, counting any that becomes owed meanwhile: a pass that does not reach it ends at the
+// refusal of an email before it, and the next pass begins after that one. (A turn that went on to
+// the client after the one refused, as it did when a client could owe one email only, would hold
+// a client's later emails back a round of the clients for each of its emails before them.)
+// What is owed is in the file of panel days, so this also sends, no sooner than
+// PANEL_ALERT_RETRY_MS after a start, an alert that a restart cut off. Not while the server is
+// paused or its Notecard is known not to answer: the alert stays owed, and goes out once that is
+// over. And not while the file of panel days is still to be taken up: a day that waits for it may
+// be the one that ends what the alert would say, and then there is nothing to say any more. Nor an
+// email that waits for its client's next day, as a figure of the settings that its verdict reads
+// has changed since the days were judged (sendOwedPanelAlerts()): it is passed over as one that is
+// not due, so it holds back neither its client's other emails nor the other clients', and moves
+// no turn.
+static void retryOwedPanelAlerts() {
+  // The pause after a refused pass is over PANEL_ALERT_RETRY_MS after the refusal, also where the
+  // passes are held back below in that time: its flag is cleared then, so that it holds nothing
+  // back when millis() comes round to the refusal's time again, 49.7 days on.
+  if (gPanelAlertRefused) {
+    if ((millis() - gPanelAlertRefusedMillis) < PANEL_ALERT_RETRY_MS) {
+      return;
+    }
+    gPanelAlertRefused = false;
+  }
+  if (gPaused || !gNotecardAvailable || !gPanelDaysTaken) {
+    return;
+  }
+  const uint8_t count = gPanelClientCount;
+  if (count == 0) {
+    return;
+  }
+  // The turn. One past the end of the table is the first client's first email.
+  const uint8_t first = (uint8_t)(gPanelAlertFirst % count);
+  const uint8_t firstKind = gPanelAlertFirst < count ? gPanelAlertFirstKind : (uint8_t)0;
+  // The client that the pass begins with comes again at its end, with its emails before the turn.
+  // Whether they are due is taken before its first try in the pass, which sets its time.
+  const bool firstDue = (millis() - gPanelClients[first].alertTryMillis) >= PANEL_ALERT_RETRY_MS;
+  bool told = false;
+  for (uint8_t n = 0; n <= count; ++n) {
+    const uint8_t i = (uint8_t)((first + n) % count);
+    PanelClient &held = gPanelClients[i];
+    const uint8_t fromKind = n == 0 ? firstKind : (uint8_t)0;
+    const uint8_t toKind = n == count ? firstKind : (uint8_t)PANEL_ALERT_KINDS;
+    const bool due = i == first ? firstDue : (millis() - held.alertTryMillis) >= PANEL_ALERT_RETRY_MS;
+    // Nothing owed, or tried less than PANEL_ALERT_RETRY_MS ago: passed over, and the turn stays
+    // where it is.
+    if (fromKind >= toKind || held.panel.owed == 0 || !due) {
+      continue;
+    }
+    uint8_t refused = PANEL_ALERT_KINDS;
+    if (sendOwedPanelAlerts(held, fromKind, toKind, &refused) != 0) {
+      told = true;
+    }
+    if (refused < PANEL_ALERT_KINDS) {
+      // Not sent. The next emails would most often fare no better now, and each try holds loop()
+      // for as long as the Notecard takes to refuse twice: the rest wait for the next pass,
+      // PANEL_ALERT_RETRY_MS on, which begins with the email after this one (one past the end of
+      // the table, where this is the last kind of the last client: see gPanelAlertFirst).
+      if (refused + 1U < PANEL_ALERT_KINDS) {
+        gPanelAlertFirst = i;
+        gPanelAlertFirstKind = (uint8_t)(refused + 1U);
+      } else {
+        gPanelAlertFirst = (uint8_t)(i + 1);
+        gPanelAlertFirstKind = 0;
+      }
+      gPanelAlertRefused = true;
+      gPanelAlertRefusedMillis = millis();
+      break;
+    }
+  }
+  if (told) {
+    gPanelDaysDirty = true;
+    savePanelDaysIfDirty(true);
+  }
+}
+
+// A client's solar alarm about its panel: "panel_dark" (no steady sun for 26 hours of polls, and
+// again every 24 hours while that lasts) or "panel_ok" (the sun is back). True when the note is
+// one that this server reads, with what it says in *alert, for the text message. What it says of
+// the alarm (on, with the hours without steady sun, or off) is kept with the client's panel
+// days, once the file of those is taken up: until then it waits for the file
+// (holdPanelArrival()). The text message does not wait.
+static bool notePanelAlarm(const char *clientUid, JsonDocument &doc, double epoch, panelday::Alert *alert) {
+  if (!panelday::isPanelAlert(doc["alert"] | "")) {
+    return false;
+  }
+  if (!panelday::readAlert(doc.as<JsonObjectConst>(), alert)) {
+    Serial.print(F("Solar panel alarm from "));
+    Serial.print(clientUid);
+    Serial.println(F(" is not in a layout this server reads"));
+    return false;
+  }
+  char line[160];
+  if (alert->dark && alert->voltsRead) {
+    snprintf(line, sizeof(line), "Solar panel of %s: no steady sun for %u h (it read %.1f V at most)", clientUid,
+             (unsigned)alert->hours, (double)alert->panelMaxV);
+  } else if (alert->dark) {
+    // No poll of the alarm's day read the panel's voltage: the note has no highest.
+    snprintf(line, sizeof(line), "Solar panel of %s: no steady sun for %u h (its voltage was not read)", clientUid,
+             (unsigned)alert->hours);
+  } else {
+    snprintf(line, sizeof(line), "Solar panel of %s: sun again after %u h", clientUid, (unsigned)alert->hours);
+  }
+  Serial.println(line);
+  addServerSerialLog(line, alert->dark ? "warn" : "info", "panel");
+  // The alarm's own time orders it against the daily reports, which say the same of the alarm.
+  const uint32_t at = panelday::noteTime(doc["t"] | 0.0, epoch, currentEpoch());
+  const uint16_t hours = alert->dark ? (alert->hours > 0 ? alert->hours : (uint16_t)1) : (uint16_t)0;
+  panelday::DayMark said;
+  memset(&said, 0, sizeof(said));
+  said.end = at;
+  panelday::Arrival arrival;
+  if (at == 0 || !panelday::arrivalOf(clientUid, panelday::ARRIVAL_SAID, said, hours, &arrival)) {
+    return true;  // no time to order it by, or no id to keep it under
+  }
+  if (!gPanelDaysTaken) {
+    holdPanelArrival(arrival);
+  } else if (takePanelArrival(arrival)) {
+    gPanelDaysDirty = true;
+    savePanelDaysIfDirty(true);
+  }
+  return true;
+}
+
+// Whether the client said otherwise of its panel alarm after `at` (UTC seconds), as far as the
+// server knows: its panel holds what the client said at a later time, in a daily report or an
+// alarm note, and that has the alarm off where `dark` is set, or on where it is not. After
+// notePanelAlarm() has taken an alarm note of the time `at`, so for one that came late: the panel
+// passed it over (ClientPanel::say()) for the later word. While the file of panel days is still
+// to be taken up, the panel is the one that settlePanelDays() would make of the lines read so far
+// and what waits of the client, the note itself last: what the lines not read yet hold is not
+// known then.
+static bool panelSaidOtherwiseSince(const char *clientUid, uint32_t at, bool dark) {
+  panelday::ClientPanel panel;
+  const PanelClient *held = findPanelClient(clientUid);
+  if (held) {
+    panel = held->panel;
+  } else {
+    memset(&panel, 0, sizeof(panel));
+  }
+  for (uint8_t i = 0; i < gPanelWaiting.size(); ++i) {  // none once the file is taken up
+    const panelday::Arrival &arrival = gPanelWaiting.at(i);
+    if (strcmp(arrival.uid, clientUid) != 0) {
+      continue;
+    }
+    if (arrival.kind == panelday::ARRIVAL_GONE) {
+      memset(&panel, 0, sizeof(panel));  // removed: what came after begins a panel anew
+    } else {
+      uint16_t changes = 0;
+      // What was said does not depend on the settings that the days are judged against.
+      panelday::takeArrival(arrival, &panel, &changes, panel.settings());
+    }
+  }
+  return panel.saidAt > at && (panel.darkHours > 0) != dark;
+}
+
+// The solar panel of a client in the client list ("pan"), from which the site page draws its
+// badge: no steady sun (the client's alarm), a day without sun, dropping out, weak, too small for
+// its site, a battery of few days of backup, a panel that barely keeps up with the site's use, a
+// battery too big for the panel, shaded for part of the day or OK, with the newest day's figures,
+// what is said of the panel and its battery in words (the shaded hours on the server's clock),
+// and the battery's capacity, the site's use and the days of it that the battery lasts where they
+// are known (panelday::writeStatus()).
+// The badge gives those words where the daily email's line does (panelday::describeAttention()):
+// beside a dropping out and with the statuses of the profiles and the battery, not beside the
+// alarm or a day without sun. It gives them for an OK panel too, where they can only be the quiet
+// note of a battery on the big side, which the daily email leaves out. In the badges of those
+// statuses and of an OK panel, with words or without, it adds the site's use, with the days of it
+// that the battery lasts where the server gives them (with the battery's capacity, when the
+// backup judges that use), or says that the use is not measured where it has the capacity alone;
+// but not after the words of a battery of few days of backup. Those give the use and the days
+// while the backup judges the use; while days cut short at the low voltage disconnect hold it
+// alone, they give neither, and nor does the badge: with the capacity, which the person knows, the
+// use of those days would give days of backup that the warning does not judge, and that may say
+// the opposite of it. Nor does it say that the use is not measured beside a panel that barely
+// keeps up, which is said with a use: without one, a week at the disconnect that shows nothing of
+// the use holds it, and the badge gives its words alone, as its emails and the daily email do
+// (panelday::useOf()); no status key tells of that hold, which would be a sentence that no other
+// place gives. Then it adds the best half hour against the rated power when it has both (a weak
+// panel's words have them already; where no working day gave the best they give no figure, only
+// its share of the rated power, and there is no best half hour to add).
+// Nothing for a client whose panel the server has heard nothing of.
+static void addPanelStatus(JsonObject clientObj, const char *clientUid) {
+  const PanelClient *held = findPanelClient(clientUid);
+  if (held && !panelday::empty(held->panel)) {
+    panelday::writeStatus(held->panel, clientObj["pan"].to<JsonObject>(), panelOffsetMinutes());
+  }
+}
+
+// A client's panel estimate in the client list ("pe", panelday::writeEstimateStatus()), beside its
+// badge: only where "pan" is, once the file of estimates is taken up and the client's settings are
+// read (panelday::estimateSays()). Nothing told reads it.
+static void addPanelEstimateStatus(JsonObject clientObj, const char *clientUid) {
+  if (!gPanelEstimatesTaken || !clientObj["pan"].is<JsonObject>()) {
+    return;
+  }
+  const PanelClient *held = findPanelClient(clientUid);
+  if (held && panelday::estimateSays(held->estimate)) {
+    panelday::writeEstimateStatus(held->estimate, clientObj["pe"].to<JsonObject>());
+  }
+}
+
+// The badge (panelBadge() in SITE_CONFIG_HTML) writes seven of the header's figures out on its own,
+// as the page is a fixed string that gets only each panel's own values: in its words, a day without
+// sun had "under half an hour" of it (panelday::DARK_DAY_SUN_MIN), a day not judged was covered by
+// "under 20 hours" of readings (panelday::JUDGED_SEEN_MIN), the best half hour of the profiles is a
+// power the panel gave "for half an hour" (panelday::SLOT_SEC), and the site's use is measured with
+// "readings on 3 days of the last week" (panelday::USE_DAYS of the days that ended within
+// panelday::SMALL_WINDOW_SEC of the newest, useOf()); in its script, the badge is old once more than
+// 172800 s (48 hours) have passed without a word of the panel, and so is a badge of the newest day
+// once that day ended more than 172800 s ago, when the alarm's badge goes without that day's
+// figures (panelday::FRESH_SEC). In the words of the panel estimates, a figure is estimated once
+// it rests on 3 days ("that takes 3 clear days", "that takes 3 days on which the battery fills":
+// panelday::ESTIMATE_PANEL_DAYS). It also reads three bits of "vd": with 1 set (a weak panel,
+// panelday::VERDICT_WEAK) the server's words give the best half hour against the rated power (its
+// share alone, and no "pk", where no working day gave it), and with 64 set (a battery of
+// few days of backup, panelday::VERDICT_BACKUP) they give the site's use and its days of backup
+// (and neither, and no "bk", while days cut short hold the backup alone: see addPanelStatus()),
+// and the badge does not give either again; with 32 set (a panel that barely keeps up,
+// panelday::VERDICT_MARGIN) and no "use", a week that shows nothing of the use holds it, and the
+// badge does not say that the use is not measured. This pins the ten at those values, so that a
+// change of one of them stops the build here: change the page with it, then the values below.
+// tests/host/panel_badge holds the page to the same words and edges, and the READMEs and the routes
+// tutorial give the figures too.
+static_assert(panelday::DARK_DAY_SUN_MIN == 30 && panelday::JUDGED_SEEN_MIN == 20 * 60 &&
+                  panelday::FRESH_SEC == 172800UL && panelday::SLOT_SEC == 1800UL && panelday::VERDICT_WEAK == 1 &&
+                  panelday::USE_DAYS == 3 && panelday::SMALL_WINDOW_SEC == 156UL * 3600UL &&
+                  panelday::VERDICT_BACKUP == 64 && panelday::VERDICT_MARGIN == 32 &&
+                  panelday::ESTIMATE_PANEL_DAYS == 3,
+              "the site page's panel badge (panelBadge()) writes these figures out: change it with them");
+
+// The solar panels of the clients in the client list (sendClientDataJson()), each by
+// addPanelStatus(): of every client in it, also one that has a configuration and no sensor
+// record (a client set up without monitors, or one whose records the server pruned), whose card
+// would otherwise show no badge while its panel alarm is on.
+//
+// Called last of all, once the list is known to be whole, because the badges must not cost the
+// list: a document that ran out of memory is answered with an error, and the dashboard and the
+// site page would then show no client at all. When the memory gives out in here, the badges are
+// all taken out again and the list goes without them. The panel estimates ("pe",
+// addPanelEstimateStatus()) follow in a second pass, once every badge is in: when the memory gives
+// out in that pass, only the estimates are taken out again, and the badges stay.
+static void addPanelsToClientList(JsonDocument &doc, JsonArray clientsArr) {
+  for (JsonObject clientObj : clientsArr) {
+    addPanelStatus(clientObj, clientObj["c"] | "");
+  }
+  if (doc.overflowed()) {
+    Serial.println(F("[ERROR] No memory for the solar panel badges - client list sent without them"));
+    for (JsonObject clientObj : clientsArr) {
+      clientObj.remove("pan");
+    }
+    return;
+  }
+  // The panel estimates, after every badge: they must not cost the badges either.
+  for (JsonObject clientObj : clientsArr) {
+    addPanelEstimateStatus(clientObj, clientObj["c"] | "");
+  }
+  if (doc.overflowed()) {
+    Serial.println(F("[ERROR] No memory for the panel estimates - client list sent without them"));
+    for (JsonObject clientObj : clientsArr) {
+      clientObj.remove("pe");
+    }
+  }
+}
+
+// The solar panels that need a look, for the daily email: {client, site, text} for each client
+// whose panel or battery needs one (panelday::describeAttention(), with the shaded hours on the
+// server's clock; a battery on the big side, the quiet note, is not one) by what the server has
+// of it from the last two days (panelday::fresh()): its alarm, while that is on and the client
+// said so in that time, or else its newest day, when that day ended in that time. An alarm note
+// that came after the day does not make the day recent. (That a client went quiet is the
+// stale-client check's to report.) Nothing is added when none does. A text takes up to 581
+// characters (panelday::ATTENTION_TEXT_MAX), so the lines of MAX_CLIENT_METADATA clients can take
+// most of the email's MAX_EMAIL_BUFFER: the email goes out without them where they do not fit
+// (sendDailyEmail()).
+static void addPanelsToDailyEmail(JsonDocument &doc, double now) {
+  JsonArray panels;
+  const int offsetMin = panelOffsetMinutes();
+  for (uint8_t i = 0; i < gPanelClientCount; ++i) {
+    const PanelClient &held = gPanelClients[i];
+    if (panelday::empty(held.panel) || !panelday::fresh(held.panel, now)) {
+      continue;
+    }
+    char text[panelday::ATTENTION_TEXT_MAX];
+    if (!panelday::describeAttention(held.panel, text, sizeof(text), offsetMin)) {
+      continue;
+    }
+    if (panels.isNull()) {
+      panels = doc["panels"].to<JsonArray>();
+    }
+    JsonObject obj = panels.add<JsonObject>();
+    obj["client"] = held.clientUid;
+    const char *site = panelSiteName(held.clientUid);
+    if (site[0] != '\0') {
+      obj["site"] = site;
+    }
+    obj["text"] = text;
+  }
+}
+
+// The file of panel days: a line for each client that has any (panelday::writeClientLine()).
+// True once the file holds them all.
+static bool savePanelDays() {
+#ifdef FILESYSTEM_AVAILABLE
+  #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
+    if (!mbedFS) {
+      return false;
+    }
+    uint8_t clients = 0;
+    for (uint8_t i = 0; i < gPanelClientCount; ++i) {
+      if (!panelday::empty(gPanelClients[i].panel)) {
+        ++clients;
+      }
+    }
+    // With no panel left the file is written all the same, with nothing in it: the last one was
+    // removed, and its line must go. (Nothing marks the file for writing on a server that never
+    // had a panel.) Whether a file is there is not asked first: an open that fails need not
+    // mean that there is none, and a file left as it is would bring the panel back at the next
+    // start, with an alert it still owed.
+    // CLIENT_LINE_MAX for each client holds its line (1,655 characters at the most with the
+    // newline, and one more for a line read with a usual sun over 1,440 minutes): for
+    // MAX_CLIENT_METADATA clients 33,281 bytes, while the file is written.
+    const size_t size = (size_t)clients * panelday::CLIENT_LINE_MAX + 1;
+    char *buf = (char *)malloc(size);
+    if (!buf) {
+      Serial.println(F("ERROR: Cannot allocate panel day save buffer"));
+      return false;
+    }
+    size_t len = 0;
+    bool whole = true;
+    for (uint8_t i = 0; i < gPanelClientCount; ++i) {
+      const PanelClient &held = gPanelClients[i];
+      if (panelday::empty(held.panel)) {
+        continue;
+      }
+      const size_t written = panelday::writeClientLine(held.clientUid, held.panel, buf + len, size - len);
+      if (written == 0) {
+        // Out of memory for its JSON: CLIENT_LINE_MAX has room for the longest line.
+        Serial.print(F("ERROR: Panel days of "));
+        Serial.print(held.clientUid);
+        Serial.println(F(" could not be written"));
+        whole = false;
+        continue;
+      }
+      len += written;
+    }
+    // A file without a client's days would lose them at a start: the old file stays until a
+    // write holds them all.
+    if (!whole) {
+      free(buf);
+      return false;
+    }
+    // Not over a file that is there and was not read, or is damaged: storeMaySave() moves it
+    // aside first (kServerStores), and says so when it cannot.
+    if (!storeMaySave(STORE_PANEL_DAYS)) {
+      free(buf);
+      return false;
+    }
+    const bool written = posix_write_file("/fs" PANEL_DAYS_PATH, buf, len);
+    free(buf);
+    if (written) {
+      gStored[STORE_PANEL_DAYS] = TANKALARM_STORED_READ;  // the file is what memory holds
+    }
+    return written;
+  #endif
+#endif
+  return true;  // no file system in this build: nothing to keep them in
+}
+
+// Writes the file of panel days when a day was taken, a client said something new of its panel
+// alarm, or a client with days was removed since the last write that worked: at once when
+// `force` is set, and otherwise (from loop()) every PANEL_DAYS_RETRY_MS after a write that
+// failed. The note of a daily report is deleted once it has been handled, so until a write works
+// its day is in RAM only.
+//
+// Not while the file is still to be taken up (loadPanelDays()): the table may then lack what the
+// file holds, and a file written from it would be without every client's days from before the
+// start, and without the alerts that were still owed. What changed stays to be written.
+static void savePanelDaysIfDirty(bool force) {
+  if (!gPanelDaysDirty || !gPanelDaysTaken) {
+    return;
+  }
+  const unsigned long nowMs = millis();
+  if (!force && (nowMs - gPanelDaysTryMillis) < PANEL_DAYS_RETRY_MS) {
+    return;
+  }
+  gPanelDaysTryMillis = nowMs;
+  if (savePanelDays()) {
+    gPanelDaysDirty = false;
+  } else {
+    Serial.print(F("ERROR: Panel days not saved, trying again in "));
+    Serial.print(PANEL_DAYS_RETRY_MS / 60000UL);
+    Serial.println(F(" minutes"));
+  }
+}
+
+// One try at taking up the file of panel days: each of its lines into gPanelClients[], a line
+// at a time (panelday::readClientLines()). Answers what it found (kServerStores):
+//   NONE     there is no file to take lines from, nor its .tmp (or there is no storage)
+//   READ     the file was read whole: every line that is one is in the table
+//   DAMAGED  it was read whole, and no line of it is a client's panel (a line that reads but whose
+//            id is not a client's is none either)
+//   UNREAD   the file is there and could not be read whole, for a reason that may pass: it did
+//            not open, there was no memory for the line or for a line's JSON, or the reading
+//            stopped on an error. What was read is in the table then, the rest is still in the
+//            file, and loadPanelDays() tries again.
+// NONE, READ and DAMAGED settle the file; UNREAD does not.
+//
+// Until the file is settled the table holds nothing but its lines: what arrives meanwhile waits
+// (holdPanelArrival()), and so does a client's removal. So a line whose client has an entry is
+// one that an earlier try took up, and it is passed over. When the table is full, which takes a
+// file with more lines than the table holds (one from a build with a larger table), a line gets
+// an entry only when its panel was heard of later than the stalest in the table, or at the same
+// time and has the higher id (findOrCreatePanelClient()).
+static TankAlarmStored readPanelDays() {
+#ifdef FILESYSTEM_AVAILABLE
+  #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
+    if (!mbedFS) {
+      return TANKALARM_STORED_NONE;  // nothing is kept, and savePanelDays() writes nothing
+    }
+    // The file, or its .tmp when that is its only copy, after a look into the folder
+    // (tankalarm_posix_fopen_stored()): a "not there" right after a call that failed can be
+    // the folder as it was, and would let the next save write over the file.
+    FILE *fp = tankalarm_posix_fopen_stored("/fs" PANEL_DAYS_PATH, "r");
+    if (!fp) {
+      if (errno == ENOENT) {
+        return TANKALARM_STORED_NONE;  // no panel has reported yet
+      }
+      // It is there and did not open, or the looks and the open do not agree, or the look failed
+      // and nothing was opened: whether it holds days cannot be told.
+      posix_log_error("fopen", "/fs" PANEL_DAYS_PATH);
+      Serial.println(F("ERROR: Panel days file did not open, or could not be looked for"));
+      return TANKALARM_STORED_UNREAD;
+    }
+    char *line = (char *)malloc(panelday::CLIENT_LINE_MAX + 1);
+    if (!line) {
+      fclose(fp);
+      Serial.println(F("ERROR: Cannot allocate panel day load buffer"));
+      return TANKALARM_STORED_UNREAD;
+    }
+    uint8_t taken = 0;
+    unsigned lines = 0;   // lines that are a client's panel, taken up now or before
+    unsigned notIds = 0;  // lines that read, but whose id is not a client's
+    bool whole = false;
+    unsigned refused = panelday::readClientLines(
+        fp, line, panelday::CLIENT_LINE_MAX + 1,
+        [&taken, &lines, &notIds](const char *uid, const panelday::ClientPanel &kept) {
+          // A line whose id is not a client's (isValidClientUid()) is no client's panel, as one
+          // that does not read is not: it is counted with those, so that a file of such lines
+          // alone is DAMAGED, kept as .bad, and not READ and written over.
+          if (!isValidClientUid(uid)) {
+            ++notIds;
+            return;
+          }
+          ++lines;
+          if (findPanelClient(uid)) {
+            return;  // taken up by an earlier try
+          }
+          PanelClient *held = findOrCreatePanelClient(uid, 0, &kept);
+          if (!held) {
+            return;  // older than all a full table holds
+          }
+          held->panel = kept;
+          ++taken;
+        },
+        &whole);
+    refused += notIds;
+    fclose(fp);
+    free(line);
+    Serial.print(F("Panel days taken up for clients: "));
+    Serial.println(taken);
+    if (refused > 0) {
+      Serial.print(F("WARNING: Panel day lines not read: "));
+      Serial.println(refused);
+    }
+    if (!whole) {
+      Serial.println(F("ERROR: Panel days file not read whole (a read error, or no memory for a line)"));
+      return TANKALARM_STORED_UNREAD;
+    }
+    if (lines == 0 && refused > 0) {
+      return TANKALARM_STORED_DAMAGED;  // moved aside as .bad by the first save
+    }
+    return TANKALARM_STORED_READ;
+  #endif
+#endif
+  return TANKALARM_STORED_NONE;  // no file system in this build: nothing to take up
+}
+
+// The file of panel days is settled: taken up, or given up. What arrived meanwhile and waits is
+// taken now, in the order it arrived: a day or an alarm by takePanelArrival(), and the removal
+// of a client by removePanelClient(). The table then holds the panels, each with the days and
+// the alarm, that it would hold had the server read these lines at its start and taken each
+// arrival and each removal as it came, and from here on the file is written again. (The lines
+// of the table and of the file may be in another order, after a file that was read in more than
+// one try.) That is so while no more waited than gPanelWaiting holds. With more, the oldest
+// gave way and are missing from the table, which then shows a panel whose last report was among
+// them as heard of longer ago than it was. So from then on no panel of a full table gives way
+// (takePanelArrival()) to a day that ends within FRESH_SEC of what the server had heard by now:
+// a day that waited, or one that arrives in the two days after. A day that ends later than
+// that is more than two days after anything that was dropped, so the two days' test
+// (panelday::givesWayTo()) gives what it would give with nothing dropped. Which of several
+// panels that are quiet so gives way can still differ: the one heard of longest ago by the
+// table goes, and the table lacks the dropped reports until their clients report again. A
+// panel whose client was away for a day or two after a report of it was dropped can so give
+// way where a panel that is gone for good would have, and its own late reports that end
+// within those two days take no place back. (gPanelDaysLackUntil is in RAM only: a restart in
+// those two days forgets it, and the table that is read from the file still lacks those
+// reports.)
+//
+// The alert emails are not what they would have been: that server sends one after the report
+// of the day that begins a dropping out. Here retryOwedPanelAlerts() sends them once all that
+// waited is taken, for the panels that owe one then, with the panel as it is then. A dropping out
+// that began and ended among the days that waited is not told, and an alert that the file still
+// owed is not sent when a day that waited ended its dropping out.
+//
+// The file of panel estimates is taken up first (loadPanelEstimates()), before what waited, so
+// that the days that waited fold onto the estimates it holds, and a removal that waited takes
+// its client's estimate with it: the client's line goes with its entry (removePanelClient()),
+// or, where the client has none, is dropped as the file is read, its settings gone
+// (readPanelEstimates()). Either asks for the file's write, which loop() makes. Where that read
+// fails, the removal marks the client, and the read that takes the file up later drops its line
+// (gPanelEstimatesGone).
+static void settlePanelDays() {
+  gPanelDaysTaken = true;
+  loadPanelEstimates();
+  const uint8_t waiting = gPanelWaiting.size();
+  if (gPanelWaiting.dropped() > 0) {
+    // What was dropped had ended by now, as far as a client's clock may be ahead
+    // (panelday::noteTime()), or by the newest of what still waits, should the server's clock
+    // not be set or not be a time. (A removal that waits has no time: 0.)
+    const double now = currentEpoch();
+    double heardBy = panelday::isTime(now) ? now + panelday::CLOCK_AHEAD_SEC : 0.0;
+    for (uint8_t i = 0; i < waiting; ++i) {
+      if ((double)gPanelWaiting.at(i).day.end > heardBy) {
+        heardBy = (double)gPanelWaiting.at(i).day.end;
+      }
+    }
+    gPanelDaysLackUntil = panelday::addCapped((uint32_t)heardBy, panelday::FRESH_SEC);
+  }
+  for (uint8_t i = 0; i < waiting; ++i) {
+    const panelday::Arrival &arrival = gPanelWaiting.at(i);
+    if (arrival.kind == panelday::ARRIVAL_GONE) {
+      removePanelClient(arrival.uid);  // which marks the file for writing when an entry went
+    } else if (takePanelArrival(arrival) != nullptr) {
+      gPanelDaysDirty = true;
+    }
+  }
+  if (waiting > 0) {
+    Serial.print(F("Panel days, alarms and removals that waited for the file, now taken: "));
+    Serial.println(waiting);
+  }
+  gPanelWaiting.clear();
+}
+
+// Takes up the file of panel days, at the start. When the file is there and could not be read
+// whole (readPanelDays()), it is left as it is and not written (savePanelDaysIfDirty()), and
+// loop() tries again every PANEL_DAYS_RETRY_MS (retryPanelDaysLoad()). Days and alarms that
+// arrive meanwhile wait in RAM (holdPanelArrival()), and are taken once the file is settled, in
+// the order they arrived. After PANEL_DAYS_LOAD_TRIES tries the file is given up, or one that
+// never reads whole would keep every new day waiting for good: what was read of it and what
+// arrived since is then all there is. The file stays unread (STORE_PANEL_DAYS), so the next
+// write moves it aside to .unread and starts a new one (storeMaySave()); a damaged file goes
+// aside to .bad the same way. Each try's finding is taken down by storeNoteLoad().
+static void loadPanelDays() {
+  if (gPanelDaysTaken) {
+    return;
+  }
+  gPanelDaysLoadMillis = millis();
+  const TankAlarmStored found = readPanelDays();
+  storeNoteLoad(STORE_PANEL_DAYS, found);
+  if (found != TANKALARM_STORED_UNREAD) {
+    settlePanelDays();
+    return;
+  }
+  ++gPanelDaysLoadTries;
+  if (gPanelDaysLoadTries >= PANEL_DAYS_LOAD_TRIES) {
+    Serial.println(F("ERROR: Panel days file given up: the days it holds that could not be read are lost"));
+    addServerSerialLog("Panel days file could not be read, given up", "error", "panel");
+    settlePanelDays();
+    return;
+  }
+  if (gPanelDaysLoadTries == 1) {
+    addServerSerialLog("Panel days file not read whole, trying again", "warn", "panel");
+  }
+  Serial.print(F("WARNING: Panel days file kept as it is, trying again in "));
+  Serial.print(PANEL_DAYS_RETRY_MS / 60000UL);
+  Serial.println(F(" minutes"));
+}
+
+// From loop(): the next try at a file of panel days that is still to be taken up.
+static void retryPanelDaysLoad() {
+  if (gPanelDaysTaken || (millis() - gPanelDaysLoadMillis) < PANEL_DAYS_RETRY_MS) {
+    return;
+  }
+  loadPanelDays();
+}
+
+// Folds the client's kept days into its estimate (panelday::foldPanel()): not before the file of
+// estimates is taken up (settlePanelEstimates() catches up then). A record that holds a count of
+// panels and whose settings were not read since the start or the last restore (known 0) has them
+// read first (notePanelEstimateInputs()), so that a count changed since the file was written
+// clears the record before the new panels' days fold into it. A record without a count is folded
+// without that read: no settings can clear it (panelday::estimateOtherPanels()), and nothing else
+// they give changes a fold, so loop()'s pass reads them after (notePanelEstimateInputsDue()).
+// Where the read cannot be made now (no memory, or the saved client settings unread) the record is
+// not folded: its days wait in the strip (lastEnd does not move), and loop()'s pass is paused as
+// when its own read cannot be made, and reads the settings and folds those days PANEL_DAYS_RETRY_MS
+// later, or once the saved settings read. A save of the settings in that pause
+// reads them first: with another count of panels the days that waited are passed over, as the old
+// panels' (notePanelEstimateConfig()), and with the same count they fold with the client's next
+// day.
+static void foldPanelEstimates(PanelClient &held) {
+  if (!gPanelEstimatesTaken) {
+    return;
+  }
+  if (held.estimate.known == 0 && held.estimate.count != 0 && !notePanelEstimateInputs(held)) {
+    gPanelEstimateInputsRefused = true;
+    gPanelEstimateInputsRefusedMillis = millis();
+    return;
+  }
+  if (panelday::foldPanel(held.panel.strip, &held.estimate)) {
+    gPanelEstimatesDirty = true;
+  }
+}
+
+// The client's settings for its estimate, from its config snapshot. False when they cannot be read
+// now (try again later): there was no memory, or the saved client settings are there and were not
+// read (STORE_CLIENT_CONFIGS, tried again once a minute by serviceStoredFiles()). Memory then holds
+// none of them, and a client's are not "none": taken so, the record would count as known, and a
+// count of panels that they change (a restore's whose reload of them failed) would never clear it.
+// With no snapshot, an empty one, or one that does not read as a JSON object, the record keeps what
+// it had and counts as known. Another count of panels clears the
+// record (panelday::noteEstimateInputs()), and where it has a lastEnd (a day folded, or a save of
+// another count that moved it on) that clear asks for a write soon (a save of the settings writes
+// its clear at once, notePanelEstimateConfig()); no other change asks for one before the daily
+// write. Read here, the change has no time of its own: the days after lastEnd fold into the cleared
+// record, the old panels' days among them where a save's clear did not reach the file (its writes
+// failed, or the file was still to be read).
+static bool notePanelEstimateInputs(PanelClient &held) {
+  if (gStored[STORE_CLIENT_CONFIGS] == TANKALARM_STORED_UNREAD) {
+    return false;
+  }
+  const ClientConfigSnapshot *config = findClientConfigSnapshot(held.clientUid);
+  if (!config || config->payload[0] == '\0') {
+    held.estimate.known = 1;
+    return true;
+  }
+  // Only what the estimate reads out of the whole settings (panelday::estimateInputsOf()): the
+  // panel's rated power and Voc, each entered or not, the count of panels, and the battery's
+  // nominal voltage.
+  JsonDocument filter;
+  filter["solarPanel"]["watts"] = true;
+  filter["solarPanel"]["count"] = true;
+  filter["solarPanel"]["voc"] = true;
+  filter["batteryConfig"]["nominalVoltage"] = true;
+  if (filter.overflowed()) {
+    return false;
+  }
+  JsonDocument doc;
+  const DeserializationError error =
+      deserializeJson(doc, config->payload, DeserializationOption::Filter(filter));
+  if (error == DeserializationError::NoMemory || doc.overflowed()) {
+    return false;
+  }
+  // Through the filter, JSON that is not an object reads as nothing and without an error, as in
+  // panelSettingsFor().
+  if (error != DeserializationError::Ok || !doc.is<JsonObject>()) {
+    held.estimate.known = 1;
+    return true;
+  }
+  const panelday::EstimateInputs in = panelday::estimateInputsOf(doc.as<JsonVariantConst>());
+  const bool otherPanels = panelday::estimateOtherPanels(held.estimate, in);
+  if (panelday::noteEstimateInputs(&held.estimate, in) && held.estimate.lastEnd != 0) {
+    gPanelEstimatesDirty = true;
+    if (otherPanels) {
+      gPanelEstimatesSaveSoon = true;
+    }
+  }
+  return true;
+}
+
+// From loop(): each record whose settings were not read since the start or a restore, and that
+// has a lastEnd (a day folded, or a save of another count that moved it on) or days in its strip,
+// has them read, and then its days that waited fold (foldPanelEstimates(), which takes only the
+// days after lastEnd: nothing when none waited): a record without a count of panels, whose days
+// fold before the read, one whose read at a fold found no memory, and one that no day reached since
+// a restore. A pass that cannot read a record's settings (no memory, or the saved client settings
+// unread) stops, and none follows for PANEL_DAYS_RETRY_MS after it, or after such a fold.
+static void notePanelEstimateInputsDue() {
+  if (!gPanelEstimatesTaken) {
+    return;
+  }
+  if (gPanelEstimateInputsRefused) {
+    if ((millis() - gPanelEstimateInputsRefusedMillis) < PANEL_DAYS_RETRY_MS) {
+      return;
+    }
+    gPanelEstimateInputsRefused = false;
+  }
+  for (uint8_t i = 0; i < gPanelClientCount; ++i) {
+    PanelClient &held = gPanelClients[i];
+    if (held.estimate.known != 0 || (held.estimate.lastEnd == 0 && held.panel.strip.size() == 0)) {
+      continue;
+    }
+    if (!notePanelEstimateInputs(held)) {
+      gPanelEstimateInputsRefused = true;
+      gPanelEstimateInputsRefusedMillis = millis();
+      return;
+    }
+    foldPanelEstimates(held);
+  }
+}
+
+// From cacheClientConfigFromBuffer(): a client's new settings, at once. Another count of panels
+// clears the record (panelday::estimateOtherPanels(), panelday::noteEstimateInputs()), and the days
+// that hold hours before this save are the old panels': lastEnd moves on to a day past the end of
+// the half hour that the save falls in by a clock CLOCK_AHEAD_SEC ahead of the server's
+// (currentEpoch()), the save's half hour below, as a day's profile holds the SLOTS whole half hours
+// before the one its report went out in (panelday::heldHalf()) by the client's clock, which can be
+// that much ahead of the server's while the server takes the report's time (panelday::noteTime()),
+// so that none of them folds into the new record: not one whose profile holds the half hour of the
+// save by the client's clock, which the old panels gave until the save (a day past the save itself
+// would let a report a few seconds later fold with it), not the day under way at the save,
+// whose best half hour can be the old panels', nor a day that ended before it, however late its
+// report arrives (a client that was off while its panels were changed sends the reports it held
+// when it is back), nor the days that wait in the strip (a fold that found no memory for the
+// settings, foldPanelEstimates()), to whose newest day lastEnd moves where that is later (the
+// server's clock more than a day behind the client's). A day longer than the 24 hours of its
+// profile (held over to the next report, or one whose report went out late) can end past lastEnd
+// and still hold hours before the save in its highest voltage, though not in its profile: it gives
+// no Voc and is not counted as a fill day (panelday::foldPanel()), as the day before it in the
+// strip ended before the end of the save's half hour. Where lastEnd is a day past the save's half
+// hour, the cost: it is no day's end, the day under way is not counted, and nor is the day after it
+// where that one ends less than PROFILE_APART_SEC after lastEnd (the end of the save's half hour
+// less than that before the day under way ends): it raises the figures but is not counted
+// (panelday::foldPanel()'s rule for a day close after the one before it). So the first day that the
+// new record counts is the second or the third that ends after the save, and with three harvest
+// days the page shows the power after the fourth or the fifth. While the clock is not set the
+// strip's days are all it has to go by: lastEnd moves to the strip's newest day, and the day under
+// way folds into the new record and is counted, so that the page can show the power after the third
+// day that ends after the save. Fewer panels than before can take longer: their days are judged
+// against the days read (panelday::estimateKinds()), which hold the old panels' days while the
+// strip holds them, for STRIP_DAYS reports, and they ended in the two weeks up to the newest
+// (USUAL_WINDOW_SEC: the days of a client back from longer away are judged against the days since
+// alone). Their clear days are no harvest days until then, where they give under SUNNY_PERCENT of
+// the old panels' best half hour (three panels to two), and nor are their days on which the battery
+// fills fill days where they give under FILL_PERCENT of what the old panels gave at that time of
+// day at their best (two panels to one), so the Voc can wait as long as the power. A record that
+// holds no day (none folded and none in its strip: an entry from an alarm note) keeps lastEnd 0, so
+// that the file holds no line of it: its days fold into the new record whenever their reports
+// arrive, as after a first count. Where the record then has a lastEnd the clear is written at once,
+// as a removal is, so that a restart before the daily write neither brings the old figures back nor
+// folds the old panels' later days into the new record; a write that fails is tried again soon
+// (gPanelEstimatesSaveSoon). That is a write for each change of the count, an owner's action; no
+// other change of the settings asks for one before the daily write. A client whose clock is more
+// than CLOCK_AHEAD_SEC ahead folds nothing into the record: noteTime() then takes the time that
+// the report reached Notehub in place of the client's own, and notePanelDay() keeps the day
+// without its profile, which is of the client's clock, so that the day is of no kind. (Where the
+// report waited long enough on its Notecard for the server to take the client's own time, the
+// first day that folds can hold as much time before the save as the clock is ahead by more than
+// CLOCK_AHEAD_SEC: a limit.)
+static void notePanelEstimateConfig(const char *clientUid, JsonVariantConst config) {
+  if (!gPanelEstimatesTaken) {
+    // The file is still to be read: after a start, and after a restore until the restored file is
+    // read (takeUpRestoredPanelEstimates()). Its records take the settings as they are when it is
+    // taken up: at the settle's folds where they hold a count of panels (foldPanelEstimates()),
+    // and otherwise in loop()'s pass (notePanelEstimateInputsDue()). Another count saved before
+    // then keeps no time, and is not told apart from one saved while the server was off: the days
+    // after the file's record fold into the new one, the old panels' days among them (a limit, in
+    // both cases).
+    return;
+  }
+  PanelClient *held = findPanelClient(clientUid);
+  if (!held) {
+    return;
+  }
+  const panelday::EstimateInputs in = panelday::estimateInputsOf(config);
+  const bool otherPanels = panelday::estimateOtherPanels(held->estimate, in);
+  if (otherPanels && (held->estimate.lastEnd != 0 || held->panel.strip.size() > 0)) {
+    const panelday::DayMark *newest = held->panel.strip.newest();
+    if (newest != nullptr && panelday::isTime((double)newest->end) && newest->end > held->estimate.lastEnd) {
+      held->estimate.lastEnd = newest->end;
+    }
+    const double now = currentEpoch();
+    if (panelday::isTime(now)) {
+      // The end of the half hour that the save falls in by a clock CLOCK_AHEAD_SEC ahead of the
+      // server's, then a day: a report that ends later holds no half hour that began before the
+      // save, from a client whose clock is no more ahead than that (see above). The clock's
+      // fraction of a second counts: a save at 12:50:00.5 falls in the half hour of 13:00 by such a
+      // clock, which ends at 13:30.
+      const uint32_t halfEnd =
+          (uint32_t)(ceil((now + panelday::CLOCK_AHEAD_SEC) / panelday::SLOT_SEC) * panelday::SLOT_SEC);
+      const uint32_t past = halfEnd + (uint32_t)panelday::SLOTS * panelday::SLOT_SEC;
+      if (past > held->estimate.lastEnd) {
+        held->estimate.lastEnd = past;
+      }
+    }
+  }
+  if (panelday::noteEstimateInputs(&held->estimate, in) && held->estimate.lastEnd != 0) {
+    gPanelEstimatesDirty = true;
+    if (otherPanels) {
+      gPanelEstimatesSaveSoon = true;
+      savePanelEstimatesIfDue(true);
+    }
+  }
+}
+
+// The file of panel estimates: a head with the time of the save (`savedAt`), then a line for each
+// client whose estimate has a lastEnd: a day folded, or a save of another count that moved it on
+// (panelday::writeEstimateLine()). True once the file holds them all.
+static bool savePanelEstimates(uint32_t savedAt) {
+#ifdef FILESYSTEM_AVAILABLE
+  #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
+    if (!mbedFS) {
+      return false;
+    }
+    uint8_t records = 0;
+    for (uint8_t i = 0; i < gPanelClientCount; ++i) {
+      if (gPanelClients[i].estimate.lastEnd != 0) {
+        ++records;
+      }
+    }
+    // With no record left the head is written alone: the last one was removed, and its line must
+    // go. ESTIMATE_LINE_FIXED + CLIENT_ID_MAX for each record holds its line at the widest figures
+    // with the longest id (128 bytes with the newline): with the head, for MAX_CLIENT_METADATA
+    // records 2,584 bytes, while the file is written.
+    const size_t size = panelday::ESTIMATE_HEAD_MAX +
+                        (size_t)records * (panelday::ESTIMATE_LINE_FIXED + panelday::CLIENT_ID_MAX) + 1;
+    char *buf = (char *)malloc(size);
+    if (!buf) {
+      Serial.println(F("ERROR: Cannot allocate panel estimates save buffer"));
+      return false;
+    }
+    size_t len = panelday::writeEstimateHead(savedAt, buf, size);
+    bool whole = len > 0;
+    for (uint8_t i = 0; i < gPanelClientCount; ++i) {
+      const PanelClient &held = gPanelClients[i];
+      if (held.estimate.lastEnd == 0) {
+        continue;
+      }
+      const size_t written = panelday::writeEstimateLine(held.clientUid, held.estimate, buf + len, size - len);
+      if (written == 0) {
+        Serial.print(F("ERROR: Panel estimates of "));
+        Serial.print(held.clientUid);
+        Serial.println(F(" could not be written"));
+        whole = false;
+        continue;
+      }
+      len += written;
+    }
+    // A file without a client's record would lose its history at a start: the old file stays
+    // until a write holds them all.
+    if (!whole) {
+      free(buf);
+      return false;
+    }
+    // Not over a file that is there and was not read, or is damaged: storeMaySave() moves it
+    // aside first (kServerStores), and says so when it cannot.
+    if (!storeMaySave(STORE_PANEL_ESTIMATES)) {
+      free(buf);
+      return false;
+    }
+    const bool written = posix_write_file("/fs" PANEL_ESTIMATES_PATH, buf, len);
+    free(buf);
+    if (written) {
+      gStored[STORE_PANEL_ESTIMATES] = TANKALARM_STORED_READ;  // the file is what memory holds
+    }
+    return written;
+  #endif
+#endif
+  return true;  // no file system in this build: nothing to keep them in
+}
+
+// Writes the file of panel estimates when a record changed: at once when `force` is set (removal,
+// another count of panels in a save of the settings, before a firmware update, the FTP backup, a
+// restore), and otherwise from loop() once a day by the file's own head time
+// (panelday::estimateSaveDue()), or sooner after a write that failed or when a removal, a restore
+// or a change of the number of panels asked for one (gPanelEstimatesSaveSoon), never sooner than
+// PANEL_DAYS_RETRY_MS after the last try. Nothing before the file is taken up
+// (loadPanelEstimates()).
+static void savePanelEstimatesIfDue(bool force) {
+  if (!gPanelEstimatesDirty || !gPanelEstimatesTaken) {
+    return;
+  }
+  const unsigned long nowMs = millis();
+  const double now = currentEpoch();
+  if (!force) {
+    if ((nowMs - gPanelEstimatesTryMillis) < PANEL_DAYS_RETRY_MS) {
+      return;
+    }
+    if (!gPanelEstimatesFailed && !gPanelEstimatesSaveSoon &&
+        !panelday::estimateSaveDue(gPanelEstimatesFileT, now)) {
+      return;
+    }
+  }
+  gPanelEstimatesTryMillis = nowMs;
+  // The head's time: the clock's, or while it is not set the file's own, so that the next timed
+  // write is not brought forward.
+  const uint32_t savedAt = panelday::isTime(now) ? (uint32_t)now : gPanelEstimatesFileT;
+  if (savePanelEstimates(savedAt)) {
+    gPanelEstimatesDirty = false;
+    gPanelEstimatesFailed = false;
+    gPanelEstimatesSaveSoon = false;
+    gPanelEstimatesFileT = savedAt;
+  } else {
+    gPanelEstimatesFailed = true;
+    Serial.print(F("ERROR: Panel estimates not saved, trying again in "));
+    Serial.print(PANEL_DAYS_RETRY_MS / 60000UL);
+    Serial.println(F(" minutes"));
+  }
+}
+
+// One try at taking up the file of panel estimates, as readPanelDays() takes up the panel days.
+// A line is taken only for a client that has an entry in the table, or one that the server holds
+// settings of while the table has room; a client's line is merged with what RAM holds of it
+// (panelday::mergeEstimate()). The line of a client removed while the file waited
+// (gPanelEstimatesGone) is dropped, whatever the table holds of the client by then, and so is that
+// of a client without an entry and without settings, as a client removed before the start is
+// (removeClientData() deletes its settings at once): either asks for a write soon
+// (gPanelEstimatesSaveSoon), which leaves the line out. (No read is made while the saved settings
+// are unread, when memory holds none of them: loadPanelEstimates() waits.) Answers what it found
+// (kServerStores), as readPanelDays() does: NONE (no file, nor its .tmp), READ (read whole),
+// DAMAGED (read whole, and no line of it is a client's estimate: a head of another version, say,
+// or lines that read but whose ids are not clients') or UNREAD (there, and not read whole, for a
+// reason that may pass). NONE, READ and DAMAGED settle the file; UNREAD does not.
+static TankAlarmStored readPanelEstimates() {
+#ifdef FILESYSTEM_AVAILABLE
+  #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
+    if (!mbedFS) {
+      return TANKALARM_STORED_NONE;  // nothing is kept, and savePanelEstimates() writes nothing
+    }
+    // The file, or its .tmp when that is its only copy, after a look into the folder
+    // (tankalarm_posix_fopen_stored()), as the panel days are read.
+    FILE *fp = tankalarm_posix_fopen_stored("/fs" PANEL_ESTIMATES_PATH, "r");
+    if (!fp) {
+      if (errno == ENOENT) {
+        gPanelEstimatesFileT = 0;
+        return TANKALARM_STORED_NONE;  // no estimate was kept yet
+      }
+      // It is there and did not open, or the looks and the open do not agree, or the look failed
+      // and nothing was opened: whether it holds estimates cannot be told.
+      posix_log_error("fopen", "/fs" PANEL_ESTIMATES_PATH);
+      Serial.println(F("ERROR: Panel estimates file did not open, or could not be looked for"));
+      return TANKALARM_STORED_UNREAD;
+    }
+    char *line = (char *)malloc(panelday::ESTIMATE_LINE_MAX + 1);
+    if (!line) {
+      fclose(fp);
+      Serial.println(F("ERROR: Cannot allocate panel estimates load buffer"));
+      return TANKALARM_STORED_UNREAD;
+    }
+    uint8_t taken = 0;
+    unsigned lines = 0;   // lines that are a client's estimate, taken or not
+    unsigned notIds = 0;  // lines that read, but whose id is not a client's
+    bool whole = false;
+    bool dropped = false;
+    uint32_t savedAt = 0;
+    unsigned refused = panelday::readEstimateLines(
+        fp, line, panelday::ESTIMATE_LINE_MAX + 1,
+        [&taken, &dropped, &lines, &notIds](const char *uid, const panelday::Estimate &kept) {
+          // A line whose id is not a client's (isValidClientUid()) is no client's estimate, as one
+          // that does not read is not: it is counted with those, so that a file of such lines
+          // alone is DAMAGED, kept as .bad, and not READ and written over (as readPanelDays()
+          // counts them).
+          if (!isValidClientUid(uid)) {
+            ++notIds;
+            return;
+          }
+          ++lines;
+          // A client removed while the file waited: its line goes, though an entry of it may be
+          // back by now (a daily report since), or its settings (read since).
+          if (panelEstimateGone(uid)) {
+            dropped = true;
+            return;
+          }
+          PanelClient *held = findPanelClient(uid);
+          if (!held) {
+            // Only for a client the server still holds settings of, and only in a free slot:
+            // no panel gives way to an estimate. A client without settings may have been
+            // removed (its snapshot deleted at once by removeClientData()), and its line is not
+            // to wait for the daily write: new settings and a restart before it would bring the
+            // line back.
+            if (!findClientConfigSnapshot(uid)) {
+              dropped = true;
+              return;
+            }
+            if (gPanelClientCount >= MAX_CLIENT_METADATA) {
+              return;
+            }
+            held = findOrCreatePanelClient(uid, 0, nullptr);
+            if (!held) {
+              return;
+            }
+          }
+          // Merged with RAM's record, which keeps the days of both (a restore's, or an earlier
+          // try's, which merges to the same).
+          if (panelday::mergeEstimate(&held->estimate, kept)) {
+            ++taken;
+          }
+        },
+        &savedAt, &whole);
+    refused += notIds;
+    fclose(fp);
+    free(line);
+    gPanelEstimatesFileT = savedAt;
+    if (dropped) {
+      gPanelEstimatesSaveSoon = true;  // loop() writes it once the file is settled
+    }
+    Serial.print(F("Panel estimates taken up for clients: "));
+    Serial.println(taken);
+    if (refused > 0) {
+      Serial.print(F("WARNING: Panel estimates lines not read: "));
+      Serial.println(refused);
+    }
+    if (!whole) {
+      Serial.println(F("ERROR: Panel estimates file not read whole (a read error, or no memory for a line)"));
+      return TANKALARM_STORED_UNREAD;
+    }
+    if (lines == 0 && refused > 0) {
+      return TANKALARM_STORED_DAMAGED;  // moved aside as .bad by the first write
+    }
+    return TANKALARM_STORED_READ;
+  #endif
+#endif
+  return TANKALARM_STORED_NONE;  // no file system in this build: nothing to take up
+}
+
+// The file of panel estimates is settled (read, found absent, or given up): each client's days
+// that ended after its record's lastEnd fold now, once, and from here on the file is written.
+// Each fold reads the settings first where the record holds a count of panels
+// (foldPanelEstimates()), so that a count changed since the file was written clears the record
+// before those days fold into it. A write that a removal, a restore or such a clear asked for
+// (gPanelEstimatesSaveSoon) is left to loop(), or to the restore's take-up
+// (takeUpRestoredPanelEstimates()), and not made here: as the panel days settle, the removals
+// that waited for them are carried out after this (settlePanelDays()), and a write here would
+// still hold their clients' lines, and hold back the write without them by PANEL_DAYS_RETRY_MS.
+static void settlePanelEstimates() {
+  gPanelEstimatesTaken = true;
+  gPanelEstimatesGoneCount = 0;  // their lines were dropped by the read, or the file is given up
+  for (uint8_t i = 0; i < gPanelClientCount; ++i) {
+    foldPanelEstimates(gPanelClients[i]);
+  }
+  if (gPanelEstimatesSaveSoon) {
+    gPanelEstimatesDirty = true;
+  }
+}
+
+// Takes up the file of panel estimates, when the panel days are settled (settlePanelDays()), as
+// loadPanelDays() takes up theirs: PANEL_DAYS_LOAD_TRIES tries, PANEL_DAYS_RETRY_MS apart
+// (retryPanelEstimatesLoad()), and then the file is given up. It stays unread
+// (STORE_PANEL_ESTIMATES), so its next write moves it aside to .unread and starts a new one
+// (storeMaySave()); a damaged file goes aside to .bad the same way. Each try's finding is taken
+// down by storeNoteLoad(). While the saved client settings are there and were not read
+// (STORE_CLIENT_CONFIGS, tried again once a minute by serviceStoredFiles()), memory holds none of
+// them, and the read could not tell the line of a client that has settings and no entry in the
+// table from a removed client's, which it drops (readPanelEstimates()): the file is not read, and
+// waits PANEL_DAYS_RETRY_MS as after a try, without a try counted, for as long as they stay unread.
+// The days that arrive meanwhile wait in their strips, as for a file still to be read.
+static void loadPanelEstimates() {
+  if (gPanelEstimatesTaken) {
+    return;
+  }
+  gPanelEstimatesLoadMillis = millis();
+  if (gStored[STORE_CLIENT_CONFIGS] == TANKALARM_STORED_UNREAD) {
+    Serial.print(F("Panel estimates wait for the saved client settings to be read, trying again in "));
+    Serial.print(PANEL_DAYS_RETRY_MS / 60000UL);
+    Serial.println(F(" minutes"));
+    return;
+  }
+  const TankAlarmStored found = readPanelEstimates();
+  storeNoteLoad(STORE_PANEL_ESTIMATES, found);
+  if (found != TANKALARM_STORED_UNREAD) {
+    settlePanelEstimates();
+    return;
+  }
+  ++gPanelEstimatesLoadTries;
+  if (gPanelEstimatesLoadTries >= PANEL_DAYS_LOAD_TRIES) {
+    Serial.println(F("ERROR: Panel estimates file given up: the estimates it holds that could not be read are lost"));
+    addServerSerialLog("Panel estimates file could not be read, given up", "error", "panel");
+    settlePanelEstimates();
+    return;
+  }
+  if (gPanelEstimatesLoadTries == 1) {
+    addServerSerialLog("Panel estimates file not read whole, trying again", "warn", "panel");
+  }
+  Serial.print(F("WARNING: Panel estimates file kept as it is, trying again in "));
+  Serial.print(PANEL_DAYS_RETRY_MS / 60000UL);
+  Serial.println(F(" minutes"));
+}
+
+// From loop(): the next try at a file of panel estimates that is still to be taken up.
+static void retryPanelEstimatesLoad() {
+  if (!gPanelDaysTaken || gPanelEstimatesTaken ||
+      (millis() - gPanelEstimatesLoadMillis) < PANEL_DAYS_RETRY_MS) {
+    return;
+  }
+  loadPanelEstimates();
+}
+
+// After either restore path has reloaded the config snapshots: every record's settings are read
+// again (the restore may have brought other ones), before the record's next fold where it holds
+// a count of panels, so that another count clears it first (foldPanelEstimates()), and otherwise
+// by loop()'s pass (notePanelEstimateInputsDue()). A restored file of estimates is merged by uid
+// (both records' days are kept, see panelday::mergeEstimate()), settles (its folds read those
+// settings first), and is written at once, with the clears that they made, or by loop() after a
+// later try when it does not read whole now, or when the reload left the settings unread: the file
+// waits for them (loadPanelEstimates()), and so do the records' reads (notePanelEstimateInputs()).
+// While the panel days are still to be taken up there is nothing to merge: they read the restored
+// file when they settle.
+static void takeUpRestoredPanelEstimates() {
+  const bool restored = gPanelEstimatesRestored;
+  gPanelEstimatesRestored = false;
+  for (uint8_t i = 0; i < gPanelClientCount; ++i) {
+    gPanelClients[i].estimate.known = 0;
+  }
+  if (!restored || !gPanelDaysTaken) {
+    return;
+  }
+  gPanelEstimatesTaken = false;
+  gPanelEstimatesLoadTries = 0;
+  gPanelEstimatesSaveSoon = true;
+  loadPanelEstimates();
+  savePanelEstimatesIfDue(true);
+}
+
 // ============================================================================
 // Sensor Unload Event Handler
 // ============================================================================
@@ -14155,6 +17494,13 @@ static void handleUnload(JsonDocument &doc, double epoch) {
     strlcpy(rec->label, tankLabel, sizeof(rec->label));
     rec->currentValue = emptyInches;
     rec->lastUpdateEpoch = eventEpoch;
+  }
+  // What the update above wrote into a record the server already has is saved in the
+  // registry too: its level and the time of it. Only a new record is marked where it is
+  // made, so the file is marked here, in a statement of its own that stays in place
+  // whatever the update comes to write.
+  if (rec) {
+    gSensorRegistryDirty = true;
   }
 }
 
@@ -14431,6 +17777,9 @@ static bool samePhoneNumber(const char *a, const char *b) {
 
 static bool isSmsOptedOut(const JsonDocument &contactsDoc, const char *phone) {
   if (!phone || phone[0] == '\0') return false;
+  // A STOP or START that waits for the stored contacts is the newest word on this number.
+  const int8_t held = heldOptOut(phone, false);
+  if (held >= 0) return held == 1;
   JsonArrayConst list = contactsDoc["smsOptOut"].as<JsonArrayConst>();
   if (list.isNull()) return false;
   for (JsonVariantConst v : list) {
@@ -14439,11 +17788,9 @@ static bool isSmsOptedOut(const JsonDocument &contactsDoc, const char *phone) {
   return false;
 }
 
-// Add/remove a number on the persisted opt-out list. Returns true when the list changed.
-static bool setSmsOptOut(const char *phone, bool optedOut) {
-  if (!phone || phone[0] == '\0') return false;
-  JsonDocument contactsDoc;
-  loadContactsConfig(contactsDoc);
+// Adds a number to the opt-out list of a contacts document, or takes it off. Returns true
+// when the list changed.
+static bool editSmsOptOutList(JsonDocument &contactsDoc, const char *phone, bool optedOut) {
   if (!contactsDoc["smsOptOut"].is<JsonArray>()) contactsDoc["smsOptOut"].to<JsonArray>();
   JsonArray list = contactsDoc["smsOptOut"].as<JsonArray>();
   if (optedOut) {
@@ -14466,12 +17813,24 @@ static bool setSmsOptOut(const char *phone, bool optedOut) {
     }
     if (!removed) return false;
   }
-  bool saved = saveContactsConfig(contactsDoc);
+  return true;
+}
+
+// Add/remove a number on the persisted opt-out list: OPTOUT_NO_CHANGE, OPTOUT_CHANGED or
+// OPTOUT_NOT_RECORDED. The list is edited only in contacts that were read. Edited in the
+// empty document that a failed read leaves, it would be saved over the file, and every
+// contact and earlier opt-out with it.
+static uint8_t setSmsOptOut(const char *phone, bool optedOut) {
+  if (!phone || phone[0] == '\0') return OPTOUT_NO_CHANGE;
+  JsonDocument contactsDoc;
+  if (readContactsConfig(contactsDoc) == TANKALARM_STORED_UNREAD) return OPTOUT_NOT_RECORDED;
+  if (!editSmsOptOutList(contactsDoc, phone, optedOut)) return OPTOUT_NO_CHANGE;
+  const uint8_t kept = storeContactsConfig(contactsDoc);
   Serial.print(F("SMS opt-out list: "));
   Serial.print(optedOut ? F("added ") : F("removed "));
   Serial.print(phone);
-  Serial.println(saved ? F("") : F(" (SAVE FAILED)"));
-  return true;
+  Serial.println(kept == CONTACTS_WRITTEN ? F("") : F(" (SAVE FAILED)"));
+  return (kept == CONTACTS_NOT_KEPT) ? OPTOUT_NOT_RECORDED : OPTOUT_CHANGED;
 }
 
 // Queue ONE sms.qo note to a single number (welcome/START confirmations). Mirrors
@@ -14591,12 +17950,16 @@ static void handleSmsInbound(JsonDocument &doc, double epoch) {
   char detail[96];
   if (!strcmp(word, "STOP") || !strcmp(word, "STOPALL") || !strcmp(word, "UNSUBSCRIBE") ||
       !strcmp(word, "CANCEL") || !strcmp(word, "END") || !strcmp(word, "QUIT")) {
-    setSmsOptOut(from, true);
+    if (setSmsOptOut(from, true) == OPTOUT_NOT_RECORDED) {
+      holdOptOut(from, false, true);  // honoured from memory, written once the contacts read
+    }
     snprintf(detail, sizeof(detail), "STOP from %s - opted out", from);
     logTransmission("", "", "sms", "optout", detail);
     addServerSerialLog("SMS opt-out received", "warn", "sms");
   } else if (!strcmp(word, "START") || !strcmp(word, "UNSTOP") || !strcmp(word, "YES")) {
-    setSmsOptOut(from, false);
+    if (setSmsOptOut(from, false) == OPTOUT_NOT_RECORDED) {
+      holdOptOut(from, false, false);
+    }
     sendSingleSms(from, SMS_WELCOME_MESSAGE);  // proves the round-trip end-to-end
     snprintf(detail, sizeof(detail), "START from %s - re-subscribed", from);
     logTransmission("", "", "sms", "optin", detail);
@@ -14662,10 +18025,14 @@ static void handleSmsOptOutPost(EthernetClient &client, const String &body) {
     respondStatus(client, 400, F("action must be add|remove with phone"));
     return;
   }
-  bool changed = setSmsOptOut(phone, strcmp(action, "add") == 0);
+  const uint8_t result = setSmsOptOut(phone, strcmp(action, "add") == 0);
+  if (result == OPTOUT_NOT_RECORDED) {
+    respondOptOutNotRecorded(client);
+    return;
+  }
   JsonDocument resp;
   resp["success"] = true;
-  resp["changed"] = changed;
+  resp["changed"] = (result == OPTOUT_CHANGED);
   String out;
   serializeJson(resp, out);
   respondJson(client, out);
@@ -14698,6 +18065,9 @@ static bool sameEmailAddress(const char *a, const char *b) {
 
 static bool isEmailOptedOut(const JsonDocument &contactsDoc, const char *email) {
   if (!email || email[0] == '\0') return false;
+  // A STOP or START that waits for the stored contacts is the newest word on this address.
+  const int8_t held = heldOptOut(email, true);
+  if (held >= 0) return held == 1;
   JsonArrayConst list = contactsDoc["emailOptOut"].as<JsonArrayConst>();
   if (list.isNull()) return false;
   for (JsonVariantConst v : list) {
@@ -14706,11 +18076,9 @@ static bool isEmailOptedOut(const JsonDocument &contactsDoc, const char *email) 
   return false;
 }
 
-// Add/remove an address on the persisted opt-out list. Returns true when it changed.
-static bool setEmailOptOut(const char *email, bool optedOut) {
-  if (!email || email[0] == '\0') return false;
-  JsonDocument contactsDoc;
-  loadContactsConfig(contactsDoc);
+// Adds an address to the opt-out list of a contacts document, or takes it off. Returns true
+// when the list changed.
+static bool editEmailOptOutList(JsonDocument &contactsDoc, const char *email, bool optedOut) {
   if (!contactsDoc["emailOptOut"].is<JsonArray>()) contactsDoc["emailOptOut"].to<JsonArray>();
   JsonArray list = contactsDoc["emailOptOut"].as<JsonArray>();
   if (optedOut) {
@@ -14733,12 +18101,22 @@ static bool setEmailOptOut(const char *email, bool optedOut) {
     }
     if (!removed) return false;
   }
-  bool saved = saveContactsConfig(contactsDoc);
+  return true;
+}
+
+// Add/remove an address on the persisted opt-out list: OPTOUT_NO_CHANGE, OPTOUT_CHANGED or
+// OPTOUT_NOT_RECORDED (see setSmsOptOut()).
+static uint8_t setEmailOptOut(const char *email, bool optedOut) {
+  if (!email || email[0] == '\0') return OPTOUT_NO_CHANGE;
+  JsonDocument contactsDoc;
+  if (readContactsConfig(contactsDoc) == TANKALARM_STORED_UNREAD) return OPTOUT_NOT_RECORDED;
+  if (!editEmailOptOutList(contactsDoc, email, optedOut)) return OPTOUT_NO_CHANGE;
+  const uint8_t kept = storeContactsConfig(contactsDoc);
   Serial.print(F("Email opt-out list: "));
   Serial.print(optedOut ? F("added ") : F("removed "));
   Serial.print(email);
-  Serial.println(saved ? F("") : F(" (SAVE FAILED)"));
-  return true;
+  Serial.println(kept == CONTACTS_WRITTEN ? F("") : F(" (SAVE FAILED)"));
+  return (kept == CONTACTS_NOT_KEPT) ? OPTOUT_NOT_RECORDED : OPTOUT_CHANGED;
 }
 
 // Handle inbound email replies forwarded by the optional Apps Script scanner (see
@@ -14765,12 +18143,16 @@ static void handleEmailInbound(JsonDocument &doc, double epoch) {
   char detail[112];
   if (!strcmp(word, "STOP") || !strcmp(word, "UNSUBSCRIBE") || !strcmp(word, "CANCEL") ||
       !strcmp(word, "END") || !strcmp(word, "QUIT") || !strcmp(word, "REMOVE")) {
-    setEmailOptOut(from, true);
+    if (setEmailOptOut(from, true) == OPTOUT_NOT_RECORDED) {
+      holdOptOut(from, true, true);  // honoured from memory, written once the contacts read
+    }
     snprintf(detail, sizeof(detail), "STOP from %s - email opted out", from);
     logTransmission("", "", "email", "optout", detail);
     addServerSerialLog("Email opt-out received", "warn", "email");
   } else if (!strcmp(word, "START") || !strcmp(word, "SUBSCRIBE") || !strcmp(word, "YES")) {
-    setEmailOptOut(from, false);
+    if (setEmailOptOut(from, false) == OPTOUT_NOT_RECORDED) {
+      holdOptOut(from, true, false);
+    }
     snprintf(detail, sizeof(detail), "START from %s - email re-subscribed", from);
     logTransmission("", "", "email", "optin", detail);
     addServerSerialLog("Email re-subscribe received", "info", "email");
@@ -14799,10 +18181,14 @@ static void handleEmailOptOutPost(EthernetClient &client, const String &body) {
     respondStatus(client, 400, F("action must be add|remove with email"));
     return;
   }
-  bool changed = setEmailOptOut(email, strcmp(action, "add") == 0);
+  const uint8_t result = setEmailOptOut(email, strcmp(action, "add") == 0);
+  if (result == OPTOUT_NOT_RECORDED) {
+    respondOptOutNotRecorded(client);
+    return;
+  }
   JsonDocument resp;
   resp["success"] = true;
-  resp["changed"] = changed;
+  resp["changed"] = (result == OPTOUT_CHANGED);
   String out;
   serializeJson(resp, out);
   respondJson(client, out);
@@ -15001,18 +18387,76 @@ static void buildEmailMessageId(char *out, size_t outLen) {
 // {to, subject, message, type:"alarm"} (email supports multi-recipient natively), and the
 // Notehub Route #5 (General HTTP → email API) delivers. No legacy fallback: alarm emails
 // are strictly opt-in per contact — the legacy dailyEmail field remains daily-report-only.
-// Returns 1 when a note was queued, 0 otherwise.
+// Returns 1 when a note was queued, 0 otherwise. `failed`, when given, tells the two kinds of 0
+// apart: true when the contacts could not be read (the file did not open or did not read, or
+// there was no memory for it) or do not parse (until a save of the contacts moves the file aside
+// and starts a new one: who opted in is not known before that), the email could not be made for
+// lack of memory, or the Notecard did not take its note (worth another try later); false when
+// there was nothing to send, nobody to send it to, or an email too large for its buffer (which
+// another try would not change).
+// When there is no memory for all of the recipients' addresses, a caller that gives `failed`
+// gets true and no email, and tries again; for a caller that does not, the email goes to the
+// addresses there was memory for. The same goes for the message id alone: a caller that gives
+// `failed` gets true and sends the email whole on its next try, and for one that does not, the
+// email goes without its id, as one too large with its id does for either caller.
 #ifndef MAX_EMAIL_ALERT_RECIPIENTS
 #define MAX_EMAIL_ALERT_RECIPIENTS 10  // cost/size guard per alert
 #endif
 
-static uint8_t sendEmailAlert(const char *subject, const char *message, const char *alarmId) {
+// Whether `list`, which has commas between its addresses, has `email` in it: with the list's
+// start or a comma before it, and a comma or the list's end after it.
+static bool emailListHas(const String &list, const char *email) {
+  const char *text = list.c_str();  // null for a String that never got memory
+  const size_t want = strlen(email);
+  if (text == nullptr || want == 0) {
+    return false;
+  }
+  for (const char *at = strstr(text, email); at != nullptr; at = strstr(at + 1, email)) {
+    if ((at == text || at[-1] == ',') && (at[want] == '\0' || at[want] == ',')) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Puts `email` at the end of `list`, after a comma when it is not the first. False, and the list
+// as it was, when there was no memory for the longer list. String's += does not say so: a list
+// built with it can come out short, or with half an entry, and nobody is the wiser.
+static bool addToEmailList(String &list, const char *email) {
+  const unsigned int has = list.length();
+  if (!list.reserve(has + (has > 0 ? 1U : 0U) + (unsigned int)strlen(email))) {
+    return false;
+  }
+  if (has > 0) {
+    list.concat(',');
+  }
+  list.concat(email);
+  return true;
+}
+
+static uint8_t sendEmailAlert(const char *subject, const char *message, const char *alarmId, bool *failed,
+                              const char *messageId) {
+  if (failed) {
+    *failed = false;
+  }
   if (!message || message[0] == '\0') {
     return 0;
   }
 
   JsonDocument contactsDoc;
-  bool loaded = loadContactsConfig(contactsDoc);
+  const TankAlarmStored contactsFound = readContactsConfig(contactsDoc);
+  const bool unread = (contactsFound == TANKALARM_STORED_UNREAD);
+  const bool damaged = (contactsFound == TANKALARM_STORED_DAMAGED);
+  const bool loaded = (contactsFound == TANKALARM_STORED_READ);
+  if (unread || damaged || contactsDoc.overflowed()) {
+    // The contacts could not be read, or do not parse: who opted in is not known, which is not
+    // "nobody". A file that does not parse reads the same at every try, until the contacts are
+    // saved again: a caller that tries again then sends what it owes.
+    if (failed) {
+      *failed = true;
+    }
+    return 0;
+  }
   if (!loaded || !contactsDoc["emailAlertRecipients"].is<JsonArray>()) {
     return 0;  // nothing opted in
   }
@@ -15021,10 +18465,14 @@ static uint8_t sendEmailAlert(const char *subject, const char *message, const ch
   JsonArray contacts = contactsDoc["contacts"].as<JsonArray>();
   String emailList = "";
   uint8_t emailCount = 0;
+  bool listCut = false;  // an address did not go into the list, for lack of memory
 
   for (JsonVariant recipientId : recipients) {
     const char *id = recipientId.as<const char *>();
     if (!id) continue;
+    if (listCut && failed) {
+      break;  // nothing is sent then (below)
+    }
     if (emailCount >= MAX_EMAIL_ALERT_RECIPIENTS) {
       Serial.println(F("WARNING: email recipient cap reached - extra recipients skipped"));
       break;
@@ -15053,19 +18501,30 @@ static uint8_t sendEmailAlert(const char *subject, const char *message, const ch
         Serial.print(F("Email suppressed (opted out): "));
         Serial.println(email);
       } else if (isRealEmailAddress(email)) {
-        // De-duplicate addresses shared by multiple contacts
-        String needle = String(",") + email + ",";
-        String haystack = String(",") + emailList + ",";
-        if (haystack.indexOf(needle) < 0) {
-          if (emailList.length() > 0) emailList += ",";
-          emailList += email;
-          emailCount++;
+        // De-duplicate addresses shared by multiple contacts. Without Strings made on the way:
+        // one of those that got no memory would find nothing, or be searched for as a null.
+        if (!emailListHas(emailList, email)) {
+          if (addToEmailList(emailList, email)) {
+            emailCount++;
+          } else {
+            listCut = true;
+          }
         }
       }
       break;
     }
   }
 
+  if (listCut) {
+    Serial.println(F("ERROR: out of memory for the list of email alert recipients"));
+    if (failed) {
+      // The caller tries again. Sent to the part of the list that there was memory for, the
+      // email would count as sent, and the others would never get it.
+      *failed = true;
+      return 0;
+    }
+    // Nobody tries again: the alert goes to those the list has.
+  }
   if (emailList.length() == 0) {
     return 0;
   }
@@ -15075,11 +18534,58 @@ static uint8_t sendEmailAlert(const char *subject, const char *message, const ch
   doc["subject"] = subject ? subject : "TankAlarm Alert";
   doc["message"] = message;
   doc["type"] = "alarm";  // lets the Route #5 template distinguish alarms from daily reports
-  char messageId[80];
-  buildEmailMessageId(messageId, sizeof(messageId));
-  doc["id"] = messageId;  // char[] assignment copies into the document
+  if (doc.overflowed()) {
+    // Out of memory: an email that lacks its recipients or its message is not one to send.
+    Serial.println(F("ERROR: out of memory for an email alert - not sent"));
+    if (failed) {
+      *failed = true;
+    }
+    return 0;
+  }
+  // The message id, by which the bridge skips the second try of the note.add below when the
+  // first one did reach the Notecard, goes in last: the caller's (`messageId`), else one made
+  // now. A caller that tries an email again until the Notecard takes it gives one id for all of
+  // its tries (sendOwedPanelAlerts()), as one of them may have reached the Notecard although no
+  // answer came back. Without the memory for it, a caller that tries again (`failed`) is told so,
+  // as for the recipients, and its next try sends the email whole; for one that does not, the
+  // email goes without it, as it does when it is too large with it (below). overflowed() stays
+  // true once anything found no memory, so it is the id itself that is looked at.
+  char madeId[80];
+  const char *id = messageId;
+  if (id == nullptr || id[0] == '\0') {
+    buildEmailMessageId(madeId, sizeof(madeId));
+    id = madeId;
+  }
+  doc["id"] = id;  // copied into the document (a const char *; only a string literal is not)
+  if (!doc["id"].is<const char *>()) {
+    if (failed) {
+      Serial.println(F("ERROR: out of memory for an email alert's message id - not sent, to be tried again"));
+      *failed = true;
+      return 0;
+    }
+    Serial.println(F("WARNING: out of memory for an email alert's message id - sent without it"));
+    doc.remove("id");
+  }
 
-  static char buffer[1024];
+  // Room for the longest message any caller gives, an alert of a solar panel or its battery of up
+  // to 751 characters (panelday::VERDICT_ALERT_TEXT_MAX; the others give 159 at the most), with
+  // its id, which for such an alert is 113 characters at the most (sendOwedPanelAlerts(); one made
+  // here has 79), and the most recipients there may be (MAX_EMAIL_ALERT_RECIPIENTS, ten) at up to
+  // 120 characters each: 2,152 bytes with the names and quotes of the JSON, and 151 more for the
+  // escapes of characters that need them, in a site's name say (a quote takes two). But nothing
+  // limits an address's length: the contacts page and its save take one of any length. An email
+  // that does not fit, with longer addresses, goes without its id, and failing that it is dropped,
+  // as the serial monitor and the transmission log ("Alert payload too large") say. For the longest
+  // alert, with the longest id and nothing to escape, ten addresses of up to 135 characters each
+  // leave room for the id, and of up to 147 for the alert without it. A dropped
+  // email is one that another try would not change, so `failed` stays false, and a panel's or a
+  // battery's alert that is dropped counts as told (sendOwedPanelAlerts()): it is no longer owed,
+  // in the file of panel days too, and is not tried again, while the site page and the daily email
+  // still say what it would have told. (2048 bytes held the panel's alerts of up to 543
+  // characters, before the battery's.)
+  static_assert(panelday::VERDICT_ALERT_TEXT_MAX <= 752 && MAX_EMAIL_ALERT_RECIPIENTS <= 10,
+                "the email alert's buffer has room for these: grow it with them");
+  static char buffer[2304];
   size_t len = serializeJson(doc, buffer, sizeof(buffer));
   if (len == 0 || len >= sizeof(buffer)) {
     // #320 review: the id must not cost an alert that fits without it. The bridge still
@@ -15106,7 +18612,12 @@ static uint8_t sendEmailAlert(const char *subject, const char *message, const ch
     if (!req) {
       continue;
     }
-    JAddStringToObject(req, "file", "email.qo");
+    if (!JAddStringToObject(req, "file", "email.qo")) {
+      // No memory for the file's name. The Notecard would take the note all the same, into its
+      // default file, and the route takes its emails from email.qo.
+      JDelete(req);
+      continue;
+    }
     JAddBoolToObject(req, "sync", true);
     J *body = JParse(buffer);
     if (!body) {
@@ -15115,6 +18626,10 @@ static uint8_t sendEmailAlert(const char *subject, const char *message, const ch
     }
     stampSchemaVersion(body);
     JAddItemToObject(req, "body", body);
+    if (!JGetObjectItem(req, "body")) {
+      JDelete(req);  // no memory to put the body in: JAddItemToObject() has freed it
+      continue;
+    }
     J *rsp = notecard.requestAndResponse(req);
     if (rsp) {
       const char *err = JGetString(rsp, "err");
@@ -15141,6 +18656,9 @@ static uint8_t sendEmailAlert(const char *subject, const char *message, const ch
     Serial.print(F(" recipient(s): "));
     Serial.println(message);
     return 1;
+  }
+  if (failed) {
+    *failed = true;  // there was an email, with someone to go to, and the Notecard has no note of it
   }
   return 0;
 }
@@ -15552,6 +19070,16 @@ static void sendDailyEmail() {
     return;
   }
 
+  // The solar panels that need a look: {client, site, text} for each (the bridge prints them
+  // under "Solar panels:"). They must not cost the levels: without the memory for them the email
+  // goes out without them, as it does below when they do not fit. Each site's page shows its
+  // panel too.
+  addPanelsToDailyEmail(doc, now);
+  if (doc.overflowed()) {
+    Serial.println(F("Daily email: no memory for its solar panel lines - sending it without them"));
+    doc.remove("panels");
+  }
+
   // Use static buffer to avoid 16KB stack allocation (Mbed OS stack is only 4-8KB)
   static char buffer[MAX_EMAIL_BUFFER];
   size_t len = serializeJson(doc, buffer, sizeof(buffer));
@@ -15561,6 +19089,22 @@ static void sendDailyEmail() {
     Serial.println(F("Daily email too large with its message id - retrying without it"));
     doc.remove("id");
     len = serializeJson(doc, buffer, sizeof(buffer));
+  }
+  if ((len == 0 || len >= sizeof(buffer)) && doc["panels"].is<JsonArray>()) {
+    // Nor must the solar panel lines cost the levels: each site's page shows its panel too.
+    Serial.println(F("Daily email too large with its solar panel lines - retrying without them"));
+    doc.remove("panels");
+    // Without them the id, left out above, may fit again: it goes back in where the report then
+    // fits with it, so that the bridge can still skip the server's own retry of the note (below)
+    // by it. Without the memory to put it back, it is null or not there, and is left out.
+    doc["id"] = messageId;
+    len = doc["id"].is<const char *>() ? serializeJson(doc, buffer, sizeof(buffer)) : 0;
+    if (len > 0 && len < sizeof(buffer)) {
+      Serial.println(F("Daily email fits without its solar panel lines - sending it with its message id"));
+    } else {
+      doc.remove("id");
+      len = serializeJson(doc, buffer, sizeof(buffer));
+    }
   }
   if (len == 0 || len >= sizeof(buffer)) {
     Serial.println(F("Daily email payload too large"));
@@ -15687,10 +19231,16 @@ static void publishViewerSummary() {
 
   JsonArray arr = doc["sensors"].to<JsonArray>();
   for (uint8_t i = 0; i < gSensorRecordCount; ++i) {
+    // Name, site, type, unit and contents come from the client's configuration when it has
+    // one, exactly as sendClientDataJson() resolves them for the server dashboard: a client
+    // keeps reporting its factory defaults until it applies the operator's configuration.
+    ConfiguredSensorDisplay cfgDisp;
+    getConfiguredSensorDisplay(gSensorRecords[i].clientUid, gSensorRecords[i].sensorIndex, cfgDisp);
+    const ClientConfigSnapshot *cfgSnap = findClientConfigSnapshot(gSensorRecords[i].clientUid);
     JsonObject obj = arr.add<JsonObject>();
     obj["c"] = gSensorRecords[i].clientUid;
-    obj["s"] = gSensorRecords[i].site;
-    obj["n"] = gSensorRecords[i].label;
+    obj["s"] = (cfgSnap && cfgSnap->site[0] != '\0') ? cfgSnap->site : gSensorRecords[i].site;
+    obj["n"] = (cfgDisp.found && cfgDisp.name[0] != '\0') ? cfgDisp.name : gSensorRecords[i].label;
     obj["k"] = gSensorRecords[i].sensorIndex;
     if (gSensorRecords[i].userNumber > 0) {
       obj["un"] = gSensorRecords[i].userNumber;
@@ -15705,8 +19255,14 @@ static void publishViewerSummary() {
     if (gSensorRecords[i].sensorVoltage > 0.0f) {
       obj["vt"] = roundTo(gSensorRecords[i].sensorVoltage, 3);
     }
+    // Transient current-loop fault string (the dashboard shows FAULT instead of a value)
+    if (gSensorRecords[i].sensorFault[0] != '\0') {
+      obj["flt"] = gSensorRecords[i].sensorFault;
+    }
     // Include object type if known (tank, engine, pump, gas, flow)
-    if (gSensorRecords[i].objectType[0] != '\0') {
+    if (cfgDisp.found && cfgDisp.monitorType[0] != '\0') {
+      obj["ot"] = cfgDisp.monitorType;
+    } else if (gSensorRecords[i].objectType[0] != '\0') {
       obj["ot"] = gSensorRecords[i].objectType;
     }
     // Include sensor interface type if known (digital, analog, currentLoop, pulse)
@@ -15714,8 +19270,16 @@ static void publishViewerSummary() {
       obj["st"] = gSensorRecords[i].sensorType;
     }
     // Include measurement unit if known (inches, rpm, psi, gpm, etc.)
-    if (gSensorRecords[i].measurementUnit[0] != '\0') {
+    if (cfgDisp.found && cfgDisp.measurementUnit[0] != '\0') {
+      obj["mu"] = cfgDisp.measurementUnit;
+    } else if (gSensorRecords[i].measurementUnit[0] != '\0') {
       obj["mu"] = gSensorRecords[i].measurementUnit;
+    }
+    // Include contents if known (Diesel, Water, Propane, ...)
+    if (cfgDisp.found && cfgDisp.contents[0] != '\0') {
+      obj["ct"] = cfgDisp.contents;
+    } else if (gSensorRecords[i].contents[0] != '\0') {
+      obj["ct"] = gSensorRecords[i].contents;
     }
     // Include 24hr change if available
     if (gSensorRecords[i].previousLevelEpoch > 0.0) {
@@ -15723,13 +19287,21 @@ static void publishViewerSummary() {
     }
     obj["a"] = gSensorRecords[i].alarmActive;
     obj["at"] = gSensorRecords[i].alarmType;
+    if (gSensorRecords[i].reminderSnoozeEpoch > 0.0) {
+      obj["sz"] = (uint32_t)gSensorRecords[i].reminderSnoozeEpoch;
+    }
     // Integer epoch: a double that fits a float would be written with only 7 digits.
     obj["u"] = (uint32_t)gSensorRecords[i].lastUpdateEpoch;
     
-    // Add VIN voltage from client metadata if available
+    // Add VIN voltage from client metadata under the dashboard's rule (sendClientDataJson):
+    // only a plausible battery voltage (>= 6.0 V, never the Notecard ~5 V rail) reported
+    // within the last 48 hours.
     ClientMetadata *meta = findClientMetadata(gSensorRecords[i].clientUid);
-    if (meta && meta->vinVoltage > 0.0f) {
-      obj["v"] = roundTo(meta->vinVoltage, 2);
+    if (meta && meta->vinVoltage >= 6.0f && meta->vinVoltageEpoch > 0.0) {
+      double vAge = (now > 0.0) ? (now - meta->vinVoltageEpoch) : 0.0;
+      if (vAge >= 0.0 && vAge < 172800.0) {  // 48 hours
+        obj["v"] = roundTo(meta->vinVoltage, 2);
+      }
     }
   }
 
@@ -15782,7 +19354,13 @@ static void handleViewerContacts(JsonDocument &doc, double epoch) {
   const char *viewerUid = doc["vi"] | "";
 
   JsonDocument contactsDoc;
-  loadContactsConfig(contactsDoc);
+  if (readContactsConfig(contactsDoc) == TANKALARM_STORED_UNREAD) {
+    // The viewer's list replaces a part of the stored contacts. Put into the empty document
+    // that a failed read leaves, it would be saved over all of them. It waits instead.
+    holdViewerContacts(doc, epoch);
+    return;
+  }
+  gHeldViewerContacts = String();  // this list is newer than one that still waited
   if (!contactsDoc["contacts"].is<JsonArray>()) contactsDoc["contacts"].to<JsonArray>();
   if (!contactsDoc["smsAlertRecipients"].is<JsonArray>()) contactsDoc["smsAlertRecipients"].to<JsonArray>();
   if (!contactsDoc["emailAlertRecipients"].is<JsonArray>()) contactsDoc["emailAlertRecipients"].to<JsonArray>();
@@ -16310,6 +19888,9 @@ static void saveSensorRegistry() {
     for (uint8_t i = 0; i < gSensorRecordCount; ++i) {
       const SensorRecord &rec = gSensorRecords[i];
       if (rec.clientUid[0] == '\0') continue;
+      // A field that is saved here and that sensorRegistryKeyHash() does not read waits like
+      // a reading when it alone changes (FLASH_REGISTRY_READINGS_SAVE_MS). A new field is one
+      // or the other: tests/host/flash_save fails until that is said.
       JsonObject obj = arr.add<JsonObject>();
       obj["c"] = rec.clientUid;
       obj["k"] = rec.sensorIndex;
@@ -16344,7 +19925,17 @@ static void saveSensorRegistry() {
     }
     
     // Serialize to buffer and write to file
+    if (doc.overflowed()) {
+      // A document that ran out of memory holds some of the records, or none of them.
+      Serial.println(F("ERROR: Sensor registry not saved: no memory for all of its records"));
+      return;
+    }
     size_t jsonLen = measureJson(doc);
+    // Not over a registry that is there and was not read (it is moved aside first), and not
+    // a text that the loader would not read back.
+    if (!storeFits(STORE_REGISTRY, jsonLen) || !storeMaySave(STORE_REGISTRY)) {
+      return;
+    }
     char *buf = (char *)malloc(jsonLen + 1);
     if (!buf) {
       Serial.println(F("ERROR: Cannot allocate sensor registry save buffer"));
@@ -16353,6 +19944,7 @@ static void saveSensorRegistry() {
     serializeJson(doc, buf, jsonLen + 1);
     
     if (posix_write_file("/fs" SENSOR_REGISTRY_PATH, buf, jsonLen)) {
+      gStored[STORE_REGISTRY] = TANKALARM_STORED_READ;  // the file is what memory holds
       Serial.print(F("Sensor registry saved: "));
       Serial.print(gSensorRecordCount);
       Serial.println(F(" records"));
@@ -16367,40 +19959,14 @@ static void loadSensorRegistry() {
   #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
     if (!mbedFS) return;
     
-    if (!posix_file_exists("/fs" SENSOR_REGISTRY_PATH)) {
-      Serial.println(F("No sensor registry file found - starting fresh"));
-      return;
-    }
-    
-    // Read file into buffer
-    FILE *fp = fopen("/fs" SENSOR_REGISTRY_PATH, "r");
-    if (!fp) {
-      posix_log_error("fopen", "/fs" SENSOR_REGISTRY_PATH);
-      return;
-    }
-    long fileSize = posix_file_size(fp);
-    if (fileSize <= 0 || fileSize > 32768) {
-      fclose(fp);
-      Serial.println(F("Sensor registry file size invalid"));
-      return;
-    }
-    fseek(fp, 0, SEEK_SET);
-    char *buf = (char *)malloc(fileSize + 1);
-    if (!buf) {
-      fclose(fp);
-      Serial.println(F("ERROR: Cannot allocate sensor registry load buffer"));
-      return;
-    }
-    size_t bytesRead = fread(buf, 1, fileSize, fp);
-    fclose(fp);
-    buf[bytesRead] = '\0';
-    
+    // The registry, or its .tmp when only that is there. A registry that is there and does
+    // not read is tried again here. What stays unread is not written over: the first save
+    // moves it aside (storeMaySave()), and the clients' reports fill a new one.
     JsonDocument doc;
-    DeserializationError err = deserializeJson(doc, buf);
-    free(buf);
-    if (err) {
-      Serial.print(F("ERROR: Sensor registry parse failed: "));
-      Serial.println(err.c_str());
+    if (!loadStoreJson(STORE_REGISTRY, doc, TANKALARM_STORED_LOAD_ATTEMPTS, true)) {
+      if (gStored[STORE_REGISTRY] == TANKALARM_STORED_NONE) {
+        Serial.println(F("No sensor registry file found - starting fresh"));
+      }
       return;
     }
     
@@ -16515,6 +20081,9 @@ static void saveClientMetadataCache() {
     for (uint8_t i = 0; i < gClientMetadataCount; ++i) {
       const ClientMetadata &meta = gClientMetadata[i];
       if (meta.clientUid[0] == '\0') continue;
+      // A field that is saved here and that clientMetadataKeyHash() does not read waits like
+      // a reading when it alone changes (FLASH_METADATA_READINGS_SAVE_MS). A new field is one
+      // or the other: tests/host/flash_save fails until that is said.
       JsonObject obj = arr.add<JsonObject>();
       obj["c"] = meta.clientUid;
       if (meta.vinVoltage > 0.0f) {
@@ -16557,7 +20126,16 @@ static void saveClientMetadataCache() {
       // temperatures are saved separately (NWS_TEMP_FILE); older files' go/gx/gy are ignored.
     }
     
+    if (doc.overflowed()) {
+      // A document that ran out of memory holds some of the clients, or none of them.
+      Serial.println(F("ERROR: Client metadata not saved: no memory for all of its entries"));
+      return;
+    }
     size_t jsonLen = measureJson(doc);
+    // As for the registry: not over a file that was not read, and no text too long to read back.
+    if (!storeFits(STORE_METADATA, jsonLen) || !storeMaySave(STORE_METADATA)) {
+      return;
+    }
     char *buf = (char *)malloc(jsonLen + 1);
     if (!buf) {
       Serial.println(F("ERROR: Cannot allocate metadata save buffer"));
@@ -16566,6 +20144,7 @@ static void saveClientMetadataCache() {
     serializeJson(doc, buf, jsonLen + 1);
     
     if (posix_write_file("/fs" CLIENT_METADATA_CACHE_PATH, buf, jsonLen)) {
+      gStored[STORE_METADATA] = TANKALARM_STORED_READ;  // the file is what memory holds
       Serial.print(F("Client metadata saved: "));
       Serial.print(gClientMetadataCount);
       Serial.println(F(" entries"));
@@ -16580,39 +20159,13 @@ static void loadClientMetadataCache() {
   #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
     if (!mbedFS) return;
     
-    if (!posix_file_exists("/fs" CLIENT_METADATA_CACHE_PATH)) {
-      Serial.println(F("No client metadata cache found - starting fresh"));
-      return;
-    }
-    
-    FILE *fp = fopen("/fs" CLIENT_METADATA_CACHE_PATH, "r");
-    if (!fp) {
-      posix_log_error("fopen", "/fs" CLIENT_METADATA_CACHE_PATH);
-      return;
-    }
-    long fileSize = posix_file_size(fp);
-    if (fileSize <= 0 || fileSize > 16384) {
-      fclose(fp);
-      Serial.println(F("Client metadata file size invalid"));
-      return;
-    }
-    fseek(fp, 0, SEEK_SET);
-    char *buf = (char *)malloc(fileSize + 1);
-    if (!buf) {
-      fclose(fp);
-      Serial.println(F("ERROR: Cannot allocate metadata load buffer"));
-      return;
-    }
-    size_t bytesRead = fread(buf, 1, fileSize, fp);
-    fclose(fp);
-    buf[bytesRead] = '\0';
-    
+    // The cache, or its .tmp when only that is there. As for the registry: tried again while
+    // it is there and does not read, and what stays unread is moved aside by the first save.
     JsonDocument doc;
-    DeserializationError err = deserializeJson(doc, buf);
-    free(buf);
-    if (err) {
-      Serial.print(F("ERROR: Client metadata parse failed: "));
-      Serial.println(err.c_str());
+    if (!loadStoreJson(STORE_METADATA, doc, TANKALARM_STORED_LOAD_ATTEMPTS, true)) {
+      if (gStored[STORE_METADATA] == TANKALARM_STORED_NONE) {
+        Serial.println(F("No client metadata cache found - starting fresh"));
+      }
       return;
     }
     
@@ -16736,6 +20289,10 @@ static void checkStaleClients() {
   // Deferring removal avoids modifying the metadata array during iteration.
   char clientsToRemove[MAX_CLIENT_METADATA][48];
   uint8_t removeCount = 0;
+  // Flash wear: set where this sweep changes the client metadata itself, for the save at
+  // its end. gClientMetadataDirty does not tell that: it is also up while readings wait
+  // for their periodic save (TankAlarm_FlashSave.h).
+  bool metadataChangedHere = false;
 
   for (uint8_t i = 0; i < gClientMetadataCount; ++i) {
     ClientMetadata &meta = gClientMetadata[i];
@@ -16797,6 +20354,7 @@ static void checkStaleClients() {
         if (!meta.staleDeletionPending) {
           meta.staleDeletionPending = true;
           gClientMetadataDirty = true;
+          metadataChangedHere = true;
           char logMsg[160];
           snprintf(logMsg, sizeof(logMsg),
                    "Client %s (%s) flagged for deletion approval (no data for >%lu days)",
@@ -16823,6 +20381,7 @@ static void checkStaleClients() {
       if (meta.staleDeletionPending) {
         meta.staleDeletionPending = false;
         gClientMetadataDirty = true;
+        metadataChangedHere = true;
         char recoveryMsg[160];
         snprintf(recoveryMsg, sizeof(recoveryMsg),
                  "Client recovered: %s (%s) - stale deletion pending cleared.",
@@ -16855,8 +20414,16 @@ static void checkStaleClients() {
     gSensorRegistryDirty = false;
     saveOutdoorTemperature();
   }
-  // Persist metadata when a stale-deletion flag was set or cleared above.
-  if (gClientMetadataDirty) {
+  // Persist metadata when a stale-deletion flag was set or cleared above (or a client was
+  // removed, which changes the metadata too).
+  // Flash wear: not for a raised gClientMetadataDirty alone. This sweep runs every hour,
+  // and the flag is up for as long as readings wait for their periodic save: saving for
+  // the flag would put those on the chip every hour, whatever
+  // FLASH_METADATA_READINGS_SAVE_MS says. What the periodic save would write now is
+  // saved here as well (flashMetadataSaveDue()): that save shares its 5 minutes with the
+  // registry's, a registry that is saved every 5 minutes can keep it from its turn, and
+  // this sweep has always been what bounds that wait to an hour.
+  if (metadataChangedHere || removeCount > 0 || flashMetadataSaveDue()) {
     saveClientMetadataCache();
     gClientMetadataDirty = false;
   }
@@ -16965,15 +20532,32 @@ static void handleConfigAck(JsonDocument &doc, double epoch) {
     return;
   }
   
+  // An ACK answers the config whose version it names ("cv"). Only one for the config this server
+  // holds for the client now says anything of it: an ACK for an older config (one that was
+  // replaced before the client answered, or one the client set aside as older than the config it
+  // holds) can arrive after the newer config was sent, and would mark it failed or applied, and
+  // prune its sensors, while it is still pending (S-T03). Nor does an ACK that names no version
+  // (a config note the client could not parse). Such an ACK is logged and changes nothing.
+  if (version[0] == '\0' || strcmp(version, snap->configVersion) != 0) {
+    Serial.print(F("Config ACK from "));
+    Serial.print(clientUid);  // one this server knows (findClientConfigSnapshot())
+    Serial.print(F(" ignored: not for its current config "));
+    Serial.print(snap->configVersion[0] != '\0' ? snap->configVersion : "(none)");
+    Serial.print(F(". Its version: "));
+    serialPrintUntrusted(version[0] != '\0' ? version : "(none)");
+    addServerSerialLog(version[0] != '\0' ? "Config ACK for another config version ignored"
+                                          : "Config ACK without a config version ignored",
+                       "info", "config");
+    return;
+  }
+
   // Update ACK tracking fields
   snap->lastAckEpoch = (epoch > 0.0) ? epoch : currentEpoch();
   strlcpy(snap->lastAckStatus, status, sizeof(snap->lastAckStatus));
   
-  // If config version matches, clear pending flag
-  if (version[0] != '\0' && strcmp(version, snap->configVersion) == 0) {
-    snap->pendingDispatch = false;
-    snap->dispatchAttempts = 0;  // Reset retry counter on successful delivery
-  }
+  // The config version matches: clear pending flag
+  snap->pendingDispatch = false;
+  snap->dispatchAttempts = 0;  // Reset retry counter on successful delivery
   
   Serial.print(F("Config ACK received from "));
   Serial.print(clientUid);
@@ -17341,8 +20925,24 @@ static bool removeClientData(const char *clientUid) {
       break;
     }
   }
+  // Its solar panel days go too, from their table and from their file: at once, or, while the
+  // file is still to be taken up, when it is (removePanelClient()). A restart before that has
+  // the panel back, with the file's line.
+  if (removePanelClient(clientUid)) {
+    removedAny = true;
+  }
+  savePanelDaysIfDirty(true);
+  // And its panel estimate, from the file at once, whatever the file's daily time, or, while the
+  // file is still to be taken up, soon after it is: its read drops the line of a client removed
+  // meanwhile (gPanelEstimatesGone, readPanelEstimates()).
+  savePanelEstimatesIfDue(true);
 
-  // Remove client config snapshot
+  // Remove client config snapshot. While the stored configurations were not read, memory
+  // holds none to remove: this client's stays in the file, and is back when the file reads.
+  if (!storeUsable(STORE_CLIENT_CONFIGS)) {
+    Serial.println(F("Stored client configurations are unread: this client's stays in them"));
+    addServerSerialLog("Client removed while the stored configurations were unread: its configuration stays", "warn", "storage");
+  }
   for (uint8_t i = 0; i < gClientConfigCount; ++i) {
     if (strcmp(gClientConfigs[i].uid, clientUid) == 0) {
       for (uint8_t j = i; j < gClientConfigCount - 1; ++j) {
@@ -17416,46 +21016,108 @@ static void handleClientDeleteRequest(EthernetClient &client, const String &body
   }
 }
 
+// Loads the stored client configurations, and takes down what was found (kServerStores).
+// While they are there and do not read, memory holds none of them, nothing saves over them,
+// and the load is tried again once a minute and when a person's request needs them.
 static void loadClientConfigSnapshots() {
+  loadStoredWithRetries(STORE_CLIENT_CONFIGS, readClientConfigSnapshots);
+}
+
+// Room for one number of a stored line. The longest that printf writes is 317 characters (the
+// largest double with six decimals and a sign), so a number this firmware wrote is never cut.
+#define STORED_NUMBER_ROOM 320
+
+// The text of one tab-separated field of a stored line, copied into buf: from the place
+// `from` up to the place `to` (to the end of the line when `to` is negative), cut to what buf
+// holds. It asks for no memory. line.substring() does, and the empty String that it returns
+// when it gets none reads as the number 0 or as an empty word: a value that a later save
+// would write over the stored one.
+static const char *storedField(const String &line, int from, int to, char *buf, size_t bufSize) {
+  if (bufSize == 0) {
+    return "";  // no room, not even for the end of the text
+  }
+  const int lineLen = (int)line.length();
+  const int end = (to < 0 || to > lineLen) ? lineLen : to;
+  size_t len = (from >= 0 && from < end) ? (size_t)(end - from) : 0;
+  if (len >= bufSize) {
+    len = bufSize - 1;
+  }
+  if (len > 0) {
+    memcpy(buf, line.c_str() + from, len);
+  }
+  buf[len] = '\0';
+  return buf;
+}
+
+// Reads the stored client configurations into memory:
+//   NONE     no cache was saved yet (or there is no storage)
+//   READ     memory holds every snapshot of the file
+//   UNREAD   the cache is there and was not read whole: it did not open, a read failed, or
+//            there was no memory for a line. Memory then holds none of it, so that nothing
+//            is built on a part of it.
+//   DAMAGED  it was read whole, and no line of it is a snapshot
+static TankAlarmStored readClientConfigSnapshots() {
   gClientConfigCount = 0;
 #ifdef FILESYSTEM_AVAILABLE
   #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
     if (!mbedFS) {
-      return;
+      return TANKALARM_STORED_NONE;
     }
     
-    FILE *file = fopen("/fs/client_config_cache.txt", "r");
+    FILE *file = tankalarm_posix_fopen_stored("/fs/client_config_cache.txt", "r");
     if (!file) {
-      return;
+      if (errno == ENOENT) {
+        return TANKALARM_STORED_NONE;  // neither the cache nor its .tmp
+      }
+      posix_log_error("fopen", "/fs/client_config_cache.txt");
+      return TANKALARM_STORED_UNREAD;
     }
+    bool unread = false;     // no memory for a line: the line is in the file all the same
+    uint16_t linesSeen = 0;  // lines that are not empty
     
     // Buffer size: uid + tab + payload + extended fields + newline + null terminator
     // Extended fields: \tpd\tconfigVersion\tepoch\tackStatus\tdispatchAttempts\tdispatchEpoch
     // Account for all struct field sizes plus tab separators to avoid silent truncation
     static const size_t EXTENDED_FIELDS_MAX = 1 + 1 + 1 + 16 + 1 + 14 + 1 + 16 + 1 + 3 + 1 + 14;  // ~70 bytes
     char lineBuffer[sizeof(((ClientConfigSnapshot*)0)->uid) + 1 + sizeof(((ClientConfigSnapshot*)0)->payload) + EXTENDED_FIELDS_MAX + 2];
-    while (fgets(lineBuffer, sizeof(lineBuffer), file) != nullptr && gClientConfigCount < MAX_CLIENT_CONFIG_SNAPSHOTS) {
+    // A read that failed ends the loop: what fgets() handed on then is a part of a line, and a
+    // file whose read failed is not read again (tankalarm_posix_file_size()). The cache then
+    // counts as not read (below).
+    while (fgets(lineBuffer, sizeof(lineBuffer), file) != nullptr && !ferror(file) &&
+           gClientConfigCount < MAX_CLIENT_CONFIG_SNAPSHOTS) {
       // Check if line was truncated (no newline at end of non-empty buffer)
       size_t buflen = strlen(lineBuffer);
       if (buflen == sizeof(lineBuffer) - 1 && lineBuffer[sizeof(lineBuffer) - 2] != '\n') {
         Serial.println(F("Warning: truncated line in client config cache"));
+        linesSeen++;
         // Skip the rest of the truncated line
         int c;
         while ((c = fgetc(file)) != '\n' && c != EOF) { }
+        if (ferror(file)) {
+          break;  // as above: not read again
+        }
         continue;
       }
       String line = String(lineBuffer);
+      if (line.length() != buflen) {
+        unread = true;  // a String that got no memory is empty: not an empty line
+        break;
+      }
       line.trim();
       if (line.length() == 0) {
         continue;
       }
+      linesSeen++;
       int sep = line.indexOf('\t');
       if (sep <= 0) {
         continue;
       }
 
       String uid = line.substring(0, sep);
-      String json = line.substring(sep + 1);
+      if (uid.length() != (unsigned int)sep) {
+        unread = true;  // as above: no memory for the id
+        break;
+      }
 
       if (!isValidClientUid(uid.c_str())) {
         Serial.print(F("Skipping config snapshot with invalid UID: "));
@@ -17466,11 +21128,14 @@ static void loadClientConfigSnapshots() {
       memset(&snap, 0, sizeof(ClientConfigSnapshot));
       strlcpy(snap.uid, uid.c_str(), sizeof(snap.uid));
 
-      size_t len = json.length();
+      // The rest of the line is read where it is, with no String of its own: the payload,
+      // and then the extended fields (storedField()).
+      const int payloadStart = sep + 1;
+      size_t len = line.length() - (size_t)payloadStart;
       if (len >= sizeof(snap.payload)) {
         len = sizeof(snap.payload) - 1;
       }
-      memcpy(snap.payload, json.c_str(), len);
+      memcpy(snap.payload, line.c_str() + payloadStart, len);
       snap.payload[len] = '\0';
 
       JsonDocument doc;
@@ -17483,39 +21148,36 @@ static void loadClientConfigSnapshots() {
       
       // Parse extended fields (pendingDispatch, configVersion, lastAckEpoch, lastAckStatus, dispatchAttempts, lastDispatchEpoch)
       // These are appended as additional tab-separated fields after the payload
-      int sep2 = json.indexOf('\t');
-      if (sep2 > 0) {
+      const int sep2 = line.indexOf('\t', payloadStart);
+      const size_t payloadLen = (sep2 > payloadStart) ? (size_t)(sep2 - payloadStart) : 0;
+      if (payloadLen > 0 && payloadLen < sizeof(snap.payload)) {
         // Trim payload to remove extended fields
-        snap.payload[sep2] = '\0';
-        String extended = json.substring(sep2 + 1);
+        snap.payload[payloadLen] = '\0';
         // Format: pendingDispatch\tconfigVersion\tlastAckEpoch\tlastAckStatus[\tdispatchAttempts\tlastDispatchEpoch]
-        int s1 = extended.indexOf('\t');
+        char field[STORED_NUMBER_ROOM];
+        const int s1 = line.indexOf('\t', sep2 + 1);
         if (s1 >= 0) {
-          snap.pendingDispatch = (extended.substring(0, s1) == "1");
-          String rest = extended.substring(s1 + 1);
-          int s2 = rest.indexOf('\t');
+          snap.pendingDispatch = (strcmp(storedField(line, sep2 + 1, s1, field, sizeof(field)), "1") == 0);
+          const int s2 = line.indexOf('\t', s1 + 1);
           if (s2 >= 0) {
-            strlcpy(snap.configVersion, rest.substring(0, s2).c_str(), sizeof(snap.configVersion));
-            String rest2 = rest.substring(s2 + 1);
-            int s3 = rest2.indexOf('\t');
+            storedField(line, s1 + 1, s2, snap.configVersion, sizeof(snap.configVersion));
+            const int s3 = line.indexOf('\t', s2 + 1);
             if (s3 >= 0) {
-              snap.lastAckEpoch = rest2.substring(0, s3).toDouble();
-              String rest3 = rest2.substring(s3 + 1);
+              snap.lastAckEpoch = atof(storedField(line, s2 + 1, s3, field, sizeof(field)));
               // Check for dispatchAttempts and lastDispatchEpoch (v3.1+ format)
-              int s4 = rest3.indexOf('\t');
+              const int s4 = line.indexOf('\t', s3 + 1);
               if (s4 >= 0) {
-                strlcpy(snap.lastAckStatus, rest3.substring(0, s4).c_str(), sizeof(snap.lastAckStatus));
-                String rest4 = rest3.substring(s4 + 1);
-                int s5 = rest4.indexOf('\t');
+                storedField(line, s3 + 1, s4, snap.lastAckStatus, sizeof(snap.lastAckStatus));
+                const int s5 = line.indexOf('\t', s4 + 1);
                 if (s5 >= 0) {
-                  snap.dispatchAttempts = (uint8_t)rest4.substring(0, s5).toInt();
-                  snap.lastDispatchEpoch = rest4.substring(s5 + 1).toDouble();
+                  snap.dispatchAttempts = (uint8_t)atol(storedField(line, s4 + 1, s5, field, sizeof(field)));
+                  snap.lastDispatchEpoch = atof(storedField(line, s5 + 1, -1, field, sizeof(field)));
                 } else {
-                  snap.dispatchAttempts = (uint8_t)rest4.toInt();
+                  snap.dispatchAttempts = (uint8_t)atol(storedField(line, s4 + 1, -1, field, sizeof(field)));
                 }
               } else {
-                // Old format: no dispatch fields, rest3 is just lastAckStatus
-                strlcpy(snap.lastAckStatus, rest3.c_str(), sizeof(snap.lastAckStatus));
+                // Old format: no dispatch fields, the rest is just lastAckStatus
+                storedField(line, s3 + 1, -1, snap.lastAckStatus, sizeof(snap.lastAckStatus));
               }
             }
           }
@@ -17523,15 +21185,28 @@ static void loadClientConfigSnapshots() {
       }
     }
 
+    // A read error ends fgets() like the end of the file does: only ferror() tells them apart.
+    if (ferror(file)) {
+      unread = true;
+    }
     fclose(file);
+    if (unread) {
+      gClientConfigCount = 0;  // a part of the cache is not a cache to work on
+      Serial.println(F("Client config cache was not read whole"));
+      return TANKALARM_STORED_UNREAD;
+    }
+    if (linesSeen > 0 && gClientConfigCount == 0) {
+      return TANKALARM_STORED_DAMAGED;
+    }
+    return TANKALARM_STORED_READ;
   #else
     if (!LittleFS.exists(CLIENT_CONFIG_CACHE_PATH)) {
-      return;
+      return TANKALARM_STORED_NONE;
     }
 
     File file = LittleFS.open(CLIENT_CONFIG_CACHE_PATH, "r");
     if (!file) {
-      return;
+      return TANKALARM_STORED_UNREAD;
     }
 
     while (file.available() && gClientConfigCount < MAX_CLIENT_CONFIG_SNAPSHOTS) {
@@ -17612,14 +21287,42 @@ static void loadClientConfigSnapshots() {
     }
 
     file.close();
+    return TANKALARM_STORED_READ;
   #endif
+#else
+  return TANKALARM_STORED_NONE;
 #endif
+}
+
+// One line of the client configuration cache, with its newline:
+// uid\tpayload\tpendingDispatch\tconfigVersion\tlastAckEpoch\tlastAckStatus\tdispatchAttempts\tlastDispatchEpoch
+// Returns its length, or 0 when it does not fit in outSize.
+static size_t formatClientConfigLine(const ClientConfigSnapshot &snap, char *out, size_t outSize) {
+  const int n = snprintf(out, outSize, "%s\t%s\t%d\t%s\t%.0f\t%s\t%u\t%.0f\n",
+                         snap.uid,
+                         snap.payload,
+                         snap.pendingDispatch ? 1 : 0,
+                         snap.configVersion,
+                         snap.lastAckEpoch,
+                         snap.lastAckStatus,
+                         (unsigned)snap.dispatchAttempts,
+                         snap.lastDispatchEpoch);
+  if (n <= 0 || (size_t)n >= outSize) {
+    return 0;
+  }
+  return (size_t)n;
 }
 
 static void saveClientConfigSnapshots() {
 #ifdef FILESYSTEM_AVAILABLE
   #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
     if (!mbedFS) {
+      return;
+    }
+    // Not over a cache that is there and was not read: memory holds none of it then
+    // (readClientConfigSnapshots()), and this save would leave a file without the
+    // configuration of any client. A damaged cache is moved aside first.
+    if (!storeMaySave(STORE_CLIENT_CONFIGS)) {
       return;
     }
     
@@ -17637,25 +21340,20 @@ static void saveClientConfigSnapshots() {
 
     size_t pos = 0;
     for (uint8_t i = 0; i < gClientConfigCount; ++i) {
-      // Format: uid\tpayload\tpendingDispatch\tconfigVersion\tlastAckEpoch\tlastAckStatus\tdispatchAttempts\tlastDispatchEpoch
-      int n = snprintf(buf + pos, bufSize - pos, "%s\t%s\t%d\t%s\t%.0f\t%s\t%u\t%.0f\n",
-                       gClientConfigs[i].uid,
-                       gClientConfigs[i].payload,
-                       gClientConfigs[i].pendingDispatch ? 1 : 0,
-                       gClientConfigs[i].configVersion,
-                       gClientConfigs[i].lastAckEpoch,
-                       gClientConfigs[i].lastAckStatus,
-                       (unsigned)gClientConfigs[i].dispatchAttempts,
-                       gClientConfigs[i].lastDispatchEpoch);
-      if (n < 0 || pos + (size_t)n >= bufSize) {
-        Serial.println(F("Config cache buffer overflow"));
-        break;
+      const size_t n = formatClientConfigLine(gClientConfigs[i], buf + pos, bufSize - pos);
+      if (n == 0) {
+        // The lines so far are a part of the cache: not written in the place of all of it.
+        Serial.println(F("Config cache buffer overflow: cache not written"));
+        free(buf);
+        return;
       }
-      pos += (size_t)n;
+      pos += n;
     }
 
     if (!serverWriteFileAtomic("/fs/client_config_cache.txt", buf, pos)) {
       Serial.println(F("Failed to write client config cache"));
+    } else {
+      gStored[STORE_CLIENT_CONFIGS] = TANKALARM_STORED_READ;  // the file is what memory holds
     }
     free(buf);
   #else
@@ -17741,7 +21439,14 @@ static bool cacheClientConfigFromBuffer(const char *clientUid, const char *buffe
   memcpy(snapshot->payload, buffer, len);
   snapshot->payload[len] = '\0';
 
-  saveClientConfigSnapshots();
+  // Not saved here: dispatchClientConfig() saves the payload with its version, pendingDispatch
+  // and time, in one write. A save here put the new payload in the cache file beside the
+  // version, status and time of the config before it, which a restart between the two saves
+  // brought back: a config the hourly retry does not send (not pending), and that the page's
+  // retry sends with the time of the one before, which a client sets aside, answering "applied".
+  // The settings that the client's panel estimate depends on (entered watts and Voc, the count,
+  // the nominal voltage): at once, so that an entered figure hides its estimate.
+  notePanelEstimateConfig(clientUid, doc.as<JsonVariantConst>());
   return true;
 }
 
@@ -18658,106 +22363,450 @@ static void handleArchivedClients(EthernetClient &client, const String &query) {
   serializeJson(doc, client);
 }
 
-static bool loadContactsConfig(JsonDocument &doc) {
-#ifdef FILESYSTEM_AVAILABLE
-  if (gContactsCacheValid) {
-    if (!deserializeJson(doc, gContactsCache)) {
-      return true;
-    }
+// ============================================================================
+// Stored files: what a load found, and what a save may do
+// ============================================================================
+// The rule and the files are at kServerStores, near the top of this sketch.
+
+// Takes down what a load found, and says so when it is not the usual.
+static void storeNoteLoad(uint8_t store, TankAlarmStored found) {
+  const TankAlarmStored before = gStored[store];
+  gStored[store] = found;
+  const ServerStoreDef &def = kServerStores[store];
+#ifdef POSIX_FILE_IO_AVAILABLE
+  if (found == TANKALARM_STORED_UNREAD) {
+    // A read of the flash may have failed, and after that the file system can answer the next
+    // look into the folder wrongly (tankalarm_posix_fopen_stored()). The loaders here are made
+    // for that; what runs after them may not be. This look takes that answer.
+    (void)tankalarm_posix_path_state(def.path);
   }
-  #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
-    if (!mbedFS) return false;
-    FILE *file = fopen("/fs/contacts_config.json", "r");
-    if (!file) {
-      if (gContactsCacheValid && !deserializeJson(doc, gContactsCache)) {
-        return true;
-      }
-      return false;
-    }
-
-    fseek(file, 0, SEEK_END);
-    long fileSize = ftell(file);
-    fseek(file, 0, SEEK_SET);
-
-    if (fileSize <= 0 || fileSize > 32768) {
-      fclose(file);
-      if (gContactsCacheValid && !deserializeJson(doc, gContactsCache)) {
-        return true;
-      }
-      return false;
-    }
-
-    char *buffer = (char *)malloc(fileSize + 1);
-    if (!buffer) {
-      fclose(file);
-      if (gContactsCacheValid && !deserializeJson(doc, gContactsCache)) {
-        return true;
-      }
-      return false;
-    }
-
-    size_t bytesRead = fread(buffer, 1, fileSize, file);
-    buffer[bytesRead] = '\0';
-    fclose(file);
-
-    DeserializationError err = deserializeJson(doc, buffer);
-    free(buffer);
-  #else
-    if (!LittleFS.exists(CONTACTS_CONFIG_PATH)) {
-      if (gContactsCacheValid && !deserializeJson(doc, gContactsCache)) {
-        return true;
-      }
-      return false;
-    }
-
-    File file = LittleFS.open(CONTACTS_CONFIG_PATH, "r");
-    if (!file) {
-      if (gContactsCacheValid && !deserializeJson(doc, gContactsCache)) {
-        return true;
-      }
-      return false;
-    }
-
-    DeserializationError err = deserializeJson(doc, file);
-    file.close();
-  #endif
-
-  if (err) {
-    if (gContactsCacheValid && !deserializeJson(doc, gContactsCache)) {
-      return true;
-    }
-    return false;
+#endif
+  if (found == before) {
+    return;  // said when it changed
   }
+  char msg[144];
+  if (found == TANKALARM_STORED_UNREAD) {
+    snprintf(msg, sizeof(msg),
+             def.refilled ? "Stored %s file could not be read: the next save moves it aside and starts a new one"
+                          : "Stored %s file could not be read: nothing is saved over it until it reads",
+             def.name);
+  } else if (found == TANKALARM_STORED_DAMAGED) {
+    snprintf(msg, sizeof(msg), "Stored %s file is damaged: the next save moves it aside as .bad", def.name);
+  } else if (before == TANKALARM_STORED_UNREAD && found == TANKALARM_STORED_READ) {
+    snprintf(msg, sizeof(msg), "Stored %s file read after all", def.name);
+  } else {
+    return;
+  }
+  Serial.println(msg);
+  addServerSerialLog(msg, (found == TANKALARM_STORED_READ) ? "info" : "error", "storage");
+}
 
-  return true;
+// Whether a save may write this file now (tankalarm_stored_may_save()). Call it before
+// anything is written. A file that is damaged, or was not read and is filled again by the
+// clients, is moved aside here, once. A file that a person set and that was not read stays.
+// Once a move aside failed, nothing is saved to the file until a restart: the rename may have
+// hidden the file from every look, and a save would then not be found by its name.
+static bool storeMaySave(uint8_t store) {
+#ifdef POSIX_FILE_IO_AVAILABLE
+  static bool refusalSaid[STORE_COUNT];
+  const ServerStoreDef &def = kServerStores[store];
+  const TankAlarmStored before = gStored[store];
+  const bool moveFailedBefore = gStoreMoveFailed[store];
+  const bool may = tankalarm_stored_may_save(def.path, &gStored[store], def.refilled, &gStoreMoveFailed[store]);
+  char msg[144];
+  if (may) {
+    refusalSaid[store] = false;
+    if (before != gStored[store]) {
+      const bool damaged = (before == TANKALARM_STORED_DAMAGED);
+      snprintf(msg, sizeof(msg), "Stored %s file %s: kept as %s, a new file is started", def.name,
+               damaged ? "was damaged" : "could not be read", damaged ? ".bad" : ".unread");
+      Serial.println(msg);
+      addServerSerialLog(msg, "error", "storage");
+    }
+  } else if (!refusalSaid[store] || (gStoreMoveFailed[store] && !moveFailedBefore)) {
+    refusalSaid[store] = true;
+    const char *why = "could not be read, and stays as it is";
+    if (gStoreMoveFailed[store]) {
+      why = "could not be moved aside, and nothing is saved to it until a restart";
+    } else if (before == TANKALARM_STORED_DAMAGED || def.refilled) {
+      why = "could not be moved aside";
+    }
+    snprintf(msg, sizeof(msg), "Not saved: the stored %s file %s", def.name, why);
+    Serial.println(msg);
+    addServerSerialLog(msg, "error", "storage");
+  }
+  return may;
 #else
-  return false;
+  (void)store;
+  return true;
 #endif
 }
 
-static bool saveContactsConfig(const JsonDocument &doc) {
-#ifdef FILESYSTEM_AVAILABLE
-  String output;
-  serializeJson(doc, output);
-  gContactsCache = output;
-  gContactsCacheValid = true;
+// Whether a text of this size may be saved to this file. The loader reads no more than
+// maxBytes, and a file that it does not read is of no use at the next start.
+static bool storeFits(uint8_t store, size_t bytes) {
+  static bool said[STORE_COUNT];
+  const ServerStoreDef &def = kServerStores[store];
+  if (def.maxBytes == 0 || bytes <= def.maxBytes) {
+    said[store] = false;
+    return true;
+  }
+  if (!said[store]) {
+    said[store] = true;
+    char msg[144];
+    snprintf(msg, sizeof(msg), "Not saved: the %s file would be %lu bytes, and at most %lu are read back", def.name,
+             (unsigned long)bytes, (unsigned long)def.maxBytes);
+    Serial.println(msg);
+    addServerSerialLog(msg, "error", "storage");
+  }
+  return false;
+}
 
+// Whether a store that holds what a person set can be worked with: its file was read (or is
+// damaged, and will be moved aside), or nothing was saved yet. While its file was not read,
+// memory holds none of it: nothing may be changed there and saved. The load is tried again
+// here, at most once a minute. Call it only where no pointer into the store's data is held:
+// a load that works puts the file's data in memory.
+static bool storeUsable(uint8_t store) {
+  if (gStored[store] != TANKALARM_STORED_UNREAD) {
+    return true;
+  }
+  const unsigned long nowMs = millis();
+  if (!gStoreRetried[store] || (nowMs - gStoreRetryMillis[store]) >= STORE_RETRY_INTERVAL_MS) {
+    gStoreRetried[store] = true;
+    gStoreRetryMillis[store] = nowMs;
+    switch (store) {
+      case STORE_HISTORY_SETTINGS: loadHistorySettings(); break;
+      case STORE_CLIENT_CONFIGS:   loadClientConfigSnapshots(); break;
+      case STORE_CALIBRATION:      loadCalibrationData(); break;
+      default: break;  // the contacts are read at every use; the others are moved aside by a save
+    }
+  }
+  return gStored[store] != TANKALARM_STORED_UNREAD;
+}
+
+// Reads one of the JSON files into doc and takes down what was found. While the file is there
+// and is not read, the read is tried up to `attempts` times. Returns true when doc holds the
+// file; doc is empty otherwise.
+static bool loadStoreJson(uint8_t store, JsonDocument &doc, uint8_t attempts, bool wantArray) {
+  TankAlarmStored found = TANKALARM_STORED_UNREAD;
+#ifdef POSIX_FILE_IO_AVAILABLE
+  const ServerStoreDef &def = kServerStores[store];
+  for (uint8_t attempt = 0; attempt < attempts; ++attempt) {
+    if (attempt > 0) {
+      delay(TANKALARM_STORED_LOAD_RETRY_MS);
+    }
+    char *text = nullptr;
+    size_t len = 0;
+    found = tankalarm_posix_read_saved(def.path, def.maxBytes, &text, &len);
+    if (found == TANKALARM_STORED_READ) {
+      doc.clear();
+      const DeserializationError err = deserializeJson(doc, text, len);
+      free(text);
+      if (err == DeserializationError::NoMemory) {
+        found = TANKALARM_STORED_UNREAD;  // not the file's fault: it may parse at the next try
+      } else if (err || (wantArray ? !doc.is<JsonArray>() : !doc.is<JsonObject>())) {
+        found = TANKALARM_STORED_DAMAGED;  // read whole, and not what this file holds
+      }
+      if (found != TANKALARM_STORED_READ) {
+        Serial.print(F("Stored "));
+        Serial.print(def.name);
+        Serial.print(F(" file does not parse: "));
+        Serial.println(err ? err.c_str() : "not the expected kind of document");
+      }
+    }
+    if (found != TANKALARM_STORED_UNREAD) {
+      break;
+    }
+  }
+#else
+  (void)attempts;
+  (void)wantArray;
+#endif
+  if (found != TANKALARM_STORED_READ) {
+    doc.clear();
+  }
+  storeNoteLoad(store, found);
+  return found == TANKALARM_STORED_READ;
+}
+
+// Loads a store that has a reader of its own (the line files), and takes down what was
+// found. While the file is there and does not read, the reader is called again: up to
+// TANKALARM_STORED_LOAD_ATTEMPTS times at a first load, once at a later one (storeUsable()
+// comes back every minute).
+static TankAlarmStored loadStoredWithRetries(uint8_t store, TankAlarmStored (*readStore)()) {
+  const uint8_t attempts =
+      (gStored[store] == TANKALARM_STORED_UNREAD) ? 1 : TANKALARM_STORED_LOAD_ATTEMPTS;
+  TankAlarmStored found = TANKALARM_STORED_UNREAD;
+  for (uint8_t attempt = 0; attempt < attempts; ++attempt) {
+    if (attempt > 0) {
+      delay(TANKALARM_STORED_LOAD_RETRY_MS);
+    }
+    found = readStore();
+    if (found != TANKALARM_STORED_UNREAD) {
+      break;
+    }
+  }
+  storeNoteLoad(store, found);
+  return found;
+}
+
+// Once a minute, from loop(): tries again to read what a person set and was not read, and
+// writes the contact changes that waited for the contacts to read.
+static void serviceStoredFiles() {
+  storeUsable(STORE_HISTORY_SETTINGS);
+  storeUsable(STORE_CLIENT_CONFIGS);
+  storeUsable(STORE_CALIBRATION);
+  applyHeldContactChanges();
+}
+
+// Keeps a STOP or START that could not be recorded in the contacts (see gHeldOptOuts).
+static void holdOptOut(const char *value, bool email, bool optedOut) {
+  if (!value || value[0] == '\0') {
+    return;
+  }
+  HeldOptOut *slot = nullptr;
+  for (uint8_t i = 0; i < gHeldOptOutCount; ++i) {
+    HeldOptOut &held = gHeldOptOuts[i];
+    if (held.email == email &&
+        (email ? sameEmailAddress(held.value, value) : samePhoneNumber(held.value, value))) {
+      slot = &held;  // the newer word replaces the older one
+      break;
+    }
+  }
+  if (!slot) {
+    if (gHeldOptOutCount >= MAX_HELD_OPTOUTS) {
+      // Room for the newest: the oldest goes.
+      Serial.print(F("Opt-out change dropped, too many wait: "));
+      Serial.println(gHeldOptOuts[0].value);
+      addServerSerialLog("An opt-out change that waited for the contacts was dropped", "error", "storage");
+      memmove(&gHeldOptOuts[0], &gHeldOptOuts[1], sizeof(HeldOptOut) * (MAX_HELD_OPTOUTS - 1));
+      gHeldOptOutCount = MAX_HELD_OPTOUTS - 1;
+    }
+    slot = &gHeldOptOuts[gHeldOptOutCount++];
+  }
+  strlcpy(slot->value, value, sizeof(slot->value));
+  slot->email = email;
+  slot->optedOut = optedOut;
+  Serial.print(F("Opt-out change held in memory until the contacts read: "));
+  Serial.println(slot->value);
+  addServerSerialLog("Opt-out change held in memory: the stored contacts could not be read", "warn", "storage");
+}
+
+// What a held STOP or START says about a number or an address: 1 opted out, 0 opted in,
+// -1 nothing is held for it.
+static int8_t heldOptOut(const char *value, bool email) {
+  for (uint8_t i = 0; i < gHeldOptOutCount; ++i) {
+    const HeldOptOut &held = gHeldOptOuts[i];
+    if (held.email == email &&
+        (email ? sameEmailAddress(held.value, value) : samePhoneNumber(held.value, value))) {
+      return held.optedOut ? 1 : 0;
+    }
+  }
+  return -1;
+}
+
+// Keeps the contact list a viewer sent while the stored contacts could not be read: the
+// newest one only, as the viewer always sends its whole list.
+static void holdViewerContacts(const JsonDocument &note, double epoch) {
+  String body;
+  serializeJson(note, body);
+  const bool whole = (body.length() > 0 && body.length() == measureJson(note));
+  if (whole) {
+    gHeldViewerContacts = body;
+  }
+  if (!whole || gHeldViewerContacts.length() != body.length()) {
+    gHeldViewerContacts = String();
+    Serial.println(F("Viewer contacts dropped: the stored contacts could not be read, and no memory to hold the list"));
+    addServerSerialLog("Viewer contacts dropped: stored contacts not read, no memory to hold them", "error", "storage");
+    return;
+  }
+  gHeldViewerContactsEpoch = epoch;
+  Serial.println(F("Viewer contacts held in memory until the stored contacts read"));
+  addServerSerialLog("Viewer contacts held in memory: the stored contacts could not be read", "warn", "storage");
+}
+
+// Writes the contact changes that waited for the stored contacts to read: all held opt-out
+// changes in one save, then the viewer's list. Called once a minute.
+static void applyHeldContactChanges() {
+  if (gHeldOptOutCount == 0 && gHeldViewerContacts.length() == 0) {
+    return;
+  }
+  if (gHeldOptOutCount > 0) {
+    JsonDocument contactsDoc;
+    if (readContactsConfig(contactsDoc) == TANKALARM_STORED_UNREAD) {
+      return;  // they go on waiting
+    }
+    bool changed = false;
+    for (uint8_t i = 0; i < gHeldOptOutCount; ++i) {
+      const HeldOptOut &held = gHeldOptOuts[i];
+      if (held.email ? editEmailOptOutList(contactsDoc, held.value, held.optedOut)
+                     : editSmsOptOutList(contactsDoc, held.value, held.optedOut)) {
+        changed = true;
+      }
+    }
+    if (changed && storeContactsConfig(contactsDoc) == CONTACTS_NOT_KEPT) {
+      return;  // kept nowhere else: they go on waiting
+    }
+    gHeldOptOutCount = 0;
+    Serial.println(F("Opt-out changes that waited for the contacts are recorded"));
+    addServerSerialLog("Opt-out changes that waited for the contacts are recorded", "info", "storage");
+  }
+  if (gHeldViewerContacts.length() > 0) {
+    JsonDocument note;
+    const DeserializationError err = deserializeJson(note, gHeldViewerContacts);
+    if (err == DeserializationError::NoMemory) {
+      return;  // at the next pass
+    }
+    const double epoch = gHeldViewerContactsEpoch;
+    gHeldViewerContacts = String();
+    if (!err) {
+      handleViewerContacts(note, epoch);  // holds the list again if the contacts still do not read
+    }
+  }
+}
+
+// The answer to a request that needs the stored contacts while they cannot be read. JSON,
+// because the pages read every answer of the contacts API as JSON.
+static void respondContactsUnread(EthernetClient &client) {
+  respondJson(client,
+              String(F("{\"success\":false,\"saved\":false,\"error\":\"The stored contacts could not be read just now, so nothing was changed. Try again in a minute.\"}")),
+              503);
+}
+
+// The answer to an opt-out change from a page that was not recorded: the stored contacts
+// could not be read, or the changed list could not be kept (setSmsOptOut()).
+static void respondOptOutNotRecorded(EthernetClient &client) {
+  respondJson(client,
+              String(F("{\"success\":false,\"saved\":false,\"error\":\"The opt-out list was not changed: the stored contacts could not be read just now, or the change could not be saved. Try again in a minute.\"}")),
+              503);
+}
+
+// Reads the contacts: from the copy in memory when there is one, else from the file.
+// TANKALARM_STORED_READ: doc holds them. Any other answer leaves doc empty:
+//   NONE     nothing was saved yet; a save starts the file
+//   UNREAD   they are there and were not read this time. Nothing may be built on doc and
+//            saved: it would take the place of every contact and opt-out in the file.
+//   DAMAGED  the file was read whole and does not parse; a save moves it aside first
+static TankAlarmStored readContactsConfig(JsonDocument &doc) {
+#ifdef FILESYSTEM_AVAILABLE
+  if (gContactsCacheValid) {
+    const DeserializationError cacheErr = deserializeJson(doc, gContactsCache);
+    if (!cacheErr) {
+      return TANKALARM_STORED_READ;
+    }
+    doc.clear();
+    if (cacheErr == DeserializationError::NoMemory) {
+      // The copy in memory is the newest there is: the file is older when its last write
+      // failed. So no reading of the file in its place.
+      return TANKALARM_STORED_UNREAD;
+    }
+    gContactsCacheValid = false;  // a copy that does not parse is of no use
+    gContactsCache = String();
+  }
   #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
-    if (!mbedFS) return false;
-    return serverWriteFileAtomic("/fs/contacts_config.json",
-                                 output.c_str(), output.length());
+    if (!mbedFS) {
+      doc.clear();
+      return TANKALARM_STORED_NONE;  // no storage: nothing to read, and nothing to write over
+    }
+    loadStoreJson(STORE_CONTACTS, doc, 1, false);
+    return gStored[STORE_CONTACTS];
   #else
-    return tankalarm_littlefs_write_file_atomic(CONTACTS_CONFIG_PATH,
-            (const uint8_t *)output.c_str(), output.length());
+    if (!LittleFS.exists(CONTACTS_CONFIG_PATH)) {
+      doc.clear();
+      return TANKALARM_STORED_NONE;
+    }
+    File file = LittleFS.open(CONTACTS_CONFIG_PATH, "r");
+    if (!file) {
+      doc.clear();
+      return TANKALARM_STORED_UNREAD;
+    }
+    DeserializationError err = deserializeJson(doc, file);
+    file.close();
+    if (!err) {
+      return TANKALARM_STORED_READ;
+    }
+    doc.clear();
+    return (err == DeserializationError::NoMemory) ? TANKALARM_STORED_UNREAD : TANKALARM_STORED_DAMAGED;
   #endif
 #else
-  return false;
+  doc.clear();
+  return TANKALARM_STORED_NONE;
 #endif
+}
+
+// For the callers that only read: true when doc holds the contacts.
+static bool loadContactsConfig(JsonDocument &doc) {
+  return readContactsConfig(doc) == TANKALARM_STORED_READ;
+}
+
+// Keeps a contacts document: as the copy in memory, and in the file. CONTACTS_WRITTEN,
+// CONTACTS_IN_MEMORY (the write failed: lost at the next restart) or CONTACTS_NOT_KEPT.
+// A text that is not the whole document is neither kept nor written, and nothing is written
+// over contacts that were not read (the callers do not come here with those: readContactsConfig()).
+static uint8_t storeContactsConfig(const JsonDocument &doc) {
+#ifdef FILESYSTEM_AVAILABLE
+  if (doc.overflowed()) {
+    Serial.println(F("Contacts not saved: the document ran out of memory"));
+    return CONTACTS_NOT_KEPT;
+  }
+  String output;
+  serializeJson(doc, output);
+  if (output.length() == 0 || output.length() != measureJson(doc)) {
+    Serial.println(F("Contacts not saved: no memory for the whole text"));
+    return CONTACTS_NOT_KEPT;
+  }
+  if (!storeFits(STORE_CONTACTS, output.length())) {
+    return CONTACTS_NOT_KEPT;
+  }
+  #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
+    if (mbedFS && !storeMaySave(STORE_CONTACTS)) {
+      return CONTACTS_NOT_KEPT;
+    }
+  #endif
+
+  gContactsCache = output;
+  gContactsCacheValid = (gContactsCache.length() == output.length());
+  if (!gContactsCacheValid) {
+    gContactsCache = String();  // no memory for the copy: the file is read instead
+  }
+
+  bool written = false;
+  #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
+    if (mbedFS) {
+      written = serverWriteFileAtomic("/fs" CONTACTS_CONFIG_PATH, output.c_str(), output.length());
+      if (written) {
+        gStored[STORE_CONTACTS] = TANKALARM_STORED_READ;  // the file is what memory holds
+      }
+    }
+  #else
+    written = tankalarm_littlefs_write_file_atomic(CONTACTS_CONFIG_PATH,
+            (const uint8_t *)output.c_str(), output.length());
+  #endif
+  if (written) {
+    return CONTACTS_WRITTEN;
+  }
+  return gContactsCacheValid ? CONTACTS_IN_MEMORY : CONTACTS_NOT_KEPT;
+#else
+  (void)doc;
+  return CONTACTS_NOT_KEPT;
+#endif
+}
+
+// true when the contacts were written to flash.
+static bool saveContactsConfig(const JsonDocument &doc) {
+  return storeContactsConfig(doc) == CONTACTS_WRITTEN;
 }
 
 static void handleContactsGet(EthernetClient &client) {
   JsonDocument doc;
-  bool loaded = loadContactsConfig(doc);
+  const TankAlarmStored storedState = readContactsConfig(doc);
+  if (storedState == TANKALARM_STORED_UNREAD) {
+    // Empty lists would pass for "no contacts", and the page would save them back.
+    respondContactsUnread(client);
+    return;
+  }
+  bool loaded = (storedState == TANKALARM_STORED_READ);
   
   // Use existing arrays if loaded, otherwise create empty ones
   // Note: .to<JsonArray>() would overwrite existing data, so we use conditional creation
@@ -18923,7 +22972,14 @@ static void handleContactsPost(EthernetClient &client, const String &body) {
   // explicitly present but empty in the request still clears the list — intended.)
   // v2.2.3: `stored` hoisted out of the block — also used for the welcome-SMS diff below.
   JsonDocument stored;
-  bool haveStored = loadContactsConfig(stored);
+  const TankAlarmStored storedState = readContactsConfig(stored);
+  if (storedState == TANKALARM_STORED_UNREAD) {
+    // The lists this request does not send, and both opt-out lists, come from the stored
+    // contacts. Without them this save would empty those lists in the file.
+    respondContactsUnread(client);
+    return;
+  }
+  bool haveStored = (storedState == TANKALARM_STORED_READ);
   {
     const char *mergeKeys[5] = { "contacts", "dailyReportRecipients", "smsAlertRecipients", "emailAlertRecipients", "serverSmsRecipients" };
     for (uint8_t i = 0; i < 5; ++i) {
@@ -18975,12 +23031,19 @@ static void handleContactsPost(EthernetClient &client, const String &body) {
     doc["emailOptOut"].to<JsonArray>();
   }
 
-  String cachePayload;
-  serializeJson(doc, cachePayload);
-  gContactsCache = cachePayload;
-  gContactsCacheValid = true;
-
-  bool saved = saveContactsConfig(doc);
+  // storeContactsConfig() makes the text the copy in memory once it is known to be whole.
+  const uint8_t kept = storeContactsConfig(doc);
+  if (kept == CONTACTS_NOT_KEPT) {
+    respondJson(client,
+                String(F("{\"success\":false,\"saved\":false,\"error\":\"The contacts could not be saved: the list is too large, or memory is short.\"}")),
+                500);
+    return;
+  }
+  bool saved = (kept == CONTACTS_WRITTEN);
+  bool scheduleSaved = true;
+  // A report time that this page set and that did not reach the flash. It is saved again by
+  // every later save of this page, changed or not, and the answer says so until one goes through.
+  static bool scheduleUnsaved = false;
 
   // v2.2.3: welcome-text newly enrolled SMS recipients (diff of enrolled phone sets
   // before/after this save; also catches an enrolled contact whose number was edited).
@@ -19007,7 +23070,7 @@ static void handleContactsPost(EthernetClient &client, const String &body) {
       gConfig.dailyMinute = (uint8_t)minute;
       gConfig.dailyTzOffsetMinutes = (int16_t)tz;
       gConfig.dailyDstEnabled = dst;
-      saveConfig(gConfig);
+      scheduleUnsaved = true;
       scheduleNextDailyEmail();
       Serial.print(F("Daily report schedule updated: "));
       Serial.print(hour);
@@ -19018,11 +23081,25 @@ static void handleContactsPost(EthernetClient &client, const String &body) {
       Serial.println(dst ? F(" DST") : F(""));
     }
   }
+  // The schedule is part of the server's configuration, which saveConfig() does not save over
+  // one that could not be read (see gConfigUnread). It then holds until a restart, as it does
+  // when the save fails, and the answer says that not all of this is on the flash.
+  if (scheduleUnsaved) {
+    scheduleUnsaved = !saveConfig(gConfig);
+    scheduleSaved = !scheduleUnsaved;
+  }
 
   JsonDocument response;
   response["success"] = true;
-  response["message"] = saved ? "Contacts saved successfully" : "Contacts saved in memory; persistence unavailable";
-  response["saved"] = saved;
+  if (!saved) {
+    response["message"] = "Contacts saved in memory; persistence unavailable";
+  } else if (!scheduleSaved) {
+    response["message"] = "Contacts saved; the daily report time is in memory only";
+  } else {
+    response["message"] = "Contacts saved successfully";
+  }
+  // The page warns of a loss at the next restart when this is false.
+  response["saved"] = saved && scheduleSaved;
   
   String responseStr;
   serializeJson(response, responseStr);
@@ -19041,7 +23118,7 @@ static bool loadEmailFormat(JsonDocument &doc) {
 #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
   if (!mbedFS) return false;
   
-  FILE *file = fopen("/fs/email_format.json", "r");
+  FILE *file = tankalarm_posix_fopen_saved("/fs/email_format.json", "r");
   if (!file) {
     return false;
   }
@@ -19216,6 +23293,19 @@ static void handleServerSettingsPost(EthernetClient &client, const String &body)
   if (settings.isNull()) {
     respondStatus(client, 400, "Missing settings object");
     return;
+  }
+
+  // The archive switch is kept with the history settings. While those are there and were
+  // not read it cannot be set: saving it would put the initial values over the file. Asked
+  // before anything of this request is applied. storeUsable() first: a load that works now
+  // brings the stored switch.
+  {
+    JsonVariantConst archiveSwitch = settings["ftp"]["archiveHistory"];
+    if (!archiveSwitch.isNull() && !storeUsable(STORE_HISTORY_SETTINGS) &&
+        (archiveSwitch | true) != gHistorySettings.ftpArchiveEnabled) {
+      respondStatus(client, 503, "The stored history settings could not be read just now, so the archive switch cannot be changed and nothing was saved. Try again in a minute.");
+      return;
+    }
   }
     
   // Update Notecard Product UID (requires reinitialization)
@@ -19441,7 +23531,8 @@ static void handleServerSettingsPost(EthernetClient &client, const String &body)
     }
   }
 
-  if (!saveConfig(gConfig)) {
+  // These settings take the place of a saved configuration that could not be read.
+  if (!saveConfigOverUnread(gConfig)) {
     respondStatus(client, 500, "Failed to save settings to local storage");
     return;
   }
@@ -19554,16 +23645,34 @@ static void recalculateCalibration(SensorCalibration *cal) {
   int tempCount = 0;
   
   #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
-    FILE *file = fopen("/fs/calibration_log.txt", "r");
+    FILE *file = tankalarm_posix_fopen_stored("/fs/calibration_log.txt", "r");
     if (!file) {
+      if (mbedFS && errno != ENOENT) {
+        // The log is there and did not open. That is not a sensor without entries: the
+        // calibration in memory stays as it is, where "not calibrated" would be saved and
+        // sent to the client in its place.
+        posix_log_error("fopen", "/fs/calibration_log.txt");
+        Serial.println(F("Calibration log could not be read: the calibration is kept as it was"));
+        return;
+      }
       cal->hasLearnedCalibration = false;
       cal->hasTempCompensation = false;
       return;
     }
     
+    bool logUnread = false;  // a read failed, or there was no memory for a line
     char lineBuffer[256];
-    while (fgets(lineBuffer, sizeof(lineBuffer), file) != nullptr && totalCount < MAX_CALIBRATION_ENTRIES) {
+    // A read that failed ends the loop: what fgets() handed on then is a part of a line, and a
+    // file whose read failed is not read again (tankalarm_posix_file_size()). Read on, the log
+    // can stop the device (an assertion of LittleFS) or hand on bytes that are not its own.
+    while (fgets(lineBuffer, sizeof(lineBuffer), file) != nullptr && !ferror(file) &&
+           totalCount < MAX_CALIBRATION_ENTRIES) {
+      const size_t rawLen = strlen(lineBuffer);
       String line = String(lineBuffer);
+      if (line.length() != rawLen) {
+        logUnread = true;  // a String that got no memory is empty: not an empty line
+        break;
+      }
       line.trim();
       if (line.length() == 0) continue;
       
@@ -19571,13 +23680,18 @@ static void recalculateCalibration(SensorCalibration *cal) {
       int pos1 = line.indexOf('\t');
       if (pos1 < 0) continue;
       String uid = line.substring(0, pos1);
+      if (uid.length() != (unsigned int)pos1) {
+        logUnread = true;  // as above
+        break;
+      }
       
       int pos2 = line.indexOf('\t', pos1 + 1);
       if (pos2 < 0) continue;
-      int sensorIdx = line.substring(pos1 + 1, pos2).toInt();
+      char field[STORED_NUMBER_ROOM];  // one number of the line, read where it is (storedField())
+      int sensorIdx = atol(storedField(line, pos1 + 1, pos2, field, sizeof(field)));
       
       // Check if this entry matches our sensor
-      if (uid != String(cal->clientUid) || sensorIdx != cal->sensorIndex) continue;
+      if (!uid.equals(cal->clientUid) || sensorIdx != cal->sensorIndex) continue;
       
       int pos3 = line.indexOf('\t', pos2 + 1);
       if (pos3 < 0) continue;
@@ -19585,7 +23699,7 @@ static void recalculateCalibration(SensorCalibration *cal) {
       
       int pos4 = line.indexOf('\t', pos3 + 1);
       if (pos4 < 0) continue;
-      float sensorReading = line.substring(pos3 + 1, pos4).toFloat();
+      float sensorReading = (float)atof(storedField(line, pos3 + 1, pos4, field, sizeof(field)));
       
       int pos5 = line.indexOf('\t', pos4 + 1);
       float verifiedLevel = 0.0f;
@@ -19593,21 +23707,21 @@ static void recalculateCalibration(SensorCalibration *cal) {
       
       if (pos5 < 0) {
         // Old format without temperature
-        verifiedLevel = line.substring(pos4 + 1).toFloat();
+        verifiedLevel = (float)atof(storedField(line, pos4 + 1, -1, field, sizeof(field)));
       } else {
-        verifiedLevel = line.substring(pos4 + 1, pos5).toFloat();
+        verifiedLevel = (float)atof(storedField(line, pos4 + 1, pos5, field, sizeof(field)));
         // Check for temperature field
         int pos6 = line.indexOf('\t', pos5 + 1);
         if (pos6 < 0) {
           // Could be temp only or notes only (old format)
-          String remaining = line.substring(pos5 + 1);
-          float tempVal = remaining.toFloat();
-          if (tempVal != 0.0f || remaining.startsWith("0") || remaining.startsWith("-")) {
+          const char *remaining = storedField(line, pos5 + 1, -1, field, sizeof(field));
+          float tempVal = (float)atof(remaining);
+          if (tempVal != 0.0f || remaining[0] == '0' || remaining[0] == '-') {
             temperature = tempVal;
           }
         } else {
           // New format with temperature and notes
-          temperature = line.substring(pos5 + 1, pos6).toFloat();
+          temperature = (float)atof(storedField(line, pos5 + 1, pos6, field, sizeof(field)));
         }
       }
       
@@ -19625,7 +23739,16 @@ static void recalculateCalibration(SensorCalibration *cal) {
       }
     }
     
+    // A read error ends fgets() like the end of the file does: only ferror() tells them apart.
+    if (ferror(file)) {
+      logUnread = true;
+    }
     fclose(file);
+    if (logUnread) {
+      // A fit from a part of the sensor's points is not its calibration.
+      Serial.println(F("Calibration log was not read whole: the calibration is kept as it was"));
+      return;
+    }
   #else
     if (!LittleFS.exists(CALIBRATION_LOG_PATH)) {
       cal->hasLearnedCalibration = false;
@@ -19929,115 +24052,203 @@ static void redispatchConfigWithCalibration(const char *clientUid) {
   dispatchClientConfig(clientUid, doc.as<JsonVariantConst>());
 }
 
-static void saveCalibrationEntry(const char *clientUid, uint8_t sensorIndex, double timestamp, 
+// Appends the entry to the calibration log, then has the sensor's calibration fitted again from
+// the log (recalculateCalibration(), which does not say whether it could read the log).
+// false when the append did not report success (nothing is then fitted, saved or sent to the
+// client): the caller says so, where it used to answer "saved" for an entry that was dropped.
+// After a close that reported an error the entry can be in the log all the same, and entering it
+// again then stores it twice: the caller's answer asks to look at the log first.
+static bool saveCalibrationEntry(const char *clientUid, uint8_t sensorIndex, double timestamp,
                                   float sensorReading, float verifiedLevelInches, float temperatureF, const char *notes) {
 #ifdef FILESYSTEM_AVAILABLE
   // Format: clientUid\tsensorIndex\ttimestamp\tsensorReading\tverifiedLevel\ttemperatureF\tnotes
-  char entry[256];
-  snprintf(entry, sizeof(entry), "%s\t%d\t%.0f\t%.2f\t%.2f\t%.1f\t%s\n",
-           clientUid, sensorIndex, timestamp, sensorReading, verifiedLevelInches, 
-           temperatureF, notes ? notes : "");
+  // One line per entry, whatever the notes hold: they go in as one line of text, cut so that the
+  // whole entry and its newline fit (TankAlarm_CalibrationLog.h).
+  char entry[CALIBRATION_LOG_LINE_MAX];
+  calibrationLogFormatEntry(entry, sizeof(entry), clientUid, sensorIndex, timestamp,
+                            sensorReading, verifiedLevelInches, temperatureF, notes);
   
   #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
-    FILE *file = fopen("/fs/calibration_log.txt", "a");
+    // A log left only in its .tmp goes back in place first: a new log beside it would leave the
+    // .tmp to be removed at the next start, with the entries it holds.
+    bool appended = false;
+    FILE *file = nullptr;
+    if (tankalarm_posix_put_tmp_in_place("/fs/calibration_log.txt", "/fs/calibration_log.txt.tmp")) {
+      file = fopen("/fs/calibration_log.txt", "a");
+    }
     if (file) {
-      fputs(entry, file);
-      fclose(file);
+      const bool written = fputs(entry, file) >= 0;
+      // The entry reaches the flash in fclose(): only when that returns 0 is it known to be in
+      // the log.
+      appended = (fclose(file) == 0) && written;
     }
   #else
+    bool appended = false;
     File file = LittleFS.open(CALIBRATION_LOG_PATH, "a");
     if (file) {
-      file.print(entry);
+      appended = file.print(entry) == strlen(entry);
       file.close();
     }
   #endif
+  if (!appended) {
+    Serial.println(F("Calibration entry could not be written to the log"));
+    return false;
+  }
   
   // Update calibration for this sensor
   SensorCalibration *cal = findOrCreateSensorCalibration(clientUid, sensorIndex);
   if (cal) {
     // recalculateCalibration will read the file and update entryCount
     recalculateCalibration(cal);
-    saveCalibrationData();
+    if (!saveCalibrationData()) {
+      // The entry is in the log, so the answer stays "saved", and what the fit made of the log is
+      // in memory. Only the saved figures are behind: a restart reads the earlier ones, and they
+      // stay until another entry for this sensor is fitted and saved.
+      Serial.println(F("Calibration figures could not be saved; the entry itself is in the log"));
+    }
     // Push the freshly fitted coefficients to the client so its locally-computed level matches
     // the server (P1-5). Only worth a config round-trip once we actually have a calibration.
     if (cal->hasLearnedCalibration) {
       redispatchConfigWithCalibration(clientUid);
     }
   }
+  return true;
+#else
+  return false;  // no file system: there is no log to add the entry to
 #endif
 }
 
+// Loads the stored calibrations, and takes down what was found (kServerStores). While they
+// are there and do not read, memory holds none of them, nothing saves over them, no point is
+// added and no calibration reset, and the load is tried again once a minute and when a
+// person's request needs them.
 static void loadCalibrationData() {
+  const TankAlarmStored found = loadStoredWithRetries(STORE_CALIBRATION, readCalibrationData);
+  if (found == TANKALARM_STORED_UNREAD) {
+    return;  // said by storeNoteLoad()
+  }
+  Serial.print(F("Loaded "));
+  Serial.print(gSensorCalibrationCount);
+  Serial.println(F(" sensor calibration records"));
+}
+
+// Reads the stored calibrations into memory:
+//   NONE     none were saved yet (or there is no storage)
+//   READ     memory holds every record of the file
+//   UNREAD   the file is there and was not read whole: it did not open, a read failed, or
+//            there was no memory for a line. Memory then holds none of it.
+//   DAMAGED  it was read whole, and no line of it is a record
+static TankAlarmStored readCalibrationData() {
   gSensorCalibrationCount = 0;
   
 #ifdef FILESYSTEM_AVAILABLE
   #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
-    FILE *file = fopen("/fs/calibration_data.txt", "r");
-    if (!file) return;
+    if (!mbedFS) {
+      return TANKALARM_STORED_NONE;
+    }
+    FILE *file = tankalarm_posix_fopen_stored("/fs/calibration_data.txt", "r");
+    if (!file) {
+      if (errno == ENOENT) {
+        return TANKALARM_STORED_NONE;  // neither the file nor its .tmp
+      }
+      posix_log_error("fopen", "/fs/calibration_data.txt");
+      return TANKALARM_STORED_UNREAD;
+    }
+    bool unread = false;     // no memory for a line: the line is in the file all the same
+    uint16_t linesSeen = 0;  // lines that are not empty
     
     char lineBuffer[384];
-    while (fgets(lineBuffer, sizeof(lineBuffer), file) != nullptr && gSensorCalibrationCount < MAX_CALIBRATION_SENSORS) {
+    // A read that failed ends the loop: what fgets() handed on then is a part of a line, and a
+    // file whose read failed is not read again (tankalarm_posix_file_size()). The file then
+    // counts as not read (below).
+    while (fgets(lineBuffer, sizeof(lineBuffer), file) != nullptr && !ferror(file) &&
+           gSensorCalibrationCount < MAX_CALIBRATION_SENSORS) {
+      const size_t rawLen = strlen(lineBuffer);
       String line = String(lineBuffer);
+      if (line.length() != rawLen) {
+        unread = true;  // a String that got no memory is empty: not an empty line
+        break;
+      }
       line.trim();
       if (line.length() == 0) continue;
+      linesSeen++;
       
       // Parse: clientUid\tsensorIndex\tslope\toffset\trSquared\tentryCount\thasCalibration\tlastEpoch\ttempCoef\thasTempComp\ttempEntryCount
       SensorCalibration &cal = gSensorCalibrations[gSensorCalibrationCount];
       memset(&cal, 0, sizeof(SensorCalibration));
+      char field[STORED_NUMBER_ROOM];  // one number of the line, read where it is (storedField())
       
       int pos1 = line.indexOf('\t');
       if (pos1 < 0) continue;
+      const String uidField = line.substring(0, pos1);
+      if (uidField.length() != (unsigned int)pos1) {
+        unread = true;  // as above
+        break;
+      }
       // validate the complete field before it is copied: a truncated overlong id must not pass
-      if (!isValidClientUid(line.substring(0, pos1).c_str())) continue;
-      strlcpy(cal.clientUid, line.substring(0, pos1).c_str(), sizeof(cal.clientUid));
+      if (!isValidClientUid(uidField.c_str())) continue;
+      strlcpy(cal.clientUid, uidField.c_str(), sizeof(cal.clientUid));
       
       int pos2 = line.indexOf('\t', pos1 + 1);
       if (pos2 < 0) continue;
-      cal.sensorIndex = line.substring(pos1 + 1, pos2).toInt();
+      cal.sensorIndex = atol(storedField(line, pos1 + 1, pos2, field, sizeof(field)));
       
       int pos3 = line.indexOf('\t', pos2 + 1);
       if (pos3 < 0) continue;
-      cal.learnedSlope = line.substring(pos2 + 1, pos3).toFloat();
+      cal.learnedSlope = (float)atof(storedField(line, pos2 + 1, pos3, field, sizeof(field)));
       
       int pos4 = line.indexOf('\t', pos3 + 1);
       if (pos4 < 0) continue;
-      cal.learnedOffset = line.substring(pos3 + 1, pos4).toFloat();
+      cal.learnedOffset = (float)atof(storedField(line, pos3 + 1, pos4, field, sizeof(field)));
       
       int pos5 = line.indexOf('\t', pos4 + 1);
       if (pos5 < 0) continue;
-      cal.rSquared = line.substring(pos4 + 1, pos5).toFloat();
+      cal.rSquared = (float)atof(storedField(line, pos4 + 1, pos5, field, sizeof(field)));
       
       int pos6 = line.indexOf('\t', pos5 + 1);
       if (pos6 < 0) continue;
-      cal.entryCount = line.substring(pos5 + 1, pos6).toInt();
+      cal.entryCount = atol(storedField(line, pos5 + 1, pos6, field, sizeof(field)));
       
       int pos7 = line.indexOf('\t', pos6 + 1);
       if (pos7 < 0) continue;
-      cal.hasLearnedCalibration = line.substring(pos6 + 1, pos7).toInt() == 1;
+      cal.hasLearnedCalibration = atol(storedField(line, pos6 + 1, pos7, field, sizeof(field))) == 1;
       
       int pos8 = line.indexOf('\t', pos7 + 1);
       if (pos8 < 0) continue;
-      cal.lastCalibrationEpoch = atof(line.substring(pos7 + 1, pos8).c_str());
+      cal.lastCalibrationEpoch = atof(storedField(line, pos7 + 1, pos8, field, sizeof(field)));
       
       int pos9 = line.indexOf('\t', pos8 + 1);
       if (pos9 < 0) continue;
-      cal.learnedTempCoef = line.substring(pos8 + 1, pos9).toFloat();
+      cal.learnedTempCoef = (float)atof(storedField(line, pos8 + 1, pos9, field, sizeof(field)));
       
       int pos10 = line.indexOf('\t', pos9 + 1);
       if (pos10 < 0) continue;
-      cal.hasTempCompensation = line.substring(pos9 + 1, pos10).toInt() == 1;
+      cal.hasTempCompensation = atol(storedField(line, pos9 + 1, pos10, field, sizeof(field))) == 1;
       
-      cal.tempEntryCount = line.substring(pos10 + 1).toInt();
+      cal.tempEntryCount = atol(storedField(line, pos10 + 1, -1, field, sizeof(field)));
       
       gSensorCalibrationCount++;
     }
     
+    // A read error ends fgets() like the end of the file does: only ferror() tells them apart.
+    if (ferror(file)) {
+      unread = true;
+    }
     fclose(file);
+    if (unread) {
+      gSensorCalibrationCount = 0;  // a part of the calibrations is not a set to work on
+      Serial.println(F("Calibration data was not read whole"));
+      return TANKALARM_STORED_UNREAD;
+    }
+    if (linesSeen > 0 && gSensorCalibrationCount == 0) {
+      return TANKALARM_STORED_DAMAGED;
+    }
+    return TANKALARM_STORED_READ;
   #else
-    if (!LittleFS.exists("/calibration_data.txt")) return;
+    if (!LittleFS.exists("/calibration_data.txt")) return TANKALARM_STORED_NONE;
     
     File file = LittleFS.open("/calibration_data.txt", "r");
-    if (!file) return;
+    if (!file) return TANKALARM_STORED_UNREAD;
     
     while (file.available() && gSensorCalibrationCount < MAX_CALIBRATION_SENSORS) {
       String line = file.readStringUntil('\n');
@@ -20096,20 +24307,27 @@ static void loadCalibrationData() {
     }
     
     file.close();
+    return TANKALARM_STORED_READ;
   #endif
+#else
+  return TANKALARM_STORED_NONE;
 #endif
-  
-  Serial.print(F("Loaded "));
-  Serial.print(gSensorCalibrationCount);
-  Serial.println(F(" sensor calibration records"));
 }
 
-static void saveCalibrationData() {
+// false when the calibration figures did not reach the file: a restart would then read the ones
+// that were saved before.
+static bool saveCalibrationData() {
 #ifdef FILESYSTEM_AVAILABLE
   #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
+    // Not over calibrations that are there and were not read: memory holds none of them
+    // then (readCalibrationData()). A damaged file is moved aside first.
+    if (mbedFS && !storeMaySave(STORE_CALIBRATION)) {
+      return false;
+    }
     // Accumulate into String, then atomic write (~80 bytes/line)
     String output;
     output.reserve(gSensorCalibrationCount * 100);
+    size_t expectedLen = 0;  // what output holds when every += had its memory
     for (uint8_t i = 0; i < gSensorCalibrationCount; ++i) {
       SensorCalibration &cal = gSensorCalibrations[i];
       // Format: uid\tsensorIndex\tslope\toffset\trSquared\tentryCount\thasLearned\tlastEpoch\ttempCoef\thasTempComp\ttempEntryCount
@@ -20120,13 +24338,25 @@ static void saveCalibrationData() {
                cal.lastCalibrationEpoch, cal.learnedTempCoef,
                cal.hasTempCompensation ? 1 : 0, cal.tempEntryCount);
       output += line;
+      expectedLen += strlen(line);
     }
-    serverWriteFileAtomic("/fs/calibration_data.txt",
-                          output.c_str(), output.length());
+    // Written only when it is whole: a String that could not grow holds a part of the lines,
+    // and that part would take the place of all of them.
+    if (output.length() != expectedLen) {
+      Serial.println(F("Calibration data not saved: no memory for the whole text"));
+      return false;
+    }
+    if (!serverWriteFileAtomic("/fs/calibration_data.txt",
+                               expectedLen ? output.c_str() : "", expectedLen)) {
+      return false;
+    }
+    gStored[STORE_CALIBRATION] = TANKALARM_STORED_READ;  // the file is what memory holds
+    return true;
   #else
     // LittleFS branch: accumulate into String, then atomic write
     String output;
     output.reserve(gSensorCalibrationCount * 100);
+    size_t expectedLen = 0;  // what output holds when every += had its memory
     for (uint8_t i = 0; i < gSensorCalibrationCount; ++i) {
       SensorCalibration &cal = gSensorCalibrations[i];
       char line[128];
@@ -20136,10 +24366,17 @@ static void saveCalibrationData() {
                cal.lastCalibrationEpoch, cal.learnedTempCoef,
                cal.hasTempCompensation ? 1 : 0, cal.tempEntryCount);
       output += line;
+      expectedLen += strlen(line);
     }
-    tankalarm_littlefs_write_file_atomic("/calibration_data.txt",
-            (const uint8_t *)output.c_str(), output.length());
+    if (output.length() != expectedLen) {  // a part of the lines is not the file (see above)
+      Serial.println(F("Calibration data not saved: no memory for the whole text"));
+      return false;
+    }
+    return tankalarm_littlefs_write_file_atomic("/calibration_data.txt",
+            (const uint8_t *)(expectedLen ? output.c_str() : ""), expectedLen);
   #endif
+#else
+  return false;
 #endif
 }
 
@@ -20183,11 +24420,23 @@ static void handleCalibrationGet(EthernetClient &client) {
   
 #ifdef FILESYSTEM_AVAILABLE
   #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
-    FILE *file = fopen("/fs/calibration_log.txt", "r");
+    // The page shows this log to tell whether an entry was saved (the answer to a POST whose save
+    // could not be confirmed asks for that check), and this open can be the file system's next
+    // call after that POST's close, which failed: LittleFS can then show it the log as it was one
+    // entry earlier (see "A file left only in its .tmp" in TankAlarm_Platform.h). A look that goes
+    // through uses that up, so the folder is looked at first, and once more where that look fails:
+    // the open would then follow a call that failed in its turn. Nothing that is read here is
+    // written back, so what the looks answer is not used further.
+    if (tankalarm_posix_path_state("/fs/calibration_log.txt") == -1) {
+      (void)tankalarm_posix_path_state("/fs/calibration_log.txt");
+    }
+    FILE *file = tankalarm_posix_fopen_saved("/fs/calibration_log.txt", "r");
     if (file) {
       char lineBuffer[256];
       int count = 0;
-      while (fgets(lineBuffer, sizeof(lineBuffer), file) != nullptr && count < 50) {
+      // A read that failed ends the loop: what it handed on is a part of a line, and a file
+      // whose read failed is not read again (tankalarm_posix_file_size()).
+      while (fgets(lineBuffer, sizeof(lineBuffer), file) != nullptr && !ferror(file) && count < 50) {
         String line = String(lineBuffer);
         line.trim();
         if (line.length() == 0) continue;
@@ -20348,6 +24597,13 @@ static void handleCalibrationPost(EthernetClient &client, const String &body) {
   if (!requireValidPin(client, pinValue)) {
     return;
   }
+
+  // While the stored calibrations are there and were not read, memory holds none of them:
+  // what this request saves would be the calibration of one sensor in the place of all.
+  if (!storeUsable(STORE_CALIBRATION)) {
+    respondStatus(client, 503, F("The stored calibrations could not be read just now, so nothing was changed. Try again in a minute."));
+    return;
+  }
   
   const char *clientUid = doc["clientUid"].as<const char *>();
   if (!clientUid || strlen(clientUid) == 0) {
@@ -20406,8 +24662,17 @@ static void handleCalibrationPost(EthernetClient &client, const String &body) {
   }
   
   double timestamp = doc["timestamp"].as<double>();
-  if (timestamp <= 0.0) {
+  // No time, or a finite one of 0 or less, means now. Minus infinity (-1e999 in the JSON reads as
+  // that) is no time at all and goes on to the check below, like NaN and plus infinity.
+  if (isfinite(timestamp) && timestamp <= 0.0) {
     timestamp = currentEpoch();
+  }
+  // An entry's time is an epoch second that fits in 32 bits, as GET /api/calibration hands it on.
+  // A later one would also make the entry too long for its line in the log
+  // (TankAlarm_CalibrationLog.h), and NaN or infinity is no time at all.
+  if (!isfinite(timestamp) || timestamp > CALIBRATION_TIMESTAMP_MAX) {
+    respondStatus(client, 400, F("Invalid timestamp (epoch seconds, at most 4294967295)"));
+    return;
   }
   
   const char *notes = doc["notes"].as<const char *>();
@@ -20438,8 +24703,15 @@ static void handleCalibrationPost(EthernetClient &client, const String &body) {
     Serial.println(F("NWS temperature: not used for calibration yet"));
   }
   
-  // Save the calibration entry with temperature
-  saveCalibrationEntry(clientUid, sensorIndex, timestamp, sensorReading, verifiedLevelInches, temperatureF, notes);
+  // Save the calibration entry with temperature. An entry that did not reach the log is not
+  // answered as saved: nothing was fitted from it, and the reading would be gone unnoticed.
+  // (After a close that reported an error it can be in the log all the same: hence the advice.
+  // A plain text, not F(): that one is made into a String first, which needs memory, and an open
+  // that found none is one way here.)
+  if (!saveCalibrationEntry(clientUid, sensorIndex, timestamp, sensorReading, verifiedLevelInches, temperatureF, notes)) {
+    respondStatus(client, 500, "Calibration entry not saved, or its save could not be confirmed. Reload the page and check the log before entering it again.");
+    return;
+  }
   
   Serial.print(F("Calibration entry added for "));
   Serial.print(clientUid);
@@ -20483,6 +24755,13 @@ static void handleCalibrationDelete(EthernetClient &client, const String &body) 
   if (!requireValidPin(client, pinValue)) {
     return;
   }
+
+  // While the stored calibrations are there and were not read, memory holds none of them:
+  // what this request saves would be the calibration of one sensor in the place of all.
+  if (!storeUsable(STORE_CALIBRATION)) {
+    respondStatus(client, 503, F("The stored calibrations could not be read just now, so nothing was changed. Try again in a minute."));
+    return;
+  }
   
   const char *clientUid = doc["clientUid"].as<const char *>();
   if (!clientUid || strlen(clientUid) == 0) {
@@ -20507,30 +24786,17 @@ static void handleCalibrationDelete(EthernetClient &client, const String &body) 
   Serial.print(F(" sensor "));
   Serial.println(sensorIndex);
   
-  // Find and reset the SensorCalibration entry
-  bool foundCalibration = false;
+  // Find the SensorCalibration entry. It is reset further down, once the sensor's entries are out
+  // of the log: a reset that left them there would be undone by the next fit from the log.
+  int calIdx = -1;
   for (uint8_t i = 0; i < gSensorCalibrationCount; ++i) {
     if (strcmp(gSensorCalibrations[i].clientUid, clientUid) == 0 && 
         gSensorCalibrations[i].sensorIndex == sensorIndex) {
-      // Reset calibration fields but keep identity
-      gSensorCalibrations[i].learnedSlope = 0.0f;
-      gSensorCalibrations[i].learnedOffset = 0.0f;
-      gSensorCalibrations[i].learnedTempCoef = 0.0f;
-      gSensorCalibrations[i].hasLearnedCalibration = false;
-      gSensorCalibrations[i].hasTempCompensation = false;
-      gSensorCalibrations[i].entryCount = 0;
-      gSensorCalibrations[i].tempEntryCount = 0;
-      gSensorCalibrations[i].rSquared = 0.0f;
-      gSensorCalibrations[i].lastCalibrationEpoch = 0.0;
-      gSensorCalibrations[i].minSensorMa = 0.0f;
-      gSensorCalibrations[i].maxSensorMa = 0.0f;
-      gSensorCalibrations[i].minLevelInches = 0.0f;
-      gSensorCalibrations[i].maxLevelInches = 0.0f;
-      foundCalibration = true;
-      Serial.println(F("SensorCalibration entry reset"));
+      calIdx = i;
       break;
     }
   }
+  const bool foundCalibration = (calIdx >= 0);
 
   // A pair with neither a live sensor record nor calibration data is unknown: nothing to reset,
   // and the calibration log is not rewritten for it.
@@ -20547,56 +24813,114 @@ static void handleCalibrationDelete(EthernetClient &client, const String &body) 
   #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
     // Read all entries, filter, then rewrite
     std::vector<String> keepEntries;
-    
-    FILE *file = fopen("/fs/calibration_log.txt", "r");
+    unsigned int keepBytes = 0;  // the kept lines as they go back into the log, a newline after each
+    // No log at all is nothing to remove. A log that is there and did not open, or that was read
+    // in part, is not rewritten: the part not read would be dropped from it.
+    bool logUnread = false;
+    // A String that gets no memory is empty, and says nothing. A line that came out empty would be
+    // skipped as a blank one and so dropped from the log, and a field that did would leave in the
+    // log an entry that was to go: every copy made here is measured against what it was made from.
+    // (The copies the vector makes of the kept lines when it grows are not: a line lost there
+    // shows in the length of the rewrite below, and nothing is written.)
+    bool noMemory = false;
+
+    // The log is read here to be written back, so the folder is looked at before the log is
+    // opened. Right after a call that failed, LittleFS can show the next call the folder as it was
+    // one change earlier (see "A file left only in its .tmp" in TankAlarm_Platform.h): an open
+    // would then read the log as it was before its last entry was added, with no error, and the
+    // rewrite would drop that entry. The look uses that up, whatever it answers. (This request,
+    // asked again right after a 500, can be that next call.) Where the look fails too, nothing is
+    // opened.
+    FILE *file = nullptr;
+    if (tankalarm_posix_path_state("/fs/calibration_log.txt") == -1) {
+      logUnread = true;
+    } else {
+      file = tankalarm_posix_fopen_saved("/fs/calibration_log.txt", "r");
+      if (!file) {
+        logUnread = (errno != ENOENT);
+      }
+    }
     if (file) {
       char lineBuffer[256];
-      while (fgets(lineBuffer, sizeof(lineBuffer), file) != nullptr) {
+      // A read that failed ends the loop: what it handed on is a part of a line, and a file
+      // whose read failed is not read again (tankalarm_posix_file_size()).
+      while (fgets(lineBuffer, sizeof(lineBuffer), file) != nullptr && !ferror(file)) {
         String line = String(lineBuffer);
+        if (line.length() != strlen(lineBuffer)) {
+          noMemory = true;
+          break;
+        }
         line.trim();
         if (line.length() == 0) continue;
         
-        // Parse clientUid and sensorIndex from entry
+        // Parse clientUid and sensorIndex from entry. A line without the two fields is kept.
+        bool remove = false;
         int pos1 = line.indexOf('\t');
-        if (pos1 < 0) {
-          keepEntries.push_back(line);
-          continue;
+        int pos2 = (pos1 < 0) ? -1 : line.indexOf('\t', pos1 + 1);
+        if (pos2 >= 0) {
+          String entryUid = line.substring(0, pos1);
+          String entrySensor = line.substring(pos1 + 1, pos2);
+          if (entryUid.length() != (unsigned int)pos1 ||
+              entrySensor.length() != (unsigned int)(pos2 - pos1 - 1)) {
+            noMemory = true;
+            break;
+          }
+          // Check if this entry matches the sensor to delete
+          remove = entryUid.equals(clientUid) && entrySensor.toInt() == (int)sensorIndex;
         }
-        String entryUid = line.substring(0, pos1);
-        
-        int pos2 = line.indexOf('\t', pos1 + 1);
-        if (pos2 < 0) {
-          keepEntries.push_back(line);
-          continue;
-        }
-        int entrySensor = line.substring(pos1 + 1, pos2).toInt();
-        
-        // Check if this entry matches the sensor to delete
-        if (entryUid == String(clientUid) && entrySensor == (int)sensorIndex) {
+        if (remove) {
           removedCount++;
-        } else {
-          keepEntries.push_back(line);
+          continue;
         }
+        keepEntries.push_back(line);
+        if (keepEntries.back().length() != line.length()) {
+          noMemory = true;
+          break;
+        }
+        keepBytes += line.length() + 1;
       }
+      logUnread = (ferror(file) != 0);
       fclose(file);
+    }
+    if (noMemory) {
+      Serial.println(F("No memory to read the calibration log; calibration not reset"));
+      // (This function's 500 answers are plain texts, not F(): that one is made into a String
+      // first, which needs memory too.)
+      respondStatus(client, 500, "Not enough memory to read the calibration log; calibration not reset");
+      return;
+    }
+    if (logUnread) {
+      Serial.println(F("Calibration log could not be read; calibration not reset"));
+      respondStatus(client, 500, "Failed to read the calibration log; calibration not reset");
+      return;
     }
     
     // Rewrite the file without the deleted entries — atomic write
     if (removedCount > 0) {
       String output;
-      output.reserve(keepEntries.size() * 128);
+      output.reserve(keepBytes);
       for (size_t i = 0; i < keepEntries.size(); i++) {
         output += keepEntries[i];
         output += '\n';
       }
+      // A String that could not grow leaves out what was added to it: such a text is not the log
+      // without the sensor's entries, and is not written.
+      if (output.length() != keepBytes) {
+        Serial.println(F("No memory to rewrite the calibration log; calibration not reset"));
+        respondStatus(client, 500, "Not enough memory to rewrite the calibration log; calibration not reset");
+        return;
+      }
       if (!serverWriteFileAtomic("/fs/calibration_log.txt",
                                  output.c_str(), output.length())) {
-        Serial.println(F("Failed to rewrite calibration log"));
-      } else {
-        Serial.print(F("Removed "));
-        Serial.print(removedCount);
-        Serial.println(F(" calibration log entries"));
+        // The entries are still in the log, and nothing was reset: answering "removed" would
+        // leave them to bring the old calibration back at the next fit.
+        Serial.println(F("Failed to rewrite calibration log; calibration not reset"));
+        respondStatus(client, 500, "Failed to rewrite the calibration log; calibration not reset");
+        return;
       }
+      Serial.print(F("Removed "));
+      Serial.print(removedCount);
+      Serial.println(F(" calibration log entries"));
     }
   #else
     // LittleFS implementation
@@ -20643,19 +24967,46 @@ static void handleCalibrationDelete(EthernetClient &client, const String &body) 
         }
         if (!tankalarm_littlefs_write_file_atomic(CALIBRATION_LOG_PATH,
                 (const uint8_t *)output.c_str(), output.length())) {
-          Serial.println(F("Failed to rewrite calibration log"));
-        } else {
-          Serial.print(F("Removed "));
-          Serial.print(removedCount);
-          Serial.println(F(" calibration log entries"));
+          Serial.println(F("Failed to rewrite calibration log; calibration not reset"));
+          respondStatus(client, 500, "Failed to rewrite the calibration log; calibration not reset");
+          return;
         }
+        Serial.print(F("Removed "));
+        Serial.print(removedCount);
+        Serial.println(F(" calibration log entries"));
       }
     }
   #endif
 #endif
   
-  // Save updated calibration data
-  saveCalibrationData();
+  // The log no longer holds the sensor's entries (or never did): reset the calibration fields
+  // but keep identity. (The build that is not for Mbed does not tell a log that it could not
+  // open or read from one that holds no such entries.)
+  if (foundCalibration) {
+    SensorCalibration &cal = gSensorCalibrations[calIdx];
+    cal.learnedSlope = 0.0f;
+    cal.learnedOffset = 0.0f;
+    cal.learnedTempCoef = 0.0f;
+    cal.hasLearnedCalibration = false;
+    cal.hasTempCompensation = false;
+    cal.entryCount = 0;
+    cal.tempEntryCount = 0;
+    cal.rSquared = 0.0f;
+    cal.lastCalibrationEpoch = 0.0;
+    cal.minSensorMa = 0.0f;
+    cal.maxSensorMa = 0.0f;
+    cal.minLevelInches = 0.0f;
+    cal.maxLevelInches = 0.0f;
+    Serial.println(F("SensorCalibration entry reset"));
+  }
+
+  // Save the reset. Where that fails it holds only until a restart, which reads the figures saved
+  // before: the caller is told, and can ask again. Without an entry nothing was reset, and there
+  // is nothing to save.
+  if (foundCalibration && !saveCalibrationData()) {
+    respondStatus(client, 500, "Calibration reset, but saving it failed; it may come back after a restart");
+    return;
+  }
   
   String responseMsg = F("Calibration reset for sensor ");
   responseMsg += String(sensorIndex);

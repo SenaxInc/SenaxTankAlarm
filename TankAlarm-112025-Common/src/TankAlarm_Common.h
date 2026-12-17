@@ -16,11 +16,11 @@
 // Firmware Version
 // ============================================================================
 #ifndef FIRMWARE_VERSION
-#define FIRMWARE_VERSION "2.2.16"
+#define FIRMWARE_VERSION "2.3.0"
 #endif
 
 #ifndef FIRMWARE_BUILD_SEQ
-#define FIRMWARE_BUILD_SEQ 303   // monotonic; bump every release (v2.2.16 = 303)
+#define FIRMWARE_BUILD_SEQ 304   // monotonic; bump every release (v2.3.0 = 304)
 #endif
 
 // Notefile schema version — increment when payload field names or semantics change.
@@ -343,6 +343,7 @@ struct RelayRuntime {
 // Include all common headers
 // ============================================================================
 #include "TankAlarm_Platform.h"
+#include "TankAlarm_StoredFile.h"
 #include "TankAlarm_Config.h"
 #include "TankAlarm_Utils.h"
 #include "TankAlarm_I2C.h"

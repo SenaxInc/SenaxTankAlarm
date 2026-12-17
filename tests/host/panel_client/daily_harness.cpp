@@ -1,0 +1,3707 @@
+// The client sketch's sendDailyReport(), whole, lifted out of the sketch with what it calls
+// (daily_extract.py), and loop()'s pass for a report that is due, run on a PC against stand-ins
+// for the rest of the sketch. Beside client_harness.cpp, which has stand-ins of its own for the
+// solar reader's and the client's configuration that the whole function cannot do with.
+//
+// What it is for: a client without a monitor in its daily report still sends the report's first
+// part, with its solar block and the panel's day in it, and the reports of clients with monitors
+// are what they were. A client with monitors and no solar block reports as before, and
+// the battery's range of the day starts over with each report.
+//
+// And (round 7) a first part that runs out of memory is not sent: the sketch's documents take
+// their memory from an allocator that fails on request (failing_alloc.h), at every allocation of
+// a report in turn. The report is tried again a quarter of an hour later, by each of the rules
+// by which loop() finds a report due (duePass(), loop()'s own block).
+//
+// And (round 9) the battery's lowest and highest voltage of the day, which take the readings made
+// after the last report: the battery's sample after a report can be a reading of the charger or
+// of the Vin divider made before it (testBatteryDayAfterReport()).
+#include <errno.h>
+#include <fcntl.h>
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <string>
+#include <type_traits>
+#include <vector>
+
+#include <ArduinoJson.h>
+#include "failing_alloc.h"
+// #343's solar state helpers (the client folder's own header): loop()'s report block asks
+// solarstate::hoursSinceReport() how long ago the last report went. Not there before #343.
+#if __has_include(<TankAlarm_SolarState.h>)
+#include <TankAlarm_SolarState.h>
+#endif
+
+#define JsonDocument TestJsonDocument
+#include <TankAlarm_PanelDay.h>
+// The real solar and battery headers: SolarData, SolarConfig, SolarManager, BatteryData, ...
+#define private public
+#include <TankAlarm_Solar.h>
+#undef private
+#include <TankAlarm_Battery.h>
+
+static unsigned long gChecks = 0;
+static unsigned long gFailures = 0;
+#define CHECK(cond)                                                    \
+  do {                                                                 \
+    ++gChecks;                                                         \
+    if (!(cond)) {                                                     \
+      ++gFailures;                                                     \
+      printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);           \
+    }                                                                  \
+  } while (0)
+#define CHECK_TEXT(got, want)                                                                \
+  do {                                                                                       \
+    ++gChecks;                                                                               \
+    const std::string got_ = (got);                                                          \
+    const std::string want_ = (want);                                                        \
+    if (got_ != want_) {                                                                     \
+      ++gFailures;                                                                           \
+      printf("FAIL %s:%d:\n  got  \"%s\"\n  want \"%s\"\n", __FILE__, __LINE__, got_.c_str(), want_.c_str()); \
+    }                                                                                        \
+  } while (0)
+#define CHECK_NUM(got, want)                                                                 \
+  do {                                                                                       \
+    ++gChecks;                                                                               \
+    const long long got_ = (long long)(got);                                                 \
+    const long long want_ = (long long)(want);                                               \
+    if (got_ != want_) {                                                                     \
+      ++gFailures;                                                                           \
+      printf("FAIL %s:%d: %s is %lld, want %lld\n", __FILE__, __LINE__, #got, got_, want_);  \
+    }                                                                                        \
+  } while (0)
+
+// ---------------------------------------------------------------------------------------------
+// Stand-ins for Arduino
+// ---------------------------------------------------------------------------------------------
+#define F(x) x
+static std::string gSerial;
+struct SerialStub {
+  void print(const char *s) { gSerial += s != nullptr ? s : "(null)"; }
+  template <typename T, typename = typename std::enable_if<std::is_arithmetic<T>::value>::type>
+  void print(T v) { gSerial += std::to_string(v); }
+  void print(double v, int digits) {
+    char text[32];
+    snprintf(text, sizeof(text), "%.*f", digits, v);
+    gSerial += text;
+  }
+  template <typename T> void println(T v) { print(v); gSerial += '\n'; }
+};
+static SerialStub Serial;
+
+static unsigned long gMillis = 0;
+static unsigned long millis() { return gMillis; }
+static double gNow = 0.0;
+// The clock stands still between the harness's own moves, or runs on by gClockStep at each
+// reading (testProfileAtTheReportsTime()): each reading is then later than the one before it.
+static double gClockStep = 0.0;
+static double currentEpoch() {
+  const double now = gNow;
+  gNow += gClockStep;
+  return now;
+}
+static std::vector<std::string> gSerialLogs;
+static void addSerialLog(const char *message) { gSerialLogs.push_back(message); }
+// As TankAlarm_Utils.h has it.
+static float roundTo(float val, int decimals) {
+  float multiplier = pow(10, decimals);
+  return round(val * multiplier) / multiplier;
+}
+
+static char gDeviceUID[48] = "dev:860000000000001";
+#define ALARM_FILE "alarm.qo"
+#define DAILY_FILE "daily.qo"
+
+// ---------------------------------------------------------------------------------------------
+// The sketch's own types and globals
+// ---------------------------------------------------------------------------------------------
+#include "lifted_types.inc"
+
+// ---------------------------------------------------------------------------------------------
+// Stand-ins for the rest of the sketch
+// ---------------------------------------------------------------------------------------------
+struct Note {
+  std::string file, json;
+  bool sync;
+  double clock;  // where the clock stood as the note went out
+};
+static std::vector<Note> gNotes;
+// As the sketch's publishNote() begins (daily_extract.py checks that it does): the schema and the
+// firmware version go into the note itself.
+static void publishNote(const char *fileName, JsonDocument &doc, bool syncNow) {
+  doc["_sv"] = NOTEFILE_SCHEMA_VERSION;
+  doc["fv"] = FIRMWARE_VERSION;
+  std::string json;
+  serializeJson(doc, json);
+  gNotes.push_back({fileName, json, syncNow, gNow});
+}
+// The Notecard, for the one request that sendDailyReport() makes of it itself: the sync of a
+// report whose last part did not ask for one. A request is noted when it is sent, with how many
+// notes had gone out by then. Every request ever sent is counted, and so is every one that a
+// check expected (checkSync()): main() holds the two against each other at the end, so a
+// request in a case that does not look for one fails there. (And the hub settings, which
+// testChargerOnlyIsConfigured() looks at: what a request was given is noted as "key=value;".
+// Its name also goes into gCardTrace, among the kicks of the watchdog, which
+// testHubSettingsKickTheWatchdog() and testSyncWhenTheLastIsLeftOut() look at.) A request holds
+// the loop for gRequestMs, which a case can set to an answer late within the Notecard library's
+// 30 seconds a try, and the time of the last kick is kept.
+struct J {
+  std::string name;
+  std::string fields;
+};
+struct SentRequest {
+  std::string name;
+  size_t notesBefore;
+  std::string fields;
+};
+static std::vector<SentRequest> gRequests;
+static unsigned long gRequestsEver = 0, gRequestsExpected = 0;
+static bool gNoRequestMemory = false;  // newRequest() gives none
+static bool gRequestFails = false;     // sendRequest() says that it failed
+static std::string gCardTrace;
+static unsigned long gRequestMs = 0, gLastKickMillis = 0;
+static void dfuKickWatchdog() {
+  gCardTrace += "kick ";
+  gLastKickMillis = gMillis;
+}
+struct NotecardStub {
+  J *newRequest(const char *name) { return gNoRequestMemory ? nullptr : new J{name, ""}; }
+  bool sendRequest(J *req) {
+    gRequests.push_back({req->name, gNotes.size(), req->fields});
+    gCardTrace += req->name + " ";
+    gMillis += gRequestMs;
+    ++gRequestsEver;
+    delete req;
+    return !gRequestFails;
+  }
+  // A request that waits for its answer: the answer has nothing in it (no "err").
+  J *requestAndResponse(J *req) {
+    gRequests.push_back({req->name, gNotes.size(), req->fields});
+    gCardTrace += req->name + " ";
+    gMillis += gRequestMs;
+    ++gRequestsEver;
+    delete req;
+    return new J{"answer", ""};
+  }
+  void deleteResponse(J *rsp) { delete rsp; }
+};
+static NotecardStub notecard;
+static void JAddStringToObject(J *req, const char *key, const char *value) {
+  req->fields += std::string(key) + "=" + value + ";";
+}
+static void JAddIntToObject(J *req, const char *key, int value) {
+  req->fields += std::string(key) + "=" + std::to_string(value) + ";";
+}
+static void JAddBoolToObject(J *req, const char *key, bool value) {
+  req->fields += std::string(key) + (value ? "=true;" : "=false;");
+}
+static const char *JGetString(J *, const char *) { return nullptr; }
+// What setup() and loop() do for a client's monitors and for a client that awaits its
+// configuration (testChargerOnlyIsConfigured()): counted, and the registrations' reasons kept.
+static int gSamples = 0;
+static void sampleMonitors() { ++gSamples; }
+static std::vector<std::string> gRegistrations;
+static void sendRegistration(const char *reason) { gRegistrations.push_back(reason); }
+static float gMonitorHeightStub = 96.0f;
+static float getMonitorHeight(const MonitorConfig &) { return gMonitorHeightStub; }
+static bool gSolarOnly = false;
+static bool isSolarOnlyActive() { return gSolarOnly; }
+static int gSolarStateSaves = 0;
+static void saveSolarStateToFlash() { ++gSolarStateSaves; }
+// The schedule: the sketch's own function (lifted under another name), with its calls counted.
+static int gSchedules = 0;
+static void scheduleNextDailyReportLifted();
+static void scheduleNextDailyReport() {
+  ++gSchedules;
+  scheduleNextDailyReportLifted();
+}
+// Whether the battery's voltage lets the sensors be read (the solar-only mode's rule for a report).
+static bool gVoltageGateOpen = true;
+static bool isSensorVoltageGateOpen() { return gVoltageGateOpen; }
+
+// The solar reader's diagnostics, as stand-ins that the tests set.
+static uint32_t sErrCount = 0, sErrTo = 0, sErrCrc = 0, sErrIda = 0, sErrIfu = 0, sErrOth = 0;
+// ... with the last error's text, address, time and plausibility, and the texts of the charger's
+// faults and alarms (testLargestFirstPartFits() sets them, and start() puts them back).
+static const char *sErrText = "Timeout";
+static uint16_t sErrAddress = 0, sErrMs = 0;
+static bool sErrImplausible = false;
+static const char *sFaultText = "fault", *sAlarmText = "alarm";
+static int gModbusResets = 0;
+SolarManager::SolarManager() : _initialized(false), _lastPollMillis(0), _noChargeConsecutivePolls(0), _cachedHoldingFC(0) {
+  memset(&_config, 0, sizeof(_config));
+  memset(&_data, 0, sizeof(_data));
+}
+uint32_t SolarManager::getModbusErrorCount() const { return sErrCount; }
+const char *SolarManager::getLastModbusError() const { return sErrCount > 0 ? sErrText : ""; }
+uint16_t SolarManager::getLastModbusFailAddress() const { return sErrAddress; }
+uint16_t SolarManager::getLastModbusResponseMs() const { return sErrMs; }
+bool SolarManager::wasLastReadImplausible() const { return sErrImplausible; }
+uint32_t SolarManager::getModbusErrTimeout() const { return sErrTo; }
+uint32_t SolarManager::getModbusErrCrc() const { return sErrCrc; }
+uint32_t SolarManager::getModbusErrIllegalAddr() const { return sErrIda; }
+uint32_t SolarManager::getModbusErrIllegalFunc() const { return sErrIfu; }
+uint32_t SolarManager::getModbusErrOther() const { return sErrOth; }
+const char *SolarManager::getFaultDescription() const { return sFaultText; }
+const char *SolarManager::getAlarmDescription() const { return sAlarmText; }
+// As the reader's own (TankAlarm_Solar.cpp), which also empties the last error's text: it is not
+// given without a count here.
+void SolarManager::resetModbusErrorStats() {
+  ++gModbusResets;
+  sErrCount = sErrTo = sErrCrc = sErrIda = sErrIfu = sErrOth = 0;
+  sErrAddress = sErrMs = 0;
+  sErrImplausible = false;
+}
+
+// The flash: a folder on the PC stands for /cfg.
+static char gDir[512];
+static std::string hostPath(const char *path) {
+  if (strncmp(path, "/cfg/", 5) != 0) {
+    printf("FAIL a path outside /cfg: %s\n", path);
+    ++gFailures;
+    return std::string(gDir) + "/stray";
+  }
+  return std::string(gDir) + "/" + (path + 5);
+}
+static bool gStorage = true;
+static bool isStorageAvailable() { return gStorage; }
+static int gWrites = 0;
+static bool tankalarm_posix_write_file_atomic(const char *path, const char *data, size_t len) {
+  ++gWrites;
+  const std::string target = hostPath(path);
+  const std::string tmp = target + ".tmp";
+  FILE *fp = fopen(tmp.c_str(), "wb");
+  if (fp == nullptr) {
+    return false;
+  }
+  const bool ok = fwrite(data, 1, len, fp) == len;
+  fclose(fp);
+  return ok && rename(tmp.c_str(), target.c_str()) == 0;
+}
+static int gOpensToFail = 0;  // the next so many opens of the flash copy fail with EIO
+static FILE *harnessFopen(const char *path, const char *mode) {
+  if (gOpensToFail > 0) {
+    --gOpensToFail;
+    errno = EIO;
+    return nullptr;
+  }
+  return fopen(hostPath(path).c_str(), mode);
+}
+static int harnessStat(const char *path, struct stat *st) { return stat(hostPath(path).c_str(), st); }
+
+// The Vin divider's pin, for the sketch's own reader (readVinDividerVoltage(), lifted).
+static int gAnalogRaw = 0;
+static int gAnalogReads = 0;
+static int analogRead(uint8_t pin) {
+  (void)pin;
+  ++gAnalogReads;
+  return gAnalogRaw;
+}
+static void delay(unsigned long ms) { (void)ms; }
+
+#define POSIX_FILE_IO_AVAILABLE
+#define fopen harnessFopen
+#define stat(path, st) harnessStat(path, st)
+// The Common library's file helpers, as the sketch has them: loadPanelDay() opens the flash copy
+// with tankalarm_posix_fopen_stored() (TankAlarm_StoredFile.h), which looks at the folder with
+// tankalarm_posix_path_state() before it opens anything, and opens the copy's .tmp with
+// tankalarm_posix_fopen_saved() (TankAlarm_Platform.h, PR 339) when only that is there. They run
+// on the stand-ins above. The library's own atomic writer is renamed out of the way: the lifted
+// code calls the stand-in above.
+#define TANKALARM_POSIX_FILE_IO_AVAILABLE
+#define tankalarm_posix_write_file_atomic tankalarm_posix_write_file_atomic_platform
+#include <TankAlarm_Platform.h>
+#include <TankAlarm_StoredFile.h>
+#undef tankalarm_posix_write_file_atomic
+#include "lifted_code.inc"
+#undef fopen
+#undef stat
+
+// ---------------------------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------------------------
+static const char *const kFile = "/cfg/panel_day.json";
+static void wipeFlash() {
+  remove(hostPath(kFile).c_str());
+  remove((hostPath(kFile) + ".tmp").c_str());
+}
+static std::string flash() {
+  FILE *fp = fopen(hostPath(kFile).c_str(), "rb");
+  if (fp == nullptr) {
+    return "(none)";
+  }
+  char buf[4096];
+  const size_t len = fread(buf, 1, sizeof(buf) - 1, fp);
+  fclose(fp);
+  return std::string(buf, len);
+}
+
+// The flash copy without its half hours ("hand" and "sl", which writeState() puts last): the
+// day, the time without sun and what is owed. The tests from before there were half hours check
+// those by their text; the half hours have tests of their own (client_harness.cpp).
+static std::string dayOf(const std::string &copy) {
+  const size_t at = copy.find(",\"hand\":");
+  if (at == std::string::npos) {
+    return copy;
+  }
+  const size_t sl = copy.find(",\"sl\":[", at);
+  const size_t end = sl == std::string::npos ? std::string::npos : copy.find(']', sl);
+  if (end == std::string::npos) {
+    return copy;  // not as writeState() makes a copy: compared whole, and so told apart
+  }
+  return copy.substr(0, at) + copy.substr(end + 1);
+}
+// A report's text without the panel's profile ("wh", "pk" and "prof", which appendPanelDayToDaily()
+// puts after the day's figures), for the same tests.
+static std::string withoutProfile(const std::string &text) {
+  const size_t at = text.find(",\"wh\":");
+  if (at == std::string::npos) {
+    return text;
+  }
+  const size_t prof = text.find(",\"prof\":\"", at);
+  const size_t end = prof == std::string::npos ? std::string::npos : text.find('"', prof + 9);
+  if (end == std::string::npos) {
+    return text;
+  }
+  return text.substr(0, at) + text.substr(end + 1);
+}
+
+static const unsigned long kMin = 60000UL;
+static const float kSunB = 13.2f, kSunP = 18.4f, kSunA = 3.0f;   // a panel in the sun
+static const float kDarkB = 12.6f, kDarkP = 0.3f, kDarkA = 0.0f;  // nothing on the panel's input
+
+// The current out of the charger's LOAD output that each poll reads, or not a number for polls
+// that do not read it (the reader then says so: SolarData::loadCurrentRead). start() sets none.
+static float gLoadAmps = NAN;
+
+// A client that has just started, with a SunSaver that answers and `monitors` monitors, each of
+// which is in the daily report or not.
+static void start(uint8_t monitors, bool dailyOn) {
+  gLoadAmps = NAN;
+  gPanelWatch = panelday::Watch();
+  gPanelDaySavedMillis = 0;
+  gPanelDayReady = false;
+  gPanelDayLoadTries = 0;
+  gPanelDayReportPassed = false;
+  gPanelDayHeldOver = false;
+  gPanelDayCopyDarkSec = 0;
+  gDailyReportGivenUp = false;
+  gDailyReportGivenUpMillis = 0;
+  gDailyReportTries = 0;
+  gNextDailyReportEpoch = 0.0;
+  gSolarOnlyStartupComplete = false;
+  lastFallbackReportMillis = 0;
+  gVoltageGateOpen = true;
+  heapLeft(-1);
+  gOpensToFail = 0;
+  gMillis = 0;
+  gNow = 1796400030.5;
+  gClockStep = 0.0;
+  gNotes.clear();
+  gRequests.clear();
+  gCardTrace.clear();
+  gRequestMs = 0;
+  gLastKickMillis = 0;
+  gNotecardAvailable = true;
+  gNoRequestMemory = false;
+  gRequestFails = false;
+  gSerial.clear();
+  gSerialLogs.clear();
+  gStorage = true;
+  gWrites = 0;
+  gSolarOnly = false;
+  gSolarStateSaves = 0;
+  gSchedules = 0;
+  gModbusResets = 0;
+  sErrCount = sErrTo = sErrCrc = sErrIda = sErrIfu = sErrOth = 0;
+  sErrText = "Timeout";
+  sErrAddress = sErrMs = 0;
+  sErrImplausible = false;
+  sFaultText = "fault";
+  sAlarmText = "alarm";
+  gPowerState = POWER_STATE_NORMAL;
+  gEffectiveBatteryVoltage = 0.0f;
+  gEffectiveVoltageSource = nullptr;
+  gPowerStateChangeMillis = 0;
+  gSignalBars = 3;
+  gSignalRssi = -71;
+  gSignalRsrp = -99;
+  gSignalRsrq = -11;
+  strcpy(gSignalRat, "lte");
+  gCurrentLoopI2cErrors = 0;
+  gI2cBusRecoveryCount = 0;
+  gCurrentLoopReadsOk = 0;
+  gCurrentLoopOverRange = 0;
+  gVinVoltage = 0.0f;
+  gSolarOnlyLastReportEpoch = 0.0;
+  memset(&gBatteryData, 0, sizeof(gBatteryData));
+  gBatteryDayMpptRead = 0;
+  gBatteryDayVinRead = 0;
+  gBatteryDayFresh = false;
+  gVinReadCount = 0;
+  gAnalogRaw = 0;
+  gAnalogReads = 0;
+  memset(&gConfig, 0, sizeof(gConfig));
+  memset(gMonitorState, 0, sizeof(gMonitorState));
+  strcpy(gConfig.siteName, "Silas");
+  gConfig.solarCharger.enabled = true;
+  gConfig.solarCharger.includeInDailyReport = true;
+  gConfig.solarCharger.pollIntervalSec = 60;
+  gConfig.solarCharger.alertOnLowBattery = true;
+  gConfig.monitorCount = monitors;
+  for (uint8_t i = 0; i < monitors; ++i) {
+    MonitorConfig &m = gConfig.monitors[i];
+    m.id = (char)('A' + i);
+    snprintf(m.name, sizeof(m.name), "Tank %u", (unsigned)(i + 1));
+    m.sensorIndex = (uint8_t)(i + 1);
+    m.objectType = OBJECT_TANK;
+    m.sensorInterface = SENSOR_ANALOG;
+    m.enableDailyReport = dailyOn;
+    m.alarmsEnabled = true;
+    gMonitorState[i].currentValue = 40.0f + i;
+    gMonitorState[i].currentSensorVoltage = 2.5f;
+    gMonitorState[i].lastReadingEpoch = gNow - 120.0;
+  }
+  gSolarManager = SolarManager();
+  gSolarManager._config = gConfig.solarCharger;
+  gSolarManager._initialized = true;
+  // setup(): the flash copy, as it was before the restart.
+  panelDayReady();
+}
+
+// One pass of loop() with a solar poll that succeeded and read all of its values.
+static void poll(unsigned long ms, float batteryV, float panelV, float chargeA) {
+  gMillis = ms;
+  SolarData &d = gSolarManager._data;
+  d.batteryVoltage = batteryV;
+  d.arrayVoltage = panelV;
+  d.chargeCurrent = chargeA;
+  d.arrayVoltageRead = true;
+  d.chargeCurrentRead = true;
+  d.loadCurrentRead = !isnan(gLoadAmps);
+  if (d.loadCurrentRead) {
+    d.loadCurrent = gLoadAmps;
+  }
+  d.lastReadMillis = (uint32_t)ms;
+  d.lastPollOk = true;
+  d.communicationOk = true;
+  if (d.firstReadMillis == 0) d.firstReadMillis = (uint32_t)ms;
+  // The battery's lowest and highest of the day: SolarManager::readRegisters()'s own code.
+  readerKeepsDailyRange(d);
+  notePanelPoll();
+}
+// A day of polls a minute apart from `fromMs`: `sunMin` minutes of sun, then dark up to 24 hours.
+// Returns the time of the last poll.
+static unsigned long day(unsigned long fromMs, unsigned sunMin) {
+  unsigned long ms = fromMs;
+  for (unsigned i = 0; i < 1440; ++i) {
+    ms = fromMs + (unsigned long)i * kMin;
+    if (i < sunMin) {
+      poll(ms, kSunB, kSunP, kSunA);
+    } else {
+      poll(ms, kDarkB, kDarkP, kDarkA);
+    }
+    gNow += 60.0;
+  }
+  return ms;
+}
+static unsigned countNotes(const char *file) {
+  unsigned n = 0;
+  for (const Note &note : gNotes) {
+    if (note.file == file) ++n;
+  }
+  return n;
+}
+static void printNotes(const char *title) {
+  printf("  -- %s: %u note(s)\n", title, (unsigned)gNotes.size());
+  for (const Note &note : gNotes) {
+    printf("     %s%s %s\n", note.file.c_str(), note.sync ? " (sync)" : "", note.json.c_str());
+  }
+}
+
+// The sync that sends a report at once, of the one report whose notes are in gNotes (they come
+// first, before any alarm of the report's end). Its last part asks for it, and no part before
+// the last. When the last part did not ask (it expected more to follow, and every monitor after
+// it was left out for lack of memory), the client asks the Notecard itself: once, by the
+// request of that name, after the report's parts, and only of a Notecard that takes notes.
+// Returns whether it had to.
+static bool checkSync() {
+  size_t dailies = 0;
+  bool earlyAsked = false, lastAsked = false, inARow = true;
+  for (size_t n = 0; n < gNotes.size(); ++n) {
+    if (gNotes[n].file != DAILY_FILE) {
+      continue;
+    }
+    if (n != dailies) {
+      inARow = false;
+    }
+    if (lastAsked) {
+      earlyAsked = true;
+    }
+    lastAsked = gNotes[n].sync;
+    ++dailies;
+  }
+  CHECK(dailies > 0);
+  CHECK(inARow);
+  CHECK(!earlyAsked);
+  const bool wanted = dailies > 0 && !lastAsked && gNotecardAvailable;
+  CHECK_NUM(gRequests.size(), wanted ? 1 : 0);
+  if (wanted) {
+    ++gRequestsExpected;
+  }
+  if (wanted && gRequests.size() == 1) {
+    CHECK_TEXT(gRequests[0].name, "hub.sync");
+    CHECK(gRequests[0].notesBefore >= dailies);
+  }
+  return wanted;
+}
+static const char *const kSyncFailedPrint = "Daily report: sync request failed; it goes with the Notecard's next sync\n";
+
+// ---------------------------------------------------------------------------------------------
+// The cases
+// ---------------------------------------------------------------------------------------------
+
+// A client with a SunSaver and no monitor at all. Three days, a report due each. (It used to
+// send no daily report, and the end of the day then threw the panel's day away.)
+static void testNoMonitors() {
+  printf("== a client with a SunSaver and NO monitors, three days\n");
+  wipeFlash();
+  start(0, false);
+  unsigned long ms = kMin;
+  for (int d = 1; d <= 3; ++d) {
+    const size_t before = gNotes.size();
+    ms = day(ms, 600) + kMin;
+    const panelday::Day today = gPanelWatch.today();
+    printf("  day %d before the report: seen %lu s, sun %lu s, vMax %.1f, bestW %.1f\n", d, (unsigned long)today.seenSec,
+           (unsigned long)today.sunSec, (double)today.panelMaxV, (double)today.bestW);
+    CHECK(today.seenSec >= 86000);
+    CHECK(today.sunSec >= 35900 && today.sunSec <= 36000);
+    reportPass(true);
+    printf("  day %d after the report: %u daily note(s) in all, seen %lu s, flash %s\n", d, countNotes(DAILY_FILE),
+           (unsigned long)gPanelWatch.today().seenSec, flash().c_str());
+    // The day is ended by the report that carried it.
+    CHECK_NUM(gPanelWatch.today().seenSec, 0);
+    CHECK_NUM(gPanelWatch.today().sunSec, 0);
+    CHECK_NUM(gSchedules, d);
+    CHECK_NUM(gNotes.size() - before, 1);
+    CHECK_NUM(countNotes(DAILY_FILE), d);
+    CHECK_NUM(gModbusResets, d);
+  }
+  printNotes("all notes of the three days");
+  if (gNotes.size() == 3) {
+    CHECK_TEXT(gNotes[0].file, DAILY_FILE);
+    CHECK(gNotes[0].sync);
+    CHECK_TEXT(gNotes[0].json,
+               "{\"c\":\"dev:860000000000001\",\"s\":\"Silas\",\"t\":1796486400,\"p\":0,\"m\":false,\"v\":12.6,\"vs\":\"mppt\","
+               "\"solar\":{\"commOk\":1,\"scInit\":1,\"bv\":12.6,\"av\":0.3,\"ic\":0,\"bvMin\":12.6,\"bvMax\":13.2,"
+               "\"panel\":{\"seen\":1439,\"sun\":599,\"vMax\":18.4,\"wMax\":39.6,\"wh\":395.7,\"pk\":39.6,"
+               "\"prof\":\"9999............................9999999999999999\"}},"
+               "\"sig\":{\"bars\":3,\"rssi\":-71,\"rsrp\":-99,\"rsrq\":-11,\"rat\":\"lte\"},\"alarms\":[],\"sensors\":[],"
+               "\"_sv\":1,\"fv\":\"" FIRMWARE_VERSION "\"}");
+  }
+}
+
+// ... and one whose monitors are all left out of the daily report.
+static void testMonitorsNotDaily() {
+  printf("== a client with a SunSaver and two monitors, neither in the daily report; one in alarm\n");
+  wipeFlash();
+  start(2, false);
+  gMonitorState[1].highAlarmLatched = true;
+  gCurrentLoopI2cErrors = 61;  // over the threshold of the I2C alarm
+  gI2cBusRecoveryCount = 2;
+  sErrCount = 4;
+  sErrTo = 4;
+  const unsigned long ms = day(kMin, 480) + kMin;
+  (void)ms;
+  reportPass(true);
+  printNotes("after the report");
+  CHECK_NUM(gPanelWatch.today().seenSec, 0);
+  CHECK_NUM(gNotes.size(), 2);
+  if (gNotes.size() == 2) {
+    CHECK_TEXT(gNotes[0].file, DAILY_FILE);
+    CHECK(gNotes[0].json.find("\"panel\":{\"seen\":1439,\"sun\":479,") != std::string::npos);
+    CHECK(gNotes[0].json.find("\"p\":0,\"m\":false,") != std::string::npos);
+    CHECK(gNotes[0].json.find("\"alarms\":[{\"k\":2,\"hi\":true,\"lo\":false}],\"sensors\":[],\"_sv\"") != std::string::npos);
+    CHECK(gNotes[0].json.find("\"merr\":4,\"merrTo\":4") != std::string::npos);
+    CHECK_TEXT(gNotes[1].file, ALARM_FILE);
+    CHECK(gNotes[1].json.find("\"y\":\"i2c-error-rate\",\"errs\":61,\"recs\":2") != std::string::npos);
+  }
+  CHECK_NUM(gCurrentLoopI2cErrors, 0);
+  CHECK_NUM(gModbusResets, 1);
+  CHECK_NUM(sErrCount, 0);
+  // The monitors' own state is not touched by a report that holds none of them.
+  CHECK(gMonitorState[0].lastDailySentValue == 0.0f);
+}
+
+// The control: one monitor in the daily report, as before.
+static void testOneMonitor() {
+  printf("== the control: a client with a SunSaver and one monitor in the daily report\n");
+  wipeFlash();
+  start(1, true);
+  day(kMin, 600);
+  reportPass(true);
+  printNotes("after the report");
+  CHECK_NUM(gNotes.size(), 1);
+  if (gNotes.size() == 1) {
+    CHECK_TEXT(gNotes[0].file, DAILY_FILE);
+    CHECK(gNotes[0].sync);
+    CHECK_TEXT(gNotes[0].json,
+               "{\"c\":\"dev:860000000000001\",\"s\":\"Silas\",\"t\":1796486400,\"p\":0,\"m\":false,\"v\":12.6,\"vs\":\"mppt\","
+               "\"solar\":{\"commOk\":1,\"scInit\":1,\"bv\":12.6,\"av\":0.3,\"ic\":0,\"bvMin\":12.6,\"bvMax\":13.2,"
+               "\"panel\":{\"seen\":1439,\"sun\":599,\"vMax\":18.4,\"wMax\":39.6,\"wh\":395.7,\"pk\":39.6,"
+               "\"prof\":\"9999............................9999999999999999\"}},"
+               "\"sig\":{\"bars\":3,\"rssi\":-71,\"rsrp\":-99,\"rsrq\":-11,\"rat\":\"lte\"},\"alarms\":[],"
+               "\"sensors\":[{\"n\":\"Tank 1\",\"k\":1,\"ot\":\"tank\",\"st\":\"analog\",\"vt\":2.5,\"lvl\":40,\"cap\":96,\"t\":1796399880}],"
+               "\"_sv\":1,\"fv\":\"" FIRMWARE_VERSION "\"}");
+  }
+  CHECK_NUM(gPanelWatch.today().seenSec, 0);
+  CHECK_NUM(gModbusResets, 1);
+  CHECK(gMonitorState[0].lastDailySentValue == 40.0f);
+}
+
+// The field's TankAlarm on the charger's LOAD output, 0.1 A: the day's use goes out in the first
+// part, between the best power and the profile, with the one monitor beside it as before. 599
+// minutes in the sun at 13.2 V and 840 at 12.6 V: 110,944.8 watt-seconds, 30.8 Wh.
+// And with the panel's day and profile at their longest, the use among them, the first part of a
+// client like it still has room for its monitor: an entry goes into a part that stays within
+// DAILY_NOTE_PAYLOAD_LIMIT with it (appendDailyMonitor()).
+static void testUseInTheReport() {
+  printf("== the day's use in the daily report: one monitor, the TankAlarm on the charger's LOAD output\n");
+  wipeFlash();
+  start(1, true);
+  gLoadAmps = 0.1f;
+  day(kMin, 600);
+  reportPass(true);
+  printNotes("after the report");
+  CHECK_NUM(gNotes.size(), 1);
+  if (gNotes.size() == 1) {
+    CHECK_TEXT(gNotes[0].file, DAILY_FILE);
+    CHECK(gNotes[0].sync);
+    CHECK_TEXT(gNotes[0].json,
+               "{\"c\":\"dev:860000000000001\",\"s\":\"Silas\",\"t\":1796486400,\"p\":0,\"m\":false,\"v\":12.6,\"vs\":\"mppt\","
+               "\"solar\":{\"commOk\":1,\"scInit\":1,\"bv\":12.6,\"av\":0.3,\"ic\":0,\"bvMin\":12.6,\"bvMax\":13.2,"
+               "\"panel\":{\"seen\":1439,\"sun\":599,\"vMax\":18.4,\"wMax\":39.6,\"use\":30.8,\"wh\":395.7,\"pk\":39.6,"
+               "\"prof\":\"9999............................9999999999999999\"}},"
+               "\"sig\":{\"bars\":3,\"rssi\":-71,\"rsrp\":-99,\"rsrq\":-11,\"rat\":\"lte\"},\"alarms\":[],"
+               "\"sensors\":[{\"n\":\"Tank 1\",\"k\":1,\"ot\":\"tank\",\"st\":\"analog\",\"vt\":2.5,\"lvl\":40,\"cap\":96,\"t\":1796399880}],"
+               "\"_sv\":1,\"fv\":\"" FIRMWARE_VERSION "\"}");
+  }
+  CHECK_NUM(gPanelWatch.today().seenSec, 0);
+  CHECK_NUM(gPanelWatch.today().useSec, 0);
+  CHECK(gMonitorState[0].lastDailySentValue == 40.0f);
+
+  // The panel's day and profile at their longest (testLargestFirstPartFits() has them), in the
+  // report of the same client.
+  wipeFlash();
+  start(1, true);
+  gLoadAmps = 0.1f;
+  poll(kMin, kSunB, kSunP, kSunA);
+  panelday::State s;
+  memset(&s, 0, sizeof(s));
+  s.day.seenSec = s.day.sunSec = s.day.useSec = 0xFFFFFFFFUL;
+  s.day.panelMaxV = 199.94f;
+  s.day.bestW = 19999.9f;
+  s.day.useWattSec = 479999.9f * 3600.0f;
+  s.darkSec = 0xFFFFFFFFUL;
+  s.alert = true;
+  for (uint8_t i = 0; i < panelday::SLOTS; ++i) {
+    s.slots.seenSec[i] = s.slots.sunSec[i] = 1800;
+    s.slots.wattSec[i] = i == 0 ? 12345.6f * 1800.0f : (float)((123456.7 * 3600.0 - 12345.6 * 1800.0) / 47.0);
+  }
+  s.slots.hand = (uint32_t)gNow / panelday::SLOT_SEC;
+  gPanelWatch.restore(s);
+  reportPass(true);
+  printNotes("after the report, with the longest panel day");
+  CHECK_NUM(gNotes.size(), 1);
+  if (gNotes.size() == 1) {
+    const std::string &json = gNotes[0].json;
+    CHECK(json.find(",\"wMax\":19999.9,\"use\":479999.9,\"dark\":65535,\"wh\":123456.7,\"pk\":12345.6,\"prof\":\"9" +
+                    std::string(47, '4') + "\"}},") != std::string::npos);
+    CHECK(json.find("\"sensors\":[{\"n\":\"Tank 1\",\"k\":1,") != std::string::npos);
+    // The part as appendDailyMonitor() measured it, before publishNote() and the report's end
+    // added "m", "_sv" and "fv".
+    TestJsonDocument part;
+    CHECK(deserializeJson(part, json) == DeserializationError::Ok);
+    part.remove("m");
+    part.remove("_sv");
+    part.remove("fv");
+    const size_t size = measureJson(part);
+    printf("  the first part with the longest panel day and one monitor: %u of %u bytes\n", (unsigned)size,
+           (unsigned)DAILY_NOTE_PAYLOAD_LIMIT);
+    CHECK_NUM(size, 523);
+    CHECK(size <= DAILY_NOTE_PAYLOAD_LIMIT);
+  }
+  CHECK(gMonitorState[0].lastDailySentValue == 40.0f);
+}
+
+// A dead panel on a client without monitors: what the server is told of it.
+static void testDarkNoMonitors() {
+  printf("== a client with a SunSaver and NO monitors whose panel is dead, three days\n");
+  wipeFlash();
+  start(0, false);
+  unsigned long ms = kMin;
+  for (int d = 1; d <= 3; ++d) {
+    ms = day(ms, 0) + kMin;
+    reportPass(true);
+  }
+  printNotes("all notes of the three days");
+  CHECK(gPanelWatch.alert());
+  // "panel_dark" after 26 hours, and again 24 hours later: both in the three days.
+  CHECK_NUM(countNotes(ALARM_FILE), 2);
+  CHECK_NUM(countNotes(DAILY_FILE), 3);
+}
+
+// No solar block in the report, no monitor in it: nothing is sent, and nothing of the report's
+// end runs.
+static void testNoSolarBlock() {
+  printf("== no monitor in the report and no solar block either\n");
+  // The SunSaver is read, but left out of the daily report.
+  wipeFlash();
+  start(0, false);
+  gConfig.solarCharger.includeInDailyReport = false;
+  gSolarManager._config = gConfig.solarCharger;
+  gCurrentLoopI2cErrors = 61;
+  day(kMin, 600);
+  const uint32_t seenBefore = gPanelWatch.today().seenSec;
+  reportPass(true);
+  printNotes("solar read, includeInDailyReport off");
+  CHECK_NUM(gNotes.size(), 0);
+  CHECK_NUM(gModbusResets, 0);
+  CHECK_NUM(gCurrentLoopI2cErrors, 61);
+  // The day is ended all the same, by finishPanelDay(): its figures go nowhere.
+  printf("  the day: %lu s seen before the report, %lu s after it\n", (unsigned long)seenBefore,
+         (unsigned long)gPanelWatch.today().seenSec);
+  CHECK(seenBefore >= 86000);
+  CHECK_NUM(gPanelWatch.today().seenSec, 0);
+
+  // No SunSaver at all, a battery block by the Vin divider.
+  wipeFlash();
+  start(0, false);
+  gConfig.solarCharger.enabled = false;
+  gSolarManager._config = gConfig.solarCharger;
+  gSolarManager._initialized = false;
+  gConfig.batteryMonitor.enabled = true;
+  gConfig.batteryMonitor.includeInDailyReport = true;
+  gConfig.vinMonitor.enabled = true;
+  gVinVoltage = 12.4f;
+  reportPass(true);
+  printNotes("no SunSaver, battery block by the Vin divider");
+  CHECK_NUM(gNotes.size(), 0);
+  CHECK_NUM(gModbusResets, 0);
+}
+
+// The solar block is in the report, but the panel's day has nothing in it: the link was down all
+// day, or the flash copy is still to be read.
+static void testNothingOfTheDay() {
+  printf("== no monitor in the report, a solar block, and no figures of the panel's day\n");
+  // The link never answered: no poll succeeded.
+  wipeFlash();
+  start(0, false);
+  gSolarManager._data.communicationOk = false;
+  gSolarManager._data.consecutiveErrors = 9;
+  gNow += 86400.0;
+  gMillis = 1440 * kMin;
+  reportPass(true);
+  printNotes("the link down all day");
+  CHECK_NUM(gNotes.size(), 1);
+  if (gNotes.size() == 1) {
+    CHECK(gNotes[0].json.find("\"panel\"") == std::string::npos);
+    CHECK(gNotes[0].json.find("\"solar\":{\"commOk\":0,\"scInit\":1,\"errs\":9,") != std::string::npos);
+    CHECK(gNotes[0].json.find("\"p\":0,\"m\":false,") != std::string::npos);
+    CHECK(gNotes[0].json.find("\"sensors\":[],\"_sv\"") != std::string::npos);
+    CHECK(gNotes[0].json.find("\"v\":") == std::string::npos);  // no voltage either
+  }
+
+  // The flash copy holds most of a day and does not open at the start. The report comes before
+  // the first poll, and makes no try of its own while the charger is polled.
+  wipeFlash();
+  start(0, false);
+  {
+    FILE *fp = fopen(hostPath(kFile).c_str(), "wb");
+    const char *copy = "{\"ver\":1,\"seen\":80000,\"sun\":30000,\"vMax\":18.4,\"wMax\":39.6,\"dark\":0,\"al\":0,\"rep\":0,\"dV\":0,\"dSun\":0}";
+    fwrite(copy, 1, strlen(copy), fp);
+    fclose(fp);
+  }
+  gPanelDayReady = false;
+  gPanelDayLoadTries = 0;
+  gOpensToFail = 1;
+  panelDayReady();  // setup(): not read
+  CHECK(!gPanelDayReady);
+  gSolarManager._data.communicationOk = true;
+  gSolarManager._data.batteryVoltage = 12.9f;
+  reportPass(true);
+  printNotes("the flash copy not read yet");
+  CHECK_TEXT(flash(), "{\"ver\":1,\"seen\":80000,\"sun\":30000,\"vMax\":18.4,\"wMax\":39.6,\"dark\":0,\"al\":0,\"rep\":0,\"dV\":0,\"dSun\":0}");
+  CHECK_NUM(gNotes.size(), 1);
+  if (gNotes.size() == 1) {
+    CHECK(gNotes[0].json.find("\"panel\"") == std::string::npos);
+  }
+  // The copy's day ended with that report (the fourth check; before, it ran on into the next
+  // one). The poll that reads the copy drops it, with one write, and the next report has its
+  // own day alone: ten hours of sun and the night after.
+  CHECK_NUM(gWrites, 0);
+  poll(kMin, kSunB, kSunP, kSunA);
+  CHECK(gPanelDayReady);
+  CHECK_NUM(gPanelWatch.today().seenSec, 0);
+  CHECK_NUM(gWrites, 1);
+  CHECK_TEXT(flash(), "{\"ver\":1,\"seen\":0,\"sun\":0,\"vMax\":0,\"wMax\":0,\"dark\":0,\"al\":0,\"rep\":0,\"dV\":0,\"dSun\":0}");
+  gNotes.clear();
+  day(2 * kMin, 600);
+  reportPass(true);
+  printNotes("the day after a report that the flash copy missed");
+  CHECK_NUM(gNotes.size(), 1);
+  if (gNotes.size() == 1) {
+    CHECK(gNotes[0].json.find("\"panel\":{\"seen\":1440,\"sun\":600,\"vMax\":18.4,\"wMax\":39.6,\"wh\":") != std::string::npos);
+  }
+}
+
+// The reports of several parts, which the loop's condition for the first part must leave as
+// they are.
+static void testManyMonitors() {
+  printf("== MANY: eight monitors with long names, all in the daily report; two alarms latched\n");
+  wipeFlash();
+  start(8, true);
+  for (uint8_t i = 0; i < 8; ++i) {
+    snprintf(gConfig.monitors[i].name, sizeof(gConfig.monitors[i].name), "North battery tank no %u", (unsigned)(i + 1));
+  }
+  gMonitorState[2].highAlarmLatched = true;
+  gMonitorState[6].lowAlarmLatched = true;
+  day(kMin, 600);
+  reportPass(true);
+  printNotes("after the report");
+  CHECK(gNotes.size() >= 2);
+  unsigned sensors = 0;
+  for (size_t n = 0; n < gNotes.size(); ++n) {
+    JsonDocument doc;
+    deserializeJson(doc, gNotes[n].json);
+    CHECK_NUM(doc["p"] | 99, n);
+    CHECK((doc["m"] | false) == (n + 1 < gNotes.size()));
+    CHECK(gNotes[n].sync == (n + 1 == gNotes.size()));
+    CHECK(doc["solar"].is<JsonObject>() == (n == 0));
+    sensors += (unsigned)doc["sensors"].as<JsonArray>().size();
+  }
+  CHECK_NUM(sensors, 8);
+  CHECK_NUM(gPanelWatch.today().seenSec, 0);
+
+  printf("== MANY: eight monitors, only the last one in the daily report\n");
+  wipeFlash();
+  start(8, false);
+  gConfig.monitors[7].enableDailyReport = true;
+  day(kMin, 600);
+  reportPass(true);
+  printNotes("after the report");
+  CHECK_NUM(gNotes.size(), 1);
+  if (gNotes.size() == 1) {
+    CHECK(gNotes[0].json.find("\"sensors\":[{\"n\":\"Tank 8\",\"k\":8,") != std::string::npos);
+    CHECK(gNotes[0].json.find("\"m\":false") != std::string::npos);
+  }
+}
+
+// The report of a client with monitors and without a solar block goes as it always did, and no
+// block is made for it. solarBlockInDailyReport() decides on the block for the report's start
+// and for the block's maker: by the configuration, not by whether the reader's library came up.
+static void testMonitorsWithoutSolarBlock() {
+  printf("== one monitor in the daily report; no SunSaver configured\n");
+  wipeFlash();
+  start(1, true);
+  gConfig.solarCharger.enabled = false;
+  gSolarManager._config = gConfig.solarCharger;
+  gSolarManager._initialized = false;
+  gNow += 86400.0;
+  gMillis = 1440 * kMin;
+  reportPass(true);
+  printNotes("no SunSaver");
+  CHECK_NUM(gNotes.size(), 1);
+  if (gNotes.size() == 1) {
+    CHECK_TEXT(gNotes[0].file, DAILY_FILE);
+    CHECK(gNotes[0].sync);
+    CHECK(gNotes[0].json.find("\"solar\"") == std::string::npos);
+    CHECK(gNotes[0].json.find("\"panel\"") == std::string::npos);
+    CHECK(gNotes[0].json.find("\"sensors\":[{\"n\":\"Tank 1\",\"k\":1,") != std::string::npos);
+    CHECK(gNotes[0].json.find("\"m\":false") != std::string::npos);
+  }
+  CHECK_NUM(gSchedules, 1);
+  CHECK(gMonitorState[0].lastDailySentValue == 40.0f);
+
+  printf("== one monitor in the daily report; a SunSaver that is read and left out of the report\n");
+  wipeFlash();
+  start(1, true);
+  gConfig.solarCharger.includeInDailyReport = false;
+  gSolarManager._config = gConfig.solarCharger;
+  day(kMin, 600);
+  CHECK(gPanelWatch.today().seenSec >= 86000);
+  reportPass(true);
+  printNotes("SunSaver read, includeInDailyReport off");
+  CHECK_NUM(gNotes.size(), 1);
+  if (gNotes.size() == 1) {
+    CHECK(gNotes[0].json.find("\"solar\"") == std::string::npos);
+    CHECK(gNotes[0].json.find("\"panel\"") == std::string::npos);
+    CHECK(gNotes[0].json.find("\"sensors\":[{\"n\":\"Tank 1\",\"k\":1,") != std::string::npos);
+  }
+  // The day ends with the report all the same.
+  CHECK_NUM(gPanelWatch.today().seenSec, 0);
+
+  printf("== a SunSaver that is configured and whose library never came up; no monitors, then one\n");
+  for (uint8_t monitors = 0; monitors <= 1; ++monitors) {
+    wipeFlash();
+    start(monitors, true);
+    gSolarManager._initialized = false;
+    gNow += 86400.0;
+    gMillis = 1440 * kMin;
+    reportPass(true);
+    printNotes(monitors == 0 ? "library down, no monitors" : "library down, one monitor");
+    CHECK_NUM(gNotes.size(), 1);
+    if (gNotes.size() == 1) {
+      // The block says so, where no block would look like a charger that is switched off.
+      CHECK(gNotes[0].json.find("\"solar\":{\"commOk\":0,\"scInit\":0}") != std::string::npos);
+      CHECK(gNotes[0].json.find("\"panel\"") == std::string::npos);
+      CHECK((gNotes[0].json.find("\"sensors\":[]") != std::string::npos) == (monitors == 0));
+    }
+  }
+}
+
+// The charger is switched on in the settings and its library did not come up: no poll is made,
+// and the report has its solar block all the same. The end of the report goes by the polls (the
+// third reading), where it went by the setting. The day that the flash copy brought back is in
+// the first report and ends with it, and the reports after that have nothing to end and write
+// nothing. A copy that did not read at the start is tried by each report, as no poll tries it:
+// its day was not in that report, and ends with it.
+static void putFlash(const char *text) {
+  FILE *fp = fopen(hostPath(kFile).c_str(), "wb");
+  fwrite(text, 1, strlen(text), fp);
+  fclose(fp);
+}
+static void testLibraryDownAndTheFlashCopy() {
+  printf("== the library never came up; the flash copy holds most of a day\n");
+  const char *const copy = "{\"ver\":1,\"seen\":80000,\"sun\":30000,\"vMax\":18.4,\"wMax\":39.6,\"dark\":0,\"al\":0,\"rep\":0,\"dV\":0,\"dSun\":0}";
+  const char *const ended = "{\"ver\":1,\"seen\":0,\"sun\":0,\"vMax\":0,\"wMax\":0,\"dark\":0,\"al\":0,\"rep\":0,\"dV\":0,\"dSun\":0}";
+  wipeFlash();
+  putFlash(copy);
+  start(0, false);  // setup() reads the copy
+  CHECK(gPanelDayReady);
+  CHECK_NUM(gPanelWatch.today().seenSec, 80000);
+  gSolarManager._initialized = false;
+  CHECK(!gSolarManager.isEnabled());
+  gNow += 86400.0;
+  gMillis = 1440 * kMin;
+  reportPass(true);
+  printNotes("library down, the copy read at the start");
+  CHECK_NUM(gNotes.size(), 1);
+  if (gNotes.size() == 1) {
+    CHECK(gNotes[0].json.find("\"solar\":{\"commOk\":0,\"scInit\":0,\"panel\":{\"seen\":1333,\"sun\":500,\"vMax\":18.4,\"wMax\":39.6}}") != std::string::npos);
+  }
+  CHECK_NUM(gPanelWatch.today().seenSec, 0);
+  CHECK_NUM(gWrites, 1);
+  CHECK_TEXT(dayOf(flash()), ended);
+  // The next two reports: the block without a day, and no write.
+  for (int day = 0; day < 2; ++day) {
+    gNotes.clear();
+    gNow += 86400.0;
+    gMillis += 1440 * kMin;
+    reportPass(true);
+    CHECK_NUM(gNotes.size(), 1);
+    if (gNotes.size() == 1) {
+      CHECK(gNotes[0].json.find("\"solar\":{\"commOk\":0,\"scInit\":0}") != std::string::npos);
+    }
+  }
+  CHECK_NUM(gWrites, 1);
+
+  printf("== the library never came up; the flash copy does not open at the start\n");
+  wipeFlash();
+  putFlash(copy);
+  start(0, false);
+  gPanelWatch = panelday::Watch();
+  gPanelDayReady = false;
+  gPanelDayLoadTries = 0;
+  gPanelDayCopyDarkSec = 0;
+  gOpensToFail = 1;
+  panelDayReady();  // setup(): not read
+  CHECK(!gPanelDayReady);
+  gSolarManager._initialized = false;
+  gNow += 86400.0;
+  gMillis = 1440 * kMin;
+  reportPass(true);
+  printNotes("library down, the copy read by the report");
+  CHECK_NUM(gNotes.size(), 1);
+  if (gNotes.size() == 1) {
+    CHECK(gNotes[0].json.find("\"solar\":{\"commOk\":0,\"scInit\":0}") != std::string::npos);
+    CHECK(gNotes[0].json.find("\"panel\"") == std::string::npos);
+  }
+  CHECK(gPanelDayReady);
+  CHECK_NUM(gPanelDayLoadTries, 1);
+  CHECK_NUM(gPanelWatch.today().seenSec, 0);
+  CHECK_NUM(gWrites, 1);
+  CHECK_TEXT(flash(), ended);
+  gNotes.clear();
+  gNow += 86400.0;
+  gMillis += 1440 * kMin;
+  reportPass(true);
+  CHECK_NUM(gNotes.size(), 1);
+  if (gNotes.size() == 1) {
+    CHECK(gNotes[0].json.find("\"panel\"") == std::string::npos);
+  }
+  CHECK_NUM(gWrites, 1);
+
+  // The copy opens neither at the start nor at the first two reports, and then the library
+  // comes up (the fourth check). The first poll reads the copy: its day ended with those
+  // reports, and the report of the day after has that day alone. (Before, the copy's 1333
+  // minutes were in it too.)
+  printf("== the library came up after two reports; the flash copy read at the first poll\n");
+  wipeFlash();
+  putFlash(copy);
+  start(0, false);
+  gPanelWatch = panelday::Watch();
+  gPanelDayReady = false;
+  gPanelDayLoadTries = 0;
+  gPanelDayCopyDarkSec = 0;
+  gOpensToFail = 3;
+  panelDayReady();  // setup(): not read
+  gSolarManager._initialized = false;
+  for (int report = 0; report < 2; ++report) {
+    gNotes.clear();
+    gNow += 86400.0;
+    gMillis += 1440 * kMin;
+    reportPass(true);
+    CHECK_NUM(gNotes.size(), 1);
+    if (gNotes.size() == 1) {
+      CHECK(gNotes[0].json.find("\"solar\":{\"commOk\":0,\"scInit\":0}") != std::string::npos);
+    }
+  }
+  CHECK(!gPanelDayReady);
+  CHECK_NUM(gPanelDayLoadTries, 3);
+  CHECK_NUM(gWrites, 0);
+  CHECK_TEXT(flash(), copy);
+  gSolarManager._initialized = true;
+  CHECK(gSolarManager.isEnabled());
+  gNotes.clear();
+  const unsigned long from = gMillis + kMin;
+  poll(from, kDarkB, kDarkP, kDarkA);
+  CHECK(gPanelDayReady);
+  CHECK_NUM(gPanelDayLoadTries, 3);
+  CHECK_NUM(gPanelWatch.today().seenSec, 0);
+  CHECK_NUM(gWrites, 1);
+  CHECK_TEXT(flash(), ended);
+  day(from + kMin, 600);
+  reportPass(true);
+  printNotes("library up after two reports, the copy read at the first poll");
+  CHECK_NUM(gNotes.size(), 1);
+  if (gNotes.size() == 1) {
+    CHECK(gNotes[0].json.find("\"panel\":{\"seen\":1440,\"sun\":600,\"vMax\":18.4,\"wMax\":39.6,\"wh\":") != std::string::npos);
+  }
+}
+
+// After a report the battery's lowest and highest of the day start over, so that the next
+// report covers its own day and not the time since the start.
+static void testDayRangeStartsOver() {
+  printf("== the battery's range of the day starts over with each report\n");
+  wipeFlash();
+  start(0, false);
+  const unsigned long ms = day(kMin, 600) + kMin;  // the battery between 12.6 V and 13.2 V
+  gBatteryData.voltageMin = 12.1f;
+  gBatteryData.voltageMax = 13.3f;
+  reportPass(true);
+  CHECK(gBatteryData.voltageMin == 0.0f);
+  CHECK(gBatteryData.voltageMax == 0.0f);
+  CHECK(!gSolarManager._data.dailyStatsSeeded);
+  // The second day's battery stays at 12.9 V.
+  for (unsigned i = 0; i < 1440; ++i) {
+    poll(ms + (unsigned long)i * kMin, 12.9f, kDarkP, kDarkA);
+    gNow += 60.0;
+  }
+  reportPass(true);
+  printNotes("two days");
+  std::vector<std::string> daily;
+  for (const Note &note : gNotes) {
+    if (note.file == DAILY_FILE) daily.push_back(note.json);
+  }
+  CHECK_NUM(daily.size(), 2);
+  if (daily.size() == 2) {
+    CHECK(daily[0].find("\"bvMin\":12.6,\"bvMax\":13.2,") != std::string::npos);
+    CHECK(daily[1].find("\"bvMin\":12.9,\"bvMax\":12.9,") != std::string::npos);
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Round 9: the battery's day takes the readings made after the report
+// ---------------------------------------------------------------------------------------------
+// The battery monitor on, and in the daily report.
+static void batteryMonitorOn() {
+  gConfig.batteryMonitor.enabled = true;
+  gConfig.batteryMonitor.includeInDailyReport = true;
+  gConfig.batteryMonitor.normalVoltage = 12.2f;
+  gConfig.batteryMonitor.highVoltage = 14.8f;
+}
+// The Vin divider on, at its defaults (22 and 47 kOhm).
+static void vinMonitorOn() {
+  initVinMonitorConfig(&gConfig.vinMonitor);
+  gConfig.vinMonitor.enabled = true;
+}
+// loop()'s battery poll at `ms`: the battery's voltage sampled, which is the last reading of its
+// source (getEffectiveBatteryVoltage()).
+static void batteryPoll(unsigned long ms) {
+  gMillis = ms;
+  CHECK(pollBatteryVoltage(gBatteryData, gConfig.batteryMonitor));
+}
+// loop()'s Vin poll at `ms`, the pin at `volts` of battery: the sketch's own reader puts it in
+// gVinVoltage, as loop() does.
+static void vinRead(unsigned long ms, float volts) {
+  gMillis = ms;
+  const float ratio = vinDividerRatio(&gConfig.vinMonitor);
+  gAnalogRaw = (int)lroundf(volts * ratio * VIN_MONITOR_ADC_MAX / VIN_MONITOR_ADC_REF_VOLTAGE);
+  const int readsBefore = gAnalogReads;
+  gVinVoltage = readVinDividerVoltage();
+  CHECK_NUM(gAnalogReads, readsBefore + 8);  // it read the pin: 8 samples
+  CHECK(fabsf(gVinVoltage - volts) < 0.006f);
+}
+// The battery block of the last daily report's first part ("(none)" for none, "(no block)" for a
+// part without one).
+static std::string batteryBlock() {
+  for (size_t n = gNotes.size(); n-- > 0;) {
+    if (gNotes[n].file != DAILY_FILE) continue;
+    TestJsonDocument doc;
+    if (deserializeJson(doc, gNotes[n].json) || (doc["p"] | -1) != 0) continue;
+    if (doc["battery"].isNull()) return "(no block)";
+    std::string text;
+    serializeJson(doc["battery"], text);
+    return text;
+  }
+  return "(none)";
+}
+// The solar block's lowest and highest battery voltage of the day, as the last report's first part
+// has them ("(none)" without the two).
+static std::string solarRange() {
+  for (size_t n = gNotes.size(); n-- > 0;) {
+    if (gNotes[n].file != DAILY_FILE) continue;
+    TestJsonDocument doc;
+    if (deserializeJson(doc, gNotes[n].json) || (doc["p"] | -1) != 0) continue;
+    if (doc["solar"]["bvMin"].isNull() || doc["solar"]["bvMax"].isNull()) return "(none)";
+    char text[48];
+    snprintf(text, sizeof(text), "%.2f..%.2f", doc["solar"]["bvMin"].as<double>(), doc["solar"]["bvMax"].as<double>());
+    return text;
+  }
+  return "(none)";
+}
+// Whether a reading of the divider is the one asked for (to the pin's step, 3.6 mV).
+static bool near(float got, float want) { return fabsf(got - want) < 0.006f; }
+// A report at `ms`, out at once.
+static void reportAt(unsigned long ms) {
+  gMillis = ms;
+  gNotes.clear();
+  gRequests.clear();
+  reportPass(true);
+  CHECK(!gDailyReportGivenUp);
+}
+
+static void testBatteryDayAfterReport() {
+  printf("== the battery's day takes the readings made after the report\n");
+  const unsigned long h = 60 * kMin;
+
+  // The review's case. The charger is read once an hour, and the battery monitor samples every 5
+  // minutes what the charger's last read gave. 11 V at the read before the report.
+  wipeFlash();
+  start(0, false);
+  batteryMonitorOn();
+  gConfig.solarCharger.pollIntervalSec = 3600;
+  gSolarManager._config = gConfig.solarCharger;
+  poll(h, 11.0f, kDarkP, kDarkA);
+  batteryPoll(h + 5 * kMin);  // the client's first day: the first sample since the start sets it
+  CHECK(gBatteryDayFresh);
+  CHECK(gBatteryData.voltageMin == 11.0f && gBatteryData.voltageMax == 11.0f);
+  reportAt(h + 10 * kMin);
+  CHECK_TEXT(batteryBlock(), "{\"v\":11,\"src\":\"mppt\",\"vMin\":11,\"vMax\":11}");
+  // The day starts over: nothing in it yet, and the charger's read that it began after.
+  CHECK(!gBatteryDayFresh);
+  CHECK(gBatteryData.voltageMin == 0.0f && gBatteryData.voltageMax == 0.0f);
+  CHECK_NUM(gBatteryDayMpptRead, h);
+  CHECK_NUM(gBatteryDayVinRead, 0);
+  // Samples after the report and before the charger's next read are its 11 V of before. They
+  // stand in for the day until a reading made after the report comes.
+  batteryPoll(h + 15 * kMin);
+  batteryPoll(h + 20 * kMin);
+  CHECK(!gBatteryDayFresh);
+  CHECK(gBatteryData.voltage == 11.0f);
+  CHECK(gBatteryData.voltageMin == 11.0f && gBatteryData.voltageMax == 11.0f);
+  // The charger's next read, 13 V, and every read after it at 13 V or more: the day starts over at
+  // the first sample of them, and the 11 V is not in it.
+  poll(2 * h, 13.0f, kSunP, kSunA);
+  batteryPoll(2 * h + 5 * kMin);
+  CHECK(gBatteryDayFresh);
+  CHECK(gBatteryData.voltageMin == 13.0f && gBatteryData.voltageMax == 13.0f);
+  batteryPoll(2 * h + 10 * kMin);  // the same read again
+  poll(3 * h, 13.4f, kSunP, kSunA);
+  batteryPoll(3 * h + 5 * kMin);
+  poll(4 * h, 13.1f, kSunP, kSunA);
+  batteryPoll(4 * h + 5 * kMin);
+  CHECK(gBatteryData.voltageMin == 13.0f && gBatteryData.voltageMax == 13.4f);
+  reportAt(4 * h + 10 * kMin);
+  // The battery's range is the charger's own for the day (the solar block's bvMin and bvMax).
+  CHECK_TEXT(batteryBlock(), "{\"v\":13.1,\"src\":\"mppt\",\"vMin\":13,\"vMax\":13.4}");
+  CHECK_TEXT(solarRange(), "13.00..13.40");
+  CHECK_NUM(gBatteryDayMpptRead, 4 * h);
+
+  // A report before any reading made after the one before it: the day's figures are those of the
+  // samples of the reading of before, as the solar block's are the charger's last voltage.
+  batteryPoll(4 * h + 15 * kMin);
+  reportAt(4 * h + 20 * kMin);
+  CHECK_TEXT(batteryBlock(), "{\"v\":13.1,\"src\":\"mppt\",\"vMin\":13.1,\"vMax\":13.1}");
+  CHECK_TEXT(solarRange(), "13.10..13.10");
+  // ... and one right after it, before any sample of loop(): the report's own sample of the
+  // charger's read of before stands in (round 9's second pass).
+  reportAt(4 * h + 25 * kMin);
+  CHECK_TEXT(batteryBlock(), "{\"v\":13.1,\"src\":\"mppt\",\"vMin\":13.1,\"vMax\":13.1}");
+  CHECK(!gBatteryDayFresh);
+
+  // A reading made after the report that is sampled after a sample of the one before: it starts
+  // the day over, also when the old reading was lower or higher than every new one.
+  batteryPoll(4 * h + 30 * kMin);  // the 13.1 V of before
+  poll(5 * h, 12.7f, kDarkP, kDarkA);
+  batteryPoll(5 * h + 5 * kMin);
+  CHECK(gBatteryData.voltageMin == 12.7f && gBatteryData.voltageMax == 12.7f);
+  poll(6 * h, 12.8f, kDarkP, kDarkA);
+  batteryPoll(6 * h + 5 * kMin);
+  reportAt(6 * h + 10 * kMin);
+  CHECK_TEXT(batteryBlock(), "{\"v\":12.8,\"src\":\"mppt\",\"vMin\":12.7,\"vMax\":12.8}");
+  CHECK_TEXT(solarRange(), "12.70..12.80");
+
+  // The Vin divider as the source: no charger. A report needs a monitor then.
+  wipeFlash();
+  start(1, true);
+  batteryMonitorOn();
+  vinMonitorOn();
+  gSolarManager._initialized = false;
+  vinRead(kMin, 12.2f);
+  CHECK_NUM(gVinReadCount, 1);
+  batteryPoll(2 * kMin);
+  CHECK(gBatteryDayFresh);
+  reportAt(3 * kMin);
+  CHECK_TEXT(batteryBlock(), "{\"v\":12.2,\"src\":\"vin-divider\",\"vMin\":12.2,\"vMax\":12.2}");
+  CHECK_NUM(gBatteryDayVinRead, 1);
+  CHECK_NUM(gBatteryDayMpptRead, 0);
+  batteryPoll(4 * kMin);  // the divider's reading of before
+  CHECK(!gBatteryDayFresh);
+  CHECK(near(gBatteryData.voltageMin, 12.2f) && near(gBatteryData.voltageMax, 12.2f));
+  vinRead(5 * kMin, 12.6f);
+  batteryPoll(10 * kMin);
+  CHECK(gBatteryDayFresh);
+  CHECK(near(gBatteryData.voltageMin, 12.6f) && near(gBatteryData.voltageMax, 12.6f));
+  vinRead(10 * kMin, 12.4f);
+  batteryPoll(15 * kMin);
+  CHECK(near(gBatteryData.voltageMin, 12.4f) && near(gBatteryData.voltageMax, 12.6f));
+  reportAt(16 * kMin);
+  CHECK_TEXT(batteryBlock(), "{\"v\":12.4,\"src\":\"vin-divider\",\"vMin\":12.4,\"vMax\":12.6}");
+  CHECK_NUM(gBatteryDayVinRead, 3);
+
+  // The source changes within the day. The charger's read after the report goes in; then the
+  // charger stops answering, and the divider's reading, made before the report, is the battery's
+  // voltage (for the alerts and the power state) but not one of the day; its next reading is.
+  wipeFlash();
+  start(0, false);
+  batteryMonitorOn();
+  vinMonitorOn();
+  vinRead(kMin, 11.8f);
+  poll(2 * kMin, 12.5f, kDarkP, kDarkA);
+  batteryPoll(3 * kMin);
+  CHECK(gBatteryData.voltage == 12.5f && gBatteryDayFresh);
+  reportAt(4 * kMin);
+  CHECK_TEXT(batteryBlock(), "{\"v\":12.5,\"src\":\"mppt\",\"vMin\":12.5,\"vMax\":12.5}");
+  CHECK_NUM(gBatteryDayMpptRead, 2 * kMin);
+  CHECK_NUM(gBatteryDayVinRead, 1);
+  poll(h, 12.8f, kDarkP, kDarkA);
+  batteryPoll(h + kMin);
+  CHECK(gBatteryDayFresh);
+  CHECK(gBatteryData.voltageMin == 12.8f && gBatteryData.voltageMax == 12.8f);
+  gSolarManager._data.communicationOk = false;
+  batteryPoll(h + 6 * kMin);
+  CHECK(near(gBatteryData.voltage, 11.8f));
+  CHECK_TEXT(gBatteryData.mode, "vin-divider");
+  CHECK(gBatteryData.voltageMin == 12.8f && gBatteryData.voltageMax == 12.8f);
+  vinRead(h + 7 * kMin, 11.9f);
+  batteryPoll(h + 11 * kMin);
+  CHECK(near(gBatteryData.voltageMin, 11.9f) && gBatteryData.voltageMax == 12.8f);
+  // ... and back: a charger that answers again with a read made since the report.
+  poll(2 * h, 13.2f, kSunP, kSunA);
+  batteryPoll(2 * h + kMin);
+  CHECK(gBatteryData.voltageMax == 13.2f && near(gBatteryData.voltageMin, 11.9f));
+  reportAt(2 * h + 2 * kMin);
+  CHECK_TEXT(batteryBlock(), "{\"v\":13.2,\"src\":\"mppt\",\"vMin\":11.9,\"vMax\":13.2}");
+
+  // Polls that fail after the report: the charger still counts as answering until its fifth in a
+  // row (SOLAR_COMM_FAILURE_THRESHOLD), with the read of before, which is not one of the new day.
+  wipeFlash();
+  start(0, false);
+  batteryMonitorOn();
+  poll(kMin, 12.0f, kDarkP, kDarkA);
+  batteryPoll(2 * kMin);
+  reportAt(3 * kMin);
+  for (unsigned i = 1; i <= 4; ++i) {  // as SolarManager::readRegisters() leaves a poll that failed
+    gSolarManager._data.lastPollOk = false;
+    gSolarManager._data.consecutiveErrors = (uint8_t)i;
+    batteryPoll((3 + i) * kMin);
+  }
+  CHECK(gSolarManager.isCommunicationOk());
+  CHECK(!gBatteryDayFresh && gBatteryData.voltageMin == 12.0f && gBatteryData.voltageMax == 12.0f);
+  poll(10 * kMin, 12.3f, kDarkP, kDarkA);
+  batteryPoll(11 * kMin);
+  CHECK(gBatteryDayFresh && gBatteryData.voltageMin == 12.3f && gBatteryData.voltageMax == 12.3f);
+
+  // Round 9's second pass (the readers): each report samples the battery itself when its source
+  // answers. A report soon after another, after the charger's next read and before loop()'s next
+  // sample, gives that read, and the day's figures start over with it. (Before, it gave the 11 V
+  // of before the first report, which only stood in.)
+  wipeFlash();
+  start(0, false);
+  batteryMonitorOn();
+  gConfig.solarCharger.pollIntervalSec = 3600;
+  gSolarManager._config = gConfig.solarCharger;
+  poll(h, 11.0f, kDarkP, kDarkA);
+  batteryPoll(h + 5 * kMin);
+  reportAt(h + 10 * kMin);
+  CHECK_TEXT(batteryBlock(), "{\"v\":11,\"src\":\"mppt\",\"vMin\":11,\"vMax\":11}");
+  batteryPoll(h + 15 * kMin);  // the 11 V of before stands in
+  CHECK(!gBatteryDayFresh && gBatteryData.voltageMin == 11.0f);
+  poll(h + 20 * kMin, 13.0f, kSunP, kSunA);
+  reportAt(h + 22 * kMin);  // loop()'s next sample is at h + 25 min
+  CHECK_TEXT(batteryBlock(), "{\"v\":13,\"src\":\"mppt\",\"vMin\":13,\"vMax\":13}");
+  CHECK_TEXT(solarRange(), "13.00..13.00");
+  CHECK(!gBatteryDayFresh);
+  CHECK_NUM(gBatteryDayMpptRead, h + 20 * kMin);
+  // The last read before a report is in that report's figures, also when loop() had not sampled
+  // it: here the charger's read a minute before the report, lower than any other of the day.
+  poll(2 * h, 12.8f, kSunP, kSunA);
+  batteryPoll(2 * h + 5 * kMin);
+  poll(3 * h, 10.5f, kDarkP, kDarkA);
+  reportAt(3 * h + kMin);
+  CHECK_TEXT(batteryBlock(), "{\"v\":10.5,\"src\":\"mppt\",\"vMin\":10.5,\"vMax\":12.8}");
+  CHECK_TEXT(solarRange(), "10.50..12.80");
+  // ... and in the next day it stands in, until the charger's next read.
+  batteryPoll(3 * h + 5 * kMin);
+  CHECK(!gBatteryDayFresh && gBatteryData.voltageMin == 10.5f && gBatteryData.voltageMax == 10.5f);
+  // The same with the divider, which loop() reads after it samples the battery.
+  wipeFlash();
+  start(1, true);
+  batteryMonitorOn();
+  vinMonitorOn();
+  gSolarManager._initialized = false;
+  vinRead(kMin, 12.4f);
+  batteryPoll(6 * kMin);
+  vinRead(6 * kMin, 12.9f);
+  batteryPoll(11 * kMin);
+  vinRead(11 * kMin, 12.1f);  // after loop()'s sample of that pass
+  reportAt(11 * kMin);
+  CHECK_TEXT(batteryBlock(), "{\"v\":12.1,\"src\":\"vin-divider\",\"vMin\":12.1,\"vMax\":12.9}");
+  CHECK_NUM(gBatteryDayVinRead, 3);
+  batteryPoll(16 * kMin);
+  CHECK(!gBatteryDayFresh && near(gBatteryData.voltageMin, 12.1f) && near(gBatteryData.voltageMax, 12.1f));
+  // The divider's reading is kept by the sketch's reader itself, not only by its callers.
+  gVinVoltage = 0.0f;
+  gMillis = 17 * kMin;
+  gAnalogRaw = (int)lroundf(12.7f * vinDividerRatio(&gConfig.vinMonitor) * VIN_MONITOR_ADC_MAX / VIN_MONITOR_ADC_REF_VOLTAGE);
+  const float kept = readVinDividerVoltage();
+  CHECK(near(kept, 12.7f) && gVinVoltage == kept);
+  CHECK_NUM(gVinReadCount, 4);
+  batteryPoll(18 * kMin);
+  CHECK(gBatteryDayFresh && near(gBatteryData.voltageMin, 12.7f) && near(gBatteryData.voltageMax, 12.7f));
+  // ... and a reading of a divider that is off is kept too (0), and counts: the battery then has
+  // no source. (No caller reads a divider that is off: this is what the reader would do.)
+  gConfig.vinMonitor.enabled = false;
+  const int readsBefore = gAnalogReads;
+  CHECK(readVinDividerVoltage() == 0.0f && gVinVoltage == 0.0f);
+  CHECK_NUM(gAnalogReads, readsBefore);
+  CHECK_NUM(gVinReadCount, 5);
+  gConfig.vinMonitor.enabled = true;
+
+  // Round 9's third pass (the readers): the config update's own block for the divider, turning it
+  // off and on again after a report. Off, the battery has no divider; on again, the divider is a
+  // source only with its next reading, which starts the day over (the block sets the reading of
+  // before to 0, and does not count it).
+  wipeFlash();
+  start(1, true);
+  batteryMonitorOn();
+  vinMonitorOn();
+  gSolarManager._initialized = false;
+  vinRead(kMin, 12.2f);
+  batteryPoll(2 * kMin);
+  reportAt(3 * kMin);
+  CHECK_TEXT(batteryBlock(), "{\"v\":12.2,\"src\":\"vin-divider\",\"vMin\":12.2,\"vMax\":12.2}");
+  CHECK_NUM(gBatteryDayVinRead, 1);
+  {
+    TestJsonDocument cfg;
+    cfg["vinMonitor"]["enabled"] = false;
+    vinConfigUpdate(cfg);
+  }
+  CHECK(!gConfig.vinMonitor.enabled && gVinVoltage == 0.0f);
+  CHECK_NUM(gVinReadCount, 1);
+  gMillis = 4 * kMin;
+  CHECK(!pollBatteryVoltage(gBatteryData, gConfig.batteryMonitor));  // no source
+  {
+    TestJsonDocument cfg;
+    cfg["vinMonitor"]["enabled"] = true;
+    vinConfigUpdate(cfg);
+  }
+  CHECK(gConfig.vinMonitor.enabled && gVinVoltage == 0.0f && gLastVinPollMillis == 0);
+  CHECK_NUM(gVinReadCount, 1);
+  gMillis = 5 * kMin;
+  CHECK(!pollBatteryVoltage(gBatteryData, gConfig.batteryMonitor));  // none until its next reading
+  CHECK(!gBatteryDayFresh && gBatteryData.voltageMin == 0.0f && gBatteryData.voltageMax == 0.0f);
+  vinRead(6 * kMin, 12.6f);
+  batteryPoll(7 * kMin);
+  CHECK(gBatteryDayFresh && near(gBatteryData.voltageMin, 12.6f) && near(gBatteryData.voltageMax, 12.6f));
+  reportAt(8 * kMin);
+  CHECK_TEXT(batteryBlock(), "{\"v\":12.6,\"src\":\"vin-divider\",\"vMin\":12.6,\"vMax\":12.6}");
+  CHECK_NUM(gBatteryDayVinRead, 2);
+
+  // A try that is not sent for lack of memory, before the charger's next read: its own sample of
+  // the read of before only stands in, and nothing starts over. The try after the next read gives
+  // that read, and the day starts over with it.
+  wipeFlash();
+  start(0, false);
+  batteryMonitorOn();
+  gConfig.solarCharger.pollIntervalSec = 3600;
+  gSolarManager._config = gConfig.solarCharger;
+  poll(h, 11.0f, kDarkP, kDarkA);
+  batteryPoll(h + 5 * kMin);
+  reportAt(h + 10 * kMin);
+  CHECK_NUM(gBatteryDayMpptRead, h);
+  gMillis = h + 20 * kMin;
+  gNotes.clear();
+  heapLeft(0);
+  reportPass(true);
+  heapLeft(-1);
+  CHECK(gNotes.empty() && gDailyReportGivenUp);
+  CHECK(!gBatteryDayFresh && gBatteryData.voltageMin == 11.0f && gBatteryData.voltageMax == 11.0f);
+  CHECK_NUM(gBatteryDayMpptRead, h);
+  poll(2 * h, 12.6f, kDarkP, kDarkA);
+  reportAt(2 * h + kMin);
+  CHECK_TEXT(batteryBlock(), "{\"v\":12.6,\"src\":\"mppt\",\"vMin\":12.6,\"vMax\":12.6}");
+  CHECK_NUM(gBatteryDayMpptRead, 2 * h);
+
+  // A report whose source does not answer keeps the last sample: the charger counts as down after
+  // its fifth failed poll in a row, and there is no divider. The day's figures so far stay; right
+  // after a report there are none, and the block gives the last voltage alone. Once loop() has
+  // sampled no source, there is no block.
+  wipeFlash();
+  start(0, false);
+  batteryMonitorOn();
+  // (First, a report before loop()'s first sample of the battery: its own sample gives the block.)
+  poll(kMin, 12.3f, kDarkP, kDarkA);
+  CHECK(!gBatteryData.valid);
+  reportAt(kMin + 1000);
+  CHECK_TEXT(batteryBlock(), "{\"v\":12.3,\"src\":\"mppt\",\"vMin\":12.3,\"vMax\":12.3}");
+  poll(2 * kMin, 12.4f, kDarkP, kDarkA);
+  batteryPoll(2 * kMin + 1000);
+  gSolarManager._data.communicationOk = false;
+  reportAt(3 * kMin);
+  CHECK_TEXT(batteryBlock(), "{\"v\":12.4,\"src\":\"mppt\",\"vMin\":12.4,\"vMax\":12.4}");
+  reportAt(4 * kMin);
+  CHECK_TEXT(batteryBlock(), "{\"v\":12.4,\"src\":\"mppt\"}");
+  CHECK(gBatteryData.valid);
+  gMillis = 5 * kMin;
+  CHECK(!pollBatteryVoltage(gBatteryData, gConfig.batteryMonitor));
+  reportAt(6 * kMin);
+  CHECK_TEXT(batteryBlock(), "(no block)");
+
+  // millis() goes round between the charger's read that the day began after and its next one. A
+  // read whose time is lower than that read's is one made since, as is any whose time differs from
+  // it. Only a read 2^32 ms after it to the millisecond is taken for it (the sketch's comment at
+  // batteryReadSinceDayStart()), and the read after that one is not.
+  wipeFlash();
+  start(0, false);
+  batteryMonitorOn();
+  const unsigned long round = 0x100000000UL;  // 2^32 ms
+  poll(round - 30 * kMin, 11.0f, kDarkP, kDarkA);
+  batteryPoll(round - 25 * kMin);
+  startBatteryDay();  // as a daily report ends
+  CHECK_NUM(gBatteryDayMpptRead, (uint32_t)(round - 30 * kMin));
+  batteryPoll(round - 15 * kMin);
+  CHECK(!gBatteryDayFresh && gBatteryData.voltageMin == 11.0f && gBatteryData.voltageMax == 11.0f);
+  // The next reads are set as SolarManager::readRegisters() leaves a read, without the watch,
+  // whose clock in this harness is not 32 bits wide.
+  SolarData &d = gSolarManager._data;
+  d.batteryVoltage = 13.0f;
+  d.lastReadMillis = (uint32_t)(round + 30 * kMin);
+  batteryPoll(round + 35 * kMin);
+  CHECK(gBatteryDayFresh && gBatteryData.voltageMin == 13.0f && gBatteryData.voltageMax == 13.0f);
+  startBatteryDay();
+  CHECK_NUM(gBatteryDayMpptRead, (uint32_t)(30 * kMin));
+  d.batteryVoltage = 12.0f;  // a read 2^32 ms after that one
+  batteryPoll(round + 40 * kMin);
+  CHECK(!gBatteryDayFresh && gBatteryData.voltageMin == 12.0f && gBatteryData.voltageMax == 12.0f);
+  d.batteryVoltage = 12.5f;
+  d.lastReadMillis = (uint32_t)(31 * kMin);
+  batteryPoll(round + 45 * kMin);
+  CHECK(gBatteryDayFresh && gBatteryData.voltageMin == 12.5f && gBatteryData.voltageMax == 12.5f);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Round 7: a first part that runs out of memory
+// ---------------------------------------------------------------------------------------------
+static unsigned countText(const std::string &hay, const char *needle) {
+  unsigned n = 0;
+  for (size_t at = hay.find(needle); at != std::string::npos; at = hay.find(needle, at + 1)) {
+    ++n;
+  }
+  return n;
+}
+static unsigned logsSaying(const char *text) {
+  unsigned n = 0;
+  for (const std::string &log : gSerialLogs) {
+    if (log == text) ++n;
+  }
+  return n;
+}
+// Tries of a daily report that were not sent for lack of memory, by what each prints.
+static unsigned triesNotSent() { return countText(gSerial, "Daily report not sent: out of memory for its first part\n"); }
+static const char *const kNotSentLog = "Daily report not sent: out of memory, trying again";
+static const char *const kHeldOverLog = "Solar panel: day's figures held over, out of memory";
+static const char *const kHeldOverPrint =
+    "Solar panel: no memory for the day's figures in the daily report; they go with the next one\n";
+
+static bool sameNotes(const std::vector<Note> &a, const std::vector<Note> &b) {
+  if (a.size() != b.size()) {
+    return false;
+  }
+  for (size_t i = 0; i < a.size(); ++i) {
+    if (a[i].file != b[i].file || a[i].json != b[i].json || a[i].sync != b[i].sync) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// What the server acts on in a first part: the note without the panel's day, the sensors and what
+// comes after them. The panel's day goes to `panel` ("" when the note has none) and the list of
+// latched alarms to `alarms` ("(none)" when the note has no list).
+static std::string actedOn(const std::string &json, std::string &panel, std::string &alarms) {
+  panel.clear();
+  alarms = "(none)";
+  TestJsonDocument doc;
+  if (deserializeJson(doc, json) || !doc.is<JsonObject>()) {
+    return "(not a note)";
+  }
+  JsonObject solar = doc["solar"];
+  if (!solar.isNull() && !solar["panel"].isNull()) {
+    serializeJson(solar["panel"], panel);
+    solar.remove("panel");
+  }
+  if (doc["alarms"].is<JsonArray>()) {
+    alarms.clear();
+    serializeJson(doc["alarms"], alarms);
+  }
+  doc.remove("sensors");
+  doc.remove("m");
+  doc.remove("_sv");
+  doc.remove("fv");
+  std::string rest;
+  serializeJson(doc, rest);
+  return rest;
+}
+
+// Clients for the cases below. Each has two hours of polls behind it, one with sun and one
+// without, so that the panel's day has figures; counts of the day that the report's end starts
+// over; and tank alarms latched. gLastPollMs is the time of the last poll.
+static unsigned long gLastPollMs = 0;
+static void twoHoursOfPolls() {
+  for (unsigned i = 0; i < 121; ++i) {
+    gLastPollMs = kMin + (unsigned long)i * kMin;
+    if (i < 61) {
+      poll(gLastPollMs, kSunB, kSunP, kSunA);
+    } else {
+      poll(gLastPollMs, kDarkB, kDarkP, kDarkA);
+    }
+  }
+  gMillis = gLastPollMs + kMin;
+  gCurrentLoopI2cErrors = 61;  // over the threshold of the I2C alarm
+  gI2cBusRecoveryCount = 2;
+  gCurrentLoopReadsOk = 5000;
+  sErrCount = 4;
+  sErrTo = 4;
+  gBatteryData.voltageMin = 12.1f;
+  gBatteryData.voltageMax = 13.3f;
+}
+// Three monitors in the report, two of them in alarm.
+static void clientThreeMonitors() {
+  wipeFlash();
+  start(3, true);
+  gMonitorState[0].highAlarmLatched = true;
+  gMonitorState[2].lowAlarmLatched = true;
+  twoHoursOfPolls();
+}
+// Two monitors that are left out of the report, one in alarm both ways; a battery block and a
+// power block beside the solar one; the client in its solar-only mode.
+static void clientNoneInReport() {
+  wipeFlash();
+  start(2, false);
+  gMonitorState[1].highAlarmLatched = true;
+  gMonitorState[1].lowAlarmLatched = true;
+  gSolarOnly = true;
+  gSolarOnlyStartupComplete = true;  // as on a client that runs: the mode makes no report before
+  gPowerState = POWER_STATE_ECO;
+  gEffectiveBatteryVoltage = 12.0f;
+  gConfig.batteryMonitor.enabled = true;
+  gConfig.batteryMonitor.includeInDailyReport = true;
+  twoHoursOfPolls();
+  gBatteryData.valid = true;
+  gBatteryData.voltage = 12.6f;
+  strcpy(gBatteryData.mode, "mppt");
+}
+// Eight monitors with long names, which take several parts; two in alarm.
+static void clientEightMonitors() {
+  wipeFlash();
+  start(8, true);
+  for (uint8_t i = 0; i < 8; ++i) {
+    snprintf(gConfig.monitors[i].name, sizeof(gConfig.monitors[i].name), "North battery tank no %u", (unsigned)(i + 1));
+  }
+  gMonitorState[2].highAlarmLatched = true;
+  gMonitorState[6].lowAlarmLatched = true;
+  twoHoursOfPolls();
+}
+// No monitor at all: the report is its solar block's part alone, with an empty list of alarms.
+static void clientNoMonitors() {
+  wipeFlash();
+  start(0, false);
+  twoHoursOfPolls();
+}
+
+struct MemoryTally {
+  unsigned runs, givenUp, withDay, withoutDay;
+  unsigned leftOut;  // of those sent: with a monitor that no part had the memory for
+  unsigned movedOn;  // of those sent: with every monitor, in more parts than the report has with all its memory
+  unsigned asked;    // of those sent: the last monitor was left out, and the client asked for the sync itself
+  unsigned unmarked; // parts sent without their mark of whether more follow (none should be)
+};
+
+// The monitors' entries of a report, as they went out in its parts: each entry's text and number.
+struct Entries {
+  std::vector<std::string> texts;
+  std::vector<long> numbers;
+  unsigned parts = 0;
+  bool parse = true;    // every part is a note, and its sensors are a list or not there
+  bool inOrder = true;  // the parts are numbered 0, 1, 2, ... as they went out
+};
+static Entries entriesOf(const std::vector<Note> &notes) {
+  Entries all;
+  for (const Note &note : notes) {
+    if (note.file != DAILY_FILE) {
+      continue;
+    }
+    TestJsonDocument doc;
+    if (deserializeJson(doc, note.json) || !doc.is<JsonObject>()) {
+      all.parse = false;
+      continue;
+    }
+    if (!doc["p"].is<long>() || doc["p"].as<long>() != (long)all.parts) {
+      all.inOrder = false;
+    }
+    ++all.parts;
+    if (doc["sensors"].isNull()) {
+      continue;
+    }
+    if (!doc["sensors"].is<JsonArray>()) {
+      all.parse = false;
+      continue;
+    }
+    for (JsonVariant entry : doc["sensors"].as<JsonArray>()) {
+      std::string text;
+      serializeJson(entry, text);
+      all.texts.push_back(text);
+      all.numbers.push_back(entry["k"] | -1L);
+    }
+  }
+  return all;
+}
+
+// What a report that was sent holds of the monitors, whatever memory it lacked: every entry
+// that went out, in any part, is the whole entry (the text it has in the report that had all its
+// memory: `whole`), the entries come in the monitors' order and none twice, and a monitor that
+// is missing is one that the report says it left out for lack of memory, at the serial port for
+// each and in one line of the serial log for all. A monitor that was left out is not marked as
+// sent. Returns how many were left out.
+static unsigned checkEntries(const Entries &whole) {
+  const Entries got = entriesOf(gNotes);
+  CHECK(got.parse);
+  CHECK(got.inOrder);
+  std::vector<bool> went(whole.texts.size(), false);
+  bool known = true, same = true;
+  size_t at = 0;
+  for (size_t i = 0; i < got.texts.size(); ++i) {
+    while (at < whole.texts.size() && whole.numbers[at] != got.numbers[i]) {
+      ++at;
+    }
+    if (at == whole.texts.size()) {
+      known = false;  // no monitor's number, a number twice, or out of the monitors' order
+      break;
+    }
+    if (got.texts[i] != whole.texts[at]) {
+      same = false;
+      printf("  a monitor's entry went out as %s\n  and not as                  %s\n", got.texts[i].c_str(), whole.texts[at].c_str());
+    }
+    went[at] = true;
+    ++at;
+  }
+  CHECK(known);
+  CHECK(same);
+  const unsigned leftOut = countText(gSerial, "Daily report entry skipped; out of memory\n");
+  CHECK_NUM(got.texts.size() + leftOut, whole.texts.size());
+  CHECK_NUM(countText(gSerial, "Daily report entry skipped; single monitor exceeds payload limit\n"), 0);
+  char line[64];
+  snprintf(line, sizeof(line), "Daily report: %u monitor(s) left out, out of memory", leftOut);
+  unsigned lines = 0;
+  for (const std::string &log : gSerialLogs) {
+    if (log.find("left out, out of memory") != std::string::npos) ++lines;
+  }
+  CHECK_NUM(lines, leftOut > 0 ? 1 : 0);
+  CHECK_NUM(logsSaying(line), leftOut > 0 ? 1 : 0);
+  size_t entry = 0;
+  for (uint8_t i = 0; i < gConfig.monitorCount; ++i) {
+    if (!gConfig.monitors[i].enableDailyReport) {
+      CHECK(gMonitorState[i].lastDailySentValue == 0.0f);
+      continue;
+    }
+    if (entry < went.size()) {
+      CHECK(gMonitorState[i].lastDailySentValue == (went[entry] ? gMonitorState[i].currentValue : 0.0f));
+    }
+    ++entry;
+  }
+  CHECK_NUM(entry, whole.texts.size());
+  return leftOut;
+}
+
+// The mark of each part of a report that went out: whether more parts follow ("m"). The server
+// takes a part without one for the report's last (handleDaily(): "m" | false), and then misses
+// the parts after it that never came. Every part has it, true or false: true on each part but
+// the last, and on the last too when every monitor after it was left out for lack of memory
+// (the part was made before they were tried). Returns how many parts went without one.
+static unsigned checkMoreMarks(const std::vector<Note> &notes, bool lastLeftOut) {
+  size_t parts = 0;
+  for (const Note &note : notes) {
+    if (note.file == DAILY_FILE) ++parts;
+  }
+  size_t part = 0;
+  unsigned unmarked = 0;
+  for (const Note &note : notes) {
+    if (note.file != DAILY_FILE) {
+      continue;
+    }
+    TestJsonDocument doc;
+    CHECK(!deserializeJson(doc, note.json));
+    const bool want = part + 1 < parts || lastLeftOut;
+    if (!doc["m"].is<bool>()) {
+      ++unmarked;
+      printf("  part %u of %u went out without its mark: %s\n", (unsigned)part, (unsigned)parts, note.json.c_str());
+    }
+    CHECK(doc["m"].is<bool>() && doc["m"].as<bool>() == want);
+    ++part;
+  }
+  return unmarked;
+}
+
+// The report of one client with every one of its allocations failing in turn: for good from
+// there on (a heap that is used up), and once (one block that was not to be had). What goes out
+// is either nothing at all, and then nothing of the day was started over and the report is as
+// it would have been at the next try; or a first part that holds all that the server acts on,
+// with the whole list of latched alarms, and the panel's day whole or not at all.
+static void sweepFirstPart(const char *title, void (*make)(), const char *alarmsWant, MemoryTally &tally) {
+  printf("== memory fails at each allocation in turn: %s\n", title);
+  // With all the memory it asks for.
+  make();
+  const uint32_t seenBefore = gPanelWatch.today().seenSec;
+  CHECK_NUM(seenBefore, 7200);
+  reportPass(true);
+  const std::vector<Note> whole = gNotes;
+  CHECK(!gDailyReportGivenUp);
+  CHECK(!whole.empty() && whole[0].file == DAILY_FILE);
+  if (whole.empty()) {
+    return;
+  }
+  std::string wholePanel, wholeAlarms;
+  const std::string wholeRest = actedOn(whole[0].json, wholePanel, wholeAlarms);
+  CHECK_TEXT(wholeAlarms, alarmsWant);
+  // Its monitors' entries: every monitor that is in the report, each once, none left out.
+  const Entries wholeEntries = entriesOf(whole);
+  CHECK(wholeEntries.parse && wholeEntries.inOrder);
+  CHECK_NUM(checkEntries(wholeEntries), 0);
+  CHECK_NUM(checkMoreMarks(whole, false), 0);
+  // Its last part asks for the sync, so the client has nothing to ask the Notecard itself.
+  CHECK(!checkSync());
+  {
+    unsigned inReport = 0;
+    for (uint8_t i = 0; i < gConfig.monitorCount; ++i) {
+      if (gConfig.monitors[i].enableDailyReport) ++inReport;
+    }
+    CHECK_NUM(wholeEntries.texts.size(), inReport);
+  }
+  bool shownLeftOut = false, shownMovedOn = false;
+  // (Here the clock stands still while the polls go on: the profile is not checked by its text.)
+  CHECK_TEXT(withoutProfile(wholePanel), "{\"seen\":120,\"sun\":60,\"vMax\":18.4,\"wMax\":39.6}");
+  CHECK(wholePanel.find(",\"prof\":\"") != std::string::npos);
+  CHECK_NUM(gPanelWatch.today().seenSec, 0);
+  CHECK_NUM(gSchedules, 1);
+  const int solarStateSavesWhole = gSolarStateSaves;
+  // ... and the same a quarter of an hour later, which is what a second try sends.
+  make();
+  gMillis += DAILY_REPORT_RETRY_MS;
+  reportPass(true);
+  CHECK(sameNotes(gNotes, whole));
+  CHECK(!checkSync());
+
+  bool followedHeldOver = false;
+  for (int once = 0; once <= 1; ++once) {
+    bool swept = false;
+    for (long k = 0; k < 20000 && !swept; ++k) {
+      make();
+      const int writesBefore = gWrites;
+      const double lastReportBefore = gSolarOnlyLastReportEpoch;
+      const bool freshBefore = gBatteryDayFresh;
+      const uint32_t mpptReadBefore = gBatteryDayMpptRead;
+      heapLeft(k, once ? 1 : -1);
+      reportPass(true);
+      const long failed = gAlloc.failed;
+      heapLeft(-1);
+      if (failed == 0) {
+        // The pass got all the memory it asked for: every allocation has had its turn.
+        CHECK(sameNotes(gNotes, whole));
+        CHECK(!checkSync());
+        swept = true;
+        break;
+      }
+      ++tally.runs;
+      if (gDailyReportGivenUp) {
+        ++tally.givenUp;
+        // Not sent: no note at all, no later part and no alarm of the report's end; nothing
+        // of the day started over; nothing written; the schedule and the time of the last
+        // report as they were.
+        CHECK_NUM(gNotes.size(), 0);
+        CHECK_NUM(gRequests.size(), 0);
+        CHECK_NUM(gSchedules, 0);
+        CHECK_NUM(gSolarStateSaves, 0);
+        CHECK_NUM(gWrites, writesBefore);
+        CHECK(gSolarOnlyLastReportEpoch == lastReportBefore);
+        CHECK_NUM(gCurrentLoopI2cErrors, 61);
+        CHECK_NUM(gI2cBusRecoveryCount, 2);
+        CHECK_NUM(gCurrentLoopReadsOk, 5000);
+        CHECK_NUM(gModbusResets, 0);
+        CHECK_NUM(sErrCount, 4);
+        if (gConfig.batteryMonitor.enabled && gConfig.batteryMonitor.includeInDailyReport) {
+          // ... but for the battery's sample, which the report takes before it looks at its
+          // memory: one of the day's, as loop()'s would be. The charger's last read was made
+          // since the day began, so the day's figures start over with it.
+          CHECK(!freshBefore);
+          CHECK(gBatteryDayFresh && gBatteryData.voltageMin == kDarkB && gBatteryData.voltageMax == kDarkB);
+        } else {
+          CHECK(gBatteryData.voltageMin == 12.1f && gBatteryData.voltageMax == 13.3f);
+          CHECK(gBatteryDayFresh == freshBefore);
+        }
+        CHECK(gBatteryDayMpptRead == mpptReadBefore);
+        CHECK(gSolarManager._data.dailyStatsSeeded);
+        CHECK_NUM(gPanelWatch.today().seenSec, seenBefore);
+        CHECK(!gPanelDayHeldOver);
+        CHECK(!gPanelDayReportPassed);
+        CHECK_NUM(gDailyReportGivenUpMillis, gMillis);
+        CHECK_NUM(gDailyReportTries, 1);
+        CHECK_NUM(triesNotSent(), 1);
+        CHECK_NUM(logsSaying(kNotSentLog), 1);
+        CHECK_NUM(logsSaying(kHeldOverLog), 0);
+        CHECK_NUM(countText(gSerial, kHeldOverPrint), 0);
+        for (uint8_t i = 0; i < gConfig.monitorCount; ++i) {
+          CHECK(gMonitorState[i].lastDailySentValue == 0.0f);  // no monitor is marked as sent
+        }
+        // It is not tried again within the quarter of an hour, memory or not ...
+        gMillis += DAILY_REPORT_RETRY_MS - 1;
+        reportPass(true);
+        CHECK_NUM(gNotes.size(), 0);
+        CHECK_NUM(gRequests.size(), 0);
+        CHECK(gDailyReportGivenUp);
+        CHECK_NUM(triesNotSent(), 1);
+        // ... and then goes out as it would have: every note of it, with the day's counts and
+        // the panel's day.
+        gMillis += 1;
+        reportPass(true);
+        CHECK(!gDailyReportGivenUp);
+        CHECK_NUM(gDailyReportTries, 0);
+        CHECK(sameNotes(gNotes, whole));
+        CHECK(!checkSync());
+        CHECK_NUM(gSchedules, 1);
+        CHECK_NUM(gSolarStateSaves, solarStateSavesWhole);
+        CHECK_NUM(gPanelWatch.today().seenSec, 0);
+        CHECK(gPanelDayReportPassed);
+        CHECK_NUM(gCurrentLoopI2cErrors, 0);
+        CHECK_NUM(gModbusResets, 1);
+        CHECK_NUM(logsSaying(kNotSentLog), 1);
+        continue;
+      }
+      // Sent. Its first part is whole in all that the server acts on.
+      CHECK(!gNotes.empty());
+      if (gNotes.empty()) {
+        continue;
+      }
+      CHECK_TEXT(gNotes[0].file, DAILY_FILE);
+      std::string panel, alarms;
+      const std::string rest = actedOn(gNotes[0].json, panel, alarms);
+      CHECK_TEXT(alarms, alarmsWant);
+      CHECK_TEXT(rest, wholeRest);
+      CHECK(panel.empty() || panel == wholePanel);
+      CHECK_NUM(triesNotSent(), 0);
+      CHECK_NUM(logsSaying(kNotSentLog), 0);
+      CHECK_NUM(gDailyReportTries, 0);
+      // The monitors: whole entries only, each in some part or left out and said so. One
+      // allocation that fails costs the report one monitor at the most; a heap that is used up
+      // costs it every monitor from there on.
+      const unsigned leftOut = checkEntries(wholeEntries);
+      const Entries sent = entriesOf(gNotes);
+      if (once) {
+        CHECK(leftOut <= 1);
+      }
+      // The sync: the last part asks for it. When the report's last monitor was left out, the
+      // part before it had said that more would follow, and the client asks the Notecard itself.
+      const bool lastLeftOut =
+          !wholeEntries.numbers.empty() && (sent.numbers.empty() || sent.numbers.back() != wholeEntries.numbers.back());
+      const bool asked = checkSync();
+      CHECK(asked == lastLeftOut);
+      // Each part says whether more follow, whatever memory the report lacked.
+      tally.unmarked += checkMoreMarks(gNotes, lastLeftOut);
+      CHECK_NUM(countText(gSerial, kSyncFailedPrint), 0);
+      if (asked) {
+        ++tally.asked;
+        CHECK(leftOut > 0);
+      }
+      if (leftOut > 0) {
+        ++tally.leftOut;
+        if (!shownLeftOut) {
+          shownLeftOut = true;
+          printNotes(once ? "one allocation failed, and a monitor is left out" : "the heap is used up, and monitors are left out");
+        }
+      } else if (sent.parts > wholeEntries.parts) {
+        ++tally.movedOn;
+        if (!shownMovedOn) {
+          shownMovedOn = true;
+          printNotes("every monitor is there, in more parts");
+        }
+      } else {
+        // In the parts of the report that had all its memory, with every entry: the same notes
+        // but for what the first part may lack (the panel's day).
+        CHECK_NUM(sent.parts, wholeEntries.parts);
+      }
+      // The report's end ran, and loop() moved on.
+      CHECK_NUM(gSchedules, 1);
+      CHECK_NUM(gSolarStateSaves, solarStateSavesWhole);
+      CHECK(gSolarOnlyLastReportEpoch == gNow);
+      CHECK_NUM(gCurrentLoopI2cErrors, 0);
+      CHECK_NUM(gModbusResets, 1);
+      CHECK(gBatteryData.voltageMin == 0.0f && gBatteryData.voltageMax == 0.0f);
+      CHECK(!gBatteryDayFresh && gBatteryDayMpptRead == gSolarManager._data.lastReadMillis);
+      if (panel.empty()) {
+        // Without the panel's day, which did not fit: it is held over, with nothing written.
+        ++tally.withoutDay;
+        CHECK_NUM(gPanelWatch.today().seenSec, seenBefore);
+        CHECK_NUM(gPanelWatch.today().sunSec, 3600);
+        CHECK(!gPanelDayHeldOver);
+        CHECK(!gPanelDayReportPassed);
+        CHECK_NUM(logsSaying(kHeldOverLog), 1);
+        CHECK_NUM(countText(gSerial, kHeldOverPrint), 1);
+        if (once) {
+          CHECK_NUM(gWrites, writesBefore);
+        }
+        if (once && !followedHeldOver) {
+          // An hour of polls more, and the next report: it carries the two as one day, and
+          // ends it.
+          followedHeldOver = true;
+          gNotes.clear();
+          gRequests.clear();
+          for (unsigned i = 1; i <= 60; ++i) {
+            poll(gLastPollMs + (unsigned long)i * kMin, kDarkB, kDarkP, kDarkA);
+          }
+          gMillis = gLastPollMs + 61 * kMin;
+          reportPass(true);
+          CHECK(!gNotes.empty());
+          if (!gNotes.empty()) {
+            std::string nextPanel, nextAlarms;
+            actedOn(gNotes[0].json, nextPanel, nextAlarms);
+            CHECK_TEXT(withoutProfile(nextPanel), "{\"seen\":180,\"sun\":60,\"vMax\":18.4,\"wMax\":39.6}");
+            CHECK(nextPanel.find(",\"prof\":\"") != std::string::npos);
+            CHECK_TEXT(nextAlarms, alarmsWant);
+            CHECK(!checkSync());
+          }
+          CHECK_NUM(gPanelWatch.today().seenSec, 0);
+          CHECK(gPanelDayReportPassed);
+          CHECK_NUM(gWrites, writesBefore + 1);
+          CHECK_NUM(gSchedules, 2);
+        }
+      } else {
+        // With the panel's day, which ended with the report.
+        ++tally.withDay;
+        CHECK_NUM(gPanelWatch.today().seenSec, 0);
+        CHECK(gPanelDayReportPassed);
+        CHECK_NUM(logsSaying(kHeldOverLog), 0);
+        CHECK_NUM(countText(gSerial, kHeldOverPrint), 0);
+      }
+    }
+    CHECK(swept);
+  }
+}
+
+static void testFirstPartWithoutMemory() {
+  struct Client {
+    const char *title;
+    void (*make)();
+    const char *alarms;
+  };
+  static const Client kClients[] = {
+      {"three monitors in the report, two in alarm", clientThreeMonitors,
+       "[{\"k\":1,\"hi\":true,\"lo\":false},{\"k\":3,\"hi\":false,\"lo\":true}]"},
+      {"two monitors left out of the report, one in alarm; battery and power blocks; solar-only", clientNoneInReport,
+       "[{\"k\":2,\"hi\":true,\"lo\":true}]"},
+      {"eight monitors, several parts, two in alarm", clientEightMonitors,
+       "[{\"k\":3,\"hi\":true,\"lo\":false},{\"k\":7,\"hi\":false,\"lo\":true}]"},
+      {"no monitor at all", clientNoMonitors, "[]"},
+  };
+  MemoryTally all = {0, 0, 0, 0, 0, 0, 0, 0};
+  for (const Client &client : kClients) {
+    MemoryTally tally = {0, 0, 0, 0, 0, 0, 0, 0};
+    sweepFirstPart(client.title, client.make, client.alarms, tally);
+    printf("  %u passes with a failed allocation: %u not sent, %u sent with the panel's day, %u sent without it;"
+           " of those sent, %u left a monitor out and %u took more parts; in %u the client asked for the sync itself\n",
+           tally.runs, tally.givenUp, tally.withDay, tally.withoutDay, tally.leftOut, tally.movedOn, tally.asked);
+    CHECK(tally.givenUp > 0);
+    CHECK(tally.withDay > 0);
+    CHECK_NUM(tally.unmarked, 0);
+    CHECK_NUM(tally.givenUp + tally.withDay + tally.withoutDay, tally.runs);
+    CHECK(tally.asked <= tally.leftOut);
+    if (client.make == clientEightMonitors) {
+      // Its report has a second part, whose document runs out of memory in some pass. In some
+      // the heap is used up from there on: the monitors of that part are all left out, the
+      // report's last among them.
+      CHECK(tally.leftOut > 0);
+      CHECK(tally.asked > 0);
+    }
+#if ARDUINOJSON_POOL_CAPACITY <= 16
+    // With pools this small every few members of an entry ask for memory (with the library's
+    // own pools an entry asks for none: a monitor's name is not copied), so some pass runs out
+    // in the entries of a first part, which then go into a later one.
+    if (client.make == clientThreeMonitors || client.make == clientEightMonitors) {
+      CHECK(tally.leftOut > 0);
+      CHECK(tally.movedOn > 0);
+    }
+#endif
+    if (client.make == clientNoneInReport || client.make == clientNoMonitors) {
+      CHECK_NUM(tally.leftOut + tally.movedOn + tally.asked, 0);
+    }
+    all.asked += tally.asked;
+    all.runs += tally.runs;
+    all.givenUp += tally.givenUp;
+    all.withDay += tally.withDay;
+    all.withoutDay += tally.withoutDay;
+    all.leftOut += tally.leftOut;
+    all.movedOn += tally.movedOn;
+    all.unmarked += tally.unmarked;
+  }
+  printf("  pools of %d slots: %u passes in all, %u not sent, %u with the day, %u without; %u left a monitor out, %u took more parts;"
+         " in %u the client asked for the sync itself; %u parts went without their mark of more to follow\n",
+         (int)ARDUINOJSON_POOL_CAPACITY, all.runs, all.givenUp, all.withDay, all.withoutDay, all.leftOut, all.movedOn, all.asked,
+         all.unmarked);
+#if ARDUINOJSON_POOL_CAPACITY <= 16
+  // With pools this small the panel's block always reaches into another pool, so some pass
+  // runs out of memory inside it.
+  CHECK(all.withoutDay > 0);
+#endif
+}
+
+// The profile of the last 24 hours goes with the panel's day, whole or not at all
+// (appendPanelDayToDaily()), and the half hours run on through a report as they do through the
+// day: a report that does not carry the day does not end them either. Day A has two hours of sun
+// from 16:00 UTC, day B one hour; the clock moves on with the polls, a minute at each.
+static void testProfileOfADayHeldOver() {
+  printf("== the profile in the report that carries a day held over\n");
+  // With all its memory, day A's report has day A's profile: sun from 16:00 to 18:00, and no
+  // sun in the 22 hours after (16:00 to 16:30 lacks the half minute before its first poll's).
+  // The energy counts each half hour with sun whole, at the power that its polls read: the one
+  // from 16:00 for all of its 1800 s, and the one to 18:00 for the 1770 s of its 1800 that had
+  // sun. 7170 s at 39.6 W are 78.9 Wh.
+  wipeFlash();
+  start(1, true);
+  day(kMin, 120);
+  reportPass(true);
+  const std::string kDayA = "{\"seen\":1439,\"sun\":119,\"vMax\":18.4,\"wMax\":39.6,\"wh\":78.9,\"pk\":39.6,"
+                            "\"prof\":\"................................9999............\"}";
+  CHECK_NUM(gNotes.size(), 1);
+  if (!gNotes.empty()) {
+    std::string panel, alarms;
+    actedOn(gNotes[0].json, panel, alarms);
+    CHECK_TEXT(panel, kDayA);
+  }
+  CHECK(!checkSync());
+
+  // The same report with one allocation failing, each in turn.
+  bool triedAgain = false, heldOver = false;
+  for (long k = 0; k < 2000 && !(triedAgain && heldOver); ++k) {
+    wipeFlash();
+    start(1, true);
+    const unsigned long ms = day(kMin, 120);
+    const int writesBefore = gWrites;
+    heapLeft(k, 1);
+    reportPass(true);
+    const long failed = gAlloc.failed;
+    heapLeft(-1);
+    if (failed == 0) {
+      break;  // every allocation of the pass has had its turn
+    }
+    if (gDailyReportGivenUp) {
+      if (triedAgain) {
+        continue;
+      }
+      // Not sent at all, as its first part had no memory before the panel's day: it is tried
+      // again a quarter of an hour later, with the day as it is then, 15 minutes longer, and the
+      // profile of then (the half hours are the same 48 at that time, and the minutes since
+      // 16:00 are in the one that is on, which is not in it).
+      triedAgain = true;
+      CHECK_NUM(gNotes.size(), 0);
+      for (unsigned i = 1; i <= 15; ++i) {
+        poll(ms + (unsigned long)i * kMin, kDarkB, kDarkP, kDarkA);
+        gNow += 60.0;
+      }
+      reportPass(true);
+      CHECK(!gDailyReportGivenUp);
+      CHECK_NUM(gNotes.size(), 1);
+      if (!gNotes.empty()) {
+        std::string panel, alarms;
+        actedOn(gNotes[0].json, panel, alarms);
+        CHECK_TEXT(panel, "{\"seen\":1454,\"sun\":119,\"vMax\":18.4,\"wMax\":39.6,\"wh\":78.9,\"pk\":39.6,"
+                          "\"prof\":\"................................9999............\"}");
+      }
+      CHECK(!checkSync());
+      CHECK_NUM(gPanelWatch.today().seenSec, 0);
+      continue;
+    }
+    CHECK(!gNotes.empty());
+    if (gNotes.empty()) {
+      continue;
+    }
+    checkSync();
+    if (heldOver || gNotes[0].json.find("\"panel\"") != std::string::npos) {
+      continue;
+    }
+    // Sent without the panel's day, which did not fit: the day is held over, and none of the
+    // profile went out either. Nothing is written for the day's end, and the half hours still
+    // hold day A's sun.
+    heldOver = true;
+    CHECK(gNotes[0].json.find("\"wh\"") == std::string::npos);
+    CHECK(gNotes[0].json.find("\"pk\"") == std::string::npos);
+    CHECK(gNotes[0].json.find("\"prof\"") == std::string::npos);
+    CHECK_NUM(logsSaying(kHeldOverLog), 1);
+    CHECK_NUM(gPanelWatch.today().seenSec, 1439 * 60);
+    CHECK_NUM(gWrites, writesBefore);
+    CHECK_NUM(gPanelWatch.slots().sunSec[32], 1770);
+    CHECK_NUM(gPanelWatch.slots().sunSec[33], 1800);
+    CHECK_NUM(gPanelWatch.slots().sunSec[34], 1800);
+    CHECK_NUM(gPanelWatch.slots().sunSec[35], 1770);
+    // Day B, and its report with all its memory: the two days as one, and the profile of the
+    // last 24 hours, which are day B's: sun from 16:00 to 17:00, and none where day A had it
+    // until 18:00. 3570 s of sun at 39.6 W are 39.3 Wh.
+    gNotes.clear();
+    gRequests.clear();
+    day(ms + kMin, 60);
+    reportPass(true);
+    CHECK_NUM(gNotes.size(), 1);
+    if (!gNotes.empty()) {
+      std::string panel, alarms;
+      actedOn(gNotes[0].json, panel, alarms);
+      CHECK_TEXT(panel, "{\"seen\":2879,\"sun\":179,\"vMax\":18.4,\"wMax\":39.6,\"wh\":39.3,\"pk\":39.6,"
+                        "\"prof\":\"................................99..............\"}");
+    }
+    CHECK(!checkSync());
+    CHECK_NUM(gPanelWatch.today().seenSec, 0);
+    CHECK(gPanelDayReportPassed);
+  }
+  CHECK(triedAgain);
+  CHECK(heldOver);
+}
+
+// The profile is of the 24 hours before the report's own time, the "t" that the report takes
+// once for all of its parts and by which the server places the half hours (panelday::heldHalf()),
+// and not of those before the clock as it reads when the profile is made: making the report can
+// take the clock into the next half hour (Copilot's review of 8b6dcd4). Polls a minute apart from
+// 16:00:30 UTC, with sun on the first day until 17:00, dark until 15:00 on the second day and sun
+// from then on, the last poll at 15:59:30. The report is made with the clock a millisecond later
+// at each reading, from 8 starts a millisecond apart, the latest half a millisecond before 16:00,
+// and from one half a millisecond after it. In one of the first 8 at least, the report's time is
+// 15:59 and the clock has passed 16:00 when its first part goes out. A report of 15:59 has the 24
+// hours to 15:30, in which the half hour from 15:30 is the first day's, which no poll covered
+// ('-'). One of 16:00 has the 24 hours to 16:00, in which that half hour is the second day's, with
+// sun, and its energy with it: 71,280 watt-seconds, 19.8 Wh more.
+static void testProfileAtTheReportsTime() {
+  printf("== the profile of the 24 hours before the report's own time\n");
+  const double k1600 = 1796400000.0 + 86400.0;  // 16:00:00 UTC on the second day
+  const std::string kTo1530 = "{\"seen\":1439,\"sun\":119,\"vMax\":18.4,\"wMax\":39.6,\"wh\":59.4,\"pk\":39.6,"
+                              "\"prof\":\"..............................9-99..............\"}";
+  const std::string kTo1600 = "{\"seen\":1439,\"sun\":119,\"vMax\":18.4,\"wMax\":39.6,\"wh\":79.2,\"pk\":39.6,"
+                              "\"prof\":\"..............................9999..............\"}";
+  unsigned at1559 = 0, at1600 = 0, across = 0;
+  for (int k = 0; k <= 8; ++k) {
+    wipeFlash();
+    start(1, true);
+    for (unsigned i = 0; i < 1440; ++i) {
+      const bool sun = i < 60 || i >= 1380;
+      poll(kMin + (unsigned long)i * kMin, sun ? kSunB : kDarkB, sun ? kSunP : kDarkP, sun ? kSunA : kDarkA);
+      gNow += 60.0;
+    }
+    gNow = k < 8 ? k1600 - 0.0005 - 0.001 * k : k1600 + 0.0005;
+    gClockStep = 0.001;
+    reportPass(true);
+    gClockStep = 0.0;
+    CHECK_NUM(gNotes.size(), 1);
+    if (gNotes.empty()) {
+      continue;
+    }
+    TestJsonDocument note;
+    CHECK(!deserializeJson(note, gNotes[0].json));
+    const uint32_t t = note["t"] | 0UL;
+    std::string panel, alarms;
+    actedOn(gNotes[0].json, panel, alarms);
+    if (t == (uint32_t)k1600 - 60U) {
+      ++at1559;
+      CHECK_TEXT(panel, kTo1530);
+      if (gNotes[0].clock >= k1600) {
+        ++across;
+      }
+    } else {
+      CHECK_NUM(t, (uint32_t)k1600);
+      ++at1600;
+      CHECK_TEXT(panel, kTo1600);
+    }
+    CHECK(!checkSync());
+  }
+  CHECK(across > 0);
+  CHECK(at1600 > 0);
+  CHECK_NUM(at1559 + at1600, 9);
+}
+
+// A report whose last part did not ask the Notecard for a sync. Six monitors with long names:
+// the first part takes five, and the sixth is the first of a part of its own, where one
+// allocation that fails leaves it out. The part that went out before it had said that more
+// would follow, and so asked for no sync: the report would wait for the Notecard's next sync
+// of its own, which is hours away on a solar client. The client asks for it itself. No other
+// note follows this report that could bring a sync: the day's I2C errors are one under the
+// threshold of their alarm.
+static void clientSixMonitors() {
+  wipeFlash();
+  start(6, true);
+  for (uint8_t i = 0; i < 6; ++i) {
+    snprintf(gConfig.monitors[i].name, sizeof(gConfig.monitors[i].name), "North battery tank no %u", (unsigned)(i + 1));
+  }
+  twoHoursOfPolls();
+  gCurrentLoopI2cErrors = I2C_ERROR_ALERT_THRESHOLD - 1;
+}
+static void testSyncWhenTheLastIsLeftOut() {
+  printf("== the sync of a report whose last monitor is left out for lack of memory\n");
+  // With all its memory: two parts, the second with the sixth monitor alone, which asks for the
+  // sync. Nothing else is asked of the Notecard.
+  clientSixMonitors();
+  reportPass(true);
+  printNotes("with all its memory");
+  CHECK_NUM(gNotes.size(), 2);
+  CHECK_NUM(countNotes(DAILY_FILE), 2);
+  if (gNotes.size() == 2) {
+    CHECK(!gNotes[0].sync && gNotes[1].sync);
+    CHECK(gNotes[0].json.find("\"m\":true") != std::string::npos);
+    CHECK(gNotes[1].json.find("\"p\":1,\"m\":false,\"sensors\":[{\"n\":\"North battery tank no 6\",\"k\":6,") != std::string::npos);
+    CHECK(gNotes[1].json.find("\"m\":false") != std::string::npos);
+  }
+  CHECK(!checkSync());
+  CHECK_NUM(countText(gSerial, kSyncFailedPrint), 0);
+  CHECK_TEXT(gCardTrace, "");
+
+  // One allocation fails, each in turn.
+  unsigned passes = 0, lastOut = 0;
+  long firstK = -1;
+  bool swept = false;
+  for (long k = 0; k < 20000 && !swept; ++k) {
+    clientSixMonitors();
+    heapLeft(k, 1);
+    reportPass(true);
+    const long failed = gAlloc.failed;
+    heapLeft(-1);
+    if (failed == 0) {
+      swept = true;
+      break;
+    }
+    ++passes;
+    if (gDailyReportGivenUp) {
+      CHECK_NUM(gNotes.size(), 0);
+      CHECK_NUM(gRequests.size(), 0);
+      CHECK_TEXT(gCardTrace, "");
+      continue;
+    }
+    CHECK_NUM(countNotes(ALARM_FILE), 0);
+    const Entries sent = entriesOf(gNotes);
+    const bool sixthOut = sent.numbers.empty() || sent.numbers.back() != 6;
+    const bool asked = checkSync();
+    CHECK(asked == sixthOut);
+    CHECK_NUM(countText(gSerial, kSyncFailedPrint), 0);
+    // The watchdog is kicked before the request and right after it (below), and not at all
+    // where there is none.
+    CHECK_TEXT(gCardTrace, asked ? "kick hub.sync kick " : "");
+    if (!asked) {
+      continue;
+    }
+    // The sixth monitor is left out. The one part that went out is the first, whole: it said
+    // that more would follow, and asked for no sync. The client asked, after it.
+    ++lastOut;
+    if (firstK < 0) {
+      firstK = k;
+      printNotes("one allocation failed, and the last monitor is left out");
+    }
+    CHECK_NUM(gNotes.size(), 1);
+    if (gNotes.size() == 1) {
+      CHECK(!gNotes[0].sync);
+      CHECK(gNotes[0].json.find("\"m\":true") != std::string::npos);
+    }
+    CHECK_NUM(sent.numbers.size(), 5);
+    CHECK_NUM(countText(gSerial, "Daily report entry skipped; out of memory\n"), 1);
+    CHECK_NUM(logsSaying("Daily report: 1 monitor(s) left out, out of memory"), 1);
+    CHECK_NUM(gRequests.size(), 1);
+    if (gRequests.size() == 1) {
+      CHECK_TEXT(gRequests[0].name, "hub.sync");
+      CHECK_NUM(gRequests[0].notesBefore, 1);
+    }
+    // The report's end ran: the day's counts start over.
+    CHECK(!gDailyReportGivenUp);
+    CHECK_NUM(gCurrentLoopI2cErrors, 0);
+    CHECK_NUM(gModbusResets, 1);
+  }
+  CHECK(swept);
+  printf("  %u passes with one failed allocation: in %u the last monitor was left out, and the client asked for the sync\n",
+         passes, lastOut);
+  CHECK(lastOut > 0);
+  if (firstK < 0) {
+    return;
+  }
+
+  // The same pass on a client whose Notecard takes no notes: the part went into the note buffer
+  // (publishNote()), and nothing is asked of the Notecard.
+  clientSixMonitors();
+  gNotecardAvailable = false;
+  heapLeft(firstK, 1);
+  reportPass(true);
+  heapLeft(-1);
+  CHECK_NUM(gNotes.size(), 1);
+  CHECK(!gNotes.empty() && !gNotes[0].sync);
+  CHECK_NUM(entriesOf(gNotes).numbers.size(), 5);
+  CHECK(!checkSync());
+  CHECK_NUM(gRequests.size(), 0);
+  CHECK_NUM(countText(gSerial, kSyncFailedPrint), 0);
+  CHECK_NUM(gCurrentLoopI2cErrors, 0);
+  CHECK_TEXT(gCardTrace, "");
+
+  // The Notecard does not take the request: it was made once, the serial port says what
+  // becomes of the report, and the report's end runs as ever.
+  clientSixMonitors();
+  gRequestFails = true;
+  heapLeft(firstK, 1);
+  reportPass(true);
+  heapLeft(-1);
+  CHECK_NUM(gNotes.size(), 1);
+  CHECK(checkSync());
+  CHECK_NUM(countText(gSerial, kSyncFailedPrint), 1);
+  CHECK(!gDailyReportGivenUp);
+  CHECK_NUM(gCurrentLoopI2cErrors, 0);
+  CHECK_NUM(gSchedules, 1);
+  CHECK_TEXT(gCardTrace, "kick hub.sync kick ");
+
+  // No memory for the request either: none is sent, and the serial port says the same.
+  clientSixMonitors();
+  gNoRequestMemory = true;
+  heapLeft(firstK, 1);
+  reportPass(true);
+  heapLeft(-1);
+  CHECK_NUM(gNotes.size(), 1);
+  CHECK_NUM(entriesOf(gNotes).numbers.size(), 5);
+  CHECK_NUM(gRequests.size(), 0);
+  CHECK_NUM(countText(gSerial, kSyncFailedPrint), 1);
+  CHECK(!gDailyReportGivenUp);
+  CHECK_NUM(gCurrentLoopI2cErrors, 0);
+  CHECK_NUM(gSchedules, 1);
+  CHECK_TEXT(gCardTrace, "kick kick ");
+
+  // With the day's I2C errors at the threshold their alarm follows the report, with a sync of
+  // its own. The client asks for the report's sync all the same, before that alarm is made.
+  clientSixMonitors();
+  gCurrentLoopI2cErrors = I2C_ERROR_ALERT_THRESHOLD;
+  heapLeft(firstK, 1);
+  reportPass(true);
+  heapLeft(-1);
+  CHECK_NUM(gNotes.size(), 2);
+  CHECK_NUM(countNotes(ALARM_FILE), 1);
+  CHECK(checkSync());
+  if (gRequests.size() == 1) {
+    CHECK_NUM(gRequests[0].notesBefore, 1);
+  }
+  CHECK_TEXT(gCardTrace, "kick hub.sync kick ");
+
+  // The request takes 29 seconds, an answer late within the Notecard library's 30 seconds a try
+  // (Copilot's twenty-ninth review), and succeeds or fails. Kicked only before it, the
+  // watchdog would have gone those 29 seconds without a kick by the end of the pass, which then
+  // goes on to safeSleep() with no other: that kicks first after its first piece of sleep, 5
+  // seconds in ECO and 15 in LOW_POWER, and the watchdog's 30 seconds would run out. It is kicked
+  // right after the request, and the pass ends with the time since then none.
+  for (int refused = 0; refused < 2; ++refused) {
+    clientSixMonitors();
+    gRequestFails = refused == 1;
+    gRequestMs = 29000;
+    heapLeft(firstK, 1);
+    const unsigned long before = gMillis;
+    reportPass(true);
+    heapLeft(-1);
+    CHECK_NUM(gNotes.size(), 1);
+    CHECK(checkSync());
+    CHECK_NUM(countText(gSerial, kSyncFailedPrint), refused);
+    CHECK(!gDailyReportGivenUp);
+    CHECK_NUM(gSchedules, 1);
+    CHECK_TEXT(gCardTrace, "kick hub.sync kick ");
+    CHECK_NUM(gMillis - before, 29000);
+    CHECK_NUM(gMillis - gLastKickMillis, 0);
+  }
+}
+
+// An entry that the document has not even a slot for: add<JsonObject>() then gives a null object
+// and leaves the list as it was. There is nothing of this monitor to take out again, and the
+// entry before it, which went in whole and is counted as sent, has to stay. A part's document
+// comes to this when its last pool of slots is full and the next one is not to be had. The sweep
+// above meets it only where a pool happens to end just before an entry, so it is made here:
+// one entry, then filler values one at a time, and at each count the next entry without any
+// memory. Where the pool still has slots, the entry gets as far as they reach (and goes in whole
+// when they are enough); where it has none, the entry gets no slot at all.
+static void testEntryWithoutASlot() {
+  printf("== a monitor's entry in a document that has no slot for it\n");
+  wipeFlash();
+  start(2, true);
+  unsigned fitted = 0, cutShort = 0, noSlot = 0;
+  const unsigned fillers = 2U * (unsigned)ARDUINOJSON_POOL_CAPACITY + 40U;
+  for (unsigned f = 0; f <= fillers; ++f) {
+    // The same document twice: once to see whether an entry gets a slot there, once for the call.
+    bool gotSlot = false;
+    for (int call = 0; call <= 1; ++call) {
+      gMonitorState[0].lastDailySentValue = 0.0f;
+      gMonitorState[1].lastDailySentValue = 0.0f;
+      heapLeft(-1);
+      TestJsonDocument doc;
+      JsonArray sensors = doc["sensors"].to<JsonArray>();
+      CHECK(appendDailyMonitor(doc, sensors, 0, 100000U));
+      std::string first;
+      serializeJson(sensors[0], first);
+      JsonArray filler = doc["f"].to<JsonArray>();
+      for (unsigned i = 0; i < f; ++i) {
+        filler.add(1);
+      }
+      CHECK(!doc.overflowed());
+      CHECK_NUM(sensors.size(), 1);
+      heapLeft(0);
+      if (call == 0) {
+        JsonObject probe = sensors.add<JsonObject>();
+        gotSlot = !probe.isNull();
+        heapLeft(-1);
+        CHECK_NUM(sensors.size(), gotSlot ? 2 : 1);
+        CHECK(doc.overflowed() == !gotSlot);
+        continue;
+      }
+      const bool went = appendDailyMonitor(doc, sensors, 1, 100000U);
+      const long failed = gAlloc.failed;
+      heapLeft(-1);
+      std::string firstAfter;
+      serializeJson(sensors[0], firstAfter);
+      // The entry before it is there as it was, whatever became of this one.
+      CHECK_TEXT(firstAfter.c_str(), first.c_str());
+      CHECK(gMonitorState[0].lastDailySentValue == gMonitorState[0].currentValue);
+      if (went) {
+        // The slots that were left were enough for all of it: nothing asked the heap.
+        ++fitted;
+        CHECK(gotSlot);
+        CHECK_NUM(failed, 0);
+        CHECK(!doc.overflowed());
+        CHECK_NUM(sensors.size(), 2);
+        CHECK(gMonitorState[1].lastDailySentValue == gMonitorState[1].currentValue);
+        continue;
+      }
+      if (gotSlot) {
+        ++cutShort;
+      } else {
+        ++noSlot;
+      }
+      CHECK(failed > 0);
+      CHECK(doc.overflowed());
+      CHECK_NUM(sensors.size(), 1);
+      CHECK(gMonitorState[1].lastDailySentValue == 0.0f);
+      // The document still serializes, with the one entry.
+      std::string text;
+      serializeJson(doc["sensors"], text);
+      CHECK_TEXT(text.c_str(), ("[" + first + "]").c_str());
+    }
+  }
+  printf("  %u fillers tried: the next entry went in whole %u times, was cut short and taken out %u times, got no slot %u times\n",
+         fillers + 1, fitted, cutShort, noSlot);
+  CHECK(noSlot >= 1);
+  CHECK(cutShort >= 1);
+#if ARDUINOJSON_POOL_CAPACITY <= 16
+  // An entry has more slots than such a pool: it never goes in without the heap.
+  CHECK_NUM(fitted, 0);
+#else
+  CHECK(fitted >= 1);
+#endif
+  CHECK_NUM(fitted + cutShort + noSlot, fillers + 1);
+}
+
+// No monitor's entry is too large for a part of its own. The largest that the client's types
+// allow, in a part of its own beside the longest device id and site name, stays under the
+// limit of a part: every text at its full length in quotes, which are written as two characters
+// each (no character is written as more), each kind of sensor with every field it can have,
+// and numbers that are written long. So when an
+// entry fails in a part of its own, it is for lack of memory: sendDailyReport()'s last branch,
+// for an entry that fits no part, is never taken ("single monitor exceeds payload limit").
+static void testLargestEntryFits() {
+  printf("== the largest entry a monitor can have, in a part of its own\n");
+  wipeFlash();
+  start(8, true);
+  char uidBefore[sizeof(gDeviceUID)];
+  memcpy(uidBefore, gDeviceUID, sizeof(gDeviceUID));
+  memset(gDeviceUID, '"', sizeof(gDeviceUID) - 1);
+  gDeviceUID[sizeof(gDeviceUID) - 1] = '\0';
+  memset(gConfig.siteName, '"', sizeof(gConfig.siteName) - 1);
+  gConfig.siteName[sizeof(gConfig.siteName) - 1] = '\0';
+  // roundTo() makes nothing of a value too small, and no number of one too large (written as
+  // null): the longest are those with a sign, seven digits and an exponent of two.
+  static const float kLong[] = {-1234567.9f, -0.12f, 3.0e38f, -1.234568e30f, 16777215.0f};
+  static const SensorInterface kKinds[] = {SENSOR_DIGITAL, SENSOR_CURRENT_LOOP, SENSOR_ANALOG, SENSOR_PULSE};
+  static const ObjectType kObjects[] = {OBJECT_TANK, OBJECT_ENGINE, OBJECT_PUMP, OBJECT_GAS, OBJECT_FLOW};
+  size_t largest = 0;
+  std::string largestText;
+  unsigned tried = 0;
+  for (const SensorInterface kind : kKinds) {
+    for (const ObjectType object : kObjects) {
+      for (int reused = 0; reused <= 1; ++reused) {
+        for (const float value : kLong) {
+          for (uint8_t reason = 0; reason <= 7; ++reason) {
+            if (kind != SENSOR_CURRENT_LOOP && reason > 0) {
+              continue;  // the fault's text is the current loop's alone
+            }
+            MonitorConfig &m = gConfig.monitors[0];
+            MonitorRuntime &state = gMonitorState[0];
+            memset(m.name, '"', sizeof(m.name) - 1);
+            m.name[sizeof(m.name) - 1] = '\0';
+            memset(m.measurementUnit, '"', sizeof(m.measurementUnit) - 1);
+            m.measurementUnit[sizeof(m.measurementUnit) - 1] = '\0';
+            m.sensorIndex = 255;
+            m.userNumber = 255;
+            m.objectType = object;
+            m.sensorInterface = kind;
+            m.loopPowerEnabled = true;
+            m.sensorMinVoltage = 30.0f;
+            m.hasLearnedCalibration = true;
+            m.calVersion = (decltype(m.calVersion))-1;
+            state.currentValue = value;
+            state.currentSensorMa = value;
+            state.currentSensorVoltage = value > 0.0f ? value : -value;
+            state.lastSupplyVoltage = 31.9f;  // under the sensor's lowest supply plus 2.2 V: "lv"
+            state.clipSuspected = true;
+            state.lastLoopPowerOk = true;
+            state.sensorFailed = true;
+            state.sampleReused = reused != 0;
+            state.lastReadingEpoch = 4294967295.0;
+            gLastClFaultReason = reason;
+            gMonitorHeightStub = value;
+            TestJsonDocument doc;
+            doc["c"] = gDeviceUID;
+            doc["s"] = gConfig.siteName;
+            doc["t"] = 4294967280UL;
+            doc["p"] = (uint8_t)255;
+            JsonArray sensors = doc["sensors"].to<JsonArray>();
+            CHECK(appendDailyMonitor(doc, sensors, 0, DAILY_NOTE_PAYLOAD_LIMIT));
+            CHECK(!doc.overflowed());
+            CHECK_NUM(sensors.size(), 1);
+            doc["m"] = false;
+            const size_t size = measureJson(doc);
+            ++tried;
+            if (size > largest) {
+              largest = size;
+              largestText.clear();
+              serializeJson(doc, largestText);
+            }
+          }
+        }
+      }
+    }
+  }
+  gMonitorHeightStub = 96.0f;
+  gLastClFaultReason = 0;
+  printf("  %u entries tried; the largest part of one monitor has %u of %u bytes:\n     %s\n", tried, (unsigned)largest,
+         (unsigned)DAILY_NOTE_PAYLOAD_LIMIT, largestText.c_str());
+  CHECK(tried == 4 * 5 * 2 * 5 + 5 * 2 * 5 * 7);
+  CHECK(largest > 0 && largest <= DAILY_NOTE_PAYLOAD_LIMIT);
+  // Every text in it is there at its full length: 23, 7, 47 and 31 quotes, two characters each.
+  CHECK_NUM(countText(largestText, "\\\""), 23 + 7 + 47 + 31);
+
+  // Eight such monitors in a report: each has a part's room, none is skipped.
+  for (uint8_t i = 1; i < 8; ++i) {
+    gConfig.monitors[i] = gConfig.monitors[0];
+    gConfig.monitors[i].sensorIndex = (uint8_t)(248 + i);
+    gMonitorState[i] = gMonitorState[0];
+  }
+  gConfig.monitors[0].sensorIndex = 248;
+  gSerial.clear();
+  twoHoursOfPolls();
+  reportPass(true);
+  const Entries sent = entriesOf(gNotes);
+  CHECK(sent.parse && sent.inOrder);
+  CHECK_NUM(sent.texts.size(), 8);
+  for (size_t i = 0; i < sent.numbers.size(); ++i) {
+    CHECK_NUM(sent.numbers[i], 248 + (long)i);
+  }
+  CHECK(sent.parts >= 2);
+  for (const Note &note : gNotes) {
+    if (note.file == DAILY_FILE) {
+      // What publishNote() adds to a part after the size was looked at ("_sv" and "fv"; the mark
+      // of more parts has its place in the part from the start, as false, the longer value).
+      CHECK(note.json.size() <= DAILY_NOTE_PAYLOAD_LIMIT + 48U);
+      // The part without those two, as it was looked at: within the limit, its mark set.
+      const size_t added = note.json.rfind(",\"_sv\":");
+      CHECK(added != std::string::npos && added + 1 <= DAILY_NOTE_PAYLOAD_LIMIT);
+    }
+  }
+  CHECK_NUM(countText(gSerial, "Daily report entry skipped; single monitor exceeds payload limit\n"), 0);
+  CHECK_NUM(countText(gSerial, "Daily report entry skipped; out of memory\n"), 0);
+  CHECK_NUM(countText(gSerial, "Daily report queued\n"), 1);
+  memcpy(gDeviceUID, uidBefore, sizeof(gDeviceUID));
+}
+
+// The first part at its longest, with the panel's profile in it. publishNote() writes a note into
+// a buffer of its own (PUBLISH_NOTE_BUFFER characters), and a longer one into memory from the
+// heap, which can fail. A note that waits in the note buffer for the Notecard is read back a line
+// at a time in NOTE_REPLAY_LINE_MAX characters, with the file's name, the sync's flag, two tabs
+// and the line's end, and a longer line is skipped. The first part has no limit of its own: the
+// monitors that do not fit beside its block go to the parts after it. So the part must fit both,
+// with every text at its full length (in quotes, written as two characters each, where the text
+// can hold any character), the numbers written long, all eight monitors with both alarms latched,
+// the charger's faults and alarms all on, and the panel's day (its use too) and profile at their
+// longest. Both
+// blocks that a charger can have are tried, the one of a link that answers and the one of a link
+// that is down, with the numbers of testLargestEntryFits() and the Vin divider's reading among
+// them.
+static void testLargestFirstPartFits() {
+  printf("== the longest first part of a daily report, with the panel's profile\n");
+  char uidBefore[sizeof(gDeviceUID)];
+  memcpy(uidBefore, gDeviceUID, sizeof(gDeviceUID));
+  memset(gDeviceUID, '"', sizeof(gDeviceUID) - 1);
+  gDeviceUID[sizeof(gDeviceUID) - 1] = '\0';
+  char errorText[SOLAR_ERROR_TEXT_ROOM];
+  memset(errorText, '"', sizeof(errorText) - 1);
+  errorText[sizeof(errorText) - 1] = '\0';
+  static const float kLong[] = {-1234567.9f, -0.12f, 3.0e38f, -1.234568e30f, 16777215.0f};
+  // The divider's reading goes into the report as it is read, without roundTo(), and is taken from
+  // 0.5 V up (getEffectiveBatteryVoltage()).
+  static const float kVin[] = {1234567.9f, 0.5123457f, 3.0e38f, 1.234568e30f, 16777215.0f};
+  size_t largest = 0;
+  std::string largestText;
+  unsigned tried = 0;
+  for (int up = 0; up <= 1; ++up) {
+    for (const float value : kLong) {
+      for (const float vin : kVin) {
+        wipeFlash();
+        start(MAX_MONITORS, false);  // no monitor in the report: its first part is alone, "m" false
+        memset(gConfig.siteName, '"', sizeof(gConfig.siteName) - 1);
+        gConfig.siteName[sizeof(gConfig.siteName) - 1] = '\0';
+        for (uint8_t i = 0; i < MAX_MONITORS; ++i) {
+          gConfig.monitors[i].sensorIndex = (uint8_t)(248 + i);
+          gMonitorState[i].highAlarmLatched = true;
+          gMonitorState[i].lowAlarmLatched = true;
+        }
+        batteryMonitorOn();
+        vinMonitorOn();
+        gVinVoltage = vin;
+        // The lowest power state, entered as long ago as the Opta's millis() counts.
+        gPowerState = POWER_STATE_CRITICAL_HIBERNATE;
+        gEffectiveBatteryVoltage = value;
+        gMillis = 0xFFFFFFFFUL;
+        gPowerStateChangeMillis = 1;
+        gSignalBars = 127;
+        gSignalRssi = gSignalRsrp = gSignalRsrq = -32768;
+        memset(gSignalRat, '"', sizeof(gSignalRat) - 1);
+        gSignalRat[sizeof(gSignalRat) - 1] = '\0';
+        // The charger: every count at the most it holds, and every reading at `value`. With a
+        // link that answers and a battery's voltage of 0.1 V or less, the divider's is the one
+        // the report gives.
+        sErrCount = sErrTo = sErrCrc = sErrIda = sErrIfu = sErrOth = 0xFFFFFFFFUL;
+        sErrText = errorText;
+        sErrAddress = sErrMs = 0xFFFF;
+        sErrImplausible = true;
+        sFaultText = SOLAR_ALL_FAULTS;
+        sAlarmText = SOLAR_ALL_ALARMS;
+        SolarData &d = gSolarManager._data;
+        d.communicationOk = up != 0;
+        d.batteryVoltage = d.arrayVoltage = d.chargeCurrent = value;
+        d.batteryVoltageMinDaily = d.batteryVoltageMaxDaily = fabsf(value);
+        d.hasFault = d.hasAlarm = true;
+        d.consecutiveErrors = 255;
+        d.firstReadMillis = 1;
+        // The panel's day and profile at their longest (the header's testSizes() and
+        // testProfileSizes()), with the alarm for the dark on and the half hours turned to now.
+        // The day's use is the most that is told with a tenth: 479999.9 Wh.
+        panelday::State s;
+        memset(&s, 0, sizeof(s));
+        s.day.seenSec = s.day.sunSec = 0xFFFFFFFFUL;
+        s.day.useSec = 0xFFFFFFFFUL;
+        s.day.useWattSec = 479999.9f * 3600.0f;
+        s.day.panelMaxV = 199.94f;
+        s.day.bestW = 19999.9f;
+        s.darkSec = 0xFFFFFFFFUL;
+        s.alert = true;
+        for (uint8_t i = 0; i < panelday::SLOTS; ++i) {
+          s.slots.seenSec[i] = s.slots.sunSec[i] = 1800;
+          s.slots.wattSec[i] =
+              i == 0 ? 12345.6f * 1800.0f : (float)((123456.7 * 3600.0 - 12345.6 * 1800.0) / 47.0);
+        }
+        s.slots.hand = (uint32_t)gNow / panelday::SLOT_SEC;
+        gPanelWatch.restore(s);
+        sendDailyReport();
+        ++tried;
+        CHECK(!gDailyReportGivenUp && !gPanelDayHeldOver);
+        CHECK_NUM(gNotes.size(), 1);
+        if (gNotes.size() != 1) {
+          continue;
+        }
+        const std::string &json = gNotes[0].json;
+        CHECK(gNotes[0].file == DAILY_FILE && gNotes[0].sync);
+        CHECK(json.find(",\"wMax\":19999.9,\"use\":479999.9,\"dark\":65535,\"wh\":123456.7,\"pk\":12345.6,\"prof\":\"9" +
+                        std::string(47, '4') + "\"}},") != std::string::npos);
+        CHECK(json.find("\"p\":0,\"m\":false,") != std::string::npos);
+        CHECK(json.find("\"sensors\":[],\"_sv\"") != std::string::npos);
+        if (json.size() > largest) {
+          largest = json.size();
+          largestText = json;
+        }
+      }
+    }
+  }
+  memcpy(gDeviceUID, uidBefore, sizeof(gDeviceUID));
+  const std::string line = std::string(DAILY_FILE) + "\t1\t" + largestText + "\n";
+  printf("  %u first parts tried; the longest has %u characters (%u without the profile), and its line in\n"
+         "  the note buffer %u:\n     %s\n",
+         tried, (unsigned)largest, (unsigned)withoutProfile(largestText).size(), (unsigned)line.size(),
+         largestText.c_str());
+  CHECK_NUM(tried, 2 * 5 * 5);
+  // It is the block of a link that answers, with the faults' and the alarms' texts. Every text is
+  // there at its full length: 47 quotes of the device's id, 31 of the site's name and 7 of the
+  // radio's technology, two characters each.
+  CHECK(largestText.find(std::string("\"faults\":\"") + SOLAR_ALL_FAULTS + "\",\"alarms\":\"" + SOLAR_ALL_ALARMS +
+                         "\",\"panel\":{") != std::string::npos);
+  CHECK_NUM(countText(largestText, "\\\""), 47 + 31 + 7);
+  CHECK_NUM(countText(largestText, "{\"k\":"), MAX_MONITORS);
+  // The profile at its longest, after a comma: 84 characters (testProfileSizes()).
+  CHECK_NUM(largestText.size() - withoutProfile(largestText).size(), 1 + 84);
+  // The use adds 15 characters to the 1433 that the longest part had without it (",\"use\":" and
+  // 479999.9), beside the firmware's version in "fv" (6 characters in 2.2.16, which made it 1454).
+  CHECK_NUM(largest, 1448 + strlen(FIRMWARE_VERSION));
+  CHECK_NUM(line.size(), 1460 + strlen(FIRMWARE_VERSION));
+  // publishNote() takes memory from the heap for a note of PUBLISH_NOTE_BUFFER characters or more.
+  CHECK(largest < PUBLISH_NOTE_BUFFER);
+  // fgets() reads at most NOTE_REPLAY_LINE_MAX - 1 characters of a line, and a line that does not
+  // end in them is skipped.
+  CHECK(line.size() <= NOTE_REPLAY_LINE_MAX - 1);
+}
+
+// One minute of loop(): a poll, and the pass that looks whether a report is due (duePass(), which
+// is loop()'s own rules and what follows them).
+static unsigned long gMinuteMs = 0;
+static void minute(bool memory, bool sun = true) {
+  gMinuteMs += kMin;
+  if (sun) {
+    poll(gMinuteMs, kSunB, kSunP, kSunA);
+  } else {
+    poll(gMinuteMs, kDarkB, kDarkP, kDarkA);
+  }
+  gNow += 60.0;
+  if (!memory) {
+    heapLeft(0);
+  }
+  duePass();
+  heapLeft(-1);
+}
+
+// A report that was not sent stays due and is tried again a quarter of an hour later, and not
+// before: by the schedule, in the solar-only mode and on a client that never had the time, and
+// also when the rule that made it due no longer says so (a config update has scheduled the next
+// report anew, or the client's own 24 hours count from the try).
+static void testReportTriedAgain() {
+  printf("== a daily report that was not sent is tried again a quarter of an hour later\n");
+  // By the schedule. The client's clock says 16:00:30 UTC, and the report is due at 17:00.
+  wipeFlash();
+  start(1, true);
+  gMonitorState[0].highAlarmLatched = true;
+  gConfig.reportHour = 17;
+  gConfig.reportMinute = 0;
+  scheduleNextDailyReport();  // as loop() does once the time is known
+  CHECK(gNextDailyReportEpoch == 1796403600.0);
+  CHECK_NUM(gSchedules, 1);
+  gMinuteMs = 0;
+  for (int i = 1; i <= 59; ++i) {
+    minute(true);
+  }
+  CHECK_NUM(gNotes.size(), 0);
+  CHECK_NUM(triesNotSent(), 0);
+  minute(false);  // due, and no memory for its first part
+  CHECK_NUM(triesNotSent(), 1);
+  CHECK(gDailyReportGivenUp);
+  CHECK_NUM(gDailyReportGivenUpMillis, 60 * kMin);
+  CHECK_NUM(gNotes.size(), 0);
+  CHECK_NUM(gSchedules, 1);
+  CHECK(gNextDailyReportEpoch == 1796403600.0);
+  CHECK_NUM(gWrites, 0);
+  CHECK_NUM(logsSaying(kNotSentLog), 1);
+  for (int i = 61; i <= 74; ++i) {
+    minute(true);  // still due by the schedule, with memory there: not tried yet
+  }
+  CHECK_NUM(triesNotSent(), 1);
+  CHECK_NUM(gNotes.size(), 0);
+  minute(false);  // a quarter of an hour after the first try: the second, and still no memory
+  CHECK_NUM(triesNotSent(), 2);
+  CHECK(gDailyReportGivenUp);
+  CHECK_NUM(gDailyReportGivenUpMillis, 75 * kMin);
+  CHECK_NUM(gNotes.size(), 0);
+  CHECK_NUM(gSchedules, 1);
+  CHECK_NUM(logsSaying(kNotSentLog), 1);  // the serial log is told of the first alone
+  for (int i = 76; i <= 80; ++i) {
+    minute(true);
+  }
+  // A config update comes in: applyConfigUpdate() schedules the next report anew, whatever it
+  // changed, and that is tomorrow's. By the schedule nothing is due any more.
+  scheduleNextDailyReport();
+  CHECK_NUM(gSchedules, 2);
+  CHECK(gNextDailyReportEpoch == 1796403600.0 + 86400.0);
+  CHECK(currentEpoch() < gNextDailyReportEpoch);
+  for (int i = 81; i <= 89; ++i) {
+    minute(true);
+  }
+  CHECK_NUM(triesNotSent(), 2);
+  CHECK_NUM(gNotes.size(), 0);
+  CHECK_NUM(gWrites, 0);
+  CHECK(gDailyReportGivenUp);
+  minute(true);  // the third try, with memory: the report that was given up is due all the same
+  CHECK_NUM(triesNotSent(), 2);
+  CHECK(!gDailyReportGivenUp);
+  CHECK_NUM(gNotes.size(), 1);
+  if (gNotes.size() == 1) {
+    CHECK_TEXT(gNotes[0].file, DAILY_FILE);
+    CHECK(gNotes[0].sync);
+    // The report of 17:30, with the panel's 89 minutes and the list of alarms. Its energy counts
+    // the three half hours of sun whole, at the power that their polls read: 59.4 Wh.
+    CHECK_TEXT(gNotes[0].json,
+               "{\"c\":\"dev:860000000000001\",\"s\":\"Silas\",\"t\":1796405400,\"p\":0,\"m\":false,\"v\":13.2,\"vs\":\"mppt\","
+               "\"solar\":{\"commOk\":1,\"scInit\":1,\"bv\":13.2,\"av\":18.4,\"ic\":3,\"bvMin\":13.2,\"bvMax\":13.2,"
+               "\"panel\":{\"seen\":89,\"sun\":89,\"vMax\":18.4,\"wMax\":39.6,\"wh\":59.4,\"pk\":39.6,"
+               "\"prof\":\"--------------------------------999-------------\"}},"
+               "\"sig\":{\"bars\":3,\"rssi\":-71,\"rsrp\":-99,\"rsrq\":-11,\"rat\":\"lte\"},"
+               "\"alarms\":[{\"k\":1,\"hi\":true,\"lo\":false}],"
+               "\"sensors\":[{\"n\":\"Tank 1\",\"k\":1,\"ot\":\"tank\",\"st\":\"analog\",\"vt\":2.5,\"lvl\":40,\"cap\":96,\"t\":1796399880}],"
+               "\"_sv\":1,\"fv\":\"" FIRMWARE_VERSION "\"}");
+  }
+  CHECK_NUM(gSchedules, 3);
+  CHECK(gNextDailyReportEpoch == 1796403600.0 + 86400.0);  // tomorrow's, not the day after's
+  CHECK_NUM(gPanelWatch.today().seenSec, 0);
+  CHECK_NUM(gWrites, 1);
+  for (int i = 91; i <= 125; ++i) {
+    minute(true);  // and no second report a quarter of an hour on
+  }
+  CHECK_NUM(gNotes.size(), 1);
+  CHECK_NUM(triesNotSent(), 2);
+  CHECK_NUM(gSchedules, 3);
+  // The next day's report runs out of memory too: that is a new run of tries, and the serial
+  // log is told of its first.
+  gNow = 1796403600.0 + 86400.0 - 30.0;
+  minute(false);
+  CHECK_NUM(triesNotSent(), 3);
+  CHECK_NUM(logsSaying(kNotSentLog), 2);
+  CHECK_NUM(gNotes.size(), 1);
+  for (int i = 0; i < 14; ++i) {
+    minute(true);
+  }
+  CHECK_NUM(gNotes.size(), 1);
+  minute(true);
+  CHECK_NUM(gNotes.size(), 2);
+  CHECK_NUM(gSchedules, 4);
+  CHECK(gNextDailyReportEpoch == 1796403600.0 + 2.0 * 86400.0);
+
+  // In the solar-only mode a report is due 20 hours after the last one, while the battery's
+  // voltage lets the sensors be read. The last one was 19 and a half hours ago.
+  wipeFlash();
+  start(0, false);
+  gSolarOnly = true;
+  gSolarOnlyStartupComplete = true;
+  gVoltageGateOpen = true;
+  gConfig.solarOnlyConfig.opportunisticReportHours = 20;
+  const double lastReport = gNow - 19.5 * 3600.0;
+  gSolarOnlyLastReportEpoch = lastReport;
+  gMinuteMs = 0;
+  for (int i = 1; i <= 29; ++i) {
+    minute(true);
+  }
+  CHECK_NUM(gNotes.size(), 0);
+  CHECK_NUM(triesNotSent(), 0);
+  minute(false);  // 20 hours: due, and no memory
+  CHECK_NUM(triesNotSent(), 1);
+  CHECK(gDailyReportGivenUp);
+  CHECK_NUM(gNotes.size(), 0);
+  CHECK_NUM(gSolarStateSaves, 0);  // the time of the last report is not moved on, nor saved
+  CHECK(gSolarOnlyLastReportEpoch == lastReport);
+  CHECK_NUM(gSchedules, 0);
+  for (int i = 31; i <= 44; ++i) {
+    minute(true);
+  }
+  CHECK_NUM(triesNotSent(), 1);
+  CHECK_NUM(gNotes.size(), 0);
+  // A quarter of an hour on the voltage is too low for the sensors: the report is not due by
+  // the mode's own rule, and the second try waits for it.
+  gVoltageGateOpen = false;
+  minute(true);
+  minute(true);
+  CHECK_NUM(gNotes.size(), 0);
+  CHECK(gDailyReportGivenUp);
+  gVoltageGateOpen = true;
+  minute(true);
+  CHECK(!gDailyReportGivenUp);
+  CHECK_NUM(gNotes.size(), 1);
+  if (gNotes.size() == 1) {
+    CHECK(gNotes[0].json.find("\"panel\":{\"seen\":46,\"sun\":46,") != std::string::npos);
+    CHECK(gNotes[0].json.find("\"p\":0,\"m\":false,") != std::string::npos);
+    CHECK(gNotes[0].json.find("\"alarms\":[],\"sensors\":[],\"_sv\"") != std::string::npos);
+  }
+  CHECK_NUM(gSolarStateSaves, 1);
+  CHECK(gSolarOnlyLastReportEpoch == gNow);
+  CHECK_NUM(gSchedules, 1);
+  minute(true);
+  CHECK_NUM(gNotes.size(), 1);
+
+  // The same mode, and a report that is due by the schedule alone (the last one was two hours
+  // ago). It is not sent, and a config update then schedules the next one anew: neither of the
+  // mode's rules says "due" any more. It is tried again all the same, under the mode's own
+  // conditions: with the time known, the start-up over and the voltage high enough.
+  wipeFlash();
+  start(0, false);
+  gSolarOnly = true;
+  gSolarOnlyStartupComplete = true;
+  gVoltageGateOpen = true;
+  gConfig.solarOnlyConfig.opportunisticReportHours = 20;
+  gConfig.reportHour = 17;
+  gConfig.reportMinute = 0;
+  scheduleNextDailyReport();
+  CHECK(gNextDailyReportEpoch == 1796403600.0);
+  gNow = 1796403600.0 - 90.0;
+  gSolarOnlyLastReportEpoch = gNow - 2.0 * 3600.0;
+  gMinuteMs = 0;
+  minute(true);
+  CHECK_NUM(triesNotSent(), 0);
+  minute(false);  // 17:00:30: due by the schedule, and no memory
+  CHECK_NUM(triesNotSent(), 1);
+  CHECK(gDailyReportGivenUp);
+  CHECK_NUM(gDailyReportGivenUpMillis, 2 * kMin);
+  scheduleNextDailyReport();  // the config update
+  CHECK(gNextDailyReportEpoch == 1796403600.0 + 86400.0);
+  for (int i = 3; i <= 16; ++i) {
+    minute(true);
+  }
+  CHECK_NUM(triesNotSent(), 1);
+  CHECK_NUM(gNotes.size(), 0);
+  {
+    // The quarter of an hour is over. Each of the mode's three conditions holds the try back
+    // while it is not met.
+    const double nowWas = gNow;
+    gVoltageGateOpen = false;
+    minute(true);
+    CHECK_NUM(gNotes.size(), 0);
+    gVoltageGateOpen = true;
+    gSolarOnlyStartupComplete = false;
+    minute(true);
+    CHECK_NUM(gNotes.size(), 0);
+    gSolarOnlyStartupComplete = true;
+    gNow = 0.0;  // (the time cannot be lost on the client: the rule is tried all the same)
+    gMinuteMs += kMin;
+    poll(gMinuteMs, kSunB, kSunP, kSunA);
+    duePass();
+    CHECK_NUM(gNotes.size(), 0);
+    CHECK(gDailyReportGivenUp);
+    CHECK_NUM(triesNotSent(), 1);
+    gNow = nowWas + 3.0 * 60.0;
+  }
+  minute(true);
+  CHECK(!gDailyReportGivenUp);
+  CHECK_NUM(gNotes.size(), 1);
+  if (gNotes.size() == 1) {
+    CHECK(gNotes[0].json.find("\"panel\":{\"seen\":19,\"sun\":19,") != std::string::npos);
+  }
+  CHECK_NUM(gSolarStateSaves, 1);
+  CHECK(gSolarOnlyLastReportEpoch == gNow);
+  CHECK(gNextDailyReportEpoch == 1796403600.0 + 86400.0);
+  for (int i = 0; i < 20; ++i) {
+    minute(true);
+  }
+  CHECK_NUM(gNotes.size(), 1);
+
+  // A client that never had the time sends a report every 24 hours of its own clock, which is
+  // moved on when the report is tried. One that is not sent then is tried again a quarter of an
+  // hour later all the same, and the reports after it keep to the 24 hours of the first try.
+  wipeFlash();
+  start(1, true);
+  gNow = 0.0;
+  gNextDailyReportEpoch = 0.0;
+  lastFallbackReportMillis = 0;
+  const unsigned long kDay = 24UL * 60UL * kMin;
+  gMillis = kDay - 1;
+  duePass();
+  CHECK_NUM(gNotes.size(), 0);
+  CHECK_NUM(triesNotSent(), 0);
+  gMillis = kDay;
+  heapLeft(0);
+  duePass();
+  heapLeft(-1);
+  CHECK_NUM(triesNotSent(), 1);
+  CHECK(gDailyReportGivenUp);
+  CHECK_NUM(gNotes.size(), 0);
+  CHECK_NUM(lastFallbackReportMillis, kDay);
+  gMillis = kDay + DAILY_REPORT_RETRY_MS - 1;
+  duePass();
+  CHECK_NUM(triesNotSent(), 1);
+  CHECK_NUM(gNotes.size(), 0);
+  gMillis = kDay + DAILY_REPORT_RETRY_MS;
+  heapLeft(0);
+  duePass();  // the second try, and still no memory
+  heapLeft(-1);
+  CHECK_NUM(triesNotSent(), 2);
+  CHECK(gDailyReportGivenUp);
+  CHECK_NUM(gNotes.size(), 0);
+  CHECK_NUM(logsSaying(kNotSentLog), 1);
+  gMillis = kDay + 2 * DAILY_REPORT_RETRY_MS - 1;
+  duePass();
+  CHECK_NUM(triesNotSent(), 2);
+  CHECK_NUM(gNotes.size(), 0);
+  gMillis = kDay + 2 * DAILY_REPORT_RETRY_MS;
+  duePass();  // the third, with memory
+  CHECK(!gDailyReportGivenUp);
+  CHECK_NUM(gNotes.size(), 1);
+  if (gNotes.size() == 1) {
+    CHECK(gNotes[0].json.find("\"t\":0,\"p\":0,") != std::string::npos);
+  }
+  CHECK_NUM(gSchedules, 1);
+  CHECK_NUM(lastFallbackReportMillis, kDay);  // the client's 24 hours count from the first try
+  for (unsigned long later = 3 * DAILY_REPORT_RETRY_MS; later < kDay; later += DAILY_REPORT_RETRY_MS) {
+    gMillis = kDay + later;
+    duePass();
+  }
+  gMillis = 2 * kDay - 1;
+  duePass();
+  CHECK_NUM(gNotes.size(), 1);
+  CHECK_NUM(triesNotSent(), 2);
+  gMillis = 2 * kDay;
+  duePass();
+  CHECK_NUM(gNotes.size(), 2);
+  CHECK_NUM(gSchedules, 2);
+  CHECK_NUM(lastFallbackReportMillis, 2 * kDay);
+
+  // The quarter of an hour over a wrap of millis() (every 49.7 days on the client). The pass's
+  // own rules say "not due" here (reportPass(false)): the report that was given up is due by
+  // its mark alone.
+  wipeFlash();
+  start(1, true);
+  poll(kMin, kSunB, kSunP, kSunA);
+  poll(2 * kMin, kSunB, kSunP, kSunA);
+  gMillis = 0xFFFFF000UL;
+  heapLeft(0);
+  reportPass(true);
+  heapLeft(-1);
+  CHECK(gDailyReportGivenUp);
+  CHECK_NUM(gDailyReportGivenUpMillis, 0xFFFFF000UL);
+  gMillis = 0x00000200UL;  // wrapped: 4.6 seconds after the try
+  reportPass(false);
+  CHECK(gDailyReportGivenUp);
+  CHECK_NUM(gNotes.size(), 0);
+  reportPass(true);  // nor when the pass's rules say "due"
+  CHECK(gDailyReportGivenUp);
+  CHECK_NUM(gNotes.size(), 0);
+  gMillis = DAILY_REPORT_RETRY_MS - 0x1000UL - 1;  // a millisecond short of the quarter of an hour
+  reportPass(false);
+  CHECK(gDailyReportGivenUp);
+  CHECK_NUM(gNotes.size(), 0);
+  reportPass(true);
+  CHECK(gDailyReportGivenUp);
+  CHECK_NUM(gNotes.size(), 0);
+  CHECK_NUM(triesNotSent(), 1);
+  gMillis = DAILY_REPORT_RETRY_MS - 0x1000UL;
+  reportPass(false);
+  CHECK(!gDailyReportGivenUp);
+  CHECK_NUM(countNotes(DAILY_FILE), 1);
+  // With no report given up, a pass in which none is due does nothing, however long ago the
+  // last try was.
+  gMillis += 4 * DAILY_REPORT_RETRY_MS;
+  reportPass(false);
+  CHECK(!gDailyReportGivenUp);
+  CHECK_NUM(countNotes(DAILY_FILE), 1);
+  CHECK_NUM(triesNotSent(), 1);
+  wipeFlash();
+  start(1, true);
+  poll(kMin, kSunB, kSunP, kSunA);
+  gMillis = 2 * DAILY_REPORT_RETRY_MS;
+  reportPass(false);
+  CHECK(!gDailyReportGivenUp);
+  CHECK_NUM(gNotes.size(), 0);
+  CHECK_NUM(triesNotSent(), 0);
+  CHECK_NUM(gSchedules, 0);
+}
+
+// A report that cannot be built is tried nine times in all, a quarter of an hour apart, and is
+// then given up for the day: the next one comes at its own time, with the counts and the panel's
+// day of both days. A try that goes out ends the tries, and the next shortage has nine of its
+// own. In the solar-only mode the tries go on. Nothing of the tries is kept over a restart.
+static const char *const kGivenUpLog = "Daily report given up for today: out of memory";
+static unsigned givenUpPrints() { return countText(gSerial, "Daily report given up for today: out of memory\n"); }
+static void testReportGivenUpForTheDay() {
+  printf("== a daily report that cannot be built for two hours is given up for the day\n");
+  // By the schedule. The client's clock says 16:00:30 UTC, and the report is due at 17:00.
+  wipeFlash();
+  start(1, true);
+  gMonitorState[0].highAlarmLatched = true;
+  gCurrentLoopI2cErrors = 7;
+  sErrCount = 2;
+  sErrTo = 2;
+  gBatteryData.voltageMin = 12.1f;
+  gConfig.reportHour = 17;
+  gConfig.reportMinute = 0;
+  scheduleNextDailyReport();
+  CHECK(gNextDailyReportEpoch == 1796403600.0);
+  gMinuteMs = 0;
+  for (int i = 1; i <= 59; ++i) {
+    minute(true);
+  }
+  CHECK_NUM(triesNotSent(), 0);
+  CHECK_NUM(gDailyReportTries, 0);
+  // No memory from 17:00:30 on: a try then, and one every quarter of an hour.
+  for (int i = 60; i <= 179; ++i) {
+    minute(false);
+    const unsigned tries = 1U + (unsigned)(i - 60) / 15U;
+    CHECK_NUM(triesNotSent(), tries);
+    CHECK_NUM(gDailyReportTries, tries);
+    CHECK(gDailyReportGivenUp);
+  }
+  // Eight tries, the last at 18:45:30. Nothing has moved on, and nothing is written.
+  CHECK_NUM(triesNotSent(), 8);
+  CHECK_NUM(gDailyReportGivenUpMillis, 165 * kMin);
+  CHECK_NUM(gNotes.size(), 0);
+  CHECK_NUM(gSchedules, 1);
+  CHECK(gNextDailyReportEpoch == 1796403600.0);
+  CHECK(gSolarOnlyLastReportEpoch == 0.0);
+  CHECK_NUM(gWrites, 0);
+  CHECK_NUM(logsSaying(kNotSentLog), 1);
+  CHECK_NUM(logsSaying(kGivenUpLog), 0);
+  CHECK_NUM(givenUpPrints(), 0);
+  minute(false);  // 19:00:30: the ninth try, two hours after the first, and the last
+  CHECK_NUM(triesNotSent(), 9);
+  CHECK(!gDailyReportGivenUp);
+  CHECK_NUM(gDailyReportTries, 0);
+  CHECK_NUM(logsSaying(kGivenUpLog), 1);
+  CHECK_NUM(givenUpPrints(), 1);
+  CHECK_NUM(logsSaying(kNotSentLog), 1);
+  CHECK_NUM(gSerialLogs.size(), 2);  // the serial log has the first try and the last, and no line between
+  CHECK_NUM(gNotes.size(), 0);
+  // All goes on as after a report: tomorrow's is scheduled, and the last one counts as of now.
+  CHECK_NUM(gSchedules, 2);
+  CHECK(gNextDailyReportEpoch == 1796403600.0 + 86400.0);
+  CHECK(gSolarOnlyLastReportEpoch == gNow);
+  CHECK_NUM(gSolarStateSaves, 0);
+  // But nothing of the day has started over, the panel's day runs on, and nothing is written.
+  CHECK_NUM(gWrites, 0);
+  CHECK_NUM(gCurrentLoopI2cErrors, 7);
+  CHECK_NUM(sErrCount, 2);
+  CHECK_NUM(gModbusResets, 0);
+  CHECK(gBatteryData.voltageMin == 12.1f);
+  CHECK(gSolarManager._data.dailyStatsSeeded);
+  CHECK_NUM(gPanelWatch.today().seenSec, 179 * 60);
+  CHECK(!gPanelDayHeldOver);
+  CHECK(!gPanelDayReportPassed);
+  // No try after that, with memory or without ...
+  for (int i = 181; i <= 300; ++i) {
+    minute(i % 2 == 0);
+  }
+  CHECK_NUM(triesNotSent(), 9);
+  CHECK_NUM(gNotes.size(), 0);
+  CHECK_NUM(gSchedules, 2);
+  CHECK_NUM(gWrites, 0);
+  CHECK_NUM(gSerialLogs.size(), 2);
+  // ... until the next day's report, which has the panel's two days as one and the counts of both.
+  gNow = 1796403600.0 + 86400.0 - 30.0;
+  minute(true);
+  CHECK_NUM(gNotes.size(), 1);
+  if (gNotes.size() == 1) {
+    CHECK_TEXT(gNotes[0].file, DAILY_FILE);
+    CHECK(gNotes[0].json.find("\"t\":1796490000,\"p\":0,") != std::string::npos);
+    CHECK(gNotes[0].json.find("\"merr\":2,\"merrTo\":2,") != std::string::npos);
+    CHECK(gNotes[0].json.find("\"panel\":{\"seen\":300,\"sun\":300,") != std::string::npos);
+    CHECK(gNotes[0].json.find("\"alarms\":[{\"k\":1,\"hi\":true,\"lo\":false}],\"sensors\":[{\"n\":\"Tank 1\",") != std::string::npos);
+  }
+  CHECK(!gDailyReportGivenUp);
+  CHECK_NUM(gSchedules, 3);
+  CHECK(gNextDailyReportEpoch == 1796403600.0 + 2.0 * 86400.0);
+  CHECK_NUM(gPanelWatch.today().seenSec, 0);
+  CHECK(gPanelDayReportPassed);
+  CHECK_NUM(gWrites, 1);
+  CHECK_NUM(gCurrentLoopI2cErrors, 0);
+  CHECK_NUM(gModbusResets, 1);
+  // The day after, the same shortage: a run of tries of its own, nine again.
+  gNow = 1796403600.0 + 2.0 * 86400.0 - 30.0;
+  for (int i = 0; i < 120; ++i) {
+    minute(false);
+    CHECK(gDailyReportGivenUp);
+  }
+  CHECK_NUM(triesNotSent(), 9 + 8);
+  CHECK_NUM(logsSaying(kNotSentLog), 2);
+  CHECK_NUM(logsSaying(kGivenUpLog), 1);
+  minute(false);
+  CHECK_NUM(triesNotSent(), 9 + 9);
+  CHECK(!gDailyReportGivenUp);
+  CHECK_NUM(logsSaying(kGivenUpLog), 2);
+  CHECK_NUM(gSchedules, 4);
+  CHECK(gNextDailyReportEpoch == 1796403600.0 + 3.0 * 86400.0);
+  CHECK_NUM(gNotes.size(), 1);
+
+  // The last try goes out: two hours late, and past the end of the UTC day. The next report
+  // is at its own time, 22 hours on. (16:00 UTC is 1796400000; the report is due at 23:00.)
+  wipeFlash();
+  start(1, true);
+  gConfig.reportHour = 23;
+  gConfig.reportMinute = 0;
+  gNow = 1796425200.0 - 90.0;
+  scheduleNextDailyReport();
+  CHECK(gNextDailyReportEpoch == 1796425200.0);
+  gMinuteMs = 0;
+  minute(true);  // 22:59:30
+  CHECK_NUM(triesNotSent(), 0);
+  for (int i = 0; i < 120; ++i) {
+    minute(false);  // 23:00:30 to 00:59:30: eight tries
+  }
+  CHECK_NUM(triesNotSent(), 8);
+  CHECK(gDailyReportGivenUp);
+  CHECK_NUM(gDailyReportTries, 8);
+  CHECK_NUM(gNotes.size(), 0);
+  minute(true);  // 01:00:30: the ninth, with memory
+  CHECK(!gDailyReportGivenUp);
+  CHECK_NUM(gDailyReportTries, 0);
+  CHECK_NUM(triesNotSent(), 8);
+  CHECK_NUM(logsSaying(kGivenUpLog), 0);
+  CHECK_NUM(givenUpPrints(), 0);
+  CHECK_NUM(gNotes.size(), 1);
+  if (gNotes.size() == 1) {
+    CHECK(gNotes[0].json.find("\"t\":1796432400,\"p\":0,") != std::string::npos);
+    CHECK(gNotes[0].json.find("\"panel\":{\"seen\":121,\"sun\":121,") != std::string::npos);
+  }
+  CHECK_NUM(gSchedules, 2);
+  CHECK(gNextDailyReportEpoch == 1796425200.0 + 86400.0);
+  CHECK(gSolarOnlyLastReportEpoch == gNow);
+  CHECK_NUM(gWrites, 1);
+  for (int i = 0; i < 40; ++i) {
+    minute(i % 2 == 0);
+  }
+  CHECK_NUM(gNotes.size(), 1);
+  CHECK_NUM(triesNotSent(), 8);
+  // The next day's report meets the same shortage: nine tries again, and not the one that the
+  // run before had left.
+  gNow = 1796425200.0 + 86400.0 - 30.0;
+  for (int i = 0; i < 120; ++i) {
+    minute(false);
+    CHECK(gDailyReportGivenUp);
+  }
+  CHECK_NUM(triesNotSent(), 8 + 8);
+  minute(false);
+  CHECK_NUM(triesNotSent(), 8 + 9);
+  CHECK(!gDailyReportGivenUp);
+  CHECK_NUM(logsSaying(kGivenUpLog), 1);
+  CHECK_NUM(gNotes.size(), 1);
+
+  // In the solar-only mode, whose reports come when they can, the tries go on: 300 of them here,
+  // more than their count holds, which stays at its highest.
+  wipeFlash();
+  start(0, false);
+  gSolarOnly = true;
+  gSolarOnlyStartupComplete = true;
+  gConfig.solarOnlyConfig.opportunisticReportHours = 20;
+  poll(kMin, kSunB, kSunP, kSunA);
+  poll(2 * kMin, kSunB, kSunP, kSunA);
+  gMillis = 3 * kMin;
+  heapLeft(0);
+  reportPass(true);
+  for (int i = 2; i <= 300; ++i) {
+    gMillis += DAILY_REPORT_RETRY_MS;
+    reportPass(false);
+    CHECK(gDailyReportGivenUp);
+    CHECK_NUM(gDailyReportTries, i < 255 ? i : 255);
+  }
+  heapLeft(-1);
+  CHECK_NUM(triesNotSent(), 300);
+  CHECK_NUM(logsSaying(kNotSentLog), 1);
+  CHECK_NUM(logsSaying(kGivenUpLog), 0);
+  CHECK_NUM(gNotes.size(), 0);
+  CHECK_NUM(gSchedules, 0);
+  CHECK_NUM(gSolarStateSaves, 0);
+  CHECK_NUM(gWrites, 0);
+  // The mode ends while the report is still not sent (the battery is back): the next try that
+  // finds no memory is the last, as more than nine were made.
+  gSolarOnly = false;
+  gMillis += DAILY_REPORT_RETRY_MS;
+  heapLeft(0);
+  reportPass(false);
+  heapLeft(-1);
+  CHECK_NUM(triesNotSent(), 301);
+  CHECK(!gDailyReportGivenUp);
+  CHECK_NUM(gDailyReportTries, 0);
+  CHECK_NUM(logsSaying(kGivenUpLog), 1);
+  CHECK_NUM(gSchedules, 1);
+  CHECK_NUM(gSolarStateSaves, 0);
+  CHECK_NUM(gNotes.size(), 0);
+  // The same mode, and a try that goes out after twelve that did not.
+  wipeFlash();
+  start(0, false);
+  gSolarOnly = true;
+  gSolarOnlyStartupComplete = true;
+  gConfig.solarOnlyConfig.opportunisticReportHours = 20;
+  poll(kMin, kSunB, kSunP, kSunA);
+  poll(2 * kMin, kSunB, kSunP, kSunA);
+  gMillis = 3 * kMin;
+  heapLeft(0);
+  reportPass(true);
+  for (int i = 2; i <= 12; ++i) {
+    gMillis += DAILY_REPORT_RETRY_MS;
+    reportPass(false);
+  }
+  heapLeft(-1);
+  CHECK_NUM(triesNotSent(), 12);
+  CHECK(gDailyReportGivenUp);
+  gMillis += DAILY_REPORT_RETRY_MS;
+  reportPass(false);
+  CHECK(!gDailyReportGivenUp);
+  CHECK_NUM(gDailyReportTries, 0);
+  CHECK_NUM(gNotes.size(), 1);
+  if (gNotes.size() == 1) {
+    CHECK(gNotes[0].json.find("\"panel\":{\"seen\":1,\"sun\":1,") != std::string::npos);
+  }
+  CHECK_NUM(logsSaying(kGivenUpLog), 0);
+  CHECK_NUM(gSolarStateSaves, 1);
+  CHECK_NUM(gSchedules, 1);
+
+  // A client that never had the time: nine tries from its 24 hours on, and then nothing until
+  // 24 hours after the first of them.
+  wipeFlash();
+  start(1, true);
+  gNow = 0.0;
+  gNextDailyReportEpoch = 0.0;
+  lastFallbackReportMillis = 0;
+  const unsigned long kDay = 24UL * 60UL * kMin;
+  heapLeft(0);
+  for (unsigned long i = 0; i <= 7; ++i) {
+    gMillis = kDay + i * DAILY_REPORT_RETRY_MS;
+    duePass();
+    CHECK(gDailyReportGivenUp);
+  }
+  CHECK_NUM(triesNotSent(), 8);
+  gMillis = kDay + 8 * DAILY_REPORT_RETRY_MS;
+  duePass();
+  heapLeft(-1);
+  CHECK_NUM(triesNotSent(), 9);
+  CHECK(!gDailyReportGivenUp);
+  CHECK_NUM(logsSaying(kGivenUpLog), 1);
+  CHECK_NUM(gSchedules, 1);
+  CHECK(gNextDailyReportEpoch == 0.0);
+  CHECK_NUM(lastFallbackReportMillis, kDay);
+  for (unsigned long later = 9 * DAILY_REPORT_RETRY_MS; later < kDay; later += DAILY_REPORT_RETRY_MS) {
+    gMillis = kDay + later;
+    duePass();
+  }
+  gMillis = 2 * kDay - 1;
+  duePass();
+  CHECK_NUM(gNotes.size(), 0);
+  CHECK_NUM(triesNotSent(), 9);
+  gMillis = 2 * kDay;
+  duePass();
+  CHECK_NUM(gNotes.size(), 1);
+  CHECK_NUM(lastFallbackReportMillis, 2 * kDay);
+  CHECK_NUM(gSchedules, 2);
+
+  // A restart between two tries. The mark is not kept: the next report is the one that the
+  // schedule gives at the start, tomorrow's. It has the panel's day as the flash copy had it
+  // and what came after the restart, as one day.
+  wipeFlash();
+  start(1, true);
+  gConfig.reportHour = 17;
+  gConfig.reportMinute = 0;
+  scheduleNextDailyReport();
+  gMinuteMs = 0;
+  for (int i = 1; i <= 59; ++i) {
+    minute(true);
+  }
+  minute(false);  // 17:00:30: not sent
+  CHECK(gDailyReportGivenUp);
+  for (int i = 0; i < 5; ++i) {
+    minute(true);
+  }
+  CHECK_NUM(gPanelWatch.today().seenSec, 64 * 60);
+  CHECK(savePanelDay());  // (the copy as it is now: a restart finds the one last written, up to 6 hours old)
+  {
+    const double nowWas = gNow;
+    start(1, true);  // the restart: nothing but the flash is kept
+    gNow = nowWas;
+  }
+  CHECK(!gDailyReportGivenUp);
+  CHECK_NUM(gDailyReportTries, 0);
+  CHECK_NUM(gPanelWatch.today().seenSec, 64 * 60);
+  gConfig.reportHour = 17;
+  gConfig.reportMinute = 0;
+  scheduleNextDailyReport();  // as setup() does
+  CHECK(gNextDailyReportEpoch == 1796403600.0 + 86400.0);
+  gMinuteMs = 0;
+  for (int i = 0; i < 180; ++i) {
+    minute(true);
+  }
+  CHECK_NUM(gNotes.size(), 0);
+  CHECK_NUM(triesNotSent(), 0);
+  gNow = 1796403600.0 + 86400.0 - 30.0;
+  minute(true);
+  CHECK_NUM(gNotes.size(), 1);
+  if (gNotes.size() == 1) {
+    CHECK(gNotes[0].json.find("\"panel\":{\"seen\":244,\"sun\":244,") != std::string::npos);
+  }
+
+  // A report that was not sent, and then a config update that leaves nothing to report (no
+  // monitor is in the report, and the solar block is taken out of it). The next try finds
+  // nothing to send: the mark is taken back, and the tries end. (In the solar-only mode, where
+  // no count ends them.)
+  wipeFlash();
+  start(0, false);
+  gSolarOnly = true;
+  gSolarOnlyStartupComplete = true;
+  poll(kMin, kSunB, kSunP, kSunA);
+  poll(2 * kMin, kSunB, kSunP, kSunA);
+  gMillis = 3 * kMin;
+  heapLeft(0);
+  reportPass(true);
+  heapLeft(-1);
+  CHECK(gDailyReportGivenUp);
+  CHECK_NUM(gDailyReportTries, 1);
+  gConfig.solarCharger.includeInDailyReport = false;
+  gMillis += DAILY_REPORT_RETRY_MS;
+  reportPass(false);
+  CHECK(!gDailyReportGivenUp);
+  CHECK_NUM(gDailyReportTries, 0);
+  CHECK_NUM(gNotes.size(), 0);
+  CHECK_NUM(triesNotSent(), 1);
+  CHECK_NUM(gSchedules, 1);
+  CHECK_NUM(gSolarStateSaves, 1);
+  CHECK_NUM(gPanelWatch.today().seenSec, 0);  // the panel's day ends unsent, as with any report that has no solar block
+  CHECK_NUM(gWrites, 1);
+  for (int i = 0; i < 8; ++i) {
+    gMillis += DAILY_REPORT_RETRY_MS;
+    reportPass(false);
+  }
+  CHECK(!gDailyReportGivenUp);
+  CHECK_NUM(gSchedules, 1);
+  CHECK_NUM(gSolarStateSaves, 1);
+  CHECK_NUM(gWrites, 1);
+  CHECK_NUM(gNotes.size(), 0);
+}
+
+// A client with a solar charger and no monitors is configured (Copilot's twenty-third review).
+// Every client without monitors was taken for one that awaits its configuration: a charger-only
+// client, which PR 340 made a configuration of its own (its daily report carries the solar block,
+// and it raises the panel's alarms), registered itself at its start and every 6 hours, asked for
+// inbound notes every minute in every power state, and had its Notecard look for them every 5
+// minutes instead of every hour. Run on the sketch's own code (daily_extract.py):
+// awaitingConfiguration(), setup()'s note at the start, loop()'s sample block and its interval for
+// inbound notes, the Notecard's hub settings and the end of a service window.
+static void testChargerOnlyIsConfigured() {
+  struct Kind {
+    const char *name;
+    uint8_t monitors;
+    bool charger;
+    bool awaiting;
+  };
+  const Kind kinds[] = {{"nothing configured", 0, false, true},
+                        {"a charger and no monitors", 0, true, false},
+                        {"a monitor", 1, false, false},
+                        {"a monitor and a charger", 1, true, false}};
+  const ClientConfig saved = gConfig;
+  for (const Kind &k : kinds) {
+    gConfig.monitorCount = k.monitors;
+    gConfig.solarCharger.enabled = k.charger;
+    CHECK(awaitingConfiguration() == k.awaiting);
+    // The interval for inbound notes: a minute in every power state while the client awaits its
+    // configuration; else an hour on solar power and 10 minutes on the grid, 4 and 12 times as
+    // long in ECO and LOW_POWER.
+    const PowerState states[] = {POWER_STATE_NORMAL, POWER_STATE_ECO, POWER_STATE_LOW_POWER};
+    const unsigned long times[] = {1, 4, 12};
+    for (int solar = 0; solar < 2; ++solar) {
+      gConfig.solarPowered = solar == 1;
+      for (int i = 0; i < 3; ++i) {
+        gPowerState = states[i];
+        const unsigned long want = k.awaiting ? 60000UL : (solar == 1 ? 3600000UL : 600000UL) * times[i];
+        CHECK_NUM(inboundIntervalPass(), want);
+      }
+    }
+    gPowerState = POWER_STATE_NORMAL;
+    // The note at the start: a registration only while the client awaits its configuration, and
+    // a sample where there are monitors.
+    gRegistrations.clear();
+    gSamples = 0;
+    gSolarOnly = false;
+    bootPass();
+    CHECK_NUM(gRegistrations.size(), k.awaiting ? 1 : 0);
+    if (k.awaiting && gRegistrations.size() == 1) {
+      CHECK_TEXT(gRegistrations[0], "boot");
+    }
+    CHECK_NUM(gSamples, k.monitors > 0 ? 1 : 0);
+    // 13 hours of passes a minute apart, with a sample due every 30 minutes: the monitors are
+    // sampled where there are any, a client that awaits its configuration says so every 6 hours,
+    // and a charger-only client does neither.
+    gConfig.sampleSeconds = 1800;
+    gLastTelemetryMillis = 0;
+    gLastHeartbeatMillis = 0;
+    gRegistrations.clear();
+    gSamples = 0;
+    for (unsigned long now = 60000UL; now <= 13 * 3600000UL; now += 60000UL) {
+      samplePass(now);
+    }
+    CHECK_NUM(gRegistrations.size(), k.awaiting ? 2 : 0);
+    for (const std::string &reason : gRegistrations) {
+      CHECK_TEXT(reason, "heartbeat");
+    }
+    CHECK_NUM(gSamples, k.monitors > 0 ? 26 : 0);
+    // The Notecard's hub settings on solar power: periodic, with inbound notes looked for every 5
+    // minutes while the client awaits its configuration and every hour once it has one; then the
+    // requests for the location and the motion, as always.
+    gConfig.solarPowered = true;
+    snprintf(gConfig.productUid, sizeof(gConfig.productUid), "com.example.tank");
+    gConfig.clientFleet[0] = '\0';
+    gNoRequestMemory = false;
+    gRequestFails = false;
+    gRequests.clear();
+    configureNotecardHubMode(true);
+    gRequestsExpected += 3;
+    CHECK_NUM(gRequests.size(), 3);
+    if (gRequests.size() == 3) {
+      CHECK_TEXT(gRequests[0].name, "hub.set");
+      CHECK_TEXT(gRequests[0].fields,
+                 std::string("product=com.example.tank;mode=periodic;outbound=360;inbound=") + (k.awaiting ? "5;" : "60;"));
+      CHECK_TEXT(gRequests[1].name, "card.location.mode");
+      CHECK_TEXT(gRequests[2].name, "card.motion.sync");
+    }
+    // ... and the end of a service window puts the same interval back.
+    gServiceWindowActive = true;
+    gServiceWindowUntil = 5000;
+    gNotecardAvailable = true;
+    gRequests.clear();
+    checkServiceWindowExpiry(5000);
+    gRequestsExpected += 1;
+    CHECK(!gServiceWindowActive);
+    CHECK_NUM(gRequests.size(), 1);
+    if (gRequests.size() == 1) {
+      CHECK_TEXT(gRequests[0].name, "hub.set");
+      CHECK_TEXT(gRequests[0].fields, std::string("mode=periodic;outbound=360;inbound=") + (k.awaiting ? "5;" : "60;"));
+    }
+  }
+  gConfig = saved;
+  gPowerState = POWER_STATE_NORMAL;
+  gRequests.clear();
+  gRegistrations.clear();
+  gSerial.clear();
+  gSerialLogs.clear();
+}
+
+// The hub settings asked for from loop() (Copilot's twenty-seventh review): a config update that
+// turns the solar charger alone on or off on a client without monitors asks for them again while
+// the watchdog runs, as do one that changes the hardware and a Notecard that answers again
+// (checkNotecardHealth()). The Notecard library waits up to 30 seconds a try for the answer to
+// each of the three requests: the watchdog is kicked before each and after the last, so that the
+// update is saved and its note deleted before 30 seconds run out. setup() calls
+// initializeNotecard() before it starts the watchdog, and that call kicks nothing
+// (daily_extract.py checks which call passes which).
+static void testHubSettingsKickTheWatchdog() {
+  const ClientConfig saved = gConfig;
+  gConfig.monitorCount = 0;
+  gConfig.solarCharger.enabled = true;
+  snprintf(gConfig.productUid, sizeof(gConfig.productUid), "com.example.tank");
+  gNoRequestMemory = false;
+  gRequestFails = false;
+  // On solar power and on the grid.
+  for (int solar = 0; solar < 2; ++solar) {
+    gConfig.solarPowered = solar == 1;
+    gCardTrace.clear();
+    configureNotecardHubMode(true);
+    gRequestsExpected += 3;
+    CHECK_TEXT(gCardTrace, "kick hub.set kick card.location.mode kick card.motion.sync kick ");
+    gCardTrace.clear();
+    configureNotecardHubMode(false);
+    gRequestsExpected += 3;
+    CHECK_TEXT(gCardTrace, "hub.set card.location.mode card.motion.sync ");
+  }
+  gConfig = saved;
+  gRequests.clear();
+  gCardTrace.clear();
+}
+
+int main() {
+  const char *const tmp = getenv("TMPDIR");
+  snprintf(gDir, sizeof(gDir), "%s/paneldailyXXXXXX", (tmp != nullptr && tmp[0] != '\0') ? tmp : "/tmp");
+  if (mkdtemp(gDir) == nullptr) {
+    printf("no folder for the flash\n");
+    return 2;
+  }
+  // As the sketch starts, no daily report is waiting for another try and no day is held over.
+  // (start() sets these for the cases below, so the sketch's own first values are looked at here.)
+  CHECK(!gDailyReportGivenUp);
+  CHECK_NUM(gDailyReportGivenUpMillis, 0);
+  CHECK(!gPanelDayHeldOver);
+  CHECK_NUM(DAILY_REPORT_RETRY_MS, 900000UL);
+  CHECK_NUM(gDailyReportTries, 0);
+  // Nine tries a quarter of an hour apart: the last is two hours after the first.
+  CHECK_NUM(DAILY_REPORT_TRIES, 9);
+  CHECK_NUM((DAILY_REPORT_TRIES - 1) * DAILY_REPORT_RETRY_MS, 7200000UL);
+  // ... and the battery's day has begun with the start: every reading is one of it.
+  CHECK(!gBatteryDayFresh);
+  CHECK_NUM(gBatteryDayMpptRead, 0);
+  CHECK_NUM(gBatteryDayVinRead, 0);
+  CHECK_NUM(gVinReadCount, 0);
+  testNoMonitors();
+  testMonitorsNotDaily();
+  testOneMonitor();
+  testUseInTheReport();
+  testDarkNoMonitors();
+  testNoSolarBlock();
+  testNothingOfTheDay();
+  testManyMonitors();
+  testMonitorsWithoutSolarBlock();
+  testLibraryDownAndTheFlashCopy();
+  testDayRangeStartsOver();
+  testBatteryDayAfterReport();
+  testFirstPartWithoutMemory();
+  testProfileOfADayHeldOver();
+  testProfileAtTheReportsTime();
+  testSyncWhenTheLastIsLeftOut();
+  testEntryWithoutASlot();
+  testLargestEntryFits();
+  testLargestFirstPartFits();
+  testReportTriedAgain();
+  testReportGivenUpForTheDay();
+  testChargerOnlyIsConfigured();
+  testHubSettingsKickTheWatchdog();
+  // Every request that went to the Notecard in any case above was one that a check expected.
+  CHECK_NUM(gRequestsEver, gRequestsExpected);
+  CHECK(gRequestsEver > 0);
+  wipeFlash();
+  rmdir(gDir);
+  printf("panel daily harness: %lu checks, %lu failures\n", gChecks, gFailures);
+  return gFailures == 0 ? 0 : 1;
+}
