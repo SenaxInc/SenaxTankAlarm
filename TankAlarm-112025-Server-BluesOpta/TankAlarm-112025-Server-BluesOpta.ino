@@ -1347,8 +1347,9 @@ static bool gLastLinkState = false;
 //  - Another Ethernet.begin() while the stack still waits for the link or for DHCP changes
 //    nothing in the stack (it answers "busy"). It does something only where the interface is
 //    not being brought up at all: its start failed, or DHCP could not be started.
-//  - The PHY (LAN8742) gets its hardware reset at a start's first Ethernet.begin() and at no
-//    later one. Only a restart starts the PHY anew.
+//  - The PHY (LAN8742) gets its hardware reset where the interface's hardware is started: at a
+//    start's first Ethernet.begin(), and at no later one once that has worked. Only a restart
+//    starts the PHY anew.
 //
 // v1.9.22 had loop() run initializeEthernet() again for a link that stayed down. Its first
 // Ethernet.begin() then waited its 60 s under a watchdog of 30 s, so that the watchdog restarted
@@ -1357,7 +1358,14 @@ static bool gLastLinkState = false;
 // second begin, that brought the link back after a USB flash.) Now no Ethernet.begin() waits:
 // ethernetBegin() does the waiting, in pieces that kick the watchdog. loop() asks the stack
 // again a few times without waiting, and the server restarts itself for a link that has not
-// come up since its start once, not over and over. See serviceEthernetLink().
+// come up since its start a few times, 5 minutes apart, and then stays up without it. See
+// serviceEthernetLink().
+//
+// Why more than once: a restart is one more try at the link, not a sure cure. The start after a
+// USB flash follows a software reset itself (the bootloader's, when the upload ends), and it is
+// the start that often has no link. In the June review's history a second flash brought the link
+// back in three of the four cases where the first had not, and in the fourth about four flashes
+// in a row did not: that one took a power cycle, which no number of restarts replaces.
 #ifndef ETH_BEGIN_WAIT_MS
 #define ETH_BEGIN_WAIT_MS 15000UL          // a try at the start waits this long for the interface to come up
 #endif
@@ -1380,31 +1388,40 @@ static bool gLastLinkState = false;
 #define ETH_RECOVER_BOOT_GRACE_MS 120000UL // never auto-reset within the first 2 min of boot
 #endif
 #ifndef ETH_NO_LINK_RESTART_MS
-#define ETH_NO_LINK_RESTART_MS 300000UL    // a link that has not come up this long after the start: restart once
+#define ETH_NO_LINK_RESTART_MS 300000UL    // a link that has not come up this long after the start: restart
+#endif
+#ifndef ETH_NO_LINK_RESTARTS
+#define ETH_NO_LINK_RESTARTS 6             // such restarts one after the other at the most; then the server stays up
 #endif
 // The mark that the server restarted itself for a link that never came up, which the start after
 // it has to find: one of the STM32's RTC backup registers. They keep their value through a reset,
 // and writing one wears no flash. (The core gives the bootloader its word the same way, in DR0,
 // at the 1200 bps touch of each upload. DR0 to DR8 are taken, by the bootloader, the OTA code,
 // MCUboot and the reset reason: STM32H747_System.h in the core. Nothing else in the core or in
-// these sketches uses DR20.) The start after the restart takes the mark out of the register as
-// it starts its Ethernet (ethRestartMarkTake()), so the mark speaks of that one start and of no
-// later one.
+// these sketches uses DR20.) The mark is ETH_RESTART_MARK_VALUE with a count in its low byte: how
+// many such restarts have followed one another, 1 to ETH_NO_LINK_RESTARTS. The start after the
+// restart takes the mark out of the register as it starts its Ethernet (ethRestartMarkTake()),
+// so the mark speaks of that one start and of no later one.
 #ifndef ETH_RESTART_MARK_REGISTER
 #define ETH_RESTART_MARK_REGISTER RTC_BKP_DR20
 #endif
 #ifndef ETH_RESTART_MARK_VALUE
-#define ETH_RESTART_MARK_VALUE 0x4E4F4C4BUL  // "NOLK"
+#define ETH_RESTART_MARK_VALUE 0x4E4C4B00UL  // "NLK", and the count in the low byte
 #endif
+#define ETH_RESTART_MARK_COUNT_MASK 0xFFUL
 static unsigned long gLinkDownSinceMs = 0;   // when the link was first seen down (0 = up)
 static uint8_t gEthRecoverAttempts = 0;      // times the stack was asked again since the link went down
 static bool gEverLinkedThisBoot = false;     // gate auto-reset so a cable-out unit never boot-loops
 static unsigned long gLastEthRecoverMs = 0;  // time of the last recovery attempt
 static bool gEthRestartMarkTaken = false;    // this start has looked for the mark of a restart for the link (and cleared it)
-static bool gStartFollowsEthRestart = false; // the start before this one ended in the restart for a link that never came up
+static uint8_t gEthRestartsBefore = 0;       // restarts for a link that never came up that led to this start, one after the other
 static bool gNoLinkRestartSettled = false;   // this start has decided on its restart for a link that never came up
 static_assert(ETH_NO_LINK_RESTART_MS >= ETH_RECOVER_BOOT_GRACE_MS,
               "the restart for a link that never came up must not come within the start's grace time");
+static_assert(ETH_NO_LINK_RESTARTS >= 1 && ETH_NO_LINK_RESTARTS <= ETH_RESTART_MARK_COUNT_MASK,
+              "the count of restarts for a link that never came up has the mark's low byte");
+static_assert(ETH_RESTART_MARK_VALUE != 0 && (ETH_RESTART_MARK_VALUE & ETH_RESTART_MARK_COUNT_MASK) == 0,
+              "the mark's low byte is the count's");
 
 static double gLastHeartbeatPersistEpoch = 0.0;
 static double gLastHeartbeatFileEpoch = 0.0;
@@ -10391,20 +10408,24 @@ static void ethRestartMarkWrite(uint32_t value) {
 #endif
 }
 
-// What the start before this one left: the mark of its restart for the link. Looked for once in
-// a start and taken out of its register then, so that it speaks of that start alone. Called as
-// the Ethernet is started in setup(), which is early: a start that is cut short before that (a
-// reset by hand, a flash, a power cut in its first seconds) leaves the mark for the start after
-// it. serviceEthernetLink() calls it as well, so that the restart for a link that never came up
-// is never decided on without the mark having been looked for.
+// What the start before this one left: the mark of its restart for the link, with the count of
+// such restarts so far. Looked for once in a start and taken out of its register then, so that it
+// speaks of that start alone. Called as the Ethernet is started in setup(), which is early: a
+// start that is cut short before that (a reset by hand, a flash, a power cut in its first
+// seconds) leaves the mark for the start after it. serviceEthernetLink() calls it as well, so
+// that the restart for a link that never came up is never decided on without the mark having
+// been looked for. A value that is no mark of this build's (another value, a count of 0 or one
+// past ETH_NO_LINK_RESTARTS) is left alone and counts for nothing.
 static void ethRestartMarkTake() {
   if (gEthRestartMarkTaken) {
     return;
   }
   gEthRestartMarkTaken = true;
-  if (ethRestartMarkRead() == ETH_RESTART_MARK_VALUE) {
+  const uint32_t mark = ethRestartMarkRead();
+  const uint32_t count = mark & ETH_RESTART_MARK_COUNT_MASK;
+  if (mark - count == ETH_RESTART_MARK_VALUE && count >= 1 && count <= ETH_NO_LINK_RESTARTS) {
     ethRestartMarkWrite(0);
-    gStartFollowsEthRestart = true;
+    gEthRestartsBefore = (uint8_t)count;
   }
 }
 
@@ -10555,16 +10576,21 @@ static void initializeEthernet() {
 //    (as since v1.9.22), not within ETH_RECOVER_BOOT_GRACE_MS of the start, so that MCUboot's
 //    confirmation of the firmware is written first. The start after it has no link that worked
 //    earlier, so this reset is not repeated.
-//  - The link has not come up since this start, for ETH_NO_LINK_RESTART_MS: a reset, once. (A USB
-//    flash often leaves the link down for the first start, and a restart brings it back.) The
-//    mark is set and read back first (ethRestartMarkWrite()). The start after it finds the mark,
-//    takes it out of its register (ethRestartMarkTake()) and does not restart for a link that
-//    never comes up. Where the mark does not read back as written, the server does not restart.
-// So a server whose cable is pulled while it runs restarts twice, about 2 and 7 minutes later,
-// and then stays up without the network until it is back. A start that follows anything else (a
-// power cut, a flash, a reset by hand) begins the count anew. (One exception: where that cut
-// short the start after such a restart in its first seconds, before its Ethernet was started,
-// the mark is still there, and the start that finds it is the one that does not restart.)
+//  - The link has not come up since this start, for ETH_NO_LINK_RESTART_MS: a reset, and after
+//    ETH_NO_LINK_RESTARTS of them one after the other, none. (A USB flash often leaves the link
+//    down for the first start, and a restart is one more try at it: see the note at
+//    ETH_BEGIN_WAIT_MS.) The mark is set and read back first (ethRestartMarkWrite()), with the
+//    restart's number in it. The start after it finds the mark, takes it out of its register
+//    (ethRestartMarkTake()) and goes on from its number; the start after the last of them does
+//    not restart for a link that never comes up. Where the mark does not read back as written,
+//    the server does not restart.
+// So a server that starts with no network restarts ETH_NO_LINK_RESTARTS times, 5 minutes apart,
+// and then stays up without the network until it is back (the network stack brings the
+// interface up by itself then). One whose cable is pulled while it runs is reset once before
+// that, about 2 minutes after the pull. A start that follows anything else (a power cut, a
+// flash, a reset by hand) begins the count anew. (One exception: where that cut short the start
+// after such a restart in its first seconds, before its Ethernet was started, the mark is still
+// there, and the start that finds it goes on from its number.)
 static void serviceEthernetLink(unsigned long now) {
   ethRestartMarkTake();  // setup() has done it with the Ethernet's start; nothing below decides without it
 
@@ -10591,10 +10617,13 @@ static void serviceEthernetLink(unsigned long now) {
         gWebServer.end();
         gWebServer.begin();
       }
-      if (gStartFollowsEthRestart) {
-        gStartFollowsEthRestart = false;  // told once; nothing below asks after a link that was up
-        Serial.println(F("The link is up after the server restarted itself for it."));
-        addServerSerialLog("Ethernet link up after the restart for it", "info", "network");
+      if (gEthRestartsBefore > 0) {
+        char line[96];
+        snprintf(line, sizeof(line), "Ethernet link up after restart %u of %u for it",
+                 (unsigned int)gEthRestartsBefore, (unsigned int)ETH_NO_LINK_RESTARTS);
+        gEthRestartsBefore = 0;  // told once; nothing below asks after a link that was up
+        Serial.println(line);
+        addServerSerialLog(line, "info", "network");
       }
     } else if (!linkUp && gLastLinkState) {
       // Link just went down
@@ -10641,18 +10670,25 @@ static void serviceEthernetLink(unsigned long now) {
     }
   }
 
-  // A link that has not come up since this start: one restart, and none after it.
+  // A link that has not come up since this start: a restart, ETH_NO_LINK_RESTARTS of them one
+  // after the other at the most.
   if (!gNoLinkRestartSettled && !gEverLinkedThisBoot && now >= ETH_NO_LINK_RESTART_MS &&
       Ethernet.linkStatus() != LinkON) {
     gNoLinkRestartSettled = true;
-    if (gStartFollowsEthRestart) {
-      Serial.println(F("Ethernet still down after the server restarted itself for it - staying up without it"));
-      addServerSerialLog("Ethernet still down after the restart for it; staying up without it", "warn", "network");
+    char line[96];
+    if (gEthRestartsBefore >= ETH_NO_LINK_RESTARTS) {
+      snprintf(line, sizeof(line), "Ethernet still down after restart %u of %u for it - staying up without it",
+               (unsigned int)gEthRestartsBefore, (unsigned int)ETH_NO_LINK_RESTARTS);
+      Serial.println(line);
+      addServerSerialLog(line, "warn", "network");
     } else {
-      ethRestartMarkWrite(ETH_RESTART_MARK_VALUE);
-      if (ethRestartMarkRead() == ETH_RESTART_MARK_VALUE) {
-        Serial.println(F("Ethernet has not come up since the start - restarting once to start it anew"));
-        addServerSerialLog("Ethernet not up since the start; restarting once", "warn", "network");
+      const uint32_t mark = ETH_RESTART_MARK_VALUE + gEthRestartsBefore + 1UL;
+      ethRestartMarkWrite(mark);
+      if (ethRestartMarkRead() == mark) {
+        snprintf(line, sizeof(line), "Ethernet has not come up since the start - restart %u of %u to start it anew",
+                 (unsigned int)gEthRestartsBefore + 1U, (unsigned int)ETH_NO_LINK_RESTARTS);
+        Serial.println(line);
+        addServerSerialLog(line, "warn", "network");
         Serial.flush();
         NVIC_SystemReset();
       } else {

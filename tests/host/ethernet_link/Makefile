@@ -1,7 +1,8 @@
 # Host tests for the server's Ethernet start and link watch, ethernetBegin(), initializeEthernet()
 # and serviceEthernetLink() in
 # TankAlarm-112025-Server-BluesOpta/TankAlarm-112025-Server-BluesOpta.ino: a server whose network
-# is away stays up, and a server whose link has not come up since its start restarts for it once.
+# is away stays up, and a server whose link has not come up since its start restarts for it a few
+# times and then comes to rest.
 # See README.md.
 #
 #   make -C tests/host/ethernet_link test
@@ -38,9 +39,10 @@ OPTIMIZE := -O2
 # joins startRam() in the test as well, which gives each start of the server its values anew.
 LIFT_DEFINES   := ETH_BEGIN_WAIT_MS ETH_BEGIN_POLL_MS ETH_START_ATTEMPTS ETH_RELINK_GRACE_MS \
                   ETH_RECOVER_INTERVAL_MS ETH_RECOVER_MAX_ATTEMPTS ETH_RECOVER_BOOT_GRACE_MS \
-                  ETH_NO_LINK_RESTART_MS ETH_RESTART_MARK_REGISTER ETH_RESTART_MARK_VALUE
+                  ETH_NO_LINK_RESTART_MS ETH_NO_LINK_RESTARTS ETH_RESTART_MARK_REGISTER \
+                  ETH_RESTART_MARK_VALUE ETH_RESTART_MARK_COUNT_MASK
 LIFT_VARIABLES := gLastLinkCheckMillis gLastLinkState gLinkDownSinceMs gEthRecoverAttempts \
-                  gEverLinkedThisBoot gLastEthRecoverMs gEthRestartMarkTaken gStartFollowsEthRestart \
+                  gEverLinkedThisBoot gLastEthRecoverMs gEthRestartMarkTaken gEthRestartsBefore \
                   gNoLinkRestartSettled
 LIFT_FUNCTIONS := dfuKickWatchdog safeSleep ethRestartMarkRead ethRestartMarkWrite ethRestartMarkTake \
                   ethernetBegin initializeEthernet serviceEthernetLink

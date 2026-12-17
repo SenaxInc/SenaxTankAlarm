@@ -1,9 +1,10 @@
 // Host tests for the server's Ethernet start and link watch: ethernetBegin(), initializeEthernet()
 // and serviceEthernetLink() in the server sketch, with the mark of a restart in an RTC backup
 // register. A server whose network is away must stay up (the watchdog restarted it every six
-// minutes), and a server whose link does not come up at a start restarts for it once. See
-// README.md.
+// minutes), and a server whose link does not come up at a start restarts for it a few times, 5
+// minutes apart, and then comes to rest. See README.md.
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <string>
@@ -98,6 +99,8 @@ struct World {
   bool dhcpServer = true;  // a DHCP server that answers
   bool phyStuck = false;   // the PHY brings no link up until the server restarts (what a USB flash
                            // often leaves for the first start)
+  int stuckRestarts = 0;   // how many restarts a stuck PHY stays stuck through: a restart is one
+                           // more try at the link, not a sure cure
   int startFails = 0;      // how many more starts of the interface's hardware fail
   bool markKeeps = true;   // the RTC backup register keeps what is written to it
   bool backupOpenAtStart = false;  // the backup registers' write protection is off at a start
@@ -427,7 +430,7 @@ static void startRam() {
   gEverLinkedThisBoot = false;
   gLastEthRecoverMs = 0;
   gEthRestartMarkTaken = false;
-  gStartFollowsEthRestart = false;
+  gEthRestartsBefore = 0;
   gNoLinkRestartSettled = false;
   std::memset(gMacAddress, 0, sizeof(gMacAddress));
 }
@@ -497,9 +500,16 @@ static void runPiece(uint64_t until) {
     start.reset = true;
     start.kind = reset.kind;
     gInLoop = false;
-    // The sketch's restart and the watchdog's start the PHY anew. One from outside leaves the PHY
+    // The sketch's restart and the watchdog's start the PHY anew: a stuck one comes right, once
+    // it has been through as many restarts as the test has set. One from outside leaves the PHY
     // as the test has set it (a USB flash often leaves it bringing no link up).
-    if (reset.kind != ServerReset::OUTSIDE) gWorld.phyStuck = false;
+    if (reset.kind != ServerReset::OUTSIDE && gWorld.phyStuck) {
+      if (gWorld.stuckRestarts > 0) {
+        --gWorld.stuckRestarts;
+      } else {
+        gWorld.phyStuck = false;
+      }
+    }
   }
   start.ranMs = gWorldMs - start.at;
   start.begins = gBeginsThisStart;
@@ -514,12 +524,14 @@ static void runUntil(uint64_t until) {
   } while (gWorldMs < until);
 }
 
-// The server is restarted from outside, now: a reset by hand, or a USB flash, which often leaves
-// the PHY bringing no link up for the start after it.
-static void restartFromOutside(bool phyStuck) {
+// The server is restarted from outside, now: a reset by hand or a power cycle, or a USB flash,
+// which often leaves the PHY bringing no link up for the start after it (and through as many of
+// the server's own restarts as stuckRestarts says).
+static void restartFromOutside(bool phyStuck, int stuckRestarts = 0) {
   if (!gInLoop) return;
   gInLoop = false;
   gWorld.phyStuck = phyStuck;
+  gWorld.stuckRestarts = stuckRestarts;
   Start &start = gStarts.back();
   start.reset = true;
   start.kind = ServerReset::OUTSIDE;
@@ -533,11 +545,27 @@ static int resets(ServerReset::Kind kind) {
   return count;
 }
 
-static bool logged(const char *line) {
+static bool logged(const std::string &line) {
   for (const std::string &entry : gLog) {
     if (entry == line) return true;
   }
   return false;
+}
+
+static size_t countOf(const std::string &text, const std::string &part) { return countOf(text, part.c_str()); }
+
+// The restarts for a link that never came up, and what the server says of them (on the serial
+// port and in its log, the same words): the restart, with its number; the link that is up after
+// it; and the rest after the last.
+static const int RESTARTS = ETH_NO_LINK_RESTARTS;
+
+static std::string ofAll(int number) { return std::to_string(number) + " of " + std::to_string(RESTARTS); }
+static std::string restartLine(int number) {
+  return "Ethernet has not come up since the start - restart " + ofAll(number) + " to start it anew";
+}
+static std::string upLine(int number) { return "Ethernet link up after restart " + ofAll(number) + " for it"; }
+static std::string restLine() {
+  return "Ethernet still down after restart " + ofAll(RESTARTS) + " for it - staying up without it";
 }
 
 static const uint64_t SECOND = 1000;
@@ -576,14 +604,15 @@ static void reset(const char *name) {
   startRam();
 }
 
-// What holds at the end of every case: the library was never left to wait by itself (its wait
-// kicks no watchdog), the watchdog never restarted the server, the link's watch held no pass of
-// loop() for longer than a call of begin() takes (a start of the interface's hardware at the
-// most, and no time at all in these cases where setup() had made the interface), each listener
-// was ended before the next was begun, of the backup registers only the mark's was written, and
-// no pass of loop() left the mark in it (it is there from a restart to the Ethernet's start of
-// the start after it).
-static void checkTheRules() {
+// What holds at the end of every case that runs the server: the library was never left to wait by
+// itself (its wait kicks no watchdog), the watchdog never restarted the server, the link's watch
+// held no pass of loop() for longer than a call of begin() takes (a start of the interface's
+// hardware at the most, and no time at all in these cases where setup() had made the interface),
+// each listener was ended before the next was begun, and of the backup registers only the mark's
+// was written. And of the mark's register, but for a case that puts a value of its own there: it
+// holds nothing or a mark with a restart's number, and no pass of loop() left the mark in it (it
+// is there from a restart to the Ethernet's start of the start after it).
+static void checkTheRules(bool theMarksRegisterToo = true) {
   size_t waited = 0;
   for (const BeginCall &call : gBegins) {
     if (call.waitMs != 0) ++waited;
@@ -597,7 +626,11 @@ static void checkTheRules() {
   for (uint32_t i = 0; i < 32; ++i) {
     if (i != RTC_BKP_DR20) CHECK_EQ(gBackup[i], 0xB0000000u + i);
   }
-  CHECK(gBackup[RTC_BKP_DR20] == 0 || gBackup[RTC_BKP_DR20] == ETH_RESTART_MARK_VALUE);
+  if (!theMarksRegisterToo) return;
+  const uint32_t held = gBackup[RTC_BKP_DR20];
+  const uint32_t heldNumber = held & 0xFFu;
+  CHECK(held == 0 || (held - heldNumber == ETH_RESTART_MARK_VALUE && heldNumber >= 1 &&
+                      heldNumber <= static_cast<uint32_t>(RESTARTS)));
   CHECK_EQ(gMarkLeftSet, 0);
 }
 
@@ -639,15 +672,18 @@ static void testStartWithTheNetwork() {
 
 // A start with the cable out, and out for a week: what restarted the server every six minutes.
 // setup() takes 82 s for the network, not 5 minutes. loop() asks the stack again four times and
-// is never held. After 5 minutes the server restarts once, with the mark set. The start after it
-// takes the mark as it starts its Ethernet and stays up. When the cable is back the stack brings
-// the interface up with no further call.
+// is never held. After 5 minutes the server restarts, with the mark set and the restart's number
+// in it. The start after it takes the mark as it starts its Ethernet and does the same with the
+// next number: six restarts, 5 minutes apart. The seventh start stays up, so the server has come
+// to rest half an hour after its first start. When the cable is back the stack brings the
+// interface up with no further call.
 static void testStartWithTheCableOut() {
   reset("start with the cable out");
   gWorld.cable = false;
   runUntil(7 * DAY);
-  CHECK_EQ(gStarts.size(), 2);
-  if (gStarts.size() != 2) return;
+  CHECK_EQ(RESTARTS, 6);
+  CHECK_EQ(gStarts.size(), 7);
+  if (gStarts.size() != 7) return;
   CHECK_EQ(gStarts[0].ethernetMs, setupWithNoLinkMs());
   CHECK_EQ(gStarts[0].ethernetMs, 81800);
   CHECK(Serial.printed.find(
@@ -657,29 +693,43 @@ static void testStartWithTheCableOut() {
             "DHCP failed after retries. Falling back to static IP: 192.168.1.200\n"
             " FAILED - Could not configure Ethernet (even with fallback)!\n"
             "ERROR: DHCP and static IP fallback both failed. Check network cable and DHCP server.\n") == 0);
-  // The first start: four tries by DHCP and the fallback's in setup(), four asks in loop().
-  CHECK_EQ(gStarts[0].begins, ETH_START_ATTEMPTS + 1 + ETH_RECOVER_MAX_ATTEMPTS);
+  size_t lineAt = 0;
+  for (int i = 0; i < RESTARTS; ++i) {
+    // Each start: four tries by DHCP and the fallback's in setup(), four asks in loop().
+    CHECK_EQ(gStarts[i].begins, ETH_START_ATTEMPTS + 1 + ETH_RECOVER_MAX_ATTEMPTS);
+    CHECK(gStarts[i].reset && gStarts[i].kind == ServerReset::SOFT);
+    // It restarts at the first pass 5 minutes after its start.
+    CHECK(gStarts[i].ranMs >= ETH_NO_LINK_RESTART_MS);
+    CHECK(gStarts[i].ranMs < ETH_NO_LINK_RESTART_MS + 100);
+    // Its line and its log entry carry the restart's number: each once, in their order.
+    const std::string line = restartLine(i + 1);
+    CHECK_EQ(countOf(Serial.printed, line + "\n"), 1);
+    CHECK(logged("warn/network: " + line));
+    const size_t found = Serial.printed.find(line, lineAt);
+    CHECK(found != std::string::npos);
+    if (found != std::string::npos) lineAt = found + 1;
+  }
   for (size_t i = 0; i < gBegins.size(); ++i) {
     // The fallback's call is the one with the static settings, in each start.
     CHECK_EQ(gBegins[i].staticMode, i % (ETH_START_ATTEMPTS + 1 + ETH_RECOVER_MAX_ATTEMPTS) == ETH_START_ATTEMPTS);
   }
-  CHECK(gStarts[0].reset && gStarts[0].kind == ServerReset::SOFT);
-  // It restarts at the first pass 5 minutes after its start.
-  CHECK(gStarts[0].ranMs >= ETH_NO_LINK_RESTART_MS);
-  CHECK(gStarts[0].ranMs < ETH_NO_LINK_RESTART_MS + 100);
-  CHECK(logged("warn/network: Ethernet not up since the start; restarting once"));
-  CHECK_EQ(countOf(Serial.printed, "Ethernet has not come up since the start - restarting once to start it anew\n"), 1);
-  CHECK(Serial.flushes >= 1);
-  // The second start finds the mark, takes it out of its register and stays up.
-  CHECK(!gStarts[1].reset);
-  CHECK_EQ(gStarts[1].begins, ETH_START_ATTEMPTS + 1 + ETH_RECOVER_MAX_ATTEMPTS);
+  CHECK_EQ(countOf(Serial.printed, "Ethernet has not come up since the start - restart 1 of 6 to start it anew\n"), 1);
+  CHECK_EQ(countOf(Serial.printed, "Ethernet has not come up since the start - restart 6 of 6 to start it anew\n"), 1);
+  CHECK_EQ(countOf(Serial.printed, "to start it anew\n"), 6);
+  CHECK(Serial.flushes >= 6);
+  // At rest half an hour after the first start: six starts of 5 minutes each.
+  CHECK_EQ(gStarts[6].at, 30 * MINUTE);
+  // The seventh start finds the last restart's mark, takes it out of its register and stays up.
+  CHECK(!gStarts[6].reset);
+  CHECK_EQ(gStarts[6].begins, ETH_START_ATTEMPTS + 1 + ETH_RECOVER_MAX_ATTEMPTS);
   CHECK_EQ(gBackup[RTC_BKP_DR20], 0);
-  CHECK_EQ(gBackupWrites, 2);  // set, taken out
-  CHECK_EQ(gBackupReads, 3);   // looked for by each start, and read back once when it was set
-  CHECK(logged("warn/network: Ethernet still down after the restart for it; staying up without it"));
+  CHECK_EQ(gBackupWrites, 2 * 6);  // set and taken out, six times
+  CHECK_EQ(gBackupReads, 7 + 6);   // looked for by each start, and read back each time it was set
+  CHECK(logged("warn/network: Ethernet still down after restart 6 of 6 for it - staying up without it"));
+  CHECK_EQ(countOf(Serial.printed, "Ethernet still down after restart 6 of 6 for it - staying up without it\n"), 1);
   CHECK_EQ(countOf(Serial.printed, "staying up without it\n"), 1);
-  CHECK_EQ(countOf(Serial.printed, "recovery attempt"), 2 * ETH_RECOVER_MAX_ATTEMPTS);
-  CHECK_EQ(countOf(Serial.printed, "the network stack goes on waiting for the link"), 2);
+  CHECK_EQ(countOf(Serial.printed, "recovery attempt"), 7 * ETH_RECOVER_MAX_ATTEMPTS);
+  CHECK_EQ(countOf(Serial.printed, "the network stack goes on waiting for the link"), 7);
   CHECK_EQ(countOf(Serial.printed, "Network link established!"), 0);
   CHECK_EQ(gWebServer.begins, 1);
   CHECK_EQ(gWebServer.ends, 0);
@@ -688,27 +738,27 @@ static void testStartWithTheCableOut() {
   const size_t beginsBefore = gBegins.size();
   at(7 * DAY + 10 * SECOND, [] { setCable(true); });
   runUntil(7 * DAY + 5 * MINUTE);
-  CHECK_EQ(gStarts.size(), 2);
+  CHECK_EQ(gStarts.size(), 7);
   CHECK(!gStarts.back().reset);
   CHECK_EQ(gBegins.size(), beginsBefore);
   CHECK_EQ(countOf(Serial.printed, "Network link established!\nLocal IP Address: 192.168.7.117\n"), 1);
-  CHECK_EQ(countOf(Serial.printed, "The link is up after the server restarted itself for it.\n"), 1);
-  CHECK(logged("info/network: Ethernet link up after the restart for it"));
-  CHECK_EQ(gBackupWrites, 2);
+  CHECK_EQ(countOf(Serial.printed, "Ethernet link up after restart 6 of 6 for it\n"), 1);
+  CHECK(logged("info/network: Ethernet link up after restart 6 of 6 for it"));
+  CHECK_EQ(gBackupWrites, 2 * 6);
   // The stack was asked again while the link was down: the listener is started afresh, once.
   CHECK_EQ(gWebServer.ends, 1);
   CHECK_EQ(gWebServer.begins, 2);
   CHECK(gWebServer.listening);
-  CHECK_EQ(resets(ServerReset::SOFT), 1);
+  CHECK_EQ(resets(ServerReset::SOFT), 6);
   CHECK_EQ(gLongestWatchMs, 0);  // setup() made the interface: no ask in loop() took any time
 
-  // A link that drops and comes back later in the same start is not told as the restart's again.
+  // A link that drops and comes back later in the same start is not told as a restart's again.
   at(8 * DAY, [] { setCable(false); });
   at(8 * DAY + 15 * SECOND, [] { setCable(true); });
   runUntil(8 * DAY + 5 * MINUTE);
   CHECK_EQ(countOf(Serial.printed, "Network link established!"), 2);
-  CHECK_EQ(countOf(Serial.printed, "The link is up after the server restarted itself for it.\n"), 1);
-  CHECK_EQ(gStarts.size(), 2);
+  CHECK_EQ(countOf(Serial.printed, "Ethernet link up after restart"), 1);
+  CHECK_EQ(gStarts.size(), 7);
   checkTheRules();
 }
 
@@ -740,24 +790,28 @@ static void testTheLinkComesUpJustInTime() {
   CHECK_EQ(resets(ServerReset::SOFT), 1);
   CHECK(!gStarts.back().reset);
   CHECK_EQ(gStarts.back().begins, 1);
-  CHECK_EQ(countOf(Serial.printed, "The link is up after the server restarted itself for it.\n"), 1);
+  CHECK_EQ(countOf(Serial.printed, "Ethernet link up after restart 1 of 6 for it\n"), 1);
   checkTheRules();
 }
 
-// A setup() that takes longer than the five minutes (a slow Notecard, say), with no link: the
-// restart comes at the first pass of loop(), and the start after it, as slow, stays up from its
-// first pass on. With the network there the first pass sees the link, and nothing is restarted.
+// A setup() that takes longer than the five minutes (a slow Notecard, say), with no link: each
+// restart comes at the first pass of loop(), and the start after the last of them, as slow, stays
+// up from its first pass on. With the network there the first pass sees the link, and nothing is
+// restarted.
 static void testASlowSetup() {
   reset("a slow setup, cable out");
   gWorld.cable = false;
   gSetupBeforeMs = 6 * MINUTE;
   runUntil(HOUR);
-  CHECK_EQ(gStarts.size(), 2);
-  if (gStarts.size() != 2) return;
-  CHECK(gStarts[0].reset && gStarts[0].kind == ServerReset::SOFT);
-  CHECK_EQ(gStarts[0].ranMs, 6 * MINUTE + setupWithNoLinkMs());  // at the first pass
-  CHECK_EQ(gStarts[0].begins, ETH_START_ATTEMPTS + 1);           // setup()'s alone
-  CHECK(!gStarts[1].reset);
+  CHECK_EQ(gStarts.size(), 7);
+  if (gStarts.size() != 7) return;
+  for (int i = 0; i < RESTARTS; ++i) {
+    CHECK(gStarts[i].reset && gStarts[i].kind == ServerReset::SOFT);
+    CHECK_EQ(gStarts[i].ranMs, 6 * MINUTE + setupWithNoLinkMs());  // at the first pass
+    CHECK_EQ(gStarts[i].begins, ETH_START_ATTEMPTS + 1);           // setup()'s alone
+  }
+  CHECK(!gStarts[6].reset);
+  CHECK_EQ(countOf(Serial.printed, restLine() + "\n"), 1);
   CHECK_EQ(countOf(Serial.printed, "staying up without it\n"), 1);
   checkTheRules();
 
@@ -785,25 +839,79 @@ static void testFirstStartAfterAUsbFlash() {
   CHECK_EQ(gStarts[1].begins, 1);
   CHECK(gStarts[1].ethernetMs < 7 * SECOND);
   CHECK_EQ(countOf(Serial.printed, "Network link established!"), 1);
-  CHECK_EQ(countOf(Serial.printed, "The link is up after the server restarted itself for it.\n"), 1);
-  CHECK(logged("info/network: Ethernet link up after the restart for it"));
+  CHECK_EQ(countOf(Serial.printed, "Ethernet link up after restart 1 of 6 for it\n"), 1);
+  CHECK(logged("info/network: Ethernet link up after restart 1 of 6 for it"));
   CHECK_EQ(gBackup[RTC_BKP_DR20], 0);
   CHECK_EQ(gBackupWrites, 2);  // set, taken out
   // Setup's listener is good: the link came up in setup(), nothing was asked again.
   CHECK_EQ(gWebServer.begins, 1);
   CHECK_EQ(gWebServer.ends, 0);
   checkTheRules();
+
+  // A restart is one more try at the link, not a sure cure: here the PHY stays stuck through one
+  // restart, two, up to five. The server goes on restarting, 5 minutes apart. The restart that
+  // brings the link back is the last one, and its number is told with the link.
+  for (int stuck = 1; stuck < RESTARTS; ++stuck) {
+    reset("a PHY that stays stuck through restarts");
+    gWorld.phyStuck = true;
+    gWorld.stuckRestarts = stuck;
+    runUntil(DAY);
+    const size_t starts = static_cast<size_t>(stuck) + 2;
+    CHECK_EQ(gStarts.size(), starts);
+    if (gStarts.size() != starts) return;
+    CHECK_EQ(resets(ServerReset::SOFT), stuck + 1);
+    for (int i = 0; i <= stuck; ++i) {
+      CHECK(gStarts[i].reset && gStarts[i].kind == ServerReset::SOFT);
+      CHECK(gStarts[i].ranMs >= ETH_NO_LINK_RESTART_MS && gStarts[i].ranMs < ETH_NO_LINK_RESTART_MS + 100);
+      CHECK_EQ(countOf(Serial.printed, restartLine(i + 1) + "\n"), 1);
+    }
+    CHECK(!gStarts.back().reset);
+    CHECK_EQ(gStarts.back().begins, 1);
+    CHECK_EQ(countOf(Serial.printed, "Network link established!"), 1);
+    CHECK_EQ(countOf(Serial.printed, upLine(stuck + 1) + "\n"), 1);
+    CHECK(logged("info/network: " + upLine(stuck + 1)));
+    CHECK_EQ(countOf(Serial.printed, "Ethernet link up after restart"), 1);
+    CHECK_EQ(countOf(Serial.printed, "to start it anew\n"), stuck + 1);
+    CHECK_EQ(countOf(Serial.printed, "staying up without it\n"), 0);
+    CHECK_EQ(gBackup[RTC_BKP_DR20], 0);
+    CHECK_EQ(gBackupWrites, 2 * (stuck + 1));
+    checkTheRules();
+  }
+
+  // A PHY that no restart brings back (the June review saw one that about four flashes in a row
+  // did not): six restarts, and the server comes to rest without the network. A power cycle
+  // starts the PHY anew: that start has its link at once, and it is no restart's.
+  reset("a PHY that no restart brings back");
+  gWorld.phyStuck = true;
+  gWorld.stuckRestarts = 1000;
+  runUntil(DAY);
+  CHECK_EQ(gStarts.size(), 7);
+  CHECK_EQ(resets(ServerReset::SOFT), 6);
+  CHECK(!gStarts.back().reset);
+  CHECK_EQ(countOf(Serial.printed, "Network link established!"), 0);
+  CHECK_EQ(countOf(Serial.printed, "Ethernet still down after restart 6 of 6 for it - staying up without it\n"), 1);
+  CHECK_EQ(gBackup[RTC_BKP_DR20], 0);
+  restartFromOutside(false);
+  runUntil(DAY + HOUR);
+  CHECK_EQ(gStarts.size(), 8);
+  CHECK_EQ(resets(ServerReset::SOFT), 6);
+  CHECK(!gStarts.back().reset);
+  CHECK_EQ(gStarts.back().begins, 1);
+  CHECK_EQ(countOf(Serial.printed, "Network link established!"), 1);
+  CHECK_EQ(countOf(Serial.printed, "Ethernet link up after restart"), 0);
+  CHECK_EQ(gBackupWrites, 2 * 6);
+  checkTheRules();
 }
 
 // The cable is pulled while the server runs, for three days. The link worked since the start, so
-// after four asks the server resets (as since v1.9.22). The start after that never has a link: it
-// restarts once more after 5 minutes, with the mark, and the third start stays up.
+// after four asks the server resets (as since v1.9.22). The starts after that never have a link:
+// six restarts, 5 minutes apart, with the mark, and the eighth start stays up.
 static void testCablePulledWhileRunning() {
   reset("cable pulled while running");
   at(10 * MINUTE, [] { setCable(false); });
   runUntil(3 * DAY);
-  CHECK_EQ(gStarts.size(), 3);
-  if (gStarts.size() != 3) return;
+  CHECK_EQ(gStarts.size(), 8);
+  if (gStarts.size() != 8) return;
   CHECK(gStarts[0].reset && gStarts[0].kind == ServerReset::SOFT);
   // Seen down within 5 s, asked again after 20 s and then every 30 s, reset at the fourth ask.
   const uint64_t firstEnd = gStarts[0].at + gStarts[0].ranMs;
@@ -812,34 +920,41 @@ static void testCablePulledWhileRunning() {
   CHECK_EQ(gStarts[0].begins, 1 + ETH_RECOVER_MAX_ATTEMPTS);
   CHECK_EQ(gStarts[0].linkLost, 1);
   CHECK(logged("warn/network: Ethernet recovery exhausted; soft reset"));
-  CHECK(gStarts[1].reset && gStarts[1].kind == ServerReset::SOFT);
-  CHECK(gStarts[1].ranMs >= ETH_NO_LINK_RESTART_MS && gStarts[1].ranMs < ETH_NO_LINK_RESTART_MS + 100);
-  CHECK(!gStarts[2].reset);
+  for (int i = 1; i <= RESTARTS; ++i) {
+    CHECK(gStarts[i].reset && gStarts[i].kind == ServerReset::SOFT);
+    CHECK(gStarts[i].ranMs >= ETH_NO_LINK_RESTART_MS && gStarts[i].ranMs < ETH_NO_LINK_RESTART_MS + 100);
+    CHECK_EQ(countOf(Serial.printed, restartLine(i) + "\n"), 1);
+  }
+  CHECK(!gStarts[7].reset);
+  // At rest 32 minutes after the pull: 2 to the reset, and six starts of 5.
+  CHECK(gStarts[7].at > 10 * MINUTE + 31 * MINUTE && gStarts[7].at < 10 * MINUTE + 33 * MINUTE);
   CHECK_EQ(gBackup[RTC_BKP_DR20], 0);
-  CHECK_EQ(resets(ServerReset::SOFT), 2);
+  CHECK_EQ(resets(ServerReset::SOFT), 7);
   CHECK_EQ(countOf(Serial.printed, "Ethernet recovery exhausted - soft reset to re-init the PHY stack\n"), 1);
-  // "goes on waiting" is said after the last ask where the server does go on: by the two starts
+  // "goes on waiting" is said after the last ask where the server does go on: by the seven starts
   // that never had a link, and not by the first, whose last ask the reset followed.
-  CHECK_EQ(countOf(Serial.printed, "Ethernet still down - the network stack goes on waiting for the link\n"), 2);
+  CHECK_EQ(countOf(Serial.printed, "Ethernet still down - the network stack goes on waiting for the link\n"), 7);
   CHECK_EQ(countOf(Serial.printed.substr(0, Serial.printed.find("Ethernet recovery exhausted")),
                    "the network stack goes on waiting for the link"), 0);
 
   at(3 * DAY + MINUTE, [] { setCable(true); });
   runUntil(3 * DAY + 10 * MINUTE);
-  CHECK_EQ(gStarts.size(), 3);
+  CHECK_EQ(gStarts.size(), 8);
   CHECK(!gStarts.back().reset);
   CHECK_EQ(countOf(Serial.printed, "Network link established!"), 2);
-  CHECK_EQ(countOf(Serial.printed, "The link is up after the server restarted itself for it.\n"), 1);
+  CHECK_EQ(countOf(Serial.printed, "Ethernet link up after restart 6 of 6 for it\n"), 1);
   CHECK(gWebServer.listening);
 
-  // The link is the third start's own now. Pulled again, it is reset for as at first, and the
-  // count begins anew: two restarts, and the server stays up.
+  // The link is the eighth start's own now. Pulled again, it is reset for as at first, and the
+  // count begins anew: seven more restarts, and the server stays up.
   at(4 * DAY, [] { setCable(false); });
   runUntil(6 * DAY);
-  CHECK_EQ(gStarts.size(), 5);
-  CHECK_EQ(resets(ServerReset::SOFT), 4);
+  CHECK_EQ(gStarts.size(), 15);
+  CHECK_EQ(resets(ServerReset::SOFT), 14);
   CHECK(!gStarts.back().reset);
   CHECK_EQ(countOf(Serial.printed, "staying up without it\n"), 2);
+  CHECK_EQ(countOf(Serial.printed, restartLine(1) + "\n"), 2);
+  CHECK_EQ(countOf(Serial.printed, restartLine(6) + "\n"), 2);
   checkTheRules();
 }
 
@@ -937,54 +1052,56 @@ static void testTheLinkComesUpInTheLastAsk() {
 }
 
 // The link is there and no DHCP server answers, at the start and for two days: to the sketch the
-// same as a cable that is out. One restart, then the server stays up, and when the DHCP server is
-// back the stack takes its lease with no call.
+// same as a cable that is out. Six restarts, then the server stays up, and when the DHCP server
+// is back the stack takes its lease with no call.
 static void testDhcpServerAway() {
   reset("DHCP server away");
   gWorld.dhcpServer = false;
   runUntil(2 * DAY);
-  CHECK_EQ(gStarts.size(), 2);
-  CHECK_EQ(resets(ServerReset::SOFT), 1);
+  CHECK_EQ(gStarts.size(), 7);
+  CHECK_EQ(resets(ServerReset::SOFT), 6);
   CHECK(!gStarts.back().reset);
   const size_t beginsBefore = gBegins.size();
   at(2 * DAY + MINUTE, [] { setDhcpServer(true); });
   runUntil(2 * DAY + 5 * MINUTE);
-  CHECK_EQ(gStarts.size(), 2);
+  CHECK_EQ(gStarts.size(), 7);
   CHECK_EQ(gBegins.size(), beginsBefore);
   CHECK_EQ(countOf(Serial.printed, "Network link established!\nLocal IP Address: 192.168.7.117\n"), 1);
   CHECK(!gStarts.back().reset);
   checkTheRules();
 }
 
-// The mark speaks of one start. A server that restarted for its link and came to rest without
-// one is flashed over USB days later, with the network back by then and the PHY bringing no link
-// up after the flash: that start is a new one, restarts once after 5 minutes, and the network is
-// there. (With a mark that stayed in its register for as long as the link was down, this server
-// would have waited for a power cycle.)
+// The mark speaks of one start. A server that restarted for its link six times and came to rest
+// without one is flashed over USB days later, with the network back by then and the PHY bringing
+// no link up after the flash: that start is a new one, restarts after 5 minutes as the first of
+// six, and the network is there. (With a mark that stayed in its register for as long as the
+// link was down, this server would have waited for a power cycle.)
 static void testAFlashAfterTheServerCameToRest() {
   reset("a flash after the server came to rest");
   gWorld.cable = false;
   runUntil(2 * DAY);
-  CHECK_EQ(gStarts.size(), 2);
-  CHECK_EQ(resets(ServerReset::SOFT), 1);
+  CHECK_EQ(gStarts.size(), 7);
+  CHECK_EQ(resets(ServerReset::SOFT), 6);
   setCable(true);
   restartFromOutside(true);
   runUntil(3 * DAY);
-  CHECK_EQ(gStarts.size(), 4);
-  if (gStarts.size() != 4) return;
-  CHECK(gStarts[1].reset && gStarts[1].kind == ServerReset::OUTSIDE);
-  CHECK(gStarts[2].reset && gStarts[2].kind == ServerReset::SOFT);
-  CHECK(gStarts[2].ranMs >= ETH_NO_LINK_RESTART_MS && gStarts[2].ranMs < ETH_NO_LINK_RESTART_MS + 100);
-  CHECK(!gStarts[3].reset);
-  CHECK_EQ(gStarts[3].begins, 1);
+  CHECK_EQ(gStarts.size(), 9);
+  if (gStarts.size() != 9) return;
+  CHECK(gStarts[6].reset && gStarts[6].kind == ServerReset::OUTSIDE);
+  CHECK(gStarts[7].reset && gStarts[7].kind == ServerReset::SOFT);
+  CHECK(gStarts[7].ranMs >= ETH_NO_LINK_RESTART_MS && gStarts[7].ranMs < ETH_NO_LINK_RESTART_MS + 100);
+  CHECK(!gStarts[8].reset);
+  CHECK_EQ(gStarts[8].begins, 1);
   CHECK_EQ(countOf(Serial.printed, "Network link established!"), 1);
-  CHECK_EQ(countOf(Serial.printed, "Ethernet has not come up since the start - restarting once to start it anew\n"), 2);
+  CHECK_EQ(countOf(Serial.printed, restartLine(1) + "\n"), 2);
+  CHECK_EQ(countOf(Serial.printed, restartLine(2) + "\n"), 1);
+  CHECK_EQ(countOf(Serial.printed, upLine(1) + "\n"), 1);
   CHECK_EQ(countOf(Serial.printed, "staying up without it\n"), 1);
   checkTheRules();
 
-  // A reset by hand two minutes into the start after the restart, with the cable still out: the
-  // mark was taken as that start started its Ethernet, so the start after the reset is a new one
-  // as well.
+  // A reset by hand two minutes into the start after the first restart, with the cable still out:
+  // the mark was taken as that start started its Ethernet, so the start after the reset is a new
+  // one as well, with six restarts of its own.
   reset("a reset by hand after the restart");
   gWorld.cable = false;
   runUntil(ETH_NO_LINK_RESTART_MS + 2 * MINUTE);
@@ -992,9 +1109,12 @@ static void testAFlashAfterTheServerCameToRest() {
   CHECK_EQ(gBackup[RTC_BKP_DR20], 0);
   restartFromOutside(false);
   runUntil(DAY);
-  CHECK_EQ(gStarts.size(), 4);
-  CHECK_EQ(resets(ServerReset::SOFT), 2);
+  CHECK_EQ(gStarts.size(), 9);
+  CHECK_EQ(resets(ServerReset::SOFT), 7);
   CHECK(!gStarts.back().reset);
+  CHECK_EQ(countOf(Serial.printed, restartLine(1) + "\n"), 2);
+  CHECK_EQ(countOf(Serial.printed, restartLine(2) + "\n"), 1);
+  CHECK_EQ(countOf(Serial.printed, restLine() + "\n"), 1);
   checkTheRules();
 
   // The same at the end of setup() of the start after the restart, before any pass of loop().
@@ -1006,16 +1126,17 @@ static void testAFlashAfterTheServerCameToRest() {
   CHECK_EQ(gBackup[RTC_BKP_DR20], 0);
   restartFromOutside(false);
   runUntil(DAY);
-  CHECK_EQ(gStarts.size(), 4);
-  CHECK_EQ(resets(ServerReset::SOFT), 2);
+  CHECK_EQ(gStarts.size(), 9);
+  CHECK_EQ(resets(ServerReset::SOFT), 7);
   CHECK(!gStarts.back().reset);
   checkTheRules();
 
   // A USB flash while the start after the restart is still starting its Ethernet, with the
   // network back by then and the PHY bringing no link up after the flash. The mark was taken
   // when that start began with its Ethernet, so the start after the flash is a new one: it
-  // restarts after 5 minutes, and the network is there. (With the mark taken at the first pass
-  // of loop(), this server would have found it then and waited for a power cycle.)
+  // restarts after 5 minutes, as the first of six, and the network is there. (With the mark taken
+  // at the first pass of loop(), the flashed server would have found it and gone on from its
+  // number, with a restart fewer to come.)
   reset("a flash during the Ethernet's start after the restart");
   gWorld.cable = false;
   at(ETH_NO_LINK_RESTART_MS + 30 * SECOND, [] {
@@ -1033,26 +1154,31 @@ static void testAFlashAfterTheServerCameToRest() {
   CHECK(gStarts[2].ranMs >= ETH_NO_LINK_RESTART_MS && gStarts[2].ranMs < ETH_NO_LINK_RESTART_MS + 100);
   CHECK(!gStarts[3].reset);
   CHECK_EQ(countOf(Serial.printed, "Network link established!"), 1);
-  CHECK_EQ(countOf(Serial.printed, "The link is up after the server restarted itself for it.\n"), 1);
+  CHECK_EQ(countOf(Serial.printed, restartLine(1) + "\n"), 2);
+  CHECK_EQ(countOf(Serial.printed, upLine(1) + "\n"), 1);
   CHECK_EQ(countOf(Serial.printed, "staying up without it\n"), 0);
   checkTheRules();
 
   // The one exception: a reset by hand in the first seconds of the start after the restart,
   // before its Ethernet is started. The mark is still in its register, and the start after the
-  // reset takes it: that start is the one that stays up. One restart by the sketch in all.
+  // reset takes it and goes on from its number: restarts 2 to 6, and the server stays up. Six
+  // restarts by the sketch in all, not seven.
   reset("a reset by hand before the Ethernet's start after the restart");
   gWorld.cable = false;
   at(ETH_NO_LINK_RESTART_MS + 2 * SECOND, [] { throw ServerReset{ServerReset::OUTSIDE}; });
   runUntil(DAY);
-  CHECK_EQ(gStarts.size(), 3);
-  if (gStarts.size() != 3) return;
+  CHECK_EQ(gStarts.size(), 8);
+  if (gStarts.size() != 8) return;
   CHECK(gStarts[1].reset && gStarts[1].kind == ServerReset::OUTSIDE);
   CHECK_EQ(gStarts[1].ranMs, 2 * SECOND);
   CHECK_EQ(gStarts[1].begins, 0);
-  CHECK_EQ(resets(ServerReset::SOFT), 1);
+  CHECK_EQ(resets(ServerReset::SOFT), 6);
   CHECK(!gStarts.back().reset);
   CHECK_EQ(gBackup[RTC_BKP_DR20], 0);
-  CHECK_EQ(gBackupWrites, 2);  // set, taken out
+  CHECK_EQ(gBackupWrites, 2 * 6);  // set and taken out, six times
+  for (int number = 1; number <= RESTARTS; ++number) {
+    CHECK_EQ(countOf(Serial.printed, restartLine(number) + "\n"), 1);
+  }
   CHECK_EQ(countOf(Serial.printed, "staying up without it\n"), 1);
   checkTheRules();
 }
@@ -1060,8 +1186,8 @@ static void testAFlashAfterTheServerCameToRest() {
 // The link's watch looks for the mark itself where the Ethernet's start has not (a setup() that
 // did not come to it): the restart for a link that never came up is not decided on without it.
 static void testTheWatchLooksForTheMark() {
-  reset("the watch looks for the mark, mark set");
-  gBackup[RTC_BKP_DR20] = ETH_RESTART_MARK_VALUE;
+  reset("the watch looks for the mark, the last restart's");
+  gBackup[RTC_BKP_DR20] = ETH_RESTART_MARK_VALUE + 6;
   hostMillis = ETH_NO_LINK_RESTART_MS;
   bool restarted = false;
   try {
@@ -1072,9 +1198,24 @@ static void testTheWatchLooksForTheMark() {
   CHECK(!restarted);
   CHECK_EQ(gBackup[RTC_BKP_DR20], 0);
   CHECK_EQ(gBackupWrites, 1);
-  CHECK_EQ(countOf(Serial.printed, "staying up without it\n"), 1);
+  CHECK_EQ(countOf(Serial.printed, "Ethernet still down after restart 6 of 6 for it - staying up without it\n"), 1);
 
-  // With no mark there the same pass restarts the server, with the mark set.
+  // The mark of an earlier restart: the same pass restarts the server, with the next number.
+  reset("the watch looks for the mark, the second restart's");
+  gBackup[RTC_BKP_DR20] = ETH_RESTART_MARK_VALUE + 2;
+  hostMillis = ETH_NO_LINK_RESTART_MS;
+  restarted = false;
+  try {
+    serviceEthernetLink(millis());
+  } catch (const ServerReset &thrown) {
+    restarted = thrown.kind == ServerReset::SOFT;
+  }
+  CHECK(restarted);
+  CHECK_EQ(gBackup[RTC_BKP_DR20], ETH_RESTART_MARK_VALUE + 3);
+  CHECK_EQ(gBackupWrites, 2);  // taken out, set
+  CHECK_EQ(countOf(Serial.printed, "Ethernet has not come up since the start - restart 3 of 6 to start it anew\n"), 1);
+
+  // With no mark there the same pass restarts the server as well: the first of the six.
   reset("the watch looks for the mark, no mark");
   hostMillis = ETH_NO_LINK_RESTART_MS;
   restarted = false;
@@ -1084,8 +1225,9 @@ static void testTheWatchLooksForTheMark() {
     restarted = thrown.kind == ServerReset::SOFT;
   }
   CHECK(restarted);
-  CHECK_EQ(gBackup[RTC_BKP_DR20], ETH_RESTART_MARK_VALUE);
+  CHECK_EQ(gBackup[RTC_BKP_DR20], ETH_RESTART_MARK_VALUE + 1);
   CHECK_EQ(gBackupWrites, 1);
+  CHECK_EQ(countOf(Serial.printed, "Ethernet has not come up since the start - restart 1 of 6 to start it anew\n"), 1);
 }
 
 // A mark that does not keep what is written (a board without such a register): the server does
@@ -1104,25 +1246,79 @@ static void testMarkThatDoesNotKeep() {
   CHECK_EQ(gStarts[0].begins, ETH_START_ATTEMPTS + 1 + ETH_RECOVER_MAX_ATTEMPTS);
   checkTheRules();
 
-  // Another value in the register is not the mark: the start is one like any other, and restarts
-  // once for its link. (The value is the mark's register's to lose: the mark goes over it.)
-  reset("another value in the mark's register");
+  // A register that stops keeping what is written after two restarts: the third is not made,
+  // and the server stays up.
+  reset("mark that stops keeping");
   gWorld.cable = false;
-  gBackup[RTC_BKP_DR20] = 0x12345678u;
+  at(12 * MINUTE, [] { gWorld.markKeeps = false; });
   runUntil(DAY);
-  CHECK_EQ(gStarts.size(), 2);
-  CHECK_EQ(resets(ServerReset::SOFT), 1);
+  CHECK_EQ(gStarts.size(), 3);
+  CHECK_EQ(resets(ServerReset::SOFT), 2);
   CHECK(!gStarts.back().reset);
+  CHECK_EQ(countOf(Serial.printed, "to start it anew\n"), 2);
+  CHECK_EQ(countOf(Serial.printed, "Ethernet has not come up since the start - no restart (its mark was not kept)\n"), 1);
   CHECK_EQ(gBackup[RTC_BKP_DR20], 0);
-  CHECK_EQ(countOf(Serial.printed, "staying up without it\n"), 1);
+  checkTheRules();
 
-  // With the network there nothing is written, and the value stays.
-  reset("another value in the mark's register, with the network");
-  gBackup[RTC_BKP_DR20] = 0x12345678u;
-  runUntil(HOUR);
-  CHECK_EQ(gStarts.size(), 1);
-  CHECK_EQ(gBackupWrites, 0);
-  CHECK_EQ(gBackup[RTC_BKP_DR20], 0x12345678u);
+  // A register that takes no write and holds something already: another value, one that ends in
+  // the first restart's number, the mark of an earlier restart, or the last restart's. What is
+  // read back after the write is not what was written, so the server does not restart, whatever
+  // the register answers. (A read-back that asked only whether something is there, or looked at
+  // a part of it, would restart this server every 5 minutes, for good.) The mark of the last
+  // restart is read as that: the server stays up, and writes nothing more.
+  const uint32_t held[] = {0x12345678u, 0x12345601u, ETH_RESTART_MARK_VALUE + 2, ETH_RESTART_MARK_VALUE + 6};
+  for (uint32_t value : held) {
+    const bool lastOne = value == ETH_RESTART_MARK_VALUE + 6;
+    const bool aMark = value - (value & 0xFFu) == ETH_RESTART_MARK_VALUE;
+    reset("a register that takes no write and holds a value");
+    gWorld.cable = false;
+    gWorld.markKeeps = false;
+    gBackup[RTC_BKP_DR20] = value;
+    runUntil(DAY);
+    CHECK_EQ(gStarts.size(), 1);
+    CHECK_EQ(resets(ServerReset::SOFT), 0);
+    CHECK_EQ(gBackup[RTC_BKP_DR20], value);
+    CHECK_EQ(countOf(Serial.printed, "to start it anew\n"), 0);
+    CHECK_EQ(countOf(Serial.printed, "Ethernet has not come up since the start - no restart (its mark was not kept)\n"),
+             lastOne ? 0 : 1);
+    CHECK_EQ(countOf(Serial.printed, restLine() + "\n"), lastOne ? 1 : 0);
+    // A mark found is tried to be taken out, and one that is to be set is written once.
+    CHECK_EQ(gBackupWrites, (aMark ? 1 : 0) + (lastOne ? 0 : 1));
+    checkTheRules(false);
+  }
+
+  // Another value in the register is not the mark: the start is one like any other, with six
+  // restarts for its link before it. (The value is the mark's register's to lose: the first
+  // restart's mark goes over it.) So with a restart's number and nothing else, or with another
+  // upper part; and with a value that is close to a mark and is none that this build writes:
+  // the mark's upper part alone, with a number past the last restart's, with the highest
+  // number, and another word in letters, "NOLK" (an early build of this change wrote it as
+  // its mark, with no number).
+  const uint32_t others[] = {0x12345678u, 3u, 0x12345603u, ETH_RESTART_MARK_VALUE,
+                             ETH_RESTART_MARK_VALUE + 7, ETH_RESTART_MARK_VALUE + 0xFF, 0x4E4F4C4Bu};
+  for (uint32_t other : others) {
+    reset("another value in the mark's register");
+    gWorld.cable = false;
+    gBackup[RTC_BKP_DR20] = other;
+    runUntil(DAY);
+    CHECK_EQ(gStarts.size(), 7);
+    CHECK_EQ(resets(ServerReset::SOFT), 6);
+    CHECK(!gStarts.back().reset);
+    CHECK_EQ(gBackup[RTC_BKP_DR20], 0);
+    CHECK_EQ(countOf(Serial.printed, restartLine(1) + "\n"), 1);
+    CHECK_EQ(countOf(Serial.printed, "staying up without it\n"), 1);
+    checkTheRules(false);
+
+    // With the network there nothing is written, and the value stays.
+    reset("another value in the mark's register, with the network");
+    gBackup[RTC_BKP_DR20] = other;
+    runUntil(HOUR);
+    CHECK_EQ(gStarts.size(), 1);
+    CHECK_EQ(gBackupWrites, 0);
+    CHECK_EQ(gBackup[RTC_BKP_DR20], other);
+    CHECK_EQ(countOf(Serial.printed, "Ethernet link up after restart"), 0);
+    checkTheRules(false);
+  }
 }
 
 // The interface's hardware start fails at first. Twice: setup()'s third try makes the interface.
@@ -1225,8 +1421,8 @@ static void testTheWaitKicks() {
 }
 
 // The server's clock wraps after 49.7 days. A server whose link was down all that time (the start
-// after its one restart) does nothing new at the wrap, and the link still comes up when the cable
-// is back. A link that drops right after the wrap is asked about four times and reset for, a
+// after the last of its restarts) does nothing new at the wrap, and the link still comes up when
+// the cable is back. A link that drops right after the wrap is asked about four times and reset for, a
 // little later than at any other time: the grace time counts from the wrap as from a start.
 static void testTheClockWraps() {
   reset("the clock wraps with the link down");
@@ -1234,14 +1430,15 @@ static void testTheClockWraps() {
   gPassMs = [] { return 1000UL; };
   const uint64_t wrap = 4294967296ULL;
   runUntil(wrap + DAY);
-  CHECK_EQ(gStarts.size(), 2);
-  CHECK_EQ(resets(ServerReset::SOFT), 1);
+  CHECK_EQ(gStarts.size(), 7);
+  CHECK_EQ(resets(ServerReset::SOFT), 6);
   CHECK(!gStarts.back().reset);
-  CHECK_EQ(gBegins.size(), 2 * (ETH_START_ATTEMPTS + 1 + ETH_RECOVER_MAX_ATTEMPTS));
+  CHECK_EQ(gBegins.size(), 7 * (ETH_START_ATTEMPTS + 1 + ETH_RECOVER_MAX_ATTEMPTS));
+  CHECK_EQ(countOf(Serial.printed, "staying up without it\n"), 1);
   at(wrap + DAY + MINUTE, [] { setCable(true); });
   runUntil(wrap + DAY + 5 * MINUTE);
   CHECK_EQ(countOf(Serial.printed, "Network link established!"), 1);
-  CHECK_EQ(gStarts.size(), 2);
+  CHECK_EQ(gStarts.size(), 7);
   checkTheRules();
 
   reset("the link drops right after the wrap");
@@ -1285,12 +1482,13 @@ static void testTheClockWraps() {
 
 // A walk through what a network and a person can do, by a fixed pseudo-random sequence: the cable
 // goes and comes, the DHCP server goes and comes, the server is reset by hand or flashed (which
-// can leave the PHY stuck for the start after it), at any moment, setup() included, and loop()'s
-// passes take from 10 ms to 20 s. Whatever happens: the rules of checkTheRules(), no more than
-// four asks for one time down, and no more restarts by the sketch than what happened allows: the
-// reset for a link that worked needs the link to have come up in that start, and the restart for
-// a link that never came up needs a start that does not follow such a restart, which is the
-// first one, one after a reset for a link that worked, or one after a restart from outside.
+// can leave the PHY stuck for the start after it, and through some of the server's own restarts),
+// at any moment, setup() included, and loop()'s passes take from 10 ms to 20 s. Whatever happens:
+// the rules of checkTheRules(), no more than four asks for one time down, and no more restarts by
+// the sketch than what happened allows: the reset for a link that worked needs the link to have
+// come up in that start, and the restarts for a link that never came up are six in a row at the
+// most, numbered as they come, beginning with 1 after a link or after anything else that
+// restarted the server.
 static uint32_t gSeed = 1;
 static uint32_t nextRandom() {
   gSeed = gSeed * 1664525u + 1013904223u;
@@ -1305,6 +1503,7 @@ static void testAWalk() {
     gWorld.cable = nextRandom() % 4 != 0;
     gWorld.dhcpServer = nextRandom() % 6 != 0;
     gWorld.phyStuck = nextRandom() % 3 == 0;
+    gWorld.stuckRestarts = static_cast<int>(nextRandom() % 9);  // 0 to 8: some outlast the six
     gWorld.beginTakesMs = static_cast<unsigned long>(nextRandom() % 3) * 15;  // 0, 15 or 30 ms
     gPassMs = [] {
       const uint32_t kind = nextRandom() % 10;
@@ -1329,35 +1528,56 @@ static void testAWalk() {
         at(when, [there] { setDhcpServer(there); });
       } else {
         const bool stuck = nextRandom() % 2 == 0;
-        at(when, [stuck] {
+        const int through = static_cast<int>(nextRandom() % 9);
+        at(when, [stuck, through] {
           gWorld.phyStuck = stuck;
+          gWorld.stuckRestarts = through;
           throw ServerReset{ServerReset::OUTSIDE};
         });
       }
     }
     runUntil(end);
     checkTheRules();
-    // The sketch's restarts: at most two for each time it saw the link come up (the reset for a
-    // link that worked, and the restart of the start after it), one for the start of it all, and
-    // one for each restart from outside.
+    // The sketch's restarts: at most seven for each time it saw the link come up (the reset for
+    // a link that worked, and the six restarts of the starts after it), six for the start of it
+    // all, and six for each restart from outside.
     const size_t established = countOf(Serial.printed, "Network link established!");
     CHECK(static_cast<size_t>(resets(ServerReset::SOFT)) <=
-          2 * established + 1 + static_cast<size_t>(resets(ServerReset::OUTSIDE)));
+          (1 + RESTARTS) * established + RESTARTS * (1 + static_cast<size_t>(resets(ServerReset::OUTSIDE))));
+    int inARow = 0;  // starts, one after the other, that the sketch restarted for a link that never came up
     for (size_t i = 0; i < gStarts.size(); ++i) {
       const Start &start = gStarts[i];
       // setup()'s tries, and four asks for each time down that loop() saw (one of them from the
       // start, where the link was down from the first look).
       CHECK(start.begins <= ETH_START_ATTEMPTS + 1 + ETH_RECOVER_MAX_ATTEMPTS * (1 + start.linkLost));
-      if (!start.reset || start.kind != ServerReset::SOFT) continue;
-      // The sketch restarts no start before the grace time,
-      CHECK(start.ranMs > ETH_RECOVER_BOOT_GRACE_MS);
-      // and a start that its restart for the link began is not restarted for a link that never
-      // came up: it ends by the sketch only where it lost a link of its own.
-      const bool neverLinked = start.linkLost == 0;
-      if (i > 0 && neverLinked) {
-        const Start &last = gStarts[i - 1];
-        CHECK(!(last.reset && last.kind == ServerReset::SOFT && last.linkLost == 0));
+      // A start that the sketch ended without a link of its own lost is one that it restarted
+      // for a link that never came up: six of those in a row at the most.
+      const bool bySketch = start.reset && start.kind == ServerReset::SOFT;
+      inARow = (bySketch && start.linkLost == 0) ? inARow + 1 : 0;
+      CHECK(inARow <= RESTARTS);
+      // The sketch restarts no start before the grace time.
+      if (bySketch) CHECK(start.ranMs > ETH_RECOVER_BOOT_GRACE_MS);
+    }
+    // The restarts' numbers as told, in their order: after a link that came up the next is the
+    // first, and otherwise it is the first or the one after the last told (a restart from
+    // outside begins the count anew, but for the one exception).
+    const std::string restartHead = "Ethernet has not come up since the start - restart ";
+    const std::string upHead = "Network link established!";
+    int told = 0;
+    for (size_t from = 0;;) {
+      const size_t restartAt = Serial.printed.find(restartHead, from);
+      const size_t upAt = Serial.printed.find(upHead, from);
+      if (restartAt == std::string::npos) break;
+      if (upAt < restartAt) {
+        told = 0;
+        from = upAt + 1;
+        continue;
       }
+      const int number = std::atoi(Serial.printed.c_str() + restartAt + restartHead.size());
+      CHECK(number == 1 || number == told + 1);
+      CHECK(number >= 1 && number <= RESTARTS);
+      told = number;
+      from = restartAt + 1;
     }
     if (gFailures != 0) {
       std::printf("  (a walk: seed %u)\n", static_cast<unsigned>(seed));
