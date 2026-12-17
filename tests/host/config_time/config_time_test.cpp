@@ -507,6 +507,10 @@ static ClientMetadata *findClientMetadata(const char *) { return nullptr; }
 enum ServerStoreId : uint8_t { STORE_CLIENT_CONFIGS = 4, STORE_CALIBRATION = 5 };
 __attribute__((unused)) static bool storeUsable(uint8_t) { return true; }
 __attribute__((unused)) static void handleChargerReport(const char *, const char *, JsonDocument &) {}
+// #348's panel estimates: cacheClientConfigFromBuffer() hands each config it caches to them
+// (notePanelEstimateConfig(), which clears a client's estimate when its number of panels
+// changes). None are kept here.
+__attribute__((unused)) static void notePanelEstimateConfig(const char *, JsonVariantConst) {}
 
 // The Notecard, as sendConfigViaNotecard() uses it: a note.add to command.qo is a config note
 // that goes out, as its body's JSON (JParse()) and the fields added to it.

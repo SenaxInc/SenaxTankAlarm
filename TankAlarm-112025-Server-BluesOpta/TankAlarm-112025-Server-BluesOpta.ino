@@ -165,6 +165,13 @@
 #define PANEL_DAYS_PATH "/panel_days.ndjson"
 #endif
 
+// Each client's panel estimate (PanelClient::estimate, panelday::Estimate): a head line with the
+// time of the save, then a line for each client (panelday::writeEstimateLine()). See
+// savePanelEstimatesIfDue().
+#ifndef PANEL_ESTIMATES_PATH
+#define PANEL_ESTIMATES_PATH "/panel_estimates.ndjson"
+#endif
+
 #ifndef CLIENT_METADATA_CACHE_PATH
 #define CLIENT_METADATA_CACHE_PATH "/client_metadata.json"
 #endif
@@ -712,13 +719,16 @@ static uint8_t gClientMetadataCount = 0;
 // client, and is not part of the client metadata: what the file holds is taken up at a start
 // whatever the metadata cache then holds, so a start at which that cache was not read, or did
 // not hold a new client yet, loses no panel's days.
-// On the Opta an entry takes 732 bytes, 616 of them its 14 days with their profiles and the site's
-// use (44 bytes a day), and the table of MAX_CLIENT_METADATA (20) entries 14,640 bytes; before
-// the profiles an entry took 240 bytes (12 bytes a day) and the table 4,800. What waits for the
-// file (gPanelWaiting) takes 4,004 bytes, 2,724 before.
+// On the Opta an entry takes 752 bytes, 616 of them its 14 days with their profiles and the site's
+// use (44 bytes a day) and 20 its panel's estimate, and the table of MAX_CLIENT_METADATA (20)
+// entries 15,040 bytes; before the profiles an entry took 240 bytes (12 bytes a day) and the table
+// 4,800. What waits for the file (gPanelWaiting) takes 4,004 bytes, 2,724 before.
 struct PanelClient {
   char clientUid[48];
   panelday::ClientPanel panel;  // zeroed, it holds nothing
+  // Its panel's estimate where no figure is entered, never read by what the server tells
+  // (panelday::foldPanel()). Kept in PANEL_ESTIMATES_PATH, not with the panel's days.
+  panelday::Estimate estimate;
   // When the alert emails that the panel owes were last tried, or one of them was found to wait for
   // the client's next day (sendOwedPanelAlerts()), by millis(): retryOwedPanelAlerts() tries them
   // again no sooner than PANEL_ALERT_RETRY_MS after that. 0 for no try since the start, so that the
@@ -1543,6 +1553,7 @@ static const char *const kOneStepSaveFiles[] = {
   "/fs/history/hot_tier.json",
   "/fs" FTP_BACKUP_MARKER_PATH,
   "/fs" PANEL_DAYS_PATH,  // at each client's daily report and panel alarm note
+  "/fs" PANEL_ESTIMATES_PATH,  // once a day while clients report (savePanelEstimatesIfDue())
   nullptr
 };
 
@@ -1784,6 +1795,34 @@ static unsigned long gPanelDaysLoadMillis = 0;  // when it was last tried
 // holds, and the table lacks them: no panel of a full table gives way to a day that ends by
 // this time (UTC seconds; 0 when none was dropped). In RAM only. See settlePanelDays().
 static uint32_t gPanelDaysLackUntil = 0;
+// The file of panel estimates (PANEL_ESTIMATES_PATH). See savePanelEstimatesIfDue() and
+// loadPanelEstimates(), which mirror the panel days' and use their two constants.
+static bool gPanelEstimatesDirty = false;         // a record changed since the last write that worked
+static bool gPanelEstimatesFailed = false;        // the last write failed: try again, whatever the time
+static bool gPanelEstimatesSaveSoon = false;      // a removal, a restore or a change of the number
+                                                  // of panels asks for a write soon
+static bool gPanelEstimatesTaken = false;         // the file was read, found absent or given up
+static bool gPanelEstimatesRestored = false;      // a restore wrote the file (performFtpRestoreDetailed())
+static uint8_t gPanelEstimatesLoadTries = 0;      // tries so far that could not read the file whole
+static unsigned long gPanelEstimatesLoadMillis = 0;  // when it was last tried
+static unsigned long gPanelEstimatesTryMillis = 0;   // when it was last written or tried
+static uint32_t gPanelEstimatesFileT = 0;         // the head time of the file on flash, UTC seconds; 0: none
+static bool gPanelEstimateInputsRefused = false;  // a client's settings could not be read (no memory,
+                                                  // or the saved ones unread) ...
+static unsigned long gPanelEstimateInputsRefusedMillis = 0;  // ... at this time
+// Clients removed while the file of panel estimates is still to be taken up (removePanelClient()):
+// the file is not written before then, and it may hold a line of such a client. The read that takes
+// it up drops those lines (readPanelEstimates()), whatever the table holds of the client by then (an
+// entry that a daily report made since the removal, or one made for its settings where they were
+// unread at the removal, which removeClientData() then cannot remove, and read since), and the write
+// that follows leaves them out. Emptied once the file is settled (settlePanelEstimates()): from then
+// on a removal takes its client's line out at the next write. With more removals than it holds, the
+// oldest gives way (said on the serial line and in the server log), and its client's line can come
+// back as before. In RAM only: a restart in between forgets it, and the read after the restart drops
+// the line only of a client with neither an entry nor settings.
+static const uint8_t PANEL_ESTIMATES_GONE_MAX = MAX_CLIENT_METADATA;
+static char gPanelEstimatesGone[PANEL_ESTIMATES_GONE_MAX][panelday::CLIENT_ID_MAX + 1];
+static uint8_t gPanelEstimatesGoneCount = 0;
 // An alert email about a panel goes out from loop(), once the daily report that owes it is handled
 // (notePanelDay()). One that was not sent (the Notecard did not take it, the contacts file did not
 // open or read or does not parse, memory ran short, or the server has no device UID yet for its
@@ -1822,10 +1861,10 @@ static inline void posix_log_error(const char *op, const char *path) { tankalarm
 // to prevent data loss on power failure during save operations. Routed through
 // serverWriteFileAtomic() so writes are counted in /api/system-status.
 static bool posix_write_file(const char *path, const char *data, size_t len) {
-  // saveSensorRegistry(), saveClientMetadataCache() and savePanelDays() save here. Their
-  // files are of kOneStepSaveFiles: after their first save they are rewritten in one step,
-  // which keeps the old contents through a power failure just as the write to a .tmp and
-  // rename does.
+  // saveSensorRegistry(), saveClientMetadataCache(), savePanelDays() and savePanelEstimates()
+  // save here. Their files are of kOneStepSaveFiles: after their first save they are rewritten
+  // in one step, which keeps the old contents through a power failure just as the write to a
+  // .tmp and rename does.
   const bool ok = serverWriteFileAtomic(path, data, len);
   if (ok) flashNoteRamImageSaved(path);
   return ok;
@@ -1890,9 +1929,10 @@ static bool posix_no_such_file(const char *path, int openErrno) {
 //    metadata, hot tier): the load is tried TANKALARM_STORED_LOAD_ATTEMPTS
 //    times at the start. A file that is still unread is moved aside to
 //    <name>.unread by the first save, which starts a new file. While it cannot
-//    be moved, nothing is saved. The panel days are of this kind too, with
-//    tries of their own: PANEL_DAYS_LOAD_TRIES, PANEL_DAYS_RETRY_MS apart,
-//    with no save in between (loadPanelDays()).
+//    be moved, nothing is saved. The panel days and the panel estimates are of
+//    this kind too, with tries of their own: PANEL_DAYS_LOAD_TRIES,
+//    PANEL_DAYS_RETRY_MS apart, with no save in between (loadPanelDays(),
+//    loadPanelEstimates()).
 //  - What a person set (contacts, client configurations, calibration data,
 //    history settings): nothing is saved while the file is unread. The load is
 //    tried again once a minute, and a person's request is answered with 503
@@ -1914,6 +1954,7 @@ enum ServerStoreId : uint8_t {
   STORE_CALIBRATION,
   STORE_CONTACTS,
   STORE_PANEL_DAYS,
+  STORE_PANEL_ESTIMATES,
   STORE_COUNT
 };
 
@@ -1932,7 +1973,8 @@ static const ServerStoreDef kServerStores[STORE_COUNT] = {
   { "/fs" CLIENT_CONFIG_CACHE_PATH,   "client configurations", 0UL,     false },
   { "/fs/calibration_data.txt",       "calibration data",      0UL,     false },
   { "/fs" CONTACTS_CONFIG_PATH,       "contacts",              32768UL, false },
-  { "/fs" PANEL_DAYS_PATH,            "panel days",            0UL,     true  }
+  { "/fs" PANEL_DAYS_PATH,            "panel days",            0UL,     true  },
+  { "/fs" PANEL_ESTIMATES_PATH,       "panel estimates",       0UL,     true  }
 };
 
 // What each file's load found (TANKALARM_STORED_NONE until it has run).
@@ -3275,8 +3317,8 @@ if(els.refreshSelectedBtn)els.refreshSelectedBtn.addEventListener('click',()=>{i
 </script></body></html>)HTML";
 
 static const char SITE_CONFIG_HTML[] PROGMEM = R"HTML(<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Site Configuration - TankAlarm</title><link rel="stylesheet" href="/style.css"><style>.site-title{font-size:1.5rem;font-weight:700;margin:0;}.site-subtitle{color:var(--muted);font-size:0.9rem;margin-top:4px;}.client-grid{display:grid;gap:16px;margin-top:16px;}.client-card{background:var(--card-bg);border:1px solid var(--card-border);border-radius:8px;padding:16px;}.client-card.has-alarm{border-left:4px solid var(--danger);}.client-header{display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:12px;}.client-name{font-weight:600;font-size:1.05rem;}.client-uid{font-family:monospace;font-size:0.8rem;color:var(--muted);margin-top:2px;}.sensor-list{display:grid;gap:8px;}.sensor-row{display:flex;justify-content:space-between;align-items:center;padding:8px 12px;background:var(--bg);border-radius:6px;font-size:0.9rem;}.sensor-row.alarm{background:rgba(220,38,38,0.08);}.sensor-level{font-weight:600;font-size:1.1rem;}.sensor-status{font-size:0.85rem;}.uid-table{width:100%;border-collapse:collapse;margin-top:12px;font-size:0.9rem;}.uid-table th,.uid-table td{padding:8px 12px;text-align:left;border-bottom:1px solid var(--card-border);}.uid-table th{font-weight:600;color:var(--muted);font-size:0.8rem;text-transform:uppercase;}.uid-table td code{font-size:0.85rem;cursor:pointer;}.uid-table td code:hover{color:var(--accent);}.copy-toast{position:fixed;bottom:20px;left:50%;transform:translateX(-50%);background:#10b981;color:#fff;padding:8px 16px;border-radius:6px;font-size:0.85rem;opacity:0;transition:opacity 0.3s;pointer-events:none;}.copy-toast.show{opacity:1;}</style></head><body data-theme="light"><header><div class="bar"><div class="brand">TankAlarm</div><div class="header-actions"><button class="pause-btn" id="pauseBtn" aria-label="Resume data flow" style="display:none">Unpause</button><a class="pill secondary" href="/">Dashboard</a><a class="pill" href="/client-console">Client Console</a><a class="pill secondary" href="/historical">History</a><a class="pill secondary" href="/contacts">Contacts</a><a class="pill secondary" href="/server-settings">Server Settings</a><button class="pill secondary" onclick="fetch('/api/logout',{method:'POST'}).finally(()=>{localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login'})">Logout</button></div></div></header><main><div class="card"><div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px;"><div><h1 class="site-title" id="siteTitle">Loading...</h1><p class="site-subtitle" id="siteSubtitle"></p></div><div style="display:flex;gap:8px;flex-wrap:wrap;"><button id="addClientBtn" class="pill">+ Add Client</button><button id="backBtn" class="pill secondary" onclick="window.location.href='/client-console'">Back to Console</button></div></div></div><div class="card"><h2 style="margin-top:0;">Client Devices</h2><div id="clientGrid" class="client-grid"><div class="empty-state">Loading site data...</div></div></div><div class="card"><h2 style="margin-top:0;">Client UID Quick Reference</h2><p style="color:var(--muted);font-size:0.9rem;margin-bottom:8px;">Click any UID to copy it. Use these UIDs for relay target configuration.</p><table class="uid-table"><thead><tr><th>Device Label</th><th>Client UID</th><th>Sensors</th><th>Firmware</th><th>Status</th></tr></thead><tbody id="uidTableBody"></tbody></table></div></main><div id="toast"></div><div class="copy-toast" id="copyToast">UID copied to clipboard</div>)HTML" R"HTML(<script>(async ()=>{const token=localStorage.getItem('tankalarm_token');const _s=localStorage.getItem('tankalarm_session');if(!token||!_s){window.location.href='/login?redirect='+encodeURIComponent(window.location.pathname);return;}const _F=window.fetch;window.fetch=function(u,o){if(!o)o={};if(!o.headers)o.headers={};if(o.headers instanceof Headers)o.headers.set('X-Session',_s);else o.headers['X-Session']=_s;return _F.call(window,u,o).then(function(r){if(r.status===401){localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login?reason=expired';}return r;});};async function _ckSess(){const sid=localStorage.getItem('tankalarm_session');if(!sid){window.location.href='/login?reason=expired';return;}try{const r=await fetch('/api/session/check');const d=await r.json();if(!d.valid){localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login?reason=expired';}}catch(e){}}document.addEventListener('visibilitychange',()=>{if(!document.hidden)_ckSess();});setInterval(_ckSess,30000);function escapeHtml(s){if(!s)return'';return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#039;');}function otaBadge(c){if(!c||!c.otaState||c.otaState==='ok')return '';var col=c.otaState==='pending'?'#f59e0b':'#dc2626';var tgt=c.expectedFw?'&rarr;v'+escapeHtml(c.expectedFw):'';return ' <span title="'+escapeHtml(c.otaDetail||'')+'" style="background:'+col+';color:#fff;padding:1px 5px;border-radius:3px;font-size:0.7rem;white-space:nowrap;">OTA '+escapeHtml(c.otaState)+tgt+'</span>';}
-function panelBadge(c){if(!c||!c.pan)return '';var p=c.pan;var now=Date.now()/1000;var dayOld=p.day!==undefined&&now-p.day>172800;var hrs=function(m){return (m/60).toFixed(1)+' h';};var fig=p.v===undefined||dayOld?'':' In its last day it read '+p.v.toFixed(1)+' V at most and gave '+p.w.toFixed(1)+' W at best.';var usual=p.usual?' '+hrs(p.usual)+' of sun a day is usual for it.':'';var said=p.txt?' '+p.txt.charAt(0).toUpperCase()+p.txt.slice(1)+'.':'';var useS=p.vd&64?'':p.use?' The site uses about '+p.use+' Wh a day'+(p.bk!==undefined?', so the battery\'s usable charge lasts about '+p.bk.toFixed(1)+' days.':'.'):p.bah&&!(p.vd&32)?' The site\'s use is not measured: that takes the TankAlarm on the charger\'s LOAD output, with readings on 3 days of the last week.':'';var best=p.pk===undefined||!p.lbl||(p.vd&1)&&p.txt?'':' At its best it gave '+p.pk.toFixed(1)+' W for half an hour, against its rated '+p.lbl+' W.';var look=p.st==='weak'?'looks weak':p.st==='small'?'looks too small':p.st==='shade'?'looks shaded':'';var bat=p.st==='bigBattery'?['Battery: too big for the panel',' The battery looks too big for the solar panel.']:p.st==='margin'?['Panel: barely keeps up',' The solar panel barely keeps up with the site\'s use.']:p.st==='backup'?[p.bk!==undefined?'Battery: only '+p.bk.toFixed(1)+' days of backup':'Battery: little backup',' The battery holds few days of the site\'s use.']:null;var m;if(p.st==='noSun')m=['Panel: NO STEADY SUN '+p.h+' h','var(--danger)','No steady sun on the solar panel for '+p.h+' hours of readings.'+fig];else if(p.st==='darkDay')m=[p.sun>0?'Panel: '+p.sun+' min sun last day':'Panel: no sun last day','var(--danger)','Under half an hour of sun on the solar panel in its last day'+(p.sun>0?': '+p.sun+' min.':'.')+fig];else if(p.st==='drop')m=['Panel: dropping out','var(--warn)','The solar panel shows sun for much less of the day than is usual for it'+(p.sun===undefined?'.':': '+hrs(p.sun)+' in its last day.')+usual+said+useS+best+fig];else if(look)m=['Panel: '+look,'var(--warn)',(said||' The solar panel '+look+'.').slice(1)+useS+best+fig];else if(bat)m=[bat[0],'var(--warn)',(said||bat[1]).slice(1)+useS+best+fig];else if(p.st==='ok'&&p.sun===undefined)m=['Panel: not judged','var(--muted)','Readings covered under 20 hours of the last day of the solar panel, too little to judge it.'+said+useS+best+fig];else if(p.st==='ok')m=['Panel OK','var(--ok)','Sun on the solar panel for '+hrs(p.sun)+' in its last day.'+usual+said+useS+best+fig];else return '';if(p.at&&now-p.at>172800)m=['Panel: no recent day','var(--muted)','Nothing heard of the solar panel since '+formatEpoch(p.at)+'. Before that: '+m[0]+'.'];else if(dayOld&&p.st!=='noSun')m=['Panel: no recent day','var(--muted)','No daily report has brought a day of the solar panel since '+formatEpoch(p.day)+'. Before that: '+m[0]+'.'];var open=panelOpen.has(c.uid);return ' <button type="button" class="panel-badge" data-uid="'+escapeHtml(c.uid)+'" aria-expanded="'+open+'" style="font:inherit;font-size:0.7rem;color:'+m[1]+';background:none;border:1px solid '+m[1]+';border-radius:3px;margin:0 0 0 8px;padding:1px 6px;white-space:nowrap;transform:none;box-shadow:none;">'+escapeHtml(m[0])+' <span aria-hidden="true">'+(open?'&#9652;':'&#9662;')+'</span></button><div'+(open?'':' hidden')+' style="flex-basis:100%;font-size:0.8rem;font-weight:400;color:var(--muted);margin-top:2px;">'+escapeHtml(m[2])+'</div>';}var panelOpen=new Set();document.addEventListener('click',function(e){var b=e.target&&e.target.closest?e.target.closest('.panel-badge'):null;if(!b)return;var open=b.getAttribute('aria-expanded')!=='true';b.setAttribute('aria-expanded',String(open));var g=b.querySelector('span');if(g)g.innerHTML=open?'&#9652;':'&#9662;';if(b.nextElementSibling)b.nextElementSibling.hidden=!open;if(open)panelOpen.add(b.dataset.uid);else panelOpen.delete(b.dataset.uid);});
-function solarBadge(c){if(!c||!c.sol)return '';var s=c.sol;var color,label,tooltip='';if(!s.init){color='var(--danger)';label='RS-485 init FAIL';tooltip='Modbus library failed to initialize at boot. Check serial log.';}else if(s.ok&&s.last){color='#10b981';label='RS-485 OK';tooltip='Comm healthy. '+(s.spv?'Setpoints verified.':'Setpoints not yet read.')+(s.ever?' Link has succeeded since boot.':'');}else if(s.ok&&!s.last){color='#f59e0b';label='RS-485 last poll FAIL';tooltip='Last single poll failed but 5-poll smoothing still up. '+(s.err?'Err='+s.err:'')+(s.resMs?' ('+s.resMs+'ms)':'');}else{color='var(--danger)';if(!s.ever){label='RS-485 NEVER OK';tooltip='No successful poll since boot. '+(s.spv?'':'Setpoints not read. ')+(s.err?'Err='+s.err:'')+(s.maddr?' reg=0x'+s.maddr.toString(16):'');}else{label='RS-485 DOWN'+(s.lastOkS?' '+s.lastOkS+'s':'');tooltip='Link down. '+(s.err?'Err='+s.err:'')+(s.resMs?' ('+s.resMs+'ms)':'')+(s.impl?' [value implausible]':'');}}return ' <span title="'+escapeHtml(tooltip)+'" style="font-size:0.7rem;color:'+color+';margin-left:8px;padding:1px 6px;border:1px solid '+color+';border-radius:3px;white-space:nowrap;">'+escapeHtml(label)+'</span>';}async function expectUpdate(uid){const v=prompt('Expected firmware version for this client (leave blank to use the server build):');if(v===null)return;try{const r=await fetch('/api/ota/expect',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({client:uid,version:(v||'').trim()})});const t=await r.text();showToast(t||(r.ok?'Expectation set':'Failed'),!r.ok);if(r.ok)setTimeout(loadSiteData,500);}catch(e){showToast('Request failed',true);}}function formatNumber(v){return(typeof v==='number'&&isFinite(v))?v.toFixed(1):'--';}function formatEpoch(e){if(!e)return'--';const d=new Date(e*1000);if(isNaN(d.getTime()))return'--';return d.toLocaleString(undefined,{year:'numeric',month:'numeric',day:'numeric',hour:'numeric',minute:'2-digit',hour12:true});}function getQueryParam(n){return new URLSearchParams(window.location.search).get(n)||'';}const siteName=getQueryParam('site');if(!siteName){document.getElementById('siteTitle').textContent='No site specified';document.getElementById('clientGrid').innerHTML='<div class="empty-state">Use ?site=SiteName in the URL or navigate from the Client Console.</div>';return;}document.getElementById('siteTitle').textContent=siteName;document.title=siteName+' - Site Configuration';document.getElementById('addClientBtn').addEventListener('click',()=>{window.location.href='/config-generator?site='+encodeURIComponent(siteName);});function showToast(msg,isErr){const t=document.getElementById('toast');t.textContent=msg;t.style.background=isErr?'#dc2626':'#0284c7';t.classList.add('show');setTimeout(()=>t.classList.remove('show'),2500);}function copyUid(uid){navigator.clipboard.writeText(uid).then(()=>{const ct=document.getElementById('copyToast');ct.classList.add('show');setTimeout(()=>ct.classList.remove('show'),1500);}).catch(()=>{showToast('Copy failed',true);});}window.copyUid=copyUid;)HTML" R"HTML(async function loadSiteData(){try{const r=await fetch('/api/clients?summary=1');if(!r.ok)throw new Error('Failed to fetch');const raw=await r.json();const srv=raw.srv||{};const allClients=(raw.cs||[]).map(c=>({uid:c.c||'',site:c.s||'Unknown Site',label:c.n||'',sensorIndex:c.k||'',alarm:!!c.a,alarmType:c.at||'',lastUpdate:c.u||0,monitors:c.cm,heard:c.lh||0,currentValue:c.l,sensorMa:c.ma,vinVoltage:c.v,vinVoltageEpoch:c.ve,firmwareVersion:c.fv||'',otaState:c.os||'',expectedFw:c.efv||'',otaDetail:c.od||'',sol:c.sol||null,pan:c.pan||null,sensorCount:c.tc||0,sensors:(c.ts||[]).map(t=>({label:t.n||'',sensorIndex:t.k||'',userNumber:t.un||0,currentValue:t.l,alarm:!!t.a,alarmType:t.at||'',lastUpdate:t.u||0,sensorType:t.st||'',objectType:t.ot||'',measurementUnit:t.mu||'',contents:t.ct||'',change24h:t.d,fault:t.flt||'',sensorMa:t.ma}))}));const siteClients=allClients.filter(c=>c.site===siteName);const uniqueMap=new Map();siteClients.forEach(c=>{if(!uniqueMap.has(c.uid)){uniqueMap.set(c.uid,{uid:c.uid,monitors:c.monitors,heard:c.heard,label:c.label,alarm:false,vinVoltage:c.vinVoltage,vinVoltageEpoch:c.vinVoltageEpoch,firmwareVersion:c.firmwareVersion,otaState:c.otaState,expectedFw:c.expectedFw,otaDetail:c.otaDetail,sol:c.sol||null,pan:c.pan||null,sensors:[]});}const entry=uniqueMap.get(c.uid);if(c.sensors&&c.sensors.length){c.sensors.forEach(t=>entry.sensors.push(t));}else if(c.lastUpdate){entry.sensors.push({label:c.label||'',sensorIndex:c.sensorIndex,currentValue:c.currentValue,alarm:c.alarm,alarmType:c.alarmType,lastUpdate:c.lastUpdate,objectType:'',measurementUnit:'',contents:''});}if(c.alarm)entry.alarm=true;entry.sensors.forEach(t=>{if(t.alarm)entry.alarm=true;});});const clients=Array.from(uniqueMap.values());document.getElementById('siteSubtitle').textContent=clients.length+' client device'+(clients.length===1?'':'s')+' at this site';renderClients(clients);renderUidTable(clients);}catch(e){console.error(e);document.getElementById('clientGrid').innerHTML='<div class="empty-state">Error loading site data.</div>';}}function objectTypeLabel(ot){const map={tank:'Tank',gas:'Gas Monitor',engine:'Engine',pump:'Pump',flow:'Flow Meter'};return map[ot]||'Sensor';}function sensorDisplayName(t){const ot=t.objectType||'';const lbl=t.label||objectTypeLabel(ot);return lbl+(t.userNumber?' #'+t.userNumber:'');}function unitLabel(mu,ot){const abr={inches:'in',psi:'psi',rpm:'rpm',gpm:'gpm'};if(mu){const k=mu.toLowerCase();return abr[k]||mu;}if(ot==='gas')return'psi';if(ot==='rpm')return'rpm';if(ot==='flow')return'gpm';return'in';}function noMonitorsHeard(c){return!c.sensors.length&&c.monitors===0&&c.heard>0;}function renderClients(clients){const grid=document.getElementById('clientGrid');grid.innerHTML='';if(!clients.length){grid.innerHTML='<div class="empty-state">No client devices found at this site.</div>';return;})HTML" R"HTML(clients.forEach(client=>{const card=document.createElement('div');card.className='client-card'+(client.alarm?' has-alarm':'');let tanksHtml='';client.sensors.forEach(t=>{const alarmClass=t.alarm?' alarm':'';const statusHtml=t.alarm?`<span class="sensor-status" style="color:var(--danger);font-weight:600;">ALARM: ${escapeHtml(t.alarmType)}</span>`:'<span class="sensor-status status-ok">Normal</span>';const mu=unitLabel(t.measurementUnit,t.objectType);const changeHtml=(typeof t.change24h==='number')?`<span style="font-size:0.8rem;color:var(--muted);">${t.change24h>=0?'+':''}${t.change24h.toFixed(1)} ${mu}/24h</span>`:'';const contentsHtml=t.contents?`<span style="font-size:0.8rem;color:var(--muted);margin-left:6px;">(${escapeHtml(t.contents)})</span>`:'';tanksHtml+=`<div class="sensor-row${alarmClass}"><div><strong>${escapeHtml(sensorDisplayName(t))}</strong>${contentsHtml} ${changeHtml}</div><div style="text-align:right;">${t.fault?`<span class="sensor-level" style="color:var(--danger);">FAULT</span> <small style="color:var(--danger);">${escapeHtml(t.fault)}</small>`:`<span class="sensor-level">${t.sensorType==='digital'?(t.currentValue>0.5?'ON':'OFF'):formatNumber(t.currentValue)}</span> <small style="color:var(--muted)">${t.sensorType==='digital'?'':mu}</small>${(typeof t.sensorMa==='number'&&t.sensorMa>0)?`<div style="font-size:0.75rem;color:var(--muted);">${t.sensorMa.toFixed(2)} mA</div>`:''}`}<div style="font-size:0.8rem;color:var(--muted);">${formatEpoch(t.lastUpdate)}</div></div></div>`;});if(!client.sensors.length){tanksHtml=noMonitorsHeard(client)?`<div class="sensor-row"><div><strong>No monitors</strong></div><div style="font-size:0.8rem;color:var(--muted);">Last heard ${formatEpoch(client.heard)}</div></div>`:'<div class="sensor-row"><div style="color:var(--muted);">Awaiting first report</div></div>';}const voltageHtml=(typeof client.vinVoltage==='number'&&client.vinVoltage>=6.0)?`<span style="font-size:0.85rem;color:var(--muted);">VIN: ${client.vinVoltage.toFixed(2)}V</span>`:'';const versionHtml=client.firmwareVersion?`<span style="font-size:0.75rem;color:var(--muted);margin-left:8px;background:var(--chip);padding:2px 6px;text-transform:lowercase;font-weight:600;">v${escapeHtml(client.firmwareVersion)}</span>`:'';card.innerHTML=`<div class="client-header"><div><div class="client-name" style="display:flex;align-items:center;flex-wrap:wrap;">${escapeHtml(client.label||'Client Device')}${versionHtml}${otaBadge(client)}${solarBadge(client)}${panelBadge(client)}</div><div class="client-uid">${escapeHtml(client.uid)}</div>${voltageHtml}</div><div style="display:flex;gap:6px;"><button class="pill secondary sc-edit" data-uid="${escapeHtml(client.uid)}" style="font-size:0.8rem;padding:4px 12px;">Edit Config</button><button class="pill secondary sc-expect" data-uid="${escapeHtml(client.uid)}" style="font-size:0.8rem;padding:4px 12px;">Expect Update</button><button class="pill secondary sc-remove" data-uid="${escapeHtml(client.uid)}" style="font-size:0.8rem;padding:4px 12px;color:var(--danger);border-color:var(--danger);">Remove Client</button></div></div><div class="sensor-list">${tanksHtml}</div>`;grid.appendChild(card);});}async function deleteClient(uid){if(!confirm('Remove client '+uid+' and all its sensor data? This action cannot be undone.'))return;try{const res=await fetch('/api/client',{method:'DELETE',headers:{'Content-Type':'application/json'},body:JSON.stringify({client:uid})});if(!res.ok){throw new Error(await res.text()||'Delete failed');}showToast('Client removed successfully');loadSiteData();}catch(err){showToast(err.message||'Failed to remove client',true);}}document.addEventListener('click',e=>{const el=e.target.closest('.sc-edit,.sc-expect,.sc-remove,.sc-uid');if(!el)return;const uid=el.dataset.uid||'';if(el.classList.contains('sc-edit'))window.location.href='/config-generator?uid='+encodeURIComponent(uid);else if(el.classList.contains('sc-expect'))expectUpdate(uid);else if(el.classList.contains('sc-remove'))deleteClient(uid);else copyUid(uid);});function renderUidTable(clients){const tbody=document.getElementById('uidTableBody');tbody.innerHTML='';if(!clients.length){tbody.innerHTML='<tr><td colspan="5" style="text-align:center;color:var(--muted);">No clients at this site.</td></tr>';return;}clients.forEach(client=>{const tr=document.createElement('tr');const hasAlarm=client.sensors.some(t=>t.alarm);const statusHtml=hasAlarm?'<span style="color:var(--danger);font-weight:600;">ALARM</span>':client.sensors.length?'<span class="status-ok">Normal</span>':'<span style="color:var(--muted);">'+(noMonitorsHeard(client)?'No monitors':'Awaiting first report')+'</span>';tr.innerHTML=`<td>${escapeHtml(client.label||'Client Device')}</td><td><code class="sc-uid" data-uid="${escapeHtml(client.uid)}" title="Click to copy">${escapeHtml(client.uid)}</code></td><td>${client.sensors.length}</td><td>${escapeHtml(client.firmwareVersion?'v'+client.firmwareVersion:'--')}${otaBadge(client)}</td><td>${statusHtml}</td>`;tbody.appendChild(tr);});}loadSiteData();setInterval(loadSiteData,30000);})();</script></body></html>)HTML";
+function panelBadge(c){if(!c||!c.pan)return '';var p=c.pan;var now=Date.now()/1000;var dayOld=p.day!==undefined&&now-p.day>172800;var hrs=function(m){return (m/60).toFixed(1)+' h';};var fig=p.v===undefined||dayOld?'':' In its last day it read '+p.v.toFixed(1)+' V at most and gave '+p.w.toFixed(1)+' W at best.';var usual=p.usual?' '+hrs(p.usual)+' of sun a day is usual for it.':'';var said=p.txt?' '+p.txt.charAt(0).toUpperCase()+p.txt.slice(1)+'.':'';var useS=p.vd&64?'':p.use?' The site uses about '+p.use+' Wh a day'+(p.bk!==undefined?', so the battery\'s usable charge lasts about '+p.bk.toFixed(1)+' days.':'.'):p.bah&&!(p.vd&32)?' The site\'s use is not measured: that takes the TankAlarm on the charger\'s LOAD output, with readings on 3 days of the last week.':'';var best=p.pk===undefined||!p.lbl||(p.vd&1)&&p.txt?'':' At its best it gave '+p.pk.toFixed(1)+' W for half an hour, against its rated '+p.lbl+' W.';var look=p.st==='weak'?'looks weak':p.st==='small'?'looks too small':p.st==='shade'?'looks shaded':'';var bat=p.st==='bigBattery'?['Battery: too big for the panel',' The battery looks too big for the solar panel.']:p.st==='margin'?['Panel: barely keeps up',' The solar panel barely keeps up with the site\'s use.']:p.st==='backup'?[p.bk!==undefined?'Battery: only '+p.bk.toFixed(1)+' days of backup':'Battery: little backup',' The battery holds few days of the site\'s use.']:null;var m;if(p.st==='noSun')m=['Panel: NO STEADY SUN '+p.h+' h','var(--danger)','No steady sun on the solar panel for '+p.h+' hours of readings.'+fig];else if(p.st==='darkDay')m=[p.sun>0?'Panel: '+p.sun+' min sun last day':'Panel: no sun last day','var(--danger)','Under half an hour of sun on the solar panel in its last day'+(p.sun>0?': '+p.sun+' min.':'.')+fig];else if(p.st==='drop')m=['Panel: dropping out','var(--warn)','The solar panel shows sun for much less of the day than is usual for it'+(p.sun===undefined?'.':': '+hrs(p.sun)+' in its last day.')+usual+said+useS+best+fig];else if(look)m=['Panel: '+look,'var(--warn)',(said||' The solar panel '+look+'.').slice(1)+useS+best+fig];else if(bat)m=[bat[0],'var(--warn)',(said||bat[1]).slice(1)+useS+best+fig];else if(p.st==='ok'&&p.sun===undefined)m=['Panel: not judged','var(--muted)','Readings covered under 20 hours of the last day of the solar panel, too little to judge it.'+said+useS+best+fig];else if(p.st==='ok')m=['Panel OK','var(--ok)','Sun on the solar panel for '+hrs(p.sun)+' in its last day.'+usual+said+useS+best+fig];else return '';if(p.at&&now-p.at>172800)m=['Panel: no recent day','var(--muted)','Nothing heard of the solar panel since '+formatEpoch(p.at)+'. Before that: '+m[0]+'.'];else if(dayOld&&p.st!=='noSun')m=['Panel: no recent day','var(--muted)','No daily report has brought a day of the solar panel since '+formatEpoch(p.day)+'. Before that: '+m[0]+'.'];var est=c.pe,ew='';if(est){if(est.p)ew+=' Estimated from '+est.p[2]+' clear days: about '+Math.round(est.p[0]/10)+' W went into the battery for half an hour at its best'+(est.p[1]>0?' (about '+(est.p[1]/10).toFixed(1)+' A)':'')+'. This is not the panel\'s rated power: enter the rated power printed on the panel.';else if(est.wp==='f')ew+=' Its power is not estimated: the battery fills before the panel\'s best hours.';else if(est.wp==='n')ew+=' Its power is not estimated yet: that takes 3 clear days on which the battery takes all the panel gives.';if(est.o)ew+=' Estimated from '+est.o[1]+' days the battery filled: the panel\'s open-circuit voltage is about '+Math.round(est.o[0]/10)+' V.';else if(est.wo==='n')ew+=' Its open-circuit voltage is not estimated yet: that takes 3 days on which the battery fills.';m[2]+=ew;}var open=panelOpen.has(c.uid);return ' <button type="button" class="panel-badge" data-uid="'+escapeHtml(c.uid)+'" aria-expanded="'+open+'" style="font:inherit;font-size:0.7rem;color:'+m[1]+';background:none;border:1px solid '+m[1]+';border-radius:3px;margin:0 0 0 8px;padding:1px 6px;white-space:nowrap;transform:none;box-shadow:none;">'+escapeHtml(m[0])+' <span aria-hidden="true">'+(open?'&#9652;':'&#9662;')+'</span></button><div'+(open?'':' hidden')+' style="flex-basis:100%;font-size:0.8rem;font-weight:400;color:var(--muted);margin-top:2px;">'+escapeHtml(m[2])+'</div>';}var panelOpen=new Set();document.addEventListener('click',function(e){var b=e.target&&e.target.closest?e.target.closest('.panel-badge'):null;if(!b)return;var open=b.getAttribute('aria-expanded')!=='true';b.setAttribute('aria-expanded',String(open));var g=b.querySelector('span');if(g)g.innerHTML=open?'&#9652;':'&#9662;';if(b.nextElementSibling)b.nextElementSibling.hidden=!open;if(open)panelOpen.add(b.dataset.uid);else panelOpen.delete(b.dataset.uid);});
+function solarBadge(c){if(!c||!c.sol)return '';var s=c.sol;var color,label,tooltip='';if(!s.init){color='var(--danger)';label='RS-485 init FAIL';tooltip='Modbus library failed to initialize at boot. Check serial log.';}else if(s.ok&&s.last){color='#10b981';label='RS-485 OK';tooltip='Comm healthy. '+(s.spv?'Setpoints verified.':'Setpoints not yet read.')+(s.ever?' Link has succeeded since boot.':'');}else if(s.ok&&!s.last){color='#f59e0b';label='RS-485 last poll FAIL';tooltip='Last single poll failed but 5-poll smoothing still up. '+(s.err?'Err='+s.err:'')+(s.resMs?' ('+s.resMs+'ms)':'');}else{color='var(--danger)';if(!s.ever){label='RS-485 NEVER OK';tooltip='No successful poll since boot. '+(s.spv?'':'Setpoints not read. ')+(s.err?'Err='+s.err:'')+(s.maddr?' reg=0x'+s.maddr.toString(16):'');}else{label='RS-485 DOWN'+(s.lastOkS?' '+s.lastOkS+'s':'');tooltip='Link down. '+(s.err?'Err='+s.err:'')+(s.resMs?' ('+s.resMs+'ms)':'')+(s.impl?' [value implausible]':'');}}return ' <span title="'+escapeHtml(tooltip)+'" style="font-size:0.7rem;color:'+color+';margin-left:8px;padding:1px 6px;border:1px solid '+color+';border-radius:3px;white-space:nowrap;">'+escapeHtml(label)+'</span>';}async function expectUpdate(uid){const v=prompt('Expected firmware version for this client (leave blank to use the server build):');if(v===null)return;try{const r=await fetch('/api/ota/expect',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({client:uid,version:(v||'').trim()})});const t=await r.text();showToast(t||(r.ok?'Expectation set':'Failed'),!r.ok);if(r.ok)setTimeout(loadSiteData,500);}catch(e){showToast('Request failed',true);}}function formatNumber(v){return(typeof v==='number'&&isFinite(v))?v.toFixed(1):'--';}function formatEpoch(e){if(!e)return'--';const d=new Date(e*1000);if(isNaN(d.getTime()))return'--';return d.toLocaleString(undefined,{year:'numeric',month:'numeric',day:'numeric',hour:'numeric',minute:'2-digit',hour12:true});}function getQueryParam(n){return new URLSearchParams(window.location.search).get(n)||'';}const siteName=getQueryParam('site');if(!siteName){document.getElementById('siteTitle').textContent='No site specified';document.getElementById('clientGrid').innerHTML='<div class="empty-state">Use ?site=SiteName in the URL or navigate from the Client Console.</div>';return;}document.getElementById('siteTitle').textContent=siteName;document.title=siteName+' - Site Configuration';document.getElementById('addClientBtn').addEventListener('click',()=>{window.location.href='/config-generator?site='+encodeURIComponent(siteName);});function showToast(msg,isErr){const t=document.getElementById('toast');t.textContent=msg;t.style.background=isErr?'#dc2626':'#0284c7';t.classList.add('show');setTimeout(()=>t.classList.remove('show'),2500);}function copyUid(uid){navigator.clipboard.writeText(uid).then(()=>{const ct=document.getElementById('copyToast');ct.classList.add('show');setTimeout(()=>ct.classList.remove('show'),1500);}).catch(()=>{showToast('Copy failed',true);});}window.copyUid=copyUid;)HTML" R"HTML(async function loadSiteData(){try{const r=await fetch('/api/clients?summary=1');if(!r.ok)throw new Error('Failed to fetch');const raw=await r.json();const srv=raw.srv||{};const allClients=(raw.cs||[]).map(c=>({uid:c.c||'',site:c.s||'Unknown Site',label:c.n||'',sensorIndex:c.k||'',alarm:!!c.a,alarmType:c.at||'',lastUpdate:c.u||0,monitors:c.cm,heard:c.lh||0,currentValue:c.l,sensorMa:c.ma,vinVoltage:c.v,vinVoltageEpoch:c.ve,firmwareVersion:c.fv||'',otaState:c.os||'',expectedFw:c.efv||'',otaDetail:c.od||'',sol:c.sol||null,pan:c.pan||null,pe:c.pe||null,sensorCount:c.tc||0,sensors:(c.ts||[]).map(t=>({label:t.n||'',sensorIndex:t.k||'',userNumber:t.un||0,currentValue:t.l,alarm:!!t.a,alarmType:t.at||'',lastUpdate:t.u||0,sensorType:t.st||'',objectType:t.ot||'',measurementUnit:t.mu||'',contents:t.ct||'',change24h:t.d,fault:t.flt||'',sensorMa:t.ma}))}));const siteClients=allClients.filter(c=>c.site===siteName);const uniqueMap=new Map();siteClients.forEach(c=>{if(!uniqueMap.has(c.uid)){uniqueMap.set(c.uid,{uid:c.uid,monitors:c.monitors,heard:c.heard,label:c.label,alarm:false,vinVoltage:c.vinVoltage,vinVoltageEpoch:c.vinVoltageEpoch,firmwareVersion:c.firmwareVersion,otaState:c.otaState,expectedFw:c.expectedFw,otaDetail:c.otaDetail,sol:c.sol||null,pan:c.pan||null,pe:c.pe||null,sensors:[]});}const entry=uniqueMap.get(c.uid);if(c.sensors&&c.sensors.length){c.sensors.forEach(t=>entry.sensors.push(t));}else if(c.lastUpdate){entry.sensors.push({label:c.label||'',sensorIndex:c.sensorIndex,currentValue:c.currentValue,alarm:c.alarm,alarmType:c.alarmType,lastUpdate:c.lastUpdate,objectType:'',measurementUnit:'',contents:''});}if(c.alarm)entry.alarm=true;entry.sensors.forEach(t=>{if(t.alarm)entry.alarm=true;});});const clients=Array.from(uniqueMap.values());document.getElementById('siteSubtitle').textContent=clients.length+' client device'+(clients.length===1?'':'s')+' at this site';renderClients(clients);renderUidTable(clients);}catch(e){console.error(e);document.getElementById('clientGrid').innerHTML='<div class="empty-state">Error loading site data.</div>';}}function objectTypeLabel(ot){const map={tank:'Tank',gas:'Gas Monitor',engine:'Engine',pump:'Pump',flow:'Flow Meter'};return map[ot]||'Sensor';}function sensorDisplayName(t){const ot=t.objectType||'';const lbl=t.label||objectTypeLabel(ot);return lbl+(t.userNumber?' #'+t.userNumber:'');}function unitLabel(mu,ot){const abr={inches:'in',psi:'psi',rpm:'rpm',gpm:'gpm'};if(mu){const k=mu.toLowerCase();return abr[k]||mu;}if(ot==='gas')return'psi';if(ot==='rpm')return'rpm';if(ot==='flow')return'gpm';return'in';}function noMonitorsHeard(c){return!c.sensors.length&&c.monitors===0&&c.heard>0;}function renderClients(clients){const grid=document.getElementById('clientGrid');grid.innerHTML='';if(!clients.length){grid.innerHTML='<div class="empty-state">No client devices found at this site.</div>';return;})HTML" R"HTML(clients.forEach(client=>{const card=document.createElement('div');card.className='client-card'+(client.alarm?' has-alarm':'');let tanksHtml='';client.sensors.forEach(t=>{const alarmClass=t.alarm?' alarm':'';const statusHtml=t.alarm?`<span class="sensor-status" style="color:var(--danger);font-weight:600;">ALARM: ${escapeHtml(t.alarmType)}</span>`:'<span class="sensor-status status-ok">Normal</span>';const mu=unitLabel(t.measurementUnit,t.objectType);const changeHtml=(typeof t.change24h==='number')?`<span style="font-size:0.8rem;color:var(--muted);">${t.change24h>=0?'+':''}${t.change24h.toFixed(1)} ${mu}/24h</span>`:'';const contentsHtml=t.contents?`<span style="font-size:0.8rem;color:var(--muted);margin-left:6px;">(${escapeHtml(t.contents)})</span>`:'';tanksHtml+=`<div class="sensor-row${alarmClass}"><div><strong>${escapeHtml(sensorDisplayName(t))}</strong>${contentsHtml} ${changeHtml}</div><div style="text-align:right;">${t.fault?`<span class="sensor-level" style="color:var(--danger);">FAULT</span> <small style="color:var(--danger);">${escapeHtml(t.fault)}</small>`:`<span class="sensor-level">${t.sensorType==='digital'?(t.currentValue>0.5?'ON':'OFF'):formatNumber(t.currentValue)}</span> <small style="color:var(--muted)">${t.sensorType==='digital'?'':mu}</small>${(typeof t.sensorMa==='number'&&t.sensorMa>0)?`<div style="font-size:0.75rem;color:var(--muted);">${t.sensorMa.toFixed(2)} mA</div>`:''}`}<div style="font-size:0.8rem;color:var(--muted);">${formatEpoch(t.lastUpdate)}</div></div></div>`;});if(!client.sensors.length){tanksHtml=noMonitorsHeard(client)?`<div class="sensor-row"><div><strong>No monitors</strong></div><div style="font-size:0.8rem;color:var(--muted);">Last heard ${formatEpoch(client.heard)}</div></div>`:'<div class="sensor-row"><div style="color:var(--muted);">Awaiting first report</div></div>';}const voltageHtml=(typeof client.vinVoltage==='number'&&client.vinVoltage>=6.0)?`<span style="font-size:0.85rem;color:var(--muted);">VIN: ${client.vinVoltage.toFixed(2)}V</span>`:'';const versionHtml=client.firmwareVersion?`<span style="font-size:0.75rem;color:var(--muted);margin-left:8px;background:var(--chip);padding:2px 6px;text-transform:lowercase;font-weight:600;">v${escapeHtml(client.firmwareVersion)}</span>`:'';card.innerHTML=`<div class="client-header"><div><div class="client-name" style="display:flex;align-items:center;flex-wrap:wrap;">${escapeHtml(client.label||'Client Device')}${versionHtml}${otaBadge(client)}${solarBadge(client)}${panelBadge(client)}</div><div class="client-uid">${escapeHtml(client.uid)}</div>${voltageHtml}</div><div style="display:flex;gap:6px;"><button class="pill secondary sc-edit" data-uid="${escapeHtml(client.uid)}" style="font-size:0.8rem;padding:4px 12px;">Edit Config</button><button class="pill secondary sc-expect" data-uid="${escapeHtml(client.uid)}" style="font-size:0.8rem;padding:4px 12px;">Expect Update</button><button class="pill secondary sc-remove" data-uid="${escapeHtml(client.uid)}" style="font-size:0.8rem;padding:4px 12px;color:var(--danger);border-color:var(--danger);">Remove Client</button></div></div><div class="sensor-list">${tanksHtml}</div>`;grid.appendChild(card);});}async function deleteClient(uid){if(!confirm('Remove client '+uid+' and all its sensor data? This action cannot be undone.'))return;try{const res=await fetch('/api/client',{method:'DELETE',headers:{'Content-Type':'application/json'},body:JSON.stringify({client:uid})});if(!res.ok){throw new Error(await res.text()||'Delete failed');}showToast('Client removed successfully');loadSiteData();}catch(err){showToast(err.message||'Failed to remove client',true);}}document.addEventListener('click',e=>{const el=e.target.closest('.sc-edit,.sc-expect,.sc-remove,.sc-uid');if(!el)return;const uid=el.dataset.uid||'';if(el.classList.contains('sc-edit'))window.location.href='/config-generator?uid='+encodeURIComponent(uid);else if(el.classList.contains('sc-expect'))expectUpdate(uid);else if(el.classList.contains('sc-remove'))deleteClient(uid);else copyUid(uid);});function renderUidTable(clients){const tbody=document.getElementById('uidTableBody');tbody.innerHTML='';if(!clients.length){tbody.innerHTML='<tr><td colspan="5" style="text-align:center;color:var(--muted);">No clients at this site.</td></tr>';return;}clients.forEach(client=>{const tr=document.createElement('tr');const hasAlarm=client.sensors.some(t=>t.alarm);const statusHtml=hasAlarm?'<span style="color:var(--danger);font-weight:600;">ALARM</span>':client.sensors.length?'<span class="status-ok">Normal</span>':'<span style="color:var(--muted);">'+(noMonitorsHeard(client)?'No monitors':'Awaiting first report')+'</span>';tr.innerHTML=`<td>${escapeHtml(client.label||'Client Device')}</td><td><code class="sc-uid" data-uid="${escapeHtml(client.uid)}" title="Click to copy">${escapeHtml(client.uid)}</code></td><td>${client.sensors.length}</td><td>${escapeHtml(client.firmwareVersion?'v'+client.firmwareVersion:'--')}${otaBadge(client)}</td><td>${statusHtml}</td>`;tbody.appendChild(tr);});}loadSiteData();setInterval(loadSiteData,30000);})();</script></body></html>)HTML";
 
 static void initializeStorage();
 static void ensureConfigLoaded();
@@ -3442,10 +3484,25 @@ static PanelClient *findPanelClient(const char *clientUid);
 static PanelClient *findOrCreatePanelClient(const char *clientUid, uint32_t heardAt,
                                             const panelday::ClientPanel *fromFile = nullptr);
 static bool removePanelClient(const char *clientUid);
+static bool panelEstimateGone(const char *clientUid);
+static void notePanelEstimateGone(const char *clientUid);
 static void holdPanelArrival(const panelday::Arrival &arrival);
 static PanelClient *takePanelArrival(const panelday::Arrival &arrival);
 static uint8_t sendOwedPanelAlerts(PanelClient &client, uint8_t fromKind, uint8_t toKind, uint8_t *refused);
 static void retryOwedPanelAlerts();
+static void unlinkPanelClient(uint8_t at);
+static void foldPanelEstimates(PanelClient &held);
+static bool notePanelEstimateInputs(PanelClient &held);
+static void notePanelEstimateInputsDue();
+static void notePanelEstimateConfig(const char *clientUid, JsonVariantConst config);
+static void addPanelEstimateStatus(JsonObject clientObj, const char *clientUid);
+static bool savePanelEstimates(uint32_t savedAt);
+static void savePanelEstimatesIfDue(bool force);
+static TankAlarmStored readPanelEstimates();
+static void settlePanelEstimates();
+static void loadPanelEstimates();
+static void retryPanelEstimatesLoad();
+static void takeUpRestoredPanelEstimates();
 static bool savePanelDays();
 static void savePanelDaysIfDirty(bool force);
 static TankAlarmStored readPanelDays();
@@ -5388,6 +5445,7 @@ void setup() {
       Serial.println(F("FTP restore on boot completed"));
       ensureConfigLoaded();
       loadClientConfigSnapshots();
+      takeUpRestoredPanelEstimates();
       loadCalibrationData();
       scheduleNextDailyEmail();
       if (gConfig.viewerEnabled) {
@@ -5822,6 +5880,14 @@ void loop() {
   // not sent, and those that days which waited owe
   retryOwedPanelAlerts();
 
+  // The panel estimates: their file when it could not be read whole when the panel days were
+  // taken up, the settings of the estimates not read since the start or a restore (and then the
+  // days that waited for them), and the file's write (once a day by the file's own time, or
+  // after a write that failed, a removal, a restore or a change of the number of panels)
+  retryPanelEstimatesLoad();
+  notePanelEstimateInputsDue();
+  savePanelEstimatesIfDue(false);
+
   if (gConfigDirty) {
     // A save that failed is tried again after FLASH_SAVE_RETRY_MS, not at every pass (or
     // at the next pass once a save from elsewhere has worked: flashConfigSaveWorked())
@@ -5908,6 +5974,7 @@ static void recoverOrphanedTmpFiles() {
     "/fs/history/hot_tier.json",
     "/fs/archived_clients.json",
     "/fs" PANEL_DAYS_PATH,
+    "/fs" PANEL_ESTIMATES_PATH,
     nullptr
   };
 
@@ -6629,8 +6696,17 @@ static const BackupFileEntry kBackupFiles[] = {
   { "/calibration_data.txt", "calibration_data.txt", false },
   { SENSOR_REGISTRY_PATH, "sensor_registry.json", false },
   { CLIENT_METADATA_CACHE_PATH, "client_metadata.json", false },
+  { PANEL_ESTIMATES_PATH, "panel_estimates.ndjson", false },
   { "/history_settings.json", "history_settings.json", true }
 };
+
+// The file of panel estimates restores whole into the restore's buffer (char contents[2048] in
+// performFtpRestoreDetailed(): plain FTP takes up to 2,047 bytes, FTPS up to 2,046), for
+// MAX_CLIENT_METADATA clients at the widest figures with Notecard device ids ("dev:" and 15
+// digits): 23 + 20 x 100 = 2,023 bytes. Ids of 20 characters fit too (2,043). With longer ids that
+// file alone can fail to restore, and the restore goes on with the others.
+static_assert(panelday::ESTIMATE_HEAD_MAX + MAX_CLIENT_METADATA * (panelday::ESTIMATE_LINE_FIXED + 19U) <= 2046U,
+              "the file of panel estimates must fit the FTP restore's buffer");
 
 static bool prepareLocalBackupFilesForFtp(FtpResult &result) {
 #ifndef FILESYSTEM_AVAILABLE
@@ -6673,6 +6749,14 @@ static bool prepareLocalBackupFilesForFtp(FtpResult &result) {
     return false;
   }
 
+  // The panel estimates as they are now, written even when no record changed, so that every
+  // backup carries the file (a restore counts a file that the backup lacks as failed): with no
+  // record, the head alone. Not before the file is taken up (savePanelEstimatesIfDue()). A failed
+  // write leaves the file as it was, which the backup then carries, and loop() tries again.
+  if (gPanelEstimatesTaken) {
+    gPanelEstimatesDirty = true;
+  }
+  savePanelEstimatesIfDue(true);
   return true;
 #endif
 }static void buildLocalPath(const char *relativePath, char *out, size_t outSize) {
@@ -8526,6 +8610,9 @@ static FtpResult performFtpRestoreDetailed() {
       result.filesProcessed++;
       Serial.print(F("FTP restore: "));
       Serial.println(entry.localPath);
+      if (strcmp(entry.localPath, PANEL_ESTIMATES_PATH) == 0) {
+        gPanelEstimatesRestored = true;  // merged by takeUpRestoredPanelEstimates()
+      }
     } else {
       result.filesFailed++;
       result.addFailedFile(entry.remoteName);
@@ -10262,6 +10349,9 @@ static void enableDfuMode() {
     }
   }
   savePanelDaysIfDirty(true);
+  // The panel estimates, whatever their file's daily time, once that file is taken up
+  // (savePanelEstimatesIfDue()).
+  savePanelEstimatesIfDue(true);
 
 #if defined(TANKALARM_DFU_MCUBOOT)
   bool success = tankalarm_performMcubootUpdate(
@@ -12875,6 +12965,7 @@ static void handleFtpRestorePost(EthernetClient &client, const String &body) {
     // Reload in-memory views now that on-disk state changed
     ensureConfigLoaded();
     loadClientConfigSnapshots();
+    takeUpRestoredPanelEstimates();
     loadCalibrationData();
     scheduleNextDailyEmail();
     if (gConfig.viewerEnabled) {
@@ -15168,10 +15259,36 @@ static PanelClient *findOrCreatePanelClient(const char *clientUid, uint32_t hear
                                             const panelday::ClientPanel *fromFile) {
   PanelClient *found = findPanelClient(clientUid);
   if (found) {
+    if (fromFile == nullptr && panelday::empty(found->panel) && found->estimate.lastEnd != 0) {
+      // An entry that holds an estimate alone (readPanelEstimates()) takes its first day or
+      // alarm: it moves to the end of the table, where a new entry goes, so that the table's
+      // order (the file of panel days, the turn of the owed alerts) is what it is without
+      // estimates.
+      char uid[sizeof(found->clientUid)];
+      strlcpy(uid, found->clientUid, sizeof(uid));
+      const panelday::Estimate kept = found->estimate;
+      unlinkPanelClient((uint8_t)(found - gPanelClients));
+      PanelClient *moved = &gPanelClients[gPanelClientCount++];
+      memset(moved, 0, sizeof(*moved));
+      strlcpy(moved->clientUid, uid, sizeof(moved->clientUid));
+      moved->estimate = kept;
+      return moved;
+    }
     return found;
   }
   if (!isValidClientUid(clientUid)) {
     return nullptr;
+  }
+  // In a full table an entry that holds an estimate alone gives way first, without a word: the
+  // table without estimates would have had this room.
+  if (gPanelClientCount >= MAX_CLIENT_METADATA) {
+    for (uint8_t i = 0; i < gPanelClientCount; ++i) {
+      if (panelday::empty(gPanelClients[i].panel) && gPanelClients[i].estimate.lastEnd != 0) {
+        unlinkPanelClient(i);
+        gPanelEstimatesDirty = true;  // its line goes from the file at its next write
+        break;
+      }
+    }
   }
   PanelClient *slot = nullptr;
   if (gPanelClientCount < MAX_CLIENT_METADATA) {
@@ -15209,11 +15326,65 @@ static PanelClient *findOrCreatePanelClient(const char *clientUid, uint32_t hear
     if (itself) {
       return nullptr;
     }
+    if (slot->estimate.lastEnd != 0) {
+      gPanelEstimatesDirty = true;  // its estimate goes with its days, and its line at the next write
+    }
   }
   // Nothing in it yet.
   memset(slot, 0, sizeof(*slot));
   strlcpy(slot->clientUid, clientUid, sizeof(slot->clientUid));
   return slot;
+}
+
+// Takes the entry at `at` out of the table: those after it move down a place, and the turn of the
+// retries of the owed alerts with them (retryOwedPanelAlerts()).
+static void unlinkPanelClient(uint8_t at) {
+  for (uint8_t j = at; j + 1 < gPanelClientCount; ++j) {
+    memcpy(&gPanelClients[j], &gPanelClients[j + 1], sizeof(PanelClient));
+  }
+  gPanelClientCount--;
+  // The turn of the retries of the owed alerts (gPanelAlertFirst, gPanelAlertFirstKind). Where
+  // the removed client was before it, the client that the next pass begins with moved down with
+  // the rest and keeps its turn, and a turn one past the end stays so. Where the removed client
+  // held the turn, the client after it has moved into its place, and the turn, from its first
+  // email on; where it was the table's last, the turn is now one past the end.
+  if (at < gPanelAlertFirst) {
+    --gPanelAlertFirst;
+  } else if (at == gPanelAlertFirst) {
+    gPanelAlertFirstKind = 0;
+  }
+}
+
+// Whether the client was removed while the file of panel estimates is still to be taken up
+// (gPanelEstimatesGone).
+static bool panelEstimateGone(const char *clientUid) {
+  for (uint8_t i = 0; i < gPanelEstimatesGoneCount; ++i) {
+    if (strcmp(gPanelEstimatesGone[i], clientUid) == 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Notes the client as removed while the file of panel estimates is still to be taken up
+// (gPanelEstimatesGone). An id longer than a line's (panelday::CLIENT_ID_MAX) has no line.
+static void notePanelEstimateGone(const char *clientUid) {
+  if (!clientUid || clientUid[0] == '\0' || strlen(clientUid) > panelday::CLIENT_ID_MAX ||
+      panelEstimateGone(clientUid)) {
+    return;
+  }
+  if (gPanelEstimatesGoneCount >= PANEL_ESTIMATES_GONE_MAX) {
+    Serial.print(F("WARNING: Panel estimates: more clients removed than are kept while their file waits, "
+                   "this one's line may come back: "));
+    serialPrintUntrusted(gPanelEstimatesGone[0]);
+    addServerSerialLog("Panel estimates: a removed client's line may come back (too many removals while the file waits)",
+                       "warn", "panel");
+    memmove(gPanelEstimatesGone[0], gPanelEstimatesGone[1],
+            (size_t)(PANEL_ESTIMATES_GONE_MAX - 1) * sizeof(gPanelEstimatesGone[0]));
+    --gPanelEstimatesGoneCount;
+  }
+  strlcpy(gPanelEstimatesGone[gPanelEstimatesGoneCount], clientUid, sizeof(gPanelEstimatesGone[0]));
+  ++gPanelEstimatesGoneCount;
 }
 
 // A client's panel goes from the table, and from the file at its next write (the caller writes
@@ -15240,26 +15411,26 @@ static bool removePanelClient(const char *clientUid) {
     }
     return last != 0 || (found && !panelday::empty(found->panel));
   }
+  // While the file of panel estimates is still to be taken up it is not written, and it may hold a
+  // line of the client that memory has no estimate for (no day folds before then): the read that
+  // takes it up drops that line (gPanelEstimatesGone), with or without an entry here.
+  if (!gPanelEstimatesTaken) {
+    notePanelEstimateGone(clientUid);
+  }
   if (!found) {
     return false;
   }
   const bool had = !panelday::empty(found->panel);
-  const uint8_t at = (uint8_t)(found - gPanelClients);
-  for (uint8_t j = at; j + 1 < gPanelClientCount; ++j) {
-    memcpy(&gPanelClients[j], &gPanelClients[j + 1], sizeof(PanelClient));
+  const bool estimated = found->estimate.lastEnd != 0;
+  unlinkPanelClient((uint8_t)(found - gPanelClients));
+  if (estimated) {
+    gPanelEstimatesDirty = true;
+    gPanelEstimatesSaveSoon = true;  // a removal reaches the file at once, or at loop()'s next pass
   }
-  gPanelClientCount--;
-  // The turn of the retries of the owed alerts (gPanelAlertFirst, gPanelAlertFirstKind). Where
-  // the removed client was before it, the client that the next pass begins with moved down with
-  // the rest and keeps its turn, and a turn one past the end stays so. Where the removed client
-  // held the turn, the client after it has moved into its place, and the turn, from its first
-  // email on; where it was the table's last, the turn is now one past the end.
-  if (at < gPanelAlertFirst) {
-    --gPanelAlertFirst;
-  } else if (at == gPanelAlertFirst) {
-    gPanelAlertFirstKind = 0;
+  // An entry that held an estimate alone had no line in the file of panel days.
+  if (had || !estimated) {
+    gPanelDaysDirty = true;
   }
-  gPanelDaysDirty = true;
   return had;
 }
 
@@ -15496,6 +15667,7 @@ static PanelClient *takePanelArrival(const panelday::Arrival &arrival) {
     return nullptr;
   }
   gPanelReportsTaken.add(arrival.report);
+  foldPanelEstimates(*held);
   const panelday::DayMark &mark = arrival.day;
   // What the charger's LOAD output gave in the day, where the report has it: the site's use.
   char load[16] = "";
@@ -15976,7 +16148,20 @@ static void addPanelStatus(JsonObject clientObj, const char *clientUid) {
   }
 }
 
-// The badge (panelBadge() in SITE_CONFIG_HTML) writes six of the header's figures out on its own,
+// A client's panel estimate in the client list ("pe", panelday::writeEstimateStatus()), beside its
+// badge: only where "pan" is, once the file of estimates is taken up and the client's settings are
+// read (panelday::estimateSays()). Nothing told reads it.
+static void addPanelEstimateStatus(JsonObject clientObj, const char *clientUid) {
+  if (!gPanelEstimatesTaken || !clientObj["pan"].is<JsonObject>()) {
+    return;
+  }
+  const PanelClient *held = findPanelClient(clientUid);
+  if (held && panelday::estimateSays(held->estimate)) {
+    panelday::writeEstimateStatus(held->estimate, clientObj["pe"].to<JsonObject>());
+  }
+}
+
+// The badge (panelBadge() in SITE_CONFIG_HTML) writes seven of the header's figures out on its own,
 // as the page is a fixed string that gets only each panel's own values: in its words, a day without
 // sun had "under half an hour" of it (panelday::DARK_DAY_SUN_MIN), a day not judged was covered by
 // "under 20 hours" of readings (panelday::JUDGED_SEEN_MIN), the best half hour of the profiles is a
@@ -15985,21 +16170,24 @@ static void addPanelStatus(JsonObject clientObj, const char *clientUid) {
 // panelday::SMALL_WINDOW_SEC of the newest, useOf()); in its script, the badge is old once more than
 // 172800 s (48 hours) have passed without a word of the panel, and so is a badge of the newest day
 // once that day ended more than 172800 s ago, when the alarm's badge goes without that day's
-// figures (panelday::FRESH_SEC). It also reads three bits of "vd": with 1 set (a weak panel,
+// figures (panelday::FRESH_SEC). In the words of the panel estimates, a figure is estimated once
+// it rests on 3 days ("that takes 3 clear days", "that takes 3 days on which the battery fills":
+// panelday::ESTIMATE_PANEL_DAYS). It also reads three bits of "vd": with 1 set (a weak panel,
 // panelday::VERDICT_WEAK) the server's words give the best half hour against the rated power (its
 // share alone, and no "pk", where no working day gave it), and with 64 set (a battery of
 // few days of backup, panelday::VERDICT_BACKUP) they give the site's use and its days of backup
 // (and neither, and no "bk", while days cut short hold the backup alone: see addPanelStatus()),
 // and the badge does not give either again; with 32 set (a panel that barely keeps up,
 // panelday::VERDICT_MARGIN) and no "use", a week that shows nothing of the use holds it, and the
-// badge does not say that the use is not measured. This pins the nine at those values, so that a
+// badge does not say that the use is not measured. This pins the ten at those values, so that a
 // change of one of them stops the build here: change the page with it, then the values below.
 // tests/host/panel_badge holds the page to the same words and edges, and the READMEs and the routes
 // tutorial give the figures too.
 static_assert(panelday::DARK_DAY_SUN_MIN == 30 && panelday::JUDGED_SEEN_MIN == 20 * 60 &&
                   panelday::FRESH_SEC == 172800UL && panelday::SLOT_SEC == 1800UL && panelday::VERDICT_WEAK == 1 &&
                   panelday::USE_DAYS == 3 && panelday::SMALL_WINDOW_SEC == 156UL * 3600UL &&
-                  panelday::VERDICT_BACKUP == 64 && panelday::VERDICT_MARGIN == 32,
+                  panelday::VERDICT_BACKUP == 64 && panelday::VERDICT_MARGIN == 32 &&
+                  panelday::ESTIMATE_PANEL_DAYS == 3,
               "the site page's panel badge (panelBadge()) writes these figures out: change it with them");
 
 // The solar panels of the clients in the client list (sendClientDataJson()), each by
@@ -16010,7 +16198,9 @@ static_assert(panelday::DARK_DAY_SUN_MIN == 30 && panelday::JUDGED_SEEN_MIN == 2
 // Called last of all, once the list is known to be whole, because the badges must not cost the
 // list: a document that ran out of memory is answered with an error, and the dashboard and the
 // site page would then show no client at all. When the memory gives out in here, the badges are
-// all taken out again and the list goes without them.
+// all taken out again and the list goes without them. The panel estimates ("pe",
+// addPanelEstimateStatus()) follow in a second pass, once every badge is in: when the memory gives
+// out in that pass, only the estimates are taken out again, and the badges stay.
 static void addPanelsToClientList(JsonDocument &doc, JsonArray clientsArr) {
   for (JsonObject clientObj : clientsArr) {
     addPanelStatus(clientObj, clientObj["c"] | "");
@@ -16019,6 +16209,17 @@ static void addPanelsToClientList(JsonDocument &doc, JsonArray clientsArr) {
     Serial.println(F("[ERROR] No memory for the solar panel badges - client list sent without them"));
     for (JsonObject clientObj : clientsArr) {
       clientObj.remove("pan");
+    }
+    return;
+  }
+  // The panel estimates, after every badge: they must not cost the badges either.
+  for (JsonObject clientObj : clientsArr) {
+    addPanelEstimateStatus(clientObj, clientObj["c"] | "");
+  }
+  if (doc.overflowed()) {
+    Serial.println(F("[ERROR] No memory for the panel estimates - client list sent without them"));
+    for (JsonObject clientObj : clientsArr) {
+      clientObj.remove("pe");
     }
   }
 }
@@ -16272,8 +16473,17 @@ static TankAlarmStored readPanelDays() {
 // waited is taken, for the panels that owe one then, with the panel as it is then. A dropping out
 // that began and ended among the days that waited is not told, and an alert that the file still
 // owed is not sent when a day that waited ended its dropping out.
+//
+// The file of panel estimates is taken up first (loadPanelEstimates()), before what waited, so
+// that the days that waited fold onto the estimates it holds, and a removal that waited takes
+// its client's estimate with it: the client's line goes with its entry (removePanelClient()),
+// or, where the client has none, is dropped as the file is read, its settings gone
+// (readPanelEstimates()). Either asks for the file's write, which loop() makes. Where that read
+// fails, the removal marks the client, and the read that takes the file up later drops its line
+// (gPanelEstimatesGone).
 static void settlePanelDays() {
   gPanelDaysTaken = true;
+  loadPanelEstimates();
   const uint8_t waiting = gPanelWaiting.size();
   if (gPanelWaiting.dropped() > 0) {
     // What was dropped had ended by now, as far as a client's clock may be ahead
@@ -16344,6 +16554,533 @@ static void retryPanelDaysLoad() {
     return;
   }
   loadPanelDays();
+}
+
+// Folds the client's kept days into its estimate (panelday::foldPanel()): not before the file of
+// estimates is taken up (settlePanelEstimates() catches up then). A record that holds a count of
+// panels and whose settings were not read since the start or the last restore (known 0) has them
+// read first (notePanelEstimateInputs()), so that a count changed since the file was written
+// clears the record before the new panels' days fold into it. A record without a count is folded
+// without that read: no settings can clear it (panelday::estimateOtherPanels()), and nothing else
+// they give changes a fold, so loop()'s pass reads them after (notePanelEstimateInputsDue()).
+// Where the read cannot be made now (no memory, or the saved client settings unread) the record is
+// not folded: its days wait in the strip (lastEnd does not move), and loop()'s pass is paused as
+// when its own read cannot be made, and reads the settings and folds those days PANEL_DAYS_RETRY_MS
+// later, or once the saved settings read. A save of the settings in that pause
+// reads them first: with another count of panels the days that waited are passed over, as the old
+// panels' (notePanelEstimateConfig()), and with the same count they fold with the client's next
+// day.
+static void foldPanelEstimates(PanelClient &held) {
+  if (!gPanelEstimatesTaken) {
+    return;
+  }
+  if (held.estimate.known == 0 && held.estimate.count != 0 && !notePanelEstimateInputs(held)) {
+    gPanelEstimateInputsRefused = true;
+    gPanelEstimateInputsRefusedMillis = millis();
+    return;
+  }
+  if (panelday::foldPanel(held.panel.strip, &held.estimate)) {
+    gPanelEstimatesDirty = true;
+  }
+}
+
+// The client's settings for its estimate, from its config snapshot. False when they cannot be read
+// now (try again later): there was no memory, or the saved client settings are there and were not
+// read (STORE_CLIENT_CONFIGS, tried again once a minute by serviceStoredFiles()). Memory then holds
+// none of them, and a client's are not "none": taken so, the record would count as known, and a
+// count of panels that they change (a restore's whose reload of them failed) would never clear it.
+// With no snapshot, an empty one, or one that does not read as a JSON object, the record keeps what
+// it had and counts as known. Another count of panels clears the
+// record (panelday::noteEstimateInputs()), and where it has a lastEnd (a day folded, or a save of
+// another count that moved it on) that clear asks for a write soon (a save of the settings writes
+// its clear at once, notePanelEstimateConfig()); no other change asks for one before the daily
+// write. Read here, the change has no time of its own: the days after lastEnd fold into the cleared
+// record, the old panels' days among them where a save's clear did not reach the file (its writes
+// failed, or the file was still to be read).
+static bool notePanelEstimateInputs(PanelClient &held) {
+  if (gStored[STORE_CLIENT_CONFIGS] == TANKALARM_STORED_UNREAD) {
+    return false;
+  }
+  const ClientConfigSnapshot *config = findClientConfigSnapshot(held.clientUid);
+  if (!config || config->payload[0] == '\0') {
+    held.estimate.known = 1;
+    return true;
+  }
+  // Only what the estimate reads out of the whole settings (panelday::estimateInputsOf()): the
+  // panel's rated power and Voc, each entered or not, the count of panels, and the battery's
+  // nominal voltage.
+  JsonDocument filter;
+  filter["solarPanel"]["watts"] = true;
+  filter["solarPanel"]["count"] = true;
+  filter["solarPanel"]["voc"] = true;
+  filter["batteryConfig"]["nominalVoltage"] = true;
+  if (filter.overflowed()) {
+    return false;
+  }
+  JsonDocument doc;
+  const DeserializationError error =
+      deserializeJson(doc, config->payload, DeserializationOption::Filter(filter));
+  if (error == DeserializationError::NoMemory || doc.overflowed()) {
+    return false;
+  }
+  // Through the filter, JSON that is not an object reads as nothing and without an error, as in
+  // panelSettingsFor().
+  if (error != DeserializationError::Ok || !doc.is<JsonObject>()) {
+    held.estimate.known = 1;
+    return true;
+  }
+  const panelday::EstimateInputs in = panelday::estimateInputsOf(doc.as<JsonVariantConst>());
+  const bool otherPanels = panelday::estimateOtherPanels(held.estimate, in);
+  if (panelday::noteEstimateInputs(&held.estimate, in) && held.estimate.lastEnd != 0) {
+    gPanelEstimatesDirty = true;
+    if (otherPanels) {
+      gPanelEstimatesSaveSoon = true;
+    }
+  }
+  return true;
+}
+
+// From loop(): each record whose settings were not read since the start or a restore, and that
+// has a lastEnd (a day folded, or a save of another count that moved it on) or days in its strip,
+// has them read, and then its days that waited fold (foldPanelEstimates(), which takes only the
+// days after lastEnd: nothing when none waited): a record without a count of panels, whose days
+// fold before the read, one whose read at a fold found no memory, and one that no day reached since
+// a restore. A pass that cannot read a record's settings (no memory, or the saved client settings
+// unread) stops, and none follows for PANEL_DAYS_RETRY_MS after it, or after such a fold.
+static void notePanelEstimateInputsDue() {
+  if (!gPanelEstimatesTaken) {
+    return;
+  }
+  if (gPanelEstimateInputsRefused) {
+    if ((millis() - gPanelEstimateInputsRefusedMillis) < PANEL_DAYS_RETRY_MS) {
+      return;
+    }
+    gPanelEstimateInputsRefused = false;
+  }
+  for (uint8_t i = 0; i < gPanelClientCount; ++i) {
+    PanelClient &held = gPanelClients[i];
+    if (held.estimate.known != 0 || (held.estimate.lastEnd == 0 && held.panel.strip.size() == 0)) {
+      continue;
+    }
+    if (!notePanelEstimateInputs(held)) {
+      gPanelEstimateInputsRefused = true;
+      gPanelEstimateInputsRefusedMillis = millis();
+      return;
+    }
+    foldPanelEstimates(held);
+  }
+}
+
+// From cacheClientConfigFromBuffer(): a client's new settings, at once. Another count of panels
+// clears the record (panelday::estimateOtherPanels(), panelday::noteEstimateInputs()), and the days
+// that hold hours before this save are the old panels': lastEnd moves on to a day past the end of
+// the half hour that the save falls in by a clock CLOCK_AHEAD_SEC ahead of the server's
+// (currentEpoch()), the save's half hour below, as a day's profile holds the SLOTS whole half hours
+// before the one its report went out in (panelday::heldHalf()) by the client's clock, which can be
+// that much ahead of the server's while the server takes the report's time (panelday::noteTime()),
+// so that none of them folds into the new record: not one whose profile holds the half hour of the
+// save by the client's clock, which the old panels gave until the save (a day past the save itself
+// would let a report a few seconds later fold with it), not the day under way at the save,
+// whose best half hour can be the old panels', nor a day that ended before it, however late its
+// report arrives (a client that was off while its panels were changed sends the reports it held
+// when it is back), nor the days that wait in the strip (a fold that found no memory for the
+// settings, foldPanelEstimates()), to whose newest day lastEnd moves where that is later (the
+// server's clock more than a day behind the client's). A day longer than the 24 hours of its
+// profile (held over to the next report, or one whose report went out late) can end past lastEnd
+// and still hold hours before the save in its highest voltage, though not in its profile: it gives
+// no Voc and is not counted as a fill day (panelday::foldPanel()), as the day before it in the
+// strip ended before the end of the save's half hour. Where lastEnd is a day past the save's half
+// hour, the cost: it is no day's end, the day under way is not counted, and nor is the day after it
+// where that one ends less than PROFILE_APART_SEC after lastEnd (the end of the save's half hour
+// less than that before the day under way ends): it raises the figures but is not counted
+// (panelday::foldPanel()'s rule for a day close after the one before it). So the first day that the
+// new record counts is the second or the third that ends after the save, and with three harvest
+// days the page shows the power after the fourth or the fifth. While the clock is not set the
+// strip's days are all it has to go by: lastEnd moves to the strip's newest day, and the day under
+// way folds into the new record and is counted, so that the page can show the power after the third
+// day that ends after the save. Fewer panels than before can take longer: their days are judged
+// against the days read (panelday::estimateKinds()), which hold the old panels' days while the
+// strip holds them, for STRIP_DAYS reports, and they ended in the two weeks up to the newest
+// (USUAL_WINDOW_SEC: the days of a client back from longer away are judged against the days since
+// alone). Their clear days are no harvest days until then, where they give under SUNNY_PERCENT of
+// the old panels' best half hour (three panels to two), and nor are their days on which the battery
+// fills fill days where they give under FILL_PERCENT of what the old panels gave at that time of
+// day at their best (two panels to one), so the Voc can wait as long as the power. A record that
+// holds no day (none folded and none in its strip: an entry from an alarm note) keeps lastEnd 0, so
+// that the file holds no line of it: its days fold into the new record whenever their reports
+// arrive, as after a first count. Where the record then has a lastEnd the clear is written at once,
+// as a removal is, so that a restart before the daily write neither brings the old figures back nor
+// folds the old panels' later days into the new record; a write that fails is tried again soon
+// (gPanelEstimatesSaveSoon). That is a write for each change of the count, an owner's action; no
+// other change of the settings asks for one before the daily write. A client whose clock is more
+// than CLOCK_AHEAD_SEC ahead folds nothing into the record: noteTime() then takes the time that
+// the report reached Notehub in place of the client's own, and notePanelDay() keeps the day
+// without its profile, which is of the client's clock, so that the day is of no kind. (Where the
+// report waited long enough on its Notecard for the server to take the client's own time, the
+// first day that folds can hold as much time before the save as the clock is ahead by more than
+// CLOCK_AHEAD_SEC: a limit.)
+static void notePanelEstimateConfig(const char *clientUid, JsonVariantConst config) {
+  if (!gPanelEstimatesTaken) {
+    // The file is still to be read: after a start, and after a restore until the restored file is
+    // read (takeUpRestoredPanelEstimates()). Its records take the settings as they are when it is
+    // taken up: at the settle's folds where they hold a count of panels (foldPanelEstimates()),
+    // and otherwise in loop()'s pass (notePanelEstimateInputsDue()). Another count saved before
+    // then keeps no time, and is not told apart from one saved while the server was off: the days
+    // after the file's record fold into the new one, the old panels' days among them (a limit, in
+    // both cases).
+    return;
+  }
+  PanelClient *held = findPanelClient(clientUid);
+  if (!held) {
+    return;
+  }
+  const panelday::EstimateInputs in = panelday::estimateInputsOf(config);
+  const bool otherPanels = panelday::estimateOtherPanels(held->estimate, in);
+  if (otherPanels && (held->estimate.lastEnd != 0 || held->panel.strip.size() > 0)) {
+    const panelday::DayMark *newest = held->panel.strip.newest();
+    if (newest != nullptr && panelday::isTime((double)newest->end) && newest->end > held->estimate.lastEnd) {
+      held->estimate.lastEnd = newest->end;
+    }
+    const double now = currentEpoch();
+    if (panelday::isTime(now)) {
+      // The end of the half hour that the save falls in by a clock CLOCK_AHEAD_SEC ahead of the
+      // server's, then a day: a report that ends later holds no half hour that began before the
+      // save, from a client whose clock is no more ahead than that (see above). The clock's
+      // fraction of a second counts: a save at 12:50:00.5 falls in the half hour of 13:00 by such a
+      // clock, which ends at 13:30.
+      const uint32_t halfEnd =
+          (uint32_t)(ceil((now + panelday::CLOCK_AHEAD_SEC) / panelday::SLOT_SEC) * panelday::SLOT_SEC);
+      const uint32_t past = halfEnd + (uint32_t)panelday::SLOTS * panelday::SLOT_SEC;
+      if (past > held->estimate.lastEnd) {
+        held->estimate.lastEnd = past;
+      }
+    }
+  }
+  if (panelday::noteEstimateInputs(&held->estimate, in) && held->estimate.lastEnd != 0) {
+    gPanelEstimatesDirty = true;
+    if (otherPanels) {
+      gPanelEstimatesSaveSoon = true;
+      savePanelEstimatesIfDue(true);
+    }
+  }
+}
+
+// The file of panel estimates: a head with the time of the save (`savedAt`), then a line for each
+// client whose estimate has a lastEnd: a day folded, or a save of another count that moved it on
+// (panelday::writeEstimateLine()). True once the file holds them all.
+static bool savePanelEstimates(uint32_t savedAt) {
+#ifdef FILESYSTEM_AVAILABLE
+  #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
+    if (!mbedFS) {
+      return false;
+    }
+    uint8_t records = 0;
+    for (uint8_t i = 0; i < gPanelClientCount; ++i) {
+      if (gPanelClients[i].estimate.lastEnd != 0) {
+        ++records;
+      }
+    }
+    // With no record left the head is written alone: the last one was removed, and its line must
+    // go. ESTIMATE_LINE_FIXED + CLIENT_ID_MAX for each record holds its line at the widest figures
+    // with the longest id (128 bytes with the newline): with the head, for MAX_CLIENT_METADATA
+    // records 2,584 bytes, while the file is written.
+    const size_t size = panelday::ESTIMATE_HEAD_MAX +
+                        (size_t)records * (panelday::ESTIMATE_LINE_FIXED + panelday::CLIENT_ID_MAX) + 1;
+    char *buf = (char *)malloc(size);
+    if (!buf) {
+      Serial.println(F("ERROR: Cannot allocate panel estimates save buffer"));
+      return false;
+    }
+    size_t len = panelday::writeEstimateHead(savedAt, buf, size);
+    bool whole = len > 0;
+    for (uint8_t i = 0; i < gPanelClientCount; ++i) {
+      const PanelClient &held = gPanelClients[i];
+      if (held.estimate.lastEnd == 0) {
+        continue;
+      }
+      const size_t written = panelday::writeEstimateLine(held.clientUid, held.estimate, buf + len, size - len);
+      if (written == 0) {
+        Serial.print(F("ERROR: Panel estimates of "));
+        Serial.print(held.clientUid);
+        Serial.println(F(" could not be written"));
+        whole = false;
+        continue;
+      }
+      len += written;
+    }
+    // A file without a client's record would lose its history at a start: the old file stays
+    // until a write holds them all.
+    if (!whole) {
+      free(buf);
+      return false;
+    }
+    // Not over a file that is there and was not read, or is damaged: storeMaySave() moves it
+    // aside first (kServerStores), and says so when it cannot.
+    if (!storeMaySave(STORE_PANEL_ESTIMATES)) {
+      free(buf);
+      return false;
+    }
+    const bool written = posix_write_file("/fs" PANEL_ESTIMATES_PATH, buf, len);
+    free(buf);
+    if (written) {
+      gStored[STORE_PANEL_ESTIMATES] = TANKALARM_STORED_READ;  // the file is what memory holds
+    }
+    return written;
+  #endif
+#endif
+  return true;  // no file system in this build: nothing to keep them in
+}
+
+// Writes the file of panel estimates when a record changed: at once when `force` is set (removal,
+// another count of panels in a save of the settings, before a firmware update, the FTP backup, a
+// restore), and otherwise from loop() once a day by the file's own head time
+// (panelday::estimateSaveDue()), or sooner after a write that failed or when a removal, a restore
+// or a change of the number of panels asked for one (gPanelEstimatesSaveSoon), never sooner than
+// PANEL_DAYS_RETRY_MS after the last try. Nothing before the file is taken up
+// (loadPanelEstimates()).
+static void savePanelEstimatesIfDue(bool force) {
+  if (!gPanelEstimatesDirty || !gPanelEstimatesTaken) {
+    return;
+  }
+  const unsigned long nowMs = millis();
+  const double now = currentEpoch();
+  if (!force) {
+    if ((nowMs - gPanelEstimatesTryMillis) < PANEL_DAYS_RETRY_MS) {
+      return;
+    }
+    if (!gPanelEstimatesFailed && !gPanelEstimatesSaveSoon &&
+        !panelday::estimateSaveDue(gPanelEstimatesFileT, now)) {
+      return;
+    }
+  }
+  gPanelEstimatesTryMillis = nowMs;
+  // The head's time: the clock's, or while it is not set the file's own, so that the next timed
+  // write is not brought forward.
+  const uint32_t savedAt = panelday::isTime(now) ? (uint32_t)now : gPanelEstimatesFileT;
+  if (savePanelEstimates(savedAt)) {
+    gPanelEstimatesDirty = false;
+    gPanelEstimatesFailed = false;
+    gPanelEstimatesSaveSoon = false;
+    gPanelEstimatesFileT = savedAt;
+  } else {
+    gPanelEstimatesFailed = true;
+    Serial.print(F("ERROR: Panel estimates not saved, trying again in "));
+    Serial.print(PANEL_DAYS_RETRY_MS / 60000UL);
+    Serial.println(F(" minutes"));
+  }
+}
+
+// One try at taking up the file of panel estimates, as readPanelDays() takes up the panel days.
+// A line is taken only for a client that has an entry in the table, or one that the server holds
+// settings of while the table has room; a client's line is merged with what RAM holds of it
+// (panelday::mergeEstimate()). The line of a client removed while the file waited
+// (gPanelEstimatesGone) is dropped, whatever the table holds of the client by then, and so is that
+// of a client without an entry and without settings, as a client removed before the start is
+// (removeClientData() deletes its settings at once): either asks for a write soon
+// (gPanelEstimatesSaveSoon), which leaves the line out. (No read is made while the saved settings
+// are unread, when memory holds none of them: loadPanelEstimates() waits.) Answers what it found
+// (kServerStores), as readPanelDays() does: NONE (no file, nor its .tmp), READ (read whole),
+// DAMAGED (read whole, and no line of it is a client's estimate: a head of another version, say,
+// or lines that read but whose ids are not clients') or UNREAD (there, and not read whole, for a
+// reason that may pass). NONE, READ and DAMAGED settle the file; UNREAD does not.
+static TankAlarmStored readPanelEstimates() {
+#ifdef FILESYSTEM_AVAILABLE
+  #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
+    if (!mbedFS) {
+      return TANKALARM_STORED_NONE;  // nothing is kept, and savePanelEstimates() writes nothing
+    }
+    // The file, or its .tmp when that is its only copy, after a look into the folder
+    // (tankalarm_posix_fopen_stored()), as the panel days are read.
+    FILE *fp = tankalarm_posix_fopen_stored("/fs" PANEL_ESTIMATES_PATH, "r");
+    if (!fp) {
+      if (errno == ENOENT) {
+        gPanelEstimatesFileT = 0;
+        return TANKALARM_STORED_NONE;  // no estimate was kept yet
+      }
+      // It is there and did not open, or the looks and the open do not agree, or the look failed
+      // and nothing was opened: whether it holds estimates cannot be told.
+      posix_log_error("fopen", "/fs" PANEL_ESTIMATES_PATH);
+      Serial.println(F("ERROR: Panel estimates file did not open, or could not be looked for"));
+      return TANKALARM_STORED_UNREAD;
+    }
+    char *line = (char *)malloc(panelday::ESTIMATE_LINE_MAX + 1);
+    if (!line) {
+      fclose(fp);
+      Serial.println(F("ERROR: Cannot allocate panel estimates load buffer"));
+      return TANKALARM_STORED_UNREAD;
+    }
+    uint8_t taken = 0;
+    unsigned lines = 0;   // lines that are a client's estimate, taken or not
+    unsigned notIds = 0;  // lines that read, but whose id is not a client's
+    bool whole = false;
+    bool dropped = false;
+    uint32_t savedAt = 0;
+    unsigned refused = panelday::readEstimateLines(
+        fp, line, panelday::ESTIMATE_LINE_MAX + 1,
+        [&taken, &dropped, &lines, &notIds](const char *uid, const panelday::Estimate &kept) {
+          // A line whose id is not a client's (isValidClientUid()) is no client's estimate, as one
+          // that does not read is not: it is counted with those, so that a file of such lines
+          // alone is DAMAGED, kept as .bad, and not READ and written over (as readPanelDays()
+          // counts them).
+          if (!isValidClientUid(uid)) {
+            ++notIds;
+            return;
+          }
+          ++lines;
+          // A client removed while the file waited: its line goes, though an entry of it may be
+          // back by now (a daily report since), or its settings (read since).
+          if (panelEstimateGone(uid)) {
+            dropped = true;
+            return;
+          }
+          PanelClient *held = findPanelClient(uid);
+          if (!held) {
+            // Only for a client the server still holds settings of, and only in a free slot:
+            // no panel gives way to an estimate. A client without settings may have been
+            // removed (its snapshot deleted at once by removeClientData()), and its line is not
+            // to wait for the daily write: new settings and a restart before it would bring the
+            // line back.
+            if (!findClientConfigSnapshot(uid)) {
+              dropped = true;
+              return;
+            }
+            if (gPanelClientCount >= MAX_CLIENT_METADATA) {
+              return;
+            }
+            held = findOrCreatePanelClient(uid, 0, nullptr);
+            if (!held) {
+              return;
+            }
+          }
+          // Merged with RAM's record, which keeps the days of both (a restore's, or an earlier
+          // try's, which merges to the same).
+          if (panelday::mergeEstimate(&held->estimate, kept)) {
+            ++taken;
+          }
+        },
+        &savedAt, &whole);
+    refused += notIds;
+    fclose(fp);
+    free(line);
+    gPanelEstimatesFileT = savedAt;
+    if (dropped) {
+      gPanelEstimatesSaveSoon = true;  // loop() writes it once the file is settled
+    }
+    Serial.print(F("Panel estimates taken up for clients: "));
+    Serial.println(taken);
+    if (refused > 0) {
+      Serial.print(F("WARNING: Panel estimates lines not read: "));
+      Serial.println(refused);
+    }
+    if (!whole) {
+      Serial.println(F("ERROR: Panel estimates file not read whole (a read error, or no memory for a line)"));
+      return TANKALARM_STORED_UNREAD;
+    }
+    if (lines == 0 && refused > 0) {
+      return TANKALARM_STORED_DAMAGED;  // moved aside as .bad by the first write
+    }
+    return TANKALARM_STORED_READ;
+  #endif
+#endif
+  return TANKALARM_STORED_NONE;  // no file system in this build: nothing to take up
+}
+
+// The file of panel estimates is settled (read, found absent, or given up): each client's days
+// that ended after its record's lastEnd fold now, once, and from here on the file is written.
+// Each fold reads the settings first where the record holds a count of panels
+// (foldPanelEstimates()), so that a count changed since the file was written clears the record
+// before those days fold into it. A write that a removal, a restore or such a clear asked for
+// (gPanelEstimatesSaveSoon) is left to loop(), or to the restore's take-up
+// (takeUpRestoredPanelEstimates()), and not made here: as the panel days settle, the removals
+// that waited for them are carried out after this (settlePanelDays()), and a write here would
+// still hold their clients' lines, and hold back the write without them by PANEL_DAYS_RETRY_MS.
+static void settlePanelEstimates() {
+  gPanelEstimatesTaken = true;
+  gPanelEstimatesGoneCount = 0;  // their lines were dropped by the read, or the file is given up
+  for (uint8_t i = 0; i < gPanelClientCount; ++i) {
+    foldPanelEstimates(gPanelClients[i]);
+  }
+  if (gPanelEstimatesSaveSoon) {
+    gPanelEstimatesDirty = true;
+  }
+}
+
+// Takes up the file of panel estimates, when the panel days are settled (settlePanelDays()), as
+// loadPanelDays() takes up theirs: PANEL_DAYS_LOAD_TRIES tries, PANEL_DAYS_RETRY_MS apart
+// (retryPanelEstimatesLoad()), and then the file is given up. It stays unread
+// (STORE_PANEL_ESTIMATES), so its next write moves it aside to .unread and starts a new one
+// (storeMaySave()); a damaged file goes aside to .bad the same way. Each try's finding is taken
+// down by storeNoteLoad(). While the saved client settings are there and were not read
+// (STORE_CLIENT_CONFIGS, tried again once a minute by serviceStoredFiles()), memory holds none of
+// them, and the read could not tell the line of a client that has settings and no entry in the
+// table from a removed client's, which it drops (readPanelEstimates()): the file is not read, and
+// waits PANEL_DAYS_RETRY_MS as after a try, without a try counted, for as long as they stay unread.
+// The days that arrive meanwhile wait in their strips, as for a file still to be read.
+static void loadPanelEstimates() {
+  if (gPanelEstimatesTaken) {
+    return;
+  }
+  gPanelEstimatesLoadMillis = millis();
+  if (gStored[STORE_CLIENT_CONFIGS] == TANKALARM_STORED_UNREAD) {
+    Serial.print(F("Panel estimates wait for the saved client settings to be read, trying again in "));
+    Serial.print(PANEL_DAYS_RETRY_MS / 60000UL);
+    Serial.println(F(" minutes"));
+    return;
+  }
+  const TankAlarmStored found = readPanelEstimates();
+  storeNoteLoad(STORE_PANEL_ESTIMATES, found);
+  if (found != TANKALARM_STORED_UNREAD) {
+    settlePanelEstimates();
+    return;
+  }
+  ++gPanelEstimatesLoadTries;
+  if (gPanelEstimatesLoadTries >= PANEL_DAYS_LOAD_TRIES) {
+    Serial.println(F("ERROR: Panel estimates file given up: the estimates it holds that could not be read are lost"));
+    addServerSerialLog("Panel estimates file could not be read, given up", "error", "panel");
+    settlePanelEstimates();
+    return;
+  }
+  if (gPanelEstimatesLoadTries == 1) {
+    addServerSerialLog("Panel estimates file not read whole, trying again", "warn", "panel");
+  }
+  Serial.print(F("WARNING: Panel estimates file kept as it is, trying again in "));
+  Serial.print(PANEL_DAYS_RETRY_MS / 60000UL);
+  Serial.println(F(" minutes"));
+}
+
+// From loop(): the next try at a file of panel estimates that is still to be taken up.
+static void retryPanelEstimatesLoad() {
+  if (!gPanelDaysTaken || gPanelEstimatesTaken ||
+      (millis() - gPanelEstimatesLoadMillis) < PANEL_DAYS_RETRY_MS) {
+    return;
+  }
+  loadPanelEstimates();
+}
+
+// After either restore path has reloaded the config snapshots: every record's settings are read
+// again (the restore may have brought other ones), before the record's next fold where it holds
+// a count of panels, so that another count clears it first (foldPanelEstimates()), and otherwise
+// by loop()'s pass (notePanelEstimateInputsDue()). A restored file of estimates is merged by uid
+// (both records' days are kept, see panelday::mergeEstimate()), settles (its folds read those
+// settings first), and is written at once, with the clears that they made, or by loop() after a
+// later try when it does not read whole now, or when the reload left the settings unread: the file
+// waits for them (loadPanelEstimates()), and so do the records' reads (notePanelEstimateInputs()).
+// While the panel days are still to be taken up there is nothing to merge: they read the restored
+// file when they settle.
+static void takeUpRestoredPanelEstimates() {
+  const bool restored = gPanelEstimatesRestored;
+  gPanelEstimatesRestored = false;
+  for (uint8_t i = 0; i < gPanelClientCount; ++i) {
+    gPanelClients[i].estimate.known = 0;
+  }
+  if (!restored || !gPanelDaysTaken) {
+    return;
+  }
+  gPanelEstimatesTaken = false;
+  gPanelEstimatesLoadTries = 0;
+  gPanelEstimatesSaveSoon = true;
+  loadPanelEstimates();
+  savePanelEstimatesIfDue(true);
 }
 
 // ============================================================================
@@ -19848,6 +20585,10 @@ static bool removeClientData(const char *clientUid) {
     removedAny = true;
   }
   savePanelDaysIfDirty(true);
+  // And its panel estimate, from the file at once, whatever the file's daily time, or, while the
+  // file is still to be taken up, soon after it is: its read drops the line of a client removed
+  // meanwhile (gPanelEstimatesGone, readPanelEstimates()).
+  savePanelEstimatesIfDue(true);
 
   // Remove client config snapshot. While the stored configurations were not read, memory
   // holds none to remove: this client's stays in the file, and is back when the file reads.
@@ -20354,6 +21095,9 @@ static bool cacheClientConfigFromBuffer(const char *clientUid, const char *buffe
   // version, status and time of the config before it, which a restart between the two saves
   // brought back: a config the hourly retry does not send (not pending), and that the page's
   // retry sends with the time of the one before, which a client sets aside, answering "applied".
+  // The settings that the client's panel estimate depends on (entered watts and Voc, the count,
+  // the nominal voltage): at once, so that an entered figure hides its estimate.
+  notePanelEstimateConfig(clientUid, doc.as<JsonVariantConst>());
   return true;
 }
 

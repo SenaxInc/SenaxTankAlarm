@@ -390,6 +390,11 @@ static int gMbedFsObject = 0;
 static int *mbedFS = &gMbedFsObject;
 static int gWritesToFail = 0;
 static int gWrites = 0;
+// The file of panel estimates (PR 348) is counted apart, so that gWrites and gWritesToFail stay
+// the panel days' (and the other files'), as the cases before the estimates count them.
+static const char *const kEstimatesFile = "/fs/panel_estimates.ndjson";
+static int gEstimateWritesToFail = 0;
+static int gEstimateWrites = 0;
 static std::string hostPath(const char *path) {
   if (strncmp(path, "/fs/", 4) != 0) {
     printf("path outside /fs: %s\n", path);
@@ -456,7 +461,43 @@ static int oddClose(void *cookie) {
   delete f;
   return result;
 }
+// The file of panel estimates and its .tmp (PR 348) are opened and looked at with counters and
+// faults of their own, so that those above stay the panel days' (and the contacts'), as the cases
+// before the estimates count them.
+static bool isEstimatesPath(const char *path) {
+  const size_t n = strlen(kEstimatesFile);
+  return strncmp(path, kEstimatesFile, n) == 0 && (path[n] == '\0' || strcmp(path + n, ".tmp") == 0);
+}
+static int gEstimateOpens = 0;          // calls of fopen() for it
+static int gEstimateOpensToFail = 0;    // the next so many fail ...
+static int gEstimateOpenErrno = EIO;    // ... and leave this in errno
+static int gEstimateReadsToFail = 0;    // the next so many of its opens give a read error ...
+static long gEstimateReadFailAfter = 0; // ... after this many bytes
+static int gEstimateStats = 0;          // calls of stat() for it
+static int gEstimateStatErrno = -1;     // -1: it looks at the folder; otherwise it fails with this in errno
+static FILE *estimatesFopen(const char *path, const char *mode) {
+  ++gEstimateOpens;
+  if (gEstimateOpensToFail > 0) {
+    --gEstimateOpensToFail;
+    errno = gEstimateOpenErrno;
+    return nullptr;
+  }
+  FILE *real = fopen(hostPath(path).c_str(), mode);
+  if (!real) return nullptr;
+  ++gOpenFiles;
+  if (gEstimateReadsToFail == 0) return real;
+  --gEstimateReadsToFail;
+  OddFile *odd = new OddFile{real, gEstimateReadFailAfter, -1, -1, 0, 0};
+  cookie_io_functions_t io = {oddRead, nullptr, oddSeek, oddClose};
+  FILE *fp = fopencookie(odd, "r", io);
+  if (!fp) {
+    printf("no stream for %s\n", path);
+    exit(2);
+  }
+  return fp;
+}
 static FILE *harnessFopen(const char *path, const char *mode) {
+  if (isEstimatesPath(path)) return estimatesFopen(path, mode);
   ++gOpens;
   if (gOpensToFail > 0) {
     --gOpensToFail;
@@ -489,6 +530,14 @@ static int harnessFclose(FILE *fp) {
 static int gStats = 0;       // calls of it
 static int gStatErrno = -1;  // -1: it looks at the folder; otherwise it fails and leaves this in errno (0: errno stays as it was)
 static int harnessStat(const char *path, struct stat *st) {
+  if (isEstimatesPath(path)) {
+    ++gEstimateStats;
+    if (gEstimateStatErrno >= 0) {
+      errno = gEstimateStatErrno;
+      return -1;
+    }
+    return stat(hostPath(path).c_str(), st);
+  }
   ++gStats;
   if (gStatErrno >= 0) {
     if (gStatErrno != 0) errno = gStatErrno;
@@ -507,6 +556,11 @@ static void noFaults() {
   gSeekFails = -1;
   gSizeLie = 0;
   gStatErrno = -1;
+  gEstimateOpensToFail = 0;
+  gEstimateOpenErrno = EIO;
+  gEstimateReadsToFail = 0;
+  gEstimateReadFailAfter = 0;
+  gEstimateStatErrno = -1;
 }
 // malloc() in the lifted code: the next gMallocsToFail calls give nothing.
 static int gMallocsToFail = 0;
@@ -535,9 +589,12 @@ static bool posix_file_exists(const char *path) {
 static void posix_log_error(const char *op, const char *path) { gSerial += std::string("posix error ") + op + " " + path + "\n"; }
 // As the sketch's: to a .tmp, which then takes the file's place.
 static bool posix_write_file(const char *path, const char *data, size_t len) {
-  ++gWrites;
-  if (gWritesToFail > 0) {
-    --gWritesToFail;
+  const bool estimates = strcmp(path, kEstimatesFile) == 0;
+  int &writes = estimates ? gEstimateWrites : gWrites;
+  int &toFail = estimates ? gEstimateWritesToFail : gWritesToFail;
+  ++writes;
+  if (toFail > 0) {
+    --toFail;
     return false;
   }
   const std::string target = hostPath(path);
@@ -665,8 +722,34 @@ static void storesAtStart() {
   }
 }
 
+// What a start knows of the panel estimates (PR 348): nothing taken up, nothing to write, no client
+// removed while their file waits.
+static void estimatesAtStart() {
+  gPanelEstimatesGoneCount = 0;
+  memset(gPanelEstimatesGone, 0, sizeof(gPanelEstimatesGone));
+  gPanelEstimatesDirty = false;
+  gPanelEstimatesFailed = false;
+  gPanelEstimatesSaveSoon = false;
+  gPanelEstimatesTaken = false;
+  gPanelEstimatesRestored = false;
+  gPanelEstimatesLoadTries = 0;
+  gPanelEstimatesLoadMillis = 0;
+  gPanelEstimatesTryMillis = 0;
+  gPanelEstimatesFileT = 0;
+  gPanelEstimateInputsRefused = false;
+  gPanelEstimateInputsRefusedMillis = 0;
+}
+// The file of estimates and those beside it, gone.
+static void removeEstimatesFiles() {
+  for (const char *end : {"", ".tmp", ".unread", ".bad"}) {
+    remove((hostPath(kEstimatesFile) + end).c_str());
+  }
+}
+
 // The server as it is after a start with empty flash.
 static void freshServer() {
+  removeEstimatesFiles();
+  estimatesAtStart();
   remove(hostPath(kDaysFile).c_str());
   remove((hostPath(kDaysFile) + ".tmp").c_str());
   memset(gClientMetadata, 0, sizeof(gClientMetadata));
@@ -717,11 +800,15 @@ static void freshServer() {
   gPanelAlertFirstKind = 0;
   gWritesToFail = 0;
   gWrites = 0;
+  gEstimateWritesToFail = 0;
+  gEstimateWrites = 0;
   gMallocsToFail = 0;
   gMallocs = 0;
   noFaults();
   gOpens = 0;
   gStats = 0;
+  gEstimateOpens = 0;
+  gEstimateStats = 0;
   sensorAlarms = 0;
   gFirmwareNotes = 0;
   mbedFS = &gMbedFsObject;
@@ -741,6 +828,7 @@ static void freshServer() {
 // The server loses what RAM held: the files stay. The metadata cache, which is not part of this
 // harness, is stood in for by the ids it would hold. The table of panels takes nothing from it.
 static void loseRam(const std::vector<std::string> &cachedClients) {
+  estimatesAtStart();
   memset(gClientMetadata, 0, sizeof(gClientMetadata));
   gClientMetadataCount = 0;
   memset(gPanelClients, 0, sizeof(gPanelClients));
@@ -6217,6 +6305,250 @@ static void testPanelDaysStoreRules() {
   remove(hostPath(badPath.c_str()).c_str());
 }
 
+// The file of panel estimates (PR 348) under the stored files' rules (kServerStores), as the
+// panel days are (testPanelDaysStoreRules()): given up after its tries, it is moved aside to
+// .unread by its first write after that, which starts a new file; a damaged one (lines, and none
+// of them a client's estimate, as a file of another version) is settled at once and moved aside to
+// .bad in the same way; after a move aside that failed nothing is written to it until a restart.
+// A file that a later try reads, or that a restore brings, is not moved.
+static void writeEstimatesText(const std::string &text) {
+  FILE *fp = fopen(hostPath(kEstimatesFile).c_str(), "wb");
+  fwrite(text.data(), 1, text.size(), fp);
+  fclose(fp);
+}
+static void testEstimatesStoreRules() {
+  const size_t npos = std::string::npos;
+  const std::string unreadPath = std::string(kEstimatesFile) + ".unread";
+  const std::string badPath = std::string(kEstimatesFile) + ".bad";
+  // Two clients' estimates, as a server wrote them before a firmware update.
+  freshServer();
+  // (No file and no .tmp: the look finds none, the file is opened all the same, and on "no such
+  // file" looked for again, and its .tmp opened, as tankalarm_posix_fopen_stored() does.)
+  CHECK(gPanelEstimatesTaken && gStored[STORE_PANEL_ESTIMATES] == TANKALARM_STORED_NONE);
+  CHECK(gEstimateOpens == 2 && gEstimateStats == 2);
+  for (uint32_t d = 0; d < 3; ++d) {
+    dailyReport("dev:1", "North", kDay0 + d * kDaySec, 700);
+    dailyReport("dev:2", "South", kDay0 + d * kDaySec, 640);
+  }
+  CHECK(gPanelEstimatesDirty && gEstimateWrites == 0);
+  dfuPanels();
+  const std::string file = hostText(kEstimatesFile);
+  CHECK(linesIn(file) == 3 && file.find("\"c\":\"dev:1\"") != npos && file.find("\"c\":\"dev:2\"") != npos);
+  CHECK(gEstimateWrites == 1 && gRenames == 0 && gStored[STORE_PANEL_ESTIMATES] == TANKALARM_STORED_READ);
+
+  // Given up: every try fails at once (a read error). The file stays as it is through the tries,
+  // and the first write after them moves it aside, whole, before it writes the new one. That write
+  // comes with the sixth try's loop(): the days fold again into the records that the start lost,
+  // and the head of a file that was not read gives no time, so the daily write is due.
+  loseRam({});
+  gLog.clear();
+  gRenames = 0;
+  gEstimateWrites = 0;
+  gEstimateOpens = 0;
+  gEstimateReadsToFail = 100;
+  gEstimateReadFailAfter = 0;
+  loadPanelDays();
+  CHECK(gPanelDaysTaken && !gPanelEstimatesTaken && gPanelEstimatesLoadTries == 1);
+  CHECK(gStored[STORE_PANEL_ESTIMATES] == TANKALARM_STORED_UNREAD);
+  CHECK(logHas("Panel estimates file not read whole, trying again", "warn"));
+  CHECK(storeLogHas("Stored panel estimates file could not be read: the next save moves it aside and starts a new one",
+                    "error"));
+  for (int n = 2; n <= 5; ++n) {
+    gMillis += 300000;
+    loopEstimates();
+  }
+  CHECK(!gPanelEstimatesTaken && gPanelEstimatesLoadTries == 5 && gEstimateOpens == 5 && gEstimateWrites == 0);
+  CHECK(hostText(kEstimatesFile) == file && gRenames == 0);
+  gMillis += 300000;
+  loopEstimates();
+  CHECK(gPanelEstimatesTaken && gPanelEstimatesLoadTries == 6 && gEstimateOpens == 6);
+  noFaults();
+  CHECK(logHas("Panel estimates file could not be read, given up", "error"));
+  CHECK(gRenames == 1 && hostText(unreadPath) == file);
+  CHECK(storeLogHas("Stored panel estimates file could not be read: kept as .unread, a new file is started", "error"));
+  CHECK(gSerial.find("Moved aside, a new file is started in its place: /fs/panel_estimates.ndjson.unread") != npos);
+  CHECK(gEstimateWrites == 1 && !gPanelEstimatesDirty && gStored[STORE_PANEL_ESTIMATES] == TANKALARM_STORED_READ);
+  const std::string rewritten = hostText(kEstimatesFile);
+  CHECK(linesIn(rewritten) == 3 && rewritten.find("\"c\":\"dev:1\"") != npos && rewritten.find("\"c\":\"dev:2\"") != npos);
+  // The next write is a plain one.
+  gPanelEstimatesDirty = true;
+  dfuPanels();
+  CHECK(gRenames == 1 && gEstimateWrites == 2 && hostText(unreadPath) == file);
+
+  // A file that a later try reads is not moved: "read after all".
+  remove(hostPath(unreadPath.c_str()).c_str());
+  writeEstimatesText(file);
+  loseRam({});
+  gLog.clear();
+  gRenames = 0;
+  gEstimateWrites = 0;
+  gEstimateOpens = 0;
+  gEstimateStats = 0;
+  gEstimateOpensToFail = 1;  // the look finds it, and it does not open
+  loadPanelDays();
+  CHECK(!gPanelEstimatesTaken && gStored[STORE_PANEL_ESTIMATES] == TANKALARM_STORED_UNREAD);
+  CHECK(gEstimateOpens == 1 && gEstimateStats >= 1);
+  CHECK(gSerial.find("ERROR: Panel estimates file did not open, or could not be looked for") != npos);
+  gMillis += 300000;
+  loopEstimates();
+  CHECK(gPanelEstimatesTaken && gPanelEstimatesLoadTries == 1);
+  CHECK(gStored[STORE_PANEL_ESTIMATES] == TANKALARM_STORED_READ);
+  CHECK(storeLogHas("Stored panel estimates file read after all", "info"));
+  gPanelEstimatesDirty = true;
+  dfuPanels();
+  CHECK(gRenames == 0 && gEstimateWrites == 1 && hostText(unreadPath) == "(no file)");
+  // So with a look into the folder that fails: whether the file is there cannot be told.
+  writeEstimatesText(file);
+  loseRam({});
+  gRenames = 0;
+  gEstimateOpens = 0;
+  gEstimateStatErrno = EIO;
+  loadPanelDays();
+  CHECK(!gPanelEstimatesTaken && gStored[STORE_PANEL_ESTIMATES] == TANKALARM_STORED_UNREAD && gEstimateOpens == 0);
+  noFaults();
+  gMillis += 300000;
+  loopEstimates();
+  CHECK(gPanelEstimatesTaken && gStored[STORE_PANEL_ESTIMATES] == TANKALARM_STORED_READ && gRenames == 0);
+  // No file at all: nothing to read, and nothing tried again.
+  removeEstimatesFiles();
+  loseRam({});
+  gLog.clear();
+  loadPanelDays();
+  CHECK(gPanelEstimatesTaken && gPanelEstimatesLoadTries == 0 && gStored[STORE_PANEL_ESTIMATES] == TANKALARM_STORED_NONE);
+  CHECK(gLog.empty());
+
+  // Damaged: a file of another version, whose head is not one of version 1, and all of whose lines
+  // are passed over. There is nothing to try again for: settled at once, and the next write moves it
+  // aside to .bad.
+  const std::string other = "{\"v\":2,\"t\":1796371240}\n{\"c\":\"dev:1\",\"x\":[1]}\n";
+  writeEstimatesText(other);
+  loseRam({});
+  gLog.clear();
+  gRenames = 0;
+  gEstimateWrites = 0;
+  loadPanelDays();
+  CHECK(gPanelEstimatesTaken && gPanelEstimatesLoadTries == 0);
+  CHECK(gStored[STORE_PANEL_ESTIMATES] == TANKALARM_STORED_DAMAGED);
+  CHECK(gSerial.find("WARNING: Panel estimates lines not read: 2\n") != npos);
+  CHECK(storeLogHas("Stored panel estimates file is damaged: the next save moves it aside as .bad", "error"));
+  CHECK(hostText(kEstimatesFile) == other && gPanelEstimatesDirty);
+  dfuPanels();
+  CHECK(gRenames == 1 && hostText(badPath) == other && gEstimateWrites == 1 && !gPanelEstimatesDirty);
+  CHECK(storeLogHas("Stored panel estimates file was damaged: kept as .bad, a new file is started", "error"));
+  CHECK(gStored[STORE_PANEL_ESTIMATES] == TANKALARM_STORED_READ && linesIn(hostText(kEstimatesFile)) == 3);
+  // A head of version 1 alone is a file without a record, and an empty file is one as well: read.
+  for (const char *text : {"{\"v\":1,\"t\":1796371240}\n", ""}) {
+    writeEstimatesText(text);
+    loseRam({});
+    loadPanelDays();
+    CHECK(gPanelEstimatesTaken && gStored[STORE_PANEL_ESTIMATES] == TANKALARM_STORED_READ);
+  }
+  // A file with a record and a line that is not one is read: the line that is not is lost at the
+  // next write, as before.
+  writeEstimatesText(file + "not a line\n");
+  loseRam({});
+  gRenames = 0;
+  loadPanelDays();
+  CHECK(gStored[STORE_PANEL_ESTIMATES] == TANKALARM_STORED_READ);
+  CHECK(gSerial.find("WARNING: Panel estimates lines not read: 1\n") != npos);
+  gPanelEstimatesDirty = true;
+  dfuPanels();
+  CHECK(gRenames == 0 && linesIn(hostText(kEstimatesFile)) == 3);
+  // A file whose only record reads as one, but whose id is not a client's (isValidClientUid()),
+  // as with the file of panel days: no line of it is a client's estimate either. It is damaged and
+  // kept as .bad by the next write, not read and written over, and its line is counted with those
+  // not read.
+  {
+    const size_t headEnd = file.find('\n') + 1;
+    const size_t oneAt = file.find("{\"c\":\"dev:1\"");
+    CHECK(headEnd > 0 && oneAt != npos && oneAt >= headEnd);
+    std::string notOne = file.substr(oneAt, file.find('\n', oneAt) + 1 - oneAt);
+    notOne.replace(0, strlen("{\"c\":\"dev:1\""), "{\"c\":\"bad\"");
+    const std::string notId = file.substr(0, headEnd) + notOne;
+    removeEstimatesFiles();
+    writeEstimatesText(notId);
+    loseRam({});
+    gLog.clear();
+    gRenames = 0;
+    gEstimateWrites = 0;
+    loadPanelDays();
+    CHECK(gPanelEstimatesTaken && gPanelEstimatesLoadTries == 0);
+    CHECK(gStored[STORE_PANEL_ESTIMATES] == TANKALARM_STORED_DAMAGED);
+    CHECK(gSerial.find("WARNING: Panel estimates lines not read: 1\n") != npos);
+    CHECK(gSerial.find("Panel estimates taken up for clients: 0\n") != npos);
+    CHECK(storeLogHas("Stored panel estimates file is damaged: the next save moves it aside as .bad", "error"));
+    CHECK(hostText(kEstimatesFile) == notId && gPanelEstimatesDirty);
+    dfuPanels();
+    CHECK(gRenames == 1 && hostText(badPath) == notId && gEstimateWrites == 1 && !gPanelEstimatesDirty);
+    CHECK(gStored[STORE_PANEL_ESTIMATES] == TANKALARM_STORED_READ && linesIn(hostText(kEstimatesFile)) == 3);
+    CHECK(hostText(kEstimatesFile).find("\"c\":\"bad\"") == npos);
+    // Beside the lines of clients, the file is read: those lines are taken, and the other is
+    // counted among those not read and is lost at the next write, as a line that does not read is.
+    removeEstimatesFiles();
+    writeEstimatesText(file + notOne);
+    loseRam({});
+    gRenames = 0;
+    gEstimateWrites = 0;
+    loadPanelDays();
+    CHECK(gStored[STORE_PANEL_ESTIMATES] == TANKALARM_STORED_READ);
+    CHECK(gSerial.find("WARNING: Panel estimates lines not read: 1\n") != npos);
+    CHECK(gSerial.find("Panel estimates taken up for clients: 2\n") != npos);
+    gPanelEstimatesDirty = true;
+    dfuPanels();
+    CHECK(gRenames == 0 && gEstimateWrites == 1 && linesIn(hostText(kEstimatesFile)) == 3);
+    CHECK(hostText(kEstimatesFile).find("\"c\":\"bad\"") == npos && hostText(badPath) == "(no file)");
+  }
+
+  // The move aside fails: nothing is written to the file until a restart, however often loop()
+  // tries, and the file stays as it is. The next start reads it again, and its first write moves
+  // it.
+  removeEstimatesFiles();
+  writeEstimatesText(other);
+  loseRam({});
+  gLog.clear();
+  gRenames = 0;
+  gEstimateWrites = 0;
+  loadPanelDays();
+  gRenamesToFail = 1;
+  gSerial.clear();
+  dfuPanels();
+  CHECK(gRenames == 1 && gRenamesToFail == 0 && gStoreMoveFailed[STORE_PANEL_ESTIMATES]);
+  CHECK(gEstimateWrites == 0 && gPanelEstimatesDirty && gPanelEstimatesFailed && hostText(kEstimatesFile) == other);
+  CHECK(storeLogHas("Not saved: the stored panel estimates file could not be moved aside, and nothing is saved to it "
+                    "until a restart", "error"));
+  CHECK(gSerial.find("ERROR: Panel estimates not saved, trying again in 5 minutes") != npos);
+  for (int n = 0; n < 3; ++n) {
+    gMillis += 300000;
+    loopEstimates();
+  }
+  CHECK(gEstimateWrites == 0 && gRenames == 1 && gPanelEstimatesDirty && hostText(kEstimatesFile) == other);
+  restartServer({});
+  CHECK(gStored[STORE_PANEL_ESTIMATES] == TANKALARM_STORED_DAMAGED && !gStoreMoveFailed[STORE_PANEL_ESTIMATES]);
+  dfuPanels();
+  CHECK(gRenames == 2 && hostText(badPath) == other && gEstimateWrites == 1 && !gPanelEstimatesDirty);
+
+  // A restore that brings the file while it is still to be read: the restored file is read at
+  // once, merged, and written without a move (it is not the file that was not read, which the
+  // restore wrote over, as it writes over any stored file).
+  removeEstimatesFiles();
+  writeEstimatesText(file);
+  loseRam({});
+  gRenames = 0;
+  gEstimateWrites = 0;
+  gEstimateReadsToFail = 1;
+  gEstimateReadFailAfter = 0;
+  loadPanelDays();
+  CHECK(!gPanelEstimatesTaken && gStored[STORE_PANEL_ESTIMATES] == TANKALARM_STORED_UNREAD);
+  noFaults();
+  writeEstimatesText(file);  // performFtpRestoreDetailed()'s write of it
+  gPanelEstimatesRestored = true;
+  takeUpRestoredPanelEstimates();
+  CHECK(gPanelEstimatesTaken && gStored[STORE_PANEL_ESTIMATES] == TANKALARM_STORED_READ);
+  CHECK(gRenames == 0 && gEstimateWrites == 1 && hostText(unreadPath) == "(no file)");
+  CHECK(linesIn(hostText(kEstimatesFile)) == 3);
+  removeEstimatesFiles();
+}
+
 // The sixth round: an alarm note and the daily report of one minute, the alarm note handled
 // first, as pollNotecard() takes the alarm file before the daily one. The client built the
 // report as that minute began and made the alarm note at a poll after it, so the note's word of
@@ -10594,10 +10926,11 @@ static void testConfigTooLargeAnswer() {
 // (m) The sizes that grew with the battery, on this harness's 32-bit layout (the lifted code's
 // longs are 32 bits here, as the Opta's are): a day (two bytes of padding at its end), a panel,
 // an entry of the table of panels and the table, and what waits for the file. The comment above
-// struct PanelClient gives them.
+// struct PanelClient gives them. An entry holds its panel's estimate as well (PR 348): 20 bytes.
 static void testBatterySizes() {
   CHECK(sizeof(panelday::DayMark) == 44 && sizeof(panelday::ClientPanel) == 680);
-  CHECK(sizeof(PanelClient) == 732 && sizeof(gPanelClients) == 14640 && MAX_CLIENT_METADATA == 20);
+  CHECK(sizeof(panelday::Estimate) == 20);
+  CHECK(sizeof(PanelClient) == 752 && sizeof(gPanelClients) == 15040 && MAX_CLIENT_METADATA == 20);
   CHECK(sizeof(panelday::Arrival) == 100 && sizeof(panelday::Arrivals) == 4004);
   printf("  (an entry of the table of panels: %zu bytes, the table %zu, what waits for the file %zu)\n",
          sizeof(PanelClient), sizeof(gPanelClients), sizeof(panelday::Arrivals));
@@ -11588,6 +11921,883 @@ static void testDailyEmailIdBackWithoutTheLines() {
   }
 }
 
+// ---------------------------------------------------------------------------------------------
+// The panel estimates while the saved client settings are there and not read (Copilot's review
+// of the master merge: STORE_CLIENT_CONFIGS unread, memory holding none of them)
+// ---------------------------------------------------------------------------------------------
+// A file's text without the lines of the client `uid`.
+static std::string withoutClientLines(const std::string &text, const char *uid) {
+  const std::string key = std::string("\"c\":\"") + uid + "\"";
+  std::string out;
+  size_t at = 0;
+  while (at < text.size()) {
+    size_t end = text.find('\n', at);
+    end = end == std::string::npos ? text.size() : end + 1;
+    const std::string line = text.substr(at, end - at);
+    if (line.find(key) == std::string::npos) out += line;
+    at = end;
+  }
+  return out;
+}
+// The estimate that the table holds of the client `uid` (an empty one when it has no entry).
+static panelday::Estimate estimateOf(const char *uid) {
+  panelday::Estimate none;
+  memset(&none, 0, sizeof(none));
+  const PanelClient *held = findPanelClient(uid);
+  return held ? held->estimate : none;
+}
+static bool sameEstimate(const panelday::Estimate &a, const panelday::Estimate &b) {
+  return a.lastEnd == b.lastEnd && memcmp(a.pkTenths, b.pkTenths, sizeof(a.pkTenths)) == 0 &&
+         memcmp(a.vocTenths, b.vocTenths, sizeof(a.vocTenths)) == 0 &&
+         memcmp(a.harvestDays, b.harvestDays, sizeof(a.harvestDays)) == 0 &&
+         memcmp(a.fillDays, b.fillDays, sizeof(a.fillDays)) == 0 && a.count == b.count && a.entered == b.entered &&
+         a.volts == b.volts;
+}
+static const char *const kTwoPanels = "{\"solarPanel\":{\"count\":2}}";
+static const char *const kThreePanels = "{\"solarPanel\":{\"count\":3}}";
+static const char *const kOnePanel = "{\"solarPanel\":{\"count\":1}}";
+// The saved client settings could not be read (loadClientConfigSnapshots()): memory holds none.
+static void settingsUnread() {
+  gClientConfigCount = 0;
+  memset(gClientConfigs, 0, sizeof(gClientConfigs));
+  gStored[STORE_CLIENT_CONFIGS] = TANKALARM_STORED_UNREAD;
+}
+
+// The file of estimates is not taken up while the settings are unread: its read would drop the
+// line of a client that has settings and no entry in the table of panels (its days file lost
+// it), as a removed client's (readPanelEstimates()). It waits, no try of its own is counted, it is
+// neither read nor written, and the days that arrive wait in their strips; once the settings read,
+// the next try takes it up with every line, and the days that waited fold. So after a restore
+// that brings the file and whose reload of the settings failed.
+static void testEstimatesWaitForUnreadSettings() {
+  const size_t npos = std::string::npos;
+  freshServer();
+  setSettings(0, "dev:1", kTwoPanels);
+  setSettings(1, "dev:2", kOnePanel);
+  for (int d = 0; d < 3; ++d) {
+    profileReport("dev:1", d, kHillProf, "18.1", 111);
+    profileReport("dev:2", d, kHillProf, "18.1", 111);
+  }
+  gMillis += 300000;
+  loopEstimates();  // the pass reads both records' settings
+  dfuPanels();
+  const std::string estimates = hostText(kEstimatesFile);
+  CHECK(linesIn(estimates) == 3 && estimates.find("\"c\":\"dev:1\"") != npos &&
+        estimates.find("\"c\":\"dev:2\"") != npos);
+  const panelday::Estimate kept1 = estimateOf("dev:1");
+  const panelday::Estimate kept2 = estimateOf("dev:2");
+  CHECK(kept2.lastEnd == kDay0 + 2 * kDaySec && kept2.count == 1 && kept2.known == 1);
+  CHECK(kept1.lastEnd == kDay0 + 2 * kDaySec && kept1.count == 2);
+  // The file of panel days without dev:2 (a file given up after its tries, say): its estimate is
+  // in the file of estimates alone.
+  writeFileText(withoutClientLines(fileText(), "dev:2"));
+
+  // A start with the settings unread.
+  loseRam({});
+  settingsUnread();
+  gLog.clear();
+  gRenames = 0;
+  gEstimateOpens = 0;
+  gEstimateWrites = 0;
+  loadPanelDays();
+  CHECK(gPanelDaysTaken && findPanelClient("dev:1") != nullptr && findPanelClient("dev:2") == nullptr);
+  CHECK(!gPanelEstimatesTaken && gPanelEstimatesLoadTries == 0 && gEstimateOpens == 0);
+  CHECK(gStored[STORE_PANEL_ESTIMATES] == TANKALARM_STORED_NONE);  // no try taken down
+  CHECK(gSerial.find("Panel estimates wait for the saved client settings to be read, trying again in 5 minutes\n") !=
+        npos);
+  CHECK(gLog.empty());
+  // Two hours of tries while they stay unread, and a day of dev:1 among them.
+  profileReport("dev:1", 3, kHillProf, "18.1", 111);
+  for (int n = 0; n < 24; ++n) {
+    gMillis += 300000;
+    loopEstimates();
+  }
+  dfuPanels();  // and a firmware update: nothing to write
+  CHECK(!gPanelEstimatesTaken && gPanelEstimatesLoadTries == 0 && gEstimateOpens == 0 && gEstimateWrites == 0);
+  CHECK(gRenames == 0 && hostText(kEstimatesFile) == estimates);
+  CHECK(estimateOf("dev:1").lastEnd == 0 && panelOf("dev:1").strip.size() == 4);  // the day waits in the strip
+  // They read (serviceStoredFiles()): the next try takes the file up, a try sooner is not made.
+  setSettings(0, "dev:1", kTwoPanels);
+  setSettings(1, "dev:2", kOnePanel);
+  gStored[STORE_CLIENT_CONFIGS] = TANKALARM_STORED_READ;
+  gMillis += 60000;
+  loopEstimates();
+  CHECK(!gPanelEstimatesTaken && gEstimateOpens == 0);
+  gMillis += 240000;
+  loopEstimates();
+  CHECK(gPanelEstimatesTaken && gPanelEstimatesLoadTries == 0 && gStored[STORE_PANEL_ESTIMATES] == TANKALARM_STORED_READ);
+  CHECK(findPanelClient("dev:2") != nullptr && sameEstimate(estimateOf("dev:2"), kept2));
+  CHECK(estimateOf("dev:1").lastEnd == kDay0 + 3 * kDaySec);  // the day that waited, folded
+  CHECK(estimateOf("dev:1").known == 1 && estimateOf("dev:2").known == 1);
+  dfuPanels();
+  const std::string after = hostText(kEstimatesFile);
+  CHECK(linesIn(after) == 3 && after.find("\"c\":\"dev:1\"") != npos && after.find("\"c\":\"dev:2\"") != npos);
+  CHECK(gRenames == 0);
+
+  // A restore that brings the file of estimates, and whose reload of the settings fails.
+  writeEstimatesText(estimates);  // performFtpRestoreDetailed()'s write of it
+  settingsUnread();
+  gEstimateOpens = 0;
+  gEstimateWrites = 0;
+  gSerial.clear();
+  gPanelEstimatesRestored = true;
+  takeUpRestoredPanelEstimates();
+  CHECK(!gPanelEstimatesTaken && gPanelEstimatesLoadTries == 0 && gEstimateOpens == 0 && gEstimateWrites == 0);
+  CHECK(gSerial.find("Panel estimates wait for the saved client settings to be read") != npos);
+  for (int n = 0; n < 3; ++n) {
+    gMillis += 300000;
+    loopEstimates();
+  }
+  CHECK(!gPanelEstimatesTaken && gEstimateOpens == 0 && gEstimateWrites == 0 && hostText(kEstimatesFile) == estimates);
+  setSettings(0, "dev:1", kTwoPanels);
+  setSettings(1, "dev:2", kOnePanel);
+  gStored[STORE_CLIENT_CONFIGS] = TANKALARM_STORED_READ;
+  gMillis += 300000;
+  loopEstimates();
+  CHECK(gPanelEstimatesTaken && gEstimateOpens >= 1 && gEstimateWrites == 1);  // merged, and written at once
+  const std::string merged = hostText(kEstimatesFile);
+  CHECK(linesIn(merged) == 3 && merged.find("\"c\":\"dev:2\"") != npos);
+  CHECK(estimateOf("dev:1").known == 1 && estimateOf("dev:2").known == 1);
+  removeEstimatesFiles();
+  gStored[STORE_CLIENT_CONFIGS] = TANKALARM_STORED_NONE;
+}
+
+// A record's settings are not taken as none while they are unread: after a restore whose reload
+// of them failed, a record that holds a count of panels does not fold the day that arrives (it
+// waits in its strip), loop()'s pass reads nothing and tries again PANEL_DAYS_RETRY_MS later, and
+// the page shows no estimate. Once they read, the pass takes the restored count, which clears the
+// record (another count of panels), and the day that waited folds into the cleared record. A
+// record without a count folds its day, and its settings are read once they can be.
+static void testEstimateSettingsWaitWhileUnread() {
+  freshServer();
+  setSettings(0, "dev:1", kTwoPanels);
+  setSettings(1, "dev:2", "{}");
+  for (int d = 0; d < 4; ++d) {
+    profileReport("dev:1", d, kHillProf, "18.1", 111);
+    profileReport("dev:2", d, kHillProf, "18.1", 111);
+  }
+  gMillis += 300000;
+  loopEstimates();
+  const panelday::Estimate before = estimateOf("dev:1");
+  CHECK(before.known == 1 && before.count == 2 && before.lastEnd == kDay0 + 3 * kDaySec);
+  CHECK(before.harvestDays[0] + before.harvestDays[1] > 0);
+  CHECK(estimateOf("dev:2").known == 1 && estimateOf("dev:2").count == 0);
+  CHECK(pageJson("dev:1").find("\"pe\"") != std::string::npos);
+  // A restore whose settings enter three panels, and whose reload of them fails. It brings no file
+  // of estimates: every record's settings are to be read again.
+  settingsUnread();
+  takeUpRestoredPanelEstimates();
+  CHECK(estimateOf("dev:1").known == 0 && estimateOf("dev:2").known == 0);
+  gPanelEstimateInputsRefused = false;
+  profileReport("dev:1", 4, kHillProf, "18.1", 111);
+  CHECK(gPanelEstimateInputsRefused);
+  CHECK(sameEstimate(estimateOf("dev:1"), before) && estimateOf("dev:1").known == 0);  // the day waits
+  CHECK(panelOf("dev:1").strip.size() == 5);
+  profileReport("dev:2", 4, kHillProf, "18.1", 111);
+  CHECK(estimateOf("dev:2").lastEnd == kDay0 + 4 * kDaySec && estimateOf("dev:2").known == 0);  // no count: folded
+  CHECK(pageJson("dev:1").find("\"pe\"") == std::string::npos);
+  for (int n = 0; n < 12; ++n) {
+    gMillis += 300000;
+    loopEstimates();
+  }
+  CHECK(sameEstimate(estimateOf("dev:1"), before) && estimateOf("dev:1").known == 0);
+  CHECK(estimateOf("dev:2").known == 0);
+  // They read: the next pass takes the three panels, clears the record, folds the day that waited.
+  setSettings(0, "dev:1", kThreePanels);
+  setSettings(1, "dev:2", "{}");
+  gStored[STORE_CLIENT_CONFIGS] = TANKALARM_STORED_READ;
+  gMillis += 300000;
+  loopEstimates();
+  const panelday::Estimate after = estimateOf("dev:1");
+  CHECK(after.known == 1 && after.count == 3 && after.lastEnd == kDay0 + 4 * kDaySec);
+  CHECK(after.harvestDays[0] + after.harvestDays[1] <= 1);  // cleared: the day that waited at the most
+  CHECK(estimateOf("dev:2").known == 1);
+  CHECK(!gPanelEstimateInputsRefused);
+  gStored[STORE_CLIENT_CONFIGS] = TANKALARM_STORED_NONE;
+  removeEstimatesFiles();
+}
+
+// ---------------------------------------------------------------------------------------------
+// A client removed while the file of panel estimates waits to be read (Copilot's review 5 of PR
+// 348). A removal finds no estimate of the client in memory then (no day folds before the file is
+// taken up), so it marks nothing for the file, and the read that takes the file up later found the
+// client's line: it merged it into an entry of the client that a daily report had made since, or
+// made an entry for the client's settings, read since where they were unread at the removal, and
+// merged it there. The old panels' power, Voc and day counts were back. The read drops the line of
+// a client removed while the file waited, whatever the table holds of it by then, and the file is
+// written without it.
+// ---------------------------------------------------------------------------------------------
+// removeClientData()'s removal of the client's settings (its config snapshot), which
+// removeClientMetadata() leaves out: memory holds them no more.
+static void dropSettings(const char *uid) {
+  for (uint8_t i = 0; i < gClientConfigCount; ++i) {
+    if (strcmp(gClientConfigs[i].uid, uid) == 0) {
+      for (uint8_t j = i; j + 1 < gClientConfigCount; ++j) gClientConfigs[j] = gClientConfigs[j + 1];
+      --gClientConfigCount;
+      memset(&gClientConfigs[gClientConfigCount], 0, sizeof(gClientConfigs[0]));
+      return;
+    }
+  }
+}
+// The line of the client `uid` in a file of estimates, with its id taken out ("" for none).
+static std::string estimateLineOf(const std::string &text, const char *uid) {
+  const std::string key = std::string("\"c\":\"") + uid + "\"";
+  const size_t at = text.find(key);
+  if (at == std::string::npos) return "";
+  const size_t begin = text.rfind('\n', at) + 1;
+  const size_t end = text.find('\n', at);
+  std::string line = text.substr(begin, end - begin);
+  line.replace(line.find(key), key.size(), "\"c\":\"\"");
+  return line;
+}
+// After the try that takes the file up: dev:1, removed while the file waited and back since with
+// day 3, has the record of a client that is new with that day (dev:3), its line in the file is
+// dev:3's but for the id, and dev:2 kept its record.
+static void checkRemovedComesBackNew(const panelday::Estimate &kept2, const char *part) {
+  const unsigned long before = gFailures;
+  const panelday::Estimate back = estimateOf("dev:1");
+  CHECK(gPanelEstimatesTaken && findPanelClient("dev:1") != nullptr && findPanelClient("dev:3") != nullptr);
+  CHECK(sameEstimate(back, estimateOf("dev:3")));
+  CHECK(back.lastEnd == kDay0 + 3 * kDaySec && back.count == 0 && back.harvestDays[0] + back.harvestDays[1] <= 1);
+  CHECK(sameEstimate(estimateOf("dev:2"), kept2));
+  const std::string file = hostText(kEstimatesFile);
+  CHECK(linesIn(file) == 4 && estimateLineOf(file, "dev:1") != "");
+  CHECK(estimateLineOf(file, "dev:1") == estimateLineOf(file, "dev:3"));
+  if (gFailures != before) printf("  (in: %s)\n", part);
+}
+static void testRemovedWhileEstimatesUnread() {
+  const size_t npos = std::string::npos;
+  // Two clients' estimates in their file, and their days in theirs.
+  freshServer();
+  setSettings(0, "dev:1", kTwoPanels);
+  setSettings(1, "dev:2", kOnePanel);
+  for (int d = 0; d < 3; ++d) {
+    profileReport("dev:1", d, kHillProf, "18.1", 111);
+    profileReport("dev:2", d, kHillProf, "18.1", 111);
+  }
+  gMillis += 300000;
+  loopEstimates();  // the pass reads both records' settings
+  dfuPanels();
+  const std::string estimates = hostText(kEstimatesFile);
+  const std::string days = fileText();
+  const panelday::Estimate kept1 = estimateOf("dev:1");
+  const panelday::Estimate kept2 = estimateOf("dev:2");
+  CHECK(linesIn(estimates) == 3 && linesIn(days) == 2 && kept1.count == 2 && kept2.count == 1);
+  CHECK(kept1.lastEnd == kDay0 + 2 * kDaySec && kept1.harvestDays[0] + kept1.harvestDays[1] > 1);
+
+  // (1) A start whose read of the estimates fails: the panel days are taken up, the estimates wait
+  // for loop()'s next try. dev:1 is removed with its settings, and reports again before the try, as
+  // a new client, dev:3, does with the same day.
+  loseRam({});
+  gEstimateOpensToFail = 1;  // the look finds the file, and it does not open
+  gEstimateWrites = 0;
+  loadPanelDays();
+  CHECK(gPanelDaysTaken && !gPanelEstimatesTaken && findPanelClient("dev:1") != nullptr);
+  CHECK(estimateOf("dev:1").lastEnd == 0);  // nothing folds before the file is taken up
+  CHECK(removeClientMetadata("dev:1"));
+  dropSettings("dev:1");
+  CHECK(findPanelClient("dev:1") == nullptr && gEstimateWrites == 0 && hostText(kEstimatesFile) == estimates);
+  CHECK(fileText().find("\"c\":\"dev:1\"") == npos);  // the panel days are written at once
+  profileReport("dev:1", 3, kHillProf, "18.1", 111);
+  profileReport("dev:3", 3, kHillProf, "18.1", 111);
+  CHECK(findPanelClient("dev:1") != nullptr && estimateOf("dev:1").lastEnd == 0);
+  gMillis += 300000;
+  loopEstimates();
+  checkRemovedComesBackNew(kept2, "removed after the start's read failed");
+
+  // (2) The removal waits for the file of panel days (their read failed at the start), and the
+  // estimates' read fails as the days are taken up at loop()'s next try: the removal is carried out
+  // then, with the estimates still to be read.
+  writeFileText(days);
+  writeEstimatesText(estimates);
+  setSettings(0, "dev:1", kTwoPanels);
+  setSettings(1, "dev:2", kOnePanel);
+  loseRam({});
+  gOpensToFail = 1;
+  loadPanelDays();
+  CHECK(!gPanelDaysTaken && !gPanelEstimatesTaken);
+  removeClientMetadata("dev:1");  // it waits
+  dropSettings("dev:1");
+  CHECK(gPanelWaiting.size() == 1 && gPanelWaiting.at(0).kind == panelday::ARRIVAL_GONE);
+  gEstimateOpensToFail = 1;
+  gMillis += 300000;
+  loopPanels();
+  CHECK(gPanelDaysTaken && !gPanelEstimatesTaken && gPanelEstimatesLoadTries == 1);
+  CHECK(findPanelClient("dev:1") == nullptr && gPanelWaiting.size() == 0);
+  profileReport("dev:1", 3, kHillProf, "18.1", 111);
+  profileReport("dev:3", 3, kHillProf, "18.1", 111);
+  gMillis += 300000;
+  loopEstimates();
+  checkRemovedComesBackNew(kept2, "the removal waited for the panel days");
+
+  // (3) The removal while the saved client settings are unread: memory holds none to remove, so
+  // dev:1's stay in their file (removeClientData()), and are back when it reads, before the
+  // estimates' read. The file is not read while the settings are unread (loadPanelEstimates()).
+  writeFileText(days);
+  writeEstimatesText(estimates);
+  loseRam({});
+  settingsUnread();
+  loadPanelDays();
+  CHECK(gPanelDaysTaken && !gPanelEstimatesTaken && findPanelClient("dev:1") != nullptr);
+  CHECK(removeClientMetadata("dev:1"));
+  CHECK(findPanelClient("dev:1") == nullptr);
+  setSettings(0, "dev:1", kTwoPanels);
+  setSettings(1, "dev:2", kOnePanel);
+  gStored[STORE_CLIENT_CONFIGS] = TANKALARM_STORED_READ;
+  gEstimateWrites = 0;
+  gMillis += 300000;
+  loopEstimates();
+  CHECK(gPanelEstimatesTaken && findPanelClient("dev:1") == nullptr);
+  CHECK(sameEstimate(estimateOf("dev:2"), kept2));
+  const std::string after = hostText(kEstimatesFile);
+  CHECK(gEstimateWrites == 1 && linesIn(after) == 2 && after.find("\"c\":\"dev:1\"") == npos);
+  CHECK(estimateLineOf(after, "dev:2") == estimateLineOf(estimates, "dev:2"));
+  gStored[STORE_CLIENT_CONFIGS] = TANKALARM_STORED_NONE;
+
+  // (4) The marks (gPanelEstimatesGone): emptied once the file is taken up; one for each client
+  // however often it is removed; none for an id longer than a line's; and with more removals than
+  // they hold, the oldest gives way, said on the serial line and in the server log.
+  CHECK(gPanelEstimatesGoneCount == 0);  // after (3)'s take-up
+  writeFileText(days);
+  writeEstimatesText(estimates);
+  setSettings(0, "dev:1", kTwoPanels);
+  setSettings(1, "dev:2", kOnePanel);
+  loseRam({});
+  gEstimateOpensToFail = 1;
+  loadPanelDays();
+  CHECK(!gPanelEstimatesTaken && gPanelEstimatesGoneCount == 0);
+  gLog.clear();
+  gSerial.clear();
+  char uid[24];
+  for (int i = 0; i < PANEL_ESTIMATES_GONE_MAX; ++i) {
+    snprintf(uid, sizeof(uid), "dev:%d", 100 + i);
+    CHECK(!removeClientMetadata(uid));  // nothing of it here: its line, if any, goes at the read
+  }
+  CHECK(!removeClientMetadata("dev:101"));
+  CHECK(!removeClientMetadata("dev:12345678901234567890123456789012345678901234"));  // 48 characters
+  CHECK(gPanelEstimatesGoneCount == PANEL_ESTIMATES_GONE_MAX && panelEstimateGone("dev:100"));
+  CHECK(gSerial.find("WARNING: Panel estimates") == npos && gLog.empty());
+  const char *const longest = "dev:1234567890123456789012345678901234567890123";  // 47 characters, as a line's
+  CHECK(!removeClientMetadata(longest));
+  CHECK(gPanelEstimatesGoneCount == PANEL_ESTIMATES_GONE_MAX && !panelEstimateGone("dev:100"));
+  CHECK(panelEstimateGone("dev:101") && panelEstimateGone(longest));
+  CHECK(gSerial == "WARNING: Panel estimates: more clients removed than are kept while their file waits, this one's "
+                   "line may come back: dev:100\n");
+  CHECK(logHas("Panel estimates: a removed client's line may come back (too many removals while the file waits)",
+               "warn"));
+  gMillis += 300000;
+  loopEstimates();
+  CHECK(gPanelEstimatesTaken && gPanelEstimatesGoneCount == 0);
+  CHECK(sameEstimate(estimateOf("dev:1"), kept1) && sameEstimate(estimateOf("dev:2"), kept2));  // read as written
+  // A removal once the file is taken up marks nothing: its own write takes the line out
+  // (testEstimateSavesAtOnce()).
+  CHECK(removeClientMetadata("dev:2"));
+  CHECK(gPanelEstimatesGoneCount == 0 && hostText(kEstimatesFile).find("\"c\":\"dev:2\"") == npos);
+  removeEstimatesFiles();
+}
+
+// The writes of the estimates that do not wait for the daily one (Copilot's review 6 of PR 348): a
+// save of the settings with another count of panels (notePanelEstimateConfig()) writes the cleared
+// record at once, its lastEnd moved on to a day past the end of the save's half hour (review 7:
+// testEstimateSaveRoundsToTheHalfHour()), and a write that fails is tried
+// again by loop() PANEL_DAYS_RETRY_MS later; the same count changes nothing and writes nothing;
+// while the file is still to be read nothing is written, and the record takes the count when the
+// file is taken up. The removal of a client with an estimate (removeClientData()) writes the file at
+// once without its line; that of a client whose record holds no day writes nothing.
+static void testEstimateSavesAtOnce() {
+  const size_t npos = std::string::npos;
+  const auto noteSettings = [](const char *uid, const char *payload) {
+    JsonDocument doc;
+    CHECK(deserializeJson(doc, payload) == DeserializationError::Ok);
+    notePanelEstimateConfig(uid, doc.as<JsonVariantConst>());
+  };
+  freshServer();
+  setSettings(0, "dev:1", kTwoPanels);
+  setSettings(1, "dev:2", kOnePanel);
+  for (int d = 0; d < 3; ++d) {
+    profileReport("dev:1", d, kHillProf, "18.1", 111);
+    profileReport("dev:2", d, kHillProf, "18.1", 111);
+  }
+  gMillis += 300000;
+  loopEstimates();
+  dfuPanels();
+  const panelday::Estimate kept1 = estimateOf("dev:1");
+  CHECK(linesIn(hostText(kEstimatesFile)) == 3 && kept1.count == 2 && kept1.harvestDays[0] + kept1.harvestDays[1] > 1);
+  CHECK(!gPanelEstimatesDirty);
+
+  // Three panels, saved an hour after the last report, at 09:00:40 UTC: written at once, whatever
+  // the file's daily time, and a restart takes up the record as it was written. lastEnd is a day
+  // past 09:30, the end of the save's half hour.
+  gNow += 3600.0;
+  gMillis += 60000;
+  gEstimateWrites = 0;
+  setSettings(0, "dev:1", kThreePanels);
+  noteSettings("dev:1", kThreePanels);
+  const panelday::Estimate three = estimateOf("dev:1");
+  CHECK(gEstimateWrites == 1 && !gPanelEstimatesDirty && !gPanelEstimatesSaveSoon && !gPanelEstimatesFailed);
+  CHECK(three.count == 3 && three.lastEnd == kDay0 + 3 * kDaySec + 3UL * 1800UL);
+  CHECK(three.pkTenths[0] == 0 && three.pkTenths[1] == 0 && three.vocTenths[0] == 0 && three.vocTenths[1] == 0);
+  CHECK(three.harvestDays[0] + three.harvestDays[1] == 0 && three.fillDays[0] + three.fillDays[1] == 0);
+  loseRam({});
+  loadPanelDays();
+  CHECK(gPanelEstimatesTaken && sameEstimate(estimateOf("dev:1"), three));
+  // The same count again: nothing changes, nothing is written.
+  noteSettings("dev:1", kThreePanels);
+  CHECK(gEstimateWrites == 1 && !gPanelEstimatesDirty && sameEstimate(estimateOf("dev:1"), three));
+  // Two panels an hour later (10:00:40, the half hour ends at 10:30), and the write fails: loop()
+  // tries it again PANEL_DAYS_RETRY_MS after the try, not sooner, and the record waits in memory
+  // meanwhile.
+  gNow += 3600.0;
+  setSettings(0, "dev:1", kTwoPanels);
+  gEstimateWritesToFail = 1;
+  gSerial.clear();
+  noteSettings("dev:1", kTwoPanels);
+  const panelday::Estimate two = estimateOf("dev:1");
+  CHECK(gEstimateWrites == 2 && gPanelEstimatesDirty && gPanelEstimatesFailed);
+  CHECK(gSerial.find("ERROR: Panel estimates not saved, trying again in 5 minutes\n") != npos);
+  CHECK(two.count == 2 && two.lastEnd == kDay0 + 3 * kDaySec + 5UL * 1800UL);
+  gMillis += 299999;
+  loopEstimates();
+  CHECK(gEstimateWrites == 2 && gPanelEstimatesDirty);
+  gMillis += 1;
+  loopEstimates();
+  CHECK(gEstimateWrites == 3 && !gPanelEstimatesDirty && !gPanelEstimatesFailed && !gPanelEstimatesSaveSoon);
+  loseRam({});
+  loadPanelDays();
+  CHECK(sameEstimate(estimateOf("dev:1"), two));
+
+  // While the file is still to be read a save of another count changes nothing and writes nothing;
+  // the record reads the settings when the file is taken up (foldPanelEstimates()), and that clear
+  // asks for the write, which loop() makes.
+  loseRam({});
+  gEstimateOpensToFail = 1;
+  loadPanelDays();
+  CHECK(!gPanelEstimatesTaken);
+  gEstimateWrites = 0;
+  setSettings(0, "dev:1", kOnePanel);
+  noteSettings("dev:1", kOnePanel);
+  CHECK(gEstimateWrites == 0 && estimateOf("dev:1").lastEnd == 0 && estimateOf("dev:1").count == 0);
+  gMillis += 300000;
+  loopEstimates();
+  const panelday::Estimate one = estimateOf("dev:1");
+  CHECK(gPanelEstimatesTaken && gEstimateWrites == 1 && !gPanelEstimatesDirty);
+  CHECK(one.count == 1 && one.lastEnd == two.lastEnd && one.harvestDays[0] + one.harvestDays[1] == 0);
+
+  // The removal of a client with an estimate: the file is written at once, without its line.
+  gEstimateWrites = 0;
+  CHECK(removeClientMetadata("dev:2"));
+  dropSettings("dev:2");
+  const std::string without = hostText(kEstimatesFile);
+  CHECK(gEstimateWrites == 1 && !gPanelEstimatesDirty && !gPanelEstimatesSaveSoon);
+  CHECK(linesIn(without) == 2 && without.find("\"c\":\"dev:2\"") == npos && estimateLineOf(without, "dev:1") != "");
+  // That of a client whose record holds no day (an entry made by its alarm note): no write of the
+  // estimates, and the panel days' at once.
+  panelNote("dev:4", (uint32_t)gNow, 26);
+  CHECK(findPanelClient("dev:4") != nullptr && estimateOf("dev:4").lastEnd == 0);
+  gWrites = 0;
+  CHECK(removeClientMetadata("dev:4"));
+  CHECK(gEstimateWrites == 1 && gWrites == 1 && hostText(kEstimatesFile) == without);
+  CHECK(fileText().find("\"c\":\"dev:4\"") == npos);
+  removeEstimatesFiles();
+}
+
+// A save of another count of panels moves lastEnd on to a day past the end of the half hour that
+// the save falls in by a clock CLOCK_AHEAD_SEC (ten minutes) ahead of the server's, as a client's
+// clock can be (Copilot's reviews 7 and 15 of PR 348; testEstimateSaveWithClientClockAhead()). A
+// day's profile holds the SLOTS whole half hours before the one its report went out in
+// (panelday::heldHalf()), so after a save at 12:49:00, 12:59:00 by such a clock, a report at
+// 12:59:30 a day later still holds the half hour of 12:30, which the old panels gave for 19
+// minutes of it: it is not folded, and neither raises the figures nor is counted. (Before review
+// 7, lastEnd was a day past the save itself, and that report raised the power to the old panels'
+// best.) After a save at 12:50:00, 13:00:00 by such a clock, no half hour of the old panels is in a
+// report that ends past 13:00 a day later, and one at 13:00:30 folds, as a day close after lastEnd:
+// it raises the figures and is not counted. The clock's fraction of a second counts (Copilot's
+// review 8): a save at 12:50:00.5 falls in the half hour of 13:00 by a clock ten minutes ahead, and
+// the report at 13:00:30.5 a day later is not folded either, though by a clock that is right it
+// holds none of the old panels' half hours (the cost of the ten minutes). (Before review 15 that
+// save fell in the half hour of 12:30, and that report raised the power to the old panels' best.)
+static void testEstimateSaveRoundsToTheHalfHour() {
+  const auto noteSettings = [](const char *uid, const char *payload) {
+    JsonDocument doc;
+    CHECK(deserializeJson(doc, payload) == DeserializationError::Ok);
+    notePanelEstimateConfig(uid, doc.as<JsonVariantConst>());
+  };
+  // 13:00 UTC on the day of the third report: the end of the half hour of 12:30, the old panels'
+  // best (kHillProf's highest level).
+  const uint32_t halfEnd = kDay0 + 2UL * kDaySec + 5UL * 3600UL;
+  char more[128];
+  snprintf(more, sizeof(more), ",\"pk\":18.1,\"wh\":111,\"prof\":\"%s\"", kHillProf);
+  for (int way = 0; way < 3; ++way) {
+    freshServer();
+    setSettings(0, "dev:1", kTwoPanels);
+    for (int d = 0; d < 3; ++d) profileReport("dev:1", d, kHillProf, "18.1", 111);
+    gMillis += 300000;
+    loopEstimates();
+    const panelday::Estimate kept = estimateOf("dev:1");
+    CHECK(gPanelEstimatesTaken && kept.count == 2 && kept.lastEnd == kDay0 + 2UL * kDaySec);
+    CHECK(kept.pkTenths[0] == 181 && kept.harvestDays[0] + kept.harvestDays[1] > 1);
+    // One panel, saved at 12:49:00 (way 0), 12:50:00 (way 1) or 12:50:00.5 (way 2): `fast` is the
+    // save's time by a clock ten minutes ahead, a minute before 13:00, at 13:00 or half a second
+    // after it, by which the save of way 2 falls in the half hour that ends at 13:30.
+    const double fast = way == 0 ? halfEnd - 60.0 : (way == 1 ? (double)halfEnd : halfEnd + 0.5);
+    const double save = fast - panelday::CLOCK_AHEAD_SEC;
+    gNow = save;
+    setSettings(0, "dev:1", kOnePanel);
+    noteSettings("dev:1", kOnePanel);
+    const panelday::Estimate one = estimateOf("dev:1");
+    CHECK(one.count == 1 && one.lastEnd == halfEnd + (way == 2 ? 1800UL : 0UL) + kDaySec);
+    CHECK(one.pkTenths[0] == 0 && one.pkTenths[1] == 0 && one.harvestDays[0] + one.harvestDays[1] == 0);
+    // The report 30 seconds past a day after `fast`, from a clock that is right, whose best half
+    // hour is the old panels'.
+    const uint32_t end = (uint32_t)(fast + kDaySec + 30.0);
+    CHECK(panelday::heldHalf(end, 25) == (halfEnd - 1800UL) / 1800UL + (way == 0 ? 0UL : 48UL));
+    dailyReport("dev:1", "", end, 829, 1440, more);
+    CHECK(panelOf("dev:1").strip.size() == 4);  // the day is taken
+    const panelday::Estimate after = estimateOf("dev:1");
+    if (way != 1) {
+      CHECK(after.lastEnd == one.lastEnd && after.pkTenths[0] == 0 && after.pkTenths[1] == 0);
+    } else {
+      CHECK(after.lastEnd == end && after.pkTenths[0] == 181);
+    }
+    CHECK(after.harvestDays[0] + after.harvestDays[1] == 0 && after.count == 1);
+  }
+}
+
+// A client whose clock runs ahead of the server's, after a save of another count of panels
+// (Copilot's review 15 of PR 348). The server takes a report's time from the client's clock where
+// that is no more than CLOCK_AHEAD_SEC (ten minutes) ahead of the time its note reached Notehub
+// (panelday::noteTime()), and the report's half hours are by the client's clock too, so lastEnd
+// moves on to a day past the end of the half hour that the save falls in by a clock that much
+// ahead of the server's. A clock two minutes ahead, and a save at 13:29:00 by the server's clock
+// (13:39:00 by one ten minutes ahead): the report at 13:31 a day later by the client's clock holds
+// its half hour of 13:30 on the day of the save, which began at 13:28 by the server's, before the
+// save, and is not folded; the report a day after it is. (Before, lastEnd was a day past 13:30, and
+// that report raised the power to the old panels' best.) A clock ten minutes ahead, the most that
+// the server takes: after a save at 13:19:59 the report at 13:30:30 a day later by that clock,
+// whose oldest half hour began a second after the save, folds, as a day close after lastEnd; after
+// a save at 13:20:00.5 it is not folded, as that half hour began half a second before the save. A
+// clock fifteen minutes ahead: the server takes the time that its note reached Notehub in place of
+// the client's own, and keeps the day without its profile (notePanelDay()), so the report at
+// 13:45:40 a day after a save at 13:19:00, 13:31:10 by the server's clock, whose oldest half hour
+// began at 13:15, before the save, raises nothing, and nor does the report a day after it: their
+// days move lastEnd on as days of no kind. (Before PR 347 kept such a day's profile out, that
+// report folded, a limit.)
+static void testEstimateSaveWithClientClockAhead() {
+  const auto noteSettings = [](const char *uid, const char *payload) {
+    JsonDocument doc;
+    CHECK(deserializeJson(doc, payload) == DeserializationError::Ok);
+    notePanelEstimateConfig(uid, doc.as<JsonVariantConst>());
+  };
+  // dev:1's report of a day that ends at `t` by its own clock, from a clock `ahead` seconds ahead
+  // of the server's: it went out at t - ahead by the server's clock and reached Notehub 30 seconds
+  // later. Its best half hour is the old panels' (kHillProf's highest level, at 12:30 UTC).
+  const auto report = [](uint32_t t, double ahead) {
+    char json[512];
+    snprintf(json, sizeof(json),
+             "{\"c\":\"dev:1\",\"s\":\"\",\"t\":%lu,\"p\":0,\"v\":12.9,\"vs\":\"mppt\",\"solar\":{\"bv\":12.9,"
+             "\"av\":0.3,\"panel\":{\"seen\":1440,\"sun\":829,\"vMax\":19.2,\"wMax\":54.9,\"pk\":18.1,\"wh\":111,"
+             "\"prof\":\"%s\"}},\"sensors\":[],\"m\":false}",
+             (unsigned long)t, kHillProf);
+    gNow = (double)t - ahead + 40.0;
+    dailyNote(json, (double)t - ahead + 30.0);
+  };
+  // 13:00 UTC on the day of the third report, and the ways: how far the client's clock is ahead,
+  // the save by the server's clock, the report a day later by the client's clock, and whether it
+  // folds.
+  const uint32_t at13 = kDay0 + 2UL * kDaySec + 5UL * 3600UL;
+  struct Way {
+    double ahead;
+    double save;
+    uint32_t t;
+    bool folds;
+  };
+  const Way ways[] = {
+      {120.0, at13 + 29.0 * 60.0, at13 + kDaySec + 31UL * 60UL, false},
+      {600.0, at13 + 19.0 * 60.0 + 59.0, at13 + kDaySec + 30UL * 60UL + 30UL, true},
+      {600.0, at13 + 20.0 * 60.0 + 0.5, at13 + kDaySec + 30UL * 60UL + 30UL, false},
+      {900.0, at13 + 19.0 * 60.0, at13 + kDaySec + 45UL * 60UL + 40UL, false},
+  };
+  for (const Way &w : ways) {
+    freshServer();
+    setSettings(0, "dev:1", kTwoPanels);
+    for (int d = 0; d < 3; ++d) profileReport("dev:1", d, kHillProf, "18.1", 111);
+    gMillis += 300000;
+    loopEstimates();
+    const panelday::Estimate kept = estimateOf("dev:1");
+    CHECK(gPanelEstimatesTaken && kept.count == 2 && kept.lastEnd == kDay0 + 2UL * kDaySec);
+    CHECK(kept.pkTenths[0] == 181 && kept.harvestDays[0] + kept.harvestDays[1] > 1);
+    gNow = w.save;
+    setSettings(0, "dev:1", kOnePanel);
+    noteSettings("dev:1", kOnePanel);
+    // A day past 13:30, or past 14:00 where the save is later than 13:20 by the server's clock
+    // (13:30 by one ten minutes ahead).
+    const panelday::Estimate one = estimateOf("dev:1");
+    const uint32_t cut = at13 + (w.save - at13 <= 20.0 * 60.0 ? 1800UL : 3600UL) + kDaySec;
+    CHECK(one.count == 1 && one.lastEnd == cut && one.pkTenths[0] == 0 && one.pkTenths[1] == 0);
+    // The report's oldest half hour, 13:30 on the day of the save by the client's clock, and when
+    // it began by the server's.
+    const double oldest = (double)panelday::heldHalf(w.t, 27) * panelday::SLOT_SEC - w.ahead;
+    CHECK(panelday::heldHalf(w.t, 27) == (at13 + 1800UL) / 1800UL);
+    report(w.t, w.ahead);
+    // The day is taken, and ends at the client's time, or (fifteen minutes ahead) at the note's,
+    // without its profile.
+    const bool ownTime = w.ahead <= panelday::CLOCK_AHEAD_SEC;
+    const uint32_t end = ownTime ? w.t : (uint32_t)((double)w.t - w.ahead + 30.0);
+    CHECK(panelOf("dev:1").strip.size() == 4 && panelOf("dev:1").strip.newest()->end == end &&
+          panelday::hasProfile(*panelOf("dev:1").strip.newest()) == ownTime);
+    CHECK(ownTime ? (oldest < w.save) != w.folds : (oldest < w.save && !w.folds));
+    const panelday::Estimate after = estimateOf("dev:1");
+    if (w.folds) {
+      CHECK(after.lastEnd == end && after.pkTenths[0] == 181);
+    } else {
+      // Not folded: lastEnd stays, or (fifteen minutes ahead) moves on to the day, of no kind.
+      CHECK(after.lastEnd == (ownTime ? one.lastEnd : end) && after.pkTenths[0] == 0 && after.pkTenths[1] == 0);
+    }
+    CHECK(after.harvestDays[0] + after.harvestDays[1] == 0 && after.count == 1);
+    if (!w.folds) {
+      // The report a day later holds none of the old panels' half hours, and folds; fifteen
+      // minutes ahead it has no profile either, and raises nothing.
+      report(w.t + kDaySec, w.ahead);
+      const panelday::Estimate next = estimateOf("dev:1");
+      CHECK(next.lastEnd == end + kDaySec && next.pkTenths[0] == (ownTime ? 181 : 0) && next.count == 1);
+    }
+  }
+}
+
+// An entry that holds an estimate alone takes its client's first day or alarm (Copilot's review 16
+// of PR 348): it moves to the end of the table, where a new entry goes (findOrCreatePanelClient()),
+// so that the file of panel days and the turn of the owed emails are as on a server without
+// estimates, also where owed emails lie on both sides of it and the turn is before it, at it, after
+// it or past the table's end. Each way is run twice, with the estimate and without, and the two
+// must agree.
+// ---------------------------------------------------------------------------------------------
+// The ids of a file's lines, in their order.
+static std::string idsOfLines(const std::string &text) {
+  std::string ids;
+  size_t at = 0;
+  while (at < text.size()) {
+    size_t end = text.find('\n', at);
+    end = end == std::string::npos ? text.size() : end;
+    if (text.compare(at, 6, "{\"c\":\"") == 0) {
+      const size_t from = at + 6;
+      ids += (ids.empty() ? "" : " ") + text.substr(from, text.find('"', from) - from);
+    }
+    at = end + 1;
+  }
+  return ids;
+}
+// The ids of the table of panels, in its order.
+static std::string tableIds() {
+  std::string ids;
+  for (uint8_t i = 0; i < gPanelClientCount; ++i) {
+    ids += (i == 0 ? "" : " ") + std::string(gPanelClients[i].clientUid);
+  }
+  return ids;
+}
+// Whose email the next pass of the owed emails begins with: the client's id and the email's kind
+// (turnAt()), or "end" for one past the end of the table.
+static std::string turnText() {
+  if (gPanelAlertFirst >= gPanelClientCount) return "end";
+  return std::string(gPanelClients[gPanelAlertFirst].clientUid) + " " + std::to_string(gPanelAlertFirstKind);
+}
+struct EstimateOnlyRun {
+  std::string before;  // the table before dev:2's first day or alarm
+  std::string table;   // ... and after it
+  std::string turn;    // the turn after it
+  std::string file;    // the file of panel days after it
+  std::string tried;   // what each of the next five passes of the owed emails tried, a line each
+  panelday::Estimate kept, after;  // dev:2's estimate before and after it
+};
+// dev:1 begins dropping out, and owes its email, which the file of panel days keeps over a restart.
+// dev:2 has three days with profiles, and so an estimate. After a restart the file of panel days
+// lacks dev:2 (its line damaged, say, and so not read): with `estimate`, the server takes dev:2's
+// estimate up from its own file, into an entry that holds it alone, after dev:1's; without, there
+// is no file of estimates, and dev:2 has no entry. Then dev:3 and dev:4 begin dropping out. The
+// Notecard refuses every panel email, so each pass of the owed emails tries one: the pass after
+// dev:3's report tries dev:1's (dev:4's report comes in the 5 minutes after it), and `passes` more
+// move the turn on. `turnTo` (when not null) then puts it at a client's email of the kind
+// `turnKind` (by the client's id), or one past the end of the table ("end"). Then dev:2's first day
+// is handled (`byAlarm`: its first alarm instead), and the turn is read before loop()'s passes
+// after it.
+static EstimateOnlyRun estimateOnlyRun(bool estimate, int passes, const char *turnTo, uint8_t turnKind, bool byAlarm) {
+  EstimateOnlyRun run;
+  freshServer();
+  setSettings(0, "dev:1", kOnePanel);
+  setSettings(1, "dev:2", kOnePanel);
+  setSettings(2, "dev:3", kOnePanel);
+  setSettings(3, "dev:4", kOnePanel);
+  gCardRefusing = "the solar panel";  // in every panel email
+  gMillis = 1000000;
+  dropBegins("dev:1", "");
+  for (int d = 0; d < 3; ++d) profileReport("dev:2", d, kHillProf, "18.1", 111);
+  gMillis += 300000;
+  loopEstimates();
+  dfuPanels();
+  CHECK(estimateOf("dev:2").lastEnd == kDay0 + 2 * kDaySec);
+  writeFileText(withoutClientLines(fileText(), "dev:2"));
+  if (!estimate) removeEstimatesFiles();
+  restartServer({});
+  gCardRefusing = "the solar panel";
+  for (int n = 0; n < 2; ++n) {
+    gMillis += 300000;
+    loopEstimates();  // takes the file of estimates up
+  }
+  CHECK(gPanelEstimatesTaken && (findPanelClient("dev:2") != nullptr) == estimate);
+  dropBegins("dev:3", "");
+  dropBegins("dev:4", "");
+  CHECK(panelOf("dev:1").owed == panelday::OWED_DROP && panelOf("dev:3").owed == panelday::OWED_DROP &&
+        panelOf("dev:4").owed == panelday::OWED_DROP);
+  for (int n = 0; n < passes; ++n) {
+    gMillis += 300000;
+    retryOwedPanelAlerts();
+  }
+  if (turnTo != nullptr) {
+    const PanelClient *at = findPanelClient(turnTo);
+    CHECK(at != nullptr || strcmp(turnTo, "end") == 0);
+    gPanelAlertFirst = at != nullptr ? (uint8_t)(at - gPanelClients) : gPanelClientCount;
+    gPanelAlertFirstKind = turnKind;
+  }
+  run.before = tableIds();
+  run.kept = estimateOf("dev:2");
+  gMillis += 300000;
+  if (byAlarm) {
+    char note[256];
+    snprintf(note, sizeof(note),
+             "{\"c\":\"dev:2\",\"s\":\"\",\"y\":\"solar\",\"t\":%lu,\"alert\":\"panel_dark\",\"h\":26,\"avMax\":0.3,"
+             "\"bv\":12.64,\"av\":0.21,\"ic\":0,\"se\":true}",
+             (unsigned long)(kDay0 + 9 * kDaySec));
+    gNow = (double)(kDay0 + 9 * kDaySec) + 40.0;
+    alarmNote(note, (double)(kDay0 + 9 * kDaySec) + 30.0);
+  } else {
+    reportHandled("dev:2", "", kDay0 + 9 * kDaySec, 829);
+  }
+  run.table = tableIds();
+  run.turn = turnText();
+  run.after = estimateOf("dev:2");
+  dfuPanels();
+  run.file = idsOfLines(fileText());
+  for (int n = 0; n < 5; ++n) {
+    gMillis += 300000;
+    const size_t from = gEmailTries.size();
+    retryOwedPanelAlerts();
+    run.tried += alertsTriedSince(from) + "\n";
+  }
+  CHECK(gLiveJ == 0);
+  removeEstimatesFiles();
+  return run;
+}
+static void testEstimateOnlyEntryTakesItsFirstDay() {
+  // Where the turn is: where the passes leave it (none: at dev:1's next kind, as the pass after
+  // dev:3's report tried dev:1's email; one and two: at dev:3's and dev:4's next kind), or put at
+  // dev:1's first email, at dev:2 itself at a later kind (it owes nothing, so the pass would begin
+  // with dev:3's first email: on the server without it, the turn is put there), at dev:4's first
+  // email, or one past the end.
+  struct Way {
+    int passes;
+    const char *with;
+    uint8_t withKind;     // where the turn is put on the server with the estimate ...
+    const char *without;  // ... and on the one without (at the first kind)
+    const char *turn;     // the turn after dev:2's first day or alarm
+  };
+  const Way kWays[] = {
+      {0, nullptr, 0, nullptr, "dev:1 1"},  {1, nullptr, 0, nullptr, "dev:3 1"}, {2, nullptr, 0, nullptr, "dev:4 1"},
+      {0, "dev:1", 0, "dev:1", "dev:1 0"},  {0, "dev:2", 3, "dev:3", "dev:3 0"}, {0, "dev:4", 0, "dev:4", "dev:4 0"},
+      {0, "end", 0, "end", "dev:2 0"},
+  };
+  for (int byAlarm = 0; byAlarm < 2; ++byAlarm) {
+    for (const Way &way : kWays) {
+      const EstimateOnlyRun with = estimateOnlyRun(true, way.passes, way.with, way.withKind, byAlarm != 0);
+      const EstimateOnlyRun without = estimateOnlyRun(false, way.passes, way.without, 0, byAlarm != 0);
+      CHECK_TEXT(with.before, "dev:1 dev:2 dev:3 dev:4");
+      CHECK_TEXT(without.before, "dev:1 dev:3 dev:4");
+      CHECK_TEXT(with.table, "dev:1 dev:3 dev:4 dev:2");
+      CHECK_TEXT(without.table, "dev:1 dev:3 dev:4 dev:2");
+      CHECK_TEXT(with.turn, way.turn);
+      CHECK_TEXT(without.turn, way.turn);
+      CHECK_TEXT(with.file, "dev:1 dev:3 dev:4 dev:2");
+      CHECK_TEXT(without.file, with.file);
+      CHECK_TEXT(with.tried, without.tried);
+      // The estimate goes with the entry: kept whole at an alarm, and with the day folded in at a
+      // day of the same count of panels.
+      CHECK(with.kept.lastEnd == kDay0 + 2 * kDaySec);
+      if (byAlarm) {
+        CHECK(sameEstimate(with.after, with.kept));
+      } else {
+        CHECK(with.after.lastEnd == kDay0 + 9 * kDaySec && with.after.count == with.kept.count &&
+              memcmp(with.after.pkTenths, with.kept.pkTenths, sizeof(with.kept.pkTenths)) == 0);
+      }
+    }
+  }
+  // One way in full: one pass leaves the turn at dev:3's next kind, and dev:2's first day arrives.
+  // The passes after it go on with dev:4's email, pass dev:2, which owes none, and go round to
+  // dev:1's and dev:3's.
+  const EstimateOnlyRun with = estimateOnlyRun(true, 1, nullptr, 0, false);
+  CHECK_TEXT(with.tried, "dev:4 drop\ndev:1 drop\ndev:3 drop\ndev:4 drop\ndev:1 drop\n");
+}
+
+// A day longer than the 24 hours of its profile, after a save of another count of panels
+// (Copilot's review 11 of PR 348). A report carries the panel's highest voltage of all the polls
+// since the report before it, and its half hours of the 24 hours before it; a report that could
+// not carry the panel's day leaves it to the next one, which carries 48 hours of polls as one day.
+// After a save an hour past a report, the day that the next report but one carries ends past
+// lastEnd (a day past the end of the save's half hour), and its half hours are the new panel's,
+// but its highest voltage is the old panels', from the hour before the save. It gives no Voc and
+// is not counted as a fill day (panelday::foldPanel()), as the day before it in the strip ended
+// before the save's half hour did; the next day gives the new panel's. (Before, that day's 44.0 V
+// of two panels in series became the Voc of the one panel, the half-year's highest from then on.)
+static void testHeldOverDayAfterCountChange() {
+  const auto noteSettings = [](const char *uid, const char *payload) {
+    JsonDocument doc;
+    CHECK(deserializeJson(doc, payload) == DeserializationError::Ok);
+    notePanelEstimateConfig(uid, doc.as<JsonVariantConst>());
+  };
+  // dev:1's report of the day that ends `d` days after kDay0, covered for `seenMin` minutes with
+  // `sunMin` of sun, its highest panel voltage `vMax` (V) and its half hours `prof` at 18.1 W at
+  // best.
+  const auto report = [](int d, const char *prof, const char *vMax, unsigned seenMin, unsigned sunMin) {
+    char json[512];
+    snprintf(json, sizeof(json),
+             "{\"c\":\"dev:1\",\"s\":\"\",\"t\":%lu,\"p\":0,\"v\":12.9,\"vs\":\"mppt\",\"solar\":{\"bv\":12.9,"
+             "\"av\":0.3,\"panel\":{\"seen\":%u,\"sun\":%u,\"vMax\":%s,\"wMax\":54.9,\"pk\":18.1,\"wh\":111,"
+             "\"prof\":\"%s\"}},\"sensors\":[],\"m\":false}",
+             (unsigned long)(kDay0 + (uint32_t)d * kDaySec), seenMin, sunMin, vMax, prof);
+    gNow = (double)(kDay0 + (uint32_t)d * kDaySec) + 40.0;
+    dailyNote(json, gNow - 10.0);
+  };
+  freshServer();
+  setSettings(0, "dev:1", kTwoPanels);
+  // Two panels in series, 44.0 V at the most: a clear day, then two sunny days on which the
+  // battery fills.
+  report(0, kHillProf, "44.0", 1440, 829);
+  report(1, kTableProf, "44.0", 1440, 829);
+  report(2, kTableProf, "44.0", 1440, 829);
+  gMillis += 300000;
+  loopEstimates();
+  const panelday::Estimate two = estimateOf("dev:1");
+  CHECK(gPanelEstimatesTaken && two.count == 2 && two.lastEnd == kDay0 + 2 * kDaySec);
+  CHECK(two.vocTenths[0] == 440 && two.fillDays[0] == 2 && two.harvestDays[0] == 1);
+  // One panel of 22.0 V, saved an hour after the last report, at 09:00:40 UTC: lastEnd is a day
+  // past 09:30.
+  gNow += 3600.0;
+  setSettings(0, "dev:1", kOnePanel);
+  noteSettings("dev:1", kOnePanel);
+  const panelday::Estimate one = estimateOf("dev:1");
+  CHECK(one.count == 1 && one.lastEnd == kDay0 + 3 * kDaySec + 3UL * 1800UL);
+  CHECK(one.vocTenths[0] == 0 && one.fillDays[0] == 0 && one.harvestDays[0] == 0);
+  // Day 3's report could not carry the panel's day; day 4's carries 48 hours from day 2's report
+  // on, with 44.0 V from before the save.
+  report(4, kTableProf, "44.0", 2880, 1658);
+  CHECK(panelOf("dev:1").strip.size() == 4 && panelOf("dev:1").strip.newest()->seenMin == 2880);
+  const panelday::Estimate held = estimateOf("dev:1");
+  CHECK(held.lastEnd == kDay0 + 4 * kDaySec && held.vocTenths[0] == 0 && held.vocTenths[1] == 0);
+  CHECK(held.fillDays[0] == 0 && held.fillDays[1] == 0 && held.harvestDays[0] == 0 && held.count == 1);
+  // Day 5, 24 hours of the new panel: its Voc, counted.
+  report(5, kTableProf, "22.0", 1440, 829);
+  const panelday::Estimate next = estimateOf("dev:1");
+  CHECK(next.lastEnd == kDay0 + 5 * kDaySec && next.vocTenths[0] == 220 && next.fillDays[0] == 1);
+  CHECK(next.vocTenths[1] == 0 && next.fillDays[1] == 0 && next.harvestDays[0] == 0 && next.count == 1);
+}
+
 int main() {
   const char *const tmp = getenv("TMPDIR");
   snprintf(gDir, sizeof(gDir), "%s/panelharnessXXXXXX", (tmp != nullptr && tmp[0] != '\0') ? tmp : "/tmp");
@@ -11630,6 +12840,15 @@ int main() {
   testFullTable();
   testFileNotReadYet();
   testPanelDaysStoreRules();
+  testEstimatesStoreRules();
+  testEstimatesWaitForUnreadSettings();
+  testEstimateSettingsWaitWhileUnread();
+  testRemovedWhileEstimatesUnread();
+  testEstimateSavesAtOnce();
+  testEstimateSaveRoundsToTheHalfHour();
+  testEstimateSaveWithClientClockAhead();
+  testEstimateOnlyEntryTakesItsFirstDay();
+  testHeldOverDayAfterCountChange();
   testLateReadAsFirst();
   testTooManyWait();
   testLateReadIntoFullTable();

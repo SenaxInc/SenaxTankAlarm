@@ -20,8 +20,11 @@
 # again and again for its length, one that waits for settings that changed; a shade's hours on the
 # server's clock and shades held over a restart; the file's lines with profiles; the battery's
 # settings, emails and lines; fortnights of days through the sketch's own calls; the longest alert,
-# addresses longer than the buffer holds), with memory, Strings and reads of the file that fail, a
-# 32-bit clock that wraps and a Notecard that refuses.
+# addresses longer than the buffer holds), the file of panel estimates (under the stored files'
+# rules, its wait for the saved client settings while they are unread, the writes at once after
+# another count of panels and after a removal, and the lines of clients removed while it waited,
+# which its read drops), with memory, Strings and reads of the file that fail, a 32-bit clock that
+# wraps and a Notecard that refuses.
 #
 # It runs the sketch's own sendEmailAlert() and loadContactsConfig() on Arduino's own String: the
 # String.h and String.cpp of ArduinoCore-API, which the Opta's core is built on, with String.cpp
