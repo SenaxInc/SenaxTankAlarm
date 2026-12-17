@@ -469,7 +469,9 @@ static void testClientSketchText(const char *path) {
   CHECK(countOf(text, "  doc[\"_sv\"] = NOTEFILE_SCHEMA_VERSION;\n") == 1);
 
   const char *init = strstr(text, "  uint8_t part = 0;\n");
-  const char *loop = init ? strstr(init, "  while (monitorCursor < eligibleCount) {\n") : nullptr;
+  // The loop of parts also makes part 0 for a client without monitors (#351); the loop over the
+  // monitors inside it is indented further, and is not this one.
+  const char *loop = init ? strstr(init, "  while (monitorCursor < eligibleCount || part == 0) {\n") : nullptr;
   const char *stamp = loop ? strstr(loop, "    doc[\"p\"] = part;  // 0-based part number\n") : nullptr;
   const char *block = stamp ? strstr(stamp, "    if (part == 0) {\n") : nullptr;
   const char *sig = block ? strstr(block, "        JsonObject sigObj = doc[\"sig\"].to<JsonObject>();\n") : nullptr;
