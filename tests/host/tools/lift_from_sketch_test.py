@@ -546,6 +546,43 @@ def check_joined_lines(work):
            ["@SKETCH", "@OUT", "--variable", "gA"], "\nstatic int gA = 3;\n")
 
 
+def check_code_in_place():
+    """code_in_place(), which another script imports: the sketch as the searches read it, each
+    character where it stands, so that the braces that are left are the code's."""
+    sys.path.insert(0, HERE)
+    import lift_from_sketch
+    sketch = ("static int f(int x) {\n"
+              "  // }\n"
+              "  /* { */\n"
+              "  const char *s = \"}\";\n"
+              "  char c = '{';\n"
+              "  const char *r = R\"x(})x\";\n"
+              "  long n = 1'000; char d = '}';\n"
+              "#if 0\n"
+              "  {\n"
+              "#endif\n"
+              "  return x;\n"
+              "}\n")
+    code = lift_from_sketch.code_in_place(sketch)
+    check(len(code) == len(sketch), "code_in_place(): %d characters for %d" % (len(code), len(sketch)))
+    braces = [i for i, c in enumerate(code) if c in "{}"]
+    check(braces == [sketch.index("{"), len(sketch) - 2],
+          "code_in_place(): braces in comments, literals and a dead branch left at %r" % braces)
+    check(code.startswith("static int f(int x) {\n") and "long n = 1'000; char d = " in code
+          and code.endswith("  return x;\n}\n"), "code_in_place(): the code moved or changed: %r" % code)
+    # A line splice: its characters stay where they are; the comment that it carries on to the next
+    # line takes that line's brace with it.
+    sketch = "static int f() {\n  // a \\\n  }\n  return \\\n0;\n}\n"
+    code = lift_from_sketch.code_in_place(sketch)
+    check(len(code) == len(sketch), "code_in_place() with splices: %d characters for %d"
+          % (len(code), len(sketch)))
+    braces = [i for i, c in enumerate(code) if c in "{}"]
+    check(braces == [sketch.index("{"), len(sketch) - 2],
+          "code_in_place() with splices: a brace in a comment carried on by a splice left at %r" % braces)
+    check(code.count("\n") == sketch.count("\n") and "  return \\\n0;\n}\n" in code
+          and code[sketch.index("\\")] == "\\", "code_in_place() with splices: %r" % code)
+
+
 def check_names(work):
     sketch = ("#define ONE 1\n#  define TWO (ONE + 1)  // two\n#define LONG 1 + \\\n  2\n"
               "static int gA = 3;\nstatic const char *gB = \"b\";\n"
@@ -706,6 +743,7 @@ def main():
         check_literals(work)
         check_what_is_read(work)
         check_joined_lines(work)
+        check_code_in_place()
         check_names(work)
         check_arguments(work)
     if failed:

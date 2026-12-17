@@ -42,6 +42,10 @@ GLOBALS = [
     'gPowerState',
     'gNextDailyReportEpoch',
     'gNotecardAvailable',
+    # loop()'s report lines: a daily report that was not sent for lack of memory.
+    'gDailyReportGivenUp',
+    'gDailyReportGivenUpMillis',
+    'gDailyReportTries',
 ]
 
 # Whole functions, by name.
@@ -179,6 +183,10 @@ def main():
     piece(found.start(), found.group(0))
     found = only(text, r'^enum PowerState\b[^{;]*\{[^}]*\};', 'enum PowerState')
     piece(found.start(), found.group(0))
+    # The retry of a daily report that was not sent: loop()'s report lines use both.
+    for name in ('DAILY_REPORT_RETRY_MS', 'DAILY_REPORT_TRIES'):
+        found = only(text, r'^#define %s [^\n]*$' % name, name)
+        piece(found.start(), found.group(0))
 
     resets = []
     for name in GLOBALS:

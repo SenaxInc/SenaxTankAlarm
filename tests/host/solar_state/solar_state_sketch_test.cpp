@@ -367,6 +367,8 @@ static void performStartupDebounce();
 // suite's subject.
 static int gReportsSent = 0;
 static void sendDailyReport() { ++gReportsSent; }
+// The end of the solar panel's day, which loop() calls after the report. Not this suite's subject.
+static void finishPanelDay() {}
 
 #include "solar_state_lifted.inc"
 
