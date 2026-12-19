@@ -14,8 +14,9 @@
 //
 // The code under test is the code itself. The header is included as it stands; out of the
 // sketch, ../tools/lift_from_sketch.py copies sensorChange24h() and findSensorHistory(), with
-// the server's own filing of a reading (recordTelemetrySnapshot()), and lift_parts.py the two
-// structs and, from each of the four functions that send the figure, the block that does it.
+// the server's own filing of a reading (recordTelemetrySnapshot()) and dailyReadingEndsFault(),
+// and lift_parts.py the two structs, from each of the four functions that send the figure the
+// block that does it, and from handleDaily() the line that calls dailyReadingEndsFault().
 
 #include <math.h>
 #include <stdint.h>
@@ -99,6 +100,7 @@ struct Ring {
   uint16_t cap;
   uint16_t count = 0;
   uint16_t writeIndex = 0;
+  uint16_t legacy = 0;  // how many of its oldest entries older firmware saved (legacyCount)
 
   explicit Ring(uint16_t capacity) : snaps(capacity), cap(capacity) {
     for (TelemetrySnapshot &snap : snaps) snap = TelemetrySnapshot{0.0, 0.0f, 0.0f};
@@ -113,8 +115,8 @@ struct Ring {
 
 static Answer ask(const Ring &ring, double epoch, float level) {
   float change = UNTOUCHED;
-  const bool has = warmRingChangeOverDay(ring.snaps.data(), ring.cap, ring.count, ring.writeIndex, epoch,
-                                         level, &change);
+  const bool has = warmRingChangeOverDay(ring.snaps.data(), ring.cap, ring.count, ring.writeIndex,
+                                         ring.legacy, epoch, level, &change);
   if (!has) CHECK(change == UNTOUCHED);
   return Answer{has, change};
 }
@@ -471,11 +473,11 @@ static void aReadingThatIsNone() {
 
   // No ring, and nowhere to put the figure
   float change = UNTOUCHED;
-  CHECK(!warmRingChangeOverDay(nullptr, 8, 3, 3, T0, 33.5f, &change));
+  CHECK(!warmRingChangeOverDay(nullptr, 8, 3, 3, 0, T0, 33.5f, &change));
   CHECK(change == UNTOUCHED);
-  CHECK(!warmRingChangeOverDay(ring.snaps.data(), ring.cap, ring.count, ring.writeIndex, T0, 33.5f, nullptr));
+  CHECK(!warmRingChangeOverDay(ring.snaps.data(), ring.cap, ring.count, ring.writeIndex, 0, T0, 33.5f, nullptr));
   // A ring of no places
-  CHECK(!warmRingChangeOverDay(ring.snaps.data(), 0, 0, 0, T0, 33.5f, &change));
+  CHECK(!warmRingChangeOverDay(ring.snaps.data(), 0, 0, 0, 0, T0, 33.5f, &change));
   CHECK(change == UNTOUCHED);
 
   // And with all of it there, a figure
@@ -484,15 +486,115 @@ static void aReadingThatIsNone() {
   CHECK(a.change == 3.5f);
 }
 
+// The entries that older firmware saved, the ring's `legacy` oldest, are no readings: one of
+// them can be a value sent again, a stand-in or filed at the time it arrived (S-D03)
+static void olderFirmwaresEntries() {
+  // A ring of nothing but those: no figure, though one of them is of that very second
+  Ring all(8);
+  all.add(T0 - 30 * HOUR, 10.0f).add(T0 - DAY, 30.0f).add(T0 - 18 * HOUR, 22.0f);
+  CHECK(ask(all, T0, 33.5f).has);  // as readings they would give one
+  all.legacy = 3;
+  CHECK(!ask(all, T0, 33.5f).has);
+
+  // The 0 that such firmware filed for a read that failed, at the second a day before the
+  // reading: no rise of the whole level
+  Ring zero(8);
+  zero.add(T0 - 2 * DAY, 33.0f).add(T0 - DAY, 0.0f);
+  zero.legacy = 2;
+  CHECK(!ask(zero, T0, 33.5f).has);
+
+  // One of them at that very second and two readings around it: the line between the two
+  Ring second(8);
+  second.add(T0 - DAY, 99.0f).add(T0 - 30 * HOUR, 10.0f).add(T0 - 18 * HOUR, 22.0f);
+  second.legacy = 1;
+  Answer a = ask(second, T0, 25.0f);
+  CHECK(a.has);
+  CHECK(a.change == 9.0f);
+
+  // One of them is not the reading before that time (it is nearer to it than the reading
+  // that counts) ...
+  Ring before(8);
+  before.add(T0 - 25 * HOUR, 99.0f).add(T0 - 30 * HOUR, 10.0f).add(T0 - 18 * HOUR, 22.0f);
+  before.legacy = 1;
+  a = ask(before, T0, 25.0f);
+  CHECK(a.has);
+  CHECK(a.change == 9.0f);
+  // ... nor the one after it
+  Ring after(8);
+  after.add(T0 - 20 * HOUR, 99.0f).add(T0 - 30 * HOUR, 10.0f).add(T0 - 18 * HOUR, 22.0f);
+  after.legacy = 1;
+  a = ask(after, T0, 25.0f);
+  CHECK(a.has);
+  CHECK(a.change == 9.0f);
+
+  // With the only reading before that time among them, there is none: no figure
+  Ring only(8);
+  only.add(T0 - 30 * HOUR, 10.0f).add(T0 - 18 * HOUR, 22.0f);
+  only.legacy = 1;
+  CHECK(!ask(only, T0, 25.0f).has);
+
+  // Just the `legacy` oldest are left out, not one more and not one fewer: of four entries
+  // that are each of that very second, the oldest that is a reading counts
+  for (uint16_t legacy = 0; legacy <= 5; ++legacy) {
+    Ring four(8);
+    four.add(T0 - DAY, 10.0f).add(T0 - DAY, 20.0f).add(T0 - DAY, 30.0f).add(T0 - DAY, 40.0f);
+    four.legacy = legacy;
+    a = ask(four, T0, 50.0f);
+    CHECK(a.has == (legacy < 4));
+    if (a.has) CHECK(a.change == 50.0f - 10.0f * (float)(legacy + 1));
+  }
+
+  // They are the oldest where the ring's entries begin, wherever its write position stands:
+  // a full ring that has started over, at each place
+  for (uint16_t turn = 0; turn < 5; ++turn) {
+    Ring full(5);
+    for (uint16_t i = 0; i < turn; ++i) full.add(T0 - 2 * HOUR, 70.0f);  // written over below
+    full.add(T0 - DAY, 99.0f).add(T0 - 25 * HOUR, 98.0f);                // older firmware's
+    full.add(T0 - 30 * HOUR, 10.0f).add(T0 - 18 * HOUR, 22.0f).add(T0 - HOUR, 24.0f);
+    full.legacy = 2;
+    a = ask(full, T0, 25.0f);
+    CHECK(a.has);
+    CHECK(a.change == 9.0f);
+    full.legacy = 3;  // the reading before that time too
+    CHECK(!ask(full, T0, 25.0f).has);
+  }
+  // ... and in a ring that is not full and does not start at the array's start
+  Ring window(6);
+  for (TelemetrySnapshot &snap : window.snaps) snap = TelemetrySnapshot{T0 - DAY, 99.0f, 0.0f};
+  window.snaps[4] = TelemetrySnapshot{T0 - DAY, 98.0f, 0.0f};       // older firmware's
+  window.snaps[5] = TelemetrySnapshot{T0 - 30 * HOUR, 10.0f, 0.0f};
+  window.snaps[0] = TelemetrySnapshot{T0 - 18 * HOUR, 22.0f, 0.0f};
+  window.count = 3;
+  window.writeIndex = 1;
+  window.legacy = 1;
+  a = ask(window, T0, 25.0f);
+  CHECK(a.has);
+  CHECK(a.change == 9.0f);
+
+  // More of them than the ring holds (a damaged count): no entry is a reading, and nothing
+  // is read past the ring
+  Ring damaged(4);
+  damaged.add(T0 - 30 * HOUR, 10.0f).add(T0 - 18 * HOUR, 22.0f);
+  damaged.legacy = 3;
+  CHECK(!ask(damaged, T0, 25.0f).has);
+  damaged.legacy = 0xFFFF;
+  CHECK(!ask(damaged, T0, 25.0f).has);
+  damaged.count = 0xFFFF;  // a count beyond the ring's size reads the ring once
+  CHECK(!ask(damaged, T0, 25.0f).has);
+  damaged.legacy = 0;
+  CHECK(ask(damaged, T0, 25.0f).has);
+}
+
 // The same question answered in another way, for the walk below: from the list of what was
-// filed, oldest first, and not from the ring's memory
-static bool changeByTheBook(const std::vector<TelemetrySnapshot> &filed, double epoch, float level,
-                            double *change) {
+// filed, oldest first, and not from the ring's memory. Its `legacy` first are older firmware's.
+static bool changeByTheBook(const std::vector<TelemetrySnapshot> &filed, size_t legacy, double epoch,
+                            float level, double *change) {
   if (!std::isfinite(level)) return false;
   const double dayBefore = epoch - 86400.0;
   const TelemetrySnapshot *before = nullptr;
   const TelemetrySnapshot *after = nullptr;
-  for (const TelemetrySnapshot &snap : filed) {
+  for (size_t i = legacy; i < filed.size(); ++i) {
+    const TelemetrySnapshot &snap = filed[i];
     if (!(snap.timestamp > 0.0) || !std::isfinite(snap.level)) continue;
     if (snap.timestamp <= dayBefore && (!before || snap.timestamp > before->timestamp)) before = &snap;
     if (snap.timestamp > dayBefore && snap.timestamp < epoch && (!after || snap.timestamp < after->timestamp)) {
@@ -522,9 +624,10 @@ static uint32_t nextRandom(uint32_t below) {
 
 // 300,000 rings of 1 to 9 places, with up to 24 snapshots filed in any order of time at whole
 // hours around the day before a reading (so that the same times, that very second and the gap
-// limit come up often), some of them no readings, against the answer by the book
+// limit come up often), some of them no readings, in one ring of four some of the oldest
+// entries older firmware's, against the answer by the book
 static void aWalkOfRings() {
-  long withFigure = 0, without = 0, overGap = 0, exact = 0;
+  long withFigure = 0, without = 0, overGap = 0, exact = 0, olderChanged = 0;
   for (long trial = 0; trial < 300000; ++trial) {
     const uint16_t cap = (uint16_t)(1 + nextRandom(9));
     Ring ring(cap);
@@ -551,11 +654,19 @@ static void aWalkOfRings() {
       if (filed.size() > cap) filed.erase(filed.begin());
     }
     const float level = (nextRandom(60) == 0) ? NOT_A_NUMBER : (float)nextRandom(41) - 5.0f;
+    // Up to two more than the ring holds
+    if (nextRandom(4) == 0) ring.legacy = (uint16_t)nextRandom((uint32_t)ring.count + 3);
     double expected = 0.0;
-    const bool expectFigure = changeByTheBook(filed, epoch, level, &expected);
+    const bool expectFigure = changeByTheBook(filed, ring.legacy, epoch, level, &expected);
+    if (ring.legacy > 0) {
+      // How often those entries decide the answer: with them as readings it is another
+      double asReadings = 0.0;
+      const bool figureAsReadings = changeByTheBook(filed, 0, epoch, level, &asReadings);
+      if (figureAsReadings != expectFigure || (expectFigure && fabs(asReadings - expected) > 1e-3)) ++olderChanged;
+    }
     float change = UNTOUCHED;
-    const bool has = warmRingChangeOverDay(ring.snaps.data(), ring.cap, ring.count, ring.writeIndex, epoch,
-                                           level, &change);
+    const bool has = warmRingChangeOverDay(ring.snaps.data(), ring.cap, ring.count, ring.writeIndex,
+                                           ring.legacy, epoch, level, &change);
     if (has != expectFigure || (has && !(fabs((double)change - expected) <= 1e-4)) ||
         (!has && change != UNTOUCHED)) {
       ++failures;
@@ -564,9 +675,12 @@ static void aWalkOfRings() {
       if (failures > 20) return;
     }
     ++checks;
+    // What the ring holds as readings: not older firmware's entries
+    std::vector<TelemetrySnapshot> readings;
+    for (size_t i = ring.legacy; i < filed.size(); ++i) readings.push_back(filed[i]);
     if (has) {
       ++withFigure;
-      for (const TelemetrySnapshot &snap : filed) {
+      for (const TelemetrySnapshot &snap : readings) {
         if (snap.timestamp == dayBefore && std::isfinite(snap.level)) {
           ++exact;
           break;
@@ -576,7 +690,7 @@ static void aWalkOfRings() {
       ++without;
       // How many of those had readings on both sides and were refused for the gap alone
       bool anyBefore = false;
-      for (const TelemetrySnapshot &snap : filed) {
+      for (const TelemetrySnapshot &snap : readings) {
         if (snap.timestamp > 0.0 && snap.timestamp <= dayBefore && std::isfinite(snap.level)) anyBefore = true;
       }
       if (anyBefore && std::isfinite(level)) ++overGap;
@@ -587,8 +701,10 @@ static void aWalkOfRings() {
   CHECK(without > 50000);
   CHECK(overGap > 5000);
   CHECK(exact > 5000);
-  printf("    walk: %ld rings with a figure (%ld from a snapshot of that second), %ld without (%ld for the gap)\n",
-         withFigure, exact, without, overGap);
+  CHECK(olderChanged > 5000);
+  printf("    walk: %ld rings with a figure (%ld from a snapshot of that second), %ld without (%ld for the gap); "
+         "older firmware's entries decided %ld\n",
+         withFigure, exact, without, overGap, olderChanged);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -632,6 +748,7 @@ static void addServerSerialLog(const char *message, const char *level, const cha
 #undef strlcpy
 
 #include <day_change_writers.inc>  // made by lift_parts.py: the four blocks that send the figure
+#include <day_change_calls.inc>    // made by lift_parts.py: handleDaily()'s call, as dailyEntryFault()
 
 }  // namespace server
 
@@ -669,7 +786,8 @@ static SensorRecord &newSensor(const char *uid, uint8_t sensorIndex) {
 
 // What the three note handlers leave in a sensor's record and its history. They are not
 // lifted (other pull requests change them, and they take most of the sketch with them), so
-// these say what each does with a reading:
+// these say what each does with a reading. One line of handleDaily() is lifted and run: the
+// one that lets a reading end a fault (dailyEntryFault(), made by lift_parts.py).
 //
 // A telemetry note with a fresh reading (handleTelemetry()): the record takes the level and
 // the note's time, which is later than the time the reading was taken (`taken`, a whole minute
@@ -681,13 +799,31 @@ static void telemetry(SensorRecord &rec, double taken, float level, double noteA
   rec.lastUpdateEpoch = taken + noteAfter;
   recordTelemetrySnapshot(rec.clientUid, "Wellsite", rec.sensorIndex, 48.0f, level, 0.0f, taken);
 }
+// A sensor's entry of a daily report as the server reads one, from its text
+static JsonDocument gEntryDoc;
+static JsonObject entryOf(const char *json) {
+  gEntryDoc.clear();
+  const DeserializationError error = deserializeJson(gEntryDoc, json);
+  CHECK(!error);
+  return gEntryDoc.as<JsonObject>();
+}
 // A reading in a daily report (handleDaily()): the record takes the level and the time the
-// reading was taken, and the history files it at that time. The report itself comes later.
+// reading was taken, the handler's own line says what becomes of an earlier fault, and the
+// history files the reading at the time it was taken. The report itself comes later.
 static void daily(SensorRecord &rec, double taken, float level, double reportAfter = 28.0) {
   if (hostNow < taken + reportAfter) hostNow = taken + reportAfter;
   rec.currentValue = level;
+  dailyEntryFault(&rec, entryOf("{\"k\":1,\"st\":\"currentLoop\",\"ma\":14.66,\"t\":1797408000}"));
   rec.lastUpdateEpoch = taken;
   recordTelemetrySnapshot(rec.clientUid, "Wellsite", rec.sensorIndex, 48.0f, level, 0.0f, taken);
+}
+// A current-loop sensor's entry of a daily report that is flagged and brings no current
+// (handleDaily(), "Fix 8"): the record keeps the level it has and takes the entry's time,
+// which is the last good reading's. Nothing is filed. `entry` is the entry's text.
+static void flaggedDaily(SensorRecord &rec, double at, const char *entry, double reportAfter = 28.0) {
+  if (hostNow < at + reportAfter) hostNow = at + reportAfter;
+  dailyEntryFault(&rec, entryOf(entry));
+  rec.lastUpdateEpoch = at;
 }
 // An alarm note (handleAlarm()): the record takes the note's level and time. Nothing is filed.
 static void alarmNote(SensorRecord &rec, double at, float level) {
@@ -1034,6 +1170,152 @@ static void aFaultedReading() {
   CHECK(a.change > 0.5f && a.change < 0.6f);
 }
 
+// A fault that a telemetry note left ends with the sensor's next healthy reading, also when a
+// daily report brings it. The daily handler never touched the fault, so the card showed FAULT
+// through every healthy daily reading until the sensor's next telemetry, and there would have
+// been no figure for as long. The handler's own line (dailyEntryFault()) and the function it
+// calls (dailyReadingEndsFault()) are the sketch's.
+static void aFaultThenADailyReading() {
+  reset();
+  SensorRecord &rec = newSensor(CLIENT, 1);
+  hostStrlcpy(rec.sensorType, "currentLoop", sizeof(rec.sensorType));
+  daily(rec, T0 + 8 * HOUR, 33.0f);
+  daily(rec, T0 + DAY + 8 * HOUR, 33.5f);
+  CHECK(card(rec).has);
+
+  // A read that failed, asked for in the afternoon
+  faultedTelemetry(rec, T0 + DAY + 15 * HOUR, "read_fail");
+  CHECK_TEXT(rec.sensorFault, "read_fail");
+  CHECK(!card(rec).has);
+
+  // The night's report says the sensor still fails: flagged, with the fault and no current.
+  // The record keeps its level and its fault.
+  flaggedDaily(rec, T0 + DAY + 8 * HOUR,
+               "{\"k\":1,\"st\":\"currentLoop\",\"fault\":\"read_fail\",\"ma_raw\":0.02,\"sf\":1,\"ru\":1,"
+               "\"t\":1797494400}");
+  CHECK_TEXT(rec.sensorFault, "read_fail");
+  CHECK(!card(rec).has);
+
+  // The next night's report brings a healthy reading: the fault is over, and the figure is
+  // that reading against the one of two days before... which is too far back. A day later
+  // there is one again.
+  daily(rec, T0 + 3 * DAY + 8 * HOUR, 33.9f);
+  CHECK_TEXT(rec.sensorFault, "");
+  CHECK(!card(rec).has);
+  daily(rec, T0 + 4 * DAY + 8 * HOUR, 34.0f);
+  Answer a = card(rec);
+  CHECK(a.has);
+  CHECK_NEAR(a.change, 0.1, 1e-4);
+
+  // A fault in the afternoon and a healthy reading in the next report: the figure of that
+  // reading, against the report of the day before
+  faultedTelemetry(rec, T0 + 4 * DAY + 15 * HOUR, "open_loop");
+  CHECK(!card(rec).has);
+  daily(rec, T0 + 5 * DAY + 8 * HOUR, 34.4f);
+  CHECK_TEXT(rec.sensorFault, "");
+  a = card(rec);
+  CHECK(a.has);
+  CHECK_NEAR(a.change, 0.4, 1e-4);
+
+  // The fault goes the way of the level, in the order in which the notes are handled: the
+  // server handles a poll's telemetry notes before its daily reports. A report that was built
+  // before a faulted note and comes in with it gives the record its own reading back (level
+  // and time), and that reading has no fault. The figure is that reading's.
+  faultedTelemetry(rec, T0 + 6 * DAY + 8 * HOUR + 19 * 60, "read_fail");
+  CHECK(!card(rec).has);
+  daily(rec, T0 + 6 * DAY + 8 * HOUR, 34.9f);
+  CHECK_TEXT(rec.sensorFault, "");
+  CHECK(rec.currentValue == 34.9f && rec.lastUpdateEpoch == T0 + 6 * DAY + 8 * HOUR);
+  a = card(rec);
+  CHECK(a.has);
+  CHECK_NEAR(a.change, 0.5, 1e-4);
+
+  // What ends a fault and what does not, by the entry. Each is asked of the function and of
+  // the handler's line.
+  const char *const healthy[] = {
+      "{}",
+      "{\"k\":1,\"st\":\"currentLoop\",\"ma\":14.66,\"t\":1797408000}",
+      "{\"k\":1,\"lvl\":0,\"cap\":48}",       // a level of 0 is a reading
+      "{\"k\":1,\"sf\":0,\"ru\":0}",          // flags that say no
+      "{\"k\":1,\"fault\":null}",              // no fault
+  };
+  const char *const flagged[] = {
+      "{\"k\":1,\"sf\":1}",
+      "{\"k\":1,\"ru\":1}",
+      "{\"k\":1,\"sf\":1,\"ru\":1}",
+      "{\"k\":1,\"sf\":0,\"ru\":1}",
+      "{\"k\":1,\"sf\":2}",
+      "{\"k\":1,\"ru\":2}",
+      "{\"k\":1,\"fault\":\"read_fail\"}",     // a fault of its own, without a flag
+      "{\"k\":1,\"fault\":\"\"}",              // ... also one without a name
+      "{\"k\":1,\"st\":\"currentLoop\",\"fault\":\"read_fail\",\"ma_raw\":0.02,\"ru\":1}",
+      "{\"k\":1,\"ma\":14.66,\"ru\":1}",       // a current with a flag: an older client's
+  };
+  for (const char *entry : healthy) {
+    hostStrlcpy(rec.sensorFault, "read_fail", sizeof(rec.sensorFault));
+    dailyReadingEndsFault(rec, entryOf(entry));
+    CHECK_TEXT(rec.sensorFault, "");
+    hostStrlcpy(rec.sensorFault, "read_fail", sizeof(rec.sensorFault));
+    dailyEntryFault(&rec, entryOf(entry));
+    CHECK_TEXT(rec.sensorFault, "");
+    // ... and a record without a fault stays without
+    dailyEntryFault(&rec, entryOf(entry));
+    CHECK_TEXT(rec.sensorFault, "");
+  }
+  for (const char *entry : flagged) {
+    hostStrlcpy(rec.sensorFault, "read_fail", sizeof(rec.sensorFault));
+    dailyReadingEndsFault(rec, entryOf(entry));
+    CHECK_TEXT(rec.sensorFault, "read_fail");
+    dailyEntryFault(&rec, entryOf(entry));
+    CHECK_TEXT(rec.sensorFault, "read_fail");
+    // It sets none either: the record keeps the last good level for such an entry, which a
+    // fault on the card would hide
+    rec.sensorFault[0] = '\0';
+    dailyReadingEndsFault(rec, entryOf(entry));
+    dailyEntryFault(&rec, entryOf(entry));
+    CHECK_TEXT(rec.sensorFault, "");
+  }
+
+  // The fault of the sensor that the entry is of
+  SensorRecord &other = newSensor(CLIENT, 2);
+  hostStrlcpy(rec.sensorFault, "read_fail", sizeof(rec.sensorFault));
+  hostStrlcpy(other.sensorFault, "open_loop", sizeof(other.sensorFault));
+  dailyEntryFault(&rec, entryOf("{\"k\":1,\"ma\":14.66}"));
+  CHECK_TEXT(rec.sensorFault, "");
+  CHECK_TEXT(other.sensorFault, "open_loop");
+  // ... and the other way round
+  hostStrlcpy(rec.sensorFault, "read_fail", sizeof(rec.sensorFault));
+  dailyEntryFault(&other, entryOf("{\"k\":2,\"ma\":9.5}"));
+  CHECK_TEXT(other.sensorFault, "");
+  CHECK_TEXT(rec.sensorFault, "read_fail");
+  // Nothing else of the record: in one whose every byte is 1, a 0 or an empty text written
+  // anywhere shows. A healthy entry ends the fault text and leaves the rest, a flagged one
+  // leaves all of it.
+  SensorRecord ones;
+  memset(&ones, 1, sizeof(ones));
+  SensorRecord filled;
+  memset(&filled, 1, sizeof(filled));
+  dailyEntryFault(&filled, entryOf("{\"k\":1,\"sf\":1,\"fault\":\"read_fail\"}"));
+  CHECK(memcmp(&filled, &ones, sizeof(filled)) == 0);
+  dailyEntryFault(&filled, entryOf("{\"k\":1,\"ma\":14.66}"));
+  CHECK(filled.sensorFault[0] == '\0');
+  filled.sensorFault[0] = 1;
+  CHECK(memcmp(&filled, &ones, sizeof(filled)) == 0);
+
+  // A flagged entry on a record without a fault: the level and the figure it had
+  reset();
+  SensorRecord &kept = newSensor(CLIENT, 1);
+  hostStrlcpy(kept.sensorType, "currentLoop", sizeof(kept.sensorType));
+  daily(kept, T0 + 8 * HOUR, 33.0f);
+  daily(kept, T0 + DAY + 8 * HOUR, 33.5f);
+  flaggedDaily(kept, T0 + DAY + 8 * HOUR, "{\"k\":1,\"st\":\"currentLoop\",\"fault\":\"read_fail\",\"ru\":1}", DAY);
+  CHECK_TEXT(kept.sensorFault, "");
+  CHECK(kept.currentValue == 33.5f);
+  a = card(kept);
+  CHECK(a.has);
+  CHECK(a.change == 0.5f);
+}
+
 // A float switch has a state and no level: no figure, whatever its history holds. The cards
 // of the dashboard and the Viewer show none for one, and the site page showed what it was
 // sent ("+1.0 in/24h"). Every other kind of sensor has its figure.
@@ -1224,6 +1506,79 @@ static void aRingThatWasPacked() {
   }
   CHECK(stillThere);
   CHECK(!card(rec).has);
+}
+
+// A history that older firmware saved. loadHotTierSnapshot() counts its entries as the
+// history's legacyCount: any of them can be a value sent again, a stand-in or filed at the time
+// it arrived. They are no readings for the figure, so the first one comes a day after the
+// first reading that this firmware filed.
+static void olderFirmwaresHistory() {
+  reset();
+  SensorRecord &rec = newSensor(CLIENT, 1);
+  daily(rec, T0 + 8 * HOUR, 33.0f);
+  daily(rec, T0 + DAY + 8 * HOUR, 33.2f);
+  CHECK(card(rec).has);
+  SensorHourlyHistory *hist = &gSensorHistory[0];
+  // As that firmware filed a read that failed, and as the update's first start leaves the
+  // history that it reads
+  hist->snapshots[1].level = 0.0f;
+  hist->legacyCount = hist->snapshotCount;
+  CHECK(!card(rec).has);
+
+  // The first reading after the update, a day after that 0. As a reading the 0 would make
+  // the figure the whole level ("+33.4").
+  daily(rec, T0 + 2 * DAY + 8 * HOUR, 33.4f);
+  CHECK(hist->snapshotCount == 3 && hist->legacyCount == 2);
+  CHECK(!card(rec).has);
+  // ... and one asked for at midday, between two of those entries and the new one
+  telemetry(rec, T0 + 2 * DAY + 18 * HOUR, 33.6f);
+  CHECK(!card(rec).has);
+  // A day after the first reading that this firmware filed, there is a figure
+  daily(rec, T0 + 3 * DAY + 8 * HOUR, 33.5f);
+  Answer a = card(rec);
+  CHECK(a.has);
+  CHECK_NEAR(a.change, 0.1, 1e-4);
+
+  // Another sensor's history, which this firmware filed, has its figure all along
+  SensorRecord &newer = newSensor(CLIENT, 2);
+  daily(newer, T0 + 2 * DAY + 8 * HOUR, 10.0f);
+  daily(newer, T0 + 3 * DAY + 8 * HOUR, 12.0f);
+  CHECK(gSensorHistory[1].legacyCount == 0);
+  a = card(newer);
+  CHECK(a.has);
+  CHECK(a.change == 2.0f);
+
+  // A full ring of such entries, an hour apart: each new reading writes over the oldest of
+  // them (the server's own filing counts them down), and the figure begins 24 hours after the
+  // first new reading
+  reset();
+  SensorRecord &busy = newSensor(CLIENT, 1);
+  for (int hour = 0; hour < MAX_HOURLY_HISTORY_PER_SENSOR; ++hour) daily(busy, T0 + hour * HOUR, 70.0f);
+  hist = &gSensorHistory[0];
+  hist->legacyCount = hist->snapshotCount;
+  for (int i = 0; i < 2 * MAX_HOURLY_HISTORY_PER_SENSOR; ++i) {
+    const int hour = MAX_HOURLY_HISTORY_PER_SENSOR + i;
+    daily(busy, T0 + hour * HOUR, 20.0f + 0.5f * (float)((i * 37) % 23));
+    const int left = MAX_HOURLY_HISTORY_PER_SENSOR - 1 - i;
+    CHECK(hist->legacyCount == (left > 0 ? left : 0));
+    a = card(busy);
+    CHECK(a.has == (i >= 24));
+    if (a.has) CHECK(a.change == 0.5f * (float)((i * 37) % 23) - 0.5f * (float)(((i - 24) * 37) % 23));
+  }
+
+  // After the server has dropped old snapshots, the count is of what was kept (packRing()
+  // keeps the newest, as the server does): here 10 of older firmware's and 30 of this one's
+  reset();
+  SensorRecord &pruned = newSensor(CLIENT, 1);
+  for (int hour = 0; hour < 70; ++hour) daily(pruned, T0 + hour * HOUR, hour < 40 ? 70.0f : 20.0f + (float)(hour % 5));
+  hist = &gSensorHistory[0];
+  packRing(*hist, 40);  // hours 30 to 69
+  hist->legacyCount = 10;
+  a = card(pruned);
+  CHECK(a.has);
+  CHECK(a.change == (float)(69 % 5) - (float)(45 % 5));  // hour 69 against hour 45
+  hist->legacyCount = 16;  // hours 30 to 45: the reading of a day before is one of them
+  CHECK(!card(pruned).has);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1441,6 +1796,35 @@ static void theHistoryPagesData() {
     CHECK_TEXT(written(doc), "{\"change24h\":7}");
   }
 
+  // Older firmware's entries are no readings for the page's figure either
+  reset();
+  SensorRecord &older = newSensor(CLIENT, 1);
+  daily(older, T0 + 8 * HOUR, 0.0001f);  // nearly the 0 of a read that failed (a 0 is not filed here)
+  daily(older, T0 + DAY + 8 * HOUR, 33.25f);
+  {
+    JsonDocument doc;
+    historyChange(doc.to<JsonObject>(), gSensorHistory[0]);
+    CHECK_TEXT(written(doc), "{\"change24h\":33.2}");  // as readings: the whole level
+  }
+  gSensorHistory[0].legacyCount = 1;  // the first is older firmware's
+  {
+    JsonDocument doc;
+    historyChange(doc.to<JsonObject>(), gSensorHistory[0]);
+    CHECK_TEXT(written(doc), "{}");
+  }
+  daily(older, T0 + 2 * DAY + 8 * HOUR, 33.5f);
+  {
+    JsonDocument doc;
+    historyChange(doc.to<JsonObject>(), gSensorHistory[0]);
+    CHECK_TEXT(written(doc), "{\"change24h\":0.3}");  // against the 33.25, a reading
+  }
+  gSensorHistory[0].legacyCount = 3;  // a history of nothing but those
+  {
+    JsonDocument doc;
+    historyChange(doc.to<JsonObject>(), gSensorHistory[0]);
+    CHECK_TEXT(written(doc), "{}");
+  }
+
   // A wrapped ring's latest snapshot is found where the writing left it: with the write
   // position back at the array's start, it is the array's last place
   reset();
@@ -1470,6 +1854,7 @@ int main() {
     {"what is no reading", whatIsNoReading},
     {"two of one time", twoOfOneTime},
     {"a reading that is none", aReadingThatIsNone},
+    {"older firmware's entries", olderFirmwaresEntries},
     {"a walk of rings", aWalkOfRings},
     {"filing is the server's", filingIsTheServers},
     {"the reported case", theReportedCase},
@@ -1481,11 +1866,13 @@ int main() {
     {"at rest and not filed", atRestAndNotFiled},
     {"a reading that was not filed", aReadingThatWasNotFiled},
     {"a faulted reading", aFaultedReading},
+    {"a fault, then a daily reading", aFaultThenADailyReading},
     {"a float switch", aFloatSwitch},
     {"more than the ring holds", moreThanTheRingHolds},
     {"no history", noHistory},
     {"whose history", whoseHistory},
     {"a ring that was packed", aRingThatWasPacked},
+    {"older firmware's history", olderFirmwaresHistory},
     {"the cards' data", theCardsData},
     {"the History page's data", theHistoryPagesData},
   };

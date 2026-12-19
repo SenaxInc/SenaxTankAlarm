@@ -407,18 +407,25 @@ static inline bool warmRingHasAcquisition(const TelemetrySnapshot *ring, uint16_
 // order. A snapshot without a time (an older build could file one at 0) or without a level
 // is no reading, and of two snapshots with one time the one filed first counts, the one the
 // ring itself keeps (warmRingHasAcquisition()).
+//
+// The ring's `legacyCount` oldest entries are no readings here either (S-D03, as in
+// warmComputeRows()): older firmware saved them, and one of them can be a value sent again,
+// a stand-in (the 0 of a read that failed) or filed at the time it arrived. With such an
+// entry for the level of a day earlier, the day after an update could show a rise or a fall
+// that never was. So a ring of nothing but those has no figure, and the first one comes a
+// day after the first reading that this firmware filed.
 static inline bool warmRingChangeOverDay(const TelemetrySnapshot *ring, uint16_t cap, uint16_t count,
-                                         uint16_t writeIndex, double epoch, float level,
-                                         float *change) {
+                                         uint16_t writeIndex, uint16_t legacyCount, double epoch,
+                                         float level, float *change) {
   if (!ring || !change || !isfinite(level)) return false;
   const double when = epoch - WARM_DAY_SEC;  // not a time (0, NaN): no snapshot is at or before it
-  const WarmSeries s = {nullptr, 0, ring, cap, count, writeIndex, 0};
+  const WarmSeries s = {nullptr, 0, ring, cap, count, writeIndex, legacyCount};
   const uint16_t cnt = (count > cap) ? cap : count;
   double beforeTs = 0.0;   // the nearest snapshot at or before `when`; 0: none
   float beforeLevel = 0.0f;
   double afterTs = epoch;  // the nearest reading after `when`: the reading itself, or a snapshot
   float afterLevel = level;
-  for (uint16_t j = 0; j < cnt; ++j) {
+  for (uint16_t j = s.legacyCount; j < cnt; ++j) {  // S-D03: not older firmware's entries
     const TelemetrySnapshot &snap = ring[warmRingIndex(s, cnt, j)];
     if (!(snap.timestamp > 0.0) || !isfinite(snap.level)) continue;  // also a NaN time
     if (snap.timestamp <= when) {

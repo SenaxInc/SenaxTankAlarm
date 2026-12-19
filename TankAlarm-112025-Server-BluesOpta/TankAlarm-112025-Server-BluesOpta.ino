@@ -1029,6 +1029,7 @@ static void populateStatsFromFtpCache(const char *clientUid, uint8_t sensorIndex
 static SensorHourlyHistory *findOrCreateSensorHistory(const char *clientUid, uint8_t sensorIndex);
 static const SensorHourlyHistory *findSensorHistory(const char *clientUid, uint8_t sensorIndex);
 static bool sensorChange24h(const SensorRecord &rec, float *change);
+static void dailyReadingEndsFault(SensorRecord &rec, JsonObjectConst reading);
 static void pruneHotTierIfNeeded();
 // S-D03: noinline keeps its warm-summary buffer (~1.4 KB) out of loop()'s stack frame
 static bool archiveMonthToFtp(uint16_t year, uint8_t month) __attribute__((noinline));
@@ -8814,17 +8815,48 @@ static const SensorHourlyHistory *findSensorHistory(const char *clientUid, uint8
 // False, with `change` left alone, where nothing says what the level was a day earlier: a
 // sensor's first day, the day after a daily report that did not come, the first day after a
 // silence, a sensor the server keeps no history for (past MAX_HISTORY_SENSORS, or from a
-// client whose readings carry no time of their own), and one that files more readings in a
-// day than its history holds. And where there is no level to compare: a faulted reading,
-// whose level is a stand-in that the cards do not show, and a float switch, which has a
-// state (the site page showed its change as "+1.0 in/24h"). The cards then show no figure.
+// client whose readings carry no time of their own), one that files more readings in a
+// day than its history holds, and one whose history of that day is older firmware's
+// (legacyCount: the day after an update from it). And where there is no level to compare:
+// a faulted reading, whose level is a stand-in that the cards do not show, and a float
+// switch, which has a state (the site page showed its change as "+1.0 in/24h"). The cards
+// then show no figure.
+//
+// sensorFault is the fault of the reading that the record holds: a telemetry or an alarm
+// note sets or clears it with its reading, and a healthy reading in a daily report clears it
+// (dailyReadingEndsFault()). It is not saved, so after a restart a faulted reading's
+// stand-in level counts as a level until the sensor's next note, here as on the cards.
 static bool sensorChange24h(const SensorRecord &rec, float *change) {
   if (rec.sensorFault[0] != '\0' || strcmp(rec.sensorType, "digital") == 0) {
     return false;
   }
   const SensorHourlyHistory *hist = findSensorHistory(rec.clientUid, rec.sensorIndex);
   return hist && warmRingChangeOverDay(hist->snapshots, MAX_HOURLY_HISTORY_PER_SENSOR, hist->snapshotCount,
-                                       hist->writeIndex, rec.lastUpdateEpoch, rec.currentValue, change);
+                                       hist->writeIndex, hist->legacyCount, rec.lastUpdateEpoch,
+                                       rec.currentValue, change);
+}
+
+// A reading in a daily report ends the fault that an earlier telemetry or alarm note left on
+// the sensor's record, when it is a healthy one: not flagged as failed ("sf") or as sent
+// again ("ru"), and with no fault of its own (what handleTelemetry() asks of a reading before
+// it files one). Those two notes set or clear sensorFault with every reading (Fix 13). A
+// daily report did neither, so after one faulted reading the dashboard's card showed FAULT
+// through every healthy daily reading until the sensor's next telemetry, although the record
+// held the healthy level, and sensorChange24h() gave no figure for as long.
+//
+// A flagged reading ends nothing and sets nothing: the record keeps the last good level
+// for it (Fix 8 in handleDaily()), which a fault on the card would hide.
+//
+// The fault goes the way of the level. The record takes a daily reading's level in the order
+// in which the notes are handled, not in the order of their times, and pollNotecard() handles
+// a poll's telemetry notes before its daily reports. So a report that was built before a
+// faulted telemetry note and comes in with it gives the record its own, older reading back,
+// and that reading has no fault.
+static void dailyReadingEndsFault(SensorRecord &rec, JsonObjectConst reading) {
+  const bool flagged = ((reading["sf"] | 0) != 0) || ((reading["ru"] | 0) != 0);
+  if (!flagged && reading["fault"].isNull()) {
+    rec.sensorFault[0] = '\0';
+  }
 }
 
 // Record a telemetry snapshot for the per-sensor history ring buffer.
@@ -15147,6 +15179,7 @@ static void handleDaily(JsonDocument &doc, double epoch) {
     bool dailyFaulted = ((t["sf"] | 0) != 0) || ((t["ru"] | 0) != 0);
     bool isCurrentLoopSensor = (strcmp(rec->sensorType, "currentLoop") == 0);
     bool trustLevel = !(isCurrentLoopSensor && dailyFaulted && mA < 4.0f);
+    dailyReadingEndsFault(*rec, t);  // a healthy reading ends a fault that an earlier note left
     if (trustLevel) {
       rec->currentValue = newLevel;
     }
@@ -21255,12 +21288,13 @@ static void sendHistoryJson(EthernetClient &client, const String &query) {
     // snapshot of that time or the line between the two around it (BugFix v1.6.2, M-9). The
     // day is counted back from the reading. Counted back from the clock, as it was, the
     // change of a sensor that reports once a day shrank to nothing while its reading aged.
-    // Left out where the history cannot say what the level was a day earlier; the page then
-    // shows +0.0, as it did for a sensor with no reading in the last day.
+    // Left out where the history cannot say what the level was a day earlier (older
+    // firmware's entries do not say, as for the cards); the page then shows +0.0, as it did
+    // for a sensor with no reading in the last day.
     {
       float change24h = 0.0f;
       if (warmRingChangeOverDay(hist.snapshots, MAX_HOURLY_HISTORY_PER_SENSOR, hist.snapshotCount,
-                                hist.writeIndex, hist.snapshots[latestIdx].timestamp,
+                                hist.writeIndex, hist.legacyCount, hist.snapshots[latestIdx].timestamp,
                                 hist.snapshots[latestIdx].level, &change24h)) {
         sensorObj["change24h"] = roundTo(change24h, 1);
       }

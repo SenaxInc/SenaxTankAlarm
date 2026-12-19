@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Copies out of the server sketch what the day_change suite needs and ../tools/lift_from_sketch.py
-does not lift: two structs, and the few lines of each of four functions that put a sensor's 24 hour
-change into the JSON they send.
+does not lift: two structs, the few lines of each of four functions that put a sensor's 24 hour
+change into the JSON they send, and the line of handleDaily() that lets a healthy reading end a
+fault.
 
     lift_parts.py <sketch .ino> --structs <output file>
     lift_parts.py <sketch .ino> --writers <output file>
+    lift_parts.py <sketch .ino> --calls <output file>
 
 --structs writes `struct SensorRecord` and `struct SensorHourlyHistory` as they stand in the
 sketch, so that the lifted functions run on the sketch's own types.
@@ -33,6 +35,17 @@ The script stops, and with it the build, when
   spelled so.
 A condition further out, around the lines that the block stands among, is not looked at.
 
+--calls writes the statement of handleDaily() that calls dailyReadingEndsFault(), as a function
+of its own that the test calls, dailyEntryFault(rec, t): the handler's own line decides whose
+fault a reading ends and which reading it is asked of. The handler's other lines are not lifted.
+The script stops when
+- the call is not there exactly once, or is part of another statement (after an if or an else
+  without braces, inside an expression): it must be a statement of its own;
+- it does not stand in the same block as `rec->lastUpdateEpoch = now;`, the statement that
+  every reading of a report comes by: a block of its own around the call could have a condition;
+- a way out of the loop's turn (continue, break, return, goto) stands between the two: then a
+  reading could come by the one and not by the other.
+
 It reads the sketch as lift_from_sketch.py does (code_in_place()): a brace, a name or a key in a
 comment, in another literal or in a branch of an #if that is never built counts for nothing.
 """
@@ -60,6 +73,17 @@ WRITERS = [
      "static void historyChange(JsonObject sensorObj, SensorHourlyHistory &hist)",
      ["uint16_t latestIdx ="]),
 ]
+
+
+# function, the function it calls, a statement of the function in whose block the call has to
+# stand, and the test's function for the call
+CALLS = [
+    ("handleDaily", "dailyReadingEndsFault", "rec->lastUpdateEpoch = now;",
+     "static void dailyEntryFault(SensorRecord *rec, JsonObject t)"),
+]
+
+# what lets a turn of a loop end before its last statement
+WAY_OUT = re.compile(r"\b(continue|break|return|goto)\b")
 
 
 def fail(message):
@@ -137,9 +161,35 @@ def lift_writer(src, code, name, call, key, signature, statements):
     return "// from %s()\n%s {\n%s  %s\n}\n\n" % (name, signature, "".join(lines), src[block:block_end + 1])
 
 
+def lift_call(src, code, name, call, beside, signature):
+    opening, end = function_body(code, name)
+    calls = list(re.finditer(r"\b" + call + r"\s*\(", code[opening:end]))
+    if len(calls) != 1:
+        fail("%s(): %d calls of %s(), expected one" % (name, len(calls), call))
+    at = opening + calls[0].start()
+    before = code[opening:at].rstrip()
+    if before[-1] not in ";{}":
+        fail("%s(): its call of %s() is part of another statement: it has to be a statement of "
+             "its own" % (name, call))
+    stop = code.find(";", at)
+    if stop < 0 or stop > end:
+        fail("%s(): the statement that calls %s() does not end" % (name, call))
+    anchors = [found.start() for found in re.finditer(r"(?<![\w>.])" + re.escape(beside), code[opening:end])]
+    if len(anchors) != 1:
+        fail('%s(): "%s" found %d times, expected once' % (name, beside, len(anchors)))
+    anchor = opening + anchors[0]
+    if block_around(code, opening, at) != block_around(code, opening, anchor):
+        fail('%s(): its call of %s() does not stand in the block of "%s": a block of its own '
+             "could have a condition" % (name, call, beside))
+    if WAY_OUT.search(code, min(at, anchor), max(at, anchor)):
+        fail('%s(): a continue, break, return or goto stands between its call of %s() and "%s": '
+             "a reading could come by the one and not by the other" % (name, call, beside))
+    return "// from %s()\n%s {\n  %s\n}\n\n" % (name, signature, src[at:stop + 1])
+
+
 def main():
-    if len(sys.argv) != 4 or sys.argv[2] not in ("--structs", "--writers"):
-        fail("usage: lift_parts.py <sketch .ino> --structs|--writers <output file>")
+    if len(sys.argv) != 4 or sys.argv[2] not in ("--structs", "--writers", "--calls"):
+        fail("usage: lift_parts.py <sketch .ino> --structs|--writers|--calls <output file>")
     sketch, what, out = sys.argv[1:]
     with open(sketch, encoding="utf-8", newline="") as f:
         src = f.read()
@@ -148,8 +198,10 @@ def main():
         fail("the sketch's code was not read in place")
     if what == "--structs":
         lifted = "".join(lift_struct(src, code, name) + "\n" for name in STRUCTS)
-    else:
+    elif what == "--writers":
         lifted = "".join(lift_writer(src, code, *writer) for writer in WRITERS)
+    else:
+        lifted = "".join(lift_call(src, code, *call) for call in CALLS)
     with open(out, "w", encoding="utf-8", newline="") as f:
         f.write(lifted)
 
