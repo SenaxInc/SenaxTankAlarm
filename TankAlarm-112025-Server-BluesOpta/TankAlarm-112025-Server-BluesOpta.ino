@@ -8989,7 +8989,7 @@ static FtpResult performFtpBackupDetailed() {
       }
       char remoteBaseDir[128];
       buildRemoteBaseDir(remoteBaseDir, sizeof(remoteBaseDir));
-      if (!gFtpsClient.mkd(remoteBaseDir, err, sizeof(err))) {
+      if (!ftpMakeDirs(session, useFtps, remoteBaseDir, err, sizeof(err))) {
         Serial.print(F("FTP backup: MKD warning (non-fatal): "));
         Serial.println(err);
       }
