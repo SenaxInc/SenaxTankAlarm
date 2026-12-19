@@ -12,7 +12,8 @@
 // (ftpJobBegin(), ftpJobEnd()).
 //
 // The code under test is the server sketch's own text: ../tools/lift_from_sketch.py copies it, by
-// name, into the build folder. What it talks to is here: one FTP server in memory (its files and
+// name, into the build folder, and lift_blocks.py the structs and the table of the backup's files
+// that go with it. What it talks to is here: one FTP server in memory (its files and
 // folders, what kind of server it is, and what goes wrong and when), reached two ways: byte by
 // byte through a stand-in for EthernetClient, which the sketch's plain FTP code drives, and
 // through a stand-in for the FTPS library's FtpsClient, which keeps the rule that the library
@@ -1108,8 +1109,9 @@ class FtpsClient {
 #define ARDUINO_ARCH_MBED
 #define WATCHDOG_TIMEOUT_SECONDS 30   // TankAlarm_Common.h
 
-// The structs are not lifted (the lifter takes none): the build fails where the lifted code comes
-// to use a field that these do not have.
+// The server's settings, as far as the lifted code reads them: the sketch's struct has many more
+// fields, so this one is the test's. The build fails where the lifted code comes to use a field
+// that it does not have.
 struct ServerConfig {
   bool ftpEnabled;
   bool ftpPassive;
@@ -1127,67 +1129,13 @@ static ServerConfig gConfig;
 static char gServerUid[48] = {0};
 static FtpsClient gFtpsClient;
 
-struct FtpSession {
-  EthernetClient ctrl;
-};
-
-struct FtpResult {
-  bool success;
-  uint8_t filesProcessed;
-  uint8_t filesFailed;
-  uint16_t retryAttemptsTotal;
-  uint8_t filesRecoveredByRetry;
-  uint8_t filesRetryExhausted;
-  char failedFiles[256];
-  char errorMessage[128];
-
-  FtpResult()
-      : success(false), filesProcessed(0), filesFailed(0), retryAttemptsTotal(0), filesRecoveredByRetry(0),
-        filesRetryExhausted(0) {
-    failedFiles[0] = '\0';
-    errorMessage[0] = '\0';
-  }
-
-  void addFailedFile(const char *fileName) {
-    if (strlen(failedFiles) > 0 && strlen(failedFiles) + strlen(fileName) + 2 < sizeof(failedFiles)) {
-      strncat(failedFiles, ", ", sizeof(failedFiles) - strlen(failedFiles) - 1);
-    }
-    if (strlen(failedFiles) + strlen(fileName) < sizeof(failedFiles)) {
-      strncat(failedFiles, fileName, sizeof(failedFiles) - strlen(failedFiles) - 1);
-    }
-  }
-};
-
-struct ClientConfigSnapshot {
-  char uid[48];
-  char site[32];
-  char payload[CLIENT_CONFIG_SNAPSHOT_PAYLOAD_MAX];
-  bool pendingDispatch;
-  char configVersion[16];
-  double lastAckEpoch;
-  char lastAckStatus[16];
-  uint8_t dispatchAttempts;
-  double lastDispatchEpoch;
-};
-
-struct BackupFileEntry {
-  const char *localPath;
-  const char *remoteName;
-  bool required;
-};
-// The sketch's table, copied (a table is not lifted either).
-static const BackupFileEntry kBackupFiles[] = {
-  { SERVER_CONFIG_PATH, "server_config.json", true },
-  { CONTACTS_CONFIG_PATH, "contacts_config.json", false },
-  { "/email_format.json", "email_format.json", false },
-  { CLIENT_CONFIG_CACHE_PATH, "client_config_cache.txt", false },
-  { CALIBRATION_LOG_PATH, "calibration_log.txt", false },
-  { "/calibration_data.txt", "calibration_data.txt", false },
-  { SENSOR_REGISTRY_PATH, "sensor_registry.json", false },
-  { CLIENT_METADATA_CACHE_PATH, "client_metadata.json", false },
-  { PANEL_ESTIMATES_PATH, "panel_estimates.ndjson", false },
-  { "/history_settings.json", "history_settings.json", true }
-};
+// The sketch's own structs and its table of the backup's files, lifted by lift_blocks.py: the
+// client configuration's snapshot, the FTP session and its result, the table with its entry's
+// struct, and the scope that stands in every function that opens an FTP session (what it does is
+// in ftpJobBegin() and ftpJobEnd(), which are lifted with the functions below).
+static bool ftpJobBegin();
+static void ftpJobEnd(bool pausedListener);
+#include <ftp_transfer_blocks.inc>
 static const size_t kBackupFileCount = sizeof(kBackupFiles) / sizeof(kBackupFiles[0]);
 
 // What a load of a stored file found (TankAlarm_StoredFile.h), as far as the restore asks.
@@ -1240,31 +1188,6 @@ static bool serverWriteFileAtomic(const char *fullPath, const char *data, size_t
 static bool prepareLocalBackupFilesForFtp(FtpResult &) { return true; }
 static void writeFtpBackupMarker(const char *) { ++markerWrites; }
 static void ftpsTraceCallback(const char *) {}
-
-// One of these stands in every function of the sketch that opens an FTP session. The sketch's
-// own, copied: what it does is in ftpJobBegin() and ftpJobEnd(), which are lifted.
-static bool ftpJobBegin();
-static void ftpJobEnd(bool pausedListener);
-struct FtpJobScope {
-  bool pausedListener;
-  bool ended;
-
-  FtpJobScope() : pausedListener(ftpJobBegin()), ended(false) {}
-
-  void end() {
-    if (!ended) {
-      ended = true;
-      ftpJobEnd(pausedListener);
-    }
-  }
-
-  ~FtpJobScope() {
-    end();
-  }
-
-  FtpJobScope(const FtpJobScope &) = delete;
-  FtpJobScope &operator=(const FtpJobScope &) = delete;
-};
 
 #include <ftp_transfer_lifted.inc>  // the sketch's variables and functions, made the same way
 

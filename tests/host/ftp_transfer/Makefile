@@ -36,8 +36,9 @@ OPTIMIZE := -O2 -Werror
 
 # What is lifted out of the sketch, by name. When one of these is renamed, split or moved into a
 # header, the lifting stops the build and names it: these lists then follow the sketch. The
-# #defines go into a file of their own, which the test includes before its copies of the sketch's
-# structs (the lifter takes no struct, and those have sizes that the #defines give).
+# #defines go into a file of their own, which the test includes before the sketch's structs
+# (those have sizes that the #defines give). The structs and the table of the backup's files are
+# lifted by this suite's lift_blocks.py: lift_from_sketch.py takes neither.
 DEFINES   := FTP_PATH_DEFAULT FTP_TIMEOUT_MS FTP_MAX_FILE_BYTES FTP_UPLOAD_PART_SUFFIX \
              FTP_REMOTE_PATH_MAX FTP_GUARD_TICK_SECONDS FTP_GUARD_KICKS \
              FTP_SIZE_KNOWN FTP_SIZE_UNKNOWN FTP_SIZE_SESSION_LOST \
@@ -65,11 +66,18 @@ FUNCTIONS := safeSleep \
              findClientConfigSnapshot formatClientConfigLine ftpBackupClientConfigs \
              ftpRestoreClientConfigs performFtpBackupDetailed performFtpRestoreDetailed
 
-LIFT    := $(SUITE_DIR)/../tools/lift_from_sketch.py
+STRUCTS   := ClientConfigSnapshot FtpSession FtpResult BackupFileEntry
+TABLES    := kBackupFiles
+# After the table, which it does not need: it calls ftpJobBegin() and ftpJobEnd().
+STRUCTS_AFTER := FtpJobScope
+
+LIFT        := $(SUITE_DIR)/../tools/lift_from_sketch.py
+LIFT_BLOCKS := $(SUITE_DIR)/lift_blocks.py
 DEFINED := $(BUILD_DIR)/ftp_transfer_defines.inc
+BLOCKS  := $(BUILD_DIR)/ftp_transfer_blocks.inc
 LIFTED  := $(BUILD_DIR)/ftp_transfer_lifted.inc
 SRC     := $(SUITE_DIR)/ftp_transfer_test.cpp
-DEPS    := $(SRC) $(DEFINED) $(LIFTED) $(SUITE_DIR)/stub/Arduino.h $(SUITE_DIR)/stub/FtpsErrors.h
+DEPS    := $(SRC) $(DEFINED) $(BLOCKS) $(LIFTED) $(SUITE_DIR)/stub/Arduino.h $(SUITE_DIR)/stub/FtpsErrors.h
 
 TEST_SAN := $(BUILD_DIR)/ftp_transfer_test_san
 TEST_O2  := $(BUILD_DIR)/ftp_transfer_test_o2
@@ -86,6 +94,12 @@ test: $(TEST_SAN) $(TEST_O2)
 $(DEFINED): $(SERVER) $(LIFT) $(SUITE_DIR)/Makefile
 	@mkdir -p $(BUILD_DIR)
 	$(PYTHON) $(LIFT) $(SERVER) $@.part $(addprefix --define ,$(DEFINES))
+	mv $@.part $@
+
+$(BLOCKS): $(SERVER) $(LIFT) $(LIFT_BLOCKS) $(SUITE_DIR)/Makefile
+	@mkdir -p $(BUILD_DIR)
+	$(PYTHON) $(LIFT_BLOCKS) $(SERVER) $@.part $(addprefix --struct ,$(STRUCTS)) \
+	  $(addprefix --table ,$(TABLES)) $(addprefix --struct ,$(STRUCTS_AFTER))
 	mv $@.part $@
 
 $(LIFTED): $(SERVER) $(LIFT) $(SUITE_DIR)/Makefile

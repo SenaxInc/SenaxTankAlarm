@@ -61,9 +61,16 @@ This suite tests the code that now does it:
 
 The code under test is the server sketch's own text: `../tools/lift_from_sketch.py` copies what
 the `Makefile` names out of the `.ino` file into the build folder, and the test includes it. A name
-that is no longer found stops the build. The `#define`s are lifted into a file of their own, which
-the test includes before its copies of the sketch's structs, since those take their sizes from
-them.
+that is no longer found stops the build. That script takes functions, `#define`s and one-line
+variables. The suite's own `lift_blocks.py`, which reads the sketch as that script does, takes the
+rest the same way: the structs (`ClientConfigSnapshot`, `FtpSession`, `FtpResult`,
+`BackupFileEntry`, `FtpJobScope`) and the table of the backup's files, `kBackupFiles[]`. So a file
+that is added to the table is in the test's backups and restores at the next build, and
+`FtpJobScope` and `FtpResult::addFailedFile()` are tested as the sketch has them. The `#define`s
+are lifted into a file of their own, which the test includes before the structs, since those take
+their sizes from them. Only `ServerConfig` is the test's own, with the FTP fields alone (the
+sketch's has many more): a field that the lifted code comes to use and the test does not have
+fails the build.
 
 What the lifted code talks to is in the test:
 
@@ -97,11 +104,8 @@ the buffer holds all of the file or the length is 0, and that nothing was writte
 The backup and the restore run whole, over both ways, against a server that was never used, one
 that holds the backup before, one that loses the connection in the middle, and one that is off.
 
-`FtpSession`, `FtpResult`, `ClientConfigSnapshot`, `BackupFileEntry` with `kBackupFiles`,
-`FtpJobScope` and the FTP fields of `ServerConfig` are written out in the test as the sketch has
-them; a field the lifted code comes to use and the test does not have fails the build. The
-server's own files (`readFileToBuffer()`, `writeBufferToFile()`, `serverWriteFileAtomic()`) are a
-map in the test, which can refuse a write.
+The server's own files (`readFileToBuffer()`, `writeBufferToFile()`, `serverWriteFileAtomic()`)
+are a map in the test, which can refuse a write or a read.
 
     make -C tests/host/ftp_transfer test ARDUINOJSON_DIR=/path/to/ArduinoJson/src   # v7.4.3
 
