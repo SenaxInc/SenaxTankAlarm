@@ -1,0 +1,3085 @@
+// Host tests for the server's FTP and FTPS file transfers: the backup, the restore and what they
+// are built from. See README.md.
+//
+// An upload used to go straight onto the file's name, so one that was cut left a short or an
+// empty file where the last good backup had been, and a restore wrote what it found over the
+// server's own file without a look at it. Now an upload goes to "<name>.part" and takes the name
+// once the server holds all of it (ftpUploadFile()), a download is compared with the size the
+// server tells (ftpDownloadFile()), a restore looks at a file before it lets it replace the local
+// one (ftpRestoredFileUsable()), the folders are made level by level (ftpMakeDirs()), a plain FTP
+// step that loses its reply ends the session (ftpSendCommand()), and while an FTP job runs a
+// ticker keeps the watchdog from ending a connect that the network stack holds for 31 s
+// (ftpJobBegin(), ftpJobEnd()).
+//
+// The code under test is the server sketch's own text: ../tools/lift_from_sketch.py copies it, by
+// name, into the build folder. What it talks to is here: one FTP server in memory (its files and
+// folders, what kind of server it is, and what goes wrong and when), reached two ways: byte by
+// byte through a stand-in for EthernetClient, which the sketch's plain FTP code drives, and
+// through a stand-in for the FTPS library's FtpsClient, which keeps the rule that the library
+// gives: a call that fails has either closed the session or left it open with no reply owed. The
+// clock is the test's (nothing sleeps), and it carries a watchdog of 30 s and the ticker.
+
+#include <ctype.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include <chrono>
+#include <map>
+#include <set>
+#include <string>
+#include <vector>
+
+#include <ArduinoJson.h>
+
+#include "Arduino.h"     // the suite's stub: F(), a Serial that keeps what is printed, String, IPAddress
+#include "FtpsErrors.h"  // the suite's stand-in for the FTPS library's error codes
+
+static int failures = 0, checks = 0;
+static std::string gScenario;  // the run that is under way, for a failed check's line
+#define CHECK(cond)                                                                     \
+  do {                                                                                  \
+    ++checks;                                                                           \
+    if (!(cond)) {                                                                      \
+      ++failures;                                                                       \
+      if (failures <= 40) {                                                             \
+        fprintf(stderr, "%s:%d: CHECK failed: %s%s%s\n", __FILE__, __LINE__, #cond,     \
+                gScenario.empty() ? "" : "\n    in: ", gScenario.c_str());              \
+      }                                                                                 \
+    }                                                                                   \
+  } while (0)
+
+static bool printed(const std::string &what) {
+  return Serial.printed.find(what) != std::string::npos;
+}
+
+// strlcpy() is not in every PC's C library.
+static size_t hostStrlcpy(char *dst, const char *src, size_t size) {
+  const size_t length = strlen(src);
+  if (size > 0) {
+    const size_t copied = (length < size - 1) ? length : size - 1;
+    memcpy(dst, src, copied);
+    dst[copied] = '\0';
+  }
+  return length;
+}
+#define strlcpy hostStrlcpy
+
+static bool isPrefix(const std::string &part, const std::string &whole) {
+  return part.size() <= whole.size() && whole.compare(0, part.size(), part) == 0;
+}
+
+static void replaceAll(std::string &text, const std::string &what, const std::string &with) {
+  for (size_t at = text.find(what); at != std::string::npos; at = text.find(what, at + with.size())) {
+    text.replace(at, what.size(), with);
+  }
+}
+
+// A text of a given length that no cut of it could be taken for.
+static std::string pattern(size_t bytes, char mark) {
+  std::string text;
+  text.reserve(bytes + 8);
+  for (unsigned n = 0; text.size() < bytes; ++n) {
+    char word[16];
+    snprintf(word, sizeof(word), "%c%05u ", mark, n);
+    text += word;
+  }
+  text.resize(bytes);
+  return text;
+}
+
+// ============================================================================
+// The clock, the watchdog and the ticker
+// ============================================================================
+// Time passes only where the code under test waits (delay(), and so safeSleep()), where a
+// connect holds its caller, and where a test lets it pass. While it passes, the ticker's
+// function is called at its times, as its interrupt would be, and the watchdog bites when
+// nothing has kicked it for its time. A bite is kept, and the test looks for it.
+static unsigned long hostNowMs = 1000;
+
+struct HostWatchdog {
+  bool running;
+  unsigned long timeoutMs;
+  unsigned long lastKickMs;
+  unsigned long kicks;
+  bool bitten;
+  unsigned long bittenAtMs;
+};
+static HostWatchdog hostDog = {false, 0, 0, 0, false, 0};
+
+struct HostTicker {
+  bool attached;
+  unsigned long everyMs;
+  unsigned long nextMs;
+  void (*fn)();
+  unsigned attaches;
+  unsigned detaches;
+};
+static HostTicker hostTicker = {false, 0, 0, nullptr, 0, 0};
+
+static void hostPass(unsigned long ms) {
+  const unsigned long end = hostNowMs + ms;
+  for (;;) {
+    const unsigned long dogAt = hostDog.lastKickMs + hostDog.timeoutMs;
+    const bool dogDue = hostDog.running && !hostDog.bitten && dogAt <= end;
+    const bool tickDue = hostTicker.attached && hostTicker.nextMs <= end;
+    // Where both fall on one millisecond the watchdog is first: the worse case for the guard.
+    if (dogDue && (!tickDue || dogAt <= hostTicker.nextMs)) {
+      hostNowMs = dogAt;
+      hostDog.bitten = true;
+      hostDog.bittenAtMs = dogAt;
+      continue;
+    }
+    if (tickDue) {
+      hostNowMs = hostTicker.nextMs;
+      hostTicker.nextMs += hostTicker.everyMs;
+      hostTicker.fn();
+      continue;
+    }
+    break;
+  }
+  hostNowMs = end;
+}
+
+unsigned long millis() { return hostNowMs; }
+void delay(unsigned long ms) { hostPass(ms); }
+
+static void startWatchdog() {
+  hostDog.running = true;
+  hostDog.timeoutMs = 30000;
+  hostDog.lastKickMs = hostNowMs;
+  hostDog.kicks = 0;
+  hostDog.bitten = false;
+  hostDog.bittenAtMs = 0;
+}
+
+// As much of Mbed OS as the guard uses.
+namespace mbed {
+class Watchdog {
+ public:
+  static Watchdog &get_instance() {
+    static Watchdog dog;
+    return dog;
+  }
+  // Nothing while the watchdog has not been started, as Mbed's.
+  void kick() {
+    if (hostDog.running && !hostDog.bitten) {
+      hostDog.lastKickMs = hostNowMs;
+      ++hostDog.kicks;
+    }
+  }
+  bool is_running() const { return hostDog.running; }
+};
+
+typedef void (*TickFunction)();
+inline TickFunction callback(TickFunction fn) { return fn; }
+
+class Ticker {
+ public:
+  void attach(TickFunction fn, std::chrono::microseconds every) {
+    hostTicker.attached = true;
+    hostTicker.fn = fn;
+    hostTicker.everyMs = (unsigned long)(every.count() / 1000);
+    hostTicker.nextMs = hostNowMs + hostTicker.everyMs;
+    ++hostTicker.attaches;
+  }
+  void detach() {
+    hostTicker.attached = false;
+    ++hostTicker.detaches;
+  }
+};
+}  // namespace mbed
+
+// As TankAlarm_Platform.h has it.
+struct MbedWatchdogHelper {
+  void kick() { mbed::Watchdog::get_instance().kick(); }
+};
+static MbedWatchdogHelper mbedWatchdog;
+
+// ============================================================================
+// The FTP server
+// ============================================================================
+// What can go wrong with a reply that the server owes (its banner, a command's reply, the reply
+// that ends a transfer). The replies are counted from where a test arms the fault.
+enum Fault {
+  NO_FAULT = 0,
+  DROP_BEFORE,  // the connection is lost before the server reads the command: nothing is done
+  DROP_AFTER,   // the server does what was asked, and the connection is lost before its reply
+  SILENT,       // the server does what was asked and never answers; the connection stays
+  LATE          // the server does what was asked and answers after the client has given up
+};
+static const char *const kFaultNames[] = {"none", "drop-before", "drop-after", "silent", "late"};
+
+static unsigned long gNextPipeId = 1;
+
+// One connection, as its client end sees it.
+struct Pipe {
+  unsigned long id = 0;     // 0: none
+  bool open = false;        // the client's end is open
+  bool peerClosed = false;  // the server closed its end, or the connection was lost
+  std::string in;           // what came for the client
+  size_t readAt = 0;
+  struct Later {
+    unsigned long atMs;
+    std::string bytes;
+  };
+  std::vector<Later> later;  // what comes after a while
+
+  int available() {
+    if (!open) {
+      return 0;
+    }
+    for (size_t i = 0; i < later.size();) {
+      if (later[i].atMs <= hostNowMs) {
+        in += later[i].bytes;
+        later.erase(later.begin() + (long)i);
+      } else {
+        ++i;
+      }
+    }
+    return (int)(in.size() - readAt);
+  }
+  int read() {
+    if (available() <= 0) {
+      return -1;
+    }
+    return (unsigned char)in[readAt++];
+  }
+  // As the Opta's client tells it: open, or with something left to read.
+  bool connected() { return open && (!peerClosed || available() > 0); }
+};
+
+struct FakeFtpServer {
+  // What it holds.
+  std::map<std::string, std::string> files;
+  std::set<std::string> dirs;  // the root, and the folder of the login, are there without a name
+
+  // What kind of server it is.
+  bool tellsSize = true;        // SIZE is answered (213, or 550 for no such file); else 502
+  bool renames = true;          // RNFR is taken; else 550
+  bool renamesOntoFile = true;  // RNTO onto a file that is there is done; else 550
+  bool deletes = true;          // DELE is done; else 550
+  std::string banner = "220 Service ready";
+  std::string mkdExistsReply = "550 Create directory operation failed.";
+  std::set<std::string> refusesStor;  // names it takes no upload for (550)
+
+  // Where it cannot be reached.
+  bool reachable = true;              // a connect to it is answered
+  unsigned long connectBlocksMs = 0;  // how long a connect that is not answered holds its caller
+  int refuseDataConnectNo = 0;        // which data connect is not answered (1 is the next); -1: none is
+  unsigned long dataConnectBlocksMs = 0;
+
+  // What goes wrong.
+  int faultAtStep = 0;
+  Fault fault = NO_FAULT;
+  unsigned long lateMs = 9000;
+  int cutTransfer = 0;         // which transfer is cut (1 is the next that the server takes)
+  size_t cutKeeps = 0;         // how much of it arrives
+  int cutReply = 226;          // what the server says at its end: 226 (it did not notice) or 426
+  bool cutShortWrite = false;  // an upload: the client's write tells that it was short
+  bool cutStalls = false;      // a download: nothing more comes and the connection stays open
+
+  // What it counted.
+  int steps = 0;         // replies owed
+  int transfers = 0;     // STOR and RETR taken
+  int dataConnects = 0;  // data connects tried
+  int ctrlConnects = 0;
+  std::vector<std::string> log;  // each command with its reply's code, and each transfer's end
+  bool longLine = false;         // a command longer than the plain FTP code's buffer came
+
+  // One file's story, for what must hold of an upload (the test names the file and its new text).
+  std::string watch;
+  std::string watchNew;
+  std::vector<std::string> history;        // what the name held, change by change
+  int storsOntoName = 0;                   // uploads taken straight onto the name
+  bool deletedName = false;                // the name's file was deleted
+  bool renameRefused = false;              // a rename was refused, and the client was told
+  bool deleSent = false;                   // DELE of the name was sent (it may not have arrived)
+  bool deleAsked = false;                  // DELE of the name came
+  bool deleAskedWithoutWholePart = false;  // ...while "<name>.part" did not hold the new text
+  bool deleAskedBeforeRefusal = false;     // ...before any rename was refused
+  bool directStorBeforeRefusal = false;    // STOR of the name came before any rename was refused
+
+  // The session.
+  Pipe ctrl;
+  Pipe data;
+  std::string lineIn;
+  std::string renameFrom;
+  bool passiveOpen = false;
+  bool storingActive = false;
+  std::string storing;
+  bool thisCut = false;
+  bool retrStalled = false;
+  std::string afterReply;
+  bool quitting = false;
+
+  static std::string parentOf(const std::string &path) {
+    std::string p = path;
+    while (p.size() > 1 && p.back() == '/') {
+      p.pop_back();
+    }
+    const size_t slash = p.rfind('/');
+    if (slash == std::string::npos || slash == 0) {
+      return std::string();
+    }
+    return p.substr(0, slash);
+  }
+  bool dirThere(const std::string &dir) const { return dir.empty() || dirs.count(dir) > 0; }
+
+  std::string watchState() const {
+    const std::map<std::string, std::string>::const_iterator it = files.find(watch);
+    return it == files.end() ? std::string("(absent)") : "=" + it->second;
+  }
+  void changed() {
+    if (watch.empty()) {
+      return;
+    }
+    const std::string now = watchState();
+    if (history.empty() || history.back() != now) {
+      history.push_back(now);
+    }
+  }
+  bool partWhole() const {
+    const std::map<std::string, std::string>::const_iterator it = files.find(watch + ".part");
+    return it != files.end() && it->second == watchNew;
+  }
+
+  // Counts from here: the next reply owed is step 1, the next transfer is transfer 1.
+  void arm(int step, Fault kind) {
+    steps = 0;
+    transfers = 0;
+    dataConnects = 0;
+    faultAtStep = step;
+    fault = kind;
+    log.clear();
+    history.clear();
+    changed();
+  }
+
+  Fault nextFault() {
+    ++steps;
+    return (steps == faultAtStep) ? fault : NO_FAULT;
+  }
+
+  void drop() {
+    ctrl.peerClosed = true;
+    ctrl.later.clear();
+    data.peerClosed = true;
+    storingActive = false;
+    retrStalled = false;
+    passiveOpen = false;
+    renameFrom.clear();
+    afterReply.clear();
+  }
+
+  void deliver(Fault f, const std::string &reply) {
+    if (!ctrl.open || ctrl.peerClosed) {
+      return;
+    }
+    switch (f) {
+      case NO_FAULT:
+        ctrl.in += reply + "\r\n";
+        break;
+      case DROP_BEFORE:
+      case DROP_AFTER:
+        drop();
+        break;
+      case SILENT:
+        break;
+      case LATE: {
+        Pipe::Later later = {hostNowMs + lateMs, reply + "\r\n"};
+        ctrl.later.push_back(later);
+        break;
+      }
+    }
+  }
+
+  static std::string faultMark(Fault f) {
+    return f == NO_FAULT ? std::string() : std::string(" [") + kFaultNames[f] + "]";
+  }
+
+  // A reply that no command asks for at this moment: the banner, a transfer's end.
+  void owe(const std::string &reply, const char *what) {
+    const Fault f = nextFault();
+    log.push_back(std::string(what) + " -> " + reply.substr(0, 3) + faultMark(f));
+    deliver(f, reply);
+  }
+
+  std::string execute(const std::string &line) {
+    const size_t space = line.find(' ');
+    const std::string verb = line.substr(0, space);
+    const std::string arg = (space == std::string::npos) ? std::string() : line.substr(space + 1);
+    const std::string from = renameFrom;
+    renameFrom.clear();  // RNFR holds for the one command after it
+    if (verb == "USER") return "331 Password required";
+    if (verb == "PASS") return "230 Logged in";
+    if (verb == "TYPE") return "200 Type set";
+    if (verb == "ECHO") return "299 " + arg;  // the test's own: is the session in step?
+    if (verb == "QUIT") {
+      quitting = true;
+      return "221 Goodbye";
+    }
+    if (verb == "PASV") {
+      passiveOpen = true;
+      return "227 Entering Passive Mode (192,168,77,1,12,34)";
+    }
+    if (verb == "SIZE") {
+      if (!tellsSize) return "502 SIZE not implemented";
+      const std::map<std::string, std::string>::const_iterator it = files.find(arg);
+      if (it == files.end()) return "550 Could not get file size";
+      return "213 " + std::to_string(it->second.size());
+    }
+    if (verb == "MKD") {
+      std::string dir = arg;
+      replaceAll(dir, "//", "/");  // as a server reads a path
+      while (dir.size() > 1 && dir.back() == '/') {
+        dir.pop_back();
+      }
+      if (dirs.count(dir)) return mkdExistsReply;
+      if (!dirThere(parentOf(dir))) return "550 No such file or directory";
+      dirs.insert(dir);
+      return "257 \"" + dir + "\" created";
+    }
+    if (verb == "RNFR") {
+      if (!renames) {
+        renameRefused = true;
+        return "550 Permission denied";
+      }
+      if (!files.count(arg)) return "550 No such file or directory";
+      renameFrom = arg;
+      return "350 Ready for RNTO";
+    }
+    if (verb == "RNTO") {
+      if (from.empty()) return "503 Bad sequence of commands";
+      if (files.count(arg) && !renamesOntoFile) {
+        renameRefused = true;
+        return "550 Rename failed: the target exists";
+      }
+      if (!dirThere(parentOf(arg))) return "550 No such file or directory";
+      const std::string content = files[from];
+      files.erase(from);
+      files[arg] = content;
+      changed();
+      return "250 Rename successful";
+    }
+    if (verb == "DELE") {
+      if (!watch.empty() && arg == watch) {
+        deleAsked = true;
+        if (!partWhole()) deleAskedWithoutWholePart = true;
+        if (!renameRefused) deleAskedBeforeRefusal = true;
+      }
+      if (!deletes) return "550 Permission denied";
+      if (!files.count(arg)) return "550 No such file or directory";
+      files.erase(arg);
+      if (arg == watch) deletedName = true;
+      changed();
+      return "250 Deleted";
+    }
+    if (verb == "STOR") {
+      if (!data.open || data.peerClosed) return "425 Use PASV first";
+      if (refusesStor.count(arg) || !dirThere(parentOf(arg))) {
+        data.peerClosed = true;
+        return "550 Permission denied";
+      }
+      ++transfers;
+      // As a server does: the name holds nothing from here on, and then what arrives.
+      files[arg] = std::string();
+      if (!watch.empty() && arg == watch) {
+        ++storsOntoName;
+        if (!renameRefused) directStorBeforeRefusal = true;
+      }
+      storing = arg;
+      storingActive = true;
+      thisCut = (transfers == cutTransfer);
+      changed();
+      return "150 Ok to send data";
+    }
+    if (verb == "RETR") {
+      if (!data.open || data.peerClosed) return "425 Use PASV first";
+      const std::map<std::string, std::string>::const_iterator it = files.find(arg);
+      if (it == files.end()) {
+        data.peerClosed = true;
+        return "550 No such file";
+      }
+      ++transfers;
+      const bool cut = (transfers == cutTransfer);
+      std::string content = it->second;
+      if (cut && cutKeeps < content.size()) {
+        content.resize(cutKeeps);
+      }
+      data.in += content;
+      if (cut && cutStalls) {
+        retrStalled = true;  // nothing more comes, and the connection stays open
+      } else {
+        data.peerClosed = true;
+        afterReply = (cut && cutReply != 226) ? "426 Connection closed; transfer aborted" : "226 Transfer complete";
+      }
+      return "150 Opening data connection";
+    }
+    return "500 Unknown command";
+  }
+
+  void handleLine(const std::string &line) {
+    if (line.size() > 159) {
+      longLine = true;
+    }
+    const Fault f = nextFault();
+    if (!watch.empty() && line == "DELE " + watch) {
+      deleSent = true;
+    }
+    if (f == DROP_BEFORE) {
+      log.push_back(line + " -> (not read)" + faultMark(f));
+      drop();
+      return;
+    }
+    afterReply.clear();
+    quitting = false;
+    const std::string reply = execute(line);
+    if (reply[0] >= '4' && f != NO_FAULT && (line.compare(0, 4, "RNFR") == 0 || line.compare(0, 4, "RNTO") == 0)) {
+      renameRefused = false;  // refused, and the client was not told
+    }
+    log.push_back(line + " -> " + reply.substr(0, 3) + faultMark(f));
+    deliver(f, reply);
+    if (quitting) {
+      ctrl.peerClosed = true;  // after its goodbye, which the client can still read
+    }
+    if (!afterReply.empty() && ctrl.open && !ctrl.peerClosed) {
+      const std::string after = afterReply;
+      afterReply.clear();
+      owe(after, "end");
+    }
+  }
+
+  // ---- the control connection -------------------------------------------------------------
+  unsigned long ctrlConnect() {
+    ++ctrlConnects;
+    if (!reachable) {
+      hostPass(connectBlocksMs);  // inside the network stack: nothing of the sketch runs
+      return 0;
+    }
+    ctrl = Pipe();
+    data = Pipe();
+    lineIn.clear();
+    renameFrom.clear();
+    passiveOpen = false;
+    storingActive = false;
+    retrStalled = false;
+    ctrl.open = true;
+    ctrl.id = gNextPipeId++;
+    owe(banner, "banner");
+    return ctrl.id;
+  }
+  void ctrlFromClient(unsigned long id, const std::string &bytes) {
+    if (id == 0 || id != ctrl.id || !ctrl.open || ctrl.peerClosed) {
+      return;
+    }
+    lineIn += bytes;
+    for (size_t end = lineIn.find("\r\n"); end != std::string::npos; end = lineIn.find("\r\n")) {
+      const std::string line = lineIn.substr(0, end);
+      lineIn.erase(0, end + 2);
+      handleLine(line);
+      if (ctrl.peerClosed) {
+        lineIn.clear();
+        break;
+      }
+    }
+  }
+  void ctrlClientStopped(unsigned long id) {
+    if (id == 0 || id != ctrl.id || !ctrl.open) {
+      return;
+    }
+    ctrl.open = false;
+    data.peerClosed = true;
+    storingActive = false;
+    retrStalled = false;
+    passiveOpen = false;
+  }
+
+  // ---- the data connection ----------------------------------------------------------------
+  unsigned long dataConnect() {
+    ++dataConnects;
+    if (!passiveOpen) {
+      return 0;
+    }
+    passiveOpen = false;
+    if (refuseDataConnectNo == -1 || refuseDataConnectNo == dataConnects) {
+      hostPass(dataConnectBlocksMs);
+      return 0;
+    }
+    data = Pipe();
+    data.open = true;
+    data.id = gNextPipeId++;
+    return data.id;
+  }
+  // What the client's write answers.
+  size_t dataFromClient(unsigned long id, const uint8_t *bytes, size_t len) {
+    if (id == 0 || id != data.id || !data.open) {
+      return 0;
+    }
+    if (!storingActive) {
+      return len;
+    }
+    size_t takes = len;
+    size_t reports = len;
+    if (thisCut) {
+      const size_t have = files[storing].size();
+      const size_t room = (cutKeeps > have) ? cutKeeps - have : 0;
+      if (takes > room) {
+        takes = room;
+      }
+      if (cutShortWrite) {
+        reports = takes;
+      }
+    }
+    files[storing].append((const char *)bytes, takes);
+    changed();
+    return reports;
+  }
+  void dataClientStopped(unsigned long id) {
+    if (id == 0 || id != data.id || !data.open) {
+      return;
+    }
+    data.open = false;
+    if (storingActive) {
+      storingActive = false;
+      owe((thisCut && cutReply != 226) ? "426 Failure reading network stream." : "226 Transfer complete", "end");
+    } else if (retrStalled) {
+      retrStalled = false;
+      owe("426 Connection closed; transfer aborted", "end");
+    }
+  }
+};
+
+static FakeFtpServer server;
+
+// ============================================================================
+// Plain FTP's way to the server: EthernetClient
+// ============================================================================
+struct IPAddressAndPort {};  // (the passive address is not looked at: there is one server)
+
+class EthernetClient {
+ public:
+  EthernetClient() : role_(NONE), id_(0) {}
+  ~EthernetClient() { stop(); }  // as the Opta's client: the socket goes with the object
+  EthernetClient(const EthernetClient &) = delete;
+  EthernetClient &operator=(const EthernetClient &) = delete;
+
+  // The control connection.
+  int connect(const char *, uint16_t) {
+    stop();
+    id_ = server.ctrlConnect();
+    role_ = id_ ? CTRL : NONE;
+    return id_ ? 1 : 0;
+  }
+  // A data connection, to the address that PASV told.
+  int connect(IPAddress, uint16_t) {
+    stop();
+    id_ = server.dataConnect();
+    role_ = id_ ? DATA : NONE;
+    return id_ ? 1 : 0;
+  }
+  size_t print(const char *text) {
+    if (role_ == CTRL) {
+      server.ctrlFromClient(id_, text);
+    }
+    return strlen(text);
+  }
+  size_t write(const uint8_t *bytes, size_t len) {
+    return role_ == DATA ? server.dataFromClient(id_, bytes, len) : 0;
+  }
+  int available() {
+    Pipe *p = pipe();
+    return p ? p->available() : 0;
+  }
+  int read() {
+    Pipe *p = pipe();
+    return p ? p->read() : -1;
+  }
+  uint8_t connected() {
+    Pipe *p = pipe();
+    return (p && p->connected()) ? 1 : 0;
+  }
+  void stop() {
+    if (role_ == CTRL) {
+      server.ctrlClientStopped(id_);
+    } else if (role_ == DATA) {
+      server.dataClientStopped(id_);
+    }
+    role_ = NONE;
+    id_ = 0;
+  }
+
+ private:
+  enum Role { NONE, CTRL, DATA };
+  Role role_;
+  unsigned long id_;
+  Pipe *pipe() {
+    if (role_ == CTRL && server.ctrl.id == id_) return &server.ctrl;
+    if (role_ == DATA && server.data.id == id_) return &server.data;
+    return nullptr;
+  }
+};
+
+// The web server's listener, which an FTP job closes for its time.
+struct EthernetServer {
+  bool listening = true;
+  unsigned begins = 0;
+  unsigned ends = 0;
+  void begin() {
+    listening = true;
+    ++begins;
+  }
+  void end() {
+    listening = false;
+    ++ends;
+  }
+};
+static EthernetServer gWebServer;
+
+class NetworkInterface {};
+struct HostEthernet {
+  NetworkInterface net;
+  bool up = true;
+  NetworkInterface *getNetwork() { return up ? &net : nullptr; }
+};
+static HostEthernet Ethernet;
+
+// ============================================================================
+// FTPS's way to the server: a stand-in for the library's FtpsClient
+// ============================================================================
+// It speaks to the same server over the same control and data connections, and keeps what the
+// library promises of each call: true, or false with lastError(), and a call that fails has
+// either closed the session (an error that ftpsIsSessionDead() knows) or left it open with every
+// reply read. A reply that does not come in 15 s closes the session. Each call on a closed
+// session fails at once with ConnectionFailed. (Library 0.3.0 breaks that rule in places, which
+// its pull request 3 mends: the sketch cannot make up for a library that reads a late reply as
+// the next command's.)
+enum class FtpsTrustMode : uint8_t { Fingerprint = 0, ImportedCert = 1 };
+struct FtpsServerConfig {
+  const char *host = nullptr;
+  uint16_t port = 21;
+  const char *user = nullptr;
+  const char *password = nullptr;
+  const char *tlsServerName = nullptr;
+  FtpsTrustMode trustMode = FtpsTrustMode::Fingerprint;
+  const char *fingerprint = nullptr;
+  const char *rootCaPem = nullptr;
+  bool validateServerCert = true;
+};
+typedef void (*FtpsTraceCallback)(const char *phase);
+typedef void (*FtpsProgressCallback)();
+static FtpsProgressCallback gFtpsProgressHook = nullptr;
+static void setFtpsClientProgressHook(FtpsProgressCallback hook) { gFtpsProgressHook = hook; }
+static void setFtpsTransportTraceHook(FtpsTraceCallback) {}
+
+class FtpsClient {
+ public:
+  // The test's switches.
+  bool exactFitFails = false;   // as library 0.3.0: a download that fills its room to the last byte fails
+  bool pulses = true;           // the progress hook is called while a reply is waited for
+  int dataRefusalNsapi = -3005; // what lastNsapiError() tells after a data connect that failed
+  unsigned long replyLimitMs = 15000;
+  std::string user;             // what connect() was given
+
+  void reset() {
+    closeSession();
+    exactFitFails = false;
+    pulses = true;
+    dataRefusalNsapi = -3005;
+    lastError_ = FtpsError::None;
+    nsapi_ = 0;
+    phase_ = "idle";
+    user.clear();
+  }
+  bool isOpen() const { return open_; }
+
+  bool begin(NetworkInterface *network, char *error, size_t errorSize) {
+    if (!network) {
+      return fail(FtpsError::NetworkNotInitialized, error, errorSize, "begin() needs a network.");
+    }
+    lastError_ = FtpsError::None;
+    return true;
+  }
+  void setTraceCallback(FtpsTraceCallback) {}
+  void setReconnectBetweenStores(bool) {}
+
+  bool connect(const FtpsServerConfig &config, char *error, size_t errorSize) {
+    closeSession();
+    nsapi_ = 0;
+    user = config.user ? config.user : "";
+    phase_ = "connect:tcp";
+    id_ = server.ctrlConnect();
+    if (!id_) {
+      nsapi_ = -3008;
+      return fail(FtpsError::ConnectionFailed, error, errorSize, "TCP connect failed.");
+    }
+    open_ = true;
+    std::string text;
+    int code = readReply(text);
+    if (code < 0 || code >= 400) {
+      closeSession();
+      return fail(FtpsError::BannerReadFailed, error, errorSize, "No banner.");
+    }
+    if (!command("USER " + user, code, text, error, errorSize)) return false;
+    if (code == 331 &&
+        !command(std::string("PASS ") + (config.password ? config.password : ""), code, text, error, errorSize)) {
+      return false;
+    }
+    if (code != 230) {
+      closeSession();
+      return fail(FtpsError::LoginRejected, error, errorSize, text.c_str());
+    }
+    if (!command("TYPE I", code, text, error, errorSize)) return false;
+    if (code >= 400) {
+      closeSession();
+      return fail(FtpsError::TypeRejected, error, errorSize, text.c_str());
+    }
+    lastError_ = FtpsError::None;
+    return true;
+  }
+
+  bool mkd(const char *remoteDir, char *error, size_t errorSize) {
+    if (!ready("mkd", error, errorSize)) return false;
+    int code = 0;
+    std::string text;
+    if (!command(std::string("MKD ") + remoteDir, code, text, error, errorSize)) return false;
+    std::string lower = text;
+    for (size_t i = 0; i < lower.size(); ++i) lower[i] = (char)tolower((unsigned char)lower[i]);
+    const bool looksThere = lower.find("exist") != std::string::npos || lower.find("already") != std::string::npos;
+    if (code == 257 || code == 250 || code == 521 || (code == 550 && looksThere)) {
+      lastError_ = FtpsError::None;
+      return true;
+    }
+    return fail(FtpsError::DirectoryCreateFailed, error, errorSize, text.c_str());
+  }
+
+  bool size(const char *remotePath, size_t &remoteBytes, char *error, size_t errorSize) {
+    remoteBytes = 0;
+    if (!ready("size", error, errorSize)) return false;
+    int code = 0;
+    std::string text;
+    if (!command(std::string("SIZE ") + remotePath, code, text, error, errorSize)) return false;
+    if (code != 213) {
+      return fail(FtpsError::SizeQueryFailed, error, errorSize, text.c_str());
+    }
+    remoteBytes = (size_t)strtoul(text.c_str() + 3, nullptr, 10);
+    lastError_ = FtpsError::None;
+    return true;
+  }
+
+  bool dele(const char *remotePath, char *error, size_t errorSize) {
+    if (!ready("dele", error, errorSize)) return false;
+    int code = 0;
+    std::string text;
+    if (!command(std::string("DELE ") + remotePath, code, text, error, errorSize)) return false;
+    if (code != 250) {
+      return fail(FtpsError::DeleteFailed, error, errorSize, text.c_str());
+    }
+    lastError_ = FtpsError::None;
+    return true;
+  }
+
+  bool rename(const char *fromPath, const char *toPath, char *error, size_t errorSize) {
+    if (!ready("rename", error, errorSize)) return false;
+    int code = 0;
+    std::string text;
+    if (!command(std::string("RNFR ") + fromPath, code, text, error, errorSize)) return false;
+    if (code != 350) {
+      return fail(FtpsError::RenameFailed, error, errorSize, text.c_str());
+    }
+    if (!command(std::string("RNTO ") + toPath, code, text, error, errorSize)) return false;
+    if (code != 250) {
+      return fail(FtpsError::RenameFailed, error, errorSize, text.c_str());
+    }
+    lastError_ = FtpsError::None;
+    return true;
+  }
+
+  bool store(const char *remotePath, const uint8_t *bytes, size_t length, char *error, size_t errorSize) {
+    if (!ready("store", error, errorSize)) return false;
+    if (!remotePath || !remotePath[0] || !bytes || length == 0) {
+      return fail(FtpsError::TransferFailed, error, errorSize, "Nothing to store.");
+    }
+    int code = 0;
+    std::string text;
+    phase_ = "store:pasv";
+    if (!command("PASV", code, text, error, errorSize)) return false;
+    if (code != 227) {
+      return fail(FtpsError::PassiveModeRejected, error, errorSize, text.c_str());
+    }
+    phase_ = "store:data-connect";
+    const unsigned long dataId = server.dataConnect();
+    if (!dataId) {
+      nsapi_ = dataRefusalNsapi;
+      return fail(FtpsError::DataConnectionFailed, error, errorSize, "Data connection failed.");
+    }
+    phase_ = "store:stor";
+    if (!command(std::string("STOR ") + remotePath, code, text, error, errorSize)) return false;
+    if (code != 150 && code != 125) {
+      server.dataClientStopped(dataId);
+      return fail(FtpsError::TransferFailed, error, errorSize, text.c_str());
+    }
+    phase_ = "store:write";
+    const size_t taken = server.dataFromClient(dataId, bytes, length);
+    server.dataClientStopped(dataId);
+    phase_ = "store:final-reply";
+    code = readReply(text);  // the reply that the transfer owes is read whatever became of the data
+    if (code < 0) {
+      return lost(error, errorSize, "Control connection lost before the final reply.");
+    }
+    if (taken != length) {
+      return fail(FtpsError::TransferFailed, error, errorSize, "Short write.");
+    }
+    if (code != 226 && code != 250) {
+      return fail(FtpsError::FinalReplyFailed, error, errorSize, text.c_str());
+    }
+    lastError_ = FtpsError::None;
+    return true;
+  }
+
+  bool retrieve(const char *remotePath, uint8_t *buffer, size_t bufferSize, size_t &bytesRead, char *error,
+                size_t errorSize) {
+    bytesRead = 0;
+    if (!ready("retrieve", error, errorSize)) return false;
+    int code = 0;
+    std::string text;
+    phase_ = "retrieve:pasv";
+    if (!command("PASV", code, text, error, errorSize)) return false;
+    if (code != 227) {
+      return fail(FtpsError::PassiveModeRejected, error, errorSize, text.c_str());
+    }
+    phase_ = "retrieve:data-connect";
+    const unsigned long dataId = server.dataConnect();
+    if (!dataId) {
+      nsapi_ = dataRefusalNsapi;
+      return fail(FtpsError::DataConnectionFailed, error, errorSize, "Data connection failed.");
+    }
+    phase_ = "retrieve:retr";
+    if (!command(std::string("RETR ") + remotePath, code, text, error, errorSize)) return false;
+    if (code != 150 && code != 125) {
+      server.dataClientStopped(dataId);
+      return fail(FtpsError::TransferFailed, error, errorSize, text.c_str());
+    }
+    phase_ = "retrieve:read";
+    std::string got;
+    bool tooLarge = false;
+    bool stalled = false;
+    for (unsigned long quiet = 0;;) {
+      while (server.data.id == dataId && server.data.available() > 0) {
+        const int c = server.data.read();
+        if (got.size() < bufferSize) {
+          got += (char)c;
+        } else {
+          tooLarge = true;
+        }
+        quiet = 0;
+      }
+      if (server.data.id != dataId || !server.data.connected()) {
+        break;
+      }
+      if (quiet >= replyLimitMs) {
+        stalled = true;
+        break;
+      }
+      pulse();
+      hostPass(50);
+      quiet += 50;
+    }
+    server.dataClientStopped(dataId);
+    phase_ = "retrieve:final-reply";
+    code = readReply(text);
+    if (code < 0) {
+      return lost(error, errorSize, "Control connection lost before the final reply.");
+    }
+    if (tooLarge || (exactFitFails && got.size() == bufferSize)) {
+      return fail(FtpsError::TransferFailed, error, errorSize, "The file does not fit the buffer.");
+    }
+    if (stalled) {
+      return fail(FtpsError::TransferFailed, error, errorSize, "The transfer stalled.");
+    }
+    if (code != 226 && code != 250) {
+      return fail(FtpsError::FinalReplyFailed, error, errorSize, text.c_str());
+    }
+    memcpy(buffer, got.data(), got.size());
+    bytesRead = got.size();
+    lastError_ = FtpsError::None;
+    return true;
+  }
+
+  void quit() {
+    if (open_) {
+      int code = 0;
+      std::string text;
+      char unused[64];  // room for the words of a lost connection, which nobody reads here
+      (void)command("QUIT", code, text, unused, sizeof(unused));
+    }
+    closeSession();
+  }
+
+  FtpsError lastError() const { return lastError_; }
+  int lastNsapiError() const { return nsapi_; }
+  const char *lastPhase() const { return phase_; }
+
+ private:
+  bool open_ = false;
+  unsigned long id_ = 0;
+  FtpsError lastError_ = FtpsError::None;
+  int nsapi_ = 0;
+  const char *phase_ = "idle";
+
+  void pulse() {
+    if (pulses && gFtpsProgressHook) {
+      gFtpsProgressHook();
+    }
+  }
+  void closeSession() {
+    if (id_) {
+      server.ctrlClientStopped(id_);
+    }
+    id_ = 0;
+    open_ = false;
+  }
+  bool fail(FtpsError code, char *error, size_t errorSize, const char *text) {
+    lastError_ = code;
+    if (error && errorSize > 0) {
+      snprintf(error, errorSize, "%s", text);
+    }
+    return false;
+  }
+  bool lost(char *error, size_t errorSize, const char *text) {
+    closeSession();
+    return fail(FtpsError::ConnectionFailed, error, errorSize, text);
+  }
+  bool ready(const char *call, char *error, size_t errorSize) {
+    nsapi_ = 0;
+    if (error && errorSize > 0) {
+      error[0] = '\0';
+    }
+    if (!open_) {
+      phase_ = call;
+      return fail(FtpsError::ConnectionFailed, error, errorSize, "Call connect() first.");
+    }
+    return true;
+  }
+  // -1 when the connection is gone or the reply does not come in time.
+  int readReply(std::string &text) {
+    std::string line;
+    for (unsigned long waited = 0;;) {
+      while (server.ctrl.id == id_ && server.ctrl.available() > 0) {
+        const char c = (char)server.ctrl.read();
+        if (c == '\r') {
+          continue;
+        }
+        if (c != '\n') {
+          line += c;
+          continue;
+        }
+        if (line.size() >= 3 && (line.size() == 3 || line[3] == ' ')) {
+          text = line;
+          return atoi(line.substr(0, 3).c_str());
+        }
+        line.clear();  // a line of a reply of several
+      }
+      if (server.ctrl.id != id_ || !server.ctrl.connected() || waited >= replyLimitMs) {
+        return -1;
+      }
+      pulse();
+      hostPass(50);
+      waited += 50;
+    }
+  }
+  bool command(const std::string &line, int &code, std::string &text, char *error, size_t errorSize) {
+    server.ctrlFromClient(id_, line + "\r\n");
+    code = readReply(text);
+    if (code < 0) {
+      return lost(error, errorSize, "Control connection lost.");
+    }
+    return true;
+  }
+};
+
+// ============================================================================
+// The sketch, as far as the lifted code reaches into it
+// ============================================================================
+#include <ftp_transfer_defines.inc>  // the sketch's #defines, made by lift_from_sketch.py in the build folder
+
+#define TANKALARM_WATCHDOG_AVAILABLE  // TankAlarm_Platform.h, for the Opta
+#define ARDUINO_ARCH_MBED
+#define WATCHDOG_TIMEOUT_SECONDS 30   // TankAlarm_Common.h
+
+// The structs are not lifted (the lifter takes none): the build fails where the lifted code comes
+// to use a field that these do not have.
+struct ServerConfig {
+  bool ftpEnabled;
+  bool ftpPassive;
+  uint16_t ftpPort;
+  char ftpHost[64];
+  char ftpUser[32];
+  char ftpPass[32];
+  char ftpPath[64];
+  bool ftpsEnabled;
+  uint8_t ftpsTrustMode;
+  char ftpsFingerprint[65];
+  char ftpsTlsServerName[128];
+};
+static ServerConfig gConfig;
+static char gServerUid[48] = {0};
+static FtpsClient gFtpsClient;
+
+struct FtpSession {
+  EthernetClient ctrl;
+};
+
+struct FtpResult {
+  bool success;
+  uint8_t filesProcessed;
+  uint8_t filesFailed;
+  uint16_t retryAttemptsTotal;
+  uint8_t filesRecoveredByRetry;
+  uint8_t filesRetryExhausted;
+  char failedFiles[256];
+  char errorMessage[128];
+
+  FtpResult()
+      : success(false), filesProcessed(0), filesFailed(0), retryAttemptsTotal(0), filesRecoveredByRetry(0),
+        filesRetryExhausted(0) {
+    failedFiles[0] = '\0';
+    errorMessage[0] = '\0';
+  }
+
+  void addFailedFile(const char *fileName) {
+    if (strlen(failedFiles) > 0 && strlen(failedFiles) + strlen(fileName) + 2 < sizeof(failedFiles)) {
+      strncat(failedFiles, ", ", sizeof(failedFiles) - strlen(failedFiles) - 1);
+    }
+    if (strlen(failedFiles) + strlen(fileName) < sizeof(failedFiles)) {
+      strncat(failedFiles, fileName, sizeof(failedFiles) - strlen(failedFiles) - 1);
+    }
+  }
+};
+
+struct ClientConfigSnapshot {
+  char uid[48];
+  char site[32];
+  char payload[CLIENT_CONFIG_SNAPSHOT_PAYLOAD_MAX];
+  bool pendingDispatch;
+  char configVersion[16];
+  double lastAckEpoch;
+  char lastAckStatus[16];
+  uint8_t dispatchAttempts;
+  double lastDispatchEpoch;
+};
+
+struct BackupFileEntry {
+  const char *localPath;
+  const char *remoteName;
+  bool required;
+};
+// The sketch's table, copied (a table is not lifted either).
+static const BackupFileEntry kBackupFiles[] = {
+  { SERVER_CONFIG_PATH, "server_config.json", true },
+  { CONTACTS_CONFIG_PATH, "contacts_config.json", false },
+  { "/email_format.json", "email_format.json", false },
+  { CLIENT_CONFIG_CACHE_PATH, "client_config_cache.txt", false },
+  { CALIBRATION_LOG_PATH, "calibration_log.txt", false },
+  { "/calibration_data.txt", "calibration_data.txt", false },
+  { SENSOR_REGISTRY_PATH, "sensor_registry.json", false },
+  { CLIENT_METADATA_CACHE_PATH, "client_metadata.json", false },
+  { PANEL_ESTIMATES_PATH, "panel_estimates.ndjson", false },
+  { "/history_settings.json", "history_settings.json", true }
+};
+static const size_t kBackupFileCount = sizeof(kBackupFiles) / sizeof(kBackupFiles[0]);
+
+// What a load of a stored file found (TankAlarm_StoredFile.h), as far as the restore asks.
+enum TankAlarmStored : uint8_t { TANKALARM_STORED_NONE = 0, TANKALARM_STORED_READ = 1, TANKALARM_STORED_UNREAD = 2 };
+enum ServerStoreId : uint8_t { STORE_CLIENT_CONFIGS = 0, STORE_COUNT };
+static TankAlarmStored gStored[STORE_COUNT];
+
+// The server's own files, by the path the sketch names them with.
+static std::map<std::string, std::string> localFiles;
+static std::set<std::string> localUnreadable;  // there, and a read of them fails
+static std::vector<std::string> localWrites;   // what a restore wrote, in its order
+static bool localWriteFails = false;
+static unsigned markerWrites = 0;
+
+static bool readFileToBuffer(const char *relativePath, char *out, size_t outMax, size_t &outLen, bool &readFailed) {
+  readFailed = false;
+  outLen = 0;
+  if (localUnreadable.count(relativePath)) {
+    readFailed = true;
+    return false;
+  }
+  const std::map<std::string, std::string>::const_iterator it = localFiles.find(relativePath);
+  if (it == localFiles.end() || it->second.size() >= outMax) {
+    return false;  // not there, or it does not fit
+  }
+  memcpy(out, it->second.data(), it->second.size());
+  outLen = it->second.size();
+  out[outLen] = 0;
+  return true;
+}
+
+static bool writeBufferToFile(const char *relativePath, const uint8_t *data, size_t len) {
+  if (localWriteFails || !data || len > FTP_MAX_FILE_BYTES) {
+    return false;
+  }
+  localFiles[relativePath] = std::string((const char *)data, len);
+  localWrites.push_back(relativePath);
+  return true;
+}
+
+static bool serverWriteFileAtomic(const char *fullPath, const char *data, size_t len) {
+  if (localWriteFails) {
+    return false;
+  }
+  localFiles[fullPath] = std::string(data, len);
+  localWrites.push_back(fullPath);
+  return true;
+}
+
+static bool prepareLocalBackupFilesForFtp(FtpResult &) { return true; }
+static void writeFtpBackupMarker(const char *) { ++markerWrites; }
+static void ftpsTraceCallback(const char *) {}
+
+// One of these stands in every function of the sketch that opens an FTP session. The sketch's
+// own, copied: what it does is in ftpJobBegin() and ftpJobEnd(), which are lifted.
+static bool ftpJobBegin();
+static void ftpJobEnd(bool pausedListener);
+struct FtpJobScope {
+  bool pausedListener;
+  bool ended;
+
+  FtpJobScope() : pausedListener(ftpJobBegin()), ended(false) {}
+
+  void end() {
+    if (!ended) {
+      ended = true;
+      ftpJobEnd(pausedListener);
+    }
+  }
+
+  ~FtpJobScope() {
+    end();
+  }
+
+  FtpJobScope(const FtpJobScope &) = delete;
+  FtpJobScope &operator=(const FtpJobScope &) = delete;
+};
+
+#include <ftp_transfer_lifted.inc>  // the sketch's variables and functions, made the same way
+
+// ============================================================================
+// What the tests share
+// ============================================================================
+static const char *const kUid = "dev:860322068012345";
+static const std::string kBase = "/tankalarm/server/dev_860322068012345";
+
+static void resetWorld() {
+  gFtpsClient.reset();  // closes a session that a test left open, on the server it was made on
+  server = FakeFtpServer();
+  Serial.printed.clear();
+  localFiles.clear();
+  localUnreadable.clear();
+  localWrites.clear();
+  localWriteFails = false;
+  markerWrites = 0;
+  gWebServer = EthernetServer();
+  Ethernet.up = true;
+  hostTicker.attached = false;
+  hostTicker.attaches = 0;
+  hostTicker.detaches = 0;
+  startWatchdog();
+
+  memset(&gConfig, 0, sizeof(gConfig));
+  gConfig.ftpEnabled = true;
+  gConfig.ftpPassive = true;
+  gConfig.ftpPort = 21;
+  strlcpy(gConfig.ftpHost, "192.168.77.1", sizeof(gConfig.ftpHost));
+  strlcpy(gConfig.ftpUser, "ftptest", sizeof(gConfig.ftpUser));
+  strlcpy(gConfig.ftpPass, "secret", sizeof(gConfig.ftpPass));
+  strlcpy(gConfig.ftpPath, "/tankalarm/server", sizeof(gConfig.ftpPath));
+  strlcpy(gConfig.ftpsFingerprint, "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+          sizeof(gConfig.ftpsFingerprint));
+  strlcpy(gServerUid, kUid, sizeof(gServerUid));
+
+  gClientConfigCount = 0;
+  memset(gClientConfigs, 0, sizeof(gClientConfigs));
+  gStored[STORE_CLIENT_CONFIGS] = TANKALARM_STORED_READ;
+  gPanelEstimatesRestored = false;
+  gBackupInProgress = false;
+  memset(gFtpFileBuffer, '#', sizeof(gFtpFileBuffer));
+}
+
+// Nothing of a job is left behind: the guard is off and the listener is as it was found.
+static void checkNoJobLeft() {
+  CHECK(gFtpGuardDepth == 0);
+  CHECK(!gFtpGuardTicking);
+  CHECK(gFtpGuardKicksLeft == 0);
+  CHECK(!hostTicker.attached);
+  CHECK(hostTicker.attaches == hostTicker.detaches);
+  CHECK(!gBackupInProgress);
+  CHECK(gWebServer.listening);
+  CHECK(gWebServer.begins == gWebServer.ends);
+}
+
+static bool login(bool useFtps, FtpSession &session) {
+  char err[128];
+  err[0] = '\0';
+  return useFtps ? ftpsConnectAndLogin(err, sizeof(err)) : ftpConnectAndLogin(session, err, sizeof(err));
+}
+
+static void logout(bool useFtps, FtpSession &session) {
+  if (useFtps) {
+    ftpsQuit();
+  } else {
+    ftpQuit(session);
+  }
+}
+
+// The log of the server with the two names of an upload made short: P for "<name>.part", N for
+// the name. "STOR P 150|end 226|..."
+static std::string story(const std::string &name) {
+  std::string out;
+  for (size_t i = 0; i < server.log.size(); ++i) {
+    std::string entry = server.log[i];
+    replaceAll(entry, name + ".part", "P");
+    replaceAll(entry, name, "N");
+    replaceAll(entry, " -> ", " ");
+    if (!out.empty()) {
+      out += "|";
+    }
+    out += entry;
+  }
+  return out;
+}
+
+// Is a plain FTP session in step: does a command get its own reply, and not one that an earlier
+// command left behind?
+static unsigned gProbeNo = 0;
+static bool plainInStep(FtpSession &session) {
+  char cmd[40];
+  char want[40];
+  ++gProbeNo;
+  snprintf(cmd, sizeof(cmd), "ECHO probe%u", gProbeNo);
+  snprintf(want, sizeof(want), "299 probe%u", gProbeNo);
+  int code = 0;
+  char msg[64];
+  if (!ftpSendCommand(session, cmd, code, msg, sizeof(msg))) {
+    return false;
+  }
+  return code == 299 && strcmp(msg, want) == 0;
+}
+
+// After a step, whatever it answered: the session is open and in step, or it has ended and what
+// is asked of it next costs neither a command nor time.
+static void checkSessionAfter(bool useFtps, FtpSession &session, bool stepFailed) {
+  if (useFtps) {
+    // What the sketch reads of the session after a failed step is what became of it.
+    if (stepFailed) {
+      CHECK(ftpRemoteSessionLost(session, true) == !gFtpsClient.isOpen());
+    }
+    if (!gFtpsClient.isOpen()) {
+      const unsigned long at = hostNowMs;
+      const size_t logged = server.log.size();
+      size_t bytes = 0;
+      CHECK(ftpRemoteSize(session, true, "/any", bytes) == FTP_SIZE_SESSION_LOST);
+      CHECK(hostNowMs == at && server.log.size() == logged);
+    }
+    return;
+  }
+  hostPass(2 * server.lateMs);  // a reply that was late has come by now, if it can still come
+  if (session.ctrl.connected()) {
+    CHECK(plainInStep(session));
+    CHECK(plainInStep(session));
+  } else {
+    const unsigned long at = hostNowMs;
+    const size_t logged = server.log.size();
+    CHECK(ftpRemoteSessionLost(session, false));
+    int code = 0;
+    char msg[32];
+    CHECK(!ftpSendCommand(session, "ECHO after", code, msg, sizeof(msg)));
+    size_t bytes = 0;
+    CHECK(ftpRemoteSize(session, false, "/any", bytes) == FTP_SIZE_SESSION_LOST);
+    CHECK(hostNowMs == at && server.log.size() == logged);
+  }
+}
+
+// ============================================================================
+// The plain FTP helpers
+// ============================================================================
+static void testPlainSession() {
+  resetWorld();
+  server.dirs.insert("/b");
+  server.banner = "220-Welcome\r\n220-to the test's server\r\n220 Ready";
+  FtpSession session;
+  char err[128];
+  err[0] = '\0';
+  CHECK(ftpConnectAndLogin(session, err, sizeof(err)));
+  CHECK(server.log.size() == 4 && server.log[1] == "USER ftptest -> 331" && server.log[2] == "PASS secret -> 230" &&
+        server.log[3] == "TYPE I -> 200");
+  CHECK(plainInStep(session));  // the banner's three lines were one reply
+
+  // A file there and back.
+  const std::string text = "0123456789";
+  CHECK(ftpStoreBuffer(session, "/b/a.txt", (const uint8_t *)text.data(), text.size(), err, sizeof(err)));
+  CHECK(server.files["/b/a.txt"] == text);
+  char out[32];
+  size_t outLen = 99;
+  CHECK(ftpRetrieveBuffer(session, "/b/a.txt", out, 11, outLen, err, sizeof(err)));
+  CHECK(outLen == 10 && text == out);
+  CHECK(plainInStep(session));
+
+  // A file that does not fit: refused, and the transfer's reply is read, so the session goes on.
+  memset(out, '#', sizeof(out));
+  CHECK(!ftpRetrieveBuffer(session, "/b/a.txt", out, 10, outLen, err, sizeof(err)));
+  CHECK(strcmp(err, "File too large") == 0);
+  CHECK(out[10] == '#');  // nothing past the room
+  CHECK(session.ctrl.connected() && plainInStep(session));
+
+  // No such file, and a folder that is not there: refused by the server, the session goes on.
+  CHECK(!ftpRetrieveBuffer(session, "/b/none.txt", out, sizeof(out), outLen, err, sizeof(err)));
+  CHECK(strcmp(err, "RETR rejected") == 0 && plainInStep(session));
+  CHECK(!ftpStoreBuffer(session, "/nowhere/a.txt", (const uint8_t *)text.data(), text.size(), err, sizeof(err)));
+  CHECK(strcmp(err, "STOR rejected") == 0 && plainInStep(session));
+  CHECK(server.files.count("/nowhere/a.txt") == 0);
+
+  // A write that was short: the server's reply to what came is read all the same.
+  server.arm(0, NO_FAULT);
+  server.cutTransfer = 1;
+  server.cutKeeps = 4;
+  server.cutReply = 426;
+  server.cutShortWrite = true;
+  CHECK(!ftpStoreBuffer(session, "/b/short.txt", (const uint8_t *)text.data(), text.size(), err, sizeof(err)));
+  CHECK(strcmp(err, "Short write") == 0);
+  CHECK(server.files["/b/short.txt"] == "0123");
+  CHECK(session.ctrl.connected() && plainInStep(session));
+  // The same where the server answers 226 for the part that came.
+  server.arm(0, NO_FAULT);
+  server.cutReply = 226;
+  CHECK(!ftpStoreBuffer(session, "/b/short.txt", (const uint8_t *)text.data(), text.size(), err, sizeof(err)));
+  CHECK(strcmp(err, "Short write") == 0 && session.ctrl.connected() && plainInStep(session));
+  server.cutTransfer = 0;
+
+  // The data connection is not answered: nothing is owed, the session goes on.
+  server.arm(0, NO_FAULT);
+  server.refuseDataConnectNo = 1;
+  CHECK(!ftpStoreBuffer(session, "/b/a.txt", (const uint8_t *)"new", 3, err, sizeof(err)));
+  CHECK(strcmp(err, "Data connect failed") == 0 && plainInStep(session));
+  CHECK(server.files["/b/a.txt"] == text);
+  server.refuseDataConnectNo = 0;
+
+  // MKD: made, there already, and under a folder that is not there.
+  CHECK(ftpMakeDir(session, "/b/c", err, sizeof(err)) && server.dirs.count("/b/c") == 1);
+  CHECK(!ftpMakeDir(session, "/b/c", err, sizeof(err)) && strncmp(err, "MKD 550", 7) == 0);
+  CHECK(!ftpMakeDir(session, "/x/y", err, sizeof(err)) && server.dirs.count("/x/y") == 0);
+  CHECK(!ftpMakeDir(session, "", err, sizeof(err)) && strcmp(err, "MKD: empty dir") == 0);
+  CHECK(plainInStep(session));
+
+  // A reply that comes late. The command gives up after FTP_TIMEOUT_MS and the session ends
+  // there: the reply, when it comes, is no command's. (It used to be read as the next one's.)
+  server.lateMs = FTP_TIMEOUT_MS + 700;
+  server.arm(1, LATE);
+  int code = 0;
+  char msg[64];
+  unsigned long at = hostNowMs;
+  CHECK(!ftpSendCommand(session, "ECHO one", code, msg, sizeof(msg)));
+  CHECK(hostNowMs - at >= FTP_TIMEOUT_MS && hostNowMs - at < FTP_TIMEOUT_MS + 100);
+  CHECK(!session.ctrl.connected());
+  hostPass(2000);
+  at = hostNowMs;
+  CHECK(!ftpSendCommand(session, "ECHO two", code, msg, sizeof(msg)) && msg[0] == '\0');
+  CHECK(hostNowMs == at);  // asked of an ended session: no command, no wait
+  CHECK(server.log.size() == 1);
+  ftpQuit(session);
+  CHECK(server.log.size() == 1);  // and no QUIT
+
+  // A transfer whose last reply does not come ends the session too.
+  CHECK(ftpConnectAndLogin(session, err, sizeof(err)));
+  server.arm(3, SILENT);  // PASV, STOR's 150, and the reply at the transfer's end
+  CHECK(!ftpStoreBuffer(session, "/b/a.txt", (const uint8_t *)"new text", 8, err, sizeof(err)));
+  CHECK(strcmp(err, "STOR completion failed") == 0 && !session.ctrl.connected());
+  CHECK(ftpConnectAndLogin(session, err, sizeof(err)));
+  server.arm(3, SILENT);
+  CHECK(!ftpRetrieveBuffer(session, "/b/a.txt", out, sizeof(out), outLen, err, sizeof(err)));
+  CHECK(strcmp(err, "RETR completion failed") == 0 && !session.ctrl.connected());
+
+  // No banner: the connection is closed, not left half open.
+  server.arm(1, SILENT);
+  CHECK(!ftpConnectAndLogin(session, err, sizeof(err)));
+  CHECK(strcmp(err, "No welcome banner") == 0 && !session.ctrl.connected());
+
+  // A host that does not answer.
+  server.reachable = false;
+  CHECK(!ftpConnectAndLogin(session, err, sizeof(err)) && strcmp(err, "FTP connect failed") == 0);
+  server.reachable = true;
+
+  // QUIT says goodbye and closes.
+  CHECK(ftpConnectAndLogin(session, err, sizeof(err)));
+  server.arm(0, NO_FAULT);
+  ftpQuit(session);
+  CHECK(server.log.size() == 1 && server.log[0] == "QUIT -> 221" && !session.ctrl.connected());
+  CHECK(!hostDog.bitten);
+}
+
+// ============================================================================
+// The small parts
+// ============================================================================
+static void testSizeReply() {
+  size_t bytes = 77;
+  CHECK(ftpParseSizeReply("213 1036", bytes) && bytes == 1036);
+  CHECK(ftpParseSizeReply("213 0", bytes) && bytes == 0);
+  CHECK(ftpParseSizeReply("213  24576", bytes) && bytes == 24576);
+  CHECK(ftpParseSizeReply("213 1036 bytes", bytes) && bytes == 1036);
+  CHECK(ftpParseSizeReply("213 4294967295", bytes) && bytes == 4294967295UL);
+  CHECK(!ftpParseSizeReply("213 4294967296", bytes) && bytes == 0);    // more than 32 bits count
+  CHECK(!ftpParseSizeReply("213 99999999999999999999", bytes) && bytes == 0);
+  bytes = 77;
+  CHECK(!ftpParseSizeReply("213", bytes) && bytes == 0);
+  CHECK(!ftpParseSizeReply("213 ", bytes));
+  CHECK(!ftpParseSizeReply("213 -5", bytes));
+  CHECK(!ftpParseSizeReply("213 size 5", bytes));
+  CHECK(!ftpParseSizeReply("213-File status\n213 5", bytes));  // a reply of several lines is none to SIZE
+  CHECK(!ftpParseSizeReply("550 No such file", bytes));
+  CHECK(!ftpParseSizeReply("", bytes));
+  CHECK(!ftpParseSizeReply(nullptr, bytes));
+}
+
+static void testPartPath() {
+  char out[FTP_REMOTE_PATH_MAX + 1];
+  CHECK(ftpUploadPartPath("/a/b.json", out, sizeof(out)) && strcmp(out, "/a/b.json.part") == 0);
+  CHECK(!ftpUploadPartPath("", out, sizeof(out)));
+  CHECK(!ftpUploadPartPath(nullptr, out, sizeof(out)));
+  CHECK(!ftpUploadPartPath("/a/b.json", nullptr, sizeof(out)));
+  // The longest: with the suffix on it fills the longest path a command is sent for.
+  const size_t suffix = strlen(FTP_UPLOAD_PART_SUFFIX);
+  const std::string longest = "/" + std::string(FTP_REMOTE_PATH_MAX - suffix - 1, 'p');
+  CHECK(ftpUploadPartPath(longest.c_str(), out, sizeof(out)) && strlen(out) == FTP_REMOTE_PATH_MAX);
+  CHECK(std::string(out) == longest + FTP_UPLOAD_PART_SUFFIX);
+  const std::string tooLong = longest + "p";
+  CHECK(!ftpUploadPartPath(tooLong.c_str(), out, sizeof(out)));
+  char small[12];
+  CHECK(!ftpUploadPartPath("/a/b.json", small, sizeof(small)));  // 14 characters and the 0 do not fit 12
+  char roomy[FTP_REMOTE_PATH_MAX + 16];
+  CHECK(ftpUploadPartPath(longest.c_str(), roomy, sizeof(roomy)));
+  CHECK(!ftpUploadPartPath(tooLong.c_str(), roomy, sizeof(roomy)));  // the limit is the command's, not the room's
+  // "STOR " and the longest path fit the plain FTP code's command line of 160.
+  CHECK(strlen("STOR ") + FTP_REMOTE_PATH_MAX < 160);
+  CHECK(strlen("RNFR ") + FTP_REMOTE_PATH_MAX < 160);
+}
+
+static void testWholeJson() {
+  const std::string object = "{\"server\":{\"name\":\"Tank \\\"A\\\" {1}\",\"ports\":[80,21,{\"x\":null}],\"on\":true},\"n\":-1.5e3}";
+  const std::string array = "[{\"c\":\"dev:1\",\"k\":0,\"l\":\"North [2]\"},{\"c\":\"dev:2\",\"k\":1,\"l\":\"\"}]";
+  CHECK(ftpIsWholeJson(object.data(), object.size()));
+  CHECK(ftpIsWholeJson(array.data(), array.size()));
+  // Every cut of them is not whole: that is what a cut upload, or a cut download, leaves.
+  for (size_t cut = 0; cut < object.size(); ++cut) {
+    CHECK(!ftpIsWholeJson(object.data(), cut));
+  }
+  for (size_t cut = 0; cut < array.size(); ++cut) {
+    CHECK(!ftpIsWholeJson(array.data(), cut));
+  }
+  // Blanks around it, as a file may have.
+  const std::string spaced = " \r\n\t" + object + "\n";
+  CHECK(ftpIsWholeJson(spaced.data(), spaced.size()));
+  // Not a file of the backup: a bare value, a text, nothing.
+  CHECK(!ftpIsWholeJson("", 0));
+  CHECK(!ftpIsWholeJson("   ", 3));
+  CHECK(!ftpIsWholeJson("12", 2));
+  CHECK(!ftpIsWholeJson("null", 4));
+  CHECK(!ftpIsWholeJson("\"text\"", 6));
+  CHECK(!ftpIsWholeJson("uid\tsite\n", 9));
+  CHECK(!ftpIsWholeJson("{\"a\":1]", 7));
+  CHECK(!ftpIsWholeJson("{\"a\" 1}", 7));
+  CHECK(!ftpIsWholeJson("[1,2", 4));
+  // The length counts, not a 0: the buffer holds the file before's text behind this one's.
+  const std::string behind = "{\"a\":1}{\"left\":\"over";
+  CHECK(ftpIsWholeJson(behind.data(), 7));
+  // As deep as the server's own loaders read (ArduinoJson's 10 levels), and no deeper.
+  const std::string deep10 = std::string(10, '[') + std::string(10, ']');
+  const std::string deep11 = std::string(11, '[') + std::string(11, ']');
+  CHECK(ftpIsWholeJson(deep10.data(), deep10.size()));
+  CHECK(!ftpIsWholeJson(deep11.data(), deep11.size()));
+  // A file as large as a backup's largest is read without memory for what it holds.
+  std::string large = "[";
+  while (large.size() < FTP_MAX_FILE_BYTES - 64) {
+    large += "{\"c\":\"dev:860322068012345\",\"k\":3,\"l\":\"Tank\",\"v\":12.5},";
+  }
+  large += "{}]";
+  CHECK(ftpIsWholeJson(large.data(), large.size()));
+  CHECK(!ftpIsWholeJson(large.data(), large.size() - 1));
+  CHECK(!ftpIsWholeJson(large.data(), large.size() / 2));
+}
+
+static void testRestoredFileUsable() {
+  char why[48];
+  why[0] = '\0';
+  CHECK(!ftpRestoredFileUsable("server_config.json", "", 0, why, sizeof(why)));
+  CHECK(strcmp(why, "empty on the server") == 0);
+  CHECK(!ftpRestoredFileUsable("calibration_log.txt", "", 0, why, sizeof(why)));
+  CHECK(ftpRestoredFileUsable("server_config.json", "{\"a\":1}", 7, why, sizeof(why)));
+  CHECK(!ftpRestoredFileUsable("server_config.json", "{\"a\":1", 6, why, sizeof(why)));
+  CHECK(strcmp(why, "not a whole JSON file") == 0);
+  CHECK(ftpRestoredFileUsable("sensor_registry.json", "[{\"a\":1}]", 9, why, sizeof(why)));
+  CHECK(!ftpRestoredFileUsable("sensor_registry.json", "[{\"a\":1}", 8, why, sizeof(why)));
+  // The files of lines have no end that their text could tell: taken when not empty.
+  CHECK(ftpRestoredFileUsable("calibration_log.txt", "a line\nhalf a li", 16, why, sizeof(why)));
+  CHECK(ftpRestoredFileUsable("panel_estimates.ndjson", "{\"a\":1}\n{\"a\":", 13, why, sizeof(why)));
+  CHECK(ftpRestoredFileUsable("json", "x", 1, why, sizeof(why)));
+  CHECK(!ftpRestoredFileUsable(".json", "x", 1, why, sizeof(why)));
+  // Every file of the backup that is named .json is checked as one.
+  unsigned jsonFiles = 0;
+  for (size_t i = 0; i < kBackupFileCount; ++i) {
+    const std::string name = kBackupFiles[i].remoteName;
+    const bool json = name.size() > 5 && name.compare(name.size() - 5, 5, ".json") == 0;
+    jsonFiles += json ? 1 : 0;
+    CHECK(ftpRestoredFileUsable(name.c_str(), "{\"cut\":", 7, why, sizeof(why)) == !json);
+  }
+  CHECK(jsonFiles == 6);
+}
+
+// ============================================================================
+// Folders, level by level
+// ============================================================================
+static void testMakeDirs() {
+  for (int ftps = 0; ftps < 2; ++ftps) {
+    const bool useFtps = ftps != 0;
+    gScenario = useFtps ? "ftpMakeDirs over FTPS" : "ftpMakeDirs over plain FTP";
+    resetWorld();
+    FtpSession session;
+    CHECK(login(useFtps, session));
+    char err[128];
+    err[0] = '\0';
+
+    // A server that never had the path: one MKD for all of it is refused, level by level it is made.
+    server.arm(0, NO_FAULT);
+    CHECK(ftpMakeDirs(session, useFtps, kBase.c_str(), err, sizeof(err)));
+    CHECK(server.dirs.count("/tankalarm") && server.dirs.count("/tankalarm/server") && server.dirs.count(kBase));
+    CHECK(story("(no file)") == "MKD /tankalarm 257|MKD /tankalarm/server 257|MKD " + kBase + " 257");
+
+    // All of it is there: the server refuses each level, which is no fault. What the last level's
+    // answer makes of it is the caller's to log (plain FTP tells the refusal, the FTPS library
+    // takes "exists" for done where the server's words say so).
+    server.arm(0, NO_FAULT);
+    const bool again = ftpMakeDirs(session, useFtps, kBase.c_str(), err, sizeof(err));
+    CHECK(server.log.size() == 3);
+    CHECK(!again && err[0] != '\0');
+    if (useFtps) {
+      server.mkdExistsReply = "550 File exists";
+      CHECK(ftpMakeDirs(session, useFtps, kBase.c_str(), err, sizeof(err)));
+      server.mkdExistsReply = "521 Directory already exists";
+      CHECK(ftpMakeDirs(session, useFtps, kBase.c_str(), err, sizeof(err)));
+    }
+
+    // One level more under what is there, a slash at the end, a relative path, doubled slashes.
+    server.arm(0, NO_FAULT);
+    CHECK(ftpMakeDirs(session, useFtps, (kBase + "/history").c_str(), err, sizeof(err)));
+    CHECK(server.dirs.count(kBase + "/history") == 1 && server.log.size() == 4);
+    server.arm(0, NO_FAULT);
+    CHECK(ftpMakeDirs(session, useFtps, "/x/y/", err, sizeof(err)));
+    CHECK(server.dirs.count("/x") && server.dirs.count("/x/y") && server.log.size() == 2);
+    server.arm(0, NO_FAULT);
+    CHECK(ftpMakeDirs(session, useFtps, "backups/site/7", err, sizeof(err)));
+    CHECK(server.dirs.count("backups") && server.dirs.count("backups/site") && server.dirs.count("backups/site/7"));
+    server.arm(0, NO_FAULT);
+    CHECK(ftpMakeDirs(session, useFtps, "/p//q", err, sizeof(err)));
+    CHECK(server.dirs.count("/p") && server.log.size() == 2);
+    server.arm(0, NO_FAULT);
+    CHECK(ftpMakeDirs(session, useFtps, "single", err, sizeof(err)));
+    CHECK(server.dirs.count("single") && server.log.size() == 1);
+
+    // Nothing is sent for no path, and for one longer than a command is sent for.
+    server.arm(0, NO_FAULT);
+    CHECK(!ftpMakeDirs(session, useFtps, "", err, sizeof(err)) && strcmp(err, "MKD: empty dir") == 0);
+    CHECK(!ftpMakeDirs(session, useFtps, nullptr, err, sizeof(err)));
+    const std::string longest = "/" + std::string(FTP_REMOTE_PATH_MAX - 1, 'd');
+    CHECK(ftpMakeDirs(session, useFtps, longest.c_str(), err, sizeof(err)) && server.dirs.count(longest) == 1);
+    const std::string tooLong = longest + "d";
+    const size_t logged = server.log.size();
+    CHECK(!ftpMakeDirs(session, useFtps, tooLong.c_str(), err, sizeof(err)));
+    CHECK(strcmp(err, "Remote folder path too long") == 0 && server.log.size() == logged);
+    CHECK(!server.longLine);
+
+    // The connection is lost at a level: no level after it is asked for.
+    for (int f = DROP_BEFORE; f <= LATE; ++f) {
+      server.lateMs = useFtps ? 15700 : FTP_TIMEOUT_MS + 700;
+      server.arm(2, (Fault)f);
+      CHECK(!ftpMakeDirs(session, useFtps, "/m/n/o/p", err, sizeof(err)));
+      CHECK(strcmp(err, "Connection lost while making the remote folders") == 0);
+      CHECK(server.log.size() == 2 && server.dirs.count("/m/n/o") == 0);
+      checkSessionAfter(useFtps, session, true);
+      logout(useFtps, session);
+      server.dirs.erase("/m");
+      server.dirs.erase("/m/n");
+      CHECK(login(useFtps, session));
+    }
+    logout(useFtps, session);
+    CHECK(!hostDog.bitten);
+  }
+  gScenario.clear();
+}
+
+// ============================================================================
+// Uploads
+// ============================================================================
+static const std::string kName = "/b/server_config.json";
+static const std::string kPart = kName + ".part";
+static const std::string kOld = pattern(700, 'o');   // the last good backup of the file
+static const std::string kNew = pattern(1036, 'n');  // what is uploaded now
+
+struct UploadRun {
+  bool useFtps;
+  int kind;       // bit 0: the server tells sizes, 1: renames, 2: renames onto a file, 3: deletes
+  bool oldThere;  // the name holds the last backup's file
+  int faultStep;
+  Fault fault;
+  int cutTransfer;
+  size_t cutKeeps;
+  int cutReply;
+  bool cutShortWrite;
+  int refuseDataConnectNo;
+  int refuseStorOf;  // 0: neither, 1: "<name>.part", 2: the name
+};
+
+struct UploadSeen {
+  bool ok;
+  int steps;
+  int transfers;
+  int dataConnects;
+  std::string story;
+  std::string error;
+};
+
+static unsigned gUploadRuns = 0;
+
+static std::string describe(const UploadRun &run) {
+  char text[240];
+  snprintf(text, sizeof(text),
+           "upload over %s, server: size=%d rename=%d onto=%d delete=%d, old file %s, fault %s at reply %d, "
+           "cut of transfer %d keeps %lu says %d%s, data connect %d refused, STOR refused for %d",
+           run.useFtps ? "FTPS" : "plain FTP", run.kind & 1, (run.kind >> 1) & 1, (run.kind >> 2) & 1, (run.kind >> 3) & 1,
+           run.oldThere ? "there" : "not there", kFaultNames[run.fault], run.faultStep, run.cutTransfer,
+           (unsigned long)run.cutKeeps, run.cutReply, run.cutShortWrite ? " (short write)" : "", run.refuseDataConnectNo,
+           run.refuseStorOf);
+  return text;
+}
+
+// One upload of kNew onto kName, with what must hold after it whatever went wrong:
+//  - true: the name holds the new file, all of it;
+//  - false: the name holds what it held, or the new file (its last reply was lost). Only a server
+//    that cannot rename onto a file sees anything else, and only after it refused: the name is
+//    then empty of a file for the time between the delete and the rename, with all of the new
+//    file under "<name>.part", or it is written straight onto, as every upload used to be;
+//  - the old file is deleted only once the server told that it holds all of the new one;
+//  - the session is open and in step, or ended.
+static UploadSeen runUpload(const UploadRun &run) {
+  ++gUploadRuns;
+  gScenario = describe(run);
+  resetWorld();
+  server.tellsSize = (run.kind & 1) != 0;
+  server.renames = (run.kind & 2) != 0;
+  server.renamesOntoFile = (run.kind & 4) != 0;
+  server.deletes = (run.kind & 8) != 0;
+  server.dirs.insert("/b");
+  if (run.oldThere) {
+    server.files[kName] = kOld;
+  }
+  server.watch = kName;
+  server.watchNew = kNew;
+  server.lateMs = run.useFtps ? 15700 : FTP_TIMEOUT_MS + 700;
+  const std::string oldState = server.watchState();
+
+  UploadSeen seen;
+  {
+    FtpSession session;
+    CHECK(login(run.useFtps, session));
+    server.arm(run.faultStep, run.fault);
+    server.cutTransfer = run.cutTransfer;
+    server.cutKeeps = run.cutKeeps;
+    server.cutReply = run.cutReply;
+    server.cutShortWrite = run.cutShortWrite;
+    server.refuseDataConnectNo = run.refuseDataConnectNo;
+    if (run.refuseStorOf == 1) server.refusesStor.insert(kPart);
+    if (run.refuseStorOf == 2) server.refusesStor.insert(kName);
+
+    char err[128];
+    err[0] = '\0';
+    const unsigned long started = hostNowMs;
+    seen.ok = ftpUploadFile(session, run.useFtps, kName.c_str(), (const uint8_t *)kNew.data(), kNew.size(), err,
+                            sizeof(err));
+    const unsigned long took = hostNowMs - started;
+    seen.steps = server.steps;
+    seen.transfers = server.transfers;
+    seen.dataConnects = server.dataConnects;
+    seen.story = story(kName);
+    seen.error = err;
+
+    const bool nameThere = server.files.count(kName) > 0;
+    const std::string nameNow = nameThere ? server.files[kName] : std::string();
+    const bool partThere = server.files.count(kPart) > 0;
+    const std::string partNow = partThere ? server.files[kPart] : std::string();
+    const std::string newState = "=" + kNew;
+    // A cut that nothing told the client of: the write took every byte and the server said 226.
+    const bool silentCut =
+        run.cutTransfer != 0 && run.cutReply == 226 && !run.cutShortWrite && run.cutKeeps < kNew.size();
+
+    if (seen.ok) {
+      CHECK(nameThere);
+      if (server.tellsSize || !silentCut) {
+        CHECK(nameNow == kNew);
+      } else {
+        // A server that tells no size is taken at its word for the STOR it confirmed.
+        CHECK(isPrefix(nameNow, kNew));
+      }
+    } else {
+      CHECK(err[0] != '\0');
+      if (server.storsOntoName > 0) {
+        CHECK(nameThere && isPrefix(nameNow, kNew));
+      } else if (server.deletedName) {
+        CHECK(!nameThere || nameNow == kNew);
+        CHECK(nameThere || partNow == kNew);  // the new file is on the server, whole
+      } else {
+        CHECK(server.watchState() == oldState || server.watchState() == newState);
+      }
+    }
+    // The name's story: the old file or the new one, until the server refused to rename.
+    CHECK(!server.directStorBeforeRefusal);
+    CHECK(!server.deleAskedBeforeRefusal);
+    CHECK(!server.deleAskedWithoutWholePart);
+    CHECK(!server.deleAsked || server.tellsSize);
+    if (server.storsOntoName == 0) {
+      for (size_t i = 0; i < server.history.size(); ++i) {
+        const std::string &state = server.history[i];
+        // (The one more: a server that tells no size, and a cut that nothing told of.)
+        CHECK(state == oldState || state == newState || (server.deletedName && state == "(absent)") ||
+              (!server.tellsSize && silentCut && state[0] == '=' && isPrefix(state.substr(1), kNew)));
+      }
+    }
+    if (server.renames && (server.renamesOntoFile || !run.oldThere)) {
+      // A server that renames: nothing but the rename ever touches the name.
+      CHECK(server.storsOntoName == 0 && !server.deleAsked);
+    }
+    // Where the connection went with the size's reply, or with the reply to the old file's
+    // delete, the upload says so itself, and says the second only if that delete was sent.
+    for (size_t i = 0; i < server.log.size(); ++i) {
+      const std::string &entry = server.log[i];
+      if (entry.find(" [") == std::string::npos) {
+        continue;
+      }
+      if (entry.compare(0, 5, "SIZE ") == 0) {
+        CHECK(seen.error == "Connection lost before the upload could be checked");
+      } else if (entry.compare(0, 6 + kName.size(), "DELE " + kName + " ") == 0) {
+        CHECK(seen.error == "Connection lost while the old file was replaced");
+      }
+    }
+    CHECK(seen.error != "Connection lost while the old file was replaced" || server.deleSent);
+
+    // What it cost: a reply that does not come is waited for once, and no step after it waits.
+    const unsigned long oneWait = run.useFtps ? 15000UL : FTP_TIMEOUT_MS;
+    if (run.fault == NO_FAULT) {
+      CHECK(took < 1000);
+    } else {
+      CHECK(took <= oneWait + 1000);
+    }
+    checkSessionAfter(run.useFtps, session, !seen.ok);
+    logout(run.useFtps, session);
+  }
+  CHECK(!server.longLine);
+  CHECK(!hostDog.bitten);
+  gScenario.clear();
+  return seen;
+}
+
+static UploadRun plainUploadRun(bool useFtps, int kind, bool oldThere) {
+  UploadRun run = {useFtps, kind, oldThere, 0, NO_FAULT, 0, 0, 226, false, 0, 0};
+  return run;
+}
+
+// What goes to each kind of server when nothing goes wrong.
+static void testUploadStories() {
+  for (int ftps = 0; ftps < 2; ++ftps) {
+    const bool useFtps = ftps != 0;
+    // Every kind of server takes the file, whether the name held one or not.
+    for (int kind = 0; kind < 16; ++kind) {
+      for (int old = 0; old < 2; ++old) {
+        const UploadSeen seen = runUpload(plainUploadRun(useFtps, kind, old != 0));
+        CHECK(seen.ok);
+      }
+    }
+    const int SIZE = 1, RENAME = 2, ONTO = 4, DELETE = 8;
+    // The usual server: to the .part name, its size asked, renamed.
+    UploadSeen seen = runUpload(plainUploadRun(useFtps, SIZE | RENAME | ONTO | DELETE, true));
+    CHECK(seen.story == "PASV 227|STOR P 150|end 226|SIZE P 213|RNFR P 350|RNTO N 250");
+    CHECK(server.files.count(kPart) == 0);
+    // One that does not rename onto a file that is there (pyftpdlib on Windows): the old file is
+    // deleted once the server told that it holds all of the new one, and the rename is asked again.
+    seen = runUpload(plainUploadRun(useFtps, SIZE | RENAME | DELETE, true));
+    CHECK(seen.story ==
+          "PASV 227|STOR P 150|end 226|SIZE P 213|RNFR P 350|RNTO N 550|DELE N 250|RNFR P 350|RNTO N 250");
+    CHECK(server.files.count(kPart) == 0);
+    // The same server where the name holds no file yet: as the usual one.
+    seen = runUpload(plainUploadRun(useFtps, SIZE | RENAME | DELETE, false));
+    CHECK(seen.story == "PASV 227|STOR P 150|end 226|SIZE P 213|RNFR P 350|RNTO N 250");
+    // It tells no size either: the old file is not deleted on a STOR's word alone. Straight onto
+    // the name, as every upload used to go, and the .part copy is cleared away.
+    seen = runUpload(plainUploadRun(useFtps, RENAME | DELETE, true));
+    CHECK(seen.story == "PASV 227|STOR P 150|end 226|SIZE P 502|RNFR P 350|RNTO N 550|"
+                        "PASV 227|STOR N 150|end 226|SIZE N 502|DELE P 250");
+    CHECK(server.files.count(kPart) == 0);
+    // A server that renames nothing: straight onto the name, and its size is asked after.
+    seen = runUpload(plainUploadRun(useFtps, SIZE, true));
+    CHECK(seen.story == "PASV 227|STOR P 150|end 226|SIZE P 213|RNFR P 550|DELE N 550|RNFR P 550|"
+                        "PASV 227|STOR N 150|end 226|SIZE N 213|DELE P 550");
+    CHECK(server.files[kName] == kNew && server.files[kPart] == kNew);  // it deletes nothing: the copy stays
+    // A server that tells no size and renames: taken at its word for the STOR.
+    seen = runUpload(plainUploadRun(useFtps, RENAME | ONTO | DELETE, true));
+    CHECK(seen.story == "PASV 227|STOR P 150|end 226|SIZE P 502|RNFR P 350|RNTO N 250");
+  }
+}
+
+// Every reply lost in each of four ways, every transfer cut, every data connection and every
+// STOR refused: for both ways to the server, the 16 kinds of server, with and without an old file.
+static void testUploadFaults() {
+  const size_t keeps[] = {0, 1, kNew.size() / 2, kNew.size() - 1};
+  for (int ftps = 0; ftps < 2; ++ftps) {
+    const bool useFtps = ftps != 0;
+    for (int kind = 0; kind < 16; ++kind) {
+      for (int old = 0; old < 2; ++old) {
+        const UploadRun base = plainUploadRun(useFtps, kind, old != 0);
+        const UploadSeen whole = runUpload(base);
+        CHECK(whole.ok && whole.steps >= 5);
+        for (int step = 1; step <= whole.steps; ++step) {
+          for (int f = DROP_BEFORE; f <= LATE; ++f) {
+            UploadRun run = base;
+            run.faultStep = step;
+            run.fault = (Fault)f;
+            const UploadSeen seen = runUpload(run);
+            // The last reply lost: the file is in place all the same, and nothing tells of it but
+            // the session's end. Before that, a lost reply fails the upload.
+            if (step < whole.steps) {
+              CHECK(!seen.ok || whole.story.find("DELE P") != std::string::npos);
+            }
+          }
+        }
+        for (int transfer = 1; transfer <= whole.transfers; ++transfer) {
+          for (size_t k = 0; k < sizeof(keeps) / sizeof(keeps[0]); ++k) {
+            for (int reply = 0; reply < 2; ++reply) {
+              for (int shortWrite = 0; shortWrite < 2; ++shortWrite) {
+                UploadRun run = base;
+                run.cutTransfer = transfer;
+                run.cutKeeps = keeps[k];
+                run.cutReply = reply ? 426 : 226;
+                run.cutShortWrite = shortWrite != 0;
+                const UploadSeen seen = runUpload(run);
+                // A cut that the server or the write told of always fails the upload, and so does
+                // one that only the server's size tells.
+                if (run.cutReply == 426 || run.cutShortWrite || (kind & 1)) {
+                  CHECK(!seen.ok);
+                }
+                if (transfer == 1 && (kind & 1) && run.cutReply == 226 && !run.cutShortWrite) {
+                  char want[96];
+                  snprintf(want, sizeof(want), "Upload incomplete: the server holds %lu of %lu bytes",
+                           (unsigned long)run.cutKeeps, (unsigned long)kNew.size());
+                  CHECK(seen.error == want);
+                }
+              }
+            }
+          }
+        }
+        for (int connect = 1; connect <= whole.dataConnects; ++connect) {
+          UploadRun run = base;
+          run.refuseDataConnectNo = connect;
+          const UploadSeen seen = runUpload(run);
+          CHECK(!seen.ok);
+        }
+        for (int refused = 1; refused <= 2; ++refused) {
+          UploadRun run = base;
+          run.refuseStorOf = refused;
+          const UploadSeen seen = runUpload(run);
+          if (refused == 1) {
+            CHECK(!seen.ok && seen.steps == 2);  // PASV and the refusal: nothing more is tried
+          }
+        }
+      }
+    }
+  }
+}
+
+// A name too long for a command is refused before anything is sent, and the longest one works.
+static void testUploadPathLimit() {
+  for (int ftps = 0; ftps < 2; ++ftps) {
+    const bool useFtps = ftps != 0;
+    gScenario = useFtps ? "path limit over FTPS" : "path limit over plain FTP";
+    resetWorld();
+    server.dirs.insert("/b");
+    FtpSession session;
+    CHECK(login(useFtps, session));
+    char err[128];
+    const size_t suffix = strlen(FTP_UPLOAD_PART_SUFFIX);
+    const std::string longest = "/b/" + std::string(FTP_REMOTE_PATH_MAX - suffix - 3, 'f');
+    server.arm(0, NO_FAULT);
+    CHECK(ftpUploadFile(session, useFtps, longest.c_str(), (const uint8_t *)"text", 4, err, sizeof(err)));
+    CHECK(server.files.count(longest) == 1 && server.files[longest] == "text" && server.files.size() == 1);
+    const std::string tooLong = longest + "f";
+    server.arm(0, NO_FAULT);
+    CHECK(!ftpUploadFile(session, useFtps, tooLong.c_str(), (const uint8_t *)"text", 4, err, sizeof(err)));
+    CHECK(strcmp(err, "Remote path too long") == 0 && server.log.empty() && server.files.size() == 1);
+    CHECK(!ftpPutUploadInPlace(session, useFtps, tooLong.c_str(), (const uint8_t *)"text", 4, err, sizeof(err)));
+    CHECK(server.log.empty());
+    // Nothing to upload is no upload: the old file stays.
+    server.files["/b/keep.json"] = "kept";
+    CHECK(!ftpUploadFile(session, useFtps, "/b/keep.json", (const uint8_t *)"", 0, err, sizeof(err)));
+    CHECK(server.files["/b/keep.json"] == "kept");
+    CHECK(!server.longLine);
+    checkSessionAfter(useFtps, session, true);
+    logout(useFtps, session);
+  }
+  gScenario.clear();
+}
+
+// ============================================================================
+// Downloads
+// ============================================================================
+struct DownloadRun {
+  bool useFtps;
+  bool tellsSize;
+  bool fileThere;
+  size_t fileBytes;
+  size_t room;  // the buffer that the download is given
+  int faultStep;
+  Fault fault;
+  bool cut;
+  size_t cutKeeps;
+  int cutReply;
+  bool cutStalls;
+  bool refuseData;
+  bool exactFitFails;
+};
+
+static unsigned gDownloadRuns = 0;
+
+static std::string describe(const DownloadRun &run) {
+  char text[240];
+  snprintf(text, sizeof(text),
+           "download over %s%s, server tells sizes: %d, file %s with %lu bytes into room for %lu, fault %s at reply "
+           "%d, cut: %d keeps %lu says %d%s, data connect refused: %d",
+           run.useFtps ? "FTPS" : "plain FTP", run.exactFitFails ? " (library 0.3.0's exact fit)" : "", run.tellsSize ? 1 : 0,
+           run.fileThere ? "there" : "not there", (unsigned long)run.fileBytes, (unsigned long)run.room,
+           kFaultNames[run.fault], run.faultStep, run.cut ? 1 : 0, (unsigned long)run.cutKeeps, run.cutReply,
+           run.cutStalls ? " (stalls)" : "", run.refuseData ? 1 : 0);
+  return text;
+}
+
+// One download, with what must hold after it whatever went wrong:
+//  - FTP_DOWNLOAD_OK: the buffer holds the file, all of it where the server tells sizes, with a
+//    0 after it;
+//  - otherwise the length is 0, so that nothing of a part is used, and there is a reason;
+//  - nothing is written past the room that was given;
+//  - the session is open and in step, or ended.
+// Returns what ftpDownloadFile() answered.
+static int runDownload(const DownloadRun &run, int *stepsSeen) {
+  ++gDownloadRuns;
+  gScenario = describe(run);
+  resetWorld();
+  server.tellsSize = run.tellsSize;
+  server.dirs.insert("/b");
+  const std::string path = "/b/sensor_registry.json";
+  const std::string content = pattern(run.fileBytes, 'r');
+  if (run.fileThere) {
+    server.files[path] = content;
+  }
+  server.lateMs = run.useFtps ? 15700 : FTP_TIMEOUT_MS + 700;
+  gFtpsClient.exactFitFails = run.exactFitFails;
+
+  int got = -1;
+  {
+    FtpSession session;
+    CHECK(login(run.useFtps, session));
+    server.arm(run.faultStep, run.fault);
+    if (run.cut) {
+      server.cutTransfer = 1;
+      server.cutKeeps = run.cutKeeps;
+      server.cutReply = run.cutReply;
+      server.cutStalls = run.cutStalls;
+    }
+    server.refuseDataConnectNo = run.refuseData ? 1 : 0;
+
+    std::vector<char> out(run.room + 16, '#');
+    size_t outLen = 12345;
+    char err[128];
+    err[0] = '\0';
+    const unsigned long started = hostNowMs;
+    got = ftpDownloadFile(session, run.useFtps, path.c_str(), out.data(), run.room, outLen, err, sizeof(err));
+    const unsigned long took = hostNowMs - started;
+    if (stepsSeen) {
+      *stepsSeen = server.steps;
+    }
+
+    for (size_t i = run.room; i < out.size(); ++i) {
+      CHECK(out[i] == '#');
+    }
+    const bool realCut = run.cut && run.cutKeeps < run.fileBytes;
+    CHECK(got == FTP_DOWNLOAD_OK || got == FTP_DOWNLOAD_NONE || got == FTP_DOWNLOAD_CUT);
+    if (got == FTP_DOWNLOAD_OK) {
+      CHECK(run.fileThere && outLen < run.room && out[outLen] == '\0');
+      const std::string text(out.data(), outLen);
+      if (run.tellsSize) {
+        CHECK(text == content);
+      } else {
+        // No size to compare with: what the transfer called whole is taken.
+        CHECK(text == content || (realCut && run.cutReply == 226 && text == content.substr(0, run.cutKeeps)));
+      }
+    } else {
+      CHECK(outLen == 0);
+      CHECK(err[0] != '\0');
+    }
+
+    // What it must answer where nothing was lost on the control connection.
+    if (run.fault == NO_FAULT) {
+      const bool fits = run.useFtps ? (run.fileBytes + 1 < run.room || (run.fileBytes + 1 == run.room && !run.exactFitFails))
+                                    : (run.fileBytes + 1 <= run.room);
+      int want = FTP_DOWNLOAD_OK;
+      if (!run.fileThere || run.refuseData) {
+        want = FTP_DOWNLOAD_NONE;
+      } else if (run.cut && (run.cutStalls || run.cutReply != 226)) {
+        want = FTP_DOWNLOAD_NONE;  // the transfer itself failed, however much of the file had come
+      } else if (realCut) {
+        want = run.tellsSize ? FTP_DOWNLOAD_CUT : FTP_DOWNLOAD_OK;
+      } else if (!fits) {
+        want = FTP_DOWNLOAD_NONE;
+      }
+      CHECK(got == want);
+      if (got == FTP_DOWNLOAD_CUT) {
+        char text[96];
+        snprintf(text, sizeof(text), "Download incomplete: %lu of %lu bytes", (unsigned long)run.cutKeeps,
+                 (unsigned long)run.fileBytes);
+        CHECK(strcmp(err, text) == 0);
+      }
+    }
+
+    // A wait for what does not come is made once for the data and once for a reply, at most.
+    const unsigned long oneWait = run.useFtps ? 15000UL : FTP_TIMEOUT_MS;
+    CHECK(took <= 2 * oneWait + 1000);
+    if (run.fault == NO_FAULT && !(run.cut && run.cutStalls)) {
+      CHECK(took < 1000);
+    }
+    checkSessionAfter(run.useFtps, session, got != FTP_DOWNLOAD_OK);
+    logout(run.useFtps, session);
+  }
+  CHECK(!server.longLine);
+  CHECK(!hostDog.bitten);
+  gScenario.clear();
+  return got;
+}
+
+static void testDownloads() {
+  const size_t kFile = 3000;
+  for (int ftps = 0; ftps < 2; ++ftps) {
+    const bool useFtps = ftps != 0;
+    for (int size = 0; size < 2; ++size) {
+      const DownloadRun base = {useFtps, size != 0, true, kFile, 4096, 0, NO_FAULT, false, 0, 226, false, false, false};
+      int steps = 0;
+      CHECK(runDownload(base, &steps) == FTP_DOWNLOAD_OK);
+      CHECK(steps == 4);  // PASV, RETR's 150, the transfer's end, SIZE
+
+      // Each reply lost in each way. Before the transfer's end: no download. The size's reply:
+      // the file came and cannot be confirmed, which is a cut, not a file.
+      for (int step = 1; step <= steps; ++step) {
+        for (int f = DROP_BEFORE; f <= LATE; ++f) {
+          DownloadRun run = base;
+          run.faultStep = step;
+          run.fault = (Fault)f;
+          const int got = runDownload(run, nullptr);
+          CHECK(got == (step < 4 ? FTP_DOWNLOAD_NONE : FTP_DOWNLOAD_CUT));
+        }
+      }
+
+      // The transfer cut: with the server saying 226 or 426 after a part, or saying nothing more.
+      const size_t keeps[] = {0, 1, kFile / 2, kFile - 1, kFile};
+      for (size_t k = 0; k < sizeof(keeps) / sizeof(keeps[0]); ++k) {
+        for (int how = 0; how < 3; ++how) {
+          DownloadRun run = base;
+          run.cut = true;
+          run.cutKeeps = keeps[k];
+          run.cutReply = (how == 1) ? 426 : 226;
+          run.cutStalls = (how == 2);
+          runDownload(run, nullptr);
+          // ...and with the reply after the stalled transfer lost as well.
+          if (how == 2 && keeps[k] < kFile) {
+            run.faultStep = 3;
+            run.fault = SILENT;
+            CHECK(runDownload(run, nullptr) == FTP_DOWNLOAD_NONE);
+          }
+        }
+      }
+
+      // No such file, and no data connection.
+      DownloadRun run = base;
+      run.fileThere = false;
+      CHECK(runDownload(run, &steps) == FTP_DOWNLOAD_NONE && steps == 2);
+      for (int step = 1; step <= 2; ++step) {
+        for (int f = DROP_BEFORE; f <= LATE; ++f) {
+          DownloadRun lost = run;
+          lost.faultStep = step;
+          lost.fault = (Fault)f;
+          CHECK(runDownload(lost, nullptr) == FTP_DOWNLOAD_NONE);
+        }
+      }
+      run = base;
+      run.refuseData = true;
+      CHECK(runDownload(run, nullptr) == FTP_DOWNLOAD_NONE);
+
+      // Around the room's end: a file that fills it to the last byte before the 0, and one more.
+      for (size_t bytes = 4092; bytes <= 4098; ++bytes) {
+        for (int exact = 0; exact < (useFtps ? 2 : 1); ++exact) {
+          run = base;
+          run.fileBytes = bytes;
+          run.exactFitFails = exact != 0;
+          runDownload(run, nullptr);  // what it must answer is worked out in runDownload()
+        }
+      }
+      // An empty file is a download of nothing, which is no failure of the transfer.
+      run = base;
+      run.fileBytes = 0;
+      CHECK(runDownload(run, nullptr) == FTP_DOWNLOAD_OK);
+    }
+  }
+
+  // The shared buffer takes a file of FTP_MAX_FILE_BYTES bytes over either way, also with FTPS
+  // library 0.3.0, which fails a download that fills the room it is given (the buffer has one
+  // byte more for that, and one for the 0).
+  for (int way = 0; way < 3; ++way) {
+    resetWorld();
+    server.dirs.insert("/b");
+    server.files["/b/largest.txt"] = pattern(FTP_MAX_FILE_BYTES, 'L');
+    server.files["/b/larger.txt"] = pattern(FTP_MAX_FILE_BYTES + 1, 'L');
+    server.files["/b/small.txt"] = "small";
+    const bool useFtps = way > 0;
+    gFtpsClient.exactFitFails = (way == 2);
+    FtpSession session;
+    CHECK(login(useFtps, session));
+    size_t outLen = 0;
+    char err[128];
+    CHECK(sizeof(gFtpFileBuffer) == FTP_MAX_FILE_BYTES + 2);
+    CHECK(ftpDownloadFile(session, useFtps, "/b/largest.txt", gFtpFileBuffer, sizeof(gFtpFileBuffer), outLen, err,
+                          sizeof(err)) == FTP_DOWNLOAD_OK);
+    CHECK(outLen == FTP_MAX_FILE_BYTES && server.files["/b/largest.txt"] == gFtpFileBuffer);
+    // One byte more than a backup uploads: with library 0.3.0's exact fit it is refused, the
+    // other two take it. Either way the session goes on.
+    const int larger = ftpDownloadFile(session, useFtps, "/b/larger.txt", gFtpFileBuffer, sizeof(gFtpFileBuffer),
+                                       outLen, err, sizeof(err));
+    CHECK(larger == (way == 2 ? FTP_DOWNLOAD_NONE : FTP_DOWNLOAD_OK));
+    CHECK(ftpDownloadFile(session, useFtps, "/b/small.txt", gFtpFileBuffer, sizeof(gFtpFileBuffer), outLen, err,
+                          sizeof(err)) == FTP_DOWNLOAD_OK);
+    CHECK(outLen == 5 && strcmp(gFtpFileBuffer, "small") == 0);
+    // A path too long for a command: nothing is sent.
+    const std::string tooLong = "/b/" + std::string(FTP_REMOTE_PATH_MAX, 'f');
+    server.arm(0, NO_FAULT);
+    outLen = 5;
+    CHECK(ftpDownloadFile(session, useFtps, tooLong.c_str(), gFtpFileBuffer, sizeof(gFtpFileBuffer), outLen, err,
+                          sizeof(err)) == FTP_DOWNLOAD_NONE);
+    CHECK(outLen == 0 && strcmp(err, "Remote path too long") == 0 && server.log.empty());
+    // No path (one that did not fit where it was built, buildRemotePath()): the same.
+    outLen = 5;
+    err[0] = '\0';
+    CHECK(ftpDownloadFile(session, useFtps, "", gFtpFileBuffer, sizeof(gFtpFileBuffer), outLen, err, sizeof(err)) ==
+          FTP_DOWNLOAD_NONE);
+    CHECK(outLen == 0 && err[0] != '\0' && server.log.empty());
+    CHECK(ftpDownloadFile(session, useFtps, nullptr, gFtpFileBuffer, sizeof(gFtpFileBuffer), outLen, err,
+                          sizeof(err)) == FTP_DOWNLOAD_NONE);
+    CHECK(server.log.empty());
+    logout(useFtps, session);
+  }
+}
+
+// The paths that the backup and the restore ask for.
+static void testRemotePaths() {
+  resetWorld();
+  char dir[128];
+  buildRemoteBaseDir(dir, sizeof(dir));
+  CHECK(kBase == dir);  // the colon of the server's id is no part of a file name on Windows
+  char path[192];
+  buildRemotePath(path, sizeof(path), "server_config.json");
+  CHECK(kBase + "/server_config.json" == path);
+  gConfig.ftpPath[0] = '\0';
+  buildRemoteBaseDir(dir, sizeof(dir));
+  CHECK(std::string(FTP_PATH_DEFAULT) + "/dev_860322068012345" == dir);
+  strlcpy(gConfig.ftpPath, "backups/", sizeof(gConfig.ftpPath));
+  gServerUid[0] = '\0';
+  buildRemoteBaseDir(dir, sizeof(dir));
+  CHECK(strcmp(dir, "backups/server") == 0);
+
+  // A path that does not fit is no path, where it used to be cut to fit: a cut path is the name
+  // of another file. The longest folder and server id that the settings hold leave room for
+  // every file of the backup, and a name made too long for the test does not fit.
+  memset(gConfig.ftpPath, 'p', sizeof(gConfig.ftpPath) - 1);
+  gConfig.ftpPath[0] = '/';
+  memset(gServerUid, 'u', sizeof(gServerUid) - 1);
+  buildRemotePath(path, sizeof(path), "clients/dev:860322068012345.json");
+  CHECK(strlen(path) == 63 + 1 + 47 + 1 + 32);
+  const std::string longName(96, 'n');
+  memset(path, '#', sizeof(path));
+  buildRemotePath(path, sizeof(path), longName.c_str());
+  CHECK(path[0] == '\0');
+  char exact[32];
+  strlcpy(gConfig.ftpPath, "/b", sizeof(gConfig.ftpPath));
+  strlcpy(gServerUid, "id", sizeof(gServerUid));
+  buildRemotePath(exact, 11, "file");  // "/b/id/file" is 10 characters: with the 0 it fills 11
+  CHECK(strcmp(exact, "/b/id/file") == 0);
+  buildRemotePath(exact, 10, "file");
+  CHECK(exact[0] == '\0');
+}
+
+// ============================================================================
+// The restore
+// ============================================================================
+// A backup as a server holds it: each file of the table with a text of its kind.
+static std::map<std::string, std::string> sampleBackup() {
+  std::map<std::string, std::string> files;
+  for (size_t i = 0; i < kBackupFileCount; ++i) {
+    const std::string name = kBackupFiles[i].remoteName;
+    std::string text;
+    if (name == "sensor_registry.json") {
+      // Larger than the 2,047 bytes that the restore's own buffer used to take.
+      text = "[";
+      for (unsigned n = 0; text.size() < 20000; ++n) {
+        char row[96];
+        snprintf(row, sizeof(row), "{\"c\":\"dev:8603220680%05u\",\"k\":%u,\"l\":\"Tank %u\",\"v\":%u.5},", n, n % 8, n, n);
+        text += row;
+      }
+      text += "{\"end\":true}]";
+    } else if (name.size() > 5 && name.compare(name.size() - 5, 5, ".json") == 0) {
+      text = "{\"file\":\"" + name + "\",\"values\":[1,2,3],\"nested\":{\"on\":true}}";
+    } else {
+      text = "line one of " + name + "\nline two\nline three\n";
+    }
+    files[name] = text;
+  }
+  return files;
+}
+
+static void putBackupOnServer(const std::map<std::string, std::string> &backup) {
+  server.dirs.insert("/tankalarm");
+  server.dirs.insert("/tankalarm/server");
+  server.dirs.insert(kBase);
+  for (std::map<std::string, std::string>::const_iterator it = backup.begin(); it != backup.end(); ++it) {
+    server.files[kBase + "/" + it->first] = it->second;
+  }
+}
+
+// One of the server's own files, with a mark that tells where the text is from. A .json file is
+// JSON, as the server's are: a restore takes no other.
+static std::string fileText(const char *mark, const std::string &remoteName) {
+  if (remoteName.size() > 5 && remoteName.compare(remoteName.size() - 5, 5, ".json") == 0) {
+    return std::string("{\"from\":\"") + mark + "\",\"file\":\"" + remoteName + "\"}";
+  }
+  return std::string(mark) + " " + remoteName + "\n";
+}
+
+static void putLocalFiles(const char *mark) {
+  for (size_t i = 0; i < kBackupFileCount; ++i) {
+    localFiles[kBackupFiles[i].localPath] = fileText(mark, kBackupFiles[i].remoteName);
+  }
+}
+
+static bool failedHas(const FtpResult &result, const char *name) {
+  return strstr(result.failedFiles, name) != nullptr;
+}
+
+static void testRestore() {
+  const std::map<std::string, std::string> backup = sampleBackup();
+  for (int way = 0; way < 3; ++way) {
+    const bool useFtps = way > 0;
+    gScenario = useFtps ? (way == 2 ? "restore over FTPS, library 0.3.0's exact fit" : "restore over FTPS")
+                        : "restore over plain FTP";
+
+    // A whole backup: every file takes the local file's place, also the one of 20 KB.
+    resetWorld();
+    gConfig.ftpsEnabled = useFtps;
+    gFtpsClient.exactFitFails = (way == 2);
+    putBackupOnServer(backup);
+    putLocalFiles("local");
+    FtpResult result = performFtpRestoreDetailed();
+    CHECK(result.success && result.filesProcessed == kBackupFileCount && result.filesFailed == 0);
+    CHECK(result.errorMessage[0] == '\0' && result.failedFiles[0] == '\0');
+    for (size_t i = 0; i < kBackupFileCount; ++i) {
+      CHECK(localFiles[kBackupFiles[i].localPath] == backup.at(kBackupFiles[i].remoteName));
+    }
+    CHECK(localWrites.size() == kBackupFileCount);
+    CHECK(gPanelEstimatesRestored);
+    CHECK(gWebServer.ends == 1 && gWebServer.begins == 1);  // the listener was closed for the job
+    CHECK(hostTicker.attaches == 1);                         // and the watchdog had its guard
+    checkNoJobLeft();
+    CHECK(!hostDog.bitten);
+    if (useFtps) {
+      CHECK(!gFtpsClient.isOpen() && gFtpsClient.user == "ftptest");
+    }
+
+    // What cut uploads used to leave under a file's name: nothing, or the file's first part. And
+    // a file that is not on the server. None of them takes the local file's place.
+    resetWorld();
+    gConfig.ftpsEnabled = useFtps;
+    gFtpsClient.exactFitFails = (way == 2);
+    putBackupOnServer(backup);
+    putLocalFiles("local");
+    server.files[kBase + "/server_config.json"] = "";
+    server.files[kBase + "/contacts_config.json"] = backup.at("contacts_config.json").substr(0, 20);
+    server.files[kBase + "/sensor_registry.json"] = backup.at("sensor_registry.json").substr(0, 16000);
+    server.files[kBase + "/calibration_data.txt"] = "";
+    server.files.erase(kBase + "/email_format.json");
+    result = performFtpRestoreDetailed();
+    CHECK(result.success && result.filesProcessed == kBackupFileCount - 5 && result.filesFailed == 5);
+    CHECK(failedHas(result, "server_config.json") && failedHas(result, "contacts_config.json") &&
+          failedHas(result, "sensor_registry.json") && failedHas(result, "calibration_data.txt") &&
+          failedHas(result, "email_format.json"));
+    CHECK(localFiles[SERVER_CONFIG_PATH] == fileText("local", "server_config.json"));
+    CHECK(localFiles[CONTACTS_CONFIG_PATH] == fileText("local", "contacts_config.json"));
+    CHECK(localFiles[SENSOR_REGISTRY_PATH] == fileText("local", "sensor_registry.json"));
+    CHECK(localFiles["/calibration_data.txt"] == fileText("local", "calibration_data.txt"));
+    CHECK(localFiles["/email_format.json"] == fileText("local", "email_format.json"));
+    CHECK(localFiles[CALIBRATION_LOG_PATH] == backup.at("calibration_log.txt"));
+    CHECK(localFiles["/history_settings.json"] == backup.at("history_settings.json"));
+    CHECK(printed("FTP restore: not taken: server_config.json (empty on the server)"));
+    CHECK(printed("FTP restore: not taken: contacts_config.json (not a whole JSON file)"));
+    CHECK(printed("FTP restore: not taken: sensor_registry.json (not a whole JSON file)"));
+    CHECK(strcmp(result.errorMessage, "5 files restored, 5 failed") == 0);
+    checkNoJobLeft();
+
+    // A download that is cut on its way (the server says 226 after a part): not taken, where the
+    // server tells sizes. The file of lines has no end of its own that would tell.
+    resetWorld();
+    gConfig.ftpsEnabled = useFtps;
+    putBackupOnServer(backup);
+    putLocalFiles("local");
+    server.cutTransfer = 5;  // calibration_log.txt
+    server.cutKeeps = 9;
+    result = performFtpRestoreDetailed();
+    CHECK(result.success && result.filesProcessed == kBackupFileCount - 1 && result.filesFailed == 1);
+    CHECK(failedHas(result, "calibration_log.txt"));
+    CHECK(localFiles[CALIBRATION_LOG_PATH] == fileText("local", "calibration_log.txt"));
+    char want[96];
+    snprintf(want, sizeof(want), "not taken: calibration_log.txt (Download incomplete: 9 of %lu bytes)",
+             (unsigned long)backup.at("calibration_log.txt").size());
+    CHECK(printed(want));
+    checkNoJobLeft();
+
+    // The largest file a backup uploads comes back, and one that is larger than any is passed
+    // over with the files after it still restored.
+    resetWorld();
+    gConfig.ftpsEnabled = useFtps;
+    gFtpsClient.exactFitFails = (way == 2);
+    putBackupOnServer(backup);
+    putLocalFiles("local");
+    server.files[kBase + "/calibration_log.txt"] = pattern(FTP_MAX_FILE_BYTES, 'c');
+    server.files[kBase + "/calibration_data.txt"] = pattern(FTP_MAX_FILE_BYTES + 2, 'd');
+    server.files.erase(kBase + "/panel_estimates.ndjson");
+    result = performFtpRestoreDetailed();
+    CHECK(result.success && result.filesProcessed == kBackupFileCount - 2 && result.filesFailed == 2);
+    CHECK(!gPanelEstimatesRestored);  // the file of estimates did not come: nothing of it to take up
+    CHECK(localFiles[CALIBRATION_LOG_PATH] == pattern(FTP_MAX_FILE_BYTES, 'c'));
+    CHECK(localFiles["/calibration_data.txt"] == fileText("local", "calibration_data.txt"));
+    CHECK(localFiles["/history_settings.json"] == backup.at("history_settings.json"));
+    checkNoJobLeft();
+
+    // The connection is lost in the third file's transfer: the two before it are restored, and
+    // none of the eight steps after it waits for anything.
+    resetWorld();
+    gConfig.ftpsEnabled = useFtps;
+    putBackupOnServer(backup);
+    putLocalFiles("local");
+    server.faultAtStep = 4 + 2 * 4 + 3;  // the login's four replies, two files of four, and the third's end
+    server.fault = DROP_AFTER;
+    const unsigned long started = hostNowMs;
+    result = performFtpRestoreDetailed();
+    CHECK(result.success && result.filesProcessed == 2 && result.filesFailed == kBackupFileCount - 2 + 1);
+    CHECK(failedHas(result, "email_format.json") && failedHas(result, "client configs"));
+    CHECK(localFiles["/email_format.json"] == fileText("local", "email_format.json"));
+    CHECK(localFiles["/history_settings.json"] == fileText("local", "history_settings.json"));
+    CHECK(hostNowMs - started <= (useFtps ? 15000UL : FTP_TIMEOUT_MS) + 1000);
+    CHECK(printed("FTP restore: client configs not restored: Connection lost before the client configs"));
+    checkNoJobLeft();
+    CHECK(!hostDog.bitten);
+
+    // A local file that cannot be written is counted, and the restore goes on.
+    resetWorld();
+    gConfig.ftpsEnabled = useFtps;
+    putBackupOnServer(backup);
+    localWriteFails = true;
+    result = performFtpRestoreDetailed();
+    CHECK(!result.success && result.filesProcessed == 0 && result.filesFailed == kBackupFileCount);
+    CHECK(strcmp(result.errorMessage, "No files restored") == 0 && !gPanelEstimatesRestored);
+    checkNoJobLeft();
+
+    // A host that is off, with the connect held in the stack for 31 s: the guard carries it.
+    resetWorld();
+    gConfig.ftpsEnabled = useFtps;
+    server.reachable = false;
+    server.connectBlocksMs = 30800;
+    result = performFtpRestoreDetailed();
+    CHECK(!result.success && result.errorMessage[0] != '\0');
+    CHECK(!hostDog.bitten);
+    checkNoJobLeft();
+  }
+
+  // FTP is off: nothing is tried, and no job begins.
+  resetWorld();
+  gConfig.ftpEnabled = false;
+  FtpResult off = performFtpRestoreDetailed();
+  CHECK(!off.success && strcmp(off.errorMessage, "FTP disabled") == 0);
+  CHECK(server.ctrlConnects == 0 && gWebServer.ends == 0);
+  gScenario.clear();
+}
+
+// ============================================================================
+// The client configurations of a restore
+// ============================================================================
+static void addSnapshot(const char *uid, const char *site, const char *payload) {
+  ClientConfigSnapshot &snap = gClientConfigs[gClientConfigCount++];
+  memset(&snap, 0, sizeof(snap));
+  strlcpy(snap.uid, uid, sizeof(snap.uid));
+  strlcpy(snap.site, site, sizeof(snap.site));
+  strlcpy(snap.payload, payload, sizeof(snap.payload));
+  strlcpy(snap.configVersion, "A1B2C3D4", sizeof(snap.configVersion));
+}
+
+static const char *const kCachePath = "/fs/client_config_cache.txt";
+
+static void testClientConfigRestore() {
+  const std::string cfgA = "{\"site\":\"North\",\"monitors\":[{\"n\":\"Tank 1\"},{\"n\":\"Tank 2\"}]}";
+  const std::string cfgB = "{\"site\":\"South\",\"monitors\":[{\"n\":\"Well\"}]}";
+  const std::string cfgC = "{\"site\":\"West\",\"monitors\":[]}";
+  const std::string manifest = "dev:111\tNorth\ndev:222\tSouth\ndev:333\tWest\n";
+  for (int ftps = 0; ftps < 2; ++ftps) {
+    const bool useFtps = ftps != 0;
+    gScenario = useFtps ? "client configs over FTPS" : "client configs over plain FTP";
+    char err[128];
+    uint8_t restored = 99;
+
+    // The three of the list come whole: the cache is their three lines.
+    resetWorld();
+    server.dirs.insert("/tankalarm");
+    server.dirs.insert("/tankalarm/server");
+    server.dirs.insert(kBase);
+    server.dirs.insert(kBase + "/clients");
+    server.files[kBase + "/clients_manifest.txt"] = manifest;
+    server.files[kBase + "/clients/dev:111.json"] = cfgA;
+    server.files[kBase + "/clients/dev:222.json"] = cfgB + "\n";
+    server.files[kBase + "/clients/dev:333.json"] = cfgC;
+    {
+      FtpSession session;
+      CHECK(login(useFtps, session));
+      err[0] = '\0';
+      CHECK(ftpRestoreClientConfigs(session, useFtps, err, sizeof(err), restored));
+      CHECK(restored == 3);
+      CHECK(localFiles[kCachePath] == "dev:111\t" + cfgA + "\ndev:222\t" + cfgB + "\ndev:333\t" + cfgC + "\n");
+      logout(useFtps, session);
+    }
+
+    // One was cut on the server by an upload, one has a line break in it, one is longer than a
+    // snapshot holds: none of them takes a line of the cache. The copy that this server holds of
+    // a client keeps its line, and a client that it holds no copy of has none.
+    localFiles.clear();
+    localWrites.clear();
+    server.files[kBase + "/clients/dev:111.json"] = cfgA.substr(0, cfgA.size() - 3);
+    server.files[kBase + "/clients/dev:222.json"] = "{\"site\":\"South\",\n\"monitors\":[]}";
+    addSnapshot("dev:111", "North", "{\"site\":\"North\",\"held\":true}");
+    {
+      FtpSession session;
+      CHECK(login(useFtps, session));
+      CHECK(ftpRestoreClientConfigs(session, useFtps, err, sizeof(err), restored));
+      CHECK(restored == 1);
+      char line[CLIENT_CONFIG_CACHE_LINE_MAX];
+      CHECK(formatClientConfigLine(gClientConfigs[0], line, sizeof(line)) > 0);
+      CHECK(localFiles[kCachePath] == std::string(line) + "dev:333\t" + cfgC + "\n");
+      CHECK(printed("FTP restore: client config not retrieved, local copy kept: dev:111"));
+      CHECK(printed("FTP restore: client config not retrieved: dev:222"));
+      // The cache that was not read holds what memory does not: it stays where a client is missing.
+      localFiles.clear();
+      gStored[STORE_CLIENT_CONFIGS] = TANKALARM_STORED_UNREAD;
+      CHECK(!ftpRestoreClientConfigs(session, useFtps, err, sizeof(err), restored));
+      CHECK(restored == 0 && localFiles.count(kCachePath) == 0);
+      CHECK(strcmp(err, "1 client config(s) not retrieved; cache left as it is") == 0);
+      gStored[STORE_CLIENT_CONFIGS] = TANKALARM_STORED_READ;
+      // As long as a snapshot's room, less the 0: taken, also by FTPS library 0.3.0, which fails
+      // a download that fills its room (the shared buffer has room to spare). One byte more: not.
+      gFtpsClient.exactFitFails = true;
+      std::string longest = "{\"pad\":\"" + std::string(CLIENT_CONFIG_SNAPSHOT_PAYLOAD_MAX - 11, 'x') + "\"}";
+      CHECK(longest.size() == CLIENT_CONFIG_SNAPSHOT_PAYLOAD_MAX - 1);
+      server.files[kBase + "/clients/dev:222.json"] = longest;
+      CHECK(ftpRestoreClientConfigs(session, useFtps, err, sizeof(err), restored) && restored == 2);
+      CHECK(localFiles[kCachePath].find("dev:222\t" + longest + "\n") != std::string::npos);
+      longest.insert(9, "x");
+      server.files[kBase + "/clients/dev:222.json"] = longest;
+      CHECK(ftpRestoreClientConfigs(session, useFtps, err, sizeof(err), restored) && restored == 1);
+      CHECK(localFiles[kCachePath].find("dev:222") == std::string::npos);
+      logout(useFtps, session);
+    }
+
+    // The list itself came short: the cache is built from it, so it is not built.
+    localFiles.clear();
+    localFiles[kCachePath] = "the cache as it was";
+    server.files[kBase + "/clients/dev:111.json"] = cfgA;
+    server.files[kBase + "/clients/dev:222.json"] = cfgB;
+    {
+      FtpSession session;
+      CHECK(login(useFtps, session));
+      server.arm(0, NO_FAULT);
+      server.cutTransfer = 1;
+      server.cutKeeps = 14;  // "dev:111\tNorth\n": one client of three
+      err[0] = '\0';
+      CHECK(!ftpRestoreClientConfigs(session, useFtps, err, sizeof(err), restored));
+      CHECK(restored == 0 && localFiles[kCachePath] == "the cache as it was");
+      CHECK(strcmp(err, "Download incomplete: 14 of 41 bytes") == 0);
+      CHECK(server.transfers == 1);  // no client's file was asked for
+      server.cutTransfer = 0;
+
+      // The list's size cannot be asked for any more: the same.
+      server.arm(4, DROP_AFTER);
+      CHECK(!ftpRestoreClientConfigs(session, useFtps, err, sizeof(err), restored));
+      CHECK(localFiles[kCachePath] == "the cache as it was");
+      logout(useFtps, session);
+    }
+
+    // No list on the server (a backup without client configurations): nothing to do, no failure.
+    server.files.erase(kBase + "/clients_manifest.txt");
+    {
+      FtpSession session;
+      CHECK(login(useFtps, session));
+      CHECK(ftpRestoreClientConfigs(session, useFtps, err, sizeof(err), restored) && restored == 0);
+      CHECK(localFiles[kCachePath] == "the cache as it was");
+      // The same question on a session that has ended is a failure: nothing was looked at.
+      logout(useFtps, session);
+      err[0] = '\0';
+      CHECK(!ftpRestoreClientConfigs(session, useFtps, err, sizeof(err), restored));
+      CHECK(strcmp(err, "Connection lost before the client configs") == 0);
+    }
+
+    // A line of the list that is longer than a client's file name can be (a damaged list): no
+    // file is asked for under the name it would be cut to.
+    {
+      const std::string longUid(100, 'x');
+      const std::string cutTo = "clients/" + longUid.substr(0, 87);  // what 96 bytes would hold of it
+      server.files[kBase + "/clients_manifest.txt"] = longUid + "\tNowhere\ndev:333\tWest\n";
+      server.files[kBase + "/" + cutTo] = "{\"not\":\"this client's\"}";
+      server.files[kBase + "/clients/dev:333.json"] = cfgC;
+      localFiles.clear();
+      FtpSession session;
+      CHECK(login(useFtps, session));
+      server.arm(0, NO_FAULT);
+      CHECK(ftpRestoreClientConfigs(session, useFtps, err, sizeof(err), restored) && restored == 1);
+      CHECK(localFiles[kCachePath] == "dev:333\t" + cfgC + "\n");
+      for (size_t i = 0; i < server.log.size(); ++i) {
+        CHECK(server.log[i].find("xxx") == std::string::npos);
+      }
+      logout(useFtps, session);
+      server.files.erase(kBase + "/" + cutTo);
+      localFiles[kCachePath] = "the cache as it was";
+    }
+
+    // None of the listed files comes: the cache stays.
+    server.files[kBase + "/clients_manifest.txt"] = manifest;
+    server.files.erase(kBase + "/clients/dev:111.json");
+    server.files.erase(kBase + "/clients/dev:222.json");
+    server.files.erase(kBase + "/clients/dev:333.json");
+    {
+      FtpSession session;
+      CHECK(login(useFtps, session));
+      CHECK(!ftpRestoreClientConfigs(session, useFtps, err, sizeof(err), restored));
+      CHECK(strcmp(err, "No client config could be retrieved") == 0);
+      CHECK(localFiles[kCachePath] == "the cache as it was");
+      logout(useFtps, session);
+    }
+    CHECK(!hostDog.bitten);
+  }
+  gScenario.clear();
+}
+
+// ============================================================================
+// The backup
+// ============================================================================
+static void checkBackupOnServer(const char *mark, bool withClients) {
+  for (size_t i = 0; i < kBackupFileCount; ++i) {
+    const std::string path = kBase + "/" + kBackupFiles[i].remoteName;
+    CHECK(server.files.count(path) == 1 && server.files[path] == fileText(mark, kBackupFiles[i].remoteName));
+  }
+  if (withClients) {
+    CHECK(server.files[kBase + "/clients_manifest.txt"] == "dev:111\tNorth\ndev:222\tSouth\n");
+    CHECK(server.files[kBase + "/clients/dev:111.json"] == "{\"site\":\"North\"}");
+    CHECK(server.files[kBase + "/clients/dev:222.json"] == "{\"site\":\"South\"}");
+  }
+}
+
+static unsigned partFilesOnServer() {
+  unsigned parts = 0;
+  for (std::map<std::string, std::string>::const_iterator it = server.files.begin(); it != server.files.end(); ++it) {
+    const std::string &name = it->first;
+    parts += (name.size() > 5 && name.compare(name.size() - 5, 5, ".part") == 0) ? 1 : 0;
+  }
+  return parts;
+}
+
+// Did any upload go straight onto a file's name?
+static bool anyStorOntoAName() {
+  for (size_t i = 0; i < server.log.size(); ++i) {
+    const std::string &entry = server.log[i];
+    if (entry.compare(0, 5, "STOR ") == 0 && entry.find(".part -> ") == std::string::npos) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static void testBackup() {
+  for (int ftps = 0; ftps < 2; ++ftps) {
+    const bool useFtps = ftps != 0;
+    gScenario = useFtps ? "backup over FTPS" : "backup over plain FTP";
+
+    // A server that was never used: no folder of the path is there. Every level is made, and
+    // every file, the list of clients and each client's configuration arrive under their names.
+    resetWorld();
+    gConfig.ftpsEnabled = useFtps;
+    putLocalFiles("new");
+    addSnapshot("dev:111", "North", "{\"site\":\"North\"}");
+    addSnapshot("dev:222", "South", "{\"site\":\"South\"}");
+    FtpResult result = performFtpBackupDetailed();
+    CHECK(result.success && result.filesProcessed == kBackupFileCount + 3 && result.filesFailed == 0);
+    CHECK(result.errorMessage[0] == '\0' && result.failedFiles[0] == '\0');
+    CHECK(server.dirs.count("/tankalarm") && server.dirs.count("/tankalarm/server") && server.dirs.count(kBase) &&
+          server.dirs.count(kBase + "/clients"));
+    checkBackupOnServer("new", true);
+    CHECK(server.files.size() == kBackupFileCount + 3 && partFilesOnServer() == 0);
+    CHECK(!anyStorOntoAName());
+    CHECK(gWebServer.ends == 1 && gWebServer.begins == 1 && hostTicker.attaches == 1);
+    checkNoJobLeft();
+    CHECK(!hostDog.bitten);  // also through the 65 s that an FTPS backup waits between files
+    CHECK(!server.longLine);
+
+    // The next backup, onto the files of the one before, on a server that does not rename onto a
+    // file that is there: each old file goes only once all of its new one is on the server.
+    putLocalFiles("newer");
+    server.renamesOntoFile = false;
+    server.log.clear();
+    result = performFtpBackupDetailed();
+    CHECK(result.success && result.filesProcessed == kBackupFileCount + 3 && result.filesFailed == 0);
+    checkBackupOnServer("newer", true);
+    CHECK(partFilesOnServer() == 0 && !anyStorOntoAName());
+    checkNoJobLeft();
+
+    // The connection is lost while the second file is on its way. The first file is the new one.
+    // The second keeps the file of the backup before under its name (it used to be left empty or
+    // short), and so does every file after it. Nothing after the loss waits for a reply.
+    resetWorld();
+    gConfig.ftpsEnabled = useFtps;
+    putBackupOnServer(std::map<std::string, std::string>());
+    for (size_t i = 0; i < kBackupFileCount; ++i) {
+      server.files[kBase + "/" + kBackupFiles[i].remoteName] = fileText("old", kBackupFiles[i].remoteName);
+    }
+    putLocalFiles("new");
+    addSnapshot("dev:111", "North", "{\"site\":\"North\"}");
+    // The login's four replies, the base folder's three levels, the first file's six, then PASV,
+    // STOR's 150 and the end of the second file's transfer.
+    server.faultAtStep = 4 + 3 + 6 + 3;
+    server.fault = DROP_AFTER;
+    server.cutTransfer = 2;
+    server.cutKeeps = 5;
+    const unsigned long started = hostNowMs;
+    result = performFtpBackupDetailed();
+    CHECK(result.success && result.filesProcessed == 1 && result.filesFailed == 1);
+    CHECK(failedHas(result, "contacts_config.json"));
+    CHECK(strcmp(result.errorMessage, useFtps ? "FTPS control channel dropped; aborted remaining uploads"
+                                              : "FTP control connection lost; aborted remaining uploads") == 0);
+    CHECK(server.files[kBase + "/server_config.json"] == fileText("new", "server_config.json"));
+    CHECK(server.files[kBase + "/contacts_config.json"] == fileText("old", "contacts_config.json"));
+    CHECK(server.files[kBase + "/contacts_config.json.part"] == fileText("new", "contacts_config.json").substr(0, 5));
+    for (size_t i = 2; i < kBackupFileCount; ++i) {
+      CHECK(server.files[kBase + "/" + kBackupFiles[i].remoteName] == fileText("old", kBackupFiles[i].remoteName));
+    }
+    CHECK(server.files.count(kBase + "/clients_manifest.txt") == 0);
+    // One wait for the lost reply, and for FTPS the 65 s before the second file: no more.
+    CHECK(hostNowMs - started <= (useFtps ? 15000UL + FTP_BACKUP_INTER_FILE_DELAY_MS : FTP_TIMEOUT_MS) + 1000);
+    checkNoJobLeft();
+    CHECK(!hostDog.bitten);
+
+    // A client's configuration that the server does not take is counted and named. It used to be
+    // passed over without a word, and the backup told of success.
+    resetWorld();
+    gConfig.ftpsEnabled = useFtps;
+    putLocalFiles("new");
+    addSnapshot("dev:111", "North", "{\"site\":\"North\"}");
+    addSnapshot("dev:222", "South", "{\"site\":\"South\"}");
+    addSnapshot("dev:333", "West", "{\"site\":\"West\"}");
+    server.refusesStor.insert(kBase + "/clients/dev:222.json.part");
+    result = performFtpBackupDetailed();
+    CHECK(result.success && result.filesProcessed == kBackupFileCount + 3 && result.filesFailed == 1);
+    CHECK(strcmp(result.failedFiles, "clients/dev:222.json") == 0);
+    char want[64];
+    snprintf(want, sizeof(want), "%u files uploaded, 1 failed", (unsigned)(kBackupFileCount + 3));
+    CHECK(strcmp(result.errorMessage, want) == 0);
+    CHECK(server.files.count(kBase + "/clients/dev:222.json") == 0);
+    CHECK(server.files[kBase + "/clients/dev:333.json"] == "{\"site\":\"West\"}");  // the one after it is stored
+    checkNoJobLeft();
+
+    // The list of clients itself is not taken: counted and named, and no client's file is sent
+    // (a restore finds the clients by the list).
+    resetWorld();
+    gConfig.ftpsEnabled = useFtps;
+    putLocalFiles("new");
+    addSnapshot("dev:111", "North", "{\"site\":\"North\"}");
+    server.refusesStor.insert(kBase + "/clients_manifest.txt.part");
+    result = performFtpBackupDetailed();
+    CHECK(result.success && result.filesProcessed == kBackupFileCount && result.filesFailed == 1);
+    CHECK(strcmp(result.failedFiles, "clients_manifest.txt") == 0);
+    CHECK(server.files.count(kBase + "/clients/dev:111.json") == 0);
+    checkNoJobLeft();
+
+    // The largest file that a backup takes goes there and comes back, also with FTPS library
+    // 0.3.0, which fails a download that fills its room. One byte more is not uploaded.
+    resetWorld();
+    gConfig.ftpsEnabled = useFtps;
+    gFtpsClient.exactFitFails = true;
+    putLocalFiles("new");
+    const std::string largest = pattern(FTP_MAX_FILE_BYTES, 'L');
+    localFiles[CALIBRATION_LOG_PATH] = largest;
+    localFiles["/calibration_data.txt"] = largest + "x";
+    result = performFtpBackupDetailed();
+    CHECK(result.success && result.filesProcessed == kBackupFileCount - 1 && result.filesFailed == 0);
+    CHECK(server.files[kBase + "/calibration_log.txt"] == largest);
+    CHECK(server.files.count(kBase + "/calibration_data.txt") == 0);
+    CHECK(printed("FTP backup skip (not there, or too big): /calibration_data.txt"));
+    putLocalFiles("local");
+    gFtpsClient.exactFitFails = true;
+    result = performFtpRestoreDetailed();
+    CHECK(result.filesProcessed == kBackupFileCount - 1 && result.filesFailed == 1);
+    CHECK(failedHas(result, "calibration_data.txt"));  // not on the server
+    for (size_t i = 0; i < kBackupFileCount; ++i) {
+      const std::string name = kBackupFiles[i].remoteName;
+      CHECK(localFiles[kBackupFiles[i].localPath] ==
+            (name == "calibration_log.txt" ? largest : fileText(name == "calibration_data.txt" ? "local" : "new", name)));
+    }
+    checkNoJobLeft();
+
+    // The connection is lost during the clients' configurations: said, and nothing more is tried.
+    resetWorld();
+    gConfig.ftpsEnabled = useFtps;
+    putBackupOnServer(std::map<std::string, std::string>());
+    server.dirs.insert(kBase + "/clients");
+    addSnapshot("dev:111", "North", "{\"site\":\"North\"}");
+    addSnapshot("dev:222", "South", "{\"site\":\"South\"}");
+    localFiles[SERVER_CONFIG_PATH] = fileText("new", "server_config.json");
+    // Login 4, base folder 3, the one local file 6, MKD clients 1, the list 6, then the first
+    // client's PASV.
+    server.faultAtStep = 4 + 3 + 6 + 1 + 6 + 1;
+    server.fault = DROP_BEFORE;
+    result = performFtpBackupDetailed();
+    CHECK(result.success && result.filesProcessed == 2);
+    CHECK(failedHas(result, "history_settings.json"));  // required, and not on this server
+    CHECK(failedHas(result, "clients/dev:111.json") && !failedHas(result, "clients/dev:222.json"));
+    CHECK(strcmp(result.errorMessage, "Connection lost during the client config uploads") == 0);
+    checkNoJobLeft();
+
+    // A host that is off, with the connect held in the stack for 31 s: the backup tells that it
+    // could not connect, and the watchdog has not ended it.
+    resetWorld();
+    gConfig.ftpsEnabled = useFtps;
+    putLocalFiles("new");
+    server.reachable = false;
+    server.connectBlocksMs = 30800;
+    result = performFtpBackupDetailed();
+    CHECK(!result.success && result.filesProcessed == 0 && result.errorMessage[0] != '\0');
+    CHECK(!hostDog.bitten);
+    CHECK(gWebServer.ends == 1 && gWebServer.begins == 1);
+    checkNoJobLeft();
+
+    // The handler that calls the backup has closed the listener itself: the job leaves it alone.
+    resetWorld();
+    gConfig.ftpsEnabled = useFtps;
+    putLocalFiles("new");
+    gBackupInProgress = true;
+    gWebServer.end();
+    result = performFtpBackupDetailed();
+    CHECK(result.success);
+    CHECK(gBackupInProgress && !gWebServer.listening && gWebServer.ends == 1 && gWebServer.begins == 0);
+    CHECK(gFtpGuardDepth == 0 && !hostTicker.attached);
+    gWebServer.begin();
+    gBackupInProgress = false;
+  }
+
+  // FTPS: a data connection that finds no free socket is tried again after a wait, and the file
+  // is stored by the second try, through its .part name as by the first.
+  gScenario = "backup over FTPS, a data connection without a socket";
+  resetWorld();
+  gConfig.ftpsEnabled = true;
+  putLocalFiles("new");
+  server.refuseDataConnectNo = 3;
+  FtpResult result = performFtpBackupDetailed();
+  CHECK(result.success && result.filesProcessed == kBackupFileCount && result.filesFailed == 0);
+  CHECK(result.retryAttemptsTotal == 1 && result.filesRecoveredByRetry == 1);
+  checkBackupOnServer("new", false);
+  CHECK(partFilesOnServer() == 0 && !anyStorOntoAName() && !hostDog.bitten);
+  checkNoJobLeft();
+
+  // FTPS without a network: said before anything is tried.
+  resetWorld();
+  gConfig.ftpsEnabled = true;
+  putLocalFiles("new");
+  Ethernet.up = false;
+  result = performFtpBackupDetailed();
+  CHECK(!result.success && strcmp(result.errorMessage, "FTPS network unavailable") == 0);
+  checkNoJobLeft();
+
+  // FTP is off: no job begins.
+  resetWorld();
+  gConfig.ftpEnabled = false;
+  result = performFtpBackupDetailed();
+  CHECK(!result.success && strcmp(result.errorMessage, "FTP disabled") == 0 && gWebServer.ends == 0);
+  gScenario.clear();
+}
+
+// ============================================================================
+// The watchdog's guard and the listener's pause
+// ============================================================================
+static void testGuard() {
+  const unsigned long kTick = FTP_GUARD_TICK_SECONDS * 1000UL;
+  const unsigned long kDog = WATCHDOG_TIMEOUT_SECONDS * 1000UL;
+  CHECK(kTick < kDog);
+  // What the guard is for: a connect that the stack holds for 31 s.
+  CHECK(FTP_GUARD_KICKS * kTick >= 31000 + kTick);
+
+  // No job: 30 s without the sketch end in a restart, as they must.
+  resetWorld();
+  serviceTransferWatchdog();
+  unsigned long at = hostNowMs;
+  hostPass(29999);
+  CHECK(!hostDog.bitten);
+  hostPass(2);
+  CHECK(hostDog.bitten && hostDog.bittenAtMs == at + kDog);
+  CHECK(gFtpGuardKicksLeft == 0 && hostTicker.attaches == 0);
+
+  // A job: the sketch is held for 31 s, whenever in the ticker's turn that begins. No restart.
+  for (unsigned long offset = 0; offset <= kTick; offset += 250) {
+    resetWorld();
+    const bool paused = ftpJobBegin();
+    CHECK(paused && gFtpGuardTicking && hostTicker.attached && hostTicker.everyMs == kTick);
+    CHECK(gFtpGuardKicksLeft == FTP_GUARD_KICKS);
+    hostPass(offset);
+    serviceTransferWatchdog();  // as before a connect
+    hostPass(31000);            // the connect
+    CHECK(!hostDog.bitten);
+    serviceTransferWatchdog();  // the sketch runs again
+    CHECK(gFtpGuardKicksLeft == FTP_GUARD_KICKS);
+    hostPass(31000);  // and is held once more: carried again
+    CHECK(!hostDog.bitten);
+    ftpJobEnd(paused);
+    checkNoJobLeft();
+    // After the job the watchdog is the sketch's alone again.
+    at = hostNowMs;
+    hostPass(kDog + 1);
+    CHECK(hostDog.bitten && hostDog.bittenAtMs == at + kDog);
+  }
+
+  // A job in which a call never returns: the ticker does not kick without end. The restart
+  // comes 65 to 70 s after the sketch last ran.
+  for (unsigned long offset = 0; offset <= kTick; offset += 250) {
+    resetWorld();
+    const bool paused = ftpJobBegin();
+    hostPass(offset);
+    serviceTransferWatchdog();
+    at = hostNowMs;
+    hostPass(200000);
+    CHECK(hostDog.bitten);
+    const unsigned long after = hostDog.bittenAtMs - at;
+    CHECK(after > (FTP_GUARD_KICKS - 1) * kTick + kDog && after <= FTP_GUARD_KICKS * kTick + kDog);
+    CHECK(after > 65000 && after <= 70000);
+    CHECK(gFtpGuardKicksLeft == 0);
+    ftpJobEnd(paused);
+  }
+
+  // The FTPS library's progress calls come to serviceTransferWatchdog() as well: a long transfer
+  // that keeps calling is never cut, and one that stops calling is, as above.
+  resetWorld();
+  bool paused = ftpJobBegin();
+  for (int i = 0; i < 6000; ++i) {  // ten minutes
+    hostPass(100);
+    ftpsProgressKick();
+  }
+  CHECK(!hostDog.bitten && gFtpGuardKicksLeft == FTP_GUARD_KICKS);
+  ftpJobEnd(paused);
+  checkNoJobLeft();
+
+  // The watchdog has not been started (a restore at the start comes before it): no ticker, and
+  // the job is a job all the same.
+  resetWorld();
+  hostDog.running = false;
+  paused = ftpJobBegin();
+  CHECK(paused && gFtpGuardDepth == 1 && !gFtpGuardTicking && hostTicker.attaches == 0);
+  CHECK(gBackupInProgress && !gWebServer.listening);
+  hostPass(100000);
+  CHECK(!hostDog.bitten);
+  ftpJobEnd(paused);
+  checkNoJobLeft();
+  CHECK(hostTicker.detaches == 0);
+
+  // Jobs inside one another (a handler's and the backup's that it calls): one ticker from the
+  // first begin to the last end, and the listener is the outer job's.
+  resetWorld();
+  const bool outer = ftpJobBegin();
+  const bool inner = ftpJobBegin();
+  CHECK(outer && !inner && gFtpGuardDepth == 2 && hostTicker.attaches == 1 && gWebServer.ends == 1);
+  ftpJobEnd(inner);
+  CHECK(gFtpGuardDepth == 1 && gFtpGuardTicking && hostTicker.attached && gBackupInProgress && !gWebServer.listening);
+  CHECK(gWebServer.begins == 0);
+  hostPass(31000);
+  CHECK(!hostDog.bitten);  // the outer job still has the guard
+  ftpJobEnd(outer);
+  checkNoJobLeft();
+  CHECK(hostTicker.attaches == 1 && hostTicker.detaches == 1 && gWebServer.begins == 1);
+
+  // The scope that the sketch's functions use: the job ends with end(), once, or with the scope.
+  resetWorld();
+  {
+    FtpJobScope job;
+    CHECK(gFtpGuardDepth == 1 && !gWebServer.listening);
+    job.end();
+    CHECK(gFtpGuardDepth == 0 && gWebServer.listening && gWebServer.begins == 1);
+    job.end();
+    CHECK(gWebServer.begins == 1);
+  }
+  CHECK(gWebServer.begins == 1 && gFtpGuardDepth == 0);
+  {
+    FtpJobScope job;
+    CHECK(gFtpGuardDepth == 1);
+  }
+  checkNoJobLeft();
+
+  // An end without a begin does not turn the count over.
+  resetWorld();
+  ftpJobEnd(false);
+  CHECK(gFtpGuardDepth == 0);
+  checkNoJobLeft();
+}
+
+int main() {
+  testPlainSession();
+  testSizeReply();
+  testPartPath();
+  testWholeJson();
+  testRestoredFileUsable();
+  testMakeDirs();
+  testUploadStories();
+  testUploadFaults();
+  testUploadPathLimit();
+  testDownloads();
+  testRemotePaths();
+  testRestore();
+  testClientConfigRestore();
+  testBackup();
+  testGuard();
+
+  if (failures) {
+    fprintf(stderr, "ftp_transfer: %d of %d checks FAILED\n", failures, checks);
+    return 1;
+  }
+  printf("ftp_transfer: all %d checks passed (%u uploads and %u downloads run against the server in memory)\n",
+         checks, gUploadRuns, gDownloadRuns);
+  return 0;
+}
