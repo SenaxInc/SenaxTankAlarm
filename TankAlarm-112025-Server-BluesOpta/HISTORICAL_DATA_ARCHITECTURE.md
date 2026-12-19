@@ -342,7 +342,7 @@ Query parameters:
 - `type`: Data type (levels, alarms, voltage)
 
 Response includes:
-- `tanks[]`: Array of tank history with readings, change24h, currentLevel
+- `sensors[]`: Array of sensor history with readings, change24h, currentLevel, and each sensor's `objectType` and `measurementUnit` where the server knows them (the History page shows each sensor in its unit: a tank's level in feet and inches, a wellhead's pressure in psi)
 - `alarms[]`: Array of alarm events with cleared status
 - `voltage[]`: Array of voltage readings over time
 - `settings`: History retention settings and FTP sync status
