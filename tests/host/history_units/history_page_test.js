@@ -410,9 +410,11 @@ async function loadPage(data) {
 
 const NOW = 1797650000;  // the page's clock, in seconds
 
-// A sensor's entry of /api/history: readings an hour apart, the last one 10 minutes old.
-function sensor(fields, levels, change24h) {
-  const readings = levels.map((level, i) => ({ timestamp: NOW - 600 - (levels.length - 1 - i) * 3600, level }));
+// A sensor's entry of /api/history: readings an hour apart, the last one 10 minutes old (or as
+// old as lastAge says, in seconds).
+function sensor(fields, levels, change24h, lastAge) {
+  const last = NOW - (lastAge === undefined ? 600 : lastAge);
+  const readings = levels.map((level, i) => ({ timestamp: last - (levels.length - 1 - i) * 3600, level }));
   const entry = Object.assign({ client: 'dev:test', site: 'Yard', sensorIndex: 1, label: 'Sensor' }, fields,
                               { heightInches: 120, currentLevel: levels[levels.length - 1], readings });
   if (change24h !== undefined) entry.change24h = change24h;
@@ -427,6 +429,9 @@ const wellhead = () => sensor({ client: 'dev:wellsite', site: 'Wellsite', label:
 const diesel = () => sensor({ client: 'dev:yard', label: 'Diesel Tank', objectType: 'tank', measurementUnit: 'inches' },
                             [60.4, 61.3, 63], 2.5);
 const water = () => sensor({ client: 'dev:yard', sensorIndex: 2, label: 'Water Tank' }, [18, 18, 18], 0);
+// The wellhead when its client has been silent: its last reading is as old as lastAge says.
+const silentWellhead = lastAge => sensor({ client: 'dev:wellsite', site: 'Wellsite', label: 'Wellhead',
+                                           objectType: 'gas', measurementUnit: 'psi' }, [34.5, 33.8, 32.9], 0, lastAge);
 
 const iso = t => new Date(t * 1000).toISOString();
 const points = s => s.readings.map(r => [r.timestamp, r.level]);
@@ -634,6 +639,17 @@ async function testLevelChart() {
   checkEq('chart, a wellhead then eight tanks: the axis', chart.yTitle, 'Reading (mixed units)');
   checkEq('chart, nine sensors: no error', page.errors.join(' | '), '');
 
+  // A sensor with no reading in the range still has its line's name in the legend, so the chart
+  // goes by it too: a wellhead silent for three days, in the chart of the last 24 hours.
+  fleet = [silentWellhead(3 * 86400), diesel(), water()];
+  page = await loadPage({ sensors: fleet });
+  await page.choose('rangeSelect', '24h');
+  chart = page.chart('levelChart');
+  checkSame('chart, a silent wellhead, 24 hours: the lines\' names', chart.labels, mixed);
+  checkEq('chart, a silent wellhead, 24 hours: the axis', chart.yTitle, 'Reading (mixed units)');
+  checkSame('chart, a silent wellhead, 24 hours: the readings', chart.points, [[], points(fleet[1]), points(fleet[2])]);
+  checkEq('chart, a silent wellhead: no error', page.errors.join(' | '), '');
+
   // No history at all: an empty chart with the axis it had.
   page = await loadPage({ sensors: [] });
   chart = page.chart('levelChart');
@@ -670,6 +686,55 @@ async function testExport() {
   await page.choose('siteFilter', 'Yard');
   checkEq('export, mixed, the tanks\' site: the file', page.exportCsv().text, csvInches([fleet[1], fleet[2]]));
   checkEq('export, mixed: no error', page.errors.join(' | '), '');
+
+  // A sensor with no reading in the range has no line in the file, and no say in its layout: a
+  // wellhead silent for three days leaves the file of the last 24 hours as tanks alone make it.
+  fleet = [silentWellhead(3 * 86400), diesel(), water()];
+  page = await loadPage({ sensors: fleet });
+  checkEq('export, a silent wellhead, 30 days: the file', page.exportCsv().text,
+          csvUnits(fleet, ['psi', 'inches', 'inches']));
+  await page.choose('rangeSelect', '24h');
+  checkEq('export, a silent wellhead, 24 hours: the file', page.exportCsv().text, csvInches([fleet[1], fleet[2]]));
+  await page.choose('rangeSelect', '7d');
+  checkEq('export, a silent wellhead, 7 days: the file', page.exportCsv().text,
+          csvUnits(fleet, ['psi', 'inches', 'inches']));
+  checkEq('export, a silent wellhead: no error', page.errors.join(' | '), '');
+  // The layout and the lines go by one test of the range: a reading at the very start of the
+  // range is in the file, and its unit with it.
+  fleet = [silentWellhead(86400), diesel()];
+  page = await loadPage({ sensors: fleet });
+  await page.choose('rangeSelect', '24h');
+  checkEq('export, a wellhead\'s last reading at the start of the range: the file', page.exportCsv().text,
+          'Site,Sensor,Timestamp,Value,Unit\n"Wellsite","Wellhead",' + iso(NOW - 86400) + ',32.90,"psi"\n' +
+          csvUnits([fleet[1]], ['inches']).split('\n').slice(1).join('\n'));
+  fleet = [silentWellhead(86401), diesel()];
+  page = await loadPage({ sensors: fleet });
+  await page.choose('rangeSelect', '24h');
+  checkEq('export, a wellhead\'s last reading a second before the range: the file', page.exportCsv().text,
+          csvInches([fleet[1]]));
+  // The range's end counts as its start does. A range of dates (days away from every reading
+  // here, so that the PC's time zone changes nothing): a tank read 13 days ago is in it, a
+  // wellhead read today is past its end; and the other way round.
+  const custom = async fleetOf => {
+    const made = await loadPage({ sensors: fleetOf });
+    made.byId('startDate').value = '2026-12-01';
+    made.byId('endDate').value = '2026-12-10';
+    await made.choose('rangeSelect', 'custom');
+    return made;
+  };
+  const oldTank = sensor({ client: 'dev:yard', label: 'Diesel Tank', objectType: 'tank', measurementUnit: 'inches' },
+                         [60.4, 61.3, 63], 0, 13 * 86400);
+  page = await custom([wellhead(), oldTank]);
+  checkEq('export, dates, a wellhead read after them: the file', page.exportCsv().text, csvInches([oldTank]));
+  const oldWellhead = silentWellhead(13 * 86400);
+  page = await custom([oldWellhead, diesel()]);
+  checkEq('export, dates, a tank read after them: the file', page.exportCsv().text, csvUnits([oldWellhead], ['psi']));
+  checkEq('export, dates: no error', page.errors.join(' | '), '');
+  // Nothing in the range at all: the old heading alone, as for no history.
+  page = await loadPage({ sensors: [silentWellhead(3 * 86400)] });
+  await page.choose('rangeSelect', '24h');
+  checkEq('export, nothing in the range: the file', page.exportCsv().text, 'Site,Tank,Timestamp,Level (inches)\n');
+  checkEq('export, nothing in the range: no error', page.errors.join(' | '), '');
 
   // Units as the file names them: the page's short name, the unit as configured where it has
   // none, and a quote in a unit doubled, as in a site's or a sensor's name.

@@ -27,10 +27,14 @@ This suite tests both halves:
     number shows `--`.
   - *Level Trends*: the y axis is titled by the unit of the sensors drawn ("Level (inches)" as
     before, "Reading (psi)"), and "Reading (mixed units)" when they have more than one; each
-    line's name then ends with its unit. It goes by the sensors the chart draws (the site filter;
-    the first eight).
-  - *Export CSV*: the file as it was, column for column, while every sensor in it is in inches;
-    else `Site,Sensor,Timestamp,Value,Unit` with each reading's unit, quoted.
+    line's name then ends with its unit. It goes by the sensors in the chart's legend (the site
+    filter; the first eight): also one with no reading in the chosen range, whose line's name
+    the legend still lists.
+  - *Export CSV*: the file as it was, column for column, while every reading in it is in inches;
+    else `Site,Sensor,Timestamp,Value,Unit` with each reading's unit, quoted. A sensor with no
+    reading in the chosen range has no line in the file and no say in its layout (the layout and
+    the lines go by one test of the range, its first and its last second included); a file with
+    no line at all has the old heading.
   - *Archived Clients*: the chart of a removed client goes by the units its archive names for its
     sensors (`archiveClientToFtp()` writes them), matched by the sensors' numbers; an archive that
     names none, or nothing that can be read, is drawn as before.
