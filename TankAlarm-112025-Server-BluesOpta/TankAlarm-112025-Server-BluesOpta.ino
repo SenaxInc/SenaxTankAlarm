@@ -561,9 +561,6 @@ struct SensorRecord {
   char alarmType[24];
   double lastUpdateEpoch;
   double firstSeenEpoch;        // When this record was first created (for archive naming)
-  // 24-hour change tracking (computed server-side)
-  float previousValue;        // Reading from ~24h ago, in the sensor's own measurement unit
-  double previousLevelEpoch;  // When the previous value was recorded
   // Rate limiting for SMS alerts
   double lastSmsAlertEpoch;
   uint8_t smsAlertsInLastHour;
@@ -1030,6 +1027,8 @@ static void loadHotTierSnapshot();
 static bool loadFtpArchiveCached(uint16_t year, uint8_t month);
 static void populateStatsFromFtpCache(const char *clientUid, uint8_t sensorIndex, JsonObject &statsObj);
 static SensorHourlyHistory *findOrCreateSensorHistory(const char *clientUid, uint8_t sensorIndex);
+static const SensorHourlyHistory *findSensorHistory(const char *clientUid, uint8_t sensorIndex);
+static bool sensorChange24h(const SensorRecord &rec, float *change);
 static void pruneHotTierIfNeeded();
 // S-D03: noinline keeps its warm-summary buffer (~1.4 KB) out of loop()'s stack frame
 static bool archiveMonthToFtp(uint16_t year, uint8_t month) __attribute__((noinline));
@@ -1560,7 +1559,7 @@ static const char *const kOneStepSaveFiles[] = {
 
 // What must be right in sensor_registry.json after a restart: which sensors there are,
 // their names and kinds, alarms, the text-message limits and snoozes. The readings (level,
-// mA, volts, the time of the last report, the 24-hour comparison) are left out: when only
+// mA, volts, the time of the last report) are left out: when only
 // those changed, the periodic save may wait (FLASH_REGISTRY_READINGS_SAVE_MS), unless a
 // report ended a long silence (sensorRegistryBehind() below). Every field that
 // saveSensorRegistry() saves is read here or is one of those readings: tests/host/flash_save
@@ -3108,7 +3107,7 @@ funct)HTML" R"HTML(ion renderPauseBtn(){const btn=pause_els.btn;if(!btn)return;i
 async funct)HTML" R"HTML(ion togglePauseFlow(){const targetPaused=!pause_state.paused;try{const res=await fetch('/api/pause',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({paused:targetPaused})});if(!res.ok){const text=await res.text();throw new Error(text||'Pause toggle failed');}const data=await res.json();pause_state.paused=!!data.paused;renderPauseBtn();showPauseToast(pause_state.paused?'Paused for maintenance':'Resumed');}catch(err){showPauseToast(err.message||'Pause toggle failed',true);}}(async ()=>{function escapeHtml(str){if(!str)return'';const s=str;return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#039;');}
 funct)HTML" R"HTML(ion showToast(message,isError){const toast = document.getElementById('toast');toast.textContent = message;toast.style.background = isError ? '#dc2626':'#0284c7';toast.classList.add('show');setTimeout(()=> toast.classList.remove('show'),2500);}
 funct)HTML" R"HTML(ion formatEpoch(epoch){if(!epoch)return '--';const date = new Date(epoch * 1000);if(isNaN(date.getTime()))return '--';return date.toLocaleString(undefined,{year:'numeric',month:'short',day:'numeric',hour:'numeric',minute:'2-digit'});}
-funct)HTML" R"HTML(ion formatLevel(value,unit){if(typeof value !== 'number' || !isFinite(value)|| value < 0){return '--';}if(!unit||unit==='inches'){const feet = Math.floor(value / 12);const remainingInches = value % 12;if(feet === 0){return `${remainingInches.toFixed(1)}"`;}return `${feet}' ${remainingInches.toFixed(1)}"`;}return `${value.toFixed(2)} ${unit}`;}function parseSensorKey(key){const s=String(key||'');const i=s.lastIndexOf(':');if(i<=0)return null;const tail=s.slice(i+1);const idx=parseInt(tail,10);if(!/^\d{1,3}$/.test(tail)||idx<1||idx>255)return null;return{clientUid:s.slice(0,i),sensorIndex:idx};}function getSensorUnit(clientUid,sensorIdx){const t=sensors.find(x=>x.client===clientUid&&x.sensorIndex===sensorIdx);if(t&&t.measurementUnit&&t.measurementUnit!=='inches')return t.measurementUnit;if(t&&t.objectType&&t.objectType!=='tank')return t.measurementUnit||'units';return 'inches';}let sensors = [];let calibrations = [];let calibrationLogs = [];async funct)HTML" R"HTML(ion loadSensors(){try{const response = await fetch('/api/sensors');if(!response.ok)throw new Error('Failed to load sensors');const data = await response.json();sensors = (data.sensors || []).map(t=>({client:t.c,sensorIndex:t.k,site:t.s,label:t.n,contents:t.cn||'',currentValue:t.l,sensorMa:t.ma||0,sensorType:t.st||'',objectType:t.ot||'tank',measurementUnit:t.mu||'inches',delta:t.d,previousEpoch:t.pe,alarmActive:t.a,alarmType:t.at,lastUpdate:t.u,userNumber:t.un||0}));populateSensorDropdowns();}catch(err){console.error('Error loading sensors:',err);showToast('Failed to load tank list',true);}}
+funct)HTML" R"HTML(ion formatLevel(value,unit){if(typeof value !== 'number' || !isFinite(value)|| value < 0){return '--';}if(!unit||unit==='inches'){const feet = Math.floor(value / 12);const remainingInches = value % 12;if(feet === 0){return `${remainingInches.toFixed(1)}"`;}return `${feet}' ${remainingInches.toFixed(1)}"`;}return `${value.toFixed(2)} ${unit}`;}function parseSensorKey(key){const s=String(key||'');const i=s.lastIndexOf(':');if(i<=0)return null;const tail=s.slice(i+1);const idx=parseInt(tail,10);if(!/^\d{1,3}$/.test(tail)||idx<1||idx>255)return null;return{clientUid:s.slice(0,i),sensorIndex:idx};}function getSensorUnit(clientUid,sensorIdx){const t=sensors.find(x=>x.client===clientUid&&x.sensorIndex===sensorIdx);if(t&&t.measurementUnit&&t.measurementUnit!=='inches')return t.measurementUnit;if(t&&t.objectType&&t.objectType!=='tank')return t.measurementUnit||'units';return 'inches';}let sensors = [];let calibrations = [];let calibrationLogs = [];async funct)HTML" R"HTML(ion loadSensors(){try{const response = await fetch('/api/sensors');if(!response.ok)throw new Error('Failed to load sensors');const data = await response.json();sensors = (data.sensors || []).map(t=>({client:t.c,sensorIndex:t.k,site:t.s,label:t.n,contents:t.cn||'',currentValue:t.l,sensorMa:t.ma||0,sensorType:t.st||'',objectType:t.ot||'tank',measurementUnit:t.mu||'inches',delta:t.d,alarmActive:t.a,alarmType:t.at,lastUpdate:t.u,userNumber:t.un||0}));populateSensorDropdowns();}catch(err){console.error('Error loading sensors:',err);showToast('Failed to load tank list',true);}}
 funct)HTML" R"HTML(ion populateSensorDropdowns(){const sensorSelect = document.getElementById('sensorSelect');const logSensorFilter = document.getElementById('logSensorFilter');sensorSelect.innerHTML = '<option value="">-- Select a sensor --</option>';logSensorFilter.innerHTML = '<option value="">All Sensors</option>';const uniqueTanks = new Map();sensors.forEach(t =>{const key = `${t.client}:${t.sensorIndex}`;if(!uniqueTanks.has(key)){uniqueTanks.set(key,{client:t.client,sensorIndex:t.sensorIndex,site:t.site,label:t.label || `Sensor ${t.sensorIndex}`,heightInches:t.heightInches || 0,currentValue:t.currentValue || 0,sensorMa:t.sensorMa || 0,lastUpdate:t.lastUpdate || 0,objectType:t.objectType||'tank',measurementUnit:t.measurementUnit||'inches',userNumber:t.userNumber||0});}});uniqueTanks.forEach((tank,key)=>{const option = document.createElement('option');option.value = key;const typeTag=tank.objectType==='tank'?'':'['+tank.objectType.toUpperCase()+'] ';option.textContent = `${typeTag}${tank.site} - ${tank.label}${tank.userNumber?' #'+tank.userNumber:''}`;sensorSelect.appendChild(option.cloneNode(true));logSensorFilter.appendChild(option);});}function updateLevelInput(){const sel=document.getElementById('sensorSelect').value;if(!sel){document.getElementById('levelInputTank').style.display='flex';document.getElementById('levelInputGeneric').style.display='none';return;}const sk=parseSensorKey(sel);const tank=sk?sensors.find(t=>t.client===sk.clientUid&&t.sensorIndex===sk.sensorIndex):null;const ot=tank?tank.objectType:'tank';const mu=tank?tank.measurementUnit:'inches';if(ot==='tank'||mu==='inches'){document.getElementById('levelInputTank').style.display='flex';document.getElementById('levelInputGeneric').style.display='none';}else{document.getElementById('levelInputTank').style.display='none';document.getElementById('levelInputGeneric').style.display='block';document.getElementById('levelUnitLabel').textContent=mu.toUpperCase();}}document.getElementById('sensorSelect').addEventListener('change',updateLevelInput);
 async funct)HTML" R"HTML(ion loadCalibrationData(){try{const response = await fetch('/api/calibration');if(!response.ok)throw new Error('Failed to load calibration data');const data = await response.json();calibrations = data.calibrations || [];calibrationLogs = data.logs || [];updateCalibrationStats();updateCalibrationTable();updateCalibrationLog();}catch(err){console.error('Error loading calibration data:',err);}}
 funct)HTML" R"HTML(ion updateCalibrationStats(){const total = sensors.length > 0 ? new Set(sensors.map(t => `${t.client}:${t.sensorIndex}`)).size:0;const calibrated = calibrations.filter(c => c.hasLearnedCalibration).length;const learning = calibrations.filter(c => !c.hasLearnedCalibration && c.entryCount > 0).length;const uncalibrated = total - calibrated - learning;document.getElementById('statTotalTanks').textContent = total;document.getElementById('statCalibrated').textContent = calibrated;document.getElementById('statLearning').textContent = learning;document.getElementById('statUncalibrated').textContent = Math.max(0,uncalibrated);}
@@ -8787,6 +8786,47 @@ static SensorHourlyHistory *findOrCreateSensorHistory(const char *clientUid, uin
   return nullptr;
 }
 
+// A sensor's history, or null when it has none: a sensor past MAX_HISTORY_SENSORS, or one
+// that no reading was filed for yet. Never makes one (findOrCreateSensorHistory() does, for
+// a reading to file), so that asking does not take a slot.
+static const SensorHourlyHistory *findSensorHistory(const char *clientUid, uint8_t sensorIndex) {
+  for (uint8_t i = 0; i < gSensorHistoryCount; i++) {
+    if (strcmp(gSensorHistory[i].clientUid, clientUid) == 0 &&
+        gSensorHistory[i].sensorIndex == sensorIndex) {
+      return &gSensorHistory[i];
+    }
+  }
+  return nullptr;
+}
+
+// The change of a sensor's reading over the 24 hours before it, in the sensor's own unit:
+// "d" on the dashboard's and the site page's cards, in the sensors list and in the Viewer's
+// summary. It is the reading less the level of a day earlier, which the sensor's history
+// gives (warmRingChangeOverDay(): a snapshot of that time, or the line between the two
+// around it).
+//
+// It used to be the reading less the record's own "previous value", which moved on only when
+// two readings came 22 hours or more apart. A reading on demand, or a level change reported
+// between two daily reports, so left the comparison at a reading of days or weeks before,
+// and the card showed the change since then as the day's; a new sensor's first comparison
+// was with the 0 its record was made with.
+//
+// False, with `change` left alone, where nothing says what the level was a day earlier: a
+// sensor's first day, the day after a daily report that did not come, the first day after a
+// silence, a sensor the server keeps no history for (past MAX_HISTORY_SENSORS, or from a
+// client whose readings carry no time of their own), and one that files more readings in a
+// day than its history holds. And where there is no level to compare: a faulted reading,
+// whose level is a stand-in that the cards do not show, and a float switch, which has a
+// state (the site page showed its change as "+1.0 in/24h"). The cards then show no figure.
+static bool sensorChange24h(const SensorRecord &rec, float *change) {
+  if (rec.sensorFault[0] != '\0' || strcmp(rec.sensorType, "digital") == 0) {
+    return false;
+  }
+  const SensorHourlyHistory *hist = findSensorHistory(rec.clientUid, rec.sensorIndex);
+  return hist && warmRingChangeOverDay(hist->snapshots, MAX_HOURLY_HISTORY_PER_SENSOR, hist->snapshotCount,
+                                       hist->writeIndex, rec.lastUpdateEpoch, rec.currentValue, change);
+}
+
 // Record a telemetry snapshot for the per-sensor history ring buffer.
 //
 // `eventEpoch` is the caller's best estimate of when the *sensor reading was
@@ -11605,16 +11645,18 @@ static void sendSensorJson(EthernetClient &client) {
     if (gSensorRecords[i].measurementUnit[0] != '\0') {
       obj["mu"] = gSensorRecords[i].measurementUnit;
     }
-    // Calculate and include 24hr change if we have previous data
-    if (gSensorRecords[i].previousLevelEpoch > 0.0) {
-      float delta = gSensorRecords[i].currentValue - gSensorRecords[i].previousValue;
-      obj["d"] = delta;  // 24hr delta in inches
-      obj["pe"] = (uint32_t)gSensorRecords[i].previousLevelEpoch;  // when previous reading was taken
+    // The change over the 24 hours before the reading, in the sensor's own unit; left out
+    // when there is no figure (sensorChange24h())
+    {
+      float delta = 0.0f;
+      if (sensorChange24h(gSensorRecords[i], &delta)) {
+        obj["d"] = delta;
+      }
     }
     obj["a"] = gSensorRecords[i].alarmActive;
     obj["at"] = gSensorRecords[i].alarmType;
-    // Epochs ("u" and "pe") go out as integers: ArduinoJson writes a double that fits a
-    // float with only 7 significant digits, up to ~500 s off.
+    // The epoch goes out as an integer: ArduinoJson writes a double that fits a float with
+    // only 7 significant digits, up to ~500 s off.
     obj["u"] = (uint32_t)gSensorRecords[i].lastUpdateEpoch;
   }
 
@@ -12035,9 +12077,12 @@ static void sendClientDataJson(EthernetClient &client, const String &query) {
     } else if (rec.contents[0] != '\0') {
       sensorObj["ct"] = rec.contents;
     }
-    // Include 24hr change if available
-    if (rec.previousLevelEpoch > 0.0) {
-      sensorObj["d"] = rec.currentValue - rec.previousValue;
+    // Include 24hr change if available (sensorChange24h())
+    {
+      float delta = 0.0f;
+      if (sensorChange24h(rec, &delta)) {
+        sensorObj["d"] = delta;
+      }
     }
     sensorObj["a"] = rec.alarmActive;
     sensorObj["at"] = rec.alarmType;
@@ -14308,17 +14353,6 @@ static void handleTelemetry(JsonDocument &doc, double epoch) {
   
   double now = (epoch > 0.0) ? epoch : currentEpoch();
   
-  // Update 24-hour tracking: if current level is >22 hours old, roll it to previous
-  const double HOURS_22 = 22.0 * 3600.0;  // 22 hours in seconds
-  if (rec->lastUpdateEpoch > 0.0 && (now - rec->lastUpdateEpoch) >= HOURS_22) {
-    rec->previousValue = rec->currentValue;
-    rec->previousLevelEpoch = rec->lastUpdateEpoch;
-  } else if (rec->previousLevelEpoch == 0.0 && rec->lastUpdateEpoch > 0.0) {
-    // Initialize previous level on first update
-    rec->previousValue = rec->currentValue;
-    rec->previousLevelEpoch = rec->lastUpdateEpoch;
-  }
-  
   rec->currentValue = newLevel;
   rec->lastUpdateEpoch = now;
   gSensorRegistryDirty = true;
@@ -15106,18 +15140,6 @@ static void handleDaily(JsonDocument &doc, double epoch) {
     double now = (sensorEpoch > 0.0)
                  ? sensorEpoch
                  : ((epoch > 0.0) ? epoch : currentEpoch());
-    
-    // Update 24-hour tracking: if current level is >22 hours old, roll it to previous
-    // This ensures we always have a ~24hr baseline for change calculation
-    const double HOURS_22 = 22.0 * 3600.0;  // 22 hours in seconds
-    if (rec->lastUpdateEpoch > 0.0 && (now - rec->lastUpdateEpoch) >= HOURS_22) {
-      rec->previousValue = rec->currentValue;
-      rec->previousLevelEpoch = rec->lastUpdateEpoch;
-    } else if (rec->previousLevelEpoch == 0.0 && rec->lastUpdateEpoch > 0.0) {
-      // Initialize previous level on first update after a gap
-      rec->previousValue = rec->currentValue;
-      rec->previousLevelEpoch = rec->lastUpdateEpoch;
-    }
     
     // Fix 8: a current-loop daily "lvl" that the client flagged faulted (sf) or reused (ru) with
     // no valid raw mA is stale/fabricated (e.g. a reused lvl:0 after an I2C read failure). Do not
@@ -18966,9 +18988,12 @@ static void publishViewerSummary() {
     } else if (gSensorRecords[i].contents[0] != '\0') {
       obj["ct"] = gSensorRecords[i].contents;
     }
-    // Include 24hr change if available
-    if (gSensorRecords[i].previousLevelEpoch > 0.0) {
-      obj["d"] = roundTo(gSensorRecords[i].currentValue - gSensorRecords[i].previousValue, 1);
+    // Include 24hr change if available (sensorChange24h())
+    {
+      float delta = 0.0f;
+      if (sensorChange24h(gSensorRecords[i], &delta)) {
+        obj["d"] = roundTo(delta, 1);
+      }
     }
     obj["a"] = gSensorRecords[i].alarmActive;
     obj["at"] = gSensorRecords[i].alarmType;
@@ -19595,10 +19620,6 @@ static void saveSensorRegistry() {
       // Integer epochs: a double that fits a float would be written with only 7 digits.
       obj["u"] = (uint32_t)rec.lastUpdateEpoch;
       if (rec.firstSeenEpoch > 0.0) obj["fs"] = rec.firstSeenEpoch;
-      if (rec.previousLevelEpoch > 0.0) {
-        obj["pl"] = rec.previousValue;
-        obj["pe"] = (uint32_t)rec.previousLevelEpoch;
-      }
       // Persist SMS rate-limit state to survive reboots
       if (rec.lastSmsAlertEpoch > 0.0) {
         obj["se"] = rec.lastSmsAlertEpoch;
@@ -19690,8 +19711,6 @@ static void loadSensorRegistry() {
           existing->alarmActive = obj["a"] | false;
           strlcpy(existing->alarmType, obj["at"] | "", sizeof(existing->alarmType));
           existing->lastUpdateEpoch = loadedEpoch;
-          existing->previousValue = obj["pl"] | 0.0f;
-          existing->previousLevelEpoch = obj["pe"] | 0.0;
           existing->userNumber = obj["un"] | 0;
           // Preserve the earliest firstSeenEpoch across duplicates
           double loadedFs = obj["fs"] | 0.0;
@@ -19720,8 +19739,6 @@ static void loadSensorRegistry() {
       rec.alarmActive = obj["a"] | false;
       strlcpy(rec.alarmType, obj["at"] | "", sizeof(rec.alarmType));
       rec.lastUpdateEpoch = loadedEpoch;
-      rec.previousValue = obj["pl"] | 0.0f;
-      rec.previousLevelEpoch = obj["pe"] | 0.0;
       rec.firstSeenEpoch = obj["fs"] | 0.0;
       rec.lastSmsAlertEpoch = obj["se"] | 0.0;
       rec.smsAlertsInLastHour = obj["sa"] | 0;
@@ -21233,43 +21250,21 @@ static void sendHistoryJson(EthernetClient &client, const String &query) {
       reading["level"] = snap.level;
     }
     
-    // Calculate 24h change
-    // BugFix v1.6.2 (M-9): Interpolate between the two snapshots bracketing the
-    // 24h-ago mark, instead of using the first snapshot inside the window.
-    // This gives a much more accurate delta when snapshot intervals are wide.
-    double yesterday = nowEpoch - 86400.0;
-    float level24hAgo = hist.snapshots[latestIdx].level;  // fallback: no change
+    // The change over the 24 hours before the latest reading, as the dashboard's cards have
+    // it (sensorChange24h()): that reading less the history's level of a day earlier, a
+    // snapshot of that time or the line between the two around it (BugFix v1.6.2, M-9). The
+    // day is counted back from the reading. Counted back from the clock, as it was, the
+    // change of a sensor that reports once a day shrank to nothing while its reading aged.
+    // Left out where the history cannot say what the level was a day earlier; the page then
+    // shows +0.0, as it did for a sensor with no reading in the last day.
     {
-      // Walk chronologically to find the pair bracketing 'yesterday'
-      float prevLevel = 0.0f;
-      double prevTime = 0.0;
-      bool foundBracket = false;
-      for (uint16_t j = 0; j < hist.snapshotCount; j++) {
-        uint16_t idx = (hist.writeIndex - hist.snapshotCount + j + MAX_HOURLY_HISTORY_PER_SENSOR) % MAX_HOURLY_HISTORY_PER_SENSOR;
-        double t = hist.snapshots[idx].timestamp;
-        float l = hist.snapshots[idx].level;
-        if (t >= yesterday) {
-          if (j > 0 && prevTime < yesterday && prevTime > 0.0) {
-            // Interpolate between prev and current
-            double frac = (yesterday - prevTime) / (t - prevTime);
-            level24hAgo = prevLevel + (float)(frac * (l - prevLevel));
-          } else {
-            // No earlier snapshot — use the first one in the window
-            level24hAgo = l;
-          }
-          foundBracket = true;
-          break;
-        }
-        prevLevel = l;
-        prevTime = t;
-      }
-      // If all snapshots are older than yesterday, use the most recent one
-      if (!foundBracket && hist.snapshotCount > 0) {
-        uint16_t lastIdx = (hist.writeIndex - 1 + MAX_HOURLY_HISTORY_PER_SENSOR) % MAX_HOURLY_HISTORY_PER_SENSOR;
-        level24hAgo = hist.snapshots[lastIdx].level;
+      float change24h = 0.0f;
+      if (warmRingChangeOverDay(hist.snapshots, MAX_HOURLY_HISTORY_PER_SENSOR, hist.snapshotCount,
+                                hist.writeIndex, hist.snapshots[latestIdx].timestamp,
+                                hist.snapshots[latestIdx].level, &change24h)) {
+        sensorObj["change24h"] = roundTo(change24h, 1);
       }
     }
-    sensorObj["change24h"] = roundTo(hist.snapshots[latestIdx].level - level24hAgo, 1);
   }
   
   // Add stored voltage history from sensor snapshots

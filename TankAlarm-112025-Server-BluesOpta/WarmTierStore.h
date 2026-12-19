@@ -377,6 +377,70 @@ static inline bool warmRingHasAcquisition(const TelemetrySnapshot *ring, uint16_
   return false;
 }
 
+// ============================================================================
+// A reading's change over a day, from the hot tier
+// ============================================================================
+
+#define WARM_DAY_SEC 86400.0          // The span that a "24 h change" is over
+// How far apart the two readings around the start of that day may be for the level between
+// them to be read off their line: a day and a half. A sensor that reports once a day leaves
+// them a day apart, give or take the hours by which its reading moves from one day to the
+// next. Two days apart, a report did not come or its reading was not filed (one out of a
+// current loop's range, a level of 0 in a daily report), and the line would give half of
+// whatever the level did in those two days as the day's change.
+#define WARM_DAY_GAP_MAX_SEC (36.0 * 3600.0)
+
+// The change of the reading (`epoch`, `level`) over the 24 hours before it: the reading
+// less the level the ring has for a day earlier. A snapshot taken in that second gives that
+// level. Otherwise it is read off the line between the nearest reading before that time and
+// the nearest one after it, where the reading itself counts as one more reading: the ring
+// may not hold it (a reused or faulted value is shown on the dashboard and never filed).
+//
+// The day is counted back from the reading and not from the clock, so the figure belongs to
+// the reading shown and does not shrink while that reading ages.
+//
+// False, with `change` left alone, when the ring cannot say what the level was a day
+// earlier: it has no snapshot at or before that time (a sensor's first day), or the two
+// readings around that time are more than WARM_DAY_GAP_MAX_SEC apart (the day after a
+// report that did not come, the first day after a silence); and when the reading has no
+// time or no level. The ring is not taken to be in time order, since copies arrive out of
+// order. A snapshot without a time (an older build could file one at 0) or without a level
+// is no reading, and of two snapshots with one time the one filed first counts, the one the
+// ring itself keeps (warmRingHasAcquisition()).
+static inline bool warmRingChangeOverDay(const TelemetrySnapshot *ring, uint16_t cap, uint16_t count,
+                                         uint16_t writeIndex, double epoch, float level,
+                                         float *change) {
+  if (!ring || !change || !isfinite(level)) return false;
+  const double when = epoch - WARM_DAY_SEC;  // not a time (0, NaN): no snapshot is at or before it
+  const WarmSeries s = {nullptr, 0, ring, cap, count, writeIndex, 0};
+  const uint16_t cnt = (count > cap) ? cap : count;
+  double beforeTs = 0.0;   // the nearest snapshot at or before `when`; 0: none
+  float beforeLevel = 0.0f;
+  double afterTs = epoch;  // the nearest reading after `when`: the reading itself, or a snapshot
+  float afterLevel = level;
+  for (uint16_t j = 0; j < cnt; ++j) {
+    const TelemetrySnapshot &snap = ring[warmRingIndex(s, cnt, j)];
+    if (!(snap.timestamp > 0.0) || !isfinite(snap.level)) continue;  // also a NaN time
+    if (snap.timestamp <= when) {
+      if (snap.timestamp > beforeTs) {
+        beforeTs = snap.timestamp;
+        beforeLevel = snap.level;
+      }
+    } else if (snap.timestamp < afterTs) {
+      afterTs = snap.timestamp;
+      afterLevel = snap.level;
+    }
+  }
+  if (!(beforeTs > 0.0)) return false;
+  // `afterTs` is later than `when` and `beforeTs` is not, so they are apart. A snapshot of
+  // that very second is the line's start: its own level, and at most a day before `afterTs`.
+  if (afterTs - beforeTs > WARM_DAY_GAP_MAX_SEC) return false;
+  const double dayAgo = (double)beforeLevel +
+                        (when - beforeTs) / (afterTs - beforeTs) * ((double)afterLevel - (double)beforeLevel);
+  *change = (float)((double)level - dayAgo);
+  return true;
+}
+
 // True when a and b are on the same UTC day and at most maxDiffSec apart; false
 // when either is not a time (<= 0).
 static inline bool warmSameUtcDayWithin(double a, double b, double maxDiffSec) {
