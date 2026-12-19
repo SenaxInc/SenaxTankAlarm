@@ -253,6 +253,13 @@ When FTP is enabled, historical data can be backed up to the FTP server:
 - **Path**: `{ftpPath}/history/`
 - **Files**: Same structure as local storage
 - **Benefits**: Off-device storage, survives device replacement
+- **How a file is stored**: under `<name>.part` first; it takes its name once the FTP
+  server holds all of it, so an upload that is cut leaves the file of before in place
+  (see "FTP Backup and Restore" in `README.md`). A month counts as archived only then.
+- **A month's archive** (`{ftpPath}/history/YYYYMM_history.json`) of up to 24,576 bytes
+  (`FTP_MAX_FILE_BYTES`) is loaded back for the History pages, whole or not at all. A
+  larger one is stored as the month's record and cannot be loaded back, which the server
+  logs (source `archive`) when it stores it.
 
 ### Why FTP is Optional (Not Mandatory)
 1. **Simplicity**: Many deployments don't have FTP infrastructure

@@ -268,6 +268,31 @@
 #define FTP_MAX_FILE_BYTES 24576UL
 #endif
 
+// An upload goes to the file's name with this at its end, and takes the name once the server
+// holds all of it (ftpUploadFile()). A file left under such a name is an upload that did not
+// end: nothing reads it, and the next upload of the file writes over it.
+#ifndef FTP_UPLOAD_PART_SUFFIX
+#define FTP_UPLOAD_PART_SUFFIX ".part"
+#endif
+
+// The longest remote path that a command is sent for. "STOR " and a path of this length fill
+// the 160 byte command line of the plain FTP helpers, the shortest line a path goes into.
+#ifndef FTP_REMOTE_PATH_MAX
+#define FTP_REMOTE_PATH_MAX 154
+#endif
+
+// The watchdog's guard while an FTP job runs (FtpJobScope): a ticker kicks the watchdog every
+// FTP_GUARD_TICK_SECONDS, and FTP_GUARD_KICKS times at most after the sketch's own last kick.
+// With 8 kicks 5 s apart the last one comes 35 to 40 s after the sketch last ran, which carries
+// a connect that the stack holds for 31 s. A call that never returns is still ended by the
+// watchdog, 30 s after the last of them.
+#ifndef FTP_GUARD_TICK_SECONDS
+#define FTP_GUARD_TICK_SECONDS 5
+#endif
+#ifndef FTP_GUARD_KICKS
+#define FTP_GUARD_KICKS 8
+#endif
+
 // How many times in all a saved configuration that is there and does not read is read (the
 // first read counts), and how long the wait in between is, before the server runs on the
 // defaults (which are then not saved).
@@ -1056,7 +1081,21 @@ static bool ftpsStoreBuffer(const char *remoteFile, const uint8_t *data, size_t 
 static bool ftpsRetrieveBuffer(const char *remoteFile, char *out, size_t outMax, size_t &outLen, char *error, size_t errorSize);
 static void ftpsQuit();
 static void ftpsProgressKick();
-static bool ftpBackupClientConfigs(FtpSession &session, bool useFtps, char *error, size_t errorSize, uint8_t &uploadedFiles);
+static void serviceTransferWatchdog();
+// Written out, as those above are: arduino-cli puts the prototypes it adds before the first
+// function of the sketch, and one that names FtpSession needs its declaration in front of it.
+static bool ftpRemoteSessionLost(FtpSession &session, bool useFtps);
+static bool ftpRemoteStore(FtpSession &session, bool useFtps, const char *remotePath, const uint8_t *data, size_t len, char *error, size_t errorSize);
+static bool ftpRemoteRetrieve(FtpSession &session, bool useFtps, const char *remotePath, char *out, size_t outMax, size_t &outLen, char *error, size_t errorSize);
+static int ftpRemoteSize(FtpSession &session, bool useFtps, const char *remotePath, size_t &bytes);
+static bool ftpRemoteRename(FtpSession &session, bool useFtps, const char *fromPath, const char *toPath, char *error, size_t errorSize);
+static bool ftpRemoteDelete(FtpSession &session, bool useFtps, const char *remotePath);
+static bool ftpRemoteMakeDir(FtpSession &session, bool useFtps, const char *dir, char *error, size_t errorSize);
+static bool ftpMakeDirs(FtpSession &session, bool useFtps, const char *dir, char *error, size_t errorSize);
+static bool ftpPutUploadInPlace(FtpSession &session, bool useFtps, const char *remotePath, const uint8_t *data, size_t len, char *error, size_t errorSize);
+static bool ftpUploadFile(FtpSession &session, bool useFtps, const char *remotePath, const uint8_t *data, size_t len, char *error, size_t errorSize);
+static int ftpDownloadFile(FtpSession &session, bool useFtps, const char *remotePath, char *out, size_t outMax, size_t &outLen, char *error, size_t errorSize);
+static bool ftpBackupClientConfigs(FtpSession &session, bool useFtps, char *error, size_t errorSize, FtpResult &result);
 static bool ftpRestoreClientConfigs(FtpSession &session, bool useFtps, char *error, size_t errorSize, uint8_t &restoredFiles);
 static FtpResult performFtpBackupDetailed();
 static FtpResult performFtpRestoreDetailed();
@@ -6701,12 +6740,22 @@ static const BackupFileEntry kBackupFiles[] = {
   { "/history_settings.json", "history_settings.json", true }
 };
 
-// The file of panel estimates restores whole into the restore's buffer (char contents[2048] in
-// performFtpRestoreDetailed(): plain FTP takes up to 2,047 bytes, FTPS up to 2,046), for
-// MAX_CLIENT_METADATA clients at the widest figures with Notecard device ids ("dev:" and 15
-// digits): 23 + 20 x 100 = 2,023 bytes. Ids of 20 characters fit too (2,043). With longer ids that
-// file alone can fail to restore, and the restore goes on with the others.
-static_assert(panelday::ESTIMATE_HEAD_MAX + MAX_CLIENT_METADATA * (panelday::ESTIMATE_LINE_FIXED + 19U) <= 2046U,
+// One file on its way to or from the FTP server: what a backup uploads, what a restore downloads
+// (a file of the backup, then each client's config), a month or a removed client's archive that
+// a History page loads back. One buffer for all of them: each holds loop() until it is done, so
+// no two are under way at once, and nothing is kept in the buffer from one to the next.
+//  - A backup reads a local file of up to FTP_MAX_FILE_BYTES bytes into it.
+//  - A download takes as many. One byte more is for FTPS library 0.3.0, which fails a download
+//    that fills the room it is given to the last byte, and one for the 0 that ends the text.
+// The restore had 2,048 bytes of its own, the month's loader 16,384 and the removed client's
+// 8,192, so a backup could hold a file that no restore took back, and the archive a month that
+// no page could load.
+static char gFtpFileBuffer[FTP_MAX_FILE_BYTES + 2];
+
+// The file of panel estimates restores whole (a restore takes a file of up to FTP_MAX_FILE_BYTES
+// bytes): for MAX_CLIENT_METADATA clients at the widest figures with Notecard device ids ("dev:"
+// and 15 digits) it has 23 + 20 x 100 = 2,023 bytes.
+static_assert(panelday::ESTIMATE_HEAD_MAX + MAX_CLIENT_METADATA * (panelday::ESTIMATE_LINE_FIXED + 19U) <= FTP_MAX_FILE_BYTES,
               "the file of panel estimates must fit the FTP restore's buffer");
 
 static bool prepareLocalBackupFilesForFtp(FtpResult &result) {
@@ -6877,14 +6926,14 @@ static bool writeBufferToFile(const char *relativePath, const uint8_t *data, siz
 #endif
 }
 
-static bool ftpReadResponse(EthernetClient &client, int &code, char *message, size_t maxLen, uint32_t timeoutMs = FTP_TIMEOUT_MS) {
+static bool ftpReadResponse(EthernetClient &client, int &code, char *message, size_t maxLen) {
   if (maxLen > 0) message[0] = '\0';
   char line[128];
   size_t linePos = 0;
   unsigned long start = millis();
   int multilineCode = -1;
 
-  while (millis() - start < timeoutMs) {
+  while (millis() - start < FTP_TIMEOUT_MS) {
     while (client.available()) {
       char c = client.read();
       if (c == '\r') {
@@ -6931,10 +6980,23 @@ static bool ftpReadResponse(EthernetClient &client, int &code, char *message, si
   return false;
 }
 
+// A plain FTP command with its reply. Where no reply comes in time the session ends here: the
+// reply could still come, and would be read as the next command's (a 226 for the file before as
+// the go-ahead for this one). A session that has ended answers false at once, so what is tried
+// after a lost connection costs no waiting. So a plain FTP step that fails has either ended the
+// session (!session.ctrl.connected()) or left it with no reply owed.
 static bool ftpSendCommand(FtpSession &session, const char *command, int &code, char *message, size_t maxLen) {
+  if (!session.ctrl.connected()) {
+    if (maxLen > 0) message[0] = '\0';
+    return false;
+  }
   session.ctrl.print(command);
   session.ctrl.print("\r\n");
-  return ftpReadResponse(session.ctrl, code, message, maxLen);
+  if (ftpReadResponse(session.ctrl, code, message, maxLen)) {
+    return true;
+  }
+  session.ctrl.stop();
+  return false;
 }
 
 static bool ftpConnectAndLogin(FtpSession &session, char *error, size_t errorSize) {
@@ -6943,6 +7005,7 @@ static bool ftpConnectAndLogin(FtpSession &session, char *error, size_t errorSiz
     return false;
   }
 
+  serviceTransferWatchdog();  // the connect can hold this thread for 31 s (see FtpJobScope)
   if (!session.ctrl.connect(gConfig.ftpHost, gConfig.ftpPort)) {
     snprintf(error, errorSize, "FTP connect failed");
     return false;
@@ -6951,6 +7014,7 @@ static bool ftpConnectAndLogin(FtpSession &session, char *error, size_t errorSiz
   int code = 0;
   char msg[128];
   if (!ftpReadResponse(session.ctrl, code, msg, sizeof(msg)) || code >= 400) {
+    session.ctrl.stop();
     snprintf(error, errorSize, "No welcome banner");
     return false;
   }
@@ -7030,10 +7094,15 @@ static void buildRemoteBaseDir(char *out, size_t outLen) {
   snprintf(out, outLen, "%s%s%s", base, baseHasSlash ? "" : "/", safeUid);
 }
 
+// A path that does not fit out is no path: out is then empty, which every transfer refuses. (It
+// was cut to fit, and a cut path is the name of another file.)
 static void buildRemotePath(char *out, size_t outLen, const char *fileName) {
   char baseDir[128];
   buildRemoteBaseDir(baseDir, sizeof(baseDir));
-  snprintf(out, outLen, "%s/%s", baseDir, fileName);
+  const int n = snprintf(out, outLen, "%s/%s", baseDir, fileName);
+  if (outLen > 0 && (n < 0 || (size_t)n >= outLen)) {
+    out[0] = '\0';
+  }
 }
 
 // Plain-FTP MKD. Returns true on 257 (created). 550 typically means
@@ -7070,6 +7139,7 @@ static bool ftpStoreBuffer(FtpSession &session, const char *remoteFile, const ui
   }
 
   EthernetClient dataClient;
+  serviceTransferWatchdog();  // as before the control connection's connect
   if (!dataClient.connect(dataHost, dataPort)) {
     snprintf(error, errorSize, "Data connect failed");
     return false;
@@ -7087,12 +7157,20 @@ static bool ftpStoreBuffer(FtpSession &session, const char *remoteFile, const ui
 
   size_t written = dataClient.write(data, len);
   dataClient.stop();
+
+  // The server answers for what came, whether that was all of the file or not, and the answer
+  // is read here: left unread it would be taken for the next command's. Without one the session
+  // ends.
+  if (!ftpReadResponse(session.ctrl, code, msg, sizeof(msg))) {
+    session.ctrl.stop();
+    snprintf(error, errorSize, written != len ? "Short write" : "STOR completion failed");
+    return false;
+  }
   if (written != len) {
     snprintf(error, errorSize, "Short write");
     return false;
   }
-
-  if (!ftpReadResponse(session.ctrl, code, msg, sizeof(msg)) || code >= 400) {
+  if (code >= 400) {
     snprintf(error, errorSize, "STOR completion failed");
     return false;
   }
@@ -7108,6 +7186,7 @@ static bool ftpRetrieveBuffer(FtpSession &session, const char *remoteFile, char 
   }
 
   EthernetClient dataClient;
+  serviceTransferWatchdog();  // as before the control connection's connect
   if (!dataClient.connect(dataHost, dataPort)) {
     snprintf(error, errorSize, "Data connect failed");
     return false;
@@ -7124,21 +7203,21 @@ static bool ftpRetrieveBuffer(FtpSession &session, const char *remoteFile, char 
   }
 
   outLen = 0;
+  bool tooLarge = false;
   unsigned long start = millis();
-  while (millis() - start < FTP_TIMEOUT_MS) {
+  while (!tooLarge && millis() - start < FTP_TIMEOUT_MS) {
     while (dataClient.available()) {
       int c = dataClient.read();
       if (c != -1) {
         if (outLen < outMax - 1) {
           out[outLen++] = (char)c;
         } else {
-          snprintf(error, errorSize, "File too large");
-          dataClient.stop();
-          return false;
+          tooLarge = true;
+          break;
         }
       }
     }
-    if (!dataClient.connected()) {
+    if (tooLarge || !dataClient.connected()) {
       break;
     }
     safeSleep(2);
@@ -7146,7 +7225,18 @@ static bool ftpRetrieveBuffer(FtpSession &session, const char *remoteFile, char 
   out[outLen] = 0;
   dataClient.stop();
 
-  if (!ftpReadResponse(session.ctrl, code, msg, sizeof(msg)) || code >= 400) {
+  // The server answers for the transfer, also for one that was given up here, and the answer is
+  // read: left unread it would be taken for the next command's. Without one the session ends.
+  if (!ftpReadResponse(session.ctrl, code, msg, sizeof(msg))) {
+    session.ctrl.stop();
+    snprintf(error, errorSize, tooLarge ? "File too large" : "RETR completion failed");
+    return false;
+  }
+  if (tooLarge) {
+    snprintf(error, errorSize, "File too large");
+    return false;
+  }
+  if (code >= 400) {
     snprintf(error, errorSize, "RETR completion failed");
     return false;
   }
@@ -7163,12 +7253,55 @@ static void ftpQuit(FtpSession &session) {
   }
 }
 
+// ---------------------------------------------------------------------------
+// The watchdog and the web listener while an FTP job runs
+// ---------------------------------------------------------------------------
+// Parts of an FTP or FTPS session run inside the network stack with nothing of this sketch
+// running, so that nothing kicks the watchdog:
+//  - a TCP connect to a host that does not answer. Mbed's connect() returns when the stack gives
+//    up, whatever timeout the socket has: after about 18 s, and after about 31 s when the host is
+//    on this network and switched off (no ARP answer). The figures are from the stack's code run
+//    on a PC, not from an Opta;
+//  - with FTPS library 0.3.0, a data connection that the server takes and then leaves unanswered
+//    (31 s inside one store() or retrieve(), with no progress call).
+// The watchdog's 30 s can end in the middle of those, and the server then restarts for an FTP
+// host that is merely off. So while an FTP job runs, a ticker kicks the watchdog from its
+// interrupt. It does not do so without end: each kick that the sketch makes itself
+// (serviceTransferWatchdog(), which the library's progress calls come to as well) allows the
+// ticker FTP_GUARD_KICKS kicks, one every FTP_GUARD_TICK_SECONDS, and no more. A call that never
+// returns is still ended by the watchdog: 30 s after the ticker's last kick, which is 65 to 70 s
+// after the sketch last ran. (That is why the ticker does not simply kick for as long as the job
+// runs, and why ftpsTraceCallback() kicks nothing.)
+static volatile uint8_t gFtpGuardKicksLeft = 0;  // kicks the ticker may still make
+static uint8_t gFtpGuardDepth = 0;               // FtpJobScope objects alive
+static bool gFtpGuardTicking = false;            // the ticker is attached
+
+static void ftpGuardKickWatchdog() {
+#if defined(TANKALARM_WATCHDOG_AVAILABLE) && (defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED))
+  // Interrupt safe, and nothing while the watchdog has not been started (mbed's Watchdog.h).
+  mbed::Watchdog::get_instance().kick();
+#endif
+}
+
+// The ticker's interrupt.
+static void ftpGuardTick() {
+  if (gFtpGuardKicksLeft > 0) {
+    gFtpGuardKicksLeft = gFtpGuardKicksLeft - 1;
+    ftpGuardKickWatchdog();
+  }
+}
+
 static void serviceTransferWatchdog() {
 #if FTP_BACKUP_DISABLE_WATCHDOG_KICK_DIAG
   if (gFtpBackupCriticalPathActive) {
     return;
   }
 #endif
+
+  // The sketch runs: the ticker of an FTP job may kick for it again (ftpGuardTick()).
+  if (gFtpGuardDepth > 0) {
+    gFtpGuardKicksLeft = FTP_GUARD_KICKS;
+  }
 
 #ifdef TANKALARM_WATCHDOG_AVAILABLE
   #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
@@ -7178,6 +7311,102 @@ static void serviceTransferWatchdog() {
   #endif
 #endif
 }
+
+#if defined(TANKALARM_WATCHDOG_AVAILABLE) && (defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)) && !FTP_BACKUP_DISABLE_WATCHDOG_KICK_DIAG
+// The guard's ticker, started or stopped. It is made at its first use, by the sketch's own
+// thread.
+static void ftpGuardTickerRun(bool run) {
+  static mbed::Ticker ticker;
+  if (run) {
+    ticker.attach(mbed::callback(ftpGuardTick), std::chrono::seconds(FTP_GUARD_TICK_SECONDS));
+  } else {
+    ticker.detach();
+  }
+}
+#endif
+
+static void ftpGuardStart() {
+#if defined(TANKALARM_WATCHDOG_AVAILABLE) && (defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)) && !FTP_BACKUP_DISABLE_WATCHDOG_KICK_DIAG
+  // Not while the watchdog does not run yet (a restore at the start comes before it): there is
+  // nothing to guard. The watchdog's object is asked for here, on the sketch's own thread, so
+  // that the interrupt is never the one that makes it.
+  if (!gFtpGuardTicking && mbed::Watchdog::get_instance().is_running()) {
+    ftpGuardTickerRun(true);
+    gFtpGuardTicking = true;
+  }
+#endif
+}
+
+static void ftpGuardStop() {
+#if defined(TANKALARM_WATCHDOG_AVAILABLE) && (defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)) && !FTP_BACKUP_DISABLE_WATCHDOG_KICK_DIAG
+  if (gFtpGuardTicking) {
+    ftpGuardTickerRun(false);
+    gFtpGuardTicking = false;
+  }
+#endif
+  gFtpGuardKicksLeft = 0;
+}
+
+// An FTP job: what a function does between opening an FTP or FTPS session and closing it. While
+// any job runs:
+//  - the watchdog has its guard (above);
+//  - the web server's listener is closed. It takes one of the Opta's four sockets and a browser
+//    that connects takes one more, which the session's control and data connections then lack.
+//    The backup, the connection test and the fingerprint discovery closed it already. A restore,
+//    the month's archive, a removed client's archive and a look into the archive kept it open.
+//    gBackupInProgress tells that it is closed already (by a handler that did so by hand, or by
+//    an outer job), and makes handleWebRequests() turn a browser away that got in before.
+// ftpJobBegin() answers whether this job closed the listener, which ftpJobEnd() is told, so that
+// the one that closed it opens it again. Jobs can stand inside one another (a handler's and the
+// backup's that it calls): the guard runs from the first one's begin to the last one's end.
+static bool ftpJobBegin() {
+  const bool pausedListener = !gBackupInProgress;
+  if (pausedListener) {
+    gBackupInProgress = true;
+    gWebServer.end();
+  }
+  if (gFtpGuardDepth++ == 0) {
+    serviceTransferWatchdog();
+    ftpGuardStart();
+  }
+  return pausedListener;
+}
+
+static void ftpJobEnd(bool pausedListener) {
+  if (gFtpGuardDepth > 0 && --gFtpGuardDepth == 0) {
+    ftpGuardStop();
+    serviceTransferWatchdog();
+  }
+  if (pausedListener) {
+    gWebServer.begin();
+    gBackupInProgress = false;
+  }
+}
+
+// One of these stands in every function that opens an FTP or FTPS session: the job begins where
+// it is declared and ends with end(), or where the function is left.
+struct FtpJobScope {
+  bool pausedListener;
+  bool ended;
+
+  FtpJobScope() : pausedListener(ftpJobBegin()), ended(false) {}
+
+  // The session is over while the function goes on (to answer its browser, to read what it
+  // fetched): the guard and the pause end here, not with the function.
+  void end() {
+    if (!ended) {
+      ended = true;
+      ftpJobEnd(pausedListener);
+    }
+  }
+
+  ~FtpJobScope() {
+    end();
+  }
+
+  FtpJobScope(const FtpJobScope &) = delete;
+  FtpJobScope &operator=(const FtpJobScope &) = delete;
+};
 
 static void ftpsProgressKick() {
   serviceTransferWatchdog();
@@ -7652,6 +7881,354 @@ static void ftpsQuit() {
   gFtpsClient.quit();
 }
 
+// ---------------------------------------------------------------------------
+// Uploads and downloads that are whole, or are not taken
+// ---------------------------------------------------------------------------
+// An upload used to go straight onto the file's name (STOR), so one that was cut left a short or
+// an empty file in the place of the last good one, and a restore then wrote that over the local
+// file. Now an upload goes to "<name>.part" and takes the name once the server holds all of it
+// (ftpUploadFile()), what a download brought is compared with the size the server tells
+// (ftpDownloadFile()), and a restore looks at a file before it lets it take the local file's
+// place (ftpRestoredFileUsable()). Host-tested in tests/host/ftp_transfer.
+//
+// ftpRemote...(): one step each, over FTPS (the library) or plain FTP (the helpers above).
+
+// What ftpRemoteSize() answers.
+#define FTP_SIZE_KNOWN 0         // the server told the file's size
+#define FTP_SIZE_UNKNOWN 1       // it did not (no such file, or a server without SIZE); the session goes on
+#define FTP_SIZE_SESSION_LOST 2  // the control connection is gone
+
+// What ftpDownloadFile() answers.
+#define FTP_DOWNLOAD_OK 0    // all of the file is in the buffer
+#define FTP_DOWNLOAD_NONE 1  // the transfer failed: no such file, refused, no connection
+#define FTP_DOWNLOAD_CUT 2   // something came, and it is not known to be all of the file
+
+// true when nothing more can be asked over this session. For FTPS it is told by the library's
+// last error, so it speaks of the call that was made last. For plain FTP the helpers above end
+// the session wherever a reply was lost (ftpSendCommand()).
+static bool ftpRemoteSessionLost(FtpSession &session, bool useFtps) {
+  return useFtps ? ftpsIsSessionDead(gFtpsClient.lastError()) : !session.ctrl.connected();
+}
+
+static bool ftpRemoteStore(FtpSession &session, bool useFtps, const char *remotePath, const uint8_t *data, size_t len,
+                           char *error, size_t errorSize) {
+  return useFtps ? ftpsStoreBuffer(remotePath, data, len, error, errorSize)
+                 : ftpStoreBuffer(session, remotePath, data, len, error, errorSize);
+}
+
+static bool ftpRemoteRetrieve(FtpSession &session, bool useFtps, const char *remotePath, char *out, size_t outMax,
+                              size_t &outLen, char *error, size_t errorSize) {
+  return useFtps ? ftpsRetrieveBuffer(remotePath, out, outMax, outLen, error, errorSize)
+                 : ftpRetrieveBuffer(session, remotePath, out, outMax, outLen, error, errorSize);
+}
+
+// The size in a plain FTP reply to SIZE, "213 <bytes>". false when the text is no such reply.
+static bool ftpParseSizeReply(const char *reply, size_t &bytes) {
+  bytes = 0;
+  if (!reply || strncmp(reply, "213", 3) != 0) {
+    return false;
+  }
+  const char *p = reply + 3;
+  while (*p == ' ') {
+    ++p;
+  }
+  if (*p < '0' || *p > '9') {
+    return false;
+  }
+  unsigned long value = 0;
+  for (; *p >= '0' && *p <= '9'; ++p) {
+    const unsigned long digit = (unsigned long)(*p - '0');
+    if (value > (0xFFFFFFFFUL - digit) / 10UL) {
+      return false;  // more than 32 bits count: no file of this server's
+    }
+    value = value * 10UL + digit;
+  }
+  bytes = (size_t)value;
+  return true;
+}
+
+// FTP_SIZE_KNOWN with the file's size, FTP_SIZE_UNKNOWN or FTP_SIZE_SESSION_LOST (see above).
+static int ftpRemoteSize(FtpSession &session, bool useFtps, const char *remotePath, size_t &bytes) {
+  bytes = 0;
+  if (useFtps) {
+    char err[96];
+    if (gFtpsClient.size(remotePath, bytes, err, sizeof(err))) {
+      return FTP_SIZE_KNOWN;
+    }
+    bytes = 0;
+    return ftpsIsSessionDead(gFtpsClient.lastError()) ? FTP_SIZE_SESSION_LOST : FTP_SIZE_UNKNOWN;
+  }
+  char cmd[160];
+  snprintf(cmd, sizeof(cmd), "SIZE %s", remotePath);
+  int code = 0;
+  char msg[128];
+  if (!ftpSendCommand(session, cmd, code, msg, sizeof(msg))) {
+    return FTP_SIZE_SESSION_LOST;
+  }
+  return (code == 213 && ftpParseSizeReply(msg, bytes)) ? FTP_SIZE_KNOWN : FTP_SIZE_UNKNOWN;
+}
+
+// RNFR and RNTO. false with the server's words in error when either is refused.
+static bool ftpRemoteRename(FtpSession &session, bool useFtps, const char *fromPath, const char *toPath,
+                            char *error, size_t errorSize) {
+  if (useFtps) {
+    if (gFtpsClient.rename(fromPath, toPath, error, errorSize)) {
+      return true;
+    }
+    ftpsAppendDiagnostics(error, errorSize);
+    return false;
+  }
+  char cmd[160];
+  int code = 0;
+  char msg[128];
+  snprintf(cmd, sizeof(cmd), "RNFR %s", fromPath);
+  if (!ftpSendCommand(session, cmd, code, msg, sizeof(msg))) {
+    snprintf(error, errorSize, "RNFR no response");
+    return false;
+  }
+  if (code != 350) {
+    snprintf(error, errorSize, "RNFR refused: %.90s", msg);
+    return false;
+  }
+  snprintf(cmd, sizeof(cmd), "RNTO %s", toPath);
+  if (!ftpSendCommand(session, cmd, code, msg, sizeof(msg))) {
+    snprintf(error, errorSize, "RNTO no response");
+    return false;
+  }
+  if (code < 200 || code >= 300) {
+    snprintf(error, errorSize, "RNTO refused: %.90s", msg);
+    return false;
+  }
+  return true;
+}
+
+static bool ftpRemoteDelete(FtpSession &session, bool useFtps, const char *remotePath) {
+  if (useFtps) {
+    char err[96];
+    return gFtpsClient.dele(remotePath, err, sizeof(err));
+  }
+  char cmd[160];
+  snprintf(cmd, sizeof(cmd), "DELE %s", remotePath);
+  int code = 0;
+  char msg[128];
+  return ftpSendCommand(session, cmd, code, msg, sizeof(msg)) && code >= 200 && code < 300;
+}
+
+static bool ftpRemoteMakeDir(FtpSession &session, bool useFtps, const char *dir, char *error, size_t errorSize) {
+  return useFtps ? gFtpsClient.mkd(dir, error, errorSize) : ftpMakeDir(session, dir, error, errorSize);
+}
+
+// MKD makes one level, and a server refuses "a/b/c" while "a/b" is not there: on a server that
+// was never used, the first backup found no folder and stored nothing. Each level is asked for
+// in turn. One that is there already is refused by most servers (550), which is no fault, so
+// the answers for the levels above the last are not looked at, and the last one's is the
+// caller's to log.
+static bool ftpMakeDirs(FtpSession &session, bool useFtps, const char *dir, char *error, size_t errorSize) {
+  if (!dir || dir[0] == '\0') {
+    snprintf(error, errorSize, "MKD: empty dir");
+    return false;
+  }
+  const size_t len = strlen(dir);
+  if (len > FTP_REMOTE_PATH_MAX) {
+    snprintf(error, errorSize, "Remote folder path too long");
+    return false;
+  }
+  char level[FTP_REMOTE_PATH_MAX + 1];
+  for (size_t i = 1; i < len; ++i) {  // a slash at the very start is the root, not a level's end
+    if (dir[i] != '/' || dir[i - 1] == '/') {
+      continue;
+    }
+    memcpy(level, dir, i);
+    level[i] = '\0';
+    char unused[96];
+    unused[0] = '\0';
+    (void)ftpRemoteMakeDir(session, useFtps, level, unused, sizeof(unused));
+    if (ftpRemoteSessionLost(session, useFtps)) {
+      snprintf(error, errorSize, "Connection lost while making the remote folders");
+      return false;
+    }
+  }
+  if (dir[len - 1] == '/') {
+    return true;  // the path ended with a slash: its last level was asked for in the loop
+  }
+  return ftpRemoteMakeDir(session, useFtps, dir, error, errorSize);
+}
+
+// The name an upload has until the server holds all of it. false when the path, with the suffix
+// on, is longer than a command is sent for.
+static bool ftpUploadPartPath(const char *remotePath, char *out, size_t outSize) {
+  if (!remotePath || remotePath[0] == '\0' || !out) {
+    return false;
+  }
+  const size_t need = strlen(remotePath) + strlen(FTP_UPLOAD_PART_SUFFIX);
+  if (need > FTP_REMOTE_PATH_MAX || need >= outSize) {
+    return false;
+  }
+  snprintf(out, outSize, "%s%s", remotePath, FTP_UPLOAD_PART_SUFFIX);
+  return true;
+}
+
+// The second half of an upload: "<name>.part" is on the server, its STOR was confirmed, and it
+// takes the file's name.
+//  - The server is asked for its size first. A size other than what was sent ends the upload
+//    here, and the last good file keeps the name. A server that does not tell a size is taken at
+//    its word for the STOR it confirmed.
+//  - RNFR and RNTO put it in place. Most servers rename onto a file that is there. Those that do
+//    not (pyftpdlib and others on Windows) are asked to delete the old file and to rename again:
+//    for the time of those two commands the server holds the new file under its ".part" name
+//    alone. The old file is deleted only when the server has told that it holds all of the new
+//    one.
+//  - A server that renames nothing (an account without that right), or that tells no size and
+//    does not rename onto a file, gets the file the old way, straight onto its name, and is
+//    asked for its size after that. Such a server is no worse off than it was.
+// false leaves the session open, unless the control connection was lost on the way
+// (ftpRemoteSessionLost()).
+static bool ftpPutUploadInPlace(FtpSession &session, bool useFtps, const char *remotePath, const uint8_t *data,
+                                size_t len, char *error, size_t errorSize) {
+  char partPath[FTP_REMOTE_PATH_MAX + 1];
+  if (!ftpUploadPartPath(remotePath, partPath, sizeof(partPath))) {
+    snprintf(error, errorSize, "Remote path too long");
+    return false;
+  }
+
+  size_t held = 0;
+  int said = ftpRemoteSize(session, useFtps, partPath, held);
+  if (said == FTP_SIZE_SESSION_LOST) {
+    snprintf(error, errorSize, "Connection lost before the upload could be checked");
+    return false;
+  }
+  if (said == FTP_SIZE_KNOWN && held != len) {
+    snprintf(error, errorSize, "Upload incomplete: the server holds %lu of %lu bytes",
+             (unsigned long)held, (unsigned long)len);
+    return false;
+  }
+
+  if (ftpRemoteRename(session, useFtps, partPath, remotePath, error, errorSize)) {
+    return true;
+  }
+  if (ftpRemoteSessionLost(session, useFtps)) {
+    return false;
+  }
+
+  if (said == FTP_SIZE_KNOWN) {
+    // Not renamed onto the old file, and the server holds all of the new one: without the old
+    // one, then.
+    (void)ftpRemoteDelete(session, useFtps, remotePath);
+    if (ftpRemoteSessionLost(session, useFtps)) {
+      snprintf(error, errorSize, "Connection lost while the old file was replaced");
+      return false;
+    }
+    if (ftpRemoteRename(session, useFtps, partPath, remotePath, error, errorSize)) {
+      return true;
+    }
+    if (ftpRemoteSessionLost(session, useFtps)) {
+      return false;
+    }
+  }
+
+  // No rename on this server: straight onto the name, as every upload used to go.
+  if (!ftpRemoteStore(session, useFtps, remotePath, data, len, error, errorSize)) {
+    return false;
+  }
+  said = ftpRemoteSize(session, useFtps, remotePath, held);
+  if (said == FTP_SIZE_SESSION_LOST) {
+    snprintf(error, errorSize, "Connection lost before the upload could be checked");
+    return false;
+  }
+  if (said == FTP_SIZE_KNOWN && held != len) {
+    snprintf(error, errorSize, "Upload incomplete: the server holds %lu of %lu bytes",
+             (unsigned long)held, (unsigned long)len);
+    return false;
+  }
+  (void)ftpRemoteDelete(session, useFtps, partPath);  // the copy that could not be renamed
+  return true;
+}
+
+// One file to the server: to "<name>.part", and from there to its name (ftpPutUploadInPlace()).
+// Until the last step has worked, the file that was there before keeps the name.
+static bool ftpUploadFile(FtpSession &session, bool useFtps, const char *remotePath, const uint8_t *data, size_t len,
+                          char *error, size_t errorSize) {
+  char partPath[FTP_REMOTE_PATH_MAX + 1];
+  if (!ftpUploadPartPath(remotePath, partPath, sizeof(partPath))) {
+    snprintf(error, errorSize, "Remote path too long");
+    return false;
+  }
+  if (!ftpRemoteStore(session, useFtps, partPath, data, len, error, errorSize)) {
+    return false;
+  }
+  return ftpPutUploadInPlace(session, useFtps, remotePath, data, len, error, errorSize);
+}
+
+// One file from the server, with the check that all of it came: where the server tells the
+// file's size, what was read must be as long. (FTPS library 0.3.0 takes a data connection that
+// just ends for the file's end, and the plain FTP reader stops when the connection closes.)
+// FTP_DOWNLOAD_OK with the text in out (a 0 after it) and its length in outLen. Otherwise outLen
+// is 0, error says why, and FTP_DOWNLOAD_CUT tells a file that came short, or whose size could
+// no longer be asked for, from a transfer that failed (FTP_DOWNLOAD_NONE).
+static int ftpDownloadFile(FtpSession &session, bool useFtps, const char *remotePath, char *out, size_t outMax,
+                           size_t &outLen, char *error, size_t errorSize) {
+  outLen = 0;
+  if (!remotePath || remotePath[0] == '\0' || strlen(remotePath) > FTP_REMOTE_PATH_MAX) {
+    snprintf(error, errorSize, "Remote path too long");
+    return FTP_DOWNLOAD_NONE;
+  }
+  size_t got = 0;
+  if (!ftpRemoteRetrieve(session, useFtps, remotePath, out, outMax, got, error, errorSize)) {
+    return FTP_DOWNLOAD_NONE;
+  }
+  size_t held = 0;
+  const int said = ftpRemoteSize(session, useFtps, remotePath, held);
+  if (said == FTP_SIZE_SESSION_LOST) {
+    snprintf(error, errorSize, "Connection lost before the download could be checked");
+    return FTP_DOWNLOAD_CUT;
+  }
+  if (said == FTP_SIZE_KNOWN && held != got) {
+    snprintf(error, errorSize, "Download incomplete: %lu of %lu bytes", (unsigned long)got, (unsigned long)held);
+    return FTP_DOWNLOAD_CUT;
+  }
+  outLen = got;
+  return FTP_DOWNLOAD_OK;
+}
+
+// true when text is one whole JSON object or array. A download that was cut, and a file that an
+// upload cut on the server, end before their last bracket. The filter lets nothing through, so
+// nothing of what is read is kept, and a file of any size is checked without memory for it.
+// It looks for the text's end and is no judge of every rule of JSON: what ArduinoJson passes
+// over unread it does not check in full ({"a":} counts as whole). It reads as deep as
+// ArduinoJson does, 10 levels, as the loaders of these files do.
+static bool ftpIsWholeJson(const char *text, size_t len) {
+  size_t i = 0;
+  while (i < len && isspace((unsigned char)text[i])) {
+    ++i;
+  }
+  if (i >= len || (text[i] != '{' && text[i] != '[')) {
+    return false;
+  }
+  JsonDocument keepNothing;
+  keepNothing.set(false);
+  JsonDocument doc;
+  return deserializeJson(doc, text, len, DeserializationOption::Filter(keepNothing)) == DeserializationError::Ok;
+}
+
+// What a restore asks of a downloaded file before it writes it over the local one.
+//  - Not empty: an empty file is what a cut upload used to leave under the file's name, and a
+//    backup uploads no empty file.
+//  - A .json file is a whole JSON object or array.
+// The files of lines (.txt, .ndjson) have no end that could be told from their text. For those
+// the size the server told is the check (ftpDownloadFile()).
+static bool ftpRestoredFileUsable(const char *remoteName, const char *data, size_t len, char *why, size_t whySize) {
+  if (len == 0) {
+    snprintf(why, whySize, "empty on the server");
+    return false;
+  }
+  const size_t nameLen = strlen(remoteName);
+  if (nameLen >= 5 && strcmp(remoteName + nameLen - 5, ".json") == 0 && !ftpIsWholeJson(data, len)) {
+    snprintf(why, whySize, "not a whole JSON file");
+    return false;
+  }
+  return true;
+}
+
 // ============================================================================
 // National Weather Service API Integration
 // ============================================================================
@@ -7965,8 +8542,12 @@ static float getCachedTemperature(const char *clientUid) {
 }
 
 // Upload per-client configs (from in-memory snapshots) as individual files plus a manifest.
-static bool ftpBackupClientConfigs(FtpSession &session, bool useFtps, char *error, size_t errorSize, uint8_t &uploadedFiles) {
-  uploadedFiles = 0;
+// Each file the server took is counted in result.filesProcessed. One it did not take is counted
+// in result.filesFailed and named in result.failedFiles: it used to be passed over without a
+// word, and the backup told of success while the server kept an older copy of that client's
+// configuration, or none. false when the list of clients could not be stored or the connection
+// was lost: nothing more is tried then.
+static bool ftpBackupClientConfigs(FtpSession &session, bool useFtps, char *error, size_t errorSize, FtpResult &result) {
   if (gClientConfigCount == 0) {
     return true;  // Nothing to do
   }
@@ -7976,9 +8557,7 @@ static bool ftpBackupClientConfigs(FtpSession &session, bool useFtps, char *erro
   {
     char clientsDir[192];
     buildRemotePath(clientsDir, sizeof(clientsDir), "clients");
-    bool mkdOk = useFtps
-        ? gFtpsClient.mkd(clientsDir, error, errorSize)
-        : ftpMakeDir(session, clientsDir, error, errorSize);
+    bool mkdOk = ftpRemoteMakeDir(session, useFtps, clientsDir, error, errorSize);
     if (!mkdOk) {
       Serial.print(F("FTP backup: MKD clients warning (non-fatal): "));
       Serial.println(error);
@@ -7988,25 +8567,36 @@ static bool ftpBackupClientConfigs(FtpSession &session, bool useFtps, char *erro
     }
   }
 
-  // Build and upload manifest listing client UIDs (and optional site for readability)
+  // Build and upload manifest listing client UIDs (and optional site for readability). Every
+  // client has a line in it, whole: a restore rebuilds the cache from this list, and a client
+  // that the list does not name would be gone from it.
   char manifest[2048];
+  static_assert(MAX_CLIENT_CONFIG_SNAPSHOTS * (sizeof(gClientConfigs[0].uid) + sizeof(gClientConfigs[0].site)) <
+                    sizeof(manifest),
+                "the list of clients must hold a line for every client");
+  size_t manifestLen = 0;
   manifest[0] = 0;
-  
   for (uint8_t i = 0; i < gClientConfigCount; ++i) {
-    strncat(manifest, gClientConfigs[i].uid, sizeof(manifest) - strlen(manifest) - 1);
-    strncat(manifest, "\t", sizeof(manifest) - strlen(manifest) - 1);
-    strncat(manifest, gClientConfigs[i].site, sizeof(manifest) - strlen(manifest) - 1);
-    strncat(manifest, "\n", sizeof(manifest) - strlen(manifest) - 1);
+    const int n = snprintf(manifest + manifestLen, sizeof(manifest) - manifestLen, "%s\t%s\n",
+                           gClientConfigs[i].uid, gClientConfigs[i].site);
+    if (n < 0 || (size_t)n >= sizeof(manifest) - manifestLen) {
+      snprintf(error, errorSize, "The list of clients does not fit");
+      result.filesFailed++;
+      result.addFailedFile("clients_manifest.txt");
+      return false;
+    }
+    manifestLen += (size_t)n;
   }
 
   char manifestPath[192];
   buildRemotePath(manifestPath, sizeof(manifestPath), "clients_manifest.txt");
   serviceTransferWatchdog();
-  if ((useFtps && !ftpsStoreBuffer(manifestPath, (const uint8_t *)manifest, strlen(manifest), error, errorSize)) ||
-      (!useFtps && !ftpStoreBuffer(session, manifestPath, (const uint8_t *)manifest, strlen(manifest), error, errorSize))) {
+  if (!ftpUploadFile(session, useFtps, manifestPath, (const uint8_t *)manifest, manifestLen, error, errorSize)) {
+    result.filesFailed++;
+    result.addFailedFile("clients_manifest.txt");
     return false;
   }
-  uploadedFiles++;
+  result.filesProcessed++;
   Serial.println(F("FTP backup: clients_manifest.txt"));
 
   // Upload each cached client config as its own file
@@ -8019,15 +8609,32 @@ static bool ftpBackupClientConfigs(FtpSession &session, bool useFtps, char *erro
 
     char remotePath[192];
     char fileName[96];
-    snprintf(fileName, sizeof(fileName), "clients/%s.json", snap.uid);
-    buildRemotePath(remotePath, sizeof(remotePath), fileName);
+    const int nameLen = snprintf(fileName, sizeof(fileName), "clients/%s.json", snap.uid);
+    if (nameLen > 0 && (size_t)nameLen < sizeof(fileName)) {
+      buildRemotePath(remotePath, sizeof(remotePath), fileName);
+    } else {
+      remotePath[0] = '\0';  // a name that does not fit is no name: the upload refuses it, and it is counted
+    }
 
     serviceTransferWatchdog();
-    if ((useFtps && ftpsStoreBuffer(remotePath, (const uint8_t *)snap.payload, len, error, errorSize)) ||
-        (!useFtps && ftpStoreBuffer(session, remotePath, (const uint8_t *)snap.payload, len, error, errorSize))) {
-      uploadedFiles++;
+    char fileErr[128];
+    fileErr[0] = '\0';
+    if (ftpUploadFile(session, useFtps, remotePath, (const uint8_t *)snap.payload, len, fileErr, sizeof(fileErr))) {
+      result.filesProcessed++;
       Serial.print(F("FTP backup client config: "));
       Serial.println(remotePath);
+      continue;
+    }
+    result.filesFailed++;
+    result.addFailedFile(fileName);
+    Serial.print(F("FTP backup client config failed: "));
+    Serial.print(remotePath);
+    Serial.print(F(" err='"));
+    Serial.print(fileErr);
+    Serial.println(F("'"));
+    if (ftpRemoteSessionLost(session, useFtps)) {
+      snprintf(error, errorSize, "Connection lost during the client config uploads");
+      return false;
     }
   }
 
@@ -8044,8 +8651,18 @@ static bool ftpRestoreClientConfigs(FtpSession &session, bool useFtps, char *err
   char manifest[2048];
   size_t manifestLen = 0;
   serviceTransferWatchdog();
-  if ((useFtps && !ftpsRetrieveBuffer(manifestPath, manifest, sizeof(manifest), manifestLen, error, errorSize)) ||
-      (!useFtps && !ftpRetrieveBuffer(session, manifestPath, manifest, sizeof(manifest), manifestLen, error, errorSize))) {
+  const int manifestGot = ftpDownloadFile(session, useFtps, manifestPath, manifest, sizeof(manifest), manifestLen,
+                                          error, errorSize);
+  if (manifestGot == FTP_DOWNLOAD_CUT) {
+    // A part of the list came, or all of it could not be confirmed. The cache is rebuilt from
+    // the list, so a short one would drop the clients it no longer names: the cache stays.
+    return false;
+  }
+  if (manifestGot != FTP_DOWNLOAD_OK) {
+    if (ftpRemoteSessionLost(session, useFtps)) {
+      snprintf(error, errorSize, "Connection lost before the client configs");
+      return false;
+    }
     // Manifest not found; treat as optional and succeed silently.
     return true;
   }
@@ -8095,15 +8712,23 @@ static bool ftpRestoreClientConfigs(FtpSession &session, bool useFtps, char *err
         bool have = false;
         char remotePath[192];
         char fileName[96];
-        snprintf(fileName, sizeof(fileName), "clients/%s.json", uid);
-        buildRemotePath(remotePath, sizeof(remotePath), fileName);
+        // A line with more than a file's name holds (a list that is damaged, or not this
+        // server's) names no file: cut to fit it would be another file's name. No path, then,
+        // which ftpDownloadFile() refuses.
+        const int nameLen = snprintf(fileName, sizeof(fileName), "clients/%s.json", uid);
+        if (nameLen > 0 && (size_t)nameLen < sizeof(fileName)) {
+          buildRemotePath(remotePath, sizeof(remotePath), fileName);
+        } else {
+          remotePath[0] = '\0';
+        }
         
-        // Use 4KB buffer to accommodate larger client configs (was 1KB, risked truncation)
-        char cfg[4096];
+        // The shared transfer buffer (the files of the restore are done with it): no 4 KB on
+        // the stack, and a config of any length that a cache line takes arrives whole.
+        char *cfg = gFtpFileBuffer;
         size_t cfgLen = 0;
         serviceTransferWatchdog();
-        if ((useFtps && ftpsRetrieveBuffer(remotePath, cfg, sizeof(cfg), cfgLen, error, errorSize)) ||
-          (!useFtps && ftpRetrieveBuffer(session, remotePath, cfg, sizeof(cfg), cfgLen, error, errorSize))) {
+        if (ftpDownloadFile(session, useFtps, remotePath, cfg, sizeof(gFtpFileBuffer), cfgLen, error, errorSize) ==
+            FTP_DOWNLOAD_OK) {
             // Trim cfg
             char *cStart = cfg;
             while(*cStart && isspace(*cStart)) cStart++;
@@ -8111,7 +8736,13 @@ static bool ftpRestoreClientConfigs(FtpSession &session, bool useFtps, char *err
             char *cEnd = cfg + cfgLen - 1;
             while(cEnd >= cStart && isspace(*cEnd)) *cEnd-- = 0;
             
-            if (strlen(cStart) > 0) {
+            // What takes a client's line in the cache is one whole JSON text that fits a
+            // snapshot and stands on one line. A file that an upload cut on the server ends
+            // before its last bracket, and one with a line break in it would be read back as
+            // two lines.
+            const size_t cLen = strlen(cStart);
+            if (cLen > 0 && cLen < CLIENT_CONFIG_SNAPSHOT_PAYLOAD_MAX && strchr(cStart, '\n') == nullptr &&
+                ftpIsWholeJson(cStart, cLen)) {
                 cacheContent += uid;
                 cacheContent += '\t';
                 cacheContent += cStart;
@@ -8125,9 +8756,10 @@ static bool ftpRestoreClientConfigs(FtpSession &session, bool useFtps, char *err
             }
         }
         if (!have) {
-          // Not retrieved: the transfer failed, or the file is longer than the buffer above.
-          // The cache is rebuilt from this list, so the client would be gone from it: the
-          // copy this server still holds is kept in its place.
+          // Not retrieved: the transfer failed, the file came short, or what came is no
+          // config that a cache line takes. The cache is rebuilt from this list, so the
+          // client would be gone from it: the copy this server still holds is kept in its
+          // place.
           const ClientConfigSnapshot *local = findClientConfigSnapshot(uid);
           if (local) {
             char *localLine = (char *)malloc(CLIENT_CONFIG_CACHE_LINE_MAX);
@@ -8264,6 +8896,7 @@ static FtpResult performFtpBackupDetailed() {
 
   serviceTransferWatchdog();
 
+  FtpJobScope job;
   const bool useFtps = gConfig.ftpsEnabled && (FTP_BACKUP_FORCE_PLAIN_FTP_DIAG == 0);
   const bool reconnectPerFile = useFtps && (FTP_BACKUP_FTPS_RECONNECT_PER_FILE_DIAG != 0);
   FtpSession session;
@@ -8285,16 +8918,11 @@ static FtpResult performFtpBackupDetailed() {
     // a soft warning by the caller, so subsequent STORs into the dir succeed.
     char remoteBaseDir[128];
     buildRemoteBaseDir(remoteBaseDir, sizeof(remoteBaseDir));
-    if (useFtps) {
-      if (!gFtpsClient.mkd(remoteBaseDir, err, sizeof(err))) {
-        Serial.print(F("FTP backup: MKD warning (non-fatal): "));
-        Serial.println(err);
-      }
-    } else {
-      if (!ftpMakeDir(session, remoteBaseDir, err, sizeof(err))) {
-        Serial.print(F("FTP backup: MKD warning (non-fatal): "));
-        Serial.println(err);
-      }
+    // Level by level (ftpMakeDirs()): on a server that never had this path, one MKD for all
+    // of it was refused, and every file after it.
+    if (!ftpMakeDirs(session, useFtps, remoteBaseDir, err, sizeof(err))) {
+      Serial.print(F("FTP backup: MKD warning (non-fatal): "));
+      Serial.println(err);
     }
   }
 
@@ -8330,10 +8958,10 @@ static FtpResult performFtpBackupDetailed() {
     serviceTransferWatchdog();
 
     const BackupFileEntry &entry = kBackupFiles[i];
-    static char contents[FTP_MAX_FILE_BYTES + 1];
+    char *const contents = gFtpFileBuffer;  // the shared transfer buffer
     size_t len = 0;
     bool readFailed = false;
-    if (!readFileToBuffer(entry.localPath, contents, sizeof(contents), len, readFailed)) {
+    if (!readFileToBuffer(entry.localPath, contents, FTP_MAX_FILE_BYTES + 1, len, readFailed)) {
       // Log every skip so we can see why a backup produced no STORs.
       // Common causes: file absent on /fs, larger than buffer, or FS error.
       Serial.print(readFailed ? F("FTP backup skip (read failed): ") : F("FTP backup skip (not there, or too big): "));
@@ -8379,9 +9007,9 @@ static FtpResult performFtpBackupDetailed() {
     while (attempts < FTP_BACKUP_PER_FILE_MAX_ATTEMPTS) {
       attempts++;
       err[0] = '\0';
-      stored = useFtps
-                 ? ftpsStoreBuffer(remotePath, (const uint8_t *)contents, len, err, sizeof(err))
-                 : ftpStoreBuffer(session, remotePath, (const uint8_t *)contents, len, err, sizeof(err));
+      // To "<name>.part", and from there onto the name once the server holds all of it
+      // (ftpUploadFile()). The library's last error, read below, is that of the last step made.
+      stored = ftpUploadFile(session, useFtps, remotePath, (const uint8_t *)contents, len, err, sizeof(err));
 
       FtpsError lastErr = gFtpsClient.lastError();
       int lastNsapi = gFtpsClient.lastNsapiError();
@@ -8434,11 +9062,17 @@ static FtpResult performFtpBackupDetailed() {
     // stacks: if reconnect-per-file mode is active, reconnect and verify SIZE.
     if (!stored && reconnectPerFile && useFtps && len > 0 &&
         ftpsSessionLikelyDead(gFtpsClient.lastError())) {
+      // The upload went to "<name>.part": the new session asks about that, and only an upload
+      // that the server holds in full is put in place.
       char verifyErr[128] = {0};
+      char partPath[FTP_REMOTE_PATH_MAX + 1];
       size_t remoteBytes = 0;
-      if (ftpsConnectAndLogin(verifyErr, sizeof(verifyErr)) &&
-          gFtpsClient.size(remotePath, remoteBytes, verifyErr, sizeof(verifyErr)) &&
-          remoteBytes == len) {
+      if (ftpUploadPartPath(remotePath, partPath, sizeof(partPath)) &&
+          ftpsConnectAndLogin(verifyErr, sizeof(verifyErr)) &&
+          ftpRemoteSize(session, useFtps, partPath, remoteBytes) == FTP_SIZE_KNOWN &&
+          remoteBytes == len &&
+          ftpPutUploadInPlace(session, useFtps, remotePath, (const uint8_t *)contents, len,
+                              verifyErr, sizeof(verifyErr))) {
         stored = true;
         Serial.print(F("FTP backup verified via SIZE after reset: "));
         Serial.println(remotePath);
@@ -8507,21 +9141,31 @@ static FtpResult performFtpBackupDetailed() {
           // bad file does not trip the abort threshold.
           consecutiveFailFiles = 0;
         }
+      } else if (!session.ctrl.connected()) {
+        // Plain FTP: a reply was lost and the session ended with it (ftpSendCommand()). No file
+        // after this one could be stored.
+        abortRemainingTransfers = true;
+        if (result.errorMessage[0] == '\0') {
+          strlcpy(result.errorMessage,
+                  "FTP control connection lost; aborted remaining uploads",
+                  sizeof(result.errorMessage));
+        }
       }
     }
   }
 
-  // Also back up per-client cached configs (manifest + per-uid JSON)
-  uint8_t clientUploaded = 0;
+  // Also back up per-client cached configs (manifest + per-uid JSON). What was stored is
+  // counted, and what was not is counted and named, in result (ftpBackupClientConfigs()).
   if (!abortRemainingTransfers && reconnectPerFile) {
     // Keep this diagnostic mode scoped to baseline file uploads only. Client
     // snapshots can involve many transfers and would reintroduce mixed behavior.
     Serial.println(F("FTP backup: client snapshot uploads skipped (diag reconnect mode)"));
-  } else if (!abortRemainingTransfers &&
-      ftpBackupClientConfigs(session, useFtps, err, sizeof(err), clientUploaded)) {
-    result.filesProcessed += clientUploaded;
-  } else if (!abortRemainingTransfers && err[0] != '\0' && result.errorMessage[0] == '\0') {
-    strlcpy(result.errorMessage, err, sizeof(result.errorMessage));
+  } else if (!abortRemainingTransfers) {
+    err[0] = '\0';
+    if (!ftpBackupClientConfigs(session, useFtps, err, sizeof(err), result) && err[0] != '\0' &&
+        result.errorMessage[0] == '\0') {
+      strlcpy(result.errorMessage, err, sizeof(result.errorMessage));
+    }
   }
 
   if (useFtps && !reconnectPerFile) {
@@ -8579,6 +9223,7 @@ static FtpResult performFtpRestoreDetailed() {
 
   serviceTransferWatchdog();
 
+  FtpJobScope job;
   const bool useFtps = gConfig.ftpsEnabled;
   FtpSession session;
   char err[128];
@@ -8593,17 +9238,33 @@ static FtpResult performFtpRestoreDetailed() {
     serviceTransferWatchdog();
 
     const BackupFileEntry &entry = kBackupFiles[i];
-    char contents[2048];
+    // The shared transfer buffer, as large as a file of the backup can be. This function's own
+    // took 2,047 bytes: a larger file was backed up and passed over here.
+    char *const contents = gFtpFileBuffer;
     size_t len = 0;
 
     char remotePath[192];
     buildRemotePath(remotePath, sizeof(remotePath), entry.remoteName);
-    bool retrieved = useFtps
-                       ? ftpsRetrieveBuffer(remotePath, contents, sizeof(contents), len, err, sizeof(err))
-                       : ftpRetrieveBuffer(session, remotePath, contents, sizeof(contents), len, err, sizeof(err));
+    // The local file is written over only by a file that came whole (ftpDownloadFile()) and is
+    // not what a cut upload left under the file's name (ftpRestoredFileUsable()).
+    err[0] = '\0';
+    bool retrieved = ftpDownloadFile(session, useFtps, remotePath, contents, sizeof(gFtpFileBuffer), len,
+                                     err, sizeof(err)) == FTP_DOWNLOAD_OK;
+    if (retrieved) {
+      char why[48];
+      if (!ftpRestoredFileUsable(entry.remoteName, contents, len, why, sizeof(why))) {
+        retrieved = false;
+        strlcpy(err, why, sizeof(err));
+      }
+    }
     if (!retrieved) {
       result.filesFailed++;
       result.addFailedFile(entry.remoteName);
+      Serial.print(F("FTP restore: not taken: "));
+      Serial.print(entry.remoteName);
+      Serial.print(F(" ("));
+      Serial.print(err);
+      Serial.println(F(")"));
       continue;
     }
 
@@ -9101,8 +9762,23 @@ static bool archiveMonthToFtp(uint16_t year, uint8_t month) {
   // Serialize to buffer
   String jsonOut;
   serializeJson(doc, jsonOut);
+  // A text that is not whole (no memory for all of it) is not stored: it could not be read back,
+  // and the month would count as archived.
+  if (jsonOut.length() == 0 || jsonOut.length() != measureJson(doc)) {
+    Serial.println(F("FTP archive not stored: no memory for the month's whole text"));
+    return false;
+  }
+  if (jsonOut.length() > FTP_MAX_FILE_BYTES) {
+    // Stored all the same, as the month's record. loadArchivedMonth() cannot take it back.
+    char note[128];
+    snprintf(note, sizeof(note), "Month archive %04u%02u is %lu bytes: stored, too large to load back (max %lu)",
+             (unsigned)year, (unsigned)month, (unsigned long)jsonOut.length(), (unsigned long)FTP_MAX_FILE_BYTES);
+    Serial.println(note);
+    addServerSerialLog(note, "warn", "archive");
+  }
   
   // Upload to FTP
+  FtpJobScope job;
   const bool useFtps = gConfig.ftpsEnabled;
   FtpSession session;
   char err[128];
@@ -9119,41 +9795,34 @@ static bool archiveMonthToFtp(uint16_t year, uint8_t month) {
   snprintf(remotePath, sizeof(remotePath), "%s/history/%04d%02d_history.json", 
            gConfig.ftpPath, year, month);
 
-  // Ensure parent directory exists. MKD on an existing dir returns 550 which
-  // ftpMakeDir/gFtpsClient.mkd both report; we treat that as non-fatal so
+  // Ensure parent directory exists, level by level (ftpMakeDirs()). MKD on an existing dir
+  // returns 550 which ftpMakeDir/gFtpsClient.mkd both report; we treat that as non-fatal so
   // subsequent runs (after the first successful MKD) continue uploading.
   {
     char historyDir[192];
     snprintf(historyDir, sizeof(historyDir), "%s/history", gConfig.ftpPath);
     char mkdErr[128];
     mkdErr[0] = '\0';
-    bool mkdOk = useFtps
-        ? gFtpsClient.mkd(historyDir, mkdErr, sizeof(mkdErr))
-        : ftpMakeDir(session, historyDir, mkdErr, sizeof(mkdErr));
-    if (!mkdOk) {
+    if (!ftpMakeDirs(session, useFtps, historyDir, mkdErr, sizeof(mkdErr))) {
       Serial.print(F("FTP archive: MKD history warning (non-fatal): "));
       Serial.println(mkdErr);
     }
   }
 
-  bool stored = useFtps
-                  ? ftpsStoreBuffer(remotePath, (const uint8_t *)jsonOut.c_str(), jsonOut.length(), err, sizeof(err))
-                  : ftpStoreBuffer(session, remotePath, (const uint8_t *)jsonOut.c_str(), jsonOut.length(), err, sizeof(err));
-  if (!stored) {
-    Serial.print(F("FTP store failed: "));
-    Serial.println(err);
-    if (useFtps) {
-      ftpsQuit();
-    } else {
-      ftpQuit(session);
-    }
-    return false;
-  }
-  
+  // Through a temporary name (ftpUploadFile()): an archive that is cut on its way does not take
+  // the month's name, and the month does not count as archived.
+  const bool stored = ftpUploadFile(session, useFtps, remotePath, (const uint8_t *)jsonOut.c_str(),
+                                    jsonOut.length(), err, sizeof(err));
   if (useFtps) {
     ftpsQuit();
   } else {
     ftpQuit(session);
+  }
+  job.end();
+  if (!stored) {
+    Serial.print(F("FTP store failed: "));
+    Serial.println(err);
+    return false;
   }
   
   gHistorySettings.lastFtpSyncEpoch = gLastSyncedEpoch > 0.0 ? gLastSyncedEpoch : 0.0;
@@ -9171,6 +9840,7 @@ static bool loadArchivedMonth(uint16_t year, uint8_t month, JsonDocument &doc) {
     return false;
   }
   
+  FtpJobScope job;
   const bool useFtps = gConfig.ftpsEnabled;
   FtpSession session;
   char err[128];
@@ -9184,25 +9854,23 @@ static bool loadArchivedMonth(uint16_t year, uint8_t month, JsonDocument &doc) {
   snprintf(remotePath, sizeof(remotePath), "%s/history/%04d%02d_history.json", 
            gConfig.ftpPath, year, month);
   
-  // Use static buffer to avoid 16KB stack allocation (Mbed OS stack is only 4-8KB)
-  static char buffer[16384];
+  // The shared transfer buffer: a month's file of up to FTP_MAX_FILE_BYTES is loaded back.
+  // This function's own buffer took 16,383 bytes, so a larger month was stored and could
+  // never be shown. All of the file, or none of it (ftpDownloadFile()).
+  char *const buffer = gFtpFileBuffer;
   size_t len = 0;
-  bool retrieved = useFtps
-                     ? ftpsRetrieveBuffer(remotePath, buffer, sizeof(buffer), len, err, sizeof(err))
-                     : ftpRetrieveBuffer(session, remotePath, buffer, sizeof(buffer), len, err, sizeof(err));
-  if (!retrieved) {
-    if (useFtps) {
-      ftpsQuit();
-    } else {
-      ftpQuit(session);
-    }
-    return false;
-  }
-  
+  const bool retrieved = ftpDownloadFile(session, useFtps, remotePath, buffer, sizeof(gFtpFileBuffer), len,
+                                         err, sizeof(err)) == FTP_DOWNLOAD_OK;
   if (useFtps) {
     ftpsQuit();
   } else {
     ftpQuit(session);
+  }
+  job.end();
+  if (!retrieved) {
+    Serial.print(F("FTP archive load failed: "));
+    Serial.println(err);
+    return false;
   }
   
   // Parse JSON
@@ -13078,6 +13746,7 @@ static void handleFtpTestPost(EthernetClient &client, const String &body) {
   // Free LWIP LISTEN PCB so FTPS data sockets have headroom (Opta pool=4).
   // Mirrors what /api/ftp-backup does for the same reason.
   gWebServer.end();
+  FtpJobScope job;  // the watchdog's guard (the listener is closed already)
 
   const bool useFtps = gConfig.ftpsEnabled;
 
@@ -13131,9 +13800,7 @@ static void handleFtpTestPost(EthernetClient &client, const String &body) {
     char mkdErrBuf[160];
     mkdErrBuf[0] = '\0';
     t = millis();
-    bool mkdOk = useFtps
-        ? gFtpsClient.mkd(remoteBaseDir, mkdErrBuf, sizeof(mkdErrBuf))
-        : ftpMakeDir(session, remoteBaseDir, mkdErrBuf, sizeof(mkdErrBuf));
+    bool mkdOk = ftpMakeDirs(session, useFtps, remoteBaseDir, mkdErrBuf, sizeof(mkdErrBuf));
     serviceTransferWatchdog();
     JsonObject st = steps.add<JsonObject>();
     st["step"] = "mkdir";
@@ -13145,16 +13812,15 @@ static void handleFtpTestPost(EthernetClient &client, const String &body) {
     }
   }
 
-  // ---- Step 2: upload (STOR) ----
+  // ---- Step 2: upload (STOR to a temporary name, SIZE, rename: as a backup stores a file) ----
   bool stored = false;
   if (connected) {
     setFtpBackupStage("test-upload");
     serviceTransferWatchdog();
     errBuf[0] = '\0';
     t = millis();
-    stored = useFtps
-        ? ftpsStoreBuffer(remotePath, (const uint8_t *)payload, (size_t)payloadLen, errBuf, sizeof(errBuf))
-        : ftpStoreBuffer(session, remotePath, (const uint8_t *)payload, (size_t)payloadLen, errBuf, sizeof(errBuf));
+    stored = ftpUploadFile(session, useFtps, remotePath, (const uint8_t *)payload, (size_t)payloadLen,
+                           errBuf, sizeof(errBuf));
     serviceTransferWatchdog();
     JsonObject st = steps.add<JsonObject>();
     st["step"] = "upload";
@@ -13164,7 +13830,7 @@ static void handleFtpTestPost(EthernetClient &client, const String &body) {
     if (!stored && errBuf[0]) st["error"] = errBuf;
   }
 
-  // ---- Step 3: download (RETR) ----
+  // ---- Step 3: download (RETR, then SIZE: as a restore fetches a file) ----
   bool retrieved = false;
   char readBack[256];
   size_t readBackLen = 0;
@@ -13173,9 +13839,8 @@ static void handleFtpTestPost(EthernetClient &client, const String &body) {
     serviceTransferWatchdog();
     errBuf[0] = '\0';
     t = millis();
-    retrieved = useFtps
-        ? ftpsRetrieveBuffer(remotePath, readBack, sizeof(readBack), readBackLen, errBuf, sizeof(errBuf))
-        : ftpRetrieveBuffer(session, remotePath, readBack, sizeof(readBack), readBackLen, errBuf, sizeof(errBuf));
+    retrieved = ftpDownloadFile(session, useFtps, remotePath, readBack, sizeof(readBack), readBackLen,
+                                errBuf, sizeof(errBuf)) == FTP_DOWNLOAD_OK;
     serviceTransferWatchdog();
     JsonObject st = steps.add<JsonObject>();
     st["step"] = "download";
@@ -13210,6 +13875,7 @@ static void handleFtpTestPost(EthernetClient &client, const String &body) {
   }
   serviceTransferWatchdog();
 
+  job.end();
   gWebServer.begin();
   gBackupInProgress = false;
   gFtpBackupCriticalPathActive = false;
@@ -13291,6 +13957,7 @@ static void handleFtpDiscoverFingerprintPost(EthernetClient &client, const Strin
   ftpsTraceReset();
   serviceTransferWatchdog();
   gWebServer.end();   // free a LISTEN PCB so the data socket has headroom
+  FtpJobScope job;    // the watchdog's guard (the listener is closed already)
 
   NetworkInterface *network = Ethernet.getNetwork();
   char fingerprintBuf[80];
@@ -13315,6 +13982,7 @@ static void handleFtpDiscoverFingerprintPost(EthernetClient &client, const Strin
     serviceTransferWatchdog();
   }
 
+  job.end();
   gWebServer.begin();
   gBackupInProgress = false;
   gFtpBackupCriticalPathActive = false;
@@ -20493,6 +21161,7 @@ static bool archiveClientToFtp(const char *clientUid) {
     snprintf(remotePath, sizeof(remotePath), "%s/%s/archived_clients/%s_%s-%s_%s.json",
              base, uid, safeSite, startYM, endYM, uidSuffix);
 
+    FtpJobScope job;
     const bool useFtps = gConfig.ftpsEnabled;
     FtpSession session;
     char err[128];
@@ -20504,41 +21173,26 @@ static bool archiveClientToFtp(const char *clientUid) {
       return false;
     }
 
-    // Ensure {ftpPath}/{uid}/archived_clients/ exists. The per-server
-    // {ftpPath}/{uid} directory should already exist (created by the regular
-    // backup), but MKD on it is idempotent (550 = exists = non-fatal) so we
-    // still issue it for robustness in case archive runs before any backup.
+    // Ensure {ftpPath}/{uid}/archived_clients/ exists, level by level (ftpMakeDirs()). The
+    // per-server {ftpPath}/{uid} directory is one of the levels: the regular backup makes it,
+    // and an archive can run before any backup did. MKD is idempotent (550 = exists =
+    // non-fatal).
     {
-      char serverDir[192];
-      snprintf(serverDir, sizeof(serverDir), "%s/%s", base, uid);
       char archDir[224];
       snprintf(archDir, sizeof(archDir), "%s/%s/archived_clients", base, uid);
       char mkdErr[128];
       mkdErr[0] = '\0';
-      bool mkdParent = useFtps
-          ? gFtpsClient.mkd(serverDir, mkdErr, sizeof(mkdErr))
-          : ftpMakeDir(session, serverDir, mkdErr, sizeof(mkdErr));
-      if (!mkdParent) {
-        Serial.print(F("FTP archive: MKD parent warning (non-fatal): "));
-        Serial.println(mkdErr);
-      }
-      mkdErr[0] = '\0';
-      bool mkdSub = useFtps
-          ? gFtpsClient.mkd(archDir, mkdErr, sizeof(mkdErr))
-          : ftpMakeDir(session, archDir, mkdErr, sizeof(mkdErr));
-      if (!mkdSub) {
+      if (!ftpMakeDirs(session, useFtps, archDir, mkdErr, sizeof(mkdErr))) {
         Serial.print(F("FTP archive: MKD archived_clients warning (non-fatal): "));
         Serial.println(mkdErr);
       }
     }
 
-    ok = useFtps
-           ? ftpsStoreBuffer(remotePath,
-                             (const uint8_t *)jsonOut.c_str(), jsonOut.length(),
-                             err, sizeof(err))
-           : ftpStoreBuffer(session, remotePath,
-                            (const uint8_t *)jsonOut.c_str(), jsonOut.length(),
-                            err, sizeof(err));
+    // Through a temporary name (ftpUploadFile()): only an archive the server holds in full is
+    // listed in the manifest below.
+    ok = ftpUploadFile(session, useFtps, remotePath,
+                       (const uint8_t *)jsonOut.c_str(), jsonOut.length(),
+                       err, sizeof(err));
     if (useFtps) {
       ftpsQuit();
     } else {
@@ -21860,6 +22514,7 @@ static void handleArchivedClients(EthernetClient &client, const String &query) {
     // Use FTPS when configured, plain FTP otherwise — must match the protocol
     // used by archiveClientToFtp() that wrote the file. Some FTPS-only servers
     // refuse plain-FTP retrieval entirely, so the protocols must be paired.
+    FtpJobScope job;
     const bool useFtps = gConfig.ftpsEnabled;
     FtpSession session;
     char err[128];
@@ -21867,21 +22522,23 @@ static void handleArchivedClients(EthernetClient &client, const String &query) {
         ? ftpsConnectAndLogin(err, sizeof(err))
         : ftpConnectAndLogin(session, err, sizeof(err));
     if (!connected) {
+      job.end();
       respondStatus(client, 502, F("FTP connection failed"));
       return;
     }
 
-    // Archive files may be up to ~8KB; use a stack buffer
-    char buf[8192];
+    // The shared transfer buffer: an archive of up to FTP_MAX_FILE_BYTES, and no 8 KB on the
+    // stack. All of the file, or none of it (ftpDownloadFile()).
+    char *const buf = gFtpFileBuffer;
     size_t bufLen = 0;
-    bool ok = useFtps
-        ? ftpsRetrieveBuffer(fileParam.c_str(), buf, sizeof(buf), bufLen, err, sizeof(err))
-        : ftpRetrieveBuffer(session, fileParam.c_str(), buf, sizeof(buf), bufLen, err, sizeof(err));
+    const bool ok = ftpDownloadFile(session, useFtps, fileParam.c_str(), buf, sizeof(gFtpFileBuffer), bufLen,
+                                    err, sizeof(err)) == FTP_DOWNLOAD_OK;
     if (useFtps) {
       ftpsQuit();
     } else {
       ftpQuit(session);
     }
+    job.end();
 
     if (!ok || bufLen == 0) {
       respondStatus(client, 404, F("Archive not found on FTP"));
