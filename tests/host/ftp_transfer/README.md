@@ -53,8 +53,9 @@ This suite tests the code that now does it:
 - **`performFtpRestoreDetailed()`, `ftpRestoreClientConfigs()`**: only a file that came whole and
   is usable replaces the local one, the largest file of a backup comes back, a list of clients
   that came short leaves the cache as it is, and a client's configuration that is cut, has a line
-  break, a tab or another control character in it (`ftpIsOneLineField()`), or is longer than a
-  snapshot holds does not take a line of the cache.
+  break or a tab in it (`ftpIsOneLineField()`), or is longer than a snapshot holds does not take
+  a line of the cache. What the server itself writes for a configuration has neither, whatever a
+  text in it holds, and is taken.
 - **`ftpJobBegin()`, `ftpJobEnd()`, `serviceTransferWatchdog()`, `ftpGuardTick()`** and the rest of
   the guard: while an FTP job runs the web server's listener is closed and a ticker kicks the
   watchdog, `FTP_GUARD_KICKS` times at most after the sketch's own last kick. A connect that is

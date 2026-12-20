@@ -1654,11 +1654,34 @@ static void testOneLineField() {
   CHECK(!ftpIsOneLineField("{\"site\":\t\"North\"}"));
   CHECK(!ftpIsOneLineField("{\"site\":\"North\"}\n"));
   CHECK(!ftpIsOneLineField("\r{}"));
-  for (int c = 1; c < 0x20; ++c) {
-    const char text[4] = {'{', (char)c, '}', '\0'};
-    CHECK(!ftpIsOneLineField(text));
-  }
   CHECK(ftpIsOneLineField("{ }"));
+  // The tab and the two line ends, wherever they stand, and no other character. What else is
+  // below 0x20 the server writes into a text as it is (below), and a line of the cache holds it.
+  for (int c = 1; c < 0x100; ++c) {
+    const bool breaks = c == '\t' || c == '\n' || c == '\r';
+    const char within[4] = {'{', (char)c, '}', '\0'};
+    const char first[3] = {(char)c, '}', '\0'};
+    const char last[3] = {'{', (char)c, '\0'};
+    CHECK(ftpIsOneLineField(within) == !breaks);
+    CHECK(ftpIsOneLineField(first) == !breaks);
+    CHECK(ftpIsOneLineField(last) == !breaks);
+  }
+  // What the server writes for a configuration is such a field, and one whole JSON text,
+  // whatever a text in it holds: a restore takes back what a backup stored. (serializeJson()
+  // is what writes a configuration, in dispatchClientConfig().)
+  for (int c = 1; c < 0x100; ++c) {
+    const char held[4] = {'a', (char)c, 'b', '\0'};
+    JsonDocument doc;
+    doc["site"] = std::string(held);
+    doc["monitors"].to<JsonArray>().add(std::string(held));
+    std::string text;
+    serializeJson(doc, text);
+    CHECK(text.size() >= 30);
+    CHECK(ftpIsOneLineField(text.c_str()));
+    CHECK(ftpIsWholeJson(text.data(), text.size()));
+    JsonDocument back;
+    CHECK(deserializeJson(back, text) == DeserializationError::Ok && std::string(back["site"] | "") == held);
+  }
 }
 
 static void testRestoredFileUsable() {
@@ -3011,18 +3034,21 @@ static void testClientConfigRestore() {
       // config up to the first tab: a file with one between two of its values is JSON all the
       // same, and takes no line (it used to, and came back cut). A tab that is written out in a
       // text ("\t", as the server writes it) is none, and one at the file's end is a blank that
-      // is dropped. Any other character that ends or breaks a line counts as the tab does.
+      // is dropped. Another control character in a text is the text's own, as the server writes
+      // it too. A carriage return between two values is a line end, and counts as the tab does.
       Serial.printed.clear();
+      const std::string ownText = "{\"site\":\"So\\tu\x1bth\"}";
       server.files[kBase + "/clients/dev:111.json"] = "{\"site\":\t\"North\",\"monitors\":[]}";
-      server.files[kBase + "/clients/dev:222.json"] = "{\"site\":\"So\\tuth\"}\t\r\n";
-      server.files[kBase + "/clients/dev:333.json"] = "{\"site\":\"West\",\f\"monitors\":[]}";
+      server.files[kBase + "/clients/dev:222.json"] = ownText + "\t\r\n";
+      server.files[kBase + "/clients/dev:333.json"] = "{\"site\":\"West\",\r\"monitors\":[]}";
       CHECK(ftpIsWholeJson(server.files[kBase + "/clients/dev:111.json"].data(), 31));  // what the JSON check lets by
+      CHECK(ftpIsWholeJson(server.files[kBase + "/clients/dev:333.json"].data(), 30));
       CHECK(ftpRestoreClientConfigs(session, useFtps, err, sizeof(err), restored) && restored == 1);
-      CHECK(localFiles[kCachePath] == std::string(line) + "dev:222\t{\"site\":\"So\\tuth\"}\n");
+      CHECK(localFiles[kCachePath] == std::string(line) + "dev:222\t" + ownText + "\n");
       CHECK(printed("FTP restore: client config not retrieved, local copy kept: dev:111"));
       CHECK(printed("FTP restore: client config not retrieved: dev:333"));
       // Read back as the cache is read, the config that was taken is the server's, whole.
-      CHECK(cachedConfigOf(localFiles[kCachePath], "dev:222") == "{\"site\":\"So\\tuth\"}");
+      CHECK(cachedConfigOf(localFiles[kCachePath], "dev:222") == ownText);
       CHECK(cachedConfigOf(localFiles[kCachePath], "dev:111") == "{\"site\":\"North\",\"held\":true}");
       CHECK(cachedConfigOf(localFiles[kCachePath], "dev:333") == "(no line)");
       logout(useFtps, session);

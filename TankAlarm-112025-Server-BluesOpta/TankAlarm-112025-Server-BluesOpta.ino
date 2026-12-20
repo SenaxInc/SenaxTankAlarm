@@ -8342,11 +8342,14 @@ static bool ftpIsWholeJson(const char *text, size_t len) {
   return true;
 }
 
-// true when text can stand as one field of a line: no tab, no line end, no other control
-// character. (A JSON text as the server writes it holds none: inside a string they are escaped.)
+// true when text can stand as one field of a line of the client configuration cache: no tab,
+// which parts the fields of a line, and no line end. A configuration as the server writes it
+// has neither: serializeJson() puts no blank between two values, and writes a tab or a line end
+// inside a text as \t, \n or \r. (Another control character inside a text it writes as it is,
+// and a line of the cache holds it as it is: such a configuration is one field.)
 static bool ftpIsOneLineField(const char *text) {
-  for (const unsigned char *p = (const unsigned char *)text; *p != 0; ++p) {
-    if (*p < 0x20) {
+  for (const char *p = text; *p != '\0'; ++p) {
+    if (*p == '\t' || *p == '\n' || *p == '\r') {
       return false;
     }
   }
