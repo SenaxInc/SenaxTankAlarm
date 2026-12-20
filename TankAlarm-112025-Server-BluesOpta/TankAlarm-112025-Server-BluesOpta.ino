@@ -278,8 +278,8 @@
 // On a server that does not rename onto a file that is there, the file of the last upload has
 // its name with this at its end for the time of two commands, while the new one takes the name
 // (ftpPutUploadInPlace()). A file left under such a name is the older copy: nothing reads it,
-// and an upload of the file that has to move the old file aside removes it first. No longer
-// than the suffix above.
+// and an upload of the file that has to move the old file aside removes it first, once the
+// server has said that the name holds a file. No longer than the suffix above.
 #ifndef FTP_UPLOAD_PREV_SUFFIX
 #define FTP_UPLOAD_PREV_SUFFIX ".prev"
 #endif
@@ -8127,8 +8127,9 @@ static bool ftpUploadPartPath(const char *remotePath, char *out, size_t outSize)
 //    code): a server that renames nothing refuses the old file's rename as well, and nothing of
 //    it has changed then.
 //  - An older copy that is left under ".prev" (an upload lost its connection before it removed
-//    it) is in the way of that rename. It is removed for one more try, while the name holds a
-//    file.
+//    it) is in the way of that rename. It is removed for one more try, and only after the server
+//    has told the size of the file under the name: with the name free, that copy is the one copy
+//    of the old file. A server that tells no size keeps it, and gets the file the old way.
 //  - Where the new file's rename is refused with the name free, the old file gets its name back.
 //  - A server that renames nothing (an account without that right) gets the file the old way,
 //    straight onto its name, and is asked for its size after that. Such a server is no worse off
@@ -8171,16 +8172,14 @@ static bool ftpPutUploadInPlace(FtpSession &session, bool useFtps, const char *r
   bool aside = ftpRemoteRename(session, useFtps, remotePath, prevPath, sideErr, sizeof(sideErr));
   if (!aside && !ftpRemoteSessionLost(session, useFtps)) {
     // What an earlier upload left under the side name can be in the way of that: an older copy,
-    // which is removed for one more try. Only while the name holds a file, though: after an
-    // upload that lost its connection between the two renames, the side name has the one copy of
-    // the old file. A server that tells sizes is asked. One that does not is taken to have
-    // refused the first rename for the file that has the name. (Either way the server holds all
-    // of the new file under ".part" by now.)
-    bool nameHeld = true;
-    if (said == FTP_SIZE_KNOWN) {
-      size_t unused = 0;
-      nameHeld = ftpRemoteSize(session, useFtps, remotePath, unused) == FTP_SIZE_KNOWN;
-    }
+    // which is removed for one more try. Only after the server has said that the name holds a
+    // file, though: after an upload that lost its connection between the two renames the name is
+    // free, and the side name has the one copy of the old file. So the server is asked for the
+    // size of the file under the name. Where it tells none (no file there, or a server that
+    // tells no size) nothing is removed: two refused renames do not say which of the names holds
+    // a file, and the upload goes straight onto the name, below.
+    size_t unused = 0;
+    const bool nameHeld = ftpRemoteSize(session, useFtps, remotePath, unused) == FTP_SIZE_KNOWN;
     if (nameHeld && ftpRemoteDelete(session, useFtps, prevPath)) {
       aside = ftpRemoteRename(session, useFtps, remotePath, prevPath, sideErr, sizeof(sideErr));
     }
@@ -8342,14 +8341,16 @@ static bool ftpIsWholeJson(const char *text, size_t len) {
   return true;
 }
 
-// true when text can stand as one field of a line of the client configuration cache: no tab,
-// which parts the fields of a line, and no line end. A configuration as the server writes it
-// has neither: serializeJson() puts no blank between two values, and writes a tab or a line end
-// inside a text as \t, \n or \r. (Another control character inside a text it writes as it is,
-// and a line of the cache holds it as it is: such a configuration is one field.)
-static bool ftpIsOneLineField(const char *text) {
-  for (const char *p = text; *p != '\0'; ++p) {
-    if (*p == '\t' || *p == '\n' || *p == '\r') {
+// true when the len bytes of text can stand as one field of a line of the client configuration
+// cache: no tab, which parts the fields of a line, no line end, and no 0 byte, at which every
+// reader of a line takes the text to end. A configuration as the server writes it has none of
+// them: serializeJson() puts no blank between two values, and writes a tab or a line end inside
+// a text as \t, \n or \r, and a 0 byte as \u0000. (Another control character inside a text it
+// writes as it is, and a line of the cache holds it as it is: such a configuration is one
+// field.)
+static bool ftpIsOneLineField(const char *text, size_t len) {
+  for (size_t i = 0; i < len; ++i) {
+    if (text[i] == '\t' || text[i] == '\n' || text[i] == '\r' || text[i] == '\0') {
       return false;
     }
   }
@@ -8359,12 +8360,18 @@ static bool ftpIsOneLineField(const char *text) {
 // What a restore asks of a downloaded file before it writes it over the local one.
 //  - Not empty: an empty file is what a cut upload used to leave under the file's name, and a
 //    backup uploads no empty file.
+//  - No 0 byte in it: each file of the backup is text that this server wrote, which has none,
+//    and the loaders take a line, or all of the text, to end at such a byte.
 //  - A .json file is a whole JSON object or array.
 // The files of lines (.txt, .ndjson) have no end that could be told from their text. For those
 // the size the server told is the check (ftpDownloadFile()).
 static bool ftpRestoredFileUsable(const char *remoteName, const char *data, size_t len, char *why, size_t whySize) {
   if (len == 0) {
     snprintf(why, whySize, "empty on the server");
+    return false;
+  }
+  if (memchr(data, '\0', len) != nullptr) {
+    snprintf(why, whySize, "a 0 byte in the file");
     return false;
   }
   const size_t nameLen = strlen(remoteName);
@@ -8812,6 +8819,13 @@ static bool ftpRestoreClientConfigs(FtpSession &session, bool useFtps, char *err
     // Manifest not found; treat as optional and succeed silently.
     return true;
   }
+  // A 0 byte in the list ends it for the reader of its lines, below: the clients named behind
+  // that byte would drop out of the cache, which is rebuilt from the list, as with a list that
+  // came short. A backup writes no such byte, so the list is damaged, and the cache stays.
+  if (memchr(manifest, '\0', manifestLen) != nullptr) {
+    snprintf(error, errorSize, "The list of clients on the server is damaged");
+    return false;
+  }
 
   // Accumulate cache content into a String, then write atomically
   String cacheContent;
@@ -8875,20 +8889,23 @@ static bool ftpRestoreClientConfigs(FtpSession &session, bool useFtps, char *err
         serviceTransferWatchdog();
         if (ftpDownloadFile(session, useFtps, remotePath, cfg, sizeof(gFtpFileBuffer), cfgLen, error, errorSize) ==
             FTP_DOWNLOAD_OK) {
-            // Trim cfg
-            char *cStart = cfg;
-            while(*cStart && isspace(*cStart)) cStart++;
-            
-            char *cEnd = cfg + cfgLen - 1;
-            while(cEnd >= cStart && isspace(*cEnd)) *cEnd-- = 0;
-            
+            // Trim cfg: the blanks and line ends at its two ends. By the length that came and
+            // not up to a 0: a 0 byte in the file is a part of what the server holds.
+            size_t cFrom = 0;
+            size_t cTo = cfgLen;
+            while (cFrom < cTo && isspace((unsigned char)cfg[cFrom])) cFrom++;
+            while (cTo > cFrom && isspace((unsigned char)cfg[cTo - 1])) cTo--;
+            cfg[cTo] = 0;  // (within the buffer: the download left a 0 behind the text)
+            char *cStart = cfg + cFrom;
+
             // What takes a client's line in the cache is one whole JSON text that fits a
             // snapshot and stands on one line, as one of its fields. A file that an upload cut
             // on the server ends before its last bracket, one with a line break in it would be
-            // read back as two lines, and one with a tab in it would be read back up to that
-            // tab (readClientConfigSnapshots()).
-            const size_t cLen = strlen(cStart);
-            if (cLen > 0 && cLen < CLIENT_CONFIG_SNAPSHOT_PAYLOAD_MAX && ftpIsOneLineField(cStart) &&
+            // read back as two lines, one with a tab in it would be read back up to that tab
+            // (readClientConfigSnapshots()), and one with a 0 byte in it would be taken up to
+            // that byte, with what follows it never looked at.
+            const size_t cLen = cTo - cFrom;
+            if (cLen > 0 && cLen < CLIENT_CONFIG_SNAPSHOT_PAYLOAD_MAX && ftpIsOneLineField(cStart, cLen) &&
                 ftpIsWholeJson(cStart, cLen)) {
                 cacheContent += uid;
                 cacheContent += '\t';

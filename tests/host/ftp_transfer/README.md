@@ -32,13 +32,18 @@ This suite tests the code that now does it:
   is asked for its size after that, and the `.part` copy is deleted. What an earlier upload left
   is cleared away where it is in the way: a `.part` file on a server that takes no `STOR` onto a
   file that is there (the upload is then made once more), and an older `.prev` copy, that one only
-  while the name holds a file.
+  after the server has told the size of the file under the name. With the name free that copy is
+  the one copy of the old file (an upload lost its connection between its two renames), and two
+  refused renames do not say which it is: a server that tells no size keeps the copy and gets the
+  file straight onto the name.
 - **`ftpDownloadFile()`**: what a download brought is compared with the size the server tells.
   It answers whether all of the file came (`FTP_DOWNLOAD_OK`), nothing did (`FTP_DOWNLOAD_NONE`),
   or something came that is not known to be all of it (`FTP_DOWNLOAD_CUT`).
 - **`ftpRestoredFileUsable()`, `ftpIsWholeJson()`**: a restore does not take an empty file, nor a
-  `.json` file that is not one whole JSON object or array with nothing but blanks after it. (The
-  check looks for the text's end. It is no judge of every rule of JSON.)
+  file with a 0 byte in it (no file of the backup has one, and the loaders take a line, or all of
+  the text, to end at such a byte), nor a `.json` file that is not one whole JSON object or array
+  with nothing but blanks after it. (The check looks for the text's end. It is no judge of every
+  rule of JSON.)
 - **`ftpMakeDirs()`**: each level of a folder path is asked for in turn.
 - **`ftpSendCommand()`, `ftpStoreBuffer()`, `ftpRetrieveBuffer()`, `ftpConnectAndLogin()`** (plain
   FTP): a step that fails has either ended the session or left it with no reply owed, and a
@@ -52,10 +57,11 @@ This suite tests the code that now does it:
   when stored and counted and named when not, and nothing more tried after the connection is lost.
 - **`performFtpRestoreDetailed()`, `ftpRestoreClientConfigs()`**: only a file that came whole and
   is usable replaces the local one, the largest file of a backup comes back, a list of clients
-  that came short leaves the cache as it is, and a client's configuration that is cut, has a line
-  break or a tab in it (`ftpIsOneLineField()`), or is longer than a snapshot holds does not take
-  a line of the cache. What the server itself writes for a configuration has neither, whatever a
-  text in it holds, and is taken.
+  that came short, or has a 0 byte in it, leaves the cache as it is, and a client's configuration
+  that is cut, has a line break, a tab or a 0 byte in it (`ftpIsOneLineField()`, over all of what
+  came and not up to the first 0), or is longer than a snapshot holds does not take a line of the
+  cache. What the server itself writes for a configuration has none of them, whatever a text in
+  it holds, and is taken.
 - **`ftpJobBegin()`, `ftpJobEnd()`, `serviceTransferWatchdog()`, `ftpGuardTick()`** and the rest of
   the guard: while an FTP job runs the web server's listener is closed and a ticker kicks the
   watchdog, `FTP_GUARD_KICKS` times at most after the sketch's own last kick. A connect that is
@@ -106,7 +112,9 @@ success the new file, all of it; on failure what it held, or the new file, or, b
 renames on a server that does not rename onto a file, nothing, with the old file under `.prev` and
 all of the new one under `.part`. It checks that the file under the name was never asked to be
 deleted, that it was moved aside only after the server had refused the rename and while it held
-all of the new file, that an older `.prev` copy was removed only while the name held a file, that
+all of the new file, that an older `.prev` copy was asked to be removed only after the server had
+told the client that the name holds a file (on every kind of server, also one that tells no size),
+that with the name free the copy under `.prev` stayed as it was whatever became of the upload, that
 nothing but the rename touched the name on a server that renames, that the session is open and in
 step or ended, and that a lost reply was waited for once. Whether an upload ends well when nothing
 is lost is compared with the test's own account of what each kind of server lets be done. One more
