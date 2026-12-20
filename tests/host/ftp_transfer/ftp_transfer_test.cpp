@@ -214,6 +214,10 @@ static const char *const kFaultNames[] = {"none", "drop-before", "drop-after", "
 
 static unsigned long gNextPipeId = 1;
 
+// The longest command line that the sketch's plain FTP code has room for, without the line end
+// (FTP_COMMAND_LINE_BYTES less the 0; checked against the sketch's own figure further down).
+static const size_t kLongestCommandLine = 191;
+
 // One connection, as its client end sees it.
 struct Pipe {
   unsigned long id = 0;     // 0: none
@@ -261,9 +265,11 @@ struct FakeFtpServer {
   bool renames = true;          // RNFR is taken; else 550
   bool renamesOntoFile = true;  // RNTO onto a file that is there is done; else 550
   bool deletes = true;          // DELE is done; else 550
+  bool storsOntoFile = true;    // STOR onto a file that is there is taken; else 550 (ProFTPD, "AllowOverwrite off")
   std::string banner = "220 Service ready";
   std::string mkdExistsReply = "550 Create directory operation failed.";
   std::set<std::string> refusesStor;  // names it takes no upload for (550)
+  std::set<int> refusesRntoNameNo;    // which RNTO onto the watched name it refuses (1 is the next), free or not
 
   // Where it cannot be reached.
   bool reachable = true;              // a connect to it is answered
@@ -294,13 +300,14 @@ struct FakeFtpServer {
   std::string watchNew;
   std::vector<std::string> history;        // what the name held, change by change
   int storsOntoName = 0;                   // uploads taken straight onto the name
-  bool deletedName = false;                // the name's file was deleted
-  bool renameRefused = false;              // a rename was refused, and the client was told
-  bool deleSent = false;                   // DELE of the name was sent (it may not have arrived)
+  int rntosOntoName = 0;                   // RNTO onto the name that came
+  bool renameRefused = false;              // the rename of "<name>.part" onto the name was refused, and the client told
   bool deleAsked = false;                  // DELE of the name came
-  bool deleAskedWithoutWholePart = false;  // ...while "<name>.part" did not hold the new text
-  bool deleAskedBeforeRefusal = false;     // ...before any rename was refused
-  bool directStorBeforeRefusal = false;    // STOR of the name came before any rename was refused
+  bool asideAskedBeforeRefusal = false;    // RNFR of the name came before that refusal
+  bool movedAside = false;                 // the name's file was renamed to "<name>.prev"
+  bool asideWithoutWholePart = false;      // ...while "<name>.part" did not hold the new text
+  bool prevDeletedWithoutName = false;     // "<name>.prev" was deleted while the name held no file
+  bool directStorBeforeRefusal = false;    // STOR of the name came before that refusal
 
   // The session.
   Pipe ctrl;
@@ -443,21 +450,38 @@ struct FakeFtpServer {
       return "257 \"" + dir + "\" created";
     }
     if (verb == "RNFR") {
+      const bool ofPart = !watch.empty() && arg == watch + ".part";
+      if (!watch.empty() && arg == watch && !renameRefused) {
+        asideAskedBeforeRefusal = true;
+      }
       if (!renames) {
-        renameRefused = true;
+        if (ofPart) renameRefused = true;
         return "550 Permission denied";
       }
-      if (!files.count(arg)) return "550 No such file or directory";
+      if (!files.count(arg)) {
+        if (ofPart) renameRefused = true;
+        return "550 No such file or directory";
+      }
       renameFrom = arg;
       return "350 Ready for RNTO";
     }
     if (verb == "RNTO") {
       if (from.empty()) return "503 Bad sequence of commands";
+      const bool ontoName = !watch.empty() && arg == watch;
+      const bool ofPart = !watch.empty() && from == watch + ".part";
+      if (ontoName && refusesRntoNameNo.count(++rntosOntoName)) {
+        if (ofPart) renameRefused = true;
+        return "550 Rename failed";
+      }
       if (files.count(arg) && !renamesOntoFile) {
-        renameRefused = true;
+        if (ontoName && ofPart) renameRefused = true;
         return "550 Rename failed: the target exists";
       }
       if (!dirThere(parentOf(arg))) return "550 No such file or directory";
+      if (!watch.empty() && from == watch && arg == watch + ".prev") {
+        movedAside = true;
+        if (!partWhole()) asideWithoutWholePart = true;
+      }
       const std::string content = files[from];
       files.erase(from);
       files[arg] = content;
@@ -467,19 +491,19 @@ struct FakeFtpServer {
     if (verb == "DELE") {
       if (!watch.empty() && arg == watch) {
         deleAsked = true;
-        if (!partWhole()) deleAskedWithoutWholePart = true;
-        if (!renameRefused) deleAskedBeforeRefusal = true;
       }
       if (!deletes) return "550 Permission denied";
       if (!files.count(arg)) return "550 No such file or directory";
       files.erase(arg);
-      if (arg == watch) deletedName = true;
+      if (!watch.empty() && arg == watch + ".prev" && !files.count(watch)) {
+        prevDeletedWithoutName = true;
+      }
       changed();
       return "250 Deleted";
     }
     if (verb == "STOR") {
       if (!data.open || data.peerClosed) return "425 Use PASV first";
-      if (refusesStor.count(arg) || !dirThere(parentOf(arg))) {
+      if (refusesStor.count(arg) || !dirThere(parentOf(arg)) || (!storsOntoFile && files.count(arg))) {
         data.peerClosed = true;
         return "550 Permission denied";
       }
@@ -522,13 +546,10 @@ struct FakeFtpServer {
   }
 
   void handleLine(const std::string &line) {
-    if (line.size() > 159) {
+    if (line.size() > kLongestCommandLine) {
       longLine = true;
     }
     const Fault f = nextFault();
-    if (!watch.empty() && line == "DELE " + watch) {
-      deleSent = true;
-    }
     if (f == DROP_BEFORE) {
       log.push_back(line + " -> (not read)" + faultMark(f));
       drop();
@@ -536,9 +557,10 @@ struct FakeFtpServer {
     }
     afterReply.clear();
     quitting = false;
+    const bool refusedBefore = renameRefused;
     const std::string reply = execute(line);
-    if (reply[0] >= '4' && f != NO_FAULT && (line.compare(0, 4, "RNFR") == 0 || line.compare(0, 4, "RNTO") == 0)) {
-      renameRefused = false;  // refused, and the client was not told
+    if (f != NO_FAULT) {
+      renameRefused = refusedBefore;  // refused by this command, and the client was not told
     }
     log.push_back(line + " -> " + reply.substr(0, 3) + faultMark(f));
     deliver(f, reply);
@@ -1191,6 +1213,8 @@ static void ftpsTraceCallback(const char *) {}
 
 #include <ftp_transfer_lifted.inc>  // the sketch's variables and functions, made the same way
 
+static_assert(kLongestCommandLine == FTP_COMMAND_LINE_BYTES - 1, "the server's longest line is the sketch's");
+
 // ============================================================================
 // What the tests share
 // ============================================================================
@@ -1259,13 +1283,14 @@ static void logout(bool useFtps, FtpSession &session) {
   }
 }
 
-// The log of the server with the two names of an upload made short: P for "<name>.part", N for
-// the name. "STOR P 150|end 226|..."
+// The log of the server with the three names of an upload made short: P for "<name>.part", V for
+// "<name>.prev", N for the name. "STOR P 150|end 226|..."
 static std::string story(const std::string &name) {
   std::string out;
   for (size_t i = 0; i < server.log.size(); ++i) {
     std::string entry = server.log[i];
     replaceAll(entry, name + ".part", "P");
+    replaceAll(entry, name + ".prev", "V");
     replaceAll(entry, name, "N");
     replaceAll(entry, " -> ", " ");
     if (!out.empty()) {
@@ -1346,6 +1371,7 @@ static void testPlainSession() {
   const std::string text = "0123456789";
   CHECK(ftpStoreBuffer(session, "/b/a.txt", (const uint8_t *)text.data(), text.size(), err, sizeof(err)));
   CHECK(server.files["/b/a.txt"] == text);
+  CHECK(!ftpRemoteStoreNotTaken(session, false));
   char out[32];
   size_t outLen = 99;
   CHECK(ftpRetrieveBuffer(session, "/b/a.txt", out, 11, outLen, err, sizeof(err)));
@@ -1363,8 +1389,13 @@ static void testPlainSession() {
   CHECK(!ftpRetrieveBuffer(session, "/b/none.txt", out, sizeof(out), outLen, err, sizeof(err)));
   CHECK(strcmp(err, "RETR rejected") == 0 && plainInStep(session));
   CHECK(!ftpStoreBuffer(session, "/nowhere/a.txt", (const uint8_t *)text.data(), text.size(), err, sizeof(err)));
-  CHECK(strcmp(err, "STOR rejected") == 0 && plainInStep(session));
+  CHECK(strcmp(err, "STOR rejected: 550 Permission denied") == 0);  // with the server's words
+  CHECK(ftpRemoteStoreNotTaken(session, false));                    // refused, and the session goes on
+  CHECK(plainInStep(session));
   CHECK(server.files.count("/nowhere/a.txt") == 0);
+  // Nothing to store is no STOR, and no STOR that the server did not take.
+  CHECK(!ftpStoreBuffer(session, "/b/a.txt", (const uint8_t *)text.data(), 0, err, sizeof(err)));
+  CHECK(strcmp(err, "No data to upload") == 0 && !ftpRemoteStoreNotTaken(session, false));
 
   // A write that was short: the server's reply to what came is read all the same.
   server.arm(0, NO_FAULT);
@@ -1375,12 +1406,22 @@ static void testPlainSession() {
   CHECK(!ftpStoreBuffer(session, "/b/short.txt", (const uint8_t *)text.data(), text.size(), err, sizeof(err)));
   CHECK(strcmp(err, "Short write") == 0);
   CHECK(server.files["/b/short.txt"] == "0123");
+  CHECK(ftpRemoteStoreNotTaken(session, false));
   CHECK(session.ctrl.connected() && plainInStep(session));
   // The same where the server answers 226 for the part that came.
   server.arm(0, NO_FAULT);
   server.cutReply = 226;
   CHECK(!ftpStoreBuffer(session, "/b/short.txt", (const uint8_t *)text.data(), text.size(), err, sizeof(err)));
   CHECK(strcmp(err, "Short write") == 0 && session.ctrl.connected() && plainInStep(session));
+  CHECK(ftpRemoteStoreNotTaken(session, false));
+  // A file that came whole as far as the write tells, and the server says that it did not: the
+  // server may hold all of it, so this is not an upload that it did not take.
+  server.arm(0, NO_FAULT);
+  server.cutReply = 426;
+  server.cutShortWrite = false;
+  CHECK(!ftpStoreBuffer(session, "/b/short.txt", (const uint8_t *)text.data(), text.size(), err, sizeof(err)));
+  CHECK(strcmp(err, "STOR completion failed") == 0 && session.ctrl.connected() && plainInStep(session));
+  CHECK(!ftpRemoteStoreNotTaken(session, false));
   server.cutTransfer = 0;
 
   // The data connection is not answered: nothing is owed, the session goes on.
@@ -1389,6 +1430,7 @@ static void testPlainSession() {
   CHECK(!ftpStoreBuffer(session, "/b/a.txt", (const uint8_t *)"new", 3, err, sizeof(err)));
   CHECK(strcmp(err, "Data connect failed") == 0 && plainInStep(session));
   CHECK(server.files["/b/a.txt"] == text);
+  CHECK(!ftpRemoteStoreNotTaken(session, false));  // it tells nothing of the server's file
   server.refuseDataConnectNo = 0;
 
   // MKD: made, there already, and under a folder that is not there.
@@ -1421,6 +1463,24 @@ static void testPlainSession() {
   server.arm(3, SILENT);  // PASV, STOR's 150, and the reply at the transfer's end
   CHECK(!ftpStoreBuffer(session, "/b/a.txt", (const uint8_t *)"new text", 8, err, sizeof(err)));
   CHECK(strcmp(err, "STOR completion failed") == 0 && !session.ctrl.connected());
+  CHECK(!ftpRemoteStoreNotTaken(session, false));
+  // So does a STOR whose own reply does not come, and a short write whose reply does not.
+  CHECK(ftpConnectAndLogin(session, err, sizeof(err)));
+  server.arm(2, SILENT);
+  CHECK(!ftpStoreBuffer(session, "/b/a.txt", (const uint8_t *)"new text", 8, err, sizeof(err)));
+  CHECK(strcmp(err, "STOR rejected") == 0 && !session.ctrl.connected());
+  CHECK(!ftpRemoteStoreNotTaken(session, false));
+  CHECK(ftpConnectAndLogin(session, err, sizeof(err)));
+  server.arm(3, SILENT);
+  server.cutTransfer = 1;
+  server.cutKeeps = 4;
+  server.cutShortWrite = true;
+  CHECK(!ftpStoreBuffer(session, "/b/a.txt", (const uint8_t *)"new text", 8, err, sizeof(err)));
+  CHECK(strcmp(err, "Short write") == 0 && !session.ctrl.connected());
+  CHECK(!ftpRemoteStoreNotTaken(session, false));
+  server.cutTransfer = 0;
+  server.cutShortWrite = false;
+  server.files["/b/a.txt"] = text;
   CHECK(ftpConnectAndLogin(session, err, sizeof(err)));
   server.arm(3, SILENT);
   CHECK(!ftpRetrieveBuffer(session, "/b/a.txt", out, sizeof(out), outLen, err, sizeof(err)));
@@ -1485,9 +1545,25 @@ static void testPartPath() {
   char roomy[FTP_REMOTE_PATH_MAX + 16];
   CHECK(ftpUploadPartPath(longest.c_str(), roomy, sizeof(roomy)));
   CHECK(!ftpUploadPartPath(tooLong.c_str(), roomy, sizeof(roomy)));  // the limit is the command's, not the room's
-  // "STOR " and the longest path fit the plain FTP code's command line of 160.
-  CHECK(strlen("STOR ") + FTP_REMOTE_PATH_MAX < 160);
-  CHECK(strlen("RNFR ") + FTP_REMOTE_PATH_MAX < 160);
+  // The other suffix, by the function both are made with.
+  CHECK(ftpPathWithSuffix("/a/b.json", FTP_UPLOAD_PREV_SUFFIX, out, sizeof(out)) && strcmp(out, "/a/b.json.prev") == 0);
+  CHECK(ftpPathWithSuffix(longest.c_str(), FTP_UPLOAD_PREV_SUFFIX, out, sizeof(out)));
+  CHECK(!ftpPathWithSuffix(tooLong.c_str(), FTP_UPLOAD_PREV_SUFFIX, out, sizeof(out)));
+  CHECK(ftpPathWithSuffix(tooLong.c_str(), "", out, sizeof(out)) && tooLong == out);
+  memset(out, '#', sizeof(out));
+  CHECK(!ftpPathWithSuffix(tooLong.c_str(), ".prevs", out, sizeof(out)) && out[0] == '#');  // nothing is written
+  CHECK(strlen(FTP_UPLOAD_PREV_SUFFIX) <= suffix);
+  // A four-letter command, a blank and the longest path fill the plain FTP code's command line,
+  // and that is as long as the FTPS library's (192 bytes with the 0 at the end).
+  CHECK(strlen("STOR ") + FTP_REMOTE_PATH_MAX + 1 == FTP_COMMAND_LINE_BYTES);
+  CHECK(FTP_COMMAND_LINE_BYTES == 192);
+  // The longest path that the server builds for an upload has room for the suffix: a removed
+  // client's archive, with an FTP path as long as the settings take (63), a Notecard's id (19)
+  // and a site name of 23 characters (the review's case: 157 with the suffix on).
+  const std::string archive = "/" + std::string(62, 'b') + "/dev_860322068012345/archived_clients/" + std::string(23, 's') +
+                              "_202601-202612_68012345.json";
+  CHECK(archive.size() == 152);
+  CHECK(ftpUploadPartPath(archive.c_str(), out, sizeof(out)) && strlen(out) == 157);
 }
 
 static void testWholeJson() {
@@ -1518,6 +1594,31 @@ static void testWholeJson() {
   // The length counts, not a 0: the buffer holds the file before's text behind this one's.
   const std::string behind = "{\"a\":1}{\"left\":\"over";
   CHECK(ftpIsWholeJson(behind.data(), 7));
+  // One text, and nothing after it but blanks: a second text, or the start of one, is what two
+  // uploads leave in one file.
+  for (size_t len = 8; len <= behind.size(); ++len) {
+    CHECK(!ftpIsWholeJson(behind.data(), len));
+  }
+  CHECK(!ftpIsWholeJson("{\"a\":1}{\"b\":2}", 14));
+  CHECK(!ftpIsWholeJson("{\"a\":1} x", 9));
+  CHECK(!ftpIsWholeJson("{\"a\":1}}", 8));
+  CHECK(!ftpIsWholeJson("[1,2]]", 6));
+  CHECK(!ftpIsWholeJson("[1,2],", 6));
+  CHECK(!ftpIsWholeJson("[1,2]\n[3]", 9));
+  CHECK(!ftpIsWholeJson("{\"a\":1}\n0", 9));
+  CHECK(ftpIsWholeJson("{\"a\":1}\r\n\t \n", 12));
+  CHECK(ftpIsWholeJson("[1,2] ", 6));
+  const std::string zeroBehind("{\"a\":1}\0", 8);  // a 0 is no blank
+  CHECK(zeroBehind.size() == 8 && !ftpIsWholeJson(zeroBehind.data(), zeroBehind.size()));
+  // ...also behind a text that is as large as the reader takes at a time, and larger.
+  for (size_t fill = 1; fill <= 700; fill += 233) {
+    const std::string big = "{\"k\":\"" + std::string(fill, 'x') + "\"}";
+    CHECK(ftpIsWholeJson(big.data(), big.size()));
+    const std::string bigAndMore = big + "{";
+    CHECK(!ftpIsWholeJson(bigAndMore.data(), bigAndMore.size()));
+    const std::string bigAndBlank = big + "\n";
+    CHECK(ftpIsWholeJson(bigAndBlank.data(), bigAndBlank.size()));
+  }
   // As deep as the server's own loaders read (ArduinoJson's 10 levels), and no deeper.
   const std::string deep10 = std::string(10, '[') + std::string(10, ']');
   const std::string deep11 = std::string(11, '[') + std::string(11, ']');
@@ -1532,6 +1633,22 @@ static void testWholeJson() {
   CHECK(ftpIsWholeJson(large.data(), large.size()));
   CHECK(!ftpIsWholeJson(large.data(), large.size() - 1));
   CHECK(!ftpIsWholeJson(large.data(), large.size() / 2));
+  large += "[";
+  CHECK(!ftpIsWholeJson(large.data(), large.size()));
+}
+
+static void testOneLineField() {
+  CHECK(ftpIsOneLineField(""));
+  CHECK(ftpIsOneLineField("{\"site\":\"North Tank\",\"n\":1.5}"));
+  CHECK(ftpIsOneLineField("caf\xc3\xa9 \x7f"));  // bytes over 0x7F are a text's own, and DEL breaks no line
+  CHECK(!ftpIsOneLineField("{\"site\":\t\"North\"}"));
+  CHECK(!ftpIsOneLineField("{\"site\":\"North\"}\n"));
+  CHECK(!ftpIsOneLineField("\r{}"));
+  for (int c = 1; c < 0x20; ++c) {
+    const char text[4] = {'{', (char)c, '}', '\0'};
+    CHECK(!ftpIsOneLineField(text));
+  }
+  CHECK(ftpIsOneLineField("{ }"));
 }
 
 static void testRestoredFileUsable() {
@@ -1647,13 +1764,22 @@ static void testMakeDirs() {
 // ============================================================================
 static const std::string kName = "/b/server_config.json";
 static const std::string kPart = kName + ".part";
-static const std::string kOld = pattern(700, 'o');   // the last good backup of the file
-static const std::string kNew = pattern(1036, 'n');  // what is uploaded now
+static const std::string kPrev = kName + ".prev";
+static const std::string kOld = pattern(700, 'o');       // the last good backup of the file
+static const std::string kNew = pattern(1036, 'n');      // what is uploaded now
+static const std::string kLeftPart = pattern(300, 'p');  // what a cut upload left under the ".part" name
+static const std::string kLeftPrev = pattern(500, 'v');  // an older copy, left under the ".prev" name
+
+// The kinds of server, as bits of UploadRun::kind.
+enum { SIZE = 1, RENAME = 2, ONTO = 4, DELETE = 8, STRICT = 16, SERVER_KINDS = 32 };
 
 struct UploadRun {
   bool useFtps;
-  int kind;       // bit 0: the server tells sizes, 1: renames, 2: renames onto a file, 3: deletes
-  bool oldThere;  // the name holds the last backup's file
+  int kind;        // SIZE: the server tells sizes, RENAME: it renames, ONTO: also onto a file that is there,
+                   // DELETE: it deletes, STRICT: it takes no STOR onto a file that is there
+  bool oldThere;   // the name holds the last backup's file
+  bool partThere;  // "<name>.part" holds what a cut upload left
+  bool prevThere;  // "<name>.prev" holds an older copy
   int faultStep;
   Fault fault;
   int cutTransfer;
@@ -1661,7 +1787,8 @@ struct UploadRun {
   int cutReply;
   bool cutShortWrite;
   int refuseDataConnectNo;
-  int refuseStorOf;  // 0: neither, 1: "<name>.part", 2: the name
+  int refuseStorOf;    // 0: neither, 1: "<name>.part", 2: the name
+  int refuseRntoMask;  // bit 0: the first RNTO onto the name is refused, bit 1: the second, bit 2: the third
 };
 
 struct UploadSeen {
@@ -1676,36 +1803,51 @@ struct UploadSeen {
 static unsigned gUploadRuns = 0;
 
 static std::string describe(const UploadRun &run) {
-  char text[240];
+  char text[400];
   snprintf(text, sizeof(text),
-           "upload over %s, server: size=%d rename=%d onto=%d delete=%d, old file %s, fault %s at reply %d, "
-           "cut of transfer %d keeps %lu says %d%s, data connect %d refused, STOR refused for %d",
+           "upload over %s, server: size=%d rename=%d onto=%d delete=%d strict=%d, there: old=%d part=%d prev=%d, "
+           "fault %s at reply %d, cut of transfer %d keeps %lu says %d%s, data connect %d refused, "
+           "STOR refused for %d, RNTO onto the name refused: mask %d",
            run.useFtps ? "FTPS" : "plain FTP", run.kind & 1, (run.kind >> 1) & 1, (run.kind >> 2) & 1, (run.kind >> 3) & 1,
-           run.oldThere ? "there" : "not there", kFaultNames[run.fault], run.faultStep, run.cutTransfer,
-           (unsigned long)run.cutKeeps, run.cutReply, run.cutShortWrite ? " (short write)" : "", run.refuseDataConnectNo,
-           run.refuseStorOf);
+           (run.kind >> 4) & 1, run.oldThere ? 1 : 0, run.partThere ? 1 : 0, run.prevThere ? 1 : 0,
+           kFaultNames[run.fault], run.faultStep, run.cutTransfer, (unsigned long)run.cutKeeps, run.cutReply,
+           run.cutShortWrite ? " (short write)" : "", run.refuseDataConnectNo, run.refuseStorOf, run.refuseRntoMask);
   return text;
+}
+
+static bool startsWith(const std::string &text, const std::string &start) {
+  return text.compare(0, start.size(), start) == 0;
 }
 
 // One upload of kNew onto kName, with what must hold after it whatever went wrong:
 //  - true: the name holds the new file, all of it;
 //  - false: the name holds what it held, or the new file (its last reply was lost). Only a server
-//    that cannot rename onto a file sees anything else, and only after it refused: the name is
-//    then empty of a file for the time between the delete and the rename, with all of the new
-//    file under "<name>.part", or it is written straight onto, as every upload used to be;
-//  - the old file is deleted only once the server told that it holds all of the new one;
+//    that refused the rename sees anything else: the name is then empty of a file between the two
+//    renames, with the old file under "<name>.prev" and all of the new one under "<name>.part",
+//    or it is written straight onto, as every upload used to be;
+//  - the name's file is never deleted, and it is moved aside only after the server refused the
+//    rename onto it, and only while the server holds all of the new file;
+//  - an older copy under "<name>.prev" is removed only while the name holds a file (where the
+//    server tells sizes);
 //  - the session is open and in step, or ended.
 static UploadSeen runUpload(const UploadRun &run) {
   ++gUploadRuns;
   gScenario = describe(run);
   resetWorld();
-  server.tellsSize = (run.kind & 1) != 0;
-  server.renames = (run.kind & 2) != 0;
-  server.renamesOntoFile = (run.kind & 4) != 0;
-  server.deletes = (run.kind & 8) != 0;
+  server.tellsSize = (run.kind & SIZE) != 0;
+  server.renames = (run.kind & RENAME) != 0;
+  server.renamesOntoFile = (run.kind & ONTO) != 0;
+  server.deletes = (run.kind & DELETE) != 0;
+  server.storsOntoFile = (run.kind & STRICT) == 0;
   server.dirs.insert("/b");
   if (run.oldThere) {
     server.files[kName] = kOld;
+  }
+  if (run.partThere) {
+    server.files[kPart] = kLeftPart;
+  }
+  if (run.prevThere) {
+    server.files[kPrev] = kLeftPrev;
   }
   server.watch = kName;
   server.watchNew = kNew;
@@ -1724,6 +1866,9 @@ static UploadSeen runUpload(const UploadRun &run) {
     server.refuseDataConnectNo = run.refuseDataConnectNo;
     if (run.refuseStorOf == 1) server.refusesStor.insert(kPart);
     if (run.refuseStorOf == 2) server.refusesStor.insert(kName);
+    for (int no = 1; no <= 3; ++no) {
+      if (run.refuseRntoMask & (1 << (no - 1))) server.refusesRntoNameNo.insert(no);
+    }
 
     char err[128];
     err[0] = '\0';
@@ -1741,61 +1886,89 @@ static UploadSeen runUpload(const UploadRun &run) {
     const std::string nameNow = nameThere ? server.files[kName] : std::string();
     const bool partThere = server.files.count(kPart) > 0;
     const std::string partNow = partThere ? server.files[kPart] : std::string();
+    const bool prevThere = server.files.count(kPrev) > 0;
+    const std::string prevNow = prevThere ? server.files[kPrev] : std::string();
     const std::string newState = "=" + kNew;
     // A cut that nothing told the client of: the write took every byte and the server said 226.
+    // A server that tells no size is then taken at its word for the STOR it confirmed, and what
+    // it holds of the new file counts as the new file.
     const bool silentCut =
         run.cutTransfer != 0 && run.cutReply == 226 && !run.cutShortWrite && run.cutKeeps < kNew.size();
+    const bool shortCounts = !server.tellsSize && silentCut;
 
     if (seen.ok) {
       CHECK(nameThere);
-      if (server.tellsSize || !silentCut) {
+      if (!shortCounts) {
         CHECK(nameNow == kNew);
       } else {
-        // A server that tells no size is taken at its word for the STOR it confirmed.
         CHECK(isPrefix(nameNow, kNew));
       }
     } else {
       CHECK(err[0] != '\0');
       if (server.storsOntoName > 0) {
         CHECK(nameThere && isPrefix(nameNow, kNew));
-      } else if (server.deletedName) {
-        CHECK(!nameThere || nameNow == kNew);
-        CHECK(nameThere || partNow == kNew);  // the new file is on the server, whole
+      } else if (run.oldThere && !nameThere) {
+        // Between the two renames: the old file under the side name, the new one under ".part".
+        CHECK(server.movedAside);
+        CHECK(prevThere && prevNow == kOld);
+        CHECK(partThere && (partNow == kNew || (shortCounts && isPrefix(partNow, kNew))));
       } else {
         CHECK(server.watchState() == oldState || server.watchState() == newState);
       }
     }
     // The name's story: the old file or the new one, until the server refused to rename.
+    CHECK(!server.deleAsked);
     CHECK(!server.directStorBeforeRefusal);
-    CHECK(!server.deleAskedBeforeRefusal);
-    CHECK(!server.deleAskedWithoutWholePart);
-    CHECK(!server.deleAsked || server.tellsSize);
+    CHECK(!server.asideAskedBeforeRefusal);
+    CHECK(!server.asideWithoutWholePart || shortCounts);
+    CHECK(!server.prevDeletedWithoutName || !server.tellsSize);
     if (server.storsOntoName == 0) {
       for (size_t i = 0; i < server.history.size(); ++i) {
         const std::string &state = server.history[i];
         // (The one more: a server that tells no size, and a cut that nothing told of.)
-        CHECK(state == oldState || state == newState || (server.deletedName && state == "(absent)") ||
-              (!server.tellsSize && silentCut && state[0] == '=' && isPrefix(state.substr(1), kNew)));
+        CHECK(state == oldState || state == newState || (server.movedAside && state == "(absent)") ||
+              (shortCounts && state[0] == '=' && isPrefix(state.substr(1), kNew)));
       }
     }
-    if (server.renames && (server.renamesOntoFile || !run.oldThere)) {
+    if (server.renames && (server.renamesOntoFile || !run.oldThere) && run.refuseRntoMask == 0) {
       // A server that renames: nothing but the rename ever touches the name.
-      CHECK(server.storsOntoName == 0 && !server.deleAsked);
+      CHECK(server.storsOntoName == 0 && !server.movedAside);
     }
-    // Where the connection went with the size's reply, or with the reply to the old file's
-    // delete, the upload says so itself, and says the second only if that delete was sent.
+    if (seen.ok && run.fault == NO_FAULT) {
+      // Nothing of the upload is left behind where the server lets it be cleared away.
+      CHECK(!partThere || (server.storsOntoName > 0 && !server.deletes));
+      CHECK(!prevThere || !server.movedAside || !server.deletes);
+    }
+    if (run.prevThere && prevThere && !server.movedAside) {
+      CHECK(prevNow == kLeftPrev);  // not this upload's to change
+    }
+    // Where the connection went with a reply, the upload says itself at which point.
+    bool storOfName = false;
     for (size_t i = 0; i < server.log.size(); ++i) {
       const std::string &entry = server.log[i];
+      if (startsWith(entry, "STOR " + kName + " ")) {
+        storOfName = true;
+      }
       if (entry.find(" [") == std::string::npos) {
         continue;
       }
-      if (entry.compare(0, 5, "SIZE ") == 0) {
+      const bool sizeOfName = startsWith(entry, "SIZE " + kName + " ");
+      const bool afterRnfrOfPrev = i > 0 && startsWith(server.log[i - 1], "RNFR " + kPrev + " ");
+      const bool afterRnfrOfPart = i > 0 && startsWith(server.log[i - 1], "RNFR " + kPart + " ");
+      if (startsWith(entry, "SIZE " + kPart + " ") || (sizeOfName && storOfName)) {
         CHECK(seen.error == "Connection lost before the upload could be checked");
-      } else if (entry.compare(0, 6 + kName.size(), "DELE " + kName + " ") == 0) {
-        CHECK(seen.error == "Connection lost while the old file was replaced");
+      } else if (sizeOfName || startsWith(entry, "RNFR " + kName + " ") || startsWith(entry, "RNTO " + kPrev + " ") ||
+                 (!seen.ok && startsWith(entry, "DELE " + kPrev + " "))) {
+        CHECK(seen.error == "Connection lost while the old file was moved aside");
+      } else if (startsWith(entry, "RNFR " + kPrev + " ") || (afterRnfrOfPrev && startsWith(entry, "RNTO " + kName + " "))) {
+        CHECK(seen.error == "Connection lost while the old file was put back");
+      } else if (!seen.ok && startsWith(entry, "DELE " + kPart + " ")) {
+        CHECK(seen.error == "Connection lost after the upload was refused");
+      } else if (startsWith(entry, "RNFR " + kPart + " ") || (afterRnfrOfPart && startsWith(entry, "RNTO " + kName + " "))) {
+        // The new file's own rename: no step for the old file is named.
+        CHECK(seen.error.find("the old file") == std::string::npos);
       }
     }
-    CHECK(seen.error != "Connection lost while the old file was replaced" || server.deleSent);
 
     // What it cost: a reply that does not come is waited for once, and no step after it waits.
     const unsigned long oneWait = run.useFtps ? 15000UL : FTP_TIMEOUT_MS;
@@ -1813,75 +1986,217 @@ static UploadSeen runUpload(const UploadRun &run) {
   return seen;
 }
 
-static UploadRun plainUploadRun(bool useFtps, int kind, bool oldThere) {
-  UploadRun run = {useFtps, kind, oldThere, 0, NO_FAULT, 0, 0, 226, false, 0, 0};
+static UploadRun plainUploadRun(bool useFtps, int kind, bool oldThere, bool partThere = false, bool prevThere = false) {
+  UploadRun run = {useFtps, kind, oldThere, partThere, prevThere, 0, NO_FAULT, 0, 0, 226, false, 0, 0, 0};
   return run;
+}
+
+// Whether an upload ends well when nothing is lost on the way: the test's own account of what
+// each kind of server lets be done, written from the servers' rules and not from the sketch's
+// steps. refuseRntoMask as in UploadRun.
+static bool expectUploadOk(const UploadRun &run) {
+  const bool renames = (run.kind & RENAME) != 0, onto = (run.kind & ONTO) != 0;
+  const bool deletes = (run.kind & DELETE) != 0, strict = (run.kind & STRICT) != 0;
+  if (strict && run.partThere && !deletes) {
+    return false;  // what is in the way of the upload cannot be removed
+  }
+  int rntos = 0;  // RNTO onto the name, counted as the server counts them
+  // The new file onto the name.
+  if (renames && !(run.refuseRntoMask & (1 << rntos++)) && (!run.oldThere || onto)) {
+    return true;
+  }
+  // The old file to the side name (an older copy that is there has to go first), the new file
+  // onto the free name, and the old one back where that is refused.
+  if (renames && run.oldThere && (!run.prevThere || onto || deletes)) {
+    if (!(run.refuseRntoMask & (1 << rntos++))) {
+      return true;
+    }
+    if (run.refuseRntoMask & (1 << rntos++)) {
+      return false;  // the name stays empty
+    }
+  }
+  // Straight onto the name.
+  return !(strict && run.oldThere);
 }
 
 // What goes to each kind of server when nothing goes wrong.
 static void testUploadStories() {
   for (int ftps = 0; ftps < 2; ++ftps) {
     const bool useFtps = ftps != 0;
-    // Every kind of server takes the file, whether the name held one or not.
-    for (int kind = 0; kind < 16; ++kind) {
-      for (int old = 0; old < 2; ++old) {
-        const UploadSeen seen = runUpload(plainUploadRun(useFtps, kind, old != 0));
-        CHECK(seen.ok);
+    // Every kind of server, whether the name held a file or not, with and without what earlier
+    // uploads left: the file is taken wherever the server's rules let it be.
+    for (int kind = 0; kind < SERVER_KINDS; ++kind) {
+      for (int there = 0; there < 8; ++there) {
+        const UploadRun run = plainUploadRun(useFtps, kind, (there & 1) != 0, (there & 2) != 0, (there & 4) != 0);
+        const UploadSeen seen = runUpload(run);
+        CHECK(seen.ok == expectUploadOk(run));
+        if (!(kind & STRICT)) {
+          // Only a server that takes no STOR onto a file can refuse an upload for good.
+          CHECK(seen.ok);
+        }
       }
     }
-    const int SIZE = 1, RENAME = 2, ONTO = 4, DELETE = 8;
+    const std::string stored = "PASV 227|STOR P 150|end 226|SIZE P 213|";
+    const std::string storedNoSize = "PASV 227|STOR P 150|end 226|SIZE P 502|";
+    const std::string swapped = "RNFR P 350|RNTO N 550|RNFR N 350|RNTO V 250|RNFR P 350|RNTO N 250|DELE V 250";
+    const std::string direct = "PASV 227|STOR N 150|end 226|SIZE N 213|";
+
     // The usual server: to the .part name, its size asked, renamed.
     UploadSeen seen = runUpload(plainUploadRun(useFtps, SIZE | RENAME | ONTO | DELETE, true));
-    CHECK(seen.story == "PASV 227|STOR P 150|end 226|SIZE P 213|RNFR P 350|RNTO N 250");
-    CHECK(server.files.count(kPart) == 0);
-    // One that does not rename onto a file that is there (pyftpdlib on Windows): the old file is
-    // deleted once the server told that it holds all of the new one, and the rename is asked again.
-    seen = runUpload(plainUploadRun(useFtps, SIZE | RENAME | DELETE, true));
-    CHECK(seen.story ==
-          "PASV 227|STOR P 150|end 226|SIZE P 213|RNFR P 350|RNTO N 550|DELE N 250|RNFR P 350|RNTO N 250");
-    CHECK(server.files.count(kPart) == 0);
-    // The same server where the name holds no file yet: as the usual one.
-    seen = runUpload(plainUploadRun(useFtps, SIZE | RENAME | DELETE, false));
-    CHECK(seen.story == "PASV 227|STOR P 150|end 226|SIZE P 213|RNFR P 350|RNTO N 250");
-    // It tells no size either: the old file is not deleted on a STOR's word alone. Straight onto
-    // the name, as every upload used to go, and the .part copy is cleared away.
-    seen = runUpload(plainUploadRun(useFtps, RENAME | DELETE, true));
-    CHECK(seen.story == "PASV 227|STOR P 150|end 226|SIZE P 502|RNFR P 350|RNTO N 550|"
-                        "PASV 227|STOR N 150|end 226|SIZE N 502|DELE P 250");
-    CHECK(server.files.count(kPart) == 0);
-    // A server that renames nothing: straight onto the name, and its size is asked after.
-    seen = runUpload(plainUploadRun(useFtps, SIZE, true));
-    CHECK(seen.story == "PASV 227|STOR P 150|end 226|SIZE P 213|RNFR P 550|DELE N 550|RNFR P 550|"
-                        "PASV 227|STOR N 150|end 226|SIZE N 213|DELE P 550");
-    CHECK(server.files[kName] == kNew && server.files[kPart] == kNew);  // it deletes nothing: the copy stays
+    CHECK(seen.ok && seen.story == stored + "RNFR P 350|RNTO N 250");
+    CHECK(server.files.size() == 1);
+    // What a cut upload left under the .part name is written over.
+    seen = runUpload(plainUploadRun(useFtps, SIZE | RENAME | ONTO | DELETE, true, true));
+    CHECK(seen.ok && seen.story == stored + "RNFR P 350|RNTO N 250");
+    CHECK(server.files.size() == 1);
     // A server that tells no size and renames: taken at its word for the STOR.
     seen = runUpload(plainUploadRun(useFtps, RENAME | ONTO | DELETE, true));
-    CHECK(seen.story == "PASV 227|STOR P 150|end 226|SIZE P 502|RNFR P 350|RNTO N 250");
+    CHECK(seen.ok && seen.story == storedNoSize + "RNFR P 350|RNTO N 250");
+
+    // One that does not rename onto a file that is there (pyftpdlib on Windows): the old file is
+    // renamed aside, the new one renamed onto the name, and the old one removed.
+    seen = runUpload(plainUploadRun(useFtps, SIZE | RENAME | DELETE, true));
+    CHECK(seen.ok && seen.story == stored + swapped);
+    CHECK(server.files.size() == 1);
+    // The same server where the name holds no file yet: as the usual one.
+    seen = runUpload(plainUploadRun(useFtps, SIZE | RENAME | DELETE, false));
+    CHECK(seen.ok && seen.story == stored + "RNFR P 350|RNTO N 250");
+    // It tells no size either: the same renames. No file is deleted for them, so the STOR's word
+    // is enough.
+    seen = runUpload(plainUploadRun(useFtps, RENAME | DELETE, true));
+    CHECK(seen.ok && seen.story == storedNoSize + swapped);
+    CHECK(server.files.size() == 1);
+    // It deletes nothing: the old file stays under the side name.
+    seen = runUpload(plainUploadRun(useFtps, SIZE | RENAME, true));
+    CHECK(seen.ok && seen.story == stored + "RNFR P 350|RNTO N 550|RNFR N 350|RNTO V 250|RNFR P 350|RNTO N 250|DELE V 550");
+    CHECK(server.files.size() == 2 && server.files[kPrev] == kOld);
+    // ...where it is in the way of the next upload's old file. It cannot be removed, so that
+    // upload goes straight onto the name, as every upload used to.
+    seen = runUpload(plainUploadRun(useFtps, SIZE | RENAME, true, false, true));
+    CHECK(seen.ok && seen.story == stored + "RNFR P 350|RNTO N 550|RNFR N 350|RNTO V 550|SIZE N 213|DELE V 550|" +
+                                       direct + "DELE P 550");
+    CHECK(server.files.size() == 3 && server.files[kPrev] == kLeftPrev && server.files[kPart] == kNew);
+    // An older copy in the way on a server that deletes (an upload lost its connection before it
+    // could remove it): the name holds a file, so the copy is removed and the renames go on.
+    seen = runUpload(plainUploadRun(useFtps, SIZE | RENAME | DELETE, true, false, true));
+    CHECK(seen.ok &&
+          seen.story == stored + "RNFR P 350|RNTO N 550|RNFR N 350|RNTO V 550|SIZE N 213|DELE V 250|RNFR N 350|RNTO V 250|"
+                                 "RNFR P 350|RNTO N 250|DELE V 250");
+    CHECK(server.files.size() == 1);
+    // An upload lost its connection between the two renames: the name is empty, the old file is
+    // under the side name and that upload's file under ".part". The next upload takes the name,
+    // and the side copy is not touched.
+    seen = runUpload(plainUploadRun(useFtps, SIZE | RENAME | DELETE, false, true, true));
+    CHECK(seen.ok && seen.story == stored + "RNFR P 350|RNTO N 250");
+    CHECK(server.files.size() == 2 && server.files[kPrev] == kLeftPrev);
+
+    // A server that takes no file over one that is there, by STOR or by rename (ProFTPD as it is
+    // installed): the same renames as on Windows.
+    seen = runUpload(plainUploadRun(useFtps, SIZE | RENAME | DELETE | STRICT, true));
+    CHECK(seen.ok && seen.story == stored + swapped);
+    CHECK(server.files.size() == 1);
+    // There a cut upload's part is in the way of the next upload: it is removed, and the upload
+    // is made once more.
+    seen = runUpload(plainUploadRun(useFtps, SIZE | RENAME | DELETE | STRICT, true, true));
+    CHECK(seen.ok && seen.story == "PASV 227|STOR P 550|DELE P 250|" + stored + swapped);
+    CHECK(server.files.size() == 1);
+    // Where it cannot be removed, the upload ends with the server's words for the STOR.
+    seen = runUpload(plainUploadRun(useFtps, SIZE | RENAME | STRICT, true, true));
+    CHECK(!seen.ok && seen.story == "PASV 227|STOR P 550|DELE P 550");
+    // (The server's words: over FTPS with the library's last phase behind them.)
+    CHECK(startsWith(seen.error, useFtps ? "550 Permission denied" : "STOR rejected: 550 Permission denied"));
+    CHECK(server.files[kName] == kOld && server.files[kPart] == kLeftPart);
+
+    // A server that renames nothing: straight onto the name, and its size is asked after. The
+    // old file is not deleted for it.
+    seen = runUpload(plainUploadRun(useFtps, SIZE, true));
+    CHECK(seen.ok && seen.story == stored + "RNFR P 550|RNFR N 550|SIZE N 213|DELE V 550|" + direct + "DELE P 550");
+    CHECK(server.files[kName] == kNew && server.files[kPart] == kNew);  // it deletes nothing: the copy stays
+    seen = runUpload(plainUploadRun(useFtps, SIZE | DELETE, false));
+    CHECK(seen.ok && seen.story == stored + "RNFR P 550|RNFR N 550|SIZE N 550|" + direct + "DELE P 250");
+    CHECK(server.files.size() == 1);
+    // The name holds no file there, and the side name does: that copy is the old file, and stays.
+    seen = runUpload(plainUploadRun(useFtps, SIZE | DELETE, false, false, true));
+    CHECK(seen.ok && seen.story == stored + "RNFR P 550|RNFR N 550|SIZE N 550|" + direct + "DELE P 250");
+    CHECK(server.files.size() == 2 && server.files[kPrev] == kLeftPrev);
+    // And one that neither renames nor takes a STOR onto a file: the upload fails, as it failed
+    // before there was a ".part" name, and the old file is still there.
+    seen = runUpload(plainUploadRun(useFtps, SIZE | DELETE | STRICT, true));
+    CHECK(!seen.ok && seen.story == stored + "RNFR P 550|RNFR N 550|SIZE N 213|DELE V 550|PASV 227|STOR N 550");
+    CHECK(server.files[kName] == kOld);
+
+    // The rename onto the free name refused all the same (a file in use, on Windows): the old
+    // file takes its name back, and the upload goes straight onto it.
+    UploadRun run = plainUploadRun(useFtps, SIZE | RENAME | DELETE, true);
+    run.refuseRntoMask = 2;
+    seen = runUpload(run);
+    CHECK(seen.ok && seen.story == stored + "RNFR P 350|RNTO N 550|RNFR N 350|RNTO V 250|RNFR P 350|RNTO N 550|"
+                                            "RNFR V 350|RNTO N 250|" + direct + "DELE P 250");
+    CHECK(server.files.size() == 1);
+    // And the old file's way back refused too: the upload ends there, with the old file under the
+    // side name, the new one under ".part", and the server's words for the rename it refused.
+    run.refuseRntoMask = 6;
+    seen = runUpload(run);
+    CHECK(!seen.ok && seen.story == stored + "RNFR P 350|RNTO N 550|RNFR N 350|RNTO V 250|RNFR P 350|RNTO N 550|"
+                                             "RNFR V 350|RNTO N 550");
+    CHECK(seen.error.find("Rename failed") != std::string::npos);
+    CHECK(server.files.size() == 2 && server.files[kPrev] == kOld && server.files[kPart] == kNew);
+    // The next upload finds the name free, and the old file stays where it is.
+    {
+      FtpSession session;
+      CHECK(login(useFtps, session));
+      server.refusesRntoNameNo.clear();
+      server.arm(0, NO_FAULT);
+      char err[128];
+      CHECK(ftpUploadFile(session, useFtps, kName.c_str(), (const uint8_t *)kNew.data(), kNew.size(), err, sizeof(err)));
+      CHECK(story(kName) == stored + "RNFR P 350|RNTO N 250");
+      CHECK(server.files.size() == 2 && server.files[kName] == kNew && server.files[kPrev] == kOld);
+      logout(useFtps, session);
+    }
   }
 }
 
-// Every reply lost in each of four ways, every transfer cut, every data connection and every
-// STOR refused: for both ways to the server, the 16 kinds of server, with and without an old file.
+// Every reply lost in each of four ways, every transfer cut, every data connection, every STOR
+// and the renames onto the name refused: for both ways to the server, the 32 kinds of server,
+// with and without an old file, and with what earlier uploads left under the two other names.
 static void testUploadFaults() {
   const size_t keeps[] = {0, 1, kNew.size() / 2, kNew.size() - 1};
+  const int rntoMasks[] = {1, 2, 3, 6, 7};
+  unsigned bases = 0;
   for (int ftps = 0; ftps < 2; ++ftps) {
     const bool useFtps = ftps != 0;
-    for (int kind = 0; kind < 16; ++kind) {
-      for (int old = 0; old < 2; ++old) {
-        const UploadRun base = plainUploadRun(useFtps, kind, old != 0);
+    for (int kind = 0; kind < SERVER_KINDS; ++kind) {
+      std::set<std::string> told;  // the stories of this kind of server that were gone through
+      for (int there = 0; there < 8; ++there) {
+        const bool old = (there & 1) != 0, part = (there & 2) != 0, prev = (there & 4) != 0;
+        const UploadRun base = plainUploadRun(useFtps, kind, old, part, prev);
         const UploadSeen whole = runUpload(base);
-        CHECK(whole.ok && whole.steps >= 5);
+        CHECK(whole.ok == expectUploadOk(base));
+        CHECK(whole.steps >= 3);
+        for (size_t m = 0; m < sizeof(rntoMasks) / sizeof(rntoMasks[0]); ++m) {
+          UploadRun run = base;
+          run.refuseRntoMask = rntoMasks[m];
+          const UploadSeen seen = runUpload(run);
+          CHECK(seen.ok == expectUploadOk(run));
+        }
+        // What an earlier upload left changes nothing of an upload that sends the same commands
+        // without it: such a one is gone through once.
+        if (!told.insert((old ? "old:" : "new:") + whole.story).second) {
+          continue;
+        }
+        ++bases;
+        // The last reply lost: where it is the reply to the clearing away of a file that is no
+        // longer needed, the upload has ended well all the same. Any other lost reply fails it.
+        const bool endsWithClearing = whole.ok && whole.story.rfind("|DELE ") != std::string::npos &&
+                                      whole.story.rfind("|DELE ") > whole.story.rfind("|RN") &&
+                                      whole.story.rfind("|DELE ") > whole.story.rfind("|SIZE ");
         for (int step = 1; step <= whole.steps; ++step) {
           for (int f = DROP_BEFORE; f <= LATE; ++f) {
             UploadRun run = base;
             run.faultStep = step;
             run.fault = (Fault)f;
             const UploadSeen seen = runUpload(run);
-            // The last reply lost: the file is in place all the same, and nothing tells of it but
-            // the session's end. Before that, a lost reply fails the upload.
-            if (step < whole.steps) {
-              CHECK(!seen.ok || whole.story.find("DELE P") != std::string::npos);
-            }
+            CHECK(seen.ok == (endsWithClearing && step == whole.steps));
           }
         }
         for (int transfer = 1; transfer <= whole.transfers; ++transfer) {
@@ -1894,12 +2209,19 @@ static void testUploadFaults() {
                 run.cutReply = reply ? 426 : 226;
                 run.cutShortWrite = shortWrite != 0;
                 const UploadSeen seen = runUpload(run);
-                // A cut that the server or the write told of always fails the upload, and so does
-                // one that only the server's size tells.
-                if (run.cutReply == 426 || run.cutShortWrite || (kind & 1)) {
+                // The first try of the ".part" name, and its write came short: where the server
+                // deletes, what it holds is removed and the upload is made once more.
+                const bool madeAgain = run.cutShortWrite && transfer == 1 && (kind & DELETE) &&
+                                       !startsWith(whole.story, "PASV 227|STOR P 550");
+                if (madeAgain) {
+                  CHECK(seen.ok == whole.ok);
+                  CHECK(seen.transfers == whole.transfers + 1);
+                } else if (run.cutReply == 426 || run.cutShortWrite || (kind & SIZE)) {
+                  // A cut that the server or the write told of fails the upload, and so does one
+                  // that only the server's size tells.
                   CHECK(!seen.ok);
                 }
-                if (transfer == 1 && (kind & 1) && run.cutReply == 226 && !run.cutShortWrite) {
+                if (transfer == 1 && (kind & SIZE) && run.cutReply == 226 && !run.cutShortWrite) {
                   char want[96];
                   snprintf(want, sizeof(want), "Upload incomplete: the server holds %lu of %lu bytes",
                            (unsigned long)run.cutKeeps, (unsigned long)kNew.size());
@@ -1920,12 +2242,15 @@ static void testUploadFaults() {
           run.refuseStorOf = refused;
           const UploadSeen seen = runUpload(run);
           if (refused == 1) {
-            CHECK(!seen.ok && seen.steps == 2);  // PASV and the refusal: nothing more is tried
+            // PASV, the refusal and the DELE of what may be in the way. Where there was something
+            // and it could be removed, PASV and the refusal once more, and no third time.
+            CHECK(!seen.ok && seen.steps == ((part && (kind & DELETE)) ? 5 : 3));
           }
         }
       }
     }
   }
+  CHECK(bases >= 2 * 100);  // (the stories that differ, of 2 x 32 x 8)
 }
 
 // A name too long for a command is refused before anything is sent, and the longest one works.
@@ -1949,9 +2274,13 @@ static void testUploadPathLimit() {
     CHECK(strcmp(err, "Remote path too long") == 0 && server.log.empty() && server.files.size() == 1);
     CHECK(!ftpPutUploadInPlace(session, useFtps, tooLong.c_str(), (const uint8_t *)"text", 4, err, sizeof(err)));
     CHECK(server.log.empty());
-    // Nothing to upload is no upload: the old file stays.
+    // Nothing to upload is no upload: the old file stays, and no command is sent.
     server.files["/b/keep.json"] = "kept";
+    server.arm(0, NO_FAULT);
     CHECK(!ftpUploadFile(session, useFtps, "/b/keep.json", (const uint8_t *)"", 0, err, sizeof(err)));
+    CHECK(strcmp(err, "No data to upload") == 0 && server.log.empty());
+    CHECK(!ftpUploadFile(session, useFtps, "/b/keep.json", nullptr, 4, err, sizeof(err)));
+    CHECK(strcmp(err, "No data to upload") == 0 && server.log.empty());
     CHECK(server.files["/b/keep.json"] == "kept");
     CHECK(!server.longLine);
     checkSessionAfter(useFtps, session, true);
@@ -2467,6 +2796,25 @@ static void addSnapshot(const char *uid, const char *site, const char *payload) 
 
 static const char *const kCachePath = "/fs/client_config_cache.txt";
 
+// A client's configuration as readClientConfigSnapshots() takes it from the cache: on the line
+// that begins with the uid and a tab, what stands up to the next tab or the line's end.
+static std::string cachedConfigOf(const std::string &cache, const std::string &uid) {
+  for (size_t at = 0; at < cache.size();) {
+    size_t end = cache.find('\n', at);
+    if (end == std::string::npos) {
+      end = cache.size();
+    }
+    const std::string line = cache.substr(at, end - at);
+    if (line.compare(0, uid.size() + 1, uid + "\t") == 0) {
+      const size_t from = uid.size() + 1;
+      const size_t tab = line.find('\t', from);
+      return line.substr(from, tab == std::string::npos ? std::string::npos : tab - from);
+    }
+    at = end + 1;
+  }
+  return "(no line)";
+}
+
 static void testClientConfigRestore() {
   const std::string cfgA = "{\"site\":\"North\",\"monitors\":[{\"n\":\"Tank 1\"},{\"n\":\"Tank 2\"}]}";
   const std::string cfgB = "{\"site\":\"South\",\"monitors\":[{\"n\":\"Well\"}]}";
@@ -2495,6 +2843,9 @@ static void testClientConfigRestore() {
       CHECK(ftpRestoreClientConfigs(session, useFtps, err, sizeof(err), restored));
       CHECK(restored == 3);
       CHECK(localFiles[kCachePath] == "dev:111\t" + cfgA + "\ndev:222\t" + cfgB + "\ndev:333\t" + cfgC + "\n");
+      CHECK(cachedConfigOf(localFiles[kCachePath], "dev:111") == cfgA);
+      CHECK(cachedConfigOf(localFiles[kCachePath], "dev:222") == cfgB);
+      CHECK(cachedConfigOf(localFiles[kCachePath], "dev:333") == cfgC);
       logout(useFtps, session);
     }
 
@@ -2535,6 +2886,25 @@ static void testClientConfigRestore() {
       server.files[kBase + "/clients/dev:222.json"] = longest;
       CHECK(ftpRestoreClientConfigs(session, useFtps, err, sizeof(err), restored) && restored == 1);
       CHECK(localFiles[kCachePath].find("dev:222") == std::string::npos);
+
+      // A tab in a configuration. A line of the cache is "uid<tab>config", and its reader takes a
+      // config up to the first tab: a file with one between two of its values is JSON all the
+      // same, and takes no line (it used to, and came back cut). A tab that is written out in a
+      // text ("\t", as the server writes it) is none, and one at the file's end is a blank that
+      // is dropped. Any other character that ends or breaks a line counts as the tab does.
+      Serial.printed.clear();
+      server.files[kBase + "/clients/dev:111.json"] = "{\"site\":\t\"North\",\"monitors\":[]}";
+      server.files[kBase + "/clients/dev:222.json"] = "{\"site\":\"So\\tuth\"}\t\r\n";
+      server.files[kBase + "/clients/dev:333.json"] = "{\"site\":\"West\",\f\"monitors\":[]}";
+      CHECK(ftpIsWholeJson(server.files[kBase + "/clients/dev:111.json"].data(), 31));  // what the JSON check lets by
+      CHECK(ftpRestoreClientConfigs(session, useFtps, err, sizeof(err), restored) && restored == 1);
+      CHECK(localFiles[kCachePath] == std::string(line) + "dev:222\t{\"site\":\"So\\tuth\"}\n");
+      CHECK(printed("FTP restore: client config not retrieved, local copy kept: dev:111"));
+      CHECK(printed("FTP restore: client config not retrieved: dev:333"));
+      // Read back as the cache is read, the config that was taken is the server's, whole.
+      CHECK(cachedConfigOf(localFiles[kCachePath], "dev:222") == "{\"site\":\"So\\tuth\"}");
+      CHECK(cachedConfigOf(localFiles[kCachePath], "dev:111") == "{\"site\":\"North\",\"held\":true}");
+      CHECK(cachedConfigOf(localFiles[kCachePath], "dev:333") == "(no line)");
       logout(useFtps, session);
     }
 
@@ -2632,13 +3002,37 @@ static void checkBackupOnServer(const char *mark, bool withClients) {
   }
 }
 
+static bool endsWith(const std::string &text, const std::string &end) {
+  return text.size() >= end.size() && text.compare(text.size() - end.size(), end.size(), end) == 0;
+}
+
+// The files that an upload left under its two other names: ".part" and ".prev".
 static unsigned partFilesOnServer() {
   unsigned parts = 0;
   for (std::map<std::string, std::string>::const_iterator it = server.files.begin(); it != server.files.end(); ++it) {
-    const std::string &name = it->first;
-    parts += (name.size() > 5 && name.compare(name.size() - 5, 5, ".part") == 0) ? 1 : 0;
+    parts += (endsWith(it->first, ".part") || endsWith(it->first, ".prev")) ? 1 : 0;
   }
   return parts;
+}
+
+// Was a file asked to be deleted under its own name? (Only what an upload left is ever deleted.)
+static bool anyDeleOfAName() {
+  for (size_t i = 0; i < server.log.size(); ++i) {
+    const std::string &entry = server.log[i];
+    if (entry.compare(0, 5, "DELE ") == 0 && entry.find(".part -> ") == std::string::npos &&
+        entry.find(".prev -> ") == std::string::npos) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static unsigned logged(const std::string &start) {
+  unsigned count = 0;
+  for (size_t i = 0; i < server.log.size(); ++i) {
+    count += server.log[i].compare(0, start.size(), start) == 0 ? 1 : 0;
+  }
+  return count;
 }
 
 // Did any upload go straight onto a file's name?
@@ -2678,15 +3072,42 @@ static void testBackup() {
     CHECK(!server.longLine);
 
     // The next backup, onto the files of the one before, on a server that does not rename onto a
-    // file that is there: each old file goes only once all of its new one is on the server.
+    // file that is there: each old file is renamed aside for the new one, and removed after. No
+    // file is deleted under its own name.
     putLocalFiles("newer");
     server.renamesOntoFile = false;
     server.log.clear();
     result = performFtpBackupDetailed();
     CHECK(result.success && result.filesProcessed == kBackupFileCount + 3 && result.filesFailed == 0);
     checkBackupOnServer("newer", true);
-    CHECK(partFilesOnServer() == 0 && !anyStorOntoAName());
+    CHECK(server.files.size() == kBackupFileCount + 3 && partFilesOnServer() == 0);
+    CHECK(!anyStorOntoAName() && !anyDeleOfAName());
+    CHECK(logged("DELE ") == kBackupFileCount + 3);  // each old file, under its side name
     checkNoJobLeft();
+
+    // A server that takes no file over one that is there, by STOR or by rename (ProFTPD as it is
+    // installed), with what earlier backups left on it when their connection was lost: a part of
+    // one file, an older copy of another under its side name, and both of a third. The backup
+    // replaces every file all the same. (The part used to be in the way of that file's upload,
+    // backup after backup.)
+    putLocalFiles("newest");
+    server.storsOntoFile = false;
+    server.files[kBase + "/server_config.json.part"] = "{\"from\":\"a backup that was cu";
+    server.files[kBase + "/contacts_config.json.prev"] = fileText("oldest", "contacts_config.json");
+    server.files[kBase + "/clients/dev:222.json.part"] = "{\"site\":";
+    server.files[kBase + "/clients/dev:222.json.prev"] = "{\"site\":\"South, long ago\"}";
+    server.log.clear();
+    result = performFtpBackupDetailed();
+    CHECK(result.success && result.filesProcessed == kBackupFileCount + 3 && result.filesFailed == 0);
+    CHECK(result.errorMessage[0] == '\0' && result.failedFiles[0] == '\0');
+    checkBackupOnServer("newest", true);
+    CHECK(server.files.size() == kBackupFileCount + 3 && partFilesOnServer() == 0);
+    CHECK(!anyStorOntoAName() && !anyDeleOfAName());
+    // The two parts and the two older copies, and each old file under its side name.
+    CHECK(logged("DELE ") == kBackupFileCount + 3 + 4);
+    CHECK(logged("STOR ") == kBackupFileCount + 3 + 2);  // two were refused first
+    checkNoJobLeft();
+    CHECK(!hostDog.bitten && !server.longLine);
 
     // The connection is lost while the second file is on its way. The first file is the new one.
     // The second keeps the file of the backup before under its name (it used to be left empty or
@@ -2986,6 +3407,7 @@ int main() {
   testSizeReply();
   testPartPath();
   testWholeJson();
+  testOneLineField();
   testRestoredFileUsable();
   testMakeDirs();
   testUploadStories();

@@ -23,19 +23,22 @@ stores a month's history and a removed client's records there. Until this suite'
 
 This suite tests the code that now does it:
 
-- **`ftpUploadFile()`, `ftpPutUploadInPlace()`, `ftpUploadPartPath()`**: a file goes to
-  `<name>.part`, the server is asked for its size (`SIZE`), and `RNFR`/`RNTO` give it the name. A
-  size other than what was sent ends the upload with the old file still under the name. A server
-  that does not rename onto a file that is there is asked to delete the old file, only after it
-  told that it holds all of the new one, and to rename again. A server that renames nothing, or
-  that tells no size and does not rename onto a file, gets the file straight onto its name as
-  before, is asked for its size after that, and the `.part` copy is deleted.
+- **`ftpUploadFile()`, `ftpPutUploadInPlace()`, `ftpUploadPartPath()`, `ftpPathWithSuffix()`**: a
+  file goes to `<name>.part`, the server is asked for its size (`SIZE`), and `RNFR`/`RNTO` give it
+  the name. A size other than what was sent ends the upload with the old file still under the
+  name. A server that does not rename onto a file that is there has the old file renamed to
+  `<name>.prev`, the new one renamed to the name, and the old one removed: the file under the name
+  is never deleted. A server that renames nothing gets the file straight onto its name as before,
+  is asked for its size after that, and the `.part` copy is deleted. What an earlier upload left
+  is cleared away where it is in the way: a `.part` file on a server that takes no `STOR` onto a
+  file that is there (the upload is then made once more), and an older `.prev` copy, that one only
+  while the name holds a file.
 - **`ftpDownloadFile()`**: what a download brought is compared with the size the server tells.
   It answers whether all of the file came (`FTP_DOWNLOAD_OK`), nothing did (`FTP_DOWNLOAD_NONE`),
   or something came that is not known to be all of it (`FTP_DOWNLOAD_CUT`).
 - **`ftpRestoredFileUsable()`, `ftpIsWholeJson()`**: a restore does not take an empty file, nor a
-  `.json` file that is not one whole JSON object or array. (The check looks for the text's end. It
-  is no judge of every rule of JSON.)
+  `.json` file that is not one whole JSON object or array with nothing but blanks after it. (The
+  check looks for the text's end. It is no judge of every rule of JSON.)
 - **`ftpMakeDirs()`**: each level of a folder path is asked for in turn.
 - **`ftpSendCommand()`, `ftpStoreBuffer()`, `ftpRetrieveBuffer()`, `ftpConnectAndLogin()`** (plain
   FTP): a step that fails has either ended the session or left it with no reply owed, and a
@@ -50,7 +53,8 @@ This suite tests the code that now does it:
 - **`performFtpRestoreDetailed()`, `ftpRestoreClientConfigs()`**: only a file that came whole and
   is usable replaces the local one, the largest file of a backup comes back, a list of clients
   that came short leaves the cache as it is, and a client's configuration that is cut, has a line
-  break in it or is longer than a snapshot holds does not take a line of the cache.
+  break, a tab or another control character in it (`ftpIsOneLineField()`), or is longer than a
+  snapshot holds does not take a line of the cache.
 - **`ftpJobBegin()`, `ftpJobEnd()`, `serviceTransferWatchdog()`, `ftpGuardTick()`** and the rest of
   the guard: while an FTP job runs the web server's listener is closed and a ticker kicks the
   watchdog, `FTP_GUARD_KICKS` times at most after the sketch's own last kick. A connect that is
@@ -75,13 +79,14 @@ fails the build.
 What the lifted code talks to is in the test:
 
 - **One FTP server in memory**: its files and folders, and what kind of server it is (whether it
-  tells sizes, renames, renames onto a file that is there, deletes: 16 kinds). It can lose any one
-  reply in four ways (the connection goes before the command is done, or after it; the reply never
-  comes; the reply comes late), cut any transfer after a part (saying 226 or 426, with the
-  client's write taking all bytes or not, or saying nothing more), refuse a data connection or a
-  `STOR`, be off (with the connect held for a time), and it keeps the story of one file's name:
-  every state the name was in, and whether a delete or a direct `STOR` came before the server had
-  refused to rename.
+  tells sizes, renames, renames onto a file that is there, deletes, takes a `STOR` onto a file
+  that is there: 32 kinds). It can lose any one reply in four ways (the connection goes before the
+  command is done, or after it; the reply never comes; the reply comes late), cut any transfer
+  after a part (saying 226 or 426, with the client's write taking all bytes or not, or saying
+  nothing more), refuse a data connection, a `STOR` or a rename onto a name that is free, be off
+  (with the connect held for a time), and it keeps the story of one file's name: every state the
+  name was in, whether the file under it was asked to be deleted, and whether it was moved aside
+  or written straight onto before the server had refused to rename.
 - **Two ways to it.** A stand-in for `EthernetClient`, byte by byte, which the sketch's plain FTP
   code drives. And a stand-in for the FTPS library's `FtpsClient` with the calls the sketch makes,
   which keeps the rule the library gives: a call that fails has either closed the session
@@ -90,19 +95,28 @@ What the lifted code talks to is in the test:
 - **A clock** that only the test moves (nothing sleeps), with a watchdog of 30 s and the
   `mbed::Ticker` that the guard uses, both run by that clock.
 
-The upload test runs `ftpUploadFile()` over both ways, against each of the 16 kinds of server, with
-and without an old file under the name, with each reply lost in each of the four ways, each
-transfer cut, each data connection and each `STOR` refused. After every run it checks what the name
-holds (on success the new file, all of it; on failure what it held, or the new file), that the old
-file was deleted only after the server told that it holds all of the new one, that nothing but the
-rename touched the name on a server that renames, that the session is open and in step or ended,
-and that a lost reply was waited for once. The download test runs `ftpDownloadFile()` over both
+The upload test runs `ftpUploadFile()` over both ways, against each of the 32 kinds of server, with
+and without an old file under the name, and with and without what earlier uploads left under the
+two other names, with each reply lost in each of the four ways, each transfer cut, each data
+connection, each `STOR` and the renames onto the name refused. (A leftover that changes nothing of
+what is sent is run once, without the faults.) After every run it checks what the name holds: on
+success the new file, all of it; on failure what it held, or the new file, or, between the two
+renames on a server that does not rename onto a file, nothing, with the old file under `.prev` and
+all of the new one under `.part`. It checks that the file under the name was never asked to be
+deleted, that it was moved aside only after the server had refused the rename and while it held
+all of the new file, that an older `.prev` copy was removed only while the name held a file, that
+nothing but the rename touched the name on a server that renames, that the session is open and in
+step or ended, and that a lost reply was waited for once. Whether an upload ends well when nothing
+is lost is compared with the test's own account of what each kind of server lets be done. The
+download test runs `ftpDownloadFile()` over both
 ways against a server that tells sizes and one that does not: each reply lost in each way, the
 transfer cut after a part (with the server saying 226, 426, or nothing more), no such file, no data
 connection, and files around the end of the room that was given. After every run it checks that
 the buffer holds all of the file or the length is 0, and that nothing was written past the room.
 The backup and the restore run whole, over both ways, against a server that was never used, one
-that holds the backup before, one that loses the connection in the middle, and one that is off.
+that holds the backup before, one that does not rename onto a file, one that takes no file over
+another and holds what cut backups left, one that loses the connection in the middle, and one that
+is off.
 
 The server's own files (`readFileToBuffer()`, `writeBufferToFile()`, `serverWriteFileAtomic()`)
 are a map in the test, which can refuse a write or a read.

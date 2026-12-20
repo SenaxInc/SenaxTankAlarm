@@ -40,7 +40,8 @@ OPTIMIZE := -O2 -Werror
 # (those have sizes that the #defines give). The structs and the table of the backup's files are
 # lifted by this suite's lift_blocks.py: lift_from_sketch.py takes neither.
 DEFINES   := FTP_PATH_DEFAULT FTP_TIMEOUT_MS FTP_MAX_FILE_BYTES FTP_UPLOAD_PART_SUFFIX \
-             FTP_REMOTE_PATH_MAX FTP_GUARD_TICK_SECONDS FTP_GUARD_KICKS \
+             FTP_UPLOAD_PREV_SUFFIX FTP_REMOTE_PATH_MAX FTP_COMMAND_LINE_BYTES \
+             FTP_GUARD_TICK_SECONDS FTP_GUARD_KICKS \
              FTP_SIZE_KNOWN FTP_SIZE_UNKNOWN FTP_SIZE_SESSION_LOST \
              FTP_DOWNLOAD_OK FTP_DOWNLOAD_NONE FTP_DOWNLOAD_CUT \
              FTP_BACKUP_DISABLE_WATCHDOG_KICK_DIAG FTP_BACKUP_FTPS_RECONNECT_PER_FILE_DIAG \
@@ -51,8 +52,8 @@ DEFINES   := FTP_PATH_DEFAULT FTP_TIMEOUT_MS FTP_MAX_FILE_BYTES FTP_UPLOAD_PART_
              MAX_CLIENT_CONFIG_SNAPSHOTS CLIENT_CONFIG_SNAPSHOT_PAYLOAD_MAX CLIENT_CONFIG_CACHE_LINE_MAX \
              SERVER_CONFIG_PATH CONTACTS_CONFIG_PATH CLIENT_CONFIG_CACHE_PATH CALIBRATION_LOG_PATH \
              SENSOR_REGISTRY_PATH CLIENT_METADATA_CACHE_PATH PANEL_ESTIMATES_PATH
-VARIABLES := gFtpFileBuffer gFtpGuardKicksLeft gFtpGuardDepth gFtpGuardTicking gBackupInProgress \
-             gClientConfigs gClientConfigCount gPanelEstimatesRestored
+VARIABLES := gFtpFileBuffer gFtpStoreNotTaken gFtpGuardKicksLeft gFtpGuardDepth gFtpGuardTicking \
+             gBackupInProgress gClientConfigs gClientConfigCount gPanelEstimatesRestored
 FUNCTIONS := safeSleep \
              ftpReadResponse ftpSendCommand ftpConnectAndLogin ftpEnterPassive buildRemoteBaseDir \
              buildRemotePath ftpMakeDir ftpStoreBuffer ftpRetrieveBuffer ftpQuit \
@@ -60,9 +61,10 @@ FUNCTIONS := safeSleep \
              ftpGuardStop ftpJobBegin ftpJobEnd \
              ftpsProgressKick ftpsErrorName ftpsSessionLikelyDead ftpsAppendDiagnostics \
              ftpsConnectAndLogin ftpsStoreBuffer ftpsRetrieveBuffer ftpsQuit \
-             ftpRemoteSessionLost ftpRemoteStore ftpRemoteRetrieve ftpParseSizeReply ftpRemoteSize \
-             ftpRemoteRename ftpRemoteDelete ftpRemoteMakeDir ftpMakeDirs ftpUploadPartPath \
-             ftpPutUploadInPlace ftpUploadFile ftpDownloadFile ftpIsWholeJson ftpRestoredFileUsable \
+             ftpRemoteSessionLost ftpRemoteStore ftpRemoteStoreNotTaken ftpRemoteRetrieve \
+             ftpParseSizeReply ftpRemoteSize ftpRemoteRename ftpRemoteDelete ftpRemoteMakeDir \
+             ftpMakeDirs ftpPathWithSuffix ftpUploadPartPath ftpPutUploadInPlace ftpUploadFile \
+             ftpDownloadFile ftpIsWholeJson ftpIsOneLineField ftpRestoredFileUsable \
              findClientConfigSnapshot formatClientConfigLine ftpBackupClientConfigs \
              ftpRestoreClientConfigs performFtpBackupDetailed performFtpRestoreDetailed
 

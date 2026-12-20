@@ -270,16 +270,30 @@
 
 // An upload goes to the file's name with this at its end, and takes the name once the server
 // holds all of it (ftpUploadFile()). A file left under such a name is an upload that did not
-// end: nothing reads it, and the next upload of the file writes over it.
+// end: nothing reads it, and the next upload of the file writes over it or removes it.
 #ifndef FTP_UPLOAD_PART_SUFFIX
 #define FTP_UPLOAD_PART_SUFFIX ".part"
 #endif
 
-// The longest remote path that a command is sent for. "STOR " and a path of this length fill
-// the 160 byte command line of the plain FTP helpers, the shortest line a path goes into.
-#ifndef FTP_REMOTE_PATH_MAX
-#define FTP_REMOTE_PATH_MAX 154
+// On a server that does not rename onto a file that is there, the file of the last upload has
+// its name with this at its end for the time of two commands, while the new one takes the name
+// (ftpPutUploadInPlace()). A file left under such a name is the older copy: nothing reads it,
+// and the next upload of the file removes it. No longer than the suffix above.
+#ifndef FTP_UPLOAD_PREV_SUFFIX
+#define FTP_UPLOAD_PREV_SUFFIX ".prev"
 #endif
+
+// The longest remote path that a command is sent for: what the FTPS library sends behind a
+// four-letter command (its command line is 192 bytes; a longer path ends the session in library
+// 0.3.0). The plain FTP helpers' command lines are as long (FTP_COMMAND_LINE_BYTES). An upload's
+// name needs room for the suffix above: the longest path the server builds for one is a removed
+// client's archive, 152 characters with a 63-character FTP path and a Notecard's id (180 with a
+// server id as long as its room takes).
+#ifndef FTP_REMOTE_PATH_MAX
+#define FTP_REMOTE_PATH_MAX 186
+#endif
+#define FTP_COMMAND_LINE_BYTES (FTP_REMOTE_PATH_MAX + 6)  // "STOR ", the path, and the 0 at its end
+static_assert(FTP_REMOTE_PATH_MAX <= 186, "the FTPS library sends no longer path behind a four-letter command");
 
 // The watchdog's guard while an FTP job runs (FtpJobScope): a ticker kicks the watchdog every
 // FTP_GUARD_TICK_SECONDS, and FTP_GUARD_KICKS times at most after the sketch's own last kick.
@@ -1086,6 +1100,7 @@ static void serviceTransferWatchdog();
 // function of the sketch, and one that names FtpSession needs its declaration in front of it.
 static bool ftpRemoteSessionLost(FtpSession &session, bool useFtps);
 static bool ftpRemoteStore(FtpSession &session, bool useFtps, const char *remotePath, const uint8_t *data, size_t len, char *error, size_t errorSize);
+static bool ftpRemoteStoreNotTaken(FtpSession &session, bool useFtps);
 static bool ftpRemoteRetrieve(FtpSession &session, bool useFtps, const char *remotePath, char *out, size_t outMax, size_t &outLen, char *error, size_t errorSize);
 static int ftpRemoteSize(FtpSession &session, bool useFtps, const char *remotePath, size_t &bytes);
 static bool ftpRemoteRename(FtpSession &session, bool useFtps, const char *fromPath, const char *toPath, char *error, size_t errorSize);
@@ -7113,7 +7128,7 @@ static bool ftpMakeDir(FtpSession &session, const char *dir, char *error, size_t
     snprintf(error, errorSize, "MKD: empty dir");
     return false;
   }
-  char cmd[160];
+  char cmd[FTP_COMMAND_LINE_BYTES];
   snprintf(cmd, sizeof(cmd), "MKD %s", dir);
   int code = 0;
   char msg[128];
@@ -7126,7 +7141,13 @@ static bool ftpMakeDir(FtpSession &session, const char *dir, char *error, size_t
   return false;
 }
 
+// true after an ftpStoreBuffer() that failed with the session left open and the file not on the
+// server: the server refused the STOR, or the write did not take all of the file
+// (ftpRemoteStoreNotTaken() reads it for ftpUploadFile()).
+static bool gFtpStoreNotTaken = false;
+
 static bool ftpStoreBuffer(FtpSession &session, const char *remoteFile, const uint8_t *data, size_t len, char *error, size_t errorSize) {
+  gFtpStoreNotTaken = false;
   if (!data || len == 0) {
     snprintf(error, errorSize, "No data to upload");
     return false;
@@ -7145,12 +7166,18 @@ static bool ftpStoreBuffer(FtpSession &session, const char *remoteFile, const ui
     return false;
   }
 
-  char cmd[160];
+  char cmd[FTP_COMMAND_LINE_BYTES];
   snprintf(cmd, sizeof(cmd), "STOR %s", remoteFile);
   int code = 0;
   char msg[128];
-  if (!ftpSendCommand(session, cmd, code, msg, sizeof(msg)) || code >= 400) {
-    snprintf(error, errorSize, "STOR rejected");
+  const bool answered = ftpSendCommand(session, cmd, code, msg, sizeof(msg));
+  if (!answered || code >= 400) {
+    gFtpStoreNotTaken = answered;  // refused: the session goes on
+    if (answered) {
+      snprintf(error, errorSize, "STOR rejected: %.90s", msg);  // the server's words tell why
+    } else {
+      snprintf(error, errorSize, "STOR rejected");
+    }
     dataClient.stop();
     return false;
   }
@@ -7167,6 +7194,7 @@ static bool ftpStoreBuffer(FtpSession &session, const char *remoteFile, const ui
     return false;
   }
   if (written != len) {
+    gFtpStoreNotTaken = true;
     snprintf(error, errorSize, "Short write");
     return false;
   }
@@ -7192,7 +7220,7 @@ static bool ftpRetrieveBuffer(FtpSession &session, const char *remoteFile, char 
     return false;
   }
 
-  char cmd[160];
+  char cmd[FTP_COMMAND_LINE_BYTES];
   snprintf(cmd, sizeof(cmd), "RETR %s", remoteFile);
   int code = 0;
   char msg[128];
@@ -7916,6 +7944,15 @@ static bool ftpRemoteStore(FtpSession &session, bool useFtps, const char *remote
                  : ftpStoreBuffer(session, remotePath, data, len, error, errorSize);
 }
 
+// true where the ftpRemoteStore() just before failed with the session left open and the file not
+// on the server: the server refused the STOR, or the write did not take all of the file. (The
+// FTPS library tells the two by one code, which is why both count here.) Not after a failure
+// that says nothing of the server's file: no data connection, or a reply that was lost.
+static bool ftpRemoteStoreNotTaken(FtpSession &session, bool useFtps) {
+  return useFtps ? gFtpsClient.lastError() == FtpsError::TransferFailed
+                 : (gFtpStoreNotTaken && session.ctrl.connected());
+}
+
 static bool ftpRemoteRetrieve(FtpSession &session, bool useFtps, const char *remotePath, char *out, size_t outMax,
                               size_t &outLen, char *error, size_t errorSize) {
   return useFtps ? ftpsRetrieveBuffer(remotePath, out, outMax, outLen, error, errorSize)
@@ -7958,7 +7995,7 @@ static int ftpRemoteSize(FtpSession &session, bool useFtps, const char *remotePa
     bytes = 0;
     return ftpsIsSessionDead(gFtpsClient.lastError()) ? FTP_SIZE_SESSION_LOST : FTP_SIZE_UNKNOWN;
   }
-  char cmd[160];
+  char cmd[FTP_COMMAND_LINE_BYTES];
   snprintf(cmd, sizeof(cmd), "SIZE %s", remotePath);
   int code = 0;
   char msg[128];
@@ -7978,7 +8015,7 @@ static bool ftpRemoteRename(FtpSession &session, bool useFtps, const char *fromP
     ftpsAppendDiagnostics(error, errorSize);
     return false;
   }
-  char cmd[160];
+  char cmd[FTP_COMMAND_LINE_BYTES];
   int code = 0;
   char msg[128];
   snprintf(cmd, sizeof(cmd), "RNFR %s", fromPath);
@@ -8007,7 +8044,7 @@ static bool ftpRemoteDelete(FtpSession &session, bool useFtps, const char *remot
     char err[96];
     return gFtpsClient.dele(remotePath, err, sizeof(err));
   }
-  char cmd[160];
+  char cmd[FTP_COMMAND_LINE_BYTES];
   snprintf(cmd, sizeof(cmd), "DELE %s", remotePath);
   int code = 0;
   char msg[128];
@@ -8054,18 +8091,25 @@ static bool ftpMakeDirs(FtpSession &session, bool useFtps, const char *dir, char
   return ftpRemoteMakeDir(session, useFtps, dir, error, errorSize);
 }
 
-// The name an upload has until the server holds all of it. false when the path, with the suffix
-// on, is longer than a command is sent for.
-static bool ftpUploadPartPath(const char *remotePath, char *out, size_t outSize) {
+// A file's name with a suffix on. false when that is longer than a command is sent for.
+static bool ftpPathWithSuffix(const char *remotePath, const char *suffix, char *out, size_t outSize) {
   if (!remotePath || remotePath[0] == '\0' || !out) {
     return false;
   }
-  const size_t need = strlen(remotePath) + strlen(FTP_UPLOAD_PART_SUFFIX);
-  if (need > FTP_REMOTE_PATH_MAX || need >= outSize) {
+  const size_t pathLen = strlen(remotePath);
+  const size_t suffixLen = strlen(suffix);
+  if (pathLen + suffixLen > FTP_REMOTE_PATH_MAX || pathLen + suffixLen >= outSize) {
     return false;
   }
-  snprintf(out, outSize, "%s%s", remotePath, FTP_UPLOAD_PART_SUFFIX);
+  memcpy(out, remotePath, pathLen);
+  memcpy(out + pathLen, suffix, suffixLen + 1);  // with its 0
   return true;
+}
+
+// The name an upload has until the server holds all of it. false when the path, with the suffix
+// on, is longer than a command is sent for.
+static bool ftpUploadPartPath(const char *remotePath, char *out, size_t outSize) {
+  return ftpPathWithSuffix(remotePath, FTP_UPLOAD_PART_SUFFIX, out, outSize);
 }
 
 // The second half of an upload: "<name>.part" is on the server, its STOR was confirmed, and it
@@ -8073,20 +8117,31 @@ static bool ftpUploadPartPath(const char *remotePath, char *out, size_t outSize)
 //  - The server is asked for its size first. A size other than what was sent ends the upload
 //    here, and the last good file keeps the name. A server that does not tell a size is taken at
 //    its word for the STOR it confirmed.
-//  - RNFR and RNTO put it in place. Most servers rename onto a file that is there. Those that do
-//    not (pyftpdlib and others on Windows) are asked to delete the old file and to rename again:
-//    for the time of those two commands the server holds the new file under its ".part" name
-//    alone. The old file is deleted only when the server has told that it holds all of the new
-//    one.
-//  - A server that renames nothing (an account without that right), or that tells no size and
-//    does not rename onto a file, gets the file the old way, straight onto its name, and is
-//    asked for its size after that. Such a server is no worse off than it was.
+//  - RNFR and RNTO put it in place. Most servers rename onto a file that is there.
+//  - Those that do not (pyftpdlib on Windows, where a rename replaces no file; ProFTPD with
+//    "AllowOverwrite off") get the old file renamed to "<name>.prev", the new one renamed to the
+//    name, and the old one removed. The file under the name is never deleted: for the time of
+//    the two renames the server holds the old file under ".prev" and the new one under ".part".
+//    Which of RNFR and RNTO a server refused is not asked (the FTPS library tells both by one
+//    code): a server that renames nothing refuses the old file's rename as well, and nothing of
+//    it has changed then.
+//  - An older copy that is left under ".prev" (an upload lost its connection before it removed
+//    it) is in the way of that rename. It is removed for one more try, while the name holds a
+//    file.
+//  - Where the new file's rename is refused with the name free, the old file gets its name back.
+//  - A server that renames nothing (an account without that right) gets the file the old way,
+//    straight onto its name, and is asked for its size after that. Such a server is no worse off
+//    than it was.
 // false leaves the session open, unless the control connection was lost on the way
 // (ftpRemoteSessionLost()).
 static bool ftpPutUploadInPlace(FtpSession &session, bool useFtps, const char *remotePath, const uint8_t *data,
                                 size_t len, char *error, size_t errorSize) {
+  static_assert(sizeof(FTP_UPLOAD_PREV_SUFFIX) <= sizeof(FTP_UPLOAD_PART_SUFFIX),
+                "a name that takes the upload's suffix must take the old file's too");
   char partPath[FTP_REMOTE_PATH_MAX + 1];
-  if (!ftpUploadPartPath(remotePath, partPath, sizeof(partPath))) {
+  char prevPath[FTP_REMOTE_PATH_MAX + 1];
+  if (!ftpUploadPartPath(remotePath, partPath, sizeof(partPath)) ||
+      !ftpPathWithSuffix(remotePath, FTP_UPLOAD_PREV_SUFFIX, prevPath, sizeof(prevPath))) {
     snprintf(error, errorSize, "Remote path too long");
     return false;
   }
@@ -8110,18 +8165,43 @@ static bool ftpPutUploadInPlace(FtpSession &session, bool useFtps, const char *r
     return false;
   }
 
-  if (said == FTP_SIZE_KNOWN) {
-    // Not renamed onto the old file, and the server holds all of the new one: without the old
-    // one, then.
-    (void)ftpRemoteDelete(session, useFtps, remotePath);
-    if (ftpRemoteSessionLost(session, useFtps)) {
-      snprintf(error, errorSize, "Connection lost while the old file was replaced");
-      return false;
+  // Refused, and error tells with what words. The old file out of the way, then.
+  char sideErr[96];
+  bool aside = ftpRemoteRename(session, useFtps, remotePath, prevPath, sideErr, sizeof(sideErr));
+  if (!aside && !ftpRemoteSessionLost(session, useFtps)) {
+    // What an earlier upload left under the side name can be in the way of that: an older copy,
+    // which is removed for one more try. Only while the name holds a file, though: after an
+    // upload that lost its connection between the two renames, the side name has the one copy of
+    // the old file. A server that tells sizes is asked. One that does not is taken to have
+    // refused the first rename for the file that has the name.
+    bool nameHeld = true;
+    if (said == FTP_SIZE_KNOWN) {
+      size_t unused = 0;
+      nameHeld = ftpRemoteSize(session, useFtps, remotePath, unused) == FTP_SIZE_KNOWN;
     }
+    if (nameHeld && ftpRemoteDelete(session, useFtps, prevPath)) {
+      aside = ftpRemoteRename(session, useFtps, remotePath, prevPath, sideErr, sizeof(sideErr));
+    }
+  }
+  if (ftpRemoteSessionLost(session, useFtps)) {
+    snprintf(error, errorSize, "Connection lost while the old file was moved aside");
+    return false;
+  }
+  if (aside) {
     if (ftpRemoteRename(session, useFtps, partPath, remotePath, error, errorSize)) {
+      (void)ftpRemoteDelete(session, useFtps, prevPath);  // the old file, now that the new one has the name
       return true;
     }
     if (ftpRemoteSessionLost(session, useFtps)) {
+      return false;
+    }
+    // Refused with the name free. The old file takes its name back, and the upload goes on the
+    // old way. Where the server does not give the name back either, the upload ends here: the
+    // old file is under ".prev" and the new one under ".part", and error tells of the refusal.
+    if (!ftpRemoteRename(session, useFtps, prevPath, remotePath, sideErr, sizeof(sideErr))) {
+      if (ftpRemoteSessionLost(session, useFtps)) {
+        snprintf(error, errorSize, "Connection lost while the old file was put back");
+      }
       return false;
     }
   }
@@ -8146,6 +8226,12 @@ static bool ftpPutUploadInPlace(FtpSession &session, bool useFtps, const char *r
 
 // One file to the server: to "<name>.part", and from there to its name (ftpPutUploadInPlace()).
 // Until the last step has worked, the file that was there before keeps the name.
+//
+// An upload that was cut leaves its part on the server, and most servers let the next upload
+// write over it. One that lets no file be written over (ProFTPD as it is installed:
+// "AllowOverwrite off") refuses the STOR for as long as that part is there, backup after backup.
+// So where the server did not take the upload and the session goes on, the part is removed, and
+// if there was one to remove, the upload is tried once more.
 static bool ftpUploadFile(FtpSession &session, bool useFtps, const char *remotePath, const uint8_t *data, size_t len,
                           char *error, size_t errorSize) {
   char partPath[FTP_REMOTE_PATH_MAX + 1];
@@ -8153,8 +8239,24 @@ static bool ftpUploadFile(FtpSession &session, bool useFtps, const char *remoteP
     snprintf(error, errorSize, "Remote path too long");
     return false;
   }
-  if (!ftpRemoteStore(session, useFtps, partPath, data, len, error, errorSize)) {
+  if (!data || len == 0) {
+    snprintf(error, errorSize, "No data to upload");  // (and no command: ftpRemoteStoreNotTaken() speaks of a STOR)
     return false;
+  }
+  if (!ftpRemoteStore(session, useFtps, partPath, data, len, error, errorSize)) {
+    if (!ftpRemoteStoreNotTaken(session, useFtps)) {
+      return false;
+    }
+    if (!ftpRemoteDelete(session, useFtps, partPath)) {
+      // No part to remove: error keeps the STOR's words. Or the connection went with the DELE.
+      if (ftpRemoteSessionLost(session, useFtps)) {
+        snprintf(error, errorSize, "Connection lost after the upload was refused");
+      }
+      return false;
+    }
+    if (!ftpRemoteStore(session, useFtps, partPath, data, len, error, errorSize)) {
+      return false;
+    }
   }
   return ftpPutUploadInPlace(session, useFtps, remotePath, data, len, error, errorSize);
 }
@@ -8190,9 +8292,11 @@ static int ftpDownloadFile(FtpSession &session, bool useFtps, const char *remote
   return FTP_DOWNLOAD_OK;
 }
 
-// true when text is one whole JSON object or array. A download that was cut, and a file that an
-// upload cut on the server, end before their last bracket. The filter lets nothing through, so
-// nothing of what is read is kept, and a file of any size is checked without memory for it.
+// true when text is one whole JSON object or array, and nothing else. A download that was cut,
+// and a file that an upload cut on the server, end before their last bracket. The filter lets
+// nothing through, so nothing of what is read is kept, and a file of any size is checked without
+// memory for it. ArduinoJson stops where the object or array closes, so what it took is counted,
+// and only blanks and line ends may follow: {"a":1}{"b": is not one whole text.
 // It looks for the text's end and is no judge of every rule of JSON: what ArduinoJson passes
 // over unread it does not check in full ({"a":} counts as whole). It reads as deep as
 // ArduinoJson does, 10 levels, as the loaders of these files do.
@@ -8204,10 +8308,46 @@ static bool ftpIsWholeJson(const char *text, size_t len) {
   if (i >= len || (text[i] != '{' && text[i] != '[')) {
     return false;
   }
+  // The text, read a character at a time: at is how much of it has been taken.
+  struct CountingReader {
+    const char *text;
+    size_t len;
+    size_t at;
+    int read() {
+      return at < len ? (unsigned char)text[at++] : -1;
+    }
+    size_t readBytes(char *buffer, size_t length) {
+      size_t n = 0;
+      while (n < length && at < len) {
+        buffer[n++] = text[at++];
+      }
+      return n;
+    }
+  };
+  CountingReader reader = {text, len, 0};
   JsonDocument keepNothing;
   keepNothing.set(false);
   JsonDocument doc;
-  return deserializeJson(doc, text, len, DeserializationOption::Filter(keepNothing)) == DeserializationError::Ok;
+  if (deserializeJson(doc, reader, DeserializationOption::Filter(keepNothing)) != DeserializationError::Ok) {
+    return false;
+  }
+  for (i = reader.at; i < len; ++i) {
+    if (!isspace((unsigned char)text[i])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// true when text can stand as one field of a line: no tab, no line end, no other control
+// character. (A JSON text as the server writes it holds none: inside a string they are escaped.)
+static bool ftpIsOneLineField(const char *text) {
+  for (const unsigned char *p = (const unsigned char *)text; *p != 0; ++p) {
+    if (*p < 0x20) {
+      return false;
+    }
+  }
+  return true;
 }
 
 // What a restore asks of a downloaded file before it writes it over the local one.
@@ -8737,11 +8877,12 @@ static bool ftpRestoreClientConfigs(FtpSession &session, bool useFtps, char *err
             while(cEnd >= cStart && isspace(*cEnd)) *cEnd-- = 0;
             
             // What takes a client's line in the cache is one whole JSON text that fits a
-            // snapshot and stands on one line. A file that an upload cut on the server ends
-            // before its last bracket, and one with a line break in it would be read back as
-            // two lines.
+            // snapshot and stands on one line, as one of its fields. A file that an upload cut
+            // on the server ends before its last bracket, one with a line break in it would be
+            // read back as two lines, and one with a tab in it would be read back up to that
+            // tab (readClientConfigSnapshots()).
             const size_t cLen = strlen(cStart);
-            if (cLen > 0 && cLen < CLIENT_CONFIG_SNAPSHOT_PAYLOAD_MAX && strchr(cStart, '\n') == nullptr &&
+            if (cLen > 0 && cLen < CLIENT_CONFIG_SNAPSHOT_PAYLOAD_MAX && ftpIsOneLineField(cStart) &&
                 ftpIsWholeJson(cStart, cLen)) {
                 cacheContent += uid;
                 cacheContent += '\t';
