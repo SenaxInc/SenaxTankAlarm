@@ -193,10 +193,8 @@ static const char *const kRegistryReadings[] = {
   "sensorVoltage",
   "lastUpdateEpoch",     // the time of the last report. One that ends a long silence does not
                          // wait all the same: sensorRegistryBehind() looks at this field.
-  "previousValue",       // the earlier level and its time, for the 24-hour comparison
-  "previousLevelEpoch",
-  "readingEpoch",        // pull request 332's: when the level was measured. Every report
-                         // brings it, with the level it belongs to. Not saved before 332.
+  "readingEpoch",        // when the level was measured, where its note says so. A report
+                         // brings it with the level it belongs to.
 };
 
 // Readings of a client (FLASH_METADATA_READINGS_SAVE_MS)
@@ -238,7 +236,6 @@ struct SavedWith {
   std::vector<const char *> with;
 };
 static const SavedWith kRegistrySavedWith[] = {
-  {"previousValue", {"previousLevelEpoch"}},          // the earlier level, with its time
   {"smsAlertsInLastHour", {"lastSmsAlertEpoch"}},     // the SMS count of the hour that began then
 };
 static const SavedWith kMetadataSavedWith[] = {
@@ -280,10 +277,9 @@ static const SetTest kRegistrySetTests[] = {
   {"sensorVoltage", ">0.0f", "0: the report had no such reading, and a reading is above zero"},
   {"alarmType", "[0]!='\\0'", "an empty text"},
   {"firstSeenEpoch", ">0.0", "0: no time"},
-  {"previousLevelEpoch", ">0.0", "0: no earlier level yet"},
   {"lastSmsAlertEpoch", ">0.0", "0: no SMS was sent"},
   {"reminderSnoozeEpoch", ">0.0", "0: not snoozed"},
-  {"readingEpoch", ">0.0", "0: no time of the measurement (pull request 332's field)"},
+  {"readingEpoch", ">0.0", "0: no note said when the level was measured"},
 };
 static const SetTest kMetadataSetTests[] = {
   {"vinVoltage", ">0.0f", "0: no supply voltage was reported, and a voltage is above zero"},
@@ -305,7 +301,7 @@ static const SetTest kMetadataSetTests[] = {
 // `double` that a `float` holds exactly gets seven digits from ArduinoJson, and a whole time
 // comes back minutes off. The cast is for these alone: of any other field it would drop a
 // part of the value (and none of these may be read by a hash).
-static const char *const kRegistryInSeconds[] = {"lastUpdateEpoch", "previousLevelEpoch", "readingEpoch"};
+static const char *const kRegistryInSeconds[] = {"lastUpdateEpoch", "readingEpoch"};
 static const char *const kMetadataInSeconds[] = {"locationEpoch"};
 
 // One saved file: its two functions, how both walk the records, and what this test knows

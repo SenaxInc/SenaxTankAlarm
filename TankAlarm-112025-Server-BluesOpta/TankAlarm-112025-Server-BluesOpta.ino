@@ -270,6 +270,46 @@
 #define FTP_MAX_FILE_BYTES 24576UL
 #endif
 
+// An upload goes to the file's name with this at its end, and takes the name once the server
+// holds all of it (ftpUploadFile()). A file left under such a name is an upload that did not
+// end: nothing reads it, and the next upload of the file writes over it or removes it.
+#ifndef FTP_UPLOAD_PART_SUFFIX
+#define FTP_UPLOAD_PART_SUFFIX ".part"
+#endif
+
+// On a server that does not rename onto a file that is there, the file of the last upload has
+// its name with this at its end for the time of two commands, while the new one takes the name
+// (ftpPutUploadInPlace()). A file left under such a name is the older copy: nothing reads it,
+// and an upload of the file that has to move the old file aside removes it first, once the
+// server has said that the name holds a file. No longer than the suffix above.
+#ifndef FTP_UPLOAD_PREV_SUFFIX
+#define FTP_UPLOAD_PREV_SUFFIX ".prev"
+#endif
+
+// The longest remote path that a command is sent for: what the FTPS library sends behind a
+// four-letter command (its command line is 192 bytes; a longer path ends the session in library
+// 0.3.0). The plain FTP helpers' command lines are as long (FTP_COMMAND_LINE_BYTES). An upload's
+// name needs room for the suffix above: the longest path the server builds for one is a removed
+// client's archive, 152 characters with a 63-character FTP path and a Notecard's id (180 with a
+// server id as long as its room takes).
+#ifndef FTP_REMOTE_PATH_MAX
+#define FTP_REMOTE_PATH_MAX 186
+#endif
+#define FTP_COMMAND_LINE_BYTES (FTP_REMOTE_PATH_MAX + 6)  // "STOR ", the path, and the 0 at its end
+static_assert(FTP_REMOTE_PATH_MAX <= 186, "the FTPS library sends no longer path behind a four-letter command");
+
+// The watchdog's guard while an FTP job runs (FtpJobScope): a ticker kicks the watchdog every
+// FTP_GUARD_TICK_SECONDS, and FTP_GUARD_KICKS times at most after the sketch's own last kick.
+// With 8 kicks 5 s apart the last one comes 35 to 40 s after the sketch last ran, which carries
+// a connect that the stack holds for 31 s. A call that never returns is still ended by the
+// watchdog, 30 s after the last of them.
+#ifndef FTP_GUARD_TICK_SECONDS
+#define FTP_GUARD_TICK_SECONDS 5
+#endif
+#ifndef FTP_GUARD_KICKS
+#define FTP_GUARD_KICKS 8
+#endif
+
 // How many times in all a saved configuration that is there and does not read is read (the
 // first read counts), and how long the wait in between is, before the server runs on the
 // defaults (which are then not saved).
@@ -564,6 +604,17 @@ struct SensorRecord {
   float currentValue;         // Latest reading in the sensor's own measurement unit
                               // (inches for level, psi for pressure, rpm for engines,
                               // gpm for flow, 1.0/0.0 for digital float switches).
+  // When currentValue was measured, in whole seconds, where the note that brought the value
+  // says so (noteValueEpoch() for a telemetry or an alarm note; a daily report's and an
+  // unload's own time). 0: no note dated the value. That is a value out of a registry file
+  // that an older version saved, the stand-in for a faulted read or for a note without a
+  // level, the level in an alarm's clear or in a relay timeout's note, and an older client's
+  // value that it flagged, sent on demand or sent in an alarm note.
+  // A sensor's 24 hour change is counted back from here (sensorChange24h()) and not from
+  // lastUpdateEpoch, which for a telemetry or an alarm note is when the note reached the
+  // server: minutes after the reading as a rule, hours or days after it when the client was
+  // out of reach or sent the value again.
+  double readingEpoch;
   float sensorMa;             // Raw 4-20mA sensor reading (0 if not available)
   float sensorVoltage;        // Raw voltage sensor reading (0 if not available)
   // Fix 13 (v2.0.52): Transient fault string from current-loop sensor reads.
@@ -581,9 +632,6 @@ struct SensorRecord {
   char alarmType[24];
   double lastUpdateEpoch;
   double firstSeenEpoch;        // When this record was first created (for archive naming)
-  // 24-hour change tracking (computed server-side)
-  float previousValue;        // Reading from ~24h ago, in the sensor's own measurement unit
-  double previousLevelEpoch;  // When the previous value was recorded
   // Rate limiting for SMS alerts
   double lastSmsAlertEpoch;
   uint8_t smsAlertsInLastHour;
@@ -1053,6 +1101,9 @@ static void loadHotTierSnapshot();
 static bool loadFtpArchiveCached(uint16_t year, uint8_t month);
 static void populateStatsFromFtpCache(const char *clientUid, uint8_t sensorIndex, JsonObject &statsObj);
 static SensorHourlyHistory *findOrCreateSensorHistory(const char *clientUid, uint8_t sensorIndex);
+static const SensorHourlyHistory *findSensorHistory(const char *clientUid, uint8_t sensorIndex);
+static bool sensorChange24h(const SensorRecord &rec, float *change);
+static void dailyReadingEndsFault(SensorRecord &rec, JsonObjectConst reading);
 static void pruneHotTierIfNeeded();
 // S-D03: noinline keeps its warm-summary buffer (~1.4 KB) out of loop()'s stack frame
 static bool archiveMonthToFtp(uint16_t year, uint8_t month) __attribute__((noinline));
@@ -1079,7 +1130,22 @@ static bool ftpsStoreBuffer(const char *remoteFile, const uint8_t *data, size_t 
 static bool ftpsRetrieveBuffer(const char *remoteFile, char *out, size_t outMax, size_t &outLen, char *error, size_t errorSize);
 static void ftpsQuit();
 static void ftpsProgressKick();
-static bool ftpBackupClientConfigs(FtpSession &session, bool useFtps, char *error, size_t errorSize, uint8_t &uploadedFiles);
+static void serviceTransferWatchdog();
+// Written out, as those above are: arduino-cli puts the prototypes it adds before the first
+// function of the sketch, and one that names FtpSession needs its declaration in front of it.
+static bool ftpRemoteSessionLost(FtpSession &session, bool useFtps);
+static bool ftpRemoteStore(FtpSession &session, bool useFtps, const char *remotePath, const uint8_t *data, size_t len, char *error, size_t errorSize);
+static bool ftpRemoteStoreNotTaken(FtpSession &session, bool useFtps);
+static bool ftpRemoteRetrieve(FtpSession &session, bool useFtps, const char *remotePath, char *out, size_t outMax, size_t &outLen, char *error, size_t errorSize);
+static int ftpRemoteSize(FtpSession &session, bool useFtps, const char *remotePath, size_t &bytes);
+static bool ftpRemoteRename(FtpSession &session, bool useFtps, const char *fromPath, const char *toPath, char *error, size_t errorSize);
+static bool ftpRemoteDelete(FtpSession &session, bool useFtps, const char *remotePath);
+static bool ftpRemoteMakeDir(FtpSession &session, bool useFtps, const char *dir, char *error, size_t errorSize);
+static bool ftpMakeDirs(FtpSession &session, bool useFtps, const char *dir, char *error, size_t errorSize);
+static bool ftpPutUploadInPlace(FtpSession &session, bool useFtps, const char *remotePath, const uint8_t *data, size_t len, char *error, size_t errorSize);
+static bool ftpUploadFile(FtpSession &session, bool useFtps, const char *remotePath, const uint8_t *data, size_t len, char *error, size_t errorSize);
+static int ftpDownloadFile(FtpSession &session, bool useFtps, const char *remotePath, char *out, size_t outMax, size_t &outLen, char *error, size_t errorSize);
+static bool ftpBackupClientConfigs(FtpSession &session, bool useFtps, char *error, size_t errorSize, FtpResult &result);
 static bool ftpRestoreClientConfigs(FtpSession &session, bool useFtps, char *error, size_t errorSize, uint8_t &restoredFiles);
 static FtpResult performFtpBackupDetailed();
 static FtpResult performFtpRestoreDetailed();
@@ -1360,9 +1426,46 @@ static unsigned long gLastPollDoneMs = 0;      // when the last Notecard poll fi
 static unsigned long gLastWebRequestMs = 0;  // when the web server last accepted a connection (0 = none yet)
 static unsigned long gLastLinkCheckMillis = 0;
 static bool gLastLinkState = false;
-// v1.9.22 autonomous Ethernet recovery (the Opta LAN8742 PHY often fails to relink after a
-// soft reset from a USB-DFU flash or NVIC_SystemReset, historically needing a manual re-flash
-// or power cycle).
+// Ethernet start and recovery (the link often stays down for the first start after a USB-DFU
+// flash; see CODE REVIEW/CODE_REVIEW_06152026_OPTA_POST_DFU_ETHERNET.md).
+//
+// What the code below goes by, read in the Opta core's Ethernet library and its mbed OS network
+// stack (core 4.6.0):
+//  - Ethernet.begin() asks the stack to bring the interface up and then waits for that itself,
+//    60 s unless it is told otherwise, kicking no watchdog. The stack carries on after the call
+//    has returned: when the cable or the DHCP server comes back, the interface comes up with no
+//    further call.
+//  - Another Ethernet.begin() while the stack still waits for the link or for DHCP changes
+//    nothing in the stack (it answers "busy"). It does something only where the interface is
+//    not being brought up at all: its start failed, or DHCP could not be started.
+//  - The PHY (LAN8742) gets its hardware reset where the interface's hardware is started: at a
+//    start's first Ethernet.begin(), and at no later one once that has worked. Only a restart
+//    starts the PHY anew.
+//
+// v1.9.22 had loop() run initializeEthernet() again for a link that stayed down. Its first
+// Ethernet.begin() then waited its 60 s under a watchdog of 30 s, so that the watchdog restarted
+// the server: about 6 minutes after a start with no link, and every 6 minutes from then on for
+// as long as the network was away. (By the reading above it was that restart, and not the
+// second begin, that brought the link back after a USB flash.) Now no Ethernet.begin() waits:
+// ethernetBegin() does the waiting, in pieces that kick the watchdog. loop() asks the stack
+// again a few times without waiting, and the server restarts itself for a link that has not
+// come up since its start a few times, 5 minutes apart, and then stays up without it. See
+// serviceEthernetLink().
+//
+// Why more than once: a restart is one more try at the link, not a sure cure. The start after a
+// USB flash follows a software reset itself (the bootloader's, when the upload ends), and it is
+// the start that often has no link. In the June review's history a second flash brought the link
+// back in three of the four cases where the first had not, and in the fourth about four flashes
+// in a row did not: that one took a power cycle, which no number of restarts replaces.
+#ifndef ETH_BEGIN_WAIT_MS
+#define ETH_BEGIN_WAIT_MS 15000UL          // a try at the start waits this long for the interface to come up
+#endif
+#ifndef ETH_BEGIN_POLL_MS
+#define ETH_BEGIN_POLL_MS 100UL            // that wait looks at the interface this often, and kicks the watchdog
+#endif
+#ifndef ETH_START_ATTEMPTS
+#define ETH_START_ATTEMPTS 4               // tries at the start in the mode set (4 x 15 s: as long as one try waited before)
+#endif
 #ifndef ETH_RELINK_GRACE_MS
 #define ETH_RELINK_GRACE_MS 20000UL        // wait this long after a drop before attempting recovery
 #endif
@@ -1370,15 +1473,46 @@ static bool gLastLinkState = false;
 #define ETH_RECOVER_INTERVAL_MS 30000UL    // minimum spacing between recovery attempts
 #endif
 #ifndef ETH_RECOVER_MAX_ATTEMPTS
-#define ETH_RECOVER_MAX_ATTEMPTS 4         // re-begin this many times before escalating to a reset
+#define ETH_RECOVER_MAX_ATTEMPTS 4         // ask the stack again this many times, then (a link that worked earlier) reset
 #endif
 #ifndef ETH_RECOVER_BOOT_GRACE_MS
 #define ETH_RECOVER_BOOT_GRACE_MS 120000UL // never auto-reset within the first 2 min of boot
 #endif
+#ifndef ETH_NO_LINK_RESTART_MS
+#define ETH_NO_LINK_RESTART_MS 300000UL    // a link that has not come up this long after the start: restart
+#endif
+#ifndef ETH_NO_LINK_RESTARTS
+#define ETH_NO_LINK_RESTARTS 6             // such restarts one after the other at the most; then the server stays up
+#endif
+// The mark that the server restarted itself for a link that never came up, which the start after
+// it has to find: one of the STM32's RTC backup registers. They keep their value through a reset,
+// and writing one wears no flash. (The core gives the bootloader its word the same way, in DR0,
+// at the 1200 bps touch of each upload. DR0 to DR8 are taken, by the bootloader, the OTA code,
+// MCUboot and the reset reason: STM32H747_System.h in the core. Nothing else in the core or in
+// these sketches uses DR20.) The mark is ETH_RESTART_MARK_VALUE with a count in its low byte: how
+// many such restarts have followed one another, 1 to ETH_NO_LINK_RESTARTS. The start after the
+// restart takes the mark out of the register as it starts its Ethernet (ethRestartMarkTake()),
+// so the mark speaks of that one start and of no later one.
+#ifndef ETH_RESTART_MARK_REGISTER
+#define ETH_RESTART_MARK_REGISTER RTC_BKP_DR20
+#endif
+#ifndef ETH_RESTART_MARK_VALUE
+#define ETH_RESTART_MARK_VALUE 0x4E4C4B00UL  // "NLK", and the count in the low byte
+#endif
+#define ETH_RESTART_MARK_COUNT_MASK 0xFFUL
 static unsigned long gLinkDownSinceMs = 0;   // when the link was first seen down (0 = up)
-static uint8_t gEthRecoverAttempts = 0;      // re-begin attempts since the link went down
+static uint8_t gEthRecoverAttempts = 0;      // times the stack was asked again since the link went down
 static bool gEverLinkedThisBoot = false;     // gate auto-reset so a cable-out unit never boot-loops
 static unsigned long gLastEthRecoverMs = 0;  // time of the last recovery attempt
+static bool gEthRestartMarkTaken = false;    // this start has looked for the mark of a restart for the link (and cleared it)
+static uint8_t gEthRestartsBefore = 0;       // restarts for a link that never came up that led to this start, one after the other
+static bool gNoLinkRestartSettled = false;   // this start has decided on its restart for a link that never came up
+static_assert(ETH_NO_LINK_RESTART_MS >= ETH_RECOVER_BOOT_GRACE_MS,
+              "the restart for a link that never came up must not come within the start's grace time");
+static_assert(ETH_NO_LINK_RESTARTS >= 1 && ETH_NO_LINK_RESTARTS <= ETH_RESTART_MARK_COUNT_MASK,
+              "the count of restarts for a link that never came up has the mark's low byte");
+static_assert(ETH_RESTART_MARK_VALUE != 0 && (ETH_RESTART_MARK_VALUE & ETH_RESTART_MARK_COUNT_MASK) == 0,
+              "the mark's low byte is the count's");
 
 static double gLastHeartbeatPersistEpoch = 0.0;
 static double gLastHeartbeatFileEpoch = 0.0;
@@ -1586,7 +1720,7 @@ static const char *const kOneStepSaveFiles[] = {
 
 // What must be right in sensor_registry.json after a restart: which sensors there are,
 // their names and kinds, alarms, the text-message limits and snoozes. The readings (level,
-// mA, volts, the time of the last report, the 24-hour comparison) are left out: when only
+// mA, volts, the time of the last report) are left out: when only
 // those changed, the periodic save may wait (FLASH_REGISTRY_READINGS_SAVE_MS), unless a
 // report ended a long silence (sensorRegistryBehind() below). Every field that
 // saveSensorRegistry() saves is read here or is one of those readings: tests/host/flash_save
@@ -3138,7 +3272,7 @@ funct)HTML" R"HTML(ion renderPauseBtn(){const btn=pause_els.btn;if(!btn)return;i
 async funct)HTML" R"HTML(ion togglePauseFlow(){const targetPaused=!pause_state.paused;try{const res=await fetch('/api/pause',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({paused:targetPaused})});if(!res.ok){const text=await res.text();throw new Error(text||'Pause toggle failed');}const data=await res.json();pause_state.paused=!!data.paused;renderPauseBtn();showPauseToast(pause_state.paused?'Paused for maintenance':'Resumed');}catch(err){showPauseToast(err.message||'Pause toggle failed',true);}}(async ()=>{function escapeHtml(str){if(!str)return'';const s=str;return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#039;');}
 funct)HTML" R"HTML(ion showToast(message,isError){const toast = document.getElementById('toast');toast.textContent = message;toast.style.background = isError ? '#dc2626':'#0284c7';toast.classList.add('show');setTimeout(()=> toast.classList.remove('show'),2500);}
 funct)HTML" R"HTML(ion formatEpoch(epoch){if(!epoch)return '--';const date = new Date(epoch * 1000);if(isNaN(date.getTime()))return '--';return date.toLocaleString(undefined,{year:'numeric',month:'short',day:'numeric',hour:'numeric',minute:'2-digit'});}
-funct)HTML" R"HTML(ion formatLevel(value,unit){if(typeof value !== 'number' || !isFinite(value)|| value < 0){return '--';}if(!unit||unit==='inches'){const feet = Math.floor(value / 12);const remainingInches = value % 12;if(feet === 0){return `${remainingInches.toFixed(1)}"`;}return `${feet}' ${remainingInches.toFixed(1)}"`;}return `${value.toFixed(2)} ${unit}`;}function parseSensorKey(key){const s=String(key||'');const i=s.lastIndexOf(':');if(i<=0)return null;const tail=s.slice(i+1);const idx=parseInt(tail,10);if(!/^\d{1,3}$/.test(tail)||idx<1||idx>255)return null;return{clientUid:s.slice(0,i),sensorIndex:idx};}function getSensorUnit(clientUid,sensorIdx){const t=sensors.find(x=>x.client===clientUid&&x.sensorIndex===sensorIdx);if(t&&t.measurementUnit&&t.measurementUnit!=='inches')return t.measurementUnit;if(t&&t.objectType&&t.objectType!=='tank')return t.measurementUnit||'units';return 'inches';}let sensors = [];let calibrations = [];let calibrationLogs = [];async funct)HTML" R"HTML(ion loadSensors(){try{const response = await fetch('/api/sensors');if(!response.ok)throw new Error('Failed to load sensors');const data = await response.json();sensors = (data.sensors || []).map(t=>({client:t.c,sensorIndex:t.k,site:t.s,label:t.n,contents:t.cn||'',currentValue:t.l,sensorMa:t.ma||0,sensorType:t.st||'',objectType:t.ot||'tank',measurementUnit:t.mu||'inches',delta:t.d,previousEpoch:t.pe,alarmActive:t.a,alarmType:t.at,lastUpdate:t.u,userNumber:t.un||0}));populateSensorDropdowns();}catch(err){console.error('Error loading sensors:',err);showToast('Failed to load tank list',true);}}
+funct)HTML" R"HTML(ion formatLevel(value,unit){if(typeof value !== 'number' || !isFinite(value)|| value < 0){return '--';}if(!unit||unit==='inches'){const feet = Math.floor(value / 12);const remainingInches = value % 12;if(feet === 0){return `${remainingInches.toFixed(1)}"`;}return `${feet}' ${remainingInches.toFixed(1)}"`;}return `${value.toFixed(2)} ${unit}`;}function parseSensorKey(key){const s=String(key||'');const i=s.lastIndexOf(':');if(i<=0)return null;const tail=s.slice(i+1);const idx=parseInt(tail,10);if(!/^\d{1,3}$/.test(tail)||idx<1||idx>255)return null;return{clientUid:s.slice(0,i),sensorIndex:idx};}function getSensorUnit(clientUid,sensorIdx){const t=sensors.find(x=>x.client===clientUid&&x.sensorIndex===sensorIdx);if(t&&t.measurementUnit&&t.measurementUnit!=='inches')return t.measurementUnit;if(t&&t.objectType&&t.objectType!=='tank')return t.measurementUnit||'units';return 'inches';}let sensors = [];let calibrations = [];let calibrationLogs = [];async funct)HTML" R"HTML(ion loadSensors(){try{const response = await fetch('/api/sensors');if(!response.ok)throw new Error('Failed to load sensors');const data = await response.json();sensors = (data.sensors || []).map(t=>({client:t.c,sensorIndex:t.k,site:t.s,label:t.n,contents:t.cn||'',currentValue:t.l,sensorMa:t.ma||0,sensorType:t.st||'',objectType:t.ot||'tank',measurementUnit:t.mu||'inches',delta:t.d,alarmActive:t.a,alarmType:t.at,lastUpdate:t.u,userNumber:t.un||0}));populateSensorDropdowns();}catch(err){console.error('Error loading sensors:',err);showToast('Failed to load tank list',true);}}
 funct)HTML" R"HTML(ion populateSensorDropdowns(){const sensorSelect = document.getElementById('sensorSelect');const logSensorFilter = document.getElementById('logSensorFilter');sensorSelect.innerHTML = '<option value="">-- Select a sensor --</option>';logSensorFilter.innerHTML = '<option value="">All Sensors</option>';const uniqueTanks = new Map();sensors.forEach(t =>{const key = `${t.client}:${t.sensorIndex}`;if(!uniqueTanks.has(key)){uniqueTanks.set(key,{client:t.client,sensorIndex:t.sensorIndex,site:t.site,label:t.label || `Sensor ${t.sensorIndex}`,heightInches:t.heightInches || 0,currentValue:t.currentValue || 0,sensorMa:t.sensorMa || 0,lastUpdate:t.lastUpdate || 0,objectType:t.objectType||'tank',measurementUnit:t.measurementUnit||'inches',userNumber:t.userNumber||0});}});uniqueTanks.forEach((tank,key)=>{const option = document.createElement('option');option.value = key;const typeTag=tank.objectType==='tank'?'':'['+tank.objectType.toUpperCase()+'] ';option.textContent = `${typeTag}${tank.site} - ${tank.label}${tank.userNumber?' #'+tank.userNumber:''}`;sensorSelect.appendChild(option.cloneNode(true));logSensorFilter.appendChild(option);});}function updateLevelInput(){const sel=document.getElementById('sensorSelect').value;if(!sel){document.getElementById('levelInputTank').style.display='flex';document.getElementById('levelInputGeneric').style.display='none';return;}const sk=parseSensorKey(sel);const tank=sk?sensors.find(t=>t.client===sk.clientUid&&t.sensorIndex===sk.sensorIndex):null;const ot=tank?tank.objectType:'tank';const mu=tank?tank.measurementUnit:'inches';if(ot==='tank'||mu==='inches'){document.getElementById('levelInputTank').style.display='flex';document.getElementById('levelInputGeneric').style.display='none';}else{document.getElementById('levelInputTank').style.display='none';document.getElementById('levelInputGeneric').style.display='block';document.getElementById('levelUnitLabel').textContent=mu.toUpperCase();}}document.getElementById('sensorSelect').addEventListener('change',updateLevelInput);
 async funct)HTML" R"HTML(ion loadCalibrationData(){try{const response = await fetch('/api/calibration');if(!response.ok)throw new Error('Failed to load calibration data');const data = await response.json();calibrations = data.calibrations || [];calibrationLogs = data.logs || [];updateCalibrationStats();updateCalibrationTable();updateCalibrationLog();}catch(err){console.error('Error loading calibration data:',err);}}
 funct)HTML" R"HTML(ion updateCalibrationStats(){const total = sensors.length > 0 ? new Set(sensors.map(t => `${t.client}:${t.sensorIndex}`)).size:0;const calibrated = calibrations.filter(c => c.hasLearnedCalibration).length;const learning = calibrations.filter(c => !c.hasLearnedCalibration && c.entryCount > 0).length;const uncalibrated = total - calibrated - learning;document.getElementById('statTotalTanks').textContent = total;document.getElementById('statCalibrated').textContent = calibrated;document.getElementById('statLearning').textContent = learning;document.getElementById('statUncalibrated').textContent = Math.max(0,uncalibrated);}
@@ -3153,20 +3287,27 @@ funct)HTML" R"HTML(ion showPauseToast(message,isError){if(!pause_els.toast)retur
 funct)HTML" R"HTML(ion renderPauseBtn(){const btn=pause_els.btn;if(!btn)return;if(pause_state.paused){btn.classList.add('paused');btn.style.display='';btn.textContent='Unpause';btn.title='Resume data flow';}else{btn.classList.remove('paused');btn.style.display='none';}}
 async funct)HTML" R"HTML(ion togglePauseFlow(){const targetPaused=!pause_state.paused;try{const res=await fetch('/api/pause',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({paused:targetPaused})});if(!res.ok){const text=await res.text();throw new Error(text||'Pause toggle failed');}const data=await res.json();pause_state.paused=!!data.paused;renderPauseBtn();showPauseToast(pause_state.paused?'Paused for maintenance':'Resumed');}catch(err){showPauseToast(err.message||'Pause toggle failed',true);}}(async ()=>{const CHART_COLORS=['#2563eb','#10b981','#f59e0b','#ef4444','#8b5cf6','#ec4899','#06b6d4','#84cc16'];function escapeHtml(s){if(!s)return'';return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#039;');}function escapeCsv(s){if(!s)return'';return String(s).replace(/"/g,'""');}let levelChart=null;let alarmChart=null;let voltageChart=null;let historicalData={sites:{},sensors:[],alarms:[],voltage:[]};funct)HTML" R"HTML(ion showToast(message,isError){const toast=document.getElementById('toast');toast.textContent=message;toast.style.background=isError?'#dc2626':'#0284c7';toast.classList.add('show');setTimeout(()=>toast.classList.remove('show'),2500);}
 funct)HTML" R"HTML(ion formatLevel(inches){if(typeof inches!=='number'||!isFinite(inches))return'--';const feet=Math.floor(inches/12);const rem=inches%12;return feet>0?`${feet}' ${rem.toFixed(1)}"`:`${rem.toFixed(1)}"`;}
+funct)HTML" R"HTML(ion unitLabel(mu,ot){const abr={inches:'in',psi:'psi',rpm:'rpm',gpm:'gpm'};if(mu){const k=mu.toLowerCase();return abr[k]||mu;}if(ot==='gas')return'psi';if(ot==='rpm')return'rpm';if(ot==='flow')return'gpm';return'in';}
+funct)HTML" R"HTML(ion sensorUnit(t){return unitLabel(typeof t.measurementUnit==='string'?t.measurementUnit:'',t.objectType);}
+funct)HTML" R"HTML(ion unitName(t){const u=sensorUnit(t);return u==='in'?'inches':u;}
+funct)HTML" R"HTML(ion formatReading(t,value){const u=sensorUnit(t);if(u==='in')return formatLevel(value);if(typeof value!=='number'||!isFinite(value))return'--';return`${value.toFixed(1)} ${escapeHtml(u)}`;}
+funct)HTML" R"HTML(ion formatChange(t,change){const u=sensorUnit(t);return`${change>=0?'+':''}${change.toFixed(1)}${u==='in'?'"':' '+escapeHtml(u)} 24h`;}
+funct)HTML" R"HTML(ion unitsOf(list){return Array.from(new Set(list.map(sensorUnit)));}
+funct)HTML" R"HTML(ion axisTitle(units){if(units.length>1)return'Reading (mixed units)';const u=units[0]||'in';return u==='in'?'Level (inches)':`Reading (${u})`;}
 funct)HTML" R"HTML(ion formatEpoch(epoch){if(!epoch)return'--';const d=new Date(epoch*1000);return d.toLocaleString(undefined,{month:'short',day:'numeric',hour:'numeric',minute:'2-digit'});}
 funct)HTML" R"HTML(ion initEmptyData(){historicalData={sites:{},sensors:[],alarms:[],voltage:[],temperature:[]};}
 funct)HTML" R"HTML(ion updateStats(){const totalSensors=historicalData.sensors.length;const now=Date.now()/1000;const today=now-86400;const week=now-7*86400;const alarmsToday=historicalData.alarms.filter(a=>a.timestamp>today).length;const alarmsWeek=historicalData.alarms.filter(a=>a.timestamp>week).length;document.getElementById('statTotalTanks').textContent=totalSensors;document.getElementById('statAlarmsToday').textContent=alarmsToday;document.getElementById('statAlarmsWeek').textContent=alarmsWeek;}
 funct)HTML" R"HTML(ion populateFilters(){const siteSelect=document.getElementById('siteFilter');const sensorSelect=document.getElementById('sensorFilter');siteSelect.innerHTML='<option value="all">All Sites</option>';Object.keys(historicalData.sites).sort().forEach(site=>{const opt=document.createElement('option');opt.value=site;opt.textContent=site;siteSelect.appendChild(opt);});sensorSelect.innerHTML='<option value="all">All Sensors</option>';historicalData.sensors.forEach((t,i)=>{const opt=document.createElement('option');opt.value=i;opt.textContent=`${t.site} - ${t.label}`;sensorSelect.appendChild(opt);});}
 funct)HTML" R"HTML(ion getFilteredData(){const site=document.getElementById('siteFilter').value;const sensorIdx=document.getElementById('sensorFilter').value;const range=document.getElementById('rangeSelect').value;const now=Date.now()/1000;let cutoff=now-30*86400;let cutoffEnd=now;if(range==='24h')cutoff=now-86400;else if(range==='7d')cutoff=now-7*86400;else if(range==='90d')cutoff=now-90*86400;else if(range==='6mo')cutoff=now-180*86400;else if(range==='1yr')cutoff=now-365*86400;else if(range==='2yr')cutoff=now-730*86400;else if(range==='custom'){const sd=document.getElementById('startDate').value;const ed=document.getElementById('endDate').value;if(sd)cutoff=new Date(sd).getTime()/1000;if(ed)cutoffEnd=new Date(ed+'T23:59:59').getTime()/1000;}let sensors=historicalData.sensors;if(site!=='all')sensors=sensors.filter(t=>t.site===site);if(sensorIdx!=='all')sensors=[historicalData.sensors[parseInt(sensorIdx)]];return{sensors,cutoff,cutoffEnd};}
-funct)HTML" R"HTML(ion renderLevelChart(){const ctx=document.getElementById('levelChart').getContext('2d');const{sensors,cutoff,cutoffEnd}=getFilteredData();if(levelChart)levelChart.destroy();const datasets=sensors.slice(0,8).map((tank,i)=>{const data=tank.readings.filter(r=>r.timestamp>=cutoff&&r.timestamp<=cutoffEnd).map(r=>({x:new Date(r.timestamp*1000),y:r.level}));return{label:`${tank.site} - ${tank.label}`,data,borderColor:CHART_COLORS[i%CHART_COLORS.length],backgroundColor:CHART_COLORS[i%CHART_COLORS.length]+'20',fill:false,tension:0.3,pointRadius:0};});levelChart=new Chart(ctx,{type:'line',data:{datasets},options:{responsive:true,maintainAspectRatio:false,interaction:{intersect:false,mode:'index'},scales:{x:{type:'time',time:{unit:'day',tooltipFormat:'MMM d, yyyy, h:mm a',displayFormats:{hour:'MMM d, HH:mm',day:'MMM d'}},grid:{color:'var(--chart-grid)'}},y:{title:{display:true,text:'Level (inches)'},grid:{color:'var(--chart-grid)'}}},plugins:{legend:{position:'bottom'}}}});}
+funct)HTML" R"HTML(ion renderLevelChart(){const ctx=document.getElementById('levelChart').getContext('2d');const{sensors,cutoff,cutoffEnd}=getFilteredData();if(levelChart)levelChart.destroy();const shown=sensors.slice(0,8);const units=unitsOf(shown);const datasets=shown.map((tank,i)=>{const data=tank.readings.filter(r=>r.timestamp>=cutoff&&r.timestamp<=cutoffEnd).map(r=>({x:new Date(r.timestamp*1000),y:r.level}));return{label:`${tank.site} - ${tank.label}${units.length>1?` (${sensorUnit(tank)})`:''}`,data,borderColor:CHART_COLORS[i%CHART_COLORS.length],backgroundColor:CHART_COLORS[i%CHART_COLORS.length]+'20',fill:false,tension:0.3,pointRadius:0};});levelChart=new Chart(ctx,{type:'line',data:{datasets},options:{responsive:true,maintainAspectRatio:false,interaction:{intersect:false,mode:'index'},scales:{x:{type:'time',time:{unit:'day',tooltipFormat:'MMM d, yyyy, h:mm a',displayFormats:{hour:'MMM d, HH:mm',day:'MMM d'}},grid:{color:'var(--chart-grid)'}},y:{title:{display:true,text:axisTitle(units)},grid:{color:'var(--chart-grid)'}}},plugins:{legend:{position:'bottom'}}}});}
 funct)HTML" R"HTML(ion renderAlarmChart(){const ctx=document.getElementById('alarmChart').getContext('2d');if(alarmChart)alarmChart.destroy();const sites=Object.keys(historicalData.sites);const highCounts=sites.map(s=>historicalData.alarms.filter(a=>a.site===s&&a.type==='HIGH').length);const lowCounts=sites.map(s=>historicalData.alarms.filter(a=>a.site===s&&a.type==='LOW').length);alarmChart=new Chart(ctx,{type:'bar',data:{labels:sites,datasets:[{label:'High Alarms',data:highCounts,backgroundColor:'#ef4444'},{label:'Low Alarms',data:lowCounts,backgroundColor:'#f59e0b'}]},options:{responsive:true,maintainAspectRatio:false,scales:{x:{stacked:true,grid:{display:false}},y:{stacked:true,beginAtZero:true,title:{display:true,text:'Alarm Count'}}},plugins:{legend:{position:'bottom'}}}});}
 funct)HTML" R"HTML(ion voltageClientList(){const names={};(historicalData.sensors||[]).forEach(s=>{if(s.client&&!names[s.client])names[s.client]=s.site||s.client;});const seen={};const ids=[];(historicalData.voltage||[]).concat(historicalData.temperature||[]).forEach(v=>{if(v.client&&!seen[v.client]){seen[v.client]=1;ids.push(v.client);}});const list=ids.map(id=>({id,name:names[id]||id}));const count={};list.forEach(c=>{count[c.name]=(count[c.name]||0)+1;});list.forEach(c=>{if(count[c.name]>1&&c.name!==c.id)c.name+=' (…'+c.id.slice(-6)+')';});return list.sort((a,b)=>a.name.localeCompare(b.name));}
 funct)HTML" R"HTML(ion populateVoltageClients(){const sel=document.getElementById('voltageClient');const prev=sel.value;const list=voltageClientList();sel.innerHTML='';list.forEach(c=>{const opt=document.createElement('option');opt.value=c.id;opt.textContent=c.name;opt.title=c.id;sel.appendChild(opt);});if(list.some(c=>c.id===prev))sel.value=prev;else{const withVin=list.find(c=>(historicalData.voltage||[]).some(v=>v.client===c.id));if(withVin)sel.value=withVin.id;}sel.style.display=list.length>1?'':'none';}
 funct)HTML" R"HTML(ion renderVoltageChart(){const ctx=document.getElementById('voltageChart').getContext('2d');if(voltageChart)voltageChart.destroy();voltageChart=null;const{cutoff,cutoffEnd}=getFilteredData();const client=document.getElementById('voltageClient').value;const inRange=t=>t>=cutoff&&t<=cutoffEnd;const data=(historicalData.voltage||[]).filter(v=>v.client===client&&inRange(v.timestamp)).sort((a,b)=>a.timestamp-b.timestamp).map(v=>({x:new Date(v.timestamp*1000),y:v.voltage}));const wx=(historicalData.temperature||[]).find(t=>t.client===client);const tdata=wx?(wx.points||[]).filter(p=>inRange(p[0])).sort((a,b)=>a[0]-b[0]).map(p=>({x:new Date(p[0]*1000),y:p[1]})):[];const cb=document.getElementById('showTemp');cb.disabled=!tdata.length;const showT=cb.checked&&tdata.length>0;const st=wx&&wx.stations&&wx.stations.length?wx.stations.join(' / '):'';const wxStatus=wx?wx.status:'';let note;if(tdata.length)note='Outdoor air temperature from the nearest National Weather Service station'+(st?' ('+st+')':'')+', observed within an hour of each reading.';else if(wxStatus==='uncovered')note='No outdoor temperature: the National Weather Service does not cover this client’s location (outside the US?).';else if(wxStatus==='noLocation')note='No outdoor temperature yet: the server is waiting for this client’s location from its Notecard.';else if(wx&&wx.points&&wx.points.length)note='No outdoor temperature in this range.';else if(st)note='No outdoor temperature yet. New readings are matched to National Weather Service station '+st+'.';else if(wx)note='No outdoor temperature yet: the server is finding the nearest National Weather Service station.';else note='No outdoor temperature recorded for this client yet.';if(client)note+=' Client '+client+'.';document.getElementById('tempNote').textContent=note;if(!data.length&&!tdata.length)return;let yMin,yMax;if(data.length){const vals=data.map(d=>d.y);const vMin=Math.min(...vals);const vMax=Math.max(...vals);if(vMax<=6){yMin=0;yMax=6;}else if(vMax<=15){yMin=10;yMax=15;}else{yMin=Math.floor(vMin-1);yMax=Math.ceil(vMax+1);}}const nearest=(arr,x)=>{let best=null;arr.forEach(p=>{const d=Math.abs(p.x-x);if(d<=3600000&&(!best||d<best.d))best={d,y:p.y};});return best;};const datasets=[{label:'VIN Voltage',data,yAxisID:'y',borderColor:'#10b981',backgroundColor:'#10b98120',fill:true,tension:0.3,pointRadius:0}];if(showT)datasets.push({label:'Outdoor temperature',data:tdata,yAxisID:'y1',borderColor:'#f59e0b',backgroundColor:'#f59e0b',borderDash:[6,4],fill:false,tension:0.3,pointRadius:tdata.length<60?2:0});voltageChart=new Chart(ctx,{type:'line',data:{datasets},options:{responsive:true,maintainAspectRatio:false,interaction:{mode:'nearest',axis:'x',intersect:false},scales:{x:{type:'time',time:{unit:'day',tooltipFormat:'MMM d, yyyy, h:mm a'},grid:{color:'var(--chart-grid)'}},y:{min:yMin,max:yMax,title:{display:true,text:'Voltage (V)'},grid:{color:'var(--chart-grid)'}},y1:{display:showT,position:'right',title:{display:true,text:'Outdoor temperature (°F)'},grid:{drawOnChartArea:false}}},plugins:{legend:{display:showT,position:'bottom'},tooltip:{callbacks:{label:c=>{if(c.dataset.yAxisID==='y1'){const v=nearest(data,c.parsed.x);return ' Outdoor '+c.parsed.y.toFixed(1)+' °F'+(v?', VIN '+v.y.toFixed(2)+' V':'');}const t=showT?nearest(tdata,c.parsed.x):null;return ' VIN '+c.parsed.y.toFixed(2)+' V'+(t?', outdoor '+t.y.toFixed(1)+' °F':'');}}}}}});}
 funct)HTML" R"HTML(ion createSparkline(container,data){const width=container.clientWidth||100;const height=40;const canvas=document.createElement('canvas');canvas.width=width;canvas.height=height;container.appendChild(canvas);const ctx=canvas.getContext('2d');if(!data||data.length<2)return;const values=data.map(d=>d.level);const min=Math.min(...values);const max=Math.max(...values);const range=max-min||1;ctx.strokeStyle='#2563eb';ctx.lineWidth=1.5;ctx.beginPath();data.forEach((d,i)=>{const x=i/(data.length-1)*width;const y=height-(d.level-min)/range*height;if(i===0)ctx.moveTo(x,y);else ctx.lineTo(x,y);});ctx.stroke();}
-funct)HTML" R"HTML(ion renderSites(){const container=document.getElementById('sitesContainer');container.innerHTML='';Object.keys(historicalData.sites).sort().forEach(siteName=>{const sensors=historicalData.sites[siteName];const alarmCount=historicalData.alarms.filter(a=>a.site===siteName).length;const siteCard=document.createElement('div');siteCard.className='site-card';siteCard.innerHTML=`<div class="site-header" onclick="this.nextElementSibling.classList.toggle('expanded')"><h3>${escapeHtml(siteName)}</h3><div class="site-stats"><span>${sensors.length} Tank${sensors.length!==1?'s':''}</span>${alarmCount>0?`<span class="alarm-badge">${alarmCount} Alarms</span>`:''}</div></div><div class="site-content"><div class="sensor-grid"></div></div>`;const grid=siteCard.querySelector('.sensor-grid');sensors.forEach(tank=>{const change=tank.change24h||0;const changeClass=change>=0?'positive':'negative';const changeSign=change>=0?'+':'';const tankCard=document.createElement('div');tankCard.className='sensor-card';tankCard.innerHTML=`<div class="tank-header"><div><div class="tank-name">${escapeHtml(tank.label)}</div><div class="sensor-level">${formatLevel(tank.currentLevel)}</div></div><div class="tank-change ${changeClass}">${changeSign}${change.toFixed(1)}" 24h</div></div><div class="sparkline"></div><div class="tank-footer"><span>Updated: ${formatEpoch(tank.readings[tank.readings.length-1]?.timestamp)}</span></div>`;grid.appendChild(tankCard);const sparklineEl=tankCard.querySelector('.sparkline');const last24h=tank.readings.slice(-24);setTimeout(()=>createSparkline(sparklineEl,last24h),0);});container.appendChild(siteCard);});}
+funct)HTML" R"HTML(ion renderSites(){const container=document.getElementById('sitesContainer');container.innerHTML='';Object.keys(historicalData.sites).sort().forEach(siteName=>{const sensors=historicalData.sites[siteName];const alarmCount=historicalData.alarms.filter(a=>a.site===siteName).length;const siteCard=document.createElement('div');siteCard.className='site-card';siteCard.innerHTML=`<div class="site-header" onclick="this.nextElementSibling.classList.toggle('expanded')"><h3>${escapeHtml(siteName)}</h3><div class="site-stats"><span>${sensors.length} Tank${sensors.length!==1?'s':''}</span>${alarmCount>0?`<span class="alarm-badge">${alarmCount} Alarms</span>`:''}</div></div><div class="site-content"><div class="sensor-grid"></div></div>`;const grid=siteCard.querySelector('.sensor-grid');sensors.forEach(tank=>{const change=tank.change24h;const changeHtml=Number.isFinite(change)?`<div class="tank-change ${change>=0?'positive':'negative'}">${formatChange(tank,change)}</div>`:'';const tankCard=document.createElement('div');tankCard.className='sensor-card';tankCard.innerHTML=`<div class="tank-header"><div><div class="tank-name">${escapeHtml(tank.label)}</div><div class="sensor-level">${formatReading(tank,tank.currentLevel)}</div></div>${changeHtml}</div><div class="sparkline"></div><div class="tank-footer"><span>Updated: ${formatEpoch(tank.readings[tank.readings.length-1]?.timestamp)}</span></div>`;grid.appendChild(tankCard);const sparklineEl=tankCard.querySelector('.sparkline');const last24h=tank.readings.slice(-24);setTimeout(()=>createSparkline(sparklineEl,last24h),0);});container.appendChild(siteCard);});}
 async funct)HTML" R"HTML(ion loadHistoricalData(){const sensorIdx=document.getElementById('sensorFilter').value;const range=document.getElementById('rangeSelect').value;let apiDays=90;if(sensorIdx!=='all'){apiDays=0;}else{const rangeDays={'24h':7,'7d':7,'30d':30,'90d':90,'6mo':180,'1yr':365,'2yr':730};apiDays=rangeDays[range]||90;}const url=apiDays>0?'/api/history?days='+apiDays:'/api/history';try{const res=await fetch(url);if(!res.ok)throw new Error('Failed to load historical data');const data=await res.json();if(data.sensors&&data.sensors.length>0){historicalData=data;historicalData.sites={};historicalData.sensors.forEach(s=>{const site=s.site||'Unknown Site';(historicalData.sites[site]=historicalData.sites[site]||[]).push(s);});if(!historicalData.alarms)historicalData.alarms=[];if(!historicalData.voltage)historicalData.voltage=[];if(!historicalData.temperature)historicalData.temperature=[];}else{initEmptyData();}if(data.dataInfo){const banner=document.getElementById('dataSourceBanner');if(banner){let msg='Data: RAM ('+data.settings.hotTierDays+'d)';if(data.dataInfo.warmTierAvailable)msg+=' + Flash ('+data.settings.warmTierMonths+'mo)';if(data.dataInfo.coldTierAvailable){msg+=' + FTP Archive'+(data.settings&&data.settings.lastFtpSync>0?'':' (first sync pending)');}else if(data.dataInfo.ftpConfigured){msg+=' | FTP connected but history archive is OFF (enable in Server Settings)';}else{msg+=' | Enable FTP for full archive';}if(data.dataInfo.rangeNote)msg+=' — '+data.dataInfo.rangeNote;banner.textContent=msg;banner.style.display='';banner.style.background=data.dataInfo.coldTierAvailable?'#d1fae5':'#fef3c7';banner.style.color=data.dataInfo.coldTierAvailable?'#065f46':'#92400e';}}updateStats();populateFilters();renderLevelChart();renderAlarmChart();populateVoltageClients();renderVoltageChart();renderSites();}catch(err){console.warn('No historical data available:',err.message);initEmptyData();updateStats();populateFilters();renderLevelChart();renderAlarmChart();populateVoltageClients();renderVoltageChart();renderSites();}}
-window.refreshData=funct)HTML" R"HTML(ion(){loadHistoricalData();showToast('Data refreshed');};window.exportData=funct)HTML" R"HTML(ion(){const{sensors,cutoff,cutoffEnd}=getFilteredData();let csv='Site,Tank,Timestamp,Level (inches)\n';sensors.forEach(tank=>{tank.readings.filter(r=>r.timestamp>=cutoff&&r.timestamp<=cutoffEnd).forEach(r=>{csv+=`"${escapeCsv(tank.site)}","${escapeCsv(tank.label)}",${new Date(r.timestamp*1000).toISOString()},${r.level.toFixed(2)}\n`;});});const blob=new Blob([csv],{type:'text/csv'});const url=URL.createObjectURL(blob);const a=document.createElement('a');a.href=url;a.download='tank_history.csv';a.click();URL.revokeObjectURL(url);showToast('CSV exported');};document.getElementById('siteFilter').addEventListener('change',renderLevelChart);document.getElementById('startDate').addEventListener('change',renderLevelChart);document.getElementById('endDate').addEventListener('change',renderLevelChart);document.getElementById('startDate').addEventListener('change',renderVoltageChart);document.getElementById('endDate').addEventListener('change',renderVoltageChart);document.getElementById('voltageClient').addEventListener('change',renderVoltageChart);document.getElementById('siteFilter').addEventListener('change',function(){const site=this.value;if(site==='all')return;const sensor=historicalData.sensors.find(s=>s.site===site&&s.client);const sel=document.getElementById('voltageClient');if(sensor&&Array.from(sel.options).some(o=>o.value===sensor.client)){sel.value=sensor.client;renderVoltageChart();}});{const cb=document.getElementById('showTemp');try{if(localStorage.getItem('tankalarm_vin_temp')==='0')cb.checked=false;}catch(e){}cb.addEventListener('change',function(){try{localStorage.setItem('tankalarm_vin_temp',this.checked?'1':'0');}catch(e){}renderVoltageChart();});}document.getElementById('sensorFilter').addEventListener('change',function(){loadHistoricalData();});document.getElementById('rangeSelect').addEventListener('change',function(){const sd=document.getElementById('startDate');const ed=document.getElementById('endDate');if(this.value==='custom'){sd.style.display='';ed.style.display='';if(!sd.value){const d=new Date();d.setDate(d.getDate()-7);sd.value=d.toISOString().split('T')[0];}if(!ed.value){ed.value=new Date().toISOString().split('T')[0];}}else{sd.style.display='none';ed.style.display='none';}loadHistoricalData();});loadHistoricalData();/* ARCHIVED CLIENTS */let archivedChart=null;async function loadArchivedClients(){try{const res=await fetch('/api/history/archived');if(!res.ok)return;const data=await res.json();const archives=data.archives||[];if(!archives.length)return;const card=document.getElementById('archivedCard');card.style.display='';const list=document.getElementById('archivedList');list.innerHTML='';archives.forEach((a,idx)=>{const div=document.createElement('div');div.className='site-card';div.style.cursor='pointer';div.style.padding='12px 16px';div.style.marginBottom='8px';const d1=a.firstSeenEpoch?new Date(a.firstSeenEpoch*1000).toLocaleDateString(undefined,{month:'short',year:'numeric'}):'?';const d2=a.lastUpdateEpoch?new Date(a.lastUpdateEpoch*1000).toLocaleDateString(undefined,{month:'short',year:'numeric'}):'?';div.innerHTML='<div style="display:flex;justify-content:space-between;align-items:center"><div><strong>'+escHtml(a.displayLabel||a.site||a.clientUid)+'</strong><div style="font-size:0.85rem;color:var(--muted);margin-top:4px">'+a.sensorCount+' sensor'+(a.sensorCount!==1?'s':'')+' &bull; '+d1+' &mdash; '+d2+'</div></div><button class="pill secondary" style="font-size:0.8rem" data-idx="'+idx+'">Load Data</button></div>';div.querySelector('button').addEventListener('click',function(e){e.stopPropagation();loadArchivedData(a.ftpFile,a.displayLabel||a.site);});list.appendChild(div);});}catch(e){console.warn('Archived clients:',e.message);}}function escHtml(s){if(!s)return'';return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#039;');}async function loadArchivedData(ftpFile,label){try{showToast('Loading archived data from FTP...');const res=await fetch('/api/history/archived?file='+encodeURIComponent(ftpFile));if(!res.ok)throw new Error('Failed to load archive');const data=await res.json();const wrap=document.getElementById('archivedChartWrap');wrap.style.display='';const ctx=document.getElementById('archivedChart').getContext('2d');if(archivedChart)archivedChart.destroy();const datasets=[];const COLORS=['#2563eb','#10b981','#f59e0b','#ef4444','#8b5cf6','#ec4899'];if(data.history&&data.history.length){data.history.forEach((h,i)=>{const pts=(h.readings||[]).map(r=>({x:new Date(r[0]*1000),y:r[1]}));if(pts.length)datasets.push({label:(data.site||'')+' Sensor '+h.sensorIndex,data:pts,borderColor:COLORS[i%COLORS.length],backgroundColor:COLORS[i%COLORS.length]+'20',fill:false,tension:0.3,pointRadius:0});});}if(!datasets.length){wrap.style.display='none';showToast('No chart data in archive',true);return;}archivedChart=new Chart(ctx,{type:'line',data:{datasets},options:{responsive:true,maintainAspectRatio:false,interaction:{intersect:false,mode:'index'},scales:{x:{type:'time',time:{unit:'day',tooltipFormat:'MMM d, yyyy, h:mm a'},grid:{color:'var(--chart-grid)'}},y:{title:{display:true,text:'Level (inches)'},grid:{color:'var(--chart-grid)'}}},plugins:{legend:{position:'bottom'}}}});showToast('Loaded: '+label);}catch(e){showToast(e.message||'Archive load failed',true);}}loadArchivedClients();})();})();
+window.refreshData=funct)HTML" R"HTML(ion(){loadHistoricalData();showToast('Data refreshed');};window.exportData=funct)HTML" R"HTML(ion(){const{sensors,cutoff,cutoffEnd}=getFilteredData();const inRange=r=>r.timestamp>=cutoff&&r.timestamp<=cutoffEnd;const inches=sensors.every(t=>sensorUnit(t)==='in'||!t.readings.some(inRange));let csv=inches?'Site,Tank,Timestamp,Level (inches)\n':'Site,Sensor,Timestamp,Value,Unit\n';sensors.forEach(tank=>{const unit=inches?'':`,"${escapeCsv(unitName(tank))}"`;tank.readings.filter(inRange).forEach(r=>{csv+=`"${escapeCsv(tank.site)}","${escapeCsv(tank.label)}",${new Date(r.timestamp*1000).toISOString()},${r.level.toFixed(2)}${unit}\n`;});});const blob=new Blob([csv],{type:'text/csv'});const url=URL.createObjectURL(blob);const a=document.createElement('a');a.href=url;a.download='tank_history.csv';a.click();URL.revokeObjectURL(url);showToast('CSV exported');};document.getElementById('siteFilter').addEventListener('change',renderLevelChart);document.getElementById('startDate').addEventListener('change',renderLevelChart);document.getElementById('endDate').addEventListener('change',renderLevelChart);document.getElementById('startDate').addEventListener('change',renderVoltageChart);document.getElementById('endDate').addEventListener('change',renderVoltageChart);document.getElementById('voltageClient').addEventListener('change',renderVoltageChart);document.getElementById('siteFilter').addEventListener('change',function(){const site=this.value;if(site==='all')return;const sensor=historicalData.sensors.find(s=>s.site===site&&s.client);const sel=document.getElementById('voltageClient');if(sensor&&Array.from(sel.options).some(o=>o.value===sensor.client)){sel.value=sensor.client;renderVoltageChart();}});{const cb=document.getElementById('showTemp');try{if(localStorage.getItem('tankalarm_vin_temp')==='0')cb.checked=false;}catch(e){}cb.addEventListener('change',function(){try{localStorage.setItem('tankalarm_vin_temp',this.checked?'1':'0');}catch(e){}renderVoltageChart();});}document.getElementById('sensorFilter').addEventListener('change',function(){loadHistoricalData();});document.getElementById('rangeSelect').addEventListener('change',function(){const sd=document.getElementById('startDate');const ed=document.getElementById('endDate');if(this.value==='custom'){sd.style.display='';ed.style.display='';if(!sd.value){const d=new Date();d.setDate(d.getDate()-7);sd.value=d.toISOString().split('T')[0];}if(!ed.value){ed.value=new Date().toISOString().split('T')[0];}}else{sd.style.display='none';ed.style.display='none';}loadHistoricalData();});loadHistoricalData();/* ARCHIVED CLIENTS */let archivedChart=null;async function loadArchivedClients(){try{const res=await fetch('/api/history/archived');if(!res.ok)return;const data=await res.json();const archives=data.archives||[];if(!archives.length)return;const card=document.getElementById('archivedCard');card.style.display='';const list=document.getElementById('archivedList');list.innerHTML='';archives.forEach((a,idx)=>{const div=document.createElement('div');div.className='site-card';div.style.cursor='pointer';div.style.padding='12px 16px';div.style.marginBottom='8px';const d1=a.firstSeenEpoch?new Date(a.firstSeenEpoch*1000).toLocaleDateString(undefined,{month:'short',year:'numeric'}):'?';const d2=a.lastUpdateEpoch?new Date(a.lastUpdateEpoch*1000).toLocaleDateString(undefined,{month:'short',year:'numeric'}):'?';div.innerHTML='<div style="display:flex;justify-content:space-between;align-items:center"><div><strong>'+escHtml(a.displayLabel||a.site||a.clientUid)+'</strong><div style="font-size:0.85rem;color:var(--muted);margin-top:4px">'+a.sensorCount+' sensor'+(a.sensorCount!==1?'s':'')+' &bull; '+d1+' &mdash; '+d2+'</div></div><button class="pill secondary" style="font-size:0.8rem" data-idx="'+idx+'">Load Data</button></div>';div.querySelector('button').addEventListener('click',function(e){e.stopPropagation();loadArchivedData(a.ftpFile,a.displayLabel||a.site);});list.appendChild(div);});}catch(e){console.warn('Archived clients:',e.message);}}function escHtml(s){if(!s)return'';return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#039;');}async function loadArchivedData(ftpFile,label){try{showToast('Loading archived data from FTP...');const res=await fetch('/api/history/archived?file='+encodeURIComponent(ftpFile));if(!res.ok)throw new Error('Failed to load archive');const data=await res.json();const wrap=document.getElementById('archivedChartWrap');wrap.style.display='';const ctx=document.getElementById('archivedChart').getContext('2d');if(archivedChart)archivedChart.destroy();const datasets=[];const used=[];const meta=Array.isArray(data.sensors)?data.sensors:[];const COLORS=['#2563eb','#10b981','#f59e0b','#ef4444','#8b5cf6','#ec4899'];if(data.history&&data.history.length){data.history.forEach((h,i)=>{const pts=(h.readings||[]).map(r=>({x:new Date(r[0]*1000),y:r[1]}));if(pts.length){used.push(sensorUnit(meta.find(s=>s&&s.sensorIndex===h.sensorIndex)||{}));datasets.push({label:(data.site||'')+' Sensor '+h.sensorIndex,data:pts,borderColor:COLORS[i%COLORS.length],backgroundColor:COLORS[i%COLORS.length]+'20',fill:false,tension:0.3,pointRadius:0});}});}if(!datasets.length){wrap.style.display='none';showToast('No chart data in archive',true);return;}const units=Array.from(new Set(used));if(units.length>1)datasets.forEach((d,k)=>{d.label+=` (${used[k]})`;});archivedChart=new Chart(ctx,{type:'line',data:{datasets},options:{responsive:true,maintainAspectRatio:false,interaction:{intersect:false,mode:'index'},scales:{x:{type:'time',time:{unit:'day',tooltipFormat:'MMM d, yyyy, h:mm a'},grid:{color:'var(--chart-grid)'}},y:{title:{display:true,text:axisTitle(units)},grid:{color:'var(--chart-grid)'}}},plugins:{legend:{position:'bottom'}}}});showToast('Loaded: '+label);}catch(e){showToast(e.message||'Archive load failed',true);}}loadArchivedClients();})();})();
 </script></body></html>)HTML";
 
 static const char TRANSMISSION_LOG_HTML[] PROGMEM = R"HTML(<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Transmission Log - TankAlarm</title><link rel="stylesheet" href="/style.css"></head><body data-theme="light"><header><div class="bar"><div class="brand">TankAlarm</div><div class="header-actions"><button class="pause-btn" id="pauseBtn" aria-label="Resume data flow" style="display:none">Unpause</button><a class="pill secondary" href="/">Dashboard</a><a class="pill secondary" href="/client-console">Client Console</a><a class="pill secondary" href="/historical">History</a><a class="pill secondary" href="/contacts">Contacts</a><a class="pill" href="/server-settings">Server Settings</a><button class="pill secondary" onclick="fetch('/api/logout',{method:'POST'}).finally(()=>{localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login'})">Logout</button></div></div></header><main><div class="card"><h2>Outbound Transmission Log</h2><p style="color:var(--muted);margin-bottom:16px;">Log of messages sent from the server to clients and external services via Notehub. Shows the most recent 100 transmissions.</p><div class="controls"><button id="refreshBtn">Refresh</button><select id="typeFilter"><option value="all">All Types</option></select><select id="statusFilter"><option value="all">All Statuses</option></select><input type="text" id="searchInput" placeholder="Filter by site or client..." style="max-width:250px;"><button class="secondary" id="exportBtn">Export CSV</button><button class="secondary" id="cancelAllBtn" style="display:none;background:#fee2e2;color:#991b1b;border-color:#fca5a5;">Cancel All Pending</button></div><table><thead><tr><th>Date/Time</th><th>Site</th><th>Client ID</th><th>Type</th><th>Status</th><th>Detail</th><th style="width:80px;">Actions</th></tr></thead><tbody id="logBody"><tr><td colspan="7" class="empty-state">Loading...</td></tr></tbody></table></div></main><div id="toast"></div><script>(async ()=>{const token=localStorage.getItem('tankalarm_token');const _s=localStorage.getItem('tankalarm_session');if(!token||!_s){window.location.href='/login?redirect='+encodeURIComponent(window.location.pathname);return;}const _F=window.fetch;window.fetch=function(u,o){if(!o)o={};if(!o.headers)o.headers={};if(o.headers instanceof Headers)o.headers.set('X-Session',_s);else o.headers['X-Session']=_s;return _F.call(window,u,o).then(function(r){if(r.status===401){localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login?reason=expired';}return r;});};async function _ckSess(){const sid=localStorage.getItem('tankalarm_session');if(!sid){window.location.href='/login?reason=expired';return;}try{const r=await fetch('/api/session/check');const d=await r.json();if(!d.valid){localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login?reason=expired';}}catch(e){}}document.addEventListener('visibilitychange',()=>{if(!document.hidden)_ckSess();});setInterval(_ckSess,30000);)HTML"
@@ -3372,6 +3513,8 @@ static double currentEpoch();
 static void scheduleNextDailyEmail();
 static void scheduleNextViewerSummary();
 static void initializeEthernet();
+static bool ethernetBegin(bool useStatic, unsigned long waitMs);
+static void serviceEthernetLink(unsigned long now);
 static void checkServerVoltage();
 static void checkForFirmwareUpdate();
 static void enableDfuMode();
@@ -5599,85 +5742,9 @@ void loop() {
   // Maintain DHCP lease and check link status
   Ethernet.maintain();
 
-  // Check for link state changes and display IP when link comes up
+  // The link's watch: its changes on the serial port, the recovery of a link that stays down.
   unsigned long now = millis();
-  if (now - gLastLinkCheckMillis > 5000UL) {
-    gLastLinkCheckMillis = now;
-    bool linkUp = (Ethernet.linkStatus() == LinkON);
-    if (linkUp && !gLastLinkState) {
-      // Link just came up
-      gEverLinkedThisBoot = true;
-      Serial.println(F("----------------------------------"));
-      Serial.println(F("Network link established!"));
-      Serial.print(F("Local IP Address: "));
-      Serial.println(Ethernet.localIP());
-      Serial.print(F("Gateway: "));
-      Serial.println(Ethernet.gatewayIP());
-      Serial.print(F("Subnet Mask: "));
-      Serial.println(Ethernet.subnetMask());
-      Serial.println(F("----------------------------------"));
-    } else if (!linkUp && gLastLinkState) {
-      // Link just went down
-      Serial.println(F("WARNING: Network link lost!"));
-    }
-    // Track how long the link has been continuously down (drives the recovery below).
-    if (linkUp) {
-      gLinkDownSinceMs = 0;
-      gEthRecoverAttempts = 0;
-    } else if (gLinkDownSinceMs == 0) {
-      gLinkDownSinceMs = now;
-    }
-    gLastLinkState = linkUp;
-  }
-
-  // v1.9.22: autonomous Ethernet recovery. On sustained link-down, first re-run the bring-up
-  // (re-begin) — this alone recovers the common post-DFU soft-latch case that used to need a
-  // manual re-flash. Only if repeated re-begins fail, AND the link worked earlier this boot (so an
-  // unplugged cable / absent DHCP server never boot-loops the unit), AND we are past the boot grace
-  // (so the MCUboot health marker has had time to be written), escalate to a soft reset. The
-  // Notecard poll path runs independently, so client telemetry is still processed meanwhile.
-  if (gLinkDownSinceMs != 0 && Ethernet.linkStatus() != LinkON) {
-    unsigned long downFor = now - gLinkDownSinceMs;
-    if (downFor > ETH_RELINK_GRACE_MS && (now - gLastEthRecoverMs) > ETH_RECOVER_INTERVAL_MS) {
-      gLastEthRecoverMs = now;
-      gEthRecoverAttempts++;
-      Serial.print(F("Ethernet down "));
-      Serial.print(downFor / 1000UL);
-      Serial.print(F("s - recovery attempt "));
-      Serial.println(gEthRecoverAttempts);
-      addServerSerialLog("Ethernet link down; re-initializing", "warn", "network");
-#ifdef TANKALARM_WATCHDOG_AVAILABLE
-  #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
-      mbedWatchdog.kick();
-  #else
-      IWatchdog.reload();
-  #endif
-#endif
-      // v1.9.26: free the old LISTEN PCB before re-initializing. The Opta LWIP socket pool is only
-      // 4 deep; calling gWebServer.begin() again without first ending the previous listener leaks a
-      // LISTEN socket each recovery cycle, eventually starving port 80 / FTPS. Mirror the
-      // end()-before-begin pattern already used around the FTP backup/restore paths.
-      gWebServer.end();
-      initializeEthernet();   // re-read MAC (if needed) + Ethernet.begin() + DHCP/static fallback
-      gWebServer.begin();     // restart the listener on the (possibly new) socket
-#ifdef TANKALARM_WATCHDOG_AVAILABLE
-  #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
-      mbedWatchdog.kick();
-  #else
-      IWatchdog.reload();
-  #endif
-#endif
-      if (gEthRecoverAttempts >= ETH_RECOVER_MAX_ATTEMPTS &&
-          gEverLinkedThisBoot &&
-          now > ETH_RECOVER_BOOT_GRACE_MS &&
-          Ethernet.linkStatus() != LinkON) {
-        Serial.println(F("Ethernet recovery exhausted - soft reset to re-init the PHY stack"));
-        addServerSerialLog("Ethernet recovery exhausted; soft reset", "warn", "network");
-        Serial.flush();
-        NVIC_SystemReset();
-      }
-    }
-  }
+  serviceEthernetLink(now);
 
   handleWebRequests();
 
@@ -6761,12 +6828,22 @@ static const BackupFileEntry kBackupFiles[] = {
   { "/history_settings.json", "history_settings.json", true }
 };
 
-// The file of panel estimates restores whole into the restore's buffer (char contents[2048] in
-// performFtpRestoreDetailed(): plain FTP takes up to 2,047 bytes, FTPS up to 2,046), for
-// MAX_CLIENT_METADATA clients at the widest figures with Notecard device ids ("dev:" and 15
-// digits): 23 + 20 x 100 = 2,023 bytes. Ids of 20 characters fit too (2,043). With longer ids that
-// file alone can fail to restore, and the restore goes on with the others.
-static_assert(panelday::ESTIMATE_HEAD_MAX + MAX_CLIENT_METADATA * (panelday::ESTIMATE_LINE_FIXED + 19U) <= 2046U,
+// One file on its way to or from the FTP server: what a backup uploads, what a restore downloads
+// (a file of the backup, then each client's config), a month or a removed client's archive that
+// a History page loads back. One buffer for all of them: each holds loop() until it is done, so
+// no two are under way at once, and nothing is kept in the buffer from one to the next.
+//  - A backup reads a local file of up to FTP_MAX_FILE_BYTES bytes into it.
+//  - A download takes as many. One byte more is for FTPS library 0.3.0, which fails a download
+//    that fills the room it is given to the last byte, and one for the 0 that ends the text.
+// The restore had 2,048 bytes of its own, the month's loader 16,384 and the removed client's
+// 8,192, so a backup could hold a file that no restore took back, and the archive a month that
+// no page could load.
+static char gFtpFileBuffer[FTP_MAX_FILE_BYTES + 2];
+
+// The file of panel estimates restores whole (a restore takes a file of up to FTP_MAX_FILE_BYTES
+// bytes): for MAX_CLIENT_METADATA clients at the widest figures with Notecard device ids ("dev:"
+// and 15 digits) it has 23 + 20 x 100 = 2,023 bytes.
+static_assert(panelday::ESTIMATE_HEAD_MAX + MAX_CLIENT_METADATA * (panelday::ESTIMATE_LINE_FIXED + 19U) <= FTP_MAX_FILE_BYTES,
               "the file of panel estimates must fit the FTP restore's buffer");
 
 static bool prepareLocalBackupFilesForFtp(FtpResult &result) {
@@ -6937,14 +7014,14 @@ static bool writeBufferToFile(const char *relativePath, const uint8_t *data, siz
 #endif
 }
 
-static bool ftpReadResponse(EthernetClient &client, int &code, char *message, size_t maxLen, uint32_t timeoutMs = FTP_TIMEOUT_MS) {
+static bool ftpReadResponse(EthernetClient &client, int &code, char *message, size_t maxLen) {
   if (maxLen > 0) message[0] = '\0';
   char line[128];
   size_t linePos = 0;
   unsigned long start = millis();
   int multilineCode = -1;
 
-  while (millis() - start < timeoutMs) {
+  while (millis() - start < FTP_TIMEOUT_MS) {
     while (client.available()) {
       char c = client.read();
       if (c == '\r') {
@@ -6991,10 +7068,23 @@ static bool ftpReadResponse(EthernetClient &client, int &code, char *message, si
   return false;
 }
 
+// A plain FTP command with its reply. Where no reply comes in time the session ends here: the
+// reply could still come, and would be read as the next command's (a 226 for the file before as
+// the go-ahead for this one). A session that has ended answers false at once, so what is tried
+// after a lost connection costs no waiting. So a plain FTP step that fails has either ended the
+// session (!session.ctrl.connected()) or left it with no reply owed.
 static bool ftpSendCommand(FtpSession &session, const char *command, int &code, char *message, size_t maxLen) {
+  if (!session.ctrl.connected()) {
+    if (maxLen > 0) message[0] = '\0';
+    return false;
+  }
   session.ctrl.print(command);
   session.ctrl.print("\r\n");
-  return ftpReadResponse(session.ctrl, code, message, maxLen);
+  if (ftpReadResponse(session.ctrl, code, message, maxLen)) {
+    return true;
+  }
+  session.ctrl.stop();
+  return false;
 }
 
 static bool ftpConnectAndLogin(FtpSession &session, char *error, size_t errorSize) {
@@ -7003,6 +7093,7 @@ static bool ftpConnectAndLogin(FtpSession &session, char *error, size_t errorSiz
     return false;
   }
 
+  serviceTransferWatchdog();  // the connect can hold this thread for 31 s (see FtpJobScope)
   if (!session.ctrl.connect(gConfig.ftpHost, gConfig.ftpPort)) {
     snprintf(error, errorSize, "FTP connect failed");
     return false;
@@ -7011,6 +7102,7 @@ static bool ftpConnectAndLogin(FtpSession &session, char *error, size_t errorSiz
   int code = 0;
   char msg[128];
   if (!ftpReadResponse(session.ctrl, code, msg, sizeof(msg)) || code >= 400) {
+    session.ctrl.stop();
     snprintf(error, errorSize, "No welcome banner");
     return false;
   }
@@ -7090,10 +7182,15 @@ static void buildRemoteBaseDir(char *out, size_t outLen) {
   snprintf(out, outLen, "%s%s%s", base, baseHasSlash ? "" : "/", safeUid);
 }
 
+// A path that does not fit out is no path: out is then empty, which every transfer refuses. (It
+// was cut to fit, and a cut path is the name of another file.)
 static void buildRemotePath(char *out, size_t outLen, const char *fileName) {
   char baseDir[128];
   buildRemoteBaseDir(baseDir, sizeof(baseDir));
-  snprintf(out, outLen, "%s/%s", baseDir, fileName);
+  const int n = snprintf(out, outLen, "%s/%s", baseDir, fileName);
+  if (outLen > 0 && (n < 0 || (size_t)n >= outLen)) {
+    out[0] = '\0';
+  }
 }
 
 // Plain-FTP MKD. Returns true on 257 (created). 550 typically means
@@ -7104,7 +7201,7 @@ static bool ftpMakeDir(FtpSession &session, const char *dir, char *error, size_t
     snprintf(error, errorSize, "MKD: empty dir");
     return false;
   }
-  char cmd[160];
+  char cmd[FTP_COMMAND_LINE_BYTES];
   snprintf(cmd, sizeof(cmd), "MKD %s", dir);
   int code = 0;
   char msg[128];
@@ -7117,7 +7214,13 @@ static bool ftpMakeDir(FtpSession &session, const char *dir, char *error, size_t
   return false;
 }
 
+// true after an ftpStoreBuffer() that failed with the session left open and the file not on the
+// server: the server refused the STOR, or the write did not take all of the file
+// (ftpRemoteStoreNotTaken() reads it for ftpUploadFile()).
+static bool gFtpStoreNotTaken = false;
+
 static bool ftpStoreBuffer(FtpSession &session, const char *remoteFile, const uint8_t *data, size_t len, char *error, size_t errorSize) {
+  gFtpStoreNotTaken = false;
   if (!data || len == 0) {
     snprintf(error, errorSize, "No data to upload");
     return false;
@@ -7130,29 +7233,45 @@ static bool ftpStoreBuffer(FtpSession &session, const char *remoteFile, const ui
   }
 
   EthernetClient dataClient;
+  serviceTransferWatchdog();  // as before the control connection's connect
   if (!dataClient.connect(dataHost, dataPort)) {
     snprintf(error, errorSize, "Data connect failed");
     return false;
   }
 
-  char cmd[160];
+  char cmd[FTP_COMMAND_LINE_BYTES];
   snprintf(cmd, sizeof(cmd), "STOR %s", remoteFile);
   int code = 0;
   char msg[128];
-  if (!ftpSendCommand(session, cmd, code, msg, sizeof(msg)) || code >= 400) {
-    snprintf(error, errorSize, "STOR rejected");
+  const bool answered = ftpSendCommand(session, cmd, code, msg, sizeof(msg));
+  if (!answered || code >= 400) {
+    gFtpStoreNotTaken = answered;  // refused: the session goes on
+    if (answered) {
+      snprintf(error, errorSize, "STOR rejected: %.90s", msg);  // the server's words tell why
+    } else {
+      snprintf(error, errorSize, "STOR rejected");
+    }
     dataClient.stop();
     return false;
   }
 
   size_t written = dataClient.write(data, len);
   dataClient.stop();
+
+  // The server answers for what came, whether that was all of the file or not, and the answer
+  // is read here: left unread it would be taken for the next command's. Without one the session
+  // ends.
+  if (!ftpReadResponse(session.ctrl, code, msg, sizeof(msg))) {
+    session.ctrl.stop();
+    snprintf(error, errorSize, written != len ? "Short write" : "STOR completion failed");
+    return false;
+  }
   if (written != len) {
+    gFtpStoreNotTaken = true;
     snprintf(error, errorSize, "Short write");
     return false;
   }
-
-  if (!ftpReadResponse(session.ctrl, code, msg, sizeof(msg)) || code >= 400) {
+  if (code >= 400) {
     snprintf(error, errorSize, "STOR completion failed");
     return false;
   }
@@ -7168,12 +7287,13 @@ static bool ftpRetrieveBuffer(FtpSession &session, const char *remoteFile, char 
   }
 
   EthernetClient dataClient;
+  serviceTransferWatchdog();  // as before the control connection's connect
   if (!dataClient.connect(dataHost, dataPort)) {
     snprintf(error, errorSize, "Data connect failed");
     return false;
   }
 
-  char cmd[160];
+  char cmd[FTP_COMMAND_LINE_BYTES];
   snprintf(cmd, sizeof(cmd), "RETR %s", remoteFile);
   int code = 0;
   char msg[128];
@@ -7184,21 +7304,21 @@ static bool ftpRetrieveBuffer(FtpSession &session, const char *remoteFile, char 
   }
 
   outLen = 0;
+  bool tooLarge = false;
   unsigned long start = millis();
-  while (millis() - start < FTP_TIMEOUT_MS) {
+  while (!tooLarge && millis() - start < FTP_TIMEOUT_MS) {
     while (dataClient.available()) {
       int c = dataClient.read();
       if (c != -1) {
         if (outLen < outMax - 1) {
           out[outLen++] = (char)c;
         } else {
-          snprintf(error, errorSize, "File too large");
-          dataClient.stop();
-          return false;
+          tooLarge = true;
+          break;
         }
       }
     }
-    if (!dataClient.connected()) {
+    if (tooLarge || !dataClient.connected()) {
       break;
     }
     safeSleep(2);
@@ -7206,7 +7326,18 @@ static bool ftpRetrieveBuffer(FtpSession &session, const char *remoteFile, char 
   out[outLen] = 0;
   dataClient.stop();
 
-  if (!ftpReadResponse(session.ctrl, code, msg, sizeof(msg)) || code >= 400) {
+  // The server answers for the transfer, also for one that was given up here, and the answer is
+  // read: left unread it would be taken for the next command's. Without one the session ends.
+  if (!ftpReadResponse(session.ctrl, code, msg, sizeof(msg))) {
+    session.ctrl.stop();
+    snprintf(error, errorSize, tooLarge ? "File too large" : "RETR completion failed");
+    return false;
+  }
+  if (tooLarge) {
+    snprintf(error, errorSize, "File too large");
+    return false;
+  }
+  if (code >= 400) {
     snprintf(error, errorSize, "RETR completion failed");
     return false;
   }
@@ -7223,12 +7354,55 @@ static void ftpQuit(FtpSession &session) {
   }
 }
 
+// ---------------------------------------------------------------------------
+// The watchdog and the web listener while an FTP job runs
+// ---------------------------------------------------------------------------
+// Parts of an FTP or FTPS session run inside the network stack with nothing of this sketch
+// running, so that nothing kicks the watchdog:
+//  - a TCP connect to a host that does not answer. Mbed's connect() returns when the stack gives
+//    up, whatever timeout the socket has: after about 18 s, and after about 31 s when the host is
+//    on this network and switched off (no ARP answer). The figures are from the stack's code run
+//    on a PC, not from an Opta;
+//  - with FTPS library 0.3.0, a data connection that the server takes and then leaves unanswered
+//    (31 s inside one store() or retrieve(), with no progress call).
+// The watchdog's 30 s can end in the middle of those, and the server then restarts for an FTP
+// host that is merely off. So while an FTP job runs, a ticker kicks the watchdog from its
+// interrupt. It does not do so without end: each kick that the sketch makes itself
+// (serviceTransferWatchdog(), which the library's progress calls come to as well) allows the
+// ticker FTP_GUARD_KICKS kicks, one every FTP_GUARD_TICK_SECONDS, and no more. A call that never
+// returns is still ended by the watchdog: 30 s after the ticker's last kick, which is 65 to 70 s
+// after the sketch last ran. (That is why the ticker does not simply kick for as long as the job
+// runs, and why ftpsTraceCallback() kicks nothing.)
+static volatile uint8_t gFtpGuardKicksLeft = 0;  // kicks the ticker may still make
+static uint8_t gFtpGuardDepth = 0;               // FtpJobScope objects alive
+static bool gFtpGuardTicking = false;            // the ticker is attached
+
+static void ftpGuardKickWatchdog() {
+#if defined(TANKALARM_WATCHDOG_AVAILABLE) && (defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED))
+  // Interrupt safe, and nothing while the watchdog has not been started (mbed's Watchdog.h).
+  mbed::Watchdog::get_instance().kick();
+#endif
+}
+
+// The ticker's interrupt.
+static void ftpGuardTick() {
+  if (gFtpGuardKicksLeft > 0) {
+    gFtpGuardKicksLeft = gFtpGuardKicksLeft - 1;
+    ftpGuardKickWatchdog();
+  }
+}
+
 static void serviceTransferWatchdog() {
 #if FTP_BACKUP_DISABLE_WATCHDOG_KICK_DIAG
   if (gFtpBackupCriticalPathActive) {
     return;
   }
 #endif
+
+  // The sketch runs: the ticker of an FTP job may kick for it again (ftpGuardTick()).
+  if (gFtpGuardDepth > 0) {
+    gFtpGuardKicksLeft = FTP_GUARD_KICKS;
+  }
 
 #ifdef TANKALARM_WATCHDOG_AVAILABLE
   #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
@@ -7238,6 +7412,102 @@ static void serviceTransferWatchdog() {
   #endif
 #endif
 }
+
+#if defined(TANKALARM_WATCHDOG_AVAILABLE) && (defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)) && !FTP_BACKUP_DISABLE_WATCHDOG_KICK_DIAG
+// The guard's ticker, started or stopped. It is made at its first use, by the sketch's own
+// thread.
+static void ftpGuardTickerRun(bool run) {
+  static mbed::Ticker ticker;
+  if (run) {
+    ticker.attach(mbed::callback(ftpGuardTick), std::chrono::seconds(FTP_GUARD_TICK_SECONDS));
+  } else {
+    ticker.detach();
+  }
+}
+#endif
+
+static void ftpGuardStart() {
+#if defined(TANKALARM_WATCHDOG_AVAILABLE) && (defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)) && !FTP_BACKUP_DISABLE_WATCHDOG_KICK_DIAG
+  // Not while the watchdog does not run yet (a restore at the start comes before it): there is
+  // nothing to guard. The watchdog's object is asked for here, on the sketch's own thread, so
+  // that the interrupt is never the one that makes it.
+  if (!gFtpGuardTicking && mbed::Watchdog::get_instance().is_running()) {
+    ftpGuardTickerRun(true);
+    gFtpGuardTicking = true;
+  }
+#endif
+}
+
+static void ftpGuardStop() {
+#if defined(TANKALARM_WATCHDOG_AVAILABLE) && (defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)) && !FTP_BACKUP_DISABLE_WATCHDOG_KICK_DIAG
+  if (gFtpGuardTicking) {
+    ftpGuardTickerRun(false);
+    gFtpGuardTicking = false;
+  }
+#endif
+  gFtpGuardKicksLeft = 0;
+}
+
+// An FTP job: what a function does between opening an FTP or FTPS session and closing it. While
+// any job runs:
+//  - the watchdog has its guard (above);
+//  - the web server's listener is closed. It takes one of the Opta's four sockets and a browser
+//    that connects takes one more, which the session's control and data connections then lack.
+//    The backup, the connection test and the fingerprint discovery closed it already. A restore,
+//    the month's archive, a removed client's archive and a look into the archive kept it open.
+//    gBackupInProgress tells that it is closed already (by a handler that did so by hand, or by
+//    an outer job), and makes handleWebRequests() turn a browser away that got in before.
+// ftpJobBegin() answers whether this job closed the listener, which ftpJobEnd() is told, so that
+// the one that closed it opens it again. Jobs can stand inside one another (a handler's and the
+// backup's that it calls): the guard runs from the first one's begin to the last one's end.
+static bool ftpJobBegin() {
+  const bool pausedListener = !gBackupInProgress;
+  if (pausedListener) {
+    gBackupInProgress = true;
+    gWebServer.end();
+  }
+  if (gFtpGuardDepth++ == 0) {
+    serviceTransferWatchdog();
+    ftpGuardStart();
+  }
+  return pausedListener;
+}
+
+static void ftpJobEnd(bool pausedListener) {
+  if (gFtpGuardDepth > 0 && --gFtpGuardDepth == 0) {
+    ftpGuardStop();
+    serviceTransferWatchdog();
+  }
+  if (pausedListener) {
+    gWebServer.begin();
+    gBackupInProgress = false;
+  }
+}
+
+// One of these stands in every function that opens an FTP or FTPS session: the job begins where
+// it is declared and ends with end(), or where the function is left.
+struct FtpJobScope {
+  bool pausedListener;
+  bool ended;
+
+  FtpJobScope() : pausedListener(ftpJobBegin()), ended(false) {}
+
+  // The session is over while the function goes on (to answer its browser, to read what it
+  // fetched): the guard and the pause end here, not with the function.
+  void end() {
+    if (!ended) {
+      ended = true;
+      ftpJobEnd(pausedListener);
+    }
+  }
+
+  ~FtpJobScope() {
+    end();
+  }
+
+  FtpJobScope(const FtpJobScope &) = delete;
+  FtpJobScope &operator=(const FtpJobScope &) = delete;
+};
 
 static void ftpsProgressKick() {
   serviceTransferWatchdog();
@@ -7710,6 +7980,478 @@ static bool ftpsRetrieveBuffer(const char *remoteFile, char *out, size_t outMax,
 
 static void ftpsQuit() {
   gFtpsClient.quit();
+}
+
+// ---------------------------------------------------------------------------
+// Uploads and downloads that are whole, or are not taken
+// ---------------------------------------------------------------------------
+// An upload used to go straight onto the file's name (STOR), so one that was cut left a short or
+// an empty file in the place of the last good one, and a restore then wrote that over the local
+// file. Now an upload goes to "<name>.part" and takes the name once the server holds all of it
+// (ftpUploadFile()), what a download brought is compared with the size the server tells
+// (ftpDownloadFile()), and a restore looks at a file before it lets it take the local file's
+// place (ftpRestoredFileUsable()). Host-tested in tests/host/ftp_transfer.
+//
+// ftpRemote...(): one step each, over FTPS (the library) or plain FTP (the helpers above).
+
+// What ftpRemoteSize() answers.
+#define FTP_SIZE_KNOWN 0         // the server told the file's size
+#define FTP_SIZE_UNKNOWN 1       // it did not (no such file, or a server without SIZE); the session goes on
+#define FTP_SIZE_SESSION_LOST 2  // the control connection is gone
+
+// What ftpDownloadFile() answers.
+#define FTP_DOWNLOAD_OK 0    // all of the file is in the buffer
+#define FTP_DOWNLOAD_NONE 1  // the transfer failed: no such file, refused, no connection
+#define FTP_DOWNLOAD_CUT 2   // something came, and it is not known to be all of the file
+
+// true when nothing more can be asked over this session. For FTPS it is told by the library's
+// last error, so it speaks of the call that was made last. For plain FTP the helpers above end
+// the session wherever a reply was lost (ftpSendCommand()).
+static bool ftpRemoteSessionLost(FtpSession &session, bool useFtps) {
+  return useFtps ? ftpsIsSessionDead(gFtpsClient.lastError()) : !session.ctrl.connected();
+}
+
+static bool ftpRemoteStore(FtpSession &session, bool useFtps, const char *remotePath, const uint8_t *data, size_t len,
+                           char *error, size_t errorSize) {
+  return useFtps ? ftpsStoreBuffer(remotePath, data, len, error, errorSize)
+                 : ftpStoreBuffer(session, remotePath, data, len, error, errorSize);
+}
+
+// true where the ftpRemoteStore() just before failed with the session left open and the file not
+// on the server: the server refused the STOR, or the write did not take all of the file. (The
+// FTPS library tells the two by one code, which is why both count here.) Not after a failure
+// that says nothing of the server's file: no data connection, or a reply that was lost.
+static bool ftpRemoteStoreNotTaken(FtpSession &session, bool useFtps) {
+  return useFtps ? gFtpsClient.lastError() == FtpsError::TransferFailed
+                 : (gFtpStoreNotTaken && session.ctrl.connected());
+}
+
+static bool ftpRemoteRetrieve(FtpSession &session, bool useFtps, const char *remotePath, char *out, size_t outMax,
+                              size_t &outLen, char *error, size_t errorSize) {
+  return useFtps ? ftpsRetrieveBuffer(remotePath, out, outMax, outLen, error, errorSize)
+                 : ftpRetrieveBuffer(session, remotePath, out, outMax, outLen, error, errorSize);
+}
+
+// The size in a plain FTP reply to SIZE, "213 <bytes>". false when the text is no such reply.
+static bool ftpParseSizeReply(const char *reply, size_t &bytes) {
+  bytes = 0;
+  if (!reply || strncmp(reply, "213", 3) != 0) {
+    return false;
+  }
+  const char *p = reply + 3;
+  while (*p == ' ') {
+    ++p;
+  }
+  if (*p < '0' || *p > '9') {
+    return false;
+  }
+  unsigned long value = 0;
+  for (; *p >= '0' && *p <= '9'; ++p) {
+    const unsigned long digit = (unsigned long)(*p - '0');
+    if (value > (0xFFFFFFFFUL - digit) / 10UL) {
+      return false;  // more than 32 bits count: no file of this server's
+    }
+    value = value * 10UL + digit;
+  }
+  bytes = (size_t)value;
+  return true;
+}
+
+// FTP_SIZE_KNOWN with the file's size, FTP_SIZE_UNKNOWN or FTP_SIZE_SESSION_LOST (see above).
+static int ftpRemoteSize(FtpSession &session, bool useFtps, const char *remotePath, size_t &bytes) {
+  bytes = 0;
+  if (useFtps) {
+    char err[96];
+    if (gFtpsClient.size(remotePath, bytes, err, sizeof(err))) {
+      return FTP_SIZE_KNOWN;
+    }
+    bytes = 0;
+    return ftpsIsSessionDead(gFtpsClient.lastError()) ? FTP_SIZE_SESSION_LOST : FTP_SIZE_UNKNOWN;
+  }
+  char cmd[FTP_COMMAND_LINE_BYTES];
+  snprintf(cmd, sizeof(cmd), "SIZE %s", remotePath);
+  int code = 0;
+  char msg[128];
+  if (!ftpSendCommand(session, cmd, code, msg, sizeof(msg))) {
+    return FTP_SIZE_SESSION_LOST;
+  }
+  return (code == 213 && ftpParseSizeReply(msg, bytes)) ? FTP_SIZE_KNOWN : FTP_SIZE_UNKNOWN;
+}
+
+// RNFR and RNTO. false with the server's words in error when either is refused.
+static bool ftpRemoteRename(FtpSession &session, bool useFtps, const char *fromPath, const char *toPath,
+                            char *error, size_t errorSize) {
+  if (useFtps) {
+    if (gFtpsClient.rename(fromPath, toPath, error, errorSize)) {
+      return true;
+    }
+    ftpsAppendDiagnostics(error, errorSize);
+    return false;
+  }
+  char cmd[FTP_COMMAND_LINE_BYTES];
+  int code = 0;
+  char msg[128];
+  snprintf(cmd, sizeof(cmd), "RNFR %s", fromPath);
+  if (!ftpSendCommand(session, cmd, code, msg, sizeof(msg))) {
+    snprintf(error, errorSize, "RNFR no response");
+    return false;
+  }
+  if (code != 350) {
+    snprintf(error, errorSize, "RNFR refused: %.90s", msg);
+    return false;
+  }
+  snprintf(cmd, sizeof(cmd), "RNTO %s", toPath);
+  if (!ftpSendCommand(session, cmd, code, msg, sizeof(msg))) {
+    snprintf(error, errorSize, "RNTO no response");
+    return false;
+  }
+  if (code < 200 || code >= 300) {
+    snprintf(error, errorSize, "RNTO refused: %.90s", msg);
+    return false;
+  }
+  return true;
+}
+
+static bool ftpRemoteDelete(FtpSession &session, bool useFtps, const char *remotePath) {
+  if (useFtps) {
+    char err[96];
+    return gFtpsClient.dele(remotePath, err, sizeof(err));
+  }
+  char cmd[FTP_COMMAND_LINE_BYTES];
+  snprintf(cmd, sizeof(cmd), "DELE %s", remotePath);
+  int code = 0;
+  char msg[128];
+  return ftpSendCommand(session, cmd, code, msg, sizeof(msg)) && code >= 200 && code < 300;
+}
+
+static bool ftpRemoteMakeDir(FtpSession &session, bool useFtps, const char *dir, char *error, size_t errorSize) {
+  return useFtps ? gFtpsClient.mkd(dir, error, errorSize) : ftpMakeDir(session, dir, error, errorSize);
+}
+
+// MKD makes one level, and a server refuses "a/b/c" while "a/b" is not there: on a server that
+// was never used, the first backup found no folder and stored nothing. Each level is asked for
+// in turn. One that is there already is refused by most servers (550), which is no fault, so
+// the answers for the levels above the last are not looked at, and the last one's is the
+// caller's to log.
+static bool ftpMakeDirs(FtpSession &session, bool useFtps, const char *dir, char *error, size_t errorSize) {
+  if (!dir || dir[0] == '\0') {
+    snprintf(error, errorSize, "MKD: empty dir");
+    return false;
+  }
+  const size_t len = strlen(dir);
+  if (len > FTP_REMOTE_PATH_MAX) {
+    snprintf(error, errorSize, "Remote folder path too long");
+    return false;
+  }
+  char level[FTP_REMOTE_PATH_MAX + 1];
+  for (size_t i = 1; i < len; ++i) {  // a slash at the very start is the root, not a level's end
+    if (dir[i] != '/' || dir[i - 1] == '/') {
+      continue;
+    }
+    memcpy(level, dir, i);
+    level[i] = '\0';
+    char unused[96];
+    unused[0] = '\0';
+    (void)ftpRemoteMakeDir(session, useFtps, level, unused, sizeof(unused));
+    if (ftpRemoteSessionLost(session, useFtps)) {
+      snprintf(error, errorSize, "Connection lost while making the remote folders");
+      return false;
+    }
+  }
+  if (dir[len - 1] == '/') {
+    return true;  // the path ended with a slash: its last level was asked for in the loop
+  }
+  return ftpRemoteMakeDir(session, useFtps, dir, error, errorSize);
+}
+
+// A file's name with a suffix on. false when that is longer than a command is sent for.
+static bool ftpPathWithSuffix(const char *remotePath, const char *suffix, char *out, size_t outSize) {
+  if (!remotePath || remotePath[0] == '\0' || !out) {
+    return false;
+  }
+  const size_t pathLen = strlen(remotePath);
+  const size_t suffixLen = strlen(suffix);
+  if (pathLen + suffixLen > FTP_REMOTE_PATH_MAX || pathLen + suffixLen >= outSize) {
+    return false;
+  }
+  memcpy(out, remotePath, pathLen);
+  memcpy(out + pathLen, suffix, suffixLen + 1);  // with its 0
+  return true;
+}
+
+// The name an upload has until the server holds all of it. false when the path, with the suffix
+// on, is longer than a command is sent for.
+static bool ftpUploadPartPath(const char *remotePath, char *out, size_t outSize) {
+  return ftpPathWithSuffix(remotePath, FTP_UPLOAD_PART_SUFFIX, out, outSize);
+}
+
+// The second half of an upload: "<name>.part" is on the server, its STOR was confirmed, and it
+// takes the file's name.
+//  - The server is asked for its size first. A size other than what was sent ends the upload
+//    here, and the last good file keeps the name. A server that does not tell a size is taken at
+//    its word for the STOR it confirmed.
+//  - RNFR and RNTO put it in place. Most servers rename onto a file that is there.
+//  - Those that do not (pyftpdlib on Windows, where a rename replaces no file; ProFTPD with
+//    "AllowOverwrite off") get the old file renamed to "<name>.prev", the new one renamed to the
+//    name, and the old one removed. The file under the name is never deleted: for the time of
+//    the two renames the server holds the old file under ".prev" and the new one under ".part".
+//    Which of RNFR and RNTO a server refused is not asked (the FTPS library tells both by one
+//    code): a server that renames nothing refuses the old file's rename as well, and nothing of
+//    it has changed then.
+//  - An older copy that is left under ".prev" (an upload lost its connection before it removed
+//    it) is in the way of that rename. It is removed for one more try, and only after the server
+//    has told the size of the file under the name: with the name free, that copy is the one copy
+//    of the old file. A server that tells no size keeps it, and gets the file the old way.
+//  - Where the new file's rename is refused with the name free, the old file gets its name back.
+//  - A server that renames nothing (an account without that right) gets the file the old way,
+//    straight onto its name, and is asked for its size after that. Such a server is no worse off
+//    than it was.
+// false leaves the session open, unless the control connection was lost on the way
+// (ftpRemoteSessionLost()).
+static bool ftpPutUploadInPlace(FtpSession &session, bool useFtps, const char *remotePath, const uint8_t *data,
+                                size_t len, char *error, size_t errorSize) {
+  static_assert(sizeof(FTP_UPLOAD_PREV_SUFFIX) <= sizeof(FTP_UPLOAD_PART_SUFFIX),
+                "a name that takes the upload's suffix must take the old file's too");
+  char partPath[FTP_REMOTE_PATH_MAX + 1];
+  char prevPath[FTP_REMOTE_PATH_MAX + 1];
+  if (!ftpUploadPartPath(remotePath, partPath, sizeof(partPath)) ||
+      !ftpPathWithSuffix(remotePath, FTP_UPLOAD_PREV_SUFFIX, prevPath, sizeof(prevPath))) {
+    snprintf(error, errorSize, "Remote path too long");
+    return false;
+  }
+
+  size_t held = 0;
+  int said = ftpRemoteSize(session, useFtps, partPath, held);
+  if (said == FTP_SIZE_SESSION_LOST) {
+    snprintf(error, errorSize, "Connection lost before the upload could be checked");
+    return false;
+  }
+  if (said == FTP_SIZE_KNOWN && held != len) {
+    snprintf(error, errorSize, "Upload incomplete: the server holds %lu of %lu bytes",
+             (unsigned long)held, (unsigned long)len);
+    return false;
+  }
+
+  if (ftpRemoteRename(session, useFtps, partPath, remotePath, error, errorSize)) {
+    return true;
+  }
+  if (ftpRemoteSessionLost(session, useFtps)) {
+    return false;
+  }
+
+  // Refused, and error tells with what words. The old file out of the way, then.
+  char sideErr[96];
+  bool aside = ftpRemoteRename(session, useFtps, remotePath, prevPath, sideErr, sizeof(sideErr));
+  if (!aside && !ftpRemoteSessionLost(session, useFtps)) {
+    // What an earlier upload left under the side name can be in the way of that: an older copy,
+    // which is removed for one more try. Only after the server has said that the name holds a
+    // file, though: after an upload that lost its connection between the two renames the name is
+    // free, and the side name has the one copy of the old file. So the server is asked for the
+    // size of the file under the name. Where it tells none (no file there, or a server that
+    // tells no size) nothing is removed: two refused renames do not say which of the names holds
+    // a file, and the upload goes straight onto the name, below.
+    size_t unused = 0;
+    const bool nameHeld = ftpRemoteSize(session, useFtps, remotePath, unused) == FTP_SIZE_KNOWN;
+    if (nameHeld && ftpRemoteDelete(session, useFtps, prevPath)) {
+      aside = ftpRemoteRename(session, useFtps, remotePath, prevPath, sideErr, sizeof(sideErr));
+    }
+  }
+  if (ftpRemoteSessionLost(session, useFtps)) {
+    snprintf(error, errorSize, "Connection lost while the old file was moved aside");
+    return false;
+  }
+  if (aside) {
+    if (ftpRemoteRename(session, useFtps, partPath, remotePath, error, errorSize)) {
+      (void)ftpRemoteDelete(session, useFtps, prevPath);  // the old file, now that the new one has the name
+      return true;
+    }
+    if (ftpRemoteSessionLost(session, useFtps)) {
+      return false;
+    }
+    // Refused with the name free. The old file takes its name back, and the upload goes on the
+    // old way. Where the server does not give the name back either, the upload ends here: the
+    // old file is under ".prev" and the new one under ".part", and error tells of the refusal.
+    if (!ftpRemoteRename(session, useFtps, prevPath, remotePath, sideErr, sizeof(sideErr))) {
+      if (ftpRemoteSessionLost(session, useFtps)) {
+        snprintf(error, errorSize, "Connection lost while the old file was put back");
+      }
+      return false;
+    }
+  }
+
+  // No rename on this server: straight onto the name, as every upload used to go.
+  if (!ftpRemoteStore(session, useFtps, remotePath, data, len, error, errorSize)) {
+    return false;
+  }
+  said = ftpRemoteSize(session, useFtps, remotePath, held);
+  if (said == FTP_SIZE_SESSION_LOST) {
+    snprintf(error, errorSize, "Connection lost before the upload could be checked");
+    return false;
+  }
+  if (said == FTP_SIZE_KNOWN && held != len) {
+    snprintf(error, errorSize, "Upload incomplete: the server holds %lu of %lu bytes",
+             (unsigned long)held, (unsigned long)len);
+    return false;
+  }
+  (void)ftpRemoteDelete(session, useFtps, partPath);  // the copy that could not be renamed
+  return true;
+}
+
+// One file to the server: to "<name>.part", and from there to its name (ftpPutUploadInPlace()).
+// Until the last step has worked, the file that was there before keeps the name.
+//
+// An upload that was cut leaves its part on the server, and most servers let the next upload
+// write over it. One that lets no file be written over (ProFTPD with "AllowOverwrite off", which
+// is what it does where its configuration does not say "on") refuses the STOR for as long as
+// that part is there, backup after backup. So where the server did not take the upload and the
+// session goes on, the part is removed, and if there was one to remove, the upload is tried once
+// more.
+static bool ftpUploadFile(FtpSession &session, bool useFtps, const char *remotePath, const uint8_t *data, size_t len,
+                          char *error, size_t errorSize) {
+  char partPath[FTP_REMOTE_PATH_MAX + 1];
+  if (!ftpUploadPartPath(remotePath, partPath, sizeof(partPath))) {
+    snprintf(error, errorSize, "Remote path too long");
+    return false;
+  }
+  if (!data || len == 0) {
+    snprintf(error, errorSize, "No data to upload");  // (and no command: ftpRemoteStoreNotTaken() speaks of a STOR)
+    return false;
+  }
+  if (!ftpRemoteStore(session, useFtps, partPath, data, len, error, errorSize)) {
+    if (!ftpRemoteStoreNotTaken(session, useFtps)) {
+      return false;
+    }
+    if (!ftpRemoteDelete(session, useFtps, partPath)) {
+      // No part to remove: error keeps the STOR's words. Or the connection went with the DELE.
+      if (ftpRemoteSessionLost(session, useFtps)) {
+        snprintf(error, errorSize, "Connection lost after the upload was refused");
+      }
+      return false;
+    }
+    if (!ftpRemoteStore(session, useFtps, partPath, data, len, error, errorSize)) {
+      return false;
+    }
+  }
+  return ftpPutUploadInPlace(session, useFtps, remotePath, data, len, error, errorSize);
+}
+
+// One file from the server, with the check that all of it came: where the server tells the
+// file's size, what was read must be as long. (FTPS library 0.3.0 takes a data connection that
+// just ends for the file's end, and the plain FTP reader stops when the connection closes.)
+// FTP_DOWNLOAD_OK with the text in out (a 0 after it) and its length in outLen. Otherwise outLen
+// is 0, error says why, and FTP_DOWNLOAD_CUT tells a file that came short, or whose size could
+// no longer be asked for, from a transfer that failed (FTP_DOWNLOAD_NONE).
+static int ftpDownloadFile(FtpSession &session, bool useFtps, const char *remotePath, char *out, size_t outMax,
+                           size_t &outLen, char *error, size_t errorSize) {
+  outLen = 0;
+  if (!remotePath || remotePath[0] == '\0' || strlen(remotePath) > FTP_REMOTE_PATH_MAX) {
+    snprintf(error, errorSize, "Remote path too long");
+    return FTP_DOWNLOAD_NONE;
+  }
+  size_t got = 0;
+  if (!ftpRemoteRetrieve(session, useFtps, remotePath, out, outMax, got, error, errorSize)) {
+    return FTP_DOWNLOAD_NONE;
+  }
+  size_t held = 0;
+  const int said = ftpRemoteSize(session, useFtps, remotePath, held);
+  if (said == FTP_SIZE_SESSION_LOST) {
+    snprintf(error, errorSize, "Connection lost before the download could be checked");
+    return FTP_DOWNLOAD_CUT;
+  }
+  if (said == FTP_SIZE_KNOWN && held != got) {
+    snprintf(error, errorSize, "Download incomplete: %lu of %lu bytes", (unsigned long)got, (unsigned long)held);
+    return FTP_DOWNLOAD_CUT;
+  }
+  outLen = got;
+  return FTP_DOWNLOAD_OK;
+}
+
+// true when text is one whole JSON object or array, and nothing else. A download that was cut,
+// and a file that an upload cut on the server, end before their last bracket. The filter lets
+// nothing through, so nothing of what is read is kept, and a file of any size is checked without
+// memory for it. ArduinoJson stops where the object or array closes, so what it took is counted,
+// and only blanks and line ends may follow: {"a":1}{"b": is not one whole text.
+// It looks for the text's end and is no judge of every rule of JSON: what ArduinoJson passes
+// over unread it does not check in full ({"a":} counts as whole). It reads as deep as
+// ArduinoJson does, 10 levels, as the loaders of these files do.
+static bool ftpIsWholeJson(const char *text, size_t len) {
+  size_t i = 0;
+  while (i < len && isspace((unsigned char)text[i])) {
+    ++i;
+  }
+  if (i >= len || (text[i] != '{' && text[i] != '[')) {
+    return false;
+  }
+  // The text, read a character at a time: at is how much of it has been taken.
+  struct CountingReader {
+    const char *text;
+    size_t len;
+    size_t at;
+    int read() {
+      return at < len ? (unsigned char)text[at++] : -1;
+    }
+    size_t readBytes(char *buffer, size_t length) {
+      size_t n = 0;
+      while (n < length && at < len) {
+        buffer[n++] = text[at++];
+      }
+      return n;
+    }
+  };
+  CountingReader reader = {text, len, 0};
+  JsonDocument keepNothing;
+  keepNothing.set(false);
+  JsonDocument doc;
+  if (deserializeJson(doc, reader, DeserializationOption::Filter(keepNothing)) != DeserializationError::Ok) {
+    return false;
+  }
+  for (i = reader.at; i < len; ++i) {
+    if (!isspace((unsigned char)text[i])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// true when the len bytes of text can stand as one field of a line of the client configuration
+// cache: no tab, which parts the fields of a line, no line end, and no 0 byte, at which every
+// reader of a line takes the text to end. A configuration as the server writes it has none of
+// them: serializeJson() puts no blank between two values, and writes a tab or a line end inside
+// a text as \t, \n or \r, and a 0 byte as \u0000. (Another control character inside a text it
+// writes as it is, and a line of the cache holds it as it is: such a configuration is one
+// field.)
+static bool ftpIsOneLineField(const char *text, size_t len) {
+  for (size_t i = 0; i < len; ++i) {
+    if (text[i] == '\t' || text[i] == '\n' || text[i] == '\r' || text[i] == '\0') {
+      return false;
+    }
+  }
+  return true;
+}
+
+// What a restore asks of a downloaded file before it writes it over the local one.
+//  - Not empty: an empty file is what a cut upload used to leave under the file's name, and a
+//    backup uploads no empty file.
+//  - No 0 byte in it: each file of the backup is text that this server wrote, which has none,
+//    and the loaders take a line, or all of the text, to end at such a byte.
+//  - A .json file is a whole JSON object or array.
+// The files of lines (.txt, .ndjson) have no end that could be told from their text. For those
+// the size the server told is the check (ftpDownloadFile()).
+static bool ftpRestoredFileUsable(const char *remoteName, const char *data, size_t len, char *why, size_t whySize) {
+  if (len == 0) {
+    snprintf(why, whySize, "empty on the server");
+    return false;
+  }
+  if (memchr(data, '\0', len) != nullptr) {
+    snprintf(why, whySize, "a 0 byte in the file");
+    return false;
+  }
+  const size_t nameLen = strlen(remoteName);
+  if (nameLen >= 5 && strcmp(remoteName + nameLen - 5, ".json") == 0 && !ftpIsWholeJson(data, len)) {
+    snprintf(why, whySize, "not a whole JSON file");
+    return false;
+  }
+  return true;
 }
 
 // ============================================================================
@@ -8283,8 +9025,12 @@ static void loadOutdoorTemperature() {
 }
 
 // Upload per-client configs (from in-memory snapshots) as individual files plus a manifest.
-static bool ftpBackupClientConfigs(FtpSession &session, bool useFtps, char *error, size_t errorSize, uint8_t &uploadedFiles) {
-  uploadedFiles = 0;
+// Each file the server took is counted in result.filesProcessed. One it did not take is counted
+// in result.filesFailed and named in result.failedFiles: it used to be passed over without a
+// word, and the backup told of success while the server kept an older copy of that client's
+// configuration, or none. false when the list of clients could not be stored or the connection
+// was lost: nothing more is tried then.
+static bool ftpBackupClientConfigs(FtpSession &session, bool useFtps, char *error, size_t errorSize, FtpResult &result) {
   if (gClientConfigCount == 0) {
     return true;  // Nothing to do
   }
@@ -8294,9 +9040,7 @@ static bool ftpBackupClientConfigs(FtpSession &session, bool useFtps, char *erro
   {
     char clientsDir[192];
     buildRemotePath(clientsDir, sizeof(clientsDir), "clients");
-    bool mkdOk = useFtps
-        ? gFtpsClient.mkd(clientsDir, error, errorSize)
-        : ftpMakeDir(session, clientsDir, error, errorSize);
+    bool mkdOk = ftpRemoteMakeDir(session, useFtps, clientsDir, error, errorSize);
     if (!mkdOk) {
       Serial.print(F("FTP backup: MKD clients warning (non-fatal): "));
       Serial.println(error);
@@ -8306,25 +9050,36 @@ static bool ftpBackupClientConfigs(FtpSession &session, bool useFtps, char *erro
     }
   }
 
-  // Build and upload manifest listing client UIDs (and optional site for readability)
+  // Build and upload manifest listing client UIDs (and optional site for readability). Every
+  // client has a line in it, whole: a restore rebuilds the cache from this list, and a client
+  // that the list does not name would be gone from it.
   char manifest[2048];
+  static_assert(MAX_CLIENT_CONFIG_SNAPSHOTS * (sizeof(gClientConfigs[0].uid) + sizeof(gClientConfigs[0].site)) <
+                    sizeof(manifest),
+                "the list of clients must hold a line for every client");
+  size_t manifestLen = 0;
   manifest[0] = 0;
-  
   for (uint8_t i = 0; i < gClientConfigCount; ++i) {
-    strncat(manifest, gClientConfigs[i].uid, sizeof(manifest) - strlen(manifest) - 1);
-    strncat(manifest, "\t", sizeof(manifest) - strlen(manifest) - 1);
-    strncat(manifest, gClientConfigs[i].site, sizeof(manifest) - strlen(manifest) - 1);
-    strncat(manifest, "\n", sizeof(manifest) - strlen(manifest) - 1);
+    const int n = snprintf(manifest + manifestLen, sizeof(manifest) - manifestLen, "%s\t%s\n",
+                           gClientConfigs[i].uid, gClientConfigs[i].site);
+    if (n < 0 || (size_t)n >= sizeof(manifest) - manifestLen) {
+      snprintf(error, errorSize, "The list of clients does not fit");
+      result.filesFailed++;
+      result.addFailedFile("clients_manifest.txt");
+      return false;
+    }
+    manifestLen += (size_t)n;
   }
 
   char manifestPath[192];
   buildRemotePath(manifestPath, sizeof(manifestPath), "clients_manifest.txt");
   serviceTransferWatchdog();
-  if ((useFtps && !ftpsStoreBuffer(manifestPath, (const uint8_t *)manifest, strlen(manifest), error, errorSize)) ||
-      (!useFtps && !ftpStoreBuffer(session, manifestPath, (const uint8_t *)manifest, strlen(manifest), error, errorSize))) {
+  if (!ftpUploadFile(session, useFtps, manifestPath, (const uint8_t *)manifest, manifestLen, error, errorSize)) {
+    result.filesFailed++;
+    result.addFailedFile("clients_manifest.txt");
     return false;
   }
-  uploadedFiles++;
+  result.filesProcessed++;
   Serial.println(F("FTP backup: clients_manifest.txt"));
 
   // Upload each cached client config as its own file
@@ -8337,15 +9092,32 @@ static bool ftpBackupClientConfigs(FtpSession &session, bool useFtps, char *erro
 
     char remotePath[192];
     char fileName[96];
-    snprintf(fileName, sizeof(fileName), "clients/%s.json", snap.uid);
-    buildRemotePath(remotePath, sizeof(remotePath), fileName);
+    const int nameLen = snprintf(fileName, sizeof(fileName), "clients/%s.json", snap.uid);
+    if (nameLen > 0 && (size_t)nameLen < sizeof(fileName)) {
+      buildRemotePath(remotePath, sizeof(remotePath), fileName);
+    } else {
+      remotePath[0] = '\0';  // a name that does not fit is no name: the upload refuses it, and it is counted
+    }
 
     serviceTransferWatchdog();
-    if ((useFtps && ftpsStoreBuffer(remotePath, (const uint8_t *)snap.payload, len, error, errorSize)) ||
-        (!useFtps && ftpStoreBuffer(session, remotePath, (const uint8_t *)snap.payload, len, error, errorSize))) {
-      uploadedFiles++;
+    char fileErr[128];
+    fileErr[0] = '\0';
+    if (ftpUploadFile(session, useFtps, remotePath, (const uint8_t *)snap.payload, len, fileErr, sizeof(fileErr))) {
+      result.filesProcessed++;
       Serial.print(F("FTP backup client config: "));
       Serial.println(remotePath);
+      continue;
+    }
+    result.filesFailed++;
+    result.addFailedFile(fileName);
+    Serial.print(F("FTP backup client config failed: "));
+    Serial.print(remotePath);
+    Serial.print(F(" err='"));
+    Serial.print(fileErr);
+    Serial.println(F("'"));
+    if (ftpRemoteSessionLost(session, useFtps)) {
+      snprintf(error, errorSize, "Connection lost during the client config uploads");
+      return false;
     }
   }
 
@@ -8362,10 +9134,27 @@ static bool ftpRestoreClientConfigs(FtpSession &session, bool useFtps, char *err
   char manifest[2048];
   size_t manifestLen = 0;
   serviceTransferWatchdog();
-  if ((useFtps && !ftpsRetrieveBuffer(manifestPath, manifest, sizeof(manifest), manifestLen, error, errorSize)) ||
-      (!useFtps && !ftpRetrieveBuffer(session, manifestPath, manifest, sizeof(manifest), manifestLen, error, errorSize))) {
+  const int manifestGot = ftpDownloadFile(session, useFtps, manifestPath, manifest, sizeof(manifest), manifestLen,
+                                          error, errorSize);
+  if (manifestGot == FTP_DOWNLOAD_CUT) {
+    // A part of the list came, or all of it could not be confirmed. The cache is rebuilt from
+    // the list, so a short one would drop the clients it no longer names: the cache stays.
+    return false;
+  }
+  if (manifestGot != FTP_DOWNLOAD_OK) {
+    if (ftpRemoteSessionLost(session, useFtps)) {
+      snprintf(error, errorSize, "Connection lost before the client configs");
+      return false;
+    }
     // Manifest not found; treat as optional and succeed silently.
     return true;
+  }
+  // A 0 byte in the list ends it for the reader of its lines, below: the clients named behind
+  // that byte would drop out of the cache, which is rebuilt from the list, as with a list that
+  // came short. A backup writes no such byte, so the list is damaged, and the cache stays.
+  if (memchr(manifest, '\0', manifestLen) != nullptr) {
+    snprintf(error, errorSize, "The list of clients on the server is damaged");
+    return false;
   }
 
   // Accumulate cache content into a String, then write atomically
@@ -8413,23 +9202,41 @@ static bool ftpRestoreClientConfigs(FtpSession &session, bool useFtps, char *err
         bool have = false;
         char remotePath[192];
         char fileName[96];
-        snprintf(fileName, sizeof(fileName), "clients/%s.json", uid);
-        buildRemotePath(remotePath, sizeof(remotePath), fileName);
+        // A line with more than a file's name holds (a list that is damaged, or not this
+        // server's) names no file: cut to fit it would be another file's name. No path, then,
+        // which ftpDownloadFile() refuses.
+        const int nameLen = snprintf(fileName, sizeof(fileName), "clients/%s.json", uid);
+        if (nameLen > 0 && (size_t)nameLen < sizeof(fileName)) {
+          buildRemotePath(remotePath, sizeof(remotePath), fileName);
+        } else {
+          remotePath[0] = '\0';
+        }
         
-        // Use 4KB buffer to accommodate larger client configs (was 1KB, risked truncation)
-        char cfg[4096];
+        // The shared transfer buffer (the files of the restore are done with it): no 4 KB on
+        // the stack, and a config of any length that a cache line takes arrives whole.
+        char *cfg = gFtpFileBuffer;
         size_t cfgLen = 0;
         serviceTransferWatchdog();
-        if ((useFtps && ftpsRetrieveBuffer(remotePath, cfg, sizeof(cfg), cfgLen, error, errorSize)) ||
-          (!useFtps && ftpRetrieveBuffer(session, remotePath, cfg, sizeof(cfg), cfgLen, error, errorSize))) {
-            // Trim cfg
-            char *cStart = cfg;
-            while(*cStart && isspace(*cStart)) cStart++;
-            
-            char *cEnd = cfg + cfgLen - 1;
-            while(cEnd >= cStart && isspace(*cEnd)) *cEnd-- = 0;
-            
-            if (strlen(cStart) > 0) {
+        if (ftpDownloadFile(session, useFtps, remotePath, cfg, sizeof(gFtpFileBuffer), cfgLen, error, errorSize) ==
+            FTP_DOWNLOAD_OK) {
+            // Trim cfg: the blanks and line ends at its two ends. By the length that came and
+            // not up to a 0: a 0 byte in the file is a part of what the server holds.
+            size_t cFrom = 0;
+            size_t cTo = cfgLen;
+            while (cFrom < cTo && isspace((unsigned char)cfg[cFrom])) cFrom++;
+            while (cTo > cFrom && isspace((unsigned char)cfg[cTo - 1])) cTo--;
+            cfg[cTo] = 0;  // (within the buffer: the download left a 0 behind the text)
+            char *cStart = cfg + cFrom;
+
+            // What takes a client's line in the cache is one whole JSON text that fits a
+            // snapshot and stands on one line, as one of its fields. A file that an upload cut
+            // on the server ends before its last bracket, one with a line break in it would be
+            // read back as two lines, one with a tab in it would be read back up to that tab
+            // (readClientConfigSnapshots()), and one with a 0 byte in it would be taken up to
+            // that byte, with what follows it never looked at.
+            const size_t cLen = cTo - cFrom;
+            if (cLen > 0 && cLen < CLIENT_CONFIG_SNAPSHOT_PAYLOAD_MAX && ftpIsOneLineField(cStart, cLen) &&
+                ftpIsWholeJson(cStart, cLen)) {
                 cacheContent += uid;
                 cacheContent += '\t';
                 cacheContent += cStart;
@@ -8443,9 +9250,10 @@ static bool ftpRestoreClientConfigs(FtpSession &session, bool useFtps, char *err
             }
         }
         if (!have) {
-          // Not retrieved: the transfer failed, or the file is longer than the buffer above.
-          // The cache is rebuilt from this list, so the client would be gone from it: the
-          // copy this server still holds is kept in its place.
+          // Not retrieved: the transfer failed, the file came short, or what came is no
+          // config that a cache line takes. The cache is rebuilt from this list, so the
+          // client would be gone from it: the copy this server still holds is kept in its
+          // place.
           const ClientConfigSnapshot *local = findClientConfigSnapshot(uid);
           if (local) {
             char *localLine = (char *)malloc(CLIENT_CONFIG_CACHE_LINE_MAX);
@@ -8582,6 +9390,7 @@ static FtpResult performFtpBackupDetailed() {
 
   serviceTransferWatchdog();
 
+  FtpJobScope job;
   const bool useFtps = gConfig.ftpsEnabled && (FTP_BACKUP_FORCE_PLAIN_FTP_DIAG == 0);
   const bool reconnectPerFile = useFtps && (FTP_BACKUP_FTPS_RECONNECT_PER_FILE_DIAG != 0);
   FtpSession session;
@@ -8603,16 +9412,11 @@ static FtpResult performFtpBackupDetailed() {
     // a soft warning by the caller, so subsequent STORs into the dir succeed.
     char remoteBaseDir[128];
     buildRemoteBaseDir(remoteBaseDir, sizeof(remoteBaseDir));
-    if (useFtps) {
-      if (!gFtpsClient.mkd(remoteBaseDir, err, sizeof(err))) {
-        Serial.print(F("FTP backup: MKD warning (non-fatal): "));
-        Serial.println(err);
-      }
-    } else {
-      if (!ftpMakeDir(session, remoteBaseDir, err, sizeof(err))) {
-        Serial.print(F("FTP backup: MKD warning (non-fatal): "));
-        Serial.println(err);
-      }
+    // Level by level (ftpMakeDirs()): on a server that never had this path, one MKD for all
+    // of it was refused, and every file after it.
+    if (!ftpMakeDirs(session, useFtps, remoteBaseDir, err, sizeof(err))) {
+      Serial.print(F("FTP backup: MKD warning (non-fatal): "));
+      Serial.println(err);
     }
   }
 
@@ -8648,10 +9452,10 @@ static FtpResult performFtpBackupDetailed() {
     serviceTransferWatchdog();
 
     const BackupFileEntry &entry = kBackupFiles[i];
-    static char contents[FTP_MAX_FILE_BYTES + 1];
+    char *const contents = gFtpFileBuffer;  // the shared transfer buffer
     size_t len = 0;
     bool readFailed = false;
-    if (!readFileToBuffer(entry.localPath, contents, sizeof(contents), len, readFailed)) {
+    if (!readFileToBuffer(entry.localPath, contents, FTP_MAX_FILE_BYTES + 1, len, readFailed)) {
       // Log every skip so we can see why a backup produced no STORs.
       // Common causes: file absent on /fs, larger than buffer, or FS error.
       Serial.print(readFailed ? F("FTP backup skip (read failed): ") : F("FTP backup skip (not there, or too big): "));
@@ -8679,7 +9483,7 @@ static FtpResult performFtpBackupDetailed() {
       }
       char remoteBaseDir[128];
       buildRemoteBaseDir(remoteBaseDir, sizeof(remoteBaseDir));
-      if (!gFtpsClient.mkd(remoteBaseDir, err, sizeof(err))) {
+      if (!ftpMakeDirs(session, useFtps, remoteBaseDir, err, sizeof(err))) {
         Serial.print(F("FTP backup: MKD warning (non-fatal): "));
         Serial.println(err);
       }
@@ -8697,9 +9501,9 @@ static FtpResult performFtpBackupDetailed() {
     while (attempts < FTP_BACKUP_PER_FILE_MAX_ATTEMPTS) {
       attempts++;
       err[0] = '\0';
-      stored = useFtps
-                 ? ftpsStoreBuffer(remotePath, (const uint8_t *)contents, len, err, sizeof(err))
-                 : ftpStoreBuffer(session, remotePath, (const uint8_t *)contents, len, err, sizeof(err));
+      // To "<name>.part", and from there onto the name once the server holds all of it
+      // (ftpUploadFile()). The library's last error, read below, is that of the last step made.
+      stored = ftpUploadFile(session, useFtps, remotePath, (const uint8_t *)contents, len, err, sizeof(err));
 
       FtpsError lastErr = gFtpsClient.lastError();
       int lastNsapi = gFtpsClient.lastNsapiError();
@@ -8752,11 +9556,17 @@ static FtpResult performFtpBackupDetailed() {
     // stacks: if reconnect-per-file mode is active, reconnect and verify SIZE.
     if (!stored && reconnectPerFile && useFtps && len > 0 &&
         ftpsSessionLikelyDead(gFtpsClient.lastError())) {
+      // The upload went to "<name>.part": the new session asks about that, and only an upload
+      // that the server holds in full is put in place.
       char verifyErr[128] = {0};
+      char partPath[FTP_REMOTE_PATH_MAX + 1];
       size_t remoteBytes = 0;
-      if (ftpsConnectAndLogin(verifyErr, sizeof(verifyErr)) &&
-          gFtpsClient.size(remotePath, remoteBytes, verifyErr, sizeof(verifyErr)) &&
-          remoteBytes == len) {
+      if (ftpUploadPartPath(remotePath, partPath, sizeof(partPath)) &&
+          ftpsConnectAndLogin(verifyErr, sizeof(verifyErr)) &&
+          ftpRemoteSize(session, useFtps, partPath, remoteBytes) == FTP_SIZE_KNOWN &&
+          remoteBytes == len &&
+          ftpPutUploadInPlace(session, useFtps, remotePath, (const uint8_t *)contents, len,
+                              verifyErr, sizeof(verifyErr))) {
         stored = true;
         Serial.print(F("FTP backup verified via SIZE after reset: "));
         Serial.println(remotePath);
@@ -8825,21 +9635,31 @@ static FtpResult performFtpBackupDetailed() {
           // bad file does not trip the abort threshold.
           consecutiveFailFiles = 0;
         }
+      } else if (!session.ctrl.connected()) {
+        // Plain FTP: a reply was lost and the session ended with it (ftpSendCommand()). No file
+        // after this one could be stored.
+        abortRemainingTransfers = true;
+        if (result.errorMessage[0] == '\0') {
+          strlcpy(result.errorMessage,
+                  "FTP control connection lost; aborted remaining uploads",
+                  sizeof(result.errorMessage));
+        }
       }
     }
   }
 
-  // Also back up per-client cached configs (manifest + per-uid JSON)
-  uint8_t clientUploaded = 0;
+  // Also back up per-client cached configs (manifest + per-uid JSON). What was stored is
+  // counted, and what was not is counted and named, in result (ftpBackupClientConfigs()).
   if (!abortRemainingTransfers && reconnectPerFile) {
     // Keep this diagnostic mode scoped to baseline file uploads only. Client
     // snapshots can involve many transfers and would reintroduce mixed behavior.
     Serial.println(F("FTP backup: client snapshot uploads skipped (diag reconnect mode)"));
-  } else if (!abortRemainingTransfers &&
-      ftpBackupClientConfigs(session, useFtps, err, sizeof(err), clientUploaded)) {
-    result.filesProcessed += clientUploaded;
-  } else if (!abortRemainingTransfers && err[0] != '\0' && result.errorMessage[0] == '\0') {
-    strlcpy(result.errorMessage, err, sizeof(result.errorMessage));
+  } else if (!abortRemainingTransfers) {
+    err[0] = '\0';
+    if (!ftpBackupClientConfigs(session, useFtps, err, sizeof(err), result) && err[0] != '\0' &&
+        result.errorMessage[0] == '\0') {
+      strlcpy(result.errorMessage, err, sizeof(result.errorMessage));
+    }
   }
 
   if (useFtps && !reconnectPerFile) {
@@ -8897,6 +9717,7 @@ static FtpResult performFtpRestoreDetailed() {
 
   serviceTransferWatchdog();
 
+  FtpJobScope job;
   const bool useFtps = gConfig.ftpsEnabled;
   FtpSession session;
   char err[128];
@@ -8911,17 +9732,33 @@ static FtpResult performFtpRestoreDetailed() {
     serviceTransferWatchdog();
 
     const BackupFileEntry &entry = kBackupFiles[i];
-    char contents[2048];
+    // The shared transfer buffer, as large as a file of the backup can be. This function's own
+    // took 2,047 bytes: a larger file was backed up and passed over here.
+    char *const contents = gFtpFileBuffer;
     size_t len = 0;
 
     char remotePath[192];
     buildRemotePath(remotePath, sizeof(remotePath), entry.remoteName);
-    bool retrieved = useFtps
-                       ? ftpsRetrieveBuffer(remotePath, contents, sizeof(contents), len, err, sizeof(err))
-                       : ftpRetrieveBuffer(session, remotePath, contents, sizeof(contents), len, err, sizeof(err));
+    // The local file is written over only by a file that came whole (ftpDownloadFile()) and is
+    // not what a cut upload left under the file's name (ftpRestoredFileUsable()).
+    err[0] = '\0';
+    bool retrieved = ftpDownloadFile(session, useFtps, remotePath, contents, sizeof(gFtpFileBuffer), len,
+                                     err, sizeof(err)) == FTP_DOWNLOAD_OK;
+    if (retrieved) {
+      char why[48];
+      if (!ftpRestoredFileUsable(entry.remoteName, contents, len, why, sizeof(why))) {
+        retrieved = false;
+        strlcpy(err, why, sizeof(err));
+      }
+    }
     if (!retrieved) {
       result.filesFailed++;
       result.addFailedFile(entry.remoteName);
+      Serial.print(F("FTP restore: not taken: "));
+      Serial.print(entry.remoteName);
+      Serial.print(F(" ("));
+      Serial.print(err);
+      Serial.println(F(")"));
       continue;
     }
 
@@ -9103,6 +9940,88 @@ static SensorHourlyHistory *findOrCreateSensorHistory(const char *clientUid, uin
   }
   
   return nullptr;
+}
+
+// A sensor's history, or null when it has none: a sensor past MAX_HISTORY_SENSORS, or one
+// that no reading was filed for yet. Never makes one (findOrCreateSensorHistory() does, for
+// a reading to file), so that asking does not take a slot.
+static const SensorHourlyHistory *findSensorHistory(const char *clientUid, uint8_t sensorIndex) {
+  for (uint8_t i = 0; i < gSensorHistoryCount; i++) {
+    if (strcmp(gSensorHistory[i].clientUid, clientUid) == 0 &&
+        gSensorHistory[i].sensorIndex == sensorIndex) {
+      return &gSensorHistory[i];
+    }
+  }
+  return nullptr;
+}
+
+// The change of a sensor's reading over the 24 hours before it, in the sensor's own unit:
+// "d" on the dashboard's and the site page's cards, in the sensors list and in the Viewer's
+// summary. It is the reading less the level of a day earlier, which the sensor's history
+// gives (warmRingChangeOverDay(): a snapshot of that time, or the line between the two
+// around it).
+//
+// It used to be the reading less the record's own "previous value", which moved on only when
+// two readings came 22 hours or more apart. A reading on demand, or a level change reported
+// between two daily reports, so left the comparison at a reading of days or weeks before,
+// and the card showed the change since then as the day's; a new sensor's first comparison
+// was with the 0 its record was made with.
+//
+// The day is counted back from the time at which the reading was taken (readingEpoch), which
+// is the time its snapshot has in the history. It used to be counted back from
+// lastUpdateEpoch: for a telemetry or an alarm note that is when the note reached the
+// server. A note that came D after its reading so showed the change of 24 hours less D as
+// the day's: seven eighths of it three hours late, and no change at all for a value that
+// came, or was sent again, a day after it was read.
+//
+// False, with `change` left alone, where nothing says what the level was a day earlier: a
+// sensor's first day, the day after a daily report that did not come, the first day after a
+// silence, a sensor the server keeps no history for (past MAX_HISTORY_SENSORS, or from a
+// client whose readings carry no time of their own), one that files more readings in a
+// day than its history holds, and one whose history of that day is older firmware's
+// (legacyCount: the day after an update from it). Where nothing says when the reading itself
+// was taken (readingEpoch 0, for which the lookup finds no day before): after an update from
+// a version that did not save that time, until the sensor's next note, and for a value that
+// its note does not date. And where there is no level to compare: a faulted reading, whose
+// level is a stand-in that the cards do not show, and a float switch, which has a state (the
+// site page showed its change as "+1.0 in/24h"). The cards then show no figure.
+//
+// sensorFault is the fault of the reading that the record holds: a telemetry or an alarm
+// note sets or clears it with its reading, and a healthy reading in a daily report clears it
+// (dailyReadingEndsFault()). It is not saved, so after a restart the cards show a faulted
+// reading's stand-in level as a level until the sensor's next note. The stand-in has no time
+// (noteValueEpoch()), and that is saved: it has no figure after the restart either.
+static bool sensorChange24h(const SensorRecord &rec, float *change) {
+  if (rec.sensorFault[0] != '\0' || strcmp(rec.sensorType, "digital") == 0) {
+    return false;
+  }
+  const SensorHourlyHistory *hist = findSensorHistory(rec.clientUid, rec.sensorIndex);
+  return hist && warmRingChangeOverDay(hist->snapshots, MAX_HOURLY_HISTORY_PER_SENSOR, hist->snapshotCount,
+                                       hist->writeIndex, hist->legacyCount, rec.readingEpoch,
+                                       rec.currentValue, change);
+}
+
+// A reading in a daily report ends the fault that an earlier telemetry or alarm note left on
+// the sensor's record, when it is a healthy one: not flagged as failed ("sf") or as sent
+// again ("ru"), and with no fault of its own (what handleTelemetry() asks of a reading before
+// it files one). Those two notes set or clear sensorFault with every reading (Fix 13). A
+// daily report did neither, so after one faulted reading the dashboard's card showed FAULT
+// through every healthy daily reading until the sensor's next telemetry, although the record
+// held the healthy level, and sensorChange24h() gave no figure for as long.
+//
+// A flagged reading ends nothing and sets nothing: the record keeps the last good level
+// for it (Fix 8 in handleDaily()), which a fault on the card would hide.
+//
+// The fault goes the way of the level. The record takes a daily reading's level in the order
+// in which the notes are handled, not in the order of their times, and pollNotecard() handles
+// a poll's telemetry notes before its daily reports. So a report that was built before a
+// faulted telemetry note and comes in with it gives the record its own, older reading back,
+// and that reading has no fault.
+static void dailyReadingEndsFault(SensorRecord &rec, JsonObjectConst reading) {
+  const bool flagged = ((reading["sf"] | 0) != 0) || ((reading["ru"] | 0) != 0);
+  if (!flagged && reading["fault"].isNull()) {
+    rec.sensorFault[0] = '\0';
+  }
 }
 
 // Record a telemetry snapshot for the per-sensor history ring buffer.
@@ -9419,8 +10338,23 @@ static bool archiveMonthToFtp(uint16_t year, uint8_t month) {
   // Serialize to buffer
   String jsonOut;
   serializeJson(doc, jsonOut);
+  // A text that is not whole (no memory for all of it) is not stored: it could not be read back,
+  // and the month would count as archived.
+  if (jsonOut.length() == 0 || jsonOut.length() != measureJson(doc)) {
+    Serial.println(F("FTP archive not stored: no memory for the month's whole text"));
+    return false;
+  }
+  if (jsonOut.length() > FTP_MAX_FILE_BYTES) {
+    // Stored all the same, as the month's record. loadArchivedMonth() cannot take it back.
+    char note[128];
+    snprintf(note, sizeof(note), "Month archive %04u%02u is %lu bytes: stored, too large to load back (max %lu)",
+             (unsigned)year, (unsigned)month, (unsigned long)jsonOut.length(), (unsigned long)FTP_MAX_FILE_BYTES);
+    Serial.println(note);
+    addServerSerialLog(note, "warn", "archive");
+  }
   
   // Upload to FTP
+  FtpJobScope job;
   const bool useFtps = gConfig.ftpsEnabled;
   FtpSession session;
   char err[128];
@@ -9437,41 +10371,34 @@ static bool archiveMonthToFtp(uint16_t year, uint8_t month) {
   snprintf(remotePath, sizeof(remotePath), "%s/history/%04d%02d_history.json", 
            gConfig.ftpPath, year, month);
 
-  // Ensure parent directory exists. MKD on an existing dir returns 550 which
-  // ftpMakeDir/gFtpsClient.mkd both report; we treat that as non-fatal so
+  // Ensure parent directory exists, level by level (ftpMakeDirs()). MKD on an existing dir
+  // returns 550 which ftpMakeDir/gFtpsClient.mkd both report; we treat that as non-fatal so
   // subsequent runs (after the first successful MKD) continue uploading.
   {
     char historyDir[192];
     snprintf(historyDir, sizeof(historyDir), "%s/history", gConfig.ftpPath);
     char mkdErr[128];
     mkdErr[0] = '\0';
-    bool mkdOk = useFtps
-        ? gFtpsClient.mkd(historyDir, mkdErr, sizeof(mkdErr))
-        : ftpMakeDir(session, historyDir, mkdErr, sizeof(mkdErr));
-    if (!mkdOk) {
+    if (!ftpMakeDirs(session, useFtps, historyDir, mkdErr, sizeof(mkdErr))) {
       Serial.print(F("FTP archive: MKD history warning (non-fatal): "));
       Serial.println(mkdErr);
     }
   }
 
-  bool stored = useFtps
-                  ? ftpsStoreBuffer(remotePath, (const uint8_t *)jsonOut.c_str(), jsonOut.length(), err, sizeof(err))
-                  : ftpStoreBuffer(session, remotePath, (const uint8_t *)jsonOut.c_str(), jsonOut.length(), err, sizeof(err));
-  if (!stored) {
-    Serial.print(F("FTP store failed: "));
-    Serial.println(err);
-    if (useFtps) {
-      ftpsQuit();
-    } else {
-      ftpQuit(session);
-    }
-    return false;
-  }
-  
+  // Through a temporary name (ftpUploadFile()): an archive that is cut on its way does not take
+  // the month's name, and the month does not count as archived.
+  const bool stored = ftpUploadFile(session, useFtps, remotePath, (const uint8_t *)jsonOut.c_str(),
+                                    jsonOut.length(), err, sizeof(err));
   if (useFtps) {
     ftpsQuit();
   } else {
     ftpQuit(session);
+  }
+  job.end();
+  if (!stored) {
+    Serial.print(F("FTP store failed: "));
+    Serial.println(err);
+    return false;
   }
   
   gHistorySettings.lastFtpSyncEpoch = gLastSyncedEpoch > 0.0 ? gLastSyncedEpoch : 0.0;
@@ -9489,6 +10416,7 @@ static bool loadArchivedMonth(uint16_t year, uint8_t month, JsonDocument &doc) {
     return false;
   }
   
+  FtpJobScope job;
   const bool useFtps = gConfig.ftpsEnabled;
   FtpSession session;
   char err[128];
@@ -9502,25 +10430,23 @@ static bool loadArchivedMonth(uint16_t year, uint8_t month, JsonDocument &doc) {
   snprintf(remotePath, sizeof(remotePath), "%s/history/%04d%02d_history.json", 
            gConfig.ftpPath, year, month);
   
-  // Use static buffer to avoid 16KB stack allocation (Mbed OS stack is only 4-8KB)
-  static char buffer[16384];
+  // The shared transfer buffer: a month's file of up to FTP_MAX_FILE_BYTES is loaded back.
+  // This function's own buffer took 16,383 bytes, so a larger month was stored and could
+  // never be shown. All of the file, or none of it (ftpDownloadFile()).
+  char *const buffer = gFtpFileBuffer;
   size_t len = 0;
-  bool retrieved = useFtps
-                     ? ftpsRetrieveBuffer(remotePath, buffer, sizeof(buffer), len, err, sizeof(err))
-                     : ftpRetrieveBuffer(session, remotePath, buffer, sizeof(buffer), len, err, sizeof(err));
-  if (!retrieved) {
-    if (useFtps) {
-      ftpsQuit();
-    } else {
-      ftpQuit(session);
-    }
-    return false;
-  }
-  
+  const bool retrieved = ftpDownloadFile(session, useFtps, remotePath, buffer, sizeof(gFtpFileBuffer), len,
+                                         err, sizeof(err)) == FTP_DOWNLOAD_OK;
   if (useFtps) {
     ftpsQuit();
   } else {
     ftpQuit(session);
+  }
+  job.end();
+  if (!retrieved) {
+    Serial.print(F("FTP archive load failed: "));
+    Serial.println(err);
+    return false;
   }
   
   // Parse JSON
@@ -10709,7 +11635,76 @@ static void scheduleNextViewerSummary() {
   gNextViewerSummaryEpoch = tankalarm_computeNextAlignedEpoch(epoch, VIEWER_SUMMARY_BASE_HOUR, VIEWER_SUMMARY_INTERVAL_SECONDS);
 }
 
+// What the restart mark's register holds (see ETH_RESTART_MARK_REGISTER). A board without such a
+// register reads 0 and keeps nothing: there the mark is never found set and never kept, and
+// serviceEthernetLink() does not restart the server for a link that never came up.
+static uint32_t ethRestartMarkRead() {
+#if defined(ARDUINO_OPTA)
+  RTC_HandleTypeDef rtc = {};
+  rtc.Instance = RTC;
+  return HAL_RTCEx_BKUPRead(&rtc, ETH_RESTART_MARK_REGISTER);
+#else
+  return 0;
+#endif
+}
+
+static void ethRestartMarkWrite(uint32_t value) {
+#if defined(ARDUINO_OPTA)
+  RTC_HandleTypeDef rtc = {};
+  rtc.Instance = RTC;
+  HAL_PWR_EnableBkUpAccess();  // the backup registers take no write while their protection is on
+  HAL_RTCEx_BKUPWrite(&rtc, ETH_RESTART_MARK_REGISTER, value);
+#else
+  (void)value;
+#endif
+}
+
+// What the start before this one left: the mark of its restart for the link, with the count of
+// such restarts so far. Looked for once in a start and taken out of its register then, so that it
+// speaks of that start alone. Called as the Ethernet is started in setup(), which is early: a
+// start that is cut short before that (a reset by hand, a flash, a power cut in its first
+// seconds) leaves the mark for the start after it. serviceEthernetLink() calls it as well, so
+// that the restart for a link that never came up is never decided on without the mark having
+// been looked for. A value that is no mark of this build's (another value, a count of 0 or one
+// past ETH_NO_LINK_RESTARTS) is left alone and counts for nothing.
+static void ethRestartMarkTake() {
+  if (gEthRestartMarkTaken) {
+    return;
+  }
+  gEthRestartMarkTaken = true;
+  const uint32_t mark = ethRestartMarkRead();
+  const uint32_t count = mark & ETH_RESTART_MARK_COUNT_MASK;
+  if (mark - count == ETH_RESTART_MARK_VALUE && count >= 1 && count <= ETH_NO_LINK_RESTARTS) {
+    ethRestartMarkWrite(0);
+    gEthRestartsBefore = (uint8_t)count;
+  }
+}
+
+// Asks the network stack to bring the interface up, by DHCP or with the static settings, and
+// waits up to waitMs for it to be up (link and address). True when it is.
+//
+// Ethernet.begin() is told to wait for nothing itself: its own wait kicks no watchdog (see the
+// note at ETH_BEGIN_WAIT_MS). The wait is here, in pieces of ETH_BEGIN_POLL_MS, and safeSleep()
+// kicks the watchdog after each. With waitMs 0 the stack is asked and nothing is waited for: the
+// answer is what the interface is at that moment.
+static bool ethernetBegin(bool useStatic, unsigned long waitMs) {
+  const unsigned long noWait = 0UL;
+  dfuKickWatchdog();  // the call itself can take a while: a start's first one sets the hardware up
+  int up = useStatic
+    ? Ethernet.begin(gMacAddress, gStaticIp, gStaticDns, gStaticGateway, gStaticSubnet, noWait)
+    : Ethernet.begin(gMacAddress, noWait);
+  dfuKickWatchdog();
+  const unsigned long start = millis();
+  while (up == 0 && (millis() - start) < waitMs) {
+    safeSleep(ETH_BEGIN_POLL_MS);
+    up = (Ethernet.linkStatus() == LinkON) ? 1 : 0;
+  }
+  return up != 0;
+}
+
 static void initializeEthernet() {
+  ethRestartMarkTake();
+
   Serial.print(F("Initializing Ethernet..."));
   
   // Check if Ethernet hardware is present
@@ -10733,9 +11728,13 @@ static void initializeEthernet() {
     gMacAddress[3] = 0x11; gMacAddress[4] = 0x20; gMacAddress[5] = 0x10;
   }
 
-  // Spacing out DHCP retries by 1.5 seconds lets the switch or router learn terminal connection,
-  // negotiate, and respond appropriately. Spaced retries are critical for DHCP reservations.
-  const int kMaxAttempts = 4;
+  // Up to ETH_START_ATTEMPTS tries, 1.5 seconds apart, each waiting ETH_BEGIN_WAIT_MS for the
+  // interface to come up: a minute in all, which is how long one try waited before. (With no link
+  // the four tries and the fallback then took 5 minutes of setup(), in which the server handled no
+  // client's notes.) Once the link is up the stack sends its DHCP requests itself, again and
+  // again, so a slow switch or router is waited for; a further try does more than wait only where
+  // the interface's start failed (see the note at ETH_BEGIN_WAIT_MS).
+  const int kMaxAttempts = ETH_START_ATTEMPTS;
   int status = 0;
   bool triedStatic = false;
   bool triedDhcp = false;
@@ -10744,11 +11743,10 @@ static void initializeEthernet() {
   for (int attempt = 1; attempt <= kMaxAttempts && status == 0; ++attempt) {
     if (useStaticForAttempt) {
       triedStatic = true;
-      status = Ethernet.begin(gMacAddress, gStaticIp, gStaticDns, gStaticGateway, gStaticSubnet);
     } else {
       triedDhcp = true;
-      status = Ethernet.begin(gMacAddress);
     }
+    status = ethernetBegin(useStaticForAttempt, ETH_BEGIN_WAIT_MS) ? 1 : 0;
     if (status == 0) {
       Serial.print(F(" attempt "));
       Serial.print(attempt);
@@ -10768,12 +11766,12 @@ static void initializeEthernet() {
     if (gConfig.useStaticIp && !triedDhcp) {
       Serial.println(F(" FAILED - Could not configure Ethernet via Static IP!"));
       Serial.println(F("Static IP failed after retries. Falling back to DHCP as safety..."));
-      status = Ethernet.begin(gMacAddress);
+      status = ethernetBegin(false, ETH_BEGIN_WAIT_MS) ? 1 : 0;
     } else if (!gConfig.useStaticIp && !triedStatic) {
       Serial.println(F(" FAILED - Could not configure Ethernet via DHCP!"));
       Serial.print(F("DHCP failed after retries. Falling back to static IP: "));
       Serial.println(gStaticIp);
-      status = Ethernet.begin(gMacAddress, gStaticIp, gStaticDns, gStaticGateway, gStaticSubnet);
+      status = ethernetBegin(true, ETH_BEGIN_WAIT_MS) ? 1 : 0;
     }
   }
 
@@ -10807,6 +11805,148 @@ static void initializeEthernet() {
     Serial.println(Ethernet.gatewayIP());
     Serial.print(F("Subnet: "));
     Serial.println(Ethernet.subnetMask());
+  }
+}
+
+// The link's watch, from every pass of loop().
+//
+// Every 5 s it looks at the interface, prints a change and keeps since when the link is down.
+//
+// For a link that stays down it asks the network stack again (ethernetBegin(), waiting for
+// nothing): first ETH_RELINK_GRACE_MS after the drop, then every ETH_RECOVER_INTERVAL_MS,
+// ETH_RECOVER_MAX_ATTEMPTS times for one time down. That does something only where the interface
+// is not being brought up at all (see the note at ETH_BEGIN_WAIT_MS). Where the stack is waiting
+// for the link or for DHCP it goes on waiting, and brings the interface up itself when the
+// network is back. Nothing here waits, so loop() goes on handling the clients' notes. (An ask
+// takes time only where it has to start the interface's hardware, which setup() then could not:
+// a few seconds, with the watchdog kicked before and after.)
+//
+// The server restarts itself for the network in two cases, and a server whose cable is out or
+// whose DHCP server is away still comes to rest:
+//  - The link worked earlier since this start, and the asking has not brought it back: a reset
+//    (as since v1.9.22), not within ETH_RECOVER_BOOT_GRACE_MS of the start, so that MCUboot's
+//    confirmation of the firmware is written first. The start after it has no link that worked
+//    earlier, so this reset is not repeated.
+//  - The link has not come up since this start, for ETH_NO_LINK_RESTART_MS: a reset, and after
+//    ETH_NO_LINK_RESTARTS of them one after the other, none. (A USB flash often leaves the link
+//    down for the first start, and a restart is one more try at it: see the note at
+//    ETH_BEGIN_WAIT_MS.) The mark is set and read back first (ethRestartMarkWrite()), with the
+//    restart's number in it. The start after it finds the mark, takes it out of its register
+//    (ethRestartMarkTake()) and goes on from its number; the start after the last of them does
+//    not restart for a link that never comes up. Where the mark does not read back as written,
+//    the server does not restart.
+// So a server that starts with no network restarts ETH_NO_LINK_RESTARTS times, 5 minutes apart,
+// and then stays up without the network until it is back (the network stack brings the
+// interface up by itself then). One whose cable is pulled while it runs is reset once before
+// that, about 2 minutes after the pull. A start that follows anything else (a power cut, a
+// flash, a reset by hand) begins the count anew. (One exception: where that cut short the start
+// after such a restart in its first seconds, before its Ethernet was started, the mark is still
+// there, and the start that finds it goes on from its number.)
+static void serviceEthernetLink(unsigned long now) {
+  ethRestartMarkTake();  // setup() has done it with the Ethernet's start; nothing below decides without it
+
+  // Check for link state changes and display IP when link comes up
+  if (now - gLastLinkCheckMillis > 5000UL) {
+    gLastLinkCheckMillis = now;
+    bool linkUp = (Ethernet.linkStatus() == LinkON);
+    if (linkUp && !gLastLinkState) {
+      // Link just came up
+      gEverLinkedThisBoot = true;
+      Serial.println(F("----------------------------------"));
+      Serial.println(F("Network link established!"));
+      Serial.print(F("Local IP Address: "));
+      Serial.println(Ethernet.localIP());
+      Serial.print(F("Gateway: "));
+      Serial.println(Ethernet.gatewayIP());
+      Serial.print(F("Subnet Mask: "));
+      Serial.println(Ethernet.subnetMask());
+      Serial.println(F("----------------------------------"));
+      if (gEthRecoverAttempts > 0) {
+        // The stack was asked again while the link was down: a new listener for the interface as
+        // it is now. end() first, which frees the old LISTEN PCB (v1.9.26: the Opta's LWIP socket
+        // pool is only 4 deep, and a begin() without it leaked one each time).
+        gWebServer.end();
+        gWebServer.begin();
+      }
+      if (gEthRestartsBefore > 0) {
+        char line[96];
+        snprintf(line, sizeof(line), "Ethernet link up after restart %u of %u for it",
+                 (unsigned int)gEthRestartsBefore, (unsigned int)ETH_NO_LINK_RESTARTS);
+        gEthRestartsBefore = 0;  // told once; nothing below asks after a link that was up
+        Serial.println(line);
+        addServerSerialLog(line, "info", "network");
+      }
+    } else if (!linkUp && gLastLinkState) {
+      // Link just went down
+      Serial.println(F("WARNING: Network link lost!"));
+    }
+    // Track how long the link has been continuously down (drives the recovery below).
+    if (linkUp) {
+      gLinkDownSinceMs = 0;
+      gEthRecoverAttempts = 0;
+    } else if (gLinkDownSinceMs == 0) {
+      gLinkDownSinceMs = now;
+    }
+    gLastLinkState = linkUp;
+  }
+
+  // A link that stays down: ask the stack again a few times, and reset for a link that worked
+  // earlier since this start.
+  if (gLinkDownSinceMs != 0 && Ethernet.linkStatus() != LinkON) {
+    unsigned long downFor = now - gLinkDownSinceMs;
+    if (downFor > ETH_RELINK_GRACE_MS && (now - gLastEthRecoverMs) > ETH_RECOVER_INTERVAL_MS) {
+      gLastEthRecoverMs = now;
+      bool lastAsk = false;  // this pass made the last ask of this time down
+      if (gEthRecoverAttempts < ETH_RECOVER_MAX_ATTEMPTS) {
+        gEthRecoverAttempts++;
+        Serial.print(F("Ethernet down "));
+        Serial.print(downFor / 1000UL);
+        Serial.print(F("s - recovery attempt "));
+        Serial.println(gEthRecoverAttempts);
+        addServerSerialLog("Ethernet link down; asking the network stack again", "warn", "network");
+        ethernetBegin(gConfig.useStaticIp, 0UL);
+        lastAsk = (gEthRecoverAttempts == ETH_RECOVER_MAX_ATTEMPTS);
+      }
+      if (gEthRecoverAttempts >= ETH_RECOVER_MAX_ATTEMPTS && Ethernet.linkStatus() != LinkON) {
+        if (gEverLinkedThisBoot && now > ETH_RECOVER_BOOT_GRACE_MS) {
+          Serial.println(F("Ethernet recovery exhausted - soft reset to re-init the PHY stack"));
+          addServerSerialLog("Ethernet recovery exhausted; soft reset", "warn", "network");
+          Serial.flush();
+          NVIC_SystemReset();
+        }
+        if (lastAsk) {
+          Serial.println(F("Ethernet still down - the network stack goes on waiting for the link"));
+        }
+      }
+    }
+  }
+
+  // A link that has not come up since this start: a restart, ETH_NO_LINK_RESTARTS of them one
+  // after the other at the most.
+  if (!gNoLinkRestartSettled && !gEverLinkedThisBoot && now >= ETH_NO_LINK_RESTART_MS &&
+      Ethernet.linkStatus() != LinkON) {
+    gNoLinkRestartSettled = true;
+    char line[96];
+    if (gEthRestartsBefore >= ETH_NO_LINK_RESTARTS) {
+      snprintf(line, sizeof(line), "Ethernet still down after restart %u of %u for it - staying up without it",
+               (unsigned int)gEthRestartsBefore, (unsigned int)ETH_NO_LINK_RESTARTS);
+      Serial.println(line);
+      addServerSerialLog(line, "warn", "network");
+    } else {
+      const uint32_t mark = ETH_RESTART_MARK_VALUE + gEthRestartsBefore + 1UL;
+      ethRestartMarkWrite(mark);
+      if (ethRestartMarkRead() == mark) {
+        snprintf(line, sizeof(line), "Ethernet has not come up since the start - restart %u of %u to start it anew",
+                 (unsigned int)gEthRestartsBefore + 1U, (unsigned int)ETH_NO_LINK_RESTARTS);
+        Serial.println(line);
+        addServerSerialLog(line, "warn", "network");
+        Serial.flush();
+        NVIC_SystemReset();
+      } else {
+        Serial.println(F("Ethernet has not come up since the start - no restart (its mark was not kept)"));
+        addServerSerialLog("Ethernet not up since the start; no restart (mark not kept)", "warn", "network");
+      }
+    }
   }
 }
 
@@ -11925,16 +13065,18 @@ static void sendSensorJson(EthernetClient &client) {
     if (gSensorRecords[i].measurementUnit[0] != '\0') {
       obj["mu"] = gSensorRecords[i].measurementUnit;
     }
-    // Calculate and include 24hr change if we have previous data
-    if (gSensorRecords[i].previousLevelEpoch > 0.0) {
-      float delta = gSensorRecords[i].currentValue - gSensorRecords[i].previousValue;
-      obj["d"] = delta;  // 24hr delta in inches
-      obj["pe"] = (uint32_t)gSensorRecords[i].previousLevelEpoch;  // when previous reading was taken
+    // The change over the 24 hours before the reading, in the sensor's own unit; left out
+    // when there is no figure (sensorChange24h())
+    {
+      float delta = 0.0f;
+      if (sensorChange24h(gSensorRecords[i], &delta)) {
+        obj["d"] = delta;
+      }
     }
     obj["a"] = gSensorRecords[i].alarmActive;
     obj["at"] = gSensorRecords[i].alarmType;
-    // Epochs ("u" and "pe") go out as integers: ArduinoJson writes a double that fits a
-    // float with only 7 significant digits, up to ~500 s off.
+    // The epoch goes out as an integer: ArduinoJson writes a double that fits a float with
+    // only 7 significant digits, up to ~500 s off.
     obj["u"] = (uint32_t)gSensorRecords[i].lastUpdateEpoch;
   }
 
@@ -12355,9 +13497,12 @@ static void sendClientDataJson(EthernetClient &client, const String &query) {
     } else if (rec.contents[0] != '\0') {
       sensorObj["ct"] = rec.contents;
     }
-    // Include 24hr change if available
-    if (rec.previousLevelEpoch > 0.0) {
-      sensorObj["d"] = rec.currentValue - rec.previousValue;
+    // Include 24hr change if available (sensorChange24h())
+    {
+      float delta = 0.0f;
+      if (sensorChange24h(rec, &delta)) {
+        sensorObj["d"] = delta;
+      }
     }
     sensorObj["a"] = rec.alarmActive;
     sensorObj["at"] = rec.alarmType;
@@ -13398,6 +14543,7 @@ static void handleFtpTestPost(EthernetClient &client, const String &body) {
   // Free LWIP LISTEN PCB so FTPS data sockets have headroom (Opta pool=4).
   // Mirrors what /api/ftp-backup does for the same reason.
   gWebServer.end();
+  FtpJobScope job;  // the watchdog's guard (the listener is closed already)
 
   const bool useFtps = gConfig.ftpsEnabled;
 
@@ -13451,9 +14597,7 @@ static void handleFtpTestPost(EthernetClient &client, const String &body) {
     char mkdErrBuf[160];
     mkdErrBuf[0] = '\0';
     t = millis();
-    bool mkdOk = useFtps
-        ? gFtpsClient.mkd(remoteBaseDir, mkdErrBuf, sizeof(mkdErrBuf))
-        : ftpMakeDir(session, remoteBaseDir, mkdErrBuf, sizeof(mkdErrBuf));
+    bool mkdOk = ftpMakeDirs(session, useFtps, remoteBaseDir, mkdErrBuf, sizeof(mkdErrBuf));
     serviceTransferWatchdog();
     JsonObject st = steps.add<JsonObject>();
     st["step"] = "mkdir";
@@ -13465,16 +14609,15 @@ static void handleFtpTestPost(EthernetClient &client, const String &body) {
     }
   }
 
-  // ---- Step 2: upload (STOR) ----
+  // ---- Step 2: upload (STOR to a temporary name, SIZE, rename: as a backup stores a file) ----
   bool stored = false;
   if (connected) {
     setFtpBackupStage("test-upload");
     serviceTransferWatchdog();
     errBuf[0] = '\0';
     t = millis();
-    stored = useFtps
-        ? ftpsStoreBuffer(remotePath, (const uint8_t *)payload, (size_t)payloadLen, errBuf, sizeof(errBuf))
-        : ftpStoreBuffer(session, remotePath, (const uint8_t *)payload, (size_t)payloadLen, errBuf, sizeof(errBuf));
+    stored = ftpUploadFile(session, useFtps, remotePath, (const uint8_t *)payload, (size_t)payloadLen,
+                           errBuf, sizeof(errBuf));
     serviceTransferWatchdog();
     JsonObject st = steps.add<JsonObject>();
     st["step"] = "upload";
@@ -13484,7 +14627,7 @@ static void handleFtpTestPost(EthernetClient &client, const String &body) {
     if (!stored && errBuf[0]) st["error"] = errBuf;
   }
 
-  // ---- Step 3: download (RETR) ----
+  // ---- Step 3: download (RETR, then SIZE: as a restore fetches a file) ----
   bool retrieved = false;
   char readBack[256];
   size_t readBackLen = 0;
@@ -13493,9 +14636,8 @@ static void handleFtpTestPost(EthernetClient &client, const String &body) {
     serviceTransferWatchdog();
     errBuf[0] = '\0';
     t = millis();
-    retrieved = useFtps
-        ? ftpsRetrieveBuffer(remotePath, readBack, sizeof(readBack), readBackLen, errBuf, sizeof(errBuf))
-        : ftpRetrieveBuffer(session, remotePath, readBack, sizeof(readBack), readBackLen, errBuf, sizeof(errBuf));
+    retrieved = ftpDownloadFile(session, useFtps, remotePath, readBack, sizeof(readBack), readBackLen,
+                                errBuf, sizeof(errBuf)) == FTP_DOWNLOAD_OK;
     serviceTransferWatchdog();
     JsonObject st = steps.add<JsonObject>();
     st["step"] = "download";
@@ -13530,6 +14672,7 @@ static void handleFtpTestPost(EthernetClient &client, const String &body) {
   }
   serviceTransferWatchdog();
 
+  job.end();
   gWebServer.begin();
   gBackupInProgress = false;
   gFtpBackupCriticalPathActive = false;
@@ -13611,6 +14754,7 @@ static void handleFtpDiscoverFingerprintPost(EthernetClient &client, const Strin
   ftpsTraceReset();
   serviceTransferWatchdog();
   gWebServer.end();   // free a LISTEN PCB so the data socket has headroom
+  FtpJobScope job;    // the watchdog's guard (the listener is closed already)
 
   NetworkInterface *network = Ethernet.getNetwork();
   char fingerprintBuf[80];
@@ -13635,6 +14779,7 @@ static void handleFtpDiscoverFingerprintPost(EthernetClient &client, const Strin
     serviceTransferWatchdog();
   }
 
+  job.end();
   gWebServer.begin();
   gBackupInProgress = false;
   gFtpBackupCriticalPathActive = false;
@@ -14440,6 +15585,59 @@ static void handleOtaExpectPost(EthernetClient &client, const String &body) {
 // note carries its "fv".
 static const char CLIENT_EXACT_T_SINCE[] = "2.2.16";
 
+// When the value that a telemetry or an alarm note brings was measured, in whole seconds
+// (SensorRecord::readingEpoch), or 0 where the note does not say.
+//
+// A telemetry note. A client from CLIENT_EXACT_T_SINCE on stamps it with the time of the
+// reading that it carries: its last valid one, also where it sends that reading again ("ru")
+// or its sensor has failed since ("sf"), and with no time where it has read nothing with its
+// clock set. A client before it stamps a value that it has not read since its start with the
+// time of sending, and answers a request on demand with such a value under no flag at all
+// (handleTelemetry()): its note dates its value only where it is neither flagged nor an
+// answer on demand.
+//
+// An alarm note. A client from CLIENT_EXACT_T_SINCE on stamps it with the time of its last
+// valid reading as well, but where it has none with its clock set it puts the time of
+// sending (the client's publishAlarmNote()), and the note does not say which of the two it
+// has. The note of a crossing (high, low, triggered, not_triggered) goes out of the sampling
+// pass that read its value, on a valid sample that is not a reused one (the client's
+// evaluateAlarms()), and the client's clock is not set inside a pass: its time is its
+// reading's, or 0. A clear and a relay timeout can go out between two passes (a new
+// configuration that turns the alarms off, the relay's time limit), with a level that the
+// client read at a time it does not know and the time of sending beside it. So of an
+// alarm's notes only a crossing dates its level, on a value that is not flagged, and from a
+// client before CLIENT_EXACT_T_SINCE none does: its alarm note's time can be the time of
+// sending, hours after the reading (handleAlarm()).
+//
+// Three notes of any client date nothing. A faulted read has no level, and a note without
+// one (the clear for a monitor that a new configuration sets up anew or removes,
+// sensor-recovered, sensor-fault, sensor-stuck) brings none: the record takes
+// resolveLevel()'s stand-in for both, which was measured at no time. The keys asked for are
+// the ones that resolveLevel() reads a level from. And a time that is no time (none, before
+// 2020, more than an hour ahead of the server's clock) is 0: warmAcquisitionEpoch(), by
+// which the reading is filed in the history as well, so the record's time and its
+// snapshot's are one number.
+static double noteValueEpoch(JsonObjectConst note, bool alarmNote) {
+  const bool hasLevel = !note["lvl"].isNull() || !note["ma"].isNull() || !note["sensorMa"].isNull() ||
+                        !note["fl"].isNull() || !note["rm"].isNull();
+  if (!hasLevel || !note["fault"].isNull()) {
+    return 0.0;
+  }
+  const bool exactT = compareFirmwareVersions(note["fv"] | "", CLIENT_EXACT_T_SINCE) >= 0;
+  const bool flagged = ((note["ru"] | 0) != 0) || ((note["sf"] | 0) != 0);
+  if (alarmNote) {
+    const char *type = note["y"] | "";
+    const bool crossing = strcmp(type, "high") == 0 || strcmp(type, "low") == 0 ||
+                          strcmp(type, "triggered") == 0 || strcmp(type, "not_triggered") == 0;
+    if (!exactT || !crossing || flagged) {
+      return 0.0;
+    }
+  } else if (!exactT && (flagged || strcmp(note["r"] | "", "ondemand") == 0)) {
+    return 0.0;
+  }
+  return warmAcquisitionEpoch(note["t"] | 0.0, currentEpoch());
+}
+
 static void handleTelemetry(JsonDocument &doc, double epoch) {
   const char *clientUid = doc["c"] | "";
   if (takeRegistrationNote(doc, epoch)) {
@@ -14628,18 +15826,8 @@ static void handleTelemetry(JsonDocument &doc, double epoch) {
   
   double now = (epoch > 0.0) ? epoch : currentEpoch();
   
-  // Update 24-hour tracking: if current level is >22 hours old, roll it to previous
-  const double HOURS_22 = 22.0 * 3600.0;  // 22 hours in seconds
-  if (rec->lastUpdateEpoch > 0.0 && (now - rec->lastUpdateEpoch) >= HOURS_22) {
-    rec->previousValue = rec->currentValue;
-    rec->previousLevelEpoch = rec->lastUpdateEpoch;
-  } else if (rec->previousLevelEpoch == 0.0 && rec->lastUpdateEpoch > 0.0) {
-    // Initialize previous level on first update
-    rec->previousValue = rec->currentValue;
-    rec->previousLevelEpoch = rec->lastUpdateEpoch;
-  }
-  
   rec->currentValue = newLevel;
+  rec->readingEpoch = noteValueEpoch(doc.as<JsonObjectConst>(), false);  // the level's own time, or 0
   rec->lastUpdateEpoch = now;
   gSensorRegistryDirty = true;
 
@@ -15013,6 +16201,7 @@ static void handleAlarm(JsonDocument &doc, double epoch) {
     logAlarmEvent(clientUid, siteName, sensorIndex, level, isHigh, alarmOnFreshValue ? alarmEventEpoch : 0.0);
   }
   rec->currentValue = level;
+  rec->readingEpoch = noteValueEpoch(doc.as<JsonObjectConst>(), true);  // the level's own time, or 0
   // S-D03: an alarm note adds no history snapshot. Its "t" can be when the note was sent,
   // not when the value was read (seconds later on a current-loop client, hours later for a
   // config-push clear), and the note does not say which. The reading enters history from
@@ -15426,26 +16615,17 @@ static void handleDaily(JsonDocument &doc, double epoch) {
                  ? sensorEpoch
                  : ((epoch > 0.0) ? epoch : currentEpoch());
     
-    // Update 24-hour tracking: if current level is >22 hours old, roll it to previous
-    // This ensures we always have a ~24hr baseline for change calculation
-    const double HOURS_22 = 22.0 * 3600.0;  // 22 hours in seconds
-    if (rec->lastUpdateEpoch > 0.0 && (now - rec->lastUpdateEpoch) >= HOURS_22) {
-      rec->previousValue = rec->currentValue;
-      rec->previousLevelEpoch = rec->lastUpdateEpoch;
-    } else if (rec->previousLevelEpoch == 0.0 && rec->lastUpdateEpoch > 0.0) {
-      // Initialize previous level on first update after a gap
-      rec->previousValue = rec->currentValue;
-      rec->previousLevelEpoch = rec->lastUpdateEpoch;
-    }
-    
     // Fix 8: a current-loop daily "lvl" that the client flagged faulted (sf) or reused (ru) with
     // no valid raw mA is stale/fabricated (e.g. a reused lvl:0 after an I2C read failure). Do not
     // let it overwrite the last good level (or record a snapshot) on the dashboard.
     bool dailyFaulted = ((t["sf"] | 0) != 0) || ((t["ru"] | 0) != 0);
     bool isCurrentLoopSensor = (strcmp(rec->sensorType, "currentLoop") == 0);
     bool trustLevel = !(isCurrentLoopSensor && dailyFaulted && mA < 4.0f);
+    dailyReadingEndsFault(*rec, t);  // a healthy reading ends a fault that an earlier note left
     if (trustLevel) {
       rec->currentValue = newLevel;
+      // The level's own time: the entry's `t`, with no fallback to the report's (0 without it)
+      rec->readingEpoch = warmAcquisitionEpoch(sensorEpoch, currentEpoch());
     }
     rec->lastUpdateEpoch = now;
     gSensorRegistryDirty = true;
@@ -17497,6 +18677,8 @@ static void handleUnload(JsonDocument &doc, double epoch) {
     strlcpy(rec->site, siteName, sizeof(rec->site));
     strlcpy(rec->label, tankLabel, sizeof(rec->label));
     rec->currentValue = emptyInches;
+    // The level's own time: the event's `t`, with no fallback to the note's arrival
+    rec->readingEpoch = warmAcquisitionEpoch(doc["t"] | 0.0, currentEpoch());
     rec->lastUpdateEpoch = eventEpoch;
   }
   // What the update above wrote into a record the server already has is saved in the
@@ -19285,9 +20467,12 @@ static void publishViewerSummary() {
     } else if (gSensorRecords[i].contents[0] != '\0') {
       obj["ct"] = gSensorRecords[i].contents;
     }
-    // Include 24hr change if available
-    if (gSensorRecords[i].previousLevelEpoch > 0.0) {
-      obj["d"] = roundTo(gSensorRecords[i].currentValue - gSensorRecords[i].previousValue, 1);
+    // Include 24hr change if available (sensorChange24h())
+    {
+      float delta = 0.0f;
+      if (sensorChange24h(gSensorRecords[i], &delta)) {
+        obj["d"] = roundTo(delta, 1);
+      }
     }
     obj["a"] = gSensorRecords[i].alarmActive;
     obj["at"] = gSensorRecords[i].alarmType;
@@ -19913,11 +21098,8 @@ static void saveSensorRegistry() {
       if (rec.alarmType[0] != '\0') obj["at"] = rec.alarmType;
       // Integer epochs: a double that fits a float would be written with only 7 digits.
       obj["u"] = (uint32_t)rec.lastUpdateEpoch;
+      if (rec.readingEpoch > 0.0) obj["re"] = (uint32_t)rec.readingEpoch;
       if (rec.firstSeenEpoch > 0.0) obj["fs"] = rec.firstSeenEpoch;
-      if (rec.previousLevelEpoch > 0.0) {
-        obj["pl"] = rec.previousValue;
-        obj["pe"] = (uint32_t)rec.previousLevelEpoch;
-      }
       // Persist SMS rate-limit state to survive reboots
       if (rec.lastSmsAlertEpoch > 0.0) {
         obj["se"] = rec.lastSmsAlertEpoch;
@@ -20004,13 +21186,12 @@ static void loadSensorRegistry() {
           strlcpy(existing->sensorType, obj["st"] | "", sizeof(existing->sensorType));
           strlcpy(existing->measurementUnit, obj["mu"] | "", sizeof(existing->measurementUnit));
           existing->currentValue = obj["l"] | 0.0f;
+          existing->readingEpoch = warmAcquisitionEpoch(obj["re"] | 0.0, 0.0);  // as below
           existing->sensorMa = obj["ma"] | 0.0f;
           existing->sensorVoltage = obj["vt"] | 0.0f;
           existing->alarmActive = obj["a"] | false;
           strlcpy(existing->alarmType, obj["at"] | "", sizeof(existing->alarmType));
           existing->lastUpdateEpoch = loadedEpoch;
-          existing->previousValue = obj["pl"] | 0.0f;
-          existing->previousLevelEpoch = obj["pe"] | 0.0;
           existing->userNumber = obj["un"] | 0;
           // Preserve the earliest firstSeenEpoch across duplicates
           double loadedFs = obj["fs"] | 0.0;
@@ -20034,13 +21215,16 @@ static void loadSensorRegistry() {
       strlcpy(rec.sensorType, obj["st"] | "", sizeof(rec.sensorType));
       strlcpy(rec.measurementUnit, obj["mu"] | "", sizeof(rec.measurementUnit));
       rec.currentValue = obj["l"] | 0.0f;
+      // When the level was measured. A file that an older version saved has no "re": there
+      // is no falling back on "u", the time at which the note came, so the level has no 24
+      // hour change until the sensor's next note brings one with its time. A time that is
+      // none (before 2020, from 2100 on) is 0 as well.
+      rec.readingEpoch = warmAcquisitionEpoch(obj["re"] | 0.0, 0.0);
       rec.sensorMa = obj["ma"] | 0.0f;
       rec.sensorVoltage = obj["vt"] | 0.0f;
       rec.alarmActive = obj["a"] | false;
       strlcpy(rec.alarmType, obj["at"] | "", sizeof(rec.alarmType));
       rec.lastUpdateEpoch = loadedEpoch;
-      rec.previousValue = obj["pl"] | 0.0f;
-      rec.previousLevelEpoch = obj["pe"] | 0.0;
       rec.firstSeenEpoch = obj["fs"] | 0.0;
       rec.lastSmsAlertEpoch = obj["se"] | 0.0;
       rec.smsAlertsInLastHour = obj["sa"] | 0;
@@ -20808,6 +21992,7 @@ static bool archiveClientToFtp(const char *clientUid) {
     snprintf(remotePath, sizeof(remotePath), "%s/%s/archived_clients/%s_%s-%s_%s.json",
              base, uid, safeSite, startYM, endYM, uidSuffix);
 
+    FtpJobScope job;
     const bool useFtps = gConfig.ftpsEnabled;
     FtpSession session;
     char err[128];
@@ -20819,41 +22004,26 @@ static bool archiveClientToFtp(const char *clientUid) {
       return false;
     }
 
-    // Ensure {ftpPath}/{uid}/archived_clients/ exists. The per-server
-    // {ftpPath}/{uid} directory should already exist (created by the regular
-    // backup), but MKD on it is idempotent (550 = exists = non-fatal) so we
-    // still issue it for robustness in case archive runs before any backup.
+    // Ensure {ftpPath}/{uid}/archived_clients/ exists, level by level (ftpMakeDirs()). The
+    // per-server {ftpPath}/{uid} directory is one of the levels: the regular backup makes it,
+    // and an archive can run before any backup did. MKD is idempotent (550 = exists =
+    // non-fatal).
     {
-      char serverDir[192];
-      snprintf(serverDir, sizeof(serverDir), "%s/%s", base, uid);
       char archDir[224];
       snprintf(archDir, sizeof(archDir), "%s/%s/archived_clients", base, uid);
       char mkdErr[128];
       mkdErr[0] = '\0';
-      bool mkdParent = useFtps
-          ? gFtpsClient.mkd(serverDir, mkdErr, sizeof(mkdErr))
-          : ftpMakeDir(session, serverDir, mkdErr, sizeof(mkdErr));
-      if (!mkdParent) {
-        Serial.print(F("FTP archive: MKD parent warning (non-fatal): "));
-        Serial.println(mkdErr);
-      }
-      mkdErr[0] = '\0';
-      bool mkdSub = useFtps
-          ? gFtpsClient.mkd(archDir, mkdErr, sizeof(mkdErr))
-          : ftpMakeDir(session, archDir, mkdErr, sizeof(mkdErr));
-      if (!mkdSub) {
+      if (!ftpMakeDirs(session, useFtps, archDir, mkdErr, sizeof(mkdErr))) {
         Serial.print(F("FTP archive: MKD archived_clients warning (non-fatal): "));
         Serial.println(mkdErr);
       }
     }
 
-    ok = useFtps
-           ? ftpsStoreBuffer(remotePath,
-                             (const uint8_t *)jsonOut.c_str(), jsonOut.length(),
-                             err, sizeof(err))
-           : ftpStoreBuffer(session, remotePath,
-                            (const uint8_t *)jsonOut.c_str(), jsonOut.length(),
-                            err, sizeof(err));
+    // Through a temporary name (ftpUploadFile()): only an archive the server holds in full is
+    // listed in the manifest below.
+    ok = ftpUploadFile(session, useFtps, remotePath,
+                       (const uint8_t *)jsonOut.c_str(), jsonOut.length(),
+                       err, sizeof(err));
     if (useFtps) {
       ftpsQuit();
     } else {
@@ -21546,6 +22716,27 @@ static size_t writeHistoryTemperature(Print *out, double cutoffEpoch) {
   return len;
 }
 
+// A history sensor's object type and measurement unit, for its entry of /api/history. They are
+// resolved as sendSensorJson() and sendClientDataJson() resolve them for the dashboard: the
+// operator's configuration first, then what the client last reported. Each key is left out when
+// neither says, and the History page then shows the sensor as a tank's level in inches. (Both
+// sources are char arrays, which ArduinoJson copies, so nothing here has to outlive the call.)
+static void addHistorySensorDisplay(JsonObject sensorObj, const char *clientUid, uint8_t sensorIndex) {
+  ConfiguredSensorDisplay cfgDisp;
+  getConfiguredSensorDisplay(clientUid, sensorIndex, cfgDisp);
+  SensorRecord *rec = findSensorByHash(clientUid, sensorIndex);
+  if (cfgDisp.found && cfgDisp.monitorType[0] != '\0') {
+    sensorObj["objectType"] = cfgDisp.monitorType;
+  } else if (rec && rec->objectType[0] != '\0') {
+    sensorObj["objectType"] = rec->objectType;
+  }
+  if (cfgDisp.found && cfgDisp.measurementUnit[0] != '\0') {
+    sensorObj["measurementUnit"] = cfgDisp.measurementUnit;
+  } else if (rec && rec->measurementUnit[0] != '\0') {
+    sensorObj["measurementUnit"] = rec->measurementUnit;
+  }
+}
+
 static void sendHistoryJson(EthernetClient &client, const String &query) {
   // Build JSON response with historical sensor data for charting
   // Supports query params: ?days=N (limit readings age), ?sensor=CLIENT:NUM (single sensor, full range)
@@ -21614,6 +22805,9 @@ static void sendHistoryJson(EthernetClient &client, const String &query) {
       }
     }
     sensorObj["label"] = resolvedLabel;
+    // What the readings measure (a level in inches, a pressure in psi, ...): the History page
+    // showed every sensor as a tank's level in feet and inches while it was not told
+    addHistorySensorDisplay(sensorObj, hist.clientUid, hist.sensorIndex);
     sensorObj["heightInches"] = hist.heightInches;
     
     // Find most recent level
@@ -21641,43 +22835,22 @@ static void sendHistoryJson(EthernetClient &client, const String &query) {
       reading["level"] = snap.level;
     }
     
-    // Calculate 24h change
-    // BugFix v1.6.2 (M-9): Interpolate between the two snapshots bracketing the
-    // 24h-ago mark, instead of using the first snapshot inside the window.
-    // This gives a much more accurate delta when snapshot intervals are wide.
-    double yesterday = nowEpoch - 86400.0;
-    float level24hAgo = hist.snapshots[latestIdx].level;  // fallback: no change
+    // The change over the 24 hours before the latest reading, as the dashboard's cards have
+    // it (sensorChange24h()): that reading less the history's level of a day earlier, a
+    // snapshot of that time or the line between the two around it (BugFix v1.6.2, M-9). The
+    // day is counted back from the reading. Counted back from the clock, as it was, the
+    // change of a sensor that reports once a day shrank to nothing while its reading aged.
+    // Left out where the history cannot say what the level was a day earlier (older
+    // firmware's entries do not say, as for the cards); the page's card then shows no
+    // figure, where it used to show +0.0.
     {
-      // Walk chronologically to find the pair bracketing 'yesterday'
-      float prevLevel = 0.0f;
-      double prevTime = 0.0;
-      bool foundBracket = false;
-      for (uint16_t j = 0; j < hist.snapshotCount; j++) {
-        uint16_t idx = (hist.writeIndex - hist.snapshotCount + j + MAX_HOURLY_HISTORY_PER_SENSOR) % MAX_HOURLY_HISTORY_PER_SENSOR;
-        double t = hist.snapshots[idx].timestamp;
-        float l = hist.snapshots[idx].level;
-        if (t >= yesterday) {
-          if (j > 0 && prevTime < yesterday && prevTime > 0.0) {
-            // Interpolate between prev and current
-            double frac = (yesterday - prevTime) / (t - prevTime);
-            level24hAgo = prevLevel + (float)(frac * (l - prevLevel));
-          } else {
-            // No earlier snapshot — use the first one in the window
-            level24hAgo = l;
-          }
-          foundBracket = true;
-          break;
-        }
-        prevLevel = l;
-        prevTime = t;
-      }
-      // If all snapshots are older than yesterday, use the most recent one
-      if (!foundBracket && hist.snapshotCount > 0) {
-        uint16_t lastIdx = (hist.writeIndex - 1 + MAX_HOURLY_HISTORY_PER_SENSOR) % MAX_HOURLY_HISTORY_PER_SENSOR;
-        level24hAgo = hist.snapshots[lastIdx].level;
+      float change24h = 0.0f;
+      if (warmRingChangeOverDay(hist.snapshots, MAX_HOURLY_HISTORY_PER_SENSOR, hist.snapshotCount,
+                                hist.writeIndex, hist.legacyCount, hist.snapshots[latestIdx].timestamp,
+                                hist.snapshots[latestIdx].level, &change24h)) {
+        sensorObj["change24h"] = roundTo(change24h, 1);
       }
     }
-    sensorObj["change24h"] = roundTo(hist.snapshots[latestIdx].level - level24hAgo, 1);
   }
   
   // Add stored voltage history from sensor snapshots. VIN belongs to the client, and every
@@ -22297,6 +23470,7 @@ static void handleArchivedClients(EthernetClient &client, const String &query) {
     // Use FTPS when configured, plain FTP otherwise — must match the protocol
     // used by archiveClientToFtp() that wrote the file. Some FTPS-only servers
     // refuse plain-FTP retrieval entirely, so the protocols must be paired.
+    FtpJobScope job;
     const bool useFtps = gConfig.ftpsEnabled;
     FtpSession session;
     char err[128];
@@ -22304,21 +23478,23 @@ static void handleArchivedClients(EthernetClient &client, const String &query) {
         ? ftpsConnectAndLogin(err, sizeof(err))
         : ftpConnectAndLogin(session, err, sizeof(err));
     if (!connected) {
+      job.end();
       respondStatus(client, 502, F("FTP connection failed"));
       return;
     }
 
-    // Archive files may be up to ~8KB; use a stack buffer
-    char buf[8192];
+    // The shared transfer buffer: an archive of up to FTP_MAX_FILE_BYTES, and no 8 KB on the
+    // stack. All of the file, or none of it (ftpDownloadFile()).
+    char *const buf = gFtpFileBuffer;
     size_t bufLen = 0;
-    bool ok = useFtps
-        ? ftpsRetrieveBuffer(fileParam.c_str(), buf, sizeof(buf), bufLen, err, sizeof(err))
-        : ftpRetrieveBuffer(session, fileParam.c_str(), buf, sizeof(buf), bufLen, err, sizeof(err));
+    const bool ok = ftpDownloadFile(session, useFtps, fileParam.c_str(), buf, sizeof(gFtpFileBuffer), bufLen,
+                                    err, sizeof(err)) == FTP_DOWNLOAD_OK;
     if (useFtps) {
       ftpsQuit();
     } else {
       ftpQuit(session);
     }
+    job.end();
 
     if (!ok || bufLen == 0) {
       respondStatus(client, 404, F("Archive not found on FTP"));
