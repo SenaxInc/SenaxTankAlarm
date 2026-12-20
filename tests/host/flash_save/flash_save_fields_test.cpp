@@ -193,8 +193,8 @@ static const char *const kRegistryReadings[] = {
   "sensorVoltage",
   "lastUpdateEpoch",     // the time of the last report. One that ends a long silence does not
                          // wait all the same: sensorRegistryBehind() looks at this field.
-  "readingEpoch",        // pull request 332's: when the level was measured. Every report
-                         // brings it, with the level it belongs to. Not saved before 332.
+  "readingEpoch",        // when the level was measured, where its note says so. A report
+                         // brings it with the level it belongs to.
 };
 
 // Readings of a client (FLASH_METADATA_READINGS_SAVE_MS)
@@ -279,7 +279,7 @@ static const SetTest kRegistrySetTests[] = {
   {"firstSeenEpoch", ">0.0", "0: no time"},
   {"lastSmsAlertEpoch", ">0.0", "0: no SMS was sent"},
   {"reminderSnoozeEpoch", ">0.0", "0: not snoozed"},
-  {"readingEpoch", ">0.0", "0: no time of the measurement (pull request 332's field)"},
+  {"readingEpoch", ">0.0", "0: no note said when the level was measured"},
 };
 static const SetTest kMetadataSetTests[] = {
   {"vinVoltage", ">0.0f", "0: no supply voltage was reported, and a voltage is above zero"},

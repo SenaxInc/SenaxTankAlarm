@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """Copies out of the server sketch what the day_change suite needs and ../tools/lift_from_sketch.py
 does not lift: two structs, the few lines of each of four functions that put a sensor's 24 hour
-change into the JSON they send, and the line of handleDaily() that lets a healthy reading end a
-fault.
+change into the JSON they send, the line of handleDaily() that lets a healthy reading end a
+fault, and the statements that give a sensor's record the time at which its level was measured.
 
     lift_parts.py <sketch .ino> --structs <output file>
     lift_parts.py <sketch .ino> --writers <output file>
     lift_parts.py <sketch .ino> --calls <output file>
+    lift_parts.py <sketch .ino> --times <output file>
 
 --structs writes `struct SensorRecord` and `struct SensorHourlyHistory` as they stand in the
 sketch, so that the lifted functions run on the sketch's own types.
@@ -46,6 +47,35 @@ The script stops when
 - a way out of the loop's turn (continue, break, return, goto) stands between the two: then a
   reading could come by the one and not by the other.
 
+--times writes the statements that give a record's readingEpoch its value, the time at which
+the record's level (currentValue) was measured, each as a function of its own that the test
+calls:
+
+  function             the statement's function in the test
+  handleTelemetry      telemetryValueTime(rec, doc)
+  handleAlarm          alarmValueTime(rec, doc)
+  handleDaily          dailyValueTime(rec, t), with the statement that reads the entry's time
+  handleUnload         unloadValueTime(rec, doc)
+  loadSensorRegistry   loadedValueTime(rec, obj), and loadedAgainValueTime(existing, obj) for a
+                       record that the file holds twice
+  saveSensorRegistry   savedValueTime(obj, rec): the statement that writes the time to the file
+
+The sketch's own lines decide which time a level gets and what a restart keeps of it. A level
+and its time go together, so the script stops when
+- one of these functions gives a record a level anywhere but once (twice in the loader, once for
+  each of the two records there), or the sketch writes a level or its time in any other function
+  (`.currentValue` or `.readingEpoch`, after `.` or `->`, with any assignment operator): a level
+  that comes without a time would keep the time of the level before it;
+- the time is not given exactly once for each level, as a statement of its own in the block in
+  which the level is given: in a block of its own it could have a condition that the level has
+  not, and the other way round;
+- a way out (continue, break, return, goto) stands between the two;
+- the loader's two statements differ in what they read from the file;
+- the statement that writes the time to the file is not there once, as one statement that
+  begins `if (rec.readingEpoch > 0.0)`.
+What it does not see: a level or a time written through a reference or a pointer to the member
+itself, and a whole record copied over another (which keeps the two together).
+
 It reads the sketch as lift_from_sketch.py does (code_in_place()): a brace, a name or a key in a
 comment, in another literal or in a branch of an #if that is never built counts for nothing.
 """
@@ -84,6 +114,37 @@ CALLS = [
 
 # what lets a turn of a loop end before its last statement
 WAY_OUT = re.compile(r"\b(continue|break|return|goto)\b")
+
+# function; for each record that it gives a level: how the record is named there and the test's
+# function for the statement that gives it the level's time; statements of the function that
+# such a statement reads (each found by how it begins)
+TIMES = [
+    ("handleTelemetry",
+     [("rec->", "static void telemetryValueTime(SensorRecord *rec, JsonDocument &doc)")], []),
+    ("handleAlarm",
+     [("rec->", "static void alarmValueTime(SensorRecord *rec, JsonDocument &doc)")], []),
+    ("handleDaily",
+     [("rec->", "static void dailyValueTime(SensorRecord *rec, JsonObject t)")], ["double sensorEpoch ="]),
+    ("handleUnload",
+     [("rec->", "static void unloadValueTime(SensorRecord *rec, JsonDocument &doc)")], []),
+    ("loadSensorRegistry",
+     [("rec.", "static void loadedValueTime(SensorRecord &rec, JsonObject obj)"),
+      ("existing->", "static void loadedAgainValueTime(SensorRecord *existing, JsonObject obj)")], []),
+]
+# the function that writes the time to the file, how its statement begins, and the test's
+# function for it
+TIME_SAVED = ("saveSensorRegistry", "if (rec.readingEpoch > 0.0)",
+              "static void savedValueTime(JsonObject obj, const SensorRecord &rec)")
+# a statement that gives something a level, and one that gives it the level's time: the name of
+# what it is given to comes first, up to its `.` or `->`
+GIVES_LEVEL = re.compile(r"(?<![\w>.])((?:\w+(?:->|\.))+)currentValue\s*=(?!=)")
+GIVES_TIME = re.compile(r"(?<![\w>.])((?:\w+(?:->|\.))+)readingEpoch\s*=(?!=)")
+# any write of the two members, however what it is written to is spelled and whatever the
+# operator: each has to be one that the two above read
+ANY_WRITE = {
+    "currentValue": (re.compile(r"(?:->|\.)\s*currentValue\s*(?:[-+*/%&|^]|<<|>>)?=(?!=)"), GIVES_LEVEL),
+    "readingEpoch": (re.compile(r"(?:->|\.)\s*readingEpoch\s*(?:[-+*/%&|^]|<<|>>)?=(?!=)"), GIVES_TIME),
+}
 
 
 def fail(message):
@@ -187,9 +248,98 @@ def lift_call(src, code, name, call, beside, signature):
     return "// from %s()\n%s {\n  %s\n}\n\n" % (name, signature, src[at:stop + 1])
 
 
+def statement_end(code, at, end, what):
+    stop = code.find(";", at)
+    if stop < 0 or stop > end:
+        fail("%s does not end" % what)
+    return stop
+
+
+def lift_times(src, code, name, records, statements):
+    """The statements of the function that give a record the time of its level."""
+    opening, end = function_body(code, name)
+    levels = {found.group(1): [] for found in GIVES_LEVEL.finditer(code, opening, end)}
+    for found in GIVES_LEVEL.finditer(code, opening, end):
+        levels[found.group(1)].append(found.start())
+    times = {}
+    for found in GIVES_TIME.finditer(code, opening, end):
+        times.setdefault(found.group(1), []).append(found.start())
+    named = [record for record, _ in records]
+    if sorted(levels) != sorted(named):
+        fail("%s(): a level (currentValue) is given to %s, expected to %s"
+             % (name, ", ".join(sorted(levels)) or "nothing", ", ".join(sorted(named))))
+    if sorted(times) != sorted(named):
+        fail("%s(): a level's time (readingEpoch) is given to %s, expected to %s"
+             % (name, ", ".join(sorted(times)) or "nothing", ", ".join(sorted(named))))
+    lifted = []
+    reads = []
+    for record, signature in records:
+        if len(levels[record]) != 1 or len(times[record]) != 1:
+            fail("%s(): %scurrentValue is given %d times and %sreadingEpoch %d times, expected once each"
+                 % (name, record, len(levels[record]), record, len(times[record])))
+        level, at = levels[record][0], times[record][0]
+        before = code[opening:at].rstrip()
+        if before[-1] not in ";{}":
+            fail("%s(): the statement that gives %sreadingEpoch is part of another statement: it "
+                 "has to be a statement of its own" % (name, record))
+        if block_around(code, opening, at) != block_around(code, opening, level):
+            fail("%s(): %sreadingEpoch is not given in the block in which %scurrentValue is: one "
+                 "of the two could have a condition that the other has not" % (name, record, record))
+        if WAY_OUT.search(code, min(at, level), max(at, level)):
+            fail("%s(): a continue, break, return or goto stands between the statements that give "
+                 "%scurrentValue and %sreadingEpoch" % (name, record, record))
+        stop = statement_end(code, at, end, "%s(): the statement that gives %sreadingEpoch" % (name, record))
+        lines = []
+        for begins in statements:
+            found = [i for i in range(opening, at) if code.startswith(begins, i)]
+            if len(found) != 1:
+                fail('%s(): "%s" found %d times before the statement that gives %sreadingEpoch, '
+                     "expected once" % (name, begins, len(found), record))
+            ends = statement_end(code, found[0], at, '%s(): the statement that begins "%s"' % (name, begins))
+            lines.append("  " + src[found[0]:ends + 1] + "\n")
+        reads.append(src[code.index("=", at) + 1:stop].strip())
+        lifted.append("// from %s()\n%s {\n%s  %s\n}\n\n" % (name, signature, "".join(lines), src[at:stop + 1]))
+    if len(set(reads)) != 1:
+        fail("%s(): its records get their level's time from different things: %s" % (name, " and ".join(reads)))
+    return "".join(lifted)
+
+
+def lift_time_saved(src, code, name, begins, signature):
+    """The statement of the function that writes a level's time to the file."""
+    opening, end = function_body(code, name)
+    found = [at for at in range(opening, end) if code.startswith(begins, at)]
+    if len(found) != 1:
+        fail('%s(): "%s" found %d times, expected once' % (name, begins, len(found)))
+    before = code[opening:found[0]].rstrip()
+    if before[-1] not in ";{}":
+        fail('%s(): "%s" is part of another statement: it has to be a statement of its own' % (name, begins))
+    stop = statement_end(code, found[0], end, '%s(): the statement that begins "%s"' % (name, begins))
+    if lift.BRACE.search(code, found[0], stop):
+        fail('%s(): the statement that begins "%s" has a block: it has to be one statement, the '
+             "condition and what it writes" % (name, begins))
+    return "// from %s()\n%s {\n  %s\n}\n\n" % (name, signature, src[found[0]:stop + 1])
+
+
+def writes_elsewhere(src, code):
+    """The functions in TIMES are the only ones that write a level or its time, and each write
+    is one that this script reads."""
+    inside = [function_body(code, name) for name, _, _ in TIMES]
+    for member, (any_write, read_write) in ANY_WRITE.items():
+        read = set(found.end() for found in read_write.finditer(code))
+        for found in any_write.finditer(code):
+            line = src.count("\n", 0, found.start()) + 1
+            if not any(opening < found.start() < end for opening, end in inside):
+                fail("line %d writes a record's %s in a function that this suite does not know: a "
+                     "level and its time (currentValue, readingEpoch) are given together, and the "
+                     "function is named in TIMES" % (line, member))
+            if found.end() not in read:
+                fail("line %d writes a record's %s in a form that this script does not read: "
+                     "`<name>->%s = ...;` or `<name>.%s = ...;`" % (line, member, member, member))
+
+
 def main():
-    if len(sys.argv) != 4 or sys.argv[2] not in ("--structs", "--writers", "--calls"):
-        fail("usage: lift_parts.py <sketch .ino> --structs|--writers|--calls <output file>")
+    if len(sys.argv) != 4 or sys.argv[2] not in ("--structs", "--writers", "--calls", "--times"):
+        fail("usage: lift_parts.py <sketch .ino> --structs|--writers|--calls|--times <output file>")
     sketch, what, out = sys.argv[1:]
     with open(sketch, encoding="utf-8", newline="") as f:
         src = f.read()
@@ -200,8 +350,12 @@ def main():
         lifted = "".join(lift_struct(src, code, name) + "\n" for name in STRUCTS)
     elif what == "--writers":
         lifted = "".join(lift_writer(src, code, *writer) for writer in WRITERS)
-    else:
+    elif what == "--calls":
         lifted = "".join(lift_call(src, code, *call) for call in CALLS)
+    else:
+        writes_elsewhere(src, code)
+        lifted = "".join(lift_times(src, code, *times) for times in TIMES)
+        lifted += lift_time_saved(src, code, *TIME_SAVED)
     with open(out, "w", encoding="utf-8", newline="") as f:
         f.write(lifted)
 

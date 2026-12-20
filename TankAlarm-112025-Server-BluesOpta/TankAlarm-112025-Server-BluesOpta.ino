@@ -584,6 +584,16 @@ struct SensorRecord {
   float currentValue;         // Latest reading in the sensor's own measurement unit
                               // (inches for level, psi for pressure, rpm for engines,
                               // gpm for flow, 1.0/0.0 for digital float switches).
+  // When currentValue was measured, in whole seconds, where the note that brought the value
+  // says so (noteValueEpoch() for a telemetry or an alarm note; a daily report's and an
+  // unload's own time). 0: no note dated the value. That is a value out of a registry file
+  // that an older version saved, the stand-in for a faulted read or for a note without a
+  // level, and an older client's value that it flagged or sent on demand.
+  // A sensor's 24 hour change is counted back from here (sensorChange24h()) and not from
+  // lastUpdateEpoch, which for a telemetry or an alarm note is when the note reached the
+  // server: minutes after the reading as a rule, hours or days after it when the client was
+  // out of reach or sent the value again.
+  double readingEpoch;
   float sensorMa;             // Raw 4-20mA sensor reading (0 if not available)
   float sensorVoltage;        // Raw voltage sensor reading (0 if not available)
   // Fix 13 (v2.0.52): Transient fault string from current-loop sensor reads.
@@ -9638,27 +9648,37 @@ static const SensorHourlyHistory *findSensorHistory(const char *clientUid, uint8
 // and the card showed the change since then as the day's; a new sensor's first comparison
 // was with the 0 its record was made with.
 //
+// The day is counted back from the time at which the reading was taken (readingEpoch), which
+// is the time its snapshot has in the history. It used to be counted back from
+// lastUpdateEpoch: for a telemetry or an alarm note that is when the note reached the
+// server. A note that came D after its reading so showed the change of 24 hours less D as
+// the day's: seven eighths of it three hours late, and no change at all for a value that
+// came, or was sent again, a day after it was read.
+//
 // False, with `change` left alone, where nothing says what the level was a day earlier: a
 // sensor's first day, the day after a daily report that did not come, the first day after a
 // silence, a sensor the server keeps no history for (past MAX_HISTORY_SENSORS, or from a
 // client whose readings carry no time of their own), one that files more readings in a
 // day than its history holds, and one whose history of that day is older firmware's
-// (legacyCount: the day after an update from it). And where there is no level to compare:
-// a faulted reading, whose level is a stand-in that the cards do not show, and a float
-// switch, which has a state (the site page showed its change as "+1.0 in/24h"). The cards
-// then show no figure.
+// (legacyCount: the day after an update from it). Where nothing says when the reading itself
+// was taken (readingEpoch 0, for which the lookup finds no day before): after an update from
+// a version that did not save that time, until the sensor's next note, and for a value that
+// its note does not date. And where there is no level to compare: a faulted reading, whose
+// level is a stand-in that the cards do not show, and a float switch, which has a state (the
+// site page showed its change as "+1.0 in/24h"). The cards then show no figure.
 //
 // sensorFault is the fault of the reading that the record holds: a telemetry or an alarm
 // note sets or clears it with its reading, and a healthy reading in a daily report clears it
-// (dailyReadingEndsFault()). It is not saved, so after a restart a faulted reading's
-// stand-in level counts as a level until the sensor's next note, here as on the cards.
+// (dailyReadingEndsFault()). It is not saved, so after a restart the cards show a faulted
+// reading's stand-in level as a level until the sensor's next note. The stand-in has no time
+// (noteValueEpoch()), and that is saved: it has no figure after the restart either.
 static bool sensorChange24h(const SensorRecord &rec, float *change) {
   if (rec.sensorFault[0] != '\0' || strcmp(rec.sensorType, "digital") == 0) {
     return false;
   }
   const SensorHourlyHistory *hist = findSensorHistory(rec.clientUid, rec.sensorIndex);
   return hist && warmRingChangeOverDay(hist->snapshots, MAX_HOURLY_HISTORY_PER_SENSOR, hist->snapshotCount,
-                                       hist->writeIndex, hist->legacyCount, rec.lastUpdateEpoch,
+                                       hist->writeIndex, hist->legacyCount, rec.readingEpoch,
                                        rec.currentValue, change);
 }
 
@@ -15244,6 +15264,40 @@ static void handleOtaExpectPost(EthernetClient &client, const String &body) {
 // note carries its "fv".
 static const char CLIENT_EXACT_T_SINCE[] = "2.2.16";
 
+// When the value that a telemetry or an alarm note brings was measured, in whole seconds
+// (SensorRecord::readingEpoch), or 0 where the note does not say.
+//
+// A client from CLIENT_EXACT_T_SINCE on stamps both notes with the time of the reading that
+// they carry: its last valid one, also where it sends that reading again ("ru") or its
+// sensor has failed since ("sf"). A client before it stamps a value that it has not read
+// since its start with the time of sending, and answers a request on demand with such a
+// value under no flag at all (handleTelemetry()). Its alarm note's time can be the time of
+// sending, hours after the reading, and the note does not say which (handleAlarm()). So of
+// such a client only a telemetry note dates its value, and only one that is neither flagged
+// nor an answer on demand.
+//
+// Three notes of any client date nothing. A faulted read has no level, and a note without
+// one (an alarm's clear at a config push, sensor-recovered, sensor-fault, sensor-stuck)
+// brings none: the record takes resolveLevel()'s stand-in for both, which was measured at no
+// time. The keys asked for are the ones that resolveLevel() reads a level from. And a time
+// that is no time (none, before 2020, more than an hour ahead of the server's clock) is 0:
+// warmAcquisitionEpoch(), by which the reading is filed in the history as well, so the
+// record's time and its snapshot's are one number.
+static double noteValueEpoch(JsonObjectConst note, bool alarmNote) {
+  const bool hasLevel = !note["lvl"].isNull() || !note["ma"].isNull() || !note["sensorMa"].isNull() ||
+                        !note["fl"].isNull() || !note["rm"].isNull();
+  if (!hasLevel || !note["fault"].isNull()) {
+    return 0.0;
+  }
+  if (compareFirmwareVersions(note["fv"] | "", CLIENT_EXACT_T_SINCE) < 0) {
+    const bool flagged = ((note["ru"] | 0) != 0) || ((note["sf"] | 0) != 0);
+    if (alarmNote || flagged || strcmp(note["r"] | "", "ondemand") == 0) {
+      return 0.0;
+    }
+  }
+  return warmAcquisitionEpoch(note["t"] | 0.0, currentEpoch());
+}
+
 static void handleTelemetry(JsonDocument &doc, double epoch) {
   const char *clientUid = doc["c"] | "";
   if (takeRegistrationNote(doc, epoch)) {
@@ -15433,6 +15487,7 @@ static void handleTelemetry(JsonDocument &doc, double epoch) {
   double now = (epoch > 0.0) ? epoch : currentEpoch();
   
   rec->currentValue = newLevel;
+  rec->readingEpoch = noteValueEpoch(doc.as<JsonObjectConst>(), false);  // the level's own time, or 0
   rec->lastUpdateEpoch = now;
   gSensorRegistryDirty = true;
 
@@ -15806,6 +15861,7 @@ static void handleAlarm(JsonDocument &doc, double epoch) {
     logAlarmEvent(clientUid, siteName, sensorIndex, level, isHigh, alarmOnFreshValue ? alarmEventEpoch : 0.0);
   }
   rec->currentValue = level;
+  rec->readingEpoch = noteValueEpoch(doc.as<JsonObjectConst>(), true);  // the level's own time, or 0
   // S-D03: an alarm note adds no history snapshot. Its "t" can be when the note was sent,
   // not when the value was read (seconds later on a current-loop client, hours later for a
   // config-push clear), and the note does not say which. The reading enters history from
@@ -16229,6 +16285,8 @@ static void handleDaily(JsonDocument &doc, double epoch) {
     dailyReadingEndsFault(*rec, t);  // a healthy reading ends a fault that an earlier note left
     if (trustLevel) {
       rec->currentValue = newLevel;
+      // The level's own time: the entry's `t`, with no fallback to the report's (0 without it)
+      rec->readingEpoch = warmAcquisitionEpoch(sensorEpoch, currentEpoch());
     }
     rec->lastUpdateEpoch = now;
     gSensorRegistryDirty = true;
@@ -18280,6 +18338,8 @@ static void handleUnload(JsonDocument &doc, double epoch) {
     strlcpy(rec->site, siteName, sizeof(rec->site));
     strlcpy(rec->label, tankLabel, sizeof(rec->label));
     rec->currentValue = emptyInches;
+    // The level's own time: the event's `t`, with no fallback to the note's arrival
+    rec->readingEpoch = warmAcquisitionEpoch(doc["t"] | 0.0, currentEpoch());
     rec->lastUpdateEpoch = eventEpoch;
   }
   // What the update above wrote into a record the server already has is saved in the
@@ -20699,6 +20759,7 @@ static void saveSensorRegistry() {
       if (rec.alarmType[0] != '\0') obj["at"] = rec.alarmType;
       // Integer epochs: a double that fits a float would be written with only 7 digits.
       obj["u"] = (uint32_t)rec.lastUpdateEpoch;
+      if (rec.readingEpoch > 0.0) obj["re"] = (uint32_t)rec.readingEpoch;
       if (rec.firstSeenEpoch > 0.0) obj["fs"] = rec.firstSeenEpoch;
       // Persist SMS rate-limit state to survive reboots
       if (rec.lastSmsAlertEpoch > 0.0) {
@@ -20786,6 +20847,7 @@ static void loadSensorRegistry() {
           strlcpy(existing->sensorType, obj["st"] | "", sizeof(existing->sensorType));
           strlcpy(existing->measurementUnit, obj["mu"] | "", sizeof(existing->measurementUnit));
           existing->currentValue = obj["l"] | 0.0f;
+          existing->readingEpoch = warmAcquisitionEpoch(obj["re"] | 0.0, 0.0);  // as below
           existing->sensorMa = obj["ma"] | 0.0f;
           existing->sensorVoltage = obj["vt"] | 0.0f;
           existing->alarmActive = obj["a"] | false;
@@ -20814,6 +20876,11 @@ static void loadSensorRegistry() {
       strlcpy(rec.sensorType, obj["st"] | "", sizeof(rec.sensorType));
       strlcpy(rec.measurementUnit, obj["mu"] | "", sizeof(rec.measurementUnit));
       rec.currentValue = obj["l"] | 0.0f;
+      // When the level was measured. A file that an older version saved has no "re": there
+      // is no falling back on "u", the time at which the note came, so the level has no 24
+      // hour change until the sensor's next note brings one with its time. A time that is
+      // none (before 2020, from 2100 on) is 0 as well.
+      rec.readingEpoch = warmAcquisitionEpoch(obj["re"] | 0.0, 0.0);
       rec.sensorMa = obj["ma"] | 0.0f;
       rec.sensorVoltage = obj["vt"] | 0.0f;
       rec.alarmActive = obj["a"] | false;
@@ -22346,8 +22413,8 @@ static void sendHistoryJson(EthernetClient &client, const String &query) {
     // day is counted back from the reading. Counted back from the clock, as it was, the
     // change of a sensor that reports once a day shrank to nothing while its reading aged.
     // Left out where the history cannot say what the level was a day earlier (older
-    // firmware's entries do not say, as for the cards); the page then shows +0.0, as it did
-    // for a sensor with no reading in the last day.
+    // firmware's entries do not say, as for the cards); the page's card then shows no
+    // figure, where it used to show +0.0.
     {
       float change24h = 0.0f;
       if (warmRingChangeOverDay(hist.snapshots, MAX_HOURLY_HISTORY_PER_SENSOR, hist.snapshotCount,

@@ -9,8 +9,10 @@
 # The code under test stays where it is. The header is included as it stands. Out of the sketch,
 # ../tools/lift_from_sketch.py (python3) lifts the functions, variables and #defines that are
 # named below, and lift_parts.py the two structs, from each of the four functions that send
-# the figure the block that does it, and from handleDaily() the line that lets a healthy
-# reading end a fault. All of it goes into the build folder, and the test includes it from
+# the figure the block that does it, from handleDaily() the line that lets a healthy
+# reading end a fault, and from the four note handlers and the registry's two functions the
+# statements that give a record the time of its level, keep it and read it back. All of it
+# goes into the build folder, and the test includes it from
 # there. Builds the test twice and runs both builds: with AddressSanitizer and
 # UndefinedBehaviorSanitizer at -O1, and plain at -O2. Then runs the pages' test under node (18
 # or later), which reads the dashboard and the site page out of the sketch itself. SERVER= takes
@@ -45,9 +47,10 @@ OPTIMIZE := -O2 -Werror
 # header, the lifting stops the build and names it: these lists then follow the sketch. The
 # #defines go into a file of their own, which the test includes before the structs.
 SERVER_DEFINES   := MAX_HOURLY_HISTORY_PER_SENSOR MAX_HISTORY_SENSORS
-SERVER_VARIABLES := gSensorRecords gSensorHistory gSensorHistoryCount gWarmState
+SERVER_VARIABLES := gSensorRecords gSensorHistory gSensorHistoryCount gWarmState CLIENT_EXACT_T_SINCE
 SERVER_FUNCTIONS := roundTo findOrCreateSensorHistory findSensorHistory sensorChange24h \
-                    dailyReadingEndsFault recordTelemetrySnapshot
+                    dailyReadingEndsFault recordTelemetrySnapshot compareFirmwareVersions \
+                    noteValueEpoch
 # From the shared library: the size of the server's table of sensors, and the rounding that the
 # sketch's roundTo() hands on to.
 COMMON_DEFINES   := MAX_SENSOR_RECORDS
@@ -60,13 +63,14 @@ SERVER_LIFTED  := $(BUILD_DIR)/day_change_lifted.inc
 STRUCTS_LIFTED := $(BUILD_DIR)/day_change_structs.inc
 WRITERS_LIFTED := $(BUILD_DIR)/day_change_writers.inc
 CALLS_LIFTED   := $(BUILD_DIR)/day_change_calls.inc
+TIMES_LIFTED   := $(BUILD_DIR)/day_change_times.inc
 COMMON_LIFTED  := $(BUILD_DIR)/day_change_common.inc
 UTILS_LIFTED   := $(BUILD_DIR)/day_change_utils.inc
 SRC            := $(SUITE_DIR)/day_change_test.cpp
 PAGES_TEST     := $(SUITE_DIR)/day_change_pages_test.js
 DEPS           := $(SRC) $(DEFINES_LIFTED) $(SERVER_LIFTED) $(STRUCTS_LIFTED) $(WRITERS_LIFTED) \
-                  $(CALLS_LIFTED) $(COMMON_LIFTED) $(UTILS_LIFTED) $(SERVER_DIR)/WarmTierStore.h \
-                  $(SUITE_DIR)/stub/Arduino.h
+                  $(CALLS_LIFTED) $(TIMES_LIFTED) $(COMMON_LIFTED) $(UTILS_LIFTED) \
+                  $(SERVER_DIR)/WarmTierStore.h $(SUITE_DIR)/stub/Arduino.h
 
 TEST_SAN := $(BUILD_DIR)/day_change_test_san
 TEST_O2  := $(BUILD_DIR)/day_change_test_o2
@@ -109,6 +113,11 @@ $(WRITERS_LIFTED): $(SERVER) $(LIFT) $(LIFT_PARTS) $(SUITE_DIR)/Makefile
 $(CALLS_LIFTED): $(SERVER) $(LIFT) $(LIFT_PARTS) $(SUITE_DIR)/Makefile
 	@mkdir -p $(BUILD_DIR)
 	$(PYTHON) $(LIFT_PARTS) $(SERVER) --calls $@.part
+	mv $@.part $@
+
+$(TIMES_LIFTED): $(SERVER) $(LIFT) $(LIFT_PARTS) $(SUITE_DIR)/Makefile
+	@mkdir -p $(BUILD_DIR)
+	$(PYTHON) $(LIFT_PARTS) $(SERVER) --times $@.part
 	mv $@.part $@
 
 $(COMMON_LIFTED): $(COMMON_DIR)/TankAlarm_Common.h $(LIFT) $(SUITE_DIR)/Makefile

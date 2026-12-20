@@ -12,12 +12,24 @@
 // the server sketch, which finds a sensor's history for it), and no figure where the history
 // cannot say what that level was.
 //
+// The day before a reading begins 24 hours before the time at which the reading was taken. The
+// sensor's record keeps that time beside its level (readingEpoch), from the note that brought
+// the level, where the note says it. The cards' figure was first counted back from the
+// record's last update, which for a telemetry or an alarm note is the time at which the note
+// reached the server: a note that came three hours after its reading showed seven eighths of
+// the day's change, and a value that came, or was sent again, a day after it was read showed
+// none. A level that no note dates has no figure.
+//
 // The code under test is the code itself. The header is included as it stands; out of the
 // sketch, ../tools/lift_from_sketch.py copies sensorChange24h() and findSensorHistory(), with
-// the server's own filing of a reading (recordTelemetrySnapshot()) and dailyReadingEndsFault(),
-// and lift_parts.py the two structs, from each of the four functions that send the figure the
-// block that does it, and from handleDaily() the line that calls dailyReadingEndsFault().
+// the server's own filing of a reading (recordTelemetrySnapshot()), dailyReadingEndsFault() and
+// noteValueEpoch(), which says whether a note dates its level; and lift_parts.py the two
+// structs, from each of the four functions that send the figure the block that does it, from
+// handleDaily() the line that calls dailyReadingEndsFault(), and from the four note handlers
+// and the registry's save and load functions the statements that give a record the time of
+// its level, write it to the file and read it back.
 
+#include <ctype.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -749,6 +761,7 @@ static void addServerSerialLog(const char *message, const char *level, const cha
 
 #include <day_change_writers.inc>  // made by lift_parts.py: the four blocks that send the figure
 #include <day_change_calls.inc>    // made by lift_parts.py: handleDaily()'s call, as dailyEntryFault()
+#include <day_change_times.inc>    // made by lift_parts.py: the statements that give a level its time
 
 }  // namespace server
 
@@ -784,65 +797,163 @@ static SensorRecord &newSensor(const char *uid, uint8_t sensorIndex) {
   return rec;
 }
 
-// What the three note handlers leave in a sensor's record and its history. They are not
-// lifted (other pull requests change them, and they take most of the sketch with them), so
-// these say what each does with a reading. One line of handleDaily() is lifted and run: the
-// one that lets a reading end a fault (dailyEntryFault(), made by lift_parts.py).
-//
-// A telemetry note with a fresh reading (handleTelemetry()): the record takes the level and
-// the note's time, which is later than the time the reading was taken (`taken`, a whole minute
-// from a client since v2.2.16). The history files the reading at the time it was taken.
-static void telemetry(SensorRecord &rec, double taken, float level, double noteAfter = 35.0) {
-  if (hostNow < taken + noteAfter) hostNow = taken + noteAfter;
+// What the note handlers leave in a sensor's record and its history. They are not lifted as
+// a whole (other pull requests change them, and they take most of the sketch with them), so
+// these say what each does with a reading, and run the handlers' own statements for what the
+// figure hangs on: the one that gives the record the time of its level (telemetryValueTime(),
+// alarmValueTime(), dailyValueTime() and unloadValueTime()) and the one of handleDaily() that
+// lets a reading end a fault (dailyEntryFault()), all made by lift_parts.py.
+
+// The firmware of a client whose notes carry the time of the reading they bring (v2.2.16 or
+// later), and of one before it
+static const char *const CLIENT_FIRMWARE = "2.3.1";
+static const char *const OLDER_FIRMWARE = "2.2.15";
+
+// A note as the server reads one: from its text
+static JsonDocument gNoteDoc;
+static JsonDocument &noteOf(const std::string &json) {
+  gNoteDoc.clear();
+  const DeserializationError error = deserializeJson(gNoteDoc, json);
+  CHECK(!error);
+  return gNoteDoc;
+}
+// A time as a note's text has it: whole seconds, as a client writes them, where it is whole
+static std::string seconds(double epoch) {
+  char text[40];
+  snprintf(text, sizeof(text), (epoch == floor(epoch)) ? "%.0f" : "%.3f", epoch);
+  return text;
+}
+// The text of a telemetry or an alarm note with a level, taken at `taken`, from a client of
+// the firmware `fv`; `more` is what else the note says (it begins with a comma)
+static std::string levelNote(double taken, float level, const char *more = "", const char *fv = CLIENT_FIRMWARE) {
+  char text[320];
+  snprintf(text, sizeof(text), "{\"c\":\"%s\",\"k\":1,\"fv\":\"%s\",\"ot\":\"tank\",\"st\":\"analog\",\"lvl\":%.4f,\"t\":%s%s}",
+           CLIENT, fv, (double)level, seconds(taken).c_str(), more);
+  return text;
+}
+
+// A telemetry note (handleTelemetry()): the record takes the level that the server reads from
+// the note, the note's fault or none, and the time at which the note arrived; the handler's
+// own statement gives it the time of that level. A fresh reading is filed in the history at
+// the time the note has for it.
+static void telemetryNote(SensorRecord &rec, const std::string &note, float level, double arrival, bool fresh) {
+  if (hostNow < arrival) hostNow = arrival;
+  JsonDocument &doc = noteOf(note);
   rec.sensorFault[0] = '\0';
+  const char *fault = doc["fault"] | "";
+  if (fault[0] != '\0') hostStrlcpy(rec.sensorFault, fault, sizeof(rec.sensorFault));
   rec.currentValue = level;
-  rec.lastUpdateEpoch = taken + noteAfter;
-  recordTelemetrySnapshot(rec.clientUid, "Wellsite", rec.sensorIndex, 48.0f, level, 0.0f, taken);
+  telemetryValueTime(&rec, doc);
+  rec.lastUpdateEpoch = arrival;
+  if (fresh) {
+    recordTelemetrySnapshot(rec.clientUid, "Wellsite", rec.sensorIndex, 48.0f, level, 0.0f, doc["t"] | 0.0);
+  }
+}
+// ... with a fresh reading, taken at `taken` (a whole minute from a client since v2.2.16). The
+// note reaches the server `noteAfter` later.
+static void telemetry(SensorRecord &rec, double taken, float level, double noteAfter = 35.0) {
+  telemetryNote(rec, levelNote(taken, level), level, taken + noteAfter, true);
 }
 // A sensor's entry of a daily report as the server reads one, from its text
 static JsonDocument gEntryDoc;
-static JsonObject entryOf(const char *json) {
+static JsonObject entryOf(const std::string &json) {
   gEntryDoc.clear();
   const DeserializationError error = deserializeJson(gEntryDoc, json);
   CHECK(!error);
   return gEntryDoc.as<JsonObject>();
 }
-// A reading in a daily report (handleDaily()): the record takes the level and the time the
-// reading was taken, the handler's own line says what becomes of an earlier fault, and the
-// history files the reading at the time it was taken. The report itself comes later.
-static void daily(SensorRecord &rec, double taken, float level, double reportAfter = 28.0) {
+// A reading in a daily report (handleDaily()): the handler's own lines say what becomes of an
+// earlier fault and which time the level gets, the record takes the level and, as the time of
+// its last update, the time the reading was taken, and the history files the reading at that
+// time. The report itself comes later. `entry` is the entry's text.
+static void dailyEntry(SensorRecord &rec, const std::string &entry, double taken, float level, double reportAfter) {
   if (hostNow < taken + reportAfter) hostNow = taken + reportAfter;
+  const JsonObject t = entryOf(entry);
+  dailyEntryFault(&rec, t);
   rec.currentValue = level;
-  dailyEntryFault(&rec, entryOf("{\"k\":1,\"st\":\"currentLoop\",\"ma\":14.66,\"t\":1797408000}"));
+  dailyValueTime(&rec, t);
   rec.lastUpdateEpoch = taken;
-  recordTelemetrySnapshot(rec.clientUid, "Wellsite", rec.sensorIndex, 48.0f, level, 0.0f, taken);
+  recordTelemetrySnapshot(rec.clientUid, "Wellsite", rec.sensorIndex, 48.0f, level, 0.0f, t["t"] | 0.0);
+}
+static void daily(SensorRecord &rec, double taken, float level, double reportAfter = 28.0) {
+  dailyEntry(rec, "{\"k\":1,\"st\":\"currentLoop\",\"ma\":14.66,\"t\":" + seconds(taken) + "}", taken, level, reportAfter);
 }
 // A current-loop sensor's entry of a daily report that is flagged and brings no current
-// (handleDaily(), "Fix 8"): the record keeps the level it has and takes the entry's time,
-// which is the last good reading's. Nothing is filed. `entry` is the entry's text.
+// (handleDaily(), "Fix 8"): the record keeps the level it has, and with it that level's time.
+// As the time of its last update it takes the entry's, which is the last good reading's, or
+// the report's where the entry has none (`at`). Nothing is filed. `entry` is the entry's text.
 static void flaggedDaily(SensorRecord &rec, double at, const char *entry, double reportAfter = 28.0) {
   if (hostNow < at + reportAfter) hostNow = at + reportAfter;
   dailyEntryFault(&rec, entryOf(entry));
   rec.lastUpdateEpoch = at;
 }
-// An alarm note (handleAlarm()): the record takes the note's level and time. Nothing is filed.
-static void alarmNote(SensorRecord &rec, double at, float level) {
-  if (hostNow < at) hostNow = at;
+// An alarm note (handleAlarm()): the record takes the level that the server reads from the
+// note, the note's fault or none, and the time at which the note arrived; the handler's own
+// statement gives it the time of that level. Nothing is filed.
+static void alarmNoteOf(SensorRecord &rec, const std::string &note, float level, double arrival) {
+  if (hostNow < arrival) hostNow = arrival;
+  JsonDocument &doc = noteOf(note);
   rec.sensorFault[0] = '\0';
+  const char *fault = doc["fault"] | "";
+  if (fault[0] != '\0') hostStrlcpy(rec.sensorFault, fault, sizeof(rec.sensorFault));
   rec.currentValue = level;
-  rec.lastUpdateEpoch = at;
+  alarmValueTime(&rec, doc);
+  rec.lastUpdateEpoch = arrival;
+}
+// ... with the reading that raised the alarm, taken at `taken`
+static void alarmNote(SensorRecord &rec, double taken, float level, double noteAfter = 35.0) {
+  alarmNoteOf(rec, levelNote(taken, level, ",\"y\":\"high\",\"th\":40,\"tl\":5"), level, taken + noteAfter);
 }
 // A reading that the record takes and the history does not file for another reason: a current
 // loop's outside of 4 to 20 mA, a value sent again (handleTelemetry()), a level of 0 in a daily
 // report (handleDaily()). To the record and the history it is as an alarm note's.
 static void shownNotFiled(SensorRecord &rec, double at, float level) { alarmNote(rec, at, level); }
 // A telemetry note of a read that failed (handleTelemetry()): the record takes the fault, a
-// level that is a stand-in (0 for a current-loop sensor) and the note's time. Nothing is filed.
+// level that is a stand-in (0 for a current-loop sensor) and the note's time. The note's own
+// time is the last good reading's, here of an hour before. Nothing is filed.
 static void faultedTelemetry(SensorRecord &rec, double at, const char *fault) {
-  if (hostNow < at) hostNow = at;
-  hostStrlcpy(rec.sensorFault, fault, sizeof(rec.sensorFault));
-  rec.currentValue = 0.0f;
-  rec.lastUpdateEpoch = at;
+  const std::string note = std::string("{\"c\":\"") + CLIENT + "\",\"k\":1,\"fv\":\"" + CLIENT_FIRMWARE +
+                           "\",\"ot\":\"gas\",\"st\":\"currentLoop\",\"fault\":\"" + fault +
+                           "\",\"ma_raw\":0.02,\"ru\":1,\"r\":\"sample\",\"t\":" + seconds(at - HOUR) + "}";
+  telemetryNote(rec, note, 0.0f, at, false);
+}
+// An alarm note without a reading (handleAlarm()): the clear that a client sends when a new
+// configuration ends a latched alarm, sensor-recovered, sensor-fault, sensor-stuck. The record
+// takes the 0 that the server reads from a note without a level, and the note's time.
+static void alarmWithoutAReading(SensorRecord &rec, double at, const char *type) {
+  const std::string note = std::string("{\"c\":\"") + CLIENT + "\",\"s\":\"Wellsite\",\"k\":1,\"fv\":\"" +
+                           CLIENT_FIRMWARE + "\",\"y\":\"" + type + "\",\"rd\":0,\"t\":" + seconds(at) + "}";
+  alarmNoteOf(rec, note, 0.0f, at + 20.0);
+}
+// An unload (handleUnload()): the record takes the level that the tank was emptied to and the
+// event's time, and the handler's own statement gives it the time of that level. Nothing is
+// filed, and a fault stays as it is. `event` is the note's text.
+static void unloadNote(SensorRecord &rec, const std::string &event, float emptiedTo, double arrival) {
+  if (hostNow < arrival) hostNow = arrival;
+  JsonDocument &doc = noteOf(event);
+  double eventEpoch = doc["t"] | 0.0;
+  if (eventEpoch <= 0.0) eventEpoch = arrival;
+  rec.currentValue = emptiedTo;
+  unloadValueTime(&rec, doc);
+  rec.lastUpdateEpoch = eventEpoch;
+}
+// A restart of the server: the registry file keeps a record's level and the time of it, and
+// not its fault. saveSensorRegistry()'s own statement writes the time and loadSensorRegistry()'s
+// reads it, from the file's text. With `olderFile`, the file is one that a version before this
+// field saved: it has the level and the time of the last update ("u"), and no time of the level.
+static void restart(SensorRecord &rec, bool olderFile = false) {
+  JsonDocument file;
+  JsonObject obj = file.to<JsonObject>();
+  obj["u"] = (uint32_t)rec.lastUpdateEpoch;
+  if (!olderFile) savedValueTime(obj, rec);
+  std::string text;
+  serializeJson(file, text);
+  JsonDocument read;
+  const DeserializationError error = deserializeJson(read, text);
+  CHECK(!error);
+  rec.sensorFault[0] = '\0';
+  rec.readingEpoch = -1.0;  // whatever the loader does not write would show
+  loadedValueTime(rec, read.as<JsonObject>());
 }
 
 // The figure on the sensor's card
@@ -917,11 +1028,12 @@ static void theReportedCase() {
   CHECK(!card(rec).has);
 
   // A day after the first reading back, the history brackets the day before: the line
-  // between 32.6 at 23:19 and 32.7 at 01:19, at 00:19:35 (the note's time less a day)
+  // between 32.6 at 23:19 and 32.7 at 01:19, at 00:19 (the reading's time less a day; the
+  // note came 35 seconds after the reading, which moves nothing)
   telemetry(rec, day3 + 19 * MINUTE, 32.1f);
   a = card(rec);
   CHECK(a.has);
-  CHECK_NEAR(a.change, 32.1 - (32.6 + 0.1 * (3635.0 / 7200.0)), 1e-4);
+  CHECK_NEAR(a.change, 32.1 - (32.6 + 0.1 * (3600.0 / 7200.0)), 1e-4);
 
   // The second daily report: 33.3 against the 32.9 of the report a day before. This is the
   // reading whose card showed "+10.3 psi/24h".
@@ -935,8 +1047,8 @@ static void theReportedCase() {
   telemetry(rec, day3 + 18 * HOUR + 19 * MINUTE, 33.7f);
   a = card(rec);
   CHECK(a.has);
-  CHECK_NEAR(a.change, 33.7 - (32.9 - 0.9 * (3635.0 / 7200.0)), 1e-4);
-  CHECK(a.change > 1.2f && a.change < 1.3f);
+  CHECK_NEAR(a.change, 33.7 - (32.9 - 0.9 * (3600.0 / 7200.0)), 1e-4);
+  CHECK_NEAR(a.change, 1.25, 1e-4);
 
   // The reading of a month ago is still in the history, and takes no part
   const SensorHourlyHistory *hist = historyOf(rec);
@@ -1018,19 +1130,23 @@ static void everyHour() {
   const SensorHourlyHistory *hist = historyOf(rec);
   CHECK(hist && hist->snapshotCount == MAX_HOURLY_HISTORY_PER_SENSOR && hist->writeIndex == 30);
 
-  // The same from telemetry notes, whose time is later than the reading's: the line between
-  // the two readings around the note's time less a day
-  reset();
-  SensorRecord &other = newSensor(CLIENT, 2);
-  for (int hour = 0; hour < 5 * 24; ++hour) {
-    telemetry(other, T0 + hour * HOUR, levels[hour], 90.0);
-    const Answer a = card(other);
-    if (hour < 24) {
-      CHECK(!a.has);
-    } else {
-      const double dayAgo = levels[hour - 24] + (levels[hour - 23] - levels[hour - 24]) * (90.0 / 3600.0);
-      CHECK(a.has);
-      CHECK_NEAR(a.change, levels[hour] - dayAgo, 1e-4);
+  // The same from telemetry notes, each of which reaches the server after its reading, by a
+  // minute and a half or by most of an hour: every reading less the one 24 hours before it
+  // all the same. The day is counted back from the reading, not from the note.
+  const double noteAfter[] = {90.0, 10 * MINUTE, 59 * MINUTE};
+  for (double after : noteAfter) {
+    reset();
+    SensorRecord &other = newSensor(CLIENT, 2);
+    for (int hour = 0; hour < 5 * 24; ++hour) {
+      telemetry(other, T0 + hour * HOUR, levels[hour], after);
+      CHECK(other.readingEpoch == T0 + hour * HOUR && other.lastUpdateEpoch == T0 + hour * HOUR + after);
+      const Answer a = card(other);
+      if (hour < 24) {
+        CHECK(!a.has);
+      } else {
+        CHECK(a.has);
+        CHECK(a.change == levels[hour] - levels[hour - 24]);
+      }
     }
   }
 }
@@ -1127,7 +1243,8 @@ static void atRestAndNotFiled() {
   CHECK(a.change == 2.0f);
 }
 
-// A reading that the history does not hold: an alarm note's level, at the note's time
+// A reading that the history does not hold: an alarm note's level, at the time that reading
+// was taken
 static void aReadingThatWasNotFiled() {
   reset();
   SensorRecord &rec = newSensor(CLIENT, 1);
@@ -1139,12 +1256,17 @@ static void aReadingThatWasNotFiled() {
   CHECK(a.has);
   CHECK_NEAR(a.change, 12.0 - (40.0 - 10.0 * (2.0 / 24.0)), 1e-4);
   CHECK(historyOf(rec) && historyOf(rec)->snapshotCount == 2);
+  // ... and the same when the note reaches the server five hours after that reading
+  alarmNote(rec, T0 + DAY + 10 * HOUR, 12.0f, 5 * HOUR);
+  a = card(rec);
+  CHECK(a.has);
+  CHECK_NEAR(a.change, 12.0 - (40.0 - 10.0 * (2.0 / 24.0)), 1e-4);
 
   // An alarm note on the day after a single reading: the reading itself is the one after
   reset();
   SensorRecord &single = newSensor(CLIENT, 1);
   daily(single, T0 + 8 * HOUR, 40.0f);
-  alarmNote(single, T0 + DAY + 14 * HOUR, 10.0f);  // 30 hours later: 34 a day before the note
+  alarmNote(single, T0 + DAY + 14 * HOUR, 10.0f);  // 30 hours later: 34 a day before the reading
   a = card(single);
   CHECK(a.has);
   CHECK_NEAR(a.change, 10.0 - 34.0, 1e-4);
@@ -1226,6 +1348,7 @@ static void aFaultThenADailyReading() {
   daily(rec, T0 + 6 * DAY + 8 * HOUR, 34.9f);
   CHECK_TEXT(rec.sensorFault, "");
   CHECK(rec.currentValue == 34.9f && rec.lastUpdateEpoch == T0 + 6 * DAY + 8 * HOUR);
+  CHECK(rec.readingEpoch == T0 + 6 * DAY + 8 * HOUR);
   a = card(rec);
   CHECK(a.has);
   CHECK_NEAR(a.change, 0.5, 1e-4);
@@ -1314,6 +1437,16 @@ static void aFaultThenADailyReading() {
   a = card(kept);
   CHECK(a.has);
   CHECK(a.change == 0.5f);
+  // ... also where the entry has no time of its own and the record's last update becomes the
+  // report's, a day and a half after the level it keeps: the level's own time stays, and the
+  // day is counted back from there. Counted back from the last update, the figure was the
+  // level against itself.
+  flaggedDaily(kept, T0 + 2 * DAY + 20 * HOUR, "{\"k\":1,\"st\":\"currentLoop\",\"fault\":\"read_fail\",\"ru\":1}");
+  CHECK(kept.currentValue == 33.5f && kept.lastUpdateEpoch == T0 + 2 * DAY + 20 * HOUR);
+  CHECK(kept.readingEpoch == T0 + DAY + 8 * HOUR);
+  a = card(kept);
+  CHECK(a.has);
+  CHECK(a.change == 0.5f);
 }
 
 // A float switch has a state and no level: no figure, whatever its history holds. The cards
@@ -1350,7 +1483,7 @@ static void moreThanTheRingHolds() {
   }
   const SensorHourlyHistory *hist = historyOf(rec);
   CHECK(hist && hist->snapshotCount == MAX_HOURLY_HISTORY_PER_SENSOR);
-  CHECK(hist && hist->snapshots[hist->writeIndex].timestamp > rec.lastUpdateEpoch - DAY);  // its oldest
+  CHECK(hist && hist->snapshots[hist->writeIndex].timestamp > rec.readingEpoch - DAY);  // its oldest
 
   reset();
   SensorRecord &slower = newSensor(CLIENT, 3);
@@ -1360,12 +1493,8 @@ static void moreThanTheRingHolds() {
     telemetry(slower, T0 + i * 20 * MINUTE, levels[i]);
     const Answer a = card(slower);
     CHECK(a.has == (i >= 72));
-    if (a.has && i >= 72) {
-      // The note is 35 seconds after its reading: that far along the line from the reading of
-      // a day before to the next
-      const double dayAgo = levels[i - 72] + (levels[i - 71] - levels[i - 72]) * (35.0 / 1200.0);
-      CHECK_NEAR(a.change, levels[i] - dayAgo, 1e-4);
-    }
+    // The reading of a day before is the ring's oldest but one
+    if (a.has && i >= 72) CHECK(a.change == levels[i] - levels[i - 72]);
   }
 }
 
@@ -1396,18 +1525,20 @@ static void noHistory() {
   CHECK(card(fresh).has);
 
   // Readings without a time of their own are not filed (an old client's): no figure, however
-  // many days of them
+  // many days of them. The record has no time for its level either.
   reset();
   SensorRecord &undated = newSensor(CLIENT, 1);
   for (int day = 0; day < 4; ++day) {
-    hostNow = T0 + day * DAY + 8 * HOUR;
-    undated.currentValue = 40.0f - day;
-    undated.lastUpdateEpoch = hostNow;
-    recordTelemetrySnapshot(undated.clientUid, "Wellsite", undated.sensorIndex, 48.0f, undated.currentValue, 0.0f, 0.0);
+    const double arrival = T0 + day * DAY + 8 * HOUR;
+    telemetryNote(undated, "{\"c\":\"dev:860000000000001\",\"k\":1,\"st\":\"analog\",\"lvl\":40}", 40.0f - day, arrival, true);
+    CHECK(undated.currentValue == 40.0f - day && undated.lastUpdateEpoch == arrival && undated.readingEpoch == 0.0);
     CHECK(!card(undated).has);
   }
   const SensorHourlyHistory *hist = historyOf(undated);
   CHECK(hist && hist->snapshotCount == 0);  // a history that holds nothing
+  // ... nor with a time for the level that no note gave it, while the history holds nothing
+  undated.readingEpoch = undated.lastUpdateEpoch;
+  CHECK(!card(undated).has);
 
   // The server keeps a history for MAX_HISTORY_SENSORS sensors. The next one has none.
   reset();
@@ -1579,6 +1710,507 @@ static void olderFirmwaresHistory() {
   CHECK(a.change == (float)(69 % 5) - (float)(45 % 5));  // hour 69 against hour 45
   hist->legacyCount = 16;  // hours 30 to 45: the reading of a day before is one of them
   CHECK(!card(pruned).has);
+}
+
+// ---------------------------------------------------------------------------------------------
+// The time of the level: which day the figure is of
+// ---------------------------------------------------------------------------------------------
+
+// A note that reaches the server long after its reading was taken: the figure is the reading's,
+// counted back from the time it was taken. Counted back from the note's arrival, as it was, a
+// sensor that rose 6.0 in a day showed 5.25 of it for a note three hours late, 3.0 for one half
+// a day late and nothing for one a day late.
+static void aNoteThatComesLate() {
+  const double lateBy[] = {0.0, 35.0, 10 * MINUTE, HOUR, 3 * HOUR, 12 * HOUR, 23 * HOUR, DAY,
+                           DAY + 1.0, 30 * HOUR, 3 * DAY, 30 * DAY};
+  for (double late : lateBy) {
+    // A telemetry note
+    reset();
+    SensorRecord &rec = newSensor(CLIENT, 1);
+    daily(rec, T0 + 8 * HOUR, 40.0f);
+    telemetry(rec, T0 + DAY + 8 * HOUR, 46.0f, late);
+    CHECK(rec.readingEpoch == T0 + DAY + 8 * HOUR && rec.lastUpdateEpoch == T0 + DAY + 8 * HOUR + late);
+    Answer a = card(rec);
+    CHECK(a.has);
+    CHECK(a.change == 6.0f);
+    // An alarm note, whose reading the history does not hold
+    reset();
+    SensorRecord &alarmed = newSensor(CLIENT, 1);
+    daily(alarmed, T0 + 8 * HOUR, 40.0f);
+    alarmNote(alarmed, T0 + DAY + 8 * HOUR, 46.0f, late);
+    CHECK(alarmed.readingEpoch == T0 + DAY + 8 * HOUR && alarmed.lastUpdateEpoch == T0 + DAY + 8 * HOUR + late);
+    a = card(alarmed);
+    CHECK(a.has);
+    CHECK(a.change == 6.0f);
+    // A daily report, whose reading can be most of a day old when the report is sent
+    reset();
+    SensorRecord &reported = newSensor(CLIENT, 1);
+    daily(reported, T0 + 8 * HOUR, 40.0f);
+    daily(reported, T0 + DAY + 8 * HOUR, 46.0f, late);
+    a = card(reported);
+    CHECK(a.has);
+    CHECK(a.change == 6.0f);
+  }
+
+  // A client that was out of reach for six hours sends the readings of those hours at once,
+  // and the server takes them newest first: each one's figure is its own reading's, against
+  // the reading of 24 hours before it
+  reset();
+  SensorRecord &rec = newSensor(CLIENT, 2);
+  float levels[54];
+  for (int hour = 0; hour < 54; ++hour) levels[hour] = 20.0f + 0.5f * (float)((hour * 37) % 23);
+  for (int hour = 0; hour < 48; ++hour) daily(rec, T0 + hour * HOUR, levels[hour]);
+  for (int hour = 53; hour >= 48; --hour) {
+    telemetry(rec, T0 + hour * HOUR, levels[hour], (54 - hour) * HOUR + 2 * MINUTE);
+    CHECK(rec.lastUpdateEpoch == T0 + 54 * HOUR + 2 * MINUTE);
+    const Answer a = card(rec);
+    CHECK(a.has);
+    CHECK(a.change == levels[hour] - levels[hour - 24]);
+  }
+
+  // A value that the client sends again a day later ("ru": it has read nothing newer). It is
+  // the same reading with the same time, and has the same figure; the history does not file
+  // it a second time. This was the reading that showed no change at all.
+  reset();
+  SensorRecord &again = newSensor(CLIENT, 1);
+  daily(again, T0 + 8 * HOUR, 40.0f);
+  telemetry(again, T0 + DAY + 8 * HOUR, 46.0f);
+  CHECK(card(again).change == 6.0f);
+  telemetryNote(again, levelNote(T0 + DAY + 8 * HOUR, 46.0f, ",\"ru\":1,\"r\":\"sample\""), 46.0f,
+                T0 + 2 * DAY + 8 * HOUR + 35.0, false);
+  CHECK(again.lastUpdateEpoch == T0 + 2 * DAY + 8 * HOUR + 35.0 && again.readingEpoch == T0 + DAY + 8 * HOUR);
+  Answer a = card(again);
+  CHECK(a.has);
+  CHECK(a.change == 6.0f);
+  CHECK(historyOf(again) && historyOf(again)->snapshotCount == 2);
+  // ... and with its sensor failed since ("sf")
+  telemetryNote(again, levelNote(T0 + DAY + 8 * HOUR, 46.0f, ",\"ru\":1,\"sf\":1"), 46.0f, T0 + 3 * DAY, false);
+  a = card(again);
+  CHECK(a.has);
+  CHECK(a.change == 6.0f);
+
+  // The server's clock takes no part: the same figure a month on
+  hostNow += 30 * DAY;
+  a = card(again);
+  CHECK(a.has);
+  CHECK(a.change == 6.0f);
+}
+
+// What a telemetry or an alarm note says of the time of its level: noteValueEpoch(), the
+// sketch's own
+static double valueTime(const std::string &note, bool alarm) {
+  return noteValueEpoch(noteOf(note).as<JsonObjectConst>(), alarm);
+}
+static void whichNoteDatesItsLevel() {
+  reset();
+  const double taken = T0 + DAY + 8 * HOUR;
+  hostNow = taken + 2 * HOUR;
+  const std::string t = ",\"t\":" + seconds(taken);
+
+  // A client whose notes carry the time of their reading (v2.2.16 or later)
+  const char *const exact[] = {"2.2.16", "2.2.17", "2.3.0", "2.3.1", "2.10.0", "3.0.0", "10.0", "2.2.16.1"};
+  for (const char *fv : exact) {
+    const std::string head = std::string("{\"c\":\"") + CLIENT + "\",\"k\":1,\"fv\":\"" + fv + "\"" + t;
+    for (int alarm = 0; alarm < 2; ++alarm) {
+      // Its level, whichever key brings it: also one of 0, one sent again, one of a sensor
+      // that has failed since, and its answer to a request on demand
+      const char *const dated[] = {
+          ",\"lvl\":33.5}",
+          ",\"lvl\":0}",
+          ",\"ma\":14.66}",
+          ",\"ma\":3.8}",
+          ",\"ma\":0}",
+          ",\"sensorMa\":14.66}",
+          ",\"fl\":1}",
+          ",\"fl\":0}",
+          ",\"rm\":1250}",
+          ",\"rm\":0}",
+          ",\"lvl\":33.5,\"ru\":1}",
+          ",\"lvl\":33.5,\"sf\":1}",
+          ",\"lvl\":33.5,\"ru\":1,\"sf\":1}",
+          ",\"lvl\":33.5,\"r\":\"ondemand\"}",
+          ",\"lvl\":33.5,\"ru\":1,\"r\":\"ondemand\"}",
+          ",\"lvl\":33.5,\"fault\":null}",  // no fault
+          ",\"ot\":\"gas\",\"mu\":\"psi\",\"st\":\"currentLoop\",\"pg\":1,\"ma\":14.66,\"vsup\":24.1,\"r\":\"sample\",\"v\":12.4}",
+      };
+      for (const char *rest : dated) CHECK(valueTime(head + rest, alarm != 0) == taken);
+      // A read that failed has no level: the record gets a stand-in for it
+      const char *const faulted[] = {
+          ",\"st\":\"currentLoop\",\"fault\":\"read_fail\",\"ma_raw\":0.02,\"ru\":1}",
+          ",\"fault\":\"read_fail\"}",
+          ",\"fault\":\"\"}",                       // a fault without a name
+          ",\"lvl\":33.5,\"fault\":\"over_range\"}",  // ... also beside a level
+          ",\"ma\":14.66,\"fault\":\"x\"}",
+          ",\"lvl\":33.5,\"fault\":\"\"}",          // ... and without a name beside one: such a
+          ",\"ma\":14.66,\"fault\":\"\"}",           // reading is not filed either
+      };
+      for (const char *rest : faulted) CHECK(valueTime(head + rest, alarm != 0) == 0.0);
+      // A note without a level brings none: the notes that a client sends without a reading,
+      // and what is no level
+      const char *const without[] = {
+          "}",
+          ",\"s\":\"Wellsite\",\"y\":\"clear\",\"rd\":0}",
+          ",\"s\":\"Wellsite\",\"y\":\"sensor-recovered\",\"rd\":0}",
+          ",\"s\":\"Wellsite\",\"y\":\"sensor-fault\",\"rd\":3.2}",
+          ",\"s\":\"Wellsite\",\"y\":\"sensor-stuck\",\"rd\":14.5}",
+          ",\"lvl\":null}",
+          ",\"ma_raw\":14.66}",
+          ",\"vt\":2.5,\"cap\":48,\"th\":40,\"tl\":5,\"ot\":\"tank\",\"st\":\"analog\",\"mu\":\"inches\"}",
+          ",\"pk\":80,\"em\":10}",
+          ",\"level\":33.5,\"Lvl\":33.5,\"LVL\":33.5}",
+      };
+      for (const char *rest : without) CHECK(valueTime(head + rest, alarm != 0) == 0.0);
+    }
+  }
+
+  // An older client's, and one that does not say what it is. Its time dates a level that it
+  // has read and sends for the first time, in a telemetry note that is no answer on demand.
+  const char *const older[] = {"2.2.15", "2.2.9", "2.1.99", "2.0.56", "1.9.0", "0", "abc"};
+  for (int i = 0; i <= (int)(sizeof(older) / sizeof(older[0])) + 1; ++i) {
+    std::string head = std::string("{\"c\":\"") + CLIENT + "\",\"k\":1";
+    if (i < (int)(sizeof(older) / sizeof(older[0]))) {
+      head += std::string(",\"fv\":\"") + older[i] + "\"";
+    } else if (i == (int)(sizeof(older) / sizeof(older[0]))) {
+      head += ",\"fv\":\"\"";
+    }  // and one with no "fv" at all
+    head += t;
+    CHECK(valueTime(head + ",\"lvl\":33.5}", false) == taken);
+    CHECK(valueTime(head + ",\"ma\":14.66,\"r\":\"sample\"}", false) == taken);
+    CHECK(valueTime(head + ",\"lvl\":33.5,\"ru\":0,\"sf\":0}", false) == taken);
+    CHECK(valueTime(head + ",\"lvl\":33.5,\"r\":\"ondemand2\"}", false) == taken);
+    // Flagged, it may be a value that the client has not read since its start, stamped with
+    // the time of sending
+    CHECK(valueTime(head + ",\"lvl\":33.5,\"ru\":1}", false) == 0.0);
+    CHECK(valueTime(head + ",\"lvl\":33.5,\"sf\":1}", false) == 0.0);
+    CHECK(valueTime(head + ",\"lvl\":33.5,\"ru\":2}", false) == 0.0);
+    CHECK(valueTime(head + ",\"lvl\":33.5,\"sf\":2}", false) == 0.0);
+    CHECK(valueTime(head + ",\"lvl\":33.5,\"ru\":1,\"sf\":1}", false) == 0.0);
+    // ... and its answer on demand can be such a value under no flag
+    CHECK(valueTime(head + ",\"lvl\":33.5,\"r\":\"ondemand\"}", false) == 0.0);
+    CHECK(valueTime(head + ",\"lvl\":0,\"r\":\"ondemand\"}", false) == 0.0);
+    // Its alarm note's time can be the time of sending, hours after the reading
+    CHECK(valueTime(head + ",\"lvl\":33.5}", true) == 0.0);
+    CHECK(valueTime(head + ",\"lvl\":33.5,\"y\":\"high\"}", true) == 0.0);
+    CHECK(valueTime(head + ",\"ma\":14.66,\"y\":\"clear\"}", true) == 0.0);
+    // A read that failed and a note without a level, as for any client
+    CHECK(valueTime(head + ",\"lvl\":33.5,\"fault\":\"read_fail\"}", false) == 0.0);
+    CHECK(valueTime(head + "}", false) == 0.0);
+  }
+
+  // A time that is none dates nothing, and a time is kept in whole seconds: what files the
+  // reading in the history says so (warmAcquisitionEpoch()), so the two are one number
+  const std::string head = std::string("{\"c\":\"") + CLIENT + "\",\"k\":1,\"fv\":\"2.3.1\",\"lvl\":33.5";
+  for (int alarm = 0; alarm < 2; ++alarm) {
+    const bool a = alarm != 0;
+    CHECK(valueTime(head + "}", a) == 0.0);  // none: the client has read nothing since its start
+    CHECK(valueTime(head + ",\"t\":0}", a) == 0.0);
+    CHECK(valueTime(head + ",\"t\":null}", a) == 0.0);
+    CHECK(valueTime(head + ",\"t\":\"1797494400\"}", a) == 0.0);
+    CHECK(valueTime(head + ",\"t\":-1797494400}", a) == 0.0);
+    CHECK(valueTime(head + ",\"t\":1577836799}", a) == 0.0);  // before 2020: a clock that was not set
+    CHECK(valueTime(head + ",\"t\":1577836800}", a) == 1577836800.0);
+    CHECK(valueTime(head + ",\"t\":4102444800}", a) == 0.0);  // 2100
+    CHECK(valueTime(head + ",\"t\":1797494400.75}", a) == 1797494400.0);
+    CHECK(valueTime(head + ",\"t\":1797494459.999}", a) == 1797494459.0);
+    // Up to an hour ahead of the server's clock
+    CHECK(valueTime(head + ",\"t\":" + seconds(hostNow + HOUR) + "}", a) == hostNow + HOUR);
+    CHECK(valueTime(head + ",\"t\":" + seconds(hostNow + HOUR + 1) + "}", a) == 0.0);
+    CHECK(valueTime(head + ",\"t\":" + seconds(hostNow - 300 * DAY) + "}", a) == hostNow - 300 * DAY);
+  }
+  // ... which is not asked while it is not set
+  hostNow = 0.0;
+  CHECK(valueTime(head + ",\"t\":" + seconds(T0 + 400 * DAY) + "}", false) == T0 + 400 * DAY);
+  CHECK(valueTime(head + ",\"t\":1577836799}", false) == 0.0);
+}
+
+// The statement of each handler that gives the record the time of the level it takes, and the
+// two of the registry's loader: the sketch's own, each run on a record of which nothing else
+// may change
+static void theHandlersOwnLines() {
+  reset();
+  const double taken = T0 + DAY + 8 * HOUR;
+  hostNow = taken + 2 * HOUR;
+  SensorRecord ones;
+  memset(&ones, 1, sizeof(ones));
+  auto onlyTheTime = [&ones](SensorRecord &rec, double expected) {
+    CHECK(rec.readingEpoch == expected);
+    rec.readingEpoch = ones.readingEpoch;
+    CHECK(memcmp(&rec, &ones, sizeof(rec)) == 0);
+  };
+  const std::string fromOlder = levelNote(taken, 33.5f, "", OLDER_FIRMWARE);
+  SensorRecord rec;
+
+  // handleTelemetry(): a telemetry note's rules. An older client's first sending of a level
+  // tells the two handlers apart.
+  memset(&rec, 1, sizeof(rec));
+  telemetryValueTime(&rec, noteOf(levelNote(taken, 33.5f)));
+  onlyTheTime(rec, taken);
+  telemetryValueTime(&rec, noteOf(fromOlder));
+  onlyTheTime(rec, taken);
+  telemetryValueTime(&rec, noteOf(levelNote(taken, 33.5f, ",\"fault\":\"read_fail\"")));
+  onlyTheTime(rec, 0.0);
+  // handleAlarm(): an alarm note's
+  alarmValueTime(&rec, noteOf(levelNote(taken, 33.5f, ",\"y\":\"low\"")));
+  onlyTheTime(rec, taken);
+  alarmValueTime(&rec, noteOf(fromOlder));
+  onlyTheTime(rec, 0.0);
+
+  // handleDaily(): the entry's own time, in whole seconds, and none without it. The handler
+  // falls back on the report's time for the record's last update, not for this.
+  dailyValueTime(&rec, entryOf("{\"k\":1,\"lvl\":12.5,\"t\":" + seconds(taken) + "}"));
+  onlyTheTime(rec, taken);
+  dailyValueTime(&rec, entryOf("{\"k\":1,\"lvl\":12.5,\"t\":" + seconds(taken + 0.5) + "}"));
+  onlyTheTime(rec, taken);
+  dailyValueTime(&rec, entryOf("{\"k\":1,\"lvl\":12.5}"));
+  onlyTheTime(rec, 0.0);
+  dailyValueTime(&rec, entryOf("{\"k\":1,\"lvl\":12.5,\"t\":0}"));
+  onlyTheTime(rec, 0.0);
+  dailyValueTime(&rec, entryOf("{\"k\":1,\"lvl\":12.5,\"t\":1577836799}"));
+  onlyTheTime(rec, 0.0);
+  dailyValueTime(&rec, entryOf("{\"k\":1,\"lvl\":12.5,\"t\":" + seconds(hostNow + HOUR) + "}"));
+  onlyTheTime(rec, hostNow + HOUR);
+  dailyValueTime(&rec, entryOf("{\"k\":1,\"lvl\":12.5,\"t\":" + seconds(hostNow + HOUR + 1) + "}"));
+  onlyTheTime(rec, 0.0);  // more than an hour ahead of the server's clock
+  // A flagged entry of a level that the handler takes (not a current loop's): its time is
+  // the time of the reading that it sends again, from any client
+  dailyValueTime(&rec, entryOf("{\"k\":1,\"lvl\":12.5,\"ru\":1,\"sf\":1,\"t\":" + seconds(taken) + "}"));
+  onlyTheTime(rec, taken);
+
+  // handleUnload(): the event's time, not its peak's, and none without it
+  const std::string unloadHead = std::string("{\"c\":\"") + CLIENT + "\",\"s\":\"Wellsite\",\"k\":1,\"pk\":80,\"em\":10,\"pt\":" +
+                                 seconds(taken - 5 * HOUR);
+  unloadValueTime(&rec, noteOf(unloadHead + ",\"t\":" + seconds(taken) + "}"));
+  onlyTheTime(rec, taken);
+  unloadValueTime(&rec, noteOf(unloadHead + "}"));
+  onlyTheTime(rec, 0.0);
+  unloadValueTime(&rec, noteOf(unloadHead + ",\"t\":" + seconds(hostNow + 2 * HOUR) + "}"));
+  onlyTheTime(rec, 0.0);
+
+  // loadSensorRegistry(): what the file has under "re", for a record and for one that the
+  // file holds twice. A file of a version before this field has none, and the time of the
+  // record's last update ("u") does not stand in for it. The server's clock is not asked: at
+  // a start it may not be set.
+  struct Loaded {
+    const char *file;
+    double expected;
+  };
+  const Loaded loaded[] = {
+      {"{\"l\":33.5,\"u\":1797494435,\"re\":1797494400}", 1797494400.0},
+      {"{\"l\":33.5,\"u\":1797494435}", 0.0},
+      {"{\"l\":33.5,\"u\":1797494435,\"re\":0}", 0.0},
+      {"{\"l\":33.5,\"u\":1797494435,\"re\":null}", 0.0},
+      {"{\"l\":33.5,\"u\":1797494435,\"re\":\"1797494400\"}", 0.0},
+      {"{\"l\":33.5,\"u\":1797494435,\"re\":-1797494400}", 0.0},
+      {"{\"l\":33.5,\"u\":1797494435,\"re\":1577836799}", 0.0},
+      {"{\"l\":33.5,\"u\":1797494435,\"re\":1577836800}", 1577836800.0},
+      {"{\"l\":33.5,\"u\":1797494435,\"re\":4102444799}", 4102444799.0},
+      {"{\"l\":33.5,\"u\":1797494435,\"re\":4102444800}", 0.0},
+      {"{\"l\":33.5,\"u\":1797494435,\"re\":1e30}", 0.0},
+      {"{\"l\":33.5,\"u\":1797494435,\"re\":1797494400.9}", 1797494400.0},
+      {"{\"l\":33.5,\"u\":1797494435,\"re\":1900000000}", 1900000000.0},  // years ahead of the clock
+  };
+  for (const Loaded &one : loaded) {
+    loadedValueTime(rec, entryOf(one.file));
+    onlyTheTime(rec, one.expected);
+    loadedAgainValueTime(&rec, entryOf(one.file));
+    onlyTheTime(rec, one.expected);
+  }
+
+  // saveSensorRegistry(): the time in whole seconds, as a number that reads back as it was
+  // (written as it is, a time that a float holds exactly would lose its last digits), and no
+  // key for a level without a time
+  const double times[] = {T0, T0 + 8 * HOUR, T0 + DAY + 8 * HOUR, T0 + 1.0, T0 + 12345.0, 1577836800.0, 4102444799.0};
+  for (double time : times) {
+    memset(&rec, 0, sizeof(rec));
+    rec.readingEpoch = time;
+    JsonDocument file;
+    savedValueTime(file.to<JsonObject>(), rec);
+    std::string text;
+    serializeJson(file, text);
+    CHECK_TEXT(text, "{\"re\":" + seconds(time) + "}");
+    JsonDocument read;
+    CHECK(!deserializeJson(read, text));
+    rec.readingEpoch = 0.0;
+    loadedValueTime(rec, read.as<JsonObject>());
+    CHECK(rec.readingEpoch == time);
+  }
+  memset(&rec, 0, sizeof(rec));
+  JsonDocument none;
+  savedValueTime(none.to<JsonObject>(), rec);
+  std::string text;
+  serializeJson(none, text);
+  CHECK_TEXT(text, "{}");
+}
+
+// A level that no note dates has no figure, whatever the history holds: the card showed one
+// for each of these, counted back from the time at which the note came.
+static void aLevelThatNoNoteDates() {
+  // What every case begins with: two daily readings a day apart, and a figure
+  auto twoDays = []() -> SensorRecord & {
+    reset();
+    SensorRecord &rec = newSensor(CLIENT, 1);
+    daily(rec, T0 + 8 * HOUR, 33.0f);
+    daily(rec, T0 + DAY + 8 * HOUR, 33.5f);
+    const Answer a = card(rec);
+    CHECK(a.has && a.change == 0.5f);
+    return rec;
+  };
+  // ... and what it ends with: the sensor's next reading has its figure again
+  auto nextReading = [](SensorRecord &rec) {
+    daily(rec, T0 + 2 * DAY + 8 * HOUR, 34.5f);
+    const Answer a = card(rec);
+    CHECK(a.has);
+    CHECK(a.change == 1.0f);
+  };
+  const double at = T0 + DAY + 14 * HOUR;
+
+  // An alarm note without a reading: the clear that a client sends when a new configuration
+  // ends a latched alarm, and the notes about a sensor's own state. The record's level becomes
+  // the 0 that the server reads from a note without one, and the card showed the whole level
+  // as the day's fall ("-33.4").
+  const char *const bare[] = {"clear", "sensor-recovered", "sensor-fault", "sensor-stuck"};
+  for (const char *type : bare) {
+    SensorRecord &rec = twoDays();
+    alarmWithoutAReading(rec, at, type);
+    CHECK(rec.currentValue == 0.0f && rec.readingEpoch == 0.0 && rec.lastUpdateEpoch == at + 20.0);
+    CHECK(!card(rec).has);
+    nextReading(rec);
+  }
+
+  // A read that failed, after a restart. The fault is not saved, so the cards show its
+  // stand-in as a level again; the stand-in has no time, and that is saved.
+  {
+    SensorRecord &rec = twoDays();
+    faultedTelemetry(rec, at, "read_fail");
+    CHECK(!card(rec).has);
+    restart(rec);
+    CHECK_TEXT(rec.sensorFault, "");
+    CHECK(rec.currentValue == 0.0f && rec.readingEpoch == 0.0);
+    CHECK(!card(rec).has);
+    nextReading(rec);
+  }
+
+  // An older client's value that it sends again or sends on demand, which it may not have read
+  // since its start, and its alarm note. Its first sending of a reading has a figure.
+  {
+    SensorRecord &rec = twoDays();
+    telemetryNote(rec, levelNote(at, 33.7f, ",\"ru\":1", OLDER_FIRMWARE), 33.7f, at + 35.0, false);
+    CHECK(rec.currentValue == 33.7f && rec.readingEpoch == 0.0);
+    CHECK(!card(rec).has);
+    telemetryNote(rec, levelNote(at, 33.7f, ",\"sf\":1", OLDER_FIRMWARE), 33.7f, at + 35.0, false);
+    CHECK(!card(rec).has);
+    telemetryNote(rec, levelNote(at, 0.0f, ",\"r\":\"ondemand\"", OLDER_FIRMWARE), 0.0f, at + 35.0, false);
+    CHECK(!card(rec).has);
+    alarmNoteOf(rec, levelNote(at, 33.7f, ",\"y\":\"high\"", OLDER_FIRMWARE), 33.7f, at + 35.0);
+    CHECK(rec.readingEpoch == 0.0);
+    CHECK(!card(rec).has);
+    telemetryNote(rec, levelNote(at, 33.7f, ",\"r\":\"sample\"", OLDER_FIRMWARE), 33.7f, at + 35.0, true);
+    CHECK(rec.readingEpoch == at);
+    const Answer a = card(rec);
+    CHECK(a.has);
+    CHECK_NEAR(a.change, 33.7 - (33.0 + 0.5 * (6.0 / 24.0)), 1e-4);
+    nextReading(rec);
+  }
+
+  // A client's answer on demand before it has read anything since its start: a level and no
+  // time
+  {
+    SensorRecord &rec = twoDays();
+    const std::string note = std::string("{\"c\":\"") + CLIENT + "\",\"k\":1,\"fv\":\"" + CLIENT_FIRMWARE +
+                             "\",\"st\":\"analog\",\"lvl\":0,\"r\":\"ondemand\"}";
+    telemetryNote(rec, note, 0.0f, at, false);
+    CHECK(rec.currentValue == 0.0f && rec.readingEpoch == 0.0);
+    CHECK(!card(rec).has);
+    nextReading(rec);
+  }
+
+  // A reading whose time is none: taken before the client's clock was set
+  {
+    SensorRecord &rec = twoDays();
+    telemetryNote(rec, levelNote(86400.0 * 3, 33.7f), 33.7f, at, true);
+    CHECK(rec.readingEpoch == 0.0);
+    CHECK(!card(rec).has);
+    CHECK(historyOf(rec) && historyOf(rec)->snapshotCount == 2);  // nor is it filed
+    nextReading(rec);
+  }
+
+  // A daily report's entry without a time of its own. The record's last update is then the
+  // report's time; the level has none.
+  {
+    SensorRecord &rec = twoDays();
+    dailyEntry(rec, "{\"k\":1,\"st\":\"analog\",\"lvl\":33.9}", T0 + 2 * DAY + 8 * HOUR, 33.9f, 0.0);
+    CHECK(rec.currentValue == 33.9f && rec.lastUpdateEpoch == T0 + 2 * DAY + 8 * HOUR && rec.readingEpoch == 0.0);
+    CHECK(!card(rec).has);
+    // ... and is not filed. The next reading, an hour later: the 33.5 of 08:00 the day before
+    // rising to this 34.0 over 25 hours, an hour of them by 09:00
+    CHECK(historyOf(rec) && historyOf(rec)->snapshotCount == 2);
+    daily(rec, T0 + 2 * DAY + 9 * HOUR, 34.0f);
+    const Answer a = card(rec);
+    CHECK(a.has);
+    CHECK_NEAR(a.change, 34.0 - (33.5 + 0.5 * (1.0 / 25.0)), 1e-4);
+  }
+}
+
+// The level and its time through a restart of the server, and after an update from a version
+// that did not save the time
+static void throughARestart() {
+  reset();
+  SensorRecord &rec = newSensor(CLIENT, 1);
+  daily(rec, T0 + 8 * HOUR, 33.0f);
+  telemetry(rec, T0 + DAY + 8 * HOUR, 33.5f, 3 * HOUR);
+  Answer a = card(rec);
+  CHECK(a.has && a.change == 0.5f);
+  restart(rec);
+  CHECK(rec.readingEpoch == T0 + DAY + 8 * HOUR);
+  a = card(rec);
+  CHECK(a.has);
+  CHECK(a.change == 0.5f);
+  // ... and through a second one
+  restart(rec);
+  a = card(rec);
+  CHECK(a.has);
+  CHECK(a.change == 0.5f);
+
+  // The first start after the update: the file has the level and the time of the record's
+  // last update, which is not the time of the level (here three hours after it). No figure,
+  // until the sensor's next note brings a level with its time: the history is all there.
+  restart(rec, true);
+  CHECK(rec.readingEpoch == 0.0 && rec.currentValue == 33.5f);
+  CHECK(rec.lastUpdateEpoch == T0 + DAY + 11 * HOUR);
+  CHECK(!card(rec).has);
+  telemetry(rec, T0 + DAY + 20 * HOUR, 33.9f);
+  a = card(rec);
+  CHECK(a.has);
+  CHECK_NEAR(a.change, 33.9 - (33.0 + 0.5 * (12.0 / 24.0)), 1e-4);
+  // ... or its next daily report
+  restart(rec, true);
+  CHECK(!card(rec).has);
+  daily(rec, T0 + 2 * DAY + 8 * HOUR, 34.5f);
+  a = card(rec);
+  CHECK(a.has);
+  CHECK(a.change == 1.0f);
+}
+
+// An unload: the level that the tank was emptied to, at the event's time
+static void anUnload() {
+  reset();
+  SensorRecord &rec = newSensor(CLIENT, 1);
+  daily(rec, T0 + 8 * HOUR, 80.0f);
+  daily(rec, T0 + DAY + 8 * HOUR, 81.0f);
+  const double emptied = T0 + DAY + 14 * HOUR;
+  const std::string head = std::string("{\"c\":\"") + CLIENT + "\",\"s\":\"Wellsite\",\"k\":1,\"pk\":81.2,\"em\":10,\"pt\":" +
+                           seconds(emptied - HOUR);
+  // 80 rising to 81 over the day before, 80.25 by 14:00
+  unloadNote(rec, head + ",\"t\":" + seconds(emptied) + "}", 10.0f, emptied + 50.0);
+  CHECK(rec.readingEpoch == emptied && rec.lastUpdateEpoch == emptied);
+  Answer a = card(rec);
+  CHECK(a.has);
+  CHECK_NEAR(a.change, 10.0 - 80.25, 1e-4);
+  // An event without a time: the handler takes the note's arrival for the record's last
+  // update, and the level has no time
+  unloadNote(rec, head + "}", 10.0f, emptied + 4 * HOUR);
+  CHECK(rec.readingEpoch == 0.0 && rec.lastUpdateEpoch == emptied + 4 * HOUR);
+  CHECK(!card(rec).has);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1873,6 +2505,12 @@ int main() {
     {"whose history", whoseHistory},
     {"a ring that was packed", aRingThatWasPacked},
     {"older firmware's history", olderFirmwaresHistory},
+    {"a note that comes late", aNoteThatComesLate},
+    {"which note dates its level", whichNoteDatesItsLevel},
+    {"the handlers' own lines", theHandlersOwnLines},
+    {"a level that no note dates", aLevelThatNoNoteDates},
+    {"through a restart", throughARestart},
+    {"an unload", anUnload},
     {"the cards' data", theCardsData},
     {"the History page's data", theHistoryPagesData},
   };
