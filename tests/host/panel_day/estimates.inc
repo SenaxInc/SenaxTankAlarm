@@ -2184,12 +2184,15 @@ static void testEstimateSaveDue() {
 }
 
 // The file at its widest by its format: 20 clients (the server's MAX_CLIENT_METADATA) at every
-// field's most, with ids of 19 characters as a Notecard's are, fits the 2,046 bytes that both
-// restore paths take today. With ids of 20 characters it still does; with 21 it does not. The
-// server's own lines are 2 bytes shorter at their widest, as it holds no Voc over VOLTS_MAX (a
-// line with one is not read, readEstimateLine()), so the bound is on the safe side.
+// field's most. With ids of 19 characters, as a Notecard's are, it has 2,023 bytes, and with ids
+// as long as the server holds (CLIENT_ID_MAX) 2,583: a restore takes a file of up to 24,576 bytes
+// (the server sketch's FTP_MAX_FILE_BYTES), as large as a backup uploads. (The restore's own
+// buffer used to take 2,046 bytes, less than the file has with ids of 21 characters.) The server's
+// own lines are 2 bytes shorter at their widest, as it holds no Voc over VOLTS_MAX (a line with
+// one is not read, readEstimateLine()), so the bound is on the safe side.
 static void testEstimateFileBound() {
-  const size_t kRestoreTakes = 2046;
+  const size_t kRestoreTakes = 24576;
+  const size_t kRestoreTook = 2046;
   const Estimate widest = estimateOf(3999999999UL, 65535, 65535, 255, 255, 255, 255, 65535, 65535, PANELS_MAX,
                                      ENTERED_WATTS | ENTERED_VOC, 24, 1);
   const size_t kLengths[] = {19, 20, 21};
@@ -2203,9 +2206,12 @@ static void testEstimateFileBound() {
       length += writeEstimateLine(uid, widest, text + length, sizeof(text) - length);
     }
     CHECK(length == kFile[k] && strlen(text) == length);
-    CHECK((length <= kRestoreTakes) == (kLengths[k] <= 20));
+    CHECK(length <= kRestoreTakes);
+    CHECK((length <= kRestoreTook) == (kLengths[k] <= 20));
     CHECK(ESTIMATE_HEAD_MAX + 20U * (ESTIMATE_LINE_FIXED + kLengths[k]) == kFile[k]);
   }
+  CHECK(ESTIMATE_HEAD_MAX + 20U * (ESTIMATE_LINE_FIXED + CLIENT_ID_MAX) == 2583U);
+  CHECK(ESTIMATE_HEAD_MAX + 20U * (ESTIMATE_LINE_FIXED + CLIENT_ID_MAX) <= kRestoreTakes);
 }
 
 // ---------------------------------------------------------------------------------------------
