@@ -278,7 +278,8 @@
 // On a server that does not rename onto a file that is there, the file of the last upload has
 // its name with this at its end for the time of two commands, while the new one takes the name
 // (ftpPutUploadInPlace()). A file left under such a name is the older copy: nothing reads it,
-// and the next upload of the file removes it. No longer than the suffix above.
+// and an upload of the file that has to move the old file aside removes it first. No longer
+// than the suffix above.
 #ifndef FTP_UPLOAD_PREV_SUFFIX
 #define FTP_UPLOAD_PREV_SUFFIX ".prev"
 #endif
@@ -8173,7 +8174,8 @@ static bool ftpPutUploadInPlace(FtpSession &session, bool useFtps, const char *r
     // which is removed for one more try. Only while the name holds a file, though: after an
     // upload that lost its connection between the two renames, the side name has the one copy of
     // the old file. A server that tells sizes is asked. One that does not is taken to have
-    // refused the first rename for the file that has the name.
+    // refused the first rename for the file that has the name. (Either way the server holds all
+    // of the new file under ".part" by now.)
     bool nameHeld = true;
     if (said == FTP_SIZE_KNOWN) {
       size_t unused = 0;
