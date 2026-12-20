@@ -8228,10 +8228,11 @@ static bool ftpPutUploadInPlace(FtpSession &session, bool useFtps, const char *r
 // Until the last step has worked, the file that was there before keeps the name.
 //
 // An upload that was cut leaves its part on the server, and most servers let the next upload
-// write over it. One that lets no file be written over (ProFTPD as it is installed:
-// "AllowOverwrite off") refuses the STOR for as long as that part is there, backup after backup.
-// So where the server did not take the upload and the session goes on, the part is removed, and
-// if there was one to remove, the upload is tried once more.
+// write over it. One that lets no file be written over (ProFTPD with "AllowOverwrite off", which
+// is what it does where its configuration does not say "on") refuses the STOR for as long as
+// that part is there, backup after backup. So where the server did not take the upload and the
+// session goes on, the part is removed, and if there was one to remove, the upload is tried once
+// more.
 static bool ftpUploadFile(FtpSession &session, bool useFtps, const char *remotePath, const uint8_t *data, size_t len,
                           char *error, size_t errorSize) {
   char partPath[FTP_REMOTE_PATH_MAX + 1];

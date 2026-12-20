@@ -98,8 +98,9 @@ What the lifted code talks to is in the test:
 The upload test runs `ftpUploadFile()` over both ways, against each of the 32 kinds of server, with
 and without an old file under the name, and with and without what earlier uploads left under the
 two other names, with each reply lost in each of the four ways, each transfer cut, each data
-connection, each `STOR` and the renames onto the name refused. (A leftover that changes nothing of
-what is sent is run once, without the faults.) After every run it checks what the name holds: on
+connection, each `STOR` and the renames onto the name refused, and with each reply lost again
+while a rename onto the name is refused. (A leftover that changes nothing of what is sent is run
+once, without the faults.) After every run it checks what the name holds: on
 success the new file, all of it; on failure what it held, or the new file, or, between the two
 renames on a server that does not rename onto a file, nothing, with the old file under `.prev` and
 all of the new one under `.part`. It checks that the file under the name was never asked to be
@@ -107,8 +108,10 @@ deleted, that it was moved aside only after the server had refused the rename an
 all of the new file, that an older `.prev` copy was removed only while the name held a file, that
 nothing but the rename touched the name on a server that renames, that the session is open and in
 step or ended, and that a lost reply was waited for once. Whether an upload ends well when nothing
-is lost is compared with the test's own account of what each kind of server lets be done. The
-download test runs `ftpDownloadFile()` over both
+is lost is compared with the test's own account of what each kind of server lets be done. One more
+test sends every command of an upload and of a download with the longest path it can have, and
+compares what the server was sent line by line: a path that is cut on its way is the name of
+another file. The download test runs `ftpDownloadFile()` over both
 ways against a server that tells sizes and one that does not: each reply lost in each way, the
 transfer cut after a part (with the server saying 226, 426, or nothing more), no such file, no data
 connection, and files around the end of the room that was given. After every run it checks that

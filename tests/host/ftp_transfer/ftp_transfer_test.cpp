@@ -471,7 +471,7 @@ struct FakeFtpServer {
       const bool ofPart = !watch.empty() && from == watch + ".part";
       if (ontoName && refusesRntoNameNo.count(++rntosOntoName)) {
         if (ofPart) renameRefused = true;
-        return "550 Rename failed";
+        return "550 Rename failed (" + std::to_string(rntosOntoName) + ")";  // which one, for the error's text
       }
       if (files.count(arg) && !renamesOntoFile) {
         if (ontoName && ofPart) renameRefused = true;
@@ -1542,6 +1542,10 @@ static void testPartPath() {
   CHECK(!ftpUploadPartPath(tooLong.c_str(), out, sizeof(out)));
   char small[12];
   CHECK(!ftpUploadPartPath("/a/b.json", small, sizeof(small)));  // 14 characters and the 0 do not fit 12
+  char room[32];
+  memset(room, '#', sizeof(room));
+  CHECK(!ftpUploadPartPath("/a/b.json", room, 14) && room[0] == '#');  // nor 14: the 0 needs the 15th
+  CHECK(ftpUploadPartPath("/a/b.json", room, 15) && strcmp(room, "/a/b.json.part") == 0 && room[15] == '#');
   char roomy[FTP_REMOTE_PATH_MAX + 16];
   CHECK(ftpUploadPartPath(longest.c_str(), roomy, sizeof(roomy)));
   CHECK(!ftpUploadPartPath(tooLong.c_str(), roomy, sizeof(roomy)));  // the limit is the command's, not the room's
@@ -1581,6 +1585,12 @@ static void testWholeJson() {
   // Blanks around it, as a file may have.
   const std::string spaced = " \r\n\t" + object + "\n";
   CHECK(ftpIsWholeJson(spaced.data(), spaced.size()));
+  // Bytes over 0x7F are a text's own (a site's name in UTF-8), and no end of what is read.
+  const std::string accents = "{\"site\":\"M\xc3\xbcller Hof \xe2\x84\x96 3\",\"raw\":\"\xff\x80\"}";
+  CHECK(ftpIsWholeJson(accents.data(), accents.size()));
+  for (size_t cut = 0; cut < accents.size(); ++cut) {
+    CHECK(!ftpIsWholeJson(accents.data(), cut));
+  }
   // Not a file of the backup: a bare value, a text, nothing.
   CHECK(!ftpIsWholeJson("", 0));
   CHECK(!ftpIsWholeJson("   ", 3));
@@ -2090,8 +2100,8 @@ static void testUploadStories() {
     CHECK(seen.ok && seen.story == stored + "RNFR P 350|RNTO N 250");
     CHECK(server.files.size() == 2 && server.files[kPrev] == kLeftPrev);
 
-    // A server that takes no file over one that is there, by STOR or by rename (ProFTPD as it is
-    // installed): the same renames as on Windows.
+    // A server that takes no file over one that is there, by STOR or by rename (ProFTPD with
+    // "AllowOverwrite off"): the same renames as on Windows.
     seen = runUpload(plainUploadRun(useFtps, SIZE | RENAME | DELETE | STRICT, true));
     CHECK(seen.ok && seen.story == stored + swapped);
     CHECK(server.files.size() == 1);
@@ -2139,7 +2149,9 @@ static void testUploadStories() {
     seen = runUpload(run);
     CHECK(!seen.ok && seen.story == stored + "RNFR P 350|RNTO N 550|RNFR N 350|RNTO V 250|RNFR P 350|RNTO N 550|"
                                              "RNFR V 350|RNTO N 550");
-    CHECK(seen.error.find("Rename failed") != std::string::npos);
+    // (The words are those for the new file's rename, the second onto the name: they tell why the
+    // upload did not end well. The old file's way back, the third, is what was tried after.)
+    CHECK(seen.error.find("Rename failed (2)") != std::string::npos);
     CHECK(server.files.size() == 2 && server.files[kPrev] == kOld && server.files[kPart] == kNew);
     // The next upload finds the name free, and the old file stays where it is.
     {
@@ -2159,10 +2171,29 @@ static void testUploadStories() {
 // Every reply lost in each of four ways, every transfer cut, every data connection, every STOR
 // and the renames onto the name refused: for both ways to the server, the 32 kinds of server,
 // with and without an old file, and with what earlier uploads left under the two other names.
+// Each reply of an upload lost in each of the four ways. whole is the same upload with nothing
+// lost.
+static void loseEachReply(const UploadRun &base, const UploadSeen &whole) {
+  // The last reply lost: where it is the reply to the clearing away of a file that is no longer
+  // needed, the upload has ended well all the same. Any other lost reply fails it.
+  const bool endsWithClearing = whole.ok && whole.story.rfind("|DELE ") != std::string::npos &&
+                                whole.story.rfind("|DELE ") > whole.story.rfind("|RN") &&
+                                whole.story.rfind("|DELE ") > whole.story.rfind("|SIZE ");
+  for (int step = 1; step <= whole.steps; ++step) {
+    for (int f = DROP_BEFORE; f <= LATE; ++f) {
+      UploadRun run = base;
+      run.faultStep = step;
+      run.fault = (Fault)f;
+      const UploadSeen seen = runUpload(run);
+      CHECK(seen.ok == (endsWithClearing && step == whole.steps));
+    }
+  }
+}
+
 static void testUploadFaults() {
   const size_t keeps[] = {0, 1, kNew.size() / 2, kNew.size() - 1};
   const int rntoMasks[] = {1, 2, 3, 6, 7};
-  unsigned bases = 0;
+  unsigned bases = 0, refusedStories = 0;
   for (int ftps = 0; ftps < 2; ++ftps) {
     const bool useFtps = ftps != 0;
     for (int kind = 0; kind < SERVER_KINDS; ++kind) {
@@ -2173,84 +2204,80 @@ static void testUploadFaults() {
         const UploadSeen whole = runUpload(base);
         CHECK(whole.ok == expectUploadOk(base));
         CHECK(whole.steps >= 3);
-        for (size_t m = 0; m < sizeof(rntoMasks) / sizeof(rntoMasks[0]); ++m) {
-          UploadRun run = base;
-          run.refuseRntoMask = rntoMasks[m];
-          const UploadSeen seen = runUpload(run);
-          CHECK(seen.ok == expectUploadOk(run));
-        }
         // What an earlier upload left changes nothing of an upload that sends the same commands
         // without it: such a one is gone through once.
-        if (!told.insert((old ? "old:" : "new:") + whole.story).second) {
-          continue;
-        }
-        ++bases;
-        // The last reply lost: where it is the reply to the clearing away of a file that is no
-        // longer needed, the upload has ended well all the same. Any other lost reply fails it.
-        const bool endsWithClearing = whole.ok && whole.story.rfind("|DELE ") != std::string::npos &&
-                                      whole.story.rfind("|DELE ") > whole.story.rfind("|RN") &&
-                                      whole.story.rfind("|DELE ") > whole.story.rfind("|SIZE ");
-        for (int step = 1; step <= whole.steps; ++step) {
-          for (int f = DROP_BEFORE; f <= LATE; ++f) {
-            UploadRun run = base;
-            run.faultStep = step;
-            run.fault = (Fault)f;
-            const UploadSeen seen = runUpload(run);
-            CHECK(seen.ok == (endsWithClearing && step == whole.steps));
-          }
-        }
-        for (int transfer = 1; transfer <= whole.transfers; ++transfer) {
-          for (size_t k = 0; k < sizeof(keeps) / sizeof(keeps[0]); ++k) {
-            for (int reply = 0; reply < 2; ++reply) {
-              for (int shortWrite = 0; shortWrite < 2; ++shortWrite) {
-                UploadRun run = base;
-                run.cutTransfer = transfer;
-                run.cutKeeps = keeps[k];
-                run.cutReply = reply ? 426 : 226;
-                run.cutShortWrite = shortWrite != 0;
-                const UploadSeen seen = runUpload(run);
-                // The first try of the ".part" name, and its write came short: where the server
-                // deletes, what it holds is removed and the upload is made once more.
-                const bool madeAgain = run.cutShortWrite && transfer == 1 && (kind & DELETE) &&
-                                       !startsWith(whole.story, "PASV 227|STOR P 550");
-                if (madeAgain) {
-                  CHECK(seen.ok == whole.ok);
-                  CHECK(seen.transfers == whole.transfers + 1);
-                } else if (run.cutReply == 426 || run.cutShortWrite || (kind & SIZE)) {
-                  // A cut that the server or the write told of fails the upload, and so does one
-                  // that only the server's size tells.
-                  CHECK(!seen.ok);
-                }
-                if (transfer == 1 && (kind & SIZE) && run.cutReply == 226 && !run.cutShortWrite) {
-                  char want[96];
-                  snprintf(want, sizeof(want), "Upload incomplete: the server holds %lu of %lu bytes",
-                           (unsigned long)run.cutKeeps, (unsigned long)kNew.size());
-                  CHECK(seen.error == want);
+        const std::string start = old ? "old:" : "new:";
+        if (told.insert(start + whole.story).second) {
+          ++bases;
+          loseEachReply(base, whole);
+          for (int transfer = 1; transfer <= whole.transfers; ++transfer) {
+            for (size_t k = 0; k < sizeof(keeps) / sizeof(keeps[0]); ++k) {
+              for (int reply = 0; reply < 2; ++reply) {
+                for (int shortWrite = 0; shortWrite < 2; ++shortWrite) {
+                  UploadRun run = base;
+                  run.cutTransfer = transfer;
+                  run.cutKeeps = keeps[k];
+                  run.cutReply = reply ? 426 : 226;
+                  run.cutShortWrite = shortWrite != 0;
+                  const UploadSeen seen = runUpload(run);
+                  // The first try of the ".part" name, and its write came short: where the server
+                  // deletes, what it holds is removed and the upload is made once more.
+                  const bool madeAgain = run.cutShortWrite && transfer == 1 && (kind & DELETE) &&
+                                         !startsWith(whole.story, "PASV 227|STOR P 550");
+                  if (madeAgain) {
+                    CHECK(seen.ok == whole.ok);
+                    CHECK(seen.transfers == whole.transfers + 1);
+                  } else if (run.cutReply == 426 || run.cutShortWrite || (kind & SIZE)) {
+                    // A cut that the server or the write told of fails the upload, and so does one
+                    // that only the server's size tells.
+                    CHECK(!seen.ok);
+                  }
+                  if (transfer == 1 && (kind & SIZE) && run.cutReply == 226 && !run.cutShortWrite) {
+                    char want[96];
+                    snprintf(want, sizeof(want), "Upload incomplete: the server holds %lu of %lu bytes",
+                             (unsigned long)run.cutKeeps, (unsigned long)kNew.size());
+                    CHECK(seen.error == want);
+                  }
                 }
               }
             }
           }
+          for (int connect = 1; connect <= whole.dataConnects; ++connect) {
+            UploadRun run = base;
+            run.refuseDataConnectNo = connect;
+            const UploadSeen seen = runUpload(run);
+            CHECK(!seen.ok);
+          }
+          for (int refused = 1; refused <= 2; ++refused) {
+            UploadRun run = base;
+            run.refuseStorOf = refused;
+            const UploadSeen seen = runUpload(run);
+            if (refused == 1) {
+              // PASV, the refusal and the DELE of what may be in the way. Where there was
+              // something and it could be removed, PASV and the refusal once more, and no third
+              // time.
+              CHECK(!seen.ok && seen.steps == ((part && (kind & DELETE)) ? 5 : 3));
+            }
+          }
         }
-        for (int connect = 1; connect <= whole.dataConnects; ++connect) {
-          UploadRun run = base;
-          run.refuseDataConnectNo = connect;
-          const UploadSeen seen = runUpload(run);
-          CHECK(!seen.ok);
-        }
-        for (int refused = 1; refused <= 2; ++refused) {
-          UploadRun run = base;
-          run.refuseStorOf = refused;
-          const UploadSeen seen = runUpload(run);
-          if (refused == 1) {
-            // PASV, the refusal and the DELE of what may be in the way. Where there was something
-            // and it could be removed, PASV and the refusal once more, and no third time.
-            CHECK(!seen.ok && seen.steps == ((part && (kind & DELETE)) ? 5 : 3));
+        // The renames onto the name refused in turn (a file in use, on Windows): the old file's
+        // way aside, the new file's rename with the name free, the old file's way back. And each
+        // reply of such an upload lost, where its commands are not those of one gone through.
+        for (size_t m = 0; m < sizeof(rntoMasks) / sizeof(rntoMasks[0]); ++m) {
+          UploadRun refusing = base;
+          refusing.refuseRntoMask = rntoMasks[m];
+          const UploadSeen refused = runUpload(refusing);
+          CHECK(refused.ok == expectUploadOk(refusing));
+          if (told.insert(start + refused.story).second) {
+            ++refusedStories;
+            loseEachReply(refusing, refused);
           }
         }
       }
     }
   }
   CHECK(bases >= 2 * 100);  // (the stories that differ, of 2 x 32 x 8)
+  CHECK(refusedStories >= 2 * 80);  // (and those that a refused rename adds)
 }
 
 // A name too long for a command is refused before anything is sent, and the longest one works.
@@ -2274,8 +2301,12 @@ static void testUploadPathLimit() {
     CHECK(strcmp(err, "Remote path too long") == 0 && server.log.empty() && server.files.size() == 1);
     CHECK(!ftpPutUploadInPlace(session, useFtps, tooLong.c_str(), (const uint8_t *)"text", 4, err, sizeof(err)));
     CHECK(server.log.empty());
-    // Nothing to upload is no upload: the old file stays, and no command is sent.
+    // Nothing to upload is no upload: the old file stays, and no command is sent. Also right
+    // after a store that the server refused: what that one left to be asked is not this upload's.
     server.files["/b/keep.json"] = "kept";
+    server.refusesStor.insert("/b/refused.json");
+    CHECK(!ftpRemoteStore(session, useFtps, "/b/refused.json", (const uint8_t *)"text", 4, err, sizeof(err)));
+    CHECK(ftpRemoteStoreNotTaken(session, useFtps));
     server.arm(0, NO_FAULT);
     CHECK(!ftpUploadFile(session, useFtps, "/b/keep.json", (const uint8_t *)"", 0, err, sizeof(err)));
     CHECK(strcmp(err, "No data to upload") == 0 && server.log.empty());
@@ -2284,6 +2315,95 @@ static void testUploadPathLimit() {
     CHECK(server.files["/b/keep.json"] == "kept");
     CHECK(!server.longLine);
     checkSessionAfter(useFtps, session, true);
+    logout(useFtps, session);
+  }
+  gScenario.clear();
+}
+
+// true when the server's log is these lines, in this order.
+static bool loggedExactly(const std::vector<std::string> &want) {
+  if (server.log != want) {
+    for (size_t i = 0; i < server.log.size() || i < want.size(); ++i) {
+      const std::string got = i < server.log.size() ? server.log[i] : "(nothing)";
+      const std::string wanted = i < want.size() ? want[i] : "(nothing)";
+      if (got != wanted) {
+        fprintf(stderr, "  line %u of the log: got '%s', wanted '%s'\n", (unsigned)(i + 1), got.c_str(), wanted.c_str());
+      }
+    }
+    return false;
+  }
+  return true;
+}
+
+// The longest path in each command an upload and a download send: none is cut on its way. (A cut
+// path is the name of another file.) Over plain FTP the sketch builds the command lines itself.
+static void testLongestPaths() {
+  for (int ftps = 0; ftps < 2; ++ftps) {
+    const bool useFtps = ftps != 0;
+    gScenario = useFtps ? "longest paths over FTPS" : "longest paths over plain FTP";
+    resetWorld();
+    // A server that takes no file over another, and holds what earlier uploads left: an upload
+    // there sends every command an upload has, each with the longest path it can come with.
+    server.renamesOntoFile = false;
+    server.storsOntoFile = false;
+    server.dirs.insert("/b");
+    const std::string name = "/b/" + std::string(FTP_REMOTE_PATH_MAX - strlen(FTP_UPLOAD_PART_SUFFIX) - 3, 'n');
+    const std::string part = name + FTP_UPLOAD_PART_SUFFIX;
+    const std::string prev = name + FTP_UPLOAD_PREV_SUFFIX;
+    CHECK(part.size() == FTP_REMOTE_PATH_MAX && prev.size() == FTP_REMOTE_PATH_MAX);
+    server.files[name] = "old";
+    server.files[part] = "left";
+    server.files[prev] = "older";
+    FtpSession session;
+    CHECK(login(useFtps, session));
+    char err[128];
+    server.arm(0, NO_FAULT);
+    CHECK(ftpUploadFile(session, useFtps, name.c_str(), (const uint8_t *)"text", 4, err, sizeof(err)));
+    CHECK(server.files.size() == 1 && server.files[name] == "text");
+    std::vector<std::string> want;
+    want.push_back("PASV -> 227");
+    want.push_back("STOR " + part + " -> 550");  // the part that was left is in the way
+    want.push_back("DELE " + part + " -> 250");
+    want.push_back("PASV -> 227");
+    want.push_back("STOR " + part + " -> 150");
+    want.push_back("end -> 226");
+    want.push_back("SIZE " + part + " -> 213");
+    want.push_back("RNFR " + part + " -> 350");
+    want.push_back("RNTO " + name + " -> 550");  // the old file is in the way
+    want.push_back("RNFR " + name + " -> 350");
+    want.push_back("RNTO " + prev + " -> 550");  // and the older copy in the old file's
+    want.push_back("SIZE " + name + " -> 213");
+    want.push_back("DELE " + prev + " -> 250");
+    want.push_back("RNFR " + name + " -> 350");
+    want.push_back("RNTO " + prev + " -> 250");
+    want.push_back("RNFR " + part + " -> 350");
+    want.push_back("RNTO " + name + " -> 250");
+    want.push_back("DELE " + prev + " -> 250");
+    CHECK(loggedExactly(want));
+
+    // A download of a file whose name is as long as a command takes, and of one that is longer.
+    const std::string longest = "/b/" + std::string(FTP_REMOTE_PATH_MAX - 3, 'r');
+    server.files[longest] = "what was stored";
+    char out[64];
+    size_t outLen = 0;
+    server.arm(0, NO_FAULT);
+    CHECK(ftpDownloadFile(session, useFtps, longest.c_str(), out, sizeof(out), outLen, err, sizeof(err)) ==
+          FTP_DOWNLOAD_OK);
+    CHECK(outLen == 15 && memcmp(out, "what was stored", 15) == 0);
+    want.clear();
+    want.push_back("PASV -> 227");
+    want.push_back("RETR " + longest + " -> 150");
+    want.push_back("end -> 226");
+    want.push_back("SIZE " + longest + " -> 213");
+    CHECK(loggedExactly(want));
+    const std::string tooLong = longest + "r";
+    server.files[tooLong] = "out of reach";
+    server.arm(0, NO_FAULT);
+    CHECK(ftpDownloadFile(session, useFtps, tooLong.c_str(), out, sizeof(out), outLen, err, sizeof(err)) ==
+          FTP_DOWNLOAD_NONE);
+    CHECK(outLen == 0 && strcmp(err, "Remote path too long") == 0 && server.log.empty());
+    CHECK(!server.longLine);
+    checkSessionAfter(useFtps, session, false);
     logout(useFtps, session);
   }
   gScenario.clear();
@@ -3085,11 +3205,11 @@ static void testBackup() {
     CHECK(logged("DELE ") == kBackupFileCount + 3);  // each old file, under its side name
     checkNoJobLeft();
 
-    // A server that takes no file over one that is there, by STOR or by rename (ProFTPD as it is
-    // installed), with what earlier backups left on it when their connection was lost: a part of
-    // one file, an older copy of another under its side name, and both of a third. The backup
-    // replaces every file all the same. (The part used to be in the way of that file's upload,
-    // backup after backup.)
+    // A server that takes no file over one that is there, by STOR or by rename (ProFTPD with
+    // "AllowOverwrite off"), with what earlier backups left on it when their connection was lost:
+    // a part of one file, an older copy of another under its side name, and both of a third. The
+    // backup replaces every file all the same. (The part used to be in the way of that file's
+    // upload, backup after backup.)
     putLocalFiles("newest");
     server.storsOntoFile = false;
     server.files[kBase + "/server_config.json.part"] = "{\"from\":\"a backup that was cu";
@@ -3413,6 +3533,7 @@ int main() {
   testUploadStories();
   testUploadFaults();
   testUploadPathLimit();
+  testLongestPaths();
   testDownloads();
   testRemotePaths();
   testRestore();
