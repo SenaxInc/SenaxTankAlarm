@@ -502,8 +502,15 @@ async function testCards() {
     [{ objectType: 'gas', measurementUnit: '' }, 50, 0, '50.0 psi', '+0.0 psi 24h'],
     // A unit is text the operator typed: it is written into the page's markup escaped.
     [{ measurementUnit: '<i>&"\'' }, 5, 1, '5.0 ' + quote, '+1.0 ' + quote + ' 24h'],
-    // No change given (0 is shown), and a reading that is no number.
-    [{ objectType: 'gas', measurementUnit: 'psi' }, 20, undefined, '20.0 psi', '+0.0 psi 24h'],
+    // No change given: the card has no figure. The server leaves `change24h` out where the
+    // history cannot say what the level was a day earlier, and the page printed "+0.0" for
+    // that, as for a sensor that had not moved. A change of 0 is a figure (above).
+    [{ objectType: 'gas', measurementUnit: 'psi' }, 20, undefined, '20.0 psi', undefined],
+    [{}, 30, undefined, '2\' 6.0"', undefined],
+    // What is no number is no figure either (the server sends a number or nothing).
+    [{ objectType: 'gas', measurementUnit: 'psi' }, 21, null, '21.0 psi', undefined],
+    [{ objectType: 'gas', measurementUnit: 'psi' }, 22, '1.5', '22.0 psi', undefined],
+    // A reading that is no number.
     [{ objectType: 'gas', measurementUnit: 'psi' }, null, 0, '--', '+0.0 psi 24h'],
     [{}, null, 0, '--', '+0.0" 24h'],
     // A unit that is no text (the server sends none such) is taken as no unit.
@@ -524,7 +531,20 @@ async function testCards() {
     const of = 'cards: ' + JSON.stringify(kind[0]) + ' at ' + kind[1];
     checkEq(of + ': the reading', card.level, kind[3]);
     checkEq(of + ': the change', card.change, kind[4]);
-    checkEq(of + ': the change\'s colour', card.changeClass, (kind[2] || 0) >= 0 ? 'positive' : 'negative');
+    const figure = typeof kind[2] === 'number' && isFinite(kind[2]);
+    checkEq(of + ': the change\'s colour', card.changeClass,
+            figure ? (kind[2] >= 0 ? 'positive' : 'negative') : undefined);
+  });
+  // A card without a figure has no place for one: nothing of the change's markup is written.
+  const firstSite = page.byId('sitesContainer').children[0];
+  const grid = firstSite ? firstSite.inMarkup['.sensor-grid'] : null;
+  kinds.forEach((kind, n) => {
+    const markup = grid && grid.children[n] ? grid.children[n].innerHTML : '';
+    const figure = typeof kind[2] === 'number' && isFinite(kind[2]);
+    checkEq('cards: ' + JSON.stringify(kind[0]) + ' at ' + kind[1] + ': the change is written ' +
+            (figure ? 'once' : 'nowhere'), markup.split('tank-change').length - 1, figure ? 1 : 0);
+    checkEq('cards: ' + JSON.stringify(kind[0]) + ' at ' + kind[1] + ': "24h" is written ' +
+            (figure ? 'once' : 'nowhere'), markup.split('24h').length - 1, figure ? 1 : 0);
   });
   checkEq('cards, each kind: no error', page.errors.join(' | '), '');
   checkEq('cards, each kind: the summary counts them', page.byId('statTotalTanks').textContent, kinds.length);

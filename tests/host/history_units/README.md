@@ -24,7 +24,10 @@ This suite tests both halves:
     the change with the unit, `32.9 psi` and `-1.6 psi 24h`: by the unit configured (in any case of
     letters, and as it was typed when the page has no short name for it), else by the type (gas in
     psi, rpm, flow in gpm). A unit is written into the markup escaped. A reading that is no
-    number shows `--`.
+    number shows `--`. A sensor for which the server sends no change (it leaves `change24h` out
+    where the history cannot say what the level was a day earlier) has no figure on its card,
+    and nothing of the figure's markup; a change of 0 is a figure, `+0.0" 24h`. The page printed
+    `+0.0` for both.
   - *Level Trends*: the y axis is titled by the unit of the sensors drawn ("Level (inches)" as
     before, "Reading (psi)"), and "Reading (mixed units)" when they have more than one; each
     line's name then ends with its unit. It goes by the sensors in the chart's legend (the site

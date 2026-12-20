@@ -47,7 +47,7 @@ For the sketch's code, with readings filed by the server's own `recordTelemetryS
 - each sensor's figure comes from its own history, by client and by sensor number;
 - a ring as the server leaves it after it has dropped old snapshots or read its saved copy;
 - each of the three places that send `d` sends it where there is a figure (a figure of 0 too) and leaves the key out where there is none, the Viewer's rounded to tenths;
-- the History page's `change24h` is of the history's latest reading, by the same lookup (older firmware's entries are no readings for it either), in tenths, and is left out where there is none.
+- the History page's `change24h` is of the history's latest reading, by the same lookup (older firmware's entries are no readings for it either), in tenths, and is left out where there is none (the page's card then shows no figure: `tests/host/history_units`).
 
 For the pages:
 
