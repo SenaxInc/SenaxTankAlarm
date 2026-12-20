@@ -1809,57 +1809,103 @@ static void whichNoteDatesItsLevel() {
 
   // A client whose notes carry the time of their reading (v2.2.16 or later)
   const char *const exact[] = {"2.2.16", "2.2.17", "2.3.0", "2.3.1", "2.10.0", "3.0.0", "10.0", "2.2.16.1"};
+  // What an alarm note calls itself ("y"): the four that tell of a crossing, and what is none
+  // of them: the two other notes that bring a level, the notes about a sensor's own state, a
+  // client's own alarms, and names that only look like one of the four
+  const char *const crossings[] = {"high", "low", "triggered", "not_triggered"};
+  const char *const notCrossings[] = {"clear",        "relay_timeout", "sensor-recovered", "sensor-fault", "sensor-stuck",
+                                      "solar",        "battery",       "power",            "",             "High",
+                                      "HIGH",         "highs",         "hig",              "lows",         "low ",
+                                      "nottriggered", "not-triggered", "untriggered",      "clear-high",   "higher"};
   for (const char *fv : exact) {
     const std::string head = std::string("{\"c\":\"") + CLIENT + "\",\"k\":1,\"fv\":\"" + fv + "\"" + t;
-    for (int alarm = 0; alarm < 2; ++alarm) {
-      // Its level, whichever key brings it: also one of 0, one sent again, one of a sensor
-      // that has failed since, and its answer to a request on demand
-      const char *const dated[] = {
-          ",\"lvl\":33.5}",
-          ",\"lvl\":0}",
-          ",\"ma\":14.66}",
-          ",\"ma\":3.8}",
-          ",\"ma\":0}",
-          ",\"sensorMa\":14.66}",
-          ",\"fl\":1}",
-          ",\"fl\":0}",
-          ",\"rm\":1250}",
-          ",\"rm\":0}",
-          ",\"lvl\":33.5,\"ru\":1}",
-          ",\"lvl\":33.5,\"sf\":1}",
-          ",\"lvl\":33.5,\"ru\":1,\"sf\":1}",
-          ",\"lvl\":33.5,\"r\":\"ondemand\"}",
-          ",\"lvl\":33.5,\"ru\":1,\"r\":\"ondemand\"}",
-          ",\"lvl\":33.5,\"fault\":null}",  // no fault
-          ",\"ot\":\"gas\",\"mu\":\"psi\",\"st\":\"currentLoop\",\"pg\":1,\"ma\":14.66,\"vsup\":24.1,\"r\":\"sample\",\"v\":12.4}",
-      };
-      for (const char *rest : dated) CHECK(valueTime(head + rest, alarm != 0) == taken);
-      // A read that failed has no level: the record gets a stand-in for it
-      const char *const faulted[] = {
-          ",\"st\":\"currentLoop\",\"fault\":\"read_fail\",\"ma_raw\":0.02,\"ru\":1}",
-          ",\"fault\":\"read_fail\"}",
-          ",\"fault\":\"\"}",                       // a fault without a name
-          ",\"lvl\":33.5,\"fault\":\"over_range\"}",  // ... also beside a level
-          ",\"ma\":14.66,\"fault\":\"x\"}",
-          ",\"lvl\":33.5,\"fault\":\"\"}",          // ... and without a name beside one: such a
-          ",\"ma\":14.66,\"fault\":\"\"}",           // reading is not filed either
-      };
-      for (const char *rest : faulted) CHECK(valueTime(head + rest, alarm != 0) == 0.0);
-      // A note without a level brings none: the notes that a client sends without a reading,
-      // and what is no level
-      const char *const without[] = {
-          "}",
-          ",\"s\":\"Wellsite\",\"y\":\"clear\",\"rd\":0}",
-          ",\"s\":\"Wellsite\",\"y\":\"sensor-recovered\",\"rd\":0}",
-          ",\"s\":\"Wellsite\",\"y\":\"sensor-fault\",\"rd\":3.2}",
-          ",\"s\":\"Wellsite\",\"y\":\"sensor-stuck\",\"rd\":14.5}",
-          ",\"lvl\":null}",
-          ",\"ma_raw\":14.66}",
-          ",\"vt\":2.5,\"cap\":48,\"th\":40,\"tl\":5,\"ot\":\"tank\",\"st\":\"analog\",\"mu\":\"inches\"}",
-          ",\"pk\":80,\"em\":10}",
-          ",\"level\":33.5,\"Lvl\":33.5,\"LVL\":33.5}",
-      };
-      for (const char *rest : without) CHECK(valueTime(head + rest, alarm != 0) == 0.0);
+    // Its level, whichever key brings it, also one of 0
+    const char *const level[] = {
+        ",\"lvl\":33.5}",
+        ",\"lvl\":0}",
+        ",\"ma\":14.66}",
+        ",\"ma\":3.8}",
+        ",\"ma\":0}",
+        ",\"sensorMa\":14.66}",
+        ",\"fl\":1}",
+        ",\"fl\":0}",
+        ",\"rm\":1250}",
+        ",\"rm\":0}",
+        ",\"lvl\":33.5,\"ru\":0,\"sf\":0}",
+        ",\"lvl\":33.5,\"fault\":null}",  // no fault
+        ",\"ot\":\"gas\",\"mu\":\"psi\",\"st\":\"currentLoop\",\"pg\":1,\"ma\":14.66,\"vsup\":24.1,\"r\":\"sample\",\"v\":12.4}",
+    };
+    // ... and one that it flags: sent again, or of a sensor that has failed since
+    const char *const flaggedLevel[] = {
+        ",\"lvl\":33.5,\"ru\":1}",
+        ",\"lvl\":33.5,\"sf\":1}",
+        ",\"lvl\":33.5,\"ru\":1,\"sf\":1}",
+        ",\"lvl\":33.5,\"ru\":2}",
+        ",\"ma\":14.66,\"sf\":2}",
+    };
+
+    // A telemetry note dates every one of these, and its answer to a request on demand: it
+    // carries the time of its reading, or none
+    for (const char *rest : level) CHECK(valueTime(head + rest, false) == taken);
+    for (const char *rest : flaggedLevel) CHECK(valueTime(head + rest, false) == taken);
+    CHECK(valueTime(head + ",\"lvl\":33.5,\"r\":\"ondemand\"}", false) == taken);
+    CHECK(valueTime(head + ",\"lvl\":33.5,\"ru\":1,\"r\":\"ondemand\"}", false) == taken);
+    CHECK(valueTime(head + ",\"y\":\"clear\",\"lvl\":33.5}", false) == taken);  // "y" is nothing to it
+
+    // An alarm note dates its level where it tells of a crossing: that note goes out of the
+    // sampling pass that read its value. Not a level that the client flags.
+    for (const char *type : crossings) {
+      const std::string alarmHead = head + ",\"y\":\"" + type + "\"";
+      for (const char *rest : level) CHECK(valueTime(alarmHead + rest, true) == taken);
+      for (const char *rest : flaggedLevel) CHECK(valueTime(alarmHead + rest, true) == 0.0);
+    }
+    // A clear and a relay timeout can go out between two passes, with the time of sending
+    // beside a level that the client read before its clock was set: they date nothing, nor
+    // does a note of any other kind, of none, or with its kind under another key
+    for (const char *type : notCrossings) {
+      const std::string alarmHead = head + ",\"y\":\"" + type + "\"";
+      for (const char *rest : level) CHECK(valueTime(alarmHead + rest, true) == 0.0);
+      for (const char *rest : flaggedLevel) CHECK(valueTime(alarmHead + rest, true) == 0.0);
+    }
+    for (const char *rest : level) CHECK(valueTime(head + rest, true) == 0.0);
+    CHECK(valueTime(head + ",\"y\":null,\"lvl\":33.5}", true) == 0.0);
+    CHECK(valueTime(head + ",\"y\":1,\"lvl\":33.5}", true) == 0.0);
+    CHECK(valueTime(head + ",\"y\":true,\"lvl\":33.5}", true) == 0.0);
+    CHECK(valueTime(head + ",\"y\":[\"high\"],\"lvl\":33.5}", true) == 0.0);
+    CHECK(valueTime(head + ",\"type\":\"high\",\"alarm\":\"high\",\"Y\":\"high\",\"lvl\":33.5}", true) == 0.0);
+
+    // A read that failed has no level: the record gets a stand-in for it
+    const char *const faulted[] = {
+        ",\"st\":\"currentLoop\",\"fault\":\"read_fail\",\"ma_raw\":0.02,\"ru\":1}",
+        ",\"fault\":\"read_fail\"}",
+        ",\"fault\":\"\"}",                       // a fault without a name
+        ",\"lvl\":33.5,\"fault\":\"over_range\"}",  // ... also beside a level
+        ",\"ma\":14.66,\"fault\":\"x\"}",
+        ",\"lvl\":33.5,\"fault\":\"\"}",          // ... and without a name beside one: such a
+        ",\"ma\":14.66,\"fault\":\"\"}",           // reading is not filed either
+    };
+    for (const char *rest : faulted) {
+      CHECK(valueTime(head + rest, false) == 0.0);
+      CHECK(valueTime(head + ",\"y\":\"high\"" + rest, true) == 0.0);
+    }
+    // A note without a level brings none: the notes that a client sends without a reading,
+    // and what is no level
+    const char *const without[] = {
+        "}",
+        ",\"s\":\"Wellsite\",\"y\":\"clear\",\"rd\":0}",
+        ",\"s\":\"Wellsite\",\"y\":\"sensor-recovered\",\"rd\":0}",
+        ",\"s\":\"Wellsite\",\"y\":\"sensor-fault\",\"rd\":3.2}",
+        ",\"s\":\"Wellsite\",\"y\":\"sensor-stuck\",\"rd\":14.5}",
+        ",\"s\":\"Wellsite\",\"y\":\"high\",\"rd\":41.5}",  // a crossing without one, too
+        ",\"y\":\"low\",\"lvl\":null}",
+        ",\"y\":\"triggered\",\"ma_raw\":14.66}",
+        ",\"y\":\"high\",\"vt\":2.5,\"cap\":48,\"th\":40,\"tl\":5,\"ot\":\"tank\",\"st\":\"analog\",\"mu\":\"inches\"}",
+        ",\"y\":\"high\",\"pk\":80,\"em\":10}",
+        ",\"y\":\"high\",\"level\":33.5,\"Lvl\":33.5,\"LVL\":33.5}",
+    };
+    for (const char *rest : without) {
+      CHECK(valueTime(head + rest, false) == 0.0);
+      CHECK(valueTime(head + rest, true) == 0.0);
     }
   }
 
@@ -1888,10 +1934,15 @@ static void whichNoteDatesItsLevel() {
     // ... and its answer on demand can be such a value under no flag
     CHECK(valueTime(head + ",\"lvl\":33.5,\"r\":\"ondemand\"}", false) == 0.0);
     CHECK(valueTime(head + ",\"lvl\":0,\"r\":\"ondemand\"}", false) == 0.0);
-    // Its alarm note's time can be the time of sending, hours after the reading
+    // Its alarm note's time can be the time of sending, hours after the reading: a
+    // crossing's too
     CHECK(valueTime(head + ",\"lvl\":33.5}", true) == 0.0);
-    CHECK(valueTime(head + ",\"lvl\":33.5,\"y\":\"high\"}", true) == 0.0);
+    for (const char *type : crossings) {
+      CHECK(valueTime(head + ",\"lvl\":33.5,\"y\":\"" + type + "\"}", true) == 0.0);
+      CHECK(valueTime(head + ",\"ma\":14.66,\"ru\":0,\"sf\":0,\"y\":\"" + type + "\"}", true) == 0.0);
+    }
     CHECK(valueTime(head + ",\"ma\":14.66,\"y\":\"clear\"}", true) == 0.0);
+    CHECK(valueTime(head + ",\"lvl\":33.5,\"y\":\"relay_timeout\"}", true) == 0.0);
     // A read that failed and a note without a level, as for any client
     CHECK(valueTime(head + ",\"lvl\":33.5,\"fault\":\"read_fail\"}", false) == 0.0);
     CHECK(valueTime(head + "}", false) == 0.0);
@@ -1899,9 +1950,10 @@ static void whichNoteDatesItsLevel() {
 
   // A time that is none dates nothing, and a time is kept in whole seconds: what files the
   // reading in the history says so (warmAcquisitionEpoch()), so the two are one number
-  const std::string head = std::string("{\"c\":\"") + CLIENT + "\",\"k\":1,\"fv\":\"2.3.1\",\"lvl\":33.5";
+  const std::string telemetryHead = std::string("{\"c\":\"") + CLIENT + "\",\"k\":1,\"fv\":\"2.3.1\",\"lvl\":33.5";
   for (int alarm = 0; alarm < 2; ++alarm) {
     const bool a = alarm != 0;
+    const std::string head = telemetryHead + (a ? ",\"y\":\"low\"" : "");
     CHECK(valueTime(head + "}", a) == 0.0);  // none: the client has read nothing since its start
     CHECK(valueTime(head + ",\"t\":0}", a) == 0.0);
     CHECK(valueTime(head + ",\"t\":null}", a) == 0.0);
@@ -1919,8 +1971,9 @@ static void whichNoteDatesItsLevel() {
   }
   // ... which is not asked while it is not set
   hostNow = 0.0;
-  CHECK(valueTime(head + ",\"t\":" + seconds(T0 + 400 * DAY) + "}", false) == T0 + 400 * DAY);
-  CHECK(valueTime(head + ",\"t\":1577836799}", false) == 0.0);
+  CHECK(valueTime(telemetryHead + ",\"t\":" + seconds(T0 + 400 * DAY) + "}", false) == T0 + 400 * DAY);
+  CHECK(valueTime(telemetryHead + ",\"y\":\"high\",\"t\":" + seconds(T0 + 400 * DAY) + "}", true) == T0 + 400 * DAY);
+  CHECK(valueTime(telemetryHead + ",\"t\":1577836799}", false) == 0.0);
 }
 
 // The statement of each handler that gives the record the time of the level it takes, and the
@@ -1949,11 +2002,17 @@ static void theHandlersOwnLines() {
   onlyTheTime(rec, taken);
   telemetryValueTime(&rec, noteOf(levelNote(taken, 33.5f, ",\"fault\":\"read_fail\"")));
   onlyTheTime(rec, 0.0);
-  // handleAlarm(): an alarm note's
+  // handleAlarm(): an alarm note's. A newer client's clear tells the two handlers apart the
+  // other way round.
   alarmValueTime(&rec, noteOf(levelNote(taken, 33.5f, ",\"y\":\"low\"")));
   onlyTheTime(rec, taken);
   alarmValueTime(&rec, noteOf(fromOlder));
   onlyTheTime(rec, 0.0);
+  const std::string clear = levelNote(taken, 33.5f, ",\"y\":\"clear\"");
+  alarmValueTime(&rec, noteOf(clear));
+  onlyTheTime(rec, 0.0);
+  telemetryValueTime(&rec, noteOf(clear));
+  onlyTheTime(rec, taken);
 
   // handleDaily(): the entry's own time, in whole seconds, and none without it. The handler
   // falls back on the report's time for the record's last update, not for this.
@@ -2073,6 +2132,35 @@ static void aLevelThatNoNoteDates() {
     SensorRecord &rec = twoDays();
     alarmWithoutAReading(rec, at, type);
     CHECK(rec.currentValue == 0.0f && rec.readingEpoch == 0.0 && rec.lastUpdateEpoch == at + 20.0);
+    CHECK(!card(rec).has);
+    nextReading(rec);
+  }
+
+  // An alarm's clear and a relay timeout, with the level that the client holds. Either can
+  // go out between two sampling passes, and a client that has read nothing with its clock
+  // set since its start then puts the time of sending beside a level of an unknown time: the
+  // note does not say which time it has. The card showed a figure counted back from it.
+  const char *const betweenPasses[] = {"clear", "relay_timeout"};
+  for (const char *type : betweenPasses) {
+    SensorRecord &rec = twoDays();
+    const std::string more = std::string(",\"y\":\"") + type + "\",\"th\":40,\"tl\":5";
+    alarmNoteOf(rec, levelNote(at, 33.7f, more.c_str()), 33.7f, at + 35.0);
+    CHECK(rec.currentValue == 33.7f && rec.readingEpoch == 0.0 && rec.lastUpdateEpoch == at + 35.0);
+    CHECK(!card(rec).has);
+    nextReading(rec);
+  }
+  // The note of the crossing itself has its figure: it goes out of the pass that read its
+  // value (33.0 rising to 33.5 over the day before, 33.125 by 14:00). Not on a value that
+  // the client flags.
+  {
+    SensorRecord &rec = twoDays();
+    alarmNoteOf(rec, levelNote(at, 33.7f, ",\"y\":\"high\",\"th\":33.6,\"tl\":5"), 33.7f, at + 35.0);
+    CHECK(rec.readingEpoch == at);
+    const Answer a = card(rec);
+    CHECK(a.has);
+    CHECK_NEAR(a.change, 33.7 - 33.125, 1e-4);
+    alarmNoteOf(rec, levelNote(at, 33.7f, ",\"y\":\"high\",\"ru\":1"), 33.7f, at + 70.0);
+    CHECK(rec.currentValue == 33.7f && rec.readingEpoch == 0.0);
     CHECK(!card(rec).has);
     nextReading(rec);
   }

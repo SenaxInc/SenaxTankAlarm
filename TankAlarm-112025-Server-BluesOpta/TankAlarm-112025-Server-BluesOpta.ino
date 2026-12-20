@@ -588,7 +588,8 @@ struct SensorRecord {
   // says so (noteValueEpoch() for a telemetry or an alarm note; a daily report's and an
   // unload's own time). 0: no note dated the value. That is a value out of a registry file
   // that an older version saved, the stand-in for a faulted read or for a note without a
-  // level, and an older client's value that it flagged or sent on demand.
+  // level, the level in an alarm's clear or in a relay timeout's note, and an older client's
+  // value that it flagged, sent on demand or sent in an alarm note.
   // A sensor's 24 hour change is counted back from here (sensorChange24h()) and not from
   // lastUpdateEpoch, which for a telemetry or an alarm note is when the note reached the
   // server: minutes after the reading as a rule, hours or days after it when the client was
@@ -15267,33 +15268,52 @@ static const char CLIENT_EXACT_T_SINCE[] = "2.2.16";
 // When the value that a telemetry or an alarm note brings was measured, in whole seconds
 // (SensorRecord::readingEpoch), or 0 where the note does not say.
 //
-// A client from CLIENT_EXACT_T_SINCE on stamps both notes with the time of the reading that
-// they carry: its last valid one, also where it sends that reading again ("ru") or its
-// sensor has failed since ("sf"). A client before it stamps a value that it has not read
-// since its start with the time of sending, and answers a request on demand with such a
-// value under no flag at all (handleTelemetry()). Its alarm note's time can be the time of
-// sending, hours after the reading, and the note does not say which (handleAlarm()). So of
-// such a client only a telemetry note dates its value, and only one that is neither flagged
-// nor an answer on demand.
+// A telemetry note. A client from CLIENT_EXACT_T_SINCE on stamps it with the time of the
+// reading that it carries: its last valid one, also where it sends that reading again ("ru")
+// or its sensor has failed since ("sf"), and with no time where it has read nothing with its
+// clock set. A client before it stamps a value that it has not read since its start with the
+// time of sending, and answers a request on demand with such a value under no flag at all
+// (handleTelemetry()): its note dates its value only where it is neither flagged nor an
+// answer on demand.
+//
+// An alarm note. A client from CLIENT_EXACT_T_SINCE on stamps it with the time of its last
+// valid reading as well, but where it has none with its clock set it puts the time of
+// sending (the client's publishAlarmNote()), and the note does not say which of the two it
+// has. The note of a crossing (high, low, triggered, not_triggered) goes out of the sampling
+// pass that read its value, on a valid sample that is not a reused one (the client's
+// evaluateAlarms()), and the client's clock is not set inside a pass: its time is its
+// reading's, or 0. A clear and a relay timeout can go out between two passes (a new
+// configuration that turns the alarms off, the relay's time limit), with a level that the
+// client read at a time it does not know and the time of sending beside it. So of an
+// alarm's notes only a crossing dates its level, on a value that is not flagged, and from a
+// client before CLIENT_EXACT_T_SINCE none does: its alarm note's time can be the time of
+// sending, hours after the reading (handleAlarm()).
 //
 // Three notes of any client date nothing. A faulted read has no level, and a note without
-// one (an alarm's clear at a config push, sensor-recovered, sensor-fault, sensor-stuck)
-// brings none: the record takes resolveLevel()'s stand-in for both, which was measured at no
-// time. The keys asked for are the ones that resolveLevel() reads a level from. And a time
-// that is no time (none, before 2020, more than an hour ahead of the server's clock) is 0:
-// warmAcquisitionEpoch(), by which the reading is filed in the history as well, so the
-// record's time and its snapshot's are one number.
+// one (the clear for a monitor that a new configuration sets up anew or removes,
+// sensor-recovered, sensor-fault, sensor-stuck) brings none: the record takes
+// resolveLevel()'s stand-in for both, which was measured at no time. The keys asked for are
+// the ones that resolveLevel() reads a level from. And a time that is no time (none, before
+// 2020, more than an hour ahead of the server's clock) is 0: warmAcquisitionEpoch(), by
+// which the reading is filed in the history as well, so the record's time and its
+// snapshot's are one number.
 static double noteValueEpoch(JsonObjectConst note, bool alarmNote) {
   const bool hasLevel = !note["lvl"].isNull() || !note["ma"].isNull() || !note["sensorMa"].isNull() ||
                         !note["fl"].isNull() || !note["rm"].isNull();
   if (!hasLevel || !note["fault"].isNull()) {
     return 0.0;
   }
-  if (compareFirmwareVersions(note["fv"] | "", CLIENT_EXACT_T_SINCE) < 0) {
-    const bool flagged = ((note["ru"] | 0) != 0) || ((note["sf"] | 0) != 0);
-    if (alarmNote || flagged || strcmp(note["r"] | "", "ondemand") == 0) {
+  const bool exactT = compareFirmwareVersions(note["fv"] | "", CLIENT_EXACT_T_SINCE) >= 0;
+  const bool flagged = ((note["ru"] | 0) != 0) || ((note["sf"] | 0) != 0);
+  if (alarmNote) {
+    const char *type = note["y"] | "";
+    const bool crossing = strcmp(type, "high") == 0 || strcmp(type, "low") == 0 ||
+                          strcmp(type, "triggered") == 0 || strcmp(type, "not_triggered") == 0;
+    if (!exactT || !crossing || flagged) {
       return 0.0;
     }
+  } else if (!exactT && (flagged || strcmp(note["r"] | "", "ondemand") == 0)) {
+    return 0.0;
   }
   return warmAcquisitionEpoch(note["t"] | 0.0, currentEpoch());
 }
