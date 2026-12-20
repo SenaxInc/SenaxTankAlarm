@@ -1390,9 +1390,46 @@ static double gLastViewerSummaryEpoch = 0.0;
 static unsigned long gLastPollMillis = 0;
 static unsigned long gLastLinkCheckMillis = 0;
 static bool gLastLinkState = false;
-// v1.9.22 autonomous Ethernet recovery (the Opta LAN8742 PHY often fails to relink after a
-// soft reset from a USB-DFU flash or NVIC_SystemReset, historically needing a manual re-flash
-// or power cycle).
+// Ethernet start and recovery (the link often stays down for the first start after a USB-DFU
+// flash; see CODE REVIEW/CODE_REVIEW_06152026_OPTA_POST_DFU_ETHERNET.md).
+//
+// What the code below goes by, read in the Opta core's Ethernet library and its mbed OS network
+// stack (core 4.6.0):
+//  - Ethernet.begin() asks the stack to bring the interface up and then waits for that itself,
+//    60 s unless it is told otherwise, kicking no watchdog. The stack carries on after the call
+//    has returned: when the cable or the DHCP server comes back, the interface comes up with no
+//    further call.
+//  - Another Ethernet.begin() while the stack still waits for the link or for DHCP changes
+//    nothing in the stack (it answers "busy"). It does something only where the interface is
+//    not being brought up at all: its start failed, or DHCP could not be started.
+//  - The PHY (LAN8742) gets its hardware reset where the interface's hardware is started: at a
+//    start's first Ethernet.begin(), and at no later one once that has worked. Only a restart
+//    starts the PHY anew.
+//
+// v1.9.22 had loop() run initializeEthernet() again for a link that stayed down. Its first
+// Ethernet.begin() then waited its 60 s under a watchdog of 30 s, so that the watchdog restarted
+// the server: about 6 minutes after a start with no link, and every 6 minutes from then on for
+// as long as the network was away. (By the reading above it was that restart, and not the
+// second begin, that brought the link back after a USB flash.) Now no Ethernet.begin() waits:
+// ethernetBegin() does the waiting, in pieces that kick the watchdog. loop() asks the stack
+// again a few times without waiting, and the server restarts itself for a link that has not
+// come up since its start a few times, 5 minutes apart, and then stays up without it. See
+// serviceEthernetLink().
+//
+// Why more than once: a restart is one more try at the link, not a sure cure. The start after a
+// USB flash follows a software reset itself (the bootloader's, when the upload ends), and it is
+// the start that often has no link. In the June review's history a second flash brought the link
+// back in three of the four cases where the first had not, and in the fourth about four flashes
+// in a row did not: that one took a power cycle, which no number of restarts replaces.
+#ifndef ETH_BEGIN_WAIT_MS
+#define ETH_BEGIN_WAIT_MS 15000UL          // a try at the start waits this long for the interface to come up
+#endif
+#ifndef ETH_BEGIN_POLL_MS
+#define ETH_BEGIN_POLL_MS 100UL            // that wait looks at the interface this often, and kicks the watchdog
+#endif
+#ifndef ETH_START_ATTEMPTS
+#define ETH_START_ATTEMPTS 4               // tries at the start in the mode set (4 x 15 s: as long as one try waited before)
+#endif
 #ifndef ETH_RELINK_GRACE_MS
 #define ETH_RELINK_GRACE_MS 20000UL        // wait this long after a drop before attempting recovery
 #endif
@@ -1400,15 +1437,46 @@ static bool gLastLinkState = false;
 #define ETH_RECOVER_INTERVAL_MS 30000UL    // minimum spacing between recovery attempts
 #endif
 #ifndef ETH_RECOVER_MAX_ATTEMPTS
-#define ETH_RECOVER_MAX_ATTEMPTS 4         // re-begin this many times before escalating to a reset
+#define ETH_RECOVER_MAX_ATTEMPTS 4         // ask the stack again this many times, then (a link that worked earlier) reset
 #endif
 #ifndef ETH_RECOVER_BOOT_GRACE_MS
 #define ETH_RECOVER_BOOT_GRACE_MS 120000UL // never auto-reset within the first 2 min of boot
 #endif
+#ifndef ETH_NO_LINK_RESTART_MS
+#define ETH_NO_LINK_RESTART_MS 300000UL    // a link that has not come up this long after the start: restart
+#endif
+#ifndef ETH_NO_LINK_RESTARTS
+#define ETH_NO_LINK_RESTARTS 6             // such restarts one after the other at the most; then the server stays up
+#endif
+// The mark that the server restarted itself for a link that never came up, which the start after
+// it has to find: one of the STM32's RTC backup registers. They keep their value through a reset,
+// and writing one wears no flash. (The core gives the bootloader its word the same way, in DR0,
+// at the 1200 bps touch of each upload. DR0 to DR8 are taken, by the bootloader, the OTA code,
+// MCUboot and the reset reason: STM32H747_System.h in the core. Nothing else in the core or in
+// these sketches uses DR20.) The mark is ETH_RESTART_MARK_VALUE with a count in its low byte: how
+// many such restarts have followed one another, 1 to ETH_NO_LINK_RESTARTS. The start after the
+// restart takes the mark out of the register as it starts its Ethernet (ethRestartMarkTake()),
+// so the mark speaks of that one start and of no later one.
+#ifndef ETH_RESTART_MARK_REGISTER
+#define ETH_RESTART_MARK_REGISTER RTC_BKP_DR20
+#endif
+#ifndef ETH_RESTART_MARK_VALUE
+#define ETH_RESTART_MARK_VALUE 0x4E4C4B00UL  // "NLK", and the count in the low byte
+#endif
+#define ETH_RESTART_MARK_COUNT_MASK 0xFFUL
 static unsigned long gLinkDownSinceMs = 0;   // when the link was first seen down (0 = up)
-static uint8_t gEthRecoverAttempts = 0;      // re-begin attempts since the link went down
+static uint8_t gEthRecoverAttempts = 0;      // times the stack was asked again since the link went down
 static bool gEverLinkedThisBoot = false;     // gate auto-reset so a cable-out unit never boot-loops
 static unsigned long gLastEthRecoverMs = 0;  // time of the last recovery attempt
+static bool gEthRestartMarkTaken = false;    // this start has looked for the mark of a restart for the link (and cleared it)
+static uint8_t gEthRestartsBefore = 0;       // restarts for a link that never came up that led to this start, one after the other
+static bool gNoLinkRestartSettled = false;   // this start has decided on its restart for a link that never came up
+static_assert(ETH_NO_LINK_RESTART_MS >= ETH_RECOVER_BOOT_GRACE_MS,
+              "the restart for a link that never came up must not come within the start's grace time");
+static_assert(ETH_NO_LINK_RESTARTS >= 1 && ETH_NO_LINK_RESTARTS <= ETH_RESTART_MARK_COUNT_MASK,
+              "the count of restarts for a link that never came up has the mark's low byte");
+static_assert(ETH_RESTART_MARK_VALUE != 0 && (ETH_RESTART_MARK_VALUE & ETH_RESTART_MARK_COUNT_MASK) == 0,
+              "the mark's low byte is the count's");
 
 static double gLastHeartbeatPersistEpoch = 0.0;
 static double gLastHeartbeatFileEpoch = 0.0;
@@ -3395,6 +3463,8 @@ static double currentEpoch();
 static void scheduleNextDailyEmail();
 static void scheduleNextViewerSummary();
 static void initializeEthernet();
+static bool ethernetBegin(bool useStatic, unsigned long waitMs);
+static void serviceEthernetLink(unsigned long now);
 static void checkServerVoltage();
 static void checkForFirmwareUpdate();
 static void enableDfuMode();
@@ -5602,85 +5672,9 @@ void loop() {
   // Maintain DHCP lease and check link status
   Ethernet.maintain();
 
-  // Check for link state changes and display IP when link comes up
+  // The link's watch: its changes on the serial port, the recovery of a link that stays down.
   unsigned long now = millis();
-  if (now - gLastLinkCheckMillis > 5000UL) {
-    gLastLinkCheckMillis = now;
-    bool linkUp = (Ethernet.linkStatus() == LinkON);
-    if (linkUp && !gLastLinkState) {
-      // Link just came up
-      gEverLinkedThisBoot = true;
-      Serial.println(F("----------------------------------"));
-      Serial.println(F("Network link established!"));
-      Serial.print(F("Local IP Address: "));
-      Serial.println(Ethernet.localIP());
-      Serial.print(F("Gateway: "));
-      Serial.println(Ethernet.gatewayIP());
-      Serial.print(F("Subnet Mask: "));
-      Serial.println(Ethernet.subnetMask());
-      Serial.println(F("----------------------------------"));
-    } else if (!linkUp && gLastLinkState) {
-      // Link just went down
-      Serial.println(F("WARNING: Network link lost!"));
-    }
-    // Track how long the link has been continuously down (drives the recovery below).
-    if (linkUp) {
-      gLinkDownSinceMs = 0;
-      gEthRecoverAttempts = 0;
-    } else if (gLinkDownSinceMs == 0) {
-      gLinkDownSinceMs = now;
-    }
-    gLastLinkState = linkUp;
-  }
-
-  // v1.9.22: autonomous Ethernet recovery. On sustained link-down, first re-run the bring-up
-  // (re-begin) — this alone recovers the common post-DFU soft-latch case that used to need a
-  // manual re-flash. Only if repeated re-begins fail, AND the link worked earlier this boot (so an
-  // unplugged cable / absent DHCP server never boot-loops the unit), AND we are past the boot grace
-  // (so the MCUboot health marker has had time to be written), escalate to a soft reset. The
-  // Notecard poll path runs independently, so client telemetry is still processed meanwhile.
-  if (gLinkDownSinceMs != 0 && Ethernet.linkStatus() != LinkON) {
-    unsigned long downFor = now - gLinkDownSinceMs;
-    if (downFor > ETH_RELINK_GRACE_MS && (now - gLastEthRecoverMs) > ETH_RECOVER_INTERVAL_MS) {
-      gLastEthRecoverMs = now;
-      gEthRecoverAttempts++;
-      Serial.print(F("Ethernet down "));
-      Serial.print(downFor / 1000UL);
-      Serial.print(F("s - recovery attempt "));
-      Serial.println(gEthRecoverAttempts);
-      addServerSerialLog("Ethernet link down; re-initializing", "warn", "network");
-#ifdef TANKALARM_WATCHDOG_AVAILABLE
-  #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
-      mbedWatchdog.kick();
-  #else
-      IWatchdog.reload();
-  #endif
-#endif
-      // v1.9.26: free the old LISTEN PCB before re-initializing. The Opta LWIP socket pool is only
-      // 4 deep; calling gWebServer.begin() again without first ending the previous listener leaks a
-      // LISTEN socket each recovery cycle, eventually starving port 80 / FTPS. Mirror the
-      // end()-before-begin pattern already used around the FTP backup/restore paths.
-      gWebServer.end();
-      initializeEthernet();   // re-read MAC (if needed) + Ethernet.begin() + DHCP/static fallback
-      gWebServer.begin();     // restart the listener on the (possibly new) socket
-#ifdef TANKALARM_WATCHDOG_AVAILABLE
-  #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
-      mbedWatchdog.kick();
-  #else
-      IWatchdog.reload();
-  #endif
-#endif
-      if (gEthRecoverAttempts >= ETH_RECOVER_MAX_ATTEMPTS &&
-          gEverLinkedThisBoot &&
-          now > ETH_RECOVER_BOOT_GRACE_MS &&
-          Ethernet.linkStatus() != LinkON) {
-        Serial.println(F("Ethernet recovery exhausted - soft reset to re-init the PHY stack"));
-        addServerSerialLog("Ethernet recovery exhausted; soft reset", "warn", "network");
-        Serial.flush();
-        NVIC_SystemReset();
-      }
-    }
-  }
+  serviceEthernetLink(now);
 
   handleWebRequests();
 
@@ -11222,7 +11216,76 @@ static void scheduleNextViewerSummary() {
   gNextViewerSummaryEpoch = tankalarm_computeNextAlignedEpoch(epoch, VIEWER_SUMMARY_BASE_HOUR, VIEWER_SUMMARY_INTERVAL_SECONDS);
 }
 
+// What the restart mark's register holds (see ETH_RESTART_MARK_REGISTER). A board without such a
+// register reads 0 and keeps nothing: there the mark is never found set and never kept, and
+// serviceEthernetLink() does not restart the server for a link that never came up.
+static uint32_t ethRestartMarkRead() {
+#if defined(ARDUINO_OPTA)
+  RTC_HandleTypeDef rtc = {};
+  rtc.Instance = RTC;
+  return HAL_RTCEx_BKUPRead(&rtc, ETH_RESTART_MARK_REGISTER);
+#else
+  return 0;
+#endif
+}
+
+static void ethRestartMarkWrite(uint32_t value) {
+#if defined(ARDUINO_OPTA)
+  RTC_HandleTypeDef rtc = {};
+  rtc.Instance = RTC;
+  HAL_PWR_EnableBkUpAccess();  // the backup registers take no write while their protection is on
+  HAL_RTCEx_BKUPWrite(&rtc, ETH_RESTART_MARK_REGISTER, value);
+#else
+  (void)value;
+#endif
+}
+
+// What the start before this one left: the mark of its restart for the link, with the count of
+// such restarts so far. Looked for once in a start and taken out of its register then, so that it
+// speaks of that start alone. Called as the Ethernet is started in setup(), which is early: a
+// start that is cut short before that (a reset by hand, a flash, a power cut in its first
+// seconds) leaves the mark for the start after it. serviceEthernetLink() calls it as well, so
+// that the restart for a link that never came up is never decided on without the mark having
+// been looked for. A value that is no mark of this build's (another value, a count of 0 or one
+// past ETH_NO_LINK_RESTARTS) is left alone and counts for nothing.
+static void ethRestartMarkTake() {
+  if (gEthRestartMarkTaken) {
+    return;
+  }
+  gEthRestartMarkTaken = true;
+  const uint32_t mark = ethRestartMarkRead();
+  const uint32_t count = mark & ETH_RESTART_MARK_COUNT_MASK;
+  if (mark - count == ETH_RESTART_MARK_VALUE && count >= 1 && count <= ETH_NO_LINK_RESTARTS) {
+    ethRestartMarkWrite(0);
+    gEthRestartsBefore = (uint8_t)count;
+  }
+}
+
+// Asks the network stack to bring the interface up, by DHCP or with the static settings, and
+// waits up to waitMs for it to be up (link and address). True when it is.
+//
+// Ethernet.begin() is told to wait for nothing itself: its own wait kicks no watchdog (see the
+// note at ETH_BEGIN_WAIT_MS). The wait is here, in pieces of ETH_BEGIN_POLL_MS, and safeSleep()
+// kicks the watchdog after each. With waitMs 0 the stack is asked and nothing is waited for: the
+// answer is what the interface is at that moment.
+static bool ethernetBegin(bool useStatic, unsigned long waitMs) {
+  const unsigned long noWait = 0UL;
+  dfuKickWatchdog();  // the call itself can take a while: a start's first one sets the hardware up
+  int up = useStatic
+    ? Ethernet.begin(gMacAddress, gStaticIp, gStaticDns, gStaticGateway, gStaticSubnet, noWait)
+    : Ethernet.begin(gMacAddress, noWait);
+  dfuKickWatchdog();
+  const unsigned long start = millis();
+  while (up == 0 && (millis() - start) < waitMs) {
+    safeSleep(ETH_BEGIN_POLL_MS);
+    up = (Ethernet.linkStatus() == LinkON) ? 1 : 0;
+  }
+  return up != 0;
+}
+
 static void initializeEthernet() {
+  ethRestartMarkTake();
+
   Serial.print(F("Initializing Ethernet..."));
   
   // Check if Ethernet hardware is present
@@ -11246,9 +11309,13 @@ static void initializeEthernet() {
     gMacAddress[3] = 0x11; gMacAddress[4] = 0x20; gMacAddress[5] = 0x10;
   }
 
-  // Spacing out DHCP retries by 1.5 seconds lets the switch or router learn terminal connection,
-  // negotiate, and respond appropriately. Spaced retries are critical for DHCP reservations.
-  const int kMaxAttempts = 4;
+  // Up to ETH_START_ATTEMPTS tries, 1.5 seconds apart, each waiting ETH_BEGIN_WAIT_MS for the
+  // interface to come up: a minute in all, which is how long one try waited before. (With no link
+  // the four tries and the fallback then took 5 minutes of setup(), in which the server handled no
+  // client's notes.) Once the link is up the stack sends its DHCP requests itself, again and
+  // again, so a slow switch or router is waited for; a further try does more than wait only where
+  // the interface's start failed (see the note at ETH_BEGIN_WAIT_MS).
+  const int kMaxAttempts = ETH_START_ATTEMPTS;
   int status = 0;
   bool triedStatic = false;
   bool triedDhcp = false;
@@ -11257,11 +11324,10 @@ static void initializeEthernet() {
   for (int attempt = 1; attempt <= kMaxAttempts && status == 0; ++attempt) {
     if (useStaticForAttempt) {
       triedStatic = true;
-      status = Ethernet.begin(gMacAddress, gStaticIp, gStaticDns, gStaticGateway, gStaticSubnet);
     } else {
       triedDhcp = true;
-      status = Ethernet.begin(gMacAddress);
     }
+    status = ethernetBegin(useStaticForAttempt, ETH_BEGIN_WAIT_MS) ? 1 : 0;
     if (status == 0) {
       Serial.print(F(" attempt "));
       Serial.print(attempt);
@@ -11281,12 +11347,12 @@ static void initializeEthernet() {
     if (gConfig.useStaticIp && !triedDhcp) {
       Serial.println(F(" FAILED - Could not configure Ethernet via Static IP!"));
       Serial.println(F("Static IP failed after retries. Falling back to DHCP as safety..."));
-      status = Ethernet.begin(gMacAddress);
+      status = ethernetBegin(false, ETH_BEGIN_WAIT_MS) ? 1 : 0;
     } else if (!gConfig.useStaticIp && !triedStatic) {
       Serial.println(F(" FAILED - Could not configure Ethernet via DHCP!"));
       Serial.print(F("DHCP failed after retries. Falling back to static IP: "));
       Serial.println(gStaticIp);
-      status = Ethernet.begin(gMacAddress, gStaticIp, gStaticDns, gStaticGateway, gStaticSubnet);
+      status = ethernetBegin(true, ETH_BEGIN_WAIT_MS) ? 1 : 0;
     }
   }
 
@@ -11320,6 +11386,148 @@ static void initializeEthernet() {
     Serial.println(Ethernet.gatewayIP());
     Serial.print(F("Subnet: "));
     Serial.println(Ethernet.subnetMask());
+  }
+}
+
+// The link's watch, from every pass of loop().
+//
+// Every 5 s it looks at the interface, prints a change and keeps since when the link is down.
+//
+// For a link that stays down it asks the network stack again (ethernetBegin(), waiting for
+// nothing): first ETH_RELINK_GRACE_MS after the drop, then every ETH_RECOVER_INTERVAL_MS,
+// ETH_RECOVER_MAX_ATTEMPTS times for one time down. That does something only where the interface
+// is not being brought up at all (see the note at ETH_BEGIN_WAIT_MS). Where the stack is waiting
+// for the link or for DHCP it goes on waiting, and brings the interface up itself when the
+// network is back. Nothing here waits, so loop() goes on handling the clients' notes. (An ask
+// takes time only where it has to start the interface's hardware, which setup() then could not:
+// a few seconds, with the watchdog kicked before and after.)
+//
+// The server restarts itself for the network in two cases, and a server whose cable is out or
+// whose DHCP server is away still comes to rest:
+//  - The link worked earlier since this start, and the asking has not brought it back: a reset
+//    (as since v1.9.22), not within ETH_RECOVER_BOOT_GRACE_MS of the start, so that MCUboot's
+//    confirmation of the firmware is written first. The start after it has no link that worked
+//    earlier, so this reset is not repeated.
+//  - The link has not come up since this start, for ETH_NO_LINK_RESTART_MS: a reset, and after
+//    ETH_NO_LINK_RESTARTS of them one after the other, none. (A USB flash often leaves the link
+//    down for the first start, and a restart is one more try at it: see the note at
+//    ETH_BEGIN_WAIT_MS.) The mark is set and read back first (ethRestartMarkWrite()), with the
+//    restart's number in it. The start after it finds the mark, takes it out of its register
+//    (ethRestartMarkTake()) and goes on from its number; the start after the last of them does
+//    not restart for a link that never comes up. Where the mark does not read back as written,
+//    the server does not restart.
+// So a server that starts with no network restarts ETH_NO_LINK_RESTARTS times, 5 minutes apart,
+// and then stays up without the network until it is back (the network stack brings the
+// interface up by itself then). One whose cable is pulled while it runs is reset once before
+// that, about 2 minutes after the pull. A start that follows anything else (a power cut, a
+// flash, a reset by hand) begins the count anew. (One exception: where that cut short the start
+// after such a restart in its first seconds, before its Ethernet was started, the mark is still
+// there, and the start that finds it goes on from its number.)
+static void serviceEthernetLink(unsigned long now) {
+  ethRestartMarkTake();  // setup() has done it with the Ethernet's start; nothing below decides without it
+
+  // Check for link state changes and display IP when link comes up
+  if (now - gLastLinkCheckMillis > 5000UL) {
+    gLastLinkCheckMillis = now;
+    bool linkUp = (Ethernet.linkStatus() == LinkON);
+    if (linkUp && !gLastLinkState) {
+      // Link just came up
+      gEverLinkedThisBoot = true;
+      Serial.println(F("----------------------------------"));
+      Serial.println(F("Network link established!"));
+      Serial.print(F("Local IP Address: "));
+      Serial.println(Ethernet.localIP());
+      Serial.print(F("Gateway: "));
+      Serial.println(Ethernet.gatewayIP());
+      Serial.print(F("Subnet Mask: "));
+      Serial.println(Ethernet.subnetMask());
+      Serial.println(F("----------------------------------"));
+      if (gEthRecoverAttempts > 0) {
+        // The stack was asked again while the link was down: a new listener for the interface as
+        // it is now. end() first, which frees the old LISTEN PCB (v1.9.26: the Opta's LWIP socket
+        // pool is only 4 deep, and a begin() without it leaked one each time).
+        gWebServer.end();
+        gWebServer.begin();
+      }
+      if (gEthRestartsBefore > 0) {
+        char line[96];
+        snprintf(line, sizeof(line), "Ethernet link up after restart %u of %u for it",
+                 (unsigned int)gEthRestartsBefore, (unsigned int)ETH_NO_LINK_RESTARTS);
+        gEthRestartsBefore = 0;  // told once; nothing below asks after a link that was up
+        Serial.println(line);
+        addServerSerialLog(line, "info", "network");
+      }
+    } else if (!linkUp && gLastLinkState) {
+      // Link just went down
+      Serial.println(F("WARNING: Network link lost!"));
+    }
+    // Track how long the link has been continuously down (drives the recovery below).
+    if (linkUp) {
+      gLinkDownSinceMs = 0;
+      gEthRecoverAttempts = 0;
+    } else if (gLinkDownSinceMs == 0) {
+      gLinkDownSinceMs = now;
+    }
+    gLastLinkState = linkUp;
+  }
+
+  // A link that stays down: ask the stack again a few times, and reset for a link that worked
+  // earlier since this start.
+  if (gLinkDownSinceMs != 0 && Ethernet.linkStatus() != LinkON) {
+    unsigned long downFor = now - gLinkDownSinceMs;
+    if (downFor > ETH_RELINK_GRACE_MS && (now - gLastEthRecoverMs) > ETH_RECOVER_INTERVAL_MS) {
+      gLastEthRecoverMs = now;
+      bool lastAsk = false;  // this pass made the last ask of this time down
+      if (gEthRecoverAttempts < ETH_RECOVER_MAX_ATTEMPTS) {
+        gEthRecoverAttempts++;
+        Serial.print(F("Ethernet down "));
+        Serial.print(downFor / 1000UL);
+        Serial.print(F("s - recovery attempt "));
+        Serial.println(gEthRecoverAttempts);
+        addServerSerialLog("Ethernet link down; asking the network stack again", "warn", "network");
+        ethernetBegin(gConfig.useStaticIp, 0UL);
+        lastAsk = (gEthRecoverAttempts == ETH_RECOVER_MAX_ATTEMPTS);
+      }
+      if (gEthRecoverAttempts >= ETH_RECOVER_MAX_ATTEMPTS && Ethernet.linkStatus() != LinkON) {
+        if (gEverLinkedThisBoot && now > ETH_RECOVER_BOOT_GRACE_MS) {
+          Serial.println(F("Ethernet recovery exhausted - soft reset to re-init the PHY stack"));
+          addServerSerialLog("Ethernet recovery exhausted; soft reset", "warn", "network");
+          Serial.flush();
+          NVIC_SystemReset();
+        }
+        if (lastAsk) {
+          Serial.println(F("Ethernet still down - the network stack goes on waiting for the link"));
+        }
+      }
+    }
+  }
+
+  // A link that has not come up since this start: a restart, ETH_NO_LINK_RESTARTS of them one
+  // after the other at the most.
+  if (!gNoLinkRestartSettled && !gEverLinkedThisBoot && now >= ETH_NO_LINK_RESTART_MS &&
+      Ethernet.linkStatus() != LinkON) {
+    gNoLinkRestartSettled = true;
+    char line[96];
+    if (gEthRestartsBefore >= ETH_NO_LINK_RESTARTS) {
+      snprintf(line, sizeof(line), "Ethernet still down after restart %u of %u for it - staying up without it",
+               (unsigned int)gEthRestartsBefore, (unsigned int)ETH_NO_LINK_RESTARTS);
+      Serial.println(line);
+      addServerSerialLog(line, "warn", "network");
+    } else {
+      const uint32_t mark = ETH_RESTART_MARK_VALUE + gEthRestartsBefore + 1UL;
+      ethRestartMarkWrite(mark);
+      if (ethRestartMarkRead() == mark) {
+        snprintf(line, sizeof(line), "Ethernet has not come up since the start - restart %u of %u to start it anew",
+                 (unsigned int)gEthRestartsBefore + 1U, (unsigned int)ETH_NO_LINK_RESTARTS);
+        Serial.println(line);
+        addServerSerialLog(line, "warn", "network");
+        Serial.flush();
+        NVIC_SystemReset();
+      } else {
+        Serial.println(F("Ethernet has not come up since the start - no restart (its mark was not kept)"));
+        addServerSerialLog("Ethernet not up since the start; no restart (mark not kept)", "warn", "network");
+      }
+    }
   }
 }
 
