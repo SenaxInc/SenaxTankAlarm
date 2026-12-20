@@ -584,6 +584,17 @@ struct SensorRecord {
   float currentValue;         // Latest reading in the sensor's own measurement unit
                               // (inches for level, psi for pressure, rpm for engines,
                               // gpm for flow, 1.0/0.0 for digital float switches).
+  // When currentValue was measured, in whole seconds, where the note that brought the value
+  // says so (noteValueEpoch() for a telemetry or an alarm note; a daily report's and an
+  // unload's own time). 0: no note dated the value. That is a value out of a registry file
+  // that an older version saved, the stand-in for a faulted read or for a note without a
+  // level, the level in an alarm's clear or in a relay timeout's note, and an older client's
+  // value that it flagged, sent on demand or sent in an alarm note.
+  // A sensor's 24 hour change is counted back from here (sensorChange24h()) and not from
+  // lastUpdateEpoch, which for a telemetry or an alarm note is when the note reached the
+  // server: minutes after the reading as a rule, hours or days after it when the client was
+  // out of reach or sent the value again.
+  double readingEpoch;
   float sensorMa;             // Raw 4-20mA sensor reading (0 if not available)
   float sensorVoltage;        // Raw voltage sensor reading (0 if not available)
   // Fix 13 (v2.0.52): Transient fault string from current-loop sensor reads.
@@ -601,9 +612,6 @@ struct SensorRecord {
   char alarmType[24];
   double lastUpdateEpoch;
   double firstSeenEpoch;        // When this record was first created (for archive naming)
-  // 24-hour change tracking (computed server-side)
-  float previousValue;        // Reading from ~24h ago, in the sensor's own measurement unit
-  double previousLevelEpoch;  // When the previous value was recorded
   // Rate limiting for SMS alerts
   double lastSmsAlertEpoch;
   uint8_t smsAlertsInLastHour;
@@ -1070,6 +1078,9 @@ static void loadHotTierSnapshot();
 static bool loadFtpArchiveCached(uint16_t year, uint8_t month);
 static void populateStatsFromFtpCache(const char *clientUid, uint8_t sensorIndex, JsonObject &statsObj);
 static SensorHourlyHistory *findOrCreateSensorHistory(const char *clientUid, uint8_t sensorIndex);
+static const SensorHourlyHistory *findSensorHistory(const char *clientUid, uint8_t sensorIndex);
+static bool sensorChange24h(const SensorRecord &rec, float *change);
+static void dailyReadingEndsFault(SensorRecord &rec, JsonObjectConst reading);
 static void pruneHotTierIfNeeded();
 // S-D03: noinline keeps its warm-summary buffer (~1.4 KB) out of loop()'s stack frame
 static bool archiveMonthToFtp(uint16_t year, uint8_t month) __attribute__((noinline));
@@ -1390,9 +1401,46 @@ static double gLastViewerSummaryEpoch = 0.0;
 static unsigned long gLastPollMillis = 0;
 static unsigned long gLastLinkCheckMillis = 0;
 static bool gLastLinkState = false;
-// v1.9.22 autonomous Ethernet recovery (the Opta LAN8742 PHY often fails to relink after a
-// soft reset from a USB-DFU flash or NVIC_SystemReset, historically needing a manual re-flash
-// or power cycle).
+// Ethernet start and recovery (the link often stays down for the first start after a USB-DFU
+// flash; see CODE REVIEW/CODE_REVIEW_06152026_OPTA_POST_DFU_ETHERNET.md).
+//
+// What the code below goes by, read in the Opta core's Ethernet library and its mbed OS network
+// stack (core 4.6.0):
+//  - Ethernet.begin() asks the stack to bring the interface up and then waits for that itself,
+//    60 s unless it is told otherwise, kicking no watchdog. The stack carries on after the call
+//    has returned: when the cable or the DHCP server comes back, the interface comes up with no
+//    further call.
+//  - Another Ethernet.begin() while the stack still waits for the link or for DHCP changes
+//    nothing in the stack (it answers "busy"). It does something only where the interface is
+//    not being brought up at all: its start failed, or DHCP could not be started.
+//  - The PHY (LAN8742) gets its hardware reset where the interface's hardware is started: at a
+//    start's first Ethernet.begin(), and at no later one once that has worked. Only a restart
+//    starts the PHY anew.
+//
+// v1.9.22 had loop() run initializeEthernet() again for a link that stayed down. Its first
+// Ethernet.begin() then waited its 60 s under a watchdog of 30 s, so that the watchdog restarted
+// the server: about 6 minutes after a start with no link, and every 6 minutes from then on for
+// as long as the network was away. (By the reading above it was that restart, and not the
+// second begin, that brought the link back after a USB flash.) Now no Ethernet.begin() waits:
+// ethernetBegin() does the waiting, in pieces that kick the watchdog. loop() asks the stack
+// again a few times without waiting, and the server restarts itself for a link that has not
+// come up since its start a few times, 5 minutes apart, and then stays up without it. See
+// serviceEthernetLink().
+//
+// Why more than once: a restart is one more try at the link, not a sure cure. The start after a
+// USB flash follows a software reset itself (the bootloader's, when the upload ends), and it is
+// the start that often has no link. In the June review's history a second flash brought the link
+// back in three of the four cases where the first had not, and in the fourth about four flashes
+// in a row did not: that one took a power cycle, which no number of restarts replaces.
+#ifndef ETH_BEGIN_WAIT_MS
+#define ETH_BEGIN_WAIT_MS 15000UL          // a try at the start waits this long for the interface to come up
+#endif
+#ifndef ETH_BEGIN_POLL_MS
+#define ETH_BEGIN_POLL_MS 100UL            // that wait looks at the interface this often, and kicks the watchdog
+#endif
+#ifndef ETH_START_ATTEMPTS
+#define ETH_START_ATTEMPTS 4               // tries at the start in the mode set (4 x 15 s: as long as one try waited before)
+#endif
 #ifndef ETH_RELINK_GRACE_MS
 #define ETH_RELINK_GRACE_MS 20000UL        // wait this long after a drop before attempting recovery
 #endif
@@ -1400,15 +1448,46 @@ static bool gLastLinkState = false;
 #define ETH_RECOVER_INTERVAL_MS 30000UL    // minimum spacing between recovery attempts
 #endif
 #ifndef ETH_RECOVER_MAX_ATTEMPTS
-#define ETH_RECOVER_MAX_ATTEMPTS 4         // re-begin this many times before escalating to a reset
+#define ETH_RECOVER_MAX_ATTEMPTS 4         // ask the stack again this many times, then (a link that worked earlier) reset
 #endif
 #ifndef ETH_RECOVER_BOOT_GRACE_MS
 #define ETH_RECOVER_BOOT_GRACE_MS 120000UL // never auto-reset within the first 2 min of boot
 #endif
+#ifndef ETH_NO_LINK_RESTART_MS
+#define ETH_NO_LINK_RESTART_MS 300000UL    // a link that has not come up this long after the start: restart
+#endif
+#ifndef ETH_NO_LINK_RESTARTS
+#define ETH_NO_LINK_RESTARTS 6             // such restarts one after the other at the most; then the server stays up
+#endif
+// The mark that the server restarted itself for a link that never came up, which the start after
+// it has to find: one of the STM32's RTC backup registers. They keep their value through a reset,
+// and writing one wears no flash. (The core gives the bootloader its word the same way, in DR0,
+// at the 1200 bps touch of each upload. DR0 to DR8 are taken, by the bootloader, the OTA code,
+// MCUboot and the reset reason: STM32H747_System.h in the core. Nothing else in the core or in
+// these sketches uses DR20.) The mark is ETH_RESTART_MARK_VALUE with a count in its low byte: how
+// many such restarts have followed one another, 1 to ETH_NO_LINK_RESTARTS. The start after the
+// restart takes the mark out of the register as it starts its Ethernet (ethRestartMarkTake()),
+// so the mark speaks of that one start and of no later one.
+#ifndef ETH_RESTART_MARK_REGISTER
+#define ETH_RESTART_MARK_REGISTER RTC_BKP_DR20
+#endif
+#ifndef ETH_RESTART_MARK_VALUE
+#define ETH_RESTART_MARK_VALUE 0x4E4C4B00UL  // "NLK", and the count in the low byte
+#endif
+#define ETH_RESTART_MARK_COUNT_MASK 0xFFUL
 static unsigned long gLinkDownSinceMs = 0;   // when the link was first seen down (0 = up)
-static uint8_t gEthRecoverAttempts = 0;      // re-begin attempts since the link went down
+static uint8_t gEthRecoverAttempts = 0;      // times the stack was asked again since the link went down
 static bool gEverLinkedThisBoot = false;     // gate auto-reset so a cable-out unit never boot-loops
 static unsigned long gLastEthRecoverMs = 0;  // time of the last recovery attempt
+static bool gEthRestartMarkTaken = false;    // this start has looked for the mark of a restart for the link (and cleared it)
+static uint8_t gEthRestartsBefore = 0;       // restarts for a link that never came up that led to this start, one after the other
+static bool gNoLinkRestartSettled = false;   // this start has decided on its restart for a link that never came up
+static_assert(ETH_NO_LINK_RESTART_MS >= ETH_RECOVER_BOOT_GRACE_MS,
+              "the restart for a link that never came up must not come within the start's grace time");
+static_assert(ETH_NO_LINK_RESTARTS >= 1 && ETH_NO_LINK_RESTARTS <= ETH_RESTART_MARK_COUNT_MASK,
+              "the count of restarts for a link that never came up has the mark's low byte");
+static_assert(ETH_RESTART_MARK_VALUE != 0 && (ETH_RESTART_MARK_VALUE & ETH_RESTART_MARK_COUNT_MASK) == 0,
+              "the mark's low byte is the count's");
 
 static double gLastHeartbeatPersistEpoch = 0.0;
 static double gLastHeartbeatFileEpoch = 0.0;
@@ -1615,7 +1694,7 @@ static const char *const kOneStepSaveFiles[] = {
 
 // What must be right in sensor_registry.json after a restart: which sensors there are,
 // their names and kinds, alarms, the text-message limits and snoozes. The readings (level,
-// mA, volts, the time of the last report, the 24-hour comparison) are left out: when only
+// mA, volts, the time of the last report) are left out: when only
 // those changed, the periodic save may wait (FLASH_REGISTRY_READINGS_SAVE_MS), unless a
 // report ended a long silence (sensorRegistryBehind() below). Every field that
 // saveSensorRegistry() saves is read here or is one of those readings: tests/host/flash_save
@@ -3163,7 +3242,7 @@ funct)HTML" R"HTML(ion renderPauseBtn(){const btn=pause_els.btn;if(!btn)return;i
 async funct)HTML" R"HTML(ion togglePauseFlow(){const targetPaused=!pause_state.paused;try{const res=await fetch('/api/pause',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({paused:targetPaused})});if(!res.ok){const text=await res.text();throw new Error(text||'Pause toggle failed');}const data=await res.json();pause_state.paused=!!data.paused;renderPauseBtn();showPauseToast(pause_state.paused?'Paused for maintenance':'Resumed');}catch(err){showPauseToast(err.message||'Pause toggle failed',true);}}(async ()=>{function escapeHtml(str){if(!str)return'';const s=str;return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#039;');}
 funct)HTML" R"HTML(ion showToast(message,isError){const toast = document.getElementById('toast');toast.textContent = message;toast.style.background = isError ? '#dc2626':'#0284c7';toast.classList.add('show');setTimeout(()=> toast.classList.remove('show'),2500);}
 funct)HTML" R"HTML(ion formatEpoch(epoch){if(!epoch)return '--';const date = new Date(epoch * 1000);if(isNaN(date.getTime()))return '--';return date.toLocaleString(undefined,{year:'numeric',month:'short',day:'numeric',hour:'numeric',minute:'2-digit'});}
-funct)HTML" R"HTML(ion formatLevel(value,unit){if(typeof value !== 'number' || !isFinite(value)|| value < 0){return '--';}if(!unit||unit==='inches'){const feet = Math.floor(value / 12);const remainingInches = value % 12;if(feet === 0){return `${remainingInches.toFixed(1)}"`;}return `${feet}' ${remainingInches.toFixed(1)}"`;}return `${value.toFixed(2)} ${unit}`;}function parseSensorKey(key){const s=String(key||'');const i=s.lastIndexOf(':');if(i<=0)return null;const tail=s.slice(i+1);const idx=parseInt(tail,10);if(!/^\d{1,3}$/.test(tail)||idx<1||idx>255)return null;return{clientUid:s.slice(0,i),sensorIndex:idx};}function getSensorUnit(clientUid,sensorIdx){const t=sensors.find(x=>x.client===clientUid&&x.sensorIndex===sensorIdx);if(t&&t.measurementUnit&&t.measurementUnit!=='inches')return t.measurementUnit;if(t&&t.objectType&&t.objectType!=='tank')return t.measurementUnit||'units';return 'inches';}let sensors = [];let calibrations = [];let calibrationLogs = [];async funct)HTML" R"HTML(ion loadSensors(){try{const response = await fetch('/api/sensors');if(!response.ok)throw new Error('Failed to load sensors');const data = await response.json();sensors = (data.sensors || []).map(t=>({client:t.c,sensorIndex:t.k,site:t.s,label:t.n,contents:t.cn||'',currentValue:t.l,sensorMa:t.ma||0,sensorType:t.st||'',objectType:t.ot||'tank',measurementUnit:t.mu||'inches',delta:t.d,previousEpoch:t.pe,alarmActive:t.a,alarmType:t.at,lastUpdate:t.u,userNumber:t.un||0}));populateSensorDropdowns();}catch(err){console.error('Error loading sensors:',err);showToast('Failed to load tank list',true);}}
+funct)HTML" R"HTML(ion formatLevel(value,unit){if(typeof value !== 'number' || !isFinite(value)|| value < 0){return '--';}if(!unit||unit==='inches'){const feet = Math.floor(value / 12);const remainingInches = value % 12;if(feet === 0){return `${remainingInches.toFixed(1)}"`;}return `${feet}' ${remainingInches.toFixed(1)}"`;}return `${value.toFixed(2)} ${unit}`;}function parseSensorKey(key){const s=String(key||'');const i=s.lastIndexOf(':');if(i<=0)return null;const tail=s.slice(i+1);const idx=parseInt(tail,10);if(!/^\d{1,3}$/.test(tail)||idx<1||idx>255)return null;return{clientUid:s.slice(0,i),sensorIndex:idx};}function getSensorUnit(clientUid,sensorIdx){const t=sensors.find(x=>x.client===clientUid&&x.sensorIndex===sensorIdx);if(t&&t.measurementUnit&&t.measurementUnit!=='inches')return t.measurementUnit;if(t&&t.objectType&&t.objectType!=='tank')return t.measurementUnit||'units';return 'inches';}let sensors = [];let calibrations = [];let calibrationLogs = [];async funct)HTML" R"HTML(ion loadSensors(){try{const response = await fetch('/api/sensors');if(!response.ok)throw new Error('Failed to load sensors');const data = await response.json();sensors = (data.sensors || []).map(t=>({client:t.c,sensorIndex:t.k,site:t.s,label:t.n,contents:t.cn||'',currentValue:t.l,sensorMa:t.ma||0,sensorType:t.st||'',objectType:t.ot||'tank',measurementUnit:t.mu||'inches',delta:t.d,alarmActive:t.a,alarmType:t.at,lastUpdate:t.u,userNumber:t.un||0}));populateSensorDropdowns();}catch(err){console.error('Error loading sensors:',err);showToast('Failed to load tank list',true);}}
 funct)HTML" R"HTML(ion populateSensorDropdowns(){const sensorSelect = document.getElementById('sensorSelect');const logSensorFilter = document.getElementById('logSensorFilter');sensorSelect.innerHTML = '<option value="">-- Select a sensor --</option>';logSensorFilter.innerHTML = '<option value="">All Sensors</option>';const uniqueTanks = new Map();sensors.forEach(t =>{const key = `${t.client}:${t.sensorIndex}`;if(!uniqueTanks.has(key)){uniqueTanks.set(key,{client:t.client,sensorIndex:t.sensorIndex,site:t.site,label:t.label || `Sensor ${t.sensorIndex}`,heightInches:t.heightInches || 0,currentValue:t.currentValue || 0,sensorMa:t.sensorMa || 0,lastUpdate:t.lastUpdate || 0,objectType:t.objectType||'tank',measurementUnit:t.measurementUnit||'inches',userNumber:t.userNumber||0});}});uniqueTanks.forEach((tank,key)=>{const option = document.createElement('option');option.value = key;const typeTag=tank.objectType==='tank'?'':'['+tank.objectType.toUpperCase()+'] ';option.textContent = `${typeTag}${tank.site} - ${tank.label}${tank.userNumber?' #'+tank.userNumber:''}`;sensorSelect.appendChild(option.cloneNode(true));logSensorFilter.appendChild(option);});}function updateLevelInput(){const sel=document.getElementById('sensorSelect').value;if(!sel){document.getElementById('levelInputTank').style.display='flex';document.getElementById('levelInputGeneric').style.display='none';return;}const sk=parseSensorKey(sel);const tank=sk?sensors.find(t=>t.client===sk.clientUid&&t.sensorIndex===sk.sensorIndex):null;const ot=tank?tank.objectType:'tank';const mu=tank?tank.measurementUnit:'inches';if(ot==='tank'||mu==='inches'){document.getElementById('levelInputTank').style.display='flex';document.getElementById('levelInputGeneric').style.display='none';}else{document.getElementById('levelInputTank').style.display='none';document.getElementById('levelInputGeneric').style.display='block';document.getElementById('levelUnitLabel').textContent=mu.toUpperCase();}}document.getElementById('sensorSelect').addEventListener('change',updateLevelInput);
 async funct)HTML" R"HTML(ion loadCalibrationData(){try{const response = await fetch('/api/calibration');if(!response.ok)throw new Error('Failed to load calibration data');const data = await response.json();calibrations = data.calibrations || [];calibrationLogs = data.logs || [];updateCalibrationStats();updateCalibrationTable();updateCalibrationLog();}catch(err){console.error('Error loading calibration data:',err);}}
 funct)HTML" R"HTML(ion updateCalibrationStats(){const total = sensors.length > 0 ? new Set(sensors.map(t => `${t.client}:${t.sensorIndex}`)).size:0;const calibrated = calibrations.filter(c => c.hasLearnedCalibration).length;const learning = calibrations.filter(c => !c.hasLearnedCalibration && c.entryCount > 0).length;const uncalibrated = total - calibrated - learning;document.getElementById('statTotalTanks').textContent = total;document.getElementById('statCalibrated').textContent = calibrated;document.getElementById('statLearning').textContent = learning;document.getElementById('statUncalibrated').textContent = Math.max(0,uncalibrated);}
@@ -3178,18 +3257,25 @@ funct)HTML" R"HTML(ion showPauseToast(message,isError){if(!pause_els.toast)retur
 funct)HTML" R"HTML(ion renderPauseBtn(){const btn=pause_els.btn;if(!btn)return;if(pause_state.paused){btn.classList.add('paused');btn.style.display='';btn.textContent='Unpause';btn.title='Resume data flow';}else{btn.classList.remove('paused');btn.style.display='none';}}
 async funct)HTML" R"HTML(ion togglePauseFlow(){const targetPaused=!pause_state.paused;try{const res=await fetch('/api/pause',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({paused:targetPaused})});if(!res.ok){const text=await res.text();throw new Error(text||'Pause toggle failed');}const data=await res.json();pause_state.paused=!!data.paused;renderPauseBtn();showPauseToast(pause_state.paused?'Paused for maintenance':'Resumed');}catch(err){showPauseToast(err.message||'Pause toggle failed',true);}}(async ()=>{const CHART_COLORS=['#2563eb','#10b981','#f59e0b','#ef4444','#8b5cf6','#ec4899','#06b6d4','#84cc16'];function escapeHtml(s){if(!s)return'';return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#039;');}function escapeCsv(s){if(!s)return'';return String(s).replace(/"/g,'""');}let levelChart=null;let alarmChart=null;let voltageChart=null;let historicalData={sites:{},sensors:[],alarms:[],voltage:[]};funct)HTML" R"HTML(ion showToast(message,isError){const toast=document.getElementById('toast');toast.textContent=message;toast.style.background=isError?'#dc2626':'#0284c7';toast.classList.add('show');setTimeout(()=>toast.classList.remove('show'),2500);}
 funct)HTML" R"HTML(ion formatLevel(inches){if(typeof inches!=='number'||!isFinite(inches))return'--';const feet=Math.floor(inches/12);const rem=inches%12;return feet>0?`${feet}' ${rem.toFixed(1)}"`:`${rem.toFixed(1)}"`;}
+funct)HTML" R"HTML(ion unitLabel(mu,ot){const abr={inches:'in',psi:'psi',rpm:'rpm',gpm:'gpm'};if(mu){const k=mu.toLowerCase();return abr[k]||mu;}if(ot==='gas')return'psi';if(ot==='rpm')return'rpm';if(ot==='flow')return'gpm';return'in';}
+funct)HTML" R"HTML(ion sensorUnit(t){return unitLabel(typeof t.measurementUnit==='string'?t.measurementUnit:'',t.objectType);}
+funct)HTML" R"HTML(ion unitName(t){const u=sensorUnit(t);return u==='in'?'inches':u;}
+funct)HTML" R"HTML(ion formatReading(t,value){const u=sensorUnit(t);if(u==='in')return formatLevel(value);if(typeof value!=='number'||!isFinite(value))return'--';return`${value.toFixed(1)} ${escapeHtml(u)}`;}
+funct)HTML" R"HTML(ion formatChange(t,change){const u=sensorUnit(t);return`${change>=0?'+':''}${change.toFixed(1)}${u==='in'?'"':' '+escapeHtml(u)} 24h`;}
+funct)HTML" R"HTML(ion unitsOf(list){return Array.from(new Set(list.map(sensorUnit)));}
+funct)HTML" R"HTML(ion axisTitle(units){if(units.length>1)return'Reading (mixed units)';const u=units[0]||'in';return u==='in'?'Level (inches)':`Reading (${u})`;}
 funct)HTML" R"HTML(ion formatEpoch(epoch){if(!epoch)return'--';const d=new Date(epoch*1000);return d.toLocaleString(undefined,{month:'short',day:'numeric',hour:'numeric',minute:'2-digit'});}
 funct)HTML" R"HTML(ion initEmptyData(){historicalData={sites:{},sensors:[],alarms:[],voltage:[]};}
 funct)HTML" R"HTML(ion updateStats(){const totalSensors=historicalData.sensors.length;const now=Date.now()/1000;const today=now-86400;const week=now-7*86400;const alarmsToday=historicalData.alarms.filter(a=>a.timestamp>today).length;const alarmsWeek=historicalData.alarms.filter(a=>a.timestamp>week).length;document.getElementById('statTotalTanks').textContent=totalSensors;document.getElementById('statAlarmsToday').textContent=alarmsToday;document.getElementById('statAlarmsWeek').textContent=alarmsWeek;}
 funct)HTML" R"HTML(ion populateFilters(){const siteSelect=document.getElementById('siteFilter');const sensorSelect=document.getElementById('sensorFilter');siteSelect.innerHTML='<option value="all">All Sites</option>';Object.keys(historicalData.sites).sort().forEach(site=>{const opt=document.createElement('option');opt.value=site;opt.textContent=site;siteSelect.appendChild(opt);});sensorSelect.innerHTML='<option value="all">All Sensors</option>';historicalData.sensors.forEach((t,i)=>{const opt=document.createElement('option');opt.value=i;opt.textContent=`${t.site} - ${t.label}`;sensorSelect.appendChild(opt);});}
 funct)HTML" R"HTML(ion getFilteredData(){const site=document.getElementById('siteFilter').value;const sensorIdx=document.getElementById('sensorFilter').value;const range=document.getElementById('rangeSelect').value;const now=Date.now()/1000;let cutoff=now-30*86400;let cutoffEnd=now;if(range==='24h')cutoff=now-86400;else if(range==='7d')cutoff=now-7*86400;else if(range==='90d')cutoff=now-90*86400;else if(range==='6mo')cutoff=now-180*86400;else if(range==='1yr')cutoff=now-365*86400;else if(range==='2yr')cutoff=now-730*86400;else if(range==='custom'){const sd=document.getElementById('startDate').value;const ed=document.getElementById('endDate').value;if(sd)cutoff=new Date(sd).getTime()/1000;if(ed)cutoffEnd=new Date(ed+'T23:59:59').getTime()/1000;}let sensors=historicalData.sensors;if(site!=='all')sensors=sensors.filter(t=>t.site===site);if(sensorIdx!=='all')sensors=[historicalData.sensors[parseInt(sensorIdx)]];return{sensors,cutoff,cutoffEnd};}
-funct)HTML" R"HTML(ion renderLevelChart(){const ctx=document.getElementById('levelChart').getContext('2d');const{sensors,cutoff,cutoffEnd}=getFilteredData();if(levelChart)levelChart.destroy();const datasets=sensors.slice(0,8).map((tank,i)=>{const data=tank.readings.filter(r=>r.timestamp>=cutoff&&r.timestamp<=cutoffEnd).map(r=>({x:new Date(r.timestamp*1000),y:r.level}));return{label:`${tank.site} - ${tank.label}`,data,borderColor:CHART_COLORS[i%CHART_COLORS.length],backgroundColor:CHART_COLORS[i%CHART_COLORS.length]+'20',fill:false,tension:0.3,pointRadius:0};});levelChart=new Chart(ctx,{type:'line',data:{datasets},options:{responsive:true,maintainAspectRatio:false,interaction:{intersect:false,mode:'index'},scales:{x:{type:'time',time:{unit:'day',tooltipFormat:'MMM d, yyyy, h:mm a',displayFormats:{hour:'MMM d, HH:mm',day:'MMM d'}},grid:{color:'var(--chart-grid)'}},y:{title:{display:true,text:'Level (inches)'},grid:{color:'var(--chart-grid)'}}},plugins:{legend:{position:'bottom'}}}});}
+funct)HTML" R"HTML(ion renderLevelChart(){const ctx=document.getElementById('levelChart').getContext('2d');const{sensors,cutoff,cutoffEnd}=getFilteredData();if(levelChart)levelChart.destroy();const shown=sensors.slice(0,8);const units=unitsOf(shown);const datasets=shown.map((tank,i)=>{const data=tank.readings.filter(r=>r.timestamp>=cutoff&&r.timestamp<=cutoffEnd).map(r=>({x:new Date(r.timestamp*1000),y:r.level}));return{label:`${tank.site} - ${tank.label}${units.length>1?` (${sensorUnit(tank)})`:''}`,data,borderColor:CHART_COLORS[i%CHART_COLORS.length],backgroundColor:CHART_COLORS[i%CHART_COLORS.length]+'20',fill:false,tension:0.3,pointRadius:0};});levelChart=new Chart(ctx,{type:'line',data:{datasets},options:{responsive:true,maintainAspectRatio:false,interaction:{intersect:false,mode:'index'},scales:{x:{type:'time',time:{unit:'day',tooltipFormat:'MMM d, yyyy, h:mm a',displayFormats:{hour:'MMM d, HH:mm',day:'MMM d'}},grid:{color:'var(--chart-grid)'}},y:{title:{display:true,text:axisTitle(units)},grid:{color:'var(--chart-grid)'}}},plugins:{legend:{position:'bottom'}}}});}
 funct)HTML" R"HTML(ion renderAlarmChart(){const ctx=document.getElementById('alarmChart').getContext('2d');if(alarmChart)alarmChart.destroy();const sites=Object.keys(historicalData.sites);const highCounts=sites.map(s=>historicalData.alarms.filter(a=>a.site===s&&a.type==='HIGH').length);const lowCounts=sites.map(s=>historicalData.alarms.filter(a=>a.site===s&&a.type==='LOW').length);alarmChart=new Chart(ctx,{type:'bar',data:{labels:sites,datasets:[{label:'High Alarms',data:highCounts,backgroundColor:'#ef4444'},{label:'Low Alarms',data:lowCounts,backgroundColor:'#f59e0b'}]},options:{responsive:true,maintainAspectRatio:false,scales:{x:{stacked:true,grid:{display:false}},y:{stacked:true,beginAtZero:true,title:{display:true,text:'Alarm Count'}}},plugins:{legend:{position:'bottom'}}}});}
 funct)HTML" R"HTML(ion renderVoltageChart(){const ctx=document.getElementById('voltageChart').getContext('2d');if(voltageChart)voltageChart.destroy();const data=historicalData.voltage.map(v=>({x:new Date(v.timestamp*1000),y:v.voltage}));if(!data.length){voltageChart=null;return;}var vals=data.map(d=>d.y);var vMin=Math.min(...vals);var vMax=Math.max(...vals);var yMin,yMax;if(vMax<=6){yMin=0;yMax=6;}else if(vMax<=15){yMin=10;yMax=15;}else{yMin=Math.floor(vMin-1);yMax=Math.ceil(vMax+1);}voltageChart=new Chart(ctx,{type:'line',data:{datasets:[{label:'VIN Voltage',data,borderColor:'#10b981',backgroundColor:'#10b98120',fill:true,tension:0.3,pointRadius:0}]},options:{responsive:true,maintainAspectRatio:false,scales:{x:{type:'time',time:{unit:'day',tooltipFormat:'MMM d, yyyy, h:mm a'},grid:{color:'var(--chart-grid)'}},y:{min:yMin,max:yMax,title:{display:true,text:'Voltage (V)'},grid:{color:'var(--chart-grid)'}}},plugins:{legend:{display:false}}}});}
 funct)HTML" R"HTML(ion createSparkline(container,data){const width=container.clientWidth||100;const height=40;const canvas=document.createElement('canvas');canvas.width=width;canvas.height=height;container.appendChild(canvas);const ctx=canvas.getContext('2d');if(!data||data.length<2)return;const values=data.map(d=>d.level);const min=Math.min(...values);const max=Math.max(...values);const range=max-min||1;ctx.strokeStyle='#2563eb';ctx.lineWidth=1.5;ctx.beginPath();data.forEach((d,i)=>{const x=i/(data.length-1)*width;const y=height-(d.level-min)/range*height;if(i===0)ctx.moveTo(x,y);else ctx.lineTo(x,y);});ctx.stroke();}
-funct)HTML" R"HTML(ion renderSites(){const container=document.getElementById('sitesContainer');container.innerHTML='';Object.keys(historicalData.sites).sort().forEach(siteName=>{const sensors=historicalData.sites[siteName];const alarmCount=historicalData.alarms.filter(a=>a.site===siteName).length;const siteCard=document.createElement('div');siteCard.className='site-card';siteCard.innerHTML=`<div class="site-header" onclick="this.nextElementSibling.classList.toggle('expanded')"><h3>${escapeHtml(siteName)}</h3><div class="site-stats"><span>${sensors.length} Tank${sensors.length!==1?'s':''}</span>${alarmCount>0?`<span class="alarm-badge">${alarmCount} Alarms</span>`:''}</div></div><div class="site-content"><div class="sensor-grid"></div></div>`;const grid=siteCard.querySelector('.sensor-grid');sensors.forEach(tank=>{const change=tank.change24h||0;const changeClass=change>=0?'positive':'negative';const changeSign=change>=0?'+':'';const tankCard=document.createElement('div');tankCard.className='sensor-card';tankCard.innerHTML=`<div class="tank-header"><div><div class="tank-name">${escapeHtml(tank.label)}</div><div class="sensor-level">${formatLevel(tank.currentLevel)}</div></div><div class="tank-change ${changeClass}">${changeSign}${change.toFixed(1)}" 24h</div></div><div class="sparkline"></div><div class="tank-footer"><span>Updated: ${formatEpoch(tank.readings[tank.readings.length-1]?.timestamp)}</span></div>`;grid.appendChild(tankCard);const sparklineEl=tankCard.querySelector('.sparkline');const last24h=tank.readings.slice(-24);setTimeout(()=>createSparkline(sparklineEl,last24h),0);});container.appendChild(siteCard);});}
+funct)HTML" R"HTML(ion renderSites(){const container=document.getElementById('sitesContainer');container.innerHTML='';Object.keys(historicalData.sites).sort().forEach(siteName=>{const sensors=historicalData.sites[siteName];const alarmCount=historicalData.alarms.filter(a=>a.site===siteName).length;const siteCard=document.createElement('div');siteCard.className='site-card';siteCard.innerHTML=`<div class="site-header" onclick="this.nextElementSibling.classList.toggle('expanded')"><h3>${escapeHtml(siteName)}</h3><div class="site-stats"><span>${sensors.length} Tank${sensors.length!==1?'s':''}</span>${alarmCount>0?`<span class="alarm-badge">${alarmCount} Alarms</span>`:''}</div></div><div class="site-content"><div class="sensor-grid"></div></div>`;const grid=siteCard.querySelector('.sensor-grid');sensors.forEach(tank=>{const change=tank.change24h;const changeHtml=Number.isFinite(change)?`<div class="tank-change ${change>=0?'positive':'negative'}">${formatChange(tank,change)}</div>`:'';const tankCard=document.createElement('div');tankCard.className='sensor-card';tankCard.innerHTML=`<div class="tank-header"><div><div class="tank-name">${escapeHtml(tank.label)}</div><div class="sensor-level">${formatReading(tank,tank.currentLevel)}</div></div>${changeHtml}</div><div class="sparkline"></div><div class="tank-footer"><span>Updated: ${formatEpoch(tank.readings[tank.readings.length-1]?.timestamp)}</span></div>`;grid.appendChild(tankCard);const sparklineEl=tankCard.querySelector('.sparkline');const last24h=tank.readings.slice(-24);setTimeout(()=>createSparkline(sparklineEl,last24h),0);});container.appendChild(siteCard);});}
 async funct)HTML" R"HTML(ion loadHistoricalData(){const sensorIdx=document.getElementById('sensorFilter').value;const range=document.getElementById('rangeSelect').value;let apiDays=90;if(sensorIdx!=='all'){apiDays=0;}else{const rangeDays={'24h':7,'7d':7,'30d':30,'90d':90,'6mo':180,'1yr':365,'2yr':730};apiDays=rangeDays[range]||90;}const url=apiDays>0?'/api/history?days='+apiDays:'/api/history';try{const res=await fetch(url);if(!res.ok)throw new Error('Failed to load historical data');const data=await res.json();if(data.sensors&&data.sensors.length>0){historicalData=data;historicalData.sites={};historicalData.sensors.forEach(s=>{const site=s.site||'Unknown Site';(historicalData.sites[site]=historicalData.sites[site]||[]).push(s);});if(!historicalData.alarms)historicalData.alarms=[];if(!historicalData.voltage)historicalData.voltage=[];}else{initEmptyData();}if(data.dataInfo){const banner=document.getElementById('dataSourceBanner');if(banner){let msg='Data: RAM ('+data.settings.hotTierDays+'d)';if(data.dataInfo.warmTierAvailable)msg+=' + Flash ('+data.settings.warmTierMonths+'mo)';if(data.dataInfo.coldTierAvailable){msg+=' + FTP Archive'+(data.settings&&data.settings.lastFtpSync>0?'':' (first sync pending)');}else if(data.dataInfo.ftpConfigured){msg+=' | FTP connected but history archive is OFF (enable in Server Settings)';}else{msg+=' | Enable FTP for full archive';}if(data.dataInfo.rangeNote)msg+=' — '+data.dataInfo.rangeNote;banner.textContent=msg;banner.style.display='';banner.style.background=data.dataInfo.coldTierAvailable?'#d1fae5':'#fef3c7';banner.style.color=data.dataInfo.coldTierAvailable?'#065f46':'#92400e';}}updateStats();populateFilters();renderLevelChart();renderAlarmChart();renderVoltageChart();renderSites();}catch(err){console.warn('No historical data available:',err.message);initEmptyData();updateStats();populateFilters();renderLevelChart();renderAlarmChart();renderVoltageChart();renderSites();}}
-window.refreshData=funct)HTML" R"HTML(ion(){loadHistoricalData();showToast('Data refreshed');};window.exportData=funct)HTML" R"HTML(ion(){const{sensors,cutoff,cutoffEnd}=getFilteredData();let csv='Site,Tank,Timestamp,Level (inches)\n';sensors.forEach(tank=>{tank.readings.filter(r=>r.timestamp>=cutoff&&r.timestamp<=cutoffEnd).forEach(r=>{csv+=`"${escapeCsv(tank.site)}","${escapeCsv(tank.label)}",${new Date(r.timestamp*1000).toISOString()},${r.level.toFixed(2)}\n`;});});const blob=new Blob([csv],{type:'text/csv'});const url=URL.createObjectURL(blob);const a=document.createElement('a');a.href=url;a.download='tank_history.csv';a.click();URL.revokeObjectURL(url);showToast('CSV exported');};document.getElementById('siteFilter').addEventListener('change',renderLevelChart);document.getElementById('startDate').addEventListener('change',renderLevelChart);document.getElementById('endDate').addEventListener('change',renderLevelChart);document.getElementById('sensorFilter').addEventListener('change',function(){loadHistoricalData();});document.getElementById('rangeSelect').addEventListener('change',function(){const sd=document.getElementById('startDate');const ed=document.getElementById('endDate');if(this.value==='custom'){sd.style.display='';ed.style.display='';if(!sd.value){const d=new Date();d.setDate(d.getDate()-7);sd.value=d.toISOString().split('T')[0];}if(!ed.value){ed.value=new Date().toISOString().split('T')[0];}}else{sd.style.display='none';ed.style.display='none';}loadHistoricalData();});loadHistoricalData();/* ARCHIVED CLIENTS */let archivedChart=null;async function loadArchivedClients(){try{const res=await fetch('/api/history/archived');if(!res.ok)return;const data=await res.json();const archives=data.archives||[];if(!archives.length)return;const card=document.getElementById('archivedCard');card.style.display='';const list=document.getElementById('archivedList');list.innerHTML='';archives.forEach((a,idx)=>{const div=document.createElement('div');div.className='site-card';div.style.cursor='pointer';div.style.padding='12px 16px';div.style.marginBottom='8px';const d1=a.firstSeenEpoch?new Date(a.firstSeenEpoch*1000).toLocaleDateString(undefined,{month:'short',year:'numeric'}):'?';const d2=a.lastUpdateEpoch?new Date(a.lastUpdateEpoch*1000).toLocaleDateString(undefined,{month:'short',year:'numeric'}):'?';div.innerHTML='<div style="display:flex;justify-content:space-between;align-items:center"><div><strong>'+escHtml(a.displayLabel||a.site||a.clientUid)+'</strong><div style="font-size:0.85rem;color:var(--muted);margin-top:4px">'+a.sensorCount+' sensor'+(a.sensorCount!==1?'s':'')+' &bull; '+d1+' &mdash; '+d2+'</div></div><button class="pill secondary" style="font-size:0.8rem" data-idx="'+idx+'">Load Data</button></div>';div.querySelector('button').addEventListener('click',function(e){e.stopPropagation();loadArchivedData(a.ftpFile,a.displayLabel||a.site);});list.appendChild(div);});}catch(e){console.warn('Archived clients:',e.message);}}function escHtml(s){if(!s)return'';return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#039;');}async function loadArchivedData(ftpFile,label){try{showToast('Loading archived data from FTP...');const res=await fetch('/api/history/archived?file='+encodeURIComponent(ftpFile));if(!res.ok)throw new Error('Failed to load archive');const data=await res.json();const wrap=document.getElementById('archivedChartWrap');wrap.style.display='';const ctx=document.getElementById('archivedChart').getContext('2d');if(archivedChart)archivedChart.destroy();const datasets=[];const COLORS=['#2563eb','#10b981','#f59e0b','#ef4444','#8b5cf6','#ec4899'];if(data.history&&data.history.length){data.history.forEach((h,i)=>{const pts=(h.readings||[]).map(r=>({x:new Date(r[0]*1000),y:r[1]}));if(pts.length)datasets.push({label:(data.site||'')+' Sensor '+h.sensorIndex,data:pts,borderColor:COLORS[i%COLORS.length],backgroundColor:COLORS[i%COLORS.length]+'20',fill:false,tension:0.3,pointRadius:0});});}if(!datasets.length){wrap.style.display='none';showToast('No chart data in archive',true);return;}archivedChart=new Chart(ctx,{type:'line',data:{datasets},options:{responsive:true,maintainAspectRatio:false,interaction:{intersect:false,mode:'index'},scales:{x:{type:'time',time:{unit:'day',tooltipFormat:'MMM d, yyyy, h:mm a'},grid:{color:'var(--chart-grid)'}},y:{title:{display:true,text:'Level (inches)'},grid:{color:'var(--chart-grid)'}}},plugins:{legend:{position:'bottom'}}}});showToast('Loaded: '+label);}catch(e){showToast(e.message||'Archive load failed',true);}}loadArchivedClients();})();})();
+window.refreshData=funct)HTML" R"HTML(ion(){loadHistoricalData();showToast('Data refreshed');};window.exportData=funct)HTML" R"HTML(ion(){const{sensors,cutoff,cutoffEnd}=getFilteredData();const inRange=r=>r.timestamp>=cutoff&&r.timestamp<=cutoffEnd;const inches=sensors.every(t=>sensorUnit(t)==='in'||!t.readings.some(inRange));let csv=inches?'Site,Tank,Timestamp,Level (inches)\n':'Site,Sensor,Timestamp,Value,Unit\n';sensors.forEach(tank=>{const unit=inches?'':`,"${escapeCsv(unitName(tank))}"`;tank.readings.filter(inRange).forEach(r=>{csv+=`"${escapeCsv(tank.site)}","${escapeCsv(tank.label)}",${new Date(r.timestamp*1000).toISOString()},${r.level.toFixed(2)}${unit}\n`;});});const blob=new Blob([csv],{type:'text/csv'});const url=URL.createObjectURL(blob);const a=document.createElement('a');a.href=url;a.download='tank_history.csv';a.click();URL.revokeObjectURL(url);showToast('CSV exported');};document.getElementById('siteFilter').addEventListener('change',renderLevelChart);document.getElementById('startDate').addEventListener('change',renderLevelChart);document.getElementById('endDate').addEventListener('change',renderLevelChart);document.getElementById('sensorFilter').addEventListener('change',function(){loadHistoricalData();});document.getElementById('rangeSelect').addEventListener('change',function(){const sd=document.getElementById('startDate');const ed=document.getElementById('endDate');if(this.value==='custom'){sd.style.display='';ed.style.display='';if(!sd.value){const d=new Date();d.setDate(d.getDate()-7);sd.value=d.toISOString().split('T')[0];}if(!ed.value){ed.value=new Date().toISOString().split('T')[0];}}else{sd.style.display='none';ed.style.display='none';}loadHistoricalData();});loadHistoricalData();/* ARCHIVED CLIENTS */let archivedChart=null;async function loadArchivedClients(){try{const res=await fetch('/api/history/archived');if(!res.ok)return;const data=await res.json();const archives=data.archives||[];if(!archives.length)return;const card=document.getElementById('archivedCard');card.style.display='';const list=document.getElementById('archivedList');list.innerHTML='';archives.forEach((a,idx)=>{const div=document.createElement('div');div.className='site-card';div.style.cursor='pointer';div.style.padding='12px 16px';div.style.marginBottom='8px';const d1=a.firstSeenEpoch?new Date(a.firstSeenEpoch*1000).toLocaleDateString(undefined,{month:'short',year:'numeric'}):'?';const d2=a.lastUpdateEpoch?new Date(a.lastUpdateEpoch*1000).toLocaleDateString(undefined,{month:'short',year:'numeric'}):'?';div.innerHTML='<div style="display:flex;justify-content:space-between;align-items:center"><div><strong>'+escHtml(a.displayLabel||a.site||a.clientUid)+'</strong><div style="font-size:0.85rem;color:var(--muted);margin-top:4px">'+a.sensorCount+' sensor'+(a.sensorCount!==1?'s':'')+' &bull; '+d1+' &mdash; '+d2+'</div></div><button class="pill secondary" style="font-size:0.8rem" data-idx="'+idx+'">Load Data</button></div>';div.querySelector('button').addEventListener('click',function(e){e.stopPropagation();loadArchivedData(a.ftpFile,a.displayLabel||a.site);});list.appendChild(div);});}catch(e){console.warn('Archived clients:',e.message);}}function escHtml(s){if(!s)return'';return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#039;');}async function loadArchivedData(ftpFile,label){try{showToast('Loading archived data from FTP...');const res=await fetch('/api/history/archived?file='+encodeURIComponent(ftpFile));if(!res.ok)throw new Error('Failed to load archive');const data=await res.json();const wrap=document.getElementById('archivedChartWrap');wrap.style.display='';const ctx=document.getElementById('archivedChart').getContext('2d');if(archivedChart)archivedChart.destroy();const datasets=[];const used=[];const meta=Array.isArray(data.sensors)?data.sensors:[];const COLORS=['#2563eb','#10b981','#f59e0b','#ef4444','#8b5cf6','#ec4899'];if(data.history&&data.history.length){data.history.forEach((h,i)=>{const pts=(h.readings||[]).map(r=>({x:new Date(r[0]*1000),y:r[1]}));if(pts.length){used.push(sensorUnit(meta.find(s=>s&&s.sensorIndex===h.sensorIndex)||{}));datasets.push({label:(data.site||'')+' Sensor '+h.sensorIndex,data:pts,borderColor:COLORS[i%COLORS.length],backgroundColor:COLORS[i%COLORS.length]+'20',fill:false,tension:0.3,pointRadius:0});}});}if(!datasets.length){wrap.style.display='none';showToast('No chart data in archive',true);return;}const units=Array.from(new Set(used));if(units.length>1)datasets.forEach((d,k)=>{d.label+=` (${used[k]})`;});archivedChart=new Chart(ctx,{type:'line',data:{datasets},options:{responsive:true,maintainAspectRatio:false,interaction:{intersect:false,mode:'index'},scales:{x:{type:'time',time:{unit:'day',tooltipFormat:'MMM d, yyyy, h:mm a'},grid:{color:'var(--chart-grid)'}},y:{title:{display:true,text:axisTitle(units)},grid:{color:'var(--chart-grid)'}}},plugins:{legend:{position:'bottom'}}}});showToast('Loaded: '+label);}catch(e){showToast(e.message||'Archive load failed',true);}}loadArchivedClients();})();})();
 </script></body></html>)HTML";
 
 static const char TRANSMISSION_LOG_HTML[] PROGMEM = R"HTML(<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Transmission Log - TankAlarm</title><link rel="stylesheet" href="/style.css"></head><body data-theme="light"><header><div class="bar"><div class="brand">TankAlarm</div><div class="header-actions"><button class="pause-btn" id="pauseBtn" aria-label="Resume data flow" style="display:none">Unpause</button><a class="pill secondary" href="/">Dashboard</a><a class="pill secondary" href="/client-console">Client Console</a><a class="pill secondary" href="/historical">History</a><a class="pill secondary" href="/contacts">Contacts</a><a class="pill" href="/server-settings">Server Settings</a><button class="pill secondary" onclick="fetch('/api/logout',{method:'POST'}).finally(()=>{localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login'})">Logout</button></div></div></header><main><div class="card"><h2>Outbound Transmission Log</h2><p style="color:var(--muted);margin-bottom:16px;">Log of messages sent from the server to clients and external services via Notehub. Shows the most recent 100 transmissions.</p><div class="controls"><button id="refreshBtn">Refresh</button><select id="typeFilter"><option value="all">All Types</option></select><select id="statusFilter"><option value="all">All Statuses</option></select><input type="text" id="searchInput" placeholder="Filter by site or client..." style="max-width:250px;"><button class="secondary" id="exportBtn">Export CSV</button><button class="secondary" id="cancelAllBtn" style="display:none;background:#fee2e2;color:#991b1b;border-color:#fca5a5;">Cancel All Pending</button></div><table><thead><tr><th>Date/Time</th><th>Site</th><th>Client ID</th><th>Type</th><th>Status</th><th>Detail</th><th style="width:80px;">Actions</th></tr></thead><tbody id="logBody"><tr><td colspan="7" class="empty-state">Loading...</td></tr></tbody></table></div></main><div id="toast"></div><script>(async ()=>{const token=localStorage.getItem('tankalarm_token');const _s=localStorage.getItem('tankalarm_session');if(!token||!_s){window.location.href='/login?redirect='+encodeURIComponent(window.location.pathname);return;}const _F=window.fetch;window.fetch=function(u,o){if(!o)o={};if(!o.headers)o.headers={};if(o.headers instanceof Headers)o.headers.set('X-Session',_s);else o.headers['X-Session']=_s;return _F.call(window,u,o).then(function(r){if(r.status===401){localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login?reason=expired';}return r;});};async function _ckSess(){const sid=localStorage.getItem('tankalarm_session');if(!sid){window.location.href='/login?reason=expired';return;}try{const r=await fetch('/api/session/check');const d=await r.json();if(!d.valid){localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login?reason=expired';}}catch(e){}}document.addEventListener('visibilitychange',()=>{if(!document.hidden)_ckSess();});setInterval(_ckSess,30000);)HTML"
@@ -3395,6 +3481,8 @@ static double currentEpoch();
 static void scheduleNextDailyEmail();
 static void scheduleNextViewerSummary();
 static void initializeEthernet();
+static bool ethernetBegin(bool useStatic, unsigned long waitMs);
+static void serviceEthernetLink(unsigned long now);
 static void checkServerVoltage();
 static void checkForFirmwareUpdate();
 static void enableDfuMode();
@@ -5602,85 +5690,9 @@ void loop() {
   // Maintain DHCP lease and check link status
   Ethernet.maintain();
 
-  // Check for link state changes and display IP when link comes up
+  // The link's watch: its changes on the serial port, the recovery of a link that stays down.
   unsigned long now = millis();
-  if (now - gLastLinkCheckMillis > 5000UL) {
-    gLastLinkCheckMillis = now;
-    bool linkUp = (Ethernet.linkStatus() == LinkON);
-    if (linkUp && !gLastLinkState) {
-      // Link just came up
-      gEverLinkedThisBoot = true;
-      Serial.println(F("----------------------------------"));
-      Serial.println(F("Network link established!"));
-      Serial.print(F("Local IP Address: "));
-      Serial.println(Ethernet.localIP());
-      Serial.print(F("Gateway: "));
-      Serial.println(Ethernet.gatewayIP());
-      Serial.print(F("Subnet Mask: "));
-      Serial.println(Ethernet.subnetMask());
-      Serial.println(F("----------------------------------"));
-    } else if (!linkUp && gLastLinkState) {
-      // Link just went down
-      Serial.println(F("WARNING: Network link lost!"));
-    }
-    // Track how long the link has been continuously down (drives the recovery below).
-    if (linkUp) {
-      gLinkDownSinceMs = 0;
-      gEthRecoverAttempts = 0;
-    } else if (gLinkDownSinceMs == 0) {
-      gLinkDownSinceMs = now;
-    }
-    gLastLinkState = linkUp;
-  }
-
-  // v1.9.22: autonomous Ethernet recovery. On sustained link-down, first re-run the bring-up
-  // (re-begin) — this alone recovers the common post-DFU soft-latch case that used to need a
-  // manual re-flash. Only if repeated re-begins fail, AND the link worked earlier this boot (so an
-  // unplugged cable / absent DHCP server never boot-loops the unit), AND we are past the boot grace
-  // (so the MCUboot health marker has had time to be written), escalate to a soft reset. The
-  // Notecard poll path runs independently, so client telemetry is still processed meanwhile.
-  if (gLinkDownSinceMs != 0 && Ethernet.linkStatus() != LinkON) {
-    unsigned long downFor = now - gLinkDownSinceMs;
-    if (downFor > ETH_RELINK_GRACE_MS && (now - gLastEthRecoverMs) > ETH_RECOVER_INTERVAL_MS) {
-      gLastEthRecoverMs = now;
-      gEthRecoverAttempts++;
-      Serial.print(F("Ethernet down "));
-      Serial.print(downFor / 1000UL);
-      Serial.print(F("s - recovery attempt "));
-      Serial.println(gEthRecoverAttempts);
-      addServerSerialLog("Ethernet link down; re-initializing", "warn", "network");
-#ifdef TANKALARM_WATCHDOG_AVAILABLE
-  #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
-      mbedWatchdog.kick();
-  #else
-      IWatchdog.reload();
-  #endif
-#endif
-      // v1.9.26: free the old LISTEN PCB before re-initializing. The Opta LWIP socket pool is only
-      // 4 deep; calling gWebServer.begin() again without first ending the previous listener leaks a
-      // LISTEN socket each recovery cycle, eventually starving port 80 / FTPS. Mirror the
-      // end()-before-begin pattern already used around the FTP backup/restore paths.
-      gWebServer.end();
-      initializeEthernet();   // re-read MAC (if needed) + Ethernet.begin() + DHCP/static fallback
-      gWebServer.begin();     // restart the listener on the (possibly new) socket
-#ifdef TANKALARM_WATCHDOG_AVAILABLE
-  #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
-      mbedWatchdog.kick();
-  #else
-      IWatchdog.reload();
-  #endif
-#endif
-      if (gEthRecoverAttempts >= ETH_RECOVER_MAX_ATTEMPTS &&
-          gEverLinkedThisBoot &&
-          now > ETH_RECOVER_BOOT_GRACE_MS &&
-          Ethernet.linkStatus() != LinkON) {
-        Serial.println(F("Ethernet recovery exhausted - soft reset to re-init the PHY stack"));
-        addServerSerialLog("Ethernet recovery exhausted; soft reset", "warn", "network");
-        Serial.flush();
-        NVIC_SystemReset();
-      }
-    }
-  }
+  serviceEthernetLink(now);
 
   handleWebRequests();
 
@@ -9612,6 +9624,88 @@ static SensorHourlyHistory *findOrCreateSensorHistory(const char *clientUid, uin
   return nullptr;
 }
 
+// A sensor's history, or null when it has none: a sensor past MAX_HISTORY_SENSORS, or one
+// that no reading was filed for yet. Never makes one (findOrCreateSensorHistory() does, for
+// a reading to file), so that asking does not take a slot.
+static const SensorHourlyHistory *findSensorHistory(const char *clientUid, uint8_t sensorIndex) {
+  for (uint8_t i = 0; i < gSensorHistoryCount; i++) {
+    if (strcmp(gSensorHistory[i].clientUid, clientUid) == 0 &&
+        gSensorHistory[i].sensorIndex == sensorIndex) {
+      return &gSensorHistory[i];
+    }
+  }
+  return nullptr;
+}
+
+// The change of a sensor's reading over the 24 hours before it, in the sensor's own unit:
+// "d" on the dashboard's and the site page's cards, in the sensors list and in the Viewer's
+// summary. It is the reading less the level of a day earlier, which the sensor's history
+// gives (warmRingChangeOverDay(): a snapshot of that time, or the line between the two
+// around it).
+//
+// It used to be the reading less the record's own "previous value", which moved on only when
+// two readings came 22 hours or more apart. A reading on demand, or a level change reported
+// between two daily reports, so left the comparison at a reading of days or weeks before,
+// and the card showed the change since then as the day's; a new sensor's first comparison
+// was with the 0 its record was made with.
+//
+// The day is counted back from the time at which the reading was taken (readingEpoch), which
+// is the time its snapshot has in the history. It used to be counted back from
+// lastUpdateEpoch: for a telemetry or an alarm note that is when the note reached the
+// server. A note that came D after its reading so showed the change of 24 hours less D as
+// the day's: seven eighths of it three hours late, and no change at all for a value that
+// came, or was sent again, a day after it was read.
+//
+// False, with `change` left alone, where nothing says what the level was a day earlier: a
+// sensor's first day, the day after a daily report that did not come, the first day after a
+// silence, a sensor the server keeps no history for (past MAX_HISTORY_SENSORS, or from a
+// client whose readings carry no time of their own), one that files more readings in a
+// day than its history holds, and one whose history of that day is older firmware's
+// (legacyCount: the day after an update from it). Where nothing says when the reading itself
+// was taken (readingEpoch 0, for which the lookup finds no day before): after an update from
+// a version that did not save that time, until the sensor's next note, and for a value that
+// its note does not date. And where there is no level to compare: a faulted reading, whose
+// level is a stand-in that the cards do not show, and a float switch, which has a state (the
+// site page showed its change as "+1.0 in/24h"). The cards then show no figure.
+//
+// sensorFault is the fault of the reading that the record holds: a telemetry or an alarm
+// note sets or clears it with its reading, and a healthy reading in a daily report clears it
+// (dailyReadingEndsFault()). It is not saved, so after a restart the cards show a faulted
+// reading's stand-in level as a level until the sensor's next note. The stand-in has no time
+// (noteValueEpoch()), and that is saved: it has no figure after the restart either.
+static bool sensorChange24h(const SensorRecord &rec, float *change) {
+  if (rec.sensorFault[0] != '\0' || strcmp(rec.sensorType, "digital") == 0) {
+    return false;
+  }
+  const SensorHourlyHistory *hist = findSensorHistory(rec.clientUid, rec.sensorIndex);
+  return hist && warmRingChangeOverDay(hist->snapshots, MAX_HOURLY_HISTORY_PER_SENSOR, hist->snapshotCount,
+                                       hist->writeIndex, hist->legacyCount, rec.readingEpoch,
+                                       rec.currentValue, change);
+}
+
+// A reading in a daily report ends the fault that an earlier telemetry or alarm note left on
+// the sensor's record, when it is a healthy one: not flagged as failed ("sf") or as sent
+// again ("ru"), and with no fault of its own (what handleTelemetry() asks of a reading before
+// it files one). Those two notes set or clear sensorFault with every reading (Fix 13). A
+// daily report did neither, so after one faulted reading the dashboard's card showed FAULT
+// through every healthy daily reading until the sensor's next telemetry, although the record
+// held the healthy level, and sensorChange24h() gave no figure for as long.
+//
+// A flagged reading ends nothing and sets nothing: the record keeps the last good level
+// for it (Fix 8 in handleDaily()), which a fault on the card would hide.
+//
+// The fault goes the way of the level. The record takes a daily reading's level in the order
+// in which the notes are handled, not in the order of their times, and pollNotecard() handles
+// a poll's telemetry notes before its daily reports. So a report that was built before a
+// faulted telemetry note and comes in with it gives the record its own, older reading back,
+// and that reading has no fault.
+static void dailyReadingEndsFault(SensorRecord &rec, JsonObjectConst reading) {
+  const bool flagged = ((reading["sf"] | 0) != 0) || ((reading["ru"] | 0) != 0);
+  if (!flagged && reading["fault"].isNull()) {
+    rec.sensorFault[0] = '\0';
+  }
+}
+
 // Record a telemetry snapshot for the per-sensor history ring buffer.
 //
 // `eventEpoch` is the caller's best estimate of when the *sensor reading was
@@ -11222,7 +11316,76 @@ static void scheduleNextViewerSummary() {
   gNextViewerSummaryEpoch = tankalarm_computeNextAlignedEpoch(epoch, VIEWER_SUMMARY_BASE_HOUR, VIEWER_SUMMARY_INTERVAL_SECONDS);
 }
 
+// What the restart mark's register holds (see ETH_RESTART_MARK_REGISTER). A board without such a
+// register reads 0 and keeps nothing: there the mark is never found set and never kept, and
+// serviceEthernetLink() does not restart the server for a link that never came up.
+static uint32_t ethRestartMarkRead() {
+#if defined(ARDUINO_OPTA)
+  RTC_HandleTypeDef rtc = {};
+  rtc.Instance = RTC;
+  return HAL_RTCEx_BKUPRead(&rtc, ETH_RESTART_MARK_REGISTER);
+#else
+  return 0;
+#endif
+}
+
+static void ethRestartMarkWrite(uint32_t value) {
+#if defined(ARDUINO_OPTA)
+  RTC_HandleTypeDef rtc = {};
+  rtc.Instance = RTC;
+  HAL_PWR_EnableBkUpAccess();  // the backup registers take no write while their protection is on
+  HAL_RTCEx_BKUPWrite(&rtc, ETH_RESTART_MARK_REGISTER, value);
+#else
+  (void)value;
+#endif
+}
+
+// What the start before this one left: the mark of its restart for the link, with the count of
+// such restarts so far. Looked for once in a start and taken out of its register then, so that it
+// speaks of that start alone. Called as the Ethernet is started in setup(), which is early: a
+// start that is cut short before that (a reset by hand, a flash, a power cut in its first
+// seconds) leaves the mark for the start after it. serviceEthernetLink() calls it as well, so
+// that the restart for a link that never came up is never decided on without the mark having
+// been looked for. A value that is no mark of this build's (another value, a count of 0 or one
+// past ETH_NO_LINK_RESTARTS) is left alone and counts for nothing.
+static void ethRestartMarkTake() {
+  if (gEthRestartMarkTaken) {
+    return;
+  }
+  gEthRestartMarkTaken = true;
+  const uint32_t mark = ethRestartMarkRead();
+  const uint32_t count = mark & ETH_RESTART_MARK_COUNT_MASK;
+  if (mark - count == ETH_RESTART_MARK_VALUE && count >= 1 && count <= ETH_NO_LINK_RESTARTS) {
+    ethRestartMarkWrite(0);
+    gEthRestartsBefore = (uint8_t)count;
+  }
+}
+
+// Asks the network stack to bring the interface up, by DHCP or with the static settings, and
+// waits up to waitMs for it to be up (link and address). True when it is.
+//
+// Ethernet.begin() is told to wait for nothing itself: its own wait kicks no watchdog (see the
+// note at ETH_BEGIN_WAIT_MS). The wait is here, in pieces of ETH_BEGIN_POLL_MS, and safeSleep()
+// kicks the watchdog after each. With waitMs 0 the stack is asked and nothing is waited for: the
+// answer is what the interface is at that moment.
+static bool ethernetBegin(bool useStatic, unsigned long waitMs) {
+  const unsigned long noWait = 0UL;
+  dfuKickWatchdog();  // the call itself can take a while: a start's first one sets the hardware up
+  int up = useStatic
+    ? Ethernet.begin(gMacAddress, gStaticIp, gStaticDns, gStaticGateway, gStaticSubnet, noWait)
+    : Ethernet.begin(gMacAddress, noWait);
+  dfuKickWatchdog();
+  const unsigned long start = millis();
+  while (up == 0 && (millis() - start) < waitMs) {
+    safeSleep(ETH_BEGIN_POLL_MS);
+    up = (Ethernet.linkStatus() == LinkON) ? 1 : 0;
+  }
+  return up != 0;
+}
+
 static void initializeEthernet() {
+  ethRestartMarkTake();
+
   Serial.print(F("Initializing Ethernet..."));
   
   // Check if Ethernet hardware is present
@@ -11246,9 +11409,13 @@ static void initializeEthernet() {
     gMacAddress[3] = 0x11; gMacAddress[4] = 0x20; gMacAddress[5] = 0x10;
   }
 
-  // Spacing out DHCP retries by 1.5 seconds lets the switch or router learn terminal connection,
-  // negotiate, and respond appropriately. Spaced retries are critical for DHCP reservations.
-  const int kMaxAttempts = 4;
+  // Up to ETH_START_ATTEMPTS tries, 1.5 seconds apart, each waiting ETH_BEGIN_WAIT_MS for the
+  // interface to come up: a minute in all, which is how long one try waited before. (With no link
+  // the four tries and the fallback then took 5 minutes of setup(), in which the server handled no
+  // client's notes.) Once the link is up the stack sends its DHCP requests itself, again and
+  // again, so a slow switch or router is waited for; a further try does more than wait only where
+  // the interface's start failed (see the note at ETH_BEGIN_WAIT_MS).
+  const int kMaxAttempts = ETH_START_ATTEMPTS;
   int status = 0;
   bool triedStatic = false;
   bool triedDhcp = false;
@@ -11257,11 +11424,10 @@ static void initializeEthernet() {
   for (int attempt = 1; attempt <= kMaxAttempts && status == 0; ++attempt) {
     if (useStaticForAttempt) {
       triedStatic = true;
-      status = Ethernet.begin(gMacAddress, gStaticIp, gStaticDns, gStaticGateway, gStaticSubnet);
     } else {
       triedDhcp = true;
-      status = Ethernet.begin(gMacAddress);
     }
+    status = ethernetBegin(useStaticForAttempt, ETH_BEGIN_WAIT_MS) ? 1 : 0;
     if (status == 0) {
       Serial.print(F(" attempt "));
       Serial.print(attempt);
@@ -11281,12 +11447,12 @@ static void initializeEthernet() {
     if (gConfig.useStaticIp && !triedDhcp) {
       Serial.println(F(" FAILED - Could not configure Ethernet via Static IP!"));
       Serial.println(F("Static IP failed after retries. Falling back to DHCP as safety..."));
-      status = Ethernet.begin(gMacAddress);
+      status = ethernetBegin(false, ETH_BEGIN_WAIT_MS) ? 1 : 0;
     } else if (!gConfig.useStaticIp && !triedStatic) {
       Serial.println(F(" FAILED - Could not configure Ethernet via DHCP!"));
       Serial.print(F("DHCP failed after retries. Falling back to static IP: "));
       Serial.println(gStaticIp);
-      status = Ethernet.begin(gMacAddress, gStaticIp, gStaticDns, gStaticGateway, gStaticSubnet);
+      status = ethernetBegin(true, ETH_BEGIN_WAIT_MS) ? 1 : 0;
     }
   }
 
@@ -11320,6 +11486,148 @@ static void initializeEthernet() {
     Serial.println(Ethernet.gatewayIP());
     Serial.print(F("Subnet: "));
     Serial.println(Ethernet.subnetMask());
+  }
+}
+
+// The link's watch, from every pass of loop().
+//
+// Every 5 s it looks at the interface, prints a change and keeps since when the link is down.
+//
+// For a link that stays down it asks the network stack again (ethernetBegin(), waiting for
+// nothing): first ETH_RELINK_GRACE_MS after the drop, then every ETH_RECOVER_INTERVAL_MS,
+// ETH_RECOVER_MAX_ATTEMPTS times for one time down. That does something only where the interface
+// is not being brought up at all (see the note at ETH_BEGIN_WAIT_MS). Where the stack is waiting
+// for the link or for DHCP it goes on waiting, and brings the interface up itself when the
+// network is back. Nothing here waits, so loop() goes on handling the clients' notes. (An ask
+// takes time only where it has to start the interface's hardware, which setup() then could not:
+// a few seconds, with the watchdog kicked before and after.)
+//
+// The server restarts itself for the network in two cases, and a server whose cable is out or
+// whose DHCP server is away still comes to rest:
+//  - The link worked earlier since this start, and the asking has not brought it back: a reset
+//    (as since v1.9.22), not within ETH_RECOVER_BOOT_GRACE_MS of the start, so that MCUboot's
+//    confirmation of the firmware is written first. The start after it has no link that worked
+//    earlier, so this reset is not repeated.
+//  - The link has not come up since this start, for ETH_NO_LINK_RESTART_MS: a reset, and after
+//    ETH_NO_LINK_RESTARTS of them one after the other, none. (A USB flash often leaves the link
+//    down for the first start, and a restart is one more try at it: see the note at
+//    ETH_BEGIN_WAIT_MS.) The mark is set and read back first (ethRestartMarkWrite()), with the
+//    restart's number in it. The start after it finds the mark, takes it out of its register
+//    (ethRestartMarkTake()) and goes on from its number; the start after the last of them does
+//    not restart for a link that never comes up. Where the mark does not read back as written,
+//    the server does not restart.
+// So a server that starts with no network restarts ETH_NO_LINK_RESTARTS times, 5 minutes apart,
+// and then stays up without the network until it is back (the network stack brings the
+// interface up by itself then). One whose cable is pulled while it runs is reset once before
+// that, about 2 minutes after the pull. A start that follows anything else (a power cut, a
+// flash, a reset by hand) begins the count anew. (One exception: where that cut short the start
+// after such a restart in its first seconds, before its Ethernet was started, the mark is still
+// there, and the start that finds it goes on from its number.)
+static void serviceEthernetLink(unsigned long now) {
+  ethRestartMarkTake();  // setup() has done it with the Ethernet's start; nothing below decides without it
+
+  // Check for link state changes and display IP when link comes up
+  if (now - gLastLinkCheckMillis > 5000UL) {
+    gLastLinkCheckMillis = now;
+    bool linkUp = (Ethernet.linkStatus() == LinkON);
+    if (linkUp && !gLastLinkState) {
+      // Link just came up
+      gEverLinkedThisBoot = true;
+      Serial.println(F("----------------------------------"));
+      Serial.println(F("Network link established!"));
+      Serial.print(F("Local IP Address: "));
+      Serial.println(Ethernet.localIP());
+      Serial.print(F("Gateway: "));
+      Serial.println(Ethernet.gatewayIP());
+      Serial.print(F("Subnet Mask: "));
+      Serial.println(Ethernet.subnetMask());
+      Serial.println(F("----------------------------------"));
+      if (gEthRecoverAttempts > 0) {
+        // The stack was asked again while the link was down: a new listener for the interface as
+        // it is now. end() first, which frees the old LISTEN PCB (v1.9.26: the Opta's LWIP socket
+        // pool is only 4 deep, and a begin() without it leaked one each time).
+        gWebServer.end();
+        gWebServer.begin();
+      }
+      if (gEthRestartsBefore > 0) {
+        char line[96];
+        snprintf(line, sizeof(line), "Ethernet link up after restart %u of %u for it",
+                 (unsigned int)gEthRestartsBefore, (unsigned int)ETH_NO_LINK_RESTARTS);
+        gEthRestartsBefore = 0;  // told once; nothing below asks after a link that was up
+        Serial.println(line);
+        addServerSerialLog(line, "info", "network");
+      }
+    } else if (!linkUp && gLastLinkState) {
+      // Link just went down
+      Serial.println(F("WARNING: Network link lost!"));
+    }
+    // Track how long the link has been continuously down (drives the recovery below).
+    if (linkUp) {
+      gLinkDownSinceMs = 0;
+      gEthRecoverAttempts = 0;
+    } else if (gLinkDownSinceMs == 0) {
+      gLinkDownSinceMs = now;
+    }
+    gLastLinkState = linkUp;
+  }
+
+  // A link that stays down: ask the stack again a few times, and reset for a link that worked
+  // earlier since this start.
+  if (gLinkDownSinceMs != 0 && Ethernet.linkStatus() != LinkON) {
+    unsigned long downFor = now - gLinkDownSinceMs;
+    if (downFor > ETH_RELINK_GRACE_MS && (now - gLastEthRecoverMs) > ETH_RECOVER_INTERVAL_MS) {
+      gLastEthRecoverMs = now;
+      bool lastAsk = false;  // this pass made the last ask of this time down
+      if (gEthRecoverAttempts < ETH_RECOVER_MAX_ATTEMPTS) {
+        gEthRecoverAttempts++;
+        Serial.print(F("Ethernet down "));
+        Serial.print(downFor / 1000UL);
+        Serial.print(F("s - recovery attempt "));
+        Serial.println(gEthRecoverAttempts);
+        addServerSerialLog("Ethernet link down; asking the network stack again", "warn", "network");
+        ethernetBegin(gConfig.useStaticIp, 0UL);
+        lastAsk = (gEthRecoverAttempts == ETH_RECOVER_MAX_ATTEMPTS);
+      }
+      if (gEthRecoverAttempts >= ETH_RECOVER_MAX_ATTEMPTS && Ethernet.linkStatus() != LinkON) {
+        if (gEverLinkedThisBoot && now > ETH_RECOVER_BOOT_GRACE_MS) {
+          Serial.println(F("Ethernet recovery exhausted - soft reset to re-init the PHY stack"));
+          addServerSerialLog("Ethernet recovery exhausted; soft reset", "warn", "network");
+          Serial.flush();
+          NVIC_SystemReset();
+        }
+        if (lastAsk) {
+          Serial.println(F("Ethernet still down - the network stack goes on waiting for the link"));
+        }
+      }
+    }
+  }
+
+  // A link that has not come up since this start: a restart, ETH_NO_LINK_RESTARTS of them one
+  // after the other at the most.
+  if (!gNoLinkRestartSettled && !gEverLinkedThisBoot && now >= ETH_NO_LINK_RESTART_MS &&
+      Ethernet.linkStatus() != LinkON) {
+    gNoLinkRestartSettled = true;
+    char line[96];
+    if (gEthRestartsBefore >= ETH_NO_LINK_RESTARTS) {
+      snprintf(line, sizeof(line), "Ethernet still down after restart %u of %u for it - staying up without it",
+               (unsigned int)gEthRestartsBefore, (unsigned int)ETH_NO_LINK_RESTARTS);
+      Serial.println(line);
+      addServerSerialLog(line, "warn", "network");
+    } else {
+      const uint32_t mark = ETH_RESTART_MARK_VALUE + gEthRestartsBefore + 1UL;
+      ethRestartMarkWrite(mark);
+      if (ethRestartMarkRead() == mark) {
+        snprintf(line, sizeof(line), "Ethernet has not come up since the start - restart %u of %u to start it anew",
+                 (unsigned int)gEthRestartsBefore + 1U, (unsigned int)ETH_NO_LINK_RESTARTS);
+        Serial.println(line);
+        addServerSerialLog(line, "warn", "network");
+        Serial.flush();
+        NVIC_SystemReset();
+      } else {
+        Serial.println(F("Ethernet has not come up since the start - no restart (its mark was not kept)"));
+        addServerSerialLog("Ethernet not up since the start; no restart (mark not kept)", "warn", "network");
+      }
+    }
   }
 }
 
@@ -12437,16 +12745,18 @@ static void sendSensorJson(EthernetClient &client) {
     if (gSensorRecords[i].measurementUnit[0] != '\0') {
       obj["mu"] = gSensorRecords[i].measurementUnit;
     }
-    // Calculate and include 24hr change if we have previous data
-    if (gSensorRecords[i].previousLevelEpoch > 0.0) {
-      float delta = gSensorRecords[i].currentValue - gSensorRecords[i].previousValue;
-      obj["d"] = delta;  // 24hr delta in inches
-      obj["pe"] = (uint32_t)gSensorRecords[i].previousLevelEpoch;  // when previous reading was taken
+    // The change over the 24 hours before the reading, in the sensor's own unit; left out
+    // when there is no figure (sensorChange24h())
+    {
+      float delta = 0.0f;
+      if (sensorChange24h(gSensorRecords[i], &delta)) {
+        obj["d"] = delta;
+      }
     }
     obj["a"] = gSensorRecords[i].alarmActive;
     obj["at"] = gSensorRecords[i].alarmType;
-    // Epochs ("u" and "pe") go out as integers: ArduinoJson writes a double that fits a
-    // float with only 7 significant digits, up to ~500 s off.
+    // The epoch goes out as an integer: ArduinoJson writes a double that fits a float with
+    // only 7 significant digits, up to ~500 s off.
     obj["u"] = (uint32_t)gSensorRecords[i].lastUpdateEpoch;
   }
 
@@ -12867,9 +13177,12 @@ static void sendClientDataJson(EthernetClient &client, const String &query) {
     } else if (rec.contents[0] != '\0') {
       sensorObj["ct"] = rec.contents;
     }
-    // Include 24hr change if available
-    if (rec.previousLevelEpoch > 0.0) {
-      sensorObj["d"] = rec.currentValue - rec.previousValue;
+    // Include 24hr change if available (sensorChange24h())
+    {
+      float delta = 0.0f;
+      if (sensorChange24h(rec, &delta)) {
+        sensorObj["d"] = delta;
+      }
     }
     sensorObj["a"] = rec.alarmActive;
     sensorObj["at"] = rec.alarmType;
@@ -14952,6 +15265,59 @@ static void handleOtaExpectPost(EthernetClient &client, const String &body) {
 // note carries its "fv".
 static const char CLIENT_EXACT_T_SINCE[] = "2.2.16";
 
+// When the value that a telemetry or an alarm note brings was measured, in whole seconds
+// (SensorRecord::readingEpoch), or 0 where the note does not say.
+//
+// A telemetry note. A client from CLIENT_EXACT_T_SINCE on stamps it with the time of the
+// reading that it carries: its last valid one, also where it sends that reading again ("ru")
+// or its sensor has failed since ("sf"), and with no time where it has read nothing with its
+// clock set. A client before it stamps a value that it has not read since its start with the
+// time of sending, and answers a request on demand with such a value under no flag at all
+// (handleTelemetry()): its note dates its value only where it is neither flagged nor an
+// answer on demand.
+//
+// An alarm note. A client from CLIENT_EXACT_T_SINCE on stamps it with the time of its last
+// valid reading as well, but where it has none with its clock set it puts the time of
+// sending (the client's publishAlarmNote()), and the note does not say which of the two it
+// has. The note of a crossing (high, low, triggered, not_triggered) goes out of the sampling
+// pass that read its value, on a valid sample that is not a reused one (the client's
+// evaluateAlarms()), and the client's clock is not set inside a pass: its time is its
+// reading's, or 0. A clear and a relay timeout can go out between two passes (a new
+// configuration that turns the alarms off, the relay's time limit), with a level that the
+// client read at a time it does not know and the time of sending beside it. So of an
+// alarm's notes only a crossing dates its level, on a value that is not flagged, and from a
+// client before CLIENT_EXACT_T_SINCE none does: its alarm note's time can be the time of
+// sending, hours after the reading (handleAlarm()).
+//
+// Three notes of any client date nothing. A faulted read has no level, and a note without
+// one (the clear for a monitor that a new configuration sets up anew or removes,
+// sensor-recovered, sensor-fault, sensor-stuck) brings none: the record takes
+// resolveLevel()'s stand-in for both, which was measured at no time. The keys asked for are
+// the ones that resolveLevel() reads a level from. And a time that is no time (none, before
+// 2020, more than an hour ahead of the server's clock) is 0: warmAcquisitionEpoch(), by
+// which the reading is filed in the history as well, so the record's time and its
+// snapshot's are one number.
+static double noteValueEpoch(JsonObjectConst note, bool alarmNote) {
+  const bool hasLevel = !note["lvl"].isNull() || !note["ma"].isNull() || !note["sensorMa"].isNull() ||
+                        !note["fl"].isNull() || !note["rm"].isNull();
+  if (!hasLevel || !note["fault"].isNull()) {
+    return 0.0;
+  }
+  const bool exactT = compareFirmwareVersions(note["fv"] | "", CLIENT_EXACT_T_SINCE) >= 0;
+  const bool flagged = ((note["ru"] | 0) != 0) || ((note["sf"] | 0) != 0);
+  if (alarmNote) {
+    const char *type = note["y"] | "";
+    const bool crossing = strcmp(type, "high") == 0 || strcmp(type, "low") == 0 ||
+                          strcmp(type, "triggered") == 0 || strcmp(type, "not_triggered") == 0;
+    if (!exactT || !crossing || flagged) {
+      return 0.0;
+    }
+  } else if (!exactT && (flagged || strcmp(note["r"] | "", "ondemand") == 0)) {
+    return 0.0;
+  }
+  return warmAcquisitionEpoch(note["t"] | 0.0, currentEpoch());
+}
+
 static void handleTelemetry(JsonDocument &doc, double epoch) {
   const char *clientUid = doc["c"] | "";
   if (takeRegistrationNote(doc, epoch)) {
@@ -15140,18 +15506,8 @@ static void handleTelemetry(JsonDocument &doc, double epoch) {
   
   double now = (epoch > 0.0) ? epoch : currentEpoch();
   
-  // Update 24-hour tracking: if current level is >22 hours old, roll it to previous
-  const double HOURS_22 = 22.0 * 3600.0;  // 22 hours in seconds
-  if (rec->lastUpdateEpoch > 0.0 && (now - rec->lastUpdateEpoch) >= HOURS_22) {
-    rec->previousValue = rec->currentValue;
-    rec->previousLevelEpoch = rec->lastUpdateEpoch;
-  } else if (rec->previousLevelEpoch == 0.0 && rec->lastUpdateEpoch > 0.0) {
-    // Initialize previous level on first update
-    rec->previousValue = rec->currentValue;
-    rec->previousLevelEpoch = rec->lastUpdateEpoch;
-  }
-  
   rec->currentValue = newLevel;
+  rec->readingEpoch = noteValueEpoch(doc.as<JsonObjectConst>(), false);  // the level's own time, or 0
   rec->lastUpdateEpoch = now;
   gSensorRegistryDirty = true;
 
@@ -15525,6 +15881,7 @@ static void handleAlarm(JsonDocument &doc, double epoch) {
     logAlarmEvent(clientUid, siteName, sensorIndex, level, isHigh, alarmOnFreshValue ? alarmEventEpoch : 0.0);
   }
   rec->currentValue = level;
+  rec->readingEpoch = noteValueEpoch(doc.as<JsonObjectConst>(), true);  // the level's own time, or 0
   // S-D03: an alarm note adds no history snapshot. Its "t" can be when the note was sent,
   // not when the value was read (seconds later on a current-loop client, hours later for a
   // config-push clear), and the note does not say which. The reading enters history from
@@ -15939,26 +16296,17 @@ static void handleDaily(JsonDocument &doc, double epoch) {
                  ? sensorEpoch
                  : ((epoch > 0.0) ? epoch : currentEpoch());
     
-    // Update 24-hour tracking: if current level is >22 hours old, roll it to previous
-    // This ensures we always have a ~24hr baseline for change calculation
-    const double HOURS_22 = 22.0 * 3600.0;  // 22 hours in seconds
-    if (rec->lastUpdateEpoch > 0.0 && (now - rec->lastUpdateEpoch) >= HOURS_22) {
-      rec->previousValue = rec->currentValue;
-      rec->previousLevelEpoch = rec->lastUpdateEpoch;
-    } else if (rec->previousLevelEpoch == 0.0 && rec->lastUpdateEpoch > 0.0) {
-      // Initialize previous level on first update after a gap
-      rec->previousValue = rec->currentValue;
-      rec->previousLevelEpoch = rec->lastUpdateEpoch;
-    }
-    
     // Fix 8: a current-loop daily "lvl" that the client flagged faulted (sf) or reused (ru) with
     // no valid raw mA is stale/fabricated (e.g. a reused lvl:0 after an I2C read failure). Do not
     // let it overwrite the last good level (or record a snapshot) on the dashboard.
     bool dailyFaulted = ((t["sf"] | 0) != 0) || ((t["ru"] | 0) != 0);
     bool isCurrentLoopSensor = (strcmp(rec->sensorType, "currentLoop") == 0);
     bool trustLevel = !(isCurrentLoopSensor && dailyFaulted && mA < 4.0f);
+    dailyReadingEndsFault(*rec, t);  // a healthy reading ends a fault that an earlier note left
     if (trustLevel) {
       rec->currentValue = newLevel;
+      // The level's own time: the entry's `t`, with no fallback to the report's (0 without it)
+      rec->readingEpoch = warmAcquisitionEpoch(sensorEpoch, currentEpoch());
     }
     rec->lastUpdateEpoch = now;
     gSensorRegistryDirty = true;
@@ -18010,6 +18358,8 @@ static void handleUnload(JsonDocument &doc, double epoch) {
     strlcpy(rec->site, siteName, sizeof(rec->site));
     strlcpy(rec->label, tankLabel, sizeof(rec->label));
     rec->currentValue = emptyInches;
+    // The level's own time: the event's `t`, with no fallback to the note's arrival
+    rec->readingEpoch = warmAcquisitionEpoch(doc["t"] | 0.0, currentEpoch());
     rec->lastUpdateEpoch = eventEpoch;
   }
   // What the update above wrote into a record the server already has is saved in the
@@ -19798,9 +20148,12 @@ static void publishViewerSummary() {
     } else if (gSensorRecords[i].contents[0] != '\0') {
       obj["ct"] = gSensorRecords[i].contents;
     }
-    // Include 24hr change if available
-    if (gSensorRecords[i].previousLevelEpoch > 0.0) {
-      obj["d"] = roundTo(gSensorRecords[i].currentValue - gSensorRecords[i].previousValue, 1);
+    // Include 24hr change if available (sensorChange24h())
+    {
+      float delta = 0.0f;
+      if (sensorChange24h(gSensorRecords[i], &delta)) {
+        obj["d"] = roundTo(delta, 1);
+      }
     }
     obj["a"] = gSensorRecords[i].alarmActive;
     obj["at"] = gSensorRecords[i].alarmType;
@@ -20426,11 +20779,8 @@ static void saveSensorRegistry() {
       if (rec.alarmType[0] != '\0') obj["at"] = rec.alarmType;
       // Integer epochs: a double that fits a float would be written with only 7 digits.
       obj["u"] = (uint32_t)rec.lastUpdateEpoch;
+      if (rec.readingEpoch > 0.0) obj["re"] = (uint32_t)rec.readingEpoch;
       if (rec.firstSeenEpoch > 0.0) obj["fs"] = rec.firstSeenEpoch;
-      if (rec.previousLevelEpoch > 0.0) {
-        obj["pl"] = rec.previousValue;
-        obj["pe"] = (uint32_t)rec.previousLevelEpoch;
-      }
       // Persist SMS rate-limit state to survive reboots
       if (rec.lastSmsAlertEpoch > 0.0) {
         obj["se"] = rec.lastSmsAlertEpoch;
@@ -20517,13 +20867,12 @@ static void loadSensorRegistry() {
           strlcpy(existing->sensorType, obj["st"] | "", sizeof(existing->sensorType));
           strlcpy(existing->measurementUnit, obj["mu"] | "", sizeof(existing->measurementUnit));
           existing->currentValue = obj["l"] | 0.0f;
+          existing->readingEpoch = warmAcquisitionEpoch(obj["re"] | 0.0, 0.0);  // as below
           existing->sensorMa = obj["ma"] | 0.0f;
           existing->sensorVoltage = obj["vt"] | 0.0f;
           existing->alarmActive = obj["a"] | false;
           strlcpy(existing->alarmType, obj["at"] | "", sizeof(existing->alarmType));
           existing->lastUpdateEpoch = loadedEpoch;
-          existing->previousValue = obj["pl"] | 0.0f;
-          existing->previousLevelEpoch = obj["pe"] | 0.0;
           existing->userNumber = obj["un"] | 0;
           // Preserve the earliest firstSeenEpoch across duplicates
           double loadedFs = obj["fs"] | 0.0;
@@ -20547,13 +20896,16 @@ static void loadSensorRegistry() {
       strlcpy(rec.sensorType, obj["st"] | "", sizeof(rec.sensorType));
       strlcpy(rec.measurementUnit, obj["mu"] | "", sizeof(rec.measurementUnit));
       rec.currentValue = obj["l"] | 0.0f;
+      // When the level was measured. A file that an older version saved has no "re": there
+      // is no falling back on "u", the time at which the note came, so the level has no 24
+      // hour change until the sensor's next note brings one with its time. A time that is
+      // none (before 2020, from 2100 on) is 0 as well.
+      rec.readingEpoch = warmAcquisitionEpoch(obj["re"] | 0.0, 0.0);
       rec.sensorMa = obj["ma"] | 0.0f;
       rec.sensorVoltage = obj["vt"] | 0.0f;
       rec.alarmActive = obj["a"] | false;
       strlcpy(rec.alarmType, obj["at"] | "", sizeof(rec.alarmType));
       rec.lastUpdateEpoch = loadedEpoch;
-      rec.previousValue = obj["pl"] | 0.0f;
-      rec.previousLevelEpoch = obj["pe"] | 0.0;
       rec.firstSeenEpoch = obj["fs"] | 0.0;
       rec.lastSmsAlertEpoch = obj["se"] | 0.0;
       rec.smsAlertsInLastHour = obj["sa"] | 0;
@@ -21956,6 +22308,27 @@ static bool cacheClientConfigFromBuffer(const char *clientUid, const char *buffe
 
 
 
+// A history sensor's object type and measurement unit, for its entry of /api/history. They are
+// resolved as sendSensorJson() and sendClientDataJson() resolve them for the dashboard: the
+// operator's configuration first, then what the client last reported. Each key is left out when
+// neither says, and the History page then shows the sensor as a tank's level in inches. (Both
+// sources are char arrays, which ArduinoJson copies, so nothing here has to outlive the call.)
+static void addHistorySensorDisplay(JsonObject sensorObj, const char *clientUid, uint8_t sensorIndex) {
+  ConfiguredSensorDisplay cfgDisp;
+  getConfiguredSensorDisplay(clientUid, sensorIndex, cfgDisp);
+  SensorRecord *rec = findSensorByHash(clientUid, sensorIndex);
+  if (cfgDisp.found && cfgDisp.monitorType[0] != '\0') {
+    sensorObj["objectType"] = cfgDisp.monitorType;
+  } else if (rec && rec->objectType[0] != '\0') {
+    sensorObj["objectType"] = rec->objectType;
+  }
+  if (cfgDisp.found && cfgDisp.measurementUnit[0] != '\0') {
+    sensorObj["measurementUnit"] = cfgDisp.measurementUnit;
+  } else if (rec && rec->measurementUnit[0] != '\0') {
+    sensorObj["measurementUnit"] = rec->measurementUnit;
+  }
+}
+
 static void sendHistoryJson(EthernetClient &client, const String &query) {
   // Build JSON response with historical sensor data for charting
   // Supports query params: ?days=N (limit readings age), ?sensor=CLIENT:NUM (single sensor, full range)
@@ -22024,6 +22397,9 @@ static void sendHistoryJson(EthernetClient &client, const String &query) {
       }
     }
     sensorObj["label"] = resolvedLabel;
+    // What the readings measure (a level in inches, a pressure in psi, ...): the History page
+    // showed every sensor as a tank's level in feet and inches while it was not told
+    addHistorySensorDisplay(sensorObj, hist.clientUid, hist.sensorIndex);
     sensorObj["heightInches"] = hist.heightInches;
     
     // Find most recent level
@@ -22051,43 +22427,22 @@ static void sendHistoryJson(EthernetClient &client, const String &query) {
       reading["level"] = snap.level;
     }
     
-    // Calculate 24h change
-    // BugFix v1.6.2 (M-9): Interpolate between the two snapshots bracketing the
-    // 24h-ago mark, instead of using the first snapshot inside the window.
-    // This gives a much more accurate delta when snapshot intervals are wide.
-    double yesterday = nowEpoch - 86400.0;
-    float level24hAgo = hist.snapshots[latestIdx].level;  // fallback: no change
+    // The change over the 24 hours before the latest reading, as the dashboard's cards have
+    // it (sensorChange24h()): that reading less the history's level of a day earlier, a
+    // snapshot of that time or the line between the two around it (BugFix v1.6.2, M-9). The
+    // day is counted back from the reading. Counted back from the clock, as it was, the
+    // change of a sensor that reports once a day shrank to nothing while its reading aged.
+    // Left out where the history cannot say what the level was a day earlier (older
+    // firmware's entries do not say, as for the cards); the page's card then shows no
+    // figure, where it used to show +0.0.
     {
-      // Walk chronologically to find the pair bracketing 'yesterday'
-      float prevLevel = 0.0f;
-      double prevTime = 0.0;
-      bool foundBracket = false;
-      for (uint16_t j = 0; j < hist.snapshotCount; j++) {
-        uint16_t idx = (hist.writeIndex - hist.snapshotCount + j + MAX_HOURLY_HISTORY_PER_SENSOR) % MAX_HOURLY_HISTORY_PER_SENSOR;
-        double t = hist.snapshots[idx].timestamp;
-        float l = hist.snapshots[idx].level;
-        if (t >= yesterday) {
-          if (j > 0 && prevTime < yesterday && prevTime > 0.0) {
-            // Interpolate between prev and current
-            double frac = (yesterday - prevTime) / (t - prevTime);
-            level24hAgo = prevLevel + (float)(frac * (l - prevLevel));
-          } else {
-            // No earlier snapshot — use the first one in the window
-            level24hAgo = l;
-          }
-          foundBracket = true;
-          break;
-        }
-        prevLevel = l;
-        prevTime = t;
-      }
-      // If all snapshots are older than yesterday, use the most recent one
-      if (!foundBracket && hist.snapshotCount > 0) {
-        uint16_t lastIdx = (hist.writeIndex - 1 + MAX_HOURLY_HISTORY_PER_SENSOR) % MAX_HOURLY_HISTORY_PER_SENSOR;
-        level24hAgo = hist.snapshots[lastIdx].level;
+      float change24h = 0.0f;
+      if (warmRingChangeOverDay(hist.snapshots, MAX_HOURLY_HISTORY_PER_SENSOR, hist.snapshotCount,
+                                hist.writeIndex, hist.legacyCount, hist.snapshots[latestIdx].timestamp,
+                                hist.snapshots[latestIdx].level, &change24h)) {
+        sensorObj["change24h"] = roundTo(change24h, 1);
       }
     }
-    sensorObj["change24h"] = roundTo(hist.snapshots[latestIdx].level - level24hAgo, 1);
   }
   
   // Add stored voltage history from sensor snapshots
