@@ -1,4 +1,4 @@
-﻿# Notehub Routes Setup Guide — TankAlarm 112025 v1.1.2
+﻿# Notehub Routes Setup Guide — TankAlarm 112025
 
 ## Introduction
 
@@ -93,8 +93,9 @@ relay_forward.qo ──> #1 ──────> relay_forward.qi ──> handleR
                                      │               ▲
                                      │               │
                                      │         Also used directly for:
-                                     │         config, serial_request,
-                                     │         location_request, relay
+                                     │         config, relay,
+                                     │         serial_request, location_request,
+                                     │         telemetry_request, sync_request
                                      │
                                      └──> Route #2 reads body._target and body._type
                                           │
@@ -104,6 +105,8 @@ config.qi          <──────────────  Delivers to targ
 relay.qi           <──────────────  based on _type field
 serial_request.qi  <──────────────
 location_request.qi <─────────────
+telemetry_request.qi <────────────
+sync_request.qi    <──────────────
 
 VIEWER DEVICE                    NOTEHUB                         SERVER DEVICE
 ─────────────                    ───────                         ─────────────
@@ -129,7 +132,9 @@ relay_forward.qo ──>      handleRelayForward()                   pollForRela
                               Route #2 delivers
 ```
 
-This ensures the server has full visibility into all relay commands and can log/audit them.
+This way every relay command passes through the server, which writes it to its log.
+
+> **Relay outputs:** the routes and the commands work, but the current firmware does not yet switch the Opta's own relays when a command arrives. See "Known limitation" in the [Relay Control Guide](RELAY_CONTROL_GUIDE.md) before you rely on it.
 
 ---
 
@@ -169,13 +174,13 @@ Write them down:
 | Client 1 | `dev:_____________` | `tankalarm-clients` (or your client fleet) |
 | Client 2 | `dev:_____________` | `tankalarm-clients` (or your client fleet) |
 
-> **⚡ Note:** The viewer firmware automatically joins the `tankalarm-viewer` fleet via `hub.set`. Make sure this fleet exists in your Notehub project before provisioning viewer devices.
+> **⚡ Note:** A device does not join a fleet by itself: the firmware cannot do it, because fleets exist in Notehub only. Create the three fleets, then assign each device by hand: **Devices** → select the device → **Move** → choose the fleet → **Move**. A new device goes to the default fleet of its ProductUID (project **Settings** → edit the ProductUID → **Default Fleet**), so with many clients it is practical to make `tankalarm-clients` that default.
 
 ---
 
 ## Step 3: Create Route #1 — ClientToServerRelay
 
-This route catches all `.qo` events from client devices and delivers them as `.qi` notes to the server.
+This route catches the `.qo` events of the clients (and the two that a viewer sends) and delivers them as `.qi` notes to the server.
 
 ### 3a. Navigate to Routes
 
@@ -214,14 +219,13 @@ This passes the entire event body through to the server's `.qi` notefile.
 
 | Setting | Value |
 |---------|-------|
-| **Fleets** | Select your **client fleet** only |
+| **Fleets** | Select your **client fleet**, and your **viewer fleet** if you have a viewer |
 | **Notefiles** | `telemetry.qo`, `alarm.qo`, `daily.qo`, `unload.qo`, `serial_log.qo`, `serial_ack.qo`, `config_ack.qo`, `location_response.qo`, `relay_forward.qo`, `viewer_contacts.qo`, `viewer_request.qo` |
 
 > **Viewer notefiles (v2.2.0+):** `viewer_contacts.qo` (viewer-managed alarm contacts) and
 > `viewer_request.qo` (dashboard "Request Update" button) originate from the **viewer**
-> device, not a client. The route matches on notefile name, so simply adding them to this
-> route's Selected Notefiles list is enough — but if you scoped this route to the client
-> fleet, either widen it to all devices or duplicate it for the `tankalarm-viewer` fleet.
+> device, not a client. Without the `tankalarm-viewer` fleet in this route's filter they never
+> reach the server: the viewer's "Request Update" button and its Contacts page then do nothing.
 
 > **⚡ Tip:** The `[filebase]` placeholder variable is a reserved Blues Notehub string that strips the file extension and any characters after the first dot in the Notefile name. So `telemetry.qo` becomes `telemetry`, `relay_forward.qo` becomes `relay_forward`, and so on. The URL appends `.qi` — resulting in the note being added to (e.g.) `telemetry.qi` on the server. See the [Blues placeholder docs](https://dev.blues.io/notehub/notehub-walkthrough/#using-placeholder-variable-substitution-interpolation) for the full list of reserved placeholder strings.
 
@@ -343,7 +347,7 @@ If you have multiple viewer devices, you need **one route per viewer** — dupli
 
 For most deployments (1–2 viewers), this is simple to manage. If you have many viewers, consider scripting route creation via the [Notehub API](https://dev.blues.io/api-reference/notehub-api/).
 
-> **Fleet membership still matters:** All viewers should join the `tankalarm-viewer` fleet (the firmware does this automatically). This enables fleet-scoped DFU updates, device grouping in the Notehub UI, and future fleet-level features.
+> **Fleet membership still matters:** Assign every viewer to the `tankalarm-viewer` fleet in Notehub. Route #1's filter needs it, and it groups the devices in the Notehub UI.
 
 ---
 
@@ -669,12 +673,13 @@ After setting up all routes, verify each one works:
 - [ ] Server sends relay command → Client receives `relay.qi`
 - [ ] Server sends serial request → Client receives `serial_request.qi`
 - [ ] Server sends location request → Client receives `location_request.qi`
+- [ ] "Update" on a dashboard card → Client receives `telemetry_request.qi`
 - [ ] Dynamic URL correctly targets different client devices
 - [ ] Relay forward: Client A alarm → server `relay_forward.qi` → server re-issues via `command.qo` → Client B receives `relay.qi`
 
 ### Route #3: ServerToViewerRelay
 - [ ] Server publishes viewer summary → Viewer receives `viewer_summary.qi`
-- [ ] Viewer dashboard updates with new tank data
+- [ ] Viewer dashboard updates with the new readings
 - [ ] Viewer "Request Update" button → server receives `viewer_request.qi` → fresh summary arrives within ~1 minute
 - [ ] Viewer adds a contact → server receives `viewer_contacts.qi` → contact appears on the server's /contacts page with a VIEWER badge → echoed back to the viewer's Contacts page
 
@@ -753,14 +758,14 @@ The server uses a **single consolidated outbox** (`command.qo`) for all outbound
     "_type": "config",
     "site": "North Tank Farm",
     "sampleSeconds": 1800,
-    "tanks": [...]
+    "sensors": [...]
 }
 ```
 
 | Field | Purpose | Values |
 |-------|---------|--------|
 | `_target` | Device UID of the target client | `dev:XXXXXXXXXXXX` |
-| `_type` | Command type — determines which `.qi` file to deliver to | `config`, `relay`, `serial_request`, `location_request` |
+| `_type` | Command type — determines which `.qi` file to deliver to | `config`, `relay`, `serial_request`, `location_request`, `telemetry_request`, `sync_request` |
 
 The ServerToClientRelay Route reads these fields to construct the correct API URL.
 
@@ -769,7 +774,7 @@ The ServerToClientRelay Route reads these fields to construct the correct API UR
 - **Fewer routes** — one route handles all server→client communication
 - **Simpler firmware** — server always writes to the same notefile
 - **Easier debugging** — all commands are visible in one place in Notehub
-- **Relay forwarding** — when a client alarm triggers relays on another client, the request flows through the server via `relay_forward.qo` → Route #1 → `relay_forward.qi` (server) → `handleRelayForward()` re-issues via `command.qo` → Route #2 → target client `relay.qi`. This gives the server full visibility and audit capability.
+- **Relay forwarding** — when a client alarm triggers relays on another client, the request flows through the server via `relay_forward.qo` → Route #1 → `relay_forward.qi` (server) → `handleRelayForward()` re-issues via `command.qo` → Route #2 → target client `relay.qi`. Every relay command so appears in the server's log.
 
 ### Serial Request/ACK Handshake
 
@@ -780,7 +785,7 @@ When the server requests serial logs from a client:
 3. Client uploads logs via `serial_log.qo` → Route #1 → server `serial_log.qi`
 4. Client sends `serial_ack.qo` with `{"status": "complete"}` → Route #1 → server `serial_ack.qi`
 
-The server dashboard displays the ACK status in real time, providing feedback on whether the client has received and processed the request.
+The server's Serial Monitor page (`/serial-monitor`) shows the ACK status beside the client's log, so you can see whether the client has received and processed the request.
 
 ### Config ACK Protocol
 
@@ -791,21 +796,23 @@ When the server pushes config to a client, a version-tracked ACK handshake ensur
 3. Client applies config → sends `config_ack.qo` with `{"client": "dev:...", "status": "applied", "cv": "A3F2B1C0"}` → Route #1 → server `config_ack.qi`
 4. Server matches `cv` against the stored version — if they match, `pendingDispatch` is cleared and retries stop
 
-If the ACK version doesn't match (e.g., client applied an older config), the server continues retrying until the correct version is acknowledged.
+If the ACK version doesn't match (e.g., the client applied an older config), the server keeps the newer config pending and sends it again, once an hour. After 5 tries it gives up: the **Retry Send to Notecard** button on the Client Configuration page starts over.
 
 ### Fleet Architecture
 
 TankAlarm uses three fleets:
 
-| Fleet | Devices | hub.set Fleet |
-|-------|---------|---------------|
-| `tankalarm-server` | Server nodes | Set in server's `hub.set` (configurable) |
-| `tankalarm-clients` | Client nodes | Set via config push from server |
-| `tankalarm-viewer` | Viewer nodes | Hardcoded in viewer's `hub.set` |
+| Fleet | Devices |
+|-------|---------|
+| `tankalarm-server` | The server |
+| `tankalarm-clients` | All clients |
+| `tankalarm-viewer` | All viewers |
+
+You assign the devices in Notehub (Step 2). The fleet names in the server's settings and in a client's configuration are for your own reference: the Notecard has no request that joins a fleet, so they change nothing in Notehub.
 
 Fleet membership is used for:
-- **Route source filtering** — Routes #1 and #2 fire only for events from specific fleets
-- **DFU targeting** — firmware updates can be deployed per-fleet
+- **Route source filtering** — Routes #1, #2 and #3 fire only for events from specific fleets
+- **DFU targeting** — a client firmware update can be deployed to the client fleet (the server and the viewer are updated over USB)
 - **Device management** — Notehub UI groups devices by fleet
 - **Route #3 scoping** — the server fleet filter ensures only server-originated viewer summaries are routed
 
@@ -815,13 +822,13 @@ Fleet membership is used for:
 
 | Route | Events/Day (typical) | Data per Event | Daily Total |
 |-------|---------------------|---------------|-------------|
-| ClientToServerRelay | ~50–60 per client (telemetry @ 1/30min + alarms, daily, unloads, config ACKs, serial, location) | ~200–500 bytes | ~15 KB/client |
-| ServerToClientRelay | 1–5 (config/relay/serial request/location request) | ~500 bytes | ~2.5 KB |
+| ClientToServerRelay | 1–5 per client: the daily report (one note, more with many sensors), plus alarms, unloads, config ACKs and answers to requests | ~200–1,000 bytes | ~1–3 KB/client |
+| ServerToClientRelay | 0–5 (config, relay, serial, location, telemetry and sync requests) | ~500 bytes | ~2.5 KB |
 | ServerToViewerRelay | 4 (every 6 hours) | ~2 KB | ~8 KB |
 | SMS | 0–10 (alarm dependent) | ~160 bytes | ~1.6 KB |
 | Email | 1 (daily report) | ~2 KB | ~2 KB |
 
-**Total:** ~30 KB/day per client node. Well within Blues free tier (5,000 events/month).
+A client samples its sensors every 30 minutes by default but does not send each sample. It sends the daily report, alarms, and readings that were asked for. If you set a **report threshold** for a sensor, it also sends a reading each time the level has moved by that much, and the number of events goes up with it.
 
 ---
 
@@ -835,5 +842,5 @@ Fleet membership is used for:
 
 ---
 
-*TankAlarm 112025 — Firmware v1.1.2+*
+*TankAlarm 112025 — checked against firmware v2.3.1*
 *Route Relay Architecture — No SSL certificates required on device hardware*
