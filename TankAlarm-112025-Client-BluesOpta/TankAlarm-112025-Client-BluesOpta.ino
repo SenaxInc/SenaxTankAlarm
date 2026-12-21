@@ -1330,8 +1330,9 @@ static bool gServiceWindowActive = false;
 
 // The intervals that the Notecard was last given on solar power, in minutes (hub.set "inbound"
 // and "outbound"), by a request that it answered without an error; 0 where that is not known: no
-// such answer since the start, the last request failed, or the client is on the grid
-// (configureNotecardHubMode(), checkServiceWindowExpiry(), followPowerStateWithNotecard()).
+// such answer since the start, the last request to set them (or to open a service window) failed,
+// or the client is on the grid (configureNotecardHubMode(), checkServiceWindowExpiry(),
+// followPowerStateWithNotecard(), openServiceWindow()).
 static int gNotecardInboundMinutes = 0;
 static int gNotecardOutboundMinutes = 0;
 // The intervals that the power state asks for and the Notecard does not have yet, and the time
@@ -4554,9 +4555,11 @@ static int notecardOutboundMinutes(PowerState state) {
 // for NOTECARD_INTERVAL_HOLD_MS; loop() calls it after updatePowerState(). A state that comes and
 // goes sooner changes nothing on the Notecard: NORMAL, for one, comes back for as long as the
 // charger's link is down (updatePowerState() has no voltage then). A hub.set that fails is tried
-// again a hold later. Only on solar power (the grid's Notecard is continuous), while the Notecard
-// answers (checkNotecardHealth() sets the hub settings again when it answers again), and outside
-// a service window, whose end puts the state's intervals back (checkServiceWindowExpiry()).
+// again a hold later, and what the Notecard has is then not known (it may have taken a request
+// whose answer was lost), so a state that goes back to the one before still has its intervals
+// sent. Only on solar power (the grid's Notecard is continuous), while the Notecard answers
+// (checkNotecardHealth() sets the hub settings again when it answers again), and outside a service
+// window, whose end puts the state's intervals back (checkServiceWindowExpiry()).
 static void followPowerStateWithNotecard(unsigned long now) {
   if (!gConfig.solarPowered || !gNotecardAvailable || gServiceWindowActive) {
     gNotecardIntervalsWaiting = false;
@@ -4587,6 +4590,11 @@ static void followPowerStateWithNotecard(unsigned long now) {
   JAddIntToObject(req, "outbound", outbound);
   JAddIntToObject(req, "inbound", inbound);
   if (!notecard.sendRequest(req)) {
+    // The Notecard may have taken it and its answer been lost: what it has is not known, as after
+    // the other setters' failures, so the state's intervals go again also where the state goes
+    // back to the one it had before.
+    gNotecardInboundMinutes = 0;
+    gNotecardOutboundMinutes = 0;
     Serial.println(F("Notecard intervals: hub.set failed, tried again later"));
     return;
   }
@@ -11644,6 +11652,11 @@ static void openServiceWindow(unsigned long now) {
   if (!req) return;
   JAddStringToObject(req, "mode", "continuous");
   if (!notecard.sendRequest(req)) {
+    // The Notecard may have taken it and its answer been lost, and with no window open nothing
+    // would end its continuous mode: its intervals are not known, so followPowerStateWithNotecard()
+    // sets periodic mode at them a hold later.
+    gNotecardInboundMinutes = 0;
+    gNotecardOutboundMinutes = 0;
     Serial.println(F("  Service window: hub.set continuous failed"));
     return;
   }

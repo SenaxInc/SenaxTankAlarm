@@ -41,9 +41,11 @@ static int gKicks = 0;
 static void dfuKickWatchdog() { ++gKicks; }
 
 // The Notecard: each request is kept with its name and what it was given ("key=value;"). It
-// answers without an error, or with one (gErrorAnswer), or not at all (gNoAnswer), or there is no
+// answers without an error, or with one (gErrorAnswer), or not at all: the request did not reach
+// it (gNoAnswer), or it took the request and its answer was lost (gAnswerLost). Or there is no
 // memory for a request (gNoMemory). sendRequest() answers as note-c's NoteRequest() does: true
-// only for an answer without an error.
+// only for an answer without an error. What a hub.set that it takes gives it is kept as the
+// Notecard keeps it: a field that the request leaves out stays as it was.
 struct J {
   std::string name;
   std::string fields;
@@ -56,17 +58,51 @@ static std::vector<Request> gRequests;
 static bool gNoMemory = false;
 static bool gErrorAnswer = false;
 static bool gNoAnswer = false;
+static bool gAnswerLost = false;
+static std::string gCardMode = "periodic";
+static int gCardInbound = 0;
+static int gCardOutbound = 0;
+// The value of `key` in a request's fields, or "" where it has none.
+static std::string fieldOf(const std::string &fields, const std::string &key) {
+  const std::string head = key + "=";
+  for (size_t at = 0; at < fields.size();) {
+    const size_t end = fields.find(';', at);
+    const std::string field = fields.substr(at, end - at);
+    if (field.compare(0, head.size(), head) == 0) {
+      return field.substr(head.size());
+    }
+    at = (end == std::string::npos) ? fields.size() : end + 1;
+  }
+  return "";
+}
+// The Notecard takes the request: unless it answers with an error, or it never reaches it.
+static void take(const J *req) {
+  if (gErrorAnswer || gNoAnswer || req->name != "hub.set") {
+    return;
+  }
+  if (!fieldOf(req->fields, "mode").empty()) {
+    gCardMode = fieldOf(req->fields, "mode");
+  }
+  if (!fieldOf(req->fields, "inbound").empty()) {
+    gCardInbound = std::stoi(fieldOf(req->fields, "inbound"));
+  }
+  if (!fieldOf(req->fields, "outbound").empty()) {
+    gCardOutbound = std::stoi(fieldOf(req->fields, "outbound"));
+  }
+}
 struct NotecardStub {
   J *newRequest(const char *name) { return gNoMemory ? nullptr : new J{name, ""}; }
   bool sendRequest(J *req) {
     gRequests.push_back({req->name, req->fields});
+    take(req);
     delete req;
-    return !gNoAnswer && !gErrorAnswer;
+    return !gNoAnswer && !gErrorAnswer && !gAnswerLost;
   }
   J *requestAndResponse(J *req) {
     gRequests.push_back({req->name, req->fields});
+    take(req);
     delete req;
-    if (gNoAnswer) {
+    if (gNoAnswer || gAnswerLost) {
       return nullptr;
     }
     return new J{"answer", gErrorAnswer ? "err" : ""};
@@ -151,6 +187,10 @@ static void reset(const char *name) {
   gNoMemory = false;
   gErrorAnswer = false;
   gNoAnswer = false;
+  gAnswerLost = false;
+  gCardMode = "periodic";
+  gCardInbound = 0;
+  gCardOutbound = 0;
   gPowerState = POWER_STATE_NORMAL;
   std::memset(&gConfig, 0, sizeof gConfig);
   std::snprintf(gConfig.productUid, sizeof gConfig.productUid, "com.example.tank");
@@ -198,6 +238,13 @@ static void checkKept(int inbound, int outbound) {
   CHECK_EQ(gNotecardOutboundMinutes, outbound);
 }
 
+// What the Notecard has now.
+static void checkCard(const char *mode, int inbound, int outbound) {
+  CHECK_TEXT(gCardMode, mode);
+  CHECK_EQ(gCardInbound, inbound);
+  CHECK_EQ(gCardOutbound, outbound);
+}
+
 // The intervals of each power state: an hour for the check-ins and 6 hours for the notes sent
 // without a sync of their own in NORMAL, 4 and 12 hours in ECO, 12 and 24 hours in LOW_POWER and
 // in CRITICAL_HIBERNATE; a client that awaits its configuration has its Notecard look for it every
@@ -237,6 +284,7 @@ static void testEcoAfterTheHold() {
   CHECK_EQ(HOLD, 1800000u);  // 30 minutes, as README.md gives it
   start();
   checkKept(60, 360);
+  checkCard("periodic", 60, 360);
   passes(600000);
   CHECK_EQ(gRequests.size(), 0);
   gPowerState = POWER_STATE_ECO;
@@ -251,6 +299,7 @@ static void testEcoAfterTheHold() {
     CHECK_TEXT(gRequests[0].fields, ECO_SET);
   }
   checkKept(240, 720);
+  checkCard("periodic", 240, 720);
   CHECK(!gNotecardIntervalsWaiting);
   CHECK_EQ(gSerialLogs.size(), 1);
   if (gSerialLogs.size() == 1) {
@@ -342,44 +391,96 @@ static void testAnotherStateStartsTheHoldOver() {
   checkKept(60, 360);
 }
 
-// A hub.set that fails is tried again a hold later, not sooner: one answered with an error, one not
-// answered, and one there is no memory for (nothing is sent then). What the Notecard has stays as
-// it was until a request succeeds.
+// A hub.set that fails is tried again a hold later, not sooner: one answered with an error, one
+// that never reached the Notecard, one that it took and whose answer was lost, and one there is no
+// memory for (nothing is sent then). After a request that failed the client keeps no intervals
+// (the Notecard may have taken it) until one succeeds; with no memory nothing was sent, and what
+// it keeps stays as it was.
 static void testFailedRequestTriedAgainAHoldLater() {
   reset("failed request tried again");
   start();
+  checkCard("periodic", 60, 360);
   gPowerState = POWER_STATE_ECO;
   step();
   gErrorAnswer = true;
   advance(HOLD);
+  gErrorAnswer = false;
   CHECK_EQ(gRequests.size(), 1);
-  checkKept(60, 360);
+  checkKept(0, 0);
+  checkCard("periodic", 60, 360);
   CHECK(gNotecardIntervalsWaiting);
   CHECK_EQ(gSerialLogs.size(), 0);
-  gErrorAnswer = false;
   gNoAnswer = true;
   advance(HOLD - 1);
   CHECK_EQ(gRequests.size(), 1);
   advance(1);
-  CHECK_EQ(gRequests.size(), 2);
-  checkKept(60, 360);
   gNoAnswer = false;
-  gNoMemory = true;
-  advance(HOLD);
   CHECK_EQ(gRequests.size(), 2);
-  gNoMemory = false;
+  checkKept(0, 0);
+  checkCard("periodic", 60, 360);
+  gAnswerLost = true;
   advance(HOLD - 1);
   CHECK_EQ(gRequests.size(), 2);
   advance(1);
+  gAnswerLost = false;
   CHECK_EQ(gRequests.size(), 3);
-  if (gRequests.size() == 3) {
-    CHECK_TEXT(gRequests[0].fields, ECO_SET);
-    CHECK_TEXT(gRequests[1].fields, ECO_SET);
-    CHECK_TEXT(gRequests[2].fields, ECO_SET);
+  checkKept(0, 0);
+  checkCard("periodic", 240, 720);
+  gNoMemory = true;
+  advance(HOLD);
+  gNoMemory = false;
+  CHECK_EQ(gRequests.size(), 3);
+  checkKept(0, 0);
+  advance(HOLD - 1);
+  CHECK_EQ(gRequests.size(), 3);
+  advance(1);
+  CHECK_EQ(gRequests.size(), 4);
+  for (const Request &request : gRequests) {
+    CHECK_TEXT(request.fields, ECO_SET);
   }
   checkKept(240, 720);
+  checkCard("periodic", 240, 720);
+  CHECK_EQ(gSerialLogs.size(), 1);
   passes(2 * HOLD);
-  CHECK_EQ(gRequests.size(), 3);
+  CHECK_EQ(gRequests.size(), 4);
+}
+
+// A request that the Notecard took and whose answer was lost, and the state back where it was
+// before the retry (LOW_POWER for a hold and 10 minutes, then NORMAL again): the Notecard has
+// LOW_POWER's intervals and the client keeps none, so NORMAL's go to it a hold after NORMAL came
+// back, and it is not left checking in every 12 hours. The same where the answer was an error:
+// the Notecard has NORMAL's still, and the request is one more of the same.
+static void testAnswerLostAndTheStateBack() {
+  const bool lost[] = {true, false};
+  for (bool answerLost : lost) {
+    reset(answerLost ? "answer lost, then the state back" : "error answer, then the state back");
+    start();
+    gPowerState = POWER_STATE_LOW_POWER;
+    step();
+    (answerLost ? gAnswerLost : gErrorAnswer) = true;
+    advance(HOLD);
+    gAnswerLost = false;
+    gErrorAnswer = false;
+    CHECK_EQ(gRequests.size(), 1);
+    checkKept(0, 0);
+    checkCard("periodic", answerLost ? 720 : 60, answerLost ? 1440 : 360);
+    passes(600000);
+    CHECK_EQ(gRequests.size(), 1);
+    gPowerState = POWER_STATE_NORMAL;
+    step();
+    advance(HOLD - 1);
+    CHECK_EQ(gRequests.size(), 1);
+    advance(1);
+    CHECK_EQ(gRequests.size(), 2);
+    if (gRequests.size() == 2) {
+      CHECK_TEXT(gRequests[0].fields, LOW_SET);
+      CHECK_TEXT(gRequests[1].fields, NORMAL_SET);
+    }
+    checkKept(60, 360);
+    checkCard("periodic", 60, 360);
+    passes(2 * HOLD);
+    CHECK_EQ(gRequests.size(), 2);
+  }
 }
 
 // Only on solar power, and while the Notecard answers: on the grid nothing is ever sent, and a
@@ -418,7 +519,8 @@ static void testOnlyOnSolarWithANotecard() {
 // end puts periodic mode back at the intervals of the state as it is then, which the client keeps,
 // so the step sends nothing after it. Where that request fails, the Notecard's intervals are not
 // known: the step sets periodic mode a hold later, so the Notecard is not left in continuous mode.
-// In ECO no window is opened.
+// Where its opening fails, the step sets periodic mode a hold later too: the Notecard may have
+// taken it. In ECO no window is opened.
 static void testServiceWindow() {
   reset("service window");
   start();
@@ -428,6 +530,8 @@ static void testServiceWindow() {
   if (gRequests.size() == 1) {
     CHECK_TEXT(gRequests[0].fields, "mode=continuous;");
   }
+  checkCard("continuous", 60, 360);
+  checkKept(60, 360);
   step();
   gPowerState = POWER_STATE_ECO;
   while (static_cast<int32_t>(gNow + PASS - gServiceWindowUntil) < 0) {  // to the last pass before its end
@@ -445,6 +549,7 @@ static void testServiceWindow() {
     CHECK_TEXT(gRequests[1].fields, ECO_SET);
   }
   checkKept(240, 720);
+  checkCard("periodic", 240, 720);
   passes(2 * HOLD);
   CHECK_EQ(gRequests.size(), 2);
 
@@ -494,6 +599,7 @@ static void testServiceWindow() {
   CHECK(!gServiceWindowActive);
   CHECK_EQ(gRequests.size(), 2);
   checkKept(0, 0);
+  checkCard("continuous", 60, 360);
   step();
   advance(HOLD - 1);
   CHECK_EQ(gRequests.size(), 2);
@@ -503,6 +609,37 @@ static void testServiceWindow() {
     CHECK_TEXT(gRequests[2].fields, NORMAL_SET);
   }
   checkKept(60, 360);
+  checkCard("periodic", 60, 360);
+
+  // A window's opening that the Notecard took and whose answer was lost: no window is open, and
+  // nothing would end the Notecard's continuous mode. The client keeps no intervals, so the step
+  // sets periodic mode at NORMAL's a hold later. Answered with an error, the Notecard is periodic
+  // still, and the step's request is one more of the same.
+  const bool lost[] = {true, false};
+  for (bool answerLost : lost) {
+    reset(answerLost ? "window opening's answer lost" : "window opening answered with an error");
+    start();
+    (answerLost ? gAnswerLost : gErrorAnswer) = true;
+    openServiceWindow(gNow);
+    gAnswerLost = false;
+    gErrorAnswer = false;
+    CHECK(!gServiceWindowActive);
+    CHECK_EQ(gRequests.size(), 1);
+    checkKept(0, 0);
+    checkCard(answerLost ? "continuous" : "periodic", 60, 360);
+    step();
+    advance(HOLD - 1);
+    CHECK_EQ(gRequests.size(), 1);
+    advance(1);
+    CHECK_EQ(gRequests.size(), 2);
+    if (gRequests.size() == 2) {
+      CHECK_TEXT(gRequests[1].fields, NORMAL_SET);
+    }
+    checkKept(60, 360);
+    checkCard("periodic", 60, 360);
+    passes(2 * HOLD);
+    CHECK_EQ(gRequests.size(), 2);
+  }
 
   reset("no service window in ECO");
   gPowerState = POWER_STATE_ECO;
@@ -514,8 +651,9 @@ static void testServiceWindow() {
 
 // The hub settings (the start, a config update, a Notecard that answers again) give the Notecard
 // the state's intervals at once, with the product and the fleet, and the client keeps them: the
-// step sends nothing after. An error answer or none leaves them not known, and the step gives the
-// state's intervals a hold later. On the grid: continuous mode, and nothing kept.
+// step sends nothing after. An error answer, none, or one that was lost after the Notecard took
+// the request leaves them not known, and the step gives the state's intervals a hold later. On the
+// grid: continuous mode, and nothing kept.
 static void testHubSettingsKeepTheIntervals() {
   reset("hub settings keep the intervals");
   gPowerState = POWER_STATE_ECO;
@@ -533,18 +671,25 @@ static void testHubSettingsKeepTheIntervals() {
   passes(2 * HOLD);
   CHECK_EQ(gRequests.size(), 3);
 
-  const bool noAnswer[] = {false, true};
-  for (bool none : noAnswer) {
-    reset(none ? "hub settings not answered" : "hub settings answered with an error");
+  // The hub settings in LOW_POWER, with the Notecard and the client at NORMAL's intervals before:
+  // answered with an error, not answered, or taken by the Notecard with its answer lost.
+  enum Failure { ERROR_ANSWER, NO_ANSWER, ANSWER_LOST };
+  const Failure failures[] = {ERROR_ANSWER, NO_ANSWER, ANSWER_LOST};
+  for (Failure failure : failures) {
+    reset(failure == ERROR_ANSWER ? "hub settings answered with an error"
+          : failure == NO_ANSWER  ? "hub settings not answered"
+                                  : "hub settings' answer lost");
+    start();
+    checkKept(60, 360);
     gPowerState = POWER_STATE_LOW_POWER;
-    gNotecardInboundMinutes = 720;
-    gNotecardOutboundMinutes = 1440;
-    (none ? gNoAnswer : gErrorAnswer) = true;
+    (failure == ERROR_ANSWER ? gErrorAnswer : failure == NO_ANSWER ? gNoAnswer : gAnswerLost) = true;
     configureNotecardHubMode(true);
-    gNoAnswer = false;
     gErrorAnswer = false;
+    gNoAnswer = false;
+    gAnswerLost = false;
     CHECK_EQ(gRequests.size(), 3);
     checkKept(0, 0);
+    checkCard("periodic", failure == ANSWER_LOST ? 720 : 60, failure == ANSWER_LOST ? 1440 : 360);
     gRequests.clear();
     step();
     advance(HOLD - 1);
@@ -555,6 +700,7 @@ static void testHubSettingsKeepTheIntervals() {
       CHECK_TEXT(gRequests[0].fields, LOW_SET);
     }
     checkKept(720, 1440);
+    checkCard("periodic", 720, 1440);
   }
 
   reset("hub settings on the grid");
@@ -568,6 +714,7 @@ static void testHubSettingsKeepTheIntervals() {
     CHECK_TEXT(gRequests[0].fields, "product=com.example.tank;mode=continuous;");
   }
   checkKept(0, 0);
+  checkCard("continuous", 0, 0);
 }
 
 // A client that awaits its configuration keeps its 5 minutes in every state: nothing to send.
@@ -625,6 +772,7 @@ int main() {
   testShortStatesChangeNothing();
   testAnotherStateStartsTheHoldOver();
   testFailedRequestTriedAgainAHoldLater();
+  testAnswerLostAndTheStateBack();
   testOnlyOnSolarWithANotecard();
   testServiceWindow();
   testHubSettingsKeepTheIntervals();
