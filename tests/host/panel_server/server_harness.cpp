@@ -1033,8 +1033,8 @@ static void testDarkAlarm() {
   // One text and one email, in words.
   CHECK(gSms.size() == 1 && gEmails.size() == 1);
   CHECK_TEXT(gSms.empty() ? "" : gSms[0],
-             "Silas: no sun on the solar panel for 26 h: it read 0.3V at most (battery 12.6V). Check for snow, then "
-             "its fuse, breaker and cable.");
+             "Silas: no sun on the solar panel for 26 h: it read 0.3V at most (battery 12.6V). Check its fuse, "
+             "breaker and cable.");
   CHECK(!gSms.empty() && gSms[0].size() < 160);
   CHECK_TEXT(gEmails.empty() ? "" : gEmails[0].subject, "TankAlarm Alert");
   CHECK_TEXT(gEmails.empty() ? "" : gEmails[0].message, gSms.empty() ? "?" : gSms[0]);
@@ -1080,8 +1080,8 @@ static void testDarkAlarm() {
             1796457660.0);
   CHECK(gSms.size() == 2);
   CHECK_TEXT(gSms.back(),
-             "Silas: no sun on the solar panel for 50 h: it read 10.4V at most (battery 12.2V). Part of it may have "
-             "failed, or snow covers it.");
+             "Silas: no sun on the solar panel for 50 h: it read 10.4V at most (battery 12.2V). Check the panel and "
+             "its connections.");
   CHECK(panelOf(kSilas).darkHours == 50 && panelOf(kSilas).saidAt == 1796457600UL);
 
   // The sun is back.
@@ -5185,8 +5185,8 @@ static void testFullTable() {
     CHECK_TEXT(fileText(), before);
     CHECK(gSms.size() == texts + 1 && gEmails.size() == 1);
     CHECK_TEXT(gSms.empty() ? "" : gSms.back(),
-               "Site: no sun on the solar panel for 26 h: it read 0.3V at most (battery 12.6V). Check for snow, then its "
-               "fuse, breaker and cable.");
+               "Site: no sun on the solar panel for 26 h: it read 0.3V at most (battery 12.6V). Check its fuse, breaker "
+               "and cable.");
     CHECK_TEXT(gEmails.empty() ? "" : gEmails.back().message, gSms.empty() ? "" : gSms.back());
     CHECK(logHas("Solar panel of dev:21: no steady sun for 26 h (it read 0.3 V at most)", "warn"));
   }
@@ -7507,8 +7507,8 @@ static void testAlarmNoteAheadOfTheReportsThatWait() {
     // The alarm's text message and its email went out all the same.
     CHECK(gSms.size() == before + 1 && off.emails == 1);
     CHECK_TEXT(gSms.empty() ? "" : gSms.back(),
-               "Site: no sun on the solar panel for 26 h: it read 0.3V at most (battery 12.6V). Check for snow, then its "
-               "fuse, breaker and cable.");
+               "Site: no sun on the solar panel for 26 h: it read 0.3V at most (battery 12.6V). Check its fuse, breaker "
+               "and cable.");
   }
 
   // At the server that read its file, note by note: the alarm note changes nothing and writes
@@ -8039,8 +8039,8 @@ static void testAlarmWithoutPanelVoltage() {
             1796371260.0);
   CHECK(gSms.size() == 1);
   CHECK_TEXT(gSms.empty() ? "" : gSms[0],
-             "Silas: no sun on the solar panel for 26 h: it read 0.0V at most (battery 12.6V). Check for snow, then "
-             "its fuse, breaker and cable.");
+             "Silas: no sun on the solar panel for 26 h: it read 0.0V at most (battery 12.6V). Check its fuse, "
+             "breaker and cable.");
   CHECK(logHas("Solar panel of dev:860000000000001: no steady sun for 26 h (it read 0.0 V at most)", "warn"));
   // A highest that is no voltage leaves the note unread, as before.
   freshServer();

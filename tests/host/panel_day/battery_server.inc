@@ -1739,9 +1739,9 @@ static void testCutDaysNeverEndTheWarnings() {
   CHECK_TEXT(alert, "North: the battery holds few days of the site's use. A 12 V battery of 75 Ah holds about 900 Wh, "
                     "and a lead-acid battery should give no more than half of it (450 Wh) to last. The use is what "
                     "the charger's LOAD output gave, typical of the last week, with 10 Wh a day for the charger "
-                    "itself. With under 3 days, a run of dark days, snow on the panel or a failed panel can flatten "
-                    "the battery before anyone gets there. Fit a bigger battery, with panel enough to fill it, or cut "
-                    "the load, and check the battery's capacity in the client's settings.");
+                    "itself. With under 3 days, a run of dark days or a failed panel can flatten the battery before "
+                    "anyone gets there. Fit a bigger battery, with panel enough to fill it, or cut the load, and check "
+                    "the battery's capacity in the client's settings.");
   // The battery back: whole days again, the figure with the first of them, and nothing begins anew.
   for (int day = 24; day < 28; ++day) {
     CHECK(addWith(panel, usePlain(day, 150), agm) == 0);
@@ -2572,9 +2572,9 @@ static void testBatteryTexts() {
              "Silas: the battery (75 Ah) lasts only 2.8 days of the site's use (160 Wh a day) on half its charge. A 12 "
              "V battery of 75 Ah holds about 900 Wh, and a lead-acid battery should give no more than half of it (450 "
              "Wh) to last. The use is what the charger's LOAD output gave, typical of the last week, with 10 Wh a day "
-             "for the charger itself. With under 3 days, a run of dark days, snow on the panel or a failed panel can "
-             "flatten the battery before anyone gets there. Fit a bigger battery, with panel enough to fill it, or cut "
-             "the load, and check the battery's capacity in the client's settings.");
+             "for the charger itself. With under 3 days, a run of dark days or a failed panel can flatten the battery "
+             "before anyone gets there. Fit a bigger battery, with panel enough to fill it, or cut the load, and check "
+             "the battery's capacity in the client's settings.");
   CHECK(plainAscii(alert));
   // ... of lithium, ...
   ClientPanel backupLi = threeDays(settingsOf(0, 75, BATTERY_TYPE_LIFEPO4, 12), kTableProfile, 75, 250);
@@ -2847,7 +2847,7 @@ static void testBatteryTextSizes() {
   CHECK(strstr(alert, "A 24 V battery of 5000 Ah holds about 120000 Wh, and a lead-acid battery should give no more "
                       "than half of it (60000 Wh) to last.") != nullptr);
   CHECK(strstr(alert, "client's settings.") != nullptr);
-  CHECK(strlen(alert) == 658 && plainAscii(alert));
+  CHECK(strlen(alert) == 639 && plainAscii(alert));
   // ... and too big's.
   describeVerdictAlert(lead, VERDICT_BIG, kLongestSite, -360, alert, sizeof(alert));
   CHECK(strstr(alert, "(a twentieth of its capacity in amps: 250.0 A here)") != nullptr);
@@ -2865,9 +2865,9 @@ static void testBatteryTextSizes() {
   describeVerdictAlert(lithium, VERDICT_MARGIN, kLongestSite, -360, alert, sizeof(alert));
   CHECK(strlen(alert) < 744 && strstr(alert, "dirt on the panel.") != nullptr);
   describeVerdictAlert(lithium, VERDICT_BACKUP, kLongestSite, -360, alert, sizeof(alert));
-  CHECK(strlen(alert) < 658 && strstr(alert, "client's settings.") != nullptr);
+  CHECK(strlen(alert) < 639 && strstr(alert, "client's settings.") != nullptr);
   describeVerdictAlert(custom, VERDICT_BACKUP, kLongestSite, -360, alert, sizeof(alert));
-  CHECK(strlen(alert) < 658 && strstr(alert, "client's settings.") != nullptr);
+  CHECK(strlen(alert) < 639 && strstr(alert, "client's settings.") != nullptr);
 }
 
 // ---------------------------------------------------------------------------------------------
