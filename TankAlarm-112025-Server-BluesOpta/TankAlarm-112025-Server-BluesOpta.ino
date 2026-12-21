@@ -2034,6 +2034,8 @@ static unsigned long gPanelWeatherStepMs = 0;   // the last step (or the start),
 static unsigned long gPanelWeatherWaitMs = PANEL_WEATHER_START_MS;  // and how long the next one waits after it
 static unsigned long gPanelWeatherRetryMs = 0;  // the wait after the last request without an answer; 0 once a
                                                 // forecast has come since
+static uint8_t gPanelWeatherFirst = 0;          // the client in gPanelClients[] whose turn comes first, modulo
+                                                // the count: the one after the last without an answer
 static unsigned long gPanelWeatherDueMs = 0;    // since when a request waits for a quiet moment; 0 for none
 static unsigned long gPanelWeatherAskFailedMs = 0;  // when a note to a client was last not sent; 0 for sent since
 
@@ -15850,10 +15852,14 @@ static void handleAlarm(JsonDocument &doc, double epoch) {
         int written = 0;
         if (isPanelAlarm) {
           // What was forecast for the site in the time without sun, from the record that
-          // servicePanelWeather() keeps: nothing where there is none.
+          // servicePanelWeather() keeps: nothing where there is none. The daily reports tell when
+          // the panel last had sun, which can be longer ago than the alarm's hours: those leave out
+          // the time that the client's polls missed.
           panelday::AlertWeather weather;
-          panelweather::weatherOf(meta ? meta->weather : "", at, panelAlert.hours, meta ? meta->longitude : 0.0f,
-                                  &weather);
+          const PanelClient *panel = findPanelClient(clientUid);
+          panelweather::weatherOf(meta ? meta->weather : "", at, panelAlert.hours,
+                                  panel ? panelweather::lastSunOf(panel->panel.strip, at) : 0,
+                                  meta ? meta->longitude : 0.0f, &weather);
           // In words, with what the panel's input read and where to look, and no cause that
           // nobody has checked (TankAlarm_PanelDay.h); an alarm whose note has no highest
           // voltage, as no poll of its day read one, names none. It always fits: a text too long
@@ -18658,14 +18664,15 @@ static bool askPanelWeather(ClientMetadata &meta, uint32_t now) {
 }
 
 // One step at a time towards a forecast for each solar site that is no older than
-// PANEL_WEATHER_EVERY_MS: the request that is due first, or, where none is, a note to a client whose
-// location is not known or old. From loop(), right after the clients' notes were taken.
+// PANEL_WEATHER_EVERY_MS: a note to a client whose location is not known or old, or, where none is
+// to be sent, the request that is due first. From loop(), right after the clients' notes were taken.
 //
 // A request holds up loop(), with the web pages and the clients' notes: a few seconds as a rule,
 // and about 45 at the most, when both the name's look-up and the connect go unanswered for as long
 // as the stack waits. So it waits until no browser has asked for anything for
 // PANEL_WEATHER_QUIET_MS, and after one without an answer there is none for PANEL_WEATHER_RETRY_MS,
-// after the next none for twice as long, and so on.
+// after the next none for twice as long, and so on. The other clients' turns then come first, so
+// that one whose requests get no answer keeps none of them from theirs.
 static void servicePanelWeather() {
 #if PANEL_WEATHER_ENABLED
   if (!gPanelWeatherMarkSought) {
@@ -18683,7 +18690,10 @@ static void servicePanelWeather() {
   }
 
   ClientMetadata *toAsk = nullptr;
-  for (uint8_t i = 0; i < gPanelClientCount; ++i) {
+  ClientMetadata *due = nullptr;
+  uint8_t afterDue = 0;
+  for (uint8_t n = 0; n < gPanelClientCount; ++n) {
+    const uint8_t i = (uint8_t)((gPanelWeatherFirst + n) % gPanelClientCount);
     ClientMetadata *meta = findClientMetadata(gPanelClients[i].clientUid);
     if (!meta || now - (double)panelday::lastHeard(gPanelClients[i].panel) > (double)PANEL_WEATHER_HEARD_SECONDS) {
       continue;
@@ -18693,32 +18703,10 @@ static void servicePanelWeather() {
         fabs(now - meta->locationAskedEpoch) > (double)PANEL_WEATHER_ASK_SECONDS) {
       toAsk = meta;
     }
-    if (!located || (meta->weatherTriedMs != 0 && millis() - meta->weatherTriedMs < PANEL_WEATHER_EVERY_MS) ||
-        Ethernet.linkStatus() != LinkON) {
-      continue;
+    if (!due && located && (meta->weatherTriedMs == 0 || millis() - meta->weatherTriedMs >= PANEL_WEATHER_EVERY_MS)) {
+      due = meta;
+      afterDue = (uint8_t)(i + 1);
     }
-    if (gPanelWeatherDueMs == 0) {
-      gPanelWeatherDueMs = millis();
-    }
-    if (millis() - gLastWebRequestMs < PANEL_WEATHER_QUIET_MS &&
-        millis() - gPanelWeatherDueMs < PANEL_WEATHER_QUIET_WAIT_MS) {
-      return;
-    }
-    gPanelWeatherDueMs = 0;
-    panelWeatherMarkWrite(PANEL_WEATHER_MARK);
-    const bool answered = askPanelWeather(*meta, (uint32_t)now);
-    panelWeatherMarkWrite(0);
-    gPanelWeatherStepMs = millis();
-    gPanelWeatherWaitMs = PANEL_WEATHER_STEP_MS;
-    if (!answered) {
-      gPanelWeatherRetryMs = gPanelWeatherRetryMs == 0 ? PANEL_WEATHER_RETRY_MS : 2 * gPanelWeatherRetryMs;
-      if (gPanelWeatherRetryMs > PANEL_WEATHER_RETRY_MAX_MS) {
-        gPanelWeatherRetryMs = PANEL_WEATHER_RETRY_MAX_MS;
-      }
-      gPanelWeatherWaitMs = gPanelWeatherRetryMs;
-      nwsLog("warn", "no request for %lu h", gPanelWeatherRetryMs / 3600000UL);
-    }
-    return;
   }
 
   if (toAsk && gNotecardAvailable &&
@@ -18734,6 +18722,33 @@ static void servicePanelWeather() {
     }
     gPanelWeatherStepMs = millis();
     gPanelWeatherWaitMs = PANEL_WEATHER_STEP_MS;
+    return;
+  }
+
+  if (!due || Ethernet.linkStatus() != LinkON) {
+    return;
+  }
+  if (gPanelWeatherDueMs == 0) {
+    gPanelWeatherDueMs = millis();
+  }
+  if (millis() - gLastWebRequestMs < PANEL_WEATHER_QUIET_MS &&
+      millis() - gPanelWeatherDueMs < PANEL_WEATHER_QUIET_WAIT_MS) {
+    return;
+  }
+  gPanelWeatherDueMs = 0;
+  panelWeatherMarkWrite(PANEL_WEATHER_MARK);
+  const bool answered = askPanelWeather(*due, (uint32_t)now);
+  panelWeatherMarkWrite(0);
+  gPanelWeatherStepMs = millis();
+  gPanelWeatherWaitMs = PANEL_WEATHER_STEP_MS;
+  if (!answered) {
+    gPanelWeatherFirst = afterDue;
+    gPanelWeatherRetryMs = gPanelWeatherRetryMs == 0 ? PANEL_WEATHER_RETRY_MS : 2 * gPanelWeatherRetryMs;
+    if (gPanelWeatherRetryMs > PANEL_WEATHER_RETRY_MAX_MS) {
+      gPanelWeatherRetryMs = PANEL_WEATHER_RETRY_MAX_MS;
+    }
+    gPanelWeatherWaitMs = gPanelWeatherRetryMs;
+    nwsLog("warn", "no request for %lu h", gPanelWeatherRetryMs / 3600000UL);
   }
 #endif
 }

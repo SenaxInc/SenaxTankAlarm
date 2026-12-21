@@ -364,7 +364,7 @@ static void testWhatIsPassedOver() {
   CHECK(take(&record, warm, now, kWest));
   CHECK_TEXT(marksAt(record, "2026-12-21T12:00:00Z"), ".1");
   CHECK_TEXT(marksAt(record, "2026-12-21T18:00:00Z"), "-1");  // one hour colder
-  CHECK_TEXT(marksAt(record, "2026-12-22T00:00:00Z"), "-1");  // one hour not known
+  CHECK_TEXT(marksAt(record, "2026-12-22T00:00:00Z"), "-0");  // one hour not known: then it is no warm period either
   // But snow that is forecast is snow, however warm.
   warm.add("snowfallAmount", "wmoUnit:mm", entry(noon, 6, 2.54));
   CHECK(take(&record, warm, now, kWest));
@@ -450,10 +450,13 @@ static std::string recordFrom(const char *start, const std::string &marks) {
   return std::to_string(utc(start) / PERIOD_SEC) + ":" + marks;
 }
 
-static std::string told(const std::string &record, const char *at, unsigned hours, float longitude = kWest) {
+// `sunAt` is when the server knows of sun; kCounted for the sun that the alarm's hours count from.
+static const uint32_t kCounted = 1;
+static std::string told(const std::string &record, const char *at, unsigned hours, float longitude = kWest,
+                        uint32_t sunAt = kCounted) {
   AlertWeather weather;
   memset(&weather, 0x55, sizeof(weather));
-  weatherOf(record.c_str(), utc(at), hours, longitude, &weather);
+  weatherOf(record.c_str(), utc(at), hours, sunAt == kCounted ? utc(at) - hours * 3600 : sunAt, longitude, &weather);
   if (weather.snow == panelday::WEATHER_NO_SNOW) {
     CHECK(weather.snowTenths == 0 && weather.snowDays[0] == '\0');
     return std::string("no snow, ") + (weather.sky != nullptr ? weather.sky : "-");
@@ -547,11 +550,128 @@ static void testAlarms() {
     for (uint32_t at : {0u, 1u, 26u * 3600u, 4294967295u}) {
       memset(&weather, 0x55, sizeof(weather));
       if (hours < 100000u || at < 3600u * 27u) {
-        weatherOf(clear.c_str(), at, hours, kWest, &weather);
+        weatherOf(clear.c_str(), at, hours, 1, kWest, &weather);
         CHECK(weather.snow == panelday::WEATHER_NOT_KNOWN && weather.sky == nullptr && weather.snowDays[0] == '\0');
       }
     }
   }
+}
+
+static void testPartOfAPeriod() {
+  // An answer begins in the middle of a period. As long as not all of its air is known the period is
+  // no warm one, in which snow melts for six hours. Its sky is taken as far as it is told.
+  for (unsigned hours = 1; hours <= 6; ++hours) {
+    std::string record;
+    Answer answer;
+    std::vector<std::string> air, sky;
+    for (const char *start : {"2026-12-21T06:00:00Z", "2026-12-21T12:00:00Z"}) {
+      air.push_back(entry(utc(start) + (6 - hours) * 3600, hours, 12));
+      sky.push_back(entry(utc(start) + (6 - hours) * 3600, hours, 40));
+    }
+    answer.add("temperature", "wmoUnit:degC", join(air));
+    answer.add("skyCover", "wmoUnit:percent", join(sky));
+    CHECK(take(&record, answer, utc("2026-12-21T17:30:00Z"), kWest));
+    CHECK_TEXT(marksAt(record, "2026-12-21T06:00:00Z"), hours < 6 ? "-0" : ".1");  // night
+    CHECK_TEXT(marksAt(record, "2026-12-21T12:00:00Z"), hours < 6 ? "-K" : ".k");
+  }
+
+  // Snow, and after it four periods, each with the last of its hours told of and that a warm one: it
+  // is still there. With all of their hours it is gone.
+  for (unsigned hours : {1u, 6u}) {
+    std::string record = recordFrom("2026-12-18T12:00:00Z", ".A.AA0.0");
+    for (uint32_t start = utc("2026-12-19T12:00:00Z"); start < utc("2026-12-20T12:00:00Z"); start += PERIOD_SEC) {
+      Answer answer;
+      answer.add("temperature", "wmoUnit:degC", entry(start + (6 - hours) * 3600, hours, 12));
+      CHECK(take(&record, answer, start + 6 * 3600 - 60, kWest));
+    }
+    CHECK_TEXT(told(record, "2026-12-21T16:12:00Z", 74), hours == 1 ? "10 on Dec 18" : "nothing");
+  }
+}
+
+// A day whose report went out at `end`, with sun in the half hours of the UTC day that `sun` names, and
+// none, or not known, in the others.
+static void addDay(panelday::Strip *days, const char *end, const std::vector<int> &sun, char others = '.') {
+  std::string prof(panelday::SLOTS, others);
+  for (int slot : sun) {
+    prof[(size_t)slot] = '0';
+  }
+  panelday::DayMark day;
+  memset(&day, 0, sizeof(day));
+  day.end = utc(end);
+  CHECK(panelday::setProfile(&day, prof.c_str(), 0, 0) == (others != '-' || !sun.empty()));
+  CHECK(days->add(day));
+}
+
+static void testLastSun() {
+  static const char kAt[] = "2026-12-21T16:12:00Z";
+  panelday::Strip days{};
+  CHECK(lastSunOf(days, utc(kAt)) == 0);
+  // The report of 2 in the morning in Tulsa has the 24 hours before it: its last half hour is that of
+  // 07:30 UTC, and its first that of 08:00 the day before.
+  addDay(&days, "2026-12-21T08:00:00Z", {});
+  CHECK(lastSunOf(days, utc(kAt)) == 0);
+  addDay(&days, "2026-12-21T08:00:00Z", {}, '-');
+  CHECK(lastSunOf(days, utc(kAt)) == 0);
+  addDay(&days, "2026-12-21T08:00:00Z", {28}, '-');
+  CHECK_TEXT(iso(lastSunOf(days, utc(kAt))), "2026-12-20T14:00:00+00:00");
+  addDay(&days, "2026-12-21T08:00:00Z", {16, 28, 43});
+  CHECK_TEXT(iso(lastSunOf(days, utc(kAt))), "2026-12-20T21:30:00+00:00");
+  addDay(&days, "2026-12-21T08:00:00Z", {16});
+  CHECK_TEXT(iso(lastSunOf(days, utc(kAt))), "2026-12-20T08:00:00+00:00");
+  addDay(&days, "2026-12-21T08:00:00Z", {15, 16, 28});
+  CHECK_TEXT(iso(lastSunOf(days, utc(kAt))), "2026-12-21T07:30:00+00:00");
+  addDay(&days, "2026-12-21T08:00:00Z", {28, 47});
+  CHECK_TEXT(iso(lastSunOf(days, utc(kAt))), "2026-12-20T23:30:00+00:00");
+  addDay(&days, "2026-12-21T08:00:00Z", {0, 28, 47});
+  CHECK_TEXT(iso(lastSunOf(days, utc(kAt))), "2026-12-21T00:00:00+00:00");
+  // The last of all the days', with days without sun after it; days without a profile say nothing.
+  addDay(&days, "2026-12-21T08:00:00Z", {});
+  addDay(&days, "2026-12-18T08:00:00Z", {30, 40});
+  addDay(&days, "2026-12-19T08:00:00Z", {31, 35});
+  addDay(&days, "2026-12-20T08:00:00Z", {}, '-');
+  panelday::DayMark bare;
+  memset(&bare, 0, sizeof(bare));
+  bare.end = utc("2026-12-20T20:00:00Z");
+  bare.sunMin = 400;
+  CHECK(days.add(bare));
+  CHECK_TEXT(iso(lastSunOf(days, utc(kAt))), "2026-12-18T17:30:00+00:00");
+  // Sun from after the alarm is none that it can be told of: an alarm that comes late.
+  CHECK_TEXT(iso(lastSunOf(days, utc("2026-12-18T17:30:00Z"))), "2026-12-18T15:30:00+00:00");
+  CHECK_TEXT(iso(lastSunOf(days, utc("2026-12-18T17:30:01Z"))), "2026-12-18T17:30:00+00:00");
+  CHECK_TEXT(iso(lastSunOf(days, utc("2026-12-18T10:00:00Z"))), "2026-12-17T20:00:00+00:00");
+  CHECK(lastSunOf(days, utc("2026-12-17T10:00:00Z")) == 0);
+}
+
+static void testMissedHours() {
+  // The client counts 26 hours without sun and was off for 24 more: the sun went 50 hours before the
+  // alarm, at 14:12 UTC on the 19th, as the daily report of the 20th has it.
+  static const char kAt[] = "2026-12-21T16:12:00Z";
+  static const char kFrom[] = "2026-12-19T06:00:00Z";
+  const uint32_t sun = utc("2026-12-19T14:00:00Z");
+  //                                                            19th..... 20th....|.... 21st
+  CHECK_TEXT(told(recordFrom(kFrom, ".0.T.T.0.0.T.T.0.0.T"), kAt, 26, kWest, sun), "no snow, mostly cloudy");
+  // Snow, a trace or a forecast that is missing in the time that was not counted: the text speaks
+  // neither of snow nor of none.
+  for (const char *marks : {".0.TeT.0.0.T.T.0.0.T", ".0.T.TK0.0.T.T.0.0.T", ".0.T.T.0K0.T.T.0.0.T", ".0KT.T.0.0.T.T.0.0.T",
+                            ".0.T0T.0.0.T.T.0.0.T", ".0.T--.0.0.T.T.0.0.T", ".0-T.T.0.0.T.T.0.0.T"}) {
+    CHECK_TEXT(told(recordFrom(kFrom, marks), kAt, 26, kWest, sun), "nothing");
+  }
+  // Snow from before the sun, or a forecast that begins with it, is none of its matter.
+  CHECK_TEXT(told(recordFrom(kFrom, "K0.T.T.0.0.T.T.0.0.T"), kAt, 26, kWest, sun), "no snow, mostly cloudy");
+  CHECK_TEXT(told(recordFrom("2026-12-19T12:00:00Z", ".T.T.0.0.T.T.0.0.T"), kAt, 26, kWest, sun),
+             "no snow, mostly cloudy");
+  CHECK_TEXT(told(recordFrom("2026-12-19T18:00:00Z", ".T.0.0.T.T.0.0.T"), kAt, 26, kWest, sun), "nothing");
+  // Snow of the counted hours is told, and only that; the sky is theirs too.
+  CHECK_TEXT(told(recordFrom(kFrom, ".0.T.T.0K0.T2T.0.0.T"), kAt, 26, kWest, sun), "2 on Dec 20");
+  CHECK_TEXT(told(recordFrom(kFrom, ".0.A.A.0.0.T.T.0.0.T"), kAt, 26, kWest, sun), "no snow, mostly cloudy");
+  // Where the server knows of no sun, of snow alone.
+  CHECK_TEXT(told(recordFrom(kFrom, ".0.T.T.0.0.T.T.0.0.T"), kAt, 26, kWest, 0), "nothing");
+  CHECK_TEXT(told(recordFrom(kFrom, ".0.T.T.0.0.T2T.0.0.T"), kAt, 26, kWest, 0), "2 on Dec 20");
+  // Sun later than that, in bursts too short to be steady, changes nothing.
+  CHECK_TEXT(told(recordFrom(kFrom, ".0.T.T.0.0.T.T.0.0.T"), kAt, 26, kWest, utc("2026-12-21T14:30:00Z")),
+             "no snow, mostly cloudy");
+  CHECK_TEXT(told(recordFrom(kFrom, ".0.T.T.0.0KT.T.0.0.T"), kAt, 26, kWest, utc("2026-12-21T14:30:00Z")),
+             "20 on Dec 20");
 }
 
 // ---- A whole answer, as it comes over the network ----
@@ -748,13 +868,17 @@ static Answer forecastOf(const Weather &weather, uint32_t madeAt) {
   return answer;
 }
 
-// What the text is to be told, from the weather itself and which of its periods were forecast.
-static std::string toBeTold(const Weather &weather, const std::vector<bool> &known, uint32_t at, uint32_t hours,
-                            float longitude) {
+// What the text is to be told, from the weather itself, which of its periods were forecast and the
+// first that the record still holds.
+static std::string toBeTold(const Weather &weather, const std::vector<bool> &known, uint32_t held, uint32_t at,
+                            uint32_t hours, uint32_t sunAt, float longitude) {
   static const std::string kTenths = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
   const int last = (int)(at / PERIOD_SEC - weather.from);
   const int first = (int)((at - hours * 3600) / PERIOD_SEC - weather.from);
-  bool clear = true;
+  bool clear = sunAt != 0;
+  for (int p = (int)(sunAt / PERIOD_SEC) - (int)weather.from; sunAt != 0 && p < first; ++p) {
+    clear = clear && p >= (int)held - (int)weather.from && p >= 0 && known[p] && weather.snowMm[p] <= 0;
+  }
   int tenths = 0, cloud = 0, days = 0, firstSnow = -1, lastSnow = -1;
   for (int p = first; p <= last; ++p) {
     if (!known[p]) {
@@ -834,12 +958,14 @@ static void testWalk() {
     std::string record;
     uint32_t now = (from + 4) * PERIOD_SEC + roll(PERIOD_SEC);
     uint32_t outageEnds = 0;
+    uint32_t held = 0;
     while (now / PERIOD_SEC < from + 150) {
       if (now >= outageEnds) {
         // The forecast at hand was made up to three hours ago. It tells of each period that begins
         // in it, up to the last that the record keeps.
         const uint32_t madeAt = now - roll(3 * 3600);
         CHECK(take(&record, forecastOf(weather, madeAt), now, longitude));
+        held = now / PERIOD_SEC - PERIODS_BACK;
         const uint32_t begins = madeAt / 3600 * 3600 - 6 * 3600;
         const int on = (int)(now / PERIOD_SEC - from);
         for (int p = on - 2; p < on + PERIODS_KEPT - PERIODS_BACK; ++p) {
@@ -854,13 +980,20 @@ static void testWalk() {
         const uint32_t at = now + roll(6 * 3600);
         const uint32_t on = at / PERIOD_SEC;
         const uint32_t hours = 26 + 24 * roll(6);
-        const uint32_t held = now / PERIOD_SEC - PERIODS_BACK;
-        if ((at - hours * 3600) / PERIOD_SEC < held || (at - hours * 3600) / PERIOD_SEC < from ||
+        const uint32_t counted = at - hours * 3600;
+        if (counted / PERIOD_SEC < now / PERIOD_SEC - PERIODS_BACK || counted / PERIOD_SEC < from ||
             (now < outageEnds && on - now / PERIOD_SEC > 0)) {
           continue;
         }
-        const std::string got = told(record, iso(at).c_str(), hours, longitude);
-        CHECK_TEXT(got, toBeTold(weather, known, at, hours, longitude));
+        // The sun that the server knows of: most often the one that the hours count from, at times one
+        // of some days before, later bursts, or none.
+        const unsigned which = roll(8);
+        const uint32_t sunAt = which == 0   ? 0
+                               : which == 1 ? counted + roll(20 * 3600)
+                               : which < 4  ? counted - roll(5 * 86400)
+                                            : counted - roll(3600);
+        const std::string got = told(record, iso(at).c_str(), hours, longitude, sunAt);
+        CHECK_TEXT(got, toBeTold(weather, known, held, at, hours, sunAt, longitude));
         ++said[got == "nothing" ? 0 : (got.compare(0, 7, "no snow") == 0 ? 1 : 2)];
       }
       now += 6 * 3600 - 300 + roll(600);
@@ -878,6 +1011,9 @@ int main() {
   testWhatIsPassedOver();
   testRecord();
   testAlarms();
+  testPartOfAPeriod();
+  testLastSun();
+  testMissedHours();
   testWholeAnswer();
   testWalk();
 

@@ -1105,9 +1105,18 @@ static void testDarkAlarm() {
 // What was forecast for the site, in the alarm's text (issue 360: the text named snow on a cloudy
 // day with none about)
 // ---------------------------------------------------------------------------------------------
+// The text of an alarm of 2026-12-04 08:00 UTC, on a server with the record `weather` for the site.
+// The panel last had sun at 06:00 UTC (as the client's hours have it) of the day whose daily report
+// went out `reportDay` days after that of the alarm's own hour; 0 for no report of any sun.
 static std::string darkText(const char *weather, float longitude, const char *note = kDarkNote,
-                            double noteEpoch = 1796371260.0) {
+                            double noteEpoch = 1796371260.0, int reportDay = -1) {
   freshServer();
+  if (reportDay != 0) {
+    char more[100];
+    snprintf(more, sizeof(more), ",\"pk\":0,\"wh\":0,\"prof\":\"............0...................................\"");
+    dailyReport(kSilas, "Silas", 1796371200UL + (uint32_t)(reportDay * 86400), 30, 1440, more);
+    CHECK(gSms.empty() && gEmails.empty());
+  }
   gNow = 1796371290.0;
   ClientMetadata *meta = findOrCreateClientMetadata(kSilas);
   CHECK(meta != nullptr);
@@ -1138,6 +1147,20 @@ static void testAlarmWeather() {
   CHECK_TEXT(darkText("", tulsa), dark + " Check its fuse, breaker and cable.");
   CHECK_TEXT(darkText("83100:.0.T.T.0.0", tulsa), dark + " Check its fuse, breaker and cable.");
   CHECK_TEXT(darkText("83161:.0-----.0.0", tulsa), dark + " Check its fuse, breaker and cable.");
+
+  // The daily reports tell when the panel last had sun. Where that was three days before the alarm
+  // that tells of 26 hours, the client's polls missed the rest: that there was no snow is said only
+  // of all of that time (from the period 83153 on), and of its snow the text says nothing. Where no
+  // report told of sun, that there was none is not said at all.
+  CHECK_TEXT(darkText("83153:.0.T.T.0.0.T.T.0.0.T.T.0.0", tulsa, kDarkNote, 1796371260.0, -3),
+             dark + " Forecast there: mostly cloudy, no snow. Check its fuse, breaker and cable.");
+  for (const char *weather : {"83153:.0.TKT.0.0.T.T.0.0.T.T.0.0", "83154:.T.T.0.0.T.T.0.0.T.T.0.0"}) {
+    CHECK_TEXT(darkText(weather, tulsa, kDarkNote, 1796371260.0, -3), dark + " Check its fuse, breaker and cable.");
+  }
+  CHECK_TEXT(darkText("83161:.0.T.T.0.0", tulsa, kDarkNote, 1796371260.0, 0),
+             dark + " Check its fuse, breaker and cable.");
+  CHECK_TEXT(darkText("83161:.0ATAT.0.0", tulsa, kDarkNote, 1796371260.0, 0),
+             dark + " 2 in of snow was forecast there for Dec 3: check for snow first.");
 
   // A note without a time of its own goes by when it reached Notehub; one that has none at all has
   // no days to look up.

@@ -543,6 +543,7 @@ static void startServer() {
   gPanelWeatherStepMs = gFirstMillis;
   gPanelWeatherWaitMs = PANEL_WEATHER_START_MS;
   gPanelWeatherRetryMs = 0;
+  gPanelWeatherFirst = 0;
   gPanelWeatherDueMs = 0;
   gPanelWeatherAskFailedMs = 0;
   gLastWebRequestMs = 0;
@@ -833,7 +834,8 @@ static void testSchedule() {
   CHECK(silas->nwsGridValid && strcmp(silas->nwsGridOffice, "TSA") == 0 && silas->nwsGridX == 47 && silas->nwsGridY == 98);
   // What the forecasts said, for an alarm of the last day and of the last ten hours.
   panelday::AlertWeather weather;
-  panelweather::weatherOf(silas->weather, (uint32_t)currentEpoch(), 26, silas->longitude, &weather);
+  const uint32_t at = (uint32_t)currentEpoch();
+  panelweather::weatherOf(silas->weather, at, 26, at - 26 * 3600, silas->longitude, &weather);
   CHECK(weather.snow == panelday::WEATHER_NO_SNOW && weather.sky != nullptr);
   CHECK_TEXT(weather.sky ? weather.sky : "", "mostly cloudy");
 
@@ -911,7 +913,7 @@ static void testLocations() {
   newServer();
   ClientMetadata *silas = solarClient(kSilas, 0, 0.0f, 0.0f);
   runFor(3 * kDay);
-  CHECK(gRequests.empty() && gNotes.size() == 3);
+  CHECK(gRequests.empty() && gNotes.size() == 3 && silas->weatherTriedMs == 0);
   for (size_t i = 0; i < gNotes.size(); ++i) {
     CHECK_TEXT(gNotes[i].uid, kSilas);
     CHECK(fabs(gNotes[i].at - 180.0 - (double)i * kDay) < 60.0);
@@ -1065,6 +1067,56 @@ static void testNoAnswers() {
   CHECK_TEXT(requestsText(),
              "0:03 /points/36.15,-95.99, 1:03 /points/36.15,-95.99, 3:03 /points/36.15,-95.99, "
              "7:03 /points/36.15,-95.99, 7:04 /gridpoints/TSA/47,98, 15:04 /gridpoints/TSA/47,98");
+}
+
+static void testOneWithoutAnswers() {
+  // The service closes the connection on every request for one client's place, and works for the
+  // others'. That client's turn comes round between theirs; it keeps none of them from their
+  // forecasts, nor a third one from the note that asks for its location, or from its forecast then.
+  newServer();
+  ClientMetadata *silas = solarClient(kSilas, 0);
+  ClientMetadata *other = solarClient(kOther, 0, 39.7392f, -104.9903f);
+  ClientMetadata *third = solarClient(kThird, 0, 0.0f, 0.0f);
+  gServe = [](const std::string &path) {
+    if (path == "/points/39.74,-104.99") {
+      return http(200, "{\"properties\":{\"gridId\":\"BOU\",\"gridX\":62,\"gridY\":60}}");
+    }
+    if (path == "/points/61.22,-149.9") {
+      return http(200, "{\"properties\":{\"gridId\":\"AER\",\"gridX\":143,\"gridY\":236}}");
+    }
+    return path == kPointsPath ? std::string() : http(200, mildForecast());
+  };
+  runFor(30 * kMinute);
+  CHECK(gNotes.size() == 1 && gNotes[0].uid == kThird);
+  CHECK_TEXT(requestsText(), "0:04 /points/36.15,-95.99");
+  JsonDocument answer;
+  deserializeJson(answer, "{\"client\":\"dev:860000000000003\",\"valid\":true,\"lat\":61.2176,\"lon\":-149.8997}");
+  handleLocationResponse(answer, currentEpoch());
+  runFor(14 * kHour);
+  CHECK_TEXT(requestsText(1),
+             "1:04 /points/39.74,-104.99, 1:05 /gridpoints/BOU/62,60, 1:06 /points/61.22,-149.9, "
+             "1:07 /gridpoints/AER/143,236, 1:08 /points/36.15,-95.99, 2:08 /points/36.15,-95.99, "
+             "4:08 /points/36.15,-95.99, 8:08 /gridpoints/BOU/62,60, 8:09 /gridpoints/AER/143,236, "
+             "8:10 /points/36.15,-95.99, 9:10 /points/36.15,-95.99, 11:10 /points/36.15,-95.99");
+  CHECK_TEXT(silas->weather, "");
+  CHECK(other->weather[0] != '\0' && third->weather[0] != '\0');
+
+  // No answer for anybody: each has its turn, and the waits are those of one.
+  newServer();
+  solarClient(kSilas, 0);
+  solarClient(kOther, 0, 39.7392f, -104.9903f);
+  solarClient(kThird, 0, 61.2176f, -149.8997f);
+  gServe = [](const std::string &) { return std::string(); };
+  runFor(4 * kDay);
+  CHECK_TEXT(requestsText(),
+             "0:03 /points/36.15,-95.99, 1:03 /points/39.74,-104.99, 3:03 /points/61.22,-149.9, "
+             "7:03 /points/36.15,-95.99, 15:03 /points/39.74,-104.99, 31:03 /points/61.22,-149.9, "
+             "55:03 /points/36.15,-95.99, 79:03 /points/39.74,-104.99");
+  // ... also when the one after the last was the table's last, and then the table is shorter.
+  gPanelClientCount = 1;
+  const size_t had = gRequests.size();
+  runFor(kDay + kHour);
+  CHECK_TEXT(gRequests.size() > had ? gRequests[had].path : "", kPointsPath);
 }
 
 static void testAnswersOfNoUse() {
@@ -1298,7 +1350,8 @@ static void testSnowInAnAlarm() {
   };
   for (const auto &alarm : kAlarms) {
     alert.hours = alarm.hours;
-    panelweather::weatherOf(silas->weather, (uint32_t)currentEpoch(), alarm.hours, silas->longitude, &weather);
+    const uint32_t at = (uint32_t)currentEpoch();
+    panelweather::weatherOf(silas->weather, at, alarm.hours, at - alarm.hours * 3600u, silas->longitude, &weather);
     panelday::describeAlert(alert, "Silas", 11.9f, 12.4f, text, sizeof(text), &weather);
     CHECK_TEXT(text, alarm.text);
   }
@@ -1310,6 +1363,7 @@ int main() {
   testSchedule();
   testLocations();
   testNoAnswers();
+  testOneWithoutAnswers();
   testAnswersOfNoUse();
   testQuietMoment();
   testHeldOff();

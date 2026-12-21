@@ -12,8 +12,9 @@
 // about six hours before it was made to a week ahead. An alarm tells of the 26 hours before it, or
 // of days when it is repeated, which that forecast no longer has. So the server asks for each solar
 // site's forecast a few times a day (servicePanelWeather() in the sketch) and keeps what it said,
-// period by period, in a short record (takeForecast()). An alarm is judged by the record alone
-// (weatherOf()): it waits for no network, and where the record says nothing, neither does the text.
+// period by period, in a short record (takeForecast()). An alarm is judged by the record and by the
+// sun in the client's daily reports (weatherOf()): it waits for no network, and where the record says
+// nothing, neither does the text.
 //
 // The record is a line of text, in memory as in the file of the clients' metadata: the number of
 // its first period, a colon, and two characters for each period. Periods are the six hours from
@@ -21,8 +22,8 @@
 //   - The first character is the snow: '.' for none, '0' for a trace, and '1' to '9', 'A' to 'Z'
 //     and 'a' to 'z' for 1 to 61 tenths of an inch.
 //   - The second is the sky by day and the air: 'A' to 'Z' for a cloud cover of 0 to 100% in steps
-//     of 4%, in lower case where the period was warm (WARM_C). A period without daylight has '0',
-//     or '1' where it was warm.
+//     of 4%, in lower case where the period was warm (WARM_C in the mean, with the air of all of it
+//     known). A period without daylight has '0', or '1' where it was warm.
 //   - '-' in either place is not known.
 
 #ifndef TANKALARM_PANEL_WEATHER_H
@@ -276,17 +277,19 @@ class Forecast {
 
   // Puts what the forecast says of a period (counted from first()) into the period's marks. What
   // it says of a part of a period does not take the place of what one before it said of more: the
-  // service's answer begins in the middle of a day, and only later answers have the end of it.
+  // service's answer begins in the middle of a day, and only later answers have the end of it. Nor
+  // does it make the period a warm one, which stands for six hours in which snow melts.
   void put(int i, Marks *marks) const {
     const Sums &sums = sums_[i];
+    const bool wholeAir = sums.airHours >= PERIOD_HOURS;
     if (sums.snowSec >= PERIOD_SEC) {
       marks->snow = snowMark(sums.snowMm);
     } else if (sums.warmHours >= PERIOD_HOURS) {
       marks->snow = NO_SNOW;  // too warm for any, also where the forecast leaves the snow out
     }
-    if (sums.airHours >= PERIOD_HOURS || (marks->air == NOT_KNOWN && sums.airHours + sums.cloudHours > 0)) {
+    if (wholeAir || (marks->air == NOT_KNOWN && sums.airHours + sums.cloudHours > 0)) {
       marks->air = airMark(sums.cloudHours > 0, sums.cloudHours > 0 ? sums.cloud / (float)sums.cloudHours : 0.0f,
-                           sums.airHours > 0 && sums.air >= WARM_C * (float)sums.airHours);
+                           wholeAir && sums.air >= WARM_C * (float)sums.airHours);
     }
   }
 
@@ -393,14 +396,36 @@ inline void writeDays(uint32_t firstPeriod, uint32_t lastPeriod, float longitude
   }
 }
 
+// When a panel last had sun before the time `at`, as far as the server knows: the start of the last
+// half hour with sun in the profiles of the client's days, in UTC seconds. 0 where they have none.
+inline uint32_t lastSunOf(const panelday::Strip &days, uint32_t at) {
+  uint32_t last = 0;
+  for (uint8_t i = 0; i < days.size(); ++i) {
+    for (uint8_t slot = 0; slot < panelday::SLOTS; ++slot) {
+      const uint32_t start = panelday::heldHalf(days.at(i).end, slot) * panelday::SLOT_SEC;
+      if (start > last && start < at && panelday::levelAt(days.at(i), slot) >= 0) {
+        last = start;
+      }
+    }
+  }
+  return last;
+}
+
 // What a record says of an alarm at the time `at` of `hours` without steady sun, for its text.
+// `sunAt` is the last sun that the server knows of (lastSunOf()).
 //
 // Snow that covers the panel fell after the last steady sun. So the periods from the one of that
 // sun on count, up to the one before the alarm's own: snow of the last few hours is not why there
 // was no sun the day before. Snow with THAW_PERIODS of warm air since is taken to be gone. A tenth
 // of an inch is snow, a trace is not. "No snow" is said only where the record knows every period,
 // the alarm's own among them, and none of them had so much as a trace, or snow that is gone.
-inline void weatherOf(const char *record, uint32_t at, uint32_t hours, float longitude,
+//
+// `hours` is what the client's polls covered, and does not have the time that they missed (the
+// client was off, or its line to the charger was down): then the last steady sun was longer ago.
+// Snow of the last `hours` is snow since that sun all the same. But that there was none is said
+// only of all the time since `sunAt`. Where the server knows of no sun, that is 0, which no record
+// reaches back to.
+inline void weatherOf(const char *record, uint32_t at, uint32_t hours, uint32_t sunAt, float longitude,
                       panelday::AlertWeather *weather) {
   memset(weather, 0, sizeof(*weather));  // WEATHER_NOT_KNOWN
   const uint32_t last = at / PERIOD_SEC;
@@ -432,6 +457,9 @@ inline void weatherOf(const char *record, uint32_t at, uint32_t hours, float lon
     if (period == first) {
       break;
     }
+  }
+  for (uint32_t period = first; noSnow && period > sunAt / PERIOD_SEC;) {
+    noSnow = marksOf(record, --period).snow == NO_SNOW;
   }
   if (tenths > 0) {
     weather->snow = panelday::WEATHER_SNOW;
