@@ -529,7 +529,10 @@ enum PowerState : uint8_t {
 #define POWER_STATE_TRANSITION_LOG_MIN_MS  300000UL  // 5 minutes
 #endif
 
-// Outbound sync multipliers (applied to base outbound interval)
+// The Notecard's own intervals on solar power in the power states that save energy
+// (notecardInboundMinutes(), notecardOutboundMinutes(); CRITICAL_HIBERNATE has LOW_POWER's).
+// Outbound: how far apart its syncs of notes that were sent without a sync of their own come
+// (hub.set "outbound", SOLAR_OUTBOUND_INTERVAL_MINUTES).
 #ifndef POWER_ECO_OUTBOUND_MULTIPLIER
 #define POWER_ECO_OUTBOUND_MULTIPLIER      2    // 2x slower (e.g., 12h instead of 6h)
 #endif
@@ -537,12 +540,24 @@ enum PowerState : uint8_t {
 #define POWER_LOW_OUTBOUND_MULTIPLIER      4    // 4x slower (e.g., 24h instead of 6h)
 #endif
 
-// Inbound check multipliers
+// Inbound: how far apart its check-ins with Notehub for notes from the server come (hub.set
+// "inbound", SOLAR_INBOUND_INTERVAL_MINUTES). Each check-in is a session of the modem, which costs
+// energy. The client's own reads of what the Notecard holds cost no radio time, so loop() makes
+// them at the same pace in every power state but CRITICAL_HIBERNATE, which reads nothing: a note
+// from the server is acted on within one Notecard interval and one read interval of reaching
+// Notehub, as long as when the reads were slowed instead.
 #ifndef POWER_ECO_INBOUND_MULTIPLIER
-#define POWER_ECO_INBOUND_MULTIPLIER       4    // 4x slower
+#define POWER_ECO_INBOUND_MULTIPLIER       4    // 4x slower (4h instead of 1h)
 #endif
 #ifndef POWER_LOW_INBOUND_MULTIPLIER
-#define POWER_LOW_INBOUND_MULTIPLIER       12   // 12x slower
+#define POWER_LOW_INBOUND_MULTIPLIER       12   // 12x slower (12h instead of 1h)
+#endif
+
+// How long the power state has to ask for other intervals before the Notecard is given them
+// (followPowerStateWithNotecard()): a state that comes and goes sooner changes nothing on the
+// Notecard.
+#ifndef NOTECARD_INTERVAL_HOLD_MS
+#define NOTECARD_INTERVAL_HOLD_MS          1800000UL  // 30 minutes
 #endif
 
 // Awaiting-config inbound poll interval (grid mode, software poll only)
@@ -1313,6 +1328,20 @@ static unsigned long gServiceWindowUntil = 0;     // 0 = inactive; else millis()
 static bool gServiceWindowActive = false;
 #define SERVICE_WINDOW_DURATION_MS 1800000UL  // 30 minutes
 
+// The intervals that the Notecard was last given on solar power, in minutes (hub.set "inbound"
+// and "outbound"), by a request that it answered without an error; 0 where that is not known: no
+// such answer since the start, the last request to set them (or to open a service window) failed,
+// a firmware update's staging failed, or the client is on the grid (configureNotecardHubMode(),
+// checkServiceWindowExpiry(), followPowerStateWithNotecard(), openServiceWindow(), enableDfuMode()).
+static int gNotecardInboundMinutes = 0;
+static int gNotecardOutboundMinutes = 0;
+// The intervals that the power state asks for and the Notecard does not have yet, and the time
+// from which the state has asked for them (followPowerStateWithNotecard()).
+static bool gNotecardIntervalsWaiting = false;
+static int gNotecardWaitingInbound = 0;
+static int gNotecardWaitingOutbound = 0;
+static unsigned long gNotecardWaitingSinceMillis = 0;
+
 // RPM sensor state for Hall effect pulse counting
 // We track pulses per monitor that uses an RPM sensor
 static unsigned long gRpmLastSampleMillis[MAX_MONITORS] = {0};
@@ -1766,6 +1795,9 @@ static void updatePowerState();
 static void sendPowerStateChange(PowerState oldState, PowerState newState, float voltage);
 static const char* getPowerStateDescription(PowerState state);
 static unsigned long getPowerStateSleepMs(PowerState state);
+static int notecardInboundMinutes(PowerState state);
+static int notecardOutboundMinutes(PowerState state);
+static void followPowerStateWithNotecard(unsigned long now);
 // Solar-only (no battery) mode
 static bool readSolarStateFile();
 static void loadSolarStateFromFlash();
@@ -2468,7 +2500,7 @@ void loop() {
     }
   }
 
-  // ---- Power-state-aware polling intervals ----
+  // ---- Polling interval for inbound notes ----
   // Determine base polling interval based on power source.
   // When unconfigured (awaitingConfiguration()) use an aggressive interval regardless
   // of power source — the device is idle and needs config as fast as possible.
@@ -2481,15 +2513,11 @@ void loop() {
     baseInboundInterval = 600000UL; // 10 minutes for grid power
   }
 
-  // Apply power-state multiplier (skipped when awaiting config)
+  // The same in ECO and LOW_POWER: these polls read what the Notecard holds, which costs no radio
+  // time. Those states space out the Notecard's own check-ins with Notehub instead, each a session
+  // of the modem (notecardInboundMinutes()), and the polls take up what a check-in brought within
+  // one interval, as in NORMAL.
   unsigned long inboundInterval = baseInboundInterval;
-  if (!awaitingConfiguration()) {
-    if (gPowerState == POWER_STATE_ECO) {
-      inboundInterval *= POWER_ECO_INBOUND_MULTIPLIER;
-    } else if (gPowerState == POWER_STATE_LOW_POWER) {
-      inboundInterval *= POWER_LOW_INBOUND_MULTIPLIER;
-    }
-  }
   // In CRITICAL_HIBERNATE, skip all inbound polling
 
   if (gPowerState != POWER_STATE_CRITICAL_HIBERNATE) {
@@ -2521,11 +2549,11 @@ void loop() {
     }
 
     // Check for server-requested fresh telemetry (dashboard "Update" button).
-    // Piggybacks on the same inbound cadence so we only open one Notecard
-    // session per cycle. When triggered, takes a fresh sensor reading,
+    // Piggybacks on the same inbound cadence (a poll reads the Notecard and opens
+    // no session with Notehub). When triggered, takes a fresh sensor reading,
     // force-publishes each enabled monitor, then forces hub.sync so the new
     // reading reaches Notehub immediately instead of waiting for the next
-    // outbound window (up to 6 hours on solar/periodic clients).
+    // outbound window (6 hours on solar/periodic clients, longer in ECO and LOW_POWER).
     if (now - gLastTelemetryRequestCheckMillis >= inboundInterval) {
       gLastTelemetryRequestCheckMillis = now;
       pollForTelemetryRequests();
@@ -2647,7 +2675,9 @@ void loop() {
   
   // ---- Update power conservation state (after polling battery sources) ----
   updatePowerState();
-  
+  // ... and the Notecard's check-ins with it, on solar power.
+  followPowerStateWithNotecard(now);
+
   // Periodic firmware update check via Notecard host-pull MCUboot DFU
   // Interval matches inbound poll: 10 min (grid) / 1 hour (solar)
   // Skip in LOW_POWER and CRITICAL — firmware updates are not urgent
@@ -4394,6 +4424,10 @@ static void configureNotecardHubMode(bool kickWatchdog) {
   if (kickWatchdog) {
     dfuKickWatchdog();
   }
+  // The intervals that the Notecard has once it answers without an error, for
+  // followPowerStateWithNotecard(): 0, not known, otherwise.
+  int inboundSet = 0;
+  int outboundSet = 0;
   J *req = notecard.newRequest("hub.set");
   if (req) {
     // Use configurable product UID - allows fleet-specific deployments without recompilation
@@ -4411,18 +4445,21 @@ static void configureNotecardHubMode(bool kickWatchdog) {
     Serial.println(productUid);
     
     // Power saving configuration based on power source
+    int inboundMinutes = 0;
+    int outboundMinutes = 0;
     if (gConfig.solarPowered) {
-      // Solar powered: Use periodic mode with extended inbound check to save power.
+      // Solar powered: Use periodic mode with extended inbound check to save power,
+      // at the power state's intervals (an hour and 6 hours in NORMAL, further apart in
+      // ECO and LOW_POWER: notecardInboundMinutes(), notecardOutboundMinutes()).
       // When unconfigured, use a short inbound interval so the Notecard wakes
       // frequently to receive the first config push from the server.
       // configureNotecardHubMode() is called again by applyConfigUpdate(), which
       // restores SOLAR_INBOUND_INTERVAL_MINUTES once a monitor or the solar charger is
       // configured (awaitingConfiguration()).
-      int inboundMinutes = awaitingConfiguration()
-          ? AWAITING_CONFIG_SOLAR_INBOUND_MINUTES
-          : SOLAR_INBOUND_INTERVAL_MINUTES;
+      inboundMinutes = notecardInboundMinutes(gPowerState);
+      outboundMinutes = notecardOutboundMinutes(gPowerState);
       JAddStringToObject(req, "mode", "periodic");
-      JAddIntToObject(req, "outbound", SOLAR_OUTBOUND_INTERVAL_MINUTES);  // Sync every 6 hours
+      JAddIntToObject(req, "outbound", outboundMinutes);
       JAddIntToObject(req, "inbound", inboundMinutes);
     } else {
       // Grid-tied: Use continuous mode for faster response times
@@ -4439,12 +4476,17 @@ static void configureNotecardHubMode(bool kickWatchdog) {
       if (err && err[0] != '\0') {
         Serial.print(F("WARNING: hub.set failed: "));
         Serial.println(err);
+      } else {
+        inboundSet = inboundMinutes;
+        outboundSet = outboundMinutes;
       }
       notecard.deleteResponse(rsp);
     } else {
       Serial.println(F("WARNING: hub.set no response (Notecard not ready?)"));
     }
   }
+  gNotecardInboundMinutes = inboundSet;
+  gNotecardOutboundMinutes = outboundSet;
   
   // Disable GPS location tracking for power savings
   // GPS is one of the most power-hungry components on the Notecard and is not used by this application
@@ -4472,6 +4514,97 @@ static void configureNotecardHubMode(bool kickWatchdog) {
   if (kickWatchdog) {
     dfuKickWatchdog();
   }
+}
+
+// The Notecard's intervals on solar power in a power state, in minutes: how long it waits at most
+// between its check-ins with Notehub for notes from the server (hub.set "inbound"), and between
+// its syncs of notes that were sent without a sync of their own (hub.set "outbound"). An hour and
+// 6 hours in NORMAL; POWER_ECO_INBOUND_MULTIPLIER and POWER_ECO_OUTBOUND_MULTIPLIER times as long
+// in ECO, and POWER_LOW_*_MULTIPLIER times in LOW_POWER and CRITICAL_HIBERNATE (where the client
+// reads no inbound notes at all, but the day's firmware check makes a sync of its own). A note sent
+// with a sync of its own (an alarm, the daily report, a reading the server asked for) goes at once
+// in every state. While the client awaits its configuration the Notecard looks for it every
+// AWAITING_CONFIG_SOLAR_INBOUND_MINUTES in every state, and its outbound interval is NORMAL's.
+static int notecardInboundMinutes(PowerState state) {
+  if (awaitingConfiguration()) {
+    return AWAITING_CONFIG_SOLAR_INBOUND_MINUTES;
+  }
+  if (state == POWER_STATE_ECO) {
+    return SOLAR_INBOUND_INTERVAL_MINUTES * POWER_ECO_INBOUND_MULTIPLIER;
+  }
+  if (state == POWER_STATE_LOW_POWER || state == POWER_STATE_CRITICAL_HIBERNATE) {
+    return SOLAR_INBOUND_INTERVAL_MINUTES * POWER_LOW_INBOUND_MULTIPLIER;
+  }
+  return SOLAR_INBOUND_INTERVAL_MINUTES;
+}
+
+static int notecardOutboundMinutes(PowerState state) {
+  if (awaitingConfiguration()) {
+    return SOLAR_OUTBOUND_INTERVAL_MINUTES;
+  }
+  if (state == POWER_STATE_ECO) {
+    return SOLAR_OUTBOUND_INTERVAL_MINUTES * POWER_ECO_OUTBOUND_MULTIPLIER;
+  }
+  if (state == POWER_STATE_LOW_POWER || state == POWER_STATE_CRITICAL_HIBERNATE) {
+    return SOLAR_OUTBOUND_INTERVAL_MINUTES * POWER_LOW_OUTBOUND_MULTIPLIER;
+  }
+  return SOLAR_OUTBOUND_INTERVAL_MINUTES;
+}
+
+// Gives the Notecard the intervals of the power state (above) once the state has asked for them
+// for NOTECARD_INTERVAL_HOLD_MS; loop() calls it after updatePowerState(). A state that comes and
+// goes sooner changes nothing on the Notecard: NORMAL, for one, comes back for as long as the
+// charger's link is down (updatePowerState() has no voltage then). A hub.set that fails is tried
+// again a hold later, and what the Notecard has is then not known (it may have taken a request
+// whose answer was lost), so a state that goes back to the one before still has its intervals
+// sent. Only on solar power (the grid's Notecard is continuous), while the Notecard answers
+// (checkNotecardHealth() sets the hub settings again when it answers again), and outside a service
+// window, whose end puts the state's intervals back (checkServiceWindowExpiry()).
+static void followPowerStateWithNotecard(unsigned long now) {
+  if (!gConfig.solarPowered || !gNotecardAvailable || gServiceWindowActive) {
+    gNotecardIntervalsWaiting = false;
+    return;
+  }
+  const int inbound = notecardInboundMinutes(gPowerState);
+  const int outbound = notecardOutboundMinutes(gPowerState);
+  if (inbound == gNotecardInboundMinutes && outbound == gNotecardOutboundMinutes) {
+    gNotecardIntervalsWaiting = false;
+    return;
+  }
+  if (!gNotecardIntervalsWaiting || inbound != gNotecardWaitingInbound || outbound != gNotecardWaitingOutbound) {
+    gNotecardIntervalsWaiting = true;
+    gNotecardWaitingInbound = inbound;
+    gNotecardWaitingOutbound = outbound;
+    gNotecardWaitingSinceMillis = now;
+    return;
+  }
+  if (now - gNotecardWaitingSinceMillis < NOTECARD_INTERVAL_HOLD_MS) {
+    return;
+  }
+  gNotecardWaitingSinceMillis = now;  // where the request fails, the next try is a hold later
+  J *req = notecard.newRequest("hub.set");
+  if (req == nullptr) {
+    return;
+  }
+  JAddStringToObject(req, "mode", "periodic");
+  JAddIntToObject(req, "outbound", outbound);
+  JAddIntToObject(req, "inbound", inbound);
+  if (!notecard.sendRequest(req)) {
+    // The Notecard may have taken it and its answer been lost: what it has is not known, as after
+    // the other setters' failures, so the state's intervals go again also where the state goes
+    // back to the one it had before.
+    gNotecardInboundMinutes = 0;
+    gNotecardOutboundMinutes = 0;
+    Serial.println(F("Notecard intervals: hub.set failed, tried again later"));
+    return;
+  }
+  gNotecardInboundMinutes = inbound;
+  gNotecardOutboundMinutes = outbound;
+  gNotecardIntervalsWaiting = false;
+  char msg[64];
+  snprintf(msg, sizeof(msg), "Notecard sync: inbound %d min, outbound %d min", inbound, outbound);
+  Serial.println(msg);
+  addSerialLog(msg);
 }
 
 static void initializeNotecard() {
@@ -5083,6 +5216,12 @@ static void enableDfuMode() {
   if (!ok) {
     Serial.println(F("MCUboot DFU failed — resuming normal operation"));
     addSerialLog("MCUboot staging failed");
+    // The staging's own hub.set gave the Notecard its hub mode back alone, and where that failed
+    // it can still be in DFU mode: what it has is not known, so followPowerStateWithNotecard()
+    // gives it periodic mode at the power state's intervals a hold later (on solar power, outside
+    // a service window).
+    gNotecardInboundMinutes = 0;
+    gNotecardOutboundMinutes = 0;
     // Tell the server the staging attempt failed (host never swapped) for dashboard visibility.
     sendOtaReportNote("ota-stage-failed", gDfuStatus.version, "MCUboot staging failed");
     // Clear the pending-update flags so a failed staging attempt (preflight reject,
@@ -11519,6 +11658,11 @@ static void openServiceWindow(unsigned long now) {
   if (!req) return;
   JAddStringToObject(req, "mode", "continuous");
   if (!notecard.sendRequest(req)) {
+    // The Notecard may have taken it and its answer been lost, and with no window open nothing
+    // would end its continuous mode: its intervals are not known, so followPowerStateWithNotecard()
+    // sets periodic mode at them a hold later.
+    gNotecardInboundMinutes = 0;
+    gNotecardOutboundMinutes = 0;
     Serial.println(F("  Service window: hub.set continuous failed"));
     return;
   }
@@ -11535,19 +11679,27 @@ static void checkServiceWindowExpiry(unsigned long now) {
   if (!gServiceWindowActive) return;
   if ((long)(now - gServiceWindowUntil) < 0) return;  // not yet expired
 
-  // Restore periodic mode (matching configureNotecardHubMode logic for solar).
+  // Restore periodic mode (matching configureNotecardHubMode logic for solar), at the intervals
+  // of the power state as it is now. Where this request fails, followPowerStateWithNotecard() sets
+  // periodic mode a hold later, as the Notecard's intervals are then not known.
+  int inboundSet = 0;
+  int outboundSet = 0;
   if (gNotecardAvailable) {
     J *req = notecard.newRequest("hub.set");
     if (req) {
-      int inboundMinutes = awaitingConfiguration()
-          ? AWAITING_CONFIG_SOLAR_INBOUND_MINUTES
-          : SOLAR_INBOUND_INTERVAL_MINUTES;
+      const int inboundMinutes = notecardInboundMinutes(gPowerState);
+      const int outboundMinutes = notecardOutboundMinutes(gPowerState);
       JAddStringToObject(req, "mode", "periodic");
-      JAddIntToObject(req, "outbound", SOLAR_OUTBOUND_INTERVAL_MINUTES);
+      JAddIntToObject(req, "outbound", outboundMinutes);
       JAddIntToObject(req, "inbound", inboundMinutes);
-      notecard.sendRequest(req);
+      if (notecard.sendRequest(req)) {
+        inboundSet = inboundMinutes;
+        outboundSet = outboundMinutes;
+      }
     }
   }
+  gNotecardInboundMinutes = inboundSet;
+  gNotecardOutboundMinutes = outboundSet;
   gServiceWindowActive = false;
   gServiceWindowUntil = 0;
   Serial.println(F("Service window closed - restored periodic mode"));

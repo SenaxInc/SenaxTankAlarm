@@ -370,7 +370,7 @@ Firmware Version: 1.1.2
 **Possible Causes:**
 1. Device not connected to Notehub
 2. Firmware not targeted to this device
-3. Hourly check hasn't occurred yet
+3. Hourly check hasn't occurred yet (with Client firmware after v2.3.1, a solar client's Notecard checks in with Notehub every 4 hours in ECO and every 12 in LOW_POWER and CRITICAL_HIBERNATE, so it can hear of the update that much later)
 
 **Solutions:**
 - Verify cellular connection (check Notehub Events for recent activity)

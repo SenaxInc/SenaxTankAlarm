@@ -3521,7 +3521,8 @@ static void testReportGivenUpForTheDay() {
 // inbound notes every minute in every power state, and had its Notecard look for them every 5
 // minutes instead of every hour. Run on the sketch's own code (daily_extract.py):
 // awaitingConfiguration(), setup()'s note at the start, loop()'s sample block and its interval for
-// inbound notes, the Notecard's hub settings and the end of a service window.
+// inbound notes, the Notecard's hub settings and the end of a service window, which go by the
+// Notecard's intervals of the power state (notecardInboundMinutes(), notecardOutboundMinutes()).
 static void testChargerOnlyIsConfigured() {
   struct Kind {
     const char *name;
@@ -3539,15 +3540,15 @@ static void testChargerOnlyIsConfigured() {
     gConfig.solarCharger.enabled = k.charger;
     CHECK(awaitingConfiguration() == k.awaiting);
     // The interval for inbound notes: a minute in every power state while the client awaits its
-    // configuration; else an hour on solar power and 10 minutes on the grid, 4 and 12 times as
-    // long in ECO and LOW_POWER.
+    // configuration; else an hour on solar power and 10 minutes on the grid, in ECO and LOW_POWER
+    // too (the polls read the Notecard, which costs no radio time: those states space out the
+    // Notecard's own check-ins instead, below).
     const PowerState states[] = {POWER_STATE_NORMAL, POWER_STATE_ECO, POWER_STATE_LOW_POWER};
-    const unsigned long times[] = {1, 4, 12};
     for (int solar = 0; solar < 2; ++solar) {
       gConfig.solarPowered = solar == 1;
       for (int i = 0; i < 3; ++i) {
         gPowerState = states[i];
-        const unsigned long want = k.awaiting ? 60000UL : (solar == 1 ? 3600000UL : 600000UL) * times[i];
+        const unsigned long want = k.awaiting ? 60000UL : (solar == 1 ? 3600000UL : 600000UL);
         CHECK_NUM(inboundIntervalPass(), want);
       }
     }
@@ -3580,37 +3581,83 @@ static void testChargerOnlyIsConfigured() {
     }
     CHECK_NUM(gSamples, k.monitors > 0 ? 26 : 0);
     // The Notecard's hub settings on solar power: periodic, with inbound notes looked for every 5
-    // minutes while the client awaits its configuration and every hour once it has one; then the
-    // requests for the location and the motion, as always.
-    gConfig.solarPowered = true;
-    snprintf(gConfig.productUid, sizeof(gConfig.productUid), "com.example.tank");
-    gConfig.clientFleet[0] = '\0';
-    gNoRequestMemory = false;
-    gRequestFails = false;
+    // minutes while the client awaits its configuration, in every power state; once it has one,
+    // every hour, with the notes sent without a sync of their own going every 6 hours, and in ECO,
+    // LOW_POWER and CRITICAL_HIBERNATE 4 and 2 times, then 12 and 4 times as far apart; then the
+    // requests for the location and the motion, as always. The intervals set are kept as what
+    // the Notecard has (for followPowerStateWithNotecard()).
+    const PowerState all[] = {POWER_STATE_NORMAL, POWER_STATE_ECO, POWER_STATE_LOW_POWER,
+                              POWER_STATE_CRITICAL_HIBERNATE};
+    const char *const intervals[] = {"outbound=360;inbound=60;", "outbound=720;inbound=240;",
+                                     "outbound=1440;inbound=720;", "outbound=1440;inbound=720;"};
+    const int inbounds[] = {60, 240, 720, 720};
+    const int outbounds[] = {360, 720, 1440, 1440};
+    for (int i = 0; i < 4; ++i) {
+      gPowerState = all[i];
+      const std::string want = k.awaiting ? "outbound=360;inbound=5;" : intervals[i];
+      gConfig.solarPowered = true;
+      snprintf(gConfig.productUid, sizeof(gConfig.productUid), "com.example.tank");
+      gConfig.clientFleet[0] = '\0';
+      gNoRequestMemory = false;
+      gRequestFails = false;
+      gRequests.clear();
+      gNotecardInboundMinutes = 0;
+      gNotecardOutboundMinutes = 0;
+      configureNotecardHubMode(true);
+      gRequestsExpected += 3;
+      CHECK_NUM(gRequests.size(), 3);
+      if (gRequests.size() == 3) {
+        CHECK_TEXT(gRequests[0].name, "hub.set");
+        CHECK_TEXT(gRequests[0].fields, "product=com.example.tank;mode=periodic;" + want);
+        CHECK_TEXT(gRequests[1].name, "card.location.mode");
+        CHECK_TEXT(gRequests[2].name, "card.motion.sync");
+      }
+      CHECK_NUM(gNotecardInboundMinutes, k.awaiting ? 5 : inbounds[i]);
+      CHECK_NUM(gNotecardOutboundMinutes, k.awaiting ? 360 : outbounds[i]);
+      // ... and the end of a service window puts the same intervals back.
+      gServiceWindowActive = true;
+      gServiceWindowUntil = 5000;
+      gNotecardAvailable = true;
+      gRequests.clear();
+      gNotecardInboundMinutes = 0;
+      gNotecardOutboundMinutes = 0;
+      checkServiceWindowExpiry(5000);
+      gRequestsExpected += 1;
+      CHECK(!gServiceWindowActive);
+      CHECK_NUM(gRequests.size(), 1);
+      if (gRequests.size() == 1) {
+        CHECK_TEXT(gRequests[0].name, "hub.set");
+        CHECK_TEXT(gRequests[0].fields, "mode=periodic;" + want);
+      }
+      CHECK_NUM(gNotecardInboundMinutes, k.awaiting ? 5 : inbounds[i]);
+      CHECK_NUM(gNotecardOutboundMinutes, k.awaiting ? 360 : outbounds[i]);
+      // A request that fails at the end of the window leaves the intervals not known (0).
+      gServiceWindowActive = true;
+      gRequests.clear();
+      gRequestFails = true;
+      checkServiceWindowExpiry(5000);
+      gRequestsExpected += 1;
+      gRequestFails = false;
+      CHECK(!gServiceWindowActive);
+      CHECK_NUM(gRequests.size(), 1);
+      CHECK_NUM(gNotecardInboundMinutes, 0);
+      CHECK_NUM(gNotecardOutboundMinutes, 0);
+    }
+    // On the grid: continuous, and no intervals are kept.
+    gPowerState = POWER_STATE_ECO;
+    gConfig.solarPowered = false;
     gRequests.clear();
+    gNotecardInboundMinutes = 240;
+    gNotecardOutboundMinutes = 720;
     configureNotecardHubMode(true);
     gRequestsExpected += 3;
     CHECK_NUM(gRequests.size(), 3);
     if (gRequests.size() == 3) {
-      CHECK_TEXT(gRequests[0].name, "hub.set");
-      CHECK_TEXT(gRequests[0].fields,
-                 std::string("product=com.example.tank;mode=periodic;outbound=360;inbound=") + (k.awaiting ? "5;" : "60;"));
-      CHECK_TEXT(gRequests[1].name, "card.location.mode");
-      CHECK_TEXT(gRequests[2].name, "card.motion.sync");
+      CHECK_TEXT(gRequests[0].fields, "product=com.example.tank;mode=continuous;");
     }
-    // ... and the end of a service window puts the same interval back.
-    gServiceWindowActive = true;
-    gServiceWindowUntil = 5000;
-    gNotecardAvailable = true;
-    gRequests.clear();
-    checkServiceWindowExpiry(5000);
-    gRequestsExpected += 1;
-    CHECK(!gServiceWindowActive);
-    CHECK_NUM(gRequests.size(), 1);
-    if (gRequests.size() == 1) {
-      CHECK_TEXT(gRequests[0].name, "hub.set");
-      CHECK_TEXT(gRequests[0].fields, std::string("mode=periodic;outbound=360;inbound=") + (k.awaiting ? "5;" : "60;"));
-    }
+    CHECK_NUM(gNotecardInboundMinutes, 0);
+    CHECK_NUM(gNotecardOutboundMinutes, 0);
+    gPowerState = POWER_STATE_NORMAL;
   }
   gConfig = saved;
   gPowerState = POWER_STATE_NORMAL;
