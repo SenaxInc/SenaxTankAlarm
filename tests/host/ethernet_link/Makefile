@@ -3,6 +3,9 @@
 # TankAlarm-112025-Server-BluesOpta/TankAlarm-112025-Server-BluesOpta.ino: a server whose network
 # is away stays up, and a server whose link has not come up since its start restarts for it a few
 # times and then comes to rest.
+# And for the hardware (MAC) address that a start prints, ethernetHardwareAddress() in that sketch
+# and in TankAlarm-112025-Viewer-BluesOpta/TankAlarm-112025-Viewer-BluesOpta.ino, with the
+# viewer's initializeEthernet().
 # See README.md.
 #
 #   make -C tests/host/ethernet_link test
@@ -19,6 +22,7 @@
 SUITE_DIR := $(patsubst %/,%,$(dir $(abspath $(lastword $(MAKEFILE_LIST)))))
 REPO_ROOT := $(abspath $(SUITE_DIR)/../../..)
 SKETCH    := $(REPO_ROOT)/TankAlarm-112025-Server-BluesOpta/TankAlarm-112025-Server-BluesOpta.ino
+VIEWER    := $(REPO_ROOT)/TankAlarm-112025-Viewer-BluesOpta/TankAlarm-112025-Viewer-BluesOpta.ino
 COMMON_H  := $(REPO_ROOT)/TankAlarm-112025-Common/src/TankAlarm_Common.h
 BUILD_DIR ?= $(SUITE_DIR)/build
 
@@ -45,14 +49,18 @@ LIFT_VARIABLES := gLastLinkCheckMillis gLastLinkState gLinkDownSinceMs gEthRecov
                   gEverLinkedThisBoot gLastEthRecoverMs gEthRestartMarkTaken gEthRestartsBefore \
                   gNoLinkRestartSettled
 LIFT_FUNCTIONS := dfuKickWatchdog safeSleep ethRestartMarkRead ethRestartMarkWrite ethRestartMarkTake \
-                  ethernetBegin initializeEthernet serviceEthernetLink
+                  ethernetBegin ethernetHardwareAddress initializeEthernet serviceEthernetLink
 COMMON_DEFINES := WATCHDOG_TIMEOUT_SECONDS
+# From the viewer sketch: its Ethernet start and the address it prints. (The test includes these
+# in a namespace of their own: the names are the server's too.)
+VIEWER_FUNCTIONS := ethernetHardwareAddress initializeEthernet
 
 LIFT          := $(SUITE_DIR)/../tools/lift_from_sketch.py
 LIFTED        := $(BUILD_DIR)/ethernet_link_lifted.inc
 COMMON_LIFTED := $(BUILD_DIR)/ethernet_link_common.inc
+VIEWER_LIFTED := $(BUILD_DIR)/ethernet_link_viewer_lifted.inc
 SRC           := $(SUITE_DIR)/ethernet_link_test.cpp
-DEPS          := $(SRC) $(LIFTED) $(COMMON_LIFTED) $(SUITE_DIR)/stub/Arduino.h
+DEPS          := $(SRC) $(LIFTED) $(COMMON_LIFTED) $(VIEWER_LIFTED) $(SUITE_DIR)/stub/Arduino.h
 
 TEST_SAN := $(BUILD_DIR)/ethernet_link_test_san
 TEST_O2  := $(BUILD_DIR)/ethernet_link_test_o2
@@ -70,6 +78,11 @@ $(LIFTED): $(SKETCH) $(LIFT) $(SUITE_DIR)/Makefile
 	@mkdir -p $(BUILD_DIR)
 	$(PYTHON) $(LIFT) $(SKETCH) $@.part $(addprefix --define ,$(LIFT_DEFINES)) \
 	  $(addprefix --variable ,$(LIFT_VARIABLES)) $(addprefix --function ,$(LIFT_FUNCTIONS))
+	mv $@.part $@
+
+$(VIEWER_LIFTED): $(VIEWER) $(LIFT) $(SUITE_DIR)/Makefile
+	@mkdir -p $(BUILD_DIR)
+	$(PYTHON) $(LIFT) $(VIEWER) $@.part $(addprefix --function ,$(VIEWER_FUNCTIONS))
 	mv $@.part $@
 
 $(COMMON_LIFTED): $(COMMON_H) $(LIFT) $(SUITE_DIR)/Makefile

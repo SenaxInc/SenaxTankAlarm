@@ -515,7 +515,6 @@ static_assert(FTP_REMOTE_PATH_MAX <= 186, "the FTPS library sends no longer path
 // Temperature sentinel value (indicates no weather data available)
 #define TEMPERATURE_UNAVAILABLE -999.0f
 
-static byte gMacAddress[6] = { 0 }; // Initialize to 0, will be read from hardware or set if needed
 static IPAddress gStaticIp(192, 168, 1, 200);
 static IPAddress gStaticGateway(192, 168, 1, 1);
 static IPAddress gStaticSubnet(255, 255, 255, 0);
@@ -11370,10 +11369,13 @@ static void ethRestartMarkTake() {
 // answer is what the interface is at that moment.
 static bool ethernetBegin(bool useStatic, unsigned long waitMs) {
   const unsigned long noWait = 0UL;
+  // No hardware (MAC) address is handed over: the interface uses the board's own, which the Opta
+  // keeps from the factory. Its Ethernet driver takes no other (see ethernetHardwareAddress()).
+  uint8_t *const boardsOwnAddress = nullptr;
   dfuKickWatchdog();  // the call itself can take a while: a start's first one sets the hardware up
   int up = useStatic
-    ? Ethernet.begin(gMacAddress, gStaticIp, gStaticDns, gStaticGateway, gStaticSubnet, noWait)
-    : Ethernet.begin(gMacAddress, noWait);
+    ? Ethernet.begin(boardsOwnAddress, gStaticIp, gStaticDns, gStaticGateway, gStaticSubnet, noWait)
+    : Ethernet.begin(boardsOwnAddress, noWait);
   dfuKickWatchdog();
   const unsigned long start = millis();
   while (up == 0 && (millis() - start) < waitMs) {
@@ -11381,6 +11383,29 @@ static bool ethernetBegin(bool useStatic, unsigned long waitMs) {
     up = (Ethernet.linkStatus() == LinkON) ? 1 : 0;
   }
   return up != 0;
+}
+
+// The hardware (MAC) address of the Ethernet interface as text in capitals, such as
+// "A8:61:0A:50:0B:07", or "" where the network stack has none to tell.
+//
+// It is the board's own, which the Opta keeps from the factory. A sketch cannot set another: the
+// Opta's Ethernet driver does nothing with an address that Ethernet.begin() is given.
+//
+// The stack can tell the address once the interface is there, and the first Ethernet.begin() of
+// a start makes it. Before that the library's text is "ff:ff:ff:ff:ff:ff". Its other form,
+// Ethernet.MACAddress(bytes), is not to be called before that at all: it reads the text through
+// a pointer that is null then, and hands back whatever was in memory. That is how a server's log
+// came to say "Using MAC: 30:30:30:30:30:30" while the network had the board's own address.
+static void ethernetHardwareAddress(char *out, size_t outSize) {
+  if (outSize == 0) {
+    return;
+  }
+  const String text = Ethernet.macAddress();
+  const bool none = text.equalsIgnoreCase("ff:ff:ff:ff:ff:ff");
+  strlcpy(out, none ? "" : text.c_str(), outSize);
+  for (char *p = out; *p != '\0'; ++p) {
+    *p = (char)toupper((unsigned char)*p);
+  }
 }
 
 static void initializeEthernet() {
@@ -11394,19 +11419,6 @@ static void initializeEthernet() {
     Serial.println(F("ERROR: Cannot continue without Ethernet. Please check hardware."));
     // Don't halt, just return and let the main loop handle the lack of network
     return;
-  }
-
-  // Get raw hardware MAC address directly from the STM32 OTP/registers via PortentaEthernet
-  if (gMacAddress[0] == 0 && gMacAddress[1] == 0 && gMacAddress[2] == 0 &&
-      gMacAddress[3] == 0 && gMacAddress[4] == 0 && gMacAddress[5] == 0) {
-    Ethernet.MACAddress(gMacAddress);
-  }
-
-  // Fallback to a valid default MAC if the hardware registers did not return any MAC bytes
-  if (gMacAddress[0] == 0 && gMacAddress[1] == 0 && gMacAddress[2] == 0 &&
-      gMacAddress[3] == 0 && gMacAddress[4] == 0 && gMacAddress[5] == 0) {
-    gMacAddress[0] = 0x02; gMacAddress[1] = 0x00; gMacAddress[2] = 0x01;
-    gMacAddress[3] = 0x11; gMacAddress[4] = 0x20; gMacAddress[5] = 0x10;
   }
 
   // Up to ETH_START_ATTEMPTS tries, 1.5 seconds apart, each waiting ETH_BEGIN_WAIT_MS for the
@@ -11473,13 +11485,10 @@ static void initializeEthernet() {
     Serial.println(F("Continuing, but web server will not be accessible."));
   } else {
     Serial.println(F(" ok"));
+    char hardwareAddress[18];  // "A8:61:0A:50:0B:07" and its end
+    ethernetHardwareAddress(hardwareAddress, sizeof(hardwareAddress));
     Serial.print(F("Using MAC: "));
-    for (int i=0; i<6; i++) {
-        if (i>0) Serial.print(":");
-        if (gMacAddress[i] < 16) Serial.print("0");
-        Serial.print(gMacAddress[i], HEX);
-    }
-    Serial.println();
+    Serial.println(hardwareAddress);
     Serial.print(F("IP Address: "));
     Serial.println(Ethernet.localIP());
     Serial.print(F("Gateway: "));
