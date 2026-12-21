@@ -2,7 +2,11 @@
 // and serviceEthernetLink() in the server sketch, with the mark of a restart in an RTC backup
 // register. A server whose network is away must stay up (the watchdog restarted it every six
 // minutes), and a server whose link does not come up at a start restarts for it a few times, 5
-// minutes apart, and then comes to rest. See README.md.
+// minutes apart, and then comes to rest.
+// And for the hardware (MAC) address that a start prints: ethernetHardwareAddress() in the server
+// sketch and in the viewer's, with the viewer's initializeEthernet(). It is the address that the
+// network stack tells, asked for once the interface is there, and no start hands the Ethernet
+// library an address of its own. See README.md.
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -20,6 +24,19 @@
 #include <ethernet_link_common.inc>  // WATCHDOG_TIMEOUT_SECONDS, from TankAlarm_Common.h
 
 static const unsigned long WATCHDOG_MS = WATCHDOG_TIMEOUT_SECONDS * 1000UL;
+
+// newlib's strlcpy, which glibc has only in its newest versions: the lifted code's strlcpy is
+// this one.
+static size_t hostStrlcpy(char *dst, const char *src, size_t size) {
+  const size_t length = std::strlen(src);
+  if (size > 0) {
+    const size_t copied = (length < size - 1) ? length : size - 1;
+    std::memcpy(dst, src, copied);
+    dst[copied] = '\0';
+  }
+  return length;
+}
+#define strlcpy hostStrlcpy
 
 static int gChecks = 0;
 static int gFailures = 0;
@@ -128,6 +145,12 @@ static World gWorld;
 //    address is asked for anew and localIP() is 0.0.0.0 until the lease is there.)
 //  - begin() waits for that itself, as long as it is told (60 s when it is not told), in steps of
 //    10 ms that kick no watchdog.
+//  - The hardware (MAC) address is the board's own, from the factory. An address that begin() is
+//    handed goes to the driver's set_hwaddr(), which is empty in the Opta's build of mbed OS: the
+//    network never has it. The stack tells the address, as text in small letters, once the
+//    interface is there. Before that the library has no text to read: macAddress() then says
+//    "ff:ff:ff:ff:ff:ff", and MACAddress(bytes) reads through a null pointer and hands back
+//    leftovers (0x30 six times in a server's log).
 struct Stack {
   enum Connected { DISCONNECTED, CONNECTING, GLOBAL_UP };
   bool made = false;     // the interface is there
@@ -150,6 +173,8 @@ struct BeginCall {
 static std::vector<BeginCall> gBegins;
 static int gBeginsThisStart = 0;
 static unsigned long gLinkAsks = 0;  // the sketch's calls of Ethernet.linkStatus()
+static int gAddressesHandedOver = 0;  // its calls of Ethernet.begin() with an address of its own
+static int gEarlyAddressReads = 0;    // its calls of Ethernet.MACAddress() with no interface there
 
 // The stack's netif_status_irq(): called when the interface goes up or its address changes.
 static void stackStatus() {
@@ -273,13 +298,13 @@ enum EthernetHardwareStatus { EthernetNoHardware, EthernetMbed = 6 };
 class HostEthernet {
  public:
   int begin(uint8_t *mac = nullptr, unsigned long timeout = 60000, unsigned long responseTimeout = 4000) {
-    (void)mac;
+    if (mac != nullptr) ++gAddressesHandedOver;
     (void)responseTimeout;
     return beginIn(true, timeout);
   }
   int begin(uint8_t *mac, IPAddress ip, IPAddress dns, IPAddress gateway, IPAddress subnet,
             unsigned long timeout = 60000, unsigned long responseTimeout = 4000) {
-    (void)mac;
+    if (mac != nullptr) ++gAddressesHandedOver;
     (void)dns;
     (void)gateway;
     (void)subnet;
@@ -292,8 +317,16 @@ class HostEthernet {
     return status();
   }
   EthernetHardwareStatus hardwareStatus() { return EthernetMbed; }
+  // The hardware address as text, which is how the stack tells it.
+  String macAddress() { return gStack.made ? String("a8:61:0a:50:0b:07") : String("ff:ff:ff:ff:ff:ff"); }
+  // Its bytes, which the library reads out of that text: leftovers where there is none.
   void MACAddress(uint8_t *mac) {
     static const uint8_t hardware[6] = {0xA8, 0x61, 0x0A, 0x50, 0x0B, 0x07};
+    if (!gStack.made) {
+      ++gEarlyAddressReads;
+      std::memset(mac, 0x30, 6);
+      return;
+    }
     std::memcpy(mac, hardware, 6);
   }
   // The address is told while the interface is up and holds one.
@@ -368,9 +401,6 @@ struct HostConfig {
 };
 static HostConfig gConfig;
 
-// The sketch's own is an array, which the lifting does not take: all zeros until the hardware's
-// address is read into it.
-static byte gMacAddress[6] = {0};
 static IPAddress gStaticIp(192, 168, 1, 200);
 static IPAddress gStaticGateway(192, 168, 1, 1);
 static IPAddress gStaticSubnet(255, 255, 255, 0);
@@ -419,6 +449,28 @@ static inline void HAL_RTCEx_BKUPWrite(RTC_HandleTypeDef *hrtc, uint32_t backupR
 #include <ethernet_link_lifted.inc>
 #undef long
 
+// The viewer's start of its Ethernet, out of the viewer's sketch, for the address that it prints
+// and the one it hands over (testTheViewersStart()). Its settings are the sketch's as far as the
+// start reads them, and its safeSleep() is time that passes.
+namespace viewer {
+
+struct Settings {
+  bool useStaticIp = false;
+  uint8_t staticIp[4] = {192, 168, 1, 15};
+  uint8_t staticGateway[4] = {192, 168, 1, 1};
+  uint8_t staticSubnet[4] = {255, 255, 255, 0};
+  uint8_t staticDns[4] = {8, 8, 8, 8};
+};
+static Settings gConfig;
+static bool gEthernetStarted = false;
+static void safeSleep(unsigned long ms) { passTime(ms); }
+
+#define long int
+#include <ethernet_link_viewer_lifted.inc>
+#undef long
+
+}  // namespace viewer
+
 // ---- The server ----
 // What a reset leaves of the lifted variables: their values in the sketch. One that joins the
 // Makefile's list joins this.
@@ -432,7 +484,6 @@ static void startRam() {
   gEthRestartMarkTaken = false;
   gEthRestartsBefore = 0;
   gNoLinkRestartSettled = false;
-  std::memset(gMacAddress, 0, sizeof(gMacAddress));
 }
 
 struct Start {
@@ -587,9 +638,13 @@ static void reset(const char *name) {
   gEvents.clear();
   gBegins.clear();
   gLinkAsks = 0;
+  gAddressesHandedOver = 0;
+  gEarlyAddressReads = 0;
   gStarts.clear();
   gLog.clear();
   gConfig = HostConfig();
+  viewer::gConfig = viewer::Settings();
+  viewer::gEthernetStarted = false;
   gWebServer = HostWebServer();
   Serial.printed.clear();
   Serial.flushes = 0;
@@ -604,15 +659,26 @@ static void reset(const char *name) {
   startRam();
 }
 
-// What holds at the end of every case that runs the server: the library was never left to wait by
-// itself (its wait kicks no watchdog), the watchdog never restarted the server, the link's watch
-// held no pass of loop() for longer than a call of begin() takes (a start of the interface's
-// hardware at the most, and no time at all in these cases where setup() had made the interface),
-// each listener was ended before the next was begun, and of the backup registers only the mark's
-// was written. And of the mark's register, but for a case that puts a value of its own there: it
-// holds nothing or a mark with a restart's number, and no pass of loop() left the mark in it (it
-// is there from a restart to the Ethernet's start of the start after it).
+// What holds of the hardware address at the end of every case that runs a start, the server's or
+// the viewer's: no begin() was handed an address (the Opta's driver takes none, so an address in
+// a sketch is one that the network never has), and the address's bytes were not asked for with
+// no interface there (they are leftovers then).
+static void checkTheAddressRules() {
+  CHECK_EQ(gAddressesHandedOver, 0);
+  CHECK_EQ(gEarlyAddressReads, 0);
+}
+
+// What holds at the end of every case that runs the server: the rules of the hardware address,
+// the library was never left to wait by itself (its wait kicks no watchdog), the watchdog never
+// restarted the server, the link's watch held no pass of loop() for longer than a call of begin()
+// takes (a start of the interface's hardware at the most, and no time at all in these cases
+// where setup() had made the interface), each listener was ended before the next was begun, and
+// of the backup registers only the mark's was written. And of the mark's register, but for a
+// case that puts a value of its own there: it holds nothing or a mark with a restart's number,
+// and no pass of loop() left the mark in it (it is there from a restart to the Ethernet's start
+// of the start after it).
 static void checkTheRules(bool theMarksRegisterToo = true) {
+  checkTheAddressRules();
   size_t waited = 0;
   for (const BeginCall &call : gBegins) {
     if (call.waitMs != 0) ++waited;
@@ -1586,6 +1652,141 @@ static void testAWalk() {
   }
 }
 
+// The hardware address as a start prints it: the one that the network stack tells, in capitals,
+// and nothing where the stack has none to tell. (The server read the address's bytes before its
+// first begin(), where they are leftovers: a server's log said "Using MAC: 30:30:30:30:30:30"
+// while the network had the board's own address.)
+// ethernetHardwareAddress() is in the server sketch and in the viewer's, the same in both: each
+// is asked.
+typedef void (*AddressTeller)(char *out, size_t outSize);
+struct Teller {
+  const char *name;
+  AddressTeller tell;
+};
+static const Teller TELLERS[] = {{"the server's ethernetHardwareAddress()", ethernetHardwareAddress},
+                                 {"the viewer's ethernetHardwareAddress()", viewer::ethernetHardwareAddress}};
+
+// Each teller writes the text wanted and its end into a place of the size given, and nothing
+// else: the place stands in a row of 'x', and the whole row is looked at. (A place of no size is
+// left as it was.)
+static void checkTold(size_t size, const char *want) {
+  const char *const theCase = gCase;
+  for (const Teller &teller : TELLERS) {
+    const std::string name = std::string(theCase) + ", " + teller.name;
+    gCase = name.c_str();
+    char row[32];
+    char wanted[32];
+    std::memset(row, 'x', sizeof(row));
+    std::memset(wanted, 'x', sizeof(wanted));
+    if (size > 0) std::memcpy(wanted, want, std::strlen(want) + 1);
+    teller.tell(row, size);
+    CHECK(std::memcmp(row, wanted, sizeof(row)) == 0);
+    gCase = theCase;
+  }
+}
+
+static void testTheHardwareAddress() {
+  // Before the first begin() of a start there is no interface: no address.
+  reset("hardware address, before the first begin()");
+  checkTold(18, "");
+  checkTheAddressRules();
+
+  // With the network: the start prints it, once.
+  reset("hardware address, with the network");
+  runUntil(10 * SECOND);
+  CHECK_EQ(countOf(Serial.printed, "Using MAC: "), 1);
+  CHECK_EQ(countOf(Serial.printed, "Using MAC: A8:61:0A:50:0B:07\n"), 1);
+  checkTold(18, "A8:61:0A:50:0B:07");
+  checkTold(32, "A8:61:0A:50:0B:07");
+  // A place too small for it takes what fits, with its end.
+  checkTold(17, "A8:61:0A:50:0B:0");
+  checkTold(5, "A8:6");
+  checkTold(1, "");
+  checkTold(0, "");
+  checkTheRules();
+
+  // The cable out at the start: the interface is there, so the stack tells the address, and the
+  // start prints none, as it prints no IP address.
+  reset("hardware address, cable out");
+  gWorld.cable = false;
+  runUntil(2 * MINUTE);
+  CHECK_EQ(countOf(Serial.printed, "Using MAC"), 0);
+  checkTold(18, "A8:61:0A:50:0B:07");
+  // The cable in: the link's watch tells of the link, and no start's lines are printed again.
+  setCable(true);
+  runUntil(3 * MINUTE);
+  CHECK_EQ(countOf(Serial.printed, "Network link established!"), 1);
+  CHECK_EQ(countOf(Serial.printed, "Using MAC"), 0);
+  checkTheRules();
+
+  // The interface's hardware does not start: no interface, no address.
+  reset("hardware address, hardware start fails");
+  gWorld.startFails = 1000;
+  runUntil(2 * MINUTE);
+  CHECK_EQ(countOf(Serial.printed, "Using MAC"), 0);
+  checkTold(18, "");
+  checkTheRules();
+
+  // The stand-in's own part in the rules: the bytes asked for with no interface there are
+  // leftovers and the ask is counted, and so is an address handed to begin(). With the interface
+  // there the bytes are the address's.
+  reset("hardware address, the stand-in's counts");
+  uint8_t bytes[6] = {0, 0, 0, 0, 0, 0};
+  Ethernet.MACAddress(bytes);
+  CHECK_EQ(gEarlyAddressReads, 1);
+  CHECK(bytes[0] == 0x30 && bytes[5] == 0x30);
+  CHECK_EQ(Ethernet.begin(bytes, 10000UL), 1);
+  CHECK_EQ(gAddressesHandedOver, 1);
+  Ethernet.MACAddress(bytes);
+  CHECK_EQ(gEarlyAddressReads, 1);
+  CHECK(bytes[0] == 0xA8 && bytes[5] == 0x07);
+}
+
+// The viewer's start: it hands the Ethernet library no address and prints the one that the
+// network stack tells. (It used to work an address out, from its settings, the Notecard's UID or
+// a default, hand that over and print it with where it came from. The network never had it.)
+// The viewer leaves begin() to wait by itself, a minute at the most, which the server's rules
+// forbid: of the rules only the address's are looked at here.
+static void testTheViewersStart() {
+  reset("the viewer's start");
+  viewer::initializeEthernet();
+  CHECK(Serial.printed == "Initializing Ethernet... (DHCP)  ok\nUsing MAC: A8:61:0A:50:0B:07\n"
+                          "IP Address: 192.168.7.117\nGateway: 192.168.7.1\n");
+  CHECK_EQ(gBegins.size(), 1);
+  CHECK(viewer::gEthernetStarted);
+  checkTheAddressRules();
+
+  reset("the viewer's start, static settings");
+  viewer::gConfig.useStaticIp = true;
+  viewer::initializeEthernet();
+  CHECK(Serial.printed == "Initializing Ethernet... (static)  ok\nUsing MAC: A8:61:0A:50:0B:07\n"
+                          "IP Address: 192.168.1.15\nGateway: 192.168.1.1\n");
+  CHECK_EQ(gBegins.size(), 1);
+  CHECK(gBegins.size() == 1 && gBegins[0].staticMode);
+  checkTheAddressRules();
+
+  // The cable out: the first try, three more and the fallback's, each with no address handed
+  // over, and no address printed.
+  reset("the viewer's start, cable out");
+  gWorld.cable = false;
+  viewer::initializeEthernet();
+  CHECK_EQ(gBegins.size(), 5);
+  CHECK(Serial.printed.find("Falling back to static IP 192.168.1.15 ...\n") != std::string::npos);
+  CHECK_EQ(countOf(Serial.printed, "Using MAC"), 0);
+  CHECK(viewer::gEthernetStarted);
+  checkTheAddressRules();
+
+  // And with static settings: the first try and three more.
+  reset("the viewer's start, static settings, cable out");
+  viewer::gConfig.useStaticIp = true;
+  gWorld.cable = false;
+  viewer::initializeEthernet();
+  CHECK_EQ(gBegins.size(), 4);
+  CHECK_EQ(countOf(Serial.printed, "Falling back"), 0);
+  CHECK_EQ(countOf(Serial.printed, "Using MAC"), 0);
+  checkTheAddressRules();
+}
+
 int main() {
   testStartWithTheNetwork();
   testStartWithTheCableOut();
@@ -1603,6 +1804,8 @@ int main() {
   testStaticSettings();
   testTheWaitKicks();
   testTheClockWraps();
+  testTheHardwareAddress();
+  testTheViewersStart();
   testAWalk();
   std::printf("ethernet_link: %d checks, %d failed\n", gChecks, gFailures);
   return gFailures ? 1 : 0;

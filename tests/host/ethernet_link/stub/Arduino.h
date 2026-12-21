@@ -1,10 +1,12 @@
 // The little of Arduino.h that the server's Ethernet start and link watch use, for the
-// ethernet_link host suite: F(), a Serial that keeps what is printed, IPAddress, and the time.
+// ethernet_link host suite: F(), a Serial that keeps what is printed, IPAddress, String, and the
+// time.
 // The time is the test's: hostMillis is what millis() answers (it starts at 0 with each start of
 // the server and wraps like the Opta's), and passTime(), which the test defines, moves it on.
 #ifndef ETHERNET_LINK_TEST_ARDUINO_H
 #define ETHERNET_LINK_TEST_ARDUINO_H
 
+#include <ctype.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -32,6 +34,28 @@ class IPAddress {
 
  private:
   uint8_t octets[4];
+};
+
+// Arduino's String, as far as the sketch's code here uses it: a text that it keeps, and a
+// comparison that tells no capital from its small letter. A text in quotes becomes one by itself,
+// as with Arduino's.
+class String {
+ public:
+  String() {}
+  String(const char *text) : kept(text != nullptr ? text : "") {}
+  const char *c_str() const { return kept.c_str(); }
+  bool equalsIgnoreCase(const String &other) const {
+    if (kept.size() != other.kept.size()) return false;
+    for (size_t i = 0; i < kept.size(); ++i) {
+      const int mine = tolower(static_cast<unsigned char>(kept[i]));
+      const int theirs = tolower(static_cast<unsigned char>(other.kept[i]));
+      if (mine != theirs) return false;
+    }
+    return true;
+  }
+
+ private:
+  std::string kept;
 };
 
 struct HostSerial {

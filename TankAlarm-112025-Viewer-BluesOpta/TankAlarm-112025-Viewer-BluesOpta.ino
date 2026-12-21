@@ -166,7 +166,6 @@ struct ViewerConfig {
   char viewerName[32];           // Display name for this viewer
   char productUid[64];           // Notehub product UID (can be customized per fleet)
   bool useStaticIp;              // false = DHCP (default), true = use static settings below
-  uint8_t macAddress[6];         // MAC address for Ethernet
   uint8_t staticIp[4];           // Static IP address
   uint8_t staticGateway[4];      // Gateway IP
   uint8_t staticSubnet[4];       // Subnet mask
@@ -209,7 +208,6 @@ static ViewerConfig gConfig = {
   VIEWER_NAME,                   // viewerName
   DEFAULT_VIEWER_PRODUCT_UID,    // productUid - default, can be overridden
   VIEWER_USE_STATIC_IP,          // useStaticIp - DHCP by default (override in ViewerConfig.h)
-  { 0x02, 0x00, 0x01, 0x11, 0x20, 0x25 },  // macAddress
   { VIEWER_STATIC_IP_1, VIEWER_STATIC_IP_2, VIEWER_STATIC_IP_3, VIEWER_STATIC_IP_4 },  // staticIp (Starlink-safe default)
   { VIEWER_GATEWAY_1, VIEWER_GATEWAY_2, VIEWER_GATEWAY_3, VIEWER_GATEWAY_4 },  // staticGateway
   { VIEWER_SUBNET_1, VIEWER_SUBNET_2, VIEWER_SUBNET_3, VIEWER_SUBNET_4 },  // staticSubnet
@@ -470,7 +468,6 @@ static bool viewerSendNote(const char *file, JsonDocument &doc);
 static void ensureTimeSync();
 static double currentEpoch();
 static double computeNextAlignedEpoch(double epoch, uint8_t baseHour, uint32_t intervalSeconds);
-static bool deriveMacFromUid();
 static void scheduleNextSummaryFetch();
 static void fetchViewerSummary();
 static void handleViewerSummary(JsonDocument &doc, double epoch);
@@ -967,66 +964,36 @@ static void scheduleNextSummaryFetch() {
   gNextSummaryFetchEpoch = computeNextAlignedEpoch(epoch, baseHour, interval);
 }
 
-/**
- * Derive a unique MAC address from the Notecard device UID.
- * Uses a simple hash of the UID string to populate the last 4 bytes.
- * Byte 0 is 0x02 (locally administered, unicast).
- * Byte 1 is 0x00 (vendor padding).
- * Returns true when a UID-derived MAC is written, false if UID is unavailable.
- */
-static bool deriveMacFromUid() {
-  if (gViewerUid[0] == '\0') return false;  // No UID available
-
-  // DJB2 hash of UID string
-  uint32_t hash = 5381;
-  for (const char *p = gViewerUid; *p; p++) {
-    hash = ((hash << 5) + hash) + (uint8_t)*p;
+// The hardware (MAC) address of the Ethernet interface as text in capitals, such as
+// "A8:61:0A:50:0B:07", or "" where the network stack has none to tell.
+//
+// It is the board's own, which the Opta keeps from the factory. A sketch cannot set another: the
+// Opta's Ethernet driver does nothing with an address that Ethernet.begin() is given. (The
+// viewer used to work one out, from its settings, the Notecard's UID or a default, and to hand
+// it over. The network never had it.)
+//
+// The stack can tell the address once the interface is there, and the first Ethernet.begin() of
+// a start makes it. Before that the library's text is "ff:ff:ff:ff:ff:ff". Its other form,
+// Ethernet.MACAddress(bytes), is not to be called before that at all: it reads the text through
+// a pointer that is null then, and hands back whatever was in memory.
+static void ethernetHardwareAddress(char *out, size_t outSize) {
+  if (outSize == 0) {
+    return;
   }
-
-  gConfig.macAddress[0] = 0x02;  // Locally administered, unicast
-  gConfig.macAddress[1] = 0x00;
-  gConfig.macAddress[2] = (uint8_t)(hash >> 24);
-  gConfig.macAddress[3] = (uint8_t)(hash >> 16);
-  gConfig.macAddress[4] = (uint8_t)(hash >> 8);
-  gConfig.macAddress[5] = (uint8_t)(hash);
-
-  Serial.print(F("MAC derived from UID: "));
-  for (uint8_t i = 0; i < 6; i++) {
-    if (i > 0) Serial.print(':');
-    if (gConfig.macAddress[i] < 0x10) Serial.print('0');
-    Serial.print(gConfig.macAddress[i], HEX);
+  const String text = Ethernet.macAddress();
+  const bool none = text.equalsIgnoreCase("ff:ff:ff:ff:ff:ff");
+  strlcpy(out, none ? "" : text.c_str(), outSize);
+  for (char *p = out; *p != '\0'; ++p) {
+    *p = (char)toupper((unsigned char)*p);
   }
-  Serial.println();
-  return true;
 }
 
 static void initializeEthernet() {
   Serial.print(F("Initializing Ethernet..."));
 
-  const uint8_t defaultViewerMac[6] = { 0x02, 0x00, 0x01, 0x11, 0x20, 0x25 };
-  const bool macAllZero =
-      (gConfig.macAddress[0] == 0 && gConfig.macAddress[1] == 0 && gConfig.macAddress[2] == 0 &&
-       gConfig.macAddress[3] == 0 && gConfig.macAddress[4] == 0 && gConfig.macAddress[5] == 0);
-  const bool macIsDefault = (memcmp(gConfig.macAddress, defaultViewerMac, sizeof(defaultViewerMac)) == 0);
-  const bool hasConfiguredMacOverride = (!macAllZero && !macIsDefault);
+  // No hardware address is handed to Ethernet.begin(): the interface uses the board's own.
+  uint8_t *const boardsOwnAddress = nullptr;
 
-  const char *macSource = "Configured";
-  if (!hasConfiguredMacOverride) {
-    uint8_t hwMac[6] = {0};
-    Ethernet.MACAddress(hwMac);
-    const bool hwMacAllZero =
-        (hwMac[0] == 0 && hwMac[1] == 0 && hwMac[2] == 0 && hwMac[3] == 0 && hwMac[4] == 0 && hwMac[5] == 0);
-    if (!hwMacAllZero) {
-      memcpy(gConfig.macAddress, hwMac, sizeof(hwMac));
-      macSource = "Hardware";
-    } else if (deriveMacFromUid()) {
-      macSource = "UID-derived";
-    } else {
-      memcpy(gConfig.macAddress, defaultViewerMac, sizeof(defaultViewerMac));
-      macSource = "Default";
-    }
-  }
-  
   // Prepare IP addresses from config
   IPAddress staticIp(gConfig.staticIp[0], gConfig.staticIp[1], gConfig.staticIp[2], gConfig.staticIp[3]);
   IPAddress staticGateway(gConfig.staticGateway[0], gConfig.staticGateway[1], gConfig.staticGateway[2], gConfig.staticGateway[3]);
@@ -1036,10 +1003,10 @@ static void initializeEthernet() {
   int status;
   if (gConfig.useStaticIp) {
     Serial.print(F(" (static) "));
-    status = Ethernet.begin(gConfig.macAddress, staticIp, staticDns, staticGateway, staticSubnet);
+    status = Ethernet.begin(boardsOwnAddress, staticIp, staticDns, staticGateway, staticSubnet);
   } else {
     Serial.print(F(" (DHCP) "));
-    status = Ethernet.begin(gConfig.macAddress);
+    status = Ethernet.begin(boardsOwnAddress);
   }
   
   if (status == 0) {
@@ -1057,9 +1024,9 @@ static void initializeEthernet() {
       Serial.println(F("s..."));
       safeSleep(retryDelay);
       if (gConfig.useStaticIp) {
-        status = Ethernet.begin(gConfig.macAddress, staticIp, staticDns, staticGateway, staticSubnet);
+        status = Ethernet.begin(boardsOwnAddress, staticIp, staticDns, staticGateway, staticSubnet);
       } else {
-        status = Ethernet.begin(gConfig.macAddress);
+        status = Ethernet.begin(boardsOwnAddress);
       }
     }
     if (status == 0) {
@@ -1073,21 +1040,16 @@ static void initializeEthernet() {
       Serial.print(F("Falling back to static IP "));
       Serial.print(staticIp);
       Serial.println(F(" ..."));
-      status = Ethernet.begin(gConfig.macAddress, staticIp, staticDns, staticGateway, staticSubnet);
+      status = Ethernet.begin(boardsOwnAddress, staticIp, staticDns, staticGateway, staticSubnet);
     }
   }
 
   if (status != 0) {
     Serial.println(F(" ok"));
+    char hardwareAddress[18];  // "A8:61:0A:50:0B:07" and its end
+    ethernetHardwareAddress(hardwareAddress, sizeof(hardwareAddress));
     Serial.print(F("Using MAC: "));
-    for (uint8_t i = 0; i < 6; i++) {
-      if (i > 0) Serial.print(':');
-      if (gConfig.macAddress[i] < 0x10) Serial.print('0');
-      Serial.print(gConfig.macAddress[i], HEX);
-    }
-    Serial.print(F(" ("));
-    Serial.print(macSource);
-    Serial.println(F(")"));
+    Serial.println(hardwareAddress);
     Serial.print(F("IP Address: "));
     Serial.println(Ethernet.localIP());
     Serial.print(F("Gateway: "));
