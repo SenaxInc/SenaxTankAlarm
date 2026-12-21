@@ -1331,8 +1331,8 @@ static bool gServiceWindowActive = false;
 // The intervals that the Notecard was last given on solar power, in minutes (hub.set "inbound"
 // and "outbound"), by a request that it answered without an error; 0 where that is not known: no
 // such answer since the start, the last request to set them (or to open a service window) failed,
-// or the client is on the grid (configureNotecardHubMode(), checkServiceWindowExpiry(),
-// followPowerStateWithNotecard(), openServiceWindow()).
+// a firmware update's staging failed, or the client is on the grid (configureNotecardHubMode(),
+// checkServiceWindowExpiry(), followPowerStateWithNotecard(), openServiceWindow(), enableDfuMode()).
 static int gNotecardInboundMinutes = 0;
 static int gNotecardOutboundMinutes = 0;
 // The intervals that the power state asks for and the Notecard does not have yet, and the time
@@ -5216,6 +5216,12 @@ static void enableDfuMode() {
   if (!ok) {
     Serial.println(F("MCUboot DFU failed — resuming normal operation"));
     addSerialLog("MCUboot staging failed");
+    // The staging's own hub.set gave the Notecard its hub mode back alone, and where that failed
+    // it can still be in DFU mode: what it has is not known, so followPowerStateWithNotecard()
+    // gives it periodic mode at the power state's intervals a hold later (on solar power, outside
+    // a service window).
+    gNotecardInboundMinutes = 0;
+    gNotecardOutboundMinutes = 0;
     // Tell the server the staging attempt failed (host never swapped) for dashboard visibility.
     sendOtaReportNote("ota-stage-failed", gDfuStatus.version, "MCUboot staging failed");
     // Clear the pending-update flags so a failed staging attempt (preflight reject,
