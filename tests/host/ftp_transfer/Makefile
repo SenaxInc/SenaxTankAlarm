@@ -60,7 +60,7 @@ FUNCTIONS := safeSleep \
              ftpReadResponse ftpSendCommand ftpConnectAndLogin ftpEnterPassive buildRemoteBaseDir \
              buildRemotePath ftpMakeDir ftpStoreBuffer ftpRetrieveBuffer ftpQuit \
              ftpGuardKickWatchdog ftpGuardTick serviceTransferWatchdog ftpGuardTickerRun ftpGuardStart \
-             ftpGuardStop ftpJobBegin ftpJobEnd \
+             ftpGuardStop transferGuardBegin transferGuardEnd ftpJobBegin ftpJobEnd \
              ftpsProgressKick ftpsErrorName ftpsSessionLikelyDead ftpsAppendDiagnostics \
              ftpsConnectAndLogin ftpsStoreBuffer ftpsRetrieveBuffer ftpsQuit \
              ftpRemoteSessionLost ftpRemoteStore ftpRemoteStoreNotTaken ftpRemoteRetrieve \

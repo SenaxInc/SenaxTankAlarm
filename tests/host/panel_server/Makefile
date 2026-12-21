@@ -74,7 +74,8 @@ LIFTED := $(BUILD_DIR)/lifted.inc
 READER := $(SUITE_DIR)/../tools/lift_from_sketch.py
 
 SRC  := $(SUITE_DIR)/server_harness.cpp
-DEPS := $(SRC) $(LIFTED) $(COMMON) $(SUITE_DIR)/failing_alloc.h $(SUITE_DIR)/stub/Arduino.h
+DEPS := $(SRC) $(LIFTED) $(COMMON) $(SUITE_DIR)/failing_alloc.h $(SUITE_DIR)/stub/Arduino.h \
+        $(SERVER_DIR)/TankAlarm_DailyParts.h $(SERVER_DIR)/TankAlarm_PanelWeather.h $(SERVER_DIR)/NwsHttp.h
 
 STRING_SAN := $(BUILD_DIR)/String_san.o
 STRING_O2  := $(BUILD_DIR)/String_o2.o

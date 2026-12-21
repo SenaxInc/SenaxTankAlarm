@@ -215,6 +215,18 @@ When an alarm is received:
 4. Updates dashboard to show alarm status
 5. Logs alarm in system memory
 
+**The weather in a solar panel alarm.** A panel under snow and a panel that failed look the same from the client: no sun. So the alarm of a panel without sun (`panel_dark`) names snow only where the National Weather Service forecast some for the site in the time without sun, with how much and for when ("4 in of snow was forecast there for Dec 19: check for snow first."). Where none was forecast, the text says that, with the clouds that were ("Forecast there: mostly cloudy, no snow."). Where the server has no forecast for that time, it says nothing of the weather. The alarm goes out in each case, and waits for nothing.
+
+- **What the server asks for.** For each client whose solar panel it hears of, it asks `api.weather.gov` over HTTPS for the site's forecast, every 6 hours: a free service of the United States, without a key or an account, and for places there only. The first request comes 3 minutes after a start, and there is one a minute at the most. After a request without an answer there is none for an hour, after the next for two, and so on up to a day. The server needs a way out to the internet for it (DNS and port 443). Without one the alarms go without the weather, and nothing else changes.
+- **Where the site is** the client's Notecard tells: its GPS position, or the cell tower's where GPS is off. The server asks the client for it where it has none, and again when it is 30 days old, with a note once a day until the answer comes.
+- **What goes out** is the site's latitude and longitude to two decimals of a degree (about a kilometre), and after that the name of the forecast's grid cell. Nothing else of the site, the client or the server does.
+- **A request holds up the server**, its web pages and its reading of notes, for as long as it lasts: a few seconds as a rule, about 45 at the most. It waits until no browser has asked for anything for 10 seconds, but for no more than 10 minutes. Each leaves a line in the serial log (source `weather`, for example "GET /gridpoints/TSA/47,98: HTTP 200 in 2400 ms").
+- **What counts as snow**: a tenth of an inch or more, forecast for the time since the last steady sun. (Snow of the alarm's own quarter of a day comes too late to be why there was no sun the day before.) Snow with a day of air at 39 °F (4 °C) or more after it is taken to have melted. Where only a trace was forecast, or the forecasts do not cover all of the time, the text speaks neither of snow nor of none. This is what was forecast, not what fell: the text says where to look first, not what is there.
+- **The service's certificate is not checked**, as the server has no list of the authorities to check it by. Somebody on the way could answer in the service's place, and an alarm's text would then name snow that was not forecast, or say that none was. Whether an alarm goes out does not depend on it.
+- What was forecast is kept for a week with the client's metadata, so it is there again after a restart.
+
+The code is in `TankAlarm_PanelWeather.h`, `NwsHttp.h` and the sketch (`servicePanelWeather()`), and is host-tested in `tests/host/panel_weather` and `tests/host/nws_http`. A build with `PANEL_WEATHER_ENABLED` set to 0 asks for no weather.
+
 ### Daily Reports
 
 The server generates daily reports:

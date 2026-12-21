@@ -57,6 +57,9 @@
 // Each client's solar panel, day by day, from its daily reports and its panel alarms (it needs
 // ArduinoJson, so TankAlarm_Common.h does not include it; host-tested in tests/host/panel_day)
 #include <TankAlarm_PanelDay.h>
+// What the weather forecast says of each solar site, for the text of its panel alarm (host-tested
+// in tests/host/panel_weather, and the request's HTTP in tests/host/nws_http)
+#include "TankAlarm_PanelWeather.h"
 
 #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
   #include "netsocket/NetworkInterface.h"
@@ -65,6 +68,7 @@
   #include "netsocket/TLSSocketWrapper.h"
   #include "mbedtls/ssl.h"
   #include "mbedtls/sha256.h"
+  #include <new>  // std::nothrow
 #endif
 
 // POSIX file I/O types (for platforms that support it)
@@ -679,6 +683,12 @@ struct ClientMetadata {
   uint32_t lastPanelAlarmAt;     // and that one's time (panelday::noteTime(): its "t", else when it reached
                                  // Notehub). Like lastSystemSmsEpoch, these are kept in RAM only: a restart,
                                  // or the record giving way to another client's, starts them over.
+  // The weather at a solar site, for the text of its panel alarm (servicePanelWeather())
+  char weather[panelweather::RECORD_SIZE];  // what was forecast there, period by period
+                                            // (TankAlarm_PanelWeather.h); "" for nothing yet
+  double locationAskedEpoch;     // when the server last asked the client for its location by itself
+  unsigned long weatherTriedMs;  // when it last asked for the forecast, by millis(); 0 for not since the
+                                 // start (RAM only)
   // Cellular signal strength (from client daily reports)
   int8_t signalBars;         // 0-4 bars, -1 = unknown
   int16_t signalRssi;        // RSSI in dBm
@@ -1406,6 +1416,7 @@ static double gNextViewerSummaryEpoch = 0.0;
 static double gLastViewerSummaryEpoch = 0.0;
 
 static unsigned long gLastPollMillis = 0;
+static unsigned long gLastWebRequestMs = 0;  // when a browser's request last came in, by millis()
 static unsigned long gLastLinkCheckMillis = 0;
 static bool gLastLinkState = false;
 // Ethernet start and recovery (the link often stays down for the first start after a USB-DFU
@@ -1750,9 +1761,10 @@ static bool sensorRegistryBehind() {
 // voltage and a signal are known at all. The values of those two and their times are the
 // readings (FLASH_METADATA_READINGS_SAVE_MS): the clients' reports bring them again. A
 // location comes only when it is asked for, so one that a restart took back would stay
-// wrong, and a new one does not wait. The time of a location is a reading, and so is its
-// weather grid: a cache that is looked up again when it is missing. The same test holds this
-// list against what saveClientMetadataCache() saves.
+// wrong, and a new one does not wait. The time of a location is a reading, and so are its
+// weather grid (a cache that is looked up again when it is missing), what was forecast there and
+// when the client was last asked for it: servicePanelWeather() brings them again. The same test
+// holds this list against what saveClientMetadataCache() saves.
 static uint32_t clientMetadataKeyHash() {
   flashsave::Hash h;
   for (uint8_t i = 0; i < gClientMetadataCount; ++i) {
@@ -1991,6 +2003,39 @@ static unsigned long gPanelAlertRefusedMillis = 0;
 // the first client, or with one that the table takes in at its end before then.
 static uint8_t gPanelAlertFirst = 0;
 static uint8_t gPanelAlertFirstKind = 0;
+
+// The weather at the solar sites, for the text of their panel alarms: what servicePanelWeather()
+// goes by. With PANEL_WEATHER_ENABLED 0 it asks nobody for anything, and no alarm's text speaks of
+// the weather.
+#ifndef PANEL_WEATHER_ENABLED
+#define PANEL_WEATHER_ENABLED 1
+#endif
+#define PANEL_WEATHER_START_MS 180000UL        // its first step comes this long after the start,
+#define PANEL_WEATHER_STEP_MS 60000UL          // and each next one this long after the one before
+#define PANEL_WEATHER_QUIET_MS 10000UL         // no request starts this soon after a browser's,
+#define PANEL_WEATHER_QUIET_WAIT_MS 600000UL   // unless it has waited this long for a quiet moment
+#define PANEL_WEATHER_EVERY_MS 21600000UL      // a site's forecast is asked for every 6 hours
+#define PANEL_WEATHER_RETRY_MS 3600000UL       // after a request that got no answer there is none for an
+#define PANEL_WEATHER_RETRY_MAX_MS 86400000UL  // hour, after the next one for two, and so on up to a day
+#define PANEL_WEATHER_HEARD_SECONDS 259200UL   // only for a client whose panel was heard of in the last 3 days
+#define PANEL_WEATHER_PLACE_SECONDS 2592000UL  // a client's location is asked for again when it is 30 days old,
+#define PANEL_WEATHER_ASK_SECONDS 86400UL      // and then once a day until it comes
+#define PANEL_WEATHER_SAME_DEGREES 0.25f       // a location less than this from the last has the same weather
+// While a request is under way this mark stands in an RTC backup register, as the mark of a restart
+// for the link does (ETH_RESTART_MARK_REGISTER says which are taken). Should a request ever end in a
+// restart of the server, the start after it finds the mark and makes none for a day
+// (PANEL_WEATHER_RETRY_MAX_MS): the server then restarts for it once a day, not every few minutes.
+#ifndef PANEL_WEATHER_MARK_REGISTER
+#define PANEL_WEATHER_MARK_REGISTER RTC_BKP_DR21
+#endif
+#define PANEL_WEATHER_MARK 0x57585251UL  // "WXRQ"
+static bool gPanelWeatherMarkSought = false;    // this start has looked for that mark
+static unsigned long gPanelWeatherStepMs = 0;   // the last step (or the start), by millis(),
+static unsigned long gPanelWeatherWaitMs = PANEL_WEATHER_START_MS;  // and how long the next one waits after it
+static unsigned long gPanelWeatherRetryMs = 0;  // the wait after the last request without an answer; 0 once a
+                                                // forecast has come since
+static unsigned long gPanelWeatherDueMs = 0;    // since when a request waits for a quiet moment; 0 for none
+static unsigned long gPanelWeatherAskFailedMs = 0;  // when a note to a client was last not sent; 0 for sent since
 
 // POSIX file helpers - use tankalarm_ prefixed versions from shared library
 // Keep posix_write_file and posix_read_file locally as they have custom implementations
@@ -3493,6 +3538,7 @@ static void scheduleNextViewerSummary();
 static void initializeEthernet();
 static bool ethernetBegin(bool useStatic, unsigned long waitMs);
 static void serviceEthernetLink(unsigned long now);
+static void servicePanelWeather();
 static void checkServerVoltage();
 static void checkForFirmwareUpdate();
 static void enableDfuMode();
@@ -4181,6 +4227,13 @@ static void handleLocationResponse(JsonDocument &doc, double epoch) {
 
   ClientMetadata *meta = findOrCreateClientMetadata(clientUid);
   if (meta) {
+    if (fabsf(meta->latitude - latitude) > PANEL_WEATHER_SAME_DEGREES ||
+        fabsf(meta->longitude - longitude) > PANEL_WEATHER_SAME_DEGREES) {
+      // The client is somewhere else, or its first location came: what was forecast for the old one
+      // is not its weather, and the new one's forecast is due at once (servicePanelWeather()).
+      meta->weather[0] = '\0';
+      meta->weatherTriedMs = 0;
+    }
     meta->latitude = latitude;
     meta->longitude = longitude;
     meta->locationEpoch = (epoch > 0.0) ? epoch : currentEpoch();
@@ -5757,6 +5810,8 @@ void loop() {
     gLastPollMillis = now;
     if (!gPaused) {
       pollNotecard();
+      // Right after the clients' notes were taken: a request to the weather service holds up loop()
+      servicePanelWeather();
     }
   }
 
@@ -7308,7 +7363,7 @@ static void ftpQuit(FtpSession &session) {
 // after the sketch last ran. (That is why the ticker does not simply kick for as long as the job
 // runs, and why ftpsTraceCallback() kicks nothing.)
 static volatile uint8_t gFtpGuardKicksLeft = 0;  // kicks the ticker may still make
-static uint8_t gFtpGuardDepth = 0;               // FtpJobScope objects alive
+static uint8_t gFtpGuardDepth = 0;               // FTP jobs and other holders of the guard (transferGuardBegin())
 static bool gFtpGuardTicking = false;            // the ticker is attached
 
 static void ftpGuardKickWatchdog() {
@@ -7382,6 +7437,23 @@ static void ftpGuardStop() {
   gFtpGuardKicksLeft = 0;
 }
 
+// From the begin to the end of what needs the guard: an FTP job, or a request to a host outside, which
+// needs the guard and not the listener's pause (nwsHttpsRequest()). They can stand inside one another:
+// the guard runs from the first one's begin to the last one's end.
+static void transferGuardBegin() {
+  if (gFtpGuardDepth++ == 0) {
+    serviceTransferWatchdog();
+    ftpGuardStart();
+  }
+}
+
+static void transferGuardEnd() {
+  if (gFtpGuardDepth > 0 && --gFtpGuardDepth == 0) {
+    ftpGuardStop();
+    serviceTransferWatchdog();
+  }
+}
+
 // An FTP job: what a function does between opening an FTP or FTPS session and closing it. While
 // any job runs:
 //  - the watchdog has its guard (above);
@@ -7393,25 +7465,19 @@ static void ftpGuardStop() {
 //    an outer job), and makes handleWebRequests() turn a browser away that got in before.
 // ftpJobBegin() answers whether this job closed the listener, which ftpJobEnd() is told, so that
 // the one that closed it opens it again. Jobs can stand inside one another (a handler's and the
-// backup's that it calls): the guard runs from the first one's begin to the last one's end.
+// backup's that it calls).
 static bool ftpJobBegin() {
   const bool pausedListener = !gBackupInProgress;
   if (pausedListener) {
     gBackupInProgress = true;
     gWebServer.end();
   }
-  if (gFtpGuardDepth++ == 0) {
-    serviceTransferWatchdog();
-    ftpGuardStart();
-  }
+  transferGuardBegin();
   return pausedListener;
 }
 
 static void ftpJobEnd(bool pausedListener) {
-  if (gFtpGuardDepth > 0 && --gFtpGuardDepth == 0) {
-    ftpGuardStop();
-    serviceTransferWatchdog();
-  }
+  transferGuardEnd();
   if (pausedListener) {
     gWebServer.begin();
     gBackupInProgress = false;
@@ -11934,6 +12000,7 @@ static void handleWebRequests() {
   if (!client) {
     return;
   }
+  gLastWebRequestMs = millis();
 
   // While an FTP backup is running, drop new web requests immediately so
   // browser polling does not pin LWIP socket slots that the FTPS data
@@ -14739,7 +14806,14 @@ static bool sendConfigViaNotecard(const char *clientUid, const char *jsonPayload
 static void injectCalibrationIntoConfig(const char *clientUid, JsonDocument &doc) {
   JsonArray sensors = doc["sensors"].as<JsonArray>();
   if (sensors.isNull()) return;
-  float tempF = getCachedTemperature(clientUid);
+  // The temperature is asked for only where a calibration has a term for it: the look-up can hold
+  // up loop()
+  bool usesTemp = false;
+  for (JsonObject t : sensors) {
+    const SensorCalibration *cal = findSensorCalibration(clientUid, t["number"] | (uint8_t)0);
+    usesTemp = usesTemp || (cal && cal->hasLearnedCalibration && cal->hasTempCompensation);
+  }
+  float tempF = usesTemp ? getCachedTemperature(clientUid) : TEMPERATURE_UNAVAILABLE;
   bool tempValid = (tempF > TEMPERATURE_UNAVAILABLE + 1.0f);
   for (JsonObject t : sensors) {
     uint8_t sensorIdx = t["number"] | (uint8_t)0;
@@ -15744,12 +15818,12 @@ static void handleAlarm(JsonDocument &doc, double epoch) {
     bool smsRequested = doc["se"] | false;
     bool panelNotNewer = false;
     bool panelOverruled = false;
+    // The alarm's time (panelday::noteTime(): its "t", or when it reached Notehub where the "t"
+    // is missing or too far ahead; 0 when it has no time at all, and then it is not ordered).
+    // notePanelAlarm() orders it by the same time, and of two notes of one time takes the later
+    // (ClientPanel::say()): here the later is held back only when it says the same.
+    const uint32_t at = isPanelAlarm ? panelday::noteTime(doc["t"] | 0.0, epoch, currentEpoch()) : 0;
     if (isPanelAlarm) {
-      // The alarm's time (panelday::noteTime(): its "t", or when it reached Notehub where the "t"
-      // is missing or too far ahead; 0 when it has no time at all, and then it is not ordered).
-      // notePanelAlarm() orders it by the same time, and of two notes of one time takes the later
-      // (ClientPanel::say()): here the later is held back only when it says the same.
-      const uint32_t at = panelday::noteTime(doc["t"] | 0.0, epoch, currentEpoch());
       if (meta) {
         panelNotNewer = at != 0 && (at < meta->lastPanelAlarmAt ||
                                     (at == meta->lastPanelAlarmAt && panelAlert.dark == meta->lastPanelAlarmDark));
@@ -15775,6 +15849,11 @@ static void handleAlarm(JsonDocument &doc, double epoch) {
         char message[160];
         int written = 0;
         if (isPanelAlarm) {
+          // What was forecast for the site in the time without sun, from the record that
+          // servicePanelWeather() keeps: nothing where there is none.
+          panelday::AlertWeather weather;
+          panelweather::weatherOf(meta ? meta->weather : "", at, panelAlert.hours, meta ? meta->longitude : 0.0f,
+                                  &weather);
           // In words, with what the panel's input read and where to look, and no cause that
           // nobody has checked (TankAlarm_PanelDay.h); an alarm whose note has no highest
           // voltage, as no poll of its day read one, names none. It always fits: a text too long
@@ -15783,7 +15862,7 @@ static void handleAlarm(JsonDocument &doc, double epoch) {
           // panel's voltage (for panel_ok, the poll that brought the sun back), and from a
           // panel_ok that a flash copy of its older version owed (panelday::readingsToTell()).
           panelday::describeAlert(panelAlert, siteName[0] != '\0' ? siteName : clientUid, doc["bv"] | 0.0f,
-                                  doc["av"] | (float)NAN, message, sizeof(message));
+                                  doc["av"] | (float)NAN, message, sizeof(message), &weather);
           written = (int)strlen(message);
         } else if (strcmp(type, "solar") == 0) {
           const char *alert = doc["alert"] | "unknown";
@@ -18320,6 +18399,346 @@ static void takeUpRestoredPanelEstimates() {
 }
 
 // ============================================================================
+// The weather at the solar sites
+// ============================================================================
+// A solar panel without sun may lie under snow. The text of its alarm says so only where snow was
+// forecast for the site, and says that none was where that is so (issue 360: the text named snow on
+// a mild and cloudy day). For that the server reads the National Weather Service's forecast for
+// each solar site, over HTTPS from api.weather.gov, which takes no key and no account:
+//  - servicePanelWeather() runs in loop(), one step a minute at most. For a client whose panel the
+//    server hears of it asks the client's Notecard for its location, where that is not known; asks
+//    the service which cell of its grid holds the location; and asks for the cell's forecast,
+//    every PANEL_WEATHER_EVERY_MS.
+//  - what the forecast says is kept in the client's metadata, for each quarter of a day of the last
+//    week and the next two days (TankAlarm_PanelWeather.h). An alarm's text goes by that record
+//    (handleAlarm()): it waits for no request, and where the record says nothing nor does the text.
+// The service gets the location to two decimals of a degree (about a kilometre), and then the cell's
+// name: nothing of the client or of this server.
+
+#define NWS_USER_AGENT "remote-site-monitor/1.0 (solar panel weather check)"  // the service refuses a request without
+#define NWS_REQUEST_BUDGET_MS 20000UL  // a request is given up this long after it began
+
+// What a request returns that got no HTTP status
+static const int NWS_GET_NETWORK = -1;       // no answer: the name, the connection, TLS or the answer's head failed
+static const int NWS_GET_BAD_RESPONSE = -2;  // an answer that is not HTTP
+
+static void nwsLog(const char *level, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+static void nwsLog(const char *level, const char *fmt, ...) {
+  char message[160];
+  va_list args;
+  va_start(args, fmt);
+  vsnprintf(message, sizeof(message), fmt, args);
+  va_end(args);
+  Serial.print(F("Weather: "));
+  Serial.println(message);
+  addServerSerialLog(message, level, "weather");
+}
+
+// Serves the watchdog, and answers whether a request that began at `startMs` may go on.
+static bool nwsTimeLeft(unsigned long startMs) {
+  serviceTransferWatchdog();
+  return millis() - startMs < NWS_REQUEST_BUDGET_MS;
+}
+
+#if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
+// The sockets of a request, and the watchdog's guard for as long as they are there: the stack can
+// hold the look-up of a name for 15 s and a connect for 31 s (see the guard).
+struct NwsConnection {
+  TCPSocket *tcp;
+  TLSSocketWrapper *tls;
+
+  NwsConnection() : tcp(nullptr), tls(nullptr) { transferGuardBegin(); }
+  NwsConnection(const NwsConnection &) = delete;
+  NwsConnection &operator=(const NwsConnection &) = delete;
+
+  // Without waiting for the other side, as the FTPS library does it: a close that waits can hold this
+  // core for a minute. With a linger of 0 it is a reset. TLS goes first, while its TCP socket is
+  // still there, but closed, so that it sends nothing more.
+  ~NwsConnection() {
+    if (tcp) {
+      struct {
+        int l_onoff;
+        int l_linger;
+      } linger = {1, 0};
+      (void)tcp->setsockopt(NSAPI_SOCKET, NSAPI_LINGER, &linger, sizeof(linger));
+      tcp->set_blocking(false);
+      (void)tcp->close();
+    }
+    delete tls;
+    delete tcp;
+    transferGuardEnd();
+  }
+};
+
+struct NwsTlsRead {
+  TLSSocketWrapper *tls;
+  unsigned long startMs;
+};
+
+// NwsHttpReader's source of bytes. The socket does not block, here as in the rest of the request: so
+// the watchdog is served and the request's time kept, however slowly the bytes come.
+static int nwsTlsRead(void *ctx, uint8_t *buf, size_t len) {
+  NwsTlsRead *from = static_cast<NwsTlsRead *>(ctx);
+  while (nwsTimeLeft(from->startMs)) {
+    const nsapi_size_or_error_t got = from->tls->recv(buf, len);
+    if (got != NSAPI_ERROR_WOULD_BLOCK) {
+      return got >= 0 ? (int)got : -1;
+    }
+    delay(1);
+  }
+  return -1;
+}
+#endif
+
+// GET https://api.weather.gov<path>. Returns the HTTP status, NWS_GET_NETWORK or
+// NWS_GET_BAD_RESPONSE. The body of a 200 is parsed into `doc` through `filter`, and `jsonErr` is Ok
+// only when all of it came. For nwsHttpsGetJson(), which also logs it.
+static int nwsHttpsRequest(const char *path, JsonDocument &filter, JsonDocument &doc, DeserializationError &jsonErr) {
+  jsonErr = DeserializationError::EmptyInput;
+#if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
+  const unsigned long startMs = millis();
+  NetworkInterface *network = Ethernet.getNetwork();
+  char request[320];
+  const size_t requestLen = nwsBuildGet(request, sizeof(request), path, NWS_USER_AGENT);
+  if (!network || requestLen == 0) {
+    return NWS_GET_NETWORK;
+  }
+
+  NwsConnection connection;
+  SocketAddress address;
+  if (network->gethostbyname(NWS_HOST, &address) != NSAPI_ERROR_OK) {
+    return NWS_GET_NETWORK;
+  }
+  address.set_port(NWS_PORT);
+  serviceTransferWatchdog();
+
+  connection.tcp = new (std::nothrow) TCPSocket();
+  if (!connection.tcp || connection.tcp->open(network) != NSAPI_ERROR_OK ||
+      connection.tcp->connect(address) != NSAPI_ERROR_OK) {
+    return NWS_GET_NETWORK;
+  }
+  serviceTransferWatchdog();
+
+  connection.tls = new (std::nothrow) TLSSocketWrapper(connection.tcp, NWS_HOST, TLSSocketWrapper::TRANSPORT_KEEP);
+  mbedtls_ssl_config *config = connection.tls ? connection.tls->get_ssl_config() : nullptr;
+  if (!config) {
+    return NWS_GET_NETWORK;
+  }
+  // The service's certificate is not checked: the server has no list of the authorities to check it
+  // by. Somebody on the way could answer in the service's place, and an alarm's text would then name
+  // snow that was not forecast, or say that none was; whether an alarm goes out does not depend on
+  // it. The public forecast is all that comes back.
+  mbedtls_ssl_conf_authmode(config, MBEDTLS_SSL_VERIFY_NONE);
+  connection.tls->set_timeout(0);
+  nsapi_error_t connected = NSAPI_ERROR_ALREADY;
+  while (nwsTimeLeft(startMs)) {
+    connected = connection.tls->connect();
+    if (connected != NSAPI_ERROR_IN_PROGRESS && connected != NSAPI_ERROR_ALREADY) {
+      break;
+    }
+    delay(1);
+  }
+  if (connected != NSAPI_ERROR_OK && connected != NSAPI_ERROR_IS_CONNECTED) {
+    return NWS_GET_NETWORK;
+  }
+
+  size_t sent = 0;
+  while (sent < requestLen && nwsTimeLeft(startMs)) {
+    const nsapi_size_or_error_t n = connection.tls->send(request + sent, requestLen - sent);
+    if (n > 0) {
+      sent += (size_t)n;
+    } else if (n == NSAPI_ERROR_WOULD_BLOCK) {
+      delay(1);
+    } else {
+      break;
+    }
+  }
+  if (sent < requestLen) {
+    return NWS_GET_NETWORK;
+  }
+
+  NwsTlsRead from = {connection.tls, startMs};
+  NwsHttpReader reader;
+  reader.begin(nwsTlsRead, &from, NWS_HTTP_BODY_MAX);
+  if (!reader.readHead()) {
+    return (reader.ioError || reader.eof) ? NWS_GET_NETWORK : NWS_GET_BAD_RESPONSE;
+  }
+  if (reader.status == 200) {
+    jsonErr = nwsParseBody(reader, filter, doc);
+  }
+  return reader.status;
+#else
+  (void)path;
+  (void)filter;
+  (void)doc;
+  return NWS_GET_NETWORK;
+#endif
+}
+
+// nwsHttpsRequest(), and a line in the log with what came of it and how long it held up loop()
+static int nwsHttpsGetJson(const char *path, JsonDocument &filter, JsonDocument &doc, DeserializationError &jsonErr) {
+  const unsigned long startMs = millis();
+  const int status = nwsHttpsRequest(path, filter, doc, jsonErr);
+  const bool whole = status == 200 && jsonErr == DeserializationError::Ok;
+  char result[32];
+  if (status >= 0) {
+    snprintf(result, sizeof(result), "HTTP %d%s", status, status == 200 && !whole ? ", incomplete" : "");
+  } else {
+    snprintf(result, sizeof(result), "%s", status == NWS_GET_NETWORK ? "no answer" : "not HTTP");
+  }
+  nwsLog(whole ? "info" : "warn", "GET %.100s: %s in %lu ms", path, result, millis() - startMs);
+  return status;
+}
+
+// The mark of a request under way (PANEL_WEATHER_MARK_REGISTER). As for the link's mark, a board
+// without such a register reads 0 and keeps nothing.
+static uint32_t panelWeatherMarkRead() {
+#if defined(ARDUINO_OPTA)
+  RTC_HandleTypeDef rtc = {};
+  rtc.Instance = RTC;
+  return HAL_RTCEx_BKUPRead(&rtc, PANEL_WEATHER_MARK_REGISTER);
+#else
+  return 0;
+#endif
+}
+
+static void panelWeatherMarkWrite(uint32_t value) {
+#if defined(ARDUINO_OPTA)
+  RTC_HandleTypeDef rtc = {};
+  rtc.Instance = RTC;
+  HAL_PWR_EnableBkUpAccess();  // the backup registers take no write while their protection is on
+  HAL_RTCEx_BKUPWrite(&rtc, PANEL_WEATHER_MARK_REGISTER, value);
+#else
+  (void)value;
+#endif
+}
+
+// The next request for a client's weather: which cell of the service's grid holds its location,
+// where that is not known, or else the cell's forecast. False when no answer came. With an answer
+// that was of no use, the client's turn comes again after PANEL_WEATHER_EVERY_MS, as after a
+// forecast: the service has cells that it gives no forecast for at times, and places it has no cell
+// for (outside the United States).
+static bool askPanelWeather(ClientMetadata &meta, uint32_t now) {
+  const bool forForecast = meta.nwsGridValid;
+  char path[64];
+  bool written = false;
+  JsonDocument filter;
+  if (forForecast) {
+    written = panelweather::writeForecastPath(meta.nwsGridOffice, meta.nwsGridX, meta.nwsGridY, path, sizeof(path));
+    panelweather::forecastFilter(&filter);
+  } else {
+    written = panelweather::writePointsPath(meta.latitude, meta.longitude, path, sizeof(path));
+    panelweather::pointsFilter(&filter);
+  }
+  JsonDocument answer;
+  DeserializationError jsonErr = DeserializationError::EmptyInput;
+  const int status = written ? nwsHttpsGetJson(path, filter, answer, jsonErr) : 0;
+  if (status < 0) {
+    return false;
+  }
+  meta.weatherTriedMs = millis();
+  const bool whole = status == 200 && jsonErr == DeserializationError::Ok;
+  if (!forForecast) {
+    if (whole && panelweather::readGrid(answer, meta.nwsGridOffice, &meta.nwsGridX, &meta.nwsGridY)) {
+      meta.nwsGridValid = true;
+      meta.weatherTriedMs = 0;  // the forecast itself is next
+      gClientMetadataDirty = true;
+    }
+  } else if (whole) {
+    panelweather::Forecast forecast(now, meta.longitude);
+    if (forecast.read(answer)) {
+      panelweather::takeForecast(meta.weather, forecast);
+      gPanelWeatherRetryMs = 0;
+      gClientMetadataDirty = true;
+    }
+  } else if (status == 404) {
+    meta.nwsGridValid = false;  // the service has no such cell any more: look for the location's again
+  }
+  return true;
+}
+
+// One step at a time towards a forecast for each solar site that is no older than
+// PANEL_WEATHER_EVERY_MS: the request that is due first, or, where none is, a note to a client whose
+// location is not known or old. From loop(), right after the clients' notes were taken.
+//
+// A request holds up loop(), with the web pages and the clients' notes: a few seconds as a rule,
+// and about 45 at the most, when both the name's look-up and the connect go unanswered for as long
+// as the stack waits. So it waits until no browser has asked for anything for
+// PANEL_WEATHER_QUIET_MS, and after one without an answer there is none for PANEL_WEATHER_RETRY_MS,
+// after the next none for twice as long, and so on.
+static void servicePanelWeather() {
+#if PANEL_WEATHER_ENABLED
+  if (!gPanelWeatherMarkSought) {
+    gPanelWeatherMarkSought = true;
+    if (panelWeatherMarkRead() == PANEL_WEATHER_MARK) {
+      panelWeatherMarkWrite(0);
+      gPanelWeatherWaitMs = PANEL_WEATHER_RETRY_MAX_MS;
+      nwsLog("warn", "the server restarted during its last request: none for %lu h",
+             PANEL_WEATHER_RETRY_MAX_MS / 3600000UL);
+    }
+  }
+  const double now = currentEpoch();
+  if (millis() - gPanelWeatherStepMs < gPanelWeatherWaitMs || now <= 0.0 || gDfuInProgress) {
+    return;
+  }
+
+  ClientMetadata *toAsk = nullptr;
+  for (uint8_t i = 0; i < gPanelClientCount; ++i) {
+    ClientMetadata *meta = findClientMetadata(gPanelClients[i].clientUid);
+    if (!meta || now - (double)panelday::lastHeard(gPanelClients[i].panel) > (double)PANEL_WEATHER_HEARD_SECONDS) {
+      continue;
+    }
+    const bool located = meta->latitude != 0.0f || meta->longitude != 0.0f;
+    if (!toAsk && (!located || now - meta->locationEpoch > (double)PANEL_WEATHER_PLACE_SECONDS) &&
+        fabs(now - meta->locationAskedEpoch) > (double)PANEL_WEATHER_ASK_SECONDS) {
+      toAsk = meta;
+    }
+    if (!located || (meta->weatherTriedMs != 0 && millis() - meta->weatherTriedMs < PANEL_WEATHER_EVERY_MS) ||
+        Ethernet.linkStatus() != LinkON) {
+      continue;
+    }
+    if (gPanelWeatherDueMs == 0) {
+      gPanelWeatherDueMs = millis();
+    }
+    if (millis() - gLastWebRequestMs < PANEL_WEATHER_QUIET_MS &&
+        millis() - gPanelWeatherDueMs < PANEL_WEATHER_QUIET_WAIT_MS) {
+      return;
+    }
+    gPanelWeatherDueMs = 0;
+    panelWeatherMarkWrite(PANEL_WEATHER_MARK);
+    const bool answered = askPanelWeather(*meta, (uint32_t)now);
+    panelWeatherMarkWrite(0);
+    gPanelWeatherStepMs = millis();
+    gPanelWeatherWaitMs = PANEL_WEATHER_STEP_MS;
+    if (!answered) {
+      gPanelWeatherRetryMs = gPanelWeatherRetryMs == 0 ? PANEL_WEATHER_RETRY_MS : 2 * gPanelWeatherRetryMs;
+      if (gPanelWeatherRetryMs > PANEL_WEATHER_RETRY_MAX_MS) {
+        gPanelWeatherRetryMs = PANEL_WEATHER_RETRY_MAX_MS;
+      }
+      gPanelWeatherWaitMs = gPanelWeatherRetryMs;
+      nwsLog("warn", "no request for %lu h", gPanelWeatherRetryMs / 3600000UL);
+    }
+    return;
+  }
+
+  if (toAsk && gNotecardAvailable &&
+      (gPanelWeatherAskFailedMs == 0 || millis() - gPanelWeatherAskFailedMs >= PANEL_WEATHER_RETRY_MS)) {
+    // The day until the next note counts from one that was sent
+    if (sendLocationRequest(toAsk->clientUid)) {
+      gPanelWeatherAskFailedMs = 0;
+      toAsk->locationAskedEpoch = now;
+      gClientMetadataDirty = true;
+      nwsLog("info", "asked %.47s for its location", toAsk->clientUid);
+    } else {
+      gPanelWeatherAskFailedMs = millis();
+    }
+    gPanelWeatherStepMs = millis();
+    gPanelWeatherWaitMs = PANEL_WEATHER_STEP_MS;
+  }
+#endif
+}
+
+// ============================================================================
 // Sensor Unload Event Handler
 // ============================================================================
 // Processes unload events from clients (fill-and-empty sensors)
@@ -20764,7 +21183,8 @@ static float resolveLevel(const char *clientUid, uint8_t sensorIndex,
       bool clientStale = (clientCv != serverCv);
       bool liveTempComp = (cal->hasTempCompensation && cal->learnedTempCoef != 0.0f);
       if (clientStale || liveTempComp) {
-        float currentTemp = getCachedTemperature(clientUid);
+        // Asked for only where the calibration has a term for it: the look-up can hold up loop()
+        float currentTemp = liveTempComp ? getCachedTemperature(clientUid) : TEMPERATURE_UNAVAILABLE;
         return convertMaToLevelWithTemp(clientUid, sensorIndex, mA, currentTemp);
       }
     }
@@ -20774,11 +21194,10 @@ static float resolveLevel(const char *clientUid, uint8_t sensorIndex,
     // resolveLevel would fall through to the legacy `src["lvl"].isNull()`
     // fallback and return 0.0, blanking the dashboard. Compute the level
     // server-side from the cached config using the same conversion path used
-    // when cv is stale, so server and client share identical math. This also
-    // applies live temperature compensation when learned coefficients exist.
+    // when cv is stale, so server and client share identical math. A calibration
+    // with a temperature term was handled above, so no temperature is needed.
     if (src["lvl"].isNull()) {
-      float currentTemp = getCachedTemperature(clientUid);
-      return convertMaToLevelWithTemp(clientUid, sensorIndex, mA, currentTemp);
+      return convertMaToLevelWithTemp(clientUid, sensorIndex, mA, TEMPERATURE_UNAVAILABLE);
     }
   }
 
@@ -21044,6 +21463,12 @@ static void saveClientMetadataCache() {
         obj["sa"] = meta.lastSystemAlarmType;
         obj["sae"] = meta.lastSystemAlarmEpoch;
       }
+      if (meta.weather[0] != '\0') {
+        obj["wx"] = meta.weather;
+      }
+      if (meta.locationAskedEpoch > 0.0) {
+        obj["la"] = (uint32_t)meta.locationAskedEpoch;  // integer epoch (see "u")
+      }
       if (meta.staleDeletionPending) {
         obj["sdp"] = true;
       }
@@ -21126,6 +21551,8 @@ static void loadClientMetadataCache() {
       meta.signalEpoch = obj["se"] | 0.0;
       strlcpy(meta.lastSystemAlarmType, obj["sa"] | "", sizeof(meta.lastSystemAlarmType));
       meta.lastSystemAlarmEpoch = obj["sae"] | 0.0;
+      strlcpy(meta.weather, obj["wx"] | "", sizeof(meta.weather));
+      meta.locationAskedEpoch = obj["la"] | 0.0;
       meta.cachedTemperatureF = TEMPERATURE_UNAVAILABLE;
       meta.staleAlertSent = false;
       meta.staleDeletionPending = obj["sdp"] | false;
@@ -26318,6 +26745,9 @@ static void handleLocationGet(EthernetClient &client, const String &path) {
       doc["nwsGridOffice"] = meta->nwsGridOffice;
       doc["nwsGridX"] = meta->nwsGridX;
       doc["nwsGridY"] = meta->nwsGridY;
+    }
+    if (meta->weather[0] != '\0') {
+      doc["weather"] = meta->weather;  // what was forecast there (TankAlarm_PanelWeather.h)
     }
   } else {
     doc["hasLocation"] = false;

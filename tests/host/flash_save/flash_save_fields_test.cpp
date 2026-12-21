@@ -210,6 +210,9 @@ static const char *const kMetadataReadings[] = {
   "nwsGridOffice",
   "nwsGridX",
   "nwsGridY",
+  "weather",             // what was forecast there: the next forecast, within hours, brings it again
+  "locationAskedEpoch",  // when the client was last asked for its place: a day's wait, at the most
+                         // asked once more after a restart
 };
 
 // What a hash reads only as "known or not". The value is a reading, but whether there is one
@@ -294,6 +297,8 @@ static const SetTest kMetadataSetTests[] = {
   {"signalBars", ">=0", "-1: no signal report yet. 0 bars is a report"},
   {"signalRat", "[0]!='\\0'", "an empty text"},
   {"lastSystemAlarmType", "[0]!='\\0'", "an empty text"},
+  {"weather", "[0]!='\\0'", "an empty text"},
+  {"locationAskedEpoch", ">0.0", "0: the client was not asked for its place"},
   {"staleDeletionPending", "", "false"},
 };
 
@@ -302,7 +307,7 @@ static const SetTest kMetadataSetTests[] = {
 // comes back minutes off. The cast is for these alone: of any other field it would drop a
 // part of the value (and none of these may be read by a hash).
 static const char *const kRegistryInSeconds[] = {"lastUpdateEpoch", "readingEpoch"};
-static const char *const kMetadataInSeconds[] = {"locationEpoch"};
+static const char *const kMetadataInSeconds[] = {"locationEpoch", "locationAskedEpoch"};
 
 // One saved file: its two functions, how both walk the records, and what this test knows
 // of its fields
