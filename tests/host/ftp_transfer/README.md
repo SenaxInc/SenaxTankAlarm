@@ -20,6 +20,10 @@ stores a month's history and a removed client's records there. Until this suite'
   with nothing of the sketch running. The watchdog's 30 s end before that.
 - The restore, the month's archive, a removed client's archive and the page that reads the
   archive left the web server listening, which takes one of the Opta's four sockets.
+- The backup that a save asks for ("Auto-backup on save") began in the pass of `loop()` that
+  answered the save, with the listener closed for all of it, so the request that a page sends
+  right after a save was turned away. The settings page's Test Connection saves the form, then
+  asks for the test, and showed "Failed to fetch" whenever the switch was on.
 
 This suite tests the code that now does it:
 
@@ -67,6 +71,12 @@ This suite tests the code that now does it:
   watchdog, `FTP_GUARD_KICKS` times at most after the sketch's own last kick. A connect that is
   held for 31 s is carried whenever in the ticker's turn it begins, and a call that never returns
   is still ended, 65 to 70 s after the sketch last ran.
+- **`armFtpAutoBackup()`, `ftpAutoBackupDue()`, `runFtpAutoBackupIfDue()`**: the backup that a save
+  asks for begins `FTP_AUTO_BACKUP_DELAY_MS` (10 s) after the last save that asked for it, and the
+  listener stays open until then; saves in a row give one backup, of what the last one left; a
+  backup that runs in the wait (Backup Now, `performFtpBackupDetailed()`) takes its place, also
+  one that ends before it sends anything; one that fails says so on the serial line and is not
+  tried again. The test calls these as the settings handler and `loop()` do.
 
 ## How it runs
 
@@ -143,6 +153,6 @@ Not covered: a real FTP server, a real network and an Opta (the suite shows what
 for and how it takes each answer, not how a given server answers). The FTPS library itself: its
 stand-in keeps the rule the library gives, which library 0.3.0 breaks in places (a reply that
 comes late is read by the next command). `archiveMonthToFtp()`, `loadArchivedMonth()`,
-`archiveClientToFtp()` and the handlers of the web pages are not lifted, as they need much of the
-sketch around them; they call the functions tested here. The 65 s wait between the files of an
+`archiveClientToFtp()`, the handlers of the web pages and `loop()` are not lifted, as they need
+much of the sketch around them; they call the functions tested here. The 65 s wait between the files of an
 FTPS backup is unchanged and only passes on the test's clock.

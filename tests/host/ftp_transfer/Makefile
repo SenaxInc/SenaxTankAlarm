@@ -2,8 +2,9 @@
 # only when the server holds all of it (ftpUploadFile()), a download compared with the server's
 # size (ftpDownloadFile()), a restore that looks at a file before it lets it replace the local one
 # (ftpRestoredFileUsable()), folders made level by level (ftpMakeDirs()), a plain FTP session that
-# ends where a reply is lost (ftpSendCommand()), and the watchdog's guard and the listener's pause
-# while an FTP job runs (ftpJobBegin(), ftpJobEnd()). See README.md.
+# ends where a reply is lost (ftpSendCommand()), the watchdog's guard and the listener's pause
+# while an FTP job runs (ftpJobBegin(), ftpJobEnd()), and the automatic backup's wait after a save
+# (armFtpAutoBackup(), runFtpAutoBackupIfDue()). See README.md.
 #
 #   make -C tests/host/ftp_transfer test ARDUINOJSON_DIR=/path/to/ArduinoJson/src   # v7.4.3
 #
@@ -47,13 +48,14 @@ DEFINES   := FTP_PATH_DEFAULT FTP_TIMEOUT_MS FTP_MAX_FILE_BYTES FTP_UPLOAD_PART_
              FTP_BACKUP_DISABLE_WATCHDOG_KICK_DIAG FTP_BACKUP_FTPS_RECONNECT_PER_FILE_DIAG \
              FTP_BACKUP_FORCE_PLAIN_FTP_DIAG FTP_BACKUP_PER_FILE_MAX_ATTEMPTS \
              FTP_BACKUP_MAX_CONSECUTIVE_FAIL_FILES FTP_BACKUP_RETRY_BACKOFF_1_MS \
-             FTP_BACKUP_RETRY_BACKOFF_2_MS FTP_BACKUP_INTER_FILE_DELAY_MS \
+             FTP_BACKUP_RETRY_BACKOFF_2_MS FTP_BACKUP_INTER_FILE_DELAY_MS FTP_AUTO_BACKUP_DELAY_MS \
              FTP_BACKUP_TEST_FORCE_ONE_RETRY FTP_BACKUP_TEST_FORCE_ONE_RETRY_TARGET \
              MAX_CLIENT_CONFIG_SNAPSHOTS CLIENT_CONFIG_SNAPSHOT_PAYLOAD_MAX CLIENT_CONFIG_CACHE_LINE_MAX \
              SERVER_CONFIG_PATH CONTACTS_CONFIG_PATH CLIENT_CONFIG_CACHE_PATH CALIBRATION_LOG_PATH \
              SENSOR_REGISTRY_PATH CLIENT_METADATA_CACHE_PATH PANEL_ESTIMATES_PATH
 VARIABLES := gFtpFileBuffer gFtpStoreNotTaken gFtpGuardKicksLeft gFtpGuardDepth gFtpGuardTicking \
-             gBackupInProgress gClientConfigs gClientConfigCount gPanelEstimatesRestored
+             gBackupInProgress gClientConfigs gClientConfigCount gPanelEstimatesRestored \
+             gPendingFtpBackup gPendingFtpBackupSinceMs
 FUNCTIONS := safeSleep \
              ftpReadResponse ftpSendCommand ftpConnectAndLogin ftpEnterPassive buildRemoteBaseDir \
              buildRemotePath ftpMakeDir ftpStoreBuffer ftpRetrieveBuffer ftpQuit \
@@ -66,7 +68,8 @@ FUNCTIONS := safeSleep \
              ftpMakeDirs ftpPathWithSuffix ftpUploadPartPath ftpPutUploadInPlace ftpUploadFile \
              ftpDownloadFile ftpIsWholeJson ftpIsOneLineField ftpRestoredFileUsable \
              findClientConfigSnapshot formatClientConfigLine ftpBackupClientConfigs \
-             ftpRestoreClientConfigs performFtpBackupDetailed performFtpRestoreDetailed
+             ftpRestoreClientConfigs performFtpBackupDetailed performFtpRestoreDetailed \
+             performFtpBackup armFtpAutoBackup ftpAutoBackupDue runFtpAutoBackupIfDue
 
 STRUCTS   := ClientConfigSnapshot FtpSession FtpResult BackupFileEntry
 TABLES    := kBackupFiles

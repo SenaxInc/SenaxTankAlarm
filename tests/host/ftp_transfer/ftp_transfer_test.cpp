@@ -1270,6 +1270,8 @@ static void resetWorld() {
   gStored[STORE_CLIENT_CONFIGS] = TANKALARM_STORED_READ;
   gPanelEstimatesRestored = false;
   gBackupInProgress = false;
+  gPendingFtpBackup = false;
+  gPendingFtpBackupSinceMs = 0;
   memset(gFtpFileBuffer, '#', sizeof(gFtpFileBuffer));
 }
 
@@ -3656,6 +3658,170 @@ static void testBackup() {
 }
 
 // ============================================================================
+// The automatic backup after a save ("Auto-backup on save")
+// ============================================================================
+// A save asks for it (armFtpAutoBackup()), and loop() runs it once FTP_AUTO_BACKUP_DELAY_MS have
+// passed since the last save that asked (runFtpAutoBackupIfDue(), called at each pass). It used to
+// begin in the pass of loop() that answered the save, with the listener closed for its whole
+// length, and the request that the settings page sends right after a save was turned away: Test
+// Connection saves the form and then asks for the test ("Failed to fetch").
+
+// The rest of a pass of loop() after the web was served: loop() kicks the watchdog at its top.
+static void restOfLoopPass() {
+  mbedWatchdog.kick();
+  runFtpAutoBackupIfDue();
+}
+
+static void testAutoBackupAfterSave() {
+  FtpResult result;
+  for (int ftps = 0; ftps < 2; ++ftps) {
+    const bool useFtps = ftps != 0;
+    gScenario = useFtps ? "automatic backup over FTPS" : "automatic backup over plain FTP";
+
+    // The save, then the rest of the pass that answered it: no backup begins there, and none up
+    // to the end of the wait. The listener stays open for the page's next request.
+    resetWorld();
+    gConfig.ftpsEnabled = useFtps;
+    putLocalFiles("saved");
+    armFtpAutoBackup();
+    restOfLoopPass();
+    CHECK(gPendingFtpBackup && gWebServer.listening && gWebServer.ends == 0 && server.ctrlConnects == 0);
+    hostPass(FTP_AUTO_BACKUP_DELAY_MS - 1);
+    restOfLoopPass();
+    CHECK(gPendingFtpBackup && gWebServer.listening && gWebServer.ends == 0 && server.ctrlConnects == 0);
+    // At the end of the wait it runs, with the listener closed for its time, and once.
+    hostPass(1);
+    restOfLoopPass();
+    CHECK(!gPendingFtpBackup && server.ctrlConnects == 1);
+    CHECK(gWebServer.ends == 1 && gWebServer.begins == 1);
+    checkBackupOnServer("saved", false);
+    CHECK(partFilesOnServer() == 0 && !anyStorOntoAName());
+    CHECK(Serial.printed.find("FTP auto-backup failed") == std::string::npos);
+    CHECK(!hostDog.bitten);
+    checkNoJobLeft();
+    hostPass(FTP_AUTO_BACKUP_DELAY_MS);
+    restOfLoopPass();
+    CHECK(server.ctrlConnects == 1 && gWebServer.ends == 1);
+
+    // Saves in a row: each starts the wait again, and they give one backup, of the last.
+    resetWorld();
+    gConfig.ftpsEnabled = useFtps;
+    putLocalFiles("first");
+    armFtpAutoBackup();
+    hostPass(FTP_AUTO_BACKUP_DELAY_MS - 100);
+    restOfLoopPass();
+    putLocalFiles("second");
+    armFtpAutoBackup();
+    hostPass(200);  // past the end of the first save's wait
+    restOfLoopPass();
+    CHECK(gPendingFtpBackup && gWebServer.ends == 0 && server.ctrlConnects == 0);
+    hostPass(FTP_AUTO_BACKUP_DELAY_MS - 201);
+    restOfLoopPass();
+    CHECK(gPendingFtpBackup && gWebServer.ends == 0 && server.ctrlConnects == 0);
+    hostPass(1);
+    restOfLoopPass();
+    CHECK(!gPendingFtpBackup && server.ctrlConnects == 1 && gWebServer.ends == 1);
+    checkBackupOnServer("second", false);
+    checkNoJobLeft();
+
+    // Backup Now in the wait (/api/ftp-backup runs performFtpBackupDetailed()): the files are
+    // sent by it, and not once more when the wait is over.
+    resetWorld();
+    gConfig.ftpsEnabled = useFtps;
+    putLocalFiles("saved");
+    armFtpAutoBackup();
+    hostPass(500);
+    restOfLoopPass();
+    result = performFtpBackupDetailed();
+    CHECK(result.success && result.filesProcessed == kBackupFileCount && result.filesFailed == 0);
+    CHECK(!gPendingFtpBackup && server.ctrlConnects == 1);
+    checkBackupOnServer("saved", false);
+    hostPass(FTP_AUTO_BACKUP_DELAY_MS);
+    restOfLoopPass();
+    CHECK(server.ctrlConnects == 1 && gWebServer.ends == 1 && gWebServer.begins == 1);
+    checkNoJobLeft();
+
+    // A host that does not answer: the backup fails once, says so on the serial line, and is
+    // not tried again at the next pass.
+    resetWorld();
+    gConfig.ftpsEnabled = useFtps;
+    putLocalFiles("saved");
+    server.reachable = false;
+    armFtpAutoBackup();
+    hostPass(FTP_AUTO_BACKUP_DELAY_MS);
+    restOfLoopPass();
+    const int connects = server.ctrlConnects;
+    CHECK(!gPendingFtpBackup && connects >= 1);
+    CHECK(Serial.printed.find("FTP auto-backup failed: ") != std::string::npos);
+    CHECK(!hostDog.bitten);
+    checkNoJobLeft();
+    hostPass(FTP_AUTO_BACKUP_DELAY_MS);
+    restOfLoopPass();
+    CHECK(server.ctrlConnects == connects);
+
+    // Restore Now in the wait: it takes what the FTP server holds, from before the save, and the
+    // backup that waits sends the restored files back when its wait is over.
+    resetWorld();
+    gConfig.ftpsEnabled = useFtps;
+    std::map<std::string, std::string> older;
+    for (size_t i = 0; i < kBackupFileCount; ++i) {
+      older[kBackupFiles[i].remoteName] = fileText("older", kBackupFiles[i].remoteName);
+    }
+    putBackupOnServer(older);
+    putLocalFiles("saved");
+    armFtpAutoBackup();
+    hostPass(500);
+    restOfLoopPass();
+    result = performFtpRestoreDetailed();
+    CHECK(result.success && result.filesProcessed == kBackupFileCount && result.filesFailed == 0);
+    for (size_t i = 0; i < kBackupFileCount; ++i) {
+      CHECK(localFiles[kBackupFiles[i].localPath] == fileText("older", kBackupFiles[i].remoteName));
+    }
+    CHECK(gPendingFtpBackup && server.ctrlConnects == 1);
+    hostPass(FTP_AUTO_BACKUP_DELAY_MS - 500);
+    restOfLoopPass();
+    CHECK(!gPendingFtpBackup && server.ctrlConnects == 2);
+    checkBackupOnServer("older", false);
+    CHECK(Serial.printed.find("FTP auto-backup failed") == std::string::npos);
+    checkNoJobLeft();
+  }
+
+  // A Backup Now that ends before it sends anything (FTP was turned off) takes the place of the
+  // automatic one as well: that one would end alike.
+  gScenario = "automatic backup, FTP turned off in the wait";
+  resetWorld();
+  putLocalFiles("saved");
+  armFtpAutoBackup();
+  gConfig.ftpEnabled = false;
+  result = performFtpBackupDetailed();
+  CHECK(!result.success && strcmp(result.errorMessage, "FTP disabled") == 0 && !gPendingFtpBackup);
+  hostPass(FTP_AUTO_BACKUP_DELAY_MS);
+  restOfLoopPass();
+  CHECK(server.ctrlConnects == 0 && gWebServer.ends == 0);
+  CHECK(Serial.printed.find("FTP auto-backup failed") == std::string::npos);
+
+  // FTP turned off in the wait by a later save, which asks for nothing: the backup that the
+  // earlier save asked for still runs, and ends at "FTP disabled", once.
+  gScenario = "automatic backup, FTP turned off by a later save";
+  resetWorld();
+  putLocalFiles("saved");
+  armFtpAutoBackup();
+  hostPass(500);
+  restOfLoopPass();
+  gConfig.ftpEnabled = false;
+  hostPass(FTP_AUTO_BACKUP_DELAY_MS - 500);
+  restOfLoopPass();
+  CHECK(!gPendingFtpBackup && server.ctrlConnects == 0);
+  CHECK(Serial.printed.find("FTP auto-backup failed: FTP disabled") != std::string::npos);
+  checkNoJobLeft();
+  const size_t printed = Serial.printed.size();
+  hostPass(FTP_AUTO_BACKUP_DELAY_MS);
+  restOfLoopPass();
+  CHECK(Serial.printed.size() == printed && server.ctrlConnects == 0);
+  gScenario.clear();
+}
+
+// ============================================================================
 // The watchdog's guard and the listener's pause
 // ============================================================================
 static void testGuard() {
@@ -3795,6 +3961,7 @@ int main() {
   testRestore();
   testClientConfigRestore();
   testBackup();
+  testAutoBackupAfterSave();
   testGuard();
 
   if (failures) {
