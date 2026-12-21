@@ -96,7 +96,8 @@ The system consists of three components:
 As of firmware v2.3.1:
 
 - **Relays R1-R4 do not switch.** The client drives them by the wrong pin numbers: a relay command lights a status LED and leaves the relay open. Do not rely on relay control for a shutoff. The fix is in preparation ([pull request 322](https://github.com/SenaxInc/SenaxTankAlarm/pull/322)).
-- **Float switches, Hall RPM sensors and a clear button on the Opta's inputs I1-I8 are not read**, for the same reason. 4-20mA sensors on the A0602, 0-10V sensors on I1-I8 and the SunSaver MPPT are read correctly.
+- **Float switches, Hall RPM sensors and a clear button on the Opta's inputs I1-I8 are not read**, for the same reason. 4-20mA sensors on the A0602 and the SunSaver MPPT over RS-485 are read correctly.
+- **0-10V sensors on I1-I8 read about 8% too low, and the Voltage Divider setting for the battery reads far too low.** The firmware takes the inputs' full scale as 10.0V (it is 10.9V) and does not count their own 8.9 kΩ to minus. Read the battery through the SunSaver, and leave the divider setting off.
 - **The server and the viewer are updated over USB only.** The **Install Update** button and the automatic update policies on the server's settings page cannot install a release.
 - **HTTP only.** Neither the server nor the viewer speaks HTTPS: keep them on a trusted local network.
 
