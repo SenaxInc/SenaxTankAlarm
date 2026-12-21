@@ -1,0 +1,448 @@
+// TankAlarm_PanelWeather.h - what the weather forecast said for a solar site, for the text of its
+// solar panel alarm.
+//
+// Needs ArduinoJson, TankAlarm_PanelDay.h and NwsHttp.h, and nothing of Arduino or mbed, so
+// tests/host/panel_weather compiles this exact file with a PC compiler.
+//
+// A panel under snow and a panel that failed look the same from the client: no sun. The text of
+// the alarm used to name both, also on a cloudy day with no snow about (issue 360). Now it names
+// snow only where the National Weather Service forecast some for the site.
+//
+// The service's forecast for a place (api.weather.gov, /gridpoints/{office}/{x},{y}) runs from
+// about six hours before it was made to a week ahead. An alarm tells of the 26 hours before it, or
+// of days when it is repeated, which that forecast no longer has. So the server asks for each solar
+// site's forecast a few times a day (servicePanelWeather() in the sketch) and keeps what it said,
+// period by period, in a short record (takeForecast()). An alarm is judged by the record alone
+// (weatherOf()): it waits for no network, and where the record says nothing, neither does the text.
+//
+// The record is a line of text, in memory as in the file of the clients' metadata: the number of
+// its first period, a colon, and two characters for each period. Periods are the six hours from
+// 00:00, 06:00, 12:00 and 18:00 UTC, by which the service gives its snow, numbered from 1970.
+//   - The first character is the snow: '.' for none, '0' for a trace, and '1' to '9', 'A' to 'Z'
+//     and 'a' to 'z' for 1 to 61 tenths of an inch.
+//   - The second is the sky by day and the air: 'A' to 'Z' for a cloud cover of 0 to 100% in steps
+//     of 4%, in lower case where the period was warm (WARM_C). A period without daylight has '0',
+//     or '1' where it was warm.
+//   - '-' in either place is not known.
+
+#ifndef TANKALARM_PANEL_WEATHER_H
+#define TANKALARM_PANEL_WEATHER_H
+
+#include <ArduinoJson.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "NwsHttp.h"             // the service's dates
+#include <TankAlarm_PanelDay.h>  // AlertWeather
+
+namespace panelweather {
+
+static const uint32_t PERIOD_SEC = 6UL * 3600UL;
+static const uint8_t PERIOD_HOURS = 6;
+static const int PERIODS_BACK = 28;  // a week: what alarms that repeat every day are judged by
+static const int PERIODS_KEPT = 36;  // and two days ahead, for a server that cannot ask for a while
+// The number of the first period (six digits from 2038 on), the colon, the periods and the NUL.
+static const size_t RECORD_SIZE = 6 + 1 + 2 * PERIODS_KEPT + 1;
+
+// Snow does not fall and stay in air of WARM_C (39 F) or more, and THAW_PERIODS of it, a day, are
+// taken to clear a panel. Both are rules of thumb: the text says where to look, not what is there.
+static const float WARM_C = 4.0f;
+static const int THAW_PERIODS = 4;
+
+static const char NOT_KNOWN = '-';
+static const char NO_SNOW = '.';
+
+// ---- The record's characters ----
+
+inline char snowMark(float mm) {
+  if (!(mm > 0.0f)) {
+    return NO_SNOW;
+  }
+  const float tenths = mm / 2.54f + 0.5f;  // rounded
+  const int n = tenths < 61.0f ? (int)tenths : 61;
+  return (char)(n < 10 ? '0' + n : (n < 36 ? 'A' + (n - 10) : 'a' + (n - 36)));
+}
+
+// The tenths of an inch that a mark stands for; -1 for no snow, and for what is no mark of snow.
+inline int snowTenths(char mark) {
+  if (mark >= '0' && mark <= '9') {
+    return mark - '0';
+  }
+  if (mark >= 'A' && mark <= 'Z') {
+    return mark - 'A' + 10;
+  }
+  return mark >= 'a' && mark <= 'z' ? mark - 'a' + 36 : -1;
+}
+
+// `cloud` in percent.
+inline char airMark(bool daylight, float cloud, bool warm) {
+  if (!daylight) {
+    return warm ? '1' : '0';
+  }
+  const float percent = cloud > 0.0f ? (cloud < 100.0f ? cloud : 100.0f) : 0.0f;
+  return (char)((warm ? 'a' : 'A') + (int)(percent / 4.0f + 0.5f));
+}
+
+inline bool isWarm(char mark) { return mark == '1' || (mark >= 'a' && mark <= 'z'); }
+
+// The cloud cover that a mark stands for, in percent; -1 for a period without daylight, or not known.
+inline int cloudPercent(char mark) {
+  if (mark >= 'A' && mark <= 'Z') {
+    return 4 * (mark - 'A');
+  }
+  return mark >= 'a' && mark <= 'z' ? 4 * (mark - 'a') : -1;
+}
+
+struct Marks {
+  char snow;
+  char air;
+};
+
+// What a record says of a period; "not known" for one that it does not hold, and from a record
+// that is none.
+inline Marks marksOf(const char *record, uint32_t period) {
+  Marks marks = {NOT_KNOWN, NOT_KNOWN};
+  char *end = nullptr;
+  const unsigned long first = strtoul(record, &end, 10);
+  if (end == record || *end != ':' || period < first) {
+    return marks;
+  }
+  const char *periods = end + 1;
+  const size_t held = strlen(periods) / 2;
+  if (period - first < held) {
+    marks.snow = periods[2 * (period - first)];
+    marks.air = periods[2 * (period - first) + 1];
+  }
+  return marks;
+}
+
+// ---- The service's forecast ----
+
+// The path that asks for a place's cell in the service's grid. The place goes out to a hundredth of a
+// degree, about a kilometre: the cells are 2.5 km wide. It is written as short as it goes, since
+// the service redirects a request for a place in more digits than it takes, and that is not followed.
+// False for no place, and for 0, 0, by which the server marks one that is not known.
+inline bool writePointsPath(float latitude, float longitude, char *out, size_t size) {
+  if (!(latitude >= -90.0f && latitude <= 90.0f && longitude >= -180.0f && longitude <= 180.0f) ||
+      (latitude == 0.0f && longitude == 0.0f)) {
+    return false;
+  }
+  char number[2][12];
+  for (int i = 0; i < 2; ++i) {
+    snprintf(number[i], sizeof(number[i]), "%.2f", (double)(i == 0 ? latitude : longitude));
+    char *end = number[i] + strlen(number[i]);
+    while (end[-1] == '0') {
+      *--end = '\0';
+    }
+    if (end[-1] == '.') {
+      end[-1] = '\0';
+    }
+    if (strcmp(number[i], "-0") == 0) {
+      snprintf(number[i], sizeof(number[i]), "0");
+    }
+  }
+  const int length = snprintf(out, size, "/points/%s,%s", number[0], number[1]);
+  return length > 0 && (size_t)length < size;
+}
+
+inline void pointsFilter(JsonDocument *filter) {
+  filter->clear();
+  (*filter)["properties"]["gridId"] = true;
+  (*filter)["properties"]["gridX"] = true;
+  (*filter)["properties"]["gridY"] = true;
+}
+
+// The cell that the service names: its office, of three letters, and its place in the office's grid.
+inline bool readGrid(JsonVariantConst answer, char (&office)[4], uint16_t *x, uint16_t *y) {
+  JsonVariantConst cell = answer["properties"];
+  const char *name = cell["gridId"] | "";
+  if (strlen(name) != 3 || strspn(name, "ABCDEFGHIJKLMNOPQRSTUVWXYZ") != 3 || !cell["gridX"].is<uint16_t>() ||
+      !cell["gridY"].is<uint16_t>()) {
+    return false;
+  }
+  memcpy(office, name, sizeof(office));
+  *x = cell["gridX"].as<uint16_t>();
+  *y = cell["gridY"].as<uint16_t>();
+  return true;
+}
+
+// The path that asks for a cell's forecast.
+inline bool writeForecastPath(const char *office, uint16_t x, uint16_t y, char *out, size_t size) {
+  const int length = snprintf(out, size, "/gridpoints/%s/%u,%u", office, (unsigned)x, (unsigned)y);
+  return length > 0 && (size_t)length < size;
+}
+
+// A time and how long it lasts, as the service writes them: "2026-12-21T06:00:00+00:00/PT6H",
+// ".../P1DT12H". False for a text that is no such interval, or one of no time or of over 31 days.
+inline bool readInterval(const char *text, uint32_t *start, uint32_t *seconds) {
+  const char *slash = strchr(text, '/');
+  char time[40];
+  double at = 0.0;
+  if (slash == nullptr || (size_t)(slash - text) >= sizeof(time)) {
+    return false;
+  }
+  memcpy(time, text, (size_t)(slash - text));
+  time[slash - text] = '\0';
+  if (!nwsParseIso8601(time, &at) || slash[1] != 'P') {
+    return false;
+  }
+  const uint32_t longest = 31UL * 86400UL;
+  uint32_t lasts = 0;
+  bool clock = false;  // past the "T", in the hours, minutes and seconds
+  for (const char *part = slash + 2; *part != '\0'; ++part) {
+    if (!clock && *part == 'T') {
+      clock = true;
+      ++part;
+    }
+    uint32_t count = 0;
+    const char *digits = part;
+    for (; *part >= '0' && *part <= '9' && count <= longest; ++part) {
+      count = count * 10 + (uint32_t)(*part - '0');
+    }
+    const uint32_t unit = clock ? (*part == 'H' ? 3600UL : (*part == 'M' ? 60UL : (*part == 'S' ? 1UL : 0)))
+                                : (*part == 'D' ? 86400UL : 0);
+    if (part == digits || unit == 0 || count > longest / unit) {
+      return false;
+    }
+    lasts += count * unit;
+  }
+  if (lasts == 0 || lasts > longest) {
+    return false;
+  }
+  *start = (uint32_t)at;
+  *seconds = lasts;
+  return true;
+}
+
+// The parts of the service's answer that are used: about a tenth of its 130 KB.
+inline void forecastFilter(JsonDocument *filter) {
+  filter->clear();
+  (*filter)["properties"]["snowfallAmount"] = true;
+  (*filter)["properties"]["skyCover"] = true;
+  (*filter)["properties"]["temperature"] = true;
+}
+
+// What a forecast says of the periods that a record keeps at a time.
+class Forecast {
+ public:
+  // The record's periods at the time `now`. The place's longitude tells when its day is.
+  Forecast(uint32_t now, float longitude) : first_(now / PERIOD_SEC - PERIODS_BACK), longitude_(longitude) {
+    memset(sums_, 0, sizeof(sums_));
+  }
+
+  // Reads the answer. False when none of its three layers says anything of these periods.
+  bool read(JsonVariantConst answer) {
+    JsonVariantConst layers = answer["properties"];
+    bool any = false;
+    eachValue(layers["snowfallAmount"], ":mm", [&](uint32_t start, uint32_t seconds, float mm) {
+      // Shared among the periods by the time of it in each.
+      for (uint32_t at = start; at < start + seconds;) {
+        uint32_t end = (at / PERIOD_SEC + 1) * PERIOD_SEC;
+        if (end > start + seconds) {
+          end = start + seconds;
+        }
+        if (Sums *sums = sumsAt(at)) {
+          sums->snowMm += mm * (float)(end - at) / (float)seconds;
+          sums->snowSec += end - at;
+          any = true;
+        }
+        at = end;
+      }
+    });
+    eachValue(layers["skyCover"], ":percent", [&](uint32_t start, uint32_t seconds, float percent) {
+      eachHour(start, seconds, [&](uint32_t middle, Sums *sums) {
+        if (isDay(middle)) {
+          sums->cloud += percent;
+          ++sums->cloudHours;
+          any = true;
+        }
+      });
+    });
+    eachValue(layers["temperature"], ":degC", [&](uint32_t start, uint32_t seconds, float degrees) {
+      eachHour(start, seconds, [&](uint32_t, Sums *sums) {
+        sums->air += degrees;
+        ++sums->airHours;
+        sums->warmHours += degrees >= WARM_C ? 1 : 0;
+        any = true;
+      });
+    });
+    return any;
+  }
+
+  uint32_t first() const { return first_; }
+
+  // Puts what the forecast says of a period (counted from first()) into the period's marks. What
+  // it says of a part of a period does not take the place of what one before it said of more: the
+  // service's answer begins in the middle of a day, and only later answers have the end of it.
+  void put(int i, Marks *marks) const {
+    const Sums &sums = sums_[i];
+    if (sums.snowSec >= PERIOD_SEC) {
+      marks->snow = snowMark(sums.snowMm);
+    } else if (sums.warmHours >= PERIOD_HOURS) {
+      marks->snow = NO_SNOW;  // too warm for any, also where the forecast leaves the snow out
+    }
+    if (sums.airHours >= PERIOD_HOURS || (marks->air == NOT_KNOWN && sums.airHours + sums.cloudHours > 0)) {
+      marks->air = airMark(sums.cloudHours > 0, sums.cloudHours > 0 ? sums.cloud / (float)sums.cloudHours : 0.0f,
+                           sums.airHours > 0 && sums.air >= WARM_C * (float)sums.airHours);
+    }
+  }
+
+ private:
+  struct Sums {
+    float snowMm;
+    uint32_t snowSec;     // the time of the period that the snow is known for
+    float cloud;          // percent, over the hours of daylight
+    float air;            // degrees C, over its hours
+    uint16_t cloudHours;
+    uint16_t airHours;
+    uint16_t warmHours;   // of airHours, those of WARM_C or more
+  };
+
+  Sums *sumsAt(uint32_t at) {
+    const uint32_t period = at / PERIOD_SEC;
+    return period >= first_ && period - first_ < (uint32_t)PERIODS_KEPT ? &sums_[period - first_] : nullptr;
+  }
+
+  // From 8 to 16 by the sun, whose noon is four minutes later for each degree to the west.
+  bool isDay(uint32_t at) const {
+    const uint32_t hour = (uint32_t)((int64_t)at + (int32_t)(longitude_ * 240.0f)) % 86400UL / 3600UL;
+    return hour >= 8 && hour < 16;
+  }
+
+  // Calls use(start, seconds, value) for each value of a layer in the unit it is known by. An entry
+  // that cannot be read is passed over, and the time it stood for is then not known.
+  template <typename Use>
+  static void eachValue(JsonVariantConst layer, const char *unit, Use use) {
+    const char *uom = layer["uom"] | "";
+    const size_t length = strlen(uom);
+    if (length < strlen(unit) || strcmp(uom + length - strlen(unit), unit) != 0) {
+      return;
+    }
+    for (JsonVariantConst entry : layer["values"].as<JsonArrayConst>()) {
+      uint32_t start, seconds;
+      if (entry["value"].is<float>() && readInterval(entry["validTime"] | "", &start, &seconds)) {
+        use(start, seconds, entry["value"].as<float>());
+      }
+    }
+  }
+
+  template <typename Use>
+  void eachHour(uint32_t start, uint32_t seconds, Use use) {
+    for (uint32_t middle = start + 1800UL; middle < start + seconds; middle += 3600UL) {
+      if (Sums *sums = sumsAt(middle)) {
+        use(middle, sums);
+      }
+    }
+  }
+
+  uint32_t first_;
+  float longitude_;
+  Sums sums_[PERIODS_KEPT];
+};
+
+// Takes a forecast into a record: its periods are then the forecast's, with what the record said
+// before where the forecast does not say more. `record` holds RECORD_SIZE bytes.
+inline void takeForecast(char *record, const Forecast &forecast) {
+  char before[RECORD_SIZE];
+  snprintf(before, sizeof(before), "%s", record);
+  int length = snprintf(record, RECORD_SIZE, "%lu:", (unsigned long)forecast.first() % 1000000UL);
+  for (int i = 0; i < PERIODS_KEPT; ++i) {
+    Marks marks = marksOf(before, forecast.first() + (uint32_t)i);
+    forecast.put(i, &marks);
+    record[length++] = marks.snow;
+    record[length++] = marks.air;
+  }
+  record[length] = '\0';
+}
+
+// ---- An alarm's weather ----
+
+// The service's words for a sky by day (its directive 10-503), from the cloud cover in percent.
+inline const char *skyWords(int cloud) {
+  return cloud <= 25   ? "sunny"
+         : cloud <= 50 ? "mostly sunny"
+         : cloud <= 69 ? "partly sunny"
+         : cloud <= 87 ? "mostly cloudy"
+                       : "cloudy";
+}
+
+// The days from one period to another: "Dec 19", "Dec 19 to 21", "Dec 31 to Jan 2". A period's day
+// is the one that its middle has at the place, by the sun.
+inline void writeDays(uint32_t firstPeriod, uint32_t lastPeriod, float longitude, char *out, size_t size) {
+  static const char MONTHS[12][4] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun",
+                                     "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
+  const char *month[2];
+  unsigned day[2];
+  for (int i = 0; i < 2; ++i) {
+    const int64_t at = (int64_t)(i == 0 ? firstPeriod : lastPeriod) * PERIOD_SEC + PERIOD_SEC / 2 +
+                       (int32_t)(longitude * 240.0f);
+    int y, m, d;
+    nwsCivilFromDays((int32_t)(at / 86400), &y, &m, &d);
+    month[i] = MONTHS[(unsigned)(m - 1) % 12U];
+    day[i] = (unsigned)d % 32U;
+  }
+  if (month[0] != month[1]) {
+    snprintf(out, size, "%s %u to %s %u", month[0], day[0], month[1], day[1]);
+  } else if (day[0] != day[1]) {
+    snprintf(out, size, "%s %u to %u", month[0], day[0], day[1]);
+  } else {
+    snprintf(out, size, "%s %u", month[0], day[0]);
+  }
+}
+
+// What a record says of an alarm at the time `at` of `hours` without steady sun, for its text.
+//
+// Snow that covers the panel fell after the last steady sun. So the periods from the one of that
+// sun on count, up to the one before the alarm's own: snow of the last few hours is not why there
+// was no sun the day before. Snow with THAW_PERIODS of warm air since is taken to be gone. A tenth
+// of an inch is snow, a trace is not. "No snow" is said only where the record knows every period,
+// the alarm's own among them, and none of them had so much as a trace, or snow that is gone.
+inline void weatherOf(const char *record, uint32_t at, uint32_t hours, float longitude,
+                      panelday::AlertWeather *weather) {
+  memset(weather, 0, sizeof(*weather));  // WEATHER_NOT_KNOWN
+  const uint32_t last = at / PERIOD_SEC;
+  if (hours == 0 || at / 3600UL <= hours) {
+    return;
+  }
+  const uint32_t first = (at - hours * 3600UL) / PERIOD_SEC;
+  bool noSnow = true;
+  int warm = 0;       // warm periods between the one looked at and the alarm's
+  int tenths = 0;     // of the snow that can still be there
+  uint32_t snowFrom = 0;
+  uint32_t snowTo = 0;
+  int cloud = 0;
+  int cloudPeriods = 0;
+  for (uint32_t period = last;; --period) {
+    const Marks marks = marksOf(record, period);
+    const int snow = snowTenths(marks.snow);
+    noSnow = noSnow && marks.snow == NO_SNOW;
+    if (period < last && snow > 0 && warm < THAW_PERIODS) {
+      snowTo = tenths == 0 ? period : snowTo;
+      snowFrom = period;
+      tenths += snow;
+    }
+    warm += period < last && isWarm(marks.air) ? 1 : 0;
+    if (cloudPercent(marks.air) >= 0) {
+      cloud += cloudPercent(marks.air);
+      ++cloudPeriods;
+    }
+    if (period == first) {
+      break;
+    }
+  }
+  if (tenths > 0) {
+    weather->snow = panelday::WEATHER_SNOW;
+    weather->snowTenths = (uint16_t)tenths;
+    writeDays(snowFrom, snowTo, longitude, weather->snowDays, sizeof(weather->snowDays));
+  } else if (noSnow) {
+    weather->snow = panelday::WEATHER_NO_SNOW;
+    weather->sky = cloudPeriods > 0 ? skyWords((cloud + cloudPeriods / 2) / cloudPeriods) : nullptr;
+  }
+}
+
+}  // namespace panelweather
+
+#endif  // TANKALARM_PANEL_WEATHER_H

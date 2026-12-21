@@ -1,0 +1,886 @@
+// Host tests for TankAlarm-112025-Server-BluesOpta/TankAlarm_PanelWeather.h: the forecasts that the
+// server keeps for a solar site, and what of them goes into the text of its solar panel alarm.
+//
+//   make -C tests/host/panel_weather test ARDUINOJSON_DIR=/path/to/ArduinoJson/src    # v7.4.3
+//
+// The service's answers are made up here, in the shape of its own: the layers with their units,
+// snow in six-hour intervals that the forecast's first hour cuts, hours that are alike put together,
+// and other layers around them that are to be passed over. The walk at the end makes up a weather,
+// has it forecast every six hours but for the times that the service cannot be reached, and holds
+// what the record says of an alarm against that weather.
+
+#include <TankAlarm_PanelDay.h>
+
+#include "TankAlarm_PanelWeather.h"
+
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include <string>
+#include <vector>
+
+using namespace panelweather;
+using panelday::AlertWeather;
+
+static unsigned long gChecks = 0;
+static unsigned long gFailures = 0;
+
+#define CHECK(cond)                                          \
+  do {                                                       \
+    ++gChecks;                                               \
+    if (!(cond)) {                                           \
+      ++gFailures;                                           \
+      printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+    }                                                        \
+  } while (0)
+
+#define CHECK_TEXT(got, want)                                                                 \
+  do {                                                                                        \
+    ++gChecks;                                                                                \
+    const std::string g(got), w(want);                                                        \
+    if (g != w) {                                                                             \
+      ++gFailures;                                                                            \
+      printf("FAIL %s:%d: %s\n  got  %s\n  want %s\n", __FILE__, __LINE__, #got, g.c_str(), w.c_str()); \
+    }                                                                                         \
+  } while (0)
+
+static uint32_t utc(const char *text) {
+  double at = 0.0;
+  if (!nwsParseIso8601(text, &at)) {
+    printf("not a time: %s\n", text);
+    exit(2);
+  }
+  return (uint32_t)at;
+}
+
+static std::string iso(uint32_t at) {
+  int y, m, d;
+  nwsCivilFromDays((int32_t)(at / 86400), &y, &m, &d);
+  char out[40];
+  snprintf(out, sizeof(out), "%04d-%02d-%02dT%02u:%02u:%02u+00:00", y, m, d, (unsigned)(at / 3600 % 24),
+           (unsigned)(at / 60 % 60), (unsigned)(at % 60));
+  return out;
+}
+
+// ---- The marks ----
+
+static void testMarks() {
+  CHECK(snowMark(0.0f) == '.' && snowMark(-1.0f) == '.' && snowMark(NAN) == '.');
+  CHECK(snowMark(0.1f) == '0' && snowMark(1.26f) == '0');  // a trace: under half a tenth of an inch
+  CHECK(snowMark(1.28f) == '1' && snowMark(2.54f) == '1');
+  CHECK(snowMark(25.4f) == 'A' && snowMark(101.6f) == 'e');    // 1 in, 4 in
+  CHECK(snowMark(154.9f) == 'z' && snowMark(156.2f) == 'z' && snowMark(1e9f) == 'z' && snowMark(INFINITY) == 'z');
+  for (int tenths = 1; tenths <= 61; ++tenths) {
+    CHECK(snowTenths(snowMark(2.54f * (float)tenths)) == tenths);
+  }
+  CHECK(airMark(true, 0.0f, false) == 'A' && airMark(true, 100.0f, false) == 'Z' && airMark(true, 75.0f, true) == 't');
+  CHECK(airMark(true, -5.0f, false) == 'A' && airMark(true, 250.0f, true) == 'z' && airMark(true, NAN, false) == 'A');
+  CHECK(airMark(false, 80.0f, false) == '0' && airMark(false, 80.0f, true) == '1');
+  for (int cloud = 0; cloud <= 100; ++cloud) {
+    for (int warm = 0; warm < 2; ++warm) {
+      const char mark = airMark(true, (float)cloud, warm != 0);
+      CHECK(abs(cloudPercent(mark) - cloud) <= 2 && isWarm(mark) == (warm != 0));
+    }
+  }
+  // What is no mark says nothing.
+  for (int c = 1; c < 256; ++c) {
+    const char mark = (char)c;
+    const bool letter = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+    const bool digit = c >= '0' && c <= '9';
+    CHECK((snowTenths(mark) >= 0) == (letter || digit));
+    CHECK((cloudPercent(mark) >= 0) == letter);
+    CHECK(isWarm(mark) == (c == '1' || (c >= 'a' && c <= 'z')));
+  }
+}
+
+// ---- Asking for a place ----
+
+static std::string pointsPath(float latitude, float longitude) {
+  char path[40];
+  return writePointsPath(latitude, longitude, path, sizeof(path)) ? path : "none";
+}
+
+static void testPlaces() {
+  CHECK_TEXT(pointsPath(36.1539f, -95.9929f), "/points/36.15,-95.99");
+  CHECK_TEXT(pointsPath(38.8951f, -77.0364f), "/points/38.9,-77.04");  // no zeros at the end
+  CHECK_TEXT(pointsPath(40.0f, -100.001f), "/points/40,-100");
+  CHECK_TEXT(pointsPath(0.001f, -0.001f), "/points/0,0");  // a place by 0, 0, not the mark for none
+  CHECK_TEXT(pointsPath(64.84f, -147.72f), "/points/64.84,-147.72");
+  CHECK_TEXT(pointsPath(-14.33f, -170.7f), "/points/-14.33,-170.7");
+  CHECK_TEXT(pointsPath(90.0f, 180.0f), "/points/90,180");
+  CHECK_TEXT(pointsPath(0.0f, 0.0f), "none");
+  CHECK_TEXT(pointsPath(90.1f, 10.0f), "none");
+  CHECK_TEXT(pointsPath(10.0f, -180.1f), "none");
+  CHECK_TEXT(pointsPath(NAN, 10.0f), "none");
+  CHECK_TEXT(pointsPath(10.0f, INFINITY), "none");
+  char path[21];
+  CHECK(writePointsPath(36.1539f, -95.9929f, path, 21) && !writePointsPath(36.1539f, -95.9929f, path, 20));
+
+  JsonDocument filter, answer;
+  pointsFilter(&filter);
+  const char *points =
+      "{\"@context\":[\"https://geojson.org/geojson-ld/geojson-context.jsonld\",{\"@version\":\"1.1\"}],"
+      "\"id\":\"https://api.weather.gov/points/36.15,-95.99\",\"type\":\"Feature\","
+      "\"geometry\":{\"type\":\"Point\",\"coordinates\":[-95.99,36.15]},"
+      "\"properties\":{\"cwa\":\"TSA\",\"gridId\":\"TSA\",\"gridX\":44,\"gridY\":104,"
+      "\"forecast\":\"https://api.weather.gov/gridpoints/TSA/44,104/forecast\","
+      "\"relativeLocation\":{\"properties\":{\"city\":\"Somewhere\",\"distance\":{\"value\":2300}}}}}";
+  CHECK(deserializeJson(answer, points, DeserializationOption::Filter(filter)) == DeserializationError::Ok);
+  CHECK_TEXT(answer.as<std::string>(), "{\"properties\":{\"gridId\":\"TSA\",\"gridX\":44,\"gridY\":104}}");
+  char office[4] = "";
+  uint16_t x = 0, y = 0;
+  CHECK(readGrid(answer, office, &x, &y) && strcmp(office, "TSA") == 0 && x == 44 && y == 104);
+  char out[40];
+  CHECK(writeForecastPath(office, x, y, out, sizeof(out)));
+  CHECK_TEXT(out, "/gridpoints/TSA/44,104");
+  CHECK(!writeForecastPath(office, x, y, out, 22) && writeForecastPath(office, x, y, out, 23));
+
+  static const char *const kNoCell[] = {
+      "{}", "[]", "null", "{\"properties\":null}", "{\"properties\":{\"gridX\":44,\"gridY\":104}}",
+      "{\"properties\":{\"gridId\":\"TSAX\",\"gridX\":44,\"gridY\":104}}",
+      "{\"properties\":{\"gridId\":\"TS\",\"gridX\":44,\"gridY\":104}}",
+      "{\"properties\":{\"gridId\":\"T/A\",\"gridX\":44,\"gridY\":104}}",
+      "{\"properties\":{\"gridId\":\"tsa\",\"gridX\":44,\"gridY\":104}}",
+      "{\"properties\":{\"gridId\":7,\"gridX\":44,\"gridY\":104}}",
+      "{\"properties\":{\"gridId\":\"TSA\",\"gridX\":\"44\",\"gridY\":104}}",
+      "{\"properties\":{\"gridId\":\"TSA\",\"gridX\":44}}",
+      "{\"properties\":{\"gridId\":\"TSA\",\"gridX\":-1,\"gridY\":104}}",
+      "{\"properties\":{\"gridId\":\"TSA\",\"gridX\":44,\"gridY\":70000}}"};
+  for (const char *text : kNoCell) {
+    strcpy(office, "KEP");
+    x = y = 9;
+    CHECK(deserializeJson(answer, text) == DeserializationError::Ok);
+    CHECK(!readGrid(answer, office, &x, &y) && strcmp(office, "KEP") == 0 && x == 9 && y == 9);
+  }
+}
+
+// ---- Intervals ----
+
+static void testIntervals() {
+  const uint32_t six = utc("2026-12-21T06:00:00Z");
+  struct {
+    const char *text;
+    uint32_t start;
+    uint32_t seconds;
+  } const kGood[] = {
+      {"2026-12-21T06:00:00+00:00/PT6H", six, 6 * 3600},
+      {"2026-12-21T06:00:00Z/PT1H", six, 3600},
+      {"2026-12-21T00:00:00-06:00/PT3H", six, 3 * 3600},
+      {"2026-12-21T06:00:00+00:00/P1DT12H", six, 36 * 3600},
+      {"2026-12-21T06:00:00+00:00/P7DT14H", six, 182 * 3600},
+      {"2026-12-21T06:00:00+00:00/P2D", six, 2 * 86400},
+      {"2026-12-21T06:00:00+00:00/PT90M", six, 5400},
+      {"2026-12-21T06:00:00+00:00/PT1H30M15S", six, 5415},
+      {"2026-12-21T06:00:00+00:00/P31D", six, 31 * 86400},
+      {"2026-12-21T06:00:00+00:00/PT0H1M", six, 60},
+  };
+  for (const auto &good : kGood) {
+    uint32_t start = 1, seconds = 1;
+    CHECK(readInterval(good.text, &start, &seconds) && start == good.start && seconds == good.seconds);
+  }
+  static const char *const kBad[] = {
+      "", "/", "/PT6H", "2026-12-21T06:00:00+00:00", "2026-12-21T06:00:00+00:00/", "2026-12-21T06:00:00+00:00/P",
+      "2026-12-21T06:00:00+00:00/PT", "2026-12-21T06:00:00+00:00/P1DT", "2026-12-21T06:00:00+00:00/T6H",
+      "2026-12-21T06:00:00+00:00/PT6", "2026-12-21T06:00:00+00:00/P6H", "2026-12-21T06:00:00+00:00/PT6D",
+      "2026-12-21T06:00:00+00:00/PTH", "2026-12-21T06:00:00+00:00/P1W", "2026-12-21T06:00:00+00:00/P1M",
+      "2026-12-21T06:00:00+00:00/PT6HT1M", "2026-12-21T06:00:00+00:00/PT-6H", "2026-12-21T06:00:00+00:00/PT6.5H",
+      "2026-12-21T06:00:00+00:00/PT0H", "2026-12-21T06:00:00+00:00/P0D", "2026-12-21T06:00:00+00:00/P31DT1H",
+      "2026-12-21T06:00:00+00:00/P32D", "2026-12-21T06:00:00+00:00/PT4294967297S",
+      "2026-12-21T06:00:00+00:00/PT99999999999999999999H", "2026-12-21/PT6H", "2026-02-30T06:00:00+00:00/PT6H",
+      "2026-12-21T06:00:00+00:00 and some more text before it/PT6H", "PT6H/2026-12-21T06:00:00+00:00",
+      "2026-12-21T06:00:00+00:00/2026-12-21T12:00:00+00:00"};
+  for (const char *bad : kBad) {
+    uint32_t start = 7, seconds = 9;
+    CHECK(!readInterval(bad, &start, &seconds) && start == 7 && seconds == 9);
+  }
+}
+
+// ---- Forecasts ----
+
+// The service's answer, put together layer by layer.
+struct Answer {
+  std::string layers;
+  void add(const char *name, const char *uom, const std::string &values) {
+    layers += std::string(layers.empty() ? "" : ",") + "\"" + name + "\":{";
+    if (uom != nullptr) {
+      layers += std::string("\"uom\":\"") + uom + "\",";
+    }
+    layers += "\"values\":[" + values + "]}";
+  }
+  std::string text() const {
+    return "{\"@context\":[\"https://geojson.org/geojson-ld/geojson-context.jsonld\",{\"wx\":\"https://api.weather.gov/"
+           "ontology#\"}],\"id\":\"https://api.weather.gov/gridpoints/TSA/44,104\",\"type\":\"Feature\",\"geometry\":"
+           "{\"type\":\"Polygon\",\"coordinates\":[[[-95.9,36.1],[-95.9,36.2],[-95.8,36.2]]]},\"properties\":{" +
+           layers + "}}";
+  }
+};
+
+static std::string entry(const std::string &time, const char *value) {
+  return "{\"validTime\":\"" + time + "\",\"value\":" + value + "}";
+}
+
+static std::string entry(uint32_t start, unsigned hours, double value) {
+  char number[40];
+  snprintf(number, sizeof(number), "%.15g", value);
+  char lasts[24];
+  if (hours >= 24 && hours % 24 == 0) {
+    snprintf(lasts, sizeof(lasts), "/P%uD", hours / 24);
+  } else if (hours > 24) {
+    snprintf(lasts, sizeof(lasts), "/P%uDT%uH", hours / 24, hours % 24);
+  } else {
+    snprintf(lasts, sizeof(lasts), "/PT%uH", hours);
+  }
+  return entry(iso(start) + lasts, number);
+}
+
+static std::string join(const std::vector<std::string> &parts) {
+  std::string out;
+  for (const std::string &part : parts) {
+    out += (out.empty() ? "" : ",") + part;
+  }
+  return out;
+}
+
+// Takes an answer into a record, as the server does. False when it says nothing of the time.
+static bool take(std::string *record, const Answer &answer, uint32_t now, float longitude) {
+  JsonDocument filter, doc;
+  forecastFilter(&filter);
+  if (deserializeJson(doc, answer.text(), DeserializationOption::Filter(filter)) != DeserializationError::Ok) {
+    CHECK(false);
+    return false;
+  }
+  Forecast forecast(now, longitude);
+  if (!forecast.read(doc)) {
+    return false;
+  }
+  char room[RECORD_SIZE];
+  snprintf(room, sizeof(room), "%s", record->c_str());
+  takeForecast(room, forecast);
+  *record = room;
+  return true;
+}
+
+// The marks of a period by its first hour, "??" from a record that does not hold it.
+static std::string marksAt(const std::string &record, const char *start) {
+  const uint32_t period = utc(start) / PERIOD_SEC;
+  CHECK(period * PERIOD_SEC == utc(start));
+  const Marks marks = marksOf(record.c_str(), period);
+  return std::string(1, marks.snow) + marks.air;
+}
+
+static const float kWest = -96.0f;  // solar noon at 18:24 UTC
+
+static void testOneForecast() {
+  const uint32_t now = utc("2026-12-21T16:12:00Z");
+  std::string record;
+  Answer answer;
+  answer.add("temperature", "wmoUnit:degC",
+             join({entry(utc("2026-12-21T09:00:00Z"), 15, 3.5), entry(utc("2026-12-22T00:00:00Z"), 12, 4.0),
+                   entry(utc("2026-12-22T12:00:00Z"), 3, 0.0), entry(utc("2026-12-22T15:00:00Z"), 3, 8.0)}));
+  answer.add("weather", nullptr,
+             "{\"validTime\":\"2026-12-21T09:00:00+00:00/PT9H\",\"value\":[{\"coverage\":\"chance\",\"weather\":\"snow\","
+             "\"intensity\":\"light\",\"visibility\":{\"unitCode\":\"wmoUnit:km\",\"value\":null},\"attributes\":[]}]}");
+  answer.add("skyCover", "wmoUnit:percent",
+             join({entry(utc("2026-12-21T09:00:00Z"), 9, 48), entry(utc("2026-12-21T18:00:00Z"), 2, 100),
+                   entry(utc("2026-12-21T20:00:00Z"), 24, 20)}));
+  answer.add("snowfallAmount", "wmoUnit:mm",
+             join({entry(utc("2026-12-21T09:00:00Z"), 3, 5.0), entry(utc("2026-12-21T12:00:00Z"), 6, 0),
+                   entry(utc("2026-12-21T18:00:00Z"), 6, 0.3), entry(utc("2026-12-22T00:00:00Z"), 12, 50.8)}));
+  answer.add("quantitativePrecipitation", "wmoUnit:mm", entry(utc("2026-12-21T09:00:00Z"), 24, 9.0));
+  CHECK(take(&record, answer, now, kWest));
+
+  // The record begins a week before the period that is on, and holds nine days.
+  char first[8];
+  snprintf(first, sizeof(first), "%lu:", (unsigned long)(utc("2026-12-14T12:00:00Z") / PERIOD_SEC));
+  CHECK(record.compare(0, 6, first) == 0 && record.size() == 6 + 2 * PERIODS_KEPT && record.size() < RECORD_SIZE);
+  CHECK_TEXT(marksAt(record, "2026-12-14T12:00:00Z"), "--");
+  CHECK_TEXT(marksAt(record, "2026-12-21T00:00:00Z"), "--");
+  // Three hours of the period before: too little for its snow, while its air was not known at all.
+  CHECK_TEXT(marksAt(record, "2026-12-21T06:00:00Z"), "-0");
+  // Daylight here is 14:24 to 22:24 UTC by the sun: the hours from 14:00 to 22:00 by their middles.
+  CHECK_TEXT(marksAt(record, "2026-12-21T12:00:00Z"), ".M");  // 48%
+  CHECK_TEXT(marksAt(record, "2026-12-21T18:00:00Z"), "0P");  // two hours of 100 and two of 20: 60%
+  CHECK(cloudPercent('M') == 48 && cloudPercent('P') == 60);
+  CHECK_TEXT(marksAt(record, "2026-12-22T00:00:00Z"), "A1");  // 2 in over two periods: 1 in in each
+  CHECK_TEXT(marksAt(record, "2026-12-22T06:00:00Z"), "A1");
+  CHECK_TEXT(marksAt(record, "2026-12-22T12:00:00Z"), "-f");  // no snow told; 20%; 4 C over its hours is warm
+  CHECK_TEXT(marksAt(record, "2026-12-22T18:00:00Z"), "-F");  // two hours of its sky, and no air: not warm
+  CHECK_TEXT(marksAt(record, "2026-12-23T00:00:00Z"), "--");
+
+  // The same hours further east or west are another part of the day: in Hawaii 12:00 to 18:00 UTC
+  // is night, and in Maine the day ends at 20:35.
+  std::string hawaii, maine;
+  CHECK(take(&hawaii, answer, now, -157.8f) && take(&maine, answer, now, -68.8f));
+  CHECK_TEXT(marksAt(hawaii, "2026-12-21T12:00:00Z"), ".0");
+  CHECK_TEXT(marksAt(hawaii, "2026-12-21T18:00:00Z"), "0J");  // from 18:31 on: one hour of 100, four of 20: 36%
+  CHECK_TEXT(marksAt(maine, "2026-12-21T12:00:00Z"), ".M");
+  CHECK_TEXT(marksAt(maine, "2026-12-21T18:00:00Z"), "0S");  // two hours of 100 and one of 20: 73%
+}
+
+static void testWhatIsPassedOver() {
+  const uint32_t now = utc("2026-12-21T16:12:00Z");
+  const uint32_t noon = utc("2026-12-21T12:00:00Z");
+  const std::string empty = "";
+  std::string record = empty;
+  Answer nothing;
+  CHECK(!take(&record, nothing, now, kWest) && record == empty);
+
+  // Units it does not know, layers without values, times long past and far ahead.
+  Answer strange;
+  strange.add("snowfallAmount", "wmoUnit:cm", entry(noon, 6, 3));
+  strange.add("skyCover", nullptr, entry(noon, 6, 50));
+  strange.add("temperature", "wmoUnit:degF", entry(noon, 6, 50));
+  CHECK(!take(&record, strange, now, kWest) && record == empty);
+  Answer bare;
+  bare.add("snowfallAmount", "wmoUnit:mm", "");
+  bare.add("skyCover", "wmoUnit:percent", "");
+  bare.add("temperature", "wmoUnit:degC", "");
+  CHECK(!take(&record, bare, now, kWest) && record == empty);
+  Answer old;
+  old.add("snowfallAmount", "wmoUnit:mm", entry(utc("2026-12-10T12:00:00Z"), 48, 3));
+  old.add("temperature", "wmoUnit:degC", entry(utc("2027-01-10T12:00:00Z"), 48, 3));
+  CHECK(!take(&record, old, now, kWest) && record == empty);
+
+  // An entry that cannot be read leaves its time not known; the others count.
+  Answer holes;
+  holes.add("snowfallAmount", "wmoUnit:mm",
+            join({entry(iso(noon) + "/PT6H", "null"), entry(iso(noon + 21600) + "/PT6H", "\"7\""),
+                  entry(iso(noon + 2 * 21600) + "/6H", "7"), "null", "7", "{}", "{\"value\":3}",
+                  entry(noon + 3 * 21600, 6, 7.62)}));
+  CHECK(take(&record, holes, now, kWest));
+  CHECK_TEXT(marksAt(record, "2026-12-21T12:00:00Z"), "--");
+  CHECK_TEXT(marksAt(record, "2026-12-21T18:00:00Z"), "--");
+  CHECK_TEXT(marksAt(record, "2026-12-22T00:00:00Z"), "--");
+  CHECK_TEXT(marksAt(record, "2026-12-22T06:00:00Z"), "3-");
+
+  // Too warm for snow, by every hour of the period: none, though the forecast leaves the snow out.
+  Answer warm;
+  warm.add("temperature", "wmoUnit:degC",
+           join({entry(noon, 6, 4.0), entry(noon + 21600, 5, 20.0), entry(noon + 39600, 1, 3.9),
+                 entry(noon + 2 * 21600, 5, 25.0)}));
+  record = empty;
+  CHECK(take(&record, warm, now, kWest));
+  CHECK_TEXT(marksAt(record, "2026-12-21T12:00:00Z"), ".1");
+  CHECK_TEXT(marksAt(record, "2026-12-21T18:00:00Z"), "-1");  // one hour colder
+  CHECK_TEXT(marksAt(record, "2026-12-22T00:00:00Z"), "-1");  // one hour not known
+  // But snow that is forecast is snow, however warm.
+  warm.add("snowfallAmount", "wmoUnit:mm", entry(noon, 6, 2.54));
+  CHECK(take(&record, warm, now, kWest));
+  CHECK_TEXT(marksAt(record, "2026-12-21T12:00:00Z"), "11");
+}
+
+// One forecast after another, as the server takes them.
+static void testRecord() {
+  const uint32_t noon = utc("2026-12-21T12:00:00Z");
+  std::string record;
+  Answer first;
+  first.add("snowfallAmount", "wmoUnit:mm", join({entry(noon - 10800, 3, 0), entry(noon, 6, 25.4), entry(noon + 21600, 6, 0),
+                                                  entry(noon + 43200, 36, 12.7)}));
+  first.add("skyCover", "wmoUnit:percent", entry(noon - 10800, 57, 80));
+  first.add("temperature", "wmoUnit:degC", entry(noon - 10800, 57, -3));
+  CHECK(take(&record, first, noon + 3600, kWest));
+  CHECK_TEXT(marksAt(record, "2026-12-21T12:00:00Z"), "AU");
+  CHECK_TEXT(marksAt(record, "2026-12-21T18:00:00Z"), ".U");
+  CHECK_TEXT(marksAt(record, "2026-12-22T12:00:00Z"), "1U");  // half an inch over 36 hours: 0.083 in a period
+
+  // Six hours later: another snow for the evening, and of the noon's period only its last hour,
+  // which changes nothing of it.
+  Answer second;
+  second.add("snowfallAmount", "wmoUnit:mm", join({entry(noon + 18000, 1, 0), entry(noon + 21600, 6, 50.8)}));
+  second.add("skyCover", "wmoUnit:percent", entry(noon + 18000, 7, 40));
+  second.add("temperature", "wmoUnit:degC", entry(noon + 18000, 7, 5));
+  CHECK(take(&record, second, noon + 25200, kWest));
+  CHECK_TEXT(marksAt(record, "2026-12-21T12:00:00Z"), "AU");
+  CHECK_TEXT(marksAt(record, "2026-12-21T18:00:00Z"), "Kk");
+  CHECK_TEXT(marksAt(record, "2026-12-22T12:00:00Z"), "1U");  // not told of now: as it was
+
+  // The same forecast taken again changes nothing.
+  std::string again = record;
+  CHECK(take(&again, second, noon + 25200, kWest));
+  CHECK_TEXT(again, record);
+
+  // With the days the record moves on: a period leaves it a week after it began.
+  Answer later;
+  later.add("temperature", "wmoUnit:degC", entry(noon + 7 * 86400, 6, 0));
+  std::string moved = record;
+  CHECK(take(&moved, later, noon + 7 * 86400 + 21599, kWest));
+  CHECK_TEXT(marksAt(moved, "2026-12-21T12:00:00Z"), "AU");
+  CHECK_TEXT(marksAt(moved, "2026-12-28T12:00:00Z"), "-0");
+  moved = record;
+  CHECK(take(&moved, later, noon + 7 * 86400 + 21600, kWest));
+  CHECK_TEXT(marksAt(moved, "2026-12-21T12:00:00Z"), "--");
+  CHECK_TEXT(marksAt(moved, "2026-12-21T18:00:00Z"), "Kk");
+  // After longer than that nothing of it is left.
+  Answer month;
+  month.add("temperature", "wmoUnit:degC", entry(noon + 30 * 86400, 6, 0));
+  CHECK(take(&moved, month, noon + 30 * 86400, kWest));
+  for (uint32_t period = 0; period < 200; ++period) {
+    CHECK(marksOf(moved.c_str(), noon / PERIOD_SEC + period).snow == '-');
+  }
+  // And a clock that was set back finds what it still can.
+  moved = record;
+  CHECK(take(&moved, first, noon - 86400, kWest));
+  CHECK_TEXT(marksAt(moved, "2026-12-21T12:00:00Z"), "AU");
+
+  // Texts that are no record, or not a whole one, are read as far as they are one.
+  static const char *const kNone[] = {"", ":", ":AU", "x", "82000", "82000;.A", "-1:.A.A.A", " ", "82000:", "82000:."};
+  for (const char *text : kNone) {
+    for (uint32_t period = 81990; period < 82010; ++period) {
+      const Marks marks = marksOf(text, period);
+      CHECK(marks.snow == '-' && marks.air == '-');
+    }
+  }
+  CHECK(marksOf("82000:.A3", 82000).air == 'A' && marksOf("82000:.A3", 82001).snow == '-');
+  char junk[RECORD_SIZE];
+  memset(junk, '9', sizeof(junk) - 1);
+  junk[sizeof(junk) - 1] = '\0';
+  std::string fromJunk = junk;
+  CHECK(take(&fromJunk, first, noon + 3600, kWest));
+  std::string fromNone;
+  CHECK(take(&fromNone, first, noon + 3600, kWest));
+  CHECK_TEXT(fromJunk, fromNone);
+}
+
+// ---- What an alarm's text is told ----
+
+// A record of periods that follow one another from `start`.
+static std::string recordFrom(const char *start, const std::string &marks) {
+  return std::to_string(utc(start) / PERIOD_SEC) + ":" + marks;
+}
+
+static std::string told(const std::string &record, const char *at, unsigned hours, float longitude = kWest) {
+  AlertWeather weather;
+  memset(&weather, 0x55, sizeof(weather));
+  weatherOf(record.c_str(), utc(at), hours, longitude, &weather);
+  if (weather.snow == panelday::WEATHER_NO_SNOW) {
+    CHECK(weather.snowTenths == 0 && weather.snowDays[0] == '\0');
+    return std::string("no snow, ") + (weather.sky != nullptr ? weather.sky : "-");
+  }
+  CHECK(weather.sky == nullptr);
+  if (weather.snow == panelday::WEATHER_SNOW) {
+    return std::to_string(weather.snowTenths) + " on " + weather.snowDays;
+  }
+  CHECK(weather.snow == panelday::WEATHER_NOT_KNOWN && weather.snowTenths == 0 && weather.snowDays[0] == '\0');
+  return "nothing";
+}
+
+static void testAlarms() {
+  // The alarm of issue 360: 26 hours without sun, told on 21 December at 10:12 in Tulsa, so the sun
+  // was last on the panel at 8:12 the day before.
+  static const char kAt[] = "2026-12-21T16:12:00Z";
+  static const char kFrom[] = "2026-12-20T00:00:00Z";  // 18:00 on the 19th there
+  // Its periods from there on:                               19th 20th.......... 21st
+  CHECK_TEXT(told(recordFrom(kFrom, ".0.0.T.T.0.0.T"), kAt, 26), "no snow, mostly cloudy");  // 76%
+  // Snow before the last sun, of the evening of the 19th and the night after it, does not cover it now.
+  CHECK_TEXT(told(recordFrom(kFrom, "A0A0.T.T.0.0.T"), kAt, 26), "no snow, mostly cloudy");
+  // In the period of that sun, and after it, it can.
+  CHECK_TEXT(told(recordFrom(kFrom, ".0.0eT.T.0.0.T"), kAt, 26), "40 on Dec 20");
+  CHECK_TEXT(told(recordFrom(kFrom, ".0.0.T.T.030.T"), kAt, 26), "3 on Dec 21");
+  CHECK_TEXT(told(recordFrom(kFrom, ".0.0.T2T1030.T"), kAt, 26), "6 on Dec 20 to 21");
+  // Not that of the alarm's own hours; but then "no snow" would not be true either.
+  CHECK_TEXT(told(recordFrom(kFrom, ".0.0.T.T.0.0eT"), kAt, 26), "nothing");
+  CHECK_TEXT(told(recordFrom(kFrom, ".0.0.T2T.0.0eT"), kAt, 26), "2 on Dec 20");
+  // Nor is it with a trace.
+  CHECK_TEXT(told(recordFrom(kFrom, ".0.0.T0T.0.0.T"), kAt, 26), "nothing");
+  CHECK_TEXT(told(recordFrom(kFrom, ".0.0.T0T10.0.T"), kAt, 26), "1 on Dec 20");
+  // Nor where a period is not known. Snow in the others is told all the same.
+  CHECK_TEXT(told(recordFrom(kFrom, ".0.0.T--.0.0.T"), kAt, 26), "nothing");
+  CHECK_TEXT(told(recordFrom(kFrom, ".0.0.T.T.0.0"), kAt, 26), "nothing");
+  CHECK_TEXT(told(recordFrom(kFrom, ".0--.T.T.0.0.T"), kAt, 26), "no snow, mostly cloudy");
+  CHECK_TEXT(told(recordFrom(kFrom, ".0.05T--.0.0--"), kAt, 26), "5 on Dec 20");
+  CHECK_TEXT(told("", kAt, 26), "nothing");
+  // The snow is known and the sky is not.
+  CHECK_TEXT(told(recordFrom(kFrom, ".0.0.-.-.0.0.-"), kAt, 26), "no snow, -");
+  CHECK_TEXT(told(recordFrom(kFrom, ".0.0.0.0.0.0.0"), kAt, 26), "no snow, -");
+
+  // The skies, by the mean of the days' cloud.
+  static const struct {
+    const char *marks;
+    const char *sky;
+  } kSkies[] = {{".A.A.0.0.A", "sunny"},          {".G.G.0.0.G", "sunny"},          {".H.G.0.0.G", "sunny"},
+                {".H.H.0.0.H", "mostly sunny"},   {".M.M.0.0.M", "mostly sunny"},   {".N.N.0.0.N", "partly sunny"},
+                {".R.R.0.0.R", "partly sunny"},   {".S.S.0.0.S", "mostly cloudy"},  {".V.V.0.0.V", "mostly cloudy"},
+                {".W.W.0.0.W", "cloudy"},         {".Z.Z.0.0.Z", "cloudy"},         {".A.Z.0.0.0", "mostly sunny"},
+                {".z.z.1.1.z", "cloudy"},         {".-.Z.0.0.A", "mostly sunny"}};
+  for (const auto &sky : kSkies) {
+    CHECK_TEXT(told(recordFrom("2026-12-20T12:00:00Z", sky.marks), kAt, 26), std::string("no snow, ") + sky.sky);
+  }
+
+  // An alarm that is told again each day looks back to the same sun.
+  const std::string week = recordFrom("2026-12-14T12:00:00Z",
+                                      // 14th   15th     16th     17th     18th     19th     20th     21st
+                                      ".A.A.0.0.A.A.0.0.A.AA0.0.A.A.0.0.A.A.0.0.A.A.0.0.A.A.0.0.A");
+  CHECK_TEXT(told(week, kAt, 26), "no snow, sunny");
+  CHECK_TEXT(told(week, kAt, 106), "no snow, sunny");  // from 06:12 UTC on the 17th
+  CHECK_TEXT(told(week, kAt, 107), "10 on Dec 16");    // from 05:12, in the snow's period: the evening of the 16th
+  CHECK_TEXT(told(week, kAt, 122), "10 on Dec 16");
+  CHECK_TEXT(told(week, kAt, 173), "10 on Dec 16");    // from before the record: its snow is told all the same
+  CHECK_TEXT(told(recordFrom("2026-12-14T12:00:00Z", std::string(58, '.')), kAt, 172), "no snow, -");
+  CHECK_TEXT(told(recordFrom("2026-12-14T12:00:00Z", std::string(58, '.')), kAt, 173), "nothing");
+  CHECK_TEXT(told(recordFrom("2026-12-14T18:00:00Z", ".A"), kAt, 65535), "nothing");
+  // And tells of none that a day of warm air has cleared: after four warm periods, not after three.
+  const std::string thaw3 = recordFrom("2026-12-18T12:00:00Z", ".A.AA0.0.a.a.1.0.A.A.0.0.A");
+  CHECK_TEXT(told(thaw3, kAt, 74), "10 on Dec 18");
+  const std::string thaw4 = recordFrom("2026-12-18T12:00:00Z", ".A.AA0.0.a.a.1.0.A.a.0.0.A");
+  CHECK_TEXT(told(thaw4, kAt, 74), "nothing");
+  CHECK_TEXT(told(thaw4, kAt, 50), "no snow, sunny");  // which is not snow of the time since the sun
+  // The warmth of the alarm's own hours, and of the snow's, does not count for it.
+  CHECK_TEXT(told(recordFrom("2026-12-18T12:00:00Z", ".A.AA1.0.a.a.1.0.A.A.0.0.a"), kAt, 74), "10 on Dec 18");
+  // Of two snows the later one can still be there.
+  CHECK_TEXT(told(recordFrom("2026-12-18T12:00:00Z", ".A.AA0.0.a.a.1.150.A.0.0.A"), kAt, 74), "5 on Dec 20");
+
+  // Days by the sun at the place, over the turn of the year.
+  const std::string turn = recordFrom("2026-12-31T18:00:00Z", "5A50.0.A.A50.0.A.A.0.0.A");
+  CHECK_TEXT(told(turn, "2027-01-03T16:12:00Z", 71), "15 on Dec 31 to Jan 1");
+  CHECK_TEXT(told(turn, "2027-01-03T16:12:00Z", 71, 0.0f), "15 on Dec 31 to Jan 2");
+  CHECK_TEXT(told(turn, "2027-01-03T16:12:00Z", 71, 140.0f), "15 on Jan 1 to 2");
+
+  // More than fits a mark adds up over the periods.
+  CHECK_TEXT(told(recordFrom("2026-12-20T12:00:00Z", "zZzZz0z0.Z"), kAt, 26), "244 on Dec 20 to 21");
+
+  // Without a time, or hours, there is nothing to look at.
+  AlertWeather weather;
+  const std::string clear = recordFrom("2026-12-14T12:00:00Z", std::string(58, '.'));
+  for (uint32_t hours : {0u, 26u, 65535u, 4294967295u}) {
+    for (uint32_t at : {0u, 1u, 26u * 3600u, 4294967295u}) {
+      memset(&weather, 0x55, sizeof(weather));
+      if (hours < 100000u || at < 3600u * 27u) {
+        weatherOf(clear.c_str(), at, hours, kWest, &weather);
+        CHECK(weather.snow == panelday::WEATHER_NOT_KNOWN && weather.sky == nullptr && weather.snowDays[0] == '\0');
+      }
+    }
+  }
+}
+
+// ---- A whole answer, as it comes over the network ----
+
+struct Wire {
+  std::string data;
+  size_t at = 0;
+  uint32_t seed = 1;
+};
+
+// Gives a few bytes at a time, as records of a secure connection come in.
+static int wireRead(void *context, uint8_t *out, size_t size) {
+  Wire *wire = static_cast<Wire *>(context);
+  wire->seed = wire->seed * 1103515245u + 12345u;
+  size_t n = 1 + wire->seed / 65536u % size;
+  if (n > wire->data.size() - wire->at) {
+    n = wire->data.size() - wire->at;
+  }
+  memcpy(out, wire->data.data() + wire->at, n);
+  wire->at += n;
+  return (int)n;
+}
+
+// What ArduinoJson takes at most for a filtered answer.
+struct CountingAllocator : ArduinoJson::Allocator {
+  size_t now = 0;
+  size_t most = 0;
+  void *allocate(size_t size) override {
+    size_t *block = static_cast<size_t *>(malloc(sizeof(size_t) * 2 + size));
+    block[0] = size;
+    now += size;
+    most = now > most ? now : most;
+    return block + 2;
+  }
+  void deallocate(void *pointer) override {
+    if (pointer != nullptr) {
+      size_t *block = static_cast<size_t *>(pointer) - 2;
+      now -= block[0];
+      free(block);
+    }
+  }
+  void *reallocate(void *pointer, size_t size) override {
+    if (pointer == nullptr) {
+      return allocate(size);
+    }
+    size_t *block = static_cast<size_t *>(pointer) - 2;
+    now = now - block[0] + size;
+    most = now > most ? now : most;
+    block = static_cast<size_t *>(realloc(block, sizeof(size_t) * 2 + size));
+    block[0] = size;
+    return block + 2;
+  }
+};
+
+static void testWholeAnswer() {
+  const uint32_t now = utc("2026-12-21T16:12:00Z");
+  const uint32_t start = utc("2026-12-21T09:00:00Z");
+  // The service's own size: some sixty layers, most of them passed over, of an entry for each hour.
+  std::vector<std::string> hourly, sky, snow;
+  for (unsigned hour = 0; hour < 182; ++hour) {
+    hourly.push_back(entry(start + hour * 3600, 1, -5.0 + (double)(hour % 24) / 1.8));
+    sky.push_back(entry(start + hour * 3600, 1, 30 + hour % 60));
+  }
+  for (unsigned period = 0; period < 20; ++period) {
+    snow.push_back(entry(utc("2026-12-21T12:00:00Z") + period * 21600, 6, period == 1 ? 10.16 : 0));
+  }
+  Answer answer;
+  answer.add("dewpoint", "wmoUnit:degC", join(hourly));
+  answer.add("temperature", "wmoUnit:degC", join(hourly));
+  answer.add("maxTemperature", "wmoUnit:degC", join(hourly));
+  answer.add("relativeHumidity", "wmoUnit:percent", join(sky));
+  answer.add("skyCover", "wmoUnit:percent", join(sky));
+  answer.add("windChill", "wmoUnit:degC", join(hourly));
+  answer.add("hazards", nullptr,
+             "{\"validTime\":\"2026-12-21T09:00:00+00:00/P2DT3H\",\"value\":[{\"phenomenon\":\"WW\",\"significance\":\"Y\"}]}");
+  answer.add("snowfallAmount", "wmoUnit:mm", join(snow));
+  for (int i = 0; i < 6; ++i) {
+    answer.add(("windSpeed" + std::to_string(i)).c_str(), "wmoUnit:km_h-1", join(hourly));
+  }
+  const std::string body = answer.text();
+  CHECK(body.size() > 120000);
+
+  std::string direct;
+  CHECK(take(&direct, answer, now, kWest));
+  CHECK_TEXT(marksAt(direct, "2026-12-21T12:00:00Z").substr(0, 1), ".");
+  CHECK_TEXT(marksAt(direct, "2026-12-21T18:00:00Z").substr(0, 1), "4");
+
+  for (int way = 0; way < 3; ++way) {
+    Wire wire;
+    wire.data = "HTTP/1.1 200 OK\r\nServer: nginx\r\nContent-Type: application/geo+json\r\n";
+    if (way == 0) {
+      wire.data += "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
+    } else {
+      wire.data += "Transfer-Encoding: chunked\r\n\r\n";
+      for (size_t i = 0; i < body.size(); i += way == 1 ? 8192 : 701) {
+        const std::string part = body.substr(i, way == 1 ? 8192 : 701);
+        char size[24];
+        snprintf(size, sizeof(size), "%zx\r\n", part.size());
+        wire.data += size + part + "\r\n";
+      }
+      wire.data += "0\r\n\r\n";
+    }
+    const std::string whole = wire.data;
+    CountingAllocator memory;
+    {
+      NwsHttpReader reader;
+      reader.begin(wireRead, &wire, NWS_HTTP_BODY_MAX);
+      CHECK(reader.readHead() && reader.status == 200);
+      JsonDocument filter(&memory), doc(&memory);
+      forecastFilter(&filter);
+      CHECK(nwsParseBody(reader, filter, doc) == DeserializationError::Ok);
+      Forecast forecast(now, kWest);
+      CHECK(forecast.read(doc));
+      char record[RECORD_SIZE] = "";
+      takeForecast(record, forecast);
+      CHECK_TEXT(record, direct);
+    }
+    CHECK(memory.now == 0 && memory.most < 60000);  // on this PC, whose pointers are twice the Opta's
+    // Cut anywhere, it is not taken for a whole one.
+    for (size_t cut = 0; cut + 5 < whole.size(); cut += 9973) {
+      Wire short_;
+      short_.data = whole.substr(0, cut);
+      NwsHttpReader reader;
+      reader.begin(wireRead, &short_, NWS_HTTP_BODY_MAX);
+      JsonDocument filter, doc;
+      forecastFilter(&filter);
+      CHECK(!reader.readHead() || nwsParseBody(reader, filter, doc) != DeserializationError::Ok);
+    }
+  }
+}
+
+// ---- A made-up weather, forecast and looked back on ----
+
+static uint32_t gSeed = 360;
+static unsigned roll(unsigned below) {
+  gSeed = gSeed * 1103515245u + 12345u;
+  return (gSeed >> 16) % below;
+}
+
+struct Weather {
+  uint32_t from;                 // the first period
+  std::vector<double> snowMm;    // by the period
+  std::vector<int> cloud, air;   // by the hour: percent, degrees C
+};
+
+static Weather makeWeather(uint32_t from, int periods) {
+  Weather weather;
+  weather.from = from;
+  int cloud = (int)roll(101), air = (int)roll(20) - 8;
+  const unsigned snowy = 2 + roll(12);
+  for (int p = 0; p < periods; ++p) {
+    const unsigned r = roll(snowy);
+    weather.snowMm.push_back(r == 0 ? (double)(1 + roll(1200)) / 10.0 : (r == 1 && roll(3) == 0 ? 0.4 : 0.0));
+    for (int h = 0; h < 6; ++h) {
+      cloud = roll(4) == 0 ? (int)roll(101) : cloud;
+      air += (int)roll(5) - 2;
+      air = air < -20 ? -20 : (air > 25 ? 25 : air);
+      weather.cloud.push_back(cloud);
+      weather.air.push_back(air);
+    }
+  }
+  return weather;
+}
+
+// The forecast that is made at a time: from six hours before it on, the snow for four days, alike
+// hours put together.
+static Answer forecastOf(const Weather &weather, uint32_t madeAt) {
+  const uint32_t start = madeAt / 3600 * 3600 - 6 * 3600;
+  const uint32_t zero = weather.from * PERIOD_SEC;
+  std::vector<std::string> snow, sky, air;
+  for (uint32_t at = start; at < start + 90 * 3600;) {
+    const uint32_t end = (at / PERIOD_SEC + 1) * PERIOD_SEC;
+    const double mm = weather.snowMm[at / PERIOD_SEC - weather.from];
+    snow.push_back(entry(at, (end - at) / 3600, mm * (double)(end - at) / PERIOD_SEC));
+    at = end;
+  }
+  const std::vector<int> *const hours[2] = {&weather.cloud, &weather.air};
+  std::vector<std::string> *const out[2] = {&sky, &air};
+  for (int layer = 0; layer < 2; ++layer) {
+    for (uint32_t at = start; at < start + 160 * 3600;) {
+      const int value = (*hours[layer])[(at - zero) / 3600];
+      uint32_t end = at + 3600;
+      while (end < start + 160 * 3600 && (*hours[layer])[(end - zero) / 3600] == value) {
+        end += 3600;
+      }
+      out[layer]->push_back(entry(at, (end - at) / 3600, value));
+      at = end;
+    }
+  }
+  Answer answer;
+  answer.add("temperature", "wmoUnit:degC", join(air));
+  answer.add("skyCover", "wmoUnit:percent", join(sky));
+  answer.add("snowfallAmount", "wmoUnit:mm", join(snow));
+  return answer;
+}
+
+// What the text is to be told, from the weather itself and which of its periods were forecast.
+static std::string toBeTold(const Weather &weather, const std::vector<bool> &known, uint32_t at, uint32_t hours,
+                            float longitude) {
+  static const std::string kTenths = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+  const int last = (int)(at / PERIOD_SEC - weather.from);
+  const int first = (int)((at - hours * 3600) / PERIOD_SEC - weather.from);
+  bool clear = true;
+  int tenths = 0, cloud = 0, days = 0, firstSnow = -1, lastSnow = -1;
+  for (int p = first; p <= last; ++p) {
+    if (!known[p]) {
+      clear = false;
+      continue;
+    }
+    const double inches = weather.snowMm[p] / 25.4;
+    int warmSince = 0;
+    for (int later = p + 1; later < last; ++later) {
+      int sum = 0;
+      for (int h = 0; h < 6; ++h) {
+        sum += weather.air[later * 6 + h];
+      }
+      warmSince += known[later] && sum >= 24 ? 1 : 0;
+    }
+    if (weather.snowMm[p] > 0) {
+      clear = false;
+      const int t = (int)fmin(61, floor(inches * 10 + 0.5));
+      if (p < last && t > 0 && warmSince < 4) {
+        tenths += t;
+        firstSnow = firstSnow < 0 ? p : firstSnow;
+        lastSnow = p;
+      }
+    }
+    int sum = 0, count = 0;
+    for (int h = 0; h < 6; ++h) {
+      const double solar = fmod((double)((weather.from + (uint32_t)p) % 4) * 6 + h + 0.5 + longitude / 15.0 + 48.0, 24.0);
+      if (solar >= 8 && solar < 16) {
+        sum += weather.cloud[p * 6 + h];
+        ++count;
+      }
+    }
+    if (count > 0) {
+      cloud += 4 * (int)floor((double)sum / count / 4 + 0.5);
+      ++days;
+    }
+  }
+  if (tenths > 0) {
+    char text[64];
+    int y, m1, d1, m2, d2;
+    static const char *const kMonths[] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun",
+                                          "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
+    const double shift = longitude * 240.0 + 10800.0;
+    nwsCivilFromDays((int32_t)floor(((weather.from + (uint32_t)firstSnow) * 21600.0 + shift) / 86400.0), &y, &m1, &d1);
+    nwsCivilFromDays((int32_t)floor(((weather.from + (uint32_t)lastSnow) * 21600.0 + shift) / 86400.0), &y, &m2, &d2);
+    if (m1 != m2) {
+      snprintf(text, sizeof(text), "%d on %s %d to %s %d", tenths, kMonths[m1 - 1], d1, kMonths[m2 - 1], d2);
+    } else if (d1 != d2) {
+      snprintf(text, sizeof(text), "%d on %s %d to %d", tenths, kMonths[m1 - 1], d1, d2);
+    } else {
+      snprintf(text, sizeof(text), "%d on %s %d", tenths, kMonths[m1 - 1], d1);
+    }
+    return text;
+  }
+  if (!clear) {
+    return "nothing";
+  }
+  if (days == 0) {
+    return "no snow, -";
+  }
+  const int mean = (cloud + days / 2) / days;
+  return std::string("no snow, ") + (mean <= 25   ? "sunny"
+                                     : mean <= 50 ? "mostly sunny"
+                                     : mean <= 69 ? "partly sunny"
+                                     : mean <= 87 ? "mostly cloudy"
+                                                  : "cloudy");
+}
+
+static void testWalk() {
+  static const float kPlaces[] = {-96.0f, -68.8f, -122.4f, -157.8f, -147.7f};
+  unsigned long said[3] = {0, 0, 0};
+  for (int walk = 0; walk < 40; ++walk) {
+    const float longitude = kPlaces[walk % 5];
+    const uint32_t from = utc("2026-12-01T00:00:00Z") / PERIOD_SEC + roll(400);
+    const Weather weather = makeWeather(from, 200);
+    std::vector<bool> known(200, false);
+    std::string record;
+    uint32_t now = (from + 4) * PERIOD_SEC + roll(PERIOD_SEC);
+    uint32_t outageEnds = 0;
+    while (now / PERIOD_SEC < from + 150) {
+      if (now >= outageEnds) {
+        // The forecast at hand was made up to three hours ago. It tells of each period that begins
+        // in it, up to the last that the record keeps.
+        const uint32_t madeAt = now - roll(3 * 3600);
+        CHECK(take(&record, forecastOf(weather, madeAt), now, longitude));
+        const uint32_t begins = madeAt / 3600 * 3600 - 6 * 3600;
+        const int on = (int)(now / PERIOD_SEC - from);
+        for (int p = on - 2; p < on + PERIODS_KEPT - PERIODS_BACK; ++p) {
+          known[p] = known[p] || (from + (uint32_t)p) * PERIOD_SEC >= begins;
+        }
+        if (roll(20) == 0) {
+          outageEnds = now + 3600 + roll(6 * 86400);
+        }
+      }
+      // An alarm at any time of the next hours, of any length that the record can tell of.
+      for (int i = 0; i < 6; ++i) {
+        const uint32_t at = now + roll(6 * 3600);
+        const uint32_t on = at / PERIOD_SEC;
+        const uint32_t hours = 26 + 24 * roll(6);
+        const uint32_t held = now / PERIOD_SEC - PERIODS_BACK;
+        if ((at - hours * 3600) / PERIOD_SEC < held || (at - hours * 3600) / PERIOD_SEC < from ||
+            (now < outageEnds && on - now / PERIOD_SEC > 0)) {
+          continue;
+        }
+        const std::string got = told(record, iso(at).c_str(), hours, longitude);
+        CHECK_TEXT(got, toBeTold(weather, known, at, hours, longitude));
+        ++said[got == "nothing" ? 0 : (got.compare(0, 7, "no snow") == 0 ? 1 : 2)];
+      }
+      now += 6 * 3600 - 300 + roll(600);
+    }
+  }
+  // Each of the three came up often enough to have been tested.
+  CHECK(said[0] > 1000 && said[1] > 1000 && said[2] > 1000);
+}
+
+int main() {
+  testMarks();
+  testPlaces();
+  testIntervals();
+  testOneForecast();
+  testWhatIsPassedOver();
+  testRecord();
+  testAlarms();
+  testWholeAnswer();
+  testWalk();
+
+  printf("panel_weather: %lu checks, %lu failures\n", gChecks, gFailures);
+  return gFailures == 0 ? 0 : 1;
+}
