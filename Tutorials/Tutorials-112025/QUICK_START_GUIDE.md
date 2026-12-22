@@ -161,7 +161,7 @@ A new Client sends a first report right after it starts, so it shows up a few mi
 4. Press **+ Add Alarm** and set the high and low levels in inches. For an alarm by text message, leave **SMS Alerts** ticked.
 5. Press **Save Configuration to Device**. **Download JSON** keeps a copy on your computer.
 
-A Client on grid power looks for a new configuration every 10 minutes. On solar it is once an hour. When it has taken the configuration, it answers, and the "pending" mark on the Server goes away.
+A Client on grid power looks for a new configuration every 10 minutes. On solar it can take up to two hours. When it has taken the configuration, it sends its readings at once: look at the time on its card on the dashboard.
 
 ---
 
@@ -185,7 +185,7 @@ Set **Sample Minutes** back to the value you want when you are done.
 |--------------|---------|
 | The Server prints no address | Cable and link lights. After a USB flash the Ethernet link sometimes needs one restart, which the Server does by itself after about 5 minutes |
 | The Client is in Notehub but not on the dashboard | Is the Server unpaused? Then the events in Notehub: `telemetry.qo` from the Client must be followed by `telemetry.qi` on the Server. If it is not, look at Route #1 |
-| The configuration stays "pending" | Route #2, and the time: up to 10 minutes on grid power, an hour or more on solar |
+| The Client does not take the configuration | Route #2, and the time: up to 10 minutes on grid power, up to two hours on solar |
 | Reading of 0, or a sensor fault | Below 3.6mA the loop is open: sensor polarity, supply on the A0602, the **Sensor Loop Power** setting |
 | No text or email | The routes #4 and #5, and the contact's settings on the **Contacts** page |
 

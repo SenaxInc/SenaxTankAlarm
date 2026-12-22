@@ -796,7 +796,7 @@ When the server pushes config to a client, a version-tracked ACK handshake ensur
 3. Client applies config → sends `config_ack.qo` with `{"c": "dev:...", "st": "applied", "cv": "A3F2B1C0"}` → Route #1 → server `config_ack.qi`
 4. Server matches `cv` against the stored version — if they match, `pendingDispatch` is cleared and retries stop
 
-If the ACK version doesn't match (e.g., the client applied an older config), the server keeps the newer config pending and sends it again, once an hour. After 5 tries it gives up: the **Retry Send to Notecard** button on the Client Configuration page starts over.
+If the ACK version doesn't match (e.g., the client applied an older config), the server keeps the newer config pending and sends it again, once an hour. After 5 tries it gives up. Saving the configuration again starts over.
 
 ### Fleet Architecture
 

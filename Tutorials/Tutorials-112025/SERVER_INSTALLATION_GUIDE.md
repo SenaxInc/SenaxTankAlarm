@@ -165,7 +165,7 @@ The Server is made for a trusted local network.
 | `FAILED - Could not configure Ethernet via DHCP!` | Cable, switch, DHCP server |
 | `WARNING - No network cable connected!` | The Server goes on receiving and alarming through its Notecard. Only the pages are missing |
 | The dashboard stays empty | Is the Server unpaused? Then Route #1 in Notehub, and the Server's device UID in it |
-| A Client's settings stay pending | Route #2 |
+| A Client does not take its new settings | Route #2. See [A configuration does not arrive](TROUBLESHOOTING_GUIDE.md#9-a-configuration-does-not-arrive) |
 | No texts or emails | **Transmission Log**: is the message listed? If so, look at routes #4 and #5 and their logs in Notehub. If not, look at the contact's settings and the alarm's **SMS Alerts** box |
 | You are asked to log in again and again | Someone else logs in with the same PIN: only one login is valid at a time |
 | `Notecard` shown as offline | The module's antennas and supply, its connector to the Opta |

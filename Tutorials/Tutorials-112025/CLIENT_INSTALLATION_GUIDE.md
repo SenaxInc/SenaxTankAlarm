@@ -78,7 +78,7 @@ The Client sends a report right after its start. The Server then lists it in the
 
 **Client Console → New Sites (Unconfigured) → Configure** opens the configuration page for the new Client. (Firmware v2.3.1 or older: **Active Sites**, "Opta Tank Site", **Manage Site**, **Edit Config**.) For a Client that already has a configuration, press **Edit Config** on the dashboard or on its site page. **Load from Cloud** opens the configuration that the Server holds for a Client. **Download JSON** saves it as a file, and **Import JSON** reads one. A file from another Client brings that Client's Device UID with it: enter the right one before you save.
 
-**Save Configuration to Device** stores it on the Server and sends it. The Client picks it up within 10 minutes on grid power, or within two hours on solar, and answers. Until then the Server shows it as pending. If the Client has not answered, the Server tries again every hour, five times in all, and then gives up. **Request Client Sync** asks a Client with a weak signal to look for new notes.
+**Save Configuration to Device** stores it on the Server and sends it. The Client picks it up within 10 minutes on grid power, or within two hours on solar, and confirms it. The **Transmission Log** then shows it as *applied*, and the configuration page says so when you load the Client. (Up to v2.3.1 look for "Config ACK received" on the **Serial Monitor** page.) If the Client has not answered, the Server tries again every hour, five times in all, and then gives up. **Request Client Sync** asks a Client with a weak signal to look for new notes.
 
 ### The Device
 
@@ -232,7 +232,7 @@ You can also read a Client's recent messages from the office: **Server Settings 
 | What you see | Look at |
 |--------------|---------|
 | The Client does not appear | Notehub first: is the device there, and does it send `telemetry.qo`? Then Route #1, and whether the Server is paused |
-| A new configuration stays pending | Route #2, and the time it needs (up to an hour on solar, longer with a low battery) |
+| The Client does not confirm a new configuration | Route #2, and the time it needs (up to two hours on solar, longer with a low battery) |
 | `0` or a fault for a 4-20mA sensor | Loop open or not powered: polarity, the A0602's supply, the **Sensor Loop Power** setting |
 | Level off by a constant amount | **Sensor Mount Height** |
 | Level off by a percentage | **Sensor Range** or **Fluid Type**, then [calibrate](SENSOR_CALIBRATION_GUIDE.md) |
