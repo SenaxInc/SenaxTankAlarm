@@ -6340,7 +6340,7 @@ static float readDigitalSensor(const MonitorConfig &cfg, uint8_t idx) {
  * Returns liquid height in inches.
  */
 static float readAnalogSensor(const MonitorConfig &cfg, uint8_t idx) {
-  // Use explicit bounds check for channel (A0602 has channels 0-7)
+  // Use explicit bounds check for channel (0-7 are the Opta's own inputs I1-I8)
   int channel = (cfg.primaryPin >= 0 && cfg.primaryPin < 8) ? cfg.primaryPin : 0;
 
   // Validate that we have a valid sensor range configured
@@ -6348,12 +6348,12 @@ static float readAnalogSensor(const MonitorConfig &cfg, uint8_t idx) {
     return NAN; // Invalid configuration — fault rather than report a plausible-but-fake 0
   }
 
-  // Read voltage (Opta A0602 analog inputs: 0-10V mapped to 0-4095)
+  // Read voltage (12 bits; 4095 stands for OPTA_ANALOG_FULL_SCALE_VOLTS at the terminal)
   float total = 0.0f;
   const uint8_t samples = 8;
   for (uint8_t s = 0; s < samples; ++s) {
     int raw = analogRead(channel);
-    total += (float)raw / 4095.0f * 10.0f; // Convert to 0-10V
+    total += (float)raw / 4095.0f * OPTA_ANALOG_FULL_SCALE_VOLTS;
     delay(2);
   }
   float voltage = total / samples;

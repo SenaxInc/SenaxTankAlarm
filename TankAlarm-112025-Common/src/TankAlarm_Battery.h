@@ -35,6 +35,8 @@
 #include <stdint.h>
 #include <stdbool.h>
 
+#include "TankAlarm_Config.h"  // the Opta's analog inputs
+
 // ============================================================================
 // Battery Type Definitions
 // ============================================================================
@@ -209,11 +211,16 @@ struct BatteryConfig {
 // Reads actual battery voltage via analog input + external voltage divider.
 //
 // Wiring: Battery+ --> R1 --> Opta Analog Pin --> R2 --> GND
-//   Example: R1=22kΩ, R2=47kΩ → ratio = 47/(22+47) = 0.6812
-//            12V × 0.6812 = 8.17V at pin (within Opta 0-10V ADC range)
-//            Max readable voltage = 10V / 0.6812 = 14.68V
+//   The input's own 8.9kΩ to minus (OPTA_ANALOG_INPUT_KOHM) are in parallel with R2.
+//   Example: R1=22kΩ, R2=47kΩ: 47kΩ and 8.9kΩ in parallel are 7.48kΩ,
+//            so ratio = 7.48/(22+7.48) = 0.2538
+//            12V × 0.2538 = 3.05V at pin, and one count of the ADC is 10mV of battery
+//            Max readable voltage = 10.88V / 0.2538 = 42.9V
+//   The higher the two resistors, the more the result hangs on the input's resistance, which
+//   is a figure of the datasheet. Low ones are more exact: R1=1kΩ, R2=2.2kΩ give a ratio of
+//   0.638 and read up to 17V.
 //
-// The divider draws continuous quiescent current: 12V / (R1+R2) ≈ 0.17mA
+// The divider draws continuous quiescent current: 12V / (22+7.48)kΩ ≈ 0.4mA
 // which is negligible compared to MCU + Notecard draw (~100-200mA).
 
 struct VinMonitorConfig {
@@ -232,7 +239,7 @@ struct VinMonitorConfig {
 #define VIN_MONITOR_DEFAULT_POLL_SEC        300     // 5 minutes
 #define VIN_MONITOR_ADC_RESOLUTION          12      // 12-bit ADC (matches client analogReadResolution)
 #define VIN_MONITOR_ADC_MAX                 4095.0f // 2^12 - 1
-#define VIN_MONITOR_ADC_REF_VOLTAGE         10.0f   // Opta analog inputs: 0-10V range
+#define VIN_MONITOR_ADC_REF_VOLTAGE         OPTA_ANALOG_FULL_SCALE_VOLTS  // at 4095
 
 /**
  * Initialize VinMonitorConfig with defaults.
@@ -248,12 +255,14 @@ inline void initVinMonitorConfig(VinMonitorConfig* config) {
 }
 
 /**
- * Calculate the voltage divider ratio: R2 / (R1 + R2).
+ * Calculate the voltage divider ratio, the share of the battery's voltage at the input:
+ * R / (R1 + R), where R is R2 in parallel with the input's own resistance.
  * Returns 0 if resistors are invalid (prevents division by zero).
  */
 inline float vinDividerRatio(const VinMonitorConfig* config) {
-  if (!config || (config->r1Kohm + config->r2Kohm) <= 0.0f) return 0.0f;
-  return config->r2Kohm / (config->r1Kohm + config->r2Kohm);
+  if (!config || config->r1Kohm < 0.0f || config->r2Kohm <= 0.0f) return 0.0f;
+  const float lower = (config->r2Kohm * OPTA_ANALOG_INPUT_KOHM) / (config->r2Kohm + OPTA_ANALOG_INPUT_KOHM);
+  return lower / (config->r1Kohm + lower);
 }
 
 /**

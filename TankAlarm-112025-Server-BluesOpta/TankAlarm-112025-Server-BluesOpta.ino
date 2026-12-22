@@ -1593,11 +1593,12 @@ static unsigned long gLastVoltageCheckMillis = 0;
 #define VOLTAGE_CHECK_INTERVAL_MS 900000UL  // Check voltage every 15 minutes
 
 // Analog input voltage divider configuration for reading Vin (12V battery)
-// To read 12V+ on an Opta analog input (0-10V range, 12-bit ADC):
+// To read 12V+ on an Opta analog input (0-10V range):
 //   Wire a voltage divider: Vin --> R1 --> A0 --> R2 --> GND
-//   Example: R1=22K, R2=47K gives divider ratio = 47/(22+47) = 0.6812
-//            12V * 0.6812 = 8.17V at A0 (within 0-10V range)
-//   Set VIN_DIVIDER_RATIO = R2 / (R1 + R2)
+//   The input's own 8.9K to GND (OPTA_ANALOG_INPUT_KOHM) are in parallel with R2: R = R2*8.9/(R2+8.9)
+//   Example: R1=22K, R2=47K gives R = 7.48K and a divider ratio = 7.48/(22+7.48) = 0.2538
+//            12V * 0.2538 = 3.05V at A0 (within 0-10V range)
+//   Set VIN_DIVIDER_RATIO = R / (R1 + R)
 //   Set VIN_ANALOG_PIN to the Opta analog pin connected to the divider
 //   Set VIN_ANALOG_ENABLED to true once hardware is wired
 #ifndef VIN_ANALOG_ENABLED
@@ -1605,13 +1606,13 @@ static unsigned long gLastVoltageCheckMillis = 0;
 #endif
 // VIN_ANALOG_PIN is defined earlier (before generateSessionToken) so it is available for preprocessing/macro expansion.
 #ifndef VIN_DIVIDER_RATIO
-#define VIN_DIVIDER_RATIO 0.6812f   // R2/(R1+R2) — default for R1=22K, R2=47K
+#define VIN_DIVIDER_RATIO 0.2538f   // default for R1=22K, R2=47K (see above)
 #endif
 #ifndef VIN_ADC_MAX
-#define VIN_ADC_MAX 65535.0f         // Opta 16-bit ADC (analogReadResolution(16))
+#define VIN_ADC_MAX 4095.0f          // 12 bits, which readAnalogVinVoltage() sets
 #endif
 #ifndef VIN_ADC_REF_VOLTAGE
-#define VIN_ADC_REF_VOLTAGE 10.0f   // Opta analog inputs: 0-10V range
+#define VIN_ADC_REF_VOLTAGE OPTA_ANALOG_FULL_SCALE_VOLTS  // at VIN_ADC_MAX
 #endif
 
 // Email rate limiting
@@ -2858,10 +2859,10 @@ window.validatePowerCombination=function(){
   if(bv===24&&vin){
     const r1=parseFloat(document.getElementById('vinR1').value)||22;
     const r2=parseFloat(document.getElementById('vinR2').value)||47;
-    const maxV=10.0/(r2/(r1+r2));
+    const maxV=OPTA_INPUT_V/dividerRatio(r1,r2);
     if(maxV<27.0){
       const sep=msg?' ':'';
-      msg+=sep+'24V pack with R1='+r1+'k, R2='+r2+'k caps at '+maxV.toFixed(1)+'V. Recommend R1=47k, R2=33k (max ~33V).';
+      msg+=sep+'24V pack with R1='+r1+'k, R2='+r2+'k caps at '+maxV.toFixed(1)+'V. Recommend R1=22k, R2=47k (up to 42.9V).';
     }
   }
   if(msg){w.style.display='block';w.innerHTML=(block?'<strong>Blocked:</strong> ':'<strong>Warning:</strong> ')+msg;w.style.background=block?'#f8d7da':'#fff3cd';w.style.borderColor=block?'#dc3545':'#ffc107';w.style.color=block?'#721c24':'#856404';}else{w.style.display='none';}
@@ -2914,7 +2915,12 @@ window.updatePowerConfigInfo=function(){
   validatePowerCombination();
   /* The note of the battery against the panel's label, which goes by all of the above */
   updateBatterySizingNote();
-};window.updateVinCalc=function(){const r1=parseFloat(document.getElementById('vinR1').value)||22;const r2=parseFloat(document.getElementById('vinR2').value)||47;const ratio=r2/(r1+r2);const maxV=(10.0/ratio).toFixed(1);const bleed=(12/(r1+r2)*1000).toFixed(1);document.getElementById('vinCalcInfo').innerHTML='Divider ratio: '+ratio.toFixed(4)+' — Max readable: '+maxV+'V — Quiescent draw at 12V: ~'+bleed+'µA';};
+};
+/* An Opta input shows its highest reading at 10.88 V, and has 8.9 kOhm to minus itself, which are in
+parallel with R2: as OPTA_ANALOG_FULL_SCALE_VOLTS and vinDividerRatio() have it in the client */
+const OPTA_INPUT_V=10.877,OPTA_INPUT_KOHM=8.9;
+function dividerRatio(r1,r2){const r=r2*OPTA_INPUT_KOHM/(r2+OPTA_INPUT_KOHM);return r/(r1+r);}
+window.updateVinCalc=function(){const r1=parseFloat(document.getElementById('vinR1').value)||22;const r2=parseFloat(document.getElementById('vinR2').value)||47;const ratio=dividerRatio(r1,r2);const maxV=(OPTA_INPUT_V/ratio).toFixed(1);const bleed=(12*(1-ratio)/r1).toFixed(2);document.getElementById('vinCalcInfo').innerHTML='Divider ratio: '+ratio.toFixed(4)+' (with the input\'s own 8.9 kΩ beside R2) — Max readable: '+maxV+'V — Quiescent draw at 12V: ~'+bleed+' mA';validatePowerCombination();};
 /* SOLAR PANEL LABEL, kept in the config as "solarPanel". The server judges the panel's days by the
 rated power times the number of panels (panelday::labelWatts()); the other figures are for people,
 and the client takes no notice of any. The limits are TankAlarm_PanelDay.h's. Figures are rounded
@@ -11117,6 +11123,7 @@ static void scheduleNextDailyEmail() {
 // Read actual input voltage via Opta analog pin with voltage divider
 static float readAnalogVinVoltage() {
 #if VIN_ANALOG_ENABLED
+  analogReadResolution(12);  // VIN_ADC_MAX; the core's default is 10 bits
   // Average 8 samples for stability
   float total = 0.0f;
   const uint8_t samples = 8;

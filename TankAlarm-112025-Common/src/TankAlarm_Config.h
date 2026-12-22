@@ -160,4 +160,22 @@
 #define I2C_ERROR_ALERT_THRESHOLD 50
 #endif
 
+// ============================================================================
+// Opta Inputs I1 to I8 as Analog Inputs
+// ============================================================================
+
+// The voltage at the terminal that the highest reading stands for. The board divides the input
+// by 0.3034 and measures that against 3.3 V (Arduino's own figures for the Opta), so it is
+// 3.3 V / 0.3034 = 10.88 V, not the 10 V that the input is made for. The datasheet gives the
+// inputs an accuracy of 5 %: for a board that was measured, its own figure can be set here.
+#ifndef OPTA_ANALOG_FULL_SCALE_VOLTS
+#define OPTA_ANALOG_FULL_SCALE_VOLTS 10.877f
+#endif
+
+// The resistance of an input to minus in kOhm (datasheet). It matters as soon as a resistor
+// stands in front of the input: it is then in parallel with the lower resistor of a divider.
+#ifndef OPTA_ANALOG_INPUT_KOHM
+#define OPTA_ANALOG_INPUT_KOHM 8.9f
+#endif
+
 #endif // TANKALARM_CONFIG_H
