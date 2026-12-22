@@ -61,7 +61,7 @@ SERVER_FUNCTIONS := isValidPin buildFtpCredentialKey ftpCredentialHexDigit encod
                     loopCurrentIsReading findClientConfigSnapshot cacheClientConfigFromBuffer \
                     findSensorCalibration freeSensorCalibration findOrCreateSensorCalibration \
                     injectCalibrationIntoConfig nextConfigDispatchEpoch dispatchClientConfig \
-                    recalculateCalibration clientConfigHasCalibration \
+                    recalculateCalibration clientConfigHasCalibration clientConfigAnswered clientHasTakenConfig \
                     redispatchConfigWithCalibration saveCalibrationEntry readCalibrationData \
                     saveCalibrationData calibrationCanChange handleCalibrationPost \
                     handleCalibrationDelete

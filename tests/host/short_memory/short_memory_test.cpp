@@ -760,6 +760,14 @@ static void restart() {
   gClientConfigCount = (uint8_t)configsFile.size();
 }
 
+// The client in the north answers for the configuration that it was sent last (handleConfigAck()).
+static void clientSays(const char *word) {
+  gClientConfigs[0].pendingDispatch = false;
+  gClientConfigs[0].dispatchAttempts = 0;
+  strlcpy(gClientConfigs[0].lastAckStatus, word, sizeof(gClientConfigs[0].lastAckStatus));
+  configsFile[0] = gClientConfigs[0];
+}
+
 static std::string readingOf(const char *uid, int sensor, float mA, float level) {
   return "{\"pin\":\"4321\",\"clientUid\":\"" + std::string(uid) + "\",\"sensorIndex\":" + std::to_string(sensor) +
          ",\"sensorReading\":" + std::to_string(mA) + ",\"verifiedLevelInches\":" + std::to_string(level) + "}";
@@ -849,6 +857,7 @@ static Calibrated calibratedServer() {
   const JsonDocument sent = json(stored);
   CHECK(fabs(sent["sensors"][0]["calSlope"].as<float>() - 10.0f) < 1e-4f);
   CHECK(fabs(sent["sensors"][0]["calOffset"].as<float>() + 35.0f) < 1e-3f);
+  clientSays("applied");
   return held();
 }
 
@@ -878,7 +887,21 @@ static void testCalibrationReset() {
   startWith(before);
   CHECK_TEXT(reset(body), "200 Calibration reset for sensor 1, removed 2 log entries");
   isReset();
-  // Once more: there is nothing left to tell.
+  // Once more, when the client uses it: there is nothing left to tell.
+  clientSays("applied");
+  CHECK_TEXT(reset(body), "200 Calibration reset for sensor 1");
+  CHECK(configsSent.size() == 1 && !gClientConfigs[0].pendingDispatch);
+  // It refused it, or it never came and the tries are over: it still has the line, and is told again.
+  for (const char *word : {"rejected", ""}) {
+    clientSays(word);
+    configsSent.clear();
+    CHECK_TEXT(reset(body), "200 Calibration reset for sensor 1");
+    isReset();
+  }
+  // Firmware up to 2.3.1 left the answer to the configuration before beside one that still waits.
+  clientSays("applied");
+  gClientConfigs[0].pendingDispatch = true;
+  configsSent.clear();
   CHECK_TEXT(reset(body), "200 Calibration reset for sensor 1");
   isReset();
 
@@ -954,8 +977,11 @@ static void testCalibrationReset() {
             ++nothing;
           }
           CHECK(status == 200 || wasRefused);
+          const bool told = !configsSent.empty();
+          if (told) clientSays("applied");
           if (restarted) restart();
           CHECK(reset(body).substr(0, 4) == "200 ");
+          if (told) gClientConfigs[0].pendingDispatch = true;  // (as isReset() asks for it)
           isReset();
         });
   }

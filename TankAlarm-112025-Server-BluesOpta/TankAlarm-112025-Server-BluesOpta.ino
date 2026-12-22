@@ -25264,6 +25264,14 @@ static bool clientConfigHasCalibration(const char *clientUid, uint8_t sensorInde
   return false;
 }
 
+// Whether the client has said that it uses the configuration that this server holds for it. One
+// that it refused, or that never reached it (dispatchPendingConfigs() gives up after a few tries),
+// leaves it with the one before.
+static bool clientHasTakenConfig(const char *clientUid) {
+  const ClientConfigSnapshot *snap = findClientConfigSnapshot(clientUid);
+  return snap && clientConfigAnswered(*snap) && strcmp(snap->lastAckStatus, "applied") == 0;
+}
+
 // Re-push the client's cached configuration so freshly learned calibration coefficients reach
 // the device (v1.6.15 calibration sync, P1-5), or so that a calibration that was reset leaves it.
 // dispatchClientConfig re-injects the current calibration and bumps the calibration version, so
@@ -26281,8 +26289,10 @@ static void handleCalibrationDelete(EthernetClient &client, const String &body) 
   }
 
   // The client works out its own level, and its alarms, with the line that it was given: its
-  // configuration goes to it once more, without it.
-  if (clientConfigHasCalibration(clientUid, sensorIndex) && !redispatchConfigWithCalibration(clientUid)) {
+  // configuration goes to it once more, without it. Also when it went before and the client has not
+  // said that it uses it: it can still have the line then.
+  if ((clientConfigHasCalibration(clientUid, sensorIndex) || !clientHasTakenConfig(clientUid)) &&
+      !redispatchConfigWithCalibration(clientUid)) {
     respondStatus(client, 500, "Calibration reset, but the client could not be told: its alarms go by the old one. Press Reset again in a minute.");
     return;
   }

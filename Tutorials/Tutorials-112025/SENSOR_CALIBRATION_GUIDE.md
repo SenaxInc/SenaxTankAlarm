@@ -134,7 +134,7 @@ Readings that are already in the history stay as they were calculated.
 
 ## 6. Correct a Mistake
 
-A single reading cannot be deleted. **Reset** in the table deletes **all** readings of that sensor, and you start again. The Client gets its configuration once more, without the old line. If the message is red, the old line is still in use: press **Reset** again after a minute.
+A single reading cannot be deleted. **Reset** in the table deletes **all** readings of that sensor, and you start again. The Client gets its configuration once more, without the old line. If the message is red, the old line is still in use: press **Reset** again after a minute. Do the same when the Transmission Log says that the Client refused this configuration or never got it.
 
 > ℹ️ In firmware up to v2.3.1 the Client is not told of a reset: it goes on using the old line for its alarms. After a **Reset**, open the Client's configuration and press **Save Configuration to Device**. That takes the old line out of the Client.
 
