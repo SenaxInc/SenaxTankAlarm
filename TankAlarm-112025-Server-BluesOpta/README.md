@@ -90,7 +90,7 @@ The pages load without a login, but hold no data. Every address under `/api/` ex
 | `/api/ota/expect`, `/api/dfu/check`, `/api/dfu/enable` | Firmware |
 | `/api/serial-request`, `/api/location`, `/api/refresh` | Ask for a Client's log or position; look for new notes in the Server's Notecard now |
 
-Request bodies are JSON, at most 16 KB (less for most addresses). Example, from a computer on the same network:
+Request bodies are JSON, at most 16 KB (less for most addresses). The Server's own settings go to `/api/server-settings`, or as `server` in a request to `/api/config`. All of them are taken or none: a text that is too long or an address that is none is refused with the reason, and what the request leaves out stays as it is. Example, from a computer on the same network:
 
 ```bash
 # Log in; the session comes as a cookie. This logs out the browser that was logged in before

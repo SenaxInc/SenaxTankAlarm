@@ -26,6 +26,10 @@ class String {
     snprintf(out, sizeof(out), "%.*f", decimals, value);
     text_ = out;
   }
+  // For deserializeJson(), which reads a request's body
+  typedef std::string::const_iterator const_iterator;
+  const_iterator begin() const { return text_.begin(); }
+  const_iterator end() const { return text_.end(); }
   const char *c_str() const { return text_.c_str(); }
   unsigned int length() const { return (unsigned int)text_.length(); }
   void reserve(unsigned int size) { text_.reserve(size); }

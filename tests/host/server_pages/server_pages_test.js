@@ -358,6 +358,31 @@ test('settings: the fingerprint of the host that stands on the page', async () =
   page.close();
 });
 
+test('settings: what is too long is refused by the server, not cut by the page', async () => {
+  // A field with a maxlength takes the first part of a pasted password and says nothing.
+  const long = 'correct horse battery staple, and then some';
+  const why = 'FTP password is too long (max 31 characters)';
+  const page = await openPage('SERVER_SETTINGS_HTML', '/server-settings', {
+    'POST /api/server-settings': (request) => ((request.body.server.ftp.pass || '').length > 31 ? { status: 400, text: why } : { status: 200, text: 'OK' }),
+  });
+  await page.type('#ftpPass', long);
+  await page.type('#ftpsFingerprint', 'ab:'.repeat(31) + 'ab');
+  page.$('#settingsForm').dispatch('submit');
+  await page.run(100);
+  const sent = page.sent('POST', '/api/server-settings').map((r) => r.body.server.ftp);
+  checkEq('the whole password', sent.map((ftp) => ftp.pass), [long]);
+  checkEq('and the whole fingerprint', sent.map((ftp) => ftp.ftpsFingerprint), ['AB:'.repeat(31) + 'AB']);
+  checkEq('what the server says', page.$('#toast').textContent, why);
+  checkEq('it stays on the page', page.$('#ftpPass').value, long);
+  await page.type('#ftpPass', 'short enough');
+  page.$('#settingsForm').dispatch('submit');
+  await page.run(100);
+  checkEq('then it is taken', page.sent('POST', '/api/server-settings').map((r) => r.body.server.ftp.pass).pop(), 'short enough');
+  checkEq('and the field is empty again', page.$('#ftpPass').value, '');
+  checkEq('no script errors', page.errors, []);
+  page.close();
+});
+
 test('settings: the update card of a server that is updated over USB', async () => {
   const status = { currentVersion: '2.3.1', buildDate: 'Dec 20 2026', dfuInProgress: false, canInstall: false, selectedTarget: 'server',
                    selectedTargetStatusText: 'TankAlarm Server v2.4.0 waits in Notehub. Install it over USB', selectedTargetInstallEnabled: false };

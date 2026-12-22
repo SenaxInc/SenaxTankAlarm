@@ -5,6 +5,9 @@
 //     from the stored configurations, and from the sensors of a client without one.
 //   - Server Settings: buildUsbUpdateStatus() and newerFirmwareWaits(), what the update card of a
 //     server that is updated over USB says.
+//     What it does with the settings: handleServerSettingsPost(), and handleConfigPost() with its
+//     "server" part, take all of a request or none of it.
+//   - Phone numbers: samePhoneNumber(), by which a STOP finds its contact.
 //   - Serial Monitor: handleSerialLogsGet() and handleSerialLogsDownload() give the newest lines
 //     of a log, addClientSerialLog() keeps a client's, and findOrCreateClientSerialBuffer() finds
 //     room for one more client.
@@ -91,12 +94,60 @@ static void respondJson(EthernetClient &, const JsonDocument &doc) {
   answer.clear();
   deserializeJson(answer, sent);
 }
+static int status;               // of the last answer in plain text (200 for one in JSON)
+static std::string statusText;
+static void respondJson(EthernetClient &, const String &body) {
+  status = 200;
+  statusText = body.c_str();
+}
+static void respondStatus(EthernetClient &, int code, const char *message) {
+  status = code;
+  statusText = message;
+}
+static void respondStatus(EthernetClient &client, int code, const String &message) {
+  respondStatus(client, code, message.c_str());
+}
 static void beginChunkedCsvDownload(EthernetClient &, const String &name) { download = std::string(name.c_str()) + "\n"; }
 static void sendChunk(EthernetClient &, const char *data, size_t length) { download.append(data, length); }
 static void endChunkedResponse(EthernetClient &) {}
 
 #include <server_pages_common.inc>
 #include <server_pages_blocks.inc>
+
+// What the settings are for, and where they are kept.
+struct SerialPort {
+  template <typename T> void print(T) {}
+  template <typename T> void println(T) {}
+};
+static SerialPort Serial;
+static bool requireValidPin(EthernetClient &, const char *) { return true; }
+static ServerConfig fileConfig;  // the configuration's file
+static bool flashFails = false;
+static bool writeConfigFile(const ServerConfig &cfg) {
+  if (flashFails) return false;
+  fileConfig = cfg;
+  return true;
+}
+static HistorySettings gHistorySettings;
+#define STORE_HISTORY_SETTINGS 1
+static bool historyRead = true;
+static bool storeUsable(uint8_t) { return historyRead; }
+static double gNextViewerSummaryEpoch = 0.0;
+static std::string followUps;  // what the server did next, in the order it did it
+static void saveHistorySettings() { followUps += "history saved; "; }
+static void armFtpAutoBackup() { followUps += "backup; "; }
+static void scheduleNextDailyEmail() { followUps += "daily email; "; }
+static void scheduleNextViewerSummary() { gNextViewerSummaryEpoch = now + 6 * 3600.0; }
+static void publishViewerSummary() { followUps += "viewer summary; "; }
+static void initializeNotecard() { followUps += "notecard; "; }
+enum class ConfigDispatchStatus { Ok, OkWithPurge, PayloadTooLarge, NotecardFailure, StorageUnread, CachedOnly };
+static std::string dispatched;
+static ConfigDispatchStatus dispatchClientConfig(const char *uid, JsonVariantConst) {
+  dispatched += uid;
+  return ConfigDispatchStatus::Ok;
+}
+static bool setServerSettings(EthernetClient &client, JsonObjectConst settings, bool overUnread);
+
 #include <server_pages_lifted.inc>
 #undef strlcpy
 }  // namespace server
@@ -205,6 +256,233 @@ static void testUpdateStatus() {
   hostStrlcpy(gDfuVersion, "99.1.0", sizeof(gDfuVersion));
   notehubReady = false;
   CHECK(!newerFirmwareWaits());
+}
+
+// The settings of a server that has been in use for a while.
+static void setUpServer() {
+  memset(&gConfig, 0, sizeof(gConfig));
+  hostStrlcpy(gConfig.productUid, "com.example:tanks", sizeof(gConfig.productUid));
+  hostStrlcpy(gConfig.ftpHost, "192.168.1.50", sizeof(gConfig.ftpHost));
+  hostStrlcpy(gConfig.ftpUser, "tanks", sizeof(gConfig.ftpUser));
+  hostStrlcpy(gConfig.ftpPass, "secret", sizeof(gConfig.ftpPass));
+  hostStrlcpy(gConfig.ftpPath, "/tankalarm/server", sizeof(gConfig.ftpPath));
+  hostStrlcpy(gConfig.configPin, "4321", sizeof(gConfig.configPin));
+  gConfig.ftpEnabled = gConfig.ftpPassive = gConfig.ftpBackupOnChange = true;
+  gConfig.ftpPort = 21;
+  gConfig.dailyHour = 6;
+  gConfig.smsOnHigh = gConfig.smsOnLow = true;
+  gConfig.smsReminderHours = 6;
+  gConfig.updatePolicy = 1;
+  fileConfig = gConfig;
+  gConfigDirty = gConfigUnread = false;
+  memset(&gHistorySettings, 0, sizeof(gHistorySettings));
+  gHistorySettings.ftpArchiveEnabled = true;
+  historyRead = true;
+  flashFails = false;
+  followUps.clear();
+  dispatched.clear();
+}
+// The answer to a request, by its number and text, and what the server did next.
+static std::string settingsPage(const char *body) {
+  EthernetClient client;
+  followUps.clear();
+  handleServerSettingsPost(client, String(body));
+  return std::to_string(status) + " " + statusText + " | " + followUps;
+}
+static std::string apiConfig(const char *body) {
+  EthernetClient client;
+  followUps.clear();
+  handleConfigPost(client, String(body));
+  return std::to_string(status) + " " + statusText + " | " + followUps;
+}
+// Nothing has changed, in memory or in the file, since setUpServer().
+static bool untouched() {
+  static ServerConfig now, file;
+  now = gConfig;
+  file = fileConfig;
+  const bool same = !gConfigDirty && followUps.empty() && gHistorySettings.ftpArchiveEnabled;
+  setUpServer();
+  return same && memcmp(&now, &gConfig, sizeof(now)) == 0 && memcmp(&file, &gConfig, sizeof(file)) == 0;
+}
+
+static const char kSaved[] = "200 {\"success\":true,\"message\":\"Settings saved\"} | ";
+
+static void testSettingsPage() {
+  setUpServer();
+  // The page's own form, with a few things changed in it.
+  CHECK_TEXT(settingsPage("{\"server\":{\"productUid\":\"com.example:tanks\",\"githubRouteAlias\":\"\",\"serverDownSmsEnabled\":true,"
+                          "\"viewerEnabled\":true,\"viewerNet\":{\"m\":1,\"ip\":\"192.168.1.15\",\"gw\":\"\",\"sn\":\"255.255.255.0\",\"dns\":\"\"},"
+                          "\"updatePolicy\":0,\"checkClientVersionAlerts\":false,\"ftp\":{\"enabled\":true,\"passive\":true,\"ftpsEnabled\":true,"
+                          "\"ftpsTrustMode\":0,\"ftpsFingerprint\":\"\",\"ftpsTlsServerName\":\"nas\",\"backupOnChange\":true,\"restoreOnBoot\":false,"
+                          "\"archiveHistory\":false,\"host\":\"nas.example.com\",\"port\":2121,\"user\":\"tanks\",\"path\":\"/backup\"}}}"),
+             std::string(kSaved) + "backup; viewer summary; history saved; ");
+  CHECK_TEXT(gConfig.ftpHost, "nas.example.com");
+  CHECK_TEXT(gConfig.ftpPass, "secret");  // the page sends a password only when one was typed
+  CHECK_TEXT(gConfig.viewerNetIp, "192.168.1.15");
+  CHECK(gConfig.ftpPort == 2121 && gConfig.ftpsEnabled && gConfig.viewerEnabled && gConfig.viewerNetMode == 1);
+  CHECK(gConfig.serverDownSmsEnabled && !gConfig.checkClientVersionAlerts && gConfig.updatePolicy == 0);
+  CHECK(!gHistorySettings.ftpArchiveEnabled);
+  CHECK(gConfig.smsOnHigh && gConfig.smsReminderHours == 6 && gConfig.dailyHour == 6);  // not in the form
+  CHECK(memcmp(&fileConfig, &gConfig, sizeof(gConfig)) == 0 && !gConfigDirty);
+  CHECK_TEXT(fileConfig.configPin, "4321");
+  // The same form again: the viewer's profile keeps its revision, and nothing is started anew.
+  const double rev = gConfig.viewerNetRev;
+  CHECK(rev == floor(now));
+  now += 1000.5;
+  CHECK_TEXT(settingsPage("{\"viewerNet\":{\"m\":1,\"ip\":\"192.168.1.15\",\"gw\":\"\",\"sn\":\"255.255.255.0\",\"dns\":\"\"}}"),
+             std::string(kSaved) + "backup; ");
+  CHECK(gConfig.viewerNetRev == rev);
+  CHECK_TEXT(settingsPage("{\"viewerNet\":{\"m\":0}}"), std::string(kSaved) + "backup; viewer summary; ");
+  CHECK(gConfig.viewerNetRev == floor(now) && gConfig.viewerNetIp[0] == '\0');
+  now -= 1000.5;
+
+  setUpServer();
+  CHECK_TEXT(settingsPage("{\"dailyHour\":7}"), std::string(kSaved) + "backup; daily email; ");
+  CHECK_TEXT(settingsPage("{\"dailyHour\":7,\"dailyMinute\":0}"), std::string(kSaved) + "backup; ");
+  CHECK_TEXT(settingsPage("{\"ftp\":{\"enabled\":false}}"), kSaved);
+  CHECK_TEXT(settingsPage("{\"productUid\":\"com.example:other\"}"), std::string(kSaved) + "notecard; ");
+  CHECK_TEXT(settingsPage("{\"ftp\":{\"pass\":\"\"}}"), kSaved);
+  CHECK_TEXT(gConfig.ftpPass, "");
+}
+
+static void testSettingsRefused() {
+  // One value that cannot be kept, and none of the request is in use.
+  setUpServer();
+  const std::string longHost(64, 'h'), longUser(32, 'u'), longUid(64, 'p');
+  CHECK_TEXT(settingsPage(("{\"productUid\":\"com.example:other\",\"dailyHour\":9,\"ftp\":{\"archiveHistory\":false,\"host\":\"" + longHost + "\"}}").c_str()),
+             "400 FTP host is too long (max 63 characters) | ");
+  CHECK(untouched());
+  CHECK_TEXT(settingsPage(("{\"smsOnHigh\":false,\"ftp\":{\"enabled\":false,\"user\":\"" + longUser + "\"}}").c_str()),
+             "400 FTP user is too long (max 31 characters) | ");
+  CHECK(untouched());
+  CHECK_TEXT(settingsPage(("{\"productUid\":\"" + longUid + "\"}").c_str()), "400 Product UID is too long (max 63 characters) | ");
+  CHECK(untouched());
+  // As long as there is room.
+  CHECK_TEXT(settingsPage(("{\"productUid\":\"" + longUid.substr(1) + "\"}").c_str()), std::string(kSaved) + "backup; notecard; ");
+  CHECK_TEXT(gConfig.productUid, longUid.substr(1));
+
+  // The viewer's addresses. The first one used to be cut to 192.168.100.100, which is another device.
+  setUpServer();
+  CHECK_TEXT(settingsPage("{\"viewerNet\":{\"m\":1,\"ip\":\"192.168.100.1000\"}}"), "400 Invalid viewer IP address | ");
+  CHECK(untouched());
+  // Good numbers, and one sign more than is kept of an address.
+  CHECK_TEXT(settingsPage("{\"viewerNet\":{\"m\":1,\"ip\":\"192.168.001.0015\"}}"), "400 Invalid viewer IP address | ");
+  CHECK(untouched());
+  CHECK_TEXT(settingsPage("{\"viewerNet\":{\"m\":1,\"ip\":\"192.168.1.15\",\"gw\":\"192.168.1\"}}"), "400 Invalid viewer gateway | ");
+  CHECK(untouched());
+  CHECK_TEXT(settingsPage("{\"viewerNet\":{\"m\":1}}"), "400 Static viewer mode requires an IP address | ");
+  CHECK(untouched());
+
+  // The fingerprint, as the server's page, openssl and a browser give it.
+  const std::string hex = "00112233445566778899AABBCCDDEEFF00112233445566778899AABBCCDDEEFF";
+  std::string colons, spaced;
+  for (size_t i = 0; i < hex.size(); i += 2) {
+    colons += (i ? ":" : "") + hex.substr(i, 2);
+    spaced += (i ? " " : "") + hex.substr(i, 2);
+  }
+  for (char &c : spaced) c = (char)tolower((unsigned char)c);
+  const std::string forms[] = {hex, colons, spaced};
+  for (const std::string &form : forms) {
+    setUpServer();
+    CHECK_TEXT(settingsPage(("{\"ftp\":{\"ftpsFingerprint\":\"" + form + "\"}}").c_str()), std::string(kSaved) + "backup; ");
+    CHECK_TEXT(gConfig.ftpsFingerprint, hex);
+  }
+  setUpServer();
+  const std::string wrong[] = {hex.substr(1), hex + "0", colons.substr(0, 64), "none", "sha256 Fingerprint=" + colons};
+  for (const std::string &form : wrong) {
+    CHECK_TEXT(settingsPage(("{\"ftp\":{\"ftpsFingerprint\":\"" + form + "\"}}").c_str()),
+               "400 The FTPS fingerprint must have 64 hexadecimal digits (0-9, A-F) | ");
+    CHECK(untouched());
+  }
+
+  // The archive switch is kept elsewhere. While that was not read, a request that would turn it is refused.
+  historyRead = false;
+  CHECK(settingsPage("{\"dailyHour\":9,\"ftp\":{\"archiveHistory\":false}}").compare(0, 4, "503 ") == 0);
+  CHECK(untouched());
+  historyRead = false;
+  CHECK_TEXT(settingsPage("{\"dailyHour\":9,\"ftp\":{\"archiveHistory\":true}}"), std::string(kSaved) + "backup; daily email; ");
+
+  CHECK_TEXT(settingsPage("{"), "400 Invalid JSON | ");
+  CHECK_TEXT(settingsPage("[1]"), "400 Missing settings object | ");
+}
+
+static void testSettingKinds() {
+  setUpServer();
+  // What is not there, null or of another kind changes nothing (null used to reach strlcpy()).
+  CHECK(settingsPage("{\"productUid\":null,\"smsPrimary\":null,\"smsOnHigh\":null,\"smsOnLow\":\"no\",\"dailyHour\":\"9\",\"dailyMinute\":null,"
+                     "\"smsReminderHours\":null,\"updatePolicy\":\"2\",\"viewerNet\":null,\"serverFleet\":7,\"ftp\":{\"host\":null,\"port\":null,"
+                     "\"enabled\":null,\"ftpsTrustMode\":null,\"ftpsFingerprint\":null}}") == std::string(kSaved) + "backup; ");
+  followUps.clear();
+  CHECK(untouched());
+  // A number outside its limits: the nearest one (the reminder's hours used to become 0, which
+  // turns the reminders off, and the hour stayed as it came at /api/config).
+  settingsPage("{\"dailyHour\":24,\"dailyMinute\":-1,\"smsReminderHours\":300,\"updatePolicy\":9,\"ftp\":{\"port\":70000,\"ftpsTrustMode\":2}}");
+  CHECK(gConfig.dailyHour == 23 && gConfig.dailyMinute == 0 && gConfig.smsReminderHours == 255);
+  CHECK(gConfig.updatePolicy == UPDATE_POLICY_DISABLED && gConfig.ftpPort == 21 && gConfig.ftpsTrustMode == 0);
+  settingsPage("{\"smsReminderHours\":0,\"smsOnClear\":1,\"smsOnHigh\":0,\"ftp\":{\"port\":65535}}");
+  CHECK(gConfig.smsReminderHours == 0 && gConfig.smsOnClear && !gConfig.smsOnHigh && gConfig.ftpPort == 65535);
+}
+
+static void testApiConfig() {
+  // POST /api/config takes the same settings under "server", few or many.
+  setUpServer();
+  CHECK_TEXT(apiConfig("{\"server\":{\"smsOnClear\":true,\"smsReminderHours\":12,\"ftp\":{\"pass\":\"\"}}}"), "200 OK | backup; ");
+  CHECK(gConfig.smsOnClear && gConfig.smsReminderHours == 12 && !gConfigDirty);
+  CHECK_TEXT(gConfig.ftpPass, "secret");  // an empty one means "as it is" here
+  CHECK(memcmp(&fileConfig, &gConfig, sizeof(gConfig)) == 0);
+  setUpServer();
+  CHECK_TEXT(apiConfig(("{\"server\":{\"smsOnClear\":true,\"dailyEmail\":\"" + std::string(64, 'e') + "\"},"
+                        "\"client\":\"dev:1\",\"config\":{\"site\":\"North\"}}").c_str()),
+             "400 Daily email address is too long (max 63 characters) | ");
+  CHECK(dispatched.empty() && untouched());
+  CHECK_TEXT(apiConfig("{\"server\":{\"smsOnClear\":true},\"client\":\"dev:1\",\"config\":{\"site\":\"North\"}}"), "200 OK | backup; ");
+  CHECK_TEXT(dispatched, "dev:1");
+
+  // A save that fails: told, in use all the same, and loop() saves again (gConfigDirty).
+  setUpServer();
+  flashFails = true;
+  CHECK_TEXT(apiConfig("{\"server\":{\"dailyHour\":9}}"),
+             "500 The settings are in use, but could not be saved. The server tries again every 5 minutes. "
+             "Until then a restart brings the old ones back. | daily email; ");
+  CHECK(gConfigDirty && gConfig.dailyHour == 9 && fileConfig.dailyHour == 6);
+  CHECK(settingsPage("{\"dailyHour\":10}").compare(0, 4, "500 ") == 0);
+  CHECK(gConfigDirty && gConfig.dailyHour == 10);
+  flashFails = false;
+  CHECK_TEXT(settingsPage("{\"dailyHour\":10}"), std::string(kSaved) + "backup; ");
+  CHECK(!gConfigDirty && fileConfig.dailyHour == 10);
+
+  // The stored configuration was not read at the start, and the defaults run. One setting does not
+  // put them in its place, the settings page's whole form does.
+  setUpServer();
+  gConfigUnread = true;
+  hostStrlcpy(gConfig.ftpHost, "", sizeof(gConfig.ftpHost));
+  CHECK_TEXT(apiConfig("{\"server\":{\"smsOnClear\":true}}"),
+             "500 The settings are in use until the next restart, but were not saved: the stored ones could not be read. "
+             "Save them on the Server Settings page to put them in their place. | ");
+  CHECK_TEXT(fileConfig.ftpHost, "192.168.1.50");
+  CHECK(gConfigUnread && gConfig.smsOnClear && !fileConfig.smsOnClear);
+  CHECK_TEXT(settingsPage("{\"smsOnClear\":true,\"ftp\":{\"host\":\"nas\"}}"), std::string(kSaved) + "backup; ");
+  CHECK_TEXT(fileConfig.ftpHost, "nas");
+  CHECK(!gConfigUnread && !gConfigDirty);
+}
+
+// --- Phone numbers ---
+
+static void testPhoneNumbers() {
+  const char *const same[] = {"+15551234567", "15551234567", "5551234567", "(555) 123-4567", "+1 555-123-4567", "1-555-123-4567"};
+  for (const char *a : same) {
+    for (const char *b : same) CHECK(samePhoneNumber(a, b));
+    CHECK(!samePhoneNumber(a, "+15551234568"));
+    CHECK(!samePhoneNumber(a, "+445551234567"));
+    CHECK(!samePhoneNumber(a, "+5551234567"));  // with '+', ten digits are another country's
+    CHECK(!samePhoneNumber(a, "1234567"));
+    CHECK(!samePhoneNumber(a, ""));
+    CHECK(!samePhoneNumber(a, nullptr));
+  }
+  CHECK(samePhoneNumber("+49 151 1234 5678", "+4915112345678"));
+  CHECK(!samePhoneNumber("+4915112345678", "+4915112345679"));
+  // Longer than any number: not compared by their first digits alone.
+  CHECK(!samePhoneNumber("+123456789012345678901234567890", "+123456789012345678901234567891"));
 }
 
 // --- Serial Monitor ---
@@ -337,6 +615,11 @@ int main() {
   testAlarmText();
   testContactChoices();
   testUpdateStatus();
+  testSettingsPage();
+  testSettingsRefused();
+  testSettingKinds();
+  testApiConfig();
+  testPhoneNumbers();
   testServerLog();
   testClientLogs();
   printf("server_pages: %d checks, %d failed\n", checks, failures);

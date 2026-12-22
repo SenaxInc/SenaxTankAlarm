@@ -517,7 +517,13 @@ async function open(sketch, name, options = {}) {
     if (!select.options.some((o) => o.value === String(value))) throw new Error('no option ' + value + ' in ' + target);
     select.value = value; select.dispatch('input'); select.dispatch('change'); await settle();
   };
-  page.type = async (target, text) => { const field = one(target); field.value = text; field.dispatch('input'); field.dispatch('change'); await settle(); };
+  // As a browser does it: what is typed or pasted stops at the field's maxlength, without a word.
+  page.type = async (target, text) => {
+    const field = one(target);
+    const max = field.getAttribute('maxlength');
+    field.value = max === null || max === '' ? text : String(text).slice(0, Number(max));
+    field.dispatch('input'); field.dispatch('change'); await settle();
+  };
   page.tick = async (target, on) => { if (one(target).checked !== !!on) await page.click(target); };
   page.sent = (method, path) => page.requests.filter((r) => r.method === method && r.path === path);
   page.savedText = async (i) => { const file = page.files[i]; return blobs[Number(file.href.slice(5))].text(); };

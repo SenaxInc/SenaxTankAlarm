@@ -1128,9 +1128,9 @@ static bool gConfigDirty = false;
 // The saved configuration is there and could not be read (ensureConfigLoaded()): the defaults run,
 // and saveConfig() does not save them, or anything changed in them since, over it. Not a change
 // that waits in gConfigDirty, not a first PIN, not the contacts page's report time; a PIN change
-// is refused. One place saves all the same: where someone saves the server's settings
-// (handleServerSettingsPost(), through saveConfigOverUnread()), which puts those settings in its
-// place and lifts this.
+// is refused. One place saves all the same: where someone saves the server's settings page
+// (handleServerSettingsPost(), whose settings useServerConfig() saves through
+// saveConfigOverUnread()), which puts those settings in its place and lifts this.
 static bool gConfigUnread = false;
 // An automatic backup that a save asked for, and when the last save that asked for it was made:
 // it runs FTP_AUTO_BACKUP_DELAY_MS after that (armFtpAutoBackup(), runFtpAutoBackupIfDue()).
@@ -2633,7 +2633,7 @@ tbody tr:nth-child(even){background:#fafafa}
 }
 )HTML";
 
-static const char SERVER_SETTINGS_HTML[] PROGMEM = R"HTML(<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Server Settings - TankAlarm</title><link rel="stylesheet" href="/style.css"></head><body data-theme="light"><header><div class="bar"><div class="brand">TankAlarm</div><div class="header-actions"><button class="pause-btn" id="pauseBtn" aria-label="Resume data flow" style="display:none">Unpause</button><a class="pill secondary" href="/">Dashboard</a><a class="pill secondary" href="/client-console">Client Console</a><a class="pill secondary" href="/historical">History</a><a class="pill secondary" href="/contacts">Contacts</a><a class="pill" href="/server-settings">Server Settings</a><button class="pill secondary" onclick="fetch('/api/logout',{method:'POST'}).finally(()=>{localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login'})">Logout</button></div></div></header><main><div class="card"><h2>Server Configuration</h2><form id="settingsForm"><h3>Blues Notehub</h3><div class="form-grid"><label class="field"><span>Product UID <span style="color:var(--danger);">*</span></span><input id="productUidInput" type="text" placeholder="com.company.product:project" required></label><label class="field"><span>GitHub Route Alias</span><input id="githubRouteAliasInput" type="text" placeholder="github-api" maxlength="31"></label></div><p style="color:var(--muted);font-size:0.85rem;margin:-8px 0 16px;">Required. The Product UID from your Blues Notehub project (e.g. com.company.product:project). Changing this requires a device restart to fully apply.</p><h3>Server Event SMS Recipients</h3><p style="color:var(--muted);font-size:0.85rem;margin-bottom:12px;">Contacts who receive SMS for server events only (power loss/restore, OTA problems, stale clients, tests). Field alarm recipients are managed on the <a href="/contacts">Contacts</a> page. If this list is empty, server events fall back to the general SMS alert list.</p><div id="smsRecipientsList" class="recipient-list"><div class="empty-state">No SMS recipients configured.</div></div><div class="actions" style="margin-bottom:16px;"><button type="button" class="secondary" id="addSmsRecipientBtn">+ Add SMS Recipient</button> <button type="button" class="secondary" id="testSmsBtn">Send Test SMS</button> <button type="button" class="secondary" id="testEmailBtn">Send Test Email</button> <a class="pill secondary" href="/email-setup" style="text-decoration:none;">Email Setup Guide</a> <a class="pill secondary" href="/sms-setup" style="text-decoration:none;">SMS Setup Guide</a></div><div class="toggle-group" style="margin-top:-12px;"><label class="toggle"><span>Server down (power loss &gt; 24h)<span class="tooltip-icon" tabindex="0" data-tooltip="Sends an SMS if the server was offline for at least 24 hours before reboot.">?</span></span><input type="checkbox" id="serverDownSmsToggle" checked></label></div><p style="color:var(--muted);font-size:0.85rem;margin:8px 0 16px;">Daily report recipients, send time, and time zone are managed on the <a href="/contacts">Contacts</a> page (master daily report section). <a href="/email-format">Daily Report Editor</a>.</p><h3>Security</h3><div class="actions" style="margin-bottom: 24px;"><button type="button" class="secondary" id="changePinBtn">Change Admin PIN</button><span id="pinBadge" class="pin-chip hidden">PIN SET</span><span id="pinStatus" style="margin-left:12px;font-size:0.9rem;color:var(--muted)"></span></div><h3>FTP Backup & Restore</h3><div class="form-grid"><label class="field"><span>FTP Host</span><input id="ftpHost" type="text" placeholder="192.168.1.50"></label><label class="field"><span>FTP Port</span><input id="ftpPort" type="number" min="1" max="65535" value="21"></label><label class="field"><span>FTP User</span><input id="ftpUser" type="text" placeholder="user" maxlength="31"></label><label class="field"><span>FTP Password <small style="color:var(--muted);font-weight:400;">(leave blank to keep)</small></span><input id="ftpPass" type="password" autocomplete="off" maxlength="31"></label><label class="field"><span>FTP Path</span><input id="ftpPath" type="text" placeholder="/tankalarm/server"></label><label class="field"><span>TLS Server Name (SNI)</span><input id="ftpsTlsServerName" type="text" placeholder="ftp.example.com"></label><label class="field"><span>SHA-256 Fingerprint</span><div style="display:flex;gap:6px;align-items:stretch;"><input id="ftpsFingerprint" type="text" placeholder="64 hex chars" maxlength="64" style="flex:1;min-width:0;"><button type="button" class="secondary" id="ftpsDiscoverFingerprintBtn" style="white-space:nowrap;">Discover</button></div></label><label class="field"><span>FTPS Trust Mode</span><select id="ftpsTrustMode"><option value="0">Fingerprint</option><option value="1" disabled>Imported Certificate (not available)</option></select></label></div><div class="toggle-group"><label class="toggle"><span>Enable FTP</span><input type="checkbox" id="ftpEnabled"></label><label class="toggle"><span>Passive Mode</span><input type="checkbox" id="ftpPassive" checked></label><label class="toggle"><span>Enable FTPS (Explicit TLS)</span><input type="checkbox" id="ftpsEnabled"></label><label class="toggle"><span>Auto-backup on save</span><input type="checkbox" id="ftpBackupOnChange"></label><label class="toggle"><span>Restore on boot</span><input type="checkbox" id="ftpRestoreOnBoot"></label><label class="toggle"><span>Archive history to FTP<span class="tooltip-icon" tabindex="0" data-tooltip="Uploads monthly history archives to the FTP server so the Historical Data page can chart beyond on-device storage.">?</span></span><input type="checkbox" id="ftpArchiveEnabled" checked></label></div><p style="color:var(--muted);font-size:0.85rem;margin-top:8px;">FTPS trusts exactly the certificate whose SHA-256 fingerprint is entered here. When the FTP server gets a new certificate, enter the new fingerprint.</p><div class="actions"><button type="button" id="ftpSaveBtn">Save FTP Settings</button><button type="button" class="secondary" id="ftpTestNow">Test Connection</button><button type="button" id="ftpBackupNow">Backup Now</button><button type="button" class="secondary" id="ftpRestoreNow">Restore Now</button><span id="ftpSaveStatus" style="align-self:center;font-size:0.85rem;color:var(--muted);"></span></div><div id="ftpTestStatus" style="display:none;margin-top:12px;padding:10px 14px;border-radius:6px;font-size:0.85rem;font-family:ui-monospace,Consolas,monospace;white-space:pre-wrap;line-height:1.5;"></div><h3>Viewer Device</h3><p style="color:var(--muted);font-size:0.85rem;margin-bottom:12px;">Enable periodic viewer summary publishing via Notecard. Only enable this if you have a Viewer Opta device set up and connected.</p><div class="toggle-group"><label class="toggle"><span>Enable Viewer Summary<span class="tooltip-icon" tabindex="0" data-tooltip="When enabled, the server publishes sensor summary data to a Viewer Opta device every 6 hours via Notecard.">?</span></span><input type="checkbox" id="viewerEnabled"></label></div><h4 style="margin-bottom:4px;">Viewer Network (pushed over Notehub)</h4><p style="color:var(--muted);font-size:0.85rem;margin-bottom:12px;">Sets the remote viewer's LAN addressing. The profile rides the next viewer summary over cellular and the viewer applies it immediately and after every reboot. On Starlink routers the DHCP pool is 192.168.1.20&ndash;254, so static addresses 192.168.1.2&ndash;19 are safe (the viewer's built-in fallback is 192.168.1.15). Leave fields blank to keep the viewer's own defaults.</p><div class="form-grid"><label class="field"><span>Address Mode</span><select id="viewerNetMode"><option value="0">DHCP (static fallback if no lease)</option><option value="1">Static IP</option></select></label><label class="field"><span>Viewer IP</span><input id="viewerNetIp" type="text" placeholder="192.168.1.15"></label><label class="field"><span>Gateway</span><input id="viewerNetGw" type="text" placeholder="192.168.1.1"></label><label class="field"><span>Subnet Mask</span><input id="viewerNetSn" type="text" placeholder="255.255.255.0"></label><label class="field"><span>DNS Server</span><input id="viewerNetDns" type="text" placeholder="1.1.1.1"></label></div><h3>Update Policy</h3><p style="color:var(--muted);font-size:0.85rem;margin-bottom:12px;">The server is updated over USB: see the <a href="https://github.com/SenaxInc/SenaxTankAlarm/blob/master/Tutorials/Tutorials-112025/FIRMWARE_UPDATE_GUIDE.md" target="_blank" rel="noopener noreferrer">Firmware Update Guide</a>. With the alert on, a banner on the dashboard tells you when a newer version waits for it in Notehub.</p><div class="form-grid"><label class="field" style="min-width:260px;"><span>Update Policy</span><select id="updatePolicy"><option value="0">Disabled</option><option value="1">Alert for DFU update available</option><option value="2" disabled>Alert for GitHub update available (off in this version)</option><option value="3" disabled>Update from GitHub automatically (off in this version)</option><option value="4" disabled>Update from DFU automatically (off in this version)</option></select></label></div><div class="toggle-group" style="margin-top:12px;"><label class="toggle"><span>Alert when connected clients report outdated firmware<span class="tooltip-icon" tabindex="0" data-tooltip="When enabled, a banner appears on the dashboard while a client runs an older firmware version than this server.">?</span></span><input type="checkbox" id="checkClientVersionAlerts" checked></label></div><div class="actions"><button type="submit">Save Settings</button></div></form></div><div class="card"><h2>Tools & System Info</h2><h3>System Status</h3><div class="form-grid"><div class="field"><span>Firmware Version</span><div id="fwVersionDisplay" style="padding:10px 12px;background:var(--chip);border:1px solid var(--card-border)">Loading...</div></div><div class="field"><span>Build Date</span><div id="fwBuildDisplay" style="padding:10px 12px;background:var(--chip);border:1px solid var(--card-border)">Loading...</div></div><div class="field"><span>Notecard Supply (V+ rail)</span><div id="serverVoltageDisplay" style="padding:10px 12px;background:var(--chip);border:1px solid var(--card-border)">Loading...</div></div><div class="field"><span>Server Time</span><div id="serverTimeDisplay" style="padding:10px 12px;background:var(--chip);border:1px solid var(--card-border)">Loading...</div></div></div><h3>Notecard Status</h3><div id="notecardStatusPanel" style="padding:16px;background:var(--chip);border:1px solid var(--card-border);border-radius:var(--radius);margin-bottom:16px;"><div style="display:flex;align-items:center;gap:10px;margin-bottom:8px;"><span id="notecardStatusDot" style="display:inline-block;width:12px;height:12px;border-radius:50%;background:#888;"></span><strong id="notecardStatusLabel">Checking...</strong></div><div class="form-grid" style="margin:0;"><div class="field"><span>Connection</span><div id="ncConnStatus" style="padding:6px 10px;background:var(--bg);border:1px solid var(--card-border);font-size:0.9rem;">--</div></div><div class="field"><span>Product UID</span><div id="ncProductUid" style="padding:6px 10px;background:var(--bg);border:1px solid var(--card-border);font-size:0.9rem;">--</div></div><div class="field"><span>Server UID</span><div id="ncServerUid" style="padding:6px 10px;background:var(--bg);border:1px solid var(--card-border);font-size:0.9rem;">--</div></div><div class="field"><span>Sync Mode</span><div id="ncSyncMode" style="padding:6px 10px;background:var(--bg);border:1px solid var(--card-border);font-size:0.9rem;">--</div></div></div><div class="actions" style="margin-top:12px;"><button type="button" class="secondary" id="ncRefreshBtn">Refresh Notecard Status</button></div></div><h3>Firmware Update</h3><div id="dfuStatus" style="padding:12px;background:var(--chip);border:1px solid var(--card-border);margin-bottom:12px"><span id="dfuStatusText">Checking for updates...</span></div><div class="actions"><button type="button" id="dfuCheckBtn" class="secondary">Check for Update</button><button type="button" id="dfuEnableBtn" style="display:none" disabled>Install Update</button></div><p id="dfuNote" style="color:var(--muted);font-size:0.85rem;margin-top:8px">Looks for a newer version of the server's own firmware. It is installed over USB: see the <a href="https://github.com/SenaxInc/SenaxTankAlarm/blob/master/Tutorials/Tutorials-112025/FIRMWARE_UPDATE_GUIDE.md" target="_blank" rel="noopener noreferrer">Firmware Update Guide</a>. Clients are updated through Notehub.</p><h3>Quick Access</h3><div class="actions"><button type="button" class="secondary" id="pauseBodyBtn">Pause Server</button><a class="pill" href="/serial-monitor">Open Serial Monitor</a><a class="pill" href="/transmission-log">Transmission Log</a><a class="pill secondary" href="https://github.com/SenaxInc/SenaxTankAlarm/blob/master/Tutorials/Tutorials-112025/SERVER_INSTALLATION_GUIDE.md" target="_blank" title="View Server Installation Guide">Help</a></div></div></main><div id="toast"></div><div id="contactSelectModal" class="modal hidden"><div class="modal-content"><div class="modal-header"><h2 id="contactSelectTitle">Add Recipient</h2><button class="modal-close" onclick="closeContactSelectModal()">&times;</button></div><form id="contactSelectForm"><div class="form-grid"><div class="form-field"><label>Select Contact</label><select id="contactSelectDropdown" required><option value="">Choose a contact...</option></select></div></div><div style="display: flex; gap: 12px; justify-content: flex-end; margin-top: 24px;"><button type="button" class="btn btn-secondary" onclick="closeContactSelectModal()">Cancel</button><button type="submit" class="btn btn-primary">Add</button></div></form></div></div><div id="pinModal" class="modal hidden"><div class="modal-card"><div class="modal-badge" id="pinSessionBadge">Session</div><h2 id="pinModalTitle">Set Admin PIN</h2><p id="pinModalDescription">Enter a 4-digit PIN to unlock configuration changes.</p><form id="pinForm"><label class="field hidden" id="pinCurrentGroup"><span>Current PIN</span><input type="password" id="pinCurrentInput" inputmode="numeric" pattern="\d*" maxlength="4" autocomplete="off"></label><label class="field" id="pinPrimaryGroup"><span id="pinPrimaryLabel">PIN</span><input type="password" id="pinInput" inputmode="numeric" pattern="\d*" maxlength="4" autocomplete="off" required placeholder="4 digits" aria-describedby="pinHint" title="Enter exactly four digits (0-9)"><small class="pin-hint" id="pinHint">Use exactly 4 digits (0-9).</small></label><label class="field hidden" id="pinConfirmGroup"><span>Confirm PIN</span><input type="password" id="pinConfirmInput" inputmode="numeric" pattern="\d*" maxlength="4" autocomplete="off"></label><div class="actions"><button type="submit" id="pinSubmit">Save PIN</button><button type="button" class="secondary" id="pinCancel">Cancel</button></div></form></div></div><script>document.addEventListener('DOMContentLoaded', async () => {try{const token=localStorage.getItem('tankalarm_token');const _s=localStorage.getItem('tankalarm_session');if(!token||!_s){window.location.href='/login?redirect='+encodeURIComponent(window.location.pathname);return;}const _F=window.fetch;window.fetch=function(u,o){if(!o)o={};if(!o.headers)o.headers={};if(o.headers instanceof Headers)o.headers.set('X-Session',_s);else o.headers['X-Session']=_s;return _F.call(window,u,o).then(function(r){if(r.status===401){localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login?reason=expired';}return r;});};async function _ckSess(){const sid=localStorage.getItem('tankalarm_session');if(!sid){window.location.href='/login?reason=expired';return;}try{const r=await fetch('/api/session/check');const d=await r.json();if(!d.valid){localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login?reason=expired';}}catch(e){}}document.addEventListener('visibilitychange',()=>{if(!document.hidden)_ckSess();});setInterval(_ckSess,30000);const state={pin:null,pinConfigured:false,pendingAction:null,contacts:[],serverSmsRecipients:[]};
+static const char SERVER_SETTINGS_HTML[] PROGMEM = R"HTML(<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Server Settings - TankAlarm</title><link rel="stylesheet" href="/style.css"></head><body data-theme="light"><header><div class="bar"><div class="brand">TankAlarm</div><div class="header-actions"><button class="pause-btn" id="pauseBtn" aria-label="Resume data flow" style="display:none">Unpause</button><a class="pill secondary" href="/">Dashboard</a><a class="pill secondary" href="/client-console">Client Console</a><a class="pill secondary" href="/historical">History</a><a class="pill secondary" href="/contacts">Contacts</a><a class="pill" href="/server-settings">Server Settings</a><button class="pill secondary" onclick="fetch('/api/logout',{method:'POST'}).finally(()=>{localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login'})">Logout</button></div></div></header><main><div class="card"><h2>Server Configuration</h2><form id="settingsForm"><h3>Blues Notehub</h3><div class="form-grid"><label class="field"><span>Product UID <span style="color:var(--danger);">*</span></span><input id="productUidInput" type="text" placeholder="com.company.product:project" required></label><label class="field"><span>GitHub Route Alias</span><input id="githubRouteAliasInput" type="text" placeholder="github-api"></label></div><p style="color:var(--muted);font-size:0.85rem;margin:-8px 0 16px;">Required. The Product UID from your Blues Notehub project (e.g. com.company.product:project). Changing this requires a device restart to fully apply.</p><h3>Server Event SMS Recipients</h3><p style="color:var(--muted);font-size:0.85rem;margin-bottom:12px;">Contacts who receive SMS for server events only (power loss/restore, OTA problems, stale clients, tests). Field alarm recipients are managed on the <a href="/contacts">Contacts</a> page. If this list is empty, server events fall back to the general SMS alert list.</p><div id="smsRecipientsList" class="recipient-list"><div class="empty-state">No SMS recipients configured.</div></div><div class="actions" style="margin-bottom:16px;"><button type="button" class="secondary" id="addSmsRecipientBtn">+ Add SMS Recipient</button> <button type="button" class="secondary" id="testSmsBtn">Send Test SMS</button> <button type="button" class="secondary" id="testEmailBtn">Send Test Email</button> <a class="pill secondary" href="/email-setup" style="text-decoration:none;">Email Setup Guide</a> <a class="pill secondary" href="/sms-setup" style="text-decoration:none;">SMS Setup Guide</a></div><div class="toggle-group" style="margin-top:-12px;"><label class="toggle"><span>Server down (power loss &gt; 24h)<span class="tooltip-icon" tabindex="0" data-tooltip="Sends an SMS if the server was offline for at least 24 hours before reboot.">?</span></span><input type="checkbox" id="serverDownSmsToggle" checked></label></div><p style="color:var(--muted);font-size:0.85rem;margin:8px 0 16px;">Daily report recipients, send time, and time zone are managed on the <a href="/contacts">Contacts</a> page (master daily report section). <a href="/email-format">Daily Report Editor</a>.</p><h3>Security</h3><div class="actions" style="margin-bottom: 24px;"><button type="button" class="secondary" id="changePinBtn">Change Admin PIN</button><span id="pinBadge" class="pin-chip hidden">PIN SET</span><span id="pinStatus" style="margin-left:12px;font-size:0.9rem;color:var(--muted)"></span></div><h3>FTP Backup & Restore</h3><div class="form-grid"><label class="field"><span>FTP Host</span><input id="ftpHost" type="text" placeholder="192.168.1.50"></label><label class="field"><span>FTP Port</span><input id="ftpPort" type="number" min="1" max="65535" value="21"></label><label class="field"><span>FTP User</span><input id="ftpUser" type="text" placeholder="user"></label><label class="field"><span>FTP Password <small style="color:var(--muted);font-weight:400;">(leave blank to keep)</small></span><input id="ftpPass" type="password" autocomplete="off"></label><label class="field"><span>FTP Path</span><input id="ftpPath" type="text" placeholder="/tankalarm/server"></label><label class="field"><span>TLS Server Name (SNI)</span><input id="ftpsTlsServerName" type="text" placeholder="ftp.example.com"></label><label class="field"><span>SHA-256 Fingerprint</span><div style="display:flex;gap:6px;align-items:stretch;"><input id="ftpsFingerprint" type="text" placeholder="64 hex chars" style="flex:1;min-width:0;"><button type="button" class="secondary" id="ftpsDiscoverFingerprintBtn" style="white-space:nowrap;">Discover</button></div></label><label class="field"><span>FTPS Trust Mode</span><select id="ftpsTrustMode"><option value="0">Fingerprint</option><option value="1" disabled>Imported Certificate (not available)</option></select></label></div><div class="toggle-group"><label class="toggle"><span>Enable FTP</span><input type="checkbox" id="ftpEnabled"></label><label class="toggle"><span>Passive Mode</span><input type="checkbox" id="ftpPassive" checked></label><label class="toggle"><span>Enable FTPS (Explicit TLS)</span><input type="checkbox" id="ftpsEnabled"></label><label class="toggle"><span>Auto-backup on save</span><input type="checkbox" id="ftpBackupOnChange"></label><label class="toggle"><span>Restore on boot</span><input type="checkbox" id="ftpRestoreOnBoot"></label><label class="toggle"><span>Archive history to FTP<span class="tooltip-icon" tabindex="0" data-tooltip="Uploads monthly history archives to the FTP server so the Historical Data page can chart beyond on-device storage.">?</span></span><input type="checkbox" id="ftpArchiveEnabled" checked></label></div><p style="color:var(--muted);font-size:0.85rem;margin-top:8px;">FTPS trusts exactly the certificate whose SHA-256 fingerprint is entered here. When the FTP server gets a new certificate, enter the new fingerprint.</p><div class="actions"><button type="button" id="ftpSaveBtn">Save FTP Settings</button><button type="button" class="secondary" id="ftpTestNow">Test Connection</button><button type="button" id="ftpBackupNow">Backup Now</button><button type="button" class="secondary" id="ftpRestoreNow">Restore Now</button><span id="ftpSaveStatus" style="align-self:center;font-size:0.85rem;color:var(--muted);"></span></div><div id="ftpTestStatus" style="display:none;margin-top:12px;padding:10px 14px;border-radius:6px;font-size:0.85rem;font-family:ui-monospace,Consolas,monospace;white-space:pre-wrap;line-height:1.5;"></div><h3>Viewer Device</h3><p style="color:var(--muted);font-size:0.85rem;margin-bottom:12px;">Enable periodic viewer summary publishing via Notecard. Only enable this if you have a Viewer Opta device set up and connected.</p><div class="toggle-group"><label class="toggle"><span>Enable Viewer Summary<span class="tooltip-icon" tabindex="0" data-tooltip="When enabled, the server publishes sensor summary data to a Viewer Opta device every 6 hours via Notecard.">?</span></span><input type="checkbox" id="viewerEnabled"></label></div><h4 style="margin-bottom:4px;">Viewer Network (pushed over Notehub)</h4><p style="color:var(--muted);font-size:0.85rem;margin-bottom:12px;">Sets the remote viewer's LAN addressing. The profile rides the next viewer summary over cellular and the viewer applies it immediately and after every reboot. On Starlink routers the DHCP pool is 192.168.1.20&ndash;254, so static addresses 192.168.1.2&ndash;19 are safe (the viewer's built-in fallback is 192.168.1.15). Leave fields blank to keep the viewer's own defaults.</p><div class="form-grid"><label class="field"><span>Address Mode</span><select id="viewerNetMode"><option value="0">DHCP (static fallback if no lease)</option><option value="1">Static IP</option></select></label><label class="field"><span>Viewer IP</span><input id="viewerNetIp" type="text" placeholder="192.168.1.15"></label><label class="field"><span>Gateway</span><input id="viewerNetGw" type="text" placeholder="192.168.1.1"></label><label class="field"><span>Subnet Mask</span><input id="viewerNetSn" type="text" placeholder="255.255.255.0"></label><label class="field"><span>DNS Server</span><input id="viewerNetDns" type="text" placeholder="1.1.1.1"></label></div><h3>Update Policy</h3><p style="color:var(--muted);font-size:0.85rem;margin-bottom:12px;">The server is updated over USB: see the <a href="https://github.com/SenaxInc/SenaxTankAlarm/blob/master/Tutorials/Tutorials-112025/FIRMWARE_UPDATE_GUIDE.md" target="_blank" rel="noopener noreferrer">Firmware Update Guide</a>. With the alert on, a banner on the dashboard tells you when a newer version waits for it in Notehub.</p><div class="form-grid"><label class="field" style="min-width:260px;"><span>Update Policy</span><select id="updatePolicy"><option value="0">Disabled</option><option value="1">Alert for DFU update available</option><option value="2" disabled>Alert for GitHub update available (off in this version)</option><option value="3" disabled>Update from GitHub automatically (off in this version)</option><option value="4" disabled>Update from DFU automatically (off in this version)</option></select></label></div><div class="toggle-group" style="margin-top:12px;"><label class="toggle"><span>Alert when connected clients report outdated firmware<span class="tooltip-icon" tabindex="0" data-tooltip="When enabled, a banner appears on the dashboard while a client runs an older firmware version than this server.">?</span></span><input type="checkbox" id="checkClientVersionAlerts" checked></label></div><div class="actions"><button type="submit">Save Settings</button></div></form></div><div class="card"><h2>Tools & System Info</h2><h3>System Status</h3><div class="form-grid"><div class="field"><span>Firmware Version</span><div id="fwVersionDisplay" style="padding:10px 12px;background:var(--chip);border:1px solid var(--card-border)">Loading...</div></div><div class="field"><span>Build Date</span><div id="fwBuildDisplay" style="padding:10px 12px;background:var(--chip);border:1px solid var(--card-border)">Loading...</div></div><div class="field"><span>Notecard Supply (V+ rail)</span><div id="serverVoltageDisplay" style="padding:10px 12px;background:var(--chip);border:1px solid var(--card-border)">Loading...</div></div><div class="field"><span>Server Time</span><div id="serverTimeDisplay" style="padding:10px 12px;background:var(--chip);border:1px solid var(--card-border)">Loading...</div></div></div><h3>Notecard Status</h3><div id="notecardStatusPanel" style="padding:16px;background:var(--chip);border:1px solid var(--card-border);border-radius:var(--radius);margin-bottom:16px;"><div style="display:flex;align-items:center;gap:10px;margin-bottom:8px;"><span id="notecardStatusDot" style="display:inline-block;width:12px;height:12px;border-radius:50%;background:#888;"></span><strong id="notecardStatusLabel">Checking...</strong></div><div class="form-grid" style="margin:0;"><div class="field"><span>Connection</span><div id="ncConnStatus" style="padding:6px 10px;background:var(--bg);border:1px solid var(--card-border);font-size:0.9rem;">--</div></div><div class="field"><span>Product UID</span><div id="ncProductUid" style="padding:6px 10px;background:var(--bg);border:1px solid var(--card-border);font-size:0.9rem;">--</div></div><div class="field"><span>Server UID</span><div id="ncServerUid" style="padding:6px 10px;background:var(--bg);border:1px solid var(--card-border);font-size:0.9rem;">--</div></div><div class="field"><span>Sync Mode</span><div id="ncSyncMode" style="padding:6px 10px;background:var(--bg);border:1px solid var(--card-border);font-size:0.9rem;">--</div></div></div><div class="actions" style="margin-top:12px;"><button type="button" class="secondary" id="ncRefreshBtn">Refresh Notecard Status</button></div></div><h3>Firmware Update</h3><div id="dfuStatus" style="padding:12px;background:var(--chip);border:1px solid var(--card-border);margin-bottom:12px"><span id="dfuStatusText">Checking for updates...</span></div><div class="actions"><button type="button" id="dfuCheckBtn" class="secondary">Check for Update</button><button type="button" id="dfuEnableBtn" style="display:none" disabled>Install Update</button></div><p id="dfuNote" style="color:var(--muted);font-size:0.85rem;margin-top:8px">Looks for a newer version of the server's own firmware. It is installed over USB: see the <a href="https://github.com/SenaxInc/SenaxTankAlarm/blob/master/Tutorials/Tutorials-112025/FIRMWARE_UPDATE_GUIDE.md" target="_blank" rel="noopener noreferrer">Firmware Update Guide</a>. Clients are updated through Notehub.</p><h3>Quick Access</h3><div class="actions"><button type="button" class="secondary" id="pauseBodyBtn">Pause Server</button><a class="pill" href="/serial-monitor">Open Serial Monitor</a><a class="pill" href="/transmission-log">Transmission Log</a><a class="pill secondary" href="https://github.com/SenaxInc/SenaxTankAlarm/blob/master/Tutorials/Tutorials-112025/SERVER_INSTALLATION_GUIDE.md" target="_blank" title="View Server Installation Guide">Help</a></div></div></main><div id="toast"></div><div id="contactSelectModal" class="modal hidden"><div class="modal-content"><div class="modal-header"><h2 id="contactSelectTitle">Add Recipient</h2><button class="modal-close" onclick="closeContactSelectModal()">&times;</button></div><form id="contactSelectForm"><div class="form-grid"><div class="form-field"><label>Select Contact</label><select id="contactSelectDropdown" required><option value="">Choose a contact...</option></select></div></div><div style="display: flex; gap: 12px; justify-content: flex-end; margin-top: 24px;"><button type="button" class="btn btn-secondary" onclick="closeContactSelectModal()">Cancel</button><button type="submit" class="btn btn-primary">Add</button></div></form></div></div><div id="pinModal" class="modal hidden"><div class="modal-card"><div class="modal-badge" id="pinSessionBadge">Session</div><h2 id="pinModalTitle">Set Admin PIN</h2><p id="pinModalDescription">Enter a 4-digit PIN to unlock configuration changes.</p><form id="pinForm"><label class="field hidden" id="pinCurrentGroup"><span>Current PIN</span><input type="password" id="pinCurrentInput" inputmode="numeric" pattern="\d*" maxlength="4" autocomplete="off"></label><label class="field" id="pinPrimaryGroup"><span id="pinPrimaryLabel">PIN</span><input type="password" id="pinInput" inputmode="numeric" pattern="\d*" maxlength="4" autocomplete="off" required placeholder="4 digits" aria-describedby="pinHint" title="Enter exactly four digits (0-9)"><small class="pin-hint" id="pinHint">Use exactly 4 digits (0-9).</small></label><label class="field hidden" id="pinConfirmGroup"><span>Confirm PIN</span><input type="password" id="pinConfirmInput" inputmode="numeric" pattern="\d*" maxlength="4" autocomplete="off"></label><div class="actions"><button type="submit" id="pinSubmit">Save PIN</button><button type="button" class="secondary" id="pinCancel">Cancel</button></div></form></div></div><script>document.addEventListener('DOMContentLoaded', async () => {try{const token=localStorage.getItem('tankalarm_token');const _s=localStorage.getItem('tankalarm_session');if(!token||!_s){window.location.href='/login?redirect='+encodeURIComponent(window.location.pathname);return;}const _F=window.fetch;window.fetch=function(u,o){if(!o)o={};if(!o.headers)o.headers={};if(o.headers instanceof Headers)o.headers.set('X-Session',_s);else o.headers['X-Session']=_s;return _F.call(window,u,o).then(function(r){if(r.status===401){localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login?reason=expired';}return r;});};async function _ckSess(){const sid=localStorage.getItem('tankalarm_session');if(!sid){window.location.href='/login?reason=expired';return;}try{const r=await fetch('/api/session/check');const d=await r.json();if(!d.valid){localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login?reason=expired';}}catch(e){}}document.addEventListener('visibilitychange',()=>{if(!document.hidden)_ckSess();});setInterval(_ckSess,30000);const state={pin:null,pinConfigured:false,pendingAction:null,contacts:[],serverSmsRecipients:[]};
 const getEl=(id)=>document.getElementById(id);const els={pauseBtn:getEl('pauseBtn'),pauseBodyBtn:getEl('pauseBodyBtn'),toast:getEl('toast'),form:getEl('settingsForm'),productUid:getEl('productUidInput'),githubRouteAlias:getEl('githubRouteAliasInput'),serverDownSmsToggle:getEl('serverDownSmsToggle'),ftpEnabled:getEl('ftpEnabled'),ftpPassive:getEl('ftpPassive'),ftpsEnabled:getEl('ftpsEnabled'),ftpsTrustMode:getEl('ftpsTrustMode'),ftpsFingerprint:getEl('ftpsFingerprint'),ftpsTlsServerName:getEl('ftpsTlsServerName'),ftpBackupOnChange:getEl('ftpBackupOnChange'),ftpRestoreOnBoot:getEl('ftpRestoreOnBoot'),ftpArchiveEnabled:getEl('ftpArchiveEnabled'),ftpSaveBtn:getEl('ftpSaveBtn'),ftpSaveStatus:getEl('ftpSaveStatus'),viewerNetMode:getEl('viewerNetMode'),viewerNetIp:getEl('viewerNetIp'),viewerNetGw:getEl('viewerNetGw'),viewerNetSn:getEl('viewerNetSn'),viewerNetDns:getEl('viewerNetDns'),ftpHost:getEl('ftpHost'),ftpPort:getEl('ftpPort'),ftpUser:getEl('ftpUser'),ftpPass:getEl('ftpPass'),ftpPath:getEl('ftpPath'),ftpBackupNow:getEl('ftpBackupNow'),ftpRestoreNow:getEl('ftpRestoreNow'),ftpTestNow:getEl('ftpTestNow'),ftpTestStatus:getEl('ftpTestStatus'),ftpsDiscoverFingerprintBtn:getEl('ftpsDiscoverFingerprintBtn'),changePinBtn:getEl('changePinBtn'),pinStatus:getEl('pinStatus'),pinBadge:getEl('pinBadge'),smsRecipientsList:getEl('smsRecipientsList'),addSmsRecipientBtn:getEl('addSmsRecipientBtn'),contactSelectModal:getEl('contactSelectModal'),contactSelectTitle:getEl('contactSelectTitle'),contactSelectDropdown:getEl('contactSelectDropdown'),contactSelectForm:getEl('contactSelectForm'),viewerEnabled:getEl('viewerEnabled'),updatePolicy:getEl('updatePolicy'),checkClientVersionAlerts:getEl('checkClientVersionAlerts')};if(els.pauseBtn)els.pauseBtn.addEventListener('click',togglePause);if(els.pauseBodyBtn)els.pauseBodyBtn.addEventListener('click',togglePause);const pinEls={modal:getEl('pinModal'),title:getEl('pinModalTitle'),desc:getEl('pinModalDescription'),form:getEl('pinForm'),currentGroup:getEl('pinCurrentGroup'),currentInput:getEl('pinCurrentInput'),primaryGroup:getEl('pinPrimaryGroup'),primaryLabel:getEl('pinPrimaryLabel'),input:getEl('pinInput'),confirmGroup:getEl('pinConfirmGroup'),confirmInput:getEl('pinConfirmInput'),submit:getEl('pinSubmit'),cancel:getEl('pinCancel'),badge:getEl('pinSessionBadge')};)HTML"
 R"HTML(let pinMode='unlock';state.paused=false;funct)HTML" R"HTML(ion showToast(message, isError){if(els.toast)els.toast.textContent=message;if(els.toast)els.toast.style.background=isError?'#dc2626':'#0284c7';if(els.toast)els.toast.classList.add('show');setTimeout(()=>{if(els.toast)els.toast.classList.remove('show')},2500);})HTML"
 R"HTML(funct)HTML" R"HTML(ion escapeHtml(text){return String(text===null||text===undefined?'':text).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');})HTML"
@@ -3568,6 +3568,7 @@ static void sendHistoryJson(EthernetClient &client, const String &query = "");
 static void handleHistoryCompare(EthernetClient &client, const String &query);
 static void handleHistoryYearOverYear(EthernetClient &client, const String &query);
 static void handleArchivedClients(EthernetClient &client, const String &query);
+static bool setServerSettings(EthernetClient &client, JsonObjectConst settings, bool overUnread);
 static void handleServerSettingsPost(EthernetClient &client, const String &body);
 static void handleContactsGet(EthernetClient &client);
 static void handleContactsPost(EthernetClient &client, const String &body);
@@ -6721,9 +6722,9 @@ static bool saveConfig(const ServerConfig &cfg) {
   return writeConfigFile(cfg);
 }
 
-// For the one place where someone saves the server's settings (handleServerSettingsPost()): they
-// take the place of a saved configuration that could not be read, and what is in memory is saved
-// again from then on. A save that fails leaves the flag as it was.
+// For the one place where someone saves the server's settings page (handleServerSettingsPost(),
+// through useServerConfig()): they take the place of a saved configuration that could not be read,
+// and what is in memory is saved again from then on. A save that fails leaves the flag as it was.
 // (tests/host/config_start lifts this function from this file by name, and runs it.)
 static bool saveConfigOverUnread(const ServerConfig &cfg) {
   if (!writeConfigFile(cfg)) {
@@ -13655,87 +13656,16 @@ static void handleConfigPost(EthernetClient &client, const String &body) {
     return;
   }
 
-  if (doc.containsKey("server") && doc["server"].is<JsonObject>()) {
+  if (doc["server"].is<JsonObject>()) {
     JsonObject serverObj = doc["server"].as<JsonObject>();
-    if (serverObj.containsKey("smsPrimary")) {
-      strlcpy(gConfig.smsPrimary, serverObj["smsPrimary"], sizeof(gConfig.smsPrimary));
+    // An empty FTP password means "as it is" here: whoever sends back the settings that
+    // /api/clients gives has none to send.
+    if ((serverObj["ftp"]["pass"] | "-")[0] == '\0') {
+      serverObj["ftp"].remove("pass");
     }
-    if (serverObj.containsKey("smsSecondary")) {
-      strlcpy(gConfig.smsSecondary, serverObj["smsSecondary"], sizeof(gConfig.smsSecondary));
+    if (!setServerSettings(client, serverObj, false)) {
+      return;
     }
-    if (serverObj.containsKey("dailyEmail")) {
-      strlcpy(gConfig.dailyEmail, serverObj["dailyEmail"], sizeof(gConfig.dailyEmail));
-    }
-    if (serverObj.containsKey("dailyHour")) {
-      gConfig.dailyHour = serverObj["dailyHour"].as<uint8_t>();
-    }
-    if (serverObj.containsKey("dailyMinute")) {
-      gConfig.dailyMinute = serverObj["dailyMinute"].as<uint8_t>();
-    }
-    if (serverObj.containsKey("webRefreshSeconds")) {
-      gConfig.webRefreshSeconds = serverObj["webRefreshSeconds"].as<uint16_t>();
-    }
-    if (serverObj.containsKey("smsOnHigh")) {
-      gConfig.smsOnHigh = serverObj["smsOnHigh"].as<bool>();
-    }
-    if (serverObj.containsKey("smsOnLow")) {
-      gConfig.smsOnLow = serverObj["smsOnLow"].as<bool>();
-    }
-    if (serverObj.containsKey("smsOnClear")) {
-      gConfig.smsOnClear = serverObj["smsOnClear"].as<bool>();
-    }
-    if (serverObj.containsKey("smsReminderHours")) {
-      gConfig.smsReminderHours = serverObj["smsReminderHours"].as<uint8_t>();
-    }
-
-    if (serverObj.containsKey("ftp") && serverObj["ftp"].is<JsonObject>()) {
-      JsonObject ftpObj = serverObj["ftp"].as<JsonObject>();
-      if (ftpObj.containsKey("enabled")) {
-        gConfig.ftpEnabled = ftpObj["enabled"].as<bool>();
-      }
-      if (ftpObj.containsKey("passive")) {
-        gConfig.ftpPassive = ftpObj["passive"].as<bool>();
-      }
-      if (ftpObj.containsKey("backupOnChange")) {
-        gConfig.ftpBackupOnChange = ftpObj["backupOnChange"].as<bool>();
-      }
-      if (ftpObj.containsKey("restoreOnBoot")) {
-        gConfig.ftpRestoreOnBoot = ftpObj["restoreOnBoot"].as<bool>();
-      }
-      if (ftpObj.containsKey("port")) {
-        gConfig.ftpPort = ftpObj["port"].as<uint16_t>();
-      }
-      if (ftpObj.containsKey("host")) {
-        strlcpy(gConfig.ftpHost, ftpObj["host"], sizeof(gConfig.ftpHost));
-      }
-      if (ftpObj.containsKey("user")) {
-        strlcpy(gConfig.ftpUser, ftpObj["user"], sizeof(gConfig.ftpUser));
-      }
-      if (ftpObj.containsKey("pass")) {
-        const char *passVal = ftpObj["pass"].as<const char *>();
-        if (passVal && strlen(passVal) > 0) {
-          strlcpy(gConfig.ftpPass, passVal, sizeof(gConfig.ftpPass));
-        }
-      }
-      if (ftpObj.containsKey("path")) {
-        strlcpy(gConfig.ftpPath, ftpObj["path"], sizeof(gConfig.ftpPath));
-      }
-      if (ftpObj.containsKey("ftpsEnabled")) {
-        gConfig.ftpsEnabled = ftpObj["ftpsEnabled"].as<bool>();
-      }
-      if (ftpObj.containsKey("ftpsTrustMode")) {
-        uint8_t mode = ftpObj["ftpsTrustMode"].as<uint8_t>();
-        gConfig.ftpsTrustMode = (mode <= 1) ? mode : 0;
-      }
-      if (ftpObj.containsKey("ftpsFingerprint")) {
-        strlcpy(gConfig.ftpsFingerprint, ftpObj["ftpsFingerprint"] | "", sizeof(gConfig.ftpsFingerprint));
-      }
-      if (ftpObj.containsKey("ftpsTlsServerName")) {
-        strlcpy(gConfig.ftpsTlsServerName, ftpObj["ftpsTlsServerName"] | "", sizeof(gConfig.ftpsTlsServerName));
-      }
-    }
-    gConfigDirty = true;
-    scheduleNextDailyEmail();
   }
 
   if (doc["client"] && doc["config"]) {
@@ -24451,6 +24381,255 @@ static bool parseDottedQuad(const char *s, uint8_t out[4]) {
   return true;
 }
 
+// --- The server's settings, as a request sets them ---
+// Two addresses take them: POST /api/server-settings (the settings page) and the "server" part of
+// POST /api/config. A setting that the request leaves out, or gives in another kind (null, a text
+// for a number), stays as it is. The request's settings are worked into a copy of the
+// configuration, and the first that cannot be kept refuses all of them: they used to be put in
+// use one by one, so a refusal in the middle left those before it running and not saved.
+// (tests/host/server_pages lifts these functions from this file by name, and runs them.)
+
+// A text. false, with the reason in why: it is longer than its place. It used to be cut to fit
+// without a word, and a host name, a path or a Product UID without its end is another one.
+static bool takeSettingText(JsonVariantConst value, const char *name, char *place, size_t placeSize,
+                            char *why, size_t whySize) {
+  if (!value.is<const char *>()) {
+    return true;
+  }
+  const char *text = value.as<const char *>();
+  if (strlen(text) >= placeSize) {
+    snprintf(why, whySize, "%s is too long (max %u characters)", name, (unsigned)(placeSize - 1));
+    return false;
+  }
+  strlcpy(place, text, placeSize);
+  return true;
+}
+
+// On or off: true or false, or a number (0 is off).
+static bool settingSwitch(JsonVariantConst value, bool current) {
+  return (value.is<bool>() || value.is<double>()) ? value.as<bool>() : current;
+}
+
+// A number, kept between least and most.
+static long settingNumber(JsonVariantConst value, long current, long least, long most) {
+  if (!value.is<double>()) {
+    return current;
+  }
+  const double number = value.as<double>();
+  return (number < least) ? least : ((number > most) ? most : (long)number);
+}
+
+// The SHA-256 fingerprint of the FTPS server's certificate: 64 hexadecimal digits, or none at all.
+// Colons, dashes and blanks may stand between them, as the FTPS library takes them: that is how
+// other programs show a fingerprint, and it is kept without them.
+static bool takeFingerprint(JsonVariantConst value, char *place, size_t placeSize, char *why, size_t whySize) {
+  if (!value.is<const char *>()) {
+    return true;
+  }
+  char digits[65];
+  size_t count = 0;
+  bool good = true;
+  for (const char *c = value.as<const char *>(); *c != '\0' && good; ++c) {
+    if (isxdigit((unsigned char)*c)) {
+      good = count < sizeof(digits) - 1;
+      if (good) digits[count++] = (char)toupper((unsigned char)*c);
+    } else {
+      good = strchr(":- \t", *c) != nullptr;
+    }
+  }
+  if (!good || (count != 0 && count != sizeof(digits) - 1)) {
+    strlcpy(why, "The FTPS fingerprint must have 64 hexadecimal digits (0-9, A-F)", whySize);
+    return false;
+  }
+  digits[count] = '\0';
+  strlcpy(place, digits, placeSize);
+  return true;
+}
+
+// The viewer's network profile (#313 follow-up), as a whole: an address that is left out is empty,
+// and the viewer keeps its own for it. A profile that differs from the last one gets a new
+// revision, by which the viewer takes it up once.
+static bool takeViewerNetwork(ServerConfig &cfg, JsonObjectConst net, char *why, size_t whySize) {
+  struct Address {
+    const char *key;
+    const char *wrong;
+    char *place;
+  };
+  const Address addresses[] = {
+    {"ip", "Invalid viewer IP address", cfg.viewerNetIp},
+    {"gw", "Invalid viewer gateway", cfg.viewerNetGateway},
+    {"sn", "Invalid viewer subnet mask", cfg.viewerNetSubnet},
+    {"dns", "Invalid viewer DNS", cfg.viewerNetDns}
+  };
+  const size_t placeSize = sizeof(cfg.viewerNetIp);
+  static_assert(sizeof(cfg.viewerNetGateway) == sizeof(cfg.viewerNetIp) &&
+                sizeof(cfg.viewerNetSubnet) == sizeof(cfg.viewerNetIp) &&
+                sizeof(cfg.viewerNetDns) == sizeof(cfg.viewerNetIp),
+                "the viewer's four addresses are of one length");
+
+  const uint8_t mode = (net["m"] | 0) == 1 ? 1 : 0;
+  bool changed = mode != cfg.viewerNetMode;
+  for (const Address &address : addresses) {
+    const char *text = net[address.key] | "";
+    uint8_t octets[4];
+    if (text[0] != '\0' && (strlen(text) >= placeSize || !parseDottedQuad(text, octets))) {
+      strlcpy(why, address.wrong, whySize);
+      return false;
+    }
+    if (strcmp(address.place, text) != 0) {
+      strlcpy(address.place, text, placeSize);
+      changed = true;
+    }
+  }
+  if (mode == 1 && cfg.viewerNetIp[0] == '\0') {
+    strlcpy(why, "Static viewer mode requires an IP address", whySize);
+    return false;
+  }
+  cfg.viewerNetMode = mode;
+  if (changed) {
+    const double now = floor(currentEpoch());
+    cfg.viewerNetRev = (now > cfg.viewerNetRev) ? now : (cfg.viewerNetRev + 1.0);
+  }
+  return true;
+}
+
+static bool takeFtpSettings(ServerConfig &cfg, JsonObjectConst ftp, char *why, size_t whySize) {
+  cfg.ftpEnabled = settingSwitch(ftp["enabled"], cfg.ftpEnabled);
+  cfg.ftpPassive = settingSwitch(ftp["passive"], cfg.ftpPassive);
+  cfg.ftpBackupOnChange = settingSwitch(ftp["backupOnChange"], cfg.ftpBackupOnChange);
+  cfg.ftpRestoreOnBoot = settingSwitch(ftp["restoreOnBoot"], cfg.ftpRestoreOnBoot);
+  cfg.ftpsEnabled = settingSwitch(ftp["ftpsEnabled"], cfg.ftpsEnabled);
+  if (ftp["ftpsTrustMode"].is<int>()) {
+    cfg.ftpsTrustMode = ftp["ftpsTrustMode"].as<int>() == 1 ? 1 : 0;
+  }
+  const long port = settingNumber(ftp["port"], cfg.ftpPort, 0, 65536L);
+  cfg.ftpPort = (port >= 1 && port <= 65535L) ? (uint16_t)port : FTP_PORT_DEFAULT;
+
+  return takeSettingText(ftp["host"], "FTP host", cfg.ftpHost, sizeof(cfg.ftpHost), why, whySize) &&
+         takeSettingText(ftp["user"], "FTP user", cfg.ftpUser, sizeof(cfg.ftpUser), why, whySize) &&
+         takeSettingText(ftp["pass"], "FTP password", cfg.ftpPass, sizeof(cfg.ftpPass), why, whySize) &&
+         takeSettingText(ftp["path"], "FTP path", cfg.ftpPath, sizeof(cfg.ftpPath), why, whySize) &&
+         takeSettingText(ftp["ftpsTlsServerName"], "FTPS server name", cfg.ftpsTlsServerName,
+                         sizeof(cfg.ftpsTlsServerName), why, whySize) &&
+         takeFingerprint(ftp["ftpsFingerprint"], cfg.ftpsFingerprint, sizeof(cfg.ftpsFingerprint), why, whySize);
+}
+
+// Works the settings of a request into cfg. false, with the reason in why: one of them cannot be
+// kept, and cfg is to be dropped.
+static bool takeServerSettings(ServerConfig &cfg, JsonObjectConst settings, char *why, size_t whySize) {
+  cfg.smsOnHigh = settingSwitch(settings["smsOnHigh"], cfg.smsOnHigh);
+  cfg.smsOnLow = settingSwitch(settings["smsOnLow"], cfg.smsOnLow);
+  cfg.smsOnClear = settingSwitch(settings["smsOnClear"], cfg.smsOnClear);
+  cfg.smsReminderHours = (uint8_t)settingNumber(settings["smsReminderHours"], cfg.smsReminderHours, 0, 255);
+  cfg.serverDownSmsEnabled = settingSwitch(settings["serverDownSmsEnabled"], cfg.serverDownSmsEnabled);
+  cfg.dailyHour = (uint8_t)settingNumber(settings["dailyHour"], cfg.dailyHour, 0, 23);
+  cfg.dailyMinute = (uint8_t)settingNumber(settings["dailyMinute"], cfg.dailyMinute, 0, 59);
+  cfg.webRefreshSeconds = (uint16_t)settingNumber(settings["webRefreshSeconds"], cfg.webRefreshSeconds, 0, 65535L);
+  cfg.viewerEnabled = settingSwitch(settings["viewerEnabled"], cfg.viewerEnabled);
+  cfg.checkClientVersionAlerts = settingSwitch(settings["checkClientVersionAlerts"], cfg.checkClientVersionAlerts);
+  cfg.checkViewerVersionAlerts = settingSwitch(settings["checkViewerVersionAlerts"], cfg.checkViewerVersionAlerts);
+  if (settings["updatePolicy"].is<int>()) {
+    const int policy = settings["updatePolicy"].as<int>();
+    cfg.updatePolicy = (policy >= 0 && policy <= UPDATE_POLICY_AUTO_DFU) ? (uint8_t)policy : UPDATE_POLICY_DISABLED;
+  }
+
+  if (!takeSettingText(settings["productUid"], "Product UID", cfg.productUid, sizeof(cfg.productUid), why, whySize) ||
+      !takeSettingText(settings["githubRouteAlias"], "GitHub route alias", cfg.githubRouteAlias,
+                       sizeof(cfg.githubRouteAlias), why, whySize) ||
+      !takeSettingText(settings["serverFleet"], "Server fleet", cfg.serverFleet, sizeof(cfg.serverFleet), why, whySize) ||
+      !takeSettingText(settings["smsPrimary"], "Primary SMS number", cfg.smsPrimary, sizeof(cfg.smsPrimary), why, whySize) ||
+      !takeSettingText(settings["smsSecondary"], "Secondary SMS number", cfg.smsSecondary, sizeof(cfg.smsSecondary), why,
+                       whySize) ||
+      !takeSettingText(settings["dailyEmail"], "Daily email address", cfg.dailyEmail, sizeof(cfg.dailyEmail), why, whySize)) {
+    return false;
+  }
+  if (settings["viewerNet"].is<JsonObjectConst>() &&
+      !takeViewerNetwork(cfg, settings["viewerNet"].as<JsonObjectConst>(), why, whySize)) {
+    return false;
+  }
+  return !settings["ftp"].is<JsonObjectConst>() ||
+         takeFtpSettings(cfg, settings["ftp"].as<JsonObjectConst>(), why, whySize);
+}
+
+// Puts settings that were worked out on a copy in use, saves them, and starts anew what a changed
+// one is for: the time of the daily email, the viewer's summary, the Notecard's project. false:
+// they are in use and could not be saved. Then gConfigDirty is up, and loop() tries again (it does
+// not while the saved configuration was not read: saveConfig()).
+// overUnread: they take the place of a saved configuration that could not be read.
+static bool useServerConfig(const ServerConfig &updated, bool overUnread) {
+  const bool dailyTimeChanged = updated.dailyHour != gConfig.dailyHour || updated.dailyMinute != gConfig.dailyMinute;
+  const bool viewerChanged = updated.viewerEnabled != gConfig.viewerEnabled || updated.viewerNetRev != gConfig.viewerNetRev;
+  const bool productUidChanged = strcmp(updated.productUid, gConfig.productUid) != 0;
+  gConfig = updated;
+
+  const bool saved = overUnread ? saveConfigOverUnread(gConfig) : saveConfig(gConfig);
+  gConfigDirty = !saved;
+  if (saved && gConfig.ftpEnabled && gConfig.ftpBackupOnChange) {
+    armFtpAutoBackup();
+  }
+
+  if (dailyTimeChanged) {
+    scheduleNextDailyEmail();
+  }
+  if (viewerChanged) {
+    if (gConfig.viewerEnabled) {
+      scheduleNextViewerSummary();
+      // #313 follow-up: also publish immediately so a new network profile (or a
+      // freshly enabled viewer) gets its summary within the next Notehub sync
+      // instead of waiting for the next 6-hour slot.
+      publishViewerSummary();
+      Serial.println(F("Viewer device enabled/updated - summary published"));
+    } else {
+      gNextViewerSummaryEpoch = 0.0;
+      Serial.println(F("Viewer device disabled"));
+    }
+  }
+  if (productUidChanged) {
+    Serial.println(F("Product UID changed, reinitializing Notecard..."));
+    initializeNotecard();
+  }
+  return saved;
+}
+
+// Sets the server's settings for a request. false: the request has been answered, because one of
+// them cannot be kept (nothing has changed then) or because they are in use and were not saved.
+// overUnread as for useServerConfig(): only the settings page's save may, which sends the whole
+// form. A request that sets one of them would put the defaults in the place of all the others.
+static bool setServerSettings(EthernetClient &client, JsonObjectConst settings, bool overUnread) {
+  // The archive switch is kept with the history settings. While those are there and were
+  // not read it cannot be set: saving it would put the initial values over the file. Asked
+  // before anything of this request is applied. storeUsable() first: a load that works now
+  // brings the stored switch.
+  JsonVariantConst archiveSwitch = settings["ftp"]["archiveHistory"];
+  if (!archiveSwitch.isNull() && !storeUsable(STORE_HISTORY_SETTINGS) &&
+      settingSwitch(archiveSwitch, gHistorySettings.ftpArchiveEnabled) != gHistorySettings.ftpArchiveEnabled) {
+    respondStatus(client, 503, "The stored history settings could not be read just now, so the archive switch cannot be changed and nothing was saved. Try again in a minute.");
+    return false;
+  }
+
+  ServerConfig updated = gConfig;
+  char why[96];
+  if (!takeServerSettings(updated, settings, why, sizeof(why))) {
+    respondStatus(client, 400, why);
+    return false;
+  }
+
+  const bool saved = useServerConfig(updated, overUnread);
+  // #313-2b: the history archive flag rides the FTP settings payload; it lives in
+  // gHistorySettings (persisted separately in history_settings.json).
+  const bool archiveOn = settingSwitch(archiveSwitch, gHistorySettings.ftpArchiveEnabled);
+  if (archiveOn != gHistorySettings.ftpArchiveEnabled) {
+    gHistorySettings.ftpArchiveEnabled = archiveOn;
+    saveHistorySettings();
+  }
+  if (!saved) {
+    respondStatus(client, 500, gConfigUnread
+      ? "The settings are in use until the next restart, but were not saved: the stored ones could not be read. Save them on the Server Settings page to put them in their place."
+      : "The settings are in use, but could not be saved. The server tries again every 5 minutes. Until then a restart brings the old ones back.");
+  }
+  return saved;
+}
+
 static void handleServerSettingsPost(EthernetClient &client, const String &body) {
   JsonDocument doc;
   DeserializationError error = deserializeJson(doc, body);
@@ -24466,292 +24645,15 @@ static void handleServerSettingsPost(EthernetClient &client, const String &body)
     return;
   }
 
-  // Extract server settings from JSON.
-  // Support both flat structure and nested "server" object. The UI historically
-  // wrapped the payload under {"server":{...}}, so this branch must work.
-  // ArduinoJson v7: use .is<JsonObject>()/.as<JsonObject>() instead of
-  // containsKey()+implicit cast, which could leave `settings` null.
-  JsonObject settings;
-  if (doc["server"].is<JsonObject>()) {
-    settings = doc["server"].as<JsonObject>();
-  } else {
-    settings = doc.as<JsonObject>();
-  }
+  // Both a flat structure and a nested "server" object are taken: the page sends {"server":{...}}
+  JsonObjectConst settings = doc["server"].is<JsonObjectConst>() ? doc["server"].as<JsonObjectConst>()
+                                                                 : doc.as<JsonObjectConst>();
   if (settings.isNull()) {
     respondStatus(client, 400, "Missing settings object");
     return;
   }
-
-  // The archive switch is kept with the history settings. While those are there and were
-  // not read it cannot be set: saving it would put the initial values over the file. Asked
-  // before anything of this request is applied. storeUsable() first: a load that works now
-  // brings the stored switch.
-  {
-    JsonVariantConst archiveSwitch = settings["ftp"]["archiveHistory"];
-    if (!archiveSwitch.isNull() && !storeUsable(STORE_HISTORY_SETTINGS) &&
-        (archiveSwitch | true) != gHistorySettings.ftpArchiveEnabled) {
-      respondStatus(client, 503, "The stored history settings could not be read just now, so the archive switch cannot be changed and nothing was saved. Try again in a minute.");
-      return;
-    }
-  }
-    
-  // Update Notecard Product UID (requires reinitialization)
-  bool productUidChanged = false;
-  
-  const char *newProductUid = settings["productUid"] | "";
-  // Only update if value is provided/non-empty or if we want to allow clearing it?
-  // JS always sends a value (trimmed).
-  if (settings.containsKey("productUid") && strcmp(gConfig.productUid, newProductUid) != 0) {
-    strlcpy(gConfig.productUid, newProductUid, sizeof(gConfig.productUid));
-    productUidChanged = true;
-  }
-
-  // Update GitHub Route Alias (Notehub route used to proxy GitHub API calls)
-  if (settings.containsKey("githubRouteAlias")) {
-    if (strlen(settings["githubRouteAlias"] | "") >= sizeof(gConfig.githubRouteAlias)) {
-      respondStatus(client, 400, "GitHub route alias is too long (max 31 characters)");
-      return;
-    }
-    strlcpy(gConfig.githubRouteAlias, settings["githubRouteAlias"] | "", sizeof(gConfig.githubRouteAlias));
-  }
-
-  // Update server fleet (requires reinitialization if changed)
-  if (settings.containsKey("serverFleet")) {
-    const char *newFleet = settings["serverFleet"] | "tankalarm-server";
-    if (strcmp(gConfig.serverFleet, newFleet) != 0) {
-      strlcpy(gConfig.serverFleet, newFleet, sizeof(gConfig.serverFleet));
-      productUidChanged = true;  // Reinitialize Notecard to apply new fleet
-    }
-  }
-
-  // Update SMS settings
-  if (settings.containsKey("smsPrimary")) {
-    strlcpy(gConfig.smsPrimary, settings["smsPrimary"] | "", sizeof(gConfig.smsPrimary));
-  }
-  if (settings.containsKey("smsSecondary")) {
-    strlcpy(gConfig.smsSecondary, settings["smsSecondary"] | "", sizeof(gConfig.smsSecondary));
-  }
-  if (settings.containsKey("smsOnHigh")) {
-    gConfig.smsOnHigh = settings["smsOnHigh"] | false;
-  }
-  if (settings.containsKey("smsOnLow")) {
-    gConfig.smsOnLow = settings["smsOnLow"] | false;
-  }
-  if (settings.containsKey("smsOnClear")) {
-    gConfig.smsOnClear = settings["smsOnClear"] | false;
-  }
-  if (settings.containsKey("serverDownSmsEnabled")) {
-    gConfig.serverDownSmsEnabled = settings["serverDownSmsEnabled"] | true;
-  }
-
-  // Update viewer device setting
-  bool viewerChanged = false;
-  if (settings.containsKey("viewerEnabled")) {
-    bool newVal = settings["viewerEnabled"] | false;
-    if (newVal != gConfig.viewerEnabled) {
-      viewerChanged = true;
-    }
-    gConfig.viewerEnabled = newVal;
-  }
-
-  // #313 follow-up: viewer network profile. Validates dotted-quad fields; a new
-  // revision epoch is stamped only when something actually changed, so the
-  // viewer is not asked to re-apply an identical profile.
-  if (settings["viewerNet"].is<JsonObject>()) {
-    JsonObject vn = settings["viewerNet"];
-    uint8_t octets[4];
-    uint8_t newMode = vn["m"] | 0;
-    if (newMode > 1) newMode = 0;
-    char newIp[16], newGw[16], newSn[16], newDns[16];
-    strlcpy(newIp, vn["ip"] | "", sizeof(newIp));
-    strlcpy(newGw, vn["gw"] | "", sizeof(newGw));
-    strlcpy(newSn, vn["sn"] | "", sizeof(newSn));
-    strlcpy(newDns, vn["dns"] | "", sizeof(newDns));
-    // Reject malformed addresses (empty = "keep viewer default" and is allowed,
-    // except static mode requires an IP).
-    if (newIp[0] && !parseDottedQuad(newIp, octets)) {
-      respondStatus(client, 400, "Invalid viewer IP address");
-      return;
-    }
-    if (newMode == 1 && !newIp[0]) {
-      respondStatus(client, 400, "Static viewer mode requires an IP address");
-      return;
-    }
-    if (newGw[0] && !parseDottedQuad(newGw, octets)) {
-      respondStatus(client, 400, "Invalid viewer gateway");
-      return;
-    }
-    if (newSn[0] && !parseDottedQuad(newSn, octets)) {
-      respondStatus(client, 400, "Invalid viewer subnet mask");
-      return;
-    }
-    if (newDns[0] && !parseDottedQuad(newDns, octets)) {
-      respondStatus(client, 400, "Invalid viewer DNS");
-      return;
-    }
-    bool netChanged = (newMode != gConfig.viewerNetMode) ||
-                      (strcmp(newIp, gConfig.viewerNetIp) != 0) ||
-                      (strcmp(newGw, gConfig.viewerNetGateway) != 0) ||
-                      (strcmp(newSn, gConfig.viewerNetSubnet) != 0) ||
-                      (strcmp(newDns, gConfig.viewerNetDns) != 0);
-    if (netChanged) {
-      gConfig.viewerNetMode = newMode;
-      strlcpy(gConfig.viewerNetIp, newIp, sizeof(gConfig.viewerNetIp));
-      strlcpy(gConfig.viewerNetGateway, newGw, sizeof(gConfig.viewerNetGateway));
-      strlcpy(gConfig.viewerNetSubnet, newSn, sizeof(gConfig.viewerNetSubnet));
-      strlcpy(gConfig.viewerNetDns, newDns, sizeof(gConfig.viewerNetDns));
-      double nowEpoch = currentEpoch();
-      gConfig.viewerNetRev = (nowEpoch > gConfig.viewerNetRev) ? nowEpoch : (gConfig.viewerNetRev + 1.0);
-      viewerChanged = true;  // push a fresh summary below so the profile lands promptly
-    }
-  }
-
-  // Update firmware update policy
-  if (settings.containsKey("updatePolicy")) {
-    uint8_t pol = settings["updatePolicy"] | 0;
-    gConfig.updatePolicy = (pol <= UPDATE_POLICY_AUTO_DFU) ? pol : UPDATE_POLICY_DISABLED;
-  }
-  if (settings.containsKey("checkClientVersionAlerts")) {
-    gConfig.checkClientVersionAlerts = settings["checkClientVersionAlerts"] | true;
-  }
-  if (settings.containsKey("checkViewerVersionAlerts")) {
-    gConfig.checkViewerVersionAlerts = settings["checkViewerVersionAlerts"] | true;
-  }
-
-  // Update daily email settings with validation and schedule tracking
-  bool dailyScheduleChanged = false;
-  if (settings.containsKey("dailyHour")) {
-    int hour = settings["dailyHour"] | 5;
-    // Validate hour range (0-23)
-    if (hour < 0) {
-      hour = 0;
-    } else if (hour > 23) {
-      hour = 23;
-    }
-    if (hour != gConfig.dailyHour) {
-      dailyScheduleChanged = true;
-    }
-    gConfig.dailyHour = hour;
-  }
-  if (settings.containsKey("dailyMinute")) {
-    int minute = settings["dailyMinute"] | 0;
-    // Validate minute range (0-59)
-    if (minute < 0) {
-      minute = 0;
-    } else if (minute > 59) {
-      minute = 59;
-    }
-    if (minute != gConfig.dailyMinute) {
-      dailyScheduleChanged = true;
-    }
-    gConfig.dailyMinute = minute;
-  }
-  if (settings.containsKey("dailyEmail")) {
-    strlcpy(gConfig.dailyEmail, settings["dailyEmail"] | "", sizeof(gConfig.dailyEmail));
-  }
-
-  // Update FTP settings
-  if (settings["ftp"]) {
-    JsonObject ftpObj = settings["ftp"];
-    if (ftpObj.containsKey("enabled")) {
-      gConfig.ftpEnabled = ftpObj["enabled"] | false;
-    }
-    if (ftpObj.containsKey("passive")) {
-      gConfig.ftpPassive = ftpObj["passive"] | true;
-    }
-    if (ftpObj.containsKey("backupOnChange")) {
-      gConfig.ftpBackupOnChange = ftpObj["backupOnChange"] | false;
-    }
-    // #313-2b: history archive flag rides the FTP settings payload; it lives in
-    // gHistorySettings (persisted separately in history_settings.json).
-    if (ftpObj.containsKey("archiveHistory")) {
-      bool archOn = ftpObj["archiveHistory"] | true;
-      if (archOn != gHistorySettings.ftpArchiveEnabled) {
-        gHistorySettings.ftpArchiveEnabled = archOn;
-        saveHistorySettings();
-      }
-    }
-    if (ftpObj.containsKey("restoreOnBoot")) {
-      gConfig.ftpRestoreOnBoot = ftpObj["restoreOnBoot"] | false;
-    }
-    if (ftpObj.containsKey("host")) {
-      strlcpy(gConfig.ftpHost, ftpObj["host"] | "", sizeof(gConfig.ftpHost));
-    }
-    if (ftpObj.containsKey("port")) {
-      uint32_t port = ftpObj["port"] | 21;
-      // Validate port range (1-65535)
-      if (port > 0 && port <= 65535UL) {
-        gConfig.ftpPort = (uint16_t)port;
-      } else {
-        gConfig.ftpPort = 21;
-      }
-    }
-    if (ftpObj.containsKey("user")) {
-      if (strlen(ftpObj["user"] | "") >= sizeof(gConfig.ftpUser)) {
-        respondStatus(client, 400, "FTP user is too long (max 31 characters)");
-        return;
-      }
-      strlcpy(gConfig.ftpUser, ftpObj["user"] | "", sizeof(gConfig.ftpUser));
-    }
-    if (ftpObj.containsKey("pass")) {
-      if (strlen(ftpObj["pass"] | "") >= sizeof(gConfig.ftpPass)) {
-        respondStatus(client, 400, "FTP password is too long (max 31 characters)");
-        return;
-      }
-      strlcpy(gConfig.ftpPass, ftpObj["pass"] | "", sizeof(gConfig.ftpPass));
-    }
-    if (ftpObj.containsKey("path")) {
-      strlcpy(gConfig.ftpPath, ftpObj["path"] | "/tankalarm/server", sizeof(gConfig.ftpPath));
-    }
-    if (ftpObj.containsKey("ftpsEnabled")) {
-      gConfig.ftpsEnabled = ftpObj["ftpsEnabled"] | false;
-    }
-    if (ftpObj.containsKey("ftpsTrustMode")) {
-      uint8_t mode = ftpObj["ftpsTrustMode"] | 0;
-      gConfig.ftpsTrustMode = (mode <= 1) ? mode : 0;
-    }
-    if (ftpObj.containsKey("ftpsFingerprint")) {
-      strlcpy(gConfig.ftpsFingerprint, ftpObj["ftpsFingerprint"] | "", sizeof(gConfig.ftpsFingerprint));
-    }
-    if (ftpObj.containsKey("ftpsTlsServerName")) {
-      strlcpy(gConfig.ftpsTlsServerName, ftpObj["ftpsTlsServerName"] | "", sizeof(gConfig.ftpsTlsServerName));
-    }
-  }
-
-  // These settings take the place of a saved configuration that could not be read.
-  if (!saveConfigOverUnread(gConfig)) {
-    respondStatus(client, 500, "Failed to save settings to local storage");
+  if (!setServerSettings(client, settings, true)) {
     return;
-  }
-  gConfigDirty = false;
-  if (gConfig.ftpEnabled && gConfig.ftpBackupOnChange) {
-    armFtpAutoBackup();
-  }
-  
-  // Reschedule daily email if time changed
-  if (dailyScheduleChanged) {
-    scheduleNextDailyEmail();
-  }
-
-  // Handle viewer enable/disable
-  if (viewerChanged) {
-    if (gConfig.viewerEnabled) {
-      scheduleNextViewerSummary();
-      // #313 follow-up: also publish immediately so a new network profile (or a
-      // freshly enabled viewer) gets its summary within the next Notehub sync
-      // instead of waiting for the next 6-hour slot.
-      publishViewerSummary();
-      Serial.println(F("Viewer device enabled/updated - summary published"));
-    } else {
-      gNextViewerSummaryEpoch = 0.0;
-      Serial.println(F("Viewer device disabled"));
-    }
-  }
-  
-  // Reinitialize Notecard if Product UID changed
-  if (productUidChanged) {
-    Serial.println(F("Product UID changed, reinitializing Notecard..."));
-    initializeNotecard();
   }
 
   // Respond with success

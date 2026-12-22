@@ -20,7 +20,7 @@ pictures, where a test names none of its own.
 | Client configuration | What became of the configuration: on its way (the page looks again each minute), confirmed, refused, given up. An answer to an older configuration does not count |
 | Login | The page goes on only to pages of this server, whatever stands behind `redirect=` |
 | Contacts | A contact without a chosen alarm gets every alarm, and the filters show it so. Its last chosen alarm is asked for before it goes. A choice that the configuration no longer has is kept and named. Names and ids may hold quotes |
-| Server Settings | A new recipient sends that list alone, not the contacts as they stood when the page was opened. **Discover** asks for the host on the page. The update card offers an installation only on a server that can install one |
+| Server Settings | A new recipient sends that list alone, not the contacts as they stood when the page was opened. **Discover** asks for the host on the page. A password that is too long is refused by the server and stays on the page: it is not cut. The update card offers an installation only on a server that can install one |
 | Daily Report Editor | Nothing is saved over a format that could not be read, and a format that the server could not write is told |
 | Serial Monitor | **Clear Display** lasts. Lines of another day carry their date. The box stays where the reader has scrolled it. A client's answer appears by itself |
 
@@ -29,7 +29,8 @@ page that starts to use something new stops the test with the name of what is mi
 
 ## The C++ test
 
-`server_pages_test.cpp` holds what the server answers three of these pages. The functions are the
+`server_pages_test.cpp` holds what the server answers three of these pages, and what it does with the
+settings that it is sent. The functions are the
 sketch's own text, copied by name into the build folder with `../tools/lift_from_sketch.py` and
 `../ftp_transfer/lift_blocks.py`.
 
@@ -39,6 +40,15 @@ sketch's own text, copied by name into the build folder with `../tools/lift_from
 - **Server Settings** (`buildUsbUpdateStatus()`, `newerFirmwareWaits()`): what the update card says,
   and that the version that runs is no news, although the Notecard keeps its file after an update
   over USB.
+- **Settings that come in** (`handleServerSettingsPost()`, `handleConfigPost()`,
+  `setServerSettings()`): `POST /api/server-settings` and the `server` part of `POST /api/config`
+  take the same settings by the same rules. All of a request is taken or nothing: a text that is too
+  long or an address that is none is refused with the reason, and the settings in use stay as they
+  were. What a request leaves out stays too. The answer says when the settings are in use and could
+  not be saved. Up to v2.3.1 a text was cut to its place, the settings before a refused one were
+  already in use, and `/api/config` said OK before anything was saved.
+- **Phone numbers** (`samePhoneNumber()`): `(555) 010-0001` and `+1 555 010 0001` are one phone. It
+  gets one text, and an opt-out counts for both ways of writing.
 - **Serial Monitor** (`handleSerialLogsGet()`, `handleSerialLogsDownload()`,
   `addClientSerialLog()`, `findOrCreateClientSerialBuffer()`): a request gets the newest lines, up
   to v2.3.1 the oldest. A client answers every request with its last lines, and each is kept once.

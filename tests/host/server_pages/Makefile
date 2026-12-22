@@ -1,7 +1,7 @@
 # Host tests for the server's web pages: the scripts of its dashboard, Transmission Log,
 # configuration page, login, contacts, settings, Daily Report Editor and Serial Monitor, run as a
-# person uses them (server_pages_test.js), and what the server answers three of them
-# (server_pages_test.cpp). See README.md.
+# person uses them (server_pages_test.js), what the server answers three of them, and what it does
+# with the settings that it is sent (server_pages_test.cpp). See README.md.
 #
 #   make -C tests/host/server_pages test ARDUINOJSON_DIR=/path/to/ArduinoJson/src   # v7.4.3
 #
@@ -39,17 +39,22 @@ OPTIMIZE := -O2 -Werror
 # header, the lifting stops the build and names it: these lists then follow the sketch.
 SERVER_DEFINES   := MAX_CLIENT_CONFIG_SNAPSHOTS CLIENT_CONFIG_SNAPSHOT_PAYLOAD_MAX \
                     SERVER_SERIAL_BUFFER_SIZE MAX_CLIENT_SERIAL_LOGS \
-                    SERIAL_DEFAULT_MAX_ENTRIES SERIAL_STALE_SECONDS
+                    SERIAL_DEFAULT_MAX_ENTRIES SERIAL_STALE_SECONDS FTP_PORT_DEFAULT \
+                    UPDATE_POLICY_DISABLED UPDATE_POLICY_AUTO_DFU
 SERVER_STRUCTS   := SensorRecord ClientConfigSnapshot GitHubFirmwareTargetState SerialLogEntry \
-                    ServerSerialBuffer ClientSerialBuffer
+                    ServerSerialBuffer ClientSerialBuffer ServerConfig HistorySettings
 SERVER_VARIABLES := gSensorRecords gSensorRecordCount gClientConfigs gClientConfigCount \
-                    gServerSerial gClientSerialBuffers gClientSerialBufferCount
+                    gServerSerial gClientSerialBuffers gClientSerialBufferCount \
+                    gConfig gConfigDirty gConfigUnread gLastConfigPurgeCount
 SERVER_FUNCTIONS := findClientConfigSnapshot configuredAlarmText addContactSite addContactAlarm \
                     addContactChoices compareFirmwareVersions newerFirmwareWaits \
                     buildUsbUpdateStatus addEpochSeconds buildSerialLogCsvLine \
                     serialLogsPassedOver handleSerialLogsGet handleSerialLogsDownload \
                     addServerSerialLog findOrCreateClientSerialBuffer addClientSerialLog \
-                    handleSerialLog
+                    handleSerialLog saveConfig saveConfigOverUnread parseDottedQuad \
+                    takeSettingText settingSwitch settingNumber takeFingerprint takeViewerNetwork \
+                    takeFtpSettings takeServerSettings useServerConfig setServerSettings \
+                    handleServerSettingsPost handleConfigPost phoneDigits samePhoneNumber
 # In the shared header.
 COMMON_DEFINES   := MAX_SENSOR_RECORDS CLIENT_SERIAL_BUFFER_SIZE FIRMWARE_VERSION
 
