@@ -30,6 +30,16 @@ lifter.DEFINES = [
     'ALARM_PENDING_LOW',
     'ALARM_PENDING_TRIGGERED',
     'ALARM_PENDING_NOT_TRIGGERED',
+    'POWER_ECO_ENTER_VOLTAGE',
+    'POWER_LOW_ENTER_VOLTAGE',
+    'POWER_CRITICAL_ENTER_VOLTAGE',
+    'POWER_CRITICAL_EXIT_VOLTAGE',
+    'POWER_LOW_EXIT_VOLTAGE',
+    'POWER_ECO_EXIT_VOLTAGE',
+    'POWER_STATE_DEBOUNCE_COUNT',
+    'POWER_STATE_PERIODIC_LOG_MS',
+    'POWER_STATE_TRANSITION_LOG_MIN_MS',
+    'SOLAR_BAT_FAIL_DECAY_MS',
 ]
 lifter.ADJUSTABLE = []
 lifter.ENUMS = [
@@ -41,6 +51,7 @@ lifter.ENUMS = [
     'HallEffectDetectionMethod',
     'RelayTrigger',
     'RelayMode',
+    'PowerState',
 ]
 lifter.STRUCTS = ['MonitorConfig', 'ClientConfig', 'MonitorRuntime']
 lifter.FUNCTIONS = []
@@ -56,6 +67,10 @@ READING_FUNCTIONS = [
     'readAnalogSensor',
     'measureVinDividerVoltage',
     'evaluateUnload',
+    'roundTo',
+    'checkBatteryAlerts',
+    'powerStateLimit',
+    'updatePowerState',
 ]
 
 

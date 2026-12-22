@@ -1,7 +1,8 @@
 // Host tests for what the client makes of a sensor's reading, in
 // TankAlarm-112025-Client-BluesOpta.ino: validateSensorReading(), which tells a failed sensor
 // from a good one, readAnalogSensor() and measureVinDividerVoltage(), which turn the counts of
-// the Opta's own inputs into a level and a battery voltage, and evaluateUnload().
+// the Opta's own inputs into a level and a battery voltage, evaluateUnload(), and what follows
+// from the battery's voltage: checkBatteryAlerts() and updatePowerState().
 //
 // The code under test is not copied into this file: lift_readings_code.py lifts it out of the
 // sketch when the suite is built. What it calls and does not test stands below: the notes to the
@@ -66,6 +67,40 @@ static void publishNote(const char *file, JsonDocument &doc, bool syncNow) {
   CHECK(syncNow);
   gNotes.push_back(doc["y"].as<const char *>());
 }
+static unsigned long gMillis;
+static unsigned long millis() { return gMillis; }
+
+// The battery: its alarms, and the client's power state with the changes that the server is told.
+static BatteryAlertType gLastBatteryAlert;
+static float gLastBatteryAlertVoltage;
+static unsigned long gLastBatteryAlarmMillis;
+static std::vector<BatteryAlertType> gBatteryAlarms;
+static void sendBatteryAlarm(BatteryAlertType alert, float) { gBatteryAlarms.push_back(alert); }
+static float gBatteryVolts;
+static float getEffectiveBatteryVoltage() { return gBatteryVolts; }
+static PowerState gPowerState, gPreviousPowerState;
+static float gEffectiveBatteryVoltage;
+static uint8_t gPowerStateDebounce;
+static unsigned long gPowerStateChangeMillis, gLastPowerStateLogMillis, gLastPowerStateTransitionLogMillis;
+static std::vector<PowerState> gPowerStatesSent;
+static void sendPowerStateChange(PowerState, PowerState to, float) { gPowerStatesSent.push_back(to); }
+static const char *getPowerStateDescription(PowerState) { return ""; }
+static unsigned long getPowerStateSleepMs(PowerState) { return 0; }
+static void addSerialLog(const char *) {}
+// Its battery-failure fallback has the solar_state suite to itself.
+static bool gSolarOnlyBatteryFailed, gSolarOnlyStartupComplete, gSolarOnlySensorsReady;
+static uint8_t gSolarOnlyBatFailCount;
+static unsigned long gSolarOnlyBatFailLastIncrMillis;
+static void takeStoredSolarCounters() {}
+static void saveSolarStateToFlash() {}
+// No sensor here has a relay.
+#define MAX_RELAYS 4
+#define RELAY_SRC_ALARM 1
+static void setRelayState(uint8_t, bool on) { CHECK(!on); }
+static bool isMonitorRelayActive(uint8_t) { return false; }
+static void triggerRemoteRelays(const char *, uint8_t, bool) {}
+static void activateRelayForMonitor(uint8_t, uint8_t, int, unsigned long) {}
+
 static bool checkAlarmRateLimit(uint8_t, const char *) { return true; }
 static double currentEpoch() { return 1796515200.0; }
 static uint32_t noteEpochMinute(double epoch) { return (uint32_t)epoch; }
@@ -337,6 +372,109 @@ static void theLargerDropCounts() {
   CHECK(gUnloads.size() == 2);
 }
 
+// ---------------------------------------------------------------------------------------------
+// The battery's voltage: its alarms and the power states
+// ---------------------------------------------------------------------------------------------
+
+// The alarms of a battery that is read every 5 minutes and has these voltages, one after the other.
+static std::vector<BatteryAlertType> alarmsOf(std::initializer_list<float> readings) {
+  BatteryConfig config;
+  initBatteryConfig(&config, BATTERY_TYPE_AGM, 12);  // low 12.0, critical 11.8, high 14.8
+  BatteryData battery = {};
+  battery.valid = true;
+  strcpy(battery.mode, "vin-divider");
+  gLastBatteryAlert = BATTERY_ALERT_NONE;
+  gBatteryAlarms.clear();
+  gMillis = 1000;
+  for (float volts : readings) {
+    gMillis += 5UL * 60UL * 1000UL;
+    battery.voltage = volts;
+    checkBatteryAlerts(battery, config);
+  }
+  return gBatteryAlarms;
+}
+
+// Up to v2.3.1 a critical battery sent its alarm, with a text to people's phones, at every look
+// at it. Each one also starts the modem, on a battery that is nearly empty.
+static void aCriticalBatteryAlarmsAtOnceAndThenOnceAnHour() {
+  typedef std::vector<BatteryAlertType> Alarms;
+  const BatteryAlertType low = BATTERY_ALERT_LOW, critical = BATTERY_ALERT_CRITICAL;
+  CHECK(alarmsOf({11.7f}) == Alarms({critical}));
+  CHECK(alarmsOf({11.7f, 11.7f, 11.7f, 11.7f, 11.7f, 11.7f, 11.7f, 11.7f, 11.7f, 11.7f, 11.7f, 11.7f}) ==
+        Alarms({critical}));
+  CHECK(alarmsOf({11.7f, 11.7f, 11.7f, 11.7f, 11.7f, 11.7f, 11.7f, 11.7f, 11.7f, 11.7f, 11.7f, 11.7f, 11.7f}) ==
+        Alarms({critical, critical}));
+  // Worse is told at once, better is not.
+  CHECK(alarmsOf({12.3f, 11.9f, 11.7f}) == Alarms({low, critical}));
+  CHECK(alarmsOf({11.7f, 11.9f, 11.7f, 11.9f, 11.7f}) == Alarms({critical}));
+  // Good again (12.2 V) ends it: the next one is new.
+  CHECK(alarmsOf({11.9f, 12.1f, 11.9f}) == Alarms({low}));
+  CHECK(alarmsOf({11.9f, 12.3f, 11.9f}) == Alarms({low, low}));
+  CHECK(alarmsOf({11.7f, 12.3f, 11.7f}) == Alarms({critical, critical}));
+  CHECK(alarmsOf({11.9f, 15.0f, 15.0f}) == Alarms({low, BATTERY_ALERT_HIGH}));
+}
+
+// The state in the log is that of the alarms.
+static void theBatterysStateInAWord() {
+  BatteryConfig config;
+  initBatteryConfig(&config, BATTERY_TYPE_AGM, 12);
+  const struct { float volts; const char *word; } kStates[] = {
+      {15.0f, "charging/high"}, {14.7f, "good"}, {12.1f, "good"}, {12.0f, "low"},
+      {11.9f, "low"}, {11.8f, "critical"}, {10.0f, "critical"}};
+  for (const auto &state : kStates) {
+    CHECK(strcmp(getBatteryStateDescription(state.volts, &config), state.word) == 0);
+  }
+}
+
+// The state that the client is in once the battery has had this voltage for a while.
+static PowerState stateAt(float volts) {
+  gBatteryVolts = volts;
+  for (int i = 0; i < 4 * POWER_STATE_DEBOUNCE_COUNT; ++i) {
+    gMillis += 100;
+    updatePowerState();
+  }
+  return gPowerState;
+}
+
+static void theClientSavesPowerOn12And24Volts() {
+  memset(&gConfig, 0, sizeof(gConfig));
+  // No battery is chosen (0), a 12 V one, a 24 V one.
+  for (int nominal : {0, 12, 24}) {
+    gConfig.batteryMonitor.nominalVoltage = (uint8_t)nominal;
+    const float times = nominal == 24 ? 2.0f : 1.0f;
+    gPowerState = POWER_STATE_NORMAL;
+    gPowerStatesSent.clear();
+    CHECK(stateAt(12.05f * times) == POWER_STATE_NORMAL);
+    CHECK(stateAt(11.95f * times) == POWER_STATE_ECO);
+    CHECK(stateAt(12.35f * times) == POWER_STATE_ECO);
+    CHECK(stateAt(12.45f * times) == POWER_STATE_NORMAL);
+    CHECK(stateAt(11.75f * times) == POWER_STATE_LOW_POWER);
+    CHECK(stateAt(12.25f * times) == POWER_STATE_LOW_POWER);
+    CHECK(stateAt(11.45f * times) == POWER_STATE_CRITICAL_HIBERNATE);
+    CHECK(stateAt(12.15f * times) == POWER_STATE_CRITICAL_HIBERNATE);
+    CHECK(stateAt(12.21f * times) == POWER_STATE_LOW_POWER);
+    CHECK(stateAt(12.35f * times) == POWER_STATE_ECO);
+    CHECK(stateAt(13.00f * times) == POWER_STATE_NORMAL);
+    CHECK(gPowerStatesSent.size() == 7);
+  }
+
+  // 24 V chosen for a 12 V battery: awake, to take the configuration that puts it right.
+  for (float volts : {10.0f, 12.6f, 14.8f}) {
+    gPowerState = POWER_STATE_NORMAL;
+    CHECK((stateAt(volts) == POWER_STATE_NORMAL) == (volts > 12.0f));
+  }
+
+  // Limits of the configuration's own are taken as they are.
+  gConfig.powerEcoEnterV = 25.0f;
+  gConfig.powerEcoExitV = 25.5f;
+  gPowerState = POWER_STATE_NORMAL;
+  CHECK(stateAt(25.1f) == POWER_STATE_NORMAL);
+  CHECK(stateAt(24.9f) == POWER_STATE_ECO);
+
+  // Without a voltage there is no state to save power by.
+  CHECK(stateAt(0.0f) == POWER_STATE_NORMAL);
+}
+
 int main() {
   aLevelThatStandsStillIsStuck();
   aSwitchThatStandsStillIsNotStuck();
@@ -348,6 +486,9 @@ int main() {
   anUnloadToTheSensorReportsTheEmptyHeight();
   anUnloadUnderAnUltrasonicSensorReportsTheLevel();
   theLargerDropCounts();
+  aCriticalBatteryAlarmsAtOnceAndThenOnceAnHour();
+  theBatterysStateInAWord();
+  theClientSavesPowerOn12And24Volts();
 
   if (failures != 0) {
     printf("client_readings: %d of %d checks FAILED\n", failures, checks);

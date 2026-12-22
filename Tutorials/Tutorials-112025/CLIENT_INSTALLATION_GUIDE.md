@@ -155,7 +155,7 @@ Press **+ Add Sensor**. A Client takes up to 8.
 
 ### On a Battery
 
-A solar Client that knows its battery voltage saves power as the battery goes down (values for a 12V battery):
+A solar Client that knows its battery voltage saves power as the battery goes down (values for a 12V battery, doubled for a 24V one):
 
 | State | Below | Back at | What changes |
 |-------|-------|---------|--------------|

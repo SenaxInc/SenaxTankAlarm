@@ -450,15 +450,14 @@ inline void initBatteryConfig(BatteryConfig* config, BatteryType type, uint8_t n
 }
 
 /**
- * Get human-readable battery state description based on voltage thresholds.
+ * The battery's state in a word, by the limits of the battery alerts.
  */
 inline const char* getBatteryStateDescription(float voltage, const BatteryConfig* config) {
   if (!config) return "unknown";
   if (voltage >= config->highVoltage) return "charging/high";
-  if (voltage >= config->normalVoltage) return "good";
-  if (voltage >= config->lowVoltage) return "low";
-  if (voltage >= config->criticalVoltage) return "critical";
-  return "dead";
+  if (voltage > config->lowVoltage) return "good";
+  if (voltage > config->criticalVoltage) return "low";
+  return "critical";
 }
 
 #endif // TANKALARM_BATTERY_H

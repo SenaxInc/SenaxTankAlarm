@@ -1,6 +1,6 @@
 # Host tests for what the client makes of a sensor's reading, in
 # TankAlarm-112025-Client-BluesOpta/TankAlarm-112025-Client-BluesOpta.ino: failed sensors, the
-# Opta's own inputs and unloads. See ../README.md.
+# Opta's own inputs, unloads, the battery's alarms and power states. See ../README.md.
 #
 #   make -C tests/host/client_readings test ARDUINOJSON_DIR=/path/to/ArduinoJson/src    # v7.4.3
 #

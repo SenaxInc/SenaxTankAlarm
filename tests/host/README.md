@@ -53,7 +53,7 @@ Most C++ suites test headers with no Arduino or mbed dependencies: the code unde
 | `alarm_debounce` | When a level or float switch alarm starts and ends: samples in a row, hysteresis (`TankAlarm_AlarmDebounce.h`, client) |
 | `calibration_log` | The server's log of calibration readings: one entry per line, notes cut to fit, the time of a reading (`TankAlarm_CalibrationLog.h`) |
 | `client_config` | The client's configuration file: saved, read back, too large, cut off. And a sensor's entry in a configuration from the server: what is left out is switched off |
-| `client_readings` | What the client makes of a reading: a failed or stuck sensor, the Opta's own inputs, a battery behind a divider, a tank that was emptied |
+| `client_readings` | What the client makes of a reading: a failed or stuck sensor, the Opta's own inputs, a battery behind a divider, a tank that was emptied; and the battery's alarms and power states, on 12 and 24 V |
 | `config_start` | What the client and the server do with their saved configuration at a start. Defaults never replace one that could not be read |
 | `config_time` | The time that a configuration is sent with, and which confirmation from a client counts |
 | `daily_parts` | Which note is the first part of a daily report (`TankAlarm_DailyParts.h`, server) |

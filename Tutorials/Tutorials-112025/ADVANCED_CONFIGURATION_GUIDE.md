@@ -99,7 +99,7 @@ Some settings exist in the firmware and have no field on a page. You send them w
 | `solarCharger.slaveId`, `.baudRate` | 1, 9600 | Address and speed of the SunSaver's Modbus connection |
 | `vinMonitor.pollIntervalSec` | 300 | Seconds between two readings of the voltage divider |
 
-> **24V batteries:** the page's *Battery Pack Voltage* does not change the limits above, although its hint says so. On a 24V battery with a SunSaver set them yourself to twice the values. Otherwise the Client never saves power, and reports a battery voltage that is too high.
+> **24V batteries:** the page's *Battery Pack Voltage* doubles the defaults of the six power-saving limits, but not the SunSaver's three alarm limits. On a 24V battery with a SunSaver set those yourself to twice the values. Otherwise the Client reports every hour that the battery voltage is too high. Firmware up to v2.3.1 doubles none of them: there, set all nine.
 
 ### Each Sensor
 

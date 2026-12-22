@@ -8928,21 +8928,12 @@ static void checkBatteryAlerts(const BatteryData &data, const BatteryConfig &cfg
     }
   }
   
-  // Send alert if needed (with rate limiting)
+  // What is new is sent at once, the same again once an hour. A battery that comes up from
+  // critical to low is still the same: at the limit it would go to and fro with every poll.
   if (alert != BATTERY_ALERT_NONE) {
-    bool shouldSend = false;
-    
-    // Always send critical alerts immediately
-    if (alert == BATTERY_ALERT_CRITICAL) {
-      shouldSend = true;
-    }
-    // For other alerts, check rate limiting
-    else if (alert != gLastBatteryAlert || 
-             now - gLastBatteryAlarmMillis >= BATTERY_ALARM_MIN_INTERVAL_MS) {
-      shouldSend = true;
-    }
-    
-    if (shouldSend) {
+    const bool isNew = (alert != gLastBatteryAlert) &&
+                       !(alert == BATTERY_ALERT_LOW && gLastBatteryAlert == BATTERY_ALERT_CRITICAL);
+    if (isNew || now - gLastBatteryAlarmMillis >= BATTERY_ALARM_MIN_INTERVAL_MS) {
       // SMS-1 fix: no gNotecardAvailable gate — sendBatteryAlarm buffers via publishNote.
       sendBatteryAlarm(alert, data.voltage);
       gLastBatteryAlert = alert;
@@ -9641,6 +9632,16 @@ static float getEffectiveBatteryVoltage() {
   return hasVoltage ? voltage : 0.0f;
 }
 
+// A limit of the power states: the configuration's own, or the default, which is for a 12 V
+// battery and counts twice for a 24 V one. The battery has to read like one, too: with a 12 V
+// battery and 24 V chosen by mistake the client would go to sleep, and asleep it takes no
+// configuration that puts it right.
+static float powerStateLimit(float configured, float for12V, float voltage) {
+  if (configured > 0.0f) return configured;
+  const bool is24V = (gConfig.batteryMonitor.nominalVoltage == 24) && (voltage > SOLAR_24V_SYSTEM_MIN_V);
+  return is24V ? 2.0f * for12V : for12V;
+}
+
 /**
  * Evaluate battery voltage and update the power conservation state.
  * Uses hysteresis thresholds to prevent rapid oscillation:
@@ -9662,12 +9663,12 @@ static void updatePowerState() {
   gEffectiveBatteryVoltage = voltage;
   
   // Use remote-tunable thresholds if configured, otherwise compile-time defaults
-  const float ecoEnter      = (gConfig.powerEcoEnterV > 0.0f) ? gConfig.powerEcoEnterV : POWER_ECO_ENTER_VOLTAGE;
-  const float lowEnter      = (gConfig.powerLowEnterV > 0.0f) ? gConfig.powerLowEnterV : POWER_LOW_ENTER_VOLTAGE;
-  const float criticalEnter = (gConfig.powerCriticalEnterV > 0.0f) ? gConfig.powerCriticalEnterV : POWER_CRITICAL_ENTER_VOLTAGE;
-  const float ecoExit       = (gConfig.powerEcoExitV > 0.0f) ? gConfig.powerEcoExitV : POWER_ECO_EXIT_VOLTAGE;
-  const float lowExit       = (gConfig.powerLowExitV > 0.0f) ? gConfig.powerLowExitV : POWER_LOW_EXIT_VOLTAGE;
-  const float criticalExit  = (gConfig.powerCriticalExitV > 0.0f) ? gConfig.powerCriticalExitV : POWER_CRITICAL_EXIT_VOLTAGE;
+  const float ecoEnter      = powerStateLimit(gConfig.powerEcoEnterV, POWER_ECO_ENTER_VOLTAGE, voltage);
+  const float lowEnter      = powerStateLimit(gConfig.powerLowEnterV, POWER_LOW_ENTER_VOLTAGE, voltage);
+  const float criticalEnter = powerStateLimit(gConfig.powerCriticalEnterV, POWER_CRITICAL_ENTER_VOLTAGE, voltage);
+  const float ecoExit       = powerStateLimit(gConfig.powerEcoExitV, POWER_ECO_EXIT_VOLTAGE, voltage);
+  const float lowExit       = powerStateLimit(gConfig.powerLowExitV, POWER_LOW_EXIT_VOLTAGE, voltage);
+  const float criticalExit  = powerStateLimit(gConfig.powerCriticalExitV, POWER_CRITICAL_EXIT_VOLTAGE, voltage);
   
   // Determine the proposed state based on current voltage and hysteresis direction
   PowerState proposed;
