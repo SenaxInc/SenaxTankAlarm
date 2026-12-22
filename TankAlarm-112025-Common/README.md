@@ -145,7 +145,7 @@ What the SunSaver MPPT knows beside a poll's four values: whether it is about to
 - `Record`, `noteAlert()`, `noteDay()`, `writePage()` - The server's side: what is known of a client's charger, by its alarms and daily reports (an empty `chg` says that nothing was read), and the client's `chg` for the site page's badge, without what is more than 48 hours old beside newer word (`RECENT_SEC`)
 - `wantsText()`, `newsOf()`, `notTold()`, `owe()`, `owesAny()`, `Owed`, `noteTold()`, `standing()`, `overruled()` - Which alarms get a text and an email, and which of their faults, which of those were not told within the last 12 hours, or were over in between, what is still owed of the one and of the other (an alarm whose note comes twice is owed once), whether anything is, that one went out, and which of the faults that it tells of, or whether all of it, is over by now
 - `hold()`, `tellsHeld()` - What an alarm said that was not told because the same had been within the last 12 hours, of LOAD or of a fault, until a note that comes late shows that it was otherwise in between. Of LOAD not where a newer event was told since
-- `Texted` - The phone numbers that a text went out to, for the next try at the others
+- `Texted` - The phone numbers that a text went out to, for the next try at the others: 12 at most, and nobody gets the text once they are full (`full()`)
 
 ### TankAlarm_Battery.h
 Battery voltage monitoring sourced from the SunSaver MPPT (Modbus RS-485) or an external analog Vin voltage divider — auto-selected by the client's `getEffectiveBatteryVoltage()` with strict MPPT > Vin-divider priority. The Notecard `card.voltage` API is **not** used on the Blues "Wireless for Opta" carrier (the Notecard V+ is the regulated ~5V DC-DC rail, not the battery).

@@ -13313,6 +13313,23 @@ static void testChargerAlarmsOwedAndNewer() {
     CHECK_TEXT(chargerOwed(), "");
     CHECK(gSmsTries == (way == 0 ? 2 : 1) && gEmailTries.size() == (way == 0 ? 3U : 2U));
   }
+  // A report says nothing of the battery where the controller is starting up, or has LOAD off after a
+  // fault or by a command: the warning is told all the same.
+  for (const char *load : {"0", "4", "5"}) {
+    freshServer();
+    siteKnown(kSilas, "Silas");
+    gSmsRefused = true;
+    gCardRefusing = "Silas";
+    chargerAlarm(0, "load_cut_near", ",\"lvd\":11.5");
+    gSmsRefused = false;
+    gCardRefusing.clear();
+    chargerReport(kDay0 + 120, 130, std::string("{\"ls\":") + load + ",\"lvd\":11.5,\"flt\":[0,0,0]}");
+    CHECK_TEXT(newTexts(), "");
+    CHECK_TEXT(chargerOwed(), "load_cut_near:te");
+    passesAfter(300000);
+    CHECK_TEXT(newTexts(), kNearText);
+    CHECK_TEXT(chargerOwed(), "");
+  }
 
   // The text of one fault is owed, and its email went out: the text of the next one names both, and its
   // email the new one alone. A report between the two that had read that the first is over takes it out
@@ -14006,6 +14023,58 @@ static void testTextFailed() {
   chargerAlarm(1000, "load_cut", ",\"lvd\":11.5");
   CHECK_TEXT(chargerOwed(), "");
   CHECK(gSms.size() == 2 && gEmails.empty() && gLiveJ == 0 && gOpenFiles == 0);
+}
+
+// While the text is refused for one number, the contacts change from one try to the next. It goes to as many
+// numbers as are kept of those that have it, and to nobody after that, who would get it again at every try.
+static void testChargerTextWhileTheContactsChange() {
+  const auto numberOf = [](unsigned n) { return "+1555000" + std::to_string(1000 + n); };
+  const auto contacts = [&numberOf](unsigned from, unsigned count, bool refused) {
+    std::string json = "{\"contacts\":[{\"id\":\"r\",\"phone\":\"+15559999999\"}", ids = refused ? ",\"r\"" : "";
+    for (unsigned n = from; n < from + count; ++n) {
+      json += ",{\"id\":\"" + std::to_string(n) + "\",\"phone\":\"" + numberOf(n) + "\"}";
+      ids += ",\"" + std::to_string(n) + "\"";
+    }
+    setContacts((json + "],\"smsAlertRecipients\":[" + ids.substr(1) + "]}").c_str());
+  };
+  for (unsigned each : {1U, 4U, 5U, 9U}) {
+    freshServer();
+    siteKnown(kSilas, "Silas");
+    gSmsSketch = true;
+    gCardRefusing = "+15559999999";
+    std::vector<std::string> has;
+    unsigned first = 0;
+    const auto next = [&]() {
+      contacts(first, each, true);
+      for (unsigned n = first; n < first + each && has.size() < 12; ++n) {
+        has.push_back(numberOf(n));
+      }
+      first += each;
+    };
+    next();
+    chargerAlarm(0, "load_cut_near", ",\"lvd\":11.5");
+    CHECK(gSmsTo == has);
+    while (has.size() < 12) {
+      CHECK_TEXT(chargerOwed(), "load_cut_near:t");
+      next();
+      passAfter(300000);
+      CHECK(gSmsTo == has);
+    }
+    // Nobody else, also none of those that had no text of it yet, and then it is owed no more.
+    for (int more = 0; more < 3; ++more) {
+      contacts(first + 10 * (unsigned)more, each, true);
+      passAfter(300000);
+      CHECK(gSmsTo == has);
+    }
+    CHECK_TEXT(chargerOwed(), "");
+    // The next alarm goes to all of them.
+    gCardRefusing.clear();
+    gSmsTo.clear();
+    contacts(0, 10, false);
+    chargerAlarm(4000, "load_cut", ",\"lvd\":11.5");
+    CHECK(gSmsTo.size() == 10);
+    CHECK_TEXT(chargerOwed(), "");
+  }
 }
 
 // A text that the Notecard takes for some of its numbers alone: the others are owed it, and each has it
@@ -14716,6 +14785,7 @@ int main() {
   testChargerEmailWaitsForServerUid();
   testChargerAlarmPasses();
   testTextFailed();
+  testChargerTextWhileTheContactsChange();
   testChargerTextToSomeNumbers();
   testChargerInDailyReports();
   testChargerThatIsSilent();

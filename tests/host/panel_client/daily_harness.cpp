@@ -159,16 +159,16 @@ static bool publishNote(const char *fileName, JsonDocument &doc, bool syncNow, b
   gNotes.push_back({fileName, json, syncNow, gNow, taken});
   return true;
 }
-// The Notecard, for the one request that sendDailyReport() makes of it itself: the sync of a
-// report whose last part did not ask for one. A request is noted when it is sent, with how many
-// notes had gone out by then. Every request ever sent is counted, and so is every one that a
-// check expected (checkSync()): main() holds the two against each other at the end, so a
-// request in a case that does not look for one fails there. (And the hub settings, which
-// testChargerOnlyIsConfigured() looks at: what a request was given is noted as "key=value;".
-// Its name also goes into gCardTrace, among the kicks of the watchdog, which
-// testHubSettingsKickTheWatchdog() and testSyncWhenTheLastIsLeftOut() look at.) A request holds
-// the loop for gRequestMs, which a case can set to an answer late within the Notecard library's
-// 30 seconds a try, and the time of the last kick is kept.
+// The Notecard, for the requests that sendDailyReport() makes of it itself: the sync of a report
+// whose last part did not ask for one, and the Notecard's UID where the client does not have it
+// yet. A request is noted when it is sent, with how many notes had gone out by then. Every request
+// ever sent is counted, and so is every one that a check expected (checkSync()): main() holds the
+// two against each other at the end, so a request in a case that does not look for one fails
+// there. (And the hub settings, which testChargerOnlyIsConfigured() looks at: what a request was
+// given is noted as "key=value;". Its name also goes into gCardTrace, among the kicks of the
+// watchdog, which testHubSettingsKickTheWatchdog() and testSyncWhenTheLastIsLeftOut() look at.) A
+// request holds the loop for gRequestMs, which a case can set to an answer late within the
+// Notecard library's 30 seconds a try, and the time of the last kick is kept.
 struct J {
   std::string name;
   std::string fields;
@@ -181,7 +181,8 @@ struct SentRequest {
 static std::vector<SentRequest> gRequests;
 static unsigned long gRequestsEver = 0, gRequestsExpected = 0;
 static bool gNoRequestMemory = false;  // newRequest() gives none
-static bool gRequestFails = false;     // sendRequest() says that it failed
+static bool gRequestFails = false;     // sendRequest() says that it failed, and no answer comes
+static std::string gNotecardUid;       // what hub.get gives, empty: nothing
 static std::string gCardTrace;
 static unsigned long gRequestMs = 0, gLastKickMillis = 0;
 static void dfuKickWatchdog() {
@@ -198,14 +199,16 @@ struct NotecardStub {
     delete req;
     return !gRequestFails;
   }
-  // A request that waits for its answer: the answer has nothing in it (no "err").
+  // A request that waits for its answer: the answer has nothing in it (no "err"), but the
+  // Notecard's UID where that was asked for (JGetString()).
   J *requestAndResponse(J *req) {
     gRequests.push_back({req->name, gNotes.size(), req->fields});
     gCardTrace += req->name + " ";
     gMillis += gRequestMs;
     ++gRequestsEver;
+    J *rsp = gRequestFails ? nullptr : new J{req->name, ""};
     delete req;
-    return new J{"answer", ""};
+    return rsp;
   }
   void deleteResponse(J *rsp) { delete rsp; }
 };
@@ -219,7 +222,10 @@ static void JAddIntToObject(J *req, const char *key, int value) {
 static void JAddBoolToObject(J *req, const char *key, bool value) {
   req->fields += std::string(key) + (value ? "=true;" : "=false;");
 }
-static const char *JGetString(J *, const char *) { return nullptr; }
+static const char *JGetString(J *rsp, const char *key) {
+  return rsp->name == "hub.get" && strcmp(key, "device") == 0 && !gNotecardUid.empty() ? gNotecardUid.c_str() : nullptr;
+}
+static bool gConfigDirty = false;  // the client's settings are to be saved
 // What setup() and loop() do for a client's monitors and for a client that awaits its
 // configuration (testChargerOnlyIsConfigured()): counted, and the registrations' reasons kept.
 static int gSamples = 0;
@@ -430,6 +436,8 @@ static void start(uint8_t monitors, bool dailyOn) {
   gNotecardAvailable = true;
   gNoRequestMemory = false;
   gRequestFails = false;
+  gNotecardUid.clear();
+  gConfigDirty = false;
   gSerial.clear();
   gSerialLogs.clear();
   gStorage = true;
@@ -3068,7 +3076,7 @@ static void testChargerInTheReport() {
   CHECK_TEXT(gNotes.size() == 1 ? chargerIn(gNotes[0].json) : "", ofNow);
 
   // The server takes no report of a client that goes by its label, or files it as another client's:
-  // the day goes on until the client has the UID of its Notecard.
+  // each report asks for the Notecard's UID first, and the day goes on until one goes out under it.
   char uidBefore[sizeof(gDeviceUID)];
   memcpy(uidBefore, gDeviceUID, sizeof(gDeviceUID));
   strcpy(gDeviceUID, "dev:Silas tank");
@@ -3080,16 +3088,38 @@ static void testChargerInTheReport() {
   r.chargeTenths += 17;
   chargerPoll(kSunB, 0.07f, r, 62 * kMin);
   const std::string whole = "\"chg\":{\"ls\":1,\"lvd\":11.12,\"flt\":[0,0,0],\"ai\":17,\"aih\":1,\"ao\":0,\"aoh\":1,\"ta\":[19,19],\"th\":31}";
-  for (int report = 0; report < 4; ++report) {
-    if (report == 2) {
-      memcpy(gDeviceUID, uidBefore, sizeof(gDeviceUID));
-      strcpy(gConfig.deviceUid, gDeviceUID);
-    }
+  // The Notecard is not there, it does not answer, it has no memory for the question, it answers
+  // without a UID, it gives one, and it is not asked again.
+  enum { NOT_THERE, SILENT, NOT_ASKED, WITHOUT_IT, GIVES_IT, KNOWN, CASES };
+  for (int report = 0; report < CASES; ++report) {
+    gNotecardAvailable = report != NOT_THERE;
+    gRequestFails = report == SILENT;
+    gNoRequestMemory = report == NOT_ASKED;
+    gNotecardUid = report >= GIVES_IT ? uidBefore : "";
+    gConfigDirty = false;
     gNotes.clear();
+    gRequests.clear();
     sendDailyReport();
     CHECK_NUM(gNotes.size(), 1);
-    CHECK_TEXT(gNotes.empty() ? "" : chargerIn(gNotes[0].json), report < 3 ? whole : ofNow);
+    CHECK_TEXT(gNotes.empty() ? "" : chargerIn(gNotes[0].json), report < KNOWN ? whole : ofNow);
+    const std::string client = std::string("{\"c\":\"") + (report < GIVES_IT ? "dev:Silas tank" : uidBefore) + "\",";
+    CHECK(gNotes.empty() || gNotes[0].json.rfind(client, 0) == 0);
+    const bool asked = report == SILENT || report == WITHOUT_IT || report == GIVES_IT;
+    CHECK_NUM(gRequests.size(), asked ? 1 : 0);
+    CHECK(!asked || (gRequests[0].name == "hub.get" && gRequests[0].notesBefore == 0));
+    gRequestsExpected += asked ? 1 : 0;
+    CHECK(gConfigDirty == (report == GIVES_IT));
+    CHECK_TEXT(gConfig.deviceUid, report < GIVES_IT ? "" : uidBefore);
   }
+  // Nothing is asked for a report that is not made.
+  gConfig.deviceUid[0] = '\0';
+  gConfig.monitorCount = 0;
+  gConfig.solarCharger.includeInDailyReport = false;
+  gNotes.clear();
+  gRequests.clear();
+  sendDailyReport();
+  CHECK_NUM(gNotes.size(), 0);
+  CHECK_NUM(gRequests.size(), 0);
 }
 
 // One minute of loop(): a poll, and the pass that looks whether a report is due (duePass(), which

@@ -3307,9 +3307,11 @@ static void testRecordOfDays() {
   CHECK_TEXT(pageOf(same), "{\"chg\":{\"at\":1798432000,\"ls\":1,\"flt\":\"\"}}");
 
   // LOAD's states from the first to the last, near the cut-off or not, and a cut-off never read.
+  // One of a controller that starts up says nothing of LOAD.
   Record states = newRecord();
   CHECK(dayOf(&states, T0, "{\"chg\":{\"ls\":0,\"cut\":1}}"));
-  CHECK_TEXT(pageOf(states), "{\"chg\":{\"at\":1798000000,\"ls\":0,\"cut\":1}}");
+  CHECK_TEXT(pageOf(states), "{\"chg\":{\"at\":1798000000}}");
+  CHECK_NUM(loadAt(states), 0);
   CHECK(dayOf(&states, T0 + 1, "{\"chg\":{\"ls\":5}}"));
   CHECK_TEXT(pageOf(states), "{\"chg\":{\"at\":1798000001,\"ls\":5}}");
   CHECK(dayOf(&states, T0 + 2, "{\"chg\":{\"ls\":1,\"cut\":3}}"));
@@ -3317,6 +3319,23 @@ static void testRecordOfDays() {
   CHECK(dayOf(&states, T0 + 3, "{\"chg\":{\"cut\":1}}"));
   CHECK_TEXT(pageOf(states), "{\"chg\":{\"at\":1798000003}}");
   CHECK_NUM(states.cut, CUT_NONE);
+  // Whatever the newest one says of LOAD counts, and not what an older one said that comes after it.
+  for (int newest = LOAD_STATE_START; newest <= LOAD_STATE_DISCONNECT; ++newest) {
+    for (int older = LOAD_STATE_START; older <= LOAD_STATE_DISCONNECT; ++older) {
+      const auto say = [&states](int state, uint32_t at) {
+        dayOf(&states, at, ("{\"chg\":{\"ls\":" + std::to_string(state) + (state == LOAD_STATE_LVD ? ",\"cut\":2}}" : "}}")).c_str());
+      };
+      states = newRecord();
+      say(LOAD_STATE_ON, T0 - 60);
+      say(newest, T0 + 60);
+      say(older, T0);
+      JsonDocument page;
+      writePage(states, 0, page.to<JsonObject>());
+      CHECK(page["chg"]["at"] == T0 + 60);
+      CHECK_NUM(page["chg"]["ls"] | -1, newest == LOAD_STATE_START ? -1 : newest);
+      CHECK_NUM(loadAt(states), newest != LOAD_STATE_START ? T0 + 60 : older != LOAD_STATE_START ? T0 : T0 - 60);
+    }
+  }
 
   // The bounds of a sweep and of a range.
   struct Figures {
@@ -3433,11 +3452,11 @@ static void testRepeats() {
 struct Word {
   Event event;      // EVENT_NONE: a daily report, ...
   const char *day;  // ... this one
-  int says;         // how LOAD is by it, a Cut. -1: nothing of it
+  int says;         // how the battery stands to the cut-off by it, a Cut. -1: nothing of it
   bool off;         // LOAD is off, at the cut-off or for another reason
 
   // Whether it says otherwise than an alarm of LOAD's. "On again" is one of LOAD that is on.
-  bool against(Event other) const { return says >= 0 && (says != cutOf(other) || (off && other == EVENT_ON)); }
+  bool against(Event other) const { return (says >= 0 && says != cutOf(other)) || (off && other == EVENT_ON); }
 };
 static const Word WORDS[] = {
     {EVENT_NEAR, "", CUT_NEAR, false},
@@ -3445,13 +3464,13 @@ static const Word WORDS[] = {
     {EVENT_CLEAR, "", CUT_NONE, false},
     {EVENT_ON, "", CUT_NONE, false},
     {EVENT_FAULT, "", -1, false},
-    {EVENT_NONE, "{\"chg\":{\"ls\":0}}", CUT_NONE, false},
+    {EVENT_NONE, "{\"chg\":{\"ls\":0}}", -1, false},
     {EVENT_NONE, "{\"chg\":{\"ls\":1,\"lvd\":11.5}}", CUT_NONE, false},
     {EVENT_NONE, "{\"chg\":{\"ls\":1,\"cut\":1}}", CUT_NEAR, false},
     {EVENT_NONE, "{\"chg\":{\"ls\":2,\"cut\":1}}", CUT_NEAR, false},
     {EVENT_NONE, "{\"chg\":{\"ls\":3,\"cut\":2}}", CUT_OFF, true},
-    {EVENT_NONE, "{\"chg\":{\"ls\":4}}", CUT_NONE, true},
-    {EVENT_NONE, "{\"chg\":{\"ls\":5}}", CUT_NONE, true},
+    {EVENT_NONE, "{\"chg\":{\"ls\":4}}", -1, true},
+    {EVENT_NONE, "{\"chg\":{\"ls\":5}}", -1, true},
     {EVENT_NONE, "{\"chg\":{\"lvd\":11.5}}", -1, false},
     {EVENT_NONE, "{\"chg\":{}}", -1, false},
     {EVENT_NONE, "{}", -1, false},
@@ -3789,9 +3808,9 @@ static void testTextsInAnyOrder() {
     uint32_t at, comes;
     Event event;  // EVENT_NONE: a daily report
     uint8_t cut;
-    bool off;     // LOAD is off for another reason than the battery
+    bool off;     // LOAD is off for another reason than the battery, of which it says nothing then
 
-    bool against(Event other) const { return cut != cutOf(other) || (off && other == EVENT_ON); }
+    bool against(Event other) const { return off ? other == EVENT_ON : cut != cutOf(other); }
   };
   struct Text {
     Event event;
@@ -4069,12 +4088,13 @@ static void testOwedAlarms() {
       Owed owed = owedOf(*a, T0 + 90);
       for (uint32_t n = 0; n < Texted::MAX; ++n) {
         CHECK_NUM(owed.texted.count, n);
-        CHECK(!owed.texted.has(7 * n));
+        CHECK(!owed.texted.has(7 * n) && !owed.texted.full());
         owed.texted.add(7 * n);
         for (uint32_t number = 0; number < 80; ++number) {
           CHECK(owed.texted.has(number) == (number % 7 == 0 && number / 7 <= n));
         }
       }
+      CHECK(owed.texted.full());
       owed.texted.add(100);  // there is room for as many as a text goes to, the server's own two too
       CHECK(!owed.texted.has(100) && owed.texted.has(0) && owed.texted.has(63));
       CHECK_NUM(owed.texted.count, Texted::MAX);
@@ -4241,6 +4261,18 @@ static void testOwedAlarms() {
       {&nearCut, nullptr, "{\"chg\":{\"flt\":[0,0,0]}}", false},
       {&onAgain, nullptr, "{\"chg\":{\"ls\":1}}", false},
       {&onAgain, nullptr, "{\"chg\":{\"ls\":5}}", true},
+      // (one of a controller that starts up, or of LOAD off after a fault or by a command, says nothing
+      // of the battery)
+      {&nearCut, nullptr, "{\"chg\":{\"ls\":0,\"flt\":[0,0,0]}}", false},
+      {&nearCut, nullptr, "{\"chg\":{\"ls\":4,\"flt\":[0,2,0]}}", false},
+      {&nearCut, nullptr, "{\"chg\":{\"ls\":5}}", false},
+      {&cut, nullptr, "{\"chg\":{\"ls\":0}}", false},
+      {&cut, nullptr, "{\"chg\":{\"ls\":4}}", false},
+      {&cut, nullptr, "{\"chg\":{\"ls\":1}}", true},
+      {&clear, nullptr, "{\"chg\":{\"ls\":0}}", false},
+      {&clear, nullptr, "{\"chg\":{\"ls\":4}}", false},
+      {&clear, nullptr, "{\"chg\":{\"ls\":3,\"cut\":2}}", true},
+      {&onAgain, nullptr, "{\"chg\":{\"ls\":0}}", false},
       // ... and a report that had read all the faults, and has none of its.
       {&fault, nullptr, "{\"chg\":{\"ls\":1,\"flt\":[0,0,0]}}", true},
       {&fault, nullptr, "{\"chg\":{\"ls\":1,\"flt\":[0,2,0]}}", false},

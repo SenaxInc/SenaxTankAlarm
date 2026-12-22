@@ -1874,7 +1874,8 @@ static void testLoop() {
 }
 
 // Where else the client asks for its UID: as it starts, before the one in its settings or its label can
-// stand in for it, and once the Notecard answers again, where the settings have none.
+// stand in for it, and once the Notecard answers again, where the settings have none. (And before a daily
+// report, which tests/host/panel_client runs.)
 static void testWhereTheUidIsAskedFor() {
   std::ifstream file(CLIENT_SKETCH);
   std::stringstream all;

@@ -1058,7 +1058,8 @@ inline Kind kindOf(Event event) { return event == EVENT_FAULT ? OF_FAULTS : OF_L
 // The phone numbers that have a text, by the hash of each. A text is a note of its own for every number,
 // and the Notecard can take it for some and not for others: the next try is for those alone. There is
 // room for the most that one goes to: ten contacts, and the two numbers of the server's own settings,
-// which get it while the contacts cannot be read.
+// which get it while the contacts cannot be read. Where the contacts change between two tries there can
+// be more: it goes to no others once it is full, as it would to them again at every try.
 struct Texted {
   static const uint8_t MAX = 12;
   uint32_t numbers[MAX];
@@ -1072,8 +1073,9 @@ struct Texted {
     }
     return false;
   }
+  bool full() const { return count == MAX; }
   void add(uint32_t number) {
-    if (count < MAX) {
+    if (!full()) {
       numbers[count++] = number;
     }
   }
@@ -1107,11 +1109,11 @@ struct Counted {
 // notes, which need not arrive in their order: each part is of the newest note that has it.
 struct Record {
   bool told;           // a note told of a charger. (A client may not read these registers at all.)
-  // How LOAD stands, and for each Cut the time of the newest note that says it (0: none did)
-  uint32_t cutAt[CUT_OFF + 1];
-  uint8_t cut;         // the one that the newest of them says
-  uint8_t state;       // and its SolarLoadState + 1; 0: no note has said it
-  uint32_t offAt;      // the time of the newest note that has LOAD off, at the cut-off or for another reason
+  // How LOAD stands by the newest note that says it: its SolarLoadState + 1 (0: none has), and the Cut
+  uint8_t state, cut;
+  // The time of the newest note for each Cut (0: none said it), and of the newest one that has LOAD off,
+  // at the cut-off or for another reason
+  uint32_t cutAt[CUT_OFF + 1], offAt;
   // Its cut-off
   uint32_t cutoffAt;
   float cutoffVolts;   // 0: the client knew none then
@@ -1143,7 +1145,13 @@ struct Record {
 inline Cut cutOf(Event event) { return event == EVENT_CUT ? CUT_OFF : event == EVENT_NEAR ? CUT_NEAR : CUT_NONE; }
 
 // The time of the newest note that says how LOAD stands, ...
-inline uint32_t loadAt(const Record &r) { return r.cutAt[r.cut]; }
+inline uint32_t loadAt(const Record &r) {
+  uint32_t at = r.offAt;
+  for (uint32_t cutAt : r.cutAt) {
+    at = cutAt > at ? cutAt : at;
+  }
+  return at;
+}
 // ... and of the newest one that says otherwise than an event. (LOAD is not "on again" either while it is
 // off for another reason than the battery.)
 inline uint32_t otherwiseAt(Event event, const Record &r) {
@@ -1154,13 +1162,16 @@ inline uint32_t otherwiseAt(Event event, const Record &r) {
   return at;
 }
 // What a note of time `at` says of LOAD, into the record. How LOAD stands is what the newest one says,
-// and of one time the last that comes.
+// and of one time the last that comes. One of LOAD off after a fault or by a command does not say how
+// the battery stands to the cut-off: a warning of before it is not over.
 inline void noteLoad(uint8_t state, uint8_t cut, uint32_t at, Record *r) {
   if (at >= loadAt(*r)) {
     r->state = (uint8_t)(1 + state);
     r->cut = cut;
   }
-  r->cutAt[cut] = at > r->cutAt[cut] ? at : r->cutAt[cut];
+  if (state <= LOAD_STATE_LVD && at > r->cutAt[cut]) {
+    r->cutAt[cut] = at;
+  }
   if (state > LOAD_STATE_LVD_WARNING && at > r->offAt) {
     r->offAt = at;
   }
@@ -1195,8 +1206,9 @@ inline uint32_t faultsSince(uint32_t from, const Record &r) {
   return set;
 }
 // Of the faults that an alarm of time `at` names, those that no newer daily report says are over: one
-// that came back since has an alarm of its own. (The time is the newest one's where alarms were joined,
-// see owe(). So a fault is over too where no note after that report told of it.)
+// that came back since has an alarm of its own. Where alarms were joined (owe()) the time is the newest
+// one's, and a fault of an older one is over where a report after its own newest note does not name it.
+// (One that a still newer note names again is there again, and as nobody was told of it yet it is told.)
 inline uint32_t standing(uint32_t set, uint32_t at, const Record &r) {
   for (uint8_t i = 0; i < CONDITION_COUNT; ++i) {
     if (at < r.overAt[i] || r.faultAt[i] < r.overAt[i]) {
@@ -1427,15 +1439,16 @@ inline uint32_t heardAt(const Record &r) {
 }
 
 // A daily report's "chg", of time `at`, into the record. An empty one says that the client could read
-// nothing of its charger in the day: how LOAD stands is not known then either. The same goes for a
-// report without one, of a client's firmware of before these readings, but that tells of no charger. It
-// is kept also where none was heard of yet, as after a restart of the server, for a report from before
-// it that comes later. Of a report that is not newer than the last one, only LOAD's state, its cut-off
-// and the faults are taken, where no newer note had them.
+// nothing of its charger in the day: how LOAD stands is not known then either, nor is it by one of a
+// controller that was starting up. The same goes for a report without one, of a client's firmware of
+// before these readings, but that tells of no charger. It is kept also where none was heard of yet, as
+// after a restart of the server, for a report from before it that comes later. Of a report that is not
+// newer than the last one, only LOAD's state, its cut-off and the faults are taken, where no newer note
+// had them.
 inline void noteDay(JsonObjectConst chg, uint32_t at, Record *r) {
   r->told = r->told || !chg.isNull();
   const uint8_t state = chg["ls"] | (uint8_t)0xFF, cut = chg["cut"] | (uint8_t)CUT_NONE;
-  if (state <= LOAD_STATE_DISCONNECT) {
+  if (state > LOAD_STATE_START && state <= LOAD_STATE_DISCONNECT) {
     noteLoad(state, cut <= CUT_OFF ? cut : (uint8_t)CUT_NONE, at, r);
   }
   noteCutoff(readVolts(chg["lvd"]), at, r);

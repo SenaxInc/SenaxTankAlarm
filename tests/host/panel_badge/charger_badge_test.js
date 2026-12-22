@@ -158,7 +158,7 @@ checkBadge('(c) off by a fault', { at: AT, ls: 4, flt: '' }, 'Charger: LOAD off'
 checkBadge('(c) off by a command', { at: AT, ls: 5, flt: '' }, 'Charger: LOAD off', DANGER, OFF + NO_FAULT);
 checkBadge('(c) off by a command, near the cut-off', { at: AT, ls: 5, cut: 1, flt: '' }, 'Charger: LOAD off', DANGER, OFF + NO_FAULT);
 checkBadge('(c) not known', { at: AT, lvd: 11.4 }, 'Charger: LOAD not known', MUTED, UNKNOWN + ' The cut-off is at 11.4 V.' + NOT_READ);
-checkBadge('(c) the controller was starting', { at: AT, ls: 0, flt: '' }, 'Charger: LOAD not known', MUTED, UNKNOWN + NO_FAULT);
+checkBadge('(c) not known, as of a controller that was starting', { at: AT, flt: '' }, 'Charger: LOAD not known', MUTED, UNKNOWN + NO_FAULT);
 
 // ---------------------------------------------------------------------------
 // (d) faults and alarms

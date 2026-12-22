@@ -10038,6 +10038,12 @@ static void sendDailyReport() {
     return;
   }
 
+  // The server takes no report of a client that goes by its label (haveDeviceUid()): the Notecard is
+  // asked for its UID first.
+  if (!haveDeviceUid() && gNotecardAvailable) {
+    lookUpDeviceUid();
+  }
+
   const uint32_t reportEpoch = noteEpochMinute(currentEpoch());
   size_t monitorCursor = 0;
   uint8_t part = 0;

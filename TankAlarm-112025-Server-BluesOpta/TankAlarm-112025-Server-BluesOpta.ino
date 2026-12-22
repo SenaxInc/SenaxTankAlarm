@@ -19653,7 +19653,8 @@ static uint8_t sendServerSmsAlert(const char *message) {
 // could not be read or do not parse, also where the server's own numbers got it instead; false when
 // there is nobody left to send it to, and for a number that makes the note too large for its buffer
 // (which another try would not change). `texted`, for such tries, has the recipients that the text went
-// to before, who do not get it again; those that it goes to now are added.
+// to before, who do not get it again; those that it goes to now are added. Once it is full nobody else
+// gets the text.
 static uint8_t sendSmsAlert(const char *message, const char *alarmId, const char *listKey, bool *failed,
                             charger::Texted *texted) {
   if (failed) {
@@ -19748,7 +19749,7 @@ static uint8_t sendSmsAlert(const char *message, const char *alarmId, const char
     char digits[24] = {0};
     phoneDigits(numbers[n], digits, sizeof(digits));
     const uint32_t number = fnv1a32(digits, strlen(digits));
-    if (texted && texted->has(number)) {
+    if (texted && (texted->has(number) || texted->full())) {
       continue;
     }
     JsonDocument doc;
