@@ -35,6 +35,8 @@
 #include <stdint.h>
 #include <stdbool.h>
 
+#include "TankAlarm_Config.h"  // the Opta's analog inputs
+
 // ============================================================================
 // Battery Type Definitions
 // ============================================================================
@@ -171,7 +173,7 @@ struct BatteryData {
 struct BatteryConfig {
   bool enabled;               // true = battery monitoring enabled
   BatteryType batteryType;    // Battery chemistry for automatic thresholds
-  uint8_t nominalVoltage;     // Nominal pack voltage: 12 or 24 (0 = legacy/auto)
+  uint8_t nominalVoltage;     // Nominal pack voltage: 12 or 24 (0 for a single LiPo cell)
   
   // Voltage thresholds (set automatically from batteryType+nominalVoltage, or custom)
   float highVoltage;          // High voltage warning (overcharge)
@@ -209,11 +211,16 @@ struct BatteryConfig {
 // Reads actual battery voltage via analog input + external voltage divider.
 //
 // Wiring: Battery+ --> R1 --> Opta Analog Pin --> R2 --> GND
-//   Example: R1=22kΩ, R2=47kΩ → ratio = 47/(22+47) = 0.6812
-//            12V × 0.6812 = 8.17V at pin (within Opta 0-10V ADC range)
-//            Max readable voltage = 10V / 0.6812 = 14.68V
+//   The input's own 8.9kΩ to minus (OPTA_ANALOG_INPUT_KOHM) are in parallel with R2.
+//   Example: R1=22kΩ, R2=47kΩ: 47kΩ and 8.9kΩ in parallel are 7.48kΩ,
+//            so ratio = 7.48/(22+7.48) = 0.2538
+//            12V × 0.2538 = 3.05V at pin, and one count of the ADC is 10mV of battery
+//            Max readable voltage = 10.88V / 0.2538 = 42.9V
+//   The higher the two resistors, the more the result hangs on the input's resistance, which
+//   is a figure of the datasheet. Low ones are more exact: R1=1kΩ, R2=2.2kΩ give a ratio of
+//   0.638 and read up to 17V.
 //
-// The divider draws continuous quiescent current: 12V / (R1+R2) ≈ 0.17mA
+// The divider draws continuous quiescent current: 12V / (22+7.48)kΩ ≈ 0.4mA
 // which is negligible compared to MCU + Notecard draw (~100-200mA).
 
 struct VinMonitorConfig {
@@ -232,7 +239,7 @@ struct VinMonitorConfig {
 #define VIN_MONITOR_DEFAULT_POLL_SEC        300     // 5 minutes
 #define VIN_MONITOR_ADC_RESOLUTION          12      // 12-bit ADC (matches client analogReadResolution)
 #define VIN_MONITOR_ADC_MAX                 4095.0f // 2^12 - 1
-#define VIN_MONITOR_ADC_REF_VOLTAGE         10.0f   // Opta analog inputs: 0-10V range
+#define VIN_MONITOR_ADC_REF_VOLTAGE         OPTA_ANALOG_FULL_SCALE_VOLTS  // at 4095
 
 /**
  * Initialize VinMonitorConfig with defaults.
@@ -248,12 +255,14 @@ inline void initVinMonitorConfig(VinMonitorConfig* config) {
 }
 
 /**
- * Calculate the voltage divider ratio: R2 / (R1 + R2).
+ * Calculate the voltage divider ratio, the share of the battery's voltage at the input:
+ * R / (R1 + R), where R is R2 in parallel with the input's own resistance.
  * Returns 0 if resistors are invalid (prevents division by zero).
  */
 inline float vinDividerRatio(const VinMonitorConfig* config) {
-  if (!config || (config->r1Kohm + config->r2Kohm) <= 0.0f) return 0.0f;
-  return config->r2Kohm / (config->r1Kohm + config->r2Kohm);
+  if (!config || config->r1Kohm < 0.0f || config->r2Kohm <= 0.0f) return 0.0f;
+  const float lower = (config->r2Kohm * OPTA_ANALOG_INPUT_KOHM) / (config->r2Kohm + OPTA_ANALOG_INPUT_KOHM);
+  return lower / (config->r1Kohm + lower);
 }
 
 /**
@@ -342,17 +351,15 @@ inline void initSolarOnlyConfig(SolarOnlyConfig* config) {
  *
  * @param config Pointer to BatteryConfig to initialize
  * @param type Battery chemistry to configure for
- * @param nominalVoltage Nominal pack voltage (12 or 24). Pass 0 for legacy/auto
- *                      (legacy types LEAD_ACID_12V/LIFEPO4_12V imply 12V).
+ * @param nominalVoltage Nominal pack voltage (12 or 24). 0 is taken as 12.
  *
  * Threshold scaling: for non-LiPo chemistries, the 12V baseline thresholds are
- * multiplied by (nominalVoltage/12). A 24V AGM bank therefore inherits 25.4V/23.6V
- * from the 12.7V/11.8V 12V values.
+ * multiplied by (nominalVoltage/12). A 24V AGM bank is low below 24.0V and critical
+ * below 23.6V, where a 12V one is below 12.0V and 11.8V.
  */
 inline void initBatteryConfig(BatteryConfig* config, BatteryType type, uint8_t nominalVoltage = 0) {
   if (!config) return;
 
-  // Resolve nominal voltage. Legacy *_12V enums force 12V; explicit 0 also defaults to 12V.
   if (nominalVoltage == 0) {
     nominalVoltage = 12;
   }
@@ -443,15 +450,14 @@ inline void initBatteryConfig(BatteryConfig* config, BatteryType type, uint8_t n
 }
 
 /**
- * Get human-readable battery state description based on voltage thresholds.
+ * The battery's state in a word, by the limits of the battery alerts.
  */
 inline const char* getBatteryStateDescription(float voltage, const BatteryConfig* config) {
   if (!config) return "unknown";
   if (voltage >= config->highVoltage) return "charging/high";
-  if (voltage >= config->normalVoltage) return "good";
-  if (voltage >= config->lowVoltage) return "low";
-  if (voltage >= config->criticalVoltage) return "critical";
-  return "dead";
+  if (voltage > config->lowVoltage) return "good";
+  if (voltage > config->criticalVoltage) return "low";
+  return "critical";
 }
 
 #endif // TANKALARM_BATTERY_H

@@ -25,26 +25,23 @@
   <rect width="1000" height="780" rx="8" fill="#fafaf5"/>
   
   <!-- Title -->
-  <text x="500" y="35" text-anchor="middle" font-size="20" font-weight="bold" fill="#222">Digital Inputs &amp; Relay Outputs — Wiring Detail</text>
-  <text x="500" y="55" text-anchor="middle" font-size="12" fill="#666">Arduino Opta Lite: Float Switches (I1-I8) &amp; Relay Outputs (D0-D3)</text>
+  <text x="500" y="35" text-anchor="middle" font-size="20" font-weight="bold" fill="#222">0-10V Input &amp; Relay Output — Wiring Detail</text>
+  <text x="500" y="55" text-anchor="middle" font-size="12" fill="#666">Arduino Opta: a sensor on I1-I8 and a load on relay 1-4</text>
 
   <!-- ================================================= -->
-  <!-- SECTION 1: FLOAT SWITCH WIRING                    -->
+  <!-- SECTION 1: 0-10V SENSOR ON AN INPUT               -->
   <!-- ================================================= -->
   <rect x="30" y="75" width="940" height="320" rx="8" fill="white" stroke="#ddd" stroke-width="1"/>
-  <text x="50" y="100" font-size="14" font-weight="bold" fill="#16a085">Digital Input Wiring — Float Switches &amp; Hall Effect Sensors</text>
+  <text x="50" y="100" font-size="14" font-weight="bold" fill="#16a085">Input Wiring — a 0-10V Sensor on I1</text>
 
-  <!-- Opta Digital Inputs Section -->
+  <!-- Opta inputs -->
   <g transform="translate(350, 110)" filter="url(#shadow)">
     <rect width="300" height="260" rx="6" fill="url(#optaGrad)" stroke="#222" stroke-width="2"/>
     <rect x="10" y="8" width="280" height="24" rx="3" fill="#00979D" opacity="0.9"/>
-    <text x="150" y="26" text-anchor="middle" font-size="11" font-weight="bold" fill="white">ARDUINO OPTA LITE — DIGITAL INPUTS</text>
-    
-    <!-- Input terminals row -->
-    <rect x="10" y="42" width="280" height="70" rx="4" fill="#3a3a3a" stroke="#555" stroke-width="1"/>
-    <text x="150" y="58" text-anchor="middle" font-size="9" font-weight="bold" fill="#3498db">SCREW TERMINAL BLOCK</text>
+    <text x="150" y="26" text-anchor="middle" font-size="11" font-weight="bold" fill="white">ARDUINO OPTA — INPUTS I1-I8</text>
 
-    <!-- I1-I8 terminals -->
+    <rect x="10" y="42" width="280" height="76" rx="4" fill="#3a3a3a" stroke="#555" stroke-width="1"/>
+    <text x="150" y="58" text-anchor="middle" font-size="9" font-weight="bold" fill="#3498db">SCREW TERMINALS</text>
     <rect x="15" y="65" width="30" height="20" rx="3" fill="#d4a017" stroke="#b8860b" stroke-width="1"/>
     <text x="30" y="79" text-anchor="middle" font-size="7" font-weight="bold" fill="#333">I1</text>
     <rect x="49" y="65" width="30" height="20" rx="3" fill="#d4a017" stroke="#b8860b" stroke-width="1"/>
@@ -61,117 +58,68 @@
     <text x="234" y="79" text-anchor="middle" font-size="7" font-weight="bold" fill="#333">I7</text>
     <rect x="253" y="65" width="30" height="20" rx="3" fill="#d4a017" stroke="#b8860b" stroke-width="1"/>
     <text x="268" y="79" text-anchor="middle" font-size="7" font-weight="bold" fill="#333">I8</text>
+    <rect x="15" y="95" width="268" height="17" rx="3" fill="#2c3e50"/>
+    <text x="149" y="107" text-anchor="middle" font-size="8" font-weight="bold" fill="white">−   (supply minus of the Opta, common to the sensor)</text>
 
-    <!-- GND terminal -->
-    <rect x="15" y="95" width="60" height="16" rx="3" fill="#2c3e50"/>
-    <text x="45" y="107" text-anchor="middle" font-size="8" font-weight="bold" fill="white">GND</text>
-
-    <!-- Internal circuit detail -->
-    <rect x="10" y="125" width="280" height="120" rx="4" fill="#2d3436" stroke="#555" stroke-width="1"/>
-    <text x="150" y="145" text-anchor="middle" font-size="9" font-weight="bold" fill="#f39c12">INTERNAL CIRCUIT (per input)</text>
-    
-    <!-- Pull-up resistor diagram -->
-    <text x="40" y="170" text-anchor="middle" font-size="9" fill="#e74c3c">3.3V</text>
-    <line x1="40" y1="175" x2="40" y2="183" stroke="#e74c3c" stroke-width="1.5"/>
-    <!-- Resistor symbol -->
-    <rect x="33" y="183" width="14" height="28" rx="2" fill="none" stroke="#aaa" stroke-width="1.5"/>
-    <text x="60" y="200" font-size="7" fill="#aaa">Pull-up</text>
-    <text x="60" y="210" font-size="7" fill="#aaa">resistor</text>
-    <line x1="40" y1="211" x2="40" y2="225" stroke="#aaa" stroke-width="1.5"/>
-    <!-- Pin connection point -->
-    <circle cx="40" cy="225" r="4" fill="#f39c12" stroke="#d4a017" stroke-width="1"/>
-    <text x="55" y="229" font-size="8" fill="#3498db">→ digitalRead(pin)</text>
-    
-    <!-- State labels -->
-    <text x="170" y="175" font-size="9" font-weight="bold" fill="#ddd">Pin States:</text>
-    <rect x="170" y="183" width="110" height="22" rx="3" fill="#27ae60" opacity="0.3"/>
-    <text x="225" y="199" text-anchor="middle" font-size="8" fill="#2ecc71">HIGH = Switch OPEN</text>
-    <rect x="170" y="210" width="110" height="22" rx="3" fill="#c0392b" opacity="0.3"/>
-    <text x="225" y="226" text-anchor="middle" font-size="8" fill="#e74c3c">LOW = Switch CLOSED</text>
+    <!-- What is behind each input -->
+    <rect x="10" y="130" width="280" height="118" rx="4" fill="#2d3436" stroke="#555" stroke-width="1"/>
+    <text x="150" y="147" text-anchor="middle" font-size="9" font-weight="bold" fill="#f39c12">BEHIND EACH INPUT</text>
+    <circle cx="32" cy="172" r="4" fill="#d4a017"/>
+    <text x="32" y="163" text-anchor="middle" font-size="7" fill="#ddd">I1</text>
+    <line x1="36" y1="172" x2="52" y2="172" stroke="#aaa" stroke-width="1.5"/>
+    <rect x="52" y="165" width="28" height="14" rx="2" fill="none" stroke="#aaa" stroke-width="1.5"/>
+    <line x1="80" y1="172" x2="122" y2="172" stroke="#aaa" stroke-width="1.5"/>
+    <circle cx="100" cy="172" r="3" fill="#f39c12"/>
+    <text x="126" y="175" font-size="8" fill="#5dade2">→ converter</text>
+    <line x1="100" y1="172" x2="100" y2="184" stroke="#aaa" stroke-width="1.5"/>
+    <rect x="93" y="184" width="14" height="28" rx="2" fill="none" stroke="#aaa" stroke-width="1.5"/>
+    <line x1="100" y1="212" x2="100" y2="224" stroke="#aaa" stroke-width="1.5"/>
+    <line x1="90" y1="224" x2="110" y2="224" stroke="#aaa" stroke-width="2"/>
+    <text x="100" y="236" text-anchor="middle" font-size="7" fill="#ddd">−</text>
+    <text x="126" y="198" font-size="8" fill="#ddd">8.9 kΩ from the terminal to minus.</text>
+    <text x="126" y="211" font-size="8" fill="#ddd">There is no pull-up resistor.</text>
+    <text x="126" y="224" font-size="8" fill="#ddd">Full scale 10.9V.</text>
   </g>
 
-  <!-- ======================== -->
-  <!-- FLOAT SWITCH (NO) - Left -->
-  <!-- ======================== -->
+  <!-- Sensor -->
   <g transform="translate(50, 140)" filter="url(#shadow)">
     <rect width="200" height="180" rx="6" fill="#e8f8f5" stroke="#1abc9c" stroke-width="1.5"/>
-    <text x="100" y="22" text-anchor="middle" font-size="11" font-weight="bold" fill="#0e6251">Normally-Open (NO)</text>
-    <text x="100" y="38" text-anchor="middle" font-size="9" fill="#666">Float Switch — Tank A</text>
-    
-    <!-- Float switch icon -->
-    <g transform="translate(60, 50)">
-      <!-- Tank/pipe outline -->
-      <rect x="0" y="0" width="80" height="60" rx="3" fill="#d1f2eb" stroke="#48c9b0" stroke-width="1"/>
-      <!-- Float ball -->
-      <circle cx="40" cy="20" r="12" fill="#f39c12" stroke="#d4a017" stroke-width="1.5"/>
-      <text x="40" y="24" text-anchor="middle" font-size="7" font-weight="bold" fill="#333">Float</text>
-      <!-- Water line -->
-      <rect x="2" y="35" width="76" height="23" rx="1" fill="#85c1e9" opacity="0.4"/>
-      <path d="M 2 35 Q 20 30 40 35 Q 60 40 78 35" stroke="#3498db" stroke-width="1" fill="none"/>
-    </g>
-
-    <!-- Terminal labels -->
-    <rect x="20" y="125" width="70" height="20" rx="3" fill="#16a085"/>
-    <text x="55" y="139" text-anchor="middle" font-size="8" font-weight="bold" fill="white">COM</text>
-    <rect x="110" y="125" width="70" height="20" rx="3" fill="#2c3e50"/>
-    <text x="145" y="139" text-anchor="middle" font-size="8" font-weight="bold" fill="white">NO</text>
-    
-    <text x="100" y="164" text-anchor="middle" font-size="8" fill="#555">Opens when NO fluid</text>
-    <text x="100" y="176" text-anchor="middle" font-size="8" fill="#555">Closes when fluid rises</text>
+    <text x="100" y="22" text-anchor="middle" font-size="11" font-weight="bold" fill="#0e6251">0-10V Sensor</text>
+    <text x="100" y="38" text-anchor="middle" font-size="9" fill="#666">Pressure or level, 3 wires</text>
+    <rect x="22" y="62" width="70" height="92" rx="3" fill="#d1f2eb" stroke="#48c9b0" stroke-width="1"/>
+    <rect x="24" y="98" width="66" height="54" rx="1" fill="#85c1e9" opacity="0.4"/>
+    <path d="M 24 98 Q 40 93 57 98 Q 74 103 90 98" stroke="#3498db" stroke-width="1" fill="none"/>
+    <circle cx="57" cy="140" r="8" fill="#f39c12" stroke="#d4a017" stroke-width="1.5"/>
+    <rect x="125" y="65" width="75" height="20" rx="3" fill="#16a085"/>
+    <text x="162" y="79" text-anchor="middle" font-size="8" font-weight="bold" fill="white">SIGNAL</text>
+    <rect x="125" y="95" width="75" height="20" rx="3" fill="#2c3e50"/>
+    <text x="162" y="109" text-anchor="middle" font-size="8" font-weight="bold" fill="white">GND</text>
+    <rect x="125" y="125" width="75" height="20" rx="3" fill="#c0392b"/>
+    <text x="162" y="139" text-anchor="middle" font-size="8" font-weight="bold" fill="white">+</text>
   </g>
 
-  <!-- Wires: NO Float Switch → Opta -->
-  <path d="M 120 265 L 120 300 Q 120 310 130 310 L 335 310 Q 345 310 345 300 L 345 285 Q 345 275 355 275 L 380 275" 
-        stroke="#27ae60" stroke-width="2.5" fill="none" marker-end="url(#arrGrn)"/>
-  <text x="245" y="305" text-anchor="middle" font-size="8" font-weight="bold" fill="#27ae60">COM → I1</text>
-
-  <path d="M 195 265 L 195 285 Q 195 295 200 295 L 350 295 Q 360 295 360 287 L 360 287 Q 360 275 362 268 L 365 213" 
-        stroke="#2c3e50" stroke-width="2.5" fill="none" marker-end="url(#arrBlk)"/>
-  <text x="280" y="290" text-anchor="middle" font-size="8" font-weight="bold" fill="#2c3e50">NO → GND</text>
-
-  <!-- ======================== -->
-  <!-- HALL EFFECT - Right      -->
-  <!-- ======================== -->
+  <!-- Supply -->
   <g transform="translate(750, 140)" filter="url(#shadow)">
     <rect width="200" height="180" rx="6" fill="#eaf2f8" stroke="#2980b9" stroke-width="1.5"/>
-    <text x="100" y="22" text-anchor="middle" font-size="11" font-weight="bold" fill="#1a5276">Hall Effect RPM</text>
-    <text x="100" y="38" text-anchor="middle" font-size="9" fill="#666">Engine/Pump Speed Sensor</text>
-    
-    <!-- Hall sensor icon -->
-    <g transform="translate(50, 48)">
-      <rect x="0" y="0" width="100" height="55" rx="4" fill="#d4e6f1" stroke="#85c1e9" stroke-width="1"/>
-      <!-- Magnet passing -->
-      <rect x="40" y="5" width="20" height="15" rx="2" fill="#e74c3c"/>
-      <text x="50" y="16" text-anchor="middle" font-size="6" font-weight="bold" fill="white">MAG</text>
-      <!-- Sensor chip -->
-      <rect x="35" y="30" width="30" height="20" rx="2" fill="#2c3e50" stroke="#34495e" stroke-width="1"/>
-      <text x="50" y="44" text-anchor="middle" font-size="6" font-weight="bold" fill="white">HALL</text>
-      <!-- Rotation arrow -->
-      <path d="M 80 12 Q 92 5 95 18" stroke="#e74c3c" stroke-width="1.5" fill="none"/>
-      <text x="90" y="30" font-size="6" fill="#e74c3c">RPM</text>
-    </g>
-
-    <!-- 3-wire connection labels -->
-    <rect x="10" y="115" width="55" height="18" rx="3" fill="#c0392b"/>
-    <text x="37" y="128" text-anchor="middle" font-size="8" font-weight="bold" fill="white">VCC</text>
-    <rect x="72" y="115" width="55" height="18" rx="3" fill="#f39c12"/>
-    <text x="99" y="128" text-anchor="middle" font-size="8" font-weight="bold" fill="white">SIGNAL</text>
-    <rect x="135" y="115" width="55" height="18" rx="3" fill="#2c3e50"/>
-    <text x="162" y="128" text-anchor="middle" font-size="8" font-weight="bold" fill="white">GND</text>
-
-    <text x="100" y="152" text-anchor="middle" font-size="8" fill="#555">3-wire: VCC, Signal, GND</text>
-    <text x="100" y="164" text-anchor="middle" font-size="8" fill="#555">Signal → Digital Input (I1-I8)</text>
-    <text x="100" y="176" text-anchor="middle" font-size="8" fill="#888">Check sensor: 3.3V or 5V</text>
+    <text x="100" y="22" text-anchor="middle" font-size="11" font-weight="bold" fill="#1a5276">12-24V DC Supply</text>
+    <text x="100" y="38" text-anchor="middle" font-size="9" fill="#666">The one that feeds the Opta</text>
+    <rect x="0" y="62" width="75" height="20" rx="3" fill="#2c3e50"/>
+    <text x="37" y="76" text-anchor="middle" font-size="8" font-weight="bold" fill="white">−</text>
+    <rect x="0" y="110" width="75" height="20" rx="3" fill="#c0392b"/>
+    <text x="37" y="124" text-anchor="middle" font-size="8" font-weight="bold" fill="white">+</text>
+    <text x="100" y="158" text-anchor="middle" font-size="8" fill="#555">The Opta's own + wire is not drawn</text>
   </g>
 
-  <!-- Wires: Hall Effect → Opta -->
-  <path d="M 849 258 L 849 300 Q 849 310 839 310 L 710 310 Q 700 310 700 300 L 700 280 Q 700 270 690 270 L 650 270" 
-        stroke="#f39c12" stroke-width="2.5" fill="none"/>
-  <text x="720" y="308" text-anchor="middle" font-size="8" font-weight="bold" fill="#f39c12">Signal → I3</text>
-
-  <path d="M 912 258 L 912 340 Q 912 350 902 350 L 680 350 Q 670 350 670 340 L 670 315 Q 670 305 660 305 L 650 300" 
-        stroke="#2c3e50" stroke-width="2.5" fill="none"/>
-  <text x="770" y="348" text-anchor="middle" font-size="8" font-weight="bold" fill="#2c3e50">GND → GND</text>
+  <!-- Wires -->
+  <path d="M 250 215 L 292 215 Q 300 215 300 207 L 300 193 Q 300 185 308 185 L 363 185" stroke="#27ae60" stroke-width="2.5" fill="none" marker-end="url(#arrGrn)"/>
+  <text x="325" y="178" text-anchor="middle" font-size="8" font-weight="bold" fill="#27ae60">Signal → I1</text>
+  <path d="M 250 245 L 312 245 Q 320 245 320 237 L 320 221 Q 320 213 328 213 L 363 213" stroke="#2c3e50" stroke-width="2.5" fill="none" marker-end="url(#arrBlk)"/>
+  <text x="285" y="258" text-anchor="middle" font-size="8" font-weight="bold" fill="#2c3e50">GND → −</text>
+  <path d="M 750 212 L 700 212 L 637 213" stroke="#2c3e50" stroke-width="2.5" fill="none" marker-end="url(#arrBlk)"/>
+  <path d="M 750 260 L 708 260 Q 700 260 700 268 L 700 374 Q 700 382 692 382 L 308 382 Q 300 382 300 374 L 300 283 Q 300 275 292 275 L 250 275" stroke="#c0392b" stroke-width="2.5" fill="none" marker-end="url(#arrRed)"/>
+  <text x="800" y="340" text-anchor="middle" font-size="8" font-weight="bold" fill="#c0392b">Supply + → sensor +</text>
+  <text x="50" y="350" font-size="8" fill="#555">Float switches, Hall sensors and a clear button</text>
+  <text x="50" y="362" font-size="8" fill="#555">are not read by firmware v2.3.1.</text>
 
 
   <!-- ================================================= -->
@@ -184,13 +132,14 @@
   <g transform="translate(50, 460)" filter="url(#shadow)">
     <rect width="340" height="270" rx="6" fill="url(#optaGrad)" stroke="#222" stroke-width="2"/>
     <rect x="10" y="8" width="320" height="24" rx="3" fill="#00979D" opacity="0.9"/>
-    <text x="170" y="26" text-anchor="middle" font-size="11" font-weight="bold" fill="white">ARDUINO OPTA LITE — RELAY OUTPUTS</text>
+    <text x="170" y="26" text-anchor="middle" font-size="11" font-weight="bold" fill="white">ARDUINO OPTA — RELAY OUTPUTS</text>
     <text x="170" y="48" text-anchor="middle" font-size="9" fill="#aaa">4x Mechanical Relays | 250V AC / 10A | SPST-NO</text>
+    <text x="170" y="256" text-anchor="middle" font-size="9" font-weight="bold" fill="#f1948a">Not switched by firmware v2.3.1</text>
 
     <!-- Relay D0 -->
     <g transform="translate(10, 60)">
       <rect width="145" height="80" rx="4" fill="#3a3a3a" stroke="#555" stroke-width="1"/>
-      <text x="72" y="18" text-anchor="middle" font-size="9" font-weight="bold" fill="#f39c12">RELAY 1 (D0 / LED_D0)</text>
+      <text x="72" y="18" text-anchor="middle" font-size="9" font-weight="bold" fill="#f39c12">RELAY 1</text>
       <!-- NO terminal -->
       <rect x="10" y="28" width="50" height="20" rx="3" fill="#d4a017" stroke="#b8860b" stroke-width="1"/>
       <text x="35" y="42" text-anchor="middle" font-size="8" font-weight="bold" fill="#333">NO</text>
@@ -207,7 +156,7 @@
     <!-- Relay D1 -->
     <g transform="translate(170, 60)">
       <rect width="145" height="80" rx="4" fill="#3a3a3a" stroke="#555" stroke-width="1"/>
-      <text x="72" y="18" text-anchor="middle" font-size="9" font-weight="bold" fill="#f39c12">RELAY 2 (D1 / LED_D1)</text>
+      <text x="72" y="18" text-anchor="middle" font-size="9" font-weight="bold" fill="#f39c12">RELAY 2</text>
       <rect x="10" y="28" width="50" height="20" rx="3" fill="#d4a017" stroke="#b8860b" stroke-width="1"/>
       <text x="35" y="42" text-anchor="middle" font-size="8" font-weight="bold" fill="#333">NO</text>
       <rect x="70" y="28" width="50" height="20" rx="3" fill="#d4a017" stroke="#b8860b" stroke-width="1"/>
@@ -220,7 +169,7 @@
     <!-- Relay D2 -->
     <g transform="translate(10, 150)">
       <rect width="145" height="80" rx="4" fill="#3a3a3a" stroke="#555" stroke-width="1"/>
-      <text x="72" y="18" text-anchor="middle" font-size="9" font-weight="bold" fill="#f39c12">RELAY 3 (D2 / LED_D2)</text>
+      <text x="72" y="18" text-anchor="middle" font-size="9" font-weight="bold" fill="#f39c12">RELAY 3</text>
       <rect x="10" y="28" width="50" height="20" rx="3" fill="#d4a017" stroke="#b8860b" stroke-width="1"/>
       <text x="35" y="42" text-anchor="middle" font-size="8" font-weight="bold" fill="#333">NO</text>
       <rect x="70" y="28" width="50" height="20" rx="3" fill="#d4a017" stroke="#b8860b" stroke-width="1"/>
@@ -233,7 +182,7 @@
     <!-- Relay D3 -->
     <g transform="translate(170, 150)">
       <rect width="145" height="80" rx="4" fill="#3a3a3a" stroke="#555" stroke-width="1"/>
-      <text x="72" y="18" text-anchor="middle" font-size="9" font-weight="bold" fill="#f39c12">RELAY 4 (D3 / LED_D3)</text>
+      <text x="72" y="18" text-anchor="middle" font-size="9" font-weight="bold" fill="#f39c12">RELAY 4</text>
       <rect x="10" y="28" width="50" height="20" rx="3" fill="#d4a017" stroke="#b8860b" stroke-width="1"/>
       <text x="35" y="42" text-anchor="middle" font-size="8" font-weight="bold" fill="#333">NO</text>
       <rect x="70" y="28" width="50" height="20" rx="3" fill="#d4a017" stroke="#b8860b" stroke-width="1"/>
@@ -249,7 +198,7 @@
   <!-- ======================== -->
   <g transform="translate(480, 470)" filter="url(#shadow)">
     <rect width="460" height="120" rx="6" fill="#fdecea" stroke="#e74c3c" stroke-width="1.5"/>
-    <text x="230" y="22" text-anchor="middle" font-size="12" font-weight="bold" fill="#922b21">External Load Wiring Example (Relay D0 → Pump)</text>
+    <text x="230" y="22" text-anchor="middle" font-size="12" font-weight="bold" fill="#922b21">External Load Wiring Example (Relay 1 → Pump)</text>
     
     <!-- Wiring diagram -->
     <g transform="translate(20, 35)">
@@ -273,7 +222,7 @@
       <!-- Relay symbol -->
       <rect x="180" y="10" width="80" height="55" rx="4" fill="#fef5e7" stroke="#f0c27f" stroke-width="1.5"/>
       <text x="220" y="26" text-anchor="middle" font-size="8" font-weight="bold" fill="#d35400">Opta Relay</text>
-      <text x="220" y="38" text-anchor="middle" font-size="8" font-weight="bold" fill="#d35400">D0</text>
+      <text x="220" y="38" text-anchor="middle" font-size="8" font-weight="bold" fill="#d35400">1</text>
       <text x="200" y="54" font-size="7" fill="#888">COM</text>
       <text x="240" y="54" font-size="7" fill="#888">NO</text>
       <!-- Switch symbol -->
@@ -311,17 +260,17 @@
       
       <line x1="0" y1="22" x2="430" y2="22" stroke="#e8daef" stroke-width="0.5"/>
       <text x="10" y="36" font-size="8" fill="#333">Momentary</text>
-      <text x="140" y="36" font-size="8" fill="#555" font-style="italic">RELAY_MODE_MOMENTARY</text>
-      <text x="280" y="36" font-size="8" fill="#555">On for duration, then auto-off (30 min default)</text>
+      <text x="140" y="36" font-size="8" fill="#555" font-style="italic">momentary</text>
+      <text x="280" y="36" font-size="8" fill="#555">On for a time, then off (30 min default)</text>
       
       <line x1="0" y1="42" x2="430" y2="42" stroke="#e8daef" stroke-width="0.5"/>
       <text x="10" y="56" font-size="8" fill="#333">Until Clear</text>
-      <text x="140" y="56" font-size="8" fill="#555" font-style="italic">RELAY_MODE_UNTIL_CLEAR</text>
+      <text x="140" y="56" font-size="8" fill="#555" font-style="italic">until_clear</text>
       <text x="280" y="56" font-size="8" fill="#555">On until alarm condition clears</text>
       
       <line x1="0" y1="62" x2="430" y2="62" stroke="#e8daef" stroke-width="0.5"/>
       <text x="10" y="76" font-size="8" fill="#333">Manual Reset</text>
-      <text x="140" y="76" font-size="8" fill="#555" font-style="italic">RELAY_MODE_MANUAL_RESET</text>
+      <text x="140" y="76" font-size="8" fill="#555" font-style="italic">manual_reset</text>
       <text x="280" y="76" font-size="8" fill="#555">On until manually reset from server</text>
     </g>
   </g>
@@ -331,5 +280,5 @@
         stroke="#c0392b" stroke-width="2.5" fill="none" marker-end="url(#arrRed)"/>
 
   <!-- Footer -->
-  <text x="500" y="765" text-anchor="middle" font-size="9" fill="#888">TankAlarm 112025 | Digital Inputs &amp; Relay Outputs Wiring | Rev 1.0 Feb 2026</text>
+  <text x="500" y="765" text-anchor="middle" font-size="9" fill="#888">TankAlarm 112025 | 0-10V Input &amp; Relay Output Wiring | Rev 1.1 Dec 2026</text>
 </svg>

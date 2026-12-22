@@ -1,6 +1,6 @@
 'use strict';
 // The printed daily report and the dashboard card must state a reading the same way.
-// Runs the dashboard's own formatters (isNum, formatLevel, unitLabel, formatSwitch,
+// Runs the dashboard's own formatters (isNum, formatLevel, unitLabel, formatSwitch, inFeet,
 // formatValue from VIEWER_DASHBOARD_HTML) and parity_driver (TankAlarm_ViewerPrint.h) on
 // the same grid of object types, sensor types, units, values and changes, and compares:
 //   value: the card's value and unit; a feet-and-inches row has no unit after the value
@@ -28,16 +28,16 @@ function pick(name) {
   const end = page.indexOf('\n', start);
   return page.slice(start, end < 0 ? undefined : end);
 }
-const names = ['isNum', 'formatLevel', 'unitLabel', 'formatSwitch', 'formatValue'];
+const names = ['isNum', 'formatLevel', 'unitLabel', 'formatSwitch', 'inFeet', 'formatValue'];
 const js = new Function(names.map(pick).join('\n') + '\nreturn {' + names.join(',') + '};')();
 
 const objectTypes = ['tank', 'gas', 'rpm', 'flow', 'engine', 'pump', ''];
 const sensorTypes = ['', 'digital', 'currentLoop', 'analog'];
-const units = ['', 'inches', 'Inches', 'psi', 'PSI', 'rpm', 'GPM', 'cm', 'CM'];
+const units = ['', 'inches', 'Inches', 'in', 'inHg', 'psi', 'PSI', 'rpm', 'GPM', 'cm', 'CM'];
 // The server rounds readings and changes to 0.1 before they reach the Viewer
 // (publishViewerSummary), so exact binary ties such as 120.25, which C's printf and JS's
 // toFixed round differently, never arrive and are left out of the grid.
-const values = [0, 0.04, 0.5, 1, 7, 11.94, 12, 13.05, 50.5, 120.3, -1, 41.26, 1800, 3.5];
+const values = [0, 0.04, 0.5, 1, 7, 11.94, 11.97, 12, 13.05, 35.96, 50.5, 120.3, -1, 41.26, 1800, 3.5];
 const changes = [0, 1.24, -2.04, -0.04, 12.5];
 
 const cases = [];
@@ -53,7 +53,7 @@ cases.forEach((c, i) => {
   // renderDataCard: objectType defaults to tank; a float has no unit and no change line.
   const ot = c.ot || 'tank';
   const digital = c.st === 'digital';
-  const feetInches = !digital && !c.mu && ot === 'tank';
+  const feetInches = !digital && js.inFeet(c.mu, ot);
   const unit = digital ? '' : js.unitLabel(c.mu, ot);
   const val = digital ? js.formatSwitch(c.v) : js.formatValue(c.v, c.mu, ot);
   const wantValue = digital || feetInches ? val : val + ' ' + unit;

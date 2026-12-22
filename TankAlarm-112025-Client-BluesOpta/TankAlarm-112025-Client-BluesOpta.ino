@@ -32,6 +32,10 @@
 // from a stored copy (no Arduino deps; host-tested in tests/host/solar_state)
 #include "TankAlarm_SolarState.h"
 
+// Whether the Notecard still gets through to Notehub, and what to ask of it when it does not (no
+// Arduino deps; host-tested in tests/host/notecard_link)
+#include "TankAlarm_NotecardLink.h"
+
 #include <Arduino.h>
 #include <Wire.h>
 
@@ -180,15 +184,17 @@ static inline bool isStorageAvailable() {
 // Wrapper for shared library roundTo function
 static inline float roundTo(float val, int decimals) { return tankalarm_roundTo(val, decimals); }
 
-// Optional: Create a "ClientConfig.h" file in this sketch folder to set
-// compile-time defaults (e.g. #define DEFAULT_PRODUCT_UID "com.company.product:project").
-// If the file does not exist, the product UID must be set via the Config Generator on the server.
+// A "ClientConfig.h" file in this sketch folder sets compile-time defaults
+// (e.g. #define DEFAULT_PRODUCT_UID "com.company.product:project").
+// A new client needs the product UID from here: without one its Notecard belongs to no Notehub
+// project, so the client reaches no server that could send it one. A configuration from the
+// server's page can name another later.
 #if __has_include("ClientConfig.h")
   #include "ClientConfig.h"
 #endif
 
 #ifndef DEFAULT_PRODUCT_UID
-#define DEFAULT_PRODUCT_UID ""  // Set via ClientConfig.h or Config Generator
+#define DEFAULT_PRODUCT_UID ""  // Set in ClientConfig.h
 #endif
 
 // SOLAR_OUTBOUND_INTERVAL_MINUTES and SOLAR_INBOUND_INTERVAL_MINUTES
@@ -357,12 +363,6 @@ static inline float roundTo(float val, int decimals) { return tankalarm_roundTo(
 #define SENSOR_FAILURE_THRESHOLD 5  // 5 consecutive read failures = sensor failed
 #endif
 
-#ifndef CURRENT_LOOP_FAULT_MA
-// Below this current the 4-20mA loop is treated as broken/disconnected (live-zero fault).
-// A healthy transmitter never drives below ~3.8mA; 3.6mA leaves margin for sampling noise.
-#define CURRENT_LOOP_FAULT_MA 3.6f
-#endif
-
 #ifndef CURRENT_LOOP_GATED_SETTLE_MS
 // Minimum inter-sample settle (ms) for power-gated 4-20mA reads. The A0602 current-loop ADC
 // needs time to deliver a fresh conversion after the channel is selected; the validated
@@ -370,14 +370,6 @@ static inline float roundTo(float val, int decimals) { return tankalarm_roundTo(
 // while a too-small configured delay returns stale/constant values that look like a pegged
 // reading. When gating is on, the effective settle is floored to this value.
 #define CURRENT_LOOP_GATED_SETTLE_MS 300
-#endif
-
-#ifndef CURRENT_LOOP_OVER_RANGE_MA
-// Above this current a 4-20mA loop reading is rejected as a fault. A healthy transmitter cannot
-// legitimately exceed 20mA full scale; a value above ~21mA (e.g. a raw 0xFFFF read that scales
-// to 25mA, or a near-full-scale garbage frame) is an I2C/loop fault, not a real reading. Without
-// this guard linearMap(mA,4,20,...) extrapolates the bad value into a fabricated level/pressure.
-#define CURRENT_LOOP_OVER_RANGE_MA 21.0f
 #endif
 
 #ifndef A0602_WIRE_TIMEOUT_MS
@@ -529,7 +521,10 @@ enum PowerState : uint8_t {
 #define POWER_STATE_TRANSITION_LOG_MIN_MS  300000UL  // 5 minutes
 #endif
 
-// Outbound sync multipliers (applied to base outbound interval)
+// The Notecard's own intervals on solar power in the power states that save energy
+// (notecardInboundMinutes(), notecardOutboundMinutes(); CRITICAL_HIBERNATE has LOW_POWER's).
+// Outbound: how far apart its syncs of notes that were sent without a sync of their own come
+// (hub.set "outbound", SOLAR_OUTBOUND_INTERVAL_MINUTES).
 #ifndef POWER_ECO_OUTBOUND_MULTIPLIER
 #define POWER_ECO_OUTBOUND_MULTIPLIER      2    // 2x slower (e.g., 12h instead of 6h)
 #endif
@@ -537,12 +532,24 @@ enum PowerState : uint8_t {
 #define POWER_LOW_OUTBOUND_MULTIPLIER      4    // 4x slower (e.g., 24h instead of 6h)
 #endif
 
-// Inbound check multipliers
+// Inbound: how far apart its check-ins with Notehub for notes from the server come (hub.set
+// "inbound", SOLAR_INBOUND_INTERVAL_MINUTES). Each check-in is a session of the modem, which costs
+// energy. The client's own reads of what the Notecard holds cost no radio time, so loop() makes
+// them at the same pace in every power state but CRITICAL_HIBERNATE, which reads nothing: a note
+// from the server is acted on within one Notecard interval and one read interval of reaching
+// Notehub, as long as when the reads were slowed instead.
 #ifndef POWER_ECO_INBOUND_MULTIPLIER
-#define POWER_ECO_INBOUND_MULTIPLIER       4    // 4x slower
+#define POWER_ECO_INBOUND_MULTIPLIER       4    // 4x slower (4h instead of 1h)
 #endif
 #ifndef POWER_LOW_INBOUND_MULTIPLIER
-#define POWER_LOW_INBOUND_MULTIPLIER       12   // 12x slower
+#define POWER_LOW_INBOUND_MULTIPLIER       12   // 12x slower (12h instead of 1h)
+#endif
+
+// How long the power state has to ask for other intervals before the Notecard is given them
+// (followPowerStateWithNotecard()): a state that comes and goes sooner changes nothing on the
+// Notecard.
+#ifndef NOTECARD_INTERVAL_HOLD_MS
+#define NOTECARD_INTERVAL_HOLD_MS          1800000UL  // 30 minutes
 #endif
 
 // Awaiting-config inbound poll interval (grid mode, software poll only)
@@ -586,23 +593,6 @@ enum PowerState : uint8_t {
 #ifndef DIGITAL_SENSOR_NOT_ACTIVATED_VALUE
 #define DIGITAL_SENSOR_NOT_ACTIVATED_VALUE 0.0f  // Value returned when switch is not activated
 #endif
-
-// Helper function: Get pressure-to-inches conversion factor by unit name string
-static float getPressureConversionFactorByName(const char* unit) {
-  if (strcmp(unit, "bar") == 0) return getPressureConversionFactor(PressureUnit::BAR);
-  if (strcmp(unit, "kPa") == 0) return getPressureConversionFactor(PressureUnit::KPA);
-  if (strcmp(unit, "mbar") == 0) return getPressureConversionFactor(PressureUnit::MBAR);
-  if (strcmp(unit, "inH2O") == 0) return getPressureConversionFactor(PressureUnit::IN_H2O);
-  return getPressureConversionFactor(PressureUnit::PSI); // Default: PSI
-}
-
-// Helper function: Get distance-to-inches conversion factor by unit name string
-static float getDistanceConversionFactorByName(const char* unit) {
-  if (strcmp(unit, "m") == 0) return getDistanceConversionFactor(DistanceUnit::METER);
-  if (strcmp(unit, "cm") == 0) return getDistanceConversionFactor(DistanceUnit::CENTIMETER);
-  if (strcmp(unit, "ft") == 0) return getDistanceConversionFactor(DistanceUnit::FOOT);
-  return getDistanceConversionFactor(DistanceUnit::INCH); // Default: assume inches
-}
 
 // Forward decl: defined after MonitorConfig is in scope below.
 struct MonitorConfig;
@@ -822,6 +812,7 @@ struct MonitorConfig {
   float expectedPulseRate; // Expected RPM for engines, GPM for flow, etc. (0 = not configured)
   // Stuck sensor detection
   bool stuckDetectionEnabled; // true = flag sensor as failed after 10 identical readings
+                              // (without effect for a digital sensor)
   // Tank unload tracking configuration
   bool trackUnloads;          // true = this tank is regularly emptied, track unload events
   float unloadEmptyHeight;    // Default empty height when level drops to/below sensor height (inches)
@@ -907,6 +898,7 @@ struct MonitorRuntime {
   uint8_t stuckReadingCount;
   bool sensorFailed;
   uint8_t recoveryCount;         // Consecutive good readings after failure (debounce)
+  uint8_t clFault;               // 4-20 mA: what is wrong with this sensor's last reading (ClFaultReason)
   // Rate limiting
   unsigned long alarmTimestamps[MAX_ALARMS_PER_HOUR];
   uint8_t alarmCount;
@@ -1124,6 +1116,8 @@ static PowerState gPreviousPowerState = POWER_STATE_NORMAL;
 static float gEffectiveBatteryVoltage = 0.0f;  // Best voltage from either source
 static const char *gEffectiveVoltageSource = nullptr;  // Fix 7: source of the last effective voltage ("mppt" | "vin-divider"); nullptr when none
 static uint8_t gPowerStateDebounce = 0;        // Consecutive readings at proposed new state
+static uint8_t gBattery24VReads = 0;           // Readings in a row like those of a 24 V battery (batteryIs24V())
+static uint32_t gBattery24VLastRead = 0;       // ... and which reading was the last one of them
 static unsigned long gPowerStateChangeMillis = 0; // When the current power state was entered
 static unsigned long gLastPowerStateLogMillis = 0; // Rate-limit power state log messages
 static unsigned long gLastPowerStateTransitionLogMillis = 0; // Rate-limit transition log spam
@@ -1179,7 +1173,6 @@ static bool gChemistryChecked = false;
 
 // Network failure handling
 static unsigned long gLastSuccessfulNotecardComm = 0;
-static unsigned long gLastSuccessfulNoteSend = 0;  // Last successful note.add (separate from card.wireless)
 #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
 // The wait after a pass of flushBufferedNotes() that left the notes it sent in the buffer (see
 // NOTE_FLUSH_RETRY_MS). In memory only: after a restart no wait holds a flush back.
@@ -1200,14 +1193,20 @@ static bool gNoteFlushRetrySoonPaused = true;
 static uint8_t gNotecardFailureCount = 0;
 static bool gNotecardAvailable = true;
 #define NOTECARD_RETRY_INTERVAL 60000UL  // Retry after 60 seconds
-#define NOTECARD_MODEM_STALL_MS (4UL * 60UL * 60UL * 1000UL)  // 4 hours without note send = modem stall
 
-// Cellular signal strength cache (updated by checkNotecardHealth via card.wireless)
-static int8_t gSignalBars = -1;     // 0-4 bars, -1 = unknown
-static int16_t gSignalRssi = 0;     // RSSI in dBm
-static int16_t gSignalRsrp = 0;     // RSRP in dBm (LTE reference signal power)
-static int16_t gSignalRsrq = 0;     // RSRQ in dB  (LTE reference signal quality)
-static char gSignalRat[8] = {0};    // Radio access technology (e.g., "lte", "catm")
+// Whether the Notecard gets through to Notehub: checkNotecardLink() looks this often.
+#define NOTECARD_LINK_CHECK_MS (60UL * 60UL * 1000UL)
+static notecardlink::Watch gNotecardLink;
+static unsigned long gNotecardLinkMillis = 0;  // the last look
+
+// The cellular signal as the Notecard last measured it (readWeakSignal())
+struct SignalReading {
+  int bars;     // 1 to 4, the Notecard's own judgement; 0: no reading
+  int rssi;     // RSSI in dBm
+  int rsrp;     // RSRP in dBm (LTE reference signal power)
+  int rsrq;     // RSRQ in dB (LTE reference signal quality)
+  char rat[8];  // radio access technology ("lte", "emtc")
+};
 
 // I2C bus error tracking (current loop / A0602)
 // Non-static: extern-linked via TankAlarm_I2C.h shared functions
@@ -1236,7 +1235,9 @@ enum ClFaultReason : uint8_t {
   CL_FAULT_FUNC_WRONG = 3,  // RETIRED v2.1.0 (was: channel not in current-ADC mode; 0x40 GET unreliable)
   CL_FAULT_READ_FAIL = 4,   // every framed sample failed
   CL_FAULT_OVER_RANGE = 5,  // reading rejected as >21mA / 0xFFFF garbage
-  CL_FAULT_UNDER_RANGE = 6  // reading valid but below 4-20mA live-zero threshold (loop open?)
+  CL_FAULT_UNDER_RANGE = 6, // reading valid but below 4-20mA live-zero threshold (loop open?)
+  CL_FAULT_BAD_RANGE = 7,   // no level comes out of the range and mount height that were entered
+  CL_FAULT_STUCK = 8        // the same reading again and again (stuck sensor detection)
 };
 
 // Fix 12 (v2.0.51): stable short strings for the current-loop fault enum, emitted in
@@ -1252,12 +1253,14 @@ static inline const char *clFaultReasonString(uint8_t reason) {
     case CL_FAULT_READ_FAIL:   return "read_fail";
     case CL_FAULT_OVER_RANGE:  return "over_range";
     case CL_FAULT_UNDER_RANGE: return "under_range";
+    case CL_FAULT_BAD_RANGE:   return "bad_range";
+    case CL_FAULT_STUCK:       return "stuck";
     default:                   return "unknown";
   }
 }
 uint32_t gCurrentLoopReadsOk = 0;            // valid A0602 reads this window
 uint32_t gCurrentLoopOverRange = 0;          // reads rejected as over-range/garbage this window
-uint8_t  gLastClFaultReason = CL_FAULT_NONE; // last A0602 fault code (see ClFaultReason)
+uint8_t  gLastClFaultReason = CL_FAULT_NONE; // last A0602 fault code (see ClFaultReason), of any sensor
 uint32_t gLastClBurstMicros = 0;             // duration (us) of the last A0602 read burst
 
 // Startup I2C scan results — persisted for first health telemetry report
@@ -1312,6 +1315,20 @@ static unsigned long gUserButtonLastSyncTime = 0;  // last hub.sync trigger
 static unsigned long gServiceWindowUntil = 0;     // 0 = inactive; else millis() expiry
 static bool gServiceWindowActive = false;
 #define SERVICE_WINDOW_DURATION_MS 1800000UL  // 30 minutes
+
+// The intervals that the Notecard was last given on solar power, in minutes (hub.set "inbound"
+// and "outbound"), by a request that it answered without an error; 0 where that is not known: no
+// such answer since the start, the last request to set them (or to open a service window) failed,
+// a firmware update's staging failed, or the client is on the grid (configureNotecardHubMode(),
+// checkServiceWindowExpiry(), followPowerStateWithNotecard(), openServiceWindow(), enableDfuMode()).
+static int gNotecardInboundMinutes = 0;
+static int gNotecardOutboundMinutes = 0;
+// The intervals that the power state asks for and the Notecard does not have yet, and the time
+// from which the state has asked for them (followPowerStateWithNotecard()).
+static bool gNotecardIntervalsWaiting = false;
+static int gNotecardWaitingInbound = 0;
+static int gNotecardWaitingOutbound = 0;
+static unsigned long gNotecardWaitingSinceMillis = 0;
 
 // RPM sensor state for Hall effect pulse counting
 // We track pulses per monitor that uses an RPM sensor
@@ -1400,6 +1417,7 @@ static void printConfigSummary();
 static void createDefaultConfig(ClientConfig &cfg);
 static bool loadConfigFromFlash(ClientConfig &cfg, bool *unread);
 static void initMonitorDefaults(MonitorConfig &mon, uint8_t index);
+static void resetMonitorForUpdate(MonitorConfig &mon, uint8_t index, bool added);
 static void parseMonitorFromJson(MonitorConfig &mon, JsonObjectConst t, uint8_t index);
 static bool saveConfigToFlash(const ClientConfig &cfg);
 static void printHardwareRequirements(const ClientConfig &cfg);
@@ -1415,6 +1433,7 @@ static void scheduleNextDailyReport();
 static void checkForFirmwareUpdate();
 static void enableDfuMode();
 static void pollForConfigUpdates();
+static void takeConfigText(JsonVariantConst value, char *out, size_t outSize);
 static void applyConfigUpdate(const JsonDocument &doc);
 static bool sendConfigAck(bool success, const char *message, const char *configVersion);
 static bool sendOtaReportNote(const char *st, const char *targetV, const char *reason);
@@ -1425,6 +1444,7 @@ static void sampleMonitors();
 static float readDigitalSensor(const MonitorConfig &cfg, uint8_t idx);
 static float readAnalogSensor(const MonitorConfig &cfg, uint8_t idx);
 static float readCurrentLoopSensor(const MonitorConfig &cfg, uint8_t idx);
+static float loopCurrentToReading(const MonitorConfig &cfg, float milliamps);
 static void assessLoopClipping(const MonitorConfig &cfg, uint8_t idx, float milliamps, bool pwmMode);
 static float readPulseSensor(const MonitorConfig &cfg, uint8_t idx);
 static float readMonitorSensor(uint8_t idx);
@@ -1710,6 +1730,9 @@ static void trimTelemetryOutbox();
 static void ensureTimeSync();
 static void updateDailyScheduleIfNeeded();
 static bool checkNotecardHealth();
+static J *askNotecard(const char *request, const char *flag = nullptr);
+static void checkNotecardLink(unsigned long now);
+static bool readWeakSignal(SignalReading &signal);
 static bool appendDailyMonitor(JsonDocument &doc, JsonArray &array, uint8_t monitorIndex, size_t payloadLimit);
 static void pollForRelayCommands();
 static void processRelayCommand(const JsonDocument &doc);
@@ -1766,6 +1789,9 @@ static void updatePowerState();
 static void sendPowerStateChange(PowerState oldState, PowerState newState, float voltage);
 static const char* getPowerStateDescription(PowerState state);
 static unsigned long getPowerStateSleepMs(PowerState state);
+static int notecardInboundMinutes(PowerState state);
+static int notecardOutboundMinutes(PowerState state);
+static void followPowerStateWithNotecard(unsigned long now);
 // Solar-only (no battery) mode
 static bool readSolarStateFile();
 static void loadSolarStateFromFlash();
@@ -2268,6 +2294,8 @@ void loop() {
       }
     }
   }
+  // Whether a Notecard that answers gets through to Notehub, about once an hour
+  checkNotecardLink(now);
 
   // ---- Prolonged I2C failure detection ----
   // If both Notecard AND all current-loop sensors are failing for an extended
@@ -2346,31 +2374,7 @@ void loop() {
     static uint8_t sensorRecoveryTotalAttempts = 0;
     static uint32_t readsOkAtLastRecovery = 0;  // v2.1.4: watermark for real recovery detection
     if (gNotecardAvailable) {  // Notecard is OK — isolate to sensor bus
-      bool allCurrentLoopFailed = false;
-      uint8_t currentLoopCount = 0;
-      uint8_t failedCount = 0;
-      for (uint8_t i = 0; i < gConfig.monitorCount; i++) {
-        if (gConfig.monitors[i].sensorInterface == SENSOR_CURRENT_LOOP) {
-          currentLoopCount++;
-          if (gMonitorState[i].consecutiveFailures >= SENSOR_FAILURE_THRESHOLD) {
-            failedCount++;
-          }
-        }
-      }
-      allCurrentLoopFailed = (currentLoopCount > 0 && failedCount == currentLoopCount);
-      // v2.1.4: only escalate to bus recovery when the fault signature actually implicates
-      // the bus/expansion (NACKs, framing/CRC failures). UNDER_RANGE and OVER_RANGE mean the
-      // framed read passed CRC + channel-echo validation — the I2C path is healthy and the
-      // loop itself is open/unpowered/out-of-range. SCL toggling cannot fix a de-energized
-      // loop, and every attempt publishes a diag.qo (7-event burst observed 2026-07-02 with
-      // i2c_errs:0 + cl_fault:6 while the stored config drove PWM on an unused terminal).
-      // The sensor-fault alarm + telemetry fault:"under_range"/ma_raw already give the
-      // operator full visibility of an open loop.
-      if (allCurrentLoopFailed &&
-          (gLastClFaultReason == CL_FAULT_UNDER_RANGE ||
-           gLastClFaultReason == CL_FAULT_OVER_RANGE)) {
-        allCurrentLoopFailed = false;  // loop fault, not a bus fault — skip recovery
-      }
+      const bool allCurrentLoopFailed = allCurrentLoopsFailOnBus();
       if (allCurrentLoopFailed) {
         consecutiveSensorOnlyFailLoops++;
         uint16_t effectiveThreshold = (uint16_t)I2C_SENSOR_ONLY_RECOVERY_THRESHOLD * sensorRecoveryBackoff;
@@ -2468,7 +2472,7 @@ void loop() {
     }
   }
 
-  // ---- Power-state-aware polling intervals ----
+  // ---- Polling interval for inbound notes ----
   // Determine base polling interval based on power source.
   // When unconfigured (awaitingConfiguration()) use an aggressive interval regardless
   // of power source — the device is idle and needs config as fast as possible.
@@ -2481,15 +2485,11 @@ void loop() {
     baseInboundInterval = 600000UL; // 10 minutes for grid power
   }
 
-  // Apply power-state multiplier (skipped when awaiting config)
+  // The same in ECO and LOW_POWER: these polls read what the Notecard holds, which costs no radio
+  // time. Those states space out the Notecard's own check-ins with Notehub instead, each a session
+  // of the modem (notecardInboundMinutes()), and the polls take up what a check-in brought within
+  // one interval, as in NORMAL.
   unsigned long inboundInterval = baseInboundInterval;
-  if (!awaitingConfiguration()) {
-    if (gPowerState == POWER_STATE_ECO) {
-      inboundInterval *= POWER_ECO_INBOUND_MULTIPLIER;
-    } else if (gPowerState == POWER_STATE_LOW_POWER) {
-      inboundInterval *= POWER_LOW_INBOUND_MULTIPLIER;
-    }
-  }
   // In CRITICAL_HIBERNATE, skip all inbound polling
 
   if (gPowerState != POWER_STATE_CRITICAL_HIBERNATE) {
@@ -2521,11 +2521,11 @@ void loop() {
     }
 
     // Check for server-requested fresh telemetry (dashboard "Update" button).
-    // Piggybacks on the same inbound cadence so we only open one Notecard
-    // session per cycle. When triggered, takes a fresh sensor reading,
+    // Piggybacks on the same inbound cadence (a poll reads the Notecard and opens
+    // no session with Notehub). When triggered, takes a fresh sensor reading,
     // force-publishes each enabled monitor, then forces hub.sync so the new
     // reading reaches Notehub immediately instead of waiting for the next
-    // outbound window (up to 6 hours on solar/periodic clients).
+    // outbound window (6 hours on solar/periodic clients, longer in ECO and LOW_POWER).
     if (now - gLastTelemetryRequestCheckMillis >= inboundInterval) {
       gLastTelemetryRequestCheckMillis = now;
       pollForTelemetryRequests();
@@ -2647,7 +2647,9 @@ void loop() {
   
   // ---- Update power conservation state (after polling battery sources) ----
   updatePowerState();
-  
+  // ... and the Notecard's check-ins with it, on solar power.
+  followPowerStateWithNotecard(now);
+
   // Periodic firmware update check via Notecard host-pull MCUboot DFU
   // Interval matches inbound poll: 10 min (grid) / 1 hour (solar)
   // Skip in LOW_POWER and CRITICAL — firmware updates are not urgent
@@ -3250,8 +3252,8 @@ static void createDefaultConfig(ClientConfig &cfg) {
   cfg.solarCharger.alertOnCommFailure = false;               // Don't alert on comm failures (too noisy)
   cfg.solarCharger.includeInDailyReport = true;              // Include in daily report
   
-  // Battery voltage monitoring defaults (Notecard direct to battery)
-  // Requires: Notecard VIN wired directly to 12V battery (not through 5V regulator)
+  // Battery voltage monitoring defaults
+  // Requires: the SunSaver MPPT over RS-485, or a Vin divider (the Notecard cannot measure it)
   initBatteryConfig(&cfg.batteryMonitor, BATTERY_TYPE_AGM, 12);
   cfg.batteryMonitor.enabled = false;                        // Disabled by default
   
@@ -3270,14 +3272,14 @@ static void createDefaultConfig(ClientConfig &cfg) {
 // ~150 lines of duplicated per-monitor JSON field parsing.
 //
 // Usage:
-//   loadConfigFromFlash:  initMonitorDefaults(mon, i);  parseMonitorFromJson(mon, t, i);
-//   applyConfigUpdate:    parseMonitorFromJson(mon, t, i);  // keeps existing values
+//   loadConfigFromFlash:  initMonitorDefaults(mon, i);           parseMonitorFromJson(mon, t, i);
+//   applyConfigUpdate:    resetMonitorForUpdate(mon, i, added);  parseMonitorFromJson(mon, t, i);
 // ============================================================================
 
 /**
  * Initialize a MonitorConfig with sensible defaults before JSON parsing.
- * Called during loadConfigFromFlash; not needed for applyConfigUpdate
- * (which preserves existing values for absent fields).
+ * Called during loadConfigFromFlash, and by resetMonitorForUpdate() for a
+ * configuration from the server.
  */
 static void initMonitorDefaults(MonitorConfig &mon, uint8_t index) {
   // Identity
@@ -3321,6 +3323,7 @@ static void initMonitorDefaults(MonitorConfig &mon, uint8_t index) {
   for (uint8_t r = 0; r < 4; ++r) {
     mon.relayMomentarySeconds[r] = 0;
   }
+  mon.relayMaxOnSeconds = 0;
 
   // Digital sensor
   mon.digitalTrigger[0] = '\0';
@@ -3353,6 +3356,9 @@ static void initMonitorDefaults(MonitorConfig &mon, uint8_t index) {
   mon.calTempF = 0.0f;
   mon.calVersion = 0;
 
+  // Unit: none named, which stands for inches (parseMonitorFromJson() sets the others)
+  mon.measurementUnit[0] = '\0';
+
   // Stuck sensor detection
   mon.stuckDetectionEnabled = true;
   // Unload tracking
@@ -3365,15 +3371,37 @@ static void initMonitorDefaults(MonitorConfig &mon, uint8_t index) {
 }
 
 /**
- * Parse monitor configuration fields from a JSON object into a MonitorConfig.
- * Uses "update if present" semantics: fields absent from JSON are left unchanged.
- * This allows the same function to serve both:
- *   - loadConfigFromFlash: MonitorConfig is pre-initialized via initMonitorDefaults()
- *   - applyConfigUpdate:   MonitorConfig already holds live values
+ * Make a monitor ready for its entry in a configuration from the server.
  *
- * Supports both old and new JSON field name variants for backwards compatibility:
- *   sensorInterface / sensor,  pulsePin / rpmPin,  pulsesPerUnit / pulsesPerRev,
- *   pulseSampleDurationMs / rpmSampleDurationMs,  pulseAccumulatedMode / rpmAccumulatedMode
+ * The configuration page leaves a key out when its setting is switched off: an alarm limit, the
+ * relay, the contents. So the monitor starts from the defaults here; taken over the live values,
+ * the entry would leave the old limit or the old relay in force. Kept from the live values is
+ * what no page has a field for: an entry without such a key says nothing about it. A monitor
+ * that was not there before has nothing to keep.
+ */
+static void resetMonitorForUpdate(MonitorConfig &mon, uint8_t index, bool added) {
+  const MonitorConfig was = mon;
+  initMonitorDefaults(mon, index);
+  if (added) {
+    return;
+  }
+  mon.hallEffectType = was.hallEffectType;
+  mon.hallEffectDetection = was.hallEffectDetection;
+  mon.pulseSampleDurationMs = was.pulseSampleDurationMs;
+  mon.pulseAccumulatedMode = was.pulseAccumulatedMode;
+  mon.expectedPulseRate = was.expectedPulseRate;
+  mon.trackUnloads = was.trackUnloads;
+  mon.unloadEmptyHeight = was.unloadEmptyHeight;
+  mon.unloadDropThreshold = was.unloadDropThreshold;
+  mon.unloadDropPercent = was.unloadDropPercent;
+  mon.unloadAlarmSms = was.unloadAlarmSms;
+  mon.unloadAlarmEmail = was.unloadAlarmEmail;
+}
+
+/**
+ * Parse monitor configuration fields from a JSON object into a MonitorConfig.
+ * Fields absent from the JSON are left as the caller set them: initMonitorDefaults() for a
+ * configuration from flash, resetMonitorForUpdate() for one from the server.
  */
 static void parseMonitorFromJson(MonitorConfig &mon, JsonObjectConst t, uint8_t index) {
   // ---- Identity ----
@@ -3506,8 +3534,10 @@ static void parseMonitorFromJson(MonitorConfig &mon, JsonObjectConst t, uint8_t 
   if (!t["relayMomentaryDurations"].isNull()) {
     JsonArrayConst durations = t["relayMomentaryDurations"].as<JsonArrayConst>();
     for (uint8_t r = 0; r < 4 && r < durations.size(); r++) {
-      uint16_t dur = durations[r].as<uint16_t>();
-      mon.relayMomentarySeconds[r] = (dur > 86400) ? (uint16_t)86400 : dur;
+      // The field holds up to 65535 s (18.2 h): a longer time is cut to that. Read as a uint16_t it
+      // would come out as 0, which stands for the default of 30 minutes.
+      const uint32_t dur = durations[r].as<uint32_t>();
+      mon.relayMomentarySeconds[r] = (dur > 65535UL) ? (uint16_t)65535 : (uint16_t)dur;
     }
   }
 
@@ -3622,12 +3652,11 @@ static void parseMonitorFromJson(MonitorConfig &mon, JsonObjectConst t, uint8_t 
   }
 
   // ---- Measurement unit (for display/reporting) ----
-  // Explicit field takes priority; otherwise derive from object type and sensor config
+  // Explicit field takes priority; otherwise derived from the object type
   const char *muStr = t["measurementUnit"].as<const char *>();
   if (muStr && muStr[0] != '\0') {
     strlcpy(mon.measurementUnit, muStr, sizeof(mon.measurementUnit));
-  } else if (mon.measurementUnit[0] == '\0' || mon.objectType != OBJECT_TANK) {
-    // Derive from context if not already set, or if non-tank type still has default "inches"
+  } else {
     switch (mon.objectType) {
       case OBJECT_GAS:
         // Gas pressure: use sensor range unit (PSI, bar, etc.), normalized to lowercase
@@ -3645,13 +3674,9 @@ static void parseMonitorFromJson(MonitorConfig &mon, JsonObjectConst t, uint8_t 
         strlcpy(mon.measurementUnit, "gpm", sizeof(mon.measurementUnit));
         break;
       default:
-        // Tank and others: use sensor range unit if non-tank, otherwise inches
-        if (mon.sensorInterface == SENSOR_CURRENT_LOOP && mon.sensorRangeUnit[0] != '\0'
-            && strcmp(mon.sensorRangeUnit, "PSI") != 0) {
-          // Current loop with non-default range unit
-          strlcpy(mon.measurementUnit, mon.sensorRangeUnit, sizeof(mon.measurementUnit));
-        }
-        // For sensors with PSI pressure sensors, leave empty — server converts PSI→inches
+        // A level is worked out in inches, whatever unit the sensor's range is given in (m, bar,
+        // PSI): no unit is named, and the server shows inches.
+        mon.measurementUnit[0] = '\0';
         break;
     }
   }
@@ -4161,6 +4186,10 @@ static bool saveConfigToFlash(const ClientConfig &cfg) {
       t["calTempF"] = cfg.monitors[i].calTempF;
       t["calVersion"] = cfg.monitors[i].calVersion;
     }
+    // Save the unit, or one the config named itself would be lost at the next start
+    if (cfg.monitors[i].measurementUnit[0] != '\0') {
+      t["measurementUnit"] = cfg.monitors[i].measurementUnit;
+    }
     // Save analog voltage range settings
     t["analogVoltageMin"] = cfg.monitors[i].analogVoltageMin;
     t["analogVoltageMax"] = cfg.monitors[i].analogVoltageMax;
@@ -4315,9 +4344,8 @@ static void printHardwareRequirements(const ClientConfig &cfg) {
     Serial.println(F("  - Use batteryMonitor and/or vinMonitor for voltage health"));
   }
   if (cfg.batteryMonitor.enabled) {
-    Serial.println(F("Battery Voltage Monitoring (Notecard direct):"));
-    Serial.println(F("  - Notecard VIN wired directly to 12V battery"));
-    Serial.println(F("  - Optional: Schottky diode for reverse polarity protection"));
+    Serial.println(F("Battery Voltage Monitoring:"));
+    Serial.println(F("  - Read from the SunSaver MPPT over RS-485, or over a Vin divider"));
     Serial.print(F("  - Battery type: "));
     Serial.print(batteryTypeLabel(cfg.batteryMonitor.batteryType));
     Serial.print(F(" / "));
@@ -4381,48 +4409,54 @@ static void printHardwareRequirements(const ClientConfig &cfg) {
 }
 
 // The Notecard's hub settings by the power source, then its location and motion tracking turned
-// off: three requests, for each of which the Notecard library waits up to 30 seconds a try for an
-// answer. Called from loop() (`kickWatchdog`: a config update, the hardware set up again, a
-// Notecard that answers again), the watchdog is kicked before each request and after the last, as
-// two requests answered that late would outlast its 30 seconds and restart the client before a
-// config update is saved and its note deleted. (A Notecard that does not answer at all is tried up
-// to six times within one request: the watchdog then restarts the client inside it, whatever is
-// kicked outside the library.) initializeNotecard() kicks nothing, as setup() calls it before the
-// watchdog is started.
+// off and its power-loss alert on: four requests, for each of which the Notecard library waits up
+// to 30 seconds a try for an answer. Called from loop() (`kickWatchdog`: a config update, the
+// hardware set up again, a Notecard that answers again), the watchdog is kicked before each request
+// and after the last, as two requests answered that late would outlast its 30 seconds and restart
+// the client before a config update is saved and its note deleted. (A Notecard that does not answer
+// at all is tried up to six times within one request: the watchdog then restarts the client inside
+// it, whatever is kicked outside the library.) initializeNotecard() kicks nothing, as setup() calls
+// it before the watchdog is started.
 static void configureNotecardHubMode(bool kickWatchdog) {
   // Configure Notecard hub mode based on power source
   if (kickWatchdog) {
     dfuKickWatchdog();
   }
+  // The intervals that the Notecard has once it answers without an error, for
+  // followPowerStateWithNotecard(): 0, not known, otherwise.
+  int inboundSet = 0;
+  int outboundSet = 0;
   J *req = notecard.newRequest("hub.set");
   if (req) {
     // Use configurable product UID - allows fleet-specific deployments without recompilation
     const char *productUid = (gConfig.productUid[0] != '\0') ? gConfig.productUid : DEFAULT_PRODUCT_UID;
     if (productUid[0] == '\0') {
       Serial.println(F("WARNING: No Product UID configured!"));
-      Serial.println(F("  Create ClientConfig.h or push config from server Config Generator."));
+      Serial.println(F("  Set DEFAULT_PRODUCT_UID in ClientConfig.h and build again."));
       addSerialLog("No Product UID - Notecard will not sync");
-    }
-    JAddStringToObject(req, "product", productUid);
-    if (gConfig.clientFleet[0] != '\0') {
-      JAddStringToObject(req, "fleet", gConfig.clientFleet);
+    } else {
+      // No fleet beside it: hub.set takes none. A device's fleet is set in Notehub.
+      JAddStringToObject(req, "product", productUid);
     }
     Serial.print(F("Product UID: "));
     Serial.println(productUid);
     
     // Power saving configuration based on power source
+    int inboundMinutes = 0;
+    int outboundMinutes = 0;
     if (gConfig.solarPowered) {
-      // Solar powered: Use periodic mode with extended inbound check to save power.
+      // Solar powered: Use periodic mode with extended inbound check to save power,
+      // at the power state's intervals (an hour and 6 hours in NORMAL, further apart in
+      // ECO and LOW_POWER: notecardInboundMinutes(), notecardOutboundMinutes()).
       // When unconfigured, use a short inbound interval so the Notecard wakes
       // frequently to receive the first config push from the server.
       // configureNotecardHubMode() is called again by applyConfigUpdate(), which
       // restores SOLAR_INBOUND_INTERVAL_MINUTES once a monitor or the solar charger is
       // configured (awaitingConfiguration()).
-      int inboundMinutes = awaitingConfiguration()
-          ? AWAITING_CONFIG_SOLAR_INBOUND_MINUTES
-          : SOLAR_INBOUND_INTERVAL_MINUTES;
+      inboundMinutes = notecardInboundMinutes(gPowerState);
+      outboundMinutes = notecardOutboundMinutes(gPowerState);
       JAddStringToObject(req, "mode", "periodic");
-      JAddIntToObject(req, "outbound", SOLAR_OUTBOUND_INTERVAL_MINUTES);  // Sync every 6 hours
+      JAddIntToObject(req, "outbound", outboundMinutes);
       JAddIntToObject(req, "inbound", inboundMinutes);
     } else {
       // Grid-tied: Use continuous mode for faster response times
@@ -4439,12 +4473,17 @@ static void configureNotecardHubMode(bool kickWatchdog) {
       if (err && err[0] != '\0') {
         Serial.print(F("WARNING: hub.set failed: "));
         Serial.println(err);
+      } else {
+        inboundSet = inboundMinutes;
+        outboundSet = outboundMinutes;
       }
       notecard.deleteResponse(rsp);
     } else {
       Serial.println(F("WARNING: hub.set no response (Notecard not ready?)"));
     }
   }
+  gNotecardInboundMinutes = inboundSet;
+  gNotecardOutboundMinutes = outboundSet;
   
   // Disable GPS location tracking for power savings
   // GPS is one of the most power-hungry components on the Notecard and is not used by this application
@@ -4469,9 +4508,121 @@ static void configureNotecardHubMode(bool kickWatchdog) {
     JAddBoolToObject(req, "stop", true);
     notecard.sendRequest(req);
   }
+
+  // Have the Notecard tell when the 12 V supply goes, and when it is back. The expansion's
+  // capacitor keeps the Notecard going for a while after the Opta is off: it writes a note of its
+  // own to _health.qo then ("alert") and syncs at once ("sync"), and Notehub's route
+  // PowerToServerRelay brings it to the server, which emails the admin (POWER_INBOX_FILE). Blues
+  // sets this at the factory without "usb", which its reference says the other two need. The
+  // Notecard keeps the setting across restarts: it is sent each time for one that was set back to
+  // new, or replaced.
   if (kickWatchdog) {
     dfuKickWatchdog();
   }
+  req = notecard.newRequest("card.voltage");
+  if (req) {
+    JAddBoolToObject(req, "usb", true);
+    JAddBoolToObject(req, "alert", true);
+    JAddBoolToObject(req, "sync", true);
+    if (!notecard.sendRequest(req)) {
+      Serial.println(F("WARNING: the Notecard's power-loss alert was not set (card.voltage)"));
+      addSerialLog("Power-loss alert not set (card.voltage)");
+    }
+  }
+  if (kickWatchdog) {
+    dfuKickWatchdog();
+  }
+}
+
+// The Notecard's intervals on solar power in a power state, in minutes: how long it waits at most
+// between its check-ins with Notehub for notes from the server (hub.set "inbound"), and between
+// its syncs of notes that were sent without a sync of their own (hub.set "outbound"). An hour and
+// 6 hours in NORMAL; POWER_ECO_INBOUND_MULTIPLIER and POWER_ECO_OUTBOUND_MULTIPLIER times as long
+// in ECO, and POWER_LOW_*_MULTIPLIER times in LOW_POWER and CRITICAL_HIBERNATE (where the client
+// reads no inbound notes at all, but the day's firmware check makes a sync of its own). A note sent
+// with a sync of its own (an alarm, the daily report, a reading the server asked for) goes at once
+// in every state. While the client awaits its configuration the Notecard looks for it every
+// AWAITING_CONFIG_SOLAR_INBOUND_MINUTES in every state, and its outbound interval is NORMAL's.
+static int notecardInboundMinutes(PowerState state) {
+  if (awaitingConfiguration()) {
+    return AWAITING_CONFIG_SOLAR_INBOUND_MINUTES;
+  }
+  if (state == POWER_STATE_ECO) {
+    return SOLAR_INBOUND_INTERVAL_MINUTES * POWER_ECO_INBOUND_MULTIPLIER;
+  }
+  if (state == POWER_STATE_LOW_POWER || state == POWER_STATE_CRITICAL_HIBERNATE) {
+    return SOLAR_INBOUND_INTERVAL_MINUTES * POWER_LOW_INBOUND_MULTIPLIER;
+  }
+  return SOLAR_INBOUND_INTERVAL_MINUTES;
+}
+
+static int notecardOutboundMinutes(PowerState state) {
+  if (awaitingConfiguration()) {
+    return SOLAR_OUTBOUND_INTERVAL_MINUTES;
+  }
+  if (state == POWER_STATE_ECO) {
+    return SOLAR_OUTBOUND_INTERVAL_MINUTES * POWER_ECO_OUTBOUND_MULTIPLIER;
+  }
+  if (state == POWER_STATE_LOW_POWER || state == POWER_STATE_CRITICAL_HIBERNATE) {
+    return SOLAR_OUTBOUND_INTERVAL_MINUTES * POWER_LOW_OUTBOUND_MULTIPLIER;
+  }
+  return SOLAR_OUTBOUND_INTERVAL_MINUTES;
+}
+
+// Gives the Notecard the intervals of the power state (above) once the state has asked for them
+// for NOTECARD_INTERVAL_HOLD_MS; loop() calls it after updatePowerState(). A state that comes and
+// goes sooner changes nothing on the Notecard: NORMAL, for one, comes back for as long as the
+// charger's link is down (updatePowerState() has no voltage then). A hub.set that fails is tried
+// again a hold later, and what the Notecard has is then not known (it may have taken a request
+// whose answer was lost), so a state that goes back to the one before still has its intervals
+// sent. Only on solar power (the grid's Notecard is continuous), while the Notecard answers
+// (checkNotecardHealth() sets the hub settings again when it answers again), and outside a service
+// window, whose end puts the state's intervals back (checkServiceWindowExpiry()).
+static void followPowerStateWithNotecard(unsigned long now) {
+  if (!gConfig.solarPowered || !gNotecardAvailable || gServiceWindowActive) {
+    gNotecardIntervalsWaiting = false;
+    return;
+  }
+  const int inbound = notecardInboundMinutes(gPowerState);
+  const int outbound = notecardOutboundMinutes(gPowerState);
+  if (inbound == gNotecardInboundMinutes && outbound == gNotecardOutboundMinutes) {
+    gNotecardIntervalsWaiting = false;
+    return;
+  }
+  if (!gNotecardIntervalsWaiting || inbound != gNotecardWaitingInbound || outbound != gNotecardWaitingOutbound) {
+    gNotecardIntervalsWaiting = true;
+    gNotecardWaitingInbound = inbound;
+    gNotecardWaitingOutbound = outbound;
+    gNotecardWaitingSinceMillis = now;
+    return;
+  }
+  if (now - gNotecardWaitingSinceMillis < NOTECARD_INTERVAL_HOLD_MS) {
+    return;
+  }
+  gNotecardWaitingSinceMillis = now;  // where the request fails, the next try is a hold later
+  J *req = notecard.newRequest("hub.set");
+  if (req == nullptr) {
+    return;
+  }
+  JAddStringToObject(req, "mode", "periodic");
+  JAddIntToObject(req, "outbound", outbound);
+  JAddIntToObject(req, "inbound", inbound);
+  if (!notecard.sendRequest(req)) {
+    // The Notecard may have taken it and its answer been lost: what it has is not known, as after
+    // the other setters' failures, so the state's intervals go again also where the state goes
+    // back to the one it had before.
+    gNotecardInboundMinutes = 0;
+    gNotecardOutboundMinutes = 0;
+    Serial.println(F("Notecard intervals: hub.set failed, tried again later"));
+    return;
+  }
+  gNotecardInboundMinutes = inbound;
+  gNotecardOutboundMinutes = outbound;
+  gNotecardIntervalsWaiting = false;
+  char msg[64];
+  snprintf(msg, sizeof(msg), "Notecard sync: inbound %d min, outbound %d min", inbound, outbound);
+  Serial.println(msg);
+  addSerialLog(msg);
 }
 
 static void initializeNotecard() {
@@ -4618,24 +4769,6 @@ static bool checkNotecardHealth() {
     return true;  // Notecard is responding (I2C OK), just wireless issue
   }
 
-  // Extract cellular signal strength from card.wireless response
-  J *net = JGetObject(rsp, "net");
-  if (net) {
-    int bars = JGetInt(rsp, "bars");
-    if (bars >= 0 && bars <= 4) gSignalBars = (int8_t)bars;
-    int rssi = JGetInt(net, "rssi");
-    if (rssi != 0) gSignalRssi = (int16_t)rssi;
-    int rsrp = JGetInt(net, "rsrp");
-    if (rsrp != 0) gSignalRsrp = (int16_t)rsrp;
-    int rsrq = JGetInt(net, "rsrq");
-    if (rsrq != 0) gSignalRsrq = (int16_t)rsrq;
-    const char *rat = JGetString(net, "rat");
-    if (rat && rat[0] != '\0') strlcpy(gSignalRat, rat, sizeof(gSignalRat));
-  } else {
-    // Fallback: some Notecard firmware versions put bars at top level
-    int bars = JGetInt(rsp, "bars");
-    if (bars >= 0 && bars <= 4) gSignalBars = (int8_t)bars;
-  }
   notecard.deleteResponse(rsp);
   
   // Notecard is responding — reinitialize Notecard I2C binding if recovering
@@ -4651,34 +4784,6 @@ static bool checkNotecardHealth() {
   gNotecardAvailable = true;
   gNotecardFailureCount = 0;
   gLastSuccessfulNotecardComm = millis();
-
-  // Modem stall detection: card.wireless responds (I2C OK) but no note has
-  // been successfully sent in 4+ hours. This indicates the modem may be stuck
-  // internally (e.g., locked in a bad cellular state). Issue card.restart to
-  // reset the modem and re-establish the cellular connection.
-  if (gLastSuccessfulNoteSend > 0 &&
-      (millis() - gLastSuccessfulNoteSend) > NOTECARD_MODEM_STALL_MS) {
-    Serial.println(F("WARNING: Modem stall detected — card.wireless OK but no notes sent in 4+ hours"));
-    Serial.println(F("Issuing card.restart to reset modem..."));
-    addSerialLog("Modem stall: card.restart issued");
-    J *restartReq = notecard.newRequest("card.restart");
-    if (restartReq) {
-      J *restartRsp = notecard.requestAndResponse(restartReq);
-      if (restartRsp) {
-        const char *restartErr = JGetString(restartRsp, "err");
-        if (restartErr && restartErr[0] != '\0') {
-          Serial.print(F("WARNING: card.restart failed: "));
-          Serial.println(restartErr);
-        }
-        notecard.deleteResponse(restartRsp);
-      } else {
-        Serial.println(F("WARNING: card.restart no response"));
-      }
-    }
-    gLastSuccessfulNoteSend = millis();  // Reset to avoid repeated restarts
-    gNotecardAvailable = false;  // Mark unavailable until next health check confirms recovery
-    return true;  // Health check itself succeeded
-  }
 
   // Deferred UID resolution: if the Notecard wasn't ready at boot, the device
   // UID may still be a fallback (deviceLabel).  Now that the Notecard is
@@ -4703,6 +4808,154 @@ static bool checkNotecardHealth() {
 
   flushBufferedNotes();
   return true;
+}
+
+// Sends the Notecard a request with one argument at most, a flag that is set, and returns its answer,
+// which the caller deletes: null when none came, or there was no memory for the request. (For an
+// answer that does not come the Notecard library makes one of its own, an error with "{io}".) The
+// library can wait up to 30 seconds for an answer while the modem is busy, so the watchdog is kicked
+// before and after.
+// (tests/host/notecard_link lifts this function from this file by name, and runs it.)
+static J *askNotecard(const char *request, const char *flag) {
+  J *req = notecard.newRequest(request);
+  if (req == nullptr) {
+    return nullptr;
+  }
+  if (flag != nullptr) {
+    JAddBoolToObject(req, flag, true);
+  }
+  dfuKickWatchdog();
+  J *rsp = notecard.requestAndResponse(req);
+  dfuKickWatchdog();
+  if (rsp != nullptr && strstr(JGetString(rsp, "err"), "{io}") != nullptr) {
+    notecard.deleteResponse(rsp);
+    return nullptr;
+  }
+  return rsp;
+}
+
+// Whether a Notecard that answers also gets through to Notehub, looked at about once an hour. A note
+// that it takes is only in its queue: checkNotecardHealth() cannot tell. TankAlarm_NotecardLink.h
+// has the rules: what shows a session, after how long without one the Notecard is late, and what is
+// then asked of it, a sync that also takes it out of a penalty box and, after a day, a restart. A
+// look costs no radio time. None is made while the Notecard does not answer (which is
+// checkNotecardHealth()'s matter), while an update is staged, and in CRITICAL_HIBERNATE, where the
+// battery has nothing to spare for a try: the first look after it counts that time too.
+// (tests/host/notecard_link lifts this function from this file by name, and runs it.)
+static void checkNotecardLink(unsigned long now) {
+  if (now - gNotecardLinkMillis < NOTECARD_LINK_CHECK_MS || !gNotecardAvailable || gDfuInProgress ||
+      gPowerState == POWER_STATE_CRITICAL_HIBERNATE) {
+    return;
+  }
+  gNotecardLinkMillis = now;
+
+  J *usage = askNotecard("card.usage.get");
+  if (usage == nullptr) {
+    gNotecardFailureCount++;
+    return;  // the next look counts the time since the last one that had an answer
+  }
+  const bool counted = JGetString(usage, "err")[0] == '\0';
+  const uint32_t received = (uint32_t)JGetInt(usage, "bytes_received");
+  notecard.deleteResponse(usage);
+
+  // hub.status can tell that a session is open. Whatever else comes of it leaves the count to decide:
+  // a connection that failed is an error there ("unable to connect to notehub
+  // {notehub-open-failure}"), and a Notecard that gives the count and no answer to this may well have
+  // a modem that hangs.
+  char why[256] = "";
+  bool connected = false;
+  J *hub = askNotecard("hub.status");
+  if (hub != nullptr) {
+    connected = JGetBool(hub, "connected");
+    strlcpy(why, JGetString(hub, "err"), sizeof(why));
+    notecard.deleteResponse(hub);
+  } else {
+    gNotecardFailureCount++;
+  }
+  if (!connected && !counted) {
+    return;  // there may have been a session since the last look, and the next makes up for this one too
+  }
+
+  // The Notecard's own check-ins: what it was given, or what its power state asks for where that is
+  // longer or it is not known what it has. On grid power it keeps a session open.
+  int checkIn = 0;
+  if (gConfig.solarPowered) {
+    checkIn = notecardInboundMinutes(gPowerState);
+    if (gNotecardInboundMinutes > checkIn) {
+      checkIn = gNotecardInboundMinutes;
+    }
+  }
+
+  const bool wasLate = gNotecardLink.wasLate();
+  unsigned int hours = (unsigned int)(gNotecardLink.silentMinutes() / 60U);
+  const notecardlink::Step step = gNotecardLink.look(now, connected, received, (uint32_t)checkIn);
+  char msg[160];
+  if (wasLate && !gNotecardLink.wasLate()) {
+    snprintf(msg, sizeof(msg), "Notehub reached again after %u h or more", hours);
+    Serial.println(msg);
+    addSerialLog(msg);
+  }
+  if (step == notecardlink::STEP_NONE) {
+    return;
+  }
+
+  hours = (unsigned int)(gNotecardLink.silentMinutes() / 60U);
+  J *rsp = nullptr;
+  if (step == notecardlink::STEP_SYNC) {
+    // Why, in the Notecard's words: the error of hub.status, that of the last sync, and how things
+    // stand now. Where they have no code in them, the last reason stays.
+    J *status = askNotecard("hub.sync.status");
+    if (status != nullptr) {
+      const size_t used = strlen(why);
+      snprintf(why + used, sizeof(why) - used, "%s%s", JGetString(status, "err"), JGetString(status, "status"));
+      notecard.deleteResponse(status);
+    }
+    gNotecardLink.heardWhy(why);
+    snprintf(msg, sizeof(msg), "Notehub not reached for %u h: asking for a sync %s", hours, gNotecardLink.why());
+    rsp = askNotecard("hub.sync", "allow");
+  } else {
+    snprintf(msg, sizeof(msg), "Notehub not reached for %u h: restarting the Notecard", hours);
+    rsp = askNotecard("card.restart");
+    // Until it is back: the health check finds it, and gives it its settings and the notes that
+    // were buffered meanwhile.
+    gNotecardAvailable = false;
+  }
+  Serial.println(msg);
+  addSerialLog(msg);
+  const char *err = JGetString(rsp, "err");
+  if (rsp == nullptr || (err != nullptr && err[0] != '\0')) {
+    Serial.print(F("WARNING: the Notecard did not take it: "));
+    Serial.println((rsp == nullptr) ? "no answer" : err);
+  }
+  if (rsp != nullptr) {
+    notecard.deleteResponse(rsp);
+  }
+}
+
+// Reads the cellular signal, as the Notecard measured it at its last session (the modem stays off),
+// and returns whether it is especially weak: the daily report carries it only then. Blues puts all
+// of it into "net". What is not there reads as 0, and 0 bars is no reading, in Blues' words too.
+// False while the Notecard does not answer.
+// (tests/host/notecard_link lifts this function from this file by name, and runs it.)
+static bool readWeakSignal(SignalReading &signal) {
+  memset(&signal, 0, sizeof(signal));
+  J *rsp = gNotecardAvailable ? askNotecard("card.wireless") : nullptr;
+  if (rsp == nullptr) {
+    return false;
+  }
+  J *net = JGetObject(rsp, "net");
+  if (net != nullptr) {
+    signal.bars = (int)JGetInt(net, "bars");
+    signal.rssi = (int)JGetInt(net, "rssi");
+    signal.rsrp = (int)JGetInt(net, "rsrp");
+    signal.rsrq = (int)JGetInt(net, "rsrq");
+    const char *rat = JGetString(net, "rat");
+    if (rat != nullptr) {
+      strlcpy(signal.rat, rat, sizeof(signal.rat));
+    }
+  }
+  notecard.deleteResponse(rsp);
+  return tankalarm_signalIsWeak(signal.bars);
 }
 
 static void syncTimeFromNotecard() {
@@ -5083,6 +5336,12 @@ static void enableDfuMode() {
   if (!ok) {
     Serial.println(F("MCUboot DFU failed — resuming normal operation"));
     addSerialLog("MCUboot staging failed");
+    // The staging's own hub.set gave the Notecard its hub mode back alone, and where that failed
+    // it can still be in DFU mode: what it has is not known, so followPowerStateWithNotecard()
+    // gives it periodic mode at the power state's intervals a hold later (on solar power, outside
+    // a service window).
+    gNotecardInboundMinutes = 0;
+    gNotecardOutboundMinutes = 0;
     // Tell the server the staging attempt failed (host never swapped) for dashboard visibility.
     sendOtaReportNote("ota-stage-failed", gDfuStatus.version, "MCUboot staging failed");
     // Clear the pending-update flags so a failed staging attempt (preflight reject,
@@ -5427,26 +5686,22 @@ static void attemptPendingConfigAckSend() {
   }
 }
 
+// Takes a text of a configuration over. A value that is missing or no text leaves what is there.
+static void takeConfigText(JsonVariantConst value, char *out, size_t outSize) {
+  const char *text = value.as<const char *>();
+  if (text) {
+    strlcpy(out, text, outSize);
+  }
+}
+
 static void applyConfigUpdate(const JsonDocument &doc) {
   bool hardwareChanged = false;
   const bool wasAwaiting = awaitingConfiguration();
   
-  if (!doc["site"].isNull()) {
-    strlcpy(gConfig.siteName, doc["site"].as<const char *>(), sizeof(gConfig.siteName));
-  }
-  if (!doc["deviceLabel"].isNull()) {
-    strlcpy(gConfig.deviceLabel, doc["deviceLabel"].as<const char *>(), sizeof(gConfig.deviceLabel));
-  }
-  if (!doc["serverFleet"].isNull()) {
-    strlcpy(gConfig.serverFleet, doc["serverFleet"].as<const char *>(), sizeof(gConfig.serverFleet));
-  }
-  if (!doc["clientFleet"].isNull()) {
-    const char *newFleet = doc["clientFleet"].as<const char *>();
-    if (newFleet && strcmp(gConfig.clientFleet, newFleet) != 0) {
-      strlcpy(gConfig.clientFleet, newFleet, sizeof(gConfig.clientFleet));
-      hardwareChanged = true;  // Fleet change requires Notecard hub.set reconfiguration
-    }
-  }
+  takeConfigText(doc["site"], gConfig.siteName, sizeof(gConfig.siteName));
+  takeConfigText(doc["deviceLabel"], gConfig.deviceLabel, sizeof(gConfig.deviceLabel));
+  takeConfigText(doc["serverFleet"], gConfig.serverFleet, sizeof(gConfig.serverFleet));
+  takeConfigText(doc["clientFleet"], gConfig.clientFleet, sizeof(gConfig.clientFleet));
   // Product UID: allow server to push a Notehub product UID to unconfigured devices
   if (!doc["productUid"].isNull()) {
     const char *newPuid = doc["productUid"].as<const char *>();
@@ -5455,18 +5710,18 @@ static void applyConfigUpdate(const JsonDocument &doc) {
       hardwareChanged = true;  // Product UID change requires Notecard hub.set reconfiguration
     }
   }
-  if (!doc["sampleSeconds"].isNull()) {
+  // Figures outside their range leave what is there: 0 seconds would sample in every pass of
+  // loop(), and an hour past 23 would put the daily report days ahead.
+  if (doc["sampleSeconds"].is<uint16_t>() && doc["sampleSeconds"].as<uint16_t>() > 0) {
     gConfig.sampleSeconds = doc["sampleSeconds"].as<uint16_t>();
   }
-  if (!doc["reportHour"].isNull()) {
+  if (doc["reportHour"].is<uint8_t>() && doc["reportHour"].as<uint8_t>() < 24) {
     gConfig.reportHour = doc["reportHour"].as<uint8_t>();
   }
-  if (!doc["reportMinute"].isNull()) {
+  if (doc["reportMinute"].is<uint8_t>() && doc["reportMinute"].as<uint8_t>() < 60) {
     gConfig.reportMinute = doc["reportMinute"].as<uint8_t>();
   }
-  if (!doc["dailyEmail"].isNull()) {
-    strlcpy(gConfig.dailyEmail, doc["dailyEmail"].as<const char *>(), sizeof(gConfig.dailyEmail));
-  }
+  takeConfigText(doc["dailyEmail"], gConfig.dailyEmail, sizeof(gConfig.dailyEmail));
   
   // Handle clear button configuration
   if (!doc["clearButtonPin"].isNull()) {
@@ -5607,6 +5862,9 @@ static void applyConfigUpdate(const JsonDocument &doc) {
     if (vinCfg["pollIntervalSec"].is<int>()) {
       gConfig.vinMonitor.pollIntervalSec = (uint16_t)vinCfg["pollIntervalSec"].as<int>();
     }
+    if (vinCfg["includeInDaily"].is<bool>()) {
+      gConfig.vinMonitor.includeInDailyReport = vinCfg["includeInDaily"].as<bool>();
+    }
     if (gConfig.vinMonitor.enabled && !wasEnabled) {
       gLastVinPollMillis = 0;  // Force immediate first read
       gVinVoltage = 0.0f;
@@ -5715,6 +5973,7 @@ static void applyConfigUpdate(const JsonDocument &doc) {
       memset(&gMonitorState[i], 0, sizeof(MonitorRuntime));
     }
 
+    const uint8_t oldCount = gConfig.monitorCount;
     gConfig.monitorCount = newCount;
     for (uint8_t i = 0; i < gConfig.monitorCount; ++i) {
       // Capture previous state before config update
@@ -5725,6 +5984,7 @@ static void applyConfigUpdate(const JsonDocument &doc) {
       uint8_t wasRelayMask = gConfig.monitors[i].relayMask;
 
       JsonObjectConst t = sensors[i];
+      resetMonitorForUpdate(gConfig.monitors[i], i, i >= oldCount);
       parseMonitorFromJson(gConfig.monitors[i], t, i);
 
       // BugFix 04022026: When alarmsEnabled transitions from true to false,
@@ -5810,6 +6070,10 @@ static void applyConfigUpdate(const JsonDocument &doc) {
       }
     }
   }
+
+  // What was read under the old settings says nothing about the battery now: another voltage can
+  // be chosen, or a divider be described anew (batteryIs24V()).
+  gBattery24VReads = 0;
 
   // A configuration from the server is saved, also over a saved one that could not be read (only a
   // whole one comes here then: pollForConfigUpdates()).
@@ -5941,7 +6205,7 @@ static void logI2CRecoveryEvent(I2CRecoveryTrigger trigger) {
   doc["cl_ok"] = gCurrentLoopReadsOk;
   doc["cl_fault"] = gLastClFaultReason;
   doc["cl_dur_us"] = gLastClBurstMicros;
-  double epoch = currentEpoch();
+  const uint32_t epoch = noteEpochMinute(currentEpoch());
   if (epoch > 0) {
     doc["t"] = epoch;
   }
@@ -5950,20 +6214,6 @@ static void logI2CRecoveryEvent(I2CRecoveryTrigger trigger) {
   Serial.print(F("I2C recovery event published (trigger="));
   Serial.print((uint8_t)trigger);
   Serial.println(F(")"));
-}
-
-/**
- * Read a 4-20mA current loop value from the A0602 expansion module.
- * Thin wrapper around tankalarm_readCurrentLoopMilliamps() from TankAlarm_I2C.h,
- * using the runtime-configurable I2C address from gConfig.
- */
-static float readCurrentLoopMilliamps(int16_t channel) {
-  // Use runtime-configurable I2C address (falls back to compile-time default)
-  uint8_t i2cAddr = gConfig.currentLoopI2cAddress;
-  if (i2cAddr < 0x08 || i2cAddr > 0x77 || i2cAddr == NOTECARD_I2C_ADDRESS) {
-    i2cAddr = CURRENT_LOOP_I2C_ADDRESS;
-  }
-  return tankalarm_readCurrentLoopMilliamps(channel, i2cAddr);
 }
 
 static float linearMap(float value, float inMin, float inMax, float outMin, float outMax) {
@@ -5985,6 +6235,7 @@ static bool validateSensorReading(uint8_t idx, float reading) {
   // returning NAN, or a degenerate linearMap) would slip through as "valid".
   if (!isfinite(reading)) {
     MonitorRuntime &nfState = gMonitorState[idx];
+    nfState.recoveryCount = 0;  // the good readings of a recovery have to be in a row
     nfState.consecutiveFailures++;
     if (nfState.consecutiveFailures >= SENSOR_FAILURE_THRESHOLD && !nfState.sensorFailed) {
       nfState.sensorFailed = true;
@@ -6031,18 +6282,28 @@ static bool validateSensorReading(uint8_t idx, float reading) {
       float sg = getEffectiveSpecificGravity(cfg);
       maxValid = ((cfg.sensorRangeMax * conversionFactor / sg) + cfg.sensorMountHeight) * 1.1f;
     }
+    if (isCurrentLoop && cfg.hasLearnedCalibration) {
+      // A learned line can run past the range that was entered: that is what it is for, where the
+      // fluid or the range was entered wrong. A full tank must not count as a failed sensor.
+      const float lineEnd = fmaxf(loopCurrentToReading(cfg, CURRENT_LOOP_FAULT_MA),
+                                  loopCurrentToReading(cfg, CURRENT_LOOP_OVER_RANGE_MA));
+      maxValid = fmaxf(maxValid, lineEnd * 1.1f);
+    }
     minValid = -maxValid * 0.1f;
   } else if (cfg.sensorInterface == SENSOR_DIGITAL) {
     // Digital sensors have simple 0/1 values
     minValid = -0.5f;
     maxValid = 1.5f;
   } else {
-    // For RPM and other sensors without native range, use alarm thresholds as reference
-    maxValid = cfg.highAlarmThreshold * 2.0f; // Allow up to 2x high alarm as valid
-    minValid = -maxValid * 0.1f;
+    // RPM and other sensors without native range: nothing says how high they can go. A reading
+    // far above the high limit is what the alarm is for, not a failed sensor.
+    minValid = -0.5f;
+    maxValid = 1e9f;
   }
   
   if (reading < minValid || reading > maxValid) {
+    state.clFault = CL_FAULT_BAD_RANGE;
+    state.recoveryCount = 0;
     state.consecutiveFailures++;
     if (state.consecutiveFailures >= SENSOR_FAILURE_THRESHOLD) {
       if (!state.sensorFailed) {
@@ -6069,7 +6330,9 @@ static bool validateSensorReading(uint8_t idx, float reading) {
   // BugFix v1.6.2 (M-12): Exempt monitors actively tracking an unload — a slowly
   // emptying tank legitimately produces near-identical readings that would
   // otherwise trip the stuck detector.
-  bool exemptFromStuck = cfg.trackUnloads && state.unloadTracking;
+  // And a switch: it reads 0 or 1 and stays there for months. Taken for stuck, it would raise a
+  // false alarm, and its own alarm would come only after the "recovery".
+  bool exemptFromStuck = (cfg.trackUnloads && state.unloadTracking) || cfg.sensorInterface == SENSOR_DIGITAL;
   if (cfg.stuckDetectionEnabled && !exemptFromStuck && state.hasLastValidReading && fabs(reading - state.lastValidReading) < 0.05f) {
     state.stuckReadingCount++;
     if (state.stuckReadingCount >= SENSOR_STUCK_THRESHOLD) {
@@ -6089,6 +6352,7 @@ static bool validateSensorReading(uint8_t idx, float reading) {
           publishNote(ALARM_FILE, doc, true);
         }
       }
+      state.clFault = CL_FAULT_STUCK;
       return false;
     }
   } else {
@@ -6201,7 +6465,7 @@ static float readDigitalSensor(const MonitorConfig &cfg, uint8_t idx) {
  * Returns liquid height in inches.
  */
 static float readAnalogSensor(const MonitorConfig &cfg, uint8_t idx) {
-  // Use explicit bounds check for channel (A0602 has channels 0-7)
+  // Use explicit bounds check for channel (0-7 are the Opta's own inputs I1-I8)
   int channel = (cfg.primaryPin >= 0 && cfg.primaryPin < 8) ? cfg.primaryPin : 0;
 
   // Validate that we have a valid sensor range configured
@@ -6209,12 +6473,12 @@ static float readAnalogSensor(const MonitorConfig &cfg, uint8_t idx) {
     return NAN; // Invalid configuration — fault rather than report a plausible-but-fake 0
   }
 
-  // Read voltage (Opta A0602 analog inputs: 0-10V mapped to 0-4095)
+  // Read voltage (12 bits; 4095 stands for OPTA_ANALOG_FULL_SCALE_VOLTS at the terminal)
   float total = 0.0f;
   const uint8_t samples = 8;
   for (uint8_t s = 0; s < samples; ++s) {
     int raw = analogRead(channel);
-    total += (float)raw / 4095.0f * 10.0f; // Convert to 0-10V
+    total += (float)raw / 4095.0f * OPTA_ANALOG_FULL_SCALE_VOLTS;
     delay(2);
   }
   float voltage = total / samples;
@@ -6332,6 +6596,7 @@ static float readCurrentLoopSensor(const MonitorConfig &cfg, uint8_t idx) {
   // Validate that we have a valid sensor range configured
   if (cfg.sensorRangeMax <= cfg.sensorRangeMin) {
     gMonitorState[idx].currentSensorMa = 0.0f;
+    gLastClFaultReason = CL_FAULT_BAD_RANGE;
     return NAN; // Invalid configuration — fault
   }
 
@@ -6510,13 +6775,11 @@ static float readCurrentLoopSensor(const MonitorConfig &cfg, uint8_t idx) {
     if (s < numSamples - 1) {
       delay(cfg.loopPowerSampleDelay);
 #ifdef TANKALARM_WATCHDOG_AVAILABLE
-      if (cfg.loopPowerEnabled) {
 #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
-        mbedWatchdog.kick();
+      mbedWatchdog.kick();
 #else
-        IWatchdog.reload();
+      IWatchdog.reload();
 #endif
-      }
 #endif
     }
   }
@@ -6598,7 +6861,7 @@ static float readCurrentLoopSensor(const MonitorConfig &cfg, uint8_t idx) {
     // Live-zero threshold breach. This is a real, valid A0602 read (framed + CRC-validated)
     // that came back below 4mA — which conventionally means the current loop is open, the
     // sensor is unpowered, or the sensor is genuinely reporting a below-live-zero fault.
-    // Preserve the raw reading in currentSensorMa (already set at line ~5709) so telemetry
+    // Preserve the raw reading in currentSensorMa (already set above) so telemetry
     // can surface it for diagnosis, and flag the fault explicitly instead of returning NAN
     // with a stale fault reason.
     gLastClFaultReason = CL_FAULT_UNDER_RANGE;
@@ -6608,8 +6871,17 @@ static float readCurrentLoopSensor(const MonitorConfig &cfg, uint8_t idx) {
 
   gCurrentLoopReadsOk++;
   gLastClFaultReason = CL_FAULT_NONE;
+  return loopCurrentToReading(cfg, milliamps);
+}
 
-  if (cfg.hasLearnedCalibration && cfg.objectType != OBJECT_GAS) {
+/**
+ * What a loop current stands for: inches for a level, the range's own unit for a gas pressure.
+ * The server works the same figure out from the current that it is sent
+ * (convertMaToLevelWithTemp()): a change here belongs there too. tests/host/loop_levels holds the
+ * two together.
+ */
+static float loopCurrentToReading(const MonitorConfig &cfg, float milliamps) {
+  if (cfg.hasLearnedCalibration) {
     float level = cfg.calSlope * milliamps + cfg.calOffset;
     if (cfg.calTempCoef != 0.0f) {
       level += cfg.calTempCoef * (cfg.calTempF - 70.0f);
@@ -6681,10 +6953,36 @@ static float readMonitorSensor(uint8_t idx) {
   switch (cfg.sensorInterface) {
     case SENSOR_DIGITAL:      return readDigitalSensor(cfg, idx);
     case SENSOR_ANALOG:       return readAnalogSensor(cfg, idx);
-    case SENSOR_CURRENT_LOOP: return readCurrentLoopSensor(cfg, idx);
+    case SENSOR_CURRENT_LOOP: {
+      const float reading = readCurrentLoopSensor(cfg, idx);
+      gMonitorState[idx].clFault = gLastClFaultReason;  // the next sensor's read changes it
+      return reading;
+    }
     case SENSOR_PULSE:        return readPulseSensor(cfg, idx);
     default:                  return NAN;  // Unknown/invalid interface — treat as a fault, not a 0 reading
   }
+}
+
+// True when every 4-20 mA sensor fails, and each of them on the bus: no answer from the A0602, or
+// none that is whole. It may have locked up then, and recovering the bus can help.
+// A current that came through (UNDER_RANGE, OVER_RANGE: the frame passed the CRC and channel-echo
+// checks) shows that the I2C path is healthy: the loop itself is open, unpowered or out of range.
+// SCL toggling cannot fix that, and every attempt publishes a diag.qo (7-event burst observed
+// 2026-07-02 with i2c_errs:0 + cl_fault:6 while the stored config drove PWM on an unused terminal).
+// The sensor-fault alarm and the note's fault and ma_raw tell the operator of it.
+static bool allCurrentLoopsFailOnBus() {
+  uint8_t loops = 0;
+  for (uint8_t i = 0; i < gConfig.monitorCount; ++i) {
+    if (gConfig.monitors[i].sensorInterface != SENSOR_CURRENT_LOOP) continue;
+    const MonitorRuntime &state = gMonitorState[i];
+    if (state.consecutiveFailures < SENSOR_FAILURE_THRESHOLD) return false;
+    if (state.clFault != CL_FAULT_PWM_NACK && state.clFault != CL_FAULT_CONFIG_NACK &&
+        state.clFault != CL_FAULT_READ_FAIL) {
+      return false;
+    }
+    ++loops;
+  }
+  return loops > 0;
 }
 
 // True if any configured monitor uses the 4-20mA current-loop interface (A0602). Used to
@@ -7028,7 +7326,7 @@ static void buildSensorObject(JsonObject o, uint8_t idx) {
       o["st"] = "currentLoop";
       if (cfg.loopPowerEnabled) o["pg"] = state.lastLoopPowerOk ? 1 : 0;
       if (state.sampleReused) {
-        o["fault"] = clFaultReasonString(gLastClFaultReason);
+        o["fault"] = clFaultReasonString(state.clFault);
         // Emit the raw last-observed mA as a diagnostic field (distinct from a valid `ma`
         // reading, which is only emitted when there is no `fault`).
         o["ma_raw"] = roundTo(state.currentSensorMa, 2);
@@ -7628,7 +7926,7 @@ static void evaluateUnload(uint8_t idx) {
   float dropThreshold = state.unloadPeakInches * (dropPercent / 100.0f);
   float unloadTriggerLevel = state.unloadPeakInches - dropThreshold;
   
-  // Use configured absolute threshold if set and lower than percentage-based
+  // A configured absolute threshold counts where it asks for a larger drop than the percentage
   if (cfg.unloadDropThreshold > 0.0f) {
     float absoluteTrigger = state.unloadPeakInches - cfg.unloadDropThreshold;
     if (absoluteTrigger < unloadTriggerLevel) {
@@ -7645,8 +7943,12 @@ static void evaluateUnload(uint8_t idx) {
       // Determine the "empty" level to report
       float emptyHeight = currentValue;
       
-      // If level is at or below sensor mount height, use default empty height
-      if (currentValue <= cfg.sensorMountHeight) {
+      // A sensor at the bottom sees nothing below its own height: at or under it, the configured
+      // empty height is reported. An ultrasonic sensor hangs above the tank and measures the rest:
+      // its mount height is the distance to the bottom, above every level.
+      const bool looksDown = cfg.sensorInterface == SENSOR_CURRENT_LOOP &&
+                             cfg.currentLoopType == CURRENT_LOOP_ULTRASONIC;
+      if (!looksDown && currentValue <= cfg.sensorMountHeight) {
         emptyHeight = (cfg.unloadEmptyHeight > 0.0f) ? cfg.unloadEmptyHeight : UNLOAD_DEFAULT_EMPTY_HEIGHT;
       }
       
@@ -8776,21 +9078,12 @@ static void checkBatteryAlerts(const BatteryData &data, const BatteryConfig &cfg
     }
   }
   
-  // Send alert if needed (with rate limiting)
+  // What is new is sent at once, the same again once an hour. A battery that comes up from
+  // critical to low is still the same: at the limit it would go to and fro with every poll.
   if (alert != BATTERY_ALERT_NONE) {
-    bool shouldSend = false;
-    
-    // Always send critical alerts immediately
-    if (alert == BATTERY_ALERT_CRITICAL) {
-      shouldSend = true;
-    }
-    // For other alerts, check rate limiting
-    else if (alert != gLastBatteryAlert || 
-             now - gLastBatteryAlarmMillis >= BATTERY_ALARM_MIN_INTERVAL_MS) {
-      shouldSend = true;
-    }
-    
-    if (shouldSend) {
+    const bool isNew = (alert != gLastBatteryAlert) &&
+                       !(alert == BATTERY_ALERT_LOW && gLastBatteryAlert == BATTERY_ALERT_CRITICAL);
+    if (isNew || now - gLastBatteryAlarmMillis >= BATTERY_ALARM_MIN_INTERVAL_MS) {
       // SMS-1 fix: no gNotecardAvailable gate — sendBatteryAlarm buffers via publishNote.
       sendBatteryAlarm(alert, data.voltage);
       gLastBatteryAlert = alert;
@@ -9489,6 +9782,39 @@ static float getEffectiveBatteryVoltage() {
   return hasVoltage ? voltage : 0.0f;
 }
 
+// Whether the power states take the battery for a 24 V one: 24 V is chosen, and the battery has
+// read like it (above SOLAR_24V_SYSTEM_MIN_V). With a 12 V battery and 24 V chosen by mistake the
+// client would go to sleep, and asleep it takes no configuration that puts it right.
+// Each reading decides for itself until POWER_STATE_DEBOUNCE_COUNT of them in a row were those of
+// a 24 V battery. From then on it is one however far it sinks: by the limits of a 12 V battery the
+// client would wake up while the battery gets worse. A configuration starts the count over
+// (applyConfigUpdate()), and so does a restart: a client that starts at SOLAR_24V_SYSTEM_MIN_V or
+// less cannot tell the two batteries apart, and stays awake.
+static bool batteryIs24V(float voltage) {
+  if (gConfig.batteryMonitor.nominalVoltage != 24) return false;
+  if (gBattery24VReads >= POWER_STATE_DEBOUNCE_COUNT) return true;
+  if (voltage <= SOLAR_24V_SYSTEM_MIN_V) {
+    gBattery24VReads = 0;
+    return false;
+  }
+  // loop() comes here more often than the battery is read: the charger's reading is told by its
+  // time, the divider's by its number (as in batteryReadSinceDayStart()).
+  const bool fromCharger = gEffectiveVoltageSource != nullptr && strcmp(gEffectiveVoltageSource, "mppt") == 0;
+  const uint32_t reading = fromCharger ? gSolarManager.getData().lastReadMillis : gVinReadCount;
+  if (reading != gBattery24VLastRead) {
+    gBattery24VLastRead = reading;
+    ++gBattery24VReads;
+  }
+  return true;
+}
+
+// A limit of the power states: the configuration's own, or the default, which is for a 12 V
+// battery and counts twice for a 24 V one.
+static float powerStateLimit(float configured, float for12V, bool is24V) {
+  if (configured > 0.0f) return configured;
+  return is24V ? 2.0f * for12V : for12V;
+}
+
 /**
  * Evaluate battery voltage and update the power conservation state.
  * Uses hysteresis thresholds to prevent rapid oscillation:
@@ -9510,12 +9836,13 @@ static void updatePowerState() {
   gEffectiveBatteryVoltage = voltage;
   
   // Use remote-tunable thresholds if configured, otherwise compile-time defaults
-  const float ecoEnter      = (gConfig.powerEcoEnterV > 0.0f) ? gConfig.powerEcoEnterV : POWER_ECO_ENTER_VOLTAGE;
-  const float lowEnter      = (gConfig.powerLowEnterV > 0.0f) ? gConfig.powerLowEnterV : POWER_LOW_ENTER_VOLTAGE;
-  const float criticalEnter = (gConfig.powerCriticalEnterV > 0.0f) ? gConfig.powerCriticalEnterV : POWER_CRITICAL_ENTER_VOLTAGE;
-  const float ecoExit       = (gConfig.powerEcoExitV > 0.0f) ? gConfig.powerEcoExitV : POWER_ECO_EXIT_VOLTAGE;
-  const float lowExit       = (gConfig.powerLowExitV > 0.0f) ? gConfig.powerLowExitV : POWER_LOW_EXIT_VOLTAGE;
-  const float criticalExit  = (gConfig.powerCriticalExitV > 0.0f) ? gConfig.powerCriticalExitV : POWER_CRITICAL_EXIT_VOLTAGE;
+  const bool is24V          = batteryIs24V(voltage);
+  const float ecoEnter      = powerStateLimit(gConfig.powerEcoEnterV, POWER_ECO_ENTER_VOLTAGE, is24V);
+  const float lowEnter      = powerStateLimit(gConfig.powerLowEnterV, POWER_LOW_ENTER_VOLTAGE, is24V);
+  const float criticalEnter = powerStateLimit(gConfig.powerCriticalEnterV, POWER_CRITICAL_ENTER_VOLTAGE, is24V);
+  const float ecoExit       = powerStateLimit(gConfig.powerEcoExitV, POWER_ECO_EXIT_VOLTAGE, is24V);
+  const float lowExit       = powerStateLimit(gConfig.powerLowExitV, POWER_LOW_EXIT_VOLTAGE, is24V);
+  const float criticalExit  = powerStateLimit(gConfig.powerCriticalExitV, POWER_CRITICAL_EXIT_VOLTAGE, is24V);
   
   // Determine the proposed state based on current voltage and hysteresis direction
   PowerState proposed;
@@ -9772,14 +10099,25 @@ static void sendDailyReport() {
           powerObj["stateDurSec"] = (millis() - gPowerStateChangeMillis) / 1000UL;
         }
       }
-      // Include cellular signal strength (from last card.wireless check)
-      if (gSignalBars >= 0) {
+      // The cellular signal, only when it is especially weak: a good one is not worth its bytes, and
+      // a first part without it says to the server that the signal is not weak, or not known.
+      SignalReading signal;
+      if (readWeakSignal(signal)) {
         JsonObject sigObj = doc["sig"].to<JsonObject>();
-        sigObj["bars"] = gSignalBars;
-        if (gSignalRssi != 0) sigObj["rssi"] = gSignalRssi;
-        if (gSignalRsrp != 0) sigObj["rsrp"] = gSignalRsrp;
-        if (gSignalRsrq != 0) sigObj["rsrq"] = gSignalRsrq;
-        if (gSignalRat[0] != '\0') sigObj["rat"] = gSignalRat;
+        sigObj["bars"] = signal.bars;
+        if (signal.rssi != 0) sigObj["rssi"] = signal.rssi;
+        if (signal.rsrp != 0) sigObj["rsrp"] = signal.rsrp;
+        if (signal.rsrq != 0) sigObj["rsrq"] = signal.rsrq;
+        if (signal.rat[0] != '\0') sigObj["rat"] = (const char *)signal.rat;  // copied
+      }
+      // The longest time since the last report in which the Notecard did not get through to Notehub
+      // although it was due, once that is over (checkNotecardLink()): minutes, the restarts of the
+      // Notecard that it took, and the Notecard's own codes for why. Not there when there was none.
+      if (gNotecardLink.gapMinutes() > 0) {
+        JsonObject linkObj = doc["link"].to<JsonObject>();
+        linkObj["gap"] = gNotecardLink.gapMinutes();
+        if (gNotecardLink.gapRestarts() > 0) linkObj["rst"] = gNotecardLink.gapRestarts();
+        if (gNotecardLink.gapWhy()[0] != '\0') linkObj["why"] = gNotecardLink.gapWhy();
       }
       // Include active alarm summary as backup notification path.
       // If the original alarm note was lost due to weak signal, the server
@@ -9947,6 +10285,7 @@ static void sendDailyReport() {
   // after the report, as those before it can be of an older reading (startBatteryDay()).
   gSolarManager.resetDailyStats();
   startBatteryDay();
+  gNotecardLink.gapTold();  // "link" in the first part
 }
 
 static bool appendDailyMonitor(JsonDocument &doc, JsonArray &array, uint8_t monitorIndex, size_t payloadLimit) {
@@ -10224,7 +10563,6 @@ static void publishNote(const char *fileName, JsonDocument &doc, bool syncNow) {
     } else {
       notecard.deleteResponse(rsp);
       gLastSuccessfulNotecardComm = millis();
-      gLastSuccessfulNoteSend = millis();
       gNotecardFailureCount = 0;
       flushBufferedNotes();
     }
@@ -11491,10 +11829,10 @@ static void checkUserButton(unsigned long now) {
 // ----------------------------------------------------------------------------
 // Service window: temporarily switch the Notecard to continuous mode so any
 // inbound notes that arrive during the window are delivered immediately.
-// Used by the USER button to give a field tech a ~2 minute service window
-// to push config changes from the server without waiting on the periodic
-// inbound interval. No-op on grid clients (already continuous) and in
-// low-power states (don't burn battery for convenience).
+// Used by the USER button to give a field tech a service window of
+// SERVICE_WINDOW_DURATION_MS to push config changes from the server without
+// waiting on the periodic inbound interval. No-op on grid clients (already
+// continuous) and in low-power states (don't burn battery for convenience).
 // ----------------------------------------------------------------------------
 static void openServiceWindow(unsigned long now) {
   if (!gNotecardAvailable) return;
@@ -11519,6 +11857,11 @@ static void openServiceWindow(unsigned long now) {
   if (!req) return;
   JAddStringToObject(req, "mode", "continuous");
   if (!notecard.sendRequest(req)) {
+    // The Notecard may have taken it and its answer been lost, and with no window open nothing
+    // would end its continuous mode: its intervals are not known, so followPowerStateWithNotecard()
+    // sets periodic mode at them a hold later.
+    gNotecardInboundMinutes = 0;
+    gNotecardOutboundMinutes = 0;
     Serial.println(F("  Service window: hub.set continuous failed"));
     return;
   }
@@ -11535,19 +11878,27 @@ static void checkServiceWindowExpiry(unsigned long now) {
   if (!gServiceWindowActive) return;
   if ((long)(now - gServiceWindowUntil) < 0) return;  // not yet expired
 
-  // Restore periodic mode (matching configureNotecardHubMode logic for solar).
+  // Restore periodic mode (matching configureNotecardHubMode logic for solar), at the intervals
+  // of the power state as it is now. Where this request fails, followPowerStateWithNotecard() sets
+  // periodic mode a hold later, as the Notecard's intervals are then not known.
+  int inboundSet = 0;
+  int outboundSet = 0;
   if (gNotecardAvailable) {
     J *req = notecard.newRequest("hub.set");
     if (req) {
-      int inboundMinutes = awaitingConfiguration()
-          ? AWAITING_CONFIG_SOLAR_INBOUND_MINUTES
-          : SOLAR_INBOUND_INTERVAL_MINUTES;
+      const int inboundMinutes = notecardInboundMinutes(gPowerState);
+      const int outboundMinutes = notecardOutboundMinutes(gPowerState);
       JAddStringToObject(req, "mode", "periodic");
-      JAddIntToObject(req, "outbound", SOLAR_OUTBOUND_INTERVAL_MINUTES);
+      JAddIntToObject(req, "outbound", outboundMinutes);
       JAddIntToObject(req, "inbound", inboundMinutes);
-      notecard.sendRequest(req);
+      if (notecard.sendRequest(req)) {
+        inboundSet = inboundMinutes;
+        outboundSet = outboundMinutes;
+      }
     }
   }
+  gNotecardInboundMinutes = inboundSet;
+  gNotecardOutboundMinutes = outboundSet;
   gServiceWindowActive = false;
   gServiceWindowUntil = 0;
   Serial.println(F("Service window closed - restored periodic mode"));

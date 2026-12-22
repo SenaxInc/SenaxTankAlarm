@@ -1,1131 +1,188 @@
-﻿# TankAlarm Advanced Configuration Guide
+# Advanced Configuration Guide
 
-**Power User Settings and Optimization Techniques**
+**Settings that the pages do not show, values for your own build, and what to consider with many sensors**
 
----
+For firmware v2.3.1 (December 2026).
 
-## Introduction
+Every field of the pages is explained elsewhere: the Client's in the [Client Installation Guide, section 4](CLIENT_INSTALLATION_GUIDE.md#4-configure-it-from-the-dashboard), the Server's in the [Server Installation Guide, section 6](SERVER_INSTALLATION_GUIDE.md#6-server-settings). Start there. This guide is for what is left.
 
-This guide covers advanced configuration options for experienced users who need to customize TankAlarm beyond standard deployments. Topics include multi-sensor configurations, custom object types, advanced sampling strategies, and system optimization for large fleets.
-
-### Who This Guide Is For
-
-- **Power users** with strong technical backgrounds
-- **System integrators** deploying custom solutions
-- **Fleet managers** overseeing 20+ devices
-- **Developers** extending TankAlarm functionality
-
-### Prerequisites
-
-Before attempting advanced configuration:
-
-- ✅ Completed basic installation ([Client](CLIENT_INSTALLATION_GUIDE.md) & [Server](SERVER_INSTALLATION_GUIDE.md))
-- ✅ Familiar with JSON syntax
-- ✅ Understand Blues Notehub routing
-- ✅ Comfortable with serial monitor debugging
-- ✅ Have working backup strategy ([Backup Guide](BACKUP_RECOVERY_GUIDE.md))
-
-### What You'll Learn
-
-- Multiple sensor types per client
-- Custom object types and naming
-- Advanced sampling strategies
-- Event-based reporting optimization
-- Watchdog and stability tuning
-- Memory optimization for large fleets
-- Custom alarm logic
-- Performance tuning
+> ⚠️ Make a backup first ([Backup Guide](BACKUP_RECOVERY_GUIDE.md)), and try a change on one Client before you make it on all. The Client does not check most of the values below.
 
 ---
 
-## Multiple Sensor Types Per Client
+## Contents
 
-### Beyond Tank Level Monitoring
-
-Each client supports up to 8 analog channels (A0-A7 on Analog Expansion). You can monitor various asset types beyond tanks.
-
-### Configuration Schema
-
-**Standard (Single Tank Type):**
-
-```json
-{
-  "objectType": "tank_level",
-  "tanks": [
-    {"id": "A", "name": "Diesel", "sensorType": "4-20mA", "channel": 0},
-    {"id": "B", "name": "Propane", "sensorType": "4-20mA", "channel": 1}
-  ]
-}
-```
-
-**Advanced (Multiple Asset Types):**
-
-```json
-{
-  "objectType": "multi_sensor",
-  "assets": [
-    {
-      "type": "tank",
-      "id": "A",
-      "name": "Diesel Tank",
-      "sensorType": "4-20mA",
-      "channel": 0,
-      "height": 96.0,
-      "alarms": {...}
-    },
-    {
-      "type": "engine",
-      "id": "E1",
-      "name": "Generator Coolant Temp",
-      "sensorType": "0-10V",
-      "channel": 2,
-      "minValue": 0,
-      "maxValue": 250,
-      "unit": "°F",
-      "alarmHigh": 220
-    },
-    {
-      "type": "pump",
-      "id": "P1",
-      "name": "Transfer Pump Pressure",
-      "sensorType": "4-20mA",
-      "channel": 3,
-      "minValue": 0,
-      "maxValue": 100,
-      "unit": "PSI",
-      "alarmLow": 10,
-      "alarmHigh": 90
-    },
-    {
-      "type": "flow",
-      "id": "F1",
-      "name": "Water Flow Rate",
-      "sensorType": "digital",
-      "channel": 4,
-      "pulsesPerGallon": 450,
-      "totalizer": true
-    }
-  ]
-}
-```
-
-### Custom Object Types
-
-**Define Custom Objects:**
-
-In `TankAlarm-112025-Common/src/ConfigSchema.h`:
-
-```cpp
-// Standard object types
-#define OBJECT_TANK_LEVEL "tank_level"
-#define OBJECT_MULTI_SENSOR "multi_sensor"
-
-// Custom object types (add your own)
-#define OBJECT_DAIRY_FARM "dairy_farm"
-#define OBJECT_FUEL_DEPOT "fuel_depot"
-#define OBJECT_WATER_TREATMENT "water_treatment"
-```
-
-**Custom Telemetry Structure:**
-
-For a dairy farm monitoring milk tanks + feed silos + water:
-
-```json
-{
-  "object": "dairy_farm",
-  "site": "Green Acres Dairy",
-  "deviceLabel": "Barn-01",
-  "assets": {
-    "milkTanks": [
-      {"id": "M1", "level": 85.5, "temp": 38.2, "alarm": false},
-      {"id": "M2", "level": 92.1, "temp": 38.5, "alarm": true}
-    ],
-    "feedSilos": [
-      {"id": "F1", "level": 45.0, "type": "corn"},
-      {"id": "F2", "level": 78.5, "type": "soy"}
-    ],
-    "waterTank": {
-      "level": 55.0,
-      "pressure": 45.2
-    }
-  },
-  "timestamp": "2026-01-07T10:30:00Z"
-}
-```
-
-**Benefits:**
-- Group related sensors logically
-- Custom dashboard layouts
-- Industry-specific data models
-- Simplified fleet management
-
-### Implementation Example: Fuel Depot
-
-**Scenario:** Fuel depot with 3 tanks + dispensing pump monitoring
-
-**Configuration:**
-
-```cpp
-// In client firmware, define custom structure
-
-struct FuelDepotConfig {
-  // Diesel tank
-  Tank tank_diesel;
-  
-  // Gasoline tanks
-  Tank tank_regular;
-  Tank tank_premium;
-  
-  // Pump monitoring
-  struct {
-    int channel;           // Analog input
-    float pressureMin;     // PSI min
-    float pressureMax;     // PSI max
-    float alarmLowPSI;
-    bool enabled;
-  } dispenserPump;
-  
-  // Leak detection
-  struct {
-    int channel;
-    float thresholdMV;     // Millivolts
-    bool alarmOnDetect;
-  } leakSensor;
-};
-```
-
-**Telemetry:**
-
-```json
-{
-  "object": "fuel_depot",
-  "depot_id": "Location-42",
-  "tanks": {
-    "diesel": {"level": 78.5, "alarm": false},
-    "regular": {"level": 45.2, "alarm": false},
-    "premium": {"level": 92.1, "alarm": true}
-  },
-  "dispenser": {
-    "pressure": 55.3,
-    "alarm": false
-  },
-  "leak_detected": false
-}
-```
+1. [Several sensors on one Client](#several-sensors-on-one-client)
+2. [How often to measure, how much to send](#how-often-to-measure-how-much-to-send)
+3. [Settings without a field](#settings-without-a-field)
+4. [Values for your own build](#values-for-your-own-build)
+5. [Programs of your own](#programs-of-your-own)
+6. [What it cannot do](#what-it-cannot-do)
 
 ---
 
-## Advanced Sampling Strategies
+## Several Sensors on One Client
 
-### Adaptive Sampling Rates
+A Client takes up to **8 sensors**: up to six 4-20mA sensors on an A0602 expansion, and 0-10V sensors on the Opta's own inputs. Tanks and gas pressure can be mixed. If a site needs more, add a second Client with the **same Site Name**: the dashboard shows both together.
 
-**Problem:** Fixed sampling wastes cellular data when tank stable, misses rapid changes during filling.
+**A sensor is known by its place on the configuration page.** The first is 1, the second 2, and so on. History, calibration, unloads and the choices under **Contacts** belong to the Client's UID and this place, not to the name. So:
 
-**Solution:** Dynamic sample rate based on activity.
+- Add new sensors **at the end**.
+- Do not remove one from the middle: all sensors after it move up by one and take over the history and the calibration of their neighbour. If a sensor is gone for good, untick its alarms and let the entry stand, or replace it by the next new sensor and **Reset** its calibration.
+- The **Display Number** is only a label. You can change it at any time.
 
-**Implementation:**
-
-```cpp
-// In client firmware
-
-int getSampleInterval() {
-  static float lastLevel = 0.0;
-  float currentLevel = readTankLevel();
-  float change = abs(currentLevel - lastLevel);
-  
-  if (change > 5.0) {
-    // Rapid change detected (filling/emptying)
-    return 300;  // 5 minutes during activity
-  } else if (change > 1.0) {
-    // Moderate change
-    return 900;  // 15 minutes
-  } else {
-    // Stable
-    return 3600;  // 1 hour when stable
-  }
-}
-```
-
-**Configuration:**
-
-```json
-{
-  "adaptiveSampling": {
-    "enabled": true,
-    "rapidInterval": 300,      // Seconds when changing fast
-    "normalInterval": 1800,    // Normal rate
-    "stableInterval": 3600,    // When very stable
-    "changeThresholdRapid": 5.0,  // Inches
-    "changeThresholdNormal": 1.0
-  }
-}
-```
-
-**Benefits:**
-- Reduces cellular data usage by 60-80%
-- Captures filling/delivery events with high resolution
-- Automatic optimization without manual tuning
-
-### Event-Based Reporting
-
-**Send telemetry only when something happens:**
-
-```json
-{
-  "eventReporting": {
-    "enabled": true,
-    "triggers": [
-      "level_change",      // Level changed > threshold
-      "alarm_state",       // Alarm triggered or cleared
-      "unload_detected",   // Fill-and-empty cycle
-      "relay_activated",   // Relay state changed
-      "config_updated",    // New config received
-      "error_occurred"     // System fault
-    ],
-    "reportThreshold": 2.0,   // Per-sensor, in the sensor's own unit
-    "maxIntervalSeconds": 14400,   // Force update every 4 hours minimum
-    "retryOnFailure": true
-  }
-}
-```
-
-**Normal Operation:**
-
-```
-Time    Event                    Action
-10:00   Level stable @ 48.5"     No telemetry
-10:30   Level stable @ 48.6"     No telemetry (< 2" change)
-11:00   Level now 52.3"          SEND (3.8" change)
-11:30   High alarm triggered     SEND (alarm event)
-12:00   Level stable @ 92.1"     No telemetry
-...
-14:00   No events for 4 hours    SEND (max interval heartbeat)
-```
-
-**Data Savings:**
-
-| Strategy | Daily Telemetry Events | Cellular Data (est.) |
-|----------|------------------------|----------------------|
-| Fixed 30 min | 48 | 96 KB |
-| Adaptive | 15-25 | 30-50 KB |
-| Event-based | 5-15 | 10-30 KB |
-
-### Burst Reporting During Delivery
-
-**Scenario:** Need high-resolution data during fuel delivery for billing.
-
-**Configuration:**
-
-```json
-{
-  "burstMode": {
-    "enabled": true,
-    "trigger": "unload_start",    // When filling begins
-    "interval": 60,                // 1 min during delivery
-    "duration": 3600,              // Max 1 hour burst
-    "minChange": 0.5,              // Report every 0.5" change
-    "returnToNormal": "auto"       // Auto-detect end
-  }
-}
-```
-
-**Behavior:**
-
-```
-Normal mode: Sample every 30 min
-
-[10:00] Delivery truck arrives
-[10:05] Level change detected (+5" in 5 min) → BURST MODE
-[10:06] Report: 50.5"
-[10:07] Report: 52.0"  (+1.5" in 1 min)
-[10:08] Report: 54.3"
-...
-[10:45] Level stabilized (no change for 5 min) → NORMAL MODE
-[11:15] Report: 95.2" (30 min schedule)
-```
-
-**Result:** High-resolution delivery data without constant high-rate sampling.
+**One setup for many Clients:** set up the first one, press **Download JSON**, then open the page of the next Client, press **Import JSON**, correct **Device UID**, **Site Name** and the names, and save. There is no way to change several Clients at once.
 
 ---
 
-## Watchdog and Stability Tuning
+## How Often to Measure, How Much to Send
 
-### System Watchdog Configuration
+Three fields decide this: **Sample Minutes**, **Report on Change** (per sensor) and the alarm limits.
 
-**Purpose:** Automatically recover from firmware hangs or crashes.
+- **Measuring costs no data.** Only reports do. A shorter interval costs a little power, mostly the 3 to 5 seconds per 4-20mA sensor in which its loop is on.
+- **An alarm needs 3 readings in a row.** With 30 minutes between readings the message goes out 60 to 90 minutes after the limit was passed, with 5 minutes after 10 to 15.
+- **Charts show what was sent**, not every reading: the daily report, alarms, and each *Report on Change*. For a finer chart set **Report on Change** to 1 or 2 inches.
+- **Stuck Sensor Detection counts readings, too:** 10 equal ones in a row. With a short interval a tank at rest can look like a stuck sensor. Switch it off then.
 
-**Default Settings:**
+| Site | Sample Minutes | Report on Change |
+|------|----------------|------------------|
+| Grid power, alarms matter | 5 | 1 to 2 in |
+| Solar, tank changes slowly | 30 | 0 (off) |
+| Solar, tank that a truck empties | 10 to 15 | 5 in |
 
-```cpp
-// In TankAlarm-112025-Common/src/TankAlarm_Common.h
-#define WATCHDOG_TIMEOUT_SECONDS 30  // 30-second hardware watchdog
-
-// In TankAlarm-112025-Common/src/TankAlarm_Platform.h
-// TANKALARM_WATCHDOG_AVAILABLE is auto-detected based on platform:
-//   - Arduino Opta / Mbed OS: uses mbed::Watchdog (MbedWatchdogHelper class)
-//   - STM32 (non-Mbed): uses IWatchdog library
-```
-
-**Customizing Timeout:**
-
-To override the default 30-second timeout, define `WATCHDOG_TIMEOUT_SECONDS` before including the common header:
-
-```cpp
-// In your .ino file (before #include "TankAlarm_Common.h")
-#define WATCHDOG_TIMEOUT_SECONDS 60  // Override: 60 seconds
-```
-
-**Platform-Agnostic Macros:**
-
-The firmware provides macros that work on both Mbed and STM32 platforms:
-
-```cpp
-// In loop() — the firmware calls these automatically
-TANKALARM_WATCHDOG_KICK(mbedWatchdog);   // Reset the watchdog timer
-TANKALARM_WATCHDOG_START(mbedWatchdog, timeoutMs);  // Start watchdog
-```
-
-**Actual usage in firmware:**
-
-```cpp
-// In loop() and during long operations (FTP transfers, etc.)
-#ifdef TANKALARM_WATCHDOG_AVAILABLE
-  mbedWatchdog.kick();  // Reset timer during lengthy operations
-#endif
-```
-
-**Diagnostic Logging:**
-
-```
-[10:30:00] Watchdog started (30000ms timeout)
-[10:31:00] ERROR: Watchdog timeout! Resetting...
-[10:31:05] System restarted (watchdog reset)
-```
-
-### Task Scheduling Optimization
-
-**Problem:** Multiple slow tasks compete for CPU time.
-
-**Solution:** Prioritized task scheduler.
-
-**Implementation:**
-
-```cpp
-// Task priority system
-
-enum TaskPriority {
-  CRITICAL = 0,    // Watchdog feed, safety checks
-  HIGH = 1,        // Sensor sampling, alarms
-  MEDIUM = 2,      // Telemetry sending
-  LOW = 3          // Logging, housekeeping
-};
-
-struct Task {
-  void (*function)();
-  TaskPriority priority;
-  unsigned long intervalMs;
-  unsigned long lastRun;
-  bool enabled;
-};
-
-Task tasks[] = {
-  {feedWatchdog, CRITICAL, 10000, 0, true},
-  {sampleSensors, HIGH, 1800000, 0, true},
-  {checkAlarms, HIGH, 30000, 0, true},
-  {sendTelemetry, MEDIUM, 1800000, 0, true},
-  {housekeeping, LOW, 3600000, 0, true}
-};
-
-void runScheduler() {
-  unsigned long now = millis();
-  
-  // Run tasks in priority order
-  for (int p = CRITICAL; p <= LOW; p++) {
-    for (int i = 0; i < numTasks; i++) {
-      if (tasks[i].priority == p && 
-          tasks[i].enabled &&
-          (now - tasks[i].lastRun) >= tasks[i].intervalMs) {
-        
-        tasks[i].function();
-        tasks[i].lastRun = now;
-        
-        watchdog.feed();  // Feed between tasks
-      }
-    }
-  }
-}
-```
-
-**Benefits:**
-- Critical tasks never starved
-- Predictable timing
-- Easier debugging
-- Better watchdog interaction
+What the reports cost: [Cost and data usage](NOTEHUB_ROUTES_SETUP.md#cost-and-data-usage).
 
 ---
 
-## Memory Optimization for Large Fleets
+## Settings Without a Field
 
-### LittleFS Storage Management
+Some settings exist in the firmware and have no field on a page. You send them with a few lines in the browser's console.
 
-**Challenge:** Server stores configs for all clients, fills up over time.
+1. Log in to the dashboard in a browser on a computer, and open the console (F12, **Console**).
+2. For a **Client**, paste this with its UID and your changes. It takes the configuration that the Server holds, changes it, and sends it back **as a whole**, because the Server stores exactly what it gets:
 
-**Storage Breakdown:**
+   ```js
+   const uid = 'dev:864475044123456';
+   const { config } = await (await fetch('/api/client?uid=' + encodeURIComponent(uid))).json();
 
-```
-LittleFS Capacity: 1.5 MB
+   config.powerEcoEnterV = 12.2;             // a setting of the Client
+   config.sensors[0].hysteresis = 1.0;       // a setting of its first sensor
 
-Usage:
-├─ /server_config.json          5 KB
-├─ /clients/ (100 devices)      500 KB
-├─ /history/recent.json         400 KB
-├─ /history/monthly_202601.json 300 KB
-├─ /alarms/log.json            100 KB
-├─ /unloads/log.json            50 KB
-├─ Overhead & fragmentation    150 KB
-└─────────────────────────────────────
-Total:                         1.5 MB (100% full!)
-```
+   await (await fetch('/api/config', {
+     method: 'POST', headers: { 'Content-Type': 'application/json' },
+     body: JSON.stringify({ client: uid, config })
+   })).text();
+   ```
 
-**Optimization Strategies:**
+   `OK` means that it was saved and sent. Any other answer says what happened.
 
-**1. Tiered Historical Data**
+3. For the **Server**:
 
-```cpp
-// Automatic data archival
+   ```js
+   await (await fetch('/api/config', {
+     method: 'POST', headers: { 'Content-Type': 'application/json' },
+     body: JSON.stringify({ server: { smsOnClear: true, smsReminderHours: 12 } })
+   })).text();
+   ```
 
-if (littleFS.usedSpace() > 0.8 * littleFS.totalSpace()) {
-  // 80% full - start archiving
-  
-  // Keep last 7 days detailed
-  archiveOldDetailedData(7);
-  
-  // Compress older data (hourly averages only)
-  compressData(30);  // Days 8-30
-  
-  // Delete very old data
-  deleteOldData(90);  // >90 days
-}
-```
+**When you save the configuration page later**, the Client keeps the settings in the tables below, except `hysteresis`, `daily` and `upload`: the page always sends those with their defaults. The Server's copy loses all of them. After replacing or resetting a Client you have to send them again. Keep your lines in a file.
 
-**2. Client Config Compression**
+### Client
 
-```cpp
-// Store only delta from default
+| Key | Default | Meaning |
+|-----|---------|---------|
+| `powerEcoEnterV`, `powerLowEnterV`, `powerCriticalEnterV` | 12.0, 11.8, 11.5 | Battery voltage below which the Client saves power ([the three states](CLIENT_INSTALLATION_GUIDE.md#on-a-battery)). 0 means the default |
+| `powerEcoExitV`, `powerLowExitV`, `powerCriticalExitV` | 12.4, 12.3, 12.2 | Voltage at which it goes back. Must be higher than the first |
+| `solarCharger.pollIntervalSec` | 60 | Seconds between two questions to the SunSaver. 5 to 3600 |
+| `solarCharger.batteryLowV`, `.batteryCriticalV`, `.batteryHighV` | 11.8, 11.5, 14.8 | Limits of the battery alarms with a SunSaver |
+| `solarCharger.alertOnCommFail` | `false` | Alarm when the SunSaver does not answer |
+| `solarCharger.slaveId`, `.baudRate` | 1, 9600 | Address and speed of the SunSaver's Modbus connection |
+| `vinMonitor.pollIntervalSec` | 300 | Seconds between two readings of the voltage divider |
 
-// Instead of full config:
-{
-  "site": "Farm 1",
-  "deviceLabel": "Tank-01",
-  "sampleSeconds": 1800,
-  "tanks": [...],
-  // ... 50 more fields
-}
+> **24V batteries:** the page's *Battery Pack Voltage* doubles the defaults of the six power-saving limits, once the battery has read above 17V, but not the SunSaver's three alarm limits. On a 24V battery with a SunSaver set those yourself to twice the values. Otherwise the Client reports every hour that the battery voltage is too high. Firmware up to v2.3.1 doubles none of them: there, set all nine.
 
-// Store delta:
-{
-  "_base": "default_v1",
-  "site": "Farm 1",
-  "deviceLabel": "Tank-01",
-  "tanks": [
-    {"id": "A", "highAlarm": 85.0}  // Only non-default values
-  ]
-}
-```
+### Each Sensor
 
-**Savings:** 80% reduction per client config.
+| Key | Default | Meaning |
+|-----|---------|---------|
+| `hysteresis` | 2.0 | How far the reading must come back before an alarm ends, in the sensor's unit. 2 is a lot for a sensor of 0 to 15 PSI |
+| `daily` | `true` | Whether the sensor is in the daily report |
+| `upload` | `true` | `false` stops the reports of its readings. Alarms still go out |
+| `trackUnloads` and the other unload settings | off | [Unload Tracking Guide](UNLOAD_TRACKING_GUIDE.md#the-settings) |
 
-**3. Circular Buffer for Logs**
+### Server
 
-```cpp
-// Fixed-size alarm log (newest overwrites oldest)
+| Key | Default | Meaning |
+|-----|---------|---------|
+| `smsOnHigh`, `smsOnLow` | `true` | Messages for high and low alarms. `smsOnHigh` also stands for float switches |
+| `smsOnClear` | `false` | A message when an alarm is over |
+| `smsReminderHours` | 6 | Hours between two reminders while an alarm lasts. 0: none |
 
-#define MAX_ALARM_ENTRIES 100
+They hold for all sensors and for email as well as texts.
 
-AlarmEntry alarmLog[MAX_ALARM_ENTRIES];
-int alarmLogIndex = 0;
+### A Fixed Address for the Server
 
-void addAlarmEntry(AlarmEntry entry) {
-  alarmLog[alarmLogIndex] = entry;
-  alarmLogIndex = (alarmLogIndex + 1) % MAX_ALARM_ENTRIES;
-}
-```
+Reserve the address in your router if you can. If you cannot:
 
-**4. FTP Offload**
+1. Make a backup to your FTP server ([Backup Guide](BACKUP_RECOVERY_GUIDE.md)).
+2. In `server_config.json` in the backup folder set `"useStaticIp": true`, and `staticIp`, `gateway`, `subnet` and `dns` as lists of four numbers, for example `[192, 168, 1, 50]`.
+3. Press **Restore Now**, then restart the Server: it takes its address only at a start.
+4. Open its pages at the new address.
 
-Configure automatic backup to external FTP server:
-
-```json
-{
-  "storage": {
-    "autoArchive": true,
-    "archiveThreshold": 0.75,  // At 75% full
-    "ftpServer": "backup.company.com",
-    "ftpPath": "/tankalarm/",
-    "retentionDays": 30         // Delete local after upload
-  }
-}
-```
-
-### RAM Optimization
-
-**Challenge:** Arduino Opta has limited RAM (~250 KB usable).
-
-**Common RAM Hogs:**
-
-```cpp
-// BAD: Large global buffers
-char jsonBuffer[10000];           // 10 KB always allocated
-String largeString = "";          // Grows unpredictably
-
-// GOOD: Dynamic allocation as needed
-JsonDocument doc;                     // Only when needed
-doc.garbageCollect();             // Free when done
-```
-
-**Optimization Techniques:**
-
-**1. Use PROGMEM for Constants**
-
-```cpp
-// BAD: Strings in RAM
-const char* errorMessages[] = {
-  "Sensor reading out of range",
-  "Configuration parse error",
-  "Network communication timeout"
-};
-
-// GOOD: Strings in flash (PROGMEM)
-const char errorMsg1[] PROGMEM = "Sensor reading out of range";
-const char errorMsg2[] PROGMEM = "Configuration parse error";
-const char errorMsg3[] PROGMEM = "Network communication timeout";
-
-const char* const errorMessages[] PROGMEM = {
-  errorMsg1, errorMsg2, errorMsg3
-};
-```
-
-**2. Stream Processing**
-
-```cpp
-// BAD: Load entire file into RAM
-File f = LittleFS.open("/history/data.json", "r");
-String contents = f.readString();  // Could be 100+ KB!
-f.close();
-parseJSON(contents);
-
-// GOOD: Stream processing
-File f = LittleFS.open("/history/data.json", "r");
-JsonDocument filter;
-filter["timestamp"] = true;
-filter["level"] = true;
-
-while (f.available()) {
-  DeserializationError error = deserializeJson(doc, f, filter);
-  if (!error) {
-    processEntry(doc);
-  }
-}
-f.close();
-```
-
-**3. Memory Leak Detection**
-
-```cpp
-// Monitor free heap regularly
-
-void checkMemoryLeaks() {
-  static size_t lastFreeHeap = 0;
-  size_t currentFree = freeMemory();
-  
-  if (lastFreeHeap > 0 && currentFree < (lastFreeHeap - 5000)) {
-    Serial.printf("WARNING: Memory leak detected! Lost %d bytes\n", 
-                  lastFreeHeap - currentFree);
-  }
-  
-  lastFreeHeap = currentFree;
-}
-
-// Call periodically in loop
-if (millis() % 60000 == 0) {  // Every minute
-  checkMemoryLeaks();
-}
-```
+Check the four lists twice before the restart. The Server keeps this address also where it does not fit your network, and does not ask the router for another. Its pages can then be opened only from a computer that has an address of the same range.
 
 ---
 
-## Custom Alarm Logic
+## Values for Your Own Build
 
-### Multi-Condition Alarms
-
-**Beyond simple high/low thresholds:**
-
-**Example 1: Rate-of-Change Alarm**
-
-Trigger if level drops too quickly (leak detection):
+If you compile the firmware yourself, you can change some fixed values without touching the sketch. Put the line into `ClientConfig.h` or `ServerConfig.h`, next to the Product UID ([Config Files Guide](CONFIG_FILES_GUIDE.md)):
 
 ```cpp
-struct RateAlarmConfig {
-  bool enabled;
-  float maxDropPerMinute;  // Inches/minute
-  int consecutiveReadings;  // Debounce
-};
-
-bool checkRateAlarm(float currentLevel, float previousLevel, 
-                    unsigned long deltaTimeMs, RateAlarmConfig& config) {
-  if (!config.enabled) return false;
-  
-  float deltaLevel = previousLevel - currentLevel;
-  float deltaMinutes = deltaTimeMs / 60000.0;
-  float rate = deltaLevel / deltaMinutes;
-  
-  if (rate > config.maxDropPerMinute) {
-    consecutiveCount++;
-    if (consecutiveCount >= config.consecutiveReadings) {
-      return true;  // LEAK ALARM!
-    }
-  } else {
-    consecutiveCount = 0;
-  }
-  
-  return false;
-}
+#define DEFAULT_PRODUCT_UID "com.your-company.your-name:tankalarm"
+#define UNLOAD_MIN_PEAK_HEIGHT 8.0f
 ```
 
-**Configuration:**
+| File | Name | Default | Meaning |
+|------|------|---------|---------|
+| `ClientConfig.h` | `ALARM_DEBOUNCE_COUNT` | 3 | Readings in a row for an alarm, and for its end |
+| | `MIN_ALARM_INTERVAL_SECONDS` | 300 | Shortest time between two alarms of the same kind |
+| | `MAX_ALARMS_PER_HOUR` | 10 | Per sensor |
+| | `SENSOR_STUCK_THRESHOLD` | 10 | Equal readings that make a sensor "stuck" |
+| | `UNLOAD_MIN_PEAK_HEIGHT` | 12.0f | Level at which unload tracking starts |
+| | `UNLOAD_DEBOUNCE_COUNT` | 3 | Low readings in a row for an unload |
+| `ServerConfig.h` | `MAX_SMS_ALERTS_PER_HOUR` | 2 | Texts per sensor |
+| | `MIN_SMS_ALERT_INTERVAL_SECONDS` | 300 | Shortest time between two texts for a sensor |
+| | `STALE_CLIENT_THRESHOLD_SECONDS` | 176400UL | Silence after which a Client is reported, 49 hours |
+| | `SERVER_DOWN_THRESHOLD_SECONDS` | 86400UL | Length of a power cut that the Server reports afterwards, 24 hours |
 
-```json
-{
-  "alarms": {
-    "rateOfChange": {
-      "enabled": true,
-      "maxDropPerMinute": 2.0,     // >2 in/min = leak
-      "consecutiveReadings": 3     // 3 samples to confirm
-    }
-  }
-}
-```
-
-**Example 2: Time-Based Alarm**
-
-Different thresholds for different times (e.g., must be full by 6 AM):
-
-```cpp
-struct TimeBasedAlarm {
-  int hour;            // 24-hour format
-  int minute;
-  float requiredLevel;  // Minimum level at this time
-  char* message;
-};
-
-TimeBasedAlarm morningAlarm = {
-  .hour = 6,
-  .minute = 0,
-  .requiredLevel = 80.0,
-  .message = "Tank not filled for morning milking!"
-};
-
-bool checkTimeBasedAlarm(float currentLevel, TimeBasedAlarm& alarm) {
-  time_t now = getNotecard Time();
-  struct tm* timeinfo = localtime(&now);
-  
-  if (timeinfo->tm_hour == alarm.hour && 
-      timeinfo->tm_min == alarm.minute) {
-    
-    if (currentLevel < alarm.requiredLevel) {
-      sendAlarmSMS(alarm.message);
-      return true;
-    }
-  }
-  
-  return false;
-}
-```
-
-**Example 3: Predictive Alarm**
-
-Estimate when tank will run empty based on current usage rate:
-
-```cpp
-float predictTimeToEmpty(float currentLevel, float usageRatePerHour) {
-  // Linear prediction (simple model)
-  float hoursRemaining = currentLevel / usageRatePerHour;
-  return hoursRemaining;
-}
-
-bool checkPredictiveAlarm(float currentLevel, float usageRate) {
-  float hoursToEmpty = predictTimeToEmpty(currentLevel, usageRate);
-  
-  if (hoursToEmpty < 24.0) {
-    char msg[100];
-    sprintf(msg, "Tank will run empty in %.1f hours at current usage rate!", 
-            hoursToEmpty);
-    sendAlarmSMS(msg);
-    return true;
-  }
-  
-  return false;
-}
-```
-
-### Compound Conditions
-
-**Multiple sensors must agree for alarm:**
-
-```cpp
-// Example: Two level sensors for redundancy
-
-struct RedundantSensorConfig {
-  int primaryChannel;
-  int secondaryChannel;
-  float maxDisagreement;  // Max difference before fault
-};
-
-enum SensorAgreement {
-  AGREE_NORMAL,
-  AGREE_ALARM,
-  DISAGREE_FAULT
-};
-
-SensorAgreement checkRedundantSensors(RedundantSensorConfig& config) {
-  float primary = readSensor(config.primaryChannel);
-  float secondary = readSensor(config.secondaryChannel);
-  float difference = abs(primary - secondary);
-  
-  if (difference > config.maxDisagreement) {
-    // Sensors disagree - fault condition
-    return DISAGREE_FAULT;
-  }
-  
-  // Use average of both
-  float avgLevel = (primary + secondary) / 2.0;
-  
-  if (avgLevel > highAlarmThreshold || avgLevel < lowAlarmThreshold) {
-    return AGREE_ALARM;
-  }
-  
-  return AGREE_NORMAL;
-}
-```
+These values are part of the program: the next firmware from a release brings the defaults back. Leave the numbers of sensors, Clients and log entries alone. Memory, file sizes and the notes between the devices are laid out for them.
 
 ---
 
-## Performance Tuning
+## Programs of Your Own
 
-### Notecard Communication Optimization
+Everything the pages show comes from the Server's API, and a program on the same network can use it. The addresses and an example with `curl` are in the [Server README](../../TankAlarm-112025-Server-BluesOpta/README.md#web-pages-and-api).
 
-**Reduce cellular usage:**
-
-**1. Outbound Queue Consolidation**
-
-```cpp
-// Instead of sending each event immediately:
-notecard.sendNote(tankAlevel);
-notecard.sendNote(tankBlevel);
-notecard.sendNote(tankClevel);
-
-// Batch into single note:
-JsonObject payload = doc["tanks"].to<JsonObject>();
-payload["A"] = tankAlevel;
-payload["B"] = tankBlevel;
-payload["C"] = tankClevel;
-notecard.sendNote(payload);
-```
-
-**Savings:** 3 cellular transmissions → 1 transmission
-
-**2. Sync Interval Tuning**
-
-```cpp
-// Default: Sync every 15 minutes (aggressive)
-notecard.setSyncMode("periodic", 900);
-
-// Optimized: Sync hourly for stable systems
-notecard.setSyncMode("periodic", 3600);
-
-// Or: Manual sync only (most efficient)
-notecard.setSyncMode("manual");
-// Then manually trigger:
-notecard.syncNow();  // When you have data to send
-```
-
-**3. Template-Based Notes**
-
-Define payload structure once, reuse:
-
-```cpp
-// Define template (one-time)
-J *req = notecard.newRequest("note.template");
-JAddStringToObject(req, "file", "tank_level.qo");
-J *body = JAddObjectToObject(req, "body");
-JAddNumberToObject(body, "level_A", 14.2);
-JAddNumberToObject(body, "level_B", 14.2);
-JAddBoolToObject(body, "alarm", true);
-notecard.sendRequest(req);
-
-// Send data using template (compact)
-req = notecard.newRequest("note.add");
-JAddStringToObject(req, "file", "tank_level.qo");
-body = JAddObjectToObject(req, "body");
-JAddNumberToObject(body, "level_A", currentLevelA);
-JAddNumberToObject(body, "level_B", currentLevelB);
-notecard.sendRequest(req);
-```
-
-**Savings:** ~40% reduction in payload size.
-
-### Sensor Reading Optimization
-
-**Reduce ADC conversion time:**
-
-```cpp
-// Default: Multiple readings with delay
-float total = 0.0;
-for (int i = 0; i < 10; i++) {
-  total += analogRead(channel);
-  delay(10);  // 10ms between readings
-}
-float average = total / 10.0;
-// Total time: 100ms
-
-// Optimized: Hardware averaging (if supported)
-analogReadResolution(12);  // 12-bit ADC
-analogReadAveraging(16);   // Hardware averages 16 samples
-float reading = analogRead(channel);
-// Total time: ~5ms
-```
-
-### Ethernet Performance (Server)
-
-**1. Connection Keep-Alive**
-
-```cpp
-// Enable TCP keep-alive for persistent connections
-EthernetClient client = server.available();
-if (client) {
-  client.setConnectionTimeout(30000);  // 30 sec timeout
-  // Process request
-}
-```
-
-**2. Response Caching**
-
-```cpp
-// Cache frequently accessed data
-static String cachedDashboard = "";
-static unsigned long dashboardCacheTime = 0;
-
-String getDashboard() {
-  if (millis() - dashboardCacheTime > 5000) {
-    // Regenerate after 5 seconds
-    cachedDashboard = generateDashboardHTML();
-    dashboardCacheTime = millis();
-  }
-  return cachedDashboard;
-}
-```
+- The Server keeps **one** login. When your program logs in, the browser is logged out, and the other way round. For readings every few minutes it is better to add a route in Notehub that sends the Clients' notes to your own system as well.
+- Ask at most every 10 seconds or so, one request after the other. The Server answers one at a time and does its other work in between.
+- Do not make the Server reachable from the internet for this. It has no HTTPS.
 
 ---
 
-## Fleet Management at Scale
+## What It Cannot Do
 
-### Hierarchical Configuration
+These come up often. The firmware has none of them:
 
-**For 100+ devices, use inheritance:**
-
-**Base Template:**
-
-```json
-{
-  "_template": "default_tank_client_v1",
-  "sampleSeconds": 1800,
-  "tanks": [
-    {
-      "sensorType": "4-20mA",
-      "tankHeight": 96.0,
-      "fullLevel": 90.0,
-      "emptyLevel": 6.0,
-      "highAlarm": 85.0,
-      "lowAlarm": 10.0
-    }
-  ]
-}
-```
-
-**Individual Clients:**
-
-```json
-{
-  "_base": "default_tank_client_v1",
-  "_overrides": {
-    "site": "Farm 42",
-    "deviceLabel": "North Tank",
-    "tanks": [
-      {"id": "A", "name": "Diesel"}  // Only what's different
-    ]
-  }
-}
-```
-
-**Benefits:**
-- Update 100 devices by changing template
-- Individual customization still possible
-- Reduces configuration storage
-- Easier fleet-wide standardization
-
-### Bulk Operations
-
-**Update multiple clients simultaneously:**
-
-```bash
-# Via API - update all clients in array
-curl -X POST http://server-ip/api/config/bulk \
-  -H "Content-Type: application/json" \
-  -d '{
-    "pin": "1234",
-    "clients": [
-      "dev:864475044012345",
-      "dev:864475044056789",
-      "dev:864475044098765"
-    ],
-    "config": {
-      "sampleSeconds": 3600
-    }
-  }'
-```
-
-**Rolling Updates:**
-
-Stagger updates to avoid overwhelming network:
-
-```cpp
-// Update 10 clients per hour
-for (int i = 0; i < clientList.size(); i++) {
-  updateClient(clientList[i], newConfig);
-  delay(360000);  // 6 minutes between updates
-}
-```
-
-### Fleet Health Monitoring
-
-**Dashboard for fleet overview:**
-
-```
-Fleet Status: 98 clients
-
-┌─ Health Overview ──────────────────────────┐
-│  ✅ Online:      95 (97%)                   │
-│  ⚠️  Stale Data:  2 (2%)                    │
-│  ❌ Offline:      1 (1%)                    │
-│  🔴 Alarms:       5 (5%)                    │
-└────────────────────────────────────────────┘
-
-Recent Activity:
-├─ 10:30 - Farm 12 Tank A: HIGH ALARM
-├─ 10:25 - Farm 45 Tank B: Config updated
-├─ 10:20 - Farm 78: Came online after 2 days
-└─ 10:15 - Farm 03 Tank C: Unload detected
-```
-
-**Automated Health Checks:**
-
-```cpp
-void fleetHealthCheck() {
-  for (Client& client : allClients) {
-    unsigned long timeSinceLastSeen = millis() - client.lastSeenTimestamp;
-    
-    if (timeSinceLastSeen > 86400000) {  // 24 hours
-      sendAlertEmail("Client offline for 24+ hours: " + client.site);
-    }
-    
-    if (client.alarmActive && !client.alarmAcknowledged) {
-      escalateAlarm(client);
-    }
-    
-    if (client.firmwareVersion != latestVersion) {
-      scheduleOTAUpdate(client);
-    }
-  }
-}
-```
+- Alarms on how **fast** a level changes, at certain **times of day**, or on **several sensors together**
+- Intervals that change by themselves with the level. The interval only gets longer on a low battery
+- **Flow meters** or temperature sensors
+- Changing several Clients at once, or templates for them
+- More than one A0602 expansion on a Client
 
 ---
 
-## Troubleshooting Advanced Configurations
+## See Also
 
-### Common Issues
-
-**1. Memory Exhaustion**
-
-**Symptoms:**
-- Random crashes
-- Config changes don't save
-- Telemetry failures
-
-**Diagnosis:**
-
-```cpp
-Serial.printf("Free heap: %d bytes\n", ESP.getFreeHeap());
-// If <10KB, you have a problem
-```
-
-**Solutions:**
-- Reduce history retention
-- Use PROGMEM for constants
-- Implement streaming instead of buffering
-- Check for memory leaks
-
-**2. Watchdog Resets**
-
-**Symptoms:**
-- Device resets unexpectedly
-- Serial shows "Watchdog reset"
-
-**Solutions:**
-- Increase watchdog timeout
-- Add `watchdog.feed()` in long loops
-- Profile slow functions
-- Reduce task load
-
-**3. Configuration Conflicts**
-
-**Symptoms:**
-- Settings don't apply as expected
-- Alarms trigger incorrectly
-
-**Diagnosis:**
-
-```bash
-# Retrieve current config via API
-curl http://server-ip/api/client/dev:123/config
-
-# Compare with intended config
-diff intended.json actual.json
-```
-
-**Solutions:**
-- Validate JSON syntax
-- Check for duplicate keys
-- Verify no conflicting settings
-
----
-
-## Resources
-
-### Related Guides
-
-- [Client Installation Guide](CLIENT_INSTALLATION_GUIDE.md)
-- [Server Installation Guide](SERVER_INSTALLATION_GUIDE.md)
 - [Sensor Calibration Guide](SENSOR_CALIBRATION_GUIDE.md)
+- [Fleet Setup Guide](FLEET_SETUP_GUIDE.md)
 - [Troubleshooting Guide](TROUBLESHOOTING_GUIDE.md)
-
-### External References
-
-- [Arduino Opta Technical Specs](https://docs.arduino.cc/hardware/opta)
-- [Blues Notecard API Reference](https://dev.blues.io/api-reference/notecard-api/introduction/)
-- [ArduinoJson Documentation](https://arduinojson.org/)
-
----
-
-*Advanced Configuration Guide v1.1 | Last Updated: February 20, 2026*  
-*Compatible with TankAlarm Firmware 1.1.2+*

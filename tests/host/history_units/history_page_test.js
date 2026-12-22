@@ -181,11 +181,14 @@ class FakeElement {
     (this.listeners[type] || []).forEach(fn => fn.call(this, event));
   }
   click() { this.dispatch('click'); }
-  // An element of the markup set into this one, by '.class' or by tag: a stand-in for it, the
-  // same one each time it is asked for, and none when the markup has no such element.
+  // An element added to this one, or one of the markup set into it, by '.class' or by tag: for
+  // the markup's a stand-in, the same one each time it is asked for, and none when the markup has
+  // no such element.
   querySelector(sel) {
     if (this.inMarkup[sel]) return this.inMarkup[sel];
     const cls = /^\.([\w-]+)$/.exec(sel);
+    const added = this.children.find(c => (cls ? c.classList.contains(cls[1]) : c.tagName === sel.toUpperCase()));
+    if (added) return added;
     let tag = null;
     if (cls) {
       const m = new RegExp('<(\\w+)\\b[^>]*\\bclass="(?:[^"]*\\s)?' + cls[1] + '(?:\\s[^"]*)?"').exec(this.html);
@@ -230,6 +233,8 @@ function elementsById() {
       if (end < 0) throw new Error('the select ' + id[1] + ' is not closed');
       el.innerHTML = markup.slice(re.lastIndex, end);
     }
+    // A chart's canvas stands alone in a box of its own.
+    if (el.tagName === 'CANVAS') new FakeElement('div').appendChild(el);
     byId[id[1]] = el;
   }
   return byId;
@@ -252,6 +257,9 @@ function answer(status, body) {
 //   data.sensors    the "sensors" of /api/history (the rest of the answer is as the server's)
 //   data.archives   the list of /api/history/archived
 //   data.files      what /api/history/archived?file=<name> answers, by name
+//   data.noLibrary  true: the browser could not load the chart library; 'adapter': it could not
+//                   load the library's part for dates
+//   data.dataInfo   fields that take the place of the answer's own
 // page.errors keeps what went wrong: an error or a warning the page logged (it logs a warning and
 // shows no data when drawing the data fails), an address this test has no answer for, a redirect.
 async function loadPage(data) {
@@ -280,8 +288,9 @@ async function loadPage(data) {
       constructor(parts, options) { this.text = parts.join(''); this.type = options && options.type; }
     },
     URL: { createObjectURL(blob) { page.blobs.push(blob); return 'blob:test'; }, revokeObjectURL() {} },
-    Chart: class Chart {
+    Chart: data.noLibrary === true ? undefined : class Chart {
       constructor(ctx, config) {
+        if (data.noLibrary) throw new Error('a complete date adapter is needed');
         this.canvasId = ctx && ctx.canvas ? ctx.canvas.id : '';
         this.config = config;
         this.destroyed = false;
@@ -295,8 +304,12 @@ async function loadPage(data) {
       removeItem: k => { delete store[k]; },
     },
     location,
+    getComputedStyle: el => ({
+      getPropertyValue: name => (el === sandbox.document.body && name === '--chart-grid' ? GRID_COLOR : ''),
+    }),
     document: {
       hidden: false,
+      body: new FakeElement('body'),
       getElementById: id => byId[id] || null,
       createElement(tag) { const el = new FakeElement(tag); page.created.push(el); return el; },
       addEventListener() {},
@@ -314,9 +327,9 @@ async function loadPage(data) {
           voltage: [],
           settings: { hotTierDays: 7, warmTierMonths: 3, ftpArchiveEnabled: false, lastFtpSync: 0, lastPrune: 0,
                       totalPruned: 0 },
-          dataInfo: { source: 'hot', hotTierSnapshots: page.sensors.length > 0, ftpConfigured: false,
-                      warmTierAvailable: false, coldTierAvailable: false, maxRangeWithoutFtp: 97,
-                      maxRangeLabel: '~97 days' },
+          dataInfo: Object.assign({ source: 'hot', hotTierSnapshots: page.sensors.length > 0, ftpConfigured: false,
+                                    warmTierAvailable: false, coldTierAvailable: false, readingsPerSensor: 90 },
+                                  data.dataInfo),
         });
       }
       if (url.pathname === '/api/history/archived') {
@@ -364,6 +377,7 @@ async function loadPage(data) {
     return {
       labels: config.data.datasets.map(d => d.label),
       yTitle: config.options.scales.y.title.text,
+      grids: ['x', 'y'].map(axis => config.options.scales[axis].grid.color),
       points: config.data.datasets.map(d => d.data.map(p => [p.x.getTime() / 1000, p.y])),
     };
   };
@@ -409,6 +423,7 @@ async function loadPage(data) {
 // ---------------------------------------------------------------------------
 
 const NOW = 1797650000;  // the page's clock, in seconds
+const GRID_COLOR = '#e5e5e5';  // the style sheet's --chart-grid
 
 // A sensor's entry of /api/history: readings an hour apart, the last one 10 minutes old (or as
 // old as lastAge says, in seconds).
@@ -585,6 +600,8 @@ async function testLevelChart() {
             page.byId('siteFilter').options.map(o => o.value), ['all', 'Wellsite', 'Yard']);
   checkSame('chart, mixed: the sensors to choose from', page.byId('sensorFilter').options.map(o => o.textContent),
             ['All Sensors', 'Wellsite - Wellhead', 'Yard - Diesel Tank', 'Yard - Water Tank']);
+  // A canvas does not know the style sheet's names: "var(--chart-grid)" drew black lines.
+  checkSame('chart, mixed: the lines of the grid', chart.grids, [GRID_COLOR, GRID_COLOR]);
 
   // The chart goes by the sensors it shows: one site's at a time.
   await page.choose('siteFilter', 'Wellsite');
@@ -609,14 +626,14 @@ async function testLevelChart() {
   checkEq('chart, mixed, 24 hours: the data is asked for again',
           page.fetched.filter(a => a.indexOf('/api/history?days=') === 0).length, 2);
 
-  // One sensor chosen: the page asks for its data and draws what the filter then says. (The
-  // filter is written anew with the data, as before; this test holds only that the chart and its
-  // units go by the sensors that are drawn.)
-  await page.choose('sensorFilter', '0');
+  // One sensor chosen: the page asks for its data and draws it alone. The filters are written anew
+  // with the data, and keep what was chosen (they used to fall back to "All" at each load, so
+  // choosing a sensor never did anything).
+  await page.choose('sensorFilter', 'dev:wellsite:1');
   chart = page.chart('levelChart');
-  const alone = page.byId('sensorFilter').value !== 'all';
-  checkSame('chart, mixed, a sensor chosen: the lines\' names', chart.labels, alone ? ['Wellsite - Wellhead'] : mixed);
-  checkEq('chart, mixed, a sensor chosen: the axis', chart.yTitle, alone ? 'Reading (psi)' : 'Reading (mixed units)');
+  checkSame('chart, mixed, a sensor chosen: the lines\' names', chart.labels, ['Wellsite - Wellhead']);
+  checkEq('chart, mixed, a sensor chosen: the axis', chart.yTitle, 'Reading (psi)');
+  checkEq('chart, mixed, a sensor chosen: the data is asked for', page.fetched.filter(a => a === '/api/history').length, 1);
   checkEq('chart, mixed: no error', page.errors.join(' | '), '');
 
   // Two units, neither of them inches.
@@ -677,6 +694,87 @@ async function testLevelChart() {
   checkEq('chart, no history: the axis', chart.yTitle, 'Level (inches)');
   checkSame('chart, no history: no card', page.cards(), []);
   checkEq('chart, no history: no error', page.errors.join(' | '), '');
+}
+
+// The filters keep their choice while there is something to it, and a site's list has its own
+// sensors only.
+async function testFilters() {
+  const chosen = page => [page.byId('siteFilter').value, page.byId('sensorFilter').value];
+  const listed = page => page.byId('sensorFilter').options.map(o => o.value);
+  const page = await loadPage({ sensors: [wellhead(), diesel(), water()] });
+  checkSame('filters: all at the start', chosen(page), ['all', 'all']);
+  await page.choose('siteFilter', 'Yard');
+  checkSame('filters: a site\'s own sensors', listed(page), ['all', 'dev:yard:1', 'dev:yard:2']);
+  await page.choose('sensorFilter', 'dev:yard:2');
+  await page.choose('rangeSelect', '7d');
+  checkSame('filters: another range keeps site and sensor', chosen(page), ['Yard', 'dev:yard:2']);
+  checkSame('filters: the chart shows that sensor', page.chart('levelChart').labels, ['Yard - Water Tank']);
+  checkEq('filters: and so does the file', page.exportCsv().text, csvInches([water()]));
+
+  // The data comes with another sensor before it: the choice is the sensor, not its place.
+  page.sensors = [sensor({ client: 'dev:new', site: 'Annex', label: 'New Tank' }, [1, 2], 0), wellhead(), diesel(), water()];
+  await page.choose('rangeSelect', '30d');
+  checkSame('filters: a new sensor in front of it', chosen(page), ['Yard', 'dev:yard:2']);
+  checkSame('filters: the chart shows the same sensor', page.chart('levelChart').labels, ['Yard - Water Tank']);
+
+  // Another site: that sensor is none of its own.
+  await page.choose('siteFilter', 'Wellsite');
+  checkSame('filters: another site', chosen(page), ['Wellsite', 'all']);
+  checkSame('filters: another site\'s chart', page.chart('levelChart').labels, ['Wellsite - Wellhead']);
+
+  // The site's client was removed: everything is shown again.
+  page.sensors = [diesel(), water()];
+  await page.choose('rangeSelect', '7d');
+  checkSame('filters: a site that is gone', chosen(page), ['all', 'all']);
+  checkSame('filters: its chart', page.chart('levelChart').labels, ['Yard - Diesel Tank', 'Yard - Water Tank']);
+  checkEq('filters: no error', page.errors.join(' | '), '');
+}
+
+// ---------------------------------------------------------------------------
+// Without the internet: no chart library, and the page works all the same
+// ---------------------------------------------------------------------------
+
+async function testNoLibrary() {
+  const fleet = [wellhead(), diesel(), water()];
+  for (const missing of [true, 'adapter']) {
+    const of = missing === true ? 'no library: ' : 'no date adapter: ';
+    const page = await loadPage({ sensors: fleet, noLibrary: missing });
+    checkEq(of + 'the sensors are counted', page.byId('statTotalTanks').textContent, 3);
+    checkSame(of + 'each site has its card', page.cards().map(c => c.sensors.length), [1, 2]);
+    checkEq(of + 'the file has every reading', page.exportCsv().text, csvUnits(fleet, ['psi', 'inches', 'inches']));
+    const box = id => page.byId(id).parentNode.children.filter(c => c.className === 'empty-state').map(c => c.textContent);
+    ['levelChart', 'alarmChart'].forEach(id => {
+      checkEq(of + id + ': the place is not left empty', page.byId(id).style.display, 'none');
+      checkEq(of + id + ': it says why', box(id).length === 1 &&
+              box(id)[0].indexOf(missing === true ? 'could not load the chart library' : 'date adapter') > 0, true);
+    });
+    await page.choose('siteFilter', 'Yard');
+    await page.choose('rangeSelect', '7d');
+    checkEq(of + 'said once, however often it is drawn', box('levelChart').length, 1);
+    checkSame(of + 'the filters work', [page.byId('siteFilter').value, page.cards().length], ['Yard', 2]);
+    checkEq(of + 'no error', page.errors.join(' | '), '');
+  }
+}
+
+// ---------------------------------------------------------------------------
+// The line under the summary: what the page shows, and what the server keeps besides
+// ---------------------------------------------------------------------------
+
+async function testDataLine() {
+  const said = async dataInfo => {
+    const page = await loadPage({ sensors: [diesel()], dataInfo });
+    checkEq('data line: no error', page.errors.join(' | '), '');
+    return page.byId('dataSourceBanner').textContent;
+  };
+  const shown = 'Shown here: the last 90 readings of each sensor, up to 7 days back.';
+  checkEq('data line: without FTP', await said({}), shown + ' With FTP set up, monthly summaries can be kept there.');
+  checkEq('data line: summaries on the flash', await said({ warmTierAvailable: true, ftpConfigured: true }),
+          shown + ' The server also keeps daily summaries for 3 months. Monthly summaries on the FTP server are off ' +
+          '(Server Settings).');
+  checkEq('data line: summaries on the FTP server', await said({ warmTierAvailable: true, ftpConfigured: true,
+                                                                coldTierAvailable: true }),
+          shown + ' The server also keeps daily summaries for 3 months. Monthly summaries go to the FTP server ' +
+          '(none sent yet).');
 }
 
 // ---------------------------------------------------------------------------
@@ -917,7 +1015,8 @@ process.on('unhandledRejection', err => {
 });
 
 (async () => {
-  for (const test of [testCards, testLevelChart, testExport, testArchived, testSameNames, testServerAsks]) {
+  for (const test of [testCards, testLevelChart, testFilters, testNoLibrary, testDataLine, testExport, testArchived,
+                      testSameNames, testServerAsks]) {
     try {
       await test();
     } catch (err) {

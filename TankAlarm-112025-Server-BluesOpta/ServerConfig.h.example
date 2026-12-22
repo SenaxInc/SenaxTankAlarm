@@ -4,9 +4,8 @@
  * Copy this file to "ServerConfig.h" in the same folder and edit the values
  * below.  The file is automatically picked up at compile time via __has_include.
  *
- * Any value defined here takes effect as the *initial default* when no saved
- * configuration exists yet (first boot / factory reset).  Values can still be
- * changed at runtime through the Server Settings web page.
+ * The Product UID below is used at the very first start only.  After that the
+ * one on the Server Settings web page counts.
  *
  * NOTE: ServerConfig.h is listed in .gitignore so your credentials are never
  *       committed to version control.

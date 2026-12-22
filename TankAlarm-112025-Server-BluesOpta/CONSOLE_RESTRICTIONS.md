@@ -1,35 +1,12 @@
-# Console Restrictions & Hardware Configuration
+# Changing Hardware Settings From the Office
 
-The **Client Console** web interface allows remote configuration of alarm thresholds, reporting schedules, and site metadata. However, settings that define the **physical hardware interface** (wiring, sensors, pins) are **locked** in the console to prevent accidental misconfiguration that could disable monitoring or require a site visit to fix.
+Earlier versions of this document said that the hardware settings (sensor type, input, clear button) are locked on the web pages and must be loaded from an SD card or over USB. That is no longer so. The configuration page changes every setting of a Client, and there is no SD card, serial command or other way to load a configuration.
 
-These settings must be defined in the initial configuration file uploaded to the device (e.g., via USB or SD card) or compiled into the firmware.
+A wrong hardware setting means a sensor that is not read until somebody corrects it. So before you change one from the office:
 
-## Locked Settings (Hardware Dependent)
+- **Sensor Type, Pin / Channel, Sensor Loop Power** must match the wiring at the site. Change them only together with somebody who is there, or when you know from photos or notes how it is wired. See the [Wiring Guide](../Tutorials/Tutorials-112025/WIRING_DIAGRAM.md).
+- Press **Download JSON** first. If the change was wrong, **Import JSON** brings the old settings back.
+- After saving, wait until the Client has taken the configuration (up to 10 minutes on grid power, about an hour on solar), press **Update** on its card, and look at the raw reading.
+- A Client that no longer connects cannot be corrected from the office. None of the settings on the page can cause that except the **Product UID**: leave it as the Server fills it in.
 
-The following settings are visible in the console but cannot be edited:
-
-### 1. Clear Button Configuration
-*   **Clear Button Pin**: The physical GPIO pin connected to the external push-button.
-*   **Button Active State**: The electrical logic level (Active HIGH vs Active LOW) determined by the wiring (pull-up vs pull-down resistors).
-
-### 2. Tank Sensor Configuration
-*   **Sensor Type**: The class of sensor hardware installed (e.g., `Analog` 4-20mA, `Digital` Float Switch, `Current Loop`). Changing this requires different physical wiring and often different driver circuitry.
-*   **Primary Pin**: The main GPIO or Analog pin where the sensor signal is read.
-*   **Secondary Pin**: Used for differential readings or complex sensors.
-*   **Loop Channel**: For multiplexed current loop sensors (e.g., using an external ADC or Mux).
-
-## How to Change Hardware Settings
-
-To modify these settings, you must update the device configuration file directly.
-
-1.  **Create/Edit Config File**: Generate a `client_config.json` file with the correct hardware parameters.
-2.  **Upload**:
-    *   **Option A (SD Card)**: Save the file to an SD card and insert it into the device. Reboot to load.
-    *   **Option B (USB)**: Connect via USB Serial and use the CLI command `config set <json_payload>`.
-    *   **Option C (Firmware)**: If using a fixed fleet deployment, update the default configuration in `TankAlarm-112025-Client-BluesOpta.ino` and re-flash the device.
-
-## Why are these locked?
-
-*   **Safety**: Changing a pin assignment remotely to a pin that is driving a relay or other actuator could cause hardware damage.
-*   **Reliability**: Incorrect sensor types will result in false alarms or zero readings.
-*   **Stability**: These settings rarely change after installation. Locking them prevents "fat-finger" errors during routine threshold adjustments.
+All fields are explained in the [Client Installation Guide](../Tutorials/Tutorials-112025/CLIENT_INSTALLATION_GUIDE.md#4-configure-it-from-the-dashboard).

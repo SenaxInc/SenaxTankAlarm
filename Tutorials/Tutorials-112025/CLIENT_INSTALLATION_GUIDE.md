@@ -1,978 +1,254 @@
-﻿# TankAlarm Client Installation Guide
+# TankAlarm Client Installation Guide
 
-**Setting Up Your TankAlarm Field Monitoring Device**
+**From the bench to the field: firmware, every setting on the configuration page, mounting and checks**
 
----
-
-## Introduction
-
-The TankAlarm 112025 Client is a field-deployable tank and pump monitoring device built on the Arduino Opta platform with cellular connectivity via the Blues Notecard. This guide will walk you through the complete installation process, from setting up your development environment to deploying devices in the field.
-
-### What You'll Build
-
-The TankAlarm Client monitors up to 8 tanks or pumps at remote locations and transmits data to a central server via cellular connection. It features:
-
-- **Multi-Tank Monitoring** - Track up to 8 tanks per device
-- **Automatic Alarms** - High/low level alerts via SMS
-- **Daily Reports** - Scheduled status updates
-- **Cellular Connectivity** - No WiFi required via Blues Notecard
-- **Low Power Design** - Efficient sampling and transmission
-- **Remote Configuration** - Update settings via server dashboard
-
-### Required Materials
-
-To complete this installation, you'll need:
-
-**Hardware:**
-- [Arduino Opta Lite](https://store-usa.arduino.cc/products/opta-lite) - Industrial controller platform
-- [Blues Wireless for Opta](https://shop.blues.com/collections/accessories/products/wireless-for-opta) - Cellular module
-- [Arduino Opta Ext A0602](https://store-usa.arduino.cc/products/opta-ext-a0602) - Analog expansion for sensors
-- USB-C cable for programming
-- 12-24V DC power supply for field deployment
-- Compatible analog sensors (ultrasonic, pressure, float switches)
-
-**Software:**
-- Arduino IDE 2.0+ (or 1.8.19+)
-- Active Blues Notehub account ([notehub.io](https://notehub.io))
-- This repository's source code
-
-### Suggested Reading
-
-Before starting, familiarize yourself with these concepts:
-
-- [What is Arduino?](https://learn.sparkfun.com/tutorials/what-is-an-arduino) - Arduino basics
-- [I2C Communication](https://learn.sparkfun.com/tutorials/i2c) - Understanding the protocol
-- [Blues Notecard Quickstart](https://dev.blues.io/quickstart/) - Cellular IoT basics
-- [Arduino Opta Overview](https://docs.arduino.cc/hardware/opta) - Platform documentation
+*Checked against firmware v2.3.1, December 2026*
 
 ---
 
-## Hardware Overview
+A Client is an Arduino Opta with a cellular Notecard. It reads up to 8 sensors at one site, watches their limits, and reports to the Server through Blues Notehub. Setting up your first system? Start with the [Quick Start Guide](QUICK_START_GUIDE.md), which covers Notehub, the Arduino tools and the Server.
 
-### Arduino Opta Platform
+> ⚠️ **In firmware v2.3.1** the relays do not switch, float switches, Hall RPM sensors and a clear button are not read, 0-10V sensors read about 8% low, and the battery voltage over a resistor divider reads far too low. 4-20mA sensors and the SunSaver MPPT over RS-485 work. See [Known Limitations](../../README.md#-known-limitations).
 
-The Arduino Opta is an industrial-grade Micro PLC with:
+**In this guide**
 
-- **Processor**: STM32H747XI dual-core (Cortex-M7 @ 480 MHz + Cortex-M4 @ 240 MHz)
-- **Memory**: 2 MB Flash, 1 MB RAM
-- **I/O**: 8 digital inputs, 4 relay outputs, 4 analog inputs (expandable)
-- **Connectivity**: Ethernet, USB-C, I2C, RS-485
-- **Operating Voltage**: 12-24V DC industrial power
-- **Temperature**: -20°C to +50°C operating range
-
-![Arduino Opta](https://docs.arduino.cc/static/opta-pinout.png)
-
-### Blues Notecard Cellular Module
-
-The Blues Wireless for Opta provides:
-
-- **Cellular**: LTE-M and NB-IoT global coverage
-- **Prepaid Data**: 500 MB for 10 years (included)
-- **No Monthly Fees**: Pay only for what you use
-- **Low Power**: Deep sleep modes for battery operation
-- **Secure**: TLS encryption, device authentication
-
-### Analog Expansion Module
-
-The Opta Ext A0602 adds:
-
-- **6 Analog Inputs**: 0-10V or 4-20mA current loop
-- **12-bit Resolution**: Precise measurements
-- **Daisy-Chain**: Stack multiple expansions
-- **Industrial Isolation**: Protects against electrical noise
-
-### Pin Assignments
-
-The TankAlarm Client uses these connections:
-
-| Function | Pin/Port | Notes |
-|----------|----------|-------|
-| Notecard I2C | SDA/SCL | Default I2C bus |
-| Analog In 0-3 | Built-in Opta | First 4 tanks |
-| Analog In 4-9 | Ext A0602 | Additional tanks (requires expansion) |
-| Digital In 0-7 | Built-in Opta | Float switches, relay feedback |
-| Relay Out 0-3 | Built-in Opta | Pump control (optional) |
+1. [What You Need](#1-what-you-need)
+2. [Load the Firmware](#2-load-the-firmware)
+3. [Connect It on the Bench](#3-connect-it-on-the-bench)
+4. [Configure It From the Dashboard](#4-configure-it-from-the-dashboard)
+5. [What the Client Does by Itself](#5-what-the-client-does-by-itself)
+6. [Install It at the Site](#6-install-it-at-the-site)
+7. [Troubleshooting](#7-troubleshooting)
 
 ---
 
-## Step 1: Install Arduino IDE
+## 1. What You Need
 
-### Download and Install
+| Part | Choose |
+|------|--------|
+| **Arduino Opta** | **RS485** (AFX00001) or **WiFi** (AFX00002) if the Client reads a SunSaver charge controller. The **Lite** (AFX00003) has no RS-485 terminals |
+| **Blues Wireless for Opta** | The version for your region. The Notecard, its SIM and its data plan (500 MB, 10 years) are included. Use both LTE antennas |
+| **Arduino Opta Ext A0602** | For 4-20mA sensors, up to 6 per module |
+| **Sensors** | 4-20mA pressure or ultrasonic, or 0-10V |
+| **Supply** | 12-24V DC, with a 2A fuse |
+| **Enclosure** | Weatherproof (IP65 or better) outdoors. The modules themselves are IP20 and rated for -20°C to +50°C |
 
-1. Visit [arduino.cc/software](https://www.arduino.cc/en/software)
-2. Download Arduino IDE for your operating system:
-   - **Windows**: Windows 10 or later (Installer .exe)
-   - **macOS**: macOS 10.14 Mojave or later (.dmg)
-   - **Linux**: AppImage or ZIP archive
-3. Run the installer and follow prompts
-4. Launch Arduino IDE after installation
-
-### First Launch Setup
-
-When Arduino IDE starts for the first time:
-
-1. It may prompt for permissions (Grant them)
-2. Select "Allow" for automatic updates
-3. Choose your preferred language (English recommended)
-
-**Arduino IDE 2.0 Advantages:**
-- Built-in serial plotter
-- Auto-complete code suggestions
-- Integrated library manager
-- Faster compilation
-- Better error messages
+The [Bill of Materials](../../TankAlarm-112025-BillOfMaterials.md) has part numbers, and the solar and SunSaver parts.
 
 ---
 
-## Step 2: Install Board Support
+## 2. Load the Firmware
 
-### Add Arduino Opta to IDE
+A Client for the field takes its later updates over the air. It is prepared for that **once, over USB**: follow the [Client MCUboot Provisioning Guide](CLIENT_MCUBOOT_PROVISIONING_GUIDE.md). It sets up the flash memory, loads the bootloader and flashes the signed firmware.
 
-The Arduino Opta uses the Arduino Mbed OS core:
+If you build the firmware yourself:
 
-1. Open Arduino IDE
-2. Navigate to **Tools → Board → Boards Manager**
-3. In the search field, type: `Arduino Mbed OS Opta Boards`
-4. Find **Arduino Mbed OS Opta Boards** by Arduino
-5. Click the **Install** button
-6. Wait for installation (may take 5-10 minutes - downloads ~400 MB)
-7. Installation complete when you see "INSTALLED" badge
-
-![Boards Manager](https://docs.arduino.cc/static/boards-manager.png)
-
-### Verify Installation
-
-To confirm the board installed correctly:
-
-1. Go to **Tools → Board**
-2. Expand **Arduino Mbed OS Opta Boards**
-3. You should see **Arduino Opta** in the list
-
-**Troubleshooting Tip**: If installation fails, check:
-- Internet connection is stable
-- Antivirus isn't blocking downloads
-- Free disk space (need ~1 GB available)
-- Try restarting Arduino IDE and retrying
+- Copy `ClientConfig.h.example` to `ClientConfig.h` and enter your Notehub **Product UID**, the same one as on the Server. A Client without a Product UID cannot connect, so it cannot get one from the Server later.
+- `ClientConfig.h` is listed in `.gitignore` and stays on your computer.
+- The libraries are listed in the [Quick Start Guide](QUICK_START_GUIDE.md#step-2-install-the-tools), the build command in the [Firmware Update Guide](FIRMWARE_UPDATE_GUIDE.md#part-3-build-it-yourself).
 
 ---
 
-## Step 3: Install Required Libraries
+## 3. Connect It on the Bench
 
-### Using the Library Manager
+Configure and test a Client on the bench before you drive to the site.
 
-The TankAlarm Client requires these libraries:
+1. Clip the modules onto a DIN rail, plug them together, and connect both LTE antennas **before** you switch on.
+2. Wire the supply to the Opta **and to the A0602's own supply terminals**. Wire the sensors: [Wiring Guide](WIRING_DIAGRAM.md).
+3. Connect USB and open a serial monitor at 115200 baud. A good start looks like this (shortened):
 
-1. Open **Tools → Manage Libraries** (or press Ctrl+Shift+I)
-2. For each library below, search and install:
-
-#### Required Libraries Table
-
-| Library | Version | Purpose | Install Command |
-|---------|---------|---------|-----------------|
-| **ArduinoJson** | 7.0.0+ | Configuration & data serialization | Search "ArduinoJson" → Install |
-| **Blues Wireless Notecard** | Latest | Cellular communication | Search "Notecard" → Install |
-| **ArduinoRS485** | Latest | RS-485 hardware interface | Search "ArduinoRS485" → Install |
-| **ArduinoModbus** | Latest | Modbus RTU protocol (solar monitoring) | Search "ArduinoModbus" → Install |
-| **TankAlarm-112025-Common** | This repo | Shared constants/config (`TankAlarm_Common.h`) | Install from ZIP (recommended) |
-| **LittleFS** | Built-in | File system (included with Mbed core) | No install needed |
-| **Wire** | Built-in | I2C communication | No install needed |
-| **IWatchdog** | Built-in | Watchdog timer (Mbed core) | No install needed |
-
-### Step-by-Step Library Installation
-
-#### 1. Install ArduinoJson
-
-1. In Library Manager, type: `ArduinoJson`
-2. Find **ArduinoJson by Benoit Blanchon**
-3. **Important**: Install version **7.0.0 or later**
-   - Version 7 has breaking changes from v6
-   - Ensure dropdown shows 7.x
-4. Click **Install**
-5. Wait for "INSTALLED" confirmation
-
-**Why ArduinoJson?** Handles JSON configuration files and data serialization with minimal memory footprint.
-
-#### 2. Install Blues Wireless Notecard Library
-
-1. In Library Manager, type: `Notecard`
-2. Find **Blues Wireless Notecard by Blues Inc.**
-3. Click **Install** (latest version)
-4. Wait for installation
-
-**Why Notecard Library?** Provides high-level API for cellular communication without AT commands.
-
-#### 3. Install ArduinoRS485
-
-1. In Library Manager, type: `ArduinoRS485`
-2. Find **ArduinoRS485 by Arduino**
-3. Click **Install** (latest version)
-4. Wait for installation to complete
-
-**Why ArduinoRS485?** Provides the low-level RS-485 hardware interface needed for Modbus communication with solar charge controllers.
-
-#### 4. Install ArduinoModbus
-
-1. In Library Manager, type: `ArduinoModbus`
-2. Find **ArduinoModbus by Arduino**
-3. Click **Install** (latest version)
-4. Wait for installation to complete
-
-**Why ArduinoModbus?** Implements the Modbus RTU protocol for reading solar charge controller data (battery voltage, charging current, etc.).
-
-#### 5. Install TankAlarm-112025-Common (Custom Library)
-
-TankAlarm uses a shared custom library included in this repository. Your sketches include it with:
-
-```cpp
-#include <TankAlarm_Common.h>
-```
-
-**Recommended: Install from ZIP**
-
-1. Download `TankAlarm-112025-Common.zip` from the repository root
-2. In Arduino IDE, go to **Sketch → Include Library → Add .ZIP Library...**
-3. Select `TankAlarm-112025-Common.zip`
-4. Restart Arduino IDE (recommended)
-
-**Alternative: Install from Folder**
-
-Copy the entire `TankAlarm-112025-Common/` folder to:
-
-- Windows: `%USERPROFILE%\Documents\Arduino\libraries\`
-- macOS: `~/Documents/Arduino/libraries/`
-- Linux: `~/Arduino/libraries/`
-
-#### 6. Verify Built-In Libraries
-
-These come with the Arduino Mbed OS core:
-
-- **LittleFS**: Flash file system for configuration storage
-- **Wire**: I2C protocol implementation
-- **IWatchdog**: Hardware watchdog for reliability
-
-No installation needed - they're already available!
-
-### Verify All Libraries Installed
-
-1. Go to **Sketch → Include Library**
-2. Confirm you see:
-   - ArduinoJson
-   - ArduinoModbus
-   - ArduinoRS485
-   - Notecard
-   - TankAlarm-112025-Common
-3. Go to **File → Examples**
-4. You should see example sketches for both libraries
-
----
-
-## Step 4: Set Up Blues Notehub
-
-Before uploading firmware, configure your Blues Notehub account:
-
-### Create Notehub Account
-
-1. Visit [notehub.io](https://notehub.io)
-2. Click **Sign Up** (free account available)
-3. Verify your email address
-4. Log in to Notehub
-
-### Create a Product
-
-1. Click **Create Product**
-2. Fill in details:
-   - **Product Name**: `TankAlarm Fleet`
-   - **Description**: `Tank and pump monitoring system`
-   - **Product Type**: `Device Fleet`
-3. Click **Create**
-4. **Note the Product UID** (format: `com.company.product:project`)
-
-Example Product UID: `com.senax.tankalarm:production`
-
-### Create Fleets
-
-Fleets organize devices for routing:
-
-1. In your product, go to **Fleets** tab
-2. Create **three fleets**:
-
-**Fleet 1: Clients**
-- Name: `tankalarm-clients`
-- Description: `Field monitoring devices`
-
-**Fleet 2: Server**
-- Name: `tankalarm-server`  
-- Description: `Central data aggregation server`
-
-**Fleet 3: Viewer**
-- Name: `tankalarm-viewer`
-- Description: `Read-only kiosk display devices`
-
-### Provision Your Notecard
-
-Your Blues Notecard needs to be associated with your product:
-
-1. Connect Notecard to computer via USB (if using Notecarrier)
-2. Visit [notehub.io](https://notehub.io)
-3. Go to **Devices → Claim Device**
-4. Follow the provisioning wizard
-5. Assign device to `tankalarm-clients` fleet
-
-**Alternative**: Notecards can self-provision on first connection if Product UID is set in firmware.
-
----
-
-## Step 5: Configure and Upload Firmware
-
-### Open the Client Sketch
-
-1. Download this repository (or clone via Git)
-2. Navigate to `TankAlarm-112025-Client-BluesOpta/`
-3. Double-click `TankAlarm-112025-Client-BluesOpta.ino`
-4. Arduino IDE opens with all project files loaded
-
-### Update Product UID
-
-Before compiling, configure your Product UID so the client can communicate with the server via Notehub. You have two options:
-
-**Option A: Create `ClientConfig.h`** (recommended):
-
-1. In the `TankAlarm-112025-Client-BluesOpta/` folder, copy `ClientConfig.h.example` to `ClientConfig.h`
-2. Open `ClientConfig.h` and set your Product UID:
-   ```cpp
-   #define DEFAULT_PRODUCT_UID "com.your-company.your-product:your-project"
    ```
-3. Save the file (Ctrl+S)
-
-**Option B: Push config from server** (no recompile needed):
-
-1. Flash the client with defaults (Product UID left empty)
-2. On the server dashboard, go to the **Config Generator** page
-3. The Product UID is auto-filled from server settings
-4. Generate and push the config to your client
-
-> ⚠️ **Critical**: The Product UID must be **exactly the same** on the client and server devices. If they don't match, the client will not be able to send telemetry to the server, and the server won't be able to push configuration updates to the client.
->
-> **Tip**: You can verify the server's Product UID in the web dashboard under **Server Settings** → **Blues Notehub**. When using the **Config Generator** page on the server, the Product UID is automatically filled in from the server settings to ensure consistency.
-
-> 📂 **Git Note**: `ClientConfig.h` is listed in `.gitignore` — your credentials stay out of version control. Only the `.example` template is committed.
-
-### Select Board and Port
-
-1. Connect Arduino Opta via USB-C cable
-2. Go to **Tools → Board → Arduino Mbed OS Opta Boards → Arduino Opta**
-3. Go to **Tools → Port**
-4. Select the port showing `Arduino Opta` (e.g., COM3, /dev/ttyACM0)
-
-### Verify/Compile Firmware
-
-Test compilation before uploading:
-
-1. Click the **Verify** button (✓ checkmark icon)
-2. Wait for compilation (first compile takes 2-3 minutes)
-3. Check bottom console for results
-
-**Expected Output:**
-```
-Sketch uses 487320 bytes (62%) of program storage space. Maximum is 786432 bytes.
-Global variables use 143256 bytes (27%) of dynamic memory.
-Done compiling
-```
-
-**Memory Usage Guidelines:**
-- **Flash**: 60-80% is normal (Opta has 2MB)
-- **RAM**: 30-50% is typical (Opta has 1MB)
-- **Warning**: If >90%, optimize code or reduce features
-
-### Upload to Arduino Opta
-
-1. Ensure Opta is connected via USB
-2. Click the **Upload** button (→ right arrow icon)
-3. Watch the progress bar
-4. First upload takes longer (~1-2 minutes)
-5. Success message: `Upload complete`
-
-**Upload Process:**
-1. Compiles firmware
-2. Generates binary file
-3. Resets Arduino Opta
-4. Uploads via bootloader
-5. Restarts with new firmware
-
----
-
-## Step 6: Verify Operation
-
-### Open Serial Monitor
-
-1. Go to **Tools → Serial Monitor** (or press Ctrl+Shift+M)
-2. Set baud rate to **115200** (dropdown at bottom)
-3. Press **Reset** button on Arduino Opta
-4. Watch for startup messages
-
-### Expected Serial Output
-
-```
-TankAlarm 112025 Client - Blues Opta v1.1.2 (Feb 20 2026)
-Initializing...
-LittleFS initialized (524288 bytes free)
-Loading configuration from /client_config.json
-Configuration loaded successfully
-Notecard initialization...
-Notecard UID: dev:864475044123456
-Product UID: com.senax.tankalarm:production
-Assigned to fleet: tankalarm-clients
-Hardware: Arduino Opta + Ext A0602 (10 analog channels)
-Configured tanks: 3
-  Tank A - Primary Tank (analog pin 0)
-  Tank B - Secondary Tank (analog pin 1)  
-  Tank C - Reserve Tank (analog pin 2)
-Sample interval: 1800 seconds (30 minutes)
-Starting main loop...
-```
-
-### Initial Configuration
-
-On first boot, default configuration is created:
-
-```json
-{
-  "site": "Site 1",
-  "deviceLabel": "Client-01",
-  "serverFleet": "tankalarm-server",
-  "sampleSeconds": 1800,
-  "tanks": [
-    {
-      "id": "A",
-      "name": "Tank A",
-      "number": 1,
-      "sensor": "analog",
-      "primaryPin": 0,
-      "heightInches": 120.0,
-      "highAlarm": 100.0,
-      "lowAlarm": 20.0,
-      "reportThreshold": 0
-    }
-  ]
-}
-```
-
-**Configuration is stored in LittleFS** - survives reboots and power loss.
-
-### Monitor First Telemetry
-
-Watch serial monitor for first data transmission:
-
-```
-[12:30:45] Reading sensors...
-  Tank A: 87.3 inches (72.8%)
-  Tank B: 45.1 inches (37.6%)
-  Tank C: 112.5 inches (93.8%)
-[12:30:46] Sending telemetry to telemetry.qo
-[12:30:48] Telemetry sent successfully
-Next sample in 1800 seconds
-```
-
-> **Note:** Telemetry is sent via `telemetry.qo` (outbound queue). Notehub Routes
-> handle delivery to the server device. See
-> [NOTEHUB_ROUTES_SETUP.md](NOTEHUB_ROUTES_SETUP.md) for Route configuration.
-
----
-
-## Step 7: Configure via Server
-
-Once the server is running, configure clients remotely:
-
-### Access Server Dashboard
-
-1. Find server IP address from server's serial output or router
-2. Open web browser
-3. Navigate to `http://<server-ip>/`
-
-### Update Client Configuration
-
-1. Scroll to **"Update Client Config"** section
-2. Select your client from dropdown (auto-populated from telemetry)
-3. Update settings:
-   - Site name and device label
-   - Sample interval (seconds)
-   - Level change threshold (inches for event-based reporting)
-   - Tank configurations (up to 8 tanks)
-4. Click **"Send Config to Client"**
-5. Configuration pushed via Notehub
-6. Client applies and saves config automatically
-
-### Configuration Options
-
-| Setting | Purpose | Typical Value |
-|---------|---------|---------------|
-| **Site Name** | Location identifier | "North Tank Farm" |
-| **Device Label** | Short device name | "Tank-01" |
-| **Server Fleet** | Target for data | "tankalarm-server" |
-| **Product UID** | Fleet-wide identifier | Set in TankAlarm_Config.h |
-| **Sample Interval** | Seconds between readings | 1800 (30 min) |
-| **Report Time** | Daily report hour & minute | 05:00 (5 AM) |
-| **Daily Email** | Report recipient | admin@company.com |
-| **Power Source** | Power configuration | grid / solar / solar_mppt |
-
-### Sensor Configuration
-
-Each sensor (up to 8 on Analog Expansion) supports multiple monitor types:
-
-#### Monitor Types
-- **Tank Level** - Liquid level monitoring in tanks
-- **Gas Pressure** - Propane/natural gas pressure monitoring
-- **RPM Sensor** - Engine speed monitoring via Hall effect sensor
-
-#### Sensor Types
-- **Digital (Float Switch)** - Simple on/off switch
-  - Modes: Normally-Open (NO) or Normally-Closed (NC)
-  - Use Opta digital inputs (I1-I8)
-- **Analog (0-10V)** - Voltage-based sensors
-  - Use Opta analog inputs (A0-A7) or Expansion channels
-- **4-20mA Current Loop** - Industrial sensors (most common)
-  - Requires Analog Expansion (CH0-CH7)
-  - Two modes: Pressure (bottom-mount) or Ultrasonic (top-mount)
-- **Hall Effect RPM** - Engine speed detection
-  - Pulses per revolution: 1-255
-
-#### Per-Sensor Settings
-- **Tank/Engine Number**: Numeric identifier (1-8)
-- **Name**: Descriptive label ("Main Diesel Tank")
-- **Contents**: Tank contents type (Diesel, Water, Propane)
-- **Pin/Channel**: Hardware connection point
-- **Max Height/Pressure/RPM**: Full-scale measurement value
-- **Level Change Threshold**: Inches change for event reporting (tank sensors only)
-
-#### Alarm Configuration (Optional)
-Each sensor can have independent alarms:
-- **High Alarm**: Upper threshold (inches/PSI/RPM)
-- **Low Alarm**: Lower threshold (inches/PSI/RPM)
-- **Digital Trigger**: "Activated" or "Not Activated" state
-
-#### Relay Control (Optional)
-Trigger relay outputs on alarm conditions:
-- **Target Client UID**: Remote client with relay outputs
-- **Trigger On**: Any/High/Low alarm
-- **Relay Mode**: Momentary / Until Clear / Manual Reset
-- **Relay Outputs**: Select R1-R4 outputs to activate
-
-#### SMS Alerts (Optional)
-Send text messages on alarm conditions:
-- **Phone Numbers**: Comma-separated list (+15551234567)
-- **Trigger On**: Any/High/Low alarm
-- **Custom Message**: Optional alert text
-
-### Physical Input Configuration
-
-Configure physical buttons for manual control:
-- **Clear All Relays**: Button to reset all active relay alarms
-- **Pin Number**: Hardware input pin (0-99)
-- **Input Mode**: Active LOW (pullup) or Active HIGH
-- **Action**: clear_relays / none (future actions coming)
-
-💡 **Example Use Case:** Emergency stop button to clear all relay-activated alarms across the fleet
-
----
-
-## Troubleshooting
-
-### Compilation Errors
-
-#### Error: `ArduinoJson.h: No such file or directory`
-
-**Cause**: ArduinoJson library not installed
-
-**Solution:**
-1. Open **Tools → Manage Libraries**
-2. Search `ArduinoJson`
-3. Install version 7.0.0 or later
-4. Retry compilation
-
-#### Error: `Notecard.h: No such file or directory`
-
-**Cause**: Blues Notecard library missing
-
-**Solution:**
-1. Open **Tools → Manage Libraries**
-2. Search `Notecard`
-3. Install **Blues Wireless Notecard**
-4. Restart Arduino IDE
-5. Retry compilation
-
-#### Error: `LittleFS.h: No such file or directory`
-
-**Cause**: Arduino Mbed OS Opta Boards not installed
-
-**Solution:**
-1. Go to **Tools → Board → Boards Manager**
-2. Search `Arduino Mbed OS Opta Boards`
-3. Install the core package
-4. Restart Arduino IDE
-5. Select **Tools → Board → Arduino Opta**
-6. Retry compilation
-
-#### Error: `Sketch too big`
-
-**Cause**: Wrong board selected or optimization issue
-
-**Solution:**
-1. Verify board: **Tools → Board → Arduino Opta**
-2. Check compilation settings
-3. Ensure no debug flags enabled
-4. Arduino Opta has 2MB flash - sketch should fit
-
-### Upload Errors
-
-#### Error: `Port not found`
-
-**Causes & Solutions:**
-
-1. **Cable not connected**: Plug USB-C cable firmly into both ends
-2. **Charge-only cable**: Use data-capable USB cable
-3. **Driver issue (Windows)**: Install CH340 drivers if needed
-4. **Permission (Linux)**: Add user to `dialout` group:
-   ```bash
-   sudo usermod -a -G dialout $USER
-   # Log out and back in
+   Tank Alarm Client 112025 v2.3.1 (Dec 20 2026)
+     OTA: MCUboot ENABLED
+   Mbed OS LittleFileSystem initialized (QSPI partition 4)
+   Config active: site="Opta Tank Site" monitors=1 ...
+   A0602: managed at 0xB (device index 0)
+   Product UID: com.your-company.your-name:tankalarm
+   Device UID: dev:864475044123456
+   Client setup complete
    ```
 
-#### Error: `Upload timeout`
+4. In Notehub, wait until the device appears (the first connection can take several minutes) and move it into the fleet `tankalarm-clients`: **Devices**, select it, **Move**. The routes must be in place: [Notehub Routes Setup Guide](NOTEHUB_ROUTES_SETUP.md).
 
-**Solution:**
-1. Press and hold **Reset** button on Opta
-2. Click **Upload** in Arduino IDE
-3. Release **Reset** when "Uploading..." appears
-4. Bootloader activates and accepts upload
-
-#### Error: `Verification failed`
-
-**Cause**: Corrupted upload or interference
-
-**Solution:**
-1. Try a different USB cable
-2. Connect directly to computer (not via hub)
-3. Close other programs using serial ports
-4. Retry upload
-
-### Runtime Errors
-
-#### Serial Output: `LittleFS init failed; halting`
-
-**Cause**: Internal flash corruption or unformatted
-
-**Solution:**
-1. Re-upload firmware (formatting occurs automatically)
-2. If persistent:
-   ```cpp
-   // Add to setup() before LittleFS.begin():
-   LittleFS.format();
-   ```
-3. Upload, let it format, then remove format line
-4. Upload again with normal code
-
-#### Serial Output: `Failed to initialize Notecard`
-
-**Causes & Solutions:**
-
-1. **Notecard not seated**: Firmly press Blues module into socket
-2. **I2C connection**: Check SDA/SCL pins
-3. **Wrong I2C address**: Default is 0x17 (check code)
-4. **Notecard firmware**: Update via Blues CLI if old version
-
-**Verification Command:**
-```cpp
-{"req":"card.version"}
-```
-
-Expected response shows firmware version.
-
-#### No Serial Output
-
-**Causes & Solutions:**
-
-1. **Wrong baud rate**: Set to **115200** in Serial Monitor
-2. **Wrong port selected**: Re-select port in **Tools → Port**
-3. **Upload failed**: Try uploading again
-4. **USB cable**: Try different cable or port
-5. **Press Reset**: Click reset button to restart
-
-#### Configuration Not Loading
-
-**Symptoms**: Default config persists after server update
-
-**Causes:**
-1. **Wrong device UID**: Verify UID matches in server dropdown
-2. **Fleet mismatch**: Check `serverFleet` matches actual fleet name
-3. **Notehub sync delay**: Wait 1-2 minutes for propagation
-4. **Notecard offline**: Check cellular connection
-
-**Verification:**
-Check server's serial console for "Config sent via command.qo" message.
-A Notehub Route relays this to the target client (see [NOTEHUB_ROUTES_SETUP.md](NOTEHUB_ROUTES_SETUP.md)).
-
-### Cellular Connectivity
-
-#### Notecard Won't Connect
-
-**Debug Steps:**
-
-1. **Check SIM activation**:
-   - Log in to Notehub
-   - Verify Notecard shows "Active" status
-   - Check data usage isn't exhausted
-
-2. **Check signal strength**:
-   ```cpp
-   {"req":"card.wireless"}
-   ```
-   Response includes `rssi` (signal strength):
-   - `-70 to -85 dBm`: Good signal
-   - `-86 to -100 dBm`: Weak signal
-   - `-101 to -113 dBm`: Very weak (connectivity issues likely)
-
-3. **Force reconnect**:
-   ```cpp
-   {"req":"card.restart"}
-   ```
-
-4. **Check antenna**: Ensure cellular antenna is attached to Notecard
-
-#### Slow Data Sync
-
-**Causes:**
-- Weak cellular signal
-- High network latency
-- Notecard in power-saving mode
-
-**Solutions:**
-1. Relocate device for better signal
-2. Use continuous mode (faster but more power):
-   ```cpp
-   {"req":"hub.set", "mode":"continuous"}
-   ```
-3. Check network congestion in area
+The Client sends a report right after its start. The Server then lists it in the **Client Console** under **New Sites (Unconfigured)**. A Server with firmware v2.3.1 or older lists it under **Active Sites** instead, as "Opta Tank Site" with the sensor "Primary Tank".
 
 ---
 
-## Advanced Configuration
+## 4. Configure It From the Dashboard
 
-### Custom Sensor Types
+**Client Console → New Sites (Unconfigured) → Configure** opens the configuration page for the new Client. (Firmware v2.3.1 or older: **Active Sites**, "Opta Tank Site", **Manage Site**, **Edit Config**.) For a Client that already has a configuration, press **Edit Config** on the dashboard or on its site page. **Load from Cloud** opens the configuration that the Server holds for a Client. **Download JSON** saves it as a file, and **Import JSON** reads one. A file from another Client brings that Client's Device UID with it: enter the right one before you save.
 
-The client supports multiple sensor types:
+**Save Configuration to Device** stores it on the Server and sends it. The Client picks it up within 10 minutes on grid power, or within two hours on solar, and confirms it. The **Transmission Log** then shows it as *applied*, and the configuration page says so when you load the Client. (Up to v2.3.1 look for "Config ACK received" on the **Serial Monitor** page.) If the Client has not answered, the Server tries again every hour, five times in all, and then gives up. **Request Client Sync** asks a Client with a weak signal to look for new notes.
 
-#### Analog Voltage (0-10V)
+### The Device
 
-```json
-{
-  "sensor": "analog",
-  "primaryPin": 0,
-  "heightInches": 120.0
-}
-```
+| Field | Meaning |
+|-------|---------|
+| Product UID | Filled in from the Server's settings |
+| Device UID | The Notecard's `dev:...` |
+| Site Name | Clients with the same site name are shown together on the dashboard |
+| Device Label | The Client's own name |
+| Client Fleet, Server Fleet | Kept for reference. Fleets are assigned in Notehub, not by the firmware |
+| Sample Minutes | Minutes between readings, 1 to 1092. Default 30 |
+| Daily Report Contacts | Who gets the daily email. This is the same list as on the **Contacts** page |
+| Client Data Send Time | How long before the daily email the Client sends its daily report. Default two hours, so that slow Clients arrive in time |
 
-Linear scaling from 0V (empty) to 10V (full).
+### Power
 
-#### Current Loop (4-20mA)
+| Field | Meaning |
+|-------|---------|
+| Power Source | **Grid AC**, **Solar (Passive Charger)**, **Solar + Non-Monitored MPPT**, or **Solar + Modbus MPPT (RS-485)** for a SunSaver MPPT that the Client reads |
+| Battery | Chemistry. It sets the voltage limits. **None** for grid power without a battery |
+| Battery Pack Voltage | 12V. 24V is experimental |
+| Battery Capacity, Battery Model | From the label. The Server uses the capacity to judge the battery against the panel and the site's use. Leave it empty if you do not know it |
+| Voltage Monitor | **RS485 (SunSaver Modbus)**, **Voltage Divider** or **None**. Do not use the divider with v2.3.1: it reads far too low, and the Client would go to sleep on a healthy battery |
+| Solar Panel | Watts, Vmp, Imp, Voc, Isc and number of panels, from the label. The Server uses them to judge each day's yield |
+| Solar-Only settings | For a site with a panel and no battery. They need the voltage divider, so they are of no use with v2.3.1 |
 
-```json
-{
-  "sensor": "current_loop",
-  "primaryPin": 4,
-  "loopChannel": 0,
-  "heightInches": 144.0
-}
-```
+### Each Sensor
 
-Requires Opta Ext A0602 configured for current input.
+Press **+ Add Sensor**. A Client takes up to 8.
 
-#### Float Switch (Digital)
+| Field | Meaning |
+|-------|---------|
+| Monitor Type | **Tank Level** (inches), **Gas Pressure** (PSI) or **RPM Sensor** |
+| Display Number | Optional. The number shown on the dashboard and in messages |
+| Name, Contents | For example `North Tank`, `Diesel` |
+| Sensor Type | **Current Loop(4-20mA)**, **Analog Input(0-10V)**, **Digital Input(Float Switch)** or **Hall Effect RPM**. The last two are not read by v2.3.1 |
+| Pin / Channel | **A0602 Ch1** to **Ch6** (terminals I1 to I6 on the A0602) for 4-20mA, **Opta I1** to **I8** for the others |
+| 4-20mA Sensor Type | **Pressure**, mounted at the bottom of the tank, or **Ultrasonic**, mounted at the top |
+| Sensor Range | The range from the sensor's label that 4-20mA stands for, for example 0 to 5 PSI. Units: PSI, bar, m, ft, in, cm. For a pressure sensor, m, ft, in and cm mean a height of water, as level probes are marked. Firmware up to v2.3.1 takes some units wrongly: [what to enter there](SENSOR_CALIBRATION_GUIDE.md#3-get-the-settings-right-first) |
+| Sensor Mount Height (in) | **Pressure:** height of the sensor above the tank's bottom. **Ultrasonic:** distance from the sensor to the tank's bottom |
+| Fluid Type | Sets the specific gravity, with which pressure becomes a level. **Custom** lets you enter it |
+| Sensor Voltage Range | For 0-10V sensors, for example 1-5V |
+| Sensor Loop Power | Must match the wiring: [three ways to power the loop](WIRING_DIAGRAM.md#3-4-20ma-sensors-on-the-a0602) |
+| Sensor Min Supply Voltage | From the sensor's data sheet. The Client uses it to flag readings that may be cut off because the sensor gets too little voltage |
+| Warmup Delay | Time from switching the loop on to the first reading. Default 3000 ms |
+| Sample Settling Delay | Time between the readings that are averaged. Default 300 ms |
+| Stuck Sensor Detection | Reports a sensor that gives exactly the same value 10 times in a row. **Switch it off for a float switch**, and wherever a steady value is normal |
+| Calibration Learning | Lets the Server correct the level from your dipstick readings: [Sensor Calibration Guide](SENSOR_CALIBRATION_GUIDE.md) |
+| Report on Change | Sends a report whenever the reading has moved by this much, in the sensor's unit. 0 switches it off, which saves data and battery |
 
-```json
-{
-  "sensor": "float",
-  "primaryPin": 0,
-  "secondaryPin": 1
-}
-```
+**+ Add Alarm** sets a **High Alarm** and a **Low Alarm** in the sensor's unit (default 100 and 20). Untick the one you do not need. **SMS Alerts** decides whether the alarm also goes out as a text message. Who gets it is set on the **Contacts** page.
 
-Two-level monitoring (high/low switches).
+**+ Add Relay Control** describes which relays of which Client an alarm switches. Read the [Relay Control Guide](RELAY_CONTROL_GUIDE.md) first: the relays do not switch in v2.3.1.
 
-### Adjusting Sample Intervals
+**+ Add Input** describes a push button that clears all relay alarms. It is not read by v2.3.1.
 
-**Via Server (Recommended):**
-- Update in web interface
-- Change takes effect on next sync
+> ℹ️ **When you switch something off** (untick an alarm, remove the relay section, empty the Contents field), check the result. Firmware up to v2.3.1 keeps the old value, because the page leaves the field out and the Client only changes what it is sent. To get rid of an old alarm limit, set it to a value that can never be reached.
 
-**Via Serial Console:**
-```cpp
-// Query current config (delivered by Notehub Route)
-{"req":"note.get", "file":"config.qi"}
-
-// Direct config edit (advanced)
-// Edit /client_config.json via LittleFS
-```
-
-**Recommended Intervals:**
-- **Slow-changing tanks**: 3600s (1 hour)
-- **Normal monitoring**: 1800s (30 minutes)  
-- **Critical/fast-changing**: 600s (10 minutes)
-- **Alarm mode**: 300s (5 minutes)
-
-### Enabling Event-Based Reporting
-
-Set a per-sensor `reportThreshold` to trigger reports on significant changes, in that sensor's own unit (inches, PSI, RPM, GPM):
-
-```json
-{
-  "sensors": [
-    { "id": "A", "reportThreshold": 6 }
-  ]
-}
-```
-
-Sends telemetry immediately if that sensor's reading changes by 6+ units (e.g. 6 inches) since the last report. `0` disables change-based telemetry for the sensor.
-
-**Benefits:**
-- Faster alarm response
-- Detect leaks/fills quickly
-- Reduce routine transmissions (saves data)
-
-**Considerations:**
-- Increases cellular usage during fills
-- May trigger on sensor noise (set threshold appropriately)
-
-### Watchdog Timer
-
-The client uses hardware watchdog for reliability:
-
-```cpp
-#define WATCHDOG_TIMEOUT_SECONDS 600  // 10 minutes
-```
-
-If main loop hangs, Opta automatically resets.
-
-**Adjusting Timeout:**
-- Increase for slow operations
-- Decrease for faster recovery
-- Minimum: 60 seconds
-- Maximum: 3600 seconds (1 hour)
+> ℹ️ **When you add a sensor to a Client that already runs**, give it both a high and a low alarm limit. Up to v2.3.1 a limit you leave out counts as 0 on a sensor that is added later.
 
 ---
 
-## Field Deployment
+## 5. What the Client Does by Itself
 
-### Installation Checklist
+| | |
+|---|---|
+| **Reads the sensors** | Every *Sample Minutes*. The average of 5 readings counts for a 4-20mA sensor |
+| **Raises an alarm** | After 3 readings in a row past the limit. It ends when the reading is back by 2 units (the hysteresis) for 3 readings. At most 10 alarms per hour per sensor, at least 5 minutes apart |
+| **Reports a sensor fault** | Below 3.6mA or above 21mA, or after 5 failed readings. Faults are shown on the dashboard. They send no text or email |
+| **Sends a report** | At its start, after a new configuration, on an alarm, on *Report on Change*, when you press **Update** on the dashboard, and once a day |
+| **Keeps notes when offline** | They wait in the Notecard and on the Client's flash, and go out when the connection is back |
+| **Tells of a power loss** | Its modem sends a last note when the 12V supply goes, on a small capacitor, and another when the supply is back. The Server makes an email of it once [Route #6](NOTEHUB_ROUTES_SETUP.md#step-8-create-route-6--powertoserverrelay-optional) is set up. Firmware after v2.3.1 |
+| **Frees a stuck modem** | After 3 hours without contact with Notehub (longer on a low battery) it asks the modem to connect, and after 24 hours it restarts the modem. Firmware after v2.3.1 |
+| **Looks for firmware** | Every 10 minutes on grid power, every hour on solar. See the [Firmware Update Guide](FIRMWARE_UPDATE_GUIDE.md) |
+| **Restarts itself** | If the program hangs for 30 seconds (watchdog) |
 
-- [ ] **Power**: 12-24V DC supply connected and tested
-- [ ] **Sensors**: Analog sensors wired and calibrated
-- [ ] **Antenna**: Cellular antenna attached to Notecard
-- [ ] **Notecard**: Activated in Notehub and assigned to fleet
-- [ ] **Configuration**: Updated via server dashboard
-- [ ] **Testing**: Verified telemetry reaching server
-- [ ] **Enclosure**: Weatherproof if outdoor installation
-- [ ] **Grounding**: Proper electrical grounding for safety
-- [ ] **Documentation**: Location and tank IDs recorded
+### On a Battery
 
-### Wiring Guidelines
+A solar Client that knows its battery voltage saves power as the battery goes down (values for a 12V battery, doubled for a 24V one):
 
-**Power:**
-- Use 18-22 AWG wire for 12-24V DC
-- Polarity: Red (+), Black (-)
-- Fuse: 2A recommended
-- Wire runs: <50 feet for 22 AWG
+| State | Below | Back at | What changes |
+|-------|-------|---------|--------------|
+| ECO | 12.0V | 12.4V | Samples half as often |
+| LOW POWER | 11.8V | 12.3V | Samples a quarter as often. Relays stay as they are |
+| HIBERNATE | 11.5V | 12.2V | No readings. Relays off. Takes no new configuration and no command. It wakes by itself when the battery recovers |
 
-**Sensors:**
-- Shield analog signal wires if runs >10 feet
-- Twisted pair for differential signals
-- Avoid routing near high voltage wires
-- Use DIN rail mounting for industrial environments
+Firmware after v2.3.1 also makes the Notecard connect less often in these states: every 4 hours in ECO, every 12 hours below that. In v2.3.1 the Notecard still connects every hour, but the Client reads new configurations only every 4 or 12 hours.
 
-**Grounding:**
-- Connect Opta ground to earth ground
-- Use star grounding topology
-- Isolate digital and analog grounds
+### The USER Button
 
-### Environmental Considerations
-
-**Operating Conditions:**
-- Temperature: -20°C to +50°C
-- Humidity: 10-90% RH (non-condensing)
-- Altitude: Up to 2000m
-
-**Protection:**
-- IP20 enclosure minimum
-- IP65 for outdoor/dusty environments
-- Avoid direct sunlight on Opta
-- Ventilation for heat dissipation
+Pressing the **USER** button on the Opta makes the Notecard connect at once. On a solar Client in its normal state it then stays connected for 30 minutes. In v2.3.1 the Client still reads new configurations at its usual times, so a change you send from the office can take up to an hour. A restart (the RESET button) makes it report at once.
 
 ---
 
-## Resources and Going Further
+## 6. Install It at the Site
 
-### Hardware Documentation
+### Before You Leave
 
-- [Arduino Opta Datasheet](https://docs.arduino.cc/resources/datasheets/ABX00064-datasheet.pdf)
-- [Arduino Opta Getting Started](https://docs.arduino.cc/tutorials/opta/getting-started)
-- [Opta Ext A0602 Guide](https://docs.arduino.cc/hardware/opta-ext)
-- [Blues Notecard Datasheet](https://dev.blues.io/datasheets/notecard-datasheet/)
-- [Blues for Opta Guide](https://dev.blues.io/hardware/opta-notecarrier/)
+- [ ] The Client shows the right readings on the bench, compared with a loop meter
+- [ ] An alarm arrives by text and email ([how to test it](QUICK_START_GUIDE.md#step-6-check-the-whole-path))
+- [ ] Its configuration is saved as a file (**Download JSON**)
+- [ ] It runs the signed firmware, and Notehub shows its version
+- [ ] You have cellular coverage at the site (check with a phone on the same network)
 
-### Software Documentation
+### Mounting
 
-- [ArduinoJson Guide](https://arduinojson.org/v7/doc/)
-- [Blues Notecard API](https://dev.blues.io/api-reference/notecard-api/introduction/)
-- [Arduino Mbed OS API](https://os.mbed.com/docs/mbed-os/v6.16/apis/index.html)
-- [LittleFS Documentation](https://github.com/littlefs-project/littlefs)
+- [ ] Enclosure closed and weatherproof, in the shade, cable glands tight
+- [ ] Antennas outside a metal enclosure, upright, away from each other and from metal
+- [ ] Supply fused with 2A close to the battery or power supply
+- [ ] Sensor cable shielded for runs over 10 ft, the shield earthed at **one** end, away from mains cables
+- [ ] Strain relief on every cable
 
-### Project Documentation
+Work near fuel tanks follows the rules for hazardous areas. Neither the Opta nor the A0602 is approved for use in one. Mount the enclosure outside it, and choose sensors and barriers that are approved for the tank.
 
-- [TankAlarm Server Installation](../../TankAlarm-112025-Server-BluesOpta/INSTALLATION.md)
-- [Fleet Setup Guide](../../TankAlarm-112025-Server-BluesOpta/FLEET_SETUP.md)
-- [Firmware Update Guide](../FIRMWARE_UPDATE_GUIDE.md)
+### Check on Site
+
+1. Switch on and wait for the Client's report on the dashboard (use a phone or call the office).
+2. Compare the level with a dipstick. Enter the measurement on the **Calibration** page if they differ.
+3. In Notehub, open the Client under **Devices** and look at **Signal Strength (Bars)**. With one bar or none, move the antennas before you leave. The dashboard is no help here: it shows a weak signal only, and only after the next daily report.
+4. On a solar site, check the battery voltage and the panel's data on the dashboard after the first sunny hour.
+5. Write down the tank, the sensor's serial number and range, the mount height and the device UID.
+
+---
+
+## 7. Troubleshooting
+
+### Building and Uploading
+
+| Message | Cause |
+|---------|-------|
+| `ArduinoJson.h`, `Notecard.h`, `ArduinoRS485.h`, `ArduinoModbus.h`, `OptaBlue.h` or `TankAlarm_Common.h`: *No such file or directory* | That library is missing: [list of libraries](QUICK_START_GUIDE.md#step-2-install-the-tools) |
+| An `#error` about MCUboot | The build flag is missing: [build command](FIRMWARE_UPDATE_GUIDE.md#part-3-build-it-yourself) |
+| The port is not there | A USB cable without data lines. On Linux your user must be in the group `dialout` |
+| The upload does not start | Press RESET twice quickly. The Opta then waits for firmware |
+| After the upload only a DFU device appears | The Client only accepts signed firmware now: [see here](FIRMWARE_UPDATE_GUIDE.md#after-a-usb-flash-the-client-only-shows-up-as-a-dfu-device) |
+
+### On the Serial Port
+
+| Line | Meaning |
+|------|---------|
+| `ERROR: QSPI partition 4 not found - board not provisioned for MCUboot layout.` | The Client runs but keeps no settings. Do the [provisioning](CLIENT_MCUBOOT_PROVISIONING_GUIDE.md) |
+| `WARNING: No Product UID configured!` | It cannot connect to Notehub. Build with your Product UID |
+| `Notecard unavailable - entering offline mode` | The Notecard does not answer over I2C: check the side connector and the module's supply. The Client goes on measuring and tries again by itself |
+| `A0602: managed bootstrap FAILED` | The A0602 was not found: side connector, its own supply |
+| `WARNING: CL ch0 possible mA clipping` | The sensor gets too little voltage near the top of its range: use [loop power B or C](WIRING_DIAGRAM.md#3-4-20ma-sensors-on-the-a0602) |
+| `Rate limit: ... suppressed` | The alarm repeated too soon and was not sent again |
+| `Warning: Solar charger initialization failed` | No answer on RS-485: A and B, the MRC-1's supply switch, the slave ID. See [Battery Voltage](WIRING_DIAGRAM.md#5-battery-voltage) |
+
+You can also read a Client's recent messages from the office: **Server Settings → Serial Monitor**, add the Client, **Request Logs**.
+
+### On the Dashboard
+
+| What you see | Look at |
+|--------------|---------|
+| The Client does not appear | Notehub first: is the device there, and does it send `telemetry.qo`? Then Route #1, and whether the Server is paused |
+| The Client does not confirm a new configuration | Route #2, and the time it needs (up to two hours on solar, longer with a low battery) |
+| `0` or a fault for a 4-20mA sensor | Loop open or not powered: polarity, the A0602's supply, the **Sensor Loop Power** setting |
+| Level off by a constant amount | **Sensor Mount Height** |
+| Level off by a percentage | **Sensor Range** or **Fluid Type**, then [calibrate](SENSOR_CALIBRATION_GUIDE.md) |
+| Nothing for more than two days | Supply, antenna, coverage. The Server sends one text when a Client has been silent for 49 hours |
+
+More: [Troubleshooting Guide](TROUBLESHOOTING_GUIDE.md).
+
+---
+
+## Related Documents
+
+- [Wiring Guide](WIRING_DIAGRAM.md)
+- [Client MCUboot Provisioning Guide](CLIENT_MCUBOOT_PROVISIONING_GUIDE.md)
+- [Sensor Calibration Guide](SENSOR_CALIBRATION_GUIDE.md)
 - [Relay Control Guide](RELAY_CONTROL_GUIDE.md)
-- [Migration from 092025](MIGRATION_GUIDE.md)
-
-### Getting Help
-
-**Technical Support:**
-- **Arduino**: [Arduino Forum - Opta](https://forum.arduino.cc/c/hardware/opta/181)
-- **Blues**: [Blues Community Forum](https://community.blues.io)
-- **GitHub**: [Project Issues](https://github.com/SenaxInc/SenaxTankAlarm/issues)
-
-**Useful Commands:**
-
-Check Notecard status:
-```cpp
-{"req":"card.wireless"}
-{"req":"hub.sync.status"}  
-{"req":"card.version"}
-```
-
-Force immediate sync:
-```cpp
-{"req":"hub.sync"}
-```
-
-View configuration (delivered by Notehub Route):
-```cpp
-{"req":"note.get", "file":"config.qi"}
-```
-
----
-
-## Next Steps
-
-After successful installation:
-
-1. **[Install Server](../../TankAlarm-112025-Server-BluesOpta/INSTALLATION.md)** - Set up central aggregation
-2. **[Configure Fleet](../../TankAlarm-112025-Server-BluesOpta/FLEET_SETUP.md)** - Organize devices in Notehub
-3. **[Connect Sensors](SENSOR_CALIBRATION_GUIDE.md)** - Wire and calibrate tank sensors
-4. **[Test Alarms](README.md)** - Verify high/low alerts work
-5. **[Schedule Reports](README.md)** - Set up daily email summaries
-6. **[Deploy to Field](README.md)** - Install at remote sites
-
----
-
-*Installation Guide v1.1 | Last Updated: February 20, 2026*  
-*Compatible with TankAlarm Client Firmware 1.1.2+*
+- [Fleet Setup Guide](FLEET_SETUP_GUIDE.md)
+- [Notecard request reference](https://dev.blues.io/api-reference/notecard-api/introduction/) (Blues)

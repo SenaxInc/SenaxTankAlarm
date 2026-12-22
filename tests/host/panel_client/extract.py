@@ -114,6 +114,9 @@ for line in ['static bool gDfuUpdateAvailable = false;', 'static char gDfuVersio
              'static bool sendOtaReportNote(const char *st, const char *targetV, const char *reason);',
              '#define DEVICE_ROLE TANKALARM_ROLE_CLIENT']:
     assert s.count('\n' + line + '\n') == 1, line
+# ... and what it keeps of the Notecard's intervals, which a failed staging forgets.
+for line in ['static int gNotecardInboundMinutes = 0;', 'static int gNotecardOutboundMinutes = 0;']:
+    assert s.count('\n' + line + '\n') == 1, line
 assert len([line for line in s.split('\n') if line.startswith('  bool solarPowered;')]) == 1, 'solarPowered'
 # The power states as the harness has them are the sketch's.
 enum_at = s.index('\nenum PowerState : uint8_t {\n')
@@ -293,7 +296,8 @@ panel_at = report.index('      appendPanelDayToDaily(doc, reportEpoch);\n')
 sensors_at = report.index('    JsonArray sensors = doc["sensors"].to<JsonArray>();\n')
 assert solar_at < alarms_at < check_at < panel_at < sensors_at, 'the order of the first part'
 for earlier in ['      appendBatteryDataToDaily(doc);\n', '        JsonObject powerObj = doc["power"].to<JsonObject>();\n',
-                '        JsonObject sigObj = doc["sig"].to<JsonObject>();\n', '    doc["p"] = part;',
+                '        JsonObject sigObj = doc["sig"].to<JsonObject>();\n',
+                '        JsonObject linkObj = doc["link"].to<JsonObject>();\n', '    doc["p"] = part;',
                 '    doc["m"] = false;\n']:
     once(report, earlier, 'sendDailyReport()')
     assert report.index(earlier) < check_at, earlier
