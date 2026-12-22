@@ -247,7 +247,7 @@ function answersAt(now) {
     '/api/session/check': () => ({ valid: true }),
     '/api/clients': clients,
     '/api/client': clientConfig,
-    '/api/sensors': () => ({ sensors: SENSORS.map(({ ct, ...s }) => ({ ...s, cn: ct })) }),
+    '/api/sensors': () => ({ sensors: SENSORS.map(({ ct, ...s }) => ({ ...s, cn: ct, ...(s.ma ? { mt: s.u } : {}) })) }),
     '/api/history': history,
     '/api/history/archived': () => ({ archives: [], ftpEnabled: true, manifestStatus: 'ok' }),
     '/api/location': (query) => ({ clientUid: query.get('client'), hasLocation: false }),

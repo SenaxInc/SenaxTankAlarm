@@ -761,7 +761,7 @@ static void addServerSerialLog(const char *message, const char *level, const cha
 
 #include <day_change_writers.inc>  // made by lift_parts.py: the four blocks that send the figure
 #include <day_change_calls.inc>    // made by lift_parts.py: handleDaily()'s call, as dailyEntryFault()
-#include <day_change_times.inc>    // made by lift_parts.py: the statements that give a level its time
+#include <day_change_times.inc>    // made by lift_parts.py: those that give a level or a current its time
 
 }  // namespace server
 
@@ -802,7 +802,9 @@ static SensorRecord &newSensor(const char *uid, uint8_t sensorIndex) {
 // these say what each does with a reading, and run the handlers' own statements for what the
 // figure hangs on: the one that gives the record the time of its level (telemetryValueTime(),
 // alarmValueTime(), dailyValueTime() and unloadValueTime()) and the one of handleDaily() that
-// lets a reading end a fault (dailyEntryFault()), all made by lift_parts.py.
+// lets a reading end a fault (dailyEntryFault()). They run those too that give the record its
+// 4-20 mA current and the current's time (telemetryCurrent(), alarmCurrent(), dailyCurrent()).
+// All are made by lift_parts.py.
 
 // The firmware of a client whose notes carry the time of the reading they bring (v2.2.16 or
 // later), and of one before it
@@ -842,6 +844,7 @@ static void telemetryNote(SensorRecord &rec, const std::string &note, float leve
   rec.sensorFault[0] = '\0';
   const char *fault = doc["fault"] | "";
   if (fault[0] != '\0') hostStrlcpy(rec.sensorFault, fault, sizeof(rec.sensorFault));
+  telemetryCurrent(&rec, doc);
   rec.currentValue = level;
   telemetryValueTime(&rec, doc);
   rec.lastUpdateEpoch = arrival;
@@ -869,6 +872,7 @@ static JsonObject entryOf(const std::string &json) {
 static void dailyEntry(SensorRecord &rec, const std::string &entry, double taken, float level, double reportAfter) {
   if (hostNow < taken + reportAfter) hostNow = taken + reportAfter;
   const JsonObject t = entryOf(entry);
+  dailyCurrent(&rec, t);
   dailyEntryFault(&rec, t);
   rec.currentValue = level;
   dailyValueTime(&rec, t);
@@ -884,6 +888,7 @@ static void daily(SensorRecord &rec, double taken, float level, double reportAft
 // the report's where the entry has none (`at`). Nothing is filed. `entry` is the entry's text.
 static void flaggedDaily(SensorRecord &rec, double at, const char *entry, double reportAfter = 28.0) {
   if (hostNow < at + reportAfter) hostNow = at + reportAfter;
+  dailyCurrent(&rec, entryOf(entry));
   dailyEntryFault(&rec, entryOf(entry));
   rec.lastUpdateEpoch = at;
 }
@@ -896,6 +901,7 @@ static void alarmNoteOf(SensorRecord &rec, const std::string &note, float level,
   rec.sensorFault[0] = '\0';
   const char *fault = doc["fault"] | "";
   if (fault[0] != '\0') hostStrlcpy(rec.sensorFault, fault, sizeof(rec.sensorFault));
+  alarmCurrent(&rec, doc);
   rec.currentValue = level;
   alarmValueTime(&rec, doc);
   rec.lastUpdateEpoch = arrival;
@@ -2101,6 +2107,94 @@ static void theHandlersOwnLines() {
   CHECK_TEXT(text, "{}");
 }
 
+// The 4-20 mA current of a record, and when it was read (sensorMa, sensorMaEpoch). A level that
+// a person has measured is paired with it, and the calibration page says how old it is: that is
+// told by the current's own time, which stays with it while notes come that bring none.
+static void theCurrentAndItsTime() {
+  reset();
+  const double taken = T0 + DAY + 8 * HOUR;
+  hostNow = taken + 2 * HOUR;
+  // Each handler's own statements, on a record of which nothing else may change
+  SensorRecord ones, rec;
+  memset(&ones, 1, sizeof(ones));
+  hostStrlcpy(ones.sensorType, "currentLoop", sizeof(ones.sensorType));
+  memcpy(&rec, &ones, sizeof(rec));
+  auto onlyTheCurrent = [&ones, &rec](float mA, double at) {
+    CHECK(rec.sensorMa == mA);
+    CHECK(rec.sensorMaEpoch == at);
+    rec.sensorMa = ones.sensorMa;
+    rec.sensorMaEpoch = ones.sensorMaEpoch;
+    CHECK(memcmp(&rec, &ones, sizeof(rec)) == 0);
+  };
+  auto currentNote = [](const std::string &rest, const char *fv = CLIENT_FIRMWARE) {
+    return std::string("{\"c\":\"") + CLIENT + "\",\"k\":1,\"fv\":\"" + fv + "\",\"ot\":\"tank\",\"st\":\"currentLoop\"," + rest + "}";
+  };
+  const std::string t = ",\"t\":" + seconds(taken);
+
+  // handleTelemetry()
+  telemetryCurrent(&rec, noteOf(currentNote("\"ma\":11.25" + t)));
+  onlyTheCurrent(11.25f, taken);
+  telemetryCurrent(&rec, noteOf(currentNote("\"sensorMa\":11.25" + t)));  // as an older client named it
+  onlyTheCurrent(11.25f, taken);
+  telemetryCurrent(&rec, noteOf(currentNote("\"ma\":3.75,\"ru\":1,\"sf\":1" + t)));  // sent again: its own time
+  onlyTheCurrent(3.75f, taken);
+  telemetryCurrent(&rec, noteOf(currentNote("\"ma\":11.25")));
+  onlyTheCurrent(11.25f, 0.0);
+  telemetryCurrent(&rec, noteOf(currentNote("\"ma\":11.25,\"r\":\"ondemand\"" + t)));
+  onlyTheCurrent(11.25f, taken);
+  telemetryCurrent(&rec, noteOf(currentNote("\"ma\":11.25,\"r\":\"ondemand\"" + t, OLDER_FIRMWARE)));
+  onlyTheCurrent(11.25f, 0.0);
+  // No current in the note: a fault's time is the note's own, and a level's is no current's.
+  telemetryCurrent(&rec, noteOf(currentNote("\"fault\":\"read_fail\",\"ma_raw\":0.02,\"ru\":1" + t)));
+  onlyTheCurrent(ones.sensorMa, ones.sensorMaEpoch);
+  telemetryCurrent(&rec, noteOf(levelNote(taken, 33.5f)));
+  onlyTheCurrent(ones.sensorMa, ones.sensorMaEpoch);
+
+  // handleAlarm(): a crossing dates its current, a clear and an older client's alarm do not.
+  alarmCurrent(&rec, noteOf(currentNote("\"y\":\"high\",\"ma\":18.5" + t)));
+  onlyTheCurrent(18.5f, taken);
+  alarmCurrent(&rec, noteOf(currentNote("\"y\":\"clear\",\"ma\":17.25" + t)));
+  onlyTheCurrent(17.25f, 0.0);
+  alarmCurrent(&rec, noteOf(currentNote("\"y\":\"high\",\"ma\":18.5" + t, OLDER_FIRMWARE)));
+  onlyTheCurrent(18.5f, 0.0);
+  alarmCurrent(&rec, noteOf(currentNote("\"y\":\"sensor-fault\",\"rd\":0" + t)));
+  onlyTheCurrent(ones.sensorMa, ones.sensorMaEpoch);
+
+  // handleDaily(): the entry's own time, and none without it. A current loop's entry without a
+  // current takes the record's away; another sensor's says nothing about one.
+  dailyCurrent(&rec, entryOf("{\"k\":1,\"ma\":14.75" + t + "}"));
+  onlyTheCurrent(14.75f, taken);
+  dailyCurrent(&rec, entryOf("{\"k\":1,\"sensorMa\":14.75" + t + "}"));
+  onlyTheCurrent(14.75f, taken);
+  dailyCurrent(&rec, entryOf("{\"k\":1,\"ma\":14.75}"));
+  onlyTheCurrent(14.75f, 0.0);
+  dailyCurrent(&rec, entryOf("{\"k\":1,\"ma\":14.75,\"t\":" + seconds(hostNow + 2 * HOUR) + "}"));
+  onlyTheCurrent(14.75f, 0.0);
+  dailyCurrent(&rec, entryOf("{\"k\":1,\"sf\":1" + t + "}"));
+  onlyTheCurrent(0.0f, ones.sensorMaEpoch);
+  hostStrlcpy(ones.sensorType, "analog", sizeof(ones.sensorType));
+  memcpy(&rec, &ones, sizeof(rec));
+  dailyCurrent(&rec, entryOf("{\"k\":1,\"lvl\":33.5" + t + "}"));
+  onlyTheCurrent(ones.sensorMa, ones.sensorMaEpoch);
+
+  // A day of a sensor: a current at eight, then hours of messages without one. The time of the
+  // last message moves on with each, and the calibration page took it for the current's age.
+  reset();
+  SensorRecord &loop = newSensor(CLIENT, 1);
+  hostStrlcpy(loop.sensorType, "currentLoop", sizeof(loop.sensorType));
+  telemetryNote(loop, currentNote("\"ma\":11.25" + t), 56.0f, taken + 35.0, true);
+  faultedTelemetry(loop, taken + 3 * HOUR, "read_fail");
+  CHECK(loop.lastUpdateEpoch == taken + 3 * HOUR && loop.sensorMa == 11.25f && loop.sensorMaEpoch == taken);
+  alarmWithoutAReading(loop, taken + 4 * HOUR, "sensor-fault");
+  CHECK(loop.lastUpdateEpoch > taken + 4 * HOUR && loop.sensorMa == 11.25f && loop.sensorMaEpoch == taken);
+  unloadNote(loop, std::string("{\"c\":\"") + CLIENT + "\",\"k\":1,\"pk\":80,\"em\":10,\"t\":" + seconds(taken + 5 * HOUR) + "}",
+             10.0f, taken + 5 * HOUR + 35.0);
+  CHECK(loop.readingEpoch == taken + 5 * HOUR && loop.sensorMa == 11.25f && loop.sensorMaEpoch == taken);
+  // It reads again: a new current, with its time
+  telemetryNote(loop, currentNote("\"ma\":6.5,\"t\":" + seconds(taken + 6 * HOUR)), 12.0f, taken + 6 * HOUR + 35.0, true);
+  CHECK(loop.sensorMa == 6.5f && loop.sensorMaEpoch == taken + 6 * HOUR);
+}
+
 // A level that no note dates has no figure, whatever the history holds: the card showed one
 // for each of these, counted back from the time at which the note came.
 static void aLevelThatNoNoteDates() {
@@ -2596,6 +2690,7 @@ int main() {
     {"a note that comes late", aNoteThatComesLate},
     {"which note dates its level", whichNoteDatesItsLevel},
     {"the handlers' own lines", theHandlersOwnLines},
+    {"the current and its time", theCurrentAndItsTime},
     {"a level that no note dates", aLevelThatNoNoteDates},
     {"through a restart", throughARestart},
     {"an unload", anUnload},

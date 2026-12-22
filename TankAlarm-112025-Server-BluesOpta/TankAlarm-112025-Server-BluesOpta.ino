@@ -605,6 +605,12 @@ struct SensorRecord {
   // out of reach or sent the value again.
   double readingEpoch;
   float sensorMa;             // Raw 4-20mA sensor reading (0 if not available)
+  // When sensorMa was read, where the note that brought it says so (noteValueEpoch(); a daily
+  // entry's own time), else 0. A later note that brings no current (a fault's, an unload's)
+  // moves lastUpdateEpoch on, and not this: by it the calibration page tells how old the
+  // current is that a measured level is paired with. RAM only: 0 from a start of the server
+  // to the sensor's next current.
+  double sensorMaEpoch;
   float sensorVoltage;        // Raw voltage sensor reading (0 if not available)
   // Fix 13 (v2.0.52): Transient fault string from current-loop sensor reads.
   // Populated by handleTelemetry/handleAlarm when the client sends doc["fault"]
@@ -2159,8 +2165,9 @@ struct HeldOptOut {
 };
 static HeldOptOut gHeldOptOuts[MAX_HELD_OPTOUTS];
 static uint8_t gHeldOptOutCount = 0;
-// The newest contact list a viewer sent while the stored contacts could not be read (the
-// note's body), and the note's time. Applied once the contacts read.
+// The newest contact list from a viewer that could not be applied, because the stored contacts
+// could not be read or memory ran out: the note's body, and the note's time. Tried again once a
+// minute as well.
 static String gHeldViewerContacts;
 static double gHeldViewerContactsEpoch = 0.0;
 
@@ -3256,11 +3263,12 @@ funct)HTML" R"HTML(ion renderPauseBtn(){const btn=pause_els.btn;if(!btn)return;i
 async funct)HTML" R"HTML(ion togglePauseFlow(){const targetPaused=!pause_state.paused;try{const res=await fetch('/api/pause',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({paused:targetPaused})});if(!res.ok){const text=await res.text();throw new Error(text||'Pause toggle failed');}const data=await res.json();pause_state.paused=!!data.paused;renderPauseBtn();showPauseToast(pause_state.paused?'Paused for maintenance':'Resumed');}catch(err){showPauseToast(err.message||'Pause toggle failed',true);}}(async ()=>{function escapeHtml(str){if(!str)return'';const s=str;return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#039;');}
 funct)HTML" R"HTML(ion showToast(message,isError){const toast = document.getElementById('toast');toast.textContent = message;toast.style.background = isError ? '#dc2626':'#0284c7';toast.classList.add('show');clearTimeout(toast._t);toast._t=setTimeout(()=> toast.classList.remove('show'),Math.max(2500,String(message).split(/\s+/).length*300));}
 funct)HTML" R"HTML(ion formatEpoch(epoch){if(!epoch)return '--';const date = new Date(epoch * 1000);if(isNaN(date.getTime()))return '--';return date.toLocaleString(undefined,{year:'numeric',month:'short',day:'numeric',hour:'numeric',minute:'2-digit'});}
-funct)HTML" R"HTML(ion formatLevel(value,unit){if(typeof value !== 'number' || !isFinite(value)|| value < 0){return '--';}if(!unit||unit==='inches'){const tenths = Math.round(value * 10);const feet = Math.floor(tenths / 120);const remainingInches = (tenths % 120) / 10;if(feet === 0){return `${remainingInches.toFixed(1)}"`;}return `${feet}' ${remainingInches.toFixed(1)}"`;}return `${value.toFixed(2)} ${unit}`;}function parseSensorKey(key){const s=String(key||'');const i=s.lastIndexOf(':');if(i<=0)return null;const tail=s.slice(i+1);const idx=parseInt(tail,10);if(!/^\d{1,3}$/.test(tail)||idx<1||idx>255)return null;return{clientUid:s.slice(0,i),sensorIndex:idx};}function getSensorUnit(clientUid,sensorIdx){const t=sensors.find(x=>x.client===clientUid&&x.sensorIndex===sensorIdx);if(t&&t.measurementUnit&&t.measurementUnit!=='inches')return t.measurementUnit;if(t&&t.objectType&&t.objectType!=='tank')return t.measurementUnit||'units';return 'inches';}let sensors = [];let calibrations = [];let calibrationLogs = [];async funct)HTML" R"HTML(ion loadSensors(quiet){try{const response = await fetch('/api/sensors');if(!response.ok)throw new Error('Failed to load sensors');const data = await response.json();sensors = (data.sensors || []).map(t=>({client:t.c,sensorIndex:t.k,site:t.s,label:t.n,contents:t.cn||'',currentValue:t.l,sensorMa:t.ma||0,sensorType:t.st||'',objectType:t.ot||'tank',measurementUnit:t.mu||'inches',delta:t.d,alarmActive:t.a,alarmType:t.at,lastUpdate:t.u,userNumber:t.un||0}));populateSensorDropdowns();}catch(err){console.error('Error loading sensors:',err);if(!quiet)showToast('Failed to load the sensor list',true);}}
+funct)HTML" R"HTML(ion formatLevel(value,unit){if(typeof value !== 'number' || !isFinite(value)|| value < 0){return '--';}if(!unit||unit==='inches'){const tenths = Math.round(value * 10);const feet = Math.floor(tenths / 120);const remainingInches = (tenths % 120) / 10;if(feet === 0){return `${remainingInches.toFixed(1)}"`;}return `${feet}' ${remainingInches.toFixed(1)}"`;}return `${value.toFixed(2)} ${unit}`;}function parseSensorKey(key){const s=String(key||'');const i=s.lastIndexOf(':');if(i<=0)return null;const tail=s.slice(i+1);const idx=parseInt(tail,10);if(!/^\d{1,3}$/.test(tail)||idx<1||idx>255)return null;return{clientUid:s.slice(0,i),sensorIndex:idx};}function getSensorUnit(clientUid,sensorIdx){const t=sensors.find(x=>x.client===clientUid&&x.sensorIndex===sensorIdx);if(t&&t.measurementUnit&&t.measurementUnit!=='inches')return t.measurementUnit;if(t&&t.objectType&&t.objectType!=='tank')return t.measurementUnit||'units';return 'inches';}let sensors = [];let calibrations = [];let calibrationLogs = [];async funct)HTML" R"HTML(ion loadSensors(quiet){try{const response = await fetch('/api/sensors');if(!response.ok)throw new Error('Failed to load sensors');const data = await response.json();sensors = (data.sensors || []).map(t=>({client:t.c,sensorIndex:t.k,site:t.s,label:t.n,contents:t.cn||'',currentValue:t.l,sensorMa:t.ma||0,sensorMaTime:t.mt||0,fault:t.flt||'',sensorType:t.st||'',objectType:t.ot||'tank',measurementUnit:t.mu||'inches',delta:t.d,alarmActive:t.a,alarmType:t.at,lastUpdate:t.u,userNumber:t.un||0}));populateSensorDropdowns();}catch(err){console.error('Error loading sensors:',err);if(!quiet)showToast('Failed to load the sensor list',true);}}
 funct)HTML" R"HTML(ion populateSensorDropdowns(){const sensorSelect = document.getElementById('sensorSelect');const logSensorFilter = document.getElementById('logSensorFilter');const chosen=[sensorSelect.value,logSensorFilter.value];sensorSelect.innerHTML = '<option value="">-- Select a sensor --</option>';logSensorFilter.innerHTML = '<option value="">All Sensors</option>';const uniqueTanks = new Map();sensors.forEach(t =>{const key = `${t.client}:${t.sensorIndex}`;if(!uniqueTanks.has(key)){uniqueTanks.set(key,{client:t.client,sensorIndex:t.sensorIndex,site:t.site,label:t.label || `Sensor ${t.sensorIndex}`,heightInches:t.heightInches || 0,currentValue:t.currentValue || 0,sensorMa:t.sensorMa || 0,lastUpdate:t.lastUpdate || 0,objectType:t.objectType||'tank',measurementUnit:t.measurementUnit||'inches',userNumber:t.userNumber||0});}});uniqueTanks.forEach((tank,key)=>{const option = document.createElement('option');option.value = key;const typeTag=tank.objectType==='tank'?'':'['+tank.objectType.toUpperCase()+'] ';option.textContent = `${typeTag}${tank.site} - ${tank.label}${tank.userNumber?' #'+tank.userNumber:''}`;sensorSelect.appendChild(option.cloneNode(true));logSensorFilter.appendChild(option);});[sensorSelect,logSensorFilter].forEach((sel,i)=>{if(uniqueTanks.has(chosen[i]))sel.value=chosen[i];});updateReadingNote();}function updateLevelInput(){const sel=document.getElementById('sensorSelect').value;if(!sel){document.getElementById('levelInputTank').style.display='flex';document.getElementById('levelInputGeneric').style.display='none';return;}const sk=parseSensorKey(sel);const tank=sk?sensors.find(t=>t.client===sk.clientUid&&t.sensorIndex===sk.sensorIndex):null;const ot=tank?tank.objectType:'tank';const mu=tank?tank.measurementUnit:'inches';if(ot==='tank'||mu==='inches'){document.getElementById('levelInputTank').style.display='flex';document.getElementById('levelInputGeneric').style.display='none';}else{document.getElementById('levelInputTank').style.display='none';document.getElementById('levelInputGeneric').style.display='block';document.getElementById('levelUnitLabel').textContent=mu.toUpperCase();}}
 // The current that a verified level is paired with is the last one that the server has when the reading
-// is submitted: the note says which that is, and how old.
-function updateReadingNote(){const note=document.getElementById('sensorReadingNote');const sk=parseSensorKey(document.getElementById('sensorSelect').value);const t=sk?sensors.find(x=>x.client===sk.clientUid&&x.sensorIndex===sk.sensorIndex):null;if(!t){note.textContent='';return;}if(!(t.sensorMa>=3.6&&t.sensorMa<=21)){note.textContent='The server has no 4-20 mA reading of this sensor: a calibration would not be used.';return;}const minutes=Math.max(0,Math.round((Date.now()/1000-t.lastUpdate)/60));const age=minutes<120?minutes+' min':Math.round(minutes/60)+' h';note.textContent='Your level is paired with the last reading: '+t.sensorMa.toFixed(2)+' mA, '+age+' old.'+(minutes>30?' If the level can have changed since, press Update on the dashboard first.':'');}
+// is submitted: the note says which that is, and how old. It goes by the current's own time (mt): the
+// last message about the sensor (u) can have come without a current, as a fault's does.
+function updateReadingNote(){const note=document.getElementById('sensorReadingNote');const sk=parseSensorKey(document.getElementById('sensorSelect').value);const t=sk?sensors.find(x=>x.client===sk.clientUid&&x.sensorIndex===sk.sensorIndex):null;if(!t){note.textContent='';return;}if(!(t.sensorMa>=3.6&&t.sensorMa<=21)){note.textContent='The server has no 4-20 mA reading of this sensor: a calibration would not be used.';return;}const minutes=t.sensorMaTime?Math.max(0,Math.round((Date.now()/1000-t.sensorMaTime)/60)):null;const age=minutes===null?'taken at a time that the server does not know':(minutes<120?minutes+' min old':Math.round(minutes/60)+' h old');const reading=t.sensorMa.toFixed(2)+' mA, '+age;if(t.fault){note.textContent='The sensor reports a fault now. Your level would be paired with its last good reading ('+reading+'): wait until it reads again.';return;}note.textContent='Your level is paired with the last reading: '+reading+'.'+(minutes===null||minutes>30?' If the level can have changed since, press Update on the dashboard first.':'');}
 document.getElementById('sensorSelect').addEventListener('change',()=>{updateLevelInput();updateReadingNote();});document.getElementById('calibrationForm').addEventListener('reset',()=>setTimeout(()=>{updateLevelInput();updateReadingNote();},0));
 async funct)HTML" R"HTML(ion loadCalibrationData(){try{const response = await fetch('/api/calibration');if(!response.ok)throw new Error('Failed to load calibration data');const data = await response.json();calibrations = data.calibrations || [];calibrationLogs = data.logs || [];updateCalibrationStats();updateCalibrationTable();updateDriftAnalysis();updateCalibrationLog();}catch(err){console.error('Error loading calibration data:',err);}}
 funct)HTML" R"HTML(ion updateCalibrationStats(){const total = sensors.length > 0 ? new Set(sensors.map(t => `${t.client}:${t.sensorIndex}`)).size:0;const calibrated = calibrations.filter(c => c.hasLearnedCalibration).length;const learning = calibrations.filter(c => !c.hasLearnedCalibration && c.entryCount > 0).length;const uncalibrated = total - calibrated - learning;document.getElementById('statTotalTanks').textContent = total;document.getElementById('statCalibrated').textContent = calibrated;document.getElementById('statLearning').textContent = learning;document.getElementById('statUncalibrated').textContent = Math.max(0,uncalibrated);}
@@ -3505,7 +3513,6 @@ static bool writeConfigFile(const ServerConfig &cfg);
 static bool saveConfigOverUnread(const ServerConfig &cfg);
 static bool saveConfig(const ServerConfig &cfg);
 static bool loadContactsConfig(JsonDocument &doc);
-static bool saveContactsConfig(const JsonDocument &doc);
 static double loadServerHeartbeatEpoch();
 static bool saveServerHeartbeatEpoch(double epoch);
 static void printHardwareRequirements();
@@ -3743,7 +3750,7 @@ static bool editSmsOptOutList(JsonDocument &contactsDoc, const char *phone, bool
 static bool editEmailOptOutList(JsonDocument &contactsDoc, const char *email, bool optedOut);
 static void holdOptOut(const char *value, bool email, bool optedOut);
 static int8_t heldOptOut(const char *value, bool email);
-static void holdViewerContacts(const JsonDocument &note, double epoch);
+static void holdViewerContacts(const JsonDocument &note, double epoch, const char *why);
 static void applyHeldContactChanges();
 static void respondContactsUnread(EthernetClient &client);
 static void respondOptOutNotRecorded(EthernetClient &client);
@@ -7853,7 +7860,7 @@ static void handleSystemStatusGet(EthernetClient &client) {
     const char *slash = strrchr(kServerStores[s].path, '/');
     storedFiles[slash ? slash + 1 : kServerStores[s].path] = tankalarm_stored_name(gStored[s]);
   }
-  // Contact changes that wait for the stored contacts to read (gHeldOptOuts)
+  // Contact changes that wait for the stored contacts to read, or for memory (gHeldOptOuts)
   doc["heldContactChanges"] = (uint8_t)(gHeldOptOutCount + (gHeldViewerContacts.length() > 0 ? 1 : 0));
 
   JsonObject features = doc["features"].to<JsonObject>();
@@ -12966,6 +12973,10 @@ static void sendSensorJson(EthernetClient &client) {
     // converted level.
     if (gSensorRecords[i].sensorMa > 0.0f) {
       obj["ma"] = gSensorRecords[i].sensorMa;
+      // When it was read, where that is known: "u" moves on with notes that bring no current
+      if (gSensorRecords[i].sensorMaEpoch > 0.0) {
+        obj["mt"] = (uint32_t)gSensorRecords[i].sensorMaEpoch;
+      }
     }
     // Fix 13 (v2.0.52): Emit transient current-loop fault string when present.
     // Dashboard renders this as a red "Fault" badge in place of the level
@@ -15685,6 +15696,9 @@ static void handleTelemetry(JsonDocument &doc, double epoch) {
     mA = doc["sensorMa"].as<float>();
     rec->sensorMa = mA;
   }
+  if (mA != 0.0f) {
+    rec->sensorMaEpoch = noteValueEpoch(doc.as<JsonObjectConst>(), false);  // the current's own time, or 0
+  }
 
   // Fix 13 (v2.0.52): Transient current-loop fault reason. ALWAYS clear first
   // so a successful reading wipes the prior fault; then store the new one if
@@ -16012,6 +16026,7 @@ static void handleAlarm(JsonDocument &doc, double epoch) {
   if (doc["ma"]) {
     mA = doc["ma"].as<float>();
     rec->sensorMa = mA;
+    rec->sensorMaEpoch = noteValueEpoch(doc.as<JsonObjectConst>(), true);  // the current's own time, or 0
   }
 
   // Fix 13 (v2.0.52): Always-clear then set, so latest fault wins. Mirrors
@@ -16497,6 +16512,9 @@ static void handleDaily(JsonDocument &doc, double epoch) {
     double now = (sensorEpoch > 0.0)
                  ? sensorEpoch
                  : ((epoch > 0.0) ? epoch : currentEpoch());
+    if (mA != 0.0f) {
+      rec->sensorMaEpoch = warmAcquisitionEpoch(sensorEpoch, currentEpoch());  // as the level's, below
+    }
     
     // Fix 8: a current-loop daily "lvl" that the client flagged faulted (sf) or reused (ru) with
     // no valid raw mA is stale/fabricated (e.g. a reused lvl:0 after an I2C read failure). Do not
@@ -20400,6 +20418,14 @@ static void publishViewerSummary() {
     }
   }
 
+  // The viewer takes the sensors and the contacts of a summary for all there are, and sends that
+  // contact list back with the next change made there: one that memory cut short is not sent.
+  if (doc.overflowed()) {
+    Serial.println(F("Viewer summary not sent: memory ran out"));
+    logTransmission("", gConfig.serverName, "viewer_summary", "failed", "Viewer summary not sent: memory ran out");
+    return;
+  }
+
   String json;
   if (serializeJson(doc, json) == 0) {
     Serial.println(F("Viewer summary serialization failed"));
@@ -20490,7 +20516,7 @@ static void handleViewerContacts(JsonDocument &doc, double epoch) {
   if (readContactsConfig(contactsDoc) == TANKALARM_STORED_UNREAD) {
     // The viewer's list replaces a part of the stored contacts. Put into the empty document
     // that a failed read leaves, it would be saved over all of them. It waits instead.
-    holdViewerContacts(doc, epoch);
+    holdViewerContacts(doc, epoch, "the stored contacts could not be read");
     return;
   }
   gHeldViewerContacts = String();  // this list is newer than one that still waited
@@ -20610,10 +20636,22 @@ static void handleViewerContacts(JsonDocument &doc, double epoch) {
     }
   }
 
-  bool saved = saveContactsConfig(contactsDoc);
+  // Memory ran out on the way: a former contact that was not copied has counted as a new one,
+  // without the alarms and the switches that were set for it here, or a part of the new list is
+  // missing. Nothing is saved yet, and nothing of this is: the list waits, and is tried again.
+  if (formerDoc.overflowed() || contactsDoc.overflowed()) {
+    formerDoc.clear();
+    contactsDoc.clear();  // room for the list
+    holdViewerContacts(doc, epoch, "memory ran out");
+    return;
+  }
 
-  // v2.2.3: welcome-text any newly auto-enrolled viewer phone (skip opted-out numbers).
-  {
+  const uint8_t kept = storeContactsConfig(contactsDoc);
+  const bool saved = (kept == CONTACTS_WRITTEN);
+
+  // v2.2.3: welcome-text any newly auto-enrolled viewer phone (skip opted-out numbers), once the
+  // list that enrolls it is kept.
+  if (kept != CONTACTS_NOT_KEPT) {
     const char *newPhones[24];
     uint8_t newCount = collectEnrolledPhones(contactsDoc, newPhones, 24);
     uint8_t welcomed = 0;
@@ -20639,7 +20677,11 @@ static void handleViewerContacts(JsonDocument &doc, double epoch) {
   Serial.print(F(": "));
   Serial.print(added);
   Serial.println(saved ? F(" contact(s), saved") : F(" contact(s), SAVE FAILED"));
-  addServerSerialLog("Viewer contacts updated", "info", "viewer");
+  if (kept == CONTACTS_NOT_KEPT) {
+    addServerSerialLog("Viewer contacts not updated: the list could not be kept", "error", "viewer");
+  } else {
+    addServerSerialLog("Viewer contacts updated", "info", "viewer");
+  }
   logTransmission(viewerUid, "", "viewer_contacts", saved ? "applied" : "error",
                   saved ? "Viewer contact list applied" : "Contacts save failed");
 
@@ -23624,9 +23666,10 @@ static int8_t heldOptOut(const char *value, bool email) {
   return -1;
 }
 
-// Keeps the contact list a viewer sent while the stored contacts could not be read: the
-// newest one only, as the viewer always sends its whole list.
-static void holdViewerContacts(const JsonDocument &note, double epoch) {
+// Keeps a contact list from a viewer that could not be applied (why): the newest one only, as the
+// viewer always sends its whole list.
+static void holdViewerContacts(const JsonDocument &note, double epoch, const char *why) {
+  char line[120];
   String body;
   serializeJson(note, body);
   const bool whole = (body.length() > 0 && body.length() == measureJson(note));
@@ -23635,17 +23678,19 @@ static void holdViewerContacts(const JsonDocument &note, double epoch) {
   }
   if (!whole || gHeldViewerContacts.length() != body.length()) {
     gHeldViewerContacts = String();
-    Serial.println(F("Viewer contacts dropped: the stored contacts could not be read, and no memory to hold the list"));
-    addServerSerialLog("Viewer contacts dropped: stored contacts not read, no memory to hold them", "error", "storage");
+    snprintf(line, sizeof(line), "Viewer contacts dropped: %s, and there is no memory to hold them", why);
+    Serial.println(line);
+    addServerSerialLog(line, "error", "storage");
     return;
   }
   gHeldViewerContactsEpoch = epoch;
-  Serial.println(F("Viewer contacts held in memory until the stored contacts read"));
-  addServerSerialLog("Viewer contacts held in memory: the stored contacts could not be read", "warn", "storage");
+  snprintf(line, sizeof(line), "Viewer contacts held in memory: %s", why);
+  Serial.println(line);
+  addServerSerialLog(line, "warn", "storage");
 }
 
-// Writes the contact changes that waited for the stored contacts to read: all held opt-out
-// changes in one save, then the viewer's list. Called once a minute.
+// Writes the contact changes that waited for the stored contacts to read, or for memory: all held
+// opt-out changes in one save, then the viewer's list. Called once a minute.
 static void applyHeldContactChanges() {
   if (gHeldOptOutCount == 0 && gHeldViewerContacts.length() == 0) {
     return;
@@ -23679,7 +23724,7 @@ static void applyHeldContactChanges() {
     const double epoch = gHeldViewerContactsEpoch;
     gHeldViewerContacts = String();
     if (!err) {
-      handleViewerContacts(note, epoch);  // holds the list again if the contacts still do not read
+      handleViewerContacts(note, epoch);  // holds the list again if it still cannot be applied
     }
   }
 }
@@ -23809,11 +23854,6 @@ static uint8_t storeContactsConfig(const JsonDocument &doc) {
   (void)doc;
   return CONTACTS_NOT_KEPT;
 #endif
-}
-
-// true when the contacts were written to flash.
-static bool saveContactsConfig(const JsonDocument &doc) {
-  return storeContactsConfig(doc) == CONTACTS_WRITTEN;
 }
 
 // What a sensor of a stored configuration can send a contact: "high", "low", "high/low",

@@ -1,7 +1,7 @@
 # Host tests for the server's web pages: the scripts of its dashboard, Transmission Log,
-# configuration page, login, contacts, settings, Daily Report Editor and Serial Monitor, run as a
-# person uses them (server_pages_test.js), what the server answers three of them, and what it does
-# with the settings that it is sent (server_pages_test.cpp). See README.md.
+# configuration page, login, contacts, settings, calibration, Daily Report Editor and Serial
+# Monitor, run as a person uses them (server_pages_test.js), what the server answers four of them,
+# and what it does with the settings that it is sent (server_pages_test.cpp). See README.md.
 #
 #   make -C tests/host/server_pages test ARDUINOJSON_DIR=/path/to/ArduinoJson/src   # v7.4.3
 #
@@ -54,7 +54,8 @@ SERVER_FUNCTIONS := findClientConfigSnapshot configuredAlarmText addContactSite 
                     handleSerialLog saveConfig saveConfigOverUnread parseDottedQuad \
                     takeSettingText settingSwitch settingNumber takeFingerprint takeViewerNetwork \
                     takeFtpSettings takeServerSettings useServerConfig setServerSettings \
-                    handleServerSettingsPost handleConfigPost phoneDigits samePhoneNumber
+                    handleServerSettingsPost handleConfigPost phoneDigits samePhoneNumber \
+                    sendSensorJson
 # In the shared header.
 COMMON_DEFINES   := MAX_SENSOR_RECORDS CLIENT_SERIAL_BUFFER_SIZE FIRMWARE_VERSION
 

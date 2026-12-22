@@ -57,7 +57,7 @@ Most C++ suites test headers with no Arduino or mbed dependencies: the code unde
 | `config_start` | What the client and the server do with their saved configuration at a start. Defaults never replace one that could not be read |
 | `config_time` | The time that a configuration is sent with, and which confirmation from a client counts |
 | `daily_parts` | Which note is the first part of a daily report (`TankAlarm_DailyParts.h`, server) |
-| `day_change` | A sensor's change in 24 hours, on the cards, in the viewer's summary and on the History page |
+| `day_change` | A sensor's change in 24 hours, on the cards, in the viewer's summary and on the History page; and from when the 4-20 mA current is that its record holds |
 | `email_bridge` | The Google Apps Script of the server's `/email-setup` page |
 | `ethernet_link` | The server's Ethernet start and link watch, the viewer's network address (the router's, the fallback, a fixed one), and the hardware address that both print |
 | `file_in_tmp` | A stored file that is left only in its `.tmp`: read, put in place, recovered (`TankAlarm_Platform.h`) |
@@ -73,12 +73,12 @@ Most C++ suites test headers with no Arduino or mbed dependencies: the code unde
 | `optaview` | The bench tool OptaView, against a simulated solar charger. `make browser-test` uses its page in Chromium |
 | `ota_staging` | A client's update over the air: the image goes from the Notecard into the flash and is read back before the restart; what the client reports afterwards, and which version it refuses from then on (`TankAlarm_DFU.h`) |
 | `panel_badge`, `panel_client`, `panel_day`, `panel_label`, `panel_server` | The watch on the solar panel: the badge on the site page, the client's part, the shared rules (`TankAlarm_PanelDay.h`), the panel's label on the configuration page, the server's part |
-| `server_pages` | The server's web pages as a person uses them: what they show, send and save when a button is pressed, a request fails or time passes; and what the server answers the Contacts, Server Settings and Serial Monitor pages |
+| `server_pages` | The server's web pages as a person uses them: what they show, send and save when a button is pressed, a request fails or time passes; and what the server answers the Contacts, Calibration, Server Settings and Serial Monitor pages |
 | `solar_state` | The client's saved solar state and the sunset report |
 | `stored_file` | A stored file that is there but cannot be read is never written over, and only a flash without a file system is formatted (`TankAlarm_StoredFile.h`) |
 | `tools` | `lift_from_sketch.py`, which the other suites use to copy code out of the sketches |
 | `viewer_dashboard` | The viewer's dashboard page |
-| `viewer_notes` | What the viewer and the server send each other: the summary, the contacts of the viewer's page and what the server's admin set for them, the viewer's network profile, "Request Update"; and the viewer's contacts page as a person uses it |
+| `viewer_notes` | What the viewer and the server send each other: the summary, the contacts of the viewer's page and what the server's admin set for them (also when memory runs out on the server), the viewer's network profile, "Request Update"; and the viewer's contacts page as a person uses it |
 | `viewer_print` | The viewer's printed page, and that it states a reading as the dashboard does (`TankAlarm_ViewerPrint.h`); when it is printed, and a printer that is off or stops in the middle |
 | `warm_store` | The server's daily history files and its list of archived clients (`WarmTierStore.h`) |
 | `web_answer` | How the server and the viewer send an answer to a browser (`TankAlarm_WebAnswer.h`): pages, the stylesheet, JSON documents and a CSV file arrive whole, and a browser that goes silent, or takes only a little at a time, does not hold `loop()` until the watchdog restarts the device |

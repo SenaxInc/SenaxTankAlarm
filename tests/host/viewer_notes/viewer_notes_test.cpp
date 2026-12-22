@@ -5,7 +5,8 @@
 //     is what the viewer's dashboard gets (sendSensorJson()).
 //   - The contacts: a person's list goes from the viewer's page to the server and back
 //     (handleContactsPost() of the viewer, handleViewerContacts(), "vc" in the summary). What the
-//     server's own Contacts page sets for one of them stays, and nothing is cut on the way.
+//     server's own Contacts page sets for one of them stays, and nothing is cut on the way. When
+//     memory runs out on the server, the list is taken up whole or waits.
 //   - The network profile: one from the server is used at once, and once.
 //   - "Request Update": the server answers with a summary, one a minute at the most.
 //
@@ -13,11 +14,14 @@
 // ../ftp_transfer/lift_blocks.py copy it, by name, into the build folder. Between them stand a
 // Notecard for each and a Notehub that takes the notes from one to the other.
 
+#include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include <deque>
+#include <map>
 #include <memory>
 #include <new>
 #include <string>
@@ -25,7 +29,41 @@
 
 #include "Arduino.h"  // the suite's stub
 
+// The memory that the JSON documents ask for (ArduinoJson's allocator takes it through these two):
+// the test can refuse one request for it, or every one from there on. A block that is held can
+// still be made smaller, as on the board.
+static unsigned long memoryAsked = 0;        // how many requests there were
+static unsigned long memoryRefusedFrom = 0;  // the first that is refused, and the last (0: none is)
+static unsigned long memoryRefusedTo = 0;
+static bool memoryRefused() {
+  ++memoryAsked;
+  return memoryRefusedFrom != 0 && memoryAsked >= memoryRefusedFrom && memoryAsked <= memoryRefusedTo;
+}
+static std::map<void *, size_t> memoryBlocks;  // how large the block at an address is
+static void *hostMalloc(size_t size) {
+  void *const block = memoryRefused() ? nullptr : malloc(size);
+  if (block) {
+    memoryBlocks[block] = size;
+  }
+  return block;
+}
+static void *hostRealloc(void *held, size_t size) {
+  if (held == nullptr || size > memoryBlocks[held]) {
+    if (memoryRefused()) {
+      return nullptr;
+    }
+  }
+  void *const block = realloc(held, size);
+  if (block) {
+    memoryBlocks[block] = size;
+  }
+  return block;
+}
+#define malloc hostMalloc
+#define realloc hostRealloc
 #include <ArduinoJson.h>
+#undef malloc
+#undef realloc
 
 #include "TankAlarm_WebAnswer.h"
 
@@ -74,10 +112,18 @@ static void pass(double seconds) {
 
 // --- note-c's JSON objects, as far as the two sketches use them ---
 
+// They always find memory: note-c makes an object whole or gives none, which the sketches ask for.
+struct NoteMemory : ArduinoJson::Allocator {
+  void *allocate(size_t size) override { return malloc(size); }
+  void deallocate(void *block) override { free(block); }
+  void *reallocate(void *block, size_t size) override { return realloc(block, size); }
+};
+static NoteMemory noteMemory;
+
 struct J {
   JsonDocument doc;
   std::vector<J *> parts;  // those that JGetObject() gave out: they go with this one
-  J() {}
+  J() : doc(&noteMemory) {}
   J(const J &) = delete;
   J &operator=(const J &) = delete;
   ~J() {
@@ -273,18 +319,27 @@ static char gServerUid[48] = "dev:server";
 enum TankAlarmStored : uint8_t { TANKALARM_STORED_NONE, TANKALARM_STORED_READ, TANKALARM_STORED_DAMAGED, TANKALARM_STORED_UNREAD };
 static std::string contactsFile;
 static bool contactsRead = true;
+static bool contactsFit = true;  // false: a list to store is too large
 static int listsHeld = 0;
+static std::string heldList, heldWhy;  // the last one, and why it waits
 static TankAlarmStored readContactsConfig(JsonDocument &doc) {
   doc.clear();
   if (!contactsRead) return TANKALARM_STORED_UNREAD;
   if (contactsFile.empty()) return TANKALARM_STORED_NONE;
-  deserializeJson(doc, contactsFile);
+  if (deserializeJson(doc, contactsFile)) {  // no memory for it
+    doc.clear();
+    return TANKALARM_STORED_UNREAD;
+  }
   return TANKALARM_STORED_READ;
 }
 static bool loadContactsConfig(JsonDocument &doc) { return readContactsConfig(doc) == TANKALARM_STORED_READ; }
 static uint8_t storeContactsConfig(const JsonDocument &doc);
-static bool saveContactsConfig(const JsonDocument &doc);
-static void holdViewerContacts(const JsonDocument &, double) { ++listsHeld; }
+static void holdViewerContacts(const JsonDocument &note, double, const char *why) {
+  ++listsHeld;
+  heldList.clear();
+  serializeJson(note, heldList);
+  heldWhy = why;
+}
 static void respondContactsUnread(EthernetClient &) { status = 503; }
 static std::vector<std::string> welcomed;
 static bool sendSingleSms(const char *phone, const char *) {
@@ -297,7 +352,8 @@ static bool isSmsOptedOut(const JsonDocument &doc, const char *phone) {
   }
   return false;
 }
-static void addServerSerialLog(const char *, const char *, const char *) {}
+static std::vector<std::string> serverLog;
+static void addServerSerialLog(const char *message, const char *, const char *) { serverLog.push_back(message); }
 static std::vector<std::string> transmissions;
 static void logTransmission(const char *, const char *, const char *what, const char *state, const char *) {
   transmissions.push_back(std::string(what) + " " + state);
@@ -331,11 +387,11 @@ static void publishViewerSummary();
 #include <viewer_notes_server.inc>
 
 static uint8_t storeContactsConfig(const JsonDocument &doc) {
+  if (doc.overflowed() || !contactsFit) return CONTACTS_NOT_KEPT;
   contactsFile.clear();
   serializeJson(doc, contactsFile);
   return CONTACTS_WRITTEN;
 }
-static bool saveContactsConfig(const JsonDocument &doc) { return storeContactsConfig(doc) == CONTACTS_WRITTEN; }
 
 }  // namespace server
 
@@ -387,7 +443,11 @@ static void startServer() {
   gConfig.viewerEnabled = true;
   contactsFile.clear();
   contactsRead = true;
+  contactsFit = true;
   listsHeld = 0;
+  heldList.clear();
+  heldWhy.clear();
+  serverLog.clear();
   welcomed.clear();
   transmissions.clear();
   metadata = ClientMetadata();
@@ -640,6 +700,7 @@ static void testContactsRoundTrip() {
   CHECK(id.size() > 8);
 
   toTheServer();
+  CHECK(server::transmissions == std::vector<std::string>({"viewer_summary outbox", "viewer_contacts applied", "viewer_summary outbox"}));
   JsonDocument kept = stored();
   CHECK(kept["contacts"].size() == 4);
   CHECK_TEXT(text(kept["contacts"][0]), text(json(STORED_CONTACTS)["contacts"][0]));  // the office's
@@ -865,7 +926,91 @@ static void testContactsRefused() {
   server::contactsRead = false;
   toTheServer();
   CHECK(server::listsHeld == 1);
+  CHECK_TEXT(server::heldWhy, "the stored contacts could not be read");
   CHECK_TEXT(server::contactsFile, STORED_CONTACTS);
+
+  // The server cannot keep the list, which is too large. The viewer is told by the old one, and
+  // nobody gets a text for a list that does not count.
+  startWithContacts();
+  page = viewerContacts();
+  page["contacts"].add<JsonObject>().set(json("{\"name\":\"Cy\",\"phone\":\"+19185550104\"}").as<JsonObjectConst>());
+  saveOnTheViewer(page);
+  server::contactsFit = false;
+  server::notecard.outbox.clear();
+  server::serverLog.clear();
+  server::transmissions.clear();
+  toTheServer();
+  CHECK(server::listsHeld == 0);
+  CHECK_TEXT(server::contactsFile, STORED_CONTACTS);
+  CHECK(server::welcomed.empty());
+  CHECK(server::serverLog.size() == 1 && server::serverLog[0].find("not updated") != std::string::npos);
+  CHECK(server::transmissions == std::vector<std::string>({"viewer_contacts error", "viewer_summary outbox"}));
+  toTheViewer();
+  runViewer(31);
+  CHECK_TEXT(text(viewerContacts()["contacts"]), text(json(before.c_str())["contacts"]));
+}
+
+// Memory runs out while the server takes up a list: each request for it is refused once, and once
+// with all those that come after it. The list is taken up whole then, or it waits and is taken up
+// by the next try. A former entry that found no memory for its copy made the contact a new one:
+// it got every alarm, and texts that the admin had switched off for it.
+static void testContactsShortOfMemory() {
+  // Two of the three stay, one of them with another name, and one is new.
+  static const char NEW_LIST[] =
+      "{\"vi\":\"dev:viewer\",\"contacts\":["
+      "{\"id\":\"vc_1_0\",\"name\":\"Ann\",\"phone\":\"+19185550102\"},"
+      "{\"id\":\"vc_1_1\",\"name\":\"Benjamin\",\"phone\":\"+19185550103\",\"email\":\"ben@example.org\"},"
+      "{\"id\":\"vc_2_0\",\"name\":\"Cy\",\"phone\":\"+19185550104\",\"email\":\"cy@example.org\"}]}";
+  startWithContacts();
+  JsonDocument note = json(NEW_LIST);
+  server::handleViewerContacts(note, now);
+  const std::string whole = server::contactsFile;
+  const std::string viewersBefore = text(viewerContacts()["contacts"]);
+  toTheViewer();
+  runViewer(31);
+  const std::string viewersAfter = text(viewerContacts()["contacts"]);
+  CHECK_TEXT(viewersAfter, text(json(NEW_LIST)["contacts"]));
+  CHECK_TEXT(text(stored()["contacts"][2]["alarmAssociations"]), "[\"dev:1_1\"]");
+  CHECK_TEXT(text(stored()["smsAlertRecipients"]), "[\"c1\",\"vc_1_0\",\"vc_2_0\"]");
+  CHECK(server::welcomed.size() == 1);
+
+  int held = 0, takenUp = 0, told = 0;
+  for (int fromThereOn = 0; fromThereOn < 2; ++fromThereOn) {
+    for (unsigned long request = 1;; ++request) {
+      startWithContacts();
+      server::notecard.outbox.clear();
+      note = json(NEW_LIST);
+      memoryAsked = 0;
+      memoryRefusedFrom = request;
+      memoryRefusedTo = fromThereOn ? ULONG_MAX : request;
+      server::handleViewerContacts(note, now);
+      memoryRefusedFrom = 0;
+      const bool refused = memoryAsked >= request;
+      if (server::listsHeld > 0) {
+        CHECK(refused && server::listsHeld == 1);
+        CHECK_TEXT(server::contactsFile, STORED_CONTACTS);
+        CHECK_TEXT(server::heldList, text(json(NEW_LIST)));
+        CHECK(server::welcomed.empty() && server::notecard.outbox.empty());
+        ++held;
+        // A minute later
+        note = json(server::heldList.c_str());
+        server::handleViewerContacts(note, now);
+        CHECK(server::listsHeld == 1);
+      } else {
+        ++takenUp;
+      }
+      CHECK_TEXT(server::contactsFile, whole);
+      CHECK(server::welcomed.size() == 1 && server::welcomed[0] == "+19185550104");
+      // The viewer is told of all of it, or keeps what it has: it would send a shorter list back.
+      toTheViewer();
+      runViewer(31);
+      const std::string viewers = text(viewerContacts()["contacts"]);
+      if (viewers != viewersBefore) CHECK_TEXT(viewers, viewersAfter);
+      told += (viewers == viewersAfter) ? 1 : 0;
+      if (!refused) break;  // more requests than there are: all of them have been refused by now
+    }
+  }
+  CHECK(held >= 10 && takenUp >= 10 && told >= 10);
 }
 
 // A change to a viewer's contact on the server's own page reaches the viewer within a minute, so
@@ -1066,6 +1211,7 @@ int main() {
   testContactChanges();
   testLongContacts();
   testContactsRefused();
+  testContactsShortOfMemory();
   testAdminsChange();
   testNetworkProfile();
   testRequestUpdate();

@@ -546,6 +546,39 @@ test('settings: an update status that does not come is no "up to date"', async (
 });
 
 // ---------------------------------------------------------------------------
+// Calibration
+// ---------------------------------------------------------------------------
+
+test('calibration: which current a level is paired with, and how old that is', async () => {
+  // The server gives the current's own time (mt) beside that of the last message (u). A message of a
+  // fault or of an unload has just come here, and brought no current: the one from before is not new.
+  const note = async (sensor) => {
+    const entry = Object.assign({ c: NORTH, s: 'North', n: 'Crude', k: 1, l: 112.4, st: 'currentLoop', ot: 'tank', mu: 'inches', u: NOW }, sensor);
+    const page = await openPage('CALIBRATION_HTML', '/calibration', { 'GET /api/sensors': () => ({ sensors: [entry] }) });
+    await page.choose('#sensorSelect', NORTH + ':1');
+    const text = page.$('#sensorReadingNote').textContent;
+    checkEq('no script errors', page.errors, []);
+    page.close();
+    return text;
+  };
+  const paired = 'Your level is paired with the last reading: 11.02 mA, ';
+  const update = ' If the level can have changed since, press Update on the dashboard first.';
+  checkEq('just read', await note({ ma: 11.02, mt: NOW - 20 }), paired + '0 min old.');
+  checkEq('half an hour ago', await note({ ma: 11.02, mt: NOW - 30 * MINUTE }), paired + '30 min old.');
+  checkEq('longer ago', await note({ ma: 11.02, mt: NOW - 31 * MINUTE }), paired + '31 min old.' + update);
+  checkEq('hours ago', await note({ ma: 11.02, mt: NOW - 26 * HOUR }), paired + '26 h old.' + update);
+  checkEq('nobody knows when', await note({ ma: 11.02 }), paired + 'taken at a time that the server does not know.' + update);
+  const fault = 'The sensor reports a fault now. Your level would be paired with its last good reading (11.02 mA, ';
+  checkEq('a fault', await note({ ma: 11.02, mt: NOW - 3 * HOUR, flt: 'read_fail' }), fault + '3 h old): wait until it reads again.');
+  checkEq('a fault, and nobody knows', await note({ ma: 11.02, flt: 'read_fail' }),
+          fault + 'taken at a time that the server does not know): wait until it reads again.');
+  const none = 'The server has no 4-20 mA reading of this sensor: a calibration would not be used.';
+  checkEq('no current', await note({}), none);
+  checkEq('a fault and no current', await note({ flt: 'read_fail' }), none);
+  checkEq('one that is no reading', await note({ ma: 22.5, mt: NOW }), none);
+});
+
+// ---------------------------------------------------------------------------
 // Daily Report Editor
 // ---------------------------------------------------------------------------
 

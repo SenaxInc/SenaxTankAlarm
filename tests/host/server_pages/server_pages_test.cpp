@@ -1,8 +1,9 @@
-// Host tests for what the server answers its Contacts, Server Settings and Serial Monitor pages
-// (see README.md). How the pages use it is held by server_pages_test.js.
+// Host tests for what the server answers its Contacts, Calibration, Server Settings and Serial
+// Monitor pages (see README.md). How the pages use it is held by server_pages_test.js.
 //
 //   - Contacts: addContactChoices() lists the sites and the sensor alarms a contact can be given,
 //     from the stored configurations, and from the sensors of a client without one.
+//   - Calibration: sendSensorJson() gives a sensor's 4-20 mA current with the time it was read.
 //   - Server Settings: buildUsbUpdateStatus() and newerFirmwareWaits(), what the update card of a
 //     server that is updated over USB says.
 //     What it does with the settings: handleServerSettingsPost(), and handleConfigPost() with its
@@ -75,6 +76,8 @@ static bool isNotehubDfuReady() { return notehubReady; }
 static char gDfuVersion[32] = {0};
 
 static bool isValidClientUid(const char *uid) { return strncmp(uid, "dev:", 4) == 0; }
+struct SensorRecord;
+static bool sensorChange24h(const SensorRecord &, float *) { return false; }  // tests/host/day_change
 
 static String getQueryParam(const String &query, const char *key) {
   const std::string text = std::string("&") + query.c_str() + "&";
@@ -226,6 +229,50 @@ static void testContactChoices() {
              "{\"id\":\"dev:1_3\",\"site\":\"North\",\"label\":\"Float\",\"type\":\"float switch\"},"
              "{\"id\":\"dev:2_1\",\"site\":\"North\",\"label\":\"Water\",\"type\":\"low, unloads\"},"
              "{\"id\":\"dev:3_1\",\"site\":\"South\",\"label\":\"Sump\",\"type\":\"low\"}]");
+}
+
+// --- Calibration ---
+
+// The fields of a sensor in the server's list that say which current it has, and from when.
+static std::string currentOf(const SensorRecord &rec) {
+  EthernetClient client;
+  gSensorRecordCount = 1;
+  gSensorRecords[0] = rec;
+  answer.clear();
+  sendSensorJson(client);
+  JsonDocument told;
+  for (JsonPairConst field : answer["sensors"][0].as<JsonObjectConst>()) {
+    const std::string name = field.key().c_str();
+    if (name == "ma" || name == "mt" || name == "flt" || name == "u") told[name] = field.value();
+  }
+  std::string text;
+  serializeJson(told, text);
+  return text;
+}
+
+static void testSensorsCurrent() {
+  SensorRecord rec;
+  memset(&rec, 0, sizeof(rec));
+  hostStrlcpy(rec.clientUid, "dev:1", sizeof(rec.clientUid));
+  rec.sensorIndex = 1;
+  // Times that a float holds (multiples of 128) come out whole.
+  rec.lastUpdateEpoch = 1781535488.0;
+  CHECK_TEXT(currentOf(rec), "{\"u\":1781535488}");
+  rec.sensorMa = 11.25f;
+  rec.sensorMaEpoch = 1781535360.0;
+  CHECK_TEXT(currentOf(rec), "{\"ma\":11.25,\"mt\":1781535360,\"u\":1781535488}");
+  // Hours of messages without a current: it stays, and so does its time.
+  rec.lastUpdateEpoch += 6 * 3600.0;
+  hostStrlcpy(rec.sensorFault, "read_fail", sizeof(rec.sensorFault));
+  CHECK_TEXT(currentOf(rec), "{\"ma\":11.25,\"mt\":1781535360,\"flt\":\"read_fail\",\"u\":1781557088}");
+  // From when it is, is not known. No other time stands in.
+  rec.sensorMaEpoch = 0.0;
+  rec.readingEpoch = 1781535360.0;
+  CHECK_TEXT(currentOf(rec), "{\"ma\":11.25,\"flt\":\"read_fail\",\"u\":1781557088}");
+  // A time and no current: a daily report has taken the current away.
+  rec.sensorMa = 0.0f;
+  rec.sensorMaEpoch = 1781535360.0;
+  CHECK_TEXT(currentOf(rec), "{\"flt\":\"read_fail\",\"u\":1781557088}");
 }
 
 // --- Server Settings ---
@@ -620,6 +667,7 @@ static void testClientLogs() {
 int main() {
   testAlarmText();
   testContactChoices();
+  testSensorsCurrent();
   testUpdateStatus();
   testSettingsPage();
   testSettingsRefused();

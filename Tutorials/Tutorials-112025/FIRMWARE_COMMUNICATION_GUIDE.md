@@ -221,7 +221,7 @@ The Server writes every command into one file, `command.qo`. Two fields in the b
 | `viewer_contacts.qo` | Viewer, when somebody saves its **Contacts** page | `vi` (UID of the Viewer), `t`, `contacts`: always the whole list, each with `id`, `name`, `phone`, `email` |
 | `viewer_request.qo` | Viewer, **Request Update** | `vi`, `t` |
 
-An entry of `sensors` has `c`, `s`, `n`, `k`, `un`, `ot`, `st`, `mu`, `ct` (contents), `l` (the level), `ma` or `vt`, `flt` (a fault), `d` (change over 24 hours), `a` and `at` (alarm and its kind), `sz` (reminders off until), `u` (time of the reading) and `v` (the Client's supply voltage).
+An entry of `sensors` has `c`, `s`, `n`, `k`, `un`, `ot`, `st`, `mu`, `ct` (contents), `l` (the level), `ma` or `vt`, `flt` (a fault), `d` (change over 24 hours), `a` and `at` (alarm and its kind), `sz` (reminders off until), `u` (when the last note about it came) and `v` (the Client's supply voltage).
 
 The summary goes over the route **ServerToViewerRelay**, the Viewer's two files over **ClientToServerRelay**.
 

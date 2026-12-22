@@ -21,6 +21,7 @@ pictures, where a test names none of its own.
 | Login | The page goes on only to pages of this server, whatever stands behind `redirect=` |
 | Contacts | A contact without a chosen alarm gets every alarm, and the filters show it so. Its last chosen alarm is asked for before it goes. A choice that the configuration no longer has is kept and named. Names and ids may hold quotes |
 | Server Settings | A new recipient sends that list alone, not the contacts as they stood when the page was opened. **Discover** asks for the host on the page. A password that is too long is refused by the server and stays on the page: it is not cut. The update card offers an installation only on a server that can install one |
+| Calibration | The note under the sensor says which current a measured level is paired with and how old that is, by the current's own time and not by the last message's. It says so when that time is not known, and when the sensor reports a fault |
 | Daily Report Editor | Nothing is saved over a format that could not be read, and a format that the server could not write is told |
 | Serial Monitor | **Clear Display** lasts. Lines of another day carry their date. The box stays where the reader has scrolled it. A client's answer appears by itself |
 
@@ -29,7 +30,7 @@ page that starts to use something new stops the test with the name of what is mi
 
 ## The C++ test
 
-`server_pages_test.cpp` holds what the server answers three of these pages, and what it does with the
+`server_pages_test.cpp` holds what the server answers four of these pages, and what it does with the
 settings that it is sent. The functions are the
 sketch's own text, copied by name into the build folder with `../tools/lift_from_sketch.py` and
 `../ftp_transfer/lift_blocks.py`.
@@ -37,6 +38,9 @@ sketch's own text, copied by name into the build folder with `../tools/lift_from
 - **Contacts** (`addContactChoices()`, `configuredAlarmText()`): the sites and alarms to choose
   from are those of the stored configurations. Up to v2.3.1 the page offered only alarms that had
   already been raised once. A client without a stored configuration still offers those.
+- **Calibration** (`sendSensorJson()`): `mt` is the time at which a sensor's current (`ma`) was read,
+  and stays with it while newer messages (`u`) bring none. It is left out when it is not known. How
+  a record gets it is held by [`day_change`](../day_change/README.md).
 - **Server Settings** (`buildUsbUpdateStatus()`, `newerFirmwareWaits()`): what the update card says,
   and that the version that runs is no news, although the Notecard keeps its file after an update
   over USB.
