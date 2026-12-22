@@ -78,3 +78,4 @@ Most C++ suites test headers with no Arduino or mbed dependencies: the code unde
 | `viewer_dashboard` | The viewer's dashboard page |
 | `viewer_print` | The viewer's printed page, and that it states a reading as the dashboard does (`TankAlarm_ViewerPrint.h`) |
 | `warm_store` | The server's daily history files and its list of archived clients (`WarmTierStore.h`) |
+| `web_answer` | How the server and the viewer send an answer to a browser (`TankAlarm_WebAnswer.h`): pages, the stylesheet, JSON documents and a CSV file arrive whole, and a browser that goes silent, or takes only a little at a time, does not hold `loop()` until the watchdog restarts the device |

@@ -41,7 +41,7 @@ Include the main header in your sketch:
 #include <TankAlarm_Common.h>
 ```
 
-It brings in every header below except `TankAlarm_PanelDay.h` and `TankAlarm_MCUbootConfig.h`.
+It brings in every header below except `TankAlarm_WebAnswer.h`, `TankAlarm_PanelDay.h` and `TankAlarm_MCUbootConfig.h`.
 
 ## Components
 
@@ -80,6 +80,12 @@ read whole is never written over:
 - `tankalarm_mount_or_format()` - Mounts a file system, and formats only a device that holds none (a mount that fails for another reason leaves the device as it is)
 
 Host tests: `tests/host/stored_file`.
+
+### TankAlarm_WebAnswer.h
+For the web pages of the server and the viewer (each includes it itself):
+- `TankAlarmWebAnswer` - Sends an answer's text in blocks, a page straight out of flash or a JSON document. It stops at a block that the browser does not take in four tries (6 s on the Opta, `TANKALARM_WEB_ANSWER_TRIES`), and after 20 s (`TANKALARM_WEB_ANSWER_MAX_MS`): a browser that goes silent must not hold `loop()` until the watchdog restarts the device
+
+Host tests: `tests/host/web_answer`.
 
 ### TankAlarm_Utils.h
 Utility functions:

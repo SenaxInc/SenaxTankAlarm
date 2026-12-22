@@ -22,6 +22,8 @@
 #include <Arduino.h>
 #include <Wire.h>
 #include <ArduinoJson.h>
+// The text of an answer to a browser (host-tested in tests/host/web_answer)
+#include <TankAlarm_WebAnswer.h>
 #include <memory>
 #include <new>
 #if defined(ARDUINO_OPTA) || defined(ARDUINO_PORTENTA_H7_M7) || defined(ARDUINO_PORTENTA_H7_M4)
@@ -1202,18 +1204,10 @@ static void respondJson(EthernetClient &client, const String &body) {
   client.println(body.length());
   client.println(F("Cache-Control: no-cache, no-store, must-revalidate"));
   client.println();
-  
-  // Send in chunks to avoid memory issues with large strings
-  const size_t chunkSize = 512;
-  size_t remaining = body.length();
-  size_t offset = 0;
-  
-  while (remaining > 0) {
-    size_t toSend = (remaining < chunkSize) ? remaining : chunkSize;
-    client.write((const uint8_t*)body.c_str() + offset, toSend);
-    offset += toSend;
-    remaining -= toSend;
-  }
+
+  TankAlarmWebAnswer<EthernetClient> answer(client);
+  answer.text(body.c_str(), body.length());
+  answer.end();
 }
 
 static void respondStatus(EthernetClient &client, int status, const char *message) {
@@ -1257,19 +1251,9 @@ static void sendHtmlPage(EthernetClient &client, const char *html) {
   client.println(F("Cache-Control: no-cache, no-store, must-revalidate"));
   client.println();
 
-  const size_t bufSize = 128;
-  uint8_t buffer[bufSize];
-  size_t remaining = htmlLen;
-  const char* ptr = html;
-
-  while (remaining > 0) {
-    size_t chunk = (remaining < bufSize) ? remaining : bufSize;
-    for (size_t i = 0; i < chunk; i++) {
-        buffer[i] = pgm_read_byte_near(ptr++);
-    }
-    client.write(buffer, chunk);
-    remaining -= chunk;
-  }
+  TankAlarmWebAnswer<EthernetClient> answer(client);
+  answer.text(html, htmlLen);
+  answer.end();
 }
 
 static void sendSensorJson(EthernetClient &client) {
@@ -1337,9 +1321,8 @@ static void sendSensorJson(EthernetClient &client) {
     }
   }
 
-  // BugFix v1.6.2 (M-14): Stream JSON directly to client instead of materializing
-  // the entire response in a String. measureJson() provides Content-Length, then
-  // serializeJson() writes directly to the EthernetClient socket.
+  // BugFix v1.6.2 (M-14): the document goes out without a String of the whole answer.
+  // measureJson() gives the Content-Length.
   size_t jsonLen = measureJson(doc);
   client.println(F("HTTP/1.1 200 OK"));
   client.println(F("Content-Type: application/json"));
@@ -1348,7 +1331,9 @@ static void sendSensorJson(EthernetClient &client) {
   client.println(jsonLen);
   client.println(F("Cache-Control: no-cache, no-store, must-revalidate"));
   client.println();
-  serializeJson(doc, client);
+  TankAlarmWebAnswer<EthernetClient> answer(client);
+  serializeJson(doc, answer);
+  answer.end();
 }
 
 // ============================================================================

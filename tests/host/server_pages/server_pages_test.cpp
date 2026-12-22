@@ -108,8 +108,14 @@ static void respondStatus(EthernetClient &client, int code, const String &messag
   respondStatus(client, code, message.c_str());
 }
 static void beginChunkedCsvDownload(EthernetClient &, const String &name) { download = std::string(name.c_str()) + "\n"; }
-static void sendChunk(EthernetClient &, const char *data, size_t length) { download.append(data, length); }
-static void endChunkedResponse(EthernetClient &) {}
+template <typename Client>
+struct TankAlarmWebAnswer {
+  explicit TankAlarmWebAnswer(Client &) {}
+};
+static void sendChunk(TankAlarmWebAnswer<EthernetClient> &, const char *data, size_t length) {
+  download.append(data, length);
+}
+static void endChunkedResponse(TankAlarmWebAnswer<EthernetClient> &) {}
 
 #include <server_pages_common.inc>
 #include <server_pages_blocks.inc>

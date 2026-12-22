@@ -57,6 +57,8 @@
 // Each client's solar panel, day by day, from its daily reports and its panel alarms (it needs
 // ArduinoJson, so TankAlarm_Common.h does not include it; host-tested in tests/host/panel_day)
 #include <TankAlarm_PanelDay.h>
+// The text of an answer to a browser (host-tested in tests/host/web_answer)
+#include <TankAlarm_WebAnswer.h>
 
 #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
   #include "netsocket/NetworkInterface.h"
@@ -3519,8 +3521,7 @@ static void checkForFirmwareUpdate();
 static void enableDfuMode();
 static void handleWebRequests();
 static bool readHttpRequest(EthernetClient &client, String &method, String &path, String &body, size_t &contentLength, bool &bodyTooLarge, char *sessionHdr, size_t sessionHdrSize);
-static void respondHtml(EthernetClient &client, const String &body);
-static void sendStringRange(EthernetClient &client, const String &str, size_t start, size_t end);
+static void serveFile(EthernetClient &client, const char *html, bool overlay = false);
 static void respondJson(EthernetClient &client, const String &body, int status);
 static bool respondJson(EthernetClient &client, const JsonDocument &doc, int status);
 static void respondJson(EthernetClient &client, const String &body);
@@ -3528,9 +3529,8 @@ static bool respondJson(EthernetClient &client, const JsonDocument &doc);
 // Note: respondStatus is forward-declared earlier in the file (before requireValidPin)
 
 static void beginChunkedCsvDownload(EthernetClient &client, const String &filename);
-static void sendChunk(EthernetClient &client, const char *data, size_t len);
-static void sendChunk(EthernetClient &client, const String &data);
-static void endChunkedResponse(EthernetClient &client);
+static void sendChunk(TankAlarmWebAnswer<EthernetClient> &answer, const char *data, size_t len);
+static void endChunkedResponse(TankAlarmWebAnswer<EthernetClient> &answer);
 static size_t buildSerialLogCsvLine(char *out, size_t outSize, const SerialLogEntry &entry, const char *clientLabel);
 static uint8_t serialLogsPassedOver(const SerialLogEntry *entries, uint8_t size, uint8_t count, uint8_t writeIndex, double sinceEpoch, int maxEntries);
 static void addEpochSeconds(JsonObject obj, const char *key, double epoch);
@@ -3927,7 +3927,8 @@ static void handleSerialLogsDownload(EthernetClient &client, const String &query
   filename += F("-serial.csv");
 
   beginChunkedCsvDownload(client, filename);
-  sendChunk(client, "timestamp,level,source,client,message\n", strlen("timestamp,level,source,client,message\n"));
+  TankAlarmWebAnswer<EthernetClient> answer(client);
+  sendChunk(answer, "timestamp,level,source,client,message\n", strlen("timestamp,level,source,client,message\n"));
 
   auto emitCsvLine = [&](const SerialLogEntry &entry, const char *clientLabel) {
     if (entry.message[0] == '\0') {
@@ -3936,7 +3937,7 @@ static void handleSerialLogsDownload(EthernetClient &client, const String &query
     char line[640];
     size_t len = buildSerialLogCsvLine(line, sizeof(line), entry, clientLabel);
     if (len > 0) {
-      sendChunk(client, line, len);
+      sendChunk(answer, line, len);
     }
   };
 
@@ -3972,7 +3973,7 @@ static void handleSerialLogsDownload(EthernetClient &client, const String &query
     }
   }
 
-  endChunkedResponse(client);
+  endChunkedResponse(answer);
 }
 
 static void handleSerialRequestPost(EthernetClient &client, const String &body) {
@@ -11987,114 +11988,34 @@ static void serveCss(EthernetClient &client) {
   client.println(F("Cache-Control: public, max-age=3600"));
   client.println();
 
-  const char* ptr = STYLE_CSS;
-  size_t remaining = cssLen;
-  const size_t bufSize = 64; 
-  uint8_t buffer[bufSize];
-
-  while (remaining > 0) {
-    size_t chunk = (remaining < bufSize) ? remaining : bufSize;
-    for (size_t i = 0; i < chunk; i++) {
-        buffer[i] = pgm_read_byte_near(ptr++);
-    }
-    client.write(buffer, chunk);
-    remaining -= chunk;
-  }
+  TankAlarmWebAnswer<EthernetClient> answer(client);
+  answer.text(STYLE_CSS, cssLen);
+  answer.end();
 }
 
-static void serveFile(EthernetClient &client, const char* htmlContent) {
-  size_t htmlLen = strlen_P(htmlContent);
-  
-  // For very large HTML files, serve directly from PROGMEM without building a String
-  // to avoid memory exhaustion. Skip loading overlay injection for these files.
-  const size_t LARGE_FILE_THRESHOLD = 32768;  // 32KB threshold
-  if (htmlLen > LARGE_FILE_THRESHOLD) {
-    client.println(F("HTTP/1.1 200 OK"));
-    client.println(F("Content-Type: text/html"));
-    client.println(F("Connection: close"));
-    client.println(F("Cache-Control: no-store"));
-    client.print(F("Content-Length: "));
-    client.println(htmlLen);
-    client.println();
-    
-    // Send HTML content in chunks directly from PROGMEM
-    // Use static buffer to avoid stack overflow on memory-constrained devices
-    const size_t chunkSize = 512;
-    static char buffer[chunkSize];
-    size_t remaining = htmlLen;
-    size_t offset = 0;
-    
-    while (remaining > 0) {
-      size_t toRead = (remaining < chunkSize) ? remaining : chunkSize;
-      for (size_t i = 0; i < toRead; ++i) {
-        buffer[i] = (char)pgm_read_byte_near(htmlContent + offset + i);
+// The largest page that gets the loading overlay without being asked for it.
+#define PAGE_OVERLAY_MAX_BYTES 32768
+
+// Sends a page straight out of flash: no copy of it is made in memory. A spinner covers it until it
+// has loaded: its markup goes in behind <body>, and the script that takes it away again in front of
+// the last </body> (one inside a script is not taken for it). Pages with a spinner of their own and
+// those over PAGE_OVERLAY_MAX_BYTES go out as they are, the latter unless `overlay` asks for it.
+static void serveFile(EthernetClient &client, const char *html, bool overlay) {
+  static const char kOverlay[] = "<div id=\"loading-overlay\"><div class=\"spinner\"></div></div>";
+  static const char kHideOverlay[] = "<script>setTimeout(function(){var o=document.getElementById('loading-overlay');if(o)o.style.display='none'},5000);window.addEventListener('load',()=>{const ov=document.getElementById('loading-overlay');if(ov){ov.style.display='none';ov.classList.add('hidden');}});</script>";
+
+  const size_t length = strlen(html);
+  size_t overlayAt = 0;  // 0: none
+  size_t hideAt = length;
+  if ((overlay || length <= PAGE_OVERLAY_MAX_BYTES) && strstr(html, "loading-overlay") == nullptr) {
+    const char *body = strstr(html, "<body");
+    const char *bodyEnd = body ? strchr(body, '>') : nullptr;
+    if (bodyEnd) {
+      overlayAt = (size_t)(bodyEnd - html) + 1;
+      for (const char *close = strstr(bodyEnd, "</body>"); close; close = strstr(close + 1, "</body>")) {
+        hideAt = (size_t)(close - html);
       }
-      client.write((const uint8_t*)buffer, toRead);
-      offset += toRead;
-      remaining -= toRead;
     }
-    return;
-  }
-  
-  // For smaller files, use the original method with loading overlay injection
-  String body;
-  body.reserve(htmlLen + 128);
-  for (size_t i = 0; i < htmlLen; ++i) {
-    body += (char)pgm_read_byte_near(htmlContent + i);
-  }
-  respondHtml(client, body);
-}
-
-static void streamProgmemRange(EthernetClient &client, const char *flashPtr, size_t start, size_t end) {
-  if (start >= end) return;
-  const size_t chunkSize = 512;
-  uint8_t buffer[chunkSize];
-  size_t remaining = end - start;
-  size_t offset = start;
-  while (remaining > 0) {
-    size_t toWrite = (remaining < chunkSize) ? remaining : chunkSize;
-    for (size_t i = 0; i < toWrite; i++) {
-      buffer[i] = pgm_read_byte_near(flashPtr + offset + i);
-    }
-    client.write(buffer, toWrite);
-    offset += toWrite;
-    remaining -= toWrite;
-  }
-}
-
-static void serveServerSettingsPage(EthernetClient &client) {
-  const size_t htmlLen = strlen(SERVER_SETTINGS_HTML);
-
-  const char *bodyTag = strstr(SERVER_SETTINGS_HTML, "<body");
-  size_t bodyEndIdx = 0;
-  if (bodyTag) {
-    const char *tagEnd = strchr(bodyTag, '>');
-    if (tagEnd) {
-      bodyEndIdx = (tagEnd - SERVER_SETTINGS_HTML) + 1;
-    }
-  }
-
-  // Use the LAST "</body>" (matches respondHtml's lastIndexOf convention) so a
-  // literal "</body>" inside inline script cannot create an early injection point.
-  const char *bodyCloseTag = nullptr;
-  for (const char *p = strstr(SERVER_SETTINGS_HTML, "</body>"); p != nullptr;
-       p = strstr(p + 1, "</body>")) {
-    bodyCloseTag = p;
-  }
-  size_t insertAt = htmlLen;
-  if (bodyCloseTag) {
-    insertAt = bodyCloseTag - SERVER_SETTINGS_HTML;
-  }
-
-  const char *overlayMarkup = "<div id=\"loading-overlay\"><div class=\"spinner\"></div></div>";
-  const char *hideScript = "<script>setTimeout(function(){var o=document.getElementById('loading-overlay');if(o)o.style.display='none'},5000);window.addEventListener('load',()=>{const ov=document.getElementById('loading-overlay');if(ov){ov.style.display='none';ov.classList.add('hidden');}});</script>";
-
-  const size_t overlayLen = strlen(overlayMarkup);
-  const size_t scriptLen = strlen(hideScript);
-
-  size_t totalLen = htmlLen + scriptLen;
-  if (bodyEndIdx > 0) {
-    totalLen += overlayLen;
   }
 
   client.println(F("HTTP/1.1 200 OK"));
@@ -12102,22 +12023,20 @@ static void serveServerSettingsPage(EthernetClient &client) {
   client.println(F("Connection: close"));
   client.println(F("Cache-Control: no-store"));
   client.print(F("Content-Length: "));
-  client.println(totalLen);
+  client.println(length + (overlayAt > 0 ? strlen(kOverlay) + strlen(kHideOverlay) : 0));
   client.println();
 
-  if (bodyEndIdx > 0) {
-    streamProgmemRange(client, SERVER_SETTINGS_HTML, 0, bodyEndIdx);
-    client.write((const uint8_t*)overlayMarkup, overlayLen);
-    streamProgmemRange(client, SERVER_SETTINGS_HTML, bodyEndIdx, insertAt);
-  } else {
-    streamProgmemRange(client, SERVER_SETTINGS_HTML, 0, insertAt);
+  TankAlarmWebAnswer<EthernetClient> answer(client);
+  answer.text(html, overlayAt);
+  if (overlayAt > 0) {
+    answer.text(kOverlay);
   }
-
-  // Stream hide script
-  client.write((const uint8_t*)hideScript, scriptLen);
-
-  // Stream remainder
-  streamProgmemRange(client, SERVER_SETTINGS_HTML, insertAt, htmlLen);
+  answer.text(html + overlayAt, hideAt - overlayAt);
+  if (overlayAt > 0) {
+    answer.text(kHideOverlay);
+  }
+  answer.text(html + hideAt, length - hideAt);
+  answer.end();
 }
 
 static void handleSessionCheck(EthernetClient &client, const char *sessionHdr) {
@@ -12284,7 +12203,7 @@ static void handleWebRequests() {
   } else if (method == "GET" && path == "/contacts") {
     serveFile(client, CONTACTS_MANAGER_HTML);
   } else if (method == "GET" && path == "/server-settings") {
-    serveServerSettingsPage(client);
+    serveFile(client, SERVER_SETTINGS_HTML, true);
   } else if (method == "GET" && path == "/email-format") {
     serveFile(client, EMAIL_FORMAT_HTML);
   } else if (method == "GET" && path == "/email-setup") {
@@ -12781,98 +12700,6 @@ static String getQueryParam(const String &query, const char *key) {
   return String();
 }
 
-/**
- * Stream a substring of a String to the client in 512-byte chunks.
- * Avoids creating a temporary String copy for the substring.
- */
-static void sendStringRange(EthernetClient &client, const String &str, size_t start, size_t end) {
-  const size_t chunkSize = 512;
-  const char *data = str.c_str();
-  size_t offset = start;
-  while (offset < end) {
-    size_t toSend = end - offset;
-    if (toSend > chunkSize) toSend = chunkSize;
-    client.write((const uint8_t*)(data + offset), toSend);
-    offset += toSend;
-  }
-}
-
-/**
- * Send an HTML response, injecting the loading-overlay spinner inline.
- *
- * Previous implementation created up to 3 String copies (output = body,
- * rebuilt = reassembled, output = rebuilt). This version streams the
- * original body directly, injecting the overlay and hide-script between
- * chunks so peak RAM stays at ~1x body size instead of ~3x.
- */
-static void respondHtml(EthernetClient &client, const String &body) {
-  const char *overlayMarkup = "<div id=\"loading-overlay\"><div class=\"spinner\"></div></div>";
-  const char *hideScript = "<script>setTimeout(function(){var o=document.getElementById('loading-overlay');if(o)o.style.display='none'},5000);window.addEventListener('load',()=>{const ov=document.getElementById('loading-overlay');if(ov){ov.style.display='none';ov.classList.add('hidden');}});</script>";
-
-  const size_t overlayLen = strlen(overlayMarkup);
-  const size_t scriptLen  = strlen(hideScript);
-
-  // Check if overlay is already embedded (e.g. by update_html.py)
-  bool needsOverlay = (body.indexOf("loading-overlay") < 0);
-
-  // Find injection points in the original body
-  int bodyStart = -1, bodyEnd = -1, bodyClose = -1;
-  if (needsOverlay) {
-    bodyStart = body.indexOf("<body");
-    bodyEnd   = (bodyStart >= 0) ? body.indexOf('>', bodyStart) : -1;
-    bodyClose = body.lastIndexOf("</body>");
-  }
-
-  // Calculate total content length without building a new String
-  size_t totalLen = body.length();
-  bool injectBoth  = (bodyEnd >= 0 && bodyClose > bodyEnd);
-  bool injectAfter = (bodyEnd >= 0 && bodyClose <= bodyEnd);  // <body> but no </body>
-  if (needsOverlay) {
-    if (injectBoth) {
-      totalLen += overlayLen + scriptLen;
-    } else if (injectAfter) {
-      totalLen += overlayLen + scriptLen;
-    } else {
-      totalLen += scriptLen;  // append script at end
-    }
-  }
-
-  // Send HTTP headers
-  client.println(F("HTTP/1.1 200 OK"));
-  client.println(F("Content-Type: text/html"));
-  client.println(F("Connection: close"));
-  client.println(F("Cache-Control: no-store"));
-  client.print(F("Content-Length: "));
-  client.println(totalLen);
-  client.println();
-
-  // Stream body parts, injecting overlay inline
-  if (needsOverlay && injectBoth) {
-    // Part 1: everything up to and including <body...>
-    sendStringRange(client, body, 0, (size_t)(bodyEnd + 1));
-    // Part 2: overlay markup (from flash-string literal)
-    client.write((const uint8_t*)overlayMarkup, overlayLen);
-    // Part 3: content between <body...> and </body>
-    sendStringRange(client, body, (size_t)(bodyEnd + 1), (size_t)bodyClose);
-    // Part 4: hide script
-    client.write((const uint8_t*)hideScript, scriptLen);
-    // Part 5: </body> onwards
-    sendStringRange(client, body, (size_t)bodyClose, body.length());
-  } else if (needsOverlay && injectAfter) {
-    sendStringRange(client, body, 0, (size_t)(bodyEnd + 1));
-    client.write((const uint8_t*)overlayMarkup, overlayLen);
-    sendStringRange(client, body, (size_t)(bodyEnd + 1), body.length());
-    client.write((const uint8_t*)hideScript, scriptLen);
-  } else if (needsOverlay) {
-    // No <body> tag found — just append the script
-    sendStringRange(client, body, 0, body.length());
-    client.write((const uint8_t*)hideScript, scriptLen);
-  } else {
-    // Overlay already present — stream as-is
-    sendStringRange(client, body, 0, body.length());
-  }
-}
-
 static void respondJson(EthernetClient &client, const String &body, int status) {
   client.print(F("HTTP/1.1 "));
   client.print(status);
@@ -12892,17 +12719,9 @@ static void respondJson(EthernetClient &client, const String &body, int status) 
   client.println(body.length());
   client.println();
   
-  // Send in chunks to avoid memory issues with large strings
-  const size_t chunkSize = 512;
-  size_t remaining = body.length();
-  size_t offset = 0;
-  
-  while (remaining > 0) {
-    size_t toSend = (remaining < chunkSize) ? remaining : chunkSize;
-    client.write((const uint8_t*)body.c_str() + offset, toSend);
-    offset += toSend;
-    remaining -= toSend;
-  }
+  TankAlarmWebAnswer<EthernetClient> answer(client);
+  answer.text(body.c_str(), body.length());
+  answer.end();
   client.flush();
 }
 
@@ -12920,7 +12739,9 @@ static bool respondJson(EthernetClient &client, const JsonDocument &doc, int sta
   client.print(F("Content-Length: "));
   client.println(length);
   client.println();
-  return serializeJson(doc, client) > 0;
+  TankAlarmWebAnswer<EthernetClient> answer(client);
+  serializeJson(doc, answer);
+  return answer.end();
 }
 
 // Convenience overloads defaulting to HTTP 200
@@ -12943,22 +12764,21 @@ static void beginChunkedCsvDownload(EthernetClient &client, const String &filena
   client.println();
 }
 
-static void sendChunk(EthernetClient &client, const char *data, size_t len) {
+// One piece of an answer whose length is not known in advance.
+static void sendChunk(TankAlarmWebAnswer<EthernetClient> &answer, const char *data, size_t len) {
   if (!data || len == 0) {
     return;
   }
-  client.print(len, HEX);
-  client.print("\r\n");
-  client.write(reinterpret_cast<const uint8_t *>(data), len);
-  client.print("\r\n");
+  char size[12];
+  snprintf(size, sizeof(size), "%X\r\n", (unsigned)len);
+  answer.text(size);
+  answer.text(data, len);
+  answer.text("\r\n");
 }
 
-static void sendChunk(EthernetClient &client, const String &data) {
-  sendChunk(client, data.c_str(), data.length());
-}
-
-static void endChunkedResponse(EthernetClient &client) {
-  client.print("0\r\n\r\n");
+static void endChunkedResponse(TankAlarmWebAnswer<EthernetClient> &answer) {
+  answer.text("0\r\n\r\n");
+  answer.end();
 }
 
 static size_t buildSerialLogCsvLine(char *out, size_t outSize, const SerialLogEntry &entry, const char *clientLabel) {
