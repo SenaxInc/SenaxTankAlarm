@@ -12,7 +12,7 @@ How the Server stores past readings, how long it keeps them, and how they can be
 | **Warm** | `/fs/history/daily_YYYYMM.json` | One row per sensor and day: the current month and the 3 before it | `/api/history/compare` and `/api/history/yoy`, and the monthly archive |
 | **Archive** | FTP server, `<path>/history/YYYYMM_history.json` | One summary per sensor and month (lowest, highest, average, number of readings) and the month's alarms, if FTP is set up | The same two addresses |
 
-**What this means for the History page:** it draws the hot tier only. Its range list goes up to two years, but a chart never holds more than the last 90 readings of a sensor. A Client that reports once a day fills that in three months, one that reports every half hour in two days. The daily summaries and the archives are there for longer looks, but no page shows them yet.
+**What this means for the History page:** it draws the hot tier only. Its range list goes up to two years, but a chart never holds more than the last 90 readings of a sensor (`dataInfo.readingsPerSensor`), and the page says so above the charts. A Client that reports once a day fills that in three months, one that reports every half hour in two days. The daily summaries and the archives are there for longer looks, but no page shows them yet.
 
 A Client does not send every sample. It reports at its start, after a configuration, on an alarm, on a change (if **Report on Change** is set), on request and once a day, and only what it reports can enter the history.
 
@@ -220,7 +220,7 @@ The answer holds:
 - `sensors[]`: `client`, `site`, `sensorIndex`, `label`, `currentLevel`, `change24h` (left out when it is not known), the readings, and `objectType` and `measurementUnit` where the Server knows them (a tank is shown in feet and inches, a wellhead in psi)
 - `alarms[]`: `timestamp`, `site`, `clientUid`, `sensorIndex`, `type` (`HIGH` or `LOW`), `level`, `cleared`, `clearedAt`. The Server keeps the last 50 alarms in RAM, and they are gone after a restart
 - `voltage[]`: `timestamp`, `voltage`, `client`
-- `settings` and `dataInfo`: retention, last archive, which tiers hold data
+- `settings` and `dataInfo`: retention, last archive, which tiers hold data, how many readings of each sensor there can be
 
 ### GET /api/history/compare
 

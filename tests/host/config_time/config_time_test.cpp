@@ -493,7 +493,11 @@ static int prunes = 0;
 static void pruneOrphanedSensorRecords(const char *) { ++prunes; }
 static int otaResults = 0;
 static void handleOtaResult(const char *, const char *, JsonDocument &, double) { ++otaResults; }
-static void logTransmission(const char *, const char *, const char *, const char *, const char *) {}
+// The Transmission Log's entries: what kind, its status, and what is said of it.
+static std::vector<std::string> transmissions;
+static void logTransmission(const char *, const char *, const char *type, const char *status, const char *detail) {
+  transmissions.push_back(std::string(type) + " " + status + ": " + detail);
+}
 static uint8_t purgePendingConfigNotes(const char *) { return 0; }
 static void injectCalibrationIntoConfig(const char *, JsonDocument &) {}  // no learned calibration
 static SensorRecord *findSensorByHash(const char *, uint8_t) { return nullptr; }
@@ -610,6 +614,7 @@ static void start() {
   memset(gClientConfigs, 0, sizeof(gClientConfigs));
   gClientConfigCount = 0;
   serverLog.clear();
+  transmissions.clear();
   sent.clear();
   snapshotSaves = 0;
   cacheFileTimes.clear();
@@ -821,7 +826,7 @@ static void ack(const char *json, double epoch = 1780000700.0) {
 
 static bool unchanged(const ClientConfigSnapshot &snap, const char *status, double ackEpoch) {
   return snap.pendingDispatch && snap.dispatchAttempts == 2 && strcmp(snap.lastAckStatus, status) == 0 &&
-         snap.lastAckEpoch == ackEpoch && prunes == 0 && snapshotSaves == 0;
+         snap.lastAckEpoch == ackEpoch && prunes == 0 && snapshotSaves == 0 && transmissions.empty();
 }
 
 static void testAckForAnotherConfig() {
@@ -864,11 +869,12 @@ static void testAckForTheCurrentConfig() {
   CHECK(strcmp(snap.lastAckStatus, "applied") == 0 && snap.lastAckEpoch == 1780000700.0);
   CHECK(prunes == 1 && snapshotSaves == 1);
   CHECK(serverLog.size() == 1 && serverLog[0] == "info config: Config ACK received");
+  CHECK(transmissions.size() == 1 && transmissions[0] == "config applied: Client applied the config");
 
   // A late one for an older config, after it: the record stays.
   ack("{\"c\":\"dev:c1\",\"st\":\"failed\",\"cv\":\"BBBB0001\"}", 1780000800.0);
   CHECK(!snap.pendingDispatch && strcmp(snap.lastAckStatus, "applied") == 0 && snap.lastAckEpoch == 1780000700.0);
-  CHECK(prunes == 1 && snapshotSaves == 1);
+  CHECK(prunes == 1 && snapshotSaves == 1 && transmissions.size() == 1);
 
   // Failed, for the config held: its dispatch ends, as before this change.
   ClientConfigSnapshot &failed = pendingClient();
@@ -876,6 +882,11 @@ static void testAckForTheCurrentConfig() {
   CHECK(!failed.pendingDispatch && failed.dispatchAttempts == 0);
   CHECK(strcmp(failed.lastAckStatus, "failed") == 0 && failed.lastAckEpoch == hostNow);
   CHECK(prunes == 0 && snapshotSaves == 1);
+  // With the client's own words, and with its status when it says nothing.
+  CHECK(transmissions.size() == 1 && transmissions[0] == "config failed: Flash persistence failed");
+  pendingClient();
+  ack("{\"c\":\"dev:c1\",\"st\":\"rejected\",\"cv\":\"BBBB0002\"}");
+  CHECK(transmissions.size() == 1 && transmissions[0] == "config failed: rejected");
 }
 
 static void testAckOthers() {
