@@ -662,7 +662,7 @@ Blues expansion. In that time it writes a note of its own into `_health.qo` and 
 one when the supply is back. This route brings those notes to the server. The server sends an email to
 the contacts ticked under **Server Settings → Admin Email Recipients**, and to nobody else.
 
-You need Route #5 for the email, and firmware newer than v2.3.1 on the client and on the server.
+You need Route #5 for the email, and firmware v2.4.0 or newer on the client and on the server.
 
 ### 8a. Create the Route
 

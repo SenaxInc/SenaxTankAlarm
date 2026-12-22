@@ -70,7 +70,7 @@ After 49 hours without a word the Server marks a Client as stale and sends one t
    - *Some time ago:* power, antenna or coverage. Go on with 2.
    - *Just now:* the fault is behind it. Look at Route #1 and at the Server.
 2. **Was the battery going down?** Look at the last `VIN` on its card and at its panel badge on the site page. At 11.5V the Client stops measuring, and near that voltage a SunSaver switches its LOAD output off. It comes back by itself when the battery recovers.
-3. **Did its supply go?** With firmware after v2.3.1 the Client's modem says so. In Notehub, look for an event `_health.qo` of the Client with `{usb-disabled}` in its text. With [Route #6](NOTEHUB_ROUTES_SETUP.md#step-8-create-route-6--powertoserverrelay-optional) the Server sends an email, and the **Transmission Log** has an entry `power`.
+3. **Did its supply go?** From v2.4.0 on the Client's modem says so. In Notehub, look for an event `_health.qo` of the Client with `{usb-disabled}` in its text. With [Route #6](NOTEHUB_ROUTES_SETUP.md#step-8-create-route-6--powertoserverrelay-optional) the Server sends an email, and the **Transmission Log** has an entry `power`.
 4. **At the site:** measure the 12-24V at the Client's terminals, look at both antennas and their plugs, and press **RESET**. A Client reports right after its start.
 
 ---
@@ -91,7 +91,7 @@ The Client goes on measuring meanwhile. It keeps its messages and sends them lat
 
 - Both cellular antennas must be connected, and outside of a metal enclosure.
 - Try the Client in another place, or a better antenna. The Notecard shows 0 to 4 bars. With one bar or none, messages arrive late.
-- Firmware after v2.3.1 also does something about it itself: after 3 hours without contact (longer on a low battery) the Client asks the Notecard to connect, and after 24 hours it restarts it. When it is over, the **Transmission Log** has an entry `out_of_contact` with the hours and, in braces, the Notecard's own words for the reason.
+- From v2.4.0 on the firmware also does something about it itself: after 3 hours without contact (longer on a low battery) the Client asks the Notecard to connect, and after 24 hours it restarts it. When it is over, the **Transmission Log** has an entry `out_of_contact` with the hours and, in braces, the Notecard's own words for the reason.
 - The SIM and its data are built into the Notecard. There is no card to insert and no carrier setting (APN) to enter.
 - Blues keeps [its own checklist](https://dev.blues.io/support/troubleshooting-notecard/).
 
@@ -143,7 +143,7 @@ A Client up to v2.3.1 with several of these sensors names the reason of the one 
 
 **"Sensor stuck":** ten readings in a row that differ by less than 0.05. A tank that nobody uses does that too. Switch **Stuck Sensor Detection** off for it. Up to v2.3.1, switch it off for every float switch: it holds the alarm back.
 
-**0-10V sensors, float switches and pulse sensors** on the Opta's own inputs have known faults in v2.3.1: see [Known limitations](../../README.md#-known-limitations).
+**Float switches and pulse sensors** on the Opta's own inputs are not read up to v2.4.0: see [Known limitations](../../README.md#-known-limitations). **0-10V sensors** on them read about 8% low up to v2.3.1.
 
 ---
 
