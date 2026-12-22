@@ -938,7 +938,7 @@ static void unloadNote(SensorRecord &rec, const std::string &event, float emptie
   rec.lastUpdateEpoch = eventEpoch;
 }
 // A restart of the server: the registry file keeps a record's level and the time of it, and
-// not its fault. saveSensorRegistry()'s own statement writes the time and loadSensorRegistry()'s
+// not its fault. saveSensorRegistry()'s own statement writes the time and fillSensorRegistry()'s
 // reads it, from the file's text. With `olderFile`, the file is one that a version before this
 // field saved: it has the level and the time of the last update ("u"), and no time of the level.
 static void restart(SensorRecord &rec, bool olderFile = false) {
@@ -2045,7 +2045,7 @@ static void theHandlersOwnLines() {
   unloadValueTime(&rec, noteOf(unloadHead + ",\"t\":" + seconds(hostNow + 2 * HOUR) + "}"));
   onlyTheTime(rec, 0.0);
 
-  // loadSensorRegistry(): what the file has under "re", for a record and for one that the
+  // fillSensorRegistry(): what the file has under "re", for a record and for one that the
   // file holds twice. A file of a version before this field has none, and the time of the
   // record's last update ("u") does not stand in for it. The server's clock is not asked: at
   // a start it may not be set.

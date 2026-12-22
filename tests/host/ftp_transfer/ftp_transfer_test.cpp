@@ -21,6 +21,7 @@
 // clock is the test's (nothing sleeps), and it carries a watchdog of 30 s and the ticker.
 
 #include <ctype.h>
+#include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -33,7 +34,41 @@
 #include <string>
 #include <vector>
 
+// The memory that the code under test asks for, its JSON documents' too (ArduinoJson's allocator
+// takes it through these two): the test can refuse one request for it, or every one from there on.
+// A block that is held can still be made smaller, as on the board.
+static unsigned long memoryAsked = 0;        // how many requests there were
+static unsigned long memoryRefusedFrom = 0;  // the first that is refused, and the last (0: none is)
+static unsigned long memoryRefusedTo = 0;
+static bool memoryRefused() {
+  ++memoryAsked;
+  return memoryRefusedFrom != 0 && memoryAsked >= memoryRefusedFrom && memoryAsked <= memoryRefusedTo;
+}
+static std::map<void *, size_t> memoryBlocks;  // how large the block at an address is
+static void *hostMalloc(size_t size) {
+  void *const block = memoryRefused() ? nullptr : malloc(size);
+  if (block) {
+    memoryBlocks[block] = size;
+  }
+  return block;
+}
+static void *hostRealloc(void *held, size_t size) {
+  if (held == nullptr || size > memoryBlocks[held]) {
+    if (memoryRefused()) {
+      return nullptr;
+    }
+  }
+  void *const block = realloc(held, size);
+  if (block) {
+    memoryBlocks[block] = size;
+  }
+  return block;
+}
+#define malloc hostMalloc
+#define realloc hostRealloc
 #include <ArduinoJson.h>
+#undef malloc
+#undef realloc
 
 #include "Arduino.h"     // the suite's stub: F(), a Serial that keeps what is printed, String, IPAddress
 #include "FtpsErrors.h"  // the suite's stand-in for the FTPS library's error codes
@@ -1341,7 +1376,7 @@ static void ftpsTraceCallback(const char *) {}
 
 // The memory that the sketch itself asks for
 static bool sketchHasMemory = true;
-static void *sketchMalloc(size_t size) { return sketchHasMemory ? malloc(size) : nullptr; }
+static void *sketchMalloc(size_t size) { return sketchHasMemory ? hostMalloc(size) : nullptr; }
 #define malloc sketchMalloc
 #include <ftp_transfer_lifted.inc>  // the sketch's variables and functions, made the same way
 #undef malloc
@@ -3013,6 +3048,8 @@ static std::map<std::string, std::string> sampleBackup() {
         text += row;
       }
       text += "{\"end\":true}]";
+    } else if (name == "client_metadata.json") {
+      text = "[{\"c\":\"dev:860322068000001\",\"v\":12.5,\"ve\":1765400000}]";
     } else if (name.size() > 5 && name.compare(name.size() - 5, 5, ".json") == 0) {
       text = "{\"file\":\"" + name + "\",\"values\":[1,2,3],\"nested\":{\"on\":true}}";
     } else {
@@ -3033,10 +3070,12 @@ static void putBackupOnServer(const std::map<std::string, std::string> &backup) 
 }
 
 // One of the server's own files, with a mark that tells where the text is from. A .json file is
-// JSON, as the server's are: a restore takes no other.
+// JSON, a list where the server's is one: a restore takes no other.
 static std::string fileText(const char *mark, const std::string &remoteName) {
   if (remoteName.size() > 5 && remoteName.compare(remoteName.size() - 5, 5, ".json") == 0) {
-    return std::string("{\"from\":\"") + mark + "\",\"file\":\"" + remoteName + "\"}";
+    const std::string object = std::string("{\"from\":\"") + mark + "\",\"file\":\"" + remoteName + "\"}";
+    const bool list = remoteName == "sensor_registry.json" || remoteName == "client_metadata.json";
+    return list ? "[" + object + "]" : object;
   }
   return std::string(mark) + " " + remoteName + "\n";
 }
@@ -3608,6 +3647,7 @@ static void testTakenUp() {
     gSensorRegistryDirty = gClientMetadataDirty = false;
     FtpResult result = performFtpRestoreDetailed();
     CHECK(result.success && result.filesFailed == 0);
+    CHECK(!printed("Contacts restored, without the opt-outs"));  // it had no contacts of its own
     CHECK(gSensorRecordCount == 3 && gClientMetadataCount == 2);
     SensorRecord *rec = findSensorByHash("dev:111", 1);
     CHECK(rec && strcmp(rec->label, "Oil") == 0 && rec->userNumber == 7 && rec->currentValue == 50.5f);
@@ -3654,8 +3694,18 @@ static void testTakenUp() {
       CHECK(storeContactsConfig(now) == CONTACTS_WRITTEN && gContactsCacheValid);
     }
     addSensor("dev:333", 1, "West", 5.0f, 1766359000.0, 1766000000.0);  // set up since
+    laterSaves.clear();
     result = performFtpRestoreDetailed();
     CHECK(result.success && result.filesFailed == 0);
+    // (It was in the text already when each file was written: a restart right after it loses none.)
+    CHECK(laterSaves.empty() && restoredFiles[CONTACTS_CONFIG_PATH] == localFiles[CONTACTS_CONFIG_PATH]);
+    CHECK(restoredFiles["/history_settings.json"] == localFiles["/history_settings.json"]);
+    CHECK(!printed("Contacts restored, without the opt-outs"));
+    const HistorySettings merged = gHistorySettings;
+    gHistorySettings = HistorySettings{90, 24, true, 3, 0.0, 0.0, 0};
+    gLastDailyRollupDate = 0;
+    loadHistorySettings();
+    CHECK(gHistorySettings.lastFtpSyncEpoch == merged.lastFtpSyncEpoch && gLastDailyRollupDate == 20251220);
     CHECK(gHistorySettings.hotTierRetentionDays == 60 && !gHistorySettings.ftpArchiveEnabled);
     CHECK(gHistorySettings.lastFtpSyncEpoch == 1766300000.0 && gHistorySettings.lastPruneEpoch == 1766310000.0);
     CHECK(gHistorySettings.totalRecordsPruned == 21 && gLastDailyRollupDate == 20251220);
@@ -3811,8 +3861,180 @@ static void testTakenUp() {
     CHECK(!findSensorByHash("dev:900", 1) && !findSensorByHash("dev:901", 1) && findSensorByHash("dev:902", 1));
     rec = findSensorByHash("dev:222", 2);
     CHECK(rec && rec->currentValue == 82.5f && rec->lastUpdateEpoch == 1766359001.0);
+
+    // This server's own contacts do not read, or are damaged. No memory is wanting: the restore puts
+    // contacts in their place again, and says that nobody's opt-out since the backup is in them.
+    for (int damaged = 0; damaged < 2; ++damaged) {
+      resetWorld();
+      gConfig.ftpsEnabled = useFtps;
+      putBackupOnServer(backup);
+      localFiles[CONTACTS_CONFIG_PATH] = damaged ? "{\"contacts\":[],\"smsOptOut\":[\"+155501"
+                                                 : "{\"contacts\":[],\"smsOptOut\":[\"+15550100004\"]}";
+      if (!damaged) {
+        localUnreadable.insert(CONTACTS_CONFIG_PATH);
+      }
+      result = performFtpRestoreDetailed();
+      localUnreadable.clear();
+      CHECK(result.success && result.filesFailed == 0);
+      CHECK(localFiles[CONTACTS_CONFIG_PATH] == backup.at("contacts_config.json"));
+      CHECK(gStored[STORE_CONTACTS] == TANKALARM_STORED_READ);
+      CHECK(printed("Contacts restored, without the opt-outs since the backup"));
+    }
+
+    // Whole JSON of another kind than the file holds, and JSON that is no more than whole: not
+    // taken, and this server keeps what it has.
+    const char *const others[2][2] = {{"{\"end\":true}", "[1,2]"}, {"[{\"c\":\"dev:1\",\"l\":1.2.3}]", "{\"hotDays\":1.2.3}"}};
+    for (int kind = 0; kind < 2; ++kind) {
+      resetWorld();
+      gConfig.ftpsEnabled = useFtps;
+      std::map<std::string, std::string> files = backup;
+      files["sensor_registry.json"] = files["client_metadata.json"] = others[kind][0];
+      files["contacts_config.json"] = files["history_settings.json"] = others[kind][1];
+      putBackupOnServer(files);
+      putLocalFiles("local");
+      addSensor("dev:222", 1, "South", 81.5f, 1766359000.0, 1766000000.0);
+      findOrCreateClientMetadata("dev:222");
+      gSensorRegistryDirty = gClientMetadataDirty = false;
+      result = performFtpRestoreDetailed();
+      CHECK(result.success && result.filesFailed == 4);
+      for (const char *name : {"sensor_registry.json", "client_metadata.json", "contacts_config.json", "history_settings.json"}) {
+        CHECK(failedHas(result, name) && localFiles[localPathOf(name)] == fileText("local", name));
+        CHECK(printed(std::string("not taken: ") + name + " (it does not parse: " +
+                      (kind ? "InvalidInput" : "not the expected kind of document") + ")"));
+      }
+      CHECK(gSensorRecordCount == 1 && gClientMetadataCount == 1 && !gSensorRegistryDirty && !gClientMetadataDirty);
+      CHECK(gHistorySettings.hotTierRetentionDays == 90);
+    }
+
+    // The largest file there can be, with an opt-out of this server's own: it has room for it, or
+    // it is not taken. (One byte more than a file of the backup can have would not be written.)
+    for (int tooLarge = 0; tooLarge < 2; ++tooLarge) {
+      resetWorld();
+      gConfig.ftpsEnabled = useFtps;
+      const std::string optOut = ",\"smsOptOut\":[\"+15550100002\"]";
+      std::string text = "{\"contacts\":[],\"pad\":\"";
+      text += std::string(FTP_MAX_FILE_BYTES - text.size() - optOut.size() - 2 + tooLarge, 'x') + "\"}";
+      std::map<std::string, std::string> files = backup;
+      files["contacts_config.json"] = text;
+      putBackupOnServer(files);
+      JsonDocument now;
+      now["contacts"].to<JsonArray>();
+      now["smsOptOut"].add("+15550100002");
+      CHECK(storeContactsConfig(now) == CONTACTS_WRITTEN);
+      const std::string own = localFiles[CONTACTS_CONFIG_PATH];
+      result = performFtpRestoreDetailed();
+      CHECK(result.success && result.filesFailed == tooLarge);
+      CHECK(localFiles[CONTACTS_CONFIG_PATH] == (tooLarge ? own : text.substr(0, text.size() - 1) + optOut + "}"));
+      CHECK(tooLarge == (printed("contacts_config.json (no room for it with what this server has of its own)") ? 1 : 0));
+      CHECK(gContactsCacheValid == (tooLarge != 0));
+    }
     CHECK(!hostDog.bitten);
   }
+  gScenario.clear();
+}
+
+// A server that has gone on since its backup, and knows more than it of each of the four files that
+// memory has a copy of.
+static const char *const kHeldFiles[] = {"contacts_config.json", "sensor_registry.json", "client_metadata.json",
+                                         "history_settings.json"};
+static void setUpGoneOn(const std::map<std::string, std::string> &backup) {
+  resetWorld();
+  putBackupOnServer(backup);
+  addSensor("dev:222", 1, "South", 81.5f, 1766359000.0, 1766359000.0);
+  addSensor("dev:333", 1, "West", 5.0f, 1766359000.0, 1766000000.0);
+  ClientMetadata *meta = findOrCreateClientMetadata("dev:222");
+  meta->vinVoltage = 12.75f;
+  meta->vinVoltageEpoch = 1766359000.0;
+  findOrCreateClientMetadata("dev:333")->vinVoltageEpoch = 1766359000.0;
+  saveSensorRegistry();
+  saveClientMetadataCache();
+  gSensorRegistryDirty = gClientMetadataDirty = false;
+  gHistorySettings.lastFtpSyncEpoch = 1766300000.0;
+  gHistorySettings.lastPruneEpoch = 1766310000.0;
+  gHistorySettings.totalRecordsPruned = 21;
+  gLastDailyRollupDate = 20251220;
+  CHECK(saveHistorySettings());
+  JsonDocument contacts;
+  deserializeJson(contacts, "{\"contacts\":[{\"id\":\"c2\",\"name\":\"B\"}],\"smsOptOut\":[\"+15550100002\"],"
+                            "\"emailOptOut\":[\"b@example.com\"]}");
+  CHECK(storeContactsConfig(contacts) == CONTACTS_WRITTEN);
+  Serial.printed.clear();
+}
+
+// One of these files on the flash, and what memory has of it: the text that it would save.
+static std::string fileAndMemory(const std::string &remoteName) {
+  const std::string path = localPathOf(remoteName.c_str());
+  const std::string file = localFiles[path];
+  std::string held;
+  JsonDocument doc;
+  if (remoteName == "contacts_config.json") {
+    CHECK(readContactsConfig(doc) == TANKALARM_STORED_READ);
+    serializeJson(doc, held);
+  } else if (remoteName == "history_settings.json") {
+    populateHistorySettingsJson(doc);
+    serializeJson(doc, held);
+  } else {
+    if (remoteName == "sensor_registry.json") {
+      saveSensorRegistry();
+    } else {
+      saveClientMetadataCache();
+    }
+    held = localFiles[path];
+    localFiles[path] = file;
+  }
+  return file + "\n" + held;
+}
+
+// A restore that does not get the memory it asks for: each request for it is refused once, and
+// once with all those that come after it. A file is taken whole then, with what this server knows
+// beyond the backup, or not at all: the server's own file is as it was, what memory holds too, and
+// the restore names the file as one that failed. Without the memory to put its own sensors by, the
+// restore used to write the backup's over the file and report that it had worked, with the old
+// ones left in memory for the next save.
+static void testTakenUpShortOfMemory() {
+  const std::map<std::string, std::string> backup = recordsBackup();
+  std::string before[4], after[4];
+  setUpGoneOn(backup);
+  for (int f = 0; f < 4; ++f) before[f] = fileAndMemory(kHeldFiles[f]);
+  CHECK(performFtpRestoreDetailed().filesFailed == 0);
+  for (int f = 0; f < 4; ++f) {
+    after[f] = fileAndMemory(kHeldFiles[f]);
+    CHECK(after[f] != before[f]);
+  }
+
+  unsigned long refusedRuns = 0;
+  unsigned notTaken[4] = {0, 0, 0, 0};
+  for (int fromThereOn = 0; fromThereOn < 2; ++fromThereOn) {
+    for (unsigned long request = 1;; ++request) {
+      gScenario = "a restore with the memory refused at request " + std::to_string(request) +
+                  (fromThereOn ? " and from there on" : "");
+      setUpGoneOn(backup);
+      memoryAsked = 0;
+      memoryRefusedFrom = request;
+      memoryRefusedTo = fromThereOn ? ULONG_MAX : request;
+      const FtpResult result = performFtpRestoreDetailed();
+      memoryRefusedFrom = 0;
+      const bool refused = memoryAsked >= request;
+      unsigned named = 0;
+      for (int f = 0; f < 4; ++f) {
+        const bool failed = printed(std::string("FTP restore: not taken: ") + kHeldFiles[f] + " (");
+        CHECK(failedHas(result, kHeldFiles[f]) == failed);
+        if (kHeldFiles[f] == std::string("sensor_registry.json")) CHECK(gSensorRegistryDirty == !failed);
+        if (kHeldFiles[f] == std::string("client_metadata.json")) CHECK(gClientMetadataDirty == !failed);
+        CHECK(fileAndMemory(kHeldFiles[f]) == (failed ? before[f] : after[f]));
+        named += failed ? 1 : 0;
+        notTaken[f] += failed ? 1 : 0;
+      }
+      CHECK(result.filesFailed >= named && result.filesProcessed + result.filesFailed == kBackupFileCount);
+      CHECK(refused || result.filesFailed == 0);
+      if (!refused) {
+        break;  // more requests than a restore makes: all of them have been refused by now
+      }
+      ++refusedRuns;
+    }
+  }
+  CHECK(refusedRuns >= 60);
+  for (int f = 0; f < 4; ++f) CHECK(notTaken[f] >= 10);
   gScenario.clear();
 }
 
@@ -4748,6 +4970,7 @@ int main() {
   testRestore();
   testClientConfigRestore();
   testTakenUp();
+  testTakenUpShortOfMemory();
   testEmptied();
   testMonthArchive();
   testClientArchive();

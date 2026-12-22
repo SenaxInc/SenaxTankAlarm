@@ -56,7 +56,7 @@ calls:
   handleAlarm          alarmValueTime(rec, doc)
   handleDaily          dailyValueTime(rec, t), with the statement that reads the entry's time
   handleUnload         unloadValueTime(rec, doc)
-  loadSensorRegistry   loadedValueTime(rec, obj), and loadedAgainValueTime(existing, obj) for a
+  fillSensorRegistry   loadedValueTime(rec, obj), and loadedAgainValueTime(existing, obj) for a
                        record that the file holds twice
   saveSensorRegistry   savedValueTime(obj, rec): the statement that writes the time to the file
 
@@ -127,7 +127,7 @@ TIMES = [
      [("rec->", "static void dailyValueTime(SensorRecord *rec, JsonObject t)")], ["double sensorEpoch ="]),
     ("handleUnload",
      [("rec->", "static void unloadValueTime(SensorRecord *rec, JsonDocument &doc)")], []),
-    ("loadSensorRegistry",
+    ("fillSensorRegistry",
      [("rec.", "static void loadedValueTime(SensorRecord &rec, JsonObject obj)"),
       ("existing->", "static void loadedAgainValueTime(SensorRecord *existing, JsonObject obj)")], []),
 ]

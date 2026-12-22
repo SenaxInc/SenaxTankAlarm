@@ -1953,7 +1953,7 @@ static bool gPanelEstimatesFailed = false;        // the last write failed: try 
 static bool gPanelEstimatesSaveSoon = false;      // a removal, a restore or a change of the number
                                                   // of panels asks for a write soon
 static bool gPanelEstimatesTaken = false;         // the file was read, found absent or given up
-static bool gPanelEstimatesRestored = false;      // a restore wrote the file (performFtpRestoreDetailed())
+static bool gPanelEstimatesRestored = false;      // a restore wrote the file (takeRestoredFile())
 static uint8_t gPanelEstimatesLoadTries = 0;      // tries so far that could not read the file whole
 static unsigned long gPanelEstimatesLoadMillis = 0;  // when it was last tried
 static unsigned long gPanelEstimatesTryMillis = 0;   // when it was last written or tried
@@ -3715,10 +3715,12 @@ static void handleEmailOptOutPost(EthernetClient &client, const String &body);
 // Persistence: sensor registry and client metadata
 static void saveSensorRegistry();
 static void loadSensorRegistry();
+static void fillSensorRegistry(JsonArray arr);
 static uint8_t deduplicateSensorRecordsLinear();
 static void handleDebugSensors(EthernetClient &client, const String &method, const String &body, const String &queryString);
 static void saveClientMetadataCache();
 static void loadClientMetadataCache();
+static void fillClientMetadata(JsonArray arr);
 // Stale client alerting
 static void checkStaleClients();
 static void pruneStaleOrphanSensors(const char *clientUid, double now);
@@ -9523,12 +9525,49 @@ static void runFtpAutoBackupIfDue() {
   }
 }
 
-// What memory holds of a file that a restore has written over. The next save writes memory's copy
-// back, so a copy that does not take up the file undoes the restore: the contacts and the history
-// settings of before came back that way, and a server on a new board wrote the first client it
-// heard over the sensors and the client data of all of them. performFtpRestoreDetailed() calls
-// these for the files that came. (Its callers read the configurations, the calibrations and the
-// panel estimates again.)
+// The files of a backup that memory has a copy of. The next save writes memory's copy back, so a
+// file that is written and not taken up is lost again: the contacts and the history settings of
+// before came back that way, and a server on a new board wrote the first client it heard over the
+// sensors and the client data of all of them. takeRestoredFile() hands each of these files to its
+// function here, with the text that came. (The callers of a restore read the configurations, the
+// calibrations and the panel estimates again.)
+//
+// Each function answers whether the file was taken. All that can fail comes before the file is
+// written over: a file that is not taken, for want of memory too, leaves the server's own file and
+// what memory holds as they were, and is counted and named as one that failed. `why` gets the
+// reason.
+
+// Reads the text that came: a list of records, or one object. It is whole JSON
+// (ftpRestoredFileUsable()), and can still be more than there is memory for.
+static bool readRestoredText(JsonDocument &doc, const char *text, size_t len, bool wantArray, char *why,
+                             size_t whySize) {
+  const DeserializationError err = deserializeJson(doc, text, len);
+  if (!err && (wantArray ? doc.is<JsonArray>() : doc.is<JsonObject>())) {
+    return true;
+  }
+  snprintf(why, whySize, "it does not parse: %s", err ? err.c_str() : "not the expected kind of document");
+  return false;
+}
+
+// Puts the text of `doc` in place of the one that came. `text` has room for FTP_MAX_FILE_BYTES and
+// a 0 behind them.
+static bool putRestoredText(const JsonDocument &doc, char *text, size_t &len, char *why, size_t whySize) {
+  const size_t whole = measureJson(doc);
+  if (doc.overflowed() || whole > FTP_MAX_FILE_BYTES) {
+    snprintf(why, whySize, "no room for it with what this server has of its own");
+    return false;
+  }
+  len = serializeJson(doc, text, FTP_MAX_FILE_BYTES + 1);
+  return true;
+}
+
+static bool writeRestoredFile(const char *localPath, const char *text, size_t len, char *why, size_t whySize) {
+  if (writeBufferToFile(localPath, (const uint8_t *)text, len)) {
+    return true;
+  }
+  snprintf(why, whySize, "it could not be written");
+  return false;
+}
 
 // Everybody of `optedOut`, a list of people who want no more texts or emails as it was before the
 // restore, onto that list of the restored contacts. Returns true when that changed it.
@@ -9557,67 +9596,105 @@ static bool keepOptOuts(JsonDocument &contacts, JsonArrayConst optedOut, bool em
 }
 
 // The contacts: the backup's, from their next use on. One thing stays of those before: whoever has
-// opted out since the backup was made (`optOuts`, with the two lists of a contacts document).
-static void takeUpRestoredContacts(const JsonDocument &optOuts) {
-  gContactsCacheValid = false;
-  gContactsCache = String();
+// opted out since the backup was made. They go into the text before it is written, so that no
+// restart can come between the two.
+static bool restoreContacts(char *text, size_t len, char *why, size_t whySize) {
+  JsonDocument optOuts;  // the two lists that this server has
+  bool ownUnread = false;
+  {
+    JsonDocument own;
+    const TankAlarmStored found = readContactsConfig(own);
+    optOuts["smsOptOut"] = own["smsOptOut"];
+    optOuts["emailOptOut"] = own["emailOptOut"];
+    ownUnread = found == TANKALARM_STORED_UNREAD || found == TANKALARM_STORED_DAMAGED;
+  }
+  // The copy in memory reads whenever there is the memory for it. A file on the flash that does not
+  // read is another matter: this restore is what puts contacts in its place.
+  if (optOuts.overflowed() || (ownUnread && gContactsCacheValid)) {
+    snprintf(why, whySize, "no memory to read this server's opt-outs");
+    return false;
+  }
   JsonDocument contacts;
-  if (readContactsConfig(contacts) != TANKALARM_STORED_READ) {
-    return;
+  if (!readRestoredText(contacts, text, len, false, why, whySize)) {
+    return false;
   }
   const bool texts = keepOptOuts(contacts, optOuts["smsOptOut"].as<JsonArrayConst>(), false);
   const bool emails = keepOptOuts(contacts, optOuts["emailOptOut"].as<JsonArrayConst>(), true);
-  if (texts || emails) {
-    storeContactsConfig(contacts);
+  if ((texts || emails) && !putRestoredText(contacts, text, len, why, whySize)) {
+    return false;
   }
+  if (!writeRestoredFile(CONTACTS_CONFIG_PATH, text, len, why, whySize)) {
+    return false;
+  }
+  gStored[STORE_CONTACTS] = TANKALARM_STORED_READ;
+  gContactsCacheValid = false;
+  gContactsCache = String();
+  if (ownUnread) {
+    addServerSerialLog("Contacts restored, without the opt-outs since the backup: the stored contacts did not read",
+                       "warn", "ftp");
+  }
+  return true;
 }
 
 // The history settings: the backup's, with the later time of each thing that is done once. The
 // last archive is one: set back, last month would be archived again from what the server still
 // holds of it, over the file on the FTP server (archiveMonthToFtp()).
-static void takeUpRestoredHistorySettings() {
-  const HistorySettings held = gHistorySettings;
-  const uint32_t heldRollup = gLastDailyRollupDate;
-  gHistorySettingsLastHash = 0;  // the file no longer holds the text that was saved last
-  loadHistorySettings();
-  if (gStored[STORE_HISTORY_SETTINGS] != TANKALARM_STORED_READ) {
-    return;
+static bool restoreHistorySettings(char *text, size_t len, char *why, size_t whySize) {
+  JsonDocument settings;
+  if (!readRestoredText(settings, text, len, false, why, whySize)) {
+    return false;
   }
-  bool kept = false;  // something of memory's: the file does not have it
-  if (held.lastFtpSyncEpoch > gHistorySettings.lastFtpSyncEpoch) {
-    gHistorySettings.lastFtpSyncEpoch = held.lastFtpSyncEpoch;
+  bool kept = false;  // something of memory's: the backup does not have it
+  if (gHistorySettings.lastFtpSyncEpoch > (settings["lastSync"] | 0.0)) {
+    settings["lastSync"] = (uint32_t)gHistorySettings.lastFtpSyncEpoch;
     kept = true;
   }
-  if (held.lastPruneEpoch > gHistorySettings.lastPruneEpoch) {
-    gHistorySettings.lastPruneEpoch = held.lastPruneEpoch;
-    gHistorySettings.totalRecordsPruned = held.totalRecordsPruned;
+  if (gHistorySettings.lastPruneEpoch > (settings["lastPrune"] | 0.0)) {
+    settings["lastPrune"] = (uint32_t)gHistorySettings.lastPruneEpoch;
+    settings["pruned"] = gHistorySettings.totalRecordsPruned;
     kept = true;
   }
-  if (heldRollup > gLastDailyRollupDate) {
-    gLastDailyRollupDate = heldRollup;
+  if (gLastDailyRollupDate > (settings["lastRollup"] | (uint32_t)0)) {
+    settings["lastRollup"] = gLastDailyRollupDate;
     kept = true;
   }
-  if (kept) {
-    saveHistorySettings();
+  if (kept && !putRestoredText(settings, text, len, why, whySize)) {
+    return false;
   }
+  if (!writeRestoredFile("/history_settings.json", text, len, why, whySize)) {
+    return false;
+  }
+  applyHistorySettingsFromJson(settings);
+  gStored[STORE_HISTORY_SETTINGS] = TANKALARM_STORED_READ;  // the file is what memory holds
+  gHistorySettingsLastHash = 0;  // and no longer the text that was saved last
+  return true;
 }
 
 // The sensors: one record for each that the backup or memory knows. Of one that both know, the
 // record with the later report stays, which is memory's as a rule, and the earlier time of the two
 // at which it was first seen. Where they are more than the registry holds, room is made as it is
 // for a new sensor (upsertSensorRecord()). loop() saves what this makes.
-static void mergeRestoredRegistry() {
+static bool restoreSensorRegistry(const char *text, size_t len, char *why, size_t whySize) {
+  JsonDocument backup;
+  if (!readRestoredText(backup, text, len, true, why, whySize)) {
+    return false;
+  }
   const uint8_t heldCount = gSensorRecordCount;
   SensorRecord *held = nullptr;
   if (heldCount > 0) {
     held = (SensorRecord *)malloc((size_t)heldCount * sizeof(SensorRecord));
     if (!held) {
-      Serial.println(F("FTP restore: no memory to take up the sensors of the backup"));
-      return;
+      snprintf(why, whySize, "no memory to keep this server's own sensors");
+      return false;
     }
     memcpy(held, gSensorRecords, (size_t)heldCount * sizeof(SensorRecord));
   }
-  loadSensorRegistry();
+  if (!writeRestoredFile(SENSOR_REGISTRY_PATH, text, len, why, whySize)) {
+    free(held);
+    return false;
+  }
+  gStored[STORE_REGISTRY] = TANKALARM_STORED_READ;
+  fillSensorRegistry(backup.as<JsonArray>());
   for (uint8_t i = 0; i < heldCount; ++i) {
     SensorRecord *rec = findSensorByHash(held[i].clientUid, held[i].sensorIndex);
     double firstSeen = 0.0;
@@ -9639,6 +9716,7 @@ static void mergeRestoredRegistry() {
   }
   free(held);
   gSensorRegistryDirty = true;
+  return true;
 }
 
 // Into a client's entry, what the backup's entry for it has that is later, or that the entry lacks.
@@ -9682,18 +9760,27 @@ static void takeLaterClientMetadata(ClientMetadata &meta, const ClientMetadata &
 
 // What is known of the clients: as the sensors, one entry for each that the backup or memory knows.
 // Memory's entry stays, with what lives in memory alone, and takes what the backup has later.
-static void mergeRestoredClientMetadata() {
+static bool restoreClientMetadata(const char *text, size_t len, char *why, size_t whySize) {
+  JsonDocument backup;
+  if (!readRestoredText(backup, text, len, true, why, whySize)) {
+    return false;
+  }
   const uint8_t heldCount = gClientMetadataCount;
   ClientMetadata *held = nullptr;
   if (heldCount > 0) {
     held = (ClientMetadata *)malloc((size_t)heldCount * sizeof(ClientMetadata));
     if (!held) {
-      Serial.println(F("FTP restore: no memory to take up the client data of the backup"));
-      return;
+      snprintf(why, whySize, "no memory to keep this server's own client data");
+      return false;
     }
     memcpy(held, gClientMetadata, (size_t)heldCount * sizeof(ClientMetadata));
   }
-  loadClientMetadataCache();
+  if (!writeRestoredFile(CLIENT_METADATA_CACHE_PATH, text, len, why, whySize)) {
+    free(held);
+    return false;
+  }
+  gStored[STORE_METADATA] = TANKALARM_STORED_READ;
+  fillClientMetadata(backup.as<JsonArray>());
   for (uint8_t i = 0; i < heldCount; ++i) {
     ClientMetadata *meta = findClientMetadata(held[i].clientUid);
     if (meta) {
@@ -9708,6 +9795,30 @@ static void mergeRestoredClientMetadata() {
   }
   free(held);
   gClientMetadataDirty = true;
+  return true;
+}
+
+// Writes a file of the backup over the server's own one, and takes it up where memory has a copy.
+static bool takeRestoredFile(const char *localPath, char *text, size_t len, char *why, size_t whySize) {
+  if (strcmp(localPath, CONTACTS_CONFIG_PATH) == 0) {
+    return restoreContacts(text, len, why, whySize);
+  }
+  if (strcmp(localPath, "/history_settings.json") == 0) {
+    return restoreHistorySettings(text, len, why, whySize);
+  }
+  if (strcmp(localPath, SENSOR_REGISTRY_PATH) == 0) {
+    return restoreSensorRegistry(text, len, why, whySize);
+  }
+  if (strcmp(localPath, CLIENT_METADATA_CACHE_PATH) == 0) {
+    return restoreClientMetadata(text, len, why, whySize);
+  }
+  if (!writeRestoredFile(localPath, text, len, why, whySize)) {
+    return false;
+  }
+  if (strcmp(localPath, PANEL_ESTIMATES_PATH) == 0) {
+    gPanelEstimatesRestored = true;  // merged by takeUpRestoredPanelEstimates()
+  }
+  return true;
 }
 
 // FTP restore with detailed result reporting
@@ -9744,13 +9855,6 @@ static FtpResult performFtpRestoreDetailed() {
     return result;
   }
 
-  // The files written that memory has a copy of, and the opt-outs of the contacts written over
-  bool contactsRestored = false;
-  bool registryRestored = false;
-  bool metadataRestored = false;
-  bool historySettingsRestored = false;
-  JsonDocument optOuts;
-
   for (size_t i = 0; i < sizeof(kBackupFiles) / sizeof(kBackupFiles[0]); ++i) {
     serviceTransferWatchdog();
 
@@ -9762,19 +9866,15 @@ static FtpResult performFtpRestoreDetailed() {
 
     char remotePath[192];
     buildRemotePath(remotePath, sizeof(remotePath), entry.remoteName);
-    // The local file is written over only by a file that came whole (ftpDownloadFile()) and is
-    // not what a cut upload left under the file's name (ftpRestoredFileUsable()).
+    // The local file is written over only by a file that came whole (ftpDownloadFile()), is not
+    // what a cut upload left under the file's name (ftpRestoredFileUsable()), and is taken up where
+    // memory has a copy of it (takeRestoredFile()).
     err[0] = '\0';
-    bool retrieved = ftpDownloadFile(session, useFtps, remotePath, contents, sizeof(gFtpFileBuffer), len,
-                                     err, sizeof(err)) == FTP_DOWNLOAD_OK;
-    if (retrieved) {
-      char why[48];
-      if (!ftpRestoredFileUsable(entry.remoteName, contents, len, why, sizeof(why))) {
-        retrieved = false;
-        strlcpy(err, why, sizeof(err));
-      }
-    }
-    if (!retrieved) {
+    const bool taken = ftpDownloadFile(session, useFtps, remotePath, contents, sizeof(gFtpFileBuffer), len,
+                                       err, sizeof(err)) == FTP_DOWNLOAD_OK &&
+                       ftpRestoredFileUsable(entry.remoteName, contents, len, err, sizeof(err)) &&
+                       takeRestoredFile(entry.localPath, contents, len, err, sizeof(err));
+    if (!taken) {
       result.filesFailed++;
       result.addFailedFile(entry.remoteName);
       Serial.print(F("FTP restore: not taken: "));
@@ -9784,35 +9884,9 @@ static FtpResult performFtpRestoreDetailed() {
       Serial.println(F(")"));
       continue;
     }
-
-    const bool isContacts = strcmp(entry.localPath, CONTACTS_CONFIG_PATH) == 0;
-    if (isContacts) {
-      JsonDocument before;
-      if (readContactsConfig(before) == TANKALARM_STORED_READ) {
-        optOuts["smsOptOut"] = before["smsOptOut"];
-        optOuts["emailOptOut"] = before["emailOptOut"];
-      }
-    }
-
-    if (writeBufferToFile(entry.localPath, (const uint8_t *)contents, len)) {
-      result.filesProcessed++;
-      Serial.print(F("FTP restore: "));
-      Serial.println(entry.localPath);
-      if (isContacts) {
-        contactsRestored = true;
-      } else if (strcmp(entry.localPath, SENSOR_REGISTRY_PATH) == 0) {
-        registryRestored = true;
-      } else if (strcmp(entry.localPath, CLIENT_METADATA_CACHE_PATH) == 0) {
-        metadataRestored = true;
-      } else if (strcmp(entry.localPath, "/history_settings.json") == 0) {
-        historySettingsRestored = true;
-      } else if (strcmp(entry.localPath, PANEL_ESTIMATES_PATH) == 0) {
-        gPanelEstimatesRestored = true;  // merged by takeUpRestoredPanelEstimates()
-      }
-    } else {
-      result.filesFailed++;
-      result.addFailedFile(entry.remoteName);
-    }
+    result.filesProcessed++;
+    Serial.print(F("FTP restore: "));
+    Serial.println(entry.localPath);
   }
 
   // Attempt to restore per-client cached configs (optional)
@@ -9833,19 +9907,6 @@ static FtpResult performFtpRestoreDetailed() {
     ftpQuit(session);
   }
   serviceTransferWatchdog();
-
-  if (contactsRestored) {
-    takeUpRestoredContacts(optOuts);
-  }
-  if (historySettingsRestored) {
-    takeUpRestoredHistorySettings();
-  }
-  if (registryRestored) {
-    mergeRestoredRegistry();
-  }
-  if (metadataRestored) {
-    mergeRestoredClientMetadata();
-  }
 
   result.success = (result.filesProcessed > 0);
   if (!result.success) {
@@ -20999,26 +21060,14 @@ static void saveSensorRegistry() {
 #endif
 }
 
-static void loadSensorRegistry() {
+// The records of a registry file, in place of those that memory has: at the start, and when a
+// restore brings the file (restoreSensorRegistry()).
+static void fillSensorRegistry(JsonArray arr) {
 #ifdef FILESYSTEM_AVAILABLE
   #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
-    if (!mbedFS) return;
-    
-    // The registry, or its .tmp when only that is there. A registry that is there and does
-    // not read is tried again here. What stays unread is not written over: the first save
-    // moves it aside (storeMaySave()), and the clients' reports fill a new one.
-    JsonDocument doc;
-    if (!loadStoreJson(STORE_REGISTRY, doc, TANKALARM_STORED_LOAD_ATTEMPTS, true)) {
-      if (gStored[STORE_REGISTRY] == TANKALARM_STORED_NONE) {
-        Serial.println(F("No sensor registry file found - starting fresh"));
-      }
-      return;
-    }
-    
     gSensorRecordCount = 0;
     initSensorHashTable();
     
-    JsonArray arr = doc.as<JsonArray>();
     uint8_t dupsMerged = 0;
     for (JsonObject obj : arr) {
       if (gSensorRecordCount >= MAX_SENSOR_RECORDS) break;
@@ -21106,6 +21155,26 @@ static void loadSensorRegistry() {
     Serial.print(F("Sensor registry loaded: "));
     Serial.print(gSensorRecordCount);
     Serial.println(F(" records"));
+  #endif
+#endif
+}
+
+static void loadSensorRegistry() {
+#ifdef FILESYSTEM_AVAILABLE
+  #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
+    if (!mbedFS) return;
+    
+    // The registry, or its .tmp when only that is there. A registry that is there and does
+    // not read is tried again here. What stays unread is not written over: the first save
+    // moves it aside (storeMaySave()), and the clients' reports fill a new one.
+    JsonDocument doc;
+    if (!loadStoreJson(STORE_REGISTRY, doc, TANKALARM_STORED_LOAD_ATTEMPTS, true)) {
+      if (gStored[STORE_REGISTRY] == TANKALARM_STORED_NONE) {
+        Serial.println(F("No sensor registry file found - starting fresh"));
+      }
+      return;
+    }
+    fillSensorRegistry(doc.as<JsonArray>());
   #endif
 #endif
 }
@@ -21207,24 +21276,13 @@ static void saveClientMetadataCache() {
 #endif
 }
 
-static void loadClientMetadataCache() {
+// The entries of a client metadata file, in place of those that memory has: at the start, and when
+// a restore brings the file (restoreClientMetadata()).
+static void fillClientMetadata(JsonArray arr) {
 #ifdef FILESYSTEM_AVAILABLE
   #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
-    if (!mbedFS) return;
-    
-    // The cache, or its .tmp when only that is there. As for the registry: tried again while
-    // it is there and does not read, and what stays unread is moved aside by the first save.
-    JsonDocument doc;
-    if (!loadStoreJson(STORE_METADATA, doc, TANKALARM_STORED_LOAD_ATTEMPTS, true)) {
-      if (gStored[STORE_METADATA] == TANKALARM_STORED_NONE) {
-        Serial.println(F("No client metadata cache found - starting fresh"));
-      }
-      return;
-    }
-    
     gClientMetadataCount = 0;
     
-    JsonArray arr = doc.as<JsonArray>();
     for (JsonObject obj : arr) {
       if (gClientMetadataCount >= MAX_CLIENT_METADATA) break;
       
@@ -21263,6 +21321,25 @@ static void loadClientMetadataCache() {
     Serial.print(F("Client metadata loaded: "));
     Serial.print(gClientMetadataCount);
     Serial.println(F(" entries"));
+  #endif
+#endif
+}
+
+static void loadClientMetadataCache() {
+#ifdef FILESYSTEM_AVAILABLE
+  #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
+    if (!mbedFS) return;
+    
+    // The cache, or its .tmp when only that is there. As for the registry: tried again while
+    // it is there and does not read, and what stays unread is moved aside by the first save.
+    JsonDocument doc;
+    if (!loadStoreJson(STORE_METADATA, doc, TANKALARM_STORED_LOAD_ATTEMPTS, true)) {
+      if (gStored[STORE_METADATA] == TANKALARM_STORED_NONE) {
+        Serial.println(F("No client metadata cache found - starting fresh"));
+      }
+      return;
+    }
+    fillClientMetadata(doc.as<JsonArray>());
   #endif
 #endif
 }

@@ -81,13 +81,16 @@ FUNCTIONS := safeSleep \
              findClientConfigSnapshot formatClientConfigLine ftpBackupClientConfigs \
              isValidClientUid \
              phoneDigits samePhoneNumber sameEmailAddress editSmsOptOutList editEmailOptOutList \
-             readContactsConfig storeContactsConfig keepOptOuts takeUpRestoredContacts \
+             readRestoredText putRestoredText writeRestoredFile takeRestoredFile \
+             readContactsConfig storeContactsConfig keepOptOuts restoreContacts \
              fnv1a32 populateHistorySettingsJson applyHistorySettingsFromJson \
-             saveHistorySettings loadHistorySettings takeUpRestoredHistorySettings \
+             saveHistorySettings loadHistorySettings restoreHistorySettings \
              hashSensorKey initSensorHashTable insertSensorIntoHash rebuildSensorHashTable \
-             findSensorByHash upsertSensorRecord saveSensorRegistry loadSensorRegistry mergeRestoredRegistry \
-             findClientMetadata findOrCreateClientMetadata saveClientMetadataCache loadClientMetadataCache \
-             takeLaterClientMetadata mergeRestoredClientMetadata \
+             findSensorByHash upsertSensorRecord saveSensorRegistry fillSensorRegistry loadSensorRegistry \
+             restoreSensorRegistry \
+             findClientMetadata findOrCreateClientMetadata saveClientMetadataCache fillClientMetadata \
+             loadClientMetadataCache \
+             takeLaterClientMetadata restoreClientMetadata \
              ftpRestoreClientConfigs performFtpBackupDetailed performFtpRestoreDetailed \
              performFtpBackup armFtpAutoBackup ftpAutoBackupDue runFtpAutoBackupIfDue \
              warmBuildSeries addMonthSensors archiveMonthToFtp archiveClientToFtp
