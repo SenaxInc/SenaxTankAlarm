@@ -1500,7 +1500,7 @@ static void testSignal() {
   }
 
   // A report without one ends it, and so does what an older client sends: a signal that is not weak,
-  // or none (0 bars). After that there is nothing to end, and nothing to save.
+  // or none (0 bars). After that there is nothing to end, but each report's time is saved.
   const char *const notWeak[] = {"{}", "{\"sig\":null}", "{\"sig\":{}}", "{\"sig\":{\"bars\":0,\"rsrp\":-140}}",
                                  "{\"sig\":{\"bars\":2,\"rsrp\":-95}}", "{\"sig\":{\"bars\":4,\"rsrp\":-70}}",
                                  "{\"sig\":{\"bars\":-1}}", "{\"sig\":{\"bars\":\"1\"}}", "{\"sig\":7}"};
@@ -1517,7 +1517,7 @@ static void testSignal() {
       CHECK_NUM(meta->signalBars, -1);
       CHECK(meta->signalRssi == 0 && meta->signalRsrp == 0 && meta->signalRsrq == 0 && meta->signalRat[0] == '\0');
       CHECK(meta->signalEpoch == TEN_02 + 86400.0 * day);
-      CHECK(gClientMetadataDirty == (twice == 0) && gLog.empty());
+      CHECK(gClientMetadataDirty && gLog.empty());
       gClientMetadataDirty = false;
       ++day;
     }
@@ -1546,7 +1546,6 @@ static void testSignalOfLateReports() {
       int newest = -1;
       for (const int day : order) {
         const bool counts = day > newest;
-        const bool wasWeak = newest >= 0 && isWeak(newest);
         if (counts) newest = day;
         gLog.clear();
         gClientMetadataDirty = false;
@@ -1559,7 +1558,7 @@ static void testSignalOfLateReports() {
         CHECK_NUM(meta->signalRsrp, isWeak(newest) ? -110 - newest : 0);
         CHECK(meta->signalEpoch == TEN_02 + 86400.0 * newest);
         CHECK_NUM(gLog.size(), counts && isWeak(day) ? 1 : 0);
-        CHECK(gClientMetadataDirty == (counts && (isWeak(day) || wasWeak)));
+        CHECK(gClientMetadataDirty == counts);
       }
     }
   } while (std::next_permutation(std::begin(order), std::end(order)));

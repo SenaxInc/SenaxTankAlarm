@@ -17668,23 +17668,23 @@ static void sendOwedPowerEmails() {
 // what an earlier report said. An older client sends it whatever it is, a good one, or a 0 that is no
 // reading: neither is kept. A report that is older than the newest one so far says nothing of the
 // signal now: after a time without contact, or a note that the client had to keep, one may come
-// after the next day's.
+// after the next day's. That has to hold after a restart as well, so each report that counts is
+// saved for its time, also one whose signal is not weak: a reading, which waits for the next save
+// of such (FLASH_METADATA_READINGS_SAVE_MS).
 static void noteClientSignal(const char *clientUid, JsonObjectConst sig, uint32_t at) {
   ClientMetadata *meta = findOrCreateClientMetadata(clientUid);
   if (meta == nullptr || (double)at < meta->signalEpoch) {
     return;
   }
-  meta->signalEpoch = at;
   const int bars = sig["bars"] | -1;
   const bool weak = tankalarm_signalIsWeak(bars);
-  if (weak || meta->signalBars >= 0) {
-    meta->signalBars = weak ? (int8_t)bars : (int8_t)-1;
-    meta->signalRssi = weak ? (int16_t)(sig["rssi"] | 0) : (int16_t)0;
-    meta->signalRsrp = weak ? (int16_t)(sig["rsrp"] | 0) : (int16_t)0;
-    meta->signalRsrq = weak ? (int16_t)(sig["rsrq"] | 0) : (int16_t)0;
-    strlcpy(meta->signalRat, weak ? (sig["rat"] | "") : "", sizeof(meta->signalRat));
-    gClientMetadataDirty = true;
-  }
+  meta->signalBars = weak ? (int8_t)bars : (int8_t)-1;
+  meta->signalRssi = weak ? (int16_t)(sig["rssi"] | 0) : (int16_t)0;
+  meta->signalRsrp = weak ? (int16_t)(sig["rsrp"] | 0) : (int16_t)0;
+  meta->signalRsrq = weak ? (int16_t)(sig["rsrq"] | 0) : (int16_t)0;
+  strlcpy(meta->signalRat, weak ? (sig["rat"] | "") : "", sizeof(meta->signalRat));
+  meta->signalEpoch = at;
+  gClientMetadataDirty = true;
   if (weak) {
     const char *site = panelSiteName(clientUid);
     char line[160];

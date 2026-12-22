@@ -1412,6 +1412,8 @@ static bool prepareLocalBackupFilesForFtp(FtpResult &) { return true; }
 static void writeFtpBackupMarker(const char *) { ++markerWrites; }
 static void ftpsTraceCallback(const char *) {}
 
+#include <ftp_transfer_utils.inc>  // tankalarm_signalIsWeak() of the Common library, made the same way
+
 // The memory that the sketch itself asks for
 static bool sketchHasMemory = true;
 static void *sketchMalloc(size_t size) { return sketchHasMemory ? hostMalloc(size) : nullptr; }
@@ -4029,44 +4031,96 @@ static void testTakenUp() {
   gScenario.clear();
 }
 
-// A daily report says whether the client's signal is weak. Of one that is not, the server keeps the
-// report's time alone. An older word of a weak signal in the backup is then no news, also when the
-// server has restarted since that report; a later one is, and one where no report has come here.
+// A client's daily reports say whether its signal is weak. Of one that is not, the server keeps the
+// report's time alone: an older word of a weak signal is then no news, neither in a report that
+// comes late nor in a backup, and also when the server has restarted since.
+struct Signal {
+  int bars, rssi, rsrp, rsrq;
+  const char *rat;
+};
+static const Signal kNotWeak = {-1, 0, 0, 0, ""};
+static const Signal kWeakOnes[] = {{1, -91, -114, -16, "emtc"},  // the backup's, of dev:222
+                                   {1, -89, -112, -15, "gsm"},   // a report's own
+                                   {1, -95, -118, -19, "lte"}};  // a late report's
+
+// The report, as handleDaily() hands it on, and the save that loop() makes once something changed.
+static void reportSignal(const Signal &signal, double at) {
+  JsonDocument doc;
+  if (signal.bars > 0) {
+    JsonObject sig = doc["sig"].to<JsonObject>();
+    sig["bars"] = signal.bars;
+    sig["rssi"] = signal.rssi;
+    sig["rsrp"] = signal.rsrp;
+    sig["rsrq"] = signal.rsrq;
+    sig["rat"] = signal.rat;
+  }
+  noteClientSignal("dev:222", doc["sig"], (uint32_t)at);
+  if (gClientMetadataDirty) {
+    saveClientMetadataCache();
+    gClientMetadataDirty = false;
+  }
+}
+
+static void checkSignal(const Signal &signal, double at) {
+  const ClientMetadata *meta = findClientMetadata("dev:222");
+  CHECK(meta && meta->signalBars == signal.bars && meta->signalEpoch == at);
+  CHECK(meta && meta->signalRssi == signal.rssi && meta->signalRsrp == signal.rsrp && meta->signalRsrq == signal.rsrq);
+  CHECK(meta && strcmp(meta->signalRat, signal.rat) == 0);
+}
+
 static void testSignalBesideTheBackup() {
   const std::map<std::string, std::string> backup = recordsBackup();
-  const double THEN = 1765400002.0;  // the time of the backup's word on dev:222, which is a weak signal
-  struct { double at; int bars; bool taken; } const cases[] = {
-    {0.0, -1, true}, {THEN - 1.0, -1, true}, {THEN, -1, false}, {THEN + 86400.0, -1, false}, {THEN + 86400.0, 1, false},
+  const double THEN = 1765400002.0;  // the time of the backup's word on the signal
+  const double DAY = 86400.0;
+  struct Report {
+    double after;  // seconds after the backup's word
+    bool weak;
   };
-  for (const auto &here : cases) {
+  const std::vector<Report> cases[] = {
+    {},
+    {{-1.0, false}},
+    {{0.0, false}},
+    {{DAY, false}},
+    {{DAY, true}},
+    {{-DAY, false}, {DAY, false}},
+    {{-DAY, true}, {DAY, false}},
+    {{DAY, false}, {-DAY, true}},  // the second one came late
+  };
+  for (const std::vector<Report> &reports : cases) {
     for (int restarted = 0; restarted < 2; ++restarted) {
-      gScenario = "a signal of " + std::to_string(here.bars) + " bars, " + std::to_string((long)(here.at - THEN)) +
-                  " s after the backup's" + (restarted ? ", and a restart" : "");
+      gScenario = "a client's signal beside the backup's, " + std::string(restarted ? "after a restart, " : "") +
+                  "with reports of";
       resetWorld();
       putBackupOnServer(backup);
-      ClientMetadata *meta = findOrCreateClientMetadata("dev:222");
-      meta->signalBars = (int8_t)here.bars;
-      if (here.bars > 0) {
-        meta->signalRssi = -89;
-        meta->signalRsrp = -112;
-        meta->signalRsrq = -15;
-        strlcpy(meta->signalRat, "gsm", sizeof(meta->signalRat));
-      }
-      meta->signalEpoch = here.at;
+      findOrCreateClientMetadata("dev:222");  // a client that the server knows, and has saved
       saveClientMetadataCache();
-      if (restarted) restartServer();
-      CHECK(performFtpRestoreDetailed().success);
-      for (int later = 0; later < 2; ++later) {
-        if (later) restartServer();
-        meta = findClientMetadata("dev:222");
-        CHECK(meta && meta->signalBars == (here.taken ? 1 : here.bars));
-        CHECK(meta && meta->signalEpoch == (here.taken ? THEN : here.at));
-        const bool figures = here.taken || here.bars > 0;
-        CHECK(meta && meta->signalRssi == (figures ? (here.taken ? -91 : -89) : 0));
-        CHECK(meta && meta->signalRsrp == (figures ? (here.taken ? -114 : -112) : 0));
-        CHECK(meta && meta->signalRsrq == (figures ? (here.taken ? -16 : -15) : 0));
-        CHECK(meta && std::string(meta->signalRat) == (figures ? (here.taken ? "emtc" : "gsm") : ""));
+      gClientMetadataDirty = false;
+      Signal known = kNotWeak;
+      double at = 0.0;
+      for (const Report &report : reports) {
+        gScenario += " " + std::to_string((long)report.after) + (report.weak ? " s (weak)" : " s");
+        reportSignal(report.weak ? kWeakOnes[1] : kNotWeak, THEN + report.after);
+        if (THEN + report.after > at) {
+          at = THEN + report.after;
+          known = report.weak ? kWeakOnes[1] : kNotWeak;
+        }
       }
+      if (restarted) restartServer();
+      checkSignal(known, at);
+      if (!reports.empty()) {
+        reportSignal(kWeakOnes[2], at - 60.0);  // late, and of the time before
+        checkSignal(known, at);
+      }
+      CHECK(performFtpRestoreDetailed().success);
+      if (THEN > at) {
+        at = THEN;
+        known = kWeakOnes[0];
+      }
+      checkSignal(known, at);
+      restartServer();
+      checkSignal(known, at);
+      reportSignal(kWeakOnes[2], at - 60.0);
+      checkSignal(known, at);
     }
   }
   gScenario.clear();
