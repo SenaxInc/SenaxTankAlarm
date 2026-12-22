@@ -216,7 +216,7 @@
   - **Merged — PR #350 (2026-12-14, v2.3.0)**: the watchdog is kicked around every Notecard request. **PR #361 (2026-12-21)**: the Notecard checks in less often in ECO and below.
   - A client in CRITICAL_HIBERNATE reads no configuration. Reading one costs no radio time, so it could.
 - [~] **C-P06 (P2) (C)** OTA Trial State, Health Confirmation, and Build Guarantees — _CLAUDE M-63, L-55; FULL/COPILOT W-04 and provisioning recommendations_
-  - **Done — full review, 2026-12-21**: the client reads the staged image back before it restarts, and writes the trial record last (M-63): neither a damaged copy nor a power cut makes it refuse a good version any more. `tankalarm_performIapUpdate()` is gone (L-55).
+  - **Done — full review, 2026-12-21**: the client reads the staged image back before it restarts, and notes a version as tried only once the bootloader has its order (M-63): neither a damaged copy nor a power cut before that makes it refuse a good version any more. `tankalarm_performIapUpdate()` is gone (L-55).
 - [x] **C-P07 (P1) (C)** Existing Working-Tree Regressions Are a Separate Release Gate — _FULL/COPILOT W-01..W-04; INDEPENDENT R-04/R-06; CLAUDE section 1_ — **closed 2026-09-22**: the stale copies were verified to hold nothing that is not in history and were discarded; the working tree has been clean since.
   - Working tree on the review machine held byte-identical late-June copies of the client sketch, two Common headers, `TankAlarm_Solar.cpp` and the CI workflow; nothing was committed from it. See CLAUDE review section 1.
 

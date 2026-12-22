@@ -11,8 +11,8 @@
 // The last two belong together. The bootloader refuses an image that was damaged on its way into
 // the flash and starts the old firmware again, which looks just like a new firmware that does not
 // run: without the look at what was written, one bad write made a client refuse a good version for
-// good. testDamageOnTheFlash() plays that through to the end, and testPowerCuts() a restart that
-// comes before the bootloader has its order.
+// good. testDamageOnTheFlash() plays that through to the end, and testPowerCuts() a power cut at any
+// step around the order to the bootloader.
 //
 // The files of the board's update partition are files of the PC, in the folder that the test gets
 // as its argument.
@@ -46,10 +46,13 @@ static unsigned long lastKick = 0;
 static unsigned long longestWithoutKick = 0;
 unsigned long millis() { return hostMillis; }
 struct PowerCut {};
-static long steps = 0;     // of the clock
+static long steps = 0;     // the clock's, and those on the flash that the next start can tell apart
 static long cutAt = -1;    // the power fails at this one
-void delay(unsigned long ms) {
+static void powerMayFail() {
   if (++steps == cutAt) throw PowerCut();
+}
+void delay(unsigned long ms) {
+  powerMayFail();
   hostMillis += ms;
   if (hostMillis - lastKick > longestWithoutKick) longestWithoutKick = hostMillis - lastKick;
 }
@@ -74,7 +77,8 @@ struct Faults {
   long damageAt = -1;           // this byte of update.bin comes out wrong
   long cutTo = -1;              // update.bin is this long after its fclose()
   bool noReadBack = false;      // update.bin cannot be opened for reading once it was written
-  bool noTrialRecord = false;   // pending_ota.json cannot be written
+  long recordWrites = -1;       // times that pending_ota.json can still be written; -1: always
+  bool recordIsCut = false;     // its fclose() answers EOF, and it is empty
   bool noPartition = false;     // the board was never prepared
 };
 static Faults faults;
@@ -94,10 +98,14 @@ static std::string onDisk(const char *path) {
 static FILE *boardFopen(const char *path, const char *mode) {
   const bool writing = strchr(mode, 'w') || strchr(mode, '+');
   const std::string name = path + 4;
-  if (name == "pending_ota.json" && writing && faults.noTrialRecord) return nullptr;
+  const bool record = name == "pending_ota.json" && writing;
+  if (record && faults.recordWrites == 0) return nullptr;
+  if (record && faults.recordWrites > 0) --faults.recordWrites;
   if (name == "update.bin" && !writing && faults.noReadBack && updateWritten) return nullptr;
+  if (record) powerMayFail();
   FILE *file = fopen(onDisk(path).c_str(), mode);
   if (file) openFiles[file] = OpenFile{name, writing};
+  if (record) powerMayFail();
   return file;
 }
 
@@ -122,8 +130,15 @@ static int boardFflush(FILE *file) {
 
 static int boardFclose(FILE *file) {
   const OpenFile was = openFiles[file];
+  const bool record = was.name == "pending_ota.json" && was.writing;
+  if (record) powerMayFail();
   openFiles.erase(file);
   int answer = fclose(file);
+  if (record && faults.recordIsCut) {
+    CHECK(truncate((disk + "/" + was.name).c_str(), 0) == 0);
+    answer = EOF;
+  }
+  if (record) powerMayFail();
   if (was.name != "update.bin" || !was.writing) return answer;
   updateWritten = true;
   const std::string path = disk + "/update.bin";
@@ -140,6 +155,15 @@ static int boardFclose(FILE *file) {
 }
 
 static int boardRemove(const char *path) { return remove(onDisk(path).c_str()); }
+
+// What the FAT holds after a power cut: a file that was still open for writing is empty.
+static void losePower() {
+  for (const auto &open : openFiles) {
+    fclose(open.first);
+    if (open.second.writing) CHECK(truncate((disk + "/" + open.second.name).c_str(), 0) == 0);
+  }
+  openFiles.clear();
+}
 
 static std::string readFile(const char *name) {
   std::string text;
@@ -191,11 +215,15 @@ void MCUboot::confirmSketch() { ++confirmed; }
 
 static int pendingAnswer = 0;
 static int pendingCalls = 0;
-static std::string updateAtSwap;  // what the bootloader would find
+static bool ordered = false;      // the bootloader swaps at the next start
+static std::string updateAtSwap;  // what it would find
 int boot_set_pending(int permanent) {
   CHECK(permanent == 0);
+  powerMayFail();
   ++pendingCalls;
   updateAtSwap = readFile("update.bin");
+  ordered = pendingAnswer == 0;
+  powerMayFail();
   return pendingAnswer;
 }
 
@@ -322,6 +350,7 @@ static void freshClient(size_t imageSize) {
   steps = 0;
   cutAt = -1;
   pendingAnswer = pendingCalls = 0;
+  ordered = false;
   updateAtSwap.clear();
   updateWritten = false;
   Serial.printed.clear();
@@ -376,6 +405,18 @@ static void startWith(const char *version) {
 
 static bool says(const char *text) { return Serial.printed.find(text) != std::string::npos; }
 
+// The same version, sent again from Notehub, to a board that now does as it should.
+static void goodUpdateAgain() {
+  faults = Faults();
+  updateWritten = false;
+  pendingCalls = 0;
+  card.ready = true;
+  card.dfuModeAfter = 2;
+  CHECK(update() == kRestarted);
+  startWith("2.4.0");
+  CHECK(reportOf() == "applied 2.4.0");
+}
+
 // --- The cases ---
 
 static void testGoodUpdate() {
@@ -428,15 +469,7 @@ static void damaged(const char *what, const std::function<void()> &fault, const 
   startWith("2.3.1");
   CHECK(reportOf() == "");
   CHECK(!tankalarm_isVersionBlacklisted("2.4.0"));
-
-  // Sent again, to a flash that writes as it should.
-  faults = Faults();
-  updateWritten = false;
-  card.ready = true;
-  card.dfuModeAfter = 2;
-  CHECK(update() == kRestarted);
-  startWith("2.4.0");
-  CHECK(reportOf() == "applied 2.4.0");
+  goodUpdateAgain();
 }
 
 static void testDamageOnTheFlash() {
@@ -460,15 +493,17 @@ static void testDamageOnTheFlash() {
   CHECK(update() == kRestarted);
 }
 
-// The power fails somewhere between the last chunk and the restart. The old firmware starts again,
-// and the version has not been tried: it can be applied again.
+// The power fails at any step between the last chunk and the restart, also while the record is
+// written and the bootloader gets its order. Without the order the old firmware starts again: the
+// version has not been tried and can be applied again. With it the new firmware starts.
 static void testPowerCuts() {
-  currentCase = "a power cut before the bootloader has its order";
+  currentCase = "an update without a power cut";
   freshClient(5000);
   CHECK(update() == kRestarted);
   const long whole = steps;
   int cuts = 0;
-  for (long at = whole; at > whole - 40; --at) {
+  std::map<std::string, int> records;  // what the cuts left in pending_ota.json
+  for (long at = whole; at > whole - 50; --at) {
     freshClient(5000);
     cutAt = at;
     Notecard notecard;
@@ -480,15 +515,43 @@ static void testPowerCuts() {
       ++cuts;
     } catch (const Restart &) {
     }
-    for (const auto &open : openFiles) fclose(open.first);
-    openFiles.clear();
+    losePower();
     cutAt = -1;
-    if (pendingCalls > 0) continue;  // the bootloader had its order
-    startWith("2.3.1");
-    CHECK(reportOf() == "");
+    const std::string record = readFile("pending_ota.json");
+    ++records[(ordered ? "ordered, " : "no order, ") + record];
+    card.stopStatus.clear();
+    if (!ordered) {
+      currentCase = "a power cut before the bootloader has its order";
+      startWith("2.3.1");
+      CHECK(card.stopStatus.empty());
+      CHECK(reportOf() == "");
+      CHECK(!tankalarm_isVersionBlacklisted("2.4.0"));
+      CHECK(readFile("pending_ota.json") == kNoFile);
+      goodUpdateAgain();
+      continue;
+    }
+    currentCase = "a power cut after the bootloader has its order";
+    startWith("2.4.0");
+    CHECK(card.stopStatus.empty());
+    CHECK(reportOf() == (record.empty() ? "" : "applied 2.4.0"));
     CHECK(!tankalarm_isVersionBlacklisted("2.4.0"));
+    // Should the new firmware not run after all: refused, if the record was written to its end.
+    writeFile("pending_ota.json", record);
+    startWith("2.3.1");
+    const bool trial = record.find("\"trial\"") != std::string::npos;
+    CHECK(tankalarm_isVersionBlacklisted("2.4.0") == trial);
+    CHECK(reportOf() == (trial ? "reverted 2.4.0" : ""));
   }
-  CHECK(cuts == 40);
+  CHECK(cuts == 50);
+  // Each state that the next start can find was there.
+  const std::string line = "{\"target_seq\":2004000,\"target_v\":\"2.4.0\",\"status\":";
+  CHECK(records["no order, " + kNoFile] > 30);
+  CHECK(records["no order, "] == 2);
+  CHECK(records["no order, " + line + "\"staged\"}\n"] == 2);
+  CHECK(records["ordered, " + line + "\"staged\"}\n"] == 2);
+  CHECK(records["ordered, "] == 2);
+  CHECK(records["ordered, " + line + "\"trial\"}\n"] == 3);
+  CHECK(records.size() == 6);
 }
 
 static void testNotecardTrouble() {
@@ -593,11 +656,32 @@ static void testBoardFaults() {
   CHECK(update() == kWentOn);
   CHECK(readFile("update.bin") == kNoFile);
 
-  currentCase = "the trial record cannot be written";
+  currentCase = "the record cannot be written";
   freshClient(5000);
-  faults.noTrialRecord = true;
+  faults.recordWrites = 0;
   CHECK(update() == kWentOn);
   CHECK(pendingCalls == 0);
+  goodUpdateAgain();
+
+  currentCase = "the record does not reach the flash";
+  freshClient(5000);
+  faults.recordIsCut = true;
+  CHECK(update() == kWentOn);
+  CHECK(pendingCalls == 0);
+  goodUpdateAgain();
+
+  // The bootloader has its order by then: the update goes on.
+  currentCase = "the record cannot be renewed";
+  for (int runs = 0; runs < 2; ++runs) {
+    freshClient(5000);
+    faults.recordWrites = 1;
+    CHECK(update() == kRestarted);
+    CHECK(says("pending_ota.json not updated"));
+    faults = Faults();
+    startWith(runs ? "2.4.0" : "2.3.1");
+    CHECK(reportOf() == (runs ? "applied 2.4.0" : ""));
+    CHECK(!tankalarm_isVersionBlacklisted("2.4.0"));
+  }
 
   currentCase = "the bootloader does not take the order";
   freshClient(5000);
@@ -606,6 +690,8 @@ static void testBoardFaults() {
   CHECK(pendingCalls == 1);
   startWith("2.3.1");
   CHECK(!tankalarm_isVersionBlacklisted("2.4.0"));
+  pendingAnswer = 0;
+  goodUpdateAgain();
 }
 
 static void testStatus() {

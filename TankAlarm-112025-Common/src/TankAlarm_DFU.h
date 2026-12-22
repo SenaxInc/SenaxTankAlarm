@@ -397,6 +397,19 @@ static inline uint32_t tankalarm_versionToSeq(const char *verStr) {
   return (uint32_t)((uint32_t)major * 1000000UL + (uint32_t)minor * 1000UL + (uint32_t)patch);
 }
 
+// What the next start needs to know of an update, in /fs/pending_ota.json. `status` is
+//   "staged"           the image is in its slot, and the bootloader may not have its order yet
+//   "trial"            the bootloader has its order
+//   "confirmed"        the version has run
+//   "failed_rollback"  it did not, and is refused from then on
+static inline bool tankalarm_writeOtaRecord(const char *version, const char *status) {
+  FILE *fp = fopen("/fs/pending_ota.json", "w");
+  if (!fp) return false;
+  const int written = fprintf(fp, "{\"target_seq\":%u,\"target_v\":\"%s\",\"status\":\"%s\"}\n",
+                              (unsigned int)tankalarm_versionToSeq(version), version, status);
+  return fclose(fp) == 0 && written > 0;
+}
+
 static inline void tankalarm_resolvePendingOta(Notecard &notecard) {
   if (!tankalarm_otaFsMount()) {
     Serial.println(F("MCUboot: No QSPI /fs available for OTA checking."));
@@ -437,7 +450,8 @@ static inline void tankalarm_resolvePendingOta(Notecard &notecard) {
   }
 
   if (parsed >= 2) {
-    if (strcmp(status, "trial") == 0) {
+    const bool staged = strcmp(status, "staged") == 0;
+    if (staged || strcmp(status, "trial") == 0) {
       // Compare by VERSION (target_v), not the stored target_seq: a pending_ota.json staged by an
       // older firmware holds target_seq in THAT firmware's versionToSeq scale, so comparing seq
       // numbers across a formula change would false-trigger a rollback. Comparing the running
@@ -447,12 +461,14 @@ static inline void tankalarm_resolvePendingOta(Notecard &notecard) {
         Serial.print(target_v);
         Serial.println(F(" succeeded! Health gate verification pending."));
         
-        FILE *f_write = fopen("/fs/pending_ota.json", "w");
-        if (f_write) {
-          fprintf(f_write, "{\"target_seq\":%u,\"target_v\":\"%s\",\"status\":\"confirmed\"}\n", 
-                  (unsigned int)target_seq, target_v);
-          fclose(f_write);
-        }
+        tankalarm_writeOtaRecord(target_v, "confirmed");
+      } else if (staged) {
+        // The power went before the bootloader had its order. The version was not tried, so
+        // nothing speaks against it.
+        Serial.print(F("MCUboot: the update to version "));
+        Serial.print(target_v);
+        Serial.println(F(" was cut off before the restart. It can be applied again."));
+        remove("/fs/pending_ota.json");
       } else {
         // Rollback Detected!
         Serial.print(F("MCUboot: ROLLBACK DETECTED! Expected target version "));
@@ -473,12 +489,7 @@ static inline void tankalarm_resolvePendingOta(Notecard &notecard) {
         }
 
         // Store version blacklist locally
-        FILE *f_write = fopen("/fs/pending_ota.json", "w");
-        if (f_write) {
-          fprintf(f_write, "{\"target_seq\":%u,\"target_v\":\"%s\",\"status\":\"failed_rollback\"}\n", 
-                  (unsigned int)target_seq, target_v);
-          fclose(f_write);
-        }
+        tankalarm_writeOtaRecord(target_v, "failed_rollback");
       }
     } else if (strcmp(status, "failed_rollback") == 0) {
       Serial.print(F("MCUboot: Version "));
@@ -928,35 +939,26 @@ static bool tankalarm_performMcubootUpdate(
   Serial.flush();
   delay(500);
 
-  // --- Step 6: Persistent Trial state file pending_ota.json ---
-  // Written last: a restart that comes between this record and the swap order (a power cut)
-  // reads like new firmware that does not run, and the version is refused from then on.
-  {
-    FILE *f_pending = fopen("/fs/pending_ota.json", "w");
-    if (f_pending) {
-      uint32_t target_seq = tankalarm_versionToSeq(dfu.version);
-      fprintf(f_pending, "{\"target_seq\":%u,\"target_v\":\"%s\",\"status\":\"trial\"}\n", 
-              (unsigned int)target_seq, dfu.version);
-      fclose(f_pending);
-      Serial.println(F("MCUboot DFU: Written pending_ota.json for trial boot."));
-    } else {
-      Serial.println(F("MCUboot DFU: ERROR - failed to write pending_ota.json. Aborting update."));
-      goto mcuboot_restore_hub;
-    }
+  // --- Step 6: The record for the next start, and the order to the bootloader ---
+  // The record says "staged" until the bootloader has its order, and "trial" from then on. The old
+  // firmware under "trial" means that the new one does not run, and the version is refused from
+  // then on; a power cut before the order must not read like that.
+  if (!tankalarm_writeOtaRecord(dfu.version, "staged")) {
+    Serial.println(F("MCUboot DFU: ERROR - failed to write pending_ota.json. Aborting update."));
+    remove("/fs/pending_ota.json");
+    goto mcuboot_restore_hub;
   }
 
   // Set the MCUboot trailer and CHECK the result. Call boot_set_pending() directly
   // (instead of the void MCUboot::applyUpdate wrapper, which discards the return
-  // code) so a failed trailer write is observable: on failure we clear the trial
-  // marker, abort the reset, and return false so the caller reports ota-stage-failed
-  // instead of rebooting into the old image and mislabeling it a rollback.
+  // code) so a failed trailer write is observable: on failure we remove the record,
+  // abort the reset, and return false so the caller reports ota-stage-failed.
   {
     int swapRc = boot_set_pending(0);
     if (swapRc != 0) {
       Serial.print(F("MCUboot DFU: ERROR - boot_set_pending failed (rc="));
       Serial.print(swapRc);
-      Serial.println(F("); swap NOT scheduled. Aborting reset to avoid a false rollback."));
-      // Remove the trial marker so a later reboot does not misread it as a rollback.
+      Serial.println(F("); swap NOT scheduled. Aborting the reset."));
       if (tankalarm_otaFsMount()) {
         remove("/fs/pending_ota.json");
         tankalarm_otaFsUnmount();
@@ -964,6 +966,9 @@ static bool tankalarm_performMcubootUpdate(
       goto mcuboot_restore_hub;
     }
     Serial.println(F("MCUboot DFU: swap trailer written (boot_set_pending OK)."));
+  }
+  if (!tankalarm_writeOtaRecord(dfu.version, "trial")) {
+    Serial.println(F("MCUboot DFU: WARNING - pending_ota.json not updated: a version that does not run would not be refused."));
   }
   delay(500);
 
