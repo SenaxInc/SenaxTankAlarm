@@ -57,7 +57,7 @@ There is no daily backup, and a changed contact, Client configuration or calibra
 
 While a backup runs the web pages do not answer: some seconds with FTP, about 10 minutes with FTPS. Alarms that arrive in that time are handled right afterwards.
 
-With v2.3.1, untick **Auto-backup on save** while you use **Test Connection**: the backup that the test's own save starts makes the test fail with "Failed to fetch".
+With firmware up to v2.3.1, untick **Auto-backup on save** while you use **Test Connection**: the backup that the test's own save starts makes the test fail with "Failed to fetch". From v2.4.0 on that backup starts 10 seconds after the last save, and the test gets its answer.
 
 ---
 
@@ -113,7 +113,7 @@ Use this after a wrong change or a damaged flash.
 1. Log in. If the settings are gone, the Server asks for a new PIN: enter the old one again.
 2. If necessary enter the FTP settings again (section 2) and press **Save FTP Settings**. **Untick Auto-backup on save first**, so that the empty state does not overwrite the backup.
 3. Press **Restore Now** and read the message. It names files that did not come.
-4. With firmware up to v2.3.1, **restart the Server right away** (take the power off for a moment). It reads the contacts, the state of the sensors, the list of Clients and the history settings again only at a start, and without a restart it writes its old ones over the restored files. Later firmware takes them up at once. It keeps what is newer than the backup: the readings since, and the people who have opted out since. Only [a fixed address for the Server](ADVANCED_CONFIGURATION_GUIDE.md#a-fixed-address-for-the-server) waits for the next start.
+4. With firmware up to v2.3.1, **restart the Server right away** (take the power off for a moment). It reads the contacts, the state of the sensors, the list of Clients and the history settings again only at a start, and without a restart it writes its old ones over the restored files. From v2.4.0 on the Server takes them up at once. It keeps what is newer than the backup: the readings since, and the people who have opted out since. Only [a fixed address for the Server](ADVANCED_CONFIGURATION_GUIDE.md#a-fixed-address-for-the-server) waits for the next start.
 5. Check **Server Settings**, **Contacts** and one Client's configuration. If the dashboard shows the pause sign, press **Unpause**.
 
 **Restore on boot** does this at every start. Leave it off in normal use: with it on, every power cut takes the settings back to the last backup.
@@ -200,10 +200,10 @@ A backup that was never restored is a hope. Twice a year:
 
 | Problem | What to check |
 |---------|---------------|
-| "N files uploaded, M failed" | The message names the files. On an FTP server under **Windows** the files in `clients/` fail with firmware up to v2.3.1, because their names contain a `:` (later firmware writes a `_`). The same settings are in `client_config_cache.txt`, so a restore still works as long as that file is in the folder |
+| "N files uploaded, M failed" | The message names the files. On an FTP server under **Windows** the files in `clients/` fail with firmware up to v2.3.1, because their names contain a `:` (from v2.4.0 on the firmware writes a `_`). The same settings are in `client_config_cache.txt`, so a restore still works as long as that file is in the folder |
 | "No files restored" | The folder for this Server's UID is empty or missing (section 6B), or the **Path** differs from the one used for the backup |
 | "FTP disabled" | Tick **Enable FTP** and save |
-| Test Connection: "Failed to fetch" | **Auto-backup on save** is on (section 2) |
+| Test Connection: "Failed to fetch" | Firmware up to v2.3.1: **Auto-backup on save** is on (section 2). From v2.4.0 on: a backup was running at that moment, so try again when it has ended |
 | Backup takes about 10 minutes | Normal with FTPS: the Server waits 65 seconds between two files |
 | Files named `.part` or `.prev` | Left by an interrupted upload. The next backup deals with them |
 | Settings are back to old values after a power cut | **Restore on boot** is on |

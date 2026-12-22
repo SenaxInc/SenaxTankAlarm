@@ -98,7 +98,7 @@ Only one login is valid at a time. When you log in on a second computer, the fir
 |---------|--------------|
 | **Blues Notehub** | The **Product UID**. The field *GitHub Route Alias* is for the check for new releases on GitHub, which does not work yet: leave it empty |
 | **Server Event SMS Recipients** | Who gets a text when the *Server* has a problem: power back after an outage, a Client that went silent, an update that failed. If the list is empty, these texts go to everyone who gets alarm texts. **Server down (power loss > 24h)** switches the text about the outage on and off |
-| **Admin Email Recipients** | Firmware after v2.3.1. Who gets an email when a *Client* loses its 12V supply, and when it has it back. With nobody ticked, no email goes out. It needs [Route #6](NOTEHUB_ROUTES_SETUP.md#step-8-create-route-6--powertoserverrelay-optional) |
+| **Admin Email Recipients** | From v2.4.0 on. Who gets an email when a *Client* loses its 12V supply, and when it has it back. With nobody ticked, no email goes out. It needs [Route #6](NOTEHUB_ROUTES_SETUP.md#step-8-create-route-6--powertoserverrelay-optional) |
 | **Send Test SMS / Send Test Email** | Sends one to the recipients, to check the routes |
 | **Security** | Change the PIN |
 | **FTP Backup & Restore** | See [Backup](#8-backup) |
@@ -127,7 +127,7 @@ The layout of the daily email is set in the **Daily Report Editor**.
 | **Text** | #4 | Twilio | **SMS Setup Guide** on the settings page, and [the routes guide](NOTEHUB_ROUTES_SETUP.md#step-6-create-route-4--sms-alerts-optional) |
 | **Email** | #5 | SendGrid, or a Google Workspace account | **Email Setup Guide** on the settings page, and [the routes guide](NOTEHUB_ROUTES_SETUP.md#step-7-create-route-5--email-reports--alerts-optional) |
 
-**A Client that loses its power** says so itself: its modem has a small backup capacitor, and sends a last note. Two things make an email of it, in firmware after v2.3.1: the route #6 ([Step 8 of the routes guide](NOTEHUB_ROUTES_SETUP.md#step-8-create-route-6--powertoserverrelay-optional)), and a contact ticked under **Admin Email Recipients** in the settings. Texts do not go out for it.
+**A Client that loses its power** says so itself: its modem has a small backup capacitor, and sends a last note. Two things make an email of it, from v2.4.0 on: the route #6 ([Step 8 of the routes guide](NOTEHUB_ROUTES_SETUP.md#step-8-create-route-6--powertoserverrelay-optional)), and a contact ticked under **Admin Email Recipients** in the settings. Texts do not go out for it.
 
 **Limits that protect you from a flood of texts:** at most 2 per sensor and hour, at least 5 minutes apart. An alarm that goes on is repeated every 6 hours until it ends or you press **Snooze Reminders** on the dashboard. Sensor faults show on the dashboard and send neither a text nor an email.
 
@@ -141,7 +141,7 @@ Everything the Server knows is in its own flash memory. Set up a backup before y
 2. For FTPS (encrypted), tick **Enable FTPS (Explicit TLS)**, press **Save FTP Settings**, then **Discover** to read the server's certificate fingerprint. Compare it with the one on your FTP server, and save again.
 3. Press **Test Connection**, then **Backup Now**.
 
-**Auto-backup on save** makes a backup after each save of **Server Settings**. Changed contacts, Client configurations and calibrations do not start one: press **Backup Now** after them. The pages do not answer while a backup runs: some seconds with plain FTP, about 10 minutes with FTPS. With v2.3.1, untick the box while you use **Test Connection**, because the test and the backup get in each other's way.
+**Auto-backup on save** makes a backup after each save of **Server Settings**. Changed contacts, Client configurations and calibrations do not start one: press **Backup Now** after them. The pages do not answer while a backup runs: some seconds with plain FTP, about 10 minutes with FTPS. With firmware up to v2.3.1, untick the box while you use **Test Connection**, because the test and the backup get in each other's way. From v2.4.0 on the backup starts 10 seconds after the last save.
 
 What a backup holds and how to restore it: [Backup and Recovery Guide](BACKUP_RECOVERY_GUIDE.md).
 

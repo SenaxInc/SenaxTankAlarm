@@ -27,12 +27,12 @@ The unit at the site: an Arduino Opta with a Blues Notecard. It reads up to eigh
 | **Sends** | Each alarm at once, a daily report, a reading when somebody asks for one or when the level moved by a set amount. It does not send every sample. |
 | **On solar** | Reads a SunSaver MPPT charger over RS-485, watches the panel, and saves power when the battery runs low |
 | **Updates** | Over the air through Notehub, with a return to the old firmware if the new one does not start |
-| **Keeps going** | A watchdog restarts it after 30 seconds without a sign of life. The Notecard library kicks it before and after each request, so a late answer of the Notecard does not restart the Client. Notes that the Notecard does not take are kept in flash. After v2.3.1 it also notices when the Notecard answers but no longer reaches Notehub: it asks for a sync after 3 hours (longer on a low battery) and restarts the Notecard after 24. |
-| **Power loss** | After v2.3.1 the Notecard tells of it itself, on the capacitor of the Blues expansion: see [Route #6](../Tutorials/Tutorials-112025/NOTEHUB_ROUTES_SETUP.md#step-8-create-route-6--powertoserverrelay-optional) |
+| **Keeps going** | A watchdog restarts it after 30 seconds without a sign of life. The Notecard library kicks it before and after each request, so a late answer of the Notecard does not restart the Client. Notes that the Notecard does not take are kept in flash. From v2.4.0 on it also notices when the Notecard answers but no longer reaches Notehub: it asks for a sync after 3 hours (longer on a low battery) and restarts the Notecard after 24. |
+| **Power loss** | From v2.4.0 on the Notecard tells of it itself, on the capacitor of the Blues expansion: see [Route #6](../Tutorials/Tutorials-112025/NOTEHUB_ROUTES_SETUP.md#step-8-create-route-6--powertoserverrelay-optional) |
 
 Every message with its fields is in the [Firmware Communication Guide](../Tutorials/Tutorials-112025/FIRMWARE_COMMUNICATION_GUIDE.md).
 
-**What does not work yet in v2.3.1:** the Opta's relays do not switch, and float switches, pulse (Hall RPM) sensors and a clear button on the Opta's inputs are not read: the firmware addresses the wrong pins for them. 0-10V sensors read about 8% low, and a battery voltage over a resistor divider reads far too low. See [Known Limitations](../README.md#-known-limitations).
+**What does not work yet in v2.4.0:** the Opta's relays do not switch, and float switches, pulse (Hall RPM) sensors and a clear button on the Opta's inputs are not read: the firmware addresses the wrong pins for them. See [Known Limitations](../README.md#-known-limitations). Up to v2.3.1, 0-10V sensors also read about 8% low, and a battery voltage over a resistor divider reads far too low.
 
 ## Solar Charger Monitoring (SunSaver MPPT)
 

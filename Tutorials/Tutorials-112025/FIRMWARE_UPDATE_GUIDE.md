@@ -65,11 +65,11 @@ Nothing has to be pressed at the Client. This is what happens:
 | Solar, power state NORMAL or ECO | Every hour, the first time an hour after a start |
 | Power state LOW_POWER or CRITICAL_HIBERNATE | Once a day, the first time 2 minutes after a start |
 
-On solar power the Notecard also has to check in with Notehub before it can hear of the update. Up to and including v2.3.1 it does so every hour. With firmware after v2.3.1 the Notecard's own check-ins follow the power state: every hour in NORMAL, every 4 hours in ECO, and every 12 hours in LOW_POWER and CRITICAL_HIBERNATE.
+On solar power the Notecard also has to check in with Notehub before it can hear of the update. Up to and including v2.3.1 it does so every hour. From v2.4.0 on the Notecard's own check-ins follow the power state: every hour in NORMAL, every 4 hours in ECO, and every 12 hours in LOW_POWER and CRITICAL_HIBERNATE.
 
 So a Client on grid power usually has the new firmware within half an hour. For a solar Client with a good battery, allow two to three hours.
 
-**To shorten the wait on site:** press the Client's USER button. It makes the Notecard check in at once and keeps it connected for 30 minutes (on a solar Client only in the power state NORMAL), so the download starts sooner. The Client's own hourly look at its Notecard is not brought forward by the button in v2.3.1.
+**To shorten the wait on site:** press the Client's USER button. It makes the Notecard check in at once and keeps it connected for 30 minutes (on a solar Client only in the power state NORMAL), so the download starts sooner. The Client's own hourly look at its Notecard is not brought forward by the button up to v2.4.0.
 
 ### Step 4: Check the Result
 
@@ -229,7 +229,7 @@ The Client could not store the file and still runs its old firmware. Apply the u
 
 The new firmware did not start and the old one is back. The Client will not take that version again. Send a corrected build under a new, higher version number.
 
-A Client with firmware up to v2.3.1 shows the same when only its copy of the file was damaged, or when its power failed in the last seconds before the restart. Later firmware reads the copy back first: the Server then shows `stage-failed`, and the same version can be applied again. After a power cut before the restart the Client goes on with its old firmware and takes the same version again too.
+A Client with firmware up to v2.3.1 shows the same when only its copy of the file was damaged, or when its power failed in the last seconds before the restart. From v2.4.0 on the Client reads the copy back first: the Server then shows `stage-failed`, and the same version can be applied again. After a power cut before the restart the Client goes on with its old firmware and takes the same version again too.
 
 ### After a USB Flash the Client Only Shows Up as a DFU Device
 
