@@ -580,13 +580,17 @@ assert solar.count('  if (success) {\n    _data = nextData;\n    _data.communica
 assert solar_code.count('    _data.lastPollOk = true;\n') == 1 and solar_code.count('    _data.lastPollOk = false;') == 1, 'lastPollOk'
 assert solar_code.count('lastPollOk = ') == 2 and solar_code.count('lastReadMillis = ') == 1, 'who sets lastPollOk and lastReadMillis'
 # ... and lastPollClean() alone reads the mark there. noteChargerPoll(), which loop() calls between a
-# poll, or a start's reading, and the panel's watch, goes by it, and what it then reads (readExtra())
-# leaves the poll's data as they are.
+# poll, or a start's reading, and the panel's watch, goes by it, and what it then reads (readExtra(),
+# probeSetpoints()) leaves the poll's data as they are, with the setpoints beside them.
 once(solar_code, 'bool SolarManager::lastPollClean() const { return _data.lastPollOk && solarLineQuiet(); }\n', 'the solar reader')
 assert solar_code.count('  if (_data.lastPollOk) {\n    Serial.println(') == 1  # begin() says how its read went
 assert solar_code.count('lastPollOk') == 4, solar_code.count('lastPollOk')
 extra_at = solar_code.index('SolarManager::ExtraRead SolarManager::readExtra(uint16_t address, uint16_t *word) {\n')
 assert '_data' not in solar_code[extra_at:solar_code.index('\n}\n', extra_at)], 'readExtra() touches the poll\'s data'
+probe_at = solar_code.index('void SolarManager::probeSetpoints() {\n')
+probe_text = solar_code[probe_at:solar_code.index('\n}\n', probe_at)]
+assert set(re.findall(r'_data(?:\.\w+)?', probe_text)) == {'_data.setpointsValid', '_data.vRegSetpoint', '_data.vFloatSetpoint',
+                                                           '_data.vEqSetpoint'}, 'probeSetpoints() touches the poll\'s data'
 assert solar_code.count('    _data.firstReadMillis = _data.lastReadMillis;\n') == 1
 assert solar_code.count('readRegisters()') == 4, solar_code.count('readRegisters()')  # two definitions (one a stub), two calls
 assert solar_code.count('  } while (!readRegisters());\n') == 1 and solar_code.count('  return readRegisters();\n') == 1

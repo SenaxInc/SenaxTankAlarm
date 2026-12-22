@@ -507,6 +507,7 @@ static void poll(unsigned long ms, float batteryV, float panelV, float chargeA) 
 // What the charger's own watch is told after a poll, with what was read of the other registers
 // (noteChargerPoll()).
 static void chargerPoll(float batteryV, float loadA, const charger::Reads &r, unsigned long ms) {
+  gMillis = ms;
   gChargerWatch.addLoad(batteryV, loadA, r, false, (uint32_t)ms);
   gChargerWatch.addGroup(r);
 }
@@ -2703,12 +2704,13 @@ static void testLargestEntryFits() {
 // of a link that answers and the one of a link that is down, with the numbers of
 // testLargestEntryFits() and the Vin divider's reading among them.
 static const char *const kFullCharger =
-    "\"chg\":{\"ls\":3,\"cut\":2,\"lvd\":31.86,\"flt\":[511,127,249087],\"fltp\":1,\"ai\":10000000,\"ao\":10000000,"
+    "\"chg\":{\"ls\":3,\"cut\":2,\"lvd\":31.86,\"flt\":[511,127,249087],\"fltp\":1,\"ai\":10000000,\"aia\":71581,\"ao\":10000000,\"aoa\":71581,"
     "\"pm\":989.5,\"vmp\":89.8,\"voc\":89.8,\"ta\":[-40,120],\"th\":120,\"tb\":[-40,120]}";
 static const char *const kFullChargerDay =
     "\"chg\":{\"flt\":[511,127,249087],\"fltp\":1,\"pm\":989.5,\"vmp\":89.8,\"voc\":89.8,\"ta\":[-40,120],\"th\":120,"
     "\"tb\":[-40,120]}";
 static void fullChargerDay() {
+  const unsigned long now = gMillis;  // the end of what it counts: the amp hours are as old as it can say
   charger::Reads r;
   memset(&r, 0, sizeof(r));
   // The faults that are on, without those kept for the day (dayRead): the report marks them as not
@@ -2727,6 +2729,7 @@ static void fullChargerDay() {
   r.pmax = 65535;
   r.heatsink = r.ambient = r.remote = 120;
   chargerPoll(30.0f, 1.0f, r, 120000);
+  gMillis = now;
 }
 static void testLargestFirstPartFits() {
   printf("== the longest first part of a daily report, with the panel's profile\n");
@@ -2836,7 +2839,7 @@ static void testLargestFirstPartFits() {
     CHECK_NUM(text.size() - withoutProfile(text).size(), 1 + 84);
     // Beside the firmware's version in "fv". (With the texts of the charger's faults and alarms,
     // which no client up to 2.3.1 could send, a link that answers had 1448.)
-    CHECK_NUM(text.size(), (up ? 1379 : 1382) + strlen(FIRMWARE_VERSION));
+    CHECK_NUM(text.size(), (up ? 1403 : 1382) + strlen(FIRMWARE_VERSION));
   }
   const std::string &largestText = longest[0].size() > longest[1].size() ? longest[0] : longest[1];
   const size_t largest = largestText.size();
@@ -2909,17 +2912,18 @@ static void testChargerInTheReport() {
   }
 
   // The report ended the day: the next has what is known of now alone. The faults were not read
-  // since, and so it says nothing of them.
+  // since, and so it says nothing of them. The amp hours were read minutes before it, which it says.
+  gMillis += 5 * kMin;
   gNotes.clear();
   sendDailyReport();
   CHECK_TEXT(gNotes.size() == 1 ? chargerIn(gNotes[0].json) : "",
-             "\"chg\":{\"ls\":1,\"lvd\":11.12,\"ai\":41230,\"ao\":9120}");
+             "\"chg\":{\"ls\":1,\"lvd\":11.12,\"ai\":41230,\"aia\":5,\"ao\":9120,\"aoa\":5}");
 
   // The link goes down in the day: what the day brought before that is told, and nothing of now. The
   // fault that was seen has a mark that there may be others ("fltp").
   r.live.load = SS_LOAD_FAULT_OVERCURRENT;
   r.pmax = 3660;
-  chargerPoll(kSunB, 0.07f, r, 5 * kMin);
+  chargerPoll(kSunB, 0.07f, r, 10 * kMin);
   gSolarManager._data.communicationOk = false;
   gNotes.clear();
   sendDailyReport();

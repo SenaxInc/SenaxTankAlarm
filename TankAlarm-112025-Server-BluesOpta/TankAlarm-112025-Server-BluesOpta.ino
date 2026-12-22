@@ -748,8 +748,8 @@ struct ClientMetadata {
   // was still to go out is lost.
   charger::Record solarCharger;
   // The charger's totals of amp hours (0.1 Ah), into the battery and out of LOAD: each of the newest
-  // report that had it, with that report's time (0: none did yet). Saved, so that a restart does not
-  // cost the next report its amp hours (charger::noteTotals()).
+  // report that had it, with the time at which the client read it (0: none had it yet). Saved, so that
+  // a restart does not cost the next report its amp hours (charger::noteTotals()).
   uint32_t chargerAhIn, chargerAhInEpoch;
   uint32_t chargerAhOut, chargerAhOutEpoch;
 };
@@ -15709,8 +15709,8 @@ static void handleTelemetry(JsonDocument &doc, double epoch) {
 // The text and the email stand apart from the limit that the client's other system alarms share, as
 // the solar panel's do: the client tells each of these alarms once, and the warning that LOAD is about
 // to be switched off can be the last that a client running from it says. What is not told is one
-// that came late, after a newer note that says otherwise, and one that says what the last text said
-// within 12 hours of it, as a client that restarted would (charger::wantsText()).
+// that came late, after a newer note that says otherwise, and what was told less than 12 hours ago, as
+// a client that restarted would say again (charger::wantsText(), and for each fault notTold()).
 static bool noteChargerAlarm(ClientMetadata &meta, JsonDocument &doc, double epoch) {
   charger::Alert alert;
   if (!charger::readAlert(doc.as<JsonObjectConst>(), &alert)) {
@@ -15726,6 +15726,7 @@ static bool noteChargerAlarm(ClientMetadata &meta, JsonDocument &doc, double epo
     Serial.println(F("Solar charger alarm text and email not sent: told lately, or a newer note came before it"));
     return true;
   }
+  alert.faults = charger::notTold(alert.faults, (uint32_t)now, meta.solarCharger);
   const uint8_t kind = charger::kindOf(alert.event);
   for (uint8_t way = 0; way < charger::WAYS; ++way) {
     charger::owe(alert, at, &meta.solarCharger.owed[kind][way]);
@@ -15736,12 +15737,15 @@ static bool noteChargerAlarm(ClientMetadata &meta, JsonDocument &doc, double epo
 
 // Sends the text, or the email, that is owed of a client's solar charger. What is not sent (the
 // Notecard does not take it, or the contacts cannot be read) stays owed, in the client's record, and
-// loop() tries it again. So does an alarm that comes while the server's clock is not set.
+// loop() tries it again. So does an alarm that comes while the server's clock is not set, and an email
+// while the server's own device UID, which its message id begins with, is not known.
 static void tellChargerAlarm(ClientMetadata &meta, const char *site, uint8_t kind, uint8_t way) {
   charger::Owed &owed = meta.solarCharger.owed[kind][way];
   bool failed = true;
   const double now = currentEpoch();
-  if (now > 0.0) {
+  const bool needsUid = way == charger::BY_EMAIL && owed.at != 0;
+  const bool uidKnown = !needsUid || gServerUid[0] != '\0' || (now > 0.0 && learnServerUid(true));
+  if (now > 0.0 && uidKnown) {
     // Without the faults that are over by now, though others that joined them are not.
     owed.alert.faults = charger::standing(owed.alert.faults, meta.solarCharger);
     char message[160];
@@ -15756,7 +15760,7 @@ static void tellChargerAlarm(ClientMetadata &meta, const char *site, uint8_t kin
       char messageId[sizeof(gServerUid) + sizeof(meta.clientUid) + 48];
       snprintf(messageId, sizeof(messageId), "%s-%s-%s-%u-%x", gServerUid, charger::EVENT_NAMES[owed.alert.event],
                meta.clientUid, (unsigned)owed.at, (unsigned)charger::alertsOf(owed.alert.faults));
-      queued = sendEmailAlert("TankAlarm Alert", message, nullptr, &failed, owed.at != 0 ? messageId : nullptr);
+      queued = sendEmailAlert("TankAlarm Alert", message, nullptr, &failed, needsUid ? messageId : nullptr);
     }
     // The wait for the Notecard's answer can take most of the watchdog's time.
     dfuKickWatchdog();
@@ -15772,7 +15776,7 @@ static void tellChargerAlarm(ClientMetadata &meta, const char *site, uint8_t kin
   Serial.print(F("Solar charger alarm of "));
   Serial.print(meta.clientUid);
   Serial.print(way == charger::BY_TEXT ? F(": text") : F(": email"));
-  Serial.print(F(" not sent, trying again in "));
+  Serial.print(uidKnown ? F(" not sent, trying again in ") : F(" waits for this server's device UID, trying again in "));
   Serial.print(CHARGER_ALARM_RETRY_MS / 60000UL);
   Serial.println(F(" minutes"));
 }

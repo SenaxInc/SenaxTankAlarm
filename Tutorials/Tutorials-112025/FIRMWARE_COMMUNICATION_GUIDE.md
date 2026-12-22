@@ -131,7 +131,7 @@ For the Client as a whole there is no `k`:
 | `y` | Other fields |
 |-----|--------------|
 | `solar` | `alert` (`battery_low`, `battery_critical`, `battery_high`, `no_charge`, `comm_fail`, `panel_dark`, `panel_ok`), and the charger's voltages and current (`bv`, `av`, `ic`) |
-| `solar` (after v2.3.1) | `alert` (`load_cut_near`, `load_cut`, `load_cut_clear`, `load_on`, `charger_fault`), the battery's voltage `bv`, and `lvd`, the voltage at which the charger switches its LOAD output off, or for `charger_fault` its faults `flt` |
+| `solar` (after v2.3.1) | `alert` (`load_cut_near`, `load_cut`, `load_cut_clear`, `load_on`, `charger_fault`), the battery's voltage `bv`, and `lvd`, the voltage at which the charger switches its LOAD output off (where the Client knows it), or for `charger_fault` the faults that are new, `flt` |
 | `battery` | `alert` (`low`, `critical`, `high`, `declining`, `recovered`), `v` |
 | `battery_failure` | The battery stays empty, and the Client goes on as one without a battery: `v`, `failCount` |
 | `power` | A new power state: `from`, `to` (`NORMAL`, `ECO`, `LOW_POWER`, `CRITICAL_HIBERNATE`), `v`, `dur` (seconds in the old state) |

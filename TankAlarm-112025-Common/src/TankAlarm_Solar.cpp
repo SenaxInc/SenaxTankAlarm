@@ -63,7 +63,7 @@ static uint8_t  sSetpointPlausibilityRejects = 0;
 #define SOLAR_SETPOINT_PROBE_MAX_REJECTS 3
 // After a probe that got no value (no answer, or a refusal) so many polls go without one. A
 // controller that never answers at these addresses would otherwise cost every poll a time-out, and
-// leave none clean (lastPollClean()), so that its other registers would never be read.
+// the registers that are read after it (readExtra()) would never have their turn.
 static uint8_t  sSetpointProbeRest = 0;
 #define SOLAR_SETPOINT_PROBE_REST_POLLS 10
 
@@ -490,66 +490,6 @@ bool SolarManager::readRegisters() {
     success = false;
   }
 
-  // Charge setpoints — read once per session after first successful realtime
-  // read, used by verifyChemistry() to confirm the SunSaver DIP-switch chemistry
-  // matches what the user selected in the web UI. The setpoints reflect the
-  // controller's active battery service (Sealed/Gel/Flooded/Custom) and only
-  // change at boot or DIP-switch change. Best-effort: failure does not mark the
-  // overall poll as failed. v2.1.5: gives up after SOLAR_SETPOINT_PROBE_MAX_REJECTS
-  // consecutive plausibility rejections (see sSetpointPlausibilityRejects), and rests for
-  // SOLAR_SETPOINT_PROBE_REST_POLLS polls where a request for one of them brought no value.
-  if (success && sSetpointProbeRest > 0) {
-    --sSetpointProbeRest;
-  } else if (success && !nextData.setpointsValid &&
-             sSetpointPlausibilityRejects < SOLAR_SETPOINT_PROBE_MAX_REJECTS) {
-    // Read the three setpoints we actually use at their exact addresses, SKIPPING the
-    // gap register 0x0034 (AH_DAILY) that sits between V_reg and V_float. A NACK on the
-    // gap must not abort the (best-effort) setpoint read nor perturb the FC cache.
-    uint16_t vRegRaw = 0, vFloatRaw = 0, vEqRaw = 0;
-    bool setpointOk = readRegistersWithFallback(_config.modbusSlaveId, SS_REG_V_REG, 1, &vRegRaw, _cachedHoldingFC);
-    if (setpointOk) setpointOk = readRegistersWithFallback(_config.modbusSlaveId, SS_REG_V_FLOAT, 1, &vFloatRaw, _cachedHoldingFC);
-    if (setpointOk) setpointOk = readRegistersWithFallback(_config.modbusSlaveId, SS_REG_V_EQ, 1, &vEqRaw, _cachedHoldingFC);
-    if (setpointOk) {
-#if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
-  TANKALARM_WATCHDOG_KICK(Watchdog::get_instance());
-#elif defined(ARDUINO_ARCH_STM32)
-      IWatchdog.reload();
-#endif
-      float vReg   = scaleVoltage(vRegRaw);
-      float vFloat = scaleVoltage(vFloatRaw);
-      float vEq    = scaleVoltage(vEqRaw);
-      // Sanity: setpoints must look like plausible battery voltages.
-      // Accept anything in 8..32V (covers 12V and 24V chargers, allows L16/equalize).
-      if (vReg >= 8.0f && vReg <= 32.0f && vFloat >= 8.0f && vFloat <= 32.0f) {
-        nextData.vRegSetpoint   = vReg;
-        nextData.vFloatSetpoint = vFloat;
-        nextData.vEqSetpoint    = (vEq >= 8.0f && vEq <= 32.0f) ? vEq : 0.0f;
-        nextData.setpointsValid = true;
-        sSetpointPlausibilityRejects = 0;
-        Serial.print(F("Solar: setpoints read V_reg="));
-        Serial.print(vReg, 2);
-        Serial.print(F(" V_float="));
-        Serial.print(vFloat, 2);
-        Serial.print(F(" V_eq="));
-        Serial.println(nextData.vEqSetpoint, 2);
-      } else {
-        // CRC-valid read but the values are not battery setpoints — on this controller
-        // firmware revision the coded addresses hold other data. Count it; after the
-        // give-up threshold stop probing (and stop the once-per-poll warning spam).
-        ++sSetpointPlausibilityRejects;
-        Serial.print(F("Solar: setpoint read returned implausible values, skipping verify (V_reg="));
-        Serial.print(vReg, 2);
-        if (sSetpointPlausibilityRejects >= SOLAR_SETPOINT_PROBE_MAX_REJECTS) {
-          Serial.println(F(") - giving up until next re-init (addresses wrong for this firmware revision)"));
-        } else {
-          Serial.println(F(")"));
-        }
-      }
-    } else {
-      sSetpointProbeRest = SOLAR_SETPOINT_PROBE_REST_POLLS;
-    }
-  }
-
   // Track the day's lowest and highest battery voltage from one daily report to the next (Task 2.1
   // & SR-5). The controller's own (SS_REG_BATTERY_V_MIN_DAILY) start over after dark instead.
   if (success) {
@@ -675,6 +615,65 @@ void SolarManager::resetModbusErrorStats() {
 }
 
 bool SolarManager::lastPollClean() const { return _data.lastPollOk && solarLineQuiet(); }
+
+// Charge setpoints — read once per session after a poll that succeeded, used by verifyChemistry()
+// to confirm the SunSaver DIP-switch chemistry matches what the user selected in the web UI. The
+// setpoints reflect the controller's active battery service (Sealed/Gel/Flooded/Custom) and only
+// change at boot or DIP-switch change. Best-effort, and not a part of the poll: a request of the
+// probe's that gets no answer keeps everything after it waiting (lastPollClean()), LOAD's state among
+// it. v2.1.5: gives up after SOLAR_SETPOINT_PROBE_MAX_REJECTS consecutive plausibility rejections
+// (see sSetpointPlausibilityRejects), and rests for SOLAR_SETPOINT_PROBE_REST_POLLS calls where a
+// request for one of them brought no value.
+void SolarManager::probeSetpoints() {
+  if (!lastPollClean() || _data.setpointsValid || sSetpointPlausibilityRejects >= SOLAR_SETPOINT_PROBE_MAX_REJECTS) {
+    return;
+  }
+  if (sSetpointProbeRest > 0) {
+    --sSetpointProbeRest;
+    return;
+  }
+
+  // Read the three setpoints we actually use at their exact addresses, SKIPPING the
+  // gap register 0x0034 (AH_DAILY) that sits between V_reg and V_float. A NACK on the
+  // gap must not abort the (best-effort) setpoint read nor perturb the FC cache.
+  uint16_t vRegRaw = 0, vFloatRaw = 0, vEqRaw = 0;
+  if (!readRegistersIndividually(_config.modbusSlaveId, SS_REG_V_REG, 1, &vRegRaw, _cachedHoldingFC) ||
+      !readRegistersIndividually(_config.modbusSlaveId, SS_REG_V_FLOAT, 1, &vFloatRaw, _cachedHoldingFC) ||
+      !readRegistersIndividually(_config.modbusSlaveId, SS_REG_V_EQ, 1, &vEqRaw, _cachedHoldingFC)) {
+    sSetpointProbeRest = SOLAR_SETPOINT_PROBE_REST_POLLS;
+    return;
+  }
+  const float vReg   = scaleVoltage(vRegRaw);
+  const float vFloat = scaleVoltage(vFloatRaw);
+  const float vEq    = scaleVoltage(vEqRaw);
+  // Sanity: setpoints must look like plausible battery voltages.
+  // Accept anything in 8..32V (covers 12V and 24V chargers, allows L16/equalize).
+  if (vReg >= 8.0f && vReg <= 32.0f && vFloat >= 8.0f && vFloat <= 32.0f) {
+    _data.vRegSetpoint   = vReg;
+    _data.vFloatSetpoint = vFloat;
+    _data.vEqSetpoint    = (vEq >= 8.0f && vEq <= 32.0f) ? vEq : 0.0f;
+    _data.setpointsValid = true;
+    sSetpointPlausibilityRejects = 0;
+    Serial.print(F("Solar: setpoints read V_reg="));
+    Serial.print(vReg, 2);
+    Serial.print(F(" V_float="));
+    Serial.print(vFloat, 2);
+    Serial.print(F(" V_eq="));
+    Serial.println(_data.vEqSetpoint, 2);
+  } else {
+    // CRC-valid read but the values are not battery setpoints — on this controller
+    // firmware revision the coded addresses hold other data. Count it; after the
+    // give-up threshold stop probing (and stop the once-per-poll warning spam).
+    ++sSetpointPlausibilityRejects;
+    Serial.print(F("Solar: setpoint read returned implausible values, skipping verify (V_reg="));
+    Serial.print(vReg, 2);
+    if (sSetpointPlausibilityRejects >= SOLAR_SETPOINT_PROBE_MAX_REJECTS) {
+      Serial.println(F(") - giving up until next re-init (addresses wrong for this firmware revision)"));
+    } else {
+      Serial.println(F(")"));
+    }
+  }
+}
 
 SolarManager::ExtraRead SolarManager::readExtra(uint16_t address, uint16_t *word) {
   if (!_initialized || sSolarUnanswered || (_cachedHoldingFC != 3 && _cachedHoldingFC != 4)) {
@@ -1003,6 +1002,7 @@ uint16_t SolarManager::getLastModbusResponseMs() const { return 0; }
 bool SolarManager::wasLastReadImplausible() const { return false; }
 void SolarManager::resetModbusErrorStats() {}
 bool SolarManager::lastPollClean() const { return false; }
+void SolarManager::probeSetpoints() {}
 SolarManager::ExtraRead SolarManager::readExtra(uint16_t address, uint16_t *word) {
   (void)address; (void)word;
   return EXTRA_READ_MISSED;

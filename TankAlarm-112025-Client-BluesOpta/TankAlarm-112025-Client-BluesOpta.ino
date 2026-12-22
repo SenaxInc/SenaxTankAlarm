@@ -2620,6 +2620,12 @@ void loop() {
   // battery recovery, but at reduced frequency (controlled by sleep duration).
   if (gSolarManager.isEnabled()) {
     if (gSolarManager.poll(now)) {
+      // The charger's other registers, a few after each poll, and the alarms that come of them:
+      // LOAD about to be switched off, and the charger's own faults. Ahead of the other solar
+      // alarms: a note can hold the loop, and a client that runs from LOAD may have little time
+      // left to say that it is about to go.
+      noteChargerPoll();
+
       // Chemistry verification: once setpoints are read, cross-check them
       // against the user-selected battery type / pack voltage. This is a
       // one-shot log so it doesn't spam the serial console.
@@ -2639,12 +2645,6 @@ void loop() {
         }
         Serial.println(chemMsg);
       }
-
-      // The charger's other registers, a few after each poll, and the alarms that come of them:
-      // LOAD about to be switched off, and the charger's own faults. Ahead of the other solar
-      // alarms: a note can hold the loop, and a client that runs from LOAD may have little time
-      // left to say that it is about to go.
-      noteChargerPoll();
 
       // A poll was attempted - check alerts using the refreshed communication state
       // (suppress alarm sending in CRITICAL to save power).
@@ -8086,7 +8086,7 @@ static bool appendSolarDataToDaily(JsonDocument &doc) {
     // "was working then degraded".
     solarFail["scOkEver"] = (data.firstReadMillis > 0) ? 1 : 0;
     // What the charger's other registers brought today, before the link went down.
-    gChargerWatch.writeDay(solarFail, false);
+    gChargerWatch.writeDay(solarFail, false, (uint32_t)millis());
     return true;
   }
   
@@ -8125,7 +8125,7 @@ static bool appendSolarDataToDaily(JsonDocument &doc) {
   
   // The charger's other registers: LOAD's state and cut-off, the day's faults and alarms, the amp
   // hours, the panel's best sweep and the temperatures, as "chg" (TankAlarm_ChargerWatch.h).
-  gChargerWatch.writeDay(solar, true);
+  gChargerWatch.writeDay(solar, true, (uint32_t)millis());
 
   return true;
 }
@@ -8137,12 +8137,13 @@ static bool appendSolarDataToDaily(JsonDocument &doc) {
 // Called after every poll. After one that succeeded, a few more of the charger's registers are read
 // (SolarManager::lastPollClean()), LOAD's first, and what the watch owes the server is sent before
 // the others are read: any request can go without an answer for up to 4 seconds, and a client that
-// runs from LOAD may not have them.
+// runs from LOAD may not have them. The setpoints, which are read once, come before the group whose
+// turn it is, so that a controller that does not answer at the groups' addresses gives them all the
+// same.
 static void noteChargerPoll() {
   const SolarData &data = gSolarManager.getData();
   gChargerReadMillis = data.lastReadMillis;
-  const bool clean = gSolarManager.lastPollClean();
-  if (clean) {
+  if (gSolarManager.lastPollClean()) {
     const charger::Reads load = gChargerRounds.readLoad(gSolarManager);
     gChargerWatch.addLoad(data.batteryVoltage, data.loadCurrentRead ? data.loadCurrent : NAN, load,
                           batteryIsLithium(gConfig.batteryMonitor.batteryType), (uint32_t)millis());
@@ -8150,7 +8151,8 @@ static void noteChargerPoll() {
     gChargerWatch.missed();
   }
   const bool sent = sendOwedChargerAlarms();
-  if (clean && gSolarManager.lastPollClean()) {
+  gSolarManager.probeSetpoints();
+  if (gSolarManager.lastPollClean()) {
     gChargerWatch.addGroup(gChargerRounds.readGroup(gSolarManager));
     if (sent) {
       sendOwedChargerAlarms();
@@ -8161,8 +8163,7 @@ static void noteChargerPoll() {
 // The reading that the solar reader takes as it starts (SolarManager::begin()), which no poll
 // follows up (see notePanelStartRead()), goes to the watch as a poll's does, once. The first poll
 // comes a whole interval after the start, and a client that runs from LOAD can start on a battery
-// that is about to be cut off. Where the start ended with a request without an answer, the reading
-// waits until the charger may be asked again.
+// that is about to be cut off.
 static void noteChargerStartRead() {
   if (gSolarManager.lastPollClean() && gChargerReadMillis != gSolarManager.getData().lastReadMillis) {
     noteChargerPoll();

@@ -404,8 +404,9 @@ public:
   // say which register it is of: one that comes after its request was given up answers the next
   // request of its kind, and every read after it is off by one. So nothing more is asked after a
   // request without an answer until SOLAR_LATE_REPLY_MS have passed: neither by the poll, which
-  // goes on then, nor beside it (readExtra()), which is for after such a poll alone. Once they have,
-  // this says yes again.
+  // goes on then, nor beside it (readExtra() and probeSetpoints()), which is for after such a poll
+  // alone. Once they have, this says yes again. A poll that succeeds leaves nothing under way, so
+  // that what matters most can be read right after it.
   bool lastPollClean() const;
 
   // Reads one register beside the poll's own, by the function code that the polls found. It
@@ -418,6 +419,12 @@ public:
     EXTRA_READ_OK      = 2
   };
   ExtraRead readExtra(uint16_t address, uint16_t *word);
+
+  // Reads the three charge setpoints (SolarData::setpointsValid), once, for verifyChemistry() and for
+  // the voltage that the no-charge alert goes by. For the client to call after each poll, when it has
+  // read what matters more. It asks only after a poll that succeeded (lastPollClean()), and rests for
+  // some calls, or gives up, where the controller does not give them.
+  void probeSetpoints();
 
   // R1 / R5 (v2.0.53): per-error-type classification. getLastModbusErrorTag() returns one
   // of "to" (Timeout), "crc" (CRC error), "ida" (Illegal data address), "ifu" (Illegal
