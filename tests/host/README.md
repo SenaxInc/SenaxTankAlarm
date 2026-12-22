@@ -64,8 +64,8 @@ Most C++ suites test headers with no Arduino or mbed dependencies: the code unde
 | `flash_save` | Server files saved with fewer flash erases (`TankAlarm_FlashSave.h`), and the lists of saved fields |
 | `ftp_transfer` | FTP and FTPS upload, download, backup, restore, and the wait before an automatic backup |
 | `history_units` | The units on the History page |
-| `loop_levels` | The level or pressure that a 4-20 mA current stands for: the client's figure for its alarms and the server's for its pages are the same, for every range, unit and fluid; and the unit that the server keeps with a reading |
-| `monitorless_client` | A client without sensors: its check-in, its own alarms, and how the pages show it |
+| `loop_levels` | The level or pressure that a 4-20 mA current stands for: the client's figure for its alarms and the server's for its pages are the same, for every range, unit and fluid, with a learned calibration and after its reset; and the unit that the server keeps with a reading |
+| `monitorless_client` | A client without sensors: its check-in, its own alarms, and how the pages show it; and which clients the client console lists as new |
 | `note_buffer` | The client's notes that wait on the flash until the Notecard takes them |
 | `notecard_kick` | The watchdog while the Notecard is slow to answer |
 | `notecard_sync` | How often a solar client's Notecard checks in, by power state |

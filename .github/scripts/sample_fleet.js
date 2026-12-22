@@ -55,8 +55,11 @@ function answersAt(now) {
       return { ...client, n: newest.n, k: newest.k, un: newest.un, l: newest.l, ma: newest.ma, u: newest.u,
                ot: newest.ot, mu: newest.mu, ts, tc: ts.length };
     });
-    list.push({ c: NEW_UNIT, s: '', n: 'Unconfigured Client', a: false, u: 0, tc: 0, fv: '2.3.1', os: 'ok',
-                lh: now - 14 * MINUTE });
+    // Straight from the factory: the firmware's own names, and an input with nothing on it.
+    const first = { n: 'Primary Tank', k: 1, l: 0, a: false, at: 'none', u: now - 14 * MINUTE, ot: 'tank', st: 'analog',
+                    mu: 'inches' };
+    list.push({ c: NEW_UNIT, s: 'Opta Tank Site', a: false, fv: '2.3.1', os: 'ok', n: first.n, k: first.k, l: first.l,
+                u: first.u, ot: first.ot, mu: first.mu, ts: [first], tc: 1 });
     return list;
   }
 
