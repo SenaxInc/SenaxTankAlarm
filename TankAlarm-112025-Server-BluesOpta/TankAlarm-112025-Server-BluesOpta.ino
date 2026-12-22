@@ -2171,9 +2171,11 @@ static HeldOptOut gHeldOptOuts[MAX_HELD_OPTOUTS];
 static uint8_t gHeldOptOutCount = 0;
 // The newest contact list from a viewer that could not be applied, because the stored contacts
 // could not be read or memory ran out: the note's body, and the note's time. Tried again once a
-// minute as well.
+// minute as well. It stays here while it is tried: one that still cannot be applied waits on, and
+// needs no memory for that.
 static String gHeldViewerContacts;
 static double gHeldViewerContactsEpoch = 0.0;
+static bool gHeldViewerContactsTried = false;  // applyHeldContactChanges() is trying it
 
 // Wrapper for shared library roundTo function
 static inline float roundTo(float val, int decimals) { return tankalarm_roundTo(val, decimals); }
@@ -20572,7 +20574,6 @@ static void handleViewerContacts(JsonDocument &doc, double epoch) {
     holdViewerContacts(doc, epoch, "the stored contacts could not be read");
     return;
   }
-  gHeldViewerContacts = String();  // this list is newer than one that still waited
   if (!contactsDoc["contacts"].is<JsonArray>()) contactsDoc["contacts"].to<JsonArray>();
   if (!contactsDoc["smsAlertRecipients"].is<JsonArray>()) contactsDoc["smsAlertRecipients"].to<JsonArray>();
   if (!contactsDoc["emailAlertRecipients"].is<JsonArray>()) contactsDoc["emailAlertRecipients"].to<JsonArray>();
@@ -20691,15 +20692,20 @@ static void handleViewerContacts(JsonDocument &doc, double epoch) {
 
   // Memory ran out on the way: a former contact that was not copied has counted as a new one,
   // without the alarms and the switches that were set for it here, or a part of the new list is
-  // missing. Nothing is saved yet, and nothing of this is: the list waits, and is tried again.
-  if (formerDoc.overflowed() || contactsDoc.overflowed()) {
+  // missing, and nothing of this is saved. Or there was none for the text of the contacts, and
+  // nothing was kept. The list waits, and is tried again. Contacts that are too large for their
+  // file, or whose file takes no save until a restart, would not be kept a minute later either:
+  // that list is given up, and the viewer is told what stands.
+  // (Whether contactsDoc is whole is what storeContactsConfig() asks first.)
+  const uint8_t kept = formerDoc.overflowed() ? CONTACTS_NOT_KEPT : storeContactsConfig(contactsDoc);
+  if (kept == CONTACTS_NOT_KEPT && !gStoreMoveFailed[STORE_CONTACTS] &&
+      storeFits(STORE_CONTACTS, measureJson(contactsDoc))) {
     formerDoc.clear();
     contactsDoc.clear();  // room for the list
     holdViewerContacts(doc, epoch, "memory ran out");
     return;
   }
-
-  const uint8_t kept = storeContactsConfig(contactsDoc);
+  gHeldViewerContacts = String();  // it was this list, or an older one
   const bool saved = (kept == CONTACTS_WRITTEN);
 
   // v2.2.3: welcome-text any newly auto-enrolled viewer phone (skip opted-out numbers), once the
@@ -23740,20 +23746,21 @@ static int8_t heldOptOut(const char *value, bool email) {
 // Keeps a contact list from a viewer that could not be applied (why): the newest one only, as the
 // viewer always sends its whole list.
 static void holdViewerContacts(const JsonDocument &note, double epoch, const char *why) {
+  if (gHeldViewerContactsTried) {
+    return;  // it is the one that waits already, and the log says so
+  }
   char line[120];
   String body;
   serializeJson(note, body);
-  const bool whole = (body.length() > 0 && body.length() == measureJson(note));
-  if (whole) {
-    gHeldViewerContacts = body;
-  }
-  if (!whole || gHeldViewerContacts.length() != body.length()) {
+  if (body.length() == 0 || body.length() != measureJson(note)) {
     gHeldViewerContacts = String();
     snprintf(line, sizeof(line), "Viewer contacts dropped: %s, and there is no memory to hold them", why);
     Serial.println(line);
     addServerSerialLog(line, "error", "storage");
+    viewerSummarySoon();  // the viewer shows the list as taken: it is told what stands
     return;
   }
+  gHeldViewerContacts = std::move(body);  // which needs no memory
   gHeldViewerContactsEpoch = epoch;
   snprintf(line, sizeof(line), "Viewer contacts held in memory: %s", why);
   Serial.println(line);
@@ -23792,10 +23799,12 @@ static void applyHeldContactChanges() {
     if (err == DeserializationError::NoMemory) {
       return;  // at the next pass
     }
-    const double epoch = gHeldViewerContactsEpoch;
-    gHeldViewerContacts = String();
-    if (!err) {
-      handleViewerContacts(note, epoch);  // holds the list again if it still cannot be applied
+    if (err) {
+      gHeldViewerContacts = String();  // cannot be: it was whole when it was put here
+    } else {
+      gHeldViewerContactsTried = true;
+      handleViewerContacts(note, gHeldViewerContactsEpoch);  // lets go of the list, or it waits on
+      gHeldViewerContactsTried = false;
     }
   }
 }
@@ -23874,8 +23883,9 @@ static bool loadContactsConfig(JsonDocument &doc) {
   return readContactsConfig(doc) == TANKALARM_STORED_READ;
 }
 
-// Keeps a contacts document: as the copy in memory, and in the file. CONTACTS_WRITTEN,
-// CONTACTS_IN_MEMORY (the write failed: lost at the next restart) or CONTACTS_NOT_KEPT.
+// Keeps a contacts document: in the file, and as the copy in memory. CONTACTS_WRITTEN,
+// CONTACTS_IN_MEMORY (the write failed: lost at the next restart) or CONTACTS_NOT_KEPT (no memory
+// for its text, too large for the file, or the file takes no save until a restart).
 // A text that is not the whole document is neither kept nor written, and nothing is written
 // over contacts that were not read (the callers do not come here with those: readContactsConfig()).
 static uint8_t storeContactsConfig(const JsonDocument &doc) {
@@ -23899,12 +23909,6 @@ static uint8_t storeContactsConfig(const JsonDocument &doc) {
     }
   #endif
 
-  gContactsCache = output;
-  gContactsCacheValid = (gContactsCache.length() == output.length());
-  if (!gContactsCacheValid) {
-    gContactsCache = String();  // no memory for the copy: the file is read instead
-  }
-
   bool written = false;
   #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
     if (mbedFS) {
@@ -23917,10 +23921,9 @@ static uint8_t storeContactsConfig(const JsonDocument &doc) {
     written = tankalarm_littlefs_write_file_atomic(CONTACTS_CONFIG_PATH,
             (const uint8_t *)output.c_str(), output.length());
   #endif
-  if (written) {
-    return CONTACTS_WRITTEN;
-  }
-  return gContactsCacheValid ? CONTACTS_IN_MEMORY : CONTACTS_NOT_KEPT;
+  gContactsCache = std::move(output);  // which needs no memory
+  gContactsCacheValid = true;
+  return written ? CONTACTS_WRITTEN : CONTACTS_IN_MEMORY;
 #else
   (void)doc;
   return CONTACTS_NOT_KEPT;

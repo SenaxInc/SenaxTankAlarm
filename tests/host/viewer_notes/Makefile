@@ -65,14 +65,19 @@ VIEWER_FUNCTIONS := nextSummaryEpoch serviceSummaryInbox fetchViewerSummary hand
                     handleRequestUpdatePost loadNetConfig saveNetConfig parseIpString \
                     applyServerNetConfig
 SERVER_DEFINES   := VIEWER_SUMMARY_FILE CONTACTS_NOT_KEPT CONTACTS_IN_MEMORY CONTACTS_WRITTEN \
-                    SMS_WELCOME_MESSAGE MAX_WELCOME_SMS_PER_SAVE
-SERVER_STRUCTS   := SensorRecord ConfiguredSensorDisplay
-SERVER_VARIABLES := gSensorRecords gSensorRecordCount gHeldViewerContacts gNextViewerSummaryEpoch \
-                    gLastViewerSummaryEpoch
+                    CONTACTS_CONFIG_PATH MAX_HELD_OPTOUTS MAX_SMS_OPTOUT_ENTRIES \
+                    MAX_EMAIL_OPTOUT_ENTRIES SMS_WELCOME_MESSAGE MAX_WELCOME_SMS_PER_SAVE
+SERVER_STRUCTS   := SensorRecord ConfiguredSensorDisplay ServerStoreDef HeldOptOut
+SERVER_VARIABLES := gSensorRecords gSensorRecordCount gContactsCache gContactsCacheValid \
+                    gHeldOptOuts gHeldOptOutCount gHeldViewerContacts gHeldViewerContactsEpoch \
+                    gHeldViewerContactsTried gNextViewerSummaryEpoch gLastViewerSummaryEpoch
 SERVER_FUNCTIONS := scheduleNextViewerSummary viewerSummarySoon publishViewerSummary contactById \
                     viewerTextOrStored viewerContactsHash handleViewerContacts handleViewerRequest \
                     handleContactsPost collectEnrolledPhones phoneDigits samePhoneNumber \
-                    isRealPhoneNumber isRealEmailAddress sendWelcomeSmsForNewEnrollments
+                    sameEmailAddress isRealPhoneNumber isRealEmailAddress \
+                    sendWelcomeSmsForNewEnrollments storeFits readContactsConfig \
+                    storeContactsConfig holdOptOut heldOptOut isSmsOptedOut editSmsOptOutList \
+                    editEmailOptOutList holdViewerContacts applyHeldContactChanges
 # In the shared headers.
 COMMON_DEFINES   := MAX_SENSOR_RECORDS NOTEFILE_SCHEMA_VERSION VIEWER_CONTACTS_OUTBOX_FILE \
                     VIEWER_REQUEST_OUTBOX_FILE VIEWER_SUMMARY_INBOX_FILE VIEWER_SUMMARY_OUTBOX_FILE \
