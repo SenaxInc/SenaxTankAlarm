@@ -9737,10 +9737,16 @@ static bool restoreSensorRegistry(const char *text, size_t len, char *why, size_
     }
   }
   gSensorRegistryDirty = true;
+  if (gSensorRecordCount == 0) {
+    // saveSensorRegistry() leaves a file that was not read alone then, and its sensors could be
+    // back with a later start, after the restore was reported as done. So it is moved aside here,
+    // as it is for the first sensor that is saved.
+    storeMaySave(STORE_REGISTRY);
+  }
   saveSensorRegistry();
-  // (Without a sensor, and without a file that could have one, there is nothing to save.)
+  // (Without a sensor and without a file there is nothing to save.)
   const bool saved = !gSensorRegistryDirty ||
-                     (gSensorRecordCount == 0 && gStored[STORE_REGISTRY] != TANKALARM_STORED_READ);
+                     (gSensorRecordCount == 0 && gStored[STORE_REGISTRY] == TANKALARM_STORED_NONE);
   if (!saved) {
     // The flag stays up, and loop() saves this server's own again: after a write that failed the
     // file can hold either text.
@@ -9829,9 +9835,12 @@ static bool restoreClientMetadata(const char *text, size_t len, char *why, size_
     memcpy(meta, &own, sizeof(ClientMetadata));
   }
   gClientMetadataDirty = true;
+  if (gClientMetadataCount == 0) {
+    storeMaySave(STORE_METADATA);
+  }
   saveClientMetadataCache();
   const bool saved = !gClientMetadataDirty ||
-                     (gClientMetadataCount == 0 && gStored[STORE_METADATA] != TANKALARM_STORED_READ);
+                     (gClientMetadataCount == 0 && gStored[STORE_METADATA] == TANKALARM_STORED_NONE);
   if (!saved) {
     gClientMetadataCount = heldCount;
     if (held) {

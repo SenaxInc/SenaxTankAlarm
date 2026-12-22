@@ -1247,6 +1247,7 @@ static std::vector<std::string> localWrites;   // what was written, in its order
 static std::map<std::string, std::string> restoredFiles;  // ... and what was written there first
 static bool localWriteFails = false;
 static std::string localWriteFailsAt;  // of this file alone
+static std::string localMoveFailsAt;   // this file cannot be moved aside
 static bool writeLocal(const std::string &name, const std::string &text) {
   if (localWriteFails || name == localWriteFailsAt) {
     return false;
@@ -1320,6 +1321,9 @@ static bool storeMaySave(uint8_t store) {
     return gStored[store] == TANKALARM_STORED_DAMAGED;
   }
   const std::string name = localName(kServerStores[store].path);
+  if (name == localMoveFailsAt) {
+    return false;
+  }
   localFiles[name + (gStored[store] == TANKALARM_STORED_DAMAGED ? ".bad" : ".unread")] = localFiles[name];
   localFiles.erase(name);
   localUnreadable.erase(name);
@@ -1443,6 +1447,7 @@ static void resetWorld() {
   restoredFiles.clear();
   localWriteFails = false;
   localWriteFailsAt.clear();
+  localMoveFailsAt.clear();
   markerWrites = 0;
   gWebServer = EthernetServer();
   Ethernet.up = true;
@@ -4266,6 +4271,31 @@ static void testTakenUpBesideAnUnreadFile() {
     setUpGoneOn(nobody);
     CHECK(performFtpRestoreDetailed().filesFailed == 0);
     CHECK(gSensorRecordCount == 2 && gClientMetadataCount == 2 && memoryStays());
+  }
+
+  // The server's own files were not read at the start, and nobody has reported since. Left where
+  // they are, they could be read at a later start, and bring back whom the restore did not name.
+  for (TankAlarmStored own : {TANKALARM_STORED_UNREAD, TANKALARM_STORED_DAMAGED}) {
+    const std::string aside = own == TANKALARM_STORED_UNREAD ? ".unread" : ".bad";
+    for (const std::string &failing : {std::string(), std::string(SENSOR_REGISTRY_PATH), std::string(CLIENT_METADATA_CACHE_PATH)}) {
+      gScenario = "a backup without a sensor or a client, own ones unread";
+      resetWorld();
+      putBackupOnServer(nobody);
+      localFiles[SENSOR_REGISTRY_PATH] = backup.at("sensor_registry.json");
+      localFiles[CLIENT_METADATA_CACHE_PATH] = backup.at("client_metadata.json");
+      gStored[STORE_REGISTRY] = gStored[STORE_METADATA] = own;
+      localMoveFailsAt = failing;
+      const FtpResult result = performFtpRestoreDetailed();
+      const bool sensors = failing != SENSOR_REGISTRY_PATH, clients = failing != CLIENT_METADATA_CACHE_PATH;
+      CHECK(result.filesFailed == (failing.empty() ? 0 : 1));
+      CHECK(failedHas(result, "sensor_registry.json") == !sensors);
+      CHECK(failedHas(result, "client_metadata.json") == !clients);
+      CHECK(localFiles.count(SENSOR_REGISTRY_PATH + aside) == (sensors ? 1u : 0u));
+      CHECK(localFiles.count(CLIENT_METADATA_CACHE_PATH + aside) == (clients ? 1u : 0u));
+      CHECK(gSensorRecordCount == 0 && gClientMetadataCount == 0);
+      restartServer();
+      CHECK(gSensorRecordCount == (sensors ? 0 : 3) && gClientMetadataCount == (clients ? 0 : 2));
+    }
   }
   gScenario.clear();
 }
