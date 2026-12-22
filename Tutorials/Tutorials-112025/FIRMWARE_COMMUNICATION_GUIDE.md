@@ -138,7 +138,7 @@ For the Client as a whole there is no `k`:
 | `solar_sunset` | A Client that runs only by day goes to sleep |
 | `i2c-error-rate` | Many errors on the way to the expansion module: `errs`, `recs`, `ok`, `or` |
 
-The last five of the solar alerts are the charger's own. Their `t` is to the second, as LOAD can go off and come on again within a minute; that of the Client's other alarms is of the full minute. When each is sent, and the three numbers of `flt`, are in the [Client's README](../../TankAlarm-112025-Client-BluesOpta/README.md#the-chargers-own-alarms-and-figures). A solar alert with `"se": true` asks for a text and an email.
+The last five of the solar alerts are the charger's own. Their `t` is to the second, as one of them can follow another within a minute; that of the Client's other alarms is of the full minute. When each is sent, and the three numbers of `flt`, are in the [Client's README](../../TankAlarm-112025-Client-BluesOpta/README.md#the-chargers-own-alarms-and-figures). A solar alert with `"se": true` asks for a text and an email.
 
 ### daily.qo
 

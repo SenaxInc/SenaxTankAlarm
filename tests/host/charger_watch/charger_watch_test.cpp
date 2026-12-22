@@ -1006,6 +1006,10 @@ struct Bench {
     return text;
   }
 };
+// With polls a minute apart, so many of them in which the battery is clear of the cut-off are the hour that
+// this has to last before it is told (CLEAR_SEC). LOAD's being on again counts from the last poll that
+// showed it off, and so takes one less.
+static const int LASTS = 61;
 
 static const uint8_t ON = LOAD_STATE_ON;
 static const uint8_t WARNING = LOAD_STATE_LVD_WARNING;
@@ -1037,15 +1041,16 @@ static Alert sentAlert(Event event, const Watch &watch) {
 }
 // The daily report's block, and the day that begins with it.
 static std::string blockOf(const Bench &b, bool linkUp = true) {
+  Watch watch = b.watch;
   JsonDocument doc;
-  JsonObject solar = doc.to<JsonObject>();
-  b.watch.writeDay(solar, linkUp);
+  watch.writeDay(doc.to<JsonObject>(), linkUp);
   return jsonOf(doc);
 }
 static std::string report(Bench *b, bool linkUp = true) {
-  const std::string text = blockOf(*b, linkUp);
+  JsonDocument doc;
+  b->watch.writeDay(doc.to<JsonObject>(), linkUp);
   b->watch.finishDay();
-  return text;
+  return jsonOf(doc);
 }
 
 static void testNearByVoltage() {
@@ -1065,11 +1070,12 @@ static void testNearByVoltage() {
   CHECK_NUM(b.watch.cut(), CUT_NEAR);
   b.polls(600, 11.55f, ON, 11.50f);
   CHECK_TEXT(b.take(), "");
-  // Over with 30 minutes at half a volt above it, and not before.
+  // Over with an hour at half a volt above it, and not before.
+  CHECK_NUM(CLEAR_SEC, 3600);
   b.polls(200, 11.98f, ON, 11.50f);
-  b.polls(29, 12.02f, ON, 11.50f);
+  b.polls(LASTS - 2, 12.02f, ON, 11.50f);
   b.poll(11.95f, ON, 11.50f);
-  b.polls(30, 12.02f, ON, 11.50f);
+  b.polls(LASTS - 1, 12.02f, ON, 11.50f);
   CHECK_TEXT(b.take(), "");
   b.poll(12.02f, ON, 11.50f);
   CHECK_TEXT(b.take(), "load_cut_clear ");
@@ -1087,7 +1093,7 @@ static void testNearByVoltage() {
   CHECK_TEXT(edge.take(), "load_cut_near ");
   edge.polls(100, cutoff + 0.495f, ON, 11.50f);
   CHECK_TEXT(edge.take(), "");
-  edge.polls(31, cutoff + 0.505f, ON, 11.50f);
+  edge.polls(LASTS, cutoff + 0.505f, ON, 11.50f);
   CHECK_TEXT(edge.take(), "load_cut_clear ");
 }
 
@@ -1141,25 +1147,25 @@ static void testNearByState() {
   b.polls(100, 11.80f, ON, 11.50f);
   CHECK_TEXT(b.take(), "");
   CHECK_NUM(b.watch.cut(), CUT_NEAR);
-  b.polls(31, 12.40f, ON, 11.50f);
+  b.polls(LASTS, 12.40f, ON, 11.50f);
   CHECK_TEXT(b.take(), "load_cut_clear ");
-  // A warning within the half hour of being clear begins it anew.
+  // A warning within the hour of being clear begins it anew.
   b.poll(11.75f, WARNING, 11.50f);
-  b.polls(20, 12.40f, ON, 11.50f);
+  b.polls(40, 12.40f, ON, 11.50f);
   b.poll(12.40f, WARNING, 11.50f);
-  b.polls(30, 12.40f, ON, 11.50f);
+  b.polls(LASTS - 1, 12.40f, ON, 11.50f);
   CHECK_TEXT(b.take(), "load_cut_near ");
   b.poll(12.40f, ON, 11.50f);
   CHECK_TEXT(b.take(), "load_cut_clear ");
 
   // Without a cut-off to compare with, LOAD's state alone counts: on without a warning is clear of
-  // it after the same half hour, and no voltage says that it is near.
+  // it after the same hour, and no voltage says that it is near.
   Bench blind;
   blind.polls(50, 11.0f, ON, 0.0f);
   CHECK_TEXT(blind.take(), "");
   blind.poll(11.0f, WARNING, 0.0f);
   CHECK_TEXT(blind.take(), "load_cut_near ");
-  blind.polls(30, 11.0f, ON, 0.0f);
+  blind.polls(LASTS - 1, 11.0f, ON, 0.0f);
   CHECK_TEXT(blind.take(), "");
   blind.poll(11.0f, ON, 0.0f);
   CHECK_TEXT(blind.take(), "load_cut_clear ");
@@ -1174,24 +1180,81 @@ static void testCutAndOnAgain() {
   CHECK_NUM(b.watch.cut(), CUT_OFF);
   b.polls(500, 12.30f, OFF, 11.50f);
   CHECK_TEXT(b.take(), "");
+  // On again: the watch knows it at once, and tells it once it has lasted an hour.
+  b.poll(12.70f, ON, 11.50f);
+  CHECK_NUM(b.watch.cut(), CUT_NONE);
+  b.polls(LASTS - 3, 12.70f, ON, 11.50f);
+  CHECK_TEXT(b.take(), "");
   b.poll(12.70f, ON, 11.50f);
   CHECK_TEXT(b.take(), "load_on ");
-  CHECK_NUM(b.watch.cut(), CUT_NONE);
 
-  // On again while the battery is still low: on, and near after two such polls.
-  b.poll(11.40f, OFF, 11.50f);
-  b.poll(11.60f, ON, 11.50f);
-  CHECK_TEXT(b.take(), "load_cut load_on ");
-  b.poll(11.60f, ON, 11.50f);
-  CHECK_TEXT(b.take(), "load_cut_near ");
+  // A battery that is worn out, behind a panel in the sun: LOAD goes off with every cloud, and comes on
+  // again after it. That is told once, and nothing more until LOAD has been on for an hour.
+  for (int cloud = 0; cloud < 20; ++cloud) {
+    b.polls(1 + cloud % 3, 11.30f, OFF, 11.50f);
+    CHECK_TEXT(b.take(), cloud == 0 ? "load_cut " : "");
+    b.polls(LASTS - 2 - 3 * (cloud % 7), 12.70f, ON, 11.50f);
+    CHECK_TEXT(b.take(), "");
+  }
+  b.polls(LASTS, 12.70f, ON, 11.50f);
+  CHECK_TEXT(b.take(), "load_on ");
 
-  Bench again;
-  again.polls(2, 11.60f, ON, 11.50f);
-  again.poll(11.40f, OFF, 11.50f);
-  again.poll(11.60f, ON, 11.50f);
-  CHECK_TEXT(again.take(), "load_cut_near load_cut load_on ");
-  again.poll(11.60f, ON, 11.50f);
-  CHECK_TEXT(again.take(), "load_cut_near ");
+  // On again while the battery is still low, by its voltage or by the controller's word: that is told
+  // after the same hour, in place of "on again". LOAD that goes off after that is told at once.
+  for (uint8_t low : {ON, WARNING}) {
+    Bench again;
+    again.polls(2, 11.60f, ON, 11.50f);
+    again.poll(11.40f, OFF, 11.50f);
+    CHECK_TEXT(again.take(), "load_cut_near load_cut ");
+    again.polls(LASTS - 2, 11.60f, low, 11.50f);
+    CHECK_TEXT(again.take(), "");
+    CHECK_NUM(again.watch.cut(), CUT_NEAR);
+    again.poll(11.60f, low, 11.50f);
+    CHECK_TEXT(again.take(), "load_cut_near ");
+    again.poll(11.40f, OFF, 11.50f);
+    CHECK_TEXT(again.take(), "load_cut ");
+  }
+
+  // The hour goes by the time and not by the polls, over the wrap of millis() too.
+  for (uint32_t stepMs : {5000u, 60000u, 420000u, 3599999u, 3600000u}) {
+    for (uint32_t start : {0u, 0xFFFFFFFFu - 1800000u}) {
+      Bench t;
+      t.stepMs = stepMs;
+      t.ms = start;
+      t.poll(11.40f, OFF, 11.50f);
+      CHECK_TEXT(t.take(), "load_cut ");
+      t.polls((int)((3600000u + stepMs - 1) / stepMs) - 1, 12.70f, ON, 11.50f);
+      CHECK_TEXT(t.take(), "");
+      t.poll(12.70f, ON, 11.50f);
+      CHECK_TEXT(t.take(), "load_on ");
+    }
+  }
+  // Up to three polls together that bring nothing, or that do not show LOAD's state, do not make it
+  // longer. After more it starts over: nobody saw what LOAD did meanwhile.
+  for (int gap = 0; gap <= 100; gap = gap < 8 ? gap + 1 : gap + 23) {
+    for (int before : {0, 1, 30, 58}) {
+      for (bool failed : {true, false}) {
+        Bench t;
+        t.poll(11.40f, OFF, 11.50f);
+        CHECK_TEXT(t.take(), "load_cut ");
+        t.polls(before, 12.70f, ON, 11.50f);
+        for (int i = 0; i < gap; ++i) {
+          if (failed) {
+            t.miss();
+          } else {
+            t.add(12.70f, nothingRead());
+          }
+        }
+        CHECK_TEXT(t.take(), "");
+        int more = 0;
+        while (t.take().empty() && more < 200) {
+          t.poll(12.70f, ON, 11.50f);
+          ++more;
+        }
+        CHECK_NUM(more, gap > 3 ? LASTS : std::max(LASTS - 1 - before - gap, 1));
+      }
+    }
+  }
 
   // A cut that the client missed, all of it: the client was away, and finds LOAD on.
   Bench away;
@@ -1200,7 +1263,7 @@ static void testCutAndOnAgain() {
     away.miss();
   }
   CHECK_TEXT(away.take(), "load_cut_near ");
-  away.polls(31, 12.80f, ON, 11.50f);
+  away.polls(LASTS, 12.80f, ON, 11.50f);
   CHECK_TEXT(away.take(), "load_cut_clear ");
 
   // Found off at the client's start, before anything was seen to run from it: its return is told where
@@ -1213,9 +1276,12 @@ static void testCutAndOnAgain() {
     CHECK_TEXT(found.take(), "");
     found.amps = draws ? 0.08f : 0.0f;
     found.poll(12.70f, ON, 11.50f);
-    CHECK_TEXT(found.take(), draws ? "load_on " : "");
     found.amps = 0.08f;
-    found.polls(40, 12.70f, ON, 11.50f);
+    found.polls(LASTS - 3, 12.70f, ON, 11.50f);
+    CHECK_TEXT(found.take(), "");
+    found.poll(12.70f, ON, 11.50f);
+    CHECK_TEXT(found.take(), draws ? "load_on " : "");
+    found.polls(100, 12.70f, ON, 11.50f);
     CHECK_TEXT(found.take(), "");
   }
 
@@ -1235,13 +1301,98 @@ static void testCutAndOnAgain() {
     o.polls(100, 12.80f, other, 11.50f);
     CHECK_TEXT(o.take(), "");
     CHECK_NUM(o.watch.cut(), CUT_NEAR);
-    o.polls(20, 12.80f, ON, 11.50f);
+    o.polls(40, 12.80f, ON, 11.50f);
     o.poll(12.80f, other, 11.50f);
-    o.polls(30, 12.80f, ON, 11.50f);
+    o.polls(LASTS - 1, 12.80f, ON, 11.50f);
     CHECK_TEXT(o.take(), "");
     o.poll(12.80f, ON, 11.50f);
     CHECK_TEXT(o.take(), "load_cut_clear ");
+    // On again after a cut: off for another reason meanwhile, the hour begins anew.
+    o.poll(11.40f, OFF, 11.50f);
+    CHECK_TEXT(o.take(), "load_cut ");
+    o.polls(40, 12.80f, ON, 11.50f);
+    o.poll(12.80f, other, 11.50f);
+    o.polls(LASTS - 2, 12.80f, ON, 11.50f);
+    CHECK_TEXT(o.take(), "");
+    o.poll(12.80f, ON, 11.50f);
+    CHECK_TEXT(o.take(), "load_on ");
   }
+}
+
+// The daily report says how LOAD is, too. After one that has it on, in the hour before that is told, LOAD
+// that goes off once more is told again: the server would show it on until the next report.
+static void testCutAfterReport() {
+  Bench b;
+  b.poll(11.40f, OFF, 11.50f);
+  b.polls(10, 12.70f, ON, 11.50f);
+  CHECK_TEXT(b.take(), "load_cut ");
+  CHECK_TEXT(report(&b), "{\"chg\":{\"ls\":1,\"lvd\":11.5}}");
+  b.polls(10, 12.70f, ON, 11.50f);
+  CHECK_TEXT(b.take(), "");
+  b.poll(11.40f, OFF, 11.50f);
+  CHECK_TEXT(b.take(), "load_cut ");
+  // Once for a report.
+  b.polls(10, 12.70f, ON, 11.50f);
+  b.poll(11.40f, OFF, 11.50f);
+  CHECK_TEXT(b.take(), "");
+  // One that has it off is no news to the server.
+  CHECK_TEXT(report(&b), "{\"chg\":{\"ls\":3,\"cut\":2,\"lvd\":11.5}}");
+  b.polls(10, 11.40f, OFF, 11.50f);
+  b.polls(10, 12.70f, ON, 11.50f);
+  b.poll(11.40f, OFF, 11.50f);
+  CHECK_TEXT(b.take(), "");
+  // Nor is one that does not say how LOAD is: without a link, or where its state was not read for a
+  // while. Nor is a day that ends without a report.
+  for (int way = 0; way < 3; ++way) {
+    b.polls(10, 12.70f, ON, 11.50f);
+    if (way == 0) {
+      CHECK_TEXT(report(&b, false), "{}");
+    } else if (way == 1) {
+      for (int i = 0; i < 12; ++i) {
+        b.add(12.70f, nothingRead());
+      }
+      CHECK_TEXT(report(&b), "{\"chg\":{\"lvd\":11.5}}");
+    } else {
+      b.watch.finishDay();
+    }
+    b.poll(11.40f, OFF, 11.50f);
+    CHECK_TEXT(b.take(), "");
+  }
+  // One that has it on by the controller's own warning is news, and not once more after the next day,
+  // which ends without a report.
+  b.poll(11.60f, WARNING, 11.50f);
+  CHECK_TEXT(report(&b), "{\"chg\":{\"ls\":2,\"cut\":1,\"lvd\":11.5}}");
+  b.poll(11.40f, OFF, 11.50f);
+  CHECK_TEXT(b.take(), "load_cut ");
+  b.polls(10, 12.70f, ON, 11.50f);
+  b.watch.finishDay();
+  b.poll(11.40f, OFF, 11.50f);
+  CHECK_TEXT(b.take(), "");
+  // One that has it off for another reason is none: then it did not come on again.
+  b.poll(12.70f, LOAD_STATE_FAULT, 11.50f);
+  report(&b);
+  b.poll(11.40f, OFF, 11.50f);
+  CHECK_TEXT(b.take(), "");
+  // The hour runs on through a report, with nothing told before its end.
+  for (float battery : {12.70f, 11.60f}) {
+    b.polls(30, battery, ON, 11.50f);
+    report(&b);
+    b.polls(LASTS - 2 - 30, battery, ON, 11.50f);
+    CHECK_TEXT(b.take(), "");
+    b.poll(battery, ON, 11.50f);
+    CHECK_TEXT(b.take(), battery > 12.0f ? "load_on " : "load_cut_near ");
+    b.poll(11.40f, OFF, 11.50f);
+    CHECK_TEXT(b.take(), "load_cut ");
+  }
+  // After it, a report changes nothing: neither for a LOAD that is on, nor for a battery that is near.
+  b.polls(LASTS, 12.70f, ON, 11.50f);
+  CHECK_TEXT(b.take(), "load_on ");
+  report(&b);
+  b.polls(2, 11.60f, ON, 11.50f);
+  CHECK_TEXT(b.take(), "load_cut_near ");
+  report(&b);
+  b.polls(200, 11.60f, ON, 11.50f);
+  CHECK_TEXT(b.take(), "");
 }
 
 // Nothing hangs on LOAD: no warning of it. The faults do not ask for a load.
@@ -1295,9 +1446,9 @@ static void testMarginsByBank() {
     CHECK_TEXT(b.take(), "");
     b.polls(2, cutoff + c.nearV - 0.01f, ON, c.cutoff);
     CHECK_TEXT(b.take(), "load_cut_near ");
-    b.polls(50, cutoff + c.clearV - 0.01f, ON, c.cutoff);
+    b.polls(100, cutoff + c.clearV - 0.01f, ON, c.cutoff);
     CHECK_TEXT(b.take(), "");
-    b.polls(31, cutoff + c.clearV + 0.01f, ON, c.cutoff);
+    b.polls(LASTS, cutoff + c.clearV + 0.01f, ON, c.cutoff);
     CHECK_TEXT(b.take(), "load_cut_clear ");
   }
 }
@@ -1345,7 +1496,7 @@ static void testCutoffTaken() {
     polls(&kept, 100, 11.9f);
     CHECK_TEXT(kept.take(), "");
     CHECK_NUM(kept.watch.cut(), CUT_NEAR);
-    polls(&kept, 30, 12.1f);
+    polls(&kept, LASTS - 1, 12.1f);
     CHECK_TEXT(kept.take(), "");
     polls(&kept, 1, 12.1f);
     CHECK_TEXT(kept.take(), "load_cut_clear ");
@@ -1368,7 +1519,7 @@ static void testCutoffTaken() {
   CHECK_TEXT(silent.take(), "");
   CHECK_NUM(silent.watch.cut(), CUT_NEAR);
   CHECK(fabsf(silent.watch.cutoffVolts() - 11.5f) < 0.003f);
-  silent.polls(30, 12.1f, ON, 0.0f);
+  silent.polls(LASTS - 1, 12.1f, ON, 0.0f);
   CHECK_TEXT(silent.take(), "");
   silent.poll(12.1f, ON, 0.0f);
   CHECK_TEXT(silent.take(), "load_cut_clear ");
@@ -1423,7 +1574,7 @@ static void testCutoffWithItsCurrent() {
     CHECK_TEXT(b.take(), c.stands ? "load_cut_clear " : "");
     if (!c.stands) {
       b.amps = 3.0f;
-      b.polls(30, 12.6f, ON, 0.0f);
+      b.polls(LASTS - 1, 12.6f, ON, 0.0f);
       CHECK_TEXT(b.take(), "");
       b.poll(12.6f, ON, 0.0f);
       CHECK_TEXT(b.take(), "load_cut_clear ");
@@ -1431,8 +1582,10 @@ static void testCutoffWithItsCurrent() {
     // LOAD off at it, and on again, are the controller's word.
     b.amps = c.amps;
     b.poll(11.4f, OFF, 0.0f);
+    b.polls(LASTS - 2, 12.7f, ON, 0.0f);
+    CHECK_TEXT(b.take(), "load_cut ");
     b.poll(12.7f, ON, 0.0f);
-    CHECK_TEXT(b.take(), "load_cut load_on ");
+    CHECK_TEXT(b.take(), "load_on ");
   }
 
   // One that the poll itself read counts whatever the current is, also where the poll did not read
@@ -1456,7 +1609,7 @@ static void testCutoffWithItsCurrent() {
   Bench none;
   none.amps = 5.0f;
   none.poll(11.6f, WARNING, 0.0f);
-  none.polls(31, 11.6f, ON, 0.0f);
+  none.polls(LASTS, 11.6f, ON, 0.0f);
   CHECK_TEXT(none.take(), "load_cut_near load_cut_clear ");
 
   // A controller that lowers it by 0.2 V for an ampere, and gives it now and then: what the battery's
@@ -1523,7 +1676,7 @@ static void testGaps() {
       n.poll(11.6f, ON, 11.5f);
       CHECK_TEXT(n.take(), over ? "load_cut_near " : "");
 
-      // Half an hour clear of it, with the gap after the first ten minutes.
+      // An hour clear of it, with the gap after the first ten minutes.
       blind(&n, gap, 12.6f);
       n.polls(10, 12.6f, ON, 11.5f);
       blind(&n, gap, 12.6f);
@@ -1534,14 +1687,14 @@ static void testGaps() {
         ++more;
       }
       CHECK_TEXT(n.take(), "load_cut_clear ");
-      CHECK_NUM(more, over ? 31 : 21 - gap);
+      CHECK_NUM(more, over ? LASTS : LASTS - 10 - gap);
     }
 
-    // A poor line, which loses three of every four: the same half hour, up to the next poll.
+    // A poor line, which loses three of every four: the same hour, up to the next poll.
     Bench poor;
     poor.polls(2, 11.6f, ON, 11.5f);
     CHECK_TEXT(poor.take(), "load_cut_near ");
-    for (int minute = 0; minute <= 32; minute += 4) {
+    for (int minute = 0; minute <= 60; minute += 4) {
       CHECK_TEXT(poor.take(), "");
       poor.poll(12.6f, ON, 11.5f);
       blind(&poor, 3, 12.6f);
@@ -1550,22 +1703,22 @@ static void testGaps() {
   }
 }
 
-// The half hour of being clear runs on through the wrap of a 32-bit millis(), and a slow client's
-// polls make it longer, not shorter.
+// The hour of being clear runs on through the wrap of a 32-bit millis(), and a slow client's polls make
+// it longer, not shorter.
 static void testClearTime() {
   Bench b;
   b.ms = 0xFFFFFFFFul - 20ul * 60000ul;
   b.polls(2, 11.6f, ON, 11.5f);
   CHECK_TEXT(b.take(), "load_cut_near ");
-  b.polls(30, 12.6f, ON, 11.5f);
+  b.polls(LASTS - 1, 12.6f, ON, 11.5f);
   CHECK_TEXT(b.take(), "");
   b.poll(12.6f, ON, 11.5f);
   CHECK_TEXT(b.take(), "load_cut_clear ");
 
   Bench slow;
-  slow.stepMs = 20ul * 60000ul;
+  slow.stepMs = 25ul * 60000ul;
   slow.polls(2, 11.6f, ON, 11.5f);
-  slow.polls(2, 12.6f, ON, 11.5f);
+  slow.polls(3, 12.6f, ON, 11.5f);
   CHECK_TEXT(slow.take(), "load_cut_near ");
   slow.poll(12.6f, ON, 11.5f);
   CHECK_TEXT(slow.take(), "load_cut_clear ");
@@ -1615,7 +1768,7 @@ static void testWarningBeforeItsCutoff() {
     const char *first;         // the note before the second part, ...
     float then;                // the cut-off that this one gives (0: none)
     const char *second;        // ... and the one after it
-    bool clears;               // whether half an hour at 12.05 V is clear of it
+    bool clears;               // whether an hour at 12.05 V is clear of it
   };
   static const char *const WITHOUT = "{\"alert\":\"load_cut_near\",\"bv\":11.7}";
   static const char *const OLD = "{\"alert\":\"load_cut_near\",\"lvd\":11.5,\"bv\":11.7}";
@@ -1651,7 +1804,7 @@ static void testWarningBeforeItsCutoff() {
     // The next polls go by it.
     b.watch.told(EVENT_NEAR);
     b.sends = true;
-    b.polls(40, 12.05f, ON, 0.0f);
+    b.polls(LASTS, 12.05f, ON, 0.0f);
     CHECK_TEXT(b.take(), c.clears ? "load_cut_clear " : "");
   }
 }
@@ -1702,20 +1855,22 @@ static void testSights() {
   b.watch.told(EVENT_CUT);
   b.poll(11.20f, LOAD_STATE_FAULT, 11.5f);
   CHECK_TEXT(sightOf(b, EVENT_CUT), "720 11.30 11.50");
-  // On again, up to the poll that is near the cut-off for the first time.
+  // On again, once that has lasted, and up to the poll that is near the cut-off for the first time.
+  b.polls(LASTS - 2, 12.80f, ON, 11.5f);
+  CHECK_NUM(b.watch.owed(), EVENT_NONE);
   b.poll(12.80f, ON, 11.5f);
   CHECK_NUM(b.watch.owed(), EVENT_ON);
-  CHECK_TEXT(sightOf(b, EVENT_ON), "840 12.80 11.50");
+  CHECK_TEXT(sightOf(b, EVENT_ON), "4380 12.80 11.50");
   b.poll(12.90f, ON, 11.5f);
   b.poll(11.60f, ON, 11.5f);
   CHECK_NUM(b.watch.owed(), EVENT_ON);
-  CHECK_TEXT(sightOf(b, EVENT_ON), "900 12.90 11.50");
-  // Clear of it: of the poll that ended the half hour, and of those after it.
+  CHECK_TEXT(sightOf(b, EVENT_ON), "4440 12.90 11.50");
+  // Clear of it: of the poll that ended the hour, and of those after it.
   b.sends = true;
   b.polls(2, 11.60f, ON, 11.5f);
   CHECK_TEXT(b.take(), "load_cut_near ");  // which is the news by now
   b.sends = false;
-  b.polls(31, 12.70f, ON, 11.5f);
+  b.polls(LASTS, 12.70f, ON, 11.5f);
   CHECK_NUM(b.watch.owed(), EVENT_CLEAR);
   CHECK_TEXT(sightOf(b, EVENT_CLEAR), std::to_string(b.ms / 1000) + " 12.70 11.50");
   b.poll(12.75f, ON, 11.5f);
@@ -1725,16 +1880,16 @@ static void testSights() {
   b.miss();
   b.add(11.0f, nothingRead());
   CHECK(sentAlert(EVENT_CLEAR, b.watch).batteryVolts == late.batteryVolts && fabsf(late.batteryVolts - 12.75f) < 0.001f);
-  // Without a cut-off, on without a warning is clear of it once the half hour is over, and not before.
+  // Without a cut-off, on without a warning is clear of it once the hour is over, and not before.
   Bench blind;
   blind.sends = false;
   blind.poll(11.60f, WARNING, 0.0f);
-  blind.polls(30, 11.70f, ON, 0.0f);
+  blind.polls(LASTS - 1, 11.70f, ON, 0.0f);
   CHECK_TEXT(sightOf(blind, EVENT_NEAR), "60 11.60 0.00");
   blind.poll(11.70f, ON, 0.0f);
-  CHECK_TEXT(sightOf(blind, EVENT_CLEAR), "1920 11.70 0.00");
+  CHECK_TEXT(sightOf(blind, EVENT_CLEAR), "3720 11.70 0.00");
   blind.poll(11.71f, ON, 0.0f);
-  CHECK_TEXT(sightOf(blind, EVENT_CLEAR), "1980 11.71 0.00");
+  CHECK_TEXT(sightOf(blind, EVENT_CLEAR), "3780 11.71 0.00");
 
   // The faults: the last poll that showed one that is still to be told, now or of the day. LOAD's reads
   // have no part in it.
@@ -1775,7 +1930,7 @@ static void testSights() {
 // words: a poll shows how LOAD stands where the watch goes over to it, or finds it so once more.
 static void testSightsByWalks() {
   unsigned long late = 0, shown = 0;
-  for (int walk = 0; walk < 3000; ++walk) {
+  for (int walk = 0; walk < 4000; ++walk) {
     Bench b;
     b.sends = false;
     b.stepMs = 5 * 60000UL;
@@ -1845,8 +2000,10 @@ static void testOwedUntilTold() {
   CHECK_NUM(b.watch.owed(), EVENT_NEAR);
   b.poll(11.4f, OFF, 11.5f);
   CHECK_NUM(b.watch.owed(), EVENT_CUT);
-  // On again, and nobody was told that it was off: that is told until it is known, or until the
-  // battery is near the cut-off again, which matters more.
+  // On again, and nobody was told that it was off: that is told, once it has lasted, until it is known,
+  // or until the battery is near the cut-off again, which matters more.
+  b.polls(LASTS - 2, 12.8f, ON, 11.5f);
+  CHECK_NUM(b.watch.owed(), EVENT_NONE);
   b.poll(12.8f, ON, 11.5f);
   CHECK_NUM(b.watch.owed(), EVENT_ON);
   b.polls(2, 11.6f, ON, 11.5f);
@@ -1855,19 +2012,19 @@ static void testOwedUntilTold() {
   CHECK_TEXT(b.take(), "load_cut_near ");
   b.sends = false;
   b.polls(5, 11.4f, OFF, 11.5f);
-  b.poll(12.8f, ON, 11.5f);
-  // Not "clear of the cut-off again", which is for a LOAD that stayed on, and comes 30 minutes later.
+  // Not "clear of the cut-off again", which is for a LOAD that stayed on.
+  b.polls(LASTS - 1, 12.8f, ON, 11.5f);
   CHECK_NUM(b.watch.owed(), EVENT_ON);
-  b.polls(40, 12.8f, ON, 11.5f);
+  b.polls(100, 12.8f, ON, 11.5f);
   CHECK_NUM(b.watch.owed(), EVENT_ON);
   b.sends = true;
   b.poll(12.8f, ON, 11.5f);
   CHECK_TEXT(b.take(), "load_on ");
-  b.polls(40, 12.8f, ON, 11.5f);
+  b.polls(100, 12.8f, ON, 11.5f);
   CHECK_TEXT(b.take(), "");
   // The next warning that ends without LOAD off ends as ever.
   b.polls(2, 11.6f, ON, 11.5f);
-  b.polls(31, 12.8f, ON, 11.5f);
+  b.polls(LASTS, 12.8f, ON, 11.5f);
   CHECK_TEXT(b.take(), "load_cut_near load_cut_clear ");
   // Near when LOAD comes on, as it was told before it went off: nothing new, and the rest once it is
   // clear of the cut-off.
@@ -1875,11 +2032,11 @@ static void testOwedUntilTold() {
   CHECK_TEXT(b.take(), "load_cut_near ");
   b.sends = false;
   b.poll(11.4f, OFF, 11.5f);
-  b.polls(2, 11.6f, ON, 11.5f);
+  b.polls(LASTS, 11.6f, ON, 11.5f);
   b.sends = true;
   b.poll(11.6f, ON, 11.5f);
   CHECK_TEXT(b.take(), "");
-  b.polls(30, 12.8f, ON, 11.5f);
+  b.polls(LASTS - 1, 12.8f, ON, 11.5f);
   CHECK_TEXT(b.take(), "");
   b.poll(12.8f, ON, 11.5f);
   CHECK_TEXT(b.take(), "load_on ");
@@ -1887,12 +2044,12 @@ static void testOwedUntilTold() {
   b.poll(11.4f, OFF, 11.5f);
   CHECK_TEXT(b.take(), "load_cut ");
   b.sends = false;
-  b.polls(40, 12.8f, ON, 11.5f);
+  b.polls(100, 12.8f, ON, 11.5f);
   b.sends = true;
   b.poll(12.8f, ON, 11.5f);
   CHECK_TEXT(b.take(), "load_on ");
   // A warning that did not get out before the battery is clear of the cut-off waits: it is of use
-  // only where the battery sinks back within the half hour.
+  // only where the battery sinks back within the hour.
   Bench up;
   up.sends = false;
   up.polls(2, 11.6f, ON, 11.5f);
@@ -1904,7 +2061,7 @@ static void testOwedUntilTold() {
   CHECK_NUM(up.watch.cut(), CUT_NEAR);
   up.poll(11.9f, ON, 11.5f);
   CHECK_NUM(up.watch.owed(), EVENT_NEAR);
-  up.polls(31, 12.1f, ON, 11.5f);
+  up.polls(LASTS, 12.1f, ON, 11.5f);
   CHECK_NUM(up.watch.owed(), EVENT_NONE);
   CHECK_NUM(up.watch.cut(), CUT_NONE);
   // While LOAD is off for another reason, or starts up, nothing of the cut-off is told: the server
@@ -1929,17 +2086,20 @@ static void testOwedUntilTold() {
       o.poll(c.before, c.state, 11.5f);
       CHECK_NUM(o.watch.owed(), c.owed);
     }
-    // The end of a warning, and of a cut, that came just before it.
+    // The end of a warning, and of a cut, that came just before it. After a LOAD that was off, for this
+    // reason too, that it is on again waits for its hour.
     for (uint8_t before : {ON, OFF}) {
       Bench o;
       o.polls(2, before == ON ? 11.6f : 11.4f, before, 11.5f);
       CHECK_TEXT(o.take(), before == ON ? "load_cut_near " : "load_cut ");
       o.sends = false;
-      o.polls(31, 12.8f, ON, 11.5f);
+      o.polls(LASTS, 12.8f, ON, 11.5f);
       CHECK_NUM(o.watch.owed(), before == ON ? EVENT_CLEAR : EVENT_ON);
       o.poll(12.8f, other, 11.5f);
       CHECK_NUM(o.watch.owed(), EVENT_NONE);
       o.poll(12.8f, ON, 11.5f);
+      CHECK_NUM(o.watch.owed(), before == ON ? EVENT_CLEAR : EVENT_NONE);
+      o.polls(LASTS - 2, 12.8f, ON, 11.5f);
       CHECK_NUM(o.watch.owed(), before == ON ? EVENT_CLEAR : EVENT_ON);
     }
   }
@@ -1963,10 +2123,11 @@ static void testOwedUntilTold() {
 
 // Batteries that sink and rise by a fixed pseudo-random sequence, behind a controller that warns,
 // cuts and puts LOAD on again as the manual has it, with polls that fail and clients that restart.
-// What is told always follows from what was told before, and a cut that comes slowly is never the
-// first word of it.
+// What is told always follows from what was told before, a cut that comes slowly is never the first word
+// of it, and after a cut nothing is told until LOAD has been on for an hour. So no four alarms come
+// within an hour, however the battery behaves.
 static void testCutByWalks() {
-  unsigned long cuts = 0, warned = 0, clears = 0, quick = 0;
+  unsigned long cuts = 0, warned = 0, clears = 0, ons = 0, quick = 0, waited = 0;
   for (int walk = 0; walk < 4000; ++walk) {
     const float bank = walk % 4 == 3 ? 2.0f : 1.0f;
     const float cutoff = (walk % 5 == 4 ? 12.9f : 11.0f + 0.1f * (float)randomBelow(8)) * bank;
@@ -1977,6 +2138,8 @@ static void testCutByWalks() {
     uint8_t state = ON;
     int warningPolls = 0, nearPolls = 0;
     Cut said = CUT_NONE;
+    uint32_t offMs = 0;       // the last poll that found LOAD off
+    std::vector<uint32_t> toldMs;
     float drift = 0.0f;
     for (int poll = 0; poll < 400; ++poll) {
       if (poll % 25 == 0) {
@@ -2002,9 +2165,16 @@ static void testCutByWalks() {
       const Cut before = said;
       b.poll(battery, state, cutoff);
       const std::string told = b.take();
+      offMs = state == OFF ? b.ms : offMs;
+      const bool lasts = b.ms - offMs >= 3600000ul;
+      if (!told.empty()) {
+        CHECK(toldMs.size() < 3 || b.ms - toldMs[toldMs.size() - 3] >= 3600000ul);
+        toldMs.push_back(b.ms);
+      }
       if (told == "load_cut_near ") {
-        CHECK(before != CUT_NEAR);
-        CHECK(state == WARNING || (state == ON && battery <= cutoff + margin + 0.01f));
+        CHECK(before != CUT_NEAR && (before != CUT_OFF || lasts));
+        // Near at this poll; or since one in the hour after the cut, and not clear of it at this one.
+        CHECK(state == WARNING || (state == ON && battery <= cutoff + (before == CUT_OFF ? 2.5f : 1.0f) * margin + 0.01f));
         said = CUT_NEAR;
         ++warned;
       } else if (told == "load_cut ") {
@@ -2019,21 +2189,28 @@ static void testCutByWalks() {
         said = CUT_NONE;
         ++clears;
       } else if (told == "load_on ") {
-        CHECK(before == CUT_OFF && state == ON);
+        CHECK(before == CUT_OFF && state == ON && lasts);
         said = CUT_NONE;
+        ++ons;
       } else {
         CHECK_TEXT(told, "");
       }
-      CHECK_NUM(b.watch.cut(), said);
+      // On again and not told yet: within the hour, or with a battery that was near the cut-off at the
+      // end of it and is on its way to be clear of it.
+      const bool waits = said == CUT_OFF && state != OFF;
+      CHECK(!waits || !lasts || b.watch.cut() == CUT_NEAR);
+      CHECK(waits || b.watch.cut() == said);
       CHECK(state != OFF || said == CUT_OFF);
-      CHECK(state != WARNING || said == CUT_NEAR);
+      CHECK(state != WARNING || said == CUT_NEAR || (waits && !lasts));
+      waited += waits ? 1 : 0;
       nearPolls = state == WARNING ? 2 : state == ON && battery <= cutoff + margin - 0.01f ? nearPolls + 1 : 0;
     }
   }
-  CHECK(cuts > 500 && warned > 1000 && clears > 300);
+  CHECK(cuts > 500 && warned > 1000 && clears > 300 && ons > 300 && waited > 5000);
   CHECK(quick * 20 < cuts);  // polls that failed at just that time
-  if (cuts <= 500 || warned <= 1000 || clears <= 300 || quick * 20 >= cuts) {
-    printf("walks: %lu cuts (%lu without a warning), %lu warnings, %lu clear again\n", cuts, quick, warned, clears);
+  if (cuts <= 500 || warned <= 1000 || clears <= 300 || ons <= 300 || waited <= 5000 || quick * 20 >= cuts) {
+    printf("walks: %lu cuts (%lu without a warning), %lu warnings, %lu clear again, %lu on again, %lu polls before that\n", cuts,
+           quick, warned, clears, ons, waited);
   }
 }
 
@@ -2686,7 +2863,7 @@ static void testBlock() {
       o.poll(11.2f, other, 11.12f);
       CHECK_TEXT(blockOf(o), "{\"chg\":{\"ls\":" + std::to_string(other) + ",\"lvd\":11.12}}");
       CHECK_NUM(o.watch.cut(), before == OFF ? CUT_OFF : CUT_NEAR);
-      o.polls(31, 12.8f, ON, 11.12f);
+      o.polls(LASTS, 12.8f, ON, 11.12f);
       CHECK_TEXT(o.take(), before == OFF ? "load_on " : "load_cut_clear ");
       CHECK_TEXT(blockOf(o), "{\"chg\":{\"ls\":1,\"lvd\":11.12}}");
     }
@@ -3147,6 +3324,93 @@ static void testRepeats() {
   CHECK(some > 5000 && all > 5000 && none > 500);
   if (some <= 5000 || all <= 5000 || none <= 500) {
     printf("repeats: %lu alarms told in part, %lu whole, %lu not\n", some, all, none);
+  }
+}
+
+// Within those twelve hours too, the same is told once more where a newer note said otherwise in between,
+// an alarm or a daily report, whether or not anybody was told of that.
+static void testNewsAgain() {
+  const uint32_t HOUR = 3600UL;
+  const Words overload = words(0, SS_LOAD_FAULT_OVERCURRENT, 0);
+  struct Between {
+    Event event;      // EVENT_NONE: a daily report, ...
+    const char *day;  // ... this one
+    int says;         // how LOAD is by it, a Cut. -1: nothing of it
+  };
+  static const Between notes[] = {
+      {EVENT_NEAR, "", CUT_NEAR},
+      {EVENT_CUT, "", CUT_OFF},
+      {EVENT_CLEAR, "", CUT_NONE},
+      {EVENT_ON, "", CUT_NONE},
+      {EVENT_FAULT, "", -1},
+      {EVENT_NONE, "{\"chg\":{\"ls\":1,\"lvd\":11.5}}", CUT_NONE},
+      {EVENT_NONE, "{\"chg\":{\"ls\":1,\"cut\":1}}", CUT_NEAR},
+      {EVENT_NONE, "{\"chg\":{\"ls\":2,\"cut\":1}}", CUT_NEAR},
+      {EVENT_NONE, "{\"chg\":{\"ls\":3,\"cut\":2}}", CUT_OFF},
+      {EVENT_NONE, "{\"chg\":{\"ls\":4}}", CUT_NONE},
+      {EVENT_NONE, "{\"chg\":{\"lvd\":11.5}}", -1},
+      {EVENT_NONE, "{}", -1},
+  };
+  for (Event event : {EVENT_NEAR, EVENT_CUT, EVENT_CLEAR, EVENT_ON}) {
+    const Alert a = alertOf(event, 12.0f, 11.5f);
+    for (const Between &note : notes) {
+      for (uint32_t at : {T0 - 60, T0, T0 + 60}) {
+        Record r = newRecord();
+        noteAlert(a, T0, &r);
+        CHECK(tells(a, T0, T0 + 90, &r));
+        if (note.event == EVENT_NONE) {
+          dayOf(&r, at, note.day);
+        } else {
+          noteAlert(alertOf(note.event, 12.0f, 11.5f, note.event == EVENT_FAULT ? overload : words(0, 0, 0)), at, &r);
+        }
+        noteAlert(a, T0 + 2 * HOUR, &r);
+        CHECK(tells(a, T0 + 2 * HOUR, T0 + 2 * HOUR, &r) == (at >= T0 && note.says >= 0 && note.says != cutOf(event)));
+        // Twelve hours from the last time that it was told.
+        noteAlert(a, T0 + 3 * HOUR, &r);
+        CHECK(!tells(a, T0 + 3 * HOUR, T0 + 3 * HOUR, &r));
+      }
+    }
+  }
+
+  // A fault, each by itself: over by a daily report that had read all of them and does not name it.
+  const Alert both = alertOf(EVENT_FAULT, 12.6f, 0.0f, words(SS_ARRAY_FAULT_ARRAY_HVD, SS_LOAD_FAULT_OVERCURRENT, 0));
+  const uint32_t ofLoad = conditionsOf(overload, true), ofPanel = both.faults & ~ofLoad;
+  struct Day {
+    const char *day;
+    uint32_t over;
+  };
+  const Day days[] = {
+      {"{\"chg\":{\"ls\":1,\"flt\":[0,0,0]}}", both.faults},
+      {"{\"chg\":{\"ls\":1,\"flt\":[0,2,0]}}", ofPanel},
+      {"{\"chg\":{\"ls\":1,\"flt\":[16,0,0]}}", ofLoad},
+      {"{\"chg\":{\"ls\":1,\"flt\":[16,2,0]}}", 0},
+      {"{\"chg\":{\"ls\":1,\"flt\":[16,0,0],\"fltp\":1}}", 0},
+      {"{\"chg\":{\"ls\":1}}", 0},
+      {"{}", 0},
+  };
+  for (const Day &d : days) {
+    for (uint32_t at : {T0 - 60, T0, T0 + 60}) {
+      Record r = newRecord();
+      noteAlert(both, T0, &r);
+      CHECK(tells(both, T0, T0 + 90, &r));
+      dayOf(&r, at, d.day);
+      // An alarm of the report's second is the newer of the two.
+      const uint32_t news = at > T0 ? d.over : 0;
+      noteAlert(both, T0 + 2 * HOUR, &r);
+      CHECK_NUM(notTold(both.faults, T0 + 2 * HOUR, r), news);
+      CHECK(tells(both, T0 + 2 * HOUR, T0 + 2 * HOUR, &r) == (news != 0));
+      CHECK(!tells(both, T0 + 3 * HOUR, T0 + 3 * HOUR, &r));
+    }
+  }
+  for (uint8_t i = 0; i < CONDITION_COUNT; ++i) {
+    Record r = newRecord();
+    Alert one = both;
+    one.faults = 1ul << i;
+    noteAlert(one, T0, &r);
+    noteTold(one, T0, &r);
+    CHECK_NUM(notTold(EVERY_CONDITION, T0 + 2 * HOUR, r), EVERY_CONDITION & ~one.faults);
+    dayOf(&r, T0 + 60, days[0].day);
+    CHECK_NUM(notTold(EVERY_CONDITION, T0 + 2 * HOUR, r), EVERY_CONDITION);
   }
 }
 
@@ -3845,6 +4109,7 @@ int main() {
   testNearByFastPolls();
   testNearByState();
   testCutAndOnAgain();
+  testCutAfterReport();
   testLoadNotUsed();
   testMarginsByBank();
   testCutoffTaken();
@@ -3871,6 +4136,7 @@ int main() {
   testRecordOfAlarms();
   testRecordOfDays();
   testRepeats();
+  testNewsAgain();
   testOwedAlarms();
   testLateNotes();
   testAnyOrder();

@@ -8185,7 +8185,7 @@ static bool sendChargerAlarm(charger::Event event) {
   note["c"] = gDeviceUID;
   note["s"] = gConfig.siteName;
   note["y"] = "solar";
-  // To the second, unlike the other notes' (noteEpochMinute()): LOAD can go off and come on again
+  // To the second, unlike the other notes' (noteEpochMinute()): one of these alarms can follow another
   // within a minute, and the server goes by these times where the notes arrive in another order.
   // The time of the poll that showed it last, as the voltages are, and not of a note that is late.
   // An integer all the same, 0 while the clock is not set.

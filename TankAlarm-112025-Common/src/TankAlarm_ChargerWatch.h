@@ -23,8 +23,9 @@
  *     is within NEAR_V of the cut-off at two polls in a row, because the controller's warning can
  *     be over between two polls (at more of them where they come within NEAR_SEC). "load_cut_clear"
  *     follows once the battery has kept CLEAR_V above the cut-off for CLEAR_SEC. "load_cut" says
- *     that LOAD went off at the cut-off, and "load_on" that it is on again, also where the note of
- *     the first was lost: the client can say those two only where it does not run from LOAD.
+ *     that LOAD went off at the cut-off, and "load_on" that it has been on again for CLEAR_SEC, also
+ *     where the note of the first was lost: the client can say those two only where it does not run
+ *     from LOAD.
  *     Nothing of this is said while no current was seen at LOAD since the client's start.
  *     The battery's voltage and the cut-off are read on the same scale, so the unsettled x100 /
  *     x96.667 question does not touch the comparison, and the margins by 3 % only. The cut-off can
@@ -457,12 +458,16 @@ static const float LITHIUM_CUTOFF_V = 12.3f;
 // minute apart by default, but can be set to 5 seconds, and one can be due right after the reading that
 // the reader made at its start: a battery that sags while a pump starts is not one that runs down.
 static const uint32_t NEAR_SEC = 30UL;
-// Long enough that a pump which starts and stops does not end and begin the warning each time.
-static const uint32_t CLEAR_SEC = 1800UL;
+// Good news has to last for so long before it is told, that the battery is clear of the cut-off or that
+// LOAD is on again; and if it does not last, its end is no news either. Long enough that a pump which
+// starts and stops does not end and begin the warning each time, and that a battery which is worn out
+// does not send an alarm with every cloud: LOAD then goes off, and comes on again with the sun, all day.
+static const uint32_t CLEAR_SEC = 3600UL;
 // Up to so many polls together that did not show how the battery stands to the cut-off change
-// nothing about either of the two times; after more both start over, as nobody saw what the battery
-// did meanwhile. Not at each one: on a line that loses one poll in five, half an hour without a lost
-// one comes once in days, and the warning would stay for that long.
+// nothing about how long it has been near, or clear; after more both start over, as nobody saw what
+// the battery did meanwhile. So does how long LOAD has been on, for polls that did not show it. Not at
+// each one: on a line that loses one poll in five, an hour without a lost one hardly ever comes, and
+// the warning would stay.
 static const uint8_t GAP_POLLS = 3;
 // The register has the cut-off that is in effect, and a controller can be set to lower it as LOAD
 // gives more current (ER_icomp: at the most that OptaView sets, by 0.2 V for an ampere). So one that
@@ -516,8 +521,15 @@ class Watch {
     _s.cutoffStands = fabsf(loadAmps - _s.cutoffAmps) <= CUTOFF_AMPS;
     noteCutoff(r);
     if (r.hasState) {
+      const bool gap = FRESH_POLLS - _s.stateFresh > GAP_POLLS + 1;  // this poll is counted too
       _s.state = r.state;
       _s.stateFresh = FRESH_POLLS;
+      if (!loadOn() || gap) {
+        _s.offMs = nowMs;
+        _s.lasting = false;
+      } else if ((uint32_t)(nowMs - _s.offMs) >= CLEAR_SEC * 1000UL) {
+        _s.lasting = true;
+      }
       noteState(batteryVolts, lithium, nowMs);
       if (_s.state == LOAD_STATE_ON && !_s.loadUsed) {
         _s.wentOff = false;  // nothing hung on it: that is no news when something does, some day
@@ -604,8 +616,9 @@ class Watch {
   // The day so far, into the daily report's solar block as "chg". Without a link (`linkUp` false) only
   // what the day brought before it went down, and nothing of how the charger stands now. There is no
   // "chg" where nothing was read.
-  void writeDay(JsonObject solar, bool linkUp) const {
+  void writeDay(JsonObject solar, bool linkUp) {
     JsonObject out = solar["chg"].to<JsonObject>();
+    _s.saidOn = linkUp && stateKnown() && loadOn();
     if (linkUp && stateKnown()) {
       out["ls"] = _s.state;
       if (_s.cut != CUT_NONE && cutCounts()) {
@@ -647,8 +660,13 @@ class Watch {
       solar.remove("chg");
     }
   }
-  // The daily report went out: a new day begins.
+  // The daily report went out, or there is none to send: a new day begins. Where the report said that
+  // LOAD is on, and no alarm has told yet that it is so again, LOAD that goes off once more is news.
   void finishDay() {
+    if (_s.saidOn && _s.cutTold == CUT_OFF) {
+      _s.cutTold = CUT_NONE;
+    }
+    _s.saidOn = false;
     _s.dayReported = joined(_s.day, _s.since);
     _s.since = words(0, 0, 0);
     memset(_s.liveFresh, 0, sizeof(_s.liveFresh));
@@ -683,10 +701,13 @@ class Watch {
     float loadAmps;                 // LOAD's current at the last poll
     float cutoffVolts, cutoffAmps;  // the last cut-off that was read, and LOAD's current at that poll
     uint32_t nearSinceMs, clearSinceMs;
+    uint32_t offMs;                 // the last poll that showed LOAD off, or the first after a gap (GAP_POLLS)
     uint8_t state, stateFresh;      // "fresh": for how many polls more it is the present one
     uint8_t cut, cutTold;
     uint8_t unseenPolls;            // since the last one that showed how the battery stands to the cut-off
     bool wentOff;                   // LOAD, at the cut-off, since the last event of its that was told
+    bool lasting;                   // it has been on for CLEAR_SEC since then
+    bool saidOn;                    // by the daily report that writeDay() made, for finishDay()
     bool nearing, clearing;         // on the way to CUT_NEAR, or from it, since the times above
     bool loadUsed, cutoffStands;
     // Faults
@@ -716,6 +737,7 @@ class Watch {
     }
   }
 
+  bool loadOn() const { return _s.state == LOAD_STATE_ON || _s.state == LOAD_STATE_LVD_WARNING; }
   // The conditions that raise an alarm and that none has told of.
   uint32_t untold() const { return conditionsOf(faultsNow(), true) & ~_s.faultsTold; }
 
@@ -738,16 +760,19 @@ class Watch {
   bool cutCounts() const { return _s.state >= LOAD_STATE_ON && _s.state <= LOAD_STATE_LVD; }
   // What is to be told of LOAD: how it is, where the last event that was told says otherwise. And that
   // it is on again after it was off, also where no note got out that it went off: whatever runs from
-  // it had no power, and "clear of the cut-off again" would say that it had.
+  // it had no power, and "clear of the cut-off again" would say that it had. Nothing of a LOAD that was
+  // off until it has been on for CLEAR_SEC: it may go off again before that.
   Event loadOwed() const {
-    switch (_s.cut) {
-      case CUT_OFF:
-        return _s.cutTold != CUT_OFF ? EVENT_CUT : EVENT_NONE;
-      case CUT_NEAR:
-        return _s.cutTold != CUT_NEAR && !_s.clearing ? EVENT_NEAR : EVENT_NONE;
-      default:
-        return _s.wentOff ? EVENT_ON : _s.cutTold != CUT_NONE ? EVENT_CLEAR : EVENT_NONE;
+    if (_s.cut == CUT_OFF) {
+      return _s.cutTold != CUT_OFF ? EVENT_CUT : EVENT_NONE;
     }
+    if (_s.wentOff && !_s.lasting) {
+      return EVENT_NONE;
+    }
+    if (_s.cut == CUT_NEAR) {
+      return _s.cutTold != CUT_NEAR && !_s.clearing ? EVENT_NEAR : EVENT_NONE;
+    }
+    return _s.wentOff ? EVENT_ON : _s.cutTold != CUT_NONE ? EVENT_CLEAR : EVENT_NONE;
   }
 
   void noteState(float batteryVolts, bool lithium, uint32_t nowMs) {
@@ -1012,7 +1037,8 @@ inline void describeAlert(const Alert &a, const char *site, char *out, size_t si
 
 // What a text or an email told is not told again within this time: the client restarted and found it
 // anew, or its note came twice. For LOAD that goes by what the last text said, and for the faults by
-// when each of them was told. The controller keeps a fault for up to a day, which is longer: a client
+// when each of them was told. Not where a newer note said otherwise in between: then it is news
+// (noteLoad(), noteDay()). The controller keeps a fault for up to a day, which is longer: a client
 // that restarts later than this finds it once more, and it is told again. It may have come back, and a
 // client that runs from LOAD may have restarted because it did.
 static const uint32_t REPEAT_SEC = 12UL * 3600UL;
@@ -1087,8 +1113,8 @@ struct Record {
   int8_t ambientMin, ambientMax, heatsinkMax, remoteMin, remoteMax;
   float sweepWatts, sweepVmp, sweepVoc;
   Counted charged, used;    // the amp hours into the battery, and out of LOAD
-  // What was told, and when, by the server's clock (0: never): of LOAD the last event, of the faults
-  // each condition by itself
+  // What was told, and when, by the server's clock (0: never, or a newer note said otherwise since): of
+  // LOAD the last event, of the faults each condition by itself
   uint32_t cutToldAt;
   uint8_t cutTold;     // Event
   uint32_t faultToldAt[CONDITION_COUNT];
@@ -1103,6 +1129,9 @@ inline void noteLoad(uint8_t state, uint8_t cut, uint32_t at, Record *r) {
     r->cutAt = at;
     r->state = (uint8_t)(1 + state);
     r->cut = cut;
+    if (cut != cutOf((Event)r->cutTold)) {
+      r->cutTold = EVENT_NONE;
+    }
   }
 }
 // And of its cut-off. An alarm of LOAD's or a daily report that gives none (0) says that the client
@@ -1281,6 +1310,11 @@ inline void noteDay(JsonObjectConst chg, uint32_t at, Record *r) {
   if (allRead && at > r->faultsReadAt) {
     r->faultsReadAt = at;
     r->faultsReadSet = set;
+    for (uint8_t i = 0; i < CONDITION_COUNT; ++i) {
+      if (standing(1ul << i, *r) == 0) {
+        r->faultToldAt[i] = 0;  // it is over
+      }
+    }
   }
   if (at <= r->dayAt) {
     return;

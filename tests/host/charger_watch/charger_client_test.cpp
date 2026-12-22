@@ -1148,13 +1148,18 @@ static void testAlarmNotes() {
   gWire.registers[0x12] = SS_ARRAY_FAULT_ARRAY_HVD;
   gClockAtStart = 0.0;
   nextPolls(6);
-  CHECK_NUM(gNotes.size(), 2);
-  CHECK_TEXT(gNotes[0].json, "{\"c\":\"dev:860000000000001\",\"s\":\"Silas\",\"y\":\"solar\",\"t\":0,\"alert\":\"load_on\",\"lvd\":11.5,\"bv\":12.8,"
-                             "\"se\":true}");
   // The one of LOAD's was told, and the others raise no alarm. The report has them all.
-  CHECK_TEXT(gNotes[1].json, "{\"c\":\"dev:860000000000001\",\"s\":\"Silas\",\"y\":\"solar\",\"t\":0,\"alert\":\"charger_fault\",\"flt\":[16,0,0],"
+  CHECK_NUM(gNotes.size(), 1);
+  CHECK_TEXT(gNotes[0].json, "{\"c\":\"dev:860000000000001\",\"s\":\"Silas\",\"y\":\"solar\",\"t\":0,\"alert\":\"charger_fault\",\"flt\":[16,0,0],"
                              "\"bv\":12.8}");
   CHECK(block().find("\"flt\":[16,66,192],") != std::string::npos);
+  // That LOAD is on again is told once it has lasted an hour.
+  nextPolls(53);
+  CHECK_NUM(gNotes.size(), 1);
+  nextPoll();
+  CHECK_NUM(gNotes.size(), 2);
+  CHECK_TEXT(gNotes[1].json, "{\"c\":\"dev:860000000000001\",\"s\":\"Silas\",\"y\":\"solar\",\"t\":0,\"alert\":\"load_on\",\"lvd\":11.5,\"bv\":12.8,"
+                             "\"se\":true}");
 
   // Nothing on LOAD: the faults alone.
   startClient();

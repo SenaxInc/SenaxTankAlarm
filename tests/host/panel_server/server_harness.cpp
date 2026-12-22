@@ -13341,6 +13341,70 @@ static void testChargerFaultsEachByItself() {
   CHECK_TEXT(gEmails[0].message + "\n", head + "short circuit on LOAD, " + kPanelTooHigh);
 }
 
+// Within the twelve hours, what was told is news again where a newer note said otherwise in between,
+// whether or not anybody was told of that. So one who gets emails alone, or texts, does not go without a
+// warning because the first one reached the others.
+static void testChargerAlarmsAreNewsAgain() {
+  const char *const kLvd = ",\"lvd\":11.5", *const kShort = ",\"flt\":[0,1,0]";
+  const std::string allIsWell = "{\"ls\":1,\"lvd\":11.5,\"flt\":[0,0,0]}";
+  // A daily report between the two warnings, and between two alarms of a fault: one by which all is well,
+  // one by which it is as before, and one that could not read it.
+  struct Case {
+    const char *alert, *more;
+    std::string text, chg;
+    bool news;
+  };
+  const Case cases[] = {
+      {"load_cut_near", kLvd, kNearText, allIsWell, true},
+      {"load_cut_near", kLvd, kNearText, "{\"ls\":1,\"cut\":1,\"lvd\":11.5,\"flt\":[0,0,0]}", false},
+      {"load_cut_near", kLvd, kNearText, "{\"lvd\":11.5,\"flt\":[0,0,0]}", false},
+      {"charger_fault", kShort, kChargerFault, allIsWell, true},
+      {"charger_fault", kShort, kChargerFault, "{\"ls\":1,\"flt\":[0,1,0]}", false},
+      {"charger_fault", kShort, kChargerFault, "{\"ls\":1}", false},
+  };
+  for (const Case &c : cases) {
+    freshServer();
+    chargerAlarm(0, c.alert, c.more);
+    CHECK_TEXT(newTexts(), c.text);
+    chargerReport(kDay0 + 3600, 3630, c.chg);
+    chargerAlarm(7200, c.alert, c.more);
+    CHECK_TEXT(newTexts(), c.news ? c.text : "");
+    chargerAlarm(10800, c.alert, c.more);
+    CHECK_TEXT(newTexts(), "");
+  }
+
+  // The text of the first alarm goes out and its email is refused, or the other way round. What ends it
+  // is refused in both ways, or comes by a report. The second alarm goes out in both.
+  for (bool byText : {true, false}) {
+    for (bool fault : {false, true}) {
+      const char *const alert = fault ? "charger_fault" : "load_cut_near", *const more = fault ? kShort : kLvd;
+      freshServer();
+      siteKnown(kSilas, "Silas");
+      gSmsRefused = !byText;
+      gCardRefusing = byText ? "Silas" : "";
+      chargerAlarm(0, alert, more);
+      CHECK_TEXT(chargerOwed(), std::string(alert) + (byText ? ":e" : ":t"));
+      gSmsRefused = true;
+      gCardRefusing = "Silas";
+      if (fault) {
+        chargerReport(kDay0 + 3600, 3630, allIsWell);
+      } else {
+        chargerAlarm(3600, "load_cut_clear", kLvd);
+        CHECK_TEXT(chargerOwed(), "load_cut_clear:te");
+      }
+      gSmsRefused = false;
+      gCardRefusing.clear();
+      gSms.clear();
+      gEmails.clear();
+      chargerAlarm(7200, alert, more);
+      CHECK_TEXT(newTexts(), fault ? kChargerFault : kNearText);
+      CHECK_TEXT(chargerOwed(), "");
+      passesAfter(300000);
+      CHECK_TEXT(newTexts(), "");
+    }
+  }
+}
+
 // The email's id begins with the server's own device UID, which its Notecard may not have given yet. The
 // email waits for that, as the panel's do: the bridge drops a second one with the same id, and could not
 // know one that was tried before by another. The text has no id, and does not wait.
@@ -14234,6 +14298,7 @@ int main() {
   testChargerAlarmsRefused();
   testChargerAlarmsOwedAndNewer();
   testChargerFaultsEachByItself();
+  testChargerAlarmsAreNewsAgain();
   testChargerEmailWaitsForServerUid();
   testChargerAlarmPasses();
   testTextFailed();
