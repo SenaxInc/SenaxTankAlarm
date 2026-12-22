@@ -91,9 +91,9 @@ How it is maintained (S-D03, `WarmTierStore.h`; host tests in `tests/host/warm_s
   (`MAX_DAILY_SUMMARY_MONTHS`). The hourly prune removes older month files with their
   `.tmp`/`.bad` files, handles a retained month's leftover `.tmp` as above, and sets
   `warmTierAvailable` (also checked at boot).
-- **Readers** (`/api/history/compare`, `/api/history/yoy`, and the monthly FTP archive
-  when the hot tier has no data for the month) stream the file and use a month only if
-  it reads completely; otherwise they fall back as if it were missing.
+- **Readers** (`/api/history/compare`, `/api/history/yoy`, and the monthly FTP archive)
+  stream the file and use a month only if it reads completely; otherwise they fall back
+  as if it were missing.
 - **Diagnostics**: `/api/system-status` has a `warmTier` block (last rollup, next day,
   writes, unchanged batches, I/O and memory errors, quarantined files, late-data marks,
   tick time). Failures are logged to the server serial log (source `history`). A bench
@@ -176,6 +176,9 @@ folder of the server's backups (`_` for the `:` of the UID; firmware up to v2.3.
 which a Windows FTP server refuses). An entry (client UID, site, display label,
 first/last seen, archive time, FTP path, sensor count) is added to
 `/fs/archived_clients.json`, which the History page lists (`/api/history/archived`).
+- A removal whose archive could not be stored still removes the client: the answer to
+  `DELETE /api/client` says so, which the page shows, and the reason is in the server's log
+  (source `archive`).
 - The manifest is read without a size-limited buffer and rewritten through `.tmp` +
   rename. A re-archive of the same FTP path replaces its entry.
 - It keeps at most 48 entries and stays under 32 KB; the oldest entries are dropped
@@ -199,7 +202,7 @@ With FTP set up and **Archive history to FTP** on, each month's summary goes to 
   (`FTP_MAX_FILE_BYTES`) is loaded back for the History pages, whole or not at all. A
   larger one is stored as the month's record and cannot be loaded back, which the server
   logs (source `archive`) when it stores it.
-- The summary is made from the hot tier if that holds any reading of the month, and from the daily summaries otherwise. For a fleet that reports often, the hot tier holds only the month's last days, and the summary then covers only those.
+- Each sensor's summary is made of its daily summaries (`"dataSource":"warm"` in the file), or of the readings in the hot tier where those are more. Firmware up to v2.3.1 took the hot tier as soon as it held one reading of the month. Of a sensor that reports often that is the month's last days only: an archive that it made covers no more of such a sensor, as its `readings` show.
 - Two Servers that use the same FTP path write to the same month files. Give each Server its own path.
 
 The Server itself keeps about 4 months of daily values. To keep every reading for longer, add a Notehub route that also sends `telemetry.qo` and `daily.qo` to a database of your own.

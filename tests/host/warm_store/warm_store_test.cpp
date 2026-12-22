@@ -1620,6 +1620,93 @@ static void testH23Replay() {
 }
 
 // ============================================================================
+// A sensor's month for the FTP archive: daily summaries or hot tier (S-D04)
+// ============================================================================
+// What archiveMonthToFtp() adds up of the readings that the hot tier still holds
+static WarmMonthSensor monthInRing(const LegacyRing &ring, double from, double to) {
+  WarmMonthSensor month;
+  warmMonthSensorInit(month, ring.clientUid.c_str(), ring.sensorIndex);
+  for (uint16_t j = 0; j < ring.snapshotCount; ++j) {
+    const TelemetrySnapshot &snap = ring.snapshots[(ring.writeIndex - ring.snapshotCount + j + ring.cap()) % ring.cap()];
+    if (snap.timestamp < from || snap.timestamp >= to) continue;
+    if (snap.level < month.minL) month.minL = snap.level;
+    if (snap.level > month.maxL) month.maxL = snap.level;
+    month.sumL += snap.level;
+    month.count++;
+  }
+  return month;
+}
+
+static void testMonthOfSensor() {
+  const std::string dir = makeDir("month_of_sensor");
+  const WarmRollupConfig cfg = defaultConfig(dir);
+  const WarmHooks h = makeHooks(nullptr);
+  const double from = epochOf(2026, 9, 1), to = epochOf(2026, 10, 1);
+  auto readMonth = [&](WarmMonthSummary &days) {
+    CHECK(warmScanFile(monthFile(dir, 2026, 9).c_str(), false, cfg.maxFileBytes, 0, warmMonthSummaryVisitor, &days, h,
+                       nullptr, nullptr) == WARM_OK);
+  };
+
+  // One sensor is read every hour, the other once a day. The hot tier keeps 90 readings of each:
+  // under four days of the first, the whole month of the second.
+  Fleet fleet;
+  fleet.rings.push_back(LegacyRing("dev:a", 1, 90));
+  fleet.rings.push_back(LegacyRing("dev:a", 2, 90));
+  WarmRollupState state;
+  double sum = 0.0;
+  for (int day = 1; day <= 30; ++day) {
+    for (int hour = 0; hour < 24; ++hour) {
+      const float level = (float)day + 0.1f * (float)hour;
+      sum += level;
+      fleet.rings[0].add(epochOf(2026, 9, day, hour * 3600.0 + 60.0), level, 0.0f);
+    }
+    fleet.rings[1].add(epochOf(2026, 9, day, 7200.0), 100.0f - (float)day, 0.0f);
+    CHECK(tickUntilIdle(state, fleet, epochOf(2026, 9, day, 86400.0 + 7200.0), cfg, h) >= 0);
+  }
+
+  WarmMonthSensor buf[20] = {};
+  WarmMonthSummary days = {buf, 20, 0};
+  readMonth(days);
+  CHECK(days.count == 2 && days.sensors[0].count == 720 && days.sensors[1].count == 30);
+  WarmMonthSensor month = monthInRing(fleet.rings[0], from, to);
+  CHECK(month.count == 90 && month.minL > 27.0f);  // the archive had this for the month
+  CHECK(warmTakeMonthSensor(days, month));
+  CHECK(month.count == 720 && fabsf(month.minL - 1.0f) < 0.051f && fabsf(month.maxL - 32.3f) < 0.051f);
+  CHECK(fabs(month.sumL / month.count - sum / 720.0) < 0.06);
+  // As many readings on both sides: the same figures.
+  month = monthInRing(fleet.rings[1], from, to);
+  CHECK(month.count == 30 && month.minL == 70.0f && month.maxL == 99.0f);
+  CHECK(warmTakeMonthSensor(days, month));
+  CHECK(month.count == 30 && month.minL == 70.0f && month.maxL == 99.0f && month.sumL == 30.0f * 84.5f);
+  // Both are done with, so nothing is left of the days to be archived a second time.
+  CHECK(days.sensors[0].count == 0 && days.sensors[1].count == 0);
+  CHECK(!warmTakeMonthSensor(days, month) && month.count == 30);
+
+  // The daily summaries know less of the month than the hot tier: its last days wait for their
+  // summary, or the file had to be started again. The readings count, and the days are done with.
+  days.count = 0;
+  readMonth(days);
+  days.sensors[1].count = 29;
+  days.sensors[1].minL = 1.0f;
+  month = monthInRing(fleet.rings[1], from, to);
+  CHECK(!warmTakeMonthSensor(days, month) && month.count == 30 && month.minL == 70.0f);
+  CHECK(days.sensors[1].count == 0 && days.sensors[0].count == 720);
+
+  // Another client's sensor with the same number, and another sensor of the same client.
+  WarmMonthSensor other;
+  warmMonthSensorInit(other, "dev:b", 1);
+  CHECK(!warmTakeMonthSensor(days, other) && other.count == 0);
+  warmMonthSensorInit(other, "dev:a", 3);
+  CHECK(!warmTakeMonthSensor(days, other) && other.count == 0);
+  CHECK(days.sensors[0].count == 720);
+  // A sensor that the hot tier has, with nothing read in that month, is taken from the days.
+  warmMonthSensorInit(other, "dev:a", 1);
+  CHECK(warmTakeMonthSensor(days, other) && other.count == 720 && days.sensors[0].count == 0);
+  clearDir(dir);
+  rmdir(dir.c_str());
+}
+
+// ============================================================================
 // Archived-client manifest (M-54, M-55)
 // ============================================================================
 static WarmManifestEntry manifestEntry(int i, const std::string &store, size_t pad = 0) {
@@ -2618,6 +2705,7 @@ int main() {
       {"scheduler", testScheduler},
       {"fault injection", testFaultInjection},
       {"H-23 replay", testH23Replay},
+      {"month of a sensor", testMonthOfSensor},
       {"manifest", testManifest},
       {"provenance", testProvenance},
       {"tmp recovery", testTmpRecovery},

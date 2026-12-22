@@ -36,6 +36,7 @@
 
 #include "Arduino.h"     // the suite's stub: F(), a Serial that keeps what is printed, String, IPAddress
 #include "FtpsErrors.h"  // the suite's stand-in for the FTPS library's error codes
+#include <WarmTierStore.h>  // the server's own: the readings kept in memory, and the daily summaries' rows
 
 static int failures = 0, checks = 0;
 static std::string gScenario;  // the run that is under way, for a failed check's line
@@ -1285,7 +1286,6 @@ static int hostFileSystem;
 static int *mbedFS = &hostFileSystem;
 static double hostEpoch = 1766360000.0;  // 2025-12-21
 static double currentEpoch() { return hostEpoch; }
-static double warmAcquisitionEpoch(double t, double) { return t; }
 static void serialPrintUntrusted(const char *text) { Serial.print(text); }
 static void addServerSerialLog(const char *message, const char *, const char *) { Serial.println(message); }
 static uint32_t gFlashWritesSkippedHash = 0;
@@ -1296,6 +1296,37 @@ static FILE *tankalarm_posix_fopen_saved(const char *fullPath, const char *) {
 }
 static void buildLocalPath(const char *relativePath, char *out, size_t outSize) {
   snprintf(out, outSize, "/fs%s", relativePath);
+}
+
+// What the archives are made of, beside the readings in memory: the month's daily summaries as the
+// test gives them (a file that fails part way has given its first rows by then), and the list that
+// the History page opens an archived client from.
+static std::string warmMonthText;  // empty: there is no file of that month
+static WarmStatus warmMonthStatus = WARM_OK;
+static WarmStatus warmScanMonth(uint16_t, uint8_t, WarmRowVisitor visit, void *ctx, uint32_t *) {
+  if (warmMonthText.empty()) {
+    return WARM_ABSENT;
+  }
+  JsonDocument rows;
+  CHECK(!deserializeJson(rows, warmMonthText));
+  for (JsonObjectConst row : rows.as<JsonArrayConst>()) {
+    visit(row, nullptr, 0, ctx);
+  }
+  return warmMonthStatus;
+}
+static std::vector<std::string> listedArchives;
+static bool archiveListFails = false;
+static bool appendArchiveManifestEntry(const char *uid, const char *, const char *label, double, double,
+                                       const char *ftpFile, uint8_t sensors) {
+  if (!archiveListFails) {
+    listedArchives.push_back(std::string(uid) + " " + label + " " + ftpFile + " " + std::to_string(sensors));
+  }
+  return !archiveListFails;
+}
+static void logTransmission(const char *, const char *, const char *, const char *, const char *) {}
+static float roundTo(float value, int decimals) {
+  const float multiplier = pow(10, decimals);
+  return round(value * multiplier) / multiplier;
 }
 
 static bool prepareLocalBackupFilesForFtp(FtpResult &) { return true; }
@@ -1356,6 +1387,13 @@ static void resetWorld() {
   gHistorySettings = HistorySettings{90, 24, true, 3, 0.0, 0.0, 0};
   gHistorySettingsLastHash = 0;
   gLastDailyRollupDate = 0;
+  gSensorHistoryCount = 0;
+  alarmLogCount = alarmLogWriteIndex = 0;
+  warmMonthText.clear();
+  warmMonthStatus = WARM_OK;
+  listedArchives.clear();
+  archiveListFails = false;
+  hostEpoch = 1766360000.0;
   gSensorRegistryDirty = false;
   gClientMetadataDirty = false;
   gBackupInProgress = false;
@@ -3691,6 +3729,269 @@ static void testTakenUp() {
 }
 
 // ============================================================================
+// The registry and the client data once their last record is removed
+// ============================================================================
+// The files say so then. Left as they were, they brought the removed sensor and client back at the
+// next start.
+static void testEmptied() {
+  gScenario = "the last sensor and the last client removed";
+  resetWorld();
+  addSensor("dev:111", 1, "North", 50.5f, 1766359000.0, 1766000000.0);
+  CHECK(findOrCreateClientMetadata("dev:111") != nullptr);
+  saveSensorRegistry();
+  saveClientMetadataCache();
+  CHECK(localFiles[SENSOR_REGISTRY_PATH].find("dev:111") != std::string::npos);
+  CHECK(localFiles[CLIENT_METADATA_CACHE_PATH].find("dev:111") != std::string::npos);
+  gSensorRecordCount = 0;
+  initSensorHashTable();
+  gClientMetadataCount = 0;
+  saveSensorRegistry();
+  saveClientMetadataCache();
+  CHECK(localFiles[SENSOR_REGISTRY_PATH] == "[]" && localFiles[CLIENT_METADATA_CACHE_PATH] == "[]");
+  // The next start: nothing is known, and nothing is wrong with the files.
+  gStored[STORE_REGISTRY] = gStored[STORE_METADATA] = TANKALARM_STORED_NONE;
+  loadSensorRegistry();
+  loadClientMetadataCache();
+  CHECK(gSensorRecordCount == 0 && gClientMetadataCount == 0);
+  CHECK(gStored[STORE_REGISTRY] == TANKALARM_STORED_READ && gStored[STORE_METADATA] == TANKALARM_STORED_READ);
+
+  // Nothing in memory for any other reason: there was no file yet, or it could not be read, or it
+  // was damaged. What is there stays as it is.
+  const TankAlarmStored others[] = {TANKALARM_STORED_NONE, TANKALARM_STORED_UNREAD, TANKALARM_STORED_DAMAGED};
+  for (size_t i = 0; i < sizeof(others) / sizeof(others[0]); ++i) {
+    resetWorld();
+    gStored[STORE_REGISTRY] = gStored[STORE_METADATA] = others[i];
+    if (others[i] != TANKALARM_STORED_NONE) {
+      localFiles[SENSOR_REGISTRY_PATH] = localFiles[CLIENT_METADATA_CACHE_PATH] = "what is there";
+    }
+    const std::map<std::string, std::string> before = localFiles;
+    saveSensorRegistry();
+    saveClientMetadataCache();
+    CHECK(localFiles == before && laterSaves.empty());
+  }
+  gScenario.clear();
+}
+
+// ============================================================================
+// The archives: a finished month, and a client that is removed
+// ============================================================================
+static SensorHourlyHistory &addHistory(const char *uid, uint8_t sensorIndex, const char *site, float height) {
+  SensorHourlyHistory &hist = gSensorHistory[gSensorHistoryCount++];
+  memset(&hist, 0, sizeof(hist));
+  strlcpy(hist.clientUid, uid, sizeof(hist.clientUid));
+  strlcpy(hist.siteName, site, sizeof(hist.siteName));
+  hist.sensorIndex = sensorIndex;
+  hist.heightInches = height;
+  return hist;
+}
+
+static void addReading(SensorHourlyHistory &hist, double at, float level, float voltage) {
+  hist.snapshots[hist.writeIndex] = TelemetrySnapshot{at, level, voltage};
+  hist.writeIndex = (uint16_t)((hist.writeIndex + 1) % MAX_HOURLY_HISTORY_PER_SENSOR);
+  if (hist.snapshotCount < MAX_HOURLY_HISTORY_PER_SENSOR) {
+    hist.snapshotCount++;
+  }
+}
+
+static void addAlarm(double at, const char *uid, bool isHigh, double clearedAt) {
+  AlarmLogEntry &entry = alarmLog[alarmLogWriteIndex];
+  memset(&entry, 0, sizeof(entry));
+  entry.timestamp = at;
+  strlcpy(entry.siteName, "North", sizeof(entry.siteName));
+  strlcpy(entry.clientUid, uid, sizeof(entry.clientUid));
+  entry.sensorIndex = 1;
+  entry.isHigh = isHigh;
+  entry.cleared = clearedAt > 0.0;
+  entry.clearedTimestamp = clearedAt;
+  alarmLogWriteIndex = (uint8_t)((alarmLogWriteIndex + 1) % MAX_ALARM_LOG_ENTRIES);
+  alarmLogCount++;
+}
+
+static void testMonthArchive() {
+  const double kSeptember = 1788220800.0, kOctober = 1790812800.0;  // 2026, their first midnights
+  const std::string kMonth = "/tankalarm/server/history/202609_history.json";
+  // A server on the 1st of October, at 3:00 UTC, some seconds into the hour.
+  auto october = [&](bool useFtps) {
+    resetWorld();
+    gConfig.ftpsEnabled = useFtps;
+    hostEpoch = kOctober + 3 * 3600.0 + 12.4;
+    gHistorySettings.lastFtpSyncEpoch = kSeptember + 3 * 3600.0;  // August is stored
+    // One sensor reports every hour, so memory holds the month's last days of it, and the first
+    // hours of October. The other reports once a day; its last day waits for its summary. A third
+    // has reported in October alone, and of a fourth only the daily summaries know.
+    SensorHourlyHistory &hourly = addHistory("dev:111", 1, "North", 120.0f);
+    for (int hour = 0; hour < 30 * 24 + 3; ++hour) {
+      addReading(hourly, kSeptember + hour * 3600.0 + 60.0, 1.0f + (float)(hour / 24), 12.5f);
+    }
+    SensorHourlyHistory &daily = addHistory("dev:222", 2, "South", 0.0f);
+    for (int day = 0; day < 30; ++day) {
+      addReading(daily, kSeptember + day * 86400.0 + 7200.0, 50.0f + (float)day, 0.0f);
+    }
+    addReading(addHistory("dev:333", 1, "West", 60.0f), kOctober + 60.0, 7.0f, 0.0f);
+    warmMonthText = "[";
+    char row[160];
+    for (int day = 1; day <= 30; ++day) {
+      snprintf(row, sizeof(row), "{\"d\":202609%02d,\"c\":\"dev:111\",\"k\":1,\"mn\":%d,\"mx\":%d,\"av\":%d,\"vt\":12.5,\"n\":24},",
+               day, day, day, day);
+      warmMonthText += row;
+      if (day < 30) {
+        snprintf(row, sizeof(row), "{\"d\":202609%02d,\"c\":\"dev:222\",\"k\":2,\"mn\":%d,\"mx\":%d,\"av\":%d,\"n\":1},", day,
+                 49 + day, 49 + day, 49 + day);
+        warmMonthText += row;
+      }
+    }
+    warmMonthText += "{\"d\":20260905,\"c\":\"dev:444\",\"k\":1,\"mn\":3,\"mx\":5,\"av\":4,\"n\":6}]";
+    addAlarm(kSeptember - 60.0, "dev:111", true, 0.0);
+    addAlarm(kSeptember + 4 * 86400.0, "dev:111", true, kSeptember + 5 * 86400.0);
+    addAlarm(kOctober, "dev:111", false, 0.0);
+  };
+
+  for (int ftps = 0; ftps < 2; ++ftps) {
+    const bool useFtps = ftps != 0;
+    gScenario = useFtps ? "a month's archive over FTPS" : "a month's archive over plain FTP";
+    october(useFtps);
+    CHECK(archiveMonthToFtp(2026, 9));
+    CHECK(server.files.count(kMonth) == 1);
+    const std::string text = server.files[kMonth];
+    JsonDocument month;
+    CHECK(!deserializeJson(month, text));
+    CHECK(month["year"] == 2026 && month["month"] == 9 && month["sensors"] == 3);
+    JsonArrayConst sensors = month["sensorSummaries"];
+    CHECK(sensors.size() == 3);
+    // Every reading of the month, not of its last days.
+    CHECK(strcmp(sensors[0]["clientUid"] | "", "dev:111") == 0 && sensors[0]["readings"] == 720);
+    CHECK(sensors[0]["minLevel"] == 1.0f && sensors[0]["maxLevel"] == 30.0f && sensors[0]["avgLevel"] == 15.5f);
+    CHECK(sensors[0]["avgVoltage"] == 12.5f && strcmp(sensors[0]["dataSource"] | "", "warm") == 0);
+    CHECK(strcmp(sensors[0]["site"] | "", "North") == 0 && sensors[0]["heightInches"] == 120.0f);
+    // Memory knows a day more of this one.
+    CHECK(strcmp(sensors[1]["clientUid"] | "", "dev:222") == 0 && sensors[1]["readings"] == 30);
+    CHECK(sensors[1]["minLevel"] == 50.0f && sensors[1]["maxLevel"] == 79.0f && sensors[1]["avgLevel"] == 64.5f);
+    CHECK(sensors[1]["dataSource"].isNull());
+    CHECK(strcmp(sensors[2]["clientUid"] | "", "dev:444") == 0 && sensors[2]["readings"] == 6);
+    CHECK(sensors[2]["site"].isNull() && strcmp(sensors[2]["dataSource"] | "", "warm") == 0);
+    // The month's alarms, to the second: a float holds a midnight, and ArduinoJson then writes 7
+    // digits of it.
+    CHECK(month["alarms"].size() == 1 && text.find("\"timestamp\":1788566400,") != std::string::npos);
+    CHECK(text.find("\"clearedAt\":1788652800") != std::string::npos);
+    CHECK(text.find("\"generated\":1790823612,") != std::string::npos);
+
+    // It is done once: the time of the archive is kept, also over a restart.
+    CHECK(gHistorySettings.lastFtpSyncEpoch == 1790823612.0);
+    CHECK(localFiles["/history_settings.json"].find("\"lastSync\":1790823612,") != std::string::npos);
+    server.log.clear();
+    hostEpoch += 86400.0;
+    CHECK(archiveMonthToFtp(2026, 9) && server.log.empty());
+    // The next month is another archive.
+    hostEpoch = kOctober + 31 * 86400.0 + 3 * 3600.0;
+    warmMonthText.clear();
+    CHECK(archiveMonthToFtp(2026, 10));
+    CHECK(server.files.count("/tankalarm/server/history/202610_history.json") == 1);
+    checkNoJobLeft();
+
+    // Daily summaries that do not read to their end are not a part of the month: they are left out.
+    october(useFtps);
+    warmMonthStatus = WARM_CORRUPT;
+    CHECK(archiveMonthToFtp(2026, 9));
+    month.clear();
+    CHECK(!deserializeJson(month, server.files[kMonth]) && month["sensors"] == 2);
+    CHECK(month["sensorSummaries"][0]["readings"] == MAX_HOURLY_HISTORY_PER_SENSOR - 3);
+    CHECK(month["sensorSummaries"][0]["dataSource"].isNull());
+
+    // An archive that does not arrive is tried again the next day.
+    for (int fault = 0; fault < 2; ++fault) {
+      october(useFtps);
+      if (fault == 0) {
+        server.reachable = false;
+      } else {
+        server.refusesStor.insert(kMonth);
+        server.refusesStor.insert(kMonth + FTP_UPLOAD_PART_SUFFIX);
+      }
+      CHECK(!archiveMonthToFtp(2026, 9) && server.files.count(kMonth) == 0);
+      CHECK(gHistorySettings.lastFtpSyncEpoch == kSeptember + 3 * 3600.0);
+      server.reachable = true;
+      server.refusesStor.clear();
+      hostEpoch += 86400.0;
+      CHECK(archiveMonthToFtp(2026, 9) && server.files.count(kMonth) == 1);
+    }
+
+    // Nothing to store, and a server that does not know what it has stored: no FTP session.
+    october(useFtps);
+    gSensorHistoryCount = 0;
+    warmMonthText.clear();
+    CHECK(!archiveMonthToFtp(2026, 9) && server.log.empty());
+    october(useFtps);
+    gStored[STORE_HISTORY_SETTINGS] = TANKALARM_STORED_UNREAD;
+    CHECK(!archiveMonthToFtp(2026, 9) && server.log.empty());
+  }
+  gScenario.clear();
+}
+
+static void testClientArchive() {
+  const std::string kArchive = kBase + "/archived_clients/North_Lease_202510-202512_dev_111.json";
+  // A client with two sensors that was first heard in October 2025, and a second client.
+  auto setUp = [&](bool useFtps) {
+    resetWorld();
+    gConfig.ftpsEnabled = useFtps;
+    addSensor("dev:111", 1, "North Lease", 50.5f, 1766359000.0, 1760000000.0);
+    addSensor("dev:111", 2, "North Lease", 12.0f, 1766350000.0, 1761000000.0);
+    addSensor("dev:222", 1, "South", 81.5f, 1766359000.0, 1750000000.0);
+    SensorHourlyHistory &hist = addHistory("dev:111", 1, "North Lease", 120.0f);
+    addReading(hist, 1766188800.0, 49.0f, 12.5f);  // 2025-12-20 00:00
+    addReading(hist, 1766359000.0, 50.5f, 12.4f);
+    addReading(addHistory("dev:222", 1, "South", 0.0f), 1766359000.0, 81.5f, 0.0f);
+  };
+  for (int ftps = 0; ftps < 2; ++ftps) {
+    const bool useFtps = ftps != 0;
+    gScenario = useFtps ? "a client's archive over FTPS" : "a client's archive over plain FTP";
+    setUp(useFtps);
+    CHECK(archiveClientToFtp("dev:111"));
+    CHECK(server.files.count(kArchive) == 1);
+    const std::string text = server.files[kArchive];
+    JsonDocument archive;
+    CHECK(!deserializeJson(archive, text));
+    CHECK(archive["sensors"].size() == 2 && archive["history"].size() == 1);
+    CHECK(archive["history"][0]["readings"].size() == 2);
+    CHECK(text.find("[1766188800,49,12.5]") != std::string::npos);
+    CHECK(text.find("dev:222") == std::string::npos);
+    CHECK(listedArchives == std::vector<std::string>(1, "dev:111 North Lease (Oct 2025 - Dec 2025) " + kArchive + " 2"));
+    CHECK(printed("Archived client dev:111 to FTP") && !printed(" failed: "));
+    checkNoJobLeft();
+
+    // None is due: without FTP, of a client that nothing is known of, and of one that was heard for
+    // less than 30 days. The removal has nothing to tell then.
+    for (int why = 0; why < 3; ++why) {
+      setUp(useFtps);
+      if (why == 0) {
+        gConfig.ftpEnabled = false;
+      } else if (why == 2) {
+        gSensorRecords[0].firstSeenEpoch = gSensorRecords[1].firstSeenEpoch = 1766359000.0 - 29 * 86400.0;
+      }
+      CHECK(archiveClientToFtp(why == 1 ? "dev:999" : "dev:111"));
+      CHECK(server.log.empty() && listedArchives.empty() && !printed(" failed: "));
+    }
+
+    // One is due and is not made: no FTP server, one that refuses the file, or no place in the list
+    // that the History page opens it from.
+    for (int why = 0; why < 3; ++why) {
+      setUp(useFtps);
+      if (why == 0) {
+        server.reachable = false;
+      } else if (why == 1) {
+        server.refusesStor.insert(kArchive);
+        server.refusesStor.insert(kArchive + FTP_UPLOAD_PART_SUFFIX);
+      } else {
+        archiveListFails = true;
+      }
+      CHECK(!archiveClientToFtp("dev:111"));
+      CHECK(server.files.count(kArchive) == (why == 2 ? 1u : 0u) && listedArchives.empty());
+      CHECK(printed("Archive of client dev:111 failed: ") == (why != 2));  // the list tells its own failure
+      checkNoJobLeft();
+    }
+  }
+  gScenario.clear();
+}
+
+// ============================================================================
 // The backup
 // ============================================================================
 static void checkBackupOnServer(const char *mark, bool withClients) {
@@ -4263,6 +4564,8 @@ static void testGuard() {
 }
 
 int main() {
+  setenv("TZ", "UTC", 1);  // the Opta's: mktime() is asked for a month's first midnight
+  tzset();
   testPlainSession();
   testSizeReply();
   testPartPath();
@@ -4279,6 +4582,9 @@ int main() {
   testRestore();
   testClientConfigRestore();
   testTakenUp();
+  testEmptied();
+  testMonthArchive();
+  testClientArchive();
   testBackup();
   testAutoBackupAfterSave();
   testGuard();

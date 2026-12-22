@@ -4,7 +4,8 @@
 # (ftpRestoredFileUsable()), folders made level by level (ftpMakeDirs()), a plain FTP session that
 # ends where a reply is lost (ftpSendCommand()), the watchdog's guard and the listener's pause
 # while an FTP job runs (ftpJobBegin(), ftpJobEnd()), and the automatic backup's wait after a save
-# (armFtpAutoBackup(), runFtpAutoBackupIfDue()). See README.md.
+# (armFtpAutoBackup(), runFtpAutoBackupIfDue()), and what is archived on the FTP server: a month
+# (archiveMonthToFtp()) and a removed client (archiveClientToFtp()). See README.md.
 #
 #   make -C tests/host/ftp_transfer test ARDUINOJSON_DIR=/path/to/ArduinoJson/src   # v7.4.3
 #
@@ -19,6 +20,8 @@
 SUITE_DIR := $(patsubst %/,%,$(dir $(abspath $(lastword $(MAKEFILE_LIST)))))
 REPO_ROOT := $(abspath $(SUITE_DIR)/../../..)
 SERVER    ?= $(REPO_ROOT)/TankAlarm-112025-Server-BluesOpta/TankAlarm-112025-Server-BluesOpta.ino
+# The folder of WarmTierStore.h, whose rows and readings the archives are made of.
+WARM_DIR  ?= $(REPO_ROOT)/TankAlarm-112025-Server-BluesOpta
 BUILD_DIR ?= $(SUITE_DIR)/build
 
 ARDUINOJSON_DIR ?=
@@ -28,7 +31,7 @@ PYTHON   ?= python3
 CXXFLAGS := -std=gnu++14 -Wall -Wextra
 # The lifted code is found in the build folder alone (the test includes it with <>), so a copy
 # left beside the test cannot be built in its place.
-CPPFLAGS  = -I$(SUITE_DIR)/stub -I$(BUILD_DIR) -isystem $(ARDUINOJSON_DIR)
+CPPFLAGS  = -I$(SUITE_DIR)/stub -I$(BUILD_DIR) -I$(WARM_DIR) -isystem $(ARDUINOJSON_DIR)
 # Only the plain build uses -Werror, as in warm_store: the sanitizers' instrumentation makes GCC
 # warn falsely in ArduinoJson (maybe-uninitialized), which that build leaves out.
 SANITIZE := -O1 -g -fsanitize=address,undefined,float-cast-overflow -fno-sanitize-recover=all \
@@ -55,13 +58,15 @@ DEFINES   := FTP_PATH_DEFAULT FTP_TIMEOUT_MS FTP_MAX_FILE_BYTES FTP_UPLOAD_PART_
              SENSOR_REGISTRY_PATH CLIENT_METADATA_CACHE_PATH PANEL_ESTIMATES_PATH \
              MAX_CLIENT_METADATA TEMPERATURE_UNAVAILABLE SENSOR_HASH_TABLE_SIZE SENSOR_HASH_EMPTY \
              MAX_SMS_OPTOUT_ENTRIES MAX_EMAIL_OPTOUT_ENTRIES \
-             CONTACTS_NOT_KEPT CONTACTS_IN_MEMORY CONTACTS_WRITTEN
+             CONTACTS_NOT_KEPT CONTACTS_IN_MEMORY CONTACTS_WRITTEN \
+             MAX_ALARM_LOG_ENTRIES MAX_HOURLY_HISTORY_PER_SENSOR MAX_HISTORY_SENSORS MIN_ARCHIVE_AGE_SECONDS
 VARIABLES := gFtpFileBuffer gFtpStoreNotTaken gFtpGuardKicksLeft gFtpGuardDepth gFtpGuardTicking \
              gBackupInProgress gClientConfigs gClientConfigCount gPanelEstimatesRestored \
              gPendingFtpBackup gPendingFtpBackupSinceMs \
              gContactsCache gContactsCacheValid gSensorRecords gSensorRecordCount gSensorHashTable \
              gSensorRegistryDirty gClientMetadata gClientMetadataCount gClientMetadataDirty \
-             gHistorySettingsLastHash gLastDailyRollupDate
+             gHistorySettingsLastHash gLastDailyRollupDate \
+             alarmLog alarmLogCount alarmLogWriteIndex gSensorHistory gSensorHistoryCount
 FUNCTIONS := safeSleep \
              ftpReadResponse ftpSendCommand ftpConnectAndLogin ftpEnterPassive ftpSafeUid buildRemoteBaseDir \
              buildRemotePath clientConfigRemotePath ftpMakeDir ftpStoreBuffer ftpRetrieveBuffer ftpQuit \
@@ -75,7 +80,7 @@ FUNCTIONS := safeSleep \
              ftpDownloadFile ftpIsWholeJson ftpIsOneLineField ftpRestoredFileUsable \
              findClientConfigSnapshot formatClientConfigLine ftpBackupClientConfigs \
              isValidClientUid \
-             samePhoneNumber sameEmailAddress editSmsOptOutList editEmailOptOutList \
+             phoneDigits samePhoneNumber sameEmailAddress editSmsOptOutList editEmailOptOutList \
              readContactsConfig storeContactsConfig takeUpRestoredContacts \
              fnv1a32 populateHistorySettingsJson applyHistorySettingsFromJson \
              saveHistorySettings loadHistorySettings takeUpRestoredHistorySettings \
@@ -84,9 +89,11 @@ FUNCTIONS := safeSleep \
              findClientMetadata findOrCreateClientMetadata saveClientMetadataCache loadClientMetadataCache \
              takeLaterClientMetadata mergeRestoredClientMetadata \
              ftpRestoreClientConfigs performFtpBackupDetailed performFtpRestoreDetailed \
-             performFtpBackup armFtpAutoBackup ftpAutoBackupDue runFtpAutoBackupIfDue
+             performFtpBackup armFtpAutoBackup ftpAutoBackupDue runFtpAutoBackupIfDue \
+             archiveMonthToFtp archiveClientToFtp
 
-STRUCTS   := ClientConfigSnapshot FtpSession FtpResult BackupFileEntry SensorRecord ClientMetadata HistorySettings
+STRUCTS   := ClientConfigSnapshot FtpSession FtpResult BackupFileEntry SensorRecord ClientMetadata HistorySettings \
+             AlarmLogEntry SensorHourlyHistory
 TABLES    := kBackupFiles
 # After the table, which it does not need: it calls ftpJobBegin() and ftpJobEnd().
 STRUCTS_AFTER := FtpJobScope
@@ -97,7 +104,8 @@ DEFINED := $(BUILD_DIR)/ftp_transfer_defines.inc
 BLOCKS  := $(BUILD_DIR)/ftp_transfer_blocks.inc
 LIFTED  := $(BUILD_DIR)/ftp_transfer_lifted.inc
 SRC     := $(SUITE_DIR)/ftp_transfer_test.cpp
-DEPS    := $(SRC) $(DEFINED) $(BLOCKS) $(LIFTED) $(SUITE_DIR)/stub/Arduino.h $(SUITE_DIR)/stub/FtpsErrors.h
+DEPS    := $(SRC) $(DEFINED) $(BLOCKS) $(LIFTED) $(SUITE_DIR)/stub/Arduino.h $(SUITE_DIR)/stub/FtpsErrors.h \
+           $(WARM_DIR)/WarmTierStore.h
 
 TEST_SAN := $(BUILD_DIR)/ftp_transfer_test_san
 TEST_O2  := $(BUILD_DIR)/ftp_transfer_test_o2

@@ -1314,6 +1314,15 @@ struct WarmMonthSummary {
   uint8_t cap, count;
 };
 
+// A month without a reading yet
+static inline void warmMonthSensorInit(WarmMonthSensor &sensor, const char *clientUid, uint8_t sensorIndex) {
+  warmCopyStr(sensor.clientUid, sizeof(sensor.clientUid), clientUid);
+  sensor.sensorIndex = sensorIndex;
+  sensor.minL = 999999.0f; sensor.maxL = -999999.0f;
+  sensor.sumL = 0.0f; sensor.sumV = 0.0f;
+  sensor.count = 0; sensor.voltCount = 0;
+}
+
 static inline bool warmMonthSummaryVisitor(JsonObjectConst de, const char *raw, size_t rawLen, void *ctx) {
   (void)raw;
   (void)rawLen;
@@ -1333,11 +1342,7 @@ static inline bool warmMonthSummaryVisitor(JsonObjectConst de, const char *raw, 
   }
   if (!ws && sum.count < sum.cap) {
     ws = &sum.sensors[sum.count++];
-    warmCopyStr(ws->clientUid, sizeof(ws->clientUid), wUid);
-    ws->sensorIndex = wIdx;
-    ws->minL = 999999.0f; ws->maxL = -999999.0f;
-    ws->sumL = 0.0f; ws->sumV = 0.0f;
-    ws->count = 0; ws->voltCount = 0;
+    warmMonthSensorInit(*ws, wUid, wIdx);
   }
   if (!ws) return true;
 
@@ -1347,6 +1352,22 @@ static inline bool warmMonthSummaryVisitor(JsonObjectConst de, const char *raw, 
   ws->count += dN;
   if (dVt > 0.0f) { ws->sumV += dVt * dN; ws->voltCount += dN; }
   return true;
+}
+
+// The better of two looks at one sensor's month: `month` was added up from the readings that the
+// hot tier still holds, `days` from the daily summaries. The days count when they have as many
+// readings or more, and `month` is then made of them (true). Either way the sensor is done with in
+// `days`: its count there is 0.
+static inline bool warmTakeMonthSensor(WarmMonthSummary &days, WarmMonthSensor &month) {
+  for (uint8_t w = 0; w < days.count; ++w) {
+    WarmMonthSensor &ws = days.sensors[w];
+    if (ws.sensorIndex != month.sensorIndex || strcmp(ws.clientUid, month.clientUid) != 0) continue;
+    const bool better = ws.count > 0 && ws.count >= month.count;
+    if (better) month = ws;
+    ws.count = 0;
+    return better;
+  }
+  return false;
 }
 
 // ============================================================================

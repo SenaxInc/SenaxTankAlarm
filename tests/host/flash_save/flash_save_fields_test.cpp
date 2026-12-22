@@ -302,7 +302,7 @@ static const SetTest kMetadataSetTests[] = {
 // comes back minutes off. The cast is for these alone: of any other field it would drop a
 // part of the value (and none of these may be read by a hash).
 static const char *const kRegistryInSeconds[] = {"lastUpdateEpoch", "readingEpoch"};
-static const char *const kMetadataInSeconds[] = {"locationEpoch"};
+static const char *const kMetadataInSeconds[] = {"locationEpoch", "signalEpoch", "vinVoltageEpoch"};
 
 // One saved file: its two functions, how both walk the records, and what this test knows
 // of its fields

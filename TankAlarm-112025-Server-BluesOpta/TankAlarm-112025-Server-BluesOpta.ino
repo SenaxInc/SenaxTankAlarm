@@ -938,7 +938,7 @@ static void sendUnloadEmail(const UnloadLogEntry &entry);
 #define MAX_HOURLY_HISTORY_PER_SENSOR 90   // ~90 snapshots per sensor (ring buffer). Warm tier on LittleFS extends to 3 months; cold tier on FTP extends further.
 #endif
 // NOTE: Ring buffer holds 90 snapshots per sensor in RAM. Older data lives in
-// the warm tier (LittleFS daily summaries, 3 months) and cold tier (FTP
+// the warm tier (LittleFS daily summaries, this month and the 3 before) and cold tier (FTP
 // monthly archives, unlimited). Combined tiers provide long-term retention.
 
 #ifndef MAX_HISTORY_SENSORS
@@ -6622,7 +6622,7 @@ static bool writeConfigFile(const ServerConfig &cfg) {
   doc["viewerNetGateway"] = cfg.viewerNetGateway;
   doc["viewerNetSubnet"] = cfg.viewerNetSubnet;
   doc["viewerNetDns"] = cfg.viewerNetDns;
-  doc["viewerNetRev"] = cfg.viewerNetRev;
+  doc["viewerNetRev"] = (uint32_t)cfg.viewerNetRev;
   doc["updatePolicy"] = cfg.updatePolicy;
   doc["checkClientVersionAlerts"] = cfg.checkClientVersionAlerts;
   doc["checkViewerVersionAlerts"] = cfg.checkViewerVersionAlerts;
@@ -10246,67 +10246,20 @@ static bool archiveMonthToFtp(uint16_t year, uint8_t month) {
   JsonDocument doc;
   doc["year"] = year;
   doc["month"] = month;
-  doc["generated"] = gLastSyncedEpoch > 0.0 ? gLastSyncedEpoch : 0.0;
+  doc["generated"] = (uint32_t)currentEpoch();
   
   JsonArray sensorsArray = doc["sensorSummaries"].to<JsonArray>();
   uint8_t sensorsWithData = 0;
-  
-  // For each sensor, compute monthly summary from hourly data filtered by month
-  for (uint8_t i = 0; i < gSensorHistoryCount; i++) {
-    SensorHourlyHistory &hist = gSensorHistory[i];
-    if (hist.snapshotCount == 0) continue;
-    
-    // Calculate summary stats — only for snapshots within the target month
-    float minLevel = 999999.0f;
-    float maxLevel = -999999.0f;
-    float sumLevel = 0.0f;
-    float sumVoltage = 0.0f;
-    uint16_t count = 0;
-    uint16_t voltageCount = 0;
-    
-    for (uint16_t j = 0; j < hist.snapshotCount; j++) {
-      uint16_t idx = (hist.writeIndex - hist.snapshotCount + j + MAX_HOURLY_HISTORY_PER_SENSOR) % MAX_HOURLY_HISTORY_PER_SENSOR;
-      TelemetrySnapshot &snap = hist.snapshots[idx];
-      
-      // Filter: only include snapshots from the target month
-      if (snap.timestamp < monthStartEpoch || snap.timestamp >= monthEndEpoch) continue;
-      
-      if (snap.level < minLevel) minLevel = snap.level;
-      if (snap.level > maxLevel) maxLevel = snap.level;
-      sumLevel += snap.level;
-      count++;
-      
-      if (snap.voltage > 0) {
-        sumVoltage += snap.voltage;
-        voltageCount++;
-      }
-    }
-    
-    // Only emit sensor entry if it had data in the target month
-    if (count == 0) continue;
-    
-    JsonObject sensorObj = sensorsArray.add<JsonObject>();
-    sensorObj["clientUid"] = hist.clientUid;
-    sensorObj["site"] = hist.siteName;
-    sensorObj["sensorIndex"] = hist.sensorIndex;
-    sensorObj["heightInches"] = hist.heightInches;
-    sensorObj["minLevel"] = roundTo(minLevel, 1);
-    sensorObj["maxLevel"] = roundTo(maxLevel, 1);
-    sensorObj["avgLevel"] = roundTo(sumLevel / count, 1);
-    sensorObj["avgVoltage"] = voltageCount > 0 ? roundTo(sumVoltage / voltageCount, 2) : 0.0f;
-    sensorObj["readings"] = count;
-    sensorsWithData++;
-  }
-  
-  // If hot tier had no data, try warm tier daily summaries for this month
-  if (sensorsWithData == 0) {
-    // Aggregate daily summaries per sensor into monthly summaries, streamed row
-    // by row (S-D03: warmMonthSummaryVisitor in WarmTierStore.h; used only if
-    // the whole month read cleanly)
-    WarmMonthSensor warmed[MAX_HISTORY_SENSORS];
-    WarmMonthSummary warmSummary = {warmed, MAX_HISTORY_SENSORS, 0};
-    const WarmStatus warmStatus = warmScanMonth(year, month, warmMonthSummaryVisitor, &warmSummary, nullptr);
-    if (warmStatus != WARM_OK && warmStatus != WARM_ABSENT) {
+
+  // The month's daily summaries (warm tier), added up per sensor and streamed row by row (S-D03:
+  // warmMonthSummaryVisitor in WarmTierStore.h). Only of a month that read cleanly: a part of a
+  // month is not the month.
+  WarmMonthSensor warmed[MAX_HISTORY_SENSORS];
+  WarmMonthSummary days = {warmed, MAX_HISTORY_SENSORS, 0};
+  const WarmStatus warmStatus = warmScanMonth(year, month, warmMonthSummaryVisitor, &days, nullptr);
+  if (warmStatus != WARM_OK) {
+    days.count = 0;
+    if (warmStatus != WARM_ABSENT) {
       Serial.print(F("FTP archive: warm summary "));
       Serial.print(year);
       Serial.print(month < 10 ? F("0") : F(""));
@@ -10315,22 +10268,61 @@ static bool archiveMonthToFtp(uint16_t year, uint8_t month) {
       Serial.print(warmStatusName(warmStatus));
       Serial.println(F(")"));
     }
-    if (warmStatus == WARM_OK) {
-      const uint8_t warmCount = warmSummary.count;
-      for (uint8_t w = 0; w < warmCount; ++w) {
-        WarmMonthSensor &ws = warmed[w];
-        if (ws.count == 0) continue;
-        JsonObject sensorObj = sensorsArray.add<JsonObject>();
-        sensorObj["clientUid"] = ws.clientUid;
-        sensorObj["sensorIndex"] = ws.sensorIndex;
-        sensorObj["minLevel"] = roundTo(ws.minL, 1);
-        sensorObj["maxLevel"] = roundTo(ws.maxL, 1);
-        sensorObj["avgLevel"] = roundTo(ws.sumL / ws.count, 1);
-        sensorObj["avgVoltage"] = ws.voltCount > 0 ? roundTo(ws.sumV / ws.voltCount, 2) : 0.0f;
-        sensorObj["readings"] = ws.count;
-        sensorObj["dataSource"] = "warm";
-        sensorsWithData++;
+  }
+
+  auto addSummary = [&](const WarmMonthSensor &sum, const SensorHourlyHistory *hist, bool fromDays) {
+    JsonObject sensorObj = sensorsArray.add<JsonObject>();
+    // As a pointer, so that the text is copied: ArduinoJson takes an array of const characters for
+    // a literal and keeps its address, and `sum` is gone by the time the document is written out.
+    sensorObj["clientUid"] = (const char *)sum.clientUid;
+    if (hist) sensorObj["site"] = hist->siteName;
+    sensorObj["sensorIndex"] = sum.sensorIndex;
+    if (hist) sensorObj["heightInches"] = hist->heightInches;
+    sensorObj["minLevel"] = roundTo(sum.minL, 1);
+    sensorObj["maxLevel"] = roundTo(sum.maxL, 1);
+    sensorObj["avgLevel"] = roundTo(sum.sumL / sum.count, 1);
+    sensorObj["avgVoltage"] = sum.voltCount > 0 ? roundTo(sum.sumV / sum.voltCount, 2) : 0.0f;
+    sensorObj["readings"] = sum.count;
+    if (fromDays) sensorObj["dataSource"] = "warm";
+    sensorsWithData++;
+  };
+
+  // The sensors of the hot tier. It keeps the last MAX_HOURLY_HISTORY_PER_SENSOR readings of
+  // each, which are a few days of one that reports every hour: its month is then taken from the
+  // daily summaries (warmTakeMonthSensor()).
+  for (uint8_t i = 0; i < gSensorHistoryCount; i++) {
+    const SensorHourlyHistory &hist = gSensorHistory[i];
+    WarmMonthSensor sum;
+    warmMonthSensorInit(sum, hist.clientUid, hist.sensorIndex);
+    for (uint16_t j = 0; j < hist.snapshotCount; j++) {
+      uint16_t idx = (hist.writeIndex - hist.snapshotCount + j + MAX_HOURLY_HISTORY_PER_SENSOR) % MAX_HOURLY_HISTORY_PER_SENSOR;
+      const TelemetrySnapshot &snap = hist.snapshots[idx];
+      
+      // Filter: only include snapshots from the target month
+      if (snap.timestamp < monthStartEpoch || snap.timestamp >= monthEndEpoch) continue;
+      
+      if (snap.level < sum.minL) sum.minL = snap.level;
+      if (snap.level > sum.maxL) sum.maxL = snap.level;
+      sum.sumL += snap.level;
+      sum.count++;
+      
+      if (snap.voltage > 0) {
+        sum.sumV += snap.voltage;
+        sum.voltCount++;
       }
+    }
+    
+    const bool fromDays = warmTakeMonthSensor(days, sum);
+    // Only emit sensor entry if it had data in the target month
+    if (sum.count > 0) {
+      addSummary(sum, &hist, fromDays);
+    }
+  }
+  
+  // Those that only the daily summaries know of: no longer in the hot tier
+  for (uint8_t w = 0; w < days.count; ++w) {
+    if (days.sensors[w].count > 0) {
+      addSummary(days.sensors[w], nullptr, true);
     }
   }
 
@@ -10353,7 +10345,7 @@ static bool archiveMonthToFtp(uint16_t year, uint8_t month) {
     if (alarmLog[idx].timestamp < monthStartEpoch || alarmLog[idx].timestamp >= monthEndEpoch) continue;
     
     JsonObject alarmObj = alarmsArray.add<JsonObject>();
-    alarmObj["timestamp"] = alarmLog[idx].timestamp;
+    alarmObj["timestamp"] = (uint32_t)alarmLog[idx].timestamp;
     alarmObj["site"] = alarmLog[idx].siteName;
     alarmObj["clientUid"] = alarmLog[idx].clientUid;
     alarmObj["sensorIndex"] = alarmLog[idx].sensorIndex;
@@ -10361,7 +10353,7 @@ static bool archiveMonthToFtp(uint16_t year, uint8_t month) {
     alarmObj["type"] = alarmLog[idx].isHigh ? "HIGH" : "LOW";
     alarmObj["cleared"] = alarmLog[idx].cleared;
     if (alarmLog[idx].cleared) {
-      alarmObj["clearedAt"] = alarmLog[idx].clearedTimestamp;
+      alarmObj["clearedAt"] = (uint32_t)alarmLog[idx].clearedTimestamp;
     }
   }
   
@@ -10431,7 +10423,7 @@ static bool archiveMonthToFtp(uint16_t year, uint8_t month) {
     return false;
   }
   
-  gHistorySettings.lastFtpSyncEpoch = gLastSyncedEpoch > 0.0 ? gLastSyncedEpoch : 0.0;
+  gHistorySettings.lastFtpSyncEpoch = floor(currentEpoch());
   saveHistorySettings();
   
   Serial.print(F("Archived month to FTP: "));
@@ -13189,7 +13181,7 @@ static void addClientMetadataFields(JsonObject clientObj, const ClientMetadata *
     double vAge = (vNow > 0.0) ? (vNow - meta->vinVoltageEpoch) : 0.0;
     if (vAge >= 0.0 && vAge < 172800.0) {  // 48 hours
       clientObj["v"] = meta->vinVoltage;
-      clientObj["ve"] = meta->vinVoltageEpoch;
+      clientObj["ve"] = (uint32_t)meta->vinVoltageEpoch;  // whole seconds: addEpochSeconds()
     }
   }
   // Add firmware version from client metadata
@@ -13210,7 +13202,7 @@ static void addClientMetadataFields(JsonObject clientObj, const ClientMetadata *
   // Dashboard treats the request as fulfilled once the next telemetry note
   // arrives (rec.lastUpdate > meta->updateRequestedEpoch).
   if (meta && meta->updateRequestedEpoch > 0.0) {
-    clientObj["ureq"] = meta->updateRequestedEpoch;
+    clientObj["ureq"] = (uint32_t)meta->updateRequestedEpoch;
   }
   // Add cellular signal strength from client metadata
   if (meta && meta->signalBars >= 0) {
@@ -13220,7 +13212,7 @@ static void addClientMetadataFields(JsonObject clientObj, const ClientMetadata *
     if (meta->signalRsrp != 0) sigObj["rsrp"] = meta->signalRsrp;
     if (meta->signalRsrq != 0) sigObj["rsrq"] = meta->signalRsrq;
     if (meta->signalRat[0] != '\0') sigObj["rat"] = meta->signalRat;
-    sigObj["epoch"] = meta->signalEpoch;
+    sigObj["epoch"] = (uint32_t)meta->signalEpoch;
   }
   // Fix 14 (v2.0.53): Solar/RS-485 telemetry mirror. Emitted whenever any solar
   // field has been seen since server boot. Dashboard renders a status indicator
@@ -13237,7 +13229,7 @@ static void addClientMetadataFields(JsonObject clientObj, const ClientMetadata *
     if (meta->solarLastResMs > 0)       solObj["resMs"]   = meta->solarLastResMs;
     if (meta->solarLastMaddr > 0)       solObj["maddr"]   = meta->solarLastMaddr;
     if (meta->solarLastOkAgoS > 0)      solObj["lastOkS"] = meta->solarLastOkAgoS;
-    solObj["epoch"]   = meta->solarTelemetryEpoch;
+    solObj["epoch"]   = (uint32_t)meta->solarTelemetryEpoch;
   }
 }
 
@@ -13376,8 +13368,10 @@ static void sendClientDataJson(EthernetClient &client, const String &query) {
   }
 
   doc["si"] = gServerUid;
-  doc["nde"] = gNextDailyEmailEpoch;
-  doc["lse"] = gLastSyncedEpoch;
+  // Whole seconds (addEpochSeconds()): the daily email's time is one that a double writes minutes
+  // off whenever it falls on 0:00, 8:00 or 16:00 UTC
+  doc["nde"] = (uint32_t)gNextDailyEmailEpoch;
+  doc["lse"] = (uint32_t)gLastSyncedEpoch;
   // Force RAM copies so fwv/fwb always serialize, even if the macros are PROGMEM literals.
   doc["fwv"] = String((const char*)FIRMWARE_VERSION);
   doc["fwb"] = String((const char*)FIRMWARE_BUILD_DATE);
@@ -13389,7 +13383,7 @@ static void sendClientDataJson(EthernetClient &client, const String &query) {
   float bestVoltage = (gInputVoltage > 0.5f) ? gInputVoltage : gNotecardVoltage;
   if (bestVoltage > 0.0f) {
     doc["sv"] = bestVoltage;
-    doc["sve"] = gVoltageEpoch;
+    doc["sve"] = (uint32_t)gVoltageEpoch;
   }
   if (gNotecardVoltage > 0.0f) {
     doc["ncv"] = gNotecardVoltage;
@@ -13557,7 +13551,7 @@ static void sendClientDataJson(EthernetClient &client, const String &query) {
     sensorObj["a"] = rec.alarmActive;
     sensorObj["at"] = rec.alarmType;
     if (rec.reminderSnoozeEpoch > 0.0) {
-      sensorObj["sz"] = rec.reminderSnoozeEpoch;
+      sensorObj["sz"] = (uint32_t)rec.reminderSnoozeEpoch;
     }
     sensorObj["u"] = (uint32_t)rec.lastUpdateEpoch;
 
@@ -13634,7 +13628,7 @@ static void sendClientDataJson(EthernetClient &client, const String &query) {
       cfgEntry["cv"] = snap.configVersion;
     }
     if (snap.lastAckEpoch > 0.0) {
-      cfgEntry["ae"] = snap.lastAckEpoch;
+      cfgEntry["ae"] = (uint32_t)snap.lastAckEpoch;
       cfgEntry["as"] = snap.lastAckStatus;
     }
   }
@@ -20450,7 +20444,7 @@ static void publishViewerSummary() {
     if (gConfig.viewerNetGateway[0]) net["gw"] = gConfig.viewerNetGateway;
     if (gConfig.viewerNetSubnet[0]) net["sn"] = gConfig.viewerNetSubnet;
     if (gConfig.viewerNetDns[0]) net["dns"] = gConfig.viewerNetDns;
-    net["rev"] = gConfig.viewerNetRev;
+    net["rev"] = (uint32_t)gConfig.viewerNetRev;
   }
 
   // v2.2.0: echo the viewer-managed contacts (category "viewer") back to the viewer so
@@ -21081,7 +21075,13 @@ static float resolveLevel(const char *clientUid, uint8_t sensorIndex,
 static void saveSensorRegistry() {
 #ifdef FILESYSTEM_AVAILABLE
   #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
-    if (!mbedFS || gSensorRecordCount == 0) {
+    if (!mbedFS) {
+      return;
+    }
+    // Without a record there is something to save only when the file is the one that memory was
+    // read from, or the last save: its records have been removed since. Left in the file they came
+    // back at the next start.
+    if (gSensorRecordCount == 0 && gStored[STORE_REGISTRY] != TANKALARM_STORED_READ) {
       return;
     }
     
@@ -21271,7 +21271,11 @@ static void loadSensorRegistry() {
 static void saveClientMetadataCache() {
 #ifdef FILESYSTEM_AVAILABLE
   #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
-    if (!mbedFS || gClientMetadataCount == 0) {
+    if (!mbedFS) {
+      return;
+    }
+    // As for the registry: no entry is left, and those that the file has were removed.
+    if (gClientMetadataCount == 0 && gStored[STORE_METADATA] != TANKALARM_STORED_READ) {
       return;
     }
     
@@ -21287,7 +21291,7 @@ static void saveClientMetadataCache() {
       obj["c"] = meta.clientUid;
       if (meta.vinVoltage > 0.0f) {
         obj["v"] = meta.vinVoltage;
-        obj["ve"] = meta.vinVoltageEpoch;
+        obj["ve"] = (uint32_t)meta.vinVoltageEpoch;  // integer epoch (see "u")
       }
       if (meta.latitude != 0.0f || meta.longitude != 0.0f) {
         obj["lat"] = meta.latitude;
@@ -21317,7 +21321,7 @@ static void saveClientMetadataCache() {
         obj["sp"] = meta.signalRsrp;
         obj["sq"] = meta.signalRsrq;
         if (meta.signalRat[0] != '\0') obj["sn"] = meta.signalRat;
-        obj["se"] = meta.signalEpoch;
+        obj["se"] = (uint32_t)meta.signalEpoch;  // integer epoch (see "u")
       }
       if (meta.lastSystemAlarmType[0] != '\0') {
         obj["sa"] = meta.lastSystemAlarmType;
@@ -21506,7 +21510,8 @@ static void checkStaleClients() {
 
     // --- Phase 1: Analyze per-sensor freshness for this client ---
     double latestUpdate = 0.0;
-    const char *siteName = "";
+    // A copy: the pruning below moves the records, and the text would be another site's then
+    char siteName[sizeof(gSensorRecords[0].site)] = "";
     uint8_t totalSensors = 0;
     uint8_t staleSensors = 0;  // Stale beyond ORPHAN threshold (72h)
 
@@ -21515,7 +21520,7 @@ static void checkStaleClients() {
         totalSensors++;
         if (gSensorRecords[t].lastUpdateEpoch > latestUpdate) {
           latestUpdate = gSensorRecords[t].lastUpdateEpoch;
-          siteName = gSensorRecords[t].site;
+          strlcpy(siteName, gSensorRecords[t].site, sizeof(siteName));
         }
         double age = (gSensorRecords[t].lastUpdateEpoch > 0.0)
                          ? (now - gSensorRecords[t].lastUpdateEpoch)
@@ -21860,11 +21865,21 @@ static bool appendArchiveManifestEntry(const char *clientUid, const char *site, 
 // in the folder of the server's backups (buildRemoteBaseDir()). Firmware up to v2.3.1 wrote the
 // server's UID with its ':', which a Windows FTP server refuses; the manifest has the whole path of
 // each archive, so those that were stored that way still open.
-// Returns true when the archive is on FTP and listed in the manifest. Removal
-// does not depend on it (a client can be removed with FTP off or failing).
+// Returns false when an archive that is due did not get to the FTP server and into the manifest: the
+// client's history goes with the client then. True when it did, and when none is due (above).
+// Removal does not depend on it (a client can be removed with FTP off or failing).
 
 static bool archiveClientToFtp(const char *clientUid) {
-  if (!gConfig.ftpEnabled) return false;
+  if (!gConfig.ftpEnabled) return true;
+
+  // One that fails is told on the Serial Monitor page too.
+  auto failed = [clientUid](const char *why) {
+    char note[160];
+    snprintf(note, sizeof(note), "Archive of client %s failed: %s", clientUid, why);
+    Serial.println(note);
+    addServerSerialLog(note, "error", "archive");
+    return false;
+  };
 
   // Gather all sensor records for this client
   double earliestSeen = 1e18;
@@ -21883,14 +21898,14 @@ static bool archiveClientToFtp(const char *clientUid) {
       latestUpdate = gSensorRecords[i].lastUpdateEpoch;
     }
   }
-  if (sensorCount == 0 || latestUpdate <= 0.0) return false;
+  if (sensorCount == 0 || latestUpdate <= 0.0) return true;
 
   // Only archive clients active for at least MIN_ARCHIVE_AGE_SECONDS
   double clientAge = latestUpdate - earliestSeen;
   if (clientAge < (double)MIN_ARCHIVE_AGE_SECONDS) {
     Serial.print(F("Skipping FTP archive (too new): "));
     Serial.println(clientUid);
-    return false;
+    return true;
   }
 
   // Build date strings for filename (YYYYMM format)
@@ -21898,10 +21913,8 @@ static bool archiveClientToFtp(const char *clientUid) {
   {
     time_t startT = (time_t)earliestSeen;
     time_t endT = (time_t)latestUpdate;
-    struct tm *tmStart = gmtime(&startT);
-    snprintf(startYM, sizeof(startYM), "%04d%02d", tmStart->tm_year + 1900, tmStart->tm_mon + 1);
-    struct tm *tmEnd = gmtime(&endT);
-    snprintf(endYM, sizeof(endYM), "%04d%02d", tmEnd->tm_year + 1900, tmEnd->tm_mon + 1);
+    strftime(startYM, sizeof(startYM), "%Y%m", gmtime(&startT));
+    strftime(endYM, sizeof(endYM), "%Y%m", gmtime(&endT));
   }
 
   // Extract short UID suffix for filename (last 8 chars of clientUid)
@@ -21919,7 +21932,7 @@ static bool archiveClientToFtp(const char *clientUid) {
     JsonDocument doc;
     doc["clientUid"] = clientUid;
     doc["site"] = siteName;
-    doc["archiveEpoch"] = currentEpoch();
+    doc["archiveEpoch"] = (uint32_t)currentEpoch();
 
     // Human-readable date range label: "Site (Mar 2025 - Mar 2026)"
     {
@@ -21934,8 +21947,8 @@ static bool archiveClientToFtp(const char *clientUid) {
                siteName, monthNames[sm], sy, monthNames[em], ey);
       doc["displayLabel"] = rangeLabel;
     }
-    doc["firstSeenEpoch"] = earliestSeen;
-    doc["lastUpdateEpoch"] = latestUpdate;
+    doc["firstSeenEpoch"] = (uint32_t)earliestSeen;
+    doc["lastUpdateEpoch"] = (uint32_t)latestUpdate;
 
     // Archive all sensor records
     JsonArray sensorsArr = doc["sensors"].to<JsonArray>();
@@ -21957,9 +21970,9 @@ static bool archiveClientToFtp(const char *clientUid) {
       // serialization time.
       if (rec.sensorMa > 0.0f) obj["lastSensorMa"] = roundTo(rec.sensorMa, 2);
       if (rec.sensorVoltage > 0.0f) obj["lastSensorVoltage"] = roundTo(rec.sensorVoltage, 3);
-      obj["lastUpdateEpoch"] = rec.lastUpdateEpoch;
+      obj["lastUpdateEpoch"] = (uint32_t)rec.lastUpdateEpoch;
       double fs = rec.firstSeenEpoch > 0.0 ? rec.firstSeenEpoch : rec.lastUpdateEpoch;
-      obj["firstSeenEpoch"] = fs;
+      obj["firstSeenEpoch"] = (uint32_t)fs;
     }
 
     // Archive hot-tier history snapshots for this client
@@ -21994,9 +22007,13 @@ static bool archiveClientToFtp(const char *clientUid) {
       if (meta->signalBars >= 0) metaObj["signalBars"] = meta->signalBars;
     }
 
-    // Serialize to string
+    // Serialize to string. As for the month's archive: a text that is not whole is not stored, it
+    // could not be read back.
     String jsonOut;
     serializeJson(doc, jsonOut);
+    if (doc.overflowed() || jsonOut.length() == 0 || jsonOut.length() != measureJson(doc)) {
+      return failed("no memory for its whole text");
+    }
 
     // Build sanitized site name for filename (replace spaces/special chars)
     char safeSite[24];
@@ -22031,9 +22048,7 @@ static bool archiveClientToFtp(const char *clientUid) {
     bool connected = useFtps ? ftpsConnectAndLogin(err, sizeof(err))
                              : ftpConnectAndLogin(session, err, sizeof(err));
     if (!connected) {
-      Serial.print(F("FTP archive client failed (login): "));
-      Serial.println(err);
-      return false;
+      return failed(err);
     }
 
     // Ensure {ftpPath}/{uid}/archived_clients/ exists, level by level (ftpMakeDirs()). The
@@ -22063,14 +22078,13 @@ static bool archiveClientToFtp(const char *clientUid) {
     }
 
     if (ok) {
-      char detail[128];
+      char detail[320];
       snprintf(detail, sizeof(detail), "Archived client %s to FTP: %s", clientUid, remotePath);
       Serial.println(detail);
       addServerSerialLog(detail, "info", "archive");
       logTransmission(clientUid, siteName, "archive", "sent", detail);
     } else {
-      Serial.print(F("FTP archive client failed (store): "));
-      Serial.println(err);
+      failed(err);
     }
   }
 
@@ -22193,7 +22207,7 @@ static void handleClientDeleteRequest(EthernetClient &client, const String &body
     return;
   }
   
-  archiveClientToFtp(clientUid);  // Archive to FTP before removal (if eligible)
+  const bool archived = archiveClientToFtp(clientUid);  // Archive to FTP before removal (if eligible)
   bool removedAny = removeClientData(clientUid);
 
   if (removedAny) {
@@ -22203,13 +22217,14 @@ static void handleClientDeleteRequest(EthernetClient &client, const String &body
     Serial.print(F("Client removed: "));
     Serial.println(clientUid);
     
-    // Force immediate persistence save
+    // Force immediate persistence save. One that fails leaves its flag up (a save that works
+    // lowers it: flashNoteRamImageSaved()), and loop() saves again.
     saveSensorRegistry();
     saveClientMetadataCache();
-    gSensorRegistryDirty = false;
-    gClientMetadataDirty = false;
     
-    respondStatus(client, 200, F("Client removed"));
+    // (The pages show this text, and in red when there is more to say than the first two words.)
+    respondStatus(client, 200, archived ? F("Client removed")
+                                        : F("Client removed. Its history was not archived to the FTP server: the Serial Monitor page says why"));
   } else {
     respondStatus(client, 404, F("Client not found"));
   }
@@ -22815,7 +22830,7 @@ static void sendHistoryJson(EthernetClient &client, const String &query) {
     AlarmLogEntry &entry = alarmLog[idx];
     
     JsonObject alarmObj = alarmsArray.add<JsonObject>();
-    alarmObj["timestamp"] = entry.timestamp;
+    alarmObj["timestamp"] = (uint32_t)entry.timestamp;
     alarmObj["site"] = strlen(entry.siteName) > 0 ? (const char*)entry.siteName : "Unknown";
     alarmObj["clientUid"] = entry.clientUid;
     alarmObj["sensorIndex"] = entry.sensorIndex;
@@ -22823,7 +22838,7 @@ static void sendHistoryJson(EthernetClient &client, const String &query) {
     alarmObj["level"] = entry.level;
     alarmObj["cleared"] = entry.cleared;
     if (entry.cleared) {
-      alarmObj["clearedAt"] = entry.clearedTimestamp;
+      alarmObj["clearedAt"] = (uint32_t)entry.clearedTimestamp;
     }
   }
   
@@ -22832,8 +22847,8 @@ static void sendHistoryJson(EthernetClient &client, const String &query) {
   settings["hotTierDays"] = gHistorySettings.hotTierRetentionDays;
   settings["warmTierMonths"] = gHistorySettings.warmTierRetentionMonths;
   settings["ftpArchiveEnabled"] = gHistorySettings.ftpArchiveEnabled && gConfig.ftpEnabled;
-  settings["lastFtpSync"] = gHistorySettings.lastFtpSyncEpoch;
-  settings["lastPrune"] = gHistorySettings.lastPruneEpoch;
+  settings["lastFtpSync"] = (uint32_t)gHistorySettings.lastFtpSyncEpoch;
+  settings["lastPrune"] = (uint32_t)gHistorySettings.lastPruneEpoch;
   settings["totalPruned"] = gHistorySettings.totalRecordsPruned;
   
   // Data source and tier availability metadata
@@ -23053,7 +23068,7 @@ static void handleHistoryCompare(EthernetClient &client, const String &query) {
   // Include archive availability info
   JsonObject archiveInfo = doc["archiveInfo"].to<JsonObject>();
   archiveInfo["ftpEnabled"] = gConfig.ftpEnabled && gHistorySettings.ftpArchiveEnabled;
-  archiveInfo["lastSync"] = gHistorySettings.lastFtpSyncEpoch;
+  archiveInfo["lastSync"] = (uint32_t)gHistorySettings.lastFtpSyncEpoch;
   archiveInfo["warmTierMonths"] = gHistorySettings.warmTierRetentionMonths;
   
   // Serialize and send
@@ -26403,7 +26418,6 @@ static void handleDebugSensors(EthernetClient &client, const String &method, con
     uint8_t removed = deduplicateSensorRecordsLinear();
     if (removed > 0) {
       saveSensorRegistry();
-      gSensorRegistryDirty = false;
     }
     String rsp = "{\"removed\":" + String(removed) + ",\"remaining\":" + String(gSensorRecordCount) + "}";
     respondJson(client, rsp);
