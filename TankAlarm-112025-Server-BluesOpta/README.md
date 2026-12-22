@@ -132,6 +132,7 @@ A new Server starts with the name "Tank Alarm Server", DHCP, texts for high and 
 - **Sensor faults** (`sensor-fault`, `sensor-stuck`) are shown on the dashboard only.
 - **System alarms** of a solar site (battery, charger, panel) go to all recipients, at most one in 5 minutes per Client.
 - **A Client that is silent for 49 hours** brings one text to the recipients of Server events. After 7 days it is marked for removal, which somebody has to approve on the **Client Console**.
+- **A Client that loses its power** (after v2.3.1): its Notecard says so itself, on a small capacitor. The Server waits 2 minutes, as the note of the return may be right behind, and sends one email to the contacts under **Admin Email Recipients** on the settings page, to nobody else, and no text. At most two in 3 hours per Client; then one that says how often the power went. It needs [Route #6](../Tutorials/Tutorials-112025/NOTEHUB_ROUTES_SETUP.md#step-8-create-route-6--powertoserverrelay-optional). What it owes is lost at a restart of the Server.
 - **The daily email** lists every sensor with its last level and the change over 24 hours, and lines about solar panels and batteries that need attention. Its time, time zone and recipients are on the **Contacts** page.
 
 ## FTP Backup and Restore
@@ -150,7 +151,7 @@ These parts are host-tested in `tests/host/ftp_transfer`.
 
 The devices do not talk to each other directly. Notehub routes copy each note: see the [Notehub Routes Setup Guide](../Tutorials/Tutorials-112025/NOTEHUB_ROUTES_SETUP.md).
 
-- **From the Clients:** `telemetry.qi`, `alarm.qi`, `daily.qi`, `unload.qi`, `config_ack.qi`, `relay_forward.qi`, `serial_log.qi`, `serial_ack.qi`, `location_response.qi`. The Server asks its Notecard for new notes every 5 seconds.
+- **From the Clients:** `telemetry.qi`, `alarm.qi`, `daily.qi`, `unload.qi`, `config_ack.qi`, `relay_forward.qi`, `serial_log.qi`, `serial_ack.qi`, `location_response.qi`, and `power.qi`, which the Client's Notecard writes itself (Route #6). The Server asks its Notecard for new notes every 5 seconds.
 - **To the Clients:** everything goes out as `command.qo`, with `_target` (the Client's device UID) and `_type` (`config`, `relay`, `serial_request`, `location_request`, `telemetry_request`, `sync_request`) in the body. Route #2 turns it into the right file on that Client.
 - **To the Viewer:** `viewer_summary.qo`, every 6 hours. Contact changes and update requests come back from it as `viewer_contacts.qi` and `viewer_request.qi`.
 - **Texts and emails:** `sms.qo` with `message` and `to`; `email.qo`. Replies come back as `sms_inbound.qi` and `email_inbound.qi`.

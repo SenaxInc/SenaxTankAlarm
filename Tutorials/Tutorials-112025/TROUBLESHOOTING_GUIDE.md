@@ -70,7 +70,8 @@ After 49 hours without a word the Server marks a Client as stale and sends one t
    - *Some time ago:* power, antenna or coverage. Go on with 2.
    - *Just now:* the fault is behind it. Look at Route #1 and at the Server.
 2. **Was the battery going down?** Look at the last `VIN` on its card and at its panel badge on the site page. At 11.5V the Client stops measuring, and near that voltage a SunSaver switches its LOAD output off. It comes back by itself when the battery recovers.
-3. **At the site:** measure the 12-24V at the Client's terminals, look at both antennas and their plugs, and press **RESET**. A Client reports right after its start.
+3. **Did its supply go?** With firmware after v2.3.1 the Client's modem says so. In Notehub, look for an event `_health.qo` of the Client with `{usb-disabled}` in its text. With [Route #6](NOTEHUB_ROUTES_SETUP.md#step-8-create-route-6--powertoserverrelay-optional) the Server sends an email, and the **Transmission Log** has an entry `power`.
+4. **At the site:** measure the 12-24V at the Client's terminals, look at both antennas and their plugs, and press **RESET**. A Client reports right after its start.
 
 ---
 
@@ -90,6 +91,7 @@ The Client goes on measuring meanwhile. It keeps its messages and sends them lat
 
 - Both cellular antennas must be connected, and outside of a metal enclosure.
 - Try the Client in another place, or a better antenna. The Notecard shows 0 to 4 bars. With one bar or none, messages arrive late.
+- Firmware after v2.3.1 also does something about it itself: after 3 hours without contact (longer on a low battery) the Client asks the Notecard to connect, and after 24 hours it restarts it. When it is over, the **Transmission Log** has an entry `out_of_contact` with the hours and, in braces, the Notecard's own words for the reason.
 - The SIM and its data are built into the Notecard. There is no card to insert and no carrier setting (APN) to enter.
 - Blues keeps [its own checklist](https://dev.blues.io/support/troubleshooting-notecard/).
 
@@ -225,6 +227,9 @@ The Client's most common messages are in the [Client Installation Guide](CLIENT_
 | `Sensor failure detected for monitor ...` | Five readings in a row failed. See [Section 6](#6-readings-are-wrong) |
 | `Stuck sensor detected for monitor ...` | See **"Sensor stuck"** there |
 | `WARNING: hub.set failed: ...` | The Notecard refused its settings. The text behind it says why |
+| `Notehub not reached for 3 h: asking for a sync ...` | The Notecard answers, but has no contact with Notehub: [Section 4](#4-notecard-and-cellular-connection) |
+| `Notehub not reached for 24 h: restarting the Notecard` | The same, for a day |
+| `WARNING: the Notecard's power-loss alert was not set (card.voltage)` | The Notecard was busy. The Client sets it again at its next start |
 | `Saved configuration could not be read: running on defaults, which are not saved` | The flash did not answer. The saved configuration is still there: press RESET. If the message comes back, send the configuration again from the Server |
 | `Failed to write config` | The flash did not take the new configuration. The Client works with it until the next restart. If it happens again, the flash is failing |
 | `Config ACK failed — keeping config.qi for retry` | The Notecard was busy. The Client confirms the configuration later |

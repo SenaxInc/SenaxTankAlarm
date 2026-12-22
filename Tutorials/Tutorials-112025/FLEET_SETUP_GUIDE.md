@@ -18,7 +18,7 @@ Server  --viewer_summary.qo-->  Notehub  --Route 3-->  Viewer
 
 A **fleet** is a group of devices in Notehub. The routes use fleets to tell which device a note came from, and firmware updates use them to choose devices.
 
-You need three fleets and up to five routes, set up once. The [Notehub Routes Setup Guide](NOTEHUB_ROUTES_SETUP.md) goes through them.
+You need three fleets and up to six routes, set up once. The [Notehub Routes Setup Guide](NOTEHUB_ROUTES_SETUP.md) goes through them.
 
 | Fleet | Devices |
 |-------|---------|

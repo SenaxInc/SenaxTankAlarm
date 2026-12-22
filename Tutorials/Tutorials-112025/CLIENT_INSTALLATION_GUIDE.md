@@ -150,6 +150,8 @@ Press **+ Add Sensor**. A Client takes up to 8.
 | **Reports a sensor fault** | Below 3.6mA or above 21mA, or after 5 failed readings. Faults are shown on the dashboard. They send no text or email |
 | **Sends a report** | At its start, after a new configuration, on an alarm, on *Report on Change*, when you press **Update** on the dashboard, and once a day |
 | **Keeps notes when offline** | They wait in the Notecard and on the Client's flash, and go out when the connection is back |
+| **Tells of a power loss** | Its modem sends a last note when the 12V supply goes, on a small capacitor, and another when the supply is back. The Server makes an email of it once [Route #6](NOTEHUB_ROUTES_SETUP.md#step-8-create-route-6--powertoserverrelay-optional) is set up. Firmware after v2.3.1 |
+| **Frees a stuck modem** | After 3 hours without contact with Notehub (longer on a low battery) it asks the modem to connect, and after 24 hours it restarts the modem. Firmware after v2.3.1 |
 | **Looks for firmware** | Every 10 minutes on grid power, every hour on solar. See the [Firmware Update Guide](FIRMWARE_UPDATE_GUIDE.md) |
 | **Restarts itself** | If the program hangs for 30 seconds (watchdog) |
 
@@ -195,7 +197,7 @@ Work near fuel tanks follows the rules for hazardous areas. Neither the Opta nor
 
 1. Switch on and wait for the Client's report on the dashboard (use a phone or call the office).
 2. Compare the level with a dipstick. Enter the measurement on the **Calibration** page if they differ.
-3. Look at the signal bars on the dashboard. With one bar or none, move the antennas before you leave.
+3. In Notehub, open the Client under **Devices** and look at **Signal Strength (Bars)**. With one bar or none, move the antennas before you leave. The dashboard is no help here: it shows a weak signal only, and only after the next daily report.
 4. On a solar site, check the battery voltage and the panel's data on the dashboard after the first sunny hour.
 5. Write down the tank, the sensor's serial number and range, the mount height and the device UID.
 

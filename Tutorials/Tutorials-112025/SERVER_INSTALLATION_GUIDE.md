@@ -99,6 +99,7 @@ Only one login is valid at a time. When you log in on a second computer, the fir
 | **Server Configuration** | The Server's name and the Client fleet's name, used in emails and on the pages |
 | **Blues Notehub** | The **Product UID**. The field *GitHub Route Alias* is for the check for new releases, which does not work in v2.3.1: leave it empty |
 | **Server Event SMS Recipients** | Who gets a text when the *Server* has a problem: power back after an outage, a Client that went silent, an update that failed. If the list is empty, these texts go to everyone who gets alarm texts |
+| **Admin Email Recipients** | Firmware after v2.3.1. Who gets an email when a *Client* loses its 12V supply, and when it has it back. With nobody ticked, no email goes out. It needs [Route #6](NOTEHUB_ROUTES_SETUP.md#step-8-create-route-6--powertoserverrelay-optional) |
 | **Send Test SMS / Send Test Email** | Sends one to the recipients, to check the routes |
 | **Security** | Change the PIN |
 | **FTP Backup & Restore** | See [Backup](#8-backup) |
@@ -126,6 +127,8 @@ The layout of the daily email is set in the **Daily Report Editor**.
 |---|---|---|---|
 | **Text** | #4 | Twilio | **SMS Setup Guide** on the settings page, and [the routes guide](NOTEHUB_ROUTES_SETUP.md#step-6-create-route-4--sms-alerts-optional) |
 | **Email** | #5 | SendGrid, or a Google Workspace account | **Email Setup Guide** on the settings page, and [the routes guide](NOTEHUB_ROUTES_SETUP.md#step-7-create-route-5--email-reports--alerts-optional) |
+
+**A Client that loses its power** says so itself: its modem has a small backup capacitor, and sends a last note. Two things make an email of it, in firmware after v2.3.1: the route #6 ([Step 8 of the routes guide](NOTEHUB_ROUTES_SETUP.md#step-8-create-route-6--powertoserverrelay-optional)), and a contact ticked under **Admin Email Recipients** in the settings. Texts do not go out for it.
 
 **Limits that protect you from a flood of texts:** at most 2 per sensor and hour, at least 5 minutes apart. An alarm that goes on is repeated every 6 hours until it ends or you press **Snooze Reminders** on the dashboard. Sensor faults show on the dashboard and send neither a text nor an email.
 

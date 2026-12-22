@@ -7,7 +7,7 @@ Welcome! In this tutorial you'll set up the **Notehub Routes** that allow your T
 ### What You'll Learn
 
 - How Blues Notecard notefile routing works
-- How to create the 5 Notehub Routes that power TankAlarm
+- How to create the 6 Notehub Routes that power TankAlarm
 - How to verify each route is working
 - How to troubleshoot common issues
 
@@ -63,7 +63,7 @@ This is the "Route Relay" pattern — and it's the foundation of TankAlarm's com
 
 ## Architecture Overview
 
-TankAlarm uses **5 routes** total:
+TankAlarm uses **6 routes** total. Every system needs #1 and #2, and one with a viewer #3. The others are optional:
 
 | # | Route Name | Purpose | Trigger | Target |
 |---|-----------|---------|---------|--------|
@@ -72,6 +72,7 @@ TankAlarm uses **5 routes** total:
 | 3 | **ServerToViewerRelay** | Delivers viewer summary to viewer devices | `viewer_summary.qo` from server | Viewer device `.qi` inbox |
 | 4 | **SMSRoute** | Sends SMS alerts | `sms.qo` from server device (one note per recipient) | Twilio, To = `[.body.to]` |
 | 5 | **EmailRoute** | Sends email reports & alerts | `email.qo` from server device | General HTTP → email API (SendGrid) or Google Workspace Apps Script |
+| 6 | **PowerToServerRelay** | Tells the server when a client loses its power, for an email to the admin | `_health.qo` of the clients | Server device `power.qi` |
 
 ### Notefile Flow Diagram
 
@@ -86,6 +87,7 @@ serial_log.qo ──> Route #1 ──>  serial_log.qi ──> note.get
 serial_ack.qo ──> Route #1 ──>  serial_ack.qi ──> note.get
 config_ack.qo ──> Route #1 ──>  config_ack.qi ──> note.get
 location_response.qo ─> #1 ──>  location_response.qi ──> note.get
+_health.qo    ──> Route #6 ──>  power.qi      ──> note.get   (written by the client's Notecard itself)
 relay_forward.qo ──> #1 ──────> relay_forward.qi ──> handleRelayForward()
                                                         │
                                                         ▼
@@ -140,7 +142,7 @@ This way every relay command passes through the server, which writes it to its l
 
 ## Step 1: Create a Personal Access Token
 
-Routes #1, #2, and #3 use the Notehub Device API to add notes to specific devices. This requires authentication via a **Personal Access Token (PAT)**.
+Routes #1, #2, #3 and #6 use the Notehub Device API to add notes to specific devices. This requires authentication via a **Personal Access Token (PAT)**.
 
 1. Log in to [notehub.io](https://notehub.io)
 2. Click your **profile icon** (top right) → **API Access**
@@ -233,9 +235,9 @@ This passes the entire event body through to the server's `.qi` notefile.
 
 ### 3e. Timeout and Retry Settings
 
-Before saving, configure these two settings (they apply to **all 5 TankAlarm routes**):
+Before saving, configure these two settings (they apply to **all TankAlarm routes**):
 
-- **Timeout:** Leave at the default (30 seconds). Routes #1–3 target `api.notefile.net` (Blues' own infrastructure) and respond in under a second. Routes #4–5 (Twilio/SMTP) are equally fast under normal conditions; the Route #5 Apps Script bridge can take longer (see Step 7, Option B).
+- **Timeout:** Leave at the default (30 seconds). Routes #1–3 and #6 target `api.notefile.net` (Blues' own infrastructure) and respond in under a second. Routes #4–5 (Twilio/SMTP) are equally fast under normal conditions; the Route #5 Apps Script bridge can take longer (see Step 7, Option B).
 - **Automatic reroute on failure:** **Enable this** (check the box). If a route fails transiently (e.g., a brief 5XX from the server), Notehub will retry at 30-second, 1-minute, and 5-minute intervals (3 retries max). This prevents lost telemetry, dropped config pushes, or missed alarm SMS due to momentary glitches. The retry overhead is negligible at TankAlarm's event volume. A call that timed out may still have completed at the endpoint, so its retry repeats it; the Route #5 Apps Script bridge skips such a repeat once the email is sent (Step 7, Option B, "Retries and duplicates").
 
 > **Note:** Automatic reroute only helps with transient failures (5XX, timeouts). It will **not** fix 4XX errors (bad API token, wrong device UID, malformed JSON) — those indicate a configuration problem. If you see 401 or 404 in Route Logs, fix the route settings rather than relying on retries.
@@ -642,6 +644,7 @@ parses the note `body`, handles both body shapes above (alarm `message` vs daily
 - **Daily report** recipients: Contacts page → daily report list (or the settings page).
 - **Alarm/unload emails**: per-contact **Email alerts** checkbox on the /contacts page.
   Contacts with alarm associations only receive their selected alarms.
+- **Emails about a client's power** (Route #6): **Admin Email Recipients** on the settings page.
 - Use the **Send Test Email** button on the server settings page (`POST /api/email/test`)
   to verify the route end-to-end without waiting for a real alarm.
 - **Opt-outs (v2.2.4+):** addresses on the /contacts **Email Opt-Out List** receive no
@@ -649,6 +652,69 @@ parses the note `body`, handles both body shapes above (alarm `message` vs daily
   STOP if you wire the optional Apps Script reply-forwarder documented on the server's
   `/email-setup` page (forwards replies into `email_inbound.qi` via the Notehub API — no
   new route needed).
+
+---
+
+## Step 8: Create Route #6 — PowerToServerRelay (Optional)
+
+When the 12 V supply of a client goes, its Notecard goes on for a short time on the capacitor of the
+Blues expansion. In that time it writes a note of its own into `_health.qo` and sends it, and another
+one when the supply is back. This route brings those notes to the server. The server sends an email to
+the contacts ticked under **Server Settings → Admin Email Recipients**, and to nobody else.
+
+You need Route #5 for the email, and firmware newer than v2.3.1 on the client and on the server.
+
+### 8a. Create the Route
+
+1. Click **Routes** → **Create Route** → **General HTTP/HTTPS Request/Response**
+
+| Setting | Value |
+|---------|-------|
+| **Route Name** | `PowerToServerRelay` |
+| **URL** | `https://api.notefile.net/v1/projects/YOUR_PROJECT_UID/devices/YOUR_SERVER_DEVICE_UID/notes/power.qi` |
+| **Additional Headers** | Header Name: `X-SESSION-TOKEN`   Header Value: `YOUR_API_TOKEN` |
+
+The project, the server's device UID and the token are those of Route #1. The URL ends in `power.qi`,
+with no placeholder.
+
+### 8b. Configure the Data Transform
+
+In the **Data** section, select **JSONata Expression** from the **Transform Data** dropdown, then enter:
+
+```jsonata
+($contains(body.text, "usb-") or $contains(body.text, "brown-out"))
+    ? {"body": {"c": device, "t": when, "x": body.text, "v": body.voltage}}
+    : $doNotRoute()
+```
+
+The Notecard's note does not name its device, so the body gets the client's UID here (`c`). `_health.qo`
+also holds notes about other things, such as the modem or a restart: `$doNotRoute()` keeps those from
+the server.
+
+### 8c. Configure Event Filters
+
+| Setting | Value |
+|---------|-------|
+| **Fleets** | Select your **client fleet** only |
+| **Notefiles** | `_health.qo` |
+
+Set the timeout and the reroute as in [step 3e](#3e-timeout-and-retry-settings), and click **Save Route**.
+
+### 8d. Test
+
+1. In Notehub, open **Events**, select a `_health.qo` event of a client, click **Transform** and choose
+   this route. Notehub shows what the server would get and sends nothing. An event whose text has
+   `brown-out` in it, a start after a power loss, gives a body with `c`, `t`, `x` and `v`. Others give
+   none.
+2. On the server, tick yourself under **Server Settings → Admin Email Recipients**.
+3. Switch off the 12 V supply of a client, and on again after some minutes. The email "TankAlarm Client
+   Power Lost" comes about two minutes after the server got the note, and "TankAlarm Client Power Back"
+   about two minutes after the supply is back.
+
+If no `_health.qo` event with `{usb-disabled}` comes from the client while its supply is off, the
+capacitor was empty before the Notecard had a connection. The server then hears of it when the supply is
+back, and sends one email with the times of the whole power loss. A supply that keeps going and coming
+gets two emails in three hours at most, and then one that says how often it went.
 
 ---
 
@@ -688,6 +754,10 @@ After setting up all routes, verify each one works:
 - [ ] SMS alerts arrive at every configured recipient's phone
 - [ ] Send Test Email (server Settings page) → `email.qo` event routed 2xx, email arrives at every opted-in contact
 - [ ] Daily report email arrives at configured addresses
+
+### Route #6: PowerToServerRelay
+- [ ] Client's 12 V supply switched off → `_health.qo` event with `{usb-disabled}` in Notehub → Server receives `power.qi`
+- [ ] Both emails arrive at the contacts ticked under **Admin Email Recipients**, and at nobody else
 
 ---
 
@@ -807,7 +877,7 @@ TankAlarm uses three fleets:
 You assign the devices in Notehub (Step 2). The fleet names in the server's settings and in a client's configuration are for your own reference: the Notecard has no request that joins a fleet, so they change nothing in Notehub.
 
 Fleet membership is used for:
-- **Route source filtering** — Routes #1, #2 and #3 fire only for events from specific fleets
+- **Route source filtering** — Routes #1, #2, #3 and #6 fire only for events from specific fleets
 - **DFU targeting** — a client firmware update can be deployed to the client fleet (the server and the viewer are updated over USB)
 - **Device management** — Notehub UI groups devices by fleet
 - **Route #3 scoping** — the server fleet filter ensures only server-originated viewer summaries are routed
@@ -823,6 +893,7 @@ Fleet membership is used for:
 | ServerToViewerRelay | 4 (every 6 hours) | ~2 KB | ~8 KB |
 | SMS | 0–10 (alarm dependent) | ~160 bytes | ~1.6 KB |
 | Email | 1 (daily report) | ~2 KB | ~2 KB |
+| PowerToServerRelay | 0, and 2 for each power loss of a client | ~150 bytes | |
 
 A client samples its sensors every 30 minutes by default but does not send each sample. It sends the daily report, alarms, and readings that were asked for. If you set a **report threshold** for a sensor, it also sends a reading each time the level has moved by that much, and the number of events goes up with it.
 
