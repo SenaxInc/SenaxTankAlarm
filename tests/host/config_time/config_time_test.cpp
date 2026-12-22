@@ -9,6 +9,9 @@
 // takes any number, cut to its second. The server also took every ACK as an answer for the config
 // it holds: one for an older config could mark a newer pending one failed, or applied.
 //
+// When the server has no memory for the whole of a config, it keeps and sends nothing of it
+// (testDispatchShortOfMemory()).
+//
 // The code under test is the sketches' own text: ../tools/lift_from_sketch.py copies it, by name,
 // into the build folder. From the client sketch: pollForConfigUpdates() and sendConfigAck(). From
 // the server sketch: nextConfigDispatchEpoch(), dispatchClientConfig() with
@@ -17,6 +20,7 @@
 // faked here: the Notecard keeps the notes, the clock is what the test sets, and the rest counts
 // its calls. The two sketches use the same names, so each has a namespace of its own.
 
+#include <limits.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -28,7 +32,41 @@
 #include <string>
 #include <vector>
 
+// The memory that the sketches' JSON documents ask for: the test can refuse one request for it, or
+// every one from there on (testDispatchShortOfMemory()). A block that is held can still be made
+// smaller, as on the board.
+static unsigned long memoryAsked = 0;        // how many requests there were
+static unsigned long memoryRefusedFrom = 0;  // the first that is refused, and the last (0: none is)
+static unsigned long memoryRefusedTo = 0;
+static bool memoryRefused() {
+  ++memoryAsked;
+  return memoryRefusedFrom != 0 && memoryAsked >= memoryRefusedFrom && memoryAsked <= memoryRefusedTo;
+}
+static std::map<void *, size_t> memoryBlocks;  // how large the block at an address is
+static void *hostMalloc(size_t size) {
+  void *const block = memoryRefused() ? nullptr : malloc(size);
+  if (block) {
+    memoryBlocks[block] = size;
+  }
+  return block;
+}
+static void *hostRealloc(void *held, size_t size) {
+  if (held == nullptr || size > memoryBlocks[held]) {
+    if (memoryRefused()) {
+      return nullptr;
+    }
+  }
+  void *const block = realloc(held, size);
+  if (block) {
+    memoryBlocks[block] = size;
+  }
+  return block;
+}
+#define malloc hostMalloc
+#define realloc hostRealloc
 #include <ArduinoJson.h>
+#undef malloc
+#undef realloc
 
 #include "Arduino.h"  // the suite's stub: F(), HEX, a Serial that keeps what is printed, millis()
 
@@ -63,12 +101,20 @@ static size_t hostStrlcpy(char *dst, const char *src, size_t size) {
 #define COMMAND_OUTBOX_FILE "command.qo"
 #define NOTECARD_FAILURE_THRESHOLD 5  // TankAlarm_Config.h
 
+// The stand-ins for the Notecard find memory always.
+struct NoteMemory : ArduinoJson::Allocator {
+  void *allocate(size_t size) override { return malloc(size); }
+  void deallocate(void *block) override { free(block); }
+  void *reallocate(void *block, size_t size) override { return realloc(block, size); }
+};
+static NoteMemory noteMemory;
+
 // A note's body as the Notecard writes it (note-c's print_number(): a number that is whole is
 // written as an integer, any other with its fraction), from the JSON the server parsed and the
 // fields it added.
 static std::string noteText(const std::string &parsedFrom, const std::map<std::string, std::string> &strings,
                             const std::map<std::string, double> &numbers) {
-  JsonDocument doc;
+  JsonDocument doc(&noteMemory);
   deserializeJson(doc, parsedFrom);
   for (const auto &field : strings) {
     doc[field.first] = field.second;
@@ -459,8 +505,9 @@ struct ClientConfigSnapshot {
   uint8_t dispatchAttempts;
   double lastDispatchEpoch;
 };
-// StorageUnread is the open PR #344's (see storeUsable() below).
-enum class ConfigDispatchStatus { Ok, OkWithPurge, PayloadTooLarge, NotecardFailure, StorageUnread, CachedOnly };
+enum class ConfigDispatchStatus {
+  Ok, OkWithPurge, PayloadTooLarge, NotecardFailure, StorageUnread, CachedOnly, OutOfMemory
+};
 struct SensorRecord {
   bool alarmActive;
   char alarmType[24];
@@ -499,7 +546,15 @@ static void logTransmission(const char *, const char *, const char *type, const 
   transmissions.push_back(std::string(type) + " " + status + ": " + detail);
 }
 static uint8_t purgePendingConfigNotes(const char *) { return 0; }
-static void injectCalibrationIntoConfig(const char *, JsonDocument &) {}  // no learned calibration
+// A calibration that the server has learned, for the first sensor
+static bool calibrationLearned = false;
+static void injectCalibrationIntoConfig(const char *, JsonDocument &doc) {
+  if (calibrationLearned) {
+    doc["sensors"][0]["calSlope"] = 1.25;
+    doc["sensors"][0]["calOffset"] = -5.5;
+    doc["sensors"][0]["calVersion"] = 1780000000UL;
+  }
+}
 static SensorRecord *findSensorByHash(const char *, uint8_t) { return nullptr; }
 static void clearAlarmEvent(const char *, uint8_t) {}
 static ClientMetadata *findClientMetadata(const char *) { return nullptr; }
@@ -622,6 +677,7 @@ static void start() {
   prunes = 0;
   otaResults = 0;
   notecardTakes = true;
+  calibrationLearned = false;
   Serial.printed.clear();
 }
 
@@ -998,6 +1054,72 @@ static void testNewConfigInOneSave() {
   }
 }
 
+// Memory runs out while a config is prepared: each request for it is refused once, and once with
+// all those that come after it. The config is kept and sent whole, or the one before it stays, and
+// the page is told so. A copy that was cut short was kept and sent as if it were whole: a client
+// takes a sensor that is missing there for one that was removed.
+static void testDispatchShortOfMemory() {
+  static const char BEFORE[] = "{\"site\":\"Before\",\"sensors\":[]}";
+  int whole = 0, refused = 0, moreForTheCalibration = 0;
+  // The documents take their memory in steps of some hundred values. A config that just fits into
+  // one needs the next one for the calibration that the server adds to its copy.
+  for (int spare = 215; spare < 250; ++spare) {
+    JsonDocument request(&noteMemory);
+    deserializeJson(request,
+                    "{\"site\":\"North field, behind the second gate\",\"sensors\":["
+                    "{\"number\":1,\"name\":\"Diesel, day tank by the pump\",\"highAlarm\":100.5},"
+                    "{\"number\":2,\"name\":\"Diesel, the large one at the fence\",\"lowAlarm\":12.25}]}");
+    for (int i = 0; i < spare; ++i) {
+      request["spare"].add(i % 10);
+    }
+    unsigned long asked[2];  // without a calibration, and with one
+    for (int learned = 0; learned < 2; ++learned) {
+      start();
+      calibrationLearned = (learned == 1);
+      memoryAsked = 0;
+      CHECK(dispatchClientConfig("dev:c1", request.as<JsonVariantConst>()) == ConfigDispatchStatus::Ok);
+      asked[learned] = memoryAsked;
+    }
+    moreForTheCalibration += (asked[1] > asked[0]) ? 1 : 0;
+    const std::string wanted = gClientConfigs[0].payload;
+    CHECK(wanted.find("\"calVersion\":1780000000") != std::string::npos);
+    CHECK(wanted.find("the large one at the fence") != std::string::npos);
+
+    for (int fromThereOn = 0; fromThereOn < 2; ++fromThereOn) {
+      for (unsigned long number = 1;; ++number) {
+        start();
+        dispatch("dev:c1", BEFORE);
+        CHECK(sent.size() == 1 && snapshotSaves == 1 && prunes == 1);
+        const ClientConfigSnapshot before = gClientConfigs[0];
+        calibrationLearned = true;
+        memoryAsked = 0;
+        memoryRefusedFrom = number;
+        memoryRefusedTo = fromThereOn ? ULONG_MAX : number;
+        const ConfigDispatchStatus status = dispatchClientConfig("dev:c1", request.as<JsonVariantConst>());
+        memoryRefusedFrom = 0;
+        const bool wasRefused = memoryAsked >= number;
+        if (status == ConfigDispatchStatus::OutOfMemory) {
+          CHECK(wasRefused);
+          CHECK(gClientConfigCount == 1 && memcmp(&gClientConfigs[0], &before, sizeof(before)) == 0);
+          CHECK(sent.size() == 1 && snapshotSaves == 1 && prunes == 1);
+          CHECK(printed("Out of memory for the config of dev:c1: not cached or sent"));
+          ++refused;
+          // The next try
+          CHECK(dispatchClientConfig("dev:c1", request.as<JsonVariantConst>()) == ConfigDispatchStatus::Ok);
+        } else {
+          CHECK(status == ConfigDispatchStatus::Ok);
+          ++whole;
+        }
+        CHECK(sent.size() == 2 && snapshotSaves == 2);
+        CHECK(gClientConfigs[0].payload == wanted);
+        CHECK(sent.size() == 2 && sent[1].text.find("the large one at the fence") != std::string::npos);
+        if (!wasRefused) break;
+      }
+    }
+  }
+  CHECK(whole >= 70 && refused >= 300 && moreForTheCalibration >= 1);
+}
+
 }  // namespace server
 
 // The configs of server::testRestartAfterARetry(): the retry reaches the client first, then the
@@ -1167,6 +1289,7 @@ int main() {
   server::testRetryTimes();
   server::testSendAgainKeepsTime();
   server::testNewConfigInOneSave();
+  server::testDispatchShortOfMemory();
   server::testTimeInJson();
   server::testAckForAnotherConfig();
   server::testAckForTheCurrentConfig();

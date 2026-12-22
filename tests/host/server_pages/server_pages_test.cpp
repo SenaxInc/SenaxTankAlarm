@@ -149,11 +149,14 @@ static void scheduleNextDailyEmail() { followUps += "daily email; "; }
 static void scheduleNextViewerSummary() { gNextViewerSummaryEpoch = now + 6 * 3600.0; }
 static void publishViewerSummary() { followUps += "viewer summary; "; }
 static void initializeNotecard() { followUps += "notecard; "; }
-enum class ConfigDispatchStatus { Ok, OkWithPurge, PayloadTooLarge, NotecardFailure, StorageUnread, CachedOnly };
+enum class ConfigDispatchStatus {
+  Ok, OkWithPurge, PayloadTooLarge, NotecardFailure, StorageUnread, CachedOnly, OutOfMemory
+};
 static std::string dispatched;
+static ConfigDispatchStatus dispatchOutcome = ConfigDispatchStatus::Ok;
 static ConfigDispatchStatus dispatchClientConfig(const char *uid, JsonVariantConst) {
   dispatched += uid;
-  return ConfigDispatchStatus::Ok;
+  return dispatchOutcome;
 }
 static bool setServerSettings(EthernetClient &client, JsonObjectConst settings, bool overUnread);
 
@@ -491,6 +494,22 @@ static void testApiConfig() {
   CHECK(dispatched.empty() && untouched());
   CHECK_TEXT(apiConfig("{\"server\":{\"smsOnClear\":true},\"client\":\"dev:1\",\"config\":{\"site\":\"North\"}}"), "200 OK | backup; ");
   CHECK_TEXT(dispatched, "dev:1");
+  // Whoever sends a client's configuration is told when it was not kept.
+  const struct {
+    ConfigDispatchStatus outcome;
+    const char *told;
+  } kNotKept[] = {
+      {ConfigDispatchStatus::OutOfMemory, "503 The server ran out of memory while it prepared this config, so the config "
+                                          "was not saved or sent. Try again in a few minutes. | "},
+      {ConfigDispatchStatus::StorageUnread, "503 The stored client configurations or calibrations could not be read just "
+                                            "now, so this configuration was not saved or sent. Try again in a minute. | "},
+      {ConfigDispatchStatus::NotecardFailure, "500 Failed to queue config | "},
+  };
+  for (const auto &each : kNotKept) {
+    dispatchOutcome = each.outcome;
+    CHECK_TEXT(apiConfig("{\"client\":\"dev:1\",\"config\":{\"site\":\"North\"}}"), each.told);
+  }
+  dispatchOutcome = ConfigDispatchStatus::Ok;
 
   // A save that fails: told, in use all the same, and loop() saves again (gConfigDirty).
   setUpServer();

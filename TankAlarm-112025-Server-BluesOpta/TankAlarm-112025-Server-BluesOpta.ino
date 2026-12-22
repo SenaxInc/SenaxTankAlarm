@@ -1347,7 +1347,8 @@ enum class ConfigDispatchStatus {
   PayloadTooLarge,
   NotecardFailure,
   StorageUnread,      // Not taken: the stored configurations or calibrations could not be read
-  CachedOnly          // Config saved locally but Notecard unavailable
+  CachedOnly,         // Config saved locally but Notecard unavailable
+  OutOfMemory         // The config could not be prepared whole: neither cached nor sent
 };
 
 // Tracks how many stale config notes were purged from the outbox during last dispatch
@@ -3635,7 +3636,7 @@ static void checkAlarmReminders();
 static void sendDailyEmail();
 static void loadClientConfigSnapshots();
 static void saveClientConfigSnapshots();
-static bool cacheClientConfigFromBuffer(const char *clientUid, const char *buffer);
+static ConfigDispatchStatus cacheClientConfigFromBuffer(const char *clientUid, const char *buffer);
 static ClientConfigSnapshot *findClientConfigSnapshot(const char *clientUid);
 static void getConfiguredSensorDisplay(const char *clientUid, uint8_t sensorIndex, ConfiguredSensorDisplay &out);
 static void addClientMetadataFields(JsonObject clientObj, const ClientMetadata *meta);
@@ -13612,6 +13613,10 @@ static void handleConfigPost(EthernetClient &client, const String &body) {
         return;
       }
       ConfigDispatchStatus status = dispatchClientConfig(clientUid, doc["config"]);
+      if (status == ConfigDispatchStatus::OutOfMemory) {
+        respondStatus(client, 503, F("The server ran out of memory while it prepared this config, so the config was not saved or sent. Try again in a few minutes."));
+        return;
+      }
       if (status == ConfigDispatchStatus::StorageUnread) {
         respondStatus(client, 503, F("The stored client configurations or calibrations could not be read just now, so this configuration was not saved or sent. Try again in a minute."));
         return;
@@ -14950,8 +14955,19 @@ static ConfigDispatchStatus dispatchClientConfig(const char *clientUid, JsonVari
   // doubles the config in heap; the Opta's STM32H7 has ample RAM for an ~8KB payload.
   static JsonDocument augmented;
   augmented.clear();
-  augmented.set(cfgObj);
-  injectCalibrationIntoConfig(clientUid, augmented);
+  // A copy that ran out of memory would still serialize, without what did not fit: a config
+  // without one of its sensors, for one, which the client would take for a sensor removed.
+  const bool copied = augmented.set(cfgObj);
+  if (copied) {
+    injectCalibrationIntoConfig(clientUid, augmented);
+  }
+  if (!copied || augmented.overflowed()) {
+    augmented.clear();
+    Serial.print(F("ERROR: Out of memory for the config of "));
+    Serial.print(clientUid);
+    Serial.println(F(": not cached or sent"));
+    return ConfigDispatchStatus::OutOfMemory;
+  }
   size_t len = serializeJson(augmented, buffer, sizeof(buffer));
   if (len == 0 || len >= sizeof(buffer)) {
     Serial.println(F("Client config payload too large"));
@@ -14960,7 +14976,14 @@ static ConfigDispatchStatus dispatchClientConfig(const char *clientUid, JsonVari
   buffer[len] = '\0';
 
   // Always cache locally first so config is preserved even if Notecard is down
-  if (!cacheClientConfigFromBuffer(clientUid, buffer)) {
+  const ConfigDispatchStatus cached = cacheClientConfigFromBuffer(clientUid, buffer);
+  if (cached == ConfigDispatchStatus::OutOfMemory) {
+    Serial.print(F("ERROR: Out of memory for the config of "));
+    Serial.print(clientUid);
+    Serial.println(F(": not cached or sent"));
+    return cached;
+  }
+  if (cached != ConfigDispatchStatus::Ok) {
     Serial.println(F("Config payload too large for persistent cache"));
     return ConfigDispatchStatus::PayloadTooLarge;
   }
@@ -22586,9 +22609,11 @@ static void saveClientConfigSnapshots() {
 #endif
 }
 
-static bool cacheClientConfigFromBuffer(const char *clientUid, const char *buffer) {
+// Ok once the snapshot holds the config (in RAM: see dispatchClientConfig()), PayloadTooLarge or
+// OutOfMemory when it does not.
+static ConfigDispatchStatus cacheClientConfigFromBuffer(const char *clientUid, const char *buffer) {
   if (!clientUid || !buffer) {
-    return false;
+    return ConfigDispatchStatus::PayloadTooLarge;
   }
 
   // Validate buffer length before processing
@@ -22599,12 +22624,16 @@ static bool cacheClientConfigFromBuffer(const char *clientUid, const char *buffe
     Serial.print(F(" bytes (max "));
     Serial.print(sizeof(((ClientConfigSnapshot*)0)->payload) - 1);
     Serial.println(F(")"));
-    return false;
+    return ConfigDispatchStatus::PayloadTooLarge;
   }
 
   JsonDocument doc;
-  if (deserializeJson(doc, buffer) != DeserializationError::Ok) {
-    return false;
+  const DeserializationError parsed = deserializeJson(doc, buffer);
+  if (parsed == DeserializationError::NoMemory) {
+    return ConfigDispatchStatus::OutOfMemory;  // not a config too large: one the server could not read now
+  }
+  if (parsed != DeserializationError::Ok) {
+    return ConfigDispatchStatus::PayloadTooLarge;
   }
 
   ClientConfigSnapshot *snapshot = findClientConfigSnapshot(clientUid);
@@ -22653,7 +22682,7 @@ static bool cacheClientConfigFromBuffer(const char *clientUid, const char *buffe
   // The settings that the client's panel estimate depends on (entered watts and Voc, the count,
   // the nominal voltage): at once, so that an entered figure hides its estimate.
   notePanelEstimateConfig(clientUid, doc.as<JsonVariantConst>());
-  return true;
+  return ConfigDispatchStatus::Ok;
 }
 
 // ============================================================================

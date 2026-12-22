@@ -55,7 +55,7 @@ Most C++ suites test headers with no Arduino or mbed dependencies: the code unde
 | `client_config` | The client's configuration file: saved, read back, too large, cut off. And a sensor's entry in a configuration from the server: what is left out is switched off |
 | `client_readings` | What the client makes of a reading: a failed or stuck sensor, the Opta's own inputs, a battery behind a divider, a tank that was emptied; and the battery's alarms and power states, on 12 and 24 V |
 | `config_start` | What the client and the server do with their saved configuration at a start. Defaults never replace one that could not be read |
-| `config_time` | The time that a configuration is sent with, and which confirmation from a client counts |
+| `config_time` | The time that a configuration is sent with, and which confirmation from a client counts; and that a configuration is kept and sent whole, or not at all when memory runs out |
 | `daily_parts` | Which note is the first part of a daily report (`TankAlarm_DailyParts.h`, server) |
 | `day_change` | A sensor's change in 24 hours, on the cards, in the viewer's summary and on the History page; and from when the 4-20 mA current is that its record holds |
 | `email_bridge` | The Google Apps Script of the server's `/email-setup` page |
