@@ -470,6 +470,18 @@ test('configuration page: each kind of power is saved as it was stored', async (
   }
 });
 
+test('configuration page: an alarm with both limits off is no alarm', async () => {
+  const page = await openPage('CONFIG_GENERATOR_HTML', '/config-generator?uid=' + encodeURIComponent(NORTH));
+  await page.tick(page.$$('.high-alarm-enabled')[0], false);
+  await page.tick(page.$$('.low-alarm-enabled')[0], false);
+  await page.click('#sendConfigBtn');
+  const alarms = page.sent('POST', '/api/config').map((r) => r.body.config.sensors.map((s) => (
+    [s.alarmsEnabled, s.alarmSms, 'highAlarm' in s, 'lowAlarm' in s])));
+  checkEq('the first sensor has none, the second keeps its own', alarms, [[[false, false, false, false], [true, true, true, true]]]);
+  checkEq('no script errors', page.errors, []);
+  page.close();
+});
+
 test('configuration page: a relay control without a target is not dropped without a word', async () => {
   const page = await openPage('CONFIG_GENERATOR_HTML', '/config-generator?uid=' + encodeURIComponent(NORTH));
   await page.click('.add-relay-btn');
