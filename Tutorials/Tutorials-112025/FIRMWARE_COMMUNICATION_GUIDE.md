@@ -137,7 +137,7 @@ For the Client as a whole there is no `k`:
 | `solar_sunset` | A Client that runs only by day goes to sleep |
 | `i2c-error-rate` | Many errors on the way to the expansion module: `errs`, `recs`, `ok`, `or` |
 
-`fault`, `alarm` and `heatsink_temp` do not occur with v2.3.1, which does not read the charger's status registers.
+`fault`, `alarm` and `heatsink_temp` do not occur up to v2.4.0: the firmware does not read the charger's status registers.
 
 ### daily.qo
 
@@ -158,8 +158,8 @@ For the Client as a whole there is no `k`:
 | `solar` | The charger, with `panel`: the solar panel's day (its fields are described at the top of `TankAlarm_PanelDay.h`). While the charger does not answer it holds `"commOk": 0` and error counts. |
 | `battery` | Voltage now, and the lowest and highest since the last report |
 | `power` | Only outside the state `NORMAL`: `state`, `v`, `sleepMs`, `stateDurSec` |
-| `sig` | After v2.3.1, and only while the cellular signal is very weak (1 of 4 bars): `bars`, `rssi`, `rsrp`, `rsrq` and `rat` from the Notecard's `card.wireless`. A report without it means that the signal is better, or not known. |
-| `link` | After v2.3.1, and only when the Notecard was out of contact with Notehub for hours since the last report: `gap` (the longest such time, in minutes, at least), `rst` (how often the Client restarted it in that time), `why` (its own codes for the reason, such as `{network}`) |
+| `sig` | From v2.4.0 on, and only while the cellular signal is very weak (1 of 4 bars): `bars`, `rssi`, `rsrp`, `rsrq` and `rat` from the Notecard's `card.wireless`. A report without it means that the signal is better, or not known. |
+| `link` | From v2.4.0 on, and only when the Notecard was out of contact with Notehub for hours since the last report: `gap` (the longest such time, in minutes, at least), `rst` (how often the Client restarted it in that time), `why` (its own codes for the reason, such as `{network}`) |
 | `alarms` | The sensors with an alarm: `k`, `hi`, `lo`. An empty list means none; the Server ends what it still shows. |
 | `sensors` | The readings, as above |
 
@@ -191,7 +191,7 @@ The result of a firmware update comes in the same file, so that it needs no rout
 
 ### power.qi, from the Client's Notecard itself
 
-The Notecard keeps a file of its own, `_health.qo`. It writes a note there when its supply goes, on the capacitor of the Blues expansion, and when the supply is back. The Client turns this on at every start (`card.voltage` with `usb`, `alert` and `sync`; after v2.3.1). The route **PowerToServerRelay** ([Step 8](NOTEHUB_ROUTES_SETUP.md#step-8-create-route-6--powertoserverrelay-optional)) makes a note in the Server's `power.qi` of it:
+The Notecard keeps a file of its own, `_health.qo`. It writes a note there when its supply goes, on the capacitor of the Blues expansion, and when the supply is back. The Client turns this on at every start (`card.voltage` with `usb`, `alert` and `sync`; from v2.4.0 on). The route **PowerToServerRelay** ([Step 8](NOTEHUB_ROUTES_SETUP.md#step-8-create-route-6--powertoserverrelay-optional)) makes a note in the Server's `power.qi` of it:
 
 | Field | Meaning |
 |-------|---------|
@@ -229,7 +229,7 @@ The Server writes every command into one file, `command.qo`. Two fields in the b
 
 | File | From | Content |
 |------|------|---------|
-| `viewer_summary.qo` | Server, at 0, 6, 12 and 18 h UTC and when a Viewer asks (once a minute at most); after v2.3.1 also when somebody changes the Viewers' contacts on the Server, and once more every half hour while it could not be sent | `sn`, `si` (name and UID of the Server), `ge` (the time), `rs`, `bh` (interval and first hour), `net` (the Viewer's network settings, if set on the Server), `vc` (the contacts that Viewers added; after v2.3.1 also when there are none, and `vcu` in its place while the Server cannot read them), `sensors` |
+| `viewer_summary.qo` | Server, at 0, 6, 12 and 18 h UTC and when a Viewer asks (once a minute at most); from v2.4.0 on also when somebody changes the Viewers' contacts on the Server, and once more every half hour while it could not be sent | `sn`, `si` (name and UID of the Server), `ge` (the time), `rs`, `bh` (interval and first hour), `net` (the Viewer's network settings, if set on the Server), `vc` (the contacts that Viewers added; from v2.4.0 on also when there are none, and `vcu` in its place while the Server cannot read them), `sensors` |
 | `viewer_contacts.qo` | Viewer, when somebody saves its **Contacts** page | `vi` (UID of the Viewer), `t`, `contacts`: always the whole list, each with `id`, `name`, `phone`, `email` |
 | `viewer_request.qo` | Viewer, **Request Update** | `vi`, `t` |
 

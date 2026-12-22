@@ -1,6 +1,6 @@
 # TankAlarm Master TODO List
 
-> **Current Version:** 2.3.1 (firmware build 305; December 20, 2026)  
+> **Current Version:** 2.4.0 (firmware build 306; December 22, 2026)  
 > **Last Updated:** December 22, 2026 (full review of code and documents: every item of the 2026-09 review below has the state that `master` and that review's fixes give it, and [2026-12 Full Review](#2026-12-full-review-v231) lists what the review found and left open). Earlier updates are in this file's history.  
 > **Purpose:** Comprehensive tracker for all unimplemented changes identified in code reviews and logic reviews. Update after every new review or commit.
 

@@ -70,4 +70,4 @@ If the Notecard cannot be reached, the note waits in the Client's buffer in flas
 }
 ```
 
-`dl` is `pk` less `em`. Two fields say less than their names in firmware v2.3.1: `n` is always `Tank`, because the note carries no label, and `sms` is always `false`, also when a text went out.
+`dl` is `pk` less `em`. Two fields say less than their names: `n` is always `Tank`, because the note carries no label, and `sms` says that the Client asked for a text, not that one went out. Up to v2.3.1 `sms` is always `false`.
