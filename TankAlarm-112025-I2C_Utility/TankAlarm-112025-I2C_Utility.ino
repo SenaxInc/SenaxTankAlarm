@@ -27,8 +27,8 @@
 
 // Optional provisioning values for hub.set
 // Leave empty if you only want diagnostics.
+// (The fleet is not among them: a device is assigned to a fleet in Notehub.)
 static const char PRODUCT_UID[] = "";
-static const char DEVICE_FLEET[] = "";
 static const char HUB_MODE[] = "continuous";  // continuous or periodic
 
 // -----------------------------
@@ -58,6 +58,7 @@ static bool runHubSync();
 static bool resetI2CAddressToDefault();
 static bool runCardRestore();
 static bool clearOutboundNotes();
+static bool deleteNotefile(const char *file);
 static void printStatus();
 static bool readLine(char *buffer, size_t bufferSize, unsigned long timeoutMs);
 static bool parseHexAddress(const char *text, uint8_t &addressOut);
@@ -196,7 +197,7 @@ static void printMenu() {
   Serial.println(F("  a       - Auto-detect and attach Notecard"));
   Serial.println(F("  n       - Attach using manual I2C address"));
   Serial.println(F("  d       - Run Notecard diagnostics (hub.get, card.version, card.wireless)"));
-  Serial.println(F("  u       - Send hub.set using PRODUCT_UID / DEVICE_FLEET / HUB_MODE"));
+  Serial.println(F("  u       - Send hub.set using PRODUCT_UID / HUB_MODE"));
   Serial.println(F("  y       - Send hub.sync"));
   Serial.println(F("  c       - Clear all pending outbound notes from Notecard"));
   Serial.println(F("  r       - Reset Notecard I2C address to default (card.io i2c:-1)"));
@@ -373,9 +374,6 @@ static bool runHubSet() {
 
   JAddStringToObject(req, "product", PRODUCT_UID);
   JAddStringToObject(req, "mode", HUB_MODE);
-  if (DEVICE_FLEET[0] != '\0') {
-    JAddStringToObject(req, "fleet", DEVICE_FLEET);
-  }
 
   J *rsp = notecard.requestAndResponse(req);
   if (!rsp) {
@@ -463,6 +461,41 @@ static bool resetI2CAddressToDefault() {
   return attachNotecard(DEFAULT_NOTECARD_ADDRESS);
 }
 
+// Delete a notefile with every note in it, sent or not. The firmware's next note.add
+// creates the file again.
+static bool deleteNotefile(const char *file) {
+  J *req = notecard.newRequest("file.delete");
+  if (!req) {
+    Serial.println(F("Failed to create file.delete request."));
+    return false;
+  }
+
+  J *files = JAddArrayToObject(req, "files");
+  J *name = JCreateString(file);
+  if (!files || !name) {
+    Serial.println(F("Failed to create file.delete request."));
+    JDelete(name);
+    JDelete(req);
+    return false;
+  }
+  JAddItemToArray(files, name);
+
+  J *rsp = notecard.requestAndResponse(req);
+  if (!rsp) {
+    Serial.println(F("file.delete returned null response (I2C failure?)"));
+    return false;
+  }
+
+  const char *err = JGetString(rsp, "err");
+  bool ok = !(err && err[0] != '\0');
+  if (!ok) {
+    Serial.print(F("file.delete error: "));
+    Serial.println(err);
+  }
+  notecard.deleteResponse(rsp);
+  return ok;
+}
+
 static bool clearOutboundNotes() {
   if (!gAttached) {
     Serial.println(F("Notecard is not attached. Use 'a' or 'n' first."));
@@ -485,65 +518,68 @@ static bool clearOutboundNotes() {
     SERIAL_ACK_OUTBOX_FILE,         // "serial_ack.qo"
     LOCATION_RESPONSE_OUTBOX_FILE,  // "location_response.qo"
     VIEWER_SUMMARY_OUTBOX_FILE,     // "viewer_summary.qo"
+    VIEWER_CONTACTS_OUTBOX_FILE,    // "viewer_contacts.qo"
+    VIEWER_REQUEST_OUTBOX_FILE,     // "viewer_request.qo"
     HEALTH_OUTBOX_FILE,             // "health.qo"
     DIAG_OUTBOX_FILE,               // "diag.qo"
   };
   static const size_t qoCount = sizeof(qoFiles) / sizeof(qoFiles[0]);
 
+  // The Notecard gives no access to the notes of an outbound file (note.get reads
+  // inbound and DB files only), so a queue cannot be emptied note by note. Ask how many
+  // notes wait in each file, then delete the files that hold any.
+  J *req = notecard.newRequest("file.changes.pending");
+  if (!req) {
+    Serial.println(F("Failed to create file.changes.pending request."));
+    return false;
+  }
+
+  J *rsp = notecard.requestAndResponse(req);
+  if (!rsp) {
+    Serial.println(F("file.changes.pending returned null response (I2C failure?)"));
+    return false;
+  }
+
+  const char *err = JGetString(rsp, "err");
+  if (err && err[0] != '\0') {
+    Serial.print(F("file.changes.pending error: "));
+    Serial.println(err);
+    notecard.deleteResponse(rsp);
+    return false;
+  }
+
+  J *info = JGetObject(rsp, "info");
   uint32_t totalDeleted = 0;
   bool anyError = false;
 
   for (size_t f = 0; f < qoCount; ++f) {
-    uint32_t fileDeleted = 0;
-
-    // Drain all notes from this notefile using note.get with delete:true.
-    // When the file is empty the Notecard returns an error string
-    // (e.g. "note does not exist"), which signals us to move on.
-    while (true) {
-      J *getReq = notecard.newRequest("note.get");
-      if (!getReq) {
-        anyError = true;
-        break;
-      }
-
-      JAddStringToObject(getReq, "file", qoFiles[f]);
-      JAddBoolToObject(getReq, "delete", true);
-
-      J *getRsp = notecard.requestAndResponse(getReq);
-      if (!getRsp) {
-        anyError = true;
-        break;
-      }
-
-      const char *getErr = JGetString(getRsp, "err");
-      if (getErr && getErr[0] != '\0') {
-        // Notefile empty or doesn't exist — not a real error
-        notecard.deleteResponse(getRsp);
-        break;
-      }
-
-      notecard.deleteResponse(getRsp);
-      ++fileDeleted;
+    J *counts = info ? JGetObject(info, qoFiles[f]) : nullptr;
+    uint32_t waiting = counts ? (uint32_t)JGetInt(counts, "changes") : 0;
+    if (waiting == 0) {
+      continue;
     }
 
-    if (fileDeleted > 0) {
-      Serial.print(F("  "));
-      Serial.print(qoFiles[f]);
-      Serial.print(F(": "));
-      Serial.print(fileDeleted);
-      Serial.println(F(" note(s) deleted"));
-      totalDeleted += fileDeleted;
+    const bool deleted = deleteNotefile(qoFiles[f]);
+    Serial.print(F("  "));
+    Serial.print(qoFiles[f]);
+    Serial.print(F(": "));
+    Serial.print(waiting);
+    Serial.println(deleted ? F(" note(s) deleted") : F(" note(s) NOT deleted"));
+    if (deleted) {
+      totalDeleted += waiting;
+    } else {
+      anyError = true;
     }
   }
+  notecard.deleteResponse(rsp);
 
-  if (totalDeleted == 0) {
+  if (anyError) {
+    Serial.println(F("WARNING: Some notes could not be deleted. Try again, or use 'x' as a last resort."));
+  } else if (totalDeleted == 0) {
     Serial.println(F("No pending outbound notes found."));
   } else {
     Serial.print(F("Clear complete. Total notes deleted: "));
     Serial.println(totalDeleted);
-  }
-  if (anyError) {
-    Serial.println(F("WARNING: Some I2C/alloc errors occurred during clearing."));
   }
   return !anyError;
 }

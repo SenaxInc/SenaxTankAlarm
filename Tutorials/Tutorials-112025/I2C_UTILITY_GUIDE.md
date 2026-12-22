@@ -1,290 +1,129 @@
-# TankAlarm I2C Utility Guide
+# I2C Utility Guide
 
-**Diagnose and Recover Notecard I2C Communication on Client, Server, and Viewer Devices**
+**Check and repair the connection between an Opta and its Notecard, over USB**
 
----
+The I2C Utility is a small sketch that you load in place of the normal firmware. It works the same on a Client, a Server and a Viewer. Use it when the normal firmware reports that the Notecard does not answer, or before a new device goes to the field.
 
-## Introduction
+*Checked against the sketch in this repository, December 2026*
 
-The TankAlarm I2C Utility is a dedicated diagnostic sketch for verifying and repairing communication between Arduino Opta devices and the Blues Notecard. Instead of editing production firmware to test I2C behavior, you can upload this utility, run guided checks, apply recovery actions, and then return to normal firmware.
-
-This guide follows a step-by-step workflow so field technicians can isolate failures quickly.
-
-### What You'll Learn
-
-- How to run a full I2C scan from an Opta
-- How to detect Notecard address mismatches
-- How to validate Notecard health requests (`hub.get`, `card.version`, `card.wireless`)
-- How to reset Notecard I2C address back to default (`0x17`)
-- How to run safe and destructive recovery actions intentionally
-
-### Target Devices
-
-Use this guide with any TankAlarm 112025 role:
-
-- **Client** devices
-- **Server** devices
-- **Viewer** devices
-
-### Utility Sketch Location
-
-The utility sketch is located at:
-
-- `TankAlarm-112025-I2C_Utility/TankAlarm-112025-I2C_Utility.ino`
-
----
-
-## Required Materials
-
-### Hardware
-
-- Arduino Opta device (Lite/Advanced) configured as Client, Server, or Viewer
-- Blues Wireless for Opta with Notecard installed
-- USB-C data cable
-- Stable power source for the Opta
-
-### Software
-
-- Arduino IDE 2.0+
-- Required libraries already used in this repo (including Blues Notecard)
-- This repository cloned locally
-
-### Suggested Reading
-
-- [I2C Communication Basics](https://learn.sparkfun.com/tutorials/i2c)
-- [TankAlarm Troubleshooting Guide](TROUBLESHOOTING_GUIDE.md)
+- [Before you start](#before-you-start)
+- [Step 1: Load it](#step-1-load-it)
+- [Step 2: Look at the bus](#step-2-look-at-the-bus)
+- [Step 3: Test the Notecard](#step-3-test-the-notecard)
+- [Step 4: Repair](#step-4-repair)
+- [Step 5: Back to the normal firmware](#step-5-back-to-the-normal-firmware)
+- [What the findings mean](#what-the-findings-mean)
+- [All commands](#all-commands)
 
 ---
 
 ## Before You Start
 
-### Safety and Operational Notes
-
-- Run this utility during a maintenance window when possible.
-- While utility firmware is loaded, normal tank telemetry and control logic are not running.
-- The `card.restore` command is **destructive** and should only be used when standard recovery fails.
-
-### Expected Serial Settings
-
-- **Baud Rate:** `115200`
-- **Line Ending:** `Newline` (recommended)
+- **While the utility runs, nothing is monitored:** no alarms, no reports, no web pages.
+- Stored settings are safe. The utility does not touch the Opta's flash files.
+- You need a USB-C data cable, the Arduino IDE with the Opta board package and the libraries from the [Quick Start Guide](QUICK_START_GUIDE.md#step-2-install-the-tools), and this repository. Keep the Opta on its own 12-24V supply: USB alone may be too weak for the Notecard's radio.
+- Have the normal firmware ready before you start (Step 5).
 
 ---
 
-## Step 1: Upload the Utility Sketch
+## Step 1: Load It
 
-1. Open Arduino IDE.
-2. Open `TankAlarm-112025-I2C_Utility/TankAlarm-112025-I2C_Utility.ino`.
-3. Select the correct board and COM port.
-4. Upload the sketch.
-5. Open Serial Monitor at `115200` baud.
+1. Open `TankAlarm-112025-I2C_Utility/TankAlarm-112025-I2C_Utility.ino` in the Arduino IDE.
+2. Choose the board **Opta** and its port.
+3. **Only for a Client that takes updates over the air:** choose **Tools → Security setting → Signature + Encryption**. Its bootloader refuses every program that is not signed, and the board then shows up as a DFU device only.
+4. Upload, and open the Serial Monitor at **115200 baud**, line ending **Newline**.
 
-After boot, you should see:
-
-- Utility banner
-- Automatic I2C scan
-- Command menu
-
-**Checkpoint:** The serial monitor shows command options including `s`, `a`, `d`, and `r`.
+The sketch looks at the bus by itself and prints its commands. Send one letter at a time.
 
 ---
 
-## Step 2: Run an I2C Bus Scan
+## Step 2: Look at the Bus
 
-From Serial Monitor, send:
+Send `s`. A healthy device answers:
 
-- `s`
+```text
+I2C bus scan:
+  0x17 Notecard - OK
+```
 
-The utility will print every detected I2C address.
-
-### How to Interpret Results
-
-- If you see `0x17`, the Notecard default address is present.
-- If you do not see `0x17`, the Notecard may:
-  - Be unpowered or not seated
-  - Have an alternate address configured
-  - Have a hardware or bus issue
-
-**Checkpoint:** At least one expected device appears on the I2C bus.
+- `0x17 Notecard - NOT FOUND` means that nothing answers at the Notecard's usual address.
+- A line such as `0x0A - UNEXPECTED device` is the A0602 expansion of a Client. That is as it should be. Its address can differ.
 
 ---
 
-## Step 3: Attach to the Notecard
+## Step 3: Test the Notecard
 
-Use one of these options:
+1. Send `a`. The utility tries address 0x17 first, then every other address that answers, and prints `Attached. Notecard version: ...`.
+2. Send `d`. It asks for `hub.get`, `card.version` and `card.wireless` and prints the answers.
 
-- `a` = auto-detect Notecard
-- `n` = manually enter a hex address
+`Diagnostics complete: PASS` means that the Opta and the Notecard understand each other. It says nothing about the cellular connection. For that, read the answers themselves:
 
-### Recommended Sequence
-
-1. Try `a` first.
-2. If auto-detect fails, run `n` and test likely addresses (`17`, `18`, etc.).
-
-If attach succeeds, the utility validates `card.version` and confirms the active address.
-
-**Checkpoint:** Serial output confirms the Notecard is attached and responsive.
+| Answer | Look at |
+|---|---|
+| `hub.get` | `product` is your Product UID, `device` the device UID that the Server and the routes need |
+| `card.wireless` | `bars` in `net`: 0 or missing means no signal. Check both antennas. |
 
 ---
 
-## Step 4: Run Diagnostics
+## Step 4: Repair
 
-Send:
+From harmless to drastic. After each one send `a`, then `d`.
 
-- `d`
+| Send | What it does | When |
+|---|---|---|
+| `y` | Asks the Notecard to talk to Notehub now (`hub.sync`) | The Notecard works, but Notehub shows nothing new |
+| `u` | Writes the Product UID into the Notecard (`hub.set`). Enter it in the sketch first: `PRODUCT_UID`, near the top. | `product` is empty or wrong. The normal firmware also sets it at each start. |
+| `r` | Sets the Notecard's address back to 0x17 (`card.io`) | `a` found it at another address. The normal firmware looks at 0x17 only. |
+| `c` | Deletes the TankAlarm notes that wait in the Notecard to be sent | Old notes from a bench test would otherwise go out as real readings and alarms |
+| `x` | Restores the Notecard's factory settings (`card.restore`). Asks you to type `RESTORE`. | Last resort |
 
-This runs:
+> ⚠️ `x` deletes every note that was not sent yet and the Notecard's settings, among them the Product UID (the normal firmware writes it again at its start). A changed I2C address and Wi-Fi settings survive it: use `r` for the address.
 
-- `hub.get`
-- `card.version`
-- `card.wireless`
-
-### Pass Criteria
-
-- Requests return JSON responses
-- No persistent `{io}` transport errors
-- No null response failures
-
-If diagnostics fail with transport-level errors, focus on physical bus integrity before cloud configuration.
-
-**Checkpoint:** `Diagnostics complete: PASS`.
+The fleet cannot be set from the device. Assign it in Notehub ([Fleet Setup Guide](FLEET_SETUP_GUIDE.md)).
 
 ---
 
-## Step 5: Apply Recovery Actions (If Needed)
+## Step 5: Back to the Normal Firmware
 
-Use recovery commands in this order (least disruptive to most disruptive).
+- **Client that takes updates over the air:** load the signed client firmware as in [Step 3 of the provisioning guide](CLIENT_MCUBOOT_PROVISIONING_GUIDE.md#step-3-flash-the-first-signed-application).
+- **Server or Viewer:** [Firmware Update Guide, Part 2](FIRMWARE_UPDATE_GUIDE.md#part-2-update-the-server-or-the-viewer-over-usb).
 
-### 5.1 Force Notehub Sync
-
-- Command: `y`
-- Action: Sends `hub.sync`
-- Use when comms are up but cloud delivery appears delayed
-
-### 5.2 Re-apply Hub Configuration
-
-- Command: `u`
-- Action: Sends `hub.set` using values in sketch constants
-- Use when Product UID or fleet configuration is suspected incorrect
-
-> Edit `PRODUCT_UID`, `DEVICE_FLEET`, and `HUB_MODE` in the sketch before upload if you plan to use `u`.
-
-### 5.3 Reset I2C Address to Default
-
-- Command: `r`
-- Action: Sends `card.io` with `{"i2c": -1}` and re-attaches at `0x17`
-- Use when the Notecard address was changed in past testing
-
-### 5.4 Factory Restore (Destructive)
-
-- Command: `x`
-- Action: Sends `card.restore` with `{"delete": true}`
-- Requires typed confirmation: `RESTORE`
-
-Use only when all non-destructive actions fail.
-
-**Checkpoint:** After any recovery action, re-run `a`, then `d` to verify success.
+Then check in its serial output that it starts without a Notecard error, and that its reading or its web page is there again.
 
 ---
 
-## Common Scenarios
+## What the Findings Mean
 
-### Scenario A: `0x17` Not Found in Scan
+**Nothing at 0x17, and `a` finds nothing either.** The Notecard has no power or no contact. Switch the supply off, take the Notecard out and seat it again, check the plug between Opta and carrier, and scan again.
 
-Likely causes:
+**The Notecard answers, then not.** `{io}` errors or "null response" now and then point to a poor contact or a weak supply. Measure the 12-24V while the Notecard sends. Try the Notecard in a device that works, to tell the Notecard from the carrier.
 
-- Notecard not seated correctly
-- Power issue on Notecard/carrier
-- SDA/SCL bus problem
-- Notecard address changed
+**PASS here, but nothing in Notehub.** The bus is fine. Check the Product UID (`hub.get`), the signal (`card.wireless`), then the [routes](NOTEHUB_ROUTES_SETUP.md#troubleshooting).
 
-Actions:
-
-1. Power down and reseat hardware
-2. Re-scan (`s`)
-3. Auto-attach (`a`)
-4. Manual attach (`n`) for alternate addresses
-
-### Scenario B: Attach Works, Diagnostics Fail with `{io}`
-
-Likely causes:
-
-- Unstable I2C bus
-- Intermittent power
-- Hardware fault on carrier or Notecard
-
-Actions:
-
-1. Verify stable supply voltage
-2. Try a different USB cable and power source
-3. Re-run scan and diagnostics
-4. Swap Notecard into known-good hardware to isolate board vs module
-
-### Scenario C: Diagnostics Pass but System Still Offline in Notehub
-
-Likely causes:
-
-- Product UID mismatch
-- Fleet or route configuration mismatch
-- Cloud-side routing issues
-
-Actions:
-
-1. Use `u` (hub.set) with verified Product UID
-2. Use `y` (hub.sync)
-3. Validate routes in Notehub
-4. Review [NOTEHUB_ROUTES_SETUP.md](NOTEHUB_ROUTES_SETUP.md)
+**The bus hangs only with the A0602 plugged in.** The Notecard and the expansion share one bus. Test without the expansion, then with it.
 
 ---
 
-## Returning to Production Firmware
-
-After diagnostics/recovery:
-
-1. Re-open the target production sketch (Client/Server/Viewer).
-2. Upload normal firmware back to device.
-3. Verify serial startup logs.
-4. Confirm telemetry/commands flow in dashboard and Notehub.
-
-**Final Checkpoint:** Production firmware reports normal Notecard operation without `{io}` errors.
-
----
-
-## Quick Command Reference
+## All Commands
 
 | Command | Action |
 |---------|--------|
-| `h` / `?` | Show menu |
-| `s` | Scan I2C bus |
-| `p` | Print attach/status |
-| `a` | Auto-detect and attach Notecard |
-| `n` | Manual Notecard address attach |
-| `d` | Run diagnostics (`hub.get`, `card.version`, `card.wireless`) |
-| `u` | Send `hub.set` |
-| `y` | Send `hub.sync` |
-| `r` | Reset I2C address to default (`0x17`) |
-| `x` | Factory restore (`card.restore`) |
-
----
-
-## Troubleshooting Checklist
-
-Before escalating support, confirm all of the following:
-
-- [ ] I2C scan shows expected devices
-- [ ] Utility can attach to Notecard
-- [ ] `d` diagnostics pass
-- [ ] Address reset (`r`) attempted if needed
-- [ ] Hub config (`u`) validated with correct Product UID
-- [ ] Cloud route setup verified
-- [ ] Production firmware re-uploaded and verified
+| `h` or `?` | Show the menu |
+| `s` | Scan the I2C bus |
+| `p` | Show whether a Notecard is attached, and at which address |
+| `a` | Find the Notecard and attach to it |
+| `n` | Attach at an address that you type in (hexadecimal, such as `17`) |
+| `d` | Run the diagnostics |
+| `y` | `hub.sync` |
+| `u` | `hub.set` with the values in the sketch |
+| `r` | Set the Notecard's I2C address back to 0x17 |
+| `c` | Delete the waiting outbound notes |
+| `x` | Restore the factory settings |
 
 ---
 
 ## Related Guides
 
 - [Troubleshooting Guide](TROUBLESHOOTING_GUIDE.md)
-- [Client Installation Guide](CLIENT_INSTALLATION_GUIDE.md)
-- [Server Installation Guide](SERVER_INSTALLATION_GUIDE.md)
-- [Firmware Communication Guide](FIRMWARE_COMMUNICATION_GUIDE.md)
+- [Firmware Communication Guide](FIRMWARE_COMMUNICATION_GUIDE.md): every note that the devices send
 - [Notehub Routes Setup](NOTEHUB_ROUTES_SETUP.md)
