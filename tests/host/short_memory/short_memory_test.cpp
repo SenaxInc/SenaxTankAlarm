@@ -725,6 +725,20 @@ static void testTexts() {
         }
       });
   CHECK(all >= 2 && fewer >= 5 && told >= 3 && others >= 2);
+  // Who has the text is known by the number, however it is written by the next try.
+  for (const char *phone : {"(918) 555-0101", "1 918 555 0101", "918.555.0101", "+19185550111", "+9185550101"}) {
+    start();
+    files[CONTACTS_PATH] = CONTACTS;
+    texted = charger::Texted();
+    CHECK(sendSmsAlert(MESSAGE, "dev:1_1", "smsAlertRecipients", &failed, &texted) == 2);
+    std::string rewritten = CONTACTS;
+    rewritten.replace(rewritten.find("+19185550101"), 12, phone);
+    files[CONTACTS_PATH] = rewritten;
+    const uint8_t again = samePhoneNumber(phone, "+19185550101") ? 0 : 1;
+    CHECK(sendSmsAlert(MESSAGE, "dev:1_1", "smsAlertRecipients", &failed, &texted) == again && !failed);
+    CHECK(notecard.texts.size() == 2U + again && (again == 0 || notecard.texts[2] == textTo(phone)));
+    CHECK(again == (phone[0] == '+' ? 1 : 0));
+  }
 
   int one = 0, none = 0;
   bool said = false;

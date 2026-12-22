@@ -309,7 +309,7 @@ assert all(line.lstrip().startswith('//') for line in between_them.split('\n') i
 once(report, '      appendPanelDayToDaily(doc, reportEpoch);\n    }\n\n    JsonArray sensors = doc["sensors"].to<JsonArray>();\n',
      'sendDailyReport()')
 # Nothing is published, counted or started over before the check.
-for later in ['    const bool safe = publishNote(DAILY_FILE, doc, syncNow);\n', '  gCurrentLoopI2cErrors = 0;\n',
+for later in ['    const bool safe = publishNote(DAILY_FILE, doc, syncNow, &sent);\n', '  gCurrentLoopI2cErrors = 0;\n',
               '  gSolarManager.resetModbusErrorStats();\n',
               '    publishNote(ALARM_FILE, doc, true);\n']:
     once(report, later, 'sendDailyReport()')
@@ -439,21 +439,22 @@ once(report_code, '        } else if (doc.overflowed()) {\n'
                   '          Serial.println(F("Daily report entry skipped; out of memory"));\n'
                   '          ++leftOutForMemory;\n          ++monitorCursor;\n        } else {\n', 'sendDailyReport()')
 assert report_code.count('leftOutForMemory') == 4, report_code.count('leftOutForMemory')  # defined, counted, asked, told
-# The report's last part asks the Notecard for the sync. Whether the last part did, and was not lost,
-# is kept at the one place that publishes a part, and asked once, after the parts and before the
-# report's end: when it did not, the client asks the Notecard itself, if that takes notes and a part
-# was not lost.
+# The report's last part asks the Notecard for the sync. Whether the Notecard took it, and so was
+# asked, is kept at the one place that publishes a part, and looked at once, after the parts and before
+# the report's end: when it did not, and has another part, the client asks for the sync by itself.
 # The watchdog is kicked before that request and right after it, answered or not (Copilot's
 # twenty-ninth review): the Notecard library waits up to 30 seconds for its answer, and the pass
 # can then go on to safeSleep() with no other kick. Every kick of the report is dfuKickWatchdog(),
 # which daily_harness.cpp traces (testSyncWhenTheLastIsLeftOut() runs the request slow).
 once(report_code, '    bool syncNow = (monitorCursor >= eligibleCount);\n'
-                  '    const bool safe = publishNote(DAILY_FILE, doc, syncNow);\n'
+                  '    bool sent = false;\n'
+                  '    const bool safe = publishNote(DAILY_FILE, doc, syncNow, &sent);\n'
                   '    if (part == 0) {\n      firstPartSafe = safe;\n    }\n'
-                  '    queuedAny = queuedAny || safe;\n    lastPartSynced = syncNow && safe;\n    ++part;\n  }\n', 'sendDailyReport()')
+                  '    queuedAny = queuedAny || safe;\n    sentAny = sentAny || sent;\n'
+                  '    lastPartSynced = syncNow && sent;\n    ++part;\n  }\n', 'sendDailyReport()')
 once(report_code, '  bool lastPartSynced = false;', 'sendDailyReport()')
 assert report_code.count('lastPartSynced') == 3, report_code.count('lastPartSynced')  # defined, set, asked
-sync_code = ('  if (queuedAny && !lastPartSynced && gNotecardAvailable) {\n'
+sync_code = ('  if (sentAny && !lastPartSynced) {\n'
              '    dfuKickWatchdog();\n'
              '    J *syncReq = notecard.newRequest("hub.sync");\n'
              '    if (syncReq == nullptr || !notecard.sendRequest(syncReq)) {\n'
@@ -462,7 +463,7 @@ sync_code = ('  if (queuedAny && !lastPartSynced && gNotecardAvailable) {\n'
              '    dfuKickWatchdog();\n'
              '  }\n')
 once(report_code, sync_code, 'sendDailyReport()')
-assert report_code.index('    lastPartSynced = syncNow && safe;\n') < report_code.index(sync_code) \
+assert report_code.index('    lastPartSynced = syncNow && sent;\n') < report_code.index(sync_code) \
     < report_code.index('    publishNote(ALARM_FILE, doc, true);\n'), 'where the sync is asked for'
 assert report_code.count('notecard.') == 2, report_code.count('notecard.')
 assert report_code.count('dfuKickWatchdog();') == 2, report_code.count('dfuKickWatchdog();')

@@ -1733,7 +1733,7 @@ static const char *alarmPendingName(uint8_t code);
 static bool digitalAlarmCondition(const MonitorConfig &cfg, float value, bool &triggerOnActivated);
 static bool checkAlarmRateLimit(uint8_t idx, const char *alarmType);
 static void sendDailyReport();
-static bool publishNote(const char *fileName, JsonDocument &doc, bool syncNow);
+static bool publishNote(const char *fileName, JsonDocument &doc, bool syncNow, bool *sent = nullptr);
 static bool bufferNoteForRetry(const char *fileName, const char *payload, bool syncNow);
 static void flushBufferedNotes();
 static void pruneNoteBufferIfNeeded();
@@ -10043,7 +10043,8 @@ static void sendDailyReport() {
   uint8_t part = 0;
   bool queuedAny = false;        // a part is with the Notecard, or buffered
   bool firstPartSafe = false;    // the one with the solar block is
-  bool lastPartSynced = false;   // the last one is, and asked the Notecard for a sync
+  bool sentAny = false;          // a part is with the Notecard
+  bool lastPartSynced = false;   // the last one is, and asked it for a sync
   uint8_t leftOutForMemory = 0;  // monitors that were left out for lack of memory
 
   // Best available voltage for daily report:
@@ -10200,12 +10201,14 @@ static void sendDailyReport() {
 
     doc["m"] = (monitorCursor < eligibleCount);  // more parts follow (its place taken above)
     bool syncNow = (monitorCursor >= eligibleCount);
-    const bool safe = publishNote(DAILY_FILE, doc, syncNow);
+    bool sent = false;
+    const bool safe = publishNote(DAILY_FILE, doc, syncNow, &sent);
     if (part == 0) {
       firstPartSafe = safe;
     }
     queuedAny = queuedAny || safe;
-    lastPartSynced = syncNow && safe;
+    sentAny = sentAny || sent;
+    lastPartSynced = syncNow && sent;
     ++part;
   }
 
@@ -10219,11 +10222,11 @@ static void sendDailyReport() {
   }
   // The report's last part asks the Notecard for the sync that sends the report at once. A part
   // that expected more to follow did not ask, and when every monitor after it was then left
-  // out, or the last part was lost, it was the last all the same: the report would wait for the
-  // Notecard's next sync of its own, which can be 6 hours away on a solar client. So the sync is
-  // asked for here. (Not of a Notecard that takes no notes: the parts are then in the note
-  // buffer, and go to the Notecard later without that sync.)
-  if (queuedAny && !lastPartSynced && gNotecardAvailable) {
+  // out, or the Notecard did not take the last part, it was the last all the same: the report would
+  // wait for the Notecard's next sync of its own, which can be 6 hours away on a solar client. So
+  // the sync is asked for here. (Not where the Notecard has no part of it. What waits in the note
+  // buffer goes to it later, the last part with a sync.)
+  if (sentAny && !lastPartSynced) {
     // As before each note above: a request to the Notecard can hold the loop for up to 29
     // seconds (the Notecard library's time limit for a request) while the modem is busy. So the
     // watchdog is kicked after the request too, answered or not. Where no I2C alarm follows
@@ -10492,9 +10495,13 @@ static bool noteTextBroken(const char *payload) {
 // flushBufferedNotes() sends it later. False when it is lost: there was no memory for it, or
 // neither of the two took it. Most callers do not ask, as their next note says the same or more; an
 // alarm that is told only once does (sendChargerAlarm()), and the daily report, which ends the
-// charger's day (sendDailyReport()).
+// charger's day (sendDailyReport()). `sent`, when given, says whether the Notecard took it, with
+// `syncNow` for a sync at once: a note in the buffer asks for that when it goes out.
 // (tests/host/charger_watch lifts this function from this file by name, and runs it.)
-static bool publishNote(const char *fileName, JsonDocument &doc, bool syncNow) {
+static bool publishNote(const char *fileName, JsonDocument &doc, bool syncNow, bool *sent) {
+  if (sent) {
+    *sent = false;
+  }
   // Build serialized payload once for both live send and buffering
   // fileName is already a plain .qo notefile name (e.g., "telemetry.qo")
   // Cross-device routing is handled by Notehub Routes — no fleet: prefix needed
@@ -10592,6 +10599,9 @@ static bool publishNote(const char *fileName, JsonDocument &doc, bool syncNow) {
       gLastSuccessfulNotecardComm = millis();
       gLastSuccessfulNoteSend = millis();
       gNotecardFailureCount = 0;
+      if (sent) {
+        *sent = true;
+      }
       flushBufferedNotes();
     }
   } else {

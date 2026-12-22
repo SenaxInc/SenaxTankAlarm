@@ -313,6 +313,8 @@ static void sendPowerStateChange(PowerState, PowerState to, float) { gStates += 
 
 static bool gHeapIsEmpty = false;  // for publishNote()'s own buffer
 static void *hostMalloc(size_t size) { return gHeapIsEmpty ? nullptr : malloc(size); }
+// As the sketch declares it: the lifter's own declarations have no default arguments.
+static bool publishNote(const char *fileName, JsonDocument &doc, bool syncNow, bool *sent = nullptr);
 
 #define malloc hostMalloc
 #include <charger_client_lifted.inc>
@@ -1156,7 +1158,7 @@ static void testAlarmNotes() {
                              "\"bv\":12.8}");
   CHECK(block().find("\"flt\":[16,66,192],") != std::string::npos);
   // That LOAD is on again is told once it has lasted an hour.
-  nextPolls(53);
+  nextPolls(54);
   CHECK_NUM(gNotes.size(), 1);
   nextPoll();
   CHECK_NUM(gNotes.size(), 2);
@@ -1391,10 +1393,10 @@ static void testAlarmByTheBattery() {
   CHECK(gNotes[0].json.find("\"load_cut_near\",\"lvd\":11.12,") != std::string::npos);
 }
 
-// publishNote() says whether the note is safe: with the Notecard, or else in the note buffer. For a
-// note that fits its own buffer, and for a longer one, which takes memory from the heap; with `sync`
-// and without. A request that there was not the memory to make whole does not go out, and does not
-// count against the Notecard.
+// publishNote() says whether the note is safe: with the Notecard, or else in the note buffer, and which
+// of the two to one who asks. For a note that fits its own buffer, and for a longer one, which takes
+// memory from the heap; with `sync` and without. A request that there was not the memory to make whole
+// does not go out, and does not count against the Notecard.
 static void testWhetherANoteIsSafe() {
   for (size_t size : {20u, 3000u}) {
     for (int combination = 0; combination < FakeNotecard::ANSWERS * 8; ++combination) {
@@ -1408,7 +1410,8 @@ static void testWhetherANoteIsSafe() {
       doc["text"] = std::string(size, 'x');
       const std::string json = jsonOf(doc);
       const bool taken = available && (answer == FakeNotecard::TAKES_IT || (answer == FakeNotecard::NO_SYNC && !sync));
-      CHECK(publishNote("alarm.qo", doc, sync) == (taken || buffer));
+      bool sent = !taken;
+      CHECK(publishNote("alarm.qo", doc, sync, &sent) == (taken || buffer) && sent == taken);
       CHECK_NUM(gNotes.size(), taken || buffer ? 1 : 0);
       if (!gNotes.empty()) {
         CHECK_TEXT(gNotes[0].json, json);
@@ -1424,7 +1427,8 @@ static void testWhetherANoteIsSafe() {
     gHeapIsEmpty = true;
     JsonDocument doc;
     doc["text"] = std::string(size, 'x');
-    CHECK(publishNote("alarm.qo", doc, true) == (size < 2000));
+    bool sent = size >= 2000;
+    CHECK(publishNote("alarm.qo", doc, true, &sent) == (size < 2000) && sent == (size < 2000));
     CHECK_NUM(gNotes.size(), size < 2000 ? 1 : 0);
   }
   // Notes that just fit its own buffer of 2048 characters, or just do not.

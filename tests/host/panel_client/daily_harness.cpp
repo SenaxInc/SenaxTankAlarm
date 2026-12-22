@@ -132,23 +132,31 @@ struct Note {
   std::string file, json;
   bool sync;
   double clock;  // where the clock stood as the note went out
+  bool sent;     // the Notecard has it, and not the note buffer
 };
 static std::vector<Note> gNotes;
-// The parts of a report that neither the Notecard nor the note buffer takes, by their number.
-static std::set<int> gLostParts;
+// The parts of a report that the Notecard does not take, by their number: those that go into the note
+// buffer, and those that it does not take either.
+static std::set<int> gBufferedParts, gLostParts;
 static std::vector<std::string> gLostNotes;
 // As the sketch's publishNote() begins (daily_extract.py checks that it does): the schema and the
-// firmware version go into the note itself. It says whether the note is safe.
-static bool publishNote(const char *fileName, JsonDocument &doc, bool syncNow) {
+// firmware version go into the note itself. It says whether the note is safe, and whether it is the
+// Notecard that has it (tests/host/charger_watch runs the sketch's own).
+static bool publishNote(const char *fileName, JsonDocument &doc, bool syncNow, bool *sent = nullptr) {
   doc["_sv"] = NOTEFILE_SCHEMA_VERSION;
   doc["fv"] = FIRMWARE_VERSION;
   std::string json;
   serializeJson(doc, json);
-  if (gLostParts.count(doc["p"] | -1) != 0) {
+  const int part = doc["p"] | -1;
+  const bool lost = gLostParts.count(part) != 0, taken = gNotecardAvailable && !lost && gBufferedParts.count(part) == 0;
+  if (sent != nullptr) {
+    *sent = taken;
+  }
+  if (lost) {
     gLostNotes.push_back(json);
     return false;
   }
-  gNotes.push_back({fileName, json, syncNow, gNow});
+  gNotes.push_back({fileName, json, syncNow, gNow, taken});
   return true;
 }
 // The Notecard, for the one request that sendDailyReport() makes of it itself: the sync of a
@@ -412,6 +420,7 @@ static void start(uint8_t monitors, bool dailyOn) {
   gNow = 1796400030.5;
   gClockStep = 0.0;
   gNotes.clear();
+  gBufferedParts.clear();
   gLostParts.clear();
   gLostNotes.clear();
   gRequests.clear();
@@ -544,12 +553,12 @@ static void printNotes(const char *title) {
 // The sync that sends a report at once, of the one report whose notes are in gNotes (they come
 // first, before any alarm of the report's end). Its last part asks for it, and no part before
 // the last. When the last part did not ask (it expected more to follow, and every monitor after
-// it was left out for lack of memory), the client asks the Notecard itself: once, by the
-// request of that name, after the report's parts, and only of a Notecard that takes notes.
-// Returns whether it had to.
+// it was left out for lack of memory), or the Notecard did not take it, the client asks the Notecard
+// itself: once, by the request of that name, after the report's parts, and only where the Notecard has
+// one of them. Returns whether it had to.
 static bool checkSync() {
   size_t dailies = 0;
-  bool earlyAsked = false, lastAsked = false, inARow = true;
+  bool earlyAsked = false, lastAsked = false, inARow = true, anySent = false, lastSent = false;
   for (size_t n = 0; n < gNotes.size(); ++n) {
     if (gNotes[n].file != DAILY_FILE) {
       continue;
@@ -561,12 +570,14 @@ static bool checkSync() {
       earlyAsked = true;
     }
     lastAsked = gNotes[n].sync;
+    lastSent = gNotes[n].sent;
+    anySent = anySent || lastSent;
     ++dailies;
   }
   CHECK(dailies > 0);
   CHECK(inARow);
   CHECK(!earlyAsked);
-  const bool wanted = dailies > 0 && !lastAsked && gNotecardAvailable;
+  const bool wanted = anySent && !(lastAsked && lastSent);
   CHECK_NUM(gRequests.size(), wanted ? 1 : 0);
   if (wanted) {
     ++gRequestsExpected;
@@ -2484,32 +2495,36 @@ static void testSyncWhenTheLastIsLeftOut() {
   }
 }
 
-// A part that neither the Notecard nor the note buffer takes is lost, and the sync that it asked for
-// with it. Where that is the last one and the other is safe, the client asks for the sync itself. Of
-// a report that is lost whole there is nothing to send.
-static void testSyncWhenAPartIsLost() {
-  printf("== the sync of a report of two parts that loses one, or both\n");
+// A part that the Notecard does not take is in the note buffer, or lost where that does not take it
+// either, and the sync that it asks for waits with it, or is lost. Where that is the last one and the
+// Notecard has the other, the client asks for the sync itself. Where it has none there is nothing to
+// send.
+static void testSyncWhenAPartIsNotSent() {
+  printf("== the sync of a report of two parts, of which the Notecard does not take one, or both\n");
+  enum { SENT, BUFFERED, LOST };
   for (bool available : {true, false}) {
-    for (unsigned lost = 0; lost < 4; ++lost) {
-      clientSixMonitors();
-      gNotecardAvailable = available;
-      if ((lost & 1) != 0) {
-        gLostParts.insert(0);
+    for (int first : {SENT, BUFFERED, LOST}) {
+      for (int last : {SENT, BUFFERED, LOST}) {
+        clientSixMonitors();
+        gNotecardAvailable = available;
+        for (int part = 0; part < 2; ++part) {
+          const int what = part == 0 ? first : last;
+          if (what != SENT) {
+            (what == LOST ? gLostParts : gBufferedParts).insert(part);
+          }
+        }
+        reportPass(true);
+        CHECK_NUM(gLostNotes.size(), gLostParts.size());
+        CHECK_NUM(gNotes.size(), 2 - gLostParts.size());
+        CHECK_NUM(countText(gSerial, "Daily report queued\n"), first == LOST && last == LOST ? 0 : 1);
+        if (!gNotes.empty()) {
+          CHECK(checkSync() == (available && first == SENT && last != SENT));
+        }
+        CHECK_NUM(gRequests.size(), available && first == SENT && last != SENT ? 1 : 0);
+        // The report's end runs whatever became of the parts.
+        CHECK_NUM(gCurrentLoopI2cErrors, 0);
+        CHECK_NUM(gModbusResets, 1);
       }
-      if ((lost & 2) != 0) {
-        gLostParts.insert(1);
-      }
-      reportPass(true);
-      CHECK_NUM(gLostNotes.size(), gLostParts.size());
-      CHECK_NUM(gNotes.size(), 2 - gLostParts.size());
-      CHECK_NUM(countText(gSerial, "Daily report queued\n"), lost == 3 ? 0 : 1);
-      if (lost < 3) {
-        CHECK(checkSync() == (available && lost == 2));
-      }
-      CHECK_NUM(gRequests.size(), available && lost == 2 ? 1 : 0);
-      // The report's end runs whatever was lost.
-      CHECK_NUM(gCurrentLoopI2cErrors, 0);
-      CHECK_NUM(gModbusResets, 1);
     }
   }
 }
@@ -4003,7 +4018,7 @@ int main() {
   testProfileOfADayHeldOver();
   testProfileAtTheReportsTime();
   testSyncWhenTheLastIsLeftOut();
-  testSyncWhenAPartIsLost();
+  testSyncWhenAPartIsNotSent();
   testEntryWithoutASlot();
   testLargestEntryFits();
   testLargestFirstPartFits();

@@ -144,6 +144,7 @@ What the SunSaver MPPT knows beside a poll's four values: whether it is about to
 - `Alert`, `writeAlert()`, `readAlert()`, `describeAlert()` - The alarm's note and its text, which fits into 160 characters
 - `Record`, `noteAlert()`, `noteDay()`, `writePage()` - The server's side: what is known of a client's charger, by its alarms and daily reports (one without `chg` says that nothing was read), and the client's `chg` for the site page's badge
 - `wantsText()`, `notTold()`, `owe()`, `Owed`, `noteTold()`, `standing()`, `overruled()` - Which alarms get a text and an email, which of their faults were not told within the last 12 hours, or were over in between, what is still owed of the one and of the other, that one went out, and which of the faults that it tells of, or whether all of it, is over by now
+- `hold()`, `tellsHeld()` - The last alarm of LOAD that was not told because the one before it said the same, until a note that comes late shows that LOAD was otherwise in between
 - `Texted` - The phone numbers that a text went out to, for the next try at the others
 
 ### TankAlarm_Battery.h

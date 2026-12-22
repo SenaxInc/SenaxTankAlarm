@@ -3707,6 +3707,8 @@ static PanelClient *takePanelArrival(const panelday::Arrival &arrival);
 static uint8_t sendOwedPanelAlerts(PanelClient &client, uint8_t fromKind, uint8_t toKind, uint8_t *refused);
 static void retryOwedPanelAlerts();
 static bool noteChargerAlarm(ClientMetadata &meta, JsonDocument &doc, double epoch);
+static void tellNewChargerAlarm(ClientMetadata &meta, const char *site, charger::Alert alert, uint32_t at);
+static void tellHeldChargerAlarm(ClientMetadata &meta, const char *site);
 static void tellChargerAlarm(ClientMetadata &meta, const char *site, uint8_t kind, uint8_t way);
 static void retryOwedChargerAlarms();
 static void unlinkPanelClient(uint8_t at);
@@ -15976,7 +15978,9 @@ static void handleTelemetry(JsonDocument &doc, double epoch) {
 // the solar panel's do: the client tells each of these alarms once, and the warning that LOAD is about
 // to be switched off can be the last that a client running from it says. What is not told is one
 // that came late, after a newer note that says otherwise, and what was told less than 12 hours ago, as
-// a client that restarted would say again (charger::wantsText(), and for each fault notTold()).
+// a client that restarted would say again (charger::wantsText(), and for each fault notTold()). Of
+// LOAD's alarms the last one of those is kept for a while: a late note can show that it was news
+// (tellHeldChargerAlarm()).
 static bool noteChargerAlarm(ClientMetadata &meta, JsonDocument &doc, double epoch) {
   charger::Alert alert;
   if (!charger::readAlert(doc.as<JsonObjectConst>(), &alert)) {
@@ -15985,20 +15989,35 @@ static bool noteChargerAlarm(ClientMetadata &meta, JsonDocument &doc, double epo
   const double now = currentEpoch();
   const uint32_t at = panelday::noteTime(doc["t"] | 0.0, epoch, now);
   charger::noteAlert(alert, at, &meta.solarCharger);
-  if (!(doc["se"] | false)) {
-    return true;
+  if (doc["se"] | false) {
+    if (charger::wantsText(alert, at, (uint32_t)now, meta.solarCharger)) {
+      tellNewChargerAlarm(meta, doc["s"] | "", alert, at);
+    } else {
+      charger::hold(alert, at, &meta.solarCharger);
+      Serial.println(F("Solar charger alarm text and email not sent: told lately, or a newer note came before it"));
+    }
   }
-  if (!charger::wantsText(alert, at, (uint32_t)now, meta.solarCharger)) {
-    Serial.println(F("Solar charger alarm text and email not sent: told lately, or a newer note came before it"));
-    return true;
-  }
-  alert.faults = charger::notTold(alert.faults, (uint32_t)now, meta.solarCharger);
-  const uint8_t kind = charger::kindOf(alert.event);
-  for (uint8_t way = 0; way < charger::WAYS; ++way) {
-    charger::owe(alert, at, &meta.solarCharger.owed[kind][way]);
-    tellChargerAlarm(meta, doc["s"] | "", kind, way);
-  }
+  tellHeldChargerAlarm(meta, doc["s"] | "");
   return true;
+}
+
+// An alarm that is news gets its text and its email, of the faults with those that were not told lately.
+static void tellNewChargerAlarm(ClientMetadata &meta, const char *site, charger::Alert alert, uint32_t at) {
+  alert.faults = charger::notTold(alert.faults, (uint32_t)currentEpoch(), meta.solarCharger);
+  for (uint8_t way = 0; way < charger::WAYS; ++way) {
+    charger::owe(alert, at, way, &meta.solarCharger);
+    tellChargerAlarm(meta, site, charger::kindOf(alert.event), way);
+  }
+}
+
+// After a note of the client's was taken, an alarm or a daily report: it can have come late, and show
+// that the last alarm of LOAD's that was not told, as told lately, is news after all.
+static void tellHeldChargerAlarm(ClientMetadata &meta, const char *site) {
+  charger::Alert alert;
+  uint32_t at;
+  if (charger::tellsHeld((uint32_t)currentEpoch(), &alert, &at, &meta.solarCharger)) {
+    tellNewChargerAlarm(meta, site, alert, at);
+  }
 }
 
 // Sends the text, or the email, that is owed of a client's solar charger. What is not sent (the
@@ -16013,7 +16032,7 @@ static void tellChargerAlarm(ClientMetadata &meta, const char *site, uint8_t kin
   const bool uidKnown = way == charger::BY_TEXT || gServerUid[0] != '\0' || (now > 0.0 && learnServerUid(true));
   if (now > 0.0 && uidKnown) {
     // Without the faults that are over by now, though others that joined them are not.
-    owed.alert.faults = charger::standing(owed.alert.faults, meta.solarCharger);
+    owed.alert.faults = charger::standing(owed.alert.faults, owed.at, meta.solarCharger);
     char message[160];
     charger::describeAlert(owed.alert, site[0] != '\0' ? site : meta.clientUid, message, sizeof(message));
     uint8_t queued;
@@ -16035,7 +16054,7 @@ static void tellChargerAlarm(ClientMetadata &meta, const char *site, uint8_t kin
     // The wait for the Notecard's answer can take most of the watchdog's time.
     dfuKickWatchdog();
     if (queued > 0) {
-      charger::noteTold(owed.alert, (uint32_t)now, &meta.solarCharger);
+      charger::noteTold(owed.alert, owed.at, (uint32_t)now, &meta.solarCharger);
     }
   }
   if (!failed) {
@@ -16610,8 +16629,10 @@ static void handleDaily(JsonDocument &doc, double epoch) {
   // says that nothing was read of the charger, which matters where one was heard of before, or is by
   // an older note that comes later. Not of a report that reached the server before, as above: one
   // without a time of its own takes the time of the note that brings it, and would pass for a newer one
-  // the second time. The block has the report's time to the second, "at", as the charger's alarms have
-  // theirs; `t` is cut to the minute.
+  // the second time. (Two reports without one can be alike. A client makes such ones only until its
+  // Notecard has first reached Notehub, where that gets the time: they come together, and the second
+  // says nothing new.) The block has the report's time to the second, "at", as the charger's alarms
+  // have theirs; `t` is cut to the minute.
   if (!dailySolar.isNull()) {
     const uint32_t report = panelday::reportHash(doc.as<JsonVariantConst>());
     const JsonObjectConst chg = dailySolar["chg"].as<JsonObjectConst>();
@@ -16623,6 +16644,7 @@ static void handleDaily(JsonDocument &doc, double epoch) {
       gChargerReportsTaken.add(report);
       const double reported = dailySolar["at"] | (doc["t"] | 0.0);
       charger::noteDay(chg, panelday::noteTime(reported, epoch, currentEpoch()), &meta->solarCharger);
+      tellHeldChargerAlarm(*meta, doc["s"] | "");
     }
   }
 

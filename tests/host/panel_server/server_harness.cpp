@@ -13257,6 +13257,38 @@ static void testChargerAlarmsOwedAndNewer() {
     CHECK_TEXT(chargerOwed(), "");
   } while (std::next_permutation(arrival, arrival + 3));
 
+  // Two faults of one alarm are owed. By the next report one of them is over, and by the one after that it
+  // is back, which is another alarm's: this one's text has the other fault alone.
+  freshServer();
+  siteKnown(kSilas, "Silas");
+  gSmsRefused = true;
+  gCardRefusing = "Silas";
+  chargerAlarm(0, "charger_fault", ",\"flt\":[16,1,0]");
+  chargerReport(kDay0 + 100, 100, "{\"ls\":1,\"flt\":[16,0,0]}");
+  chargerReport(kDay0 + 200, 200, "{\"ls\":1,\"flt\":[16,1,0]}");
+  gSmsRefused = false;
+  gCardRefusing.clear();
+  passesAfter(300000);
+  CHECK_TEXT(newTexts(), std::string("Silas: the solar charger reports: ") + kPanelTooHigh);
+  chargerAlarm(190, "charger_fault", ",\"flt\":[0,1,0]", true, 600);
+  CHECK_TEXT(newTexts(), kChargerFault);
+
+  // Two alarms, each of a fault, go out by one text, and then the report of between them comes: the first
+  // fault was over by that, and is news when it is back. The other one is not.
+  freshServer();
+  siteKnown(kSilas, "Silas");
+  gSmsRefused = true;
+  gCardRefusing = "Silas";
+  chargerAlarm(0, "charger_fault", ",\"flt\":[0,1,0]");
+  chargerAlarm(200, "charger_fault", ",\"flt\":[16,0,0]");
+  gSmsRefused = false;
+  gCardRefusing.clear();
+  passesAfter(300000);
+  CHECK_TEXT(newTexts(), std::string("Silas: the solar charger reports: short circuit on LOAD, ") + kPanelTooHigh);
+  chargerReport(kDay0 + 100, 700, "{\"ls\":1,\"flt\":[0,0,0]}");
+  chargerAlarm(800, "charger_fault", ",\"flt\":[16,1,0]");
+  CHECK_TEXT(newTexts(), kChargerFault);
+
   // The Notecard took a fault's email, and its answer was lost; an older fault, whose note is late, joins
   // it. The next email names both and has the newer one's time: by an id of its own, as the bridge would
   // take one with the first one's id for the same email, and drop it.
@@ -13403,6 +13435,63 @@ static void testChargerAlarmsAreNewsAgain() {
       CHECK_TEXT(newTexts(), "");
     }
   }
+}
+
+// A warning that says what the last text said is held back, and told after all once a note of between the
+// two comes, late: a daily report or an alarm, also one that asks for no text.
+static void testChargerWarningHeldBack() {
+  const char *const kLvd = ",\"lvd\":11.5";
+  const uint32_t HOUR = 3600;
+  for (int way = 0; way < 3; ++way) {
+    const bool byReport = way == 0;
+    const auto comesLate = [&](uint32_t later) {
+      if (byReport) {
+        chargerReport(kDay0 + 3 * HOUR, 3 * HOUR + later, "{\"ls\":1,\"lvd\":11.5}");
+      } else {
+        chargerAlarm(3 * HOUR, "load_cut_clear", kLvd, way == 1, later);
+      }
+    };
+    for (bool asked : {true, false}) {  // whether the second warning asks for a text and an email
+      freshServer();
+      siteKnown(kSilas, "Silas");
+      chargerAlarm(0, "load_cut_near", kLvd);
+      CHECK_TEXT(newTexts(), kNearText);
+      chargerAlarm(6 * HOUR, "load_cut_near", ",\"lvd\":11.6", asked);
+      CHECK_TEXT(newTexts(), "");
+      CHECK((gSerial.find(kNotToldLine) != std::string::npos) == asked);
+      gSmsRefused = true;
+      comesLate(4 * HOUR);
+      // As any other: what is not taken is tried again. The email's id has the warning's own time.
+      CHECK_TEXT(chargerOwed(), asked ? "load_cut_near:t" : "");
+      CHECK_TEXT(gEmails.empty() ? "" : gEmails[0].id, asked ? "dev:860000000099999-load_cut_near-dev:860000000000001-1796392800-0" : "");
+      CHECK_TEXT(chargerJson(), "{\"at\":1796392800,\"ls\":1,\"cut\":1,\"lvd\":11.6}");
+      gSmsRefused = false;
+      passesAfter(300000);
+      std::string second = kNearText;
+      second.replace(second.find("11.5V"), 5, "11.6V");
+      CHECK_TEXT(newTexts(), asked ? second : "");
+      // Once: the note a second time brings nothing.
+      comesLate(4 * HOUR + 600);
+      chargerAlarm(8 * HOUR, "load_cut_near", kLvd);
+      CHECK_TEXT(newTexts(), asked ? "" : kNearText);
+      CHECK(gLiveJ == 0 && gOpenFiles == 0);
+    }
+  }
+
+  // The first warning's text and email go out at the second try. By a note of before that, and of after
+  // the warning, it was over: the next warning is news.
+  freshServer();
+  siteKnown(kSilas, "Silas");
+  gSmsRefused = true;
+  gCardRefusing = "Silas";
+  chargerAlarm(0, "load_cut_near", kLvd);
+  gSmsRefused = false;
+  gCardRefusing.clear();
+  passesAfter(300000);
+  CHECK_TEXT(newTexts(), kNearText);
+  chargerAlarm(60, "load_cut_clear", kLvd, false, 600);
+  chargerAlarm(1200, "load_cut_near", kLvd);
+  CHECK_TEXT(newTexts(), kNearText);
 }
 
 // The email's id begins with the server's own device UID, which its Notecard may not have given yet. The
@@ -13855,18 +13944,40 @@ static void testChargerTextToSomeNumbers() {
   CHECK(gSmsTo.size() == 3 && gSmsTo[2] == kNumbers[1] && gSms.size() == 5 && gEmails.size() == 2);
   CHECK(gSms[4] == gSms[2] && gSms[4].find("switched its LOAD output off") != std::string::npos);
 
-  // So is another fault: the text that joins the two goes to all.
-  threeNumbers();
-  gCardRefusing = kNumbers[2];
-  chargerAlarm(0, "charger_fault", ",\"flt\":[0,1,0]");
-  gSmsTo.clear();
-  chargerAlarm(200, "charger_fault", ",\"flt\":[0,2,0]");
-  gCardRefusing.clear();
-  passesAfter(300000);
-  CHECK(gSmsTo == (std::vector<std::string>{kNumbers[0], kNumbers[1], kNumbers[2]}));
-  CHECK(gSms.size() == 5 && gSms[4] == gSms[2]);
-  CHECK_TEXT(gSms.back(), "Silas: the solar charger reports: short circuit on LOAD, overload on LOAD (battery 11.7V).");
-  CHECK_TEXT(chargerOwed(), "");
+  // Another fault is too, and the text of the one before it is still for those who lack it: each number is
+  // told once of either, by two texts or by one that joins them, whichever of two numbers are refused
+  // each of the first three times.
+  const std::string head = "Silas: the solar charger reports: ", tail = " (battery 11.7V).";
+  for (unsigned refused = 0; refused < 64; ++refused) {
+    threeNumbers();
+    contacts({kNumbers[0], kNumbers[1]});
+    const auto refuse = [refused](int time) {
+      static const char *const REFUSED[] = {"", "+15550000001", "+15550000002", "+1555000000"};
+      gCardRefusing = REFUSED[(refused >> (2 * time)) & 3u];
+    };
+    refuse(0);
+    chargerAlarm(0, "charger_fault", ",\"flt\":[0,1,0]");
+    refuse(1);
+    chargerAlarm(200, "charger_fault", ",\"flt\":[0,2,0]");
+    const unsigned first = refused & 3u, second = (refused >> 2) & 3u;
+    const std::string owed = second != 0 ? "charger_fault:t" : "";
+    CHECK_TEXT(chargerOwed(), first == 0 || first == 3 ? owed : owed + (second != 0 ? " " : "") + "charger_fault:t");
+    refuse(2);
+    passesAfter(300000);
+    gCardRefusing.clear();
+    passesAfter(300000);
+    CHECK_TEXT(chargerOwed(), "");
+    CHECK(gSms.size() == gSmsTo.size());
+    for (int n = 0; n < 2; ++n) {
+      std::string all;
+      for (size_t i = 0; i < gSms.size(); ++i) {
+        all += gSmsTo[i] == kNumbers[n] ? gSms[i].substr(head.size(), gSms[i].size() - head.size() - tail.size()) + "; " : "";
+      }
+      CHECK(first == 3 ? all == "short circuit on LOAD, overload on LOAD; "
+                       : all == "short circuit on LOAD; overload on LOAD; " || all == "overload on LOAD; short circuit on LOAD; ");
+    }
+    CHECK(gLiveJ == 0 && gOpenFiles == 0);
+  }
 
   // As many as a text goes to at most, of a longer list: the one that lacks it alone.
   threeNumbers();
@@ -14299,6 +14410,7 @@ int main() {
   testChargerAlarmsOwedAndNewer();
   testChargerFaultsEachByItself();
   testChargerAlarmsAreNewsAgain();
+  testChargerWarningHeldBack();
   testChargerEmailWaitsForServerUid();
   testChargerAlarmPasses();
   testTextFailed();

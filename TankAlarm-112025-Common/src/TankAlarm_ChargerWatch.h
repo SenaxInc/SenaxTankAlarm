@@ -521,13 +521,13 @@ class Watch {
     _s.cutoffStands = fabsf(loadAmps - _s.cutoffAmps) <= CUTOFF_AMPS;
     noteCutoff(r);
     if (r.hasState) {
-      const bool gap = FRESH_POLLS - _s.stateFresh > GAP_POLLS + 1;  // this poll is counted too
+      const bool wasOn = loadOn() && FRESH_POLLS - _s.stateFresh <= GAP_POLLS + 1;  // this poll is counted too
       _s.state = r.state;
       _s.stateFresh = FRESH_POLLS;
-      if (!loadOn() || gap) {
-        _s.offMs = nowMs;
+      if (!loadOn() || !wasOn) {
+        _s.onSinceMs = nowMs;
         _s.lasting = false;
-      } else if ((uint32_t)(nowMs - _s.offMs) >= CLEAR_SEC * 1000UL) {
+      } else if ((uint32_t)(nowMs - _s.onSinceMs) >= CLEAR_SEC * 1000UL) {
         _s.lasting = true;
       }
       noteState(batteryVolts, lithium, nowMs);
@@ -701,7 +701,7 @@ class Watch {
     float loadAmps;                 // LOAD's current at the last poll
     float cutoffVolts, cutoffAmps;  // the last cut-off that was read, and LOAD's current at that poll
     uint32_t nearSinceMs, clearSinceMs;
-    uint32_t offMs;                 // the last poll that showed LOAD off, or the first after a gap (GAP_POLLS)
+    uint32_t onSinceMs;             // the first poll that showed LOAD on, after one that did not or a gap (GAP_POLLS)
     uint8_t state, stateFresh;      // "fresh": for how many polls more it is the present one
     uint8_t cut, cutTold;
     uint8_t unseenPolls;            // since the last one that showed how the battery stands to the cut-off
@@ -1037,20 +1037,22 @@ inline void describeAlert(const Alert &a, const char *site, char *out, size_t si
 
 // What a text or an email told is not told again within this time: the client restarted and found it
 // anew, or its note came twice. For LOAD that goes by what the last text said, and for the faults by
-// when each of them was told. Not where a newer note said otherwise in between: then it is news
-// (noteLoad(), noteDay()). The controller keeps a fault for up to a day, which is longer: a client
-// that restarts later than this finds it once more, and it is told again. It may have come back, and a
-// client that runs from LOAD may have restarted because it did.
+// when each of them was told. Not where a note of after what was told says otherwise: then the same is
+// news (changedSince(), notTold()). The controller keeps a fault for up to a day, which is longer: a
+// client that restarts later than this finds it once more, and it is told again. It may have come
+// back, and a client that runs from LOAD may have restarted because it did.
 static const uint32_t REPEAT_SEC = 12UL * 3600UL;
 
 // An alarm is told in two ways, and is one of two kinds. The client tells it only once, so where the
 // server's Notecard did not take the text or the email, the server keeps what is still to go out: for
 // each kind and way by itself (Record::owed), as one of the two can go out where the other does not,
-// and the next alarm of the kind then finds something owed in one way and nothing in the other.
+// and the next alarm of the kind then finds something owed in one way and nothing in the other. A text
+// of the faults that some of its numbers have already is a third kind: another alarm of the faults has
+// no part in it, or those numbers would be told twice of the same.
 enum Way : uint8_t { BY_TEXT = 0, BY_EMAIL = 1 };
 static const uint8_t WAYS = 2;
-enum Kind : uint8_t { OF_LOAD = 0, OF_FAULTS = 1 };
-static const uint8_t KINDS = 2;
+enum Kind : uint8_t { OF_LOAD = 0, OF_FAULTS = 1, REST_OF_FAULTS = 2 };
+static const uint8_t KINDS = 3;
 inline Kind kindOf(Event event) { return event == EVENT_FAULT ? OF_FAULTS : OF_LOAD; }
 
 // The phone numbers that have a text, by the hash of each. A text is a note of its own for every number,
@@ -1095,44 +1097,56 @@ struct Counted {
 // notes, which need not arrive in their order: each part is of the newest note that has it.
 struct Record {
   bool told;           // a note told of a charger. (A client may not read these registers at all.)
-  // How LOAD stands
-  uint32_t cutAt;      // the time of the note that says it
-  uint8_t cut;         // Cut
-  uint8_t state;       // SolarLoadState + 1; 0: no note has said it
+  // How LOAD stands, and for each Cut the time of the newest note that says it (0: none did)
+  uint32_t cutAt[CUT_OFF + 1];
+  uint8_t cut;         // the one that the newest of them says
+  uint8_t state;       // and its SolarLoadState + 1; 0: no note has said it
   // Its cut-off
   uint32_t cutoffAt;
   float cutoffVolts;   // 0: the client knew none then
   // The faults: for each condition the time of the newest note, a daily report or an alarm, that
-  // told of it (0: none did); and the newest daily report that had read all of them, with those it
-  // names: the others were over by then. One that did not read all of them says no such thing.
-  uint32_t faultAt[CONDITION_COUNT];
-  uint32_t faultsReadAt, faultsReadSet;
+  // told of it (0: none did), and that of the newest daily report that had read all of them and does
+  // not name it: it was over by then. One that did not read all of them says no such thing.
+  uint32_t faultAt[CONDITION_COUNT], overAt[CONDITION_COUNT];
+  uint32_t faultsReadAt;  // the newest daily report that had read all of them
   // The last daily report's
   uint32_t dayAt;  // its time
   bool sweepRead, ambientRead, heatsinkRead, remoteRead;
   int8_t ambientMin, ambientMax, heatsinkMax, remoteMin, remoteMax;
   float sweepWatts, sweepVmp, sweepVoc;
   Counted charged, used;    // the amp hours into the battery, and out of LOAD
-  // What was told, and when, by the server's clock (0: never, or a newer note said otherwise since): of
-  // LOAD the last event, of the faults each condition by itself
-  uint32_t cutToldAt;
+  // What was told, when by the server's clock (...At, 0: never), and the time of the note that said it
+  // (...Of): of LOAD the last event, of the faults each condition by itself
   uint8_t cutTold;     // Event
-  uint32_t faultToldAt[CONDITION_COUNT];
+  uint32_t cutToldAt, cutToldOf;
+  uint32_t faultToldAt[CONDITION_COUNT], faultToldOf[CONDITION_COUNT];
+  // The newest alarm of LOAD's that was not told because that one says the same (hold()), with its time.
+  // EVENT_NONE: there is none
+  Alert held;
+  uint32_t heldAt;
   Owed owed[KINDS][WAYS];
 };
 
 inline Cut cutOf(Event event) { return event == EVENT_CUT ? CUT_OFF : event == EVENT_NEAR ? CUT_NEAR : CUT_NONE; }
 
-// What a note of time `at` says of LOAD, into the record, unless a newer one has said it.
+// The time of the newest note that says how LOAD stands, ...
+inline uint32_t loadAt(const Record &r) { return r.cutAt[r.cut]; }
+// ... and of the newest one that says otherwise than an event.
+inline uint32_t otherwiseAt(Event event, const Record &r) {
+  uint32_t at = 0;
+  for (uint8_t cut = CUT_NONE; cut <= CUT_OFF; ++cut) {
+    at = cut != cutOf(event) && r.cutAt[cut] > at ? r.cutAt[cut] : at;
+  }
+  return at;
+}
+// What a note of time `at` says of LOAD, into the record. How LOAD stands is what the newest one says,
+// and of one time the last that comes.
 inline void noteLoad(uint8_t state, uint8_t cut, uint32_t at, Record *r) {
-  if (at >= r->cutAt) {
-    r->cutAt = at;
+  if (at >= loadAt(*r)) {
     r->state = (uint8_t)(1 + state);
     r->cut = cut;
-    if (cut != cutOf((Event)r->cutTold)) {
-      r->cutTold = EVENT_NONE;
-    }
   }
+  r->cutAt[cut] = at > r->cutAt[cut] ? at : r->cutAt[cut];
 }
 // And of its cut-off. An alarm of LOAD's or a daily report that gives none (0) says that the client
 // knows none: LOAD's current is another one than when it was read (CUTOFF_AMPS), say. The one that the
@@ -1162,11 +1176,12 @@ inline uint32_t faultsOf(const Record &r) {
   }
   return set;
 }
-// Of a set of faults, those that the newest daily report which had read all of them does not say are
-// over. Each goes by its own time, the one of the newest note that told of it.
-inline uint32_t standing(uint32_t set, const Record &r) {
+// Of the faults that an alarm of time `at` names, those that no newer daily report says are over: one
+// that came back since has an alarm of its own. (The time is the newest one's where alarms were joined,
+// see owe(). So a fault is over too where no note after that report told of it.)
+inline uint32_t standing(uint32_t set, uint32_t at, const Record &r) {
   for (uint8_t i = 0; i < CONDITION_COUNT; ++i) {
-    if (r.faultAt[i] < r.faultsReadAt && ((r.faultsReadSet >> i) & 1u) == 0) {
+    if (at < r.overAt[i] || r.faultAt[i] < r.overAt[i]) {
       set &= ~(1ul << i);
     }
   }
@@ -1184,24 +1199,29 @@ inline void noteAlert(const Alert &a, uint32_t at, Record *r) {
   }
 }
 
-// Whether a newer note says otherwise than the alarm of time `at`, which came late or is owed: its
-// text would say the opposite of the site page. (A daily report that could not read what the alarm
-// is about says nothing of it.) An alarm of the faults stands while one of those that it names does.
+// Whether a newer note says otherwise than the alarm of time `at`, which came late or is owed. What it
+// tells is over then: its text would say the opposite of the site page, or LOAD came to be that way once
+// more since, of which another alarm tells. (A daily report that could not read what the alarm is about
+// says nothing of it.) An alarm of the faults stands while one of those that it names does.
 inline bool overruled(const Alert &a, uint32_t at, const Record &r) {
   if (a.event == EVENT_FAULT) {
-    return at < r.faultsReadAt && alertsOf(standing(a.faults, r)) == 0;
+    return at < r.faultsReadAt && alertsOf(standing(a.faults, at, r)) == 0;
   }
   // "On again" is also over where LOAD is off for another reason than the battery.
   const bool off = r.state > 1 + LOAD_STATE_LVD_WARNING;
-  return at < r.cutAt && (r.cut != cutOf(a.event) || (a.event == EVENT_ON && off));
+  return at < otherwiseAt(a.event, r) || (a.event == EVENT_ON && off && at < loadAt(r));
 }
 
 inline bool within(uint32_t sinceSec, uint32_t now) { return sinceSec != 0 && (uint32_t)(now - sinceSec) < REPEAT_SEC; }
 
-// Of a set of faults, those that no text or email told of a short time ago (REPEAT_SEC).
+// Whether a note of after the event of LOAD's that was told last says otherwise.
+inline bool changedSince(const Record &r) { return otherwiseAt((Event)r.cutTold, r) > r.cutToldOf; }
+
+// Of a set of faults, those that no text or email told of a short time ago (REPEAT_SEC), and those that
+// were over by a daily report since.
 inline uint32_t notTold(uint32_t set, uint32_t now, const Record &r) {
   for (uint8_t i = 0; i < CONDITION_COUNT; ++i) {
-    if (within(r.faultToldAt[i], now)) {
+    if (within(r.faultToldAt[i], now) && r.overAt[i] <= r.faultToldOf[i]) {
       set &= ~(1ul << i);
     }
   }
@@ -1217,9 +1237,9 @@ inline bool wantsText(const Alert &a, uint32_t at, uint32_t now, const Record &r
     return false;
   }
   if (a.event == EVENT_FAULT) {
-    return alertsOf(notTold(standing(a.faults, r), now, r)) != 0;
+    return alertsOf(notTold(standing(a.faults, at, r), now, r)) != 0;
   }
-  if (within(r.cutToldAt, now) && r.cutTold == a.event) {
+  if (within(r.cutToldAt, now) && r.cutTold == a.event && !changedSince(r)) {
     return false;
   }
   for (uint8_t way = 0; way < WAYS; ++way) {
@@ -1230,13 +1250,41 @@ inline bool wantsText(const Alert &a, uint32_t at, uint32_t now, const Record &r
   }
   return true;
 }
+// One of LOAD's that wantsText() refuses is kept where it says what was told last, and is the newer one:
+// a note that comes late can still show that LOAD was otherwise in between. (Not one of the faults: a
+// daily report names all those of its day, and so the first by which a fault was over is of a day or
+// more after its alarm.)
+inline void hold(const Alert &a, uint32_t at, Record *r) {
+  if (a.event == r->cutTold && at > r->cutToldOf && (at >= r->heldAt || r->held.event == EVENT_NONE)) {
+    r->held = a;
+    r->heldAt = at;
+  }
+}
+// After a note was taken: whether it showed that, and what was kept gets its text and its email now, at
+// `now`. It is then kept no more.
+inline bool tellsHeld(uint32_t now, Alert *a, uint32_t *at, Record *r) {
+  if (r->held.event == EVENT_NONE || !changedSince(*r)) {
+    return false;
+  }
+  *a = r->held;
+  *at = r->heldAt;
+  r->held.event = EVENT_NONE;
+  return wantsText(*a, *at, now, *r);
+}
 
 // An alarm of time `at` that gets a text and an email, to what is owed of its kind in one of the two
 // ways. One of LOAD's says how LOAD is now, and takes the place of the one before it. One of the
 // faults joins those that are still to be told, as they may be of an earlier day of the controller's
 // than its own: the time and the voltage are the newer one's, and what is over by the time it is told
-// goes by each fault's own time (standing()). Either way it is news to everybody.
-inline void owe(const Alert &a, uint32_t at, Owed *owed) {
+// goes by each fault's own time (standing()). Either way it is news to everybody. A text of the faults
+// that some numbers have already goes to the others by itself. (There is room for one of those. While
+// that is taken the next one is joined all the same, and those numbers get it all again.)
+inline void owe(const Alert &a, uint32_t at, uint8_t way, Record *r) {
+  Owed *owed = &r->owed[kindOf(a.event)][way], *rest = &r->owed[REST_OF_FAULTS][way];
+  if (owed->alert.event == EVENT_FAULT && owed->texted.count > 0 && rest->alert.event == EVENT_NONE) {
+    *rest = *owed;
+    owed->alert.event = EVENT_NONE;
+  }
   const bool joins = owed->alert.event == EVENT_FAULT;
   const uint32_t faults = joins ? a.faults | owed->alert.faults : a.faults;
   if (!joins || at >= owed->at) {
@@ -1247,16 +1295,19 @@ inline void owe(const Alert &a, uint32_t at, Owed *owed) {
   owed->texted.count = 0;
 }
 // Its text or its email went out at `now`. (What goes out in only one of the two ways stays owed in
-// the other, so that one time does for both.)
-inline void noteTold(const Alert &a, uint32_t now, Record *r) {
+// the other, so that one time does for both.) `at` is the alarm's time, where alarms of the faults were
+// joined that of the newest: each fault goes by the time of its own note.
+inline void noteTold(const Alert &a, uint32_t at, uint32_t now, Record *r) {
   if (a.event != EVENT_FAULT) {
     r->cutTold = a.event;
     r->cutToldAt = now;
+    r->cutToldOf = at;
     return;
   }
   for (uint8_t i = 0; i < CONDITION_COUNT; ++i) {
     if (((a.faults >> i) & 1u) != 0) {
       r->faultToldAt[i] = now;
+      r->faultToldOf[i] = at < r->faultAt[i] ? at : r->faultAt[i];
     }
   }
 }
@@ -1284,7 +1335,7 @@ inline Counted readCounted(JsonVariantConst tenths, JsonVariantConst hours) {
 
 // The time of the newest note, one that told of the charger or a daily report without a word of it.
 inline uint32_t heardAt(const Record &r) {
-  uint32_t at = r.cutAt > r.dayAt ? r.cutAt : r.dayAt;
+  uint32_t at = loadAt(r) > r.dayAt ? loadAt(r) : r.dayAt;
   for (uint8_t i = 0; i < CONDITION_COUNT; ++i) {
     at = at > r.faultAt[i] ? at : r.faultAt[i];
   }
@@ -1307,12 +1358,11 @@ inline void noteDay(JsonObjectConst chg, uint32_t at, Record *r) {
   const bool allRead = readWords(chg["flt"], &faults) && chg["fltp"].isNull();
   const uint32_t set = conditionsOf(faults, false);
   noteFaults(set, at, r);
-  if (allRead && at > r->faultsReadAt) {
-    r->faultsReadAt = at;
-    r->faultsReadSet = set;
+  if (allRead) {
+    r->faultsReadAt = at > r->faultsReadAt ? at : r->faultsReadAt;
     for (uint8_t i = 0; i < CONDITION_COUNT; ++i) {
-      if (standing(1ul << i, *r) == 0) {
-        r->faultToldAt[i] = 0;  // it is over
+      if (((set >> i) & 1u) == 0 && at > r->overAt[i]) {
+        r->overAt[i] = at;
       }
     }
   }
@@ -1343,7 +1393,7 @@ inline void writePage(const Record &r, JsonObject client) {
   out["at"] = at;
   // Not known where the last daily report could not read it: what was said before that is of
   // another time.
-  if (r.state > 0 && r.cutAt >= r.dayAt) {
+  if (r.state > 0 && loadAt(r) >= r.dayAt) {
     out["ls"] = r.state - 1;
     if (r.cut != CUT_NONE) {
       out["cut"] = r.cut;
