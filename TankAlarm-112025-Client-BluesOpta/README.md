@@ -27,12 +27,12 @@ The unit at the site: an Arduino Opta with a Blues Notecard. It reads up to eigh
 | **Sends** | Each alarm at once, a daily report, a reading when somebody asks for one or when the level moved by a set amount. It does not send every sample. |
 | **On solar** | Reads a SunSaver MPPT charger over RS-485, watches the panel, passes on the charger's own faults, warns before the charger switches its LOAD output off, and saves power when the battery runs low |
 | **Updates** | Over the air through Notehub, with a return to the old firmware if the new one does not start |
-| **Keeps going** | A watchdog restarts it after 30 seconds without a sign of life. The Notecard library kicks it before and after each request, so a late answer of the Notecard does not restart the Client. Notes that the Notecard does not take are kept in flash. After v2.3.1 it also notices when the Notecard answers but no longer reaches Notehub: it asks for a sync after 3 hours (longer on a low battery) and restarts the Notecard after 24. |
-| **Power loss** | After v2.3.1 the Notecard tells of it itself, on the capacitor of the Blues expansion: see [Route #6](../Tutorials/Tutorials-112025/NOTEHUB_ROUTES_SETUP.md#step-8-create-route-6--powertoserverrelay-optional) |
+| **Keeps going** | A watchdog restarts it after 30 seconds without a sign of life. The Notecard library kicks it before and after each request, so a late answer of the Notecard does not restart the Client. Notes that the Notecard does not take are kept in flash. From v2.4.0 on it also notices when the Notecard answers but no longer reaches Notehub: it asks for a sync after 3 hours (longer on a low battery) and restarts the Notecard after 24. |
+| **Power loss** | From v2.4.0 on the Notecard tells of it itself, on the capacitor of the Blues expansion: see [Route #6](../Tutorials/Tutorials-112025/NOTEHUB_ROUTES_SETUP.md#step-8-create-route-6--powertoserverrelay-optional) |
 
 Every message with its fields is in the [Firmware Communication Guide](../Tutorials/Tutorials-112025/FIRMWARE_COMMUNICATION_GUIDE.md).
 
-**What does not work yet in v2.3.1:** the Opta's relays do not switch, and float switches, pulse (Hall RPM) sensors and a clear button on the Opta's inputs are not read: the firmware addresses the wrong pins for them. 0-10V sensors read about 8% low, and a battery voltage over a resistor divider reads far too low. See [Known Limitations](../README.md#-known-limitations).
+**What does not work yet in v2.4.0:** the Opta's relays do not switch, and float switches, pulse (Hall RPM) sensors and a clear button on the Opta's inputs are not read: the firmware addresses the wrong pins for them. See [Known Limitations](../README.md#-known-limitations). Up to v2.3.1, 0-10V sensors also read about 8% low, and a battery voltage over a resistor divider reads far too low.
 
 ## Solar Charger Monitoring (SunSaver MPPT)
 
@@ -50,7 +50,7 @@ On the configuration page, choose **Voltage Monitor**: *RS485 (SunSaver Modbus)*
 | `batteryCriticalV` | 11.5 | Alert `battery_critical`, with a text and an email |
 | `batteryHighV` | 14.8 | Alert `battery_high`, without a text |
 | `alertOnLow` | true | Texts and emails for a critical battery, for a LOAD output that is about to go off, is off or is on again, and for a panel without sun |
-| `alertOnFault` | true | Texts and emails for the charger's own faults. No effect up to v2.3.1 |
+| `alertOnFault` | true | Texts and emails for the charger's own faults. No effect up to v2.4.0 |
 | `alertOnCommFail` | false | Alert when the charger does not answer five times in a row |
 | `includeInDaily` | true | The charger's figures in the daily report |
 
@@ -79,9 +79,9 @@ After each poll that succeeds, the reading at the Client's start included, the C
 
 The Client only reads. It writes nothing to the controller.
 
-**A request without an answer.** A Modbus reply does not say which register it is of, so one that comes too late would be taken for the next one asked for. After a request without an answer the Client therefore leaves the charger alone for 5 seconds. A poll that gets no answer is tried up to twice more, each time after such a pause, and the Client goes on with its other work meanwhile. In its lower power states, where it sleeps for up to 5 minutes, it sleeps no longer than those 5 seconds until the poll is over. Up to v2.3.1 it asked again at once.
+**A request without an answer.** A Modbus reply does not say which register it is of, so one that comes too late would be taken for the next one asked for. After a request without an answer the Client therefore leaves the charger alone for 5 seconds. A poll that gets no answer is tried up to twice more, each time after such a pause, and the Client goes on with its other work meanwhile. In its lower power states, where it sleeps for up to 5 minutes, it sleeps no longer than those 5 seconds until the poll is over. Up to v2.4.0 it asked again at once.
 
-Up to v2.3.1 the firmware skipped these registers, because the values read on the bench made no sense: the register numbers in `TankAlarm_Solar.h` had been guessed. So had those of three charge voltages, which it did read, to compare them with the battery's settings (on its serial port) and for the `no_charge` alert: by the document, the first is the lowest battery voltage since the controller's last reset, and the other two are no registers at all. That comparison is gone, and `no_charge` tells a full battery by the limits in the settings alone. The register numbers are now those of Morningstar's *SunSaver MPPT MODBUS Specification*, version 11, as in [OptaView](../OptaView/README.md)'s profile of the controller, and `tests/host/charger_watch` holds the two against each other.
+Up to v2.4.0 the firmware skipped these registers, because the values read on the bench made no sense: the register numbers in `TankAlarm_Solar.h` had been guessed. So had those of three charge voltages, which it did read, to compare them with the battery's settings (on its serial port) and for the `no_charge` alert: by the document, the first is the lowest battery voltage since the controller's last reset, and the other two are no registers at all. That comparison is gone, and `no_charge` tells a full battery by the limits in the settings alone. The register numbers are now those of Morningstar's *SunSaver MPPT MODBUS Specification*, version 11, as in [OptaView](../OptaView/README.md)'s profile of the controller, and `tests/host/charger_watch` holds the two against each other.
 
 **Its alarms.** Each is sent once. One that neither the Notecard nor the Client's flash takes is tried again after the next poll. It then still has the time and the voltages of the last poll that showed what it tells of, and a fault is told of also where it is over by then. So is one of a Client whose Notecard has never given its device UID, as the Server takes no note without one: each try asks the Notecard for it.
 

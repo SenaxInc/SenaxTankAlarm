@@ -3010,7 +3010,7 @@ static void testLargestFirstPartFits() {
     // The profile at its longest, after a comma: 84 characters (testProfileSizes()).
     CHECK_NUM(text.size() - withoutProfile(text).size(), 1 + 84);
     // Beside the firmware's version in "fv". (With the texts of the charger's faults and alarms,
-    // which no client up to 2.3.1 could send, a link that answers had 1696.) A time without contact
+    // which no client up to 2.4.0 could send, a link that answers had 1696.) A time without contact
     // with Notehub is 235 of it.
     CHECK_NUM(text.size(), (up ? 1661 : 1692) + strlen(FIRMWARE_VERSION));
   }

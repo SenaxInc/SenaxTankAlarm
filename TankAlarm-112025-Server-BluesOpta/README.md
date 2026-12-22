@@ -53,7 +53,7 @@ The site's use is what the charger's LOAD output gave on a typical day of the la
 
 ## The Solar Charger
 
-*After firmware v2.3.1.* A Client that reads a SunSaver MPPT over RS-485 sends alarms of the charger's own (`load_cut_near`, `load_cut`, `load_cut_clear`, `load_on` and `charger_fault`), and in its daily report what the charger says of itself (`solar.chg`). Both are described in the [Client's README](../TankAlarm-112025-Client-BluesOpta/README.md#the-chargers-own-alarms-and-figures). The Server makes two things of them.
+*After firmware v2.4.0.* A Client that reads a SunSaver MPPT over RS-485 sends alarms of the charger's own (`load_cut_near`, `load_cut`, `load_cut_clear`, `load_on` and `charger_fault`), and in its daily report what the charger says of itself (`solar.chg`). Both are described in the [Client's README](../TankAlarm-112025-Client-BluesOpta/README.md#the-chargers-own-alarms-and-figures). The Server makes two things of them.
 
 **A badge on the site page**, beside the panel's. Press it for the details: the voltage at which LOAD is switched off, where the Client knew it, the faults and alarms by name (and whether all of them were read), the amp hours into the battery and out of LOAD, each with the hours in which they came (usually about a day), the best sweep of the panel, and the temperatures.
 
@@ -108,7 +108,7 @@ The pages load without a login, but hold no data. Every address under `/api/` ex
 | `/api/login`, `/api/logout`, `/api/pin` | Session and PIN |
 | `/api/config`, `/api/config/retry`, `/api/config/cancel`, `/api/sync-request` | A Client's configuration |
 | `/api/request-update` | Ask a Client for a reading |
-| `/api/relay`, `/api/relay/clear` | Relay commands. The relays do not switch in Client firmware v2.3.1 |
+| `/api/relay`, `/api/relay/clear` | Relay commands. The relays do not switch in Client firmware up to v2.4.0 |
 | `/api/alarm/snooze` | Stop or resume the reminders of an alarm |
 | `/api/contacts`, `/api/email-format`, `/api/sms/optout`, `/api/email/optout`, `/api/sms/test`, `/api/email/test` | People and messages |
 | `/api/server-settings`, `/api/pause` | The Server itself |
@@ -160,7 +160,7 @@ A new Server starts with the name "Tank Alarm Server", DHCP, texts for high and 
 - **Sensor faults** (`sensor-fault`, `sensor-stuck`) are shown on the dashboard only.
 - **System alarms** of a solar site (battery, charger, panel) go to all recipients, at most one in 5 minutes per Client. The alarms that the charger itself raises stand apart from that limit: see [The Solar Charger](#the-solar-charger).
 - **A Client that is silent for 49 hours** brings one text to the recipients of Server events. After 7 days it is marked for removal, which somebody has to approve on the **Client Console**.
-- **A Client that loses its power** (after v2.3.1): its Notecard says so itself, on a small capacitor. The Server waits 2 minutes, as the note of the return may be right behind, and sends one email to the contacts under **Admin Email Recipients** on the settings page, to nobody else, and no text. At most two in 3 hours per Client; then one that says how often the power went. It needs [Route #6](../Tutorials/Tutorials-112025/NOTEHUB_ROUTES_SETUP.md#step-8-create-route-6--powertoserverrelay-optional). What it owes is lost at a restart of the Server.
+- **A Client that loses its power** (from v2.4.0 on): its Notecard says so itself, on a small capacitor. The Server waits 2 minutes, as the note of the return may be right behind, and sends one email to the contacts under **Admin Email Recipients** on the settings page, to nobody else, and no text. At most two in 3 hours per Client; then one that says how often the power went. It needs [Route #6](../Tutorials/Tutorials-112025/NOTEHUB_ROUTES_SETUP.md#step-8-create-route-6--powertoserverrelay-optional). What it owes is lost at a restart of the Server.
 - **The daily email** lists every sensor with its last level and the change over 24 hours, and lines about solar panels and batteries that need attention. Its time, time zone and recipients are on the **Contacts** page.
 
 ## FTP Backup and Restore

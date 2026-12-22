@@ -730,7 +730,7 @@ struct ClientMetadata {
   //   scInit    -> solarInitOk        (R3: ModbusRTUClient.begin() succeeded)
   //   scOk      -> solarCommOk        (5-poll smoothed comm health)
   //   scLast    -> solarLastPollOk    (R6: single-poll truth)
-  //   scSpv     -> solarSetpointsOk   (R4: chemistry setpoints ever read OK; clients up to v2.3.1)
+  //   scSpv     -> solarSetpointsOk   (R4: chemistry setpoints ever read OK; clients up to v2.4.0)
   //   scOkEver  -> solarEverOk        (R2: link has succeeded at least once since boot)
   //   scImpl    -> solarImplausible   (CRC-valid frame rejected by plausibility clamp)
   //   scErr     -> solarErrTag        (R1: "to"/"crc"/"ida"/"ifu"/"?")

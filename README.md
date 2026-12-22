@@ -1,7 +1,7 @@
-# TankAlarm v2.3.1 - Industrial Tank Monitoring System
+# TankAlarm v2.4.0 - Industrial Tank Monitoring System
 
-**Release Date:** December 20, 2026  
-**Version:** 2.3.1 ([release notes](release-notes/v2.3.1.md))  
+**Release Date:** December 22, 2026  
+**Version:** 2.4.0 ([release notes](release-notes/v2.4.0.md))  
 **Platform:** Arduino Opta + Blues Wireless Notecard
 
 A production-ready industrial monitoring system for remote tank level monitoring, alarm management, and fleet coordination using cellular IoT connectivity.
@@ -64,13 +64,15 @@ The system consists of three components:
 - **Persistent Storage** - LittleFS on the Opta's QSPI flash (no SD card required)
 - **Watchdog Protection** - Automatic recovery from system hangs
 - **Low Power Design** - Power states for battery/solar sites: as the battery drops, the client samples less often and its Notecard checks in less often
-- **Solar Watch** - Reads a SunSaver MPPT charger over RS-485 and reports the battery, the panel and a panel that stops giving power; after v2.3.1 also the charger's own faults, and a warning before it switches the site off at a low battery
+- **Modem Watch** - Tells the server when the Notecard loses its supply, reports a weak cellular signal, and asks for a connection, then restarts the Notecard, when it has stayed out of contact
+- **Solar Watch** - Reads a SunSaver MPPT charger over RS-485 and reports the battery, the panel and a panel that stops giving power; after v2.4.0 also the charger's own faults, and a warning before it switches the site off at a low battery
 - **Over-the-Air Updates** - Firmware images through Notehub, checked for damage and rolled back when they do not start (MCUboot)
 
 ### Server (Central Hub)
 - **Web Dashboard** - Latest readings, alarms and 24-hour change of all sensors; an **Update** button asks a client for a fresh reading
 - **SMS & Email Alerts** - Notifications for alarm conditions, per contact and per alarm, with reminders that can be snoozed
 - **Daily Reports** - Scheduled email summaries
+- **Power-Loss Emails** - An email to the admin contacts when a client loses its supply and when it is back (needs one more Notehub route)
 - **History** - Level trends, alarm frequency and supply voltage, with CSV export; months archived to FTP
 - **Calibration** - Learns a sensor's slope and offset from manual readings
 - **Remote Client Management** - Configure any client from the web pages
@@ -93,14 +95,15 @@ The system consists of three components:
 
 ## 🚧 Known Limitations
 
-As of firmware v2.3.1:
+As of firmware v2.4.0:
 
 - **Relays R1-R4 do not switch.** The client drives them by the wrong pin numbers: a relay command lights a status LED and leaves the relay open. Do not rely on relay control for a shutoff. The fix is in preparation ([pull request 322](https://github.com/SenaxInc/SenaxTankAlarm/pull/322)).
 - **Float switches, Hall RPM sensors and a clear button on the Opta's inputs I1-I8 are not read**, for the same reason. 4-20mA sensors on the A0602 and the SunSaver MPPT over RS-485 are read correctly.
-- **0-10V sensors on I1-I8 read about 8% too low, and the Voltage Divider setting for the battery reads far too low.** The firmware takes the inputs' full scale as 10.0V (it is 10.9V) and does not count their own 8.9 kΩ to minus. Read the battery through the SunSaver, and leave the divider setting off.
-- **Sensor ranges in meters, feet, inches or centimeters are taken wrongly.** Enter a pressure sensor's range in PSI or bar, and an ultrasonic sensor's in inches: [the figures](Tutorials/Tutorials-112025/SENSOR_CALIBRATION_GUIDE.md#3-get-the-settings-right-first).
-- **The server and the viewer are updated over USB only.** The **Install Update** button and the automatic update policies on the server's settings page cannot install a release.
+- **0-10V sensors on I1-I8 and a battery over a resistor divider are read by the Opta's data sheet figures, which were not yet compared on one of our boards.** Since v2.4.0 the firmware takes the inputs' full scale as 10.877V and counts their own 8.9 kΩ to minus. Compare the first reading with a meter.
+- **The server and the viewer are updated over USB only.** The server's settings page says so, and can tell that a newer version waits in Notehub.
 - **HTTP only.** Neither the server nor the viewer speaks HTTPS: keep them on a trusted local network.
+
+Firmware up to v2.3.1 has three more, which v2.4.0 cures: 0-10V sensors on I1-I8 read about 8% too low; a battery over the Voltage Divider setting reads far too low, so leave that setting off there; and sensor ranges in meters, feet, inches or centimeters are taken wrongly ([the figures](Tutorials/Tutorials-112025/SENSOR_CALIBRATION_GUIDE.md#3-get-the-settings-right-first)).
 
 ---
 
@@ -383,7 +386,7 @@ CLIENT                      BLUES NOTEHUB              SERVER
 
 - [ ] **Hardware Validation**
   - [ ] All sensors reading correctly
-  - [ ] Relay control: not usable in v2.3.1 (see Known Limitations)
+  - [ ] Relay control: not usable up to v2.4.0 (see Known Limitations)
   - [ ] Cellular connectivity stable
   - [ ] Ethernet connectivity stable
   
@@ -477,6 +480,7 @@ Since v2.0.0 each release has its own file in [release-notes/](release-notes). T
 
 | Version | Date | What it brought |
 |---------|------|-----------------|
+| [2.4.0](release-notes/v2.4.0.md) | December 22, 2026 | Power-loss emails, weak signal and a watch on a silent modem; the full review's fixes to readings, alarms, FTP restore, pages, viewer and updates |
 | [2.3.1](release-notes/v2.3.1.md) | December 20, 2026 | FTP backups that survive a cut transfer, no restart loop without a network, true units and day change on the pages |
 | [2.3.0](release-notes/v2.3.0.md) | December 17, 2026 | Solar panel and battery watch, stored files that survive a bad read |
 | [2.2.16](release-notes/v2.2.16.md) | September 24, 2026 | Accurate daily history, alarms need consecutive readings, no duplicate emails |

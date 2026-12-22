@@ -853,7 +853,7 @@ static std::string replaced(std::string text, const std::string &from, const std
   return at == std::string::npos ? text : text.replace(at, from.size(), to);
 }
 
-// Up to 2.3.1 every client saved "alertOnFault":false, a default from when its alarm of the solar
+// Up to 2.4.0 every client saved "alertOnFault":false, a default from when its alarm of the solar
 // charger's faults could not go off. That false is nobody's choice: the setting has another name
 // in the file now, and is on where the file does not have it.
 static void theChargersFaultAlarmIsOnUnlessItWasSwitchedOff() {
@@ -876,7 +876,7 @@ static void theChargersFaultAlarmIsOnUnlessItWasSwitchedOff() {
   CHECK(loadConfig(*loaded));
   CHECK(!loaded->solarCharger.alertOnFault);
 
-  // 2.3.1's file, and one that has both.
+  // 2.4.0's file, and one that has both.
   putFile(kConfigFile, replaced(on, "\"alertOnChargerFault\":true", "\"alertOnFault\":false"));
   CHECK(loadConfig(*loaded));
   CHECK(loaded->solarCharger.enabled);

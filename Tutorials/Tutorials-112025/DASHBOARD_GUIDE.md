@@ -53,7 +53,7 @@ Below them stands one section per site. Its dots are the clients of the site: gr
 | `ALARM: high` | The alarm that is active, on a card with a red edge |
 | `Updated 22m ago` | Age of the reading. **Stale** appears after 49 hours |
 | `VIN: 12.98V` | Supply voltage of the client, if it measures one and the figure is under 48 hours old |
-| `Weak signal (-112 dBm)` | Firmware after v2.3.1. The client's last daily report came with 1 of 4 bars. A signal that is better is not shown. What to do: [Troubleshooting](TROUBLESHOOTING_GUIDE.md#4-notecard-and-cellular-connection) |
+| `Weak signal (-112 dBm)` | From v2.4.0 on. The client's last daily report came with 1 of 4 bars. A signal that is better is not shown. What to do: [Troubleshooting](TROUBLESHOOTING_GUIDE.md#4-notecard-and-cellular-connection) |
 
 A reading is as old as it says. A client sends its readings once a day with its report, when an alarm starts or ends, when a value has moved by the "Report on Change" amount of its configuration, and when you ask. It does not send every sample it takes.
 
@@ -87,7 +87,7 @@ A yellow banner at the top says when a newer version for the server waits in Not
 
 ## Site Page
 
-**Manage** beside a site opens it. For each client you see the firmware version, the UID, the supply voltage and every sensor with its last reading. Solar clients also have badges for the panel and, after v2.3.1, for the charger; press one for its details. What they mean is in the server README under [Solar panel and battery checks](../../TankAlarm-112025-Server-BluesOpta/README.md#solar-panel-and-battery-checks) and [The solar charger](../../TankAlarm-112025-Server-BluesOpta/README.md#the-solar-charger).
+**Manage** beside a site opens it. For each client you see the firmware version, the UID, the supply voltage and every sensor with its last reading. Solar clients also have badges for the panel and, after v2.4.0, for the charger; press one for its details. What they mean is in the server README under [Solar panel and battery checks](../../TankAlarm-112025-Server-BluesOpta/README.md#solar-panel-and-battery-checks) and [The solar charger](../../TankAlarm-112025-Server-BluesOpta/README.md#the-solar-charger).
 
 - **+ Add Client** opens the configuration page for a client of this site. You need its UID.
 - **Edit Config** opens the client's configuration.
@@ -182,7 +182,7 @@ For a client's messages, choose the client and press **Add Client Panel**, then 
 
 ## Transmission Log
 
-The last 50 things that the server handed to its Notecard or took in: texts, emails, configurations, relay commands, viewer summaries, opt-outs. After v2.3.1 also what a client's modem says of its supply (`power`), and how long it was without contact with Notehub (`out_of_contact`). Filter by type, status or text, and save the list with **Export CSV**.
+The last 50 things that the server handed to its Notecard or took in: texts, emails, configurations, relay commands, viewer summaries, opt-outs. From v2.4.0 on also what a client's modem says of its supply (`power`), and how long it was without contact with Notehub (`out_of_contact`). Filter by type, status or text, and save the list with **Export CSV**.
 
 **Outbox** means that the Notecard took the message, not that it arrived. Whether Notehub passed it on is in Notehub's own event list. A configuration gets a second entry when the client has answered: *applied*, or *failed* with the reason. (Up to v2.3.1 it does not.) **Cancel** stops the server from sending a configuration again and takes it out of the Notecard if it is still there. The list starts empty after a restart.
 

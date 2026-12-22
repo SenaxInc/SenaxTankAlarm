@@ -3861,7 +3861,7 @@ static bool loadConfigFromFlash(ClientConfig &cfg, bool *unread) {
     cfg.solarCharger.batteryHighVoltage = solarCfg["batteryHighV"].is<float>() ? solarCfg["batteryHighV"].as<float>() : BATTERY_VOLTAGE_HIGH;
     cfg.solarCharger.alertOnLowBattery = solarCfg["alertOnLow"].is<bool>() ? solarCfg["alertOnLow"].as<bool>() : true;
     // Not "alertOnFault", as a config update calls it: under that name every client's file has the
-    // false that was the default up to 2.3.1, from when the faults' registers were not known.
+    // false that was the default up to 2.4.0, from when the faults' registers were not known.
     cfg.solarCharger.alertOnFault = solarCfg["alertOnChargerFault"].is<bool>() ? solarCfg["alertOnChargerFault"].as<bool>() : true;
     cfg.solarCharger.alertOnCommFailure = solarCfg["alertOnCommFail"].is<bool>() ? solarCfg["alertOnCommFail"].as<bool>() : false;
     cfg.solarCharger.includeInDailyReport = solarCfg["includeInDaily"].is<bool>() ? solarCfg["includeInDaily"].as<bool>() : true;
