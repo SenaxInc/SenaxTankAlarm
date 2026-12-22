@@ -58,11 +58,12 @@ DEFINES   := FTP_PATH_DEFAULT FTP_TIMEOUT_MS FTP_MAX_FILE_BYTES FTP_UPLOAD_PART_
              SENSOR_REGISTRY_PATH CLIENT_METADATA_CACHE_PATH PANEL_ESTIMATES_PATH \
              MAX_CLIENT_METADATA TEMPERATURE_UNAVAILABLE SENSOR_HASH_TABLE_SIZE SENSOR_HASH_EMPTY \
              MAX_SMS_OPTOUT_ENTRIES MAX_EMAIL_OPTOUT_ENTRIES \
-             CONTACTS_NOT_KEPT CONTACTS_IN_MEMORY CONTACTS_WRITTEN \
+             CONTACTS_NOT_KEPT CONTACTS_IN_MEMORY CONTACTS_WRITTEN STORE_RETRY_INTERVAL_MS \
              MAX_ALARM_LOG_ENTRIES MAX_HOURLY_HISTORY_PER_SENSOR MAX_HISTORY_SENSORS MIN_ARCHIVE_AGE_SECONDS
 VARIABLES := gFtpFileBuffer gFtpStoreNotTaken gFtpGuardKicksLeft gFtpGuardDepth gFtpGuardTicking \
              gBackupInProgress gClientConfigs gClientConfigCount gPanelEstimatesRestored \
              gPendingFtpBackup gPendingFtpBackupSinceMs \
+             gStoreNoMemory gStoreRetryMillis gStoreRetried \
              gContactsCache gContactsCacheValid gSensorRecords gSensorRecordCount gSensorHashTable \
              gSensorRegistryDirty gClientMetadata gClientMetadataCount gClientMetadataDirty \
              gHistorySettingsLastHash gLastDailyRollupDate \
@@ -82,6 +83,7 @@ FUNCTIONS := safeSleep \
              isValidClientUid \
              phoneDigits samePhoneNumber sameEmailAddress editSmsOptOutList editEmailOptOutList \
              readRestoredText putRestoredText writeRestoredFile takeRestoredFile \
+             loadStoreJson storeUsable \
              readContactsConfig storeContactsConfig keepOptOuts restoreContacts \
              fnv1a32 populateHistorySettingsJson applyHistorySettingsFromJson \
              saveHistorySettings loadHistorySettings restoreHistorySettings \

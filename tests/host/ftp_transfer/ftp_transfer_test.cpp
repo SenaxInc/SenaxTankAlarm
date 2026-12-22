@@ -1232,11 +1232,13 @@ enum ServerStoreId : uint8_t {
   STORE_REGISTRY,
   STORE_METADATA,
   STORE_HISTORY_SETTINGS,
+  STORE_CALIBRATION,
   STORE_CONTACTS,
   STORE_COUNT
 };
 static TankAlarmStored gStored[STORE_COUNT];
 #define TANKALARM_STORED_LOAD_ATTEMPTS 3
+#define TANKALARM_STORED_LOAD_RETRY_MS 100UL
 
 // The server's own files, by the path the sketch names them with.
 static std::map<std::string, std::string> localFiles;
@@ -1294,27 +1296,43 @@ static bool posix_write_file(const char *path, const char *data, size_t len) {
 // The stored files' rules (../stored_file) as the loaders and savers here ask for them.
 static bool storeFits(uint8_t, size_t) { return true; }
 static bool storeMaySave(uint8_t store) { return gStored[store] != TANKALARM_STORED_UNREAD; }
-static bool loadStoreJson(uint8_t store, JsonDocument &doc, uint8_t, bool wantArray) {
-  const char *const path = store == STORE_REGISTRY           ? SENSOR_REGISTRY_PATH
-                           : store == STORE_METADATA         ? CLIENT_METADATA_CACHE_PATH
-                           : store == STORE_HISTORY_SETTINGS ? "/history_settings.json"
-                                                             : CONTACTS_CONFIG_PATH;
-  doc.clear();
-  if (localUnreadable.count(path)) {
-    gStored[store] = TANKALARM_STORED_UNREAD;
-    return false;
+static void storeNoteLoad(uint8_t store, TankAlarmStored found) { gStored[store] = found; }
+struct ServerStoreDef {
+  const char *path;
+  const char *name;
+  uint32_t maxBytes;
+};
+static const ServerStoreDef kServerStores[STORE_COUNT] = {
+  {"", "client configurations", 0},  // these two are read elsewhere
+  {"/fs" SENSOR_REGISTRY_PATH, "sensor registry", 32768},
+  {"/fs" CLIENT_METADATA_CACHE_PATH, "client metadata", 16384},
+  {"/fs/history_settings.json", "history settings", 2048},
+  {"", "calibration data", 0},
+  {"/fs" CONTACTS_CONFIG_PATH, "contacts", 32768},
+};
+static void loadClientConfigSnapshots() {}
+static void loadCalibrationData() {}
+#define POSIX_FILE_IO_AVAILABLE
+static TankAlarmStored tankalarm_posix_read_saved(const char *path, size_t maxBytes, char **outText, size_t *outLen,
+                                                  bool *noMemory) {
+  *outText = nullptr;
+  *outLen = 0;
+  *noMemory = false;
+  const std::map<std::string, std::string>::const_iterator it = localFiles.find(localName(path));
+  if (it == localFiles.end()) {
+    return TANKALARM_STORED_NONE;
   }
-  if (localFiles.count(path) == 0) {
-    gStored[store] = TANKALARM_STORED_NONE;
-    return false;
+  if (localUnreadable.count(it->first) || it->second.size() > maxBytes) {
+    return TANKALARM_STORED_UNREAD;
   }
-  if (deserializeJson(doc, localFiles[path]) || (wantArray ? !doc.is<JsonArray>() : !doc.is<JsonObject>())) {
-    doc.clear();
-    gStored[store] = TANKALARM_STORED_DAMAGED;
-    return false;
+  *outText = (char *)hostMalloc(it->second.size() + 1);
+  if (!*outText) {
+    *noMemory = true;
+    return TANKALARM_STORED_UNREAD;
   }
-  gStored[store] = TANKALARM_STORED_READ;
-  return true;
+  memcpy(*outText, it->second.c_str(), it->second.size() + 1);
+  *outLen = it->second.size();
+  return TANKALARM_STORED_READ;
 }
 
 // What else the registry's, the client data's and the contacts' code calls
@@ -1423,6 +1441,8 @@ static void resetWorld() {
   memset(gClientConfigs, 0, sizeof(gClientConfigs));
   for (int store = 0; store < STORE_COUNT; ++store) {
     gStored[store] = TANKALARM_STORED_READ;
+    gStoreNoMemory[store] = gStoreRetried[store] = false;
+    gStoreRetryMillis[store] = 0;
   }
   gPanelEstimatesRestored = false;
   gContactsCache = String();
@@ -3881,6 +3901,20 @@ static void testTakenUp() {
       CHECK(printed("Contacts restored, without the opt-outs since the backup"));
     }
 
+    // The same for its history settings: there was no memory for them at the start, and now they do
+    // not read at all.
+    resetWorld();
+    gConfig.ftpsEnabled = useFtps;
+    putBackupOnServer(backup);
+    localFiles["/history_settings.json"] = fileText("local", "history_settings.json");
+    localUnreadable.insert("/history_settings.json");
+    gStored[STORE_HISTORY_SETTINGS] = TANKALARM_STORED_UNREAD;
+    gStoreNoMemory[STORE_HISTORY_SETTINGS] = true;
+    result = performFtpRestoreDetailed();
+    localUnreadable.clear();
+    CHECK(result.success && result.filesFailed == 0);
+    CHECK(gStored[STORE_HISTORY_SETTINGS] == TANKALARM_STORED_READ && gHistorySettings.hotTierRetentionDays == 60);
+
     // Whole JSON of another kind than the file holds, and JSON that is no more than whole: not
     // taken, and this server keeps what it has.
     const char *const others[2][2] = {{"{\"end\":true}", "[1,2]"}, {"[{\"c\":\"dev:1\",\"l\":1.2.3}]", "{\"hotDays\":1.2.3}"}};
@@ -3991,24 +4025,41 @@ static std::string fileAndMemory(const std::string &remoteName) {
 // the restore names the file as one that failed. Without the memory to put its own sensors by, the
 // restore used to write the backup's over the file and report that it had worked, with the old
 // ones left in memory for the next save.
-static void testTakenUpShortOfMemory() {
+//
+// `fromFlash`: a server that has just started and found little memory. What it knows beyond the
+// backup of the contacts and the history settings is in its files alone. Unread for want of memory,
+// they passed for files that do not read, and the backup's went over them.
+static void leaveOnFlash() {
+  gContactsCache = String();
+  gContactsCacheValid = false;
+  gHistorySettings = HistorySettings{90, 24, true, 3, 0.0, 0.0, 0};
+  gLastDailyRollupDate = 0;
+  gStored[STORE_HISTORY_SETTINGS] = TANKALARM_STORED_UNREAD;
+  gStoreNoMemory[STORE_HISTORY_SETTINGS] = true;
+}
+static void testTakenUpShortOfMemory(bool fromFlash) {
   const std::map<std::string, std::string> backup = recordsBackup();
+  const std::string onFlash = fromFlash ? "from flash: " : "";
   std::string before[4], after[4];
   setUpGoneOn(backup);
   for (int f = 0; f < 4; ++f) before[f] = fileAndMemory(kHeldFiles[f]);
+  if (fromFlash) leaveOnFlash();
+  gScenario = onFlash + "a restore with all the memory it asks for";
   CHECK(performFtpRestoreDetailed().filesFailed == 0);
   for (int f = 0; f < 4; ++f) {
     after[f] = fileAndMemory(kHeldFiles[f]);
     CHECK(after[f] != before[f]);
   }
+  CHECK(after[0].find("b@example.com") != std::string::npos && after[3].find("\"lastSync\":1766300000,") != std::string::npos);
 
   unsigned long refusedRuns = 0;
   unsigned notTaken[4] = {0, 0, 0, 0};
   for (int fromThereOn = 0; fromThereOn < 2; ++fromThereOn) {
     for (unsigned long request = 1;; ++request) {
-      gScenario = "a restore with the memory refused at request " + std::to_string(request) +
+      gScenario = onFlash + "a restore with the memory refused at request " + std::to_string(request) +
                   (fromThereOn ? " and from there on" : "");
       setUpGoneOn(backup);
+      if (fromFlash) leaveOnFlash();
       memoryAsked = 0;
       memoryRefusedFrom = request;
       memoryRefusedTo = fromThereOn ? ULONG_MAX : request;
@@ -4021,6 +4072,9 @@ static void testTakenUpShortOfMemory() {
         CHECK(failedHas(result, kHeldFiles[f]) == failed);
         if (kHeldFiles[f] == std::string("sensor_registry.json")) CHECK(gSensorRegistryDirty == !failed);
         if (kHeldFiles[f] == std::string("client_metadata.json")) CHECK(gClientMetadataDirty == !failed);
+        if (failed && fromFlash && kHeldFiles[f] == std::string("history_settings.json")) {
+          loadHistorySettings();  // as each minute, until they read
+        }
         CHECK(fileAndMemory(kHeldFiles[f]) == (failed ? before[f] : after[f]));
         named += failed ? 1 : 0;
         notTaken[f] += failed ? 1 : 0;
@@ -4035,6 +4089,20 @@ static void testTakenUpShortOfMemory() {
   }
   CHECK(refusedRuns >= 60);
   for (int f = 0; f < 4; ++f) CHECK(notTaken[f] >= 10);
+
+  // The history settings were tried again less than a minute ago, and are not tried now.
+  if (fromFlash) {
+    gScenario = onFlash + "the history settings tried again just before";
+    setUpGoneOn(backup);
+    leaveOnFlash();
+    gStoreRetried[STORE_HISTORY_SETTINGS] = true;
+    gStoreRetryMillis[STORE_HISTORY_SETTINGS] = millis();
+    const FtpResult result = performFtpRestoreDetailed();
+    CHECK(result.filesFailed == 1 && failedHas(result, "history_settings.json"));
+    CHECK(printed("not taken: history_settings.json (no memory to read this server's own history settings)"));
+    loadHistorySettings();
+    CHECK(fileAndMemory("history_settings.json") == before[3]);
+  }
   gScenario.clear();
 }
 
@@ -4970,7 +5038,8 @@ int main() {
   testRestore();
   testClientConfigRestore();
   testTakenUp();
-  testTakenUpShortOfMemory();
+  testTakenUpShortOfMemory(false);
+  testTakenUpShortOfMemory(true);
   testEmptied();
   testMonthArchive();
   testClientArchive();

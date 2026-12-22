@@ -2136,6 +2136,9 @@ static const ServerStoreDef kServerStores[STORE_COUNT] = {
 
 // What each file's load found (TANKALARM_STORED_NONE until it has run).
 static TankAlarmStored gStored[STORE_COUNT];
+// Whether loadStoreJson() last left the file unread for want of memory alone. A restore then has
+// something to lose, where a file that does not read has nothing (restoreContacts()).
+static bool gStoreNoMemory[STORE_COUNT];
 // A move aside of the file failed: nothing is saved to it until a restart (storeMaySave()).
 static bool gStoreMoveFailed[STORE_COUNT];
 // When a load of an unread file was last tried again (storeUsable()).
@@ -9608,16 +9611,19 @@ static bool keepOptOuts(JsonDocument &contacts, JsonArrayConst optedOut, bool em
 static bool restoreContacts(char *text, size_t len, char *why, size_t whySize) {
   JsonDocument optOuts;  // the two lists that this server has
   bool ownUnread = false;
+  bool noMemory = false;
   {
     JsonDocument own;
     const TankAlarmStored found = readContactsConfig(own);
     optOuts["smsOptOut"] = own["smsOptOut"];
     optOuts["emailOptOut"] = own["emailOptOut"];
     ownUnread = found == TANKALARM_STORED_UNREAD || found == TANKALARM_STORED_DAMAGED;
+    // The copy in memory is unread for no other reason, and the file on the flash can be.
+    noMemory = found == TANKALARM_STORED_UNREAD && (gContactsCacheValid || gStoreNoMemory[STORE_CONTACTS]);
   }
-  // The copy in memory reads whenever there is the memory for it. A file on the flash that does not
-  // read is another matter: this restore is what puts contacts in its place.
-  if (optOuts.overflowed() || (ownUnread && gContactsCacheValid)) {
+  // What there is no memory for now can be read at another try. Own contacts that do not read are
+  // another matter: this restore is what puts contacts in their place.
+  if (optOuts.overflowed() || noMemory) {
     snprintf(why, whySize, "no memory to read this server's opt-outs");
     return false;
   }
@@ -9647,6 +9653,12 @@ static bool restoreContacts(char *text, size_t len, char *why, size_t whySize) {
 // last archive is one: set back, last month would be archived again from what the server still
 // holds of it, over the file on the FTP server (archiveMonthToFtp()).
 static bool restoreHistorySettings(char *text, size_t len, char *why, size_t whySize) {
+  // Memory lacks those times while this server's own file is unread. One that there was no memory
+  // for can be read at another try; one that does not read is what this restore puts right.
+  if (!storeUsable(STORE_HISTORY_SETTINGS) && gStoreNoMemory[STORE_HISTORY_SETTINGS]) {
+    snprintf(why, whySize, "no memory to read this server's own history settings");
+    return false;
+  }
   JsonDocument settings;
   if (!readRestoredText(settings, text, len, false, why, whySize)) {
     return false;
@@ -23550,6 +23562,7 @@ static bool storeUsable(uint8_t store) {
 // file; doc is empty otherwise.
 static bool loadStoreJson(uint8_t store, JsonDocument &doc, uint8_t attempts, bool wantArray) {
   TankAlarmStored found = TANKALARM_STORED_UNREAD;
+  bool noMemory = false;
 #ifdef POSIX_FILE_IO_AVAILABLE
   const ServerStoreDef &def = kServerStores[store];
   for (uint8_t attempt = 0; attempt < attempts; ++attempt) {
@@ -23558,13 +23571,14 @@ static bool loadStoreJson(uint8_t store, JsonDocument &doc, uint8_t attempts, bo
     }
     char *text = nullptr;
     size_t len = 0;
-    found = tankalarm_posix_read_saved(def.path, def.maxBytes, &text, &len);
+    found = tankalarm_posix_read_saved(def.path, def.maxBytes, &text, &len, &noMemory);
     if (found == TANKALARM_STORED_READ) {
       doc.clear();
       const DeserializationError err = deserializeJson(doc, text, len);
       free(text);
       if (err == DeserializationError::NoMemory) {
         found = TANKALARM_STORED_UNREAD;  // not the file's fault: it may parse at the next try
+        noMemory = true;
       } else if (err || (wantArray ? !doc.is<JsonArray>() : !doc.is<JsonObject>())) {
         found = TANKALARM_STORED_DAMAGED;  // read whole, and not what this file holds
       }
@@ -23586,6 +23600,7 @@ static bool loadStoreJson(uint8_t store, JsonDocument &doc, uint8_t attempts, bo
   if (found != TANKALARM_STORED_READ) {
     doc.clear();
   }
+  gStoreNoMemory[store] = noMemory;
   storeNoteLoad(store, found);
   return found == TANKALARM_STORED_READ;
 }
