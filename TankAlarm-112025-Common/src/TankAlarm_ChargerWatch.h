@@ -1184,11 +1184,11 @@ inline void noteNewest(uint32_t set, uint32_t at, uint32_t (&times)[CONDITION_CO
     }
   }
 }
-// The faults that the last daily report named, and those of the alarms since.
-inline uint32_t faultsOf(const Record &r) {
+// The faults that a note of time `from` or later told of.
+inline uint32_t faultsSince(uint32_t from, const Record &r) {
   uint32_t set = 0;
   for (uint8_t i = 0; i < CONDITION_COUNT; ++i) {
-    if (r.faultAt[i] != 0 && r.faultAt[i] >= r.dayAt) {
+    if (r.faultAt[i] != 0 && r.faultAt[i] >= from) {
       set |= 1ul << i;
     }
   }
@@ -1312,14 +1312,14 @@ inline void hold(const Alert &a, uint32_t at, uint32_t now, Record *r) {
   }
 }
 // After a note was taken: whether it shows that, and what was kept gets its text and its email now, at
-// `now`: LOAD's event, or those faults that an alarm of after that names. It is then kept no more. To be
-// asked until it says no, as both can have come of the one note.
+// `now`: LOAD's event, where nothing newer of LOAD was told since, or those faults that an alarm of after
+// that names. It is then kept no more. To be asked until it says no, as both can have come of the one note.
 inline bool tellsHeld(uint32_t now, Alert *a, uint32_t *at, Record *r) {
   if (r->held.event != EVENT_NONE && changedSince(*r)) {
     *a = r->held;
     *at = r->heldAt;
     r->held.event = EVENT_NONE;
-    if (wantsText(*a, *at, now, *r)) {
+    if (*at > r->cutToldOf && wantsText(*a, *at, now, *r)) {
       return true;
     }
   }
@@ -1341,9 +1341,13 @@ inline bool tellsHeld(uint32_t now, Alert *a, uint32_t *at, Record *r) {
 // An alarm of time `at` that gets a text and an email, to what is owed of its kind in one of the two
 // ways (join()). It is news to everybody. So a text of the faults that some numbers have already goes to
 // the others by itself, without what the new one names. Where there is one of those already, the two are
-// joined, and go to each number that lacks one of them.
-inline void owe(const Alert &a, uint32_t at, uint8_t way, Record *r) {
+// joined, and go to each number that lacks one of them. Returns false where the alarm is owed as it is, as
+// its note came twice: that is tried again in its own time.
+inline bool owe(const Alert &a, uint32_t at, uint8_t way, Record *r) {
   Owed *owed = &r->owed[kindOf(a.event)][way], *rest = &r->owed[REST_OF_FAULTS][way];
+  if (owed->alert.event == a.event && owed->at == at && (a.faults & ~owed->alert.faults) == 0) {
+    return false;
+  }
   if (owed->alert.event == EVENT_FAULT && owed->texted.count > 0) {
     if (rest->alert.event == EVENT_NONE) {
       *rest = *owed;
@@ -1361,6 +1365,18 @@ inline void owe(const Alert &a, uint32_t at, uint8_t way, Record *r) {
     owed->mailAt = at;
   }
   owed->texted.count = 0;
+  return true;
+}
+// Whether a text or an email is still to go out.
+inline bool owesAny(const Record &r) {
+  for (uint8_t kind = 0; kind < KINDS; ++kind) {
+    for (uint8_t way = 0; way < WAYS; ++way) {
+      if (r.owed[kind][way].alert.event != EVENT_NONE) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 // Its text or its email went out at `now`. (What goes out in only one of the two ways stays owed in
 // the other, so that one time does for both.) `at` is the alarm's time, where alarms of the faults were
@@ -1452,29 +1468,38 @@ inline void noteDay(JsonObjectConst chg, uint32_t at, Record *r) {
   r->heatsinkMax = r->heatsinkRead ? chg["th"].as<int8_t>() : (int8_t)0;
 }
 
-// For the site page: "chg" of the client's entry. Nothing where no note told of a charger.
-inline void writePage(const Record &r, JsonObject client) {
+// What was said longer ago than this is not how things are now.
+static const uint32_t RECENT_SEC = 48UL * 3600UL;
+
+// For the site page, at `now` (0: the server's clock is not set): "chg" of the client's entry. Nothing
+// where no note told of a charger. Each part goes by its own time, as an alarm of a fault says nothing
+// new of LOAD, nor one of LOAD's of the faults, and neither anything of the day's figures: what is older
+// than RECENT_SEC is left out beside newer word. Where all of it is, the badge says so, and what it said
+// before.
+inline void writePage(const Record &r, uint32_t now, JsonObject client) {
   const uint32_t at = heardAt(r);
   if (!r.told || at == 0) {
     return;
   }
+  const uint32_t recent = now > RECENT_SEC && at >= now - RECENT_SEC ? now - RECENT_SEC : 0;
+  // Nor does anything count of before the last daily report, where that could not read it: what was said
+  // before is of another time.
+  const uint32_t from = r.dayAt > recent ? r.dayAt : recent;
   JsonObject out = client["chg"].to<JsonObject>();
   out["at"] = at;
-  // Not known where the last daily report could not read it: what was said before that is of
-  // another time.
-  if (r.state > 0 && loadAt(r) >= r.dayAt) {
+  if (r.state > 0 && loadAt(r) >= from) {
     out["ls"] = r.state - 1;
     if (r.cut != CUT_NONE) {
       out["cut"] = r.cut;
     }
   }
-  if (r.cutoffVolts > 0.0f) {
+  if (r.cutoffVolts > 0.0f && r.cutoffAt >= from) {
     out["lvd"] = rounded(r.cutoffVolts, 100.0);
   }
-  // The faults by name, "" where there are none. Where the last daily report could not read all of
-  // them, those that are known, with a mark that there may be others; nothing where none is.
-  const uint32_t faults = faultsOf(r);
-  const bool allRead = r.faultsReadAt != 0 && r.faultsReadAt >= r.dayAt;
+  // The faults by name, "" where there are none. Where not all of them are known, those that are, with a
+  // mark that there may be others; nothing where none is.
+  const uint32_t faults = faultsSince(from, r);
+  const bool allRead = r.faultsReadAt != 0 && r.faultsReadAt >= from;
   if (faults != 0 || allRead) {
     char named[200];
     nameConditions(faults, named, sizeof(named));
@@ -1485,6 +1510,10 @@ inline void writePage(const Record &r, JsonObject client) {
     if (!allRead) {
       out["fltp"] = 1;
     }
+  }
+  // The rest is the last daily report's.
+  if (r.dayAt < recent) {
+    return;
   }
   if (r.charged.hours > 0) {
     out["ai"] = r.charged.tenths;

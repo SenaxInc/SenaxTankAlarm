@@ -3156,9 +3156,10 @@ static Record newRecord() {
   memset(&r, 0, sizeof(r));
   return r;
 }
-static std::string pageOf(const Record &r) {
+// What the site page gets, at `now` by the server's clock: 0, it is not set, and nothing is too old.
+static std::string pageOf(const Record &r, uint32_t now = 0) {
   JsonDocument doc;
-  writePage(r, doc.to<JsonObject>());
+  writePage(r, now, doc.to<JsonObject>());
   return jsonOf(doc);
 }
 // An alarm that comes to the server, which sends its text and its email where it is to get them, of
@@ -3619,6 +3620,22 @@ static void testHeldBack() {
   CHECK_TEXT(tellsLate(NOW, &before), "");
   noteAlert(nearCut, T0 + 8 * HOUR, &before);
   CHECK(tells(nearCut, T0 + 8 * HOUR, NOW, &before));
+  // Where another event was told since, only one of after that event. ("Clear" and "on again" do not
+  // contradict each other. LOAD being off for another reason, by a command here, says otherwise than
+  // the second of them alone.)
+  const Alert on = alertOf(EVENT_ON, 12.8f, 11.5f);
+  for (uint32_t onAt : {T0 + HOUR, T0 + 3 * HOUR, T0 + 4 * HOUR}) {
+    Record r = newRecord();
+    noteAlert(clear, T0, &r);
+    CHECK(tells(clear, T0, T0 + 90, &r));
+    noteAlert(clear, T0 + 3 * HOUR, &r);
+    CHECK(!tells(clear, T0 + 3 * HOUR, T0 + 5 * HOUR, &r));
+    noteAlert(on, onAt, &r);
+    CHECK(tells(on, onAt, T0 + 5 * HOUR, &r));
+    CHECK_TEXT(tellsLate(T0 + 5 * HOUR, &r), "");
+    CHECK(dayOf(&r, onAt + HOUR, "{\"chg\":{\"ls\":5}}"));
+    CHECK_TEXT(tellsLate(NOW, &r), onAt < T0 + 3 * HOUR ? "load_cut_clear " + std::to_string(T0 + 3 * HOUR) + " 12.6" : "");
+  }
 }
 
 // The same of the charger's faults, each by itself: a daily report that comes late can show that one was
@@ -4144,6 +4161,54 @@ static void testOwedAlarms() {
         owe(software, T0 + 300, BY_TEXT, &again);
         CHECK_NUM(rest->alert.event, EVENT_NONE);
       }
+    }
+  }
+
+  // One whose note comes twice is owed as it is: its next try comes in its own time, and who has its text
+  // has it. One of another time, of another event or with a fault that is not among them is another alarm.
+  for (const Alert *a : {&nearCut, &fault}) {
+    const Alert &next = a == &fault ? other : cut;
+    for (uint8_t way = 0; way < WAYS; ++way) {
+      for (uint32_t at : {0u, T0}) {  // without a time too, as while the server's clock is not set
+        Record twice = newRecord();
+        CHECK(!owesAny(twice));
+        CHECK(owe(*a, at, way, &twice));
+        CHECK(owesAny(twice));
+        Owed *owed = &twice.owed[kindOf(a->event)][way];
+        owed->triedMs = 77;
+        owed->mailAt = T0 + 5;
+        owed->texted.add(5);
+        const Record before = twice;
+        CHECK(!owe(*a, at, way, &twice));
+        CHECK(memcmp(&twice, &before, sizeof(before)) == 0);
+        CHECK(owe(*a, at + 1, way, &twice));
+        CHECK(owed->at == at + 1 && owed->mailAt == at + 1 && owed->texted.count == 0);
+        twice = before;
+        CHECK(owe(next, at, way, &twice));
+        CHECK(owed->alert.event == next.event && owed->texted.count == 0);
+        // Of two that were joined, the later one again, or both. The first one again joins them once more.
+        twice = before;
+        owed->texted.count = 0;
+        CHECK(owe(next, at + 60, way, &twice));
+        owed->triedMs = 77;
+        const Record joined = twice;
+        CHECK(!owe(next, at + 60, way, &twice));
+        if (a == &fault) {
+          Alert all = next;
+          all.faults |= fault.faults;
+          CHECK(!owe(all, at + 60, way, &twice));
+          CHECK(memcmp(&twice, &joined, sizeof(joined)) == 0);
+          CHECK(owe(fault, at, way, &twice));
+          CHECK(memcmp(&twice, &joined, sizeof(joined)) == 0);
+        }
+      }
+    }
+  }
+  for (uint8_t kind = 0; kind < KINDS; ++kind) {
+    for (uint8_t way = 0; way < WAYS; ++way) {
+      Record one = newRecord();
+      one.owed[kind][way].alert.event = kind == OF_LOAD ? EVENT_CUT : EVENT_FAULT;
+      CHECK(owesAny(one));
     }
   }
 
@@ -4751,9 +4816,76 @@ static void testPage() {
   // Every fault at once, in the page's room.
   noteAlert(alertOf(EVENT_FAULT, 12.6f, 0.0f, words(SS_ARRAY_FAULT_KNOWN, SS_LOAD_FAULT_KNOWN, SS_ALARM_KNOWN)), T0 + 2 * DAY, &r);
   JsonDocument page;
-  writePage(r, page.to<JsonObject>());
+  writePage(r, T0 + 2 * DAY, page.to<JsonObject>());
   const std::string named = page["chg"]["flt"] | "";
   CHECK(named.size() < 200 && named.find(" more") == named.size() - 5);
+}
+
+// Beside newer word the page leaves out what is more than two days old, each part by its own time: LOAD's
+// state with its cut-off, each fault, and the day's figures. Where all of it is that old it has everything:
+// the badge says how old it is, and what it said before.
+static void testPageOfOldWord() {
+  const uint32_t HOUR = 3600UL;
+  const std::string figures = ",\"ai\":85,\"aih\":24,\"ao\":18,\"aoh\":24,\"pm\":49,\"vmp\":17.1,\"voc\":21.3,\"ta\":[2,9],\"th\":23,\"tb\":[-3,4]";
+  const std::string report = "{\"chg\":{\"ls\":1,\"lvd\":11.5,\"flt\":[0,0,0]" + figures + "}}";
+  const auto page = [](uint32_t at, const std::string &rest) { return "{\"chg\":{\"at\":" + std::to_string(at) + rest + "}}"; };
+  const Alert nearCut = alertOf(EVENT_NEAR, 11.6f, 11.6f), fault = alertOf(EVENT_FAULT, 12.6f, 0.0f, words(0, SS_LOAD_FAULT_OVERCURRENT, 0)),
+              other = alertOf(EVENT_FAULT, 12.6f, 0.0f, words(0, SS_LOAD_FAULT_SHORT_CIRCUIT, 0));
+  const std::string load = ",\"ls\":1,\"cut\":1,\"lvd\":11.6", over = ",\"flt\":\"overload on LOAD\",\"al\":1";
+
+  // An alarm a day after the last report, and what the page has at each time after it.
+  struct Case {
+    const Alert &alarm;
+    std::string whole, alone;  // with what the report said, and without it
+  };
+  const Case cases[] = {
+      {nearCut, load + ",\"flt\":\"\"" + figures, load},
+      {fault, ",\"ls\":1,\"lvd\":11.5" + over + figures, over + ",\"fltp\":1"},
+  };
+  for (const Case &c : cases) {
+    Record r = newRecord();
+    CHECK(dayOf(&r, T0, report.c_str()));
+    const uint32_t at = T0 + DAY;
+    noteAlert(c.alarm, at, &r);
+    struct When {
+      uint32_t now;
+      bool whole;
+    };
+    const When whens[] = {{0, true},
+                          {1000, true},
+                          {at - HOUR, true},
+                          {at, true},
+                          {T0 + 48 * HOUR, true},
+                          {T0 + 48 * HOUR + 1, false},
+                          {at + 30 * HOUR, false},
+                          {at + 48 * HOUR, false},
+                          {at + 48 * HOUR + 1, true},
+                          {at + 30 * DAY, true}};
+    for (const When &w : whens) {
+      CHECK_TEXT(pageOf(r, w.now), page(at, w.whole ? c.whole : c.alone));
+    }
+    // The next report has all of it anew.
+    CHECK(dayOf(&r, T0 + 2 * DAY, report.c_str()));
+    CHECK_TEXT(pageOf(r, T0 + 4 * DAY), page(T0 + 2 * DAY, ",\"ls\":1,\"lvd\":11.5,\"flt\":\"\"" + figures));
+  }
+
+  // Of a client whose reports bring nothing of the charger, by its alarms alone: LOAD and each of the
+  // faults for two days from their own.
+  Record r = newRecord();
+  noteAlert(nearCut, T0, &r);
+  noteAlert(fault, T0 + HOUR, &r);
+  CHECK_TEXT(pageOf(r, T0 + 2 * HOUR), page(T0 + HOUR, load + over + ",\"fltp\":1"));
+  noteAlert(other, T0 + 2 * DAY, &r);
+  const std::string both = ",\"flt\":\"short circuit on LOAD, overload on LOAD\",\"al\":1,\"fltp\":1", one = ",\"flt\":\"short circuit on LOAD\",\"al\":1,\"fltp\":1";
+  CHECK_TEXT(pageOf(r, T0 + 2 * DAY), page(T0 + 2 * DAY, load + both));
+  CHECK_TEXT(pageOf(r, T0 + 2 * DAY + 1), page(T0 + 2 * DAY, both));
+  CHECK_TEXT(pageOf(r, T0 + 2 * DAY + HOUR), page(T0 + 2 * DAY, both));
+  CHECK_TEXT(pageOf(r, T0 + 2 * DAY + HOUR + 1), page(T0 + 2 * DAY, one));
+  noteAlert(alertOf(EVENT_CLEAR, 12.6f, 11.6f), T0 + 5 * DAY, &r);
+  CHECK_TEXT(pageOf(r, T0 + 5 * DAY), page(T0 + 5 * DAY, ",\"ls\":1,\"lvd\":11.6"));
+  // A client whose clock is ahead of the server's.
+  noteAlert(fault, T0 + 6 * DAY, &r);
+  CHECK_TEXT(pageOf(r, T0 + 6 * DAY - HOUR), page(T0 + 6 * DAY, ",\"ls\":1,\"lvd\":11.6" + over + ",\"fltp\":1"));
 }
 
 // From a client's charger to the server's page: what the watch writes, the record reads.
@@ -4866,6 +4998,7 @@ int main() {
   testAmpHoursOfADay();
   testDayWithoutAWord();
   testPage();
+  testPageOfOldWord();
   testFromEndToEnd();
   printf("charger_watch: %lu checks, %lu failures\n", gChecks, gFailures);
   return gFailures == 0 ? 0 : 1;

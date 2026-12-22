@@ -105,10 +105,10 @@ const ON = 'The solar charger\'s LOAD output is on.';
 const OFF = 'The solar charger\'s LOAD output is off.';
 const NEAR = 'The battery is close to the voltage at which the solar charger switches its LOAD output off.';
 const CUT = 'The battery is low, and the solar charger switched its LOAD output off.';
-const UNKNOWN = 'The last report did not say whether the solar charger\'s LOAD output is on.';
+const UNKNOWN = 'It is not known whether the solar charger\'s LOAD output is on.';
 const NO_FAULT = ' The charger reports no fault.';
-const NOT_READ = ' The charger\'s faults were not read.';
-const OTHERS = ' Its other faults were not read.';
+const NOT_READ = ' The charger\'s faults are not known.';
+const OTHERS = ' Its other faults are not known.';
 const AT = NOW - 3600;
 
 // ---------------------------------------------------------------------------
@@ -228,6 +228,12 @@ checkBadge('(f) an old cut', { at: NOW - 400000, ls: 3, cut: 2, lvd: 11.5 }, 'Ch
 checkBadge('(f) an old warning', { at: NOW - 400000, ls: 1, cut: 1, lvd: 11.5 }, 'Charger: no recent report', MUTED,
            'Nothing heard of the solar charger since T' + (NOW - 400000) + '. Before that: Charger: near LOAD cut-off.');
 checkBadge('(f) ahead of the clock', { at: NOW + 500, ls: 1, flt: '' }, 'Charger OK', OK, ON + NO_FAULT);
+{
+  // The server leaves out each part that is older than that beside newer word: the two go by the same time.
+  const recent = fs.readFileSync(HEADER, 'utf8').match(/\bRECENT_SEC = (\d+)UL \* (\d+)UL;/);
+  checkEq('(f) the server\'s limit', recent && recent[1] * recent[2], 172800);
+  checkEq('(f) the badge\'s limit', SOURCE.split('>172800)').length, 2);
+}
 
 // ---------------------------------------------------------------------------
 // (g) what is written into the page is escaped

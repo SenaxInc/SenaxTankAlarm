@@ -13156,6 +13156,107 @@ static void testChargerAlarmsRefused() {
   CHECK(gEmails.size() == 2 && gEmails[0].id == gEmails[1].id && gEmails[0].message == gEmails[1].message);
 }
 
+// The note of an alarm comes a second time while its text and its email are still to go out: it changes
+// nothing, and the next try comes when it would have come.
+static void testChargerAlarmTwiceWhileOwed() {
+  for (bool fault : {false, true}) {
+    const char *const name = fault ? "charger_fault" : "load_cut_near";
+    const char *const more = fault ? ",\"flt\":[0,1,0]" : ",\"lvd\":11.5";
+    freshServer();
+    siteKnown(kSilas, "Silas");
+    gSmsRefused = true;
+    gCardRefusing = "Silas";
+    chargerAlarm(0, name, more);
+    CHECK(gSmsTries == 1 && gEmailTries.size() == 2);
+    gMillis += 240000;
+    chargerAlarm(0, name, more, true, 270);
+    CHECK(gSmsTries == 1 && gEmailTries.size() == 2);
+    CHECK_TEXT(chargerOwed(), std::string(name) + ":te");
+    passAfter(59999);
+    CHECK(gSmsTries == 1 && gEmailTries.size() == 2);
+    passAfter(1);
+    passAfter(0);
+    CHECK(gSmsTries == 2 && gEmailTries.size() == 4);
+    // Another alarm is tried at once.
+    chargerAlarm(600, name, more);
+    CHECK(gSmsTries == 3 && gEmailTries.size() == 6);
+    gSmsRefused = false;
+    gCardRefusing.clear();
+    passesAfter(300000);
+    CHECK_TEXT(newTexts(), fault ? kChargerFault : kNearText);
+    CHECK_TEXT(chargerOwed(), "");
+  }
+}
+
+// A new client, where the table of clients is full, takes the place of the one whose voltage is the
+// oldest. One that has a text or an email of its charger's still to go out keeps its place, unless all have.
+static void testChargerAlarmsInAFullTable() {
+  const auto uidOf = [](unsigned i) { return "dev:" + std::to_string(860000000001000ULL + i); };
+  const auto fill = [&uidOf](const std::function<double(unsigned)> &voltageAt) {
+    freshServer();
+    gClientMetadataCount = 0;
+    for (unsigned i = 0; i < MAX_CLIENT_METADATA; ++i) {
+      ClientMetadata *meta = findOrCreateClientMetadata(uidOf(i).c_str());
+      CHECK(meta != nullptr);
+      meta->vinVoltageEpoch = voltageAt(i);
+    }
+    CHECK(gClientMetadataCount == MAX_CLIENT_METADATA);
+  };
+  // The warning of a client that never told of a voltage is refused, and another new client is heard of.
+  fill([](unsigned i) { return i == 7 ? 0.0 : (double)kDay0 + i; });
+  siteKnown(uidOf(7).c_str(), "Silas");
+  gSmsRefused = true;
+  gNow = (double)kDay0 + 30.0;
+  const auto warns = [&uidOf](unsigned i) {
+    alarmNote(("{\"c\":\"" + uidOf(i) + "\",\"s\":\"Silas\",\"y\":\"solar\",\"t\":" + std::to_string(kDay0) +
+               ",\"alert\":\"load_cut_near\",\"lvd\":11.5,\"bv\":11.68,\"se\":true}").c_str(),
+              gNow - 10.0);
+  };
+  warns(7);
+  CHECK_TEXT(chargerOwed(uidOf(7).c_str()), "load_cut_near:t");
+  ClientMetadata *added = findOrCreateClientMetadata(uidOf(20).c_str());
+  CHECK(added != nullptr);
+  added->vinVoltageEpoch = gNow;
+  CHECK_TEXT(chargerOwed(uidOf(7).c_str()), "load_cut_near:t");
+  CHECK(findClientMetadata(uidOf(0).c_str()) == nullptr && gClientMetadataCount == MAX_CLIENT_METADATA);
+  gSmsRefused = false;
+  passesAfter(300000);
+  CHECK_TEXT(newTexts(), kNearText);
+  // Told, it is the one that goes.
+  CHECK(findOrCreateClientMetadata(uidOf(21).c_str()) != nullptr);
+  CHECK(findClientMetadata(uidOf(7).c_str()) == nullptr && findClientMetadata(uidOf(20).c_str()) == added);
+
+  // Voltages of any times, and any of the clients with something owed: in either way, of each kind.
+  uint32_t random = 12345;
+  const auto next = [&random](uint32_t n) {
+    random = random * 1103515245UL + 12345UL;
+    return (random >> 16) % n;
+  };
+  for (int round = 0; round < 400; ++round) {
+    fill([&next](unsigned) { return (double)kDay0 + next(1000); });
+    const uint32_t oneIn = next(4);  // 0: all of them
+    for (ClientMetadata &meta : gClientMetadata) {
+      if (oneIn == 0 || next(oneIn + 1) == 0) {
+        meta.solarCharger.owed[next(charger::KINDS)][next(charger::WAYS)].alert.event = charger::EVENT_FAULT;
+      }
+    }
+    const ClientMetadata *goes = nullptr;
+    for (bool owes : {false, true}) {
+      for (const ClientMetadata &meta : gClientMetadata) {
+        if (charger::owesAny(meta.solarCharger) == owes && (goes == nullptr || meta.vinVoltageEpoch < goes->vinVoltageEpoch)) {
+          goes = &meta;
+        }
+      }
+      if (goes != nullptr) {
+        break;
+      }
+    }
+    const std::string gone = goes->clientUid;
+    CHECK(findOrCreateClientMetadata(uidOf(20).c_str()) == goes);
+    CHECK(findClientMetadata(gone.c_str()) == nullptr && !charger::owesAny(goes->solarCharger));
+  }
+}
+
 // An alarm that nobody was told of is not taken as told: the same from a client that restarted is told
 // at once, and takes its place.
 static void testChargerAlarmsOwedAndNewer() {
@@ -14233,6 +14334,14 @@ static void testChargerInDailyReports() {
   CHECK_TEXT(chargerJson(), "{\"at\":1796544000,\"ls\":1,\"lvd\":11.4,\"flt\":\"\"}");
   chargerDay(3, "{\"ls\":1,\"flt\":[0,0,0]}");
   CHECK_TEXT(chargerJson(), "{\"at\":1796630400,\"ls\":1,\"flt\":\"\"}");
+
+  // Where the reports stay away, an alarm does not make how things are now of what the last one said more
+  // than two days ago.
+  chargerDay(4, "{\"ls\":1,\"lvd\":11.5,\"flt\":[0,0,0],\"ai\":85,\"aih\":24}");
+  chargerAlarm(6 * kDaySec - 60, "charger_fault", ",\"flt\":[0,1,0]");
+  CHECK_TEXT(chargerJson(), "{\"at\":1796889540,\"ls\":1,\"lvd\":11.5,\"flt\":\"short circuit on LOAD\",\"al\":1,\"ai\":85,\"aih\":24}");
+  gNow += 31.0;
+  CHECK_TEXT(chargerJson(), "{\"at\":1796889540,\"flt\":\"short circuit on LOAD\",\"al\":1,\"fltp\":1}");
 }
 
 // A client that can read nothing of its charger sends "chg" without anything in it, and one whose firmware
@@ -14597,6 +14706,8 @@ int main() {
   testChargerAlarmOwnLimit();
   testChargerAlarmsTwice();
   testChargerAlarmsRefused();
+  testChargerAlarmTwiceWhileOwed();
+  testChargerAlarmsInAFullTable();
   testChargerAlarmsOwedAndNewer();
   testChargerFaultsEachByItself();
   testChargerAlarmsAreNewsAgain();

@@ -10706,16 +10706,16 @@ static bool bufferNoteForRetry(const char *fileName, const char *payload, bool s
       Serial.println(F("Failed to open note buffer; dropping payload"));
       return false;
     }
-    if (!gNoteBufferEndsWhole) {
-      file.print('\n');
-    }
-    size_t written = file.print(fileName);
+    const size_t before = gNoteBufferEndsWhole ? 0 : 1;  // the end of the last line, which is a broken one
+    size_t written = before == 0 ? 0 : file.print('\n');
+    written += file.print(fileName);
     written += file.print('\t');
     written += file.print(syncNow ? '1' : '0');
     written += file.print('\t');
-    written += file.println(payload);
+    written += file.print(payload);
+    written += file.print('\n');
     file.close();
-    const bool buffered = written > strlen(fileName) + 3 + strlen(payload);
+    const bool buffered = written == before + strlen(fileName) + strlen(payload) + 4;
   #endif
   Serial.println(buffered ? F("Note buffered for retry") : F("Note buffer failed to take the payload"));
   gNoteBufferEndsWhole = buffered;
