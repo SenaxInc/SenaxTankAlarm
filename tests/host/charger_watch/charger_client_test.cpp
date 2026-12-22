@@ -4,8 +4,8 @@
 // updatePowerState(), lifted out of the sketch (../tools/lift_from_sketch.py). What is asked of the
 // charger, and when; that nothing is written to it; that a reply which comes late is never taken for
 // another register's; the alarm notes, LOAD's ahead of every read that can wait, and each kept, with
-// its time, until it is safe with the Notecard or in the note buffer; and that a poll goes on soon
-// after a lost reply, however long the client sleeps.
+// its time, until it is safe with the Notecard or in the note buffer, and has the client's UID; and
+// that a poll goes on soon after a lost reply, however long the client sleeps.
 //
 //   make -C tests/host/charger_watch test ARDUINOJSON_DIR=/path/to/ArduinoJson/src    # v7.4.3
 
@@ -99,14 +99,32 @@ static const double T0 = 1798000042.0;  // December 2026, 42 seconds into a minu
 
 static SolarManager gSolarManager;
 static charger::Rounds gChargerRounds;
-static charger::Watch gChargerWatch;
-static char gDeviceUID[48] = "dev:860000000000001";
+// The sketch's watch, which looks at the totals that it is given: a daily report has only what came to
+// them, and that would not show each one that is wrong.
+struct LookingWatch : charger::Watch {
+  unsigned totals = 0;  // that were read
+  void addGroup(const charger::Reads &reads) {
+    const auto held = [](uint16_t high) { return (uint32_t)gWire.registers[high] << 16 | gWire.registers[(uint16_t)(high + 1)]; };
+    if (reads.hasCharge) {
+      CHECK_NUM(reads.chargeTenths, held(0x17));
+    }
+    if (reads.hasLoad) {
+      CHECK_NUM(reads.loadTenths, held(0x1F));
+    }
+    totals += (reads.hasCharge ? 1 : 0) + (reads.hasLoad ? 1 : 0);
+    charger::Watch::addGroup(reads);
+  }
+};
+static LookingWatch gChargerWatch;
+static const char *const UID = "dev:860000000000001";
+static char gDeviceUID[48];
+static bool gConfigDirty = false;
 struct MonitorConfig {
   char name[4], relayTargetClient[4];
   uint8_t relayMask, relayMode;
 };
 struct {
-  char siteName[32];
+  char siteName[32], deviceUid[32];
   SolarConfig solarCharger;
   BatteryConfig batteryMonitor;
   // For updatePowerState(): no thresholds of its own, and no monitor whose relays it would move.
@@ -135,9 +153,9 @@ static std::string jsonOf(JsonVariantConst v) {
   return text;
 }
 
-// What publishNote() uses of the Notecard's library (note-c), and the note buffer in flash, which
-// tests/host/note_buffer tests. Either can fail to take a note, and the library can lack the memory
-// for a part of the request.
+// What publishNote() and lookUpDeviceUid() use of the Notecard's library (note-c), and the note buffer
+// in flash, which tests/host/note_buffer tests. Either can fail to take a note, and the library can lack
+// the memory for a part of the request.
 #define NOTEFILE_SCHEMA_VERSION 1
 #define FIRMWARE_VERSION "0.0.0"
 static const std::string STAMPS = ",\"_sv\":1,\"fv\":\"0.0.0\"}";  // what publishNote() adds, at the note's end
@@ -155,7 +173,9 @@ static void keepNote(const std::string &file, std::string json, bool sync, bool 
 }
 
 struct J {
-  std::string file, text;  // a request's file, or a body's text, or the error of an answer
+  std::string name, file;       // a request's
+  std::string text;             // a body's
+  std::string err, device;      // an answer's
   bool sync = false;
   J *body = nullptr;
   ~J() { delete body; }
@@ -168,12 +188,33 @@ struct FakeNotecard {
   static const int ANSWERS = NO_BODY + 1;
   uint32_t takesMs = 0;  // how long a request holds the loop
   unsigned tries = 0, requests = 0;  // notes that were tried, and requests that went out
+  // The other request, for its UID: it gives it, or has none yet; or it does not answer; or there is no
+  // memory for the request.
+  enum UidAnswer { GIVES_UID, HAS_NONE, NO_UID_ANSWER, NO_UID_REQUEST } uidAnswer = GIVES_UID;
+  std::string uid = UID;
+  unsigned lookUps = 0;
   J *newRequest(const char *name) {
-    CHECK_TEXT(name, "note.add");
-    ++tries;
-    return answer == NO_REQUEST ? nullptr : new J;
+    J *request = new J;
+    request->name = name;
+    const bool forUid = request->name == "hub.get";
+    CHECK(forUid || request->name == "note.add");
+    ++(forUid ? lookUps : tries);
+    if (forUid ? uidAnswer == NO_UID_REQUEST : answer == NO_REQUEST) {
+      delete request;
+      return nullptr;
+    }
+    return request;
   }
   J *requestAndResponse(J *request) {
+    if (request->name == "hub.get") {
+      delete request;
+      J *response = uidAnswer == NO_UID_ANSWER ? nullptr : new J;
+      if (response != nullptr) {
+        response->device = uidAnswer == GIVES_UID ? uid : "";
+        response->err = uidAnswer == GIVES_UID ? "" : "no UID yet";
+      }
+      return response;
+    }
     CHECK(!request->file.empty() && request->body != nullptr);  // whole
     ++requests;
     CHECK(Watchdog::get_instance().lastMs == hostMillis);  // kicked right before it
@@ -181,7 +222,7 @@ struct FakeNotecard {
     gKickOwed = true;
     J *response = answer == NO_ANSWER ? nullptr : new J;
     if (answer == AN_ERROR) {
-      response->text = "notefile is full";
+      response->err = "notefile is full";
     } else if (response != nullptr) {
       keepNote(request->file, request->body->text, request->sync, false);
     }
@@ -229,8 +270,8 @@ static J *JGetObjectItem(J *j, const char *key) {
   return j->body;
 }
 static const char *JGetString(J *j, const char *key) {
-  CHECK_TEXT(key, "err");
-  return j->text.c_str();
+  CHECK(strcmp(key, "err") == 0 || strcmp(key, "device") == 0);
+  return strcmp(key, "err") == 0 ? j->err.c_str() : j->device.c_str();
 }
 static bool gNotecardAvailable = true;
 static unsigned gNotecardFailureCount = 0, gFlushes = 0;
@@ -319,13 +360,16 @@ static void startClient(uint32_t timeoutMs = 1000) {
   gHeapIsEmpty = false;
   gClockAtStart = T0;
   heapLeft(-1);
+  strcpy(gDeviceUID, UID);
+  gConfigDirty = false;
   gConfig = decltype(gConfig)();
   strcpy(gConfig.siteName, "Silas");
+  strcpy(gConfig.deviceUid, UID);
   gConfig.batteryMonitor.batteryType = BATTERY_TYPE_AGM;
   gSolarManager = SolarManager();
   gSolarManager.resetModbusErrorStats();
   gChargerRounds = charger::Rounds();
-  gChargerWatch = charger::Watch();
+  gChargerWatch = LookingWatch();
   gChargerReadMillis = 0;
   gConfig.solarCharger = gSolarManager.getConfig();
   gConfig.solarCharger.enabled = true;
@@ -388,7 +432,7 @@ static std::string asked() {
 }
 static std::string block(bool linkUp = true) {
   JsonDocument doc;
-  gChargerWatch.writeDay(doc.to<JsonObject>(), linkUp, (uint32_t)millis());
+  gChargerWatch.writeDay(doc.to<JsonObject>(), linkUp);
   return jsonOf(doc);
 }
 
@@ -438,19 +482,21 @@ static void testWhatIsAsked() {
   CHECK_TEXT(asked(), POLL);
   noteChargerStartRead();
   CHECK_TEXT(asked(), after(0, PROBE));
-  for (int poll = 1; poll <= 6 * charger::Rounds::GROUPS; ++poll) {
+  for (int poll = 1; poll <= 12 * charger::Rounds::GROUPS; ++poll) {
     nextPoll();
     CHECK_TEXT(asked(), POLL + " " + after(poll, poll % PROBE_EVERY == 0 ? PROBE : ""));
     CHECK(gSolarManager.lastPollClean());
+    gWire.registers[0x18] = (uint16_t)(0x1234 + poll / 10);
+    gWire.registers[0x20] = (uint16_t)(0x4321 + poll / 30);
   }
   CHECK(gNotes.empty());
   // All of it, as the daily report has it. The sweep is the one that the client found at its start.
-  // The amp hours are of the last polls but two and but one.
-  CHECK_TEXT(block(), "{\"chg\":{\"ls\":1,\"lvd\":11.12,\"flt\":[0,64,192],\"ai\":135732,\"aia\":2,\"ao\":82721,\"aoa\":1,"
+  // The amp hours are of 66 minutes: from the fourth and the fifth poll to the last but two and but one.
+  CHECK_TEXT(block(), "{\"chg\":{\"ls\":1,\"lvd\":11.12,\"flt\":[0,64,192],\"ai\":6,\"aih\":1,\"ao\":2,\"aoh\":1,"
                       "\"ta\":[19,19],\"th\":33,\"tb\":[17,17]}}");
   gWire.registers[0x29] = 3200;
   nextPolls(6);
-  CHECK_TEXT(block(), "{\"chg\":{\"ls\":1,\"lvd\":11.12,\"flt\":[0,64,192],\"ai\":135732,\"aia\":2,\"ao\":82721,\"aoa\":1,"
+  CHECK_TEXT(block(), "{\"chg\":{\"ls\":1,\"lvd\":11.12,\"flt\":[0,64,192],\"ai\":7,\"aih\":1,\"ao\":2,\"aoh\":1,"
                       "\"pm\":48.3,\"vmp\":16.8,\"voc\":21.2,\"ta\":[19,19],\"th\":33,\"tb\":[17,17]}}");
 
   // A controller that has something at the setpoints' addresses, which is no setpoint: the probe
@@ -619,8 +665,8 @@ static void testInputRegisters() {
   asked();
   nextPoll();
   CHECK_TEXT(asked(), "04:08 04:09 04:0B 04:0C 04:1A 04:1C 04:33 04:35 35 04:1F 04:20 04:1F");
-  CHECK_TEXT(block(), "{\"chg\":{\"ls\":1,\"lvd\":11.12,\"flt\":[0,64,192],\"ai\":135732,\"aia\":1,\"ao\":82721,"
-                      "\"ta\":[19,19],\"th\":33,\"tb\":[17,17]}}");
+  CHECK_TEXT(block(), "{\"chg\":{\"ls\":1,\"lvd\":11.12,\"flt\":[0,64,192],\"ta\":[19,19],\"th\":33,\"tb\":[17,17]}}");
+  CHECK_NUM(gChargerWatch.totals, 4);  // twice each
 }
 
 // What the poll has is what the charger holds.
@@ -787,8 +833,8 @@ static void testProbeWithoutAnswer() {
       CHECK(!gSolarManager.getData().setpointsValid);
       round += probes ? 0 : 1;
     }
-    CHECK_TEXT(block(), "{\"chg\":{\"ls\":1,\"lvd\":11.12,\"flt\":[0,64,192],\"ai\":135732,\"aia\":6,\"ao\":82721,\"aoa\":5,"
-                        "\"ta\":[19,19],\"th\":33,\"tb\":[17,17]}}");
+    CHECK_TEXT(block(), "{\"chg\":{\"ls\":1,\"lvd\":11.12,\"flt\":[0,64,192],\"ta\":[19,19],\"th\":33,\"tb\":[17,17]}}");
+    CHECK_NUM(gChargerWatch.totals, 12);  // six times each, in 40 rounds
   }
 }
 
@@ -872,8 +918,8 @@ static void testRefusals() {
   nextPolls(6);
   CHECK_TEXT(asked(), POLL + " 1A 1C 2F 30 31 32 " + POLL + " 1A 1C 28 29 2A " + POLL + " 1A 1C 0D 0F 10 " + POLL + " 1A 1C 17 18 17 " +
                           POLL + " 1A 1C 1F 20 1F " + POLL + " 1A 1C 1B 23 24 12");
-  CHECK_TEXT(block(), "{\"chg\":{\"ls\":1,\"flt\":[0,64,192],\"fltp\":1,\"ai\":135732,\"aia\":2,\"ao\":82721,\"aoa\":1,\"th\":33,"
-                      "\"tb\":[17,17]}}");
+  CHECK_TEXT(block(), "{\"chg\":{\"ls\":1,\"flt\":[0,64,192],\"fltp\":1,\"th\":33,\"tb\":[17,17]}}");
+  CHECK_NUM(gChargerWatch.totals, 2);
   // A fault is seen beside one: here an overload, of the controller's day alone.
   gWire.registers.erase(0x31);
   gWire.registers[0x30] = SS_LOAD_FAULT_OVERCURRENT;
@@ -954,17 +1000,17 @@ static void testWhatALateReplyDoes() {
   CHECK_TEXT(asked(), POLL + " 1A 1C " + ofRound(3));
 }
 
-// What the block says is what the charger holds, whatever parts of it there are.
+// What the block says is what the charger holds, whatever parts of it there are. Its totals stand still.
 static void checkBlockIsTrue() {
   JsonDocument truth, doc;
-  deserializeJson(truth, "{\"ls\":1,\"lvd\":11.12,\"ai\":135732,\"ao\":82721,\"ta\":[19,19],\"th\":33,\"tb\":[17,17]}");
-  gChargerWatch.writeDay(doc.to<JsonObject>(), true, (uint32_t)millis());
+  deserializeJson(truth, "{\"ls\":1,\"lvd\":11.12,\"ai\":0,\"ao\":0,\"ta\":[19,19],\"th\":33,\"tb\":[17,17]}");
+  gChargerWatch.writeDay(doc.to<JsonObject>(), true);
   for (JsonPairConst part : doc["chg"].as<JsonObjectConst>()) {
     if (strcmp(part.key().c_str(), "fltp") == 0) {
       CHECK_NUM(part.value().as<uint32_t>(), 1);
-    } else if (strcmp(part.key().c_str(), "aia") == 0 || strcmp(part.key().c_str(), "aoa") == 0) {
-      const uint32_t minutes = part.value().as<uint32_t>();  // of polls that are a minute apart at the most
-      CHECK(minutes >= 1 && minutes <= charger::FRESH_POLLS);
+    } else if (strcmp(part.key().c_str(), "aih") == 0 || strcmp(part.key().c_str(), "aoh") == 0) {
+      const uint32_t hours = part.value().as<uint32_t>();
+      CHECK(hours >= 1 && hours * 3600000ull <= hostMillis + 1800000ull);
     } else if (strcmp(part.key().c_str(), "flt") == 0) {
       // Seen so far: of the two words that hold something, none, one or both.
       CHECK_NUM(part.value()[0].as<uint32_t>(), 0);
@@ -1004,7 +1050,7 @@ static void testLateReplies() {
     seed = seed * 1664525u + 1013904223u;
     return (seed >> 8) % n;
   };
-  unsigned long clean = 0, polls = 0, failed = 0, full = 0;
+  unsigned long clean = 0, polls = 0, failed = 0, totals = 0;
   for (int run = 0; run < 1500; ++run) {
     startClient();
     beginCharger();
@@ -1024,13 +1070,13 @@ static void testLateReplies() {
       failed += gSolarManager.getData().lastPollOk ? 0 : 1;
     }
     CHECK(gNotes.empty());
-    full += block().find("\"ai\"") != std::string::npos ? 1 : 0;
+    totals += gChargerWatch.totals;
     asked();
   }
   CHECK(clean * 4 > polls && clean * 10 < polls * 9);  // the line was neither good nor dead
-  CHECK(failed * 1000 > polls && full > 200);
-  if (clean * 4 <= polls || clean * 10 >= polls * 9 || failed * 1000 <= polls || full <= 200) {
-    printf("poor line: %lu polls, %lu clean, %lu failed, %lu full reports\n", polls, clean, failed, full);
+  CHECK(failed * 1000 > polls && totals > 10000);
+  if (clean * 4 <= polls || clean * 10 >= polls * 9 || failed * 1000 <= polls || totals <= 10000) {
+    printf("poor line: %lu polls, %lu clean, %lu failed, %lu totals\n", polls, clean, failed, totals);
   }
 }
 
@@ -1405,9 +1451,9 @@ static void testLoadsAlarmGoesFirst() {
     CHECK_NUM(gNotes.size(), ofLoad ? 2 : 1);
   }
 
-  // One that is still owed goes out after a poll that failed, too. Nothing is read then, however long
-  // the note holds the loop: the next poll goes on where the one before left off. Where it was LOAD's
-  // own register that got no answer, the group is read after the note, if that took long enough.
+  // One that is still owed goes out after a poll that failed, and after one whose first other request
+  // got no answer. Nothing is read then, however long the note holds the loop: the next poll goes on
+  // where the one before left off.
   for (bool failed : {true, false}) {
     for (uint32_t takesMs : {100ul, 2 * SOLAR_LATE_REPLY_MS}) {
       startClient();
@@ -1424,11 +1470,10 @@ static void testLoadsAlarmGoesFirst() {
       gWire.replyMsOf[4] = SunSaverWire::NEVER;
       nextPoll();
       CHECK_NUM(gNotes.size(), 1);
-      const bool read = !failed && takesMs > SOLAR_LATE_REPLY_MS;
-      CHECK_TEXT(asked(), POLL + (failed ? "" : read ? " 1A " + ofRound(5) : " 1A"));
+      CHECK_TEXT(asked(), POLL + (failed ? "" : " 1A"));
       gWire.registers[0x08] = 4236;
       nextPoll();
-      CHECK_TEXT(asked(), POLL + " " + after(read ? 6 : 5));
+      CHECK_TEXT(asked(), POLL + " " + after(5));
       CHECK_NUM(gNotes.size(), 1);
     }
   }
@@ -1561,6 +1606,70 @@ static void testAlarmUntilItIsSafe() {
         CHECK(gNotes[0].buffered == buffer && gNotes[1].buffered == buffer);
       }
     }
+  }
+}
+
+// The server takes no note of a client that goes by its label: an alarm is owed until the client has
+// its UID. Each try at it asks the Notecard for that, where there is one.
+static void testAlarmWaitsForTheUid() {
+  for (int uidAnswer = FakeNotecard::HAS_NONE; uidAnswer <= FakeNotecard::NO_UID_REQUEST; ++uidAnswer) {
+    startClient();
+    strcpy(gDeviceUID, "Silas tank");
+    gConfig.deviceUid[0] = '\0';
+    notecard.uid = "dev:860000000000002";
+    notecard.uidAnswer = (FakeNotecard::UidAnswer)uidAnswer;
+    beginCharger();
+    nextPolls(3);
+    CHECK_NUM(notecard.lookUps, 0);  // nothing to send
+    gWire.registers[0x1A] = LOAD_STATE_LVD_WARNING;
+    gWire.registers[0x2F] = SS_ARRAY_FAULT_FETS_SHORTED;  // read after the seventh poll
+    nextPolls(5);
+    CHECK_NUM(notecard.lookUps, 5);
+    gNotecardAvailable = false;
+    nextPolls(2);
+    CHECK_NUM(notecard.lookUps, 5);
+    CHECK(gNotes.empty() && gLog.empty() && notecard.tries == 0);
+    CHECK_NUM(gChargerWatch.owed(), charger::EVENT_NEAR);
+    CHECK(!lookUpDeviceUid());
+    CHECK_TEXT(gDeviceUID, "Silas tank");
+    CHECK(gConfig.deviceUid[0] == '\0' && !gConfigDirty);
+    notecard.lookUps = 5;
+    gNotecardAvailable = true;
+    notecard.uidAnswer = FakeNotecard::GIVES_UID;
+    nextPolls(3);
+    CHECK_NUM(notecard.lookUps, 6);
+    CHECK_NUM(gNotes.size(), 2);
+    CHECK_TEXT(gNotes[0].json, "{\"c\":\"dev:860000000000002\",\"s\":\"Silas\",\"y\":\"solar\",\"t\":1798000702,\"alert\":\"load_cut_near\","
+                               "\"lvd\":11.12,\"bv\":12.5,\"se\":true}");
+    CHECK(gNotes[1].json.find("{\"c\":\"dev:860000000000002\",") == 0 && gNotes[1].json.find("\"charger_fault\"") != std::string::npos);
+    CHECK_TEXT(gDeviceUID, "dev:860000000000002");
+    CHECK_TEXT(gConfig.deviceUid, "dev:860000000000002");
+    CHECK(gConfigDirty);
+  }
+  // A UID that is known, from this start or an earlier one, is not asked for again.
+  startClient();
+  notecard.uidAnswer = FakeNotecard::NO_UID_ANSWER;
+  gWire.registers[0x1A] = LOAD_STATE_LVD_WARNING;
+  beginCharger();
+  CHECK_NUM(gNotes.size(), 1);
+  CHECK_NUM(notecard.lookUps, 0);
+  CHECK(!lookUpDeviceUid());  // which says so
+  CHECK_TEXT(gDeviceUID, UID);
+  // The settings are saved for a UID that they do not have.
+  for (const char *stored : {"", "dev:860000000000001", "dev:860000000000003", "Silas tank"}) {
+    startClient();
+    gDeviceUID[0] = '\0';
+    strcpy(gConfig.deviceUid, stored);
+    CHECK(lookUpDeviceUid() && haveDeviceUid());
+    CHECK_TEXT(gDeviceUID, UID);
+    CHECK_TEXT(gConfig.deviceUid, UID);
+    CHECK(gConfigDirty == (strcmp(stored, UID) != 0));
+  }
+  // What stands in for one until then.
+  for (const char *label : {"", "dev", "DEV:860000000000001", "Silas dev:1", "Silas"}) {
+    startClient();
+    strcpy(gDeviceUID, label);
+    CHECK(!haveDeviceUid());
   }
 }
 
@@ -1871,6 +1980,22 @@ static void testLoop() {
   CHECK(sketch.find("safeSleep(", loop) == end - sleep.size() + 3);
 }
 
+// Where else the client asks for its UID: as it starts, before the one in its settings or its label can
+// stand in for it, and once the Notecard answers again, where the settings have none.
+static void testWhereTheUidIsAskedFor() {
+  std::ifstream file(CLIENT_SKETCH);
+  std::stringstream all;
+  all << file.rdbuf();
+  const std::string sketch = all.str();
+  const size_t start = sketch.find("\nstatic void initializeNotecard() {\n"), startEnd = sketch.find("\n}\n", start);
+  const size_t asked = sketch.find("\n  lookUpDeviceUid();\n", start);
+  const size_t instead = sketch.find("\n  if (gDeviceUID[0] == '\\0' && gConfig.deviceUid[0] != '\\0') {\n", start);
+  CHECK(start != std::string::npos && asked != std::string::npos && instead != std::string::npos && asked < instead && instead < startEnd);
+  const size_t health = sketch.find("\nstatic bool checkNotecardHealth() {\n"), healthEnd = sketch.find("\n}\n", health);
+  const size_t again = sketch.find("\n  if (gConfig.deviceUid[0] == '\\0' && lookUpDeviceUid()) {\n", health);
+  CHECK(health != std::string::npos && again != std::string::npos && again < healthEnd);
+}
+
 int main() {
   testFirstStart();
   testWhatIsAsked();
@@ -1893,11 +2018,13 @@ int main() {
   testAlarmByTheBattery();
   testWhetherANoteIsSafe();
   testAlarmUntilItIsSafe();
+  testAlarmWaitsForTheUid();
   testLateAlarmKeepsItsTime();
   testNoteWithoutMemory();
   testSleepWhileAPollGoesOn();
   testShortPassesAreNotCounted();
   testLoop();
+  testWhereTheUidIsAskedFor();
   printf("charger_client: %lu checks, %lu failures\n", gChecks, gFailures);
   return gFailures == 0 ? 0 : 1;
 }

@@ -52,7 +52,7 @@ LIFT_VARIABLES := gChargerReadMillis \
                   gSolarOnlyBatteryFailed gSolarOnlyBatFailCount gSolarOnlyBatFailLastIncrMillis \
                   gSolarOnlyStartupComplete gSolarOnlySensorsReady
 LIFT_FUNCTIONS := noteChargerPoll noteChargerStartRead sendOwedChargerAlarms sendChargerAlarm \
-                  panelEpochAgo publishNote fillNoteRequest \
+                  haveDeviceUid lookUpDeviceUid panelEpochAgo publishNote fillNoteRequest \
                   loopSleepMs getPowerStateSleepMs getPowerStateDescription updatePowerState
 
 LIFT   := $(SUITE_DIR)/../tools/lift_from_sketch.py

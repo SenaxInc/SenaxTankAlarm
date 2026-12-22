@@ -82,14 +82,14 @@ The Client only reads. It writes nothing to the controller.
 
 Up to v2.3.1 the firmware skipped these registers, because the values read on the bench made no sense: the register numbers in `TankAlarm_Solar.h` had been guessed. They are now those of Morningstar's *SunSaver MPPT MODBUS Specification*, version 11, as in [OptaView](../OptaView/README.md)'s profile of the controller, and `tests/host/charger_watch` holds the two against each other.
 
-**Its alarms.** Each is sent once. One that neither the Notecard nor the Client's flash takes is tried again after the next poll. It then still has the time and the voltages of the last poll that showed what it tells of.
+**Its alarms.** Each is sent once. One that neither the Notecard nor the Client's flash takes is tried again after the next poll. It then still has the time and the voltages of the last poll that showed what it tells of. So is one of a Client whose Notecard has never given its device UID, as the Server takes no note without one: each try asks the Notecard for it.
 
 | Alert | When | Text and email with |
 |---|---|---|
 | `load_cut_near` | LOAD is still on, and the battery is within 0.2V of the voltage at which it is switched off, at two polls in a row; or the controller itself says that LOAD goes off soon | `alertOnLow` |
 | `load_cut` | The controller switched LOAD off at the low battery | `alertOnLow` |
 | `load_cut_clear` | After `load_cut_near`, LOAD never went off, and the battery has been 0.5V or more above that voltage for 30 minutes | `alertOnLow` |
-| `load_on` | LOAD is on again after `load_cut` | `alertOnLow` |
+| `load_on` | LOAD is on again after the controller had switched it off at the low battery. It is sent also where `load_cut` could not be sent before that | `alertOnLow` |
 | `charger_fault` | The controller shows a fault or an alarm that was not on before | `alertOnFault` |
 
 ```
@@ -104,7 +104,7 @@ North Tank Farm: the solar charger reports: overload on LOAD (battery 12.7V).
 - **`charger_fault`** tells of a short circuit or an overload on LOAD, a charger that overheated, a battery or panel voltage or a charge current that is too high, a transistor that is shorted or open, wrong wiring, a software fault, and a temperature sensor that failed or was lost (the charger's own, or the battery's remote one). The controller keeps each of them until its day ends, after dark, so one that lasted only a moment is told as well. It is told again when it comes back after that. The alarm names what is new, not what an earlier one has told of that is still on. Where the controller gives only some of its registers of faults, what those say is told all the same. After a short circuit or an overload the controller tries LOAD twice more and then leaves it off until it has been without power (its manual).
 - **In the daily report only:** the charger was hot, a stored setting was changed and awaits a restart of the controller, it is not calibrated, or its current reading is off. No remote temperature sensor, and a charge current at the controller's limit, are no trouble and are not told.
 
-**In the daily report** `solar.chg` has what was read since the report before. When neither the Notecard nor the Client's flash takes that part of the report, the faults, the sweep and the temperatures go with the next one. What was not read is left out:
+**In the daily report** `solar.chg` has what was read since the report before. When neither the Notecard nor the Client's flash takes that part of the report, or the Client has no device UID yet, the faults, the amp hours, the sweep and the temperatures go with the next one. What was not read is left out:
 
 | Key | Meaning |
 |---|---|
@@ -113,8 +113,8 @@ North Tank Farm: the solar charger reports: overload on LOAD (battery 12.7V).
 | `lvd` | That voltage, while it counts (above) |
 | `flt` | The controller's three words of faults and alarms, `[array_fault, load_fault, alarm]`: every bit that was on in the day; `[0,0,0]` for none |
 | `fltp` | 1 where not all of the faults could be read: `flt` has those that were seen, and there may have been others. Where none was seen, both are left out |
-| `ai`, `ao` | The controller's counters of what went into the battery and out of LOAD, in 0.1Ah. They run on through a restart of the Client, and the Server takes the day's amount from two reports. Where the controller gives only one of them, the other is left out |
-| `aia`, `aoa` | How many minutes before the report each of the two was read, where that is not in the same minute. At the longest poll interval, an hour, it can be hours, and the Server goes by the time between the readings |
+| `ai`, `ao` | What went into the battery and out of LOAD, in 0.1Ah: how much the controller's two counters rose from one reading to the next. They count on while nobody reads them, so a poll without an answer costs nothing. A counter that fell, or rose by more than 20A could make it, was cleared or is another controller's: that step is left out, with its time |
+| `aih`, `aoh` | The hours between the readings that each of the two amounts is of, usually 24. After a restart of the Client they begin at its first reading. Less than an hour makes no figure, and counts for the next report |
 | `pm`, `vmp`, `voc` | The best sweep of the panel in the day: the most power it could give (W), the voltage of that power, and its voltage without load. The controller makes these sweeps by itself, to find the panel's best power. A day in which it made none has none of the three |
 | `ta` | The lowest and highest temperature inside the controller, °C |
 | `th` | The highest temperature of its heatsink, °C |

@@ -106,12 +106,13 @@ for proto in ['static void sendDailyReport();\n',
               'static bool appendDailyMonitor(JsonDocument &doc, JsonArray &array, uint8_t monitorIndex, size_t payloadLimit);\n',
               'static bool appendSolarDataToDaily(JsonDocument &doc);\n', 'static bool appendBatteryDataToDaily(JsonDocument &doc);\n',
               'static bool pollBatteryVoltage(BatteryData &data, const BatteryConfig &cfg);\n',
+              'static bool haveDeviceUid();\n',
               'static float getEffectiveBatteryVoltage();\n', 'static const char* getPowerStateDescription(PowerState state);\n',
               'static unsigned long getPowerStateSleepMs(PowerState state);\n']:
     assert s.count('\n' + proto) == 1, proto
     code.append(proto)
 code.append('static void buildSensorObject(JsonObject o, uint8_t idx);\n')
-for name in ['noteEpochMinute', 'getPowerStateSleepMs', 'solarPollSpacingMs', 'timeSolarPoll', 'panelPollSpacingMs',
+for name in ['haveDeviceUid', 'noteEpochMinute', 'getPowerStateSleepMs', 'solarPollSpacingMs', 'timeSolarPoll', 'panelPollSpacingMs',
              'notePanelStartRead', 'dropPanelStartRead', 'panelEpochAgo', 'notePanelPoll', 'sendPanelAlarm',
              'appendPanelDayToDaily', 'finishPanelDay', 'loadPanelDay', 'panelDayReady', 'savePanelDay',
              'measureVinDividerVoltage', 'readVinDividerVoltage', 'startBatteryDay', 'batteryReadSinceDayStart',

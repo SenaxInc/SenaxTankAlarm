@@ -23,7 +23,8 @@
  *     is within NEAR_V of the cut-off at two polls in a row, because the controller's warning can
  *     be over between two polls. "load_cut_clear" follows once the battery has kept CLEAR_V above
  *     the cut-off for CLEAR_SEC. "load_cut" says that LOAD went off at the cut-off, and "load_on"
- *     that it is on again: the client can say those two only where it does not run from LOAD.
+ *     that it is on again, also where the note of the first was lost: the client can say those two
+ *     only where it does not run from LOAD.
  *     Nothing of this is said while no current was seen at LOAD since the client's start.
  *     The battery's voltage and the cut-off are read on the same scale, so the unsettled x100 /
  *     x96.667 question does not touch the comparison, and the margins by 3 % only. The cut-off can
@@ -31,14 +32,14 @@
  *   - the faults and alarms (CONDITIONS), as they are now and as the controller keeps them for its
  *     day. The ones that need someone raise "charger_fault" once, when they appear, and the alarm
  *     names those alone that no alarm has named; the others are only in the daily report.
- *   - in the daily report's solar block, as "chg": LOAD's state and cut-off, the faults since the
- *     report before, the totals of amp hours, the best sweep and the temperatures (writeDay()).
+ *   - in the daily report's solar block, as "chg": LOAD's state and cut-off, and since the report
+ *     before the faults, the amp hours, the best sweep and the temperatures (writeDay()). The amp
+ *     hours are what the controller's totals grew by from read to read, with the hours of it.
  *
  * The server keeps what it was told of each client's charger (Record), in RAM, for the site page
  * (writePage()) and to decide which alarms get a text and an email (wantsText()), and words them
  * (describeAlert()). A text or an email that its Notecard did not take is kept, each by itself, to
- * be tried again (Owed). The amp hours of a day are the difference of two reports' totals over the
- * time between their reads (noteTotals()): they are right also when the client restarted in between.
+ * be tried again (Owed).
  *
  * The registers are the specification's, and none of those read here has been checked on our bench
  * yet. So a value is taken only where it makes sense: a word of faults with a bit that has no
@@ -475,6 +476,8 @@ static const uint8_t FAULTS_FRESH_POLLS = 10 * Rounds::GROUPS;
 // Totals above this are none: a controller reaches a million amp hours in no installation of ours,
 // and the two words the wrong way round would.
 static const uint32_t TOTAL_TENTHS_MAX = 10000000ul;
+// More than the controller (15 A) can add to one of them in an hour.
+static const uint32_t TENTHS_PER_HOUR_MAX = 200ul;
 
 inline bool plausibleCelsius(int16_t t) { return t >= -40 && t <= 120; }
 inline double rounded(float value, double scale) { return round((double)value * scale) / scale; }
@@ -493,8 +496,6 @@ class Watch {
       age(&_s.liveFresh[i]);
       age(&_s.dayFresh[i]);
     }
-    age(&_s.charge.fresh);
-    age(&_s.load.fresh);
   }
 
   // A poll, its battery voltage, its LOAD current (NAN where the poll did not read it) and what was
@@ -515,6 +516,9 @@ class Watch {
       _s.state = r.state;
       _s.stateFresh = FRESH_POLLS;
       noteState(batteryVolts, lithium, nowMs);
+      if (_s.state == LOAD_STATE_ON && !_s.loadUsed) {
+        _s.wentOff = false;  // nothing hung on it: that is no news when something does, some day
+      }
     }
   }
 
@@ -560,18 +564,15 @@ class Watch {
   // to be on, or off, as the event says. So does a warning that did not get out before the battery
   // came up again.
   Event owed() const {
-    if (_s.loadUsed && _s.cut != _s.cutTold && cutCounts() && !(_s.cut == CUT_NEAR && _s.clearing)) {
-      return _s.cut == CUT_OFF ? EVENT_CUT
-             : _s.cut == CUT_NEAR ? EVENT_NEAR
-             : _s.cutTold == CUT_OFF ? EVENT_ON : EVENT_CLEAR;
-    }
-    return untold() != 0 ? EVENT_FAULT : EVENT_NONE;
+    const Event ofLoad = _s.loadUsed && cutCounts() ? loadOwed() : EVENT_NONE;
+    return ofLoad != EVENT_NONE ? ofLoad : untold() != 0 ? EVENT_FAULT : EVENT_NONE;
   }
   void told(Event event) {
     if (event == EVENT_FAULT) {
       _s.faultsTold = conditionsOf(faultsNow(), true);
     } else if (event != EVENT_NONE) {
       _s.cutTold = _s.cut;
+      _s.wentOff = _s.cut == CUT_OFF;
     }
   }
 
@@ -597,10 +598,10 @@ class Watch {
   // ... and those of them that an alarm still has to tell of (EVENT_FAULT).
   Words faultsOwed() const { return bitsOf(untold(), faultsNow()); }
 
-  // The day so far, at `nowMs` of the client's millis(), into the daily report's solar block as
-  // "chg". Without a link (`linkUp` false) only what the day brought before it went down, and nothing
-  // of how the charger stands now. There is no "chg" where nothing was read.
-  void writeDay(JsonObject solar, bool linkUp, uint32_t nowMs) const {
+  // The day so far, into the daily report's solar block as "chg". Without a link (`linkUp` false) only
+  // what the day brought before it went down, and nothing of how the charger stands now. There is no
+  // "chg" where nothing was read.
+  void writeDay(JsonObject solar, bool linkUp) const {
     JsonObject out = solar["chg"].to<JsonObject>();
     if (linkUp && stateKnown()) {
       out["ls"] = _s.state;
@@ -623,10 +624,8 @@ class Watch {
         out["fltp"] = 1;
       }
     }
-    if (linkUp) {
-      writeTotal(_s.charge, nowMs, "ai", "aia", out);
-      writeTotal(_s.load, nowMs, "ao", "aoa", out);
-    }
+    writeCounted(_s.charge, "ai", "aih", out);
+    writeCounted(_s.load, "ao", "aoh", out);
     if (_s.sweepRead) {
       out["pm"] = rounded(watts(_s.best.pmax), 10.0);
       out["vmp"] = rounded(volts(_s.best.vmp), 10.0);
@@ -652,6 +651,8 @@ class Watch {
     memset(_s.liveFresh, 0, sizeof(_s.liveFresh));
     memset(_s.dayFresh, 0, sizeof(_s.dayFresh));
     _s.sweepRead = _s.ambientRead = _s.heatsinkRead = _s.remoteRead = false;
+    endDay(&_s.charge);
+    endDay(&_s.load);
   }
 
   static void writeWords(const Words &w, JsonArray out) {
@@ -664,9 +665,13 @@ class Watch {
   struct Sweep {
     uint16_t vmp, pmax, voc;
   };
+  // One of the controller's totals of amp hours, and what came to it in the day so far.
   struct Counter {
-    uint32_t tenths, readMs;  // 0.1 Ah, and when it was read by the client's millis()
-    uint8_t fresh;            // as those of State
+    uint32_t tenths;            // the last one that was read, in 0.1 Ah
+    uint32_t readMs, movedMs;   // when that was, by the client's millis(), and when it last was another one
+    uint32_t dayTenths;
+    float dayHours;             // between the reads that these are of
+    bool read;
   };
   // All zero: nothing known.
   struct State {
@@ -678,6 +683,7 @@ class Watch {
     uint8_t state, stateFresh;      // "fresh": for how many polls more it is the present one
     uint8_t cut, cutTold, nearPolls;
     uint8_t unseenPolls;            // since the last one that showed how the battery stands to the cut-off
+    bool wentOff;                   // LOAD, at the cut-off, since the last event of its that was told
     bool loadUsed, clearing, cutoffStands;
     // Faults
     Words live, day, since, dayReported;
@@ -685,7 +691,7 @@ class Watch {
     uint8_t liveFresh[WORD_COUNT], dayFresh[WORD_COUNT];
     uint32_t faultsTold;            // the conditions that an alarm went out for
     // The rest
-    Counter charge, load;           // the totals of amp hours
+    Counter charge, load;           // into the battery, and out of LOAD
     Sweep last, best;
     bool sweepSeen, sweepRead;
     bool ambientRead, heatsinkRead, remoteRead;
@@ -727,6 +733,19 @@ class Watch {
   // Not while LOAD is off for another reason than the battery, or starts up: the cut-off has no say
   // in that, and `cut` is of before it (it stays for EVENT_ON and EVENT_CLEAR).
   bool cutCounts() const { return _s.state >= LOAD_STATE_ON && _s.state <= LOAD_STATE_LVD; }
+  // What is to be told of LOAD: how it is, where the last event that was told says otherwise. And that
+  // it is on again after it was off, also where no note got out that it went off: whatever runs from
+  // it had no power, and "clear of the cut-off again" would say that it had.
+  Event loadOwed() const {
+    switch (_s.cut) {
+      case CUT_OFF:
+        return _s.cutTold != CUT_OFF ? EVENT_CUT : EVENT_NONE;
+      case CUT_NEAR:
+        return _s.cutTold != CUT_NEAR && !_s.clearing ? EVENT_NEAR : EVENT_NONE;
+      default:
+        return _s.wentOff ? EVENT_ON : _s.cutTold != CUT_NONE ? EVENT_CLEAR : EVENT_NONE;
+    }
+  }
 
   void noteState(float batteryVolts, bool lithium, uint32_t nowMs) {
     switch (_s.state) {
@@ -783,27 +802,46 @@ class Watch {
   }
   void setCut(Cut cut) {
     _s.cut = cut;
+    _s.wentOff = _s.wentOff || cut == CUT_OFF;
     _s.cutSeen = _s.poll;
     _s.nearPolls = 0;
     _s.clearing = false;
   }
 
+  // What came to a total since its last read, however long ago that was: the controller counts on while
+  // nobody reads it. The day has it with its hours, and neither where the controller cannot have done
+  // that: the total was cleared, or another controller answers. What it can have done goes by the time
+  // since the total last moved, as it may bring the register up to date less often than we read it.
   void noteTotal(uint32_t tenths, Counter *counter) const {
-    if (tenths <= TOTAL_TENTHS_MAX) {
-      counter->tenths = tenths;
-      counter->readMs = _s.poll.ms;
-      counter->fresh = FRESH_POLLS;
+    if (tenths > TOTAL_TENTHS_MAX) {
+      return;
+    }
+    const uint32_t readForMs = _s.poll.ms - counter->readMs, movedForMs = _s.poll.ms - counter->movedMs;
+    // One more for the part of a tenth that the last read did not show.
+    const uint32_t most = 1 + (uint32_t)((uint64_t)movedForMs * TENTHS_PER_HOUR_MAX / 3600000UL);
+    if (counter->read && tenths >= counter->tenths && tenths - counter->tenths <= most) {
+      counter->dayTenths += tenths - counter->tenths;
+      counter->dayHours += (float)readForMs / 3600000.0f;
+    }
+    if (!counter->read || tenths != counter->tenths) {
+      counter->movedMs = _s.poll.ms;
+    }
+    counter->tenths = tenths;
+    counter->readMs = _s.poll.ms;
+    counter->read = true;
+  }
+  // A day has a figure once it has an hour of it. Less stays for the next one.
+  static bool counted(const Counter &counter) { return counter.dayHours >= 1.0f; }
+  static void writeCounted(const Counter &counter, const char *name, const char *hoursName, JsonObject out) {
+    if (counted(counter)) {
+      out[name] = counter.dayTenths;
+      out[hoursName] = (uint32_t)(counter.dayHours + 0.5f);
     }
   }
-  // With its age in minutes, where it has one: a client can poll once an hour, and the total is then
-  // hours older than the report.
-  static void writeTotal(const Counter &counter, uint32_t nowMs, const char *name, const char *ageName, JsonObject out) {
-    if (counter.fresh > 0) {
-      out[name] = counter.tenths;
-      const uint32_t minutes = ((uint32_t)(nowMs - counter.readMs) + 30000UL) / 60000UL;
-      if (minutes > 0) {
-        out[ageName] = minutes;
-      }
+  static void endDay(Counter *counter) {
+    if (counted(*counter)) {
+      counter->dayTenths = 0;
+      counter->dayHours = 0.0f;
     }
   }
 
@@ -985,27 +1023,16 @@ inline Kind kindOf(Event event) { return event == EVENT_FAULT ? OF_FAULTS : OF_L
 
 struct Owed {
   Alert alert;        // EVENT_NONE: nothing is owed
-  uint32_t at;        // its time
+  uint32_t at;        // its time (0: none came with it, and the server's clock was not set)
+  uint32_t mailAt;    // the time that its email's id has: `at`, or without one that of the first try
   uint32_t triedMs;   // the last try, by the server's millis()
 };
 
-// A total of amp hours that the controller counts, in 0.1 Ah, and when the client read it: the time of
-// the daily report that gave it less the age that the report gives it (0: none did yet).
-struct Total {
-  uint32_t tenths, at;
-};
-// What came to it in the hours up to that (0: not known).
+// Amp hours that a client counted in a day, in 0.1 Ah, and in how many hours (0: not known).
 struct Counted {
   uint32_t tenths;
   uint16_t hours;
 };
-// The oldest that a report gives: FRESH_POLLS of the longest poll interval, an hour, are half of it.
-static const uint32_t TOTAL_AGE_MAX_MIN = 1440UL;
-// Between the reads of two totals that are compared, and the most that the controller (15 A) can have
-// moved in that time.
-static const uint32_t TOTALS_APART_MIN_SEC = 3600UL;
-static const uint32_t TOTALS_APART_MAX_SEC = 90UL * 86400UL;
-static const uint32_t TENTHS_PER_HOUR_MAX = 200UL;
 
 // In RAM. All zero: nothing was heard of a charger. The times are UTC seconds, of the notes, which
 // need not arrive in their order: each part is of the newest note that has it.
@@ -1152,7 +1179,7 @@ inline void owe(const Alert &a, uint32_t at, Owed *owed) {
   const uint32_t faults = joins ? a.faults | owed->alert.faults : a.faults;
   if (!joins || at >= owed->at) {
     owed->alert = a;
-    owed->at = at;
+    owed->at = owed->mailAt = at;
   }
   owed->alert.faults = faults;
 }
@@ -1181,12 +1208,34 @@ inline bool readRange(JsonVariantConst in, int8_t *least, int8_t *most) {
   return plausibleCelsius(*least) && plausibleCelsius(*most) && *least <= *most;
 }
 
-// A daily report's "chg", of time `at`, into the record, but for its totals (noteTotals()). False for
-// a report that is not newer than the last one: of that, only LOAD's state, its cut-off and the faults
-// are taken, where no newer note had them.
-inline bool noteDay(JsonObjectConst chg, uint32_t at, Record *r) {
-  if (chg.isNull()) {
-    return false;
+// None without its hours, or where it is more than any controller has counted.
+inline Counted readCounted(JsonVariantConst tenths, JsonVariantConst hours) {
+  Counted counted;
+  counted.tenths = tenths | (uint32_t)0;
+  counted.hours = tenths.is<uint32_t>() && counted.tenths <= TOTAL_TENTHS_MAX ? hours | (uint16_t)0 : (uint16_t)0;
+  if (counted.hours == 0) {
+    counted.tenths = 0;
+  }
+  return counted;
+}
+
+// The time of the newest note that told of a client's charger. 0: none did.
+inline uint32_t heardAt(const Record &r) {
+  uint32_t at = r.cutAt > r.dayAt ? r.cutAt : r.dayAt;
+  for (uint8_t i = 0; i < CONDITION_COUNT; ++i) {
+    at = at > r.faultAt[i] ? at : r.faultAt[i];
+  }
+  return at;
+}
+
+// A daily report's "chg", of time `at`, into the record. A report without it says that the client could
+// read nothing of its charger in the day: how LOAD stands is not known then either, but for a client
+// that never told of one, which may not read these registers at all. Of a report that is not newer
+// than the last one, only LOAD's state, its cut-off and the faults are taken, where no newer note had
+// them.
+inline void noteDay(JsonObjectConst chg, uint32_t at, Record *r) {
+  if (chg.isNull() && heardAt(*r) == 0) {
+    return;
   }
   const uint8_t state = chg["ls"] | (uint8_t)0xFF, cut = chg["cut"] | (uint8_t)CUT_NONE;
   if (state <= LOAD_STATE_DISCONNECT) {
@@ -1202,9 +1251,11 @@ inline bool noteDay(JsonObjectConst chg, uint32_t at, Record *r) {
     r->faultsReadSet = set;
   }
   if (at <= r->dayAt) {
-    return false;
+    return;
   }
   r->dayAt = at;
+  r->charged = readCounted(chg["ai"], chg["aih"]);
+  r->used = readCounted(chg["ao"], chg["aoh"]);
   r->sweepWatts = chg["pm"] | -1.0f;
   r->sweepVmp = chg["vmp"] | 0.0f;
   r->sweepVoc = chg["voc"] | 0.0f;
@@ -1214,56 +1265,11 @@ inline bool noteDay(JsonObjectConst chg, uint32_t at, Record *r) {
   r->remoteRead = readRange(chg["tb"], &r->remoteMin, &r->remoteMax);
   r->heatsinkRead = chg["th"].is<int8_t>() && plausibleCelsius(chg["th"].as<int8_t>());
   r->heatsinkMax = r->heatsinkRead ? chg["th"].as<int8_t>() : (int8_t)0;
-  return true;
-}
-
-// What came to one of the controller's totals up to the one of a daily report of time `at`, which is
-// `minutes` older than the report: that total less the one before (`last`), whose place it takes.
-// False where the report has none, or `last` was not read before it. No figure where the two do not
-// follow on from each other: the counter was cleared, or the controller was replaced.
-inline bool noteTotal(JsonVariantConst total, JsonVariantConst minutes, uint32_t at, Total *last, Counted *counted) {
-  counted->tenths = 0;
-  counted->hours = 0;
-  const uint32_t age = minutes | (uint32_t)0;
-  if (!total.is<uint32_t>() || age > TOTAL_AGE_MAX_MIN || at <= last->at + age * 60UL) {
-    return false;
-  }
-  at -= age * 60UL;
-  const uint32_t tenths = total.as<uint32_t>();
-  if (last->at != 0 && tenths >= last->tenths) {
-    const uint32_t apart = at - last->at;
-    const uint32_t most = (uint32_t)((uint64_t)apart * TENTHS_PER_HOUR_MAX / 3600UL);
-    if (apart >= TOTALS_APART_MIN_SEC && apart <= TOTALS_APART_MAX_SEC && tenths - last->tenths <= most) {
-      counted->tenths = tenths - last->tenths;
-      counted->hours = (uint16_t)((apart + 1800UL) / 3600UL);
-    }
-  }
-  last->tenths = tenths;
-  last->at = at;
-  return true;
-}
-// The amp hours of a daily report's day, into the record. The server keeps the totals (`charge` and
-// `load`) in its flash, so that a restart costs no day, and each by itself, as a controller may give
-// only one of the two. The totals of a report that comes late, after a newer one that had none, are
-// those that the next report's are counted from; what is shown stays the newer one's (`newest`, as
-// noteDay() said of the report). True when one of the two is another one now.
-inline bool noteTotals(JsonObjectConst chg, uint32_t at, bool newest, Total *charge, Total *load, Record *r) {
-  Counted charged, used;
-  const bool newCharge = noteTotal(chg["ai"], chg["aia"], at, charge, &charged);
-  const bool newLoad = noteTotal(chg["ao"], chg["aoa"], at, load, &used);
-  if (newest) {
-    r->charged = charged;
-    r->used = used;
-  }
-  return newCharge || newLoad;
 }
 
 // For the site page: "chg" of the client's entry. Nothing where nothing was heard of a charger.
 inline void writePage(const Record &r, JsonObject client) {
-  uint32_t at = r.cutAt > r.dayAt ? r.cutAt : r.dayAt;
-  for (uint8_t i = 0; i < CONDITION_COUNT; ++i) {
-    at = at > r.faultAt[i] ? at : r.faultAt[i];
-  }
+  const uint32_t at = heardAt(r);
   if (at == 0) {
     return;
   }

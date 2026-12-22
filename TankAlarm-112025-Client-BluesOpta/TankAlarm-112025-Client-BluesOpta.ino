@@ -954,8 +954,8 @@ static SolarAlertType gLastSolarAlert = SOLAR_ALERT_NONE;
 
 // What the charger knows beside the four values of a poll (TankAlarm_ChargerWatch.h): which of its
 // registers are read next, and what they say of LOAD's cut-off, its faults, the amp hours, the
-// panel's sweep and its temperatures. In RAM only: the charger itself keeps the day's faults and
-// the totals through a restart of the client.
+// panel's sweep and its temperatures. In RAM only: the charger itself keeps the day's faults through
+// a restart of the client, and the report names the hours that its amp hours are of.
 static charger::Rounds gChargerRounds;
 static charger::Watch gChargerWatch;
 // The last reading of the charger that went to them, by the time it was taken. A good one that the
@@ -1453,6 +1453,8 @@ static void printHardwareRequirements(const ClientConfig &cfg);
 static bool i2cAck(uint8_t address);
 static uint8_t resolveCurrentLoopI2cAddress(uint8_t preferredAddress);
 static void initializeNotecard();
+static bool lookUpDeviceUid();
+static bool haveDeviceUid();
 static void configureNotecardHubMode(bool kickWatchdog);
 static void dfuKickWatchdog();
 static void syncTimeFromNotecard();
@@ -4698,23 +4700,7 @@ static void initializeNotecard() {
   }
 
   // Try to retrieve the Notecard's Device UID (e.g. "dev:860322068012345").
-  J *req = notecard.newRequest("hub.get");
-  if (req) {
-    J *rsp = notecard.requestAndResponse(req);
-    if (rsp) {
-      const char *uid = JGetString(rsp, "device");
-      if (uid && uid[0] != '\0') {
-        strlcpy(gDeviceUID, uid, sizeof(gDeviceUID));
-        // Persist UID in config so it survives reboot even if the Notecard
-        // hasn't synced yet on next startup (avoids phantom client IDs).
-        if (strcmp(gConfig.deviceUid, uid) != 0) {
-          strlcpy(gConfig.deviceUid, uid, sizeof(gConfig.deviceUid));
-          gConfigDirty = true;
-        }
-      }
-      notecard.deleteResponse(rsp);
-    }
-  }
+  lookUpDeviceUid();
 
   // Fallback chain: persisted UID from config → deviceLabel → hardcoded default
   if (gDeviceUID[0] == '\0' && gConfig.deviceUid[0] != '\0') {
@@ -4728,6 +4714,37 @@ static void initializeNotecard() {
 
   Serial.print(F("Device UID: "));
   Serial.println(gDeviceUID);
+}
+
+// Asks the Notecard for its device UID, the client's id, and keeps it in gDeviceUID. True when it
+// gave one.
+// (tests/host/charger_watch lifts this function and the next from this file by name, and runs them.)
+static bool lookUpDeviceUid() {
+  J *req = notecard.newRequest("hub.get");
+  J *rsp = req ? notecard.requestAndResponse(req) : nullptr;
+  if (!rsp) {
+    return false;
+  }
+  const char *uid = JGetString(rsp, "device");
+  const bool given = uid && uid[0] != '\0';
+  if (given) {
+    strlcpy(gDeviceUID, uid, sizeof(gDeviceUID));
+    // Persist UID in config so it survives reboot even if the Notecard
+    // hasn't synced yet on next startup (avoids phantom client IDs).
+    if (strcmp(gConfig.deviceUid, uid) != 0) {
+      strlcpy(gConfig.deviceUid, uid, sizeof(gConfig.deviceUid));
+      gConfigDirty = true;
+    }
+  }
+  notecard.deleteResponse(rsp);
+  return given;
+}
+
+// Whether gDeviceUID is a Notecard's UID, and not the device label, which stands in for it until the
+// Notecard has given it once (initializeNotecard()). The server takes no note under a label
+// (isValidClientUid()).
+static bool haveDeviceUid() {
+  return strncmp(gDeviceUID, "dev:", 4) == 0;
 }
 
 static bool checkNotecardHealth() {
@@ -4851,22 +4868,9 @@ static bool checkNotecardHealth() {
   // Deferred UID resolution: if the Notecard wasn't ready at boot, the device
   // UID may still be a fallback (deviceLabel).  Now that the Notecard is
   // healthy, retry hub.get to obtain the real UID and persist it.
-  if (gConfig.deviceUid[0] == '\0') {
-    J *uidReq = notecard.newRequest("hub.get");
-    if (uidReq) {
-      J *uidRsp = notecard.requestAndResponse(uidReq);
-      if (uidRsp) {
-        const char *uid = JGetString(uidRsp, "device");
-        if (uid && uid[0] != '\0') {
-          strlcpy(gDeviceUID, uid, sizeof(gDeviceUID));
-          strlcpy(gConfig.deviceUid, uid, sizeof(gConfig.deviceUid));
-          gConfigDirty = true;
-          Serial.print(F("Device UID resolved: "));
-          Serial.println(uid);
-        }
-        notecard.deleteResponse(uidRsp);
-      }
-    }
+  if (gConfig.deviceUid[0] == '\0' && lookUpDeviceUid()) {
+    Serial.print(F("Device UID resolved: "));
+    Serial.println(gDeviceUID);
   }
 
   flushBufferedNotes();
@@ -8086,7 +8090,7 @@ static bool appendSolarDataToDaily(JsonDocument &doc) {
     // "was working then degraded".
     solarFail["scOkEver"] = (data.firstReadMillis > 0) ? 1 : 0;
     // What the charger's other registers brought today, before the link went down.
-    gChargerWatch.writeDay(solarFail, false, (uint32_t)millis());
+    gChargerWatch.writeDay(solarFail, false);
     return true;
   }
   
@@ -8125,7 +8129,7 @@ static bool appendSolarDataToDaily(JsonDocument &doc) {
   
   // The charger's other registers: LOAD's state and cut-off, the day's faults and alarms, the amp
   // hours, the panel's best sweep and the temperatures, as "chg" (TankAlarm_ChargerWatch.h).
-  gChargerWatch.writeDay(solar, true, (uint32_t)millis());
+  gChargerWatch.writeDay(solar, true);
 
   return true;
 }
@@ -8139,7 +8143,7 @@ static bool appendSolarDataToDaily(JsonDocument &doc) {
 // the others are read: any request can go without an answer for up to 4 seconds, and a client that
 // runs from LOAD may not have them. The setpoints, which are read once, come before the group whose
 // turn it is, so that a controller that does not answer at the groups' addresses gives them all the
-// same.
+// same. The first request that gets no answer is the last one after its poll.
 static void noteChargerPoll() {
   const SolarData &data = gSolarManager.getData();
   gChargerReadMillis = data.lastReadMillis;
@@ -8150,7 +8154,12 @@ static void noteChargerPoll() {
   } else {
     gChargerWatch.missed();
   }
+  // Asked before the sending, which can take so long that the charger may be asked again.
+  const bool readOn = gSolarManager.lastPollClean();
   const bool sent = sendOwedChargerAlarms();
+  if (!readOn) {
+    return;
+  }
   gSolarManager.probeSetpoints();
   if (gSolarManager.lastPollClean()) {
     gChargerWatch.addGroup(gChargerRounds.readGroup(gSolarManager));
@@ -8188,8 +8197,17 @@ static bool sendOwedChargerAlarms() {
 // faults. Each is sent once, so they go out in CRITICAL_HIBERNATE too: there the warning can be the
 // last that is heard of a client that runs from LOAD.
 // False when the note is lost: it could not be built whole, for lack of memory, or neither the
-// Notecard nor the note buffer took it (publishNote()).
+// Notecard nor the note buffer took it (publishNote()). And when none was made, as the server would
+// not take it: until the client has its UID. The health check asks for that only after the Notecard
+// did not answer for a while, so it is asked for here too.
 static bool sendChargerAlarm(charger::Event event) {
+  if (!haveDeviceUid() && gNotecardAvailable) {
+    lookUpDeviceUid();
+  }
+  if (!haveDeviceUid()) {
+    return false;
+  }
+
   JsonDocument doc;
   JsonObject note = doc.to<JsonObject>();
   note["c"] = gDeviceUID;
@@ -10222,9 +10240,10 @@ static void sendDailyReport() {
   // after the report, as those before it can be of an older reading (startBatteryDay()).
   gSolarManager.resetDailyStats();
   startBatteryDay();
-  // ... and what the charger's other registers brought, unless the part that had it is lost: its
-  // faults, the panel's best sweep and the temperatures then go with the next report.
-  if (firstPartSafe) {
+  // ... and what the charger's other registers brought, unless the part that had it is lost, or the
+  // server does not take it: the faults, the amp hours, the panel's best sweep and the temperatures
+  // then go with the next report.
+  if (firstPartSafe && haveDeviceUid()) {
     gChargerWatch.finishDay();
   }
 }

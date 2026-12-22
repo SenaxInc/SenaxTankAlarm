@@ -2699,18 +2699,18 @@ static void testLargestEntryFits() {
 // monitors that do not fit beside its block go to the parts after it. So the part must fit both,
 // with every text at its full length (in quotes, written as two characters each, where the text
 // can hold any character), the numbers written long, all eight monitors with both alarms latched,
-// the charger's other registers with all that they can say (fullChargerDay()), and the panel's day
+// the charger's other registers with all that they say in a day (fullChargerDay()), and the panel's day
 // (its use too) and profile at their longest. Both blocks that a charger can have are tried, the one
 // of a link that answers and the one of a link that is down, with the numbers of
 // testLargestEntryFits() and the Vin divider's reading among them.
 static const char *const kFullCharger =
-    "\"chg\":{\"ls\":3,\"cut\":2,\"lvd\":31.86,\"flt\":[511,127,249087],\"fltp\":1,\"ai\":10000000,\"aia\":71581,\"ao\":10000000,\"aoa\":71581,"
+    "\"chg\":{\"ls\":3,\"cut\":2,\"lvd\":31.86,\"flt\":[511,127,249087],\"fltp\":1,\"ai\":238610,\"aih\":1193,\"ao\":238610,\"aoh\":1193,"
     "\"pm\":989.5,\"vmp\":89.8,\"voc\":89.8,\"ta\":[-40,120],\"th\":120,\"tb\":[-40,120]}";
 static const char *const kFullChargerDay =
-    "\"chg\":{\"flt\":[511,127,249087],\"fltp\":1,\"pm\":989.5,\"vmp\":89.8,\"voc\":89.8,\"ta\":[-40,120],\"th\":120,"
-    "\"tb\":[-40,120]}";
+    "\"chg\":{\"flt\":[511,127,249087],\"fltp\":1,\"ai\":238610,\"aih\":1193,\"ao\":238610,\"aoh\":1193,"
+    "\"pm\":989.5,\"vmp\":89.8,\"voc\":89.8,\"ta\":[-40,120],\"th\":120,\"tb\":[-40,120]}";
 static void fullChargerDay() {
-  const unsigned long now = gMillis;  // the end of what it counts: the amp hours are as old as it can say
+  const unsigned long now = gMillis;
   charger::Reads r;
   memset(&r, 0, sizeof(r));
   // The faults that are on, without those kept for the day (dayRead): the report marks them as not
@@ -2720,14 +2720,15 @@ static void fullChargerDay() {
   r.state = LOAD_STATE_LVD;
   r.cutoff = 10800;
   r.live = charger::words(SS_ARRAY_FAULT_KNOWN, SS_LOAD_FAULT_KNOWN, SS_ALARM_KNOWN);
-  r.chargeTenths = r.loadTenths = charger::TOTAL_TENTHS_MAX;
   r.vmp = r.voc = 30440;
   r.pmax = 1;
   r.heatsink = r.ambient = r.remote = (uint8_t)-40;
-  chargerPoll(30.0f, 1.0f, r, 60000);
-  // Another sweep, so that it counts as one of this day, and the other end of the temperatures.
+  chargerPoll(30.0f, 1.0f, r, 120001);
+  // Another sweep, so that it counts as one of this day, the other end of the temperatures, and all
+  // that the charger can add to its amp hours in the 49.7 days that millis() counts.
   r.pmax = 65535;
   r.heatsink = r.ambient = r.remote = 120;
+  r.chargeTenths = r.loadTenths = 238610;
   chargerPoll(30.0f, 1.0f, r, 120000);
   gMillis = now;
 }
@@ -2829,7 +2830,7 @@ static void testLargestFirstPartFits() {
     printf("  %s: the longest has %u characters (%u without the profile):\n     %s\n",
            up ? "a link that answers" : "a link that is down", (unsigned)text.size(),
            (unsigned)withoutProfile(text).size(), text.c_str());
-    // With the charger's other registers: all of them, or without a link the day's alone. Every text
+    // With the charger's other registers: all of them, or without a link what the day brought. Every text
     // is there at its full length: 47 quotes of the device's id, 31 of the site's name, 7 of the
     // radio's technology and, without a link, the last error's, two characters each.
     CHECK(text.find(std::string(up ? kFullCharger : kFullChargerDay) + ",\"panel\":{") != std::string::npos);
@@ -2839,7 +2840,7 @@ static void testLargestFirstPartFits() {
     CHECK_NUM(text.size() - withoutProfile(text).size(), 1 + 84);
     // Beside the firmware's version in "fv". (With the texts of the charger's faults and alarms,
     // which no client up to 2.3.1 could send, a link that answers had 1448.)
-    CHECK_NUM(text.size(), (up ? 1403 : 1382) + strlen(FIRMWARE_VERSION));
+    CHECK_NUM(text.size(), (up ? 1397 : 1428) + strlen(FIRMWARE_VERSION));
   }
   const std::string &largestText = longest[0].size() > longest[1].size() ? longest[0] : longest[1];
   const size_t largest = largestText.size();
@@ -2854,9 +2855,9 @@ static void testLargestFirstPartFits() {
 }
 
 // The charger's other registers in the report (solar.chg, TankAlarm_ChargerWatch.h): what the watch
-// has when the report is made. The day's part of it, the faults, the best sweep and the
-// temperatures, begins anew once the report's first part, which has it, is safe with the Notecard or
-// in the note buffer, and with no other report; of a link that is down that part alone is told.
+// has when the report is made. The day's part of it, the faults, the amp hours, the best sweep and
+// the temperatures, begins anew once the report's first part, which has it, is safe with the Notecard
+// or in the note buffer, and with no other report; of a link that is down that part alone is told.
 static std::string chargerIn(const std::string &json) {
   const size_t at = json.find("\"chg\":{");
   return at == std::string::npos ? "" : json.substr(at, json.find('}', at) + 1 - at);
@@ -2891,8 +2892,10 @@ static void testChargerInTheReport() {
   r.live.load = SS_LOAD_FAULT_OVERCURRENT;
   chargerPoll(kSunB, 0.07f, r, 3 * kMin);
   r.live.load = 0;
-  chargerPoll(kSunB, 0.07f, r, 4 * kMin);
-  const std::string lasting = "\"chg\":{\"ls\":1,\"lvd\":11.12,\"flt\":[0,2,0],\"ai\":41230,\"ao\":9120,\"pm\":55.1,"
+  r.chargeTenths += 31;
+  r.loadTenths += 1;
+  chargerPoll(kSunB, 0.07f, r, 122 * kMin);
+  const std::string lasting = "\"chg\":{\"ls\":1,\"lvd\":11.12,\"flt\":[0,2,0],\"ai\":31,\"aih\":2,\"ao\":1,\"aoh\":2,\"pm\":55.1,"
                               "\"vmp\":17.5,\"voc\":21.4,\"ta\":[4,19],\"th\":31}";
 
   // A report that cannot be made for lack of memory keeps the day, whole.
@@ -2911,24 +2914,26 @@ static void testChargerInTheReport() {
     CHECK(gNotes[0].json.find("\"bvMax\":13.2," + lasting + "},\"sig\":{") != std::string::npos);
   }
 
-  // The report ended the day: the next has what is known of now alone. The faults were not read
-  // since, and so it says nothing of them. The amp hours were read minutes before it, which it says.
+  // The report ended the day: the next has what is known of now alone. The faults and the amp hours
+  // were not read since, and so it says nothing of them.
+  const std::string ofNow = "\"chg\":{\"ls\":1,\"lvd\":11.12}";
   gMillis += 5 * kMin;
   gNotes.clear();
   sendDailyReport();
-  CHECK_TEXT(gNotes.size() == 1 ? chargerIn(gNotes[0].json) : "",
-             "\"chg\":{\"ls\":1,\"lvd\":11.12,\"ai\":41230,\"aia\":5,\"ao\":9120,\"aoa\":5}");
+  CHECK_TEXT(gNotes.size() == 1 ? chargerIn(gNotes[0].json) : "", ofNow);
 
   // The link goes down in the day: what the day brought before that is told, and nothing of now. The
   // fault that was seen has a mark that there may be others ("fltp").
   r.live.load = SS_LOAD_FAULT_OVERCURRENT;
   r.pmax = 3660;
-  chargerPoll(kSunB, 0.07f, r, 10 * kMin);
+  r.chargeTenths += 9;
+  chargerPoll(kSunB, 0.07f, r, 182 * kMin);
   gSolarManager._data.communicationOk = false;
   gNotes.clear();
   sendDailyReport();
   CHECK_TEXT(gNotes.size() == 1 ? chargerIn(gNotes[0].json) : "",
-             "\"chg\":{\"flt\":[0,2,0],\"fltp\":1,\"pm\":55.3,\"vmp\":17.5,\"voc\":21.4,\"ta\":[19,19],\"th\":31}");
+             "\"chg\":{\"flt\":[0,2,0],\"fltp\":1,\"ai\":9,\"aih\":1,\"ao\":0,\"aoh\":1,\"pm\":55.3,\"vmp\":17.5,\"voc\":21.4,"
+             "\"ta\":[19,19],\"th\":31}");
   CHECK(gNotes.size() == 1 && gNotes[0].json.find("\"commOk\":0") != std::string::npos);
   // ... and a day on which it never came up has none.
   gNotes.clear();
@@ -2950,33 +2955,59 @@ static void testChargerInTheReport() {
     r.live.load = SS_LOAD_FAULT_OVERCURRENT;
     chargerPoll(kSunB, 0.07f, r, 2 * kMin);
     r.pmax = 3650;
-    chargerPoll(kSunB, 0.07f, r, 3 * kMin);
+    r.chargeTenths += 20;
+    r.loadTenths += 3;
+    chargerPoll(kSunB, 0.07f, r, 63 * kMin);
     gLostParts = {lost};
     sendDailyReport();
     CHECK_NUM(gNotes.size() + gLostNotes.size(), 2);
     CHECK_NUM(gLostNotes.size(), lost < 0 ? 0 : 1);
     const std::string first = lost == 0 && !gLostNotes.empty() ? gLostNotes[0] : gNotes.empty() ? "" : gNotes[0].json;
-    CHECK_TEXT(chargerIn(first), "\"chg\":{\"ls\":1,\"lvd\":11.12,\"flt\":[0,2,0],\"ai\":41230,\"ao\":9120,\"pm\":55.1,\"vmp\":17.5,"
-                                 "\"voc\":21.4,\"ta\":[4,4],\"th\":31}");
+    CHECK_TEXT(chargerIn(first), "\"chg\":{\"ls\":1,\"lvd\":11.12,\"flt\":[0,2,0],\"ai\":20,\"aih\":1,\"ao\":3,\"aoh\":1,\"pm\":55.1,"
+                                 "\"vmp\":17.5,\"voc\":21.4,\"ta\":[4,4],\"th\":31}");
     r.live.load = 0;
     r.day.array = SS_ARRAY_FAULT_ARRAY_HVD;
     r.pmax = 3000;  // a new sweep, less good than the one before the report
     r.ambient = 19;
-    chargerPoll(kSunB, 0.07f, r, 4 * kMin);
+    r.chargeTenths += 40;
+    r.loadTenths += 2;
+    chargerPoll(kSunB, 0.07f, r, 183 * kMin);
     r.day.array = 0;
     gLostParts.clear();
     gNotes.clear();
     sendDailyReport();
     CHECK_NUM(gNotes.size(), 2);
     CHECK_TEXT(gNotes.empty() ? "" : chargerIn(gNotes[0].json),
-               lost == 0 ? "\"chg\":{\"ls\":1,\"lvd\":11.12,\"flt\":[16,2,0],\"ai\":41230,\"ao\":9120,\"pm\":55.1,\"vmp\":17.5,"
-                           "\"voc\":21.4,\"ta\":[4,19],\"th\":31}"
-                         : "\"chg\":{\"ls\":1,\"lvd\":11.12,\"flt\":[16,0,0],\"ai\":41230,\"ao\":9120,\"pm\":45.3,\"vmp\":17.5,"
-                           "\"voc\":21.4,\"ta\":[19,19],\"th\":31}");
+               lost == 0 ? "\"chg\":{\"ls\":1,\"lvd\":11.12,\"flt\":[16,2,0],\"ai\":60,\"aih\":3,\"ao\":5,\"aoh\":3,\"pm\":55.1,"
+                           "\"vmp\":17.5,\"voc\":21.4,\"ta\":[4,19],\"th\":31}"
+                         : "\"chg\":{\"ls\":1,\"lvd\":11.12,\"flt\":[16,0,0],\"ai\":40,\"aih\":2,\"ao\":2,\"aoh\":2,\"pm\":45.3,"
+                           "\"vmp\":17.5,\"voc\":21.4,\"ta\":[19,19],\"th\":31}");
     // And that one ended the day.
     gNotes.clear();
     sendDailyReport();
-    CHECK_TEXT(gNotes.empty() ? "" : chargerIn(gNotes[0].json), "\"chg\":{\"ls\":1,\"lvd\":11.12,\"ai\":41230,\"ao\":9120}");
+    CHECK_TEXT(gNotes.empty() ? "" : chargerIn(gNotes[0].json), ofNow);
+  }
+
+  // The server takes no report of a client that goes by its label: the day goes on until the client
+  // has the UID of its Notecard.
+  char uidBefore[sizeof(gDeviceUID)];
+  memcpy(uidBefore, gDeviceUID, sizeof(gDeviceUID));
+  strcpy(gDeviceUID, "Silas tank");
+  wipeFlash();
+  start(1, true);
+  poll(kMin, kSunB, kSunP, kSunA);
+  chargerPoll(kSunB, 0.07f, r, 2 * kMin);
+  r.chargeTenths += 17;
+  chargerPoll(kSunB, 0.07f, r, 62 * kMin);
+  const std::string whole = "\"chg\":{\"ls\":1,\"lvd\":11.12,\"flt\":[0,0,0],\"ai\":17,\"aih\":1,\"ao\":0,\"aoh\":1,\"ta\":[19,19],\"th\":31}";
+  for (int report = 0; report < 4; ++report) {
+    if (report == 2) {
+      memcpy(gDeviceUID, uidBefore, sizeof(gDeviceUID));
+    }
+    gNotes.clear();
+    sendDailyReport();
+    CHECK_NUM(gNotes.size(), 1);
+    CHECK_TEXT(gNotes.empty() ? "" : chargerIn(gNotes[0].json), report < 3 ? whole : ofNow);
   }
 }
 

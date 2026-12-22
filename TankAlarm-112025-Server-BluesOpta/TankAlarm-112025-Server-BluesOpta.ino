@@ -747,11 +747,6 @@ struct ClientMetadata {
   // the client's next daily report or alarm brings the readings again, and a text or an email that
   // was still to go out is lost.
   charger::Record solarCharger;
-  // The charger's totals of amp hours (0.1 Ah), into the battery and out of LOAD: each of the newest
-  // report that had it, with the time at which the client read it (0: none had it yet). Saved, so that
-  // a restart does not cost the next report its amp hours (charger::noteTotals()).
-  uint32_t chargerAhIn, chargerAhInEpoch;
-  uint32_t chargerAhOut, chargerAhOutEpoch;
 };
 
 struct SerialLogEntry {
@@ -1769,9 +1764,8 @@ static bool sensorRegistryBehind() {
 // readings (FLASH_METADATA_READINGS_SAVE_MS): the clients' reports bring them again. A
 // location comes only when it is asked for, so one that a restart took back would stay
 // wrong, and a new one does not wait. The time of a location is a reading, and so is its
-// weather grid: a cache that is looked up again when it is missing. So are the totals of the
-// solar charger's amp hours: from older ones the next report has the amp hours of more days.
-// The same test holds this list against what saveClientMetadataCache() saves.
+// weather grid: a cache that is looked up again when it is missing. The same test holds this
+// list against what saveClientMetadataCache() saves.
 static uint32_t clientMetadataKeyHash() {
   flashsave::Hash h;
   for (uint8_t i = 0; i < gClientMetadataCount; ++i) {
@@ -15743,8 +15737,7 @@ static void tellChargerAlarm(ClientMetadata &meta, const char *site, uint8_t kin
   charger::Owed &owed = meta.solarCharger.owed[kind][way];
   bool failed = true;
   const double now = currentEpoch();
-  const bool needsUid = way == charger::BY_EMAIL && owed.at != 0;
-  const bool uidKnown = !needsUid || gServerUid[0] != '\0' || (now > 0.0 && learnServerUid(true));
+  const bool uidKnown = way == charger::BY_TEXT || gServerUid[0] != '\0' || (now > 0.0 && learnServerUid(true));
   if (now > 0.0 && uidKnown) {
     // Without the faults that are over by now, though others that joined them are not.
     owed.alert.faults = charger::standing(owed.alert.faults, meta.solarCharger);
@@ -15756,11 +15749,15 @@ static void tellChargerAlarm(ClientMetadata &meta, const char *site, uint8_t kin
     } else {
       // The email has the same message id at every try, for the reason that the panel alerts' have
       // (sendOwedPanelAlerts()), as long as it names the same faults. With others it is another
-      // email, also where its time is the one of an email that went out before.
+      // email, also where its time is the one of an email that went out before. An alarm that has no
+      // time takes the one of its first try.
+      if (owed.mailAt == 0) {
+        owed.mailAt = (uint32_t)now;
+      }
       char messageId[sizeof(gServerUid) + sizeof(meta.clientUid) + 48];
       snprintf(messageId, sizeof(messageId), "%s-%s-%s-%u-%x", gServerUid, charger::EVENT_NAMES[owed.alert.event],
-               meta.clientUid, (unsigned)owed.at, (unsigned)charger::alertsOf(owed.alert.faults));
-      queued = sendEmailAlert("TankAlarm Alert", message, nullptr, &failed, needsUid ? messageId : nullptr);
+               meta.clientUid, (unsigned)owed.mailAt, (unsigned)charger::alertsOf(owed.alert.faults));
+      queued = sendEmailAlert("TankAlarm Alert", message, nullptr, &failed, messageId);
     }
     // The wait for the Notecard's answer can take most of the watchdog's time.
     dfuKickWatchdog();
@@ -16331,27 +16328,21 @@ static void handleDaily(JsonDocument &doc, double epoch) {
     }
   }
 
-  // The solar charger's own readings of the day: LOAD's state and cut-off, the faults, the totals of
-  // amp hours, the panel's best sweep and the temperatures (TankAlarm_ChargerWatch.h). Not of a
+  // The solar charger's own readings of the day: LOAD's state and cut-off, the faults, the amp hours,
+  // the panel's best sweep and the temperatures (TankAlarm_ChargerWatch.h). A solar block without them
+  // says that nothing was read of the charger, which matters where one was heard of before. Not of a
   // report that reached the server before, as above: one without a time of its own takes the time of
   // the note that brings it, and would pass for a newer one the second time.
-  if (!dailySolar.isNull() && dailySolar["chg"].is<JsonObject>()) {
+  if (!dailySolar.isNull()) {
     const uint32_t report = panelday::reportHash(doc.as<JsonVariantConst>());
-    ClientMetadata *meta = gChargerReportsTaken.has(report) ? nullptr : findOrCreateClientMetadata(clientUid);
+    const JsonObjectConst chg = dailySolar["chg"].as<JsonObjectConst>();
+    ClientMetadata *meta = nullptr;
+    if (!gChargerReportsTaken.has(report)) {
+      meta = chg.isNull() ? findClientMetadata(clientUid) : findOrCreateClientMetadata(clientUid);
+    }
     if (meta) {
       gChargerReportsTaken.add(report);
-      const JsonObjectConst chg = dailySolar["chg"].as<JsonObjectConst>();
-      const uint32_t at = panelday::noteTime(doc["t"] | 0.0, epoch, currentEpoch());
-      const bool newest = charger::noteDay(chg, at, &meta->solarCharger);
-      charger::Total in = {meta->chargerAhIn, meta->chargerAhInEpoch};
-      charger::Total out = {meta->chargerAhOut, meta->chargerAhOutEpoch};
-      if (charger::noteTotals(chg, at, newest, &in, &out, &meta->solarCharger)) {
-        meta->chargerAhIn = in.tenths;
-        meta->chargerAhInEpoch = in.at;
-        meta->chargerAhOut = out.tenths;
-        meta->chargerAhOutEpoch = out.at;
-        gClientMetadataDirty = true;
-      }
+      charger::noteDay(chg, panelday::noteTime(doc["t"] | 0.0, epoch, currentEpoch()), &meta->solarCharger);
     }
   }
 
@@ -19436,13 +19427,13 @@ static uint8_t sendSmsAlert(const char *message, const char *alarmId, const char
       if (!req) {
         continue;
       }
-      if (!JAddStringToObject(req, "file", "sms.qo")) {
-        // No memory for the file's name. The Notecard would take the note all the same, into its
-        // default file, and the route takes its texts from sms.qo.
+      if (!JAddStringToObject(req, "file", "sms.qo") || !JAddBoolToObject(req, "sync", true)) {
+        // No memory for the file's name, or for the sync. The Notecard would take the note all the
+        // same: into its default file, while the route takes its texts from sms.qo, or to keep it
+        // until its next sync (NOTECARD_FORCED_SYNC_INTERVAL_MS).
         JDelete(req);
         continue;
       }
-      JAddBoolToObject(req, "sync", true);
       J *body = JParse(buffer);
       if (!body) {
         JDelete(req);  // our own serialized JSON failed to parse — retry won't help
@@ -19741,13 +19732,13 @@ static uint8_t sendEmailAlert(const char *subject, const char *message, const ch
     if (!req) {
       continue;
     }
-    if (!JAddStringToObject(req, "file", "email.qo")) {
-      // No memory for the file's name. The Notecard would take the note all the same, into its
-      // default file, and the route takes its emails from email.qo.
+    if (!JAddStringToObject(req, "file", "email.qo") || !JAddBoolToObject(req, "sync", true)) {
+      // No memory for the file's name, or for the sync. The Notecard would take the note all the
+      // same: into its default file, while the route takes its emails from email.qo, or to keep it
+      // until its next sync (NOTECARD_FORCED_SYNC_INTERVAL_MS).
       JDelete(req);
       continue;
     }
-    JAddBoolToObject(req, "sync", true);
     J *body = JParse(buffer);
     if (!body) {
       JDelete(req);
@@ -21256,14 +21247,6 @@ static void saveClientMetadataCache() {
       if (meta.staleDeletionPending) {
         obj["sdp"] = true;
       }
-      if (meta.chargerAhInEpoch > 0) {
-        obj["cai"] = meta.chargerAhIn;
-        obj["cie"] = meta.chargerAhInEpoch;
-      }
-      if (meta.chargerAhOutEpoch > 0) {
-        obj["cao"] = meta.chargerAhOut;
-        obj["coe"] = meta.chargerAhOutEpoch;
-      }
       // Note: cachedTemperatureF and staleAlertSent are runtime-only, not persisted
     }
     
@@ -21346,10 +21329,6 @@ static void loadClientMetadataCache() {
       meta.cachedTemperatureF = TEMPERATURE_UNAVAILABLE;
       meta.staleAlertSent = false;
       meta.staleDeletionPending = obj["sdp"] | false;
-      meta.chargerAhIn = obj["cai"] | (uint32_t)0;
-      meta.chargerAhInEpoch = obj["cie"] | (uint32_t)0;
-      meta.chargerAhOut = obj["cao"] | (uint32_t)0;
-      meta.chargerAhOutEpoch = obj["coe"] | (uint32_t)0;
     }
     
     Serial.print(F("Client metadata loaded: "));
