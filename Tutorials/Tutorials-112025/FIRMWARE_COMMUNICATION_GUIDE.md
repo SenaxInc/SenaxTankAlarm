@@ -195,7 +195,7 @@ The Notecard keeps a file of its own, `_health.qo`. It writes a note there when 
 
 | Field | Meaning |
 |-------|---------|
-| `c`, `t` | The Client's device UID, and the time of the Notecard's note |
+| `c`, `t` | The Client's device UID, and the time of the Notecard's note (of its arrival in Notehub, when the Notecard did not know the time yet) |
 | `x` | The Notecard's text. The Server goes by three words in it: `{usb-disabled}` (the supply is gone), `{usb-enabled}` (it is back) and `brown-out` (the Notecard has started after a power loss) |
 | `v` | The Notecard's own voltage, about 5V. It is not the battery's |
 

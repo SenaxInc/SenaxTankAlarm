@@ -17588,7 +17588,7 @@ static uint32_t noteWrittenAt(const JsonDocument &doc, double epoch) {
 // Notecard's expansion goes, and when it is back (TankAlarm_ClientPower.h). Notehub's route
 // PowerToServerRelay brings it here and makes its body:
 //   c: the Notecard's device UID
-//   t: when it wrote the note, UTC seconds (0 or none while its clock is not set)
+//   t: when it wrote the note, UTC seconds, or when Notehub got it, if its clock was not set
 //   x: its text, "... {usb-disabled}" say
 //   v: the voltage that it ran on
 // What it says goes into the logs, and loop() sends the email that it owes (sendOwedPowerEmails()).

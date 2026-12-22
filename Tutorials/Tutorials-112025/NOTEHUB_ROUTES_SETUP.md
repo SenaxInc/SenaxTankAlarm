@@ -683,13 +683,16 @@ In the **Data** section, select **JSONata Expression** from the **Transform Data
 
 ```jsonata
 ($contains(body.text, "usb-") or $contains(body.text, "brown-out"))
-    ? {"body": {"c": device, "t": when, "x": body.text, "v": body.voltage}}
+    ? {"body": {"c": device, "t": when > 0 ? when : $floor(received), "x": body.text,
+                "v": body.voltage}}
     : $doNotRoute()
 ```
 
-The Notecard's note does not name its device, so the body gets the client's UID here (`c`). `_health.qo`
-also holds notes about other things, such as the modem or a restart: `$doNotRoute()` keeps those from
-the server.
+The Notecard's note does not name its device, so the body gets the client's UID here (`c`). `t` is the
+time at which the Notecard wrote the note, or at which Notehub got it, for a note written before the
+Notecard knew the time. A note that Notehub sends twice so has the same time in both, and the server
+takes it once. `_health.qo` also holds notes about other things, such as the modem or a restart:
+`$doNotRoute()` keeps those from the server.
 
 ### 8c. Configure Event Filters
 
