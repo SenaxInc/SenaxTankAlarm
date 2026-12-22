@@ -11653,6 +11653,17 @@ static void scheduleNextViewerSummary() {
   gNextViewerSummaryEpoch = tankalarm_computeNextAlignedEpoch(epoch, VIEWER_SUMMARY_BASE_HOUR, VIEWER_SUMMARY_INTERVAL_SECONDS);
 }
 
+// Sends the viewer a summary half a minute from now, so that several changes in a row go in one.
+static void viewerSummarySoon() {
+  if (!gConfig.viewerEnabled) {
+    return;
+  }
+  const double soon = currentEpoch() + 30.0;
+  if (gNextViewerSummaryEpoch <= 0.0 || gNextViewerSummaryEpoch > soon) {
+    gNextViewerSummaryEpoch = soon;
+  }
+}
+
 // What the restart mark's register holds (see ETH_RESTART_MARK_REGISTER). A board without such a
 // register reads 0 and keeps nothing: there the mark is never found set and never kept, and
 // serviceEthernetLink() does not restart the server for a link that never came up.
@@ -20209,7 +20220,7 @@ static void publishViewerSummary() {
   doc["sn"] = gConfig.serverName;
   doc["si"] = gServerUid;
   double now = currentEpoch();
-  doc["ge"] = now;
+  doc["ge"] = (uint32_t)now;  // whole seconds: see "u" below
   doc["rs"] = VIEWER_SUMMARY_INTERVAL_SECONDS;
   doc["bh"] = VIEWER_SUMMARY_BASE_HOUR;
 
@@ -20361,9 +20372,47 @@ static void publishViewerSummary() {
 // The viewer's /contacts page lets viewer users add/remove alarm notification contacts.
 // The viewer sends its FULL contact list in viewer_contacts.qo; the server stores them in
 // the shared contact directory tagged cat:"viewer" (full-subset replace, last writer
-// wins), auto-enrolls their phone numbers as SMS alert recipients, and echoes the
+// wins), enrolls new phone numbers and email addresses as alert recipients, and echoes the
 // authoritative list back in the next viewer summary. The server admin retains full edit
-// rights via the /contacts page (viewer contacts show a VIEWER badge there).
+// rights via the /contacts page (viewer contacts show a VIEWER badge there): what was set
+// there for a contact that stays (its alarms, its SMS and Email switches) is kept. The
+// viewer knows a contact's id, name, phone and email only.
+
+// The one of these contacts with this id, or a null object.
+static JsonObjectConst contactById(JsonArrayConst contacts, const char *id) {
+  if (id[0] != '\0') {
+    for (JsonObjectConst c : contacts) {
+      if (strcmp(c["id"] | "", id) == 0) {
+        return c;
+      }
+    }
+  }
+  return JsonObjectConst();
+}
+
+// A text from a viewer, or the stored one where the viewer's is that text cut: up to v2.3.1 a
+// viewer keeps 31 characters of a name, 19 of a phone number and 47 of an email address, and sends
+// them back so.
+static const char *viewerTextOrStored(const char *text, const char *stored, size_t viewerKeeps) {
+  const bool cut = strlen(text) == viewerKeeps && strlen(stored) > viewerKeeps &&
+                   strncmp(text, stored, viewerKeeps) == 0;
+  return cut ? stored : text;
+}
+
+// What a viewer shows of its contacts, as one text: to see whether a save changed any of it.
+static String viewerContactsText(JsonVariantConst contacts) {
+  static const char *const kShown[] = { "id", "name", "phone", "email" };
+  String text;
+  for (JsonObjectConst c : contacts.as<JsonArrayConst>()) {
+    if (strcmp(c["cat"] | "", "viewer") != 0) continue;
+    for (const char *key : kShown) {
+      text += c[key] | "";
+      text += '\n';
+    }
+  }
+  return text;
+}
+
 static void handleViewerContacts(JsonDocument &doc, double epoch) {
   JsonArray incoming = doc["contacts"].as<JsonArray>();
   if (incoming.isNull()) {
@@ -20401,9 +20450,13 @@ static void handleViewerContacts(JsonDocument &doc, double epoch) {
   }
 
   // Full-subset replace: drop all existing viewer-category contacts, then adopt the list
-  // from this note. Admin (non-viewer) contacts are untouched.
+  // from this note. Admin (non-viewer) contacts are untouched. The dropped ones are looked at
+  // again below, for what the server knows of a contact that stays.
+  JsonDocument formerDoc;
+  JsonArray former = formerDoc.to<JsonArray>();
   for (size_t i = contacts.size(); i > 0; --i) {
     if (strcmp(contacts[i - 1]["cat"] | "", "viewer") == 0) {
+      former.add(contacts[i - 1]);  // a copy
       contacts.remove(i - 1);
     }
   }
@@ -20412,22 +20465,28 @@ static void handleViewerContacts(JsonDocument &doc, double epoch) {
   double now = (epoch > 0.0) ? epoch : currentEpoch();
   for (JsonVariant v : incoming) {
     if (added >= 20) break;  // hard cap on viewer contacts
-    const char *name = v["name"] | "";
-    const char *phone = v["phone"] | "";
-    const char *email = v["email"] | "";
+    const char *id = v["id"] | "";
+    const JsonObjectConst was = contactById(former, id);
+    const char *name = viewerTextOrStored(v["name"] | "", was["name"] | "", 31);
+    const char *phone = viewerTextOrStored(v["phone"] | "", was["phone"] | "", 19);
+    const char *email = viewerTextOrStored(v["email"] | "", was["email"] | "", 47);
     if (name[0] == '\0' || (phone[0] == '\0' && email[0] == '\0')) continue;
     JsonObject c = contacts.add<JsonObject>();
-    const char *id = v["id"] | "";
+    if (!was.isNull()) {
+      c.set(was);  // also what the viewer does not know, the choice of alarms above all
+      c.remove("phone");
+      c.remove("email");
+    }
     if (id[0] != '\0') {
-      c["id"] = v["id"];  // cross-document assignment deep-copies
+      c["id"] = id;  // a const char * is copied into the document
     } else {
       char idBuf[28];
       snprintf(idBuf, sizeof(idBuf), "vc_%lu_%u", (unsigned long)now, added);
       c["id"] = idBuf;  // char[] assignment copies into the document
     }
-    c["name"] = v["name"];
-    if (phone[0] != '\0') c["phone"] = v["phone"];
-    if (email[0] != '\0') c["email"] = v["email"];
+    c["name"] = name;
+    if (phone[0] != '\0') c["phone"] = phone;
+    if (email[0] != '\0') c["email"] = email;
     c["cat"] = "viewer";
     added++;
   }
@@ -20450,13 +20509,15 @@ static void handleViewerContacts(JsonDocument &doc, double epoch) {
   }
   (void)dailyRecipients;
 
-  // Auto-enroll every viewer contact with a phone number as an SMS alert recipient —
-  // that is the point of the viewer's "alarm notification contacts" page.
+  // Auto-enroll every new phone number of a viewer contact as an SMS alert recipient —
+  // that is the point of the viewer's "alarm notification contacts" page. One that the
+  // contact had before is as the admin left it.
   for (JsonVariant cv : contacts) {
     if (strcmp(cv["cat"] | "", "viewer") != 0) continue;
     const char *phone = cv["phone"] | "";
     const char *cid = cv["id"] | "";
     if (!isRealPhoneNumber(phone) || cid[0] == '\0') continue;
+    if (samePhoneNumber(contactById(former, cid)["phone"] | "", phone)) continue;
     bool present = false;
     for (JsonVariant r : smsRecipients) {
       if (strcmp(r | "", cid) == 0) { present = true; break; }
@@ -20466,13 +20527,14 @@ static void handleViewerContacts(JsonDocument &doc, double epoch) {
     }
   }
 
-  // Symmetric email enrollment (07082026): viewer contacts with an email address are
+  // Symmetric email enrollment (07082026): a new email address of a viewer contact is
   // auto-enrolled in the email alert channel as well.
   for (JsonVariant cv : contacts) {
     if (strcmp(cv["cat"] | "", "viewer") != 0) continue;
     const char *email = cv["email"] | "";
     const char *cid = cv["id"] | "";
     if (!isRealEmailAddress(email) || cid[0] == '\0') continue;
+    if (strcasecmp(contactById(former, cid)["email"] | "", email) == 0) continue;
     bool present = false;
     for (JsonVariant r : emailRecipients) {
       if (strcmp(r | "", cid) == 0) { present = true; break; }
@@ -23978,6 +24040,13 @@ static void handleContactsPost(EthernetClient &client, const String &body) {
   }
   bool saved = (kept == CONTACTS_WRITTEN);
   bool scheduleSaved = true;
+
+  // A viewer sends its whole list back with every change made there. So it is told of a change
+  // that was made here, or its next one would undo it.
+  if (viewerContactsText(stored["contacts"]) != viewerContactsText(doc["contacts"])) {
+    viewerSummarySoon();
+  }
+
   // A report time that this page set and that did not reach the flash. It is saved again by
   // every later save of this page, changed or not, and the answer says so until one goes through.
   static bool scheduleUnsaved = false;
