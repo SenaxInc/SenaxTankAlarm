@@ -70,13 +70,13 @@ Configure and test a Client on the bench before you drive to the site.
 
 4. In Notehub, wait until the device appears (the first connection can take several minutes) and move it into the fleet `tankalarm-clients`: **Devices**, select it, **Move**. The routes must be in place: [Notehub Routes Setup Guide](NOTEHUB_ROUTES_SETUP.md).
 
-The Client sends a report right after its start. It then appears on the Server under **Client Console → New Sites (Unconfigured)**.
+The Client sends a report right after its start. The Server then lists it in the **Client Console** under **New Sites (Unconfigured)**. A Server with firmware v2.3.1 or older lists it under **Active Sites** instead, as "Opta Tank Site" with the sensor "Primary Tank".
 
 ---
 
 ## 4. Configure It From the Dashboard
 
-**Client Console → New Sites (Unconfigured) → Configure** opens the configuration page for the new Client. For a Client that already has a configuration, press **Edit Config** on the dashboard or on its site page. **Load from Cloud** opens the configuration that the Server holds for a Client. **Download JSON** saves it as a file, and **Import JSON** reads one. A file from another Client brings that Client's Device UID with it: enter the right one before you save.
+**Client Console → New Sites (Unconfigured) → Configure** opens the configuration page for the new Client. (Firmware v2.3.1 or older: **Active Sites**, "Opta Tank Site", **Manage Site**, **Edit Config**.) For a Client that already has a configuration, press **Edit Config** on the dashboard or on its site page. **Load from Cloud** opens the configuration that the Server holds for a Client. **Download JSON** saves it as a file, and **Import JSON** reads one. A file from another Client brings that Client's Device UID with it: enter the right one before you save.
 
 **Save Configuration to Device** stores it on the Server and sends it. The Client picks it up within 10 minutes on grid power, or within about an hour on solar, and answers. Until then the Server shows it as pending. If the Client has not answered, the Server tries again every hour, five times in all, and then gives up. **Request Client Sync** asks a Client with a weak signal to look for new notes.
 

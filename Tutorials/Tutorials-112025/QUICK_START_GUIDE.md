@@ -135,6 +135,7 @@ Connect the 12-24V supply to the Opta **and** to the A0602's own supply terminal
 A new Client sends a first report right after it starts, so it shows up a few minutes after Notehub has it.
 
 1. Open **Client Console**. The Client is listed under **New Sites (Unconfigured)**. Press **Configure**.
+   A Server with firmware v2.3.1 or older lists it under **Active Sites** instead, as "Opta Tank Site": press **Manage Site**, then **Edit Config**.
 2. Fill in the page:
 
    | Field | For a first test |
