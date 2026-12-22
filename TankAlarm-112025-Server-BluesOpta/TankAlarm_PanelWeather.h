@@ -23,7 +23,8 @@
 //     and 'a' to 'z' for 1 to 61 tenths of an inch.
 //   - The second is the sky by day and the air: 'A' to 'Z' for a cloud cover of 0 to 100% in steps
 //     of 4%, in lower case where the period was warm (WARM_C in the mean, with the air of all of it
-//     known). A period without daylight has '0', or '1' where it was warm.
+//     known). A period without daylight, or whose sky is not known, has '0', or '1' where it was
+//     warm.
 //   - '-' in either place is not known.
 
 #ifndef TANKALARM_PANEL_WEATHER_H
@@ -78,13 +79,12 @@ inline int snowTenths(char mark) {
   return mark >= 'a' && mark <= 'z' ? mark - 'a' + 36 : -1;
 }
 
-// `cloud` in percent.
-inline char airMark(bool daylight, float cloud, bool warm) {
-  if (!daylight) {
+// `cloud` in percent; under 0 for a period without daylight, or whose sky is not known.
+inline char airMark(float cloud, bool warm) {
+  if (!(cloud >= 0.0f)) {
     return warm ? '1' : '0';
   }
-  const float percent = cloud > 0.0f ? (cloud < 100.0f ? cloud : 100.0f) : 0.0f;
-  return (char)((warm ? 'a' : 'A') + (int)(percent / 4.0f + 0.5f));
+  return (char)((warm ? 'a' : 'A') + (int)((cloud < 100.0f ? cloud : 100.0f) / 4.0f + 0.5f));
 }
 
 inline bool isWarm(char mark) { return mark == '1' || (mark >= 'a' && mark <= 'z'); }
@@ -255,11 +255,12 @@ class Forecast {
     });
     eachValue(layers["skyCover"], ":percent", [&](uint32_t start, uint32_t seconds, float percent) {
       eachHour(start, seconds, [&](uint32_t middle, Sums *sums) {
+        ++sums->skyHours;
         if (isDay(middle)) {
           sums->cloud += percent;
           ++sums->cloudHours;
-          any = true;
         }
+        any = true;
       });
     });
     eachValue(layers["temperature"], ":degC", [&](uint32_t start, uint32_t seconds, float degrees) {
@@ -275,22 +276,29 @@ class Forecast {
 
   uint32_t first() const { return first_; }
 
-  // Puts what the forecast says of a period (counted from first()) into the period's marks. What
-  // it says of a part of a period does not take the place of what one before it said of more: the
-  // service's answer begins in the middle of a day, and only later answers have the end of it. Nor
-  // does it make the period a warm one, which stands for six hours in which snow melts.
+  // Puts what the forecast says of a period (counted from first()) into the period's marks: of its
+  // snow, its sky and its air, each by itself, as an answer can lack one of them. What it says of a
+  // part of a period does not take the place of what one before it said of more: the service's
+  // answer begins in the middle of a day, and only later answers have the end of it. Nor does it
+  // make the period a warm one, which stands for six hours in which snow melts. But a period has
+  // at least the snow of its part, also where one before it said that there would be less, or none.
   void put(int i, Marks *marks) const {
     const Sums &sums = sums_[i];
-    const bool wholeAir = sums.airHours >= PERIOD_HOURS;
-    if (sums.snowSec >= PERIOD_SEC) {
-      marks->snow = snowMark(sums.snowMm);
-    } else if (sums.warmHours >= PERIOD_HOURS) {
+    const char snow = snowMark(sums.snowMm);
+    if (sums.snowSec >= PERIOD_SEC || snowTenths(snow) > snowTenths(marks->snow)) {
+      marks->snow = snow;
+    } else if (snow == NO_SNOW && sums.warmHours >= PERIOD_HOURS) {
       marks->snow = NO_SNOW;  // too warm for any, also where the forecast leaves the snow out
     }
-    if (wholeAir || (marks->air == NOT_KNOWN && sums.airHours + sums.cloudHours > 0)) {
-      marks->air = airMark(sums.cloudHours > 0, sums.cloudHours > 0 ? sums.cloud / (float)sums.cloudHours : 0.0f,
-                           wholeAir && sums.air >= WARM_C * (float)sums.airHours);
+    if (sums.skyHours + sums.airHours == 0) {
+      return;
     }
+    float cloud = (float)cloudPercent(marks->air);
+    if (sums.skyHours >= PERIOD_HOURS || cloud < 0.0f) {
+      cloud = sums.cloudHours > 0 ? sums.cloud / (float)sums.cloudHours : -1.0f;
+    }
+    marks->air = airMark(cloud, sums.airHours >= PERIOD_HOURS ? sums.air >= WARM_C * (float)sums.airHours
+                                                              : isWarm(marks->air));
   }
 
  private:
@@ -299,7 +307,8 @@ class Forecast {
     uint32_t snowSec;     // the time of the period that the snow is known for
     float cloud;          // percent, over the hours of daylight
     float air;            // degrees C, over its hours
-    uint16_t cloudHours;
+    uint16_t skyHours;    // the hours that the sky is known for
+    uint16_t cloudHours;  // of skyHours, those of daylight
     uint16_t airHours;
     uint16_t warmHours;   // of airHours, those of WARM_C or more
   };
