@@ -1116,28 +1116,69 @@ static void testContactsNotKnown() {
   runViewer(31);
   CHECK(viewerContacts()["known"] == true && viewerContacts()["contacts"].size() == 0);
 
-  // The server cannot read its contacts, or they are damaged. A viewer that has started since still
-  // knows nothing; one that has the list keeps it, which may be the last copy there is.
-  for (int damaged = 0; damaged < 2; ++damaged) {
-    startWithContacts();
-    const std::string before = text(viewerContacts());
-    server::contactsRead = damaged != 0;
-    if (damaged) server::contactsFile = "{\"contacts\":[{\"id\":\"c1\"";
-    server::publishViewerSummary();
-    CHECK(server::notecard.outbox.size() == 1);
-    CHECK(server::notecard.outbox[0].body.find("\"vcu\":true") != std::string::npos);
-    CHECK(server::notecard.outbox[0].body.find("\"vc\":") == std::string::npos);
-    const std::string summary = server::notecard.outbox[0].body;
-    toTheViewer();
-    runViewer(31);
-    CHECK_TEXT(text(viewerContacts()), before);
-    startViewer();
-    viewer::notecard.inbox.push_back(summary);
-    runViewer(31);
-    CHECK(viewerContacts()["known"] == false);
-    saveOnTheViewer(json("{\"contacts\":[]}"));
-    CHECK(viewer::status == 503 && viewer::notecard.outbox.empty());
-  }
+  // The server's admin has added a contact for the viewer, and then the server cannot read its
+  // contacts. The viewer shows its list still, without the new one, and changes nothing: its next
+  // save took that contact away once the server could read them again.
+  startWithContacts();
+  const std::string before = text(viewerContacts()["contacts"]);
+  JsonDocument admin = stored();
+  admin["contacts"].add(
+      json("{\"id\":\"vc_3_0\",\"name\":\"Dee\",\"phone\":\"+19185550105\",\"cat\":\"viewer\"}"));
+  server::contactsFile = text(admin);
+  server::contactsRead = false;
+  server::publishViewerSummary();
+  CHECK(server::notecard.outbox.size() == 1);
+  const std::string summary = server::notecard.outbox[0].body;
+  CHECK(summary.find("\"vcu\":true") != std::string::npos);
+  CHECK(summary.find("\"vc\":") == std::string::npos);
+  toTheViewer();
+  runViewer(31);
+  page = viewerContacts();
+  CHECK(page["known"] == false);
+  CHECK_TEXT(text(page["contacts"]), before);
+  page["contacts"].add(cy);
+  saveOnTheViewer(page);
+  CHECK(viewer::status == 503 && viewer::notecard.outbox.empty());
+  CHECK_TEXT(text(viewerContacts()["contacts"]), before);
+  // Request Update once they read: now it has all of them, and its next save keeps them.
+  server::contactsRead = true;
+  pass(120.0);  // the server answers one request a minute
+  viewer::handleRequestUpdatePost(client);
+  toTheServer();
+  toTheViewer();
+  runViewer(31);
+  page = viewerContacts();
+  CHECK(page["known"] == true && page["contacts"].size() == 3);
+  page["contacts"].add(cy);
+  CHECK(saveOnTheViewer(page)["success"] == true);
+  toTheServer();
+  CHECK(stored()["contacts"].size() == 5);
+  CHECK_TEXT(text(stored()["contacts"][3]["name"]), "\"Dee\"");
+  // A viewer that has started since still knows nothing.
+  startViewer();
+  viewer::notecard.inbox.push_back(summary);
+  runViewer(31);
+  CHECK(viewerContacts()["known"] == false);
+  saveOnTheViewer(json("{\"contacts\":[]}"));
+  CHECK(viewer::status == 503 && viewer::notecard.outbox.empty());
+
+  // Damaged contacts are lost on the server: nothing is left there for a list from the viewer to
+  // take away. The viewer's own may be the last copy, and a change made there brings it back.
+  startWithContacts();
+  server::contactsFile = "{\"contacts\":[{\"id\":\"c1\"";
+  server::publishViewerSummary();
+  CHECK(server::notecard.outbox.size() == 1);
+  CHECK(server::notecard.outbox[0].body.find("\"vc") == std::string::npos);  // neither of the two
+  toTheViewer();
+  runViewer(31);
+  page = viewerContacts();
+  CHECK(page["known"] == true);
+  CHECK_TEXT(text(page["contacts"]), before);
+  page["contacts"].add(cy);
+  CHECK(saveOnTheViewer(page)["success"] == true);
+  toTheServer();
+  CHECK(stored()["contacts"].size() == 3);
+  CHECK_TEXT(text(stored()["contacts"][0]["name"]), "\"Ann\"");
 }
 
 // Memory runs out on the viewer: each request for it is refused once, and once with all those that

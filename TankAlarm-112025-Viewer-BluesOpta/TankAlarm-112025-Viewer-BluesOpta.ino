@@ -339,8 +339,9 @@ static unsigned long gLastSuccessfulNotecardComm = 0;
 static String gViewerContacts;
 static double gViewerContactsSyncedEpoch = 0.0;
 // Whether that is the server's list. From a start until the first summary it is not (it is held in
-// memory only), nor when the newest list found no memory here. Nothing is changed then: the change
-// would go out with a list that lacks contacts, and take them from the server's.
+// memory only), nor when the newest list found no memory here or the server could not read its own.
+// Nothing is changed then: the change would go out with a list that lacks contacts, and take them
+// from the server's.
 static bool gViewerContactsKnown = false;
 
 // ============================================================================
@@ -1816,10 +1817,10 @@ static void handleViewerSummary(JsonDocument &doc, double epoch) {
     } else {
       Serial.println(F("Viewer contacts: no memory for the server's list, the one before stays"));
     }
-  } else if (!(doc["vcu"] | false)) {
-    // The server has no contacts, and is one up to v2.3.1, which sends no empty list. (With "vcu"
-    // it has some that it could not read just then: what this viewer knows of them stays as it is.)
-    gViewerContactsKnown = true;
+  } else {
+    // With "vcu" the server could not read its contacts, and some can be newer than this list. With
+    // neither it has none: it is one up to v2.3.1, which sends no empty list, or they are damaged.
+    gViewerContactsKnown = !(doc["vcu"] | false);
   }
 
   Serial.print(F("Viewer summary applied ("));

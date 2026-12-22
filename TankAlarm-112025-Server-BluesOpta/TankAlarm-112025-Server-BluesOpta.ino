@@ -20410,9 +20410,11 @@ static void publishViewerSummary() {
   {
     JsonDocument contactsDoc;
     const TankAlarmStored found = readContactsConfig(contactsDoc);
-    if (found != TANKALARM_STORED_READ && found != TANKALARM_STORED_NONE) {
-      doc["vcu"] = true;  // there are contacts, unread or damaged: the viewer keeps what it has
-    } else {
+    if (found == TANKALARM_STORED_UNREAD) {
+      // There are contacts, and the viewer may lack some of them. It lets nobody change its list
+      // then until it has this one, because what it sends back takes the place of all of it.
+      doc["vcu"] = true;
+    } else if (found != TANKALARM_STORED_DAMAGED) {
       JsonArray vcArr = doc["vc"].to<JsonArray>();
       for (JsonVariant cv : contactsDoc["contacts"].as<JsonArray>()) {
         if (strcmp(cv["cat"] | "", "viewer") != 0) continue;
@@ -20422,7 +20424,7 @@ static void publishViewerSummary() {
         if (cv["phone"].is<const char *>()) o["phone"] = cv["phone"];
         if (cv["email"].is<const char *>()) o["email"] = cv["email"];
       }
-    }
+    }  // Damaged contacts are lost here. The viewer keeps its list, and a change there brings it back.
   }
 
   JsonArray arr = doc["sensors"].to<JsonArray>();
