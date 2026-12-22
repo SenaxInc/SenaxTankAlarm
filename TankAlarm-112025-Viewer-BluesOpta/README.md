@@ -69,7 +69,7 @@ If the printer does not answer, the Viewer tries again every 15 minutes until th
 
 ## Updates
 
-Over USB, as in step 1. The released firmware cannot install an update from Notehub. The dashboard has a line for a newer release on GitHub, but the check behind it does not work in v2.3.1: look at the [releases page](https://github.com/SenaxInc/SenaxTankAlarm/releases) yourself.
+Over USB, as in step 1. The released firmware cannot install an update from Notehub. The dashboard has a line for a newer release on GitHub, but the check behind it does not work yet: look at the [releases page](https://github.com/SenaxInc/SenaxTankAlarm/releases) yourself.
 
 ## When Something Does Not Work
 

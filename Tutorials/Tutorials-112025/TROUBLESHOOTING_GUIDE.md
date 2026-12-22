@@ -240,7 +240,7 @@ The Client's most common messages are in the [Client Installation Guide](CLIENT_
 | `Saved server configuration could not be read: running on defaults, which are not saved` | The settings are still there: press RESET. **Do not save any settings before that,** as this would replace them |
 | `WARNING: Sensor capacity full` | More than 64 sensors: the oldest record made room for a new one |
 | `WARNING: Client metadata full`, `WARNING: Config cache full` | More than 20 Clients: see [Limits of one Server](FLEET_SETUP_GUIDE.md#2-limits-of-one-server) |
-| `GitHub check failed: ...` | Harmless. The check for new releases does not work in v2.3.1. Look at the [releases page](https://github.com/SenaxInc/SenaxTankAlarm/releases) |
+| `GitHub check failed: ...` | Harmless. The check for new releases on GitHub does not work yet. Look at the [releases page](https://github.com/SenaxInc/SenaxTankAlarm/releases) |
 | `NWS: ...` | Harmless. The weather service for the temperature compensation of calibrations did not answer |
 
 Unreadable characters: the Serial Monitor is not set to 115200 baud. No output at all: another port, or a USB cable without data lines.

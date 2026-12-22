@@ -1,0 +1,510 @@
+// Host test of the server's web pages as a person uses them (see README.md).
+//
+//   node server_pages_test.js [path/to/TankAlarm-112025-Server-BluesOpta.ino]
+//
+// Each page is read out of the sketch and run in small_browser.js, with the invented answers of
+// .github/scripts/sample_fleet.js where a test names none of its own. The tests press buttons, fill
+// in fields and let time pass, and look at what the page then shows, sends and saves.
+
+'use strict';
+
+process.env.TZ = 'America/Chicago';  // before the first date: the tests name times of day
+
+const path = require('path');
+const { open } = require('./small_browser.js');
+const sample = require('../../../.github/scripts/sample_fleet.js');
+
+const SKETCH = path.resolve(process.argv[2] ||
+  path.join(__dirname, '../../../TankAlarm-112025-Server-BluesOpta/TankAlarm-112025-Server-BluesOpta.ino'));
+
+const NOW = sample.NOW;
+const MINUTE = 60;
+const HOUR = 3600;
+const { NORTH, SOUTH, STATION } = sample;
+
+let checks = 0;
+let failures = 0;
+let current = '';
+
+function check(name, ok, detail) {
+  checks++;
+  if (!ok) {
+    failures++;
+    console.log('FAIL ' + current + ': ' + name + (detail !== undefined ? ': ' + detail : ''));
+  }
+}
+
+function checkEq(name, actual, expected) {
+  const a = JSON.stringify(actual);
+  const e = JSON.stringify(expected);
+  check(name, a === e, 'got ' + a + ', expected ' + e);
+}
+
+function checkHas(name, text, part) { check(name, String(text).includes(part), JSON.stringify(part) + ' not in ' + JSON.stringify(text)); }
+function checkHasNot(name, text, part) { check(name, !String(text).includes(part), JSON.stringify(part) + ' in ' + JSON.stringify(text)); }
+
+const tests = [];
+const test = (name, run) => tests.push({ name, run });
+
+// A page with the sample's answers. `answers` replaces some of them: { 'GET /api/x': (request) =>
+// what to answer }, as JSON, or as { status, json | text } when it has a status, or { lost: true }.
+async function openPage(name, url, answers = {}, options = {}) {
+  const page = await open(SKETCH, name, Object.assign({
+    url,
+    now: NOW,
+    answer: (request) => {
+      const own = answers[request.method + ' ' + request.path];
+      if (own) {
+        const given = own(request);
+        return given && (given.status || given.lost) ? given : { json: given };
+      }
+      const usual = sample.answersAt(NOW).server;
+      const from = request.method === 'GET' ? usual.reads : usual.writes;
+      if (request.path in from) return { json: from[request.path](request.method === 'GET' ? request.query : request.body) };
+      return request.method === 'GET' ? null : { text: 'OK' };
+    },
+  }, options));
+  return page;
+}
+const shown = (page, selector) => page.$$(selector).filter((e) => {
+  for (let n = e; n && n.style; n = n.parentNode) if (n.style.display === 'none' || n.classList.contains('hidden')) return false;
+  return true;
+});
+const textOf = (page, selector) => shown(page, selector).map((e) => e.textContent.replace(/\s+/g, ' ').trim());
+
+// ---------------------------------------------------------------------------
+// Dashboard
+// ---------------------------------------------------------------------------
+
+function fleet(clients, srv) {
+  return () => ({ srv: Object.assign({ n: 'Server', ps: false, fv: '2.3.1' }, srv), cs: clients });
+}
+function tankClient(uid, site, more, sensor) {
+  const s = Object.assign({ n: 'Tank', k: 1, l: 95.96, mu: 'inches', ot: 'tank', st: 'currentLoop', ma: 9, a: false, at: '', u: NOW - HOUR }, sensor);
+  return Object.assign({ c: uid, s: site, a: s.a, at: s.at, tc: 1, ts: [s], v: 13, ve: NOW - HOUR, fv: '2.3.1' }, s, { ts: [s] }, more);
+}
+
+test('dashboard: the details of a client stay open over a refresh, one client at a time', async () => {
+  let level = 40;
+  const page = await openPage('DASHBOARD_HTML', '/', {
+    'GET /api/clients': () => fleet([tankClient(NORTH, 'North', {}, { l: level }), tankClient(SOUTH, 'South', {}, {})])(),
+  });
+  const open = () => page.$$('.cdot-info strong').map((e) => e.textContent);
+  const dot = (uid) => page.$('.cdot[data-uid="' + uid + '"]');
+  checkEq('none at first', open(), []);
+  await page.click(dot(NORTH));
+  checkEq('the pressed one', open(), [NORTH]);
+  level = 50;
+  await page.run(2 * MINUTE * 1000);
+  check('the page asked again', page.requests.filter((r) => r.path === '/api/clients').length > 1);
+  checkEq('still open after the refresh', open(), [NORTH]);
+  await page.click(dot(SOUTH));
+  checkEq('another one takes its place', open(), [SOUTH]);
+  await page.click(dot(SOUTH));
+  checkEq('pressed again, it closes', open(), []);
+  await page.run(2 * MINUTE * 1000);
+  checkEq('and stays closed', open(), []);
+  checkEq('no script errors', page.errors, []);
+  page.close();
+});
+
+test('dashboard: a refresh that fails is told, and what stands there is kept', async () => {
+  let lost = false;
+  const page = await openPage('DASHBOARD_HTML', '/', {
+    'GET /api/clients': () => (lost ? { lost: true } : fleet([tankClient(NORTH, 'North', {}, {})])()),
+  });
+  checkHas('at first', page.$('#refreshNote').textContent, 'Auto-refreshes');
+  lost = true;
+  await page.run(2 * MINUTE * 1000);
+  checkHas('after a miss', page.$('#refreshNote').textContent, 'Not refreshed since');
+  checkEq('the fleet still stands there', page.$$('.cdot').length, 1);
+  lost = false;
+  await page.run(2 * MINUTE * 1000);
+  checkHas('after the next good one', page.$('#refreshNote').textContent, 'Auto-refreshes');
+  page.close();
+});
+
+test('dashboard: a page that never loaded says so', async () => {
+  const page = await openPage('DASHBOARD_HTML', '/', { 'GET /api/clients': () => ({ status: 503, text: 'busy' }) });
+  checkHas('told in place of the fleet', page.$('#siteContainer').textContent, 'Failed to load');
+  page.close();
+});
+
+test('dashboard: a level and its unit', async () => {
+  // A tank whose client names no unit is shown in feet and inches, rounded before it is split:
+  // 95.96 in is 8' 0.0", not 7' 12.0", and no unit stands behind it.
+  const page = await openPage('DASHBOARD_HTML', '/', {
+    'GET /api/clients': fleet([tankClient(NORTH, 'A', {}, { mu: '' }), tankClient(SOUTH, 'B', {}, { mu: '', l: 11.96 }),
+                               tankClient(STATION, 'C', {}, {}), tankClient('dev:4', 'D', {}, { ot: 'gas', mu: 'psi', l: 31.84 })]),
+  });
+  checkEq('the four values', page.$$('.dc-value').map((e) => e.textContent.replace(/\s+/g, ' ').trim()), ['8\' 0.0"', '1\' 0.0"', '96.0 in', '31.8 psi']);
+  page.close();
+});
+
+test('dashboard: how long an update request may wait', async () => {
+  // On solar power a client looks for requests every hour, on grid power every ten minutes. A solar
+  // client without a charge controller tells it by its configuration ("sp") alone.
+  const asked = NOW - 30 * MINUTE;
+  const page = await openPage('DASHBOARD_HTML', '/', {
+    'GET /api/clients': fleet([tankClient(NORTH, 'North', { ureq: asked }, {}), tankClient(SOUTH, 'South', { ureq: asked, sp: true }, {})]),
+  });
+  const [north, south] = page.$$('.dc-actions').map((e) => e.textContent);
+  checkHas('grid power: over', north, 'Retry Update');
+  checkHas('solar power: still waiting', south, 'Update requested');
+  page.close();
+});
+
+test('dashboard: the update banner', async () => {
+  const banner = async (answer) => {
+    const page = await openPage('DASHBOARD_HTML', '/', { 'GET /api/github/update': () => answer });
+    const lines = textOf(page, '#dfuUpdateServerLine, #ghUpdateServerLine, #ghUpdateClientLine');
+    page.close();
+    return lines;
+  };
+  const none = { available: false, latestVersion: '2.3.1', currentVersion: '2.3.1', releaseUrl: '', dfuUpdateAvailable: false, dfuVersion: '', outdatedClientCount: 0 };
+  checkEq('nothing to tell', await banner(none), []);
+  const usb = await banner(Object.assign({}, none, { dfuUpdateAvailable: true, dfuVersion: '2.4.0' }));
+  checkEq('one line for the server', usb.length, 1);
+  checkHas('its version', usb[0], 'v2.4.0');
+  checkHas('and the way', usb[0], 'over USB');
+  const old = await banner(Object.assign({}, none, { outdatedClientCount: 2 }));
+  checkEq('one line for the clients', old.length, 1);
+  checkHas('how many', old[0], '2 client(s) run firmware older than v2.3.1');
+});
+
+// ---------------------------------------------------------------------------
+// Transmission Log
+// ---------------------------------------------------------------------------
+
+test('transmission log: Cancel only where a configuration is still on its way', async () => {
+  const entry = (minutes, client, status, type, detail) => ({ timestamp: NOW - minutes * MINUTE, site: 'S', client, type: type || 'config', status, detail: detail || '' });
+  const page = await openPage('TRANSMISSION_LOG_HTML', '/transmission-log', {
+    'GET /api/transmission-log': () => ({ entries: [
+      entry(1, NORTH, 'outbox'), entry(5, SOUTH, 'applied'), entry(6, SOUTH, 'outbox'), entry(9, STATION, 'cancelled'),
+      entry(12, STATION, 'outbox'), entry(20, NORTH, 'outbox'), entry(30, 'dev:4', 'outbox', 'relay')] }),
+  });
+  const rows = () => page.$$('#logBody tr').map((r) => (r.querySelector('.tl-cancel') ? r.querySelector('.tl-cancel').dataset.uid : ''));
+  checkEq('the newest one of a client without an answer', rows(), [NORTH, '', '', '', '', '', '']);
+  checkEq('and Cancel All with it', shown(page, '#cancelAllBtn').length, 1);
+  await page.click('.tl-cancel');
+  checkEq('it names the client', page.sent('POST', '/api/config/cancel').map((r) => r.body.client), [NORTH]);
+  page.close();
+});
+
+test('transmission log: every field of the list is quoted', async () => {
+  const page = await openPage('TRANSMISSION_LOG_HTML', '/transmission-log', {
+    'GET /api/transmission-log': () => ({ entries: [
+      { timestamp: NOW, site: 'North, "Old" Lease', client: NORTH, type: 'config', status: 'failed', detail: 'line, with "quotes"' }] }),
+  });
+  await page.click('#exportBtn');
+  checkEq('one file', page.files.map((f) => f.name), ['transmission_log.csv']);
+  const lines = (await page.savedText(0)).trim().split('\n');
+  checkEq('its line', lines[1], '"2026-06-15T15:00:00.000Z","North, ""Old"" Lease","' + NORTH + '","config","failed","line, with ""quotes"""');
+  page.close();
+});
+
+// ---------------------------------------------------------------------------
+// Configuration page
+// ---------------------------------------------------------------------------
+
+test('configuration page: what became of the configuration', async () => {
+  const usual = sample.answersAt(NOW).server.reads['/api/client'](new URLSearchParams({ uid: NORTH }));
+  let dispatch;
+  const load = () => openPage('CONFIG_GENERATOR_HTML', '/config-generator?uid=' + encodeURIComponent(NORTH), {
+    'GET /api/client': () => Object.assign({}, usual, { dispatch }),
+  });
+  const told = async (d) => {
+    dispatch = d;
+    const page = await load();
+    const text = textOf(page, '#configStatus').join('');
+    page.close();
+    return text;
+  };
+  const sent = { attempts: 1, lastDispatchEpoch: NOW - 2 * HOUR, lastAckEpoch: 0, lastAckStatus: '', pending: false };
+  checkHas('confirmed', await told(Object.assign({}, sent, { lastAckEpoch: NOW - HOUR, lastAckStatus: 'applied' })), 'The client confirmed this configuration on Jun 15, 9:00');
+  checkHas('refused', await told(Object.assign({}, sent, { lastAckEpoch: NOW - HOUR, lastAckStatus: 'failed' })), 'could not apply this configuration');
+  checkHas('given up', await told(sent), 'does not send it again by itself');
+  checkHas('an answer to an older one does not count', await told(Object.assign({}, sent, { lastAckEpoch: NOW - 3 * HOUR, lastAckStatus: 'applied' })), 'has not confirmed this configuration');
+  checkEq('never sent: nothing to tell', await told({ attempts: 0, lastDispatchEpoch: 0, lastAckEpoch: 0, lastAckStatus: '', pending: false }), '');
+
+  dispatch = Object.assign({}, sent, { pending: true, attempts: 2 });
+  const page = await load();
+  const status = () => textOf(page, '#configStatus').join('');
+  checkHas('on its way', status(), 'has not confirmed this configuration yet (sent Jun 15, 8:00');
+  checkHas('and its try', status(), 'try 2 of 5');
+  dispatch = Object.assign({}, sent, { lastAckEpoch: NOW + 30, lastAckStatus: 'applied' });
+  await page.run(61 * 1000);
+  checkHas('the page looks again by itself', status(), 'The client confirmed');
+  const asked = page.sent('GET', '/api/client').length;
+  await page.run(10 * MINUTE * 1000);
+  checkEq('and then no more', page.sent('GET', '/api/client').length, asked);
+  checkEq('no script errors', page.errors, []);
+  page.close();
+});
+
+// ---------------------------------------------------------------------------
+// Login
+// ---------------------------------------------------------------------------
+
+test('login: only to a page of this server', async () => {
+  const goes = async (redirect) => {
+    const page = await openPage('LOGIN_HTML', '/login?redirect=' + encodeURIComponent(redirect), {}, { storage: null });
+    await page.type('#pin', '1234');
+    await page.click('.login-button');
+    checkEq('the PIN is sent', page.sent('POST', '/api/login').map((r) => r.body), [{ pin: '1234' }]);
+    page.close();
+    return page.wentTo.pop();
+  };
+  const home = ['/', 'http://server/'];
+  const at = async (redirect) => { const to = await goes(redirect); return home.includes(to) ? '/' : to.replace('http://server', ''); };
+  checkEq('a page', await at('/contacts'), '/contacts');
+  checkEq('with its query', await at('/config-generator?uid=dev%3A1&a=b'), '/config-generator?uid=dev%3A1&a=b');
+  checkEq('none', await at(''), '/');
+  for (const other of ['https://example.com/', '//example.com/', '/\\example.com/', '\\\\example.com', '/\t/example.com', 'javascript:alert(1)', 'http:example.com//x', '/login?redirect=/login']) {
+    checkEq('not to ' + JSON.stringify(other), (await goes(other)).replace(/^http:\/\/server\//, '/').replace(/^\/example\.com.*/, '/'), '/');
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Contacts
+// ---------------------------------------------------------------------------
+
+function directory(contacts, more) {
+  return () => Object.assign({
+    contacts, smsAlertRecipients: contacts.map((c) => c.id), emailAlertRecipients: [], dailyReportRecipients: [], serverSmsRecipients: [],
+    smsOptOut: [], emailOptOut: [], sites: ['North', 'South'], dailySchedule: { hour: 6, minute: 0, tzOffset: -6, dst: true },
+    alarms: [{ id: NORTH + '_1', site: 'North', label: 'Crude "A"', type: 'high' }, { id: SOUTH + '_1', site: 'South', label: 'Water', type: 'low' }],
+  }, more);
+}
+const person = (id, name, alarms) => ({ id, name, phone: '+15555550100', email: '', alarmAssociations: alarms });
+
+test('contacts: who gets an alarm is what the filters show', async () => {
+  const page = await openPage('CONTACTS_MANAGER_HTML', '/contacts', {
+    'GET /api/contacts': directory([person('c1', 'All', []), person('c2', 'Ben', [NORTH + '_1']), person('c3', 'Cam', [SOUTH + '_1'])]),
+  });
+  const names = () => page.$$('#contactsList .ct-name span').map((e) => e.textContent.trim());
+  checkEq('all', names(), ['All', 'Ben', 'Cam']);
+  checkHas('without a choice: all alarms', page.$('#contactsList').textContent, 'All alarms');
+  await page.choose('#viewFilter', 'site');
+  await page.choose('#siteSelect', 'North');
+  checkEq('those of a site', names(), ['All', 'Ben']);
+  await page.choose('#viewFilter', 'alarm');
+  await page.choose('#alarmSelect', SOUTH + '_1');
+  checkEq('those of an alarm', names(), ['All', 'Cam']);
+  page.close();
+});
+
+test('contacts: the last alarm of a contact is asked for before it goes', async () => {
+  let yes = false;
+  let held = [person('c2', 'Ben', [NORTH + '_1', SOUTH + '_1'])];
+  const page = await openPage('CONTACTS_MANAGER_HTML', '/contacts', {
+    'GET /api/contacts': () => directory(held)(),
+    'POST /api/contacts': (request) => { held = request.body.contacts; return { success: true, saved: true }; },
+  }, { confirm: () => yes });
+  await page.click('.remove-tag');
+  checkEq('one of two goes without a question', page.dialogs.length, 0);
+  checkEq('and is sent', page.sent('POST', '/api/contacts').map((r) => r.body.contacts[0].alarmAssociations), [[SOUTH + '_1']]);
+  await page.click('.remove-tag');
+  checkHas('the last one asks', page.dialogs[0] || '', 'gets the alarms of every sensor');
+  checkEq('no: it stays', page.sent('POST', '/api/contacts').length, 1);
+  yes = true;
+  await page.click('.remove-tag');
+  checkEq('yes: it goes', page.sent('POST', '/api/contacts').map((r) => r.body.contacts[0].alarmAssociations).pop(), []);
+  page.close();
+});
+
+test('contacts: names with quotes, and a choice that is gone from the configuration', async () => {
+  const gone = 'dev:9_3';
+  const page = await openPage('CONTACTS_MANAGER_HTML', '/contacts', {
+    'GET /api/contacts': directory([person('c"2', 'Ben "B" <x>', [NORTH + '_1', gone])]),
+  });
+  checkHas('the name as it is', page.$('#contactsList .ct-name').textContent, 'Ben "B" <x>');
+  checkEq('its id in the button', page.$('[data-action="edit"]').dataset.contactId, 'c"2');
+  checkHas('the unknown one is named', page.$('#contactsList').textContent, gone + ' (no longer set on this sensor)');
+  await page.click('[data-action="edit"]');
+  checkEq('both ticked in the form', page.$$('input[name="alarmAssoc"]').filter((b) => b.checked).map((b) => b.value).sort(), [NORTH + '_1', gone].sort());
+  page.$('#contactForm').dispatch('submit');
+  await page.run(100);
+  checkEq('saving keeps both', page.sent('POST', '/api/contacts').map((r) => r.body.contacts[0].alarmAssociations.slice().sort()), [[NORTH + '_1', gone].sort()]);
+  page.close();
+});
+
+// ---------------------------------------------------------------------------
+// Server Settings
+// ---------------------------------------------------------------------------
+
+test('settings: a new server recipient sends that list alone', async () => {
+  // The contacts may have changed on another page since this one was opened.
+  const page = await openPage('SERVER_SETTINGS_HTML', '/server-settings', {
+    'GET /api/contacts': directory([person('c1', 'Ann', []), person('c2', 'Ben', [])], { serverSmsRecipients: ['c1'] }),
+  });
+  await page.click('#addSmsRecipientBtn');
+  checkEq('those not in the list yet', page.$('#contactSelectDropdown').options.map((o) => o.value).filter(Boolean), ['c2']);
+  await page.choose('#contactSelectDropdown', 'c2');
+  page.$('#contactSelectForm').dispatch('submit');
+  await page.run(100);
+  checkEq('what is sent', page.sent('POST', '/api/contacts').map((r) => r.body), [{ serverSmsRecipients: ['c1', 'c2'] }]);
+  checkEq('no script errors', page.errors, []);
+  page.close();
+});
+
+test('settings: the fingerprint of the host that stands on the page', async () => {
+  const page = await openPage('SERVER_SETTINGS_HTML', '/server-settings');
+  await page.type('#ftpHost', 'ftp.example.com');
+  await page.type('#ftpPort', '2121');
+  await page.type('#ftpsTlsServerName', 'files.example.com');
+  await page.click('#ftpsDiscoverFingerprintBtn');
+  checkEq('saved or not', page.sent('POST', '/api/ftp-discover-fingerprint').map((r) => r.body), [{ host: 'ftp.example.com', port: 2121, sni: 'files.example.com' }]);
+  page.close();
+});
+
+test('settings: the update card of a server that is updated over USB', async () => {
+  const status = { currentVersion: '2.3.1', buildDate: 'Dec 20 2026', dfuInProgress: false, canInstall: false, selectedTarget: 'server',
+                   selectedTargetStatusText: 'TankAlarm Server v2.4.0 waits in Notehub. Install it over USB', selectedTargetInstallEnabled: false };
+  const page = await openPage('SERVER_SETTINGS_HTML', '/server-settings', { 'GET /api/dfu/status': () => status, 'POST /api/dfu/check': () => status });
+  checkEq('what the server says', textOf(page, '#dfuStatusText'), [status.selectedTargetStatusText]);
+  checkEq('no button that installs', shown(page, '#dfuEnableBtn').length, 0);
+  checkEq('nothing to choose', shown(page, '#dfuTargetSelect').length, 0);
+  await page.click('#dfuCheckBtn');
+  checkEq('the check asks the server', page.sent('POST', '/api/dfu/check').map((r) => r.body), [{ target: 'server' }]);
+  checkEq('and can be pressed again', page.$('#dfuCheckBtn').disabled, false);
+  checkEq('policies that install are off', page.$('#updatePolicy').options.filter((o) => !o.disabled).map((o) => o.value), ['0', '1']);
+  page.close();
+});
+
+test('settings: the update card of a server that can install', async () => {
+  const status = (ready) => ({ currentVersion: '2.3.1', dfuInProgress: false, canInstall: true, selectedTarget: 'server',
+                               selectedTargetStatusText: 'TankAlarm Server v2.4.0', selectedTargetInstallEnabled: ready });
+  let ready = false;
+  const page = await openPage('SERVER_SETTINGS_HTML', '/server-settings', {
+    'GET /api/dfu/status': () => status(ready), 'POST /api/dfu/check': () => { ready = true; return status(true); },
+    'POST /api/dfu/enable': () => ({ success: true, message: 'TankAlarm Server install starting from Notehub DFU' }),
+  });
+  checkEq('its button', shown(page, '#dfuEnableBtn').length, 1);
+  checkEq('off without an update', page.$('#dfuEnableBtn').disabled, true);
+  await page.click('#dfuCheckBtn');
+  checkEq('on with one', page.$('#dfuEnableBtn').disabled, false);
+  await page.click('#dfuEnableBtn');
+  checkEq('asked first', page.dialogs.length, 1);
+  checkEq('then sent', page.sent('POST', '/api/dfu/enable').map((r) => r.body), [{ target: 'server' }]);
+  checkHas('and told', page.$('#dfuStatusText').textContent, 'install starting');
+  page.close();
+});
+
+test('settings: an update status that does not come is no "up to date"', async () => {
+  const page = await openPage('SERVER_SETTINGS_HTML', '/server-settings', { 'GET /api/dfu/status': () => ({ status: 500, text: 'busy' }) });
+  checkHas('told', page.$('#dfuStatusText').textContent, 'could not be loaded');
+  page.close();
+});
+
+// ---------------------------------------------------------------------------
+// Daily Report Editor
+// ---------------------------------------------------------------------------
+
+test('report editor: nothing is saved over a format that was not read', async () => {
+  let down = true;
+  const page = await openPage('EMAIL_FORMAT_HTML', '/email-format', {
+    'GET /api/email-format': () => (down ? { status: 500, text: 'busy' } : { emailSubject: 'Mine' }),
+  });
+  checkHas('told', page.$('#toast').textContent, 'was not loaded');
+  page.$('#formatForm').dispatch('submit');
+  await page.run(100);
+  checkEq('nothing sent', page.sent('POST', '/api/email-format').length, 0);
+  page.close();
+  down = false;
+  const good = await openPage('EMAIL_FORMAT_HTML', '/email-format', {
+    'GET /api/email-format': () => ({ emailSubject: 'Mine' }), 'POST /api/email-format': () => ({ success: true, saved: true }),
+  });
+  good.$('#formatForm').dispatch('submit');
+  await good.run(100);
+  checkEq('a loaded one is sent', good.sent('POST', '/api/email-format').map((r) => r.body.emailSubject), ['Mine']);
+  checkEq('and told', good.$('#toast').textContent, 'Format saved');
+  good.close();
+});
+
+test('report editor: a format that the server could not write is told', async () => {
+  const page = await openPage('EMAIL_FORMAT_HTML', '/email-format', {
+    'POST /api/email-format': () => ({ status: 500, json: { success: false, saved: false, message: 'Could not write the format to flash' } }),
+  });
+  page.$('#formatForm').dispatch('submit');
+  await page.run(100);
+  checkEq('the server\'s words', page.$('#toast').textContent, 'Could not write the format to flash');
+  page.close();
+});
+
+// ---------------------------------------------------------------------------
+// Serial Monitor
+// ---------------------------------------------------------------------------
+
+test('serial monitor: a cleared display stays cleared, and lines of another day say so', async () => {
+  const logs = [{ timestamp: NOW - 20 * HOUR, message: 'yesterday' }, { timestamp: NOW - MINUTE, message: 'today' }];
+  const page = await openPage('SERIAL_MONITOR_HTML', '/serial-monitor', { 'GET /api/serial-logs': () => ({ logs, meta: {} }) });
+  const lines = () => page.$$('#serverLogs .log-entry').map((e) => e.textContent);
+  checkHas('another day', lines()[0], 'Jun 14 02:00:00 PM');
+  check('this day', lines()[1].startsWith('09:59:00 AM'), lines()[1]);
+  await page.click('#clearServerBtn');
+  checkEq('cleared', lines(), []);
+  await page.run(11 * 1000);
+  checkEq('still cleared after the next looks', lines(), []);
+  logs.push({ timestamp: NOW + 10, message: 'new' });
+  await page.run(5 * 1000);
+  checkEq('a new line comes', lines().map((l) => l.slice(-3)), ['new']);
+  page.close();
+});
+
+test('serial monitor: the box stays where the reader has it', async () => {
+  const logs = [{ timestamp: NOW - HOUR, message: 'a' }];
+  const page = await openPage('SERIAL_MONITOR_HTML', '/serial-monitor', { 'GET /api/serial-logs': () => ({ logs, meta: {} }) });
+  const box = page.$('#serverLogs');
+  box.clientHeight = 200;
+  box.scrollHeight = 1000;
+  box.scrollTop = 100;
+  logs.push({ timestamp: NOW, message: 'b' });
+  await page.run(5 * 1000);
+  checkEq('scrolled up: it stays', box.scrollTop, 100);
+  box.scrollTop = 800;
+  logs.push({ timestamp: NOW + 1, message: 'c' });
+  await page.run(5 * 1000);
+  checkEq('at the end: it follows', box.scrollTop, 1000);
+  const first = box.children[0];
+  await page.run(5 * 1000);
+  check('nothing new: not drawn again', box.children[0] === first);
+  page.close();
+});
+
+test('serial monitor: the answer of a client shows by itself', async () => {
+  let answered = false;
+  const page = await openPage('SERIAL_MONITOR_HTML', '/serial-monitor', {
+    'GET /api/serial-logs': (r) => (r.query.get('source') === 'server' ? { logs: [], meta: {} }
+      : { logs: answered ? [{ timestamp: NOW, message: 'from the client' }] : [], meta: { awaitingLogs: !answered } }),
+  });
+  await page.choose('#clientSelect', NORTH);
+  await page.click('#pinClientBtn');
+  await page.click('[data-action="request"]');
+  checkEq('asked', page.sent('POST', '/api/serial-request').map((r) => r.body), [{ client: NORTH }]);
+  await page.run(5 * MINUTE * 1000);
+  checkHas('waiting', page.$('[data-role="status"]').textContent, 'awaiting client response');
+  answered = true;
+  await page.run(31 * 1000);
+  checkHas('it is there', page.$('.client-panel .log-container').textContent, 'from the client');
+  checkHas('and the wait is over', page.$('[data-role="status"]').textContent, 'ready');
+  const looks = page.requests.filter((r) => r.path === '/api/serial-logs' && r.query.get('source') === 'client').length;
+  await page.run(5 * MINUTE * 1000);
+  checkEq('no more looks', page.requests.filter((r) => r.path === '/api/serial-logs' && r.query.get('source') === 'client').length, looks);
+  page.close();
+});
+
+// ---------------------------------------------------------------------------
+
+(async () => {
+  for (const { name, run } of tests) {
+    current = name;
+    try {
+      await run();
+    } catch (e) {
+      check('runs to its end', false, (e && e.stack) || e);
+    }
+  }
+  console.log('server_pages: ' + tests.length + ' tests, ' + checks + ' checks, ' + failures + ' failed');
+  process.exit(failures ? 1 : 0);
+})();

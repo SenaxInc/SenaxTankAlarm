@@ -97,13 +97,13 @@ Only one login is valid at a time. When you log in on a second computer, the fir
 | Section | What it does |
 |---------|--------------|
 | **Server Configuration** | The Server's name and the Client fleet's name, used in emails and on the pages |
-| **Blues Notehub** | The **Product UID**. The field *GitHub Route Alias* is for the check for new releases, which does not work in v2.3.1: leave it empty |
+| **Blues Notehub** | The **Product UID**. The field *GitHub Route Alias* is for the check for new releases on GitHub, which does not work yet: leave it empty |
 | **Server Event SMS Recipients** | Who gets a text when the *Server* has a problem: power back after an outage, a Client that went silent, an update that failed. If the list is empty, these texts go to everyone who gets alarm texts |
 | **Send Test SMS / Send Test Email** | Sends one to the recipients, to check the routes |
 | **Security** | Change the PIN |
 | **FTP Backup & Restore** | See [Backup](#8-backup) |
 | **Viewer Device** | Sends a summary to a Viewer every 6 hours, and sets the Viewer's address on its own network |
-| **Update Policy** | Only **Alert for DFU update available** has an effect in the released firmware. The Server is updated over USB: [Firmware Update Guide](FIRMWARE_UPDATE_GUIDE.md) |
+| **Update Policy** | **Alert for DFU update available**: a banner on the dashboard when a newer version for the Server waits in Notehub. The policies that install an update have no effect in the released firmware, because the Server is updated over USB: [Firmware Update Guide](FIRMWARE_UPDATE_GUIDE.md). **Alert when connected clients report outdated firmware**: the banner also counts the Clients with an older firmware than the Server's. (Up to v2.3.1 that alert never comes.) |
 | **Tools & System Info** | Version, supply voltage, Server time, the Notecard's state, **Pause Server**, and links to the **Serial Monitor** and the **Transmission Log** |
 
 Press **Save Settings** at the end. The FTP section has its own **Save FTP Settings** button.

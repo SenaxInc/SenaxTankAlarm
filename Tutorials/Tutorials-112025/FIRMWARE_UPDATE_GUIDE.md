@@ -16,7 +16,7 @@ Every release is on the [releases page](https://github.com/SenaxInc/SenaxTankAla
 
 A Client must be prepared **once over USB** before it can take updates over the air: see the [Client MCUboot Provisioning Guide](CLIENT_MCUBOOT_PROVISIONING_GUIDE.md).
 
-> ⚠️ **The Server and the Viewer cannot install an update from Notehub or from GitHub.** Their released firmware is built without the MCUboot part. The Settings page still offers **Install Update** and update policies such as "Update from DFU automatically": in a released build they install nothing, and an update that was waiting in the device's Notecard is discarded. Only the policy "Alert for DFU update available" does something, which is to tell you that one is waiting. Update these two over USB.
+> ⚠️ **The Server and the Viewer cannot install an update from Notehub or from GitHub.** Their released firmware is built without the MCUboot part. Update these two over USB. The Server can tell you that a newer version waits for it in Notehub: **Server Settings → Update Policy → Alert for DFU update available**. (Up to v2.3.1 the settings page still offers **Install Update** and policies such as "Update from DFU automatically". They install nothing, and an update that was waiting in the device's Notecard is discarded.)
 
 > ⚠️ **Never apply a Server or Viewer file to a device in Notehub, and never apply a Client file to the Server.** Pick the device by hand each time.
 

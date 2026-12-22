@@ -71,6 +71,7 @@ Most C++ suites test headers with no Arduino or mbed dependencies: the code unde
 | `notecard_sync` | How often a solar client's Notecard checks in, by power state |
 | `optaview` | The bench tool OptaView, against a simulated solar charger. `make browser-test` uses its page in Chromium |
 | `panel_badge`, `panel_client`, `panel_day`, `panel_label`, `panel_server` | The watch on the solar panel: the badge on the site page, the client's part, the shared rules (`TankAlarm_PanelDay.h`), the panel's label on the configuration page, the server's part |
+| `server_pages` | The server's web pages as a person uses them: what they show, send and save when a button is pressed, a request fails or time passes; and what the server answers the Contacts, Server Settings and Serial Monitor pages |
 | `solar_state` | The client's saved solar state and the sunset report |
 | `stored_file` | A stored file that is there but cannot be read is never written over, and only a flash without a file system is formatted (`TankAlarm_StoredFile.h`) |
 | `tools` | `lift_from_sketch.py`, which the other suites use to copy code out of the sketches |

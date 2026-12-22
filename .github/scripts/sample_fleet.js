@@ -119,8 +119,8 @@ function answersAt(now) {
     return { sensors, alarms, voltage,
              settings: { hotTierDays: 90, warmTierMonths: 24, ftpArchiveEnabled: true, lastFtpSync: now - 12 * DAY,
                          lastPrune: now - 9 * HOUR, totalPruned: 0 },
-             dataInfo: { source: 'hot', hotTierSnapshots: 270, ftpConfigured: true, warmTierAvailable: true,
-                         coldTierAvailable: true, maxRangeWithoutFtp: 820, maxRangeLabel: 'All data' } };
+             dataInfo: { source: 'hot', hotTierSnapshots: true, ftpConfigured: true, warmTierAvailable: true,
+                         coldTierAvailable: true, readingsPerSensor: 90 } };
   }
 
   function contacts() {
@@ -138,7 +138,7 @@ function answersAt(now) {
       dailySchedule: { hour: 6, minute: 0, tzOffsetMinutes: -360, dst: true },
       sites: ['North Lease', 'South Lease', 'Pump Station'],
       alarms: SENSORS.filter((s) => s.k !== 2 || s.c === NORTH).map((s) => (
-        { id: s.c + '_' + s.k, site: s.s, label: s.n, type: s.at || 'high' })),
+        { id: s.c + '_' + s.k, site: s.s, label: s.n, type: s.k === 2 ? 'high' : 'high/low' })),
     };
   }
 
@@ -150,7 +150,8 @@ function answersAt(now) {
     return {
       calibrations: [{ clientUid: NORTH, sensorIndex: 1, learnedSlope: 15.14, learnedOffset: -55.7, learnedTempCoef: 0,
                        hasLearnedCalibration: true, hasTempCompensation: false, entryCount: 4, tempEntryCount: 4,
-                       rSquared: 0.9996, lastCalibrationEpoch: at[3], configuredSlope: 15.63, configuredSpecificGravity: 0.83,
+                       rSquared: 0.9996, lastCalibrationEpoch: at[3], configuredSlope: 15.63,
+                       configuredSpecificGravity: 0.83,
                        minSensorMa: mA[0], maxSensorMa: mA[3], minLevelInches: level[0], maxLevelInches: level[3] }],
       logs: at.map((t, i) => ({ clientUid: NORTH, sensorIndex: 1, timestamp: t, sensorReading: mA[i],
                                 verifiedLevelInches: level[i], temperatureF: temp[i], notes: i ? '' : 'Stick gauge' })),
@@ -221,10 +222,12 @@ function answersAt(now) {
   function dfuStatus() {
     return { currentVersion: '2.3.1', buildDate: 'Jun 01 2026', buildTime: '09:30:00', updateAvailable: false,
              availableVersion: '', availableLength: 0, dfuMode: 'idle', dfuInProgress: false, dfuError: '',
-             updatePolicy: 1, githubAssetAvailable: false, githubDirectReady: false, selectedTarget: 'server',
-             selectedTargetLabel: 'Server', selectedTargetChecked: false, selectedTargetUpdateAvailable: false,
-             selectedTargetAssetAvailable: false, selectedTargetAvailableVersion: '', selectedTargetAssetNaming: '',
-             selectedTargetDirectReady: false, selectedTargetCanFallbackToNotehub: true, selectedTargetStatusText: '',
+             canInstall: false, updatePolicy: 1, githubAssetAvailable: false, githubDirectReady: false,
+             selectedTarget: 'server', selectedTargetLabel: 'TankAlarm Server', selectedTargetChecked: false,
+             selectedTargetUpdateAvailable: false, selectedTargetAssetAvailable: false,
+             selectedTargetAvailableVersion: '', selectedTargetAssetNaming: '', selectedTargetDirectReady: false,
+             selectedTargetCanFallbackToNotehub: false,
+             selectedTargetStatusText: 'This server runs v2.3.1. Press Check for Update to look for a newer version',
              selectedTargetInstallEnabled: false, selectedTargetError: '', voltage: 5.02, notecardVoltage: 5.02,
              inputVoltage: 0, voltageEpoch: now - 10 * MINUTE, serverTime: now };
   }
@@ -257,7 +260,8 @@ function answersAt(now) {
     '/api/dfu/status': dfuStatus,
     '/api/email-format': emailFormat,
     '/api/github/update': () => ({ available: false, latestVersion: '2.3.1', currentVersion: '2.3.1', releaseUrl: '',
-                                   outdatedClientCount: 0, outdatedViewerCount: 0, dfuUpdateAvailable: false }),
+                                   outdatedClientCount: 0, outdatedViewerCount: 0, dfuUpdateAvailable: false,
+                                   dfuVersion: '' }),
   };
 
   const VIEWER_READS = {
@@ -289,7 +293,10 @@ function answersAt(now) {
     '/api/ftp-restore': () => ({ success: true, message: 'Sample page: nothing was fetched' }),
     '/api/ftp-test': () => ({ ok: true, message: 'Sample page: nothing was sent', steps: [] }),
     '/api/ftp-discover-fingerprint': () => ({ ok: false, error: 'Sample page: there is no FTPS server' }),
-    '/api/dfu/check': dfuStatus,
+    '/api/dfu/check': () => ({
+      ...dfuStatus(), selectedTargetChecked: true,
+      selectedTargetStatusText: 'No newer version in Notehub or on GitHub. This server runs v2.3.1',
+    }),
     '/api/dfu/enable': () => ({ success: true, message: 'Sample page: nothing is installed' }),
   };
 
