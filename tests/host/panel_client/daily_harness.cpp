@@ -2889,7 +2889,8 @@ static void testLargestFirstPartFits() {
 // The charger's other registers in the report (solar.chg, TankAlarm_ChargerWatch.h): what the watch
 // has when the report is made. The day's part of it, the faults, the amp hours, the best sweep and
 // the temperatures, begins anew once the report's first part, which has it, is safe with the Notecard
-// or in the note buffer, and with no other report; of a link that is down that part alone is told.
+// or in the note buffer, and with no other report; of a link that is down, or a library that did not
+// come up again, that part alone is told.
 static std::string chargerIn(const std::string &json) {
   const size_t at = json.find("\"chg\":{");
   return at == std::string::npos ? "" : json.substr(at, json.find('}', at) + 1 - at);
@@ -2956,28 +2957,32 @@ static void testChargerInTheReport() {
   sendDailyReport();
   CHECK_TEXT(gNotes.size() == 1 ? chargerIn(gNotes[0].json) : "", ofNow);
 
-  // The link goes down in the day: what the day brought before that is told, and nothing of now. The
-  // fault that was seen has a mark that there may be others ("fltp").
-  r.live.load = SS_LOAD_FAULT_OVERCURRENT;
-  r.pmax = 3660;
-  r.chargeTenths += 9;
-  chargerPoll(kSunB, 0.07f, r, 182 * kMin);
-  gSolarManager._data.communicationOk = false;
-  gNotes.clear();
-  sendDailyReport();
-  CHECK_TEXT(gNotes.size() == 1 ? chargerIn(gNotes[0].json) : "",
-             "\"chg\":{\"flt\":[0,2,0],\"fltp\":1,\"ai\":9,\"aih\":1,\"ao\":0,\"aoh\":1,\"pm\":55.3,\"vmp\":17.5,\"voc\":21.4,"
-             "\"ta\":[19,19],\"th\":31}");
-  CHECK(gNotes.size() == 1 && gNotes[0].json.find("\"commOk\":0") != std::string::npos);
-  // ... and a day on which it never came up has none. The block has its time all the same, once the
-  // client knows it.
-  for (double now : {gNow, 0.0}) {
-    gNow = now;
+  // The link goes down in the day, or the library does not come up again after new settings: what the
+  // day brought before that is told, and nothing of now. The fault that was seen has a mark that there
+  // may be others ("fltp").
+  for (int way = 0; way < 2; ++way) {
+    r.live.load = SS_LOAD_FAULT_OVERCURRENT;
+    r.pmax = way == 0 ? 3660 : 3661;  // another sweep than the last one
+    r.chargeTenths += 9;
+    chargerPoll(kSunB, 0.07f, r, (182 + 60 * way) * kMin);
+    gSolarManager._data.communicationOk = way == 1;
+    gSolarManager._initialized = way == 0;
     gNotes.clear();
     sendDailyReport();
-    CHECK(gNotes.size() == 1 && gNotes[0].json.find("\"chg\"") == std::string::npos);
-    CHECK(gNotes.size() == 1 && (gNotes[0].json.find("\"at\":1796400030}") != std::string::npos) == (now > 0.0));
-    CHECK(gNotes.size() == 1 && (gNotes[0].json.find("\"at\":") != std::string::npos) == (now > 0.0));
+    CHECK_TEXT(gNotes.size() == 1 ? chargerIn(gNotes[0].json) : "",
+               "\"chg\":{\"flt\":[0,2,0],\"fltp\":1,\"ai\":9,\"aih\":1,\"ao\":0,\"aoh\":1,\"pm\":55.3,\"vmp\":17.5,\"voc\":21.4,"
+               "\"ta\":[19,19],\"th\":31}");
+    CHECK(gNotes.size() == 1 && gNotes[0].json.find(way == 0 ? "\"commOk\":0,\"scInit\":1," : "\"commOk\":0,\"scInit\":0,") != std::string::npos);
+    // ... and a day on which it never came up has none. The block has its time all the same, once the
+    // client knows it.
+    for (double now : {0.0, gNow}) {
+      gNow = now;
+      gNotes.clear();
+      sendDailyReport();
+      CHECK(gNotes.size() == 1 && gNotes[0].json.find("\"chg\"") == std::string::npos);
+      CHECK(gNotes.size() == 1 && (gNotes[0].json.find("\"at\":1796400030}") != std::string::npos) == (now > 0.0));
+      CHECK(gNotes.size() == 1 && (gNotes[0].json.find("\"at\":") != std::string::npos) == (now > 0.0));
+    }
   }
 
   // A report of two parts, the first of which has the charger. Where that one is lost, the day goes

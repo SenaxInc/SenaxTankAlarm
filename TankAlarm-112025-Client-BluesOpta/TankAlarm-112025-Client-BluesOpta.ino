@@ -8029,6 +8029,9 @@ static bool appendSolarDataToDaily(JsonDocument &doc) {
     JsonObject solarFail = doc["solar"].to<JsonObject>();
     solarFail["commOk"] = 0;
     solarFail["scInit"] = 0;
+    // What the charger's other registers brought today, before the library failed to come up again:
+    // it is started anew for new settings, and after a firmware update that was not taken.
+    gChargerWatch.writeDay(solarFail, false);
     return true;
   }
   
