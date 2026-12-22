@@ -343,8 +343,8 @@ CLIENT                      BLUES NOTEHUB              SERVER
 ### Advanced Features
 - **Relay Control:** [TankAlarm-112025-Client-BluesOpta/RELAY_CONTROL.md](TankAlarm-112025-Client-BluesOpta/RELAY_CONTROL.md)
 - **Unload Tracking:** [TankAlarm-112025-Client-BluesOpta/UNLOAD_TRACKING.md](TankAlarm-112025-Client-BluesOpta/UNLOAD_TRACKING.md)
-- **Device-to-Device API:** [TankAlarm-112025-Client-BluesOpta/DEVICE_TO_DEVICE_API.md](TankAlarm-112025-Client-BluesOpta/DEVICE_TO_DEVICE_API.md)
-- **Migration Guide:** [TankAlarm-112025-Client-BluesOpta/MIGRATION_GUIDE.md](TankAlarm-112025-Client-BluesOpta/MIGRATION_GUIDE.md)
+- **Messages between the devices, with all fields:** [Tutorials/Tutorials-112025/FIRMWARE_COMMUNICATION_GUIDE.md](Tutorials/Tutorials-112025/FIRMWARE_COMMUNICATION_GUIDE.md)
+- **Moving from an older version:** [TankAlarm-112025-Client-BluesOpta/MIGRATION_GUIDE.md](TankAlarm-112025-Client-BluesOpta/MIGRATION_GUIDE.md)
 
 ### Tools
 - **OptaView** (SunSaver MPPT register viewer, runs on an Opta): [OptaView/README.md](OptaView/README.md)
