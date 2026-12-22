@@ -82,5 +82,5 @@ and `BUILD_DIR=` another build folder, to run the suite on another branch's code
 
 Not covered: the page in a real browser and what Chart.js draws; the rest of `sendHistoryJson()`
 (the readings, the 24 hour change, the alarms and voltages); float switches, which the page still
-shows as a level; and the page's other wording ("Tanks" in a site's count, `tank_history.csv`),
-which is as it was.
+shows as a level; and the name of the exported file, which is `tank_history.csv` for every kind of
+sensor.

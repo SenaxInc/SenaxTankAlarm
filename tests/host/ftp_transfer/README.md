@@ -176,7 +176,7 @@ to run the suite on another branch's code.
 Not covered: a real FTP server, a real network and an Opta (the suite shows what the sketch asks
 for and how it takes each answer, not how a given server answers). The FTPS library itself: its
 stand-in keeps the rule the library gives, which library 0.3.0 breaks in places (a reply that
-comes late is read by the next command). `loadArchivedMonth()`, the handlers of the web pages and
-`loop()` are not lifted, as they need much of the sketch around them; they call the functions
-tested here. The 65 s wait between the files of an FTPS backup is unchanged and only passes on the
-test's clock.
+comes late is read by the next command) and 0.4.0 keeps. `loadArchivedMonth()`, the handlers of the
+web pages and `loop()` are not lifted, as they need much of the sketch around them; they call the
+functions tested here. The 65 s wait between the files of an FTPS backup only passes on the test's
+clock.

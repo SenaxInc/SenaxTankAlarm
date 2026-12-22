@@ -34,7 +34,10 @@ This suite tests the code that now does it:
   what the client says of it. `/api/clients`
   gives the time as an integer (`addEpochSeconds()`): ArduinoJson would write a whole time that a
   float holds exactly, one in 128, with 7 digits. A new config goes to the cache file in one save,
-  with its version, pending flag and time: its payload is not saved alone before them.
+  with its version, pending flag and time: its payload is not saved alone before them. It is kept
+  and sent whole or not at all: each request for memory is refused in turn, once alone and once
+  with all that follow, and the config before it then stays as it was. (A client takes a sensor
+  that is missing from its config for one that was removed.)
 - **Both**: the server's notes, as the Notecard writes them, go into the client's inbox: two configs
   sent within one second are both applied, in order, and the first one delivered again late is set
   aside, and its ACK does not touch the server's record of the newer one. The config a client holds

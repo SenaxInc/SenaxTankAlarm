@@ -833,9 +833,9 @@ static HostEthernet Ethernet;
 // library promises of each call: true, or false with lastError(), and a call that fails has
 // either closed the session (an error that ftpsIsSessionDead() knows) or left it open with every
 // reply read. A reply that does not come in 15 s closes the session. Each call on a closed
-// session fails at once with ConnectionFailed. (Library 0.3.0 breaks that rule in places, which
-// its pull request 3 mends: the sketch cannot make up for a library that reads a late reply as
-// the next command's.)
+// session fails at once with ConnectionFailed. (Library 0.3.0 breaks that rule in places, 0.4.0
+// keeps it: the sketch cannot make up for a library that reads a late reply as the next
+// command's.)
 enum class FtpsTrustMode : uint8_t { Fingerprint = 0, ImportedCert = 1 };
 struct FtpsServerConfig {
   const char *host = nullptr;

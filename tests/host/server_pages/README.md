@@ -49,8 +49,12 @@ sketch's own text, copied by name into the build folder with `../tools/lift_from
   take the same settings by the same rules. All of a request is taken or nothing: a text that is too
   long or an address that is none is refused with the reason, and the settings in use stay as they
   were. What a request leaves out stays too. The answer says when the settings are in use and could
-  not be saved. Up to v2.3.1 a text was cut to its place, the settings before a refused one were
-  already in use, and `/api/config` said OK before anything was saved.
+  not be saved. The switch for the monthly archive has a file of its own: one that was not saved is
+  told as well, and is saved again by every later request until that has worked. Up to v2.3.1 a text
+  was cut to its place, the settings before a refused one were already in use, and `/api/config`
+  said OK before anything was saved.
+- **The first login** (`handleLoginPost()`): the PIN that is typed first on a new server becomes its
+  PIN. Where the save fails, `loop()` tries again: after a restart anybody could set another.
 - **Phone numbers** (`samePhoneNumber()`): `(555) 010-0001` and `+1 555 010 0001` are one phone. It
   gets one text, and an opt-out counts for both ways of writing.
 - **Serial Monitor** (`handleSerialLogsGet()`, `handleSerialLogsDownload()`,
