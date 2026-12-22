@@ -1911,6 +1911,7 @@ static inline uint32_t fnv1a32(const char *data, size_t len) {
 // Last-saved hashes for hash-gated writers. 0 means "no prior save", and also that the
 // last save failed: the file may hold its text or the one before.
 static uint32_t gHotTierLastHash = 0;
+static uint32_t gHistorySettingsLastHash = 0;  // see saveHistorySettings()
 
 // The file of panel days (PANEL_DAYS_PATH) holds something that changed since its last write
 // that worked. See savePanelDaysIfDirty().
@@ -3648,6 +3649,7 @@ static float convertMaToLevelWithTemp(const char *clientUid, uint8_t sensorIndex
 static float resolveLevel(const char *clientUid, uint8_t sensorIndex, const char *sensorType, JsonObjectConst src);
 static ClientMetadata *findClientMetadata(const char *clientUid);
 static ClientMetadata *findOrCreateClientMetadata(const char *clientUid);
+static void takeLaterClientMetadata(ClientMetadata &meta, const ClientMetadata &backup);
 static const char *panelSiteName(const char *clientUid);
 static panelday::Settings panelSettingsFor(const char *clientUid, const panelday::ClientPanel &held);
 static int panelOffsetMinutes();
@@ -7124,18 +7126,22 @@ static bool ftpEnterPassive(FtpSession &session, IPAddress &dataHost, uint16_t &
   return true;
 }
 
-// Return the per-server remote base directory.
-// Replaces ':' with '_' in the server UID so the path is valid on both Windows
-// FTP servers (where ':' is reserved) and Linux.
+// A device's UID as a part of a name on the FTP server: '_' for ':', which a Windows server
+// takes in no name.
+static void ftpSafeUid(const char *uid, char *out, size_t outLen) {
+  strlcpy(out, uid, outLen);
+  for (char *p = out; *p; ++p) {
+    if (*p == ':') *p = '_';
+  }
+}
+
+// Return the per-server remote base directory (its UID as ftpSafeUid() writes it).
 static void buildRemoteBaseDir(char *out, size_t outLen) {
   const char *base = (strlen(gConfig.ftpPath) > 0) ? gConfig.ftpPath : FTP_PATH_DEFAULT;
   const char *uid = (strlen(gServerUid) > 0) ? gServerUid : "server";
   bool baseHasSlash = base[strlen(base) - 1] == '/';
   char safeUid[64];
-  strlcpy(safeUid, uid, sizeof(safeUid));
-  for (char *p = safeUid; *p; ++p) {
-    if (*p == ':') *p = '_';
-  }
+  ftpSafeUid(uid, safeUid, sizeof(safeUid));
   snprintf(out, outLen, "%s%s%s", base, baseHasSlash ? "" : "/", safeUid);
 }
 
@@ -7148,6 +7154,25 @@ static void buildRemotePath(char *out, size_t outLen, const char *fileName) {
   if (outLen > 0 && (n < 0 || (size_t)n >= outLen)) {
     out[0] = '\0';
   }
+}
+
+// The name of a client's configuration in the backup, "clients/dev_860322068012345.json", and its
+// path on the server. Firmware up to v2.3.1 wrote the UID as it is (`oldForm`): a Windows server
+// refused those files for their ':'. A UID that is too long for a name gets no path, which every
+// transfer refuses: cut to fit it would be another file's name.
+static void clientConfigRemotePath(const char *uid, bool oldForm, char *fileName, size_t fileNameLen,
+                                   char *remotePath, size_t remotePathLen) {
+  const int n = snprintf(fileName, fileNameLen, "clients/%s.json", uid);
+  if (n < 0 || (size_t)n >= fileNameLen) {
+    remotePath[0] = '\0';
+    return;
+  }
+  if (!oldForm) {
+    char asGiven[96];
+    strlcpy(asGiven, fileName, sizeof(asGiven));
+    ftpSafeUid(asGiven, fileName, fileNameLen);
+  }
+  buildRemotePath(remotePath, remotePathLen, fileName);
 }
 
 // Plain-FTP MKD. Returns true on 257 (created). 550 typically means
@@ -8791,12 +8816,7 @@ static bool ftpBackupClientConfigs(FtpSession &session, bool useFtps, char *erro
 
     char remotePath[192];
     char fileName[96];
-    const int nameLen = snprintf(fileName, sizeof(fileName), "clients/%s.json", snap.uid);
-    if (nameLen > 0 && (size_t)nameLen < sizeof(fileName)) {
-      buildRemotePath(remotePath, sizeof(remotePath), fileName);
-    } else {
-      remotePath[0] = '\0';  // a name that does not fit is no name: the upload refuses it, and it is counted
-    }
+    clientConfigRemotePath(snap.uid, false, fileName, sizeof(fileName), remotePath, sizeof(remotePath));
 
     serviceTransferWatchdog();
     char fileErr[128];
@@ -8901,23 +8921,27 @@ static bool ftpRestoreClientConfigs(FtpSession &session, bool useFtps, char *err
         bool have = false;
         char remotePath[192];
         char fileName[96];
-        // A line with more than a file's name holds (a list that is damaged, or not this
-        // server's) names no file: cut to fit it would be another file's name. No path, then,
-        // which ftpDownloadFile() refuses.
-        const int nameLen = snprintf(fileName, sizeof(fileName), "clients/%s.json", uid);
-        if (nameLen > 0 && (size_t)nameLen < sizeof(fileName)) {
-          buildRemotePath(remotePath, sizeof(remotePath), fileName);
-        } else {
-          remotePath[0] = '\0';
-        }
+        // (A line with more than a file's name holds, of a list that is damaged or not this
+        // server's, names no file.)
+        clientConfigRemotePath(uid, false, fileName, sizeof(fileName), remotePath, sizeof(remotePath));
         
         // The shared transfer buffer (the files of the restore are done with it): no 4 KB on
         // the stack, and a config of any length that a cache line takes arrives whole.
         char *cfg = gFtpFileBuffer;
         size_t cfgLen = 0;
         serviceTransferWatchdog();
-        if (ftpDownloadFile(session, useFtps, remotePath, cfg, sizeof(gFtpFileBuffer), cfgLen, error, errorSize) ==
-            FTP_DOWNLOAD_OK) {
+        int got = ftpDownloadFile(session, useFtps, remotePath, cfg, sizeof(gFtpFileBuffer), cfgLen, error, errorSize);
+        size_t held = 0;
+        if (got == FTP_DOWNLOAD_NONE && remotePath[0] != '\0' && strchr(uid, ':') != nullptr &&
+            ftpRemoteSize(session, useFtps, remotePath, held) == FTP_SIZE_UNKNOWN) {
+          // No such file: the backup may be one of firmware up to v2.3.1, which named it otherwise.
+          // (Not when the server tells the file's size. It is there then and did not come this
+          // time, and a file under the old name beside it is an older configuration.)
+          clientConfigRemotePath(uid, true, fileName, sizeof(fileName), remotePath, sizeof(remotePath));
+          serviceTransferWatchdog();
+          got = ftpDownloadFile(session, useFtps, remotePath, cfg, sizeof(gFtpFileBuffer), cfgLen, error, errorSize);
+        }
+        if (got == FTP_DOWNLOAD_OK) {
             // Trim cfg: the blanks and line ends at its two ends. By the length that came and
             // not up to a 0: a 0 byte in the file is a part of what the server holds.
             size_t cFrom = 0;
@@ -9443,6 +9467,178 @@ static void runFtpAutoBackupIfDue() {
   }
 }
 
+// What memory holds of a file that a restore has written over. The next save writes memory's copy
+// back, so a copy that does not take up the file undoes the restore: the contacts and the history
+// settings of before came back that way, and a server on a new board wrote the first client it
+// heard over the sensors and the client data of all of them. performFtpRestoreDetailed() calls
+// these for the files that came. (Its callers read the configurations, the calibrations and the
+// panel estimates again.)
+//
+// The contacts: the backup's, from their next use on. One thing stays of those before: whoever has
+// opted out since the backup was made (`optOuts`, with the two lists of a contacts document).
+static void takeUpRestoredContacts(const JsonDocument &optOuts) {
+  gContactsCacheValid = false;
+  gContactsCache = String();
+  JsonDocument contacts;
+  if (readContactsConfig(contacts) != TANKALARM_STORED_READ) {
+    return;
+  }
+  bool changed = false;
+  for (JsonVariantConst v : optOuts["smsOptOut"].as<JsonArrayConst>()) {
+    const char *phone = v.as<const char *>();
+    if (phone && phone[0] != '\0' && editSmsOptOutList(contacts, phone, true)) {
+      changed = true;
+    }
+  }
+  for (JsonVariantConst v : optOuts["emailOptOut"].as<JsonArrayConst>()) {
+    const char *email = v.as<const char *>();
+    if (email && email[0] != '\0' && editEmailOptOutList(contacts, email, true)) {
+      changed = true;
+    }
+  }
+  if (changed) {
+    storeContactsConfig(contacts);
+  }
+}
+
+// The history settings: the backup's, with the later time of each thing that is done once. The
+// last archive is one: set back, last month would be archived again from what the server still
+// holds of it, over the file on the FTP server (archiveMonthToFtp()).
+static void takeUpRestoredHistorySettings() {
+  const HistorySettings held = gHistorySettings;
+  const uint32_t heldRollup = gLastDailyRollupDate;
+  gHistorySettingsLastHash = 0;  // the file no longer holds the text that was saved last
+  loadHistorySettings();
+  if (gStored[STORE_HISTORY_SETTINGS] != TANKALARM_STORED_READ) {
+    return;
+  }
+  bool kept = false;  // something of memory's: the file does not have it
+  if (held.lastFtpSyncEpoch > gHistorySettings.lastFtpSyncEpoch) {
+    gHistorySettings.lastFtpSyncEpoch = held.lastFtpSyncEpoch;
+    kept = true;
+  }
+  if (held.lastPruneEpoch > gHistorySettings.lastPruneEpoch) {
+    gHistorySettings.lastPruneEpoch = held.lastPruneEpoch;
+    gHistorySettings.totalRecordsPruned = held.totalRecordsPruned;
+    kept = true;
+  }
+  if (heldRollup > gLastDailyRollupDate) {
+    gLastDailyRollupDate = heldRollup;
+    kept = true;
+  }
+  if (kept) {
+    saveHistorySettings();
+  }
+}
+
+// The sensors: one record for each that the backup or memory knows. Of one that both know, the
+// record with the later report stays, which is memory's as a rule, and the earlier time of the two
+// at which it was first seen. Where they are more than the registry holds, room is made as it is
+// for a new sensor (upsertSensorRecord()). loop() saves what this makes.
+static void mergeRestoredRegistry() {
+  const uint8_t heldCount = gSensorRecordCount;
+  SensorRecord *held = nullptr;
+  if (heldCount > 0) {
+    held = (SensorRecord *)malloc((size_t)heldCount * sizeof(SensorRecord));
+    if (!held) {
+      Serial.println(F("FTP restore: no memory to take up the sensors of the backup"));
+      return;
+    }
+    memcpy(held, gSensorRecords, (size_t)heldCount * sizeof(SensorRecord));
+  }
+  loadSensorRegistry();
+  for (uint8_t i = 0; i < heldCount; ++i) {
+    SensorRecord *rec = findSensorByHash(held[i].clientUid, held[i].sensorIndex);
+    double firstSeen = 0.0;
+    if (rec) {
+      if (rec->lastUpdateEpoch > held[i].lastUpdateEpoch) {
+        continue;
+      }
+      firstSeen = rec->firstSeenEpoch;
+    } else {
+      rec = upsertSensorRecord(held[i].clientUid, held[i].sensorIndex);
+      if (!rec) {
+        continue;
+      }
+    }
+    memcpy(rec, &held[i], sizeof(SensorRecord));
+    if (firstSeen > 0.0 && (rec->firstSeenEpoch <= 0.0 || firstSeen < rec->firstSeenEpoch)) {
+      rec->firstSeenEpoch = firstSeen;
+    }
+  }
+  free(held);
+  gSensorRegistryDirty = true;
+}
+
+// Into a client's entry, what the backup's entry for it has that is later, or that the entry lacks.
+static void takeLaterClientMetadata(ClientMetadata &meta, const ClientMetadata &backup) {
+  if (backup.vinVoltageEpoch > meta.vinVoltageEpoch) {
+    meta.vinVoltage = backup.vinVoltage;
+    meta.vinVoltageEpoch = backup.vinVoltageEpoch;
+  }
+  if (backup.locationEpoch > meta.locationEpoch) {
+    meta.latitude = backup.latitude;
+    meta.longitude = backup.longitude;
+    meta.locationEpoch = backup.locationEpoch;
+    strlcpy(meta.nwsGridOffice, backup.nwsGridOffice, sizeof(meta.nwsGridOffice));
+    meta.nwsGridX = backup.nwsGridX;
+    meta.nwsGridY = backup.nwsGridY;
+    meta.nwsGridValid = backup.nwsGridValid;
+  }
+  if (meta.firmwareVersion[0] == '\0') {
+    strlcpy(meta.firmwareVersion, backup.firmwareVersion, sizeof(meta.firmwareVersion));
+  }
+  if (backup.otaStateEpoch > meta.otaStateEpoch) {
+    strlcpy(meta.expectedFirmwareVersion, backup.expectedFirmwareVersion, sizeof(meta.expectedFirmwareVersion));
+    strlcpy(meta.otaState, backup.otaState, sizeof(meta.otaState));
+    strlcpy(meta.otaDetail, backup.otaDetail, sizeof(meta.otaDetail));
+    meta.otaStateEpoch = backup.otaStateEpoch;
+    meta.otaAttempts = backup.otaAttempts;
+  }
+  if (backup.signalEpoch > meta.signalEpoch) {
+    meta.signalBars = backup.signalBars;
+    meta.signalRssi = backup.signalRssi;
+    meta.signalRsrp = backup.signalRsrp;
+    meta.signalRsrq = backup.signalRsrq;
+    strlcpy(meta.signalRat, backup.signalRat, sizeof(meta.signalRat));
+    meta.signalEpoch = backup.signalEpoch;
+  }
+  if (backup.lastSystemAlarmEpoch > meta.lastSystemAlarmEpoch) {
+    strlcpy(meta.lastSystemAlarmType, backup.lastSystemAlarmType, sizeof(meta.lastSystemAlarmType));
+    meta.lastSystemAlarmEpoch = backup.lastSystemAlarmEpoch;
+  }
+}
+
+// What is known of the clients: as the sensors, one entry for each that the backup or memory knows.
+// Memory's entry stays, with what lives in memory alone, and takes what the backup has later.
+static void mergeRestoredClientMetadata() {
+  const uint8_t heldCount = gClientMetadataCount;
+  ClientMetadata *held = nullptr;
+  if (heldCount > 0) {
+    held = (ClientMetadata *)malloc((size_t)heldCount * sizeof(ClientMetadata));
+    if (!held) {
+      Serial.println(F("FTP restore: no memory to take up the client data of the backup"));
+      return;
+    }
+    memcpy(held, gClientMetadata, (size_t)heldCount * sizeof(ClientMetadata));
+  }
+  loadClientMetadataCache();
+  for (uint8_t i = 0; i < heldCount; ++i) {
+    ClientMetadata *meta = findClientMetadata(held[i].clientUid);
+    if (meta) {
+      takeLaterClientMetadata(held[i], *meta);
+    } else {
+      meta = findOrCreateClientMetadata(held[i].clientUid);
+      if (!meta) {
+        continue;
+      }
+    }
+    memcpy(meta, &held[i], sizeof(ClientMetadata));
+  }
+  free(held);
+  gClientMetadataDirty = true;
+}
+
 // FTP restore with detailed result reporting
 // 
 // SECURITY WARNING: If FTPS is disabled, this function transmits sensitive
@@ -9476,6 +9672,13 @@ static FtpResult performFtpRestoreDetailed() {
     strlcpy(result.errorMessage, err, sizeof(result.errorMessage));
     return result;
   }
+
+  // The files written that memory has a copy of, and the opt-outs of the contacts written over
+  bool contactsRestored = false;
+  bool registryRestored = false;
+  bool metadataRestored = false;
+  bool historySettingsRestored = false;
+  JsonDocument optOuts;
 
   for (size_t i = 0; i < sizeof(kBackupFiles) / sizeof(kBackupFiles[0]); ++i) {
     serviceTransferWatchdog();
@@ -9511,11 +9714,28 @@ static FtpResult performFtpRestoreDetailed() {
       continue;
     }
 
+    const bool isContacts = strcmp(entry.localPath, CONTACTS_CONFIG_PATH) == 0;
+    if (isContacts) {
+      JsonDocument before;
+      if (readContactsConfig(before) == TANKALARM_STORED_READ) {
+        optOuts["smsOptOut"] = before["smsOptOut"];
+        optOuts["emailOptOut"] = before["emailOptOut"];
+      }
+    }
+
     if (writeBufferToFile(entry.localPath, (const uint8_t *)contents, len)) {
       result.filesProcessed++;
       Serial.print(F("FTP restore: "));
       Serial.println(entry.localPath);
-      if (strcmp(entry.localPath, PANEL_ESTIMATES_PATH) == 0) {
+      if (isContacts) {
+        contactsRestored = true;
+      } else if (strcmp(entry.localPath, SENSOR_REGISTRY_PATH) == 0) {
+        registryRestored = true;
+      } else if (strcmp(entry.localPath, CLIENT_METADATA_CACHE_PATH) == 0) {
+        metadataRestored = true;
+      } else if (strcmp(entry.localPath, "/history_settings.json") == 0) {
+        historySettingsRestored = true;
+      } else if (strcmp(entry.localPath, PANEL_ESTIMATES_PATH) == 0) {
         gPanelEstimatesRestored = true;  // merged by takeUpRestoredPanelEstimates()
       }
     } else {
@@ -9542,6 +9762,19 @@ static FtpResult performFtpRestoreDetailed() {
     ftpQuit(session);
   }
   serviceTransferWatchdog();
+
+  if (contactsRestored) {
+    takeUpRestoredContacts(optOuts);
+  }
+  if (historySettingsRestored) {
+    takeUpRestoredHistorySettings();
+  }
+  if (registryRestored) {
+    mergeRestoredRegistry();
+  }
+  if (metadataRestored) {
+    mergeRestoredClientMetadata();
+  }
 
   result.success = (result.filesProcessed > 0);
   if (!result.success) {
@@ -10212,8 +10445,9 @@ static void populateHistorySettingsJson(JsonDocument &doc) {
   doc["warmMonths"] = gHistorySettings.warmTierRetentionMonths;
   doc["ftpArchive"] = gHistorySettings.ftpArchiveEnabled;
   doc["ftpHour"] = gHistorySettings.ftpSyncHour;
-  doc["lastSync"] = gHistorySettings.lastFtpSyncEpoch;
-  doc["lastPrune"] = gHistorySettings.lastPruneEpoch;
+  // Integer epochs: a double that a float holds exactly is written with 7 digits.
+  doc["lastSync"] = (uint32_t)gHistorySettings.lastFtpSyncEpoch;
+  doc["lastPrune"] = (uint32_t)gHistorySettings.lastPruneEpoch;
   doc["pruned"] = gHistorySettings.totalRecordsPruned;
   doc["lastRollup"] = gLastDailyRollupDate;
 }
@@ -10222,7 +10456,6 @@ static void populateHistorySettingsJson(JsonDocument &doc) {
 // serialized payload is byte-identical to the last successful save. This lets
 // callers (including FTP backup prep) invoke this freely without burning a
 // flash erase/program cycle when nothing has actually changed.
-static uint32_t gHistorySettingsLastHash = 0;
 static bool saveHistorySettings() {
 #ifdef FILESYSTEM_AVAILABLE
   #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
@@ -16085,6 +16318,7 @@ static ClientMetadata *findOrCreateClientMetadata(const char *clientUid) {
   memset(meta, 0, sizeof(ClientMetadata));
   strlcpy(meta->clientUid, clientUid, sizeof(meta->clientUid));
   meta->cachedTemperatureF = TEMPERATURE_UNAVAILABLE;
+  meta->signalBars = -1;  // as for a new entry: 0 would be shown as a signal of no bars
   gClientMetadataDirty = true;
   return meta;
 }
@@ -21557,7 +21791,10 @@ static bool appendArchiveManifestEntry(const char *clientUid, const char *site, 
 // has at least one sensor record. The archive filename includes the site name
 // and date range (first seen → last update) so archived entries are uniquely
 // identifiable even if a new client with the same name is created later.
-// File path: {ftpPath}/archived_clients/{Site}_{YYYYMM}-{YYYYMM}_{uid_suffix}.json
+// File path: {ftpPath}/{serverUid}/archived_clients/{Site}_{YYYYMM}-{YYYYMM}_{uid_suffix}.json,
+// in the folder of the server's backups (buildRemoteBaseDir()). Firmware up to v2.3.1 wrote the
+// server's UID with its ':', which a Windows FTP server refuses; the manifest has the whole path of
+// each archive, so those that were stored that way still open.
 // Returns true when the archive is on FTP and listed in the manifest. Removal
 // does not depend on it (a client can be removed with FTP off or failing).
 
@@ -21714,10 +21951,13 @@ static bool archiveClientToFtp(const char *clientUid) {
     }
 
     // Upload to FTP: {ftpPath}/{serverUid}/archived_clients/{safeSite}_{startYM}-{endYM}_{uidSuffix}.json
-    const char *base = (strlen(gConfig.ftpPath) > 0) ? gConfig.ftpPath : FTP_PATH_DEFAULT;
-    const char *uid = (strlen(gServerUid) > 0) ? gServerUid : "server";
-    snprintf(remotePath, sizeof(remotePath), "%s/%s/archived_clients/%s_%s-%s_%s.json",
-             base, uid, safeSite, startYM, endYM, uidSuffix);
+    {
+      char safeSuffix[16];
+      ftpSafeUid(uidSuffix, safeSuffix, sizeof(safeSuffix));
+      char fileName[96];
+      snprintf(fileName, sizeof(fileName), "archived_clients/%s_%s-%s_%s.json", safeSite, startYM, endYM, safeSuffix);
+      buildRemotePath(remotePath, sizeof(remotePath), fileName);
+    }
 
     FtpJobScope job;
     const bool useFtps = gConfig.ftpsEnabled;
@@ -21737,7 +21977,7 @@ static bool archiveClientToFtp(const char *clientUid) {
     // non-fatal).
     {
       char archDir[224];
-      snprintf(archDir, sizeof(archDir), "%s/%s/archived_clients", base, uid);
+      buildRemotePath(archDir, sizeof(archDir), "archived_clients");
       char mkdErr[128];
       mkdErr[0] = '\0';
       if (!ftpMakeDirs(session, useFtps, archDir, mkdErr, sizeof(mkdErr))) {

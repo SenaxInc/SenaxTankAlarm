@@ -66,6 +66,16 @@ This suite tests the code that now does it:
   came and not up to the first 0), or is longer than a snapshot holds does not take a line of the
   cache. What the server itself writes for a configuration has none of them, whatever a text in
   it holds, and is taken.
+- **`ftpSafeUid()`, `clientConfigRemotePath()`**: a client's configuration is stored under its UID
+  with `_` for the `:`, which a Windows server refuses. A backup of older firmware has the `:`: such
+  a file is taken where the server has none of the new name, and not where that one is there and did
+  not come.
+- **`takeUpRestoredContacts()`, `takeUpRestoredHistorySettings()`, `mergeRestoredRegistry()`,
+  `mergeRestoredClientMetadata()`**: what memory holds of a restored file is brought up to it, where
+  the next save used to write the old copy back over the file. The sketch's own loaders and savers
+  run here on files in memory: a server on a new board that has heard one client, a server that has
+  gone on for days since its backup (its later readings, opt-outs, last archive), a file that does
+  not come, and more sensors than the registry holds.
 - **`ftpJobBegin()`, `ftpJobEnd()`, `serviceTransferWatchdog()`, `ftpGuardTick()`** and the rest of
   the guard: while an FTP job runs the web server's listener is closed and a ticker kicks the
   watchdog, `FTP_GUARD_KICKS` times at most after the sketch's own last kick. A connect that is

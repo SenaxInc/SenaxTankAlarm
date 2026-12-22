@@ -126,7 +126,7 @@ Reserve the address in your router if you can. If you cannot:
 
 1. Make a backup to your FTP server ([Backup Guide](BACKUP_RECOVERY_GUIDE.md)).
 2. In `server_config.json` in the backup folder set `"useStaticIp": true`, and `staticIp`, `gateway`, `subnet` and `dns` as lists of four numbers, for example `[192, 168, 1, 50]`.
-3. Press **Restore Now** and restart the Server.
+3. Press **Restore Now** (firmware up to v2.3.1: and restart the Server).
 
 If the network does not come up with this address, the Server asks the router for one, as before.
 

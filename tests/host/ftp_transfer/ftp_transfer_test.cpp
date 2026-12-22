@@ -269,6 +269,7 @@ struct FakeFtpServer {
   std::string banner = "220 Service ready";
   std::string mkdExistsReply = "550 Create directory operation failed.";
   std::set<std::string> refusesStor;  // names it takes no upload for (550)
+  std::set<std::string> refusesRetr;  // files it has and does not send (450)
   std::set<int> refusesRntoNameNo;    // which RNTO onto the watched name it refuses (1 is the next), free or not
 
   // Where it cannot be reached.
@@ -540,6 +541,10 @@ struct FakeFtpServer {
       if (it == files.end()) {
         data.peerClosed = true;
         return "550 No such file";
+      }
+      if (refusesRetr.count(arg)) {
+        data.peerClosed = true;
+        return "450 File busy";
       }
       ++transfers;
       const bool cut = (transfers == cutTransfer);
@@ -1146,6 +1151,8 @@ class FtpsClient {
 #define TANKALARM_WATCHDOG_AVAILABLE  // TankAlarm_Platform.h, for the Opta
 #define ARDUINO_ARCH_MBED
 #define WATCHDOG_TIMEOUT_SECONDS 30   // TankAlarm_Common.h
+#define MAX_SENSOR_RECORDS 64         // TankAlarm_Common.h
+#define FILESYSTEM_AVAILABLE
 
 // The server's settings, as far as the lifted code reads them: the sketch's struct has many more
 // fields, so this one is the test's. The build fails where the lifted code comes to use a field
@@ -1177,14 +1184,28 @@ static void ftpJobEnd(bool pausedListener);
 static const size_t kBackupFileCount = sizeof(kBackupFiles) / sizeof(kBackupFiles[0]);
 
 // What a load of a stored file found (TankAlarm_StoredFile.h), as far as the restore asks.
-enum TankAlarmStored : uint8_t { TANKALARM_STORED_NONE = 0, TANKALARM_STORED_READ = 1, TANKALARM_STORED_UNREAD = 2 };
-enum ServerStoreId : uint8_t { STORE_CLIENT_CONFIGS = 0, STORE_COUNT };
+enum TankAlarmStored : uint8_t {
+  TANKALARM_STORED_NONE = 0,
+  TANKALARM_STORED_READ = 1,
+  TANKALARM_STORED_UNREAD = 2,
+  TANKALARM_STORED_DAMAGED = 3
+};
+enum ServerStoreId : uint8_t {
+  STORE_CLIENT_CONFIGS = 0,
+  STORE_REGISTRY,
+  STORE_METADATA,
+  STORE_HISTORY_SETTINGS,
+  STORE_CONTACTS,
+  STORE_COUNT
+};
 static TankAlarmStored gStored[STORE_COUNT];
+#define TANKALARM_STORED_LOAD_ATTEMPTS 3
 
 // The server's own files, by the path the sketch names them with.
 static std::map<std::string, std::string> localFiles;
 static std::set<std::string> localUnreadable;  // there, and a read of them fails
 static std::vector<std::string> localWrites;   // what a restore wrote, in its order
+static std::map<std::string, std::string> restoredFiles;  // what it wrote there, before anything else did
 static bool localWriteFails = false;
 static unsigned markerWrites = 0;
 
@@ -1210,17 +1231,71 @@ static bool writeBufferToFile(const char *relativePath, const uint8_t *data, siz
     return false;
   }
   localFiles[relativePath] = std::string((const char *)data, len);
+  restoredFiles[relativePath] = localFiles[relativePath];
   localWrites.push_back(relativePath);
   return true;
 }
 
+// (The rebuilt cache of client configurations keeps the name that it is written with: the tests
+// tell it by that from the file of the same name that the backup holds.)
+static std::vector<std::string> laterSaves;  // what the server saved itself
+static const char *localName(const char *fullPath) {
+  return strcmp(fullPath, "/fs" CLIENT_CONFIG_CACHE_PATH) != 0 ? fullPath + 3 : fullPath;
+}
 static bool serverWriteFileAtomic(const char *fullPath, const char *data, size_t len) {
   if (localWriteFails) {
     return false;
   }
-  localFiles[fullPath] = std::string(data, len);
-  localWrites.push_back(fullPath);
+  localFiles[localName(fullPath)] = std::string(data, len);
+  (localName(fullPath) == fullPath ? localWrites : laterSaves).push_back(localName(fullPath));
   return true;
+}
+static bool posix_write_file(const char *path, const char *data, size_t len) {
+  return serverWriteFileAtomic(path, data, len);
+}
+
+// The stored files' rules (../stored_file) as the loaders and savers here ask for them.
+static bool storeFits(uint8_t, size_t) { return true; }
+static bool storeMaySave(uint8_t store) { return gStored[store] != TANKALARM_STORED_UNREAD; }
+static bool loadStoreJson(uint8_t store, JsonDocument &doc, uint8_t, bool wantArray) {
+  const char *const path = store == STORE_REGISTRY           ? SENSOR_REGISTRY_PATH
+                           : store == STORE_METADATA         ? CLIENT_METADATA_CACHE_PATH
+                           : store == STORE_HISTORY_SETTINGS ? "/history_settings.json"
+                                                             : CONTACTS_CONFIG_PATH;
+  doc.clear();
+  if (localUnreadable.count(path)) {
+    gStored[store] = TANKALARM_STORED_UNREAD;
+    return false;
+  }
+  if (localFiles.count(path) == 0) {
+    gStored[store] = TANKALARM_STORED_NONE;
+    return false;
+  }
+  if (deserializeJson(doc, localFiles[path]) || (wantArray ? !doc.is<JsonArray>() : !doc.is<JsonObject>())) {
+    doc.clear();
+    gStored[store] = TANKALARM_STORED_DAMAGED;
+    return false;
+  }
+  gStored[store] = TANKALARM_STORED_READ;
+  return true;
+}
+
+// What else the registry's, the client data's and the contacts' code calls
+static int hostFileSystem;
+static int *mbedFS = &hostFileSystem;
+static double hostEpoch = 1766360000.0;  // 2025-12-21
+static double currentEpoch() { return hostEpoch; }
+static double warmAcquisitionEpoch(double t, double) { return t; }
+static void serialPrintUntrusted(const char *text) { Serial.print(text); }
+static void addServerSerialLog(const char *message, const char *, const char *) { Serial.println(message); }
+static uint32_t gFlashWritesSkippedHash = 0;
+static HistorySettings gHistorySettings;
+// The backup's look at which of its files are there, for its log alone
+static FILE *tankalarm_posix_fopen_saved(const char *fullPath, const char *) {
+  return localFiles.count(localName(fullPath)) ? fopen("/dev/null", "rb") : nullptr;
+}
+static void buildLocalPath(const char *relativePath, char *out, size_t outSize) {
+  snprintf(out, outSize, "/fs%s", relativePath);
 }
 
 static bool prepareLocalBackupFilesForFtp(FtpResult &) { return true; }
@@ -1244,6 +1319,8 @@ static void resetWorld() {
   localFiles.clear();
   localUnreadable.clear();
   localWrites.clear();
+  restoredFiles.clear();
+  laterSaves.clear();
   localWriteFails = false;
   markerWrites = 0;
   gWebServer = EthernetServer();
@@ -1267,12 +1344,33 @@ static void resetWorld() {
 
   gClientConfigCount = 0;
   memset(gClientConfigs, 0, sizeof(gClientConfigs));
-  gStored[STORE_CLIENT_CONFIGS] = TANKALARM_STORED_READ;
+  for (int store = 0; store < STORE_COUNT; ++store) {
+    gStored[store] = TANKALARM_STORED_READ;
+  }
   gPanelEstimatesRestored = false;
+  gContactsCache = String();
+  gContactsCacheValid = false;
+  gSensorRecordCount = 0;
+  initSensorHashTable();
+  gClientMetadataCount = 0;
+  gHistorySettings = HistorySettings{90, 24, true, 3, 0.0, 0.0, 0};
+  gHistorySettingsLastHash = 0;
+  gLastDailyRollupDate = 0;
+  gSensorRegistryDirty = false;
+  gClientMetadataDirty = false;
   gBackupInProgress = false;
   gPendingFtpBackup = false;
   gPendingFtpBackupSinceMs = 0;
   memset(gFtpFileBuffer, '#', sizeof(gFtpFileBuffer));
+}
+
+// How many commands the server took that start with this.
+static unsigned logged(const std::string &start) {
+  unsigned count = 0;
+  for (size_t i = 0; i < server.log.size(); ++i) {
+    count += server.log[i].compare(0, start.size(), start) == 0 ? 1 : 0;
+  }
+  return count;
 }
 
 // Nothing of a job is left behind: the guard is off and the listener is as it was found.
@@ -2833,7 +2931,7 @@ static void testRemotePaths() {
   memset(gConfig.ftpPath, 'p', sizeof(gConfig.ftpPath) - 1);
   gConfig.ftpPath[0] = '/';
   memset(gServerUid, 'u', sizeof(gServerUid) - 1);
-  buildRemotePath(path, sizeof(path), "clients/dev:860322068012345.json");
+  buildRemotePath(path, sizeof(path), "clients/dev_860322068012345.json");
   CHECK(strlen(path) == 63 + 1 + 47 + 1 + 32);
   const std::string longName(96, 'n');
   memset(path, '#', sizeof(path));
@@ -2931,7 +3029,7 @@ static void testRestore() {
     CHECK(result.success && result.filesProcessed == kBackupFileCount && result.filesFailed == 0);
     CHECK(result.errorMessage[0] == '\0' && result.failedFiles[0] == '\0');
     for (size_t i = 0; i < kBackupFileCount; ++i) {
-      CHECK(localFiles[kBackupFiles[i].localPath] == backup.at(kBackupFiles[i].remoteName));
+      CHECK(restoredFiles[kBackupFiles[i].localPath] == backup.at(kBackupFiles[i].remoteName));
     }
     CHECK(localWrites.size() == kBackupFileCount);
     CHECK(gPanelEstimatesRestored);
@@ -2966,7 +3064,7 @@ static void testRestore() {
     CHECK(localFiles["/calibration_data.txt"] == fileText("local", "calibration_data.txt"));
     CHECK(localFiles["/email_format.json"] == fileText("local", "email_format.json"));
     CHECK(localFiles[CALIBRATION_LOG_PATH] == backup.at("calibration_log.txt"));
-    CHECK(localFiles["/history_settings.json"] == backup.at("history_settings.json"));
+    CHECK(restoredFiles["/history_settings.json"] == backup.at("history_settings.json"));
     CHECK(printed("FTP restore: not taken: server_config.json (empty on the server)"));
     CHECK(printed("FTP restore: not taken: contacts_config.json (not a whole JSON file)"));
     CHECK(printed("FTP restore: not taken: sensor_registry.json (not a whole JSON file)"));
@@ -3036,7 +3134,7 @@ static void testRestore() {
     CHECK(!gPanelEstimatesRestored);  // the file of estimates did not come: nothing of it to take up
     CHECK(localFiles[CALIBRATION_LOG_PATH] == pattern(FTP_MAX_FILE_BYTES, 'c'));
     CHECK(localFiles["/calibration_data.txt"] == fileText("local", "calibration_data.txt"));
-    CHECK(localFiles["/history_settings.json"] == backup.at("history_settings.json"));
+    CHECK(restoredFiles["/history_settings.json"] == backup.at("history_settings.json"));
     checkNoJobLeft();
 
     // The connection is lost in the third file's transfer: the two before it are restored, and
@@ -3139,9 +3237,9 @@ static void testClientConfigRestore() {
     server.dirs.insert(kBase);
     server.dirs.insert(kBase + "/clients");
     server.files[kBase + "/clients_manifest.txt"] = manifest;
-    server.files[kBase + "/clients/dev:111.json"] = cfgA;
-    server.files[kBase + "/clients/dev:222.json"] = cfgB + "\n";
-    server.files[kBase + "/clients/dev:333.json"] = cfgC;
+    server.files[kBase + "/clients/dev_111.json"] = cfgA;
+    server.files[kBase + "/clients/dev_222.json"] = cfgB + "\n";
+    server.files[kBase + "/clients/dev_333.json"] = cfgC;
     {
       FtpSession session;
       CHECK(login(useFtps, session));
@@ -3155,13 +3253,44 @@ static void testClientConfigRestore() {
       logout(useFtps, session);
     }
 
+    // A backup of firmware up to v2.3.1 has the UID's ':' in the names: read as well. Where both
+    // names are there, the new one's file is taken, and nothing else is asked for.
+    localFiles.clear();
+    server.files[kBase + "/clients/dev:222.json"] = "{\"site\":\"South, before the update\"}";
+    server.files[kBase + "/clients/dev:333.json"] = cfgC;
+    server.files.erase(kBase + "/clients/dev_333.json");
+    {
+      FtpSession session;
+      CHECK(login(useFtps, session));
+      server.log.clear();
+      CHECK(ftpRestoreClientConfigs(session, useFtps, err, sizeof(err), restored));
+      CHECK(restored == 3);
+      CHECK(localFiles[kCachePath] == "dev:111\t" + cfgA + "\ndev:222\t" + cfgB + "\ndev:333\t" + cfgC + "\n");
+      CHECK(printed("FTP restore client config: " + kBase + "/clients/dev:333.json"));
+      CHECK(logged("RETR " + kBase + "/clients/dev:222.json") == 0);
+
+      // The file of the new name is there and does not come this time: the one of the old name is
+      // an older configuration, and is not taken in its place. The copy held here stays.
+      addSnapshot("dev:222", "South", "{\"site\":\"South\",\"held\":true}");
+      server.refusesRetr.insert(kBase + "/clients/dev_222.json");
+      CHECK(ftpRestoreClientConfigs(session, useFtps, err, sizeof(err), restored) && restored == 2);
+      CHECK(cachedConfigOf(localFiles[kCachePath], "dev:222") == "{\"site\":\"South\",\"held\":true}");
+      CHECK(logged("RETR " + kBase + "/clients/dev:222.json") == 0);
+      server.refusesRetr.clear();
+      gClientConfigCount = 0;
+      logout(useFtps, session);
+    }
+    server.files.erase(kBase + "/clients/dev:222.json");
+    server.files.erase(kBase + "/clients/dev:333.json");
+    server.files[kBase + "/clients/dev_333.json"] = cfgC;
+
     // One was cut on the server by an upload, one has a line break in it, one is longer than a
     // snapshot holds: none of them takes a line of the cache. The copy that this server holds of
     // a client keeps its line, and a client that it holds no copy of has none.
     localFiles.clear();
     localWrites.clear();
-    server.files[kBase + "/clients/dev:111.json"] = cfgA.substr(0, cfgA.size() - 3);
-    server.files[kBase + "/clients/dev:222.json"] = "{\"site\":\"South\",\n\"monitors\":[]}";
+    server.files[kBase + "/clients/dev_111.json"] = cfgA.substr(0, cfgA.size() - 3);
+    server.files[kBase + "/clients/dev_222.json"] = "{\"site\":\"South\",\n\"monitors\":[]}";
     addSnapshot("dev:111", "North", "{\"site\":\"North\",\"held\":true}");
     {
       FtpSession session;
@@ -3185,11 +3314,11 @@ static void testClientConfigRestore() {
       gFtpsClient.exactFitFails = true;
       std::string longest = "{\"pad\":\"" + std::string(CLIENT_CONFIG_SNAPSHOT_PAYLOAD_MAX - 11, 'x') + "\"}";
       CHECK(longest.size() == CLIENT_CONFIG_SNAPSHOT_PAYLOAD_MAX - 1);
-      server.files[kBase + "/clients/dev:222.json"] = longest;
+      server.files[kBase + "/clients/dev_222.json"] = longest;
       CHECK(ftpRestoreClientConfigs(session, useFtps, err, sizeof(err), restored) && restored == 2);
       CHECK(localFiles[kCachePath].find("dev:222\t" + longest + "\n") != std::string::npos);
       longest.insert(9, "x");
-      server.files[kBase + "/clients/dev:222.json"] = longest;
+      server.files[kBase + "/clients/dev_222.json"] = longest;
       CHECK(ftpRestoreClientConfigs(session, useFtps, err, sizeof(err), restored) && restored == 1);
       CHECK(localFiles[kCachePath].find("dev:222") == std::string::npos);
 
@@ -3201,11 +3330,11 @@ static void testClientConfigRestore() {
       // it too. A carriage return between two values is a line end, and counts as the tab does.
       Serial.printed.clear();
       const std::string ownText = "{\"site\":\"So\\tu\x1bth\"}";
-      server.files[kBase + "/clients/dev:111.json"] = "{\"site\":\t\"North\",\"monitors\":[]}";
-      server.files[kBase + "/clients/dev:222.json"] = ownText + "\t\r\n";
-      server.files[kBase + "/clients/dev:333.json"] = "{\"site\":\"West\",\r\"monitors\":[]}";
-      CHECK(ftpIsWholeJson(server.files[kBase + "/clients/dev:111.json"].data(), 31));  // what the JSON check lets by
-      CHECK(ftpIsWholeJson(server.files[kBase + "/clients/dev:333.json"].data(), 30));
+      server.files[kBase + "/clients/dev_111.json"] = "{\"site\":\t\"North\",\"monitors\":[]}";
+      server.files[kBase + "/clients/dev_222.json"] = ownText + "\t\r\n";
+      server.files[kBase + "/clients/dev_333.json"] = "{\"site\":\"West\",\r\"monitors\":[]}";
+      CHECK(ftpIsWholeJson(server.files[kBase + "/clients/dev_111.json"].data(), 31));  // what the JSON check lets by
+      CHECK(ftpIsWholeJson(server.files[kBase + "/clients/dev_333.json"].data(), 30));
       CHECK(ftpRestoreClientConfigs(session, useFtps, err, sizeof(err), restored) && restored == 1);
       CHECK(localFiles[kCachePath] == std::string(line) + "dev:222\t" + ownText + "\n");
       CHECK(printed("FTP restore: client config not retrieved, local copy kept: dev:111"));
@@ -3222,9 +3351,9 @@ static void testClientConfigRestore() {
       Serial.printed.clear();
       const std::string hidden = std::string("{\"site\":\"new\"}") + '\0' + "{\"cut\":";
       CHECK(ftpIsWholeJson(hidden.data(), strlen(hidden.c_str())));  // what the checks saw of it
-      server.files[kBase + "/clients/dev:111.json"] = hidden;
-      server.files[kBase + "/clients/dev:222.json"] = ownText;
-      server.files[kBase + "/clients/dev:333.json"] = cfgC + '\0';
+      server.files[kBase + "/clients/dev_111.json"] = hidden;
+      server.files[kBase + "/clients/dev_222.json"] = ownText;
+      server.files[kBase + "/clients/dev_333.json"] = cfgC + '\0';
       CHECK(ftpRestoreClientConfigs(session, useFtps, err, sizeof(err), restored) && restored == 1);
       CHECK(localFiles[kCachePath] == std::string(line) + "dev:222\t" + ownText + "\n");
       CHECK(cachedConfigOf(localFiles[kCachePath], "dev:111") == "{\"site\":\"North\",\"held\":true}");
@@ -3235,7 +3364,7 @@ static void testClientConfigRestore() {
       for (size_t at = 0; at <= cfgC.size(); ++at) {
         std::string zeroIn = cfgC;
         zeroIn.insert(at, 1, '\0');
-        server.files[kBase + "/clients/dev:333.json"] = zeroIn;
+        server.files[kBase + "/clients/dev_333.json"] = zeroIn;
         CHECK(ftpRestoreClientConfigs(session, useFtps, err, sizeof(err), restored) && restored == 1);
         CHECK(cachedConfigOf(localFiles[kCachePath], "dev:333") == "(no line)");
         CHECK(localFiles[kCachePath].find('\0') == std::string::npos);
@@ -3243,20 +3372,20 @@ static void testClientConfigRestore() {
       const std::string zeroAmongBlanks[] = {std::string(" ") + '\0' + " " + cfgC, cfgC + " " + '\0' + " \n",
                                              std::string(1, '\0'), std::string(" \n") + '\0'};
       for (size_t i = 0; i < sizeof(zeroAmongBlanks) / sizeof(zeroAmongBlanks[0]); ++i) {
-        server.files[kBase + "/clients/dev:333.json"] = zeroAmongBlanks[i];
+        server.files[kBase + "/clients/dev_333.json"] = zeroAmongBlanks[i];
         CHECK(ftpRestoreClientConfigs(session, useFtps, err, sizeof(err), restored) && restored == 1);
         CHECK(cachedConfigOf(localFiles[kCachePath], "dev:333") == "(no line)");
       }
       // Without the byte the same text is taken, with the blanks at its ends dropped, and nothing
       // of the files before it is left in what is taken.
-      server.files[kBase + "/clients/dev:333.json"] = "\n " + cfgC + " \r\n";
+      server.files[kBase + "/clients/dev_333.json"] = "\n " + cfgC + " \r\n";
       CHECK(ftpRestoreClientConfigs(session, useFtps, err, sizeof(err), restored) && restored == 2);
       CHECK(localFiles[kCachePath] == std::string(line) + "dev:222\t" + ownText + "\ndev:333\t" + cfgC + "\n");
       // A file of blanks alone, and an empty one, take no line.
-      server.files[kBase + "/clients/dev:333.json"] = " \r\n\t ";
+      server.files[kBase + "/clients/dev_333.json"] = " \r\n\t ";
       CHECK(ftpRestoreClientConfigs(session, useFtps, err, sizeof(err), restored) && restored == 1);
       CHECK(cachedConfigOf(localFiles[kCachePath], "dev:333") == "(no line)");
-      server.files[kBase + "/clients/dev:333.json"] = "";
+      server.files[kBase + "/clients/dev_333.json"] = "";
       CHECK(ftpRestoreClientConfigs(session, useFtps, err, sizeof(err), restored) && restored == 1);
       CHECK(cachedConfigOf(localFiles[kCachePath], "dev:333") == "(no line)");
       logout(useFtps, session);
@@ -3265,8 +3394,8 @@ static void testClientConfigRestore() {
     // The list itself came short: the cache is built from it, so it is not built.
     localFiles.clear();
     localFiles[kCachePath] = "the cache as it was";
-    server.files[kBase + "/clients/dev:111.json"] = cfgA;
-    server.files[kBase + "/clients/dev:222.json"] = cfgB;
+    server.files[kBase + "/clients/dev_111.json"] = cfgA;
+    server.files[kBase + "/clients/dev_222.json"] = cfgB;
     {
       FtpSession session;
       CHECK(login(useFtps, session));
@@ -3298,7 +3427,7 @@ static void testClientConfigRestore() {
       }
       // (The list as it was, on the same session: all three come.)
       server.files[kBase + "/clients_manifest.txt"] = manifest;
-      server.files[kBase + "/clients/dev:333.json"] = cfgC;
+      server.files[kBase + "/clients/dev_333.json"] = cfgC;
       server.arm(0, NO_FAULT);
       CHECK(ftpRestoreClientConfigs(session, useFtps, err, sizeof(err), restored) && restored == 3);
       CHECK(server.transfers == 4);
@@ -3332,7 +3461,7 @@ static void testClientConfigRestore() {
       const std::string cutTo = "clients/" + longUid.substr(0, 87);  // what 96 bytes would hold of it
       server.files[kBase + "/clients_manifest.txt"] = longUid + "\tNowhere\ndev:333\tWest\n";
       server.files[kBase + "/" + cutTo] = "{\"not\":\"this client's\"}";
-      server.files[kBase + "/clients/dev:333.json"] = cfgC;
+      server.files[kBase + "/clients/dev_333.json"] = cfgC;
       localFiles.clear();
       FtpSession session;
       CHECK(login(useFtps, session));
@@ -3349,9 +3478,9 @@ static void testClientConfigRestore() {
 
     // None of the listed files comes: the cache stays.
     server.files[kBase + "/clients_manifest.txt"] = manifest;
-    server.files.erase(kBase + "/clients/dev:111.json");
-    server.files.erase(kBase + "/clients/dev:222.json");
-    server.files.erase(kBase + "/clients/dev:333.json");
+    server.files.erase(kBase + "/clients/dev_111.json");
+    server.files.erase(kBase + "/clients/dev_222.json");
+    server.files.erase(kBase + "/clients/dev_333.json");
     {
       FtpSession session;
       CHECK(login(useFtps, session));
@@ -3360,6 +3489,202 @@ static void testClientConfigRestore() {
       CHECK(localFiles[kCachePath] == "the cache as it was");
       logout(useFtps, session);
     }
+    CHECK(!hostDog.bitten);
+  }
+  gScenario.clear();
+}
+
+// ============================================================================
+// What memory holds of the restored files
+// ============================================================================
+static SensorRecord &addSensor(const char *uid, uint8_t k, const char *site, float level, double updated,
+                               double firstSeen) {
+  SensorRecord *rec = upsertSensorRecord(uid, k);
+  strlcpy(rec->site, site, sizeof(rec->site));
+  rec->currentValue = level;
+  rec->lastUpdateEpoch = updated;
+  rec->readingEpoch = updated;
+  rec->firstSeenEpoch = firstSeen;
+  return *rec;
+}
+
+static double numberIn(const std::string &json, const char *uid, int k, const char *key) {
+  JsonDocument doc;
+  CHECK(!deserializeJson(doc, json));
+  for (JsonObject entry : doc.as<JsonArray>()) {
+    if (strcmp(entry["c"] | "", uid) == 0 && (k < 0 || (entry["k"] | -1) == k)) {
+      return entry[key] | -1.0;
+    }
+  }
+  return -2.0;  // no such entry
+}
+
+// The backup's own copies, as a server saved them on 2025-12-10
+static std::map<std::string, std::string> recordsBackup() {
+  std::map<std::string, std::string> files = sampleBackup();
+  files["sensor_registry.json"] =
+      "[{\"c\":\"dev:111\",\"k\":1,\"un\":7,\"s\":\"North\",\"n\":\"Oil\",\"l\":50.5,\"a\":false,\"u\":1765400000,\"fs\":1700000000},"
+      "{\"c\":\"dev:111\",\"k\":2,\"s\":\"North\",\"n\":\"Water\",\"l\":12,\"a\":true,\"at\":\"high\",\"u\":1765400001,\"fs\":1700000001},"
+      "{\"c\":\"dev:222\",\"k\":1,\"s\":\"South\",\"n\":\"Well\",\"l\":80,\"a\":false,\"u\":1765400002,\"fs\":1700000002}]";
+  files["client_metadata.json"] =
+      "[{\"c\":\"dev:111\",\"v\":12.5,\"ve\":1765400000,\"lat\":41.5,\"lon\":-88.25,\"le\":1765000000,\"go\":\"LOT\",\"gx\":10,"
+      "\"gy\":20,\"fv\":\"2.3.0\",\"sb\":3,\"sr\":-80,\"sp\":-100,\"sq\":-9,\"sn\":\"lte\",\"se\":1765400000},"
+      "{\"c\":\"dev:222\",\"v\":11.5,\"ve\":1765400002,\"lat\":40.5,\"lon\":-89.75,\"le\":1765000002,\"go\":\"ILX\",\"gx\":30,"
+      "\"gy\":40,\"fv\":\"2.2.9\",\"sb\":1,\"se\":1765400002,\"sa\":\"solar\",\"sae\":1765300000}]";
+  files["contacts_config.json"] =
+      "{\"contacts\":[{\"id\":\"c1\",\"name\":\"A\"}],\"smsOptOut\":[\"+15550100001\"],\"smsAlertRecipients\":[\"c1\"]}";
+  files["history_settings.json"] =
+      "{\"hotDays\":60,\"warmMonths\":12,\"ftpArchive\":false,\"ftpHour\":5,\"lastSync\":1764600000,\"lastPrune\":1765300000,"
+      "\"pruned\":9,\"lastRollup\":20251209}";
+  return files;
+}
+
+static void testTakenUp() {
+  const std::map<std::string, std::string> backup = recordsBackup();
+  for (int ftps = 0; ftps < 2; ++ftps) {
+    const bool useFtps = ftps != 0;
+    gScenario = useFtps ? "taken up after a restore over FTPS" : "taken up after a restore over plain FTP";
+
+    // A server on a new board that has heard one of its clients since. Its next save used to write
+    // that one alone over the restored registry and client data.
+    resetWorld();
+    gConfig.ftpsEnabled = useFtps;
+    putBackupOnServer(backup);
+    addSensor("dev:222", 1, "South", 81.5f, 1766359000.0, 1766359000.0);
+    ClientMetadata *meta = findOrCreateClientMetadata("dev:222");
+    meta->vinVoltage = 12.75f;
+    meta->vinVoltageEpoch = 1766359000.0;
+    strlcpy(meta->firmwareVersion, "2.3.1", sizeof(meta->firmwareVersion));
+    meta->lastHeardEpoch = 1766359000.0;
+    gSensorRegistryDirty = gClientMetadataDirty = false;
+    FtpResult result = performFtpRestoreDetailed();
+    CHECK(result.success && result.filesFailed == 0);
+    CHECK(gSensorRecordCount == 3 && gClientMetadataCount == 2);
+    SensorRecord *rec = findSensorByHash("dev:111", 1);
+    CHECK(rec && strcmp(rec->label, "Oil") == 0 && rec->userNumber == 7 && rec->currentValue == 50.5f);
+    rec = findSensorByHash("dev:111", 2);
+    CHECK(rec && rec->alarmActive && strcmp(rec->alarmType, "high") == 0);
+    rec = findSensorByHash("dev:222", 1);  // the later reading, and the earlier first day
+    CHECK(rec && rec->currentValue == 81.5f && rec->lastUpdateEpoch == 1766359000.0);
+    CHECK(rec && rec->firstSeenEpoch == 1700000002.0);
+    meta = findClientMetadata("dev:222");  // each reading from where it is later
+    CHECK(meta && meta->vinVoltage == 12.75f && meta->vinVoltageEpoch == 1766359000.0);
+    CHECK(meta && meta->latitude == 40.5f && meta->nwsGridValid && strcmp(meta->nwsGridOffice, "ILX") == 0);
+    CHECK(meta && strcmp(meta->firmwareVersion, "2.3.1") == 0 && meta->signalBars == 1);
+    CHECK(meta && strcmp(meta->lastSystemAlarmType, "solar") == 0 && meta->lastHeardEpoch == 1766359000.0);
+    meta = findClientMetadata("dev:111");
+    CHECK(meta && meta->signalBars == 3 && meta->longitude == -88.25f && meta->nwsGridX == 10);
+    CHECK(gSensorRegistryDirty && gClientMetadataDirty);  // loop() saves both
+    saveSensorRegistry();
+    saveClientMetadataCache();
+    CHECK(numberIn(localFiles[SENSOR_REGISTRY_PATH], "dev:111", 1, "un") == 7.0);
+    CHECK(numberIn(localFiles[SENSOR_REGISTRY_PATH], "dev:222", 1, "l") == 81.5);
+    CHECK(numberIn(localFiles[CLIENT_METADATA_CACHE_PATH], "dev:111", -1, "lat") == 41.5);
+
+    // The history settings are the backup's, also in memory, and stay so at the next save.
+    CHECK(gHistorySettings.hotTierRetentionDays == 60 && gHistorySettings.warmTierRetentionMonths == 12);
+    CHECK(!gHistorySettings.ftpArchiveEnabled && gHistorySettings.ftpSyncHour == 5);
+    CHECK(gHistorySettings.lastFtpSyncEpoch == 1764600000.0 && gLastDailyRollupDate == 20251209);
+    CHECK(saveHistorySettings());
+    CHECK(localFiles["/history_settings.json"] == backup.at("history_settings.json"));
+
+    // The same server, some days on: what was done since is not done again, and who opted out since
+    // stays opted out. The contacts themselves are the backup's again, and so is what is read next.
+    resetWorld();
+    gConfig.ftpsEnabled = useFtps;
+    putBackupOnServer(backup);
+    gHistorySettings.lastFtpSyncEpoch = 1766300000.0;
+    gHistorySettings.lastPruneEpoch = 1766310000.0;
+    gHistorySettings.totalRecordsPruned = 21;
+    gLastDailyRollupDate = 20251220;
+    CHECK(saveHistorySettings());
+    {
+      JsonDocument now;
+      deserializeJson(now, "{\"contacts\":[{\"id\":\"c2\",\"name\":\"B\"}],\"smsOptOut\":[\"+15550100002\"],"
+                           "\"emailOptOut\":[\"b@example.com\"]}");
+      CHECK(storeContactsConfig(now) == CONTACTS_WRITTEN && gContactsCacheValid);
+    }
+    addSensor("dev:333", 1, "West", 5.0f, 1766359000.0, 1766000000.0);  // set up since
+    result = performFtpRestoreDetailed();
+    CHECK(result.success && result.filesFailed == 0);
+    CHECK(gHistorySettings.hotTierRetentionDays == 60 && !gHistorySettings.ftpArchiveEnabled);
+    CHECK(gHistorySettings.lastFtpSyncEpoch == 1766300000.0 && gHistorySettings.lastPruneEpoch == 1766310000.0);
+    CHECK(gHistorySettings.totalRecordsPruned == 21 && gLastDailyRollupDate == 20251220);
+    CHECK(localFiles["/history_settings.json"].find("\"hotDays\":60,") != std::string::npos);
+    CHECK(localFiles["/history_settings.json"].find("\"lastSync\":1766300000,") != std::string::npos);
+    JsonDocument contacts;
+    CHECK(readContactsConfig(contacts) == TANKALARM_STORED_READ);
+    CHECK(strcmp(contacts["contacts"][0]["id"] | "", "c1") == 0 && contacts["contacts"].size() == 1);
+    CHECK(contacts["smsOptOut"].size() == 2 && strcmp(contacts["smsOptOut"][1] | "", "+15550100002") == 0);
+    CHECK(contacts["emailOptOut"].size() == 1);
+    CHECK(localFiles[CONTACTS_CONFIG_PATH].find("b@example.com") != std::string::npos);
+    CHECK(gSensorRecordCount == 4 && findSensorByHash("dev:333", 1) != nullptr);
+
+    // Nobody opted out since: the contacts are the backup's text, and are not written again. The
+    // same goes for the history settings where nothing was done since. Set to what they were before
+    // the restore, those are saved, though this server's own last save had the same text.
+    resetWorld();
+    gConfig.ftpsEnabled = useFtps;
+    putBackupOnServer(backup);
+    localFiles[CONTACTS_CONFIG_PATH] = "{\"contacts\":[],\"smsOptOut\":[\"+15550100001\"]}";
+    const HistorySettings before = {90, 24, true, 3, 1764600000.0, 1765300000.0, 9};
+    gHistorySettings = before;
+    gLastDailyRollupDate = 20251209;
+    CHECK(saveHistorySettings());
+    laterSaves.clear();
+    result = performFtpRestoreDetailed();
+    CHECK(result.success && localFiles[CONTACTS_CONFIG_PATH] == backup.at("contacts_config.json"));
+    CHECK(gHistorySettings.hotTierRetentionDays == 60 && laterSaves.empty());
+    gHistorySettings = before;
+    CHECK(saveHistorySettings());
+    CHECK(localFiles["/history_settings.json"].find("\"hotDays\":90,") != std::string::npos);
+
+    // A file that does not come leaves memory's copy as it is, whatever is on the flash.
+    resetWorld();
+    gConfig.ftpsEnabled = useFtps;
+    putBackupOnServer(backup);
+    server.files.erase(kBase + "/sensor_registry.json");
+    server.files.erase(kBase + "/client_metadata.json");
+    server.files.erase(kBase + "/contacts_config.json");
+    server.files.erase(kBase + "/history_settings.json");
+    localFiles[SENSOR_REGISTRY_PATH] = backup.at("sensor_registry.json");
+    localFiles[CLIENT_METADATA_CACHE_PATH] = backup.at("client_metadata.json");
+    localFiles["/history_settings.json"] = backup.at("history_settings.json");
+    localWriteFails = true;
+    {
+      JsonDocument now;
+      deserializeJson(now, "{\"contacts\":[],\"smsOptOut\":[\"+15550100003\"]}");
+      CHECK(storeContactsConfig(now) == CONTACTS_IN_MEMORY);
+    }
+    localWriteFails = false;
+    result = performFtpRestoreDetailed();
+    CHECK(result.success && result.filesFailed == 4);
+    CHECK(gSensorRecordCount == 0 && gClientMetadataCount == 0 && !gSensorRegistryDirty && !gClientMetadataDirty);
+    CHECK(gHistorySettings.hotTierRetentionDays == 90 && laterSaves.empty());
+    contacts.clear();
+    CHECK(readContactsConfig(contacts) == TANKALARM_STORED_READ && contacts["smsOptOut"].size() == 1);
+
+    // A backup with as many sensors as the registry holds, and two here that it does not know: the
+    // two that report now have their places, and the longest silent of the backup's give way.
+    resetWorld();
+    gConfig.ftpsEnabled = useFtps;
+    std::map<std::string, std::string> full = backup;
+    std::string rows = "[";
+    for (int i = 0; i < MAX_SENSOR_RECORDS; ++i) {
+      char row[128];
+      snprintf(row, sizeof(row), "%s{\"c\":\"dev:9%02d\",\"k\":1,\"l\":1,\"a\":false,\"u\":%d}", i ? "," : "", i, 1765000000 + i);
+      rows += row;
+    }
+    full["sensor_registry.json"] = rows + "]";
+    putBackupOnServer(full);
+    addSensor("dev:222", 1, "South", 81.5f, 1766359000.0, 1766000000.0);
+    addSensor("dev:222", 2, "South", 82.5f, 1766359001.0, 1766000000.0);
+    result = performFtpRestoreDetailed();
+    CHECK(result.success && gSensorRecordCount == MAX_SENSOR_RECORDS);
+    CHECK(findSensorByHash("dev:222", 1) && findSensorByHash("dev:222", 2) && findSensorByHash("dev:963", 1));
+    CHECK(!findSensorByHash("dev:900", 1) && !findSensorByHash("dev:901", 1) && findSensorByHash("dev:902", 1));
+    rec = findSensorByHash("dev:222", 2);
+    CHECK(rec && rec->currentValue == 82.5f && rec->lastUpdateEpoch == 1766359001.0);
     CHECK(!hostDog.bitten);
   }
   gScenario.clear();
@@ -3375,8 +3700,8 @@ static void checkBackupOnServer(const char *mark, bool withClients) {
   }
   if (withClients) {
     CHECK(server.files[kBase + "/clients_manifest.txt"] == "dev:111\tNorth\ndev:222\tSouth\n");
-    CHECK(server.files[kBase + "/clients/dev:111.json"] == "{\"site\":\"North\"}");
-    CHECK(server.files[kBase + "/clients/dev:222.json"] == "{\"site\":\"South\"}");
+    CHECK(server.files[kBase + "/clients/dev_111.json"] == "{\"site\":\"North\"}");
+    CHECK(server.files[kBase + "/clients/dev_222.json"] == "{\"site\":\"South\"}");
   }
 }
 
@@ -3403,14 +3728,6 @@ static bool anyDeleOfAName() {
     }
   }
   return false;
-}
-
-static unsigned logged(const std::string &start) {
-  unsigned count = 0;
-  for (size_t i = 0; i < server.log.size(); ++i) {
-    count += server.log[i].compare(0, start.size(), start) == 0 ? 1 : 0;
-  }
-  return count;
 }
 
 // Did any upload go straight onto a file's name?
@@ -3472,8 +3789,8 @@ static void testBackup() {
     server.storsOntoFile = false;
     server.files[kBase + "/server_config.json.part"] = "{\"from\":\"a backup that was cu";
     server.files[kBase + "/contacts_config.json.prev"] = fileText("oldest", "contacts_config.json");
-    server.files[kBase + "/clients/dev:222.json.part"] = "{\"site\":";
-    server.files[kBase + "/clients/dev:222.json.prev"] = "{\"site\":\"South, long ago\"}";
+    server.files[kBase + "/clients/dev_222.json.part"] = "{\"site\":";
+    server.files[kBase + "/clients/dev_222.json.prev"] = "{\"site\":\"South, long ago\"}";
     server.log.clear();
     result = performFtpBackupDetailed();
     CHECK(result.success && result.filesProcessed == kBackupFileCount + 3 && result.filesFailed == 0);
@@ -3530,15 +3847,15 @@ static void testBackup() {
     addSnapshot("dev:111", "North", "{\"site\":\"North\"}");
     addSnapshot("dev:222", "South", "{\"site\":\"South\"}");
     addSnapshot("dev:333", "West", "{\"site\":\"West\"}");
-    server.refusesStor.insert(kBase + "/clients/dev:222.json.part");
+    server.refusesStor.insert(kBase + "/clients/dev_222.json.part");
     result = performFtpBackupDetailed();
     CHECK(result.success && result.filesProcessed == kBackupFileCount + 3 && result.filesFailed == 1);
-    CHECK(strcmp(result.failedFiles, "clients/dev:222.json") == 0);
+    CHECK(strcmp(result.failedFiles, "clients/dev_222.json") == 0);
     char want[64];
     snprintf(want, sizeof(want), "%u files uploaded, 1 failed", (unsigned)(kBackupFileCount + 3));
     CHECK(strcmp(result.errorMessage, want) == 0);
-    CHECK(server.files.count(kBase + "/clients/dev:222.json") == 0);
-    CHECK(server.files[kBase + "/clients/dev:333.json"] == "{\"site\":\"West\"}");  // the one after it is stored
+    CHECK(server.files.count(kBase + "/clients/dev_222.json") == 0);
+    CHECK(server.files[kBase + "/clients/dev_333.json"] == "{\"site\":\"West\"}");  // the one after it is stored
     checkNoJobLeft();
 
     // The list of clients itself is not taken: counted and named, and no client's file is sent
@@ -3551,7 +3868,7 @@ static void testBackup() {
     result = performFtpBackupDetailed();
     CHECK(result.success && result.filesProcessed == kBackupFileCount && result.filesFailed == 1);
     CHECK(strcmp(result.failedFiles, "clients_manifest.txt") == 0);
-    CHECK(server.files.count(kBase + "/clients/dev:111.json") == 0);
+    CHECK(server.files.count(kBase + "/clients/dev_111.json") == 0);
     checkNoJobLeft();
 
     // The largest file that a backup takes goes there and comes back, also with FTPS library
@@ -3575,8 +3892,9 @@ static void testBackup() {
     CHECK(failedHas(result, "calibration_data.txt"));  // not on the server
     for (size_t i = 0; i < kBackupFileCount; ++i) {
       const std::string name = kBackupFiles[i].remoteName;
-      CHECK(localFiles[kBackupFiles[i].localPath] ==
-            (name == "calibration_log.txt" ? largest : fileText(name == "calibration_data.txt" ? "local" : "new", name)));
+      const bool came = name != "calibration_data.txt";
+      CHECK((came ? restoredFiles : localFiles)[kBackupFiles[i].localPath] ==
+            (name == "calibration_log.txt" ? largest : fileText(came ? "new" : "local", name)));
     }
     checkNoJobLeft();
 
@@ -3595,7 +3913,7 @@ static void testBackup() {
     result = performFtpBackupDetailed();
     CHECK(result.success && result.filesProcessed == 2);
     CHECK(failedHas(result, "history_settings.json"));  // required, and not on this server
-    CHECK(failedHas(result, "clients/dev:111.json") && !failedHas(result, "clients/dev:222.json"));
+    CHECK(failedHas(result, "clients/dev_111.json") && !failedHas(result, "clients/dev_222.json"));
     CHECK(strcmp(result.errorMessage, "Connection lost during the client config uploads") == 0);
     checkNoJobLeft();
 
@@ -3960,6 +4278,7 @@ int main() {
   testRemotePaths();
   testRestore();
   testClientConfigRestore();
+  testTakenUp();
   testBackup();
   testAutoBackupAfterSave();
   testGuard();

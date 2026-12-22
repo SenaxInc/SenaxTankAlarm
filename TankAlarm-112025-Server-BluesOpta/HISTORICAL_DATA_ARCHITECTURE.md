@@ -170,7 +170,10 @@ taken (S-D03):
   512 s of a UTC midnight is dropped, since its day is not known.
 
 ### Archived Clients Manifest
-When a client is removed and archived to FTP, an entry (client UID, site, display label,
+When a client is removed, its records are stored as
+`<path>/<server UID>/archived_clients/<site>_<first month>-<last month>_<end of UID>.json`, in the
+folder of the server's backups (`_` for the `:` of the UID; firmware up to v2.3.1 kept the `:`,
+which a Windows FTP server refuses). An entry (client UID, site, display label,
 first/last seen, archive time, FTP path, sensor count) is added to
 `/fs/archived_clients.json`, which the History page lists (`/api/history/archived`).
 - The manifest is read without a size-limited buffer and rewritten through `.tmp` +

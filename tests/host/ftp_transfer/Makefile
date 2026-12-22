@@ -52,13 +52,19 @@ DEFINES   := FTP_PATH_DEFAULT FTP_TIMEOUT_MS FTP_MAX_FILE_BYTES FTP_UPLOAD_PART_
              FTP_BACKUP_TEST_FORCE_ONE_RETRY FTP_BACKUP_TEST_FORCE_ONE_RETRY_TARGET \
              MAX_CLIENT_CONFIG_SNAPSHOTS CLIENT_CONFIG_SNAPSHOT_PAYLOAD_MAX CLIENT_CONFIG_CACHE_LINE_MAX \
              SERVER_CONFIG_PATH CONTACTS_CONFIG_PATH CLIENT_CONFIG_CACHE_PATH CALIBRATION_LOG_PATH \
-             SENSOR_REGISTRY_PATH CLIENT_METADATA_CACHE_PATH PANEL_ESTIMATES_PATH
+             SENSOR_REGISTRY_PATH CLIENT_METADATA_CACHE_PATH PANEL_ESTIMATES_PATH \
+             MAX_CLIENT_METADATA TEMPERATURE_UNAVAILABLE SENSOR_HASH_TABLE_SIZE SENSOR_HASH_EMPTY \
+             MAX_SMS_OPTOUT_ENTRIES MAX_EMAIL_OPTOUT_ENTRIES \
+             CONTACTS_NOT_KEPT CONTACTS_IN_MEMORY CONTACTS_WRITTEN
 VARIABLES := gFtpFileBuffer gFtpStoreNotTaken gFtpGuardKicksLeft gFtpGuardDepth gFtpGuardTicking \
              gBackupInProgress gClientConfigs gClientConfigCount gPanelEstimatesRestored \
-             gPendingFtpBackup gPendingFtpBackupSinceMs
+             gPendingFtpBackup gPendingFtpBackupSinceMs \
+             gContactsCache gContactsCacheValid gSensorRecords gSensorRecordCount gSensorHashTable \
+             gSensorRegistryDirty gClientMetadata gClientMetadataCount gClientMetadataDirty \
+             gHistorySettingsLastHash gLastDailyRollupDate
 FUNCTIONS := safeSleep \
-             ftpReadResponse ftpSendCommand ftpConnectAndLogin ftpEnterPassive buildRemoteBaseDir \
-             buildRemotePath ftpMakeDir ftpStoreBuffer ftpRetrieveBuffer ftpQuit \
+             ftpReadResponse ftpSendCommand ftpConnectAndLogin ftpEnterPassive ftpSafeUid buildRemoteBaseDir \
+             buildRemotePath clientConfigRemotePath ftpMakeDir ftpStoreBuffer ftpRetrieveBuffer ftpQuit \
              ftpGuardKickWatchdog ftpGuardTick serviceTransferWatchdog ftpGuardTickerRun ftpGuardStart \
              ftpGuardStop ftpJobBegin ftpJobEnd \
              ftpsProgressKick ftpsErrorName ftpsSessionLikelyDead ftpsAppendDiagnostics \
@@ -68,10 +74,19 @@ FUNCTIONS := safeSleep \
              ftpMakeDirs ftpPathWithSuffix ftpUploadPartPath ftpPutUploadInPlace ftpUploadFile \
              ftpDownloadFile ftpIsWholeJson ftpIsOneLineField ftpRestoredFileUsable \
              findClientConfigSnapshot formatClientConfigLine ftpBackupClientConfigs \
+             isValidClientUid \
+             samePhoneNumber sameEmailAddress editSmsOptOutList editEmailOptOutList \
+             readContactsConfig storeContactsConfig takeUpRestoredContacts \
+             fnv1a32 populateHistorySettingsJson applyHistorySettingsFromJson \
+             saveHistorySettings loadHistorySettings takeUpRestoredHistorySettings \
+             hashSensorKey initSensorHashTable insertSensorIntoHash rebuildSensorHashTable \
+             findSensorByHash upsertSensorRecord saveSensorRegistry loadSensorRegistry mergeRestoredRegistry \
+             findClientMetadata findOrCreateClientMetadata saveClientMetadataCache loadClientMetadataCache \
+             takeLaterClientMetadata mergeRestoredClientMetadata \
              ftpRestoreClientConfigs performFtpBackupDetailed performFtpRestoreDetailed \
              performFtpBackup armFtpAutoBackup ftpAutoBackupDue runFtpAutoBackupIfDue
 
-STRUCTS   := ClientConfigSnapshot FtpSession FtpResult BackupFileEntry
+STRUCTS   := ClientConfigSnapshot FtpSession FtpResult BackupFileEntry SensorRecord ClientMetadata HistorySettings
 TABLES    := kBackupFiles
 # After the table, which it does not need: it calls ftpJobBegin() and ftpJobEnd().
 STRUCTS_AFTER := FtpJobScope
