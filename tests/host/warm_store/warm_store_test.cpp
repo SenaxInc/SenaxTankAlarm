@@ -1607,13 +1607,25 @@ static void testH23Replay() {
     CHECK(warmScanFile(path.c_str(), false, cfg.maxFileBytes, 0, warmMonthSummaryVisitor, &summary, h, nullptr,
                        nullptr) == WARM_OK);
     const std::vector<WarmMonthSensor> want = legacyMonthSummary(doc, 20);
-    CHECK((size_t)summary.count == want.size());
+    CHECK((size_t)summary.count == want.size() && !summary.full);
     for (size_t i = 0; i < want.size() && i < (size_t)summary.count; ++i) {
       const WarmMonthSensor &a = summary.sensors[i];
       const WarmMonthSensor &b = want[i];
       CHECK(strcmp(a.clientUid, b.clientUid) == 0 && a.sensorIndex == b.sensorIndex && a.minL == b.minL &&
             a.maxL == b.maxL && a.sumL == b.sumL && a.sumV == b.sumV && a.count == b.count &&
             a.voltCount == b.voltCount);
+    }
+    if (want.size() > 1) {
+      // One place too few: the last sensor is left out, and the summary says so.
+      const uint8_t places = (uint8_t)(want.size() - 1);
+      warmMonthSummaryInit(summary, sensorsBuf, places, nullptr, 0);
+      CHECK(!summary.full);
+      CHECK(warmScanFile(path.c_str(), false, cfg.maxFileBytes, 0, warmMonthSummaryVisitor, &summary, h, nullptr,
+                         nullptr) == WARM_OK);
+      CHECK(summary.full && summary.count == places);
+      for (uint8_t i = 0; i < places; ++i) {
+        CHECK(strcmp(summary.sensors[i].clientUid, want[i].clientUid) == 0 && summary.sensors[i].count == want[i].count);
+      }
     }
     clearDir(dir);
     rmdir(dir.c_str());

@@ -152,9 +152,10 @@ is off.
 
 `archiveMonthToFtp()` and `archiveClientToFtp()` run whole too, with a month's readings and a
 client's records of the test's own. A sensor whose readings of the month are no longer all in
-memory is summed up from its daily summaries. An archive that is due and cannot be stored is
-told, with the reason in the server's log; one that is not due (FTP off, a client heard for
-less than 30 days) is no failure.
+memory is summed up from its daily summaries, and so are those of sensors that were replaced in the
+month, up to the 255 that have a place. An archive that is due and cannot be stored is told, with
+the reason in the server's log; one that is not due (FTP off, a client heard for less than 30 days)
+is no failure.
 
 The last sensor or client that is removed leaves an empty registry behind: its file is written
 with no records, so that a restart does not bring the removed ones back.

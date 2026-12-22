@@ -1317,6 +1317,7 @@ struct WarmMonthSensor {
 struct WarmMonthSummary {
   WarmMonthSensor *sensors;  // those of the hot tier first, in its order, then the others of the rows
   uint8_t cap, count;
+  bool full;                 // rows were left out: no place was left for their sensor
   const WarmSeries *series;  // the hot tier
   uint8_t seriesCount;
 };
@@ -1335,6 +1336,7 @@ static inline void warmMonthSummaryInit(WarmMonthSummary &sum, WarmMonthSensor *
                                         const WarmSeries *series, uint8_t seriesCount) {
   sum.sensors = sensors;
   sum.cap = cap;
+  sum.full = false;
   sum.series = series;
   sum.seriesCount = (seriesCount > cap) ? cap : seriesCount;
   sum.count = sum.seriesCount;
@@ -1371,7 +1373,10 @@ static inline bool warmMonthSummaryVisitor(JsonObjectConst de, const char *raw, 
   uint8_t w = 0;
   while (w < sum.count && !(sum.sensors[w].sensorIndex == wIdx && strcmp(sum.sensors[w].clientUid, wUid) == 0)) ++w;
   if (w == sum.count) {
-    if (sum.count >= sum.cap) return true;
+    if (sum.count >= sum.cap) {
+      sum.full = true;
+      return true;
+    }
     warmMonthSensorInit(sum.sensors[sum.count++], wUid, wIdx);
   }
   WarmMonthSensor &ws = sum.sensors[w];

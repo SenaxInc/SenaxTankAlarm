@@ -26,6 +26,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <algorithm>
 #include <chrono>
 #include <map>
 #include <set>
@@ -1338,7 +1339,12 @@ static bool prepareLocalBackupFilesForFtp(FtpResult &) { return true; }
 static void writeFtpBackupMarker(const char *) { ++markerWrites; }
 static void ftpsTraceCallback(const char *) {}
 
+// The memory that the sketch itself asks for
+static bool sketchHasMemory = true;
+static void *sketchMalloc(size_t size) { return sketchHasMemory ? malloc(size) : nullptr; }
+#define malloc sketchMalloc
 #include <ftp_transfer_lifted.inc>  // the sketch's variables and functions, made the same way
+#undef malloc
 
 static_assert(kLongestCommandLine == FTP_COMMAND_LINE_BYTES - 1, "the server's longest line is the sketch's");
 
@@ -3902,28 +3908,54 @@ static void testMonthArchive() {
     CHECK(month["sensorSummaries"][0]["readings"] == MAX_HOURLY_HISTORY_PER_SENSOR - 3);
     CHECK(month["sensorSummaries"][0]["dataSource"].isNull());
 
-    // Every sensor in memory is newer than the month, and those that the month had were replaced:
-    // all of them are in the archive.
-    october(useFtps, lastDayWaits);
-    memset(gSensorHistory, 0, sizeof(gSensorHistory));
-    gSensorHistoryCount = 0;
-    warmMonthText = "[";
-    for (int sensor = 0; sensor < MAX_HISTORY_SENSORS; ++sensor) {
-      const std::string number = std::to_string(100 + sensor);
-      addReading(addHistory(("dev:new" + number).c_str(), 1, "New", 0.0f), kOctober + 60.0, 7.0f, 0.0f);
-      warmMonthText += std::string(sensor ? "," : "") + "{\"d\":20260905,\"c\":\"dev:old" + number +
-                       "\",\"k\":1,\"mn\":3,\"mx\":5,\"av\":4,\"n\":6}";
+    // Every sensor in memory is newer than the month, and those that the month had were replaced,
+    // once or day after day: all of them are in the archive. 255 sensors have a place in its table,
+    // and where one finds none the archive waits as for daily summaries that do not read to their
+    // end (below).
+    for (const int replaced : {20, 60, 235, 236}) {
+      static_assert(MAX_HISTORY_SENSORS == 20, "the numbers above");
+      october(useFtps, lastDayWaits);
+      memset(gSensorHistory, 0, sizeof(gSensorHistory));
+      gSensorHistoryCount = 0;
+      for (int sensor = 0; sensor < MAX_HISTORY_SENSORS; ++sensor) {
+        const std::string uid = "dev:new" + std::to_string(100 + sensor);
+        addReading(addHistory(uid.c_str(), 1, "New", 0.0f), kOctober + 60.0, 7.0f, 0.0f);
+      }
+      warmMonthText = "[";
+      for (int sensor = 0; sensor < replaced; ++sensor) {
+        warmMonthText += std::string(sensor ? "," : "") + "{\"d\":" + std::to_string(20260905 + sensor / 20) +
+                         ",\"c\":\"dev:old" + std::to_string(100 + sensor) +
+                         "\",\"k\":1,\"mn\":3,\"mx\":5,\"av\":4,\"n\":6}";
+      }
+      warmMonthText += "]";
+      const int stored = std::min(replaced, 255 - MAX_HISTORY_SENSORS);
+      if (stored < replaced) {
+        CHECK(!archiveMonthToFtp(2026, 9) && server.log.empty());
+        CHECK(printed("Month archive 202609: daily summaries unreadable (too_big), tried again tomorrow"));
+        hostEpoch += 7 * 86400.0;
+      }
+      CHECK(archiveMonthToFtp(2026, 9));
+      CHECK(printed("daily summaries unreadable (too_big), stored without the rest of them") == (stored < replaced));
+      month.clear();
+      CHECK(!deserializeJson(month, server.files[kMonth]) && month["sensors"] == stored);
+      CHECK((int)month["sensorSummaries"].size() == stored);
+      for (int sensor = 0; sensor < stored; ++sensor) {
+        const JsonObjectConst old = month["sensorSummaries"][sensor];
+        CHECK(("dev:old" + std::to_string(100 + sensor)) == (old["clientUid"] | ""));
+        CHECK(old["readings"] == 6 && old["avgLevel"] == 4.0f && old["site"].isNull());
+      }
     }
-    warmMonthText += "]";
+
+    // No memory for the table: nothing is stored, and the next day it is tried again.
+    october(useFtps, lastDayWaits);
+    sketchHasMemory = false;
+    CHECK(!archiveMonthToFtp(2026, 9) && server.log.empty());
+    CHECK(printed("Month archive 202609: daily summaries unreadable (no_memory), tried again tomorrow"));
+    sketchHasMemory = true;
+    hostEpoch += 86400.0;
     CHECK(archiveMonthToFtp(2026, 9));
     month.clear();
-    CHECK(!deserializeJson(month, server.files[kMonth]) && month["sensors"] == MAX_HISTORY_SENSORS);
-    CHECK(month["sensorSummaries"].size() == MAX_HISTORY_SENSORS);
-    for (int sensor = 0; sensor < MAX_HISTORY_SENSORS; ++sensor) {
-      const JsonObjectConst old = month["sensorSummaries"][sensor];
-      CHECK(("dev:old" + std::to_string(100 + sensor)) == (old["clientUid"] | ""));
-      CHECK(old["readings"] == 6 && old["avgLevel"] == 4.0f && old["site"].isNull());
-    }
+    CHECK(!deserializeJson(month, server.files[kMonth]) && month["sensors"] == 3);
 
     // Daily summaries that do not read to their end: the archive waits for them, for a week.
     october(useFtps, lastDayWaits);

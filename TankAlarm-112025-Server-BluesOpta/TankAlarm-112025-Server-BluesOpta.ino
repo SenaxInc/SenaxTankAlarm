@@ -10214,16 +10214,25 @@ static void pruneHotTierIfNeeded() {
 
 // The sensors of a month's archive, each with its month added up from the daily summaries and the
 // readings in the hot tier (WarmMonthSummary in WarmTierStore.h). Returns how many there are.
-// status: how the month's daily summaries read (warmScanMonth()).
+// status: how the month's daily summaries read (warmScanMonth()). WARM_TOO_BIG and WARM_NO_MEMORY
+// also stand for a table that is too small for their sensors, or that memory has no room for.
 static uint8_t addMonthSensors(JsonArray sensorsArray, uint16_t year, uint8_t month, WarmStatus &status) {
-  // Every sensor of the hot tier has a place, also one without a reading in the month. As many
-  // places are left for sensors that only the month's daily summaries know.
-  constexpr uint8_t kPlaces = 2 * MAX_HISTORY_SENSORS;
+  // Every sensor of the hot tier has a place, also one without a reading in the month. The others
+  // are for sensors that only the month's daily summaries know: whatever was replaced in it. The
+  // table is as large as its counters allow, 19 KB, which are given back before the upload.
+  constexpr uint8_t kPlaces = 255;
+  WarmMonthSensor *sensors = (WarmMonthSensor *)malloc(kPlaces * sizeof(WarmMonthSensor));
+  if (!sensors) {
+    status = WARM_NO_MEMORY;
+    return 0;
+  }
   WarmSeries series[MAX_HISTORY_SENSORS];
-  WarmMonthSensor sensors[kPlaces];
   WarmMonthSummary sum;
   warmMonthSummaryInit(sum, sensors, kPlaces, series, warmBuildSeries(series));
   status = warmScanMonth(year, month, warmMonthSummaryVisitor, &sum, nullptr);
+  if (status == WARM_OK && sum.full) {
+    status = WARM_TOO_BIG;
+  }
   warmMonthSummaryAddRing(sum, year, month);
 
   uint8_t sensorsWithData = 0;
@@ -10247,6 +10256,7 @@ static uint8_t addMonthSensors(JsonArray sensorsArray, uint16_t year, uint8_t mo
     if (ws.rowDays != 0) sensorObj["dataSource"] = "warm";
     sensorsWithData++;
   }
+  free(sensors);
   return sensorsWithData;
 }
 
@@ -10349,7 +10359,7 @@ static bool archiveMonthToFtp(uint16_t year, uint8_t month) {
   serializeJson(doc, jsonOut);
   // A text that is not whole (no memory for all of it) is not stored: it could not be read back,
   // and the month would count as archived.
-  if (jsonOut.length() == 0 || jsonOut.length() != measureJson(doc)) {
+  if (doc.overflowed() || jsonOut.length() == 0 || jsonOut.length() != measureJson(doc)) {
     Serial.println(F("FTP archive not stored: no memory for the month's whole text"));
     return false;
   }
