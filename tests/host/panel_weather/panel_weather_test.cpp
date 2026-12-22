@@ -694,6 +694,98 @@ static void addDay(panelday::Strip *days, const char *end, int from, int to, dou
   CHECK(days->add(day));
 }
 
+// What the server takes of the time that a report tells its day's polls to have covered (coveredOf()).
+static void testCovered() {
+  // A day of `minutes` told, from `began` to `end`, with a profile of 48 half hours of the UTC day: '.' is
+  // one that the client's polls covered, '-' one that they did not.
+  const auto taken = [](const std::string &profile, const char *began, const char *end, unsigned minutes) {
+    panelday::DayMark day;
+    memset(&day, 0, sizeof(day));
+    day.end = utc(end);
+    day.seenMin = (uint16_t)minutes;
+    panelday::setProfile(&day, profile.c_str(), 0, 0);
+    uint32_t covered = 12345;
+    if (!coveredOf(day, utc(began), &covered)) {
+      return covered == 12345 ? std::string("not one day's") : std::string("changed");
+    }
+    return std::to_string(covered / 60) + (covered % 60 != 0 ? " min " + std::to_string(covered % 60) + " s" : " min");
+  };
+  static const char k20[] = "2026-12-20T08:00:00Z";
+  static const char k21[] = "2026-12-21T08:00:00Z";
+  const std::string all(panelday::SLOTS, '.');
+  // A whole day: the count, and no more than the profile knows. An hour over is the most that is let
+  // through (COVERED_SLACK_SEC): a client counts its polls before it has a clock, and they are in no half hour.
+  CHECK_TEXT(taken(all, k20, k21, 1440), "1440 min");
+  CHECK_TEXT(taken(all, k20, k21, 1000), "1000 min");
+  CHECK_TEXT(taken(all, k20, k21, 0), "0 min");
+  CHECK_TEXT(taken(all, k20, k21, 1441), "1440 min");
+  CHECK_TEXT(taken(all, k20, k21, 1500), "1440 min");
+  CHECK_TEXT(taken(all, k20, k21, 1501), "not one day's");
+  CHECK_TEXT(taken(all, k20, k21, 2880), "not one day's");  // the day before with it
+  CHECK_TEXT(taken(all, k20, k21, 65535), "not one day's");
+  // Half hours that the profile does not know had less than five minutes of polls each: ten of them have
+  // room for 2990 seconds, with the 19 hours known that is 1189 minutes 50 seconds, and an hour more is let
+  // through. Where they are in the day does not matter.
+  for (const size_t at : {(size_t)0, (size_t)11, (size_t)38}) {
+    std::string holes = all;
+    holes.replace(at, 10, 10, '-');
+    CHECK_TEXT(taken(holes, k20, k21, 1100), "1100 min");
+    CHECK_TEXT(taken(holes, k20, k21, 1140), "1140 min");
+    CHECK_TEXT(taken(holes, k20, k21, 1189), "1140 min");
+    CHECK_TEXT(taken(holes, k20, k21, 1249), "1140 min");
+    CHECK_TEXT(taken(holes, k20, k21, 1250), "not one day's");
+  }
+  // A profile that knows nothing: 48 times 299 seconds have room, 239 minutes 12 seconds, and an hour more
+  // is let through. Nothing is taken of them.
+  const std::string none(panelday::SLOTS, '-');
+  CHECK_TEXT(taken(none, k20, k21, 239), "0 min");
+  CHECK_TEXT(taken(none, k20, k21, 299), "0 min");
+  CHECK_TEXT(taken(none, k20, k21, 300), "not one day's");
+  // Sun or none is all the same to it.
+  std::string sunny = all;
+  sunny.replace(28, 16, "0123456789987654");
+  CHECK_TEXT(taken(sunny, k20, k21, 1500), "1440 min");
+  CHECK_TEXT(taken(sunny, k20, k21, 1501), "not one day's");
+
+  // A report at 08:20: its own half hour is in no profile, and what the polls covered of it is not taken.
+  // The day's first half hour is the one that the report before went out in, of which ten minutes are the day's.
+  CHECK_TEXT(taken(all, "2026-12-20T08:20:00Z", "2026-12-21T08:20:00Z", 1440), "1420 min");
+  CHECK_TEXT(taken(all, "2026-12-20T08:20:00Z", "2026-12-21T08:20:00Z", 1410), "1410 min");
+  CHECK_TEXT(taken(all, "2026-12-20T08:20:00Z", "2026-12-21T08:20:00Z", 1500), "1420 min");
+  CHECK_TEXT(taken(all, "2026-12-20T08:20:00Z", "2026-12-21T08:20:00Z", 1501), "not one day's");
+  // That first half hour not known: less than five minutes of it, as of any other.
+  std::string first = all;
+  first[16] = '-';
+  CHECK_TEXT(taken(first, "2026-12-20T08:20:00Z", "2026-12-21T08:20:00Z", 1440), "1410 min");
+  // 299 seconds of it, the 20 minutes of the report's own, and the hour.
+  CHECK_TEXT(taken(first, "2026-12-20T08:20:00Z", "2026-12-21T08:20:00Z", 1494), "1410 min");
+  CHECK_TEXT(taken(first, "2026-12-20T08:20:00Z", "2026-12-21T08:20:00Z", 1495), "not one day's");
+  // And with two minutes of the day in it, no more than those.
+  CHECK_TEXT(taken(first, "2026-12-20T08:28:00Z", "2026-12-21T08:20:00Z", 1492), "1410 min");
+  CHECK_TEXT(taken(first, "2026-12-20T08:28:00Z", "2026-12-21T08:20:00Z", 1493), "not one day's");
+
+  // A day that began 12 hours ago: the profile's older half is the day before, and has no room for this one.
+  CHECK_TEXT(taken(all, "2026-12-20T20:00:00Z", k21, 720), "720 min");
+  CHECK_TEXT(taken(all, "2026-12-20T20:00:00Z", k21, 780), "720 min");
+  CHECK_TEXT(taken(all, "2026-12-20T20:00:00Z", k21, 781), "not one day's");
+  CHECK_TEXT(taken(none, "2026-12-20T20:00:00Z", k21, 179), "0 min");  // 24 times 299 seconds, and the hour
+  CHECK_TEXT(taken(none, "2026-12-20T20:00:00Z", k21, 180), "not one day's");
+  // One that began two days ago, after a report that was lost: the day before the profile can all have been
+  // covered. No more is taken than the profile knows.
+  CHECK_TEXT(taken(all, "2026-12-19T08:00:00Z", k21, 1440), "1440 min");
+  CHECK_TEXT(taken(all, "2026-12-19T08:00:00Z", k21, 2880), "1440 min");
+  CHECK_TEXT(taken(all, "2026-12-19T08:00:00Z", k21, 2940), "1440 min");
+  CHECK_TEXT(taken(all, "2026-12-19T08:00:00Z", k21, 2941), "not one day's");
+  CHECK_TEXT(taken(all, "2026-12-19T08:10:00Z", "2026-12-21T08:20:00Z", 2950), "1440 min");  // 20 minutes of its own
+  CHECK_TEXT(taken(all, "2026-12-19T08:10:00Z", "2026-12-21T08:20:00Z", 2951), "not one day's");
+  // Two reports in one half hour, and a day that has no time.
+  CHECK_TEXT(taken(all, "2026-12-21T08:05:00Z", "2026-12-21T08:20:00Z", 15), "0 min");
+  CHECK_TEXT(taken(all, "2026-12-21T08:05:00Z", "2026-12-21T08:20:00Z", 75), "0 min");
+  CHECK_TEXT(taken(all, "2026-12-21T08:05:00Z", "2026-12-21T08:20:00Z", 76), "not one day's");
+  CHECK_TEXT(taken(all, k21, k21, 0), "not one day's");
+  CHECK_TEXT(taken(all, k21, k20, 0), "not one day's");
+}
+
 static void testLastSun() {
   static const int kNone = 1;  // sun from the half hour 1 to 0 is none
   panelday::Strip days{};
@@ -744,15 +836,36 @@ static void testLastSun() {
   addDay(&days, "2026-12-19T08:00:00Z", 28, 43);
   addDay(&days, "2026-12-21T08:00:00Z", 28, 28);
   CHECK_TEXT(lastSun(26), "12-19T08:00");  // from 05:00, and what no profile has is not passed over
-  // Nor is a half hour that is not known.
-  addDay(&days, "2026-12-20T08:00:00Z", 28, 43, 24, '-');
-  CHECK_TEXT(lastSun(26), "12-20T04:30");
+  // The same where the client made no report on the 20th and counted on, as one does that sleeps through
+  // its report's hour for want of power: of the 47 hours that it tells, the 24 that its profile has count.
+  addDay(&days, "2026-12-21T08:00:00Z", 28, 28, 47);
+  CHECK_TEXT(lastSun(26), "12-19T08:00");
+  CHECK_TEXT(lastSun(22), "12-19T08:30");  // an hour of the 24 came before the sun: from 09:00 on the 19th
+  addDay(&days, "2026-12-21T08:00:00Z", 28, 28, 49.5);  // more than the two days have
+  CHECK_TEXT(lastSun(22), "not known");
+  addDay(&days, "2026-12-21T08:00:00Z", 28, 28);
+  // Nor is a half hour that is not known: of the 20th's day only the eight hours from 14:00 are, and its
+  // polls covered them. 27 hours from the 21st at 08:00 leave three of those, so five came before the sun.
+  addDay(&days, "2026-12-20T08:00:00Z", 28, 43, 8, '-');
+  CHECK_TEXT(lastSun(26), "12-19T12:30");  // from 13:00
   // The same where no profile has the sun.
   addDay(&days, "2026-12-20T08:00:00Z", 28, 43);
   addDay(&days, "2026-12-21T08:00:00Z", kNone, 0);
   CHECK_TEXT(lastSun(26), "12-20T05:00");
-  // A day that covers more than its own time, as one that a restart brought back can, counts as that time.
+  // A day that tells of more time than it has, as one does when the client went on from a copy of before
+  // the last report (coveredOf()): the hours of its alarms are not those since the sun either. That holds
+  // while the hours reach back into that day, also from a day after it. Half an hour over is no such day.
   addDay(&days, "2026-12-21T08:00:00Z", 28, 28, 40);
+  CHECK_TEXT(lastSun(26), "not known");
+  CHECK_TEXT(lastSun(1), "not known");
+  addDay(&days, "2026-12-22T08:00:00Z", kNone, 0);
+  CHECK_TEXT(lastSun(26, "2026-12-22T16:12:00Z"), "not known");
+  CHECK_TEXT(lastSun(22, "2026-12-22T16:12:00Z"), "12-21T09:00");  // within the 22nd's day
+  days.clear();
+  addDay(&days, "2026-12-18T08:00:00Z", 28, 43);
+  addDay(&days, "2026-12-19T08:00:00Z", 28, 43);
+  addDay(&days, "2026-12-20T08:00:00Z", 28, 43);
+  addDay(&days, "2026-12-21T08:00:00Z", 28, 28, 24.5);
   CHECK_TEXT(lastSun(26), "12-20T14:00");
   // A day without a profile, with the hours in it or with it as the one before.
   panelday::DayMark bare;
@@ -769,6 +882,84 @@ static void testLastSun() {
   CHECK(lastSunOf(days, 0, 26) == 0 && lastSunOf(days, 26 * 3600, 26) == 0);
   CHECK(lastSunOf(days, 65535 * 3600u, 65535) == 0 && lastSunOf(days, utc("2026-12-21T16:12:00Z"), 65535) == 0);
   CHECK_TEXT(lastSun(1, "2026-12-17T16:12:00Z"), "not known");
+}
+
+// A client that goes back to a copy of before its last report, played poll by poll with the client's own
+// watch. It is always on, with a poll every five minutes and its daily report at 05:00, and has its last
+// steady sun on the 10th, up to the hour `sunEnds`. It writes its copy as the client does: every six
+// hours, at each alarm, when the sun is back, and at each report, where the day ends. With `fails`, that
+// last write fails on the 12th, and half an hour later the client starts again, from the copy that it has.
+// Gives each alarm with its hours and what the server takes the last sun for.
+static std::string alarmsOfClient(unsigned sunEnds, bool fails) {
+  std::string out;
+  panelday::Watch watch;
+  watch.setPollInterval(300000);
+  panelday::State copy = watch.state();
+  panelday::Strip days{};
+  const uint32_t failed = utc("2026-12-12T05:00:00Z");
+  uint32_t copied = 0;
+  uint32_t sun = 0;  // the last poll with steady sun
+  for (uint32_t now = utc("2026-12-08T05:05:00Z"); now <= utc("2026-12-14T06:00:00Z"); now += 300) {
+    if (fails && now == failed + 1800) {
+      watch.restore(copy);
+    }
+    const uint32_t ms = (uint32_t)((uint64_t)now * 1000);
+    const uint32_t hour = now % 86400 / 3600;
+    const bool sunny = now < utc("2026-12-11T00:00:00Z") && hour >= 14 && hour < sunEnds;
+    const panelday::Sample sample = {12.5f, sunny ? 17.5f : 2.5f, sunny ? 1.5f : 0.0f};
+    const uint32_t before = watch.darkSec();
+    const panelday::Change change = watch.addPoll(ms, sample, now);
+    if (watch.darkSec() == 0 && sunny) {
+      sun = now;
+    }
+    if (change.event == panelday::EVENT_DARK || change.event == panelday::EVENT_STILL_DARK) {
+      const uint32_t hours = change.darkSec / 3600;
+      const uint32_t earliest = lastSunOf(days, now, hours);
+      CHECK(earliest <= sun);
+      out += iso(now).substr(8, 8) + " " + std::to_string(hours) + " h: " +
+             (earliest == 0 ? std::string("not known") : iso(earliest).substr(8, 8)) + "; ";
+      watch.said();
+    }
+    if (now - copied >= 6 * 3600 || change.event != panelday::EVENT_NONE ||
+        (before >= panelday::DARK_SETTLE_SEC && watch.darkSec() == 0)) {
+      copy = watch.state();
+      copied = now;
+    }
+    if (now % 86400 == 5 * 3600) {
+      JsonDocument doc;
+      panelday::writeDay(watch.today(), watch.alert(), watch.darkSec(), doc.to<JsonObject>());
+      CHECK(watch.turnTo(now) && panelday::writeProfile(watch.slots(), doc.as<JsonObject>()));
+      panelday::DayMark day;
+      uint16_t dark = 0;
+      CHECK(panelday::readDay(doc.as<JsonObjectConst>(), now, &day, &dark));
+      CHECK(days.add(day));
+      watch.finishDay(ms);
+      if (!fails || now != failed) {
+        copy = watch.state();
+      }
+      copied = now;
+    }
+  }
+  CHECK(sun == utc("2026-12-10T00:00:00Z") + sunEnds * 3600 - 300);
+  return out;
+}
+
+static void testCopyFromBeforeAReport() {
+  // Sun until 23:00 on the 10th: the alarm comes on the 12th at 00:55, and writes the copy. Nothing more is
+  // written before the report at 05:00, whose write fails. The copy that comes back at 05:30 has the 19 hours
+  // 55 minutes of that day, which the next report tells again with its own 23 and a half. And the alarm's
+  // hours are short of the 4 hours 35 minutes from the copy to the restart, of which the report of the 12th
+  // has 4 hours 5. Counted back as they are told, the 50 hours of the repeat would end on the 11th at 02:00,
+  // three hours after the sun went. The server does not tell, for as long as the hours reach back into that
+  // day. (A profile shows sun from 13:30: the first poll with sun stands for the five minutes before it.)
+  CHECK_TEXT(alarmsOfClient(23, false), "12T00:55 26 h: 10T13:30; 13T00:55 50 h: 10T13:30; 14T00:55 74 h: 10T13:30; ");
+  CHECK_TEXT(alarmsOfClient(23, true), "12T00:55 26 h: 10T13:30; 13T05:30 50 h: not known; 14T05:30 74 h: not known; ");
+  // Sun until 18:00: the alarm comes on the 11th at 19:55, and the copy from before the report is that of
+  // 01:55. The repeat falls due 18 hours after the restart, before the next report: its hours are counted
+  // back from the report of the 12th, which is as it was told, and the time since that report makes up for
+  // what they lack. The repeat after it comes behind the report that tells a day twice.
+  CHECK_TEXT(alarmsOfClient(18, false), "11T19:55 26 h: 10T13:30; 12T19:55 50 h: 10T13:30; 13T19:55 74 h: 10T13:30; ");
+  CHECK_TEXT(alarmsOfClient(18, true), "11T19:55 26 h: 10T13:30; 12T23:30 50 h: 10T13:30; 13T23:30 74 h: not known; ");
 }
 
 static void testMissedHours() {
@@ -978,12 +1169,17 @@ static std::vector<int> makeLayer(uint32_t from, double unit, bool amount, int (
 
 // Clients over some weeks each, with the watch that they run (panelday::Watch): polls that miss hours, a
 // clock that is not set for a while after a start, sun in long runs and in bursts, restarts that go
-// back to a flash copy, a report each day, some of which are lost. At each alarm of the watch, the
-// earliest that the server takes the last steady sun for is held against when it was.
+// back to a flash copy, a report each day, some of which are lost, and at times a copy that is not
+// written when a day ends, so that a restart soon after goes back to one from before that day's report.
+// At each alarm of the watch, the earliest that the server takes the last steady sun for is held against
+// when it was. And at each report, what the server takes of its count (coveredOf()) is held against what
+// that count is made of, which the server cannot see.
 static void testLastSunOfClients() {
   unsigned long told = 0, whole = 0, near = 0, bursts = 0;
+  unsigned long judged = 0, refused = 0, twice = 0, twiceRefused = 0, wentBack = 0;
   for (int client = 0; client < 300; ++client) {
-    const bool steady = client % 3 == 0;  // one that is always on, with every report delivered
+    const bool steady = client % 3 == 0;  // one that is always on, with every report delivered,
+    const bool lossy = client % 3 == 1;   // and one whose copy is not written at times when a day ends
     const uint32_t spacing = 60 * (1 + roll(client % 2 == 0 ? 5 : 40));
     panelday::Watch watch;
     watch.setPollInterval(spacing * 1000);
@@ -995,16 +1191,30 @@ static void testLastSunOfClients() {
     uint32_t burst = 0;     // the last half hour with five minutes of sun that were not steady
     uint32_t lit = 0;       // the time of sun in a row that is on
     uint32_t litUntil = 0;  // and when it ends
+    // Of the count of the day under way: how much is from before the last report that the server has with a
+    // profile (`reported`), and how much is of polls without a clock. And the same of the count in the copy.
+    uint32_t reported = 0, oldSec = 0, noClockSec = 0, copyOldSec = 0, copyNoClockSec = 0;
+    uint32_t restartAt = 0;  // a restart that is still to come, 0 for none
+    const auto restart = [&]() {
+      watch.restore(copy);
+      oldSec = copyOldSec;
+      noClockSec = copyNoClockSec;
+      wentBack += copyOldSec != 0 ? 1 : 0;
+    };
     while (now < start + 21 * 86400) {
       uint32_t step = spacing + roll(20);
       if (!steady && roll(86400 / spacing) == 0) {
         step += roll(3) == 0 ? roll(40 * 3600) : roll(3 * 3600);  // the client is off, or its line is down
         if (roll(2) == 0) {
-          watch.restore(copy);
+          restart();
           clockFrom = now + step + (roll(3) == 0 ? roll(5 * 3600) : 0);
         }
       }
       now += step;
+      if (restartAt != 0 && now >= restartAt) {
+        restartAt = 0;
+        restart();
+      }
       const uint32_t ms = (uint32_t)((uint64_t)now * 1000);
       const bool clock = now >= clockFrom;
 
@@ -1016,7 +1226,9 @@ static void testLastSunOfClients() {
       lit = sunny ? lit + step : 0;
       const panelday::Sample sample = {12.5f, sunny ? 17.5f : 2.5f, sunny ? 1.5f : 0.0f};
       const uint32_t before = watch.darkSec();
+      const uint32_t counted = watch.today().seenSec;
       const panelday::Change change = watch.addPoll(ms, sample, clock ? now : 0);
+      noClockSec += clock ? 0 : watch.today().seenSec - counted;
       if (watch.darkSec() == 0 && sunny) {
         sun = now;
       } else if (lit >= 300) {
@@ -1044,6 +1256,8 @@ static void testLastSunOfClients() {
       if (now - copied >= 6 * 3600 || change.event != panelday::EVENT_NONE || (before > 3 * 3600 && sun == now)) {
         copy = watch.state();
         copied = now;
+        copyOldSec = oldSec;
+        copyNoClockSec = noClockSec;
       }
       if (now >= report) {
         JsonDocument doc;
@@ -1057,11 +1271,47 @@ static void testLastSunOfClients() {
         uint16_t dark = 0;
         CHECK(panelday::readDay(doc.as<JsonObjectConst>(), end, &day, &dark));
         panelday::readProfile(doc.as<JsonObjectConst>(), &day);
-        if (watch.today().seenSec != 0 && (steady || roll(12) != 0)) {
-          days.add(day);
+        const bool got = watch.today().seenSec != 0 && (steady || roll(12) != 0) && days.add(day);
+        if (got && panelday::hasProfile(day)) {
+          // The day as the server has it now, where the report before it in the strip is the last that it got.
+          for (uint8_t i = 1; i < days.size(); ++i) {
+            if (days.at(i).end != day.end || days.at(i - 1).end != reported) {
+              continue;
+            }
+            uint32_t covered = 0;
+            const bool taken = coveredOf(day, reported, &covered);
+            ++judged;
+            refused += taken ? 0 : 1;
+            twice += oldSec != 0 ? 1 : 0;
+            twiceRefused += oldSec != 0 && !taken ? 1 : 0;
+            // A count that is not taken has that much from before the day, or of polls that are in no half hour.
+            CHECK(taken || oldSec + noClockSec + 60 > COVERED_SLACK_SEC);
+            // Half a day that is told a second time does not go through, in a day that its profile has all of.
+            CHECK(!taken || oldSec <= 12 * 3600 || day.end - reported > 86400 + panelday::SLOT_SEC);
+            // No more is taken than was told. Of a client that is always on, all but the report's own half hour.
+            CHECK(!taken || covered <= day.seenMin * 60u);
+            CHECK(!steady || (taken && covered + panelday::SLOT_SEC + 60 >= day.seenMin * 60u));
+          }
+          reported = day.end;
         }
         watch.finishDay(ms);
-        copy = watch.state();
+        oldSec = 0;
+        noClockSec = 0;
+        // The write that ends the day in the copy fails at times. The copy is then one from before this report,
+        // with the count that the report told, until the next write. At times a restart comes first.
+        if (!lossy || roll(4) != 0) {
+          copy = watch.state();
+          copyOldSec = 0;
+          copyNoClockSec = 0;
+        } else {
+          if (got && panelday::hasProfile(day)) {
+            copyOldSec = copy.day.seenSec;
+          }
+          if (roll(2) == 0) {
+            restartAt = now + 1 + roll(3 * 3600);
+          }
+        }
+        copied = now;
         report += 86400;
         while (report <= now) {
           report += 86400;
@@ -1070,6 +1320,8 @@ static void testLastSunOfClients() {
     }
   }
   CHECK(told > 1000 && whole > 300 && bursts > 300 && near * 10 > whole * 7);
+  // Days that told time a second time, nearly all of them refused, and others refused for their polls without a clock.
+  CHECK(judged > 4000 && wentBack > 250 && twice > 150 && twiceRefused * 10 > twice * 9 && refused > twiceRefused + 40);
 }
 
 // Answers with holes, each on a record of any marks: every period after it, by the hours that the
@@ -1344,7 +1596,9 @@ int main() {
   testAlarms();
   testPartOfAPeriod();
   testEachByItself();
+  testCovered();
   testLastSun();
+  testCopyFromBeforeAReport();
   testMissedHours();
   testWholeAnswer();
   testLastSunOfClients();

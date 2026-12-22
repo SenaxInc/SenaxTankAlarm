@@ -159,6 +159,8 @@ static inline bool nwsContainsNoCase(const char *s, const char *word) {
 // Content-Length, at the last chunk, or when the peer closes; bodyError is set
 // for a framing error, a body cut short, an encoding it cannot decode, or more
 // than bodyMax bytes, and the body then ends early so the JSON parse fails.
+// A body of exactly bodyMax bytes is a whole one: only a byte of it beyond
+// that is too much, so its end is still read where the limit is reached.
 struct NwsHttpReader {
   NwsReadFn fn;
   void *ctx;
@@ -287,10 +289,6 @@ struct NwsHttpReader {
 
   int read() {
     if (bodyDone || bodyError) return -1;
-    if (bodyRead >= bodyMax) {
-      bodyError = true;
-      return -1;
-    }
     if (chunked) {
       for (;;) {
         if (chunkState == NWS_CHUNK_SIZE) {
@@ -307,6 +305,7 @@ struct NwsHttpReader {
             chunkState = NWS_CHUNK_CRLF;
             continue;
           }
+          if (bodyRead >= bodyMax) { bodyError = true; return -1; }  // a chunk with more
           const int c = rawByte();
           if (c < 0) { bodyError = true; return -1; }
           chunkLeft--;
@@ -325,6 +324,7 @@ struct NwsHttpReader {
     }
     if (hasLength) {
       if (bodyRead >= length) { bodyDone = true; return -1; }
+      if (bodyRead >= bodyMax) { bodyError = true; return -1; }  // a length of more
       const int c = rawByte();
       if (c < 0) { bodyError = true; return -1; }
       bodyRead++;
@@ -336,6 +336,7 @@ struct NwsHttpReader {
       else bodyDone = true;
       return -1;
     }
+    if (bodyRead >= bodyMax) { bodyError = true; return -1; }  // the peer sends more
     bodyRead++;
     return c;
   }

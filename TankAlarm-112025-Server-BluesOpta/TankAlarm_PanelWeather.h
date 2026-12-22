@@ -57,6 +57,11 @@ static const int THAW_PERIODS = 4;
 static const char NOT_KNOWN = '-';
 static const char NO_SNOW = '.';
 
+// By how much a day's count of the time that its polls covered may be over what its profile has room
+// for (coveredOf()). A client that has no clock yet after a start counts its polls and has no half
+// hour to put them in, and the count is told in whole minutes.
+static const uint32_t COVERED_SLACK_SEC = 3600UL;
+
 // ---- The record's characters ----
 
 inline char snowMark(float mm) {
@@ -417,6 +422,61 @@ inline bool hadNoSun(const panelday::Strip &days, uint32_t half) {
   return false;
 }
 
+// How much of one of a client's days its polls covered, in seconds: the day is `day`, and began at
+// `began`, with the daily report before it. False where the count is not that of this day.
+//
+// The report tells it to the minute ("seen"). The client keeps that count in the state that it writes
+// to flash: every six hours, and when a daily report has gone out, where the day ends. If the write
+// after a report fails and a restart follows before the next one, the client goes on from the copy of
+// before the report, which holds the count of the day that the report told. The next report then tells
+// the time of two days as one day's. An alarm's hours come from the same copy: they lack what the
+// polls covered between that copy and the restart, and the report before has its part of that.
+//
+// A day's profile does not go wrong so: its half hours are placed by the clock, and the client empties
+// each that no poll came in (panelday::Watch). So the count is held against it. A profile has room for
+// what it knows, for less than SLOT_MIN_SEC in each half hour that it does not know, and for the
+// report's own half hour and a day's time from before the profile, which are in none. A count that is
+// over that by more than COVERED_SLACK_SEC is not this day's alone: then nobody knows what the hours
+// of an alarm are worth, and the server does not tell since when there was no sun (lastSunOf()). Of
+// any other count no more is taken than the profile knows.
+//
+// This does not see a copy that held no more than about an hour of the day before, as that of a client
+// which had been off for most of that day. The count then fits its profile, and the hours can still
+// lack up to the six hours between two writes of the copy: what lastSunOf() gives can then be that much
+// too late.
+inline bool coveredOf(const panelday::DayMark &day, uint32_t began, uint32_t *covered) {
+  if (day.end <= began) {
+    return false;
+  }
+  const uint32_t reportHalf = day.end - day.end % panelday::SLOT_SEC;  // where the report's own half hour begins
+  // The day's time in half hours that the profile knows, and the most that polls can have covered of the
+  // rest: at first, of the report's own half hour.
+  uint32_t known = 0;
+  uint32_t room = day.end - (began > reportHalf ? began : reportHalf);
+  for (uint8_t slot = 0; slot < panelday::SLOTS; ++slot) {
+    const uint32_t ends = (panelday::heldHalf(day.end, slot) + 1UL) * panelday::SLOT_SEC;
+    if (ends <= began) {
+      continue;  // a half hour of the day before
+    }
+    const uint32_t part = ends - began < panelday::SLOT_SEC ? ends - began : panelday::SLOT_SEC;
+    if (panelday::levelAt(day, slot) != panelday::LEVEL_UNKNOWN) {
+      known += part;
+    } else {
+      room += part < panelday::SLOT_MIN_SEC ? part : panelday::SLOT_MIN_SEC - 1UL;
+    }
+  }
+  const uint32_t profile = (uint32_t)panelday::SLOTS * panelday::SLOT_SEC;
+  if (reportHalf >= profile && reportHalf - profile > began) {
+    room += reportHalf - profile - began;  // a day longer than its profile
+  }
+  const uint32_t seen = day.seenMin * 60UL;
+  if (seen > known + room + COVERED_SLACK_SEC) {
+    return false;
+  }
+  *covered = seen < known ? seen : known;
+  return true;
+}
+
 // The earliest that a panel can have had its last steady sun, for an alarm at the time `at` that tells
 // of `hours` without it: in UTC seconds, 0 where the client's daily reports do not tell.
 //
@@ -425,7 +485,8 @@ inline bool hadNoSun(const panelday::Strip &days, uint32_t half) {
 // much of its day they covered, but of the time since the last report nobody knows it yet. So the
 // hours are counted back from that report, through the covered time of one day after the other. In
 // the day that they end in, the rest of the covered time was before that sun, which so came at least
-// that long after the day began.
+// that long after the day began. Where the hours reach a day whose count is not its own (coveredOf()),
+// they are not those since the sun either, and this gives 0.
 //
 // From there on, the half hours that a report shows without sun are passed over. The first that
 // has sun ends this, also when it was a burst too short to be steady: five minutes of sun are enough
@@ -441,8 +502,10 @@ inline uint32_t lastSunOf(const panelday::Strip &days, uint32_t at, uint32_t hou
     if (!panelday::hasProfile(day) || !panelday::hasProfile(before)) {
       return 0;  // its end can be when its note arrived, later than its report was made
     }
-    const uint32_t length = day.end - before.end;
-    const uint32_t covered = day.seenMin * 60UL < length ? day.seenMin * 60UL : length;
+    uint32_t covered = 0;
+    if (!coveredOf(day, before.end, &covered)) {
+      return 0;  // the client went on from an older copy of its state: its hours are not those since the sun
+    }
     if (covered < left) {
       left -= covered;
       continue;

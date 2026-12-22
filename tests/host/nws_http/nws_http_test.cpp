@@ -335,6 +335,57 @@ static void testHttpFailures() {
     CHECK(r.readHead());
     CHECK(readAllBody(r).size() == 100 && r.bodyError);
   }
+  // A body of exactly the limit is a whole one in each framing, read to its end; one byte more is not, and
+  // of that one no more than the limit is given out. (step: the bytes that the source gives at a time.)
+  for (const size_t step : {(size_t)1, (size_t)7, (size_t)256}) {
+    for (const size_t size : {(size_t)1, (size_t)64, (size_t)100, (size_t)300}) {
+      const std::string exact(size, 'e');
+      const std::string responses[] = {
+          "HTTP/1.1 200 OK\r\nContent-Length: " + std::to_string(size) + "\r\n\r\n" + exact,
+          "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n" + chunk(exact, 64, false),
+          "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n" + chunk(exact, 1000, true),
+          "HTTP/1.1 200 OK\r\n\r\n" + exact,
+      };
+      for (const std::string &response : responses) {
+        for (const long over : {0L, 1L, -1L}) {
+          Source s;
+          s.data = response;
+          s.step = step;
+          NwsHttpReader r;
+          r.begin(sourceRead, &s, (uint32_t)((long)size - over));  // the limit: the body's size, one less, one more
+          CHECK(r.readHead());
+          const std::string got = readAllBody(r);
+          if (over == 1) {
+            CHECK_MSG(got.size() == size - 1 && r.bodyError && !r.finishBody(), "size %zu step %zu", size, step);
+          } else {
+            CHECK_MSG(got == exact && r.bodyDone && !r.bodyError && r.finishBody(), "size %zu step %zu over %ld",
+                      size, step, over);
+          }
+        }
+      }
+    }
+  }
+  // A limit of nothing: an empty body is whole, and any byte is too much.
+  for (const char *empty : {"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
+                            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+                            "HTTP/1.1 204 No Content\r\n\r\n"}) {
+    Source s;
+    s.data = empty;
+    NwsHttpReader r;
+    r.begin(sourceRead, &s, 0);
+    CHECK(r.readHead());
+    CHECK_MSG(readAllBody(r).empty() && r.finishBody(), "%s", empty);
+  }
+  for (const char *one : {"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\nx",
+                          "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nx\r\n0\r\n\r\n",
+                          "HTTP/1.1 200 OK\r\n\r\nx"}) {
+    Source s;
+    s.data = one;
+    NwsHttpReader r;
+    r.begin(sourceRead, &s, 0);
+    CHECK(r.readHead());
+    CHECK_MSG(readAllBody(r).empty() && r.bodyError && !r.finishBody(), "%s", one);
+  }
   // Malformed chunk framing
   const char *badChunks[] = {"zz\r\nab\r\n0\r\n\r\n", "2\r\nabX\r\n0\r\n\r\n", "\r\n", "FFFFFFFFF\r\n"};
   for (const char *c : badChunks) {
@@ -357,14 +408,14 @@ static void testHttpFailures() {
   }
 }
 
-static DeserializationError parseFramed(const std::string &resp, long closeAt, long failAt) {
+static DeserializationError parseFramed(const std::string &resp, long closeAt, long failAt, uint32_t bodyMax = 4096) {
   Source s;
   s.data = resp;
   s.step = 3;
   s.closeAt = closeAt;
   s.failAt = failAt;
   NwsHttpReader r;
-  r.begin(sourceRead, &s, 4096);
+  r.begin(sourceRead, &s, bodyMax);
   if (!r.readHead()) return DeserializationError::InvalidInput;
   JsonDocument filter, doc;
   filter["features"][0]["properties"]["stationIdentifier"] = true;
@@ -398,6 +449,22 @@ static void testBodyFraming() {
     CHECK_MSG(parseFramed(full, -1, (long)cut) == DeserializationError::IncompleteInput, "fail %zu", cut);
   }
   CHECK(parseFramed(full, (long)lastChunkEnd, -1) == DeserializationError::Ok);  // trailers are not needed
+  // An answer of exactly the limit is taken, in each framing, and one that is a byte longer is not: neither
+  // where the byte is of the JSON value, nor where it is white space after it.
+  for (const std::string &text : {json, json + "\n", json + "  \r\n"}) {
+    const uint32_t size = (uint32_t)text.size();
+    const std::string framed[] = {
+        "HTTP/1.1 200 OK\r\nContent-Length: " + std::to_string(size) + "\r\n\r\n" + text,
+        chunkedHead + chunk(text, 7, false),
+        chunkedHead + chunk(text, text.size(), true),
+        "HTTP/1.1 200 OK\r\n\r\n" + text,
+    };
+    for (const std::string &response : framed) {
+      CHECK(parseFramed(response, -1, -1, size) == DeserializationError::Ok);
+      CHECK(parseFramed(response, -1, -1, size + 1) == DeserializationError::Ok);
+      CHECK(parseFramed(response, -1, -1, size - 1) != DeserializationError::Ok);
+    }
+  }
   // A close-delimited body ended by an error rather than a close
   const std::string closeDelim = "HTTP/1.1 200 OK\r\n\r\n" + json + "   ";
   CHECK(parseFramed(closeDelim, -1, (long)closeDelim.size() - 1) == DeserializationError::IncompleteInput);
