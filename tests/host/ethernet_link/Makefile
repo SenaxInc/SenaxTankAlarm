@@ -4,8 +4,9 @@
 # is away stays up, and a server whose link has not come up since its start restarts for it a few
 # times and then comes to rest.
 # And for the hardware (MAC) address that a start prints, ethernetHardwareAddress() in that sketch
-# and in TankAlarm-112025-Viewer-BluesOpta/TankAlarm-112025-Viewer-BluesOpta.ino, with the
-# viewer's initializeEthernet().
+# and in TankAlarm-112025-Viewer-BluesOpta/TankAlarm-112025-Viewer-BluesOpta.ino.
+# And for the viewer's network address in that sketch, initializeEthernet(), beginEthernet() and
+# serviceEthernet(): the router's, or the fallback address for as long as the router gives none.
 # See README.md.
 #
 #   make -C tests/host/ethernet_link test
@@ -51,9 +52,16 @@ LIFT_VARIABLES := gLastLinkCheckMillis gLastLinkState gLinkDownSinceMs gEthRecov
 LIFT_FUNCTIONS := dfuKickWatchdog safeSleep ethRestartMarkRead ethRestartMarkWrite ethRestartMarkTake \
                   ethernetBegin ethernetHardwareAddress initializeEthernet serviceEthernetLink
 COMMON_DEFINES := WATCHDOG_TIMEOUT_SECONDS
-# From the viewer sketch: its Ethernet start and the address it prints. (The test includes these
-# in a namespace of their own: the names are the server's too.)
-VIEWER_FUNCTIONS := ethernetHardwareAddress initializeEthernet
+# From the viewer sketch: its network address. (The test includes these in a namespace of their
+# own: some of the names are the server's too.) A variable that joins the list joins the test's
+# viewer::startRam().
+VIEWER_DEFINES   := ETH_START_WAIT_MS ETH_POLL_MS ETH_LOOK_INTERVAL_MS ETH_ROUTER_PATIENCE_MS \
+                    ETH_FALLBACK_LOOK_MS ETH_ROUTER_RETRY_MS ETH_ROUTER_RETRY_MAX_MS ETH_ROUTER_TRY_MS \
+                    ETH_HARDWARE_RETRY_MS ETH_HARDWARE_RETRY_MAX_MS
+VIEWER_VARIABLES := gEthernetAddress gEthernetAskedMs gRouterPatienceMs gRouterRetryMs \
+                    gHardwareRetryMs gLastEthernetLookMs gEthernetTold
+VIEWER_FUNCTIONS := dfuKickWatchdog ethernetHardwareAddress ethernetHasAddress ethernetInterfaceMade \
+                    askForAddress beginEthernet printEthernetAddress initializeEthernet serviceEthernet
 
 LIFT          := $(SUITE_DIR)/../tools/lift_from_sketch.py
 LIFTED        := $(BUILD_DIR)/ethernet_link_lifted.inc
@@ -82,7 +90,8 @@ $(LIFTED): $(SKETCH) $(LIFT) $(SUITE_DIR)/Makefile
 
 $(VIEWER_LIFTED): $(VIEWER) $(LIFT) $(SUITE_DIR)/Makefile
 	@mkdir -p $(BUILD_DIR)
-	$(PYTHON) $(LIFT) $(VIEWER) $@.part $(addprefix --function ,$(VIEWER_FUNCTIONS))
+	$(PYTHON) $(LIFT) $(VIEWER) $@.part $(addprefix --define ,$(VIEWER_DEFINES)) \
+	  $(addprefix --variable ,$(VIEWER_VARIABLES)) $(addprefix --function ,$(VIEWER_FUNCTIONS))
 	mv $@.part $@
 
 $(COMMON_LIFTED): $(COMMON_H) $(LIFT) $(SUITE_DIR)/Makefile

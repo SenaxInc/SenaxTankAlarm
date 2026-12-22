@@ -319,7 +319,8 @@ static void clear(const std::string &path) {
   unlink((path + ".unread").c_str());
 }
 
-// What the reader answered, with the text it handed out (freed here).
+// What the reader answered, with the text it handed out (freed here). Each time it must also tell
+// whether the file was unread for want of memory alone.
 struct Loaded {
   TankAlarmStored stored;
   bool gaveText;
@@ -330,8 +331,11 @@ struct Loaded {
 static Loaded load(const std::string &path, size_t maxBytes) {
   char *text = (char *)0x1;  // must be set by the reader, also when it has nothing
   size_t len = 12345;
+  bool noMemory = !fault::mallocFails;  // must be set too
   Loaded out;
-  out.stored = tankalarm_posix_read_saved(path.c_str(), maxBytes, &text, &len);
+  out.stored = tankalarm_posix_read_saved(path.c_str(), maxBytes, &text, &len, &noMemory);
+  CHECK(noMemory == (out.stored == TANKALARM_STORED_UNREAD &&
+                     (fault::mallocFails || fault::fopenErrno == ENOMEM || fault::statErrno == ENOMEM)));
   out.gaveText = (text != nullptr);
   out.len = len;
   if (text != nullptr) {

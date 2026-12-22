@@ -159,10 +159,12 @@ for name in ['isValidClientUid', 'fnv1a32', 'findClientMetadata', 'findOrCreateC
              # (master's, since the PR on clients without monitors): its metadata, its
              # number of monitors, when it was heard; and noteClientHeard(), which
              # handleAlarm()'s system alarms call since that PR.
-             'addClientMetadataFields', 'configuredMonitorCount', 'addConfigOnlyClientFields',
+             'addClientMetadataFields', 'configuredMonitorCount', 'configuredOnSolar', 'addConfigOnlyClientFields',
              'noteClientHeard',
              # The clients' metadata as flash keeps it, for a restart of the server.
-             'saveClientMetadataCache', 'loadClientMetadataCache',
+             'saveClientMetadataCache', 'fillClientMetadata', 'loadClientMetadataCache',
+             # Whether two texts are one phone number, for the recipients of an alarm's text.
+             'phoneDigits', 'samePhoneNumber',
              # The panel estimates (PR 348), whole.
              'unlinkPanelClient', 'foldPanelEstimates', 'notePanelEstimateInputs', 'notePanelEstimateInputsDue',
              'notePanelEstimateConfig', 'addPanelEstimateStatus', 'savePanelEstimates', 'savePanelEstimatesIfDue',

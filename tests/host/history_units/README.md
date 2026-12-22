@@ -33,6 +33,16 @@ This suite tests both halves:
     line's name then ends with its unit. It goes by the sensors in the chart's legend (the site
     filter; the first eight): also one with no reading in the chosen range, whose line's name
     the legend still lists.
+  - *The filters* keep the site and the sensor that were chosen when the data is loaded again.
+    They fell back to "All" at each load, and choosing a sensor loads the data: so it never did
+    anything. A sensor is known by its client and number, not by its place in the list; a site's
+    list has its own sensors only.
+  - *Without the internet* the chart library does not come. The page stopped there and showed
+    nothing at all; now it says so in each chart's place, and the cards, the filters and the file
+    work. The same goes for the library without its part for dates.
+  - *The line under the summary* says which readings the page shows, and what the server keeps
+    besides: it named the flash and the FTP server among the sources of a chart that has the
+    readings in memory only.
   - *Export CSV*: the file as it was, column for column, while every reading in it is in inches;
     else `Site,Sensor,Timestamp,Value,Unit` with each reading's unit, quoted. A sensor with no
     reading in the chosen range has no line in the file and no say in its layout (the layout and
@@ -72,5 +82,5 @@ and `BUILD_DIR=` another build folder, to run the suite on another branch's code
 
 Not covered: the page in a real browser and what Chart.js draws; the rest of `sendHistoryJson()`
 (the readings, the 24 hour change, the alarms and voltages); float switches, which the page still
-shows as a level; and the page's other wording ("Tanks" in a site's count, `tank_history.csv`),
-which is as it was.
+shows as a level; and the name of the exported file, which is `tank_history.csv` for every kind of
+sensor.

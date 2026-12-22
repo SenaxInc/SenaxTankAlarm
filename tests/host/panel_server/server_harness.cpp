@@ -4583,7 +4583,7 @@ static void testPageOfClientWithoutSensors() {
   const std::string one = "{\"c\":\"dev:1\",\"s\":\"One\",\"a\":false,\"u\":0,\"tc\":0}";
   CHECK_TEXT(configOnlyJson(),
              "[" + one + ",{\"c\":\"dev:860000000000001\",\"s\":\"Silas Config\",\"a\":false,\"u\":0,"
-             "\"v\":12.9,\"ve\":1.79651883e9,\"tc\":0,\"pan\":{\"st\":\"ok\",\"at\":1796518800,\"day\":1796518800,"
+             "\"v\":12.9,\"ve\":1796518830,\"tc\":0,\"pan\":{\"st\":\"ok\",\"at\":1796518800,\"day\":1796518800,"
              "\"sun\":829,\"v\":19.2,\"w\":54.9,\"usual\":829}}]");
   dailyReport(kSilas, "Silas", 1796000400UL + 7UL * 86400UL, 266);
   dailyReport(kSilas, "Silas", 1796000400UL + 8UL * 86400UL, 266);

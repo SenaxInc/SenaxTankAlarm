@@ -46,7 +46,7 @@ Below them stands one section per site. Its dots are the clients of the site: gr
 | Part | Meaning |
 |---|---|
 | Type, name, `#` | What is measured, the name from the configuration, and the number you gave the sensor |
-| Large value | The last reading: inches, psi, rpm and so on. A float switch shows ON or OFF. **FAULT** in red means that the sensor itself fails |
+| Large value | The last reading: a tank's level in feet and inches (up to v2.3.1 in inches alone for a client's first tank), anything else in its unit, such as psi or rpm. A float switch shows ON or OFF. **FAULT** in red means that the sensor itself fails |
 | mA | The raw current of a 4-20 mA sensor |
 | Trend line | Up to 90 stored readings (tanks, gas and flow) |
 | `+9.3 in/24h` | The change over the 24 hours before the reading. It is left out where there is no reading that old |
@@ -62,7 +62,11 @@ A reading is as old as it says. A client sends its readings once a day with its 
 - **Snooze Reminders** (only during an alarm) stops the repeated messages about this alarm. The alarm stays on the page, and the snooze ends with it. Everybody who gets the alarm is told who snoozed it. Texting SNOOZE does the same.
 - **Clear Relay** tells the client to switch off the relays that this sensor's alarm switched on. See [Relay Control](RELAY_CONTROL_GUIDE.md) for what relays can do in this version.
 
-The page refreshes itself every 60 seconds, and every 10 seconds while an update is on its way. That refresh reads what the server already has. Only **Update** reaches the field.
+The page refreshes itself every 60 seconds, and every 10 seconds while an update is on its way. That refresh reads what the server already has. Only **Update** reaches the field. When the server does not answer, the cards stay as they are, and the line above them says since when. (Up to v2.3.1 only a short message at the edge of the page says so.)
+
+### The Banner About Firmware
+
+A yellow banner at the top says when a newer version for the server waits in Notehub, and how many clients run an older firmware than the server. You switch the two messages on or off under **Server Settings → Update Policy**. How to update: [Firmware Update Guide](FIRMWARE_UPDATE_GUIDE.md).
 
 ---
 
@@ -87,7 +91,7 @@ The page refreshes itself every 60 seconds, and every 10 seconds while an update
 - **+ Add Client** opens the configuration page for a client of this site. You need its UID.
 - **Edit Config** opens the client's configuration.
 - **Expect Update** tells the server which firmware version the client should report soon. Leave the field empty for the server's own version. Until the client reports it, the page shows "OTA pending", and after 26 hours "stalled". It installs nothing: updates are started in Notehub, see the [Firmware Update Guide](FIRMWARE_UPDATE_GUIDE.md).
-- **Remove Client** deletes the client's readings, configuration and calibration from the server after a question. With FTP archiving on, the server first writes a client that is older than 30 days to the FTP server. This cannot be undone. A client that still runs comes back with its next report.
+- **Remove Client** takes the client off these pages and deletes its configuration from the server, after a question. With FTP on, the server first writes the records of a client that was heard for 30 days or more to the FTP server. When that fails, the message says so and the Serial Monitor page says why (firmware up to v2.3.1 does not tell it). The removal cannot be undone. A client that still runs comes back with its next report. Two things stay: its curves on the History page, until they are 90 days old, and its lines on the [Calibration](#calibration) page, where its sensors are then listed without a site. The lines count again as soon as a client with this UID is set up: **Reset** them if it will have other sensors.
 
 **Client UID Quick Reference** lists the UIDs. Click one to copy it.
 
@@ -110,9 +114,9 @@ Every field is explained in the [Client Installation Guide, section 4](CLIENT_IN
 
 A measured level and the sensor's current at the same moment make one point. From two points on, the server works out the sensor's real scale and sends it to the client. How to take good points is in the [Sensor Calibration Guide](SENSOR_CALIBRATION_GUIDE.md).
 
-- **Add Calibration Reading** pairs the level you enter with the current that the client reported **last**. The time you enter is only noted. So first press **Update** on the sensor's card, wait for the fresh reading, open this page again, and then enter the level you measured.
-- **Calibration Status** shows each calibrated sensor: number of points, fit (R², best near 100 %), slope, and warnings behind the ⚠️ sign, such as too few points or a narrow range.
-- **Calibration Log** lists the points. A point outside 4-20 mA is kept but not used.
+- **Add Calibration Reading** pairs the level you enter with the current that the client reported **last**. The time you enter is only noted. So first press **Update** on the sensor's card, wait for the fresh reading, and then enter the level you measured. The line below **Select Sensor** shows that current and its age. (Up to v2.3.1 it is not shown, and the page keeps the current it had when it was opened: open the page again first.)
+- **Calibration Status** shows each calibrated sensor: number of points, fit (R², best near 100 %), slope, how far that is from the one of the sensor's range, and warnings behind the ⚠️ sign, such as too few points or a narrow range. **Drift Analysis** at the end of the page explains the difference.
+- **Calibration Log** lists the newest 50 points. A point taken without a valid current is kept but not used.
 - **Reset** deletes all points of a sensor. Single points cannot be deleted.
 
 ---
@@ -138,7 +142,8 @@ Things to know:
 
 ## Contacts
 
-- **+ Add Contact** takes a name, a phone number with country code (`+15555550123`), an email address or both, and the alarms this person gets. **With no alarm ticked, the person gets every alarm.**
+- **+ Add Contact** takes a name, a phone number with country code (`+15555550123`), an email address or both, and the alarms this person gets. To choose from are the sensors whose configuration has an alarm or unload tracking. (Up to v2.3.1 only sensors that have already had an alarm.)
+- **With no alarm ticked, the person gets every alarm.** The list then shows **All alarms** beside the name. (Up to v2.3.1 it shows nothing, and the last alarm goes without a question when you press its ×: from then on the person gets every alarm.)
 - The boxes **SMS** and **Email Alerts** in the list switch texts and emails for that person.
 - **SMS Opt-Out List** and **Email Opt-Out List** show who has texted STOP or unsubscribed. The server sends them nothing. **Remove** takes somebody off the list, but the carrier may still block a number until its owner texts START.
 - **Daily Report** sets the time, the time zone and the recipients of the daily email. Tick **Observe DST** while daylight saving time is in effect: the server does not change it by itself.
@@ -151,7 +156,7 @@ A person gets a welcome text when SMS is switched on for them. People can text S
 
 The email itself is laid out by the script or service that receives the server's note. With the script from the Email Setup Guide, these fields take effect: **Email Subject** (`{date}` is replaced), **Company/Organization Name** and **Include Server Name**. The other options are stored and passed on, for a layout of your own.
 
-Press **Save Format** to keep a change. **Preview Email** shows an example. **Reset to Defaults** only fills the form: save it to keep it.
+Press **Save Format** to keep a change. **Preview Email** shows an example. **Reset to Defaults** only fills the form: save it to keep it. When the page says that the saved format was not loaded, reload it: it does not save over a format that it could not read. (Up to v2.3.1 it does.)
 
 ---
 
@@ -168,9 +173,9 @@ The [Server Installation Guide](SERVER_INSTALLATION_GUIDE.md#6-server-settings) 
 
 ## Serial Monitor
 
-The upper box shows the server's own messages and refreshes every 5 seconds. **Clear Display** empties the box, not the server's memory. The server keeps 60 messages, and none over a restart. (Up to v2.3.1 the page shows the first 50 of them, so on a full log the 10 newest are missing.)
+The upper box shows the server's own messages and refreshes every 5 seconds. **Clear Display** empties the box, not the server's memory: after it, only new messages appear. The server keeps 60 messages, and none over a restart. (Up to v2.3.1 the page shows the first 50 of them, so on a full log the 10 newest are missing, and a cleared box fills again at the next refresh.)
 
-For a client's messages, choose the client and press **Add Client Panel**, then **Request Logs**. The client sends its last 20 messages at its next check for requests: within 10 minutes on grid power, within an hour on solar. The server keeps the messages of five clients.
+For a client's messages, choose the client and press **Add Client Panel**, then **Request Logs**. The client sends its last 20 messages at its next check for requests: within 10 minutes on grid power, within an hour on solar. The panel looks for them every 30 seconds. (Up to v2.3.1 only when you press **Refresh**.) The server keeps the messages of five clients. A sixth takes the place of the one that was used longest ago. (Up to v2.3.1 the messages of a sixth are not kept until the server restarts.)
 
 ---
 
@@ -178,7 +183,7 @@ For a client's messages, choose the client and press **Add Client Panel**, then 
 
 The last 50 things that the server handed to its Notecard or took in: texts, emails, configurations, relay commands, viewer summaries, opt-outs. Filter by type, status or text, and save the list with **Export CSV**.
 
-**Outbox** means that the Notecard took the message, not that it arrived. Whether Notehub passed it on is in Notehub's own event list. **Cancel** stops the server from sending a configuration again and takes it out of the Notecard if it is still there. The list starts empty after a restart.
+**Outbox** means that the Notecard took the message, not that it arrived. Whether Notehub passed it on is in Notehub's own event list. A configuration gets a second entry when the client has answered: *applied*, or *failed* with the reason. (Up to v2.3.1 it does not.) **Cancel** stops the server from sending a configuration again and takes it out of the Notecard if it is still there. The list starts empty after a restart.
 
 ---
 
@@ -193,8 +198,8 @@ The pages use a JSON interface that a script can use too, after a login. It is d
 | What you see | What to do |
 |---|---|
 | Back at the login page | Somebody else signed in, or the server restarted. Sign in again |
-| "Failed to load: Request timed out (server busy)" | The server is busy, for example with an FTP backup, which can take minutes. The page tries again by itself |
+| "Failed to load: Request timed out (server busy)", or "Not refreshed since ..." | The server is busy, for example with an FTP backup, which can take minutes. The page tries again by itself |
 | No data on any card, **Unpause** in the menu | The server is paused. Press **Unpause** |
 | One card does not change after **Update** | Look at the client's power and signal, and in Notehub at the client's last session. See [Troubleshooting](TROUBLESHOOTING_GUIDE.md) |
-| History page without any data | The browser cannot reach `cdn.jsdelivr.net` (see [History](#history)) |
+| History page without charts, up to v2.3.1 without any data | The browser cannot reach `cdn.jsdelivr.net` (see [History](#history)) |
 | Old layout after a firmware update | Reload the page with Ctrl+F5 |

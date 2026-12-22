@@ -51,15 +51,19 @@ static void change(const char *name, const char *ot, const char *st, const char 
 }
 
 int main() {
-  // Tank with no unit: feet and inches; under a foot, inches alone (formatLevel).
+  // A tank's level, in inches whether its record names them (the server's do) or no unit: feet and
+  // inches; under a foot, inches alone (formatLevel). Rounded before it is split: never 12.0".
   value("tank no unit", "tank", "currentLoop", "", 50.5f, "", "Level:  ", "4' 2.5\"");
   value("tank exactly a foot", "tank", "", "", 12.0f, "", "Level:  ", "1' 0.0\"");
   value("untyped under a foot", "", "", "", 7.0f, "", "Level:  ", "7.0\"");
   value("tank empty", "tank", "", "", 0.0f, "", "Level:  ", "0.0\"");
+  value("tank inches", "tank", "analog", "inches", 43.84f, "", "Level:  ", "3' 7.8\"");
+  value("tank in", "tank", "analog", "in", 43.84f, "", "Level:  ", "3' 7.8\"");
+  value("tank a hair under three feet", "tank", "", "inches", 35.97f, "", "Level:  ", "3' 0.0\"");
+  value("tank a hair under a foot", "tank", "", "", 11.96f, "", "Level:  ", "1' 0.0\"");
   value("tank negative", "tank", "", "", -1.0f, "", "Level:  ", "--");
   value("tank NaN", "tank", "", "", NAN, "", "Level:  ", "--");
-  // Tank with a unit: value and unit, "inches" shortened.
-  value("tank inches", "tank", "analog", "inches", 43.84f, "", "Level:  ", "43.8 in");
+  // Tank with another unit: value and unit.
   value("tank cm", "tank", "analog", "cm", 120.0f, "", "Level:  ", "120.0 cm");
   // Other sensors read their unit, or the type default.
   value("gas psi", "gas", "currentLoop", "psi", 41.26f, "", "Value:  ", "41.3 psi");
@@ -69,7 +73,8 @@ int main() {
   value("gas negative", "gas", "", "psi", -2.0f, "", "Value:  ", "-2.0 psi");
   // Unit case: inches/psi/rpm/gpm in any case print like the dashboard; others as sent.
   value("legacy PSI", "gas", "", "PSI", 41.26f, "", "Value:  ", "41.3 psi");
-  value("Inches", "tank", "", "Inches", 43.84f, "", "Level:  ", "43.8 in");
+  value("Inches", "tank", "", "Inches", 43.84f, "", "Level:  ", "3' 7.8\"");
+  value("inches, no tank", "engine", "", "Inches", 43.84f, "", "Value:  ", "43.8 in");
   value("RPM", "rpm", "", "RPM", 1800.0f, "", "Value:  ", "1800.0 rpm");
   value("GPM", "flow", "", "GPM", 3.5f, "", "Value:  ", "3.5 gpm");
   value("other unit as sent", "tank", "", "CM", 120.0f, "", "Level:  ", "120.0 CM");
@@ -101,7 +106,8 @@ int main() {
   }
 
   change("tank no unit", "tank", "", "", 1.24f, true, "+1.2\"");
-  change("tank inches", "tank", "", "inches", -2.04f, true, "-2.0 in");
+  change("tank inches", "tank", "", "inches", -2.04f, true, "-2.0\"");
+  change("tank cm", "tank", "", "cm", -2.04f, true, "-2.0 cm");
   change("gas", "gas", "", "psi", 0.5f, true, "+0.5 psi");
   change("legacy PSI", "gas", "", "PSI", 0.5f, true, "+0.5 psi");
   change("float has none", "tank", "digital", "", 1.0f, false, "");

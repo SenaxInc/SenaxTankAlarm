@@ -4,7 +4,8 @@
 # (ftpRestoredFileUsable()), folders made level by level (ftpMakeDirs()), a plain FTP session that
 # ends where a reply is lost (ftpSendCommand()), the watchdog's guard and the listener's pause
 # while an FTP job runs (ftpJobBegin(), ftpJobEnd()), and the automatic backup's wait after a save
-# (armFtpAutoBackup(), runFtpAutoBackupIfDue()). See README.md.
+# (armFtpAutoBackup(), runFtpAutoBackupIfDue()), and what is archived on the FTP server: a month
+# (archiveMonthToFtp()) and a removed client (archiveClientToFtp()). See README.md.
 #
 #   make -C tests/host/ftp_transfer test ARDUINOJSON_DIR=/path/to/ArduinoJson/src   # v7.4.3
 #
@@ -19,6 +20,10 @@
 SUITE_DIR := $(patsubst %/,%,$(dir $(abspath $(lastword $(MAKEFILE_LIST)))))
 REPO_ROOT := $(abspath $(SUITE_DIR)/../../..)
 SERVER    ?= $(REPO_ROOT)/TankAlarm-112025-Server-BluesOpta/TankAlarm-112025-Server-BluesOpta.ino
+# The folder of WarmTierStore.h, whose rows and readings the archives are made of.
+WARM_DIR  ?= $(REPO_ROOT)/TankAlarm-112025-Server-BluesOpta
+# TankAlarm_ChargerWatch.h: a client's record has what is known of its solar charger.
+COMMON_DIR := $(REPO_ROOT)/TankAlarm-112025-Common/src
 BUILD_DIR ?= $(SUITE_DIR)/build
 
 ARDUINOJSON_DIR ?=
@@ -28,7 +33,7 @@ PYTHON   ?= python3
 CXXFLAGS := -std=gnu++14 -Wall -Wextra
 # The lifted code is found in the build folder alone (the test includes it with <>), so a copy
 # left beside the test cannot be built in its place.
-CPPFLAGS  = -I$(SUITE_DIR)/stub -I$(BUILD_DIR) -isystem $(ARDUINOJSON_DIR)
+CPPFLAGS  = -I$(SUITE_DIR)/stub -I$(BUILD_DIR) -I$(WARM_DIR) -I$(COMMON_DIR) -isystem $(ARDUINOJSON_DIR)
 # Only the plain build uses -Werror, as in warm_store: the sanitizers' instrumentation makes GCC
 # warn falsely in ArduinoJson (maybe-uninitialized), which that build leaves out.
 SANITIZE := -O1 -g -fsanitize=address,undefined,float-cast-overflow -fno-sanitize-recover=all \
@@ -52,13 +57,22 @@ DEFINES   := FTP_PATH_DEFAULT FTP_TIMEOUT_MS FTP_MAX_FILE_BYTES FTP_UPLOAD_PART_
              FTP_BACKUP_TEST_FORCE_ONE_RETRY FTP_BACKUP_TEST_FORCE_ONE_RETRY_TARGET \
              MAX_CLIENT_CONFIG_SNAPSHOTS CLIENT_CONFIG_SNAPSHOT_PAYLOAD_MAX CLIENT_CONFIG_CACHE_LINE_MAX \
              SERVER_CONFIG_PATH CONTACTS_CONFIG_PATH CLIENT_CONFIG_CACHE_PATH CALIBRATION_LOG_PATH \
-             SENSOR_REGISTRY_PATH CLIENT_METADATA_CACHE_PATH PANEL_ESTIMATES_PATH
+             SENSOR_REGISTRY_PATH CLIENT_METADATA_CACHE_PATH PANEL_ESTIMATES_PATH \
+             MAX_CLIENT_METADATA TEMPERATURE_UNAVAILABLE SENSOR_HASH_TABLE_SIZE SENSOR_HASH_EMPTY \
+             MAX_SMS_OPTOUT_ENTRIES MAX_EMAIL_OPTOUT_ENTRIES \
+             CONTACTS_NOT_KEPT CONTACTS_IN_MEMORY CONTACTS_WRITTEN STORE_RETRY_INTERVAL_MS \
+             MAX_ALARM_LOG_ENTRIES MAX_HOURLY_HISTORY_PER_SENSOR MAX_HISTORY_SENSORS MIN_ARCHIVE_AGE_SECONDS
 VARIABLES := gFtpFileBuffer gFtpStoreNotTaken gFtpGuardKicksLeft gFtpGuardDepth gFtpGuardTicking \
              gBackupInProgress gClientConfigs gClientConfigCount gPanelEstimatesRestored \
-             gPendingFtpBackup gPendingFtpBackupSinceMs
+             gPendingFtpBackup gPendingFtpBackupSinceMs \
+             gStoreNoMemory gStoreRetryMillis gStoreRetried \
+             gContactsCache gContactsCacheValid gSensorRecords gSensorRecordCount gSensorHashTable \
+             gSensorRegistryDirty gClientMetadata gClientMetadataCount gClientMetadataDirty \
+             gHistorySettingsLastHash gLastDailyRollupDate \
+             alarmLog alarmLogCount alarmLogWriteIndex gSensorHistory gSensorHistoryCount
 FUNCTIONS := safeSleep \
-             ftpReadResponse ftpSendCommand ftpConnectAndLogin ftpEnterPassive buildRemoteBaseDir \
-             buildRemotePath ftpMakeDir ftpStoreBuffer ftpRetrieveBuffer ftpQuit \
+             ftpReadResponse ftpSendCommand ftpConnectAndLogin ftpEnterPassive ftpSafeUid buildRemoteBaseDir \
+             buildRemotePath clientConfigRemotePath ftpMakeDir ftpStoreBuffer ftpRetrieveBuffer ftpQuit \
              ftpGuardKickWatchdog ftpGuardTick serviceTransferWatchdog ftpGuardTickerRun ftpGuardStart \
              ftpGuardStop ftpJobBegin ftpJobEnd \
              ftpsProgressKick ftpsErrorName ftpsSessionLikelyDead ftpsAppendDiagnostics \
@@ -68,10 +82,25 @@ FUNCTIONS := safeSleep \
              ftpMakeDirs ftpPathWithSuffix ftpUploadPartPath ftpPutUploadInPlace ftpUploadFile \
              ftpDownloadFile ftpIsWholeJson ftpIsOneLineField ftpRestoredFileUsable \
              findClientConfigSnapshot formatClientConfigLine ftpBackupClientConfigs \
+             isValidClientUid \
+             phoneDigits samePhoneNumber sameEmailAddress editSmsOptOutList editEmailOptOutList \
+             readRestoredText putRestoredText writeRestoredFile takeRestoredFile \
+             loadStoreJson storeUsable \
+             readContactsConfig storeContactsConfig keepOptOuts restoreContacts \
+             fnv1a32 populateHistorySettingsJson applyHistorySettingsFromJson \
+             saveHistorySettings loadHistorySettings restoreHistorySettings \
+             hashSensorKey initSensorHashTable insertSensorIntoHash rebuildSensorHashTable \
+             findSensorByHash upsertSensorRecord saveSensorRegistry fillSensorRegistry loadSensorRegistry \
+             restoreSensorRegistry \
+             findClientMetadata findOrCreateClientMetadata saveClientMetadataCache fillClientMetadata \
+             loadClientMetadataCache \
+             takeLaterClientMetadata restoreClientMetadata \
              ftpRestoreClientConfigs performFtpBackupDetailed performFtpRestoreDetailed \
-             performFtpBackup armFtpAutoBackup ftpAutoBackupDue runFtpAutoBackupIfDue
+             performFtpBackup armFtpAutoBackup ftpAutoBackupDue runFtpAutoBackupIfDue \
+             warmBuildSeries addMonthSensors archiveMonthToFtp archiveClientToFtp
 
-STRUCTS   := ClientConfigSnapshot FtpSession FtpResult BackupFileEntry
+STRUCTS   := ClientConfigSnapshot FtpSession FtpResult BackupFileEntry SensorRecord ClientMetadata HistorySettings \
+             AlarmLogEntry SensorHourlyHistory
 TABLES    := kBackupFiles
 # After the table, which it does not need: it calls ftpJobBegin() and ftpJobEnd().
 STRUCTS_AFTER := FtpJobScope
@@ -82,7 +111,8 @@ DEFINED := $(BUILD_DIR)/ftp_transfer_defines.inc
 BLOCKS  := $(BUILD_DIR)/ftp_transfer_blocks.inc
 LIFTED  := $(BUILD_DIR)/ftp_transfer_lifted.inc
 SRC     := $(SUITE_DIR)/ftp_transfer_test.cpp
-DEPS    := $(SRC) $(DEFINED) $(BLOCKS) $(LIFTED) $(SUITE_DIR)/stub/Arduino.h $(SUITE_DIR)/stub/FtpsErrors.h
+DEPS    := $(SRC) $(DEFINED) $(BLOCKS) $(LIFTED) $(SUITE_DIR)/stub/Arduino.h $(SUITE_DIR)/stub/FtpsErrors.h \
+           $(WARM_DIR)/WarmTierStore.h $(COMMON_DIR)/TankAlarm_ChargerWatch.h $(COMMON_DIR)/TankAlarm_Solar.h
 
 TEST_SAN := $(BUILD_DIR)/ftp_transfer_test_san
 TEST_O2  := $(BUILD_DIR)/ftp_transfer_test_o2

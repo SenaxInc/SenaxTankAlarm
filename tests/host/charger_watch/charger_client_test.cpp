@@ -306,6 +306,8 @@ static void takeStoredSolarCounters() {}
 static void saveSolarStateToFlash() {}
 static uint32_t noteEpochMinute(double epoch) { return (uint32_t)epoch / 60 * 60; }
 static float getEffectiveBatteryVoltage() { return gSolarManager.isCommunicationOk() ? gSolarManager.getData().batteryVoltage : 0.0f; }
+static const char *const gEffectiveVoltageSource = "mppt";  // where that one is from: not a divider,
+static const uint32_t gVinReadCount = 0;                    // which was never read
 static std::string gStates;  // that the client went into
 static void sendPowerStateChange(PowerState, PowerState to, float) { gStates += (char)('0' + to); }
 

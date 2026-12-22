@@ -1,10 +1,11 @@
 // TankAlarm_ViewerPrint.h — value and status lines of the Viewer's printed daily report.
 //
 // The printout states each sensor's reading by the same rules as the dashboard cards
-// (VIEWER_DASHBOARD_HTML renderDataCard, unitLabel, formatValue, formatLevel): a fault
-// replaces the value, a float switch (sensorType "digital") reads ON/OFF, a tank with no
-// unit reads in feet and inches (inches alone under a foot), and any other sensor reads
-// its value with its unit (inches/psi/rpm/gpm in any case shortened to in/psi/rpm/gpm).
+// (VIEWER_DASHBOARD_HTML renderDataCard, unitLabel, inFeet, formatValue, formatLevel): a fault
+// replaces the value, a float switch (sensorType "digital") reads ON/OFF, a tank whose unit is
+// inches, or that names none, reads in feet and inches (inches alone under a foot), and any
+// other sensor reads its value with its unit (inches/psi/rpm/gpm in any case shortened to
+// in/psi/rpm/gpm).
 // Plain C++, no Arduino dependencies, so tests/host/viewer_print can compile it.
 #ifndef TANKALARM_VIEWER_PRINT_H
 #define TANKALARM_VIEWER_PRINT_H
@@ -53,11 +54,13 @@ static inline bool viewerPrintIsTank(const char *objectType) {
   return !viewerPrintHas(objectType) || strcmp(objectType, "tank") == 0;
 }
 
-// True when the value prints in feet and inches: a tank sensor with no unit.
+// True when the value prints in feet and inches: a tank's level, which is in inches whether the
+// record names them or no unit.
 static inline bool viewerPrintFeetInches(const char *objectType, const char *sensorType,
                                          const char *measurementUnit) {
   return !viewerPrintIsDigital(sensorType) && viewerPrintIsTank(objectType) &&
-         !viewerPrintHas(measurementUnit);
+         (!viewerPrintHas(measurementUnit) || viewerPrintSameText(measurementUnit, "inches") ||
+          viewerPrintSameText(measurementUnit, "in"));
 }
 
 // Writes the row label ("Level:", "Switch:" or "Value:", padded to 8) and the reading.
@@ -78,9 +81,11 @@ static inline void viewerPrintValueLine(const char *objectType, const char *sens
     if (value < 0.0f) {
       snprintf(out, outLen, "--");
     } else {
-      // Float arithmetic, like formatLevel: no int overflow on an out-of-range reading.
-      const float feet = floorf(value / 12.0f);
-      const float remIn = fmodf(value, 12.0f);
+      // Rounded before it is split, like formatLevel (35.97 is 3' 0.0", not 2' 12.0"), and in
+      // floats: no int overflow on an out-of-range reading.
+      const float tenths = roundf(value * 10.0f);
+      const float feet = floorf(tenths / 120.0f);
+      const float remIn = fmodf(tenths, 120.0f) / 10.0f;
       if (feet > 0.0f) {
         snprintf(out, outLen, "%.0f' %.1f\"", feet, remIn);
       } else {

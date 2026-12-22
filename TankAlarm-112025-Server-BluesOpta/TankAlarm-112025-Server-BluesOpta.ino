@@ -60,6 +60,8 @@
 // Each client's solar charger, from the same notes: LOAD's cut-off, faults, amp hours, the panel's
 // best sweep, temperatures (it needs ArduinoJson too; host-tested in tests/host/charger_watch)
 #include <TankAlarm_ChargerWatch.h>
+// The text of an answer to a browser (host-tested in tests/host/web_answer)
+#include <TankAlarm_WebAnswer.h>
 
 #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
   #include "netsocket/NetworkInterface.h"
@@ -493,6 +495,9 @@ static_assert(FTP_REMOTE_PATH_MAX <= 186, "the FTPS library sends no longer path
 #ifndef MAX_CALIBRATION_ENTRIES
 #define MAX_CALIBRATION_ENTRIES 100  // Max calibration entries per sensor
 #endif
+#ifndef CALIBRATION_LOG_SHOWN
+#define CALIBRATION_LOG_SHOWN 50  // Newest entries of the calibration log on the Calibration page
+#endif
 
 #ifndef MAX_CALIBRATION_SENSORS
 #define MAX_CALIBRATION_SENSORS 20  // Max sensors to track calibration for
@@ -603,6 +608,12 @@ struct SensorRecord {
   // out of reach or sent the value again.
   double readingEpoch;
   float sensorMa;             // Raw 4-20mA sensor reading (0 if not available)
+  // When sensorMa was read, where the note that brought it says so (noteValueEpoch(); a daily
+  // entry's own time), else 0. A later note that brings no current (a fault's, an unload's)
+  // moves lastUpdateEpoch on, and not this: by it the calibration page tells how old the
+  // current is that a measured level is paired with. RAM only: 0 from a start of the server
+  // to the sensor's next current.
+  double sensorMaEpoch;
   float sensorVoltage;        // Raw voltage sensor reading (0 if not available)
   // Fix 13 (v2.0.52): Transient fault string from current-loop sensor reads.
   // Populated by handleTelemetry/handleAlarm when the client sends doc["fault"]
@@ -845,22 +856,11 @@ struct SensorCalibration {
   uint8_t tempEntryCount;     // Number of entries with valid temperature data
   float rSquared;             // Goodness of fit (0-1, higher is better)
   double lastCalibrationEpoch; // When calibration was last updated
-  // Original sensor configuration for reference
-  float originalMaxValue;     // Original maxValue from config
-  char sensorType[16];        // "pressure" or "ultrasonic"
-  float sensorMountHeight;    // Sensor mount height in inches
   // Quality metrics for calibration warnings
   float minSensorMa;          // Minimum sensor reading in calibration data
   float maxSensorMa;          // Maximum sensor reading in calibration data
   float minLevelInches;       // Minimum level in calibration data
   float maxLevelInches;       // Maximum level in calibration data
-  // Implied fluid specific gravity, derived from learnedSlope vs the theoretical
-  // slope-for-water computed from the sensor's configured pressure range. Useful as
-  // a sanity check ("operator says diesel, math says 0.86 \u2014 looks right") and as a
-  // contamination/product-change indicator over time. 0.0f = not yet computed.
-  float impliedSpecificGravity;
-  // |impliedSG - presetSG|; flagged in the dashboard when > 0.05.
-  float specificGravityDriftFromPreset;
 };
 
 // Reference temperature for temperature compensation (°F)
@@ -907,8 +907,8 @@ struct TransmissionLogEntry {
   double timestamp;             // When message was queued
   char siteName[32];            // Target site name (if applicable)
   char clientUid[48];           // Target client UID (if applicable)
-  char messageType[24];         // Type: sms, email, config, relay, relay_clear, viewer_summary, serial_request, location_request
-  char status[12];              // outbox, sent, failed
+  char messageType[24];         // Type: sms, email, config, relay, relay_clear, ota, viewer_summary, ... (the page's KNOWN_TYPES)
+  char status[12];              // outbox, applied, failed, cancelled, ... (the page's KNOWN_STATUSES)
   char detail[64];              // Brief description/detail
 };
 
@@ -940,8 +940,8 @@ struct UnloadLogEntry {
   float peakSensorMa;         // Sensor reading at peak (for diagnostics)
   float emptySensorMa;        // Sensor reading at empty (for diagnostics)
   char measurementUnit[8];    // Unit of measurement (inches, psi, etc.)
-  bool smsNotified;           // Whether SMS was sent for this event
-  bool emailNotified;         // Whether included in email summary
+  bool smsNotified;           // A text was asked for with this event
+  bool emailNotified;         // An email was asked for with this event
 };
 
 static UnloadLogEntry gUnloadLog[MAX_UNLOAD_LOG_ENTRIES];
@@ -959,7 +959,7 @@ static void sendUnloadEmail(const UnloadLogEntry &entry);
 #define MAX_HOURLY_HISTORY_PER_SENSOR 90   // ~90 snapshots per sensor (ring buffer). Warm tier on LittleFS extends to 3 months; cold tier on FTP extends further.
 #endif
 // NOTE: Ring buffer holds 90 snapshots per sensor in RAM. Older data lives in
-// the warm tier (LittleFS daily summaries, 3 months) and cold tier (FTP
+// the warm tier (LittleFS daily summaries, this month and the 3 before) and cold tier (FTP
 // monthly archives, unlimited). Combined tiers provide long-term retention.
 
 #ifndef MAX_HISTORY_SENSORS
@@ -1081,6 +1081,7 @@ static void logAlarmEvent(const char *clientUid, const char *siteName, uint8_t s
 static void clearAlarmEvent(const char *clientUid, uint8_t sensorIndex);
 static void recordTelemetrySnapshot(const char *clientUid, const char *siteName, uint8_t sensorIndex, float heightInches, float level, float voltage, double eventEpoch);
 // Daily summary warm tier functions (storage logic in WarmTierStore.h)
+static uint8_t warmBuildSeries(WarmSeries *out);
 static void rollupDailySummaries();
 static WarmStatus warmScanMonth(uint16_t year, uint8_t month, WarmRowVisitor visit, void *ctx, uint32_t *rowsOut);
 static void pruneDailySummaryFiles();
@@ -1099,7 +1100,8 @@ static const SensorHourlyHistory *findSensorHistory(const char *clientUid, uint8
 static bool sensorChange24h(const SensorRecord &rec, float *change);
 static void dailyReadingEndsFault(SensorRecord &rec, JsonObjectConst reading);
 static void pruneHotTierIfNeeded();
-// S-D03: noinline keeps its warm-summary buffer (~1.4 KB) out of loop()'s stack frame
+// noinline: its tables (2 KB) are not in loop()'s stack frame, and off the stack before the upload
+static uint8_t addMonthSensors(JsonArray sensorsArray, uint16_t year, uint8_t month, WarmStatus &status) __attribute__((noinline));
 static bool archiveMonthToFtp(uint16_t year, uint8_t month) __attribute__((noinline));
 static bool loadArchivedMonth(uint16_t year, uint8_t month, JsonDocument &doc);
 static void populateHistorySettingsJson(JsonDocument &doc);
@@ -1149,9 +1151,9 @@ static bool gConfigDirty = false;
 // The saved configuration is there and could not be read (ensureConfigLoaded()): the defaults run,
 // and saveConfig() does not save them, or anything changed in them since, over it. Not a change
 // that waits in gConfigDirty, not a first PIN, not the contacts page's report time; a PIN change
-// is refused. One place saves all the same: where someone saves the server's settings
-// (handleServerSettingsPost(), through saveConfigOverUnread()), which puts those settings in its
-// place and lifts this.
+// is refused. One place saves all the same: where someone saves the server's settings page
+// (handleServerSettingsPost(), whose settings useServerConfig() saves through
+// saveConfigOverUnread()), which puts those settings in its place and lifts this.
 static bool gConfigUnread = false;
 // An automatic backup that a save asked for, and when the last save that asked for it was made:
 // it runs FTP_AUTO_BACKUP_DELAY_MS after that (armFtpAutoBackup(), runFtpAutoBackupIfDue()).
@@ -1358,7 +1360,8 @@ enum class ConfigDispatchStatus {
   PayloadTooLarge,
   NotecardFailure,
   StorageUnread,      // Not taken: the stored configurations or calibrations could not be read
-  CachedOnly          // Config saved locally but Notecard unavailable
+  CachedOnly,         // Config saved locally but Notecard unavailable
+  OutOfMemory         // The config could not be prepared whole: neither cached nor sent
 };
 
 // Tracks how many stale config notes were purged from the outbox during last dispatch
@@ -1563,6 +1566,17 @@ struct GitHubFirmwareTargetState {
 #define UPDATE_POLICY_AUTO_GITHUB  3   // Check GitHub releases, automatically install if found
 #define UPDATE_POLICY_AUTO_DFU     4   // Check Notehub DFU, automatically install if found
 
+// Whether this build can put a firmware update in place by itself: only one with the MCUboot part
+// can (enableDfuMode()). The released server is built without it and is updated over USB. For it,
+// an update that waits in Notehub is something to tell of and never to start: starting it would do
+// no more than throw the download away. An install straight from GitHub is switched off in every
+// build (attemptGitHubDirectInstall()).
+#if defined(TANKALARM_DFU_MCUBOOT)
+static constexpr bool SERVER_INSTALLS_UPDATES = true;
+#else
+static constexpr bool SERVER_INSTALLS_UPDATES = false;
+#endif
+
 static GitHubFirmwareTargetState gSelectedFirmwareTargetState = {
   FIRMWARE_TARGET_SERVER,
   false,
@@ -1606,11 +1620,12 @@ static unsigned long gLastVoltageCheckMillis = 0;
 #define VOLTAGE_CHECK_INTERVAL_MS 900000UL  // Check voltage every 15 minutes
 
 // Analog input voltage divider configuration for reading Vin (12V battery)
-// To read 12V+ on an Opta analog input (0-10V range, 12-bit ADC):
+// To read 12V+ on an Opta analog input (0-10V range):
 //   Wire a voltage divider: Vin --> R1 --> A0 --> R2 --> GND
-//   Example: R1=22K, R2=47K gives divider ratio = 47/(22+47) = 0.6812
-//            12V * 0.6812 = 8.17V at A0 (within 0-10V range)
-//   Set VIN_DIVIDER_RATIO = R2 / (R1 + R2)
+//   The input's own 8.9K to GND (OPTA_ANALOG_INPUT_KOHM) are in parallel with R2: R = R2*8.9/(R2+8.9)
+//   Example: R1=22K, R2=47K gives R = 7.48K and a divider ratio = 7.48/(22+7.48) = 0.2538
+//            12V * 0.2538 = 3.05V at A0 (within 0-10V range)
+//   Set VIN_DIVIDER_RATIO = R / (R1 + R)
 //   Set VIN_ANALOG_PIN to the Opta analog pin connected to the divider
 //   Set VIN_ANALOG_ENABLED to true once hardware is wired
 #ifndef VIN_ANALOG_ENABLED
@@ -1618,13 +1633,13 @@ static unsigned long gLastVoltageCheckMillis = 0;
 #endif
 // VIN_ANALOG_PIN is defined earlier (before generateSessionToken) so it is available for preprocessing/macro expansion.
 #ifndef VIN_DIVIDER_RATIO
-#define VIN_DIVIDER_RATIO 0.6812f   // R2/(R1+R2) — default for R1=22K, R2=47K
+#define VIN_DIVIDER_RATIO 0.2538f   // default for R1=22K, R2=47K (see above)
 #endif
 #ifndef VIN_ADC_MAX
-#define VIN_ADC_MAX 65535.0f         // Opta 16-bit ADC (analogReadResolution(16))
+#define VIN_ADC_MAX 4095.0f          // 12 bits, which readAnalogVinVoltage() sets
 #endif
 #ifndef VIN_ADC_REF_VOLTAGE
-#define VIN_ADC_REF_VOLTAGE 10.0f   // Opta analog inputs: 0-10V range
+#define VIN_ADC_REF_VOLTAGE OPTA_ANALOG_FULL_SCALE_VOLTS  // at VIN_ADC_MAX
 #endif
 
 // Email rate limiting
@@ -1878,10 +1893,9 @@ static inline bool serverWriteFileAtomic(const char *path, const char *data, siz
   }
   serverNoteFlashSave(path, (uint32_t)len, ok, dirUpdates);
   if (ok || oneStep == flashsave::UNSURE) {
-    // Whoever wrote one of the two files, an FTP restore for one: what it now holds is
-    // not taken as known, so its next periodic save does not wait. The saves of what is
-    // in RAM say more right after this (flashNoteRamImageSaved). After a close that
-    // failed it is not known either.
+    // Whoever wrote one of the two files: what it now holds is not taken as known, so its
+    // next periodic save does not wait. The saves of what is in RAM say more right after
+    // this (flashNoteRamImageSaved). After a close that failed it is not known either.
     if (strcmp(path, "/fs" SENSOR_REGISTRY_PATH) == 0) {
       gRegistrySaveGate = flashsave::SaveGate();
     } else if (strcmp(path, "/fs" CLIENT_METADATA_CACHE_PATH) == 0) {
@@ -1931,6 +1945,7 @@ static inline uint32_t fnv1a32(const char *data, size_t len) {
 // Last-saved hashes for hash-gated writers. 0 means "no prior save", and also that the
 // last save failed: the file may hold its text or the one before.
 static uint32_t gHotTierLastHash = 0;
+static uint32_t gHistorySettingsLastHash = 0;  // see saveHistorySettings()
 
 // The file of panel days (PANEL_DAYS_PATH) holds something that changed since its last write
 // that worked. See savePanelDaysIfDirty().
@@ -1957,7 +1972,7 @@ static bool gPanelEstimatesFailed = false;        // the last write failed: try 
 static bool gPanelEstimatesSaveSoon = false;      // a removal, a restore or a change of the number
                                                   // of panels asks for a write soon
 static bool gPanelEstimatesTaken = false;         // the file was read, found absent or given up
-static bool gPanelEstimatesRestored = false;      // a restore wrote the file (performFtpRestoreDetailed())
+static bool gPanelEstimatesRestored = false;      // a restore wrote the file (takeRestoredFile())
 static uint8_t gPanelEstimatesLoadTries = 0;      // tries so far that could not read the file whole
 static unsigned long gPanelEstimatesLoadMillis = 0;  // when it was last tried
 static unsigned long gPanelEstimatesTryMillis = 0;   // when it was last written or tried
@@ -2137,6 +2152,9 @@ static const ServerStoreDef kServerStores[STORE_COUNT] = {
 
 // What each file's load found (TANKALARM_STORED_NONE until it has run).
 static TankAlarmStored gStored[STORE_COUNT];
+// Whether loadStoreJson() last left the file unread for want of memory alone. A restore then has
+// something to lose, where a file that does not read has nothing (restoreContacts()).
+static bool gStoreNoMemory[STORE_COUNT];
 // A move aside of the file failed: nothing is saved to it until a restart (storeMaySave()).
 static bool gStoreMoveFailed[STORE_COUNT];
 // When a load of an unread file was last tried again (storeUsable()).
@@ -2166,10 +2184,13 @@ struct HeldOptOut {
 };
 static HeldOptOut gHeldOptOuts[MAX_HELD_OPTOUTS];
 static uint8_t gHeldOptOutCount = 0;
-// The newest contact list a viewer sent while the stored contacts could not be read (the
-// note's body), and the note's time. Applied once the contacts read.
+// The newest contact list from a viewer that could not be applied, because the stored contacts
+// could not be read or memory ran out: the note's body, and the note's time. Tried again once a
+// minute as well. It stays here while it is tried: one that still cannot be applied waits on, and
+// needs no memory for that.
 static String gHeldViewerContacts;
 static double gHeldViewerContactsEpoch = 0.0;
+static bool gHeldViewerContactsTried = false;  // applyHeldContactChanges() is trying it
 
 // Wrapper for shared library roundTo function
 static inline float roundTo(float val, int decimals) { return tankalarm_roundTo(val, decimals); }
@@ -2297,9 +2318,17 @@ static bool isValidMeasurementUnit(const char *unit) {
   return false;
 }
 
+// The unit to keep with a reading, or "" for none. A tank's level is in inches, on the client and
+// here, whatever unit its sensor's range is in. Clients up to v2.3.1 send the range's unit with it
+// ("bar", "m"), which is not the level's.
+static const char *readingUnit(const char *objectType, const char *unit) {
+  if (objectType && strcmp(objectType, "tank") == 0) return "inches";
+  return isValidMeasurementUnit(unit) ? unit : "";
+}
 
 // Forward declaration for respondStatus (defined later in the web server section)
 static void respondStatus(EthernetClient &client, int status, const char *message);
+static void respondStatus(EthernetClient &client, int status, const __FlashStringHelper *message);
 static void respondStatus(EthernetClient &client, int status, const String &message);
 
 // Forward declarations for FTP backup/restore functions (defined in FTP section)
@@ -2637,10 +2666,10 @@ tbody tr:nth-child(even){background:#fafafa}
 }
 )HTML";
 
-static const char SERVER_SETTINGS_HTML[] PROGMEM = R"HTML(<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Server Settings - TankAlarm</title><link rel="stylesheet" href="/style.css"></head><body data-theme="light"><header><div class="bar"><div class="brand">TankAlarm</div><div class="header-actions"><button class="pause-btn" id="pauseBtn" aria-label="Resume data flow" style="display:none">Unpause</button><a class="pill secondary" href="/">Dashboard</a><a class="pill secondary" href="/client-console">Client Console</a><a class="pill secondary" href="/historical">History</a><a class="pill secondary" href="/contacts">Contacts</a><a class="pill" href="/server-settings">Server Settings</a><button class="pill secondary" onclick="fetch('/api/logout',{method:'POST'}).finally(()=>{localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login'})">Logout</button></div></div></header><main><div class="card"><h2>Server Configuration</h2><form id="settingsForm"><h3>Blues Notehub</h3><div class="form-grid"><label class="field"><span>Product UID <span style="color:var(--danger);">*</span></span><input id="productUidInput" type="text" placeholder="com.company.product:project" required></label><label class="field"><span>GitHub Route Alias</span><input id="githubRouteAliasInput" type="text" placeholder="github-api" maxlength="31"></label></div><p style="color:var(--muted);font-size:0.85rem;margin:-8px 0 16px;">Required. The Product UID from your Blues Notehub project (e.g. com.company.product:project). Changing this requires a device restart to fully apply.</p><h3>Server Event SMS Recipients</h3><p style="color:var(--muted);font-size:0.85rem;margin-bottom:12px;">Contacts who receive SMS for server events only (power loss/restore, OTA problems, stale clients, tests). Field alarm recipients are managed on the <a href="/contacts">Contacts</a> page. If this list is empty, server events fall back to the general SMS alert list.</p><div id="smsRecipientsList" class="recipient-list"><div class="empty-state">No SMS recipients configured.</div></div><div class="actions" style="margin-bottom:16px;"><button type="button" class="secondary" id="addSmsRecipientBtn">+ Add SMS Recipient</button> <button type="button" class="secondary" id="testSmsBtn">Send Test SMS</button> <button type="button" class="secondary" id="testEmailBtn">Send Test Email</button> <a class="pill secondary" href="/email-setup" style="text-decoration:none;">Email Setup Guide</a> <a class="pill secondary" href="/sms-setup" style="text-decoration:none;">SMS Setup Guide</a></div><div class="toggle-group" style="margin-top:-12px;"><label class="toggle"><span>Server down (power loss &gt; 24h)<span class="tooltip-icon" tabindex="0" data-tooltip="Sends an SMS if the server was offline for at least 24 hours before reboot.">?</span></span><input type="checkbox" id="serverDownSmsToggle" checked></label></div><p style="color:var(--muted);font-size:0.85rem;margin:8px 0 16px;">Daily report recipients, send time, and time zone are managed on the <a href="/contacts">Contacts</a> page (master daily report section). <a href="/email-format">Daily Report Editor</a>.</p><h3>Security</h3><div class="actions" style="margin-bottom: 24px;"><button type="button" class="secondary" id="changePinBtn">Change Admin PIN</button><span id="pinBadge" class="pin-chip hidden">PIN SET</span><span id="pinStatus" style="margin-left:12px;font-size:0.9rem;color:var(--muted)"></span></div><h3>FTP Backup & Restore</h3><div class="form-grid"><label class="field"><span>FTP Host</span><input id="ftpHost" type="text" placeholder="192.168.1.50"></label><label class="field"><span>FTP Port</span><input id="ftpPort" type="number" min="1" max="65535" value="21"></label><label class="field"><span>FTP User</span><input id="ftpUser" type="text" placeholder="user" maxlength="31"></label><label class="field"><span>FTP Password <small style="color:var(--muted);font-weight:400;">(leave blank to keep)</small></span><input id="ftpPass" type="password" autocomplete="off" maxlength="31"></label><label class="field"><span>FTP Path</span><input id="ftpPath" type="text" placeholder="/tankalarm/server"></label><label class="field"><span>TLS Server Name (SNI)</span><input id="ftpsTlsServerName" type="text" placeholder="ftp.example.com"></label><label class="field"><span>SHA-256 Fingerprint</span><div style="display:flex;gap:6px;align-items:stretch;"><input id="ftpsFingerprint" type="text" placeholder="64 hex chars" maxlength="64" style="flex:1;min-width:0;"><button type="button" class="secondary" id="ftpsDiscoverFingerprintBtn" style="white-space:nowrap;">Discover</button></div></label><label class="field"><span>FTPS Trust Mode</span><select id="ftpsTrustMode"><option value="0">Fingerprint</option><option value="1">Imported Certificate</option></select></label></div><div class="toggle-group"><label class="toggle"><span>Enable FTP</span><input type="checkbox" id="ftpEnabled"></label><label class="toggle"><span>Passive Mode</span><input type="checkbox" id="ftpPassive" checked></label><label class="toggle"><span>Enable FTPS (Explicit TLS)</span><input type="checkbox" id="ftpsEnabled"></label><label class="toggle"><span>Auto-backup on save</span><input type="checkbox" id="ftpBackupOnChange"></label><label class="toggle"><span>Restore on boot</span><input type="checkbox" id="ftpRestoreOnBoot"></label><label class="toggle"><span>Archive history to FTP<span class="tooltip-icon" tabindex="0" data-tooltip="Uploads monthly history archives to the FTP server so the Historical Data page can chart beyond on-device storage.">?</span></span><input type="checkbox" id="ftpArchiveEnabled" checked></label></div><p style="color:var(--muted);font-size:0.85rem;margin-top:8px;">Fingerprint trust mode is currently supported. Imported certificate mode is reserved for a follow-up update.</p><div class="actions"><button type="button" id="ftpSaveBtn">Save FTP Settings</button><button type="button" class="secondary" id="ftpTestNow">Test Connection</button><button type="button" id="ftpBackupNow">Backup Now</button><button type="button" class="secondary" id="ftpRestoreNow">Restore Now</button><span id="ftpSaveStatus" style="align-self:center;font-size:0.85rem;color:var(--muted);"></span></div><div id="ftpTestStatus" style="display:none;margin-top:12px;padding:10px 14px;border-radius:6px;font-size:0.85rem;font-family:ui-monospace,Consolas,monospace;white-space:pre-wrap;line-height:1.5;"></div><h3>Viewer Device</h3><p style="color:var(--muted);font-size:0.85rem;margin-bottom:12px;">Enable periodic viewer summary publishing via Notecard. Only enable this if you have a Viewer Opta device set up and connected.</p><div class="toggle-group"><label class="toggle"><span>Enable Viewer Summary<span class="tooltip-icon" tabindex="0" data-tooltip="When enabled, the server publishes sensor summary data to a Viewer Opta device every 6 hours via Notecard.">?</span></span><input type="checkbox" id="viewerEnabled"></label></div><h4 style="margin-bottom:4px;">Viewer Network (pushed over Notehub)</h4><p style="color:var(--muted);font-size:0.85rem;margin-bottom:12px;">Sets the remote viewer's LAN addressing. The profile rides the next viewer summary over cellular and the viewer applies it immediately and after every reboot. On Starlink routers the DHCP pool is 192.168.1.20&ndash;254, so static addresses 192.168.1.2&ndash;19 are safe (the viewer's built-in fallback is 192.168.1.15). Leave fields blank to keep the viewer's own defaults.</p><div class="form-grid"><label class="field"><span>Address Mode</span><select id="viewerNetMode"><option value="0">DHCP (static fallback if no lease)</option><option value="1">Static IP</option></select></label><label class="field"><span>Viewer IP</span><input id="viewerNetIp" type="text" placeholder="192.168.1.15"></label><label class="field"><span>Gateway</span><input id="viewerNetGw" type="text" placeholder="192.168.1.1"></label><label class="field"><span>Subnet Mask</span><input id="viewerNetSn" type="text" placeholder="255.255.255.0"></label><label class="field"><span>DNS Server</span><input id="viewerNetDns" type="text" placeholder="1.1.1.1"></label></div><h3>Update Policy</h3><p style="color:var(--muted);font-size:0.85rem;margin-bottom:12px;">Choose how the server handles firmware updates. Alert modes notify you on the dashboard when an update is available. Automatic modes apply updates without user intervention.</p><div class="form-grid"><label class="field" style="min-width:260px;"><span>Update Policy</span><select id="updatePolicy"><option value="0">Disabled</option><option value="1">Alert for DFU update available</option><option value="2">Alert for GitHub update available</option><option value="3">Update from GitHub automatically</option><option value="4">Update from DFU automatically</option></select></label></div><div class="toggle-group" style="margin-top:12px;"><label class="toggle"><span>Alert when connected clients report outdated firmware<span class="tooltip-icon" tabindex="0" data-tooltip="When enabled, a banner appears on the dashboard if any connected client is running a firmware version older than the latest GitHub release.">?</span></span><input type="checkbox" id="checkClientVersionAlerts" checked></label><label class="toggle"><span>Alert when viewer reports outdated firmware<span class="tooltip-icon" tabindex="0" data-tooltip="When enabled, a banner appears on the dashboard if the connected Viewer device reports a firmware version older than the latest GitHub release.">?</span></span><input type="checkbox" id="checkViewerVersionAlerts" checked></label></div><div class="actions"><button type="submit">Save Settings</button></div></form></div><div class="card"><h2>Tools & System Info</h2><h3>System Status</h3><div class="form-grid"><div class="field"><span>Firmware Version</span><div id="fwVersionDisplay" style="padding:10px 12px;background:var(--chip);border:1px solid var(--card-border)">Loading...</div></div><div class="field"><span>Build Date</span><div id="fwBuildDisplay" style="padding:10px 12px;background:var(--chip);border:1px solid var(--card-border)">Loading...</div></div><div class="field"><span>Firmware Last Updated</span><div id="fwLastUpdatedDisplay" style="padding:10px 12px;background:var(--chip);border:1px solid var(--card-border)">Loading...</div></div><div class="field"><span>Notecard Supply (V+ rail)</span><div id="serverVoltageDisplay" style="padding:10px 12px;background:var(--chip);border:1px solid var(--card-border)">Loading...</div></div><div class="field"><span>Server Time</span><div id="serverTimeDisplay" style="padding:10px 12px;background:var(--chip);border:1px solid var(--card-border)">Loading...</div></div></div><h3>Notecard Status</h3><div id="notecardStatusPanel" style="padding:16px;background:var(--chip);border:1px solid var(--card-border);border-radius:var(--radius);margin-bottom:16px;"><div style="display:flex;align-items:center;gap:10px;margin-bottom:8px;"><span id="notecardStatusDot" style="display:inline-block;width:12px;height:12px;border-radius:50%;background:#888;"></span><strong id="notecardStatusLabel">Checking...</strong></div><div class="form-grid" style="margin:0;"><div class="field"><span>Connection</span><div id="ncConnStatus" style="padding:6px 10px;background:var(--bg);border:1px solid var(--card-border);font-size:0.9rem;">--</div></div><div class="field"><span>Product UID</span><div id="ncProductUid" style="padding:6px 10px;background:var(--bg);border:1px solid var(--card-border);font-size:0.9rem;">--</div></div><div class="field"><span>Server UID</span><div id="ncServerUid" style="padding:6px 10px;background:var(--bg);border:1px solid var(--card-border);font-size:0.9rem;">--</div></div><div class="field"><span>Sync Mode</span><div id="ncSyncMode" style="padding:6px 10px;background:var(--bg);border:1px solid var(--card-border);font-size:0.9rem;">--</div></div></div><div class="actions" style="margin-top:12px;"><button type="button" class="secondary" id="ncRefreshBtn">Refresh Notecard Status</button></div></div><h3>Firmware Update (DFU)</h3><div id="dfuStatus" style="padding:12px;background:var(--chip);border:1px solid var(--card-border);margin-bottom:12px"><span id="dfuStatusText">Checking for updates...</span></div><div class="actions"><button type="button" id="dfuCheckBtn" class="secondary">Check for Update</button><button type="button" id="dfuEnableBtn" disabled>Install Update</button></div><p style="color:var(--muted);font-size:0.85rem;margin-top:8px">Manual install uses the policy source. GitHub Alert/Auto policies try GitHub Direct first and fall back to Notehub DFU. All other policies use Notehub DFU.</p><h3>Quick Access</h3><div class="actions"><button type="button" class="secondary" id="pauseBodyBtn">Pause Server</button><a class="pill" href="/serial-monitor">Open Serial Monitor</a><a class="pill" href="/transmission-log">Transmission Log</a><a class="pill secondary" href="https://github.com/SenaxInc/SenaxTankAlarm/blob/master/Tutorials/Tutorials-112025/SERVER_INSTALLATION_GUIDE.md" target="_blank" title="View Server Installation Guide">Help</a></div></div></main><div id="toast"></div><div id="contactSelectModal" class="modal hidden"><div class="modal-content"><div class="modal-header"><h2 id="contactSelectTitle">Add Recipient</h2><button class="modal-close" onclick="closeContactSelectModal()">&times;</button></div><form id="contactSelectForm"><div class="form-grid"><div class="form-field"><label>Select Contact</label><select id="contactSelectDropdown" required><option value="">Choose a contact...</option></select></div></div><div style="display: flex; gap: 12px; justify-content: flex-end; margin-top: 24px;"><button type="button" class="btn btn-secondary" onclick="closeContactSelectModal()">Cancel</button><button type="submit" class="btn btn-primary">Add</button></div></form></div></div><div id="pinModal" class="modal hidden"><div class="modal-card"><div class="modal-badge" id="pinSessionBadge">Session</div><h2 id="pinModalTitle">Set Admin PIN</h2><p id="pinModalDescription">Enter a 4-digit PIN to unlock configuration changes.</p><form id="pinForm"><label class="field hidden" id="pinCurrentGroup"><span>Current PIN</span><input type="password" id="pinCurrentInput" inputmode="numeric" pattern="\d*" maxlength="4" autocomplete="off"></label><label class="field" id="pinPrimaryGroup"><span id="pinPrimaryLabel">PIN</span><input type="password" id="pinInput" inputmode="numeric" pattern="\d*" maxlength="4" autocomplete="off" required placeholder="4 digits" aria-describedby="pinHint" title="Enter exactly four digits (0-9)"><small class="pin-hint" id="pinHint">Use exactly 4 digits (0-9). The PIN is kept locally in this browser for 90 days.</small></label><label class="field hidden" id="pinConfirmGroup"><span>Confirm PIN</span><input type="password" id="pinConfirmInput" inputmode="numeric" pattern="\d*" maxlength="4" autocomplete="off"></label><div class="actions"><button type="submit" id="pinSubmit">Save PIN</button><button type="button" class="secondary" id="pinCancel">Cancel</button></div></form></div></div><script>document.addEventListener('DOMContentLoaded', async () => {try{const token=localStorage.getItem('tankalarm_token');const _s=localStorage.getItem('tankalarm_session');if(!token||!_s){window.location.href='/login?redirect='+encodeURIComponent(window.location.pathname);return;}const _F=window.fetch;window.fetch=function(u,o){if(!o)o={};if(!o.headers)o.headers={};if(o.headers instanceof Headers)o.headers.set('X-Session',_s);else o.headers['X-Session']=_s;return _F.call(window,u,o).then(function(r){if(r.status===401){localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login?reason=expired';}return r;});};async function _ckSess(){const sid=localStorage.getItem('tankalarm_session');if(!sid){window.location.href='/login?reason=expired';return;}try{const r=await fetch('/api/session/check');const d=await r.json();if(!d.valid){localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login?reason=expired';}}catch(e){}}document.addEventListener('visibilitychange',()=>{if(!document.hidden)_ckSess();});setInterval(_ckSess,30000);const state={pin:null,pinConfigured:false,pendingAction:null,contacts:[],serverSmsRecipients:[],dailyReportRecipients:[],contactSelectMode:null};
-const getEl=(id)=>document.getElementById(id);const els={pauseBtn:getEl('pauseBtn'),pauseBodyBtn:getEl('pauseBodyBtn'),toast:getEl('toast'),form:getEl('settingsForm'),productUid:getEl('productUidInput'),githubRouteAlias:getEl('githubRouteAliasInput'),serverDownSmsToggle:getEl('serverDownSmsToggle'),ftpEnabled:getEl('ftpEnabled'),ftpPassive:getEl('ftpPassive'),ftpsEnabled:getEl('ftpsEnabled'),ftpsTrustMode:getEl('ftpsTrustMode'),ftpsFingerprint:getEl('ftpsFingerprint'),ftpsTlsServerName:getEl('ftpsTlsServerName'),ftpBackupOnChange:getEl('ftpBackupOnChange'),ftpRestoreOnBoot:getEl('ftpRestoreOnBoot'),ftpArchiveEnabled:getEl('ftpArchiveEnabled'),ftpSaveBtn:getEl('ftpSaveBtn'),ftpSaveStatus:getEl('ftpSaveStatus'),viewerNetMode:getEl('viewerNetMode'),viewerNetIp:getEl('viewerNetIp'),viewerNetGw:getEl('viewerNetGw'),viewerNetSn:getEl('viewerNetSn'),viewerNetDns:getEl('viewerNetDns'),ftpHost:getEl('ftpHost'),ftpPort:getEl('ftpPort'),ftpUser:getEl('ftpUser'),ftpPass:getEl('ftpPass'),ftpPath:getEl('ftpPath'),ftpBackupNow:getEl('ftpBackupNow'),ftpRestoreNow:getEl('ftpRestoreNow'),ftpTestNow:getEl('ftpTestNow'),ftpTestStatus:getEl('ftpTestStatus'),ftpsDiscoverFingerprintBtn:getEl('ftpsDiscoverFingerprintBtn'),changePinBtn:getEl('changePinBtn'),pinStatus:getEl('pinStatus'),pinBadge:getEl('pinBadge'),smsRecipientsList:getEl('smsRecipientsList'),addSmsRecipientBtn:getEl('addSmsRecipientBtn'),contactSelectModal:getEl('contactSelectModal'),contactSelectTitle:getEl('contactSelectTitle'),contactSelectDropdown:getEl('contactSelectDropdown'),contactSelectForm:getEl('contactSelectForm'),viewerEnabled:getEl('viewerEnabled'),updatePolicy:getEl('updatePolicy'),checkClientVersionAlerts:getEl('checkClientVersionAlerts'),checkViewerVersionAlerts:getEl('checkViewerVersionAlerts')};if(els.pauseBtn)els.pauseBtn.addEventListener('click',togglePause);if(els.pauseBodyBtn)els.pauseBodyBtn.addEventListener('click',togglePause);const pinEls={modal:getEl('pinModal'),title:getEl('pinModalTitle'),desc:getEl('pinModalDescription'),form:getEl('pinForm'),currentGroup:getEl('pinCurrentGroup'),currentInput:getEl('pinCurrentInput'),primaryGroup:getEl('pinPrimaryGroup'),primaryLabel:getEl('pinPrimaryLabel'),input:getEl('pinInput'),confirmGroup:getEl('pinConfirmGroup'),confirmInput:getEl('pinConfirmInput'),submit:getEl('pinSubmit'),cancel:getEl('pinCancel'),badge:getEl('pinSessionBadge')};)HTML"
-R"HTML(let pinMode='unlock';state.paused=false;funct)HTML" R"HTML(ion showToast(message, isError){if(els.toast)els.toast.textContent=message;if(els.toast)els.toast.style.background=isError?'#dc2626':'#0284c7';if(els.toast)els.toast.classList.add('show');setTimeout(()=>{if(els.toast)els.toast.classList.remove('show')},2500);})HTML"
-R"HTML(funct)HTML" R"HTML(ion escapeHtml(text){const div=document.createElement('div');div.textContent=text;return div.innerHTML;})HTML"
+static const char SERVER_SETTINGS_HTML[] PROGMEM = R"HTML(<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Server Settings - TankAlarm</title><link rel="stylesheet" href="/style.css"></head><body data-theme="light"><header><div class="bar"><div class="brand">TankAlarm</div><div class="header-actions"><button class="pause-btn" id="pauseBtn" aria-label="Resume data flow" style="display:none">Unpause</button><a class="pill secondary" href="/">Dashboard</a><a class="pill secondary" href="/client-console">Client Console</a><a class="pill secondary" href="/historical">History</a><a class="pill secondary" href="/contacts">Contacts</a><a class="pill" href="/server-settings">Server Settings</a><button class="pill secondary" onclick="fetch('/api/logout',{method:'POST'}).finally(()=>{localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login'})">Logout</button></div></div></header><main><div class="card"><h2>Server Configuration</h2><form id="settingsForm"><h3>Blues Notehub</h3><div class="form-grid"><label class="field"><span>Product UID <span style="color:var(--danger);">*</span></span><input id="productUidInput" type="text" placeholder="com.company.product:project" required></label><label class="field"><span>GitHub Route Alias</span><input id="githubRouteAliasInput" type="text" placeholder="github-api"></label></div><p style="color:var(--muted);font-size:0.85rem;margin:-8px 0 16px;">Required. The Product UID from your Blues Notehub project (e.g. com.company.product:project). Changing this requires a device restart to fully apply.</p><h3>Server Event SMS Recipients</h3><p style="color:var(--muted);font-size:0.85rem;margin-bottom:12px;">Contacts who receive SMS for server events only (power loss/restore, OTA problems, stale clients, tests). Field alarm recipients are managed on the <a href="/contacts">Contacts</a> page. If this list is empty, server events fall back to the general SMS alert list.</p><div id="smsRecipientsList" class="recipient-list"><div class="empty-state">No SMS recipients configured.</div></div><div class="actions" style="margin-bottom:16px;"><button type="button" class="secondary" id="addSmsRecipientBtn">+ Add SMS Recipient</button> <button type="button" class="secondary" id="testSmsBtn">Send Test SMS</button> <button type="button" class="secondary" id="testEmailBtn">Send Test Email</button> <a class="pill secondary" href="/email-setup" style="text-decoration:none;">Email Setup Guide</a> <a class="pill secondary" href="/sms-setup" style="text-decoration:none;">SMS Setup Guide</a></div><div class="toggle-group" style="margin-top:-12px;"><label class="toggle"><span>Server down (power loss &gt; 24h)<span class="tooltip-icon" tabindex="0" data-tooltip="Sends an SMS if the server was offline for at least 24 hours before reboot.">?</span></span><input type="checkbox" id="serverDownSmsToggle" checked></label></div><p style="color:var(--muted);font-size:0.85rem;margin:8px 0 16px;">Daily report recipients, send time, and time zone are managed on the <a href="/contacts">Contacts</a> page (master daily report section). <a href="/email-format">Daily Report Editor</a>.</p><h3>Security</h3><div class="actions" style="margin-bottom: 24px;"><button type="button" class="secondary" id="changePinBtn">Change Admin PIN</button><span id="pinBadge" class="pin-chip hidden">PIN SET</span><span id="pinStatus" style="margin-left:12px;font-size:0.9rem;color:var(--muted)"></span></div><h3>FTP Backup & Restore</h3><div class="form-grid"><label class="field"><span>FTP Host</span><input id="ftpHost" type="text" placeholder="192.168.1.50"></label><label class="field"><span>FTP Port</span><input id="ftpPort" type="number" min="1" max="65535" value="21"></label><label class="field"><span>FTP User</span><input id="ftpUser" type="text" placeholder="user"></label><label class="field"><span>FTP Password <small style="color:var(--muted);font-weight:400;">(leave blank to keep)</small></span><input id="ftpPass" type="password" autocomplete="off"></label><label class="field"><span>FTP Path</span><input id="ftpPath" type="text" placeholder="/tankalarm/server"></label><label class="field"><span>TLS Server Name (SNI)</span><input id="ftpsTlsServerName" type="text" placeholder="ftp.example.com"></label><label class="field"><span>SHA-256 Fingerprint</span><div style="display:flex;gap:6px;align-items:stretch;"><input id="ftpsFingerprint" type="text" placeholder="64 hex chars" style="flex:1;min-width:0;"><button type="button" class="secondary" id="ftpsDiscoverFingerprintBtn" style="white-space:nowrap;">Discover</button></div></label><label class="field"><span>FTPS Trust Mode</span><select id="ftpsTrustMode"><option value="0">Fingerprint</option><option value="1" disabled>Imported Certificate (not available)</option></select></label></div><div class="toggle-group"><label class="toggle"><span>Enable FTP</span><input type="checkbox" id="ftpEnabled"></label><label class="toggle"><span>Passive Mode</span><input type="checkbox" id="ftpPassive" checked></label><label class="toggle"><span>Enable FTPS (Explicit TLS)</span><input type="checkbox" id="ftpsEnabled"></label><label class="toggle"><span>Auto-backup on save</span><input type="checkbox" id="ftpBackupOnChange"></label><label class="toggle"><span>Restore on boot</span><input type="checkbox" id="ftpRestoreOnBoot"></label><label class="toggle"><span>Archive history to FTP<span class="tooltip-icon" tabindex="0" data-tooltip="Uploads monthly history archives to the FTP server so the Historical Data page can chart beyond on-device storage.">?</span></span><input type="checkbox" id="ftpArchiveEnabled" checked></label></div><p style="color:var(--muted);font-size:0.85rem;margin-top:8px;">FTPS trusts exactly the certificate whose SHA-256 fingerprint is entered here. When the FTP server gets a new certificate, enter the new fingerprint.</p><div class="actions"><button type="button" id="ftpSaveBtn">Save FTP Settings</button><button type="button" class="secondary" id="ftpTestNow">Test Connection</button><button type="button" id="ftpBackupNow">Backup Now</button><button type="button" class="secondary" id="ftpRestoreNow">Restore Now</button><span id="ftpSaveStatus" style="align-self:center;font-size:0.85rem;color:var(--muted);"></span></div><div id="ftpTestStatus" style="display:none;margin-top:12px;padding:10px 14px;border-radius:6px;font-size:0.85rem;font-family:ui-monospace,Consolas,monospace;white-space:pre-wrap;line-height:1.5;"></div><h3>Viewer Device</h3><p style="color:var(--muted);font-size:0.85rem;margin-bottom:12px;">Enable periodic viewer summary publishing via Notecard. Only enable this if you have a Viewer Opta device set up and connected.</p><div class="toggle-group"><label class="toggle"><span>Enable Viewer Summary<span class="tooltip-icon" tabindex="0" data-tooltip="When enabled, the server publishes sensor summary data to a Viewer Opta device every 6 hours via Notecard.">?</span></span><input type="checkbox" id="viewerEnabled"></label></div><h4 style="margin-bottom:4px;">Viewer Network (pushed over Notehub)</h4><p style="color:var(--muted);font-size:0.85rem;margin-bottom:12px;">Sets the remote viewer's LAN addressing. The profile rides the next viewer summary over cellular and the viewer applies it immediately and after every reboot. On Starlink routers the DHCP pool is 192.168.1.20&ndash;254, so static addresses 192.168.1.2&ndash;19 are safe (the viewer's built-in fallback is 192.168.1.15). Leave fields blank to keep the viewer's own defaults.</p><div class="form-grid"><label class="field"><span>Address Mode</span><select id="viewerNetMode"><option value="0">DHCP (static fallback if no lease)</option><option value="1">Static IP</option></select></label><label class="field"><span>Viewer IP</span><input id="viewerNetIp" type="text" placeholder="192.168.1.15"></label><label class="field"><span>Gateway</span><input id="viewerNetGw" type="text" placeholder="192.168.1.1"></label><label class="field"><span>Subnet Mask</span><input id="viewerNetSn" type="text" placeholder="255.255.255.0"></label><label class="field"><span>DNS Server</span><input id="viewerNetDns" type="text" placeholder="1.1.1.1"></label></div><h3>Update Policy</h3><p style="color:var(--muted);font-size:0.85rem;margin-bottom:12px;">The server is updated over USB: see the <a href="https://github.com/SenaxInc/SenaxTankAlarm/blob/master/Tutorials/Tutorials-112025/FIRMWARE_UPDATE_GUIDE.md" target="_blank" rel="noopener noreferrer">Firmware Update Guide</a>. With the alert on, a banner on the dashboard tells you when a newer version waits for it in Notehub.</p><div class="form-grid"><label class="field" style="min-width:260px;"><span>Update Policy</span><select id="updatePolicy"><option value="0">Disabled</option><option value="1">Alert for DFU update available</option><option value="2" disabled>Alert for GitHub update available (off in this version)</option><option value="3" disabled>Update from GitHub automatically (off in this version)</option><option value="4" disabled>Update from DFU automatically (off in this version)</option></select></label></div><div class="toggle-group" style="margin-top:12px;"><label class="toggle"><span>Alert when connected clients report outdated firmware<span class="tooltip-icon" tabindex="0" data-tooltip="When enabled, a banner appears on the dashboard while a client runs an older firmware version than this server.">?</span></span><input type="checkbox" id="checkClientVersionAlerts" checked></label></div><div class="actions"><button type="submit">Save Settings</button></div></form></div><div class="card"><h2>Tools & System Info</h2><h3>System Status</h3><div class="form-grid"><div class="field"><span>Firmware Version</span><div id="fwVersionDisplay" style="padding:10px 12px;background:var(--chip);border:1px solid var(--card-border)">Loading...</div></div><div class="field"><span>Build Date</span><div id="fwBuildDisplay" style="padding:10px 12px;background:var(--chip);border:1px solid var(--card-border)">Loading...</div></div><div class="field"><span>Notecard Supply (V+ rail)</span><div id="serverVoltageDisplay" style="padding:10px 12px;background:var(--chip);border:1px solid var(--card-border)">Loading...</div></div><div class="field"><span>Server Time</span><div id="serverTimeDisplay" style="padding:10px 12px;background:var(--chip);border:1px solid var(--card-border)">Loading...</div></div></div><h3>Notecard Status</h3><div id="notecardStatusPanel" style="padding:16px;background:var(--chip);border:1px solid var(--card-border);border-radius:var(--radius);margin-bottom:16px;"><div style="display:flex;align-items:center;gap:10px;margin-bottom:8px;"><span id="notecardStatusDot" style="display:inline-block;width:12px;height:12px;border-radius:50%;background:#888;"></span><strong id="notecardStatusLabel">Checking...</strong></div><div class="form-grid" style="margin:0;"><div class="field"><span>Connection</span><div id="ncConnStatus" style="padding:6px 10px;background:var(--bg);border:1px solid var(--card-border);font-size:0.9rem;">--</div></div><div class="field"><span>Product UID</span><div id="ncProductUid" style="padding:6px 10px;background:var(--bg);border:1px solid var(--card-border);font-size:0.9rem;">--</div></div><div class="field"><span>Server UID</span><div id="ncServerUid" style="padding:6px 10px;background:var(--bg);border:1px solid var(--card-border);font-size:0.9rem;">--</div></div><div class="field"><span>Sync Mode</span><div id="ncSyncMode" style="padding:6px 10px;background:var(--bg);border:1px solid var(--card-border);font-size:0.9rem;">--</div></div></div><div class="actions" style="margin-top:12px;"><button type="button" class="secondary" id="ncRefreshBtn">Refresh Notecard Status</button></div></div><h3>Firmware Update</h3><div id="dfuStatus" style="padding:12px;background:var(--chip);border:1px solid var(--card-border);margin-bottom:12px"><span id="dfuStatusText">Checking for updates...</span></div><div class="actions"><button type="button" id="dfuCheckBtn" class="secondary">Check for Update</button><button type="button" id="dfuEnableBtn" style="display:none" disabled>Install Update</button></div><p id="dfuNote" style="color:var(--muted);font-size:0.85rem;margin-top:8px">Looks for a newer version of the server's own firmware. It is installed over USB: see the <a href="https://github.com/SenaxInc/SenaxTankAlarm/blob/master/Tutorials/Tutorials-112025/FIRMWARE_UPDATE_GUIDE.md" target="_blank" rel="noopener noreferrer">Firmware Update Guide</a>. Clients are updated through Notehub.</p><h3>Quick Access</h3><div class="actions"><button type="button" class="secondary" id="pauseBodyBtn">Pause Server</button><a class="pill" href="/serial-monitor">Open Serial Monitor</a><a class="pill" href="/transmission-log">Transmission Log</a><a class="pill secondary" href="https://github.com/SenaxInc/SenaxTankAlarm/blob/master/Tutorials/Tutorials-112025/SERVER_INSTALLATION_GUIDE.md" target="_blank" title="View Server Installation Guide">Help</a></div></div></main><div id="toast"></div><div id="contactSelectModal" class="modal hidden"><div class="modal-content"><div class="modal-header"><h2 id="contactSelectTitle">Add Recipient</h2><button class="modal-close" onclick="closeContactSelectModal()">&times;</button></div><form id="contactSelectForm"><div class="form-grid"><div class="form-field"><label>Select Contact</label><select id="contactSelectDropdown" required><option value="">Choose a contact...</option></select></div></div><div style="display: flex; gap: 12px; justify-content: flex-end; margin-top: 24px;"><button type="button" class="btn btn-secondary" onclick="closeContactSelectModal()">Cancel</button><button type="submit" class="btn btn-primary">Add</button></div></form></div></div><div id="pinModal" class="modal hidden"><div class="modal-card"><div class="modal-badge" id="pinSessionBadge">Session</div><h2 id="pinModalTitle">Set Admin PIN</h2><p id="pinModalDescription">Enter a 4-digit PIN to unlock configuration changes.</p><form id="pinForm"><label class="field hidden" id="pinCurrentGroup"><span>Current PIN</span><input type="password" id="pinCurrentInput" inputmode="numeric" pattern="\d*" maxlength="4" autocomplete="off"></label><label class="field" id="pinPrimaryGroup"><span id="pinPrimaryLabel">PIN</span><input type="password" id="pinInput" inputmode="numeric" pattern="\d*" maxlength="4" autocomplete="off" required placeholder="4 digits" aria-describedby="pinHint" title="Enter exactly four digits (0-9)"><small class="pin-hint" id="pinHint">Use exactly 4 digits (0-9).</small></label><label class="field hidden" id="pinConfirmGroup"><span>Confirm PIN</span><input type="password" id="pinConfirmInput" inputmode="numeric" pattern="\d*" maxlength="4" autocomplete="off"></label><div class="actions"><button type="submit" id="pinSubmit">Save PIN</button><button type="button" class="secondary" id="pinCancel">Cancel</button></div></form></div></div><script>document.addEventListener('DOMContentLoaded', async () => {try{const token=localStorage.getItem('tankalarm_token');const _s=localStorage.getItem('tankalarm_session');if(!token||!_s){window.location.href='/login?redirect='+encodeURIComponent(window.location.pathname);return;}const _F=window.fetch;window.fetch=function(u,o){if(!o)o={};if(!o.headers)o.headers={};if(o.headers instanceof Headers)o.headers.set('X-Session',_s);else o.headers['X-Session']=_s;return _F.call(window,u,o).then(function(r){if(r.status===401){localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login?reason=expired';}return r;});};async function _ckSess(){const sid=localStorage.getItem('tankalarm_session');if(!sid){window.location.href='/login?reason=expired';return;}try{const r=await fetch('/api/session/check');const d=await r.json();if(!d.valid){localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login?reason=expired';}}catch(e){}}document.addEventListener('visibilitychange',()=>{if(!document.hidden)_ckSess();});setInterval(_ckSess,30000);const state={pin:null,pinConfigured:false,pendingAction:null,contacts:[],serverSmsRecipients:[]};
+const getEl=(id)=>document.getElementById(id);const els={pauseBtn:getEl('pauseBtn'),pauseBodyBtn:getEl('pauseBodyBtn'),toast:getEl('toast'),form:getEl('settingsForm'),productUid:getEl('productUidInput'),githubRouteAlias:getEl('githubRouteAliasInput'),serverDownSmsToggle:getEl('serverDownSmsToggle'),ftpEnabled:getEl('ftpEnabled'),ftpPassive:getEl('ftpPassive'),ftpsEnabled:getEl('ftpsEnabled'),ftpsTrustMode:getEl('ftpsTrustMode'),ftpsFingerprint:getEl('ftpsFingerprint'),ftpsTlsServerName:getEl('ftpsTlsServerName'),ftpBackupOnChange:getEl('ftpBackupOnChange'),ftpRestoreOnBoot:getEl('ftpRestoreOnBoot'),ftpArchiveEnabled:getEl('ftpArchiveEnabled'),ftpSaveBtn:getEl('ftpSaveBtn'),ftpSaveStatus:getEl('ftpSaveStatus'),viewerNetMode:getEl('viewerNetMode'),viewerNetIp:getEl('viewerNetIp'),viewerNetGw:getEl('viewerNetGw'),viewerNetSn:getEl('viewerNetSn'),viewerNetDns:getEl('viewerNetDns'),ftpHost:getEl('ftpHost'),ftpPort:getEl('ftpPort'),ftpUser:getEl('ftpUser'),ftpPass:getEl('ftpPass'),ftpPath:getEl('ftpPath'),ftpBackupNow:getEl('ftpBackupNow'),ftpRestoreNow:getEl('ftpRestoreNow'),ftpTestNow:getEl('ftpTestNow'),ftpTestStatus:getEl('ftpTestStatus'),ftpsDiscoverFingerprintBtn:getEl('ftpsDiscoverFingerprintBtn'),changePinBtn:getEl('changePinBtn'),pinStatus:getEl('pinStatus'),pinBadge:getEl('pinBadge'),smsRecipientsList:getEl('smsRecipientsList'),addSmsRecipientBtn:getEl('addSmsRecipientBtn'),contactSelectModal:getEl('contactSelectModal'),contactSelectTitle:getEl('contactSelectTitle'),contactSelectDropdown:getEl('contactSelectDropdown'),contactSelectForm:getEl('contactSelectForm'),viewerEnabled:getEl('viewerEnabled'),updatePolicy:getEl('updatePolicy'),checkClientVersionAlerts:getEl('checkClientVersionAlerts')};if(els.pauseBtn)els.pauseBtn.addEventListener('click',togglePause);if(els.pauseBodyBtn)els.pauseBodyBtn.addEventListener('click',togglePause);const pinEls={modal:getEl('pinModal'),title:getEl('pinModalTitle'),desc:getEl('pinModalDescription'),form:getEl('pinForm'),currentGroup:getEl('pinCurrentGroup'),currentInput:getEl('pinCurrentInput'),primaryGroup:getEl('pinPrimaryGroup'),primaryLabel:getEl('pinPrimaryLabel'),input:getEl('pinInput'),confirmGroup:getEl('pinConfirmGroup'),confirmInput:getEl('pinConfirmInput'),submit:getEl('pinSubmit'),cancel:getEl('pinCancel'),badge:getEl('pinSessionBadge')};)HTML"
+R"HTML(let pinMode='unlock';state.paused=false;funct)HTML" R"HTML(ion showToast(message, isError){const toast=els.toast;if(!toast)return;toast.textContent=message;toast.style.background=isError?'#dc2626':'#0284c7';toast.classList.add('show');clearTimeout(toast._t);toast._t=setTimeout(()=>toast.classList.remove('show'),Math.max(2500,String(message).split(/\s+/).length*300));})HTML"
+R"HTML(funct)HTML" R"HTML(ion escapeHtml(text){return String(text===null||text===undefined?'':text).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');})HTML"
 R"HTML(funct)HTML" R"HTML(ion renderPauseButtons(){if(els.pauseBtn){els.pauseBtn.style.display=state.paused?'':'none';els.pauseBtn.textContent='Unpause';els.pauseBtn.title='Resume data flow';}if(els.pauseBodyBtn){els.pauseBodyBtn.style.display=state.paused?'none':'';els.pauseBodyBtn.textContent='Pause Server';els.pauseBodyBtn.title='Pause data flow';}})HTML"
 R"HTML(async funct)HTML" R"HTML(ion togglePause(){const targetPaused=!state.paused;try{const res=await fetch('/api/pause',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({paused:targetPaused})});if(!res.ok){const text=await res.text();throw new Error(text||'Pause toggle failed');}const data=await res.json();state.paused=!!data.paused;renderPauseButtons();showToast(state.paused?'Paused for maintenance':'Resumed');}catch(err){showToast(err.message||'Pause toggle failed',true);}})HTML"
 R"HTML(funct)HTML" R"HTML(ion showPinModal(mode, callback){if(!pinEls.modal)return;pinMode=mode;state.pendingAction=callback;pinEls.form.reset();pinEls.currentGroup.classList.add('hidden');pinEls.confirmGroup.classList.add('hidden');pinEls.badge.classList.add('hidden');pinEls.currentInput.required=false;pinEls.confirmInput.required=false;if(mode==='setup'){pinEls.title.textContent='Set Admin PIN';pinEls.desc.textContent='Create a 4-digit PIN to secure server settings.';pinEls.primaryLabel.textContent='New PIN';pinEls.confirmGroup.classList.remove('hidden');pinEls.confirmInput.required=true;pinEls.submit.textContent='Set PIN';}else if(mode==='change'){pinEls.title.textContent='Change Admin PIN';pinEls.desc.textContent='Enter your current PIN and a new PIN.';pinEls.currentGroup.classList.remove('hidden');pinEls.currentInput.required=true;pinEls.primaryLabel.textContent='New PIN';pinEls.confirmGroup.classList.remove('hidden');pinEls.confirmInput.required=true;pinEls.submit.textContent='Change PIN';}else{pinEls.title.textContent='Admin Access Required';pinEls.desc.textContent='Enter your 4-digit PIN to continue.';pinEls.primaryLabel.textContent='PIN';pinEls.badge.classList.remove('hidden');pinEls.submit.textContent='Unlock';}pinEls.modal.classList.remove('hidden');if(mode==='change'){pinEls.currentInput.focus();}else{pinEls.input.focus();}})HTML"
@@ -2649,47 +2678,35 @@ R"HTML(async funct)HTML" R"HTML(ion handlePinSubmit(e){e.preventDefault();const 
 R"HTML(funct)HTML" R"HTML(ion updatePinButton(){if(state.pinConfigured){if(els.changePinBtn)els.changePinBtn.textContent='Change Admin PIN';if(els.pinStatus){els.pinStatus.textContent='PIN configured';els.pinStatus.style.color='#10b981';}if(els.pinBadge){els.pinBadge.textContent='PIN SET';els.pinBadge.classList.add('ok');els.pinBadge.classList.remove('hidden');}}else{if(els.changePinBtn)els.changePinBtn.textContent='Set Admin PIN';if(els.pinStatus){els.pinStatus.textContent='No PIN set';els.pinStatus.style.color='#f59e0b';}if(els.pinBadge){els.pinBadge.classList.remove('ok');els.pinBadge.classList.add('hidden');}}}if(els.changePinBtn)els.changePinBtn.addEventListener('click', ()=>{if(state.pinConfigured){showPinModal('change');}else{showPinModal('setup');}});)HTML"
 R"HTML(funct)HTML" R"HTML(ion requestPin(callback){callback();})HTML"
 R"HTML(funct)HTML" R"HTML(ion renderSmsRecipients(){const container=els.smsRecipientsList;if(!container)return;if(state.serverSmsRecipients.length===0){container.innerHTML='<div class="empty-state">No server-event recipients configured. Server alerts fall back to the general SMS alert list (Contacts page).</div>';return;}container.innerHTML=state.serverSmsRecipients.map(recipientId=>{const contact=state.contacts.find(c=>c.id===recipientId);if(!contact)return'';return`<div class="recipient-item"><div><strong>${escapeHtml(contact.name)}</strong>${contact.phone?` - ${escapeHtml(contact.phone)}`:''}</div><button type="button" class="btn btn-small btn-danger" data-recipient-id="${escapeHtml(recipientId)}" data-type="sms">Remove</button></div>`;}).filter(Boolean).join('');container.querySelectorAll('[data-type="sms"]').forEach(btn=>{btn.addEventListener('click',()=>removeSmsRecipient(btn.dataset.recipientId));});}
-funct)HTML" R"HTML(ion renderDailyRecipients(){const container=els.dailyRecipientsList;if(!container)return;if(state.dailyReportRecipients.length===0){container.innerHTML='<div class="empty-state">No daily report recipients configured. Add contacts with email addresses from the Contacts page first.</div>';return;}container.innerHTML=state.dailyReportRecipients.map(recipientId=>{const contact=state.contacts.find(c=>c.id===recipientId);if(!contact)return'';return`<div class="recipient-item"><div><strong>${escapeHtml(contact.name)}</strong>${contact.email?` - ${escapeHtml(contact.email)}`:''}</div><button type="button" class="btn btn-small btn-danger" data-recipient-id="${escapeHtml(recipientId)}" data-type="daily">Remove</button></div>`;}).filter(Boolean).join('');container.querySelectorAll('[data-type="daily"]').forEach(btn=>{btn.addEventListener('click',()=>removeDailyRecipient(btn.dataset.recipientId));});}
 funct)HTML" R"HTML(ion removeSmsRecipient(recipientId){state.serverSmsRecipients=state.serverSmsRecipients.filter(r=>r!==recipientId);renderSmsRecipients();saveContactsData();}
-funct)HTML" R"HTML(ion removeDailyRecipient(recipientId){state.dailyReportRecipients=state.dailyReportRecipients.filter(r=>r!==recipientId);renderDailyRecipients();saveContactsData();}
-funct)HTML" R"HTML(ion openContactSelectModal(mode){state.contactSelectMode=mode;const dropdown=mode==='sms'?els.contactSelectDropdown:els.dailyRecipientDropdown;dropdown.innerHTML='<option value="">Choose a contact...</option>';const existingRecipients=mode==='sms'?state.serverSmsRecipients:state.dailyReportRecipients;const filterField=mode==='sms'?'phone':'email';state.contacts.forEach(contact=>{if(contact[filterField]&&!existingRecipients.includes(contact.id)){const option=document.createElement('option');option.value=contact.id;option.textContent=`${contact.name} (${contact[filterField]})`;dropdown.appendChild(option);}});if(mode==='sms'){if(dropdown.options.length===1){showToast('No contacts with phone numbers available',true);return;}els.contactSelectTitle.textContent='Add SMS Recipient';els.contactSelectModal.classList.remove('hidden');}else{const dailyControls=getEl('dailyRecipientControls');const addNewLink=getEl('addNewContactLink');if(dropdown.options.length===1){if(dailyControls)dailyControls.style.display='none';if(addNewLink)addNewLink.style.display='inline-block';}else{if(dailyControls)dailyControls.style.display='flex';if(addNewLink)addNewLink.style.display='none';}}}
-window.closeContactSelectModal=funct)HTML" R"HTML(ion(){els.contactSelectModal.classList.add('hidden');state.contactSelectMode=null;};els.contactSelectForm.addEventListener('submit',(e)=>{e.preventDefault();const contactId=els.contactSelectDropdown.value;if(!contactId){showToast('Please select a contact',true);return;}if(state.contactSelectMode==='sms'){if(!state.serverSmsRecipients.includes(contactId)){state.serverSmsRecipients.push(contactId);renderSmsRecipients();saveContactsData();}}closeContactSelectModal();});els.addSmsRecipientBtn.addEventListener('click',()=>openContactSelectModal('sms'));const _tsb=document.getElementById('testSmsBtn');if(_tsb){_tsb.addEventListener('click',async()=>{_tsb.disabled=true;try{const r=await fetch('/api/sms/test',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});const d=await r.json();if(r.ok&&d.success){showToast('Test SMS queued to '+d.recipients+' recipient(s)');}else{showToast(d.message||'Test SMS failed',true);}}catch(e){showToast('Test SMS failed: '+e.message,true);}finally{_tsb.disabled=false;}});}const _teb=document.getElementById('testEmailBtn');if(_teb){_teb.addEventListener('click',async()=>{_teb.disabled=true;try{const r=await fetch('/api/email/test',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});const d=await r.json();if(r.ok&&d.success){showToast('Test email queued to '+d.recipients+' recipient(s)');}else{showToast(d.message||'Test email failed',true);}}catch(e){showToast('Test email failed: '+e.message,true);}finally{_teb.disabled=false;}});}if(els.addSelectedDailyRecipient){els.addSelectedDailyRecipient.addEventListener('click',()=>{const contactId=els.dailyRecipientDropdown.value;if(!contactId){showToast('Please select a contact',true);return;}if(!state.dailyReportRecipients.includes(contactId)){state.dailyReportRecipients.push(contactId);renderDailyRecipients();openContactSelectModal('daily');saveContactsData();}});})HTML"
-R"HTML(async funct)HTML" R"HTML(ion loadContactsData(){try{const res=await fetch('/api/contacts');if(!res.ok){let m='Failed to load contacts';try{const e=await res.json();if(e&&e.error)m=e.error;}catch(_){}throw new Error(m);}const data=await res.json();state.contactsLoaded=true;state.contacts=data.contacts||[];state.serverSmsRecipients=data.serverSmsRecipients||[];state.dailyReportRecipients=data.dailyReportRecipients||[];renderSmsRecipients();renderDailyRecipients();}catch(err){console.error('Failed to load contacts:',err);showToast('Contacts not loaded: '+err.message,true);}}
-async funct)HTML" R"HTML(ion saveContactsData(){if(!state.contactsLoaded){showToast('The contacts were not loaded, so nothing was saved. Reload the page and try again.',true);return;}try{const res=await fetch('/api/contacts',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({contacts:state.contacts,serverSmsRecipients:state.serverSmsRecipients,dailyReportRecipients:state.dailyReportRecipients})});if(!res.ok){let m='Failed to save contacts';try{const e=await res.json();if(e&&e.error)m=e.error;}catch(_){}throw new Error(m);}let d=null;try{d=await res.json();}catch(_){}if(d&&d.saved===false){showToast('Recipients updated in memory only: writing to flash failed, so they will be lost at the next reboot',true);}else{showToast('Recipients updated');}}catch(err){showToast('Failed to save: '+err.message,true);}}
-async funct)HTML" R"HTML(ion loadSettings(){if(els.pinStatus){els.pinStatus.textContent='Loading...';els.pinStatus.style.color='var(--muted)';}try{const res=await fetch('/api/clients?summary=1');if(!res.ok)throw new Error('Server returned '+res.status);const data=await res.json();const s=(data&&data.srv)||{};const hour=typeof s.dh==='number'?s.dh:5;const minute=typeof s.dm==='number'?s.dm:0;const timeStr=String(hour).padStart(2,'0')+':'+String(minute).padStart(2,'0');state.pinConfigured=!!s.pc;state.paused=!!s.ps;updatePinButton();renderPauseButtons();if(els.productUid)els.productUid.value=s.pu||'';if(els.githubRouteAlias)els.githubRouteAlias.value=s.gra||'';if(els.serverDownSmsToggle)els.serverDownSmsToggle.checked=s.sds!==false;if(els.dailyEmailTime)els.dailyEmailTime.value=timeStr;const ftp=s.ftp||{};if(els.ftpEnabled)els.ftpEnabled.checked=!!ftp.enabled;if(els.ftpPassive)els.ftpPassive.checked=ftp.passive!==false;if(els.ftpsEnabled)els.ftpsEnabled.checked=!!ftp.ftpsEnabled;if(els.ftpsTrustMode)els.ftpsTrustMode.value=String(typeof ftp.ftpsTrustMode==='number'?ftp.ftpsTrustMode:0);if(els.ftpsFingerprint)els.ftpsFingerprint.value=ftp.ftpsFingerprint||'';if(els.ftpsTlsServerName)els.ftpsTlsServerName.value=ftp.ftpsTlsServerName||'';if(els.ftpBackupOnChange)els.ftpBackupOnChange.checked=!!ftp.backupOnChange;if(els.ftpRestoreOnBoot)els.ftpRestoreOnBoot.checked=!!ftp.restoreOnBoot;if(els.ftpArchiveEnabled)els.ftpArchiveEnabled.checked=ftp.archiveHistory!==false;if(els.ftpHost)els.ftpHost.value=ftp.host||'';if(els.ftpPort)els.ftpPort.value=ftp.port||21;if(els.ftpUser)els.ftpUser.value=ftp.user||'';if(els.ftpPath)els.ftpPath.value=ftp.path||'/tankalarm/server';if(els.ftpPass)els.ftpPass.value='';if(els.viewerEnabled)els.viewerEnabled.checked=!!s.ve;const vn=s.vn||{};if(els.viewerNetMode)els.viewerNetMode.value=String(vn.m||0);if(els.viewerNetIp)els.viewerNetIp.value=vn.ip||'';if(els.viewerNetGw)els.viewerNetGw.value=vn.gw||'';if(els.viewerNetSn)els.viewerNetSn.value=vn.sn||'';if(els.viewerNetDns)els.viewerNetDns.value=vn.dns||'';if(els.updatePolicy)els.updatePolicy.value=String(typeof s.up==='number'?s.up:0);if(els.checkClientVersionAlerts)els.checkClientVersionAlerts.checked=s.ccva!==false;if(els.checkViewerVersionAlerts)els.checkViewerVersionAlerts.checked=s.cvva!==false;await loadContactsData();}catch(err){showToast(err.message||'Failed to load settings',true);if(els.pinStatus){els.pinStatus.textContent='Failed to load';els.pinStatus.style.color='#ef4444';}}})HTML"
-R"HTML(async funct)HTML" R"HTML(ion saveSettingsImpl(){if(!els.productUid.value.trim()){showToast('Product UID is required',true);els.productUid.focus();return false;}if(needsFingerprintWarning()&&!confirmMissingFingerprint('save these settings'))return false;const ftpSettings={enabled:!!els.ftpEnabled.checked,passive:!!els.ftpPassive.checked,ftpsEnabled:!!(els.ftpsEnabled&&els.ftpsEnabled.checked),ftpsTrustMode:parseInt((els.ftpsTrustMode&&els.ftpsTrustMode.value)||'0',10)||0,ftpsFingerprint:(els.ftpsFingerprint&&els.ftpsFingerprint.value?els.ftpsFingerprint.value.trim().toUpperCase():''),ftpsTlsServerName:els.ftpsTlsServerName&&els.ftpsTlsServerName.value?els.ftpsTlsServerName.value.trim():'',backupOnChange:!!els.ftpBackupOnChange.checked,restoreOnBoot:!!els.ftpRestoreOnBoot.checked,archiveHistory:!!(els.ftpArchiveEnabled&&els.ftpArchiveEnabled.checked),host:els.ftpHost.value.trim(),port:parseInt(els.ftpPort.value,10)||21,user:els.ftpUser.value.trim(),path:els.ftpPath.value.trim()||'/tankalarm/server'};const ftpPass=els.ftpPass.value.trim();if(ftpPass){ftpSettings.pass=ftpPass;}const payload={server:{productUid:els.productUid.value.trim(),githubRouteAlias:(els.githubRouteAlias&&els.githubRouteAlias.value?els.githubRouteAlias.value.trim():''),serverDownSmsEnabled:!!(els.serverDownSmsToggle&&els.serverDownSmsToggle.checked),viewerEnabled:!!(els.viewerEnabled&&els.viewerEnabled.checked),viewerNet:{m:parseInt((els.viewerNetMode&&els.viewerNetMode.value)||'0',10)||0,ip:els.viewerNetIp?els.viewerNetIp.value.trim():'',gw:els.viewerNetGw?els.viewerNetGw.value.trim():'',sn:els.viewerNetSn?els.viewerNetSn.value.trim():'',dns:els.viewerNetDns?els.viewerNetDns.value.trim():''},updatePolicy:parseInt((els.updatePolicy&&els.updatePolicy.value)||'0',10),checkClientVersionAlerts:!!(els.checkClientVersionAlerts&&els.checkClientVersionAlerts.checked),checkViewerVersionAlerts:!!(els.checkViewerVersionAlerts&&els.checkViewerVersionAlerts.checked),ftp:ftpSettings}};try{const res=await fetch('/api/server-settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});if(!res.ok){const text=await res.text();throw new Error(text||'Server rejected settings');}showToast('Settings saved successfully');await loadSettings();return true;}catch(err){showToast(err.message||'Failed to save settings',true);return false;}}if(els.form)els.form.addEventListener('submit',(e)=>{e.preventDefault();saveSettingsImpl();});async funct)HTML" R"HTML(ion performFtpAction(kind){const payload={};)HTML"
-R"HTML(const endpoint=kind==='restore'?'/api/ftp-restore':'/api/ftp-backup';try{const res=await fetch(endpoint,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});if(!res.ok){const text=await res.text();throw new Error(text||`${kind} failed`);}const data=await res.json();if(data&&data.message){showToast(data.message,false);}else{showToast(kind==='restore'?'FTP restore completed':'FTP backup completed');}}catch(err){showToast(err.message||`FTP ${kind} failed`,true);}}if(els.ftpBackupNow)els.ftpBackupNow.addEventListener('click',()=>performFtpAction('backup'));if(els.ftpRestoreNow)els.ftpRestoreNow.addEventListener('click',()=>performFtpAction('restore'));if(els.ftpSaveBtn)els.ftpSaveBtn.addEventListener('click',async()=>{els.ftpSaveBtn.disabled=true;if(els.ftpSaveStatus){els.ftpSaveStatus.textContent='Saving...';els.ftpSaveStatus.style.color='var(--muted)';}const ok=await saveSettingsImpl();if(els.ftpSaveStatus){els.ftpSaveStatus.textContent=ok?'\u2713 Saved':'Save failed';els.ftpSaveStatus.style.color=ok?'#059669':'#dc2626';setTimeout(()=>{if(els.ftpSaveStatus)els.ftpSaveStatus.textContent='';},4000);}els.ftpSaveBtn.disabled=false;});async function performFtpTest(){if(!els.ftpTestNow)return;if(needsFingerprintWarning()&&!confirmMissingFingerprint('connect'))return;const saved=await saveSettingsImpl();if(!saved)return;els.ftpTestNow.disabled=true;const orig=els.ftpTestNow.textContent;els.ftpTestNow.textContent='Testing...';const s=els.ftpTestStatus;if(s){s.style.display='';s.style.background='#fef3c7';s.style.color='#92400e';s.textContent='Connecting, uploading, downloading, verifying...';}try{const res=await fetch('/api/ftp-test',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({})});const data=await res.json().catch(()=>({}));const ok=data&&data.ok;if(s){s.style.background=ok?'#d1fae5':'#fee2e2';s.style.color=ok?'#065f46':'#991b1b';const lines=[];lines.push((ok?'\u2713 ':'\u2717 ')+(data.message||data.error||(ok?'OK':'Failed')));if(data.host)lines.push('host: '+data.host+(data.port?(':'+data.port):'')+(data.ftps?' (FTPS)':' (plain FTP)'));if(data.testFile)lines.push('test file: '+data.testFile);if(typeof data.elapsedMs==='number')lines.push('total: '+data.elapsedMs+' ms');if(Array.isArray(data.steps)){data.steps.forEach(st=>{let line='  '+(st.ok?'\u2713 ':'\u2717 ')+st.step;if(typeof st.elapsedMs==='number')line+=' ('+st.elapsedMs+' ms)';if(typeof st.bytes==='number')line+=' \u2014 '+st.bytes+' bytes';if(st.error)line+=' \u2014 '+st.error;lines.push(line);});}s.textContent=lines.join('\n');}showToast(ok?(data.message||'FTP connection OK'):(data.error||'FTP test failed'),!ok);}catch(err){if(s){s.style.background='#fee2e2';s.style.color='#991b1b';s.textContent='\u2717 '+err.message;}showToast(err.message||'FTP test failed',true);}finally{els.ftpTestNow.disabled=false;els.ftpTestNow.textContent=orig;}}if(els.ftpTestNow)els.ftpTestNow.addEventListener('click',performFtpTest);function needsFingerprintWarning(){return els.ftpsEnabled&&els.ftpsEnabled.checked&&els.ftpsTrustMode&&els.ftpsTrustMode.value==='0'&&els.ftpsFingerprint&&!els.ftpsFingerprint.value.trim();}function confirmMissingFingerprint(action){return confirm('FTPS is enabled but no SHA-256 fingerprint is pinned.\n\nProceeding will '+action+' WITHOUT certificate validation, which means a network attacker could read or modify your backup data.\n\nClick \"Discover\" to capture the server fingerprint first.\n\nProceed anyway?');}async function performFtpDiscoverFingerprint(){if(!els.ftpsDiscoverFingerprintBtn)return;const host=els.ftpHost?els.ftpHost.value.trim():'';if(!host){alert('Enter FTP Host first, then click Discover.');return;}if(!confirm('Discover the SHA-256 fingerprint of the certificate served by '+host+'?\n\nThe device will connect, perform a TLS handshake WITHOUT validating the certificate, capture its fingerprint, and disconnect. Verify the value with the server administrator before saving.'))return;els.ftpsDiscoverFingerprintBtn.disabled=true;const orig=els.ftpsDiscoverFingerprintBtn.textContent;els.ftpsDiscoverFingerprintBtn.textContent='Discovering...';try{const res=await fetch('/api/ftp-discover-fingerprint',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({})});const data=await res.json().catch(()=>({}));if(!data.ok||!data.fingerprint){throw new Error(data.error||'Discovery failed');}const fp=String(data.fingerprint).toLowerCase();const grouped=fp.match(/.{2}/g).join(':').toUpperCase();if(confirm('Server '+(data.host||host)+(data.port?(':'+data.port):'')+' presented this SHA-256 fingerprint:\n\n'+grouped+'\n\nVerify with the server administrator before trusting it.\n\nPaste it into the SHA-256 Fingerprint field?')){if(els.ftpsFingerprint){els.ftpsFingerprint.value=fp;showToast('Fingerprint pasted into field. Click Save Settings to persist.',false);}}}catch(err){showToast(err.message||'Discovery failed',true);}finally{els.ftpsDiscoverFingerprintBtn.disabled=false;els.ftpsDiscoverFingerprintBtn.textContent=orig;}}if(els.ftpsDiscoverFingerprintBtn)els.ftpsDiscoverFingerprintBtn.addEventListener('click',performFtpDiscoverFingerprint);const ncEls={dot:getEl('notecardStatusDot'),label:getEl('notecardStatusLabel'),conn:getEl('ncConnStatus'),product:getEl('ncProductUid'),uid:getEl('ncServerUid'),mode:getEl('ncSyncMode'),refreshBtn:getEl('ncRefreshBtn')};async function loadNotecardStatus(){if(ncEls.label)ncEls.label.textContent='Checking...';if(ncEls.dot)ncEls.dot.style.background='#888';try{const res=await fetch('/api/notecard/status');if(!res.ok)throw new Error('Failed');const d=await res.json();const ok=d.connected;if(ncEls.dot)ncEls.dot.style.background=ok?'#10b981':'#ef4444';if(ncEls.label)ncEls.label.textContent=ok?'Connected':'Disconnected';if(ncEls.conn)ncEls.conn.textContent=ok?'I2C OK — Notecard responding':'I2C FAILED — no response from Notecard';if(ncEls.conn)ncEls.conn.style.color=ok?'#10b981':'#ef4444';if(ncEls.product)ncEls.product.textContent=d.productUid||'Not configured';if(ncEls.uid)ncEls.uid.textContent=d.serverUid||'Unknown';if(ncEls.mode)ncEls.mode.textContent=d.syncMode||'Unknown';if(!ok&&ncEls.product){ncEls.product.style.color='var(--muted)';}}catch(err){if(ncEls.dot)ncEls.dot.style.background='#f59e0b';if(ncEls.label)ncEls.label.textContent='Error: '+err.message;if(ncEls.conn)ncEls.conn.textContent='Could not reach server';}}if(ncEls.refreshBtn)ncEls.refreshBtn.addEventListener('click',loadNotecardStatus);const dfuEls={checkBtn:getEl('dfuCheckBtn'),enableBtn:getEl('dfuEnableBtn'),statusText:getEl('dfuStatusText'),fwVersion:getEl('fwVersionDisplay'),fwBuild:getEl('fwBuildDisplay'),voltage:getEl('serverVoltageDisplay'),serverTime:getEl('serverTimeDisplay'),fwLastUpdated:getEl('fwLastUpdatedDisplay')};function updateDfuUI(data){if(dfuEls.fwVersion)dfuEls.fwVersion.textContent='v'+data.currentVersion;if(dfuEls.fwBuild)dfuEls.fwBuild.textContent=data.buildDate||'Unknown';if(dfuEls.fwLastUpdated){if(data.buildDate){var updatedStr=data.buildDate;if(data.buildTime)updatedStr+=' '+data.buildTime.slice(0,5);dfuEls.fwLastUpdated.textContent=updatedStr;}else{dfuEls.fwLastUpdated.textContent='Unknown';}}if(dfuEls.voltage){var vParts=[];if(data.inputVoltage>0.5){vParts.push('Vin: '+data.inputVoltage.toFixed(2)+'V');}if(data.notecardVoltage>0){vParts.push('NC: '+data.notecardVoltage.toFixed(2)+'V');}dfuEls.voltage.textContent=vParts.length>0?vParts.join(' | '):'Not available';}if(dfuEls.serverTime){if(data.serverTime>0){const d=new Date(data.serverTime*1000);dfuEls.serverTime.textContent=d.toLocaleString(undefined,{year:'numeric',month:'numeric',day:'numeric',hour:'numeric',minute:'2-digit'});}else{dfuEls.serverTime.textContent='Not synced';}}var mode=data.dfuMode||'idle';if(data.dfuInProgress){if(dfuEls.statusText)dfuEls.statusText.textContent='Firmware update in progress... ('+mode+')';if(dfuEls.enableBtn)dfuEls.enableBtn.disabled=true;if(dfuEls.checkBtn)dfuEls.checkBtn.disabled=true;}else if(mode==='downloading'){if(dfuEls.statusText)dfuEls.statusText.textContent='Downloading firmware from Notehub...';if(dfuEls.enableBtn)dfuEls.enableBtn.disabled=true;if(dfuEls.checkBtn)dfuEls.checkBtn.disabled=false;}else if(mode==='ready'||data.updateAvailable){var verText=data.availableVersion||'';if(dfuEls.statusText)dfuEls.statusText.textContent=mode==='ready'?'Update ready to install: v'+verText:'Update available: v'+verText;if(dfuEls.enableBtn)dfuEls.enableBtn.disabled=false;if(dfuEls.checkBtn)dfuEls.checkBtn.disabled=false;}else if(mode==='error'){var errDetail=data.dfuError?' ('+data.dfuError+')':'';if(dfuEls.statusText)dfuEls.statusText.textContent='DFU error'+errDetail+' - try checking again';if(dfuEls.enableBtn)dfuEls.enableBtn.disabled=true;if(dfuEls.checkBtn)dfuEls.checkBtn.disabled=false;}else{if(dfuEls.statusText)dfuEls.statusText.textContent='Firmware is up to date (v'+data.currentVersion+')';if(dfuEls.enableBtn)dfuEls.enableBtn.disabled=true;if(dfuEls.checkBtn)dfuEls.checkBtn.disabled=false;}}async function loadDfuStatus(){try{const res=await fetch('/api/dfu/status');if(!res.ok)throw new Error('Failed to fetch DFU status');const data=await res.json();updateDfuUI(data);}catch(err){if(dfuEls.statusText)dfuEls.statusText.textContent='Error: '+err.message;if(dfuEls.fwVersion)dfuEls.fwVersion.textContent='Unknown';if(dfuEls.fwBuild)dfuEls.fwBuild.textContent='Unknown';if(dfuEls.fwLastUpdated)dfuEls.fwLastUpdated.textContent='Unknown';if(dfuEls.voltage)dfuEls.voltage.textContent='Not available';if(dfuEls.serverTime)dfuEls.serverTime.textContent='Not synced';if(dfuEls.enableBtn)dfuEls.enableBtn.disabled=true;if(dfuEls.checkBtn)dfuEls.checkBtn.disabled=false;}}if(dfuEls.checkBtn)dfuEls.checkBtn.addEventListener('click',async()=>{dfuEls.checkBtn.disabled=true;if(dfuEls.statusText)dfuEls.statusText.textContent='Querying Notecard for updates...';try{const res=await fetch('/api/dfu/check',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({})});if(!res.ok)throw new Error('Check failed');const data=await res.json();updateDfuUI(data);showToast(data.updateAvailable?'Update found: v'+data.availableVersion:'No updates available');}catch(err){if(dfuEls.statusText)dfuEls.statusText.textContent='Error checking: '+err.message;showToast('Failed to check for updates',true);}finally{if(dfuEls.checkBtn)dfuEls.checkBtn.disabled=false;}});if(dfuEls.enableBtn)dfuEls.enableBtn.addEventListener('click',async()=>{if(!confirm('Install firmware update using selected source? (May fall back to Notehub if configured)'))return;try{dfuEls.enableBtn.disabled=true;if(dfuEls.statusText)dfuEls.statusText.textContent='Starting firmware install...';const res=await fetch('/api/dfu/enable',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({})});if(!res.ok){const text=await res.text();throw new Error(text||'Failed to enable DFU');}const data=await res.json();showToast(data.message||'Firmware install started');if(dfuEls.statusText)dfuEls.statusText.textContent=data.message||'Firmware install started';setTimeout(loadDfuStatus,5000);}catch(err){showToast(err.message,true);if(dfuEls.enableBtn)dfuEls.enableBtn.disabled=false;if(dfuEls.statusText)dfuEls.statusText.textContent='Error: '+err.message;}});await loadDfuStatus();await loadNotecardStatus();await loadSettings();}catch(e){console.error(e);const t=document.getElementById('toast');if(t){t.innerText='Script Error! '+e.message;t.style.background='red';t.classList.add('show');}}});</script></body></html>)HTML";
-
-static const char EMAIL_FORMAT_HTML[] PROGMEM = R"HTML(<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Daily Report Editor - TankAlarm</title><link rel="stylesheet" href="/style.css"><style>.format-section{border:1px solid var(--border);padding:var(--space-3);margin-bottom:var(--space-3);background:#fafafa}.format-header{display:flex;justify-content:space-between;align-items:center;margin-bottom:var(--space-2)}.format-title{font-weight:600;font-size:1rem}.preview-box{border:1px solid var(--border);background:#fff;padding:var(--space-3);font-family:ui-monospace,Consolas,monospace;font-size:0.85rem;white-space:pre-wrap;max-height:400px;overflow:auto}.field-list{display:flex;flex-direction:column;gap:var(--space-2)}.field-item{display:flex;align-items:center;gap:var(--space-2);padding:var(--space-2);border:1px solid var(--border);background:#fff}.field-item label{flex:1;display:flex;align-items:center;gap:8px}.field-item input[type="checkbox"]{width:auto}.drag-handle{cursor:grab;color:var(--muted);padding:0 8px}.drag-handle:active{cursor:grabbing}</style></head><body data-theme="light"><header><div class="bar"><div class="brand">TankAlarm</div><div class="header-actions"><button class="pause-btn" id="pauseBtn" aria-label="Resume data flow" style="display:none">Unpause</button><a class="pill secondary" href="/">Dashboard</a><a class="pill secondary" href="/client-console">Client Console</a><a class="pill secondary" href="/historical">History</a><a class="pill secondary" href="/contacts">Contacts</a><a class="pill" href="/server-settings">Server Settings</a><button class="pill secondary" onclick="fetch('/api/logout',{method:'POST'}).finally(()=>{localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login'})">Logout</button></div></div></header><main><div class="card"><h2>Daily Report Editor</h2><p style="color:var(--muted);margin-bottom:16px;">Customize the content and layout of daily sensor summary emails. Changes are saved automatically.</p><form id="formatForm"><div class="format-section"><div class="format-header"><span class="format-title">Email Header</span></div><div class="form-grid"><label class="field"><span>Email Subject</span><input type="text" id="emailSubject" value="Daily Tank Summary - {date}" placeholder="Daily Tank Summary - {date}"></label><label class="field"><span>Company/Organization Name</span><input type="text" id="companyName" value="" placeholder="Your Company Name (optional)"></label></div><div class="toggle-group" style="margin-top:12px"><label class="toggle"><span>Include Date in Header</span><input type="checkbox" id="includeDate" checked></label><label class="toggle"><span>Include Time Generated</span><input type="checkbox" id="includeTime"></label><label class="toggle"><span>Include Server Name</span><input type="checkbox" id="includeServerName" checked></label></div></div><div class="format-section"><div class="format-header"><span class="format-title">Site Information</span></div><div class="toggle-group"><label class="toggle"><span>Group Sensors by Site</span><input type="checkbox" id="groupBySite" checked></label><label class="toggle"><span>Show Site Summary (total change)</span><input type="checkbox" id="showSiteSummary" checked></label><label class="toggle"><span>Show Site Total Capacity</span><input type="checkbox" id="showSiteCapacity"></label></div></div><div class="format-section"><div class="format-header"><span class="format-title">Tank Details</span></div><p style="color:var(--muted);font-size:0.85rem;margin-bottom:12px">Select which fields to include for each sensor:</p><div class="toggle-group"><label class="toggle"><span>Tank Number</span><input type="checkbox" id="fieldSensorIndex" checked></label><label class="toggle"><span>Tank Name</span><input type="checkbox" id="fieldSensorName" checked></label><label class="toggle"><span>Contents (Diesel, Water, etc.)</span><input type="checkbox" id="fieldContents" checked></label><label class="toggle"><span>Current Level (inches)</span><input type="checkbox" id="fieldLevelInches" checked></label><label class="toggle"><span>Current Level (percentage)</span><input type="checkbox" id="fieldLevelPercent"></label><label class="toggle"><span>Level Change (24h)</span><input type="checkbox" id="fieldLevelChange" checked></label><label class="toggle"><span>Delivery Indicator</span><input type="checkbox" id="fieldDeliveryIndicator" checked></label><label class="toggle"><span>Last Reading Time</span><input type="checkbox" id="fieldLastReading"></label><label class="toggle"><span>Sensor Raw Value (mA)</span><input type="checkbox" id="fieldSensorMa"></label><label class="toggle"><span>High/Low Alarm Status</span><input type="checkbox" id="fieldAlarmStatus" checked></label><label class="toggle"><span>Tank Capacity (max height)</span><input type="checkbox" id="fieldCapacity"></label></div></div><div class="format-section"><div class="format-header"><span class="format-title">Summary Section</span></div><div class="toggle-group"><label class="toggle"><span>Include Fleet Summary</span><input type="checkbox" id="includeFleetSummary" checked></label><label class="toggle"><span>Total Sensors Monitored</span><input type="checkbox" id="summaryTotalSensors" checked></label><label class="toggle"><span>Sensors with Active Alarms</span><input type="checkbox" id="summaryActiveAlarms" checked></label><label class="toggle"><span>Total Deliveries (24h)</span><input type="checkbox" id="summaryDeliveries" checked></label><label class="toggle"><span>Stale Readings Warning</span><input type="checkbox" id="summaryStaleWarning" checked></label></div></div><div class="format-section"><div class="format-header"><span class="format-title">Formatting Options</span></div><div class="form-grid"><label class="field"><span>Number Format</span><select id="numberFormat"><option value="decimal">Decimal (12.5)</option><option value="fraction">Fraction (12 1/2)</option></select></label><label class="field"><span>Date Format</span><select id="dateFormat"><option value="us">US (MM/DD/YYYY)</option><option value="iso">ISO (YYYY-MM-DD)</option><option value="eu">EU (DD/MM/YYYY)</option></select></label><label class="field"><span>Change Indicator Style</span><select id="changeStyle"><option value="arrow">Arrows (&#x2191; &#x2193;)</option><option value="plusminus">Plus/Minus (+5.2 / -3.1)</option><option value="text">Text (increased/decreased)</option></select></label></div><div class="toggle-group" style="margin-top:12px"><label class="toggle"><span>Use Color Coding (HTML emails)</span><input type="checkbox" id="useColors" checked></label><label class="toggle"><span>Include Horizontal Dividers</span><input type="checkbox" id="useDividers" checked></label></div></div><div class="actions"><button type="submit">Save Format</button><button type="button" class="secondary" id="previewBtn">Preview Email</button><button type="button" class="secondary" id="resetBtn">Reset to Defaults</button><a class="pill secondary" href="/server-settings">Back to Settings</a></div></form></div><div class="card" id="previewCard" style="display:none"><h2>Email Preview</h2><div id="previewContent" class="preview-box"></div></div></main><div id="toast"></div><script>document.addEventListener('DOMContentLoaded',()=>{const token=localStorage.getItem('tankalarm_token');const _s=localStorage.getItem('tankalarm_session');if(!token||!_s){window.location.href='/login?redirect='+encodeURIComponent(window.location.pathname);return;}const _F=window.fetch;window.fetch=function(u,o){if(!o)o={};if(!o.headers)o.headers={};if(o.headers instanceof Headers)o.headers.set('X-Session',_s);else o.headers['X-Session']=_s;return _F.call(window,u,o).then(function(r){if(r.status===401){localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login?reason=expired';}return r;});};async function _ckSess(){const sid=localStorage.getItem('tankalarm_session');if(!sid){window.location.href='/login?reason=expired';return;}try{const r=await fetch('/api/session/check');const d=await r.json();if(!d.valid){localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login?reason=expired';}}catch(e){}}document.addEventListener('visibilitychange',()=>{if(!document.hidden)_ckSess();});setInterval(_ckSess,30000);const toast=document.getElementById('toast');const previewCard=document.getElementById('previewCard');const previewContent=document.getElementById('previewContent');function showToast(msg,isError){toast.textContent=msg;toast.style.background=isError?'#dc2626':'#0284c7';toast.classList.add('show');setTimeout(()=>toast.classList.remove('show'),2500);}const fields=['emailSubject','companyName','includeDate','includeTime','includeServerName','groupBySite','showSiteSummary','showSiteCapacity','fieldSensorIndex','fieldSensorName','fieldContents','fieldLevelInches','fieldLevelPercent','fieldLevelChange','fieldDeliveryIndicator','fieldLastReading','fieldSensorMa','fieldAlarmStatus','fieldCapacity','includeFleetSummary','summaryTotalSensors','summaryActiveAlarms','summaryDeliveries','summaryStaleWarning','numberFormat','dateFormat','changeStyle','useColors','useDividers'];function getFormData(){const data={};fields.forEach(f=>{const el=document.getElementById(f);if(el.type==='checkbox')data[f]=el.checked;else data[f]=el.value;});return data;}function setFormData(data){fields.forEach(f=>{const el=document.getElementById(f);if(!el)return;if(el.type==='checkbox')el.checked=!!data[f];else if(data[f]!==undefined)el.value=data[f];});}async function loadFormat(){try{const res=await fetch('/api/email-format');if(!res.ok)throw new Error('Failed to load');const data=await res.json();setFormData(data);}catch(err){console.log('Using defaults');}}async function saveFormat(e){if(e)e.preventDefault();const data=getFormData();try{const res=await fetch('/api/email-format',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)});if(!res.ok)throw new Error('Failed to save');showToast('Format saved successfully');}catch(err){showToast(err.message,true);}}function generatePreview(){const d=getFormData();const dateStr=d.dateFormat==='iso'?new Date().toISOString().split('T')[0]:d.dateFormat==='eu'?new Date().toLocaleDateString('en-GB'):new Date().toLocaleDateString('en-US');let subject=d.emailSubject.replace('{date}',dateStr);let preview='Subject: '+subject+'\n\n';if(d.companyName)preview+=d.companyName+'\n';if(d.includeServerName)preview+='Server: TankAlarm-Server-01\n';if(d.includeDate)preview+='Date: '+dateStr+'\n';if(d.includeTime)preview+='Generated: '+new Date().toLocaleTimeString(undefined,{hour:'numeric',minute:'2-digit'})+'\n';preview+='\n'+'-'.repeat(50)+'\n\n';const sites=[{name:'Site Alpha',sensors:[{num:1,name:'Main Tank',contents:'Diesel',level:85.5,change:12.3,alarm:false,capacity:120},{num:2,name:'Reserve',contents:'Diesel',level:45.2,change:-8.1,alarm:true,alarmType:'low',capacity:100}]},{name:'Site Beta',sensors:[{num:1,name:'Water Tank',contents:'Water',level:92.0,change:0,alarm:false,capacity:150}]}];if(d.groupBySite){sites.forEach(site=>{preview+='=== '+site.name+' ===\n';if(d.showSiteSummary){const totalChange=site.sensors.reduce((s,t)=>s+t.change,0);const arrow=d.changeStyle==='arrow'?(totalChange>0?'\u2191':'\u2193'):d.changeStyle==='plusminus'?(totalChange>0?'+':''):' ';preview+='Site Total Change: '+arrow+(d.numberFormat==='fraction'?Math.round(Math.abs(totalChange)):Math.abs(totalChange).toFixed(1))+' in\n';}if(d.showSiteCapacity){const totalCap=site.sensors.reduce((s,t)=>s+t.capacity,0);preview+='Total Capacity: '+totalCap+' in\n';}preview+='\n';site.sensors.forEach(t=>{let line='';if(d.fieldSensorIndex)line+='Tank #'+t.num+' ';if(d.fieldSensorName)line+=t.name+' ';if(d.fieldContents)line+='['+t.contents+'] ';preview+=line.trim()+'\n';let details='  ';if(d.fieldLevelInches)details+='Level: '+(d.numberFormat==='fraction'?Math.round(t.level):t.level.toFixed(1))+' in  ';if(d.fieldLevelPercent)details+=Math.round(t.level/t.capacity*100)+'%  ';if(d.fieldLevelChange&&t.change!==0){const arrow=d.changeStyle==='arrow'?(t.change>0?'\u2191':'\u2193'):d.changeStyle==='plusminus'?(t.change>0?'+':''): '';details+=arrow+Math.abs(t.change).toFixed(1)+' in  ';}if(d.fieldDeliveryIndicator&&t.change>5)details+='&#x1F4E6; DELIVERY  ';if(d.fieldAlarmStatus&&t.alarm)details+='&#x26A0;&#xFE0F; '+t.alarmType.toUpperCase()+' ALARM  ';if(d.fieldCapacity)details+='(Cap: '+t.capacity+' in)  ';preview+=details.trim()+'\n';if(d.fieldLastReading)preview+='  Last: '+new Date().toLocaleString(undefined,{year:'numeric',month:'numeric',day:'numeric',hour:'numeric',minute:'2-digit'})+'\n';if(d.fieldSensorMa)preview+='  Sensor: 12.45 mA\n';preview+='\n';});if(d.useDividers)preview+='-'.repeat(50)+'\n\n';});}if(d.includeFleetSummary){preview+='=== FLEET SUMMARY ===\n';if(d.summaryTotalSensors)preview+='Total Sensors: 3\n';if(d.summaryActiveAlarms)preview+='Active Alarms: 1\n';if(d.summaryDeliveries)preview+='Deliveries (24h): 1\n';if(d.summaryStaleWarning)preview+='Stale Readings: 0\n';}previewContent.textContent=preview;previewCard.style.display='block';previewCard.scrollIntoView({behavior:'smooth'});}document.getElementById('formatForm').addEventListener('submit',saveFormat);document.getElementById('previewBtn').addEventListener('click',generatePreview);document.getElementById('resetBtn').addEventListener('click',()=>{const defaults={emailSubject:'Daily Tank Summary - {date}',companyName:'',includeDate:true,includeTime:false,includeServerName:true,groupBySite:true,showSiteSummary:true,showSiteCapacity:false,fieldSensorIndex:true,fieldSensorName:true,fieldContents:true,fieldLevelInches:true,fieldLevelPercent:false,fieldLevelChange:true,fieldDeliveryIndicator:true,fieldLastReading:false,fieldSensorMa:false,fieldAlarmStatus:true,fieldCapacity:false,includeFleetSummary:true,summaryTotalSensors:true,summaryActiveAlarms:true,summaryDeliveries:true,summaryStaleWarning:true,numberFormat:'decimal',dateFormat:'us',changeStyle:'arrow',useColors:true,useDividers:true};setFormData(defaults);showToast('Reset to defaults');});loadFormat();});</script></body></html>)HTML";
-
-static const char SERVER_SETTINGS_DFU_TARGET_INJECTION[] PROGMEM = R"HTML(
+funct)HTML" R"HTML(ion openContactSelectModal(){const dropdown=els.contactSelectDropdown;dropdown.innerHTML='<option value="">Choose a contact...</option>';state.contacts.forEach(contact=>{if(contact.phone&&!state.serverSmsRecipients.includes(contact.id)){const option=document.createElement('option');option.value=contact.id;option.textContent=`${contact.name} (${contact.phone})`;dropdown.appendChild(option);}});if(dropdown.options.length===1){showToast('No contacts with phone numbers available',true);return;}els.contactSelectTitle.textContent='Add SMS Recipient';els.contactSelectModal.classList.remove('hidden');}
+window.closeContactSelectModal=funct)HTML" R"HTML(ion(){els.contactSelectModal.classList.add('hidden');};els.contactSelectForm.addEventListener('submit',(e)=>{e.preventDefault();const contactId=els.contactSelectDropdown.value;if(!contactId){showToast('Please select a contact',true);return;}if(!state.serverSmsRecipients.includes(contactId)){state.serverSmsRecipients.push(contactId);renderSmsRecipients();saveContactsData();}closeContactSelectModal();});els.addSmsRecipientBtn.addEventListener('click',openContactSelectModal);const _tsb=document.getElementById('testSmsBtn');if(_tsb){_tsb.addEventListener('click',async()=>{_tsb.disabled=true;try{const r=await fetch('/api/sms/test',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});const d=await r.json();if(r.ok&&d.success){showToast('Test SMS queued to '+d.recipients+' recipient(s)');}else{showToast(d.message||'Test SMS failed',true);}}catch(e){showToast('Test SMS failed: '+e.message,true);}finally{_tsb.disabled=false;}});}const _teb=document.getElementById('testEmailBtn');if(_teb){_teb.addEventListener('click',async()=>{_teb.disabled=true;try{const r=await fetch('/api/email/test',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});const d=await r.json();if(r.ok&&d.success){showToast('Test email queued to '+d.recipients+' recipient(s)');}else{showToast(d.message||'Test email failed',true);}}catch(e){showToast('Test email failed: '+e.message,true);}finally{_teb.disabled=false;}});})HTML"
+R"HTML(async funct)HTML" R"HTML(ion loadContactsData(){try{const res=await fetch('/api/contacts');if(!res.ok){let m='Failed to load contacts';try{const e=await res.json();if(e&&e.error)m=e.error;}catch(_){}throw new Error(m);}const data=await res.json();state.contactsLoaded=true;state.contacts=data.contacts||[];state.serverSmsRecipients=data.serverSmsRecipients||[];renderSmsRecipients();}catch(err){console.error('Failed to load contacts:',err);showToast('Contacts not loaded: '+err.message,true);}}
+async funct)HTML" R"HTML(ion saveContactsData(){if(!state.contactsLoaded){showToast('The contacts were not loaded, so nothing was saved. Reload the page and try again.',true);return;}try{const res=await fetch('/api/contacts',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({serverSmsRecipients:state.serverSmsRecipients})});if(!res.ok){let m='Failed to save contacts';try{const e=await res.json();if(e&&e.error)m=e.error;}catch(_){}throw new Error(m);}let d=null;try{d=await res.json();}catch(_){}if(d&&d.saved===false){showToast('Recipients updated in memory only: writing to flash failed, so they will be lost at the next reboot',true);}else{showToast('Recipients updated');}}catch(err){showToast('Failed to save: '+err.message,true);}}
+async funct)HTML" R"HTML(ion loadSettings(){if(els.pinStatus){els.pinStatus.textContent='Loading...';els.pinStatus.style.color='var(--muted)';}try{const res=await fetch('/api/clients?summary=1');if(!res.ok)throw new Error('Server returned '+res.status);const data=await res.json();const s=(data&&data.srv)||{};state.pinConfigured=!!s.pc;state.paused=!!s.ps;updatePinButton();renderPauseButtons();if(els.productUid)els.productUid.value=s.pu||'';if(els.githubRouteAlias)els.githubRouteAlias.value=s.gra||'';if(els.serverDownSmsToggle)els.serverDownSmsToggle.checked=s.sds!==false;const ftp=s.ftp||{};if(els.ftpEnabled)els.ftpEnabled.checked=!!ftp.enabled;if(els.ftpPassive)els.ftpPassive.checked=ftp.passive!==false;if(els.ftpsEnabled)els.ftpsEnabled.checked=!!ftp.ftpsEnabled;if(els.ftpsTrustMode)els.ftpsTrustMode.value=String(typeof ftp.ftpsTrustMode==='number'?ftp.ftpsTrustMode:0);if(els.ftpsFingerprint)els.ftpsFingerprint.value=ftp.ftpsFingerprint||'';if(els.ftpsTlsServerName)els.ftpsTlsServerName.value=ftp.ftpsTlsServerName||'';if(els.ftpBackupOnChange)els.ftpBackupOnChange.checked=!!ftp.backupOnChange;if(els.ftpRestoreOnBoot)els.ftpRestoreOnBoot.checked=!!ftp.restoreOnBoot;if(els.ftpArchiveEnabled)els.ftpArchiveEnabled.checked=ftp.archiveHistory!==false;if(els.ftpHost)els.ftpHost.value=ftp.host||'';if(els.ftpPort)els.ftpPort.value=ftp.port||21;if(els.ftpUser)els.ftpUser.value=ftp.user||'';if(els.ftpPath)els.ftpPath.value=ftp.path||'/tankalarm/server';if(els.ftpPass)els.ftpPass.value='';if(els.viewerEnabled)els.viewerEnabled.checked=!!s.ve;const vn=s.vn||{};if(els.viewerNetMode)els.viewerNetMode.value=String(vn.m||0);if(els.viewerNetIp)els.viewerNetIp.value=vn.ip||'';if(els.viewerNetGw)els.viewerNetGw.value=vn.gw||'';if(els.viewerNetSn)els.viewerNetSn.value=vn.sn||'';if(els.viewerNetDns)els.viewerNetDns.value=vn.dns||'';if(els.updatePolicy)els.updatePolicy.value=String(typeof s.up==='number'?s.up:0);if(els.checkClientVersionAlerts)els.checkClientVersionAlerts.checked=s.ccva!==false;await loadContactsData();}catch(err){showToast(err.message||'Failed to load settings',true);if(els.pinStatus){els.pinStatus.textContent='Failed to load';els.pinStatus.style.color='#ef4444';}}})HTML"
+R"HTML(async funct)HTML" R"HTML(ion saveSettingsImpl(){if(!els.productUid.value.trim()){showToast('Product UID is required',true);els.productUid.focus();return false;}if(needsFingerprintWarning()&&!confirmMissingFingerprint('save these settings'))return false;const ftpSettings={enabled:!!els.ftpEnabled.checked,passive:!!els.ftpPassive.checked,ftpsEnabled:!!(els.ftpsEnabled&&els.ftpsEnabled.checked),ftpsTrustMode:parseInt((els.ftpsTrustMode&&els.ftpsTrustMode.value)||'0',10)||0,ftpsFingerprint:(els.ftpsFingerprint&&els.ftpsFingerprint.value?els.ftpsFingerprint.value.trim().toUpperCase():''),ftpsTlsServerName:els.ftpsTlsServerName&&els.ftpsTlsServerName.value?els.ftpsTlsServerName.value.trim():'',backupOnChange:!!els.ftpBackupOnChange.checked,restoreOnBoot:!!els.ftpRestoreOnBoot.checked,archiveHistory:!!(els.ftpArchiveEnabled&&els.ftpArchiveEnabled.checked),host:els.ftpHost.value.trim(),port:parseInt(els.ftpPort.value,10)||21,user:els.ftpUser.value.trim(),path:els.ftpPath.value.trim()||'/tankalarm/server'};const ftpPass=els.ftpPass.value.trim();if(ftpPass){ftpSettings.pass=ftpPass;}const payload={server:{productUid:els.productUid.value.trim(),githubRouteAlias:(els.githubRouteAlias&&els.githubRouteAlias.value?els.githubRouteAlias.value.trim():''),serverDownSmsEnabled:!!(els.serverDownSmsToggle&&els.serverDownSmsToggle.checked),viewerEnabled:!!(els.viewerEnabled&&els.viewerEnabled.checked),viewerNet:{m:parseInt((els.viewerNetMode&&els.viewerNetMode.value)||'0',10)||0,ip:els.viewerNetIp?els.viewerNetIp.value.trim():'',gw:els.viewerNetGw?els.viewerNetGw.value.trim():'',sn:els.viewerNetSn?els.viewerNetSn.value.trim():'',dns:els.viewerNetDns?els.viewerNetDns.value.trim():''},updatePolicy:parseInt((els.updatePolicy&&els.updatePolicy.value)||'0',10),checkClientVersionAlerts:!!(els.checkClientVersionAlerts&&els.checkClientVersionAlerts.checked),ftp:ftpSettings}};try{const res=await fetch('/api/server-settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});if(!res.ok){const text=await res.text();throw new Error(text||'Server rejected settings');}showToast('Settings saved successfully');await loadSettings();return true;}catch(err){showToast(err.message||'Failed to save settings',true);return false;}}if(els.form)els.form.addEventListener('submit',(e)=>{e.preventDefault();saveSettingsImpl();});async funct)HTML" R"HTML(ion performFtpAction(kind){const payload={};)HTML"
+R"HTML(const endpoint=kind==='restore'?'/api/ftp-restore':'/api/ftp-backup';try{const res=await fetch(endpoint,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});if(!res.ok){const text=await res.text();throw new Error(text||`${kind} failed`);}const data=await res.json();if(data&&data.message){showToast(data.message,false);}else{showToast(kind==='restore'?'FTP restore completed':'FTP backup completed');}}catch(err){showToast(err.message||`FTP ${kind} failed`,true);}}if(els.ftpBackupNow)els.ftpBackupNow.addEventListener('click',()=>performFtpAction('backup'));if(els.ftpRestoreNow)els.ftpRestoreNow.addEventListener('click',()=>performFtpAction('restore'));if(els.ftpSaveBtn)els.ftpSaveBtn.addEventListener('click',async()=>{els.ftpSaveBtn.disabled=true;if(els.ftpSaveStatus){els.ftpSaveStatus.textContent='Saving...';els.ftpSaveStatus.style.color='var(--muted)';}const ok=await saveSettingsImpl();if(els.ftpSaveStatus){els.ftpSaveStatus.textContent=ok?'\u2713 Saved':'Save failed';els.ftpSaveStatus.style.color=ok?'#059669':'#dc2626';setTimeout(()=>{if(els.ftpSaveStatus)els.ftpSaveStatus.textContent='';},4000);}els.ftpSaveBtn.disabled=false;});async function performFtpTest(){if(!els.ftpTestNow)return;if(needsFingerprintWarning()&&!confirmMissingFingerprint('connect'))return;const saved=await saveSettingsImpl();if(!saved)return;els.ftpTestNow.disabled=true;const orig=els.ftpTestNow.textContent;els.ftpTestNow.textContent='Testing...';const s=els.ftpTestStatus;if(s){s.style.display='';s.style.background='#fef3c7';s.style.color='#92400e';s.textContent='Connecting, uploading, downloading, verifying...';}try{const res=await fetch('/api/ftp-test',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({})});const data=await res.json().catch(()=>({}));const ok=data&&data.ok;if(s){s.style.background=ok?'#d1fae5':'#fee2e2';s.style.color=ok?'#065f46':'#991b1b';const lines=[];lines.push((ok?'\u2713 ':'\u2717 ')+(data.message||data.error||(ok?'OK':'Failed')));if(data.host)lines.push('host: '+data.host+(data.port?(':'+data.port):'')+(data.ftps?' (FTPS)':' (plain FTP)'));if(data.testFile)lines.push('test file: '+data.testFile);if(typeof data.elapsedMs==='number')lines.push('total: '+data.elapsedMs+' ms');if(Array.isArray(data.steps)){data.steps.forEach(st=>{let line='  '+(st.ok?'\u2713 ':'\u2717 ')+st.step;if(typeof st.elapsedMs==='number')line+=' ('+st.elapsedMs+' ms)';if(typeof st.bytes==='number')line+=' \u2014 '+st.bytes+' bytes';if(st.error)line+=' \u2014 '+st.error;lines.push(line);});}s.textContent=lines.join('\n');}showToast(ok?(data.message||'FTP connection OK'):(data.error||'FTP test failed'),!ok);}catch(err){if(s){s.style.background='#fee2e2';s.style.color='#991b1b';s.textContent='\u2717 '+err.message;}showToast(err.message||'FTP test failed',true);}finally{els.ftpTestNow.disabled=false;els.ftpTestNow.textContent=orig;}}if(els.ftpTestNow)els.ftpTestNow.addEventListener('click',performFtpTest);function needsFingerprintWarning(){return els.ftpsEnabled&&els.ftpsEnabled.checked&&els.ftpsTrustMode&&els.ftpsTrustMode.value==='0'&&els.ftpsFingerprint&&!els.ftpsFingerprint.value.trim();}function confirmMissingFingerprint(action){return confirm('FTPS is enabled but no SHA-256 fingerprint is pinned.\n\nProceeding will '+action+' WITHOUT certificate validation, which means a network attacker could read or modify your backup data.\n\nClick \"Discover\" to capture the server fingerprint first.\n\nProceed anyway?');}async function performFtpDiscoverFingerprint(){if(!els.ftpsDiscoverFingerprintBtn)return;const host=els.ftpHost?els.ftpHost.value.trim():'';if(!host){alert('Enter FTP Host first, then click Discover.');return;}if(!confirm('Discover the SHA-256 fingerprint of the certificate served by '+host+'?\n\nThe device will connect, perform a TLS handshake WITHOUT validating the certificate, capture its fingerprint, and disconnect. Verify the value with the server administrator before saving.'))return;els.ftpsDiscoverFingerprintBtn.disabled=true;const orig=els.ftpsDiscoverFingerprintBtn.textContent;els.ftpsDiscoverFingerprintBtn.textContent='Discovering...';try{const res=await fetch('/api/ftp-discover-fingerprint',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({host:host,port:parseInt(els.ftpPort.value,10)||21,sni:els.ftpsTlsServerName?els.ftpsTlsServerName.value.trim():''})});const data=await res.json().catch(()=>({}));if(!data.ok||!data.fingerprint){throw new Error(data.error||'Discovery failed');}const fp=String(data.fingerprint).toLowerCase();const grouped=fp.match(/.{2}/g).join(':').toUpperCase();if(confirm('Server '+(data.host||host)+(data.port?(':'+data.port):'')+' presented this SHA-256 fingerprint:\n\n'+grouped+'\n\nVerify with the server administrator before trusting it.\n\nPaste it into the SHA-256 Fingerprint field?')){if(els.ftpsFingerprint){els.ftpsFingerprint.value=fp;showToast('Fingerprint pasted into field. Click Save Settings to persist.',false);}}}catch(err){showToast(err.message||'Discovery failed',true);}finally{els.ftpsDiscoverFingerprintBtn.disabled=false;els.ftpsDiscoverFingerprintBtn.textContent=orig;}}if(els.ftpsDiscoverFingerprintBtn)els.ftpsDiscoverFingerprintBtn.addEventListener('click',performFtpDiscoverFingerprint);const ncEls={dot:getEl('notecardStatusDot'),label:getEl('notecardStatusLabel'),conn:getEl('ncConnStatus'),product:getEl('ncProductUid'),uid:getEl('ncServerUid'),mode:getEl('ncSyncMode'),refreshBtn:getEl('ncRefreshBtn')};async function loadNotecardStatus(){if(ncEls.label)ncEls.label.textContent='Checking...';if(ncEls.dot)ncEls.dot.style.background='#888';try{const res=await fetch('/api/notecard/status');if(!res.ok)throw new Error('Failed');const d=await res.json();const ok=d.connected;if(ncEls.dot)ncEls.dot.style.background=ok?'#10b981':'#ef4444';if(ncEls.label)ncEls.label.textContent=ok?'Connected':'Disconnected';if(ncEls.conn)ncEls.conn.textContent=ok?'I2C OK — Notecard responding':'I2C FAILED — no response from Notecard';if(ncEls.conn)ncEls.conn.style.color=ok?'#10b981':'#ef4444';if(ncEls.product)ncEls.product.textContent=d.productUid||'Not configured';if(ncEls.uid)ncEls.uid.textContent=d.serverUid||'Unknown';if(ncEls.mode)ncEls.mode.textContent=d.syncMode||'Unknown';if(!ok&&ncEls.product){ncEls.product.style.color='var(--muted)';}}catch(err){if(ncEls.dot)ncEls.dot.style.background='#f59e0b';if(ncEls.label)ncEls.label.textContent='Error: '+err.message;if(ncEls.conn)ncEls.conn.textContent='Could not reach server';}}if(ncEls.refreshBtn)ncEls.refreshBtn.addEventListener('click',loadNotecardStatus);const infoEls={fwVersion:getEl('fwVersionDisplay'),fwBuild:getEl('fwBuildDisplay'),voltage:getEl('serverVoltageDisplay'),serverTime:getEl('serverTimeDisplay')};/* The update card has a script of its own. */function showServerInfo(data){if(infoEls.fwVersion)infoEls.fwVersion.textContent='v'+data.currentVersion;if(infoEls.fwBuild)infoEls.fwBuild.textContent=data.buildDate?data.buildDate+(data.buildTime?' '+data.buildTime.slice(0,5):''):'Unknown';if(infoEls.voltage){var vParts=[];if(data.inputVoltage>0.5){vParts.push('Vin: '+data.inputVoltage.toFixed(2)+'V');}if(data.notecardVoltage>0){vParts.push('NC: '+data.notecardVoltage.toFixed(2)+'V');}infoEls.voltage.textContent=vParts.length>0?vParts.join(' | '):'Not available';}if(infoEls.serverTime){if(data.serverTime>0){const d=new Date(data.serverTime*1000);infoEls.serverTime.textContent=d.toLocaleString(undefined,{year:'numeric',month:'numeric',day:'numeric',hour:'numeric',minute:'2-digit'});}else{infoEls.serverTime.textContent='Not synced';}}}async function loadServerInfo(){try{const res=await fetch('/api/dfu/status');if(!res.ok)throw new Error('HTTP '+res.status);showServerInfo(await res.json());}catch(err){if(infoEls.fwVersion)infoEls.fwVersion.textContent='Unknown';if(infoEls.fwBuild)infoEls.fwBuild.textContent='Unknown';if(infoEls.voltage)infoEls.voltage.textContent='Not available';if(infoEls.serverTime)infoEls.serverTime.textContent='Not synced';}}await loadServerInfo();await loadNotecardStatus();await loadSettings();}catch(e){console.error(e);const t=document.getElementById('toast');if(t){t.innerText='Script Error! '+e.message;t.style.background='red';t.classList.add('show');}}});</script>
 <script>
+// The card "Firmware Update". Only a server built with the MCUboot part can install an update by
+// itself (canInstall): it then has a firmware to choose and a button to install it. The released
+// server is updated over USB, and the card only says whether a newer version is there.
 document.addEventListener('DOMContentLoaded', () => {
   const statusCard = document.getElementById('dfuStatus');
   const statusText = document.getElementById('dfuStatusText');
-  const originalCheckButton = document.getElementById('dfuCheckBtn');
-  const originalInstallButton = document.getElementById('dfuEnableBtn');
-  if (!statusCard || !statusText || !originalCheckButton || !originalInstallButton) {
+  const checkButton = document.getElementById('dfuCheckBtn');
+  const installButton = document.getElementById('dfuEnableBtn');
+  const note = document.getElementById('dfuNote');
+  if (!statusCard || !statusText || !checkButton || !installButton) {
     return;
   }
 
-  let targetSelect = document.getElementById('dfuTargetSelect');
-  if (!targetSelect) {
-    const wrapper = document.createElement('div');
-    wrapper.className = 'form-grid';
-    wrapper.style.marginBottom = '12px';
-    wrapper.innerHTML = '<label class="field" style="max-width:320px;"><span>Firmware Target</span><select id="dfuTargetSelect"><option value="server">TankAlarm Server</option><option value="ftps-test">FTPS Test</option></select></label>';
-    statusCard.insertAdjacentElement('afterend', wrapper);
-    targetSelect = wrapper.querySelector('#dfuTargetSelect');
-  }
-
-  const originalActions = originalInstallButton.parentElement;
-  if (originalInstallButton) {
-    originalInstallButton.textContent = 'Install Selected Firmware';
-  }
-  if (originalActions && originalActions.nextElementSibling && originalActions.nextElementSibling.tagName === 'P') {
-    originalActions.nextElementSibling.textContent = 'Manual install now targets the selected firmware image. Server installs still fall back to Notehub DFU when a ready GitHub asset is not available.';
-  }
+  const targetPart = document.createElement('div');
+  targetPart.className = 'form-grid';
+  targetPart.style.marginBottom = '12px';
+  targetPart.style.display = 'none';
+  targetPart.innerHTML = '<label class="field" style="max-width:320px;"><span>Firmware Target</span><select id="dfuTargetSelect"><option value="server">TankAlarm Server</option><option value="ftps-test">FTPS Test</option></select></label>';
+  statusCard.insertAdjacentElement('afterend', targetPart);
+  const targetSelect = targetPart.querySelector('#dfuTargetSelect');
 
   function showToast(message, isError) {
     const toast = document.getElementById('toast');
@@ -2699,73 +2716,59 @@ document.addEventListener('DOMContentLoaded', () => {
     toast.textContent = message;
     toast.style.background = isError ? '#dc2626' : '#0284c7';
     toast.classList.add('show');
-    setTimeout(() => toast.classList.remove('show'), 2500);
-  }
-
-  function getTargetId() {
-    return targetSelect ? targetSelect.value : 'server';
+    clearTimeout(toast._t);
+    toast._t = setTimeout(() => toast.classList.remove('show'), Math.max(2500, String(message).split(/\s+/).length * 300));
   }
 
   function getTargetLabel() {
-    if (!targetSelect) {
-      return 'Selected firmware';
+    return targetSelect.options[targetSelect.selectedIndex].textContent;
+  }
+
+  function updateCard(data) {
+    const canInstall = !!data.canInstall;
+    targetPart.style.display = canInstall ? '' : 'none';
+    installButton.style.display = canInstall ? '' : 'none';
+    installButton.textContent = 'Install Selected Firmware';
+    if (canInstall && note) {
+      note.textContent = 'Installs the selected firmware once it is there. The device then restarts.';
     }
-    return targetSelect.options[targetSelect.selectedIndex].textContent || 'Selected firmware';
-  }
-
-  function replaceButton(button) {
-    const clone = button.cloneNode(true);
-    button.parentNode.replaceChild(clone, button);
-    return clone;
-  }
-
-  let checkButton = replaceButton(originalCheckButton);
-  let installButton = replaceButton(originalInstallButton);
-
-  function updateTargetUi(data) {
-    if (targetSelect && data.selectedTarget) {
+    if (data.selectedTarget) {
       targetSelect.value = data.selectedTarget;
     }
-    statusText.textContent = data.selectedTargetStatusText || ('Select ' + getTargetLabel() + ', then click Check for Update');
-    installButton.disabled = !data.selectedTargetInstallEnabled;
+    statusText.textContent = data.selectedTargetStatusText || 'Press Check for Update';
+    installButton.disabled = !canInstall || !data.selectedTargetInstallEnabled;
     checkButton.disabled = !!data.dfuInProgress;
   }
 
-  async function refreshTargetStatus() {
+  async function refreshCard() {
     const response = await fetch('/api/dfu/status');
     if (!response.ok) {
-      throw new Error('Failed to fetch DFU status');
+      throw new Error('HTTP ' + response.status);
     }
-    const data = await response.json();
-    updateTargetUi(data);
-    return data;
+    updateCard(await response.json());
   }
 
-  if (targetSelect) {
-    targetSelect.addEventListener('change', () => {
-      statusText.textContent = 'Select ' + getTargetLabel() + ', then click Check for Update';
-      installButton.disabled = true;
-    });
-  }
+  targetSelect.addEventListener('change', () => {
+    statusText.textContent = 'Press Check for Update to look for ' + getTargetLabel();
+    installButton.disabled = true;
+  });
 
   checkButton.addEventListener('click', async () => {
     checkButton.disabled = true;
-    statusText.textContent = 'Checking ' + getTargetLabel() + '...';
+    statusText.textContent = 'Checking...';
     try {
       const response = await fetch('/api/dfu/check', {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({target: getTargetId()})
+        body: JSON.stringify({target: targetSelect.value})
       });
       if (!response.ok) {
         const text = await response.text();
-        throw new Error(text || 'Check failed');
+        throw new Error(text || 'HTTP ' + response.status);
       }
-      const data = await response.json();
-      updateTargetUi(data);
-      showToast(data.selectedTargetInstallEnabled ? getTargetLabel() + ' is ready to install' : (data.selectedTargetStatusText || ('No installable update for ' + getTargetLabel())));
+      updateCard(await response.json());
     } catch (error) {
-      statusText.textContent = 'Error checking: ' + error.message;
+      statusText.textContent = 'The check failed: ' + error.message;
       showToast('Failed to check for updates', true);
     } finally {
       checkButton.disabled = false;
@@ -2783,7 +2786,7 @@ document.addEventListener('DOMContentLoaded', () => {
       const response = await fetch('/api/dfu/enable', {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({target: getTargetId()})
+        body: JSON.stringify({target: targetSelect.value})
       });
       if (!response.ok) {
         const text = await response.text();
@@ -2793,7 +2796,7 @@ document.addEventListener('DOMContentLoaded', () => {
       statusText.textContent = data.message || 'Firmware install started';
       showToast(data.message || 'Firmware install started');
       setTimeout(() => {
-        refreshTargetStatus().catch(() => {});
+        refreshCard().catch(() => {});
       }, 5000);
     } catch (error) {
       installButton.disabled = false;
@@ -2802,13 +2805,14 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   });
 
-  refreshTargetStatus().catch((error) => {
-    statusText.textContent = 'Error: ' + error.message;
-    showToast('Failed to load updater status', true);
+  refreshCard().catch((error) => {
+    statusText.textContent = 'The update status could not be loaded: ' + error.message;
   });
 });
 </script>
-)HTML";
+</body></html>)HTML";
+
+static const char EMAIL_FORMAT_HTML[] PROGMEM = R"HTML(<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Daily Report Editor - TankAlarm</title><link rel="stylesheet" href="/style.css"><style>.format-section{border:1px solid var(--border);padding:var(--space-3);margin-bottom:var(--space-3);background:#fafafa}.format-header{display:flex;justify-content:space-between;align-items:center;margin-bottom:var(--space-2)}.format-title{font-weight:600;font-size:1rem}.preview-box{border:1px solid var(--border);background:#fff;padding:var(--space-3);font-family:ui-monospace,Consolas,monospace;font-size:0.85rem;white-space:pre-wrap;max-height:400px;overflow:auto}.field-list{display:flex;flex-direction:column;gap:var(--space-2)}.field-item{display:flex;align-items:center;gap:var(--space-2);padding:var(--space-2);border:1px solid var(--border);background:#fff}.field-item label{flex:1;display:flex;align-items:center;gap:8px}.field-item input[type="checkbox"]{width:auto}.drag-handle{cursor:grab;color:var(--muted);padding:0 8px}.drag-handle:active{cursor:grabbing}</style></head><body data-theme="light"><header><div class="bar"><div class="brand">TankAlarm</div><div class="header-actions"><button class="pause-btn" id="pauseBtn" aria-label="Resume data flow" style="display:none">Unpause</button><a class="pill secondary" href="/">Dashboard</a><a class="pill secondary" href="/client-console">Client Console</a><a class="pill secondary" href="/historical">History</a><a class="pill secondary" href="/contacts">Contacts</a><a class="pill" href="/server-settings">Server Settings</a><button class="pill secondary" onclick="fetch('/api/logout',{method:'POST'}).finally(()=>{localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login'})">Logout</button></div></div></header><main><div class="card"><h2>Daily Report Editor</h2><p style="color:var(--muted);margin-bottom:16px;">What the daily sensor summary email says of itself. Press Save Format to keep a change. The email is laid out by the script or service that sends it: with the script from <a href="/email-setup">Email Setup</a>, the subject, the company name and the server name take effect. The other choices are only passed on, for a layout of your own.</p><form id="formatForm"><div class="format-section"><div class="format-header"><span class="format-title">Email Header</span></div><div class="form-grid"><label class="field"><span>Email Subject</span><input type="text" id="emailSubject" value="Daily Sensor Summary - {date}" placeholder="Daily Sensor Summary - {date}"></label><label class="field"><span>Company/Organization Name</span><input type="text" id="companyName" value="" placeholder="Your Company Name (optional)"></label></div><div class="toggle-group" style="margin-top:12px"><label class="toggle"><span>Include Date in Header</span><input type="checkbox" id="includeDate" checked></label><label class="toggle"><span>Include Time Generated</span><input type="checkbox" id="includeTime"></label><label class="toggle"><span>Include Server Name</span><input type="checkbox" id="includeServerName" checked></label></div></div><div class="format-section"><div class="format-header"><span class="format-title">Site Information</span></div><div class="toggle-group"><label class="toggle"><span>Group Sensors by Site</span><input type="checkbox" id="groupBySite" checked></label><label class="toggle"><span>Show Site Summary (total change)</span><input type="checkbox" id="showSiteSummary" checked></label><label class="toggle"><span>Show Site Total Capacity</span><input type="checkbox" id="showSiteCapacity"></label></div></div><div class="format-section"><div class="format-header"><span class="format-title">Tank Details</span></div><p style="color:var(--muted);font-size:0.85rem;margin-bottom:12px">Select which fields to include for each sensor:</p><div class="toggle-group"><label class="toggle"><span>Tank Number</span><input type="checkbox" id="fieldSensorIndex" checked></label><label class="toggle"><span>Tank Name</span><input type="checkbox" id="fieldSensorName" checked></label><label class="toggle"><span>Contents (Diesel, Water, etc.)</span><input type="checkbox" id="fieldContents" checked></label><label class="toggle"><span>Current Level (inches)</span><input type="checkbox" id="fieldLevelInches" checked></label><label class="toggle"><span>Current Level (percentage)</span><input type="checkbox" id="fieldLevelPercent"></label><label class="toggle"><span>Level Change (24h)</span><input type="checkbox" id="fieldLevelChange" checked></label><label class="toggle"><span>Delivery Indicator</span><input type="checkbox" id="fieldDeliveryIndicator" checked></label><label class="toggle"><span>Last Reading Time</span><input type="checkbox" id="fieldLastReading"></label><label class="toggle"><span>Sensor Raw Value (mA)</span><input type="checkbox" id="fieldSensorMa"></label><label class="toggle"><span>High/Low Alarm Status</span><input type="checkbox" id="fieldAlarmStatus" checked></label><label class="toggle"><span>Tank Capacity (max height)</span><input type="checkbox" id="fieldCapacity"></label></div></div><div class="format-section"><div class="format-header"><span class="format-title">Summary Section</span></div><div class="toggle-group"><label class="toggle"><span>Include Fleet Summary</span><input type="checkbox" id="includeFleetSummary" checked></label><label class="toggle"><span>Total Sensors Monitored</span><input type="checkbox" id="summaryTotalSensors" checked></label><label class="toggle"><span>Sensors with Active Alarms</span><input type="checkbox" id="summaryActiveAlarms" checked></label><label class="toggle"><span>Total Deliveries (24h)</span><input type="checkbox" id="summaryDeliveries" checked></label><label class="toggle"><span>Stale Readings Warning</span><input type="checkbox" id="summaryStaleWarning" checked></label></div></div><div class="format-section"><div class="format-header"><span class="format-title">Formatting Options</span></div><div class="form-grid"><label class="field"><span>Number Format</span><select id="numberFormat"><option value="decimal">Decimal (12.5)</option><option value="fraction">Fraction (12 1/2)</option></select></label><label class="field"><span>Date Format</span><select id="dateFormat"><option value="us">US (MM/DD/YYYY)</option><option value="iso">ISO (YYYY-MM-DD)</option><option value="eu">EU (DD/MM/YYYY)</option></select></label><label class="field"><span>Change Indicator Style</span><select id="changeStyle"><option value="arrow">Arrows (&#x2191; &#x2193;)</option><option value="plusminus">Plus/Minus (+5.2 / -3.1)</option><option value="text">Text (increased/decreased)</option></select></label></div><div class="toggle-group" style="margin-top:12px"><label class="toggle"><span>Use Color Coding (HTML emails)</span><input type="checkbox" id="useColors" checked></label><label class="toggle"><span>Include Horizontal Dividers</span><input type="checkbox" id="useDividers" checked></label></div></div><div class="actions"><button type="submit">Save Format</button><button type="button" class="secondary" id="previewBtn">Preview Email</button><button type="button" class="secondary" id="resetBtn">Reset to Defaults</button><a class="pill secondary" href="/server-settings">Back to Settings</a></div></form></div><div class="card" id="previewCard" style="display:none"><h2>Email Preview</h2><div id="previewContent" class="preview-box"></div></div></main><div id="toast"></div><script>document.addEventListener('DOMContentLoaded',()=>{const token=localStorage.getItem('tankalarm_token');const _s=localStorage.getItem('tankalarm_session');if(!token||!_s){window.location.href='/login?redirect='+encodeURIComponent(window.location.pathname);return;}const _F=window.fetch;window.fetch=function(u,o){if(!o)o={};if(!o.headers)o.headers={};if(o.headers instanceof Headers)o.headers.set('X-Session',_s);else o.headers['X-Session']=_s;return _F.call(window,u,o).then(function(r){if(r.status===401){localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login?reason=expired';}return r;});};async function _ckSess(){const sid=localStorage.getItem('tankalarm_session');if(!sid){window.location.href='/login?reason=expired';return;}try{const r=await fetch('/api/session/check');const d=await r.json();if(!d.valid){localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login?reason=expired';}}catch(e){}}document.addEventListener('visibilitychange',()=>{if(!document.hidden)_ckSess();});setInterval(_ckSess,30000);const toast=document.getElementById('toast');const previewCard=document.getElementById('previewCard');const previewContent=document.getElementById('previewContent');function showToast(msg,isError){toast.textContent=msg;toast.style.background=isError?'#dc2626':'#0284c7';toast.classList.add('show');clearTimeout(toast._t);toast._t=setTimeout(()=>toast.classList.remove('show'),Math.max(2500,String(msg).split(/\s+/).length*300));}const fields=['emailSubject','companyName','includeDate','includeTime','includeServerName','groupBySite','showSiteSummary','showSiteCapacity','fieldSensorIndex','fieldSensorName','fieldContents','fieldLevelInches','fieldLevelPercent','fieldLevelChange','fieldDeliveryIndicator','fieldLastReading','fieldSensorMa','fieldAlarmStatus','fieldCapacity','includeFleetSummary','summaryTotalSensors','summaryActiveAlarms','summaryDeliveries','summaryStaleWarning','numberFormat','dateFormat','changeStyle','useColors','useDividers'];function getFormData(){const data={};fields.forEach(f=>{const el=document.getElementById(f);if(el.type==='checkbox')data[f]=el.checked;else data[f]=el.value;});return data;}function setFormData(data){fields.forEach(f=>{const el=document.getElementById(f);if(!el)return;if(el.type==='checkbox')el.checked=!!data[f];else if(data[f]!==undefined)el.value=data[f];});}let formatLoaded=false;async function loadFormat(){try{const res=await fetch('/api/email-format');if(!res.ok)throw new Error('HTTP '+res.status);setFormData(await res.json());formatLoaded=true;}catch(err){showToast('The saved format was not loaded: '+err.message,true);}}async function saveFormat(e){if(e)e.preventDefault();if(!formatLoaded){showToast('The saved format was not loaded, so nothing was saved. Reload the page and try again.',true);return;}const data=getFormData();try{const res=await fetch('/api/email-format',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)});const answer=await res.json().catch(()=>({}));if(!res.ok||answer.saved===false)throw new Error(answer.message||'Failed to save');showToast('Format saved');}catch(err){showToast(err.message,true);}}function generatePreview(){const d=getFormData();const dateStr=d.dateFormat==='iso'?new Date().toISOString().split('T')[0]:d.dateFormat==='eu'?new Date().toLocaleDateString('en-GB'):new Date().toLocaleDateString('en-US');let subject=d.emailSubject.replace('{date}',new Date().toISOString().split('T')[0]);let preview='Subject: '+subject+'\n\n';if(d.companyName)preview+=d.companyName+'\n';if(d.includeServerName)preview+='Server: TankAlarm-Server-01\n';if(d.includeDate)preview+='Date: '+dateStr+'\n';if(d.includeTime)preview+='Generated: '+new Date().toLocaleTimeString(undefined,{hour:'numeric',minute:'2-digit'})+'\n';preview+='\n'+'-'.repeat(50)+'\n\n';const sites=[{name:'Site Alpha',sensors:[{num:1,name:'Main Tank',contents:'Diesel',level:85.5,change:12.3,alarm:false,capacity:120},{num:2,name:'Reserve',contents:'Diesel',level:45.2,change:-8.1,alarm:true,alarmType:'low',capacity:100}]},{name:'Site Beta',sensors:[{num:1,name:'Water Tank',contents:'Water',level:92.0,change:0,alarm:false,capacity:150}]}];if(d.groupBySite){sites.forEach(site=>{preview+='=== '+site.name+' ===\n';if(d.showSiteSummary){const totalChange=site.sensors.reduce((s,t)=>s+t.change,0);const arrow=d.changeStyle==='arrow'?(totalChange>0?'\u2191':'\u2193'):d.changeStyle==='plusminus'?(totalChange>0?'+':''):' ';preview+='Site Total Change: '+arrow+(d.numberFormat==='fraction'?Math.round(Math.abs(totalChange)):Math.abs(totalChange).toFixed(1))+' in\n';}if(d.showSiteCapacity){const totalCap=site.sensors.reduce((s,t)=>s+t.capacity,0);preview+='Total Capacity: '+totalCap+' in\n';}preview+='\n';site.sensors.forEach(t=>{let line='';if(d.fieldSensorIndex)line+='Tank #'+t.num+' ';if(d.fieldSensorName)line+=t.name+' ';if(d.fieldContents)line+='['+t.contents+'] ';preview+=line.trim()+'\n';let details='  ';if(d.fieldLevelInches)details+='Level: '+(d.numberFormat==='fraction'?Math.round(t.level):t.level.toFixed(1))+' in  ';if(d.fieldLevelPercent)details+=Math.round(t.level/t.capacity*100)+'%  ';if(d.fieldLevelChange&&t.change!==0){const arrow=d.changeStyle==='arrow'?(t.change>0?'\u2191':'\u2193'):d.changeStyle==='plusminus'?(t.change>0?'+':''): '';details+=arrow+Math.abs(t.change).toFixed(1)+' in  ';}if(d.fieldDeliveryIndicator&&t.change>5)details+='\u{1F4E6} DELIVERY  ';if(d.fieldAlarmStatus&&t.alarm)details+='\u26A0\uFE0F '+t.alarmType.toUpperCase()+' ALARM  ';if(d.fieldCapacity)details+='(Cap: '+t.capacity+' in)  ';preview+=details.trim()+'\n';if(d.fieldLastReading)preview+='  Last: '+new Date().toLocaleString(undefined,{year:'numeric',month:'numeric',day:'numeric',hour:'numeric',minute:'2-digit'})+'\n';if(d.fieldSensorMa)preview+='  Sensor: 12.45 mA\n';preview+='\n';});if(d.useDividers)preview+='-'.repeat(50)+'\n\n';});}if(d.includeFleetSummary){preview+='=== FLEET SUMMARY ===\n';if(d.summaryTotalSensors)preview+='Total Sensors: 3\n';if(d.summaryActiveAlarms)preview+='Active Alarms: 1\n';if(d.summaryDeliveries)preview+='Deliveries (24h): 1\n';if(d.summaryStaleWarning)preview+='Stale Readings: 0\n';}previewContent.textContent=preview;previewCard.style.display='block';previewCard.scrollIntoView({behavior:'smooth'});}document.getElementById('formatForm').addEventListener('submit',saveFormat);document.getElementById('previewBtn').addEventListener('click',generatePreview);document.getElementById('resetBtn').addEventListener('click',()=>{const defaults={emailSubject:'Daily Sensor Summary - {date}',companyName:'',includeDate:true,includeTime:false,includeServerName:true,groupBySite:true,showSiteSummary:true,showSiteCapacity:false,fieldSensorIndex:true,fieldSensorName:true,fieldContents:true,fieldLevelInches:true,fieldLevelPercent:false,fieldLevelChange:true,fieldDeliveryIndicator:true,fieldLastReading:false,fieldSensorMa:false,fieldAlarmStatus:true,fieldCapacity:false,includeFleetSummary:true,summaryTotalSensors:true,summaryActiveAlarms:true,summaryDeliveries:true,summaryStaleWarning:true,numberFormat:'decimal',dateFormat:'us',changeStyle:'arrow',useColors:true,useDividers:true};setFormData(defaults);showToast('Defaults filled in. Press Save Format to keep them.');});loadFormat();});</script></body></html>)HTML";
 
 static const char EMAIL_SETUP_HTML[] PROGMEM = R"HTML(<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Email Setup - TankAlarm</title><link rel="stylesheet" href="/style.css"></head><body data-theme="light"><header><div class="bar"><div class="brand">TankAlarm</div><div class="header-actions"><button class="pause-btn" id="pauseBtn" aria-label="Resume data flow" style="display:none">Unpause</button><a class="pill secondary" href="/">Dashboard</a><a class="pill secondary" href="/client-console">Client Console</a><a class="pill secondary" href="/historical">History</a><a class="pill secondary" href="/contacts">Contacts</a><a class="pill" href="/server-settings">Server Settings</a><button class="pill secondary" onclick="fetch('/api/logout',{method:'POST'}).finally(()=>{localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login'})">Logout</button></div></div></header><main><div class="card"><h2>Email Delivery Setup &mdash; Google Workspace</h2><p>The server never contacts an email provider directly. Alarm and daily-report emails are published as <code>email.qo</code> notes to the Notecard, which syncs them to Blues Notehub even across cellular outages. A Notehub <b>Route</b> then delivers each note by HTTP. This guide wires that route to your <b>Google Workspace (Gmail)</b> account through a free Apps Script bridge, so alerts are sent from your real company mailbox. Nothing on this page changes server behavior &mdash; all setup happens at script.google.com and notehub.io.</p><p style="color:var(--muted);font-size:0.85rem;">Prefer a transactional provider instead? The SendGrid variant is documented in the repository tutorial <code>NOTEHUB_ROUTES_SETUP.md</code>, Step 7. Only the Route destination differs &mdash; the firmware and this server's settings are identical either way.</p></div><div class="card"><h2>Step 1 &mdash; Create the Apps Script</h2><ol style="line-height:1.7;"><li>Sign in at <b>script.google.com</b> with the Workspace account that should send the mail (e.g. <code>alerts@yourcompany.com</code>).</li><li>Click <b>New project</b> and name it <i>TankAlarm Email Bridge</i>.</li><li>Replace the contents of <code>Code.gs</code> with the script below.</li><li>Change <code>SECRET</code> to a long random string &mdash; it shields the endpoint from strangers who discover the URL.</li></ol><div class="actions" style="margin-bottom:8px;"><button type="button" class="secondary" id="copyBtn" onclick="copyCode()">Copy Script</button></div><pre id="code" style="background:var(--panel,#f6f8fa);border:1px solid var(--border,#d0d7de);padding:12px;border-radius:8px;overflow:auto;font-size:0.78rem;line-height:1.5;max-height:420px;"></pre><p style="color:var(--muted);font-size:0.85rem;"><b>Repeated calls:</b> Notehub retries a route call that has not answered within the route timeout, even while the script is still sending, and the server retries a note it could not confirm. The script remembers each email for 6 hours by its Notehub event ID and the server's message <code>id</code>. A repeat of an email already sent is answered <code>duplicate</code> instead of being sent again (the run's log under <b>Executions</b> shows <i>duplicate, not sent</i>). A repeat that arrives while the email is still being sent waits up to 20 seconds for that send. If the send fails, the repeat sends the email. If it is still running after 20 seconds, the repeat sends it too (log: <i>still sending elsewhere after 20 s, sent anyway</i>), because a rare duplicate beats a lost alert. <b>Installed the script before this check?</b> If your copy has no <code>CacheService</code> line, paste this version over your old <code>SECRET</code> line and <code>doPost</code> function (keep any other functions in the project, such as <code>checkStopReplies</code>), set <code>SECRET</code> back to the value after <code>?key=</code> in your route URL, and save. Then use <b>Deploy &rarr; Manage deployments &rarr; edit (pencil) &rarr; Version: New version &rarr; Deploy</b> so the <code>/exec</code> URL stays the same, and click <b>Send Test Email</b> (Step 4) to confirm.</p></div><div class="card"><h2>Step 2 &mdash; Deploy as a Web App</h2><ol style="line-height:1.7;"><li>Click <b>Deploy &rarr; New deployment</b>, choose type <b>Web app</b>.</li><li>Set <b>Execute as: Me</b> and <b>Who has access: Anyone</b>, then click <b>Deploy</b> and authorize when prompted.</li><li>Copy the <b>Web app URL</b> (it ends in <code>/exec</code>).</li></ol><p style="color:var(--muted);font-size:0.85rem;"><b>Updating later:</b> use <b>Deploy &rarr; Manage deployments &rarr; edit (pencil) &rarr; Version: New</b> so the URL stays the same. Creating a brand-new deployment issues a different URL and silently breaks the route.</p></div><div class="card"><h2>Step 3 &mdash; Create the Notehub Route</h2><ol style="line-height:1.7;"><li>In your Notehub project open <b>Routes &rarr; Create Route</b> and choose <b>General HTTP/HTTPS Request/Response</b>.</li><li>Name it <code>EmailRoute</code>.</li><li><b>URL:</b> paste the Web app URL and append <code>?key=YOUR_SECRET</code> (the same value as <code>SECRET</code> in the script).</li><li><b>Notefiles:</b> Selected Notefiles &rarr; <code>email.qo</code>.</li><li><b>Transform Data:</b> none required &mdash; the script reads the note <code>body</code> from the full event.</li><li>Optional: raise <b>Timeout</b> from the default 30 seconds to 60. Notehub retries a call that has not answered in time, and Apps Script sometimes takes longer than 30 seconds to send. The script skips a retry of an email it has already sent (see <b>Repeated calls</b> above), but a longer timeout avoids most retries.</li><li>Enable <b>Automatic reroute on failure</b> and save.</li></ol><p style="color:var(--muted);font-size:0.85rem;"><b>Route log shows HTTP 302?</b> That is normal &mdash; Apps Script answers every POST with a redirect. Actual send results live in the Apps Script editor under <b>Executions</b>.</p></div><div class="card"><h2>Step 4 &mdash; Verify</h2><ol style="line-height:1.7;"><li>Open <a href="/server-settings">Server Settings</a> and click <b>Send Test Email</b> (recipients need the <b>Email alerts</b> checkbox on the <a href="/contacts">Contacts</a> page).</li><li>Check the recipient inbox, the Apps Script <b>Executions</b> log, and the Notehub route log.</li></ol><p style="color:var(--muted);font-size:0.85rem;"><b>Quotas:</b> Google Workspace accounts may send to 1,500 recipients/day via Apps Script (consumer Gmail: 100/day) &mdash; far above normal alarm + daily-report volume. Daily-report layout options are on the <a href="/email-format">Daily Report Editor</a> page; the script receives them in the <code>fmt</code> field and the sample below prints company and server name from it.</p></div><div class="card"><h2>Optional &mdash; Reply-STOP unsubscribe handling</h2><p>Recipients can unsubscribe by replying <b>STOP</b> to any alert email. A second, time-driven Apps Script scans the sending mailbox and forwards STOP/START replies to this server, which maintains the <b>Email Opt-Out List</b> on the <a href="/contacts">Contacts</a> page and suppresses all email (including daily reports) to listed addresses. Without this, the admin manages the list manually on the Contacts page &mdash; fine for small teams.</p><ol style="line-height:1.7;"><li>In Notehub: <b>Settings &rarr; Programmatic API access</b> &rarr; create an OAuth client (or reuse the one from the SMS setup) and note the client ID and secret.</li><li>Add the function below to an Apps Script project on the <b>sending</b> account and fill in the four constants.</li><li>Add a trigger: <b>Triggers &rarr; Add Trigger &rarr; checkStopReplies &rarr; time-driven &rarr; every 15 minutes</b>.</li></ol><div class="actions" style="margin-bottom:8px;"><button type="button" class="secondary" id="copyBtn2" onclick="copyCode2()">Copy Script</button></div><pre id="code2" style="background:var(--panel,#f6f8fa);border:1px solid var(--border,#d0d7de);padding:12px;border-radius:8px;overflow:auto;font-size:0.78rem;line-height:1.5;max-height:420px;"></pre><p style="color:var(--muted);font-size:0.85rem;">Matched replies are marked read. STOP, UNSUBSCRIBE, CANCEL, END, QUIT, and REMOVE opt an address out; START, SUBSCRIBE, or YES opts it back in.</p></div></main><script>var CODE=["var SECRET = 'CHANGE-ME';","","function doPost(e) {","  try {","    if (!e || !e.parameter || e.parameter.key !== SECRET) {","      return ContentService.createTextOutput('forbidden');","    }","    var ev = JSON.parse(e.postData.contents);","    var b = ev.body || ev;","    var to = String(b.to || '').split(',').map(function(s){ return s.trim(); }).filter(String);","    if (!to.length) return ContentService.createTextOutput('no recipients');","    var subject = b.subject || 'TankAlarm';","    var text;","    if (b.message) {","      // Alarm / reminder / unload / test alert shape","      text = b.message;","    } else if ((b.sensors && b.sensors.length) || (b.panels && b.panels.length)) {","      // Daily report shape","      var lines = [];","      if (b.company) lines.push(b.company);","      if (b.serverName) lines.push(b.serverName);","      if (lines.length) lines.push('');","      (b.sensors || []).forEach(function(s){","        var l = (s.site || '') + ' ' + (s.label || '') + ' #' + s.sensorIndex + ': ' + s.levelInches;","        if (s.sensorMa !== undefined) l += ' (' + s.sensorMa + ' mA)';","        if (s.alarm) l += '  ** ALARM: ' + (s.alarmType || '') + ' **';","        lines.push(l);","      });","      if (b.panels && b.panels.length) {","        if (b.sensors && b.sensors.length) lines.push('');","        lines.push('Solar panels:');","        b.panels.forEach(function(p){","          lines.push((p.site || p.client || '') + ': ' + (p.text || ''));","        });","      }","      text = lines.join('\\n');","    } else {","      text = JSON.stringify(b, null, 2);","    }","    // Notehub retries a call that has not answered within the route timeout","    // (30 s by default) even while this script is still sending, and the server","    // retries a note it could not confirm. Remember each email for 6 hours (the","    // cache maximum) by Notehub event ID and server message id; skip repeats.","    var keys = [];","    if (ev.event) keys.push('ev:' + ev.event);","    if (b.id) keys.push('id:' + b.id);","    var cache = null;","    var lock = null;","    var lockWait = 10000;  // ms; 2 s once this call waits for another","    // Runs fn(cached values) under the script lock and returns its result;","    // undefined if the lock stays busy for lockWait or the lock or cache fails.","    var locked = function(fn) {","      var result;","      try {","        cache = cache || CacheService.getScriptCache();","        lock = lock || LockService.getScriptLock();","        if (lock.tryLock(lockWait)) {","          try {","            result = fn(cache.getAll(keys));","          } finally {","            lock.releaseLock();","          }","        }","      } catch (dedupeErr) {","        // lock or cache unavailable","      }","      return result;","    };","    var mark = function(value) {","      var values = {};","      keys.forEach(function(k){ values[k] = value; });","      cache.putAll(values, 21600);","    };","    // 'sent': a repeat of a sent email. 'sending': another call is sending it.","    // 'claimed': this call sends it.","    var check = function(found) {","      var seen = keys.map(function(k){ return found[k]; });","      if (seen.indexOf('sent') >= 0) return 'sent';","      if (seen.indexOf('sending') >= 0) return 'sending';","      mark('sending');","      return 'claimed';","    };","    var state;","    if (keys.length) {","      var waitUntil = Date.now() + 20000;","      state = locked(check);","      // Wait up to 20 s for the other call, so this one still answers within","      // the route timeout. If that send fails, its claim goes and this call sends.","      // Each check waits 2 s at most for the lock, and a check that fails counts","      // as still sending.","      if (state === 'sending') lockWait = 2000;","      while (state === 'sending' && Date.now() < waitUntil) {","        Utilities.sleep(1000);","        state = locked(check) || 'sending';","      }","      if (state === 'sent') {","        console.log('duplicate, not sent: ' + keys.join(' '));","        return ContentService.createTextOutput('duplicate');","      }","      if (state === 'sending') {","        console.log('still sending elsewhere after 20 s, sent anyway: ' + keys.join(' '));","      }","    }","    // Lock busy, lock or cache service failing, or the other call still sending:","    // send anyway. A rare duplicate beats a lost alert.","    var mail = { to: to.join(','), subject: subject, body: text };","    try {","      try {","        MailApp.sendEmail(mail);","      } catch (firstErr) {","        // MailApp fails now and then, and Notehub does not retry a call that","        // answered in time: try once more.","        Utilities.sleep(2000);","        MailApp.sendEmail(mail);","      }","    } catch (sendErr) {","      if (state === 'claimed') {","        // Let a waiting or later repeat send it, unless one already has.","        locked(function(found){","          var mine = keys.filter(function(k){ return found[k] === 'sending'; });","          if (mine.length) cache.removeAll(mine);","        });","      }","      throw sendErr;","    }","    if (state === 'claimed' || state === 'sending') {","      locked(function(){ mark('sent'); });  // repeats from now on are duplicates","    }","    return ContentService.createTextOutput('ok');","  } catch (err) {","    return ContentService.createTextOutput('error: ' + String(err));","  }","}"];document.getElementById('code').textContent=CODE.join("\n");function copyCode(){var t=document.createElement('textarea');t.value=CODE.join("\n");document.body.appendChild(t);t.select();try{document.execCommand('copy');var btn=document.getElementById('copyBtn');btn.textContent='Copied!';setTimeout(function(){btn.textContent='Copy Script';},2000);}catch(e){}document.body.removeChild(t);}var CODE2=["// Optional: scan the sending mailbox for STOP/START replies and forward them","// to the TankAlarm server via Blues Notehub (time-driven trigger, every 15 min).","var CLIENT_ID = 'your-notehub-oauth-client-id';","var CLIENT_SECRET = 'your-notehub-oauth-client-secret';","var PROJECT_UID = 'app:00000000-0000-0000-0000-000000000000';","var DEVICE_UID = 'dev:000000000000000';","","function checkStopReplies() {","  var threads = GmailApp.search('in:inbox is:unread newer_than:2d');","  threads.forEach(function (t) {","    t.getMessages().forEach(function (m) {","      if (!m.isUnread()) return;","      var word = (m.getPlainBody() || '').trim().toUpperCase().split(/\\s+/)[0] || '';","      var keywords = ['STOP','UNSUBSCRIBE','CANCEL','END','QUIT','REMOVE','START','SUBSCRIBE','YES'];","      if (keywords.indexOf(word) >= 0) {","        var from = m.getFrom();","        var email = from.indexOf('<') >= 0 ? from.replace(/^.*</, '').replace(/>.*$/, '') : from;","        forwardToNotehub(email.trim(), word);","        m.markRead();","      }","    });","  });","}","","function forwardToNotehub(from, word) {","  var tok = UrlFetchApp.fetch('https://notehub.io/oauth2/token', {","    method: 'post',","    payload: { grant_type: 'client_credentials', client_id: CLIENT_ID, client_secret: CLIENT_SECRET }","  });","  var access = JSON.parse(tok.getContentText()).access_token;","  UrlFetchApp.fetch('https://api.notehub.io/v1/projects/' + PROJECT_UID +","      '/devices/' + DEVICE_UID + '/notes/email_inbound.qi', {","    method: 'post',","    contentType: 'application/json',","    headers: { Authorization: 'Bearer ' + access },","    payload: JSON.stringify({ body: { from: from, body: word } })","  });","}"];document.getElementById('code2').textContent=CODE2.join("\n");function copyCode2(){var t=document.createElement('textarea');t.value=CODE2.join("\n");document.body.appendChild(t);t.select();try{document.execCommand('copy');var btn=document.getElementById('copyBtn2');btn.textContent='Copied!';setTimeout(function(){btn.textContent='Copy Script';},2000);}catch(e){}document.body.removeChild(t);}</script></body></html>)HTML";
 
@@ -2874,10 +2878,10 @@ window.validatePowerCombination=function(){
   if(bv===24&&vin){
     const r1=parseFloat(document.getElementById('vinR1').value)||22;
     const r2=parseFloat(document.getElementById('vinR2').value)||47;
-    const maxV=10.0/(r2/(r1+r2));
+    const maxV=OPTA_INPUT_V/dividerRatio(r1,r2);
     if(maxV<27.0){
       const sep=msg?' ':'';
-      msg+=sep+'24V pack with R1='+r1+'k, R2='+r2+'k caps at '+maxV.toFixed(1)+'V. Recommend R1=47k, R2=33k (max ~33V).';
+      msg+=sep+'24V pack with R1='+r1+'k, R2='+r2+'k caps at '+maxV.toFixed(1)+'V. Recommend R1=22k, R2=47k (up to 42.9V).';
     }
   }
   if(msg){w.style.display='block';w.innerHTML=(block?'<strong>Blocked:</strong> ':'<strong>Warning:</strong> ')+msg;w.style.background=block?'#f8d7da':'#fff3cd';w.style.borderColor=block?'#dc3545':'#ffc107';w.style.color=block?'#721c24':'#856404';}else{w.style.display='none';}
@@ -2930,7 +2934,12 @@ window.updatePowerConfigInfo=function(){
   validatePowerCombination();
   /* The note of the battery against the panel's label, which goes by all of the above */
   updateBatterySizingNote();
-};window.updateVinCalc=function(){const r1=parseFloat(document.getElementById('vinR1').value)||22;const r2=parseFloat(document.getElementById('vinR2').value)||47;const ratio=r2/(r1+r2);const maxV=(10.0/ratio).toFixed(1);const bleed=(12/(r1+r2)*1000).toFixed(1);document.getElementById('vinCalcInfo').innerHTML='Divider ratio: '+ratio.toFixed(4)+' — Max readable: '+maxV+'V — Quiescent draw at 12V: ~'+bleed+'µA';};
+};
+/* An Opta input shows its highest reading at 10.88 V, and has 8.9 kOhm to minus itself, which are in
+parallel with R2: as OPTA_ANALOG_FULL_SCALE_VOLTS and vinDividerRatio() have it in the client */
+const OPTA_INPUT_V=10.877,OPTA_INPUT_KOHM=8.9;
+function dividerRatio(r1,r2){const r=r2*OPTA_INPUT_KOHM/(r2+OPTA_INPUT_KOHM);return r/(r1+r);}
+window.updateVinCalc=function(){const r1=parseFloat(document.getElementById('vinR1').value)||22;const r2=parseFloat(document.getElementById('vinR2').value)||47;const ratio=dividerRatio(r1,r2);const maxV=(OPTA_INPUT_V/ratio).toFixed(1);const bleed=(12*(1-ratio)/r1).toFixed(2);document.getElementById('vinCalcInfo').innerHTML='Divider ratio: '+ratio.toFixed(4)+' (with the input\'s own 8.9 kΩ beside R2) — Max readable: '+maxV+'V — Quiescent draw at 12V: ~'+bleed+' mA';validatePowerCombination();};
 /* SOLAR PANEL LABEL, kept in the config as "solarPanel". The server judges the panel's days by the
 rated power times the number of panels (panelday::labelWatts()); the other figures are for people,
 and the client takes no notice of any. The limits are TankAlarm_PanelDay.h's. Figures are rounded
@@ -3121,7 +3130,7 @@ const inputActions=[{value:'clear_relays',label:'Clear All Relay Alarms'},{value
 const inputModes=[{value:'active_low',label:'Active LOW(Button to GND,internal pullup)'},{value:'active_high',label:'Active HIGH(Button to VCC,external pull-down)'}];
 let sensorCount=0;let inputIdCounter=0;
 /* SENSOR CARD HTML */
-function createSensorHtml(id){return `<div class="sensor-card" id="sensor-${id}"><div class="sensor-header"><span class="sensor-title">Sensor #${id+1}</span><button type="button" class="remove-btn" onclick="removeSensor(${id})">Remove</button></div><div class="form-grid"><label class="field"><span>Monitor Type</span><select class="monitor-type" onchange="updateMonitorFields(${id});updateAlarmUnits(${id})">${monitorTypes.map(t=>`<option value="${t.value}">${t.label}</option>`).join('')}</select></label><label class="field tank-num-field"><span>Display Number (optional)</span><input type="number" class="tank-num" placeholder="e.g. 1, 2, 3"></label><label class="field"><span><span class="name-label">Name</span></span><input type="text" class="tank-name" placeholder="Name"></label><label class="field contents-field"><span>Contents</span><input type="text" class="tank-contents" placeholder="e.g. Diesel, Water"></label><label class="field"><span>Sensor Type</span><select class="sensor-type" onchange="updatePinOptions(${id})">${sensorTypes.map(t=>`<option value="${t.value}">${t.label}</option>`).join('')}</select></label><label class="field"><span>Pin / Channel</span><select class="sensor-pin">${optaPins.map(p=>`<option value="${p.value}">${p.label}</option>`).join('')}</select></label><label class="field switch-mode-field" style="display:none;"><span>Switch Mode<span class="tooltip-icon" tabindex="0" data-tooltip="NO(Normally-Open): Switch is open by default, closes when fluid is present. NC(Normally-Closed): Switch is closed by default, opens when fluid is present.">?</span></span><select class="switch-mode"><option value="NO">Normally-Open(NO)</option><option value="NC">Normally-Closed(NC)</option></select></label><label class="field pulses-per-rev-field" style="display:none;"><span>Pulses/Rev</span><input type="number" class="pulses-per-rev" value="1" min="1" max="255"></label><label class="field current-loop-type-field" style="display:none;"><span>4-20mA Sensor Type<span class="tooltip-icon" tabindex="0" data-tooltip="Select the type of 4-20mA sensor: Pressure sensors are mounted near the sensor bottom and measure liquid pressure. Ultrasonic sensors are mounted on top of the sensor and measure distance to the liquid surface.">?</span></span><select class="current-loop-type" onchange="updateCurrentLoopFields(${id})"><option value="pressure">Pressure Sensor(Bottom-Mounted)</option><option value="ultrasonic">Ultrasonic Sensor(Top-Mounted)</option></select></label><label class="field sensor-range-field" style="display:none;"><span><span class="sensor-range-label">Sensor Range</span><span class="tooltip-icon sensor-range-tooltip" tabindex="0" data-tooltip="Native measurement range of the sensor (e.g., 0-5 PSI for pressure, 0-10m for ultrasonic). This is the range that corresponds to 4-20mA output.">?</span></span><div style="display:flex;gap:8px;align-items:center;"><input type="number" class="sensor-range-min" value="0" step="0.1" style="width:70px;" placeholder="Min" oninput="updateLoopRangeAdvisory(${id})"><span>to</span><input type="number" class="sensor-range-max" value="5" step="0.1" style="width:70px;" placeholder="Max" oninput="updateLoopRangeAdvisory(${id})"><select class="sensor-range-unit" style="width:70px;" onchange="updateLoopRangeAdvisory(${id});updateAlarmUnits(${id})"><option value="PSI">PSI</option><option value="bar">bar</option><option value="m">m</option><option value="ft">ft</option><option value="in">in</option><option value="cm">cm</option></select></div></label><label class="field sensor-mount-height-field" style="display:none;"><span><span class="mount-height-label">Sensor Mount Height(in)</span><span class="tooltip-icon mount-height-tooltip" tabindex="0" data-tooltip="For pressure sensors: height of sensor above tank bottom (usually 0-2 inches). For ultrasonic sensors: distance from sensor to tank bottom when empty.">?</span></span><input type="number" class="sensor-mount-height" value="0" step="0.1" min="0"></label><label class="field fluid-type-field" style="display:none;"><span><span>Fluid Type</span><span class="tooltip-icon" tabindex="0" data-tooltip="Specific gravity of the stored fluid. Pick the matching preset, or choose Custom and enter the SG manually. The server's calibration learning will refine this automatically once stick-gauge readings are submitted.">?</span></span><div style="display:flex;gap:8px;align-items:center;"><select class="fluid-type" onchange="updateFluidTypeFields(${id})" style="flex:1;"><option value="water">Water (1.00)</option><option value="diesel">Diesel (0.85)</option><option value="gasoline">Gasoline (0.74)</option><option value="heatingOil">Heating Oil (0.85)</option><option value="propane">Propane / LPG (0.50)</option><option value="brine">Brine (1.20)</option><option value="crudeOil">Crude Oil (0.83)</option><option value="usedOil">Used Oil (0.92)</option><option value="glycol50">Glycol 50% (1.07)</option><option value="def">DEF / AdBlue (1.09)</option><option value="ethanol">Ethanol (0.79)</option><option value="custom">Custom...</option></select><input type="number" class="fluid-sg-custom" step="0.001" min="0.3" max="2.0" placeholder="SG" style="width:80px;display:none;"></div></label><label class="field analog-voltage-field" style="display:none;"><span><span class="analog-voltage-label">Sensor Voltage Range</span><span class="tooltip-icon analog-voltage-tooltip" tabindex="0" data-tooltip="The voltage output range of the analog sensor. Common ranges: 0-10V, 0-5V, 1-5V.">?</span></span><div style="display:flex;gap:8px;align-items:center;"><input type="number" class="analog-voltage-min" value="0" step="0.1" style="width:70px;" placeholder="Min"><span>to</span><input type="number" class="analog-voltage-max" value="10" step="0.1" style="width:70px;" placeholder="Max"><span>V</span></div></label><label class="field loop-power-enabled-field" style="display:none;"><span><span>Sensor Loop Power</span><span class="tooltip-icon" tabindex="0" data-tooltip="How the 4-20mA transmitter loop is powered. DAC: the sensor channel's own +/- terminals drive ~11V (2 wires, duty-cycled, LED pilot). PWM: a P1-P4 transistor output switches an external 12-24V supply (duty-cycled, soft-ramped over ~1s, LED pilot) for sensors that need more voltage headroom than the 11V DAC. Disabled: the transmitter is powered externally full-time.">?</span></span><select class="loop-power-enabled" onchange="updateLoopPowerVisibility(${id})"><option value="dac">Enabled - DAC 11V from channel terminals</option><option value="pwm">Enabled - PWM switched external supply (P1-P4)</option><option value="false">Disabled (Externally powered, always on)</option></select></label><label class="field loop-power-pwm-channel-field" style="display:none;"><span><span>PWM Power Output</span><span class="tooltip-icon" tabindex="0" data-tooltip="Transistor output terminal (P1-P4) that switches the external loop supply for this sensor. NOTE: max switch current 100mA; the output is soft-ramped over ~1s at power up/down to protect the MOSFET.">?</span></span><select class="loop-power-pwm-channel"><option value="0">Terminal P1 (Ch 0)</option><option value="1">Terminal P2 (Ch 1)</option><option value="2">Terminal P3 (Ch 2)</option><option value="3">Terminal P4 (Ch 3)</option></select></label><label class="field sensor-min-voltage-field" style="display:none;"><span><span>Sensor Min Supply Voltage (V)</span><span class="tooltip-icon" tabindex="0" data-tooltip="The transmitter's datasheet minimum supply voltage (e.g. 10V for Dwyer 626). The client uses this with the measured battery/DAC supply to compute the maximum un-clipped loop current and flags readings at or above that ceiling (clip warning) plus a low-voltage advisory when full-scale 20mA cannot be guaranteed.">?</span></span><input type="number" class="sensor-min-voltage" value="10" min="0" max="30" step="0.1" oninput="updateLoopRangeAdvisory(${id})"></label><label class="field loop-power-warmup-field" style="display:none;"><span><span>Warmup Delay (ms)</span><span class="tooltip-icon" tabindex="0" data-tooltip="Time in milliseconds to wait after powering the loop before reading the sensor. This avoids transients and allows the transmitter circuit to stabilize (e.g. 3000ms).">?</span></span><input type="number" class="loop-power-warmup" value="3000" min="0" step="50"></label><label class="field loop-power-sample-delay-field" style="display:none;"><span><span>Sample Settling Delay (ms)</span><span class="tooltip-icon" tabindex="0" data-tooltip="Delay inside the averaging loop (in milliseconds) between individual samples (e.g. 300ms).">?</span></span><input type="number" class="loop-power-sample-delay" value="300" min="0" step="1"></label><div class="loop-power-warning" style="display:none;grid-column:1/-1;background:#fff3cd;border:1px solid #e0a800;border-radius:4px;padding:8px;font-size:0.85em;"><strong>Loop voltage check:</strong> the measuring channel drops loop current across the module's internal 100 ohm sense resistor (~2V at 20mA) plus field wiring. DAC mode supplies 11V max &mdash; about 10.6V reaches the transmitter at 4mA but only ~9V at 20mA full scale. PWM mode supplies your external rail (12-13V battery float: ~10.5-11V at 20mA; 24V supply: ~22V). Verify the connected sensor's minimum supply voltage is met at the highest loop current it will report before installing.</div><div class="loop-power-range-advisory" style="display:none;grid-column:1/-1;border-radius:4px;padding:8px;font-size:0.85em;"></div></div><div class="form-grid" style="margin-top:8px;margin-bottom:0;"><label class="field field-check"><span>Stuck Sensor Detection<span class="tooltip-icon" tabindex="0" data-tooltip="When enabled, the system flags a sensor as failed if it reports the same reading 10 consecutive times. Disable for sensors where readings naturally stay constant (e.g., gas pressure monitors).">?</span></span><span class="check-box"><input type="checkbox" class="stuck-detection" checked> Enabled</span></label><label class="field field-check"><span>Calibration Learning<span class="tooltip-icon" tabindex="0" data-tooltip="When enabled, you can submit manual verification readings on the Calibration page to teach the system the actual relationship between sensor output and measured values. Recommended for tank level sensors. For gas pressure or RPM sensors, disable unless you have reference gauges for comparison.">?</span></span><span class="check-box"><input type="checkbox" class="calibration-enabled" checked> Enabled</span></label></div><label class="field" style="margin-top:8px;"><span><span>Report on Change</span><span class="tooltip-icon" tabindex="0" data-tooltip="Send a telemetry update whenever the reading changes by at least this amount, in the sensor's own unit (inches for tanks, PSI for gas, RPM for engines, GPM for flow). 0 = only baseline, daily reports, and alarms (saves cellular data and battery).">?</span></span><input type="number" class="report-threshold" value="0" min="0" step="0.1"></label><div class="digital-sensor-info" style="display:none;background:var(--chip);border:1px solid var(--card-border);padding:12px;margin-top:8px;font-size:0.9rem;color:var(--muted);"><strong>Float Switch Mode:</strong> This sensor only detects whether fluid has reached the switch position.<br><br><strong>Wiring Note:</strong> Connect the switch between the input pin and GND. The software uses an internal pull-up resistor.</div><div class="current-loop-sensor-info" style="display:none;background:var(--chip);border:1px solid var(--card-border);padding:12px;margin-top:8px;font-size:0.9rem;color:var(--muted);"><div class="pressure-sensor-info"><strong>Pressure Sensor(Bottom-Mounted):</strong> Measures the pressure of the liquid column above it.<br>- 4mA = Empty tank (0 pressure)<br>- 20mA = Full tank (max pressure)<br>- Sensor Range: The native pressure range (e.g., 0-5 PSI)<br>- Mount Height: Distance from sensor to tank bottom</div><div class="ultrasonic-sensor-info" style="display:none;"><strong>Ultrasonic Sensor(Top-Mounted):</strong> Measures the distance from the sensor to the liquid surface.<br>- 4mA = Full tank (liquid close to sensor)<br>- 20mA = Empty tank (liquid far from sensor)<br>- Sensor Range: The native distance range (e.g., 0-10m)<br>- Sensor Mount Height: Distance from sensor to tank bottom when empty</div></div><button type="button" class="add-section-btn add-alarm-btn" onclick="toggleAlarmSection(${id})">+ Add Alarm</button><div class="collapsible-section alarm-section"><h4 style="margin:16px 0 8px;font-size:0.95rem;border-top:1px solid var(--card-border);padding-top:12px;"><span class="alarm-section-title">Alarm Thresholds</span><button type="button" class="remove-btn" onclick="removeAlarmSection(${id})" style="float:right;">Remove Alarm</button></h4><div class="form-grid alarm-thresholds-grid"><div class="field"><span><label style="display:flex;align-items:center;gap:6px;"><input type="checkbox" class="high-alarm-enabled" checked> High Alarm <span class="alarm-unit" style="color:var(--muted);font-weight:400;"></span></label></span><input type="number" class="high-alarm" value="100"></div><div class="field"><span><label style="display:flex;align-items:center;gap:6px;"><input type="checkbox" class="low-alarm-enabled" checked> Low Alarm <span class="alarm-unit" style="color:var(--muted);font-weight:400;"></span></label></span><input type="number" class="low-alarm" value="20"></div></div><div class="form-grid digital-alarm-grid" style="display:none;"><div class="field" style="grid-column:1 / -1;"><span>Trigger Condition<span class="tooltip-icon" tabindex="0" data-tooltip="Select when the alarm should trigger based on the float switch state.">?</span></span><select class="digital-trigger-state"><option value="activated">When Switch is Activated (fluid detected)</option><option value="not_activated">When Switch is NOT Activated (no fluid)</option></select></div></div><div class="form-grid" style="margin-top:8px;margin-bottom:0;"><label class="field field-check"><span>SMS Alerts<span class="tooltip-icon" tabindex="0" data-tooltip="Send SMS alerts for this alarm to the directory's SMS recipients. Off keeps the alarm (relay, email, dashboard) but sends no SMS.">?</span></span><span class="check-box"><input type="checkbox" class="alarm-sms-enabled" checked> Enabled</span></label></div></div><button type="button" class="add-section-btn add-relay-btn hidden" onclick="toggleRelaySection(${id})">+ Add Relay Control</button><div class="collapsible-section relay-section"><h4 style="margin:16px 0 8px;font-size:0.95rem;border-top:1px solid var(--card-border);padding-top:12px;">Relay Switch Control<button type="button" class="remove-btn" onclick="removeRelaySection(${id})" style="float:right;">Remove Relay</button></h4><div class="form-grid"><label class="field"><span>Target Client UID</span><input type="text" class="relay-target" list="relayTargetSuggestions" placeholder="dev:IMEI (optional)"></label><label class="field"><span>Trigger On</span><select class="relay-trigger"><option value="any">Any Alarm (High or Low)</option><option value="high">High Alarm Only</option><option value="low">Low Alarm Only</option></select></label><label class="field"><span>Relay Mode</span><select class="relay-mode" onchange="toggleRelayDurations(${id})"><option value="momentary">Momentary (configurable duration)</option><option value="until_clear">Stay On Until Alarm Clears</option><option value="manual_reset">Stay On Until Manual Server Reset</option></select></label><div class="field"><span>Relay Outputs</span><div class="check-box" style="gap:12px;"><label style="display:flex;align-items:center;gap:4px;"><input type="checkbox" class="relay-1" value="1"> R1</label><label style="display:flex;align-items:center;gap:4px;"><input type="checkbox" class="relay-2" value="2"> R2</label><label style="display:flex;align-items:center;gap:4px;"><input type="checkbox" class="relay-3" value="4"> R3</label><label style="display:flex;align-items:center;gap:4px;"><input type="checkbox" class="relay-4" value="8"> R4</label></div></div><div class="relay-durations-section" style="grid-column:1 / -1;display:block;"><span style="font-size:0.85rem;color:var(--text-secondary);margin-bottom:8px;display:block;">Momentary Duration per Relay (seconds, 0 = default 30 min):</span><div style="display:flex;gap:12px;flex-wrap:wrap;"><label style="display:flex;align-items:center;gap:4px;font-size:0.85rem;">R1:<input type="number" class="relay-duration-1" value="0" min="0" max="65535" style="width:70px;"></label><label style="display:flex;align-items:center;gap:4px;font-size:0.85rem;">R2:<input type="number" class="relay-duration-2" value="0" min="0" max="65535" style="width:70px;"></label><label style="display:flex;align-items:center;gap:4px;font-size:0.85rem;">R3:<input type="number" class="relay-duration-3" value="0" min="0" max="65535" style="width:70px;"></label><label style="display:flex;align-items:center;gap:4px;font-size:0.85rem;">R4:<input type="number" class="relay-duration-4" value="0" min="0" max="65535" style="width:70px;"></label></div></div><label class="field relay-max-on-section" style="grid-column:1 / -1;display:none;"><span>Safety Max ON Duration (seconds, 0 = no limit)<span class="tooltip-icon" tabindex="0" data-tooltip="Maximum time a relay can stay ON in manual_reset mode. After this duration the relay is forced OFF and a relay_timeout alarm is sent. Set to 0 to disable. Max 604800 (7 days).">?</span></span><input type="number" class="relay-max-on" value="0" min="0" max="604800" style="width:120px;"></label></div></div><button type="button" class="add-section-btn add-msg-btn hidden" onclick="toggleMsgSection(${id})">+ Add Message to Contacts</button><div class="collapsible-section msg-section"><h4 style="margin:16px 0 8px;font-size:0.95rem;border-top:1px solid var(--card-border);padding-top:12px;">Alarm Message Contacts<button type="button" class="remove-btn" onclick="removeMsgSection(${id})" style="float:right;">Hide</button></h4><p class="msg-uid-warning" style="display:none;color:var(--muted);font-size:0.85rem;">Enter the Client UID above (or load an existing client) to link contacts to this sensor's alarms.</p><div class="msg-contact-list" style="display:flex;flex-direction:column;gap:4px;"></div><p style="color:var(--muted);font-size:0.8rem;margin-top:8px;">Checked contacts receive this sensor's alarms; SMS/Email checkboxes set the contact's delivery channels (they apply to that contact everywhere). Changes save immediately to the central directory — manage the full list on the <a href="/contacts">Contacts</a> page.</p></div></div>`;}
+function createSensorHtml(id){return `<div class="sensor-card" id="sensor-${id}"><div class="sensor-header"><span class="sensor-title">Sensor #${id+1}</span><button type="button" class="remove-btn" onclick="removeSensor(${id})">Remove</button></div><div class="form-grid"><label class="field"><span>Monitor Type</span><select class="monitor-type" onchange="updateMonitorFields(${id});updateAlarmUnits(${id})">${monitorTypes.map(t=>`<option value="${t.value}">${t.label}</option>`).join('')}</select></label><label class="field tank-num-field"><span>Display Number (optional)</span><input type="number" class="tank-num" placeholder="e.g. 1, 2, 3"></label><label class="field"><span><span class="name-label">Name</span></span><input type="text" class="tank-name" placeholder="Name"></label><label class="field contents-field"><span>Contents</span><input type="text" class="tank-contents" placeholder="e.g. Diesel, Water"></label><label class="field"><span>Sensor Type</span><select class="sensor-type" onchange="updatePinOptions(${id})">${sensorTypes.map(t=>`<option value="${t.value}">${t.label}</option>`).join('')}</select></label><label class="field"><span>Pin / Channel</span><select class="sensor-pin">${optaPins.map(p=>`<option value="${p.value}">${p.label}</option>`).join('')}</select></label><label class="field switch-mode-field" style="display:none;"><span>Switch Mode<span class="tooltip-icon" tabindex="0" data-tooltip="NO(Normally-Open): Switch is open by default, closes when fluid is present. NC(Normally-Closed): Switch is closed by default, opens when fluid is present.">?</span></span><select class="switch-mode"><option value="NO">Normally-Open(NO)</option><option value="NC">Normally-Closed(NC)</option></select></label><label class="field pulses-per-rev-field" style="display:none;"><span>Pulses/Rev</span><input type="number" class="pulses-per-rev" value="1" min="1" max="255"></label><label class="field current-loop-type-field" style="display:none;"><span>4-20mA Sensor Type<span class="tooltip-icon" tabindex="0" data-tooltip="Select the type of 4-20mA sensor: Pressure sensors are mounted near the sensor bottom and measure liquid pressure. Ultrasonic sensors are mounted on top of the sensor and measure distance to the liquid surface.">?</span></span><select class="current-loop-type" onchange="updateCurrentLoopFields(${id})"><option value="pressure">Pressure Sensor(Bottom-Mounted)</option><option value="ultrasonic">Ultrasonic Sensor(Top-Mounted)</option></select></label><label class="field sensor-range-field" style="display:none;"><span><span class="sensor-range-label">Sensor Range</span><span class="tooltip-icon sensor-range-tooltip" tabindex="0" data-tooltip="Native measurement range of the sensor (e.g., 0-5 PSI for pressure, 0-10m for ultrasonic). This is the range that corresponds to 4-20mA output.">?</span></span><div style="display:flex;gap:8px;align-items:center;"><input type="number" class="sensor-range-min" value="0" step="0.1" style="width:70px;" placeholder="Min" oninput="updateLoopRangeAdvisory(${id})"><span>to</span><input type="number" class="sensor-range-max" value="5" step="0.1" style="width:70px;" placeholder="Max" oninput="updateLoopRangeAdvisory(${id})"><select class="sensor-range-unit" style="width:70px;" onchange="updateLoopRangeAdvisory(${id});updateAlarmUnits(${id})"><option value="PSI">PSI</option><option value="bar">bar</option><option value="m">m</option><option value="ft">ft</option><option value="in">in</option><option value="cm">cm</option></select></div></label><label class="field sensor-mount-height-field" style="display:none;"><span><span class="mount-height-label">Sensor Mount Height(in)</span><span class="tooltip-icon mount-height-tooltip" tabindex="0" data-tooltip="For pressure sensors: height of sensor above tank bottom (usually 0-2 inches). For ultrasonic sensors: distance from sensor to tank bottom when empty.">?</span></span><input type="number" class="sensor-mount-height" value="0" step="0.1" min="0"></label><label class="field fluid-type-field" style="display:none;"><span><span>Fluid Type</span><span class="tooltip-icon" tabindex="0" data-tooltip="Specific gravity of the stored fluid. Pick the matching preset, or choose Custom and enter the SG manually. The server's calibration learning will refine this automatically once stick-gauge readings are submitted.">?</span></span><div style="display:flex;gap:8px;align-items:center;"><select class="fluid-type" onchange="updateFluidTypeFields(${id})" style="flex:1;"><option value="water">Water (1.00)</option><option value="diesel">Diesel (0.85)</option><option value="gasoline">Gasoline (0.74)</option><option value="heatingOil">Heating Oil (0.85)</option><option value="propane">Propane / LPG (0.50)</option><option value="brine">Brine (1.20)</option><option value="crudeOil">Crude Oil (0.83)</option><option value="usedOil">Used Oil (0.92)</option><option value="glycol50">Glycol 50% (1.07)</option><option value="def">DEF / AdBlue (1.09)</option><option value="ethanol">Ethanol (0.79)</option><option value="custom">Custom...</option></select><input type="number" class="fluid-sg-custom" step="0.001" min="0.3" max="2.0" placeholder="SG" style="width:80px;display:none;"></div></label><label class="field analog-voltage-field" style="display:none;"><span><span class="analog-voltage-label">Sensor Voltage Range</span><span class="tooltip-icon analog-voltage-tooltip" tabindex="0" data-tooltip="The voltage output range of the analog sensor. Common ranges: 0-10V, 0-5V, 1-5V.">?</span></span><div style="display:flex;gap:8px;align-items:center;"><input type="number" class="analog-voltage-min" value="0" step="0.1" style="width:70px;" placeholder="Min"><span>to</span><input type="number" class="analog-voltage-max" value="10" step="0.1" style="width:70px;" placeholder="Max"><span>V</span></div></label><label class="field loop-power-enabled-field" style="display:none;"><span><span>Sensor Loop Power</span><span class="tooltip-icon" tabindex="0" data-tooltip="How the 4-20mA transmitter loop is powered. DAC: the sensor channel's own +/- terminals drive ~11V (2 wires, duty-cycled, LED pilot). PWM: a P1-P4 transistor output switches an external 12-24V supply (duty-cycled, soft-ramped over ~1s, LED pilot) for sensors that need more voltage headroom than the 11V DAC. Disabled: the transmitter is powered externally full-time.">?</span></span><select class="loop-power-enabled" onchange="updateLoopPowerVisibility(${id})"><option value="dac">Enabled - DAC 11V from channel terminals</option><option value="pwm">Enabled - PWM switched external supply (P1-P4)</option><option value="false">Disabled (Externally powered, always on)</option></select></label><label class="field loop-power-pwm-channel-field" style="display:none;"><span><span>PWM Power Output</span><span class="tooltip-icon" tabindex="0" data-tooltip="Transistor output terminal (P1-P4) that switches the external loop supply for this sensor. NOTE: max switch current 100mA; the output is soft-ramped over ~1s at power up/down to protect the MOSFET.">?</span></span><select class="loop-power-pwm-channel"><option value="0">Terminal P1 (Ch 0)</option><option value="1">Terminal P2 (Ch 1)</option><option value="2">Terminal P3 (Ch 2)</option><option value="3">Terminal P4 (Ch 3)</option></select></label><label class="field sensor-min-voltage-field" style="display:none;"><span><span>Sensor Min Supply Voltage (V)</span><span class="tooltip-icon" tabindex="0" data-tooltip="The transmitter's datasheet minimum supply voltage (e.g. 10V for Dwyer 626). The client uses this with the measured battery/DAC supply to compute the maximum un-clipped loop current and flags readings at or above that ceiling (clip warning) plus a low-voltage advisory when full-scale 20mA cannot be guaranteed.">?</span></span><input type="number" class="sensor-min-voltage" value="10" min="0" max="30" step="0.1" oninput="updateLoopRangeAdvisory(${id})"></label><label class="field loop-power-warmup-field" style="display:none;"><span><span>Warmup Delay (ms)</span><span class="tooltip-icon" tabindex="0" data-tooltip="Time in milliseconds to wait after powering the loop before reading the sensor. This avoids transients and allows the transmitter circuit to stabilize (e.g. 3000ms).">?</span></span><input type="number" class="loop-power-warmup" value="3000" min="0" step="50"></label><label class="field loop-power-sample-delay-field" style="display:none;"><span><span>Sample Settling Delay (ms)</span><span class="tooltip-icon" tabindex="0" data-tooltip="Delay inside the averaging loop (in milliseconds) between individual samples (e.g. 300ms).">?</span></span><input type="number" class="loop-power-sample-delay" value="300" min="0" step="1"></label><div class="loop-power-warning" style="display:none;grid-column:1/-1;background:#fff3cd;border:1px solid #e0a800;border-radius:4px;padding:8px;font-size:0.85em;"><strong>Loop voltage check:</strong> the measuring channel drops loop current across the module's internal 100 ohm sense resistor (~2V at 20mA) plus field wiring. DAC mode supplies 11V max &mdash; about 10.6V reaches the transmitter at 4mA but only ~9V at 20mA full scale. PWM mode supplies your external rail (12-13V battery float: ~10.5-11V at 20mA; 24V supply: ~22V). Verify the connected sensor's minimum supply voltage is met at the highest loop current it will report before installing.</div><div class="loop-power-range-advisory" style="display:none;grid-column:1/-1;border-radius:4px;padding:8px;font-size:0.85em;"></div></div><div class="form-grid" style="margin-top:8px;margin-bottom:0;"><label class="field field-check"><span>Stuck Sensor Detection<span class="tooltip-icon" tabindex="0" data-tooltip="When enabled, the system flags a sensor as failed if it reports the same reading 10 consecutive times. Disable for sensors where readings naturally stay constant (e.g., gas pressure monitors).">?</span></span><span class="check-box"><input type="checkbox" class="stuck-detection" checked> Enabled</span></label><label class="field field-check"><span>Calibration Learning<span class="tooltip-icon" tabindex="0" data-tooltip="When enabled, you can submit manual verification readings on the Calibration page to teach the system the actual relationship between sensor output and measured values. Recommended for tank level sensors. For gas pressure or RPM sensors, disable unless you have reference gauges for comparison.">?</span></span><span class="check-box"><input type="checkbox" class="calibration-enabled" checked> Enabled</span></label></div><label class="field" style="margin-top:8px;"><span><span>Report on Change</span><span class="tooltip-icon" tabindex="0" data-tooltip="Send a telemetry update whenever the reading changes by at least this amount, in the sensor's own unit (inches for tanks, PSI for gas, RPM for engines, GPM for flow). 0 = only baseline, daily reports, and alarms (saves cellular data and battery).">?</span></span><input type="number" class="report-threshold" value="0" min="0" step="0.1"></label><div class="digital-sensor-info" style="display:none;background:var(--chip);border:1px solid var(--card-border);padding:12px;margin-top:8px;font-size:0.9rem;color:var(--muted);"><strong>Float Switch Mode:</strong> This sensor only detects whether fluid has reached the switch position.<br><br><strong>Wiring Note:</strong> Connect the switch between the input pin and GND. The software uses an internal pull-up resistor.</div><div class="current-loop-sensor-info" style="display:none;background:var(--chip);border:1px solid var(--card-border);padding:12px;margin-top:8px;font-size:0.9rem;color:var(--muted);"><div class="pressure-sensor-info"><strong>Pressure Sensor(Bottom-Mounted):</strong> Measures the pressure of the liquid column above it.<br>- 4mA = Empty tank (0 pressure)<br>- 20mA = Full tank (max pressure)<br>- Sensor Range: The native pressure range (e.g., 0-5 PSI)<br>- Mount Height: Distance from sensor to tank bottom</div><div class="ultrasonic-sensor-info" style="display:none;"><strong>Ultrasonic Sensor(Top-Mounted):</strong> Measures the distance from the sensor to the liquid surface.<br>- 4mA = Full tank (liquid close to sensor)<br>- 20mA = Empty tank (liquid far from sensor)<br>- Sensor Range: The native distance range (e.g., 0-10m)<br>- Sensor Mount Height: Distance from sensor to tank bottom when empty</div></div><button type="button" class="add-section-btn add-alarm-btn" onclick="toggleAlarmSection(${id})">+ Add Alarm</button><div class="collapsible-section alarm-section"><h4 style="margin:16px 0 8px;font-size:0.95rem;border-top:1px solid var(--card-border);padding-top:12px;"><span class="alarm-section-title">Alarm Thresholds</span><button type="button" class="remove-btn" onclick="removeAlarmSection(${id})" style="float:right;">Remove Alarm</button></h4><div class="form-grid alarm-thresholds-grid"><div class="field"><span><label style="display:flex;align-items:center;gap:6px;"><input type="checkbox" class="high-alarm-enabled" checked> High Alarm <span class="alarm-unit" style="color:var(--muted);font-weight:400;"></span></label></span><input type="number" class="high-alarm" value="100"></div><div class="field"><span><label style="display:flex;align-items:center;gap:6px;"><input type="checkbox" class="low-alarm-enabled" checked> Low Alarm <span class="alarm-unit" style="color:var(--muted);font-weight:400;"></span></label></span><input type="number" class="low-alarm" value="20"></div></div><div class="form-grid digital-alarm-grid" style="display:none;"><div class="field" style="grid-column:1 / -1;"><span>Trigger Condition<span class="tooltip-icon" tabindex="0" data-tooltip="Select when the alarm should trigger based on the float switch state.">?</span></span><select class="digital-trigger-state"><option value="activated">When Switch is Activated (fluid detected)</option><option value="not_activated">When Switch is NOT Activated (no fluid)</option></select></div></div><div class="form-grid" style="margin-top:8px;margin-bottom:0;"><label class="field field-check"><span>SMS Alerts<span class="tooltip-icon" tabindex="0" data-tooltip="Send SMS alerts for this alarm to the directory's SMS recipients. Off keeps the alarm (relay, email, dashboard) but sends no SMS.">?</span></span><span class="check-box"><input type="checkbox" class="alarm-sms-enabled" checked> Enabled</span></label></div></div><button type="button" class="add-section-btn add-relay-btn hidden" onclick="toggleRelaySection(${id})">+ Add Relay Control</button><div class="collapsible-section relay-section"><h4 style="margin:16px 0 8px;font-size:0.95rem;border-top:1px solid var(--card-border);padding-top:12px;">Relay Switch Control<button type="button" class="remove-btn" onclick="removeRelaySection(${id})" style="float:right;">Remove Relay</button></h4><div class="form-grid"><label class="field"><span>Target Client UID</span><input type="text" class="relay-target" list="relayTargetSuggestions" placeholder="dev:IMEI of the client with the relays"></label><label class="field"><span>Trigger On</span><select class="relay-trigger"><option value="any">Any Alarm (High or Low)</option><option value="high">High Alarm Only</option><option value="low">Low Alarm Only</option></select></label><label class="field"><span>Relay Mode</span><select class="relay-mode" onchange="toggleRelayDurations(${id})"><option value="momentary">Momentary (configurable duration)</option><option value="until_clear">Stay On Until Alarm Clears</option><option value="manual_reset">Stay On Until Manual Server Reset</option></select></label><div class="field"><span>Relay Outputs</span><div class="check-box" style="gap:12px;"><label style="display:flex;align-items:center;gap:4px;"><input type="checkbox" class="relay-1" value="1"> R1</label><label style="display:flex;align-items:center;gap:4px;"><input type="checkbox" class="relay-2" value="2"> R2</label><label style="display:flex;align-items:center;gap:4px;"><input type="checkbox" class="relay-3" value="4"> R3</label><label style="display:flex;align-items:center;gap:4px;"><input type="checkbox" class="relay-4" value="8"> R4</label></div></div><div class="relay-durations-section" style="grid-column:1 / -1;display:block;"><span style="font-size:0.85rem;color:var(--text-secondary);margin-bottom:8px;display:block;">Momentary Duration per Relay (seconds, 0 = default 30 min):</span><div style="display:flex;gap:12px;flex-wrap:wrap;"><label style="display:flex;align-items:center;gap:4px;font-size:0.85rem;">R1:<input type="number" class="relay-duration-1" value="0" min="0" max="65535" style="width:70px;"></label><label style="display:flex;align-items:center;gap:4px;font-size:0.85rem;">R2:<input type="number" class="relay-duration-2" value="0" min="0" max="65535" style="width:70px;"></label><label style="display:flex;align-items:center;gap:4px;font-size:0.85rem;">R3:<input type="number" class="relay-duration-3" value="0" min="0" max="65535" style="width:70px;"></label><label style="display:flex;align-items:center;gap:4px;font-size:0.85rem;">R4:<input type="number" class="relay-duration-4" value="0" min="0" max="65535" style="width:70px;"></label></div></div><label class="field relay-max-on-section" style="grid-column:1 / -1;display:none;"><span>Safety Max ON Duration (seconds, 0 = no limit)<span class="tooltip-icon" tabindex="0" data-tooltip="Maximum time a relay can stay ON in manual_reset mode. After this duration the relay is forced OFF and a relay_timeout alarm is sent. Set to 0 to disable. Max 604800 (7 days).">?</span></span><input type="number" class="relay-max-on" value="0" min="0" max="604800" style="width:120px;"></label></div></div><button type="button" class="add-section-btn add-msg-btn hidden" onclick="toggleMsgSection(${id})">+ Add Message to Contacts</button><div class="collapsible-section msg-section"><h4 style="margin:16px 0 8px;font-size:0.95rem;border-top:1px solid var(--card-border);padding-top:12px;">Alarm Message Contacts<button type="button" class="remove-btn" onclick="removeMsgSection(${id})" style="float:right;">Hide</button></h4><p class="msg-uid-warning" style="display:none;color:var(--muted);font-size:0.85rem;">Enter the Client UID above (or load an existing client) to link contacts to this sensor's alarms.</p><div class="msg-contact-list" style="display:flex;flex-direction:column;gap:4px;"></div><p style="color:var(--muted);font-size:0.8rem;margin-top:8px;">Checked contacts receive this sensor's alarms; SMS/Email checkboxes set the contact's delivery channels (they apply to that contact everywhere). Changes save immediately to the central directory — manage the full list on the <a href="/contacts">Contacts</a> page.</p></div></div>`;}
 /* SENSOR FUNCTIONS */
 function normalizeBulletText(root){if(!root)return;root.querySelectorAll('.current-loop-sensor-info').forEach(el=>{el.innerHTML=el.innerHTML.replace(/[^\x20-\x7E]+/g,'-');});}
 function ensureSensorGuidance(card){if(!card)return;const alarmGrid=card.querySelector('.alarm-thresholds-grid');if(alarmGrid&&!card.querySelector('.alarm-guidance-note')){const note=document.createElement('div');note.className='alarm-guidance-note';note.style.cssText='grid-column:1 / -1;background:var(--chip);border:1px solid var(--card-border);padding:10px 12px;font-size:0.85rem;color:var(--muted);display:none;';alarmGrid.appendChild(note);}const relaySection=card.querySelector('.relay-durations-section');if(relaySection&&!card.querySelector('.relay-timing-note')){const note=document.createElement('div');note.className='relay-timing-note';note.style.cssText='margin-top:8px;font-size:0.82rem;color:var(--muted);';note.textContent='Momentary relay timers turn off on the next main-loop pass after expiry. Add a small safety margin if you need a tighter pulse width.';relaySection.appendChild(note);}}
@@ -3149,8 +3158,10 @@ function fmtHM(mins){mins=((mins%1440)+1440)%1440;return String(Math.floor(mins/
 window.renderDailyTimeInfo=function(){const disp=document.getElementById('dailyEmailTimeDisplay');const hint=document.getElementById('dailyOffsetHint');const sel=document.getElementById('dailyOffsetSelect');if(!disp||!hint||!sel)return;const off=parseInt(sel.value,10)||0;const s=dirSchedule||{hour:5,minute:0,tzOffsetMinutes:0,dst:false};const zone=tzLabel(s.tzOffsetMinutes||0)+(s.dst?' (DST)':'');const eL=(s.hour||0)*60+(s.minute||0);disp.textContent=fmtHM(eL)+' '+zone+(dirSchedule?'':' — set on the Contacts page');hint.textContent='Client daily telemetry will be sent at '+fmtHM(eL-off)+' '+zone+' (T-'+Math.floor(off/60)+':'+String(off%60).padStart(2,'0')+' before the email).';};
 document.getElementById('dailyOffsetSelect').addEventListener('change',renderDailyTimeInfo);
 window.removeMsgSection=function(id){const card=document.getElementById(`sensor-${id}`);card.querySelector('.msg-section').classList.remove('visible');card.querySelector('.add-msg-btn').classList.remove('hidden');};
-window.msgAssocChanged=function(id,cb){const cid=cb.dataset.cid;const aid=currentAlarmId(id);if(!aid){cb.checked=!cb.checked;return;}const c=dirContacts.find(x=>x.id===cid);if(!c)return;if(!Array.isArray(c.alarmAssociations))c.alarmAssociations=[];if(cb.checked){if(!c.alarmAssociations.includes(aid))c.alarmAssociations.push(aid);}else{c.alarmAssociations=c.alarmAssociations.filter(a=>a!==aid);}saveContactsDirectory();};
-window.msgChannelChanged=function(chan,cb){const cid=cb.dataset.cid;const list=chan==='sms'?dirSms:dirEmail;const i=list.indexOf(cid);if(cb.checked&&i<0)list.push(cid);if(!cb.checked&&i>=0)list.splice(i,1);saveContactsDirectory();};
+window.msgAssocChanged=function(id,cb){const cid=cb.dataset.cid;const aid=currentAlarmId(id);if(!aid){cb.checked=!cb.checked;return;}const c=dirContacts.find(x=>x.id===cid);if(!c)return;if(!Array.isArray(c.alarmAssociations))c.alarmAssociations=[];if(cb.checked){if(!c.alarmAssociations.includes(aid))c.alarmAssociations.push(aid);}else{const rest=c.alarmAssociations.filter(a=>a!==aid);if(rest.length===0&&(dirSms.includes(cid)||dirEmail.includes(cid))&&!confirm('This is the only alarm chosen for '+c.name+'. A contact with none chosen gets the alarms of every sensor. To send it no alarms, cancel and untick SMS and Email instead. Remove it?')){cb.checked=true;return;}c.alarmAssociations=rest;}renderOpenMsgSections();saveContactsDirectory();};
+/* Whether a contact gets every alarm changes with its choices and its channels: all open lists show it. */
+function renderOpenMsgSections(){document.querySelectorAll('.msg-section.visible').forEach(sec=>{const card=sec.closest('.sensor-card');if(card)renderMsgContacts(parseInt(card.id.replace('sensor-','')));});}
+window.msgChannelChanged=function(chan,cb){const cid=cb.dataset.cid;const list=chan==='sms'?dirSms:dirEmail;const i=list.indexOf(cid);if(cb.checked&&i<0)list.push(cid);if(!cb.checked&&i>=0)list.splice(i,1);renderOpenMsgSections();saveContactsDirectory();};
 window.saveContactsDirectory=async function(){if(!dirLoaded){showToast('The contacts were not loaded, so nothing was saved. Reload the page and try again.',true);return;}try{const r=await fetch('/api/contacts',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({contacts:dirContacts,smsAlertRecipients:dirSms,emailAlertRecipients:dirEmail,dailyReportRecipients:dirDaily})});const d=await r.json();if(d&&d.success){showToast('Contact alert settings saved');}else{showToast((d&&d.error)||'Failed to save contact settings',true);loadContactsDirectory();}}catch(e){showToast('Failed to save contact settings',true);loadContactsDirectory();}};
 window.autoOpenMsgSections=function(){if(!dirLoaded)return;document.querySelectorAll('.sensor-card').forEach(card=>{const id=parseInt(card.id.replace('sensor-',''));const aid=currentAlarmId(id);if(!aid)return;const msgSection=card.querySelector('.msg-section');if(!msgSection||msgSection.classList.contains('visible'))return;const alarmVisible=card.querySelector('.alarm-section').classList.contains('visible');if(!alarmVisible)return;const anyAssoc=dirContacts.some(c=>Array.isArray(c.alarmAssociations)&&c.alarmAssociations.includes(aid));if(anyAssoc)toggleMsgSection(id);});};
 document.getElementById('clientUid').addEventListener('input',()=>{document.querySelectorAll('.msg-section.visible').forEach(sec=>{const card=sec.closest('.sensor-card');if(card)renderMsgContacts(parseInt(card.id.replace('sensor-','')));});});
@@ -3161,7 +3172,7 @@ window.updatePinOptions=function(id){const card=document.getElementById(`sensor-
 window.updateLoopPowerVisibility=function(id){const card=document.getElementById(`sensor-${id}`);if(!card)return;const lpSelect=card.querySelector('.loop-power-enabled');if(!lpSelect)return;const lpVal=lpSelect.value;const type=parseInt(card.querySelector('.sensor-type').value);const isCl=type===2;const powered=isCl&&lpVal!=='false';card.querySelector('.loop-power-warmup-field').style.display=powered?'flex':'none';card.querySelector('.loop-power-sample-delay-field').style.display=powered?'flex':'none';card.querySelector('.loop-power-pwm-channel-field').style.display=(isCl&&lpVal==='pwm')?'flex':'none';const smvf=card.querySelector('.sensor-min-voltage-field');if(smvf)smvf.style.display=powered?'flex':'none';const warn=card.querySelector('.loop-power-warning');if(warn)warn.style.display=isCl?'block':'none';updateLoopRangeAdvisory(id);};
 window.updateLoopRangeAdvisory=function(id){const card=document.getElementById(`sensor-${id}`);if(!card)return;const adv=card.querySelector('.loop-power-range-advisory');if(!adv)return;const typeEl=card.querySelector('.sensor-type');const lpEl=card.querySelector('.loop-power-enabled');if(!typeEl||!lpEl){adv.style.display='none';return;}const type=parseInt(typeEl.value);const lpVal=lpEl.value;if(type!==2||lpVal==='false'){adv.style.display='none';return;}const vminEl=card.querySelector('.sensor-min-voltage');const vmin=parseFloat(vminEl?vminEl.value:'10')||10;const vsup=(lpVal==='dac')?11.0:12.0;const supTxt=(lpVal==='dac')?'the 11V DAC supply':'a 12.0V battery (conservative planning value)';const clipMa=Math.max(0,Math.min(25,(vsup-vmin)*10));const rMin=parseFloat(card.querySelector('.sensor-range-min').value)||0;const rMax=parseFloat(card.querySelector('.sensor-range-max').value)||0;const unit=card.querySelector('.sensor-range-unit').value||'';adv.style.display='block';if(clipMa>=20.25){adv.style.background='#d4edda';adv.style.border='1px solid #28a745';adv.innerHTML='<strong>Usable range check:</strong> with '+supTxt+' and a '+vmin+'V-minimum sensor, the full 4-20mA span is available - the entire '+rMin+'-'+rMax+' '+unit+' range can be measured without clipping.';return;}if(clipMa<=4.25){adv.style.background='#f8d7da';adv.style.border='1px solid #dc3545';adv.innerHTML='<strong>Usable range check:</strong> with '+supTxt+' a '+vmin+'V-minimum sensor cannot even sustain the 4mA live-zero - readings will not be reliable. Use a higher-voltage supply mode or a lower-minimum-voltage sensor.';return;}const frac=Math.max(0,(clipMa-4)/16);adv.style.background='#fff3cd';adv.style.border='1px solid #e0a800';let html='<strong>Usable range check:</strong> with '+supTxt+' and a '+vmin+'V-minimum sensor, the loop clips at ~'+clipMa.toFixed(1)+'mA = <strong>'+(frac*100).toFixed(0)+'% of the 4-20mA span</strong>.';if(rMax>rMin){const usable=rMin+frac*(rMax-rMin);const biggerMax=rMax*2;const biggerUsable=rMin+frac*(biggerMax-rMin);html+=' Readings above ~<strong>'+usable.toFixed(1)+' '+unit+'</strong> (of the '+rMin+'-'+rMax+' '+unit+' range) may be silently clipped. Tip: installing a larger-range sensor keeps working pressures in the un-clipped lower span - e.g. a '+rMin+'-'+biggerMax+' '+unit+' sensor is trustworthy up to ~'+biggerUsable.toFixed(1)+' '+unit+'.';}adv.innerHTML=html;};
 window.updateSensorTypeFields=function(id){const card=document.getElementById(`sensor-${id}`);const type=parseInt(card.querySelector('.sensor-type').value);const digitalInfoBox=card.querySelector('.digital-sensor-info');const currentLoopInfoBox=card.querySelector('.current-loop-sensor-info');const alarmThresholdsGrid=card.querySelector('.alarm-thresholds-grid');const digitalAlarmGrid=card.querySelector('.digital-alarm-grid');const alarmSectionTitle=card.querySelector('.alarm-section-title');const pulsesPerRevField=card.querySelector('.pulses-per-rev-field');const switchModeField=card.querySelector('.switch-mode-field');const currentLoopTypeField=card.querySelector('.current-loop-type-field');const sensorMountHeightField=card.querySelector('.sensor-mount-height-field');const sensorRangeField=card.querySelector('.sensor-range-field');const analogVoltageField=card.querySelector('.analog-voltage-field');const loopPowerEnabledField=card.querySelector('.loop-power-enabled-field');if(type===0){digitalInfoBox.style.display='block';currentLoopInfoBox.style.display='none';switchModeField.style.display='flex';currentLoopTypeField.style.display='none';sensorMountHeightField.style.display='none';sensorRangeField.style.display='none';analogVoltageField.style.display='none';loopPowerEnabledField.style.display='none';card.querySelector('.loop-power-warmup-field').style.display='none';card.querySelector('.loop-power-sample-delay-field').style.display='none';card.querySelector('.loop-power-pwm-channel-field').style.display='none';const smv0=card.querySelector('.sensor-min-voltage-field');if(smv0)smv0.style.display='none';const lpw0=card.querySelector('.loop-power-warning');if(lpw0)lpw0.style.display='none';const adv0=card.querySelector('.loop-power-range-advisory');if(adv0)adv0.style.display='none';alarmThresholdsGrid.style.display='none';digitalAlarmGrid.style.display='grid';alarmSectionTitle.textContent='Float Switch Alarm';pulsesPerRevField.style.display='none';}else if(type===2){const monitorType=card.querySelector('.monitor-type').value;digitalInfoBox.style.display='none';currentLoopInfoBox.style.display='block';switchModeField.style.display='none';analogVoltageField.style.display='none';loopPowerEnabledField.style.display='flex';updateLoopPowerVisibility(id);const loopTypeSelect=card.querySelector('.current-loop-type');if(monitorType==='tank'){currentLoopTypeField.style.display='flex';loopTypeSelect.innerHTML='<option value="pressure">Pressure Sensor(Bottom-Mounted)</option><option value="ultrasonic">Ultrasonic Sensor(Top-Mounted)</option>';sensorMountHeightField.style.display='flex';sensorRangeField.style.display='flex';}else if(monitorType==='gas'){currentLoopTypeField.style.display='none';loopTypeSelect.innerHTML='<option value="pressure">Pressure Sensor</option>';loopTypeSelect.value='pressure';sensorMountHeightField.style.display='none';sensorRangeField.style.display='flex';}else{currentLoopTypeField.style.display='flex';loopTypeSelect.innerHTML='<option value="pressure">Pressure Sensor</option>';loopTypeSelect.value='pressure';sensorMountHeightField.style.display='none';sensorRangeField.style.display='flex';}alarmThresholdsGrid.style.display='grid';digitalAlarmGrid.style.display='none';alarmSectionTitle.textContent='Alarm Thresholds';pulsesPerRevField.style.display='none';updateCurrentLoopFields(id);}else if(type===3){digitalInfoBox.style.display='none';currentLoopInfoBox.style.display='none';switchModeField.style.display='none';currentLoopTypeField.style.display='none';sensorMountHeightField.style.display='none';sensorRangeField.style.display='none';analogVoltageField.style.display='none';loopPowerEnabledField.style.display='none';card.querySelector('.loop-power-warmup-field').style.display='none';card.querySelector('.loop-power-sample-delay-field').style.display='none';card.querySelector('.loop-power-pwm-channel-field').style.display='none';const smv3=card.querySelector('.sensor-min-voltage-field');if(smv3)smv3.style.display='none';const lpw3=card.querySelector('.loop-power-warning');if(lpw3)lpw3.style.display='none';const adv3=card.querySelector('.loop-power-range-advisory');if(adv3)adv3.style.display='none';alarmThresholdsGrid.style.display='grid';digitalAlarmGrid.style.display='none';alarmSectionTitle.textContent='Alarm Thresholds';pulsesPerRevField.style.display='flex';}else{const monitorType=card.querySelector('.monitor-type').value;digitalInfoBox.style.display='none';currentLoopInfoBox.style.display='none';switchModeField.style.display='none';currentLoopTypeField.style.display='none';analogVoltageField.style.display='flex';sensorRangeField.style.display='flex';loopPowerEnabledField.style.display='none';card.querySelector('.loop-power-warmup-field').style.display='none';card.querySelector('.loop-power-sample-delay-field').style.display='none';card.querySelector('.loop-power-pwm-channel-field').style.display='none';const smvA=card.querySelector('.sensor-min-voltage-field');if(smvA)smvA.style.display='none';const lpwA=card.querySelector('.loop-power-warning');if(lpwA)lpwA.style.display='none';const advA=card.querySelector('.loop-power-range-advisory');if(advA)advA.style.display='none';if(monitorType==='tank'){sensorMountHeightField.style.display='flex';}else{sensorMountHeightField.style.display='none';}alarmThresholdsGrid.style.display='grid';digitalAlarmGrid.style.display='none';alarmSectionTitle.textContent='Alarm Thresholds';pulsesPerRevField.style.display='none';}updateSensorGuidance(id);updateFluidVisibility(id);updateAlarmUnits(id);};
-window.updateCurrentLoopFields=function(id){const card=document.getElementById(`sensor-${id}`);const currentLoopType=card.querySelector('.current-loop-type').value;const currentLoopInfoBox=card.querySelector('.current-loop-sensor-info');const pressureInfo=currentLoopInfoBox.querySelector('.pressure-sensor-info');const ultrasonicInfo=currentLoopInfoBox.querySelector('.ultrasonic-sensor-info');const mountHeightLabel=card.querySelector('.mount-height-label');const mountHeightTooltip=card.querySelector('.mount-height-tooltip');const sensorRangeLabel=card.querySelector('.sensor-range-label');const sensorRangeTooltip=card.querySelector('.sensor-range-tooltip');const sensorRangeUnit=card.querySelector('.sensor-range-unit');const sensorRangeMax=card.querySelector('.sensor-range-max');if(currentLoopType==='ultrasonic'){pressureInfo.style.display='none';ultrasonicInfo.style.display='block';mountHeightLabel.textContent='Sensor Mount Height(in)';mountHeightTooltip.setAttribute('data-tooltip','Distance from the ultrasonic sensor to the sensor bottom when empty.');sensorRangeLabel.textContent='Sensor Range';sensorRangeTooltip.setAttribute('data-tooltip','Native distance range of the ultrasonic sensor (e.g., 0-10m).');sensorRangeUnit.value='m';sensorRangeMax.value='10';}else{const monitorType=card.querySelector('.monitor-type').value;pressureInfo.style.display='block';ultrasonicInfo.style.display='none';if(monitorType==='gas'){sensorRangeTooltip.setAttribute('data-tooltip','Native pressure range of the sensor that maps to 4-20mA output.');}else{mountHeightLabel.textContent='Sensor Mount Height(in)';mountHeightTooltip.setAttribute('data-tooltip','Height of the pressure sensor above the sensor bottom (usually 0-2 inches).');sensorRangeTooltip.setAttribute('data-tooltip','Native pressure range of the sensor (e.g., 0-5 PSI).');}sensorRangeLabel.textContent='Sensor Range';sensorRangeUnit.value='PSI';sensorRangeMax.value='5';}updateFluidVisibility(id);};
+window.updateCurrentLoopFields=function(id){const card=document.getElementById(`sensor-${id}`);const currentLoopType=card.querySelector('.current-loop-type').value;const currentLoopInfoBox=card.querySelector('.current-loop-sensor-info');const pressureInfo=currentLoopInfoBox.querySelector('.pressure-sensor-info');const ultrasonicInfo=currentLoopInfoBox.querySelector('.ultrasonic-sensor-info');const mountHeightLabel=card.querySelector('.mount-height-label');const mountHeightTooltip=card.querySelector('.mount-height-tooltip');const sensorRangeLabel=card.querySelector('.sensor-range-label');const sensorRangeTooltip=card.querySelector('.sensor-range-tooltip');const sensorRangeUnit=card.querySelector('.sensor-range-unit');const sensorRangeMax=card.querySelector('.sensor-range-max');if(currentLoopType==='ultrasonic'){pressureInfo.style.display='none';ultrasonicInfo.style.display='block';mountHeightLabel.textContent='Sensor Mount Height(in)';mountHeightTooltip.setAttribute('data-tooltip','Distance from the ultrasonic sensor to the tank bottom.');sensorRangeLabel.textContent='Sensor Range';sensorRangeTooltip.setAttribute('data-tooltip','Native distance range of the ultrasonic sensor (e.g., 0-10m).');sensorRangeUnit.value='m';sensorRangeMax.value='10';}else{const monitorType=card.querySelector('.monitor-type').value;pressureInfo.style.display='block';ultrasonicInfo.style.display='none';if(monitorType==='gas'){sensorRangeTooltip.setAttribute('data-tooltip','Native pressure range of the sensor that maps to 4-20mA output.');}else{mountHeightLabel.textContent='Sensor Mount Height(in)';mountHeightTooltip.setAttribute('data-tooltip','Height of the pressure sensor above the tank bottom (usually 0-2 inches).');sensorRangeTooltip.setAttribute('data-tooltip','Native pressure range of the sensor (e.g., 0-5 PSI). For a level probe that is marked in m, ft, in or cm of water, enter that range and choose its unit.');}sensorRangeLabel.textContent='Sensor Range';sensorRangeUnit.value='PSI';sensorRangeMax.value='5';}updateFluidVisibility(id);};
 window.updateFluidTypeFields=function(id){const card=document.getElementById(`sensor-${id}`);const sel=card.querySelector('.fluid-type');const customInput=card.querySelector('.fluid-sg-custom');if(!sel||!customInput)return;customInput.style.display=(sel.value==='custom')?'inline-block':'none';};
 window.updateFluidVisibility=function(id){const card=document.getElementById(`sensor-${id}`);const fluidField=card.querySelector('.fluid-type-field');if(!fluidField)return;const monitorType=card.querySelector('.monitor-type').value;const type=parseInt(card.querySelector('.sensor-type').value);let show=false;if(monitorType==='tank'){if(type===2){const lt=card.querySelector('.current-loop-type').value;if(lt==='pressure')show=true;}else if(type!==0&&type!==3){show=true;}}fluidField.style.display=show?'flex':'none';if(show)updateFluidTypeFields(id);};
 const addSensorBtn=document.getElementById('addSensorBtn');if(addSensorBtn)addSensorBtn.addEventListener('click',addSensor);
@@ -3173,7 +3184,7 @@ const addInputBtn=document.getElementById('addInputBtn');if(addInputBtn)addInput
 function sensorKeyFromValue(value){switch(value){case 0:return 'digital';case 2:return 'current';case 3:return 'rpm';default:return 'analog';}}
 function collectConfig(){if(!validatePowerCombination()){showToast('Invalid power/battery combination — see warning above',true);return null;}if(!dirLoaded){showToast('The contacts directory has not loaded, so the daily report time cannot be computed yet. Reloading it; try again in a moment.',true);loadContactsDirectory();return null;}const sMinutes=Math.max(1,Math.min(1092,Math.trunc(Number(document.getElementById('sampleMinutes').value))||30));const dailyOffsetMinutes=parseInt(document.getElementById('dailyOffsetSelect').value,10)||0;const _cU=((emailUtcMinutes()-dailyOffsetMinutes)%1440+1440)%1440;const reportHour=Math.floor(_cU/60);const reportMinute=_cU%60;const psRaw=document.getElementById('powerSource').value||'grid';const btStr=document.getElementById('batteryType').value||'agm';const bvNominal=parseInt(document.getElementById('batteryVoltage').value,10)||12;const vmon=document.getElementById('voltageMonitor').value||'none';const hasVin=vmon==='vin-divider';const hasRs485=vmon==='rs485';const isSolarOnly=(btStr==='none'&&psRaw.startsWith('solar'));/* battery type enum value matching TankAlarm_Battery.h (chemistry only) */const btEnumMap={'none':0,'agm':1,'flooded':2,'gel':3,'sla':4,'lifepo4':5,'li_ion':6,'lipo':7,'custom':8};const btEnum=btEnumMap[btStr]!==undefined?btEnumMap[btStr]:1;const cfg={productUid:document.getElementById('productUid').value.trim(),deviceUid:(document.getElementById('clientUid').value||'').trim(),site:document.getElementById('siteName').value.trim(),deviceLabel:document.getElementById('deviceLabel').value.trim()||'Unconfigured Client',clientFleet:(document.getElementById('clientFleet').value||'').trim(),serverFleet:document.getElementById('serverFleet').value.trim()||'tankalarm-server',sampleSeconds:sMinutes*60,reportHour:reportHour,reportMinute:reportMinute,dailyEmail:'',dailyReportOffsetMinutes:dailyOffsetMinutes,powerSupply:psRaw,solarPowered:psRaw.startsWith('solar'),mpptEnabled:psRaw.includes('mppt'),solarCharger:{enabled:hasRs485},voltageMonitor:vmon,batteryConfig:{enabled:btStr!=='none',batteryType:btEnum,batteryTypeName:btStr,nominalVoltage:(btStr==='none'||btStr==='lipo')?0:bvNominal},vinMonitor:{enabled:hasVin,pin:hasVin?parseInt(document.getElementById('vinPin').value)||0:0,r1Kohm:hasVin?parseFloat(document.getElementById('vinR1').value)||22:22,r2Kohm:hasVin?parseFloat(document.getElementById('vinR2').value)||47:47},solarOnlyConfig:{enabled:isSolarOnly,startupDebounceVoltage:(isSolarOnly&&hasVin)?parseFloat(document.getElementById('solarOnlyDebounceV').value)||10:10,startupDebounceSec:(isSolarOnly&&hasVin)?parseInt(document.getElementById('solarOnlyDebounceSec').value)||30:30,startupWarmupSec:(isSolarOnly&&!hasVin)?parseInt(document.getElementById('solarOnlyWarmupSec').value)||60:60,sensorGateVoltage:(isSolarOnly&&hasVin)?parseFloat(document.getElementById('solarOnlySensorGateV').value)||11:11,sunsetVoltage:(isSolarOnly&&hasVin)?parseFloat(document.getElementById('solarOnlySunsetV').value)||10:10,sunsetConfirmSec:isSolarOnly?parseInt(document.getElementById('solarOnlySunsetSec').value)||120:120,opportunisticReportHours:isSolarOnly?parseInt(document.getElementById('solarOnlyReportHours').value)||20:20,batteryFailureFallback:(!isSolarOnly&&psRaw.startsWith('solar')&&btStr!=='none')?!!document.getElementById('solarOnlyBatFail').checked:false,batteryFailureThreshold:parseInt(document.getElementById('solarOnlyBatFailCount').value)||10},sensors:[],clearButtonPin:-1,clearButtonActiveHigh:false};
 const sensorCards=document.querySelectorAll('#sensorsContainer .sensor-card');if(!sensorCards.length){showToast('Add at least one sensor',true);return null;}
-sensorCards.forEach((card,index)=>{const monitorType=card.querySelector('.monitor-type').value;const type=parseInt(card.querySelector('.sensor-type').value);const pin=parseInt(card.querySelector('.sensor-pin').value);let userNum=parseInt(card.querySelector('.tank-num').value)||0;let name=card.querySelector('.tank-name').value;const contents=card.querySelector('.tank-contents')?.value||'';if(monitorType==='gas'){if(!name)name=`Gas System ${userNum||index+1}`;}else if(monitorType==='rpm'){if(!name)name=`Engine ${userNum||index+1}`;}else{if(!name)name=`Tank ${userNum||index+1}`;}const sensor=sensorKeyFromValue(type);const pulsesPerRev=Math.max(1,Math.min(255,parseInt(card.querySelector('.pulses-per-rev').value)||1));const switchMode=card.querySelector('.switch-mode').value;const alarmSectionVisible=card.querySelector('.alarm-section').classList.contains('visible');const highAlarmEnabled=card.querySelector('.high-alarm-enabled').checked;const lowAlarmEnabled=card.querySelector('.low-alarm-enabled').checked;const highAlarmValue=card.querySelector('.high-alarm').value;const lowAlarmValue=card.querySelector('.low-alarm').value;const tank={id:String.fromCharCode(65+index),monitorType:monitorType,name:name,contents:contents,number:index+1,userNumber:userNum,sensor:sensor,primaryPin:sensor==='current'?0:pin,secondaryPin:-1,loopChannel:sensor==='current'?pin:-1,rpmPin:sensor==='rpm'?pin:-1,hysteresis:sensor==='digital'?0:2.0,daily:true,upload:true,reportThreshold:parseFloat(card.querySelector('.report-threshold')?.value)||0,stuckDetection:card.querySelector('.stuck-detection').checked,calibrationEnabled:card.querySelector('.calibration-enabled').checked};if(sensor==='digital'){tank.digitalSwitchMode=switchMode;}let sUnit='';if(sensor==='current'){const currentLoopType=card.querySelector('.current-loop-type').value;const sensorMountHeight=parseFloat(card.querySelector('.sensor-mount-height').value)||0;const sMin=parseFloat(card.querySelector('.sensor-range-min').value)||0;const sMax=parseFloat(card.querySelector('.sensor-range-max').value)||5;sUnit=card.querySelector('.sensor-range-unit').value||'PSI';tank.currentLoopType=currentLoopType;tank.sensorMountHeight=sensorMountHeight;tank.sensorRangeMin=sMin;tank.sensorRangeMax=sMax;tank.sensorRangeUnit=sUnit;const lpVal=card.querySelector('.loop-power-enabled').value;tank.loopPowerEnabled=lpVal!=='false';tank.loopPowerMode=(lpVal==='pwm')?'pwm':'dac';tank.loopPowerPwmChannel=parseInt(card.querySelector('.loop-power-pwm-channel').value,10)||0;tank.loopPowerWarmup=parseInt(card.querySelector('.loop-power-warmup').value,10)||3000;tank.loopPowerSampleDelay=parseInt(card.querySelector('.loop-power-sample-delay').value,10)||300;tank.sensorMinVoltage=parseFloat(card.querySelector('.sensor-min-voltage').value)||10;}else if(sensor==='analog'){const sensorMountHeight=parseFloat(card.querySelector('.sensor-mount-height').value)||0;const sMin=parseFloat(card.querySelector('.sensor-range-min').value)||0;const sMax=parseFloat(card.querySelector('.sensor-range-max').value)||5;sUnit=card.querySelector('.sensor-range-unit').value||'PSI';tank.sensorMountHeight=sensorMountHeight;tank.sensorRangeMin=sMin;tank.sensorRangeMax=sMax;tank.sensorRangeUnit=sUnit;tank.analogVoltageMin=parseFloat(card.querySelector('.analog-voltage-min').value)||0;tank.analogVoltageMax=parseFloat(card.querySelector('.analog-voltage-max').value)||10;}if(monitorType==='tank'){const fluidSel=card.querySelector('.fluid-type');if(fluidSel){const fluidType=fluidSel.value;tank.fluidType=fluidType;if(fluidType==='custom'){const customSg=parseFloat(card.querySelector('.fluid-sg-custom').value);if(!isNaN(customSg)&&customSg>=0.3&&customSg<=2.0){tank.fluidSpecificGravity=customSg;}}}}if(monitorType==='gas'){tank.measurementUnit=sUnit?sUnit.toLowerCase():'psi';}else if(monitorType==='rpm'){tank.measurementUnit='rpm';}else if(monitorType==='flow'){tank.measurementUnit='gpm';}if(alarmSectionVisible){if(sensor==='digital'){const digitalTriggerState=card.querySelector('.digital-trigger-state').value;tank.digitalTrigger=digitalTriggerState;if(digitalTriggerState==='activated'){tank.highAlarm=1;}else{tank.lowAlarm=0;}tank.alarmsEnabled=true;tank.alarmSms=card.querySelector('.alarm-sms-enabled').checked;}else if(highAlarmEnabled||lowAlarmEnabled){if(highAlarmEnabled&&highAlarmValue!==''){const v=parseFloat(highAlarmValue);if(!isNaN(v))tank.highAlarm=v;}if(lowAlarmEnabled&&lowAlarmValue!==''){const v=parseFloat(lowAlarmValue);if(!isNaN(v))tank.lowAlarm=v;}tank.alarmsEnabled=true;tank.alarmSms=card.querySelector('.alarm-sms-enabled').checked;}else{tank.alarmsEnabled=false;tank.alarmSms=false;}}else{tank.alarmsEnabled=false;tank.alarmSms=false;}if(sensor==='rpm'){tank.pulsesPerRev=pulsesPerRev;}const relaySectionVisible=card.querySelector('.relay-section').classList.contains('visible');if(relaySectionVisible){let relayMask=0;['relay-1','relay-2','relay-3','relay-4'].forEach(cls=>{const cb=card.querySelector('.'+cls);if(cb.checked)relayMask|=parseInt(cb.value);});const relayTarget=card.querySelector('.relay-target').value.trim();const relayTrigger=card.querySelector('.relay-trigger').value;const relayMode=card.querySelector('.relay-mode').value;if(relayTarget){tank.relayTargetClient=relayTarget;tank.relayMask=relayMask;tank.relayTrigger=relayTrigger;tank.relayMode=relayMode;if(relayMode==='momentary'){tank.relayMomentaryDurations=[1,2,3,4].map(n=>Math.max(0,Math.min(65535,Math.trunc(Number(card.querySelector('.relay-duration-'+n).value))||0)));}if(relayMode==='manual_reset'){const maxOn=parseInt(card.querySelector('.relay-max-on').value)||0;if(maxOn>0)tank.relayMaxOnSeconds=Math.min(maxOn,604800);}}}const smsSectionVisible=false;if(smsSectionVisible){/* v2.2.5: legacy per-config SMS numbers removed - alarm messaging is contact-directory driven (alarmAssociations + channel lists); see Alarm Message Contacts picker */}cfg.sensors.push(tank);});if(cfg.sensors.length>CLIENT_MAX_MONITORS){showToast('A client supports at most '+CLIENT_MAX_MONITORS+' sensors; this configuration has '+cfg.sensors.length,true);return null;}
+let noRelayTarget=0;sensorCards.forEach((card,index)=>{const monitorType=card.querySelector('.monitor-type').value;const type=parseInt(card.querySelector('.sensor-type').value);const pin=parseInt(card.querySelector('.sensor-pin').value);let userNum=parseInt(card.querySelector('.tank-num').value)||0;let name=card.querySelector('.tank-name').value;const contents=card.querySelector('.tank-contents')?.value||'';if(monitorType==='gas'){if(!name)name=`Gas System ${userNum||index+1}`;}else if(monitorType==='rpm'){if(!name)name=`Engine ${userNum||index+1}`;}else{if(!name)name=`Tank ${userNum||index+1}`;}const sensor=sensorKeyFromValue(type);const pulsesPerRev=Math.max(1,Math.min(255,parseInt(card.querySelector('.pulses-per-rev').value)||1));const switchMode=card.querySelector('.switch-mode').value;const alarmSectionVisible=card.querySelector('.alarm-section').classList.contains('visible');const highAlarmEnabled=card.querySelector('.high-alarm-enabled').checked;const lowAlarmEnabled=card.querySelector('.low-alarm-enabled').checked;const highAlarmValue=card.querySelector('.high-alarm').value;const lowAlarmValue=card.querySelector('.low-alarm').value;const tank={id:String.fromCharCode(65+index),monitorType:monitorType,name:name,contents:contents,number:index+1,userNumber:userNum,sensor:sensor,primaryPin:sensor==='current'?0:pin,secondaryPin:-1,loopChannel:sensor==='current'?pin:-1,rpmPin:sensor==='rpm'?pin:-1,hysteresis:sensor==='digital'?0:2.0,daily:true,upload:true,reportThreshold:parseFloat(card.querySelector('.report-threshold')?.value)||0,stuckDetection:card.querySelector('.stuck-detection').checked,calibrationEnabled:card.querySelector('.calibration-enabled').checked};if(sensor==='digital'){tank.digitalSwitchMode=switchMode;}let sUnit='';if(sensor==='current'){const currentLoopType=card.querySelector('.current-loop-type').value;const sensorMountHeight=parseFloat(card.querySelector('.sensor-mount-height').value)||0;const sMin=parseFloat(card.querySelector('.sensor-range-min').value)||0;const sMax=parseFloat(card.querySelector('.sensor-range-max').value)||5;sUnit=card.querySelector('.sensor-range-unit').value||'PSI';tank.currentLoopType=currentLoopType;tank.sensorMountHeight=sensorMountHeight;tank.sensorRangeMin=sMin;tank.sensorRangeMax=sMax;tank.sensorRangeUnit=sUnit;const lpVal=card.querySelector('.loop-power-enabled').value;tank.loopPowerEnabled=lpVal!=='false';tank.loopPowerMode=(lpVal==='pwm')?'pwm':'dac';tank.loopPowerPwmChannel=parseInt(card.querySelector('.loop-power-pwm-channel').value,10)||0;tank.loopPowerWarmup=parseInt(card.querySelector('.loop-power-warmup').value,10)||3000;tank.loopPowerSampleDelay=parseInt(card.querySelector('.loop-power-sample-delay').value,10)||300;tank.sensorMinVoltage=parseFloat(card.querySelector('.sensor-min-voltage').value)||10;}else if(sensor==='analog'){const sensorMountHeight=parseFloat(card.querySelector('.sensor-mount-height').value)||0;const sMin=parseFloat(card.querySelector('.sensor-range-min').value)||0;const sMax=parseFloat(card.querySelector('.sensor-range-max').value)||5;sUnit=card.querySelector('.sensor-range-unit').value||'PSI';tank.sensorMountHeight=sensorMountHeight;tank.sensorRangeMin=sMin;tank.sensorRangeMax=sMax;tank.sensorRangeUnit=sUnit;tank.analogVoltageMin=parseFloat(card.querySelector('.analog-voltage-min').value)||0;tank.analogVoltageMax=parseFloat(card.querySelector('.analog-voltage-max').value)||10;}if(monitorType==='tank'){const fluidSel=card.querySelector('.fluid-type');if(fluidSel){const fluidType=fluidSel.value;tank.fluidType=fluidType;if(fluidType==='custom'){const customSg=parseFloat(card.querySelector('.fluid-sg-custom').value);if(!isNaN(customSg)&&customSg>=0.3&&customSg<=2.0){tank.fluidSpecificGravity=customSg;}}}}if(monitorType==='gas'){tank.measurementUnit=sUnit?sUnit.toLowerCase():'psi';}else if(monitorType==='rpm'){tank.measurementUnit='rpm';}else if(monitorType==='flow'){tank.measurementUnit='gpm';}if(alarmSectionVisible){if(sensor==='digital'){const digitalTriggerState=card.querySelector('.digital-trigger-state').value;tank.digitalTrigger=digitalTriggerState;if(digitalTriggerState==='activated'){tank.highAlarm=1;}else{tank.lowAlarm=0;}tank.alarmsEnabled=true;tank.alarmSms=card.querySelector('.alarm-sms-enabled').checked;}else if(highAlarmEnabled||lowAlarmEnabled){if(highAlarmEnabled&&highAlarmValue!==''){const v=parseFloat(highAlarmValue);if(!isNaN(v))tank.highAlarm=v;}if(lowAlarmEnabled&&lowAlarmValue!==''){const v=parseFloat(lowAlarmValue);if(!isNaN(v))tank.lowAlarm=v;}tank.alarmsEnabled=true;tank.alarmSms=card.querySelector('.alarm-sms-enabled').checked;}else{tank.alarmsEnabled=false;tank.alarmSms=false;}}else{tank.alarmsEnabled=false;tank.alarmSms=false;}if(sensor==='rpm'){tank.pulsesPerRev=pulsesPerRev;}const relaySectionVisible=card.querySelector('.relay-section').classList.contains('visible');if(relaySectionVisible){let relayMask=0;['relay-1','relay-2','relay-3','relay-4'].forEach(cls=>{const cb=card.querySelector('.'+cls);if(cb.checked)relayMask|=parseInt(cb.value);});const relayTarget=card.querySelector('.relay-target').value.trim();const relayTrigger=card.querySelector('.relay-trigger').value;const relayMode=card.querySelector('.relay-mode').value;if(relayTarget){tank.relayTargetClient=relayTarget;tank.relayMask=relayMask;tank.relayTrigger=relayTrigger;tank.relayMode=relayMode;if(relayMode==='momentary'){tank.relayMomentaryDurations=[1,2,3,4].map(n=>Math.max(0,Math.min(65535,Math.trunc(Number(card.querySelector('.relay-duration-'+n).value))||0)));}if(relayMode==='manual_reset'){const maxOn=parseInt(card.querySelector('.relay-max-on').value)||0;if(maxOn>0)tank.relayMaxOnSeconds=Math.min(maxOn,604800);}}else if(!noRelayTarget)noRelayTarget=index+1;}const smsSectionVisible=false;if(smsSectionVisible){/* v2.2.5: legacy per-config SMS numbers removed - alarm messaging is contact-directory driven (alarmAssociations + channel lists); see Alarm Message Contacts picker */}cfg.sensors.push(tank);});if(noRelayTarget){showToast('Sensor #'+noRelayTarget+': its relay control needs a Target Client UID (this client\'s own for its own relays). Fill it in, or press Remove Relay.',true);return null;}if(cfg.sensors.length>CLIENT_MAX_MONITORS){showToast('A client supports at most '+CLIENT_MAX_MONITORS+' sensors; this configuration has '+cfg.sensors.length,true);return null;}
 /* The panel's label, only where its block is shown: figures left in a hidden block are not sent */
 if(hasRs485){const sp=collectSolarPanel();if(sp.error){showToast(sp.error,true);return null;}
   if(sp.panel)cfg.solarPanel=sp.panel;}
@@ -3183,7 +3194,7 @@ Object.assign(cfg.batteryConfig,bat.battery);
 const inputCards=document.querySelectorAll('#inputsContainer .sensor-card');let clearButtonConfigured=false;inputCards.forEach(card=>{const inputAction=card.querySelector('.input-action').value;if(inputAction==='clear_relays'&&!clearButtonConfigured){cfg.clearButtonPin=parseInt(card.querySelector('.input-pin').value)||0;cfg.clearButtonActiveHigh=(card.querySelector('.input-mode').value==='active_high');clearButtonConfigured=true;}});return cfg;}
 /* SUBMIT & DOWNLOAD */
 const retryBtn=document.getElementById('retryConfigBtn');
-async function submitConfig(e){e.preventDefault();try{const clientUid=(els.clientUid&&els.clientUid.value?els.clientUid.value:'').trim();if(!clientUid){showToast('Device UID is required to send config',true);return;}const cfg=collectConfig();if(!cfg)return;const res=await fetch('/api/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({client:clientUid,config:cfg})});const resText=await res.text();if(res.status===200){if(resText&&resText.includes('WARNING')){showToast(resText,'warn',6000);}else{showToast('Configuration saved and queued for device');}retryBtn.style.display='none';if(syncBtn)syncBtn.style.display='inline-block';}else if(res.status===202){showToast(resText||'Config saved locally — Notecard send failed');retryBtn.style.display='inline-block';if(syncBtn)syncBtn.style.display='inline-block';}else{showToast('Error: '+(resText||res.statusText),true);}}catch(err){showToast('Error: '+err.message,true);}}
+async function submitConfig(e){e.preventDefault();try{const clientUid=(els.clientUid&&els.clientUid.value?els.clientUid.value:'').trim();if(!clientUid){showToast('Device UID is required to send config',true);return;}const cfg=collectConfig();if(!cfg)return;const res=await fetch('/api/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({client:clientUid,config:cfg})});const resText=await res.text();if(res.status===200){if(resText&&resText.includes('WARNING')){showToast(resText,'warn',6000);}else{showToast('Configuration saved and queued for device');}retryBtn.style.display='none';if(syncBtn)syncBtn.style.display='inline-block';}else if(res.status===202){showToast(resText||'Config saved locally — Notecard send failed');retryBtn.style.display='inline-block';if(syncBtn)syncBtn.style.display='inline-block';}else{showToast('Error: '+(resText||res.statusText),true);}if(res.status===200||res.status===202){dispatchUid=clientUid;refreshDispatch();}}catch(err){showToast('Error: '+err.message,true);}}
 async function retryConfig(){const clientUid=(els.clientUid&&els.clientUid.value?els.clientUid.value:'').trim();try{const res=await fetch('/api/config/retry',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({client:clientUid||undefined})});const t=await res.text();if(res.ok){showToast(t||'Config dispatched');retryBtn.style.display='none';}else{showToast(t||'Retry failed — check serial monitor',true);}}catch(err){showToast('Error: '+err.message,true);}}
 if(retryBtn)retryBtn.addEventListener('click',retryConfig);
 const syncBtn=document.getElementById('syncRequestBtn');
@@ -3202,6 +3213,9 @@ const psEl=document.getElementById('powerSource');if(psEl)psEl.value=psSel;
 const btEl=document.getElementById('batteryType');if(btEl)btEl.value=btSel;
 const bvEl=document.getElementById('batteryVoltage');if(bvEl)bvEl.value=String(bvSel||12);
 const vmonEl=document.getElementById('voltageMonitor');if(vmonEl)vmonEl.value=vmonSel;
+/* The server fleet's name and the clear button, or none: what another client left here must not be saved with this one */
+if(els.serverFleet)els.serverFleet.value=c.serverFleet||'tankalarm-server';
+document.getElementById('inputsContainer').innerHTML='';inputIdCounter=0;if(c.clearButtonPin>=0){addInput();const card=document.querySelector('#inputsContainer .sensor-card');card.querySelector('.input-pin').value=c.clearButtonPin;card.querySelector('.input-mode').value=c.clearButtonActiveHigh?'active_high':'active_low';}
 /* The panel's label, or empty fields for a config without one (shown or hidden just below) */
 fillSolarPanel(c.solarPanel);
 /* ... and the battery's capacity and model, or empty fields, before the note is worked out */
@@ -3211,7 +3225,9 @@ if(c.vinMonitor){if(c.vinMonitor.pin!==undefined)document.getElementById('vinPin
 /* CLOUD & IMPORT */
 function closeSelectClientModal(){els.selectClientModal.classList.add('hidden');}window.closeSelectClientModal=closeSelectClientModal;
 els.clientList.addEventListener('click',e=>{const it=e.target.closest('.client-item');if(it)window.fetchClientConfig(it.dataset.uid||'');});els.loadFromCloudBtn.addEventListener('click',async()=>{els.selectClientModal.classList.remove('hidden');els.clientList.innerHTML='Loading...';try{const r=await fetch('/api/clients?summary=1');const d=await r.json();const clients=d.cs||[];els.clientList.innerHTML=clients.map(c=>{const uid=c.c||'';const label=c.n||uid;const site=c.s||'';return `<div class="client-item" data-uid="${escapeHtml(uid)}"><strong>${escapeHtml(label)}</strong> (${escapeHtml(uid)})<br>${escapeHtml(site)}</div>`;}).join('');}catch(e){els.clientList.innerHTML='Error loading clients';}});
-window.fetchClientConfig=async(uid)=>{closeSelectClientModal();try{const r=await fetch('/api/client?uid='+encodeURIComponent(uid));if(r.status===404){startCommissioning(uid);return;}if(!r.ok)throw new Error('HTTP '+r.status);const c=await r.json();if(els.clientUid)els.clientUid.value=uid;if(c&&c.config)loadConfig(c.config);else startCommissioning(uid);}catch(e){showToast('Error loading config: '+(e.message||e),true);}};
+/* The line above the form: whether the client has taken the configuration that the server holds for it. The server's word is asked for again each minute while the client has not answered. */let dispatchUid='';let dispatchTimer=null;function showDispatch(uid,d){const box=document.getElementById('configStatus');if(!box)return;dispatchUid=uid;if(dispatchTimer)clearTimeout(dispatchTimer);dispatchTimer=null;const at=e=>new Date(e*1000).toLocaleString(undefined,{month:'short',day:'numeric',hour:'numeric',minute:'2-digit'});const answered=d&&d.answered;let text='';let bad=false;if(!d)text='';else if(d.pending){text='The client has not confirmed this configuration yet'+(d.lastDispatchEpoch>0?' (sent '+at(d.lastDispatchEpoch)+', try '+(d.attempts||1)+' of 5)':'')+'. It looks for messages every 10 minutes on grid power and every hour on solar power.';dispatchTimer=setTimeout(refreshDispatch,60000);}else if(answered&&d.lastAckStatus==='applied')text='The client confirmed this configuration'+(d.lastAckEpoch>0?' on '+at(d.lastAckEpoch):'')+'.';else if(answered){bad=true;text='The client could not apply this configuration'+(d.lastAckEpoch>0?' ('+at(d.lastAckEpoch)+')':'')+'. The Transmission Log has its answer.';}else if(d.lastDispatchEpoch>0){bad=true;text='The client has not confirmed this configuration, and the server does not send it again by itself. Press Save to Device to send it.';}box.textContent=text;box.style.display=text?'block':'none';box.style.background=bad?'#fee2e2':'#e6f2ff';box.style.borderColor=bad?'#fca5a5':'#b3d9ff';box.style.color=bad?'#991b1b':'#0066cc';}
+async function refreshDispatch(){const uid=dispatchUid;const shown=(els.clientUid&&els.clientUid.value?els.clientUid.value:'').trim();if(!uid||shown!==uid){showDispatch('',null);return;}try{const r=await fetch('/api/client?uid='+encodeURIComponent(uid));if(!r.ok)throw new Error('HTTP '+r.status);const c=await r.json();if(dispatchUid===uid)showDispatch(uid,c.dispatch);}catch(e){dispatchTimer=setTimeout(refreshDispatch,60000);}}
+window.fetchClientConfig=async(uid)=>{closeSelectClientModal();showDispatch('',null);try{const r=await fetch('/api/client?uid='+encodeURIComponent(uid));if(r.status===404){startCommissioning(uid);return;}if(!r.ok)throw new Error('HTTP '+r.status);const c=await r.json();if(els.clientUid)els.clientUid.value=uid;if(c&&c.config){loadConfig(c.config);showDispatch(uid,c.dispatch);}else startCommissioning(uid);}catch(e){showToast('Error loading config: '+(e.message||e),true);}};
 function startCommissioning(uid){if(els.clientUid)els.clientUid.value=uid;if(!document.querySelector('#sensorsContainer .sensor-card'))addSensor();showToast('No stored configuration for '+uid+' yet. Fill in this new configuration and send it to commission the client.');}
 const importInput=document.getElementById('importFileInput');const importBtn=document.getElementById('importBtn');if(importBtn&&importInput){importBtn.addEventListener('click',()=>importInput.click());importInput.addEventListener('change',(e)=>{const f=e.target.files[0];if(!f)return;const r=new FileReader();r.onload=(evt)=>{try{loadConfig(JSON.parse(evt.target.result));}catch(err){showToast('Invalid JSON',true);}};r.readAsText(f);});}
 function getQueryParam(name){const params=new URLSearchParams(window.location.search);return params.get(name)||'';}
@@ -3235,54 +3251,65 @@ static const char SERIAL_MONITOR_HTML[] PROGMEM = R"HTML(<!DOCTYPE html><html la
 const pause_state={paused:false};if(pause_els.btn)pause_els.btn.addEventListener('click',togglePauseFlow);if(pause_els.btn)pause_els.btn.addEventListener('mouseenter',()=>{if(pause_state.paused)pause_els.btn.textContent='Resume';});if(pause_els.btn)pause_els.btn.addEventListener('mouseleave',()=>{renderPauseBtn();});await fetch('/api/clients?summary=1').then(r=>r.json()).then(d=>{if(d&&d.srv){pause_state.paused=!!d.srv.ps;renderPauseBtn();}}).catch(e=>console.error('Failed to load pause state',e));
 funct)HTML" R"HTML(ion showPauseToast(message,isError){if(!pause_els.toast)return;const t=pause_els.toast;t.textContent=message;t.style.background=isError?'#dc2626':'#0284c7';t.classList.add('show');setTimeout(()=>t.classList.remove('show'),2500);}
 funct)HTML" R"HTML(ion renderPauseBtn(){const btn=pause_els.btn;if(!btn)return;if(pause_state.paused){btn.classList.add('paused');btn.style.display='';btn.textContent='Unpause';btn.title='Resume data flow';}else{btn.classList.remove('paused');btn.style.display='none';}}
-async funct)HTML" R"HTML(ion togglePauseFlow(){const targetPaused=!pause_state.paused;try{const res=await fetch('/api/pause',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({paused:targetPaused})});if(!res.ok){const text=await res.text();throw new Error(text||'Pause toggle failed');}const data=await res.json();pause_state.paused=!!data.paused;renderPauseBtn();showPauseToast(pause_state.paused?'Paused for maintenance':'Resumed');}catch(err){showPauseToast(err.message||'Pause toggle failed',true);}}(async ()=>{function escapeHtml(str){if(!str)return'';const s=str;return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#039;');}const state ={siteFilter:'all',clients:[],clientsByUid:new Map(),clientsBySite:new Map()};
+async funct)HTML" R"HTML(ion togglePauseFlow(){const targetPaused=!pause_state.paused;try{const res=await fetch('/api/pause',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({paused:targetPaused})});if(!res.ok){const text=await res.text();throw new Error(text||'Pause toggle failed');}const data=await res.json();pause_state.paused=!!data.paused;renderPauseBtn();showPauseToast(pause_state.paused?'Paused for maintenance':'Resumed');}catch(err){showPauseToast(err.message||'Pause toggle failed',true);}}(async ()=>{function escapeHtml(str){if(!str)return'';const s=str;return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#039;');}const state ={siteFilter:'all',lastLog:0,clearedAt:0,clients:[],clientsByUid:new Map(),clientsBySite:new Map()};
 const clientPanels = new Map();const els ={serverLogs:document.getElementById('serverLogs'),refreshServerBtn:document.getElementById('refreshServerBtn'),clearServerBtn:document.getElementById('clearServerBtn'),siteSelect:document.getElementById('siteSelect'),clientSelect:document.getElementById('clientSelect'),pinClientBtn:document.getElementById('pinClientBtn'),pinSiteBtn:document.getElementById('pinSiteBtn'),clearClientBtn:document.getElementById('clearClientBtn'),clientPanels:document.getElementById('clientPanels'),toast:document.getElementById('toast')};
-let serverRefreshTimer = null;funct)HTML" R"HTML(ion showToast(message,isError){if(els.toast)els.toast.textContent= message;if(els.toast)els.toast.style.background = isError ? '#dc2626':'#0284c7';if(els.toast)els.toast.classList.add('show');setTimeout(()=>{if(els.toast)els.toast.classList.remove('show')},2500);}
-funct)HTML" R"HTML(ion formatTime(epoch){if(!epoch)return '--';const date = new Date(epoch * 1000);return date.toLocaleTimeString(undefined,{hour:'2-digit',minute:'2-digit',second:'2-digit'});}
+let serverRefreshTimer = null;funct)HTML" R"HTML(ion showToast(message,isError){const toast=els.toast;if(!toast)return;toast.textContent=message;toast.style.background=isError?'#dc2626':'#0284c7';toast.classList.add('show');clearTimeout(toast._t);toast._t=setTimeout(()=>toast.classList.remove('show'),Math.max(2500,String(message).split(/\s+/).length*300));}
+funct)HTML" R"HTML(ion formatTime(epoch){if(!epoch)return '--';const date = new Date(epoch * 1000);const time = date.toLocaleTimeString(undefined,{hour:'2-digit',minute:'2-digit',second:'2-digit'});if(date.toDateString()=== new Date().toDateString())return time;return `${date.toLocaleDateString(undefined,{month:'short',day:'numeric'})} ${time}`;}
 funct)HTML" R"HTML(ion formatRelative(epoch){if(!epoch)return '';const diff = Math.max(0,(Date.now()/ 1000)- epoch);if(diff < 60)return `${Math.floor(diff)}s ago`;if(diff < 3600)return `${Math.floor(diff / 60)}m ago`;if(diff < 86400)return `${Math.floor(diff / 3600)}h ago`;return `${Math.floor(diff / 86400)}d ago`;}
-funct)HTML" R"HTML(ion renderLogs(container,logs){if(!logs || logs.length === 0){container.innerHTML = '<div class="empty-state">No logs available</div>';return;}container.innerHTML = '';logs.forEach(entry =>{const div = document.createElement('div');div.className = 'log-entry';const time = document.createElement('span');time.className = 'log-time';time.textContent = formatTime(entry.timestamp);const meta = document.createElement('span');meta.className = 'log-meta';const level =(entry.level || 'info').toUpperCase();const source = entry.source ? ` - ${entry.source}`:'';meta.textContent = `[${level}${source}]`;const msg = document.createElement('span');msg.className = 'log-message';msg.textContent = entry.message;div.appendChild(time);div.appendChild(meta);div.appendChild(msg);container.appendChild(div);});container.scrollTop = container.scrollHeight;}
-async funct)HTML" R"HTML(ion refreshServerLogs(){try{const res = await fetch('/api/serial-logs?source=server');if(!res.ok)throw new Error('Failed to fetch server logs');const data = await res.json();renderLogs(els.serverLogs,data.logs || []);}catch(err){console.error('Server logs error:',err);}}
+funct)HTML" R"HTML(ion renderLogs(container,logs,emptyText){const shown = JSON.stringify([logs,emptyText]);if(container.shownLogs === shown)return;container.shownLogs = shown;const atEnd = container.scrollHeight - container.scrollTop - container.clientHeight < 30;const top = container.scrollTop;if(!logs || logs.length === 0){showEmpty(container,emptyText || 'No logs available',true);return;}container.innerHTML = '';logs.forEach(entry =>{const div = document.createElement('div');div.className = 'log-entry';const time = document.createElement('span');time.className = 'log-time';time.textContent = formatTime(entry.timestamp);const meta = document.createElement('span');meta.className = 'log-meta';const level =(entry.level || 'info').toUpperCase();const source = entry.source ? ` - ${entry.source}`:'';meta.textContent = `[${level}${source}]`;const msg = document.createElement('span');msg.className = 'log-message';msg.textContent = entry.message;div.appendChild(time);div.appendChild(meta);div.appendChild(msg);container.appendChild(div);});container.scrollTop = atEnd ? container.scrollHeight:top;}
+funct)HTML" R"HTML(ion showEmpty(container,text,drawn){if(!drawn)container.shownLogs = '';container.innerHTML = '';const div = document.createElement('div');div.className = 'empty-state';div.textContent = text;container.appendChild(div);}
+async funct)HTML" R"HTML(ion refreshServerLogs(){try{const res = await fetch('/api/serial-logs?source=server&max=60');if(!res.ok)throw new Error('Failed to fetch server logs');const data = await res.json();const logs = data.logs || [];state.lastLog = logs.reduce((latest,entry)=> Math.max(latest,entry.timestamp || 0),0);const kept = state.clearedAt ? logs.filter(entry =>(entry.timestamp || 0)> state.clearedAt):logs;renderLogs(els.serverLogs,kept,state.clearedAt ? 'Display cleared. New messages appear here.':'');}catch(err){console.error('Server logs error:',err);if(!els.serverLogs.querySelector('.log-entry'))showEmpty(els.serverLogs,'The log could not be loaded. The page tries again every 5 seconds.');}}
 funct)HTML" R"HTML(ion ensureClientPanelPlaceholder(){if(clientPanels.size === 0){els.clientPanels.innerHTML = '<div class="empty-state">Pin one or more clients to view their serial output alongside the server.</div>';}}
 funct)HTML" R"HTML(ion clearClientPanelPlaceholder(){if(clientPanels.size === 0){els.clientPanels.innerHTML = '';}}
 funct)HTML" R"HTML(ion setClients(list){state.clients = list;state.clientsByUid = new Map(list.map(c => [c.uid,c]));state.clientsBySite = new Map();list.forEach(c =>{const site = c.site || 'Unassigned';if(!state.clientsBySite.has(site)){state.clientsBySite.set(site,[]);}state.clientsBySite.get(site).push(c);});}
 funct)HTML" R"HTML(ion renderSiteOptions(){const current = state.siteFilter;const sites = Array.from(state.clientsBySite.keys()).sort((a,b)=> a.localeCompare(b));els.siteSelect.innerHTML = '';const allOption = document.createElement('option');allOption.value = 'all';allOption.textContent = 'All sites';els.siteSelect.appendChild(allOption);sites.forEach(site =>{const opt = document.createElement('option');opt.value = site;opt.textContent = site;els.siteSelect.appendChild(opt);});if(current !== 'all' && sites.includes(current)){els.siteSelect.value = current;}else{state.siteFilter = 'all';els.siteSelect.value = 'all';}updateSiteButtons();}
-funct)HTML" R"HTML(ion renderClientOptions(){const previous = els.clientSelect.value;const candidates = state.siteFilter === 'all' ? state.clients:(state.clientsBySite.get(state.siteFilter)|| []);els.clientSelect.innerHTML = '';const placeholder = document.createElement('option');placeholder.value = '';placeholder.textContent = '-- Select a client --';els.clientSelect.appendChild(placeholder);candidates.forEach(c =>{const opt = document.createElement('option');opt.value = c.uid;const label = c.label ? `${c.label}(${c.uid})`:c.uid;opt.textContent = `${c.site || 'Unassigned'} - ${label}`;els.clientSelect.appendChild(opt);});if(previous && candidates.some(c => c.uid === previous)){els.clientSelect.value = previous;els.pinClientBtn.disabled = false;}else{els.clientSelect.value = '';els.pinClientBtn.disabled = true;}}
+funct)HTML" R"HTML(ion renderClientOptions(){const previous = els.clientSelect.value;const candidates = state.siteFilter === 'all' ? state.clients:(state.clientsBySite.get(state.siteFilter)|| []);els.clientSelect.innerHTML = '';const placeholder = document.createElement('option');placeholder.value = '';placeholder.textContent = '-- Select a client --';els.clientSelect.appendChild(placeholder);candidates.forEach(c =>{const opt = document.createElement('option');opt.value = c.uid;const label = c.label ? `${c.label} (${c.uid})`:c.uid;opt.textContent = `${c.site || 'Unassigned'} - ${label}`;els.clientSelect.appendChild(opt);});if(previous && candidates.some(c => c.uid === previous)){els.clientSelect.value = previous;els.pinClientBtn.disabled = false;}else{els.clientSelect.value = '';els.pinClientBtn.disabled = true;}}
 funct)HTML" R"HTML(ion getClientInfo(uid){return state.clientsByUid.get(uid);}
 funct)HTML" R"HTML(ion updatePanelHeader(uid){const info = getClientInfo(uid);const panelState = clientPanels.get(uid);if(!info || !panelState){return;}panelState.title.textContent = info.site || 'Unknown Site';panelState.subtitle.textContent = info.label || uid;panelState.meta.textContent = info.uid || uid;}
 funct)HTML" R"HTML(ion updateSiteButtons(){if(state.siteFilter === 'all'){els.pinSiteBtn.disabled = true;return;}const count = state.clientsBySite.get(state.siteFilter)?.length || 0;els.pinSiteBtn.disabled = count === 0;}
 funct)HTML" R"HTML(ion pinClient(uid){if(!uid){showToast('Select a client first',true);return;}if(clientPanels.has(uid)){showToast('Client already pinned');refreshClientLogs(uid);return;}createClientPanel(uid);}
 async funct)HTML" R"HTML(ion pinSiteClients(){if(state.siteFilter === 'all'){showToast('Select a specific site first',true);return;}const clients = state.clientsBySite.get(state.siteFilter)|| [];if(!clients.length){showToast('No clients found for that site',true);return;}els.pinSiteBtn.disabled = true;for(const c of clients){if(!clientPanels.has(c.uid)){createClientPanel(c.uid);await new Promise(r => setTimeout(r,500));}}els.pinSiteBtn.disabled = false;}
 funct)HTML" R"HTML(ion clearClientPanels(){clientPanels.forEach(panel => panel.root.remove());clientPanels.clear();ensureClientPanelPlaceholder();}
-funct)HTML" R"HTML(ion createClientPanel(uid){const info = getClientInfo(uid);if(!info){showToast('Client metadata not available yet',true);return;}if(clientPanels.size === 0){clearClientPanelPlaceholder();}const panel = document.createElement('div');panel.className = 'client-panel';panel.dataset.client = uid;panel.innerHTML = ` <div class="panel-head"><div><div class="panel-title">${escapeHtml(info.site || 'Unknown Site')}</div><div class="panel-subtitle">${escapeHtml(info.label || uid)}</div><div class="panel-meta">${escapeHtml(uid)}</div></div><div class="panel-actions"><button class="secondary" data-action="refresh">Refresh</button><button data-action="request">Request Logs</button><button class="ghost" data-action="close" title="Remove panel">&times;</button></div></div><div class="chip-row"><span class="chip" data-role="lastLog">Last log:--</span><span class="chip" data-role="lastAck">Ack:--</span><span class="chip" data-role="status">Status:idle</span></div><div class="log-container slim"><div class="empty-state">No logs yet</div></div> `;els.clientPanels.appendChild(panel);const panelState ={root:panel,logs:panel.querySelector('.log-container'),title:panel.querySelector('.panel-title'),subtitle:panel.querySelector('.panel-subtitle'),meta:panel.querySelector('.panel-meta'),requestBtn:panel.querySelector('[data-action="request"]'),refreshBtn:panel.querySelector('[data-action="refresh"]'),chips:{lastLog:panel.querySelector('[data-role="lastLog"]'),lastAck:panel.querySelector('[data-role="lastAck"]'),status:panel.querySelector('[data-role="status"]')}};panelState.refreshBtn.addEventListener('click',()=> refreshClientLogs(uid));panelState.requestBtn.addEventListener('click',()=> requestClientLogs(uid,panelState));panel.querySelector('[data-action="close"]').addEventListener('click',()=> removeClientPanel(uid));clientPanels.set(uid,panelState);refreshClientLogs(uid);}
+funct)HTML" R"HTML(ion createClientPanel(uid){const info = getClientInfo(uid);if(!info){showToast('Client metadata not available yet',true);return;}if(clientPanels.size === 0){clearClientPanelPlaceholder();}const panel = document.createElement('div');panel.className = 'client-panel';panel.dataset.client = uid;panel.innerHTML = ` <div class="panel-head"><div><div class="panel-title">${escapeHtml(info.site || 'Unknown Site')}</div><div class="panel-subtitle">${escapeHtml(info.label || uid)}</div><div class="panel-meta">${escapeHtml(uid)}</div></div><div class="panel-actions"><button class="secondary" data-action="refresh">Refresh</button><button data-action="request">Request Logs</button><button class="ghost" data-action="close" title="Remove panel">&times;</button></div></div><div class="chip-row"><span class="chip" data-role="lastLog">Last log: --</span><span class="chip" data-role="lastAck">Ack: --</span><span class="chip" data-role="status">Status: idle</span></div><div class="log-container slim"><div class="empty-state">No logs yet</div></div> `;els.clientPanels.appendChild(panel);const panelState ={root:panel,logs:panel.querySelector('.log-container'),title:panel.querySelector('.panel-title'),subtitle:panel.querySelector('.panel-subtitle'),meta:panel.querySelector('.panel-meta'),requestBtn:panel.querySelector('[data-action="request"]'),refreshBtn:panel.querySelector('[data-action="refresh"]'),chips:{lastLog:panel.querySelector('[data-role="lastLog"]'),lastAck:panel.querySelector('[data-role="lastAck"]'),status:panel.querySelector('[data-role="status"]')}};panelState.refreshBtn.addEventListener('click',()=> refreshClientLogs(uid));panelState.requestBtn.addEventListener('click',()=> requestClientLogs(uid,panelState));panel.querySelector('[data-action="close"]').addEventListener('click',()=> removeClientPanel(uid));clientPanels.set(uid,panelState);refreshClientLogs(uid);}
 funct)HTML" R"HTML(ion removeClientPanel(uid){const panelState = clientPanels.get(uid);if(!panelState){return;}panelState.root.remove();clientPanels.delete(uid);ensureClientPanelPlaceholder();}
-funct)HTML" R"HTML(ion updatePanelMeta(panelState,meta ={}){const lastLog = meta.lastLogEpoch || meta.lastLog;const lastAck = meta.lastAckEpoch;const ackStatus = meta.lastAckStatus || 'n/a';panelState.chips.lastLog.textContent = lastLog ? `Last log:${formatTime(lastLog)}(${formatRelative(lastLog)})`:'Last log:--';panelState.chips.lastAck.textContent = lastAck ? `Ack:${formatTime(lastAck)}(${ackStatus})`:'Ack:--';panelState.chips.status.textContent = meta.awaitingLogs ? 'Status:awaiting client response':'Status:ready';}
-async funct)HTML" R"HTML(ion refreshClientLogs(clientUid){const panelState = clientPanels.get(clientUid);if(!panelState){return;}panelState.refreshBtn.disabled = true;panelState.chips.status.textContent = 'Status:refreshing...';try{const res = await fetch(`/api/serial-logs?source=client&client=${encodeURIComponent(clientUid)}`);if(!res.ok)throw new Error('Failed to fetch client logs');const data = await res.json();renderLogs(panelState.logs,data.logs || []);updatePanelMeta(panelState,data.meta ||{});}catch(err){console.error('Client logs error:',err);panelState.logs.innerHTML = '<div class="empty-state">Error loading client logs</div>';panelState.chips.status.textContent = 'Status:error fetching logs';}finally{panelState.refreshBtn.disabled = false;}}
-async funct)HTML" R"HTML(ion requestClientLogs(clientUid,panelState){if(!clientUid){showToast('Select a client first',true);return;}if(panelState){panelState.requestBtn.disabled = true;panelState.chips.status.textContent = 'Status:requesting logs...';}try{const res = await fetch('/api/serial-request',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({client:clientUid})});if(!res.ok){const text = await res.text();throw new Error(text || 'Request failed');}showToast(`Log request sent to ${clientUid}`);if(panelState){panelState.chips.status.textContent = 'Status:awaiting client response';setTimeout(()=> refreshClientLogs(clientUid),3500);}}catch(err){console.error('Client request error:',err);showToast(err.message || 'Request failed',true);if(panelState){panelState.chips.status.textContent = 'Status:request failed';}}finally{if(panelState){setTimeout(()=>{panelState.requestBtn.disabled = false;},4000);}}}
-async funct)HTML" R"HTML(ion loadClients(){try{const res = await fetch('/api/clients?summary=1');if(!res.ok)throw new Error('Failed to fetch clients');const data = await res.json();const rawClients = data.cs || [];const unique = new Map();rawClients.forEach(c =>{if(c.c){unique.set(c.c,{uid:c.c,site:c.s || 'Unassigned',label:c.n || c.c});}});setClients(Array.from(unique.values()));renderSiteOptions();renderClientOptions();clientPanels.forEach((_,uid)=> updatePanelHeader(uid));}catch(err){console.error('Failed to load clients:',err);}}if(els.refreshServerBtn)els.refreshServerBtn.addEventListener('click',refreshServerLogs);if(els.clearServerBtn)els.clearServerBtn.addEventListener('click',()=>{els.serverLogs.innerHTML = '<div class="empty-state">Logs cleared</div>';});if(els.siteSelect)els.siteSelect.addEventListener('change',()=>{state.siteFilter = els.siteSelect.value;renderClientOptions();updateSiteButtons();});if(els.clientSelect)els.clientSelect.addEventListener('change',()=>{els.pinClientBtn.disabled = !els.clientSelect.value;});if(els.pinClientBtn)els.pinClientBtn.addEventListener('click',()=> pinClient(els.clientSelect.value));if(els.pinSiteBtn)els.pinSiteBtn.addEventListener('click',pinSiteClients);if(els.clearClientBtn)els.clearClientBtn.addEventListener('click',clearClientPanels);serverRefreshTimer = setInterval(refreshServerLogs,5000);await refreshServerLogs();ensureClientPanelPlaceholder();await loadClients();})();})();
+funct)HTML" R"HTML(ion updatePanelMeta(panelState,meta ={}){const lastLog = meta.lastLogEpoch || meta.lastLog;const lastAck = meta.lastAckEpoch;const ackStatus = meta.lastAckStatus || 'n/a';panelState.chips.lastLog.textContent = lastLog ? `Last log: ${formatTime(lastLog)} (${formatRelative(lastLog)})`:'Last log: --';panelState.chips.lastAck.textContent = lastAck ? `Ack: ${formatTime(lastAck)} (${ackStatus})`:'Ack: --';panelState.waiting = !!meta.awaitingLogs;panelState.chips.status.textContent = meta.awaitingLogs ? 'Status: awaiting client response':'Status: ready';}
+async funct)HTML" R"HTML(ion refreshClientLogs(clientUid){const panelState = clientPanels.get(clientUid);if(!panelState){return;}panelState.refreshBtn.disabled = true;panelState.chips.status.textContent = 'Status: refreshing...';try{const res = await fetch(`/api/serial-logs?source=client&client=${encodeURIComponent(clientUid)}`);if(!res.ok)throw new Error('Failed to fetch client logs');const data = await res.json();renderLogs(panelState.logs,data.logs || []);updatePanelMeta(panelState,data.meta ||{});}catch(err){console.error('Client logs error:',err);showEmpty(panelState.logs,'Error loading client logs');panelState.chips.status.textContent = 'Status: error fetching logs';}finally{panelState.refreshBtn.disabled = false;}}
+async funct)HTML" R"HTML(ion requestClientLogs(clientUid,panelState){if(!clientUid){showToast('Select a client first',true);return;}if(panelState){panelState.requestBtn.disabled = true;panelState.chips.status.textContent = 'Status: requesting logs...';}try{const res = await fetch('/api/serial-request',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({client:clientUid})});if(!res.ok){const text = await res.text();throw new Error(text || 'Request failed');}showToast(`Log request sent to ${clientUid}`);if(panelState){panelState.waiting = true;panelState.chips.status.textContent = 'Status: awaiting client response';setTimeout(()=> refreshClientLogs(clientUid),3500);}}catch(err){console.error('Client request error:',err);showToast(err.message || 'Request failed',true);if(panelState){panelState.chips.status.textContent = 'Status: request failed';}}finally{if(panelState){setTimeout(()=>{panelState.requestBtn.disabled = false;},4000);}}}
+async funct)HTML" R"HTML(ion loadClients(){try{const res = await fetch('/api/clients?summary=1');if(!res.ok)throw new Error('Failed to fetch clients');const data = await res.json();const rawClients = data.cs || [];const unique = new Map();rawClients.forEach(c =>{if(c.c){unique.set(c.c,{uid:c.c,site:c.s || 'Unassigned',label:c.n || c.c});}});setClients(Array.from(unique.values()));renderSiteOptions();renderClientOptions();clientPanels.forEach((_,uid)=> updatePanelHeader(uid));}catch(err){console.error('Failed to load clients:',err);}}if(els.refreshServerBtn)els.refreshServerBtn.addEventListener('click',refreshServerLogs);if(els.clearServerBtn)els.clearServerBtn.addEventListener('click',()=>{state.clearedAt = state.lastLog;refreshServerLogs();});if(els.siteSelect)els.siteSelect.addEventListener('change',()=>{state.siteFilter = els.siteSelect.value;renderClientOptions();updateSiteButtons();});if(els.clientSelect)els.clientSelect.addEventListener('change',()=>{els.pinClientBtn.disabled = !els.clientSelect.value;});if(els.pinClientBtn)els.pinClientBtn.addEventListener('click',()=> pinClient(els.clientSelect.value));if(els.pinSiteBtn)els.pinSiteBtn.addEventListener('click',pinSiteClients);if(els.clearClientBtn)els.clearClientBtn.addEventListener('click',clearClientPanels);serverRefreshTimer = setInterval(refreshServerLogs,5000);setInterval(()=> clientPanels.forEach((panelState,uid)=>{if(panelState.waiting)refreshClientLogs(uid);}),30000);await refreshServerLogs();ensureClientPanelPlaceholder();await loadClients();})();})();
 </script></body></html>)HTML";
 
-static const char CALIBRATION_HTML[] PROGMEM = R"HTML(<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Calibration - TankAlarm</title><link rel="stylesheet" href="/style.css"></head><body data-theme="light"><header><div class="bar"><div class="brand">TankAlarm</div><div class="header-actions"><button class="pause-btn" id="pauseBtn" aria-label="Resume data flow" style="display:none">Unpause</button><a class="pill secondary" href="/">Dashboard</a><a class="pill" href="/client-console">Client Console</a><a class="pill secondary" href="/historical">History</a><a class="pill secondary" href="/contacts">Contacts</a><a class="pill secondary" href="/server-settings">Server Settings</a><button class="pill secondary" onclick="fetch('/api/logout',{method:'POST'}).finally(()=>{localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login'})">Logout</button></div></div></header><main><div class="card"><h2>Add Calibration Reading</h2><p style="color: var(--muted); margin-bottom: 16px;"> Enter a manually verified sensor reading. For best results, take readings at different levels (e.g., 25%, 50%, 75%, full). Works with sensor levels, gas pressure gauges, or other 4-20mA sensors. </p><form id="calibrationForm"><div class="form-grid"><label class="field"><span>Select Sensor</span><select id="sensorSelect" required><option value="">-- Select a sensor --</option></select></label><label class="field"><span>Verified Level</span><div id="levelInputContainer"><div id="levelInputTank" class="level-input-group"><input type="number" id="levelFeet" min="0" max="100" placeholder="Feet"><span>'</span><input type="number" id="levelInches" min="0" max="11.9" step="0.1" placeholder="Inches"><span>"</span></div><div id="levelInputGeneric" style="display:none;"><div style="display:flex;gap:8px;align-items:center;"><input type="number" id="levelValue" step="0.01" placeholder="Value"><span id="levelUnitLabel">PSI</span></div></div></div></label><labe)HTML" R"HTML(l class="field"><span>Reading Timestamp</span><input type="datetime-local" id="readingTimestamp"></label></div><label class="field" style="margin-top: 12px;"><span>Notes (optional)</span><textarea id="notes" rows="2" maxlength="99" placeholder="e.g., Measured with stick gauge at front of tank"></textarea></label><div style="margin-top: 16px;"><button type="submit">Submit Calibration Reading</button><button type="button" class="secondary" onclick="document.getElementById('calibrationForm').reset();">Clear Form</button></div></form><div class="info-box"><strong>How it works:</strong> Each calibration reading pairs a verified measurement (from a stick gauge, reference gauge, or other method) with the raw 4-20mA sensor reading from telemetry. With at least 2 data points at different levels, the system calculates a linear regression to determine the actual relationship between sensor output and measured value. This learned calibration replaces the theoretical range-based calculation. <br><br><strong>Temperature Compensation:</strong> When 5+ calibration readings with temperature data are collected across a 10°F+ temperature range, the system automatically learns a temperature coefficient. This allows predictions to account for thermal expansion/contraction effects on readings. The status will show "Calibrated+Temp" when temperature compensation is active. </div></div><div class="card"><h2>Calibration Status</h2><div id="calibrationStats" class="stats-row"><div class="stat-item"><span>Total Sensors</span><strong id="statTotalTanks">0</strong></div><div class="stat-item"><span>Calibrated</span><strong id="statCalibrated">0</strong></div><div class="stat-item"><span>Learning (1 point)</span><strong id="statLearning">0</strong></div><div class="stat-item"><span>Uncalibrated</span><strong id="statUncalibrated">0</strong></div></div><table><thead><tr><th>Sensor</th><th>Site</th><th>Status</th><th>Data Points</th><th>R2 Fit</th><th>Learned Slope</th><th>Temp Coef</th><th>Drift from Original</th><th>Last Calibration</th><th>Actions</th></tr></thead><tbody id="calibrationTableBody"></tbody></table></div><div class="card"><h2>Calibration Log</h2><div class="form-grid" style="margin-bottom: 12px;"><label class="field"><span>Filter by Sensor</span><select id="logSensorFilter"><option value="">All Sensors</option></select></label></div><table><thead><tr><th>Timestamp</th><th>Sensor</th><th>Sensor (mA)</th><th)HTML" R"HTML(>Verified Value</th><th>Temp °F</th><th>Notes</th></tr></thead><tbody id="logTableBody"></tbody></table></div><div class="card"><h2>Drift Analysis</h2><p style="color: var(--muted); margin-bottom: 16px;"> Shows how sensor accuracy has changed over time. High drift may indicate sensor degradation, tank modifications, or environmental factors. </p><div id="driftAnalysis"><p style="color: var(--muted);">Select a sensor with calibration data to view drift analysis.</p></div></div></main><div id="toast"></div><script>(async () => {const token=localStorage.getItem('tankalarm_token');const _s=localStorage.getItem('tankalarm_session');if(!token||!_s){window.location.href='/login?redirect='+encodeURIComponent(window.location.pathname);return;}const _F=window.fetch;window.fetch=function(u,o){if(!o)o={};if(!o.headers)o.headers={};if(o.headers instanceof Headers)o.headers.set('X-Session',_s);else o.headers['X-Session']=_s;return _F.call(window,u,o).then(function(r){if(r.status===401){localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login?reason=expired';}return r;});};async function _ckSess(){const sid=localStorage.getItem('tankalarm_session');if(!sid){window.location.href='/login?reason=expired';return;}try{const r=await fetch('/api/session/check');const d=await r.json();if(!d.valid){localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login?reason=expired';}}catch(e){}}document.addEventListener('visibilitychange',()=>{if(!document.hidden)_ckSess();});setInterval(_ckSess,30000);/* PAUSE LOGIC */const pause_els={btn:document.getElementById('pauseBtn'),toast:document.getElementById('toast')};
+static const char CALIBRATION_HTML[] PROGMEM = R"HTML(<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Calibration - TankAlarm</title><link rel="stylesheet" href="/style.css"></head><body data-theme="light"><header><div class="bar"><div class="brand">TankAlarm</div><div class="header-actions"><button class="pause-btn" id="pauseBtn" aria-label="Resume data flow" style="display:none">Unpause</button><a class="pill secondary" href="/">Dashboard</a><a class="pill" href="/client-console">Client Console</a><a class="pill secondary" href="/historical">History</a><a class="pill secondary" href="/contacts">Contacts</a><a class="pill secondary" href="/server-settings">Server Settings</a><button class="pill secondary" onclick="fetch('/api/logout',{method:'POST'}).finally(()=>{localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login'})">Logout</button></div></div></header><main><div class="card"><h2>Add Calibration Reading</h2><p style="color: var(--muted); margin-bottom: 16px;"> Enter a manually verified sensor reading. For best results, take readings at different levels (e.g., 25%, 50%, 75%, full). Works with sensor levels, gas pressure gauges, or other 4-20mA sensors. </p><form id="calibrationForm"><div class="form-grid"><label class="field"><span>Select Sensor</span><select id="sensorSelect" required><option value="">-- Select a sensor --</option></select><small id="sensorReadingNote" style="color:var(--muted);"></small></label><label class="field"><span>Verified Level</span><div id="levelInputContainer"><div id="levelInputTank" class="level-input-group"><input type="number" id="levelFeet" min="0" max="100" placeholder="Feet"><span>'</span><input type="number" id="levelInches" min="0" max="11.9" step="0.1" placeholder="Inches"><span>"</span></div><div id="levelInputGeneric" style="display:none;"><div style="display:flex;gap:8px;align-items:center;"><input type="number" id="levelValue" step="0.01" placeholder="Value"><span id="levelUnitLabel">PSI</span></div></div></div></label><labe)HTML" R"HTML(l class="field"><span>Reading Timestamp</span><input type="datetime-local" id="readingTimestamp"></label></div><label class="field" style="margin-top: 12px;"><span>Notes (optional)</span><textarea id="notes" rows="2" maxlength="99" placeholder="e.g., Measured with stick gauge at front of tank"></textarea></label><div style="margin-top: 16px;"><button type="submit">Submit Calibration Reading</button><button type="button" class="secondary" onclick="document.getElementById('calibrationForm').reset();">Clear Form</button></div></form><div class="info-box"><strong>How it works:</strong> Each calibration reading pairs a verified measurement (from a stick gauge, reference gauge, or other method) with the raw 4-20mA sensor reading from telemetry. With at least 2 data points at different levels, the system calculates a linear regression to determine the actual relationship between sensor output and measured value. This learned calibration replaces the theoretical range-based calculation. <br><br><strong>Temperature Compensation:</strong> When 5+ calibration readings with temperature data are collected across a 10°F+ temperature range, the system automatically learns a temperature coefficient. This allows predictions to account for thermal expansion/contraction effects on readings. The status will show "Calibrated+Temp" when temperature compensation is active. </div></div><div class="card"><h2>Calibration Status</h2><div id="calibrationStats" class="stats-row"><div class="stat-item"><span>Total Sensors</span><strong id="statTotalTanks">0</strong></div><div class="stat-item"><span>Calibrated</span><strong id="statCalibrated">0</strong></div><div class="stat-item"><span>Learning (1 point)</span><strong id="statLearning">0</strong></div><div class="stat-item"><span>Uncalibrated</span><strong id="statUncalibrated">0</strong></div></div><table><thead><tr><th>Sensor</th><th>Site</th><th>Status</th><th>Data Points</th><th>R2 Fit</th><th>Learned Slope</th><th>Temp Coef</th><th>Drift from Original</th><th>Last Calibration</th><th>Actions</th></tr></thead><tbody id="calibrationTableBody"></tbody></table></div><div class="card"><h2>Calibration Log</h2><div class="form-grid" style="margin-bottom: 12px;"><label class="field"><span>Filter by Sensor</span><select id="logSensorFilter"><option value="">All Sensors</option></select></label></div><table><thead><tr><th>Timestamp</th><th>Sensor</th><th>Sensor (mA)</th><th)HTML" R"HTML(>Verified Value</th><th>Temp °F</th><th>Notes</th></tr></thead><tbody id="logTableBody"></tbody></table></div><div class="card"><h2>Drift Analysis</h2><p style="color: var(--muted); margin-bottom: 16px;"> How far each learned line is from the one that the sensor's range and fluid give. A large difference means a wrong range or fluid, a poor measurement, or a sensor that has changed. </p><div id="driftAnalysis"></div></div></main><div id="toast"></div><script>(async () => {const token=localStorage.getItem('tankalarm_token');const _s=localStorage.getItem('tankalarm_session');if(!token||!_s){window.location.href='/login?redirect='+encodeURIComponent(window.location.pathname);return;}const _F=window.fetch;window.fetch=function(u,o){if(!o)o={};if(!o.headers)o.headers={};if(o.headers instanceof Headers)o.headers.set('X-Session',_s);else o.headers['X-Session']=_s;return _F.call(window,u,o).then(function(r){if(r.status===401){localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login?reason=expired';}return r;});};async function _ckSess(){const sid=localStorage.getItem('tankalarm_session');if(!sid){window.location.href='/login?reason=expired';return;}try{const r=await fetch('/api/session/check');const d=await r.json();if(!d.valid){localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login?reason=expired';}}catch(e){}}document.addEventListener('visibilitychange',()=>{if(!document.hidden)_ckSess();});setInterval(_ckSess,30000);/* PAUSE LOGIC */const pause_els={btn:document.getElementById('pauseBtn'),toast:document.getElementById('toast')};
 const pause_state={paused:false};if(pause_els.btn)pause_els.btn.addEventListener('click',togglePauseFlow);if(pause_els.btn)pause_els.btn.addEventListener('mouseenter',()=>{if(pause_state.paused)pause_els.btn.textContent='Resume';});if(pause_els.btn)pause_els.btn.addEventListener('mouseleave',()=>{renderPauseBtn();});await fetch('/api/clients?summary=1').then(r=>r.json()).then(d=>{if(d&&d.srv){pause_state.paused=!!d.srv.ps;renderPauseBtn();}}).catch(e=>console.error('Failed to load pause state',e));
 funct)HTML" R"HTML(ion showPauseToast(message,isError){if(!pause_els.toast)return;const t=pause_els.toast;t.textContent=message;t.style.background=isError?'#dc2626':'#0284c7';t.classList.add('show');setTimeout(()=>t.classList.remove('show'),2500);}
 funct)HTML" R"HTML(ion renderPauseBtn(){const btn=pause_els.btn;if(!btn)return;if(pause_state.paused){btn.classList.add('paused');btn.style.display='';btn.textContent='Unpause';btn.title='Resume data flow';}else{btn.classList.remove('paused');btn.style.display='none';}}
 async funct)HTML" R"HTML(ion togglePauseFlow(){const targetPaused=!pause_state.paused;try{const res=await fetch('/api/pause',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({paused:targetPaused})});if(!res.ok){const text=await res.text();throw new Error(text||'Pause toggle failed');}const data=await res.json();pause_state.paused=!!data.paused;renderPauseBtn();showPauseToast(pause_state.paused?'Paused for maintenance':'Resumed');}catch(err){showPauseToast(err.message||'Pause toggle failed',true);}}(async ()=>{function escapeHtml(str){if(!str)return'';const s=str;return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#039;');}
-funct)HTML" R"HTML(ion showToast(message,isError){const toast = document.getElementById('toast');toast.textContent = message;toast.style.background = isError ? '#dc2626':'#0284c7';toast.classList.add('show');setTimeout(()=> toast.classList.remove('show'),2500);}
+funct)HTML" R"HTML(ion showToast(message,isError){const toast = document.getElementById('toast');toast.textContent = message;toast.style.background = isError ? '#dc2626':'#0284c7';toast.classList.add('show');clearTimeout(toast._t);toast._t=setTimeout(()=> toast.classList.remove('show'),Math.max(2500,String(message).split(/\s+/).length*300));}
 funct)HTML" R"HTML(ion formatEpoch(epoch){if(!epoch)return '--';const date = new Date(epoch * 1000);if(isNaN(date.getTime()))return '--';return date.toLocaleString(undefined,{year:'numeric',month:'short',day:'numeric',hour:'numeric',minute:'2-digit'});}
-funct)HTML" R"HTML(ion formatLevel(value,unit){if(typeof value !== 'number' || !isFinite(value)|| value < 0){return '--';}if(!unit||unit==='inches'){const feet = Math.floor(value / 12);const remainingInches = value % 12;if(feet === 0){return `${remainingInches.toFixed(1)}"`;}return `${feet}' ${remainingInches.toFixed(1)}"`;}return `${value.toFixed(2)} ${unit}`;}function parseSensorKey(key){const s=String(key||'');const i=s.lastIndexOf(':');if(i<=0)return null;const tail=s.slice(i+1);const idx=parseInt(tail,10);if(!/^\d{1,3}$/.test(tail)||idx<1||idx>255)return null;return{clientUid:s.slice(0,i),sensorIndex:idx};}function getSensorUnit(clientUid,sensorIdx){const t=sensors.find(x=>x.client===clientUid&&x.sensorIndex===sensorIdx);if(t&&t.measurementUnit&&t.measurementUnit!=='inches')return t.measurementUnit;if(t&&t.objectType&&t.objectType!=='tank')return t.measurementUnit||'units';return 'inches';}let sensors = [];let calibrations = [];let calibrationLogs = [];async funct)HTML" R"HTML(ion loadSensors(){try{const response = await fetch('/api/sensors');if(!response.ok)throw new Error('Failed to load sensors');const data = await response.json();sensors = (data.sensors || []).map(t=>({client:t.c,sensorIndex:t.k,site:t.s,label:t.n,contents:t.cn||'',currentValue:t.l,sensorMa:t.ma||0,sensorType:t.st||'',objectType:t.ot||'tank',measurementUnit:t.mu||'inches',delta:t.d,alarmActive:t.a,alarmType:t.at,lastUpdate:t.u,userNumber:t.un||0}));populateSensorDropdowns();}catch(err){console.error('Error loading sensors:',err);showToast('Failed to load tank list',true);}}
-funct)HTML" R"HTML(ion populateSensorDropdowns(){const sensorSelect = document.getElementById('sensorSelect');const logSensorFilter = document.getElementById('logSensorFilter');sensorSelect.innerHTML = '<option value="">-- Select a sensor --</option>';logSensorFilter.innerHTML = '<option value="">All Sensors</option>';const uniqueTanks = new Map();sensors.forEach(t =>{const key = `${t.client}:${t.sensorIndex}`;if(!uniqueTanks.has(key)){uniqueTanks.set(key,{client:t.client,sensorIndex:t.sensorIndex,site:t.site,label:t.label || `Sensor ${t.sensorIndex}`,heightInches:t.heightInches || 0,currentValue:t.currentValue || 0,sensorMa:t.sensorMa || 0,lastUpdate:t.lastUpdate || 0,objectType:t.objectType||'tank',measurementUnit:t.measurementUnit||'inches',userNumber:t.userNumber||0});}});uniqueTanks.forEach((tank,key)=>{const option = document.createElement('option');option.value = key;const typeTag=tank.objectType==='tank'?'':'['+tank.objectType.toUpperCase()+'] ';option.textContent = `${typeTag}${tank.site} - ${tank.label}${tank.userNumber?' #'+tank.userNumber:''}`;sensorSelect.appendChild(option.cloneNode(true));logSensorFilter.appendChild(option);});}function updateLevelInput(){const sel=document.getElementById('sensorSelect').value;if(!sel){document.getElementById('levelInputTank').style.display='flex';document.getElementById('levelInputGeneric').style.display='none';return;}const sk=parseSensorKey(sel);const tank=sk?sensors.find(t=>t.client===sk.clientUid&&t.sensorIndex===sk.sensorIndex):null;const ot=tank?tank.objectType:'tank';const mu=tank?tank.measurementUnit:'inches';if(ot==='tank'||mu==='inches'){document.getElementById('levelInputTank').style.display='flex';document.getElementById('levelInputGeneric').style.display='none';}else{document.getElementById('levelInputTank').style.display='none';document.getElementById('levelInputGeneric').style.display='block';document.getElementById('levelUnitLabel').textContent=mu.toUpperCase();}}document.getElementById('sensorSelect').addEventListener('change',updateLevelInput);
-async funct)HTML" R"HTML(ion loadCalibrationData(){try{const response = await fetch('/api/calibration');if(!response.ok)throw new Error('Failed to load calibration data');const data = await response.json();calibrations = data.calibrations || [];calibrationLogs = data.logs || [];updateCalibrationStats();updateCalibrationTable();updateCalibrationLog();}catch(err){console.error('Error loading calibration data:',err);}}
+funct)HTML" R"HTML(ion formatLevel(value,unit){if(typeof value !== 'number' || !isFinite(value)|| value < 0){return '--';}if(!unit||unit==='inches'){const tenths = Math.round(value * 10);const feet = Math.floor(tenths / 120);const remainingInches = (tenths % 120) / 10;if(feet === 0){return `${remainingInches.toFixed(1)}"`;}return `${feet}' ${remainingInches.toFixed(1)}"`;}return `${value.toFixed(2)} ${unit}`;}function parseSensorKey(key){const s=String(key||'');const i=s.lastIndexOf(':');if(i<=0)return null;const tail=s.slice(i+1);const idx=parseInt(tail,10);if(!/^\d{1,3}$/.test(tail)||idx<1||idx>255)return null;return{clientUid:s.slice(0,i),sensorIndex:idx};}function getSensorUnit(clientUid,sensorIdx){const t=sensors.find(x=>x.client===clientUid&&x.sensorIndex===sensorIdx);if(t&&t.measurementUnit&&t.measurementUnit!=='inches')return t.measurementUnit;if(t&&t.objectType&&t.objectType!=='tank')return t.measurementUnit||'units';return 'inches';}let sensors = [];let calibrations = [];let calibrationLogs = [];async funct)HTML" R"HTML(ion loadSensors(quiet){try{const response = await fetch('/api/sensors');if(!response.ok)throw new Error('Failed to load sensors');const data = await response.json();sensors = (data.sensors || []).map(t=>({client:t.c,sensorIndex:t.k,site:t.s,label:t.n,contents:t.cn||'',currentValue:t.l,sensorMa:t.ma||0,sensorMaTime:t.mt||0,fault:t.flt||'',sensorType:t.st||'',objectType:t.ot||'tank',measurementUnit:t.mu||'inches',delta:t.d,alarmActive:t.a,alarmType:t.at,lastUpdate:t.u,userNumber:t.un||0}));populateSensorDropdowns();}catch(err){console.error('Error loading sensors:',err);if(!quiet)showToast('Failed to load the sensor list',true);}}
+funct)HTML" R"HTML(ion populateSensorDropdowns(){const sensorSelect = document.getElementById('sensorSelect');const logSensorFilter = document.getElementById('logSensorFilter');const chosen=[sensorSelect.value,logSensorFilter.value];sensorSelect.innerHTML = '<option value="">-- Select a sensor --</option>';logSensorFilter.innerHTML = '<option value="">All Sensors</option>';const uniqueTanks = new Map();sensors.forEach(t =>{const key = `${t.client}:${t.sensorIndex}`;if(!uniqueTanks.has(key)){uniqueTanks.set(key,{client:t.client,sensorIndex:t.sensorIndex,site:t.site,label:t.label || `Sensor ${t.sensorIndex}`,heightInches:t.heightInches || 0,currentValue:t.currentValue || 0,sensorMa:t.sensorMa || 0,lastUpdate:t.lastUpdate || 0,objectType:t.objectType||'tank',measurementUnit:t.measurementUnit||'inches',userNumber:t.userNumber||0});}});uniqueTanks.forEach((tank,key)=>{const option = document.createElement('option');option.value = key;const typeTag=tank.objectType==='tank'?'':'['+tank.objectType.toUpperCase()+'] ';option.textContent = `${typeTag}${tank.site} - ${tank.label}${tank.userNumber?' #'+tank.userNumber:''}`;sensorSelect.appendChild(option.cloneNode(true));logSensorFilter.appendChild(option);});[sensorSelect,logSensorFilter].forEach((sel,i)=>{if(uniqueTanks.has(chosen[i]))sel.value=chosen[i];});updateReadingNote();}function updateLevelInput(){const sel=document.getElementById('sensorSelect').value;if(!sel){document.getElementById('levelInputTank').style.display='flex';document.getElementById('levelInputGeneric').style.display='none';return;}const sk=parseSensorKey(sel);const tank=sk?sensors.find(t=>t.client===sk.clientUid&&t.sensorIndex===sk.sensorIndex):null;const ot=tank?tank.objectType:'tank';const mu=tank?tank.measurementUnit:'inches';if(ot==='tank'||mu==='inches'){document.getElementById('levelInputTank').style.display='flex';document.getElementById('levelInputGeneric').style.display='none';}else{document.getElementById('levelInputTank').style.display='none';document.getElementById('levelInputGeneric').style.display='block';document.getElementById('levelUnitLabel').textContent=mu.toUpperCase();}}
+// The current that a verified level is paired with is the last one that the server has when the reading
+// is submitted: the note says which that is, and how old. It goes by the current's own time (mt): the
+// last message about the sensor (u) can have come without a current, as a fault's does.
+function updateReadingNote(){const note=document.getElementById('sensorReadingNote');const sk=parseSensorKey(document.getElementById('sensorSelect').value);const t=sk?sensors.find(x=>x.client===sk.clientUid&&x.sensorIndex===sk.sensorIndex):null;if(!t){note.textContent='';return;}if(!(t.sensorMa>=3.6&&t.sensorMa<=21)){note.textContent='The server has no 4-20 mA reading of this sensor: a calibration would not be used.';return;}const minutes=t.sensorMaTime?Math.max(0,Math.round((Date.now()/1000-t.sensorMaTime)/60)):null;const age=minutes===null?'taken at a time that the server does not know':(minutes<120?minutes+' min old':Math.round(minutes/60)+' h old');const reading=t.sensorMa.toFixed(2)+' mA, '+age;if(t.fault){note.textContent='The sensor reports a fault now. Your level would be paired with its last good reading ('+reading+'): wait until it reads again.';return;}note.textContent='Your level is paired with the last reading: '+reading+'.'+(minutes===null||minutes>30?' If the level can have changed since, press Update on the dashboard first.':'');}
+document.getElementById('sensorSelect').addEventListener('change',()=>{updateLevelInput();updateReadingNote();});document.getElementById('calibrationForm').addEventListener('reset',()=>setTimeout(()=>{updateLevelInput();updateReadingNote();},0));
+async funct)HTML" R"HTML(ion loadCalibrationData(){try{const response = await fetch('/api/calibration');if(!response.ok)throw new Error('Failed to load calibration data');const data = await response.json();calibrations = data.calibrations || [];calibrationLogs = data.logs || [];updateCalibrationStats();updateCalibrationTable();updateDriftAnalysis();updateCalibrationLog();}catch(err){console.error('Error loading calibration data:',err);}}
 funct)HTML" R"HTML(ion updateCalibrationStats(){const total = sensors.length > 0 ? new Set(sensors.map(t => `${t.client}:${t.sensorIndex}`)).size:0;const calibrated = calibrations.filter(c => c.hasLearnedCalibration).length;const learning = calibrations.filter(c => !c.hasLearnedCalibration && c.entryCount > 0).length;const uncalibrated = total - calibrated - learning;document.getElementById('statTotalTanks').textContent = total;document.getElementById('statCalibrated').textContent = calibrated;document.getElementById('statLearning').textContent = learning;document.getElementById('statUncalibrated').textContent = Math.max(0,uncalibrated);}
 document.getElementById('calibrationTableBody').addEventListener('click',e=>{const a=e.target.closest('a.sensor-link');if(a){e.preventDefault();viewTankPoints(a.dataset.key);return;}const b=e.target.closest('button.btn-reset');if(b)resetCalibration(b.dataset.uid,parseInt(b.dataset.idx,10));});
-function updateCalibrationTable(){const tbody = document.getElementById('calibrationTableBody');tbody.innerHTML = '';if(calibrations.length === 0){tbody.innerHTML = '<tr><td colspan="10" style="text-align:center;color:var(--muted);">No calibration data yet. Add readings to start learning.</td></tr>';return;}calibrations.forEach(cal =>{const tr = document.createElement('tr');const sensorInfo = sensors.find(t => t.client === cal.clientUid && t.sensorIndex === cal.sensorIndex);const sensorName = sensorInfo ? `${sensorInfo.label || 'Sensor ' + cal.sensorIndex}${sensorInfo.userNumber?' #'+sensorInfo.userNumber:''}`:`Sensor ${cal.sensorIndex}`;const site = sensorInfo ? sensorInfo.site:'--';let statusClass = 'uncalibrated';let statusText = 'Uncalibrated';let warnings = [];if(cal.hasLearnedCalibration){statusClass = 'calibrated';statusText = cal.hasTempCompensation ? 'Calibrated+Temp' : 'Calibrated';if(cal.rSquared < 0.95){warnings.push('Low R&sup2; fit (<95%)');}if(cal.entryCount === 2){warnings.push('Only 2 data points');}}else if(cal.entryCount > 0){statusClass = 'learning';statusText = 'Learning';if(cal.entryCount === 1){warnings.push('Need 1 more point');}}const sensorRange = cal.maxSensorMa - cal.minSensorMa;const levelRange = cal.maxLevelInches - cal.minLevelInches;if(cal.hasLearnedCalibration && sensorRange < 4){warnings.push('Narrow sensor range (<4mA)');}let driftText = '--';let driftClass = 'low';if(cal.hasLearnedCalibration && cal.originalMaxValue > 0){const originalSlope = cal.originalMaxValue / 16.0;const drift = Math.abs((cal.learnedSlope - originalSlope)/ originalSlope * 100);driftText = drift.toFixed(1)+ '%';if(drift > 10)driftClass = 'high';else if(drift > 5)driftClass = 'medium';}let tempCoefText = '--';if(cal.hasTempCompensation && cal.learnedTempCoef !== undefined){tempCoefText = cal.learnedTempCoef.toFixed(4) + ' '+getSensorUnit(cal.clientUid,cal.sensorIndex)+'/°F';}else if(cal.tempEntryCount > 0){tempCoefText = `(${cal.tempEntryCount} pts)`;}let rangeText = '--';if(cal.entryCount >= 1){rangeText = `${cal.minSensorMa.toFixed(1)}-${cal.maxSensorMa.toFixed(1)} mA`;}let warningHtml = '';if(warnings.length > 0){warningHtml = `<span class="quality-warning" title="${warnings.join(', ')}">&#x26A0;&#xFE0F;</span>`;}const sensorKey = `${cal.clientUid}:${cal.sensorIndex}`;tr.innerHTML = ` <td><a href="#" class="sensor-link" data-key="${escapeHtml(sensorKey)}" title="Click to view data points">${escapeHtml(sensorName)}</a>${warningHtml}</td><td>${escapeHtml(site)}</td><td><span class="calibration-status ${statusClass}">${statusText}</span></td><td title="Sensor range: ${rangeText}">${cal.entryCount}</td><td>${cal.hasLearnedCalibration ?(cal.rSquared * 100).toFixed(1)+ '%':'--'}</td><td>${cal.hasLearnedCalibration ? cal.learnedSlope.toFixed(3)+ ' '+getSensorUnit(cal.clientUid,cal.sensorIndex)+'/mA':'--'}</td><td title="Temperature coefficient (${getSensorUnit(cal.clientUid,cal.sensorIndex)} per °F deviation from 70°F)">${tempCoefText}</td><td><span class="drift-indicator ${driftClass}">${driftText}</span></td><td>${formatEpoch(cal.lastCalibrationEpoch)}</td><td><button class="btn-reset" data-uid="${escapeHtml(cal.clientUid)}" data-idx="${cal.sensorIndex}" title="Reset calibration for this sensor">Reset</button></td> `;tbody.appendChild(tr);});}
-funct)HTML" R"HTML(ion updateCalibrationLog(){const tbody = document.getElementById('logTableBody');const filter = document.getElementById('logSensorFilter').value;tbody.innerHTML = '';let filtered = calibrationLogs;if(filter){const sk=parseSensorKey(filter);filtered = sk?calibrationLogs.filter(log => log.clientUid === sk.clientUid && log.sensorIndex === sk.sensorIndex):[];}if(filtered.length === 0){tbody.innerHTML = '<tr><td colspan="6" style="text-align:center;color:var(--muted);">No calibration entries found.</td></tr>';return;}filtered.sort((a,b)=> b.timestamp - a.timestamp);filtered.forEach(log =>{const tr = document.createElement('tr');const sensorInfo = sensors.find(t => t.client === log.clientUid && t.sensorIndex === log.sensorIndex);const sensorName = sensorInfo ? `${sensorInfo.site} - ${sensorInfo.label || 'Sensor ' + log.sensorIndex}${sensorInfo.userNumber?' #'+sensorInfo.userNumber:''}`:`Sensor ${log.sensorIndex}`;const isValidReading = log.sensorReading >= 4 && log.sensorReading <= 20;const sensorDisplay = isValidReading ? log.sensorReading.toFixed(2)+ ' mA':(log.sensorReading ? `${log.sensorReading.toFixed(2)} mA (out of range)`:'-- (out of range)');const tempDisplay = log.temperatureF !== undefined && log.temperatureF !== null ? log.temperatureF.toFixed(1)+ '°F':'--';tr.innerHTML = ` <td>${formatEpoch(log.timestamp)}</td><td>${escapeHtml(sensorName)}</td><td title="${isValidReading ? '':'Not used for calibration(outside 4-20mA range)'}">${sensorDisplay}</td><td>${formatLevel(log.verifiedLevelInches,getSensorUnit(log.clientUid,log.sensorIndex))}</td><td>${tempDisplay}</td><td>${escapeHtml(log.notes || '--')}</td> `;if(!isValidReading){tr.style.opacity = '0.6';}tbody.appendChild(tr);});}document.getElementById('calibrationForm').addEventListener('submit',async(e)=>{e.preventDefault();const sensorKey = document.getElementById('sensorSelect').value;if(!sensorKey){showToast('Please select a sensor',true);return;}const sk=parseSensorKey(sensorKey);if(!sk){showToast('Invalid sensor selection',true);return;}const clientUid=sk.clientUid;const sensorIndex=sk.sensorIndex;const tank = sensors.find(t => t.client===clientUid && t.sensorIndex===sensorIndex);const isTankMode=document.getElementById('levelInputTank').style.display!=='none';const numField=id=>{const s=document.getElementById(id).value.trim();if(s==='')return null;const v=Number(s);return Number.isFinite(v)?v:NaN;};let totalValue;if(isTankMode){const ft=numField('levelFeet'),inch=numField('levelInches');if(ft===null&&inch===null){showToast('Enter the verified level in feet and/or inches (0 is a valid level)',true);return;}if(Number.isNaN(ft)||Number.isNaN(inch)){showToast('The verified level must be a number',true);return;}totalValue=(ft||0)*12+(inch||0);}else{const v=numField('levelValue');if(v===null||Number.isNaN(v)){showToast('Enter the verified value (0 is a valid value)',true);return;}totalValue=v;}const timestampInput = document.getElementById('readingTimestamp').value;const note)HTML" R"HTML(s = document.getElementById('notes').value.trim();if(totalValue < 0){showToast('Invalid level value',true);return;}if(new TextEncoder().encode(notes).length > 99){showToast('The notes are too long: at most 99 characters, fewer with accented letters or symbols such as °',true);return;}const payload ={clientUid:clientUid,sensorIndex:sensorIndex,verifiedLevelInches:totalValue,notes:notes};if(tank && tank.sensorMa && tank.sensorMa >= 4 && tank.sensorMa <= 20){payload.sensorReading = tank.sensorMa;}if(timestampInput){payload.timestamp = Math.floor(new Date(timestampInput).getTime()/ 1000);}try{const response = await fetch('/api/calibration',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});if(!response.ok){const text = await response.text();throw new Error(text || 'Failed to submit calibration');}showToast('Calibration reading submitted successfully');document.getElementById('calibrationForm').reset();loadCalibrationData();}catch(err){console.error('Error submitting calibration:',err);showToast(err.message || 'Failed to submit calibration',true);}});document.getElementById('logSensorFilter').addEventListener('change',updateCalibrationLog);const now = new Date();now.setMinutes(now.getMinutes()- now.getTimezoneOffset());document.getElementById('readingTimestamp').value = now.toISOString().slice(0,16);await loadSensors();await loadCalibrationData();setInterval(loadCalibrationData,30000);funct)HTML" R"HTML(ion viewTankPoints(sensorKey){document.getElementById('logSensorFilter').value = sensorKey;updateCalibrationLog();document.getElementById('logTableBody').closest('.card').scrollIntoView({behavior:'smooth',block:'start'});showToast('Showing data points for selected tank');}async funct)HTML" R"HTML(ion resetCalibration(clientUid,sensorIndex){if(!confirm(`Reset calibration for sensor ${sensorIndex}? This will delete all calibration data for this sensor.`)){return;}try{const response = await fetch('/api/calibration',{method:'DELETE',headers:{'Content-Type':'application/json'},body:JSON.stringify({clientUid:clientUid,sensorIndex:sensorIndex})});if(!response.ok){const text = await response.text();throw new Error(text || 'Failed to reset calibration');}showToast('Calibration reset successfully');loadCalibrationData();}catch(err){console.error('Error resetting calibration:',err);showToast(err.message || 'Failed to reset calibration',true);}}})();})();
+// How far the learned slope is from the one that the sensor's range and fluid give, in percent; null
+// when there is no learned one, or the server does not have the sensor's configuration.
+function slopeDifference(cal){const own=cal.configuredSlope;return(cal.hasLearnedCalibration&&typeof own==='number'&&own!==0)?(cal.learnedSlope-own)/own*100:null;}
+function driftLevel(percent){const p=Math.abs(percent);return p>10?'high':p>5?'medium':'low';}
+function updateDriftAnalysis(){const box=document.getElementById('driftAnalysis');box.innerHTML='';calibrations.forEach(cal=>{const off=slopeDifference(cal);if(off===null)return;const t=sensors.find(x=>x.client===cal.clientUid&&x.sensorIndex===cal.sensorIndex);const unit=getSensorUnit(cal.clientUid,cal.sensorIndex);const sg=cal.configuredSpecificGravity;const fits=sg>0?sg*cal.configuredSlope/cal.learnedSlope:0;const p=document.createElement('p');p.innerHTML='<strong>'+escapeHtml(t?t.site+' - '+(t.label||'Sensor '+cal.sensorIndex)+(t.userNumber?' #'+t.userNumber:''):'Sensor '+cal.sensorIndex)+'</strong>: <span class="drift-indicator '+driftLevel(off)+'">'+(off>=0?'+':'')+off.toFixed(1)+'%</span> &nbsp;'+cal.learnedSlope.toFixed(3)+' '+escapeHtml(unit)+' per mA learned, '+cal.configuredSlope.toFixed(3)+' by its range'+(fits>0?' and fluid. The learned line fits a specific gravity of '+fits.toFixed(2)+'; the fluid is set to '+sg.toFixed(2):'')+'.'+(Math.abs(off)>10?' Check the measurements, the range'+(sg>0?' and the fluid.':'.'):'');box.appendChild(p);});if(!box.children.length)box.innerHTML='<p style="color: var(--muted);">No calibrated sensor to compare yet.</p>';}
+function updateCalibrationTable(){const tbody = document.getElementById('calibrationTableBody');tbody.innerHTML = '';if(calibrations.length === 0){tbody.innerHTML = '<tr><td colspan="10" style="text-align:center;color:var(--muted);">No calibration data yet. Add readings to start learning.</td></tr>';return;}calibrations.forEach(cal =>{const tr = document.createElement('tr');const sensorInfo = sensors.find(t => t.client === cal.clientUid && t.sensorIndex === cal.sensorIndex);const sensorName = sensorInfo ? `${sensorInfo.label || 'Sensor ' + cal.sensorIndex}${sensorInfo.userNumber?' #'+sensorInfo.userNumber:''}`:`Sensor ${cal.sensorIndex}`;const site = sensorInfo ? sensorInfo.site:'--';let statusClass = 'uncalibrated';let statusText = 'Uncalibrated';let warnings = [];if(cal.hasLearnedCalibration){statusClass = 'calibrated';statusText = cal.hasTempCompensation ? 'Calibrated+Temp' : 'Calibrated';if(cal.rSquared < 0.95){warnings.push('Low R&sup2; fit (<95%)');}if(cal.entryCount === 2){warnings.push('Only 2 data points');}}else if(cal.entryCount > 0){statusClass = 'learning';statusText = 'Learning';if(cal.entryCount === 1){warnings.push('Need 1 more point');}}const sensorRange = cal.maxSensorMa - cal.minSensorMa;const levelRange = cal.maxLevelInches - cal.minLevelInches;if(cal.hasLearnedCalibration && sensorRange < 4){warnings.push('Narrow sensor range (<4mA)');}let driftText = '--';let driftClass = 'low';const drift=slopeDifference(cal);if(drift!==null){driftText=(drift>=0?'+':'')+drift.toFixed(1)+'%';driftClass=driftLevel(drift);}let tempCoefText = '--';if(cal.hasTempCompensation && cal.learnedTempCoef !== undefined){tempCoefText = cal.learnedTempCoef.toFixed(4) + ' '+getSensorUnit(cal.clientUid,cal.sensorIndex)+'/°F';}else if(cal.tempEntryCount > 0){tempCoefText = `(${cal.tempEntryCount} pts)`;}let rangeText = '--';if(cal.entryCount >= 1){rangeText = `${cal.minSensorMa.toFixed(1)}-${cal.maxSensorMa.toFixed(1)} mA`;}let warningHtml = '';if(warnings.length > 0){warningHtml = `<span class="quality-warning" title="${warnings.join(', ')}">&#x26A0;&#xFE0F;</span>`;}const sensorKey = `${cal.clientUid}:${cal.sensorIndex}`;tr.innerHTML = ` <td><a href="#" class="sensor-link" data-key="${escapeHtml(sensorKey)}" title="Click to view data points">${escapeHtml(sensorName)}</a>${warningHtml}</td><td>${escapeHtml(site)}</td><td><span class="calibration-status ${statusClass}">${statusText}</span></td><td title="Sensor range: ${rangeText}">${cal.entryCount}</td><td>${cal.hasLearnedCalibration ?(cal.rSquared * 100).toFixed(1)+ '%':'--'}</td><td>${cal.hasLearnedCalibration ? cal.learnedSlope.toFixed(3)+ ' '+getSensorUnit(cal.clientUid,cal.sensorIndex)+'/mA':'--'}</td><td title="Temperature coefficient (${getSensorUnit(cal.clientUid,cal.sensorIndex)} per °F deviation from 70°F)">${tempCoefText}</td><td title="The learned slope against the one that the sensor's range and fluid give"><span class="drift-indicator ${driftClass}">${driftText}</span></td><td>${formatEpoch(cal.lastCalibrationEpoch)}</td><td><button class="btn-reset" data-uid="${escapeHtml(cal.clientUid)}" data-idx="${cal.sensorIndex}" title="Reset calibration for this sensor">Reset</button></td> `;tbody.appendChild(tr);});}
+funct)HTML" R"HTML(ion updateCalibrationLog(){const tbody = document.getElementById('logTableBody');const filter = document.getElementById('logSensorFilter').value;tbody.innerHTML = '';let filtered = calibrationLogs;if(filter){const sk=parseSensorKey(filter);filtered = sk?calibrationLogs.filter(log => log.clientUid === sk.clientUid && log.sensorIndex === sk.sensorIndex):[];}if(filtered.length === 0){tbody.innerHTML = '<tr><td colspan="6" style="text-align:center;color:var(--muted);">No calibration entries found.</td></tr>';return;}filtered.sort((a,b)=> b.timestamp - a.timestamp);filtered.forEach(log =>{const tr = document.createElement('tr');const sensorInfo = sensors.find(t => t.client === log.clientUid && t.sensorIndex === log.sensorIndex);const sensorName = sensorInfo ? `${sensorInfo.site} - ${sensorInfo.label || 'Sensor ' + log.sensorIndex}${sensorInfo.userNumber?' #'+sensorInfo.userNumber:''}`:`Sensor ${log.sensorIndex}`;const isValidReading = log.sensorReading >= 3.6 && log.sensorReading <= 21;const sensorDisplay = isValidReading ? log.sensorReading.toFixed(2)+ ' mA':(log.sensorReading ? `${log.sensorReading.toFixed(2)} mA (out of range)`:'-- (out of range)');const tempDisplay = log.temperatureF !== undefined && log.temperatureF !== null ? log.temperatureF.toFixed(1)+ '°F':'--';tr.innerHTML = ` <td>${formatEpoch(log.timestamp)}</td><td>${escapeHtml(sensorName)}</td><td title="${isValidReading ? '':'Not used for calibration(outside 4-20mA range)'}">${sensorDisplay}</td><td>${formatLevel(log.verifiedLevelInches,getSensorUnit(log.clientUid,log.sensorIndex))}</td><td>${tempDisplay}</td><td>${escapeHtml(log.notes || '--')}</td> `;if(!isValidReading){tr.style.opacity = '0.6';}tbody.appendChild(tr);});}document.getElementById('calibrationForm').addEventListener('submit',async(e)=>{e.preventDefault();const sensorKey = document.getElementById('sensorSelect').value;if(!sensorKey){showToast('Please select a sensor',true);return;}const sk=parseSensorKey(sensorKey);if(!sk){showToast('Invalid sensor selection',true);return;}const clientUid=sk.clientUid;const sensorIndex=sk.sensorIndex;const isTankMode=document.getElementById('levelInputTank').style.display!=='none';const numField=id=>{const s=document.getElementById(id).value.trim();if(s==='')return null;const v=Number(s);return Number.isFinite(v)?v:NaN;};let totalValue;if(isTankMode){const ft=numField('levelFeet'),inch=numField('levelInches');if(ft===null&&inch===null){showToast('Enter the verified level in feet and/or inches (0 is a valid level)',true);return;}if(Number.isNaN(ft)||Number.isNaN(inch)){showToast('The verified level must be a number',true);return;}totalValue=(ft||0)*12+(inch||0);}else{const v=numField('levelValue');if(v===null||Number.isNaN(v)){showToast('Enter the verified value (0 is a valid value)',true);return;}totalValue=v;}const timestampInput = document.getElementById('readingTimestamp').value;const note)HTML" R"HTML(s = document.getElementById('notes').value.trim();if(totalValue < 0){showToast('Invalid level value',true);return;}if(new TextEncoder().encode(notes).length > 99){showToast('The notes are too long: at most 99 characters, fewer with accented letters or symbols such as °',true);return;}const payload ={clientUid:clientUid,sensorIndex:sensorIndex,verifiedLevelInches:totalValue,notes:notes};if(timestampInput){payload.timestamp = Math.floor(new Date(timestampInput).getTime()/ 1000);}try{const response = await fetch('/api/calibration',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});if(!response.ok){const text = await response.text();throw new Error(text || 'Failed to submit calibration');}const said = await response.text();showToast(said || 'Calibration reading submitted successfully',said.includes(', but '));document.getElementById('calibrationForm').reset();loadCalibrationData();}catch(err){console.error('Error submitting calibration:',err);showToast(err.message || 'Failed to submit calibration',true);}});document.getElementById('logSensorFilter').addEventListener('change',updateCalibrationLog);const now = new Date();now.setMinutes(now.getMinutes()- now.getTimezoneOffset());document.getElementById('readingTimestamp').value = now.toISOString().slice(0,16);await loadSensors();await loadCalibrationData();setInterval(async()=>{await loadSensors(true);await loadCalibrationData();},30000);funct)HTML" R"HTML(ion viewTankPoints(sensorKey){document.getElementById('logSensorFilter').value = sensorKey;updateCalibrationLog();document.getElementById('logTableBody').closest('.card').scrollIntoView({behavior:'smooth',block:'start'});showToast('Showing the data points of the selected sensor');}async funct)HTML" R"HTML(ion resetCalibration(clientUid,sensorIndex){if(!confirm(`Reset calibration for sensor ${sensorIndex}? This will delete all calibration data for this sensor.`)){return;}try{const response = await fetch('/api/calibration',{method:'DELETE',headers:{'Content-Type':'application/json'},body:JSON.stringify({clientUid:clientUid,sensorIndex:sensorIndex})});if(!response.ok){const text = await response.text();throw new Error(text || 'Failed to reset calibration');}showToast('Calibration reset successfully');loadCalibrationData();}catch(err){console.error('Error resetting calibration:',err);showToast(err.message || 'Failed to reset calibration',true);}}})();})();
 </script></body></html>)HTML";
 
 static const char HISTORICAL_DATA_HTML[] PROGMEM = R"HTML(<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>History - TankAlarm</title><script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script><script src="https://cdn.jsdelivr.net/npm/chartjs-adapter-date-fns@3.0.0/dist/chartjs-adapter-date-fns.bundle.min.js"></script><link rel="stylesheet" href="/style.css"></head><body data-theme="light"><header><div class="bar"><div class="brand">TankAlarm</div><div class="header-actions"><button class="pause-btn" id="pauseBtn" aria-label="Resume data flow" style="display:none">Unpause</button><a class="pill secondary" href="/">Dashboard</a><a class="pill secondary" href="/client-console">Client Console</a><a class="pill" href="/historical">History</a><a class="pill secondary" href="/contacts">Contacts</a><a class="pill secondary" href="/server-settings">Server Settings</a><button class="pill secondary" onclick="fetch('/api/logout',{method:'POST'}).finally(()=>{localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login'})">Logout</button></div></div></header><main><div class="card"><h2>Fleet Summary</h2><div class="stats-grid"><div class="stat-box"><div class="stat-value" id="statTotalTanks">0</div><div class="stat-label">Total Sensors</div></div><div class="stat-box"><div class="stat-value" id="statAlarmsToday">0</div><div class="stat-label">Alarms Today</div></div><div class="stat-box"><div class="stat-value" id="statAlarmsWeek">0</div><div class="stat-label">Alarms This Week</div></div></div><div id="dataSourceBanner" style="display:none;margin-top:12px;padding:8px 14px;border-radius:6px;font-size:0.85rem;background:#dbeafe;color:#1e40af;"></div></div><div class="card"><h2>Level Trends</h2><div class="controls"><select id="siteFilter"><option value="all")HTML" R"HTML(>All Sites</option></select><select id="sensorFilter"><option value="all">All Sensors</option></select><select id="rangeSelect"><option value="24h">Last 24 Hours</option><option value="7d">Last 7 Days</option><option value="30d" selected>Last 30 Days</option><option value="90d">Last 90 Days</option><option value="6mo">Last 6 Months</option><option value="1yr">Last Year</option><option value="2yr">Last 2 Years</option><option value="custom">Custom Range</option></select><input type="date" id="startDate" style="display:none;"><input type="date" id="endDate" style="display:none;"><button onclick="refreshData()">Refresh</button><button class="secondary" onclick="exportData()">Export CSV</button></div><div class="chart-container"><canvas id="levelChart"></canvas></div></div><div class="card"><h2>Alarm Frequency</h2><div class="chart-container"><canvas id="alarmChart"></canvas></div></div><div class="card"><h2>Sites &amp; Sensors</h2><p style="color:var(--muted);margin-bottom:16px;">Click on a site to expand and view individual tank details with mini sparklines.</p><div id="sitesContainer"></div></div><div class="card"><h2>VIN Voltage History</h2><p style="color:var(--muted);margin-bottom:16px;">Track power supply voltage trends to detect battery degradation or power issues early.</p><div class="chart-container"><canvas id="voltageChart"></canvas></div></div><div class="card" id="archivedCard" style="display:none"><h2>Archived Clients</h2><p style="color:var(--muted);margin-bottom:16px;">Previously removed clients archived to FTP. Click to load and view historical data.</p><div id="archivedList"></div><div class="chart-container" id="archivedChartWrap" style="display:none"><canvas id="archivedChart"></canvas></div></div></main><div id="toast"></div><script>(async () => {const token=localStorage.getItem('tankalarm_token');const _s=localStorage.getItem('tankalarm_session');if(!token||!_s){window.location.href='/login?redirect='+encodeURIComponent(window.location.pathname);return;}const _F=window.fetch;window.fetch=function(u,o){if(!o)o={};if(!o.headers)o.headers={};if(o.headers instanceof Headers)o.headers.set('X-Session',_s);else o.headers['X-Session']=_s;return _F.call(window,u,o).then(function(r){if(r.status===401){localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login?reason=expired';}return r;});};async function _ckSess(){const sid=localStorage.getItem('tankalarm_session');if(!sid){window.location.href='/login?reason=expired';return;}try{const r=await fetch('/api/session/check');const d=await r.json();if(!d.valid){localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login?reason=expired';}}catch(e){}}document.addEventListener('visibilitychange',()=>{if(!document.hidden)_ckSess();});setInterval(_ckSess,30000);/* PAUSE LOGIC */const pause_els={btn:document.getElementById('pauseBtn'),toast:document.getElementById('toast')};
 const pause_state={paused:false};if(pause_els.btn)pause_els.btn.addEventListener('click',togglePauseFlow);if(pause_els.btn)pause_els.btn.addEventListener('mouseenter',()=>{if(pause_state.paused)pause_els.btn.textContent='Resume';});if(pause_els.btn)pause_els.btn.addEventListener('mouseleave',()=>{renderPauseBtn();});await fetch('/api/clients?summary=1').then(r=>r.json()).then(d=>{if(d&&d.srv){pause_state.paused=!!d.srv.ps;renderPauseBtn();}}).catch(e=>console.error('Failed to load pause state',e));
 funct)HTML" R"HTML(ion showPauseToast(message,isError){if(!pause_els.toast)return;const t=pause_els.toast;t.textContent=message;t.style.background=isError?'#dc2626':'#0284c7';t.classList.add('show');setTimeout(()=>t.classList.remove('show'),2500);}
 funct)HTML" R"HTML(ion renderPauseBtn(){const btn=pause_els.btn;if(!btn)return;if(pause_state.paused){btn.classList.add('paused');btn.style.display='';btn.textContent='Unpause';btn.title='Resume data flow';}else{btn.classList.remove('paused');btn.style.display='none';}}
-async funct)HTML" R"HTML(ion togglePauseFlow(){const targetPaused=!pause_state.paused;try{const res=await fetch('/api/pause',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({paused:targetPaused})});if(!res.ok){const text=await res.text();throw new Error(text||'Pause toggle failed');}const data=await res.json();pause_state.paused=!!data.paused;renderPauseBtn();showPauseToast(pause_state.paused?'Paused for maintenance':'Resumed');}catch(err){showPauseToast(err.message||'Pause toggle failed',true);}}(async ()=>{const CHART_COLORS=['#2563eb','#10b981','#f59e0b','#ef4444','#8b5cf6','#ec4899','#06b6d4','#84cc16'];function escapeHtml(s){if(!s)return'';return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#039;');}function escapeCsv(s){if(!s)return'';return String(s).replace(/"/g,'""');}let levelChart=null;let alarmChart=null;let voltageChart=null;let historicalData={sites:{},sensors:[],alarms:[],voltage:[]};funct)HTML" R"HTML(ion showToast(message,isError){const toast=document.getElementById('toast');toast.textContent=message;toast.style.background=isError?'#dc2626':'#0284c7';toast.classList.add('show');setTimeout(()=>toast.classList.remove('show'),2500);}
-funct)HTML" R"HTML(ion formatLevel(inches){if(typeof inches!=='number'||!isFinite(inches))return'--';const feet=Math.floor(inches/12);const rem=inches%12;return feet>0?`${feet}' ${rem.toFixed(1)}"`:`${rem.toFixed(1)}"`;}
+async funct)HTML" R"HTML(ion togglePauseFlow(){const targetPaused=!pause_state.paused;try{const res=await fetch('/api/pause',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({paused:targetPaused})});if(!res.ok){const text=await res.text();throw new Error(text||'Pause toggle failed');}const data=await res.json();pause_state.paused=!!data.paused;renderPauseBtn();showPauseToast(pause_state.paused?'Paused for maintenance':'Resumed');}catch(err){showPauseToast(err.message||'Pause toggle failed',true);}}(async ()=>{const CHART_COLORS=['#2563eb','#10b981','#f59e0b','#ef4444','#8b5cf6','#ec4899','#06b6d4','#84cc16'];/* A canvas knows no CSS variable */const GRID_COLOR=getComputedStyle(document.body).getPropertyValue('--chart-grid').trim()||'#e5e5e5';/* Makes every chart of this page. The library comes from the internet: without it the page says so in the chart's place, and the rest works. */funct)HTML" R"HTML(ion Chart(ctx,config){Object.values(config.options.scales||{}).forEach(s=>{if(s.grid&&s.grid.color==='var(--chart-grid)')s.grid.color=GRID_COLOR;});try{return new window.Chart(ctx,config);}catch(err){const box=ctx.canvas.parentNode;ctx.canvas.style.display='none';if(!box.querySelector('.empty-state')){const note=document.createElement('p');note.className='empty-state';note.textContent=window.Chart?'This chart could not be drawn: '+err.message:'No chart: this browser could not load the chart library from cdn.jsdelivr.net (no internet access?). The sensor cards on this page and Export CSV work without it.';box.appendChild(note);}return{destroy(){}};}}function escapeHtml(s){if(!s)return'';return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#039;');}function escapeCsv(s){if(!s)return'';return String(s).replace(/"/g,'""');}let levelChart=null;let alarmChart=null;let voltageChart=null;let historicalData={sites:{},sensors:[],alarms:[],voltage:[]};funct)HTML" R"HTML(ion showToast(message,isError){const toast=document.getElementById('toast');toast.textContent=message;toast.style.background=isError?'#dc2626':'#0284c7';toast.classList.add('show');clearTimeout(toast._t);toast._t=setTimeout(()=>toast.classList.remove('show'),Math.max(2500,String(message).split(/\s+/).length*300));}
+funct)HTML" R"HTML(ion formatLevel(inches){if(typeof inches!=='number'||!isFinite(inches))return'--';const tenths=Math.round(inches*10);const feet=Math.floor(tenths/120);const rem=(tenths%120)/10;return feet>0?`${feet}' ${rem.toFixed(1)}"`:`${rem.toFixed(1)}"`;}
 funct)HTML" R"HTML(ion unitLabel(mu,ot){const abr={inches:'in',psi:'psi',rpm:'rpm',gpm:'gpm'};if(mu){const k=mu.toLowerCase();return abr[k]||mu;}if(ot==='gas')return'psi';if(ot==='rpm')return'rpm';if(ot==='flow')return'gpm';return'in';}
 funct)HTML" R"HTML(ion sensorUnit(t){return unitLabel(typeof t.measurementUnit==='string'?t.measurementUnit:'',t.objectType);}
 funct)HTML" R"HTML(ion unitName(t){const u=sensorUnit(t);return u==='in'?'inches':u;}
@@ -3293,36 +3320,38 @@ funct)HTML" R"HTML(ion axisTitle(units){if(units.length>1)return'Reading (mixed 
 funct)HTML" R"HTML(ion formatEpoch(epoch){if(!epoch)return'--';const d=new Date(epoch*1000);return d.toLocaleString(undefined,{month:'short',day:'numeric',hour:'numeric',minute:'2-digit'});}
 funct)HTML" R"HTML(ion initEmptyData(){historicalData={sites:{},sensors:[],alarms:[],voltage:[]};}
 funct)HTML" R"HTML(ion updateStats(){const totalSensors=historicalData.sensors.length;const now=Date.now()/1000;const today=now-86400;const week=now-7*86400;const alarmsToday=historicalData.alarms.filter(a=>a.timestamp>today).length;const alarmsWeek=historicalData.alarms.filter(a=>a.timestamp>week).length;document.getElementById('statTotalTanks').textContent=totalSensors;document.getElementById('statAlarmsToday').textContent=alarmsToday;document.getElementById('statAlarmsWeek').textContent=alarmsWeek;}
-funct)HTML" R"HTML(ion populateFilters(){const siteSelect=document.getElementById('siteFilter');const sensorSelect=document.getElementById('sensorFilter');siteSelect.innerHTML='<option value="all">All Sites</option>';Object.keys(historicalData.sites).sort().forEach(site=>{const opt=document.createElement('option');opt.value=site;opt.textContent=site;siteSelect.appendChild(opt);});sensorSelect.innerHTML='<option value="all">All Sensors</option>';historicalData.sensors.forEach((t,i)=>{const opt=document.createElement('option');opt.value=i;opt.textContent=`${t.site} - ${t.label}`;sensorSelect.appendChild(opt);});}
-funct)HTML" R"HTML(ion getFilteredData(){const site=document.getElementById('siteFilter').value;const sensorIdx=document.getElementById('sensorFilter').value;const range=document.getElementById('rangeSelect').value;const now=Date.now()/1000;let cutoff=now-30*86400;let cutoffEnd=now;if(range==='24h')cutoff=now-86400;else if(range==='7d')cutoff=now-7*86400;else if(range==='90d')cutoff=now-90*86400;else if(range==='6mo')cutoff=now-180*86400;else if(range==='1yr')cutoff=now-365*86400;else if(range==='2yr')cutoff=now-730*86400;else if(range==='custom'){const sd=document.getElementById('startDate').value;const ed=document.getElementById('endDate').value;if(sd)cutoff=new Date(sd).getTime()/1000;if(ed)cutoffEnd=new Date(ed+'T23:59:59').getTime()/1000;}let sensors=historicalData.sensors;if(site!=='all')sensors=sensors.filter(t=>t.site===site);if(sensorIdx!=='all')sensors=[historicalData.sensors[parseInt(sensorIdx)]];return{sensors,cutoff,cutoffEnd};}
+funct)HTML" R"HTML(ion sensorKey(t){return`${t.client}:${t.sensorIndex}`;}
+funct)HTML" R"HTML(ion populateFilters(){const siteSelect=document.getElementById('siteFilter');const sensorSelect=document.getElementById('sensorFilter');const site=siteSelect.value;const sensor=sensorSelect.value;const choose=(select,value)=>{select.value=value;if(select.value!==value)select.value='all';};siteSelect.innerHTML='<option value="all">All Sites</option>';Object.keys(historicalData.sites).sort().forEach(name=>{const opt=document.createElement('option');opt.value=name;opt.textContent=name;siteSelect.appendChild(opt);});choose(siteSelect,site);sensorSelect.innerHTML='<option value="all">All Sensors</option>';historicalData.sensors.filter(t=>siteSelect.value==='all'||t.site===siteSelect.value).forEach(t=>{const opt=document.createElement('option');opt.value=sensorKey(t);opt.textContent=`${t.site} - ${t.label}`;sensorSelect.appendChild(opt);});choose(sensorSelect,sensor);}document.getElementById('siteFilter').addEventListener('change',populateFilters);
+funct)HTML" R"HTML(ion getFilteredData(){const site=document.getElementById('siteFilter').value;const sensor=document.getElementById('sensorFilter').value;const range=document.getElementById('rangeSelect').value;const now=Date.now()/1000;let cutoff=now-30*86400;let cutoffEnd=now;if(range==='24h')cutoff=now-86400;else if(range==='7d')cutoff=now-7*86400;else if(range==='90d')cutoff=now-90*86400;else if(range==='6mo')cutoff=now-180*86400;else if(range==='1yr')cutoff=now-365*86400;else if(range==='2yr')cutoff=now-730*86400;else if(range==='custom'){const sd=document.getElementById('startDate').value;const ed=document.getElementById('endDate').value;if(sd)cutoff=new Date(sd).getTime()/1000;if(ed)cutoffEnd=new Date(ed+'T23:59:59').getTime()/1000;}let sensors=historicalData.sensors;if(site!=='all')sensors=sensors.filter(t=>t.site===site);if(sensor!=='all')sensors=sensors.filter(t=>sensorKey(t)===sensor);return{sensors,cutoff,cutoffEnd};}
 funct)HTML" R"HTML(ion renderLevelChart(){const ctx=document.getElementById('levelChart').getContext('2d');const{sensors,cutoff,cutoffEnd}=getFilteredData();if(levelChart)levelChart.destroy();const shown=sensors.slice(0,8);const units=unitsOf(shown);const datasets=shown.map((tank,i)=>{const data=tank.readings.filter(r=>r.timestamp>=cutoff&&r.timestamp<=cutoffEnd).map(r=>({x:new Date(r.timestamp*1000),y:r.level}));return{label:`${tank.site} - ${tank.label}${units.length>1?` (${sensorUnit(tank)})`:''}`,data,borderColor:CHART_COLORS[i%CHART_COLORS.length],backgroundColor:CHART_COLORS[i%CHART_COLORS.length]+'20',fill:false,tension:0.3,pointRadius:0};});levelChart=new Chart(ctx,{type:'line',data:{datasets},options:{responsive:true,maintainAspectRatio:false,interaction:{intersect:false,mode:'index'},scales:{x:{type:'time',time:{unit:'day',tooltipFormat:'MMM d, yyyy, h:mm a',displayFormats:{hour:'MMM d, HH:mm',day:'MMM d'}},grid:{color:'var(--chart-grid)'}},y:{title:{display:true,text:axisTitle(units)},grid:{color:'var(--chart-grid)'}}},plugins:{legend:{position:'bottom'}}}});}
 funct)HTML" R"HTML(ion renderAlarmChart(){const ctx=document.getElementById('alarmChart').getContext('2d');if(alarmChart)alarmChart.destroy();const sites=Object.keys(historicalData.sites);const highCounts=sites.map(s=>historicalData.alarms.filter(a=>a.site===s&&a.type==='HIGH').length);const lowCounts=sites.map(s=>historicalData.alarms.filter(a=>a.site===s&&a.type==='LOW').length);alarmChart=new Chart(ctx,{type:'bar',data:{labels:sites,datasets:[{label:'High Alarms',data:highCounts,backgroundColor:'#ef4444'},{label:'Low Alarms',data:lowCounts,backgroundColor:'#f59e0b'}]},options:{responsive:true,maintainAspectRatio:false,scales:{x:{stacked:true,grid:{display:false}},y:{stacked:true,beginAtZero:true,title:{display:true,text:'Alarm Count'}}},plugins:{legend:{position:'bottom'}}}});}
 funct)HTML" R"HTML(ion renderVoltageChart(){const ctx=document.getElementById('voltageChart').getContext('2d');if(voltageChart)voltageChart.destroy();const data=historicalData.voltage.map(v=>({x:new Date(v.timestamp*1000),y:v.voltage}));if(!data.length){voltageChart=null;return;}var vals=data.map(d=>d.y);var vMin=Math.min(...vals);var vMax=Math.max(...vals);var yMin,yMax;if(vMax<=6){yMin=0;yMax=6;}else if(vMax<=15){yMin=10;yMax=15;}else{yMin=Math.floor(vMin-1);yMax=Math.ceil(vMax+1);}voltageChart=new Chart(ctx,{type:'line',data:{datasets:[{label:'VIN Voltage',data,borderColor:'#10b981',backgroundColor:'#10b98120',fill:true,tension:0.3,pointRadius:0}]},options:{responsive:true,maintainAspectRatio:false,scales:{x:{type:'time',time:{unit:'day',tooltipFormat:'MMM d, yyyy, h:mm a'},grid:{color:'var(--chart-grid)'}},y:{min:yMin,max:yMax,title:{display:true,text:'Voltage (V)'},grid:{color:'var(--chart-grid)'}}},plugins:{legend:{display:false}}}});}
 funct)HTML" R"HTML(ion createSparkline(container,data){const width=container.clientWidth||100;const height=40;const canvas=document.createElement('canvas');canvas.width=width;canvas.height=height;container.appendChild(canvas);const ctx=canvas.getContext('2d');if(!data||data.length<2)return;const values=data.map(d=>d.level);const min=Math.min(...values);const max=Math.max(...values);const range=max-min||1;ctx.strokeStyle='#2563eb';ctx.lineWidth=1.5;ctx.beginPath();data.forEach((d,i)=>{const x=i/(data.length-1)*width;const y=height-(d.level-min)/range*height;if(i===0)ctx.moveTo(x,y);else ctx.lineTo(x,y);});ctx.stroke();}
-funct)HTML" R"HTML(ion renderSites(){const container=document.getElementById('sitesContainer');container.innerHTML='';Object.keys(historicalData.sites).sort().forEach(siteName=>{const sensors=historicalData.sites[siteName];const alarmCount=historicalData.alarms.filter(a=>a.site===siteName).length;const siteCard=document.createElement('div');siteCard.className='site-card';siteCard.innerHTML=`<div class="site-header" onclick="this.nextElementSibling.classList.toggle('expanded')"><h3>${escapeHtml(siteName)}</h3><div class="site-stats"><span>${sensors.length} Tank${sensors.length!==1?'s':''}</span>${alarmCount>0?`<span class="alarm-badge">${alarmCount} Alarms</span>`:''}</div></div><div class="site-content"><div class="sensor-grid"></div></div>`;const grid=siteCard.querySelector('.sensor-grid');sensors.forEach(tank=>{const change=tank.change24h;const changeHtml=Number.isFinite(change)?`<div class="tank-change ${change>=0?'positive':'negative'}">${formatChange(tank,change)}</div>`:'';const tankCard=document.createElement('div');tankCard.className='sensor-card';tankCard.innerHTML=`<div class="tank-header"><div><div class="tank-name">${escapeHtml(tank.label)}</div><div class="sensor-level">${formatReading(tank,tank.currentLevel)}</div></div>${changeHtml}</div><div class="sparkline"></div><div class="tank-footer"><span>Updated: ${formatEpoch(tank.readings[tank.readings.length-1]?.timestamp)}</span></div>`;grid.appendChild(tankCard);const sparklineEl=tankCard.querySelector('.sparkline');const last24h=tank.readings.slice(-24);setTimeout(()=>createSparkline(sparklineEl,last24h),0);});container.appendChild(siteCard);});}
-async funct)HTML" R"HTML(ion loadHistoricalData(){const sensorIdx=document.getElementById('sensorFilter').value;const range=document.getElementById('rangeSelect').value;let apiDays=90;if(sensorIdx!=='all'){apiDays=0;}else{const rangeDays={'24h':7,'7d':7,'30d':30,'90d':90,'6mo':180,'1yr':365,'2yr':730};apiDays=rangeDays[range]||90;}const url=apiDays>0?'/api/history?days='+apiDays:'/api/history';try{const res=await fetch(url);if(!res.ok)throw new Error('Failed to load historical data');const data=await res.json();if(data.sensors&&data.sensors.length>0){historicalData=data;historicalData.sites={};historicalData.sensors.forEach(s=>{const site=s.site||'Unknown Site';(historicalData.sites[site]=historicalData.sites[site]||[]).push(s);});if(!historicalData.alarms)historicalData.alarms=[];if(!historicalData.voltage)historicalData.voltage=[];}else{initEmptyData();}if(data.dataInfo){const banner=document.getElementById('dataSourceBanner');if(banner){let msg='Data: RAM ('+data.settings.hotTierDays+'d)';if(data.dataInfo.warmTierAvailable)msg+=' + Flash ('+data.settings.warmTierMonths+'mo)';if(data.dataInfo.coldTierAvailable){msg+=' + FTP Archive'+(data.settings&&data.settings.lastFtpSync>0?'':' (first sync pending)');}else if(data.dataInfo.ftpConfigured){msg+=' | FTP connected but history archive is OFF (enable in Server Settings)';}else{msg+=' | Enable FTP for full archive';}if(data.dataInfo.rangeNote)msg+=' — '+data.dataInfo.rangeNote;banner.textContent=msg;banner.style.display='';banner.style.background=data.dataInfo.coldTierAvailable?'#d1fae5':'#fef3c7';banner.style.color=data.dataInfo.coldTierAvailable?'#065f46':'#92400e';}}updateStats();populateFilters();renderLevelChart();renderAlarmChart();renderVoltageChart();renderSites();}catch(err){console.warn('No historical data available:',err.message);initEmptyData();updateStats();populateFilters();renderLevelChart();renderAlarmChart();renderVoltageChart();renderSites();}}
-window.refreshData=funct)HTML" R"HTML(ion(){loadHistoricalData();showToast('Data refreshed');};window.exportData=funct)HTML" R"HTML(ion(){const{sensors,cutoff,cutoffEnd}=getFilteredData();const inRange=r=>r.timestamp>=cutoff&&r.timestamp<=cutoffEnd;const inches=sensors.every(t=>sensorUnit(t)==='in'||!t.readings.some(inRange));let csv=inches?'Site,Tank,Timestamp,Level (inches)\n':'Site,Sensor,Timestamp,Value,Unit\n';sensors.forEach(tank=>{const unit=inches?'':`,"${escapeCsv(unitName(tank))}"`;tank.readings.filter(inRange).forEach(r=>{csv+=`"${escapeCsv(tank.site)}","${escapeCsv(tank.label)}",${new Date(r.timestamp*1000).toISOString()},${r.level.toFixed(2)}${unit}\n`;});});const blob=new Blob([csv],{type:'text/csv'});const url=URL.createObjectURL(blob);const a=document.createElement('a');a.href=url;a.download='tank_history.csv';a.click();URL.revokeObjectURL(url);showToast('CSV exported');};document.getElementById('siteFilter').addEventListener('change',renderLevelChart);document.getElementById('startDate').addEventListener('change',renderLevelChart);document.getElementById('endDate').addEventListener('change',renderLevelChart);document.getElementById('sensorFilter').addEventListener('change',function(){loadHistoricalData();});document.getElementById('rangeSelect').addEventListener('change',function(){const sd=document.getElementById('startDate');const ed=document.getElementById('endDate');if(this.value==='custom'){sd.style.display='';ed.style.display='';if(!sd.value){const d=new Date();d.setDate(d.getDate()-7);sd.value=d.toISOString().split('T')[0];}if(!ed.value){ed.value=new Date().toISOString().split('T')[0];}}else{sd.style.display='none';ed.style.display='none';}loadHistoricalData();});loadHistoricalData();/* ARCHIVED CLIENTS */let archivedChart=null;async function loadArchivedClients(){try{const res=await fetch('/api/history/archived');if(!res.ok)return;const data=await res.json();const archives=data.archives||[];if(!archives.length)return;const card=document.getElementById('archivedCard');card.style.display='';const list=document.getElementById('archivedList');list.innerHTML='';archives.forEach((a,idx)=>{const div=document.createElement('div');div.className='site-card';div.style.cursor='pointer';div.style.padding='12px 16px';div.style.marginBottom='8px';const d1=a.firstSeenEpoch?new Date(a.firstSeenEpoch*1000).toLocaleDateString(undefined,{month:'short',year:'numeric'}):'?';const d2=a.lastUpdateEpoch?new Date(a.lastUpdateEpoch*1000).toLocaleDateString(undefined,{month:'short',year:'numeric'}):'?';div.innerHTML='<div style="display:flex;justify-content:space-between;align-items:center"><div><strong>'+escHtml(a.displayLabel||a.site||a.clientUid)+'</strong><div style="font-size:0.85rem;color:var(--muted);margin-top:4px">'+a.sensorCount+' sensor'+(a.sensorCount!==1?'s':'')+' &bull; '+d1+' &mdash; '+d2+'</div></div><button class="pill secondary" style="font-size:0.8rem" data-idx="'+idx+'">Load Data</button></div>';div.querySelector('button').addEventListener('click',function(e){e.stopPropagation();loadArchivedData(a.ftpFile,a.displayLabel||a.site);});list.appendChild(div);});}catch(e){console.warn('Archived clients:',e.message);}}function escHtml(s){if(!s)return'';return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#039;');}async function loadArchivedData(ftpFile,label){try{showToast('Loading archived data from FTP...');const res=await fetch('/api/history/archived?file='+encodeURIComponent(ftpFile));if(!res.ok)throw new Error('Failed to load archive');const data=await res.json();const wrap=document.getElementById('archivedChartWrap');wrap.style.display='';const ctx=document.getElementById('archivedChart').getContext('2d');if(archivedChart)archivedChart.destroy();const datasets=[];const used=[];const meta=Array.isArray(data.sensors)?data.sensors:[];const COLORS=['#2563eb','#10b981','#f59e0b','#ef4444','#8b5cf6','#ec4899'];if(data.history&&data.history.length){data.history.forEach((h,i)=>{const pts=(h.readings||[]).map(r=>({x:new Date(r[0]*1000),y:r[1]}));if(pts.length){used.push(sensorUnit(meta.find(s=>s&&s.sensorIndex===h.sensorIndex)||{}));datasets.push({label:(data.site||'')+' Sensor '+h.sensorIndex,data:pts,borderColor:COLORS[i%COLORS.length],backgroundColor:COLORS[i%COLORS.length]+'20',fill:false,tension:0.3,pointRadius:0});}});}if(!datasets.length){wrap.style.display='none';showToast('No chart data in archive',true);return;}const units=Array.from(new Set(used));if(units.length>1)datasets.forEach((d,k)=>{d.label+=` (${used[k]})`;});archivedChart=new Chart(ctx,{type:'line',data:{datasets},options:{responsive:true,maintainAspectRatio:false,interaction:{intersect:false,mode:'index'},scales:{x:{type:'time',time:{unit:'day',tooltipFormat:'MMM d, yyyy, h:mm a'},grid:{color:'var(--chart-grid)'}},y:{title:{display:true,text:axisTitle(units)},grid:{color:'var(--chart-grid)'}}},plugins:{legend:{position:'bottom'}}}});showToast('Loaded: '+label);}catch(e){showToast(e.message||'Archive load failed',true);}}loadArchivedClients();})();})();
+funct)HTML" R"HTML(ion renderSites(){const container=document.getElementById('sitesContainer');container.innerHTML='';Object.keys(historicalData.sites).sort().forEach(siteName=>{const sensors=historicalData.sites[siteName];const alarmCount=historicalData.alarms.filter(a=>a.site===siteName).length;const siteCard=document.createElement('div');siteCard.className='site-card';siteCard.innerHTML=`<div class="site-header" onclick="this.nextElementSibling.classList.toggle('expanded')"><h3>${escapeHtml(siteName)}</h3><div class="site-stats"><span>${sensors.length} Sensor${sensors.length!==1?'s':''}</span>${alarmCount>0?`<span class="alarm-badge">${alarmCount} Alarms</span>`:''}</div></div><div class="site-content"><div class="sensor-grid"></div></div>`;const grid=siteCard.querySelector('.sensor-grid');sensors.forEach(tank=>{const change=tank.change24h;const changeHtml=Number.isFinite(change)?`<div class="tank-change ${change>=0?'positive':'negative'}">${formatChange(tank,change)}</div>`:'';const tankCard=document.createElement('div');tankCard.className='sensor-card';tankCard.innerHTML=`<div class="tank-header"><div><div class="tank-name">${escapeHtml(tank.label)}</div><div class="sensor-level">${formatReading(tank,tank.currentLevel)}</div></div>${changeHtml}</div><div class="sparkline"></div><div class="tank-footer"><span>Updated: ${formatEpoch(tank.readings[tank.readings.length-1]?.timestamp)}</span></div>`;grid.appendChild(tankCard);const sparklineEl=tankCard.querySelector('.sparkline');const last24h=tank.readings.slice(-24);setTimeout(()=>createSparkline(sparklineEl,last24h),0);});container.appendChild(siteCard);});}
+async funct)HTML" R"HTML(ion loadHistoricalData(){const sensorIdx=document.getElementById('sensorFilter').value;const range=document.getElementById('rangeSelect').value;let apiDays=90;if(sensorIdx!=='all'){apiDays=0;}else{const rangeDays={'24h':7,'7d':7,'30d':30,'90d':90,'6mo':180,'1yr':365,'2yr':730};apiDays=rangeDays[range]||90;}const url=apiDays>0?'/api/history?days='+apiDays:'/api/history';try{const res=await fetch(url);if(!res.ok)throw new Error('the server answered '+res.status);const data=await res.json();if(data.sensors&&data.sensors.length>0){historicalData=data;historicalData.sites={};historicalData.sensors.forEach(s=>{const site=s.site||'Unknown Site';(historicalData.sites[site]=historicalData.sites[site]||[]).push(s);});if(!historicalData.alarms)historicalData.alarms=[];if(!historicalData.voltage)historicalData.voltage=[];}else{initEmptyData();}if(data.dataInfo){const banner=document.getElementById('dataSourceBanner');if(banner){let msg='Shown here: the last '+data.dataInfo.readingsPerSensor+' readings of each sensor, up to '+data.settings.hotTierDays+' days back.';if(data.dataInfo.warmTierAvailable)msg+=' The server also keeps daily summaries for '+data.settings.warmTierMonths+' months.';if(data.dataInfo.coldTierAvailable){msg+=' Monthly summaries go to the FTP server'+(data.settings.lastFtpSync>0?'.':' (none sent yet).');}else if(data.dataInfo.ftpConfigured){msg+=' Monthly summaries on the FTP server are off (Server Settings).';}else{msg+=' With FTP set up, monthly summaries can be kept there.';}banner.textContent=msg;banner.style.display='';}}updateStats();populateFilters();renderLevelChart();renderAlarmChart();renderVoltageChart();renderSites();return true;}catch(err){console.warn('No historical data available:',err.message);const kept=historicalData.sensors.length>0;if(!kept)initEmptyData();updateStats();populateFilters();renderLevelChart();renderAlarmChart();renderVoltageChart();renderSites();const banner=document.getElementById('dataSourceBanner');if(banner){banner.textContent='The readings could not be loaded: '+err.message+'.'+(kept?' Those shown here came before.':'');banner.style.display='';}return false;}}
+window.refreshData=async funct)HTML" R"HTML(ion(){if(await loadHistoricalData())showToast('Data refreshed');else showToast('Refresh failed',true);};window.exportData=funct)HTML" R"HTML(ion(){const{sensors,cutoff,cutoffEnd}=getFilteredData();const inRange=r=>r.timestamp>=cutoff&&r.timestamp<=cutoffEnd;const inches=sensors.every(t=>sensorUnit(t)==='in'||!t.readings.some(inRange));let csv=inches?'Site,Tank,Timestamp,Level (inches)\n':'Site,Sensor,Timestamp,Value,Unit\n';sensors.forEach(tank=>{const unit=inches?'':`,"${escapeCsv(unitName(tank))}"`;tank.readings.filter(inRange).forEach(r=>{csv+=`"${escapeCsv(tank.site)}","${escapeCsv(tank.label)}",${new Date(r.timestamp*1000).toISOString()},${r.level.toFixed(2)}${unit}\n`;});});const blob=new Blob([csv],{type:'text/csv'});const url=URL.createObjectURL(blob);const a=document.createElement('a');a.href=url;a.download='tank_history.csv';a.click();URL.revokeObjectURL(url);showToast('CSV exported');};document.getElementById('siteFilter').addEventListener('change',renderLevelChart);document.getElementById('startDate').addEventListener('change',renderLevelChart);document.getElementById('endDate').addEventListener('change',renderLevelChart);document.getElementById('sensorFilter').addEventListener('change',function(){loadHistoricalData();});document.getElementById('rangeSelect').addEventListener('change',function(){const sd=document.getElementById('startDate');const ed=document.getElementById('endDate');if(this.value==='custom'){sd.style.display='';ed.style.display='';if(!sd.value){const d=new Date();d.setDate(d.getDate()-7);sd.value=d.toISOString().split('T')[0];}if(!ed.value){ed.value=new Date().toISOString().split('T')[0];}}else{sd.style.display='none';ed.style.display='none';}loadHistoricalData();});loadHistoricalData();/* ARCHIVED CLIENTS */let archivedChart=null;async function loadArchivedClients(){try{const res=await fetch('/api/history/archived');if(!res.ok)return;const data=await res.json();const archives=data.archives||[];if(!archives.length)return;const card=document.getElementById('archivedCard');card.style.display='';const list=document.getElementById('archivedList');list.innerHTML='';archives.forEach((a,idx)=>{const div=document.createElement('div');div.className='site-card';div.style.cursor='pointer';div.style.padding='12px 16px';div.style.marginBottom='8px';const d1=a.firstSeenEpoch?new Date(a.firstSeenEpoch*1000).toLocaleDateString(undefined,{month:'short',year:'numeric'}):'?';const d2=a.lastUpdateEpoch?new Date(a.lastUpdateEpoch*1000).toLocaleDateString(undefined,{month:'short',year:'numeric'}):'?';div.innerHTML='<div style="display:flex;justify-content:space-between;align-items:center"><div><strong>'+escHtml(a.displayLabel||a.site||a.clientUid)+'</strong><div style="font-size:0.85rem;color:var(--muted);margin-top:4px">'+a.sensorCount+' sensor'+(a.sensorCount!==1?'s':'')+' &bull; '+d1+' &mdash; '+d2+'</div></div><button class="pill secondary" style="font-size:0.8rem" data-idx="'+idx+'">Load Data</button></div>';div.querySelector('button').addEventListener('click',function(e){e.stopPropagation();loadArchivedData(a.ftpFile,a.displayLabel||a.site);});list.appendChild(div);});}catch(e){console.warn('Archived clients:',e.message);}}function escHtml(s){if(!s)return'';return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#039;');}async function loadArchivedData(ftpFile,label){try{showToast('Loading archived data from FTP...');const res=await fetch('/api/history/archived?file='+encodeURIComponent(ftpFile));if(!res.ok)throw new Error('Failed to load archive');const data=await res.json();const wrap=document.getElementById('archivedChartWrap');wrap.style.display='';const ctx=document.getElementById('archivedChart').getContext('2d');if(archivedChart)archivedChart.destroy();const datasets=[];const used=[];const meta=Array.isArray(data.sensors)?data.sensors:[];const COLORS=['#2563eb','#10b981','#f59e0b','#ef4444','#8b5cf6','#ec4899'];if(data.history&&data.history.length){data.history.forEach((h,i)=>{const pts=(h.readings||[]).map(r=>({x:new Date(r[0]*1000),y:r[1]}));if(pts.length){used.push(sensorUnit(meta.find(s=>s&&s.sensorIndex===h.sensorIndex)||{}));datasets.push({label:(data.site||'')+' Sensor '+h.sensorIndex,data:pts,borderColor:COLORS[i%COLORS.length],backgroundColor:COLORS[i%COLORS.length]+'20',fill:false,tension:0.3,pointRadius:0});}});}if(!datasets.length){wrap.style.display='none';showToast('No chart data in archive',true);return;}const units=Array.from(new Set(used));if(units.length>1)datasets.forEach((d,k)=>{d.label+=` (${used[k]})`;});archivedChart=new Chart(ctx,{type:'line',data:{datasets},options:{responsive:true,maintainAspectRatio:false,interaction:{intersect:false,mode:'index'},scales:{x:{type:'time',time:{unit:'day',tooltipFormat:'MMM d, yyyy, h:mm a'},grid:{color:'var(--chart-grid)'}},y:{title:{display:true,text:axisTitle(units)},grid:{color:'var(--chart-grid)'}}},plugins:{legend:{position:'bottom'}}}});showToast('Loaded: '+label);}catch(e){showToast(e.message||'Archive load failed',true);}}loadArchivedClients();})();})();
 </script></body></html>)HTML";
 
-static const char TRANSMISSION_LOG_HTML[] PROGMEM = R"HTML(<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Transmission Log - TankAlarm</title><link rel="stylesheet" href="/style.css"></head><body data-theme="light"><header><div class="bar"><div class="brand">TankAlarm</div><div class="header-actions"><button class="pause-btn" id="pauseBtn" aria-label="Resume data flow" style="display:none">Unpause</button><a class="pill secondary" href="/">Dashboard</a><a class="pill secondary" href="/client-console">Client Console</a><a class="pill secondary" href="/historical">History</a><a class="pill secondary" href="/contacts">Contacts</a><a class="pill" href="/server-settings">Server Settings</a><button class="pill secondary" onclick="fetch('/api/logout',{method:'POST'}).finally(()=>{localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login'})">Logout</button></div></div></header><main><div class="card"><h2>Outbound Transmission Log</h2><p style="color:var(--muted);margin-bottom:16px;">Log of messages sent from the server to clients and external services via Notehub. Shows the most recent 100 transmissions.</p><div class="controls"><button id="refreshBtn">Refresh</button><select id="typeFilter"><option value="all">All Types</option></select><select id="statusFilter"><option value="all">All Statuses</option></select><input type="text" id="searchInput" placeholder="Filter by site or client..." style="max-width:250px;"><button class="secondary" id="exportBtn">Export CSV</button><button class="secondary" id="cancelAllBtn" style="display:none;background:#fee2e2;color:#991b1b;border-color:#fca5a5;">Cancel All Pending</button></div><table><thead><tr><th>Date/Time</th><th>Site</th><th>Client ID</th><th>Type</th><th>Status</th><th>Detail</th><th style="width:80px;">Actions</th></tr></thead><tbody id="logBody"><tr><td colspan="7" class="empty-state">Loading...</td></tr></tbody></table></div></main><div id="toast"></div><script>(async ()=>{const token=localStorage.getItem('tankalarm_token');const _s=localStorage.getItem('tankalarm_session');if(!token||!_s){window.location.href='/login?redirect='+encodeURIComponent(window.location.pathname);return;}const _F=window.fetch;window.fetch=function(u,o){if(!o)o={};if(!o.headers)o.headers={};if(o.headers instanceof Headers)o.headers.set('X-Session',_s);else o.headers['X-Session']=_s;return _F.call(window,u,o).then(function(r){if(r.status===401){localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login?reason=expired';}return r;});};async function _ckSess(){const sid=localStorage.getItem('tankalarm_session');if(!sid){window.location.href='/login?reason=expired';return;}try{const r=await fetch('/api/session/check');const d=await r.json();if(!d.valid){localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login?reason=expired';}}catch(e){}}document.addEventListener('visibilitychange',()=>{if(!document.hidden)_ckSess();});setInterval(_ckSess,30000);)HTML"
-R"HTML(const toast=document.getElementById('toast');const logBody=document.getElementById('logBody');const typeFilter=document.getElementById('typeFilter');const statusFilter=document.getElementById('statusFilter');const searchInput=document.getElementById('searchInput');let allEntries=[];function showToast(m,e){toast.textContent=m;toast.style.background=e?'#dc2626':'#0284c7';toast.classList.add('show');setTimeout(()=>toast.classList.remove('show'),2500);}function escapeHtml(s){if(!s)return'';return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#039;');}function formatEpoch(e){if(!e)return'--';const d=new Date(e*1000);if(isNaN(d.getTime()))return'--';return d.toLocaleString(undefined,{month:'numeric',day:'numeric',year:'numeric',hour:'numeric',minute:'2-digit',hour12:true});}function statusBadge(s){const colors={outbox:'#fef3c7;color:#92400e',sent:'#d1fae5;color:#065f46',applied:'#d1fae5;color:#065f46',failed:'#fee2e2;color:#991b1b',error:'#fee2e2;color:#991b1b',stalled:'#fee2e2;color:#991b1b',cancelled:'#e5e7eb;color:#6b7280'};const bg=colors[s]||'#e5e7eb;color:#374151';return `<span style="display:inline-block;padding:2px 8px;font-size:0.75rem;font-weight:600;background:${bg};border-radius:var(--radius);">${escapeHtml(s)}</span>`;})HTML"
-R"HTML(function typeBadge(t){const colors={sms:'#dbeafe;color:#1e40af',email:'#fce7f3;color:#9d174d',config:'#e0e7ff;color:#3730a3',relay:'#fef3c7;color:#92400e',relay_clear:'#fef3c7;color:#92400e',viewer_summary:'#d1fae5;color:#065f46',serial_request:'#f3e8ff;color:#6b21a8',location_request:'#ccfbf1;color:#0f766e'};const bg=colors[t]||'#e5e7eb;color:#374151';return `<span style="display:inline-block;padding:2px 8px;font-size:0.75rem;font-weight:600;background:${bg};border-radius:var(--radius);">${escapeHtml(t)}</span>`;}const KNOWN_TYPES=['sms','email','config','relay','relay_clear','ota','alarm','sync_request','telemetry_request','viewer_summary','viewer_contacts','archive','stale'];const KNOWN_STATUSES=['outbox','sent','failed','error','cancelled','applied','stalled','optout','optin','snooze','unsnooze','inbound','pruned','auto-removed'];const LABELS={sms:'SMS',email:'Email',ota:'OTA',optout:'Opt-out',optin:'Opt-in'};function labelFor(v){return LABELS[v]||String(v).replace(/[_-]+/g,' ').replace(/\b\w/g,c=>c.toUpperCase());}function fillSelect(sel,known,present,allLabel){const cur=sel.value;const vals=[...new Set([...known,...present])];sel.innerHTML='<option value="all">'+allLabel+'</option>'+vals.map(v=>`<option value="${escapeHtml(v)}">${escapeHtml(labelFor(v))}</option>`).join('');sel.value=cur;if(sel.value!==cur)sel.value='all';}function populateFilters(){fillSelect(typeFilter,KNOWN_TYPES,allEntries.map(e=>e.type).filter(Boolean),'All Types');fillSelect(statusFilter,KNOWN_STATUSES,allEntries.map(e=>e.status).filter(Boolean),'All Statuses');}function getFilteredEntries(){const tf=typeFilter.value;const sf=statusFilter.value;const search=searchInput.value.toLowerCase().trim();let filtered=allEntries;if(tf!=='all')filtered=filtered.filter(e=>e.type===tf);if(sf!=='all')filtered=filtered.filter(e=>e.status===sf);if(search)filtered=filtered.filter(e=>(e.site||'').toLowerCase().includes(search)||(e.client||'').toLowerCase().includes(search)||(e.detail||'').toLowerCase().includes(search));return filtered;}function renderTable(){const filtered=getFilteredEntries();if(filtered.length===0){logBody.innerHTML='<tr><td colspan="7" class="empty-state">No matching transmissions found.</td></tr>';return;}logBody.innerHTML=filtered.map(e=>{const cancelBtn=(e.type==='config'&&e.status==='outbox'&&e.client)?`<button class="tl-cancel" data-uid="${escapeHtml(e.client)}" style="padding:2px 8px;font-size:0.75rem;background:#fee2e2;color:#991b1b;border:1px solid #fca5a5;border-radius:var(--radius);cursor:pointer;">Cancel</button>`:'';return `<tr><td style="white-space:nowrap;">${formatEpoch(e.timestamp)}</td><td>${escapeHtml(e.site||'--')}</td><td style="font-size:0.85rem;font-family:ui-monospace,monospace;">${escapeHtml(e.client||'--')}</td><td>${typeBadge(e.type)}</td><td>${statusBadge(e.status)}</td><td style="font-size:0.85rem;">${escapeHtml(e.detail||'')}</td><td>${cancelBtn}</td></tr>`;}).join('');const cab=document.getElementById('cancelAllBtn');if(cab){const hasPending=allEntries.some(e=>e.type==='config'&&e.status==='outbox');cab.style.display=hasPending?'inline-block':'none';}}async function loadLog(){try{const res=await fetch('/api/transmission-log');if(!res.ok)throw new Error('Failed to load');const data=await res.json();allEntries=data.entries||[];populateFilters();renderTable();}catch(err){logBody.innerHTML='<tr><td colspan="7" class="empty-state">Error: '+escapeHtml(err.message)+'</td></tr>';}}logBody.addEventListener('click',e=>{const b=e.target.closest('button.tl-cancel');if(b)cancelPendingConfig(b.dataset.uid);});document.getElementById('refreshBtn').addEventListener('click',loadLog);typeFilter.addEventListener('change',renderTable);statusFilter.addEventListener('change',renderTable);searchInput.addEventListener('input',renderTable);)HTML"
-R"HTML(document.getElementById('exportBtn').addEventListener('click',()=>{let csv='Date/Time,Site,Client ID,Type,Status,Detail\n';const filtered=getFilteredEntries();filtered.forEach(e=>{const dt=e.timestamp?new Date(e.timestamp*1000).toISOString():'';csv+=`"${dt}","${e.site||''}","${e.client||''}","${e.type||''}","${e.status||''}","${(e.detail||'').replace(/"/g,'""')}"\n`;});const blob=new Blob([csv],{type:'text/csv'});const url=URL.createObjectURL(blob);const a=document.createElement('a');a.href=url;a.download='transmission_log.csv';a.click();URL.revokeObjectURL(url);showToast('CSV exported');});document.getElementById('cancelAllBtn').addEventListener('click',cancelAllPendingConfigs);)HTML"
+static const char TRANSMISSION_LOG_HTML[] PROGMEM = R"HTML(<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Transmission Log - TankAlarm</title><link rel="stylesheet" href="/style.css"></head><body data-theme="light"><header><div class="bar"><div class="brand">TankAlarm</div><div class="header-actions"><button class="pause-btn" id="pauseBtn" aria-label="Resume data flow" style="display:none">Unpause</button><a class="pill secondary" href="/">Dashboard</a><a class="pill secondary" href="/client-console">Client Console</a><a class="pill secondary" href="/historical">History</a><a class="pill secondary" href="/contacts">Contacts</a><a class="pill" href="/server-settings">Server Settings</a><button class="pill secondary" onclick="fetch('/api/logout',{method:'POST'}).finally(()=>{localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login'})">Logout</button></div></div></header><main><div class="card"><h2>Outbound Transmission Log</h2><p style="color:var(--muted);margin-bottom:16px;">Messages between this server and its clients, viewers, phones and mailboxes, newest first. The server keeps the last 50, and none over a restart. "Outbox" means that the server's Notecard has taken the message for sending. A configuration is "Applied" once its client has confirmed it.</p><div class="controls"><button id="refreshBtn">Refresh</button><select id="typeFilter"><option value="all">All Types</option></select><select id="statusFilter"><option value="all">All Statuses</option></select><input type="text" id="searchInput" placeholder="Filter by site or client..." style="max-width:250px;"><button class="secondary" id="exportBtn">Export CSV</button><button class="secondary" id="cancelAllBtn" style="display:none;background:#fee2e2;color:#991b1b;border-color:#fca5a5;">Cancel All Pending</button></div><table><thead><tr><th>Date/Time</th><th>Site</th><th>Client ID</th><th>Type</th><th>Status</th><th>Detail</th><th style="width:80px;">Actions</th></tr></thead><tbody id="logBody"><tr><td colspan="7" class="empty-state">Loading...</td></tr></tbody></table></div></main><div id="toast"></div><script>(async ()=>{const token=localStorage.getItem('tankalarm_token');const _s=localStorage.getItem('tankalarm_session');if(!token||!_s){window.location.href='/login?redirect='+encodeURIComponent(window.location.pathname);return;}const _F=window.fetch;window.fetch=function(u,o){if(!o)o={};if(!o.headers)o.headers={};if(o.headers instanceof Headers)o.headers.set('X-Session',_s);else o.headers['X-Session']=_s;return _F.call(window,u,o).then(function(r){if(r.status===401){localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login?reason=expired';}return r;});};async function _ckSess(){const sid=localStorage.getItem('tankalarm_session');if(!sid){window.location.href='/login?reason=expired';return;}try{const r=await fetch('/api/session/check');const d=await r.json();if(!d.valid){localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login?reason=expired';}}catch(e){}}document.addEventListener('visibilitychange',()=>{if(!document.hidden)_ckSess();});setInterval(_ckSess,30000);)HTML"
+R"HTML(const toast=document.getElementById('toast');const logBody=document.getElementById('logBody');const typeFilter=document.getElementById('typeFilter');const statusFilter=document.getElementById('statusFilter');const searchInput=document.getElementById('searchInput');let allEntries=[];function showToast(m,e){toast.textContent=m;toast.style.background=e?'#dc2626':'#0284c7';toast.classList.add('show');clearTimeout(toast._t);toast._t=setTimeout(()=>toast.classList.remove('show'),Math.max(2500,String(m).split(/\s+/).length*300));}function escapeHtml(s){if(!s)return'';return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#039;');}function formatEpoch(e){if(!e)return'--';const d=new Date(e*1000);if(isNaN(d.getTime()))return'--';return d.toLocaleString(undefined,{month:'numeric',day:'numeric',year:'numeric',hour:'numeric',minute:'2-digit',hour12:true});}function statusBadge(s){const colors={outbox:'#fef3c7;color:#92400e',sent:'#d1fae5;color:#065f46',applied:'#d1fae5;color:#065f46',failed:'#fee2e2;color:#991b1b',error:'#fee2e2;color:#991b1b',stalled:'#fee2e2;color:#991b1b',cancelled:'#e5e7eb;color:#6b7280'};const bg=colors[s]||'#e5e7eb;color:#374151';return `<span style="display:inline-block;padding:2px 8px;font-size:0.75rem;font-weight:600;background:${bg};border-radius:var(--radius);">${escapeHtml(s)}</span>`;})HTML"
+R"HTML(function typeBadge(t){const colors={sms:'#dbeafe;color:#1e40af',email:'#fce7f3;color:#9d174d',config:'#e0e7ff;color:#3730a3',relay:'#fef3c7;color:#92400e',relay_clear:'#fef3c7;color:#92400e',viewer_summary:'#d1fae5;color:#065f46',serial_request:'#f3e8ff;color:#6b21a8',location_request:'#ccfbf1;color:#0f766e'};const bg=colors[t]||'#e5e7eb;color:#374151';return `<span style="display:inline-block;padding:2px 8px;font-size:0.75rem;font-weight:600;background:${bg};border-radius:var(--radius);">${escapeHtml(t)}</span>`;}const KNOWN_TYPES=['sms','email','config','relay','relay_clear','ota','alarm','sync_request','telemetry_request','viewer_summary','viewer_contacts','archive','stale'];const KNOWN_STATUSES=['outbox','sent','failed','error','cancelled','applied','stalled','optout','optin','snooze','unsnooze','inbound','pruned','auto-removed'];const LABELS={sms:'SMS',email:'Email',ota:'OTA',optout:'Opt-out',optin:'Opt-in'};function labelFor(v){return LABELS[v]||String(v).replace(/[_-]+/g,' ').replace(/\b\w/g,c=>c.toUpperCase());}function fillSelect(sel,known,present,allLabel){const cur=sel.value;const vals=[...new Set([...known,...present])];sel.innerHTML='<option value="all">'+allLabel+'</option>'+vals.map(v=>`<option value="${escapeHtml(v)}">${escapeHtml(labelFor(v))}</option>`).join('');sel.value=cur;if(sel.value!==cur)sel.value='all';}function populateFilters(){fillSelect(typeFilter,KNOWN_TYPES,allEntries.map(e=>e.type).filter(Boolean),'All Types');fillSelect(statusFilter,KNOWN_STATUSES,allEntries.map(e=>e.status).filter(Boolean),'All Statuses');}function getFilteredEntries(){const tf=typeFilter.value;const sf=statusFilter.value;const search=searchInput.value.toLowerCase().trim();let filtered=allEntries;if(tf!=='all')filtered=filtered.filter(e=>e.type===tf);if(sf!=='all')filtered=filtered.filter(e=>e.status===sf);if(search)filtered=filtered.filter(e=>(e.site||'').toLowerCase().includes(search)||(e.client||'').toLowerCase().includes(search)||(e.detail||'').toLowerCase().includes(search));return filtered;}/* The configurations on their way: a client's newest one, while neither its answer nor an end of the tries follows it. Entries are newest first. */function waitingConfigs(){const newest=new Map();allEntries.forEach(e=>{if(e.type==='config'&&e.client&&!newest.has(e.client))newest.set(e.client,e);});return new Set([...newest.values()].filter(e=>e.status==='outbox'));}function renderTable(){const waiting=waitingConfigs();const cab=document.getElementById('cancelAllBtn');if(cab)cab.style.display=waiting.size?'inline-block':'none';const filtered=getFilteredEntries();if(filtered.length===0){logBody.innerHTML='<tr><td colspan="7" class="empty-state">No matching transmissions found.</td></tr>';return;}logBody.innerHTML=filtered.map(e=>{const cancelBtn=waiting.has(e)?`<button class="tl-cancel" data-uid="${escapeHtml(e.client)}" style="padding:2px 8px;font-size:0.75rem;background:#fee2e2;color:#991b1b;border:1px solid #fca5a5;border-radius:var(--radius);cursor:pointer;">Cancel</button>`:'';return `<tr><td style="white-space:nowrap;">${formatEpoch(e.timestamp)}</td><td>${escapeHtml(e.site||'--')}</td><td style="font-size:0.85rem;font-family:ui-monospace,monospace;">${escapeHtml(e.client||'--')}</td><td>${typeBadge(e.type)}</td><td>${statusBadge(e.status)}</td><td style="font-size:0.85rem;">${escapeHtml(e.detail||'')}</td><td>${cancelBtn}</td></tr>`;}).join('');}async function loadLog(){try{const res=await fetch('/api/transmission-log');if(!res.ok)throw new Error('Failed to load');const data=await res.json();allEntries=data.entries||[];populateFilters();renderTable();}catch(err){logBody.innerHTML='<tr><td colspan="7" class="empty-state">Error: '+escapeHtml(err.message)+'</td></tr>';}}logBody.addEventListener('click',e=>{const b=e.target.closest('button.tl-cancel');if(b)cancelPendingConfig(b.dataset.uid);});document.getElementById('refreshBtn').addEventListener('click',loadLog);typeFilter.addEventListener('change',renderTable);statusFilter.addEventListener('change',renderTable);searchInput.addEventListener('input',renderTable);)HTML"
+R"HTML(document.getElementById('exportBtn').addEventListener('click',()=>{let csv='Date/Time,Site,Client ID,Type,Status,Detail\n';const filtered=getFilteredEntries();filtered.forEach(e=>{const dt=e.timestamp?new Date(e.timestamp*1000).toISOString():'';csv+=[dt,e.site,e.client,e.type,e.status,e.detail].map(v=>'"'+String(v||'').replace(/"/g,'""')+'"').join(',')+'\n';});const blob=new Blob([csv],{type:'text/csv'});const url=URL.createObjectURL(blob);const a=document.createElement('a');a.href=url;a.download='transmission_log.csv';a.click();URL.revokeObjectURL(url);showToast('CSV exported');});document.getElementById('cancelAllBtn').addEventListener('click',cancelAllPendingConfigs);)HTML"
 R"HTML(async function cancelPendingConfig(clientUid){if(!confirm('Cancel pending config dispatch for '+clientUid+'? This will stop auto-retries and purge unsent notes from the Notecard outbox.'))return;try{const res=await fetch('/api/config/cancel',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({client:clientUid})});const text=await res.text();if(res.ok){showToast(text||'Config dispatch cancelled');}else{showToast(text||'Cancel failed',true);}await loadLog();}catch(err){showToast('Error: '+err.message,true);}}async function cancelAllPendingConfigs(){if(!confirm('Cancel ALL pending config dispatches? This will stop all auto-retries.'))return;try{const res=await fetch('/api/config/cancel',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({})});const text=await res.text();if(res.ok){showToast(text||'All pending configs cancelled');}else{showToast(text||'Cancel failed',true);}await loadLog();}catch(err){showToast('Error: '+err.message,true);}}loadLog();setInterval(loadLog,15000);})();</script></body></html>)HTML";
 
-static const char LOGIN_HTML[] PROGMEM = R"HTML(<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Login - TankAlarm</title><link rel="stylesheet" href="/style.css"></head><body data-theme="light"><div id="loading-overlay"><div class="spinner"></div></div><script>setTimeout(function(){var o=document.getElementById('loading-overlay');if(o)o.style.display='none'},5000)</script><main><h1 class="login-title"><span class="brand">TankAlarm</span> Login</h1><p>Enter your PIN to access the dashboard.</p><form id="loginForm" class="login-form"><input type="password" id="pin" class="pin-input" placeholder="Enter PIN" required autocomplete="current-password" pattern="\d{4}" title="4-digit PIN"><button type="submit" class="login-button">Login</button><div id="error" class="error">Invalid PIN</div></form></main><script>function sanitizeRedirect(value){if(!value||value.charAt(0)!=='/')return'/';if(value.startsWith('//'))return'/';if(value.toLowerCase().startsWith('/login'))return'/';return value;}window.addEventListener('load',()=>{localStorage.removeItem('tankalarm_session');const ov=document.getElementById('loading-overlay');if(ov){ov.style.display='none';ov.classList.add('hidden');}const params=new URLSearchParams(window.location.search);if(params.get('reason')==='expired'){const e=document.getElementById('error');e.textContent='Session expired \u2014 another user logged in';e.style.display='block';}});document.getElementById("loginForm").addEventListener("submit",async(e)=>{e.preventDefault();const pin=document.getElementById("pin").value;try{const res=await fetch("/api/login",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({pin})});if(res.ok){const data=await res.json();localStorage.setItem("tankalarm_token","1");localStorage.setItem("tankalarm_session",data.session||"cookie");const params=new URLSearchParams(window.location.search);window.location.href=sanitizeRedirect(params.get("redirect"));}else{let msg="Invalid PIN";if(res.status!==401){let text="";try{text=await res.text();}catch(_){}try{const j=JSON.parse(text);text=j.message||j.error||text;}catch(_){}msg=text||("Login failed (HTTP "+res.status+")");}document.getElementById("error").textContent=msg;document.getElementById("error").style.display="block";}}catch(err){document.getElementById("error").textContent="Connection failed: "+err.message;document.getElementById("error").style.display="block";}});</script></body></html>)HTML";
+static const char LOGIN_HTML[] PROGMEM = R"HTML(<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Login - TankAlarm</title><link rel="stylesheet" href="/style.css"></head><body data-theme="light"><div id="loading-overlay"><div class="spinner"></div></div><script>setTimeout(function(){var o=document.getElementById('loading-overlay');if(o)o.style.display='none'},5000)</script><main><h1 class="login-title"><span class="brand">TankAlarm</span> Login</h1><p>Enter your PIN to access the dashboard.</p><form id="loginForm" class="login-form"><input type="password" id="pin" class="pin-input" placeholder="Enter PIN" required autocomplete="current-password" pattern="\d{4}" title="4-digit PIN"><button type="submit" class="login-button">Login</button><div id="error" class="error">Invalid PIN</div></form></main><script>/* Only to a page of this server, and by its whole address: the browser itself says where a value leads. */function sanitizeRedirect(value){try{const u=new URL(value||'/',window.location.origin);if(u.origin===window.location.origin&&!u.pathname.toLowerCase().startsWith('/login'))return u.href;}catch(_){}return'/';}window.addEventListener('load',()=>{localStorage.removeItem('tankalarm_session');const ov=document.getElementById('loading-overlay');if(ov){ov.style.display='none';ov.classList.add('hidden');}const params=new URLSearchParams(window.location.search);if(params.get('reason')==='expired'){const e=document.getElementById('error');e.textContent='Session expired \u2014 another user logged in';e.style.display='block';}});document.getElementById("loginForm").addEventListener("submit",async(e)=>{e.preventDefault();const pin=document.getElementById("pin").value;try{const res=await fetch("/api/login",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({pin})});if(res.ok){const data=await res.json();localStorage.setItem("tankalarm_token","1");localStorage.setItem("tankalarm_session",data.session||"cookie");const params=new URLSearchParams(window.location.search);window.location.href=sanitizeRedirect(params.get("redirect"));}else{let msg="Invalid PIN";if(res.status!==401){let text="";try{text=await res.text();}catch(_){}try{const j=JSON.parse(text);text=j.message||j.error||text;}catch(_){}msg=text||("Login failed (HTTP "+res.status+")");}document.getElementById("error").textContent=msg;document.getElementById("error").style.display="block";}}catch(err){document.getElementById("error").textContent="Connection failed: "+err.message;document.getElementById("error").style.display="block";}});</script></body></html>)HTML";
 
-static const char CONTACTS_MANAGER_HTML[] PROGMEM = R"HTML(<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Contacts - TankAlarm</title><link rel="stylesheet" href="/style.css"></head><body data-theme="light"><header><div class="bar"><div class="brand">TankAlarm</div><div class="header-actions"><button class="pause-btn" id="pauseBtn" aria-label="Resume data flow" style="display:none">Unpause</button><a class="pill secondary" href="/">Dashboard</a><a class="pill secondary" href="/client-console">Client Console</a><a class="pill secondary" href="/historical">History</a><a class="pill" href="/contacts">Contacts</a><a class="pill secondary" href="/server-settings">Server Settings</a><button class="pill secondary" onclick="fetch('/api/logout',{method:'POST'}).finally(()=>{localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login'})">Logout</button></div></div></header><main><div class="card"><h2>Contacts</h2><div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 20px;"><div class="filter-section"><div class="filter-group"><label>Filter by View</label><select id="viewFilter"><option value="all">All Contacts</option><option value="site">By Site</option><option value="alarm">By Alarm</option></select></div><div class="filter-group" id="siteFilterGroup" style="display: none;"><label>Select Site</label><select id="siteSelect"><option value="">All Sites</option></select></div><div class="filter-group" id="alarmFilterGroup" style="display: none;"><label>Select Alarm</label><select id="alarmSelect"><option value="">All Alarms</option></select></div></div><)HTML" R"HTML(button class="btn btn-primary" onclick="openAddContactModal()">+ Add Contact</button></div><div id="contactsList" class="contact-list"><div class="empty-state">No contacts configured. Click "+ Add Contact" to get started.</div></div></div><div class="card"><h2>SMS Opt-Out List</h2><p style="color: var(--muted); margin-bottom: 16px;">Numbers that replied STOP receive no SMS until they text START (Twilio also blocks them at the carrier level). Newly enrolled SMS recipients automatically get a welcome message. Setup: <a href="/sms-setup">SMS Setup Guide</a>.</p><div id="optOutList" class="daily-report-list"><div class="empty-state">No opted-out numbers.</div></div></div><div class="card"><h2>Email Opt-Out List</h2><p style="color: var(--muted); margin-bottom: 16px;">Addresses that unsubscribed receive no email of any kind, including daily reports. Recipients can reply STOP if the optional reply-forwarder is wired &mdash; see the <a href="/email-setup">Email Setup Guide</a>.</p><div id="emailOptOutList" class="daily-report-list"><div class="empty-state">No opted-out addresses.</div></div></div><div class="card"><h2>Daily Report</h2><p style="color: var(--muted); margin-bottom: 16px;">Master settings for the daily summary email: recipients, send time, and time zone. Customize the email layout with the <a href="/email-format">Daily Report Editor</a>.</p><div class="form-grid" style="margin-bottom:12px;"><div class="form-field"><label>Send Time (local)</label><input type="time" id="dailyTimeInput" value="05:00"></div><div class="form-field"><label>Time Zone</label><select id="dailyTzSelect"><option value="0">UTC</option><option value="-300">US Eastern (UTC-5)</option><option value="-360">US Central (UTC-6)</option><option value="-420">US Mountain (UTC-7)</option><option value="-480">US Pacific (UTC-8)</option><option value="-540">US Alaska (UTC-9)</option><option value="-600">US Hawaii (UTC-10)</option></select></div><div class="form-field"><label for="dailyDstToggle">Daylight Saving Time</label><label class="check-box"><input type="checkbox" id="dailyDstToggle"> Observe DST (+1h)</label></div></div><p style="color:var(--muted);font-size:0.8rem;margin:0 0 16px;">Zones use their standard-time offset — tick the DST box while daylight saving is in effect.</p><div class="daily-report-section"><div id="dailyReportList" class="daily-report-list"><div class="empty-state">No daily report recipients configured.</div></div><button class="btn btn-secondary" onclick="openAddDailyReportModal()">+ Add Recipient</button></div></div></main><div id="contactModal" class="modal hidden"><div class="modal-content"><div class="modal-header"><h2 id="modalTitle">Add Contact</h2><button class="modal-close" onclick="closeContactModal()">&times;</button></div><form id="contactForm"><div class="form-grid"><div class="form-field"><label>Name *</label><input type="text" id="contactName" required></div><div class="form-field"><label>Phone Number</label><input type="tel" id="contactPhone" placeholder="+15551234567"></div><div class="form-field"><label>Email Address</label><input type="email" id="contactEmail" placeholder="contact@example.com"></div></div><h3>Alarm Associations</h3><p style="color: var(--muted); font-size: 0.9rem; margin-bottom: 12px;">Select which alarms should trigger notifications to this contact.</p><div id="alarmAssociations" class="form-grid"></div><div style="display: flex; gap: 12px; justify-content: flex-end; margin-top: 24px;"><button type="button" class="btn btn-secondary" onclick="closeContactModal()">Cancel</button><button type="submit" class="btn btn-primary">Save Contact</button></div></form></div></div><div id="dailyReportModal" class="modal hidden"><div class="modal-content"><div class="modal-header"><h2>Add Daily Report Recipient</h2><button class="modal-close" onclick="closeDailyReportModal()">&times;</button></div><for)HTML" R"HTML(m id="dailyReportForm"><div class="form-grid"><div class="form-field"><label>Select Contact</label><select id="dailyReportContactSelect" required><option value="">Choose a contact...</option></select></div></div><div style="display: flex; gap: 12px; justify-content: flex-end; margin-top: 24px;"><button type="button" class="btn btn-secondary" onclick="closeDailyReportModal()">Cancel</button><button type="submit" class="btn btn-primary">Add Recipient</button></div></form></div></div><div id="toast"></div><script>(async ()=>{const token=localStorage.getItem('tankalarm_token');const _s=localStorage.getItem('tankalarm_session');if(!token||!_s){window.location.href='/login?redirect='+encodeURIComponent(window.location.pathname);return;}const _F=window.fetch;window.fetch=function(u,o){if(!o)o={};if(!o.headers)o.headers={};if(o.headers instanceof Headers)o.headers.set('X-Session',_s);else o.headers['X-Session']=_s;return _F.call(window,u,o).then(function(r){if(r.status===401){localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login?reason=expired';}return r;});};async function _ckSess(){const sid=localStorage.getItem('tankalarm_session');if(!sid){window.location.href='/login?reason=expired';return;}try{const r=await fetch('/api/session/check');const d=await r.json();if(!d.valid){localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login?reason=expired';}}catch(e){}}document.addEventListener('visibilitychange',()=>{if(!document.hidden)_ckSess();});setInterval(_ckSess,30000);/* PAUSE LOGIC */const pause_els={btn:document.getElementById('pauseBtn'),toast:document.getElementById('toast')};
+static const char CONTACTS_MANAGER_HTML[] PROGMEM = R"HTML(<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Contacts - TankAlarm</title><link rel="stylesheet" href="/style.css"></head><body data-theme="light"><header><div class="bar"><div class="brand">TankAlarm</div><div class="header-actions"><button class="pause-btn" id="pauseBtn" aria-label="Resume data flow" style="display:none">Unpause</button><a class="pill secondary" href="/">Dashboard</a><a class="pill secondary" href="/client-console">Client Console</a><a class="pill secondary" href="/historical">History</a><a class="pill" href="/contacts">Contacts</a><a class="pill secondary" href="/server-settings">Server Settings</a><button class="pill secondary" onclick="fetch('/api/logout',{method:'POST'}).finally(()=>{localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login'})">Logout</button></div></div></header><main><div class="card"><h2>Contacts</h2><div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 20px;"><div class="filter-section"><div class="filter-group"><label>Filter by View</label><select id="viewFilter"><option value="all">All Contacts</option><option value="site">By Site</option><option value="alarm">By Alarm</option></select></div><div class="filter-group" id="siteFilterGroup" style="display: none;"><label>Select Site</label><select id="siteSelect"><option value="">All Sites</option></select></div><div class="filter-group" id="alarmFilterGroup" style="display: none;"><label>Select Alarm</label><select id="alarmSelect"><option value="">All Alarms</option></select></div></div><)HTML" R"HTML(button class="btn btn-primary" onclick="openAddContactModal()">+ Add Contact</button></div><div id="contactsList" class="contact-list"><div class="empty-state">No contacts configured. Click "+ Add Contact" to get started.</div></div></div><div class="card"><h2>SMS Opt-Out List</h2><p style="color: var(--muted); margin-bottom: 16px;">Numbers that replied STOP receive no SMS until they text START (Twilio also blocks them at the carrier level). Newly enrolled SMS recipients automatically get a welcome message. Setup: <a href="/sms-setup">SMS Setup Guide</a>.</p><div id="optOutList" class="daily-report-list"><div class="empty-state">No opted-out numbers.</div></div></div><div class="card"><h2>Email Opt-Out List</h2><p style="color: var(--muted); margin-bottom: 16px;">Addresses that unsubscribed receive no email of any kind, including daily reports. Recipients can reply STOP if the optional reply-forwarder is wired &mdash; see the <a href="/email-setup">Email Setup Guide</a>.</p><div id="emailOptOutList" class="daily-report-list"><div class="empty-state">No opted-out addresses.</div></div></div><div class="card"><h2>Daily Report</h2><p style="color: var(--muted); margin-bottom: 16px;">Master settings for the daily summary email: recipients, send time, and time zone. Customize the email layout with the <a href="/email-format">Daily Report Editor</a>.</p><div class="form-grid" style="margin-bottom:12px;"><div class="form-field"><label>Send Time (local)</label><input type="time" id="dailyTimeInput" value="05:00"></div><div class="form-field"><label>Time Zone</label><select id="dailyTzSelect"><option value="0">UTC</option><option value="-300">US Eastern (UTC-5)</option><option value="-360">US Central (UTC-6)</option><option value="-420">US Mountain (UTC-7)</option><option value="-480">US Pacific (UTC-8)</option><option value="-540">US Alaska (UTC-9)</option><option value="-600">US Hawaii (UTC-10)</option></select></div><div class="form-field"><label for="dailyDstToggle">Daylight Saving Time</label><label class="check-box"><input type="checkbox" id="dailyDstToggle"> Observe DST (+1h)</label></div></div><p style="color:var(--muted);font-size:0.8rem;margin:0 0 16px;">Zones use their standard-time offset — tick the DST box while daylight saving is in effect.</p><div class="daily-report-section"><div id="dailyReportList" class="daily-report-list"><div class="empty-state">No daily report recipients configured.</div></div><button class="btn btn-secondary" onclick="openAddDailyReportModal()">+ Add Recipient</button></div></div></main><div id="contactModal" class="modal hidden"><div class="modal-content"><div class="modal-header"><h2 id="modalTitle">Add Contact</h2><button class="modal-close" onclick="closeContactModal()">&times;</button></div><form id="contactForm"><div class="form-grid"><div class="form-field"><label>Name *</label><input type="text" id="contactName" required></div><div class="form-field"><label>Phone Number</label><input type="tel" id="contactPhone" placeholder="+15551234567"></div><div class="form-field"><label>Email Address</label><input type="email" id="contactEmail" placeholder="contact@example.com"></div></div><h3>Alarm Associations</h3><p style="color: var(--muted); font-size: 0.9rem; margin-bottom: 12px;">Tick the sensors whose alarms this contact is told of by text or email. With none ticked, it is told of every sensor's alarms. Messages about a whole site, such as a flat battery, go to every contact with SMS or Email Alerts on.</p><div id="alarmAssociations" class="form-grid"></div><div style="display: flex; gap: 12px; justify-content: flex-end; margin-top: 24px;"><button type="button" class="btn btn-secondary" onclick="closeContactModal()">Cancel</button><button type="submit" class="btn btn-primary">Save Contact</button></div></form></div></div><div id="dailyReportModal" class="modal hidden"><div class="modal-content"><div class="modal-header"><h2>Add Daily Report Recipient</h2><button class="modal-close" onclick="closeDailyReportModal()">&times;</button></div><for)HTML" R"HTML(m id="dailyReportForm"><div class="form-grid"><div class="form-field"><label>Select Contact</label><select id="dailyReportContactSelect" required><option value="">Choose a contact...</option></select></div></div><div style="display: flex; gap: 12px; justify-content: flex-end; margin-top: 24px;"><button type="button" class="btn btn-secondary" onclick="closeDailyReportModal()">Cancel</button><button type="submit" class="btn btn-primary">Add Recipient</button></div></form></div></div><div id="toast"></div><script>(async ()=>{const token=localStorage.getItem('tankalarm_token');const _s=localStorage.getItem('tankalarm_session');if(!token||!_s){window.location.href='/login?redirect='+encodeURIComponent(window.location.pathname);return;}const _F=window.fetch;window.fetch=function(u,o){if(!o)o={};if(!o.headers)o.headers={};if(o.headers instanceof Headers)o.headers.set('X-Session',_s);else o.headers['X-Session']=_s;return _F.call(window,u,o).then(function(r){if(r.status===401){localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login?reason=expired';}return r;});};async function _ckSess(){const sid=localStorage.getItem('tankalarm_session');if(!sid){window.location.href='/login?reason=expired';return;}try{const r=await fetch('/api/session/check');const d=await r.json();if(!d.valid){localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login?reason=expired';}}catch(e){}}document.addEventListener('visibilitychange',()=>{if(!document.hidden)_ckSess();});setInterval(_ckSess,30000);/* PAUSE LOGIC */const pause_els={btn:document.getElementById('pauseBtn'),toast:document.getElementById('toast')};
 const pause_state={paused:false};if(pause_els.btn)pause_els.btn.addEventListener('click',togglePauseFlow);if(pause_els.btn)pause_els.btn.addEventListener('mouseenter',()=>{if(pause_state.paused)pause_els.btn.textContent='Resume';});if(pause_els.btn)pause_els.btn.addEventListener('mouseleave',()=>{renderPauseBtn();});await fetch('/api/clients?summary=1').then(r=>r.json()).then(d=>{if(d&&d.srv){pause_state.paused=!!d.srv.ps;renderPauseBtn();}}).catch(e=>console.error('Failed to load pause state',e));
 funct)HTML" R"HTML(ion showPauseToast(message,isError){if(!pause_els.toast)return;const t=pause_els.toast;t.textContent=message;t.style.background=isError?'#dc2626':'#0284c7';t.classList.add('show');setTimeout(()=>t.classList.remove('show'),2500);}
 funct)HTML" R"HTML(ion renderPauseBtn(){const btn=pause_els.btn;if(!btn)return;if(pause_state.paused){btn.classList.add('paused');btn.style.display='';btn.textContent='Unpause';btn.title='Resume data flow';}else{btn.classList.remove('paused');btn.style.display='none';}}
-async funct)HTML" R"HTML(ion togglePauseFlow(){const targetPaused=!pause_state.paused;try{const res=await fetch('/api/pause',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({paused:targetPaused})});if(!res.ok){const text=await res.text();throw new Error(text||'Pause toggle failed');}const data=await res.json();pause_state.paused=!!data.paused;renderPauseBtn();showPauseToast(pause_state.paused?'Paused for maintenance':'Resumed');}catch(err){showPauseToast(err.message||'Pause toggle failed',true);}}let contacts = [];let dailyReportRecipients = [];let smsAlertRecipients = [];let emailAlertRecipients = [];let sites = [];let alarms = [];let editingContactId = null;let smsOptOut = [];let emailOptOut = [];let dailySchedule={hour:5,minute:0,tzOffsetMinutes:0,dst:false};function renderDailySchedule(){const t=document.getElementById('dailyTimeInput');const z=document.getElementById('dailyTzSelect');const d=document.getElementById('dailyDstToggle');if(!t||!z||!d)return;t.value=String(dailySchedule.hour||0).padStart(2,'0')+':'+String(dailySchedule.minute||0).padStart(2,'0');z.value=String(dailySchedule.tzOffsetMinutes||0);if(z.selectedIndex<0)z.value='0';d.checked=!!dailySchedule.dst;}function scheduleChanged(){const t=document.getElementById('dailyTimeInput');const z=document.getElementById('dailyTzSelect');const d=document.getElementById('dailyDstToggle');const parts=(t.value||'05:00').split(':');dailySchedule={hour:Math.min(23,Math.max(0,parseInt(parts[0],10)||0)),minute:Math.min(59,Math.max(0,parseInt(parts[1],10)||0)),tzOffsetMinutes:parseInt(z.value,10)||0,dst:!!d.checked};saveData();}function normEmail(e){return String(e||'').trim().toLowerCase();}function isEmailOptedOutJs(e){return emailOptOut.some(o=>normEmail(o)===normEmail(e));}function renderEmailOptOutList(){const container=document.getElementById('emailOptOutList');if(!container)return;if(emailOptOut.length===0){container.innerHTML='<div class="empty-state">No opted-out addresses.</div>';return;}container.innerHTML=emailOptOut.map(adr=>{const c=contacts.find(x=>x.email&&normEmail(x.email)===normEmail(adr));return ` <div class="daily-report-item"><div><strong>${escapeHtml(adr)}</strong>${c?` - ${escapeHtml(c.name)}`:''}</div><button class="btn btn-small btn-danger" data-optout-email="${escapeHtml(adr)}" data-action="remove-email-optout">Remove</button></div> `;}).join('');container.querySelectorAll('[data-action="remove-email-optout"]').forEach(btn=>{btn.addEventListener('click',()=>removeEmailOptOut(btn.dataset.optoutEmail));});}function removeEmailOptOut(email){if(!confirm('Remove '+email+' from the email opt-out list?'))return;fetch('/api/email/optout',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'remove',email:email})}).then(r=>r.json()).then(d=>{if(d&&d.success){showToast('Removed from email opt-out list');loadData();}else{showToast('Failed to update email opt-out list',true);}}).catch(e=>showToast('Failed:'+(e&&e.message?e.message:e),true));}function normPhone(p){return String(p||'').replace(/[^+0-9]/g,'');}function isOptedOut(p){return smsOptOut.some(o=>normPhone(o)===normPhone(p));}function renderOptOutList(){const container=document.getElementById('optOutList');if(!container)return;if(smsOptOut.length===0){container.innerHTML='<div class="empty-state">No opted-out numbers.</div>';return;}container.innerHTML=smsOptOut.map(num=>{const c=contacts.find(x=>x.phone&&normPhone(x.phone)===normPhone(num));return ` <div class="daily-report-item"><div><strong>${escapeHtml(num)}</strong>${c?` - ${escapeHtml(c.name)}`:''}</div><button class="btn btn-small btn-danger" data-optout-phone="${escapeHtml(num)}" data-action="remove-optout">Remove</button></div> `;}).join('');container.querySelectorAll('[data-action="remove-optout"]').forEach(btn=>{btn.addEventListener('click',()=>removeOptOut(btn.dataset.optoutPhone));});}function removeOptOut(phone){if(!confirm('Remove '+phone+' from the opt-out list? If they texted STOP, they must also text START before Twilio resumes delivery.'))return;fetch('/api/sms/optout',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'remove',phone:phone})}).then(r=>r.json()).then(d=>{if(d&&d.success){showToast('Removed from opt-out list');loadData();}else{showToast('Failed to update opt-out list',true);}}).catch(e=>showToast('Failed:'+(e&&e.message?e.message:e),true));}funct)HTML" R"HTML(ion showToast(message,isError){const toast = document.getElementById('toast');toast.textContent = message;toast.style.background=isError?'#dc2626':'#0284c7';toast.classList.add('show');setTimeout(()=>{toast.classList.remove('show');},3000);}
+async funct)HTML" R"HTML(ion togglePauseFlow(){const targetPaused=!pause_state.paused;try{const res=await fetch('/api/pause',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({paused:targetPaused})});if(!res.ok){const text=await res.text();throw new Error(text||'Pause toggle failed');}const data=await res.json();pause_state.paused=!!data.paused;renderPauseBtn();showPauseToast(pause_state.paused?'Paused for maintenance':'Resumed');}catch(err){showPauseToast(err.message||'Pause toggle failed',true);}}let contacts = [];let dailyReportRecipients = [];let smsAlertRecipients = [];let emailAlertRecipients = [];let sites = [];let alarms = [];let editingContactId = null;let smsOptOut = [];let emailOptOut = [];let dailySchedule={hour:5,minute:0,tzOffsetMinutes:0,dst:false};function renderDailySchedule(){const t=document.getElementById('dailyTimeInput');const z=document.getElementById('dailyTzSelect');const d=document.getElementById('dailyDstToggle');if(!t||!z||!d)return;t.value=String(dailySchedule.hour||0).padStart(2,'0')+':'+String(dailySchedule.minute||0).padStart(2,'0');z.value=String(dailySchedule.tzOffsetMinutes||0);if(z.selectedIndex<0)z.value='0';d.checked=!!dailySchedule.dst;}function scheduleChanged(){const t=document.getElementById('dailyTimeInput');const z=document.getElementById('dailyTzSelect');const d=document.getElementById('dailyDstToggle');const parts=(t.value||'05:00').split(':');dailySchedule={hour:Math.min(23,Math.max(0,parseInt(parts[0],10)||0)),minute:Math.min(59,Math.max(0,parseInt(parts[1],10)||0)),tzOffsetMinutes:parseInt(z.value,10)||0,dst:!!d.checked};saveData();}function normEmail(e){return String(e||'').trim().toLowerCase();}function isEmailOptedOutJs(e){return emailOptOut.some(o=>normEmail(o)===normEmail(e));}function renderEmailOptOutList(){const container=document.getElementById('emailOptOutList');if(!container)return;if(emailOptOut.length===0){container.innerHTML='<div class="empty-state">No opted-out addresses.</div>';return;}container.innerHTML=emailOptOut.map(adr=>{const c=contacts.find(x=>x.email&&normEmail(x.email)===normEmail(adr));return ` <div class="daily-report-item"><div><strong>${escapeHtml(adr)}</strong>${c?` - ${escapeHtml(c.name)}`:''}</div><button class="btn btn-small btn-danger" data-optout-email="${escapeHtml(adr)}" data-action="remove-email-optout">Remove</button></div> `;}).join('');container.querySelectorAll('[data-action="remove-email-optout"]').forEach(btn=>{btn.addEventListener('click',()=>removeEmailOptOut(btn.dataset.optoutEmail));});}function removeEmailOptOut(email){if(!confirm('Remove '+email+' from the email opt-out list?'))return;fetch('/api/email/optout',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'remove',email:email})}).then(r=>r.json()).then(d=>{if(d&&d.success){showToast('Removed from email opt-out list');loadData();}else{showToast('Failed to update email opt-out list',true);}}).catch(e=>showToast('Failed:'+(e&&e.message?e.message:e),true));}function normPhone(p){return String(p||'').replace(/[^+0-9]/g,'');}function isOptedOut(p){return smsOptOut.some(o=>normPhone(o)===normPhone(p));}function renderOptOutList(){const container=document.getElementById('optOutList');if(!container)return;if(smsOptOut.length===0){container.innerHTML='<div class="empty-state">No opted-out numbers.</div>';return;}container.innerHTML=smsOptOut.map(num=>{const c=contacts.find(x=>x.phone&&normPhone(x.phone)===normPhone(num));return ` <div class="daily-report-item"><div><strong>${escapeHtml(num)}</strong>${c?` - ${escapeHtml(c.name)}`:''}</div><button class="btn btn-small btn-danger" data-optout-phone="${escapeHtml(num)}" data-action="remove-optout">Remove</button></div> `;}).join('');container.querySelectorAll('[data-action="remove-optout"]').forEach(btn=>{btn.addEventListener('click',()=>removeOptOut(btn.dataset.optoutPhone));});}function removeOptOut(phone){if(!confirm('Remove '+phone+' from the opt-out list? If they texted STOP, they must also text START before Twilio resumes delivery.'))return;fetch('/api/sms/optout',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'remove',phone:phone})}).then(r=>r.json()).then(d=>{if(d&&d.success){showToast('Removed from opt-out list');loadData();}else{showToast('Failed to update opt-out list',true);}}).catch(e=>showToast('Failed:'+(e&&e.message?e.message:e),true));}funct)HTML" R"HTML(ion showToast(message,isError){const toast = document.getElementById('toast');toast.textContent = message;toast.style.background=isError?'#dc2626':'#0284c7';toast.classList.add('show');clearTimeout(toast._t);toast._t=setTimeout(()=>{toast.classList.remove('show');},Math.max(3000,String(message).split(/\s+/).length*300));}
 funct)HTML" R"HTML(ion loadData(){fetch('/api/contacts').then(response => response.json().then(data =>{if(!response.ok){const e=new Error((data&&data.error)||('HTTP '+response.status));e.http=true;throw e;}return data;})).then(data =>{loadData.ok=true;contacts = data.contacts || [];dailyReportRecipients = data.dailyReportRecipients || [];smsAlertRecipients = data.smsAlertRecipients || [];emailAlertRecipients = data.emailAlertRecipients || [];smsOptOut = data.smsOptOut || [];emailOptOut = data.emailOptOut || [];dailySchedule = data.dailySchedule || dailySchedule;sites = data.sites || [];alarms = data.alarms || [];renderContacts();renderDailyReportRecipients();renderOptOutList();renderEmailOptOutList();renderDailySchedule();updateFilters();}).catch(err =>{console.error('Failed to load contacts:',err);showToast('Failed to load contacts data: ' +(err && err.message ? err.message:err)+(err && err.http ? '':'. Please check your network connection and try again.'),true);});}
 funct)HTML" R"HTML(ion saveData(){if(!loadData.ok){showToast('The contacts were not loaded, so nothing was saved. Reload the page and try again.',true);return;}fetch('/api/contacts',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({contacts:contacts,dailyReportRecipients:dailyReportRecipients,smsAlertRecipients:smsAlertRecipients,emailAlertRecipients:emailAlertRecipients,dailySchedule:dailySchedule})}).then(response => response.json()).then(data =>{if(data.success){if(data.saved===false){showToast('Saved in memory only: writing to flash failed, so these changes will be lost at the next reboot',true);}else{showToast('Changes saved successfully');}loadData();}else{showToast('Failed to save changes:' +(data.error || 'Unknown error'),true);}}).catch(err =>{console.error('Failed to save contacts:',err);showToast('Failed to save changes:' +(err && err.message ? err.message:err),true);});}document.getElementById('viewFilter').addEventListener('change',(e)=>{const view = e.target.value;document.getElementById('siteFilterGroup').style.display = view === 'site' ? 'block':'none';document.getElementById('alarmFilterGroup').style.display = view === 'alarm' ? 'block':'none';renderContacts();});document.getElementById('siteSelect').addEventListener('change',()=> renderContacts());document.getElementById('alarmSelect').addEventListener('change',()=> renderContacts());
-funct)HTML" R"HTML(ion updateFilters(){const siteSelect = document.getElementById('siteSelect');const alarmSelect = document.getElementById('alarmSelect');siteSelect.innerHTML = '<option value="">All Sites</option>';sites.forEach(site =>{const option = document.createElement('option');option.value = site;option.textContent = site;siteSelect.appendChild(option);});alarmSelect.innerHTML = '<option value="">All Alarms</option>';alarms.forEach(alarm =>{const option = document.createElement('option');option.value = alarm.id;option.textContent = `${alarm.site}- ${alarm.label}(${alarm.type})`;alarmSelect.appendChild(option);});}
-funct)HTML" R"HTML(ion renderContacts(){const container = document.getElementById('contactsList');const viewFilter = document.getElementById('viewFilter').value;const siteFilter = document.getElementById('siteSelect').value;const alarmFilter = document.getElementById('alarmSelect').value;let filteredContacts = contacts;if(viewFilter === 'site' && siteFilter){filteredContacts = contacts.filter(c => c.alarmAssociations && c.alarmAssociations.some(a =>{const alarm = alarms.find(al => al.id === a);return alarm && alarm.site === siteFilter;}));}else if(viewFilter === 'alarm' && alarmFilter){filteredContacts = contacts.filter(c => c.alarmAssociations && c.alarmAssociations.includes(alarmFilter));}if(filteredContacts.length === 0){container.innerHTML = '<div class="empty-state">No contacts match the current filter.</div>';return;}const rows = filteredContacts.map(contact =>{const associatedAlarms =(contact.alarmAssociations || []).map(alarmId => alarms.find(a => a.id === alarmId)).filter(a => a);return `<tr><td class="ct-name"><span>${escapeHtml(contact.name)}${contact.cat==='viewer'?' <span style="font-size:0.65rem;background:var(--chip);padding:2px 8px;border-radius:10px;vertical-align:middle;letter-spacing:0.5px;">VIEWER</span>':''}${contact.phone&&isOptedOut(contact.phone)?' <span style="font-size:0.65rem;background:#fee2e2;color:#b91c1c;padding:2px 8px;border-radius:10px;vertical-align:middle;letter-spacing:0.5px;">SMS OPT-OUT</span>':''}${contact.email&&isEmailOptedOutJs(contact.email)?' <span style="font-size:0.65rem;background:#ffedd5;color:#9a3412;padding:2px 8px;border-radius:10px;vertical-align:middle;letter-spacing:0.5px;">EMAIL OPT-OUT</span>':''}</span></td><td>${contact.phone?escapeHtml(contact.phone):'<span class="ct-muted">&mdash;</span>'}</td><td class="ct-email">${contact.email?escapeHtml(contact.email):'<span class="ct-muted">&mdash;</span>'}</td><td class="ct-center"><input type="checkbox" class="chan-sms" title="SMS alerts" data-contact-id="${escapeHtml(contact.id)}"${smsAlertRecipients.includes(contact.id)?' checked':''}${contact.phone?'':' disabled'}></td><td class="ct-center"><input type="checkbox" class="chan-email" title="Email alerts" data-contact-id="${escapeHtml(contact.id)}"${emailAlertRecipients.includes(contact.id)?' checked':''}${contact.email?'':' disabled'}></td><td class="ct-center"><button class="icon-btn" title="Edit contact" aria-label="Edit contact" data-contact-id="${escapeHtml(contact.id)}" data-action="edit">&#x270F;&#xFE0F;</button></td><td class="ct-center"><button class="icon-btn icon-btn-danger" title="Delete contact" aria-label="Delete contact" data-contact-id="${escapeHtml(contact.id)}" data-action="delete">&#x1F5D1;&#xFE0F;</button></td></tr>${associatedAlarms.length > 0 ? `<tr class="ct-assoc-row"><td colspan="7"><div class="ct-assoc">${associatedAlarms.map(alarm => `<span class="association-tag">${escapeHtml(alarm.site)} &mdash; ${escapeHtml(alarm.label)} (${escapeHtml(alarm.type)})<button class="remove-tag" title="Stop sending this alarm to this contact" aria-label="Remove alarm association" data-contact-id="${escapeHtml(contact.id)}" data-alarm-id="${escapeHtml(alarm.id)}">&times;</button></span>`).join('')}</div></td></tr>`:''}`;}).join('');container.innerHTML='<table class="contact-table"><thead><tr><th>Name</th><th>Phone</th><th class="ct-email">Email</th><th class="ct-center">SMS</th><th class="ct-center">Email Alerts</th><th class="ct-center">Edit</th><th class="ct-center">Delete</th></tr></thead><tbody>'+rows+'</tbody></table>';container.querySelectorAll('[data-action="edit"]').forEach(btn =>{btn.addEventListener('click',()=> editContact(btn.dataset.contactId));});container.querySelectorAll('[data-action="delete"]').forEach(btn =>{btn.addEventListener('click',()=> deleteContact(btn.dataset.contactId));});container.querySelectorAll('.chan-sms').forEach(cb =>{cb.addEventListener('change',()=>{const id=cb.dataset.contactId;if(cb.checked){if(!smsAlertRecipients.includes(id))smsAlertRecipients.push(id);}else{smsAlertRecipients=smsAlertRecipients.filter(r=>r!==id);}saveData();});});container.querySelectorAll('.chan-email').forEach(cb =>{cb.addEventListener('change',()=>{const id=cb.dataset.contactId;if(cb.checked){if(!emailAlertRecipients.includes(id))emailAlertRecipients.push(id);}else{emailAlertRecipients=emailAlertRecipients.filter(r=>r!==id);}saveData();});});container.querySelectorAll('.remove-tag').forEach(btn =>{btn.addEventListener('click',funct)HTML" R"HTML(ion(){removeAlarmAssociation(this.dataset.contactId,this.dataset.alarmId);});});}
+funct)HTML" R"HTML(ion updateFilters(){const siteSelect = document.getElementById('siteSelect');const alarmSelect = document.getElementById('alarmSelect');siteSelect.innerHTML = '<option value="">All Sites</option>';sites.forEach(site =>{const option = document.createElement('option');option.value = site;option.textContent = site;siteSelect.appendChild(option);});alarmSelect.innerHTML = '<option value="">All Alarms</option>';alarms.forEach(alarm =>{const option = document.createElement('option');option.value = alarm.id;option.textContent = alarmName(alarm.id);alarmSelect.appendChild(option);});}
+funct)HTML" R"HTML(ion chosenAlarms(c){return Array.isArray(c.alarmAssociations)?c.alarmAssociations:[];}/* No alarm chosen means all of them, as sendSmsAlert() and sendEmailAlert() on the server go by it. */funct)HTML" R"HTML(ion getsAllAlarms(c){return chosenAlarms(c).length===0&&(smsAlertRecipients.includes(c.id)||emailAlertRecipients.includes(c.id));}funct)HTML" R"HTML(ion alarmName(id){const a=alarms.find(x=>x.id===id);return a?`${a.site} \u2014 ${a.label||'Sensor'} (${a.type})`:`${id} (no longer set on this sensor)`;}
+funct)HTML" R"HTML(ion renderContacts(){const container = document.getElementById('contactsList');const viewFilter = document.getElementById('viewFilter').value;const siteFilter = document.getElementById('siteSelect').value;const alarmFilter = document.getElementById('alarmSelect').value;let filteredContacts = contacts;if(viewFilter === 'site' && siteFilter){filteredContacts = contacts.filter(c => getsAllAlarms(c)|| chosenAlarms(c).some(a =>{const alarm = alarms.find(al => al.id === a);return alarm && alarm.site === siteFilter;}));}else if(viewFilter === 'alarm' && alarmFilter){filteredContacts = contacts.filter(c => getsAllAlarms(c)|| chosenAlarms(c).includes(alarmFilter));}if(filteredContacts.length === 0){container.innerHTML = '<div class="empty-state">No contacts match the current filter.</div>';return;}const rows = filteredContacts.map(contact =>{const alarmTags = getsAllAlarms(contact)?'<span class="association-tag" title="No alarm is chosen for this contact, so it gets the alarms of every sensor. Edit the contact to choose.">All alarms</span>':chosenAlarms(contact).map(alarmId => `<span class="association-tag">${escapeHtml(alarmName(alarmId))}<button class="remove-tag" title="Stop sending this alarm to this contact" aria-label="Remove alarm association" data-contact-id="${escapeHtml(contact.id)}" data-alarm-id="${escapeHtml(alarmId)}">&times;</button></span>`).join('');return `<tr><td class="ct-name"><span>${escapeHtml(contact.name)}${contact.cat==='viewer'?' <span style="font-size:0.65rem;background:var(--chip);padding:2px 8px;border-radius:10px;vertical-align:middle;letter-spacing:0.5px;">VIEWER</span>':''}${contact.phone&&isOptedOut(contact.phone)?' <span style="font-size:0.65rem;background:#fee2e2;color:#b91c1c;padding:2px 8px;border-radius:10px;vertical-align:middle;letter-spacing:0.5px;">SMS OPT-OUT</span>':''}${contact.email&&isEmailOptedOutJs(contact.email)?' <span style="font-size:0.65rem;background:#ffedd5;color:#9a3412;padding:2px 8px;border-radius:10px;vertical-align:middle;letter-spacing:0.5px;">EMAIL OPT-OUT</span>':''}</span></td><td>${contact.phone?escapeHtml(contact.phone):'<span class="ct-muted">&mdash;</span>'}</td><td class="ct-email">${contact.email?escapeHtml(contact.email):'<span class="ct-muted">&mdash;</span>'}</td><td class="ct-center"><input type="checkbox" class="chan-sms" title="SMS alerts" data-contact-id="${escapeHtml(contact.id)}"${smsAlertRecipients.includes(contact.id)?' checked':''}${contact.phone?'':' disabled'}></td><td class="ct-center"><input type="checkbox" class="chan-email" title="Email alerts" data-contact-id="${escapeHtml(contact.id)}"${emailAlertRecipients.includes(contact.id)?' checked':''}${contact.email?'':' disabled'}></td><td class="ct-center"><button class="icon-btn" title="Edit contact" aria-label="Edit contact" data-contact-id="${escapeHtml(contact.id)}" data-action="edit">&#x270F;&#xFE0F;</button></td><td class="ct-center"><button class="icon-btn icon-btn-danger" title="Delete contact" aria-label="Delete contact" data-contact-id="${escapeHtml(contact.id)}" data-action="delete">&#x1F5D1;&#xFE0F;</button></td></tr>${alarmTags ? `<tr class="ct-assoc-row"><td colspan="7"><div class="ct-assoc">${alarmTags}</div></td></tr>`:''}`;}).join('');container.innerHTML='<table class="contact-table"><thead><tr><th>Name</th><th>Phone</th><th class="ct-email">Email</th><th class="ct-center">SMS</th><th class="ct-center">Email Alerts</th><th class="ct-center">Edit</th><th class="ct-center">Delete</th></tr></thead><tbody>'+rows+'</tbody></table>';container.querySelectorAll('[data-action="edit"]').forEach(btn =>{btn.addEventListener('click',()=> editContact(btn.dataset.contactId));});container.querySelectorAll('[data-action="delete"]').forEach(btn =>{btn.addEventListener('click',()=> deleteContact(btn.dataset.contactId));});container.querySelectorAll('.chan-sms').forEach(cb =>{cb.addEventListener('change',()=>{const id=cb.dataset.contactId;if(cb.checked){if(!smsAlertRecipients.includes(id))smsAlertRecipients.push(id);}else{smsAlertRecipients=smsAlertRecipients.filter(r=>r!==id);}saveData();});});container.querySelectorAll('.chan-email').forEach(cb =>{cb.addEventListener('change',()=>{const id=cb.dataset.contactId;if(cb.checked){if(!emailAlertRecipients.includes(id))emailAlertRecipients.push(id);}else{emailAlertRecipients=emailAlertRecipients.filter(r=>r!==id);}saveData();});});container.querySelectorAll('.remove-tag').forEach(btn =>{btn.addEventListener('click',funct)HTML" R"HTML(ion(){removeAlarmAssociation(this.dataset.contactId,this.dataset.alarmId);});});}
 funct)HTML" R"HTML(ion renderDailyReportRecipients(){const container = document.getElementById('dailyReportList');if(dailyReportRecipients.length === 0){container.innerHTML = '<div class="empty-state">No daily report recipients configured.</div>';return;}container.innerHTML = dailyReportRecipients.map(recipientId =>{const contact = contacts.find(c => c.id === recipientId);if(!contact)return '';return ` <div class="daily-report-item"><div><strong>${escapeHtml(contact.name)}</strong> ${contact.email ? ` - ${escapeHtml(contact.email)}`:''}</div><button class="btn btn-small btn-danger" data-recipient-id="${escapeHtml(recipientId)}" data-action="remove-recipient">Remove</button></div> `;}).filter(Boolean).join('');container.querySelectorAll('[data-action="remove-recipient"]').forEach(btn =>{btn.addEventListener('click',()=> removeDailyReportRecipient(btn.dataset.recipientId));});}
-window.openAddContactModal = funct)HTML" R"HTML(ion(){editingContactId = null;document.getElementById('modalTitle').textContent = 'Add Contact';document.getElementById('contactName').value = '';document.getElementById('contactPhone').value = '';document.getElementById('contactEmail').value = '';renderAlarmAssociations([]);document.getElementById('contactModal').classList.remove('hidden');};window.editContact = funct)HTML" R"HTML(ion(contactId){const contact = contacts.find(c => c.id === contactId);if(!contact)return;editingContactId = contactId;document.getElementById('modalTitle').textContent = 'Edit Contact';document.getElementById('contactName').value = contact.name;document.getElementById('contactPhone').value = contact.phone || '';document.getElementById('contactEmail').value = contact.email || '';renderAlarmAssociations(contact.alarmAssociations || []);document.getElementById('contactModal').classList.remove('hidden');};window.closeContactModal = funct)HTML" R"HTML(ion(){document.getElementById('contactModal').classList.add('hidden');};funct)HTML" R"HTML(ion renderAlarmAssociations(selectedAlarms){const container = document.getElementById('alarmAssociations');if(alarms.length === 0){container.innerHTML = '<p style="color:var(--muted);font-style:italic;">No alarms configured in the system.</p>';return;}const groupedBySite ={};alarms.forEach(alarm =>{if(!groupedBySite[alarm.site]){groupedBySite[alarm.site] = [];}groupedBySite[alarm.site].push(alarm);});container.innerHTML = Object.keys(groupedBySite).map(site => ` <div style="grid-column:1 / -1;"><strong style="display:block;margin-bottom:8px;">${escapeHtml(site)}</strong> ${groupedBySite[site].map((alarm,idx)=>{const checkboxId = 'alarm_' + escapeHtml(alarm.id)+ '_' + idx;return ` <label for="${checkboxId}" style="display:flex;align-items:center;gap:8px;margin-bottom:6px;"><input type="checkbox" id="${checkboxId}" name="alarmAssoc" value="${escapeHtml(alarm.id)}" ${selectedAlarms.includes(alarm.id)? 'checked':''}><span>${escapeHtml(alarm.label)}(${escapeHtml(alarm.ty)HTML" R"HTML(pe)})</span></label> `;}).join('')}</div> `).join('');}document.getElementById('contactForm').addEventListener('submit',(e)=>{e.preventDefault();const name = document.getElementById('contactName').value.trim();const phone = document.getElementById('contactPhone').value.trim();const email = document.getElementById('contactEmail').value.trim();if(!name){showToast('Contact name is required',true);return;}if(!phone && !email){showToast('Either phone or email is required',true);return;}const alarmAssociations = Array.from(document.querySelectorAll('input[name="alarmAssoc"]:checked')).map(cb => cb.value);if(editingContactId){const contact = contacts.find(c => c.id === editingContactId);if(contact){contact.name = name;contact.phone = phone;contact.email = email;contact.alarmAssociations = alarmAssociations;}}else{const newContact ={id:'contact_' + Date.now()+ '_' + Math.random().toString(36).substr(2,9),name:name,phone:phone,email:email,alarmAssociations:alarmAssociations};contacts.push(newContact);}saveData();closeContactModal();});window.deleteContact = funct)HTML" R"HTML(ion(contactId){if(!confirm('Are you sure you want to delete this contact?'))return;contacts = contacts.filter(c => c.id !== contactId);dailyReportRecipients = dailyReportRecipients.filter(r => r !== contactId);smsAlertRecipients = smsAlertRecipients.filter(r => r !== contactId);emailAlertRecipients = emailAlertRecipients.filter(r => r !== contactId);saveData();};window.removeAlarmAssociation = funct)HTML" R"HTML(ion(contactId,alarmId){const contact = contacts.find(c => c.id === contactId);if(!contact)return;contact.alarmAssociations =(contact.alarmAssociations || []).filter(a => a !== alarmId);saveData();};window.openAddDailyReportModal = funct)HTML" R"HTML(ion(){const select = document.getElementById('dailyReportContactSelect');select.innerHTML = '<option value="">Choose a contact...</option>';contacts.forEach(contact =>{if(contact.email && !dailyReportRecipients.includes(contact.id)){const option = document.createElement('option');option.value = contact.id;option.textContent = `${contact.name}(${contact.email})`;select.appendChild(option);}});if(select.options.length === 1){showToast('No contacts with email addresses available',true);return;}document.getElementById('dailyReportModal').classList.remove('hidden');};window.closeDailyReportModal = funct)HTML" R"HTML(ion(){document.getElementById('dailyReportModal').classList.add('hidden');};document.getElementById('dailyReportForm').addEventListener('submit',(e)=>{e.preventDefault();const contactId = document.getElementById('dailyReportContactSelect').value;if(!contactId){showToast('Please select a contact',true);return;}if(!dailyReportRecipients.includes(contactId)){dailyReportRecipients.push(contactId);saveData();loadData();}closeDailyReportModal();});window.removeDailyReportRecipient = funct)HTML" R"HTML(ion(recipientId){dailyReportRecipients = dailyReportRecipients.filter(r => r !== recipientId);saveData();};funct)HTML" R"HTML(ion escapeHtml(text){const div = document.createElement('div');div.textContent = text;return div.innerHTML;}['dailyTimeInput','dailyTzSelect','dailyDstToggle'].forEach(id=>{const el=document.getElementById(id);if(el)el.addEventListener('change',scheduleChanged);});loadData();})();
+window.openAddContactModal = funct)HTML" R"HTML(ion(){editingContactId = null;document.getElementById('modalTitle').textContent = 'Add Contact';document.getElementById('contactName').value = '';document.getElementById('contactPhone').value = '';document.getElementById('contactEmail').value = '';renderAlarmAssociations([]);document.getElementById('contactModal').classList.remove('hidden');};window.editContact = funct)HTML" R"HTML(ion(contactId){const contact = contacts.find(c => c.id === contactId);if(!contact)return;editingContactId = contactId;document.getElementById('modalTitle').textContent = 'Edit Contact';document.getElementById('contactName').value = contact.name;document.getElementById('contactPhone').value = contact.phone || '';document.getElementById('contactEmail').value = contact.email || '';renderAlarmAssociations(contact.alarmAssociations || []);document.getElementById('contactModal').classList.remove('hidden');};window.closeContactModal = funct)HTML" R"HTML(ion(){document.getElementById('contactModal').classList.add('hidden');};funct)HTML" R"HTML(ion renderAlarmAssociations(selectedAlarms){const container = document.getElementById('alarmAssociations');/* A choice that the list no longer has stays in it, ticked: left out, Save would drop it, and a contact with nothing else chosen would get every alarm. */const listed = alarms.concat(selectedAlarms.filter(id => !alarms.some(a => a.id === id)).map(id =>({id:id,site:'No longer set',label:id,type:'no alarm on this sensor'})));if(listed.length === 0){container.innerHTML = '<p style="color:var(--muted);font-style:italic;">No sensor has an alarm yet.</p>';return;}const groupedBySite ={};listed.forEach(alarm =>{if(!groupedBySite[alarm.site]){groupedBySite[alarm.site] = [];}groupedBySite[alarm.site].push(alarm);});container.innerHTML = Object.keys(groupedBySite).map(site => ` <div style="grid-column:1 / -1;"><strong style="display:block;margin-bottom:8px;">${escapeHtml(site)}</strong> ${groupedBySite[site].map((alarm,idx)=>{const checkboxId = 'alarm_' + escapeHtml(alarm.id)+ '_' + idx;return ` <label for="${checkboxId}" style="display:flex;align-items:center;gap:8px;margin-bottom:6px;"><input type="checkbox" id="${checkboxId}" name="alarmAssoc" value="${escapeHtml(alarm.id)}" ${selectedAlarms.includes(alarm.id)? 'checked':''}><span>${escapeHtml(alarm.label||'Sensor')} (${escapeHtml(alarm.ty)HTML" R"HTML(pe)})</span></label> `;}).join('')}</div> `).join('');}document.getElementById('contactForm').addEventListener('submit',(e)=>{e.preventDefault();const name = document.getElementById('contactName').value.trim();const phone = document.getElementById('contactPhone').value.trim();const email = document.getElementById('contactEmail').value.trim();if(!name){showToast('Contact name is required',true);return;}if(!phone && !email){showToast('Either phone or email is required',true);return;}const alarmAssociations = Array.from(document.querySelectorAll('input[name="alarmAssoc"]:checked')).map(cb => cb.value);if(editingContactId){const contact = contacts.find(c => c.id === editingContactId);if(contact){contact.name = name;contact.phone = phone;contact.email = email;contact.alarmAssociations = alarmAssociations;}}else{const newContact ={id:'contact_' + Date.now()+ '_' + Math.random().toString(36).substr(2,9),name:name,phone:phone,email:email,alarmAssociations:alarmAssociations};contacts.push(newContact);}saveData();closeContactModal();});window.deleteContact = funct)HTML" R"HTML(ion(contactId){if(!confirm('Are you sure you want to delete this contact?'))return;contacts = contacts.filter(c => c.id !== contactId);dailyReportRecipients = dailyReportRecipients.filter(r => r !== contactId);smsAlertRecipients = smsAlertRecipients.filter(r => r !== contactId);emailAlertRecipients = emailAlertRecipients.filter(r => r !== contactId);saveData();};window.removeAlarmAssociation = funct)HTML" R"HTML(ion(contactId,alarmId){const contact = contacts.find(c => c.id === contactId);if(!contact)return;const rest = chosenAlarms(contact).filter(a => a !== alarmId);if(rest.length === 0 && !confirm('This is the only alarm chosen for '+contact.name+'. A contact with none chosen gets the alarms of every sensor. To send it no alarms, cancel and untick SMS and Email Alerts instead. Remove it?'))return;contact.alarmAssociations = rest;saveData();};window.openAddDailyReportModal = funct)HTML" R"HTML(ion(){const select = document.getElementById('dailyReportContactSelect');select.innerHTML = '<option value="">Choose a contact...</option>';contacts.forEach(contact =>{if(contact.email && !dailyReportRecipients.includes(contact.id)){const option = document.createElement('option');option.value = contact.id;option.textContent = `${contact.name}(${contact.email})`;select.appendChild(option);}});if(select.options.length === 1){showToast('No contacts with email addresses available',true);return;}document.getElementById('dailyReportModal').classList.remove('hidden');};window.closeDailyReportModal = funct)HTML" R"HTML(ion(){document.getElementById('dailyReportModal').classList.add('hidden');};document.getElementById('dailyReportForm').addEventListener('submit',(e)=>{e.preventDefault();const contactId = document.getElementById('dailyReportContactSelect').value;if(!contactId){showToast('Please select a contact',true);return;}if(!dailyReportRecipients.includes(contactId)){dailyReportRecipients.push(contactId);saveData();}closeDailyReportModal();});window.removeDailyReportRecipient = funct)HTML" R"HTML(ion(recipientId){dailyReportRecipients = dailyReportRecipients.filter(r => r !== recipientId);saveData();};funct)HTML" R"HTML(ion escapeHtml(text){return String(text===null||text===undefined?'':text).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');}['dailyTimeInput','dailyTzSelect','dailyDstToggle'].forEach(id=>{const el=document.getElementById(id);if(el)el.addEventListener('change',scheduleChanged);});loadData();})();
 </script></body></html>)HTML";
 
 static const char DASHBOARD_HTML[] PROGMEM = R"HTML(<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Dashboard - TankAlarm</title><link rel="stylesheet" href="/style.css"><style>
@@ -3366,26 +3395,27 @@ static const char DASHBOARD_HTML[] PROGMEM = R"HTML(<!DOCTYPE html><html lang="e
 .dc-sparkline{margin-top:6px;height:36px;width:100%;position:relative;}
 .dc-sparkline canvas{display:block;width:100%;height:100%;border-radius:4px;background:color-mix(in srgb,var(--accent) 5%,transparent);}
 .dc-sparkline .spark-label{position:absolute;top:2px;right:4px;font-size:0.6rem;color:var(--muted);pointer-events:none;}
-</style></head><body data-theme="light"><div id="loading-overlay"><div class="spinner"></div></div><script>setTimeout(function(){var o=document.getElementById('loading-overlay');if(o)o.style.display='none'},5000)</script><header><div class="bar"><div class="brand">TankAlarm</div><div class="header-actions"><button class="pause-btn" id="pauseBtn" aria-label="Resume data flow" style="display:none">Unpause</button><a class="pill" href="/">Dashboard</a><a class="pill secondary" href="/client-console">Client Console</a><a class="pill secondary" href="/historical">History</a><a class="pill secondary" href="/contacts">Contacts</a><a class="pill secondary" href="/server-settings">Server Settings</a><button class="pill secondary" onclick="logout()">Logout</button></div></div></header><div id="ghUpdateBanner" style="display:none;background:#fef9c3;border-bottom:2px solid #ca8a04;padding:10px 20px;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;"><div style="display:flex;flex-direction:column;gap:4px;"><span id="ghUpdateServerLine" style="display:none;">&#x26A0; Server firmware update on GitHub: <strong id="ghUpdateVersion"></strong> &mdash; <a id="ghUpdateLink" href="#" target="_blank" rel="noopener noreferrer">View release notes</a></span><span id="dfuUpdateServerLine" style="display:none;">&#x26A0; Server firmware update pending in Notehub DFU &mdash; <a href="/server-settings">Apply in Settings</a></span><span id="ghUpdateClientLine" style="display:none;">&#x1F4E1; <strong id="ghUpdateClientCount"></strong> client(s) running outdated firmware &mdash; upload v<span id="ghUpdateLatestVer"></span> to Blues Notehub to auto-update</span></div><button onclick="this.parentElement.style.display='none'" style="background:none;border:none;cursor:pointer;font-size:1.2rem;line-height:1;padding:0 4px;">&times;</button></div><main><div class="stats-grid"><div class="stat-card"><span>Total Clients</span><strong id="statClients">0</strong></div><div class="stat-card"><span>Active Sensors</span><strong id="statTanks">0</strong></div><div class="stat-card"><span>Active Alarms</span><strong id="statAlarms">0</strong></div><div class="stat-card"><span id="statStaleLabel">Stale</span><strong id="statStale">0</strong></div></div><section><div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;"><h2 style="margin:0;">Fleet Telemetry</h2><span style="font-size:0.85rem;color:var(--muted);">Auto-refreshes while this page is open</span></div><div id="siteContainer"><div class="no-data">Connecting to server...</div></div></section><section class="card"><h2 style="margin:0 0 0.5rem;">Historical Data</h2><p style="color:var(--muted);margin-bottom:12px;">Review long-term trends, alarms, and site summaries.</p><div class="actions"><a class="pill" href="/historical">Open Historical Data</a></div></section></main><div id="toast"></div>)HTML" R"HTML(<script>
+</style></head><body data-theme="light"><div id="loading-overlay"><div class="spinner"></div></div><script>setTimeout(function(){var o=document.getElementById('loading-overlay');if(o)o.style.display='none'},5000)</script><header><div class="bar"><div class="brand">TankAlarm</div><div class="header-actions"><button class="pause-btn" id="pauseBtn" aria-label="Resume data flow" style="display:none">Unpause</button><a class="pill" href="/">Dashboard</a><a class="pill secondary" href="/client-console">Client Console</a><a class="pill secondary" href="/historical">History</a><a class="pill secondary" href="/contacts">Contacts</a><a class="pill secondary" href="/server-settings">Server Settings</a><button class="pill secondary" onclick="logout()">Logout</button></div></div></header><div id="ghUpdateBanner" style="display:none;background:#fef9c3;border-bottom:2px solid #ca8a04;padding:10px 20px;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;"><div style="display:flex;flex-direction:column;gap:4px;"><span id="ghUpdateServerLine" style="display:none;">&#x26A0; Server firmware update on GitHub: <strong id="ghUpdateVersion"></strong> &mdash; <a id="ghUpdateLink" href="#" target="_blank" rel="noopener noreferrer">View release notes</a></span><span id="dfuUpdateServerLine" style="display:none;">&#x26A0; Server firmware <strong id="dfuUpdateVersion"></strong> waits in Notehub &mdash; <a href="https://github.com/SenaxInc/SenaxTankAlarm/blob/master/Tutorials/Tutorials-112025/FIRMWARE_UPDATE_GUIDE.md" target="_blank" rel="noopener noreferrer">install it over USB</a></span><span id="ghUpdateClientLine" style="display:none;">&#x1F4E1; <strong id="ghUpdateClientCount"></strong> client(s) run firmware older than v<span id="ghUpdateLatestVer"></span> &mdash; <a href="https://github.com/SenaxInc/SenaxTankAlarm/blob/master/Tutorials/Tutorials-112025/FIRMWARE_UPDATE_GUIDE.md" target="_blank" rel="noopener noreferrer">update them through Notehub</a></span></div><button onclick="this.parentElement.style.display='none'" style="background:none;border:none;cursor:pointer;font-size:1.2rem;line-height:1;padding:0 4px;">&times;</button></div><main><div class="stats-grid"><div class="stat-card"><span>Total Clients</span><strong id="statClients">0</strong></div><div class="stat-card"><span>Active Sensors</span><strong id="statTanks">0</strong></div><div class="stat-card"><span>Active Alarms</span><strong id="statAlarms">0</strong></div><div class="stat-card"><span id="statStaleLabel">Stale</span><strong id="statStale">0</strong></div></div><section><div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;"><h2 style="margin:0;">Fleet Telemetry</h2><span id="refreshNote" style="font-size:0.85rem;color:var(--muted);">Auto-refreshes while this page is open</span></div><div id="siteContainer"><div class="no-data">Connecting to server...</div></div></section><section class="card"><h2 style="margin:0 0 0.5rem;">Historical Data</h2><p style="color:var(--muted);margin-bottom:12px;">Review long-term trends, alarms, and site summaries.</p><div class="actions"><a class="pill" href="/historical">Open Historical Data</a></div></section></main><div id="toast"></div>)HTML" R"HTML(<script>
 (()=>{setTimeout(()=>{const o=document.getElementById('loading-overlay');if(o)o.style.display='none';},8000);window.addEventListener('error',()=>{const o=document.getElementById('loading-overlay');if(o)o.style.display='none';});const token=localStorage.getItem('tankalarm_token');const _s=localStorage.getItem('tankalarm_session');if(!token||!_s){window.location.href='/login?redirect='+encodeURIComponent(window.location.pathname);return;}const _F=window.fetch;window.fetch=function(u,o){if(!o)o={};if(!o.headers)o.headers={};if(o.headers instanceof Headers)o.headers.set('X-Session',_s);else o.headers['X-Session']=_s;return _F.call(window,u,o).then(function(r){if(r.status===401){localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login?reason=expired';}return r;});};async function _ckSess(){const sid=localStorage.getItem('tankalarm_session');if(!sid){window.location.href='/login?reason=expired';return;}try{const r=await fetch('/api/session/check');const d=await r.json();if(!d.valid){localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login?reason=expired';}}catch(e){}}document.addEventListener('visibilitychange',()=>{if(!document.hidden)_ckSess();});setInterval(_ckSess,30000);
 const STALE_MIN=2940;const DEFAULT_REFRESH_S=60;{const _sl=document.getElementById('statStaleLabel');if(_sl)_sl.textContent='Stale (>'+Math.round(STALE_MIN/60)+'h)';}
-const els={pauseBtn:document.getElementById('pauseBtn'),siteContainer:document.getElementById('siteContainer'),statClients:document.getElementById('statClients'),statTanks:document.getElementById('statTanks'),statAlarms:document.getElementById('statAlarms'),statStale:document.getElementById('statStale'),toast:document.getElementById('toast')};
-const state={clients:[],sites:{},refreshing:false,timer:null,uiRefreshS:DEFAULT_REFRESH_S,paused:false,expandedDot:null,sparkData:{},sparkLoaded:false,sparkError:false};
+const els={pauseBtn:document.getElementById('pauseBtn'),siteContainer:document.getElementById('siteContainer'),statClients:document.getElementById('statClients'),statTanks:document.getElementById('statTanks'),statAlarms:document.getElementById('statAlarms'),statStale:document.getElementById('statStale'),refreshNote:document.getElementById('refreshNote'),toast:document.getElementById('toast')};
+const state={clients:[],sites:{},refreshing:false,timer:null,uiRefreshS:DEFAULT_REFRESH_S,paused:false,expandedDot:null,loadedAt:0,sparkData:{},sparkLoaded:false,sparkError:false};
 function escapeHtml(u){if(!u)return'';return String(u).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#039;');}
 function formatNum(v){return(typeof v==='number'&&isFinite(v))?v.toFixed(1):'--';}
-function formatLevel(inches){if(typeof inches!=='number'||!isFinite(inches)||inches<0)return'--';const ft=Math.floor(inches/12);const rem=inches%12;return ft>0?`${ft}' ${rem.toFixed(1)}"`:`${rem.toFixed(1)}"`;}
+function formatLevel(inches){if(typeof inches!=='number'||!isFinite(inches)||inches<0)return'--';const tenths=Math.round(inches*10);const ft=Math.floor(tenths/120);const rem=(tenths%120)/10;return ft>0?`${ft}' ${rem.toFixed(1)}"`:`${rem.toFixed(1)}"`;}
 function formatEpoch(e){if(!e)return'--';const d=new Date(e*1000);if(isNaN(d.getTime()))return'--';return d.toLocaleString(undefined,{month:'numeric',day:'numeric',hour:'numeric',minute:'2-digit',hour12:true});}
 function formatVoltage(v){return(typeof v==='number'&&isFinite(v)&&v>0)?v.toFixed(2)+' V':'--';}
 function timeAgo(epoch){if(!epoch)return'never';const s=Math.max(0,Date.now()/1000-epoch);if(s<120)return'just now';if(s<3600)return Math.floor(s/60)+'m ago';return Math.floor(s/3600)+'h ago';}
 function isStale(epoch){return!epoch||(epoch*1000)<(Date.now()-STALE_MIN*60*1000);}
 function hideLoading(){const ov=document.getElementById('loading-overlay');if(ov){ov.style.display='none';ov.classList.add('hidden');}}
-function showToast(m,err){if(els.toast){els.toast.textContent=m;els.toast.style.background=err?'#dc2626':'#0284c7';els.toast.classList.add('show');setTimeout(()=>els.toast.classList.remove('show'),2500);}}
+function showToast(m,err){if(els.toast){els.toast.textContent=m;els.toast.style.background=err?'#dc2626':'#0284c7';els.toast.classList.add('show');clearTimeout(els.toast._t);els.toast._t=setTimeout(()=>els.toast.classList.remove('show'),Math.max(2500,String(m).split(/\s+/).length*300));}}
 )HTML" R"HTML(
 function objectTypeLabel(ot){const map={tank:'Tank Level',gas:'Gas Pressure',rpm:'RPM',flow:'Flow Rate',engine:'Engine',pump:'Pump'};return map[ot]||'Sensor';}
 function objectTypeIcon(ot){const map={tank:'\u2BEA',gas:'\u26A1',rpm:'\u2699',flow:'\u{1F4A7}',engine:'\u2699',pump:'\u2699'};return map[ot]||'\u{1F4CA}';}
 function unitLabel(mu,ot){const abr={inches:'in',psi:'psi',rpm:'rpm',gpm:'gpm'};if(mu){const k=mu.toLowerCase();return abr[k]||mu;}if(ot==='gas')return'psi';if(ot==='rpm')return'rpm';if(ot==='flow')return'gpm';return'in';}
 function formatSwitch(v){if(typeof v!=='number'||!isFinite(v))return'--';return v>0.5?'ON':'OFF';}
-function formatValue(val,mu,ot){if(typeof val!=='number'||!isFinite(val))return'--';if(!mu&&(!ot||ot==='tank'))return formatLevel(val);return val.toFixed(1);}
+/* A tank's level is in inches, whether its record names them or no unit, and stands here in feet and inches, as on the History and Calibration pages. */function inFeet(mu,ot){return(!ot||ot==='tank')&&(!mu||/^in(ches)?$/i.test(mu));}
+function formatValue(val,mu,ot){if(typeof val!=='number'||!isFinite(val))return'--';return inFeet(mu,ot)?formatLevel(val):val.toFixed(1);}
 const SPARKLINE_TYPES=new Set(['tank','gas','flow']);
 function drawSparkline(container,readings,color){
 if(!readings||readings.length<2){container.innerHTML='<span class="spark-label">No trend data</span>';return;}
@@ -3407,7 +3437,7 @@ state.sparkData=map;state.sparkLoaded=true;state.sparkError=false;renderSparklin
 function renderSparklines(){
 document.querySelectorAll('.dc-sparkline[data-spark-key]').forEach(el=>{
 const key=el.dataset.sparkKey;const readings=state.sparkData[key];if(readings&&readings.length>=2){el.innerHTML='';drawSparkline(el,readings,el.dataset.sparkColor);}else if(state.sparkLoaded){const n=readings?readings.length:0;const msg=state.sparkError?'Trend unavailable':(n===0?'No trend data yet':(n===1?'1 reading recorded':'Need more readings'));el.innerHTML='<span class="spark-label">'+msg+'</span>';}});}
-function buildSiteModel(rawClients){const sites={};rawClients.forEach(c=>{const uid=c.c||'';const site=c.s||'Unknown Site';if(!sites[site])sites[site]={name:site,clients:{}};if(!sites[site].clients[uid])sites[site].clients[uid]={uid:uid,alarm:!!c.a,lastUpdate:c.u||0,vinVoltage:c.v,vinVoltageEpoch:c.ve,otaState:c.os||'',expectedFw:c.efv||'',otaDetail:c.od||'',sol:c.sol||null,updateRequestedEpoch:c.ureq||0,monitors:c.cm,heard:c.lh||0,sensors:[]};const cl=sites[site].clients[uid];if(c.a)cl.alarm=true;if(c.u>cl.lastUpdate)cl.lastUpdate=c.u;if(c.ureq&&c.ureq>cl.updateRequestedEpoch)cl.updateRequestedEpoch=c.ureq;const sensors=Array.isArray(c.ts)?c.ts:[];if(sensors.length){sensors.forEach((t,idx)=>{cl.sensors.push({label:t.n||c.n||'Sensor',sensorIndex:t.k||'',userNumber:t.un||0,currentValue:t.l,sensorMa:t.ma,sensorType:t.st||'',objectType:t.ot||'tank',measurementUnit:t.mu||'',contents:t.ct||'',alarm:!!t.a,alarmType:t.at||'',snoozeEpoch:t.sz||0,lastUpdate:t.u||0,change24h:t.d,sensorIdx:idx,fault:t.flt||'',_clientUid:uid});});}else if(c.u){cl.sensors.push({label:c.n||'Sensor',sensorIndex:c.k||'',userNumber:c.un||0,currentValue:c.l,sensorMa:c.ma,sensorType:'',objectType:'tank',measurementUnit:'',contents:'',alarm:!!c.a,alarmType:c.at||'',snoozeEpoch:0,lastUpdate:c.u||0,change24h:undefined,sensorIdx:0,fault:c.flt||'',_clientUid:uid});}});return sites;}
+function buildSiteModel(rawClients){const sites={};rawClients.forEach(c=>{const uid=c.c||'';const site=c.s||'Unknown Site';if(!sites[site])sites[site]={name:site,clients:{}};if(!sites[site].clients[uid])sites[site].clients[uid]={uid:uid,alarm:!!c.a,lastUpdate:c.u||0,vinVoltage:c.v,vinVoltageEpoch:c.ve,otaState:c.os||'',expectedFw:c.efv||'',otaDetail:c.od||'',sol:c.sol||null,solar:!!(c.sp||c.sol),updateRequestedEpoch:c.ureq||0,monitors:c.cm,heard:c.lh||0,sensors:[]};const cl=sites[site].clients[uid];if(c.a)cl.alarm=true;if(c.u>cl.lastUpdate)cl.lastUpdate=c.u;if(c.ureq&&c.ureq>cl.updateRequestedEpoch)cl.updateRequestedEpoch=c.ureq;const sensors=Array.isArray(c.ts)?c.ts:[];if(sensors.length){sensors.forEach((t,idx)=>{cl.sensors.push({label:t.n||c.n||'Sensor',sensorIndex:t.k||'',userNumber:t.un||0,currentValue:t.l,sensorMa:t.ma,sensorType:t.st||'',objectType:t.ot||'tank',measurementUnit:t.mu||'',contents:t.ct||'',alarm:!!t.a,alarmType:t.at||'',snoozeEpoch:t.sz||0,lastUpdate:t.u||0,change24h:t.d,sensorIdx:idx,fault:t.flt||'',_clientUid:uid});});}else if(c.u){cl.sensors.push({label:c.n||'Sensor',sensorIndex:c.k||'',userNumber:c.un||0,currentValue:c.l,sensorMa:c.ma,sensorType:'',objectType:'tank',measurementUnit:'',contents:'',alarm:!!c.a,alarmType:c.at||'',snoozeEpoch:0,lastUpdate:c.u||0,change24h:undefined,sensorIdx:0,fault:c.flt||'',_clientUid:uid});}});return sites;}
 )HTML" R"HTML(
 /* A client whose config gives it no monitors sends no readings: it goes by when it was last heard (lh). */
 function noMonitorsHeard(cl){return!cl.sensors.length&&cl.monitors===0&&cl.heard>0;}
@@ -3416,18 +3446,19 @@ function clientStatusColor(cl){if(cl.alarm)return'red';const seen=lastSeen(cl);i
 function solarHealthHtml(cl){if(!cl||!cl.sol)return'<span style="color:var(--muted);">--</span>';var s=cl.sol;var color,label,info='';if(!s.init){color='#dc2626';label='init FAIL';}else if(s.ok&&s.last){color='#10b981';label='OK';if(s.spv)info=' (setpoints verified)';}else if(s.ok&&!s.last){color='#f59e0b';label='last poll FAIL';if(s.err)info=' err='+s.err;}else{color='#dc2626';if(!s.ever){label='NEVER OK';}else{label='DOWN';if(s.lastOkS)label+=' '+s.lastOkS+'s';}if(s.err)info+=' err='+s.err;if(s.resMs)info+=' '+s.resMs+'ms';if(s.maddr)info+=' reg=0x'+s.maddr.toString(16);if(s.impl)info+=' [impl]';}return '<span style="color:'+color+';font-weight:500;" title="'+escapeHtml('RS-485 / SunSaver Modbus: '+label+info)+'">'+escapeHtml(label)+'</span>'+(info?'<span style="color:var(--muted);font-size:0.75rem;"> '+escapeHtml(info)+'</span>':'');}
 els.siteContainer.addEventListener('click',e=>{const b=e.target.closest('.dc-update,.dc-snooze,.dc-clear,.dc-remove');if(!b||b.disabled)return;const uid=b.dataset.uid||'';if(b.classList.contains('dc-update'))requestUpdate(uid);else if(b.classList.contains('dc-snooze'))snoozeAlarm(uid,parseInt(b.dataset.idx,10)||1,b.dataset.action);else if(b.classList.contains('dc-clear'))clearRelays(uid,parseInt(b.dataset.idx,10)||0);else deleteClient(uid);});
 function renderSites(){const container=els.siteContainer;container.innerHTML='';const siteNames=Object.keys(state.sites).sort();if(!siteNames.length){container.innerHTML='<div class="no-data">No telemetry available yet.</div>';return;}
-siteNames.forEach(siteName=>{const site=state.sites[siteName];const section=document.createElement('div');section.className='site-section';const clientList=Object.values(site.clients);const hasAlarm=clientList.some(c=>c.alarm);const head=document.createElement('div');head.className='site-head';if(hasAlarm)head.style.borderLeft='4px solid var(--danger)';const left=document.createElement('div');left.innerHTML=`<div class="site-name">${escapeHtml(siteName)}</div>`;const right=document.createElement('div');right.className='site-actions';const dots=document.createElement('div');dots.className='client-dots';dots.title='Client status indicators - click to expand';clientList.forEach(cl=>{const dot=document.createElement('span');dot.className='cdot '+clientStatusColor(cl);dot.title=cl.uid;dot.dataset.uid=cl.uid;dot.dataset.site=siteName;dot.addEventListener('click',()=>toggleDotInfo(section,cl,siteName));dots.appendChild(dot);});right.appendChild(dots);const manageBtn=document.createElement('a');manageBtn.className='pill secondary';manageBtn.style.cssText='font-size:0.75rem;padding:3px 10px;';manageBtn.href='/site-config?site='+encodeURIComponent(siteName);manageBtn.textContent='Manage';right.appendChild(manageBtn);head.appendChild(left);head.appendChild(right);section.appendChild(head);const infoSlot=document.createElement('div');infoSlot.className='cdot-info-slot';section.appendChild(infoSlot);const grid=document.createElement('div');grid.className='data-grid';const allSensors=[];clientList.forEach(cl=>{cl.sensors.forEach(t=>{t._clientUid=cl.uid;t._vinVoltage=cl.vinVoltage;t._updateRequestedEpoch=cl.updateRequestedEpoch||0;t._isSolar=!!cl.sol;allSensors.push(t);});if(!cl.sensors.length){allSensors.push({label:'Configured Client',sensorIndex:'',objectType:'pending',lastUpdate:0,_clientUid:cl.uid,_vinVoltage:cl.vinVoltage,_updateRequestedEpoch:cl.updateRequestedEpoch||0,_isSolar:!!cl.sol,_noMonitors:noMonitorsHeard(cl),_heard:cl.heard||0,alarm:false});}});const grouped={};allSensors.forEach(t=>{const ot=t.objectType||'tank';if(!grouped[ot])grouped[ot]=[];grouped[ot].push(t);});const typeOrder=['tank','gas','rpm','flow','engine','pump','pending'];typeOrder.forEach(ot=>{if(!grouped[ot])return;grouped[ot].forEach(t=>{grid.appendChild(renderDataCard(t,siteName));});});Object.keys(grouped).filter(ot=>!typeOrder.includes(ot)).forEach(ot=>{grouped[ot].forEach(t=>{grid.appendChild(renderDataCard(t,siteName));});});section.appendChild(grid);container.appendChild(section);});}
+siteNames.forEach(siteName=>{const site=state.sites[siteName];const section=document.createElement('div');section.className='site-section';const clientList=Object.values(site.clients);const hasAlarm=clientList.some(c=>c.alarm);const head=document.createElement('div');head.className='site-head';if(hasAlarm)head.style.borderLeft='4px solid var(--danger)';const left=document.createElement('div');left.innerHTML=`<div class="site-name">${escapeHtml(siteName)}</div>`;const right=document.createElement('div');right.className='site-actions';const dots=document.createElement('div');dots.className='client-dots';dots.title='Client status indicators - click to expand';clientList.forEach(cl=>{const dot=document.createElement('span');dot.className='cdot '+clientStatusColor(cl);dot.title=cl.uid;dot.dataset.uid=cl.uid;dot.dataset.site=siteName;dot.addEventListener('click',()=>toggleDotInfo(section,cl,siteName));dots.appendChild(dot);});right.appendChild(dots);const manageBtn=document.createElement('a');manageBtn.className='pill secondary';manageBtn.style.cssText='font-size:0.75rem;padding:3px 10px;';manageBtn.href='/site-config?site='+encodeURIComponent(siteName);manageBtn.textContent='Manage';right.appendChild(manageBtn);head.appendChild(left);head.appendChild(right);section.appendChild(head);const infoSlot=document.createElement('div');infoSlot.className='cdot-info-slot';const shown=clientList.find(cl=>cl.uid===state.expandedDot);if(shown)infoSlot.innerHTML=dotInfoHtml(shown,siteName);section.appendChild(infoSlot);const grid=document.createElement('div');grid.className='data-grid';const allSensors=[];clientList.forEach(cl=>{cl.sensors.forEach(t=>{t._clientUid=cl.uid;t._vinVoltage=cl.vinVoltage;t._updateRequestedEpoch=cl.updateRequestedEpoch||0;t._isSolar=cl.solar;allSensors.push(t);});if(!cl.sensors.length){allSensors.push({label:'Configured Client',sensorIndex:'',objectType:'pending',lastUpdate:0,_clientUid:cl.uid,_vinVoltage:cl.vinVoltage,_updateRequestedEpoch:cl.updateRequestedEpoch||0,_isSolar:cl.solar,_noMonitors:noMonitorsHeard(cl),_heard:cl.heard||0,alarm:false});}});const grouped={};allSensors.forEach(t=>{const ot=t.objectType||'tank';if(!grouped[ot])grouped[ot]=[];grouped[ot].push(t);});const typeOrder=['tank','gas','rpm','flow','engine','pump','pending'];typeOrder.forEach(ot=>{if(!grouped[ot])return;grouped[ot].forEach(t=>{grid.appendChild(renderDataCard(t,siteName));});});Object.keys(grouped).filter(ot=>!typeOrder.includes(ot)).forEach(ot=>{grouped[ot].forEach(t=>{grid.appendChild(renderDataCard(t,siteName));});});section.appendChild(grid);container.appendChild(section);});}
 )HTML" R"HTML(
 function renderDataCard(t,siteName){const card=document.createElement('div');card.className='data-card';if(t.alarm)card.classList.add('alarm-card');if(t.objectType==='pending'&&t._noMonitors){const stale=isStale(t._heard);card.innerHTML=`<div class="dc-type">NO MONITORS ${stale?'<span class="status-pill stale">Stale</span>':''}</div><div class="dc-name" style="font-size:0.9rem;">Configured Client</div><div style="font-size:0.85rem;color:var(--muted);margin-top:6px;"><code style="font-size:0.8rem;">${escapeHtml(t._clientUid)}</code></div><div class="dc-meta"><span>Last heard ${timeAgo(t._heard)}</span><a class="pill secondary" style="font-size:0.7rem;padding:2px 8px;" href="/config-generator?uid=${encodeURIComponent(t._clientUid)}">Edit Config</a></div>`;return card;}
 if(t.objectType==='pending'){card.style.opacity='0.6';card.innerHTML=`<div class="dc-type">AWAITING DATA</div><div class="dc-name" style="font-size:0.9rem;">Configured Client</div><div style="font-size:0.85rem;color:var(--muted);margin-top:6px;"><code style="font-size:0.8rem;">${escapeHtml(t._clientUid)}</code></div><div class="dc-meta"><span>Awaiting first report</span><a class="pill secondary" style="font-size:0.7rem;padding:2px 8px;" href="/config-generator?uid=${encodeURIComponent(t._clientUid)}">Edit Config</a></div>`;return card;}
-const ot=t.objectType||'tank';const isDigital=t.sensorType==='digital';const mu=isDigital?'':unitLabel(t.measurementUnit,ot);const val=isDigital?formatSwitch(t.currentValue):formatValue(t.currentValue,t.measurementUnit,ot);const stale=isStale(t.lastUpdate);let changeHtml='';if(!isDigital&&typeof t.change24h==='number'){const cls=t.change24h>=0?'pos':'neg';const sign=t.change24h>=0?'+':'';changeHtml=`<span class="dc-change ${cls}">${sign}${t.change24h.toFixed(1)} ${mu}/24h</span>`;}
+const ot=t.objectType||'tank';const isDigital=t.sensorType==='digital';const mu=isDigital?'':unitLabel(t.measurementUnit,ot);const val=isDigital?formatSwitch(t.currentValue):formatValue(t.currentValue,t.measurementUnit,ot);const feetInches=!isDigital&&inFeet(t.measurementUnit,ot);const stale=isStale(t.lastUpdate);let changeHtml='';if(!isDigital&&typeof t.change24h==='number'){const cls=t.change24h>=0?'pos':'neg';const sign=t.change24h>=0?'+':'';changeHtml=`<span class="dc-change ${cls}">${sign}${t.change24h.toFixed(1)} ${mu}/24h</span>`;}
 let alarmHtml='';if(t.alarm)alarmHtml=`<div class="dc-alarm">ALARM: ${escapeHtml(t.alarmType)}${t.snoozeEpoch?' - reminders snoozed '+timeAgo(t.snoozeEpoch):''}</div>`;let snoozeHtml='';if(t.alarm)snoozeHtml=`<button class="secondary btn-small dc-snooze" data-uid="${escapeHtml(t._clientUid)}" data-idx="${Number(t.sensorIndex)||1}" data-action="${t.snoozeEpoch?'unsnooze':'snooze'}" ${state.refreshing?'disabled':''}>${t.snoozeEpoch?'Unsnooze':'Snooze Reminders'}</button>`;
 let contentsHtml='';if(t.contents)contentsHtml=`<div class="dc-contents">${escapeHtml(t.contents)}</div>`;
 const staleBadge=stale&&t.lastUpdate?`<span class="status-pill stale">Stale</span>`:'';
 let sparkHtml='';if(!isDigital&&SPARKLINE_TYPES.has(ot)){const sparkKey=escapeHtml(t._clientUid)+'|'+(t.sensorIndex==null?1:t.sensorIndex);const sparkColor=ot==='gas'?'#f59e0b':ot==='flow'?'#10b981':'#2563eb';sparkHtml=`<div class="dc-sparkline" data-spark-key="${sparkKey}" data-spark-color="${sparkColor}"><span class="spark-label">Loading trend...</span></div>`;}
-card.innerHTML=`<div class="dc-type">${isDigital?'Float Switch':objectTypeLabel(ot)} ${staleBadge}</div><div class="dc-name">${escapeHtml(t.label||'Sensor')}${t.userNumber?' #'+t.userNumber:''}</div>${contentsHtml}${t.fault?`<div class="dc-value" style="color:var(--danger);">FAULT <small style="color:var(--danger);">${escapeHtml(t.fault)}</small></div>`:`<div class="dc-value">${val} <small>${escapeHtml(mu)}</small></div>${(typeof t.sensorMa==='number'&&t.sensorMa>0)?`<div style="font-size:0.75rem;color:var(--muted);margin-top:-2px;">${t.sensorMa.toFixed(2)} mA</div>`:''}`}${sparkHtml}${changeHtml}${alarmHtml}<div class="dc-meta"><span>${t.lastUpdate?'Updated '+timeAgo(t.lastUpdate):'No data yet'}</span>${t._vinVoltage&&t._vinVoltage>0?'<span>VIN: '+t._vinVoltage.toFixed(2)+'V</span>':''}</div><div class="dc-actions">${updateActionHtml(t)}${snoozeHtml}<button class="secondary btn-small dc-clear" data-uid="${escapeHtml(t._clientUid)}" data-idx="${t.sensorIdx||0}" ${state.refreshing?'disabled':''}>Clear Relay</button></div>`;return card;}
+card.innerHTML=`<div class="dc-type">${isDigital?'Float Switch':objectTypeLabel(ot)} ${staleBadge}</div><div class="dc-name">${escapeHtml(t.label||'Sensor')}${t.userNumber?' #'+t.userNumber:''}</div>${contentsHtml}${t.fault?`<div class="dc-value" style="color:var(--danger);">FAULT <small style="color:var(--danger);">${escapeHtml(t.fault)}</small></div>`:`<div class="dc-value">${val} <small>${feetInches?'':escapeHtml(mu)}</small></div>${(typeof t.sensorMa==='number'&&t.sensorMa>0)?`<div style="font-size:0.75rem;color:var(--muted);margin-top:-2px;">${t.sensorMa.toFixed(2)} mA</div>`:''}`}${sparkHtml}${changeHtml}${alarmHtml}<div class="dc-meta"><span>${t.lastUpdate?'Updated '+timeAgo(t.lastUpdate):'No data yet'}</span>${t._vinVoltage&&t._vinVoltage>0?'<span>VIN: '+t._vinVoltage.toFixed(2)+'V</span>':''}</div><div class="dc-actions">${updateActionHtml(t)}${snoozeHtml}<button class="secondary btn-small dc-clear" data-uid="${escapeHtml(t._clientUid)}" data-idx="${t.sensorIdx||0}" ${state.refreshing?'disabled':''}>Clear Relay</button></div>`;return card;}
 )HTML" R"HTML(
-function toggleDotInfo(section,cl,siteName){const slot=section.querySelector('.cdot-info-slot');if(state.expandedDot===cl.uid){slot.innerHTML='';state.expandedDot=null;return;}state.expandedDot=cl.uid;const color=clientStatusColor(cl);const noMon=noMonitorsHeard(cl);const statusText=cl.alarm?'ALARM':isStale(lastSeen(cl))?'Stale / No Data':'Online';const sensorCount=cl.sensors.length;slot.innerHTML=`<div class="cdot-info open"><div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;"><div><strong>${escapeHtml(cl.uid)}</strong><span class="status-pill ${color==='red'?'alarm':color==='yellow'?'stale':'ok'}" style="margin-left:8px;">${statusText}</span>${cl.otaState&&cl.otaState!=='ok'?'<span style="margin-left:8px;background:'+(cl.otaState==='pending'?'#f59e0b':'#dc2626')+';color:#fff;padding:1px 6px;border-radius:3px;font-size:0.72rem;" title="'+escapeHtml(cl.otaDetail||'')+'">OTA '+escapeHtml(cl.otaState)+(cl.expectedFw?'&rarr;v'+escapeHtml(cl.expectedFw):'')+'</span>':''}</div><div style="display:flex;gap:6px;"><a class="pill secondary" style="font-size:0.75rem;padding:2px 10px;" href="/config-generator?uid=${encodeURIComponent(cl.uid)}">Edit Config</a><a class="pill secondary" style="font-size:0.75rem;padding:2px 10px;" href="/site-config?site=${encodeURIComponent(siteName)}">Site Config</a><button class="pill secondary dc-remove" data-uid="${escapeHtml(cl.uid)}" style="font-size:0.75rem;padding:2px 10px;color:var(--danger);border-color:var(--danger);">Remove Client</button></div></div><div style="margin-top:6px;color:var(--muted);font-size:0.85rem;">${noMon?'No monitors &middot; Last heard: '+formatEpoch(cl.heard):sensorCount+' sensor'+(sensorCount!==1?'s':'')+' &middot; Last update: '+formatEpoch(cl.lastUpdate)} &middot; VIN: ${formatVoltage(cl.vinVoltage)} &middot; RS-485: ${solarHealthHtml(cl)}</div></div>`;}
+/* The details opened by a click on a client's dot: one client at a time, and renderSites() opens them again after a refresh. */function toggleDotInfo(section,cl,siteName){const open=state.expandedDot!==cl.uid;els.siteContainer.querySelectorAll('.cdot-info-slot').forEach(slot=>{slot.innerHTML='';});state.expandedDot=open?cl.uid:null;if(open)section.querySelector('.cdot-info-slot').innerHTML=dotInfoHtml(cl,siteName);}
+function dotInfoHtml(cl,siteName){const color=clientStatusColor(cl);const noMon=noMonitorsHeard(cl);const statusText=cl.alarm?'ALARM':isStale(lastSeen(cl))?'Stale / No Data':'Online';const sensorCount=cl.sensors.length;return `<div class="cdot-info open"><div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;"><div><strong>${escapeHtml(cl.uid)}</strong><span class="status-pill ${color==='red'?'alarm':color==='yellow'?'stale':'ok'}" style="margin-left:8px;">${statusText}</span>${cl.otaState&&cl.otaState!=='ok'?'<span style="margin-left:8px;background:'+(cl.otaState==='pending'?'#f59e0b':'#dc2626')+';color:#fff;padding:1px 6px;border-radius:3px;font-size:0.72rem;" title="'+escapeHtml(cl.otaDetail||'')+'">OTA '+escapeHtml(cl.otaState)+(cl.expectedFw?'&rarr;v'+escapeHtml(cl.expectedFw):'')+'</span>':''}</div><div style="display:flex;gap:6px;"><a class="pill secondary" style="font-size:0.75rem;padding:2px 10px;" href="/config-generator?uid=${encodeURIComponent(cl.uid)}">Edit Config</a><a class="pill secondary" style="font-size:0.75rem;padding:2px 10px;" href="/site-config?site=${encodeURIComponent(siteName)}">Site Config</a><button class="pill secondary dc-remove" data-uid="${escapeHtml(cl.uid)}" style="font-size:0.75rem;padding:2px 10px;color:var(--danger);border-color:var(--danger);">Remove Client</button></div></div><div style="margin-top:6px;color:var(--muted);font-size:0.85rem;">${noMon?'No monitors &middot; Last heard: '+formatEpoch(cl.heard):sensorCount+' sensor'+(sensorCount!==1?'s':'')+' &middot; Last update: '+formatEpoch(cl.lastUpdate)} &middot; VIN: ${formatVoltage(cl.vinVoltage)} &middot; RS-485: ${solarHealthHtml(cl)}</div></div>`;}
 function updateStats(){const allClients=Object.values(state.sites).flatMap(s=>Object.values(s.clients));const allSensors=allClients.flatMap(c=>c.sensors);const clientIds=new Set(allClients.map(c=>c.uid));if(els.statClients)els.statClients.textContent=clientIds.size;if(els.statTanks)els.statTanks.textContent=allSensors.length;if(els.statAlarms)els.statAlarms.textContent=allSensors.filter(t=>t.alarm).length;const stale=allSensors.filter(t=>isStale(t.lastUpdate)).length;if(els.statStale)els.statStale.textContent=stale;}
 )HTML" R"HTML(
 function renderPauseButton(){const btn=els.pauseBtn;if(!btn)return;if(state.paused){btn.classList.add('paused');btn.style.display='';btn.textContent='Unpause';btn.title='Resume data flow';}else{btn.classList.remove('paused');btn.style.display='none';}}
@@ -3450,14 +3481,15 @@ async function clearRelays(clientUid,sensorIdx){if(state.refreshing)return;state
 window.clearRelays=clearRelays;
 async function snoozeAlarm(clientUid,sensorIndex,action){if(state.refreshing)return;state.refreshing=true;renderSites();try{const res=await fetch('/api/alarm/snooze',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({client:clientUid,sensor:sensorIndex,action:action})});if(!res.ok){throw new Error(await res.text()||'Snooze update failed');}showToast(action==='snooze'?'Reminders snoozed':'Reminders resumed');setTimeout(()=>refreshData(),1000);}catch(err){showToast(err.message||'Snooze update failed',true);}finally{state.refreshing=false;renderSites();}}
 window.snoozeAlarm=snoozeAlarm;
-async function deleteClient(clientUid){if(!confirm('Remove client '+clientUid+' and all its sensor data? This cannot be undone.'))return;try{const res=await fetch('/api/client',{method:'DELETE',headers:{'Content-Type':'application/json'},body:JSON.stringify({client:clientUid})});if(!res.ok){throw new Error(await res.text()||'Delete failed');}showToast('Client removed: '+clientUid);state.expandedDot=null;refreshData();}catch(err){showToast(err.message||'Failed to remove client',true);}}
+async function deleteClient(clientUid){if(!confirm('Remove client '+clientUid+' and all its sensor data? This cannot be undone.'))return;try{const res=await fetch('/api/client',{method:'DELETE',headers:{'Content-Type':'application/json'},body:JSON.stringify({client:clientUid})});const said=await res.text();if(!res.ok){throw new Error(said||'Delete failed');}showToast(said,said!=='Client removed');state.expandedDot=null;refreshData();}catch(err){showToast(err.message||'Failed to remove client',true);}}
 window.deleteClient=deleteClient;
-function applyServerData(data){state.clients=data.cs||[];state.sites=buildSiteModel(state.clients);const srv=data.srv||{};state.paused=!!srv.ps;// If any client has a pending on-demand update request, poll faster so the
+function showRefreshNote(problem){const note=els.refreshNote;if(!note)return;note.textContent=problem?'Not refreshed since '+formatEpoch(state.loadedAt)+': '+problem+'. Trying again.':'Auto-refreshes while this page is open';note.style.color=problem?'#dc2626':'var(--muted)';}
+function applyServerData(data){state.loadedAt=Date.now()/1000;showRefreshNote('');state.clients=data.cs||[];state.sites=buildSiteModel(state.clients);const srv=data.srv||{};state.paused=!!srv.ps;// If any client has a pending on-demand update request, poll faster so the
 // user sees the fresh value the moment it arrives.
-const anyPending=Object.values(state.sites).some(s=>Object.values(s.clients).some(c=>c.updateRequestedEpoch&&(c.lastUpdate||0)<=c.updateRequestedEpoch&&(Date.now()/1000-c.updateRequestedEpoch)<=maxUpdateWaitSec(!!c.sol)));state.uiRefreshS=anyPending?10:DEFAULT_REFRESH_S;renderSites();renderPauseButton();updateStats();scheduleRefresh();if(state.sparkLoaded){renderSparklines();}if(!state.sparkLoaded||Object.keys(state.sparkData).length===0){loadSparklineData();}if(!state.sparkTimer){state.sparkTimer=setInterval(loadSparklineData,300000);}}
+const anyPending=Object.values(state.sites).some(s=>Object.values(s.clients).some(c=>c.updateRequestedEpoch&&(c.lastUpdate||0)<=c.updateRequestedEpoch&&(Date.now()/1000-c.updateRequestedEpoch)<=maxUpdateWaitSec(c.solar)));state.uiRefreshS=anyPending?10:DEFAULT_REFRESH_S;renderSites();renderPauseButton();updateStats();scheduleRefresh();if(state.sparkLoaded){renderSparklines();}if(!state.sparkLoaded||Object.keys(state.sparkData).length===0){loadSparklineData();}if(!state.sparkTimer){state.sparkTimer=setInterval(loadSparklineData,300000);}}
 function scheduleRefresh(){if(state.timer)clearInterval(state.timer);state.timer=setInterval(refreshData,state.uiRefreshS*1000);}
-async function refreshData(){try{const ac=new AbortController();const tid=setTimeout(()=>ac.abort(),10000);const res=await fetch('/api/clients?summary=1',{signal:ac.signal,headers:{'Cache-Control':'no-cache'}});clearTimeout(tid);if(!res.ok)throw new Error('HTTP '+res.status);applyServerData(await res.json());}catch(err){const msg=err.name==='AbortError'?'Request timed out (server busy)':err.message||'Fleet refresh failed';showToast(msg,true);if(els.siteContainer)els.siteContainer.innerHTML='<div class="no-data" style="color:#dc2626">Failed to load: '+escapeHtml(msg)+'<br><small>Retrying in a few seconds...</small></div>';if(!state.timer)setTimeout(refreshData,5000);}finally{hideLoading();}}
-refreshData();(async()=>{try{const r=await fetch('/api/github/update');if(!r.ok)return;const d=await r.json();const banner=document.getElementById('ghUpdateBanner');let show=false;if(d.available){const v=document.getElementById('ghUpdateVersion');const l=document.getElementById('ghUpdateLink');const sl=document.getElementById('ghUpdateServerLine');if(v)v.textContent='v'+d.latestVersion;if(l&&d.releaseUrl)l.href=d.releaseUrl;if(sl)sl.style.display='';show=true;}if(d.dfuUpdateAvailable){const dl=document.getElementById('dfuUpdateServerLine');if(dl)dl.style.display='';show=true;}if(d.outdatedClientCount>0){const cc=document.getElementById('ghUpdateClientCount');const lv=document.getElementById('ghUpdateLatestVer');const cl=document.getElementById('ghUpdateClientLine');if(cc)cc.textContent=d.outdatedClientCount;if(lv)lv.textContent=d.latestVersion||d.currentVersion;if(cl)cl.style.display='';show=true;}if(show&&banner)banner.style.display='flex';}catch(e){}})();})();
+async function refreshData(){try{const ac=new AbortController();const tid=setTimeout(()=>ac.abort(),10000);const res=await fetch('/api/clients?summary=1',{signal:ac.signal,headers:{'Cache-Control':'no-cache'}});clearTimeout(tid);if(!res.ok)throw new Error('HTTP '+res.status);applyServerData(await res.json());}catch(err){const msg=err.name==='AbortError'?'Request timed out (server busy)':err.message||'Fleet refresh failed';showToast(msg,true);if(state.loadedAt)showRefreshNote(msg);else if(els.siteContainer)els.siteContainer.innerHTML='<div class="no-data" style="color:#dc2626">Failed to load: '+escapeHtml(msg)+'<br><small>Retrying in a few seconds...</small></div>';if(!state.timer)setTimeout(refreshData,5000);}finally{hideLoading();}}
+refreshData();(async()=>{try{const r=await fetch('/api/github/update');if(!r.ok)return;const d=await r.json();const banner=document.getElementById('ghUpdateBanner');let show=false;if(d.available){const v=document.getElementById('ghUpdateVersion');const l=document.getElementById('ghUpdateLink');const sl=document.getElementById('ghUpdateServerLine');if(v)v.textContent='v'+d.latestVersion;if(l&&d.releaseUrl)l.href=d.releaseUrl;if(sl)sl.style.display='';show=true;}if(d.dfuUpdateAvailable){const dl=document.getElementById('dfuUpdateServerLine');const dv=document.getElementById('dfuUpdateVersion');if(dv)dv.textContent='v'+d.dfuVersion;if(dl)dl.style.display='';show=true;}if(d.outdatedClientCount>0){const cc=document.getElementById('ghUpdateClientCount');const lv=document.getElementById('ghUpdateLatestVer');const cl=document.getElementById('ghUpdateClientLine');if(cc)cc.textContent=d.outdatedClientCount;if(lv)lv.textContent=d.latestVersion||d.currentVersion;if(cl)cl.style.display='';show=true;}if(show&&banner)banner.style.display='flex';}catch(e){}})();})();
 </script></body></html>)HTML";
 
 static const char CLIENT_CONSOLE_HTML[] PROGMEM = R"HTML(<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Client Console - TankAlarm</title><link rel="stylesheet" href="/style.css"><style>.client-list{max-height:300px;overflow-y:auto;border:1px solid var(--card-border);border-radius:8px;background:var(--card-bg);}.cl-item{padding:10px 14px;cursor:pointer;border-bottom:1px solid var(--card-border);transition:background 0.15s;}.cl-item:last-child{border-bottom:none;}.cl-item:hover{background:rgba(37,99,235,0.06);}.cl-item.selected{background:rgba(37,99,235,0.1);border-left:3px solid var(--accent);}.cl-item .cl-site{font-weight:600;font-size:0.95rem;}.cl-item .cl-label{color:var(--muted);font-size:0.85rem;margin-top:2px;}.cl-item .cl-uid{font-family:monospace;font-size:0.8rem;color:var(--muted);margin-top:2px;}</style></head><body data-theme="light"><header><div class="bar"><div class="brand">TankAlarm</div><div class="header-actions"><button class="pause-btn" id="pauseBtn" aria-label="Resume data flow" style="display:none">Unpause</button><a class="pill secondary" href="/">Dashboard</a><a class="pill" href="/client-console">Client Console</a><a class="pill secondary" href="/historical">History</a><a class="pill secondary" href="/contacts">Contacts</a><a class="pill secondary" href="/server-settings">Server Settings</a><button class="pill secondary" onclick="fetch('/api/logout',{method:'POST'}).finally(()=>{localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login'})">Logout</button></div></div></header><main><section class="card"><h2 style="margin-top:0;">Remote Configuration</h2><p style="color:var(--muted);margin-bottom:12px;">Access remote update tools and generate new client configurations.</p><div class="actions"><a class="pill" href="/config-generator">Client Configuration Tool</a></div></section><section class="card"><h2 style="margin-top:0;">Calibration & Help</h2><p style="color:var(--muted);margin-bottom:12px;">Manage calibration entries and view setup guidance.</p><div class="actions"><a class="pill" href="/calibration">Open Calibration</a><a class="pill secondary" href="https://github.com/SenaxInc/SenaxTankAlarm/blob/master/Tutorials/Tutorials-112025/CLIENT_INSTALLATION_GUIDE.md" target="_blank" title="View Client Installation Guide">Help</a></div></section><div class="console-layout"><section class="card"><div><span style="font-weight:600;display:block;margin-bottom:8px;">Select Client</span><div id="clientList" class="client-list"></div></div><div id="clientDetails" class="details">Select a client to review configuration.</div><div class="refresh-actions"><button type="button" id="refreshSelectedBtn">Refresh Selected Site</button><button type="button" class="secondary" id="requestLocationBtn">Request GPS Location</button></div><div id="locationInfo" class="details" style="margin-top:8px;display:none;"></div></section><section class="card"><h2 style="margin-top:0;">New Sites (Unconfigured)</h2><p style="color:var(--muted);font-size:0.9rem;margin-bottom:12px;">Clients that need initial configuration. Click "Configure" to set up a new client remotely.</p><div class="actions" style="margin-bottom:12px;"><a class="pill secondary" href="https://github.com/SenaxInc/SenaxTankAlarm/blob/master/Tutorials/Tutorials-112025/CLIENT_INSTALLATION_GUIDE.md" target="_blank">Quick Start Guide</a></div><div id="newSitesContainer" class="site-list"><div class="empty-state">No unconfigured clients detected.</div></div></section><section class="card"><h2 style="margin-top:0;">Active Sites</h2><div id="telemetryContainer" class="site-list"></div></section></div></main><div id="toast"></div><script>
@@ -3465,29 +3497,37 @@ static const char CLIENT_CONSOLE_HTML[] PROGMEM = R"HTML(<!DOCTYPE html><html la
 function escapeHtml(str){if(!str)return'';const s=str;return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#039;');}
 const state ={data:null,selected:null};
 const els ={telemetryContainer:document.getElementById('telemetryContainer'),newSitesContainer:document.getElementById('newSitesContainer'),clientList:document.getElementById('clientList'),clientDetails:document.getElementById('clientDetails'),toast:document.getElementById('toast'),refreshSelectedBtn:document.getElementById('refreshSelectedBtn'),requestLocationBtn:document.getElementById('requestLocationBtn'),locationInfo:document.getElementById('locationInfo')};
-function showToast(message,isError){if(els.toast)els.toast.textContent= message;if(els.toast)els.toast.style.background = isError ? '#dc2626':'#0284c7';if(els.toast)els.toast.classList.add('show');setTimeout(()=>{if(els.toast)els.toast.classList.remove('show')},2500);}
+function showToast(message,isError){const toast=els.toast;if(!toast)return;toast.textContent=message;toast.style.background=isError?'#dc2626':'#0284c7';toast.classList.add('show');clearTimeout(toast._t);toast._t=setTimeout(()=>toast.classList.remove('show'),Math.max(2500,String(message).split(/\s+/).length*300));}
 function formatNumber(value){return(typeof value === 'number' && isFinite(value))? value.toFixed(1):'--';}
 function formatEpoch(epoch){if(!epoch)return '--';const date = new Date(epoch * 1000);if(isNaN(date.getTime()))return '--';return date.toLocaleString(undefined,{year:'numeric',month:'numeric',day:'numeric',hour:'numeric',minute:'2-digit',hour12:true});}
 function signalIcon(sig){if(!sig||sig.bars==null||sig.bars<0)return'';const b=sig.bars;const c=b<=1?'#dc2626':b<=2?'#f59e0b':'#10b981';const lbl=b<=1?'Weak':b<=2?'Fair':b<=3?'Good':'Strong';return' <span title="'+lbl+' signal: '+b+'/4 bars'+(sig.rsrp?', RSRP: '+sig.rsrp+'dBm':'')+'" style="color:'+c+';font-size:0.7rem;font-weight:600;">&#x25A0;'+b+'/4</span>';}
-function renderTelemetry(){if(!els.telemetryContainer)return;els.telemetryContainer.innerHTML = '';if(!state.data || !state.data.clients)return;const sites ={};state.data.clients.forEach(client =>{const siteName = client.site || 'Unknown Site';if(!sites[siteName])sites[siteName]=[];sites[siteName].push(client);});Object.keys(sites).sort().forEach(siteName =>{const sensors = sites[siteName];const siteCard = document.createElement('div');siteCard.className = 'site-card';const header = document.createElement('div');header.className = 'site-header';header.innerHTML = `<span>${escapeHtml(siteName)}</span><span style="display:flex;align-items:center;gap:8px;"><span style="font-size:0.8rem;font-weight:400;color:var(--muted)">${sensors.length} device${sensors.length===1?'':'s'}</span><a class="pill secondary" href="/site-config?site=${encodeURIComponent(siteName)}" style="font-size:0.75rem;padding:3px 10px;">Manage Site</a></span>`;siteCard.appendChild(header);const grid = document.createElement('div');grid.className = 'site-sensors';sensors.forEach(tank =>{const tankDiv = document.createElement('div');tankDiv.className = 'site-tank';if(tank.alarm)tankDiv.classList.add('alarm');if(!tank.lastUpdate){const noMon=tank.monitors===0&&tank.heard>0;if(!noMon)tankDiv.style.opacity='0.7';tankDiv.innerHTML = `<div class="tank-meta"><strong>Configured Client</strong><code>${escapeHtml(tank.client)}</code></div><div class="tank-value" style="font-size:0.85rem;color:var(--muted);">${noMon?'No monitors':'Awaiting first report'}</div><div class="tank-footer"><button type="button" class="secondary cc-edit" data-uid="${escapeHtml(tank.client)}" style="padding:2px 10px;font-size:0.8rem;">Edit Config</button>${noMon?'<span style="float:right">Last heard '+formatEpoch(tank.heard)+'</span>':''}</div>`;}else{const ot=tank.objectType||'tank';const tlbl=tank.label||(ot==='tank'?'Tank':'Sensor');const tmu=tank.measurementUnit||'';const tUnit=(function(mu,o){const abr={inches:'in',psi:'psi',rpm:'rpm',gpm:'gpm'};if(mu){const k=mu.toLowerCase();return abr[k]||mu;}if(o==='gas')return'psi';if(o==='rpm')return'rpm';if(o==='flow')return'gpm';return'in';})(tmu,ot);tankDiv.innerHTML = `<div class="tank-meta"><strong>${escapeHtml(tlbl)}${tank.userNumber?' #'+tank.userNumber:''}</strong><code>${escapeHtml(tank.client).substring(0,8)}...</code>${signalIcon(tank.signal)}</div><div class="tank-value">${formatNumber(tank.currentValue)} <small style="font-size:0.7em;color:var(--muted)">${tUnit}</small></div><div class="tank-footer">${tank.alarm ? `<span style="color:var(--danger);font-weight:600">ALARM: ${escapeHtml(tank.alarmType)}</span>`:'Normal'}<span style="float:right">${formatEpoch(tank.lastUpdate)}</span></div>`;}grid.appendChild(tankDiv);});siteCard.appendChild(grid);els.telemetryContainer.appendChild(siteCard);});}
-function renderNewSites(){if(!els.newSitesContainer)return;els.newSitesContainer.innerHTML='';if(!state.data||!state.data.clients){els.newSitesContainer.innerHTML='<div class="empty-state">No clients detected yet.</div>';return;}const unconfigured=state.data.clients.filter(client=>{if(!client.lastUpdate)return false;const hasNoSite=!client.site||client.site.trim()===''||client.site==='Unknown Site';const hasNoLabel=!client.label||client.label.trim()==='';const hasDefaultLabel=client.label&&(client.label==='Client-112025'||client.label==='Unconfigured Client'||client.label.includes('Tank A'));return hasNoSite||(hasNoLabel||hasDefaultLabel);});if(unconfigured.length===0){els.newSitesContainer.innerHTML='<div class="empty-state">No unconfigured clients detected.</div>';return;}unconfigured.forEach(client=>{const card=document.createElement('div');card.className='site-card';card.style.borderLeft='4px solid var(--warning)';const firmwareVersion=client.firmwareVersion||client.version||'unknown';const lastSeenEpoch=client.lastUpdate||0;const now=Date.now()/1000;const ageSeconds=now-lastSeenEpoch;let lastSeenDisplay='';if(ageSeconds<120){lastSeenDisplay='<span style="color:#10b981;">&#x2714; Active now</span>';}else if(ageSeconds<3600){const mins=Math.floor(ageSeconds/60);lastSeenDisplay=`Last seen ${mins} min${mins!==1?'s':''} ago`;}else if(ageSeconds<86400){const hours=Math.floor(ageSeconds/3600);lastSeenDisplay=`Last seen ${hours} hour${hours!==1?'s':''} ago`;}else{const days=Math.floor(ageSeconds/86400);lastSeenDisplay=`Last seen ${days} day${days!==1?'s':''} ago - ${formatEpoch(lastSeenEpoch)}`;}card.innerHTML=`<div style="display:flex;justify-content:space-between;align-items:center;"><div><strong style="color:var(--warning)">&#x26A0; Unconfigured Client</strong><div style="font-size:0.85rem;color:var(--muted);margin-top:4px;">UID: <code>${escapeHtml(client.client)}</code></div><div style="font-size:0.85rem;margin-top:4px;">${lastSeenDisplay}</div><div style="font-size:0.85rem;margin-top:4px;color:var(--muted);">Firmware: ${escapeHtml(firmwareVersion)}</div></div><button type="button" class="configure-btn" style="white-space:nowrap;">Configure &#x2192;</button></div>`;card.querySelector)HTML" R"HTML(('.configure-btn').addEventListener('click',()=>{window.location.href='/config-generator?uid='+encodeURIComponent(client.client);});els.newSitesContainer.appendChild(card);});}
+// A sensor's reading with its unit. (The dashboard shows a tank's level in feet and inches.)
+function unitLabel(mu,ot){const abr={inches:'in',psi:'psi',rpm:'rpm',gpm:'gpm'};if(mu){const k=mu.toLowerCase();return abr[k]||mu;}if(ot==='gas')return 'psi';if(ot==='rpm')return 'rpm';if(ot==='flow')return 'gpm';return 'in';}
+function readingParts(c){const own=c.sensors.find(s=>s.sensorIndex===c.sensorIndex);if(own&&own.sensorType==='digital'){const v=c.currentValue;return [(typeof v==='number'&&isFinite(v))?(v>0.5?'ON':'OFF'):'--',''];}return [formatNumber(c.currentValue),unitLabel(c.measurementUnit,c.objectType)];}
+// A client that this server has not configured yet reports the firmware's own site name, or none. The
+// server puts the configured name in its place as soon as a configuration is saved.
+function isNewClient(c){const site=(c.site||'').trim();return !!c.lastUpdate&&(site===''||site==='Unknown Site'||site==='Opta Tank Site');}
+// What is in alarm at a client: with the sensor's name where the client has several.
+function alarmText(c){const list=c.sensors.filter(s=>s.alarm);if(!list.length)return c.alarmType;return list.map(s=>s.alarmType+(c.sensors.length>1?' ('+(s.label||'sensor '+s.sensorIndex)+')':'')).join(', ');}
+function renderTelemetry(){if(!els.telemetryContainer)return;els.telemetryContainer.innerHTML = '';if(!state.data || !state.data.clients)return;const sites ={};state.data.clients.forEach(client =>{if(isNewClient(client))return;const siteName = client.site || 'Unknown Site';if(!sites[siteName])sites[siteName]=[];sites[siteName].push(client);});Object.keys(sites).sort().forEach(siteName =>{const sensors = sites[siteName];const siteCard = document.createElement('div');siteCard.className = 'site-card';const header = document.createElement('div');header.className = 'site-header';header.innerHTML = `<span>${escapeHtml(siteName)}</span><span style="display:flex;align-items:center;gap:8px;"><span style="font-size:0.8rem;font-weight:400;color:var(--muted)">${sensors.length} device${sensors.length===1?'':'s'}</span><a class="pill secondary" href="/site-config?site=${encodeURIComponent(siteName)}" style="font-size:0.75rem;padding:3px 10px;">Manage Site</a></span>`;siteCard.appendChild(header);const grid = document.createElement('div');grid.className = 'site-sensors';sensors.forEach(tank =>{const tankDiv = document.createElement('div');tankDiv.className = 'site-tank';if(tank.alarm)tankDiv.classList.add('alarm');if(!tank.lastUpdate){const noMon=tank.monitors===0&&tank.heard>0;if(!noMon)tankDiv.style.opacity='0.7';tankDiv.innerHTML = `<div class="tank-meta"><strong>Configured Client</strong><code>${escapeHtml(tank.client)}</code></div><div class="tank-value" style="font-size:0.85rem;color:var(--muted);">${noMon?'No monitors':'Awaiting first report'}</div><div class="tank-footer"><button type="button" class="secondary cc-edit" data-uid="${escapeHtml(tank.client)}" style="padding:2px 10px;font-size:0.8rem;">Edit Config</button>${noMon?'<span style="float:right">Last heard '+formatEpoch(tank.heard)+'</span>':''}</div>`;}else{const ot=tank.objectType||'tank';const tlbl=tank.label||(ot==='tank'?'Tank':'Sensor');const [tValue,tUnit]=readingParts(tank);tankDiv.innerHTML = `<div class="tank-meta"><strong>${escapeHtml(tlbl)}${tank.userNumber?' #'+tank.userNumber:''}</strong><code>${escapeHtml(tank.client).substring(0,8)}...</code>${signalIcon(tank.signal)}</div><div class="tank-value">${tValue} <small style="font-size:0.7em;color:var(--muted)">${escapeHtml(tUnit)}</small></div><div class="tank-footer">${tank.alarm ? `<span style="color:var(--danger);font-weight:600">ALARM: ${escapeHtml(alarmText(tank))}</span>`:'Normal'}<span style="float:right">${formatEpoch(tank.lastUpdate)}</span></div>`;}grid.appendChild(tankDiv);});siteCard.appendChild(grid);els.telemetryContainer.appendChild(siteCard);});}
+function renderNewSites(){if(!els.newSitesContainer)return;els.newSitesContainer.innerHTML='';if(!state.data||!state.data.clients){els.newSitesContainer.innerHTML='<div class="empty-state">No clients detected yet.</div>';return;}const unconfigured=state.data.clients.filter(isNewClient);if(unconfigured.length===0){els.newSitesContainer.innerHTML='<div class="empty-state">No unconfigured clients detected.</div>';return;}unconfigured.forEach(client=>{const card=document.createElement('div');card.className='site-card';card.style.borderLeft='4px solid var(--warning)';const firmwareVersion=client.firmwareVersion||client.version||'unknown';const lastSeenEpoch=client.lastUpdate||0;const now=Date.now()/1000;const ageSeconds=now-lastSeenEpoch;let lastSeenDisplay='';if(ageSeconds<120){lastSeenDisplay='<span style="color:#10b981;">&#x2714; Active now</span>';}else if(ageSeconds<3600){const mins=Math.floor(ageSeconds/60);lastSeenDisplay=`Last seen ${mins} min${mins!==1?'s':''} ago`;}else if(ageSeconds<86400){const hours=Math.floor(ageSeconds/3600);lastSeenDisplay=`Last seen ${hours} hour${hours!==1?'s':''} ago`;}else{const days=Math.floor(ageSeconds/86400);lastSeenDisplay=`Last seen ${days} day${days!==1?'s':''} ago - ${formatEpoch(lastSeenEpoch)}`;}card.innerHTML=`<div style="display:flex;justify-content:space-between;align-items:center;"><div><strong style="color:var(--warning)">&#x26A0; Unconfigured Client</strong><div style="font-size:0.85rem;color:var(--muted);margin-top:4px;">UID: <code>${escapeHtml(client.client)}</code></div><div style="font-size:0.85rem;margin-top:4px;">${lastSeenDisplay}</div><div style="font-size:0.85rem;margin-top:4px;color:var(--muted);">Firmware: ${escapeHtml(firmwareVersion)}</div></div><button type="button" class="configure-btn" style="white-space:nowrap;">Configure &#x2192;</button></div>`;card.querySelector)HTML" R"HTML(('.configure-btn').addEventListener('click',()=>{window.location.href='/config-generator?uid='+encodeURIComponent(client.client);});els.newSitesContainer.appendChild(card);});}
 function populateClientList(){if(!els.clientList)return;els.clientList.innerHTML='';if(!state.data||!state.data.clients||!state.data.clients.length){els.clientList.innerHTML='<div style="padding:12px;color:var(--muted);text-align:center;">No clients available</div>';return;}const items=[];state.data.clients.forEach(c=>{items.push({uid:c.client,site:c.site||'Unknown Site',label:c.label||'',type:'telemetry',dp:c.dp});});if(state.data.configs){state.data.configs.forEach(entry=>{if(!items.find(i=>i.uid===entry.client)){items.push({uid:entry.client,site:entry.site||'Site',label:'Stored config',type:'config',dp:false});}});}if(!state.selected&&items.length){state.selected=items[0].uid;}items.forEach(item=>{const div=document.createElement('div');div.className='cl-item'+(state.selected===item.uid?' selected':'')+(item.dp?' stale-dp':'');div.dataset.uid=item.uid;const shortUid=item.uid.length>12?item.uid.substring(item.uid.length-8):item.uid;const warningBadge=item.dp?' <span style="color:#dc2626;font-weight:bold;font-size:0.75rem;">&#x26A0; STALE</span>':'';div.innerHTML='<div class="cl-site">'+escapeHtml(item.site)+warningBadge+'</div>'+(item.label&&item.type!=='config'?'<div class="cl-label">'+escapeHtml(item.label)+'</div>':'')+(item.type==='config'?'<div class="cl-label">Stored config</div>':'')+'<div class="cl-uid">'+escapeHtml(shortUid)+'</div>';div.addEventListener('click',()=>{state.selected=item.uid;els.clientList.querySelectorAll('.cl-item').forEach(el=>el.classList.remove('selected'));div.classList.add('selected');updateClientDetails(state.selected);fetchLocationInfo(state.selected);});els.clientList.appendChild(div);});updateClientDetails(state.selected);}
 function lookupClient(uid){if(!state.data || !state.data.clients)return null;return state.data.clients.find(c => c.client === uid)|| null;}
-function updateClientDetails(uid){if(!uid){els.clientDetails.textContent='Select a client';return;}const client = lookupClient(uid);const detailParts = [];if(client){detailParts.push(`<strong>Site:</strong> ${escapeHtml(client.site || 'Unknown')}`);const cOt=client.objectType||'';const dtLbl=client.label||(cOt==='tank'||!cOt?'Tank':'Sensor');const dtNum=client.userNumber?' #'+escapeHtml(String(client.userNumber)):'';detailParts.push(`<strong>Latest:</strong> ${escapeHtml(dtLbl)}${dtNum} at ${formatNumber(client.currentValue)}${client.measurementUnit||'in'}`);}else{detailParts.push('Client not in telemetry data');}detailParts.push(`<strong>UID:</strong><code>${escapeHtml(uid)}</code>`);let actionButtons=`<button type="button" class="secondary cc-edit" data-uid="${escapeHtml(uid)}" style="padding:4px 12px;font-size:0.85rem;">Edit Configuration</button>`;if(client&&client.dp){actionButtons+=` <button type="button" class="cc-approve" data-uid="${escapeHtml(uid)}" style="padding:4px 12px;font-size:0.85rem;background:#dc2626;color:white;border:none;border-radius:4px;cursor:pointer;font-weight:600;">&#x2714; Approve Deletion</button>`;}els.clientDetails.innerHTML = detailParts.join(' - ')+'<div style="margin-top:10px;display:flex;gap:8px;">'+actionButtons+'</div>';}
+function updateClientDetails(uid){if(!uid){els.clientDetails.textContent='Select a client';return;}const client = lookupClient(uid);const detailParts = [];if(client){detailParts.push(`<strong>Site:</strong> ${escapeHtml(client.site || 'Unknown')}`);const cOt=client.objectType||'';const dtLbl=client.label||(cOt==='tank'||!cOt?'Tank':'Sensor');const dtNum=client.userNumber?' #'+escapeHtml(String(client.userNumber)):'';detailParts.push(`<strong>Latest:</strong> ${escapeHtml(dtLbl)}${dtNum} at ${escapeHtml(readingParts(client).join(' ').trim())}`);}else{detailParts.push('Client not in telemetry data');}detailParts.push(`<strong>UID:</strong><code>${escapeHtml(uid)}</code>`);let actionButtons=`<button type="button" class="secondary cc-edit" data-uid="${escapeHtml(uid)}" style="padding:4px 12px;font-size:0.85rem;">Edit Configuration</button>`;if(client&&client.dp){actionButtons+=` <button type="button" class="cc-approve" data-uid="${escapeHtml(uid)}" style="padding:4px 12px;font-size:0.85rem;background:#dc2626;color:white;border:none;border-radius:4px;cursor:pointer;font-weight:600;">&#x2714; Approve Deletion</button>`;}els.clientDetails.innerHTML = detailParts.join(' - ')+'<div style="margin-top:10px;display:flex;gap:8px;">'+actionButtons+'</div>';}
 document.addEventListener('click',e=>{const b=e.target.closest('.cc-edit,.cc-approve');if(!b)return;const uid=b.dataset.uid||'';if(b.classList.contains('cc-edit'))window.location.href='/config-generator?uid='+encodeURIComponent(uid);else approveDeletion(uid);});
-function normalizeApiData(data){var srv=data.srv||{};var result={server:{name:srv.n||'',smsPrimary:srv.sp||'',smsSecondary:srv.ss||'',productUid:srv.pu||'',pinConfigured:!!srv.pc,dailyEmail:srv.de||''},serverUid:data.si||'',nextDailyEmailEpoch:data.nde||0,clients:(data.cs||[]).map(function(c){return{client:c.c||'',site:c.s||'',label:c.n||'',sensorIndex:c.k||'',userNumber:c.un||0,alarm:!!c.a,alarmType:c.at||'',lastUpdate:c.u||0,currentValue:c.l,vinVoltage:c.v,firmwareVersion:c.fv||'',objectType:c.ot||'',measurementUnit:c.mu||'',signal:c.sig||null,dp:!!c.dp,monitors:c.cm,heard:c.lh||0,sensors:(c.ts||[]).map(function(t){return{label:t.n||'',sensorIndex:t.k||'',userNumber:t.un||0,currentValue:t.l,heightInches:t.h,alarm:!!t.a,alarmType:t.at||'',lastUpdate:t.u||0,objectType:t.ot||'',measurementUnit:t.mu||''};})};})};result.configs=(data.cfgs||[]).map(function(cfg){return{client:cfg.c||'',site:cfg.s||'',configJson:cfg.cj||''};});return result;}
+function normalizeApiData(data){var srv=data.srv||{};var result={server:{name:srv.n||'',smsPrimary:srv.sp||'',smsSecondary:srv.ss||'',productUid:srv.pu||'',pinConfigured:!!srv.pc,dailyEmail:srv.de||''},serverUid:data.si||'',nextDailyEmailEpoch:data.nde||0,clients:(data.cs||[]).map(function(c){return{client:c.c||'',site:c.s||'',label:c.n||'',sensorIndex:c.k||'',userNumber:c.un||0,alarm:!!c.a,alarmType:c.at||'',lastUpdate:c.u||0,currentValue:c.l,vinVoltage:c.v,firmwareVersion:c.fv||'',objectType:c.ot||'',measurementUnit:c.mu||'',signal:c.sig||null,dp:!!c.dp,monitors:c.cm,heard:c.lh||0,sensors:(c.ts||[]).map(function(t){return{label:t.n||'',sensorIndex:t.k||'',userNumber:t.un||0,currentValue:t.l,heightInches:t.h,alarm:!!t.a,alarmType:t.at||'',lastUpdate:t.u||0,objectType:t.ot||'',sensorType:t.st||'',measurementUnit:t.mu||''};})};})};result.configs=(data.cfgs||[]).map(function(cfg){return{client:cfg.c||'',site:cfg.s||'',configJson:cfg.cj||''};});return result;}
 function applyServerData(data,preferredUid){try{state.data=normalizeApiData(data);if(preferredUid){state.selected=preferredUid;}renderTelemetry();renderNewSites();populateClientList();}catch(e){console.error('applyServerData error:',e);if(els.telemetryContainer)els.telemetryContainer.innerHTML='<div class="empty-state" style="color:var(--danger);">Render error: '+e.message+'</div>';}}
 async function refreshData(preferredUid){try{const query=preferredUid?'&client='+encodeURIComponent(preferredUid):'';const ac=new AbortController();const tid=setTimeout(()=>ac.abort(),10000);const res=await fetch('/api/clients?summary=1'+query,{signal:ac.signal,headers:{'Cache-Control':'no-cache'}});clearTimeout(tid);if(!res.ok){throw new Error('Failed to fetch server data');}const data=await res.json();console.log('API response: cs=',data.cs?data.cs.length:0,'clients, cfgs=',data.cfgs?data.cfgs.length:0);applyServerData(data,preferredUid||state.selected);}catch(err){const msg=err.name==='AbortError'?'Request timed out (server busy)':err.message||'Initialization failed';console.error('refreshData error:',err);showToast(msg,true);if(els.telemetryContainer)els.telemetryContainer.innerHTML='<div class="empty-state" style="color:var(--danger);">'+escapeHtml(msg)+'</div>';}}
 async function triggerManualRefresh(targetUid){const payload = targetUid ?{client:targetUid}:{};try{const res = await fetch('/api/refresh',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});if(!res.ok){const text = await res.text();throw new Error(text || 'Refresh failed');}const data = await res.json();applyServerData(data,targetUid || state.selected);showToast(targetUid ? 'Selected site updated':'All sites updated');}catch(err){showToast(err.message || 'Refresh failed',true);}}
 async function requestLocation(clientUid){if(!clientUid){showToast('Select a client first.',true);return;}try{const res = await fetch('/api/location',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({clientUid:clientUid})});if(!res.ok){const text = await res.text();throw new Error(text || 'Location request failed');}showToast('Location request sent - check back in a few minutes');await fetchLocationInfo(clientUid);}catch(err){showToast(err.message || 'Location request failed',true);}}
 async function fetchLocationInfo(clientUid){if(!clientUid || !els.locationInfo)return;try{const res = await fetch(`/api/location?client=${encodeURIComponent(clientUid)}`);if(!res.ok)return;const data = await res.json();if(data.hasLocation){const date = data.locationEpoch ? formatEpoch(data.locationEpoch):'Unknown';els.locationInfo.innerHTML = `<strong>&#x1F4CD; Cached Location:</strong> ${data.latitude.toFixed(4)}, ${data.longitude.toFixed(4)} <span style="color:var(--muted)">(as of ${date})</span>`;els.locationInfo.style.display = 'block';}else{els.locationInfo.innerHTML = '<strong>&#x1F4CD; Location:</strong> <span style="color:var(--muted)">Not yet received. Click "Request GPS Location" to fetch.</span>';els.locationInfo.style.display = 'block';}}catch(err){els.locationInfo.style.display = 'none';}}
-if(els.refreshSelectedBtn)els.refreshSelectedBtn.addEventListener('click',()=>{if(!state.selected){showToast('Select a client first.',true);return;}triggerManualRefresh(state.selected);});if(els.requestLocationBtn)els.requestLocationBtn.addEventListener('click',()=>{requestLocation(state.selected);});refreshData().then(()=>{if(state.selected)fetchLocationInfo(state.selected);});async function approveDeletion(uid){if(!confirm('Remove client '+uid+' and all its sensor data? This cannot be undone.'))return;try{const res=await fetch('/api/client',{method:'DELETE',headers:{'Content-Type':'application/json'},body:JSON.stringify({client:uid})});if(!res.ok){throw new Error(await res.text()||'Deletion failed');}showToast('Client removed: '+uid);state.selected=null;await refreshData();}catch(err){showToast(err.message||'Failed to remove client',true);}}window.approveDeletion=approveDeletion;})();
+if(els.refreshSelectedBtn)els.refreshSelectedBtn.addEventListener('click',()=>{if(!state.selected){showToast('Select a client first.',true);return;}triggerManualRefresh(state.selected);});if(els.requestLocationBtn)els.requestLocationBtn.addEventListener('click',()=>{requestLocation(state.selected);});refreshData().then(()=>{if(state.selected)fetchLocationInfo(state.selected);});async function approveDeletion(uid){if(!confirm('Remove client '+uid+' and all its sensor data? This cannot be undone.'))return;try{const res=await fetch('/api/client',{method:'DELETE',headers:{'Content-Type':'application/json'},body:JSON.stringify({client:uid})});const said=await res.text();if(!res.ok){throw new Error(said||'Deletion failed');}showToast(said,said!=='Client removed');state.selected=null;await refreshData();}catch(err){showToast(err.message||'Failed to remove client',true);}}window.approveDeletion=approveDeletion;})();
 </script></body></html>)HTML";
 
 static const char SITE_CONFIG_HTML[] PROGMEM = R"HTML(<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Site Configuration - TankAlarm</title><link rel="stylesheet" href="/style.css"><style>.site-title{font-size:1.5rem;font-weight:700;margin:0;}.site-subtitle{color:var(--muted);font-size:0.9rem;margin-top:4px;}.client-grid{display:grid;gap:16px;margin-top:16px;}.client-card{background:var(--card-bg);border:1px solid var(--card-border);border-radius:8px;padding:16px;}.client-card.has-alarm{border-left:4px solid var(--danger);}.client-header{display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:12px;}@media(max-width:720px){.client-header{flex-wrap:wrap;gap:8px;}.client-header>div{flex-wrap:wrap;}}.client-name{font-weight:600;font-size:1.05rem;}.client-uid{font-family:monospace;font-size:0.8rem;color:var(--muted);margin-top:2px;}.sensor-list{display:grid;gap:8px;}.sensor-row{display:flex;justify-content:space-between;align-items:center;padding:8px 12px;background:var(--bg);border-radius:6px;font-size:0.9rem;}.sensor-row.alarm{background:rgba(220,38,38,0.08);}.sensor-level{font-weight:600;font-size:1.1rem;}.sensor-status{font-size:0.85rem;}.uid-table{width:100%;border-collapse:collapse;margin-top:12px;font-size:0.9rem;}.uid-table th,.uid-table td{padding:8px 12px;text-align:left;border-bottom:1px solid var(--card-border);}.uid-table th{font-weight:600;color:var(--muted);font-size:0.8rem;text-transform:uppercase;}.uid-table td code{font-size:0.85rem;cursor:pointer;}.uid-table td code:hover{color:var(--accent);}.copy-toast{position:fixed;bottom:20px;left:50%;transform:translateX(-50%);background:#10b981;color:#fff;padding:8px 16px;border-radius:6px;font-size:0.85rem;opacity:0;transition:opacity 0.3s;pointer-events:none;}.copy-toast.show{opacity:1;}</style></head><body data-theme="light"><header><div class="bar"><div class="brand">TankAlarm</div><div class="header-actions"><button class="pause-btn" id="pauseBtn" aria-label="Resume data flow" style="display:none">Unpause</button><a class="pill secondary" href="/">Dashboard</a><a class="pill" href="/client-console">Client Console</a><a class="pill secondary" href="/historical">History</a><a class="pill secondary" href="/contacts">Contacts</a><a class="pill secondary" href="/server-settings">Server Settings</a><button class="pill secondary" onclick="fetch('/api/logout',{method:'POST'}).finally(()=>{localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login'})">Logout</button></div></div></header><main><div class="card"><div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px;"><div><h1 class="site-title" id="siteTitle">Loading...</h1><p class="site-subtitle" id="siteSubtitle"></p></div><div style="display:flex;gap:8px;flex-wrap:wrap;"><button id="addClientBtn" class="pill">+ Add Client</button><button id="backBtn" class="pill secondary" onclick="window.location.href='/client-console'">Back to Console</button></div></div></div><div class="card"><h2 style="margin-top:0;">Client Devices</h2><div id="clientGrid" class="client-grid"><div class="empty-state">Loading site data...</div></div></div><div class="card"><h2 style="margin-top:0;">Client UID Quick Reference</h2><p style="color:var(--muted);font-size:0.9rem;margin-bottom:8px;">Click any UID to copy it. Use these UIDs for relay target configuration.</p><table class="uid-table"><thead><tr><th>Device Label</th><th>Client UID</th><th>Sensors</th><th>Firmware</th><th>Status</th></tr></thead><tbody id="uidTableBody"></tbody></table></div></main><div id="toast"></div><div class="copy-toast" id="copyToast">UID copied to clipboard</div>)HTML" R"HTML(<script>(async ()=>{const token=localStorage.getItem('tankalarm_token');const _s=localStorage.getItem('tankalarm_session');if(!token||!_s){window.location.href='/login?redirect='+encodeURIComponent(window.location.pathname);return;}const _F=window.fetch;window.fetch=function(u,o){if(!o)o={};if(!o.headers)o.headers={};if(o.headers instanceof Headers)o.headers.set('X-Session',_s);else o.headers['X-Session']=_s;return _F.call(window,u,o).then(function(r){if(r.status===401){localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login?reason=expired';}return r;});};async function _ckSess(){const sid=localStorage.getItem('tankalarm_session');if(!sid){window.location.href='/login?reason=expired';return;}try{const r=await fetch('/api/session/check');const d=await r.json();if(!d.valid){localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login?reason=expired';}}catch(e){}}document.addEventListener('visibilitychange',()=>{if(!document.hidden)_ckSess();});setInterval(_ckSess,30000);function escapeHtml(s){if(!s)return'';return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#039;');}function otaBadge(c){if(!c||!c.otaState||c.otaState==='ok')return '';var col=c.otaState==='pending'?'#f59e0b':'#dc2626';var tgt=c.expectedFw?'&rarr;v'+escapeHtml(c.expectedFw):'';return ' <span title="'+escapeHtml(c.otaDetail||'')+'" style="background:'+col+';color:#fff;padding:1px 5px;border-radius:3px;font-size:0.7rem;white-space:nowrap;">OTA '+escapeHtml(c.otaState)+tgt+'</span>';}
 function panelBadge(c){if(!c||!c.pan)return '';var p=c.pan;var now=Date.now()/1000;var dayOld=p.day!==undefined&&now-p.day>172800;var hrs=function(m){return (m/60).toFixed(1)+' h';};var fig=p.v===undefined||dayOld?'':' In its last day it read '+p.v.toFixed(1)+' V at most and gave '+p.w.toFixed(1)+' W at best.';var usual=p.usual?' '+hrs(p.usual)+' of sun a day is usual for it.':'';var said=p.txt?' '+p.txt.charAt(0).toUpperCase()+p.txt.slice(1)+'.':'';var useS=p.vd&64?'':p.use?' The site uses about '+p.use+' Wh a day'+(p.bk!==undefined?', so the battery\'s usable charge lasts about '+p.bk.toFixed(1)+' days.':'.'):p.bah&&!(p.vd&32)?' The site\'s use is not measured: that takes the TankAlarm on the charger\'s LOAD output, with readings on 3 days of the last week.':'';var best=p.pk===undefined||!p.lbl||(p.vd&1)&&p.txt?'':' At its best it gave '+p.pk.toFixed(1)+' W for half an hour, against its rated '+p.lbl+' W.';var look=p.st==='weak'?'looks weak':p.st==='small'?'looks too small':p.st==='shade'?'looks shaded':'';var bat=p.st==='bigBattery'?['Battery: too big for the panel',' The battery looks too big for the solar panel.']:p.st==='margin'?['Panel: barely keeps up',' The solar panel barely keeps up with the site\'s use.']:p.st==='backup'?[p.bk!==undefined?'Battery: only '+p.bk.toFixed(1)+' days of backup':'Battery: little backup',' The battery holds few days of the site\'s use.']:null;var m;if(p.st==='noSun')m=['Panel: NO STEADY SUN '+p.h+' h','var(--danger)','No steady sun on the solar panel for '+p.h+' hours of readings.'+fig];else if(p.st==='darkDay')m=[p.sun>0?'Panel: '+p.sun+' min sun last day':'Panel: no sun last day','var(--danger)','Under half an hour of sun on the solar panel in its last day'+(p.sun>0?': '+p.sun+' min.':'.')+fig];else if(p.st==='drop')m=['Panel: dropping out','var(--warn)','The solar panel shows sun for much less of the day than is usual for it'+(p.sun===undefined?'.':': '+hrs(p.sun)+' in its last day.')+usual+said+useS+best+fig];else if(look)m=['Panel: '+look,'var(--warn)',(said||' The solar panel '+look+'.').slice(1)+useS+best+fig];else if(bat)m=[bat[0],'var(--warn)',(said||bat[1]).slice(1)+useS+best+fig];else if(p.st==='ok'&&p.sun===undefined)m=['Panel: not judged','var(--muted)','Readings covered under 20 hours of the last day of the solar panel, too little to judge it.'+said+useS+best+fig];else if(p.st==='ok')m=['Panel OK','var(--ok)','Sun on the solar panel for '+hrs(p.sun)+' in its last day.'+usual+said+useS+best+fig];else return '';if(p.at&&now-p.at>172800)m=['Panel: no recent day','var(--muted)','Nothing heard of the solar panel since '+formatEpoch(p.at)+'. Before that: '+m[0]+'.'];else if(dayOld&&p.st!=='noSun')m=['Panel: no recent day','var(--muted)','No daily report has brought a day of the solar panel since '+formatEpoch(p.day)+'. Before that: '+m[0]+'.'];var est=c.pe,ew='';if(est){if(est.p)ew+=' Estimated from '+est.p[2]+' clear days: about '+Math.round(est.p[0]/10)+' W went into the battery for half an hour at its best'+(est.p[1]>0?' (about '+(est.p[1]/10).toFixed(1)+' A)':'')+'. This is not the panel\'s rated power: enter the rated power printed on the panel.';else if(est.wp==='f')ew+=' Its power is not estimated: the battery fills before the panel\'s best hours.';else if(est.wp==='n')ew+=' Its power is not estimated yet: that takes 3 clear days on which the battery takes all the panel gives.';if(est.o)ew+=' Estimated from '+est.o[1]+' days the battery filled: the panel\'s open-circuit voltage is about '+Math.round(est.o[0]/10)+' V.';else if(est.wo==='n')ew+=' Its open-circuit voltage is not estimated yet: that takes 3 days on which the battery fills.';m[2]+=ew;}var open=panelOpen.has(c.uid);return ' <button type="button" class="panel-badge" data-uid="'+escapeHtml(c.uid)+'" aria-expanded="'+open+'" style="font:inherit;font-size:0.7rem;color:'+m[1]+';background:none;border:1px solid '+m[1]+';border-radius:3px;margin:0 0 0 8px;padding:1px 6px;white-space:nowrap;transform:none;box-shadow:none;">'+escapeHtml(m[0])+' <span aria-hidden="true">'+(open?'&#9652;':'&#9662;')+'</span></button><div'+(open?'':' hidden')+' style="flex-basis:100%;font-size:0.8rem;font-weight:400;color:var(--muted);margin-top:2px;">'+escapeHtml(m[2])+'</div>';}var panelOpen=new Set();document.addEventListener('click',function(e){var b=e.target&&e.target.closest?e.target.closest('.panel-badge'):null;if(!b)return;var open=b.getAttribute('aria-expanded')!=='true';b.setAttribute('aria-expanded',String(open));var g=b.querySelector('span');if(g)g.innerHTML=open?'&#9652;':'&#9662;';if(b.nextElementSibling)b.nextElementSibling.hidden=!open;if(open)panelOpen.add(b.dataset.uid);else panelOpen.delete(b.dataset.uid);});
 function chargerBadge(c){if(!c||!c.chg)return '';var g=c.chg;var deg=function(t){return Math.round(t*9/5+32);};var span=function(r){return deg(r[0])+(r[0]===r[1]?'':' to '+deg(r[1]))+' \u00b0F';};var m;if(g.cut===2)m=['Charger: LOAD off, low battery','var(--danger)','The battery is low, and the solar charger switched its LOAD output off.'];else if(g.ls>2)m=['Charger: LOAD off','var(--danger)','The solar charger\'s LOAD output is off.'];else if(g.cut===1)m=['Charger: near LOAD cut-off','var(--warn)','The battery is close to the voltage at which the solar charger switches its LOAD output off.'];else if(!g.ls)m=['Charger: LOAD not known','var(--muted)','The last report did not say whether the solar charger\'s LOAD output is on.'];else m=[g.flt===undefined||g.fltp?'Charger: LOAD on':'Charger OK','var(--ok)','The solar charger\'s LOAD output is on.'];if(g.al&&g.cut!==2){m[0]='Charger: fault';m[1]='var(--danger)';}if(g.lvd)m[2]+=' The cut-off is at '+g.lvd.toFixed(1)+' V.';m[2]+=g.flt?' The charger reports: '+g.flt+'.'+(g.fltp?' Its other faults were not read.':''):g.flt===''?' The charger reports no fault.':' The charger\'s faults were not read.';var ah=[];if(g.aih)ah.push((g.ai/10).toFixed(1)+' Ah went into the battery in '+g.aih+' h');if(g.aoh)ah.push((g.ao/10).toFixed(1)+' Ah went out of LOAD in '+g.aoh+' h');if(ah.length)m[2]+=' Up to its last report '+ah.join(' and ')+'.';if(g.pm!==undefined)m[2]+=' The panel could give '+g.pm.toFixed(1)+' W at the best sweep of its last day, at '+g.vmp.toFixed(1)+' V, and read '+g.voc.toFixed(1)+' V without load.';var heat=[];if(g.ta)heat.push('inside the charger '+span(g.ta));if(g.th!==undefined)heat.push('its heatsink '+deg(g.th)+' \u00b0F at most');if(g.tb)heat.push('at the battery '+span(g.tb));if(heat.length)m[2]+=' Temperatures: '+heat.join(', ')+'.';if(Date.now()/1000-g.at>172800)m=['Charger: no recent report','var(--muted)','Nothing heard of the solar charger since '+formatEpoch(g.at)+'. Before that: '+m[0]+'.'];var id='c|'+c.uid;var open=panelOpen.has(id);return ' <button type="button" class="panel-badge" data-uid="'+escapeHtml(id)+'" aria-expanded="'+open+'" style="font:inherit;font-size:0.7rem;color:'+m[1]+';background:none;border:1px solid '+m[1]+';border-radius:3px;margin:0 0 0 8px;padding:1px 6px;white-space:nowrap;transform:none;box-shadow:none;">'+escapeHtml(m[0])+' <span aria-hidden="true">'+(open?'&#9652;':'&#9662;')+'</span></button><div'+(open?'':' hidden')+' style="flex-basis:100%;font-size:0.8rem;font-weight:400;color:var(--muted);margin-top:2px;">'+escapeHtml(m[2])+'</div>';}
-function solarBadge(c){if(!c||!c.sol)return '';var s=c.sol;var color,label,tooltip='';if(!s.init){color='var(--danger)';label='RS-485 init FAIL';tooltip='Modbus library failed to initialize at boot. Check serial log.';}else if(s.ok&&s.last){color='#10b981';label='RS-485 OK';tooltip='Comm healthy. '+(s.spv?'Setpoints verified. ':'')+(s.ever?'Link has succeeded since boot.':'');}else if(s.ok&&!s.last){color='#f59e0b';label='RS-485 last poll FAIL';tooltip='Last single poll failed but 5-poll smoothing still up. '+(s.err?'Err='+s.err:'')+(s.resMs?' ('+s.resMs+'ms)':'');}else{color='var(--danger)';if(!s.ever){label='RS-485 NEVER OK';tooltip='No successful poll since boot. '+(s.err?'Err='+s.err:'')+(s.maddr?' reg=0x'+s.maddr.toString(16):'');}else{label='RS-485 DOWN'+(s.lastOkS?' '+s.lastOkS+'s':'');tooltip='Link down. '+(s.err?'Err='+s.err:'')+(s.resMs?' ('+s.resMs+'ms)':'')+(s.impl?' [value implausible]':'');}}return ' <span title="'+escapeHtml(tooltip)+'" style="font-size:0.7rem;color:'+color+';margin-left:8px;padding:1px 6px;border:1px solid '+color+';border-radius:3px;white-space:nowrap;">'+escapeHtml(label)+'</span>';}async function expectUpdate(uid){const v=prompt('Expected firmware version for this client (leave blank to use the server build):');if(v===null)return;try{const r=await fetch('/api/ota/expect',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({client:uid,version:(v||'').trim()})});const t=await r.text();showToast(t||(r.ok?'Expectation set':'Failed'),!r.ok);if(r.ok)setTimeout(loadSiteData,500);}catch(e){showToast('Request failed',true);}}function formatNumber(v){return(typeof v==='number'&&isFinite(v))?v.toFixed(1):'--';}function formatEpoch(e){if(!e)return'--';const d=new Date(e*1000);if(isNaN(d.getTime()))return'--';return d.toLocaleString(undefined,{year:'numeric',month:'numeric',day:'numeric',hour:'numeric',minute:'2-digit',hour12:true});}function getQueryParam(n){return new URLSearchParams(window.location.search).get(n)||'';}const siteName=getQueryParam('site');if(!siteName){document.getElementById('siteTitle').textContent='No site specified';document.getElementById('clientGrid').innerHTML='<div class="empty-state">Use ?site=SiteName in the URL or navigate from the Client Console.</div>';return;}document.getElementById('siteTitle').textContent=siteName;document.title=siteName+' - Site Configuration';document.getElementById('addClientBtn').addEventListener('click',()=>{window.location.href='/config-generator?site='+encodeURIComponent(siteName);});function showToast(msg,isErr){const t=document.getElementById('toast');t.textContent=msg;t.style.background=isErr?'#dc2626':'#0284c7';t.classList.add('show');setTimeout(()=>t.classList.remove('show'),2500);}function copyUid(uid){navigator.clipboard.writeText(uid).then(()=>{const ct=document.getElementById('copyToast');ct.classList.add('show');setTimeout(()=>ct.classList.remove('show'),1500);}).catch(()=>{showToast('Copy failed',true);});}window.copyUid=copyUid;)HTML" R"HTML(async function loadSiteData(){try{const r=await fetch('/api/clients?summary=1');if(!r.ok)throw new Error('Failed to fetch');const raw=await r.json();const srv=raw.srv||{};const allClients=(raw.cs||[]).map(c=>({uid:c.c||'',site:c.s||'Unknown Site',label:c.n||'',sensorIndex:c.k||'',alarm:!!c.a,alarmType:c.at||'',lastUpdate:c.u||0,monitors:c.cm,heard:c.lh||0,currentValue:c.l,sensorMa:c.ma,vinVoltage:c.v,vinVoltageEpoch:c.ve,firmwareVersion:c.fv||'',otaState:c.os||'',expectedFw:c.efv||'',otaDetail:c.od||'',sol:c.sol||null,pan:c.pan||null,pe:c.pe||null,chg:c.chg||null,sensorCount:c.tc||0,sensors:(c.ts||[]).map(t=>({label:t.n||'',sensorIndex:t.k||'',userNumber:t.un||0,currentValue:t.l,alarm:!!t.a,alarmType:t.at||'',lastUpdate:t.u||0,sensorType:t.st||'',objectType:t.ot||'',measurementUnit:t.mu||'',contents:t.ct||'',change24h:t.d,fault:t.flt||'',sensorMa:t.ma}))}));const siteClients=allClients.filter(c=>c.site===siteName);const uniqueMap=new Map();siteClients.forEach(c=>{if(!uniqueMap.has(c.uid)){uniqueMap.set(c.uid,{uid:c.uid,monitors:c.monitors,heard:c.heard,label:c.label,alarm:false,vinVoltage:c.vinVoltage,vinVoltageEpoch:c.vinVoltageEpoch,firmwareVersion:c.firmwareVersion,otaState:c.otaState,expectedFw:c.expectedFw,otaDetail:c.otaDetail,sol:c.sol||null,pan:c.pan||null,pe:c.pe||null,chg:c.chg||null,sensors:[]});}const entry=uniqueMap.get(c.uid);if(c.sensors&&c.sensors.length){c.sensors.forEach(t=>entry.sensors.push(t));}else if(c.lastUpdate){entry.sensors.push({label:c.label||'',sensorIndex:c.sensorIndex,currentValue:c.currentValue,alarm:c.alarm,alarmType:c.alarmType,lastUpdate:c.lastUpdate,objectType:'',measurementUnit:'',contents:''});}if(c.alarm)entry.alarm=true;entry.sensors.forEach(t=>{if(t.alarm)entry.alarm=true;});});const clients=Array.from(uniqueMap.values());document.getElementById('siteSubtitle').textContent=clients.length+' client device'+(clients.length===1?'':'s')+' at this site';renderClients(clients);renderUidTable(clients);}catch(e){console.error(e);document.getElementById('clientGrid').innerHTML='<div class="empty-state">Error loading site data.</div>';}}function objectTypeLabel(ot){const map={tank:'Tank',gas:'Gas Monitor',engine:'Engine',pump:'Pump',flow:'Flow Meter'};return map[ot]||'Sensor';}function sensorDisplayName(t){const ot=t.objectType||'';const lbl=t.label||objectTypeLabel(ot);return lbl+(t.userNumber?' #'+t.userNumber:'');}function unitLabel(mu,ot){const abr={inches:'in',psi:'psi',rpm:'rpm',gpm:'gpm'};if(mu){const k=mu.toLowerCase();return abr[k]||mu;}if(ot==='gas')return'psi';if(ot==='rpm')return'rpm';if(ot==='flow')return'gpm';return'in';}function noMonitorsHeard(c){return!c.sensors.length&&c.monitors===0&&c.heard>0;}function renderClients(clients){const grid=document.getElementById('clientGrid');grid.innerHTML='';if(!clients.length){grid.innerHTML='<div class="empty-state">No client devices found at this site.</div>';return;})HTML" R"HTML(clients.forEach(client=>{const card=document.createElement('div');card.className='client-card'+(client.alarm?' has-alarm':'');let tanksHtml='';client.sensors.forEach(t=>{const alarmClass=t.alarm?' alarm':'';const statusHtml=t.alarm?`<span class="sensor-status" style="color:var(--danger);font-weight:600;">ALARM: ${escapeHtml(t.alarmType)}</span>`:'<span class="sensor-status status-ok">Normal</span>';const mu=unitLabel(t.measurementUnit,t.objectType);const changeHtml=(typeof t.change24h==='number')?`<span style="font-size:0.8rem;color:var(--muted);">${t.change24h>=0?'+':''}${t.change24h.toFixed(1)} ${mu}/24h</span>`:'';const contentsHtml=t.contents?`<span style="font-size:0.8rem;color:var(--muted);margin-left:6px;">(${escapeHtml(t.contents)})</span>`:'';tanksHtml+=`<div class="sensor-row${alarmClass}"><div><strong>${escapeHtml(sensorDisplayName(t))}</strong>${contentsHtml} ${changeHtml}</div><div style="text-align:right;">${t.fault?`<span class="sensor-level" style="color:var(--danger);">FAULT</span> <small style="color:var(--danger);">${escapeHtml(t.fault)}</small>`:`<span class="sensor-level">${t.sensorType==='digital'?(t.currentValue>0.5?'ON':'OFF'):formatNumber(t.currentValue)}</span> <small style="color:var(--muted)">${t.sensorType==='digital'?'':mu}</small>${(typeof t.sensorMa==='number'&&t.sensorMa>0)?`<div style="font-size:0.75rem;color:var(--muted);">${t.sensorMa.toFixed(2)} mA</div>`:''}`}<div style="font-size:0.8rem;color:var(--muted);">${formatEpoch(t.lastUpdate)}</div></div></div>`;});if(!client.sensors.length){tanksHtml=noMonitorsHeard(client)?`<div class="sensor-row"><div><strong>No monitors</strong></div><div style="font-size:0.8rem;color:var(--muted);">Last heard ${formatEpoch(client.heard)}</div></div>`:'<div class="sensor-row"><div style="color:var(--muted);">Awaiting first report</div></div>';}const voltageHtml=(typeof client.vinVoltage==='number'&&client.vinVoltage>=6.0)?`<span style="font-size:0.85rem;color:var(--muted);">VIN: ${client.vinVoltage.toFixed(2)}V</span>`:'';const versionHtml=client.firmwareVersion?`<span style="font-size:0.75rem;color:var(--muted);margin-left:8px;background:var(--chip);padding:2px 6px;text-transform:lowercase;font-weight:600;">v${escapeHtml(client.firmwareVersion)}</span>`:'';card.innerHTML=`<div class="client-header"><div><div class="client-name" style="display:flex;align-items:center;flex-wrap:wrap;">${escapeHtml(client.label||'Client Device')}${versionHtml}${otaBadge(client)}${solarBadge(client)}${panelBadge(client)}${chargerBadge(client)}</div><div class="client-uid">${escapeHtml(client.uid)}</div>${voltageHtml}</div><div style="display:flex;gap:6px;"><button class="pill secondary sc-edit" data-uid="${escapeHtml(client.uid)}" style="font-size:0.8rem;padding:4px 12px;">Edit Config</button><button class="pill secondary sc-expect" data-uid="${escapeHtml(client.uid)}" style="font-size:0.8rem;padding:4px 12px;">Expect Update</button><button class="pill secondary sc-remove" data-uid="${escapeHtml(client.uid)}" style="font-size:0.8rem;padding:4px 12px;color:var(--danger);border-color:var(--danger);">Remove Client</button></div></div><div class="sensor-list">${tanksHtml}</div>`;grid.appendChild(card);});}async function deleteClient(uid){if(!confirm('Remove client '+uid+' and all its sensor data? This action cannot be undone.'))return;try{const res=await fetch('/api/client',{method:'DELETE',headers:{'Content-Type':'application/json'},body:JSON.stringify({client:uid})});if(!res.ok){throw new Error(await res.text()||'Delete failed');}showToast('Client removed successfully');loadSiteData();}catch(err){showToast(err.message||'Failed to remove client',true);}}document.addEventListener('click',e=>{const el=e.target.closest('.sc-edit,.sc-expect,.sc-remove,.sc-uid');if(!el)return;const uid=el.dataset.uid||'';if(el.classList.contains('sc-edit'))window.location.href='/config-generator?uid='+encodeURIComponent(uid);else if(el.classList.contains('sc-expect'))expectUpdate(uid);else if(el.classList.contains('sc-remove'))deleteClient(uid);else copyUid(uid);});function renderUidTable(clients){const tbody=document.getElementById('uidTableBody');tbody.innerHTML='';if(!clients.length){tbody.innerHTML='<tr><td colspan="5" style="text-align:center;color:var(--muted);">No clients at this site.</td></tr>';return;}clients.forEach(client=>{const tr=document.createElement('tr');const hasAlarm=client.sensors.some(t=>t.alarm);const statusHtml=hasAlarm?'<span style="color:var(--danger);font-weight:600;">ALARM</span>':client.sensors.length?'<span class="status-ok">Normal</span>':'<span style="color:var(--muted);">'+(noMonitorsHeard(client)?'No monitors':'Awaiting first report')+'</span>';tr.innerHTML=`<td>${escapeHtml(client.label||'Client Device')}</td><td><code class="sc-uid" data-uid="${escapeHtml(client.uid)}" title="Click to copy">${escapeHtml(client.uid)}</code></td><td>${client.sensors.length}</td><td>${escapeHtml(client.firmwareVersion?'v'+client.firmwareVersion:'--')}${otaBadge(client)}</td><td>${statusHtml}</td>`;tbody.appendChild(tr);});}loadSiteData();setInterval(loadSiteData,30000);})();</script></body></html>)HTML";
+function solarBadge(c){if(!c||!c.sol)return '';var s=c.sol;var color,label,tooltip='';if(!s.init){color='var(--danger)';label='RS-485 init FAIL';tooltip='Modbus library failed to initialize at boot. Check serial log.';}else if(s.ok&&s.last){color='#10b981';label='RS-485 OK';tooltip='Comm healthy. '+(s.spv?'Setpoints verified. ':'')+(s.ever?'Link has succeeded since boot.':'');}else if(s.ok&&!s.last){color='#f59e0b';label='RS-485 last poll FAIL';tooltip='Last single poll failed but 5-poll smoothing still up. '+(s.err?'Err='+s.err:'')+(s.resMs?' ('+s.resMs+'ms)':'');}else{color='var(--danger)';if(!s.ever){label='RS-485 NEVER OK';tooltip='No successful poll since boot. '+(s.err?'Err='+s.err:'')+(s.maddr?' reg=0x'+s.maddr.toString(16):'');}else{label='RS-485 DOWN'+(s.lastOkS?' '+s.lastOkS+'s':'');tooltip='Link down. '+(s.err?'Err='+s.err:'')+(s.resMs?' ('+s.resMs+'ms)':'')+(s.impl?' [value implausible]':'');}}return ' <span title="'+escapeHtml(tooltip)+'" style="font-size:0.7rem;color:'+color+';margin-left:8px;padding:1px 6px;border:1px solid '+color+';border-radius:3px;white-space:nowrap;">'+escapeHtml(label)+'</span>';}async function expectUpdate(uid){const v=prompt('Expected firmware version for this client (leave blank to use the server build):');if(v===null)return;try{const r=await fetch('/api/ota/expect',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({client:uid,version:(v||'').trim()})});const t=await r.text();showToast(t||(r.ok?'Expectation set':'Failed'),!r.ok);if(r.ok)setTimeout(loadSiteData,500);}catch(e){showToast('Request failed',true);}}function formatNumber(v){return(typeof v==='number'&&isFinite(v))?v.toFixed(1):'--';}function formatEpoch(e){if(!e)return'--';const d=new Date(e*1000);if(isNaN(d.getTime()))return'--';return d.toLocaleString(undefined,{year:'numeric',month:'numeric',day:'numeric',hour:'numeric',minute:'2-digit',hour12:true});}function getQueryParam(n){return new URLSearchParams(window.location.search).get(n)||'';}const siteName=getQueryParam('site');if(!siteName){document.getElementById('siteTitle').textContent='No site specified';document.getElementById('clientGrid').innerHTML='<div class="empty-state">Use ?site=SiteName in the URL or navigate from the Client Console.</div>';return;}document.getElementById('siteTitle').textContent=siteName;document.title=siteName+' - Site Configuration';document.getElementById('addClientBtn').addEventListener('click',()=>{window.location.href='/config-generator?site='+encodeURIComponent(siteName);});function showToast(msg,isErr){const t=document.getElementById('toast');t.textContent=msg;t.style.background=isErr?'#dc2626':'#0284c7';t.classList.add('show');clearTimeout(t._t);t._t=setTimeout(()=>t.classList.remove('show'),Math.max(2500,String(msg).split(/\s+/).length*300));}function copyUid(uid){navigator.clipboard.writeText(uid).then(()=>{const ct=document.getElementById('copyToast');ct.classList.add('show');setTimeout(()=>ct.classList.remove('show'),1500);}).catch(()=>{showToast('Copy failed',true);});}window.copyUid=copyUid;)HTML" R"HTML(async function loadSiteData(){try{const r=await fetch('/api/clients?summary=1');if(!r.ok)throw new Error('Failed to fetch');const raw=await r.json();const srv=raw.srv||{};const allClients=(raw.cs||[]).map(c=>({uid:c.c||'',site:c.s||'Unknown Site',label:c.n||'',sensorIndex:c.k||'',alarm:!!c.a,alarmType:c.at||'',lastUpdate:c.u||0,monitors:c.cm,heard:c.lh||0,currentValue:c.l,sensorMa:c.ma,vinVoltage:c.v,vinVoltageEpoch:c.ve,firmwareVersion:c.fv||'',otaState:c.os||'',expectedFw:c.efv||'',otaDetail:c.od||'',sol:c.sol||null,pan:c.pan||null,pe:c.pe||null,chg:c.chg||null,sensorCount:c.tc||0,sensors:(c.ts||[]).map(t=>({label:t.n||'',sensorIndex:t.k||'',userNumber:t.un||0,currentValue:t.l,alarm:!!t.a,alarmType:t.at||'',lastUpdate:t.u||0,sensorType:t.st||'',objectType:t.ot||'',measurementUnit:t.mu||'',contents:t.ct||'',change24h:t.d,fault:t.flt||'',sensorMa:t.ma}))}));const siteClients=allClients.filter(c=>c.site===siteName);const uniqueMap=new Map();siteClients.forEach(c=>{if(!uniqueMap.has(c.uid)){uniqueMap.set(c.uid,{uid:c.uid,monitors:c.monitors,heard:c.heard,label:c.label,alarm:false,vinVoltage:c.vinVoltage,vinVoltageEpoch:c.vinVoltageEpoch,firmwareVersion:c.firmwareVersion,otaState:c.otaState,expectedFw:c.expectedFw,otaDetail:c.otaDetail,sol:c.sol||null,pan:c.pan||null,pe:c.pe||null,chg:c.chg||null,sensors:[]});}const entry=uniqueMap.get(c.uid);if(c.sensors&&c.sensors.length){c.sensors.forEach(t=>entry.sensors.push(t));}else if(c.lastUpdate){entry.sensors.push({label:c.label||'',sensorIndex:c.sensorIndex,currentValue:c.currentValue,alarm:c.alarm,alarmType:c.alarmType,lastUpdate:c.lastUpdate,objectType:'',measurementUnit:'',contents:''});}if(c.alarm)entry.alarm=true;entry.sensors.forEach(t=>{if(t.alarm)entry.alarm=true;});});const clients=Array.from(uniqueMap.values());document.getElementById('siteSubtitle').textContent=clients.length+' client device'+(clients.length===1?'':'s')+' at this site';renderClients(clients);renderUidTable(clients);}catch(e){console.error(e);document.getElementById('clientGrid').innerHTML='<div class="empty-state">Error loading site data.</div>';}}function objectTypeLabel(ot){const map={tank:'Tank',gas:'Gas Monitor',engine:'Engine',pump:'Pump',flow:'Flow Meter'};return map[ot]||'Sensor';}function sensorDisplayName(t){const ot=t.objectType||'';const lbl=t.label||objectTypeLabel(ot);return lbl+(t.userNumber?' #'+t.userNumber:'');}function unitLabel(mu,ot){const abr={inches:'in',psi:'psi',rpm:'rpm',gpm:'gpm'};if(mu){const k=mu.toLowerCase();return abr[k]||mu;}if(ot==='gas')return'psi';if(ot==='rpm')return'rpm';if(ot==='flow')return'gpm';return'in';}function noMonitorsHeard(c){return!c.sensors.length&&c.monitors===0&&c.heard>0;}function renderClients(clients){const grid=document.getElementById('clientGrid');grid.innerHTML='';if(!clients.length){grid.innerHTML='<div class="empty-state">No client devices found at this site.</div>';return;})HTML" R"HTML(clients.forEach(client=>{const card=document.createElement('div');card.className='client-card'+(client.alarm?' has-alarm':'');let tanksHtml='';client.sensors.forEach(t=>{const alarmClass=t.alarm?' alarm':'';const statusHtml=t.alarm?`<span class="sensor-status" style="color:var(--danger);font-weight:600;">ALARM: ${escapeHtml(t.alarmType)}</span>`:'<span class="sensor-status status-ok">Normal</span>';const mu=unitLabel(t.measurementUnit,t.objectType);const changeHtml=(typeof t.change24h==='number')?`<span style="font-size:0.8rem;color:var(--muted);">${t.change24h>=0?'+':''}${t.change24h.toFixed(1)} ${mu}/24h</span>`:'';const contentsHtml=t.contents?`<span style="font-size:0.8rem;color:var(--muted);margin-left:6px;">(${escapeHtml(t.contents)})</span>`:'';tanksHtml+=`<div class="sensor-row${alarmClass}"><div><strong>${escapeHtml(sensorDisplayName(t))}</strong>${contentsHtml} ${changeHtml}</div><div style="text-align:right;">${t.fault?`<span class="sensor-level" style="color:var(--danger);">FAULT</span> <small style="color:var(--danger);">${escapeHtml(t.fault)}</small>`:`<span class="sensor-level">${t.sensorType==='digital'?(t.currentValue>0.5?'ON':'OFF'):formatNumber(t.currentValue)}</span> <small style="color:var(--muted)">${t.sensorType==='digital'?'':mu}</small>${(typeof t.sensorMa==='number'&&t.sensorMa>0)?`<div style="font-size:0.75rem;color:var(--muted);">${t.sensorMa.toFixed(2)} mA</div>`:''}`}<div style="font-size:0.8rem;color:var(--muted);">${formatEpoch(t.lastUpdate)}</div></div></div>`;});if(!client.sensors.length){tanksHtml=noMonitorsHeard(client)?`<div class="sensor-row"><div><strong>No monitors</strong></div><div style="font-size:0.8rem;color:var(--muted);">Last heard ${formatEpoch(client.heard)}</div></div>`:'<div class="sensor-row"><div style="color:var(--muted);">Awaiting first report</div></div>';}const voltageHtml=(typeof client.vinVoltage==='number'&&client.vinVoltage>=6.0)?`<span style="font-size:0.85rem;color:var(--muted);">VIN: ${client.vinVoltage.toFixed(2)}V</span>`:'';const versionHtml=client.firmwareVersion?`<span style="font-size:0.75rem;color:var(--muted);margin-left:8px;background:var(--chip);padding:2px 6px;text-transform:lowercase;font-weight:600;">v${escapeHtml(client.firmwareVersion)}</span>`:'';card.innerHTML=`<div class="client-header"><div><div class="client-name" style="display:flex;align-items:center;flex-wrap:wrap;">${escapeHtml(client.label||'Client Device')}${versionHtml}${otaBadge(client)}${solarBadge(client)}${panelBadge(client)}${chargerBadge(client)}</div><div class="client-uid">${escapeHtml(client.uid)}</div>${voltageHtml}</div><div style="display:flex;gap:6px;"><button class="pill secondary sc-edit" data-uid="${escapeHtml(client.uid)}" style="font-size:0.8rem;padding:4px 12px;">Edit Config</button><button class="pill secondary sc-expect" data-uid="${escapeHtml(client.uid)}" style="font-size:0.8rem;padding:4px 12px;">Expect Update</button><button class="pill secondary sc-remove" data-uid="${escapeHtml(client.uid)}" style="font-size:0.8rem;padding:4px 12px;color:var(--danger);border-color:var(--danger);">Remove Client</button></div></div><div class="sensor-list">${tanksHtml}</div>`;grid.appendChild(card);});}async function deleteClient(uid){if(!confirm('Remove client '+uid+' and all its sensor data? This action cannot be undone.'))return;try{const res=await fetch('/api/client',{method:'DELETE',headers:{'Content-Type':'application/json'},body:JSON.stringify({client:uid})});const said=await res.text();if(!res.ok){throw new Error(said||'Delete failed');}showToast(said,said!=='Client removed');loadSiteData();}catch(err){showToast(err.message||'Failed to remove client',true);}}document.addEventListener('click',e=>{const el=e.target.closest('.sc-edit,.sc-expect,.sc-remove,.sc-uid');if(!el)return;const uid=el.dataset.uid||'';if(el.classList.contains('sc-edit'))window.location.href='/config-generator?uid='+encodeURIComponent(uid);else if(el.classList.contains('sc-expect'))expectUpdate(uid);else if(el.classList.contains('sc-remove'))deleteClient(uid);else copyUid(uid);});function renderUidTable(clients){const tbody=document.getElementById('uidTableBody');tbody.innerHTML='';if(!clients.length){tbody.innerHTML='<tr><td colspan="5" style="text-align:center;color:var(--muted);">No clients at this site.</td></tr>';return;}clients.forEach(client=>{const tr=document.createElement('tr');const hasAlarm=client.sensors.some(t=>t.alarm);const statusHtml=hasAlarm?'<span style="color:var(--danger);font-weight:600;">ALARM</span>':client.sensors.length?'<span class="status-ok">Normal</span>':'<span style="color:var(--muted);">'+(noMonitorsHeard(client)?'No monitors':'Awaiting first report')+'</span>';tr.innerHTML=`<td>${escapeHtml(client.label||'Client Device')}</td><td><code class="sc-uid" data-uid="${escapeHtml(client.uid)}" title="Click to copy">${escapeHtml(client.uid)}</code></td><td>${client.sensors.length}</td><td>${escapeHtml(client.firmwareVersion?'v'+client.firmwareVersion:'--')}${otaBadge(client)}</td><td>${statusHtml}</td>`;tbody.appendChild(tr);});}loadSiteData();setInterval(loadSiteData,30000);})();</script></body></html>)HTML";
 
 static void initializeStorage();
 static void ensureConfigLoaded();
@@ -3497,7 +3537,6 @@ static bool writeConfigFile(const ServerConfig &cfg);
 static bool saveConfigOverUnread(const ServerConfig &cfg);
 static bool saveConfig(const ServerConfig &cfg);
 static bool loadContactsConfig(JsonDocument &doc);
-static bool saveContactsConfig(const JsonDocument &doc);
 static double loadServerHeartbeatEpoch();
 static bool saveServerHeartbeatEpoch(double epoch);
 static void printHardwareRequirements();
@@ -3506,7 +3545,9 @@ static bool learnServerUid(bool kickWatchdog);
 static void ensureTimeSync();
 static double currentEpoch();
 static void scheduleNextDailyEmail();
+static void serviceDailyEmail();
 static void scheduleNextViewerSummary();
+static void serviceViewerSummary();
 static void initializeEthernet();
 static bool ethernetBegin(bool useStatic, unsigned long waitMs);
 static void serviceEthernetLink(unsigned long now);
@@ -3515,8 +3556,7 @@ static void checkForFirmwareUpdate();
 static void enableDfuMode();
 static void handleWebRequests();
 static bool readHttpRequest(EthernetClient &client, String &method, String &path, String &body, size_t &contentLength, bool &bodyTooLarge, char *sessionHdr, size_t sessionHdrSize);
-static void respondHtml(EthernetClient &client, const String &body);
-static void sendStringRange(EthernetClient &client, const String &str, size_t start, size_t end);
+static void serveFile(EthernetClient &client, const char *html, bool overlay = false);
 static void respondJson(EthernetClient &client, const String &body, int status);
 static bool respondJson(EthernetClient &client, const JsonDocument &doc, int status);
 static void respondJson(EthernetClient &client, const String &body);
@@ -3524,10 +3564,11 @@ static bool respondJson(EthernetClient &client, const JsonDocument &doc);
 // Note: respondStatus is forward-declared earlier in the file (before requireValidPin)
 
 static void beginChunkedCsvDownload(EthernetClient &client, const String &filename);
-static void sendChunk(EthernetClient &client, const char *data, size_t len);
-static void sendChunk(EthernetClient &client, const String &data);
-static void endChunkedResponse(EthernetClient &client);
+static void sendChunk(TankAlarmWebAnswer<EthernetClient> &answer, const char *data, size_t len);
+static void endChunkedResponse(TankAlarmWebAnswer<EthernetClient> &answer);
 static size_t buildSerialLogCsvLine(char *out, size_t outSize, const SerialLogEntry &entry, const char *clientLabel);
+static uint8_t serialLogsPassedOver(const SerialLogEntry *entries, uint8_t size, uint8_t count, uint8_t writeIndex, double sinceEpoch, int maxEntries);
+static void addEpochSeconds(JsonObject obj, const char *key, double epoch);
 
 static void sendSensorJson(EthernetClient &client);
 static void sendUnloadLogJson(EthernetClient &client);
@@ -3566,6 +3607,7 @@ static void sendHistoryJson(EthernetClient &client, const String &query = "");
 static void handleHistoryCompare(EthernetClient &client, const String &query);
 static void handleHistoryYearOverYear(EthernetClient &client, const String &query);
 static void handleArchivedClients(EthernetClient &client, const String &query);
+static bool setServerSettings(EthernetClient &client, JsonObjectConst settings, bool overUnread);
 static void handleServerSettingsPost(EthernetClient &client, const String &body);
 static void handleContactsGet(EthernetClient &client);
 static void handleContactsPost(EthernetClient &client, const String &body);
@@ -3574,7 +3616,7 @@ static void handleEmailTestPost(EthernetClient &client, const String &body);
 static void handleSmsOptOutPost(EthernetClient &client, const String &body);
 static void handleEmailFormatGet(EthernetClient &client);
 static void handleEmailFormatPost(EthernetClient &client, const String &body);
-static bool loadEmailFormat(JsonDocument &doc);
+static TankAlarmStored loadEmailFormat(JsonDocument &doc);
 static void handleDfuStatusGet(EthernetClient &client);
 static void handleDfuCheckPost(EthernetClient &client, const String &body);
 static void handleDfuEnablePost(EthernetClient &client, const String &body);
@@ -3586,10 +3628,10 @@ static void handleLocationGet(EthernetClient &client, const String &path);
 static void handleClientConfigGet(EthernetClient &client, const String &query);
 static SensorCalibration *findSensorCalibration(const char *clientUid, uint8_t sensorIndex);
 static SensorCalibration *findOrCreateSensorCalibration(const char *clientUid, uint8_t sensorIndex);
-static void recalculateCalibration(SensorCalibration *cal);
+static bool recalculateCalibration(SensorCalibration *cal);
 static void loadCalibrationData();
 static bool saveCalibrationData();
-static bool saveCalibrationEntry(const char *clientUid, uint8_t sensorIndex, double timestamp, float sensorReading, float verifiedLevelInches, float temperatureF, const char *notes);
+static bool saveCalibrationEntry(const char *clientUid, uint8_t sensorIndex, double timestamp, float sensorReading, float verifiedLevelInches, float temperatureF, const char *notes, const char *&problem);
 static ConfigDispatchStatus dispatchClientConfig(const char *clientUid, JsonVariantConst cfgObj);
 static bool sendRelayCommand(const char *clientUid, uint8_t relayNum, bool state, const char *source);
 static void pollNotecard();
@@ -3616,7 +3658,7 @@ static void checkAlarmReminders();
 static void sendDailyEmail();
 static void loadClientConfigSnapshots();
 static void saveClientConfigSnapshots();
-static bool cacheClientConfigFromBuffer(const char *clientUid, const char *buffer);
+static ConfigDispatchStatus cacheClientConfigFromBuffer(const char *clientUid, const char *buffer);
 static ClientConfigSnapshot *findClientConfigSnapshot(const char *clientUid);
 static void getConfiguredSensorDisplay(const char *clientUid, uint8_t sensorIndex, ConfiguredSensorDisplay &out);
 static void addClientMetadataFields(JsonObject clientObj, const ClientMetadata *meta);
@@ -3639,10 +3681,12 @@ static void handleConfigCancelPost(EthernetClient &client, const String &body);
 static void handleSyncRequestPost(EthernetClient &client, const String &body);
 static void handleTelemetryRequestPost(EthernetClient &client, const String &body);
 static bool sendTelemetryRequestCommand(const char *clientUid);
+static bool loopCurrentIsReading(float mA);
 static float convertMaToLevelWithTemp(const char *clientUid, uint8_t sensorIndex, float mA, float currentTempF);
 static float resolveLevel(const char *clientUid, uint8_t sensorIndex, const char *sensorType, JsonObjectConst src);
 static ClientMetadata *findClientMetadata(const char *clientUid);
 static ClientMetadata *findOrCreateClientMetadata(const char *clientUid);
+static void takeLaterClientMetadata(ClientMetadata &meta, const ClientMetadata &backup);
 static const char *panelSiteName(const char *clientUid);
 static panelday::Settings panelSettingsFor(const char *clientUid, const panelday::ClientPanel &held);
 static int panelOffsetMinutes();
@@ -3708,10 +3752,12 @@ static void handleEmailOptOutPost(EthernetClient &client, const String &body);
 // Persistence: sensor registry and client metadata
 static void saveSensorRegistry();
 static void loadSensorRegistry();
+static void fillSensorRegistry(JsonArray arr);
 static uint8_t deduplicateSensorRecordsLinear();
 static void handleDebugSensors(EthernetClient &client, const String &method, const String &body, const String &queryString);
 static void saveClientMetadataCache();
 static void loadClientMetadataCache();
+static void fillClientMetadata(JsonArray arr);
 // Stale client alerting
 static void checkStaleClients();
 static void pruneStaleOrphanSensors(const char *clientUid, double now);
@@ -3734,7 +3780,7 @@ static bool editSmsOptOutList(JsonDocument &contactsDoc, const char *phone, bool
 static bool editEmailOptOutList(JsonDocument &contactsDoc, const char *email, bool optedOut);
 static void holdOptOut(const char *value, bool email, bool optedOut);
 static int8_t heldOptOut(const char *value, bool email);
-static void holdViewerContacts(const JsonDocument &note, double epoch);
+static void holdViewerContacts(const JsonDocument &note, double epoch, const char *why);
 static void applyHeldContactChanges();
 static void respondContactsUnread(EthernetClient &client);
 static void respondOptOutNotRecorded(EthernetClient &client);
@@ -3780,6 +3826,23 @@ static void handleRefreshPost(EthernetClient &client, const String &body) {
   sendClientDataJson(client);
 }
 
+// Where an answer with log lines begins in a ring buffer: how many of the oldest lines are passed
+// over, so that the newest maxEntries of those later than sinceEpoch (0: of all) go out.
+static uint8_t serialLogsPassedOver(const SerialLogEntry *entries, uint8_t size, uint8_t count,
+                                    uint8_t writeIndex, double sinceEpoch, int maxEntries) {
+  const uint8_t oldest = (count < size) ? 0 : writeIndex;
+  int found = 0;
+  uint8_t first = count;
+  while (first > 0 && found < maxEntries) {
+    --first;
+    const SerialLogEntry &entry = entries[(oldest + first) % size];
+    if (entry.message[0] != '\0' && (sinceEpoch <= 0.0 || entry.timestamp > sinceEpoch)) {
+      ++found;
+    }
+  }
+  return first;
+}
+
 static void handleSerialLogsGet(EthernetClient &client, const String &queryString) {
   String source = getQueryParam(queryString, "source");
   source.toLowerCase();
@@ -3813,11 +3876,11 @@ static void handleSerialLogsGet(EthernetClient &client, const String &queryStrin
   meta["max"] = maxEntries;
   meta["since"] = sinceEpoch;
 
-  int added = 0;
-
   if (source == "server") {
     uint8_t startIdx = (gServerSerial.count < SERVER_SERIAL_BUFFER_SIZE) ? 0 : gServerSerial.writeIndex;
-    for (uint8_t i = 0; i < gServerSerial.count; ++i) {
+    for (uint8_t i = serialLogsPassedOver(gServerSerial.entries, SERVER_SERIAL_BUFFER_SIZE, gServerSerial.count,
+                                          gServerSerial.writeIndex, sinceEpoch, maxEntries);
+         i < gServerSerial.count; ++i) {
       uint8_t idx = (startIdx + i) % SERVER_SERIAL_BUFFER_SIZE;
       SerialLogEntry &entry = gServerSerial.entries[idx];
       if (entry.message[0] == '\0') {
@@ -3827,15 +3890,11 @@ static void handleSerialLogsGet(EthernetClient &client, const String &queryStrin
         continue;
       }
       JsonObject row = logsArray.add<JsonObject>();
-      row["timestamp"] = entry.timestamp;
+      addEpochSeconds(row, "timestamp", entry.timestamp);
       row["message"] = entry.message;
       row["level"] = entry.level;
       row["source"] = entry.source;
       row["client"] = "server";
-      added++;
-      if (maxEntries > 0 && added >= maxEntries) {
-        break;
-      }
     }
     meta["total"] = gServerSerial.count;
   } else if (source == "client" && clientUid.length() > 0) {
@@ -3848,13 +3907,15 @@ static void handleSerialLogsGet(EthernetClient &client, const String &queryStrin
     }
 
     if (buf) {
-      meta["lastAckEpoch"] = buf->lastAckEpoch;
+      addEpochSeconds(meta, "lastAckEpoch", buf->lastAckEpoch);
       meta["lastAckStatus"] = buf->lastAckStatus;
-      meta["lastRequestEpoch"] = buf->lastRequestEpoch;
-      meta["lastLogEpoch"] = buf->lastLogEpoch;
+      addEpochSeconds(meta, "lastRequestEpoch", buf->lastRequestEpoch);
+      addEpochSeconds(meta, "lastLogEpoch", buf->lastLogEpoch);
       meta["awaitingLogs"] = buf->awaitingLogs;
       uint8_t startIdx = (buf->count < CLIENT_SERIAL_BUFFER_SIZE) ? 0 : buf->writeIndex;
-      for (uint8_t i = 0; i < buf->count; ++i) {
+      for (uint8_t i = serialLogsPassedOver(buf->entries, CLIENT_SERIAL_BUFFER_SIZE, buf->count,
+                                            buf->writeIndex, sinceEpoch, maxEntries);
+           i < buf->count; ++i) {
         uint8_t idx = (startIdx + i) % CLIENT_SERIAL_BUFFER_SIZE;
         SerialLogEntry &entry = buf->entries[idx];
         if (entry.message[0] == '\0') {
@@ -3864,15 +3925,11 @@ static void handleSerialLogsGet(EthernetClient &client, const String &queryStrin
           continue;
         }
         JsonObject row = logsArray.add<JsonObject>();
-        row["timestamp"] = entry.timestamp;
+        addEpochSeconds(row, "timestamp", entry.timestamp);
         row["message"] = entry.message;
         row["level"] = entry.level;
         row["source"] = entry.source;
         row["client"] = buf->clientUid;
-        added++;
-        if (maxEntries > 0 && added >= maxEntries) {
-          break;
-        }
       }
     } else {
       meta["lastAckEpoch"] = 0;
@@ -3905,15 +3962,14 @@ static void handleSerialLogsDownload(EthernetClient &client, const String &query
     sinceEpoch = sinceParam.toDouble();
   }
 
-  int added = 0;
-
   String filename;
   filename.reserve(72);
   filename += (source == "client" && clientUid.length()) ? clientUid : source;
   filename += F("-serial.csv");
 
   beginChunkedCsvDownload(client, filename);
-  sendChunk(client, "timestamp,level,source,client,message\n", strlen("timestamp,level,source,client,message\n"));
+  TankAlarmWebAnswer<EthernetClient> answer(client);
+  sendChunk(answer, "timestamp,level,source,client,message\n", strlen("timestamp,level,source,client,message\n"));
 
   auto emitCsvLine = [&](const SerialLogEntry &entry, const char *clientLabel) {
     if (entry.message[0] == '\0') {
@@ -3922,47 +3978,43 @@ static void handleSerialLogsDownload(EthernetClient &client, const String &query
     char line[640];
     size_t len = buildSerialLogCsvLine(line, sizeof(line), entry, clientLabel);
     if (len > 0) {
-      sendChunk(client, line, len);
+      sendChunk(answer, line, len);
     }
   };
 
   if (source == "server") {
     uint8_t startIdx = (gServerSerial.count < SERVER_SERIAL_BUFFER_SIZE) ? 0 : gServerSerial.writeIndex;
-    for (uint8_t i = 0; i < gServerSerial.count; ++i) {
+    for (uint8_t i = serialLogsPassedOver(gServerSerial.entries, SERVER_SERIAL_BUFFER_SIZE, gServerSerial.count,
+                                          gServerSerial.writeIndex, sinceEpoch, maxEntries);
+         i < gServerSerial.count; ++i) {
       uint8_t idx = (startIdx + i) % SERVER_SERIAL_BUFFER_SIZE;
       SerialLogEntry &entry = gServerSerial.entries[idx];
       if (sinceEpoch > 0.0 && entry.timestamp <= sinceEpoch) {
         continue;
       }
       emitCsvLine(entry, "server");
-      added++;
-      if (maxEntries > 0 && added >= maxEntries) {
-        break;
-      }
     }
   } else if (source == "client" && clientUid.length() > 0) {
     for (uint8_t b = 0; b < gClientSerialBufferCount; ++b) {
       if (strcmp(gClientSerialBuffers[b].clientUid, clientUid.c_str()) == 0) {
         ClientSerialBuffer &buf = gClientSerialBuffers[b];
         uint8_t startIdx = (buf.count < CLIENT_SERIAL_BUFFER_SIZE) ? 0 : buf.writeIndex;
-        for (uint8_t i = 0; i < buf.count; ++i) {
+        for (uint8_t i = serialLogsPassedOver(buf.entries, CLIENT_SERIAL_BUFFER_SIZE, buf.count,
+                                              buf.writeIndex, sinceEpoch, maxEntries);
+             i < buf.count; ++i) {
           uint8_t idx = (startIdx + i) % CLIENT_SERIAL_BUFFER_SIZE;
           SerialLogEntry &entry = buf.entries[idx];
           if (sinceEpoch > 0.0 && entry.timestamp <= sinceEpoch) {
             continue;
           }
           emitCsvLine(entry, buf.clientUid);
-          added++;
-          if (maxEntries > 0 && added >= maxEntries) {
-            break;
-          }
         }
         break;
       }
     }
   }
 
-  endChunkedResponse(client);
+  endChunkedResponse(answer);
 }
 
 static void handleSerialRequestPost(EthernetClient &client, const String &body) {
@@ -4035,15 +4087,21 @@ static ClientSerialBuffer *findOrCreateClientSerialBuffer(const char *clientUid)
     }
   }
 
-  // Create new buffer if space available
+  // A free buffer, or else the one of the client that was asked and heard longest ago
+  ClientSerialBuffer *buf = &gClientSerialBuffers[0];
   if (gClientSerialBufferCount < MAX_CLIENT_SERIAL_LOGS) {
-    ClientSerialBuffer &buf = gClientSerialBuffers[gClientSerialBufferCount++];
-    memset(&buf, 0, sizeof(ClientSerialBuffer));
-    strlcpy(buf.clientUid, clientUid, sizeof(buf.clientUid));
-    return &buf;
+    buf = &gClientSerialBuffers[gClientSerialBufferCount++];
+  } else {
+    for (uint8_t i = 1; i < gClientSerialBufferCount; ++i) {
+      const ClientSerialBuffer &other = gClientSerialBuffers[i];
+      if (max(other.lastRequestEpoch, other.lastAckEpoch) < max(buf->lastRequestEpoch, buf->lastAckEpoch)) {
+        buf = &gClientSerialBuffers[i];
+      }
+    }
   }
-
-  return nullptr;
+  memset(buf, 0, sizeof(ClientSerialBuffer));
+  strlcpy(buf->clientUid, clientUid, sizeof(buf->clientUid));
+  return buf;
 }
 
 static void addClientSerialLog(const char *clientUid, const char *message, double timestamp, const char *level, const char *source) {
@@ -4056,19 +4114,29 @@ static void addClientSerialLog(const char *clientUid, const char *message, doubl
     return;
   }
 
-  double serverEpoch = currentEpoch();
-  SerialLogEntry &entry = buf->entries[buf->writeIndex];
-  entry.timestamp = timestamp;
-  strlcpy(entry.message, message, sizeof(entry.message));
-  strlcpy(entry.level, level ? level : "info", sizeof(entry.level));
-  strlcpy(entry.source, source ? source : clientUid, sizeof(entry.source));
+  // A client answers every request with its last lines: those that came with the answer before
+  // are here already.
+  bool known = false;
+  for (uint8_t i = 0; i < buf->count && !known; ++i) {
+    const SerialLogEntry &held = buf->entries[i];
+    known = fabs(held.timestamp - timestamp) < 0.5 &&
+            strncmp(held.message, message, sizeof(held.message) - 1) == 0;
+  }
 
-  buf->writeIndex = (buf->writeIndex + 1) % CLIENT_SERIAL_BUFFER_SIZE;
-  if (buf->count < CLIENT_SERIAL_BUFFER_SIZE) {
-    buf->count++;
+  if (!known) {
+    SerialLogEntry &entry = buf->entries[buf->writeIndex];
+    entry.timestamp = timestamp;
+    strlcpy(entry.message, message, sizeof(entry.message));
+    strlcpy(entry.level, level ? level : "info", sizeof(entry.level));
+    strlcpy(entry.source, source ? source : clientUid, sizeof(entry.source));
+
+    buf->writeIndex = (buf->writeIndex + 1) % CLIENT_SERIAL_BUFFER_SIZE;
+    if (buf->count < CLIENT_SERIAL_BUFFER_SIZE) {
+      buf->count++;
+    }
   }
   buf->lastLogEpoch = timestamp;
-  buf->lastAckEpoch = serverEpoch;
+  buf->lastAckEpoch = currentEpoch();
   buf->awaitingLogs = false;
   strlcpy(buf->lastAckStatus, "logs_received", sizeof(buf->lastAckStatus));
 }
@@ -4247,6 +4315,7 @@ static bool sendLocationRequest(const char *clientUid) {
   J *body = JCreateObject();
   if (!body) {
     Serial.println(F("sendLocationRequest: Unable to allocate body"));
+    JDelete(req);
     return false;
   }
 
@@ -4311,6 +4380,7 @@ static SerialRequestResult requestClientSerialLogs(const char *clientUid, String
 
   J *body = JCreateObject();
   if (!body) {
+    JDelete(req);
     errorMessage = F("Unable to allocate Notecard body");
     return SerialRequestResult::NotecardFailure;
   }
@@ -4529,6 +4599,12 @@ static int compareFirmwareVersions(const char *left, const char *right) {
   }
 
   return 0;
+}
+
+// Whether a firmware waits in Notehub that this server does not run yet. The Notecard keeps the
+// file after an update over USB, and it is no news then.
+static bool newerFirmwareWaits() {
+  return isNotehubDfuReady() && compareFirmwareVersions(gDfuVersion, FIRMWARE_VERSION) > 0;
 }
 
 static bool normalizeSha256Hex(const char *input, char *out, size_t outSize) {
@@ -4986,6 +5062,25 @@ static bool checkGitHubReleaseForTarget(uint8_t target,
   return true;
 }
 
+// What the settings page says of updates on a server that is updated over USB: what is there for
+// it, and never that it can be installed from the page.
+static void buildUsbUpdateStatus(const GitHubFirmwareTargetState &state, char *out, size_t outSize) {
+  if (newerFirmwareWaits()) {
+    snprintf(out, outSize, "v%s waits in Notehub. This server runs v%s: install the new version over USB",
+             gDfuVersion, FIRMWARE_VERSION);
+  } else if (state.checked && state.updateAvailable) {
+    snprintf(out, outSize, "v%s is on GitHub. This server runs v%s: install the new version over USB",
+             state.latestVersion, FIRMWARE_VERSION);
+  } else if (state.checked) {
+    snprintf(out, outSize, "No newer version in Notehub or on GitHub. This server runs v%s", FIRMWARE_VERSION);
+  } else if (state.error[0] != '\0') {
+    snprintf(out, outSize, "No newer version waits in Notehub. The check on GitHub failed: %s", state.error);
+  } else {
+    snprintf(out, outSize, "This server runs v%s. Press Check for Update to look for a newer version",
+             FIRMWARE_VERSION);
+  }
+}
+
 static void buildSelectedFirmwareTargetStatus(const GitHubFirmwareTargetState &state,
                                               uint8_t currentTarget,
                                               const char *currentVersion,
@@ -4996,9 +5091,14 @@ static void buildSelectedFirmwareTargetStatus(const GitHubFirmwareTargetState &s
   const char *label = firmwareTargetLabel(state.target);
   const bool directReady = isGitHubDirectTargetReady(state);
   const bool directInstallAllowed = directReady && state.updateAvailable;
-  installEnabled = directInstallAllowed || allowNotehubFallback;
+  installEnabled = SERVER_INSTALLS_UPDATES && (directInstallAllowed || allowNotehubFallback);
 
   if (out == nullptr || outSize == 0) {
+    return;
+  }
+
+  if (!SERVER_INSTALLS_UPDATES) {
+    buildUsbUpdateStatus(state, out, outSize);
     return;
   }
 
@@ -5513,7 +5613,7 @@ static bool attemptGitHubDirectInstall_disabled(String &statusMessage) {
 #endif // Close the platform block
 
 static void attemptAutoGitHubInstall() {
-  if (!gGitHubUpdateAvailable) {
+  if (!SERVER_INSTALLS_UPDATES || !gGitHubUpdateAvailable) {
     return;
   }
 
@@ -5833,10 +5933,7 @@ void loop() {
     }
   }
 
-  if (gNextDailyEmailEpoch > 0.0 && currentEpoch() >= gNextDailyEmailEpoch) {
-    sendDailyEmail();
-    scheduleNextDailyEmail();
-  }
+  serviceDailyEmail();
 
   // Re-notification sweep for still-active alarms (~1/min; cheap linear scan). Sends a
   // reminder SMS every gConfig.smsReminderHours until the alarm clears (0 = disabled).
@@ -5858,10 +5955,7 @@ void loop() {
     }
   }
 
-  if (gConfig.viewerEnabled && gNextViewerSummaryEpoch > 0.0 && currentEpoch() >= gNextViewerSummaryEpoch) {
-    publishViewerSummary();
-    scheduleNextViewerSummary();
-  }
+  serviceViewerSummary();
   
   // Periodic history maintenance - prune old data and archive to FTP
   static unsigned long lastHistoryMaintenance = 0;
@@ -5908,7 +6002,7 @@ void loop() {
     gLastDfuCheckMillis = now;
     if (!gDfuInProgress) {
       checkForFirmwareUpdate();
-      if (gDfuUpdateAvailable && gConfig.updatePolicy == UPDATE_POLICY_AUTO_DFU) {
+      if (SERVER_INSTALLS_UPDATES && gDfuUpdateAvailable && gConfig.updatePolicy == UPDATE_POLICY_AUTO_DFU) {
         enableDfuMode();
       }
     }
@@ -6572,7 +6666,7 @@ static bool writeConfigFile(const ServerConfig &cfg) {
   doc["viewerNetGateway"] = cfg.viewerNetGateway;
   doc["viewerNetSubnet"] = cfg.viewerNetSubnet;
   doc["viewerNetDns"] = cfg.viewerNetDns;
-  doc["viewerNetRev"] = cfg.viewerNetRev;
+  doc["viewerNetRev"] = (uint32_t)cfg.viewerNetRev;
   doc["updatePolicy"] = cfg.updatePolicy;
   doc["checkClientVersionAlerts"] = cfg.checkClientVersionAlerts;
   doc["checkViewerVersionAlerts"] = cfg.checkViewerVersionAlerts;
@@ -6627,9 +6721,10 @@ static bool writeConfigFile(const ServerConfig &cfg) {
   #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
     // Mbed OS — atomic write-to-temp-then-rename
     String jsonStr;
-    size_t len = serializeJson(doc, jsonStr);
-    if (len == 0) {
-      Serial.println(F("Failed to serialize server config"));
+    serializeJson(doc, jsonStr);
+    // A text that is not whole (no memory for all of it) would be the settings at the next start.
+    if (doc.overflowed() || jsonStr.length() == 0 || jsonStr.length() != measureJson(doc)) {
+      Serial.println(F("Server config not saved: no memory for the whole text"));
       return false;
     }
     if (!serverWriteFileAtomic("/fs/server_config.json",
@@ -6641,9 +6736,10 @@ static bool writeConfigFile(const ServerConfig &cfg) {
     return true;
   #else
     String jsonStr;
-    size_t len = serializeJson(doc, jsonStr);
-    if (len == 0) {
-      Serial.println(F("Failed to serialize server config"));
+    serializeJson(doc, jsonStr);
+    // A text that is not whole (no memory for all of it) would be the settings at the next start.
+    if (doc.overflowed() || jsonStr.length() == 0 || jsonStr.length() != measureJson(doc)) {
+      Serial.println(F("Server config not saved: no memory for the whole text"));
       return false;
     }
     if (!tankalarm_littlefs_write_file_atomic(SERVER_CONFIG_PATH,
@@ -6670,9 +6766,9 @@ static bool saveConfig(const ServerConfig &cfg) {
   return writeConfigFile(cfg);
 }
 
-// For the one place where someone saves the server's settings (handleServerSettingsPost()): they
-// take the place of a saved configuration that could not be read, and what is in memory is saved
-// again from then on. A save that fails leaves the flag as it was.
+// For the one place where someone saves the server's settings page (handleServerSettingsPost(),
+// through useServerConfig()): they take the place of a saved configuration that could not be read,
+// and what is in memory is saved again from then on. A save that fails leaves the flag as it was.
 // (tests/host/config_start lifts this function from this file by name, and runs it.)
 static bool saveConfigOverUnread(const ServerConfig &cfg) {
   if (!writeConfigFile(cfg)) {
@@ -6734,7 +6830,7 @@ static bool saveServerHeartbeatEpoch(double epoch) {
   }
 
   JsonDocument doc;
-  doc["epoch"] = epoch;
+  doc["epoch"] = (uint32_t)epoch;  // whole seconds: a double that fits a float is written with 7 digits
 
   #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
     if (!mbedFS) {
@@ -6742,17 +6838,17 @@ static bool saveServerHeartbeatEpoch(double epoch) {
     }
 
     String jsonStr;
-    size_t len = serializeJson(doc, jsonStr);
-    if (len == 0) {
-      return false;
+    serializeJson(doc, jsonStr);
+    if (doc.overflowed() || jsonStr.length() == 0 || jsonStr.length() != measureJson(doc)) {
+      return false;  // no memory for the whole text
     }
     return serverWriteFileAtomic("/fs/server_heartbeat.json",
                                  jsonStr.c_str(), jsonStr.length());
   #else
     String jsonStr;
-    size_t len = serializeJson(doc, jsonStr);
-    if (len == 0) {
-      return false;
+    serializeJson(doc, jsonStr);
+    if (doc.overflowed() || jsonStr.length() == 0 || jsonStr.length() != measureJson(doc)) {
+      return false;  // no memory for the whole text
     }
     return tankalarm_littlefs_write_file_atomic(SERVER_HEARTBEAT_PATH,
             (const uint8_t *)jsonStr.c_str(), jsonStr.length());
@@ -7124,18 +7220,22 @@ static bool ftpEnterPassive(FtpSession &session, IPAddress &dataHost, uint16_t &
   return true;
 }
 
-// Return the per-server remote base directory.
-// Replaces ':' with '_' in the server UID so the path is valid on both Windows
-// FTP servers (where ':' is reserved) and Linux.
+// A device's UID as a part of a name on the FTP server: '_' for ':', which a Windows server
+// takes in no name.
+static void ftpSafeUid(const char *uid, char *out, size_t outLen) {
+  strlcpy(out, uid, outLen);
+  for (char *p = out; *p; ++p) {
+    if (*p == ':') *p = '_';
+  }
+}
+
+// Return the per-server remote base directory (its UID as ftpSafeUid() writes it).
 static void buildRemoteBaseDir(char *out, size_t outLen) {
   const char *base = (strlen(gConfig.ftpPath) > 0) ? gConfig.ftpPath : FTP_PATH_DEFAULT;
   const char *uid = (strlen(gServerUid) > 0) ? gServerUid : "server";
   bool baseHasSlash = base[strlen(base) - 1] == '/';
   char safeUid[64];
-  strlcpy(safeUid, uid, sizeof(safeUid));
-  for (char *p = safeUid; *p; ++p) {
-    if (*p == ':') *p = '_';
-  }
+  ftpSafeUid(uid, safeUid, sizeof(safeUid));
   snprintf(out, outLen, "%s%s%s", base, baseHasSlash ? "" : "/", safeUid);
 }
 
@@ -7148,6 +7248,25 @@ static void buildRemotePath(char *out, size_t outLen, const char *fileName) {
   if (outLen > 0 && (n < 0 || (size_t)n >= outLen)) {
     out[0] = '\0';
   }
+}
+
+// The name of a client's configuration in the backup, "clients/dev_860322068012345.json", and its
+// path on the server. Firmware up to v2.3.1 wrote the UID as it is (`oldForm`): a Windows server
+// refused those files for their ':'. A UID that is too long for a name gets no path, which every
+// transfer refuses: cut to fit it would be another file's name.
+static void clientConfigRemotePath(const char *uid, bool oldForm, char *fileName, size_t fileNameLen,
+                                   char *remotePath, size_t remotePathLen) {
+  const int n = snprintf(fileName, fileNameLen, "clients/%s.json", uid);
+  if (n < 0 || (size_t)n >= fileNameLen) {
+    remotePath[0] = '\0';
+    return;
+  }
+  if (!oldForm) {
+    char asGiven[96];
+    strlcpy(asGiven, fileName, sizeof(asGiven));
+    ftpSafeUid(asGiven, fileName, fileNameLen);
+  }
+  buildRemotePath(remotePath, remotePathLen, fileName);
 }
 
 // Plain-FTP MKD. Returns true on 257 (created). 550 typically means
@@ -7522,7 +7641,6 @@ static bool ftpsSessionLikelyDead(FtpsError error) {
 
 // Persistent ring buffer of recent FTPS trace phases so we can read them over
 // HTTP after a failure (USB CDC sometimes detaches during FTPS work).
-// NOTE: Kept small (64 bytes) to stay within the available stack/heap budget.
 // The ring-buffer drop-oldest-half logic below handles overflow safely.
 static char gFtpsTraceBuf[1024] = {0};
 static size_t gFtpsTraceLen = 0;
@@ -7770,7 +7888,7 @@ static void handleSystemStatusGet(EthernetClient &client) {
     const char *slash = strrchr(kServerStores[s].path, '/');
     storedFiles[slash ? slash + 1 : kServerStores[s].path] = tankalarm_stored_name(gStored[s]);
   }
-  // Contact changes that wait for the stored contacts to read (gHeldOptOuts)
+  // Contact changes that wait for the stored contacts to read, or for memory (gHeldOptOuts)
   doc["heldContactChanges"] = (uint8_t)(gHeldOptOutCount + (gHeldViewerContacts.length() > 0 ? 1 : 0));
 
   JsonObject features = doc["features"].to<JsonObject>();
@@ -8791,12 +8909,7 @@ static bool ftpBackupClientConfigs(FtpSession &session, bool useFtps, char *erro
 
     char remotePath[192];
     char fileName[96];
-    const int nameLen = snprintf(fileName, sizeof(fileName), "clients/%s.json", snap.uid);
-    if (nameLen > 0 && (size_t)nameLen < sizeof(fileName)) {
-      buildRemotePath(remotePath, sizeof(remotePath), fileName);
-    } else {
-      remotePath[0] = '\0';  // a name that does not fit is no name: the upload refuses it, and it is counted
-    }
+    clientConfigRemotePath(snap.uid, false, fileName, sizeof(fileName), remotePath, sizeof(remotePath));
 
     serviceTransferWatchdog();
     char fileErr[128];
@@ -8901,23 +9014,27 @@ static bool ftpRestoreClientConfigs(FtpSession &session, bool useFtps, char *err
         bool have = false;
         char remotePath[192];
         char fileName[96];
-        // A line with more than a file's name holds (a list that is damaged, or not this
-        // server's) names no file: cut to fit it would be another file's name. No path, then,
-        // which ftpDownloadFile() refuses.
-        const int nameLen = snprintf(fileName, sizeof(fileName), "clients/%s.json", uid);
-        if (nameLen > 0 && (size_t)nameLen < sizeof(fileName)) {
-          buildRemotePath(remotePath, sizeof(remotePath), fileName);
-        } else {
-          remotePath[0] = '\0';
-        }
+        // (A line with more than a file's name holds, of a list that is damaged or not this
+        // server's, names no file.)
+        clientConfigRemotePath(uid, false, fileName, sizeof(fileName), remotePath, sizeof(remotePath));
         
         // The shared transfer buffer (the files of the restore are done with it): no 4 KB on
         // the stack, and a config of any length that a cache line takes arrives whole.
         char *cfg = gFtpFileBuffer;
         size_t cfgLen = 0;
         serviceTransferWatchdog();
-        if (ftpDownloadFile(session, useFtps, remotePath, cfg, sizeof(gFtpFileBuffer), cfgLen, error, errorSize) ==
-            FTP_DOWNLOAD_OK) {
+        int got = ftpDownloadFile(session, useFtps, remotePath, cfg, sizeof(gFtpFileBuffer), cfgLen, error, errorSize);
+        size_t held = 0;
+        if (got == FTP_DOWNLOAD_NONE && remotePath[0] != '\0' && strchr(uid, ':') != nullptr &&
+            ftpRemoteSize(session, useFtps, remotePath, held) == FTP_SIZE_UNKNOWN) {
+          // No such file: the backup may be one of firmware up to v2.3.1, which named it otherwise.
+          // (Not when the server tells the file's size. It is there then and did not come this
+          // time, and a file under the old name beside it is an older configuration.)
+          clientConfigRemotePath(uid, true, fileName, sizeof(fileName), remotePath, sizeof(remotePath));
+          serviceTransferWatchdog();
+          got = ftpDownloadFile(session, useFtps, remotePath, cfg, sizeof(gFtpFileBuffer), cfgLen, error, errorSize);
+        }
+        if (got == FTP_DOWNLOAD_OK) {
             // Trim cfg: the blanks and line ends at its two ends. By the length that came and
             // not up to a 0: a 0 byte in the file is a part of what the server holds.
             size_t cFrom = 0;
@@ -9443,6 +9560,344 @@ static void runFtpAutoBackupIfDue() {
   }
 }
 
+// The files of a backup that memory has a copy of. The next save writes memory's copy back, so a
+// file that is written and not taken up is lost again: the contacts and the history settings of
+// before came back that way, and a server on a new board wrote the first client it heard over the
+// sensors and the client data of all of them. takeRestoredFile() hands each of these files to its
+// function here, with the text that came. (The callers of a restore read the configurations, the
+// calibrations and the panel estimates again.)
+//
+// Each function answers whether the file was taken. The file is written once, with what this server
+// knows better already in it: a restart right after the restore finds there what memory had, and not
+// what the backup had alone. A file that is not taken, for want of memory too, leaves the server's
+// own file and what memory holds as they were, and is counted and named as one that failed. `why`
+// gets the reason.
+
+// Reads the text that came: a list of records, or one object. It is whole JSON
+// (ftpRestoredFileUsable()), and can still be more than there is memory for.
+static bool readRestoredText(JsonDocument &doc, const char *text, size_t len, bool wantArray, char *why,
+                             size_t whySize) {
+  const DeserializationError err = deserializeJson(doc, text, len);
+  if (!err && (wantArray ? doc.is<JsonArray>() : doc.is<JsonObject>())) {
+    return true;
+  }
+  snprintf(why, whySize, "it does not parse: %s", err ? err.c_str() : "not the expected kind of document");
+  return false;
+}
+
+// Puts the text of `doc` in place of the one that came. `text` has room for FTP_MAX_FILE_BYTES and
+// a 0 behind them.
+static bool putRestoredText(const JsonDocument &doc, char *text, size_t &len, char *why, size_t whySize) {
+  const size_t whole = measureJson(doc);
+  if (doc.overflowed() || whole > FTP_MAX_FILE_BYTES) {
+    snprintf(why, whySize, "no room for it with what this server has of its own");
+    return false;
+  }
+  len = serializeJson(doc, text, FTP_MAX_FILE_BYTES + 1);
+  return true;
+}
+
+static bool writeRestoredFile(const char *localPath, const char *text, size_t len, char *why, size_t whySize) {
+  if (writeBufferToFile(localPath, (const uint8_t *)text, len)) {
+    return true;
+  }
+  snprintf(why, whySize, "it could not be written");
+  return false;
+}
+
+// Everybody of `optedOut`, a list of people who want no more texts or emails as it was before the
+// restore, onto that list of the restored contacts. Returns true when that changed it.
+static bool keepOptOuts(JsonDocument &contacts, JsonArrayConst optedOut, bool email) {
+  auto edit = email ? editEmailOptOutList : editSmsOptOutList;
+  bool added = false;
+  for (JsonVariantConst v : optedOut) {
+    const char *who = v.as<const char *>();
+    if (who && who[0] != '\0' && edit(contacts, who, true)) {
+      added = true;
+    }
+  }
+  if (!added) {
+    return false;
+  }
+  // A full list drops its first entry for the one that is added, which could be one of these. So
+  // each goes to the end of the list now, and what is dropped is what only the backup had.
+  for (JsonVariantConst v : optedOut) {
+    const char *who = v.as<const char *>();
+    if (who && who[0] != '\0') {
+      edit(contacts, who, false);
+      edit(contacts, who, true);
+    }
+  }
+  return true;
+}
+
+// The contacts: the backup's, from their next use on. One thing stays of those before: whoever has
+// opted out since the backup was made. They go into the text before it is written, so that no
+// restart can come between the two.
+static bool restoreContacts(char *text, size_t len, char *why, size_t whySize) {
+  JsonDocument optOuts;  // the two lists that this server has
+  bool ownUnread = false;
+  bool noMemory = false;
+  {
+    JsonDocument own;
+    const TankAlarmStored found = readContactsConfig(own);
+    optOuts["smsOptOut"] = own["smsOptOut"];
+    optOuts["emailOptOut"] = own["emailOptOut"];
+    ownUnread = found == TANKALARM_STORED_UNREAD || found == TANKALARM_STORED_DAMAGED;
+    // The copy in memory is unread for no other reason, and the file on the flash can be.
+    noMemory = found == TANKALARM_STORED_UNREAD && (gContactsCacheValid || gStoreNoMemory[STORE_CONTACTS]);
+  }
+  // What there is no memory for now can be read at another try. Own contacts that do not read are
+  // another matter: this restore is what puts contacts in their place.
+  if (optOuts.overflowed() || noMemory) {
+    snprintf(why, whySize, "no memory to read this server's opt-outs");
+    return false;
+  }
+  JsonDocument contacts;
+  if (!readRestoredText(contacts, text, len, false, why, whySize)) {
+    return false;
+  }
+  const bool texts = keepOptOuts(contacts, optOuts["smsOptOut"].as<JsonArrayConst>(), false);
+  const bool emails = keepOptOuts(contacts, optOuts["emailOptOut"].as<JsonArrayConst>(), true);
+  if ((texts || emails) && !putRestoredText(contacts, text, len, why, whySize)) {
+    return false;
+  }
+  if (!writeRestoredFile(CONTACTS_CONFIG_PATH, text, len, why, whySize)) {
+    return false;
+  }
+  gStored[STORE_CONTACTS] = TANKALARM_STORED_READ;
+  gContactsCacheValid = false;
+  gContactsCache = String();
+  if (ownUnread) {
+    addServerSerialLog("Contacts restored, without the opt-outs since the backup: the stored contacts did not read",
+                       "warn", "ftp");
+  }
+  return true;
+}
+
+// The history settings: the backup's, with the later time of each thing that is done once. The
+// last archive is one: set back, last month would be archived again from what the server still
+// holds of it, over the file on the FTP server (archiveMonthToFtp()).
+static bool restoreHistorySettings(char *text, size_t len, char *why, size_t whySize) {
+  // Memory lacks those times while this server's own file is unread. One that there was no memory
+  // for can be read at another try; one that does not read is what this restore puts right.
+  if (!storeUsable(STORE_HISTORY_SETTINGS) && gStoreNoMemory[STORE_HISTORY_SETTINGS]) {
+    snprintf(why, whySize, "no memory to read this server's own history settings");
+    return false;
+  }
+  JsonDocument settings;
+  if (!readRestoredText(settings, text, len, false, why, whySize)) {
+    return false;
+  }
+  bool kept = false;  // something of memory's: the backup does not have it
+  if (gHistorySettings.lastFtpSyncEpoch > (settings["lastSync"] | 0.0)) {
+    settings["lastSync"] = (uint32_t)gHistorySettings.lastFtpSyncEpoch;
+    kept = true;
+  }
+  if (gHistorySettings.lastPruneEpoch > (settings["lastPrune"] | 0.0)) {
+    settings["lastPrune"] = (uint32_t)gHistorySettings.lastPruneEpoch;
+    settings["pruned"] = gHistorySettings.totalRecordsPruned;
+    kept = true;
+  }
+  if (gLastDailyRollupDate > (settings["lastRollup"] | (uint32_t)0)) {
+    settings["lastRollup"] = gLastDailyRollupDate;
+    kept = true;
+  }
+  if (kept && !putRestoredText(settings, text, len, why, whySize)) {
+    return false;
+  }
+  // From here on the file is not known to hold the text that was saved last, also after a write
+  // that failed: the next save is written whatever its text (saveHistorySettings()).
+  gHistorySettingsLastHash = 0;
+  if (!writeRestoredFile("/history_settings.json", text, len, why, whySize)) {
+    return false;
+  }
+  applyHistorySettingsFromJson(settings);
+  gStored[STORE_HISTORY_SETTINGS] = TANKALARM_STORED_READ;  // the file is what memory holds
+  return true;
+}
+
+// The sensors: one record for each that the backup or memory knows. Of one that both know, the
+// record with the later report stays, which is memory's as a rule, and the earlier time of the two
+// at which it was first seen. Where they are more than the registry holds, room is made as it is
+// for a new sensor (upsertSensorRecord()). saveSensorRegistry() then writes the file, and lowers
+// gSensorRegistryDirty once it holds what memory holds.
+static bool restoreSensorRegistry(const char *text, size_t len, char *why, size_t whySize) {
+  const uint8_t heldCount = gSensorRecordCount;
+  SensorRecord *held = nullptr;
+  {
+    JsonDocument backup;  // gone before the save, which needs the memory
+    if (!readRestoredText(backup, text, len, true, why, whySize)) {
+      return false;
+    }
+    if (heldCount > 0) {
+      held = (SensorRecord *)malloc((size_t)heldCount * sizeof(SensorRecord));
+      if (!held) {
+        snprintf(why, whySize, "no memory to keep this server's own sensors");
+        return false;
+      }
+      memcpy(held, gSensorRecords, (size_t)heldCount * sizeof(SensorRecord));
+    }
+    fillSensorRegistry(backup.as<JsonArray>());
+  }
+  for (uint8_t i = 0; i < heldCount; ++i) {
+    SensorRecord *rec = findSensorByHash(held[i].clientUid, held[i].sensorIndex);
+    double firstSeen = 0.0;
+    if (rec) {
+      if (rec->lastUpdateEpoch > held[i].lastUpdateEpoch) {
+        continue;
+      }
+      firstSeen = rec->firstSeenEpoch;
+    } else {
+      rec = upsertSensorRecord(held[i].clientUid, held[i].sensorIndex);
+      if (!rec) {
+        continue;
+      }
+    }
+    memcpy(rec, &held[i], sizeof(SensorRecord));
+    if (firstSeen > 0.0 && (rec->firstSeenEpoch <= 0.0 || firstSeen < rec->firstSeenEpoch)) {
+      rec->firstSeenEpoch = firstSeen;
+    }
+  }
+  gSensorRegistryDirty = true;
+  if (gSensorRecordCount == 0) {
+    // saveSensorRegistry() leaves a file that was not read alone then, and its sensors could be
+    // back with a later start, after the restore was reported as done. So it is moved aside here,
+    // as it is for the first sensor that is saved.
+    storeMaySave(STORE_REGISTRY);
+  }
+  saveSensorRegistry();
+  // (Without a sensor and without a file there is nothing to save.)
+  const bool saved = !gSensorRegistryDirty ||
+                     (gSensorRecordCount == 0 && gStored[STORE_REGISTRY] == TANKALARM_STORED_NONE);
+  if (!saved) {
+    // The flag stays up, and loop() saves this server's own again: after a write that failed the
+    // file can hold either text.
+    gSensorRecordCount = heldCount;
+    if (held) {
+      memcpy(gSensorRecords, held, (size_t)heldCount * sizeof(SensorRecord));
+    }
+    rebuildSensorHashTable();
+    snprintf(why, whySize, "it could not be saved with this server's own sensors");
+  }
+  free(held);
+  return saved;
+}
+
+// Into a client's entry, what the backup's entry for it has that is later, or that the entry lacks.
+static void takeLaterClientMetadata(ClientMetadata &meta, const ClientMetadata &backup) {
+  if (backup.vinVoltageEpoch > meta.vinVoltageEpoch) {
+    meta.vinVoltage = backup.vinVoltage;
+    meta.vinVoltageEpoch = backup.vinVoltageEpoch;
+  }
+  if (backup.locationEpoch > meta.locationEpoch) {
+    meta.latitude = backup.latitude;
+    meta.longitude = backup.longitude;
+    meta.locationEpoch = backup.locationEpoch;
+    strlcpy(meta.nwsGridOffice, backup.nwsGridOffice, sizeof(meta.nwsGridOffice));
+    meta.nwsGridX = backup.nwsGridX;
+    meta.nwsGridY = backup.nwsGridY;
+    meta.nwsGridValid = backup.nwsGridValid;
+  }
+  if (meta.firmwareVersion[0] == '\0') {
+    strlcpy(meta.firmwareVersion, backup.firmwareVersion, sizeof(meta.firmwareVersion));
+  }
+  if (backup.otaStateEpoch > meta.otaStateEpoch) {
+    strlcpy(meta.expectedFirmwareVersion, backup.expectedFirmwareVersion, sizeof(meta.expectedFirmwareVersion));
+    strlcpy(meta.otaState, backup.otaState, sizeof(meta.otaState));
+    strlcpy(meta.otaDetail, backup.otaDetail, sizeof(meta.otaDetail));
+    meta.otaStateEpoch = backup.otaStateEpoch;
+    meta.otaAttempts = backup.otaAttempts;
+  }
+  if (backup.signalEpoch > meta.signalEpoch) {
+    meta.signalBars = backup.signalBars;
+    meta.signalRssi = backup.signalRssi;
+    meta.signalRsrp = backup.signalRsrp;
+    meta.signalRsrq = backup.signalRsrq;
+    strlcpy(meta.signalRat, backup.signalRat, sizeof(meta.signalRat));
+    meta.signalEpoch = backup.signalEpoch;
+  }
+  if (backup.lastSystemAlarmEpoch > meta.lastSystemAlarmEpoch) {
+    strlcpy(meta.lastSystemAlarmType, backup.lastSystemAlarmType, sizeof(meta.lastSystemAlarmType));
+    meta.lastSystemAlarmEpoch = backup.lastSystemAlarmEpoch;
+  }
+}
+
+// What is known of the clients: as the sensors, one entry for each that the backup or memory knows,
+// and saved in the same way. Memory's entry stays, with what lives in memory alone, and takes what
+// the backup has later.
+static bool restoreClientMetadata(const char *text, size_t len, char *why, size_t whySize) {
+  const uint8_t heldCount = gClientMetadataCount;
+  ClientMetadata *held = nullptr;
+  {
+    JsonDocument backup;  // gone before the save, which needs the memory
+    if (!readRestoredText(backup, text, len, true, why, whySize)) {
+      return false;
+    }
+    if (heldCount > 0) {
+      held = (ClientMetadata *)malloc((size_t)heldCount * sizeof(ClientMetadata));
+      if (!held) {
+        snprintf(why, whySize, "no memory to keep this server's own client data");
+        return false;
+      }
+      memcpy(held, gClientMetadata, (size_t)heldCount * sizeof(ClientMetadata));
+    }
+    fillClientMetadata(backup.as<JsonArray>());
+  }
+  for (uint8_t i = 0; i < heldCount; ++i) {
+    ClientMetadata own = held[i];  // (held stays as it was, for a save that fails)
+    ClientMetadata *meta = findClientMetadata(own.clientUid);
+    if (meta) {
+      takeLaterClientMetadata(own, *meta);
+    } else {
+      meta = findOrCreateClientMetadata(own.clientUid);
+      if (!meta) {
+        continue;
+      }
+    }
+    memcpy(meta, &own, sizeof(ClientMetadata));
+  }
+  gClientMetadataDirty = true;
+  if (gClientMetadataCount == 0) {
+    storeMaySave(STORE_METADATA);
+  }
+  saveClientMetadataCache();
+  const bool saved = !gClientMetadataDirty ||
+                     (gClientMetadataCount == 0 && gStored[STORE_METADATA] == TANKALARM_STORED_NONE);
+  if (!saved) {
+    gClientMetadataCount = heldCount;
+    if (held) {
+      memcpy(gClientMetadata, held, (size_t)heldCount * sizeof(ClientMetadata));
+    }
+    snprintf(why, whySize, "it could not be saved with this server's own client data");
+  }
+  free(held);
+  return saved;
+}
+
+// Writes a file of the backup over the server's own one, and takes it up where memory has a copy.
+static bool takeRestoredFile(const char *localPath, char *text, size_t len, char *why, size_t whySize) {
+  if (strcmp(localPath, CONTACTS_CONFIG_PATH) == 0) {
+    return restoreContacts(text, len, why, whySize);
+  }
+  if (strcmp(localPath, "/history_settings.json") == 0) {
+    return restoreHistorySettings(text, len, why, whySize);
+  }
+  if (strcmp(localPath, SENSOR_REGISTRY_PATH) == 0) {
+    return restoreSensorRegistry(text, len, why, whySize);
+  }
+  if (strcmp(localPath, CLIENT_METADATA_CACHE_PATH) == 0) {
+    return restoreClientMetadata(text, len, why, whySize);
+  }
+  if (!writeRestoredFile(localPath, text, len, why, whySize)) {
+    return false;
+  }
+  if (strcmp(localPath, PANEL_ESTIMATES_PATH) == 0) {
+    gPanelEstimatesRestored = true;  // merged by takeUpRestoredPanelEstimates()
+  }
+  return true;
+}
+
 // FTP restore with detailed result reporting
 // 
 // SECURITY WARNING: If FTPS is disabled, this function transmits sensitive
@@ -9488,19 +9943,15 @@ static FtpResult performFtpRestoreDetailed() {
 
     char remotePath[192];
     buildRemotePath(remotePath, sizeof(remotePath), entry.remoteName);
-    // The local file is written over only by a file that came whole (ftpDownloadFile()) and is
-    // not what a cut upload left under the file's name (ftpRestoredFileUsable()).
+    // The local file is written over only by a file that came whole (ftpDownloadFile()), is not
+    // what a cut upload left under the file's name (ftpRestoredFileUsable()), and is taken up where
+    // memory has a copy of it (takeRestoredFile()).
     err[0] = '\0';
-    bool retrieved = ftpDownloadFile(session, useFtps, remotePath, contents, sizeof(gFtpFileBuffer), len,
-                                     err, sizeof(err)) == FTP_DOWNLOAD_OK;
-    if (retrieved) {
-      char why[48];
-      if (!ftpRestoredFileUsable(entry.remoteName, contents, len, why, sizeof(why))) {
-        retrieved = false;
-        strlcpy(err, why, sizeof(err));
-      }
-    }
-    if (!retrieved) {
+    const bool taken = ftpDownloadFile(session, useFtps, remotePath, contents, sizeof(gFtpFileBuffer), len,
+                                       err, sizeof(err)) == FTP_DOWNLOAD_OK &&
+                       ftpRestoredFileUsable(entry.remoteName, contents, len, err, sizeof(err)) &&
+                       takeRestoredFile(entry.localPath, contents, len, err, sizeof(err));
+    if (!taken) {
       result.filesFailed++;
       result.addFailedFile(entry.remoteName);
       Serial.print(F("FTP restore: not taken: "));
@@ -9510,18 +9961,9 @@ static FtpResult performFtpRestoreDetailed() {
       Serial.println(F(")"));
       continue;
     }
-
-    if (writeBufferToFile(entry.localPath, (const uint8_t *)contents, len)) {
-      result.filesProcessed++;
-      Serial.print(F("FTP restore: "));
-      Serial.println(entry.localPath);
-      if (strcmp(entry.localPath, PANEL_ESTIMATES_PATH) == 0) {
-        gPanelEstimatesRestored = true;  // merged by takeUpRestoredPanelEstimates()
-      }
-    } else {
-      result.filesFailed++;
-      result.addFailedFile(entry.remoteName);
-    }
+    result.filesProcessed++;
+    Serial.print(F("FTP restore: "));
+    Serial.println(entry.localPath);
   }
 
   // Attempt to restore per-client cached configs (optional)
@@ -9923,6 +10365,54 @@ static void pruneHotTierIfNeeded() {
   }
 }
 
+// The sensors of a month's archive, each with its month added up from the daily summaries and the
+// readings in the hot tier (WarmMonthSummary in WarmTierStore.h). Returns how many there are.
+// status: how the month's daily summaries read (warmScanMonth()). WARM_TOO_BIG and WARM_NO_MEMORY
+// also stand for a table that is too small for their sensors, or that memory has no room for.
+static uint8_t addMonthSensors(JsonArray sensorsArray, uint16_t year, uint8_t month, WarmStatus &status) {
+  // Every sensor of the hot tier has a place, also one without a reading in the month. The others
+  // are for sensors that only the month's daily summaries know: whatever was replaced in it. The
+  // table is as large as its counters allow, 19 KB, which are given back before the upload.
+  constexpr uint8_t kPlaces = 255;
+  WarmMonthSensor *sensors = (WarmMonthSensor *)malloc(kPlaces * sizeof(WarmMonthSensor));
+  if (!sensors) {
+    status = WARM_NO_MEMORY;
+    return 0;
+  }
+  WarmSeries series[MAX_HISTORY_SENSORS];
+  WarmMonthSummary sum;
+  warmMonthSummaryInit(sum, sensors, kPlaces, series, warmBuildSeries(series));
+  status = warmScanMonth(year, month, warmMonthSummaryVisitor, &sum, nullptr);
+  if (status == WARM_OK && sum.full) {
+    status = WARM_TOO_BIG;
+  }
+  warmMonthSummaryAddRing(sum, year, month);
+
+  uint8_t sensorsWithData = 0;
+  for (uint8_t i = 0; i < sum.count; ++i) {
+    const WarmMonthSensor &ws = sensors[i];
+    if (ws.count == 0) continue;
+    // The hot tier knows the sensor's site and height too; the series are in its order.
+    const SensorHourlyHistory *hist = (i < sum.seriesCount) ? &gSensorHistory[i] : nullptr;
+    JsonObject sensorObj = sensorsArray.add<JsonObject>();
+    // As a pointer, so that the text is copied: ArduinoJson takes an array of const characters for
+    // a literal and keeps its address, and `ws` is gone by the time the document is written out.
+    sensorObj["clientUid"] = (const char *)ws.clientUid;
+    if (hist) sensorObj["site"] = hist->siteName;
+    sensorObj["sensorIndex"] = ws.sensorIndex;
+    if (hist) sensorObj["heightInches"] = hist->heightInches;
+    sensorObj["minLevel"] = roundTo(ws.minL, 1);
+    sensorObj["maxLevel"] = roundTo(ws.maxL, 1);
+    sensorObj["avgLevel"] = roundTo(ws.sumL / ws.count, 1);
+    sensorObj["avgVoltage"] = ws.voltCount > 0 ? roundTo(ws.sumV / ws.voltCount, 2) : 0.0f;
+    sensorObj["readings"] = ws.count;
+    if (ws.rowDays != 0) sensorObj["dataSource"] = "warm";
+    sensorsWithData++;
+  }
+  free(sensors);
+  return sensorsWithData;
+}
+
 // Archive a specific month's data to FTP (cold tier)
 // Filters snapshots and alarms to only include data from the target month.
 // Idempotent: skips if already archived this month (based on lastFtpSyncEpoch).
@@ -9965,91 +10455,24 @@ static bool archiveMonthToFtp(uint16_t year, uint8_t month) {
   JsonDocument doc;
   doc["year"] = year;
   doc["month"] = month;
-  doc["generated"] = gLastSyncedEpoch > 0.0 ? gLastSyncedEpoch : 0.0;
+  doc["generated"] = (uint32_t)currentEpoch();
   
-  JsonArray sensorsArray = doc["sensorSummaries"].to<JsonArray>();
-  uint8_t sensorsWithData = 0;
-  
-  // For each sensor, compute monthly summary from hourly data filtered by month
-  for (uint8_t i = 0; i < gSensorHistoryCount; i++) {
-    SensorHourlyHistory &hist = gSensorHistory[i];
-    if (hist.snapshotCount == 0) continue;
-    
-    // Calculate summary stats — only for snapshots within the target month
-    float minLevel = 999999.0f;
-    float maxLevel = -999999.0f;
-    float sumLevel = 0.0f;
-    float sumVoltage = 0.0f;
-    uint16_t count = 0;
-    uint16_t voltageCount = 0;
-    
-    for (uint16_t j = 0; j < hist.snapshotCount; j++) {
-      uint16_t idx = (hist.writeIndex - hist.snapshotCount + j + MAX_HOURLY_HISTORY_PER_SENSOR) % MAX_HOURLY_HISTORY_PER_SENSOR;
-      TelemetrySnapshot &snap = hist.snapshots[idx];
-      
-      // Filter: only include snapshots from the target month
-      if (snap.timestamp < monthStartEpoch || snap.timestamp >= monthEndEpoch) continue;
-      
-      if (snap.level < minLevel) minLevel = snap.level;
-      if (snap.level > maxLevel) maxLevel = snap.level;
-      sumLevel += snap.level;
-      count++;
-      
-      if (snap.voltage > 0) {
-        sumVoltage += snap.voltage;
-        voltageCount++;
-      }
-    }
-    
-    // Only emit sensor entry if it had data in the target month
-    if (count == 0) continue;
-    
-    JsonObject sensorObj = sensorsArray.add<JsonObject>();
-    sensorObj["clientUid"] = hist.clientUid;
-    sensorObj["site"] = hist.siteName;
-    sensorObj["sensorIndex"] = hist.sensorIndex;
-    sensorObj["heightInches"] = hist.heightInches;
-    sensorObj["minLevel"] = roundTo(minLevel, 1);
-    sensorObj["maxLevel"] = roundTo(maxLevel, 1);
-    sensorObj["avgLevel"] = roundTo(sumLevel / count, 1);
-    sensorObj["avgVoltage"] = voltageCount > 0 ? roundTo(sumVoltage / voltageCount, 2) : 0.0f;
-    sensorObj["readings"] = count;
-    sensorsWithData++;
-  }
-  
-  // If hot tier had no data, try warm tier daily summaries for this month
-  if (sensorsWithData == 0) {
-    // Aggregate daily summaries per sensor into monthly summaries, streamed row
-    // by row (S-D03: warmMonthSummaryVisitor in WarmTierStore.h; used only if
-    // the whole month read cleanly)
-    WarmMonthSensor warmed[MAX_HISTORY_SENSORS];
-    WarmMonthSummary warmSummary = {warmed, MAX_HISTORY_SENSORS, 0};
-    const WarmStatus warmStatus = warmScanMonth(year, month, warmMonthSummaryVisitor, &warmSummary, nullptr);
-    if (warmStatus != WARM_OK && warmStatus != WARM_ABSENT) {
-      Serial.print(F("FTP archive: warm summary "));
-      Serial.print(year);
-      Serial.print(month < 10 ? F("0") : F(""));
-      Serial.print(month);
-      Serial.print(F(" unreadable ("));
-      Serial.print(warmStatusName(warmStatus));
-      Serial.println(F(")"));
-    }
-    if (warmStatus == WARM_OK) {
-      const uint8_t warmCount = warmSummary.count;
-      for (uint8_t w = 0; w < warmCount; ++w) {
-        WarmMonthSensor &ws = warmed[w];
-        if (ws.count == 0) continue;
-        JsonObject sensorObj = sensorsArray.add<JsonObject>();
-        sensorObj["clientUid"] = ws.clientUid;
-        sensorObj["sensorIndex"] = ws.sensorIndex;
-        sensorObj["minLevel"] = roundTo(ws.minL, 1);
-        sensorObj["maxLevel"] = roundTo(ws.maxL, 1);
-        sensorObj["avgLevel"] = roundTo(ws.sumL / ws.count, 1);
-        sensorObj["avgVoltage"] = ws.voltCount > 0 ? roundTo(ws.sumV / ws.voltCount, 2) : 0.0f;
-        sensorObj["readings"] = ws.count;
-        sensorObj["dataSource"] = "warm";
-        sensorsWithData++;
-      }
+  WarmStatus warmStatus = WARM_OK;
+  const uint8_t sensorsWithData = addMonthSensors(doc["sensorSummaries"].to<JsonArray>(), year, month, warmStatus);
+  if (warmStatus != WARM_OK && warmStatus != WARM_ABSENT) {
+    // The days after the place where the reading stopped are not in it, and stored like this the
+    // month would count as archived. So it waits: the next read may go through, and the rollup
+    // repairs the file when it next writes to it or looks at it after a restart. After a week it
+    // is stored with the days that could be read.
+    const bool waits = currentEpoch() < monthEndEpoch + 7.0 * 86400.0;
+    char note[128];
+    snprintf(note, sizeof(note), "Month archive %04u%02u: daily summaries unreadable (%s), %s",
+             (unsigned)year, (unsigned)month, warmStatusName(warmStatus),
+             waits ? "tried again tomorrow" : "stored without the rest of them");
+    Serial.println(note);
+    addServerSerialLog(note, "warn", "archive");
+    if (waits) {
+      return false;
     }
   }
 
@@ -10072,7 +10495,7 @@ static bool archiveMonthToFtp(uint16_t year, uint8_t month) {
     if (alarmLog[idx].timestamp < monthStartEpoch || alarmLog[idx].timestamp >= monthEndEpoch) continue;
     
     JsonObject alarmObj = alarmsArray.add<JsonObject>();
-    alarmObj["timestamp"] = alarmLog[idx].timestamp;
+    alarmObj["timestamp"] = (uint32_t)alarmLog[idx].timestamp;
     alarmObj["site"] = alarmLog[idx].siteName;
     alarmObj["clientUid"] = alarmLog[idx].clientUid;
     alarmObj["sensorIndex"] = alarmLog[idx].sensorIndex;
@@ -10080,7 +10503,7 @@ static bool archiveMonthToFtp(uint16_t year, uint8_t month) {
     alarmObj["type"] = alarmLog[idx].isHigh ? "HIGH" : "LOW";
     alarmObj["cleared"] = alarmLog[idx].cleared;
     if (alarmLog[idx].cleared) {
-      alarmObj["clearedAt"] = alarmLog[idx].clearedTimestamp;
+      alarmObj["clearedAt"] = (uint32_t)alarmLog[idx].clearedTimestamp;
     }
   }
   
@@ -10089,7 +10512,7 @@ static bool archiveMonthToFtp(uint16_t year, uint8_t month) {
   serializeJson(doc, jsonOut);
   // A text that is not whole (no memory for all of it) is not stored: it could not be read back,
   // and the month would count as archived.
-  if (jsonOut.length() == 0 || jsonOut.length() != measureJson(doc)) {
+  if (doc.overflowed() || jsonOut.length() == 0 || jsonOut.length() != measureJson(doc)) {
     Serial.println(F("FTP archive not stored: no memory for the month's whole text"));
     return false;
   }
@@ -10150,7 +10573,7 @@ static bool archiveMonthToFtp(uint16_t year, uint8_t month) {
     return false;
   }
   
-  gHistorySettings.lastFtpSyncEpoch = gLastSyncedEpoch > 0.0 ? gLastSyncedEpoch : 0.0;
+  gHistorySettings.lastFtpSyncEpoch = floor(currentEpoch());
   saveHistorySettings();
   
   Serial.print(F("Archived month to FTP: "));
@@ -10212,8 +10635,9 @@ static void populateHistorySettingsJson(JsonDocument &doc) {
   doc["warmMonths"] = gHistorySettings.warmTierRetentionMonths;
   doc["ftpArchive"] = gHistorySettings.ftpArchiveEnabled;
   doc["ftpHour"] = gHistorySettings.ftpSyncHour;
-  doc["lastSync"] = gHistorySettings.lastFtpSyncEpoch;
-  doc["lastPrune"] = gHistorySettings.lastPruneEpoch;
+  // Integer epochs: a double that a float holds exactly is written with 7 digits.
+  doc["lastSync"] = (uint32_t)gHistorySettings.lastFtpSyncEpoch;
+  doc["lastPrune"] = (uint32_t)gHistorySettings.lastPruneEpoch;
   doc["pruned"] = gHistorySettings.totalRecordsPruned;
   doc["lastRollup"] = gLastDailyRollupDate;
 }
@@ -10222,7 +10646,6 @@ static void populateHistorySettingsJson(JsonDocument &doc) {
 // serialized payload is byte-identical to the last successful save. This lets
 // callers (including FTP backup prep) invoke this freely without burning a
 // flash erase/program cycle when nothing has actually changed.
-static uint32_t gHistorySettingsLastHash = 0;
 static bool saveHistorySettings() {
 #ifdef FILESYSTEM_AVAILABLE
   #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
@@ -11044,9 +11467,6 @@ static void initializeNotecard() {
       // would only pull inbound telemetry when it happened to sync for another reason, leaving the
       // dashboard stale for long stretches until a reboot forced a sync.
       JAddBoolToObject(req, "sync", true);
-      // Join the server fleet so fleet-targeted notes from clients are delivered
-      const char *fleet = (gConfig.serverFleet[0] != '\0') ? gConfig.serverFleet : "tankalarm-server";
-      JAddStringToObject(req, "fleet", fleet);
       J *hubRsp = notecard.requestAndResponse(req);
       if (hubRsp) {
         const char *hubErr = JGetString(hubRsp, "err");
@@ -11056,8 +11476,6 @@ static void initializeNotecard() {
         } else {
           Serial.print(F("Product UID: "));
           Serial.println(gConfig.productUid);
-          Serial.print(F("Server Fleet: "));
-          Serial.println(fleet);
         }
         notecard.deleteResponse(hubRsp);
       } else {
@@ -11133,6 +11551,18 @@ static void scheduleNextDailyEmail() {
   gNextDailyEmailEpoch = scheduled;
 }
 
+// Sends the daily email when its time has come. The time is worked out at the start and after each
+// email, but not while the clock is not set: a Notecard that has lost its power has the time only
+// once it has been online again. It is worked out here then, as soon as the clock is set.
+static void serviceDailyEmail() {
+  if (gNextDailyEmailEpoch <= 0.0) {
+    scheduleNextDailyEmail();
+  } else if (currentEpoch() >= gNextDailyEmailEpoch) {
+    sendDailyEmail();
+    scheduleNextDailyEmail();
+  }
+}
+
 // ============================================================================
 // Device Firmware Update (DFU) via Blues Notecard
 // ============================================================================
@@ -11140,6 +11570,7 @@ static void scheduleNextDailyEmail() {
 // Read actual input voltage via Opta analog pin with voltage divider
 static float readAnalogVinVoltage() {
 #if VIN_ANALOG_ENABLED
+  analogReadResolution(12);  // VIN_ADC_MAX; the core's default is 10 bits
   // Average 8 samples for stability
   float total = 0.0f;
   const uint8_t samples = 8;
@@ -11277,7 +11708,8 @@ static void checkForFirmwareUpdate() {
       Serial.print(F("Size: "));
       Serial.print(gDfuFirmwareLength);
       Serial.println(F(" bytes"));
-      Serial.println(F("Use web UI 'Install Update' button to apply"));
+      Serial.println(SERVER_INSTALLS_UPDATES ? F("Install it from the web page Server Settings")
+                                             : F("This server is updated over USB"));
       Serial.println(F("========================================"));
 
       addServerSerialLog("Firmware update available", "info", "dfu");
@@ -11290,6 +11722,11 @@ static void checkForFirmwareUpdate() {
 }
 
 static void enableDfuMode() {
+  if (!SERVER_INSTALLS_UPDATES) {
+    Serial.println(F("This server is updated over USB: the update in Notehub is left as it is"));
+    return;
+  }
+
   if (gDfuInProgress) {
     Serial.println(F("DFU already in progress"));
     return;
@@ -11355,19 +11792,7 @@ static void enableDfuMode() {
       DEVICE_ROLE,
       dfuKickWatchdog);
 #else
-  bool success = false;
-  // MCUboot DFU support is not compiled in — stop the pending update so the
-  // Server does not repeatedly attempt to apply it on every DFU check cycle.
-  {
-    J *req = notecard.newRequest("dfu.status");
-    if (req) {
-      JAddBoolToObject(req, "stop", true);
-      JAddStringToObject(req, "status", "MCUboot DFU not supported in this build");
-      JAddStringToObject(req, "name", "user");
-      J *rsp = notecard.requestAndResponse(req);
-      if (rsp) notecard.deleteResponse(rsp);
-    }
-  }
+  bool success = false;  // not reached (SERVER_INSTALLS_UPDATES)
 #endif
 
   gDfuInProgress = false;
@@ -11381,6 +11806,35 @@ static void enableDfuMode() {
 static void scheduleNextViewerSummary() {
   double epoch = currentEpoch();
   gNextViewerSummaryEpoch = tankalarm_computeNextAlignedEpoch(epoch, VIEWER_SUMMARY_BASE_HOUR, VIEWER_SUMMARY_INTERVAL_SECONDS);
+}
+
+// The viewer gets a summary no later than this many seconds from now.
+static void viewerSummaryWithin(double seconds) {
+  if (!gConfig.viewerEnabled) {
+    return;
+  }
+  const double now = currentEpoch();
+  if (gNextViewerSummaryEpoch <= now || gNextViewerSummaryEpoch > now + seconds) {
+    gNextViewerSummaryEpoch = now + seconds;
+  }
+}
+
+// Tells the viewer of a change in half a minute, so that several changes in a row go in one summary.
+static void viewerSummarySoon() {
+  viewerSummaryWithin(30.0);
+}
+
+// Sends the viewer its summary when that is due (publishViewerSummary() sets the next time). As the
+// daily email's, the time is worked out here where the clock was not set at the start.
+static void serviceViewerSummary() {
+  if (!gConfig.viewerEnabled) {
+    return;
+  }
+  if (gNextViewerSummaryEpoch <= 0.0) {
+    scheduleNextViewerSummary();
+  } else if (currentEpoch() >= gNextViewerSummaryEpoch) {
+    publishViewerSummary();
+  }
 }
 
 // What the restart mark's register holds (see ETH_RESTART_MARK_REGISTER). A board without such a
@@ -11718,115 +12172,34 @@ static void serveCss(EthernetClient &client) {
   client.println(F("Cache-Control: public, max-age=3600"));
   client.println();
 
-  const char* ptr = STYLE_CSS;
-  size_t remaining = cssLen;
-  const size_t bufSize = 64; 
-  uint8_t buffer[bufSize];
-
-  while (remaining > 0) {
-    size_t chunk = (remaining < bufSize) ? remaining : bufSize;
-    for (size_t i = 0; i < chunk; i++) {
-        buffer[i] = pgm_read_byte_near(ptr++);
-    }
-    client.write(buffer, chunk);
-    remaining -= chunk;
-  }
+  TankAlarmWebAnswer<EthernetClient> answer(client);
+  answer.text(STYLE_CSS, cssLen);
+  answer.end();
 }
 
-static void serveFile(EthernetClient &client, const char* htmlContent) {
-  size_t htmlLen = strlen_P(htmlContent);
-  
-  // For very large HTML files, serve directly from PROGMEM without building a String
-  // to avoid memory exhaustion. Skip loading overlay injection for these files.
-  const size_t LARGE_FILE_THRESHOLD = 32768;  // 32KB threshold
-  if (htmlLen > LARGE_FILE_THRESHOLD) {
-    client.println(F("HTTP/1.1 200 OK"));
-    client.println(F("Content-Type: text/html"));
-    client.println(F("Connection: close"));
-    client.println(F("Cache-Control: no-store"));
-    client.print(F("Content-Length: "));
-    client.println(htmlLen);
-    client.println();
-    
-    // Send HTML content in chunks directly from PROGMEM
-    // Use static buffer to avoid stack overflow on memory-constrained devices
-    const size_t chunkSize = 512;
-    static char buffer[chunkSize];
-    size_t remaining = htmlLen;
-    size_t offset = 0;
-    
-    while (remaining > 0) {
-      size_t toRead = (remaining < chunkSize) ? remaining : chunkSize;
-      for (size_t i = 0; i < toRead; ++i) {
-        buffer[i] = (char)pgm_read_byte_near(htmlContent + offset + i);
+// The largest page that gets the loading overlay without being asked for it.
+#define PAGE_OVERLAY_MAX_BYTES 32768
+
+// Sends a page straight out of flash: no copy of it is made in memory. A spinner covers it until it
+// has loaded: its markup goes in behind <body>, and the script that takes it away again in front of
+// the last </body> (one inside a script is not taken for it). Pages with a spinner of their own and
+// those over PAGE_OVERLAY_MAX_BYTES go out as they are, the latter unless `overlay` asks for it.
+static void serveFile(EthernetClient &client, const char *html, bool overlay) {
+  static const char kOverlay[] = "<div id=\"loading-overlay\"><div class=\"spinner\"></div></div>";
+  static const char kHideOverlay[] = "<script>setTimeout(function(){var o=document.getElementById('loading-overlay');if(o)o.style.display='none'},5000);window.addEventListener('load',()=>{const ov=document.getElementById('loading-overlay');if(ov){ov.style.display='none';ov.classList.add('hidden');}});</script>";
+
+  const size_t length = strlen(html);
+  size_t overlayAt = 0;  // 0: none
+  size_t hideAt = length;
+  if ((overlay || length <= PAGE_OVERLAY_MAX_BYTES) && strstr(html, "loading-overlay") == nullptr) {
+    const char *body = strstr(html, "<body");
+    const char *bodyEnd = body ? strchr(body, '>') : nullptr;
+    if (bodyEnd) {
+      overlayAt = (size_t)(bodyEnd - html) + 1;
+      for (const char *close = strstr(bodyEnd, "</body>"); close; close = strstr(close + 1, "</body>")) {
+        hideAt = (size_t)(close - html);
       }
-      client.write((const uint8_t*)buffer, toRead);
-      offset += toRead;
-      remaining -= toRead;
     }
-    return;
-  }
-  
-  // For smaller files, use the original method with loading overlay injection
-  String body;
-  body.reserve(htmlLen + 128);
-  for (size_t i = 0; i < htmlLen; ++i) {
-    body += (char)pgm_read_byte_near(htmlContent + i);
-  }
-  respondHtml(client, body);
-}
-
-static void streamProgmemRange(EthernetClient &client, const char *flashPtr, size_t start, size_t end) {
-  if (start >= end) return;
-  const size_t chunkSize = 512;
-  uint8_t buffer[chunkSize];
-  size_t remaining = end - start;
-  size_t offset = start;
-  while (remaining > 0) {
-    size_t toWrite = (remaining < chunkSize) ? remaining : chunkSize;
-    for (size_t i = 0; i < toWrite; i++) {
-      buffer[i] = pgm_read_byte_near(flashPtr + offset + i);
-    }
-    client.write(buffer, toWrite);
-    offset += toWrite;
-    remaining -= toWrite;
-  }
-}
-
-static void serveServerSettingsPage(EthernetClient &client) {
-  const size_t htmlLen = strlen(SERVER_SETTINGS_HTML);
-  const size_t injectionLen = strlen(SERVER_SETTINGS_DFU_TARGET_INJECTION);
-
-  const char *bodyTag = strstr(SERVER_SETTINGS_HTML, "<body");
-  size_t bodyEndIdx = 0;
-  if (bodyTag) {
-    const char *tagEnd = strchr(bodyTag, '>');
-    if (tagEnd) {
-      bodyEndIdx = (tagEnd - SERVER_SETTINGS_HTML) + 1;
-    }
-  }
-
-  // Use the LAST "</body>" (matches respondHtml's lastIndexOf convention) so a
-  // literal "</body>" inside inline script cannot create an early injection point.
-  const char *bodyCloseTag = nullptr;
-  for (const char *p = strstr(SERVER_SETTINGS_HTML, "</body>"); p != nullptr;
-       p = strstr(p + 1, "</body>")) {
-    bodyCloseTag = p;
-  }
-  size_t insertAt = htmlLen;
-  if (bodyCloseTag) {
-    insertAt = bodyCloseTag - SERVER_SETTINGS_HTML;
-  }
-
-  const char *overlayMarkup = "<div id=\"loading-overlay\"><div class=\"spinner\"></div></div>";
-  const char *hideScript = "<script>setTimeout(function(){var o=document.getElementById('loading-overlay');if(o)o.style.display='none'},5000);window.addEventListener('load',()=>{const ov=document.getElementById('loading-overlay');if(ov){ov.style.display='none';ov.classList.add('hidden');}});</script>";
-
-  const size_t overlayLen = strlen(overlayMarkup);
-  const size_t scriptLen = strlen(hideScript);
-
-  size_t totalLen = htmlLen + injectionLen + scriptLen;
-  if (bodyEndIdx > 0) {
-    totalLen += overlayLen;
   }
 
   client.println(F("HTTP/1.1 200 OK"));
@@ -11834,25 +12207,20 @@ static void serveServerSettingsPage(EthernetClient &client) {
   client.println(F("Connection: close"));
   client.println(F("Cache-Control: no-store"));
   client.print(F("Content-Length: "));
-  client.println(totalLen);
+  client.println(length + (overlayAt > 0 ? strlen(kOverlay) + strlen(kHideOverlay) : 0));
   client.println();
 
-  if (bodyEndIdx > 0) {
-    streamProgmemRange(client, SERVER_SETTINGS_HTML, 0, bodyEndIdx);
-    client.write((const uint8_t*)overlayMarkup, overlayLen);
-    streamProgmemRange(client, SERVER_SETTINGS_HTML, bodyEndIdx, insertAt);
-  } else {
-    streamProgmemRange(client, SERVER_SETTINGS_HTML, 0, insertAt);
+  TankAlarmWebAnswer<EthernetClient> answer(client);
+  answer.text(html, overlayAt);
+  if (overlayAt > 0) {
+    answer.text(kOverlay);
   }
-
-  // Stream injection script
-  streamProgmemRange(client, SERVER_SETTINGS_DFU_TARGET_INJECTION, 0, injectionLen);
-
-  // Stream hide script
-  client.write((const uint8_t*)hideScript, scriptLen);
-
-  // Stream remainder
-  streamProgmemRange(client, SERVER_SETTINGS_HTML, insertAt, htmlLen);
+  answer.text(html + overlayAt, hideAt - overlayAt);
+  if (overlayAt > 0) {
+    answer.text(kHideOverlay);
+  }
+  answer.text(html + hideAt, length - hideAt);
+  answer.end();
 }
 
 static void handleSessionCheck(EthernetClient &client, const char *sessionHdr) {
@@ -11913,7 +12281,7 @@ static void handleLoginPost(EthernetClient &client, const String &body) {
   if (!isValidPin(gConfig.configPin)) {
     if (pin && isValidPin(pin)) {
       strlcpy(gConfig.configPin, pin, sizeof(gConfig.configPin));
-      saveConfig(gConfig);
+      gConfigDirty = !saveConfig(gConfig);  // loop() tries again: a restart would ask for a first PIN
       valid = true;
       Serial.println(F("Admin PIN set via first login"));
     } else {
@@ -12019,7 +12387,7 @@ static void handleWebRequests() {
   } else if (method == "GET" && path == "/contacts") {
     serveFile(client, CONTACTS_MANAGER_HTML);
   } else if (method == "GET" && path == "/server-settings") {
-    serveServerSettingsPage(client);
+    serveFile(client, SERVER_SETTINGS_HTML, true);
   } else if (method == "GET" && path == "/email-format") {
     serveFile(client, EMAIL_FORMAT_HTML);
   } else if (method == "GET" && path == "/email-setup") {
@@ -12464,6 +12832,10 @@ static bool readHttpRequest(EthernetClient &client, String &method, String &path
         safeSleep(1);  // Yield CPU + kick watchdog while waiting for more data
       }
     }
+    // A character that found no memory is missing, and what is left may still be read as JSON.
+    if (body.length() != readBytes) {
+      return false;
+    }
   }
 
   return true;
@@ -12516,98 +12888,6 @@ static String getQueryParam(const String &query, const char *key) {
   return String();
 }
 
-/**
- * Stream a substring of a String to the client in 512-byte chunks.
- * Avoids creating a temporary String copy for the substring.
- */
-static void sendStringRange(EthernetClient &client, const String &str, size_t start, size_t end) {
-  const size_t chunkSize = 512;
-  const char *data = str.c_str();
-  size_t offset = start;
-  while (offset < end) {
-    size_t toSend = end - offset;
-    if (toSend > chunkSize) toSend = chunkSize;
-    client.write((const uint8_t*)(data + offset), toSend);
-    offset += toSend;
-  }
-}
-
-/**
- * Send an HTML response, injecting the loading-overlay spinner inline.
- *
- * Previous implementation created up to 3 String copies (output = body,
- * rebuilt = reassembled, output = rebuilt). This version streams the
- * original body directly, injecting the overlay and hide-script between
- * chunks so peak RAM stays at ~1x body size instead of ~3x.
- */
-static void respondHtml(EthernetClient &client, const String &body) {
-  const char *overlayMarkup = "<div id=\"loading-overlay\"><div class=\"spinner\"></div></div>";
-  const char *hideScript = "<script>setTimeout(function(){var o=document.getElementById('loading-overlay');if(o)o.style.display='none'},5000);window.addEventListener('load',()=>{const ov=document.getElementById('loading-overlay');if(ov){ov.style.display='none';ov.classList.add('hidden');}});</script>";
-
-  const size_t overlayLen = strlen(overlayMarkup);
-  const size_t scriptLen  = strlen(hideScript);
-
-  // Check if overlay is already embedded (e.g. by update_html.py)
-  bool needsOverlay = (body.indexOf("loading-overlay") < 0);
-
-  // Find injection points in the original body
-  int bodyStart = -1, bodyEnd = -1, bodyClose = -1;
-  if (needsOverlay) {
-    bodyStart = body.indexOf("<body");
-    bodyEnd   = (bodyStart >= 0) ? body.indexOf('>', bodyStart) : -1;
-    bodyClose = body.lastIndexOf("</body>");
-  }
-
-  // Calculate total content length without building a new String
-  size_t totalLen = body.length();
-  bool injectBoth  = (bodyEnd >= 0 && bodyClose > bodyEnd);
-  bool injectAfter = (bodyEnd >= 0 && bodyClose <= bodyEnd);  // <body> but no </body>
-  if (needsOverlay) {
-    if (injectBoth) {
-      totalLen += overlayLen + scriptLen;
-    } else if (injectAfter) {
-      totalLen += overlayLen + scriptLen;
-    } else {
-      totalLen += scriptLen;  // append script at end
-    }
-  }
-
-  // Send HTTP headers
-  client.println(F("HTTP/1.1 200 OK"));
-  client.println(F("Content-Type: text/html"));
-  client.println(F("Connection: close"));
-  client.println(F("Cache-Control: no-store"));
-  client.print(F("Content-Length: "));
-  client.println(totalLen);
-  client.println();
-
-  // Stream body parts, injecting overlay inline
-  if (needsOverlay && injectBoth) {
-    // Part 1: everything up to and including <body...>
-    sendStringRange(client, body, 0, (size_t)(bodyEnd + 1));
-    // Part 2: overlay markup (from flash-string literal)
-    client.write((const uint8_t*)overlayMarkup, overlayLen);
-    // Part 3: content between <body...> and </body>
-    sendStringRange(client, body, (size_t)(bodyEnd + 1), (size_t)bodyClose);
-    // Part 4: hide script
-    client.write((const uint8_t*)hideScript, scriptLen);
-    // Part 5: </body> onwards
-    sendStringRange(client, body, (size_t)bodyClose, body.length());
-  } else if (needsOverlay && injectAfter) {
-    sendStringRange(client, body, 0, (size_t)(bodyEnd + 1));
-    client.write((const uint8_t*)overlayMarkup, overlayLen);
-    sendStringRange(client, body, (size_t)(bodyEnd + 1), body.length());
-    client.write((const uint8_t*)hideScript, scriptLen);
-  } else if (needsOverlay) {
-    // No <body> tag found — just append the script
-    sendStringRange(client, body, 0, body.length());
-    client.write((const uint8_t*)hideScript, scriptLen);
-  } else {
-    // Overlay already present — stream as-is
-    sendStringRange(client, body, 0, body.length());
-  }
-}
-
 static void respondJson(EthernetClient &client, const String &body, int status) {
   client.print(F("HTTP/1.1 "));
   client.print(status);
@@ -12627,17 +12907,9 @@ static void respondJson(EthernetClient &client, const String &body, int status) 
   client.println(body.length());
   client.println();
   
-  // Send in chunks to avoid memory issues with large strings
-  const size_t chunkSize = 512;
-  size_t remaining = body.length();
-  size_t offset = 0;
-  
-  while (remaining > 0) {
-    size_t toSend = (remaining < chunkSize) ? remaining : chunkSize;
-    client.write((const uint8_t*)body.c_str() + offset, toSend);
-    offset += toSend;
-    remaining -= toSend;
-  }
+  TankAlarmWebAnswer<EthernetClient> answer(client);
+  answer.text(body.c_str(), body.length());
+  answer.end();
   client.flush();
 }
 
@@ -12655,7 +12927,9 @@ static bool respondJson(EthernetClient &client, const JsonDocument &doc, int sta
   client.print(F("Content-Length: "));
   client.println(length);
   client.println();
-  return serializeJson(doc, client) > 0;
+  TankAlarmWebAnswer<EthernetClient> answer(client);
+  serializeJson(doc, answer);
+  return answer.end();
 }
 
 // Convenience overloads defaulting to HTTP 200
@@ -12678,22 +12952,21 @@ static void beginChunkedCsvDownload(EthernetClient &client, const String &filena
   client.println();
 }
 
-static void sendChunk(EthernetClient &client, const char *data, size_t len) {
+// One piece of an answer whose length is not known in advance.
+static void sendChunk(TankAlarmWebAnswer<EthernetClient> &answer, const char *data, size_t len) {
   if (!data || len == 0) {
     return;
   }
-  client.print(len, HEX);
-  client.print("\r\n");
-  client.write(reinterpret_cast<const uint8_t *>(data), len);
-  client.print("\r\n");
+  char size[12];
+  snprintf(size, sizeof(size), "%X\r\n", (unsigned)len);
+  answer.text(size);
+  answer.text(data, len);
+  answer.text("\r\n");
 }
 
-static void sendChunk(EthernetClient &client, const String &data) {
-  sendChunk(client, data.c_str(), data.length());
-}
-
-static void endChunkedResponse(EthernetClient &client) {
-  client.print("0\r\n\r\n");
+static void endChunkedResponse(TankAlarmWebAnswer<EthernetClient> &answer) {
+  answer.text("0\r\n\r\n");
+  answer.end();
 }
 
 static size_t buildSerialLogCsvLine(char *out, size_t outSize, const SerialLogEntry &entry, const char *clientLabel) {
@@ -12774,8 +13047,15 @@ static void respondStatus(EthernetClient &client, int status, const char *messag
   client.print(message);
 }
 
+// F() texts go out as they are: made into a String first, the words of an answer such as "out of
+// memory" needed memory themselves.
+static void respondStatus(EthernetClient &client, int status, const __FlashStringHelper *message) {
+  respondStatus(client, status, reinterpret_cast<const char *>(message));
+}
+
 static void respondStatus(EthernetClient &client, int status, const String &message) {
-  respondStatus(client, status, message.c_str());
+  // A String that found no memory at all has no text, not an empty one.
+  respondStatus(client, status, message.c_str() ? message.c_str() : "");
 }
 
 
@@ -12804,6 +13084,10 @@ static void sendSensorJson(EthernetClient &client) {
     // converted level.
     if (gSensorRecords[i].sensorMa > 0.0f) {
       obj["ma"] = gSensorRecords[i].sensorMa;
+      // When it was read, where that is known: "u" moves on with notes that bring no current
+      if (gSensorRecords[i].sensorMaEpoch > 0.0) {
+        obj["mt"] = (uint32_t)gSensorRecords[i].sensorMaEpoch;
+      }
     }
     // Fix 13 (v2.0.52): Emit transient current-loop fault string when present.
     // Dashboard renders this as a red "Fault" badge in place of the level
@@ -12882,7 +13166,7 @@ static void sendUnloadLogJson(EthernetClient &client) {
     if (entry.measurementUnit[0] != '\0') {
       obj["mu"] = entry.measurementUnit;      // Measurement unit
     }
-    obj["sms"] = entry.smsNotified;          // SMS notification sent
+    obj["sms"] = entry.smsNotified;          // A text was asked for
   }
   
   if (doc.overflowed()) {
@@ -12917,7 +13201,7 @@ static void addClientMetadataFields(JsonObject clientObj, const ClientMetadata *
     double vAge = (vNow > 0.0) ? (vNow - meta->vinVoltageEpoch) : 0.0;
     if (vAge >= 0.0 && vAge < 172800.0) {  // 48 hours
       clientObj["v"] = meta->vinVoltage;
-      clientObj["ve"] = meta->vinVoltageEpoch;
+      clientObj["ve"] = (uint32_t)meta->vinVoltageEpoch;  // whole seconds: addEpochSeconds()
     }
   }
   // Add firmware version from client metadata
@@ -12938,7 +13222,7 @@ static void addClientMetadataFields(JsonObject clientObj, const ClientMetadata *
   // Dashboard treats the request as fulfilled once the next telemetry note
   // arrives (rec.lastUpdate > meta->updateRequestedEpoch).
   if (meta && meta->updateRequestedEpoch > 0.0) {
-    clientObj["ureq"] = meta->updateRequestedEpoch;
+    clientObj["ureq"] = (uint32_t)meta->updateRequestedEpoch;
   }
   // Add cellular signal strength from client metadata
   if (meta && meta->signalBars >= 0) {
@@ -12948,7 +13232,7 @@ static void addClientMetadataFields(JsonObject clientObj, const ClientMetadata *
     if (meta->signalRsrp != 0) sigObj["rsrp"] = meta->signalRsrp;
     if (meta->signalRsrq != 0) sigObj["rsrq"] = meta->signalRsrq;
     if (meta->signalRat[0] != '\0') sigObj["rat"] = meta->signalRat;
-    sigObj["epoch"] = meta->signalEpoch;
+    sigObj["epoch"] = (uint32_t)meta->signalEpoch;
   }
   // Fix 14 (v2.0.53): Solar/RS-485 telemetry mirror. Emitted whenever any solar
   // field has been seen since server boot. Dashboard renders a status indicator
@@ -12965,7 +13249,7 @@ static void addClientMetadataFields(JsonObject clientObj, const ClientMetadata *
     if (meta->solarLastResMs > 0)       solObj["resMs"]   = meta->solarLastResMs;
     if (meta->solarLastMaddr > 0)       solObj["maddr"]   = meta->solarLastMaddr;
     if (meta->solarLastOkAgoS > 0)      solObj["lastOkS"] = meta->solarLastOkAgoS;
-    solObj["epoch"]   = meta->solarTelemetryEpoch;
+    solObj["epoch"]   = (uint32_t)meta->solarTelemetryEpoch;
   }
   // The solar charger's own readings, as "chg": the site page's badge is made of them.
   if (meta) {
@@ -13006,6 +13290,24 @@ static void addConfigOnlyClientFields(JsonObject clientObj, const ClientConfigSn
     heard = meta->lastHeardEpoch;
   }
   addEpochSeconds(clientObj, "lh", heard);
+}
+
+// Whether a client's stored configuration has it on solar power. Such a client looks for messages
+// once an hour, one on grid power every 10 minutes, and the dashboard tells how long a requested
+// update can take. (That it has reported a SunSaver charger says so too, but not every solar site
+// has the charger's cable.)
+static bool configuredOnSolar(const ClientConfigSnapshot *snap) {
+  if (!snap || snap->payload[0] == '\0') {
+    return false;
+  }
+  JsonDocument filter;
+  filter["solarPowered"] = true;
+  JsonDocument cfgDoc;
+  if (deserializeJson(cfgDoc, (const char *)snap->payload, DeserializationOption::Filter(filter)) !=
+      DeserializationError::Ok) {
+    return false;
+  }
+  return cfgDoc["solarPowered"] | false;
 }
 
 static void sendClientDataJson(EthernetClient &client, const String &query) {
@@ -13090,8 +13392,10 @@ static void sendClientDataJson(EthernetClient &client, const String &query) {
   }
 
   doc["si"] = gServerUid;
-  doc["nde"] = gNextDailyEmailEpoch;
-  doc["lse"] = gLastSyncedEpoch;
+  // Whole seconds (addEpochSeconds()): the daily email's time is one that a double writes minutes
+  // off whenever it falls on 0:00, 8:00 or 16:00 UTC
+  doc["nde"] = (uint32_t)gNextDailyEmailEpoch;
+  doc["lse"] = (uint32_t)gLastSyncedEpoch;
   // Force RAM copies so fwv/fwb always serialize, even if the macros are PROGMEM literals.
   doc["fwv"] = String((const char*)FIRMWARE_VERSION);
   doc["fwb"] = String((const char*)FIRMWARE_BUILD_DATE);
@@ -13103,7 +13407,7 @@ static void sendClientDataJson(EthernetClient &client, const String &query) {
   float bestVoltage = (gInputVoltage > 0.5f) ? gInputVoltage : gNotecardVoltage;
   if (bestVoltage > 0.0f) {
     doc["sv"] = bestVoltage;
-    doc["sve"] = gVoltageEpoch;
+    doc["sve"] = (uint32_t)gVoltageEpoch;
   }
   if (gNotecardVoltage > 0.0f) {
     doc["ncv"] = gNotecardVoltage;
@@ -13148,6 +13452,9 @@ static void sendClientDataJson(EthernetClient &client, const String &query) {
       clientObj["s"] = (cfgSnap && cfgSnap->site[0] != '\0') ? cfgSnap->site : rec.site;
       clientObj["a"] = false;
       clientObj["u"] = 0.0;
+      if (configuredOnSolar(cfgSnap)) {
+        clientObj["sp"] = true;
+      }
       
       // Battery voltage, firmware, update state, signal and solar link, from client metadata
       ClientMetadata *meta = findClientMetadata(rec.clientUid);
@@ -13268,7 +13575,7 @@ static void sendClientDataJson(EthernetClient &client, const String &query) {
     sensorObj["a"] = rec.alarmActive;
     sensorObj["at"] = rec.alarmType;
     if (rec.reminderSnoozeEpoch > 0.0) {
-      sensorObj["sz"] = rec.reminderSnoozeEpoch;
+      sensorObj["sz"] = (uint32_t)rec.reminderSnoozeEpoch;
     }
     sensorObj["u"] = (uint32_t)rec.lastUpdateEpoch;
 
@@ -13301,6 +13608,9 @@ static void sendClientDataJson(EthernetClient &client, const String &query) {
       clientObj["s"] = snap.site;
       clientObj["a"] = false;
       clientObj["u"] = 0.0;
+      if (configuredOnSolar(&snap)) {
+        clientObj["sp"] = true;
+      }
       // As above, its metadata; and the monitors its config gives it, and when it was last heard
       addConfigOnlyClientFields(clientObj, snap);
       clientObj["tc"] = 0;
@@ -13342,7 +13652,7 @@ static void sendClientDataJson(EthernetClient &client, const String &query) {
       cfgEntry["cv"] = snap.configVersion;
     }
     if (snap.lastAckEpoch > 0.0) {
-      cfgEntry["ae"] = snap.lastAckEpoch;
+      cfgEntry["ae"] = (uint32_t)snap.lastAckEpoch;
       cfgEntry["as"] = snap.lastAckStatus;
     }
   }
@@ -13373,87 +13683,16 @@ static void handleConfigPost(EthernetClient &client, const String &body) {
     return;
   }
 
-  if (doc.containsKey("server") && doc["server"].is<JsonObject>()) {
+  if (doc["server"].is<JsonObject>()) {
     JsonObject serverObj = doc["server"].as<JsonObject>();
-    if (serverObj.containsKey("smsPrimary")) {
-      strlcpy(gConfig.smsPrimary, serverObj["smsPrimary"], sizeof(gConfig.smsPrimary));
+    // An empty FTP password means "as it is" here: whoever sends back the settings that
+    // /api/clients gives has none to send.
+    if ((serverObj["ftp"]["pass"] | "-")[0] == '\0') {
+      serverObj["ftp"].remove("pass");
     }
-    if (serverObj.containsKey("smsSecondary")) {
-      strlcpy(gConfig.smsSecondary, serverObj["smsSecondary"], sizeof(gConfig.smsSecondary));
+    if (!setServerSettings(client, serverObj, false)) {
+      return;
     }
-    if (serverObj.containsKey("dailyEmail")) {
-      strlcpy(gConfig.dailyEmail, serverObj["dailyEmail"], sizeof(gConfig.dailyEmail));
-    }
-    if (serverObj.containsKey("dailyHour")) {
-      gConfig.dailyHour = serverObj["dailyHour"].as<uint8_t>();
-    }
-    if (serverObj.containsKey("dailyMinute")) {
-      gConfig.dailyMinute = serverObj["dailyMinute"].as<uint8_t>();
-    }
-    if (serverObj.containsKey("webRefreshSeconds")) {
-      gConfig.webRefreshSeconds = serverObj["webRefreshSeconds"].as<uint16_t>();
-    }
-    if (serverObj.containsKey("smsOnHigh")) {
-      gConfig.smsOnHigh = serverObj["smsOnHigh"].as<bool>();
-    }
-    if (serverObj.containsKey("smsOnLow")) {
-      gConfig.smsOnLow = serverObj["smsOnLow"].as<bool>();
-    }
-    if (serverObj.containsKey("smsOnClear")) {
-      gConfig.smsOnClear = serverObj["smsOnClear"].as<bool>();
-    }
-    if (serverObj.containsKey("smsReminderHours")) {
-      gConfig.smsReminderHours = serverObj["smsReminderHours"].as<uint8_t>();
-    }
-
-    if (serverObj.containsKey("ftp") && serverObj["ftp"].is<JsonObject>()) {
-      JsonObject ftpObj = serverObj["ftp"].as<JsonObject>();
-      if (ftpObj.containsKey("enabled")) {
-        gConfig.ftpEnabled = ftpObj["enabled"].as<bool>();
-      }
-      if (ftpObj.containsKey("passive")) {
-        gConfig.ftpPassive = ftpObj["passive"].as<bool>();
-      }
-      if (ftpObj.containsKey("backupOnChange")) {
-        gConfig.ftpBackupOnChange = ftpObj["backupOnChange"].as<bool>();
-      }
-      if (ftpObj.containsKey("restoreOnBoot")) {
-        gConfig.ftpRestoreOnBoot = ftpObj["restoreOnBoot"].as<bool>();
-      }
-      if (ftpObj.containsKey("port")) {
-        gConfig.ftpPort = ftpObj["port"].as<uint16_t>();
-      }
-      if (ftpObj.containsKey("host")) {
-        strlcpy(gConfig.ftpHost, ftpObj["host"], sizeof(gConfig.ftpHost));
-      }
-      if (ftpObj.containsKey("user")) {
-        strlcpy(gConfig.ftpUser, ftpObj["user"], sizeof(gConfig.ftpUser));
-      }
-      if (ftpObj.containsKey("pass")) {
-        const char *passVal = ftpObj["pass"].as<const char *>();
-        if (passVal && strlen(passVal) > 0) {
-          strlcpy(gConfig.ftpPass, passVal, sizeof(gConfig.ftpPass));
-        }
-      }
-      if (ftpObj.containsKey("path")) {
-        strlcpy(gConfig.ftpPath, ftpObj["path"], sizeof(gConfig.ftpPath));
-      }
-      if (ftpObj.containsKey("ftpsEnabled")) {
-        gConfig.ftpsEnabled = ftpObj["ftpsEnabled"].as<bool>();
-      }
-      if (ftpObj.containsKey("ftpsTrustMode")) {
-        uint8_t mode = ftpObj["ftpsTrustMode"].as<uint8_t>();
-        gConfig.ftpsTrustMode = (mode <= 1) ? mode : 0;
-      }
-      if (ftpObj.containsKey("ftpsFingerprint")) {
-        strlcpy(gConfig.ftpsFingerprint, ftpObj["ftpsFingerprint"] | "", sizeof(gConfig.ftpsFingerprint));
-      }
-      if (ftpObj.containsKey("ftpsTlsServerName")) {
-        strlcpy(gConfig.ftpsTlsServerName, ftpObj["ftpsTlsServerName"] | "", sizeof(gConfig.ftpsTlsServerName));
-      }
-    }
-    gConfigDirty = true;
-    scheduleNextDailyEmail();
   }
 
   if (doc["client"] && doc["config"]) {
@@ -13475,6 +13714,10 @@ static void handleConfigPost(EthernetClient &client, const String &body) {
         return;
       }
       ConfigDispatchStatus status = dispatchClientConfig(clientUid, doc["config"]);
+      if (status == ConfigDispatchStatus::OutOfMemory) {
+        respondStatus(client, 503, F("The server ran out of memory while it prepared this config, so the config was not saved or sent. Try again in a few minutes."));
+        return;
+      }
       if (status == ConfigDispatchStatus::StorageUnread) {
         respondStatus(client, 503, F("The stored client configurations or calibrations could not be read just now, so this configuration was not saved or sent. Try again in a minute."));
         return;
@@ -13543,6 +13786,7 @@ static void handleConfigRetryPost(EthernetClient &client, const String &body) {
       // note was lost in transit, auto-retry would never pick it up again.
       snap->pendingDispatch = true;
       snap->dispatchAttempts = 1;  // Reset so auto-retry quota restarts
+      saveClientConfigSnapshots();  // the tries go on after a restart too
       respondStatus(client, 200, F("Config dispatched to Notecard (pending ACK)"));
     } else {
       respondStatus(client, 502, F("Notecard send failed — check serial monitor for details"));
@@ -13554,16 +13798,17 @@ static void handleConfigRetryPost(EthernetClient &client, const String &body) {
   uint8_t dispatched = 0;
   uint8_t stillPending = 0;
   for (uint8_t i = 0; i < gClientConfigCount; ++i) {
-    if (gClientConfigs[i].payload[0] == '\0') continue;
+    if (!gClientConfigs[i].pendingDispatch || gClientConfigs[i].payload[0] == '\0') continue;
     if (sendConfigViaNotecard(gClientConfigs[i].uid, gClientConfigs[i].payload)) {
       // BugFix v1.6.2 (I-6/M-10): Keep pending until client ACK (same as single retry)
-      gClientConfigs[i].pendingDispatch = true;
       gClientConfigs[i].dispatchAttempts = 1;
       dispatched++;
     } else {
-      gClientConfigs[i].pendingDispatch = true;
       stillPending++;
     }
+  }
+  if (dispatched > 0) {
+    saveClientConfigSnapshots();
   }
 
   if (stillPending == 0) {
@@ -13648,6 +13893,10 @@ static void handleSyncRequestPost(EthernetClient &client, const String &body) {
   const char *clientUid = doc["client"].as<const char *>();
   if (!clientUid || clientUid[0] == '\0') {
     respondStatus(client, 400, F("Missing 'client' UID"));
+    return;
+  }
+  if (!isValidClientUid(clientUid)) {
+    respondStatus(client, 400, F("Invalid client UID (expected dev:... with letters, digits, ':', '_', '-', '.')"));
     return;
   }
 
@@ -13923,6 +14172,7 @@ static bool sendRelayCommand(const char *clientUid, uint8_t relayNum, bool state
 
   J *body = JCreateObject();
   if (!body) {
+    JDelete(req);
     return false;
   }
 
@@ -13982,6 +14232,7 @@ static bool sendRelayClearCommand(const char *clientUid, uint8_t sensorIdx) {
 
   J *body = JCreateObject();
   if (!body) {
+    JDelete(req);
     return false;
   }
 
@@ -14282,13 +14533,6 @@ static void handleFtpTestPost(EthernetClient &client, const String &body) {
   if (gConfig.ftpHost[0] == '\0') {
     resp["ok"] = false;
     resp["error"] = "FTP Host is empty — fill it in and Save first.";
-    String json; serializeJson(resp, json);
-    respondJson(client, json, 400);
-    return;
-  }
-  if (gConfig.ftpUser[0] == '\0') {
-    resp["ok"] = false;
-    resp["error"] = "FTP User is empty — fill it in and Save first.";
     String json; serializeJson(resp, json);
     respondJson(client, json, 400);
     return;
@@ -14781,6 +15025,12 @@ static void injectCalibrationIntoConfig(const char *clientUid, JsonDocument &doc
       t["calTempCoef"] = (cal->hasTempCompensation && tempValid) ? cal->learnedTempCoef : 0.0f;
       t["calTempF"] = tempValid ? tempF : TEMP_REFERENCE_F;
       t["calVersion"] = (uint32_t)cal->lastCalibrationEpoch;
+    } else {
+      // No learned line, or none any more: what an earlier one left in the stored config goes out
+      // of it, or the client would keep a calibration that was reset here.
+      for (const char *key : {"calHasCal", "calSlope", "calOffset", "calTempCoef", "calTempF", "calVersion"}) {
+        t.remove(key);
+      }
     }
   }
 }
@@ -14806,8 +15056,19 @@ static ConfigDispatchStatus dispatchClientConfig(const char *clientUid, JsonVari
   // doubles the config in heap; the Opta's STM32H7 has ample RAM for an ~8KB payload.
   static JsonDocument augmented;
   augmented.clear();
-  augmented.set(cfgObj);
-  injectCalibrationIntoConfig(clientUid, augmented);
+  // A copy that ran out of memory would still serialize, without what did not fit: a config
+  // without one of its sensors, for one, which the client would take for a sensor removed.
+  const bool copied = augmented.set(cfgObj);
+  if (copied) {
+    injectCalibrationIntoConfig(clientUid, augmented);
+  }
+  if (!copied || augmented.overflowed()) {
+    augmented.clear();
+    Serial.print(F("ERROR: Out of memory for the config of "));
+    Serial.print(clientUid);
+    Serial.println(F(": not cached or sent"));
+    return ConfigDispatchStatus::OutOfMemory;
+  }
   size_t len = serializeJson(augmented, buffer, sizeof(buffer));
   if (len == 0 || len >= sizeof(buffer)) {
     Serial.println(F("Client config payload too large"));
@@ -14816,7 +15077,14 @@ static ConfigDispatchStatus dispatchClientConfig(const char *clientUid, JsonVari
   buffer[len] = '\0';
 
   // Always cache locally first so config is preserved even if Notecard is down
-  if (!cacheClientConfigFromBuffer(clientUid, buffer)) {
+  const ConfigDispatchStatus cached = cacheClientConfigFromBuffer(clientUid, buffer);
+  if (cached == ConfigDispatchStatus::OutOfMemory) {
+    Serial.print(F("ERROR: Out of memory for the config of "));
+    Serial.print(clientUid);
+    Serial.println(F(": not cached or sent"));
+    return cached;
+  }
+  if (cached != ConfigDispatchStatus::Ok) {
     Serial.println(F("Config payload too large for persistent cache"));
     return ConfigDispatchStatus::PayloadTooLarge;
   }
@@ -14857,6 +15125,7 @@ static ConfigDispatchStatus dispatchClientConfig(const char *clientUid, JsonVari
     snprintf(snapPre->configVersion, sizeof(snapPre->configVersion), "%08lX", (unsigned long)hash);
     snapPre->pendingDispatch = true;
     snapPre->dispatchAttempts = 1;           // First dispatch attempt
+    snapPre->lastAckStatus[0] = '\0';        // no answer yet: the last one was to the config before
     snapPre->lastDispatchEpoch = nextConfigDispatchEpoch(snapPre->lastDispatchEpoch);
     saveClientConfigSnapshots();
   }
@@ -14971,7 +15240,7 @@ struct NotefileParseFailureTracker {
 };
 
 static uint8_t *notefileParseFailureCounter(const char *fileName) {
-  static NotefileParseFailureTracker trackers[12] = {};
+  static NotefileParseFailureTracker trackers[16] = {};  // more than pollNotecard() reads files
   if (!fileName || fileName[0] == '\0') {
     return nullptr;
   }
@@ -15544,8 +15813,8 @@ static void handleTelemetry(JsonDocument &doc, double epoch) {
   }
   
   // Store measurement unit if provided
-  const char *unit = doc["mu"] | "";
-  if (unit && strlen(unit) > 0 && isValidMeasurementUnit(unit)) {
+  const char *unit = readingUnit(rec->objectType, doc["mu"] | "");
+  if (unit[0] != '\0') {
     strlcpy(rec->measurementUnit, unit, sizeof(rec->measurementUnit));
   }
   
@@ -15564,6 +15833,9 @@ static void handleTelemetry(JsonDocument &doc, double epoch) {
   } else if (doc["sensorMa"]) {
     mA = doc["sensorMa"].as<float>();
     rec->sensorMa = mA;
+  }
+  if (mA != 0.0f) {
+    rec->sensorMaEpoch = noteValueEpoch(doc.as<JsonObjectConst>(), false);  // the current's own time, or 0
   }
 
   // Fix 13 (v2.0.52): Transient current-loop fault reason. ALWAYS clear first
@@ -15662,11 +15934,11 @@ static void handleTelemetry(JsonDocument &doc, double epoch) {
   
   // S-D03: history holds only fresh acquisitions (as handleDaily's trustLevel does). A
   // reused (ru) or failed (sf) value or a faulted read was not taken at `t`. A current-loop
-  // level is converted only from 4-20 mA (mA above); for any other raw mA, or none, newLevel
-  // is resolveLevel's 0.0 default, not the reading (the client sends 3.6-21 mA as valid).
+  // level is converted only from a current that is a reading (3.6-21 mA, as the client sends
+  // it); for any other raw mA, or none, newLevel is resolveLevel's 0.0 default.
   // The live value above still updates.
   const bool freshReading = ((doc["ru"] | 0) == 0) && ((doc["sf"] | 0) == 0) && doc["fault"].isNull() &&
-      !(strcmp(rec->sensorType, "currentLoop") == 0 && !(mA >= 4.0f && mA <= 20.0f));
+      !(strcmp(rec->sensorType, "currentLoop") == 0 && !loopCurrentIsReading(mA));
   if (!freshReading) return;
   // S-D03: a client older than CLIENT_EXACT_T_SINCE answers an on-demand request for a
   // sensor it has not sampled since boot (solar-only voltage gate closed) with its boot
@@ -16006,8 +16278,8 @@ static void handleAlarm(JsonDocument &doc, double epoch) {
   }
   
   // Store measurement unit if provided
-  const char *unit = doc["mu"] | "";
-  if (unit && strlen(unit) > 0 && isValidMeasurementUnit(unit)) {
+  const char *unit = readingUnit(rec->objectType, doc["mu"] | "");
+  if (unit[0] != '\0') {
     strlcpy(rec->measurementUnit, unit, sizeof(rec->measurementUnit));
   }
   
@@ -16021,6 +16293,7 @@ static void handleAlarm(JsonDocument &doc, double epoch) {
   if (doc["ma"]) {
     mA = doc["ma"].as<float>();
     rec->sensorMa = mA;
+    rec->sensorMaEpoch = noteValueEpoch(doc.as<JsonObjectConst>(), true);  // the current's own time, or 0
   }
 
   // Fix 13 (v2.0.52): Always-clear then set, so latest fault wins. Mirrors
@@ -16211,6 +16484,7 @@ static ClientMetadata *findOrCreateClientMetadata(const char *clientUid) {
   memset(meta, 0, sizeof(ClientMetadata));
   strlcpy(meta->clientUid, clientUid, sizeof(meta->clientUid));
   meta->cachedTemperatureF = TEMPERATURE_UNAVAILABLE;
+  meta->signalBars = -1;  // as for a new entry: 0 would be shown as a signal of no bars
   gClientMetadataDirty = true;
   return meta;
 }
@@ -16489,8 +16763,8 @@ static void handleDaily(JsonDocument &doc, double epoch) {
     }
     
     // Store measurement unit if provided
-    const char *unit = t["mu"] | "";
-    if (unit && strlen(unit) > 0 && isValidMeasurementUnit(unit)) {
+    const char *unit = readingUnit(rec->objectType, t["mu"] | "");
+    if (unit[0] != '\0') {
       strlcpy(rec->measurementUnit, unit, sizeof(rec->measurementUnit));
     }
     
@@ -16538,6 +16812,9 @@ static void handleDaily(JsonDocument &doc, double epoch) {
       rec->currentValue = newLevel;
       // The level's own time: the entry's `t`, with no fallback to the report's (0 without it)
       rec->readingEpoch = warmAcquisitionEpoch(sensorEpoch, currentEpoch());
+    }
+    if (mA != 0.0f) {
+      rec->sensorMaEpoch = warmAcquisitionEpoch(sensorEpoch, currentEpoch());  // the current's, likewise
     }
     rec->lastUpdateEpoch = now;
     gSensorRegistryDirty = true;
@@ -18562,7 +18839,7 @@ static void handleUnload(JsonDocument &doc, double epoch) {
   entry.peakSensorMa = peakSensorMa;
   entry.emptySensorMa = emptySensorMa;
   strlcpy(entry.measurementUnit, unit, sizeof(entry.measurementUnit));
-  entry.smsNotified = false;
+  entry.smsNotified = wantsSms;
   entry.emailNotified = wantsEmail;
   
   // Log the unload event
@@ -18760,9 +19037,15 @@ static bool checkSmsRateLimit(SensorRecord *rec, bool bypassMinimumInterval) {
     return false;
   }
 
-  double now = currentEpoch();
+  // As long as the clock is not set, the limit goes by the time at which the alarm reached Notehub,
+  // which handleAlarm() has just put into the record. After a long power failure the Notecard has
+  // the time only once it has reached Notehub again, but an alarm that it took in before is read
+  // at once: such an alarm got neither a text nor an email, and no reminder later. Now both wait
+  // in the Notecard for its first connection. The reminders count from the alarm's own time.
+  const double clockNow = currentEpoch();
+  const double now = (clockNow > 0.0) ? clockNow : rec->lastUpdateEpoch;
   if (now <= 0.0) {
-    return false;  // No time sync yet, deny SMS until clock is available
+    return false;  // the alarm has no time either
   }
 
   // SMS-6 fix (07062026): clear/recovery SMS bypass the limiter ENTIRELY — they no longer
@@ -18783,8 +19066,9 @@ static bool checkSmsRateLimit(SensorRecord *rec, bool bypassMinimumInterval) {
     return false;
   }
 
-  // Clean up old timestamps (older than 1 hour)
-  double oneHourAgo = now - 3600.0;
+  // Clean up old timestamps (older than 1 hour). None is old while the clock is not set: a
+  // sensor's alarms that waited count as those of one hour, so they do not come as a flood.
+  const double oneHourAgo = (clockNow > 0.0) ? now - 3600.0 : 0.0;
   uint8_t validCount = 0;
   // Ensure we don't exceed array bounds (smsAlertTimestamps has 10 elements)
   uint8_t countToCheck = (rec->smsAlertsInLastHour > 10) ? 10 : rec->smsAlertsInLastHour;
@@ -18859,18 +19143,42 @@ static bool isRealEmailAddress(const char *e) {
 #define MAX_WELCOME_SMS_PER_SAVE 10  // cost guard on bulk contact imports
 #endif
 
-// Compare phone numbers on '+' and digits only, so "+1 555-123-4567" matches
-// "+15551234567" (Twilio webhooks send strict E.164; UI entry may vary).
+// The digits of a phone number with its country code: "+1 555-123-4567", "(555) 123-4567" and
+// "1 555 123 4567" all give "15551234567". One of 10 digits without '+' is taken for a North
+// American number. Returns how many digits there are; more than out holds (E.164 allows 15) are
+// counted and not kept.
+static size_t phoneDigits(const char *phone, char *out, size_t outSize) {
+  size_t count = 0;
+  bool plus = false;
+  out[0] = '\0';
+  for (const char *c = phone; *c != '\0'; ++c) {
+    if (*c == '+' && count == 0) {
+      plus = true;
+    } else if (*c >= '0' && *c <= '9') {
+      if (count + 2 < outSize) {
+        out[count + 1] = *c;  // room for the country code in front
+        out[count + 2] = '\0';
+      }
+      ++count;
+    }
+  }
+  if (count == 10 && !plus) {
+    out[0] = '1';
+    return 11;
+  }
+  memmove(out, out + 1, outSize - 1);
+  return count;
+}
+
+// Whether two texts are one phone number. Twilio's webhooks send +15551234567, and what a person
+// enters varies: compared sign by sign, the STOP of a contact entered without +1 was not taken for
+// that contact's, and one person entered twice got every text twice.
 static bool samePhoneNumber(const char *a, const char *b) {
   if (!a || !b) return false;
-  size_t i = 0, j = 0;
-  while (true) {
-    while (a[i] && a[i] != '+' && (a[i] < '0' || a[i] > '9')) i++;
-    while (b[j] && b[j] != '+' && (b[j] < '0' || b[j] > '9')) j++;
-    if (a[i] == '\0' || b[j] == '\0') return a[i] == b[j];
-    if (a[i] != b[j]) return false;
-    i++; j++;
-  }
+  char first[24] = {0}, second[24] = {0};
+  const size_t firstCount = phoneDigits(a, first, sizeof(first));
+  const size_t secondCount = phoneDigits(b, second, sizeof(second));
+  return firstCount == secondCount && firstCount < sizeof(first) - 1 && strcmp(first, second) == 0;
 }
 
 static bool isSmsOptedOut(const JsonDocument &contactsDoc, const char *phone) {
@@ -18940,7 +19248,7 @@ static bool sendSingleSms(const char *phone, const char *message) {
   doc["to"] = phone;
   static char buffer[512];
   size_t len = serializeJson(doc, buffer, sizeof(buffer));
-  if (len == 0 || len >= sizeof(buffer)) return false;
+  if (doc.overflowed() || len == 0 || len >= sizeof(buffer)) return false;
   buffer[len] = '\0';
   bool sent = false;
   for (uint8_t attempt = 0; attempt < 2 && !sent; ++attempt) {
@@ -19371,7 +19679,7 @@ static uint8_t sendSmsAlert(const char *message, const char *alarmId, const char
         } else if (isRealPhoneNumber(phone)) {
           bool dup = false;
           for (uint8_t i = 0; i < numberCount; ++i) {
-            if (strcmp(numbers[i], phone) == 0) { dup = true; break; }
+            if (samePhoneNumber(numbers[i], phone)) { dup = true; break; }
           }
           if (!dup) {
             if (numberCount < MAX_SMS_RECIPIENTS_PER_ALERT) {
@@ -19393,7 +19701,7 @@ static uint8_t sendSmsAlert(const char *message, const char *alarmId, const char
       numbers[numberCount++] = gConfig.smsPrimary;
     }
     if (isRealPhoneNumber(gConfig.smsSecondary) && !isSmsOptedOut(contactsDoc, gConfig.smsSecondary) &&
-        (numberCount == 0 || strcmp(numbers[0], gConfig.smsSecondary) != 0)) {
+        (numberCount == 0 || !samePhoneNumber(numbers[0], gConfig.smsSecondary))) {
       numbers[numberCount++] = gConfig.smsSecondary;
     }
   }
@@ -19407,24 +19715,28 @@ static uint8_t sendSmsAlert(const char *message, const char *alarmId, const char
 
   uint8_t queued = 0;
   for (uint8_t n = 0; n < numberCount; ++n) {
-    const uint32_t number = fnv1a32(numbers[n], strlen(numbers[n]));
+    // By its digits, as samePhoneNumber() compares: by the next try the number may be written another way.
+    char digits[24] = {0};
+    phoneDigits(numbers[n], digits, sizeof(digits));
+    const uint32_t number = fnv1a32(digits, strlen(digits));
     if (texted && texted->has(number)) {
       continue;
     }
     JsonDocument doc;
     doc["message"] = message;
     doc["to"] = numbers[n];
-    if (doc.overflowed()) {
-      // Out of memory: a text that lacks its message or its number is not one to send.
-      Serial.println(F("ERROR: out of memory for an SMS alert - recipient skipped"));
-      tryAgain = true;
-      continue;
-    }
 
     // CONTACT-4 (07062026): static (not stack — Mbed thread stacks are small) buffer with
     // overflow logging. Per-recipient payloads are small (message<=160 + one number).
     static char buffer[512];
     size_t len = serializeJson(doc, buffer, sizeof(buffer));
+    if (doc.overflowed()) {
+      // Without its words, or without its number, it would go out and count as sent.
+      Serial.println(F("ERROR: No memory for the SMS - recipient skipped"));
+      logTransmission("", "", "sms", "error", "No memory for the message");
+      tryAgain = true;
+      continue;
+    }
     if (len == 0 || len >= sizeof(buffer)) {
       Serial.println(F("ERROR: SMS payload exceeds buffer - recipient skipped"));
       logTransmission("", "", "sms", "error", "Payload too large");
@@ -20104,11 +20416,10 @@ static void sendDailyEmail() {
             // v2.2.4: unsubscribed — daily reports suppressed too.
             Serial.print(F("Daily email suppressed (opted out): "));
             Serial.println(email);
-          } else if (strlen(email) > 0) {
-            if (emailList.length() > 0) {
-              emailList += ",";
-            }
-            emailList += email;
+          } else if (strlen(email) > 0 && !emailListHas(emailList, email) &&  // two contacts can share one
+                     !addToEmailList(emailList, email)) {
+            Serial.print(F("Daily email: no memory for the address "));
+            Serial.println(email);
           }
           break;
         }
@@ -20151,7 +20462,7 @@ static void sendDailyEmail() {
   // toggles when rendering the email body.
   {
     JsonDocument fmtDoc;
-    bool haveFmt = loadEmailFormat(fmtDoc);
+    bool haveFmt = (loadEmailFormat(fmtDoc) == TANKALARM_STORED_READ);
     char subject[96];
     const char *subjTemplate = haveFmt ? (fmtDoc["emailSubject"] | "Daily Sensor Summary")
                                        : "Daily Sensor Summary";
@@ -20332,11 +20643,14 @@ static void publishViewerSummary() {
   if (!gConfig.viewerEnabled) {
     return;  // Viewer device not enabled
   }
+  // One that cannot be sent below is tried again in half an hour, not at its next hour: it can carry
+  // a change of the contacts, and until the viewer has it, the next change made there undoes it.
+  viewerSummaryWithin(1800.0);
   JsonDocument doc;
   doc["sn"] = gConfig.serverName;
   doc["si"] = gServerUid;
   double now = currentEpoch();
-  doc["ge"] = now;
+  doc["ge"] = (uint32_t)now;  // whole seconds: see "u" below
   doc["rs"] = VIEWER_SUMMARY_INTERVAL_SECONDS;
   doc["bh"] = VIEWER_SUMMARY_BASE_HOUR;
 
@@ -20350,15 +20664,21 @@ static void publishViewerSummary() {
     if (gConfig.viewerNetGateway[0]) net["gw"] = gConfig.viewerNetGateway;
     if (gConfig.viewerNetSubnet[0]) net["sn"] = gConfig.viewerNetSubnet;
     if (gConfig.viewerNetDns[0]) net["dns"] = gConfig.viewerNetDns;
-    net["rev"] = gConfig.viewerNetRev;
+    net["rev"] = (uint32_t)gConfig.viewerNetRev;
   }
 
   // v2.2.0: echo the viewer-managed contacts (category "viewer") back to the viewer so
   // its /contacts page always reflects the authoritative server-side list — including
-  // edits made by the server admin on the contact directory.
+  // edits made by the server admin on the contact directory. The list goes out empty when
+  // there is none: the viewer lets people change it only once it knows what stands here.
   {
     JsonDocument contactsDoc;
-    if (loadContactsConfig(contactsDoc) && contactsDoc["contacts"].is<JsonArray>()) {
+    const TankAlarmStored found = readContactsConfig(contactsDoc);
+    if (found == TANKALARM_STORED_UNREAD) {
+      // There are contacts, and the viewer may lack some of them. It lets nobody change its list
+      // then until it has this one, because what it sends back takes the place of all of it.
+      doc["vcu"] = true;
+    } else if (found != TANKALARM_STORED_DAMAGED) {
       JsonArray vcArr = doc["vc"].to<JsonArray>();
       for (JsonVariant cv : contactsDoc["contacts"].as<JsonArray>()) {
         if (strcmp(cv["cat"] | "", "viewer") != 0) continue;
@@ -20368,7 +20688,7 @@ static void publishViewerSummary() {
         if (cv["phone"].is<const char *>()) o["phone"] = cv["phone"];
         if (cv["email"].is<const char *>()) o["email"] = cv["email"];
       }
-    }
+    }  // Damaged contacts are lost here. The viewer keeps its list, and a change there brings it back.
   }
 
   JsonArray arr = doc["sensors"].to<JsonArray>();
@@ -20450,8 +20770,17 @@ static void publishViewerSummary() {
     }
   }
 
+  // The viewer takes the sensors and the contacts of a summary for all there are, and sends that
+  // contact list back with the next change made there: one that memory cut short is not sent.
+  if (doc.overflowed()) {
+    Serial.println(F("Viewer summary not sent: memory ran out"));
+    logTransmission("", gConfig.serverName, "viewer_summary", "failed", "Viewer summary not sent: memory ran out");
+    return;
+  }
+
   String json;
-  if (serializeJson(doc, json) == 0) {
+  serializeJson(doc, json);
+  if (json.length() != measureJson(doc)) {  // cut short too: the count above is that of all of it
     Serial.println(F("Viewer summary serialization failed"));
     return;
   }
@@ -20472,6 +20801,7 @@ static void publishViewerSummary() {
   JAddItemToObject(req, "body", body);
   bool queued = notecard.sendRequest(req);
   if (queued) {
+    scheduleNextViewerSummary();
     gLastViewerSummaryEpoch = now;
     Serial.println(F("Viewer summary queued"));
     // Log to transmission log
@@ -20488,9 +20818,46 @@ static void publishViewerSummary() {
 // The viewer's /contacts page lets viewer users add/remove alarm notification contacts.
 // The viewer sends its FULL contact list in viewer_contacts.qo; the server stores them in
 // the shared contact directory tagged cat:"viewer" (full-subset replace, last writer
-// wins), auto-enrolls their phone numbers as SMS alert recipients, and echoes the
+// wins), enrolls new phone numbers and email addresses as alert recipients, and echoes the
 // authoritative list back in the next viewer summary. The server admin retains full edit
-// rights via the /contacts page (viewer contacts show a VIEWER badge there).
+// rights via the /contacts page (viewer contacts show a VIEWER badge there): what was set
+// there for a contact that stays (its alarms, its SMS and Email switches) is kept. The
+// viewer knows a contact's id, name, phone and email only.
+
+// The one of these contacts with this id, or a null object.
+static JsonObjectConst contactById(JsonArrayConst contacts, const char *id) {
+  if (id[0] != '\0') {
+    for (JsonObjectConst c : contacts) {
+      if (strcmp(c["id"] | "", id) == 0) {
+        return c;
+      }
+    }
+  }
+  return JsonObjectConst();
+}
+
+// A text from a viewer, or the stored one where the viewer's is that text cut: up to v2.3.1 a
+// viewer keeps 31 characters of a name, 19 of a phone number and 47 of an email address, and sends
+// them back so.
+static const char *viewerTextOrStored(const char *text, const char *stored, size_t viewerKeeps) {
+  const bool cut = strlen(text) == viewerKeeps && strlen(stored) > viewerKeeps &&
+                   strncmp(text, stored, viewerKeeps) == 0;
+  return cut ? stored : text;
+}
+
+// What a viewer shows of its contacts, as one number: to see whether a save changed any of it.
+static uint32_t viewerContactsHash(JsonVariantConst contacts) {
+  static const char *const kShown[] = { "id", "name", "phone", "email" };
+  flashsave::Hash hash;
+  for (JsonObjectConst c : contacts.as<JsonArrayConst>()) {
+    if (strcmp(c["cat"] | "", "viewer") != 0) continue;
+    for (const char *key : kShown) {
+      hash.text(c[key] | "");
+    }
+  }
+  return hash.value;
+}
+
 static void handleViewerContacts(JsonDocument &doc, double epoch) {
   JsonArray incoming = doc["contacts"].as<JsonArray>();
   if (incoming.isNull()) {
@@ -20502,10 +20869,9 @@ static void handleViewerContacts(JsonDocument &doc, double epoch) {
   if (readContactsConfig(contactsDoc) == TANKALARM_STORED_UNREAD) {
     // The viewer's list replaces a part of the stored contacts. Put into the empty document
     // that a failed read leaves, it would be saved over all of them. It waits instead.
-    holdViewerContacts(doc, epoch);
+    holdViewerContacts(doc, epoch, "the stored contacts could not be read");
     return;
   }
-  gHeldViewerContacts = String();  // this list is newer than one that still waited
   if (!contactsDoc["contacts"].is<JsonArray>()) contactsDoc["contacts"].to<JsonArray>();
   if (!contactsDoc["smsAlertRecipients"].is<JsonArray>()) contactsDoc["smsAlertRecipients"].to<JsonArray>();
   if (!contactsDoc["emailAlertRecipients"].is<JsonArray>()) contactsDoc["emailAlertRecipients"].to<JsonArray>();
@@ -20528,9 +20894,13 @@ static void handleViewerContacts(JsonDocument &doc, double epoch) {
   }
 
   // Full-subset replace: drop all existing viewer-category contacts, then adopt the list
-  // from this note. Admin (non-viewer) contacts are untouched.
+  // from this note. Admin (non-viewer) contacts are untouched. The dropped ones are looked at
+  // again below, for what the server knows of a contact that stays.
+  JsonDocument formerDoc;
+  JsonArray former = formerDoc.to<JsonArray>();
   for (size_t i = contacts.size(); i > 0; --i) {
     if (strcmp(contacts[i - 1]["cat"] | "", "viewer") == 0) {
+      former.add(contacts[i - 1]);  // a copy
       contacts.remove(i - 1);
     }
   }
@@ -20539,22 +20909,28 @@ static void handleViewerContacts(JsonDocument &doc, double epoch) {
   double now = (epoch > 0.0) ? epoch : currentEpoch();
   for (JsonVariant v : incoming) {
     if (added >= 20) break;  // hard cap on viewer contacts
-    const char *name = v["name"] | "";
-    const char *phone = v["phone"] | "";
-    const char *email = v["email"] | "";
+    const char *id = v["id"] | "";
+    const JsonObjectConst was = contactById(former, id);
+    const char *name = viewerTextOrStored(v["name"] | "", was["name"] | "", 31);
+    const char *phone = viewerTextOrStored(v["phone"] | "", was["phone"] | "", 19);
+    const char *email = viewerTextOrStored(v["email"] | "", was["email"] | "", 47);
     if (name[0] == '\0' || (phone[0] == '\0' && email[0] == '\0')) continue;
     JsonObject c = contacts.add<JsonObject>();
-    const char *id = v["id"] | "";
+    if (!was.isNull()) {
+      c.set(was);  // also what the viewer does not know, the choice of alarms above all
+      c.remove("phone");
+      c.remove("email");
+    }
     if (id[0] != '\0') {
-      c["id"] = v["id"];  // cross-document assignment deep-copies
+      c["id"] = id;  // a const char * is copied into the document
     } else {
       char idBuf[28];
       snprintf(idBuf, sizeof(idBuf), "vc_%lu_%u", (unsigned long)now, added);
       c["id"] = idBuf;  // char[] assignment copies into the document
     }
-    c["name"] = v["name"];
-    if (phone[0] != '\0') c["phone"] = v["phone"];
-    if (email[0] != '\0') c["email"] = v["email"];
+    c["name"] = name;
+    if (phone[0] != '\0') c["phone"] = phone;
+    if (email[0] != '\0') c["email"] = email;
     c["cat"] = "viewer";
     added++;
   }
@@ -20577,13 +20953,15 @@ static void handleViewerContacts(JsonDocument &doc, double epoch) {
   }
   (void)dailyRecipients;
 
-  // Auto-enroll every viewer contact with a phone number as an SMS alert recipient —
-  // that is the point of the viewer's "alarm notification contacts" page.
+  // Auto-enroll every new phone number of a viewer contact as an SMS alert recipient —
+  // that is the point of the viewer's "alarm notification contacts" page. One that the
+  // contact had before is as the admin left it.
   for (JsonVariant cv : contacts) {
     if (strcmp(cv["cat"] | "", "viewer") != 0) continue;
     const char *phone = cv["phone"] | "";
     const char *cid = cv["id"] | "";
     if (!isRealPhoneNumber(phone) || cid[0] == '\0') continue;
+    if (samePhoneNumber(contactById(former, cid)["phone"] | "", phone)) continue;
     bool present = false;
     for (JsonVariant r : smsRecipients) {
       if (strcmp(r | "", cid) == 0) { present = true; break; }
@@ -20593,13 +20971,14 @@ static void handleViewerContacts(JsonDocument &doc, double epoch) {
     }
   }
 
-  // Symmetric email enrollment (07082026): viewer contacts with an email address are
+  // Symmetric email enrollment (07082026): a new email address of a viewer contact is
   // auto-enrolled in the email alert channel as well.
   for (JsonVariant cv : contacts) {
     if (strcmp(cv["cat"] | "", "viewer") != 0) continue;
     const char *email = cv["email"] | "";
     const char *cid = cv["id"] | "";
     if (!isRealEmailAddress(email) || cid[0] == '\0') continue;
+    if (strcasecmp(contactById(former, cid)["email"] | "", email) == 0) continue;
     bool present = false;
     for (JsonVariant r : emailRecipients) {
       if (strcmp(r | "", cid) == 0) { present = true; break; }
@@ -20609,10 +20988,27 @@ static void handleViewerContacts(JsonDocument &doc, double epoch) {
     }
   }
 
-  bool saved = saveContactsConfig(contactsDoc);
+  // Memory ran out on the way: a former contact that was not copied has counted as a new one,
+  // without the alarms and the switches that were set for it here, or a part of the new list is
+  // missing, and nothing of this is saved. Or there was none for the text of the contacts, and
+  // nothing was kept. The list waits, and is tried again. Contacts that are too large for their
+  // file, or whose file takes no save until a restart, would not be kept a minute later either:
+  // that list is given up, and the viewer is told what stands.
+  // (Whether contactsDoc is whole is what storeContactsConfig() asks first.)
+  const uint8_t kept = formerDoc.overflowed() ? CONTACTS_NOT_KEPT : storeContactsConfig(contactsDoc);
+  if (kept == CONTACTS_NOT_KEPT && !gStoreMoveFailed[STORE_CONTACTS] &&
+      storeFits(STORE_CONTACTS, measureJson(contactsDoc))) {
+    formerDoc.clear();
+    contactsDoc.clear();  // room for the list
+    holdViewerContacts(doc, epoch, "memory ran out");
+    return;
+  }
+  gHeldViewerContacts = String();  // it was this list, or an older one
+  const bool saved = (kept == CONTACTS_WRITTEN);
 
-  // v2.2.3: welcome-text any newly auto-enrolled viewer phone (skip opted-out numbers).
-  {
+  // v2.2.3: welcome-text any newly auto-enrolled viewer phone (skip opted-out numbers), once the
+  // list that enrolls it is kept.
+  if (kept != CONTACTS_NOT_KEPT) {
     const char *newPhones[24];
     uint8_t newCount = collectEnrolledPhones(contactsDoc, newPhones, 24);
     uint8_t welcomed = 0;
@@ -20638,7 +21034,11 @@ static void handleViewerContacts(JsonDocument &doc, double epoch) {
   Serial.print(F(": "));
   Serial.print(added);
   Serial.println(saved ? F(" contact(s), saved") : F(" contact(s), SAVE FAILED"));
-  addServerSerialLog("Viewer contacts updated", "info", "viewer");
+  if (kept == CONTACTS_NOT_KEPT) {
+    addServerSerialLog("Viewer contacts not updated: the list could not be kept", "error", "viewer");
+  } else {
+    addServerSerialLog("Viewer contacts updated", "info", "viewer");
+  }
   logTransmission(viewerUid, "", "viewer_contacts", saved ? "applied" : "error",
                   saved ? "Viewer contact list applied" : "Contacts save failed");
 
@@ -20717,6 +21117,14 @@ static void getConfiguredSensorDisplay(const char *clientUid, uint8_t sensorInde
   }
 }
 
+// Whether the client has answered for the config that this server holds for it now. An ACK counts
+// only when it names this config's version (handleConfigAck()) and then ends the tries, and a new
+// config starts with no answer (dispatchClientConfig()). The ACK's time cannot tell: the answer to
+// the first try can come after the second one, and is older than it.
+static bool clientConfigAnswered(const ClientConfigSnapshot &snap) {
+  return !snap.pendingDispatch && snap.dispatchAttempts == 0 && snap.lastAckStatus[0] != '\0';
+}
+
 // GET /api/client?uid=dev:xxx  → return cached config for a single client
 static void handleClientConfigGet(EthernetClient &client, const String &query) {
   String uid = getQueryParam(query, "uid");
@@ -20735,22 +21143,22 @@ static void handleClientConfigGet(EthernetClient &client, const String &query) {
   // truncating nested fields (e.g. monitorType inside sensors array).
   // BugFix v1.6.2 (M-11): Include dispatch/ACK metadata so the Config Generator
   // can display delivery status without checking serial logs.
+  JsonDocument dispatch;
+  dispatch["pending"] = snap->pendingDispatch;
+  dispatch["attempts"] = snap->dispatchAttempts;
+  dispatch["lastDispatchEpoch"] = (uint32_t)snap->lastDispatchEpoch;
+  dispatch["lastAckEpoch"] = (uint32_t)snap->lastAckEpoch;
+  dispatch["lastAckStatus"] = (const char *)snap->lastAckStatus;  // the client's own word
+  dispatch["answered"] = clientConfigAnswered(*snap);
+  dispatch["configVersion"] = (const char *)snap->configVersion;
+  String dispatchText;
+  serializeJson(dispatch, dispatchText);
+
   String response = F("{\"config\":");
   response += snap->payload;
-  response += F(",\"dispatch\":{");
-  response += F("\"pending\":");
-  response += snap->pendingDispatch ? F("true") : F("false");
-  response += F(",\"attempts\":");
-  response += String(snap->dispatchAttempts);
-  response += F(",\"lastDispatchEpoch\":");
-  response += String(snap->lastDispatchEpoch, 0);
-  response += F(",\"lastAckEpoch\":");
-  response += String(snap->lastAckEpoch, 0);
-  response += F(",\"lastAckStatus\":\"");
-  response += snap->lastAckStatus;
-  response += F("\",\"configVersion\":\"");
-  response += snap->configVersion;
-  response += F("\"}}");
+  response += F(",\"dispatch\":");
+  response += dispatchText;
+  response += '}';
   respondJson(client, response);
 }
 
@@ -20772,70 +21180,51 @@ static float getPresetSpecificGravityServer(const char *fluidName) {
   return 1.0f;
 }
 
-// After learnedSlope is computed, back out an implied fluid SG from the difference
-// between the learned mA->inches slope and the theoretical water slope predicted by
-// the sensor's configured pressure range. Stores 0.0f if not derivable (e.g., sensor
-// is ultrasonic, gas, missing config, or non-pressure unit).
-//
-//   theoretical_water_slope = (rangeMax - rangeMin) * pressureFactor / 16   [inches per mA, water]
-//   impliedSG               = theoretical_water_slope / learnedSlope
-//
-// A diesel tank should yield impliedSG ~ 0.85; brine ~ 1.20; etc. Drift from the
-// admin's selected fluid preset by > 0.05 likely indicates wrong fluid label, sensor
-// drift, or contamination.
-static void computeImpliedSpecificGravity(SensorCalibration *cal) {
-  if (!cal) return;
-  cal->impliedSpecificGravity = 0.0f;
-  cal->specificGravityDriftFromPreset = 0.0f;
-
-  if (cal->learnedSlope <= 0.0f) return;
-  if (strcmp(cal->sensorType, "pressure") != 0) return;
-
-  ClientConfigSnapshot *snap = findClientConfigSnapshot(cal->clientUid);
-  if (!snap || strlen(snap->payload) == 0) return;
+// What the sensor's configuration alone gives for 1 mA more, in the unit of its reading: the slope
+// that a learned line is held against on the Calibration page. 0 when the server does not have
+// the configuration. `specificGravity` gets the one that the fluid is set to, or 0 where it has no
+// part (a gas or an ultrasonic sensor).
+static float configuredSlope(const char *clientUid, uint8_t sensorIndex, float &specificGravity) {
+  specificGravity = 0.0f;
+  ClientConfigSnapshot *snap = findClientConfigSnapshot(clientUid);
+  if (!snap || strlen(snap->payload) == 0) return 0.0f;
 
   JsonDocument doc;
-  if (deserializeJson(doc, snap->payload)) return;
-  JsonArray sensors = doc["sensors"];
-  if (!sensors) return;
+  if (deserializeJson(doc, snap->payload)) return 0.0f;
 
-  for (JsonVariant t : sensors) {
-    uint8_t tn = t["number"] | 0;
-    if (tn != cal->sensorIndex) continue;
+  for (JsonObjectConst t : doc["sensors"].as<JsonArrayConst>()) {
+    if ((t["number"] | 0) != sensorIndex) continue;
 
-    const char *monitorType = t["monitorType"] | "tank";
-    if (strcmp(monitorType, "gas") == 0) return;  // SG is meaningless for gas
-
-    float rangeMin = t["sensorRangeMin"] | 0.0f;
-    float rangeMax = t["sensorRangeMax"] | 0.0f;
-    if (rangeMax <= rangeMin) return;
-
+    // As convertMaToLevelWithTemp() takes them
+    const float slope = ((t["sensorRangeMax"] | 5.0f) - (t["sensorRangeMin"] | 0.0f)) / 16.0f;
     const char *rangeUnit = t["sensorRangeUnit"] | "PSI";
-    float pressureFactor = 27.68f;
-    if      (strcmp(rangeUnit, "bar") == 0)   pressureFactor = 401.46f;
-    else if (strcmp(rangeUnit, "kPa") == 0)   pressureFactor = 4.0146f;
-    else if (strcmp(rangeUnit, "mbar") == 0)  pressureFactor = 0.40146f;
-    else if (strcmp(rangeUnit, "inH2O") == 0) pressureFactor = 1.0f;
-
-    float theoreticalWaterSlope = (rangeMax - rangeMin) * pressureFactor / 16.0f;  // inches/mA assuming water
-    float impliedSg = theoreticalWaterSlope / cal->learnedSlope;
-    if (impliedSg < 0.3f || impliedSg > 2.0f) return;  // implausible -- bad cal data
-    cal->impliedSpecificGravity = impliedSg;
-
-    // Compare to the admin-selected fluid preset (or override) for drift warning.
-    float presetSg = t["fluidSpecificGravity"] | 0.0f;
-    if (presetSg < 0.3f || presetSg > 2.0f) {
-      const char *fluidTypeName = t["fluidType"] | "water";
-      presetSg = getPresetSpecificGravityServer(fluidTypeName);
+    if (strcmp(t["currentLoopType"] | "pressure", "ultrasonic") == 0) {
+      return -slope * getDistanceConversionFactorByName(rangeUnit);
     }
-    cal->specificGravityDriftFromPreset = fabs(impliedSg - presetSg);
-    return;
+    if (strcmp(t["monitorType"] | "tank", "gas") == 0) {
+      return slope;
+    }
+    float fluidSg = t["fluidSpecificGravity"] | 0.0f;
+    if (fluidSg < 0.3f || fluidSg > 2.0f) {
+      fluidSg = getPresetSpecificGravityServer(t["fluidType"] | "water");
+    }
+    specificGravity = fluidSg;
+    return slope * getPressureConversionFactorByName(rangeUnit) / fluidSg;
   }
+  return 0.0f;
 }
 
-// Convert raw 4-20mA reading to level with optional temperature compensation
+// Whether a loop current is a reading, by the client's limits: it sends 3.6 to 21 mA as a good one,
+// as a sensor may go a little past either end of its 4-20 mA.
+static bool loopCurrentIsReading(float mA) {
+  return mA >= CURRENT_LOOP_FAULT_MA && mA <= CURRENT_LOOP_OVER_RANGE_MA;
+}
+
+// Convert raw 4-20mA reading to level with optional temperature compensation.
+// The client works the same figure out for its alarms (loopCurrentToReading()): a change here
+// belongs there too. tests/host/loop_levels holds the two together.
 static float convertMaToLevelWithTemp(const char *clientUid, uint8_t sensorIndex, float mA, float currentTempF) {
-  if (mA < 4.0f || mA > 20.0f) {
+  if (!loopCurrentIsReading(mA)) {
     return 0.0f;  // Invalid mA reading
   }
   
@@ -20857,31 +21246,29 @@ static float convertMaToLevelWithTemp(const char *clientUid, uint8_t sensorIndex
     return level;
   }
   
+  // Where the current stands between 4 and 20 mA. Past an end it counts as that end: a tank that
+  // is fuller than the sensor's range is full, not empty.
+  const float fraction = constrain((mA - 4.0f) / 16.0f, 0.0f, 1.0f);
+  // Without the sensor's configuration: 0 to 100 over the range
+  const float withoutConfig = fraction * 100.0f;
+
   // No calibration available - use theoretical calculation from config
   ClientConfigSnapshot *snap = findClientConfigSnapshot(clientUid);
   if (!snap || strlen(snap->payload) == 0) {
-    // No config snapshot available - use simple linear 4-20mA mapping
-    // Assume 0-100 range as fallback
-    float level = ((mA - 4.0f) / 16.0f) * 100.0f;
-    if (level < 0.0f) level = 0.0f;
-    return level;
+    return withoutConfig;
   }
   
   // Parse the config snapshot to find the sensor settings
   JsonDocument doc;
   DeserializationError err = deserializeJson(doc, snap->payload);
   if (err) {
-    float level = ((mA - 4.0f) / 16.0f) * 100.0f;
-    if (level < 0.0f) level = 0.0f;
-    return level;  // Fallback
+    return withoutConfig;
   }
   
   // Find the sensor in the config
   JsonArray sensors = doc["sensors"];
   if (!sensors) {
-    float level = ((mA - 4.0f) / 16.0f) * 100.0f;
-    if (level < 0.0f) level = 0.0f;
-    return level;  // Fallback
+    return withoutConfig;
   }
   
   for (JsonVariant t : sensors) {
@@ -20901,29 +21288,15 @@ static float convertMaToLevelWithTemp(const char *clientUid, uint8_t sensorIndex
       float fluidSg = t["fluidSpecificGravity"] | 0.0f;
       if (fluidSg < 0.3f || fluidSg > 2.0f) {
         // Try to derive from preset name. If missing, default water.
-        const char *fluidTypeName = t["fluidType"] | "water";
-        if      (strcmp(fluidTypeName, "diesel") == 0)       fluidSg = 0.85f;
-        else if (strcmp(fluidTypeName, "gasoline") == 0)     fluidSg = 0.74f;
-        else if (strcmp(fluidTypeName, "heatingOil") == 0)   fluidSg = 0.85f;
-        else if (strcmp(fluidTypeName, "propane") == 0 || strcmp(fluidTypeName, "lpg") == 0) fluidSg = 0.50f;
-        else if (strcmp(fluidTypeName, "brine") == 0)        fluidSg = 1.20f;
-        else if (strcmp(fluidTypeName, "crudeOil") == 0)     fluidSg = 0.83f;
-        else if (strcmp(fluidTypeName, "usedOil") == 0)      fluidSg = 0.92f;
-        else if (strcmp(fluidTypeName, "glycol50") == 0)     fluidSg = 1.07f;
-        else if (strcmp(fluidTypeName, "def") == 0 || strcmp(fluidTypeName, "adblue") == 0) fluidSg = 1.09f;
-        else if (strcmp(fluidTypeName, "ethanol") == 0)      fluidSg = 0.79f;
-        else                                                  fluidSg = 1.00f;
+        fluidSg = getPresetSpecificGravityServer(t["fluidType"] | "water");
       }
-
-      // Calculate the fraction within 4-20mA range
-      float fraction = (mA - 4.0f) / 16.0f;
 
       float sensorValue;
       if (strcmp(currentLoopType, "ultrasonic") == 0) {
         // Ultrasonic: 4mA = full (rangeMin distance), 20mA = empty (rangeMax distance)
-        // Level = mountHeight - distance
+        // Level = mountHeight - distance, both in inches: the range is in the sensor's own unit
         float distance = rangeMin + fraction * (rangeMax - rangeMin);
-        sensorValue = mountHeight - distance;
+        sensorValue = mountHeight - distance * getDistanceConversionFactorByName(rangeUnit);
         if (sensorValue < 0.0f) sensorValue = 0.0f;
       } else if (strcmp(monitorType, "gas") == 0) {
         // Gas pressure monitor: report raw pressure in its native unit (PSI/bar/...).
@@ -20934,22 +21307,15 @@ static float convertMaToLevelWithTemp(const char *clientUid, uint8_t sensorIndex
         // Pressure sensor on a liquid tank: convert PSI (or other pressure unit) to
         // inches of fluid, dividing by SG so non-water fluids size correctly.
         float pressure = rangeMin + fraction * (rangeMax - rangeMin);
-        float pressureFactor = 27.68f; // PSI -> inches of water
-        if      (strcmp(rangeUnit, "bar") == 0)   pressureFactor = 401.46f;
-        else if (strcmp(rangeUnit, "kPa") == 0)   pressureFactor = 4.0146f;
-        else if (strcmp(rangeUnit, "mbar") == 0)  pressureFactor = 0.40146f;
-        else if (strcmp(rangeUnit, "inH2O") == 0) pressureFactor = 1.0f;
-        sensorValue = (pressure * pressureFactor) / fluidSg + mountHeight;
+        sensorValue = (pressure * getPressureConversionFactorByName(rangeUnit)) / fluidSg + mountHeight;
         if (sensorValue < 0.0f) sensorValue = 0.0f;
       }
       return sensorValue;
     }
   }
   
-  // Sensor not found in config - use fallback
-  float level = ((mA - 4.0f) / 16.0f) * 100.0f;
-  if (level < 0.0f) level = 0.0f;
-  return level;
+  // Sensor not found in config
+  return withoutConfig;
 }
 
 // Convert raw voltage reading to level/value using sensor config from client config snapshot
@@ -20973,7 +21339,7 @@ static float resolveLevel(const char *clientUid, uint8_t sensorIndex,
   float mA = src["ma"] | (src["sensorMa"] | 0.0f);
   uint32_t clientCv = src["cv"] | (uint32_t)0;
 
-  if (isCurrentLoop && mA >= 4.0f) {
+  if (isCurrentLoop && loopCurrentIsReading(mA)) {
     SensorCalibration *cal = findSensorCalibration(clientUid, sensorIndex);
     if (cal && cal->hasLearnedCalibration) {
       uint32_t serverCv = (uint32_t)cal->lastCalibrationEpoch;
@@ -21024,7 +21390,13 @@ static float resolveLevel(const char *clientUid, uint8_t sensorIndex,
 static void saveSensorRegistry() {
 #ifdef FILESYSTEM_AVAILABLE
   #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
-    if (!mbedFS || gSensorRecordCount == 0) {
+    if (!mbedFS) {
+      return;
+    }
+    // Without a record there is something to save only when the file is the one that memory was
+    // read from, or the last save: its records have been removed since. Left in the file they came
+    // back at the next start.
+    if (gSensorRecordCount == 0 && gStored[STORE_REGISTRY] != TANKALARM_STORED_READ) {
       return;
     }
     
@@ -21096,26 +21468,14 @@ static void saveSensorRegistry() {
 #endif
 }
 
-static void loadSensorRegistry() {
+// The records of a registry file, in place of those that memory has: at the start, and when a
+// restore brings the file (restoreSensorRegistry()).
+static void fillSensorRegistry(JsonArray arr) {
 #ifdef FILESYSTEM_AVAILABLE
   #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
-    if (!mbedFS) return;
-    
-    // The registry, or its .tmp when only that is there. A registry that is there and does
-    // not read is tried again here. What stays unread is not written over: the first save
-    // moves it aside (storeMaySave()), and the clients' reports fill a new one.
-    JsonDocument doc;
-    if (!loadStoreJson(STORE_REGISTRY, doc, TANKALARM_STORED_LOAD_ATTEMPTS, true)) {
-      if (gStored[STORE_REGISTRY] == TANKALARM_STORED_NONE) {
-        Serial.println(F("No sensor registry file found - starting fresh"));
-      }
-      return;
-    }
-    
     gSensorRecordCount = 0;
     initSensorHashTable();
     
-    JsonArray arr = doc.as<JsonArray>();
     uint8_t dupsMerged = 0;
     for (JsonObject obj : arr) {
       if (gSensorRecordCount >= MAX_SENSOR_RECORDS) break;
@@ -21207,6 +21567,26 @@ static void loadSensorRegistry() {
 #endif
 }
 
+static void loadSensorRegistry() {
+#ifdef FILESYSTEM_AVAILABLE
+  #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
+    if (!mbedFS) return;
+    
+    // The registry, or its .tmp when only that is there. A registry that is there and does
+    // not read is tried again here. What stays unread is not written over: the first save
+    // moves it aside (storeMaySave()), and the clients' reports fill a new one.
+    JsonDocument doc;
+    if (!loadStoreJson(STORE_REGISTRY, doc, TANKALARM_STORED_LOAD_ATTEMPTS, true)) {
+      if (gStored[STORE_REGISTRY] == TANKALARM_STORED_NONE) {
+        Serial.println(F("No sensor registry file found - starting fresh"));
+      }
+      return;
+    }
+    fillSensorRegistry(doc.as<JsonArray>());
+  #endif
+#endif
+}
+
 // ============================================================================
 // Client Metadata Persistence (LittleFS JSON)
 // ============================================================================
@@ -21214,7 +21594,11 @@ static void loadSensorRegistry() {
 static void saveClientMetadataCache() {
 #ifdef FILESYSTEM_AVAILABLE
   #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
-    if (!mbedFS || gClientMetadataCount == 0) {
+    if (!mbedFS) {
+      return;
+    }
+    // As for the registry: no entry is left, and those that the file has were removed.
+    if (gClientMetadataCount == 0 && gStored[STORE_METADATA] != TANKALARM_STORED_READ) {
       return;
     }
     
@@ -21230,7 +21614,7 @@ static void saveClientMetadataCache() {
       obj["c"] = meta.clientUid;
       if (meta.vinVoltage > 0.0f) {
         obj["v"] = meta.vinVoltage;
-        obj["ve"] = meta.vinVoltageEpoch;
+        obj["ve"] = (uint32_t)meta.vinVoltageEpoch;  // integer epoch (see "u")
       }
       if (meta.latitude != 0.0f || meta.longitude != 0.0f) {
         obj["lat"] = meta.latitude;
@@ -21260,7 +21644,7 @@ static void saveClientMetadataCache() {
         obj["sp"] = meta.signalRsrp;
         obj["sq"] = meta.signalRsrq;
         if (meta.signalRat[0] != '\0') obj["sn"] = meta.signalRat;
-        obj["se"] = meta.signalEpoch;
+        obj["se"] = (uint32_t)meta.signalEpoch;  // integer epoch (see "u")
       }
       if (meta.lastSystemAlarmType[0] != '\0') {
         obj["sa"] = meta.lastSystemAlarmType;
@@ -21300,24 +21684,13 @@ static void saveClientMetadataCache() {
 #endif
 }
 
-static void loadClientMetadataCache() {
+// The entries of a client metadata file, in place of those that memory has: at the start, and when
+// a restore brings the file (restoreClientMetadata()).
+static void fillClientMetadata(JsonArray arr) {
 #ifdef FILESYSTEM_AVAILABLE
   #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
-    if (!mbedFS) return;
-    
-    // The cache, or its .tmp when only that is there. As for the registry: tried again while
-    // it is there and does not read, and what stays unread is moved aside by the first save.
-    JsonDocument doc;
-    if (!loadStoreJson(STORE_METADATA, doc, TANKALARM_STORED_LOAD_ATTEMPTS, true)) {
-      if (gStored[STORE_METADATA] == TANKALARM_STORED_NONE) {
-        Serial.println(F("No client metadata cache found - starting fresh"));
-      }
-      return;
-    }
-    
     gClientMetadataCount = 0;
     
-    JsonArray arr = doc.as<JsonArray>();
     for (JsonObject obj : arr) {
       if (gClientMetadataCount >= MAX_CLIENT_METADATA) break;
       
@@ -21356,6 +21729,25 @@ static void loadClientMetadataCache() {
     Serial.print(F("Client metadata loaded: "));
     Serial.print(gClientMetadataCount);
     Serial.println(F(" entries"));
+  #endif
+#endif
+}
+
+static void loadClientMetadataCache() {
+#ifdef FILESYSTEM_AVAILABLE
+  #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
+    if (!mbedFS) return;
+    
+    // The cache, or its .tmp when only that is there. As for the registry: tried again while
+    // it is there and does not read, and what stays unread is moved aside by the first save.
+    JsonDocument doc;
+    if (!loadStoreJson(STORE_METADATA, doc, TANKALARM_STORED_LOAD_ATTEMPTS, true)) {
+      if (gStored[STORE_METADATA] == TANKALARM_STORED_NONE) {
+        Serial.println(F("No client metadata cache found - starting fresh"));
+      }
+      return;
+    }
+    fillClientMetadata(doc.as<JsonArray>());
   #endif
 #endif
 }
@@ -21449,7 +21841,8 @@ static void checkStaleClients() {
 
     // --- Phase 1: Analyze per-sensor freshness for this client ---
     double latestUpdate = 0.0;
-    const char *siteName = "";
+    // A copy: the pruning below moves the records, and the text would be another site's then
+    char siteName[sizeof(gSensorRecords[0].site)] = "";
     uint8_t totalSensors = 0;
     uint8_t staleSensors = 0;  // Stale beyond ORPHAN threshold (72h)
 
@@ -21458,7 +21851,7 @@ static void checkStaleClients() {
         totalSensors++;
         if (gSensorRecords[t].lastUpdateEpoch > latestUpdate) {
           latestUpdate = gSensorRecords[t].lastUpdateEpoch;
-          siteName = gSensorRecords[t].site;
+          strlcpy(siteName, gSensorRecords[t].site, sizeof(siteName));
         }
         double age = (gSensorRecords[t].lastUpdateEpoch > 0.0)
                          ? (now - gSensorRecords[t].lastUpdateEpoch)
@@ -21706,6 +22099,15 @@ static void handleConfigAck(JsonDocument &doc, double epoch) {
   // The config version matches: clear pending flag
   snap->pendingDispatch = false;
   snap->dispatchAttempts = 0;  // Reset retry counter on successful delivery
+
+  // On the Transmission Log, after the entry of its dispatch ("outbox"): the client has applied
+  // the config, or it could not, with what it says of it.
+  {
+    const bool applied = strcmp(status, "applied") == 0;
+    const char *message = doc["message"] | "";
+    logTransmission(clientUid, snap->site, "config", applied ? "applied" : "failed",
+                    message[0] != '\0' ? message : (applied ? "Client applied the config" : status));
+  }
   
   Serial.print(F("Config ACK received from "));
   Serial.print(clientUid);
@@ -21790,12 +22192,25 @@ static bool appendArchiveManifestEntry(const char *clientUid, const char *site, 
 // has at least one sensor record. The archive filename includes the site name
 // and date range (first seen → last update) so archived entries are uniquely
 // identifiable even if a new client with the same name is created later.
-// File path: {ftpPath}/archived_clients/{Site}_{YYYYMM}-{YYYYMM}_{uid_suffix}.json
-// Returns true when the archive is on FTP and listed in the manifest. Removal
-// does not depend on it (a client can be removed with FTP off or failing).
+// File path: {ftpPath}/{serverUid}/archived_clients/{Site}_{YYYYMM}-{YYYYMM}_{uid_suffix}.json,
+// in the folder of the server's backups (buildRemoteBaseDir()). Firmware up to v2.3.1 wrote the
+// server's UID with its ':', which a Windows FTP server refuses; the manifest has the whole path of
+// each archive, so those that were stored that way still open.
+// Returns false when an archive that is due did not get to the FTP server and into the manifest: the
+// client's history goes with the client then. True when it did, and when none is due (above).
+// Removal does not depend on it (a client can be removed with FTP off or failing).
 
 static bool archiveClientToFtp(const char *clientUid) {
-  if (!gConfig.ftpEnabled) return false;
+  if (!gConfig.ftpEnabled) return true;
+
+  // One that fails is told on the Serial Monitor page too.
+  auto failed = [clientUid](const char *why) {
+    char note[160];
+    snprintf(note, sizeof(note), "Archive of client %s failed: %s", clientUid, why);
+    Serial.println(note);
+    addServerSerialLog(note, "error", "archive");
+    return false;
+  };
 
   // Gather all sensor records for this client
   double earliestSeen = 1e18;
@@ -21814,14 +22229,14 @@ static bool archiveClientToFtp(const char *clientUid) {
       latestUpdate = gSensorRecords[i].lastUpdateEpoch;
     }
   }
-  if (sensorCount == 0 || latestUpdate <= 0.0) return false;
+  if (sensorCount == 0 || latestUpdate <= 0.0) return true;
 
   // Only archive clients active for at least MIN_ARCHIVE_AGE_SECONDS
   double clientAge = latestUpdate - earliestSeen;
   if (clientAge < (double)MIN_ARCHIVE_AGE_SECONDS) {
     Serial.print(F("Skipping FTP archive (too new): "));
     Serial.println(clientUid);
-    return false;
+    return true;
   }
 
   // Build date strings for filename (YYYYMM format)
@@ -21829,10 +22244,8 @@ static bool archiveClientToFtp(const char *clientUid) {
   {
     time_t startT = (time_t)earliestSeen;
     time_t endT = (time_t)latestUpdate;
-    struct tm *tmStart = gmtime(&startT);
-    snprintf(startYM, sizeof(startYM), "%04d%02d", tmStart->tm_year + 1900, tmStart->tm_mon + 1);
-    struct tm *tmEnd = gmtime(&endT);
-    snprintf(endYM, sizeof(endYM), "%04d%02d", tmEnd->tm_year + 1900, tmEnd->tm_mon + 1);
+    strftime(startYM, sizeof(startYM), "%Y%m", gmtime(&startT));
+    strftime(endYM, sizeof(endYM), "%Y%m", gmtime(&endT));
   }
 
   // Extract short UID suffix for filename (last 8 chars of clientUid)
@@ -21850,7 +22263,7 @@ static bool archiveClientToFtp(const char *clientUid) {
     JsonDocument doc;
     doc["clientUid"] = clientUid;
     doc["site"] = siteName;
-    doc["archiveEpoch"] = currentEpoch();
+    doc["archiveEpoch"] = (uint32_t)currentEpoch();
 
     // Human-readable date range label: "Site (Mar 2025 - Mar 2026)"
     {
@@ -21865,8 +22278,8 @@ static bool archiveClientToFtp(const char *clientUid) {
                siteName, monthNames[sm], sy, monthNames[em], ey);
       doc["displayLabel"] = rangeLabel;
     }
-    doc["firstSeenEpoch"] = earliestSeen;
-    doc["lastUpdateEpoch"] = latestUpdate;
+    doc["firstSeenEpoch"] = (uint32_t)earliestSeen;
+    doc["lastUpdateEpoch"] = (uint32_t)latestUpdate;
 
     // Archive all sensor records
     JsonArray sensorsArr = doc["sensors"].to<JsonArray>();
@@ -21888,9 +22301,9 @@ static bool archiveClientToFtp(const char *clientUid) {
       // serialization time.
       if (rec.sensorMa > 0.0f) obj["lastSensorMa"] = roundTo(rec.sensorMa, 2);
       if (rec.sensorVoltage > 0.0f) obj["lastSensorVoltage"] = roundTo(rec.sensorVoltage, 3);
-      obj["lastUpdateEpoch"] = rec.lastUpdateEpoch;
+      obj["lastUpdateEpoch"] = (uint32_t)rec.lastUpdateEpoch;
       double fs = rec.firstSeenEpoch > 0.0 ? rec.firstSeenEpoch : rec.lastUpdateEpoch;
-      obj["firstSeenEpoch"] = fs;
+      obj["firstSeenEpoch"] = (uint32_t)fs;
     }
 
     // Archive hot-tier history snapshots for this client
@@ -21925,9 +22338,13 @@ static bool archiveClientToFtp(const char *clientUid) {
       if (meta->signalBars >= 0) metaObj["signalBars"] = meta->signalBars;
     }
 
-    // Serialize to string
+    // Serialize to string. As for the month's archive: a text that is not whole is not stored, it
+    // could not be read back.
     String jsonOut;
     serializeJson(doc, jsonOut);
+    if (doc.overflowed() || jsonOut.length() == 0 || jsonOut.length() != measureJson(doc)) {
+      return failed("no memory for its whole text");
+    }
 
     // Build sanitized site name for filename (replace spaces/special chars)
     char safeSite[24];
@@ -21947,10 +22364,13 @@ static bool archiveClientToFtp(const char *clientUid) {
     }
 
     // Upload to FTP: {ftpPath}/{serverUid}/archived_clients/{safeSite}_{startYM}-{endYM}_{uidSuffix}.json
-    const char *base = (strlen(gConfig.ftpPath) > 0) ? gConfig.ftpPath : FTP_PATH_DEFAULT;
-    const char *uid = (strlen(gServerUid) > 0) ? gServerUid : "server";
-    snprintf(remotePath, sizeof(remotePath), "%s/%s/archived_clients/%s_%s-%s_%s.json",
-             base, uid, safeSite, startYM, endYM, uidSuffix);
+    {
+      char safeSuffix[16];
+      ftpSafeUid(uidSuffix, safeSuffix, sizeof(safeSuffix));
+      char fileName[96];
+      snprintf(fileName, sizeof(fileName), "archived_clients/%s_%s-%s_%s.json", safeSite, startYM, endYM, safeSuffix);
+      buildRemotePath(remotePath, sizeof(remotePath), fileName);
+    }
 
     FtpJobScope job;
     const bool useFtps = gConfig.ftpsEnabled;
@@ -21959,9 +22379,7 @@ static bool archiveClientToFtp(const char *clientUid) {
     bool connected = useFtps ? ftpsConnectAndLogin(err, sizeof(err))
                              : ftpConnectAndLogin(session, err, sizeof(err));
     if (!connected) {
-      Serial.print(F("FTP archive client failed (login): "));
-      Serial.println(err);
-      return false;
+      return failed(err);
     }
 
     // Ensure {ftpPath}/{uid}/archived_clients/ exists, level by level (ftpMakeDirs()). The
@@ -21970,7 +22388,7 @@ static bool archiveClientToFtp(const char *clientUid) {
     // non-fatal).
     {
       char archDir[224];
-      snprintf(archDir, sizeof(archDir), "%s/%s/archived_clients", base, uid);
+      buildRemotePath(archDir, sizeof(archDir), "archived_clients");
       char mkdErr[128];
       mkdErr[0] = '\0';
       if (!ftpMakeDirs(session, useFtps, archDir, mkdErr, sizeof(mkdErr))) {
@@ -21991,14 +22409,13 @@ static bool archiveClientToFtp(const char *clientUid) {
     }
 
     if (ok) {
-      char detail[128];
+      char detail[320];
       snprintf(detail, sizeof(detail), "Archived client %s to FTP: %s", clientUid, remotePath);
       Serial.println(detail);
       addServerSerialLog(detail, "info", "archive");
       logTransmission(clientUid, siteName, "archive", "sent", detail);
     } else {
-      Serial.print(F("FTP archive client failed (store): "));
-      Serial.println(err);
+      failed(err);
     }
   }
 
@@ -22121,7 +22538,7 @@ static void handleClientDeleteRequest(EthernetClient &client, const String &body
     return;
   }
   
-  archiveClientToFtp(clientUid);  // Archive to FTP before removal (if eligible)
+  const bool archived = archiveClientToFtp(clientUid);  // Archive to FTP before removal (if eligible)
   bool removedAny = removeClientData(clientUid);
 
   if (removedAny) {
@@ -22131,13 +22548,14 @@ static void handleClientDeleteRequest(EthernetClient &client, const String &body
     Serial.print(F("Client removed: "));
     Serial.println(clientUid);
     
-    // Force immediate persistence save
+    // Force immediate persistence save. One that fails leaves its flag up (a save that works
+    // lowers it: flashNoteRamImageSaved()), and loop() saves again.
     saveSensorRegistry();
     saveClientMetadataCache();
-    gSensorRegistryDirty = false;
-    gClientMetadataDirty = false;
     
-    respondStatus(client, 200, F("Client removed"));
+    // (The pages show this text, and in red when there is more to say than the first two words.)
+    respondStatus(client, 200, archived ? F("Client removed")
+                                        : F("Client removed. Its history was not archived to the FTP server: the Serial Monitor page says why"));
   } else {
     respondStatus(client, 404, F("Client not found"));
   }
@@ -22507,9 +22925,11 @@ static void saveClientConfigSnapshots() {
 #endif
 }
 
-static bool cacheClientConfigFromBuffer(const char *clientUid, const char *buffer) {
+// Ok once the snapshot holds the config (in RAM: see dispatchClientConfig()), PayloadTooLarge or
+// OutOfMemory when it does not.
+static ConfigDispatchStatus cacheClientConfigFromBuffer(const char *clientUid, const char *buffer) {
   if (!clientUid || !buffer) {
-    return false;
+    return ConfigDispatchStatus::PayloadTooLarge;
   }
 
   // Validate buffer length before processing
@@ -22520,12 +22940,16 @@ static bool cacheClientConfigFromBuffer(const char *clientUid, const char *buffe
     Serial.print(F(" bytes (max "));
     Serial.print(sizeof(((ClientConfigSnapshot*)0)->payload) - 1);
     Serial.println(F(")"));
-    return false;
+    return ConfigDispatchStatus::PayloadTooLarge;
   }
 
   JsonDocument doc;
-  if (deserializeJson(doc, buffer) != DeserializationError::Ok) {
-    return false;
+  const DeserializationError parsed = deserializeJson(doc, buffer);
+  if (parsed == DeserializationError::NoMemory) {
+    return ConfigDispatchStatus::OutOfMemory;  // not a config too large: one the server could not read now
+  }
+  if (parsed != DeserializationError::Ok) {
+    return ConfigDispatchStatus::PayloadTooLarge;
   }
 
   ClientConfigSnapshot *snapshot = findClientConfigSnapshot(clientUid);
@@ -22574,7 +22998,7 @@ static bool cacheClientConfigFromBuffer(const char *clientUid, const char *buffe
   // The settings that the client's panel estimate depends on (entered watts and Voc, the count,
   // the nominal voltage): at once, so that an entered figure hides its estimate.
   notePanelEstimateConfig(clientUid, doc.as<JsonVariantConst>());
-  return true;
+  return ConfigDispatchStatus::Ok;
 }
 
 // ============================================================================
@@ -22743,7 +23167,7 @@ static void sendHistoryJson(EthernetClient &client, const String &query) {
     AlarmLogEntry &entry = alarmLog[idx];
     
     JsonObject alarmObj = alarmsArray.add<JsonObject>();
-    alarmObj["timestamp"] = entry.timestamp;
+    alarmObj["timestamp"] = (uint32_t)entry.timestamp;
     alarmObj["site"] = strlen(entry.siteName) > 0 ? (const char*)entry.siteName : "Unknown";
     alarmObj["clientUid"] = entry.clientUid;
     alarmObj["sensorIndex"] = entry.sensorIndex;
@@ -22751,7 +23175,7 @@ static void sendHistoryJson(EthernetClient &client, const String &query) {
     alarmObj["level"] = entry.level;
     alarmObj["cleared"] = entry.cleared;
     if (entry.cleared) {
-      alarmObj["clearedAt"] = entry.clearedTimestamp;
+      alarmObj["clearedAt"] = (uint32_t)entry.clearedTimestamp;
     }
   }
   
@@ -22760,8 +23184,8 @@ static void sendHistoryJson(EthernetClient &client, const String &query) {
   settings["hotTierDays"] = gHistorySettings.hotTierRetentionDays;
   settings["warmTierMonths"] = gHistorySettings.warmTierRetentionMonths;
   settings["ftpArchiveEnabled"] = gHistorySettings.ftpArchiveEnabled && gConfig.ftpEnabled;
-  settings["lastFtpSync"] = gHistorySettings.lastFtpSyncEpoch;
-  settings["lastPrune"] = gHistorySettings.lastPruneEpoch;
+  settings["lastFtpSync"] = (uint32_t)gHistorySettings.lastFtpSyncEpoch;
+  settings["lastPrune"] = (uint32_t)gHistorySettings.lastPruneEpoch;
   settings["totalPruned"] = gHistorySettings.totalRecordsPruned;
   
   // Data source and tier availability metadata
@@ -22778,20 +23202,10 @@ static void sendHistoryJson(EthernetClient &client, const String &query) {
   dataInfo["ftpConfigured"] = gConfig.ftpEnabled;  // #313-2b: lets the banner distinguish "FTP off" from "archive off"
   dataInfo["warmTierAvailable"] = (gHistorySettings.warmTierRetentionMonths > 0 && gWarmTierDataExists);
   dataInfo["coldTierAvailable"] = (gConfig.ftpEnabled && gHistorySettings.ftpArchiveEnabled);
-  
-  // Indicate max available range without FTP
-  int maxHotDays = gHistorySettings.hotTierRetentionDays;
-  int maxWarmDays = gHistorySettings.warmTierRetentionMonths * 30;
-  dataInfo["maxRangeWithoutFtp"] = maxHotDays + maxWarmDays;
-  dataInfo["maxRangeLabel"] = (gConfig.ftpEnabled && gHistorySettings.ftpArchiveEnabled)
-                               ? "Unlimited (FTP archive)" : "~" + String(maxHotDays + maxWarmDays) + " days";
-  
-  // If requesting more data than hot tier holds and FTP is not available,
-  // indicate limited data and suggest range reduction
-  if (maxDays > maxHotDays && !(gConfig.ftpEnabled && gHistorySettings.ftpArchiveEnabled)) {
-    dataInfo["rangeNote"] = "Requested range exceeds hot tier. Daily summaries available for " +
-                            String(gHistorySettings.warmTierRetentionMonths) + " months. Enable FTP for full archive.";
-  }
+  // This answer holds single readings only, however long the range asked for: no more of a
+  // sensor than its ring has room for, and none older than settings.hotTierDays. The daily and
+  // monthly summaries of what is older are not in it, and the page says so.
+  dataInfo["readingsPerSensor"] = MAX_HOURLY_HISTORY_PER_SENSOR;
   
   // Serialize and send
   String jsonOut;
@@ -22991,7 +23405,7 @@ static void handleHistoryCompare(EthernetClient &client, const String &query) {
   // Include archive availability info
   JsonObject archiveInfo = doc["archiveInfo"].to<JsonObject>();
   archiveInfo["ftpEnabled"] = gConfig.ftpEnabled && gHistorySettings.ftpArchiveEnabled;
-  archiveInfo["lastSync"] = gHistorySettings.lastFtpSyncEpoch;
+  archiveInfo["lastSync"] = (uint32_t)gHistorySettings.lastFtpSyncEpoch;
   archiveInfo["warmTierMonths"] = gHistorySettings.warmTierRetentionMonths;
   
   // Serialize and send
@@ -23508,6 +23922,7 @@ static bool storeUsable(uint8_t store) {
 // file; doc is empty otherwise.
 static bool loadStoreJson(uint8_t store, JsonDocument &doc, uint8_t attempts, bool wantArray) {
   TankAlarmStored found = TANKALARM_STORED_UNREAD;
+  bool noMemory = false;
 #ifdef POSIX_FILE_IO_AVAILABLE
   const ServerStoreDef &def = kServerStores[store];
   for (uint8_t attempt = 0; attempt < attempts; ++attempt) {
@@ -23516,13 +23931,14 @@ static bool loadStoreJson(uint8_t store, JsonDocument &doc, uint8_t attempts, bo
     }
     char *text = nullptr;
     size_t len = 0;
-    found = tankalarm_posix_read_saved(def.path, def.maxBytes, &text, &len);
+    found = tankalarm_posix_read_saved(def.path, def.maxBytes, &text, &len, &noMemory);
     if (found == TANKALARM_STORED_READ) {
       doc.clear();
       const DeserializationError err = deserializeJson(doc, text, len);
       free(text);
       if (err == DeserializationError::NoMemory) {
         found = TANKALARM_STORED_UNREAD;  // not the file's fault: it may parse at the next try
+        noMemory = true;
       } else if (err || (wantArray ? !doc.is<JsonArray>() : !doc.is<JsonObject>())) {
         found = TANKALARM_STORED_DAMAGED;  // read whole, and not what this file holds
       }
@@ -23544,6 +23960,7 @@ static bool loadStoreJson(uint8_t store, JsonDocument &doc, uint8_t attempts, bo
   if (found != TANKALARM_STORED_READ) {
     doc.clear();
   }
+  gStoreNoMemory[store] = noMemory;
   storeNoteLoad(store, found);
   return found == TANKALARM_STORED_READ;
 }
@@ -23624,28 +24041,32 @@ static int8_t heldOptOut(const char *value, bool email) {
   return -1;
 }
 
-// Keeps the contact list a viewer sent while the stored contacts could not be read: the
-// newest one only, as the viewer always sends its whole list.
-static void holdViewerContacts(const JsonDocument &note, double epoch) {
+// Keeps a contact list from a viewer that could not be applied (why): the newest one only, as the
+// viewer always sends its whole list.
+static void holdViewerContacts(const JsonDocument &note, double epoch, const char *why) {
+  if (gHeldViewerContactsTried) {
+    return;  // it is the one that waits already, and the log says so
+  }
+  char line[120];
   String body;
   serializeJson(note, body);
-  const bool whole = (body.length() > 0 && body.length() == measureJson(note));
-  if (whole) {
-    gHeldViewerContacts = body;
-  }
-  if (!whole || gHeldViewerContacts.length() != body.length()) {
+  if (body.length() == 0 || body.length() != measureJson(note)) {
     gHeldViewerContacts = String();
-    Serial.println(F("Viewer contacts dropped: the stored contacts could not be read, and no memory to hold the list"));
-    addServerSerialLog("Viewer contacts dropped: stored contacts not read, no memory to hold them", "error", "storage");
+    snprintf(line, sizeof(line), "Viewer contacts dropped: %s, and there is no memory to hold them", why);
+    Serial.println(line);
+    addServerSerialLog(line, "error", "storage");
+    viewerSummarySoon();  // the viewer shows the list as taken: it is told what stands
     return;
   }
+  gHeldViewerContacts = std::move(body);  // which needs no memory
   gHeldViewerContactsEpoch = epoch;
-  Serial.println(F("Viewer contacts held in memory until the stored contacts read"));
-  addServerSerialLog("Viewer contacts held in memory: the stored contacts could not be read", "warn", "storage");
+  snprintf(line, sizeof(line), "Viewer contacts held in memory: %s", why);
+  Serial.println(line);
+  addServerSerialLog(line, "warn", "storage");
 }
 
-// Writes the contact changes that waited for the stored contacts to read: all held opt-out
-// changes in one save, then the viewer's list. Called once a minute.
+// Writes the contact changes that waited for the stored contacts to read, or for memory: all held
+// opt-out changes in one save, then the viewer's list. Called once a minute.
 static void applyHeldContactChanges() {
   if (gHeldOptOutCount == 0 && gHeldViewerContacts.length() == 0) {
     return;
@@ -23676,10 +24097,12 @@ static void applyHeldContactChanges() {
     if (err == DeserializationError::NoMemory) {
       return;  // at the next pass
     }
-    const double epoch = gHeldViewerContactsEpoch;
-    gHeldViewerContacts = String();
-    if (!err) {
-      handleViewerContacts(note, epoch);  // holds the list again if the contacts still do not read
+    if (err) {
+      gHeldViewerContacts = String();  // cannot be: it was whole when it was put here
+    } else {
+      gHeldViewerContactsTried = true;
+      handleViewerContacts(note, gHeldViewerContactsEpoch);  // lets go of the list, or it waits on
+      gHeldViewerContactsTried = false;
     }
   }
 }
@@ -23758,8 +24181,9 @@ static bool loadContactsConfig(JsonDocument &doc) {
   return readContactsConfig(doc) == TANKALARM_STORED_READ;
 }
 
-// Keeps a contacts document: as the copy in memory, and in the file. CONTACTS_WRITTEN,
-// CONTACTS_IN_MEMORY (the write failed: lost at the next restart) or CONTACTS_NOT_KEPT.
+// Keeps a contacts document: in the file, and as the copy in memory. CONTACTS_WRITTEN,
+// CONTACTS_IN_MEMORY (the write failed: lost at the next restart) or CONTACTS_NOT_KEPT (no memory
+// for its text, too large for the file, or the file takes no save until a restart).
 // A text that is not the whole document is neither kept nor written, and nothing is written
 // over contacts that were not read (the callers do not come here with those: readContactsConfig()).
 static uint8_t storeContactsConfig(const JsonDocument &doc) {
@@ -23783,12 +24207,6 @@ static uint8_t storeContactsConfig(const JsonDocument &doc) {
     }
   #endif
 
-  gContactsCache = output;
-  gContactsCacheValid = (gContactsCache.length() == output.length());
-  if (!gContactsCacheValid) {
-    gContactsCache = String();  // no memory for the copy: the file is read instead
-  }
-
   bool written = false;
   #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
     if (mbedFS) {
@@ -23801,19 +24219,98 @@ static uint8_t storeContactsConfig(const JsonDocument &doc) {
     written = tankalarm_littlefs_write_file_atomic(CONTACTS_CONFIG_PATH,
             (const uint8_t *)output.c_str(), output.length());
   #endif
-  if (written) {
-    return CONTACTS_WRITTEN;
-  }
-  return gContactsCacheValid ? CONTACTS_IN_MEMORY : CONTACTS_NOT_KEPT;
+  gContactsCache = std::move(output);  // which needs no memory
+  gContactsCacheValid = true;
+  return written ? CONTACTS_WRITTEN : CONTACTS_IN_MEMORY;
 #else
   (void)doc;
   return CONTACTS_NOT_KEPT;
 #endif
 }
 
-// true when the contacts were written to flash.
-static bool saveContactsConfig(const JsonDocument &doc) {
-  return storeContactsConfig(doc) == CONTACTS_WRITTEN;
+// What a sensor of a stored configuration can send a contact: "high", "low", "high/low",
+// "float switch" and "unloads", or nothing. It goes by the keys as the client does.
+static void configuredAlarmText(JsonObjectConst sensor, char *out, size_t outSize) {
+  const bool high = sensor["highAlarm"].is<float>();
+  const bool low = sensor["lowAlarm"].is<float>();
+  const char *limits = "";
+  if (sensor["alarmsEnabled"] | (high || low)) {
+    if (strcmp(sensor["sensor"] | "", "digital") == 0) limits = "float switch";
+    else if (high && low) limits = "high/low";
+    else if (high) limits = "high";
+    else if (low) limits = "low";
+  }
+  const bool unloads = sensor["trackUnloads"] | false;
+  snprintf(out, outSize, "%s%s%s", limits, (limits[0] != '\0' && unloads) ? ", " : "", unloads ? "unloads" : "");
+}
+
+static void addContactSite(JsonArray sites, const char *site) {
+  if (site[0] == '\0') {
+    return;
+  }
+  for (JsonVariantConst known : sites) {
+    if (strcmp(known | "", site) == 0) {
+      return;
+    }
+  }
+  sites.add(site);
+}
+
+static void addContactAlarm(JsonArray alarms, const char *clientUid, int sensorIndex, const char *site,
+                            const char *label, const char *type) {
+  if (sensorIndex <= 0 || type[0] == '\0') {
+    return;
+  }
+  char alarmId[64];
+  snprintf(alarmId, sizeof(alarmId), "%s_%d", clientUid, sensorIndex);
+  JsonObject alarm = alarms.add<JsonObject>();
+  alarm["id"] = alarmId;
+  alarm["site"] = site;
+  alarm["label"] = label;
+  alarm["type"] = type;
+}
+
+// The sites and the sensor alarms that the Contacts page offers to choose from. Those of a
+// client with a stored configuration come from that, so that a contact can be given an alarm
+// before the sensor has ever raised it; those of a client without one, from its sensors that
+// have alarmed. The ids are the ones that handleAlarm() and handleUnload() send under.
+static void addContactChoices(JsonDocument &doc) {
+  JsonArray sites = doc["sites"].to<JsonArray>();
+  JsonArray alarms = doc["alarms"].to<JsonArray>();
+
+  JsonDocument filter;
+  JsonObject keep = filter["sensors"].add<JsonObject>();
+  keep["number"] = true;
+  keep["name"] = true;
+  keep["sensor"] = true;
+  keep["alarmsEnabled"] = true;
+  keep["highAlarm"] = true;
+  keep["lowAlarm"] = true;
+  keep["trackUnloads"] = true;
+  for (uint8_t i = 0; i < gClientConfigCount; ++i) {
+    const ClientConfigSnapshot &snap = gClientConfigs[i];
+    addContactSite(sites, snap.site);
+    JsonDocument config;
+    if (deserializeJson(config, (const char *)snap.payload, DeserializationOption::Filter(filter)) !=
+        DeserializationError::Ok) {
+      continue;
+    }
+    for (JsonObjectConst sensor : config["sensors"].as<JsonArrayConst>()) {
+      char type[32];
+      configuredAlarmText(sensor, type, sizeof(type));
+      addContactAlarm(alarms, snap.uid, sensor["number"] | 0, snap.site, sensor["name"] | "", type);
+    }
+  }
+
+  for (uint8_t i = 0; i < gSensorRecordCount; ++i) {
+    const SensorRecord &rec = gSensorRecords[i];
+    const ClientConfigSnapshot *snap = findClientConfigSnapshot(rec.clientUid);
+    if (snap && snap->payload[0] != '\0') {
+      continue;
+    }
+    addContactSite(sites, rec.site);
+    addContactAlarm(alarms, rec.clientUid, rec.sensorIndex, rec.site, rec.label, rec.alarmType);
+  }
 }
 
 static void handleContactsGet(EthernetClient &client) {
@@ -23859,45 +24356,13 @@ static void handleContactsGet(EthernetClient &client) {
     sched["dst"] = gConfig.dailyDstEnabled;
   }
   
-  // Build list of unique sites from sensor records
-  // Use simple linear scan - with typical fleet sizes (< 100 sensors), performance is adequate
-  JsonArray sitesArray = doc["sites"].to<JsonArray>();
-  sitesArray.clear();
-  for (uint8_t i = 0; i < gSensorRecordCount; ++i) {
-    if (strlen(gSensorRecords[i].site) == 0) continue;
-    
-    bool alreadySeen = false;
-    for (uint8_t j = 0; j < i; ++j) {
-      if (strcmp(gSensorRecords[i].site, gSensorRecords[j].site) == 0) {
-        alreadySeen = true;
-        break;
-      }
-    }
-    if (!alreadySeen) {
-      sitesArray.add(gSensorRecords[i].site);
-    }
+  addContactChoices(doc);
+  if (doc.overflowed()) {
+    // Lists that lack a contact would pass for whole ones, and the page would save them back.
+    respondContactsUnread(client);
+    return;
   }
-  
-  // Build list of alarms (sensors with alarm configurations)
-  JsonArray alarmsArray = doc["alarms"].to<JsonArray>();
-  alarmsArray.clear();
-  for (uint8_t i = 0; i < gSensorRecordCount; ++i) {
-    SensorRecord &rec = gSensorRecords[i];
-    if (strlen(rec.alarmType) > 0) {
-      JsonObject alarmObj = alarmsArray.add<JsonObject>();
-      char alarmId[64];
-      snprintf(alarmId, sizeof(alarmId), "%s_%d", rec.clientUid, rec.sensorIndex);
-      alarmObj["id"] = alarmId;
-      alarmObj["site"] = rec.site;
-      alarmObj["label"] = rec.label;
-      alarmObj["type"] = rec.alarmType;
-    }
-  }
-  
-  String response;
-  serializeJson(doc, response);
-  // unique_ptr automatically handles cleanup
-  respondJson(client, response);
+  respondJson(client, doc);
 }
 
 static void handleContactsPost(EthernetClient &client, const String &body) {
@@ -24049,6 +24514,18 @@ static void handleContactsPost(EthernetClient &client, const String &body) {
     doc["emailOptOut"].to<JsonArray>();
   }
 
+  // v2.2.7: the daily report's schedule, when the page supplies it (the /contacts page is now the
+  // master; time is LOCAL + timezone offset + manual DST toggle). It belongs to the server's
+  // configuration (below): only the contacts and their lists go into the file, and a PIN sent
+  // along has no business in it.
+  const bool haveSchedule = doc["dailySchedule"].is<JsonObject>();
+  int hour = doc["dailySchedule"]["hour"] | (int)gConfig.dailyHour;
+  int minute = doc["dailySchedule"]["minute"] | (int)gConfig.dailyMinute;
+  int tz = doc["dailySchedule"]["tzOffsetMinutes"] | (int)gConfig.dailyTzOffsetMinutes;
+  const bool dst = doc["dailySchedule"]["dst"] | gConfig.dailyDstEnabled;
+  doc.remove("dailySchedule");
+  doc.remove("pin");
+
   // storeContactsConfig() makes the text the copy in memory once it is known to be whole.
   const uint8_t kept = storeContactsConfig(doc);
   if (kept == CONTACTS_NOT_KEPT) {
@@ -24059,6 +24536,13 @@ static void handleContactsPost(EthernetClient &client, const String &body) {
   }
   bool saved = (kept == CONTACTS_WRITTEN);
   bool scheduleSaved = true;
+
+  // A viewer sends its whole list back with every change made there. So it is told of a change
+  // that was made here, or its next one would undo it.
+  if (viewerContactsHash(stored["contacts"]) != viewerContactsHash(doc["contacts"])) {
+    viewerSummarySoon();
+  }
+
   // A report time that this page set and that did not reach the flash. It is saved again by
   // every later save of this page, changed or not, and the answer says so until one goes through.
   static bool scheduleUnsaved = false;
@@ -24067,14 +24551,7 @@ static void handleContactsPost(EthernetClient &client, const String &body) {
   // before/after this save; also catches an enrolled contact whose number was edited).
   sendWelcomeSmsForNewEnrollments(stored, haveStored, doc);
 
-  // v2.2.7: apply the daily-report schedule when the page supplies it (the /contacts
-  // page is now the master; time is LOCAL + timezone offset + manual DST toggle).
-  if (doc["dailySchedule"].is<JsonObject>()) {
-    JsonObject sched = doc["dailySchedule"].as<JsonObject>();
-    int hour = sched["hour"] | (int)gConfig.dailyHour;
-    int minute = sched["minute"] | (int)gConfig.dailyMinute;
-    int tz = sched["tzOffsetMinutes"] | (int)gConfig.dailyTzOffsetMinutes;
-    bool dst = sched["dst"] | gConfig.dailyDstEnabled;
+  if (haveSchedule) {
     if (hour < 0) hour = 0;
     if (hour > 23) hour = 23;
     if (minute < 0) minute = 0;
@@ -24132,71 +24609,54 @@ static void handleContactsPost(EthernetClient &client, const String &body) {
 // Allow up to 32KB for email format JSON (matches contacts config and JSON capacity)
 #define MAX_EMAIL_FORMAT_SIZE 32768
 
-static bool loadEmailFormat(JsonDocument &doc) {
+// What became of the stored format: NONE (none was saved), READ, DAMAGED (read whole, and no
+// format), or UNREAD (it is there and could not be read just now, or there was no memory for it).
+static TankAlarmStored loadEmailFormat(JsonDocument &doc) {
 #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
-  if (!mbedFS) return false;
-  
-  FILE *file = tankalarm_posix_fopen_saved("/fs/email_format.json", "r");
-  if (!file) {
-    return false;
+  if (!mbedFS) return TANKALARM_STORED_NONE;
+
+  char *text = nullptr;
+  size_t length = 0;
+  const TankAlarmStored found =
+      tankalarm_posix_read_saved("/fs/email_format.json", MAX_EMAIL_FORMAT_SIZE, &text, &length);
+  if (found != TANKALARM_STORED_READ) {
+    return found;
   }
-  
-  fseek(file, 0, SEEK_END);
-  long fileSize = ftell(file);
-  fseek(file, 0, SEEK_SET);
-  
-  if (fileSize <= 0 || fileSize > MAX_EMAIL_FORMAT_SIZE) {
-    fclose(file);
-    return false;
-  }
-  
-  char *buffer = (char *)malloc(fileSize + 1);
-  if (!buffer) {
-    fclose(file);
-    return false;
-  }
-  
-  size_t bytesRead = fread(buffer, 1, fileSize, file);
-  fclose(file);
-  
-  // Check if we read the expected amount
-  if (bytesRead != (size_t)fileSize) {
-    free(buffer);
-    return false;
-  }
-  buffer[bytesRead] = '\0';
-  
-  DeserializationError error = deserializeJson(doc, buffer);
-  free(buffer);
-  return error == DeserializationError::Ok;
+  const DeserializationError error = deserializeJson(doc, text, length);
+  free(text);
 #else
   if (!LittleFS.exists(EMAIL_FORMAT_PATH)) {
-    return false;
+    return TANKALARM_STORED_NONE;
   }
-  
   File file = LittleFS.open(EMAIL_FORMAT_PATH, "r");
   if (!file) {
-    return false;
+    return TANKALARM_STORED_UNREAD;
   }
-  DeserializationError error = deserializeJson(doc, file);
+  const DeserializationError error = deserializeJson(doc, file);
   file.close();
-  return error == DeserializationError::Ok;
 #endif
+  if (error == DeserializationError::NoMemory) {
+    return TANKALARM_STORED_UNREAD;
+  }
+  return (error || !doc.is<JsonObject>()) ? TANKALARM_STORED_DAMAGED : TANKALARM_STORED_READ;
 }
 
 static bool saveEmailFormat(const JsonDocument &doc) {
-#if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
-  if (!mbedFS) return false;
-  
+  // Only a whole text that loadEmailFormat() takes again: a longer one, or one cut short for want
+  // of memory, would cost the format that is stored now.
+  const size_t length = measureJson(doc);
   String output;
   serializeJson(doc, output);
+  if (doc.overflowed() || length > MAX_EMAIL_FORMAT_SIZE || output.length() != length) {
+    return false;
+  }
+
+#if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
+  if (!mbedFS) return false;
   
   return serverWriteFileAtomic("/fs/email_format.json",
                                output.c_str(), output.length());
 #else
-  String output;
-  serializeJson(doc, output);
-  
   return tankalarm_littlefs_write_file_atomic(EMAIL_FORMAT_PATH,
           (const uint8_t *)output.c_str(), output.length());
 #endif
@@ -24204,10 +24664,11 @@ static bool saveEmailFormat(const JsonDocument &doc) {
 
 static void handleEmailFormatGet(EthernetClient &client) {
   JsonDocument doc;
-  bool loaded = loadEmailFormat(doc);
-  
-  // Set defaults if not loaded or missing fields
-  if (!loaded) {
+  const TankAlarmStored found = loadEmailFormat(doc);
+
+  // Set defaults if none is stored, or one that cannot be used
+  if (found == TANKALARM_STORED_NONE || found == TANKALARM_STORED_DAMAGED) {
+    doc.clear();
     doc["emailSubject"] = "Daily Sensor Summary - {date}";
     doc["companyName"] = "";
     doc["includeDate"] = true;
@@ -24238,10 +24699,13 @@ static void handleEmailFormatGet(EthernetClient &client) {
     doc["useColors"] = true;
     doc["useDividers"] = true;
   }
-  
-  String response;
-  serializeJson(doc, response);
-  respondJson(client, response);
+  if (found == TANKALARM_STORED_UNREAD || doc.overflowed()) {
+    // The page saves back all that it shows: the defaults, or a format that lacks a part, would
+    // replace the stored one.
+    respondStatus(client, 503, F("The stored format could not be read just now. Try again in a minute."));
+    return;
+  }
+  respondJson(client, doc);
 }
 
 static void handleEmailFormatPost(EthernetClient &client, const String &body) {
@@ -24259,16 +24723,17 @@ static void handleEmailFormatPost(EthernetClient &client, const String &body) {
     return;
   }
   
+  doc.remove("pin");
   bool saved = saveEmailFormat(doc);
   
   JsonDocument response;
-  response["success"] = true;
+  response["success"] = saved;
   response["saved"] = saved;
-  response["message"] = saved ? "Email format saved" : "Save failed";
+  response["message"] = saved ? "Email format saved" : "The format could not be written to the flash";
   
   String responseStr;
   serializeJson(response, responseStr);
-  respondJson(client, responseStr);
+  respondJson(client, responseStr, saved ? 200 : 500);
 }
 
 // #313 follow-up: parse "a.b.c.d" into octets; returns false on malformed input.
@@ -24280,6 +24745,263 @@ static bool parseDottedQuad(const char *s, uint8_t out[4]) {
   if (a > 255 || b > 255 || c > 255 || d > 255) return false;
   out[0] = (uint8_t)a; out[1] = (uint8_t)b; out[2] = (uint8_t)c; out[3] = (uint8_t)d;
   return true;
+}
+
+// --- The server's settings, as a request sets them ---
+// Two addresses take them: POST /api/server-settings (the settings page) and the "server" part of
+// POST /api/config. A setting that the request leaves out, or gives in another kind (null, a text
+// for a number), stays as it is. The request's settings are worked into a copy of the
+// configuration, and the first that cannot be kept refuses all of them: they used to be put in
+// use one by one, so a refusal in the middle left those before it running and not saved.
+// (tests/host/server_pages lifts these functions from this file by name, and runs them.)
+
+// A text. false, with the reason in why: it is longer than its place. It used to be cut to fit
+// without a word, and a host name, a path or a Product UID without its end is another one.
+static bool takeSettingText(JsonVariantConst value, const char *name, char *place, size_t placeSize,
+                            char *why, size_t whySize) {
+  if (!value.is<const char *>()) {
+    return true;
+  }
+  const char *text = value.as<const char *>();
+  if (strlen(text) >= placeSize) {
+    snprintf(why, whySize, "%s is too long (max %u characters)", name, (unsigned)(placeSize - 1));
+    return false;
+  }
+  strlcpy(place, text, placeSize);
+  return true;
+}
+
+// On or off: true or false, or a number (0 is off).
+static bool settingSwitch(JsonVariantConst value, bool current) {
+  return (value.is<bool>() || value.is<double>()) ? value.as<bool>() : current;
+}
+
+// A number, kept between least and most.
+static long settingNumber(JsonVariantConst value, long current, long least, long most) {
+  if (!value.is<double>()) {
+    return current;
+  }
+  const double number = value.as<double>();
+  return (number < least) ? least : ((number > most) ? most : (long)number);
+}
+
+// The SHA-256 fingerprint of the FTPS server's certificate: 64 hexadecimal digits, or none at all.
+// Colons, dashes and blanks may stand between them, as the FTPS library takes them: that is how
+// other programs show a fingerprint, and it is kept without them.
+static bool takeFingerprint(JsonVariantConst value, char *place, size_t placeSize, char *why, size_t whySize) {
+  if (!value.is<const char *>()) {
+    return true;
+  }
+  char digits[65];
+  size_t count = 0;
+  bool good = true;
+  for (const char *c = value.as<const char *>(); *c != '\0' && good; ++c) {
+    if (isxdigit((unsigned char)*c)) {
+      good = count < sizeof(digits) - 1;
+      if (good) digits[count++] = (char)toupper((unsigned char)*c);
+    } else {
+      good = strchr(":- \t", *c) != nullptr;
+    }
+  }
+  if (!good || (count != 0 && count != sizeof(digits) - 1)) {
+    strlcpy(why, "The FTPS fingerprint must have 64 hexadecimal digits (0-9, A-F)", whySize);
+    return false;
+  }
+  digits[count] = '\0';
+  strlcpy(place, digits, placeSize);
+  return true;
+}
+
+// The viewer's network profile (#313 follow-up), as a whole: an address that is left out is empty,
+// and the viewer keeps its own for it. A profile that differs from the last one gets a new
+// revision, by which the viewer takes it up once.
+static bool takeViewerNetwork(ServerConfig &cfg, JsonObjectConst net, char *why, size_t whySize) {
+  struct Address {
+    const char *key;
+    const char *wrong;
+    char *place;
+  };
+  const Address addresses[] = {
+    {"ip", "Invalid viewer IP address", cfg.viewerNetIp},
+    {"gw", "Invalid viewer gateway", cfg.viewerNetGateway},
+    {"sn", "Invalid viewer subnet mask", cfg.viewerNetSubnet},
+    {"dns", "Invalid viewer DNS", cfg.viewerNetDns}
+  };
+  const size_t placeSize = sizeof(cfg.viewerNetIp);
+  static_assert(sizeof(cfg.viewerNetGateway) == sizeof(cfg.viewerNetIp) &&
+                sizeof(cfg.viewerNetSubnet) == sizeof(cfg.viewerNetIp) &&
+                sizeof(cfg.viewerNetDns) == sizeof(cfg.viewerNetIp),
+                "the viewer's four addresses are of one length");
+
+  const uint8_t mode = (net["m"] | 0) == 1 ? 1 : 0;
+  bool changed = mode != cfg.viewerNetMode;
+  for (const Address &address : addresses) {
+    const char *text = net[address.key] | "";
+    uint8_t octets[4];
+    if (text[0] != '\0' && (strlen(text) >= placeSize || !parseDottedQuad(text, octets))) {
+      strlcpy(why, address.wrong, whySize);
+      return false;
+    }
+    if (strcmp(address.place, text) != 0) {
+      strlcpy(address.place, text, placeSize);
+      changed = true;
+    }
+  }
+  if (mode == 1 && cfg.viewerNetIp[0] == '\0') {
+    strlcpy(why, "Static viewer mode requires an IP address", whySize);
+    return false;
+  }
+  cfg.viewerNetMode = mode;
+  if (changed) {
+    const double now = floor(currentEpoch());
+    cfg.viewerNetRev = (now > cfg.viewerNetRev) ? now : (cfg.viewerNetRev + 1.0);
+  }
+  return true;
+}
+
+static bool takeFtpSettings(ServerConfig &cfg, JsonObjectConst ftp, char *why, size_t whySize) {
+  cfg.ftpEnabled = settingSwitch(ftp["enabled"], cfg.ftpEnabled);
+  cfg.ftpPassive = settingSwitch(ftp["passive"], cfg.ftpPassive);
+  cfg.ftpBackupOnChange = settingSwitch(ftp["backupOnChange"], cfg.ftpBackupOnChange);
+  cfg.ftpRestoreOnBoot = settingSwitch(ftp["restoreOnBoot"], cfg.ftpRestoreOnBoot);
+  cfg.ftpsEnabled = settingSwitch(ftp["ftpsEnabled"], cfg.ftpsEnabled);
+  if (ftp["ftpsTrustMode"].is<int>()) {
+    cfg.ftpsTrustMode = ftp["ftpsTrustMode"].as<int>() == 1 ? 1 : 0;
+  }
+  const long port = settingNumber(ftp["port"], cfg.ftpPort, 0, 65536L);
+  cfg.ftpPort = (port >= 1 && port <= 65535L) ? (uint16_t)port : FTP_PORT_DEFAULT;
+
+  return takeSettingText(ftp["host"], "FTP host", cfg.ftpHost, sizeof(cfg.ftpHost), why, whySize) &&
+         takeSettingText(ftp["user"], "FTP user", cfg.ftpUser, sizeof(cfg.ftpUser), why, whySize) &&
+         takeSettingText(ftp["pass"], "FTP password", cfg.ftpPass, sizeof(cfg.ftpPass), why, whySize) &&
+         takeSettingText(ftp["path"], "FTP path", cfg.ftpPath, sizeof(cfg.ftpPath), why, whySize) &&
+         takeSettingText(ftp["ftpsTlsServerName"], "FTPS server name", cfg.ftpsTlsServerName,
+                         sizeof(cfg.ftpsTlsServerName), why, whySize) &&
+         takeFingerprint(ftp["ftpsFingerprint"], cfg.ftpsFingerprint, sizeof(cfg.ftpsFingerprint), why, whySize);
+}
+
+// Works the settings of a request into cfg. false, with the reason in why: one of them cannot be
+// kept, and cfg is to be dropped.
+static bool takeServerSettings(ServerConfig &cfg, JsonObjectConst settings, char *why, size_t whySize) {
+  cfg.smsOnHigh = settingSwitch(settings["smsOnHigh"], cfg.smsOnHigh);
+  cfg.smsOnLow = settingSwitch(settings["smsOnLow"], cfg.smsOnLow);
+  cfg.smsOnClear = settingSwitch(settings["smsOnClear"], cfg.smsOnClear);
+  cfg.smsReminderHours = (uint8_t)settingNumber(settings["smsReminderHours"], cfg.smsReminderHours, 0, 255);
+  cfg.serverDownSmsEnabled = settingSwitch(settings["serverDownSmsEnabled"], cfg.serverDownSmsEnabled);
+  cfg.dailyHour = (uint8_t)settingNumber(settings["dailyHour"], cfg.dailyHour, 0, 23);
+  cfg.dailyMinute = (uint8_t)settingNumber(settings["dailyMinute"], cfg.dailyMinute, 0, 59);
+  cfg.webRefreshSeconds = (uint16_t)settingNumber(settings["webRefreshSeconds"], cfg.webRefreshSeconds, 0, 65535L);
+  cfg.viewerEnabled = settingSwitch(settings["viewerEnabled"], cfg.viewerEnabled);
+  cfg.checkClientVersionAlerts = settingSwitch(settings["checkClientVersionAlerts"], cfg.checkClientVersionAlerts);
+  cfg.checkViewerVersionAlerts = settingSwitch(settings["checkViewerVersionAlerts"], cfg.checkViewerVersionAlerts);
+  if (settings["updatePolicy"].is<int>()) {
+    const int policy = settings["updatePolicy"].as<int>();
+    cfg.updatePolicy = (policy >= 0 && policy <= UPDATE_POLICY_AUTO_DFU) ? (uint8_t)policy : UPDATE_POLICY_DISABLED;
+  }
+
+  if (!takeSettingText(settings["productUid"], "Product UID", cfg.productUid, sizeof(cfg.productUid), why, whySize) ||
+      !takeSettingText(settings["githubRouteAlias"], "GitHub route alias", cfg.githubRouteAlias,
+                       sizeof(cfg.githubRouteAlias), why, whySize) ||
+      !takeSettingText(settings["serverFleet"], "Server fleet", cfg.serverFleet, sizeof(cfg.serverFleet), why, whySize) ||
+      !takeSettingText(settings["smsPrimary"], "Primary SMS number", cfg.smsPrimary, sizeof(cfg.smsPrimary), why, whySize) ||
+      !takeSettingText(settings["smsSecondary"], "Secondary SMS number", cfg.smsSecondary, sizeof(cfg.smsSecondary), why,
+                       whySize) ||
+      !takeSettingText(settings["dailyEmail"], "Daily email address", cfg.dailyEmail, sizeof(cfg.dailyEmail), why, whySize)) {
+    return false;
+  }
+  if (settings["viewerNet"].is<JsonObjectConst>() &&
+      !takeViewerNetwork(cfg, settings["viewerNet"].as<JsonObjectConst>(), why, whySize)) {
+    return false;
+  }
+  return !settings["ftp"].is<JsonObjectConst>() ||
+         takeFtpSettings(cfg, settings["ftp"].as<JsonObjectConst>(), why, whySize);
+}
+
+// Puts settings that were worked out on a copy in use, saves them, and starts anew what a changed
+// one is for: the time of the daily email, the viewer's summary, the Notecard's project. false:
+// they are in use and could not be saved. Then gConfigDirty is up, and loop() tries again (it does
+// not while the saved configuration was not read: saveConfig()).
+// overUnread: they take the place of a saved configuration that could not be read.
+static bool useServerConfig(const ServerConfig &updated, bool overUnread) {
+  const bool dailyTimeChanged = updated.dailyHour != gConfig.dailyHour || updated.dailyMinute != gConfig.dailyMinute;
+  const bool viewerChanged = updated.viewerEnabled != gConfig.viewerEnabled || updated.viewerNetRev != gConfig.viewerNetRev;
+  const bool productUidChanged = strcmp(updated.productUid, gConfig.productUid) != 0;
+  gConfig = updated;
+
+  const bool saved = overUnread ? saveConfigOverUnread(gConfig) : saveConfig(gConfig);
+  gConfigDirty = !saved;
+  if (saved && gConfig.ftpEnabled && gConfig.ftpBackupOnChange) {
+    armFtpAutoBackup();
+  }
+
+  if (dailyTimeChanged) {
+    scheduleNextDailyEmail();
+  }
+  if (viewerChanged) {
+    if (gConfig.viewerEnabled) {
+      scheduleNextViewerSummary();
+      // #313 follow-up: also publish immediately so a new network profile (or a
+      // freshly enabled viewer) gets its summary within the next Notehub sync
+      // instead of waiting for the next 6-hour slot.
+      publishViewerSummary();
+      Serial.println(F("Viewer device enabled/updated - summary published"));
+    } else {
+      gNextViewerSummaryEpoch = 0.0;
+      Serial.println(F("Viewer device disabled"));
+    }
+  }
+  if (productUidChanged) {
+    Serial.println(F("Product UID changed, reinitializing Notecard..."));
+    initializeNotecard();
+  }
+  return saved;
+}
+
+// Sets the server's settings for a request. false: the request has been answered, because one of
+// them cannot be kept (nothing has changed then) or because they are in use and not all are saved.
+// overUnread as for useServerConfig(): only the settings page's save may, which sends the whole
+// form. A request that sets one of them would put the defaults in the place of all the others.
+static bool setServerSettings(EthernetClient &client, JsonObjectConst settings, bool overUnread) {
+  // The archive switch is kept with the history settings. While those are there and were
+  // not read it cannot be set: saving it would put the initial values over the file. Asked
+  // before anything of this request is applied. storeUsable() first: a load that works now
+  // brings the stored switch.
+  JsonVariantConst archiveSwitch = settings["ftp"]["archiveHistory"];
+  if (!archiveSwitch.isNull() && !storeUsable(STORE_HISTORY_SETTINGS) &&
+      settingSwitch(archiveSwitch, gHistorySettings.ftpArchiveEnabled) != gHistorySettings.ftpArchiveEnabled) {
+    respondStatus(client, 503, "The stored history settings could not be read just now, so the archive switch cannot be changed and nothing was saved. Try again in a minute.");
+    return false;
+  }
+
+  ServerConfig updated = gConfig;
+  char why[96];
+  if (!takeServerSettings(updated, settings, why, sizeof(why))) {
+    respondStatus(client, 400, why);
+    return false;
+  }
+
+  const bool saved = useServerConfig(updated, overUnread);
+  // #313-2b: the history archive flag rides the FTP settings payload; it lives in
+  // gHistorySettings (persisted separately in history_settings.json). A switch that was set and
+  // did not reach the flash is saved again by every later request, changed or not, and the
+  // answer says so until one goes through.
+  static bool archiveUnsaved = false;
+  const bool archiveOn = settingSwitch(archiveSwitch, gHistorySettings.ftpArchiveEnabled);
+  if (archiveOn != gHistorySettings.ftpArchiveEnabled) {
+    gHistorySettings.ftpArchiveEnabled = archiveOn;
+    archiveUnsaved = true;
+  }
+  if (archiveUnsaved) {
+    archiveUnsaved = !saveHistorySettings();
+  }
+  if (!saved) {
+    respondStatus(client, 500, gConfigUnread
+      ? "The settings are in use until the next restart, but were not saved: the stored ones could not be read. Save them on the Server Settings page to put them in their place."
+      : "The settings are in use, but could not be saved. The server tries again every 5 minutes. Until then a restart brings the old ones back.");
+  } else if (archiveUnsaved) {
+    respondStatus(client, 500, "The settings are saved, except the archive switch: it is in use, but could not be saved. The server tries again within an hour. Until then a restart brings the old one back.");
+  }
+  return saved && !archiveUnsaved;
 }
 
 static void handleServerSettingsPost(EthernetClient &client, const String &body) {
@@ -24297,292 +25019,15 @@ static void handleServerSettingsPost(EthernetClient &client, const String &body)
     return;
   }
 
-  // Extract server settings from JSON.
-  // Support both flat structure and nested "server" object. The UI historically
-  // wrapped the payload under {"server":{...}}, so this branch must work.
-  // ArduinoJson v7: use .is<JsonObject>()/.as<JsonObject>() instead of
-  // containsKey()+implicit cast, which could leave `settings` null.
-  JsonObject settings;
-  if (doc["server"].is<JsonObject>()) {
-    settings = doc["server"].as<JsonObject>();
-  } else {
-    settings = doc.as<JsonObject>();
-  }
+  // Both a flat structure and a nested "server" object are taken: the page sends {"server":{...}}
+  JsonObjectConst settings = doc["server"].is<JsonObjectConst>() ? doc["server"].as<JsonObjectConst>()
+                                                                 : doc.as<JsonObjectConst>();
   if (settings.isNull()) {
     respondStatus(client, 400, "Missing settings object");
     return;
   }
-
-  // The archive switch is kept with the history settings. While those are there and were
-  // not read it cannot be set: saving it would put the initial values over the file. Asked
-  // before anything of this request is applied. storeUsable() first: a load that works now
-  // brings the stored switch.
-  {
-    JsonVariantConst archiveSwitch = settings["ftp"]["archiveHistory"];
-    if (!archiveSwitch.isNull() && !storeUsable(STORE_HISTORY_SETTINGS) &&
-        (archiveSwitch | true) != gHistorySettings.ftpArchiveEnabled) {
-      respondStatus(client, 503, "The stored history settings could not be read just now, so the archive switch cannot be changed and nothing was saved. Try again in a minute.");
-      return;
-    }
-  }
-    
-  // Update Notecard Product UID (requires reinitialization)
-  bool productUidChanged = false;
-  
-  const char *newProductUid = settings["productUid"] | "";
-  // Only update if value is provided/non-empty or if we want to allow clearing it?
-  // JS always sends a value (trimmed).
-  if (settings.containsKey("productUid") && strcmp(gConfig.productUid, newProductUid) != 0) {
-    strlcpy(gConfig.productUid, newProductUid, sizeof(gConfig.productUid));
-    productUidChanged = true;
-  }
-
-  // Update GitHub Route Alias (Notehub route used to proxy GitHub API calls)
-  if (settings.containsKey("githubRouteAlias")) {
-    if (strlen(settings["githubRouteAlias"] | "") >= sizeof(gConfig.githubRouteAlias)) {
-      respondStatus(client, 400, "GitHub route alias is too long (max 31 characters)");
-      return;
-    }
-    strlcpy(gConfig.githubRouteAlias, settings["githubRouteAlias"] | "", sizeof(gConfig.githubRouteAlias));
-  }
-
-  // Update server fleet (requires reinitialization if changed)
-  if (settings.containsKey("serverFleet")) {
-    const char *newFleet = settings["serverFleet"] | "tankalarm-server";
-    if (strcmp(gConfig.serverFleet, newFleet) != 0) {
-      strlcpy(gConfig.serverFleet, newFleet, sizeof(gConfig.serverFleet));
-      productUidChanged = true;  // Reinitialize Notecard to apply new fleet
-    }
-  }
-
-  // Update SMS settings
-  if (settings.containsKey("smsPrimary")) {
-    strlcpy(gConfig.smsPrimary, settings["smsPrimary"] | "", sizeof(gConfig.smsPrimary));
-  }
-  if (settings.containsKey("smsSecondary")) {
-    strlcpy(gConfig.smsSecondary, settings["smsSecondary"] | "", sizeof(gConfig.smsSecondary));
-  }
-  if (settings.containsKey("smsOnHigh")) {
-    gConfig.smsOnHigh = settings["smsOnHigh"] | false;
-  }
-  if (settings.containsKey("smsOnLow")) {
-    gConfig.smsOnLow = settings["smsOnLow"] | false;
-  }
-  if (settings.containsKey("smsOnClear")) {
-    gConfig.smsOnClear = settings["smsOnClear"] | false;
-  }
-  if (settings.containsKey("serverDownSmsEnabled")) {
-    gConfig.serverDownSmsEnabled = settings["serverDownSmsEnabled"] | true;
-  }
-
-  // Update viewer device setting
-  bool viewerChanged = false;
-  if (settings.containsKey("viewerEnabled")) {
-    bool newVal = settings["viewerEnabled"] | false;
-    if (newVal != gConfig.viewerEnabled) {
-      viewerChanged = true;
-    }
-    gConfig.viewerEnabled = newVal;
-  }
-
-  // #313 follow-up: viewer network profile. Validates dotted-quad fields; a new
-  // revision epoch is stamped only when something actually changed, so the
-  // viewer is not asked to re-apply an identical profile.
-  if (settings["viewerNet"].is<JsonObject>()) {
-    JsonObject vn = settings["viewerNet"];
-    uint8_t octets[4];
-    uint8_t newMode = vn["m"] | 0;
-    if (newMode > 1) newMode = 0;
-    char newIp[16], newGw[16], newSn[16], newDns[16];
-    strlcpy(newIp, vn["ip"] | "", sizeof(newIp));
-    strlcpy(newGw, vn["gw"] | "", sizeof(newGw));
-    strlcpy(newSn, vn["sn"] | "", sizeof(newSn));
-    strlcpy(newDns, vn["dns"] | "", sizeof(newDns));
-    // Reject malformed addresses (empty = "keep viewer default" and is allowed,
-    // except static mode requires an IP).
-    if (newIp[0] && !parseDottedQuad(newIp, octets)) {
-      respondStatus(client, 400, "Invalid viewer IP address");
-      return;
-    }
-    if (newMode == 1 && !newIp[0]) {
-      respondStatus(client, 400, "Static viewer mode requires an IP address");
-      return;
-    }
-    if (newGw[0] && !parseDottedQuad(newGw, octets)) {
-      respondStatus(client, 400, "Invalid viewer gateway");
-      return;
-    }
-    if (newSn[0] && !parseDottedQuad(newSn, octets)) {
-      respondStatus(client, 400, "Invalid viewer subnet mask");
-      return;
-    }
-    if (newDns[0] && !parseDottedQuad(newDns, octets)) {
-      respondStatus(client, 400, "Invalid viewer DNS");
-      return;
-    }
-    bool netChanged = (newMode != gConfig.viewerNetMode) ||
-                      (strcmp(newIp, gConfig.viewerNetIp) != 0) ||
-                      (strcmp(newGw, gConfig.viewerNetGateway) != 0) ||
-                      (strcmp(newSn, gConfig.viewerNetSubnet) != 0) ||
-                      (strcmp(newDns, gConfig.viewerNetDns) != 0);
-    if (netChanged) {
-      gConfig.viewerNetMode = newMode;
-      strlcpy(gConfig.viewerNetIp, newIp, sizeof(gConfig.viewerNetIp));
-      strlcpy(gConfig.viewerNetGateway, newGw, sizeof(gConfig.viewerNetGateway));
-      strlcpy(gConfig.viewerNetSubnet, newSn, sizeof(gConfig.viewerNetSubnet));
-      strlcpy(gConfig.viewerNetDns, newDns, sizeof(gConfig.viewerNetDns));
-      double nowEpoch = currentEpoch();
-      gConfig.viewerNetRev = (nowEpoch > gConfig.viewerNetRev) ? nowEpoch : (gConfig.viewerNetRev + 1.0);
-      viewerChanged = true;  // push a fresh summary below so the profile lands promptly
-    }
-  }
-
-  // Update firmware update policy
-  if (settings.containsKey("updatePolicy")) {
-    uint8_t pol = settings["updatePolicy"] | 0;
-    gConfig.updatePolicy = (pol <= UPDATE_POLICY_AUTO_DFU) ? pol : UPDATE_POLICY_DISABLED;
-  }
-  if (settings.containsKey("checkClientVersionAlerts")) {
-    gConfig.checkClientVersionAlerts = settings["checkClientVersionAlerts"] | true;
-  }
-  if (settings.containsKey("checkViewerVersionAlerts")) {
-    gConfig.checkViewerVersionAlerts = settings["checkViewerVersionAlerts"] | true;
-  }
-
-  // Update daily email settings with validation and schedule tracking
-  bool dailyScheduleChanged = false;
-  if (settings.containsKey("dailyHour")) {
-    int hour = settings["dailyHour"] | 5;
-    // Validate hour range (0-23)
-    if (hour < 0) {
-      hour = 0;
-    } else if (hour > 23) {
-      hour = 23;
-    }
-    if (hour != gConfig.dailyHour) {
-      dailyScheduleChanged = true;
-    }
-    gConfig.dailyHour = hour;
-  }
-  if (settings.containsKey("dailyMinute")) {
-    int minute = settings["dailyMinute"] | 0;
-    // Validate minute range (0-59)
-    if (minute < 0) {
-      minute = 0;
-    } else if (minute > 59) {
-      minute = 59;
-    }
-    if (minute != gConfig.dailyMinute) {
-      dailyScheduleChanged = true;
-    }
-    gConfig.dailyMinute = minute;
-  }
-  if (settings.containsKey("dailyEmail")) {
-    strlcpy(gConfig.dailyEmail, settings["dailyEmail"] | "", sizeof(gConfig.dailyEmail));
-  }
-
-  // Update FTP settings
-  if (settings["ftp"]) {
-    JsonObject ftpObj = settings["ftp"];
-    if (ftpObj.containsKey("enabled")) {
-      gConfig.ftpEnabled = ftpObj["enabled"] | false;
-    }
-    if (ftpObj.containsKey("passive")) {
-      gConfig.ftpPassive = ftpObj["passive"] | true;
-    }
-    if (ftpObj.containsKey("backupOnChange")) {
-      gConfig.ftpBackupOnChange = ftpObj["backupOnChange"] | false;
-    }
-    // #313-2b: history archive flag rides the FTP settings payload; it lives in
-    // gHistorySettings (persisted separately in history_settings.json).
-    if (ftpObj.containsKey("archiveHistory")) {
-      bool archOn = ftpObj["archiveHistory"] | true;
-      if (archOn != gHistorySettings.ftpArchiveEnabled) {
-        gHistorySettings.ftpArchiveEnabled = archOn;
-        saveHistorySettings();
-      }
-    }
-    if (ftpObj.containsKey("restoreOnBoot")) {
-      gConfig.ftpRestoreOnBoot = ftpObj["restoreOnBoot"] | false;
-    }
-    if (ftpObj.containsKey("host")) {
-      strlcpy(gConfig.ftpHost, ftpObj["host"] | "", sizeof(gConfig.ftpHost));
-    }
-    if (ftpObj.containsKey("port")) {
-      uint32_t port = ftpObj["port"] | 21;
-      // Validate port range (1-65535)
-      if (port > 0 && port <= 65535UL) {
-        gConfig.ftpPort = (uint16_t)port;
-      } else {
-        gConfig.ftpPort = 21;
-      }
-    }
-    if (ftpObj.containsKey("user")) {
-      if (strlen(ftpObj["user"] | "") >= sizeof(gConfig.ftpUser)) {
-        respondStatus(client, 400, "FTP user is too long (max 31 characters)");
-        return;
-      }
-      strlcpy(gConfig.ftpUser, ftpObj["user"] | "", sizeof(gConfig.ftpUser));
-    }
-    if (ftpObj.containsKey("pass")) {
-      if (strlen(ftpObj["pass"] | "") >= sizeof(gConfig.ftpPass)) {
-        respondStatus(client, 400, "FTP password is too long (max 31 characters)");
-        return;
-      }
-      strlcpy(gConfig.ftpPass, ftpObj["pass"] | "", sizeof(gConfig.ftpPass));
-    }
-    if (ftpObj.containsKey("path")) {
-      strlcpy(gConfig.ftpPath, ftpObj["path"] | "/tankalarm/server", sizeof(gConfig.ftpPath));
-    }
-    if (ftpObj.containsKey("ftpsEnabled")) {
-      gConfig.ftpsEnabled = ftpObj["ftpsEnabled"] | false;
-    }
-    if (ftpObj.containsKey("ftpsTrustMode")) {
-      uint8_t mode = ftpObj["ftpsTrustMode"] | 0;
-      gConfig.ftpsTrustMode = (mode <= 1) ? mode : 0;
-    }
-    if (ftpObj.containsKey("ftpsFingerprint")) {
-      strlcpy(gConfig.ftpsFingerprint, ftpObj["ftpsFingerprint"] | "", sizeof(gConfig.ftpsFingerprint));
-    }
-    if (ftpObj.containsKey("ftpsTlsServerName")) {
-      strlcpy(gConfig.ftpsTlsServerName, ftpObj["ftpsTlsServerName"] | "", sizeof(gConfig.ftpsTlsServerName));
-    }
-  }
-
-  // These settings take the place of a saved configuration that could not be read.
-  if (!saveConfigOverUnread(gConfig)) {
-    respondStatus(client, 500, "Failed to save settings to local storage");
+  if (!setServerSettings(client, settings, true)) {
     return;
-  }
-  gConfigDirty = false;
-  if (gConfig.ftpEnabled && gConfig.ftpBackupOnChange) {
-    armFtpAutoBackup();
-  }
-  
-  // Reschedule daily email if time changed
-  if (dailyScheduleChanged) {
-    scheduleNextDailyEmail();
-  }
-
-  // Handle viewer enable/disable
-  if (viewerChanged) {
-    if (gConfig.viewerEnabled) {
-      scheduleNextViewerSummary();
-      // #313 follow-up: also publish immediately so a new network profile (or a
-      // freshly enabled viewer) gets its summary within the next Notehub sync
-      // instead of waiting for the next 6-hour slot.
-      publishViewerSummary();
-      Serial.println(F("Viewer device enabled/updated - summary published"));
-    } else {
-      gNextViewerSummaryEpoch = 0.0;
-      Serial.println(F("Viewer device disabled"));
-    }
-  }
-  
-  // Reinitialize Notecard if Product UID changed
-  if (productUidChanged) {
-    Serial.println(F("Product UID changed, reinitializing Notecard..."));
-    initializeNotecard();
   }
 
   // Respond with success
@@ -24607,6 +25052,20 @@ static SensorCalibration *findSensorCalibration(const char *clientUid, uint8_t s
   return nullptr;
 }
 
+// The place that one more sensor's calibration can have: the next one, or, when all have been
+// given, that of a sensor without a reading in use (one that was reset). nullptr when there is none.
+static SensorCalibration *freeSensorCalibration() {
+  if (gSensorCalibrationCount < MAX_CALIBRATION_SENSORS) {
+    return &gSensorCalibrations[gSensorCalibrationCount];
+  }
+  for (uint8_t i = 0; i < gSensorCalibrationCount; ++i) {
+    if (gSensorCalibrations[i].entryCount == 0 && !gSensorCalibrations[i].hasLearnedCalibration) {
+      return &gSensorCalibrations[i];
+    }
+  }
+  return nullptr;
+}
+
 static SensorCalibration *findOrCreateSensorCalibration(const char *clientUid, uint8_t sensorIndex) {
   if (!clientUid || strlen(clientUid) == 0) {
     return nullptr;
@@ -24621,8 +25080,11 @@ static SensorCalibration *findOrCreateSensorCalibration(const char *clientUid, u
   }
   
   // Create new entry if space available
-  if (gSensorCalibrationCount < MAX_CALIBRATION_SENSORS) {
-    SensorCalibration *cal = &gSensorCalibrations[gSensorCalibrationCount++];
+  SensorCalibration *cal = freeSensorCalibration();
+  if (cal) {
+    if (gSensorCalibrationCount < MAX_CALIBRATION_SENSORS) {
+      gSensorCalibrationCount++;
+    }
     memset(cal, 0, sizeof(SensorCalibration));
     strlcpy(cal->clientUid, clientUid, sizeof(cal->clientUid));
     cal->sensorIndex = sensorIndex;
@@ -24651,9 +25113,10 @@ struct CalibrationPoint {
 // Multiple linear regression using calibration log entries
 // Model: level = slope * sensorReading + tempCoef * (temp - refTemp) + offset
 // Falls back to simple linear regression if insufficient temperature data
-static void recalculateCalibration(SensorCalibration *cal) {
+// false when the log could not be read: the calibration is then as it was before.
+static bool recalculateCalibration(SensorCalibration *cal) {
   if (!cal) {
-    return;
+    return false;
   }
   
 #ifdef FILESYSTEM_AVAILABLE
@@ -24671,11 +25134,11 @@ static void recalculateCalibration(SensorCalibration *cal) {
         // sent to the client in its place.
         posix_log_error("fopen", "/fs/calibration_log.txt");
         Serial.println(F("Calibration log could not be read: the calibration is kept as it was"));
-        return;
+        return false;
       }
       cal->hasLearnedCalibration = false;
       cal->hasTempCompensation = false;
-      return;
+      return true;
     }
     
     bool logUnread = false;  // a read failed, or there was no memory for a line
@@ -24743,8 +25206,8 @@ static void recalculateCalibration(SensorCalibration *cal) {
         }
       }
       
-      // Only include valid sensor readings (4-20mA range)
-      if (sensorReading >= 4.0f && sensorReading <= 20.0f && verifiedLevel >= 0.0f) {
+      // Only include valid sensor readings
+      if (loopCurrentIsReading(sensorReading) && verifiedLevel >= 0.0f) {
         points[totalCount].sensorReading = sensorReading;
         points[totalCount].verifiedLevel = verifiedLevel;
         points[totalCount].temperature = temperature;
@@ -24765,20 +25228,20 @@ static void recalculateCalibration(SensorCalibration *cal) {
     if (logUnread) {
       // A fit from a part of the sensor's points is not its calibration.
       Serial.println(F("Calibration log was not read whole: the calibration is kept as it was"));
-      return;
+      return false;
     }
   #else
     if (!LittleFS.exists(CALIBRATION_LOG_PATH)) {
       cal->hasLearnedCalibration = false;
       cal->hasTempCompensation = false;
-      return;
+      return true;
     }
     
     File file = LittleFS.open(CALIBRATION_LOG_PATH, "r");
     if (!file) {
       cal->hasLearnedCalibration = false;
       cal->hasTempCompensation = false;
-      return;
+      return true;
     }
     
     while (file.available() && totalCount < MAX_CALIBRATION_ENTRIES) {
@@ -24825,7 +25288,7 @@ static void recalculateCalibration(SensorCalibration *cal) {
         }
       }
       
-      if (sensorReading >= 4.0f && sensorReading <= 20.0f && verifiedLevel >= 0.0f) {
+      if (loopCurrentIsReading(sensorReading) && verifiedLevel >= 0.0f) {
         points[totalCount].sensorReading = sensorReading;
         points[totalCount].verifiedLevel = verifiedLevel;
         points[totalCount].temperature = temperature;
@@ -24866,7 +25329,7 @@ static void recalculateCalibration(SensorCalibration *cal) {
   if (totalCount < 2) {
     cal->hasLearnedCalibration = false;
     cal->hasTempCompensation = false;
-    return;
+    return true;
   }
   
   // Decide whether to use temperature compensation
@@ -24971,7 +25434,6 @@ static void recalculateCalibration(SensorCalibration *cal) {
       cal->hasTempCompensation = true;
       cal->hasLearnedCalibration = true;
       cal->lastCalibrationEpoch = currentEpoch();
-      computeImpliedSpecificGravity(cal);
       
       Serial.print(F("Calibration updated (with temp) for "));
       Serial.print(cal->clientUid);
@@ -24988,7 +25450,7 @@ static void recalculateCalibration(SensorCalibration *cal) {
       Serial.print(F(" ("));
       Serial.print(tempCount);
       Serial.println(F(" temp points)"));
-      return;
+      return true;
     }
   }
   
@@ -25009,7 +25471,7 @@ static void recalculateCalibration(SensorCalibration *cal) {
   if (fabs(denominator) < 0.0001f) {
     cal->hasLearnedCalibration = false;
     cal->hasTempCompensation = false;
-    return;
+    return true;
   }
   
   cal->learnedSlope = (n * sumXY - sumX * sumY) / denominator;
@@ -25034,7 +25496,6 @@ static void recalculateCalibration(SensorCalibration *cal) {
   cal->hasTempCompensation = false;
   cal->hasLearnedCalibration = true;
   cal->lastCalibrationEpoch = currentEpoch();
-  computeImpliedSpecificGravity(cal);
   
   Serial.print(F("Calibration updated for "));
   Serial.print(cal->clientUid);
@@ -25051,33 +25512,75 @@ static void recalculateCalibration(SensorCalibration *cal) {
   cal->hasLearnedCalibration = false;
   cal->hasTempCompensation = false;
 #endif
+  return true;
+}
+
+// Whether the configuration that this server holds for the client, which is what the client was
+// last sent, gives the sensor a learned calibration. One that is gone here is told to the client
+// for as long as this says so: memory no longer knows of it by then, and a client that could not be
+// told at the first try would keep it. true also when there is no memory to look: the dispatch then
+// finds none either, and says so.
+static bool clientConfigHasCalibration(const char *clientUid, uint8_t sensorIndex) {
+  const ClientConfigSnapshot *snap = findClientConfigSnapshot(clientUid);
+  if (!snap || snap->payload[0] == '\0') return false;
+  JsonDocument doc;
+  if (deserializeJson(doc, snap->payload) == DeserializationError::NoMemory) return true;
+  for (JsonObjectConst sensor : doc["sensors"].as<JsonArrayConst>()) {
+    if ((sensor["number"] | 0) == sensorIndex && (sensor["calHasCal"] | false)) return true;
+  }
+  return false;
+}
+
+// Whether the client has said that it uses the configuration that this server holds for it. One
+// that it refused, or that never reached it (dispatchPendingConfigs() gives up after a few tries),
+// leaves it with the one before.
+static bool clientHasTakenConfig(const char *clientUid) {
+  const ClientConfigSnapshot *snap = findClientConfigSnapshot(clientUid);
+  return snap && clientConfigAnswered(*snap) && strcmp(snap->lastAckStatus, "applied") == 0;
 }
 
 // Re-push the client's cached configuration so freshly learned calibration coefficients reach
-// the device (v1.6.15 calibration sync, P1-5). dispatchClientConfig re-injects the current
-// calibration and bumps the calibration version, so once the client ACKs it will echo the new
-// "cv" and the server stops overriding its level.
-static void redispatchConfigWithCalibration(const char *clientUid) {
+// the device (v1.6.15 calibration sync, P1-5), or so that a calibration that was reset leaves it.
+// dispatchClientConfig re-injects the current calibration and bumps the calibration version, so
+// once the client ACKs it will echo the new "cv" and the server stops overriding its level.
+// false when that failed and is not tried again: the client goes on with the calibration that it
+// has, for its alarms too, and the caller says so. (One that is cached and could not be queued goes
+// out later, from dispatchPendingConfigs(). Without a cached configuration there is nothing to
+// send, and the client was never given a calibration.)
+static bool redispatchConfigWithCalibration(const char *clientUid) {
   ClientConfigSnapshot *snap = findClientConfigSnapshot(clientUid);
-  if (!snap || snap->payload[0] == '\0') return;
+  if (!snap || snap->payload[0] == '\0') return true;
+  ConfigDispatchStatus status = ConfigDispatchStatus::OutOfMemory;
   JsonDocument doc;
   DeserializationError err = deserializeJson(doc, snap->payload);
   if (err) {
     Serial.print(F("Calibration re-dispatch: failed to parse cached config: "));
     Serial.println(err.c_str());
-    return;
+  } else {
+    status = dispatchClientConfig(clientUid, doc.as<JsonVariantConst>());
   }
-  dispatchClientConfig(clientUid, doc.as<JsonVariantConst>());
+  if (status == ConfigDispatchStatus::Ok || status == ConfigDispatchStatus::OkWithPurge ||
+      status == ConfigDispatchStatus::CachedOnly) {
+    return true;
+  }
+  char logMsg[96];
+  snprintf(logMsg, sizeof(logMsg), "Calibration not sent to client %s", clientUid);
+  addServerSerialLog(logMsg, "warn", "config");
+  return false;
 }
 
 // Appends the entry to the calibration log, then has the sensor's calibration fitted again from
-// the log (recalculateCalibration(), which does not say whether it could read the log).
+// the log (recalculateCalibration()).
 // false when the append did not report success (nothing is then fitted, saved or sent to the
 // client): the caller says so, where it used to answer "saved" for an entry that was dropped.
 // After a close that reported an error the entry can be in the log all the same, and entering it
 // again then stores it twice: the caller's answer asks to look at the log first.
+// `problem` is the answer to an entry that is in the log and has not, or not in all, the effect
+// that it should have; nullptr when there is none.
 static bool saveCalibrationEntry(const char *clientUid, uint8_t sensorIndex, double timestamp,
-                                  float sensorReading, float verifiedLevelInches, float temperatureF, const char *notes) {
+                                  float sensorReading, float verifiedLevelInches, float temperatureF, const char *notes,
+                                  const char *&problem) {
+  problem = nullptr;
 #ifdef FILESYSTEM_AVAILABLE
   // Format: clientUid\tsensorIndex\ttimestamp\tsensorReading\tverifiedLevel\ttemperatureF\tnotes
   // One line per entry, whatever the notes hold: they go in as one line of text, cut so that the
@@ -25115,19 +25618,23 @@ static bool saveCalibrationEntry(const char *clientUid, uint8_t sensorIndex, dou
   
   // Update calibration for this sensor
   SensorCalibration *cal = findOrCreateSensorCalibration(clientUid, sensorIndex);
-  if (cal) {
-    // recalculateCalibration will read the file and update entryCount
-    recalculateCalibration(cal);
+  // recalculateCalibration will read the file and update entryCount
+  if (cal && !recalculateCalibration(cal)) {
+    problem = "Calibration entry saved, but not used yet: the calibration log could not be read. The next reading of this sensor brings both in.";
+  } else if (cal) {
     if (!saveCalibrationData()) {
       // The entry is in the log, so the answer stays "saved", and what the fit made of the log is
       // in memory. Only the saved figures are behind: a restart reads the earlier ones, and they
       // stay until another entry for this sensor is fitted and saved.
       Serial.println(F("Calibration figures could not be saved; the entry itself is in the log"));
+      problem = "Calibration entry saved, but the new calibration could not be stored: a restart of the server brings back the one before. The next reading of this sensor stores it.";
     }
     // Push the freshly fitted coefficients to the client so its locally-computed level matches
-    // the server (P1-5). Only worth a config round-trip once we actually have a calibration.
-    if (cal->hasLearnedCalibration) {
-      redispatchConfigWithCalibration(clientUid);
+    // the server (P1-5). Only worth a config round-trip once we actually have a calibration, or
+    // when the new entry left none where the client was given one.
+    if ((cal->hasLearnedCalibration || clientConfigHasCalibration(clientUid, sensorIndex)) &&
+        !redispatchConfigWithCalibration(clientUid)) {
+      problem = "Calibration entry saved, but the client could not be told: its alarms go by the calibration that it had. Open its configuration and press Save Configuration to Device.";
     }
   }
   return true;
@@ -25349,8 +25856,10 @@ static bool saveCalibrationData() {
     for (uint8_t i = 0; i < gSensorCalibrationCount; ++i) {
       SensorCalibration &cal = gSensorCalibrations[i];
       // Format: uid\tsensorIndex\tslope\toffset\trSquared\tentryCount\thasLearned\tlastEpoch\ttempCoef\thasTempComp\ttempEntryCount
-      char line[128];
-      snprintf(line, sizeof(line), "%s\t%d\t%.6f\t%.2f\t%.4f\t%d\t%d\t%.0f\t%.6f\t%d\t%d\n",
+      // The line has room for the longest of each: one that was cut would lose its newline, and the
+      // next sensor's would go on in it.
+      char line[256];
+      snprintf(line, sizeof(line), "%.47s\t%d\t%.6f\t%.2f\t%.4f\t%d\t%d\t%.0f\t%.6f\t%d\t%d\n",
                cal.clientUid, cal.sensorIndex, cal.learnedSlope, cal.learnedOffset,
                cal.rSquared, cal.entryCount, cal.hasLearnedCalibration ? 1 : 0,
                cal.lastCalibrationEpoch, cal.learnedTempCoef,
@@ -25377,8 +25886,8 @@ static bool saveCalibrationData() {
     size_t expectedLen = 0;  // what output holds when every += had its memory
     for (uint8_t i = 0; i < gSensorCalibrationCount; ++i) {
       SensorCalibration &cal = gSensorCalibrations[i];
-      char line[128];
-      snprintf(line, sizeof(line), "%s\t%d\t%.6f\t%.2f\t%.4f\t%d\t%d\t%.0f\t%.6f\t%d\t%d\n",
+      char line[256];  // as above
+      snprintf(line, sizeof(line), "%.47s\t%d\t%.6f\t%.2f\t%.4f\t%d\t%d\t%.0f\t%.6f\t%d\t%d\n",
                cal.clientUid, cal.sensorIndex, cal.learnedSlope, cal.learnedOffset,
                cal.rSquared, cal.entryCount, cal.hasLearnedCalibration ? 1 : 0,
                cal.lastCalibrationEpoch, cal.learnedTempCoef,
@@ -25418,21 +25927,24 @@ static void handleCalibrationGet(EthernetClient &client) {
     obj["entryCount"] = cal.entryCount;
     obj["tempEntryCount"] = cal.tempEntryCount;
     obj["rSquared"] = cal.rSquared;
-    obj["lastCalibrationEpoch"] = cal.lastCalibrationEpoch;
-    obj["originalMaxValue"] = cal.originalMaxValue;
-    obj["sensorType"] = cal.sensorType;
+    addEpochSeconds(obj, "lastCalibrationEpoch", cal.lastCalibrationEpoch);
     // Quality metrics for warnings
     obj["minSensorMa"] = cal.minSensorMa;
     obj["maxSensorMa"] = cal.maxSensorMa;
     obj["minLevelInches"] = cal.minLevelInches;
     obj["maxLevelInches"] = cal.maxLevelInches;
-    // Implied SG (back-derived from learnedSlope) and drift from admin's fluid preset.
-    // 0.0 means "not derivable" (e.g., gas monitor, ultrasonic, or missing config).
-    obj["impliedSpecificGravity"] = cal.impliedSpecificGravity;
-    obj["sgDriftFromPreset"] = cal.specificGravityDriftFromPreset;
+    // What the sensor's range and fluid give, to hold the learned slope against
+    float configuredSg = 0.0f;
+    const float configured = configuredSlope(cal.clientUid, cal.sensorIndex, configuredSg);
+    if (configured != 0.0f) {
+      obj["configuredSlope"] = configured;
+    }
+    if (configuredSg > 0.0f) {
+      obj["configuredSpecificGravity"] = configuredSg;
+    }
   }
   
-  // Add recent calibration log entries
+  // Add recent calibration log entries: the newest, which are the last ones in the log
   // Format: clientUid\tsensorIndex\ttimestamp\tsensorReading\tverifiedLevel\ttemperatureF\tnotes
   JsonArray logsArr = doc["logs"].to<JsonArray>();
   
@@ -25451,10 +25963,9 @@ static void handleCalibrationGet(EthernetClient &client) {
     FILE *file = tankalarm_posix_fopen_saved("/fs/calibration_log.txt", "r");
     if (file) {
       char lineBuffer[256];
-      int count = 0;
       // A read that failed ends the loop: what it handed on is a part of a line, and a file
       // whose read failed is not read again (tankalarm_posix_file_size()).
-      while (fgets(lineBuffer, sizeof(lineBuffer), file) != nullptr && !ferror(file) && count < 50) {
+      while (fgets(lineBuffer, sizeof(lineBuffer), file) != nullptr && !ferror(file)) {
         String line = String(lineBuffer);
         line.trim();
         if (line.length() == 0) continue;
@@ -25508,6 +26019,9 @@ static void handleCalibrationGet(EthernetClient &client) {
         }
         
         if (!isValidClientUid(uid.c_str())) continue;  // entries logged before UID validation existed
+        if (logsArr.size() >= CALIBRATION_LOG_SHOWN) {
+          logsArr.remove(0);
+        }
         JsonObject logObj = logsArr.add<JsonObject>();
         logObj["clientUid"] = uid;
         logObj["sensorIndex"] = sensorIdx;
@@ -25518,7 +26032,6 @@ static void handleCalibrationGet(EthernetClient &client) {
           logObj["temperatureF"] = temperatureF;
         }
         logObj["notes"] = notes;
-        count++;
       }
       fclose(file);
     }
@@ -25526,8 +26039,7 @@ static void handleCalibrationGet(EthernetClient &client) {
     if (LittleFS.exists(CALIBRATION_LOG_PATH)) {
       File file = LittleFS.open(CALIBRATION_LOG_PATH, "r");
       if (file) {
-        int count = 0;
-        while (file.available() && count < 50) {
+        while (file.available()) {
           String line = file.readStringUntil('\n');
           line.trim();
           if (line.length() == 0) continue;
@@ -25576,6 +26088,9 @@ static void handleCalibrationGet(EthernetClient &client) {
           }
           
           if (!isValidClientUid(uid.c_str())) continue;  // entries logged before UID validation existed
+          if (logsArr.size() >= CALIBRATION_LOG_SHOWN) {
+            logsArr.remove(0);
+          }
           JsonObject logObj = logsArr.add<JsonObject>();
           logObj["clientUid"] = uid;
           logObj["sensorIndex"] = sensorIdx;
@@ -25586,7 +26101,6 @@ static void handleCalibrationGet(EthernetClient &client) {
             logObj["temperatureF"] = temperatureF;
           }
           logObj["notes"] = notes;
-          count++;
         }
         file.close();
       }
@@ -25600,6 +26114,18 @@ static void handleCalibrationGet(EthernetClient &client) {
     return;
   }
   respondJson(client, json);
+}
+
+// Whether a calibration can be changed now; answers the request when not. While the stored
+// calibrations are there and were not read, memory holds none of them: what the request saves would
+// be the calibration of one sensor in the place of all. And while the stored configurations are, the
+// client could not be given what comes of it.
+static bool calibrationCanChange(EthernetClient &client) {
+  if (storeUsable(STORE_CALIBRATION) && storeUsable(STORE_CLIENT_CONFIGS)) {
+    return true;
+  }
+  respondStatus(client, 503, F("The stored calibrations or client configurations could not be read just now, so nothing was changed. Try again in a minute."));
+  return false;
 }
 
 static void handleCalibrationPost(EthernetClient &client, const String &body) {
@@ -25616,10 +26142,7 @@ static void handleCalibrationPost(EthernetClient &client, const String &body) {
     return;
   }
 
-  // While the stored calibrations are there and were not read, memory holds none of them:
-  // what this request saves would be the calibration of one sensor in the place of all.
-  if (!storeUsable(STORE_CALIBRATION)) {
-    respondStatus(client, 503, F("The stored calibrations could not be read just now, so nothing was changed. Try again in a minute."));
+  if (!calibrationCanChange(client)) {
     return;
   }
   
@@ -25655,6 +26178,12 @@ static void handleCalibrationPost(EthernetClient &client, const String &body) {
     return;
   }
 
+  // Without a place for the sensor's calibration its readings would be kept and never used.
+  if (!findSensorCalibration(clientUid, sensorIndex) && !freeSensorCalibration()) {
+    respondStatus(client, 409, F("Not saved: the server has no room for the calibration of one more sensor. Reset one that is no longer needed, then enter this reading again."));
+    return;
+  }
+
   // Presence is a type check, not a truth test: 0 (empty tank, the 4 mA anchor) is a valid reference
   if (!doc["verifiedLevelInches"].is<float>()) {
     respondStatus(client, 400, F("Missing or invalid verifiedLevelInches"));
@@ -25668,10 +26197,11 @@ static void handleCalibrationPost(EthernetClient &client, const String &body) {
 
   // Optional fields
   float sensorReading = doc["sensorReading"].is<float>() ? doc["sensorReading"].as<float>() : 0.0f;
-  if (!(sensorReading >= 4.0f && sensorReading <= 20.0f)) {
-    // Fall back to the raw sensorMa from the sensor's latest telemetry (sent directly from the client)
+  if (!loopCurrentIsReading(sensorReading)) {
+    // The raw sensorMa from the sensor's latest telemetry (sent directly from the client). The page
+    // sends none of its own: what it has can be older than what the server has by now.
     sensorReading = 0.0f;
-    if (gSensorRecords[recIdx].sensorMa >= 4.0f && gSensorRecords[recIdx].sensorMa <= 20.0f) {
+    if (loopCurrentIsReading(gSensorRecords[recIdx].sensorMa)) {
       sensorReading = gSensorRecords[recIdx].sensorMa;
       Serial.print(F("Using raw sensorMa from telemetry: "));
       Serial.print(sensorReading, 2);
@@ -25696,7 +26226,7 @@ static void handleCalibrationPost(EthernetClient &client, const String &body) {
   const char *notes = doc["notes"].as<const char *>();
   
   // Validate sensor reading - warn if not in valid range
-  bool sensorReadingValid = (sensorReading >= 4.0f && sensorReading <= 20.0f);
+  bool sensorReadingValid = loopCurrentIsReading(sensorReading);
   
   // Fetch NWS weather data for temperature compensation
   // This will look up the client's GPS location and get a 6-hour average temperature
@@ -25724,11 +26254,10 @@ static void handleCalibrationPost(EthernetClient &client, const String &body) {
   
   // Save the calibration entry with temperature. An entry that did not reach the log is not
   // answered as saved: nothing was fitted from it, and the reading would be gone unnoticed.
-  // (After a close that reported an error it can be in the log all the same: hence the advice.
-  // A plain text, not F(): that one is made into a String first, which needs memory, and an open
-  // that found none is one way here.)
-  if (!saveCalibrationEntry(clientUid, sensorIndex, timestamp, sensorReading, verifiedLevelInches, temperatureF, notes)) {
-    respondStatus(client, 500, "Calibration entry not saved, or its save could not be confirmed. Reload the page and check the log before entering it again.");
+  // (After a close that reported an error it can be in the log all the same: hence the advice.)
+  const char *problem = nullptr;
+  if (!saveCalibrationEntry(clientUid, sensorIndex, timestamp, sensorReading, verifiedLevelInches, temperatureF, notes, problem)) {
+    respondStatus(client, 500, F("Calibration entry not saved, or its save could not be confirmed. Reload the page and check the log before entering it again."));
     return;
   }
   
@@ -25753,8 +26282,10 @@ static void handleCalibrationPost(EthernetClient &client, const String &body) {
   }
   
   if (!sensorReadingValid) {
-    Serial.println(F("Warning: Sensor reading not in valid 4-20mA range, entry logged but won't be used for regression"));
-    respondStatus(client, 200, F("Calibration entry saved (note: sensor reading outside 4-20mA range won't be used for calibration)"));
+    Serial.println(F("Warning: No sensor reading in the 4-20mA range, entry logged but won't be used for regression"));
+    respondStatus(client, 200, F("Calibration entry saved, but it won't be used: the server has no 4-20mA reading of this sensor"));
+  } else if (problem) {
+    respondStatus(client, 200, problem);
   } else {
     respondStatus(client, 200, responseMsg);
   }
@@ -25775,10 +26306,7 @@ static void handleCalibrationDelete(EthernetClient &client, const String &body) 
     return;
   }
 
-  // While the stored calibrations are there and were not read, memory holds none of them:
-  // what this request saves would be the calibration of one sensor in the place of all.
-  if (!storeUsable(STORE_CALIBRATION)) {
-    respondStatus(client, 503, F("The stored calibrations could not be read just now, so nothing was changed. Try again in a minute."));
+  if (!calibrationCanChange(client)) {
     return;
   }
   
@@ -25903,8 +26431,6 @@ static void handleCalibrationDelete(EthernetClient &client, const String &body) 
     }
     if (noMemory) {
       Serial.println(F("No memory to read the calibration log; calibration not reset"));
-      // (This function's 500 answers are plain texts, not F(): that one is made into a String
-      // first, which needs memory too.)
       respondStatus(client, 500, "Not enough memory to read the calibration log; calibration not reset");
       return;
     }
@@ -26003,6 +26529,7 @@ static void handleCalibrationDelete(EthernetClient &client, const String &body) 
   // open or read from one that holds no such entries.)
   if (foundCalibration) {
     SensorCalibration &cal = gSensorCalibrations[calIdx];
+    const SensorCalibration before = cal;
     cal.learnedSlope = 0.0f;
     cal.learnedOffset = 0.0f;
     cal.learnedTempCoef = 0.0f;
@@ -26016,14 +26543,24 @@ static void handleCalibrationDelete(EthernetClient &client, const String &body) 
     cal.maxSensorMa = 0.0f;
     cal.minLevelInches = 0.0f;
     cal.maxLevelInches = 0.0f;
+
+    // Where the reset cannot be saved it is not made: here it would hold until a restart alone,
+    // which reads the figures saved before, and the client would not have heard of it. Until the
+    // next try both go on with the calibration as it was.
+    if (!saveCalibrationData()) {
+      cal = before;
+      respondStatus(client, 500, "The readings of this sensor are deleted, but its calibration could not be reset and stays in use. Press Reset again in a minute.");
+      return;
+    }
     Serial.println(F("SensorCalibration entry reset"));
   }
 
-  // Save the reset. Where that fails it holds only until a restart, which reads the figures saved
-  // before: the caller is told, and can ask again. Without an entry nothing was reset, and there
-  // is nothing to save.
-  if (foundCalibration && !saveCalibrationData()) {
-    respondStatus(client, 500, "Calibration reset, but saving it failed; it may come back after a restart");
+  // The client works out its own level, and its alarms, with the line that it was given: its
+  // configuration goes to it once more, without it. Also when it went before and the client has not
+  // said that it uses it: it can still have the line then.
+  if ((clientConfigHasCalibration(clientUid, sensorIndex) || !clientHasTakenConfig(clientUid)) &&
+      !redispatchConfigWithCalibration(clientUid)) {
+    respondStatus(client, 500, "Calibration reset, but the client could not be told: its alarms go by the old one. Press Reset again in a minute.");
     return;
   }
   
@@ -26089,7 +26626,7 @@ static void handleTransmissionLogGet(EthernetClient &client) {
     const TransmissionLogEntry &e = gTransmissionLog[idx];
 
     JsonObject obj = entries.add<JsonObject>();
-    obj["timestamp"] = e.timestamp;
+    obj["timestamp"] = (uint32_t)e.timestamp;  // whole seconds: a double can be written with 7 digits
     obj["site"] = e.siteName;
     obj["client"] = e.clientUid;
     obj["type"] = e.messageType;
@@ -26110,7 +26647,9 @@ static void handleTransmissionLogGet(EthernetClient &client) {
 static void handleGitHubUpdateStatusGet(EthernetClient &client) {
   JsonDocument doc;
   doc["available"] = gGitHubUpdateAvailable;
-  doc["latestVersion"] = gGitHubLatestVersion[0] ? gGitHubLatestVersion : FIRMWARE_VERSION;
+  const char *newestVersion = compareFirmwareVersions(gGitHubLatestVersion, FIRMWARE_VERSION) > 0
+                                  ? gGitHubLatestVersion : FIRMWARE_VERSION;
+  doc["latestVersion"] = newestVersion;
   doc["currentVersion"] = FIRMWARE_VERSION;
   doc["releaseUrl"] = gGitHubReleaseUrl;
   doc["assetAvailable"] = gGitHubAssetAvailable;
@@ -26119,23 +26658,25 @@ static void handleGitHubUpdateStatusGet(EthernetClient &client) {
   doc["assetSha256"] = gGitHubAssetSha256;
   doc["directInstallReady"] = isGitHubDirectUpdateReady();
   doc["assetNamingConvention"] = "TankAlarm-Server-vX.Y.Z.bin / TankAlarm-FTPS-Test-vX.Y.Z.bin";
-  // Count clients whose firmware lags behind the latest GitHub release.
-  // Only meaningful once we have a confirmed latest version from GitHub.
+  // Clients that lag behind the newest version that this server knows of: its own, unless GitHub
+  // has named a newer one. The server and the clients share one version number.
   uint8_t outdatedCount = 0;
-  if (gConfig.checkClientVersionAlerts && gGitHubLatestVersion[0] != '\0') {
+  if (gConfig.checkClientVersionAlerts) {
     for (uint8_t i = 0; i < gClientMetadataCount; ++i) {
       const ClientMetadata &m = gClientMetadata[i];
-      if (m.firmwareVersion[0] != '\0' &&
-          compareFirmwareVersions(m.firmwareVersion, gGitHubLatestVersion) < 0) {
+      if (m.firmwareVersion[0] != '\0' && compareFirmwareVersions(m.firmwareVersion, newestVersion) < 0) {
         ++outdatedCount;
       }
     }
   }
   doc["outdatedClientCount"] = outdatedCount;
   doc["outdatedViewerCount"] = 0;  // Reserved: viewer version tracking not yet implemented
-  // Signal that a Notehub DFU update is pending and ALERT_DFU policy is active.
-  // AUTO_DFU applies the update automatically, so no dashboard alert is needed for that policy.
-  doc["dfuUpdateAvailable"] = (gConfig.updatePolicy == UPDATE_POLICY_ALERT_DFU) && gDfuUpdateAvailable;
+  // An update that waits in Notehub, where the policy asks for the alert. A server that would
+  // install it by itself needs none; one that cannot tells of it under that policy too.
+  doc["dfuUpdateAvailable"] = newerFirmwareWaits() &&
+                              (gConfig.updatePolicy == UPDATE_POLICY_ALERT_DFU ||
+                               (gConfig.updatePolicy == UPDATE_POLICY_AUTO_DFU && !SERVER_INSTALLS_UPDATES));
+  doc["dfuVersion"] = gDfuVersion;
   String responseStr;
   serializeJson(doc, responseStr);
   respondJson(client, responseStr);
@@ -26170,6 +26711,7 @@ static void handleDfuStatusGet(EthernetClient &client) {
   doc["dfuMode"] = gDfuMode;
   doc["dfuInProgress"] = gDfuInProgress;
   doc["dfuError"] = gDfuError;
+  doc["canInstall"] = SERVER_INSTALLS_UPDATES;
   doc["updatePolicy"] = gConfig.updatePolicy;
   doc["githubAssetAvailable"] = gGitHubAssetAvailable;
   doc["githubDirectReady"] = isGitHubDirectUpdateReady();
@@ -26189,8 +26731,8 @@ static void handleDfuStatusGet(EthernetClient &client) {
   doc["voltage"] = bestVoltage;
   doc["notecardVoltage"] = gNotecardVoltage;
   doc["inputVoltage"] = gInputVoltage;
-  doc["voltageEpoch"] = gVoltageEpoch;
-  doc["serverTime"] = currentEpoch();
+  addEpochSeconds(doc.as<JsonObject>(), "voltageEpoch", gVoltageEpoch);
+  addEpochSeconds(doc.as<JsonObject>(), "serverTime", currentEpoch());
   String responseStr;
   serializeJson(doc, responseStr);
   respondJson(client, responseStr);
@@ -26255,7 +26797,6 @@ static void handleDebugSensors(EthernetClient &client, const String &method, con
     uint8_t removed = deduplicateSensorRecordsLinear();
     if (removed > 0) {
       saveSensorRegistry();
-      gSensorRegistryDirty = false;
     }
     String rsp = "{\"removed\":" + String(removed) + ",\"remaining\":" + String(gSensorRecordCount) + "}";
     respondJson(client, rsp);
@@ -26376,6 +26917,11 @@ static void handleDfuEnablePost(EthernetClient &client, const String &body) {
   // Require valid PIN for authentication
   const char *pinValue = doc["pin"].as<const char *>();
   if (!requireValidPin(client, pinValue)) {
+    return;
+  }
+
+  if (!SERVER_INSTALLS_UPDATES) {
+    respondStatus(client, 409, F("This server is updated over USB: it cannot install an update by itself"));
     return;
   }
 

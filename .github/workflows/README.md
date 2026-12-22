@@ -27,7 +27,7 @@ What runs on GitHub for this repository, when, and how to run the same thing on 
 | `compile-optaview` | Compiles the bench tool OptaView, with all warnings |
 | `optaview-page` | Uses OptaView's web page in a browser, with a simulated solar charger behind it |
 | `check-version` | Pushes only: has `FIRMWARE_VERSION` changed? |
-| `build-firmware` | Pushes only, and only after a version change and when the first three jobs passed. Builds the Client, Server and FTPS test firmware and commits the files to `firmware/112025/`. It does **not** build the Viewer |
+| `build-firmware` | Pushes only, and only after a version change and when the first three jobs passed. Builds the Client, Server, Viewer and FTPS test firmware and commits the files to `firmware/112025/` |
 
 The two OptaView jobs never hold up `build-firmware`.
 

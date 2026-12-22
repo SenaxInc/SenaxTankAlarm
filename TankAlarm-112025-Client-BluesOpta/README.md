@@ -149,7 +149,7 @@ The Client takes the battery's voltage from the SunSaver MPPT if one is set up, 
 
 The voltage goes along with each reading and the daily report (with the lowest and highest since the last report), and decides the [power states](../Tutorials/Tutorials-112025/CLIENT_INSTALLATION_GUIDE.md#on-a-battery).
 
-**Alerts.** With a SunSaver they are the charger's, by the limits above. With a divider they come from the battery type on the configuration page:
+**Alerts.** With a SunSaver they are the charger's, by the limits above. With a divider they come from the battery type on the configuration page, and one that lasts is sent again after an hour (up to v2.3.1 a critical battery sent one, with a text, at every reading):
 
 **Battery Type Defaults** (for 12V, doubled for 24V):
 
@@ -162,7 +162,7 @@ The voltage goes along with each reading and the daily report (with the lowest a
 | LiPo (1 cell) | 3.2 | 3.0 | 4.6 |
 | Custom | 11.5 | 11.0 | 15.0 |
 
-There are no fields for limits of your own; *Custom* means the last row. The limits of the power states are apart from these and are not doubled for 24V.
+There are no fields for limits of your own; *Custom* means the last row. The limits of the power states are apart from these. They are doubled for 24V too, but not in firmware up to v2.3.1.
 
 ## Daily Report When Memory Is Short
 
