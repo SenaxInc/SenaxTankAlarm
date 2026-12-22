@@ -2,7 +2,7 @@
 
 The server's web pages, shown with an invented fleet of three sites. The [dashboard guide](../Tutorials/Tutorials-112025/DASHBOARD_GUIDE.md) says what each part does.
 
-To see the pages live on a PC without a board, run `node .github/scripts/page_screenshots.js --serve` in the repository and open http://127.0.0.1:8080/login (any PIN).
+To see the pages live on a PC without a board, run `node .github/scripts/page_screenshots.js --serve` in the repository and open http://127.0.0.1:8080/login (any four digits as PIN).
 
 ## Dashboard
 Every site with a card per sensor: value, change over 24 hours, trend, alarm, and the buttons for that sensor.

@@ -74,7 +74,7 @@ From harmless to drastic. After each one send `a`, then `d`.
 | `y` | Asks the Notecard to talk to Notehub now (`hub.sync`) | The Notecard works, but Notehub shows nothing new |
 | `u` | Writes the Product UID into the Notecard (`hub.set`). Enter it in the sketch first: `PRODUCT_UID`, near the top. | `product` is empty or wrong. The normal firmware also sets it at each start. |
 | `r` | Sets the Notecard's address back to 0x17 (`card.io`) | `a` found it at another address. The normal firmware looks at 0x17 only. |
-| `c` | Deletes the TankAlarm notes that wait in the Notecard to be sent | Old notes from a bench test would otherwise go out as real readings and alarms |
+| `c` | Deletes all notes that wait in the Notecard to be sent, the Server's texts and emails among them | Old notes from a bench test would otherwise go out as real readings and alarms |
 | `x` | Restores the Notecard's factory settings (`card.restore`). Asks you to type `RESTORE`. | Last resort |
 
 > ⚠️ `x` deletes every note that was not sent yet and the Notecard's settings, among them the Product UID (the normal firmware writes it again at its start). A changed I2C address and Wi-Fi settings survive it: use `r` for the address.

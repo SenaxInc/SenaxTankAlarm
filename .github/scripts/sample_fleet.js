@@ -4,8 +4,9 @@
 // are those the sketches send (sendClientDataJson(), sendHistoryJson(), handleContactsGet() and so
 // on), so a field that is renamed in a sketch has to be renamed here too, or the page shows a gap.
 //
-// NOW is fixed, and the browser that takes the pictures starts its clock there: a picture changes
-// only when its page does.
+// answersAt() gives them for a moment, in seconds since 1970. The pictures are all taken at NOW, where
+// the browser's clock starts too: a picture changes only when its page does. The pages that --serve
+// shows go by the computer's clock, as a browser does.
 
 'use strict';
 
@@ -19,250 +20,285 @@ const SOUTH = 'dev:860000000000002';
 const STATION = 'dev:860000000000003';
 const NEW_UNIT = 'dev:860000000000004';
 
-// One entry per sensor, as the server's registry holds it.
-const SENSORS = [
-  { c: NORTH, s: 'North Lease', n: 'Crude Tank', k: 1, un: 1, l: 112.4, ma: 11.02, st: 'currentLoop',
-    ot: 'tank', mu: 'inches', ct: 'Crude oil', d: 9.3, a: false, at: '', u: NOW - 22 * MINUTE },
-  { c: NORTH, s: 'North Lease', n: 'Water Tank', k: 2, un: 2, l: 121.8, ma: 11.61, st: 'currentLoop',
-    ot: 'tank', mu: 'inches', ct: 'Produced water', d: 14.6, a: true, at: 'high', u: NOW - 22 * MINUTE },
-  { c: SOUTH, s: 'South Lease', n: 'Wellhead', k: 1, un: 3, l: 31.8, ma: 14.17, st: 'currentLoop',
-    ot: 'gas', mu: 'psi', ct: 'Natural gas', d: -1.9, a: false, at: '', u: NOW - 5 * HOUR },
-  { c: STATION, s: 'Pump Station', n: 'Pump Engine', k: 1, un: 4, l: 1185, st: 'pulse',
-    ot: 'engine', mu: 'rpm', ct: '', d: 12, a: false, at: '', u: NOW - 8 * MINUTE },
-  { c: STATION, s: 'Pump Station', n: 'Sump Float', k: 2, un: 5, l: 0, st: 'digital',
-    ot: 'tank', mu: '', ct: 'Rain water', a: false, at: '', u: NOW - 8 * MINUTE },
-];
-
-const CLIENTS = [
-  { c: NORTH, s: 'North Lease', a: true, at: 'high', v: 12.98, ve: NOW - 9 * HOUR, fv: '2.3.1', os: 'ok',
-    sig: { bars: 3, rssi: -84, rat: 'lte', epoch: NOW - 9 * HOUR } },
-  { c: SOUTH, s: 'South Lease', a: false, v: 13.31, ve: NOW - 9 * HOUR, fv: '2.3.0', os: 'ok',
-    sig: { bars: 2, rssi: -97, rat: 'lte', epoch: NOW - 9 * HOUR },
-    sol: { init: 1, ok: 1, last: 1, spv: 1, ever: 1, epoch: NOW - 9 * HOUR } },
-  { c: STATION, s: 'Pump Station', a: false, v: 13.62, ve: NOW - 9 * HOUR, fv: '2.3.1', os: 'ok',
-    sig: { bars: 4, rssi: -71, rat: 'lte', epoch: NOW - 9 * HOUR } },
-];
-
-function clientList() {
-  const list = CLIENTS.map((client) => {
-    const ts = SENSORS.filter((s) => s.c === client.c).map((s) => {
-      const { c, s: site, ...rest } = s;
-      return rest;
-    });
-    const newest = ts.reduce((a, b) => (b.u > a.u ? b : a));
-    return { ...client, n: newest.n, k: newest.k, un: newest.un, l: newest.l, ma: newest.ma, u: newest.u,
-             ot: newest.ot, mu: newest.mu, ts, tc: ts.length };
-  });
-  list.push({ c: NEW_UNIT, s: '', n: 'Unconfigured Client', a: false, u: 0, tc: 0, fv: '2.3.1', os: 'ok',
-              lh: NOW - 14 * MINUTE });
-  return list;
-}
-
-function serverPart() {
-  return {
-    n: 'Tank Alarm Server', cf: 'tankalarm-clients', pu: 'com.example.dispatch:tankalarm', gra: '',
-    sp: '', ss: '', de: '', dh: 6, dm: 0, wrs: 60, soh: true, sol: true, soc: false, srh: 6, sds: true, ve: true,
-    vn: { m: 0, ip: '192.168.1.15', gw: '192.168.1.1', sn: '255.255.255.0', dns: '1.1.1.1' },
-    up: 1, ccva: true, cvva: false, pc: true, ps: false,
-    ftp: { enabled: true, passive: true, backupOnChange: true, restoreOnBoot: false, port: 21,
-           host: '192.168.1.50', user: 'tankalarm', path: '/tankalarm/server', passwordSet: true,
-           archiveHistory: true, ftpsEnabled: true, ftpsTrustMode: 0,
-           ftpsFingerprint: 'AB'.repeat(32), ftpsTlsServerName: 'nas.example.com' },
-  };
-}
-
-function clients() {
-  return { srv: serverPart(), si: 'dev:860000000000099', nde: NOW + 20 * HOUR, lse: NOW - 30,
-           fwv: '2.3.1', fwb: 'Jun 01 2026', sv: 5.02, sve: NOW - 10 * MINUTE, ncv: 5.02,
-           dfuAvail: false, dfuProg: false, cs: clientList() };
-}
-
-// Two readings a day, the last one the sensor's value now: `step` per reading, and back to the bottom
-// every `period` readings, when a truck has emptied the tank.
-function readings(sensor, step, period, noise) {
-  const out = [];
-  for (let i = 89; i >= 0; i--) {
-    const level = sensor.l - (i % period) * step + (i ? noise * Math.sin(i * 1.7) : 0);
-    out.push({ timestamp: sensor.u - i * DAY / 2, level: Math.round(level * 10) / 10 });
-  }
-  return out;
-}
-
-function history() {
-  const sensors = [
-    { s: SENSORS[0], heightInches: 180, readings: readings(SENSORS[0], 4.6, 21, 0.6) },
-    { s: SENSORS[1], heightInches: 144, readings: readings(SENSORS[1], 7.2, 15, 0.8) },
-    { s: SENSORS[2], heightInches: 0, readings: readings(SENSORS[2], -0.03, 90, 1.2) },
-  ].map((e) => ({ client: e.s.c, site: e.s.s, sensorIndex: e.s.k, userNumber: e.s.un, label: e.s.n,
-                  heightInches: e.heightInches, objectType: e.s.ot, measurementUnit: e.s.mu, sensorType: e.s.st,
-                  currentLevel: e.s.l, change24h: e.s.d, readings: e.readings }));
-  const voltage = [];
-  [[NORTH, 12.9], [SOUTH, 13.2]].forEach(([uid, v]) => {
-    for (let i = 60; i >= 0; i--) {
-      voltage.push({ timestamp: NOW - i * DAY / 2, client: uid,
-                     voltage: Math.round((v + 0.25 * Math.sin(i * 0.9)) * 100) / 100 });
-    }
-  });
-  const alarms = [
-    { timestamp: NOW - 40 * MINUTE, site: 'North Lease', clientUid: NORTH, sensorIndex: 2, type: 'HIGH', level: 120.4,
-      cleared: false },
-    { timestamp: NOW - 8 * DAY, site: 'North Lease', clientUid: NORTH, sensorIndex: 2, type: 'HIGH', level: 120.9,
-      cleared: true, clearedAt: NOW - 8 * DAY + 5 * HOUR },
-    { timestamp: NOW - 19 * DAY, site: 'North Lease', clientUid: NORTH, sensorIndex: 1, type: 'LOW', level: 11.7,
-      cleared: true, clearedAt: NOW - 18 * DAY },
+function answersAt(now) {
+  // One entry per sensor, as the server's registry holds it.
+  const SENSORS = [
+    { c: NORTH, s: 'North Lease', n: 'Crude Tank', k: 1, un: 1, l: 112.4, ma: 11.02, st: 'currentLoop',
+      ot: 'tank', mu: 'inches', ct: 'Crude oil', d: 9.3, a: false, at: '', u: now - 22 * MINUTE },
+    { c: NORTH, s: 'North Lease', n: 'Water Tank', k: 2, un: 2, l: 121.8, ma: 11.61, st: 'currentLoop',
+      ot: 'tank', mu: 'inches', ct: 'Produced water', d: 14.6, a: true, at: 'high', u: now - 22 * MINUTE },
+    { c: SOUTH, s: 'South Lease', n: 'Wellhead', k: 1, un: 3, l: 31.8, ma: 14.17, st: 'currentLoop',
+      ot: 'gas', mu: 'psi', ct: 'Natural gas', d: -1.9, a: false, at: '', u: now - 5 * HOUR },
+    { c: STATION, s: 'Pump Station', n: 'Pump Engine', k: 1, un: 4, l: 1185, st: 'pulse',
+      ot: 'engine', mu: 'rpm', ct: '', d: 12, a: false, at: '', u: now - 8 * MINUTE },
+    { c: STATION, s: 'Pump Station', n: 'Sump Float', k: 2, un: 5, l: 0, st: 'digital',
+      ot: 'tank', mu: '', ct: 'Rain water', a: false, at: '', u: now - 8 * MINUTE },
   ];
-  return { sensors, alarms, voltage,
-           settings: { hotTierDays: 90, warmTierMonths: 24, ftpArchiveEnabled: true, lastFtpSync: NOW - 12 * DAY,
-                       lastPrune: NOW - 9 * HOUR, totalPruned: 0 },
-           dataInfo: { source: 'hot', hotTierSnapshots: 270, ftpConfigured: true, warmTierAvailable: true,
-                       coldTierAvailable: true, maxRangeWithoutFtp: 820, maxRangeLabel: 'All data' } };
-}
 
-function contacts() {
+  const CLIENTS = [
+    { c: NORTH, s: 'North Lease', a: true, at: 'high', v: 12.98, ve: now - 9 * HOUR, fv: '2.3.1', os: 'ok',
+      sig: { bars: 3, rssi: -84, rat: 'lte', epoch: now - 9 * HOUR } },
+    { c: SOUTH, s: 'South Lease', a: false, v: 13.31, ve: now - 9 * HOUR, fv: '2.3.0', os: 'ok',
+      sig: { bars: 2, rssi: -97, rat: 'lte', epoch: now - 9 * HOUR },
+      sol: { init: 1, ok: 1, last: 1, spv: 1, ever: 1, epoch: now - 9 * HOUR } },
+    { c: STATION, s: 'Pump Station', a: false, v: 13.62, ve: now - 9 * HOUR, fv: '2.3.1', os: 'ok',
+      sig: { bars: 4, rssi: -71, rat: 'lte', epoch: now - 9 * HOUR } },
+  ];
+
+  function clientList() {
+    const list = CLIENTS.map((client) => {
+      const ts = SENSORS.filter((s) => s.c === client.c).map((s) => {
+        const { c, s: site, ...rest } = s;
+        return rest;
+      });
+      const newest = ts.reduce((a, b) => (b.u > a.u ? b : a));
+      return { ...client, n: newest.n, k: newest.k, un: newest.un, l: newest.l, ma: newest.ma, u: newest.u,
+               ot: newest.ot, mu: newest.mu, ts, tc: ts.length };
+    });
+    list.push({ c: NEW_UNIT, s: '', n: 'Unconfigured Client', a: false, u: 0, tc: 0, fv: '2.3.1', os: 'ok',
+                lh: now - 14 * MINUTE });
+    return list;
+  }
+
+  function serverPart() {
+    return {
+      n: 'Tank Alarm Server', cf: 'tankalarm-clients', pu: 'com.example.dispatch:tankalarm', gra: '',
+      sp: '', ss: '', de: '', dh: 6, dm: 0, wrs: 60, soh: true, sol: true, soc: false, srh: 6, sds: true, ve: true,
+      vn: { m: 0, ip: '192.168.1.15', gw: '192.168.1.1', sn: '255.255.255.0', dns: '1.1.1.1' },
+      up: 1, ccva: true, cvva: false, pc: true, ps: false,
+      ftp: { enabled: true, passive: true, backupOnChange: true, restoreOnBoot: false, port: 21,
+             host: '192.168.1.50', user: 'tankalarm', path: '/tankalarm/server', passwordSet: true,
+             archiveHistory: true, ftpsEnabled: true, ftpsTrustMode: 0,
+             ftpsFingerprint: 'AB'.repeat(32), ftpsTlsServerName: 'nas.example.com' },
+    };
+  }
+
+  function clients() {
+    return { srv: serverPart(), si: 'dev:860000000000099', nde: now + 20 * HOUR, lse: now - 30,
+             fwv: '2.3.1', fwb: 'Jun 01 2026', sv: 5.02, sve: now - 10 * MINUTE, ncv: 5.02,
+             dfuAvail: false, dfuProg: false, cs: clientList() };
+  }
+
+  // Two readings a day, the last one the sensor's value now: `step` per reading, and back to the bottom
+  // every `period` readings, when a truck has emptied the tank.
+  function readings(sensor, step, period, noise) {
+    const out = [];
+    for (let i = 89; i >= 0; i--) {
+      const level = sensor.l - (i % period) * step + (i ? noise * Math.sin(i * 1.7) : 0);
+      out.push({ timestamp: sensor.u - i * DAY / 2, level: Math.round(level * 10) / 10 });
+    }
+    return out;
+  }
+
+  function history() {
+    const sensors = [
+      { s: SENSORS[0], heightInches: 180, readings: readings(SENSORS[0], 4.6, 21, 0.6) },
+      { s: SENSORS[1], heightInches: 144, readings: readings(SENSORS[1], 7.2, 15, 0.8) },
+      { s: SENSORS[2], heightInches: 0, readings: readings(SENSORS[2], -0.03, 90, 1.2) },
+    ].map((e) => ({ client: e.s.c, site: e.s.s, sensorIndex: e.s.k, userNumber: e.s.un, label: e.s.n,
+                    heightInches: e.heightInches, objectType: e.s.ot, measurementUnit: e.s.mu, sensorType: e.s.st,
+                    currentLevel: e.s.l, change24h: e.s.d, readings: e.readings }));
+    const voltage = [];
+    [[NORTH, 12.9], [SOUTH, 13.2]].forEach(([uid, v]) => {
+      for (let i = 60; i >= 0; i--) {
+        voltage.push({ timestamp: now - i * DAY / 2, client: uid,
+                       voltage: Math.round((v + 0.25 * Math.sin(i * 0.9)) * 100) / 100 });
+      }
+    });
+    const alarms = [
+      { timestamp: now - 40 * MINUTE, site: 'North Lease', clientUid: NORTH, sensorIndex: 2, type: 'HIGH', level: 120.4,
+        cleared: false },
+      { timestamp: now - 8 * DAY, site: 'North Lease', clientUid: NORTH, sensorIndex: 2, type: 'HIGH', level: 120.9,
+        cleared: true, clearedAt: now - 8 * DAY + 5 * HOUR },
+      { timestamp: now - 19 * DAY, site: 'North Lease', clientUid: NORTH, sensorIndex: 1, type: 'LOW', level: 11.7,
+        cleared: true, clearedAt: now - 18 * DAY },
+    ];
+    return { sensors, alarms, voltage,
+             settings: { hotTierDays: 90, warmTierMonths: 24, ftpArchiveEnabled: true, lastFtpSync: now - 12 * DAY,
+                         lastPrune: now - 9 * HOUR, totalPruned: 0 },
+             dataInfo: { source: 'hot', hotTierSnapshots: 270, ftpConfigured: true, warmTierAvailable: true,
+                         coldTierAvailable: true, maxRangeWithoutFtp: 820, maxRangeLabel: 'All data' } };
+  }
+
+  function contacts() {
+    return {
+      contacts: [
+        { id: 'contact_1', name: 'Sample Operator', phone: '+15555550101', email: 'operator@example.com',
+          alarmAssociations: [] },
+        { id: 'contact_2', name: 'Sample Pumper', phone: '+15555550102', email: '',
+          alarmAssociations: [NORTH + '_2'] },
+        { id: 'contact_3', name: 'Sample Office', phone: '', email: 'office@example.com', alarmAssociations: [] },
+      ],
+      smsAlertRecipients: ['contact_1', 'contact_2'], emailAlertRecipients: ['contact_1'],
+      dailyReportRecipients: ['contact_1', 'contact_3'], serverSmsRecipients: ['contact_1'],
+      smsOptOut: ['+15555550199'], emailOptOut: [],
+      dailySchedule: { hour: 6, minute: 0, tzOffsetMinutes: -360, dst: true },
+      sites: ['North Lease', 'South Lease', 'Pump Station'],
+      alarms: SENSORS.filter((s) => s.k !== 2 || s.c === NORTH).map((s) => (
+        { id: s.c + '_' + s.k, site: s.s, label: s.n, type: s.at || 'high' })),
+    };
+  }
+
+  function calibration() {
+    const at = [44, 31, 18, 5].map((d) => now - d * DAY);
+    const mA = [6.21, 8.44, 10.02, 11.30];
+    const level = [38.5, 72.0, 96.25, 115.5];
+    const temp = [58, 66, 71, 79];
+    return {
+      calibrations: [{ clientUid: NORTH, sensorIndex: 1, learnedSlope: 15.14, learnedOffset: -55.7, learnedTempCoef: 0,
+                       hasLearnedCalibration: true, hasTempCompensation: false, entryCount: 4, tempEntryCount: 4,
+                       rSquared: 0.9996, lastCalibrationEpoch: at[3], originalMaxValue: 0, sensorType: '',
+                       minSensorMa: mA[0], maxSensorMa: mA[3], minLevelInches: level[0], maxLevelInches: level[3] }],
+      logs: at.map((t, i) => ({ clientUid: NORTH, sensorIndex: 1, timestamp: t, sensorReading: mA[i],
+                                verifiedLevelInches: level[i], temperatureF: temp[i], notes: i ? '' : 'Stick gauge' })),
+    };
+  }
+
+  const SERVER_LOG = [
+    [300, 'info', 'Server setup complete'],
+    [290, 'info', 'Sensor registry loaded: 5 records'],
+    [288, 'info', 'Hot tier restored: 3 sensors'],
+    [120, 'info', 'Daily email queued'],
+    [40, 'warn', 'ALARM: North Lease Water Tank high at 120.4 in'],
+    [39, 'info', 'SMS alert queued for 2 recipients'],
+    [22, 'info', 'Telemetry from North Lease'],
+    [8, 'info', 'Telemetry from Pump Station'],
+  ];
+
+  function serialLogs(query) {
+    const client = query.get('client') || '';
+    const source = query.get('source') || 'server';
+    const rows = source === 'server'
+      ? SERVER_LOG.map(([min, level, message]) => ({ timestamp: now - min * MINUTE, message, level, source: 'server',
+                                                     client: 'server' }))
+      : [[15, 'Telemetry sent: Crude Tank 112.4 in'], [14, 'Telemetry sent: Water Tank 121.8 in'],
+         [2, 'Serial logs requested by the server']]
+          .map(([min, message]) => ({ timestamp: now - min * MINUTE, message, level: 'info', source: 'client',
+                                      client }));
+    return { logs: rows, meta: { source, requestedClient: client, staleSeconds: 1800, max: 50, since: 0,
+                                 total: rows.length, lastAckEpoch: now - 2 * MINUTE, lastAckStatus: 'sent',
+                                 lastRequestEpoch: now - 3 * MINUTE, lastLogEpoch: now - 2 * MINUTE,
+                                 awaitingLogs: false } };
+  }
+
+  function transmissionLog() {
+    const entries = [
+      [4 * MINUTE, 'Pump Station', STATION, 'config', 'outbox', 'Config update dispatched'],
+      [40 * MINUTE, '', '', 'sms', 'outbox', '2 recipient(s): North Lease Water Tank #2 high alarm 120.4 in'],
+      [40 * MINUTE, '', '', 'email', 'outbox', '1 recipient(s): North Lease Water Tank #2 high alarm 120.4 in'],
+      [3 * HOUR, 'Tank Alarm Server', '', 'viewer_summary', 'outbox', 'Viewer summary published'],
+      [4 * HOUR, '', '', 'email', 'outbox', 'Daily sensor summary email'],
+      [26 * HOUR, '', SOUTH, 'telemetry_request', 'outbox', 'On-demand telemetry update requested'],
+    ].map(([ago, site, client, type, status, detail]) => (
+      { timestamp: now - ago, site, client, type, status, detail }));
+    return { entries, count: entries.length };
+  }
+
+  // What the configuration page sent for the North Lease client.
+  function clientConfig() {
+    const loop = (id, name, contents, number, channel, mount, high, low) => ({
+      id, name, contents, number, userNumber: number, monitorType: 'tank', sensor: 'current', primaryPin: 0,
+      secondaryPin: -1, loopChannel: channel, currentLoopType: 'pressure', sensorMountHeight: mount,
+      sensorRangeMin: 0, sensorRangeMax: 5, sensorRangeUnit: 'PSI', measurementUnit: 'inches', alarmsEnabled: true,
+      highAlarm: high, lowAlarm: low, hysteresis: 2, daily: true, upload: true, alarmSms: true, stuckDetection: true,
+    });
+    return {
+      config: {
+        site: 'North Lease', deviceLabel: 'North Lease Tanks', deviceUid: NORTH, clientFleet: 'tankalarm-clients',
+        serverFleet: 'tankalarm-server', productUid: 'com.example.dispatch:tankalarm', sampleSeconds: 1800,
+        reportHour: 9, reportMinute: 0, dailyEmail: '', solarPowered: false, powerSupply: 'grid',
+        sensors: [loop('A', 'Crude Tank', 'Crude oil', 1, 0, 4, 168, 12),
+                  loop('B', 'Water Tank', 'Produced water', 2, 1, 4, 120, 10)],
+      },
+      dispatch: { pending: false, attempts: 1, lastDispatchEpoch: now - 6 * DAY,
+                  lastAckEpoch: now - 6 * DAY + 11 * MINUTE, lastAckStatus: 'applied', configVersion: '9C41E07B' },
+    };
+  }
+
+  function dfuStatus() {
+    return { currentVersion: '2.3.1', buildDate: 'Jun 01 2026', buildTime: '09:30:00', updateAvailable: false,
+             availableVersion: '', availableLength: 0, dfuMode: 'idle', dfuInProgress: false, dfuError: '',
+             updatePolicy: 1, githubAssetAvailable: false, githubDirectReady: false, selectedTarget: 'server',
+             selectedTargetLabel: 'Server', selectedTargetChecked: false, selectedTargetUpdateAvailable: false,
+             selectedTargetAssetAvailable: false, selectedTargetAvailableVersion: '', selectedTargetAssetNaming: '',
+             selectedTargetDirectReady: false, selectedTargetCanFallbackToNotehub: true, selectedTargetStatusText: '',
+             selectedTargetInstallEnabled: false, selectedTargetError: '', voltage: 5.02, notecardVoltage: 5.02,
+             inputVoltage: 0, voltageEpoch: now - 10 * MINUTE, serverTime: now };
+  }
+
+  function emailFormat() {
+    return { emailSubject: 'Daily Sensor Summary - {date}', companyName: 'Example Company', includeDate: true,
+             includeTime: false, includeServerName: true, groupBySite: true, showSiteSummary: true,
+             showSiteCapacity: false, fieldSensorIndex: true, fieldSensorName: true, fieldContents: true,
+             fieldLevelInches: true, fieldLevelPercent: false, fieldLevelChange: true, fieldDeliveryIndicator: true,
+             fieldLastReading: false, fieldSensorMa: false, fieldAlarmStatus: true, fieldCapacity: false,
+             includeFleetSummary: true, summaryTotalSensors: true, summaryActiveAlarms: true, summaryDeliveries: true,
+             summaryStaleWarning: true, numberFormat: 'decimal', dateFormat: 'us', changeStyle: 'arrow',
+             useColors: true, useDividers: true };
+  }
+
+  const SERVER_READS = {
+    '/api/session/check': () => ({ valid: true }),
+    '/api/clients': clients,
+    '/api/client': clientConfig,
+    '/api/sensors': () => ({ sensors: SENSORS.map(({ ct, ...s }) => ({ ...s, cn: ct })) }),
+    '/api/history': history,
+    '/api/history/archived': () => ({ archives: [], ftpEnabled: true, manifestStatus: 'ok' }),
+    '/api/location': (query) => ({ clientUid: query.get('client'), hasLocation: false }),
+    '/api/contacts': contacts,
+    '/api/calibration': calibration,
+    '/api/serial-logs': serialLogs,
+    '/api/transmission-log': transmissionLog,
+    '/api/notecard/status': () => ({ connected: true, productUid: 'com.example.dispatch:tankalarm',
+                                     serverUid: 'dev:860000000000099', syncMode: 'continuous' }),
+    '/api/dfu/status': dfuStatus,
+    '/api/email-format': emailFormat,
+    '/api/github/update': () => ({ available: false, latestVersion: '2.3.1', currentVersion: '2.3.1', releaseUrl: '',
+                                   outdatedClientCount: 0, outdatedViewerCount: 0, dfuUpdateAvailable: false }),
+  };
+
+  const VIEWER_READS = {
+    '/api/sensors': () => ({
+      vn: 'Tank Alarm Viewer', vi: 'dev:860000000000088', sn: 'Tank Alarm Server', si: 'dev:860000000000099',
+      ge: now - 3 * HOUR, lf: now - 3 * HOUR + 40, nf: now + 3 * HOUR, rs: 21600, bh: 6, sf: 'viewer_summary.qi',
+      rc: SENSORS.length, ls: now - 30,
+      sensors: SENSORS.map((s) => ({ ...s, v: CLIENTS.find((c) => c.c === s.c).v })),
+    }),
+    '/api/contacts': () => ({
+      synced: now - 3 * HOUR,
+      contacts: contacts().contacts.map(({ id, name, phone, email }) => ({ id, name, phone, email })),
+    }),
+    '/api/github/update': () => ({ available: false, latestVersion: '2.3.1', currentVersion: '2.3.1', releaseUrl: '' }),
+  };
+
+  // The answers to what a page sends, where the page reads more out of them than that it went well.
+  // `sent` is what the page sent. Nothing is kept of it.
+  const SERVER_WRITES = {
+    '/api/login': () => ({ success: true, session: 'sample' }),
+    '/api/pause': (sent) => ({ success: true, paused: !!sent.paused }),
+    '/api/refresh': clients,
+    '/api/contacts': () => ({ success: true, saved: true, message: 'Contacts saved successfully' }),
+    '/api/sms/optout': () => ({ success: true }),
+    '/api/email/optout': () => ({ success: true }),
+    '/api/sms/test': () => ({ success: true, recipients: 2 }),
+    '/api/email/test': () => ({ success: true, recipients: 1 }),
+    '/api/ftp-backup': () => ({ success: true, message: 'Sample page: nothing was sent' }),
+    '/api/ftp-restore': () => ({ success: true, message: 'Sample page: nothing was fetched' }),
+    '/api/ftp-test': () => ({ ok: true, message: 'Sample page: nothing was sent', steps: [] }),
+    '/api/ftp-discover-fingerprint': () => ({ ok: false, error: 'Sample page: there is no FTPS server' }),
+    '/api/dfu/check': dfuStatus,
+    '/api/dfu/enable': () => ({ success: true, message: 'Sample page: nothing is installed' }),
+  };
+
+  const VIEWER_WRITES = {
+    '/api/request-update': () => ({ success: true }),
+    '/api/contacts': () => ({ success: true }),
+  };
+
   return {
-    contacts: [
-      { id: 'contact_1', name: 'Sample Operator', phone: '+15555550101', email: 'operator@example.com',
-        alarmAssociations: [] },
-      { id: 'contact_2', name: 'Sample Pumper', phone: '+15555550102', email: '',
-        alarmAssociations: [NORTH + '_2'] },
-      { id: 'contact_3', name: 'Sample Office', phone: '', email: 'office@example.com', alarmAssociations: [] },
-    ],
-    smsAlertRecipients: ['contact_1', 'contact_2'], emailAlertRecipients: ['contact_1'],
-    dailyReportRecipients: ['contact_1', 'contact_3'], serverSmsRecipients: ['contact_1'],
-    smsOptOut: ['+15555550199'], emailOptOut: [],
-    dailySchedule: { hour: 6, minute: 0, tzOffsetMinutes: -360, dst: true },
-    sites: ['North Lease', 'South Lease', 'Pump Station'],
-    alarms: SENSORS.filter((s) => s.k !== 2 || s.c === NORTH).map((s) => (
-      { id: s.c + '_' + s.k, site: s.s, label: s.n, type: s.at || 'high' })),
+    server: { reads: SERVER_READS, writes: SERVER_WRITES },
+    viewer: { reads: VIEWER_READS, writes: VIEWER_WRITES },
   };
 }
 
-function calibration() {
-  const at = [44, 31, 18, 5].map((d) => NOW - d * DAY);
-  const mA = [6.21, 8.44, 10.02, 11.30];
-  const level = [38.5, 72.0, 96.25, 115.5];
-  const temp = [58, 66, 71, 79];
-  return {
-    calibrations: [{ clientUid: NORTH, sensorIndex: 1, learnedSlope: 15.14, learnedOffset: -55.7, learnedTempCoef: 0,
-                     hasLearnedCalibration: true, hasTempCompensation: false, entryCount: 4, tempEntryCount: 4,
-                     rSquared: 0.9996, lastCalibrationEpoch: at[3], originalMaxValue: 0, sensorType: '',
-                     minSensorMa: mA[0], maxSensorMa: mA[3], minLevelInches: level[0], maxLevelInches: level[3] }],
-    logs: at.map((t, i) => ({ clientUid: NORTH, sensorIndex: 1, timestamp: t, sensorReading: mA[i],
-                              verifiedLevelInches: level[i], temperatureF: temp[i], notes: i ? '' : 'Stick gauge' })),
-  };
-}
-
-const SERVER_LOG = [
-  [300, 'info', 'Server setup complete'],
-  [290, 'info', 'Sensor registry loaded: 5 records'],
-  [288, 'info', 'Hot tier restored: 3 sensors'],
-  [120, 'info', 'Daily email queued'],
-  [40, 'warn', 'ALARM: North Lease Water Tank high at 120.4 in'],
-  [39, 'info', 'SMS alert queued for 2 recipients'],
-  [22, 'info', 'Telemetry from North Lease'],
-  [8, 'info', 'Telemetry from Pump Station'],
-];
-
-function serialLogs(query) {
-  const client = query.get('client') || '';
-  const source = query.get('source') || 'server';
-  const rows = source === 'server'
-    ? SERVER_LOG.map(([min, level, message]) => ({ timestamp: NOW - min * MINUTE, message, level, source: 'server',
-                                                   client: 'server' }))
-    : [[15, 'Telemetry sent: Crude Tank 112.4 in'], [14, 'Telemetry sent: Water Tank 121.8 in'],
-       [2, 'Serial logs requested by the server']]
-        .map(([min, message]) => ({ timestamp: NOW - min * MINUTE, message, level: 'info', source: 'client', client }));
-  return { logs: rows, meta: { source, requestedClient: client, staleSeconds: 1800, max: 50, since: 0,
-                               total: rows.length, lastAckEpoch: NOW - 2 * MINUTE, lastAckStatus: 'sent',
-                               lastRequestEpoch: NOW - 3 * MINUTE, lastLogEpoch: NOW - 2 * MINUTE,
-                               awaitingLogs: false } };
-}
-
-function transmissionLog() {
-  const entries = [
-    [4 * MINUTE, 'Pump Station', STATION, 'config', 'outbox', 'Config update dispatched'],
-    [40 * MINUTE, '', '', 'sms', 'outbox', '2 recipient(s): North Lease Water Tank #2 high alarm 120.4 in'],
-    [40 * MINUTE, '', '', 'email', 'outbox', '1 recipient(s): North Lease Water Tank #2 high alarm 120.4 in'],
-    [3 * HOUR, 'Tank Alarm Server', '', 'viewer_summary', 'outbox', 'Viewer summary published'],
-    [4 * HOUR, '', '', 'email', 'outbox', 'Daily sensor summary email'],
-    [26 * HOUR, '', SOUTH, 'telemetry_request', 'outbox', 'On-demand telemetry update requested'],
-  ].map(([ago, site, client, type, status, detail]) => ({ timestamp: NOW - ago, site, client, type, status, detail }));
-  return { entries, count: entries.length };
-}
-
-// What the configuration page sent for the North Lease client.
-function clientConfig() {
-  const loop = (id, name, contents, number, channel, mount, high, low) => ({
-    id, name, contents, number, userNumber: number, monitorType: 'tank', sensor: 'current', primaryPin: 0,
-    secondaryPin: -1, loopChannel: channel, currentLoopType: 'pressure', sensorMountHeight: mount,
-    sensorRangeMin: 0, sensorRangeMax: 5, sensorRangeUnit: 'PSI', measurementUnit: 'inches', alarmsEnabled: true,
-    highAlarm: high, lowAlarm: low, hysteresis: 2, daily: true, upload: true, alarmSms: true, stuckDetection: true,
-  });
-  return {
-    config: {
-      site: 'North Lease', deviceLabel: 'North Lease Tanks', deviceUid: NORTH, clientFleet: 'tankalarm-clients',
-      serverFleet: 'tankalarm-server', productUid: 'com.example.dispatch:tankalarm', sampleSeconds: 1800,
-      reportHour: 9, reportMinute: 0, dailyEmail: '', solarPowered: false, powerSupply: 'grid',
-      sensors: [loop('A', 'Crude Tank', 'Crude oil', 1, 0, 4, 168, 12),
-                loop('B', 'Water Tank', 'Produced water', 2, 1, 4, 120, 10)],
-    },
-    dispatch: { pending: false, attempts: 1, lastDispatchEpoch: NOW - 6 * DAY, lastAckEpoch: NOW - 6 * DAY + 11 * MINUTE,
-                lastAckStatus: 'applied', configVersion: '9C41E07B' },
-  };
-}
-
-function dfuStatus() {
-  return { currentVersion: '2.3.1', buildDate: 'Jun 01 2026', buildTime: '09:30:00', updateAvailable: false,
-           availableVersion: '', availableLength: 0, dfuMode: 'idle', dfuInProgress: false, dfuError: '',
-           updatePolicy: 1, githubAssetAvailable: false, githubDirectReady: false, selectedTarget: 'server',
-           selectedTargetLabel: 'Server', selectedTargetChecked: false, selectedTargetUpdateAvailable: false,
-           selectedTargetAssetAvailable: false, selectedTargetAvailableVersion: '', selectedTargetAssetNaming: '',
-           selectedTargetDirectReady: false, selectedTargetCanFallbackToNotehub: true, selectedTargetStatusText: '',
-           selectedTargetInstallEnabled: false, selectedTargetError: '', voltage: 5.02, notecardVoltage: 5.02,
-           inputVoltage: 0, voltageEpoch: NOW - 10 * MINUTE, serverTime: NOW };
-}
-
-function emailFormat() {
-  return { emailSubject: 'Daily Sensor Summary - {date}', companyName: 'Example Company', includeDate: true,
-           includeTime: false, includeServerName: true, groupBySite: true, showSiteSummary: true,
-           showSiteCapacity: false, fieldSensorIndex: true, fieldSensorName: true, fieldContents: true,
-           fieldLevelInches: true, fieldLevelPercent: false, fieldLevelChange: true, fieldDeliveryIndicator: true,
-           fieldLastReading: false, fieldSensorMa: false, fieldAlarmStatus: true, fieldCapacity: false,
-           includeFleetSummary: true, summaryTotalSensors: true, summaryActiveAlarms: true, summaryDeliveries: true,
-           summaryStaleWarning: true, numberFormat: 'decimal', dateFormat: 'us', changeStyle: 'arrow',
-           useColors: true, useDividers: true };
-}
-
-const SERVER_ANSWERS = {
-  '/api/session/check': () => ({ valid: true }),
-  '/api/clients': clients,
-  '/api/client': clientConfig,
-  '/api/sensors': () => ({ sensors: SENSORS.map(({ ct, ...s }) => ({ ...s, cn: ct })) }),
-  '/api/history': history,
-  '/api/history/archived': () => ({ archives: [], ftpEnabled: true, manifestStatus: 'ok' }),
-  '/api/location': (query) => ({ clientUid: query.get('client'), hasLocation: false }),
-  '/api/contacts': contacts,
-  '/api/calibration': calibration,
-  '/api/serial-logs': serialLogs,
-  '/api/transmission-log': transmissionLog,
-  '/api/notecard/status': () => ({ connected: true, productUid: 'com.example.dispatch:tankalarm',
-                                   serverUid: 'dev:860000000000099', syncMode: 'continuous' }),
-  '/api/dfu/status': dfuStatus,
-  '/api/email-format': emailFormat,
-  '/api/github/update': () => ({ available: false, latestVersion: '2.3.1', currentVersion: '2.3.1', releaseUrl: '',
-                                 outdatedClientCount: 0, outdatedViewerCount: 0, dfuUpdateAvailable: false }),
-};
-
-const VIEWER_ANSWERS = {
-  '/api/sensors': () => ({
-    vn: 'Tank Alarm Viewer', vi: 'dev:860000000000088', sn: 'Tank Alarm Server', si: 'dev:860000000000099',
-    ge: NOW - 3 * HOUR, lf: NOW - 3 * HOUR + 40, nf: NOW + 3 * HOUR, rs: 21600, bh: 6, sf: 'viewer_summary.qi',
-    rc: SENSORS.length, ls: NOW - 30,
-    sensors: SENSORS.map((s) => ({ ...s, v: CLIENTS.find((c) => c.c === s.c).v })),
-  }),
-  '/api/contacts': () => ({ synced: NOW - 3 * HOUR,
-                            contacts: contacts().contacts.map(({ id, name, phone, email }) => ({ id, name, phone, email })) }),
-  '/api/github/update': () => ({ available: false, latestVersion: '2.3.1', currentVersion: '2.3.1', releaseUrl: '' }),
-};
-
-module.exports = { NOW, NORTH, SOUTH, STATION, NEW_UNIT, SERVER_ANSWERS, VIEWER_ANSWERS };
+module.exports = { NOW, NORTH, SOUTH, STATION, NEW_UNIT, answersAt };

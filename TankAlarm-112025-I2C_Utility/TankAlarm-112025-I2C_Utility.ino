@@ -496,6 +496,16 @@ static bool deleteNotefile(const char *file) {
   return ok;
 }
 
+// Whether a notefile is an outbound queue of a firmware: its name ends in ".qo". The
+// Notecard's own files begin with "_" (_health.qo among them) and are left alone.
+static bool isOutboundQueue(const char *file) {
+  if (!file || file[0] == '_') {
+    return false;
+  }
+  const size_t length = strlen(file);
+  return length > 3 && strcmp(file + length - 3, ".qo") == 0;
+}
+
 static bool clearOutboundNotes() {
   if (!gAttached) {
     Serial.println(F("Notecard is not attached. Use 'a' or 'n' first."));
@@ -505,29 +515,11 @@ static bool clearOutboundNotes() {
   Serial.println();
   Serial.println(F("Clearing all outbound (.qo) notefiles..."));
 
-  // All known TankAlarm outbound notefiles (from TankAlarm_Common.h)
-  static const char * const qoFiles[] = {
-    TELEMETRY_OUTBOX_FILE,          // "telemetry.qo"
-    ALARM_OUTBOX_FILE,              // "alarm.qo"
-    DAILY_OUTBOX_FILE,              // "daily.qo"
-    UNLOAD_OUTBOX_FILE,             // "unload.qo"
-    CONFIG_ACK_OUTBOX_FILE,         // "config_ack.qo"
-    COMMAND_OUTBOX_FILE,            // "command.qo"
-    RELAY_FORWARD_OUTBOX_FILE,      // "relay_forward.qo"
-    SERIAL_LOG_OUTBOX_FILE,         // "serial_log.qo"
-    SERIAL_ACK_OUTBOX_FILE,         // "serial_ack.qo"
-    LOCATION_RESPONSE_OUTBOX_FILE,  // "location_response.qo"
-    VIEWER_SUMMARY_OUTBOX_FILE,     // "viewer_summary.qo"
-    VIEWER_CONTACTS_OUTBOX_FILE,    // "viewer_contacts.qo"
-    VIEWER_REQUEST_OUTBOX_FILE,     // "viewer_request.qo"
-    HEALTH_OUTBOX_FILE,             // "health.qo"
-    DIAG_OUTBOX_FILE,               // "diag.qo"
-  };
-  static const size_t qoCount = sizeof(qoFiles) / sizeof(qoFiles[0]);
-
   // The Notecard gives no access to the notes of an outbound file (note.get reads
-  // inbound and DB files only), so a queue cannot be emptied note by note. Ask how many
-  // notes wait in each file, then delete the files that hold any.
+  // inbound and DB files only), so a queue cannot be emptied note by note. Ask which
+  // files hold notes that wait, then delete the outbound ones. Their names are taken
+  // from the answer: each firmware writes files of its own (the server sms.qo and
+  // email.qo, for one), and a file missed here would still send its notes.
   J *req = notecard.newRequest("file.changes.pending");
   if (!req) {
     Serial.println(F("Failed to create file.changes.pending request."));
@@ -548,20 +540,21 @@ static bool clearOutboundNotes() {
     return false;
   }
 
-  J *info = JGetObject(rsp, "info");
   uint32_t totalDeleted = 0;
   bool anyError = false;
 
-  for (size_t f = 0; f < qoCount; ++f) {
-    J *counts = info ? JGetObject(info, qoFiles[f]) : nullptr;
-    uint32_t waiting = counts ? (uint32_t)JGetInt(counts, "changes") : 0;
-    if (waiting == 0) {
+  J *info = JGetObject(rsp, "info");
+  J *counts = nullptr;
+  JObjectForEach(counts, info) {
+    const char *file = JGetObjectItemName(counts);
+    const uint32_t waiting = (uint32_t)JGetInt(counts, "changes");
+    if (waiting == 0 || !isOutboundQueue(file)) {
       continue;
     }
 
-    const bool deleted = deleteNotefile(qoFiles[f]);
+    const bool deleted = deleteNotefile(file);
     Serial.print(F("  "));
-    Serial.print(qoFiles[f]);
+    Serial.print(file);
     Serial.print(F(": "));
     Serial.print(waiting);
     Serial.println(deleted ? F(" note(s) deleted") : F(" note(s) NOT deleted"));

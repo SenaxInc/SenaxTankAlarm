@@ -9,7 +9,7 @@
 //
 // The pages are read out of the two sketches and served over HTTP together with the answers in
 // sample_fleet.js, so each page's own program runs as it does in front of a board. Nothing is saved:
-// a button that sends something gets the answer "ok". The first form needs Playwright.
+// a button that sends something is told that it went well. The first form needs Playwright.
 //
 // A page whose program fails, or that asks for an address without a sample answer, ends the run with
 // an error, so an empty picture is never taken for a good one.
@@ -75,24 +75,39 @@ const VIEWER_PAGES = {
   '/contacts': viewer('VIEWER_CONTACTS_HTML'),
 };
 
-// Serves the pages and the sample answers. `unknown` collects what no sample answer covers.
-function serve(pages, answers, port, unknown) {
+// What a page sent, as an object: empty when it sent no JSON.
+function sentJson(text) {
+  try {
+    return JSON.parse(text) || {};
+  } catch (e) {
+    return {};
+  }
+}
+
+// Serves the pages and the sample answers. `answersNow` gives the answers of the moment, their reads
+// and their writes (see sample_fleet.js). `unknown` collects what no sample answer covers.
+function serve(pages, answersNow, port, unknown) {
+  const answer = (method, url, sent) => {
+    const { reads, writes } = answersNow();
+    const json = (value) => [200, 'application/json', JSON.stringify(value)];
+    if (method !== 'GET') {
+      return url.pathname in writes ? json(writes[url.pathname](sentJson(sent))) : [200, 'text/plain', 'OK'];
+    }
+    if (url.pathname in pages) {
+      return [200, url.pathname.endsWith('.css') ? 'text/css' : 'text/html; charset=utf-8', pages[url.pathname]];
+    }
+    if (url.pathname in reads) return json(reads[url.pathname](url.searchParams));
+    if (url.pathname !== '/favicon.ico') unknown.push(url.pathname);
+    return [404, 'text/plain', 'Not Found'];
+  };
   const srv = http.createServer((req, res) => {
-    const url = new URL(req.url, 'http://localhost');
-    const send = (status, type, body) => {
+    let sent = '';
+    req.on('data', (part) => { sent += part; });
+    req.on('end', () => {
+      const [status, type, body] = answer(req.method, new URL(req.url, 'http://localhost'), sent);
       res.writeHead(status, { 'Content-Type': type, 'Cache-Control': 'no-store' });
       res.end(body);
-    };
-    req.resume();
-    if (req.method !== 'GET') return send(200, 'text/plain', 'ok');
-    if (url.pathname in pages) {
-      return send(200, url.pathname.endsWith('.css') ? 'text/css' : 'text/html; charset=utf-8', pages[url.pathname]);
-    }
-    if (url.pathname in answers) {
-      return send(200, 'application/json', JSON.stringify(answers[url.pathname](url.searchParams)));
-    }
-    if (url.pathname !== '/favicon.ico') unknown.push(url.pathname);
-    return send(404, 'text/plain', 'Not Found');
+    });
   });
   return new Promise((resolve) => srv.listen(port, '127.0.0.1', () => resolve(srv)));
 }
@@ -121,9 +136,10 @@ function option(name) {
 async function takeAll(outRoot, cdnDir) {
   const { chromium } = require('playwright');
   const unknown = [];
+  const answers = sample.answersAt(sample.NOW);
   const servers = {
-    [SERVER_DIR]: await serve(SERVER_PAGES, sample.SERVER_ANSWERS, 0, unknown),
-    [VIEWER_DIR]: await serve(VIEWER_PAGES, sample.VIEWER_ANSWERS, 0, unknown),
+    [SERVER_DIR]: await serve(SERVER_PAGES, () => answers.server, 0, unknown),
+    [VIEWER_DIR]: await serve(VIEWER_PAGES, () => answers.viewer, 0, unknown),
   };
   const browser = await chromium.launch();
   const problems = [];
@@ -168,9 +184,10 @@ async function takeAll(outRoot, cdnDir) {
 
 async function main() {
   if (process.argv.includes('--serve')) {
-    await serve(SERVER_PAGES, sample.SERVER_ANSWERS, 8080, []);
-    await serve(VIEWER_PAGES, sample.VIEWER_ANSWERS, 8081, []);
-    console.log('server pages: http://127.0.0.1:8080/login (any PIN)\nviewer pages: http://127.0.0.1:8081/');
+    const answers = () => sample.answersAt(Math.floor(Date.now() / 1000));
+    await serve(SERVER_PAGES, () => answers().server, 8080, []);
+    await serve(VIEWER_PAGES, () => answers().viewer, 8081, []);
+    console.log('server pages: http://127.0.0.1:8080/login (any four digits)\nviewer pages: http://127.0.0.1:8081/');
     return;
   }
   await takeAll(option('--out') || ROOT, option('--cdn'));
