@@ -7,7 +7,8 @@
 //   - Server Settings: buildUsbUpdateStatus() and newerFirmwareWaits(), what the update card of a
 //     server that is updated over USB says.
 //     What it does with the settings: handleServerSettingsPost(), and handleConfigPost() with its
-//     "server" part, take all of a request or none of it.
+//     "server" part, take all of a request or none of it, and say what could not be saved.
+//   - Login: handleLoginPost() keeps the first PIN that a server is given.
 //   - Phone numbers: samePhoneNumber(), by which a STOP finds its contact.
 //   - Serial Monitor: handleSerialLogsGet() and handleSerialLogsDownload() give the newest lines
 //     of a log, addClientSerialLog() keeps a client's, and findOrCreateClientSerialBuffer() finds
@@ -63,7 +64,14 @@ static size_t hostStrlcpy(char *dst, const char *src, size_t size) {
 namespace server {
 #define strlcpy hostStrlcpy
 
-struct EthernetClient {};
+struct EthernetClient {
+  std::string printed;
+  void print(const __FlashStringHelper *text) { printed += reinterpret_cast<const char *>(text); }
+  void print(const char *text) { printed += text; }
+  void print(size_t number) { printed += std::to_string(number); }
+  template <typename T> void println(T value) { print(value); println(); }
+  void println() { printed += '\n'; }
+};
 
 // The clock. A time that a float holds exactly (a multiple of 128) is among the log's lines: as a
 // double, ArduinoJson writes it with 7 digits.
@@ -130,6 +138,16 @@ struct SerialPort {
 };
 static SerialPort Serial;
 static bool requireValidPin(EthernetClient &, const char *) { return true; }
+static bool isAuthRateLimited(EthernetClient &) { return false; }
+static int loginsRefused = 0;
+static void recordAuthFailure() { ++loginsRefused; }
+static void resetAuthFailures() { loginsRefused = 0; }
+static char gSessionToken[17] = "";
+static void generateSessionToken() { snprintf(gSessionToken, sizeof(gSessionToken), "0123456789abcdef"); }
+static void emitSessionCookie(EthernetClient &client, const char *session) {
+  client.print("Set-Cookie: ");
+  client.println(session);
+}
 static ServerConfig fileConfig;  // the configuration's file
 static bool flashFails = false;
 static bool writeConfigFile(const ServerConfig &cfg) {
@@ -143,7 +161,11 @@ static bool historyRead = true;
 static bool storeUsable(uint8_t) { return historyRead; }
 static double gNextViewerSummaryEpoch = 0.0;
 static std::string followUps;  // what the server did next, in the order it did it
-static void saveHistorySettings() { followUps += "history saved; "; }
+static bool historyFails = false;
+static bool saveHistorySettings() {
+  followUps += historyFails ? "history not saved; " : "history saved; ";
+  return !historyFails;
+}
 static void armFtpAutoBackup() { followUps += "backup; "; }
 static void scheduleNextDailyEmail() { followUps += "daily email; "; }
 static void scheduleNextViewerSummary() { gNextViewerSummaryEpoch = now + 6 * 3600.0; }
@@ -335,6 +357,7 @@ static void setUpServer() {
   memset(&gHistorySettings, 0, sizeof(gHistorySettings));
   gHistorySettings.ftpArchiveEnabled = true;
   historyRead = true;
+  historyFails = false;
   flashFails = false;
   followUps.clear();
   dispatched.clear();
@@ -539,6 +562,84 @@ static void testApiConfig() {
   CHECK(!gConfigUnread && !gConfigDirty);
 }
 
+// The archive switch is kept with the history settings, in a file of its own. One that could not be
+// saved there is in use, and the page says so. It is saved again by the next request, whatever that
+// one changes: the same form once more used to be answered with "saved", and nothing was written.
+static void testArchiveSwitch() {
+  static const std::string kNotSaved =
+      "500 The settings are saved, except the archive switch: it is in use, but could not be saved. "
+      "The server tries again within an hour. Until then a restart brings the old one back. | ";
+  static const char kForm[] = "{\"dailyHour\":9,\"ftp\":{\"archiveHistory\":false}}";
+  setUpServer();
+  historyFails = true;
+  CHECK_TEXT(settingsPage(kForm), kNotSaved + "backup; daily email; history not saved; ");
+  CHECK(!gHistorySettings.ftpArchiveEnabled && fileConfig.dailyHour == 9 && !gConfigDirty);
+  CHECK_TEXT(settingsPage(kForm), kNotSaved + "backup; history not saved; ");
+  CHECK_TEXT(settingsPage("{\"dailyHour\":10}"), kNotSaved + "backup; daily email; history not saved; ");
+  CHECK_TEXT(apiConfig("{\"server\":{\"smsOnClear\":true},\"client\":\"dev:1\",\"config\":{\"site\":\"North\"}}"),
+             kNotSaved + "backup; history not saved; ");
+  CHECK(dispatched.empty() && fileConfig.smsOnClear);
+  historyFails = false;
+  CHECK_TEXT(settingsPage(kForm), std::string(kSaved) + "backup; daily email; history saved; ");
+  CHECK_TEXT(settingsPage(kForm), std::string(kSaved) + "backup; ");  // it is in its file now
+
+  // Neither of the two files takes its part: the answer is the settings' own, and the switch's turn
+  // comes with the next request.
+  setUpServer();
+  flashFails = historyFails = true;
+  CHECK_TEXT(settingsPage("{\"smsOnClear\":true,\"ftp\":{\"archiveHistory\":false}}"),
+             "500 The settings are in use, but could not be saved. The server tries again every 5 minutes. "
+             "Until then a restart brings the old ones back. | history not saved; ");
+  CHECK(gConfigDirty && !gHistorySettings.ftpArchiveEnabled);
+  flashFails = false;
+  CHECK_TEXT(settingsPage("{\"smsOnClear\":true}"), kNotSaved + "backup; history not saved; ");
+  historyFails = false;
+  CHECK_TEXT(settingsPage("{\"smsOnClear\":true}"), std::string(kSaved) + "backup; history saved; ");
+  CHECK_TEXT(settingsPage("{\"smsOnClear\":true}"), std::string(kSaved) + "backup; ");
+}
+
+// --- Login ---
+
+// The answer to a login: its number, and the session that it gives.
+static std::string login(const char *body) {
+  EthernetClient client;
+  status = 0;
+  handleLoginPost(client, String(body));
+  if (status != 0) return std::to_string(status) + " " + statusText;
+  const size_t cookie = client.printed.find("Set-Cookie: ");
+  return client.printed.substr(9, 3) + (cookie == std::string::npos ? "" : " " + client.printed.substr(cookie + 12, 16));
+}
+
+static void testFirstPin() {
+  // A new server has no PIN, and takes the one of the first login.
+  setUpServer();
+  gConfig.configPin[0] = fileConfig.configPin[0] = '\0';
+  for (const char *none : {"{}", "{\"pin\":\"\"}", "{\"pin\":\"135\"}", "{\"pin\":\"13579\"}", "{\"pin\":\"135x\"}", "{\"pin\":1357}"}) {
+    CHECK_TEXT(login(none), "400 Please set a 4-digit PIN on first login");
+  }
+  CHECK(gConfig.configPin[0] == '\0' && !gConfigDirty);
+  CHECK_TEXT(login("{\"pin\":\"1357\"}"), "200 0123456789abcdef");
+  CHECK_TEXT(fileConfig.configPin, "1357");
+  CHECK(!gConfigDirty);
+  // From then on it is the only one.
+  CHECK_TEXT(login("{\"pin\":\"2468\"}"), "401");
+  CHECK_TEXT(login("{}"), "401");
+  CHECK(loginsRefused == 2);
+  CHECK_TEXT(login("{\"pin\":\"1357\"}"), "200 0123456789abcdef");
+  CHECK(loginsRefused == 0);
+  CHECK_TEXT(login("{"), "400 Invalid JSON");
+
+  // The save fails: loop() saves again (gConfigDirty). Lost at a restart, the PIN would be whichever
+  // the next one to log in types.
+  setUpServer();
+  gConfig.configPin[0] = fileConfig.configPin[0] = '\0';
+  flashFails = true;
+  CHECK_TEXT(login("{\"pin\":\"1357\"}"), "200 0123456789abcdef");
+  CHECK_TEXT(gConfig.configPin, "1357");
+  CHECK(gConfigDirty && fileConfig.configPin[0] == '\0');
+  setUpServer();
+}
+
 // --- Phone numbers ---
 
 static void testPhoneNumbers() {
@@ -693,6 +794,8 @@ int main() {
   testSettingsRefused();
   testSettingKinds();
   testApiConfig();
+  testArchiveSwitch();
+  testFirstPin();
   testPhoneNumbers();
   testServerLog();
   testClientLogs();

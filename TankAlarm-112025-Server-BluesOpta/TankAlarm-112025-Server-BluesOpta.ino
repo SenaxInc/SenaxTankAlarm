@@ -12199,7 +12199,7 @@ static void handleLoginPost(EthernetClient &client, const String &body) {
   if (!isValidPin(gConfig.configPin)) {
     if (pin && isValidPin(pin)) {
       strlcpy(gConfig.configPin, pin, sizeof(gConfig.configPin));
-      saveConfig(gConfig);
+      gConfigDirty = !saveConfig(gConfig);  // loop() tries again: a restart would ask for a first PIN
       valid = true;
       Serial.println(F("Admin PIN set via first login"));
     } else {
@@ -24660,7 +24660,7 @@ static bool useServerConfig(const ServerConfig &updated, bool overUnread) {
 }
 
 // Sets the server's settings for a request. false: the request has been answered, because one of
-// them cannot be kept (nothing has changed then) or because they are in use and were not saved.
+// them cannot be kept (nothing has changed then) or because they are in use and not all are saved.
 // overUnread as for useServerConfig(): only the settings page's save may, which sends the whole
 // form. A request that sets one of them would put the defaults in the place of all the others.
 static bool setServerSettings(EthernetClient &client, JsonObjectConst settings, bool overUnread) {
@@ -24684,18 +24684,26 @@ static bool setServerSettings(EthernetClient &client, JsonObjectConst settings, 
 
   const bool saved = useServerConfig(updated, overUnread);
   // #313-2b: the history archive flag rides the FTP settings payload; it lives in
-  // gHistorySettings (persisted separately in history_settings.json).
+  // gHistorySettings (persisted separately in history_settings.json). A switch that was set and
+  // did not reach the flash is saved again by every later request, changed or not, and the
+  // answer says so until one goes through.
+  static bool archiveUnsaved = false;
   const bool archiveOn = settingSwitch(archiveSwitch, gHistorySettings.ftpArchiveEnabled);
   if (archiveOn != gHistorySettings.ftpArchiveEnabled) {
     gHistorySettings.ftpArchiveEnabled = archiveOn;
-    saveHistorySettings();
+    archiveUnsaved = true;
+  }
+  if (archiveUnsaved) {
+    archiveUnsaved = !saveHistorySettings();
   }
   if (!saved) {
     respondStatus(client, 500, gConfigUnread
       ? "The settings are in use until the next restart, but were not saved: the stored ones could not be read. Save them on the Server Settings page to put them in their place."
       : "The settings are in use, but could not be saved. The server tries again every 5 minutes. Until then a restart brings the old ones back.");
+  } else if (archiveUnsaved) {
+    respondStatus(client, 500, "The settings are saved, except the archive switch: it is in use, but could not be saved. The server tries again within an hour. Until then a restart brings the old one back.");
   }
-  return saved;
+  return saved && !archiveUnsaved;
 }
 
 static void handleServerSettingsPost(EthernetClient &client, const String &body) {

@@ -73,7 +73,7 @@ Most C++ suites test headers with no Arduino or mbed dependencies: the code unde
 | `optaview` | The bench tool OptaView, against a simulated solar charger. `make browser-test` uses its page in Chromium |
 | `ota_staging` | A client's update over the air: the image goes from the Notecard into the flash and is read back before the restart; what the client reports afterwards, and which version it refuses from then on (`TankAlarm_DFU.h`) |
 | `panel_badge`, `panel_client`, `panel_day`, `panel_label`, `panel_server` | The watch on the solar panel: the badge on the site page, the client's part, the shared rules (`TankAlarm_PanelDay.h`), the panel's label on the configuration page, the server's part |
-| `server_pages` | The server's web pages as a person uses them: what they show, send and save when a button is pressed, a request fails or time passes; and what the server answers the Contacts, Calibration, Server Settings and Serial Monitor pages |
+| `server_pages` | The server's web pages as a person uses them: what they show, send and save when a button is pressed, a request fails or time passes; and what the server answers the login and the Contacts, Calibration, Server Settings and Serial Monitor pages |
 | `short_memory` | What the server stores, sends and answers when its memory runs out: its settings file and heartbeat, a request with a body, the Contacts page and the Daily Report Editor, and texts are whole, or they are not used |
 | `solar_state` | The client's saved solar state and the sunset report |
 | `stored_file` | A stored file that is there but cannot be read is never written over, and only a flash without a file system is formatted (`TankAlarm_StoredFile.h`) |

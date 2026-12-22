@@ -62,6 +62,7 @@
 - [ ] **Two relays in one alarm (C)** make two notes, and the client reads one at each look.
 - [ ] **A relay that is on when its client restarts (C)** is never switched off at another client, when the alarm has ended meanwhile (part of C-A02).
 - [ ] **Shared folder (S)** Servers that save to the same FTP path write their monthly archives into one `history` folder.
+- [ ] **A save that failed (S)** is not tried again for the clients' configurations, nor for contacts that came from a viewer, a STOP or a START: a restart brings the older ones back, and the page does not say so. The server's other files are saved again by themselves.
 - [ ] **`tankalarm_posix_write_file_atomic()` (A)** puts the new file in place also when closing it has failed. Cured in PRs #334 and #335.
 
 **Improvements**
