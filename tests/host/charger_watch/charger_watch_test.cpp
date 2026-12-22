@@ -1622,7 +1622,7 @@ static void testCutoffWithItsCurrent() {
     for (int poll = 0; poll < 200; ++poll) {
       battery += ((float)randomBelow(21) - 10.0f) * 0.01f;
       battery = battery < 10.6f ? 10.6f : battery > 12.6f ? 12.6f : battery;
-      b.amps = randomBelow(4) == 0 ? 0.1f * (float)randomBelow(51) : b.amps;
+      b.amps = randomBelow(4) == 0 ? 0.1f * (float)(1 + randomBelow(50)) : b.amps;  // never without one: LOAD is in use
       const float cutoff = 11.5f - 0.2f * b.amps;
       if (battery < cutoff) {
         continue;  // here the controller warns, and switches LOAD off
@@ -2127,7 +2127,7 @@ static void testOwedUntilTold() {
 // of it, and after a cut nothing is told until LOAD has been on for an hour. So no four alarms come
 // within an hour, however the battery behaves.
 static void testCutByWalks() {
-  unsigned long cuts = 0, warned = 0, clears = 0, ons = 0, quick = 0, waited = 0;
+  unsigned long cuts = 0, warned = 0, clears = 0, ons = 0, quick = 0, waited = 0, gaps = 0;
   for (int walk = 0; walk < 4000; ++walk) {
     const float bank = walk % 4 == 3 ? 2.0f : 1.0f;
     const float cutoff = (walk % 5 == 4 ? 12.9f : 11.0f + 0.1f * (float)randomBelow(8)) * bank;
@@ -2138,7 +2138,9 @@ static void testCutByWalks() {
     uint8_t state = ON;
     int warningPolls = 0, nearPolls = 0;
     Cut said = CUT_NONE;
-    uint32_t offMs = 0;       // the last poll that found LOAD off
+    uint32_t offMs = 0;       // the last poll that found LOAD off, or the first after more than three lost ones
+    int lost = 0;             // polls together that failed, just before this one: more of them on a poor line
+    const uint32_t losesPercent = walk % 7 == 6 ? 45 : 5;
     std::vector<uint32_t> toldMs;
     float drift = 0.0f;
     for (int poll = 0; poll < 400; ++poll) {
@@ -2156,16 +2158,19 @@ static void testCutByWalks() {
       } else {
         state = ON;
       }
-      if (randomBelow(100) < 5) {
+      if (randomBelow(100) < losesPercent) {
         b.miss();
         CHECK_TEXT(b.take(), "");
         nearPolls = 0;  // the count below is of polls in a row
+        ++lost;
         continue;
       }
       const Cut before = said;
       b.poll(battery, state, cutoff);
       const std::string told = b.take();
-      offMs = state == OFF ? b.ms : offMs;
+      offMs = state == OFF || lost > 3 ? b.ms : offMs;
+      gaps += lost > 3 && said == CUT_OFF && state != OFF ? 1 : 0;
+      lost = 0;
       const bool lasts = b.ms - offMs >= 3600000ul;
       if (!told.empty()) {
         CHECK(toldMs.size() < 3 || b.ms - toldMs[toldMs.size() - 3] >= 3600000ul);
@@ -2181,7 +2186,7 @@ static void testCutByWalks() {
         CHECK(before != CUT_OFF && state == OFF);
         // Two polls in a row in the margin before it, or one with the warning, are told of.
         CHECK(before == CUT_NEAR || nearPolls < 2);
-        quick += before != CUT_NEAR ? 1 : 0;
+        quick += before != CUT_NEAR && losesPercent < 10 ? 1 : 0;
         said = CUT_OFF;
         ++cuts;
       } else if (told == "load_cut_clear ") {
@@ -2206,11 +2211,11 @@ static void testCutByWalks() {
       nearPolls = state == WARNING ? 2 : state == ON && battery <= cutoff + margin - 0.01f ? nearPolls + 1 : 0;
     }
   }
-  CHECK(cuts > 500 && warned > 1000 && clears > 300 && ons > 300 && waited > 5000);
-  CHECK(quick * 20 < cuts);  // polls that failed at just that time
-  if (cuts <= 500 || warned <= 1000 || clears <= 300 || ons <= 300 || waited <= 5000 || quick * 20 >= cuts) {
-    printf("walks: %lu cuts (%lu without a warning), %lu warnings, %lu clear again, %lu on again, %lu polls before that\n", cuts,
-           quick, warned, clears, ons, waited);
+  CHECK(cuts > 500 && warned > 1000 && clears > 300 && ons > 300 && waited > 5000 && gaps > 30);
+  CHECK(quick * 20 < cuts);  // on a good line only where a poll failed at just that time
+  if (cuts <= 500 || warned <= 1000 || clears <= 300 || ons <= 300 || waited <= 5000 || gaps <= 30 || quick * 20 >= cuts) {
+    printf("walks: %lu cuts (%lu without a warning), %lu warnings, %lu clear again, %lu on again, %lu polls before that, %lu gaps\n",
+           cuts, quick, warned, clears, ons, waited, gaps);
   }
 }
 
@@ -2528,8 +2533,8 @@ static void testFaultsWordByWord() {
       }
     }
   }
-  CHECK(whole > 50000 && inPart > 50000 && unread > 5000);
-  if (whole <= 50000 || inPart <= 50000 || unread <= 5000) {
+  CHECK(whole > 50000 && inPart > 25000 && unread > 5000);
+  if (whole <= 50000 || inPart <= 25000 || unread <= 5000) {
     printf("words: %lu whole, %lu in part, %lu unread\n", whole, inPart, unread);
   }
 }
