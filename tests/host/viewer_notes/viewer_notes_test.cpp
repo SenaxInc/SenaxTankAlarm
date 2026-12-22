@@ -1,0 +1,1074 @@
+// Host tests for what the viewer and the server send each other over Notehub.
+//
+//   - The summary: serviceSummaryInbox() finds one within half a minute of its arrival, the newest
+//     of several is the one that is shown, and what the server publishes (publishViewerSummary())
+//     is what the viewer's dashboard gets (sendSensorJson()).
+//   - The contacts: a person's list goes from the viewer's page to the server and back
+//     (handleContactsPost() of the viewer, handleViewerContacts(), "vc" in the summary). What the
+//     server's own Contacts page sets for one of them stays, and nothing is cut on the way.
+//   - The network profile: one from the server is used at once, and once.
+//   - "Request Update": the server answers with a summary, one a minute at the most.
+//
+// Both sketches' code is their own text: ../tools/lift_from_sketch.py and
+// ../ftp_transfer/lift_blocks.py copy it, by name, into the build folder. Between them stand a
+// Notecard for each and a Notehub that takes the notes from one to the other.
+
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#include <deque>
+#include <memory>
+#include <new>
+#include <string>
+#include <vector>
+
+#include "Arduino.h"  // the suite's stub
+
+#include <ArduinoJson.h>
+
+#include "TankAlarm_WebAnswer.h"
+
+static int failures = 0, checks = 0;
+#define CHECK(cond)                                                              \
+  do {                                                                           \
+    ++checks;                                                                    \
+    if (!(cond)) {                                                               \
+      ++failures;                                                                \
+      fprintf(stderr, "%s:%d: CHECK failed: %s\n", __FILE__, __LINE__, #cond);  \
+    }                                                                            \
+  } while (0)
+
+#define CHECK_TEXT(actual, expected)                                                        \
+  do {                                                                                      \
+    ++checks;                                                                               \
+    const std::string got = (actual);                                                       \
+    if (got != (expected)) {                                                                \
+      ++failures;                                                                           \
+      fprintf(stderr, "%s:%d: got %s, expected %s\n", __FILE__, __LINE__, got.c_str(),     \
+              std::string(expected).c_str());                                               \
+    }                                                                                       \
+  } while (0)
+
+// strlcpy() is not in every PC's C library.
+static size_t hostStrlcpy(char *dst, const char *src, size_t size) {
+  const size_t length = strlen(src);
+  if (size > 0) {
+    const size_t copied = (length < size - 1) ? length : size - 1;
+    memcpy(dst, src, copied);
+    dst[copied] = '\0';
+  }
+  return length;
+}
+#define strlcpy hostStrlcpy
+
+// --- The clocks: Notehub's time, which both sides have from their Notecard, and millis() ---
+
+static double now = 0.0;
+static uint32_t hostMillis = 0;
+unsigned long millis() { return hostMillis; }
+static void pass(double seconds) {
+  now += seconds;
+  hostMillis += (uint32_t)(seconds * 1000.0);
+}
+
+// --- note-c's JSON objects, as far as the two sketches use them ---
+
+struct J {
+  JsonDocument doc;
+  std::vector<J *> parts;  // those that JGetObject() gave out: they go with this one
+  J() {}
+  J(const J &) = delete;
+  J &operator=(const J &) = delete;
+  ~J() {
+    for (J *part : parts) delete part;
+  }
+};
+static void JDelete(J *object) { delete object; }
+static J *JParse(const char *text) {
+  J *object = new J();
+  if (deserializeJson(object->doc, text) || !object->doc.is<JsonObject>()) {
+    delete object;
+    return nullptr;
+  }
+  return object;
+}
+static void JAddStringToObject(J *object, const char *name, const char *value) { object->doc[name] = value; }
+static void JAddBoolToObject(J *object, const char *name, bool value) { object->doc[name] = value; }
+static void JAddItemToObject(J *object, const char *name, J *item) {
+  object->doc[name] = item->doc;
+  delete item;
+}
+static J *JGetObject(J *object, const char *name) {
+  if (!object->doc[name].is<JsonObject>()) return nullptr;
+  J *part = new J();
+  part->doc.set(object->doc[name]);
+  object->parts.push_back(part);
+  return part;
+}
+static const char *JGetString(J *object, const char *name) { return object->doc[name] | ""; }
+static double JGetNumber(J *object, const char *name) { return object->doc[name] | 0.0; }
+static char *JConvertToJSONString(J *object) {
+  std::string text;
+  serializeJson(object->doc, text);
+  return strdup(text.c_str());
+}
+static void NoteFree(void *text) { free(text); }
+
+// --- The Notecards ---
+
+struct Note {
+  std::string file;
+  std::string body;
+};
+struct Notecard {
+  bool answers = true;     // false: no response at all
+  bool takesNotes = true;  // false: a note.add is refused
+  std::deque<std::string> inbox;  // bodies of the one inbound file that is read here
+  std::vector<Note> outbox;
+  size_t looks = 0;  // note.get requests
+
+  J *newRequest(const char *request) {
+    J *req = new J();
+    req->doc["req"] = request;
+    return req;
+  }
+  J *requestAndResponse(J *req) {
+    const std::string name = req->doc["req"] | "";
+    J *rsp = nullptr;
+    if (name == "note.get") ++looks;
+    if (answers) {
+      rsp = new J();
+      if (name == "note.add") {
+        if (takesNotes) {
+          std::string body;
+          serializeJson(req->doc["body"], body);
+          outbox.push_back(Note{req->doc["file"] | "", body});
+          rsp->doc["total"] = 1;
+        } else {
+          rsp->doc["err"] = "no room for the note";
+        }
+      } else if (name == "note.get") {
+        CHECK_TEXT(req->doc["file"] | "", "viewer_summary.qi");
+        if (inbox.empty()) {
+          rsp->doc["err"] = "no notes available in queue {note-noexist}";
+        } else {
+          deserializeJson(rsp->doc["body"], inbox.front());
+          rsp->doc["time"] = 1.0;
+          if (req->doc["delete"] | false) inbox.pop_front();
+        }
+      }
+    }
+    delete req;
+    return rsp;
+  }
+  bool sendRequest(J *req) {
+    J *rsp = requestAndResponse(req);
+    const bool sent = rsp && JGetString(rsp, "err")[0] == '\0';
+    delete rsp;
+    return sent;
+  }
+  void deleteResponse(J *rsp) { delete rsp; }
+};
+
+#include <viewer_notes_common.inc>
+
+// --- The viewer ---
+
+namespace viewer {
+
+struct EthernetClient : HostPrint {
+  size_t write(const uint8_t *data, size_t length) {
+    printed.append((const char *)data, length);
+    return length;
+  }
+};
+
+static Notecard notecard;
+static double currentEpoch() { return now; }
+
+// What its page gets
+static int status = 0;
+static std::string answer;
+static void respondStatus(EthernetClient &, int code, const char *message) {
+  status = code;
+  answer = message;
+}
+static void respondJson(EthernetClient &, const String &body) {
+  status = 200;
+  answer = body.c_str();
+}
+
+// The file of the network profile, and the network address (ethernet_link has tests of its own
+// for that)
+static std::string profileFile;
+static FILE *tankalarm_posix_fopen_saved(const char *path, const char *) {
+  CHECK_TEXT(path, "/vcfg/viewer_net.json");
+  if (profileFile.empty()) return nullptr;
+  return fmemopen(&profileFile[0], profileFile.size(), "r");
+}
+static bool tankalarm_posix_write_file_atomic(const char *path, const char *data, size_t length) {
+  CHECK_TEXT(path, "/vcfg/viewer_net.json");
+  profileFile.assign(data, length);
+  return true;
+}
+static int addressesAskedFor = 0;
+static void beginEthernet() { ++addressesAskedFor; }
+
+static char gViewerUid[48] = {0};
+static char gSourceServerName[32] = {0};
+static char gSourceServerUid[48] = {0};
+
+#include <viewer_notes_viewer_blocks.inc>
+static ViewerConfig gConfig;
+static void handleViewerSummary(JsonDocument &doc, double epoch);
+static void fetchViewerSummary();
+#include <viewer_notes_viewer.inc>
+#undef VIEWER_SUMMARY_FILE
+
+}  // namespace viewer
+
+// --- The server ---
+
+namespace server {
+
+struct EthernetClient {};
+
+static Notecard notecard;
+static double currentEpoch() { return now; }
+
+static int status = 0;
+static std::string answer;
+static void respondStatus(EthernetClient &, int code, const __FlashStringHelper *message) {
+  status = code;
+  answer = reinterpret_cast<const char *>(message);
+}
+static void respondJson(EthernetClient &, const String &body, int code = 200) {
+  status = code;
+  answer = body.c_str();
+}
+static bool requireValidPin(EthernetClient &, const char *) { return true; }
+
+// The settings, as far as the lifted code reads them
+struct Settings {
+  char serverName[32];
+  bool viewerEnabled;
+  uint8_t viewerNetMode;
+  char viewerNetIp[16];
+  char viewerNetGateway[16];
+  char viewerNetSubnet[16];
+  char viewerNetDns[16];
+  double viewerNetRev;
+  uint8_t dailyHour;
+  uint8_t dailyMinute;
+  int16_t dailyTzOffsetMinutes;
+  bool dailyDstEnabled;
+};
+static Settings gConfig;
+static bool saveConfig(const Settings &) { return true; }
+static void scheduleNextDailyEmail() {}
+static char gServerUid[48] = "dev:server";
+
+// The stored contacts
+enum TankAlarmStored : uint8_t { TANKALARM_STORED_NONE, TANKALARM_STORED_READ, TANKALARM_STORED_DAMAGED, TANKALARM_STORED_UNREAD };
+static std::string contactsFile;
+static bool contactsRead = true;
+static int listsHeld = 0;
+static TankAlarmStored readContactsConfig(JsonDocument &doc) {
+  doc.clear();
+  if (!contactsRead) return TANKALARM_STORED_UNREAD;
+  if (contactsFile.empty()) return TANKALARM_STORED_NONE;
+  deserializeJson(doc, contactsFile);
+  return TANKALARM_STORED_READ;
+}
+static bool loadContactsConfig(JsonDocument &doc) { return readContactsConfig(doc) == TANKALARM_STORED_READ; }
+static uint8_t storeContactsConfig(const JsonDocument &doc);
+static bool saveContactsConfig(const JsonDocument &doc);
+static void holdViewerContacts(const JsonDocument &, double) { ++listsHeld; }
+static void respondContactsUnread(EthernetClient &) { status = 503; }
+static std::vector<std::string> welcomed;
+static bool sendSingleSms(const char *phone, const char *) {
+  welcomed.push_back(phone);
+  return true;
+}
+static bool isSmsOptedOut(const JsonDocument &doc, const char *phone) {
+  for (JsonVariantConst number : doc["smsOptOut"].as<JsonArrayConst>()) {
+    if (strcmp(number | "", phone) == 0) return true;
+  }
+  return false;
+}
+static void addServerSerialLog(const char *, const char *, const char *) {}
+static std::vector<std::string> transmissions;
+static void logTransmission(const char *, const char *, const char *what, const char *state, const char *) {
+  transmissions.push_back(std::string(what) + " " + state);
+}
+static void stampSchemaVersion(J *body) { body->doc["_sv"] = NOTEFILE_SCHEMA_VERSION; }
+
+#include <viewer_notes_server_blocks.inc>
+
+// The sensors' display: no configuration is kept here, and no history
+struct ClientConfigSnapshot {
+  char site[32];
+};
+struct ClientMetadata {
+  float vinVoltage;
+  double vinVoltageEpoch;
+};
+static ClientMetadata metadata;
+static const ClientConfigSnapshot *findClientConfigSnapshot(const char *) { return nullptr; }
+static void getConfiguredSensorDisplay(const char *, uint8_t, ConfiguredSensorDisplay &out) { memset(&out, 0, sizeof(out)); }
+static bool sensorChange24h(const SensorRecord &, float *delta) {
+  *delta = -1.94f;
+  return true;
+}
+static ClientMetadata *findClientMetadata(const char *) { return &metadata; }
+static double roundTo(double value, int places) {
+  const double scale = pow(10.0, places);
+  return round(value * scale) / scale;
+}
+
+static void publishViewerSummary();
+#include <viewer_notes_server.inc>
+
+static uint8_t storeContactsConfig(const JsonDocument &doc) {
+  contactsFile.clear();
+  serializeJson(doc, contactsFile);
+  return CONTACTS_WRITTEN;
+}
+static bool saveContactsConfig(const JsonDocument &doc) { return storeContactsConfig(doc) == CONTACTS_WRITTEN; }
+
+}  // namespace server
+
+// --- The start of each case ---
+
+// A start of the viewer: what its flash holds stays.
+static void startViewer() {
+  using namespace viewer;
+  notecard = Notecard();
+  memset(gSensorRecords, 0, sizeof(gSensorRecords));
+  gSensorRecordCount = 0;
+  strlcpy(gViewerUid, "dev:viewer", sizeof(gViewerUid));
+  gSourceServerName[0] = '\0';
+  gSourceServerUid[0] = '\0';
+  gSourceRefreshSeconds = VIEWER_SUMMARY_INTERVAL_SECONDS;
+  gSourceBaseHour = VIEWER_SUMMARY_BASE_HOUR;
+  gLastSummaryGeneratedEpoch = 0.0;
+  gLastSummaryFetchEpoch = 0.0;
+  gLastSummaryLookMs = hostMillis;
+  gLastSyncedEpoch = now;
+  gNotecardAvailable = true;
+  gNotecardFailureCount = 0;
+  gLastSuccessfulNotecardComm = 0;
+  gViewerContacts = String();
+  gViewerContactsSyncedEpoch = 0.0;
+  gNetCfgStorageOk = true;
+  gEthernetStarted = false;
+  gConfig = ViewerConfig();
+  const uint8_t ip[4] = {192, 168, 1, 15}, gateway[4] = {192, 168, 1, 1}, subnet[4] = {255, 255, 255, 0};
+  memcpy(gConfig.staticIp, ip, 4);
+  memcpy(gConfig.staticGateway, gateway, 4);
+  memcpy(gConfig.staticSubnet, subnet, 4);
+  memcpy(gConfig.staticDns, gateway, 4);
+  addressesAskedFor = 0;
+  loadNetConfig();
+  gEthernetStarted = true;
+}
+
+static void startServer() {
+  using namespace server;
+  notecard = Notecard();
+  memset(gSensorRecords, 0, sizeof(gSensorRecords));
+  gSensorRecordCount = 0;
+  gHeldViewerContacts = String();
+  gNextViewerSummaryEpoch = 0.0;
+  gLastViewerSummaryEpoch = 0.0;
+  gConfig = Settings();
+  strlcpy(gConfig.serverName, "Tulsa", sizeof(gConfig.serverName));
+  gConfig.viewerEnabled = true;
+  contactsFile.clear();
+  contactsRead = true;
+  listsHeld = 0;
+  welcomed.clear();
+  transmissions.clear();
+  metadata = ClientMetadata();
+  scheduleNextViewerSummary();
+}
+
+static void start() {
+  now = 1781535488.0 + 100.0;  // 15 June 2026, 15:00 UTC and some minutes
+  hostMillis = 1000000;
+  Serial.printed.clear();
+  viewer::profileFile.clear();
+  startViewer();
+  startServer();
+}
+
+// Notehub and its routes: what one side has sent is at the other's Notecard.
+static void toTheViewer() {
+  for (const Note &note : server::notecard.outbox) {
+    CHECK_TEXT(note.file, "viewer_summary.qo");
+    viewer::notecard.inbox.push_back(note.body);
+  }
+  server::notecard.outbox.clear();
+}
+static void toTheServer() {
+  std::vector<Note> notes;
+  notes.swap(viewer::notecard.outbox);
+  for (const Note &note : notes) {
+    JsonDocument body;
+    CHECK(!deserializeJson(body, note.body));
+    CHECK(body["_sv"] == NOTEFILE_SCHEMA_VERSION);
+    if (note.file == "viewer_contacts.qo") {
+      server::handleViewerContacts(body, now);
+    } else {
+      CHECK_TEXT(note.file, "viewer_request.qo");
+      server::handleViewerRequest(body, now);
+    }
+  }
+}
+
+// loop() of the viewer for so many seconds
+static void runViewer(int seconds) {
+  for (int i = 0; i < seconds * 10; ++i) {
+    pass(0.1);
+    viewer::serviceSummaryInbox();
+  }
+}
+
+// loop() of the server, as far as the summary goes
+static void runServer() {
+  if (server::gNextViewerSummaryEpoch > 0.0 && now >= server::gNextViewerSummaryEpoch) {
+    server::publishViewerSummary();
+    server::scheduleNextViewerSummary();
+  }
+}
+
+// --- The pages ---
+
+static std::string text(JsonVariantConst value) {
+  std::string out;
+  serializeJson(value, out);
+  return out;
+}
+
+static JsonDocument viewerContacts() {
+  viewer::EthernetClient client;
+  viewer::handleContactsGet(client);
+  JsonDocument doc;
+  CHECK(!deserializeJson(doc, viewer::answer));
+  return doc;
+}
+
+static JsonDocument viewerSensors() {
+  viewer::EthernetClient client;
+  viewer::sendSensorJson(client);
+  const size_t body = client.printed.find("\n\n");
+  CHECK(body != std::string::npos);
+  JsonDocument doc;
+  CHECK(!deserializeJson(doc, client.printed.substr(body + 2)));
+  CHECK(client.printed.find("Content-Length: " + std::to_string(client.printed.size() - body - 2) + "\n") !=
+        std::string::npos);
+  return doc;
+}
+
+// Saves what the viewer's contacts page posts: its whole list
+static JsonDocument saveOnTheViewer(const JsonDocument &contacts) {
+  viewer::EthernetClient client;
+  viewer::handleContactsPost(client, String(text(contacts).c_str()));
+  JsonDocument doc;
+  if (viewer::status == 200) deserializeJson(doc, viewer::answer);
+  return doc;
+}
+
+static JsonDocument stored() {
+  JsonDocument doc;
+  CHECK(!deserializeJson(doc, server::contactsFile));
+  return doc;
+}
+
+// The same, whatever the order of an object's fields
+static bool same(const JsonDocument &a, const JsonDocument &b) {
+  return a.as<JsonVariantConst>() == b.as<JsonVariantConst>();
+}
+
+static JsonDocument json(const char *text) {
+  JsonDocument doc;
+  if (deserializeJson(doc, text)) {
+    fprintf(stderr, "test fault: %s\n", text);
+    abort();
+  }
+  return doc;
+}
+
+// The server's contacts, as its own page may have left them: one of the office's, and two of the
+// viewer's, of which one gets one alarm only and no texts.
+static const char STORED_CONTACTS[] =
+    "{\"contacts\":["
+    "{\"id\":\"c1\",\"name\":\"Office\",\"phone\":\"+19185550101\",\"email\":\"office@example.org\"},"
+    "{\"id\":\"vc_1_0\",\"name\":\"Ann\",\"phone\":\"+19185550102\",\"cat\":\"viewer\"},"
+    "{\"id\":\"vc_1_1\",\"name\":\"Ben\",\"phone\":\"+19185550103\",\"email\":\"ben@example.org\",\"cat\":\"viewer\","
+    "\"alarmAssociations\":[\"dev:1_1\"]}],"
+    "\"dailyReportRecipients\":[\"c1\",\"vc_1_1\"],\"smsAlertRecipients\":[\"c1\",\"vc_1_0\"],"
+    "\"emailAlertRecipients\":[\"c1\",\"vc_1_1\"],\"serverSmsRecipients\":[\"c1\"],"
+    "\"smsOptOut\":[],\"emailOptOut\":[]}";
+
+// Both sides know the same list.
+static void startWithContacts() {
+  start();
+  server::contactsFile = STORED_CONTACTS;
+  server::publishViewerSummary();
+  toTheViewer();
+  runViewer(31);
+}
+
+// --- The summary ---
+
+static void addSensor(const char *uid, const char *label, float level, float mA) {
+  server::SensorRecord &rec = server::gSensorRecords[server::gSensorRecordCount++];
+  strlcpy(rec.clientUid, uid, sizeof(rec.clientUid));
+  strlcpy(rec.site, "Cox", sizeof(rec.site));
+  strlcpy(rec.label, label, sizeof(rec.label));
+  strlcpy(rec.objectType, "gas", sizeof(rec.objectType));
+  strlcpy(rec.sensorType, "currentLoop", sizeof(rec.sensorType));
+  strlcpy(rec.measurementUnit, "psi", sizeof(rec.measurementUnit));
+  strlcpy(rec.alarmType, "clear", sizeof(rec.alarmType));
+  rec.sensorIndex = 1;
+  rec.currentValue = level;
+  rec.sensorMa = mA;
+  rec.lastUpdateEpoch = 1781535488.0;  // a multiple of 128: a float holds it
+}
+
+static void testSummary() {
+  start();
+  addSensor("dev:1", "Wellhead", 31.84f, 14.17f);
+  server::metadata.vinVoltage = 11.94f;
+  server::metadata.vinVoltageEpoch = now - 3600.0;
+
+  now = 1781535488.0 + 128.0;  // the summary's own time is one that a float holds, too
+  server::publishViewerSummary();
+  toTheViewer();
+  CHECK(viewerSensors()["rc"] == 0);
+  runViewer(31);
+  JsonDocument page = viewerSensors();
+  CHECK(page["rc"] == 1);
+  CHECK_TEXT(text(page["sn"]), "\"Tulsa\"");
+  CHECK_TEXT(text(page["si"]), "\"dev:server\"");
+  // Whole seconds, all of them
+  CHECK_TEXT(text(page["ge"]), "1781535616");
+  CHECK_TEXT(text(page["sensors"][0]["u"]), "1781535488");
+  CHECK(page["lf"].is<uint32_t>() && page["ls"].is<uint32_t>() && page["nf"].is<uint32_t>());
+  CHECK(page["lf"].as<double>() >= 1781535616.0 && page["lf"].as<double>() <= now);
+  // The server's next one by its clock: 18:00 UTC
+  CHECK_TEXT(text(page["nf"]), std::to_string(1781481600 + 18 * 3600));
+  CHECK_TEXT(text(page["sensors"][0]["l"]), "31.8");
+  CHECK_TEXT(text(page["sensors"][0]["ma"]), "14.17");
+  CHECK_TEXT(text(page["sensors"][0]["d"]), "-1.9");
+  CHECK_TEXT(text(page["sensors"][0]["v"]), "11.94");
+  CHECK_TEXT(text(page["sensors"][0]["mu"]), "\"psi\"");
+}
+
+static void testSummaryInbox() {
+  // A look every 30 seconds, not with every pass of loop()
+  start();
+  runViewer(3600);
+  CHECK(viewer::notecard.looks >= 118 && viewer::notecard.looks <= 120);
+
+  // Whenever one comes, it is shown within half a minute.
+  start();
+  for (int i = 0; i < 40; ++i) {
+    runViewer(97);
+    server::gConfig.serverName[0] = (char)('A' + i % 26);
+    server::publishViewerSummary();
+    toTheViewer();
+    runViewer(31);
+    CHECK_TEXT(text(viewerSensors()["sn"]), std::string("\"") + server::gConfig.serverName + "\"");
+    CHECK(viewer::notecard.inbox.empty());
+  }
+
+  // Several at once, as after a night without power: the newest is what is shown, also when there
+  // are more than one look takes.
+  start();
+  for (int i = 0; i < 45; ++i) {
+    snprintf(server::gConfig.serverName, sizeof(server::gConfig.serverName), "Server %d", i);
+    server::publishViewerSummary();
+  }
+  toTheViewer();
+  runViewer(31);
+  CHECK(viewer::notecard.inbox.size() == 25);
+  runViewer(62);
+  CHECK(viewer::notecard.inbox.empty());
+  CHECK_TEXT(text(viewerSensors()["sn"]), "\"Server 44\"");
+
+  // The Notecard does not answer: after five looks it counts as unavailable, and loop()'s health
+  // check asks for it from then on.
+  start();
+  viewer::notecard.answers = false;
+  runViewer(3600);
+  CHECK(!viewer::gNotecardAvailable);
+  CHECK(viewer::notecard.looks == NOTECARD_FAILURE_THRESHOLD);
+  // It is back: the looks go on.
+  viewer::notecard.answers = true;
+  viewer::gNotecardAvailable = true;
+  server::publishViewerSummary();
+  toTheViewer();
+  runViewer(31);
+  CHECK(viewer::notecard.inbox.empty());
+}
+
+// --- The contacts ---
+
+static void testContactsRoundTrip() {
+  startWithContacts();
+  JsonDocument page = viewerContacts();
+  CHECK_TEXT(text(page["contacts"]),
+             "[{\"id\":\"vc_1_0\",\"name\":\"Ann\",\"phone\":\"+19185550102\"},"
+             "{\"id\":\"vc_1_1\",\"name\":\"Ben\",\"phone\":\"+19185550103\",\"email\":\"ben@example.org\"}]");
+  CHECK(page["synced"].is<uint32_t>() && page["synced"].as<double>() <= now && page["synced"].as<double>() > now - 31.0);
+
+  // A third person is added on the viewer's page.
+  JsonObject added = page["contacts"].add<JsonObject>();
+  added["name"] = "Cy";
+  added["phone"] = "+19185550104";
+  added["email"] = "cy@example.org";
+  JsonDocument answer = saveOnTheViewer(page);
+  CHECK(answer["success"] == true);
+  // The page reads the list again: the new contact has its id.
+  JsonDocument again = viewerContacts();
+  CHECK(again["contacts"].size() == 3);
+  const std::string id = again["contacts"][2]["id"] | "";
+  CHECK(id.compare(0, 3, "vc_") == 0);
+  CHECK(id.size() > 8);
+
+  toTheServer();
+  JsonDocument kept = stored();
+  CHECK(kept["contacts"].size() == 4);
+  CHECK_TEXT(text(kept["contacts"][0]), text(json(STORED_CONTACTS)["contacts"][0]));  // the office's
+  // Ben still gets the one alarm, and no texts; his place in the daily report is as it was.
+  CHECK_TEXT(text(kept["contacts"][2]["alarmAssociations"]), "[\"dev:1_1\"]");
+  CHECK_TEXT(text(kept["contacts"][2]["cat"]), "\"viewer\"");
+  CHECK_TEXT(text(kept["smsAlertRecipients"]), "[\"c1\",\"vc_1_0\",\"" + id + "\"]");
+  CHECK_TEXT(text(kept["emailAlertRecipients"]), "[\"c1\",\"vc_1_1\",\"" + id + "\"]");
+  CHECK_TEXT(text(kept["dailyReportRecipients"]), "[\"c1\",\"vc_1_1\"]");
+  CHECK_TEXT(text(kept["serverSmsRecipients"]), "[\"c1\"]");
+  CHECK(server::welcomed.size() == 1 && server::welcomed[0] == "+19185550104");
+
+  // The server's answer is a summary with the list: the viewer's stays what it was.
+  toTheViewer();
+  runViewer(31);
+  CHECK_TEXT(text(viewerContacts()["contacts"]), text(again["contacts"]));
+
+  // Saved again without a change: nothing changes, and nobody gets a text.
+  saveOnTheViewer(viewerContacts());
+  toTheServer();
+  CHECK(same(stored(), kept));
+  CHECK(server::welcomed.size() == 1);
+
+  // Two new ones at once have ids of their own, and so has one that comes a second later.
+  page = viewerContacts();
+  page["contacts"].add<JsonObject>().set(json("{\"name\":\"Di\",\"phone\":\"+19185550105\"}").as<JsonObjectConst>());
+  page["contacts"].add<JsonObject>().set(json("{\"name\":\"Ed\",\"phone\":\"+19185550106\"}").as<JsonObjectConst>());
+  saveOnTheViewer(page);
+  pass(1.0);
+  page = viewerContacts();
+  page["contacts"].add<JsonObject>().set(json("{\"name\":\"Flo\",\"phone\":\"+19185550107\"}").as<JsonObjectConst>());
+  saveOnTheViewer(page);
+  page = viewerContacts();
+  CHECK(page["contacts"].size() == 6);
+  for (size_t i = 0; i < 6; ++i) {
+    for (size_t j = i + 1; j < 6; ++j) CHECK(page["contacts"][i]["id"] != page["contacts"][j]["id"]);
+  }
+}
+
+static void testContactChanges() {
+  // Another name, and a number written another way: the alarms and the switches stay.
+  startWithContacts();
+  JsonDocument page = viewerContacts();
+  page["contacts"][1]["name"] = "Benjamin";
+  page["contacts"][1]["phone"] = "(918) 555-0103";
+  saveOnTheViewer(page);
+  toTheServer();
+  JsonDocument kept = stored();
+  CHECK_TEXT(text(kept["contacts"][2]["name"]), "\"Benjamin\"");
+  CHECK_TEXT(text(kept["contacts"][2]["phone"]), "\"(918) 555-0103\"");
+  CHECK_TEXT(text(kept["contacts"][2]["alarmAssociations"]), "[\"dev:1_1\"]");
+  CHECK_TEXT(text(kept["smsAlertRecipients"]), "[\"c1\",\"vc_1_0\"]");
+  CHECK(server::welcomed.empty());
+
+  // Another number: that is a new one to get texts at.
+  page = viewerContacts();
+  page["contacts"][1]["phone"] = "+19185550199";
+  saveOnTheViewer(page);
+  toTheServer();
+  kept = stored();
+  CHECK_TEXT(text(kept["smsAlertRecipients"]), "[\"c1\",\"vc_1_0\",\"vc_1_1\"]");
+  CHECK_TEXT(text(kept["contacts"][2]["alarmAssociations"]), "[\"dev:1_1\"]");
+  CHECK(server::welcomed.size() == 1 && server::welcomed[0] == "+19185550199");
+
+  // The email address gone, and one for Ann
+  page = viewerContacts();
+  page["contacts"][1].remove("email");
+  page["contacts"][0]["email"] = "ann@example.org";
+  saveOnTheViewer(page);
+  toTheServer();
+  kept = stored();
+  CHECK(kept["contacts"][2]["email"].isNull());
+  CHECK_TEXT(text(kept["contacts"][1]["email"]), "\"ann@example.org\"");
+  CHECK_TEXT(text(kept["emailAlertRecipients"]), "[\"c1\",\"vc_1_1\",\"vc_1_0\"]");
+
+  // The admin has switched Ann's emails off: another name leaves them off, another address does not.
+  JsonDocument admin = stored();
+  admin["emailAlertRecipients"].remove(2);
+  server::contactsFile = text(admin);
+  page = viewerContacts();
+  page["contacts"][0]["name"] = "Anna";
+  page["contacts"][0]["email"] = "Ann@Example.org";
+  saveOnTheViewer(page);
+  toTheServer();
+  CHECK_TEXT(text(stored()["emailAlertRecipients"]), "[\"c1\",\"vc_1_1\"]");
+  page["contacts"][0]["email"] = "anna@example.org";
+  saveOnTheViewer(page);
+  toTheServer();
+  CHECK_TEXT(text(stored()["emailAlertRecipients"]), "[\"c1\",\"vc_1_1\",\"vc_1_0\"]");
+
+  // Ann is removed: from every list. The office's contact is not the viewer's to remove.
+  page = viewerContacts();
+  page["contacts"].remove(0);
+  saveOnTheViewer(page);
+  toTheServer();
+  kept = stored();
+  CHECK(kept["contacts"].size() == 2);
+  CHECK_TEXT(text(kept["contacts"][0]["id"]), "\"c1\"");
+  CHECK_TEXT(text(kept["smsAlertRecipients"]), "[\"c1\",\"vc_1_1\"]");
+  CHECK_TEXT(text(kept["emailAlertRecipients"]), "[\"c1\",\"vc_1_1\"]");
+  CHECK_TEXT(text(kept["dailyReportRecipients"]), "[\"c1\",\"vc_1_1\"]");
+
+  // All of them
+  saveOnTheViewer(json("{\"contacts\":[]}"));
+  toTheServer();
+  kept = stored();
+  CHECK(kept["contacts"].size() == 1);
+  CHECK_TEXT(text(kept["smsAlertRecipients"]), "[\"c1\"]");
+  toTheViewer();
+  runViewer(31);
+  CHECK_TEXT(text(viewerContacts()["contacts"]), "[]");
+}
+
+// Long names and addresses arrive as they were typed. And a viewer up to v2.3.1, which keeps 31
+// characters of a name, 19 of a number and 47 of an address, takes nothing off the stored ones by
+// sending its list back.
+static void testLongContacts() {
+  const std::string name = "Maximiliane von und zu Lerchenfeld-Oberhausen (night shift)";
+  const std::string phone = "+1 (918) 555-0108 ext. 12345";
+  const std::string email = "maximiliane.lerchenfeld-oberhausen.night.shift@operations.example.org";
+  startWithContacts();
+  JsonDocument page = viewerContacts();
+  JsonObject added = page["contacts"].add<JsonObject>();
+  added["name"] = name;
+  added["phone"] = phone;
+  added["email"] = email;
+  saveOnTheViewer(page);
+  toTheServer();
+  toTheViewer();
+  runViewer(31);
+  JsonDocument kept = stored();
+  CHECK_TEXT(kept["contacts"][3]["name"].as<std::string>(), name);
+  CHECK_TEXT(kept["contacts"][3]["phone"].as<std::string>(), phone);
+  CHECK_TEXT(kept["contacts"][3]["email"].as<std::string>(), email);
+  page = viewerContacts();
+  CHECK_TEXT(page["contacts"][2]["name"].as<std::string>(), name);
+  CHECK_TEXT(page["contacts"][2]["phone"].as<std::string>(), phone);
+  CHECK_TEXT(page["contacts"][2]["email"].as<std::string>(), email);
+
+  // The older viewer's list
+  JsonDocument note;
+  note["_sv"] = NOTEFILE_SCHEMA_VERSION;
+  note["vi"] = "dev:viewer";
+  note["contacts"] = page["contacts"];
+  note["contacts"][2]["name"] = name.substr(0, 31);
+  note["contacts"][2]["phone"] = phone.substr(0, 19);
+  note["contacts"][2]["email"] = email.substr(0, 47);
+  server::handleViewerContacts(note, now);
+  CHECK(same(stored(), kept));
+
+  // Changed by a person behind what the older viewer keeps
+  note["contacts"][2]["name"] = name.substr(0, 40) + " (day shift)";
+  note["contacts"][2]["phone"] = phone.substr(0, 23) + " 77";
+  note["contacts"][2]["email"] = email.substr(0, 52) + "@example.org";
+  server::handleViewerContacts(note, now);
+  kept = stored();
+  CHECK_TEXT(kept["contacts"][3]["name"].as<std::string>(), name.substr(0, 40) + " (day shift)");
+  CHECK_TEXT(kept["contacts"][3]["phone"].as<std::string>(), phone.substr(0, 23) + " 77");
+  CHECK_TEXT(kept["contacts"][3]["email"].as<std::string>(), email.substr(0, 52) + "@example.org");
+
+  // Shortened by a person, to another length: that is what they want.
+  note["contacts"][2]["name"] = name.substr(0, 11);
+  note["contacts"][2]["phone"] = phone.substr(0, 17);
+  note["contacts"][2]["email"] = "m@example.org";
+  server::handleViewerContacts(note, now);
+  kept = stored();
+  CHECK_TEXT(kept["contacts"][3]["name"].as<std::string>(), name.substr(0, 11));
+  CHECK_TEXT(kept["contacts"][3]["phone"].as<std::string>(), phone.substr(0, 17));
+  CHECK_TEXT(kept["contacts"][3]["email"].as<std::string>(), "m@example.org");
+
+  // Twelve of the longest that the page lets through fit in what the viewer reads of a request.
+  JsonDocument full;
+  for (int i = 0; i < 12; ++i) {
+    JsonObject c = full["contacts"].add<JsonObject>();
+    c["name"] = std::string(60, 'n');
+    c["phone"] = std::string(20, '1');
+    c["email"] = std::string(240, 'e') + "@example.org";
+  }
+  CHECK(text(full).size() < 8192);
+  CHECK(saveOnTheViewer(full)["success"] == true);
+  CHECK(viewerContacts()["contacts"].size() == 12);
+}
+
+static void testContactsRefused() {
+  startWithContacts();
+  const std::string before = text(viewerContacts());
+  viewer::EthernetClient client;
+
+  saveOnTheViewer(json("{\"contacts\":[{\"name\":\"Nobody\"}]}"));  // neither a phone nor an email
+  CHECK(viewer::status == 400);
+  saveOnTheViewer(json("{\"contacts\":[{\"phone\":\"+19185550104\"}]}"));
+  CHECK(viewer::status == 400);
+  saveOnTheViewer(json("{}"));
+  CHECK(viewer::status == 400);
+  viewer::handleContactsPost(client, String("{\"contacts\":["));
+  CHECK(viewer::status == 400);
+  JsonDocument many;
+  for (int i = 0; i < 13; ++i) many["contacts"].add<JsonObject>().set(json("{\"name\":\"N\",\"phone\":\"1\"}").as<JsonObjectConst>());
+  saveOnTheViewer(many);
+  CHECK(viewer::status == 400);
+  CHECK(viewer::notecard.outbox.empty());
+  CHECK_TEXT(text(viewerContacts()), before);
+
+  // The Notecard does not take the note: the page is told, and the list stays as it was.
+  viewer::notecard.takesNotes = false;
+  JsonDocument page = viewerContacts();
+  page["contacts"].remove(0);
+  CHECK(saveOnTheViewer(page)["success"] == false);
+  CHECK_TEXT(text(viewerContacts()), before);
+  viewer::notecard.takesNotes = true;
+  viewer::notecard.answers = false;
+  CHECK(saveOnTheViewer(page)["success"] == false);
+  viewer::notecard.answers = true;
+  viewer::gNotecardAvailable = false;
+  CHECK(saveOnTheViewer(page)["success"] == false);
+  CHECK_TEXT(text(viewerContacts()), before);
+
+  // The server cannot read its stored contacts: the list waits, and nothing is written.
+  startWithContacts();
+  page = viewerContacts();
+  page["contacts"].remove(0);
+  saveOnTheViewer(page);
+  server::contactsRead = false;
+  toTheServer();
+  CHECK(server::listsHeld == 1);
+  CHECK_TEXT(server::contactsFile, STORED_CONTACTS);
+}
+
+// A change to a viewer's contact on the server's own page reaches the viewer within a minute, so
+// that its next save does not undo it.
+static void testAdminsChange() {
+  startWithContacts();
+  server::EthernetClient client;
+  JsonDocument admin = stored();
+  admin["contacts"][1]["name"] = "Ann (home)";
+  server::handleContactsPost(client, String(text(admin).c_str()));
+  CHECK(server::status == 200);
+  CHECK(server::notecard.outbox.empty());  // not at once: several changes in a row go in one
+  for (int i = 0; i < 29; ++i) {
+    pass(1.0);
+    runServer();
+  }
+  CHECK(server::notecard.outbox.empty());
+  pass(2.0);
+  runServer();
+  CHECK(server::notecard.outbox.size() == 1);
+  toTheViewer();
+  runViewer(31);
+  CHECK_TEXT(text(viewerContacts()["contacts"][0]["name"]), "\"Ann (home)\"");
+  saveOnTheViewer(viewerContacts());
+  toTheServer();
+  CHECK_TEXT(text(stored()["contacts"][1]["name"]), "\"Ann (home)\"");
+  // And the next summary comes at its usual hour.
+  server::notecard.outbox.clear();
+  CHECK(server::gNextViewerSummaryEpoch == 1781481600.0 + 18 * 3600.0);
+
+  // Each thing that the viewer shows counts, and a contact that comes or goes.
+  const char *const changes[] = {
+      "{\"id\":\"vc_1_0\",\"name\":\"Ann\",\"phone\":\"+19185550111\",\"cat\":\"viewer\"}",
+      "{\"id\":\"vc_1_0\",\"name\":\"Ann\",\"phone\":\"+19185550102\",\"email\":\"a@example.org\",\"cat\":\"viewer\"}",
+      "{\"id\":\"vc_1_0\",\"name\":\"Ann\",\"phone\":\"+19185550102\"}",  // no longer the viewer's
+  };
+  for (const char *change : changes) {
+    startWithContacts();
+    admin = stored();
+    admin["contacts"][1] = json(change);
+    server::handleContactsPost(client, String(text(admin).c_str()));
+    CHECK(server::gNextViewerSummaryEpoch == now + 30.0);
+  }
+
+  // What the viewer does not know is no reason for a summary, nor is a change to the office's.
+  startWithContacts();
+  const double usual = server::gNextViewerSummaryEpoch;
+  admin = stored();
+  admin["contacts"][0]["name"] = "Office, day";
+  admin["contacts"][1]["alarmAssociations"].add("dev:1_2");
+  admin["smsAlertRecipients"].clear();
+  server::handleContactsPost(client, String(text(admin).c_str()));
+  CHECK(server::gNextViewerSummaryEpoch == usual);
+  // Nor is a page that sends one of the lists only.
+  server::handleContactsPost(client, String("{\"smsAlertRecipients\":[\"c1\"]}"));
+  CHECK(server::gNextViewerSummaryEpoch == usual);
+  CHECK(stored()["contacts"].size() == 3);
+
+  // One that is due sooner anyway is not put off.
+  startWithContacts();
+  server::gNextViewerSummaryEpoch = now + 10.0;
+  admin = stored();
+  admin["contacts"][1]["name"] = "Ann (home)";
+  server::handleContactsPost(client, String(text(admin).c_str()));
+  CHECK(server::gNextViewerSummaryEpoch == now + 10.0);
+
+  // Without a viewer there is nobody to tell.
+  startWithContacts();
+  server::gConfig.viewerEnabled = false;
+  server::gNextViewerSummaryEpoch = 0.0;
+  admin = stored();
+  admin["contacts"][1]["name"] = "Ann (home)";
+  server::handleContactsPost(client, String(text(admin).c_str()));
+  CHECK(server::gNextViewerSummaryEpoch == 0.0);
+}
+
+// --- The network profile ---
+
+static void sendProfile(uint8_t mode, const char *ip, const char *gateway, double revision) {
+  server::gConfig.viewerNetMode = mode;
+  strlcpy(server::gConfig.viewerNetIp, ip, sizeof(server::gConfig.viewerNetIp));
+  strlcpy(server::gConfig.viewerNetGateway, gateway, sizeof(server::gConfig.viewerNetGateway));
+  server::gConfig.viewerNetRev = revision;
+  server::publishViewerSummary();
+  toTheViewer();
+  runViewer(31);
+}
+
+static bool viewersAddressIs(uint8_t a, uint8_t b, uint8_t c, uint8_t d) {
+  const uint8_t *ip = viewer::gConfig.staticIp;
+  return ip[0] == a && ip[1] == b && ip[2] == c && ip[3] == d;
+}
+
+static void testNetworkProfile() {
+  start();
+  server::publishViewerSummary();  // no profile set: nothing in the summary, and nothing done
+  toTheViewer();
+  runViewer(31);
+  CHECK(viewer::addressesAskedFor == 0 && viewer::profileFile.empty());
+
+  // One that is set is used at once, and once: each summary brings it again.
+  const double revision = 1781535488.0;  // a float holds it
+  sendProfile(1, "192.168.7.120", "192.168.7.1", revision);
+  CHECK(viewer::addressesAskedFor == 1);
+  CHECK(viewer::gConfig.useStaticIp && viewersAddressIs(192, 168, 7, 120));
+  CHECK(viewer::gConfig.staticGateway[2] == 7);
+  CHECK(viewer::gConfig.staticSubnet[0] == 255);  // not sent: as it was
+  sendProfile(1, "192.168.7.120", "192.168.7.1", revision);
+  CHECK(viewer::addressesAskedFor == 1);
+
+  // After a restart it comes from the flash, and the summary's is no news.
+  startViewer();
+  CHECK(viewer::gConfig.useStaticIp && viewersAddressIs(192, 168, 7, 120));
+  CHECK(viewer::gConfig.netConfigRev == revision);
+  sendProfile(1, "192.168.7.120", "192.168.7.1", revision);
+  CHECK(viewer::addressesAskedFor == 0);
+
+  // During setup() the summary is taken up before the Ethernet starts: no second start.
+  startViewer();
+  viewer::gEthernetStarted = false;
+  sendProfile(1, "192.168.7.121", "192.168.7.1", revision + 60.0);
+  CHECK(viewer::addressesAskedFor == 0 && viewersAddressIs(192, 168, 7, 121));
+  viewer::gEthernetStarted = true;
+
+  // Back to the router's address, with another fallback
+  sendProfile(0, "192.168.7.9", "192.168.7.1", revision + 120.0);
+  CHECK(viewer::addressesAskedFor == 1);
+  CHECK(!viewer::gConfig.useStaticIp && viewersAddressIs(192, 168, 7, 9));
+
+  // A fixed address that is none: the profile in force stays.
+  for (const char *wrong : {"", "192.168.7", "192.168.7.256", "192.168.7.1.1", "printer"}) {
+    sendProfile(1, wrong, "192.168.7.1", revision + 180.0);
+    CHECK(viewer::addressesAskedFor == 1);
+    CHECK(!viewer::gConfig.useStaticIp && viewersAddressIs(192, 168, 7, 9));
+  }
+  // A gateway that is none leaves the one before.
+  sendProfile(1, "192.168.7.122", "gateway", revision + 240.0);
+  CHECK(viewer::gConfig.useStaticIp && viewersAddressIs(192, 168, 7, 122));
+  CHECK(viewer::gConfig.staticGateway[2] == 7 && viewer::gConfig.staticGateway[3] == 1);
+
+  // Without storage: used, and taken from the first summary again after a restart.
+  start();
+  viewer::gNetCfgStorageOk = false;
+  sendProfile(1, "192.168.7.120", "192.168.7.1", revision);
+  CHECK(viewer::addressesAskedFor == 1 && viewer::profileFile.empty());
+}
+
+// --- "Request Update" ---
+
+static JsonDocument requestUpdate() {
+  viewer::EthernetClient client;
+  viewer::handleRequestUpdatePost(client);
+  JsonDocument doc;
+  deserializeJson(doc, viewer::answer);
+  return doc;
+}
+
+static void testRequestUpdate() {
+  start();
+  // The server's limit is one a minute, from one request to the next.
+  pass(3600.0);
+  CHECK(requestUpdate()["success"] == true);
+  CHECK(viewer::notecard.outbox.size() == 1);
+  JsonDocument note;
+  deserializeJson(note, viewer::notecard.outbox[0].body);
+  CHECK_TEXT(text(note["vi"]), "\"dev:viewer\"");
+  CHECK(note["t"].is<uint32_t>());
+  toTheServer();
+  CHECK(server::notecard.outbox.size() == 1);
+  toTheViewer();
+  runViewer(31);
+  CHECK(viewer::gLastSummaryFetchEpoch > 0.0);
+  requestUpdate();
+  toTheServer();
+  CHECK(server::notecard.outbox.empty());
+  pass(60.0);
+  requestUpdate();
+  toTheServer();
+  CHECK(server::notecard.outbox.size() == 1);
+
+  // Switched off on the server's settings page: no summary at all
+  pass(60.0);
+  server::notecard.outbox.clear();
+  server::gConfig.viewerEnabled = false;
+  requestUpdate();
+  toTheServer();
+  CHECK(server::notecard.outbox.empty());
+
+  viewer::notecard.outbox.clear();
+  viewer::notecard.takesNotes = false;
+  CHECK(requestUpdate()["success"] == false);
+}
+
+int main() {
+  testSummary();
+  testSummaryInbox();
+  testContactsRoundTrip();
+  testContactChanges();
+  testLongContacts();
+  testContactsRefused();
+  testAdminsChange();
+  testNetworkProfile();
+  testRequestUpdate();
+  printf("viewer_notes: %d checks, %d failures\n", checks, failures);
+  return failures ? 1 : 0;
+}

@@ -70,6 +70,9 @@ function decode(text) {
   });
 }
 
+const EMAIL_ADDRESS = new RegExp('^[a-zA-Z0-9.!#$%&\'*+/=?^_`{|}~-]+@' +
+  '[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$');
+
 const encode = (text) => String(text).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 const camel = (name) => name.replace(/-([a-z])/g, (_, c) => c.toUpperCase());
 const dashed = (name) => name.replace(/[A-Z]/g, (c) => '-' + c.toLowerCase());
@@ -264,6 +267,11 @@ class Element {
   get form() { return this.closest('form'); }
   reset() {
     this.everyElement().forEach((e) => { ['value', 'checked', 'none'].forEach((k) => delete e.set[k]); if (e.tagName === 'OPTION') delete e.set.selected; });
+  }
+  // As far as the pages ask: a required field, and an email address by the HTML standard's rule.
+  checkValidity() {
+    if (this.value === '') return !this.required;
+    return this.type !== 'email' || EMAIL_ADDRESS.test(this.value);
   }
   focus() { this.page.document.activeElement = this; }
   blur() {}

@@ -258,7 +258,7 @@ So a restart in the middle loses nothing; the note is worked on again after the 
 | Server | Every 5 seconds, at most 10 notes of a file each time |
 | Client on mains power | Every 10 minutes |
 | Client on solar | Every hour, and not at all in the lowest power state. Up to v2.3.1 only every 4 hours in `ECO` and every 12 in `LOW_POWER`. |
-| Viewer | Every minute. Up to v2.3.1 only at 0, 6, 12 and 18 h UTC, which is the moment the Server sends its summary, so the Viewer shows the one before it; and every 30 seconds for 5 minutes after **Request Update**. |
+| Viewer | Every 30 seconds. Up to v2.3.1 only at 0, 6, 12 and 18 h UTC, which is the moment the Server sends its summary, so the Viewer shows the one before it; and every 30 seconds for 5 minutes after **Request Update**. |
 
 A Client takes one configuration and one relay command at each look.
 

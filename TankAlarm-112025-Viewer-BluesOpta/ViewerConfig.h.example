@@ -28,7 +28,8 @@
 // Network (optional)
 // ============================================================================
 // By default the Viewer asks the router for an address (DHCP) and takes the
-// fixed one below when there is no answer.  Uncomment the lines to change it.
+// fixed one below when there is none after five minutes.  It goes back to the
+// router's when there is one.  Uncomment the lines to change the fixed address.
 // Always set all four numbers of an address.
 // ============================================================================
 
