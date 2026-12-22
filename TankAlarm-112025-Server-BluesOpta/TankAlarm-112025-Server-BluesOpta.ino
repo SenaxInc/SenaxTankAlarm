@@ -4268,6 +4268,7 @@ static bool sendLocationRequest(const char *clientUid) {
   J *body = JCreateObject();
   if (!body) {
     Serial.println(F("sendLocationRequest: Unable to allocate body"));
+    JDelete(req);
     return false;
   }
 
@@ -11317,9 +11318,6 @@ static void initializeNotecard() {
       // would only pull inbound telemetry when it happened to sync for another reason, leaving the
       // dashboard stale for long stretches until a reboot forced a sync.
       JAddBoolToObject(req, "sync", true);
-      // Join the server fleet so fleet-targeted notes from clients are delivered
-      const char *fleet = (gConfig.serverFleet[0] != '\0') ? gConfig.serverFleet : "tankalarm-server";
-      JAddStringToObject(req, "fleet", fleet);
       J *hubRsp = notecard.requestAndResponse(req);
       if (hubRsp) {
         const char *hubErr = JGetString(hubRsp, "err");
@@ -11329,8 +11327,6 @@ static void initializeNotecard() {
         } else {
           Serial.print(F("Product UID: "));
           Serial.println(gConfig.productUid);
-          Serial.print(F("Server Fleet: "));
-          Serial.println(fleet);
         }
         notecard.deleteResponse(hubRsp);
       } else {
@@ -13938,6 +13934,10 @@ static void handleSyncRequestPost(EthernetClient &client, const String &body) {
     respondStatus(client, 400, F("Missing 'client' UID"));
     return;
   }
+  if (!isValidClientUid(clientUid)) {
+    respondStatus(client, 400, F("Invalid client UID (expected dev:... with letters, digits, ':', '_', '-', '.')"));
+    return;
+  }
 
   // Verify the product UID is set (required for routing)
   if (gConfig.productUid[0] == '\0') {
@@ -14211,6 +14211,7 @@ static bool sendRelayCommand(const char *clientUid, uint8_t relayNum, bool state
 
   J *body = JCreateObject();
   if (!body) {
+    JDelete(req);
     return false;
   }
 
@@ -14270,6 +14271,7 @@ static bool sendRelayClearCommand(const char *clientUid, uint8_t sensorIdx) {
 
   J *body = JCreateObject();
   if (!body) {
+    JDelete(req);
     return false;
   }
 
@@ -15258,7 +15260,7 @@ struct NotefileParseFailureTracker {
 };
 
 static uint8_t *notefileParseFailureCounter(const char *fileName) {
-  static NotefileParseFailureTracker trackers[12] = {};
+  static NotefileParseFailureTracker trackers[16] = {};  // more than pollNotecard() reads files
   if (!fileName || fileName[0] == '\0') {
     return nullptr;
   }
@@ -18997,18 +18999,42 @@ static bool isRealEmailAddress(const char *e) {
 #define MAX_WELCOME_SMS_PER_SAVE 10  // cost guard on bulk contact imports
 #endif
 
-// Compare phone numbers on '+' and digits only, so "+1 555-123-4567" matches
-// "+15551234567" (Twilio webhooks send strict E.164; UI entry may vary).
+// The digits of a phone number with its country code: "+1 555-123-4567", "(555) 123-4567" and
+// "1 555 123 4567" all give "15551234567". One of 10 digits without '+' is taken for a North
+// American number. Returns how many digits there are; more than out holds (E.164 allows 15) are
+// counted and not kept.
+static size_t phoneDigits(const char *phone, char *out, size_t outSize) {
+  size_t count = 0;
+  bool plus = false;
+  out[0] = '\0';
+  for (const char *c = phone; *c != '\0'; ++c) {
+    if (*c == '+' && count == 0) {
+      plus = true;
+    } else if (*c >= '0' && *c <= '9') {
+      if (count + 2 < outSize) {
+        out[count + 1] = *c;  // room for the country code in front
+        out[count + 2] = '\0';
+      }
+      ++count;
+    }
+  }
+  if (count == 10 && !plus) {
+    out[0] = '1';
+    return 11;
+  }
+  memmove(out, out + 1, outSize - 1);
+  return count;
+}
+
+// Whether two texts are one phone number. Twilio's webhooks send +15551234567, and what a person
+// enters varies: compared sign by sign, the STOP of a contact entered without +1 was not taken for
+// that contact's, and one person entered twice got every text twice.
 static bool samePhoneNumber(const char *a, const char *b) {
   if (!a || !b) return false;
-  size_t i = 0, j = 0;
-  while (true) {
-    while (a[i] && a[i] != '+' && (a[i] < '0' || a[i] > '9')) i++;
-    while (b[j] && b[j] != '+' && (b[j] < '0' || b[j] > '9')) j++;
-    if (a[i] == '\0' || b[j] == '\0') return a[i] == b[j];
-    if (a[i] != b[j]) return false;
-    i++; j++;
-  }
+  char first[24] = {0}, second[24] = {0};
+  const size_t firstCount = phoneDigits(a, first, sizeof(first));
+  const size_t secondCount = phoneDigits(b, second, sizeof(second));
+  return firstCount == secondCount && firstCount < sizeof(first) - 1 && strcmp(first, second) == 0;
 }
 
 static bool isSmsOptedOut(const JsonDocument &contactsDoc, const char *phone) {
@@ -19495,7 +19521,7 @@ static uint8_t sendSmsAlert(const char *message, const char *alarmId, const char
         } else if (isRealPhoneNumber(phone)) {
           bool dup = false;
           for (uint8_t i = 0; i < numberCount; ++i) {
-            if (strcmp(numbers[i], phone) == 0) { dup = true; break; }
+            if (samePhoneNumber(numbers[i], phone)) { dup = true; break; }
           }
           if (!dup) {
             if (numberCount < MAX_SMS_RECIPIENTS_PER_ALERT) {
@@ -19517,7 +19543,7 @@ static uint8_t sendSmsAlert(const char *message, const char *alarmId, const char
       numbers[numberCount++] = gConfig.smsPrimary;
     }
     if (isRealPhoneNumber(gConfig.smsSecondary) && !isSmsOptedOut(contactsDoc, gConfig.smsSecondary) &&
-        (numberCount == 0 || strcmp(numbers[0], gConfig.smsSecondary) != 0)) {
+        (numberCount == 0 || !samePhoneNumber(numbers[0], gConfig.smsSecondary))) {
       numbers[numberCount++] = gConfig.smsSecondary;
     }
   }
@@ -20198,11 +20224,10 @@ static void sendDailyEmail() {
             // v2.2.4: unsubscribed — daily reports suppressed too.
             Serial.print(F("Daily email suppressed (opted out): "));
             Serial.println(email);
-          } else if (strlen(email) > 0) {
-            if (emailList.length() > 0) {
-              emailList += ",";
-            }
-            emailList += email;
+          } else if (strlen(email) > 0 && !emailListHas(emailList, email) &&  // two contacts can share one
+                     !addToEmailList(emailList, email)) {
+            Serial.print(F("Daily email: no memory for the address "));
+            Serial.println(email);
           }
           break;
         }
