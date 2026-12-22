@@ -117,11 +117,23 @@ This step loads the signing/encryption keys and creates the full QSPI partition 
    FAT Partition MBR2 reformatted successfully.
    Allocating scratch file ... (Flashed 100%)
    Allocating update file (1.92 MB) ... (Flashed 100%)
-   Default Security Keys provisioned successfully.
+   MCUboot QSPI Data ready.
+
+   Encryption key: written, and read back right.
+   Signing key: written, and read back right.
+   ================ PROVISIONING SUMMARY ================
+     QSPI OTA partition (p2) ready:  yes
+     update.bin (0x1E0000) allocated: yes
+     scratch.bin (0x20000) allocated: yes
+     MCUboot keys in place:          yes
+     RESULT: System provisioned for MCUboot OTA.
+   ======================================================
    System provisioned. It's now safe to reboot or disconnect your board.
    ```
 
-   > ⚠️ **Confirm there is no `Error creating MCUboot FAT partition!` line.** The "System provisioned" message prints even if partitioning failed, so always scroll up and verify the partition table and file allocation succeeded.
+   > ⚠️ **The last line decides.** `NOT provisioned: see the summary above.` means that this board cannot take updates over the air yet. When the partition failed, no key was written: press RESET and run the sketch again. (The sketch up to v2.3.1 ends with "System provisioned" whatever happened, and says that the keys were programmed without looking: there, check every line of the summary.)
+
+   On a board that was prepared before, the sketch finds the partition and the keys in place, says so, and changes nothing.
 
 After this step the device requires **signed** application images — the bootloader will refuse to boot a plain/unsigned sketch.
 
