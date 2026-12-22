@@ -3206,7 +3206,7 @@ if(c.vinMonitor){if(c.vinMonitor.pin!==undefined)document.getElementById('vinPin
 /* CLOUD & IMPORT */
 function closeSelectClientModal(){els.selectClientModal.classList.add('hidden');}window.closeSelectClientModal=closeSelectClientModal;
 els.clientList.addEventListener('click',e=>{const it=e.target.closest('.client-item');if(it)window.fetchClientConfig(it.dataset.uid||'');});els.loadFromCloudBtn.addEventListener('click',async()=>{els.selectClientModal.classList.remove('hidden');els.clientList.innerHTML='Loading...';try{const r=await fetch('/api/clients?summary=1');const d=await r.json();const clients=d.cs||[];els.clientList.innerHTML=clients.map(c=>{const uid=c.c||'';const label=c.n||uid;const site=c.s||'';return `<div class="client-item" data-uid="${escapeHtml(uid)}"><strong>${escapeHtml(label)}</strong> (${escapeHtml(uid)})<br>${escapeHtml(site)}</div>`;}).join('');}catch(e){els.clientList.innerHTML='Error loading clients';}});
-/* The line above the form: whether the client has taken the configuration that the server holds for it. The server's word is asked for again each minute while the client has not answered. */let dispatchUid='';let dispatchTimer=null;function showDispatch(uid,d){const box=document.getElementById('configStatus');if(!box)return;dispatchUid=uid;if(dispatchTimer)clearTimeout(dispatchTimer);dispatchTimer=null;const at=e=>new Date(e*1000).toLocaleString(undefined,{month:'short',day:'numeric',hour:'numeric',minute:'2-digit'});const answered=d&&d.lastAckStatus&&d.lastAckEpoch>0&&d.lastAckEpoch>=(d.lastDispatchEpoch||0);let text='';let bad=false;if(!d)text='';else if(d.pending){text='The client has not confirmed this configuration yet'+(d.lastDispatchEpoch>0?' (sent '+at(d.lastDispatchEpoch)+', try '+(d.attempts||1)+' of 5)':'')+'. It looks for messages every 10 minutes on grid power and every hour on solar power.';dispatchTimer=setTimeout(refreshDispatch,60000);}else if(answered&&d.lastAckStatus==='applied')text='The client confirmed this configuration on '+at(d.lastAckEpoch)+'.';else if(answered){bad=true;text='The client could not apply this configuration ('+at(d.lastAckEpoch)+'). The Transmission Log has its answer.';}else if(d.lastDispatchEpoch>0){bad=true;text='The client has not confirmed this configuration, and the server does not send it again by itself. Press Save to Device to send it.';}box.textContent=text;box.style.display=text?'block':'none';box.style.background=bad?'#fee2e2':'#e6f2ff';box.style.borderColor=bad?'#fca5a5':'#b3d9ff';box.style.color=bad?'#991b1b':'#0066cc';}
+/* The line above the form: whether the client has taken the configuration that the server holds for it. The server's word is asked for again each minute while the client has not answered. */let dispatchUid='';let dispatchTimer=null;function showDispatch(uid,d){const box=document.getElementById('configStatus');if(!box)return;dispatchUid=uid;if(dispatchTimer)clearTimeout(dispatchTimer);dispatchTimer=null;const at=e=>new Date(e*1000).toLocaleString(undefined,{month:'short',day:'numeric',hour:'numeric',minute:'2-digit'});const answered=d&&d.answered;let text='';let bad=false;if(!d)text='';else if(d.pending){text='The client has not confirmed this configuration yet'+(d.lastDispatchEpoch>0?' (sent '+at(d.lastDispatchEpoch)+', try '+(d.attempts||1)+' of 5)':'')+'. It looks for messages every 10 minutes on grid power and every hour on solar power.';dispatchTimer=setTimeout(refreshDispatch,60000);}else if(answered&&d.lastAckStatus==='applied')text='The client confirmed this configuration'+(d.lastAckEpoch>0?' on '+at(d.lastAckEpoch):'')+'.';else if(answered){bad=true;text='The client could not apply this configuration'+(d.lastAckEpoch>0?' ('+at(d.lastAckEpoch)+')':'')+'. The Transmission Log has its answer.';}else if(d.lastDispatchEpoch>0){bad=true;text='The client has not confirmed this configuration, and the server does not send it again by itself. Press Save to Device to send it.';}box.textContent=text;box.style.display=text?'block':'none';box.style.background=bad?'#fee2e2':'#e6f2ff';box.style.borderColor=bad?'#fca5a5':'#b3d9ff';box.style.color=bad?'#991b1b':'#0066cc';}
 async function refreshDispatch(){const uid=dispatchUid;const shown=(els.clientUid&&els.clientUid.value?els.clientUid.value:'').trim();if(!uid||shown!==uid){showDispatch('',null);return;}try{const r=await fetch('/api/client?uid='+encodeURIComponent(uid));if(!r.ok)throw new Error('HTTP '+r.status);const c=await r.json();if(dispatchUid===uid)showDispatch(uid,c.dispatch);}catch(e){dispatchTimer=setTimeout(refreshDispatch,60000);}}
 window.fetchClientConfig=async(uid)=>{closeSelectClientModal();showDispatch('',null);try{const r=await fetch('/api/client?uid='+encodeURIComponent(uid));if(r.status===404){startCommissioning(uid);return;}if(!r.ok)throw new Error('HTTP '+r.status);const c=await r.json();if(els.clientUid)els.clientUid.value=uid;if(c&&c.config){loadConfig(c.config);showDispatch(uid,c.dispatch);}else startCommissioning(uid);}catch(e){showToast('Error loading config: '+(e.message||e),true);}};
 function startCommissioning(uid){if(els.clientUid)els.clientUid.value=uid;if(!document.querySelector('#sensorsContainer .sensor-card'))addSensor();showToast('No stored configuration for '+uid+' yet. Fill in this new configuration and send it to commission the client.');}
@@ -15001,6 +15001,7 @@ static ConfigDispatchStatus dispatchClientConfig(const char *clientUid, JsonVari
     snprintf(snapPre->configVersion, sizeof(snapPre->configVersion), "%08lX", (unsigned long)hash);
     snapPre->pendingDispatch = true;
     snapPre->dispatchAttempts = 1;           // First dispatch attempt
+    snapPre->lastAckStatus[0] = '\0';        // no answer yet: the last one was to the config before
     snapPre->lastDispatchEpoch = nextConfigDispatchEpoch(snapPre->lastDispatchEpoch);
     saveClientConfigSnapshots();
   }
@@ -20773,6 +20774,14 @@ static void getConfiguredSensorDisplay(const char *clientUid, uint8_t sensorInde
   }
 }
 
+// Whether the client has answered for the config that this server holds for it now. An ACK counts
+// only when it names this config's version (handleConfigAck()) and then ends the tries, and a new
+// config starts with no answer (dispatchClientConfig()). The ACK's time cannot tell: the answer to
+// the first try can come after the second one, and is older than it.
+static bool clientConfigAnswered(const ClientConfigSnapshot &snap) {
+  return !snap.pendingDispatch && snap.dispatchAttempts == 0 && snap.lastAckStatus[0] != '\0';
+}
+
 // GET /api/client?uid=dev:xxx  → return cached config for a single client
 static void handleClientConfigGet(EthernetClient &client, const String &query) {
   String uid = getQueryParam(query, "uid");
@@ -20797,6 +20806,7 @@ static void handleClientConfigGet(EthernetClient &client, const String &query) {
   dispatch["lastDispatchEpoch"] = (uint32_t)snap->lastDispatchEpoch;
   dispatch["lastAckEpoch"] = (uint32_t)snap->lastAckEpoch;
   dispatch["lastAckStatus"] = (const char *)snap->lastAckStatus;  // the client's own word
+  dispatch["answered"] = clientConfigAnswered(*snap);
   dispatch["configVersion"] = (const char *)snap->configVersion;
   String dispatchText;
   serializeJson(dispatch, dispatchText);

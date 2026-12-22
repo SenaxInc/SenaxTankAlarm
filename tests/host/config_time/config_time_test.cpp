@@ -13,9 +13,9 @@
 // into the build folder. From the client sketch: pollForConfigUpdates() and sendConfigAck(). From
 // the server sketch: nextConfigDispatchEpoch(), dispatchClientConfig() with
 // cacheClientConfigFromBuffer() and sendConfigViaNotecard(), dispatchPendingConfigs(),
-// handleConfigAck() and findClientConfigSnapshot(). What they call is faked here: the Notecard
-// keeps the notes, the clock is what the test sets, and the rest counts its calls. The two
-// sketches use the same names, so each has a namespace of its own.
+// handleConfigAck(), clientConfigAnswered() and findClientConfigSnapshot(). What they call is
+// faked here: the Notecard keeps the notes, the clock is what the test sets, and the rest counts
+// its calls. The two sketches use the same names, so each has a namespace of its own.
 
 #include <math.h>
 #include <stdint.h>
@@ -889,6 +889,70 @@ static void testAckForTheCurrentConfig() {
   CHECK(transmissions.size() == 1 && transmissions[0] == "config failed: rejected");
 }
 
+static std::string appliedAck(const std::string &version) {
+  return "{\"c\":\"dev:c1\",\"st\":\"applied\",\"cv\":\"" + version + "\"}";
+}
+
+// What the configuration page tells of a client's config: whether it has answered for the one that
+// this server holds for it now, by the version that the ACK names, whatever the two times are.
+static void testAnswered() {
+  start();
+  hostNow = 1780000500.25;
+  dispatch("dev:c1", "{\"site\":\"A\"}");
+  ClientConfigSnapshot &snap = gClientConfigs[0];
+  CHECK(!clientConfigAnswered(snap));  // on its way
+  hostNow += 3600.0;
+  dispatchPendingConfigs();            // the second try, for the same version
+  CHECK(sent.size() == 2 && sent[0].cv == sent[1].cv && !clientConfigAnswered(snap));
+  if (sent.size() != 2) {
+    return;
+  }
+  // The answer to the first try, which left the client before the second one was sent.
+  ack(appliedAck(sent[0].cv).c_str(), 1780000900.0);
+  CHECK(snap.lastAckEpoch < snap.lastDispatchEpoch && clientConfigAnswered(snap));
+
+  // A new config has no answer, however new the last one is. What it says is of the config before.
+  ack(appliedAck(sent[0].cv).c_str(), hostNow + 600.0);
+  hostNow += 1.0;
+  dispatch("dev:c1", "{\"site\":\"B\"}");
+  CHECK(snap.lastAckEpoch > snap.lastDispatchEpoch && !clientConfigAnswered(snap));
+  CHECK(snap.lastAckStatus[0] == '\0' && !cacheFiles.empty() && cacheFiles.back()[0].lastAckStatus[0] == '\0');
+  ack(appliedAck(sent[0].cv).c_str(), hostNow + 700.0);  // the one before again
+  CHECK(!clientConfigAnswered(snap));
+  // Given up after the last try, and an answer that comes even then.
+  for (int hour = 0; hour < 10 && snap.pendingDispatch; ++hour) {
+    hostNow += 3600.0;
+    dispatchPendingConfigs();
+  }
+  CHECK(!snap.pendingDispatch && snap.dispatchAttempts == MAX_CONFIG_DISPATCH_RETRIES);
+  CHECK(!clientConfigAnswered(snap));
+  ack(appliedAck(sent.back().cv).c_str(), hostNow + 60.0);
+  CHECK(clientConfigAnswered(snap));
+
+  // Called off by the user, as handleConfigCancelPost() does it: no answer has come for it.
+  hostNow += 7200.0;
+  dispatch("dev:c1", "{\"site\":\"C\"}");
+  snap.pendingDispatch = false;
+  snap.dispatchAttempts = 0;
+  CHECK(!clientConfigAnswered(snap));
+
+  // The client could not apply it: that is an answer. Sent again by the user (handleConfigRetryPost()),
+  // it waits for the next one, and has none when it is given up.
+  ClientConfigSnapshot &failed = pendingClient();
+  ack("{\"c\":\"dev:c1\",\"st\":\"failed\",\"cv\":\"BBBB0002\"}");
+  CHECK(clientConfigAnswered(failed) && strcmp(failed.lastAckStatus, "failed") == 0);
+  failed.pendingDispatch = true;
+  failed.dispatchAttempts = MAX_CONFIG_DISPATCH_RETRIES;
+  CHECK(!clientConfigAnswered(failed));
+  dispatchPendingConfigs();
+  CHECK(!failed.pendingDispatch && !clientConfigAnswered(failed));
+  // On its way, by a cache file from before the tries were counted: the answer is an older one's.
+  failed.pendingDispatch = true;
+  failed.dispatchAttempts = 0;
+  CHECK(!clientConfigAnswered(failed));
+  hostNow = 1780000500.25;
+}
+
 static void testAckOthers() {
   // A firmware update's report, whatever version it names.
   ClientConfigSnapshot &snap = pendingClient();
@@ -1106,6 +1170,7 @@ int main() {
   server::testTimeInJson();
   server::testAckForAnotherConfig();
   server::testAckForTheCurrentConfig();
+  server::testAnswered();
   server::testAckOthers();
   testRestartToClient();
   testRestartAfterARetryToClient();

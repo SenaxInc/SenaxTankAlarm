@@ -314,19 +314,25 @@ test('configuration page: what became of the configuration', async () => {
     page.close();
     return text;
   };
-  const sent = { attempts: 1, lastDispatchEpoch: NOW - 2 * HOUR, lastAckEpoch: 0, lastAckStatus: '', pending: false };
-  checkHas('confirmed', await told(Object.assign({}, sent, { lastAckEpoch: NOW - HOUR, lastAckStatus: 'applied' })), 'The client confirmed this configuration on Jun 15, 9:00');
-  checkHas('refused', await told(Object.assign({}, sent, { lastAckEpoch: NOW - HOUR, lastAckStatus: 'failed' })), 'could not apply this configuration');
+  // Whether the client has answered for this very configuration is the server's word
+  // (clientConfigAnswered(), tested in config_time), not a comparison of times: the answer to the
+  // first try can come after the second one.
+  const sent = { attempts: 5, lastDispatchEpoch: NOW - 2 * HOUR, lastAckEpoch: 0, lastAckStatus: '', answered: false, pending: false };
+  const yes = { attempts: 0, answered: true };
+  checkHas('confirmed', await told(Object.assign({}, sent, yes, { lastAckEpoch: NOW - HOUR, lastAckStatus: 'applied' })), 'The client confirmed this configuration on Jun 15, 9:00');
+  checkHas('refused', await told(Object.assign({}, sent, yes, { lastAckEpoch: NOW - HOUR, lastAckStatus: 'failed' })), 'could not apply this configuration (Jun 15, 9:00');
+  checkHas('confirmed by an answer older than the last try', await told(Object.assign({}, sent, yes, { lastAckEpoch: NOW - 3 * HOUR, lastAckStatus: 'applied' })), 'The client confirmed this configuration on Jun 15, 7:00');
+  checkHas('confirmed, at a time that the server did not know', await told(Object.assign({}, sent, yes, { lastAckStatus: 'applied' })), 'The client confirmed this configuration.');
   checkHas('given up', await told(sent), 'does not send it again by itself');
-  checkHas('an answer to an older one does not count', await told(Object.assign({}, sent, { lastAckEpoch: NOW - 3 * HOUR, lastAckStatus: 'applied' })), 'has not confirmed this configuration');
-  checkEq('never sent: nothing to tell', await told({ attempts: 0, lastDispatchEpoch: 0, lastAckEpoch: 0, lastAckStatus: '', pending: false }), '');
+  checkHas('given up, and the answer to an older one is the last there is', await told(Object.assign({}, sent, { lastAckEpoch: NOW - HOUR })), 'has not confirmed this configuration');
+  checkEq('never sent: nothing to tell', await told({ attempts: 0, lastDispatchEpoch: 0, lastAckEpoch: 0, lastAckStatus: '', answered: false, pending: false }), '');
 
   dispatch = Object.assign({}, sent, { pending: true, attempts: 2 });
   const page = await load();
   const status = () => textOf(page, '#configStatus').join('');
   checkHas('on its way', status(), 'has not confirmed this configuration yet (sent Jun 15, 8:00');
   checkHas('and its try', status(), 'try 2 of 5');
-  dispatch = Object.assign({}, sent, { lastAckEpoch: NOW + 30, lastAckStatus: 'applied' });
+  dispatch = Object.assign({}, sent, yes, { lastAckEpoch: NOW + 30, lastAckStatus: 'applied' });
   await page.run(61 * 1000);
   checkHas('the page looks again by itself', status(), 'The client confirmed');
   const asked = page.sent('GET', '/api/client').length;
