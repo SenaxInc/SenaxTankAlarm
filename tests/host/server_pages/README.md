@@ -21,7 +21,7 @@ pictures, where a test names none of its own.
 | Login | The page goes on only to pages of this server, whatever stands behind `redirect=` |
 | Contacts | A contact without a chosen alarm gets every alarm, and the filters show it so. Its last chosen alarm is asked for before it goes. A choice that the configuration no longer has is kept and named. Names and ids may hold quotes |
 | Server Settings | A new recipient sends that list alone, not the contacts as they stood when the page was opened. **Discover** asks for the host on the page. A password that is too long is refused by the server and stays on the page: it is not cut. The update card offers an installation only on a server that can install one |
-| Calibration | The note under the sensor says which current a measured level is paired with and how old that is, by the current's own time and not by the last message's. It says so when that time is not known, and when the sensor reports a fault |
+| Calibration | The note under the sensor says which current a measured level is paired with and how old that is, by the current's own time and not by the last message's. It says so when that time is not known, and when the sensor reports a fault. "Saved, but ..." is shown as a problem |
 | Daily Report Editor | Nothing is saved over a format that could not be read, and a format that the server could not write is told |
 | Serial Monitor | **Clear Display** lasts. Lines of another day carry their date. The box stays where the reader has scrolled it. A client's answer appears by itself |
 

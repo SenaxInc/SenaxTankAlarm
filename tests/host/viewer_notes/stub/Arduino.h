@@ -26,10 +26,19 @@ struct HostPrint {
   void print(long value) { printed += std::to_string(value); }
   void print(unsigned long value) { printed += std::to_string(value); }
   void print(unsigned char value) { printed += std::to_string((unsigned)value); }
+  void print(double value, int digits) {
+    char text[400];
+    snprintf(text, sizeof(text), "%.*f", digits, value);
+    printed += text;
+  }
   void println() { printed += '\n'; }
   template <typename T>
   void println(T value) {
     print(value);
+    printed += '\n';
+  }
+  void println(double value, int digits) {
+    print(value, digits);
     printed += '\n';
   }
 };

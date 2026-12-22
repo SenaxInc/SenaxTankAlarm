@@ -1,6 +1,7 @@
 # Host tests for what the server stores, sends and answers when its memory runs out: its own
 # settings file and the heartbeat, a request with a body, the answers that a page saves back (the
-# contacts, the daily report's format) and the texts. Each request for memory is refused in turn.
+# contacts, the daily report's format), the texts, and a sensor's calibration with what its client
+# is told of it. Each request for memory is refused in turn.
 #
 #   make -C tests/host/short_memory test ARDUINOJSON_DIR=/path/to/ArduinoJson/src   # v7.4.3
 #        ARDUINO_HOST_DIR=/path/to/arduino-host
@@ -22,6 +23,8 @@ SUITE_DIR := $(patsubst %/,%,$(dir $(abspath $(lastword $(MAKEFILE_LIST)))))
 REPO_ROOT := $(abspath $(SUITE_DIR)/../../..)
 SERVER    ?= $(REPO_ROOT)/TankAlarm-112025-Server-BluesOpta/TankAlarm-112025-Server-BluesOpta.ino
 BUILD_DIR ?= $(SUITE_DIR)/build
+# What the lifted code includes beside it: the calibration log's header, and the shared limits
+HEADERS   := $(REPO_ROOT)/TankAlarm-112025-Server-BluesOpta $(REPO_ROOT)/TankAlarm-112025-Common/src
 
 ARDUINOJSON_DIR  ?=
 ARDUINO_HOST_DIR ?=
@@ -35,7 +38,7 @@ CXXFLAGS := -std=gnu++14 -Wall -Wextra
 # The lifted code is found in the build folder alone (the test includes it with <>), so a copy
 # left beside the test cannot be built in its place.
 CPPFLAGS  = -DARDUINO_OPTA -DARDUINOJSON_ENABLE_ARDUINO_STRING=1 -DARDUINO_STRING_H='"$(API_DIR)/String.h"' \
-            -I$(STUB) -I$(BUILD_DIR) -isystem $(ARDUINOJSON_DIR)
+            -I$(STUB) -I$(BUILD_DIR) $(addprefix -I,$(HEADERS)) -isystem $(ARDUINOJSON_DIR)
 # Only the plain build uses -Werror, as in config_time: the sanitizers' instrumentation makes GCC
 # warn falsely in ArduinoJson (maybe-uninitialized), which that build leaves out.
 SANITIZE := -O1 -g -fsanitize=address,undefined,float-cast-overflow -fno-sanitize-recover=all \
@@ -44,13 +47,24 @@ OPTIMIZE := -O2 -Werror
 
 # What is lifted, by name. When one of these is renamed, split or moved into a header, the lifting
 # stops the build and names it: these lists then follow the sketch.
-SERVER_DEFINES   := MAX_HTTP_BODY_BYTES MAX_EMAIL_FORMAT_SIZE MAX_SMS_RECIPIENTS_PER_ALERT
-SERVER_STRUCTS   := ServerConfig
+SERVER_DEFINES   := MAX_HTTP_BODY_BYTES MAX_EMAIL_FORMAT_SIZE MAX_SMS_RECIPIENTS_PER_ALERT \
+                    MAX_CALIBRATION_SENSORS MAX_CALIBRATION_ENTRIES TEMPERATURE_UNAVAILABLE \
+                    STORED_NUMBER_ROOM MAX_CLIENT_CONFIG_SNAPSHOTS CLIENT_CONFIG_SNAPSHOT_PAYLOAD_MAX
+SERVER_STRUCTS   := ServerConfig SensorCalibration CalibrationPoint ClientConfigSnapshot
+SERVER_VARIABLES := TEMP_REFERENCE_F MIN_TEMP_ENTRIES_FOR_COMPENSATION gSensorCalibrations \
+                    gSensorCalibrationCount gClientConfigs gClientConfigCount gLastConfigPurgeCount
 SERVER_FUNCTIONS := isValidPin buildFtpCredentialKey ftpCredentialHexDigit encodeFtpCredential \
                     writeConfigFile saveServerHeartbeatEpoch extractCookieValue readHttpRequest \
                     handleContactsGet loadEmailFormat saveEmailFormat handleEmailFormatGet \
                     handleEmailFormatPost isRealPhoneNumber phoneDigits samePhoneNumber \
-                    isSmsOptedOut sendSingleSms sendSmsAlert
+                    isSmsOptedOut sendSingleSms sendSmsAlert isValidClientUid storedField \
+                    loopCurrentIsReading findClientConfigSnapshot cacheClientConfigFromBuffer \
+                    findSensorCalibration freeSensorCalibration findOrCreateSensorCalibration \
+                    injectCalibrationIntoConfig nextConfigDispatchEpoch dispatchClientConfig \
+                    recalculateCalibration clientConfigHasCalibration \
+                    redispatchConfigWithCalibration saveCalibrationEntry readCalibrationData \
+                    saveCalibrationData calibrationCanChange handleCalibrationPost \
+                    handleCalibrationDelete
 
 LIFT        := $(SUITE_DIR)/../tools/lift_from_sketch.py
 LIFT_BLOCKS := $(SUITE_DIR)/../ftp_transfer/lift_blocks.py
@@ -97,7 +111,8 @@ $(BLOCKS): $(SERVER) $(LIFT) $(LIFT_BLOCKS) $(SUITE_DIR)/Makefile
 
 $(LIFTED): $(SERVER) $(LIFT) $(SUITE_DIR)/Makefile
 	@mkdir -p $(BUILD_DIR)
-	$(PYTHON) $(LIFT) $(SERVER) $@.part $(addprefix --function ,$(SERVER_FUNCTIONS))
+	$(PYTHON) $(LIFT) $(SERVER) $@.part $(addprefix --variable ,$(SERVER_VARIABLES)) \
+	  $(addprefix --function ,$(SERVER_FUNCTIONS))
 	mv $@.part $@
 
 $(TEST_SAN): $(DEPS) $(STRING_SAN) | check-libraries

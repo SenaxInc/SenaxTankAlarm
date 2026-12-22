@@ -2312,6 +2312,7 @@ static const char *readingUnit(const char *objectType, const char *unit) {
 
 // Forward declaration for respondStatus (defined later in the web server section)
 static void respondStatus(EthernetClient &client, int status, const char *message);
+static void respondStatus(EthernetClient &client, int status, const __FlashStringHelper *message);
 static void respondStatus(EthernetClient &client, int status, const String &message);
 
 // Forward declarations for FTP backup/restore functions (defined in FTP section)
@@ -3284,7 +3285,7 @@ function slopeDifference(cal){const own=cal.configuredSlope;return(cal.hasLearne
 function driftLevel(percent){const p=Math.abs(percent);return p>10?'high':p>5?'medium':'low';}
 function updateDriftAnalysis(){const box=document.getElementById('driftAnalysis');box.innerHTML='';calibrations.forEach(cal=>{const off=slopeDifference(cal);if(off===null)return;const t=sensors.find(x=>x.client===cal.clientUid&&x.sensorIndex===cal.sensorIndex);const unit=getSensorUnit(cal.clientUid,cal.sensorIndex);const sg=cal.configuredSpecificGravity;const fits=sg>0?sg*cal.configuredSlope/cal.learnedSlope:0;const p=document.createElement('p');p.innerHTML='<strong>'+escapeHtml(t?t.site+' - '+(t.label||'Sensor '+cal.sensorIndex)+(t.userNumber?' #'+t.userNumber:''):'Sensor '+cal.sensorIndex)+'</strong>: <span class="drift-indicator '+driftLevel(off)+'">'+(off>=0?'+':'')+off.toFixed(1)+'%</span> &nbsp;'+cal.learnedSlope.toFixed(3)+' '+escapeHtml(unit)+' per mA learned, '+cal.configuredSlope.toFixed(3)+' by its range'+(fits>0?' and fluid. The learned line fits a specific gravity of '+fits.toFixed(2)+'; the fluid is set to '+sg.toFixed(2):'')+'.'+(Math.abs(off)>10?' Check the measurements, the range'+(sg>0?' and the fluid.':'.'):'');box.appendChild(p);});if(!box.children.length)box.innerHTML='<p style="color: var(--muted);">No calibrated sensor to compare yet.</p>';}
 function updateCalibrationTable(){const tbody = document.getElementById('calibrationTableBody');tbody.innerHTML = '';if(calibrations.length === 0){tbody.innerHTML = '<tr><td colspan="10" style="text-align:center;color:var(--muted);">No calibration data yet. Add readings to start learning.</td></tr>';return;}calibrations.forEach(cal =>{const tr = document.createElement('tr');const sensorInfo = sensors.find(t => t.client === cal.clientUid && t.sensorIndex === cal.sensorIndex);const sensorName = sensorInfo ? `${sensorInfo.label || 'Sensor ' + cal.sensorIndex}${sensorInfo.userNumber?' #'+sensorInfo.userNumber:''}`:`Sensor ${cal.sensorIndex}`;const site = sensorInfo ? sensorInfo.site:'--';let statusClass = 'uncalibrated';let statusText = 'Uncalibrated';let warnings = [];if(cal.hasLearnedCalibration){statusClass = 'calibrated';statusText = cal.hasTempCompensation ? 'Calibrated+Temp' : 'Calibrated';if(cal.rSquared < 0.95){warnings.push('Low R&sup2; fit (<95%)');}if(cal.entryCount === 2){warnings.push('Only 2 data points');}}else if(cal.entryCount > 0){statusClass = 'learning';statusText = 'Learning';if(cal.entryCount === 1){warnings.push('Need 1 more point');}}const sensorRange = cal.maxSensorMa - cal.minSensorMa;const levelRange = cal.maxLevelInches - cal.minLevelInches;if(cal.hasLearnedCalibration && sensorRange < 4){warnings.push('Narrow sensor range (<4mA)');}let driftText = '--';let driftClass = 'low';const drift=slopeDifference(cal);if(drift!==null){driftText=(drift>=0?'+':'')+drift.toFixed(1)+'%';driftClass=driftLevel(drift);}let tempCoefText = '--';if(cal.hasTempCompensation && cal.learnedTempCoef !== undefined){tempCoefText = cal.learnedTempCoef.toFixed(4) + ' '+getSensorUnit(cal.clientUid,cal.sensorIndex)+'/°F';}else if(cal.tempEntryCount > 0){tempCoefText = `(${cal.tempEntryCount} pts)`;}let rangeText = '--';if(cal.entryCount >= 1){rangeText = `${cal.minSensorMa.toFixed(1)}-${cal.maxSensorMa.toFixed(1)} mA`;}let warningHtml = '';if(warnings.length > 0){warningHtml = `<span class="quality-warning" title="${warnings.join(', ')}">&#x26A0;&#xFE0F;</span>`;}const sensorKey = `${cal.clientUid}:${cal.sensorIndex}`;tr.innerHTML = ` <td><a href="#" class="sensor-link" data-key="${escapeHtml(sensorKey)}" title="Click to view data points">${escapeHtml(sensorName)}</a>${warningHtml}</td><td>${escapeHtml(site)}</td><td><span class="calibration-status ${statusClass}">${statusText}</span></td><td title="Sensor range: ${rangeText}">${cal.entryCount}</td><td>${cal.hasLearnedCalibration ?(cal.rSquared * 100).toFixed(1)+ '%':'--'}</td><td>${cal.hasLearnedCalibration ? cal.learnedSlope.toFixed(3)+ ' '+getSensorUnit(cal.clientUid,cal.sensorIndex)+'/mA':'--'}</td><td title="Temperature coefficient (${getSensorUnit(cal.clientUid,cal.sensorIndex)} per °F deviation from 70°F)">${tempCoefText}</td><td title="The learned slope against the one that the sensor's range and fluid give"><span class="drift-indicator ${driftClass}">${driftText}</span></td><td>${formatEpoch(cal.lastCalibrationEpoch)}</td><td><button class="btn-reset" data-uid="${escapeHtml(cal.clientUid)}" data-idx="${cal.sensorIndex}" title="Reset calibration for this sensor">Reset</button></td> `;tbody.appendChild(tr);});}
-funct)HTML" R"HTML(ion updateCalibrationLog(){const tbody = document.getElementById('logTableBody');const filter = document.getElementById('logSensorFilter').value;tbody.innerHTML = '';let filtered = calibrationLogs;if(filter){const sk=parseSensorKey(filter);filtered = sk?calibrationLogs.filter(log => log.clientUid === sk.clientUid && log.sensorIndex === sk.sensorIndex):[];}if(filtered.length === 0){tbody.innerHTML = '<tr><td colspan="6" style="text-align:center;color:var(--muted);">No calibration entries found.</td></tr>';return;}filtered.sort((a,b)=> b.timestamp - a.timestamp);filtered.forEach(log =>{const tr = document.createElement('tr');const sensorInfo = sensors.find(t => t.client === log.clientUid && t.sensorIndex === log.sensorIndex);const sensorName = sensorInfo ? `${sensorInfo.site} - ${sensorInfo.label || 'Sensor ' + log.sensorIndex}${sensorInfo.userNumber?' #'+sensorInfo.userNumber:''}`:`Sensor ${log.sensorIndex}`;const isValidReading = log.sensorReading >= 3.6 && log.sensorReading <= 21;const sensorDisplay = isValidReading ? log.sensorReading.toFixed(2)+ ' mA':(log.sensorReading ? `${log.sensorReading.toFixed(2)} mA (out of range)`:'-- (out of range)');const tempDisplay = log.temperatureF !== undefined && log.temperatureF !== null ? log.temperatureF.toFixed(1)+ '°F':'--';tr.innerHTML = ` <td>${formatEpoch(log.timestamp)}</td><td>${escapeHtml(sensorName)}</td><td title="${isValidReading ? '':'Not used for calibration(outside 4-20mA range)'}">${sensorDisplay}</td><td>${formatLevel(log.verifiedLevelInches,getSensorUnit(log.clientUid,log.sensorIndex))}</td><td>${tempDisplay}</td><td>${escapeHtml(log.notes || '--')}</td> `;if(!isValidReading){tr.style.opacity = '0.6';}tbody.appendChild(tr);});}document.getElementById('calibrationForm').addEventListener('submit',async(e)=>{e.preventDefault();const sensorKey = document.getElementById('sensorSelect').value;if(!sensorKey){showToast('Please select a sensor',true);return;}const sk=parseSensorKey(sensorKey);if(!sk){showToast('Invalid sensor selection',true);return;}const clientUid=sk.clientUid;const sensorIndex=sk.sensorIndex;const isTankMode=document.getElementById('levelInputTank').style.display!=='none';const numField=id=>{const s=document.getElementById(id).value.trim();if(s==='')return null;const v=Number(s);return Number.isFinite(v)?v:NaN;};let totalValue;if(isTankMode){const ft=numField('levelFeet'),inch=numField('levelInches');if(ft===null&&inch===null){showToast('Enter the verified level in feet and/or inches (0 is a valid level)',true);return;}if(Number.isNaN(ft)||Number.isNaN(inch)){showToast('The verified level must be a number',true);return;}totalValue=(ft||0)*12+(inch||0);}else{const v=numField('levelValue');if(v===null||Number.isNaN(v)){showToast('Enter the verified value (0 is a valid value)',true);return;}totalValue=v;}const timestampInput = document.getElementById('readingTimestamp').value;const note)HTML" R"HTML(s = document.getElementById('notes').value.trim();if(totalValue < 0){showToast('Invalid level value',true);return;}if(new TextEncoder().encode(notes).length > 99){showToast('The notes are too long: at most 99 characters, fewer with accented letters or symbols such as °',true);return;}const payload ={clientUid:clientUid,sensorIndex:sensorIndex,verifiedLevelInches:totalValue,notes:notes};if(timestampInput){payload.timestamp = Math.floor(new Date(timestampInput).getTime()/ 1000);}try{const response = await fetch('/api/calibration',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});if(!response.ok){const text = await response.text();throw new Error(text || 'Failed to submit calibration');}showToast(await response.text() || 'Calibration reading submitted successfully');document.getElementById('calibrationForm').reset();loadCalibrationData();}catch(err){console.error('Error submitting calibration:',err);showToast(err.message || 'Failed to submit calibration',true);}});document.getElementById('logSensorFilter').addEventListener('change',updateCalibrationLog);const now = new Date();now.setMinutes(now.getMinutes()- now.getTimezoneOffset());document.getElementById('readingTimestamp').value = now.toISOString().slice(0,16);await loadSensors();await loadCalibrationData();setInterval(async()=>{await loadSensors(true);await loadCalibrationData();},30000);funct)HTML" R"HTML(ion viewTankPoints(sensorKey){document.getElementById('logSensorFilter').value = sensorKey;updateCalibrationLog();document.getElementById('logTableBody').closest('.card').scrollIntoView({behavior:'smooth',block:'start'});showToast('Showing the data points of the selected sensor');}async funct)HTML" R"HTML(ion resetCalibration(clientUid,sensorIndex){if(!confirm(`Reset calibration for sensor ${sensorIndex}? This will delete all calibration data for this sensor.`)){return;}try{const response = await fetch('/api/calibration',{method:'DELETE',headers:{'Content-Type':'application/json'},body:JSON.stringify({clientUid:clientUid,sensorIndex:sensorIndex})});if(!response.ok){const text = await response.text();throw new Error(text || 'Failed to reset calibration');}showToast('Calibration reset successfully');loadCalibrationData();}catch(err){console.error('Error resetting calibration:',err);showToast(err.message || 'Failed to reset calibration',true);}}})();})();
+funct)HTML" R"HTML(ion updateCalibrationLog(){const tbody = document.getElementById('logTableBody');const filter = document.getElementById('logSensorFilter').value;tbody.innerHTML = '';let filtered = calibrationLogs;if(filter){const sk=parseSensorKey(filter);filtered = sk?calibrationLogs.filter(log => log.clientUid === sk.clientUid && log.sensorIndex === sk.sensorIndex):[];}if(filtered.length === 0){tbody.innerHTML = '<tr><td colspan="6" style="text-align:center;color:var(--muted);">No calibration entries found.</td></tr>';return;}filtered.sort((a,b)=> b.timestamp - a.timestamp);filtered.forEach(log =>{const tr = document.createElement('tr');const sensorInfo = sensors.find(t => t.client === log.clientUid && t.sensorIndex === log.sensorIndex);const sensorName = sensorInfo ? `${sensorInfo.site} - ${sensorInfo.label || 'Sensor ' + log.sensorIndex}${sensorInfo.userNumber?' #'+sensorInfo.userNumber:''}`:`Sensor ${log.sensorIndex}`;const isValidReading = log.sensorReading >= 3.6 && log.sensorReading <= 21;const sensorDisplay = isValidReading ? log.sensorReading.toFixed(2)+ ' mA':(log.sensorReading ? `${log.sensorReading.toFixed(2)} mA (out of range)`:'-- (out of range)');const tempDisplay = log.temperatureF !== undefined && log.temperatureF !== null ? log.temperatureF.toFixed(1)+ '°F':'--';tr.innerHTML = ` <td>${formatEpoch(log.timestamp)}</td><td>${escapeHtml(sensorName)}</td><td title="${isValidReading ? '':'Not used for calibration(outside 4-20mA range)'}">${sensorDisplay}</td><td>${formatLevel(log.verifiedLevelInches,getSensorUnit(log.clientUid,log.sensorIndex))}</td><td>${tempDisplay}</td><td>${escapeHtml(log.notes || '--')}</td> `;if(!isValidReading){tr.style.opacity = '0.6';}tbody.appendChild(tr);});}document.getElementById('calibrationForm').addEventListener('submit',async(e)=>{e.preventDefault();const sensorKey = document.getElementById('sensorSelect').value;if(!sensorKey){showToast('Please select a sensor',true);return;}const sk=parseSensorKey(sensorKey);if(!sk){showToast('Invalid sensor selection',true);return;}const clientUid=sk.clientUid;const sensorIndex=sk.sensorIndex;const isTankMode=document.getElementById('levelInputTank').style.display!=='none';const numField=id=>{const s=document.getElementById(id).value.trim();if(s==='')return null;const v=Number(s);return Number.isFinite(v)?v:NaN;};let totalValue;if(isTankMode){const ft=numField('levelFeet'),inch=numField('levelInches');if(ft===null&&inch===null){showToast('Enter the verified level in feet and/or inches (0 is a valid level)',true);return;}if(Number.isNaN(ft)||Number.isNaN(inch)){showToast('The verified level must be a number',true);return;}totalValue=(ft||0)*12+(inch||0);}else{const v=numField('levelValue');if(v===null||Number.isNaN(v)){showToast('Enter the verified value (0 is a valid value)',true);return;}totalValue=v;}const timestampInput = document.getElementById('readingTimestamp').value;const note)HTML" R"HTML(s = document.getElementById('notes').value.trim();if(totalValue < 0){showToast('Invalid level value',true);return;}if(new TextEncoder().encode(notes).length > 99){showToast('The notes are too long: at most 99 characters, fewer with accented letters or symbols such as °',true);return;}const payload ={clientUid:clientUid,sensorIndex:sensorIndex,verifiedLevelInches:totalValue,notes:notes};if(timestampInput){payload.timestamp = Math.floor(new Date(timestampInput).getTime()/ 1000);}try{const response = await fetch('/api/calibration',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});if(!response.ok){const text = await response.text();throw new Error(text || 'Failed to submit calibration');}const said = await response.text();showToast(said || 'Calibration reading submitted successfully',said.includes(', but '));document.getElementById('calibrationForm').reset();loadCalibrationData();}catch(err){console.error('Error submitting calibration:',err);showToast(err.message || 'Failed to submit calibration',true);}});document.getElementById('logSensorFilter').addEventListener('change',updateCalibrationLog);const now = new Date();now.setMinutes(now.getMinutes()- now.getTimezoneOffset());document.getElementById('readingTimestamp').value = now.toISOString().slice(0,16);await loadSensors();await loadCalibrationData();setInterval(async()=>{await loadSensors(true);await loadCalibrationData();},30000);funct)HTML" R"HTML(ion viewTankPoints(sensorKey){document.getElementById('logSensorFilter').value = sensorKey;updateCalibrationLog();document.getElementById('logTableBody').closest('.card').scrollIntoView({behavior:'smooth',block:'start'});showToast('Showing the data points of the selected sensor');}async funct)HTML" R"HTML(ion resetCalibration(clientUid,sensorIndex){if(!confirm(`Reset calibration for sensor ${sensorIndex}? This will delete all calibration data for this sensor.`)){return;}try{const response = await fetch('/api/calibration',{method:'DELETE',headers:{'Content-Type':'application/json'},body:JSON.stringify({clientUid:clientUid,sensorIndex:sensorIndex})});if(!response.ok){const text = await response.text();throw new Error(text || 'Failed to reset calibration');}showToast('Calibration reset successfully');loadCalibrationData();}catch(err){console.error('Error resetting calibration:',err);showToast(err.message || 'Failed to reset calibration',true);}}})();})();
 </script></body></html>)HTML";
 
 static const char HISTORICAL_DATA_HTML[] PROGMEM = R"HTML(<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>History - TankAlarm</title><script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script><script src="https://cdn.jsdelivr.net/npm/chartjs-adapter-date-fns@3.0.0/dist/chartjs-adapter-date-fns.bundle.min.js"></script><link rel="stylesheet" href="/style.css"></head><body data-theme="light"><header><div class="bar"><div class="brand">TankAlarm</div><div class="header-actions"><button class="pause-btn" id="pauseBtn" aria-label="Resume data flow" style="display:none">Unpause</button><a class="pill secondary" href="/">Dashboard</a><a class="pill secondary" href="/client-console">Client Console</a><a class="pill" href="/historical">History</a><a class="pill secondary" href="/contacts">Contacts</a><a class="pill secondary" href="/server-settings">Server Settings</a><button class="pill secondary" onclick="fetch('/api/logout',{method:'POST'}).finally(()=>{localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login'})">Logout</button></div></div></header><main><div class="card"><h2>Fleet Summary</h2><div class="stats-grid"><div class="stat-box"><div class="stat-value" id="statTotalTanks">0</div><div class="stat-label">Total Sensors</div></div><div class="stat-box"><div class="stat-value" id="statAlarmsToday">0</div><div class="stat-label">Alarms Today</div></div><div class="stat-box"><div class="stat-value" id="statAlarmsWeek">0</div><div class="stat-label">Alarms This Week</div></div></div><div id="dataSourceBanner" style="display:none;margin-top:12px;padding:8px 14px;border-radius:6px;font-size:0.85rem;background:#dbeafe;color:#1e40af;"></div></div><div class="card"><h2>Level Trends</h2><div class="controls"><select id="siteFilter"><option value="all")HTML" R"HTML(>All Sites</option></select><select id="sensorFilter"><option value="all">All Sensors</option></select><select id="rangeSelect"><option value="24h">Last 24 Hours</option><option value="7d">Last 7 Days</option><option value="30d" selected>Last 30 Days</option><option value="90d">Last 90 Days</option><option value="6mo">Last 6 Months</option><option value="1yr">Last Year</option><option value="2yr">Last 2 Years</option><option value="custom">Custom Range</option></select><input type="date" id="startDate" style="display:none;"><input type="date" id="endDate" style="display:none;"><button onclick="refreshData()">Refresh</button><button class="secondary" onclick="exportData()">Export CSV</button></div><div class="chart-container"><canvas id="levelChart"></canvas></div></div><div class="card"><h2>Alarm Frequency</h2><div class="chart-container"><canvas id="alarmChart"></canvas></div></div><div class="card"><h2>Sites &amp; Sensors</h2><p style="color:var(--muted);margin-bottom:16px;">Click on a site to expand and view individual tank details with mini sparklines.</p><div id="sitesContainer"></div></div><div class="card"><h2>VIN Voltage History</h2><p style="color:var(--muted);margin-bottom:16px;">Track power supply voltage trends to detect battery degradation or power issues early.</p><div class="chart-container"><canvas id="voltageChart"></canvas></div></div><div class="card" id="archivedCard" style="display:none"><h2>Archived Clients</h2><p style="color:var(--muted);margin-bottom:16px;">Previously removed clients archived to FTP. Click to load and view historical data.</p><div id="archivedList"></div><div class="chart-container" id="archivedChartWrap" style="display:none"><canvas id="archivedChart"></canvas></div></div></main><div id="toast"></div><script>(async () => {const token=localStorage.getItem('tankalarm_token');const _s=localStorage.getItem('tankalarm_session');if(!token||!_s){window.location.href='/login?redirect='+encodeURIComponent(window.location.pathname);return;}const _F=window.fetch;window.fetch=function(u,o){if(!o)o={};if(!o.headers)o.headers={};if(o.headers instanceof Headers)o.headers.set('X-Session',_s);else o.headers['X-Session']=_s;return _F.call(window,u,o).then(function(r){if(r.status===401){localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login?reason=expired';}return r;});};async function _ckSess(){const sid=localStorage.getItem('tankalarm_session');if(!sid){window.location.href='/login?reason=expired';return;}try{const r=await fetch('/api/session/check');const d=await r.json();if(!d.valid){localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login?reason=expired';}}catch(e){}}document.addEventListener('visibilitychange',()=>{if(!document.hidden)_ckSess();});setInterval(_ckSess,30000);/* PAUSE LOGIC */const pause_els={btn:document.getElementById('pauseBtn'),toast:document.getElementById('toast')};
@@ -3608,10 +3609,10 @@ static void handleLocationGet(EthernetClient &client, const String &path);
 static void handleClientConfigGet(EthernetClient &client, const String &query);
 static SensorCalibration *findSensorCalibration(const char *clientUid, uint8_t sensorIndex);
 static SensorCalibration *findOrCreateSensorCalibration(const char *clientUid, uint8_t sensorIndex);
-static void recalculateCalibration(SensorCalibration *cal);
+static bool recalculateCalibration(SensorCalibration *cal);
 static void loadCalibrationData();
 static bool saveCalibrationData();
-static bool saveCalibrationEntry(const char *clientUid, uint8_t sensorIndex, double timestamp, float sensorReading, float verifiedLevelInches, float temperatureF, const char *notes);
+static bool saveCalibrationEntry(const char *clientUid, uint8_t sensorIndex, double timestamp, float sensorReading, float verifiedLevelInches, float temperatureF, const char *notes, const char *&problem);
 static ConfigDispatchStatus dispatchClientConfig(const char *clientUid, JsonVariantConst cfgObj);
 static bool sendRelayCommand(const char *clientUid, uint8_t relayNum, bool state, const char *source);
 static void pollNotecard();
@@ -12988,8 +12989,15 @@ static void respondStatus(EthernetClient &client, int status, const char *messag
   client.print(message);
 }
 
+// F() texts go out as they are: made into a String first, the words of an answer such as "out of
+// memory" needed memory themselves.
+static void respondStatus(EthernetClient &client, int status, const __FlashStringHelper *message) {
+  respondStatus(client, status, reinterpret_cast<const char *>(message));
+}
+
 static void respondStatus(EthernetClient &client, int status, const String &message) {
-  respondStatus(client, status, message.c_str());
+  // A String that found no memory at all has no text, not an empty one.
+  respondStatus(client, status, message.c_str() ? message.c_str() : "");
 }
 
 
@@ -24777,6 +24785,20 @@ static SensorCalibration *findSensorCalibration(const char *clientUid, uint8_t s
   return nullptr;
 }
 
+// The place that one more sensor's calibration can have: the next one, or, when all have been
+// given, that of a sensor without a reading in use (one that was reset). nullptr when there is none.
+static SensorCalibration *freeSensorCalibration() {
+  if (gSensorCalibrationCount < MAX_CALIBRATION_SENSORS) {
+    return &gSensorCalibrations[gSensorCalibrationCount];
+  }
+  for (uint8_t i = 0; i < gSensorCalibrationCount; ++i) {
+    if (gSensorCalibrations[i].entryCount == 0 && !gSensorCalibrations[i].hasLearnedCalibration) {
+      return &gSensorCalibrations[i];
+    }
+  }
+  return nullptr;
+}
+
 static SensorCalibration *findOrCreateSensorCalibration(const char *clientUid, uint8_t sensorIndex) {
   if (!clientUid || strlen(clientUid) == 0) {
     return nullptr;
@@ -24791,8 +24813,11 @@ static SensorCalibration *findOrCreateSensorCalibration(const char *clientUid, u
   }
   
   // Create new entry if space available
-  if (gSensorCalibrationCount < MAX_CALIBRATION_SENSORS) {
-    SensorCalibration *cal = &gSensorCalibrations[gSensorCalibrationCount++];
+  SensorCalibration *cal = freeSensorCalibration();
+  if (cal) {
+    if (gSensorCalibrationCount < MAX_CALIBRATION_SENSORS) {
+      gSensorCalibrationCount++;
+    }
     memset(cal, 0, sizeof(SensorCalibration));
     strlcpy(cal->clientUid, clientUid, sizeof(cal->clientUid));
     cal->sensorIndex = sensorIndex;
@@ -24821,9 +24846,10 @@ struct CalibrationPoint {
 // Multiple linear regression using calibration log entries
 // Model: level = slope * sensorReading + tempCoef * (temp - refTemp) + offset
 // Falls back to simple linear regression if insufficient temperature data
-static void recalculateCalibration(SensorCalibration *cal) {
+// false when the log could not be read: the calibration is then as it was before.
+static bool recalculateCalibration(SensorCalibration *cal) {
   if (!cal) {
-    return;
+    return false;
   }
   
 #ifdef FILESYSTEM_AVAILABLE
@@ -24841,11 +24867,11 @@ static void recalculateCalibration(SensorCalibration *cal) {
         // sent to the client in its place.
         posix_log_error("fopen", "/fs/calibration_log.txt");
         Serial.println(F("Calibration log could not be read: the calibration is kept as it was"));
-        return;
+        return false;
       }
       cal->hasLearnedCalibration = false;
       cal->hasTempCompensation = false;
-      return;
+      return true;
     }
     
     bool logUnread = false;  // a read failed, or there was no memory for a line
@@ -24935,20 +24961,20 @@ static void recalculateCalibration(SensorCalibration *cal) {
     if (logUnread) {
       // A fit from a part of the sensor's points is not its calibration.
       Serial.println(F("Calibration log was not read whole: the calibration is kept as it was"));
-      return;
+      return false;
     }
   #else
     if (!LittleFS.exists(CALIBRATION_LOG_PATH)) {
       cal->hasLearnedCalibration = false;
       cal->hasTempCompensation = false;
-      return;
+      return true;
     }
     
     File file = LittleFS.open(CALIBRATION_LOG_PATH, "r");
     if (!file) {
       cal->hasLearnedCalibration = false;
       cal->hasTempCompensation = false;
-      return;
+      return true;
     }
     
     while (file.available() && totalCount < MAX_CALIBRATION_ENTRIES) {
@@ -25036,7 +25062,7 @@ static void recalculateCalibration(SensorCalibration *cal) {
   if (totalCount < 2) {
     cal->hasLearnedCalibration = false;
     cal->hasTempCompensation = false;
-    return;
+    return true;
   }
   
   // Decide whether to use temperature compensation
@@ -25157,7 +25183,7 @@ static void recalculateCalibration(SensorCalibration *cal) {
       Serial.print(F(" ("));
       Serial.print(tempCount);
       Serial.println(F(" temp points)"));
-      return;
+      return true;
     }
   }
   
@@ -25178,7 +25204,7 @@ static void recalculateCalibration(SensorCalibration *cal) {
   if (fabs(denominator) < 0.0001f) {
     cal->hasLearnedCalibration = false;
     cal->hasTempCompensation = false;
-    return;
+    return true;
   }
   
   cal->learnedSlope = (n * sumXY - sumX * sumY) / denominator;
@@ -25219,33 +25245,67 @@ static void recalculateCalibration(SensorCalibration *cal) {
   cal->hasLearnedCalibration = false;
   cal->hasTempCompensation = false;
 #endif
+  return true;
+}
+
+// Whether the configuration that this server holds for the client, which is what the client was
+// last sent, gives the sensor a learned calibration. One that is gone here is told to the client
+// for as long as this says so: memory no longer knows of it by then, and a client that could not be
+// told at the first try would keep it. true also when there is no memory to look: the dispatch then
+// finds none either, and says so.
+static bool clientConfigHasCalibration(const char *clientUid, uint8_t sensorIndex) {
+  const ClientConfigSnapshot *snap = findClientConfigSnapshot(clientUid);
+  if (!snap || snap->payload[0] == '\0') return false;
+  JsonDocument doc;
+  if (deserializeJson(doc, snap->payload) == DeserializationError::NoMemory) return true;
+  for (JsonObjectConst sensor : doc["sensors"].as<JsonArrayConst>()) {
+    if ((sensor["number"] | 0) == sensorIndex && (sensor["calHasCal"] | false)) return true;
+  }
+  return false;
 }
 
 // Re-push the client's cached configuration so freshly learned calibration coefficients reach
 // the device (v1.6.15 calibration sync, P1-5), or so that a calibration that was reset leaves it.
 // dispatchClientConfig re-injects the current calibration and bumps the calibration version, so
 // once the client ACKs it will echo the new "cv" and the server stops overriding its level.
-static void redispatchConfigWithCalibration(const char *clientUid) {
+// false when that failed and is not tried again: the client goes on with the calibration that it
+// has, for its alarms too, and the caller says so. (One that is cached and could not be queued goes
+// out later, from dispatchPendingConfigs(). Without a cached configuration there is nothing to
+// send, and the client was never given a calibration.)
+static bool redispatchConfigWithCalibration(const char *clientUid) {
   ClientConfigSnapshot *snap = findClientConfigSnapshot(clientUid);
-  if (!snap || snap->payload[0] == '\0') return;
+  if (!snap || snap->payload[0] == '\0') return true;
+  ConfigDispatchStatus status = ConfigDispatchStatus::OutOfMemory;
   JsonDocument doc;
   DeserializationError err = deserializeJson(doc, snap->payload);
   if (err) {
     Serial.print(F("Calibration re-dispatch: failed to parse cached config: "));
     Serial.println(err.c_str());
-    return;
+  } else {
+    status = dispatchClientConfig(clientUid, doc.as<JsonVariantConst>());
   }
-  dispatchClientConfig(clientUid, doc.as<JsonVariantConst>());
+  if (status == ConfigDispatchStatus::Ok || status == ConfigDispatchStatus::OkWithPurge ||
+      status == ConfigDispatchStatus::CachedOnly) {
+    return true;
+  }
+  char logMsg[96];
+  snprintf(logMsg, sizeof(logMsg), "Calibration not sent to client %s", clientUid);
+  addServerSerialLog(logMsg, "warn", "config");
+  return false;
 }
 
 // Appends the entry to the calibration log, then has the sensor's calibration fitted again from
-// the log (recalculateCalibration(), which does not say whether it could read the log).
+// the log (recalculateCalibration()).
 // false when the append did not report success (nothing is then fitted, saved or sent to the
 // client): the caller says so, where it used to answer "saved" for an entry that was dropped.
 // After a close that reported an error the entry can be in the log all the same, and entering it
 // again then stores it twice: the caller's answer asks to look at the log first.
+// `problem` is the answer to an entry that is in the log and has not, or not in all, the effect
+// that it should have; nullptr when there is none.
 static bool saveCalibrationEntry(const char *clientUid, uint8_t sensorIndex, double timestamp,
-                                  float sensorReading, float verifiedLevelInches, float temperatureF, const char *notes) {
+                                  float sensorReading, float verifiedLevelInches, float temperatureF, const char *notes,
+                                  const char *&problem) {
+  problem = nullptr;
 #ifdef FILESYSTEM_AVAILABLE
   // Format: clientUid\tsensorIndex\ttimestamp\tsensorReading\tverifiedLevel\ttemperatureF\tnotes
   // One line per entry, whatever the notes hold: they go in as one line of text, cut so that the
@@ -25283,21 +25343,23 @@ static bool saveCalibrationEntry(const char *clientUid, uint8_t sensorIndex, dou
   
   // Update calibration for this sensor
   SensorCalibration *cal = findOrCreateSensorCalibration(clientUid, sensorIndex);
-  if (cal) {
-    const bool clientHasOne = cal->hasLearnedCalibration;
-    // recalculateCalibration will read the file and update entryCount
-    recalculateCalibration(cal);
+  // recalculateCalibration will read the file and update entryCount
+  if (cal && !recalculateCalibration(cal)) {
+    problem = "Calibration entry saved, but not used yet: the calibration log could not be read. The next reading of this sensor brings both in.";
+  } else if (cal) {
     if (!saveCalibrationData()) {
       // The entry is in the log, so the answer stays "saved", and what the fit made of the log is
       // in memory. Only the saved figures are behind: a restart reads the earlier ones, and they
       // stay until another entry for this sensor is fitted and saved.
       Serial.println(F("Calibration figures could not be saved; the entry itself is in the log"));
+      problem = "Calibration entry saved, but the new calibration could not be stored: a restart of the server brings back the one before. The next reading of this sensor stores it.";
     }
     // Push the freshly fitted coefficients to the client so its locally-computed level matches
     // the server (P1-5). Only worth a config round-trip once we actually have a calibration, or
     // when the new entry left none where the client was given one.
-    if (cal->hasLearnedCalibration || clientHasOne) {
-      redispatchConfigWithCalibration(clientUid);
+    if ((cal->hasLearnedCalibration || clientConfigHasCalibration(clientUid, sensorIndex)) &&
+        !redispatchConfigWithCalibration(clientUid)) {
+      problem = "Calibration entry saved, but the client could not be told: its alarms go by the calibration that it had. Open its configuration and press Save Configuration to Device.";
     }
   }
   return true;
@@ -25519,8 +25581,10 @@ static bool saveCalibrationData() {
     for (uint8_t i = 0; i < gSensorCalibrationCount; ++i) {
       SensorCalibration &cal = gSensorCalibrations[i];
       // Format: uid\tsensorIndex\tslope\toffset\trSquared\tentryCount\thasLearned\tlastEpoch\ttempCoef\thasTempComp\ttempEntryCount
-      char line[128];
-      snprintf(line, sizeof(line), "%s\t%d\t%.6f\t%.2f\t%.4f\t%d\t%d\t%.0f\t%.6f\t%d\t%d\n",
+      // The line has room for the longest of each: one that was cut would lose its newline, and the
+      // next sensor's would go on in it.
+      char line[256];
+      snprintf(line, sizeof(line), "%.47s\t%d\t%.6f\t%.2f\t%.4f\t%d\t%d\t%.0f\t%.6f\t%d\t%d\n",
                cal.clientUid, cal.sensorIndex, cal.learnedSlope, cal.learnedOffset,
                cal.rSquared, cal.entryCount, cal.hasLearnedCalibration ? 1 : 0,
                cal.lastCalibrationEpoch, cal.learnedTempCoef,
@@ -25547,8 +25611,8 @@ static bool saveCalibrationData() {
     size_t expectedLen = 0;  // what output holds when every += had its memory
     for (uint8_t i = 0; i < gSensorCalibrationCount; ++i) {
       SensorCalibration &cal = gSensorCalibrations[i];
-      char line[128];
-      snprintf(line, sizeof(line), "%s\t%d\t%.6f\t%.2f\t%.4f\t%d\t%d\t%.0f\t%.6f\t%d\t%d\n",
+      char line[256];  // as above
+      snprintf(line, sizeof(line), "%.47s\t%d\t%.6f\t%.2f\t%.4f\t%d\t%d\t%.0f\t%.6f\t%d\t%d\n",
                cal.clientUid, cal.sensorIndex, cal.learnedSlope, cal.learnedOffset,
                cal.rSquared, cal.entryCount, cal.hasLearnedCalibration ? 1 : 0,
                cal.lastCalibrationEpoch, cal.learnedTempCoef,
@@ -25777,6 +25841,18 @@ static void handleCalibrationGet(EthernetClient &client) {
   respondJson(client, json);
 }
 
+// Whether a calibration can be changed now; answers the request when not. While the stored
+// calibrations are there and were not read, memory holds none of them: what the request saves would
+// be the calibration of one sensor in the place of all. And while the stored configurations are, the
+// client could not be given what comes of it.
+static bool calibrationCanChange(EthernetClient &client) {
+  if (storeUsable(STORE_CALIBRATION) && storeUsable(STORE_CLIENT_CONFIGS)) {
+    return true;
+  }
+  respondStatus(client, 503, F("The stored calibrations or client configurations could not be read just now, so nothing was changed. Try again in a minute."));
+  return false;
+}
+
 static void handleCalibrationPost(EthernetClient &client, const String &body) {
   JsonDocument doc;
   DeserializationError err = deserializeJson(doc, body);
@@ -25791,10 +25867,7 @@ static void handleCalibrationPost(EthernetClient &client, const String &body) {
     return;
   }
 
-  // While the stored calibrations are there and were not read, memory holds none of them:
-  // what this request saves would be the calibration of one sensor in the place of all.
-  if (!storeUsable(STORE_CALIBRATION)) {
-    respondStatus(client, 503, F("The stored calibrations could not be read just now, so nothing was changed. Try again in a minute."));
+  if (!calibrationCanChange(client)) {
     return;
   }
   
@@ -25827,6 +25900,12 @@ static void handleCalibrationPost(EthernetClient &client, const String &body) {
   }
   if (recIdx < 0) {
     respondStatus(client, 404, F("Unknown client/sensor"));
+    return;
+  }
+
+  // Without a place for the sensor's calibration its readings would be kept and never used.
+  if (!findSensorCalibration(clientUid, sensorIndex) && !freeSensorCalibration()) {
+    respondStatus(client, 409, F("Not saved: the server has no room for the calibration of one more sensor. Reset one that is no longer needed, then enter this reading again."));
     return;
   }
 
@@ -25900,11 +25979,10 @@ static void handleCalibrationPost(EthernetClient &client, const String &body) {
   
   // Save the calibration entry with temperature. An entry that did not reach the log is not
   // answered as saved: nothing was fitted from it, and the reading would be gone unnoticed.
-  // (After a close that reported an error it can be in the log all the same: hence the advice.
-  // A plain text, not F(): that one is made into a String first, which needs memory, and an open
-  // that found none is one way here.)
-  if (!saveCalibrationEntry(clientUid, sensorIndex, timestamp, sensorReading, verifiedLevelInches, temperatureF, notes)) {
-    respondStatus(client, 500, "Calibration entry not saved, or its save could not be confirmed. Reload the page and check the log before entering it again.");
+  // (After a close that reported an error it can be in the log all the same: hence the advice.)
+  const char *problem = nullptr;
+  if (!saveCalibrationEntry(clientUid, sensorIndex, timestamp, sensorReading, verifiedLevelInches, temperatureF, notes, problem)) {
+    respondStatus(client, 500, F("Calibration entry not saved, or its save could not be confirmed. Reload the page and check the log before entering it again."));
     return;
   }
   
@@ -25931,6 +26009,8 @@ static void handleCalibrationPost(EthernetClient &client, const String &body) {
   if (!sensorReadingValid) {
     Serial.println(F("Warning: No sensor reading in the 4-20mA range, entry logged but won't be used for regression"));
     respondStatus(client, 200, F("Calibration entry saved, but it won't be used: the server has no 4-20mA reading of this sensor"));
+  } else if (problem) {
+    respondStatus(client, 200, problem);
   } else {
     respondStatus(client, 200, responseMsg);
   }
@@ -25951,10 +26031,7 @@ static void handleCalibrationDelete(EthernetClient &client, const String &body) 
     return;
   }
 
-  // While the stored calibrations are there and were not read, memory holds none of them:
-  // what this request saves would be the calibration of one sensor in the place of all.
-  if (!storeUsable(STORE_CALIBRATION)) {
-    respondStatus(client, 503, F("The stored calibrations could not be read just now, so nothing was changed. Try again in a minute."));
+  if (!calibrationCanChange(client)) {
     return;
   }
   
@@ -26079,8 +26156,6 @@ static void handleCalibrationDelete(EthernetClient &client, const String &body) 
     }
     if (noMemory) {
       Serial.println(F("No memory to read the calibration log; calibration not reset"));
-      // (This function's 500 answers are plain texts, not F(): that one is made into a String
-      // first, which needs memory too.)
       respondStatus(client, 500, "Not enough memory to read the calibration log; calibration not reset");
       return;
     }
@@ -26177,10 +26252,9 @@ static void handleCalibrationDelete(EthernetClient &client, const String &body) 
   // The log no longer holds the sensor's entries (or never did): reset the calibration fields
   // but keep identity. (The build that is not for Mbed does not tell a log that it could not
   // open or read from one that holds no such entries.)
-  bool clientHasOne = false;
   if (foundCalibration) {
     SensorCalibration &cal = gSensorCalibrations[calIdx];
-    clientHasOne = cal.hasLearnedCalibration;
+    const SensorCalibration before = cal;
     cal.learnedSlope = 0.0f;
     cal.learnedOffset = 0.0f;
     cal.learnedTempCoef = 0.0f;
@@ -26194,21 +26268,23 @@ static void handleCalibrationDelete(EthernetClient &client, const String &body) 
     cal.maxSensorMa = 0.0f;
     cal.minLevelInches = 0.0f;
     cal.maxLevelInches = 0.0f;
-    Serial.println(F("SensorCalibration entry reset"));
-  }
 
-  // Save the reset. Where that fails it holds only until a restart, which reads the figures saved
-  // before: the caller is told, and can ask again. Without an entry nothing was reset, and there
-  // is nothing to save.
-  if (foundCalibration && !saveCalibrationData()) {
-    respondStatus(client, 500, "Calibration reset, but saving it failed; it may come back after a restart");
-    return;
+    // Where the reset cannot be saved it is not made: here it would hold until a restart alone,
+    // which reads the figures saved before, and the client would not have heard of it. Until the
+    // next try both go on with the calibration as it was.
+    if (!saveCalibrationData()) {
+      cal = before;
+      respondStatus(client, 500, "The readings of this sensor are deleted, but its calibration could not be reset and stays in use. Press Reset again in a minute.");
+      return;
+    }
+    Serial.println(F("SensorCalibration entry reset"));
   }
 
   // The client works out its own level, and its alarms, with the line that it was given: its
   // configuration goes to it once more, without it.
-  if (clientHasOne) {
-    redispatchConfigWithCalibration(clientUid);
+  if (clientConfigHasCalibration(clientUid, sensorIndex) && !redispatchConfigWithCalibration(clientUid)) {
+    respondStatus(client, 500, "Calibration reset, but the client could not be told: its alarms go by the old one. Press Reset again in a minute.");
+    return;
   }
   
   String responseMsg = F("Calibration reset for sensor ");

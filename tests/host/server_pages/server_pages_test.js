@@ -597,6 +597,46 @@ test('calibration: which current a level is paired with, and how old that is', a
   checkEq('one that is no reading', await note({ ma: 22.5, mt: NOW }), none);
 });
 
+test('calibration: a reading or a reset that did not work in full is shown as a problem', async () => {
+  let answer = { status: 200, text: 'Calibration entry saved' };
+  const page = await openPage('CALIBRATION_HTML', '/calibration', {
+    'GET /api/sensors': () => ({ sensors: [{ c: NORTH, s: 'North', n: 'Crude', k: 1, l: 112.4, st: 'currentLoop', ot: 'tank', mu: 'inches', u: NOW, ma: 11.02, mt: NOW }] }),
+    'GET /api/calibration': () => ({ calibrations: [{ clientUid: NORTH, sensorIndex: 1, entryCount: 0, minSensorMa: 0, maxSensorMa: 0, minLevelInches: 0, maxLevelInches: 0 }], logs: [] }),
+    'POST /api/calibration': () => answer,
+    'DELETE /api/calibration': () => answer,
+  });
+  const toast = page.$('#toast');
+  const enter = async () => {
+    await page.choose('#sensorSelect', NORTH + ':1');
+    await page.type('#levelFeet', '9');
+    await page.click('#calibrationForm button[type="submit"]');
+  };
+  await enter();
+  const sent = page.sent('POST', '/api/calibration').map((r) => r.body);
+  checkEq('sent', [sent.length, sent[0].clientUid, sent[0].sensorIndex, sent[0].verifiedLevelInches], [1, NORTH, 1, 108]);
+  checkEq('taken', toast.textContent, 'Calibration entry saved');
+  checkHasNot('no problem', toast.style.background, '#dc2626');
+  // Such an answer is a 200: the reading is in the log, and entered again it would be there twice.
+  answer = { status: 200, text: 'Calibration entry saved, but the client could not be told: its alarms go by the calibration that it had.' };
+  await enter();
+  checkEq('its words', toast.textContent, answer.text);
+  checkHas('as a problem', toast.style.background, '#dc2626');
+  checkEq('and the form is empty for the next', page.$('#levelFeet').value, '');
+
+  // A sensor that was reset keeps its line in the table, and with it the button for the next try.
+  answer = { status: 500, text: 'Calibration reset, but the client could not be told: its alarms go by the old one. Press Reset again in a minute.' };
+  await page.click('.btn-reset');
+  checkEq('asked', page.sent('DELETE', '/api/calibration').map((r) => r.body), [{ clientUid: NORTH, sensorIndex: 1 }]);
+  checkEq('the words of the reset', toast.textContent, answer.text);
+  checkHas('as a problem too', toast.style.background, '#dc2626');
+  answer = { status: 200, text: 'Calibration reset for sensor 1' };
+  await page.click('.btn-reset');
+  checkEq('and it is done', toast.textContent, 'Calibration reset successfully');
+  checkHasNot('no problem any more', toast.style.background, '#dc2626');
+  checkEq('no script errors', page.errors, []);
+  page.close();
+});
+
 // ---------------------------------------------------------------------------
 // Daily Report Editor
 // ---------------------------------------------------------------------------

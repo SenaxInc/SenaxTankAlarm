@@ -134,7 +134,7 @@ Readings that are already in the history stay as they were calculated.
 
 ## 6. Correct a Mistake
 
-A single reading cannot be deleted. **Reset** in the table deletes **all** readings of that sensor, and you start again.
+A single reading cannot be deleted. **Reset** in the table deletes **all** readings of that sensor, and you start again. The Client gets its configuration once more, without the old line. If the message is red, the old line is still in use: press **Reset** again after a minute.
 
 > ℹ️ In firmware up to v2.3.1 the Client is not told of a reset: it goes on using the old line for its alarms. After a **Reset**, open the Client's configuration and press **Save Configuration to Device**. That takes the old line out of the Client.
 
@@ -157,7 +157,7 @@ If the difference has the same size at every level, the offset moved: the sensor
 
 ### What is kept, and where
 
-The Server keeps the readings and the lines on its own flash, for up to 20 sensors, and uses the first 100 readings of each. Both files are part of the [FTP backup](BACKUP_RECOVERY_GUIDE.md). The page has no export. Keep the worksheet below for your records.
+The Server keeps the readings and the lines on its own flash, for up to 20 sensors, and uses the first 100 readings of each. When all 20 places are taken, the page says so. **Reset** a sensor that you no longer need, such as one of a removed Client, and its place is free. (Up to v2.3.1 the page says "saved" for the readings of a 21st sensor, never uses them, and frees no place.) Both files are part of the [FTP backup](BACKUP_RECOVERY_GUIDE.md). The page has no export. Keep the worksheet below for your records.
 
 ---
 
@@ -172,7 +172,8 @@ The Server keeps the readings and the lines on its own flash, for up to 20 senso
 | R² under 95% | One reading does not fit. Compare the entries in the log with your notes |
 | Calibrated, but the Client alarms at another level | It has not fetched its new configuration yet. In firmware up to v2.3.1 also: it is a gas sensor (section 1), or the sensor was reset (section 6) |
 | "Unknown client/sensor" | The sensor has not reported yet, or the Client was removed |
-| "The stored calibrations could not be read just now" | The Server could not read its flash. Try again in a minute. Nothing was changed |
+| "The stored calibrations or client configurations could not be read just now" | The Server could not read its flash. Try again in a minute. Nothing was changed |
+| "Calibration entry saved, but ..." in red | The reading is in the log. Do not enter it again. The message says what is missing, and what brings it in |
 
 ---
 

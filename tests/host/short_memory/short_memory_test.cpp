@@ -12,17 +12,25 @@
 //     stored" either when it could not be read;
 //   - a text (sendSmsAlert(), sendSingleSms()).
 //
+// A sensor's calibration is kept here and in its client, which works out its alarms with it. A new
+// one, or its reset (handleCalibrationPost(), handleCalibrationDelete()), is a change of three files
+// and a configuration to send: wherever memory, a write or the sending fails, the answer says how
+// far it came, and the next try ends with the client told.
+//
 // Each request for memory is refused once, and once with all those that come after it. The code is
 // the sketch's own text: ../tools/lift_from_sketch.py and ../ftp_transfer/lift_blocks.py copy it, by
 // name, into the build folder.
 
 #include <ctype.h>
+#include <errno.h>
+#include <float.h>
 #include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
+#include <algorithm>
 #include <functional>
 #include <map>
 #include <set>
@@ -69,10 +77,17 @@ static void *hostRealloc(void *held, size_t size) {
 // The Strings grow on the same memory: String.cpp is built with this for its realloc().
 extern "C" {
 void *tankStringRealloc(void *held, size_t size) { return hostRealloc(held, size); }
-// What else String.cpp takes from the board's core, for numbers. No String here is made of one.
-char *itoa(int, char *, int) { abort(); }
+// What else String.cpp takes from the board's core, for numbers. The Strings here that are made of
+// one are made of a sensor's number and of a count.
+char *itoa(int value, char *out, int) {
+  sprintf(out, "%d", value);
+  return out;
+}
 char *ltoa(long, char *, int) { abort(); }
-char *utoa(unsigned, char *, int) { abort(); }
+char *utoa(unsigned value, char *out, int) {
+  sprintf(out, "%u", value);
+  return out;
+}
 char *ultoa(unsigned long, char *, int) { abort(); }
 char *dtostrf(double, signed char, unsigned char, char *) { abort(); }
 }
@@ -164,12 +179,14 @@ static int fileSystem;
 static int *mbedFS = &fileSystem;
 static std::map<std::string, std::string> files;
 static std::set<std::string> unreadable;
+static std::map<std::string, bool> failing;  // a write that says it failed, and whether it did write
 static int writes = 0;
 static int configSavesNoted = 0;
 static bool serverWriteFileAtomic(const char *path, const char *data, size_t length) {
   ++writes;
-  files[path] = std::string(data, length);
-  return true;
+  const bool fails = failing.count(path) != 0;
+  if (!fails || failing[path]) files[path] = std::string(data, length);
+  return !fails;
 }
 static void flashConfigSaveWorked() { ++configSavesNoted; }
 
@@ -222,9 +239,15 @@ struct EthernetClient {
 };
 static int status = 0;
 static std::string answer;
-static void respondStatus(EthernetClient &, int code, const __FlashStringHelper *message) {
+static void respondStatus(EthernetClient &, int code, const char *message) {
   status = code;
-  answer = reinterpret_cast<const char *>(message);
+  answer = message;
+}
+static void respondStatus(EthernetClient &client, int code, const __FlashStringHelper *message) {
+  respondStatus(client, code, reinterpret_cast<const char *>(message));
+}
+static void respondStatus(EthernetClient &client, int code, const String &message) {
+  respondStatus(client, code, message.c_str() ? message.c_str() : "");
 }
 static void respondJson(EthernetClient &, const String &body, int code) {
   status = code;
@@ -291,7 +314,103 @@ static IPAddress gStaticSubnet = {{255, 255, 255, 0}}, gStaticDns = {{8, 8, 4, 4
 #include <short_memory_blocks.inc>
 static ServerConfig gConfig;
 static bool samePhoneNumber(const char *a, const char *b);
+
+// --- What a calibration needs of the server ---
+
+#include "TankAlarm_CalibrationLog.h"
+#include "TankAlarm_Config.h"
+
+// The log is read and added to as a file: a copy of it, which takes its place when it is closed.
+static std::map<FILE *, std::string> added;
+static FILE *hostOpen(const char *path, const char *mode) {
+  FILE *const file = tmpfile();
+  CHECK(file != nullptr);
+  const std::string held = files.count(path) ? files[path] : "";
+  CHECK(fwrite(held.data(), 1, held.size(), file) == held.size());
+  if (mode[0] == 'a') {
+    added[file] = path;
+  } else {
+    rewind(file);
+  }
+  return file;
+}
+static int hostClose(FILE *file) {
+  const auto at = added.find(file);
+  if (at != added.end()) {
+    std::string held((size_t)ftell(file), ' ');
+    rewind(file);
+    CHECK(fread(&held[0], 1, held.size(), file) == held.size());
+    files[at->second] = held;
+    added.erase(at);
+  }
+  return fclose(file);
+}
+static FILE *tankalarm_posix_fopen_saved(const char *path, const char *mode) {
+  errno = unreadable.count(path) ? EIO : ENOENT;
+  return (unreadable.count(path) || files.count(path) == 0) ? nullptr : hostOpen(path, mode);
+}
+static FILE *tankalarm_posix_fopen_stored(const char *path, const char *mode) {
+  return tankalarm_posix_fopen_saved(path, mode);
+}
+static int tankalarm_posix_path_state(const char *path) { return unreadable.count(path) ? -1 : (int)files.count(path); }
+static bool tankalarm_posix_put_tmp_in_place(const char *, const char *) { return true; }
+static void posix_log_error(const char *, const char *) {}
+
+enum ServerStoreId : uint8_t { STORE_CLIENT_CONFIGS, STORE_CALIBRATION, STORE_COUNT };
+static TankAlarmStored gStored[STORE_COUNT];
+static bool storeUsable(uint8_t store) { return gStored[store] != TANKALARM_STORED_UNREAD; }
+static bool storeMaySave(uint8_t store) { return storeUsable(store); }
+
+struct SensorRecord {
+  char clientUid[48];
+  uint8_t sensorIndex;
+  float sensorMa;
+  bool alarmActive;
+  char alarmType[24];
+};
+static SensorRecord gSensorRecords[4];
+static uint8_t gSensorRecordCount = 0;
+static bool gSensorRegistryDirty = false;
+static SensorRecord *findSensorByHash(const char *uid, uint8_t sensor) {
+  for (uint8_t i = 0; i < gSensorRecordCount; ++i) {
+    if (strcmp(gSensorRecords[i].clientUid, uid) == 0 && gSensorRecords[i].sensorIndex == sensor) return &gSensorRecords[i];
+  }
+  return nullptr;
+}
+struct ClientMetadata {
+  float latitude, longitude;
+  int8_t signalBars;
+};
+static ClientMetadata *findClientMetadata(const char *) { return nullptr; }
+static float getCachedTemperature(const char *) { return TEMPERATURE_UNAVAILABLE; }
+static float nwsGetCalibrationTemperature(const char *, double) { return TEMPERATURE_UNAVAILABLE; }
+static double currentEpoch() { return 1780000500.0; }
+static void serialPrintUntrusted(const char *) {}
+static void pruneOrphanedSensorRecords(const char *) {}
+static void clearAlarmEvent(const char *, uint8_t) {}
+static void notePanelEstimateConfig(const char *, JsonVariantConst) {}
+static std::vector<std::string> serverLog;
+static void addServerSerialLog(const char *message, const char *, const char *) { serverLog.push_back(message); }
+
+enum class ConfigDispatchStatus {
+  Ok, OkWithPurge, PayloadTooLarge, NotecardFailure, StorageUnread, CachedOnly, OutOfMemory
+};
+static std::vector<std::string> configsSent;  // what the client was given
+static bool notecardFails = false;
+static bool sendConfigViaNotecard(const char *, const char *config) {
+  if (!notecardFails) configsSent.push_back(config);
+  return !notecardFails;
+}
+static void saveClientConfigSnapshots();
+
+#define fopen hostOpen
+#define fclose hostClose
 #include <short_memory_server.inc>
+#undef fopen
+#undef fclose
+
+static std::vector<ClientConfigSnapshot> configsFile;
+static void saveClientConfigSnapshots() { configsFile.assign(gClientConfigs, gClientConfigs + gClientConfigCount); }
 
 // --- The start of each case ---
 
@@ -602,6 +721,394 @@ static void testTexts() {
   CHECK(!sendSingleSms("+15555555555", MESSAGE) && !sendSingleSms("+19185550102", "") && notecard.texts.empty());
 }
 
+// --- A sensor's calibration, here and in its client ---
+
+static const char LOG_PATH[] = "/fs/calibration_log.txt";
+static const char CALIBRATIONS_PATH[] = "/fs/calibration_data.txt";
+
+// What a server has of its calibrations: the start of each case.
+struct Calibrated {
+  std::map<std::string, std::string> files;
+  std::vector<SensorCalibration> calibrations;
+  std::vector<ClientConfigSnapshot> configs;
+};
+static Calibrated held() {
+  Calibrated now;
+  now.files = files;
+  now.calibrations.assign(gSensorCalibrations, gSensorCalibrations + gSensorCalibrationCount);
+  now.configs.assign(gClientConfigs, gClientConfigs + gClientConfigCount);
+  return now;
+}
+static void startWith(const Calibrated &before) {
+  start();
+  files = before.files;
+  failing.clear();
+  configsSent.clear();
+  serverLog.clear();
+  notecardFails = false;
+  gStored[STORE_CLIENT_CONFIGS] = gStored[STORE_CALIBRATION] = TANKALARM_STORED_READ;
+  std::copy(before.calibrations.begin(), before.calibrations.end(), gSensorCalibrations);
+  gSensorCalibrationCount = (uint8_t)before.calibrations.size();
+  std::copy(before.configs.begin(), before.configs.end(), gClientConfigs);
+  gClientConfigCount = (uint8_t)before.configs.size();
+  configsFile = before.configs;
+}
+static void restart() {
+  gStored[STORE_CALIBRATION] = readCalibrationData();
+  CHECK(gStored[STORE_CALIBRATION] == TANKALARM_STORED_READ);
+  std::copy(configsFile.begin(), configsFile.end(), gClientConfigs);
+  gClientConfigCount = (uint8_t)configsFile.size();
+}
+
+static std::string readingOf(const char *uid, int sensor, float mA, float level) {
+  return "{\"pin\":\"4321\",\"clientUid\":\"" + std::string(uid) + "\",\"sensorIndex\":" + std::to_string(sensor) +
+         ",\"sensorReading\":" + std::to_string(mA) + ",\"verifiedLevelInches\":" + std::to_string(level) + "}";
+}
+static std::string resetOf(const char *uid, int sensor) {
+  return "{\"pin\":\"4321\",\"clientUid\":\"" + std::string(uid) + "\",\"sensorIndex\":" + std::to_string(sensor) + "}";
+}
+// Its answer, with its status in front
+static std::string enter(const std::string &body) {
+  EthernetClient client;
+  handleCalibrationPost(client, String(body.c_str()));
+  return std::to_string(status) + " " + answer;
+}
+static std::string reset(const std::string &body) {
+  EthernetClient client;
+  handleCalibrationDelete(client, String(body.c_str()));
+  return std::to_string(status) + " " + answer;
+}
+
+// Whether a configuration gives the sensor a learned calibration, and all of it
+static bool gives(const std::string &config, int sensor) {
+  const JsonDocument doc = json(config);
+  for (JsonObjectConst one : doc["sensors"].as<JsonArrayConst>()) {
+    if (one["number"] == sensor) {
+      int keys = 0;
+      for (const char *key : {"calHasCal", "calSlope", "calOffset", "calTempCoef", "calTempF", "calVersion"}) {
+        if (!one[key].isNull()) ++keys;
+      }
+      CHECK(keys == 0 || (keys == 6 && one["calHasCal"] == true));
+      return keys != 0;
+    }
+  }
+  CHECK(false);
+  return false;
+}
+// Whether the server has one for it: in memory, and in the file, each told apart from the other
+static bool learned(const char *uid, int sensor) {
+  const SensorCalibration *cal = findSensorCalibration(uid, (uint8_t)sensor);
+  return cal && cal->hasLearnedCalibration;
+}
+static bool saved(const char *uid, int sensor) {
+  const std::string start = "\n" + std::string(uid) + "\t" + std::to_string(sensor) + "\t";
+  const std::string text = "\n" + files[CALIBRATIONS_PATH];
+  const size_t at = text.find(start);
+  if (at == std::string::npos) return false;
+  const std::string line = text.substr(at + 1, text.find('\n', at + 1) - at - 1);
+  size_t field = 0;
+  for (int i = 0; i < 6; ++i) field = line.find('\t', field) + 1;  // the seventh says so
+  return line[field] == '1';
+}
+static int readings(const char *uid, int sensor) {
+  const std::string start = "\n" + std::string(uid) + "\t" + std::to_string(sensor) + "\t";
+  const std::string text = "\n" + files[LOG_PATH];
+  int count = 0;
+  for (size_t at = text.find(start); at != std::string::npos; at = text.find(start, at + 1)) ++count;
+  return count;
+}
+
+static const char NORTH[] = "dev:000000000000001", SOUTH[] = "dev:000000000000002";
+
+// The client in the north has three sensors: the first two have a calibration, the third one reading.
+// This server holds no configuration of the one in the south.
+static Calibrated calibratedServer() {
+  startWith(Calibrated());
+  gSensorRecordCount = 0;
+  for (int i = 0; i < 4; ++i) {
+    SensorRecord &record = gSensorRecords[gSensorRecordCount++];
+    memset(&record, 0, sizeof(record));
+    strlcpy(record.clientUid, i < 3 ? NORTH : SOUTH, sizeof(record.clientUid));
+    record.sensorIndex = (uint8_t)(i < 3 ? i + 1 : 1);
+  }
+  const JsonDocument config = json(
+      "{\"site\":\"North field\",\"sensors\":[{\"number\":1,\"name\":\"Diesel\"},{\"number\":2,\"name\":\"Water, "
+      "the tank behind the shed\"},{\"number\":3,\"name\":\"Brine\"}]}");
+  CHECK(dispatchClientConfig(NORTH, config.as<JsonVariantConst>()) == ConfigDispatchStatus::Ok);
+  for (int sensor = 1; sensor <= 3; ++sensor) {
+    CHECK_TEXT(enter(readingOf(NORTH, sensor, 4.5f, 10.0f)), "200 Calibration entry saved");
+    if (sensor < 3) CHECK_TEXT(enter(readingOf(NORTH, sensor, 12.5f, 90.0f)), "200 Calibration entry saved");
+  }
+  CHECK_TEXT(enter(readingOf(SOUTH, 1, 8.0f, 40.0f)), "200 Calibration entry saved");
+  CHECK_TEXT(enter(readingOf(SOUTH, 1, 16.0f, 120.0f)), "200 Calibration entry saved");
+  CHECK(learned(NORTH, 1) && learned(NORTH, 2) && !learned(NORTH, 3) && learned(SOUTH, 1));
+  CHECK(saved(NORTH, 1) && saved(NORTH, 2) && !saved(NORTH, 3) && saved(SOUTH, 1));
+  const std::string stored = gClientConfigs[0].payload;
+  CHECK(configsSent.size() == 3 && configsSent.back() == stored);  // with the first, and at each line
+  CHECK(gives(stored, 1) && gives(stored, 2) && !gives(stored, 3));
+  const JsonDocument sent = json(stored);
+  CHECK(fabs(sent["sensors"][0]["calSlope"].as<float>() - 10.0f) < 1e-4f);
+  CHECK(fabs(sent["sensors"][0]["calOffset"].as<float>() + 35.0f) < 1e-3f);
+  return held();
+}
+
+static void testCalibrationReset() {
+  const Calibrated before = calibratedServer();
+  const std::string body = resetOf(NORTH, 1);
+  // The others keep theirs, whatever becomes of the first one's.
+  const auto othersStay = [&]() {
+    CHECK(learned(NORTH, 2) && saved(NORTH, 2) && learned(SOUTH, 1) && saved(SOUTH, 1));
+    CHECK(readings(NORTH, 2) == 2 && readings(NORTH, 3) == 1 && readings(SOUTH, 1) == 2);
+    CHECK(gives(gClientConfigs[0].payload, 2));
+    for (const std::string &config : configsSent) CHECK(gives(config, 2) && !gives(config, 1));
+  };
+  const auto isReset = [&]() {
+    othersStay();
+    CHECK(!learned(NORTH, 1) && !saved(NORTH, 1) && readings(NORTH, 1) == 0);
+    CHECK(configsSent.size() == 1 && !gives(gClientConfigs[0].payload, 1) && gClientConfigs[0].pendingDispatch);
+  };
+  const auto asBefore = [&](int readingsLeft) {
+    othersStay();
+    CHECK(learned(NORTH, 1) && saved(NORTH, 1) && readings(NORTH, 1) == readingsLeft);
+    CHECK(findSensorCalibration(NORTH, 1)->learnedSlope == before.calibrations[0].learnedSlope);
+    CHECK(findSensorCalibration(NORTH, 1)->entryCount == 2);
+    CHECK(configsSent.empty() && gives(gClientConfigs[0].payload, 1));
+  };
+
+  startWith(before);
+  CHECK_TEXT(reset(body), "200 Calibration reset for sensor 1, removed 2 log entries");
+  isReset();
+  // Once more: there is nothing left to tell.
+  CHECK_TEXT(reset(body), "200 Calibration reset for sensor 1");
+  isReset();
+
+  // Its save fails: nothing is reset, and the next try does all of it, a restart in between or not.
+  // One that says so although it did write is found out by that restart.
+  static const char KEPT[] = "500 The readings of this sensor are deleted, but its calibration could not be reset and "
+                             "stays in use. Press Reset again in a minute.";
+  for (int restarted = 0; restarted < 2; ++restarted) {
+    for (int written = 0; written < 2; ++written) {
+      startWith(before);
+      failing[CALIBRATIONS_PATH] = written != 0;
+      CHECK_TEXT(reset(body), KEPT);
+      if (!written) asBefore(0);
+      CHECK(learned(NORTH, 1) && configsSent.empty());
+      failing.clear();
+      if (restarted) restart();
+      CHECK(learned(NORTH, 1) == !(restarted && written));
+      CHECK_TEXT(reset(body), "200 Calibration reset for sensor 1");
+      isReset();
+    }
+  }
+  startWith(before);
+  failing[LOG_PATH] = false;
+  CHECK_TEXT(reset(body), "500 Failed to rewrite the calibration log; calibration not reset");
+  asBefore(2);
+  // The Notecard takes no configuration now: it goes out later, from dispatchPendingConfigs().
+  startWith(before);
+  notecardFails = true;
+  CHECK_TEXT(reset(body), "200 Calibration reset for sensor 1, removed 2 log entries");
+  CHECK(configsSent.empty() && !gives(gClientConfigs[0].payload, 1) && gClientConfigs[0].pendingDispatch);
+  // It takes this one in the place of one that still waited.
+  startWith(before);
+  gLastConfigPurgeCount = 1;
+  CHECK_TEXT(reset(body), "200 Calibration reset for sensor 1, removed 2 log entries");
+  isReset();
+  gLastConfigPurgeCount = 0;
+  // Stored calibrations or configurations that do not read just now
+  for (const uint8_t store : {STORE_CALIBRATION, STORE_CLIENT_CONFIGS}) {
+    startWith(before);
+    gStored[store] = TANKALARM_STORED_UNREAD;
+    CHECK(reset(body).substr(0, 4) == "503 " && enter(readingOf(NORTH, 3, 12.5f, 90.0f)).substr(0, 4) == "503 ");
+    asBefore(2);
+  }
+
+  // Without memory for one thing or another, now and at the next try after it: with and without a
+  // restart in between.
+  int whole = 0, nothing = 0, readingsOnly = 0, notTold = 0;
+  for (int restarted = 0; restarted < 2; ++restarted) {
+    EthernetClient client;
+    String request;
+    withEachRefused(
+        [&]() {
+          startWith(before);
+          request = body.c_str();
+        },
+        [&]() { handleCalibrationDelete(client, request); },
+        [&](bool wasRefused) {
+          if (status == 200) {
+            isReset();
+            ++whole;
+          } else if (std::to_string(status) + " " + answer == KEPT) {
+            asBefore(0);
+            ++readingsOnly;
+          } else if (answer.find("Calibration reset, but the client could not be told: ") == 0) {
+            othersStay();
+            CHECK(!learned(NORTH, 1) && !saved(NORTH, 1) && readings(NORTH, 1) == 0);
+            CHECK(configsSent.empty() && gives(gClientConfigs[0].payload, 1));
+            CHECK(serverLog.size() == 1 && serverLog[0] == std::string("Calibration not sent to client ") + NORTH);
+            ++notTold;
+          } else {
+            CHECK(status == 400 || answer.find("; calibration not reset") != std::string::npos);
+            asBefore(2);
+            ++nothing;
+          }
+          CHECK(status == 200 || wasRefused);
+          if (restarted) restart();
+          CHECK(reset(body).substr(0, 4) == "200 ");
+          isReset();
+        });
+  }
+  CHECK(whole >= 50 && nothing >= 100 && readingsOnly >= 2 && notTold >= 100);
+
+  // Nothing to tell a client: the sensor has one reading, or this server holds no configuration of it.
+  startWith(before);
+  CHECK_TEXT(reset(resetOf(NORTH, 3)), "200 Calibration reset for sensor 3, removed 1 log entries");
+  CHECK_TEXT(reset(resetOf(SOUTH, 1)), "200 Calibration reset for sensor 1, removed 2 log entries");
+  CHECK(configsSent.empty() && !learned(SOUTH, 1) && !saved(SOUTH, 1) && learned(NORTH, 1) && saved(NORTH, 1));
+  // One that this server has lost, and that the client still has
+  startWith(before);
+  files.erase(LOG_PATH);
+  gSensorCalibrationCount = 0;
+  CHECK_TEXT(reset(body), "200 Calibration reset for sensor 1");
+  CHECK(configsSent.size() == 1 && !gives(configsSent[0], 1));
+  // No such sensor, and not with this PIN
+  startWith(before);
+  CHECK_TEXT(reset(resetOf(SOUTH, 2)), "404 Unknown client/sensor");
+  answer.clear();
+  reset("{\"pin\":\"1111\"," + body.substr(14));
+  CHECK(answer.empty());
+  asBefore(2);
+}
+
+static void testCalibrationEntry() {
+  const Calibrated before = calibratedServer();
+  static const char USED[] = "200 Calibration entry saved";
+  static const char NOT_USED[] = "200 Calibration entry saved, but not used yet: the calibration log could not be read. "
+                                 "The next reading of this sensor brings both in.";
+  static const char NOT_STORED[] = "200 Calibration entry saved, but the new calibration could not be stored: a restart "
+                                   "of the server brings back the one before. The next reading of this sensor stores it.";
+  static const char NOT_TOLD[] = "200 Calibration entry saved, but the client could not be told: its alarms go by the "
+                                 "calibration that it had. Open its configuration and press Save Configuration to Device.";
+  // The third sensor's second reading gives it a calibration.
+  const std::string body = readingOf(NORTH, 3, 12.5f, 90.0f);
+  int used = 0, notUsed = 0, notTold = 0, notSaved = 0;
+  EthernetClient client;
+  String request;
+  withEachRefused(
+      [&]() {
+        startWith(before);
+        request = body.c_str();
+      },
+      [&]() { handleCalibrationPost(client, request); },
+      [&](bool wasRefused) {
+        const std::string said = std::to_string(status) + " " + answer;
+        const bool now = learned(NORTH, 3), stored = saved(NORTH, 3);
+        CHECK(learned(NORTH, 1) && saved(NORTH, 1) && readings(NORTH, 1) == 2);
+        CHECK(readings(NORTH, 3) == (status == 200 ? 2 : 1));
+        CHECK((serverLog.size() == 1) == (said == NOT_TOLD));
+        if (said == USED || said == "200 ") {  // the page has words of its own for an answer without any
+          CHECK(now && stored && configsSent.size() == 1 && gives(configsSent[0], 3));
+          ++used;
+        } else if (said == NOT_USED) {
+          CHECK(!now && !stored && configsSent.empty() && findSensorCalibration(NORTH, 3)->entryCount == 1);
+          ++notUsed;
+        } else if (said == NOT_TOLD) {
+          CHECK(now && configsSent.empty() && !gives(gClientConfigs[0].payload, 3));
+          ++notTold;
+        } else {
+          CHECK(status == 400 && !now && !stored && configsSent.empty());
+          ++notSaved;
+        }
+        CHECK(said == USED || wasRefused);
+        // The next reading makes up for whatever this one lacked.
+        configsSent.clear();
+        CHECK_TEXT(enter(readingOf(NORTH, 3, 20.5f, 170.0f)), USED);
+        CHECK(learned(NORTH, 3) && saved(NORTH, 3) && configsSent.size() == 1 && gives(configsSent[0], 3) && gives(configsSent[0], 1));
+      });
+  CHECK(used >= 5 && notUsed >= 20 && notTold >= 50 && notSaved >= 5);
+  // The log does not read when the figures are fitted from it, or they cannot be written.
+  startWith(before);
+  unreadable.insert(LOG_PATH);
+  CHECK_TEXT(enter(body), NOT_USED);
+  CHECK(configsSent.empty() && !learned(NORTH, 3));
+  startWith(before);
+  failing[CALIBRATIONS_PATH] = false;
+  CHECK_TEXT(enter(body), NOT_STORED);
+  restart();
+  CHECK(!learned(NORTH, 3) && gives(gClientConfigs[0].payload, 3));
+  failing.clear();
+  CHECK_TEXT(enter(body), USED);
+  CHECK(learned(NORTH, 3) && saved(NORTH, 3) && configsSent.size() == 2);
+
+  // A reading that leaves none where the client was given one, as the log is gone: the client hears
+  // of it, with the next one if not with this.
+  int heard = 0, later = 0;
+  const std::string first = readingOf(NORTH, 1, 8.0f, 45.0f);
+  withEachRefused(
+      [&]() {
+        startWith(before);
+        files.erase(LOG_PATH);
+        request = first.c_str();
+      },
+      [&]() { handleCalibrationPost(client, request); },
+      [&](bool) {
+        if (configsSent.empty()) {
+          CHECK(gives(gClientConfigs[0].payload, 1));
+          enter(first);
+          ++later;
+        } else {
+          ++heard;
+        }
+        CHECK(!learned(NORTH, 1) && !saved(NORTH, 1));
+        CHECK(configsSent.size() == 1 && !gives(configsSent[0], 1) && gives(configsSent[0], 2));
+      });
+  CHECK(heard >= 10 && later >= 60);
+
+  // As many sensors as there is room for: one more is not taken, until one of them is reset.
+  startWith(before);
+  while (gSensorCalibrationCount < MAX_CALIBRATION_SENSORS) {
+    SensorCalibration &cal = gSensorCalibrations[gSensorCalibrationCount];
+    memset(&cal, 0, sizeof(cal));
+    snprintf(cal.clientUid, sizeof(cal.clientUid), "dev:10000000000%04d", (int)gSensorCalibrationCount);
+    cal.sensorIndex = 1;
+    cal.entryCount = 1;
+    ++gSensorCalibrationCount;
+  }
+  gSensorCalibrations[MAX_CALIBRATION_SENSORS - 1].entryCount = 0;  // in use, whatever its count says
+  gSensorCalibrations[MAX_CALIBRATION_SENSORS - 1].hasLearnedCalibration = true;
+  const std::string log = files[LOG_PATH];
+  SensorCalibration *const second = findSensorCalibration(NORTH, 2);
+  gSensorRecords[1].sensorIndex = 4;  // a new one
+  CHECK_TEXT(enter(readingOf(NORTH, 4, 4.5f, 10.0f)),
+             "409 Not saved: the server has no room for the calibration of one more sensor. Reset one that is no longer "
+             "needed, then enter this reading again.");
+  CHECK(files[LOG_PATH] == log && !findSensorCalibration(NORTH, 4));
+  CHECK_TEXT(enter(readingOf(NORTH, 3, 12.5f, 90.0f)), "200 Calibration entry saved");  // one that has its place
+  CHECK(reset(resetOf(NORTH, 2)).substr(0, 4) == "200 ");
+  CHECK_TEXT(enter(readingOf(NORTH, 4, 4.5f, 10.0f)), "200 Calibration entry saved");
+  CHECK(findSensorCalibration(NORTH, 4) == second && second->entryCount == 1);
+  CHECK(!findSensorCalibration(NORTH, 2) && gSensorCalibrationCount == MAX_CALIBRATION_SENSORS);
+  CHECK(learned(NORTH, 1) && learned(SOUTH, 1) && readings(NORTH, 4) == 1);
+
+  // The longest figures there are leave each sensor a line of its own in the file.
+  startWith(before);
+  SensorCalibration &longest = *findSensorCalibration(NORTH, 1);
+  strlcpy(longest.clientUid, ("dev:" + std::string(43, '9')).c_str(), sizeof(longest.clientUid));
+  longest.sensorIndex = longest.entryCount = longest.tempEntryCount = 255;
+  longest.learnedSlope = longest.learnedOffset = longest.learnedTempCoef = -FLT_MAX;
+  longest.lastCalibrationEpoch = CALIBRATION_TIMESTAMP_MAX;
+  longest.hasTempCompensation = true;
+  const SensorCalibration was = longest;
+  CHECK(saveCalibrationData());
+  restart();
+  CHECK(gSensorCalibrationCount == before.calibrations.size() && learned(NORTH, 2) && learned(SOUTH, 1));
+  const SensorCalibration *const back = findSensorCalibration(was.clientUid, 255);
+  CHECK(back && back->learnedSlope == was.learnedSlope && back->learnedOffset == was.learnedOffset);
+  CHECK(back && back->learnedTempCoef == was.learnedTempCoef && back->lastCalibrationEpoch == was.lastCalibrationEpoch);
+  CHECK(back && back->entryCount == 255 && back->tempEntryCount == 255 && back->hasTempCompensation);
+}
+
 int main() {
   testSettingsFile();
   testHeartbeat();
@@ -609,6 +1116,8 @@ int main() {
   testContactsPage();
   testReportFormat();
   testTexts();
+  testCalibrationReset();
+  testCalibrationEntry();
   printf("short_memory: %d checks, %d failures\n", checks, failures);
   return failures == 0 ? 0 : 1;
 }
