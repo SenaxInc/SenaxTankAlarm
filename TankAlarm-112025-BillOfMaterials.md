@@ -48,7 +48,7 @@ Qty | Component | Part Number | Link | Notes
 Qty | Component | Part Number | Link | Notes
 --- | --------- | ----------- | ---- | -----
 1+ | Pressure Transmitter 4-20mA (0-5 PSI) | 626-06-CB-P1-E5-S1 | [Dwyer](http://www.dwyer-inst.com/configurator/index.cfm?Group_ID=98) | Bottom-mounted pressure sensor
-1+ | Float Switch (N.C.) | 3BY75 | [Grainger](https://www.grainger.com/product/DAYTON-Float-Switch-3BY75) | High/low level detection. **Not read by firmware 2.3.1**, see [Known Limitations](README.md#-known-limitations)
+1+ | Float Switch (N.C.) | 3BY75 | [Grainger](https://www.grainger.com/product/DAYTON-Float-Switch-3BY75) | High/low level detection. **Not read by firmware up to 2.4.0**, see [Known Limitations](README.md#-known-limitations)
 N/A | Analog Voltage Sensor (0-10V) | Various | N/A | General purpose analog sensors
 
 ### M12 Connectors (for field wiring)
@@ -61,7 +61,7 @@ Qty | Component | Part Number | Link | Notes
 
 ### Field Wiring
 
-The Opta has four relays of its own (10A, 250VAC, normally open), so no relay module is needed. Firmware 2.3.1 does not switch them yet, see [Known Limitations](README.md#-known-limitations).
+The Opta has four relays of its own (10A, 250VAC, normally open), so no relay module is needed. Firmware up to 2.4.0 does not switch them yet, see [Known Limitations](README.md#-known-limitations).
 
 Qty | Component | Part Number | Link | Notes
 --- | --------- | ----------- | ---- | -----
@@ -234,8 +234,8 @@ The Notecard is part of the expansion: none is bought separately.
 The system supports multiple sensor types:
 - **4-20mA Current Loop** - Requires Arduino Opta Ext A0602
 - **0-10V Analog** - Direct connection to the Opta's inputs I1-I8
-- **Digital On/Off** - Direct connection to the Opta's inputs I1-I8 (not read by firmware 2.3.1, see [Known Limitations](README.md#-known-limitations))
-- **Pulse (Hall RPM)** - Direct connection to the Opta's inputs I1-I8 (not read by firmware 2.3.1)
+- **Digital On/Off** - Direct connection to the Opta's inputs I1-I8 (not read by firmware up to 2.4.0, see [Known Limitations](README.md#-known-limitations))
+- **Pulse (Hall RPM)** - Direct connection to the Opta's inputs I1-I8 (not read by firmware up to 2.4.0)
 
 ---
 

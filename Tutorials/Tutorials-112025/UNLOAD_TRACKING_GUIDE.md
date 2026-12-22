@@ -10,7 +10,7 @@ For firmware v2.3.1 (December 2026).
 
 The Client remembers the highest level of a tank. When the level then falls by half (or by what you set), it reports an **unload**: when the tank was fullest, when it was emptied, and how much was taken out. The Server can send this as a text and as an email, and keeps a list.
 
-> **State of this function in v2.3.1:** the detection, the texts and the emails work, but no page has a switch for it. You turn it on through the Server's API (below). The list of unloads has an address of its own, `/api/unloads`, and is not shown on a page.
+> **State of this function up to v2.4.0:** the detection, the texts and the emails work, but no page has a switch for it. You turn it on through the Server's API (below). The list of unloads has an address of its own, `/api/unloads`, and is not shown on a page.
 
 | Fits | Does not fit |
 |------|--------------|

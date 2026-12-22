@@ -6,12 +6,15 @@
 
 ---
 
-> ⚠️ **Read this first.** In firmware v2.3.1:
+> ⚠️ **Read this first.** In firmware up to v2.4.0:
 >
 > - **The relays R1-R4 do not switch.** Do not rely on them for a pump, a valve or a shutoff.
 > - **Float switches, Hall RPM sensors and a clear button on I1-I8 are not read.**
+>
+> And in firmware up to v2.3.1:
+>
 > - **0-10V sensors on I1-I8 read about 8% too low.**
-> - **Battery voltage over a resistor divider reads far too low** and can put a healthy Client to sleep. Leave that setting off.
+> - **Battery voltage over a resistor divider reads far too low** and can put a healthy Client to sleep. Leave that setting off there.
 >
 > 4-20mA sensors on the A0602 and the SunSaver MPPT over RS-485 are read correctly. More under [Known Limitations](../../README.md#-known-limitations) in the main README.
 
@@ -157,7 +160,7 @@ sensor signal  ──►  Opta I1
 - Set the **Sensor Voltage Range** as well (for example 1-5V, 0.5-4.5V or 2-10V).
 - The inputs take 0-10V as analog signals. Each has a resistance of 8.9 kΩ to minus, so the sensor's output must be able to drive that: a potentiometer or a high-resistance divider reads too low.
 
-> ⚠️ **Firmware up to v2.3.1 reads these inputs about 8% too low**: it takes the input's full scale as 10.0V, while it is 10.9V. A sensor at 10V is taken for 9.2V. Later firmware reads them right, so do not make up for it in the range you enter.
+> ⚠️ **Firmware up to v2.3.1 reads these inputs about 8% too low**: it takes the input's full scale as 10.0V, while it is 10.9V. A sensor at 10V is taken for 9.2V. From v2.4.0 on the firmware reads them right, so do not make up for it in the range you enter.
 
 ---
 
@@ -199,7 +202,7 @@ Battery +  ──►  R1 (22 kΩ)  ──┬──►  Opta I1
 Battery -  ───────────────────┴──►  Opta -
 ```
 
-Later firmware counts the input's own resistance and can use this wiring. After connecting, and after every change of the resistor values or the input on the configuration page, compare the voltage on the dashboard with a multimeter **while somebody is at the site**. A reading that is far too low puts the Client to sleep.
+From v2.4.0 on the firmware counts the input's own resistance and can use this wiring. After connecting, and after every change of the resistor values or the input on the configuration page, compare the voltage on the dashboard with a multimeter **while somebody is at the site**. A reading that is far too low puts the Client to sleep.
 
 **If the Client sleeps on a good battery:** correct the setting on the dashboard and save it. Then take the divider's wire off the input at the Client. Without a voltage there the Client goes back to its normal state within 15 minutes, and takes the corrected configuration at its next check (up to 2 hours on solar). Then connect the wire again.
 
@@ -207,7 +210,7 @@ Later firmware counts the input's own resistance and can use this wiring. After 
 
 ## 6. Switch Inputs I1-I8
 
-> ⚠️ **Not read by firmware v2.3.1.** The Client looks at the wrong pins for float switches, Hall RPM sensors and the clear button.
+> ⚠️ **Not read by firmware up to v2.4.0.** The Client looks at the wrong pins for float switches, Hall RPM sensors and the clear button.
 
 What to know for planning, from the Opta's datasheet:
 
@@ -221,7 +224,7 @@ The configuration page still says to connect a float switch between the input an
 
 ## 7. Relay Outputs R1-R4
 
-> ⚠️ **Not switched by firmware v2.3.1.** A relay command lights a status LED and leaves the contact open.
+> ⚠️ **Not switched by firmware up to v2.4.0.** A relay command lights a status LED and leaves the contact open.
 
 | Property | Value |
 |----------|-------|
@@ -249,7 +252,7 @@ The names on the left are the fields in a Client's JSON configuration, as **Down
 |-------|--------|----------|
 | `sensor` | `"current"` | A0602 |
 | | `"analog"` | Opta I1-I8 |
-| | `"digital"`, `"rpm"` | Opta I1-I8 (not read in v2.3.1) |
+| | `"digital"`, `"rpm"` | Opta I1-I8 (not read up to v2.4.0) |
 | `loopChannel` | 0-5 | A0602 I1-I6 |
 | `loopPowerEnabled`, `loopPowerMode` | `true` / `false`, `"dac"` / `"pwm"` | How the loop is powered (section 3) |
 | `loopPowerPwmChannel` | 0-3 | A0602 P1-P4 |

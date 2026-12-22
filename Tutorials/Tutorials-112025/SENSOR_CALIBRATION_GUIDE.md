@@ -26,7 +26,7 @@ For firmware v2.3.1 (December 2026).
 |--------|-------------|
 | 4-20mA pressure sensor or ultrasonic sensor on a tank | Yes, on the **Calibration** page, as described here |
 | 4-20mA gas pressure sensor | Works, but in firmware up to v2.3.1 the Client goes on using the uncalibrated pressure for its **alarms**: set the range right instead (section 3) |
-| 0-10V sensor | No. Set the voltage range and the sensor range in the Client's configuration. In v2.3.1 these sensors read about 8% low, see [Known Limitations](../../README.md#-known-limitations) |
+| 0-10V sensor | No. Set the voltage range and the sensor range in the Client's configuration. Up to v2.3.1 these sensors read about 8% low |
 | Float switch | Nothing to calibrate. Measure the height at which it switches and write it into its name |
 
 A tank sensor works without calibration: the level then comes from the sensor's range, its mount height and the fluid. Calibrate when a tape measure shows that this is off by more than you can accept.

@@ -4,7 +4,7 @@
 
 For firmware v2.3.1 (December 2026).
 
-> ⚠️ **In v2.3.1 the relay contacts do not switch.** Commands are sent, delivered and logged, but no contact moves. Read [Known limitation](#known-limitation) before you wire anything to a relay output.
+> ⚠️ **Up to v2.4.0 the relay contacts do not switch.** Commands are sent, delivered and logged, but no contact moves. Read [Known limitation](#known-limitation) before you wire anything to a relay output.
 
 ---
 
@@ -14,7 +14,7 @@ The Client drives its relays by the wrong pin numbers. When it switches "Relay 1
 
 What works today is everything up to that last step:
 
-| Step | In v2.3.1 |
+| Step | Up to v2.4.0 |
 |------|-----------|
 | An alarm asks for a relay (`relay_forward.qo`) | Works |
 | The Server passes it on (`command.qo`) and logs it | Works |
@@ -200,7 +200,7 @@ Write down which relay of which Client switches what, and put a label on the enc
 
 | What you see | What to check |
 |--------------|---------------|
-| The log of the target Client says `Relay 1 (D0) set to ON`, no click | Firmware up to v2.3.1 does not switch the contacts, see [Known limitation](#known-limitation) |
+| The log of the target Client says `Relay 1 (D0) set to ON`, no click | Firmware up to v2.4.0 does not switch the contacts, see [Known limitation](#known-limitation) |
 | Nothing in the Server's Transmission Log when the alarm comes | The relay section was not saved (up to v2.3.1 that happens when the **Target Client UID** is empty), **Trigger On** does not match the alarm, or a relay of this sensor is still on |
 | The Transmission Log shows the command, the target Client does nothing | Wait for its next look (10 minutes, on solar up to 2 hours). Then check in Notehub that `command.qo` went through the route to that device's `relay.qi`, see [Notehub Routes](NOTEHUB_ROUTES_SETUP.md) |
 | `Relay command not for this device` in the log | The UID in the command is that of another device |
