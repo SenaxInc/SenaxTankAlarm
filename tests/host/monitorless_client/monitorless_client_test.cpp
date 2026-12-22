@@ -590,14 +590,13 @@ static void testMetadataFields() {
   meta->solarLastOkAgoS = 400;
   meta->solarTelemetryEpoch = 1779990200.0;
   ClientConfigSnapshot &snap = configure("dev:full1", NO_MONITORS);
-  // Its times are written as they always were, as doubles: ArduinoJson writes one of 10^7 or more
-  // in exponent form, with nine digits after the point (1.7799964e9 is 1779996400; the pages read
-  // either form). Only "lh" is written in whole seconds (addEpochSeconds()).
+  // Its times are whole seconds. As doubles ArduinoJson wrote them in exponent form, and one that a
+  // float holds exactly with 7 digits only: minutes off.
   const std::string expected =
-      "{\"c\":\"dev:full1\",\"v\":12.5,\"ve\":1.7799964e9,\"fv\":\"2.3.1\",\"os\":\"pending\",\"efv\":\"2.3.2\","
-      "\"od\":\"staged\",\"dp\":true,\"ureq\":1.77999e9,\"sig\":{\"bars\":3,\"rssi\":-71,\"rsrp\":-98,\"rsrq\":-11,"
-      "\"rat\":\"lte\",\"epoch\":1.7799901e9},\"sol\":{\"init\":1,\"ok\":1,\"last\":0,\"spv\":1,\"ever\":1,\"impl\":1,"
-      "\"err\":\"to\",\"resMs\":120,\"maddr\":49,\"lastOkS\":400,\"epoch\":1.7799902e9},\"cm\":0}";
+      "{\"c\":\"dev:full1\",\"v\":12.5,\"ve\":1779996400,\"fv\":\"2.3.1\",\"os\":\"pending\",\"efv\":\"2.3.2\","
+      "\"od\":\"staged\",\"dp\":true,\"ureq\":1779990000,\"sig\":{\"bars\":3,\"rssi\":-71,\"rsrp\":-98,\"rsrq\":-11,"
+      "\"rat\":\"lte\",\"epoch\":1779990100},\"sol\":{\"init\":1,\"ok\":1,\"last\":0,\"spv\":1,\"ever\":1,\"impl\":1,"
+      "\"err\":\"to\",\"resMs\":120,\"maddr\":49,\"lastOkS\":400,\"epoch\":1779990200},\"cm\":0}";
   const std::string entry = configOnlyEntry(snap);
   CHECK(entry == expected);
   if (entry != expected) {

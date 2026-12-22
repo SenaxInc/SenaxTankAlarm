@@ -99,7 +99,7 @@ Some settings exist in the firmware and have no field on a page. You send them w
 | `solarCharger.slaveId`, `.baudRate` | 1, 9600 | Address and speed of the SunSaver's Modbus connection |
 | `vinMonitor.pollIntervalSec` | 300 | Seconds between two readings of the voltage divider |
 
-> **24V batteries:** the page's *Battery Pack Voltage* does not change the limits above, although its hint says so. On a 24V battery with a SunSaver set them yourself to twice the values. Otherwise the Client never saves power, and reports a battery voltage that is too high.
+> **24V batteries:** the page's *Battery Pack Voltage* doubles the defaults of the six power-saving limits, once the battery has read above 17V, but not the SunSaver's three alarm limits. On a 24V battery with a SunSaver set those yourself to twice the values. Otherwise the Client reports every hour that the battery voltage is too high. Firmware up to v2.3.1 doubles none of them: there, set all nine.
 
 ### Each Sensor
 
@@ -126,9 +126,10 @@ Reserve the address in your router if you can. If you cannot:
 
 1. Make a backup to your FTP server ([Backup Guide](BACKUP_RECOVERY_GUIDE.md)).
 2. In `server_config.json` in the backup folder set `"useStaticIp": true`, and `staticIp`, `gateway`, `subnet` and `dns` as lists of four numbers, for example `[192, 168, 1, 50]`.
-3. Press **Restore Now** and restart the Server.
+3. Press **Restore Now**, then restart the Server: it takes its address only at a start.
+4. Open its pages at the new address.
 
-If the network does not come up with this address, the Server asks the router for one, as before.
+Check the four lists twice before the restart. The Server keeps this address also where it does not fit your network, and does not ask the router for another. Its pages can then be opened only from a computer that has an address of the same range.
 
 ---
 

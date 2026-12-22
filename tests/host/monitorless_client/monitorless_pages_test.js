@@ -152,7 +152,14 @@ class FakeElement {
     walk(this);
     return found;
   }
-  querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+  // An element that the page wrote as markup is no child here: one that the markup names by its class
+  // is given as a stand-in, which takes the listener that the page puts on it.
+  querySelector(sel) {
+    const found = this.querySelectorAll(sel)[0];
+    if (found) return found;
+    const inMarkup = /^\.[\w-]+$/.test(sel) && new RegExp('class="[^"]*\\b' + sel.slice(1) + '\\b').test(this.html);
+    return inMarkup ? new FakeElement('button') : null;
+  }
   closest() { return null; }
   focus() {}
   blur() {}
@@ -395,6 +402,45 @@ function testConsole() {
   checkEq('console: no error', page.errors.join(' | '), '');
 }
 
+// Which clients the console lists as new. One straight from the factory reports the firmware's own
+// names ("Opta Tank Site", "Primary Tank"); the server puts the configured site in their place as
+// soon as a configuration is saved. A sensor's name says nothing: "Tank A" is a name people give.
+function testNewSites() {
+  const one = (uid, site, name, more) => ({ c: uid, s: site, a: false, u: NOW - 600, n: name, k: 1, l: 0, ot: 'tank',
+    mu: 'inches', fv: '2.3.1', tc: 1, ts: [{ n: name, k: 1, l: 0, a: false, at: '', u: NOW - 600, ot: 'tank', mu: 'inches' }],
+    ...more });
+  const page = loadPage('CLIENT_CONSOLE_HTML', NOW, '');
+  page.ev('applyServerData')({
+    srv: { n: 'Test server' }, si: 'dev:server',
+    cs: [
+      one('dev:factory', 'Opta Tank Site', 'Primary Tank'),
+      one('dev:nameless', '', 'Tank'),
+      one('dev:tankA', 'East Lease', 'Tank A'),
+      one('dev:noname', 'West Lease', ''),
+      one('dev:two', 'North Lease', 'Water', { a: true, at: 'high', l: 50, ts: [
+        { n: 'Water', k: 1, l: 50, a: false, at: '', u: NOW - 600, ot: 'tank', mu: 'inches' },
+        { n: 'Oil', k: 2, l: 120, a: true, at: 'high', u: NOW - 900, ot: 'tank', mu: 'inches' }] }),
+      one('dev:float', 'South Lease', 'Sump', { l: 1, mu: undefined, ts: [
+        { n: 'Sump', k: 1, l: 1, a: true, at: 'triggered', u: NOW - 600, ot: 'tank', st: 'digital' }], a: true, at: 'triggered' }),
+    ],
+  });
+  const fresh = withClass(page.byId('newSitesContainer'), 'site-card').map(c => c.innerHTML).join('');
+  const active = withClass(page.byId('telemetryContainer'), 'site-card').map(c =>
+    withClass(c, 'site-header').concat(withClass(c, 'site-tank')).map(e => e.innerHTML).join('')).join('');
+  ['dev:factory', 'dev:nameless'].forEach(uid => checkHas('console: ' + uid + ' is a new site', fresh, uid));
+  ['dev:tankA', 'dev:noname', 'dev:two', 'dev:float'].forEach(uid => checkHasNot('console: ' + uid + ' is none', fresh, uid));
+  checkHasNot('console: a new site is no active one', active, 'Opta Tank Site');
+  ['East Lease', 'West Lease', 'North Lease', 'South Lease'].forEach(site =>
+    checkHas('console: ' + site + ' is active', active, site));
+  // The card shows the sensor that reported last, and names the one that is in alarm.
+  checkHas('console: the alarm of another sensor is named', active, 'ALARM: high (Oil)');
+  checkHas('console: the only sensor needs no name', active, 'ALARM: triggered<');
+  checkHas('console: a float switch is on or off', active, 'ON <small');
+  page.ev('updateClientDetails')('dev:two');
+  checkHas('console: a reading and its unit', page.byId('clientDetails').innerHTML, 'at 50.0 in');
+  checkEq('console, new sites: no error', page.errors.join(' | '), '');
+}
+
 // ---------------------------------------------------------------------------
 // Site page
 // ---------------------------------------------------------------------------
@@ -456,7 +502,7 @@ async function testSitePage() {
 }
 
 (async () => {
-  for (const test of [testDashboard, testConsole, testSitePage]) {
+  for (const test of [testDashboard, testConsole, testNewSites, testSitePage]) {
     try {
       await test();
     } catch (err) {

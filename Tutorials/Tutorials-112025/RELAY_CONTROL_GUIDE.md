@@ -61,7 +61,7 @@ Open the Client's configuration (**Client Console → Configure**) and press **+
 
 | Field | Meaning |
 |-------|---------|
-| **Target Client UID** | The Client that has the relays, `dev:...`. The field suggests the Clients that the Server knows. **It must be filled in**, also for the sensor's own Client: with an empty field the page drops the whole relay section |
+| **Target Client UID** | The Client that has the relays, `dev:...`. The field suggests the Clients that the Server knows. **It must be filled in**, also for the sensor's own Client: without it the page does not save (up to v2.3.1 it saves the rest and drops the relay section without a word) |
 | **Trigger On** | **Any Alarm**, **High Alarm Only** or **Low Alarm Only**. A float switch's alarm counts as neither high nor low: choose **Any Alarm** for it |
 | **Relay Mode** | When the relay goes off again, see below |
 | **Relay Outputs** | R1 to R4 of the target Client |
@@ -201,7 +201,7 @@ Write down which relay of which Client switches what, and put a label on the enc
 | What you see | What to check |
 |--------------|---------------|
 | The log of the target Client says `Relay 1 (D0) set to ON`, no click | Firmware up to v2.3.1 does not switch the contacts, see [Known limitation](#known-limitation) |
-| Nothing in the Server's Transmission Log when the alarm comes | The relay section was not saved (is the **Target Client UID** filled in?), **Trigger On** does not match the alarm, or a relay of this sensor is still on |
+| Nothing in the Server's Transmission Log when the alarm comes | The relay section was not saved (up to v2.3.1 that happens when the **Target Client UID** is empty), **Trigger On** does not match the alarm, or a relay of this sensor is still on |
 | The Transmission Log shows the command, the target Client does nothing | Wait for its next look (10 minutes, on solar up to 2 hours). Then check in Notehub that `command.qo` went through the route to that device's `relay.qi`, see [Notehub Routes](NOTEHUB_ROUTES_SETUP.md) |
 | `Relay command not for this device` in the log | The UID in the command is that of another device |
 | `Relay command rate-limited` | A second command came within 5 seconds. It is dropped |

@@ -25,7 +25,7 @@ For firmware v2.3.1 (December 2026).
 | Sensor | Calibration |
 |--------|-------------|
 | 4-20mA pressure sensor or ultrasonic sensor on a tank | Yes, on the **Calibration** page, as described here |
-| 4-20mA gas pressure sensor | The page takes readings for it, but the Client goes on using the uncalibrated pressure for its **alarms**. Set the range right instead (section 3) |
+| 4-20mA gas pressure sensor | Works, but in firmware up to v2.3.1 the Client goes on using the uncalibrated pressure for its **alarms**: set the range right instead (section 3) |
 | 0-10V sensor | No. Set the voltage range and the sensor range in the Client's configuration. In v2.3.1 these sensors read about 8% low, see [Known Limitations](../../README.md#-known-limitations) |
 | Float switch | Nothing to calibrate. Measure the height at which it switches and write it into its name |
 
@@ -64,6 +64,8 @@ A calibration hides wrong settings instead of curing them. Open the Client's con
 
 > ⚠️ **Ultrasonic sensors, firmware up to v2.3.1:** the Server takes the range as inches, whatever unit you choose, so with a range in meters or feet the dashboard shows the tank nearly full all the time. Enter the range **in inches** (10m = 394in).
 
+> ⚠️ **Level probes marked in meters, feet, inches or centimeters of water, firmware up to v2.3.1:** the Client and the Server take the numbers as PSI, so a 0-10m probe reads 30% too low and a 0-15ft probe more than twice too high. Enter the range **in PSI**: 10m of water = 14.22 PSI, 10ft of water = 4.34 PSI.
+
 The fields are explained in the [Client Installation Guide, section 4](CLIENT_INSTALLATION_GUIDE.md#4-configure-it-from-the-dashboard).
 
 ---
@@ -86,8 +88,8 @@ The level must not change between the sensor's reading and your measurement. Pic
 
 1. **Measure the level** with a gauge line or a tape, twice. Take the average if the two agree within half an inch. Otherwise measure again.
 2. **Get a fresh reading.** On the dashboard press **Update** on the sensor's card, and wait until the card shows a new time: about 10 minutes for a Client on grid power, up to 2 hours for one on solar.
-3. **Then open the Calibration page** (**Client Console → Open Calibration**). The page pairs your level with the last milliamps that the Server had **when the page was opened**, and it does not say how old they are. If the page was open already, reload it.
-4. **Select Sensor**, and enter the **Verified Level** in feet and inches. For a sensor that is not a tank there is one box, in the sensor's unit. 0 is a valid level.
+3. **Then open the Calibration page** (**Client Console → Open Calibration**) and choose the sensor under **Select Sensor**. The line below it shows the current that your level will be paired with, and how old it is. The Server pairs your level with the last milliamps that it has when you submit. (Up to v2.3.1 the page does not show the current, and pairs the one it had when it was opened: reload it before step 4.)
+4. Enter the **Verified Level** in feet and inches. For a sensor that is not a tank there is one box, in the sensor's unit. 0 is a valid level.
 5. **Notes**: who measured, and how. Up to 99 characters.
 6. Press **Submit Calibration Reading**.
 
@@ -107,6 +109,7 @@ The table **Calibration Status** has a line per sensor:
 | Data Points | Readings in use. Hover for the range in mA |
 | R² Fit | How well the points lie on one line. With two points always 100%, so it says something from the third point on |
 | Learned Slope | Inches per mA (or the sensor's unit per mA) |
+| Drift from Original | How far the learned slope is from the one that the sensor's range and fluid give. **Drift Analysis**, at the end of the page, says it in full, with the specific gravity that the learned line fits |
 | Last Calibration | When the line was last calculated |
 
 A ⚠️ beside the sensor's name means that the line is weak. Hover over it: **Only 2 data points**, **Low R² fit (<95%)** or **Narrow sensor range (<4mA)**.
@@ -117,9 +120,9 @@ A ⚠️ beside the sensor's name means that the line is weak. Hover over it: **
 slope = range in PSI × 27.7 ÷ specific gravity ÷ 16
 ```
 
-For 0-5 PSI that is 8.65 inches per mA in water, 10.2 in diesel, 7.2 in brine. If yours is off by more than 10%, a measurement, the range or the fluid is wrong.
+For 0-5 PSI that is 8.65 inches per mA in water, 10.2 in diesel, 7.2 in brine. If yours is off by more than 10%, a measurement, the range or the fluid is wrong. (Up to v2.3.1 **Drift from Original** always shows `--`: work it out by hand.)
 
-Two things on the page do not work in v2.3.1: **Drift from Original** always shows `--`, and temperature compensation never starts, because the Server cannot fetch the weather it needs.
+Temperature compensation never starts, because the Server cannot fetch the weather it needs.
 
 ### When it takes effect
 
@@ -131,11 +134,11 @@ Readings that are already in the history stay as they were calculated.
 
 ## 6. Correct a Mistake
 
-A single reading cannot be deleted. **Reset** in the table deletes **all** readings of that sensor, and you start again.
+A single reading cannot be deleted. **Reset** in the table deletes **all** readings of that sensor, and you start again. The Client gets its configuration once more, without the old line. If the message is red, the old line is still in use: press **Reset** again after a minute. Do the same when the Transmission Log says that the Client refused this configuration or never got it.
 
 > ℹ️ In firmware up to v2.3.1 the Client is not told of a reset: it goes on using the old line for its alarms. After a **Reset**, open the Client's configuration and press **Save Configuration to Device**. That takes the old line out of the Client.
 
-A reading taken outside 4 to 20mA is listed, marked **(out of range)**, and not used.
+A reading taken outside 3.6 to 21mA (up to v2.3.1: outside 4 to 20mA) is listed, marked **(out of range)**, and not used.
 
 ---
 
@@ -154,7 +157,7 @@ If the difference has the same size at every level, the offset moved: the sensor
 
 ### What is kept, and where
 
-The Server keeps the readings and the lines on its own flash, for up to 20 sensors, and uses the first 100 readings of each. Both files are part of the [FTP backup](BACKUP_RECOVERY_GUIDE.md). The page has no export. Keep the worksheet below for your records.
+The Server keeps the readings and the lines on its own flash, for up to 20 sensors, and uses the first 100 readings of each. When all 20 places are taken, the page says so. **Reset** a sensor that you no longer need, such as one of a removed Client, and its place is free. (Up to v2.3.1 the page says "saved" for the readings of a 21st sensor, never uses them, and frees no place.) Both files are part of the [FTP backup](BACKUP_RECOVERY_GUIDE.md). The page has no export. Keep the worksheet below for your records.
 
 ---
 
@@ -167,9 +170,10 @@ The Server keeps the readings and the lines on its own flash, for up to 20 senso
 | Good at the measured points, bad in between | The sensor is not linear, or one reading was taken while the level moved. Reset and measure again with the tank at rest |
 | **(out of range)** in the log | The Server had no valid mA for the sensor. Look at its card: a fault such as an open loop is shown there |
 | R² under 95% | One reading does not fit. Compare the entries in the log with your notes |
-| Calibrated, but the Client alarms at another level | It has not fetched its new configuration yet, or it is a gas sensor (section 1), or the sensor was reset (section 6) |
+| Calibrated, but the Client alarms at another level | It has not fetched its new configuration yet. In firmware up to v2.3.1 also: it is a gas sensor (section 1), or the sensor was reset (section 6) |
 | "Unknown client/sensor" | The sensor has not reported yet, or the Client was removed |
-| "The stored calibrations could not be read just now" | The Server could not read its flash. Try again in a minute. Nothing was changed |
+| "The stored calibrations or client configurations could not be read just now" | The Server could not read its flash. Try again in a minute. Nothing was changed |
+| "Calibration entry saved, but ..." in red | The reading is in the log. Do not enter it again. The message says what is missing, and what brings it in |
 
 ---
 
