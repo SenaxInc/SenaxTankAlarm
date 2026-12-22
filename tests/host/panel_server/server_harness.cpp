@@ -13029,6 +13029,51 @@ static void testChargerInDailyReports() {
   CHECK_TEXT(chargerJson(), "");
 }
 
+// Notes that arrive after a newer one: whether an alarm is still told, and what the page has then.
+static void testChargerLateNotes() {
+  const uint32_t before = kDaySec - 1800;  // half an hour before the report of day 1
+  const char *const linkDown = "\"scOk\":0,\"scOkEver\":1";
+
+  // The warning was held up on its way, and the report that overtook it could not read how LOAD
+  // stands: nothing says otherwise, so it is told. The page goes by the report: LOAD not known.
+  freshServer();
+  chargerDay(1, "{\"lvd\":11.4,\"flt\":[0,0,0]}", linkDown);
+  chargerAlarm(before, "load_cut_near", ",\"lvd\":11.5", true, 1900);
+  CHECK_TEXT(newTexts(), kNearText);
+  CHECK_TEXT(chargerJson(), "{\"at\":1796457600,\"lvd\":11.4,\"flt\":\"\"}");
+  // The report says that LOAD is on, and nothing near: not told, and the page stays as it is.
+  freshServer();
+  chargerDay(1, "{\"ls\":1,\"lvd\":11.4,\"flt\":[0,0,0]}");
+  chargerAlarm(before, "load_cut_near", ",\"lvd\":11.5", true, 1900);
+  CHECK_TEXT(newTexts(), "");
+  CHECK_TEXT(chargerJson(), "{\"at\":1796457600,\"ls\":1,\"lvd\":11.4,\"flt\":\"\"}");
+
+  // A fault: the report has the faults of the time up to it. Told where that one is among them, or
+  // where the report could not read them; not told where the report says that there were none.
+  freshServer();
+  chargerDay(1, "{\"ls\":1,\"flt\":[0,1,0]}");
+  chargerAlarm(before, "charger_fault", ",\"flt\":[0,1,0]", true, 1900);
+  CHECK_TEXT(newTexts(), "Silas: the solar charger reports: short circuit on LOAD (battery 11.7V).\n");
+  freshServer();
+  chargerDay(1, "{\"ls\":1}");
+  chargerAlarm(before, "charger_fault", ",\"flt\":[0,1,0]", true, 1900);
+  CHECK_TEXT(newTexts(), "Silas: the solar charger reports: short circuit on LOAD (battery 11.7V).\n");
+  CHECK_TEXT(chargerJson(), "{\"at\":1796457600,\"ls\":1}");
+  freshServer();
+  chargerDay(1, "{\"ls\":1,\"flt\":[0,0,0]}");
+  chargerAlarm(before, "charger_fault", ",\"flt\":[0,1,0]", true, 1900);
+  CHECK_TEXT(newTexts(), "");
+  CHECK_TEXT(chargerJson(), "{\"at\":1796457600,\"ls\":1,\"flt\":\"\"}");
+
+  // The report comes after an alarm that is newer than it: LOAD, its cut-off and the alarm's fault
+  // stay the alarms', beside what only the report has.
+  freshServer();
+  chargerAlarm(kDaySec + 5, "load_cut", ",\"lvd\":11.5");
+  chargerAlarm(kDaySec + 6, "charger_fault", ",\"flt\":[0,1,0]");
+  chargerDay(1, "{\"ls\":1,\"cut\":1,\"lvd\":11.4,\"flt\":[0,2,0],\"th\":23}");
+  CHECK_TEXT(chargerJson(), "{\"at\":1796457606,\"ls\":3,\"cut\":2,\"lvd\":11.5,\"flt\":\"short circuit on LOAD, overload on LOAD\",\"al\":1,\"th\":23}");
+}
+
 // The totals are in flash, so the report after a restart of the server has its day's amp hours. The
 // rest of the record comes back with that report.
 static void testChargerTotalsOverARestart() {
@@ -13186,6 +13231,7 @@ int main() {
   testChargerAlarmOwnLimit();
   testChargerAlarmsTwice();
   testChargerInDailyReports();
+  testChargerLateNotes();
   testChargerTotalsOverARestart();
   CHECK(gOpenFiles == 0);
   remove(hostPath(kDaysFile).c_str());

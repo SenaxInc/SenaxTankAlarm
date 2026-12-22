@@ -2624,6 +2624,12 @@ void loop() {
         Serial.println(chemMsg);
       }
 
+      // The charger's other registers, a few after each poll, and the alarms that come of them:
+      // LOAD about to be switched off, and the charger's own faults. Ahead of the other solar
+      // alarms: a note can hold the loop, and a client that runs from LOAD may have little time
+      // left to say that it is about to go.
+      noteChargerPoll();
+
       // A poll was attempted - check alerts using the refreshed communication state
       // (suppress alarm sending in CRITICAL to save power).
       SolarAlertType alert = gSolarManager.checkAlerts();
@@ -2639,10 +2645,6 @@ void loop() {
       } else if (alert == SOLAR_ALERT_NONE) {
         gLastSolarAlert = SOLAR_ALERT_NONE;  // Clear last alert state
       }
-
-      // The charger's other registers, a few after each poll, and the alarms that come of them:
-      // LOAD about to be switched off, and the charger's own faults.
-      noteChargerPoll();
 
       // The panel's watch times every try at a poll, takes every poll that succeeded, and
       // sends its own alarm.
@@ -5713,6 +5715,14 @@ static void applyConfigUpdate(const JsonDocument &doc) {
     sanitizeSolarConfig(gConfig.solarCharger);
 
     if (gConfig.solarCharger.enabled && (!prevEnabled || transportChanged)) {
+      // The charger may be another one, or nobody read it for a while: what its watch knows of LOAD
+      // and of the faults, and which of them it told, is not of this one now. (A new time-out alone
+      // changes nothing about who answers.)
+      if (!prevEnabled || prevSlave != gConfig.solarCharger.modbusSlaveId ||
+          prevBaud != gConfig.solarCharger.modbusBaudRate) {
+        gChargerWatch = charger::Watch();
+        gChargerRounds = charger::Rounds();
+      }
       // (Re)initialize transport with the new config.
       gSolarManager.end();
       // The polls start over, on a line that may be another one: for the solar panel's watch
@@ -8138,7 +8148,10 @@ static bool sendChargerAlarm(charger::Event event) {
   note["c"] = gDeviceUID;
   note["s"] = gConfig.siteName;
   note["y"] = "solar";
-  note["t"] = noteEpochMinute(currentEpoch());
+  // To the second, unlike the other notes' (noteEpochMinute()): LOAD can go off and come on again
+  // within a minute, and the server goes by these times where the notes arrive in another order.
+  // An integer all the same, 0 while the clock is not set.
+  note["t"] = (uint32_t)currentEpoch();
   charger::writeAlert(event, gChargerWatch, note);
   note["bv"] = roundTo(gSolarManager.getData().batteryVoltage, 2);
   if (event == charger::EVENT_FAULT ? gConfig.solarCharger.alertOnFault : gConfig.solarCharger.alertOnLowBattery) {

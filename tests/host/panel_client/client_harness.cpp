@@ -211,6 +211,19 @@ struct SolarManagerStub {
   }
 };
 static SolarManagerStub gSolarManager;
+// The watch of the charger's other registers and the rounds in which they are read
+// (TankAlarm_ChargerWatch.h; tests/host/charger_watch runs them): here only whether a config
+// update left them as they were, or made new ones (testChargerWatchStartsOver()).
+namespace charger {
+struct Watch {
+  int polls = 0;
+};
+struct Rounds {
+  int polls = 0;
+};
+}  // namespace charger
+static charger::Watch gChargerWatch;
+static charger::Rounds gChargerRounds;
 struct ClientConfig {
   char siteName[32];
   bool solarPowered;
@@ -4372,6 +4385,56 @@ static unsigned long hibernateDayWithBursts() {
   return ms;
 }
 
+// The watch of the charger's other registers starts over with a config update by which the charger
+// may be another one, or after which it is read again for the first time in a while: what it knew,
+// and which alarms it had sent, was of the other one, or of then. Else it goes on, also where the
+// reader itself is started again.
+static void testChargerWatchStartsOver() {
+  struct Case {
+    const char *update;
+    const char *reader;  // what the reader did: e it was stopped, b it was begun
+    bool over;
+  };
+  static const Case CASES[] = {
+      {"{\"solarCharger\":{\"slaveId\":2}}", "eb", true},
+      {"{\"solarCharger\":{\"baudRate\":19200}}", "eb", true},
+      {"{\"solarCharger\":{\"baudRate\":19200,\"timeoutMs\":2000}}", "eb", true},
+      {"{\"solarCharger\":{\"timeoutMs\":2000}}", "eb", false},
+      {"{\"solarCharger\":{\"slaveId\":0,\"baudRate\":1200}}", "eb", false},  // neither is allowed: 1 and 9600 are taken
+      {"{\"solarCharger\":{\"slaveId\":1,\"baudRate\":9600,\"timeoutMs\":1000}}", "", false},
+      {"{\"solarCharger\":{\"pollIntervalSec\":30}}", "", false},
+      {"{\"solarCharger\":{\"batteryLowV\":11.9,\"alertOnFault\":false}}", "", false},
+      {"{\"solarCharger\":{\"enabled\":true}}", "", false},
+      {"{\"site\":\"Silas\"}", "", false},
+  };
+  for (const Case &c : CASES) {
+    start();
+    gChargerWatch.polls = gChargerRounds.polls = 7;
+    configUpdate(c.update);
+    CHECK_TEXT(gDfuOrder, c.reader);
+    CHECK_NUM(gChargerWatch.polls, c.over ? 0 : 7);
+    CHECK_NUM(gChargerRounds.polls, c.over ? 0 : 7);
+  }
+  // Switched off and, some time later, on again with the same settings.
+  start();
+  gChargerWatch.polls = gChargerRounds.polls = 7;
+  configUpdate("{\"solarCharger\":{\"enabled\":false}}");
+  configUpdate("{\"solarCharger\":{\"enabled\":true}}");
+  CHECK_TEXT(gDfuOrder, "eeb");
+  CHECK_NUM(gChargerWatch.polls, 0);
+  CHECK_NUM(gChargerRounds.polls, 0);
+  // A firmware update that fails starts the reader again, at the same charger minutes later.
+  start();
+  wipeFlash();
+  gChargerWatch.polls = gChargerRounds.polls = 7;
+  updateReady();
+  gDfuResult = false;
+  enableDfuMode();
+  CHECK(gSolarManager.isEnabled() && gSolarManager.begins == 1);
+  CHECK_NUM(gChargerWatch.polls, 7);
+  CHECK_NUM(gChargerRounds.polls, 7);
+}
+
 // The first alarm cannot be told for a day, for lack of memory, and its repeat falls due. What
 // is owed stays the alarm: a repeat is left out in CRITICAL_HIBERNATE, and the alarm must not
 // be left out with it, as the only word there is of it. It then tells of the time of both.
@@ -7880,6 +7943,7 @@ int main() {
   testSaveFails();
   testNoteWithoutMemory();
   testReaderStops();
+  testChargerWatchStartsOver();
   testFirstAlarmNeverSent();
   testAlarmToldLate();
   testLateReturnTellsItsOwnReadings();

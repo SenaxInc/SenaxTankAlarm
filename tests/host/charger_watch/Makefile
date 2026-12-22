@@ -40,7 +40,7 @@ OPTIMIZE := -O2 -Werror
 
 # What is lifted out of the client sketch. When one of these is renamed, split or moved, the
 # lifting stops the build and names it: this list then follows the sketch.
-LIFT_FUNCTIONS := noteEpochMinute noteChargerPoll sendChargerAlarm
+LIFT_FUNCTIONS := noteChargerPoll sendChargerAlarm
 
 LIFT   := $(SUITE_DIR)/../tools/lift_from_sketch.py
 LIFTED := $(BUILD_DIR)/charger_client_lifted.inc

@@ -142,7 +142,8 @@ checkEq('(b) null', badge({ uid: 'dev:1', chg: null }), '');
 // ---------------------------------------------------------------------------
 
 checkBadge('(c) on', { at: AT, ls: 1, lvd: 11.5, flt: '' }, 'Charger OK', OK, ON + ' The cut-off is at 11.5 V.' + NO_FAULT);
-checkBadge('(c) on, no more than that', { at: AT, ls: 1 }, 'Charger OK', OK, ON + NOT_READ);
+// Whether it is well is not known without its faults.
+checkBadge('(c) on, no more than that', { at: AT, ls: 1 }, 'Charger: LOAD on', OK, ON + NOT_READ);
 checkBadge('(c) near the cut-off, on', { at: AT, ls: 1, cut: 1, lvd: 11.5 }, 'Charger: near LOAD cut-off', WARN,
            NEAR + ' The cut-off is at 11.5 V.' + NOT_READ);
 checkBadge('(c) near the cut-off, the charger\'s own warning', { at: AT, ls: 2, cut: 1, lvd: 11.12, flt: '' },

@@ -59,7 +59,8 @@ The site's use is what the charger's LOAD output gave on a typical day of the la
 
 | Badge | What it says |
 |---|---|
-| **Charger OK** | LOAD is on. The details can still name something that raises no alarm, such as a charger that was hot |
+| **Charger OK** | LOAD is on, and the charger reports no fault. The details can still name something that raises no alarm, such as a charger that was hot |
+| **Charger: LOAD on** | LOAD is on. Whether the charger has a fault was not read |
 | **Charger: near LOAD cut-off** | The battery is close to the voltage at which LOAD is switched off |
 | **Charger: LOAD off, low battery** | LOAD was switched off at that voltage |
 | **Charger: LOAD off** | LOAD is off after a fault or by a command |
@@ -67,7 +68,9 @@ The site's use is what the charger's LOAD output gave on a typical day of the la
 | **Charger: LOAD not known** | The last report did not say whether LOAD is on |
 | **Charger: no recent report** | Nothing was heard of the charger for two days. The details give what the badge said before |
 
-**A text and an email** for each alarm that asks for one, in words. An alarm that says the same as the last text did gets none within 12 hours of it, as a Client that restarted finds the same again. Nor does one that comes late, after a newer note that says otherwise.
+**A text and an email** for each alarm that asks for one, in words. An alarm that says the same as the last text did gets none within 12 hours of it, as a Client that restarted finds the same again. Nor does one that comes late, after a newer note that says otherwise: one of LOAD after a note that has LOAD in another state, one of a fault after a daily report that has none of its faults. A daily report that could not read the one or the other says nothing of it.
+
+Notes can arrive in another order than they were made. The Server goes by their times: LOAD's state, the voltage at which it is switched off, and the faults are each those of the newest note that has them.
 
 The Server keeps all this in memory: after it restarts, a Client's badge is back with that Client's next alarm or daily report. Only the two counters of amp hours of the last report are saved, in `client_metadata.json`, so that a restart costs no day's figure. No amp hours are given where a counter went back (it was cleared, or the controller was replaced) or moved by more than 20A on average, and none for two reports less than an hour or more than 90 days apart.
 

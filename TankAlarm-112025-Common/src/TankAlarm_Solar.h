@@ -331,7 +331,7 @@ struct SolarConfig {
 // noise immunity. Total Modbus attempts per poll = SOLAR_REALTIME_MAX_ATTEMPTS (1 initial +
 // retries). Worst-case added blocking on a dead bus is roughly (attempts-1) * (2 * timeout)
 // because each attempt may try both function codes; the watchdog is kicked before each attempt.
-// The setpoint and status/fault/daily blocks are intentionally NOT retried. Note the interaction
+// The setpoint block is intentionally NOT retried. Note the interaction
 // with SOLAR_COMM_FAILURE_THRESHOLD: up to (attempts * threshold) low-level reads can occur
 // before a comm failure is declared, which is the intended trade for transient-noise tolerance.
 #ifndef SOLAR_REALTIME_MAX_ATTEMPTS
@@ -339,6 +339,14 @@ struct SolarConfig {
 #endif
 #ifndef SOLAR_RETRY_DELAY_MS
 #define SOLAR_RETRY_DELAY_MS            100
+#endif
+
+// How long after a request that got no answer the next poll, or a start of the reader, waits: the
+// reply may still come, and would answer the next request (SolarManager::lastPollClean()). How late
+// one can be is in no specification; this is the shortest poll interval, and above the longest
+// time-out that the settings allow.
+#ifndef SOLAR_LATE_REPLY_MS
+#define SOLAR_LATE_REPLY_MS             5000UL
 #endif
 
 // ============================================================================
@@ -359,7 +367,8 @@ public:
   const SolarConfig& getConfig() const { return _config; }
   
   // Polling (call periodically from main loop)
-  // Returns true when a poll attempt was performed, regardless of read success.
+  // Returns true when a poll attempt was performed, regardless of read success. A poll that is due
+  // waits until SOLAR_LATE_REPLY_MS have passed since the last request without an answer.
   bool poll(unsigned long nowMillis);
   
   // Data access
@@ -395,7 +404,7 @@ public:
   // Modbus reply does not say which register it is of: one that comes after its request was given
   // up answers the next request of its kind, and every read after it is off by one. So registers
   // are read beside the poll's (readExtra()) only after such a poll, and no more once one of them
-  // got no answer.
+  // got no answer; and the next poll waits (SOLAR_LATE_REPLY_MS).
   bool lastPollClean() const;
 
   // Reads one register beside the poll's own, by the function code that the polls found. It

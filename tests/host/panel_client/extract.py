@@ -520,6 +520,9 @@ block = s[block_at:body_end(block_at)]
 once(code_of(block), '      gSolarManager.end();\n      gPanelWatch.pollsStopped();\n'
                      '      if (gSolarManager.begin(gConfig.solarCharger)) {\n', 'the config update: the restart')
 assert block.count('gSolarManager.end();') == 2 and block.count('gSolarManager.begin(') == 1, 'the config update\'s stops'
+# There too, and nowhere else, the charger's own watch starts over (testChargerWatchStartsOver()).
+for fresh in ['        gChargerWatch = charger::Watch();\n', '        gChargerRounds = charger::Rounds();\n']:
+    assert block.count(fresh) == 1 and code.count(fresh.strip()) == 1, fresh
 # ... and where a config update sets the polls to another interval, without a stop of the reader.
 block_code = '\n'.join(line for line in block.split('\n') if not line.lstrip().startswith('//'))
 once(block_code, '      if (prevPoll != gConfig.solarCharger.pollIntervalSec) {\n        gSolarManager.forcePollSoon();\n'
@@ -545,7 +548,9 @@ assert solar_h.count('  bool isEnabled() const { return _config.enabled && _init
 assert solar.count('bool SolarManager::poll(unsigned long nowMillis) {\n  if (!_config.enabled || !_initialized) {\n    return false;') == 1, \
     'SolarManager::poll() and what it needs'
 # When the reader polls: at the first call that is an interval after the last poll's, from which
-# the next interval then counts. solarPollSpacingMs() in the sketch goes by this.
+# the next interval then counts. solarPollSpacingMs() in the sketch goes by this. (After a request
+# without an answer the reader lets up to SOLAR_LATE_REPLY_MS more go by, 5 seconds: nothing to the
+# watch, by which a poll stands for up to 15 minutes at the least.)
 assert solar.count('  unsigned long intervalMs = (unsigned long)_config.pollIntervalSec * 1000UL;\n'
                    '  if (nowMillis - _lastPollMillis < intervalMs) {\n') == 1, 'SolarManager::poll() and its interval'
 assert solar.count('  _lastPollMillis = nowMillis;\n  readRegisters();\n') == 1, 'SolarManager::poll() and its time'

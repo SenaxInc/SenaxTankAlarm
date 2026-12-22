@@ -100,9 +100,13 @@ inline bool keepKnown(Words *w) {
 // What the bits say, in the order in which a text names them, with commas. The same trouble can
 // show in more than one word. `alert`: it raises an alarm; the others are for the daily report
 // only. Left out as no trouble: no remote temperature sensor, and the two limits on the current.
-// Left out for now: the alarm of the controller's 12 V supply, bit 16. Which word has the alarms'
-// bits 16 and up is not confirmed yet, and in the other one "no remote sensor", bit 0, would read
-// as that alarm, at every site without a sensor.
+//
+// Which of the alarms' two registers holds bits 16 and up is not confirmed yet. Were it the other
+// one, bits 0 and 1 would read as 16 and 17 and the other way round, and any other bit would be out
+// of place and take the whole word with it (keepKnown()). So nothing here goes by those four. That
+// leaves out the alarm of the controller's 12 V supply, 16, as which "no remote sensor", 0, would
+// read at every site without one; and the shorted remote sensor, 1, as which the limit at a high
+// panel voltage, 17, would: the faults of the charging side tell of that one too.
 struct Condition {
   uint16_t array, load;
   uint32_t alarms;
@@ -123,8 +127,8 @@ static const Condition CONDITIONS[] = {
     {SS_ARRAY_FAULT_SOFTWARE, SS_LOAD_FAULT_SOFTWARE, 0, true, "charger software fault"},
     {SS_ARRAY_FAULT_LOCAL_TEMP, 0, SS_ALARM_THS_OPEN | SS_ALARM_THS_SHORTED, true,
      "charger temperature sensor failed"},
-    {SS_ARRAY_FAULT_RTS_SHORTED | SS_ARRAY_FAULT_RTS_DISCONNECTED, 0,
-     SS_ALARM_RTS_SHORTED | SS_ALARM_RTS_DISCONNECTED, true, "battery temperature sensor lost"},
+    {SS_ARRAY_FAULT_RTS_SHORTED | SS_ARRAY_FAULT_RTS_DISCONNECTED, 0, SS_ALARM_RTS_DISCONNECTED, true,
+     "battery temperature sensor lost"},
     {0, 0, SS_ALARM_RTS_MISWIRE, true, "battery temperature sensor miswired"},
     {0, 0, SS_ALARM_HOT, false, "charger hot"},
     {SS_ARRAY_FAULT_EEPROM_EDIT, SS_LOAD_FAULT_EEPROM_EDIT, 0, false, "restart due for new settings"},
@@ -329,6 +333,11 @@ static const float LITHIUM_CUTOFF_V = 12.4f;
 static const uint8_t NEAR_POLLS = 2;
 // Long enough that a pump which starts and stops does not end and begin the warning each time.
 static const uint32_t CLEAR_SEC = 1800UL;
+// Up to so many polls together that did not bring LOAD's state change nothing about "in a row" and
+// "kept"; after more both start over, as nobody saw what the battery did meanwhile. Not at each one:
+// on a line that loses one poll in five, half an hour without a lost one comes once in days, and the
+// warning would stay for that long.
+static const uint8_t GAP_POLLS = 3;
 
 // A figure counts as the charger's present one for this many polls: twice around the groups.
 static const uint8_t FRESH_POLLS = 2 * Rounds::GROUPS;
@@ -370,6 +379,11 @@ class Watch {
       }
     }
     if (r.hasState) {
+      const uint8_t unseenPolls = (uint8_t)(FRESH_POLLS - 1 - _s.stateFresh);  // since the last one that had it
+      if (unseenPolls > GAP_POLLS) {
+        _s.nearPolls = 0;
+        _s.clearing = false;
+      }
       _s.state = r.state;
       _s.stateFresh = FRESH_POLLS;
       noteState(batteryVolts, nowMs);
@@ -438,7 +452,9 @@ class Watch {
     JsonObject out = solar["chg"].to<JsonObject>();
     if (linkUp && stateKnown()) {
       out["ls"] = _s.state;
-      if (_s.cut != CUT_NONE) {
+      // Not while LOAD is off for another reason, or starts up: the cut-off has no say in that,
+      // and `cut` is of before it (it stays for EVENT_ON and EVENT_CLEAR).
+      if (_s.cut != CUT_NONE && _s.state >= LOAD_STATE_ON && _s.state <= LOAD_STATE_LVD) {
         out["cut"] = _s.cut;
       }
     }
@@ -727,16 +743,23 @@ static const uint32_t TOTALS_APART_MIN_SEC = 3600UL;
 static const uint32_t TOTALS_APART_MAX_SEC = 90UL * 86400UL;
 static const uint32_t TENTHS_PER_HOUR_MAX = 200UL;
 
-// In RAM. All zero: nothing was heard of a charger. The times are UTC seconds, of the notes.
+// In RAM. All zero: nothing was heard of a charger. The times are UTC seconds, of the notes, which
+// need not arrive in their order: each part is of the newest note that has it.
 struct Record {
-  uint32_t cutAt;      // of what is known of LOAD
-  uint32_t faultsAt;   // of what is known of the faults
-  uint32_t dayAt;      // of the last daily report with a "chg"
-  float cutoffVolts;   // 0: not known
+  // How LOAD stands
+  uint32_t cutAt;      // the time of the note that says it
   uint8_t cut;         // Cut
-  uint8_t state;       // SolarLoadState + 1; 0: not known
-  bool faultsKnown;    // the charger's words of them were read, or an alarm told of one
-  Words faults;        // since the daily report before the last one, and by an alarm since then
+  uint8_t state;       // SolarLoadState + 1; 0: no note has said it
+  // Its cut-off
+  uint32_t cutoffAt;
+  float cutoffVolts;   // 0: not known
+  // The faults: those of the last daily report, which has the ones since the report before it, and
+  // those that alarms told of since then
+  uint32_t dayAt;      // of the last daily report with a "chg"
+  bool dayFaultsRead;  // that one has them
+  Words dayFaults;
+  uint32_t alarmAt;    // of the last alarm of a fault
+  Words alarmFaults;
   // The last daily report's
   bool sweepRead, ambientRead, heatsinkRead, remoteRead;
   int8_t ambientMin, ambientMax, heatsinkMax, remoteMin, remoteMax;
@@ -751,34 +774,45 @@ struct Record {
 
 inline Cut cutOf(Event event) { return event == EVENT_CUT ? CUT_OFF : event == EVENT_NEAR ? CUT_NEAR : CUT_NONE; }
 
-// An alarm of time `at`, into the record. An older one than what is known already changes nothing.
+// What a note of time `at` says of LOAD, into the record, unless a newer one has said it.
+inline void noteLoad(uint8_t state, uint8_t cut, uint32_t at, Record *r) {
+  if (at >= r->cutAt) {
+    r->cutAt = at;
+    r->state = (uint8_t)(1 + state);
+    r->cut = cut;
+  }
+}
+// And of its cut-off (0: nothing).
+inline void noteCutoff(float cutoffVolts, uint32_t at, Record *r) {
+  if (cutoffVolts > 0.0f && at >= r->cutoffAt) {
+    r->cutoffAt = at;
+    r->cutoffVolts = cutoffVolts;
+  }
+}
+
+// An alarm of time `at`, into the record. One of a fault from before the last daily report is not
+// new: that report has the faults up to it.
 inline void noteAlert(const Alert &a, uint32_t at, Record *r) {
-  if (a.event == EVENT_FAULT) {
-    if (at >= r->dayAt) {
-      r->faults = joined(r->faults, a.faults);
-      r->faultsKnown = true;
-      r->faultsAt = at > r->faultsAt ? at : r->faultsAt;
-    }
-    return;
-  }
-  if (at < r->cutAt) {
-    return;
-  }
-  r->cutAt = at;
-  r->cut = cutOf(a.event);
-  r->state = (uint8_t)(1 + (a.event == EVENT_CUT ? LOAD_STATE_LVD : LOAD_STATE_ON));
-  if (a.cutoffVolts > 0.0f) {
-    r->cutoffVolts = a.cutoffVolts;
+  if (a.event != EVENT_FAULT) {
+    noteLoad(a.event == EVENT_CUT ? LOAD_STATE_LVD : LOAD_STATE_ON, cutOf(a.event), at, r);
+    noteCutoff(a.cutoffVolts, at, r);
+  } else if (at >= r->dayAt) {
+    r->alarmFaults = joined(r->alarmFaults, a.faults);
+    r->alarmAt = at > r->alarmAt ? at : r->alarmAt;
   }
 }
 
 // Whether an alarm that asks for a text and an email gets them, at `now`; after noteAlert(). One
-// that came late, after a newer note said otherwise, does not: it would say the opposite of the
-// site page. Nor does one that says what the last text said a short time ago (REPEAT_SEC). The
-// client's other alarms have no part in it.
+// that came late does not where a newer note says otherwise: it would say the opposite of the site
+// page. (A daily report that could not read what the alarm is about says nothing of it.) Nor does
+// one that says what the last text said a short time ago (REPEAT_SEC). The client's other alarms
+// have no part in it.
 inline bool wantsText(const Alert &a, uint32_t at, uint32_t now, Record *r) {
   if (a.event == EVENT_FAULT) {
     const uint32_t set = conditionsOf(a.faults, true);
+    if (at < r->dayAt && r->dayFaultsRead && (set & conditionsOf(r->dayFaults, true)) == 0) {
+      return false;
+    }
     const bool recent = r->faultTextAt != 0 && (uint32_t)(now - r->faultTextAt) < REPEAT_SEC;
     if (recent && (set & ~r->faultTextSet) == 0) {
       return false;
@@ -806,28 +840,25 @@ inline bool readRange(JsonVariantConst in, int8_t *least, int8_t *most) {
   return plausibleCelsius(*least) && plausibleCelsius(*most) && *least <= *most;
 }
 
-// A daily report's "chg", of time `at`, into the record: false for a report that is not newer than
-// the last one that was taken.
+// A daily report's "chg", of time `at`, into the record. False for a report that is not newer than
+// the last one: of that, only LOAD's state and its cut-off are taken, where no newer note had them.
 inline bool noteDay(JsonObjectConst chg, uint32_t at, Record *r) {
-  if (chg.isNull() || at <= r->dayAt) {
+  if (chg.isNull()) {
+    return false;
+  }
+  const uint8_t state = chg["ls"] | (uint8_t)0xFF, cut = chg["cut"] | (uint8_t)CUT_NONE;
+  if (state <= LOAD_STATE_DISCONNECT) {
+    noteLoad(state, cut <= CUT_OFF ? cut : (uint8_t)CUT_NONE, at, r);
+  }
+  noteCutoff(readVolts(chg["lvd"]), at, r);
+  if (at <= r->dayAt) {
     return false;
   }
   r->dayAt = at;
-  if (at >= r->cutAt) {
-    // A report without LOAD's state could not read it, and what was known before is of another time.
-    const uint8_t state = chg["ls"] | (uint8_t)0xFF, cut = chg["cut"] | (uint8_t)CUT_NONE;
-    r->cutAt = at;
-    r->state = state <= LOAD_STATE_DISCONNECT ? (uint8_t)(1 + state) : (uint8_t)0;
-    r->cut = r->state != 0 && cut <= CUT_OFF ? cut : (uint8_t)CUT_NONE;
-  }
-  const float cutoff = readVolts(chg["lvd"]);
-  if (cutoff > 0.0f) {
-    r->cutoffVolts = cutoff;
-  }
-  if (at >= r->faultsAt) {
-    r->faultsAt = at;
-    r->faults = words(0, 0, 0);
-    r->faultsKnown = readWords(chg["flt"], &r->faults);
+  r->dayFaults = words(0, 0, 0);
+  r->dayFaultsRead = readWords(chg["flt"], &r->dayFaults);
+  if (at >= r->alarmAt) {
+    r->alarmFaults = words(0, 0, 0);
   }
   r->sweepWatts = chg["pm"] | -1.0f;
   r->sweepVmp = chg["vmp"] | 0.0f;
@@ -868,13 +899,16 @@ inline void noteTotals(JsonObjectConst chg, uint32_t at, uint32_t *charge, uint3
 
 // For the site page: "chg" of the client's entry. Nothing where nothing was heard of a charger.
 inline void writePage(const Record &r, JsonObject client) {
-  const uint32_t at = r.cutAt > r.faultsAt ? r.cutAt : r.faultsAt;  // a daily report sets both
+  uint32_t at = r.cutAt > r.alarmAt ? r.cutAt : r.alarmAt;
+  at = at > r.dayAt ? at : r.dayAt;
   if (at == 0) {
     return;
   }
   JsonObject out = client["chg"].to<JsonObject>();
   out["at"] = at;
-  if (r.state > 0) {
+  // Not known where the last daily report could not read it: what was said before that is of
+  // another time.
+  if (r.state > 0 && r.cutAt >= r.dayAt) {
     out["ls"] = r.state - 1;
     if (r.cut != CUT_NONE) {
       out["cut"] = r.cut;
@@ -884,11 +918,12 @@ inline void writePage(const Record &r, JsonObject client) {
     out["lvd"] = rounded(r.cutoffVolts, 100.0);
   }
   // The faults by name, "" where there are none; nothing where they were not read.
-  if (r.faultsKnown) {
+  if (r.dayFaultsRead || any(r.alarmFaults)) {
+    const Words faults = joined(r.dayFaults, r.alarmFaults);
     char named[200];
-    nameConditions(conditionsOf(r.faults, false), named, sizeof(named));
+    nameConditions(conditionsOf(faults, false), named, sizeof(named));
     out["flt"] = named;
-    if (conditionsOf(r.faults, true) != 0) {
+    if (conditionsOf(faults, true) != 0) {
       out["al"] = 1;
     }
   }

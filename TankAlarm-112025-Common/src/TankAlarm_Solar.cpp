@@ -36,6 +36,9 @@ static uint16_t sSolarLastResponseMs = 0;
 static bool     sSolarLastReadImplausible = false;
 // Whether a request of the poll got no answer (SolarManager::lastPollClean()).
 static bool     sSolarPollMissed = false;
+// The last request that got no answer, of a poll's or of readExtra()'s: see solarLineQuiet().
+static bool     sSolarUnanswered = false;
+static uint32_t sSolarUnansweredMs = 0;
 
 // R1 / R5 (v2.0.53): per-error-type buckets and the most recent classified tag. The tag is
 // set by classifyModbusErrorTag() inside captureSolarModbusError(); the buckets are
@@ -60,6 +63,11 @@ static char     sSolarLastErrorTag[8]  = {0};  // short tag: "to"|"crc"|"ida"|"i
 // verification on units where the addresses are correct.
 static uint8_t  sSetpointPlausibilityRejects = 0;
 #define SOLAR_SETPOINT_PROBE_MAX_REJECTS 3
+// After a probe that got no value (no answer, or a refusal) so many polls go without one. A
+// controller that never answers at these addresses would otherwise cost every poll the time-outs,
+// and leave none clean (lastPollClean()), so that its other registers would never be read.
+static uint8_t  sSetpointProbeRest = 0;
+#define SOLAR_SETPOINT_PROBE_REST_POLLS 10
 
 // Classify the last ModbusRTUClient.lastError() string into one of five short tags.
 // Uses substring match because the library returns prose like "Illegal data address"
@@ -111,6 +119,22 @@ static void drainRS485Rx() {
   }
 }
 
+// A request went without an answer, or with one that could not be read.
+static void noteSolarMiss() {
+  sSolarUnanswered = true;
+  sSolarUnansweredMs = (uint32_t)millis();
+}
+
+// Whether no reply can be under way any more. drainRS485Rx() clears away one that has come. One
+// that is still to come would answer the next request, whatever register that one asks for
+// (SolarManager::lastPollClean()): the charger is left alone for SOLAR_LATE_REPLY_MS after a miss.
+static bool solarLineQuiet() {
+  if (sSolarUnanswered && (uint32_t)((uint32_t)millis() - sSolarUnansweredMs) >= SOLAR_LATE_REPLY_MS) {
+    sSolarUnanswered = false;
+  }
+  return !sSolarUnanswered;
+}
+
 // Capture the reason for a low-level Modbus read failure (does NOT increment the failure
 // count -- that happens once per logical read in readRegistersWithFallback).
 static void captureSolarModbusError(uint16_t address, uint16_t elapsedMs) {
@@ -127,6 +151,7 @@ static void captureSolarModbusError(uint16_t address, uint16_t elapsedMs) {
   sSolarLastModbusError[i] = '\0';
   if (!solarErrorIsRefusal(sSolarLastModbusError)) {
     sSolarPollMissed = true;
+    noteSolarMiss();
   }
   // R1/R5: classify the error text into a short tag so the per-bucket counter
   // (incremented once per logical failure in readRegistersWithFallback) picks the
@@ -286,6 +311,13 @@ bool SolarManager::begin(const SolarConfig& config) {
   }
   
   setConfig(config);
+
+  // The reader may be started again right after a request that got no answer (new settings): the
+  // reply to that one must not answer the first request of this start (solarLineQuiet()).
+  while (!solarLineQuiet()) {
+    TANKALARM_WATCHDOG_KICK(Watchdog::get_instance());
+    delay(100);
+  }
   
   // Initialize Modbus RTU Client
   // Arduino Opta RS485 uses the built-in RS485 interface.
@@ -343,6 +375,7 @@ bool SolarManager::begin(const SolarConfig& config) {
   _data.communicationOk = false;
   _data.consecutiveErrors = 0;
   sSetpointPlausibilityRejects = 0;  // v2.1.5: re-arm the setpoint probe on re-init
+  sSetpointProbeRest = 0;
   
   // Probe both holding and input register models before first full poll.
   uint16_t startupProbe = 0;
@@ -391,6 +424,12 @@ bool SolarManager::poll(unsigned long nowMillis) {
   unsigned long intervalMs = (unsigned long)_config.pollIntervalSec * 1000UL;
   if (nowMillis - _lastPollMillis < intervalMs) {
     return false;  // Not due yet — use isCommunicationOk() to distinguish from failure
+  }
+
+  // Due, but the reply to the last request before this one may still come, and the poll would take
+  // it for the battery's voltage: at a short interval, or after readExtra() got no answer.
+  if (!solarLineQuiet()) {
+    return false;
   }
   
   _lastPollMillis = nowMillis;
@@ -506,9 +545,12 @@ bool SolarManager::readRegisters() {
   // controller's active battery service (Sealed/Gel/Flooded/Custom) and only
   // change at boot or DIP-switch change. Best-effort: failure does not mark the
   // overall poll as failed. v2.1.5: gives up after SOLAR_SETPOINT_PROBE_MAX_REJECTS
-  // consecutive plausibility rejections (see sSetpointPlausibilityRejects).
-  if (success && !nextData.setpointsValid &&
-      sSetpointPlausibilityRejects < SOLAR_SETPOINT_PROBE_MAX_REJECTS) {
+  // consecutive plausibility rejections (see sSetpointPlausibilityRejects), and rests for
+  // SOLAR_SETPOINT_PROBE_REST_POLLS polls where a request for one of them brought no value.
+  if (success && sSetpointProbeRest > 0) {
+    --sSetpointProbeRest;
+  } else if (success && !nextData.setpointsValid &&
+             sSetpointPlausibilityRejects < SOLAR_SETPOINT_PROBE_MAX_REJECTS) {
     // Read the three setpoints we actually use at their exact addresses, SKIPPING the
     // gap register 0x0034 (AH_DAILY) that sits between V_reg and V_float. A NACK on the
     // gap must not abort the (best-effort) setpoint read nor perturb the FC cache.
@@ -552,6 +594,8 @@ bool SolarManager::readRegisters() {
           Serial.println(F(")"));
         }
       }
+    } else {
+      sSetpointProbeRest = SOLAR_SETPOINT_PROBE_REST_POLLS;
     }
   }
 
@@ -687,12 +731,14 @@ SolarManager::ExtraRead SolarManager::readExtra(uint16_t address, uint16_t *word
   }
   TANKALARM_WATCHDOG_KICK(Watchdog::get_instance());
   drainRS485Rx();
-  if (!ModbusRTUClient.requestFrom(_config.modbusSlaveId, _cachedHoldingFC == 4 ? INPUT_REGISTERS : HOLDING_REGISTERS,
-                                   address, 1)) {
-    return solarErrorIsRefusal(ModbusRTUClient.lastError()) ? EXTRA_READ_REFUSED : EXTRA_READ_MISSED;
+  const bool answered = ModbusRTUClient.requestFrom(
+      _config.modbusSlaveId, _cachedHoldingFC == 4 ? INPUT_REGISTERS : HOLDING_REGISTERS, address, 1) != 0;
+  if (!answered && solarErrorIsRefusal(ModbusRTUClient.lastError())) {
+    return EXTRA_READ_REFUSED;
   }
-  const long value = ModbusRTUClient.read();
+  const long value = answered ? ModbusRTUClient.read() : -1;
   if (value < 0) {
+    noteSolarMiss();
     return EXTRA_READ_MISSED;
   }
   *word = (uint16_t)value;
