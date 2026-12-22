@@ -158,6 +158,7 @@ A Client up to v2.3.1 with several of these sensors names the reason of the one 
      - The reminders for this alarm are snoozed.
      - The limit is reached: two texts per sensor and hour, five minutes apart.
      - It was a sensor fault. Faults show on the dashboard only.
+     - Firmware up to v2.3.1: the Server read the alarm before its Notecard had the time, as can happen after a long power failure. Such an alarm got no message and no reminder.
    - *Yes:* it left the Server. Go on.
 3. **Notehub, Events:** open the `sms.qo` or `email.qo` and read its route log. Route #4 brings texts to Twilio, route #5 emails to SendGrid or your Google script. The Twilio console shows whether the text was delivered.
 

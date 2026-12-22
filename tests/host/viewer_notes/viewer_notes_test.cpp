@@ -12,7 +12,8 @@
 //   - The time of the daily report, which the server's Contacts page sends with its lists: both
 //     are saved, or neither is.
 //   - When the summary goes out, and the daily email, which goes by the same clock: also when that
-//     is set only after the server's start, and again soon when a summary could not be sent.
+//     is set only after the server's start, and again soon when a summary could not be sent. What
+//     the limit on alarm texts (checkSmsRateLimit()) goes by until then.
 //   - The network profile: one from the server is used at once, and once.
 //   - "Request Update": the server answers with a summary, one a minute at the most.
 //
@@ -1618,6 +1619,52 @@ static void testClockSetLate() {
   CHECK(server::gNextViewerSummaryEpoch == 0.0);
 }
 
+// An alarm that the server reads before its clock is set: the Notecard took it in while the server
+// had no power, and has lost the time since. The limit on texts asked for the clock and let none
+// through, neither the text nor the email. No reminder came later either: those are for alarms
+// that had a text.
+static void testAlarmBeforeTheClock() {
+  start();
+  server::SensorRecord rec = {};
+  const double came = now - 7200.0;
+  // As handleAlarm() asks, with the time that the note has from Notehub in the record
+  const auto alarmTold = [&rec](double time) {
+    rec.lastUpdateEpoch = time;
+    return server::checkSmsRateLimit(&rec, false);
+  };
+  const auto endTold = [&rec](double time) {
+    rec.lastUpdateEpoch = time;
+    return server::checkSmsRateLimit(&rec, true);
+  };
+
+  server::clockSet = false;
+  rec.smsAlertsInLastHour = 2;  // from the registry, which does not keep their times
+  CHECK(alarmTold(came));
+  CHECK(rec.lastSmsAlertEpoch == came);  // the reminders count from here
+  CHECK(!alarmTold(came + 299.0));       // five minutes apart, as ever
+  CHECK(alarmTold(came + 300.0));
+  CHECK(!alarmTold(came + 6900.0));      // and two at most, however long they waited
+  CHECK(endTold(came + 7000.0));         // the end of an alarm is always told
+  CHECK(rec.lastSmsAlertEpoch == came + 300.0);
+  server::SensorRecord other = {};
+  CHECK(!server::checkSmsRateLimit(&other, false));  // a note without a time
+  CHECK(!server::checkSmsRateLimit(&other, true));
+
+  // From then on the limit goes by the clock, whatever time a note has.
+  server::clockSet = true;
+  CHECK(alarmTold(came));
+  CHECK(rec.lastSmsAlertEpoch == now);
+  pass(299.0);
+  CHECK(!alarmTold(now));
+  pass(1.0);
+  CHECK(alarmTold(now));
+  pass(3299.0);
+  CHECK(!alarmTold(now));  // the third within the hour
+  pass(1.0);
+  CHECK(alarmTold(now));
+  CHECK(rec.smsAlertsInLastHour == 2);
+}
+
 // A summary that could not be sent waited for its next hour, up to six hours later. Until then the
 // viewer did not know what the server's admin had changed, and its next save undid it.
 static void testSummaryNotSent() {
@@ -1902,6 +1949,7 @@ int main() {
   testChangesThatWait();
   testAdminsChange();
   testClockSetLate();
+  testAlarmBeforeTheClock();
   testSummaryNotSent();
   testReportTime();
   testNetworkProfile();

@@ -18851,9 +18851,15 @@ static bool checkSmsRateLimit(SensorRecord *rec, bool bypassMinimumInterval) {
     return false;
   }
 
-  double now = currentEpoch();
+  // As long as the clock is not set, the limit goes by the time at which the alarm reached Notehub,
+  // which handleAlarm() has just put into the record. After a long power failure the Notecard has
+  // the time only once it has reached Notehub again, but an alarm that it took in before is read
+  // at once: such an alarm got neither a text nor an email, and no reminder later. Now both wait
+  // in the Notecard for its first connection. The reminders count from the alarm's own time.
+  const double clockNow = currentEpoch();
+  const double now = (clockNow > 0.0) ? clockNow : rec->lastUpdateEpoch;
   if (now <= 0.0) {
-    return false;  // No time sync yet, deny SMS until clock is available
+    return false;  // the alarm has no time either
   }
 
   // SMS-6 fix (07062026): clear/recovery SMS bypass the limiter ENTIRELY — they no longer
@@ -18874,8 +18880,9 @@ static bool checkSmsRateLimit(SensorRecord *rec, bool bypassMinimumInterval) {
     return false;
   }
 
-  // Clean up old timestamps (older than 1 hour)
-  double oneHourAgo = now - 3600.0;
+  // Clean up old timestamps (older than 1 hour). None is old while the clock is not set: a
+  // sensor's alarms that waited count as those of one hour, so they do not come as a flood.
+  const double oneHourAgo = (clockNow > 0.0) ? now - 3600.0 : 0.0;
   uint8_t validCount = 0;
   // Ensure we don't exceed array bounds (smsAlertTimestamps has 10 elements)
   uint8_t countToCheck = (rec->smsAlertsInLastHour > 10) ? 10 : rec->smsAlertsInLastHour;

@@ -56,13 +56,14 @@
 
 - [ ] **24 V battery with a SunSaver (C)** see C-P02.
 - [ ] **A restored spare server (S)** texts "Client stale" for every client that has not reported since the backup was made. An hour of patience after a restore would do.
-- [ ] **Contacts written back by an old page (S)** The configuration page sends whole lists of contacts, as they were when the page was opened.
+- [ ] **Contacts written back by an old page (S)** The Contacts page and the configuration page send whole lists of contacts, as they were when the page was opened. What somebody else or a viewer has added since is lost without a word. A mark of the list that was loaded, sent back with it, would let the server refuse such a save.
 - [ ] **Reports and choices (S)** Most choices of the report editor (`/email-format`) are saved, but the script of `/email-setup` never looks at them. The page says so now.
 - [ ] **The daily email's levels have no unit (S)** PRs #325, #326 and #332 change that part.
 - [ ] **One wrong battery reading is enough (C, H-10)** A change of the power state asks for three readings in a row, but counts the passes of `loop()`, which looks at one reading many times. So one wrong value (a dip while the modem sends, a late reply of the charger) puts the client to sleep for about a quarter of an hour, with its relays off. Count the readings, and read again after a few seconds while a change is pending, so that a battery that really is empty is still seen soon. PR #367 works on the same passes: after it.
 - [ ] **Two relays in one alarm (C)** make two notes, and the client reads one at each look.
 - [ ] **A relay that is on when its client restarts (C)** is never switched off at another client, when the alarm has ended meanwhile (part of C-A02).
 - [ ] **Shared folder (S)** Servers that save to the same FTP path write their monthly archives into one `history` folder.
+- [ ] **A text that the Notecard does not take (S)** counts against the sensor's hourly limit and is not tried again: the next one is the reminder, 6 hours later. A client's battery, power and panel alarms that the server reads before its clock is set send none.
 - [ ] **A save that failed (S)** is not tried again for the clients' configurations, nor for contacts that came from a viewer, a STOP or a START: a restart brings the older ones back, and the page does not say so. A new calibration is not saved again either, but there the page says so. The server's other files are saved again by themselves.
 - [ ] **A removed client's calibrations stay (S)** and count at once when its UID is set up again, also with other sensors. The removal could ask whether they should go too. Until then the Dashboard Guide says to reset them.
 - [ ] **`tankalarm_posix_write_file_atomic()` (A)** puts the new file in place also when closing it has failed. Cured in PRs #334 and #335.

@@ -66,13 +66,14 @@ VIEWER_FUNCTIONS := nextSummaryEpoch serviceSummaryInbox fetchViewerSummary hand
                     applyServerNetConfig
 SERVER_DEFINES   := VIEWER_SUMMARY_FILE CONTACTS_NOT_KEPT CONTACTS_IN_MEMORY CONTACTS_WRITTEN \
                     CONTACTS_CONFIG_PATH MAX_HELD_OPTOUTS MAX_SMS_OPTOUT_ENTRIES \
-                    MAX_EMAIL_OPTOUT_ENTRIES SMS_WELCOME_MESSAGE MAX_WELCOME_SMS_PER_SAVE
+                    MAX_EMAIL_OPTOUT_ENTRIES SMS_WELCOME_MESSAGE MAX_WELCOME_SMS_PER_SAVE \
+                    MIN_SMS_ALERT_INTERVAL_SECONDS MAX_SMS_ALERTS_PER_HOUR
 SERVER_STRUCTS   := SensorRecord ConfiguredSensorDisplay ServerStoreDef HeldOptOut
 SERVER_VARIABLES := gSensorRecords gSensorRecordCount gContactsCache gContactsCacheValid \
                     gHeldOptOuts gHeldOptOutCount gHeldViewerContacts gHeldViewerContactsEpoch \
                     gHeldViewerContactsTried gNextViewerSummaryEpoch gLastViewerSummaryEpoch \
                     gNextDailyEmailEpoch
-SERVER_FUNCTIONS := scheduleNextDailyEmail serviceDailyEmail scheduleNextViewerSummary \
+SERVER_FUNCTIONS := checkSmsRateLimit scheduleNextDailyEmail serviceDailyEmail scheduleNextViewerSummary \
                     viewerSummaryWithin viewerSummarySoon serviceViewerSummary \
                     publishViewerSummary contactById \
                     viewerTextOrStored viewerContactsHash handleViewerContacts handleViewerRequest \
