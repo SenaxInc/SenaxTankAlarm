@@ -10,6 +10,7 @@
 
 process.env.TZ = 'America/Chicago';  // before the first date: the tests name times of day
 
+const fs = require('fs');
 const path = require('path');
 const { open } = require('./small_browser.js');
 const sample = require('../../../.github/scripts/sample_fleet.js');
@@ -131,13 +132,25 @@ test('dashboard: a page that never loaded says so', async () => {
 });
 
 test('dashboard: a level and its unit', async () => {
-  // A tank whose client names no unit is shown in feet and inches, rounded before it is split:
-  // 95.96 in is 8' 0.0", not 7' 12.0", and no unit stands behind it.
+  // A tank's level is shown in feet and inches, rounded before it is split: 95.96 in is 8' 0.0",
+  // not 7' 12.0", and no unit stands behind it. The server keeps "inches" for every tank
+  // (readingUnit()), a record from before that has no unit, and both are shown alike.
+  const kept = /strcmp\(objectType, "tank"\) == 0\) return "([^"]*)";/.exec(fs.readFileSync(SKETCH, 'utf8'));
+  checkEq('the unit that the server keeps for a tank', kept && kept[1], 'inches');
+  const sensors = [
+    [{ mu: kept && kept[1] }, '8\' 0.0"'],
+    [{ mu: '' }, '8\' 0.0"'],
+    [{ mu: undefined, l: 11.96 }, '1\' 0.0"'],
+    [{ mu: 'in', l: 100.25 }, '8\' 4.3"'],
+    [{ mu: 'm', l: 2.5 }, '2.5 m'],
+    [{ ot: 'gas', mu: 'psi', l: 31.84 }, '31.8 psi'],
+    [{ ot: 'gas', mu: 'inches', l: 27.68 }, '27.7 in'],  // of water, not of a level
+    [{ ot: 'gas', mu: '', l: 31.84 }, '31.8 psi'],
+  ];
   const page = await openPage('DASHBOARD_HTML', '/', {
-    'GET /api/clients': fleet([tankClient(NORTH, 'A', {}, { mu: '' }), tankClient(SOUTH, 'B', {}, { mu: '', l: 11.96 }),
-                               tankClient(STATION, 'C', {}, {}), tankClient('dev:4', 'D', {}, { ot: 'gas', mu: 'psi', l: 31.84 })]),
+    'GET /api/clients': fleet(sensors.map(([more], i) => tankClient('dev:' + i, 'Site ' + i, {}, more))),
   });
-  checkEq('the four values', page.$$('.dc-value').map((e) => e.textContent.replace(/\s+/g, ' ').trim()), ['8\' 0.0"', '1\' 0.0"', '96.0 in', '31.8 psi']);
+  checkEq('the values', textOf(page, '.dc-value'), sensors.map(([, text]) => text));
   page.close();
 });
 

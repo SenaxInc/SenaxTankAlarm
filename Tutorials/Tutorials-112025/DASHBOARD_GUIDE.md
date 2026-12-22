@@ -46,7 +46,7 @@ Below them stands one section per site. Its dots are the clients of the site: gr
 | Part | Meaning |
 |---|---|
 | Type, name, `#` | What is measured, the name from the configuration, and the number you gave the sensor |
-| Large value | The last reading: inches, psi, rpm and so on. A float switch shows ON or OFF. **FAULT** in red means that the sensor itself fails |
+| Large value | The last reading: a tank's level in feet and inches (up to v2.3.1 in inches alone for a client's first tank), anything else in its unit, such as psi or rpm. A float switch shows ON or OFF. **FAULT** in red means that the sensor itself fails |
 | mA | The raw current of a 4-20 mA sensor |
 | Trend line | Up to 90 stored readings (tanks, gas and flow) |
 | `+9.3 in/24h` | The change over the 24 hours before the reading. It is left out where there is no reading that old |

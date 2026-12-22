@@ -430,7 +430,7 @@ const els={sites:document.getElementById('siteSections'),alarmSection:document.g
 const state={sites:{},expandedDot:null,toastTimer:null};
 function escapeHtml(u){if(u==null)return'';return String(u).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#039;');}
 function isNum(v){return typeof v==='number'&&isFinite(v);}
-function formatLevel(inches){if(!isNum(inches)||inches<0)return'--';const ft=Math.floor(inches/12);const rem=inches%12;return ft>0?`${ft}' ${rem.toFixed(1)}"`:`${rem.toFixed(1)}"`;}
+function formatLevel(inches){if(!isNum(inches)||inches<0)return'--';const tenths=Math.round(inches*10);const ft=Math.floor(tenths/120);const rem=(tenths%120)/10;return ft>0?`${ft}' ${rem.toFixed(1)}"`:`${rem.toFixed(1)}"`;}
 function formatEpoch(e){if(!e)return'--';const d=new Date(e*1000);if(isNaN(d.getTime()))return'--';return d.toLocaleString(undefined,{month:'numeric',day:'numeric',hour:'numeric',minute:'2-digit',hour12:true});}
 function formatVoltage(v){return(isNum(v)&&v>0)?v.toFixed(2)+' V':'--';}
 function timeAgo(epoch){if(!epoch)return'never';const s=Math.max(0,Date.now()/1000-epoch);if(s<120)return'just now';if(s<3600)return Math.floor(s/60)+'m ago';return Math.floor(s/3600)+'h ago';}
@@ -441,14 +441,15 @@ function showToast(m,err){if(!els.toast)return;els.toast.textContent=m;els.toast
 function objectTypeLabel(ot){const map={tank:'Tank Level',gas:'Gas Pressure',rpm:'RPM',flow:'Flow Rate',engine:'Engine',pump:'Pump'};return map[ot]||'Sensor';}
 function unitLabel(mu,ot){const abr={inches:'in',psi:'psi',rpm:'rpm',gpm:'gpm'};if(mu){const k=mu.toLowerCase();return abr[k]||mu;}if(ot==='gas')return'psi';if(ot==='rpm')return'rpm';if(ot==='flow')return'gpm';return'in';}
 function formatSwitch(v){if(!isNum(v))return'--';return v>0.5?'ON':'OFF';}
-function formatValue(val,mu,ot){if(!isNum(val))return'--';if(!mu&&(!ot||ot==='tank'))return formatLevel(val);return val.toFixed(1);}
+function inFeet(mu,ot){return(!ot||ot==='tank')&&(!mu||/^in(ches)?$/i.test(mu));}
+function formatValue(val,mu,ot){if(!isNum(val))return'--';return inFeet(mu,ot)?formatLevel(val):val.toFixed(1);}
 // One record per sensor in /api/sensors; group them into site -> client -> sensors like the
 // server dashboard does with its /api/clients rows.
 function buildSiteModel(rows){const sites={};rows.forEach(r=>{const uid=r.c||'';const site=r.s||'Unknown Site';if(!sites[site])sites[site]={name:site,clients:{}};if(!sites[site].clients[uid])sites[site].clients[uid]={uid:uid,alarm:false,lastUpdate:0,vinVoltage:0,sensors:[]};const cl=sites[site].clients[uid];if(r.a)cl.alarm=true;if((r.u||0)>cl.lastUpdate)cl.lastUpdate=r.u;if(isNum(r.v)&&r.v>0)cl.vinVoltage=r.v;cl.sensors.push({site:site,label:r.n||'',userNumber:r.un||0,currentValue:r.l,sensorMa:r.ma,sensorType:r.st||'',objectType:r.ot||'tank',measurementUnit:r.mu||'',contents:r.ct||'',alarm:!!r.a,alarmType:r.at||'',snoozeEpoch:r.sz||0,lastUpdate:r.u||0,change24h:r.d,fault:r.flt||'',_clientUid:uid});});Object.values(sites).forEach(s=>Object.values(s.clients).forEach(cl=>cl.sensors.forEach(t=>{t._vinVoltage=cl.vinVoltage;})));return sites;}
 function clientStatusColor(cl){if(cl.alarm)return'red';if(!cl.lastUpdate||isStale(cl.lastUpdate))return'yellow';return'green';}
 function sortByType(list){const rank=ot=>{const i=TYPE_ORDER.indexOf(ot);return i<0?TYPE_ORDER.length:i;};return list.slice().sort((a,b)=>rank(a.objectType)-rank(b.objectType));}
 function renderDataCard(t,withSite){const card=document.createElement('div');card.className='data-card';if(t.alarm)card.classList.add('alarm-card');
-const ot=t.objectType||'tank';const isDigital=t.sensorType==='digital';const mu=isDigital?'':unitLabel(t.measurementUnit,ot);const val=isDigital?formatSwitch(t.currentValue):formatValue(t.currentValue,t.measurementUnit,ot);const feetInches=!isDigital&&!t.measurementUnit&&ot==='tank';
+const ot=t.objectType||'tank';const isDigital=t.sensorType==='digital';const mu=isDigital?'':unitLabel(t.measurementUnit,ot);const val=isDigital?formatSwitch(t.currentValue):formatValue(t.currentValue,t.measurementUnit,ot);const feetInches=!isDigital&&inFeet(t.measurementUnit,ot);
 let changeHtml='';if(!isDigital&&isNum(t.change24h)){const cls=t.change24h>=0?'pos':'neg';const sign=t.change24h>=0?'+':'';changeHtml=`<span class="dc-change ${cls}">${sign}${t.change24h.toFixed(1)} ${escapeHtml(mu)}/24h</span>`;}
 const alarmHtml=t.alarm?`<div class="dc-alarm">ALARM: ${escapeHtml(t.alarmType||'active')}${t.snoozeEpoch?' - reminders snoozed'+(t.snoozeEpoch>1e9?' '+timeAgo(t.snoozeEpoch):''):''}</div>`:'';
 const contentsHtml=t.contents?`<div class="dc-contents">${escapeHtml(t.contents)}</div>`:'';

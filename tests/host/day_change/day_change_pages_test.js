@@ -284,11 +284,12 @@ const WITH_FIGURE = [
   ['Tank A', 'neg', '-2.0 in/24h'],
   ['Tank B', 'pos', '+0.0 in/24h'],
 ];
-// Each with what its card shows in place of nothing
+// Each with what the dashboard and the site page show in place of nothing: a tank's level stands on
+// the dashboard in feet and inches
 const WITHOUT_FIGURE = [
-  ['Tank C', '55.5'],
-  ['Tank D', 'FAULT'],
-  ['High Float', 'ON'],
+  ['Tank C', '4\' 7.5"', '55.5'],
+  ['Tank D', 'FAULT', 'FAULT'],
+  ['High Float', 'ON', 'ON'],
 ];
 
 // ---------------------------------------------------------------------------
@@ -346,7 +347,7 @@ async function testSitePage() {
     checkHas('site page: ' + name + ' shows its change', html, '>' + text + '</span>');
     checkEq('site page: ' + name + ' shows it once', html.split('/24h').length - 1, 1);
   });
-  WITHOUT_FIGURE.forEach(([name, shown]) => {
+  WITHOUT_FIGURE.forEach(([name, , shown]) => {
     const html = row(name);
     checkHas('site page: ' + name + ' shows its reading', html, '>' + shown + '</span>');
     checkHasNot('site page: ' + name + ' shows no change', html, '/24h');
