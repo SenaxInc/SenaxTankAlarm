@@ -108,6 +108,7 @@ const CUT = 'The battery is low, and the solar charger switched its LOAD output 
 const UNKNOWN = 'The last report did not say whether the solar charger\'s LOAD output is on.';
 const NO_FAULT = ' The charger reports no fault.';
 const NOT_READ = ' The charger\'s faults were not read.';
+const OTHERS = ' Its other faults were not read.';
 const AT = NOW - 3600;
 
 // ---------------------------------------------------------------------------
@@ -174,6 +175,16 @@ checkBadge('(d) an alarm, LOAD not known', { at: AT, flt: BAD, al: 1 }, 'Charger
 // The battery has cut the power: that comes first.
 checkBadge('(d) an alarm, off by the battery', { at: AT, ls: 3, cut: 2, lvd: 11.5, flt: BAD, al: 1 }, 'Charger: LOAD off, low battery', DANGER,
            CUT + ' The cut-off is at 11.5 V. The charger reports: ' + BAD + '.');
+// The last report could not read all of them: those that are known, and no "OK".
+checkBadge('(d) named, no alarm, not all read', { at: AT, ls: 1, flt: HOT, fltp: 1 }, 'Charger: LOAD on', OK,
+           ON + ' The charger reports: ' + HOT + '.' + OTHERS);
+checkBadge('(d) an alarm, not all read', { at: AT, ls: 1, lvd: 11.5, flt: BAD, fltp: 1, al: 1, ai: 85, ao: 18, ah: 24 }, 'Charger: fault', DANGER,
+           ON + ' The cut-off is at 11.5 V. The charger reports: ' + BAD + '.' + OTHERS +
+           ' In the 24 h before its last report 8.5 Ah went into the battery and 1.8 Ah out of LOAD.');
+checkBadge('(d) not all read, near the cut-off', { at: AT, ls: 1, cut: 1, flt: HOT, fltp: 1 }, 'Charger: near LOAD cut-off', WARN,
+           NEAR + ' The charger reports: ' + HOT + '.' + OTHERS);
+checkBadge('(d) not all read, LOAD not known', { at: AT, flt: HOT, fltp: 1 }, 'Charger: LOAD not known', MUTED,
+           UNKNOWN + ' The charger reports: ' + HOT + '.' + OTHERS);
 
 // ---------------------------------------------------------------------------
 // (e) the day's figures

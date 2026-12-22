@@ -142,7 +142,7 @@ assert flush.count('\n    while (readNoteBufferLine(lineBuffer, sizeof(lineBuffe
 assert function('readNoteBufferLine').count('fgets(line, (int)lineSize, src)') == 1
 assert flush.count("\n      if (len == sizeof(lineBuffer) - 1 && lineBuffer[len - 1] != '\\n') {\n") == 1
 put = function('bufferNoteForRetry')
-assert put.count('\n    fprintf(file, "%s\\t%c\\t%s\\n", fileName, syncNow ? \'1\' : \'0\', payload);\n') == 1
+assert put.count('fprintf(file, "%s\\t%c\\t%s\\n", fileName, syncNow ? \'1\' : \'0\', payload)') == 1
 
 # The room of the reader's last Modbus error, which it copies from the library's text.
 room = re.findall(r'\nstatic char\s+sSolarLastModbusError\[(\d+)\] = \{0\};\n', solar)

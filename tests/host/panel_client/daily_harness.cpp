@@ -2686,18 +2686,20 @@ static void testLargestEntryFits() {
 // of a link that answers and the one of a link that is down, with the numbers of
 // testLargestEntryFits() and the Vin divider's reading among them.
 static const char *const kFullCharger =
-    "\"chg\":{\"ls\":3,\"cut\":2,\"lvd\":31.86,\"flt\":[511,127,262143],\"ai\":10000000,\"ao\":10000000,"
+    "\"chg\":{\"ls\":3,\"cut\":2,\"lvd\":31.86,\"flt\":[511,127,249087],\"fltp\":1,\"ai\":10000000,\"ao\":10000000,"
     "\"pm\":989.5,\"vmp\":89.8,\"voc\":89.8,\"ta\":[-40,120],\"th\":120,\"tb\":[-40,120]}";
 static const char *const kFullChargerDay =
-    "\"chg\":{\"flt\":[511,127,262143],\"pm\":989.5,\"vmp\":89.8,\"voc\":89.8,\"ta\":[-40,120],\"th\":120,"
+    "\"chg\":{\"flt\":[511,127,249087],\"fltp\":1,\"pm\":989.5,\"vmp\":89.8,\"voc\":89.8,\"ta\":[-40,120],\"th\":120,"
     "\"tb\":[-40,120]}";
 static void fullChargerDay() {
   charger::Reads r;
   memset(&r, 0, sizeof(r));
-  r.hasState = r.hasCutoff = r.hasLive = r.hasDay = r.hasSweep = r.hasTemps = r.hasCharge = r.hasLoad = true;
+  // The faults that are on, without those kept for the day (hasDay): the report marks them as not all
+  // read ("fltp").
+  r.hasState = r.hasCutoff = r.hasLive = r.hasSweep = r.hasTemps = r.hasCharge = r.hasLoad = true;
   r.state = LOAD_STATE_LVD;
   r.cutoff = 10800;
-  r.live = r.day = charger::words(SS_ARRAY_FAULT_KNOWN, SS_LOAD_FAULT_KNOWN, SS_ALARM_BITS);
+  r.live = charger::words(SS_ARRAY_FAULT_KNOWN, SS_LOAD_FAULT_KNOWN, SS_ALARM_KNOWN);
   r.chargeTenths = r.loadTenths = charger::TOTAL_TENTHS_MAX;
   r.vmp = r.voc = 30440;
   r.pmax = 1;
@@ -2816,7 +2818,7 @@ static void testLargestFirstPartFits() {
     CHECK_NUM(text.size() - withoutProfile(text).size(), 1 + 84);
     // Beside the firmware's version in "fv". (With the texts of the charger's faults and alarms,
     // which no client up to 2.3.1 could send, a link that answers had 1448.)
-    CHECK_NUM(text.size(), (up ? 1370 : 1373) + strlen(FIRMWARE_VERSION));
+    CHECK_NUM(text.size(), (up ? 1379 : 1382) + strlen(FIRMWARE_VERSION));
   }
   const std::string &largestText = longest[0].size() > longest[1].size() ? longest[0] : longest[1];
   const size_t largest = largestText.size();
@@ -2894,7 +2896,8 @@ static void testChargerInTheReport() {
   CHECK_TEXT(gNotes.size() == 1 ? chargerIn(gNotes[0].json) : "",
              "\"chg\":{\"ls\":1,\"lvd\":11.12,\"ai\":41230,\"ao\":9120}");
 
-  // The link goes down in the day: what the day brought before that is told, and nothing of now.
+  // The link goes down in the day: what the day brought before that is told, and nothing of now. The
+  // fault that was seen has a mark that there may be others ("fltp").
   r.live.load = SS_LOAD_FAULT_OVERCURRENT;
   r.pmax = 3660;
   gChargerWatch.add(kSunB, 0.07f, r, (uint32_t)(5 * kMin));
@@ -2902,7 +2905,7 @@ static void testChargerInTheReport() {
   gNotes.clear();
   sendDailyReport();
   CHECK_TEXT(gNotes.size() == 1 ? chargerIn(gNotes[0].json) : "",
-             "\"chg\":{\"flt\":[0,2,0],\"pm\":55.3,\"vmp\":17.5,\"voc\":21.4,\"ta\":[19,19],\"th\":31}");
+             "\"chg\":{\"flt\":[0,2,0],\"fltp\":1,\"pm\":55.3,\"vmp\":17.5,\"voc\":21.4,\"ta\":[19,19],\"th\":31}");
   CHECK(gNotes.size() == 1 && gNotes[0].json.find("\"commOk\":0") != std::string::npos);
   // ... and a day on which it never came up has none.
   gNotes.clear();

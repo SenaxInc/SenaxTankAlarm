@@ -20,15 +20,17 @@ class HostModbusClient {
   int requestFrom(int id, int type, int address, int count) {
     have = 0;
     const int function = type == HOLDING_REGISTERS ? 3 : type == INPUT_REGISTERS ? 4 : 0;
-    gWire.send({id, function, address, count, hostMillis});
+    gWire.send({id, function, address, count, hostMillis, 0});
     SunSaverWire::Reply reply;
     if (!gWire.take(hostMillis + timeoutMs, &reply)) {
       hostMillis += timeoutMs;
+      gWire.requests.back().givenUpMs = hostMillis;
       error = "Connection timed out";
       return 0;
     }
     hostMillis = reply.arrivesMs > hostMillis ? reply.arrivesMs : hostMillis;
     if (reply.function != function) {
+      gWire.requests.back().givenUpMs = hostMillis;
       error = "Invalid data";
       return 0;
     }

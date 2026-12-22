@@ -548,12 +548,14 @@ assert solar_h.count('  bool isEnabled() const { return _config.enabled && _init
 assert solar.count('bool SolarManager::poll(unsigned long nowMillis) {\n  if (!_config.enabled || !_initialized) {\n    return false;') == 1, \
     'SolarManager::poll() and what it needs'
 # When the reader polls: at the first call that is an interval after the last poll's, from which
-# the next interval then counts. solarPollSpacingMs() in the sketch goes by this. (After a request
-# without an answer the reader lets up to SOLAR_LATE_REPLY_MS more go by, 5 seconds: nothing to the
-# watch, by which a poll stands for up to 15 minutes at the least.)
+# the next interval then counts. solarPollSpacingMs() in the sketch goes by this. (A poll that gets
+# no answer goes on at a later call, SOLAR_LATE_REPLY_MS, 5 seconds, after that request or in the
+# next pass, up to twice, and poll() says that there was one when it is over: timeSolarPoll() then
+# times it.)
 assert solar.count('  unsigned long intervalMs = (unsigned long)_config.pollIntervalSec * 1000UL;\n'
-                   '  if (nowMillis - _lastPollMillis < intervalMs) {\n') == 1, 'SolarManager::poll() and its interval'
-assert solar.count('  _lastPollMillis = nowMillis;\n  readRegisters();\n') == 1, 'SolarManager::poll() and its time'
+                   '  if (_pollTries == 0 && nowMillis - _lastPollMillis < intervalMs) {\n') == 1, 'SolarManager::poll() and its interval'
+assert solar.count('  if (_pollTries == 0) {\n    _lastPollMillis = nowMillis;\n  }\n  return readRegisters();\n') == 1, \
+    'SolarManager::poll() and its time'
 once(loop, '  unsigned long sleepMs = getPowerStateSleepMs(gPowerState);\n  safeSleep(sleepMs);\n', 'loop()')
 # What a read of the charger leaves (SolarManager::readRegisters()), which timeSolarPoll() and
 # notePanelStartRead() go by: the time and the mark of a read that succeeded, the mark alone of
@@ -567,17 +569,21 @@ assert solar_code.count('lastPollOk = ') == 2 and solar_code.count('lastReadMill
 # ... and lastPollClean() alone reads the mark there. noteChargerPoll(), which loop() calls between a
 # poll and the panel's watch, goes by it, and what it then reads (readExtra()) leaves the poll's
 # data as they are.
-once(solar_code, 'bool SolarManager::lastPollClean() const { return _data.lastPollOk && !sSolarPollMissed; }\n', 'the solar reader')
-assert solar_code.count('lastPollOk') == 3, solar_code.count('lastPollOk')
+once(solar_code, 'bool SolarManager::lastPollClean() const { return _data.lastPollOk && !sSolarUnanswered; }\n', 'the solar reader')
+assert solar_code.count('  if (_data.lastPollOk) {\n    Serial.println(') == 1  # begin() says how its read went
+assert solar_code.count('lastPollOk') == 4, solar_code.count('lastPollOk')
 extra_at = solar_code.index('SolarManager::ExtraRead SolarManager::readExtra(uint16_t address, uint16_t *word) {\n')
 assert '_data' not in solar_code[extra_at:solar_code.index('\n}\n', extra_at)], 'readExtra() touches the poll\'s data'
 assert solar_code.count('    _data.firstReadMillis = _data.lastReadMillis;\n') == 1
 assert solar_code.count('readRegisters()') == 4, solar_code.count('readRegisters()')  # two definitions (one a stub), two calls
-assert solar_code.count('  if (!readRegisters()) {\n') == 1 and solar_code.count('  readRegisters();\n') == 1
+assert solar_code.count('  } while (!readRegisters());\n') == 1 and solar_code.count('  return readRegisters();\n') == 1
+# It leaves its data as they are, and says so, only while the poll has another try.
+once(solar_code, '  if (!realtimeOk && _pollTries + 1 < maxTries) {\n    ++_pollTries;\n    return false;\n  }\n  _pollTries = 0;\n',
+     'a try of a poll')
 begin_at = solar.index('bool SolarManager::begin(const SolarConfig& config) {\n')
 begin_text = solar[begin_at:solar.index('\nvoid SolarManager::end() {\n')]
 assert begin_text.index('    _initialized = false;\n    return false;\n') < begin_text.index('  _initialized = true;\n') \
-    < begin_text.index('  if (!readRegisters()) {\n'), 'SolarManager::begin(): the read comes after the library has started'
+    < begin_text.index('  } while (!readRegisters());\n'), 'SolarManager::begin(): the read comes after the library has started'
 assert begin_text.count('return false;') == 1, 'SolarManager::begin() fails in one place'
 reader = []
 for define in ['#define SS_SCALE_VOLTAGE_12V', '#define SS_SCALE_CURRENT_12V', '#define SS_SCALE_DIVISOR',

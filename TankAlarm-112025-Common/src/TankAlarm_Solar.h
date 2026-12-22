@@ -188,7 +188,7 @@ enum SolarLoadState : uint8_t {
 #define SS_ALARM_FET_OPEN               (1ul << 15)
 #define SS_ALARM_P12                    (1ul << 16)
 #define SS_ALARM_HIGH_VA_CURRENT_LIMIT  (1ul << 17)
-#define SS_ALARM_BITS                   0x0003FFFFul  // where the specification has bits at all
+#define SS_ALARM_KNOWN                  0x0003CCFFul // every bit that has a meaning
 
 // ============================================================================
 // Battery Health Thresholds (12V AGM System)
@@ -328,23 +328,19 @@ struct SolarConfig {
 #define SOLAR_COMM_FAILURE_THRESHOLD    5
 
 // Bounded retry for the VERIFIED realtime register block (0x0008..0x000C) only, for RS-485
-// noise immunity. Total Modbus attempts per poll = SOLAR_REALTIME_MAX_ATTEMPTS (1 initial +
-// retries). Worst-case added blocking on a dead bus is roughly (attempts-1) * (2 * timeout)
-// because each attempt may try both function codes; the watchdog is kicked before each attempt.
-// The setpoint block is intentionally NOT retried. Note the interaction
-// with SOLAR_COMM_FAILURE_THRESHOLD: up to (attempts * threshold) low-level reads can occur
-// before a comm failure is declared, which is the intended trade for transient-noise tolerance.
+// noise immunity: a poll is tried up to SOLAR_REALTIME_MAX_ATTEMPTS times in all. After a poll that
+// failed it is tried once, until one succeeds (twice while it is not known which function code the
+// charger answers). The setpoint block is intentionally NOT retried. A try ends at its first request
+// without an answer, and the next one waits SOLAR_LATE_REPLY_MS, so on a dead bus a poll holds the
+// loop for one time-out at a time (SolarManager::poll()).
 #ifndef SOLAR_REALTIME_MAX_ATTEMPTS
 #define SOLAR_REALTIME_MAX_ATTEMPTS     3
 #endif
-#ifndef SOLAR_RETRY_DELAY_MS
-#define SOLAR_RETRY_DELAY_MS            100
-#endif
 
-// How long after a request that got no answer the next poll, or a start of the reader, waits: the
-// reply may still come, and would answer the next request (SolarManager::lastPollClean()). How late
-// one can be is in no specification; this is the shortest poll interval, and above the longest
-// time-out that the settings allow.
+// How long the charger is left alone after a request that got no answer: the reply may still come,
+// and would answer the next request (SolarManager::lastPollClean()). How late one can be is in no
+// specification; this is the shortest poll interval, and above the longest time-out that the
+// settings allow.
 #ifndef SOLAR_LATE_REPLY_MS
 #define SOLAR_LATE_REPLY_MS             5000UL
 #endif
@@ -367,8 +363,9 @@ public:
   const SolarConfig& getConfig() const { return _config; }
   
   // Polling (call periodically from main loop)
-  // Returns true when a poll attempt was performed, regardless of read success. A poll that is due
-  // waits until SOLAR_LATE_REPLY_MS have passed since the last request without an answer.
+  // Returns true when a poll is over, whether it succeeded or failed. One whose try got no answer
+  // goes on in a later call: every try waits until SOLAR_LATE_REPLY_MS have passed since the last
+  // request without an answer. Until the poll is over, the data stay those of the one before.
   bool poll(unsigned long nowMillis);
   
   // Data access
@@ -400,17 +397,18 @@ public:
   bool wasLastReadImplausible() const;
   void resetModbusErrorStats();
 
-  // Whether the last poll succeeded with every one of its requests answered at the first try. A
-  // Modbus reply does not say which register it is of: one that comes after its request was given
-  // up answers the next request of its kind, and every read after it is off by one. So registers
-  // are read beside the poll's (readExtra()) only after such a poll, and no more once one of them
-  // got no answer; and the next poll waits (SOLAR_LATE_REPLY_MS).
+  // Whether the last poll succeeded, and no reply can still be under way. A Modbus reply does not
+  // say which register it is of: one that comes after its request was given up answers the next
+  // request of its kind, and every read after it is off by one. So nothing more is asked after a
+  // request without an answer until SOLAR_LATE_REPLY_MS have passed: neither by the poll, which
+  // goes on then, nor beside it (readExtra()), which is for after such a poll alone.
   bool lastPollClean() const;
 
   // Reads one register beside the poll's own, by the function code that the polls found. It
   // leaves the poll's figures alone: the error counts, the last error and the response time.
+  // After a request without an answer it asks for nothing until the next poll.
   enum ExtraRead : uint8_t {
-    EXTRA_READ_MISSED  = 0,  // No answer, or none that could be read
+    EXTRA_READ_MISSED  = 0,  // No answer, or none that could be read, or nothing was asked
     EXTRA_READ_REFUSED = 1,  // The controller answered that it does not give this register
     EXTRA_READ_OK      = 2
   };
@@ -465,9 +463,10 @@ private:
   unsigned long _lastPollMillis;
   uint8_t _noChargeConsecutivePolls;
   uint8_t _cachedHoldingFC; // Caches whether FC03 (holding) or FC04 (inputs) works: 3 = holding, 4 = inputs, 0 = unknown
+  uint8_t _pollTries;       // tries that the poll under way has had; 0: none is under way
   
   // Modbus communication
-  bool readRegisters();
+  bool readRegisters();     // one try at a poll; true when the poll is over with it
   float scaleVoltage(uint16_t raw) const;
   float scaleCurrent(uint16_t raw) const;
   

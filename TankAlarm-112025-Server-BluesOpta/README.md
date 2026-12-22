@@ -55,12 +55,12 @@ The site's use is what the charger's LOAD output gave on a typical day of the la
 
 *After firmware v2.3.1.* A Client that reads a SunSaver MPPT over RS-485 sends alarms of the charger's own (`load_cut_near`, `load_cut`, `load_cut_clear`, `load_on` and `charger_fault`), and in its daily report what the charger says of itself (`solar.chg`). Both are described in the [Client's README](../TankAlarm-112025-Client-BluesOpta/README.md#the-chargers-own-alarms-and-figures). The Server makes two things of them.
 
-**A badge on the site page**, beside the panel's. Press it for the details: the voltage at which LOAD is switched off, the faults and alarms by name, the amp hours in and out since the report before, the best sweep of the panel, and the temperatures.
+**A badge on the site page**, beside the panel's. Press it for the details: the voltage at which LOAD is switched off, the faults and alarms by name (and whether all of them were read), the amp hours in and out since the report before, the best sweep of the panel, and the temperatures.
 
 | Badge | What it says |
 |---|---|
 | **Charger OK** | LOAD is on, and the charger reports no fault. The details can still name something that raises no alarm, such as a charger that was hot |
-| **Charger: LOAD on** | LOAD is on. Whether the charger has a fault was not read |
+| **Charger: LOAD on** | LOAD is on. The charger's faults were not read, or not all of them |
 | **Charger: near LOAD cut-off** | The battery is close to the voltage at which LOAD is switched off |
 | **Charger: LOAD off, low battery** | LOAD was switched off at that voltage |
 | **Charger: LOAD off** | LOAD is off after a fault or by a command |
@@ -68,9 +68,9 @@ The site's use is what the charger's LOAD output gave on a typical day of the la
 | **Charger: LOAD not known** | The last report did not say whether LOAD is on |
 | **Charger: no recent report** | Nothing was heard of the charger for two days. The details give what the badge said before |
 
-**A text and an email** for each alarm that asks for one, in words. An alarm that says the same as the last text did gets none within 12 hours of it, as a Client that restarted finds the same again. Nor does one that comes late, after a newer note that says otherwise: one of LOAD after a note that has LOAD in another state, one of a fault after a daily report that has none of its faults. A daily report that could not read the one or the other says nothing of it.
+**A text and an email** for each alarm that asks for one, in words. An alarm that says the same as the last text did gets none within 12 hours of it, as a Client that restarted finds the same again. Nor does one that comes late, after a newer note that says otherwise: one of LOAD after a note that has LOAD in another state, one of a fault after a daily report that has none of its faults. A daily report that could not read the one or the other, or only some of the faults, says nothing of it.
 
-Notes can arrive in another order than they were made. The Server goes by their times: LOAD's state, the voltage at which it is switched off, and the faults are each those of the newest note that has them.
+Notes can arrive in another order than they were made. The Server goes by their times: LOAD's state and the voltage at which it is switched off are each those of the newest note that has them, and the faults are those that the last daily report names and those of the alarms since. A daily report that arrives twice counts once. The Server knows it by its content, because a Client whose clock is not set gives its notes no time.
 
 The Server keeps all this in memory: after it restarts, a Client's badge is back with that Client's next alarm or daily report. Only the two counters of amp hours of the last report are saved, in `client_metadata.json`, so that a restart costs no day's figure. No amp hours are given where a counter went back (it was cleared, or the controller was replaced) or moved by more than 20A on average, and none for two reports less than an hour or more than 90 days apart.
 

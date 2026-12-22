@@ -1740,8 +1740,8 @@ static const char *alarmPendingName(uint8_t code);
 static bool digitalAlarmCondition(const MonitorConfig &cfg, float value, bool &triggerOnActivated);
 static bool checkAlarmRateLimit(uint8_t idx, const char *alarmType);
 static void sendDailyReport();
-static void publishNote(const char *fileName, JsonDocument &doc, bool syncNow);
-static void bufferNoteForRetry(const char *fileName, const char *payload, bool syncNow);
+static bool publishNote(const char *fileName, JsonDocument &doc, bool syncNow);
+static bool bufferNoteForRetry(const char *fileName, const char *payload, bool syncNow);
 static void flushBufferedNotes();
 static void pruneNoteBufferIfNeeded();
 static void flushBufferedNotesAfterWait();
@@ -3750,10 +3750,10 @@ static void sanitizeSolarConfig(SolarConfig &sc) {
   }
   // modbusTimeoutMs floor of 500 ms (clamped in begin() but keep here for consistency)
   if (sc.modbusTimeoutMs < 500) sc.modbusTimeoutMs = 500;
-  // ...and a ceiling of 4000 ms. A single realtime read tries both Modbus function codes
-  // (up to 2 x timeout), and v2.0.43 wraps it in SOLAR_REALTIME_MAX_ATTEMPTS retries; capping
-  // the timeout keeps the whole solar poll well under WATCHDOG_TIMEOUT_SECONDS (30 s) even on a
-  // dead bus. A legitimate SunSaver/MRC-1 reply is sub-second, so 4 s is a generous ceiling.
+  // ...and a ceiling of 4000 ms. A try at a poll ends at its first request without an answer, so
+  // on a dead bus it holds the loop for one time-out (SolarManager::poll()); the ceiling keeps that
+  // well under WATCHDOG_TIMEOUT_SECONDS (30 s). A legitimate SunSaver/MRC-1 reply is sub-second, so
+  // 4 s is a generous ceiling.
   if (sc.modbusTimeoutMs > 4000) sc.modbusTimeoutMs = 4000;
 }
 
@@ -8119,9 +8119,9 @@ static bool appendSolarDataToDaily(JsonDocument &doc) {
 // The charger's other registers (TankAlarm_ChargerWatch.h)
 // ============================================================================
 
-// Called after every try at a poll. After one that was answered throughout, a few more of the
-// charger's registers are read; then what the watch owes the server is sent. An alarm whose note
-// could not be built stays owed, and is tried again after the next poll.
+// Called after every poll. After one that succeeded, a few more of the charger's registers are read
+// (SolarManager::lastPollClean()); then what the watch owes the server is sent. An alarm whose note
+// is lost stays owed, and is tried again after the next poll.
 static void noteChargerPoll() {
   if (gSolarManager.lastPollClean()) {
     const SolarData &data = gSolarManager.getData();
@@ -8141,7 +8141,8 @@ static void noteChargerPoll() {
 // email for it when "se" is set, which follows the setting for a low battery, or the one for
 // faults. Each is sent once, so they go out in CRITICAL_HIBERNATE too: there the warning can be the
 // last that is heard of a client that runs from LOAD.
-// False when the note could not be built whole, for lack of memory.
+// False when the note is lost: it could not be built whole, for lack of memory, or neither the
+// Notecard nor the note buffer took it (publishNote()).
 static bool sendChargerAlarm(charger::Event event) {
   JsonDocument doc;
   JsonObject note = doc.to<JsonObject>();
@@ -8161,6 +8162,13 @@ static bool sendChargerAlarm(charger::Event event) {
     return false;  // a note that lacks a part would say something else
   }
 
+  // publishNote() can hold the loop for most of the watchdog's time (see sendPanelAlarm()).
+  const bool safe = publishNote(ALARM_FILE, doc, true);
+  dfuKickWatchdog();
+  if (!safe) {
+    return false;
+  }
+
   // The log has it in the server's words.
   charger::Alert alert;
   charger::readAlert(note, &alert);
@@ -8168,10 +8176,6 @@ static bool sendChargerAlarm(charger::Event event) {
   charger::describeAlert(alert, gConfig.siteName, logMsg, sizeof(logMsg));
   Serial.println(logMsg);
   addSerialLog(logMsg);
-
-  // publishNote() can hold the loop for most of the watchdog's time (see sendPanelAlarm()).
-  publishNote(ALARM_FILE, doc, true);
-  dfuKickWatchdog();
   return true;
 }
 
@@ -8536,7 +8540,8 @@ static bool sendPanelAlarm(const panelday::Change &change) {
   addSerialLog(logMsg);
 
   // The note is the Notecard's from here, or the note buffer's in flash when the Notecard does
-  // not take it. publishNote() gives no result to go by.
+  // not take it. One that neither takes is lost: the next day's repeat tells of a panel that is
+  // still dark.
   publishNote(ALARM_FILE, doc, true);
   // publishNote() kicks the watchdog before its request, which can hold the loop for up to 29
   // seconds (the Notecard library's time limit for a request) while the modem is busy. The pass
@@ -10323,7 +10328,12 @@ static void trimTelemetryOutbox() {
   }
 }
 
-static void publishNote(const char *fileName, JsonDocument &doc, bool syncNow) {
+// True once the note is safe: the Notecard took it, or the note buffer in flash did, and
+// flushBufferedNotes() sends it later. False when it is lost: there was no memory for it, or
+// neither of the two took it. Most callers do not ask, as their next note says the same or more; an
+// alarm that is told only once does (sendChargerAlarm()).
+// (tests/host/charger_watch lifts this function from this file by name, and runs it.)
+static bool publishNote(const char *fileName, JsonDocument &doc, bool syncNow) {
   // Build serialized payload once for both live send and buffering
   // fileName is already a plain .qo notefile name (e.g., "telemetry.qo")
   // Cross-device routing is handled by Notehub Routes — no fleet: prefix needed
@@ -10339,7 +10349,7 @@ static void publishNote(const char *fileName, JsonDocument &doc, bool syncNow) {
   size_t needed = measureJson(doc);
   if (needed == 0) {
     Serial.println(F("publishNote: empty JSON document"));
-    return;
+    return false;
   }
 
   // Static buffer for typical payloads; heap fallback for oversized ones
@@ -10357,7 +10367,7 @@ static void publishNote(const char *fileName, JsonDocument &doc, bool syncNow) {
       Serial.print(F("publishNote: payload needs "));
       Serial.print(needed);
       Serial.println(F(" bytes, heap alloc failed — dropping"));
-      return;
+      return false;
     }
   }
 
@@ -10365,24 +10375,24 @@ static void publishNote(const char *fileName, JsonDocument &doc, bool syncNow) {
   if (len == 0 || len >= bufSize) {
     Serial.println(F("publishNote: JSON serialization failed"));
     if (dynamicBuf) free(dynamicBuf);
-    return;
+    return false;
   }
   buffer[len] = '\0';
 
   if (!gNotecardAvailable) {
     Serial.println(F("publishNote: Notecard unavailable — buffering"));
-    bufferNoteForRetry(fileName, buffer, syncNow);
+    const bool buffered = bufferNoteForRetry(fileName, buffer, syncNow);
     if (dynamicBuf) free(dynamicBuf);
-    return;
+    return buffered;
   }
 
   J *req = notecard.newRequest("note.add");
   if (!req) {
     Serial.println(F("publishNote: newRequest(note.add) returned null"));
     gNotecardFailureCount++;
-    bufferNoteForRetry(fileName, buffer, syncNow);
+    const bool buffered = bufferNoteForRetry(fileName, buffer, syncNow);
     if (dynamicBuf) free(dynamicBuf);
-    return;
+    return buffered;
   }
 
   JAddStringToObject(req, "file", fileName);
@@ -10394,9 +10404,9 @@ static void publishNote(const char *fileName, JsonDocument &doc, bool syncNow) {
   if (!body) {
     Serial.println(F("publishNote: JParse failed on serialized JSON"));
     JDelete(req);
-    bufferNoteForRetry(fileName, buffer, syncNow);
+    const bool buffered = bufferNoteForRetry(fileName, buffer, syncNow);
     if (dynamicBuf) free(dynamicBuf);
-    return;
+    return buffered;
   }
 
   // _sv is already present in the serialized payload (stamped into doc above), so no
@@ -10415,6 +10425,7 @@ static void publishNote(const char *fileName, JsonDocument &doc, bool syncNow) {
 #endif
 
   // Use requestAndResponse to capture the Notecard's error message (if any)
+  bool safe = true;
   J *rsp = notecard.requestAndResponse(req);
   if (rsp) {
     const char *err = JGetString(rsp, "err");
@@ -10423,7 +10434,7 @@ static void publishNote(const char *fileName, JsonDocument &doc, bool syncNow) {
       Serial.println(err);
       notecard.deleteResponse(rsp);
       gNotecardFailureCount++;
-      bufferNoteForRetry(fileName, buffer, syncNow);
+      safe = bufferNoteForRetry(fileName, buffer, syncNow);
     } else {
       notecard.deleteResponse(rsp);
       gLastSuccessfulNotecardComm = millis();
@@ -10434,9 +10445,10 @@ static void publishNote(const char *fileName, JsonDocument &doc, bool syncNow) {
   } else {
     Serial.println(F("publishNote: requestAndResponse returned null (I2C failure?)"));
     gNotecardFailureCount++;
-    bufferNoteForRetry(fileName, buffer, syncNow);
+    safe = bufferNoteForRetry(fileName, buffer, syncNow);
   }
   if (dynamicBuf) free(dynamicBuf);
+  return safe;
 }
 
 #if defined(FILESYSTEM_AVAILABLE) && (defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED))
@@ -10499,12 +10511,14 @@ static void noteFlushNotMade() {
 }
 #endif
 
-static void bufferNoteForRetry(const char *fileName, const char *payload, bool syncNow) {
+// True when the note is in the buffer. After a write or a close that failed it counts as lost,
+// though it can be there all the same: a caller that asks then sends it twice, not never.
+static bool bufferNoteForRetry(const char *fileName, const char *payload, bool syncNow) {
 #ifdef FILESYSTEM_AVAILABLE
   #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
     if (!mbedFS) {
       Serial.println(F("Warning: Filesystem not available; note dropped"));
-      return;
+      return false;
     }
     // A note waits, and with it any the buffer holds (also where this one cannot be added): loop()
     // makes a pass for them, soon where notes bring it forward.
@@ -10513,32 +10527,36 @@ static void bufferNoteForRetry(const char *fileName, const char *payload, bool s
     // the .tmp to be written over by the next flush, or removed at the next start.
     if (!tankalarm_posix_put_tmp_in_place("/cfg/pending_notes.log", "/cfg/pending_notes.tmp")) {
       Serial.println(F("Note buffer cannot be written now; dropping payload"));
-      return;
+      return false;
     }
     FILE *file = fopen("/cfg/pending_notes.log", "a");
     if (!file) {
       Serial.println(F("Failed to open note buffer; dropping payload"));
-      return;
+      return false;
     }
-    fprintf(file, "%s\t%c\t%s\n", fileName, syncNow ? '1' : '0', payload);
-    fclose(file);
+    const bool written = fprintf(file, "%s\t%c\t%s\n", fileName, syncNow ? '1' : '0', payload) >= 0;
+    const bool closed = fclose(file) == 0;
+    const bool buffered = written && closed;
   #else
     File file = LittleFS.open(NOTE_BUFFER_PATH, "a");
     if (!file) {
       Serial.println(F("Failed to open note buffer; dropping payload"));
-      return;
+      return false;
     }
-    file.print(fileName);
-    file.print('\t');
-    file.print(syncNow ? '1' : '0');
-    file.print('\t');
-    file.println(payload);
+    size_t written = file.print(fileName);
+    written += file.print('\t');
+    written += file.print(syncNow ? '1' : '0');
+    written += file.print('\t');
+    written += file.println(payload);
     file.close();
+    const bool buffered = written > strlen(fileName) + 3 + strlen(payload);
   #endif
-  Serial.println(F("Note buffered for retry"));
+  Serial.println(buffered ? F("Note buffered for retry") : F("Note buffer failed to take the payload"));
   pruneNoteBufferIfNeeded();
+  return buffered;
 #else
   Serial.println(F("Warning: Filesystem not available; note dropped"));
+  return false;
 #endif
 }
 

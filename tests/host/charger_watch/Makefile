@@ -9,7 +9,7 @@
 #                        alarms' texts and the server's record. It holds the registers and bits of
 #                        TankAlarm_Solar.h against OptaView's profile of the controller.
 #   charger_client_test  the reader, TankAlarm_Solar.cpp as it is built for the Opta, and the client
-#                        sketch's noteChargerPoll() and sendChargerAlarm(), which
+#                        sketch's noteChargerPoll(), sendChargerAlarm() and publishNote(), which
 #                        ../tools/lift_from_sketch.py (python3) lifts out of the sketch, on a
 #                        simulated SunSaver whose replies can be late or lost (stub/sunsaver_wire.h).
 #                        stub/ has stand-ins for the little of the Arduino, RS-485 and Modbus
@@ -40,7 +40,7 @@ OPTIMIZE := -O2 -Werror
 
 # What is lifted out of the client sketch. When one of these is renamed, split or moved, the
 # lifting stops the build and names it: this list then follows the sketch.
-LIFT_FUNCTIONS := noteChargerPoll sendChargerAlarm
+LIFT_FUNCTIONS := noteChargerPoll sendChargerAlarm publishNote
 
 LIFT   := $(SUITE_DIR)/../tools/lift_from_sketch.py
 LIFTED := $(BUILD_DIR)/charger_client_lifted.inc

@@ -4,7 +4,7 @@ Host tests for the client's note buffer: the notes that could not be sent to the
 
 The code under test is in the client sketch, `TankAlarm-112025-Client-BluesOpta/TankAlarm-112025-Client-BluesOpta.ino`, in no header:
 
-- `bufferNoteForRetry()` adds a note to the buffer,
+- `bufferNoteForRetry()` adds a note to the buffer, and tells its caller whether it is there,
 - `flushBufferedNotes()` sends the buffered notes and rewrites the buffer with those that were not sent, reading the buffer line by line through `readNoteBufferLine()`, and `flushBufferedNotesAfterWait()` is what `loop()` makes of it at every pass (a flush once a wait, below, is over, or once the retry for the notes that wait is due),
 - `scheduleNoteFlushRetry()`, `noteFlushRetrySoon()` and `noteFlushNotMade()` set when that retry is due,
 - `pruneNoteBufferIfNeeded()` drops the oldest notes of a buffer that has grown past `NOTE_BUFFER_MAX_BYTES`,
@@ -19,6 +19,7 @@ A flush or a prune rewrites the buffer through `/cfg/pending_notes.tmp`, which t
 It checks that:
 
 - notes are sent in the order they were queued, each to its file and with its `sync` flag, and a flush that sends a part keeps the rest;
+- who buffers a note is told that it is there only where it is. One whose write or close failed counts as lost, though it can be there: an alarm that is told once then goes out twice, and not never;
 - a buffer that is left only in its `.tmp` is put back in place and sent, and while that cannot be done no new buffer is started beside it and nothing is written over it;
 - where the first look at the buffer fails, it is made once more before a note is dropped or a flush is put off (after a file call that failed, LittleFS can fail the next one with the flash at rest); where it fails twice, or where the look that is made once more after "the buffer is there" fails (next point), the note is dropped and nothing is written, and a flush is put off;
 - "the buffer is there" is asked once more before a note or a flush goes by it: the look that says so can be the call right after one that failed (a note that was dropped just before), and can then be told of the folder as it was one change earlier, with a buffer that has been taken away since. A `.tmp` that is all there is then goes into the buffer's place first, and the note behind its notes;

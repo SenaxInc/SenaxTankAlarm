@@ -23,6 +23,7 @@ struct SunSaverWire {
   struct Request {
     int slave, function, address, count;
     uint32_t atMs;
+    uint32_t givenUpMs;   // when it was given up without an answer; 0: it had one
   };
   struct Reply {
     uint32_t arrivesMs;
@@ -34,6 +35,7 @@ struct SunSaverWire {
   std::map<uint16_t, uint16_t> registers;  // what it holds
   int slave = 1;
   bool holding = true, input = false;      // whether it knows functions 3 and 4
+  bool ignores = false;                    // a function that it does not know gets no answer, not a refusal
   const char *refusal = "Illegal data address";  // what the library says of an address it does not have
   std::set<uint16_t> silent;               // addresses that it never answers for
   uint32_t replyMs = 60;                   // how long a reply takes
@@ -45,11 +47,12 @@ struct SunSaverWire {
     const size_t number = requests.size();
     requests.push_back(request);
     const uint32_t takes = replyMsOf.count(number) ? replyMsOf[number] : replyMs;
-    if (request.slave != slave || takes == NEVER || silent.count((uint16_t)request.address)) {
+    const bool known = request.function == 3 ? holding : input;
+    if (request.slave != slave || takes == NEVER || silent.count((uint16_t)request.address) || (!known && ignores)) {
       return;
     }
     Reply reply = {request.atMs + takes, request.function, nullptr, 0};
-    if (request.function == 3 ? !holding : !input) {
+    if (!known) {
       reply.refusal = "Illegal function";
     } else if (registers.count((uint16_t)request.address) == 0) {
       reply.refusal = refusal;

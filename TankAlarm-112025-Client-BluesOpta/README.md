@@ -74,11 +74,15 @@ While one of the first three rows lasts, its alert is sent again after an hour a
 
 ### The Charger's Own Alarms and Figures
 
-After a poll that the SunSaver answered without a miss, the Client reads a few more of its registers: each time the state of the LOAD output and the voltage at which LOAD is switched off (`V_lvd`, whatever the DIP switches or the stored settings make it), and in turn one of six groups: the faults and alarms that are on, those of the controller's day, the last sweep of the panel, the temperatures, and the two counters of amp hours. With the default poll interval each group is read every six minutes. None of these reads can fail a poll: the Client stops at the first request that gets no answer and goes on after a later poll, and it passes over what a controller refuses. A Modbus reply does not say which register it is of, so one that comes too late would be taken for the next one asked for: after a request without an answer the Client leaves the charger alone for 5 seconds, also when the next poll is due sooner. The Client only reads. It writes nothing to the controller.
+After each poll that succeeds, the Client reads a few more of the SunSaver's registers: each time the state of the LOAD output and the voltage at which LOAD is switched off (`V_lvd`, whatever the DIP switches or the stored settings make it), and in turn one of six groups: the faults and alarms that are on, those of the controller's day, the last sweep of the panel, the temperatures, and the two counters of amp hours. With the default poll interval each group is read every six minutes. None of these reads can fail a poll: the Client stops at the first request that gets no answer and goes on after a later poll, and it passes over what a controller refuses. Where LOAD's state or that voltage gives no answer three times in a row, the next five times go without it, so that the groups are read all the same.
+
+The Client only reads. It writes nothing to the controller.
+
+**A request without an answer.** A Modbus reply does not say which register it is of, so one that comes too late would be taken for the next one asked for. After a request without an answer the Client therefore leaves the charger alone for 5 seconds. A poll that gets no answer is tried up to twice more, each time after such a pause, and the Client goes on with its other work meanwhile. Up to v2.3.1 it asked again at once.
 
 Up to v2.3.1 the firmware skipped these registers, because the values read on the bench made no sense: the register numbers in `TankAlarm_Solar.h` had been guessed. They are now those of Morningstar's *SunSaver MPPT MODBUS Specification*, version 11, as in [OptaView](../OptaView/README.md)'s profile of the controller, and `tests/host/charger_watch` holds the two against each other.
 
-**Its alarms.** Each is sent once:
+**Its alarms.** Each is sent once. One that neither the Notecard nor the Client's flash takes is tried again after the next poll.
 
 | Alert | When | Text and email with |
 |---|---|---|
@@ -94,7 +98,8 @@ North Tank Farm: the solar charger reports: overload on LOAD (battery 12.7V).
 ```
 
 - **The first four** are sent only where something runs from LOAD: the Client has read 0.05A or more there at one poll since its start. A TankAlarm that runs from LOAD goes off with it, so `load_cut_near` can be the last that is heard of it. `load_cut` then goes out only where the TankAlarm has power from elsewhere, and a Client that was off itself does not send `load_on`. The two distances are for a 12V battery, and twice that for 24V. A lead-acid battery that nothing charges falls by about 0.1V a day down there, so the warning comes about two days ahead. Where the voltage is over 12.4V (24.8V), as one set for a lithium battery is, they are half as much, because such a battery's voltage hardly moves until it is nearly empty: the warning can then come very late, or not at all.
-- **Polls that bring nothing** of LOAD (no answer, or not at the first try) change nothing about "two polls in a row" and "for 30 minutes" while no more than three of them come together. After more, both start over.
+- **Polls that bring nothing** of LOAD change nothing about "two polls in a row" and "for 30 minutes" while no more than three of them come together. After more, both start over.
+- **The voltage at which LOAD is switched off** is the last one that the controller gave, however long ago: it is a setting. A value that no battery can have counts as none, and then the controller's own word about LOAD is all that these alarms go by.
 - **Another charger:** when solar monitoring is switched on, or gets another `slaveId` or `baudRate`, the Client starts over with everything that it knew of the charger and has told of it.
 - **`charger_fault`** tells of a short circuit or an overload on LOAD, a charger that overheated, a battery or panel voltage or a charge current that is too high, a transistor that is shorted or open, wrong wiring, a software fault, and a temperature sensor that failed or was lost (the charger's own, or the battery's remote one). The controller keeps each of them until its day ends, after dark, so one that lasted only a moment is told as well. It is told again when it comes back after that. After a short circuit or an overload the controller tries LOAD twice more and then leaves it off until it has been without power (its manual).
 - **In the daily report only:** the charger was hot, a stored setting was changed and awaits a restart of the controller, it is not calibrated, or its current reading is off. No remote temperature sensor, and a charge current at the controller's limit, are no trouble and are not told.
@@ -107,6 +112,7 @@ North Tank Farm: the solar charger reports: overload on LOAD (battery 12.7V).
 | `cut` | 1 while the battery is near the voltage at which LOAD is switched off, 2 while LOAD is off at it. Only with `ls` 1 to 3 |
 | `lvd` | That voltage |
 | `flt` | The controller's three words of faults and alarms, `[array_fault, load_fault, alarm]`: every bit that was on in the day; `[0,0,0]` for none |
+| `fltp` | 1 where not all of the faults could be read: `flt` has those that were seen, and there may have been others. Where none was seen, both are left out |
 | `ai`, `ao` | The controller's counters of what went into the battery and out of LOAD, in 0.1Ah. They run on through a restart of the Client, and the Server takes the day's amount from two reports |
 | `pm`, `vmp`, `voc` | The best sweep of the panel in the day: the most power it could give (W), the voltage of that power, and its voltage without load. The controller makes these sweeps by itself, to find the panel's best power. A day in which it made none has none of the three |
 | `ta` | The lowest and highest temperature inside the controller, °C |

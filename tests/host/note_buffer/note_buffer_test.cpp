@@ -140,6 +140,7 @@ static int gStatFailsTimes = -1;  // ... so many times, then it goes through aga
 static int gStatFailsAfter = 0;  // ... after so many looks at that path that still go through
 static int gStats = 0;  // stat() calls: the looks at the folder
 static bool gAppendsFail = false;  // fopen(..., "a") fails with EIO
+static bool gAppendWritesFail = false;  // a write to the buffer (a note's append) fails for no room
 // The close of a note's append says no after the note reached the flash: LittleFS wrote the
 // buffer's entry in the folder, and its read of what it wrote failed. The next file call is then
 // shown the folder as it was before (gOlderViewNext): to it the buffer is without that note.
@@ -364,6 +365,11 @@ static bool tmpWriteFails(FILE *fp) {
 }
 __attribute__((format(printf, 2, 3))) static int h_fprintf(FILE *fp, const char *format, ...) {
   if (tmpWriteFails(fp)) return -1;
+  if (fp == gAppendHandle && gAppendWritesFail) {
+    errno = ENOSPC;
+    dataCallFailed();
+    return -1;
+  }
   va_list args;
   va_start(args, format);
   const int n = vfprintf(fp, format, args);
@@ -730,6 +736,7 @@ static void clean(const char *name) {
   gLookAfterWriteFails = false;
   gLookAfterReadFails = false;
   gAppendsFail = false;
+  gAppendWritesFail = false;
   gAppendCloseFails = false;
   gLookAfterAppendCloseFails = false;
   gOlderViewIsWithoutTheBuffer = false;
@@ -797,9 +804,17 @@ static void noneOpen(const char *call) {
   gTmpWriteHandle = nullptr;
   gTmpReadHandles.clear();
 }
-static void note(int i) {
-  bufferNoteForRetry("alarm.qo", payload(i).c_str(), true);
+static bool endsWith(const std::string &text, const std::string &end) {
+  return text.size() >= end.size() && text.compare(text.size() - end.size(), std::string::npos, end) == 0;
+}
+// Its caller is told that the note is in the buffer only where it is, as the newest one; and that it
+// is lost where it is not, or where its write or the close after it failed.
+static bool note(int i) {
+  const bool buffered = bufferNoteForRetry("alarm.qo", payload(i).c_str(), true);
   noneOpen("a note");
+  const bool there = endsWith(contents(LOG), line(i));
+  CHECK(buffered ? there : !there || gAppendWritesFail || gAppendCloseFails);
+  return buffered;
 }
 // A note the Notecard refuses for ever, and how the buffer holds it.
 static void refusedNote(int i) {
@@ -838,9 +853,6 @@ static void appendWhoseCloseFails(int i, bool lookFailsOnce = false) {
   }
   gAppendCloseFails = false;
   gLookAfterAppendCloseFails = false;
-}
-static bool endsWith(const std::string &text, const std::string &end) {
-  return text.size() >= end.size() && text.compare(text.size() - end.size(), std::string::npos, end) == 0;
 }
 // What a start is for the note buffer: the client's memory is new, so no wait is left, and
 // recoverOrphanedTmpFiles() runs.
@@ -956,12 +968,45 @@ int main(int argc, char **argv) {
   CHECK(gStats == 2);
   // ... a note goes out to the file it was for, and with "sync" only when it was queued so.
   clean("1 a note's file and sync");
-  bufferNoteForRetry("daily.qo", "{\"d\":1}", false);
-  bufferNoteForRetry("alarm.qo", "{\"a\":2}", true);
+  CHECK(bufferNoteForRetry("daily.qo", "{\"d\":1}", false));
+  CHECK(bufferNoteForRetry("alarm.qo", "{\"a\":2}", true));
   CHECK(files("daily.qo\t0\t{\"d\":1}\nalarm.qo\t1\t{\"a\":2}\n", NONE));
   flush();
   CHECK(notecard.sent.size() == 2 && notecard.sent[0] == "daily.qo {\"d\":1}" &&
         notecard.sent[1] == "alarm.qo {\"a\":2} sync");
+
+  // ... and who buffers a note is told whether it is there, as an alarm that is told once goes by
+  // it (publishNote()): a long note is, by the size of the C library's own buffer and beyond it,
+  clean("1 a note is in the buffer");
+  CHECK(note(1));
+  for (size_t size : {1000u, 1024u, 1025u, 2100u}) {
+    const std::string body = "{\"p\":\"" + std::string(size, 'x') + "\"}";
+    CHECK(bufferNoteForRetry("daily.qo", body.c_str(), true) && endsWith(contents(LOG), "daily.qo\t1\t" + body + "\n"));
+  }
+  // ... one whose write fails is not, nor does it hide the notes before it,
+  clean("1 a note's write fails");
+  CHECK(note(1));
+  Serial.printed.clear();
+  gAppendWritesFail = true;
+  CHECK(!note(2) && files(line(1), NONE));
+  CHECK(printed("Note buffer failed to take the payload") && !printed("Note buffered for retry"));
+  gAppendWritesFail = false;
+  CHECK(note(3) && files(line(1) + line(3), NONE));
+  // ... one whose close fails counts as lost, though it can be there: its caller then sends it
+  // twice, and not never,
+  clean("1 a note's close fails");
+  gAppendCloseFails = true;
+  CHECK(!note(1) && files(line(1), NONE));
+  CHECK(printed("Note buffer failed to take the payload") && !printed("Note buffered for retry"));
+  gAppendCloseFails = false;
+  // ... and so does one for which the buffer does not open, or is not to be written now.
+  clean("1 a note's buffer does not open");
+  gAppendsFail = true;
+  CHECK(!note(1) && files(NONE, NONE) && printed("Failed to open note buffer; dropping payload"));
+  clean("1 a note's buffer cannot be written now");
+  put(TMP, line(1));
+  gRenamesFail = true;
+  CHECK(!note(2) && files(NONE, line(1)));
 
   // 2. A flush that sends some keeps the rest. Its rewrite goes through pending_notes.tmp, which
   //    takes the buffer's place in one rename.
@@ -2965,7 +3010,7 @@ int main(int argc, char **argv) {
   mbedFS = nullptr;
   {
     const int callsBefore = gFileCalls;
-    note(2);
+    CHECK(!note(2));
     flush();
     prune();
     CHECK(gFileCalls == callsBefore && files(line(1), NONE) && notecard.sent.empty());

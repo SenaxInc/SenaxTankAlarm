@@ -764,6 +764,7 @@ static void freshServer() {
   gPanelClientCount = 0;
   memset((void *)&gPanelWaiting, 0, sizeof(gPanelWaiting));  // nothing waits: as the sketch starts
   memset((void *)&gPanelReportsTaken, 0, sizeof(gPanelReportsTaken));  // no report taken yet
+  memset((void *)&gChargerReportsTaken, 0, sizeof(gChargerReportsTaken));
   gPanelDaysTaken = false;
   gPanelDaysLoadTries = 0;
   gPanelDaysLoadMillis = 0;
@@ -840,6 +841,7 @@ static void loseRam(const std::vector<std::string> &cachedClients) {
   gPanelClientCount = 0;
   memset((void *)&gPanelWaiting, 0, sizeof(gPanelWaiting));  // nothing waits: as the sketch starts
   memset((void *)&gPanelReportsTaken, 0, sizeof(gPanelReportsTaken));  // no report taken yet
+  memset((void *)&gChargerReportsTaken, 0, sizeof(gChargerReportsTaken));
   gPanelDaysTaken = false;
   gPanelDaysLoadTries = 0;
   gPanelDaysLoadMillis = 0;
@@ -12970,14 +12972,19 @@ static void testChargerAlarmsTwice() {
   CHECK(gSms.size() == 2 && gSms[1].rfind("Farm: battery 11.7V;", 0) == 0);
 }
 
-// A daily report of Silas for the day that ends `day` days after kDay0, with the charger's block.
-static void chargerDay(uint32_t day, const std::string &chg, const char *solar = "\"bv\":12.9,\"av\":0.3") {
-  const uint32_t end = kDay0 + day * kDaySec;
-  gNow = (double)end + 40.0;
-  const std::string json = std::string("{\"c\":\"") + kSilas + "\",\"s\":\"Silas\",\"t\":" + std::to_string(end) +
+// A daily report with the charger's block, of the client `uid` with the time `t`, that reaches
+// Notehub `at` seconds after kDay0, and the server 10 seconds later.
+static void chargerReport(uint32_t t, uint32_t at, const std::string &chg, const char *solar = "\"bv\":12.9,\"av\":0.3",
+                          const char *uid = kSilas) {
+  gNow = (double)kDay0 + at + 10.0;
+  const std::string json = std::string("{\"c\":\"") + uid + "\",\"s\":\"Silas\",\"t\":" + std::to_string(t) +
                            ",\"p\":0,\"v\":12.9,\"vs\":\"mppt\",\"solar\":{" + solar + (chg.empty() ? "" : ",\"chg\":" + chg) +
                            "},\"sensors\":[],\"m\":false}";
-  dailyHandled(json.c_str(), (double)end + 30.0);
+  dailyHandled(json.c_str(), gNow - 10.0);
+}
+// That of Silas for the day that ends `day` days after kDay0.
+static void chargerDay(uint32_t day, const std::string &chg, const char *solar = "\"bv\":12.9,\"av\":0.3") {
+  chargerReport(kDay0 + day * kDaySec, day * kDaySec + 30, chg, solar);
 }
 
 static void testChargerInDailyReports() {
@@ -13005,12 +13012,14 @@ static void testChargerInDailyReports() {
   chargerAlarm(2 * kDaySec + 3600, "load_cut_near", ",\"lvd\":11.12");
   chargerDay(3, "{\"ls\":1,\"cut\":1,\"lvd\":11.12,\"flt\":[0,0,0],\"ai\":66211,\"ao\":5052}");
   CHECK_TEXT(chargerJson(), "{\"at\":1796630400,\"ls\":1,\"cut\":1,\"lvd\":11.12,\"flt\":\"\",\"ai\":0,\"ao\":18,\"ah\":24}");
-  // A link that is down as the report is made: what the day brought, and nothing of LOAD.
-  chargerDay(4, "{\"flt\":[0,2,0],\"th\":20}", "\"scOk\":0,\"scOkEver\":1");
-  CHECK_TEXT(chargerJson(), "{\"at\":1796716800,\"lvd\":11.12,\"flt\":\"overload on LOAD\",\"al\":1,\"th\":20}");
+  // A link that is down as the report is made: what the day brought, and nothing of LOAD. The fault
+  // that it brought has the client's mark that there may have been others.
+  chargerDay(4, "{\"flt\":[0,2,0],\"fltp\":1,\"th\":20}", "\"scOk\":0,\"scOkEver\":1");
+  const std::string fourth = "{\"at\":1796716800,\"lvd\":11.12,\"flt\":\"overload on LOAD\",\"al\":1,\"fltp\":1,\"th\":20}";
+  CHECK_TEXT(chargerJson(), fourth);
   // Without the link all day there is no block, and the page keeps the day before, with its time.
   chargerDay(5, "", "\"scOk\":0,\"scOkEver\":1");
-  CHECK_TEXT(chargerJson(), "{\"at\":1796716800,\"lvd\":11.12,\"flt\":\"overload on LOAD\",\"al\":1,\"th\":20}");
+  CHECK_TEXT(chargerJson(), fourth);
   // The amp hours of the days in between, once the totals come again.
   chargerDay(6, "{\"ls\":1,\"lvd\":11.12,\"flt\":[0,0,0],\"ai\":66500,\"ao\":5106}");
   CHECK_TEXT(chargerJson(), "{\"at\":1796889600,\"ls\":1,\"lvd\":11.12,\"flt\":\"\",\"ai\":289,\"ao\":54,\"ah\":72}");
@@ -13032,12 +13041,11 @@ static void testChargerInDailyReports() {
 // Notes that arrive after a newer one: whether an alarm is still told, and what the page has then.
 static void testChargerLateNotes() {
   const uint32_t before = kDaySec - 1800;  // half an hour before the report of day 1
-  const char *const linkDown = "\"scOk\":0,\"scOkEver\":1";
 
   // The warning was held up on its way, and the report that overtook it could not read how LOAD
   // stands: nothing says otherwise, so it is told. The page goes by the report: LOAD not known.
   freshServer();
-  chargerDay(1, "{\"lvd\":11.4,\"flt\":[0,0,0]}", linkDown);
+  chargerDay(1, "{\"lvd\":11.4,\"flt\":[0,0,0]}");
   chargerAlarm(before, "load_cut_near", ",\"lvd\":11.5", true, 1900);
   CHECK_TEXT(newTexts(), kNearText);
   CHECK_TEXT(chargerJson(), "{\"at\":1796457600,\"lvd\":11.4,\"flt\":\"\"}");
@@ -13049,7 +13057,8 @@ static void testChargerLateNotes() {
   CHECK_TEXT(chargerJson(), "{\"at\":1796457600,\"ls\":1,\"lvd\":11.4,\"flt\":\"\"}");
 
   // A fault: the report has the faults of the time up to it. Told where that one is among them, or
-  // where the report could not read them; not told where the report says that there were none.
+  // where the report could not read them, or not all of them; not told where the report says that
+  // there were none, or others alone.
   freshServer();
   chargerDay(1, "{\"ls\":1,\"flt\":[0,1,0]}");
   chargerAlarm(before, "charger_fault", ",\"flt\":[0,1,0]", true, 1900);
@@ -13059,6 +13068,16 @@ static void testChargerLateNotes() {
   chargerAlarm(before, "charger_fault", ",\"flt\":[0,1,0]", true, 1900);
   CHECK_TEXT(newTexts(), "Silas: the solar charger reports: short circuit on LOAD (battery 11.7V).\n");
   CHECK_TEXT(chargerJson(), "{\"at\":1796457600,\"ls\":1}");
+  freshServer();
+  chargerDay(1, "{\"ls\":1,\"flt\":[0,2,0],\"fltp\":1}");
+  chargerAlarm(before, "charger_fault", ",\"flt\":[0,1,0]", true, 1900);
+  CHECK_TEXT(newTexts(), "Silas: the solar charger reports: short circuit on LOAD (battery 11.7V).\n");
+  CHECK_TEXT(chargerJson(), "{\"at\":1796457600,\"ls\":1,\"flt\":\"overload on LOAD\",\"al\":1,\"fltp\":1}");
+  freshServer();
+  chargerDay(1, "{\"ls\":1,\"flt\":[0,2,0]}");
+  chargerAlarm(before, "charger_fault", ",\"flt\":[0,1,0]", true, 1900);
+  CHECK_TEXT(newTexts(), "");
+  CHECK_TEXT(chargerJson(), "{\"at\":1796457600,\"ls\":1,\"flt\":\"overload on LOAD\",\"al\":1}");
   freshServer();
   chargerDay(1, "{\"ls\":1,\"flt\":[0,0,0]}");
   chargerAlarm(before, "charger_fault", ",\"flt\":[0,1,0]", true, 1900);
@@ -13072,6 +13091,45 @@ static void testChargerLateNotes() {
   chargerAlarm(kDaySec + 6, "charger_fault", ",\"flt\":[0,1,0]");
   chargerDay(1, "{\"ls\":1,\"cut\":1,\"lvd\":11.4,\"flt\":[0,2,0],\"th\":23}");
   CHECK_TEXT(chargerJson(), "{\"at\":1796457606,\"ls\":3,\"cut\":2,\"lvd\":11.5,\"flt\":\"short circuit on LOAD, overload on LOAD\",\"al\":1,\"th\":23}");
+}
+
+// A daily report that reaches the server a second time, in a note with another time at Notehub
+// (panelday::ReportsTaken). One from a client whose clock is not set, or runs ahead, goes by the time
+// of each note: the second is no newer word on the charger.
+static void testChargerReportTwice() {
+  const uint32_t yearsAhead = 2000000000UL;
+  for (const uint32_t t : {(uint32_t)0, yearsAhead}) {
+    const std::string first = "{\"ls\":1,\"lvd\":11.5,\"flt\":[0,0,0],\"ai\":66126,\"ao\":5016}";
+    const std::string second = "{\"ls\":1,\"lvd\":11.6,\"flt\":[0,0,0],\"ai\":66211,\"ao\":5034,\"th\":23}";
+    freshServer();
+    chargerReport(t, kDaySec, first);
+    chargerReport(t, 2 * kDaySec, second);
+    const std::string told = "{\"at\":1796544000,\"ls\":1,\"lvd\":11.6,\"flt\":\"\",\"ai\":85,\"ao\":18,\"ah\":24,\"th\":23}";
+    CHECK_TEXT(chargerJson(), told);
+    const ClientMetadata *meta = findClientMetadata(kSilas);
+    CHECK(meta != nullptr);
+    if (!meta) return;
+    // The last one again at once, and both again an hour and more later.
+    chargerReport(t, 2 * kDaySec + 25, second);
+    chargerReport(t, 2 * kDaySec + 4000, second);
+    chargerReport(t, 2 * kDaySec + 4100, first);
+    CHECK_TEXT(chargerJson(), told);
+    CHECK(meta->chargerAhIn == 66211 && meta->chargerAhOut == 5034 && meta->chargerAhEpoch == kDay0 + 2 * kDaySec);
+    // LOAD went off and a fault came on since: they stay.
+    chargerAlarm(2 * kDaySec + 7200, "load_cut", ",\"lvd\":11.5");
+    chargerAlarm(2 * kDaySec + 7201, "charger_fault", ",\"flt\":[0,2,0]");
+    const std::string off = "{\"at\":1796551201,\"ls\":3,\"cut\":2,\"lvd\":11.5,\"flt\":\"overload on LOAD\",\"al\":1,"
+                            "\"ai\":85,\"ao\":18,\"ah\":24,\"th\":23}";
+    CHECK_TEXT(chargerJson(), off);
+    chargerReport(t, 2 * kDaySec + 7300, second);
+    CHECK_TEXT(chargerJson(), off);
+    // The next day's is another one, and has the amp hours since the day before.
+    chargerReport(t, 3 * kDaySec, "{\"ls\":1,\"lvd\":11.6,\"flt\":[0,0,0],\"ai\":66300,\"ao\":5052}");
+    CHECK_TEXT(chargerJson(), "{\"at\":1796630400,\"ls\":1,\"lvd\":11.6,\"flt\":\"\",\"ai\":89,\"ao\":18,\"ah\":24}");
+    // And so is that of another client, with the same figures.
+    chargerReport(t, 3 * kDaySec + 60, second, "\"bv\":12.9,\"av\":0.3", "dev:860000000000002");
+    CHECK_TEXT(chargerJson("dev:860000000000002"), "{\"at\":1796630460,\"ls\":1,\"lvd\":11.6,\"flt\":\"\",\"th\":23}");
+  }
 }
 
 // The totals are in flash, so the report after a restart of the server has its day's amp hours. The
@@ -13232,6 +13290,7 @@ int main() {
   testChargerAlarmsTwice();
   testChargerInDailyReports();
   testChargerLateNotes();
+  testChargerReportTwice();
   testChargerTotalsOverARestart();
   CHECK(gOpenFiles == 0);
   remove(hostPath(kDaysFile).c_str());

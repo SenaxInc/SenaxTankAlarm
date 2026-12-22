@@ -34,8 +34,6 @@ static char     sSolarLastModbusError[40] = {0};
 static uint16_t sSolarLastFailAddress = 0;
 static uint16_t sSolarLastResponseMs = 0;
 static bool     sSolarLastReadImplausible = false;
-// Whether a request of the poll got no answer (SolarManager::lastPollClean()).
-static bool     sSolarPollMissed = false;
 // The last request that got no answer, of a poll's or of readExtra()'s: see solarLineQuiet().
 static bool     sSolarUnanswered = false;
 static uint32_t sSolarUnansweredMs = 0;
@@ -64,8 +62,8 @@ static char     sSolarLastErrorTag[8]  = {0};  // short tag: "to"|"crc"|"ida"|"i
 static uint8_t  sSetpointPlausibilityRejects = 0;
 #define SOLAR_SETPOINT_PROBE_MAX_REJECTS 3
 // After a probe that got no value (no answer, or a refusal) so many polls go without one. A
-// controller that never answers at these addresses would otherwise cost every poll the time-outs,
-// and leave none clean (lastPollClean()), so that its other registers would never be read.
+// controller that never answers at these addresses would otherwise cost every poll a time-out, and
+// leave none clean (lastPollClean()), so that its other registers would never be read.
 static uint8_t  sSetpointProbeRest = 0;
 #define SOLAR_SETPOINT_PROBE_REST_POLLS 10
 
@@ -150,7 +148,6 @@ static void captureSolarModbusError(uint16_t address, uint16_t elapsedMs) {
   }
   sSolarLastModbusError[i] = '\0';
   if (!solarErrorIsRefusal(sSolarLastModbusError)) {
-    sSolarPollMissed = true;
     noteSolarMiss();
   }
   // R1/R5: classify the error text into a short tag so the per-bucket counter
@@ -211,49 +208,21 @@ static bool readInputRegisters(uint8_t slaveId, uint16_t startAddress, uint8_t c
   return true;
 }
 
-static bool readRegistersWithFallback(uint8_t slaveId, uint16_t startAddress, uint8_t count, uint16_t *buffer, uint8_t &cachedFC, bool fastFail = false) {
-  if (cachedFC == 3) {
-    if (readHoldingRegisters(slaveId, startAddress, count, buffer)) {
+// Reads by the function code that the charger is known to answer (3 where none is known yet), or by
+// the other one with `otherFirst`. Where the charger refuses the first, the second follows at once:
+// a refusal is an answer. After a request without one it does not: the reply to that may still
+// come (solarLineQuiet()). The function code that is answered is the known one from then on, and
+// only an answer changes it: a single transient timeout on a known-good FC03 device must not force
+// permanent FC04 re-probing on every subsequent poll (R-4 hardening, v2.0.45).
+static bool readRegistersWithFallback(uint8_t slaveId, uint16_t startAddress, uint8_t count, uint16_t *buffer, uint8_t &cachedFC, bool otherFirst = false) {
+  const bool inputFirst = (cachedFC == 4) != otherFirst;
+  for (uint8_t i = 0; i < 2 && !sSolarUnanswered; ++i) {
+    const bool input = inputFirst != (i > 0);
+    if (input ? readInputRegisters(slaveId, startAddress, count, buffer)
+              : readHoldingRegisters(slaveId, startAddress, count, buffer)) {
+      cachedFC = input ? 4 : 3;
       return true;
     }
-    // Primary FC failed. Try the alternate WITHOUT discarding the cache first: a single
-    // transient timeout on a known-good FC03 device must not force permanent FC04
-    // re-probing on every subsequent poll (R-4 hardening, v2.0.45). Only switch the cache
-    // if the alternate FC genuinely answers.
-    //
-    // Fix S3 (Part A, v2.0.49): when the caller passes fastFail=true (the bus has already
-    // produced one or more consecutive failures and is most likely dead), SKIP the
-    // alternate-FC probe. We do not discard the cache — R-4 is preserved — we just stop
-    // wasting ~1 s per failed read on a known-dead bus. The cooperative pulse sampler can
-    // then continue running between polls instead of being starved for up to 6 s.
-    if (!fastFail && readInputRegisters(slaveId, startAddress, count, buffer)) {
-      cachedFC = 4;
-      return true;
-    }
-    ++sSolarModbusErrorCount;
-    incrementSolarErrorBucket();  // R5
-    return false;
-  } else if (cachedFC == 4) {
-    if (readInputRegisters(slaveId, startAddress, count, buffer)) {
-      return true;
-    }
-    if (!fastFail && readHoldingRegisters(slaveId, startAddress, count, buffer)) {
-      cachedFC = 3;
-      return true;
-    }
-    ++sSolarModbusErrorCount;
-    incrementSolarErrorBucket();  // R5
-    return false;
-  }
-
-  // Uncached: try holding first, then input
-  if (readHoldingRegisters(slaveId, startAddress, count, buffer)) {
-    cachedFC = 3;
-    return true;
-  }
-  if (readInputRegisters(slaveId, startAddress, count, buffer)) {
-    cachedFC = 4;
-    return true;
   }
   ++sSolarModbusErrorCount;
   incrementSolarErrorBucket();  // R5
@@ -268,16 +237,17 @@ static bool readRegistersWithFallback(uint8_t slaveId, uint16_t startAddress, ui
 // running but every poll fails" (scOk:0) while the single-register startup probe in begin() succeeds.
 // Returns true only if EVERY register reads OK, and SHORT-CIRCUITS on the first failure so a dead
 // bus costs one read, not 'count' reads. The watchdog is kicked before each read because a
-// slow-but-responding bus can take up to one Modbus timeout per register.
+// slow-but-responding bus can take up to one Modbus timeout per register. With `otherFirst` the
+// first register is asked for by the other function code first.
 static bool readRegistersIndividually(uint8_t slaveId, uint16_t startAddress, uint8_t count,
-                                      uint16_t *buffer, uint8_t &cachedFC, bool fastFail = false) {
+                                      uint16_t *buffer, uint8_t &cachedFC, bool otherFirst = false) {
   for (uint8_t i = 0; i < count; ++i) {
 #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
     TANKALARM_WATCHDOG_KICK(Watchdog::get_instance());
 #elif defined(ARDUINO_ARCH_STM32)
     IWatchdog.reload();
 #endif
-    if (!readRegistersWithFallback(slaveId, (uint16_t)(startAddress + i), 1, &buffer[i], cachedFC, fastFail)) {
+    if (!readRegistersWithFallback(slaveId, (uint16_t)(startAddress + i), 1, &buffer[i], cachedFC, otherFirst && i == 0)) {
       return false;
     }
   }
@@ -285,7 +255,7 @@ static bool readRegistersIndividually(uint8_t slaveId, uint16_t startAddress, ui
 }
 
 SolarManager::SolarManager() 
-  : _initialized(false), _lastPollMillis(0), _noChargeConsecutivePolls(0), _cachedHoldingFC(0) {
+  : _initialized(false), _lastPollMillis(0), _noChargeConsecutivePolls(0), _cachedHoldingFC(0), _pollTries(0) {
   memset(&_data, 0, sizeof(SolarData));
   memset(&_config, 0, sizeof(SolarConfig));
   
@@ -311,13 +281,6 @@ bool SolarManager::begin(const SolarConfig& config) {
   }
   
   setConfig(config);
-
-  // The reader may be started again right after a request that got no answer (new settings): the
-  // reply to that one must not answer the first request of this start (solarLineQuiet()).
-  while (!solarLineQuiet()) {
-    TANKALARM_WATCHDOG_KICK(Watchdog::get_instance());
-    delay(100);
-  }
   
   // Initialize Modbus RTU Client
   // Arduino Opta RS485 uses the built-in RS485 interface.
@@ -377,27 +340,22 @@ bool SolarManager::begin(const SolarConfig& config) {
   sSetpointPlausibilityRejects = 0;  // v2.1.5: re-arm the setpoint probe on re-init
   sSetpointProbeRest = 0;
   
-  // Probe both holding and input register models before first full poll.
-  uint16_t startupProbe = 0;
-  bool startupHolding = readHoldingRegisters(_config.modbusSlaveId, SS_REG_BATTERY_VOLTAGE, 1, &startupProbe);
-  bool startupInput = false;
-  if (!startupHolding) {
-    startupInput = readInputRegisters(_config.modbusSlaveId, SS_REG_BATTERY_VOLTAGE, 1, &startupProbe);
-  }
+  // The first poll, here, as much hangs on the battery's voltage at the start. It finds the function
+  // code that the charger answers. Its tries wait for the line in this place, the first one too: the
+  // reader may be started again (new settings) right after a request that got no answer.
+  _cachedHoldingFC = 0;
+  _pollTries = 0;
+  do {
+    while (!solarLineQuiet()) {
+      TANKALARM_WATCHDOG_KICK(Watchdog::get_instance());
+      delay(100);
+    }
+  } while (!readRegisters());
 
-  if (startupHolding) {
-    _cachedHoldingFC = 3;
-    Serial.println(F("Solar: Startup probe OK via FC03 (holding)"));
-  } else if (startupInput) {
-    _cachedHoldingFC = 4;
-    Serial.println(F("Solar: Startup probe OK via FC04 (input)"));
+  if (_data.lastPollOk) {
+    Serial.println(_cachedHoldingFC == 4 ? F("Solar: Startup probe OK via FC04 (input)")
+                                         : F("Solar: Startup probe OK via FC03 (holding)"));
   } else {
-    _cachedHoldingFC = 0;
-    Serial.println(F("Solar: Startup probe failed for both FC03 and FC04"));
-  }
-
-  // Do an initial full read to populate the data cache when possible.
-  if (!readRegisters()) {
     Serial.println(F("Solar: Modbus transport initialized, but full initial read failed"));
   }
   
@@ -420,27 +378,28 @@ bool SolarManager::poll(unsigned long nowMillis) {
     return false;  // Not active — no data
   }
   
-  // Check if it's time to poll
+  // Check if it's time to poll. A poll that is under way goes on.
   unsigned long intervalMs = (unsigned long)_config.pollIntervalSec * 1000UL;
-  if (nowMillis - _lastPollMillis < intervalMs) {
+  if (_pollTries == 0 && nowMillis - _lastPollMillis < intervalMs) {
     return false;  // Not due yet — use isCommunicationOk() to distinguish from failure
   }
 
-  // Due, but the reply to the last request before this one may still come, and the poll would take
-  // it for the battery's voltage: at a short interval, or after readExtra() got no answer.
+  // Due, but the reply to the last request before this one may still come, and would be taken for
+  // the battery's voltage: at a try after the first, at a short interval, or after readExtra() got
+  // no answer.
   if (!solarLineQuiet()) {
     return false;
   }
   
-  _lastPollMillis = nowMillis;
-  readRegisters();
-  return true;
+  if (_pollTries == 0) {
+    _lastPollMillis = nowMillis;
+  }
+  return readRegisters();
 }
 
 bool SolarManager::readRegisters() {
   bool success = true;
   SolarData nextData = _data;
-  sSolarPollMissed = false;
 
   // A poll reads the four live values alone, and stands or falls with them. The controller's
   // other registers (faults, LOAD's state and cut-off, sweep, counters, temperatures) are read
@@ -454,40 +413,32 @@ bool SolarManager::readRegisters() {
   // register would short-circuit readRegistersIndividually() and fail the whole poll.
   // realtimeRegs index map: [0]=battV [1]=arrV [2]=chargeI [3]=loadI.
   uint16_t realtimeRegs[4];
+  // Two contiguous single-register reads, skipping the unused 0x000A in between.
+  // readRegistersIndividually() reads count=1 per Modbus transaction (the bench-verified
+  // transaction the MRC-1/SunSaver answers) and kicks the WDT per register.
+  // Every second try asks by the other function code first: a controller that only answers that one
+  // is found, and a reply to the try before that comes later still does not fit.
+  const bool otherFirst = (_pollTries % 2) == 1;
+  const bool realtimeOk =
+      readRegistersIndividually(_config.modbusSlaveId, SS_REG_BATTERY_VOLTAGE, 2, &realtimeRegs[0], _cachedHoldingFC, otherFirst) &&
+      readRegistersIndividually(_config.modbusSlaveId, SS_REG_CHARGE_CURRENT, 2, &realtimeRegs[2], _cachedHoldingFC);
+
   // Bounded retry around the VERIFIED realtime registers only. A single transient
   // RS-485 disturbance otherwise fails the entire poll, and after
   // SOLAR_COMM_FAILURE_THRESHOLD such polls the client would raise a false comm-failure
-  // alarm. The watchdog is kicked before EVERY attempt and (via readRegistersIndividually)
-  // before each register, so the retry loop can never starve it.
+  // alarm. The next try is poll()'s to make, once the line is quiet.
   //
   // Fix S3 (Part B, v2.0.49): once we have ANY consecutive failure already on record
-  // the bus is most likely dead. Cap the retry loop to 1 attempt and propagate
-  // fastFail down so each register read also skips its alternate-FC probe. Worst-case
-  // dead-bus blocking drops from ~6.2 s to ~1 s per poll, which keeps the cooperative
-  // pulse sampler running between polls. Once a poll succeeds, _data.consecutiveErrors
-  // resets to 0 and full retry/dual-FC behavior is restored (so R-4 hardening still
-  // absorbs the first transient).
-  const bool fastFail = (_data.consecutiveErrors >= 1);
-  const uint8_t maxAttempts = fastFail ? 1 : SOLAR_REALTIME_MAX_ATTEMPTS;
-  bool realtimeOk = false;
-  for (uint8_t attempt = 0; attempt < maxAttempts; ++attempt) {
-#if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
-    TANKALARM_WATCHDOG_KICK(Watchdog::get_instance());
-#elif defined(ARDUINO_ARCH_STM32)
-    IWatchdog.reload();
-#endif
-    if (attempt > 0) {
-      delay(SOLAR_RETRY_DELAY_MS);  // brief settle before re-attempting (short, WDT-safe)
-    }
-    // Two contiguous single-register reads, skipping the unused 0x000A in between.
-    // readRegistersIndividually() reads count=1 per Modbus transaction (the bench-verified
-    // transaction the MRC-1/SunSaver answers) and kicks the WDT per register.
-    if (readRegistersIndividually(_config.modbusSlaveId, SS_REG_BATTERY_VOLTAGE, 2, &realtimeRegs[0], _cachedHoldingFC, fastFail) &&
-        readRegistersIndividually(_config.modbusSlaveId, SS_REG_CHARGE_CURRENT, 2, &realtimeRegs[2], _cachedHoldingFC, fastFail)) {
-      realtimeOk = true;
-      break;
-    }
+  // the bus is most likely dead: one try a poll then, which blocks for one time-out, so the
+  // cooperative pulse sampler keeps running between polls. Once a poll succeeds,
+  // _data.consecutiveErrors resets to 0 and the retries are back. While it is not known which
+  // function code the charger answers, a poll has two tries, one by each.
+  const uint8_t maxTries = _cachedHoldingFC == 0 ? 2 : _data.consecutiveErrors >= 1 ? 1 : SOLAR_REALTIME_MAX_ATTEMPTS;
+  if (!realtimeOk && _pollTries + 1 < maxTries) {
+    ++_pollTries;
+    return false;
   }
+  _pollTries = 0;
 
   if (realtimeOk) {
 #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
@@ -675,7 +626,7 @@ bool SolarManager::readRegisters() {
   // Update derived status
   updateHealthStatus();
   
-  return success;
+  return true;
 }
 
 float SolarManager::scaleVoltage(uint16_t raw) const {
@@ -723,11 +674,11 @@ void SolarManager::resetModbusErrorStats() {
   sSolarErrOther = 0;
 }
 
-bool SolarManager::lastPollClean() const { return _data.lastPollOk && !sSolarPollMissed; }
+bool SolarManager::lastPollClean() const { return _data.lastPollOk && !sSolarUnanswered; }
 
 SolarManager::ExtraRead SolarManager::readExtra(uint16_t address, uint16_t *word) {
-  if (!_initialized || (_cachedHoldingFC != 3 && _cachedHoldingFC != 4)) {
-    return EXTRA_READ_MISSED;  // no poll has found the function code that the charger answers
+  if (!_initialized || sSolarUnanswered || (_cachedHoldingFC != 3 && _cachedHoldingFC != 4)) {
+    return EXTRA_READ_MISSED;  // a late reply can still come, or no poll has found the function code
   }
   TANKALARM_WATCHDOG_KICK(Watchdog::get_instance());
   drainRS485Rx();
@@ -1023,7 +974,7 @@ SolarManager::ChemistryCheck SolarManager::verifyChemistry(uint8_t expectedType,
 #else // Platform not supported
 
 // Stub implementation for non-RS485 platforms
-SolarManager::SolarManager() : _initialized(false), _lastPollMillis(0), _noChargeConsecutivePolls(0), _cachedHoldingFC(0) {
+SolarManager::SolarManager() : _initialized(false), _lastPollMillis(0), _noChargeConsecutivePolls(0), _cachedHoldingFC(0), _pollTries(0) {
   memset(&_data, 0, sizeof(SolarData));
   memset(&_config, 0, sizeof(SolarConfig));
 }

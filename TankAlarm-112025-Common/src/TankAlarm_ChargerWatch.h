@@ -9,9 +9,9 @@
  *
  * The client reads a few of these registers after a poll (Rounds): LOAD's state and its cut-off
  * every time, and one group of the others in turn, so that each group comes round every GROUPS
- * polls. It does so only after a poll whose own requests were all answered at the first try, and
- * stops at the first request that gets no answer (SolarManager::lastPollClean() says why). A
- * register that the controller refuses is passed over.
+ * polls. It does so only after a poll that succeeded, and stops at the first request that gets no
+ * answer (SolarManager::lastPollClean() says why). A register that the controller refuses is passed
+ * over, and one that never answers costs a few rounds, not all.
  *
  * What the client makes of them (Watch), and tells the server:
  *
@@ -92,7 +92,7 @@ inline bool any(const Words &w) { return w.array != 0 || w.load != 0 || w.alarms
 // something else, and then nothing of that word is taken. True where all three are.
 inline bool keepKnown(Words *w) {
   const bool array = (w->array & ~SS_ARRAY_FAULT_KNOWN) == 0, load = (w->load & ~SS_LOAD_FAULT_KNOWN) == 0,
-             alarms = (w->alarms & ~SS_ALARM_BITS) == 0;
+             alarms = (w->alarms & ~SS_ALARM_KNOWN) == 0;
   *w = words(array ? w->array : (uint16_t)0, load ? w->load : (uint16_t)0, alarms ? w->alarms : 0ul);
   return array && load && alarms;
 }
@@ -138,17 +138,26 @@ static const Condition CONDITIONS[] = {
 static const uint8_t CONDITION_COUNT = (uint8_t)(sizeof(CONDITIONS) / sizeof(CONDITIONS[0]));
 static_assert(sizeof(CONDITIONS) / sizeof(CONDITIONS[0]) <= 32, "a set of conditions is a word of 32 bits");
 
+// Of a set of conditions, those that raise an alarm.
+inline uint32_t alertsOf(uint32_t set) {
+  for (uint8_t i = 0; i < CONDITION_COUNT; ++i) {
+    if (!CONDITIONS[i].alert) {
+      set &= ~(1ul << i);
+    }
+  }
+  return set;
+}
 // The conditions that the words show, a bit for each of CONDITIONS; only those that raise an alarm
 // with `alertsOnly`.
 inline uint32_t conditionsOf(const Words &w, bool alertsOnly) {
   uint32_t set = 0;
   for (uint8_t i = 0; i < CONDITION_COUNT; ++i) {
     const Condition &c = CONDITIONS[i];
-    if ((c.alert || !alertsOnly) && ((w.array & c.array) != 0 || (w.load & c.load) != 0 || (w.alarms & c.alarms) != 0)) {
+    if ((w.array & c.array) != 0 || (w.load & c.load) != 0 || (w.alarms & c.alarms) != 0) {
       set |= 1ul << i;
     }
   }
-  return set;
+  return alertsOnly ? alertsOf(set) : set;
 }
 
 // Their names, with commas, in `size` characters: those that do not fit are counted ("+2 more").
@@ -203,17 +212,24 @@ inline float watts(uint16_t raw) { return (float)raw * SS_SCALE_POWER_12V / SS_S
 class Rounds {
  public:
   static const uint8_t GROUPS = 6;
+  // LOAD's state and its cut-off come before the groups, and a round ends at the first request
+  // without an answer. So one of the two that gave none in this many rounds in a row is left out of
+  // the next GROUPS - 1, again and again until it answers: the groups are read all the same.
+  static const uint8_t SILENT_ROUNDS = 3;
 
-  Rounds() : _turn(0) {}
+  Rounds() : _turn(0) {
+    _state.silent = _state.rest = 0;
+    _cutoff.silent = _cutoff.rest = 0;
+  }
 
-  // The reads after a poll that was answered throughout (SolarManager::lastPollClean()). `Bus` is
-  // the SolarManager.
+  // The reads after a poll that succeeded (SolarManager::lastPollClean()). `Bus` is the
+  // SolarManager.
   template <class Bus>
   Reads next(Bus &bus) {
     Reads r;
     memset(&r, 0, sizeof(r));
     uint16_t word = 0;
-    SolarManager::ExtraRead got = bus.readExtra(SS_REG_LOAD_STATE, &word);
+    SolarManager::ExtraRead got = readFirst(bus, SS_REG_LOAD_STATE, &_state, &word);
     if (got == SolarManager::EXTRA_READ_MISSED) {
       return r;
     }
@@ -221,7 +237,7 @@ class Rounds {
       r.hasState = true;
       r.state = (uint8_t)word;
     }
-    got = bus.readExtra(SS_REG_LOAD_CUTOFF, &word);
+    got = readFirst(bus, SS_REG_LOAD_CUTOFF, &_cutoff, &word);
     if (got == SolarManager::EXTRA_READ_MISSED) {
       return r;
     }
@@ -283,6 +299,28 @@ class Rounds {
   }
 
  private:
+  struct Answers {
+    uint8_t silent;  // rounds in a row in which the register gave no answer
+    uint8_t rest;    // rounds that still go without it
+  };
+  // One of the two registers that come before the groups; as if refused while it is left out.
+  template <class Bus>
+  static SolarManager::ExtraRead readFirst(Bus &bus, uint16_t address, Answers *a, uint16_t *word) {
+    if (a->rest > 0) {
+      --a->rest;
+      return SolarManager::EXTRA_READ_REFUSED;
+    }
+    const SolarManager::ExtraRead got = bus.readExtra(address, word);
+    if (got != SolarManager::EXTRA_READ_MISSED) {
+      a->silent = 0;
+    } else if (a->silent + 1 < SILENT_ROUNDS) {
+      ++a->silent;
+    } else {
+      a->rest = GROUPS - 1;
+    }
+    return got;
+  }
+
   // One request for each register, as the polls make them. False, and no more requests, where one
   // of them was not given.
   template <class Bus>
@@ -296,6 +334,7 @@ class Rounds {
   }
 
   uint8_t _turn;
+  Answers _state, _cutoff;
 };
 
 // ============================================================================
@@ -339,8 +378,11 @@ static const uint32_t CLEAR_SEC = 1800UL;
 // warning would stay for that long.
 static const uint8_t GAP_POLLS = 3;
 
-// A figure counts as the charger's present one for this many polls: twice around the groups.
+// A figure counts as the charger's present one for this many polls: twice around the groups. The
+// faults for ten times around: the controller keeps those of its day, so that one read later has
+// them too.
 static const uint8_t FRESH_POLLS = 2 * Rounds::GROUPS;
+static const uint8_t FAULTS_FRESH_POLLS = 10 * Rounds::GROUPS;
 
 // Totals above this are none: a controller reaches a million amp hours in no installation of ours,
 // and the two words the wrong way round would.
@@ -353,10 +395,11 @@ class Watch {
  public:
   Watch() { memset(&_s, 0, sizeof(_s)); }
 
-  // A poll after which nothing more was read: it failed, or not all of it was answered at once.
+  // A poll after which nothing more was read: it failed, or a request at its end got no answer.
   void missed() {
     age(&_s.stateFresh);
-    age(&_s.cutoffFresh);
+    age(&_s.liveFresh);
+    age(&_s.dayFresh);
     age(&_s.chargeFresh);
     age(&_s.loadFresh);
   }
@@ -370,12 +413,10 @@ class Watch {
     }
     if (r.hasCutoff) {
       const float v = volts(r.cutoff);
-      // A cut-off is a battery's voltage, and of the same bank as the battery's.
-      if (v >= 8.0f && v <= 32.0f && (v > SOLAR_24V_SYSTEM_MIN_V) == (batteryVolts > SOLAR_24V_SYSTEM_MIN_V)) {
-        _s.cutoffVolts = v;
-        _s.cutoffFresh = FRESH_POLLS;
-      } else {
-        _s.cutoffFresh = 0;
+      if (v < 8.0f || v > 32.0f) {
+        _s.cutoffVolts = 0.0f;  // no battery's voltage: the controller has no cut-off, or the register is another one
+      } else if ((v > SOLAR_24V_SYSTEM_MIN_V) == (batteryVolts > SOLAR_24V_SYSTEM_MIN_V)) {
+        _s.cutoffVolts = v;  // of the battery's own bank
       }
     }
     if (r.hasState) {
@@ -388,19 +429,21 @@ class Watch {
       _s.stateFresh = FRESH_POLLS;
       noteState(batteryVolts, nowMs);
     }
+    // The faults since the last daily report (`since`) are of the words that this poll read: what is
+    // on, and what the controller's day shows that the report had not already told. (That day ends
+    // after dark, the report's in the night.)
     if (r.hasLive) {
       _s.live = r.live;
-      _s.liveRead = keepKnown(&_s.live);
+      _s.liveFresh = keepKnown(&_s.live) ? FAULTS_FRESH_POLLS : (uint8_t)0;
+      _s.since = joined(_s.since, _s.live);
     }
     if (r.hasDay) {
       _s.day = r.day;
-      _s.dayRead = keepKnown(&_s.day);
+      _s.dayFresh = keepKnown(&_s.day) ? FAULTS_FRESH_POLLS : (uint8_t)0;
+      _s.dayReported = shared(_s.dayReported, _s.day);
+      _s.since = joined(_s.since, without(_s.day, _s.dayReported));
     }
     if (r.hasLive || r.hasDay) {
-      // For the daily report: what is on, and what the controller's day shows that the report before
-      // had not already told. (The controller's day ends after dark, the report's in the night.)
-      _s.dayReported = shared(_s.dayReported, _s.day);
-      _s.since = joined(_s.since, joined(_s.live, without(_s.day, _s.dayReported)));
       // What ended can raise an alarm again when it comes back.
       _s.faultsTold &= conditionsOf(faultsNow(), true);
     }
@@ -440,8 +483,9 @@ class Watch {
   Cut cut() const { return (Cut)_s.cut; }
   bool stateKnown() const { return _s.stateFresh > 0; }
   uint8_t state() const { return _s.state; }
-  // LOAD's cut-off in volts, 0 where it is not known.
-  float cutoffVolts() const { return _s.cutoffFresh > 0 ? _s.cutoffVolts : 0.0f; }
+  // LOAD's cut-off in volts as it was last read, 0 where it is not known. It is a setting: one that
+  // was read hours ago says more than none, and the warning goes by it too (noteState()).
+  float cutoffVolts() const { return _s.cutoffVolts; }
   // The faults and alarms that are on, or were on in the controller's present day.
   Words faultsNow() const { return joined(_s.live, _s.day); }
 
@@ -461,10 +505,14 @@ class Watch {
     if (linkUp && cutoffVolts() > 0.0f) {
       out["lvd"] = rounded(cutoffVolts(), 100.0);
     }
-    // All zero says that there were none. Where not all of them could be read, only those that were
-    // seen are told, and without any there is no "flt".
-    if ((_s.liveRead && _s.dayRead) || any(_s.since)) {
+    // All zero says that there were none. Where not all of them could be read lately, only those that
+    // were seen are told, with a mark that there may be others, and without any there is no "flt".
+    const bool allRead = linkUp && _s.liveFresh > 0 && _s.dayFresh > 0;
+    if (allRead || any(_s.since)) {
       writeWords(_s.since, out["flt"].to<JsonArray>());
+      if (!allRead) {
+        out["fltp"] = 1;
+      }
     }
     if (linkUp && _s.chargeFresh > 0 && _s.loadFresh > 0) {
       out["ai"] = _s.chargeTenths;
@@ -490,9 +538,9 @@ class Watch {
   }
   // The daily report went out: a new day begins.
   void finishDay() {
+    _s.dayReported = joined(_s.day, _s.since);
     _s.since = words(0, 0, 0);
-    _s.dayReported = _s.day;
-    _s.liveRead = _s.dayRead = false;
+    _s.liveFresh = _s.dayFresh = 0;
     _s.sweepRead = _s.ambientRead = _s.heatsinkRead = _s.remoteRead = false;
   }
 
@@ -511,13 +559,13 @@ class Watch {
     // LOAD
     float cutoffVolts;
     uint32_t clearSinceMs;
-    uint8_t state, stateFresh, cutoffFresh;  // "fresh": for how many polls more it is the present one
+    uint8_t state, stateFresh;  // "fresh": for how many polls more it is the present one
     uint8_t cut, cutTold, nearPolls;
     bool loadUsed, clearing;
     // Faults
     Words live, day, since, dayReported;
-    bool liveRead, dayRead;  // whether they were read since the last report, and all understood
-    uint32_t faultsTold;     // the conditions that an alarm went out for
+    uint8_t liveFresh, dayFresh;  // 0 also from a report to the next read, and where not all was understood
+    uint32_t faultsTold;          // the conditions that an alarm went out for
     // The rest
     uint32_t chargeTenths, loadTenths;
     uint8_t chargeFresh, loadFresh;
@@ -552,8 +600,10 @@ class Watch {
     if (_s.cut == CUT_OFF) {
       setCut(CUT_NONE);
     }
-    // Where the cut-off is not known, LOAD's state alone counts: on without a warning is clear.
-    const bool known = cutoffVolts() > 0.0f;
+    // The last cut-off that was read counts, however long ago: the charger may stop to give it while
+    // the battery is as low as before. Where none is known, LOAD's state alone counts: on without a
+    // warning is clear.
+    const bool known = _s.cutoffVolts > 0.0f;
     const float bank = _s.cutoffVolts > SOLAR_24V_SYSTEM_MIN_V ? 2.0f : 1.0f;
     const float scale = _s.cutoffVolts > LITHIUM_CUTOFF_V * bank ? 0.5f * bank : bank;
     const float above = batteryVolts - _s.cutoffVolts;
@@ -649,15 +699,15 @@ inline float readVolts(JsonVariantConst in) {
   const float v = in | 0.0f;
   return isfinite(v) && v >= 5.0f && v <= 40.0f ? v : 0.0f;
 }
-// False where it is no such list.
+// False where it is no such list, or not all of it was understood.
 inline bool readWords(JsonVariantConst in, Words *out) {
   JsonArrayConst list = in.as<JsonArrayConst>();
   if (list.size() != 3 || !list[0].is<uint16_t>() || !list[1].is<uint16_t>() || !list[2].is<uint32_t>()) {
+    *out = words(0, 0, 0);
     return false;
   }
   *out = words(list[0].as<uint16_t>(), list[1].as<uint16_t>(), list[2].as<uint32_t>());
-  keepKnown(out);
-  return true;
+  return keepKnown(out);
 }
 
 // False where the note is another alarm's.
@@ -753,14 +803,13 @@ struct Record {
   // Its cut-off
   uint32_t cutoffAt;
   float cutoffVolts;   // 0: not known
-  // The faults: those of the last daily report, which has the ones since the report before it, and
-  // those that alarms told of since then
-  uint32_t dayAt;      // of the last daily report with a "chg"
-  bool dayFaultsRead;  // that one has them
-  Words dayFaults;
-  uint32_t alarmAt;    // of the last alarm of a fault
-  Words alarmFaults;
+  // The faults: for each condition the time of the newest note, a daily report or an alarm, that
+  // told of it (0: none did); and the newest daily report that had read all of them, with those it
+  // names: the others were over by then. One that did not read all of them says no such thing.
+  uint32_t faultAt[CONDITION_COUNT];
+  uint32_t faultsReadAt, faultsReadSet;
   // The last daily report's
+  uint32_t dayAt;  // its time
   bool sweepRead, ambientRead, heatsinkRead, remoteRead;
   int8_t ambientMin, ambientMax, heatsinkMax, remoteMin, remoteMax;
   float sweepWatts, sweepVmp, sweepVoc;
@@ -790,15 +839,32 @@ inline void noteCutoff(float cutoffVolts, uint32_t at, Record *r) {
   }
 }
 
-// An alarm of time `at`, into the record. One of a fault from before the last daily report is not
-// new: that report has the faults up to it.
+// And of the charger's faults.
+inline void noteFaults(uint32_t set, uint32_t at, Record *r) {
+  for (uint8_t i = 0; i < CONDITION_COUNT; ++i) {
+    if (((set >> i) & 1u) != 0 && at > r->faultAt[i]) {
+      r->faultAt[i] = at;
+    }
+  }
+}
+// The faults that the last daily report named, and those of the alarms since.
+inline uint32_t faultsOf(const Record &r) {
+  uint32_t set = 0;
+  for (uint8_t i = 0; i < CONDITION_COUNT; ++i) {
+    if (r.faultAt[i] != 0 && r.faultAt[i] >= r.dayAt) {
+      set |= 1ul << i;
+    }
+  }
+  return set;
+}
+
+// An alarm of time `at`, into the record.
 inline void noteAlert(const Alert &a, uint32_t at, Record *r) {
-  if (a.event != EVENT_FAULT) {
+  if (a.event == EVENT_FAULT) {
+    noteFaults(conditionsOf(a.faults, false), at, r);
+  } else {
     noteLoad(a.event == EVENT_CUT ? LOAD_STATE_LVD : LOAD_STATE_ON, cutOf(a.event), at, r);
     noteCutoff(a.cutoffVolts, at, r);
-  } else if (at >= r->dayAt) {
-    r->alarmFaults = joined(r->alarmFaults, a.faults);
-    r->alarmAt = at > r->alarmAt ? at : r->alarmAt;
   }
 }
 
@@ -810,7 +876,7 @@ inline void noteAlert(const Alert &a, uint32_t at, Record *r) {
 inline bool wantsText(const Alert &a, uint32_t at, uint32_t now, Record *r) {
   if (a.event == EVENT_FAULT) {
     const uint32_t set = conditionsOf(a.faults, true);
-    if (at < r->dayAt && r->dayFaultsRead && (set & conditionsOf(r->dayFaults, true)) == 0) {
+    if (at < r->faultsReadAt && (set & r->faultsReadSet) == 0) {
       return false;
     }
     const bool recent = r->faultTextAt != 0 && (uint32_t)(now - r->faultTextAt) < REPEAT_SEC;
@@ -821,7 +887,9 @@ inline bool wantsText(const Alert &a, uint32_t at, uint32_t now, Record *r) {
     r->faultTextAt = now;
     return true;
   }
-  if ((at < r->cutAt && r->cut != cutOf(a.event)) ||
+  // "On again" is also over where LOAD is off for another reason than the battery.
+  const bool off = r->state > 1 + LOAD_STATE_LVD_WARNING;
+  if ((at < r->cutAt && (r->cut != cutOf(a.event) || (a.event == EVENT_ON && off))) ||
       (r->cutTextAt != 0 && r->cutText == a.event && (uint32_t)(now - r->cutTextAt) < REPEAT_SEC)) {
     return false;
   }
@@ -841,7 +909,8 @@ inline bool readRange(JsonVariantConst in, int8_t *least, int8_t *most) {
 }
 
 // A daily report's "chg", of time `at`, into the record. False for a report that is not newer than
-// the last one: of that, only LOAD's state and its cut-off are taken, where no newer note had them.
+// the last one: of that, only LOAD's state, its cut-off and the faults are taken, where no newer
+// note had them.
 inline bool noteDay(JsonObjectConst chg, uint32_t at, Record *r) {
   if (chg.isNull()) {
     return false;
@@ -851,15 +920,18 @@ inline bool noteDay(JsonObjectConst chg, uint32_t at, Record *r) {
     noteLoad(state, cut <= CUT_OFF ? cut : (uint8_t)CUT_NONE, at, r);
   }
   noteCutoff(readVolts(chg["lvd"]), at, r);
+  Words faults;
+  const bool allRead = readWords(chg["flt"], &faults) && chg["fltp"].isNull();
+  const uint32_t set = conditionsOf(faults, false);
+  noteFaults(set, at, r);
+  if (allRead && at > r->faultsReadAt) {
+    r->faultsReadAt = at;
+    r->faultsReadSet = set;
+  }
   if (at <= r->dayAt) {
     return false;
   }
   r->dayAt = at;
-  r->dayFaults = words(0, 0, 0);
-  r->dayFaultsRead = readWords(chg["flt"], &r->dayFaults);
-  if (at >= r->alarmAt) {
-    r->alarmFaults = words(0, 0, 0);
-  }
   r->sweepWatts = chg["pm"] | -1.0f;
   r->sweepVmp = chg["vmp"] | 0.0f;
   r->sweepVoc = chg["voc"] | 0.0f;
@@ -899,8 +971,10 @@ inline void noteTotals(JsonObjectConst chg, uint32_t at, uint32_t *charge, uint3
 
 // For the site page: "chg" of the client's entry. Nothing where nothing was heard of a charger.
 inline void writePage(const Record &r, JsonObject client) {
-  uint32_t at = r.cutAt > r.alarmAt ? r.cutAt : r.alarmAt;
-  at = at > r.dayAt ? at : r.dayAt;
+  uint32_t at = r.cutAt > r.dayAt ? r.cutAt : r.dayAt;
+  for (uint8_t i = 0; i < CONDITION_COUNT; ++i) {
+    at = at > r.faultAt[i] ? at : r.faultAt[i];
+  }
   if (at == 0) {
     return;
   }
@@ -917,14 +991,19 @@ inline void writePage(const Record &r, JsonObject client) {
   if (r.cutoffVolts > 0.0f) {
     out["lvd"] = rounded(r.cutoffVolts, 100.0);
   }
-  // The faults by name, "" where there are none; nothing where they were not read.
-  if (r.dayFaultsRead || any(r.alarmFaults)) {
-    const Words faults = joined(r.dayFaults, r.alarmFaults);
+  // The faults by name, "" where there are none. Where the last daily report could not read all of
+  // them, those that are known, with a mark that there may be others; nothing where none is.
+  const uint32_t faults = faultsOf(r);
+  const bool allRead = r.faultsReadAt >= r.dayAt;
+  if (faults != 0 || (allRead && r.dayAt != 0)) {
     char named[200];
-    nameConditions(conditionsOf(faults, false), named, sizeof(named));
+    nameConditions(faults, named, sizeof(named));
     out["flt"] = named;
-    if (conditionsOf(faults, true) != 0) {
+    if (alertsOf(faults) != 0) {
       out["al"] = 1;
+    }
+    if (!allRead) {
+      out["fltp"] = 1;
     }
   }
   if (r.totalsHours > 0) {
