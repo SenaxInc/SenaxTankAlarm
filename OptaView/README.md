@@ -255,7 +255,7 @@ The controller uses it after a restart: 'reset' when all your changes are in.
 | `scalecheck [volts] [setting volts]` | Test the voltage scales. The live readings need a multimeter reading, the stored settings a setting whose value you know |
 | `set <name> <value>` | Write a setting, for example `set EV_lvd 13.10` |
 | `set <name> raw <n>` | The same with a raw register value |
-| `coil <name> on\|off` | Switch a coil, or carry out an action. Clearing the Ah or kWh counters also sets `vb_min` and `vb_max` to the battery voltage now, as the specification says |
+| `coil <name> on\|off` | Switch a coil, or carry out an action. `load_disconnect on` switches off everything on LOAD, an Opta that runs from it too. Clearing the Ah or kWh counters also sets `vb_min` and `vb_max` to the battery voltage now, as the specification says |
 | `reset` | Restart the controller so that new settings apply |
 | `status` | Link settings and counters |
 | `link <baud> [format]`, `slave <n>`, `fc <3\|4>`, `timeout <ms>` | Change the link |

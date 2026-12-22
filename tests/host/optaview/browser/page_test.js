@@ -651,6 +651,7 @@ async function controllerView(win, profile) {
   await page.click(`${row} button:has-text("Switch on")`);
   const asked = await question(win);
   checkHas(asked, 'Switch it on (coil 0x0001)?', 'the console\'s question for a switch');
+  checkHas(asked, 'An Opta that takes its own power from LOAD', 'the question says that an Opta on LOAD goes off too');
   await yes(win);
   checkHas(await result(win), 'Sent and acknowledged. load_disconnect now reads on.', 'the switch was thrown');
   await close(win);
@@ -668,7 +669,9 @@ async function controllerView(win, profile) {
   // the question.
   checkHas(await win.text('#coilsBox tr[data-coil="clear_kwh"] td:nth-child(1)'), 'It also sets vb_min and vb_max',
            'the row of a counter reset says what else it resets');
-  checkEq(await page.locator('#coilsBox tr[data-coil="load_disconnect"] .reg-note').count(), 0,
+  checkHas(await win.text(`${row} td:nth-child(1)`), 'An Opta that takes its own power from LOAD',
+           'the row of the LOAD switch says what goes off with it');
+  checkEq(await page.locator('#coilsBox tr[data-coil="charge_disconnect"] .reg-note').count(), 0,
           'a switch without a note has none');
   await page.click('#coilsBox tr[data-coil="clear_kwh"] button:has-text("Do it")');
   const action = await question(win);

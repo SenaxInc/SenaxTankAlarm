@@ -3426,6 +3426,8 @@ static void testConsoleReads() {
   CHECK_EQ(countOf(coils, "It also sets vb_min"), 3U);
   // An equalize started by hand restarts the count of days to the next one (specification).
   CHECK_HAS(coils, "Equalize triggered\r\n        Once the equalize is done, the controller resets the equalize calendar");
+  // An Opta that runs from LOAD would switch itself off, and could not switch itself on again.
+  CHECK_HAS(coils, "Load disconnect (on = load forced off)\r\n        Everything on LOAD goes off. An Opta");
   rig.sim.coils[0x0001] = true;
   CHECK_HAS(lineWith(rig.run("coils"), "load_disconnect"), "on ");
   rig.sim.coils.erase(0x0002);
@@ -4239,6 +4241,9 @@ static void testConsoleCoilsAndReset() {
 
     const std::string ask = rig.run("coil load_disconnect on");
     CHECK_HAS(ask, "Switch it on (coil 0x0001)?");
+    // Before the question, that an Opta on LOAD would cut its own power.
+    CHECK_HAS(ask, "  Everything on LOAD goes off. An Opta that takes its own power from LOAD goes off with it");
+    CHECK(ask.find("Everything on LOAD goes off") < ask.find("Switch it on (coil 0x0001)?"));
     CHECK_EQ(rig.sent(0x05), 0);
     CHECK_HAS(rig.run("yes"), "Sent and acknowledged. load_disconnect now reads on.");
     CHECK(rig.sim.coils[0x0001]);
