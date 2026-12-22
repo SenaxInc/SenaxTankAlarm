@@ -357,9 +357,11 @@ assert sorted(writes) == sorted(['0.0f'] * 3 + ['readVinDividerVoltage()'] * 3 +
 _cfg = function('applyConfigUpdate')
 _vin = _cfg[_cfg.index('  if (!doc["vinMonitor"].isNull()) {\n'):]
 assert _vin[:_vin.index('\n  }\n')].count('gVinVoltage = 0.0f;') == 2, 'the config update\'s divider block'
-# A report without a monitor in it is given up only when it has no solar block either, and its
-# first part is always made (daily_harness.cpp runs the function whole).
-once(report, '  if (eligibleCount == 0 && !solarBlockInDailyReport()) {\n    return;\n  }\n', 'sendDailyReport()')
+# A report without a monitor in it is given up only when it has no solar block either, which ends
+# the day of the charger's own watch all the same, and its first part is always made
+# (daily_harness.cpp runs the function whole).
+once(code_of(report), '  if (eligibleCount == 0 && !solarBlockInDailyReport()) {\n    gChargerWatch.finishDay();\n'
+                      '    return;\n  }\n', 'sendDailyReport()')
 once(report, '  while (monitorCursor < eligibleCount || part == 0) {\n', 'sendDailyReport()')
 assert report.count('return;') == 2, report.count('return;')  # that, and a report given up for lack of memory
 # A report that is given up says so (gDailyReportGivenUp), and every other call takes that back:

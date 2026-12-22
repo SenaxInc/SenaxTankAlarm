@@ -9978,6 +9978,9 @@ static void sendDailyReport() {
   // any other: the first part's list of latched alarms (of every monitor with alarms on, in the
   // report or not), the I2C error-rate alarm, and the day's counts starting over at the end.
   if (eligibleCount == 0 && !solarBlockInDailyReport()) {
+    // The charger's day ends all the same, as the panel's does (finishPanelDay()): otherwise the first
+    // report after the block is switched on would tell of the faults of weeks.
+    gChargerWatch.finishDay();
     return;
   }
 

@@ -1012,7 +1012,9 @@ inline void describeAlert(const Alert &a, const char *site, char *out, size_t si
 
 // What a text or an email told is not told again within this time: the client restarted and found it
 // anew, or its note came twice. For LOAD that goes by what the last text said, and for the faults by
-// when each of them was told.
+// when each of them was told. The controller keeps a fault for up to a day, which is longer: a client
+// that restarts later than this finds it once more, and it is told again. It may have come back, and a
+// client that runs from LOAD may have restarted because it did.
 static const uint32_t REPEAT_SEC = 12UL * 3600UL;
 
 // An alarm is told in two ways, and is one of two kinds. The client tells it only once, so where the

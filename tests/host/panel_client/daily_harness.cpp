@@ -3035,6 +3035,24 @@ static void testChargerInTheReport() {
     CHECK_TEXT(gNotes.empty() ? "" : chargerIn(gNotes[0].json), ofNow);
   }
 
+  // No monitor in the report, and the solar block is switched off: no report goes out, and the day ends
+  // at its time all the same. The first one after the block is switched on tells nothing of it.
+  wipeFlash();
+  start(0, false);
+  gConfig.solarCharger.includeInDailyReport = false;
+  poll(kMin, kSunB, kSunP, kSunA);
+  r.live.load = SS_LOAD_FAULT_OVERCURRENT;
+  chargerPoll(kSunB, 0.07f, r, 2 * kMin);
+  r.live.load = 0;
+  r.chargeTenths += 50;
+  chargerPoll(kSunB, 0.07f, r, 122 * kMin);
+  gNotes.clear();
+  sendDailyReport();
+  CHECK_NUM(gNotes.size(), 0);
+  gConfig.solarCharger.includeInDailyReport = true;
+  sendDailyReport();
+  CHECK_TEXT(gNotes.size() == 1 ? chargerIn(gNotes[0].json) : "", ofNow);
+
   // The server takes no report of a client that goes by its label, or files it as another client's:
   // the day goes on until the client has the UID of its Notecard.
   char uidBefore[sizeof(gDeviceUID)];
