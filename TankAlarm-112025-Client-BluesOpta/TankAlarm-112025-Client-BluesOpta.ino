@@ -894,6 +894,7 @@ struct MonitorRuntime {
   uint8_t stuckReadingCount;
   bool sensorFailed;
   uint8_t recoveryCount;         // Consecutive good readings after failure (debounce)
+  uint8_t clFault;               // 4-20 mA: what is wrong with this sensor's last reading (ClFaultReason)
   // Rate limiting
   unsigned long alarmTimestamps[MAX_ALARMS_PER_HOUR];
   uint8_t alarmCount;
@@ -1225,7 +1226,9 @@ enum ClFaultReason : uint8_t {
   CL_FAULT_FUNC_WRONG = 3,  // RETIRED v2.1.0 (was: channel not in current-ADC mode; 0x40 GET unreliable)
   CL_FAULT_READ_FAIL = 4,   // every framed sample failed
   CL_FAULT_OVER_RANGE = 5,  // reading rejected as >21mA / 0xFFFF garbage
-  CL_FAULT_UNDER_RANGE = 6  // reading valid but below 4-20mA live-zero threshold (loop open?)
+  CL_FAULT_UNDER_RANGE = 6, // reading valid but below 4-20mA live-zero threshold (loop open?)
+  CL_FAULT_BAD_RANGE = 7,   // no level comes out of the range and mount height that were entered
+  CL_FAULT_STUCK = 8        // the same reading again and again (stuck sensor detection)
 };
 
 // Fix 12 (v2.0.51): stable short strings for the current-loop fault enum, emitted in
@@ -1241,12 +1244,14 @@ static inline const char *clFaultReasonString(uint8_t reason) {
     case CL_FAULT_READ_FAIL:   return "read_fail";
     case CL_FAULT_OVER_RANGE:  return "over_range";
     case CL_FAULT_UNDER_RANGE: return "under_range";
+    case CL_FAULT_BAD_RANGE:   return "bad_range";
+    case CL_FAULT_STUCK:       return "stuck";
     default:                   return "unknown";
   }
 }
 uint32_t gCurrentLoopReadsOk = 0;            // valid A0602 reads this window
 uint32_t gCurrentLoopOverRange = 0;          // reads rejected as over-range/garbage this window
-uint8_t  gLastClFaultReason = CL_FAULT_NONE; // last A0602 fault code (see ClFaultReason)
+uint8_t  gLastClFaultReason = CL_FAULT_NONE; // last A0602 fault code (see ClFaultReason), of any sensor
 uint32_t gLastClBurstMicros = 0;             // duration (us) of the last A0602 read burst
 
 // Startup I2C scan results — persisted for first health telemetry report
@@ -2355,31 +2360,7 @@ void loop() {
     static uint8_t sensorRecoveryTotalAttempts = 0;
     static uint32_t readsOkAtLastRecovery = 0;  // v2.1.4: watermark for real recovery detection
     if (gNotecardAvailable) {  // Notecard is OK — isolate to sensor bus
-      bool allCurrentLoopFailed = false;
-      uint8_t currentLoopCount = 0;
-      uint8_t failedCount = 0;
-      for (uint8_t i = 0; i < gConfig.monitorCount; i++) {
-        if (gConfig.monitors[i].sensorInterface == SENSOR_CURRENT_LOOP) {
-          currentLoopCount++;
-          if (gMonitorState[i].consecutiveFailures >= SENSOR_FAILURE_THRESHOLD) {
-            failedCount++;
-          }
-        }
-      }
-      allCurrentLoopFailed = (currentLoopCount > 0 && failedCount == currentLoopCount);
-      // v2.1.4: only escalate to bus recovery when the fault signature actually implicates
-      // the bus/expansion (NACKs, framing/CRC failures). UNDER_RANGE and OVER_RANGE mean the
-      // framed read passed CRC + channel-echo validation — the I2C path is healthy and the
-      // loop itself is open/unpowered/out-of-range. SCL toggling cannot fix a de-energized
-      // loop, and every attempt publishes a diag.qo (7-event burst observed 2026-07-02 with
-      // i2c_errs:0 + cl_fault:6 while the stored config drove PWM on an unused terminal).
-      // The sensor-fault alarm + telemetry fault:"under_range"/ma_raw already give the
-      // operator full visibility of an open loop.
-      if (allCurrentLoopFailed &&
-          (gLastClFaultReason == CL_FAULT_UNDER_RANGE ||
-           gLastClFaultReason == CL_FAULT_OVER_RANGE)) {
-        allCurrentLoopFailed = false;  // loop fault, not a bus fault — skip recovery
-      }
+      const bool allCurrentLoopFailed = allCurrentLoopsFailOnBus();
       if (allCurrentLoopFailed) {
         consecutiveSensorOnlyFailLoops++;
         uint16_t effectiveThreshold = (uint16_t)I2C_SENSOR_ONLY_RECOVERY_THRESHOLD * sensorRecoveryBackoff;
@@ -6181,6 +6162,7 @@ static bool validateSensorReading(uint8_t idx, float reading) {
   }
   
   if (reading < minValid || reading > maxValid) {
+    state.clFault = CL_FAULT_BAD_RANGE;
     state.recoveryCount = 0;
     state.consecutiveFailures++;
     if (state.consecutiveFailures >= SENSOR_FAILURE_THRESHOLD) {
@@ -6230,6 +6212,7 @@ static bool validateSensorReading(uint8_t idx, float reading) {
           publishNote(ALARM_FILE, doc, true);
         }
       }
+      state.clFault = CL_FAULT_STUCK;
       return false;
     }
   } else {
@@ -6473,6 +6456,7 @@ static float readCurrentLoopSensor(const MonitorConfig &cfg, uint8_t idx) {
   // Validate that we have a valid sensor range configured
   if (cfg.sensorRangeMax <= cfg.sensorRangeMin) {
     gMonitorState[idx].currentSensorMa = 0.0f;
+    gLastClFaultReason = CL_FAULT_BAD_RANGE;
     return NAN; // Invalid configuration — fault
   }
 
@@ -6829,10 +6813,36 @@ static float readMonitorSensor(uint8_t idx) {
   switch (cfg.sensorInterface) {
     case SENSOR_DIGITAL:      return readDigitalSensor(cfg, idx);
     case SENSOR_ANALOG:       return readAnalogSensor(cfg, idx);
-    case SENSOR_CURRENT_LOOP: return readCurrentLoopSensor(cfg, idx);
+    case SENSOR_CURRENT_LOOP: {
+      const float reading = readCurrentLoopSensor(cfg, idx);
+      gMonitorState[idx].clFault = gLastClFaultReason;  // the next sensor's read changes it
+      return reading;
+    }
     case SENSOR_PULSE:        return readPulseSensor(cfg, idx);
     default:                  return NAN;  // Unknown/invalid interface — treat as a fault, not a 0 reading
   }
+}
+
+// True when every 4-20 mA sensor fails, and each of them on the bus: no answer from the A0602, or
+// none that is whole. It may have locked up then, and recovering the bus can help.
+// A current that came through (UNDER_RANGE, OVER_RANGE: the frame passed the CRC and channel-echo
+// checks) shows that the I2C path is healthy: the loop itself is open, unpowered or out of range.
+// SCL toggling cannot fix that, and every attempt publishes a diag.qo (7-event burst observed
+// 2026-07-02 with i2c_errs:0 + cl_fault:6 while the stored config drove PWM on an unused terminal).
+// The sensor-fault alarm and the note's fault and ma_raw tell the operator of it.
+static bool allCurrentLoopsFailOnBus() {
+  uint8_t loops = 0;
+  for (uint8_t i = 0; i < gConfig.monitorCount; ++i) {
+    if (gConfig.monitors[i].sensorInterface != SENSOR_CURRENT_LOOP) continue;
+    const MonitorRuntime &state = gMonitorState[i];
+    if (state.consecutiveFailures < SENSOR_FAILURE_THRESHOLD) return false;
+    if (state.clFault != CL_FAULT_PWM_NACK && state.clFault != CL_FAULT_CONFIG_NACK &&
+        state.clFault != CL_FAULT_READ_FAIL) {
+      return false;
+    }
+    ++loops;
+  }
+  return loops > 0;
 }
 
 // True if any configured monitor uses the 4-20mA current-loop interface (A0602). Used to
@@ -7176,7 +7186,7 @@ static void buildSensorObject(JsonObject o, uint8_t idx) {
       o["st"] = "currentLoop";
       if (cfg.loopPowerEnabled) o["pg"] = state.lastLoopPowerOk ? 1 : 0;
       if (state.sampleReused) {
-        o["fault"] = clFaultReasonString(gLastClFaultReason);
+        o["fault"] = clFaultReasonString(state.clFault);
         // Emit the raw last-observed mA as a diagnostic field (distinct from a valid `ma`
         // reading, which is only emitted when there is no `fault`).
         o["ma_raw"] = roundTo(state.currentSensorMa, 2);
@@ -11644,10 +11654,10 @@ static void checkUserButton(unsigned long now) {
 // ----------------------------------------------------------------------------
 // Service window: temporarily switch the Notecard to continuous mode so any
 // inbound notes that arrive during the window are delivered immediately.
-// Used by the USER button to give a field tech a ~2 minute service window
-// to push config changes from the server without waiting on the periodic
-// inbound interval. No-op on grid clients (already continuous) and in
-// low-power states (don't burn battery for convenience).
+// Used by the USER button to give a field tech a service window of
+// SERVICE_WINDOW_DURATION_MS to push config changes from the server without
+// waiting on the periodic inbound interval. No-op on grid clients (already
+// continuous) and in low-power states (don't burn battery for convenience).
 // ----------------------------------------------------------------------------
 static void openServiceWindow(unsigned long now) {
   if (!gNotecardAvailable) return;

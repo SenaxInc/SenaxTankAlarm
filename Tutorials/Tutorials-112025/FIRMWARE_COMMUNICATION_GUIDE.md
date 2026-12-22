@@ -83,7 +83,7 @@ Telemetry, alarms and the entries of the daily report describe a sensor in the s
 | `mu` | The unit of its level or value |
 | `st` | How it is connected: `currentLoop`, `analog`, `digital`, `pulse` |
 | `ma` | A good reading of a 4-20 mA sensor, in mA. **There is no level beside it**: the Server works it out from the sensor's range in the configuration. |
-| `fault`, `ma_raw` | Instead of `ma`, when the reading failed: a short reason, and what the input gave. Do not use `ma_raw` as a reading. |
+| `fault`, `ma_raw` | Instead of `ma`, when the reading failed: a short reason ([the list](TROUBLESHOOTING_GUIDE.md#6-readings-are-wrong)), and what the input gave. Do not use `ma_raw` as a reading. |
 | `vt`, `fl`, `rm` | The reading of an analog sensor in V, of a digital one (1 or 0), of a pulse sensor in its unit |
 | `lvl`, `cap` | The value and its full scale, for all but 4-20 mA sensors |
 | `pg`, `vsup`, `clip`, `lv` | About the loop supply of a 4-20 mA sensor: it switched on (1), its voltage, the reading is as high as the supply allows (1), the supply is too low for a full reading (1) |

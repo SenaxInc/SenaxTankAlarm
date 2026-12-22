@@ -1,12 +1,15 @@
 // Host tests for what the client makes of a sensor's reading, in
 // TankAlarm-112025-Client-BluesOpta.ino: validateSensorReading(), which tells a failed sensor
 // from a good one, readAnalogSensor() and measureVinDividerVoltage(), which turn the counts of
-// the Opta's own inputs into a level and a battery voltage, evaluateUnload(), and what follows
-// from the battery's voltage: checkBatteryAlerts() and updatePowerState().
+// the Opta's own inputs into a level and a battery voltage, readCurrentLoopSensor(), which reads
+// the A0602's 4-20 mA inputs, with what buildSensorObject() then tells the server of a sensor,
+// evaluateUnload(), and what follows from the battery's voltage: checkBatteryAlerts() and
+// updatePowerState().
 //
 // The code under test is not copied into this file: lift_readings_code.py lifts it out of the
 // sketch when the suite is built. What it calls and does not test stands below: the notes to the
-// server are written down by their type, and the inputs give the counts a check sets.
+// server are written down by their type, the inputs give the counts a check sets, and the A0602
+// the loop currents.
 
 #include <math.h>
 #include <stdint.h>
@@ -117,6 +120,40 @@ static void sendUnloadEvent(uint8_t, float peak, float empty, double) { gUnloads
 static int gInputCounts[8];
 static int analogRead(int pin) { return (pin >= 0 && pin < 8) ? gInputCounts[pin] : 0; }
 static void delay(unsigned long) {}
+static uint32_t micros() { return 0; }
+
+// The A0602: what each of its channels answers.
+enum Answer { kAnswers, kRefusesConfig, kNoFrames };
+struct Channel {
+  Answer answer;
+  float milliamps;
+};
+static Channel gChannels[8];
+static bool gRefusesPwm;
+#define NOTECARD_I2C_ADDRESS 0x17  // as TankAlarm_Common.h has it
+static uint32_t gCurrentLoopI2cErrors, gCurrentLoopReadsOk, gCurrentLoopOverRange, gLastClBurstMicros;
+static uint8_t gLastClFaultReason;
+static void tankalarm_rampUpPwm(uint8_t, uint8_t) {}
+static void tankalarm_rampDownPwm(uint8_t, uint8_t) {}
+static bool tankalarm_setPwm(uint8_t, uint32_t, uint32_t, uint8_t) { return !gRefusesPwm; }
+static bool tankalarm_setExpansionLeds(uint8_t, uint8_t) { return true; }
+static bool tankalarm_configureCurrentAdcChannel(uint8_t channel, uint8_t) {
+  return gChannels[channel].answer != kRefusesConfig;
+}
+static bool tankalarm_configureDacLoopPowered(uint8_t channel, uint8_t) {
+  return gChannels[channel].answer != kRefusesConfig;
+}
+static bool tankalarm_disableDacLoopPowered(uint8_t, uint8_t) { return true; }
+static float tankalarm_readCurrentAdcFramed(uint8_t channel, uint8_t) {
+  return gChannels[channel].answer == kNoFrames ? -1.0f : gChannels[channel].milliamps;
+}
+static float tankalarm_readLoopPoweredCurrentAdcFramed(uint8_t channel, uint8_t address) {
+  return tankalarm_readCurrentAdcFramed(channel, address);
+}
+// The other kinds of sensor that a client can have.
+static float readDigitalSensor(const MonitorConfig &, uint8_t) { return DIGITAL_SENSOR_NOT_ACTIVATED_VALUE; }
+static float readPulseSensor(const MonitorConfig &, uint8_t) { return 0.0f; }
+static float getMonitorHeight(const MonitorConfig &) { return 120.0f; }
 
 #define LIFTED_FUNCTIONS
 #include <client_readings_lifted.inc>
@@ -152,6 +189,57 @@ static MonitorConfig &oneMonitor(SensorInterface sensorInterface, ObjectType obj
   mon.unloadDropPercent = 50.0f;
   mon.unloadEmptyHeight = 2.0f;
   return mon;
+}
+
+// One more 4-20 mA sensor on the client, on the A0602's channel of the same number.
+static MonitorConfig &oneMoreLoop(Answer answer, float milliamps) {
+  const uint8_t idx = gConfig.monitorCount++;
+  MonitorConfig &mon = gConfig.monitors[idx];
+  mon = gConfig.monitors[0];
+  mon.sensorIndex = (uint8_t)(idx + 1);
+  mon.sensorInterface = SENSOR_CURRENT_LOOP;
+  mon.currentLoopChannel = idx;
+  mon.stuckDetectionEnabled = false;
+  gChannels[idx] = Channel{answer, milliamps};
+  return mon;
+}
+
+// A client without a sensor yet, for the above.
+static void noMonitor() {
+  oneMonitor(SENSOR_CURRENT_LOOP, OBJECT_TANK);
+  gConfig.monitorCount = 0;
+  memset(gChannels, 0, sizeof(gChannels));
+  gRefusesPwm = false;
+  gLastClFaultReason = CL_FAULT_NONE;
+}
+
+// The sensors read and checked, as sampleMonitors() does.
+static void sampleAll(int times = 1) {
+  while (times-- > 0) {
+    for (uint8_t i = 0; i < gConfig.monitorCount; ++i) {
+      const float reading = readMonitorSensor(i);
+      if (validateSensorReading(i, reading)) {
+        gMonitorState[i].currentValue = reading;
+      } else {
+        gMonitorState[i].sampleReused = true;
+      }
+    }
+  }
+}
+
+// What the server is told of a sensor: "12.00 mA", or its fault with what the input gave.
+static std::string told(uint8_t idx) {
+  JsonDocument doc;
+  buildSensorObject(doc.to<JsonObject>(), idx);
+  CHECK(doc["fault"].isNull() != doc["ma"].isNull() && doc["ma"].isNull() == !doc["ma_raw"].isNull());
+  CHECK(doc["fault"].isNull() == doc["ru"].isNull() && doc["lvl"].isNull());
+  char text[64];
+  if (doc["fault"].isNull()) {
+    snprintf(text, sizeof(text), "%.2f mA", doc["ma"].as<double>());
+  } else {
+    snprintf(text, sizeof(text), "%s %.2f", doc["fault"].as<const char *>(), doc["ma_raw"].as<double>());
+  }
+  return text;
 }
 
 // The same reading `times` times in a row: how often it was taken as a good one.
@@ -230,6 +318,101 @@ static void aLearnedLinePastTheRangeIsAReading() {
   mon.calOffset = 200.0f;
   CHECK(readTimes(loopCurrentToReading(mon, CURRENT_LOOP_FAULT_MA), 20) == 20);
   CHECK(gNotes.empty());
+}
+
+// Each sensor's fault is told with its own reason, whatever the sensors read after it gave.
+static void aFaultHasItsOwnReason() {
+  noMonitor();
+  oneMoreLoop(kAnswers, 12.0f);
+  oneMoreLoop(kAnswers, 0.2f);
+  oneMoreLoop(kAnswers, 23.5f);
+  oneMoreLoop(kNoFrames, 12.0f);
+  oneMoreLoop(kRefusesConfig, 12.0f);
+  MonitorConfig &pwm = oneMoreLoop(kAnswers, 12.0f);
+  pwm.loopPowerEnabled = true;
+  pwm.loopPowerMode = LOOP_POWER_MODE_PWM;
+  gRefusesPwm = true;
+  oneMoreLoop(kAnswers, 12.0f).sensorRangeMax = 0.0f;  // 0 to 0 PSI
+  oneMoreLoop(kAnswers, 8.0f);
+  for (int pass = 0; pass < 2; ++pass) {
+    sampleAll();
+    CHECK(told(0) == "12.00 mA");
+    CHECK(told(1) == "under_range 0.20");
+    CHECK(told(2) == "over_range 0.00");
+    CHECK(told(3) == "read_fail 0.00");
+    CHECK(told(4) == "config_nack 0.00");
+    CHECK(told(5) == "pwm_nack 0.00");
+    CHECK(told(6) == "bad_range 0.00");
+    CHECK(told(7) == "8.00 mA");
+  }
+
+  // The loop is closed again, and another one opens.
+  gChannels[1].milliamps = 6.0f;
+  gChannels[7].milliamps = 1.0f;
+  sampleAll();
+  CHECK(told(0) == "12.00 mA");
+  CHECK(told(1) == "6.00 mA");
+  CHECK(told(7) == "under_range 1.00");
+}
+
+// A current that came through is refused all the same: the level stands still, or there is none.
+static void aRefusedReadingHasAReason() {
+  noMonitor();
+  oneMoreLoop(kAnswers, 12.0f).stuckDetectionEnabled = true;
+  oneMoreLoop(kAnswers, 12.0f).sensorMountHeight = -200.0f;
+  oneMoreLoop(kAnswers, 12.0f);
+  sampleAll(SENSOR_STUCK_THRESHOLD);
+  CHECK(told(0) == "12.00 mA");
+  sampleAll();
+  CHECK(told(0) == "stuck 12.00");
+  CHECK(told(1) == "bad_range 12.00");
+  CHECK(told(2) == "12.00 mA");
+  gChannels[0].milliamps = 13.0f;
+  sampleAll();
+  CHECK(told(0) == "13.00 mA");
+}
+
+// The bus is recovered when nothing comes through it from any 4-20 mA sensor. One that says that
+// its loop is open says that the bus works, whichever of them is read last.
+static void theBusIsRecoveredForItsOwnFaults() {
+  noMonitor();
+  CHECK(!allCurrentLoopsFailOnBus());
+  struct Case {
+    Answer answer;
+    float milliamps;
+    bool onBus;
+  };
+  static const Case kCases[] = {{kNoFrames, 12.0f, true}, {kRefusesConfig, 12.0f, true}, {kAnswers, 0.2f, false},
+                                {kAnswers, 23.5f, false}, {kAnswers, 12.0f, false}};
+  for (const Case &first : kCases) {
+    noMonitor();
+    oneMoreLoop(first.answer, first.milliamps);
+    sampleAll(SENSOR_FAILURE_THRESHOLD - 1);
+    CHECK(!allCurrentLoopsFailOnBus());
+    sampleAll();
+    CHECK(allCurrentLoopsFailOnBus() == first.onBus);
+    for (const Case &second : kCases) {
+      noMonitor();
+      oneMoreLoop(first.answer, first.milliamps);
+      oneMoreLoop(kAnswers, 12.0f).sensorInterface = SENSOR_DIGITAL;  // does not count
+      oneMoreLoop(second.answer, second.milliamps);
+      sampleAll(SENSOR_FAILURE_THRESHOLD);
+      CHECK(allCurrentLoopsFailOnBus() == (first.onBus && second.onBus));
+    }
+  }
+
+  noMonitor();
+  MonitorConfig &mon = oneMoreLoop(kAnswers, 12.0f);
+  mon.loopPowerEnabled = true;
+  mon.loopPowerMode = LOOP_POWER_MODE_PWM;
+  gRefusesPwm = true;
+  sampleAll(SENSOR_FAILURE_THRESHOLD);
+  CHECK(allCurrentLoopsFailOnBus());
+  // A range that was entered wrong is no fault of the bus either.
+  gRefusesPwm = false;
+  mon.sensorRangeMax = 0.0f;
+  sampleAll(SENSOR_FAILURE_THRESHOLD);
+  CHECK(told(0) == "bad_range 0.00" && !allCurrentLoopsFailOnBus());
 }
 
 // Three good readings in a row end a failure. One between two failed ones does not add up with
@@ -480,6 +663,9 @@ int main() {
   aSwitchThatStandsStillIsNotStuck();
   aCountFarAboveTheHighLimitIsAReading();
   aLearnedLinePastTheRangeIsAReading();
+  aFaultHasItsOwnReason();
+  aRefusedReadingHasAReason();
+  theBusIsRecoveredForItsOwnFaults();
   aRecoveryTakesGoodReadingsInARow();
   aVoltageAtAnInputIsReadRight();
   aBatteryBehindADividerIsReadRight();

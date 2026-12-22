@@ -40,6 +40,8 @@ lifter.DEFINES = [
     'POWER_STATE_PERIODIC_LOG_MS',
     'POWER_STATE_TRANSITION_LOG_MIN_MS',
     'SOLAR_BAT_FAIL_DECAY_MS',
+    'CURRENT_LOOP_I2C_ADDRESS',
+    'LOOP_POWER_MODE_PWM',
 ]
 lifter.ADJUSTABLE = []
 lifter.ENUMS = [
@@ -52,6 +54,7 @@ lifter.ENUMS = [
     'RelayTrigger',
     'RelayMode',
     'PowerState',
+    'ClFaultReason',
 ]
 lifter.STRUCTS = ['MonitorConfig', 'ClientConfig', 'MonitorRuntime']
 lifter.FUNCTIONS = []
@@ -71,6 +74,12 @@ READING_FUNCTIONS = [
     'checkBatteryAlerts',
     'powerStateLimit',
     'updatePowerState',
+    'clFaultReasonString',
+    'assessLoopClipping',
+    'readCurrentLoopSensor',
+    'readMonitorSensor',
+    'allCurrentLoopsFailOnBus',
+    'buildSensorObject',
 ]
 
 

@@ -113,15 +113,20 @@ The Client goes on measuring meanwhile. It keeps its messages and sends them lat
 
 ## 6. Readings Are Wrong
 
-For a 4-20mA sensor look at the **mA** on its card first. It tells the sensor from the settings.
+For a 4-20mA sensor look at its card first: at the **mA**, or at the word beside **FAULT**. That tells the sensor from the settings.
 
-| mA | Meaning |
+| On the card | Meaning |
 |---|---|
-| 0, or **FAULT** | Below 3.6mA the loop is open: a wire, the polarity, or the loop has no power |
-| 4.0 | Empty tank or no pressure (for an ultrasonic sensor: the shortest distance, so a full tank) |
-| Between 4 and 20 | The sensor works. If the level is wrong, it is the settings |
-| Stuck near a value below 20 while the tank fills | Too little voltage for the sensor: use [loop power B or C](WIRING_DIAGRAM.md#3-4-20ma-sensors-on-the-a0602) |
-| Above 21 | Reported as a fault: a short circuit, or a pressure over the sensor's range |
+| **FAULT** `under_range` | Below 3.6mA the loop is open: a wire, the polarity, or the loop has no power |
+| **FAULT** `over_range` | Above 21mA: a short circuit, or a pressure over the sensor's range |
+| **FAULT** `read_fail`, `config_nack`, `pwm_nack` | The A0602 does not answer, or not in full: its supply, then the side connector |
+| **FAULT** `bad_range` | The **Sensor Range** ends at or below its start, or range and mount height give no level |
+| **FAULT** `stuck` | The level stands still: see **"Sensor stuck"** below |
+| 4.0 mA | Empty tank or no pressure (for an ultrasonic sensor: the shortest distance, so a full tank) |
+| Between 4 and 20 mA | The sensor works. If the level is wrong, it is the settings |
+| Stuck near a value below 20 mA while the tank fills | Too little voltage for the sensor: use [loop power B or C](WIRING_DIAGRAM.md#3-4-20ma-sensors-on-the-a0602) |
+
+A Client up to v2.3.1 with several of these sensors names the reason of the one that it read last: `ok`, or another sensor's fault. It has no word for `bad_range` and `stuck` and says `ok` for them.
 
 **No reading from any sensor of the A0602:** its supply, then the side connector. On the serial port: `A0602: managed bootstrap FAILED`. The yellow lights of the module do not show whether a sensor is connected: with loop power A or B the Client switches a channel's light on while it measures it.
 
