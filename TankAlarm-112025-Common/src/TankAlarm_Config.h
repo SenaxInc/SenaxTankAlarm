@@ -161,6 +161,26 @@
 #endif
 
 // ============================================================================
+// 4-20 mA Current Loops
+// ============================================================================
+
+// The currents that count as a reading. The client takes a current outside them for a fault, and
+// the server works a level out from every current inside them.
+
+// Below this current the loop is treated as broken or disconnected (live-zero fault). A healthy
+// transmitter never drives below ~3.8 mA; 3.6 mA leaves margin for sampling noise.
+#ifndef CURRENT_LOOP_FAULT_MA
+#define CURRENT_LOOP_FAULT_MA 3.6f
+#endif
+
+// Above this current a reading is rejected as a fault. A healthy transmitter goes little past its
+// 20 mA full scale; a value above ~21 mA (e.g. a raw 0xFFFF read that scales to 25 mA, or a
+// near-full-scale garbage frame) is an I2C or loop fault, not a real reading.
+#ifndef CURRENT_LOOP_OVER_RANGE_MA
+#define CURRENT_LOOP_OVER_RANGE_MA 21.0f
+#endif
+
+// ============================================================================
 // Opta Inputs I1 to I8 as Analog Inputs
 // ============================================================================
 

@@ -25,7 +25,7 @@ For firmware v2.3.1 (December 2026).
 | Sensor | Calibration |
 |--------|-------------|
 | 4-20mA pressure sensor or ultrasonic sensor on a tank | Yes, on the **Calibration** page, as described here |
-| 4-20mA gas pressure sensor | The page takes readings for it, but the Client goes on using the uncalibrated pressure for its **alarms**. Set the range right instead (section 3) |
+| 4-20mA gas pressure sensor | Works, but in firmware up to v2.3.1 the Client goes on using the uncalibrated pressure for its **alarms**: set the range right instead (section 3) |
 | 0-10V sensor | No. Set the voltage range and the sensor range in the Client's configuration. In v2.3.1 these sensors read about 8% low, see [Known Limitations](../../README.md#-known-limitations) |
 | Float switch | Nothing to calibrate. Measure the height at which it switches and write it into its name |
 
@@ -63,6 +63,8 @@ A calibration hides wrong settings instead of curing them. Open the Client's con
 | **Fluid Type** | The liquid. 5 PSI is 138 inches of water, but 163 inches of diesel |
 
 > ⚠️ **Ultrasonic sensors, firmware up to v2.3.1:** the Server takes the range as inches, whatever unit you choose, so with a range in meters or feet the dashboard shows the tank nearly full all the time. Enter the range **in inches** (10m = 394in).
+
+> ⚠️ **Level probes marked in meters, feet, inches or centimeters of water, firmware up to v2.3.1:** the Client and the Server take the numbers as PSI, so a 0-10m probe reads 30% too low and a 0-15ft probe more than twice too high. Enter the range **in PSI**: 10m of water = 14.22 PSI, 10ft of water = 4.34 PSI.
 
 The fields are explained in the [Client Installation Guide, section 4](CLIENT_INSTALLATION_GUIDE.md#4-configure-it-from-the-dashboard).
 
@@ -167,7 +169,7 @@ The Server keeps the readings and the lines on its own flash, for up to 20 senso
 | Good at the measured points, bad in between | The sensor is not linear, or one reading was taken while the level moved. Reset and measure again with the tank at rest |
 | **(out of range)** in the log | The Server had no valid mA for the sensor. Look at its card: a fault such as an open loop is shown there |
 | R² under 95% | One reading does not fit. Compare the entries in the log with your notes |
-| Calibrated, but the Client alarms at another level | It has not fetched its new configuration yet, or it is a gas sensor (section 1), or the sensor was reset (section 6) |
+| Calibrated, but the Client alarms at another level | It has not fetched its new configuration yet. In firmware up to v2.3.1 also: it is a gas sensor (section 1), or the sensor was reset (section 6) |
 | "Unknown client/sensor" | The sensor has not reported yet, or the Client was removed |
 | "The stored calibrations could not be read just now" | The Server could not read its flash. Try again in a minute. Nothing was changed |
 

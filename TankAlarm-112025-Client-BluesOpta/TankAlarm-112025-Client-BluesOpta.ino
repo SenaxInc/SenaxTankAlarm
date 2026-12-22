@@ -359,12 +359,6 @@ static inline float roundTo(float val, int decimals) { return tankalarm_roundTo(
 #define SENSOR_FAILURE_THRESHOLD 5  // 5 consecutive read failures = sensor failed
 #endif
 
-#ifndef CURRENT_LOOP_FAULT_MA
-// Below this current the 4-20mA loop is treated as broken/disconnected (live-zero fault).
-// A healthy transmitter never drives below ~3.8mA; 3.6mA leaves margin for sampling noise.
-#define CURRENT_LOOP_FAULT_MA 3.6f
-#endif
-
 #ifndef CURRENT_LOOP_GATED_SETTLE_MS
 // Minimum inter-sample settle (ms) for power-gated 4-20mA reads. The A0602 current-loop ADC
 // needs time to deliver a fresh conversion after the channel is selected; the validated
@@ -372,14 +366,6 @@ static inline float roundTo(float val, int decimals) { return tankalarm_roundTo(
 // while a too-small configured delay returns stale/constant values that look like a pegged
 // reading. When gating is on, the effective settle is floored to this value.
 #define CURRENT_LOOP_GATED_SETTLE_MS 300
-#endif
-
-#ifndef CURRENT_LOOP_OVER_RANGE_MA
-// Above this current a 4-20mA loop reading is rejected as a fault. A healthy transmitter cannot
-// legitimately exceed 20mA full scale; a value above ~21mA (e.g. a raw 0xFFFF read that scales
-// to 25mA, or a near-full-scale garbage frame) is an I2C/loop fault, not a real reading. Without
-// this guard linearMap(mA,4,20,...) extrapolates the bad value into a fabricated level/pressure.
-#define CURRENT_LOOP_OVER_RANGE_MA 21.0f
 #endif
 
 #ifndef A0602_WIRE_TIMEOUT_MS
@@ -603,23 +589,6 @@ enum PowerState : uint8_t {
 #ifndef DIGITAL_SENSOR_NOT_ACTIVATED_VALUE
 #define DIGITAL_SENSOR_NOT_ACTIVATED_VALUE 0.0f  // Value returned when switch is not activated
 #endif
-
-// Helper function: Get pressure-to-inches conversion factor by unit name string
-static float getPressureConversionFactorByName(const char* unit) {
-  if (strcmp(unit, "bar") == 0) return getPressureConversionFactor(PressureUnit::BAR);
-  if (strcmp(unit, "kPa") == 0) return getPressureConversionFactor(PressureUnit::KPA);
-  if (strcmp(unit, "mbar") == 0) return getPressureConversionFactor(PressureUnit::MBAR);
-  if (strcmp(unit, "inH2O") == 0) return getPressureConversionFactor(PressureUnit::IN_H2O);
-  return getPressureConversionFactor(PressureUnit::PSI); // Default: PSI
-}
-
-// Helper function: Get distance-to-inches conversion factor by unit name string
-static float getDistanceConversionFactorByName(const char* unit) {
-  if (strcmp(unit, "m") == 0) return getDistanceConversionFactor(DistanceUnit::METER);
-  if (strcmp(unit, "cm") == 0) return getDistanceConversionFactor(DistanceUnit::CENTIMETER);
-  if (strcmp(unit, "ft") == 0) return getDistanceConversionFactor(DistanceUnit::FOOT);
-  return getDistanceConversionFactor(DistanceUnit::INCH); // Default: assume inches
-}
 
 // Forward decl: defined after MonitorConfig is in scope below.
 struct MonitorConfig;
@@ -1461,6 +1430,7 @@ static void sampleMonitors();
 static float readDigitalSensor(const MonitorConfig &cfg, uint8_t idx);
 static float readAnalogSensor(const MonitorConfig &cfg, uint8_t idx);
 static float readCurrentLoopSensor(const MonitorConfig &cfg, uint8_t idx);
+static float loopCurrentToReading(const MonitorConfig &cfg, float milliamps);
 static void assessLoopClipping(const MonitorConfig &cfg, uint8_t idx, float milliamps, bool pwmMode);
 static float readPulseSensor(const MonitorConfig &cfg, uint8_t idx);
 static float readMonitorSensor(uint8_t idx);
@@ -6205,6 +6175,13 @@ static bool validateSensorReading(uint8_t idx, float reading) {
       float sg = getEffectiveSpecificGravity(cfg);
       maxValid = ((cfg.sensorRangeMax * conversionFactor / sg) + cfg.sensorMountHeight) * 1.1f;
     }
+    if (isCurrentLoop && cfg.hasLearnedCalibration) {
+      // A learned line can run past the range that was entered: that is what it is for, where the
+      // fluid or the range was entered wrong. A full tank must not count as a failed sensor.
+      const float lineEnd = fmaxf(loopCurrentToReading(cfg, CURRENT_LOOP_FAULT_MA),
+                                  loopCurrentToReading(cfg, CURRENT_LOOP_OVER_RANGE_MA));
+      maxValid = fmaxf(maxValid, lineEnd * 1.1f);
+    }
     minValid = -maxValid * 0.1f;
   } else if (cfg.sensorInterface == SENSOR_DIGITAL) {
     // Digital sensors have simple 0/1 values
@@ -6784,8 +6761,17 @@ static float readCurrentLoopSensor(const MonitorConfig &cfg, uint8_t idx) {
 
   gCurrentLoopReadsOk++;
   gLastClFaultReason = CL_FAULT_NONE;
+  return loopCurrentToReading(cfg, milliamps);
+}
 
-  if (cfg.hasLearnedCalibration && cfg.objectType != OBJECT_GAS) {
+/**
+ * What a loop current stands for: inches for a level, the range's own unit for a gas pressure.
+ * The server works the same figure out from the current that it is sent
+ * (convertMaToLevelWithTemp()): a change here belongs there too. tests/host/loop_levels holds the
+ * two together.
+ */
+static float loopCurrentToReading(const MonitorConfig &cfg, float milliamps) {
+  if (cfg.hasLearnedCalibration) {
     float level = cfg.calSlope * milliamps + cfg.calOffset;
     if (cfg.calTempCoef != 0.0f) {
       level += cfg.calTempCoef * (cfg.calTempF - 70.0f);

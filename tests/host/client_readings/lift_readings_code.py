@@ -47,11 +47,11 @@ lifter.FUNCTIONS = []
 
 # The functions use the config and the monitors' states, which the test defines between the two.
 READING_FUNCTIONS = [
-    'getPressureConversionFactorByName',
     'getPresetSpecificGravity',
     'getEffectiveSpecificGravity',
     'digitalAlarmCondition',
     'linearMap',
+    'loopCurrentToReading',
     'validateSensorReading',
     'readAnalogSensor',
     'measureVinDividerVoltage',

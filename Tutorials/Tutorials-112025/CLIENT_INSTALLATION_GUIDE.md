@@ -117,7 +117,7 @@ Press **+ Add Sensor**. A Client takes up to 8.
 | Sensor Type | **Current Loop(4-20mA)**, **Analog Input(0-10V)**, **Digital Input(Float Switch)** or **Hall Effect RPM**. The last two are not read by v2.3.1 |
 | Pin / Channel | **A0602 Ch1** to **Ch6** (terminals I1 to I6 on the A0602) for 4-20mA, **Opta I1** to **I8** for the others |
 | 4-20mA Sensor Type | **Pressure**, mounted at the bottom of the tank, or **Ultrasonic**, mounted at the top |
-| Sensor Range | The range from the sensor's label that 4-20mA stands for, for example 0 to 5 PSI. Units: PSI, bar, m, ft, in, cm |
+| Sensor Range | The range from the sensor's label that 4-20mA stands for, for example 0 to 5 PSI. Units: PSI, bar, m, ft, in, cm. For a pressure sensor, m, ft, in and cm mean a height of water, as level probes are marked. Firmware up to v2.3.1 takes some units wrongly: [what to enter there](SENSOR_CALIBRATION_GUIDE.md#3-get-the-settings-right-first) |
 | Sensor Mount Height (in) | **Pressure:** height of the sensor above the tank's bottom. **Ultrasonic:** distance from the sensor to the tank's bottom |
 | Fluid Type | Sets the specific gravity, with which pressure becomes a level. **Custom** lets you enter it |
 | Sensor Voltage Range | For 0-10V sensors, for example 1-5V |

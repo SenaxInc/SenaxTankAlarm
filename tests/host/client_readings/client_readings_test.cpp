@@ -175,6 +175,28 @@ static void aCountFarAboveTheHighLimitIsAReading() {
   CHECK(notesOf("sensor-fault") == 1);
 }
 
+// A learned line that runs past the range that was entered: 5 PSI on water are 138.4 in, but the
+// tank holds diesel, which stands at 162.8 in under the same pressure. A full tank is a reading,
+// and its high alarm is what has to come.
+static void aLearnedLinePastTheRangeIsAReading() {
+  MonitorConfig &mon = oneMonitor(SENSOR_CURRENT_LOOP, OBJECT_TANK);
+  mon.stuckDetectionEnabled = false;
+  CHECK(readTimes(160.0f, 1) == 0);
+  mon.hasLearnedCalibration = true;
+  mon.calSlope = 162.8f / 16.0f;
+  mon.calOffset = -mon.calSlope * 4.0f;
+  CHECK(readTimes(loopCurrentToReading(mon, 19.8f), 20) == 20);
+  CHECK(readTimes(loopCurrentToReading(mon, CURRENT_LOOP_OVER_RANGE_MA), 20) == 20);
+  CHECK(readTimes(400.0f, 1) == 0);
+  // A line that falls (an ultrasonic sensor) has its highest level at the lowest current.
+  mon.currentLoopType = CURRENT_LOOP_ULTRASONIC;
+  mon.sensorMountHeight = 100.0f;
+  mon.calSlope = -10.0f;
+  mon.calOffset = 200.0f;
+  CHECK(readTimes(loopCurrentToReading(mon, CURRENT_LOOP_FAULT_MA), 20) == 20);
+  CHECK(gNotes.empty());
+}
+
 // Three good readings in a row end a failure. One between two failed ones does not add up with
 // the next: a loose wire would be "recovered" every few samples.
 static void aRecoveryTakesGoodReadingsInARow() {
@@ -319,6 +341,7 @@ int main() {
   aLevelThatStandsStillIsStuck();
   aSwitchThatStandsStillIsNotStuck();
   aCountFarAboveTheHighLimitIsAReading();
+  aLearnedLinePastTheRangeIsAReading();
   aRecoveryTakesGoodReadingsInARow();
   aVoltageAtAnInputIsReadRight();
   aBatteryBehindADividerIsReadRight();

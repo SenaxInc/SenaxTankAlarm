@@ -927,8 +927,8 @@ struct UnloadLogEntry {
   float peakSensorMa;         // Sensor reading at peak (for diagnostics)
   float emptySensorMa;        // Sensor reading at empty (for diagnostics)
   char measurementUnit[8];    // Unit of measurement (inches, psi, etc.)
-  bool smsNotified;           // Whether SMS was sent for this event
-  bool emailNotified;         // Whether included in email summary
+  bool smsNotified;           // A text was asked for with this event
+  bool emailNotified;         // An email was asked for with this event
 };
 
 static UnloadLogEntry gUnloadLog[MAX_UNLOAD_LOG_ENTRIES];
@@ -2282,6 +2282,13 @@ static bool isValidMeasurementUnit(const char *unit) {
   return false;
 }
 
+// The unit to keep with a reading, or "" for none. A tank's level is in inches, on the client and
+// here, whatever unit its sensor's range is in. Clients up to v2.3.1 send the range's unit with it
+// ("bar", "m"), which is not the level's.
+static const char *readingUnit(const char *objectType, const char *unit) {
+  if (objectType && strcmp(objectType, "tank") == 0) return "inches";
+  return isValidMeasurementUnit(unit) ? unit : "";
+}
 
 // Forward declaration for respondStatus (defined later in the web server section)
 static void respondStatus(EthernetClient &client, int status, const char *message);
@@ -3151,7 +3158,7 @@ window.updatePinOptions=function(id){const card=document.getElementById(`sensor-
 window.updateLoopPowerVisibility=function(id){const card=document.getElementById(`sensor-${id}`);if(!card)return;const lpSelect=card.querySelector('.loop-power-enabled');if(!lpSelect)return;const lpVal=lpSelect.value;const type=parseInt(card.querySelector('.sensor-type').value);const isCl=type===2;const powered=isCl&&lpVal!=='false';card.querySelector('.loop-power-warmup-field').style.display=powered?'flex':'none';card.querySelector('.loop-power-sample-delay-field').style.display=powered?'flex':'none';card.querySelector('.loop-power-pwm-channel-field').style.display=(isCl&&lpVal==='pwm')?'flex':'none';const smvf=card.querySelector('.sensor-min-voltage-field');if(smvf)smvf.style.display=powered?'flex':'none';const warn=card.querySelector('.loop-power-warning');if(warn)warn.style.display=isCl?'block':'none';updateLoopRangeAdvisory(id);};
 window.updateLoopRangeAdvisory=function(id){const card=document.getElementById(`sensor-${id}`);if(!card)return;const adv=card.querySelector('.loop-power-range-advisory');if(!adv)return;const typeEl=card.querySelector('.sensor-type');const lpEl=card.querySelector('.loop-power-enabled');if(!typeEl||!lpEl){adv.style.display='none';return;}const type=parseInt(typeEl.value);const lpVal=lpEl.value;if(type!==2||lpVal==='false'){adv.style.display='none';return;}const vminEl=card.querySelector('.sensor-min-voltage');const vmin=parseFloat(vminEl?vminEl.value:'10')||10;const vsup=(lpVal==='dac')?11.0:12.0;const supTxt=(lpVal==='dac')?'the 11V DAC supply':'a 12.0V battery (conservative planning value)';const clipMa=Math.max(0,Math.min(25,(vsup-vmin)*10));const rMin=parseFloat(card.querySelector('.sensor-range-min').value)||0;const rMax=parseFloat(card.querySelector('.sensor-range-max').value)||0;const unit=card.querySelector('.sensor-range-unit').value||'';adv.style.display='block';if(clipMa>=20.25){adv.style.background='#d4edda';adv.style.border='1px solid #28a745';adv.innerHTML='<strong>Usable range check:</strong> with '+supTxt+' and a '+vmin+'V-minimum sensor, the full 4-20mA span is available - the entire '+rMin+'-'+rMax+' '+unit+' range can be measured without clipping.';return;}if(clipMa<=4.25){adv.style.background='#f8d7da';adv.style.border='1px solid #dc3545';adv.innerHTML='<strong>Usable range check:</strong> with '+supTxt+' a '+vmin+'V-minimum sensor cannot even sustain the 4mA live-zero - readings will not be reliable. Use a higher-voltage supply mode or a lower-minimum-voltage sensor.';return;}const frac=Math.max(0,(clipMa-4)/16);adv.style.background='#fff3cd';adv.style.border='1px solid #e0a800';let html='<strong>Usable range check:</strong> with '+supTxt+' and a '+vmin+'V-minimum sensor, the loop clips at ~'+clipMa.toFixed(1)+'mA = <strong>'+(frac*100).toFixed(0)+'% of the 4-20mA span</strong>.';if(rMax>rMin){const usable=rMin+frac*(rMax-rMin);const biggerMax=rMax*2;const biggerUsable=rMin+frac*(biggerMax-rMin);html+=' Readings above ~<strong>'+usable.toFixed(1)+' '+unit+'</strong> (of the '+rMin+'-'+rMax+' '+unit+' range) may be silently clipped. Tip: installing a larger-range sensor keeps working pressures in the un-clipped lower span - e.g. a '+rMin+'-'+biggerMax+' '+unit+' sensor is trustworthy up to ~'+biggerUsable.toFixed(1)+' '+unit+'.';}adv.innerHTML=html;};
 window.updateSensorTypeFields=function(id){const card=document.getElementById(`sensor-${id}`);const type=parseInt(card.querySelector('.sensor-type').value);const digitalInfoBox=card.querySelector('.digital-sensor-info');const currentLoopInfoBox=card.querySelector('.current-loop-sensor-info');const alarmThresholdsGrid=card.querySelector('.alarm-thresholds-grid');const digitalAlarmGrid=card.querySelector('.digital-alarm-grid');const alarmSectionTitle=card.querySelector('.alarm-section-title');const pulsesPerRevField=card.querySelector('.pulses-per-rev-field');const switchModeField=card.querySelector('.switch-mode-field');const currentLoopTypeField=card.querySelector('.current-loop-type-field');const sensorMountHeightField=card.querySelector('.sensor-mount-height-field');const sensorRangeField=card.querySelector('.sensor-range-field');const analogVoltageField=card.querySelector('.analog-voltage-field');const loopPowerEnabledField=card.querySelector('.loop-power-enabled-field');if(type===0){digitalInfoBox.style.display='block';currentLoopInfoBox.style.display='none';switchModeField.style.display='flex';currentLoopTypeField.style.display='none';sensorMountHeightField.style.display='none';sensorRangeField.style.display='none';analogVoltageField.style.display='none';loopPowerEnabledField.style.display='none';card.querySelector('.loop-power-warmup-field').style.display='none';card.querySelector('.loop-power-sample-delay-field').style.display='none';card.querySelector('.loop-power-pwm-channel-field').style.display='none';const smv0=card.querySelector('.sensor-min-voltage-field');if(smv0)smv0.style.display='none';const lpw0=card.querySelector('.loop-power-warning');if(lpw0)lpw0.style.display='none';const adv0=card.querySelector('.loop-power-range-advisory');if(adv0)adv0.style.display='none';alarmThresholdsGrid.style.display='none';digitalAlarmGrid.style.display='grid';alarmSectionTitle.textContent='Float Switch Alarm';pulsesPerRevField.style.display='none';}else if(type===2){const monitorType=card.querySelector('.monitor-type').value;digitalInfoBox.style.display='none';currentLoopInfoBox.style.display='block';switchModeField.style.display='none';analogVoltageField.style.display='none';loopPowerEnabledField.style.display='flex';updateLoopPowerVisibility(id);const loopTypeSelect=card.querySelector('.current-loop-type');if(monitorType==='tank'){currentLoopTypeField.style.display='flex';loopTypeSelect.innerHTML='<option value="pressure">Pressure Sensor(Bottom-Mounted)</option><option value="ultrasonic">Ultrasonic Sensor(Top-Mounted)</option>';sensorMountHeightField.style.display='flex';sensorRangeField.style.display='flex';}else if(monitorType==='gas'){currentLoopTypeField.style.display='none';loopTypeSelect.innerHTML='<option value="pressure">Pressure Sensor</option>';loopTypeSelect.value='pressure';sensorMountHeightField.style.display='none';sensorRangeField.style.display='flex';}else{currentLoopTypeField.style.display='flex';loopTypeSelect.innerHTML='<option value="pressure">Pressure Sensor</option>';loopTypeSelect.value='pressure';sensorMountHeightField.style.display='none';sensorRangeField.style.display='flex';}alarmThresholdsGrid.style.display='grid';digitalAlarmGrid.style.display='none';alarmSectionTitle.textContent='Alarm Thresholds';pulsesPerRevField.style.display='none';updateCurrentLoopFields(id);}else if(type===3){digitalInfoBox.style.display='none';currentLoopInfoBox.style.display='none';switchModeField.style.display='none';currentLoopTypeField.style.display='none';sensorMountHeightField.style.display='none';sensorRangeField.style.display='none';analogVoltageField.style.display='none';loopPowerEnabledField.style.display='none';card.querySelector('.loop-power-warmup-field').style.display='none';card.querySelector('.loop-power-sample-delay-field').style.display='none';card.querySelector('.loop-power-pwm-channel-field').style.display='none';const smv3=card.querySelector('.sensor-min-voltage-field');if(smv3)smv3.style.display='none';const lpw3=card.querySelector('.loop-power-warning');if(lpw3)lpw3.style.display='none';const adv3=card.querySelector('.loop-power-range-advisory');if(adv3)adv3.style.display='none';alarmThresholdsGrid.style.display='grid';digitalAlarmGrid.style.display='none';alarmSectionTitle.textContent='Alarm Thresholds';pulsesPerRevField.style.display='flex';}else{const monitorType=card.querySelector('.monitor-type').value;digitalInfoBox.style.display='none';currentLoopInfoBox.style.display='none';switchModeField.style.display='none';currentLoopTypeField.style.display='none';analogVoltageField.style.display='flex';sensorRangeField.style.display='flex';loopPowerEnabledField.style.display='none';card.querySelector('.loop-power-warmup-field').style.display='none';card.querySelector('.loop-power-sample-delay-field').style.display='none';card.querySelector('.loop-power-pwm-channel-field').style.display='none';const smvA=card.querySelector('.sensor-min-voltage-field');if(smvA)smvA.style.display='none';const lpwA=card.querySelector('.loop-power-warning');if(lpwA)lpwA.style.display='none';const advA=card.querySelector('.loop-power-range-advisory');if(advA)advA.style.display='none';if(monitorType==='tank'){sensorMountHeightField.style.display='flex';}else{sensorMountHeightField.style.display='none';}alarmThresholdsGrid.style.display='grid';digitalAlarmGrid.style.display='none';alarmSectionTitle.textContent='Alarm Thresholds';pulsesPerRevField.style.display='none';}updateSensorGuidance(id);updateFluidVisibility(id);updateAlarmUnits(id);};
-window.updateCurrentLoopFields=function(id){const card=document.getElementById(`sensor-${id}`);const currentLoopType=card.querySelector('.current-loop-type').value;const currentLoopInfoBox=card.querySelector('.current-loop-sensor-info');const pressureInfo=currentLoopInfoBox.querySelector('.pressure-sensor-info');const ultrasonicInfo=currentLoopInfoBox.querySelector('.ultrasonic-sensor-info');const mountHeightLabel=card.querySelector('.mount-height-label');const mountHeightTooltip=card.querySelector('.mount-height-tooltip');const sensorRangeLabel=card.querySelector('.sensor-range-label');const sensorRangeTooltip=card.querySelector('.sensor-range-tooltip');const sensorRangeUnit=card.querySelector('.sensor-range-unit');const sensorRangeMax=card.querySelector('.sensor-range-max');if(currentLoopType==='ultrasonic'){pressureInfo.style.display='none';ultrasonicInfo.style.display='block';mountHeightLabel.textContent='Sensor Mount Height(in)';mountHeightTooltip.setAttribute('data-tooltip','Distance from the ultrasonic sensor to the sensor bottom when empty.');sensorRangeLabel.textContent='Sensor Range';sensorRangeTooltip.setAttribute('data-tooltip','Native distance range of the ultrasonic sensor (e.g., 0-10m).');sensorRangeUnit.value='m';sensorRangeMax.value='10';}else{const monitorType=card.querySelector('.monitor-type').value;pressureInfo.style.display='block';ultrasonicInfo.style.display='none';if(monitorType==='gas'){sensorRangeTooltip.setAttribute('data-tooltip','Native pressure range of the sensor that maps to 4-20mA output.');}else{mountHeightLabel.textContent='Sensor Mount Height(in)';mountHeightTooltip.setAttribute('data-tooltip','Height of the pressure sensor above the sensor bottom (usually 0-2 inches).');sensorRangeTooltip.setAttribute('data-tooltip','Native pressure range of the sensor (e.g., 0-5 PSI).');}sensorRangeLabel.textContent='Sensor Range';sensorRangeUnit.value='PSI';sensorRangeMax.value='5';}updateFluidVisibility(id);};
+window.updateCurrentLoopFields=function(id){const card=document.getElementById(`sensor-${id}`);const currentLoopType=card.querySelector('.current-loop-type').value;const currentLoopInfoBox=card.querySelector('.current-loop-sensor-info');const pressureInfo=currentLoopInfoBox.querySelector('.pressure-sensor-info');const ultrasonicInfo=currentLoopInfoBox.querySelector('.ultrasonic-sensor-info');const mountHeightLabel=card.querySelector('.mount-height-label');const mountHeightTooltip=card.querySelector('.mount-height-tooltip');const sensorRangeLabel=card.querySelector('.sensor-range-label');const sensorRangeTooltip=card.querySelector('.sensor-range-tooltip');const sensorRangeUnit=card.querySelector('.sensor-range-unit');const sensorRangeMax=card.querySelector('.sensor-range-max');if(currentLoopType==='ultrasonic'){pressureInfo.style.display='none';ultrasonicInfo.style.display='block';mountHeightLabel.textContent='Sensor Mount Height(in)';mountHeightTooltip.setAttribute('data-tooltip','Distance from the ultrasonic sensor to the tank bottom.');sensorRangeLabel.textContent='Sensor Range';sensorRangeTooltip.setAttribute('data-tooltip','Native distance range of the ultrasonic sensor (e.g., 0-10m).');sensorRangeUnit.value='m';sensorRangeMax.value='10';}else{const monitorType=card.querySelector('.monitor-type').value;pressureInfo.style.display='block';ultrasonicInfo.style.display='none';if(monitorType==='gas'){sensorRangeTooltip.setAttribute('data-tooltip','Native pressure range of the sensor that maps to 4-20mA output.');}else{mountHeightLabel.textContent='Sensor Mount Height(in)';mountHeightTooltip.setAttribute('data-tooltip','Height of the pressure sensor above the tank bottom (usually 0-2 inches).');sensorRangeTooltip.setAttribute('data-tooltip','Native pressure range of the sensor (e.g., 0-5 PSI). For a level probe that is marked in m, ft, in or cm of water, enter that range and choose its unit.');}sensorRangeLabel.textContent='Sensor Range';sensorRangeUnit.value='PSI';sensorRangeMax.value='5';}updateFluidVisibility(id);};
 window.updateFluidTypeFields=function(id){const card=document.getElementById(`sensor-${id}`);const sel=card.querySelector('.fluid-type');const customInput=card.querySelector('.fluid-sg-custom');if(!sel||!customInput)return;customInput.style.display=(sel.value==='custom')?'inline-block':'none';};
 window.updateFluidVisibility=function(id){const card=document.getElementById(`sensor-${id}`);const fluidField=card.querySelector('.fluid-type-field');if(!fluidField)return;const monitorType=card.querySelector('.monitor-type').value;const type=parseInt(card.querySelector('.sensor-type').value);let show=false;if(monitorType==='tank'){if(type===2){const lt=card.querySelector('.current-loop-type').value;if(lt==='pressure')show=true;}else if(type!==0&&type!==3){show=true;}}fluidField.style.display=show?'flex':'none';if(show)updateFluidTypeFields(id);};
 const addSensorBtn=document.getElementById('addSensorBtn');if(addSensorBtn)addSensorBtn.addEventListener('click',addSensor);
@@ -3627,6 +3634,7 @@ static void handleConfigCancelPost(EthernetClient &client, const String &body);
 static void handleSyncRequestPost(EthernetClient &client, const String &body);
 static void handleTelemetryRequestPost(EthernetClient &client, const String &body);
 static bool sendTelemetryRequestCommand(const char *clientUid);
+static bool loopCurrentIsReading(float mA);
 static float convertMaToLevelWithTemp(const char *clientUid, uint8_t sensorIndex, float mA, float currentTempF);
 static float resolveLevel(const char *clientUid, uint8_t sensorIndex, const char *sensorType, JsonObjectConst src);
 static ClientMetadata *findClientMetadata(const char *clientUid);
@@ -12866,7 +12874,7 @@ static void sendUnloadLogJson(EthernetClient &client) {
     if (entry.measurementUnit[0] != '\0') {
       obj["mu"] = entry.measurementUnit;      // Measurement unit
     }
-    obj["sms"] = entry.smsNotified;          // SMS notification sent
+    obj["sms"] = entry.smsNotified;          // A text was asked for
   }
   
   if (doc.overflowed()) {
@@ -15524,8 +15532,8 @@ static void handleTelemetry(JsonDocument &doc, double epoch) {
   }
   
   // Store measurement unit if provided
-  const char *unit = doc["mu"] | "";
-  if (unit && strlen(unit) > 0 && isValidMeasurementUnit(unit)) {
+  const char *unit = readingUnit(rec->objectType, doc["mu"] | "");
+  if (unit[0] != '\0') {
     strlcpy(rec->measurementUnit, unit, sizeof(rec->measurementUnit));
   }
   
@@ -15642,11 +15650,11 @@ static void handleTelemetry(JsonDocument &doc, double epoch) {
   
   // S-D03: history holds only fresh acquisitions (as handleDaily's trustLevel does). A
   // reused (ru) or failed (sf) value or a faulted read was not taken at `t`. A current-loop
-  // level is converted only from 4-20 mA (mA above); for any other raw mA, or none, newLevel
-  // is resolveLevel's 0.0 default, not the reading (the client sends 3.6-21 mA as valid).
+  // level is converted only from a current that is a reading (3.6-21 mA, as the client sends
+  // it); for any other raw mA, or none, newLevel is resolveLevel's 0.0 default.
   // The live value above still updates.
   const bool freshReading = ((doc["ru"] | 0) == 0) && ((doc["sf"] | 0) == 0) && doc["fault"].isNull() &&
-      !(strcmp(rec->sensorType, "currentLoop") == 0 && !(mA >= 4.0f && mA <= 20.0f));
+      !(strcmp(rec->sensorType, "currentLoop") == 0 && !loopCurrentIsReading(mA));
   if (!freshReading) return;
   // S-D03: a client older than CLIENT_EXACT_T_SINCE answers an on-demand request for a
   // sensor it has not sampled since boot (solar-only voltage gate closed) with its boot
@@ -15857,8 +15865,8 @@ static void handleAlarm(JsonDocument &doc, double epoch) {
   }
   
   // Store measurement unit if provided
-  const char *unit = doc["mu"] | "";
-  if (unit && strlen(unit) > 0 && isValidMeasurementUnit(unit)) {
+  const char *unit = readingUnit(rec->objectType, doc["mu"] | "");
+  if (unit[0] != '\0') {
     strlcpy(rec->measurementUnit, unit, sizeof(rec->measurementUnit));
   }
   
@@ -16319,8 +16327,8 @@ static void handleDaily(JsonDocument &doc, double epoch) {
     }
     
     // Store measurement unit if provided
-    const char *unit = t["mu"] | "";
-    if (unit && strlen(unit) > 0 && isValidMeasurementUnit(unit)) {
+    const char *unit = readingUnit(rec->objectType, t["mu"] | "");
+    if (unit[0] != '\0') {
       strlcpy(rec->measurementUnit, unit, sizeof(rec->measurementUnit));
     }
     
@@ -18392,7 +18400,7 @@ static void handleUnload(JsonDocument &doc, double epoch) {
   entry.peakSensorMa = peakSensorMa;
   entry.emptySensorMa = emptySensorMa;
   strlcpy(entry.measurementUnit, unit, sizeof(entry.measurementUnit));
-  entry.smsNotified = false;
+  entry.smsNotified = wantsSms;
   entry.emailNotified = wantsEmail;
   
   // Log the unload event
@@ -20596,12 +20604,7 @@ static void computeImpliedSpecificGravity(SensorCalibration *cal) {
     float rangeMax = t["sensorRangeMax"] | 0.0f;
     if (rangeMax <= rangeMin) return;
 
-    const char *rangeUnit = t["sensorRangeUnit"] | "PSI";
-    float pressureFactor = 27.68f;
-    if      (strcmp(rangeUnit, "bar") == 0)   pressureFactor = 401.46f;
-    else if (strcmp(rangeUnit, "kPa") == 0)   pressureFactor = 4.0146f;
-    else if (strcmp(rangeUnit, "mbar") == 0)  pressureFactor = 0.40146f;
-    else if (strcmp(rangeUnit, "inH2O") == 0) pressureFactor = 1.0f;
+    const float pressureFactor = getPressureConversionFactorByName(t["sensorRangeUnit"] | "PSI");
 
     float theoreticalWaterSlope = (rangeMax - rangeMin) * pressureFactor / 16.0f;  // inches/mA assuming water
     float impliedSg = theoreticalWaterSlope / cal->learnedSlope;
@@ -20619,9 +20622,17 @@ static void computeImpliedSpecificGravity(SensorCalibration *cal) {
   }
 }
 
-// Convert raw 4-20mA reading to level with optional temperature compensation
+// Whether a loop current is a reading, by the client's limits: it sends 3.6 to 21 mA as a good one,
+// as a sensor may go a little past either end of its 4-20 mA.
+static bool loopCurrentIsReading(float mA) {
+  return mA >= CURRENT_LOOP_FAULT_MA && mA <= CURRENT_LOOP_OVER_RANGE_MA;
+}
+
+// Convert raw 4-20mA reading to level with optional temperature compensation.
+// The client works the same figure out for its alarms (loopCurrentToReading()): a change here
+// belongs there too. tests/host/loop_levels holds the two together.
 static float convertMaToLevelWithTemp(const char *clientUid, uint8_t sensorIndex, float mA, float currentTempF) {
-  if (mA < 4.0f || mA > 20.0f) {
+  if (!loopCurrentIsReading(mA)) {
     return 0.0f;  // Invalid mA reading
   }
   
@@ -20643,31 +20654,29 @@ static float convertMaToLevelWithTemp(const char *clientUid, uint8_t sensorIndex
     return level;
   }
   
+  // Where the current stands between 4 and 20 mA. Past an end it counts as that end: a tank that
+  // is fuller than the sensor's range is full, not empty.
+  const float fraction = constrain((mA - 4.0f) / 16.0f, 0.0f, 1.0f);
+  // Without the sensor's configuration: 0 to 100 over the range
+  const float withoutConfig = fraction * 100.0f;
+
   // No calibration available - use theoretical calculation from config
   ClientConfigSnapshot *snap = findClientConfigSnapshot(clientUid);
   if (!snap || strlen(snap->payload) == 0) {
-    // No config snapshot available - use simple linear 4-20mA mapping
-    // Assume 0-100 range as fallback
-    float level = ((mA - 4.0f) / 16.0f) * 100.0f;
-    if (level < 0.0f) level = 0.0f;
-    return level;
+    return withoutConfig;
   }
   
   // Parse the config snapshot to find the sensor settings
   JsonDocument doc;
   DeserializationError err = deserializeJson(doc, snap->payload);
   if (err) {
-    float level = ((mA - 4.0f) / 16.0f) * 100.0f;
-    if (level < 0.0f) level = 0.0f;
-    return level;  // Fallback
+    return withoutConfig;
   }
   
   // Find the sensor in the config
   JsonArray sensors = doc["sensors"];
   if (!sensors) {
-    float level = ((mA - 4.0f) / 16.0f) * 100.0f;
-    if (level < 0.0f) level = 0.0f;
-    return level;  // Fallback
+    return withoutConfig;
   }
   
   for (JsonVariant t : sensors) {
@@ -20687,29 +20696,15 @@ static float convertMaToLevelWithTemp(const char *clientUid, uint8_t sensorIndex
       float fluidSg = t["fluidSpecificGravity"] | 0.0f;
       if (fluidSg < 0.3f || fluidSg > 2.0f) {
         // Try to derive from preset name. If missing, default water.
-        const char *fluidTypeName = t["fluidType"] | "water";
-        if      (strcmp(fluidTypeName, "diesel") == 0)       fluidSg = 0.85f;
-        else if (strcmp(fluidTypeName, "gasoline") == 0)     fluidSg = 0.74f;
-        else if (strcmp(fluidTypeName, "heatingOil") == 0)   fluidSg = 0.85f;
-        else if (strcmp(fluidTypeName, "propane") == 0 || strcmp(fluidTypeName, "lpg") == 0) fluidSg = 0.50f;
-        else if (strcmp(fluidTypeName, "brine") == 0)        fluidSg = 1.20f;
-        else if (strcmp(fluidTypeName, "crudeOil") == 0)     fluidSg = 0.83f;
-        else if (strcmp(fluidTypeName, "usedOil") == 0)      fluidSg = 0.92f;
-        else if (strcmp(fluidTypeName, "glycol50") == 0)     fluidSg = 1.07f;
-        else if (strcmp(fluidTypeName, "def") == 0 || strcmp(fluidTypeName, "adblue") == 0) fluidSg = 1.09f;
-        else if (strcmp(fluidTypeName, "ethanol") == 0)      fluidSg = 0.79f;
-        else                                                  fluidSg = 1.00f;
+        fluidSg = getPresetSpecificGravityServer(t["fluidType"] | "water");
       }
-
-      // Calculate the fraction within 4-20mA range
-      float fraction = (mA - 4.0f) / 16.0f;
 
       float sensorValue;
       if (strcmp(currentLoopType, "ultrasonic") == 0) {
         // Ultrasonic: 4mA = full (rangeMin distance), 20mA = empty (rangeMax distance)
-        // Level = mountHeight - distance
+        // Level = mountHeight - distance, both in inches: the range is in the sensor's own unit
         float distance = rangeMin + fraction * (rangeMax - rangeMin);
-        sensorValue = mountHeight - distance;
+        sensorValue = mountHeight - distance * getDistanceConversionFactorByName(rangeUnit);
         if (sensorValue < 0.0f) sensorValue = 0.0f;
       } else if (strcmp(monitorType, "gas") == 0) {
         // Gas pressure monitor: report raw pressure in its native unit (PSI/bar/...).
@@ -20720,22 +20715,15 @@ static float convertMaToLevelWithTemp(const char *clientUid, uint8_t sensorIndex
         // Pressure sensor on a liquid tank: convert PSI (or other pressure unit) to
         // inches of fluid, dividing by SG so non-water fluids size correctly.
         float pressure = rangeMin + fraction * (rangeMax - rangeMin);
-        float pressureFactor = 27.68f; // PSI -> inches of water
-        if      (strcmp(rangeUnit, "bar") == 0)   pressureFactor = 401.46f;
-        else if (strcmp(rangeUnit, "kPa") == 0)   pressureFactor = 4.0146f;
-        else if (strcmp(rangeUnit, "mbar") == 0)  pressureFactor = 0.40146f;
-        else if (strcmp(rangeUnit, "inH2O") == 0) pressureFactor = 1.0f;
-        sensorValue = (pressure * pressureFactor) / fluidSg + mountHeight;
+        sensorValue = (pressure * getPressureConversionFactorByName(rangeUnit)) / fluidSg + mountHeight;
         if (sensorValue < 0.0f) sensorValue = 0.0f;
       }
       return sensorValue;
     }
   }
   
-  // Sensor not found in config - use fallback
-  float level = ((mA - 4.0f) / 16.0f) * 100.0f;
-  if (level < 0.0f) level = 0.0f;
-  return level;
+  // Sensor not found in config
+  return withoutConfig;
 }
 
 // Convert raw voltage reading to level/value using sensor config from client config snapshot
@@ -20759,7 +20747,7 @@ static float resolveLevel(const char *clientUid, uint8_t sensorIndex,
   float mA = src["ma"] | (src["sensorMa"] | 0.0f);
   uint32_t clientCv = src["cv"] | (uint32_t)0;
 
-  if (isCurrentLoop && mA >= 4.0f) {
+  if (isCurrentLoop && loopCurrentIsReading(mA)) {
     SensorCalibration *cal = findSensorCalibration(clientUid, sensorIndex);
     if (cal && cal->hasLearnedCalibration) {
       uint32_t serverCv = (uint32_t)cal->lastCalibrationEpoch;
