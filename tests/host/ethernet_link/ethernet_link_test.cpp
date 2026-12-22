@@ -502,6 +502,7 @@ static void startRam() {
   gEthernetAskedMs = 0;
   gRouterPatienceMs = ETH_ROUTER_PATIENCE_MS;
   gRouterRetryMs = ETH_ROUTER_RETRY_MS;
+  gHardwareRetryMs = ETH_HARDWARE_RETRY_MS;
   gLastEthernetLookMs = 0;
   gEthernetTold = false;
   gEthernetStarted = false;
@@ -2062,12 +2063,87 @@ static void testTheViewersNewProfile() {
   checkTheViewersRules();
 }
 
-// The interface's hardware does not start: tried again with every ask, and up when it does.
+// The interface's hardware does not start. There is no interface then, and nothing waits for a
+// link: it is started again after 30 s, then after twice that, and so on up to an hour, for the
+// address that was asked for. (With a fixed address it was not, until the viewer restarted.)
+static bool viewerIsAtItsAddress(bool fixed) {
+  return fixed ? viewerIsAt(192, 168, 1, 15) : viewerIsAt(192, 168, 7, 117);
+}
+
 static void testTheViewersHardware() {
-  resetViewer("the viewer's hardware start fails");
-  gWorld.startFails = 3;
-  runViewer(1 * HOUR);
-  CHECK(viewerIsAt(192, 168, 7, 117));
+  for (const bool fixed : {false, true}) {
+    // The fourth try starts it: the address is there in the fourth minute, and nothing is asked
+    // for any more.
+    resetViewer(fixed ? "the viewer's hardware starts late, static settings"
+                      : "the viewer's hardware starts late");
+    viewer::gConfig.useStaticIp = fixed;
+    gWorld.startFails = 3;
+    runViewer(3 * MINUTE);
+    CHECK_EQ(gViewerRun.atRouters + gViewerRun.atFixed, 0);
+    runViewer(4 * MINUTE);
+    CHECK(viewerIsAtItsAddress(fixed));
+    CHECK_EQ(countOf(Serial.printed, "Using MAC: A8:61:0A:50:0B:07\n"), 1);
+    runViewer(1 * DAY);
+    CHECK_EQ(gBegins.size(), 4);
+    checkTheViewersRules();
+
+    // It does not start for two days: the pauses grow to an hour, and there is no try of the
+    // fallback address, which would be the same try. An hour later at the most it is there.
+    resetViewer(fixed ? "the viewer's hardware does not start, static settings"
+                      : "the viewer's hardware does not start");
+    viewer::gConfig.useStaticIp = fixed;
+    gWorld.startFails = 1000;
+    runViewer(2 * DAY);
+    CHECK_EQ(gBegins.size(), 54);
+    for (size_t i = 1; i < gBegins.size(); ++i) {
+      static const uint64_t seconds[] = {30, 60, 120, 240, 480, 960, 1920};
+      const uint64_t wanted = (i <= 7 ? seconds[i - 1] * SECOND : HOUR) + gWorld.hardwareStartMs;
+      const uint64_t pause = gBegins[i].at - gBegins[i - 1].at;
+      CHECK(pause >= wanted && pause <= wanted + 1200);
+    }
+    for (const BeginCall &call : gBegins) CHECK_EQ(call.staticMode, fixed);
+    CHECK_EQ(countOf(Serial.printed, "fallback"), 0);
+    CHECK_EQ(countOf(Serial.printed, "Using MAC"), 0);
+    gWorld.startFails = 0;
+    runViewer(2 * DAY + 1 * HOUR + 10 * SECOND);
+    CHECK(viewerIsAtItsAddress(fixed));
+    checkTheViewersRules();
+
+    // The cable is out as well: once the hardware runs the stack waits for the link, and it is no
+    // longer started again. With DHCP the router's five minutes count from then on.
+    resetViewer(fixed ? "the viewer's hardware starts late, the cable out, static settings"
+                      : "the viewer's hardware starts late, the cable out");
+    viewer::gConfig.useStaticIp = fixed;
+    gWorld.startFails = 1;
+    gWorld.cable = false;
+    runViewer(1 * HOUR);
+    CHECK_EQ(countOf(Serial.printed, "The network hardware did not start: trying again\n"), 1);
+    if (fixed) {
+      CHECK_EQ(gBegins.size(), 2);
+    } else {
+      CHECK(gBegins.size() > 2 && gBegins[2].at - gBegins[1].at >= 5 * MINUTE);
+      CHECK(gBegins.size() > 2 && gBegins[2].staticMode);
+    }
+    setCable(true);
+    runViewer(1 * HOUR + (fixed ? 5 * SECOND : 6 * MINUTE));
+    CHECK(viewerIsAtItsAddress(fixed));
+    checkTheViewersRules();
+  }
+
+  // A network profile that comes while the hardware does not start: tried at once for its address,
+  // and the pauses begin anew.
+  resetViewer("the viewer's new profile while its hardware does not start");
+  gWorld.startFails = 1000;
+  runViewer(3 * HOUR);
+  viewer::gConfig.useStaticIp = true;
+  const size_t begins = gBegins.size();
+  viewer::beginEthernet();
+  CHECK_EQ(gBegins.size(), begins + 1);
+  gWorld.startFails = 0;
+  runViewer(3 * HOUR + 45 * SECOND);
+  CHECK_EQ(gBegins.size(), begins + 2);
+  CHECK(gBegins[begins].staticMode && gBegins[begins + 1].staticMode);
+  CHECK(viewerIsAt(192, 168, 1, 15));
   checkTheViewersRules();
 }
 
@@ -2088,6 +2164,18 @@ static void testTheViewersClock() {
     CHECK(viewerIsAt(192, 168, 7, 117));
     checkTheViewersRules();
   }
+
+  // The same in the pause before the hardware is started again.
+  resetViewer("the viewer's clock wraps before its hardware is started again");
+  hostMillis = 0xFFFFFFFFu - 20000u;
+  viewer::gConfig.useStaticIp = true;
+  gWorld.startFails = 1;
+  runViewer(32 * SECOND);
+  CHECK_EQ(gBegins.size(), 1);
+  runViewer(40 * SECOND);
+  CHECK_EQ(gBegins.size(), 2);
+  CHECK(viewerIsAt(192, 168, 1, 15));
+  checkTheViewersRules();
 }
 
 int main() {

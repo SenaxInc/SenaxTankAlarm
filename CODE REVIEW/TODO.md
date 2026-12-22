@@ -231,7 +231,7 @@
 - [x] **V-T02 (P2) (V)** Summary Schedules Can Stay Unarmed or Consistently Late — _INDEPENDENT R-08; CLAUDE M-65, M-66, L-61_
   - **Done — full review, 2026-12-21**: the viewer looks for a summary every 30 seconds, whatever its clock says.
 - [x] **V-T03 (P2) (V)** Network Reconfiguration Needs Explicit Lifecycle and Recovery — _CLAUDE H-30, M-64_
-  - **Done — full review, 2026-12-21**: without an address for 5 minutes the viewer takes its fallback, asks the router again after 5, 10, 20, 40 and 60 minutes, and uses a new network profile at once. To do: try it on a board. The server's own fallback is in the list of 2026-12.
+  - **Done — full review, 2026-12-21**: without an address for 5 minutes the viewer takes its fallback, asks the router again after 5, 10, 20, 40 and 60 minutes, and uses a new network profile at once. Network hardware that did not start is started again. To do: try it on a board. The server's own fallback is in the list of 2026-12.
 - [ ] **V-T04 (P2) (V)** GitHub Update Metadata Uses the Wrong Response Shape — _CLAUDE M-67_
   - Confirmed on 2026-12-21, on the server as well: see "GitHub check" in the list of 2026-12.
 

@@ -173,6 +173,9 @@
 //    that, and so on up to ETH_ROUTER_RETRY_MAX_MS: a router that was only slow to start after a
 //    power cut gives it its usual address again. The page cannot be reached during such a try,
 //    ETH_ROUTER_TRY_MS at most.
+//  - The interface's hardware did not start, so that nothing waits for a link: it is started again
+//    after ETH_HARDWARE_RETRY_MS, then after twice that, and so on up to ETH_HARDWARE_RETRY_MAX_MS,
+//    for a fixed address as well as for the router's. Such a try holds loop() for some seconds.
 // Ethernet.begin() changes nothing while the interface is up or the stack still waits for the
 // router. (That is why, up to v2.3.1, the fallback never took effect, and a network profile from
 // the server only after the next restart.) So Ethernet.end() comes before it: askForAddress().
@@ -184,6 +187,8 @@
 #define ETH_ROUTER_RETRY_MS (5UL * 60000UL)
 #define ETH_ROUTER_RETRY_MAX_MS (60UL * 60000UL)
 #define ETH_ROUTER_TRY_MS 30000UL
+#define ETH_HARDWARE_RETRY_MS 30000UL
+#define ETH_HARDWARE_RETRY_MAX_MS (60UL * 60000UL)
 
 enum EthernetAddress : uint8_t {
   ETH_FROM_ROUTER,  // DHCP
@@ -283,6 +288,7 @@ static EthernetAddress gEthernetAddress = ETH_FROM_ROUTER;  // what the network 
 static unsigned long gEthernetAskedMs = 0;                  // when; the router's: when it was last held
 static unsigned long gRouterPatienceMs = ETH_ROUTER_PATIENCE_MS;  // how long the router is waited for
 static unsigned long gRouterRetryMs = ETH_ROUTER_RETRY_MS;  // on the fallback: when to ask it again
+static unsigned long gHardwareRetryMs = ETH_HARDWARE_RETRY_MS;  // when to start the interface's hardware again
 static unsigned long gLastEthernetLookMs = 0;
 static bool gEthernetTold = false;                          // the address in force was printed
 
@@ -1016,6 +1022,14 @@ static bool ethernetHasAddress() {
   return Ethernet.linkStatus() == LinkON && !(Ethernet.localIP() == IPAddress(0, 0, 0, 0));
 }
 
+// The first Ethernet.begin() of a start makes the interface, which starts its hardware. Where that
+// has failed there is no interface, and so no hardware address to tell.
+static bool ethernetInterfaceMade() {
+  char hardwareAddress[18];  // "A8:61:0A:50:0B:07" and its end
+  ethernetHardwareAddress(hardwareAddress, sizeof(hardwareAddress));
+  return hardwareAddress[0] != '\0';
+}
+
 // Asks the network stack for an address anew, and waits for nothing: ethernetHasAddress() tells
 // when it is there.
 static void askForAddress(EthernetAddress from) {
@@ -1043,6 +1057,7 @@ static void askForAddress(EthernetAddress from) {
 static void beginEthernet() {
   gRouterPatienceMs = ETH_ROUTER_PATIENCE_MS;
   gRouterRetryMs = ETH_ROUTER_RETRY_MS;
+  gHardwareRetryMs = ETH_HARDWARE_RETRY_MS;
   askForAddress(gConfig.useStaticIp ? ETH_FIXED : ETH_FROM_ROUTER);
 }
 
@@ -1094,6 +1109,15 @@ static void serviceEthernet() {
     gEthernetTold = false;
   }
 
+  if (!up && !ethernetInterfaceMade()) {
+    if ((now - gEthernetAskedMs) >= gHardwareRetryMs) {
+      Serial.println(F("The network hardware did not start: trying again"));
+      gHardwareRetryMs = (gHardwareRetryMs < ETH_HARDWARE_RETRY_MAX_MS / 2) ? gHardwareRetryMs * 2 : ETH_HARDWARE_RETRY_MAX_MS;
+      askForAddress(gEthernetAddress);
+    }
+    return;
+  }
+
   switch (gEthernetAddress) {
     case ETH_FROM_ROUTER:
       if (up) {
@@ -1120,7 +1144,7 @@ static void serviceEthernet() {
       }
       break;
     case ETH_FIXED:
-      break;
+      break;  // nothing to ask for: the stack takes the address with the link, whenever that comes
   }
 }
 

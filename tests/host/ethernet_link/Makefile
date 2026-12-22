@@ -56,11 +56,12 @@ COMMON_DEFINES := WATCHDOG_TIMEOUT_SECONDS
 # own: some of the names are the server's too.) A variable that joins the list joins the test's
 # viewer::startRam().
 VIEWER_DEFINES   := ETH_START_WAIT_MS ETH_POLL_MS ETH_LOOK_INTERVAL_MS ETH_ROUTER_PATIENCE_MS \
-                    ETH_FALLBACK_LOOK_MS ETH_ROUTER_RETRY_MS ETH_ROUTER_RETRY_MAX_MS ETH_ROUTER_TRY_MS
+                    ETH_FALLBACK_LOOK_MS ETH_ROUTER_RETRY_MS ETH_ROUTER_RETRY_MAX_MS ETH_ROUTER_TRY_MS \
+                    ETH_HARDWARE_RETRY_MS ETH_HARDWARE_RETRY_MAX_MS
 VIEWER_VARIABLES := gEthernetAddress gEthernetAskedMs gRouterPatienceMs gRouterRetryMs \
-                    gLastEthernetLookMs gEthernetTold
-VIEWER_FUNCTIONS := dfuKickWatchdog ethernetHardwareAddress ethernetHasAddress askForAddress \
-                    beginEthernet printEthernetAddress initializeEthernet serviceEthernet
+                    gHardwareRetryMs gLastEthernetLookMs gEthernetTold
+VIEWER_FUNCTIONS := dfuKickWatchdog ethernetHardwareAddress ethernetHasAddress ethernetInterfaceMade \
+                    askForAddress beginEthernet printEthernetAddress initializeEthernet serviceEthernet
 
 LIFT          := $(SUITE_DIR)/../tools/lift_from_sketch.py
 LIFTED        := $(BUILD_DIR)/ethernet_link_lifted.inc
