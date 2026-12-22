@@ -3214,30 +3214,31 @@ static const char SERIAL_MONITOR_HTML[] PROGMEM = R"HTML(<!DOCTYPE html><html la
 const pause_state={paused:false};if(pause_els.btn)pause_els.btn.addEventListener('click',togglePauseFlow);if(pause_els.btn)pause_els.btn.addEventListener('mouseenter',()=>{if(pause_state.paused)pause_els.btn.textContent='Resume';});if(pause_els.btn)pause_els.btn.addEventListener('mouseleave',()=>{renderPauseBtn();});await fetch('/api/clients?summary=1').then(r=>r.json()).then(d=>{if(d&&d.srv){pause_state.paused=!!d.srv.ps;renderPauseBtn();}}).catch(e=>console.error('Failed to load pause state',e));
 funct)HTML" R"HTML(ion showPauseToast(message,isError){if(!pause_els.toast)return;const t=pause_els.toast;t.textContent=message;t.style.background=isError?'#dc2626':'#0284c7';t.classList.add('show');setTimeout(()=>t.classList.remove('show'),2500);}
 funct)HTML" R"HTML(ion renderPauseBtn(){const btn=pause_els.btn;if(!btn)return;if(pause_state.paused){btn.classList.add('paused');btn.style.display='';btn.textContent='Unpause';btn.title='Resume data flow';}else{btn.classList.remove('paused');btn.style.display='none';}}
-async funct)HTML" R"HTML(ion togglePauseFlow(){const targetPaused=!pause_state.paused;try{const res=await fetch('/api/pause',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({paused:targetPaused})});if(!res.ok){const text=await res.text();throw new Error(text||'Pause toggle failed');}const data=await res.json();pause_state.paused=!!data.paused;renderPauseBtn();showPauseToast(pause_state.paused?'Paused for maintenance':'Resumed');}catch(err){showPauseToast(err.message||'Pause toggle failed',true);}}(async ()=>{function escapeHtml(str){if(!str)return'';const s=str;return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#039;');}const state ={siteFilter:'all',clients:[],clientsByUid:new Map(),clientsBySite:new Map()};
+async funct)HTML" R"HTML(ion togglePauseFlow(){const targetPaused=!pause_state.paused;try{const res=await fetch('/api/pause',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({paused:targetPaused})});if(!res.ok){const text=await res.text();throw new Error(text||'Pause toggle failed');}const data=await res.json();pause_state.paused=!!data.paused;renderPauseBtn();showPauseToast(pause_state.paused?'Paused for maintenance':'Resumed');}catch(err){showPauseToast(err.message||'Pause toggle failed',true);}}(async ()=>{function escapeHtml(str){if(!str)return'';const s=str;return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#039;');}const state ={siteFilter:'all',lastLog:0,clearedAt:0,clients:[],clientsByUid:new Map(),clientsBySite:new Map()};
 const clientPanels = new Map();const els ={serverLogs:document.getElementById('serverLogs'),refreshServerBtn:document.getElementById('refreshServerBtn'),clearServerBtn:document.getElementById('clearServerBtn'),siteSelect:document.getElementById('siteSelect'),clientSelect:document.getElementById('clientSelect'),pinClientBtn:document.getElementById('pinClientBtn'),pinSiteBtn:document.getElementById('pinSiteBtn'),clearClientBtn:document.getElementById('clearClientBtn'),clientPanels:document.getElementById('clientPanels'),toast:document.getElementById('toast')};
 let serverRefreshTimer = null;funct)HTML" R"HTML(ion showToast(message,isError){if(els.toast)els.toast.textContent= message;if(els.toast)els.toast.style.background = isError ? '#dc2626':'#0284c7';if(els.toast)els.toast.classList.add('show');setTimeout(()=>{if(els.toast)els.toast.classList.remove('show')},2500);}
-funct)HTML" R"HTML(ion formatTime(epoch){if(!epoch)return '--';const date = new Date(epoch * 1000);return date.toLocaleTimeString(undefined,{hour:'2-digit',minute:'2-digit',second:'2-digit'});}
+funct)HTML" R"HTML(ion formatTime(epoch){if(!epoch)return '--';const date = new Date(epoch * 1000);const time = date.toLocaleTimeString(undefined,{hour:'2-digit',minute:'2-digit',second:'2-digit'});if(date.toDateString()=== new Date().toDateString())return time;return `${date.toLocaleDateString(undefined,{month:'short',day:'numeric'})} ${time}`;}
 funct)HTML" R"HTML(ion formatRelative(epoch){if(!epoch)return '';const diff = Math.max(0,(Date.now()/ 1000)- epoch);if(diff < 60)return `${Math.floor(diff)}s ago`;if(diff < 3600)return `${Math.floor(diff / 60)}m ago`;if(diff < 86400)return `${Math.floor(diff / 3600)}h ago`;return `${Math.floor(diff / 86400)}d ago`;}
-funct)HTML" R"HTML(ion renderLogs(container,logs){if(!logs || logs.length === 0){container.innerHTML = '<div class="empty-state">No logs available</div>';return;}container.innerHTML = '';logs.forEach(entry =>{const div = document.createElement('div');div.className = 'log-entry';const time = document.createElement('span');time.className = 'log-time';time.textContent = formatTime(entry.timestamp);const meta = document.createElement('span');meta.className = 'log-meta';const level =(entry.level || 'info').toUpperCase();const source = entry.source ? ` - ${entry.source}`:'';meta.textContent = `[${level}${source}]`;const msg = document.createElement('span');msg.className = 'log-message';msg.textContent = entry.message;div.appendChild(time);div.appendChild(meta);div.appendChild(msg);container.appendChild(div);});container.scrollTop = container.scrollHeight;}
-async funct)HTML" R"HTML(ion refreshServerLogs(){try{const res = await fetch('/api/serial-logs?source=server');if(!res.ok)throw new Error('Failed to fetch server logs');const data = await res.json();renderLogs(els.serverLogs,data.logs || []);}catch(err){console.error('Server logs error:',err);}}
+funct)HTML" R"HTML(ion renderLogs(container,logs,emptyText){const shown = JSON.stringify([logs,emptyText]);if(container.shownLogs === shown)return;container.shownLogs = shown;const atEnd = container.scrollHeight - container.scrollTop - container.clientHeight < 30;const top = container.scrollTop;if(!logs || logs.length === 0){showEmpty(container,emptyText || 'No logs available',true);return;}container.innerHTML = '';logs.forEach(entry =>{const div = document.createElement('div');div.className = 'log-entry';const time = document.createElement('span');time.className = 'log-time';time.textContent = formatTime(entry.timestamp);const meta = document.createElement('span');meta.className = 'log-meta';const level =(entry.level || 'info').toUpperCase();const source = entry.source ? ` - ${entry.source}`:'';meta.textContent = `[${level}${source}]`;const msg = document.createElement('span');msg.className = 'log-message';msg.textContent = entry.message;div.appendChild(time);div.appendChild(meta);div.appendChild(msg);container.appendChild(div);});container.scrollTop = atEnd ? container.scrollHeight:top;}
+funct)HTML" R"HTML(ion showEmpty(container,text,drawn){if(!drawn)container.shownLogs = '';container.innerHTML = '';const div = document.createElement('div');div.className = 'empty-state';div.textContent = text;container.appendChild(div);}
+async funct)HTML" R"HTML(ion refreshServerLogs(){try{const res = await fetch('/api/serial-logs?source=server&max=60');if(!res.ok)throw new Error('Failed to fetch server logs');const data = await res.json();const logs = data.logs || [];state.lastLog = logs.reduce((latest,entry)=> Math.max(latest,entry.timestamp || 0),0);const kept = state.clearedAt ? logs.filter(entry =>(entry.timestamp || 0)> state.clearedAt):logs;renderLogs(els.serverLogs,kept,state.clearedAt ? 'Display cleared. New messages appear here.':'');}catch(err){console.error('Server logs error:',err);if(!els.serverLogs.querySelector('.log-entry'))showEmpty(els.serverLogs,'The log could not be loaded. The page tries again every 5 seconds.');}}
 funct)HTML" R"HTML(ion ensureClientPanelPlaceholder(){if(clientPanels.size === 0){els.clientPanels.innerHTML = '<div class="empty-state">Pin one or more clients to view their serial output alongside the server.</div>';}}
 funct)HTML" R"HTML(ion clearClientPanelPlaceholder(){if(clientPanels.size === 0){els.clientPanels.innerHTML = '';}}
 funct)HTML" R"HTML(ion setClients(list){state.clients = list;state.clientsByUid = new Map(list.map(c => [c.uid,c]));state.clientsBySite = new Map();list.forEach(c =>{const site = c.site || 'Unassigned';if(!state.clientsBySite.has(site)){state.clientsBySite.set(site,[]);}state.clientsBySite.get(site).push(c);});}
 funct)HTML" R"HTML(ion renderSiteOptions(){const current = state.siteFilter;const sites = Array.from(state.clientsBySite.keys()).sort((a,b)=> a.localeCompare(b));els.siteSelect.innerHTML = '';const allOption = document.createElement('option');allOption.value = 'all';allOption.textContent = 'All sites';els.siteSelect.appendChild(allOption);sites.forEach(site =>{const opt = document.createElement('option');opt.value = site;opt.textContent = site;els.siteSelect.appendChild(opt);});if(current !== 'all' && sites.includes(current)){els.siteSelect.value = current;}else{state.siteFilter = 'all';els.siteSelect.value = 'all';}updateSiteButtons();}
-funct)HTML" R"HTML(ion renderClientOptions(){const previous = els.clientSelect.value;const candidates = state.siteFilter === 'all' ? state.clients:(state.clientsBySite.get(state.siteFilter)|| []);els.clientSelect.innerHTML = '';const placeholder = document.createElement('option');placeholder.value = '';placeholder.textContent = '-- Select a client --';els.clientSelect.appendChild(placeholder);candidates.forEach(c =>{const opt = document.createElement('option');opt.value = c.uid;const label = c.label ? `${c.label}(${c.uid})`:c.uid;opt.textContent = `${c.site || 'Unassigned'} - ${label}`;els.clientSelect.appendChild(opt);});if(previous && candidates.some(c => c.uid === previous)){els.clientSelect.value = previous;els.pinClientBtn.disabled = false;}else{els.clientSelect.value = '';els.pinClientBtn.disabled = true;}}
+funct)HTML" R"HTML(ion renderClientOptions(){const previous = els.clientSelect.value;const candidates = state.siteFilter === 'all' ? state.clients:(state.clientsBySite.get(state.siteFilter)|| []);els.clientSelect.innerHTML = '';const placeholder = document.createElement('option');placeholder.value = '';placeholder.textContent = '-- Select a client --';els.clientSelect.appendChild(placeholder);candidates.forEach(c =>{const opt = document.createElement('option');opt.value = c.uid;const label = c.label ? `${c.label} (${c.uid})`:c.uid;opt.textContent = `${c.site || 'Unassigned'} - ${label}`;els.clientSelect.appendChild(opt);});if(previous && candidates.some(c => c.uid === previous)){els.clientSelect.value = previous;els.pinClientBtn.disabled = false;}else{els.clientSelect.value = '';els.pinClientBtn.disabled = true;}}
 funct)HTML" R"HTML(ion getClientInfo(uid){return state.clientsByUid.get(uid);}
 funct)HTML" R"HTML(ion updatePanelHeader(uid){const info = getClientInfo(uid);const panelState = clientPanels.get(uid);if(!info || !panelState){return;}panelState.title.textContent = info.site || 'Unknown Site';panelState.subtitle.textContent = info.label || uid;panelState.meta.textContent = info.uid || uid;}
 funct)HTML" R"HTML(ion updateSiteButtons(){if(state.siteFilter === 'all'){els.pinSiteBtn.disabled = true;return;}const count = state.clientsBySite.get(state.siteFilter)?.length || 0;els.pinSiteBtn.disabled = count === 0;}
 funct)HTML" R"HTML(ion pinClient(uid){if(!uid){showToast('Select a client first',true);return;}if(clientPanels.has(uid)){showToast('Client already pinned');refreshClientLogs(uid);return;}createClientPanel(uid);}
 async funct)HTML" R"HTML(ion pinSiteClients(){if(state.siteFilter === 'all'){showToast('Select a specific site first',true);return;}const clients = state.clientsBySite.get(state.siteFilter)|| [];if(!clients.length){showToast('No clients found for that site',true);return;}els.pinSiteBtn.disabled = true;for(const c of clients){if(!clientPanels.has(c.uid)){createClientPanel(c.uid);await new Promise(r => setTimeout(r,500));}}els.pinSiteBtn.disabled = false;}
 funct)HTML" R"HTML(ion clearClientPanels(){clientPanels.forEach(panel => panel.root.remove());clientPanels.clear();ensureClientPanelPlaceholder();}
-funct)HTML" R"HTML(ion createClientPanel(uid){const info = getClientInfo(uid);if(!info){showToast('Client metadata not available yet',true);return;}if(clientPanels.size === 0){clearClientPanelPlaceholder();}const panel = document.createElement('div');panel.className = 'client-panel';panel.dataset.client = uid;panel.innerHTML = ` <div class="panel-head"><div><div class="panel-title">${escapeHtml(info.site || 'Unknown Site')}</div><div class="panel-subtitle">${escapeHtml(info.label || uid)}</div><div class="panel-meta">${escapeHtml(uid)}</div></div><div class="panel-actions"><button class="secondary" data-action="refresh">Refresh</button><button data-action="request">Request Logs</button><button class="ghost" data-action="close" title="Remove panel">&times;</button></div></div><div class="chip-row"><span class="chip" data-role="lastLog">Last log:--</span><span class="chip" data-role="lastAck">Ack:--</span><span class="chip" data-role="status">Status:idle</span></div><div class="log-container slim"><div class="empty-state">No logs yet</div></div> `;els.clientPanels.appendChild(panel);const panelState ={root:panel,logs:panel.querySelector('.log-container'),title:panel.querySelector('.panel-title'),subtitle:panel.querySelector('.panel-subtitle'),meta:panel.querySelector('.panel-meta'),requestBtn:panel.querySelector('[data-action="request"]'),refreshBtn:panel.querySelector('[data-action="refresh"]'),chips:{lastLog:panel.querySelector('[data-role="lastLog"]'),lastAck:panel.querySelector('[data-role="lastAck"]'),status:panel.querySelector('[data-role="status"]')}};panelState.refreshBtn.addEventListener('click',()=> refreshClientLogs(uid));panelState.requestBtn.addEventListener('click',()=> requestClientLogs(uid,panelState));panel.querySelector('[data-action="close"]').addEventListener('click',()=> removeClientPanel(uid));clientPanels.set(uid,panelState);refreshClientLogs(uid);}
+funct)HTML" R"HTML(ion createClientPanel(uid){const info = getClientInfo(uid);if(!info){showToast('Client metadata not available yet',true);return;}if(clientPanels.size === 0){clearClientPanelPlaceholder();}const panel = document.createElement('div');panel.className = 'client-panel';panel.dataset.client = uid;panel.innerHTML = ` <div class="panel-head"><div><div class="panel-title">${escapeHtml(info.site || 'Unknown Site')}</div><div class="panel-subtitle">${escapeHtml(info.label || uid)}</div><div class="panel-meta">${escapeHtml(uid)}</div></div><div class="panel-actions"><button class="secondary" data-action="refresh">Refresh</button><button data-action="request">Request Logs</button><button class="ghost" data-action="close" title="Remove panel">&times;</button></div></div><div class="chip-row"><span class="chip" data-role="lastLog">Last log: --</span><span class="chip" data-role="lastAck">Ack: --</span><span class="chip" data-role="status">Status: idle</span></div><div class="log-container slim"><div class="empty-state">No logs yet</div></div> `;els.clientPanels.appendChild(panel);const panelState ={root:panel,logs:panel.querySelector('.log-container'),title:panel.querySelector('.panel-title'),subtitle:panel.querySelector('.panel-subtitle'),meta:panel.querySelector('.panel-meta'),requestBtn:panel.querySelector('[data-action="request"]'),refreshBtn:panel.querySelector('[data-action="refresh"]'),chips:{lastLog:panel.querySelector('[data-role="lastLog"]'),lastAck:panel.querySelector('[data-role="lastAck"]'),status:panel.querySelector('[data-role="status"]')}};panelState.refreshBtn.addEventListener('click',()=> refreshClientLogs(uid));panelState.requestBtn.addEventListener('click',()=> requestClientLogs(uid,panelState));panel.querySelector('[data-action="close"]').addEventListener('click',()=> removeClientPanel(uid));clientPanels.set(uid,panelState);refreshClientLogs(uid);}
 funct)HTML" R"HTML(ion removeClientPanel(uid){const panelState = clientPanels.get(uid);if(!panelState){return;}panelState.root.remove();clientPanels.delete(uid);ensureClientPanelPlaceholder();}
-funct)HTML" R"HTML(ion updatePanelMeta(panelState,meta ={}){const lastLog = meta.lastLogEpoch || meta.lastLog;const lastAck = meta.lastAckEpoch;const ackStatus = meta.lastAckStatus || 'n/a';panelState.chips.lastLog.textContent = lastLog ? `Last log:${formatTime(lastLog)}(${formatRelative(lastLog)})`:'Last log:--';panelState.chips.lastAck.textContent = lastAck ? `Ack:${formatTime(lastAck)}(${ackStatus})`:'Ack:--';panelState.chips.status.textContent = meta.awaitingLogs ? 'Status:awaiting client response':'Status:ready';}
-async funct)HTML" R"HTML(ion refreshClientLogs(clientUid){const panelState = clientPanels.get(clientUid);if(!panelState){return;}panelState.refreshBtn.disabled = true;panelState.chips.status.textContent = 'Status:refreshing...';try{const res = await fetch(`/api/serial-logs?source=client&client=${encodeURIComponent(clientUid)}`);if(!res.ok)throw new Error('Failed to fetch client logs');const data = await res.json();renderLogs(panelState.logs,data.logs || []);updatePanelMeta(panelState,data.meta ||{});}catch(err){console.error('Client logs error:',err);panelState.logs.innerHTML = '<div class="empty-state">Error loading client logs</div>';panelState.chips.status.textContent = 'Status:error fetching logs';}finally{panelState.refreshBtn.disabled = false;}}
-async funct)HTML" R"HTML(ion requestClientLogs(clientUid,panelState){if(!clientUid){showToast('Select a client first',true);return;}if(panelState){panelState.requestBtn.disabled = true;panelState.chips.status.textContent = 'Status:requesting logs...';}try{const res = await fetch('/api/serial-request',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({client:clientUid})});if(!res.ok){const text = await res.text();throw new Error(text || 'Request failed');}showToast(`Log request sent to ${clientUid}`);if(panelState){panelState.chips.status.textContent = 'Status:awaiting client response';setTimeout(()=> refreshClientLogs(clientUid),3500);}}catch(err){console.error('Client request error:',err);showToast(err.message || 'Request failed',true);if(panelState){panelState.chips.status.textContent = 'Status:request failed';}}finally{if(panelState){setTimeout(()=>{panelState.requestBtn.disabled = false;},4000);}}}
-async funct)HTML" R"HTML(ion loadClients(){try{const res = await fetch('/api/clients?summary=1');if(!res.ok)throw new Error('Failed to fetch clients');const data = await res.json();const rawClients = data.cs || [];const unique = new Map();rawClients.forEach(c =>{if(c.c){unique.set(c.c,{uid:c.c,site:c.s || 'Unassigned',label:c.n || c.c});}});setClients(Array.from(unique.values()));renderSiteOptions();renderClientOptions();clientPanels.forEach((_,uid)=> updatePanelHeader(uid));}catch(err){console.error('Failed to load clients:',err);}}if(els.refreshServerBtn)els.refreshServerBtn.addEventListener('click',refreshServerLogs);if(els.clearServerBtn)els.clearServerBtn.addEventListener('click',()=>{els.serverLogs.innerHTML = '<div class="empty-state">Logs cleared</div>';});if(els.siteSelect)els.siteSelect.addEventListener('change',()=>{state.siteFilter = els.siteSelect.value;renderClientOptions();updateSiteButtons();});if(els.clientSelect)els.clientSelect.addEventListener('change',()=>{els.pinClientBtn.disabled = !els.clientSelect.value;});if(els.pinClientBtn)els.pinClientBtn.addEventListener('click',()=> pinClient(els.clientSelect.value));if(els.pinSiteBtn)els.pinSiteBtn.addEventListener('click',pinSiteClients);if(els.clearClientBtn)els.clearClientBtn.addEventListener('click',clearClientPanels);serverRefreshTimer = setInterval(refreshServerLogs,5000);await refreshServerLogs();ensureClientPanelPlaceholder();await loadClients();})();})();
+funct)HTML" R"HTML(ion updatePanelMeta(panelState,meta ={}){const lastLog = meta.lastLogEpoch || meta.lastLog;const lastAck = meta.lastAckEpoch;const ackStatus = meta.lastAckStatus || 'n/a';panelState.chips.lastLog.textContent = lastLog ? `Last log: ${formatTime(lastLog)} (${formatRelative(lastLog)})`:'Last log: --';panelState.chips.lastAck.textContent = lastAck ? `Ack: ${formatTime(lastAck)} (${ackStatus})`:'Ack: --';panelState.waiting = !!meta.awaitingLogs;panelState.chips.status.textContent = meta.awaitingLogs ? 'Status: awaiting client response':'Status: ready';}
+async funct)HTML" R"HTML(ion refreshClientLogs(clientUid){const panelState = clientPanels.get(clientUid);if(!panelState){return;}panelState.refreshBtn.disabled = true;panelState.chips.status.textContent = 'Status: refreshing...';try{const res = await fetch(`/api/serial-logs?source=client&client=${encodeURIComponent(clientUid)}`);if(!res.ok)throw new Error('Failed to fetch client logs');const data = await res.json();renderLogs(panelState.logs,data.logs || []);updatePanelMeta(panelState,data.meta ||{});}catch(err){console.error('Client logs error:',err);showEmpty(panelState.logs,'Error loading client logs');panelState.chips.status.textContent = 'Status: error fetching logs';}finally{panelState.refreshBtn.disabled = false;}}
+async funct)HTML" R"HTML(ion requestClientLogs(clientUid,panelState){if(!clientUid){showToast('Select a client first',true);return;}if(panelState){panelState.requestBtn.disabled = true;panelState.chips.status.textContent = 'Status: requesting logs...';}try{const res = await fetch('/api/serial-request',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({client:clientUid})});if(!res.ok){const text = await res.text();throw new Error(text || 'Request failed');}showToast(`Log request sent to ${clientUid}`);if(panelState){panelState.waiting = true;panelState.chips.status.textContent = 'Status: awaiting client response';setTimeout(()=> refreshClientLogs(clientUid),3500);}}catch(err){console.error('Client request error:',err);showToast(err.message || 'Request failed',true);if(panelState){panelState.chips.status.textContent = 'Status: request failed';}}finally{if(panelState){setTimeout(()=>{panelState.requestBtn.disabled = false;},4000);}}}
+async funct)HTML" R"HTML(ion loadClients(){try{const res = await fetch('/api/clients?summary=1');if(!res.ok)throw new Error('Failed to fetch clients');const data = await res.json();const rawClients = data.cs || [];const unique = new Map();rawClients.forEach(c =>{if(c.c){unique.set(c.c,{uid:c.c,site:c.s || 'Unassigned',label:c.n || c.c});}});setClients(Array.from(unique.values()));renderSiteOptions();renderClientOptions();clientPanels.forEach((_,uid)=> updatePanelHeader(uid));}catch(err){console.error('Failed to load clients:',err);}}if(els.refreshServerBtn)els.refreshServerBtn.addEventListener('click',refreshServerLogs);if(els.clearServerBtn)els.clearServerBtn.addEventListener('click',()=>{state.clearedAt = state.lastLog;refreshServerLogs();});if(els.siteSelect)els.siteSelect.addEventListener('change',()=>{state.siteFilter = els.siteSelect.value;renderClientOptions();updateSiteButtons();});if(els.clientSelect)els.clientSelect.addEventListener('change',()=>{els.pinClientBtn.disabled = !els.clientSelect.value;});if(els.pinClientBtn)els.pinClientBtn.addEventListener('click',()=> pinClient(els.clientSelect.value));if(els.pinSiteBtn)els.pinSiteBtn.addEventListener('click',pinSiteClients);if(els.clearClientBtn)els.clearClientBtn.addEventListener('click',clearClientPanels);serverRefreshTimer = setInterval(refreshServerLogs,5000);setInterval(()=> clientPanels.forEach((panelState,uid)=>{if(panelState.waiting)refreshClientLogs(uid);}),30000);await refreshServerLogs();ensureClientPanelPlaceholder();await loadClients();})();})();
 </script></body></html>)HTML";
 
 static const char CALIBRATION_HTML[] PROGMEM = R"HTML(<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Calibration - TankAlarm</title><link rel="stylesheet" href="/style.css"></head><body data-theme="light"><header><div class="bar"><div class="brand">TankAlarm</div><div class="header-actions"><button class="pause-btn" id="pauseBtn" aria-label="Resume data flow" style="display:none">Unpause</button><a class="pill secondary" href="/">Dashboard</a><a class="pill" href="/client-console">Client Console</a><a class="pill secondary" href="/historical">History</a><a class="pill secondary" href="/contacts">Contacts</a><a class="pill secondary" href="/server-settings">Server Settings</a><button class="pill secondary" onclick="fetch('/api/logout',{method:'POST'}).finally(()=>{localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login'})">Logout</button></div></div></header><main><div class="card"><h2>Add Calibration Reading</h2><p style="color: var(--muted); margin-bottom: 16px;"> Enter a manually verified sensor reading. For best results, take readings at different levels (e.g., 25%, 50%, 75%, full). Works with sensor levels, gas pressure gauges, or other 4-20mA sensors. </p><form id="calibrationForm"><div class="form-grid"><label class="field"><span>Select Sensor</span><select id="sensorSelect" required><option value="">-- Select a sensor --</option></select><small id="sensorReadingNote" style="color:var(--muted);"></small></label><label class="field"><span>Verified Level</span><div id="levelInputContainer"><div id="levelInputTank" class="level-input-group"><input type="number" id="levelFeet" min="0" max="100" placeholder="Feet"><span>'</span><input type="number" id="levelInches" min="0" max="11.9" step="0.1" placeholder="Inches"><span>"</span></div><div id="levelInputGeneric" style="display:none;"><div style="display:flex;gap:8px;align-items:center;"><input type="number" id="levelValue" step="0.01" placeholder="Value"><span id="levelUnitLabel">PSI</span></div></div></div></label><labe)HTML" R"HTML(l class="field"><span>Reading Timestamp</span><input type="datetime-local" id="readingTimestamp"></label></div><label class="field" style="margin-top: 12px;"><span>Notes (optional)</span><textarea id="notes" rows="2" maxlength="99" placeholder="e.g., Measured with stick gauge at front of tank"></textarea></label><div style="margin-top: 16px;"><button type="submit">Submit Calibration Reading</button><button type="button" class="secondary" onclick="document.getElementById('calibrationForm').reset();">Clear Form</button></div></form><div class="info-box"><strong>How it works:</strong> Each calibration reading pairs a verified measurement (from a stick gauge, reference gauge, or other method) with the raw 4-20mA sensor reading from telemetry. With at least 2 data points at different levels, the system calculates a linear regression to determine the actual relationship between sensor output and measured value. This learned calibration replaces the theoretical range-based calculation. <br><br><strong>Temperature Compensation:</strong> When 5+ calibration readings with temperature data are collected across a 10°F+ temperature range, the system automatically learns a temperature coefficient. This allows predictions to account for thermal expansion/contraction effects on readings. The status will show "Calibrated+Temp" when temperature compensation is active. </div></div><div class="card"><h2>Calibration Status</h2><div id="calibrationStats" class="stats-row"><div class="stat-item"><span>Total Sensors</span><strong id="statTotalTanks">0</strong></div><div class="stat-item"><span>Calibrated</span><strong id="statCalibrated">0</strong></div><div class="stat-item"><span>Learning (1 point)</span><strong id="statLearning">0</strong></div><div class="stat-item"><span>Uncalibrated</span><strong id="statUncalibrated">0</strong></div></div><table><thead><tr><th>Sensor</th><th>Site</th><th>Status</th><th>Data Points</th><th>R2 Fit</th><th>Learned Slope</th><th>Temp Coef</th><th>Drift from Original</th><th>Last Calibration</th><th>Actions</th></tr></thead><tbody id="calibrationTableBody"></tbody></table></div><div class="card"><h2>Calibration Log</h2><div class="form-grid" style="margin-bottom: 12px;"><label class="field"><span>Filter by Sensor</span><select id="logSensorFilter"><option value="">All Sensors</option></select></label></div><table><thead><tr><th>Timestamp</th><th>Sensor</th><th>Sensor (mA)</th><th)HTML" R"HTML(>Verified Value</th><th>Temp °F</th><th>Notes</th></tr></thead><tbody id="logTableBody"></tbody></table></div><div class="card"><h2>Drift Analysis</h2><p style="color: var(--muted); margin-bottom: 16px;"> How far each learned line is from the one that the sensor's range and fluid give. A large difference means a wrong range or fluid, a poor measurement, or a sensor that has changed. </p><div id="driftAnalysis"></div></div></main><div id="toast"></div><script>(async () => {const token=localStorage.getItem('tankalarm_token');const _s=localStorage.getItem('tankalarm_session');if(!token||!_s){window.location.href='/login?redirect='+encodeURIComponent(window.location.pathname);return;}const _F=window.fetch;window.fetch=function(u,o){if(!o)o={};if(!o.headers)o.headers={};if(o.headers instanceof Headers)o.headers.set('X-Session',_s);else o.headers['X-Session']=_s;return _F.call(window,u,o).then(function(r){if(r.status===401){localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login?reason=expired';}return r;});};async function _ckSess(){const sid=localStorage.getItem('tankalarm_session');if(!sid){window.location.href='/login?reason=expired';return;}try{const r=await fetch('/api/session/check');const d=await r.json();if(!d.valid){localStorage.removeItem('tankalarm_token');localStorage.removeItem('tankalarm_session');window.location.href='/login?reason=expired';}}catch(e){}}document.addEventListener('visibilitychange',()=>{if(!document.hidden)_ckSess();});setInterval(_ckSess,30000);/* PAUSE LOGIC */const pause_els={btn:document.getElementById('pauseBtn'),toast:document.getElementById('toast')};
@@ -3527,6 +3528,8 @@ static void sendChunk(EthernetClient &client, const char *data, size_t len);
 static void sendChunk(EthernetClient &client, const String &data);
 static void endChunkedResponse(EthernetClient &client);
 static size_t buildSerialLogCsvLine(char *out, size_t outSize, const SerialLogEntry &entry, const char *clientLabel);
+static uint8_t serialLogsPassedOver(const SerialLogEntry *entries, uint8_t size, uint8_t count, uint8_t writeIndex, double sinceEpoch, int maxEntries);
+static void addEpochSeconds(JsonObject obj, const char *key, double epoch);
 
 static void sendSensorJson(EthernetClient &client);
 static void sendUnloadLogJson(EthernetClient &client);
@@ -3777,6 +3780,23 @@ static void handleRefreshPost(EthernetClient &client, const String &body) {
   sendClientDataJson(client);
 }
 
+// Where an answer with log lines begins in a ring buffer: how many of the oldest lines are passed
+// over, so that the newest maxEntries of those later than sinceEpoch (0: of all) go out.
+static uint8_t serialLogsPassedOver(const SerialLogEntry *entries, uint8_t size, uint8_t count,
+                                    uint8_t writeIndex, double sinceEpoch, int maxEntries) {
+  const uint8_t oldest = (count < size) ? 0 : writeIndex;
+  int found = 0;
+  uint8_t first = count;
+  while (first > 0 && found < maxEntries) {
+    --first;
+    const SerialLogEntry &entry = entries[(oldest + first) % size];
+    if (entry.message[0] != '\0' && (sinceEpoch <= 0.0 || entry.timestamp > sinceEpoch)) {
+      ++found;
+    }
+  }
+  return first;
+}
+
 static void handleSerialLogsGet(EthernetClient &client, const String &queryString) {
   String source = getQueryParam(queryString, "source");
   source.toLowerCase();
@@ -3810,11 +3830,11 @@ static void handleSerialLogsGet(EthernetClient &client, const String &queryStrin
   meta["max"] = maxEntries;
   meta["since"] = sinceEpoch;
 
-  int added = 0;
-
   if (source == "server") {
     uint8_t startIdx = (gServerSerial.count < SERVER_SERIAL_BUFFER_SIZE) ? 0 : gServerSerial.writeIndex;
-    for (uint8_t i = 0; i < gServerSerial.count; ++i) {
+    for (uint8_t i = serialLogsPassedOver(gServerSerial.entries, SERVER_SERIAL_BUFFER_SIZE, gServerSerial.count,
+                                          gServerSerial.writeIndex, sinceEpoch, maxEntries);
+         i < gServerSerial.count; ++i) {
       uint8_t idx = (startIdx + i) % SERVER_SERIAL_BUFFER_SIZE;
       SerialLogEntry &entry = gServerSerial.entries[idx];
       if (entry.message[0] == '\0') {
@@ -3824,15 +3844,11 @@ static void handleSerialLogsGet(EthernetClient &client, const String &queryStrin
         continue;
       }
       JsonObject row = logsArray.add<JsonObject>();
-      row["timestamp"] = entry.timestamp;
+      addEpochSeconds(row, "timestamp", entry.timestamp);
       row["message"] = entry.message;
       row["level"] = entry.level;
       row["source"] = entry.source;
       row["client"] = "server";
-      added++;
-      if (maxEntries > 0 && added >= maxEntries) {
-        break;
-      }
     }
     meta["total"] = gServerSerial.count;
   } else if (source == "client" && clientUid.length() > 0) {
@@ -3845,13 +3861,15 @@ static void handleSerialLogsGet(EthernetClient &client, const String &queryStrin
     }
 
     if (buf) {
-      meta["lastAckEpoch"] = buf->lastAckEpoch;
+      addEpochSeconds(meta, "lastAckEpoch", buf->lastAckEpoch);
       meta["lastAckStatus"] = buf->lastAckStatus;
-      meta["lastRequestEpoch"] = buf->lastRequestEpoch;
-      meta["lastLogEpoch"] = buf->lastLogEpoch;
+      addEpochSeconds(meta, "lastRequestEpoch", buf->lastRequestEpoch);
+      addEpochSeconds(meta, "lastLogEpoch", buf->lastLogEpoch);
       meta["awaitingLogs"] = buf->awaitingLogs;
       uint8_t startIdx = (buf->count < CLIENT_SERIAL_BUFFER_SIZE) ? 0 : buf->writeIndex;
-      for (uint8_t i = 0; i < buf->count; ++i) {
+      for (uint8_t i = serialLogsPassedOver(buf->entries, CLIENT_SERIAL_BUFFER_SIZE, buf->count,
+                                            buf->writeIndex, sinceEpoch, maxEntries);
+           i < buf->count; ++i) {
         uint8_t idx = (startIdx + i) % CLIENT_SERIAL_BUFFER_SIZE;
         SerialLogEntry &entry = buf->entries[idx];
         if (entry.message[0] == '\0') {
@@ -3861,15 +3879,11 @@ static void handleSerialLogsGet(EthernetClient &client, const String &queryStrin
           continue;
         }
         JsonObject row = logsArray.add<JsonObject>();
-        row["timestamp"] = entry.timestamp;
+        addEpochSeconds(row, "timestamp", entry.timestamp);
         row["message"] = entry.message;
         row["level"] = entry.level;
         row["source"] = entry.source;
         row["client"] = buf->clientUid;
-        added++;
-        if (maxEntries > 0 && added >= maxEntries) {
-          break;
-        }
       }
     } else {
       meta["lastAckEpoch"] = 0;
@@ -3902,8 +3916,6 @@ static void handleSerialLogsDownload(EthernetClient &client, const String &query
     sinceEpoch = sinceParam.toDouble();
   }
 
-  int added = 0;
-
   String filename;
   filename.reserve(72);
   filename += (source == "client" && clientUid.length()) ? clientUid : source;
@@ -3925,34 +3937,30 @@ static void handleSerialLogsDownload(EthernetClient &client, const String &query
 
   if (source == "server") {
     uint8_t startIdx = (gServerSerial.count < SERVER_SERIAL_BUFFER_SIZE) ? 0 : gServerSerial.writeIndex;
-    for (uint8_t i = 0; i < gServerSerial.count; ++i) {
+    for (uint8_t i = serialLogsPassedOver(gServerSerial.entries, SERVER_SERIAL_BUFFER_SIZE, gServerSerial.count,
+                                          gServerSerial.writeIndex, sinceEpoch, maxEntries);
+         i < gServerSerial.count; ++i) {
       uint8_t idx = (startIdx + i) % SERVER_SERIAL_BUFFER_SIZE;
       SerialLogEntry &entry = gServerSerial.entries[idx];
       if (sinceEpoch > 0.0 && entry.timestamp <= sinceEpoch) {
         continue;
       }
       emitCsvLine(entry, "server");
-      added++;
-      if (maxEntries > 0 && added >= maxEntries) {
-        break;
-      }
     }
   } else if (source == "client" && clientUid.length() > 0) {
     for (uint8_t b = 0; b < gClientSerialBufferCount; ++b) {
       if (strcmp(gClientSerialBuffers[b].clientUid, clientUid.c_str()) == 0) {
         ClientSerialBuffer &buf = gClientSerialBuffers[b];
         uint8_t startIdx = (buf.count < CLIENT_SERIAL_BUFFER_SIZE) ? 0 : buf.writeIndex;
-        for (uint8_t i = 0; i < buf.count; ++i) {
+        for (uint8_t i = serialLogsPassedOver(buf.entries, CLIENT_SERIAL_BUFFER_SIZE, buf.count,
+                                              buf.writeIndex, sinceEpoch, maxEntries);
+             i < buf.count; ++i) {
           uint8_t idx = (startIdx + i) % CLIENT_SERIAL_BUFFER_SIZE;
           SerialLogEntry &entry = buf.entries[idx];
           if (sinceEpoch > 0.0 && entry.timestamp <= sinceEpoch) {
             continue;
           }
           emitCsvLine(entry, buf.clientUid);
-          added++;
-          if (maxEntries > 0 && added >= maxEntries) {
-            break;
-          }
         }
         break;
       }
@@ -4032,15 +4040,21 @@ static ClientSerialBuffer *findOrCreateClientSerialBuffer(const char *clientUid)
     }
   }
 
-  // Create new buffer if space available
+  // A free buffer, or else the one of the client that was asked and heard longest ago
+  ClientSerialBuffer *buf = &gClientSerialBuffers[0];
   if (gClientSerialBufferCount < MAX_CLIENT_SERIAL_LOGS) {
-    ClientSerialBuffer &buf = gClientSerialBuffers[gClientSerialBufferCount++];
-    memset(&buf, 0, sizeof(ClientSerialBuffer));
-    strlcpy(buf.clientUid, clientUid, sizeof(buf.clientUid));
-    return &buf;
+    buf = &gClientSerialBuffers[gClientSerialBufferCount++];
+  } else {
+    for (uint8_t i = 1; i < gClientSerialBufferCount; ++i) {
+      const ClientSerialBuffer &other = gClientSerialBuffers[i];
+      if (max(other.lastRequestEpoch, other.lastAckEpoch) < max(buf->lastRequestEpoch, buf->lastAckEpoch)) {
+        buf = &gClientSerialBuffers[i];
+      }
+    }
   }
-
-  return nullptr;
+  memset(buf, 0, sizeof(ClientSerialBuffer));
+  strlcpy(buf->clientUid, clientUid, sizeof(buf->clientUid));
+  return buf;
 }
 
 static void addClientSerialLog(const char *clientUid, const char *message, double timestamp, const char *level, const char *source) {
@@ -4053,19 +4067,29 @@ static void addClientSerialLog(const char *clientUid, const char *message, doubl
     return;
   }
 
-  double serverEpoch = currentEpoch();
-  SerialLogEntry &entry = buf->entries[buf->writeIndex];
-  entry.timestamp = timestamp;
-  strlcpy(entry.message, message, sizeof(entry.message));
-  strlcpy(entry.level, level ? level : "info", sizeof(entry.level));
-  strlcpy(entry.source, source ? source : clientUid, sizeof(entry.source));
+  // A client answers every request with its last lines: those that came with the answer before
+  // are here already.
+  bool known = false;
+  for (uint8_t i = 0; i < buf->count && !known; ++i) {
+    const SerialLogEntry &held = buf->entries[i];
+    known = fabs(held.timestamp - timestamp) < 0.5 &&
+            strncmp(held.message, message, sizeof(held.message) - 1) == 0;
+  }
 
-  buf->writeIndex = (buf->writeIndex + 1) % CLIENT_SERIAL_BUFFER_SIZE;
-  if (buf->count < CLIENT_SERIAL_BUFFER_SIZE) {
-    buf->count++;
+  if (!known) {
+    SerialLogEntry &entry = buf->entries[buf->writeIndex];
+    entry.timestamp = timestamp;
+    strlcpy(entry.message, message, sizeof(entry.message));
+    strlcpy(entry.level, level ? level : "info", sizeof(entry.level));
+    strlcpy(entry.source, source ? source : clientUid, sizeof(entry.source));
+
+    buf->writeIndex = (buf->writeIndex + 1) % CLIENT_SERIAL_BUFFER_SIZE;
+    if (buf->count < CLIENT_SERIAL_BUFFER_SIZE) {
+      buf->count++;
+    }
   }
   buf->lastLogEpoch = timestamp;
-  buf->lastAckEpoch = serverEpoch;
+  buf->lastAckEpoch = currentEpoch();
   buf->awaitingLogs = false;
   strlcpy(buf->lastAckStatus, "logs_received", sizeof(buf->lastAckStatus));
 }
@@ -4308,6 +4332,7 @@ static SerialRequestResult requestClientSerialLogs(const char *clientUid, String
 
   J *body = JCreateObject();
   if (!body) {
+    JDelete(req);
     errorMessage = F("Unable to allocate Notecard body");
     return SerialRequestResult::NotecardFailure;
   }
