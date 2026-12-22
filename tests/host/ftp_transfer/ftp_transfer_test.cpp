@@ -4028,6 +4028,40 @@ static void testTakenUp() {
   gScenario.clear();
 }
 
+// A daily report says whether the client's signal is weak. Of one that is not, the server keeps the
+// report's time alone. An older word of a weak signal in the backup is then no news, also when the
+// server has restarted since that report; a later one is, and one where no report has come here.
+static void testSignalBesideTheBackup() {
+  const std::map<std::string, std::string> backup = recordsBackup();  // dev:222 has 1 bar, no figures
+  const double THEN = 1765400002.0;                                   // ... of a report at this time
+  struct { double at; int bars; bool taken; } const cases[] = {
+    {0.0, -1, true}, {THEN - 1.0, -1, true}, {THEN, -1, false}, {THEN + 86400.0, -1, false}, {THEN + 86400.0, 1, false},
+  };
+  for (const auto &here : cases) {
+    for (int restarted = 0; restarted < 2; ++restarted) {
+      gScenario = "a signal of " + std::to_string(here.bars) + " bars, " + std::to_string((long)(here.at - THEN)) +
+                  " s after the backup's" + (restarted ? ", and a restart" : "");
+      resetWorld();
+      putBackupOnServer(backup);
+      ClientMetadata *meta = findOrCreateClientMetadata("dev:222");
+      meta->signalBars = (int8_t)here.bars;
+      meta->signalRsrp = here.bars > 0 ? -113 : 0;
+      meta->signalEpoch = here.at;
+      saveClientMetadataCache();
+      if (restarted) restartServer();
+      CHECK(performFtpRestoreDetailed().success);
+      for (int later = 0; later < 2; ++later) {
+        if (later) restartServer();
+        meta = findClientMetadata("dev:222");
+        CHECK(meta && meta->signalBars == (here.taken ? 1 : here.bars));
+        CHECK(meta && meta->signalEpoch == (here.taken ? THEN : here.at));
+        CHECK(meta && meta->signalRsrp == (here.taken || here.bars < 0 ? 0 : -113));
+      }
+    }
+  }
+  gScenario.clear();
+}
+
 // A server that has gone on since its backup, and knows more than it of each of the four files that
 // memory has a copy of.
 static const char *const kHeldFiles[] = {"contacts_config.json", "sensor_registry.json", "client_metadata.json",
@@ -5232,6 +5266,7 @@ int main() {
   testRestore();
   testClientConfigRestore();
   testTakenUp();
+  testSignalBesideTheBackup();
   testTakenUpShortOfMemory(false);
   testTakenUpShortOfMemory(true);
   testTakenUpUnwritten();

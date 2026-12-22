@@ -21597,6 +21597,10 @@ static void saveClientMetadataCache() {
         obj["sp"] = meta.signalRsrp;
         obj["sq"] = meta.signalRsrq;
         if (meta.signalRat[0] != '\0') obj["sn"] = meta.signalRat;
+      }
+      // By itself, as a signal that is not weak is not kept: an older word of a weak one, in a late
+      // report or a backup, is then no news after a restart either.
+      if (meta.signalEpoch > 0.0) {
         obj["se"] = (uint32_t)meta.signalEpoch;  // integer epoch (see "u")
       }
       if (meta.lastSystemAlarmType[0] != '\0') {

@@ -218,6 +218,7 @@
   - **Merged — PR #343 (2026-12-13, v2.3.0)**: the state is kept under `/cfg`.
 - [~] **C-P05 (P2) (C)** Recovery, Health Polling, and Energy Budgets — _CLAUDE M-03, M-04, M-07, L-02/L-03, L-04, L-08, L-09, L-10; working-tree W-03_
   - **Merged — PR #350 (2026-12-14, v2.3.0)**: the watchdog is kicked around every Notecard request. **PR #361 (2026-12-21)**: the Notecard checks in less often in ECO and below.
+  - **PR #369 (December 2026)**: the check for a stuck modem goes by what the Notecard has received from Notehub, once an hour, and the signal is read for each daily report (M-03). Open of M-03: a Notecard that gave no device UID at the start is asked for it again only once it has failed.
   - A client in CRITICAL_HIBERNATE reads no configuration. Reading one costs no radio time, so it could.
 - [~] **C-P06 (P2) (C)** OTA Trial State, Health Confirmation, and Build Guarantees — _CLAUDE M-63, L-55; FULL/COPILOT W-04 and provisioning recommendations_
   - **Done — full review, 2026-12-21**: the client reads the staged image back before it restarts, and notes a version as tried only once the bootloader has its order (M-63): neither a damaged copy nor a power cut before that makes it refuse a good version any more. `tankalarm_performIapUpdate()` is gone (L-55).
