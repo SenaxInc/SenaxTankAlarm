@@ -12,7 +12,8 @@ else. This suite tests what the server makes of them:
   note of the return, in either order, and makes one email of the whole outage. A supply that keeps
   coming and going gets two emails in three hours, and then one with how often it went. A return whose
   loss was never told, a start after a brown-out, an email that the Notecard did not take, the wrap of
-  the server's clock, the words of the email and of its times.
+  the server's clock and the time of old emails that it shows again after 49.7 days, the words of the
+  email and of its times.
 - **Notes out of their order.** Notehub sends on each note by itself, so they may come in any order. The
   server holds a client's newest 16 and reads them in the order in which they were written. In 30,000
   random histories, with some notes missing, some twice and most of them late, the email has the same
@@ -22,9 +23,10 @@ else. This suite tests what the server makes of them:
 - **The server** (`handlePowerNote()`, `clientPowerOf()`, `sendOwedPowerEmails()`): only the notes of a
   client that the server knows count, as its own Notecard and a viewer's write such notes too. The time
   that a note stands for, the logs, the list of contacts that the email goes to, its id (the same for
-  the same text, so that the email bridge skips a second try of one that did go out), the wait after an
-  email that was not taken, nobody ticked, a full table of clients, and the longest texts. A client
-  that is removed takes the email that still waits with it (`forgetClientPower()`).
+  the same text, so that the email bridge skips a second try of one that did go out), the wait while the
+  server does not know its own device UID, which the id begins with, and after an email that was not
+  taken, nobody ticked, a full table of clients, and the longest texts. A client that is removed takes
+  the email that still waits with it (`forgetClientPower()`).
 - **The daily report** (`noteClientSignal()`, `logClientLinkGap()`): a weak signal is kept and logged,
   a report without one ends it, and an older client's good signal or 0 bars are not kept. Of the
   reports of three days, in every order, the newest counts. The longest time that the client's

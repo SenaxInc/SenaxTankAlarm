@@ -43,6 +43,15 @@ static double gClock = 0.0;
 static double currentEpoch() { return gClock; }
 
 static char gServerUid[48] = "dev:server";
+static std::string gNotecardUid = "dev:server";  // that the server's Notecard gives when it is asked; empty: none
+static std::vector<bool> gUidAsked;  // each time that it was asked, and whether the watchdog was kicked
+static bool learnServerUid(bool kickWatchdog) {
+  gUidAsked.push_back(kickWatchdog);
+  if (!gNotecardUid.empty()) {
+    strlcpy(gServerUid, gNotecardUid.c_str(), sizeof(gServerUid));
+  }
+  return gServerUid[0] != '\0';
+}
 static bool gPaused = false;
 static bool gNotecardAvailable = true;
 static bool gClientMetadataDirty = false;
@@ -661,6 +670,59 @@ static void testRefusedAndTheClocksWrap() {
   }
 }
 
+// After 49.7 days the server's clock shows the times of two emails once more. loop() has asked at every
+// pass, so they are long forgotten, and no email waits for them, that of a loss nor that of its return,
+// wherever in the three hours after them it falls. A third one waits, for the first of these two.
+static void testTheClockComesRound() {
+  const uint64_t round = 0x100000000ull;
+  for (const uint32_t start : {5000u, 0xFFFFFFFFu - 6u * MIN_MS, 0xFFFFFFFFu - 2u * HOUR_MS}) {
+    for (uint32_t minutes = 0; minutes <= 200; minutes += 10) {
+      gCase = "a loss " + std::to_string(minutes) + " min after the clock came round, from " + std::to_string(start);
+      Supply s;
+      const uint64_t first = start + (uint64_t)SETTLE_MS, second = first + 10 * MIN_MS;
+      CHECK(s.take(SAID_LOST, TEN_02, start));
+      CHECK(s.due((uint32_t)first));
+      s.told((uint32_t)first);
+      CHECK(s.take(SAID_BACK, TEN_02 + 600, (uint32_t)(second - SETTLE_MS)));
+      CHECK(s.due((uint32_t)second));
+      s.told((uint32_t)second);
+      const uint64_t loss = first + round + minutes * MIN_MS;
+      bool quiet = true;
+      for (uint64_t pass = second + MIN_MS; pass < loss; pass += MIN_MS) quiet = quiet && !s.due((uint32_t)pass);
+      CHECK(quiet);
+      const auto writtenAt = [start](uint64_t ms) { return TEN_02 + (uint32_t)((ms - start) / 1000); };
+      CHECK(s.take(SAID_LOST, writtenAt(loss), (uint32_t)loss));
+      CHECK(!s.due((uint32_t)loss + SETTLE_MS - 1) && s.due((uint32_t)loss + SETTLE_MS));
+      s.told((uint32_t)loss + SETTLE_MS);
+      const uint64_t back = loss + 5 * MIN_MS, again = loss + 10 * MIN_MS;
+      CHECK(s.take(SAID_BACK, writtenAt(back), (uint32_t)back));
+      CHECK(!s.due((uint32_t)back + SETTLE_MS - 1) && s.due((uint32_t)back + SETTLE_MS));
+      s.told((uint32_t)back + SETTLE_MS);
+      CHECK(s.take(SAID_LOST, writtenAt(again), (uint32_t)again));
+      CHECK(!s.due((uint32_t)loss + SETTLE_MS + TWO_EMAILS_MS - 1) && s.due((uint32_t)loss + SETTLE_MS + TWO_EMAILS_MS));
+    }
+  }
+}
+
+// An email of the day before no longer holds back another, and what it told of stays told all the same:
+// a loss from before it that comes now is not counted, and the next email counts from it.
+static void testEmailOfTheDayBefore() {
+  gCase = "an email of the day before";
+  Supply s;
+  CHECK(s.take(SAID_LOST, TEN_02, 5000));
+  s.told(5000 + SETTLE_MS);
+  const uint32_t now = 5000 + 24 * HOUR_MS, today = TEN_02 + 86400;
+  CHECK(!s.due(now));
+  CHECK(!s.take(SAID_LOST, TEN_02 - 600, now) && !s.owed());
+  CHECK(s.take(SAID_BACK, today, now));
+  for (uint32_t i = 1; i <= 2; ++i) {
+    CHECK(s.take(SAID_LOST, today + i * 1200 - 600, now) && s.take(SAID_BACK, today + i * 1200, now));
+  }
+  CHECK(!s.due(now + SETTLE_MS - 1) && s.due(now + SETTLE_MS));
+  CHECK_TEXT(told(s), "Ridge (dev:1) has power again since 10:42 AM on Dec 23. It was out for 10 min, from 10:32 AM on "
+                      "Dec 23. It lost power 2 times since the last email about it.");
+}
+
 // The clock's words, and the time that the power was out.
 static void testWords() {
   gCase = "the clock's words";
@@ -786,6 +848,9 @@ static void reset(const char *name) {
   gCase = name;
   gNow = 1000;
   gClock = TEN_02 + 30.0;
+  gNotecardUid = "dev:server";
+  strlcpy(gServerUid, gNotecardUid.c_str(), sizeof(gServerUid));
+  gUidAsked.clear();
   gPaused = false;
   gNotecardAvailable = true;
   gClientMetadataDirty = false;
@@ -1012,6 +1077,67 @@ static void testEmailsNotSent() {
   }
 }
 
+// The id of an email names the server by its Notecard's device UID. While the server has none, as its
+// Notecard gave none at the start, the Notecard is asked again, and the email waits for the UID like
+// one that was not sent: else the tries before it is known and those after it had two ids, and the
+// email bridge would send the email twice.
+static void testServerWithoutItsUid() {
+  reset("the server does not know its device UID yet");
+  know("dev:1", "Ridge");
+  gServerUid[0] = '\0';
+  gNotecardUid.clear();
+  note(noteOf("dev:1", LOST_TEXT, TEN_02));
+  passes(SETTLE_MS - 1000);
+  CHECK(gUidAsked.empty());  // not before an email is due
+  passes(1000);
+  CHECK_NUM(gUidAsked.size(), 1);
+  CHECK(Serial.printed.find("Power email for dev:1 not sent, to be tried again\n") != std::string::npos);
+  passes(RETRY_MS - 1000);
+  CHECK_NUM(gUidAsked.size(), 1);
+  CHECK(gEmails.empty());
+  gNotecardUid = "dev:server";
+  gEmailRefused = true;  // the Notecard takes the email, and its answer is lost
+  passes(1000);
+  CHECK_NUM(gEmails.size(), 1);
+  gEmailRefused = false;
+  passes(HOUR_MS);
+  CHECK_NUM(gEmails.size(), 2);
+  CHECK_TEXT(gServerUid, "dev:server");
+  for (const Email &email : gEmails) CHECK_TEXT(email.id, idOf("dev:1", email.message));
+  // Not asked again once it is known. The watchdog was kicked around each of the two questions.
+  CHECK(gUidAsked == std::vector<bool>({true, true}));
+}
+
+// 49.7 days after two emails about a client the server's clock shows their time again. The next one does
+// not wait for them, also when the server was paused all the while, or its Notecard did not answer.
+static void testTheClockComesRoundInLoop() {
+  for (int held = 0; held <= 2; ++held) {
+    reset(held == 0 ? "the clock came round" : held == 1 ? "the clock came round to a paused server"
+                                                         : "the clock came round to a server whose Notecard is silent");
+    know("dev:1", "Ridge");
+    note(noteOf("dev:1", LOST_TEXT, TEN_02));
+    passes(SETTLE_MS);
+    note(noteOf("dev:1", BACK_TEXT, TEN_02 + 300));
+    passes(SETTLE_MS);
+    CHECK_NUM(gEmails.size(), 2);
+    gPaused = held == 1;
+    gNotecardAvailable = held != 2;
+    for (uint64_t ms = 0; ms < 0x100000000ull; ms += HOUR_MS) {
+      gNow += HOUR_MS;
+      gClock += HOUR_MS / 1000;
+      sendOwedPowerEmails();
+    }
+    gPaused = false;
+    gNotecardAvailable = true;
+    CHECK(gEmails.size() == 2 && gNow - gEmails[0].when < TWO_EMAILS_MS - SETTLE_MS);  // so the clock shows
+    note(noteOf("dev:1", LOST_TEXT, (uint32_t)gClock), gClock);
+    passes(SETTLE_MS - 1000);
+    CHECK_NUM(gEmails.size(), 2);
+    passes(1000);
+    CHECK_NUM(gEmails.size(), 3);
+  }
+}
+
 // A client is removed (removeClientData() calls forgetClientPower()): what its Notecard said goes with
 // it, and no email goes out about it, be it one that waits for the notes that belong together or one
 // that is held back after two others. The other clients' stay, wherever they stand in the table, and a
@@ -1146,7 +1272,6 @@ static void testLongestTexts() {
                      "email about it.");
     CHECK_TEXT(gEmails[1].id, idOf(uid.c_str(), gEmails[1].message));
   }
-  strlcpy(gServerUid, "dev:server", sizeof(gServerUid));
 }
 
 // ---- The signal and the link, from a daily report ----
@@ -1303,12 +1428,16 @@ int main() {
   testSameSecond();
   testComingAndGoing();
   testRefusedAndTheClocksWrap();
+  testTheClockComesRound();
+  testEmailOfTheDayBefore();
   testWords();
   testAnyOrder();
   testPowerNoteToEmail();
   testNotesLeftAlone();
   testTheNotesTime();
   testEmailsNotSent();
+  testServerWithoutItsUid();
+  testTheClockComesRoundInLoop();
   testRemovedClient();
   testFullTable();
   testLongestTexts();

@@ -75,8 +75,8 @@ static const uint8_t NOTES_HELD = 16;
 class Supply {
  public:
   Supply()
-      : before_(), state_(), notes_(), held_(0), toldLost_(false), refused_(false), emails_(0), toldThrough_(0),
-        owedSince_(0), refusedAt_(0), sentAt_() {}
+      : before_(), state_(), notes_(), held_(0), told_(false), toldLost_(false), refused_(false), recent_(0),
+        toldThrough_(0), owedSince_(0), refusedAt_(0), sentAt_() {}
 
   // Takes what a note says that the Notecard wrote at `at` (UTC seconds); `now` is the server's
   // millis(). True when it is news: one more outage to tell of, or the power is not as it was. A
@@ -103,21 +103,25 @@ class Supply {
   // told of.
   bool owed() const { return state_.outages > 0 || state_.lost != toldLost_; }
 
-  // Whether the email that is owed goes out now.
-  bool due(uint32_t now) const {
+  // Whether the email that is owed goes out now. loop() asks at every pass, also while none is owed or
+  // none can be sent: an email is forgotten here once it is TWO_EMAILS_MS old, so that it does not
+  // hold back another when millis() comes round to its time again, 49.7 days on.
+  bool due(uint32_t now) {
+    while (recent_ > 0 && now - sentAt_[recent_ - 1] >= TWO_EMAILS_MS) {
+      --recent_;
+    }
     if (!owed() || now - owedSince_ < SETTLE_MS || (refused_ && now - refusedAt_ < RETRY_MS)) {
       return false;
     }
-    return emails_ < 2 || now - sentAt_[1] >= TWO_EMAILS_MS;
+    return recent_ < 2;
   }
 
   // The email went out, or there is nobody to send it to.
   void told(uint32_t now) {
     sentAt_[1] = sentAt_[0];
     sentAt_[0] = now;
-    if (emails_ < 2) {
-      ++emails_;
-    }
+    recent_ = recent_ > 0 ? 2 : 1;
+    told_ = true;
     refused_ = false;
     toldLost_ = state_.lost;
     toldThrough_ = state_.lost ? state_.lostAt : state_.backAt;
@@ -206,7 +210,7 @@ class Supply {
     } else {
       return;
     }
-    if ((emails_ == 0 || note.at > toldThrough_) && state.outages < 0xFFFF) {
+    if ((!told_ || note.at > toldThrough_) && state.outages < 0xFFFF) {
       ++state.outages;
     }
   }
@@ -215,9 +219,10 @@ class Supply {
   State state_;             // ... and with those that are
   Note notes_[NOTES_HELD];  // by their times
   uint8_t held_;            // how many of them there are
+  bool told_;               // there was an email: told()
   bool toldLost_;           // the last email said that the power is lost
   bool refused_;            // the last try at an email, at refusedAt_ (millis())
-  uint8_t emails_;          // that went out, 2 at the most
+  uint8_t recent_;          // emails of the last TWO_EMAILS_MS, 2 at the most: the first of sentAt_[]
   uint32_t toldThrough_;    // the time in the last email at which the power went, or came back
   uint32_t owedSince_;      // millis()
   uint32_t refusedAt_;
@@ -263,7 +268,7 @@ inline void Supply::describe(const char *who, int offsetMinutes, char *out, size
   clockText(state_.backAt, offsetMinutes, ended, sizeof(ended));
   if (state_.outages > 1) {
     snprintf(often, sizeof(often), " It lost power %u times %s.", (unsigned)state_.outages,
-             emails_ > 0 ? "since the last email about it" : "in all");
+             told_ ? "since the last email about it" : "in all");
   }
   if (state_.lost) {
     snprintf(out, size,

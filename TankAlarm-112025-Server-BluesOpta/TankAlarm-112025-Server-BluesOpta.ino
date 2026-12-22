@@ -10969,16 +10969,16 @@ static void printHardwareRequirements() {
 
 // The Notecard's device UID, which is the server's (gServerUid): from hub.get's "device", else from
 // card.version's. A UID already known stays where the Notecard gives none. True when the server
-// has a UID. initializeNotecard() asks at the start; sendOwedPanelAlerts() asks again while the
-// server has none (a Notecard that was slow to start, say), as the id of the email it sends has to
-// name the server the same way at every try, also after a restart. The Notecard library waits up
-// to 30 seconds a try for an answer: from loop() (`kickWatchdog`) the watchdog is kicked before
-// each request and after the last, as two requests answered that late would outlast its 30 seconds
-// and restart the server. (A Notecard that does not answer at all is tried up to six times within
-// one request: the watchdog then restarts the server inside it, whatever is kicked outside the
-// library.) initializeNotecard() kicks nothing, as at the start the watchdog is not yet started;
-// none of its requests kicks it either when a Product UID changed in the settings calls it again
-// from loop().
+// has a UID. initializeNotecard() asks at the start; sendOwedPanelAlerts() and sendOwedPowerEmails()
+// ask again while the server has none (a Notecard that was slow to start, say), as the id of the
+// email they send has to name the server the same way at every try, a panel's also after a restart.
+// The Notecard library waits up to 30 seconds a try for an answer: from loop() (`kickWatchdog`) the
+// watchdog is kicked before each request and after the last, as two requests answered that late
+// would outlast its 30 seconds and restart the server. (A Notecard that does not answer at all is
+// tried up to six times within one request: the watchdog then restarts the server inside it,
+// whatever is kicked outside the library.) initializeNotecard() kicks nothing, as at the start the
+// watchdog is not yet started; none of its requests kicks it either when a Product UID changed in
+// the settings calls it again from loop().
 static bool learnServerUid(bool kickWatchdog) {
   // Retrieve the Notecard device UID via hub.get (returns "device" field)
   if (kickWatchdog) {
@@ -17342,33 +17342,35 @@ static void handlePowerNote(JsonDocument &doc, double epoch) {
   }
 }
 
-// From loop(): the emails about a client's power that are due (clientpower::Supply::due()), to the
-// contacts ticked under "Admin Email Recipients" on the Server Settings page, and to nobody else
-// while it is not known how well this works. With none ticked no email goes out, and the server log
-// says so. One that was not sent is tried again after clientpower::RETRY_MS. Its message id goes by
-// its text: the bridge skips it when the first did go out, unless there is more to tell by then.
+// From loop(), at every pass: the emails about a client's power that are due
+// (clientpower::Supply::due()), to the contacts ticked under "Admin Email Recipients" on the Server
+// Settings page, and to nobody else while it is not known how well this works. With none ticked no
+// email goes out, and the server log says so. One that was not sent is tried again after
+// clientpower::RETRY_MS. Its message id goes by its text: the bridge skips it when the first did go
+// out, unless there is more to tell by then. The id also names this server by its Notecard's device
+// UID, and while the server has none the email waits like one that was not sent, as a panel's does
+// (sendOwedPanelAlerts()): a try with the UID would not have the id of one without it.
 static void sendOwedPowerEmails() {
-  if (gPaused || !gNotecardAvailable) {
-    return;
-  }
   for (uint8_t i = 0; i < gClientPowerCount; ++i) {
     ClientPower &client = gClientPower[i];
     clientpower::Supply &supply = client.supply;
-    if (!supply.due(millis())) {
+    if (!supply.due(millis()) || gPaused || !gNotecardAvailable) {
       continue;
     }
-    const char *site = panelSiteName(client.clientUid);
-    char who[96];
-    snprintf(who, sizeof(who), site[0] != '\0' ? "%s (%s)" : "%s%s", site, client.clientUid);
-    char message[480];
-    supply.describe(who, panelOffsetMinutes(), message, sizeof(message));
-    char messageId[sizeof(gServerUid) + sizeof(client.clientUid) + 16];
-    snprintf(messageId, sizeof(messageId), "%s-power-%s-%08lx", gServerUid, client.clientUid,
-             (unsigned long)fnv1a32(message, strlen(message)));
-    bool failed = false;
-    const uint8_t sent =
-        sendEmailAlert(supply.subject(), message, nullptr, &failed, messageId, "adminEmailRecipients");
-    dfuKickWatchdog();  // as after a panel's email (sendOwedPanelAlerts())
+    bool failed = gServerUid[0] == '\0' && !learnServerUid(true);
+    uint8_t sent = 0;
+    if (!failed) {
+      const char *site = panelSiteName(client.clientUid);
+      char who[96];
+      snprintf(who, sizeof(who), site[0] != '\0' ? "%s (%s)" : "%s%s", site, client.clientUid);
+      char message[480];
+      supply.describe(who, panelOffsetMinutes(), message, sizeof(message));
+      char messageId[sizeof(gServerUid) + sizeof(client.clientUid) + 16];
+      snprintf(messageId, sizeof(messageId), "%s-power-%s-%08lx", gServerUid, client.clientUid,
+               (unsigned long)fnv1a32(message, strlen(message)));
+      sent = sendEmailAlert(supply.subject(), message, nullptr, &failed, messageId, "adminEmailRecipients");
+      dfuKickWatchdog();  // as after a panel's email (sendOwedPanelAlerts())
+    }
     if (failed) {
       supply.refused(millis());
       Serial.print(F("Power email for "));
