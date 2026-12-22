@@ -110,7 +110,7 @@ North Tank Farm: the solar charger reports: overload on LOAD (battery 12.7V).
 
 | Key | Meaning |
 |---|---|
-| `ls` | LOAD's state now: 0 the controller is starting, 1 on, 2 on and about to go off, 3 off at the low battery, 4 off after a fault, 5 off by a command |
+| `ls` | LOAD's state now: 0 the controller is starting, 1 on, 2 on and about to go off, 3 off at the low battery, 4 off after a fault, 5 off by a command. The Client asks for it at every poll. Where none of the last four polls read it, the report has neither `ls` nor `cut`: the Server takes what a report says for how LOAD is at the report's time. The alarms go on by the state that was read last |
 | `cut` | 1 while the battery is near the voltage at which LOAD is switched off, 2 while LOAD is off at it. Only with `ls` 1 to 3 |
 | `lvd` | That voltage, while it counts (above) |
 | `flt` | The controller's three words of faults and alarms, `[array_fault, load_fault, alarm]`: every bit that was on in the day; `[0,0,0]` for none |

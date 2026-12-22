@@ -10376,7 +10376,9 @@ static void sendDailyReport() {
   // out, or the Notecard did not take the last part, it was the last all the same: the report would
   // wait for the Notecard's next sync of its own, which can be 6 hours away on a solar client. So
   // the sync is asked for here. (Not where the Notecard has no part of it. What waits in the note
-  // buffer goes to it later, the last part with a sync.)
+  // buffer goes to it later, the last part with a sync. Only where every monitor after those parts
+  // was left out as well, for lack of memory, none of them asks: that report goes with the
+  // Notecard's next sync of its own, or with the next note that asks for one.)
   if (sentAny && !lastPartSynced) {
     // As before each note above: a request to the Notecard can hold the loop for up to 29
     // seconds (the Notecard library's time limit for a request) while the modem is busy. So the

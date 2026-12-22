@@ -1574,13 +1574,15 @@ static void testCutoffTaken() {
   silent.poll(12.1f, ON, 0.0f);
   CHECK_TEXT(silent.take(), "load_cut_clear ");
 
-  // LOAD's state does grow old, while the polls fail or without that register: after twice around the
-  // groups it is not known.
+  // LOAD's state does grow old, while the polls fail or without that register. It is asked for at every
+  // poll: up to GAP_POLLS of them that did not bring it leave it the present one, and after one more it
+  // is not known, long before what a group brings is old (FRESH_POLLS).
   CHECK_NUM(FRESH_POLLS, 2 * 6);
+  CHECK_NUM(GAP_POLLS, 3);
   for (bool failed : {true, false}) {
     Bench old;
     old.poll(12.6f, ON, 11.5f);
-    for (int i = 0; i < FRESH_POLLS; ++i) {
+    for (int i = 0; i <= GAP_POLLS; ++i) {
       CHECK(old.watch.stateKnown());
       if (failed) {
         old.miss();
@@ -1593,6 +1595,7 @@ static void testCutoffTaken() {
     old.poll(12.6f, ON, 0.0f);
     CHECK(old.watch.stateKnown());
   }
+  CHECK(!Watch().stateKnown());
 }
 
 // The cut-off can move with the current that LOAD gives. One that an earlier poll read stands for
@@ -1866,6 +1869,54 @@ static std::string sightOf(const Bench &b, Event event) {
   snprintf(text, sizeof(text), "%u %.2f %.2f", (unsigned)(sight.ms / 1000u), (double)sight.batteryVolts, (double)sight.cutoffVolts);
   return text;
 }
+// The daily report says how LOAD is where one of the last polls read that, and nothing of it after
+// more than GAP_POLLS that did not: the server takes what a report says for how LOAD is at the report's
+// time. The alarms go on by the state that was read last, and so does the rest of the block.
+static void testStateInTheReport() {
+  for (const uint8_t state : {ON, WARNING, OFF}) {
+    for (bool failed : {true, false}) {
+      Bench b;
+      b.sends = false;
+      b.polls(2, state == ON ? 12.6f : 11.55f, state, 11.5f);
+      const Event owed = state == OFF ? EVENT_CUT : state == WARNING ? EVENT_NEAR : EVENT_NONE;
+      const std::string with = std::string("{\"chg\":{\"ls\":") + std::to_string(state) +
+                               (state == OFF ? ",\"cut\":2" : state == WARNING ? ",\"cut\":1" : "") + ",\"lvd\":11.5}}";
+      const std::string sight = sightOf(b, owed);
+      for (int without = 0; without <= 2 * FRESH_POLLS; ++without) {
+        CHECK_TEXT(blockOf(b), without <= GAP_POLLS ? with : "{\"chg\":{\"lvd\":11.5}}");
+        CHECK_NUM(b.watch.state(), state);
+        CHECK_NUM(b.watch.cut(), state == OFF ? CUT_OFF : state == WARNING ? CUT_NEAR : CUT_NONE);
+        CHECK_NUM(b.watch.owed(), owed);
+        CHECK_TEXT(sightOf(b, owed), sight);
+        if (failed) {
+          b.miss();
+        } else {
+          b.add(state == ON ? 12.6f : 11.55f, nothingRead());
+        }
+      }
+      // The next poll that reads it has it in the report again.
+      b.poll(state == ON ? 12.6f : 11.55f, state, 11.5f);
+      CHECK_TEXT(blockOf(b), with);
+    }
+  }
+  // A report that does not say that LOAD is on leaves what was told of it: LOAD that went off, came
+  // on and goes off once more is news only after a report that had it on (testCutAfterReport()).
+  for (const int without : {(int)GAP_POLLS, GAP_POLLS + 1}) {
+    Bench b;
+    b.poll(12.6f, ON, 11.5f);
+    b.poll(11.4f, OFF, 11.5f);
+    CHECK_TEXT(b.take(), "load_cut ");
+    b.poll(12.2f, ON, 11.5f);
+    for (int i = 0; i < without; ++i) {
+      b.add(12.2f, nothingRead());
+    }
+    const bool said = without <= GAP_POLLS;
+    CHECK_TEXT(report(&b), said ? "{\"chg\":{\"ls\":1,\"lvd\":11.5}}" : "{\"chg\":{\"lvd\":11.5}}");
+    b.poll(11.4f, OFF, 11.5f);
+    CHECK_TEXT(b.take(), said ? "load_cut " : "");
+  }
+}
+
 // An event goes by the last poll that showed it: a note that goes out late says when that was, and how
 // the battery stood, whatever came since, or did not.
 static void testSights() {
@@ -4760,13 +4811,26 @@ static void testNotesTwice() {
   CHECK(notes.has(0, T0 + 5) && !notes.has(0, 0));
   CHECK_NUM(notes.count, 3);
 
-  // What the client says again, half a day later or more, is kept with its own time from then on, in
-  // the place of the first: the note that is known is the newer one.
+  // What the client says again, half a day later or more, is kept with its own time in a place of its
+  // own, beside the first: the note of either can still come a second time, after the other.
   notes.keep(0x1234, T0 + HALF_DAY);
-  CHECK_NUM(notes.count, 3);
-  CHECK(!notes.has(0x1234, T0) && notes.has(0x1234, T0 + 1) && notes.has(0x1234, T0 + 2 * HALF_DAY - 1));
-  CHECK(!notes.has(0x1234, T0 + 2 * HALF_DAY));
+  CHECK_NUM(notes.count, 4);
+  CHECK(notes.has(0x1234, T0) && notes.has(0x1234, T0 - HALF_DAY + 1) && !notes.has(0x1234, T0 - HALF_DAY));
+  CHECK(notes.has(0x1234, T0 + HALF_DAY) && notes.has(0x1234, T0 + 2 * HALF_DAY - 1) && !notes.has(0x1234, T0 + 2 * HALF_DAY));
   CHECK(notes.has(0x77, 0) && notes.has(0, T0));
+  // So for the same on three days running: each is known by its own time, the first as well as the
+  // last, and a note from half a day between two of them is none of them.
+  Undated daily;
+  memset(&daily, 0, sizeof(daily));
+  for (uint32_t day = 0; day < 3; ++day) {
+    CHECK(!daily.has(0x1234, T0 + day * 2 * HALF_DAY));
+    daily.keep(0x1234, T0 + day * 2 * HALF_DAY);
+    CHECK_NUM(daily.count, day + 1);
+  }
+  for (uint32_t day = 0; day < 3; ++day) {
+    CHECK(daily.has(0x1234, T0 + day * 2 * HALF_DAY + 60) && daily.has(0x1234, T0 + day * 2 * HALF_DAY - 60));
+    CHECK(!daily.has(0x1234, T0 + (2 * day + 1) * HALF_DAY) && !daily.has(0x1235, T0 + day * 2 * HALF_DAY));
+  }
 
   // MAX are kept. One more takes the place of the one that was put in first, and so on in turn.
   memset(&notes, 0, sizeof(notes));
@@ -4778,18 +4842,19 @@ static void testNotesTwice() {
   for (uint32_t i = 0; i < Undated::MAX; ++i) {
     CHECK(notes.has(100 + i, T0 + 60));
   }
-  // The first gets a new time before that, and loses its place all the same: a place goes by when it
-  // was filled.
-  notes.keep(100, T0 + 30);
-  CHECK_NUM(notes.count, Undated::MAX);
   notes.keep(900, T0 + 60);
   CHECK_NUM(notes.count, Undated::MAX);
   CHECK(!notes.has(100, T0 + 60) && notes.has(900, T0 + 60));
   for (uint32_t i = 1; i < Undated::MAX; ++i) {
     CHECK(notes.has(100 + i, T0 + 60));
   }
+  // One with the hash of a note that is kept takes a place like any other, and that note loses its own
+  // when its turn comes: a place goes by when it was filled.
+  notes.keep(102, T0 + 3 * HALF_DAY);
+  CHECK_NUM(notes.count, Undated::MAX);
+  CHECK(!notes.has(101, T0 + 60) && notes.has(102, T0 + 60) && notes.has(102, T0 + 3 * HALF_DAY) && notes.has(900, T0 + 60));
   notes.keep(901, T0 + 61);
-  CHECK(!notes.has(101, T0 + 60) && notes.has(102, T0 + 60) && notes.has(900, T0 + 60) && notes.has(901, T0 + 60));
+  CHECK(!notes.has(102, T0 + 60) && notes.has(102, T0 + 3 * HALF_DAY) && notes.has(103, T0 + 60) && notes.has(901, T0 + 60));
   // Twice round, and the last MAX are the ones kept.
   for (uint32_t i = 0; i < 2U * Undated::MAX + 3U; ++i) {
     notes.keep(2000 + i, T0 + 100 + i);
@@ -4798,7 +4863,7 @@ static void testNotesTwice() {
   for (uint32_t i = 0; i < 2U * Undated::MAX + 3U; ++i) {
     CHECK(notes.has(2000 + i, T0 + 100) == (i >= Undated::MAX + 3U));
   }
-  CHECK(!notes.has(900, T0 + 60) && !notes.has(901, T0 + 60));
+  CHECK(!notes.has(900, T0 + 60) && !notes.has(901, T0 + 60) && !notes.has(102, T0 + 3 * HALF_DAY));
 }
 
 // Clients' notes over a few days, by a watch on a battery that sinks and rises, with faults that come
@@ -5156,6 +5221,7 @@ int main() {
   testWarningBeforeItsCutoff();
   testSights();
   testSightsByWalks();
+  testStateInTheReport();
   testOwedUntilTold();
   testCutByWalks();
   testFaults();

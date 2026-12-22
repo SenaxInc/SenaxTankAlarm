@@ -608,7 +608,12 @@ class Watch {
   const Sight &sightOf(Event event) const { return event == EVENT_FAULT ? _s.faultsSeen : _s.cutSeen; }
 
   Cut cut() const { return (Cut)_s.cut; }
-  bool stateKnown() const { return _s.stateFresh > 0; }
+  // Whether LOAD's state is the present one: one of the last polls read it, with up to GAP_POLLS
+  // since then that did not, as for how long LOAD has been on. It is asked for at every poll, so it
+  // does not count for as long as what the groups bring (FRESH_POLLS). The daily report says how
+  // LOAD is at its own time, and to the server an older state there would be news of that time.
+  // What is owed goes on by the state that was read last.
+  bool stateKnown() const { return FRESH_POLLS - _s.stateFresh <= GAP_POLLS; }
   uint8_t state() const { return _s.state; }
   // LOAD's cut-off in volts, 0 where it is not known: the last one that was read, however long ago,
   // while it stands (CUTOFF_AMPS).
@@ -705,7 +710,7 @@ class Watch {
     float cutoffVolts, cutoffAmps;  // the last cut-off that was read, and LOAD's current at that poll
     uint32_t nearSinceMs, clearSinceMs;
     uint32_t onSinceMs;             // the first poll that showed LOAD on, after one that did not or a gap (GAP_POLLS)
-    uint8_t state, stateFresh;      // "fresh": for how many polls more it is the present one
+    uint8_t state, stateFresh;      // "fresh": FRESH_POLLS at the poll that read it, one less at each poll since
     uint8_t cut, cutTold;
     uint8_t unseenPolls;            // since the last one that showed how the battery stands to the cut-off
     bool wentOff;                   // LOAD, at the cut-off, since the last event of its that was told
@@ -1169,23 +1174,17 @@ struct Undated {
   // knows, and two such notes are one), is one that is kept here.
   bool has(uint32_t hash, uint32_t at) const {
     for (uint8_t i = 0; i < count; ++i) {
-      if (hashes[i] == hash) {
-        return (at > times[i] ? at - times[i] : times[i] - at) < REPEAT_SEC;
+      if (hashes[i] == hash && (at > times[i] ? at - times[i] : times[i] - at) < REPEAT_SEC) {
+        return true;
       }
     }
     return false;
   }
 
-  // Keeps a note that went by this time: with it where its hash is kept already, of a note that came
-  // too long before to be this one. Else in a place of its own, the one that was filled first where
-  // MAX are kept.
+  // Keeps a note that went by this time, in a place of its own: the one that was filled first where
+  // MAX are kept. One with the same body that came too long before to be this one stays as it is, as
+  // its note can still come a second time.
   void keep(uint32_t hash, uint32_t at) {
-    for (uint8_t i = 0; i < count; ++i) {
-      if (hashes[i] == hash) {
-        times[i] = at;
-        return;
-      }
-    }
     hashes[next] = hash;
     times[next] = at;
     next = (uint8_t)((next + 1) % MAX);

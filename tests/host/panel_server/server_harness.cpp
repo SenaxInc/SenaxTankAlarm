@@ -13232,6 +13232,29 @@ static void testChargerAlarmsWithoutATimeTwice() {
     CHECK(gSerial.find(kAgainLine) != std::string::npos);
   }
 
+  // What the client says again a day later is its word of that day, and is taken. The note of the
+  // first can still come a second time after that, and then the second one's, from after LOAD went
+  // off: each is known by its own note's time, and neither puts the warning back.
+  freshServer();
+  const uint32_t kDay = 24 * 3600;
+  comes(warning, 100);
+  CHECK_TEXT(newTexts(), kNearText);
+  comes(warning, kDay + 100);
+  CHECK_TEXT(newTexts(), kNearText);
+  chargerAlarm(kDay + 3700, "load_cut", ",\"lvd\":11.5");
+  CHECK_TEXT(newTexts(), kOffText);
+  const std::string offAgain = "{\"at\":" + std::to_string(kDay0 + kDay + 3700) + ",\"ls\":3,\"cut\":2,\"lvd\":11.5}";
+  CHECK_TEXT(chargerJson(), offAgain);
+  for (const uint32_t reached : {(uint32_t)160, kDay + 100 + 7200}) {
+    gSerial.clear();
+    gNow = (double)kDay0 + kDay + 100 + 7200 + 10.0;
+    alarmNote(warning.c_str(), (double)kDay0 + reached);
+    CHECK_TEXT(newTexts(), "");
+    CHECK_TEXT(chargerJson(), offAgain);
+    CHECK_TEXT(chargerOwed(), "");
+    CHECK(gSerial.find(kAgainLine) != std::string::npos);
+  }
+
   // An alarm with a time of its own is not held against these: it goes by that time, also the
   // second time (testChargerAlarmsTwice()), and another client's note is another note.
   freshServer();
