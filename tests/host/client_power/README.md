@@ -11,15 +11,17 @@ else. This suite tests what the server makes of them:
   come with it: the capacitor may not last until the note of a loss is sent, which then comes with the
   note of the return, in either order, and makes one email of the whole outage. A supply that keeps
   coming and going gets two emails in three hours, and then one with how often it went. A return whose
-  loss was never told, a start after a brown-out, an email that the Notecard did not take, the wrap of
-  the server's clock and the time of old emails that it shows again after 49.7 days, the words of the
-  email and of its times.
+  loss was never told, a start after a brown-out, two starts close together (each of an outage of its
+  own, while the note of the supply right before a start is of the same return), an email that the
+  Notecard did not take, the wrap of the server's clock and the time of old emails that it shows again
+  after 49.7 days, the words of the email and of its times.
 - **Notes out of their order.** Notehub sends on each note by itself, so they may come in any order. The
   server holds a client's newest 16 and reads them in the order in which they were written. In 30,000
   random histories, with some notes missing, some twice and most of them late, the email has the same
-  text as when they come in their own order. In 20,000 more, whose notes come late while emails go out,
-  the server knows in the end whether the power is there, its last email says the same, and no three
-  emails go out within three hours.
+  text as when they come in their own order. In 30,000 more the test writes the text itself: every
+  outage counts once, whether it left the note of its loss, of the start after it, or both. In 20,000
+  more, whose notes come late while emails go out, the server knows in the end whether the power is
+  there, its last email says the same, and no three emails go out within three hours.
 - **The server** (`handlePowerNote()`, `clientPowerOf()`, `sendOwedPowerEmails()`): only the notes of a
   client that the server knows count, as its own Notecard and a viewer's write such notes too. The time
   that a note stands for, the logs, the list of contacts that the email goes to, its id (the same for

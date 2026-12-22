@@ -38,9 +38,10 @@ static const uint32_t TWO_EMAILS_MS = 3UL * 60UL * 60UL * 1000UL;
 // An email that the server's Notecard did not take is tried again after this long.
 static const uint32_t RETRY_MS = 5UL * 60UL * 1000UL;
 
-// The Notecard says twice that the power is back, at its start and of the supply: of two notes
-// without a loss between them and less than this apart, the second is of the same return.
-static const uint32_t SAME_RETURN_SEC = 10UL * 60UL;
+// The Notecard may say twice that the power is back, at its start and of the supply: its start less
+// than this after "{usb-enabled}" is of the same return. Not longer than an email waits, so that a
+// start after an email about a return is always one more.
+static const uint32_t SAME_RETURN_SEC = SETTLE_MS / 1000UL;
 
 enum Said : uint8_t {
   SAID_NOTHING = 0,  // nothing about the power
@@ -50,7 +51,8 @@ enum Said : uint8_t {
 };
 
 // What the text of a _health.qo note says. By the words that Blues documents, or that its Notecards
-// send, wherever they stand in it: the text around them is not said to stay.
+// send, wherever they stand in it: the text around them is not said to stay. A start whose text names
+// the supply as well is a start: that says more, an outage whose loss may have left no note.
 inline Said saidIn(const char *text) {
   if (text == nullptr) {
     return SAID_NOTHING;
@@ -58,10 +60,10 @@ inline Said saidIn(const char *text) {
   if (strstr(text, "usb-disabled") != nullptr) {
     return SAID_LOST;
   }
-  if (strstr(text, "usb-enabled") != nullptr) {
-    return SAID_BACK;
+  if (strstr(text, "brown-out") != nullptr) {
+    return SAID_STARTED;
   }
-  return strstr(text, "brown-out") != nullptr ? SAID_STARTED : SAID_NOTHING;
+  return strstr(text, "usb-enabled") != nullptr ? SAID_BACK : SAID_NOTHING;
 }
 
 // How many of a client's newest notes are held, so that one that comes late takes its place among
@@ -150,6 +152,7 @@ class Supply {
   struct State {
     bool known;        // there is a note
     bool lost;         // the supply is gone
+    bool started;      // the newest return has the note of the Notecard's start
     uint16_t outages;  // that the last email did not tell of (toldThrough_)
     uint32_t lostAt;   // when the newest outage began, UTC seconds; 0: not known
     uint32_t backAt;   // when the newest outage that is over ended; 0: none is
@@ -191,23 +194,29 @@ class Supply {
 
   // Reads the next note, in the order of their times. One outage begins with each note of a loss. A
   // return that ends none is that of an outage without such a note when it is the first note of all,
-  // or a start of the Notecard that is not of the return before it. Else it says nothing new, or
-  // belongs to a loss whose note is still to come. An outage that is older than the one that the last
-  // email told of is not counted: that email said how it is now.
+  // or a start of the Notecard. It writes one note of each start, so a second one is of another
+  // outage however soon it comes: the capacitor had not been charged again when that began. Only the
+  // first start after a return may be that return's own (SAME_RETURN_SEC). Else a return says nothing
+  // new, or belongs to a loss whose note is still to come. An outage that is older than the one that
+  // the last email told of is not counted: that email said how it is now.
   void read(State &state, const Note &note) const {
     const bool first = !state.known;
+    const bool start = note.said == SAID_STARTED;
     state.known = true;
     if (note.said == SAID_LOST) {
       state.lost = true;
       state.lostAt = note.at;
     } else if (state.lost) {
       state.lost = false;
+      state.started = start;
       state.backAt = note.at;
       return;
-    } else if (first || (note.said == SAID_STARTED && note.at - state.backAt >= SAME_RETURN_SEC)) {
+    } else if (first || (start && (state.started || note.at - state.backAt >= SAME_RETURN_SEC))) {
+      state.started = start;
       state.lostAt = 0;
       state.backAt = note.at;
     } else {
+      state.started = state.started || start;
       return;
     }
     if ((!told_ || note.at > toldThrough_) && state.outages < 0xFFFF) {
