@@ -81,7 +81,7 @@ FUNCTIONS := safeSleep \
              findClientConfigSnapshot formatClientConfigLine ftpBackupClientConfigs \
              isValidClientUid \
              phoneDigits samePhoneNumber sameEmailAddress editSmsOptOutList editEmailOptOutList \
-             readContactsConfig storeContactsConfig takeUpRestoredContacts \
+             readContactsConfig storeContactsConfig keepOptOuts takeUpRestoredContacts \
              fnv1a32 populateHistorySettingsJson applyHistorySettingsFromJson \
              saveHistorySettings loadHistorySettings takeUpRestoredHistorySettings \
              hashSensorKey initSensorHashTable insertSensorIntoHash rebuildSensorHashTable \

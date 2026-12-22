@@ -74,8 +74,8 @@ This suite tests the code that now does it:
   `mergeRestoredClientMetadata()`**: what memory holds of a restored file is brought up to it, where
   the next save used to write the old copy back over the file. The sketch's own loaders and savers
   run here on files in memory: a server on a new board that has heard one client, a server that has
-  gone on for days since its backup (its later readings, opt-outs, last archive), a file that does
-  not come, and more sensors than the registry holds.
+  gone on for days since its backup (its later readings, opt-outs, last archive), lists of
+  opt-outs that are full, a file that does not come, and more sensors than the registry holds.
 - **`ftpJobBegin()`, `ftpJobEnd()`, `serviceTransferWatchdog()`, `ftpGuardTick()`** and the rest of
   the guard: while an FTP job runs the web server's listener is closed and a ticker kicks the
   watchdog, `FTP_GUARD_KICKS` times at most after the sketch's own last kick. A connect that is

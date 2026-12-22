@@ -9529,7 +9529,33 @@ static void runFtpAutoBackupIfDue() {
 // heard over the sensors and the client data of all of them. performFtpRestoreDetailed() calls
 // these for the files that came. (Its callers read the configurations, the calibrations and the
 // panel estimates again.)
-//
+
+// Everybody of `optedOut`, a list of people who want no more texts or emails as it was before the
+// restore, onto that list of the restored contacts. Returns true when that changed it.
+static bool keepOptOuts(JsonDocument &contacts, JsonArrayConst optedOut, bool email) {
+  auto edit = email ? editEmailOptOutList : editSmsOptOutList;
+  bool added = false;
+  for (JsonVariantConst v : optedOut) {
+    const char *who = v.as<const char *>();
+    if (who && who[0] != '\0' && edit(contacts, who, true)) {
+      added = true;
+    }
+  }
+  if (!added) {
+    return false;
+  }
+  // A full list drops its first entry for the one that is added, which could be one of these. So
+  // each goes to the end of the list now, and what is dropped is what only the backup had.
+  for (JsonVariantConst v : optedOut) {
+    const char *who = v.as<const char *>();
+    if (who && who[0] != '\0') {
+      edit(contacts, who, false);
+      edit(contacts, who, true);
+    }
+  }
+  return true;
+}
+
 // The contacts: the backup's, from their next use on. One thing stays of those before: whoever has
 // opted out since the backup was made (`optOuts`, with the two lists of a contacts document).
 static void takeUpRestoredContacts(const JsonDocument &optOuts) {
@@ -9539,20 +9565,9 @@ static void takeUpRestoredContacts(const JsonDocument &optOuts) {
   if (readContactsConfig(contacts) != TANKALARM_STORED_READ) {
     return;
   }
-  bool changed = false;
-  for (JsonVariantConst v : optOuts["smsOptOut"].as<JsonArrayConst>()) {
-    const char *phone = v.as<const char *>();
-    if (phone && phone[0] != '\0' && editSmsOptOutList(contacts, phone, true)) {
-      changed = true;
-    }
-  }
-  for (JsonVariantConst v : optOuts["emailOptOut"].as<JsonArrayConst>()) {
-    const char *email = v.as<const char *>();
-    if (email && email[0] != '\0' && editEmailOptOutList(contacts, email, true)) {
-      changed = true;
-    }
-  }
-  if (changed) {
+  const bool texts = keepOptOuts(contacts, optOuts["smsOptOut"].as<JsonArrayConst>(), false);
+  const bool emails = keepOptOuts(contacts, optOuts["emailOptOut"].as<JsonArrayConst>(), true);
+  if (texts || emails) {
     storeContactsConfig(contacts);
   }
 }

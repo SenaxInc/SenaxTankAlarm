@@ -3669,6 +3669,83 @@ static void testTakenUp() {
     CHECK(localFiles[CONTACTS_CONFIG_PATH].find("b@example.com") != std::string::npos);
     CHECK(gSensorRecordCount == 4 && findSensorByHash("dev:333", 1) != nullptr);
 
+    // Full lists, which drop their first entry for a new one. Everybody of this server's stays on
+    // them, wherever they stand on the backup's (`turned`: in another order than here), and what
+    // the backup alone has gives way.
+    struct { int theirs, oursFrom, ours, both; } const lists[] = {
+      {32, 0, 31, 31},   // and one more here: the backup's last one goes, not its first
+      {32, 32, 32, 0},   // nobody is on both
+      {32, 30, 4, 2},
+      {31, 31, 1, 0},    // one place is left
+      {5, 3, 32, 2},
+    };
+    static_assert(sizeof(lists) / sizeof(lists[0]) == 5, "ten runs");
+    static_assert(MAX_SMS_OPTOUT_ENTRIES == 32 && MAX_EMAIL_OPTOUT_ENTRIES == 32, "the numbers above");
+    for (int run = 0; run < 10; ++run) {
+      const auto &list = lists[run / 2];
+      const bool turned = (run % 2) != 0;
+      auto person = [](int i, bool email) {
+        char who[32];
+        snprintf(who, sizeof(who), email ? "p%03d@example.com" : "+15550101%03d", i);
+        return std::string(who);
+      };
+      const bool oneMore = list.ours == 31;
+      JsonDocument theirs, ours;
+      for (int email = 0; email < 2; ++email) {
+        const char *key = email ? "emailOptOut" : "smsOptOut";
+        for (int i = 0; i < list.theirs; ++i) theirs[key].add(person(i, email != 0));
+        for (int i = 0; i < list.ours; ++i) {
+          ours[key].add(person(list.oursFrom + (turned ? list.ours - 1 - i : i), email != 0));
+        }
+        if (oneMore) ours[key].add(person(900, email != 0));
+      }
+      theirs["contacts"].to<JsonArray>();
+      ours["contacts"].to<JsonArray>();
+      resetWorld();
+      gConfig.ftpsEnabled = useFtps;
+      std::map<std::string, std::string> files = backup;
+      files["contacts_config.json"].clear();
+      serializeJson(theirs, files["contacts_config.json"]);
+      putBackupOnServer(files);
+      CHECK(storeContactsConfig(ours) == CONTACTS_WRITTEN);
+      result = performFtpRestoreDetailed();
+      CHECK(result.success && result.filesFailed == 0);
+      contacts.clear();
+      CHECK(readContactsConfig(contacts) == TANKALARM_STORED_READ);
+      for (int email = 0; email < 2; ++email) {
+        const char *key = email ? "emailOptOut" : "smsOptOut";
+        std::set<std::string> listed;
+        for (JsonVariantConst v : contacts[key].as<JsonArrayConst>()) listed.insert(v.as<const char *>());
+        const int everybody = list.theirs + list.ours - list.both + (oneMore ? 1 : 0);
+        CHECK(listed.size() == contacts[key].size() && (int)listed.size() == std::min(everybody, 32));
+        for (JsonVariantConst v : ours[key].as<JsonArrayConst>()) CHECK(listed.count(v.as<const char *>()) == 1);
+        // Of the backup's, the first ones go.
+        const int room = 32 - (int)ours[key].size();
+        int kept = 0;
+        for (int i = list.theirs - 1; i >= 0; --i) {
+          const bool known = i >= list.oursFrom && i < list.oursFrom + list.ours;
+          if (known) continue;
+          CHECK(listed.count(person(i, email != 0)) == (kept < room ? 1u : 0u));
+          ++kept;
+        }
+      }
+    }
+
+    // Somebody opted out of one of the two since, and nobody of the other.
+    for (int email = 0; email < 2; ++email) {
+      resetWorld();
+      gConfig.ftpsEnabled = useFtps;
+      putBackupOnServer(backup);
+      JsonDocument now;
+      now["contacts"].to<JsonArray>();
+      now[email ? "emailOptOut" : "smsOptOut"].add(email ? "b@example.com" : "+15550100002");
+      CHECK(storeContactsConfig(now) == CONTACTS_WRITTEN);
+      CHECK(performFtpRestoreDetailed().success);
+      contacts.clear();
+      CHECK(readContactsConfig(contacts) == TANKALARM_STORED_READ && contacts["contacts"].size() == 1);
+      CHECK(contacts["smsOptOut"].size() == (email ? 1u : 2u) && contacts["emailOptOut"].size() == (email ? 1u : 0u));
+    }
+
     // Nobody opted out since: the contacts are the backup's text, and are not written again. The
     // same goes for the history settings where nothing was done since. Set to what they were before
     // the restore, those are saved, though this server's own last save had the same text.
