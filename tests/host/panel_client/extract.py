@@ -487,8 +487,10 @@ once(note, '  const uint32_t readEpoch = panelEpochAgo((uint32_t)millis() - (uin
      'notePanelPoll()')
 # The clock goes to the watch in two places: the time of a poll's read, and the report's time
 # that the half hours are turned to before the profile is written (the only call of each), which
-# sendDailyReport() took (above), not a reading of the clock as the profile is made.
-assert code.count('panelEpochAgo(') == 3, code.count('panelEpochAgo(')  # prototype, definition, the poll's
+# sendDailyReport() took (above), not a reading of the clock as the profile is made. (The charger's
+# own alarms ask for the time of what they tell too, sendChargerAlarm(): that goes to no watch.)
+assert code.count('panelEpochAgo(') == 4, code.count('panelEpochAgo(')  # prototype, definition, the poll's, that one
+assert function('sendChargerAlarm').count('panelEpochAgo(') == 1, 'sendChargerAlarm()'
 assert code.count('gPanelWatch.turnTo(') == 1 and code.count('writeProfile(') == 1 and code.count('gPanelWatch.slots()') == 1
 assert code.count('gPanelWatch.addPoll(') == 1, code.count('gPanelWatch.addPoll(')
 once(function('finishPanelDay'), '  gPanelWatch.finishDay((uint32_t)millis());\n  savePanelDay();\n', 'finishPanelDay()')
@@ -502,15 +504,18 @@ assert code.count('gSolarManager.end();') == 3, code.count('gSolarManager.end();
 assert code.count('gSolarManager.begin(') == 3, code.count('gSolarManager.begin(')
 # While it is polled, the reading that the reader took as it started goes to the watch at the
 # same place: ahead of the poll's block, with nothing but that block's comment between the two.
-stopped = ('  if (!gSolarManager.isEnabled()) {\n    gPanelWatch.pollsStopped();\n  } else {\n'
+# The charger's own watch gets it there too, and first (noteChargerStartRead()).
+charger_first = '    noteChargerStartRead();\n'
+stopped = ('  if (!gSolarManager.isEnabled()) {\n    gPanelWatch.pollsStopped();\n  } else {\n' + charger_first +
            '    notePanelStartRead();\n  }\n')
 once(loop, stopped, 'loop()')
 assert loop.index(stopped) < loop.index(solar_head), 'told after the poll'
 between_the_two = loop[loop.index(stopped) + len(stopped):loop.index(solar_head)]
 assert all(line.lstrip().startswith('//') for line in between_the_two.split('\n') if line.strip()), between_the_two
-# ... lifted as loop() has it: that code, with nothing but comments after it up to the poll's block.
-parts.append('// What loop() does in every pass before it polls the charger.\n'
-             'static void passBeforePoll() {\n' + stopped + '}\n')
+# ... lifted as loop() has it, with the charger's own watch left out (tests/host/charger_watch has
+# that one): that code, with nothing but comments after it up to the poll's block.
+parts.append('// What loop() does in every pass before it polls the charger, with the charger\'s own watch left out.\n'
+             'static void passBeforePoll() {\n' + stopped.replace(charger_first, '') + '}\n')
 dfu = function('enableDfuMode')
 once(dfu, '  gPanelWatch.pollsStopped();\n', 'enableDfuMode()')
 assert dfu.index('    savePanelDay();\n  }\n') < dfu.index('  gPanelWatch.pollsStopped();\n') < dfu.index('    gSolarManager.end();\n') \
@@ -575,9 +580,9 @@ assert solar.count('  if (success) {\n    _data = nextData;\n    _data.communica
 assert solar_code.count('    _data.lastPollOk = true;\n') == 1 and solar_code.count('    _data.lastPollOk = false;') == 1, 'lastPollOk'
 assert solar_code.count('lastPollOk = ') == 2 and solar_code.count('lastReadMillis = ') == 1, 'who sets lastPollOk and lastReadMillis'
 # ... and lastPollClean() alone reads the mark there. noteChargerPoll(), which loop() calls between a
-# poll and the panel's watch, goes by it, and what it then reads (readExtra()) leaves the poll's
-# data as they are.
-once(solar_code, 'bool SolarManager::lastPollClean() const { return _data.lastPollOk && !sSolarUnanswered; }\n', 'the solar reader')
+# poll, or a start's reading, and the panel's watch, goes by it, and what it then reads (readExtra())
+# leaves the poll's data as they are.
+once(solar_code, 'bool SolarManager::lastPollClean() const { return _data.lastPollOk && solarLineQuiet(); }\n', 'the solar reader')
 assert solar_code.count('  if (_data.lastPollOk) {\n    Serial.println(') == 1  # begin() says how its read went
 assert solar_code.count('lastPollOk') == 4, solar_code.count('lastPollOk')
 extra_at = solar_code.index('SolarManager::ExtraRead SolarManager::readExtra(uint16_t address, uint16_t *word) {\n')

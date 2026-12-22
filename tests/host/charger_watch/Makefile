@@ -9,8 +9,8 @@
 #                        alarms' texts and the server's record. It holds the registers and bits of
 #                        TankAlarm_Solar.h against OptaView's profile of the controller.
 #   charger_client_test  the reader, TankAlarm_Solar.cpp as it is built for the Opta, and the client
-#                        sketch's noteChargerPoll(), sendChargerAlarm() and publishNote(), with the
-#                        sleep at the end of loop() and the power state, which
+#                        sketch's functions from noteChargerPoll() to publishNote(), with the sleep
+#                        at the end of loop() and the power state, which
 #                        ../tools/lift_from_sketch.py (python3) lifts out of the sketch, on a
 #                        simulated SunSaver whose replies can be late or lost (stub/sunsaver_wire.h).
 #                        stub/ has stand-ins for the little of the Arduino, RS-485 and Modbus
@@ -46,12 +46,14 @@ LIFT_DEFINES   := POWER_NORMAL_SLEEP_MS POWER_ECO_SLEEP_MS POWER_LOW_SLEEP_MS PO
                   POWER_ECO_EXIT_VOLTAGE POWER_LOW_EXIT_VOLTAGE POWER_CRITICAL_EXIT_VOLTAGE \
                   POWER_STATE_DEBOUNCE_COUNT POWER_STATE_TRANSITION_LOG_MIN_MS POWER_STATE_PERIODIC_LOG_MS \
                   SOLAR_BAT_FAIL_DECAY_MS
-LIFT_VARIABLES := gPowerState gPreviousPowerState gEffectiveBatteryVoltage gPowerStateDebounce \
+LIFT_VARIABLES := gChargerReadMillis \
+                  gPowerState gPreviousPowerState gEffectiveBatteryVoltage gPowerStateDebounce \
                   gPowerStateChangeMillis gLastPowerStateLogMillis gLastPowerStateTransitionLogMillis \
                   gSolarOnlyBatteryFailed gSolarOnlyBatFailCount gSolarOnlyBatFailLastIncrMillis \
                   gSolarOnlyStartupComplete gSolarOnlySensorsReady
-LIFT_FUNCTIONS := noteChargerPoll sendChargerAlarm publishNote loopSleepMs getPowerStateSleepMs \
-                  getPowerStateDescription updatePowerState
+LIFT_FUNCTIONS := noteChargerPoll noteChargerStartRead sendOwedChargerAlarms sendChargerAlarm \
+                  panelEpochAgo publishNote fillNoteRequest \
+                  loopSleepMs getPowerStateSleepMs getPowerStateDescription updatePowerState
 
 LIFT   := $(SUITE_DIR)/../tools/lift_from_sketch.py
 LIFTED := $(BUILD_DIR)/charger_client_lifted.inc

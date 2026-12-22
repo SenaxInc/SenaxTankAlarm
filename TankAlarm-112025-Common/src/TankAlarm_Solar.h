@@ -404,12 +404,14 @@ public:
   // say which register it is of: one that comes after its request was given up answers the next
   // request of its kind, and every read after it is off by one. So nothing more is asked after a
   // request without an answer until SOLAR_LATE_REPLY_MS have passed: neither by the poll, which
-  // goes on then, nor beside it (readExtra()), which is for after such a poll alone.
+  // goes on then, nor beside it (readExtra()), which is for after such a poll alone. Once they have,
+  // this says yes again.
   bool lastPollClean() const;
 
   // Reads one register beside the poll's own, by the function code that the polls found. It
   // leaves the poll's figures alone: the error counts, the last error and the response time.
-  // After a request without an answer it asks for nothing until the next poll.
+  // After a request without an answer it asks for nothing until the next poll, or until
+  // lastPollClean() has said yes again.
   enum ExtraRead : uint8_t {
     EXTRA_READ_MISSED  = 0,  // No answer, or none that could be read, or nothing was asked
     EXTRA_READ_REFUSED = 1,  // The controller answered that it does not give this register

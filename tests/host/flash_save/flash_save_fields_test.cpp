@@ -210,9 +210,10 @@ static const char *const kMetadataReadings[] = {
   "nwsGridOffice",
   "nwsGridX",
   "nwsGridY",
-  "chargerAhIn",         // the solar charger's totals of amp hours, and the time of the report
-  "chargerAhOut",        // that brought them: the next one brings them again
-  "chargerAhEpoch",
+  "chargerAhIn",         // the solar charger's totals of amp hours, each with the time of the
+  "chargerAhInEpoch",    // report that brought it: the next one brings it again
+  "chargerAhOut",
+  "chargerAhOutEpoch",
 };
 
 // What a hash reads only as "known or not". The value is a reading, but whether there is one
@@ -256,8 +257,8 @@ static const SavedWith kMetadataSavedWith[] = {
   {"signalRat", {"signalBars"}},
   {"signalEpoch", {"signalBars"}},
   {"lastSystemAlarmEpoch", {"lastSystemAlarmType"}},  // the last system alarm's time
-  {"chargerAhIn", {"chargerAhEpoch"}},                // one report's totals of amp hours
-  {"chargerAhOut", {"chargerAhEpoch"}},
+  {"chargerAhIn", {"chargerAhInEpoch"}},              // a total of amp hours and its report's time
+  {"chargerAhOut", {"chargerAhOutEpoch"}},
 };
 
 // How a condition around a write asks whether a field is set: for each field one question
@@ -300,7 +301,8 @@ static const SetTest kMetadataSetTests[] = {
   {"signalRat", "[0]!='\\0'", "an empty text"},
   {"lastSystemAlarmType", "[0]!='\\0'", "an empty text"},
   {"staleDeletionPending", "", "false"},
-  {"chargerAhEpoch", ">0", "0: no report has brought the charger's totals"},
+  {"chargerAhInEpoch", ">0", "0: no report has brought this total of the charger's"},
+  {"chargerAhOutEpoch", ">0", "0: no report has brought this total of the charger's"},
 };
 
 // The times that are saved in whole seconds, as `(uint32_t)rec.field`. Written as it is, a

@@ -504,6 +504,12 @@ static void poll(unsigned long ms, float batteryV, float panelV, float chargeA) 
   readerKeepsDailyRange(d);
   notePanelPoll();
 }
+// What the charger's own watch is told after a poll, with what was read of the other registers
+// (noteChargerPoll()).
+static void chargerPoll(float batteryV, float loadA, const charger::Reads &r, unsigned long ms) {
+  gChargerWatch.addLoad(batteryV, loadA, r, false, (uint32_t)ms);
+  gChargerWatch.addGroup(r);
+}
 // A day of polls a minute apart from `fromMs`: `sunMin` minutes of sun, then dark up to 24 hours.
 // Returns the time of the last poll.
 static unsigned long day(unsigned long fromMs, unsigned sunMin) {
@@ -2716,11 +2722,11 @@ static void fullChargerDay() {
   r.vmp = r.voc = 30440;
   r.pmax = 1;
   r.heatsink = r.ambient = r.remote = (uint8_t)-40;
-  gChargerWatch.add(30.0f, 1.0f, r, false, 60000);
+  chargerPoll(30.0f, 1.0f, r, 60000);
   // Another sweep, so that it counts as one of this day, and the other end of the temperatures.
   r.pmax = 65535;
   r.heatsink = r.ambient = r.remote = 120;
-  gChargerWatch.add(30.0f, 1.0f, r, false, 120000);
+  chargerPoll(30.0f, 1.0f, r, 120000);
 }
 static void testLargestFirstPartFits() {
   printf("== the longest first part of a daily report, with the panel's profile\n");
@@ -2876,13 +2882,13 @@ static void testChargerInTheReport() {
   r.heatsink = 31;
   r.ambient = 4;
   r.remote = SS_REMOTE_TEMP_NONE;
-  gChargerWatch.add(kSunB, 0.07f, r, false, (uint32_t)(2 * kMin));
+  chargerPoll(kSunB, 0.07f, r, 2 * kMin);
   r.pmax = 3650;
   r.ambient = 19;
   r.live.load = SS_LOAD_FAULT_OVERCURRENT;
-  gChargerWatch.add(kSunB, 0.07f, r, false, (uint32_t)(3 * kMin));
+  chargerPoll(kSunB, 0.07f, r, 3 * kMin);
   r.live.load = 0;
-  gChargerWatch.add(kSunB, 0.07f, r, false, (uint32_t)(4 * kMin));
+  chargerPoll(kSunB, 0.07f, r, 4 * kMin);
   const std::string lasting = "\"chg\":{\"ls\":1,\"lvd\":11.12,\"flt\":[0,2,0],\"ai\":41230,\"ao\":9120,\"pm\":55.1,"
                               "\"vmp\":17.5,\"voc\":21.4,\"ta\":[4,19],\"th\":31}";
 
@@ -2913,7 +2919,7 @@ static void testChargerInTheReport() {
   // fault that was seen has a mark that there may be others ("fltp").
   r.live.load = SS_LOAD_FAULT_OVERCURRENT;
   r.pmax = 3660;
-  gChargerWatch.add(kSunB, 0.07f, r, false, (uint32_t)(5 * kMin));
+  chargerPoll(kSunB, 0.07f, r, 5 * kMin);
   gSolarManager._data.communicationOk = false;
   gNotes.clear();
   sendDailyReport();
@@ -2938,9 +2944,9 @@ static void testChargerInTheReport() {
     r.pmax = 3643;
     r.ambient = 4;
     r.live.load = SS_LOAD_FAULT_OVERCURRENT;
-    gChargerWatch.add(kSunB, 0.07f, r, false, (uint32_t)(2 * kMin));
+    chargerPoll(kSunB, 0.07f, r, 2 * kMin);
     r.pmax = 3650;
-    gChargerWatch.add(kSunB, 0.07f, r, false, (uint32_t)(3 * kMin));
+    chargerPoll(kSunB, 0.07f, r, 3 * kMin);
     gLostParts = {lost};
     sendDailyReport();
     CHECK_NUM(gNotes.size() + gLostNotes.size(), 2);
@@ -2952,7 +2958,7 @@ static void testChargerInTheReport() {
     r.day.array = SS_ARRAY_FAULT_ARRAY_HVD;
     r.pmax = 3000;  // a new sweep, less good than the one before the report
     r.ambient = 19;
-    gChargerWatch.add(kSunB, 0.07f, r, false, (uint32_t)(4 * kMin));
+    chargerPoll(kSunB, 0.07f, r, 4 * kMin);
     r.day.array = 0;
     gLostParts.clear();
     gNotes.clear();

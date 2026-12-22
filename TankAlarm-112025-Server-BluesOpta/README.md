@@ -55,7 +55,7 @@ The site's use is what the charger's LOAD output gave on a typical day of the la
 
 *After firmware v2.3.1.* A Client that reads a SunSaver MPPT over RS-485 sends alarms of the charger's own (`load_cut_near`, `load_cut`, `load_cut_clear`, `load_on` and `charger_fault`), and in its daily report what the charger says of itself (`solar.chg`). Both are described in the [Client's README](../TankAlarm-112025-Client-BluesOpta/README.md#the-chargers-own-alarms-and-figures). The Server makes two things of them.
 
-**A badge on the site page**, beside the panel's. Press it for the details: the voltage at which LOAD is switched off, the faults and alarms by name (and whether all of them were read), the amp hours in and out since the report before, the best sweep of the panel, and the temperatures.
+**A badge on the site page**, beside the panel's. Press it for the details: the voltage at which LOAD is switched off, the faults and alarms by name (and whether all of them were read), the amp hours into the battery and out of LOAD up to the last report, each with the hours in which they came (usually those since the report before), the best sweep of the panel, and the temperatures.
 
 | Badge | What it says |
 |---|---|
@@ -70,11 +70,11 @@ The site's use is what the charger's LOAD output gave on a typical day of the la
 
 **A text and an email** for each alarm that asks for one, in words. An alarm that says the same as the last text did gets none within 12 hours of it, as a Client that restarted finds the same again. Nor does one that comes late, after a newer note that says otherwise: one of LOAD after a note that has LOAD in another state, one of a fault after a daily report that has none of its faults. A daily report that could not read the one or the other, or only some of the faults, says nothing of it.
 
-A text or an email that the Notecard does not take is tried again every 5 minutes, and so is one for which the contacts cannot be read. That ends when it goes out, when nobody is left to send it to, or when a newer note says otherwise. A fault that comes meanwhile goes out together with those that are still to be told. The Server keeps this in memory only, so a restart of the Server loses what was still to go out.
+A text or an email that the Notecard does not take is tried again 5 minutes later, and so is one for which the contacts cannot be read. Each goes by its own last try, so that others that keep failing do not hold it back. That ends when it goes out, when nobody is left to send it to, or when a newer note says otherwise. A fault that comes meanwhile goes out together with those that are still to be told and not over. The Server keeps this in memory only, so a restart of the Server loses what was still to go out.
 
 Notes can arrive in another order than they were made. The Server goes by their times: LOAD's state and the voltage at which it is switched off are each those of the newest note that has them, and the faults are those that the last daily report names and those of the alarms since. A daily report that arrives twice counts once. The Server knows it by its content, because a Client whose clock is not set gives its notes no time.
 
-The Server keeps all this in memory: after it restarts, a Client's badge is back with that Client's next alarm or daily report. Only the two counters of amp hours of the last report are saved, in `client_metadata.json`, so that a restart costs no day's figure. No amp hours are given where a counter went back (it was cleared, or the controller was replaced) or moved by more than 20A on average, and none for two reports less than an hour or more than 90 days apart.
+The Server keeps all this in memory: after it restarts, a Client's badge is back with that Client's next alarm or daily report. Only the two counters of amp hours are saved, in `client_metadata.json`, so that a restart costs no day's figure: each as the newest report that had it gave it, with the time of that report. Where a report has only one of the two, the other's next figure is of the time since the last report that had it. No amp hours are given where a counter went back (it was cleared, or the controller was replaced) or moved by more than 20A on average, and none for two reports less than an hour or more than 90 days apart.
 
 ## Web Pages and API
 

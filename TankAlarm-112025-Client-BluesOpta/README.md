@@ -74,7 +74,7 @@ While one of the first three rows lasts, its alert is sent again after an hour a
 
 ### The Charger's Own Alarms and Figures
 
-After each poll that succeeds, the Client reads a few more of the SunSaver's registers: each time the state of the LOAD output and the voltage at which LOAD is switched off (`V_lvd`, whatever the DIP switches or the stored settings make it), and in turn one of six groups: the faults and alarms that are on, those of the controller's day, the last sweep of the panel, the temperatures, and the two counters of amp hours. With the default poll interval each group is read every six minutes. None of these reads can fail a poll: the Client stops at the first request that gets no answer and goes on after a later poll, and it passes over what a controller refuses. Where LOAD's state or that voltage gives no answer three times in a row, the next five times go without it, so that the groups are read all the same.
+After each poll that succeeds, the reading at the Client's start included, the Client reads a few more of the SunSaver's registers: each time the state of the LOAD output and the voltage at which LOAD is switched off (`V_lvd`, whatever the DIP switches or the stored settings make it), and then in turn one of six groups: the faults and alarms that are on, those of the controller's day, the last sweep of the panel, the temperatures, and the two counters of amp hours. An alarm that comes of the first two goes out before the group is read, because a Client that runs from LOAD may have little time left. With the default poll interval each group is read every six minutes. None of these reads can fail a poll: the Client stops at the first request that gets no answer and goes on after a later poll, and it passes over what a controller refuses. Where LOAD's state or that voltage gives no answer three times in a row, the next five times go without it, so that the groups are read all the same.
 
 The Client only reads. It writes nothing to the controller.
 
@@ -82,7 +82,7 @@ The Client only reads. It writes nothing to the controller.
 
 Up to v2.3.1 the firmware skipped these registers, because the values read on the bench made no sense: the register numbers in `TankAlarm_Solar.h` had been guessed. They are now those of Morningstar's *SunSaver MPPT MODBUS Specification*, version 11, as in [OptaView](../OptaView/README.md)'s profile of the controller, and `tests/host/charger_watch` holds the two against each other.
 
-**Its alarms.** Each is sent once. One that neither the Notecard nor the Client's flash takes is tried again after the next poll.
+**Its alarms.** Each is sent once. One that neither the Notecard nor the Client's flash takes is tried again after the next poll. It then still has the time and the voltages of the last poll that showed what it tells of.
 
 | Alert | When | Text and email with |
 |---|---|---|
@@ -113,7 +113,7 @@ North Tank Farm: the solar charger reports: overload on LOAD (battery 12.7V).
 | `lvd` | That voltage |
 | `flt` | The controller's three words of faults and alarms, `[array_fault, load_fault, alarm]`: every bit that was on in the day; `[0,0,0]` for none |
 | `fltp` | 1 where not all of the faults could be read: `flt` has those that were seen, and there may have been others. Where none was seen, both are left out |
-| `ai`, `ao` | The controller's counters of what went into the battery and out of LOAD, in 0.1Ah. They run on through a restart of the Client, and the Server takes the day's amount from two reports |
+| `ai`, `ao` | The controller's counters of what went into the battery and out of LOAD, in 0.1Ah. They run on through a restart of the Client, and the Server takes the day's amount from two reports. Where the controller gives only one of them, the other is left out |
 | `pm`, `vmp`, `voc` | The best sweep of the panel in the day: the most power it could give (W), the voltage of that power, and its voltage without load. The controller makes these sweeps by itself, to find the panel's best power. A day in which it made none has none of the three |
 | `ta` | The lowest and highest temperature inside the controller, °C |
 | `th` | The highest temperature of its heatsink, °C |

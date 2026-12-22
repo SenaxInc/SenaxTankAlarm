@@ -674,7 +674,7 @@ void SolarManager::resetModbusErrorStats() {
   sSolarErrOther = 0;
 }
 
-bool SolarManager::lastPollClean() const { return _data.lastPollOk && !sSolarUnanswered; }
+bool SolarManager::lastPollClean() const { return _data.lastPollOk && solarLineQuiet(); }
 
 SolarManager::ExtraRead SolarManager::readExtra(uint16_t address, uint16_t *word) {
   if (!_initialized || sSolarUnanswered || (_cachedHoldingFC != 3 && _cachedHoldingFC != 4)) {

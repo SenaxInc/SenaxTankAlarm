@@ -958,6 +958,9 @@ static SolarAlertType gLastSolarAlert = SOLAR_ALERT_NONE;
 // the totals through a restart of the client.
 static charger::Rounds gChargerRounds;
 static charger::Watch gChargerWatch;
+// The last reading of the charger that went to them, by the time it was taken. A good one that the
+// solar reader holds and that is not this one is of the reader's start: see noteChargerStartRead().
+static uint32_t gChargerReadMillis = 0;
 
 // Battery voltage monitoring via Notecard (when wired directly to battery)
 static BatteryData gBatteryData;
@@ -1798,6 +1801,8 @@ static void logSolarHardwareTestHeartbeat(unsigned long now);
 static void logSolarPollSnapshot(unsigned long now, SolarAlertType alertType);
 static bool appendSolarDataToDaily(JsonDocument &doc);
 static void noteChargerPoll();
+static void noteChargerStartRead();
+static bool sendOwedChargerAlarms();
 static bool sendChargerAlarm(charger::Event event);
 static void recoverI2CBus();
 static void logI2CRecoveryEvent(I2CRecoveryTrigger trigger);
@@ -2115,6 +2120,8 @@ void setup() {
         Serial.println(F("Solar charger transport initialized, initial Modbus read failed"));
         addSerialLog("Solar charger initial Modbus read failed");
       }
+      // Before the rest of the start, which can take minutes where sensors warm up.
+      noteChargerStartRead();
     } else {
       Serial.println(F("Warning: Solar charger initialization failed"));
       addSerialLog("Solar charger init failed");
@@ -2599,9 +2606,12 @@ void loop() {
   // here, ahead of the poll that the pass may make (notePanelStartRead()); one that a pass of
   // the daily report took after this point goes as the report ends the panel's day
   // (finishPanelDay()), or here in the next pass where the report holds the day over.
+  // The charger's own watch gets that reading as well, and first: its alarm can be the last that a
+  // client running from LOAD sends.
   if (!gSolarManager.isEnabled()) {
     gPanelWatch.pollsStopped();
   } else {
+    noteChargerStartRead();
     notePanelStartRead();
   }
 
@@ -8125,21 +8135,50 @@ static bool appendSolarDataToDaily(JsonDocument &doc) {
 // ============================================================================
 
 // Called after every poll. After one that succeeded, a few more of the charger's registers are read
-// (SolarManager::lastPollClean()); then what the watch owes the server is sent. An alarm whose note
-// is lost stays owed, and is tried again after the next poll.
+// (SolarManager::lastPollClean()), LOAD's first, and what the watch owes the server is sent before
+// the others are read: any request can go without an answer for up to 4 seconds, and a client that
+// runs from LOAD may not have them.
 static void noteChargerPoll() {
-  if (gSolarManager.lastPollClean()) {
-    const SolarData &data = gSolarManager.getData();
-    const charger::Reads reads = gChargerRounds.next(gSolarManager);
-    gChargerWatch.add(data.batteryVoltage, data.loadCurrentRead ? data.loadCurrent : NAN, reads,
-                      batteryIsLithium(gConfig.batteryMonitor.batteryType), (uint32_t)millis());
+  const SolarData &data = gSolarManager.getData();
+  gChargerReadMillis = data.lastReadMillis;
+  const bool clean = gSolarManager.lastPollClean();
+  if (clean) {
+    const charger::Reads load = gChargerRounds.readLoad(gSolarManager);
+    gChargerWatch.addLoad(data.batteryVoltage, data.loadCurrentRead ? data.loadCurrent : NAN, load,
+                          batteryIsLithium(gConfig.batteryMonitor.batteryType), (uint32_t)millis());
   } else {
     gChargerWatch.missed();
   }
-  for (charger::Event event = gChargerWatch.owed(); event != charger::EVENT_NONE && sendChargerAlarm(event);
-       event = gChargerWatch.owed()) {
+  const bool sent = sendOwedChargerAlarms();
+  if (clean && gSolarManager.lastPollClean()) {
+    gChargerWatch.addGroup(gChargerRounds.readGroup(gSolarManager));
+    if (sent) {
+      sendOwedChargerAlarms();
+    }
+  }
+}
+
+// The reading that the solar reader takes as it starts (SolarManager::begin()), which no poll
+// follows up (see notePanelStartRead()), goes to the watch as a poll's does, once. The first poll
+// comes a whole interval after the start, and a client that runs from LOAD can start on a battery
+// that is about to be cut off. Where the start ended with a request without an answer, the reading
+// waits until the charger may be asked again.
+static void noteChargerStartRead() {
+  if (gSolarManager.lastPollClean() && gChargerReadMillis != gSolarManager.getData().lastReadMillis) {
+    noteChargerPoll();
+  }
+}
+
+// Sends what the watch owes the server. False when an alarm's note is lost: it stays owed, with what
+// comes after it, and is tried again after the next poll.
+static bool sendOwedChargerAlarms() {
+  for (charger::Event event = gChargerWatch.owed(); event != charger::EVENT_NONE; event = gChargerWatch.owed()) {
+    if (!sendChargerAlarm(event)) {
+      return false;
+    }
     gChargerWatch.told(event);
   }
+  return true;
 }
 
 // An alarm of the charger's own, as a solar alarm note: the battery is close to LOAD's cut-off,
@@ -8157,10 +8196,10 @@ static bool sendChargerAlarm(charger::Event event) {
   note["y"] = "solar";
   // To the second, unlike the other notes' (noteEpochMinute()): LOAD can go off and come on again
   // within a minute, and the server goes by these times where the notes arrive in another order.
+  // The time of the poll that showed it last, as the voltages are, and not of a note that is late.
   // An integer all the same, 0 while the clock is not set.
-  note["t"] = (uint32_t)currentEpoch();
+  note["t"] = panelEpochAgo((uint32_t)millis() - gChargerWatch.sightOf(event).ms);
   charger::writeAlert(event, gChargerWatch, note);
-  note["bv"] = roundTo(gSolarManager.getData().batteryVoltage, 2);
   if (event == charger::EVENT_FAULT ? gConfig.solarCharger.alertOnFault : gConfig.solarCharger.alertOnLowBattery) {
     note["se"] = true;
   }
@@ -8352,7 +8391,8 @@ static void dropPanelStartRead() {
 // clock is not set, and the watch then puts nothing into a half hour (panelday::isTime()).
 // By millis() and the time of the last sync, as currentEpoch() goes, so a time from before that
 // sync comes out right as well: the reading of a start, taken before the clock was first set,
-// goes to the half hour it was taken in.
+// goes to the half hour it was taken in. The charger's own alarms have their time from here too
+// (sendChargerAlarm()).
 static uint32_t panelEpochAgo(uint32_t agoMs) {
   const double now = currentEpoch();
   if (!(now > 0.0)) {
@@ -10359,6 +10399,41 @@ static void trimTelemetryOutbox() {
   }
 }
 
+// Puts a note into a new note.add request, and gives the request back. Without the memory for all of
+// it, or where `payload` does not parse (noteTextBroken()), the request is deleted and nullptr comes
+// back, as it does for a `req` that is nullptr: the Notecard may take a request that lacks its file
+// or its body all the same, and the note would count as sent.
+// (tests/host/note_buffer and tests/host/charger_watch lift this function from this file by name,
+// and run it.)
+static J *fillNoteRequest(J *req, const char *fileName, const char *payload, bool syncNow) {
+  if (!req) {
+    return nullptr;
+  }
+  J *body = nullptr;
+  if (JAddStringToObject(req, "file", fileName) && (!syncNow || JAddBoolToObject(req, "sync", true))) {
+    body = JParse(payload);
+  }
+  if (body) {
+    JAddItemToObject(req, "body", body);  // frees the body where there is no memory to put it in
+  }
+  if (!JGetObjectItem(req, "body")) {
+    JDelete(req);
+    return nullptr;
+  }
+  return req;
+}
+
+// Whether the text of a buffered note is known to be broken, as one is that a failed write cut
+// short. JParse() gives nullptr for it, and also where there was no memory for a whole one, which
+// can go through at the next try. Where there is no memory for this look either, it is not known.
+// (tests/host/note_buffer lifts this function from this file by name, and runs it.)
+static bool noteTextBroken(const char *payload) {
+  JsonDocument doc;
+  const DeserializationError error = deserializeJson(doc, payload);
+  return error == DeserializationError::EmptyInput || error == DeserializationError::IncompleteInput ||
+         error == DeserializationError::InvalidInput;
+}
+
 // True once the note is safe: the Notecard took it, or the note buffer in flash did, and
 // flushBufferedNotes() sends it later. False when it is lost: there was no memory for it, or
 // neither of the two took it. Most callers do not ask, as their next note says the same or more; an
@@ -10427,24 +10502,15 @@ static bool publishNote(const char *fileName, JsonDocument &doc, bool syncNow) {
     return buffered;
   }
 
-  JAddStringToObject(req, "file", fileName);
-  if (syncNow) {
-    JAddBoolToObject(req, "sync", true);
-  }
-
-  J *body = JParse(buffer);
-  if (!body) {
-    Serial.println(F("publishNote: JParse failed on serialized JSON"));
-    JDelete(req);
+  // _sv is already present in the serialized payload (stamped into doc above), so no
+  // post-serialization stamp is needed here.
+  req = fillNoteRequest(req, fileName, buffer, syncNow);
+  if (!req) {
+    Serial.println(F("publishNote: no memory for the whole note.add request — buffering"));
     const bool buffered = bufferNoteForRetry(fileName, buffer, syncNow);
     if (dynamicBuf) free(dynamicBuf);
     return buffered;
   }
-
-  // _sv is already present in the serialized payload (stamped into doc above), so no
-  // post-serialization stamp is needed here.
-
-  JAddItemToObject(req, "body", body);
 
 #ifdef TANKALARM_WATCHDOG_AVAILABLE
   // Kick watchdog before the potentially long-blocking I2C transaction
@@ -10722,26 +10788,14 @@ static void flushBufferedNotes() {
       bool syncNow = (*(tab1 + 1) == '1');
       const char *payload = tab2 + 1;
 
-      J *req = notecard.newRequest("note.add");
-      if (!req) {
-        wroteFailures = true;
-        *tab1 = '\t'; *tab2 = '\t';  // restore tabs for re-serialization
-        fprintf(tmp, "%s\n", lineBuffer);
+      // Without the memory for the whole request the note waits for the next pass, as it does when
+      // the Notecard does not take it. One whose text is broken would wait for ever, and is dropped.
+      J *req = fillNoteRequest(notecard.newRequest("note.add"), fileName, payload, syncNow);
+      if (!req && noteTextBroken(payload)) {
         continue;
       }
-      JAddStringToObject(req, "file", fileName);
-      if (syncNow) {
-        JAddBoolToObject(req, "sync", true);
-      }
 
-      J *body = JParse(payload);
-      if (!body) {
-        JDelete(req);
-        continue;
-      }
-      JAddItemToObject(req, "body", body);
-
-      J *addRsp = notecard.requestAndResponse(req);
+      J *addRsp = req ? notecard.requestAndResponse(req) : nullptr;
       if (!addRsp) {
         wroteFailures = true;
         *tab1 = '\t'; *tab2 = '\t';  // restore tabs for re-serialization
@@ -10930,26 +10984,14 @@ static void flushBufferedNotes() {
       bool syncNow = (*(tab1 + 1) == '1');
       const char *payload = tab2 + 1;
 
-      J *req = notecard.newRequest("note.add");
-      if (!req) {
-        wroteFailures = true;
-        *tab1 = '\t'; *tab2 = '\t';  // restore tabs for re-serialization
-        tmp.println(lineBuffer);
+      // As above: kept where there was no memory for the whole request, dropped where its text is
+      // broken.
+      J *req = fillNoteRequest(notecard.newRequest("note.add"), fileName, payload, syncNow);
+      if (!req && noteTextBroken(payload)) {
         continue;
       }
-      JAddStringToObject(req, "file", fileName);
-      if (syncNow) {
-        JAddBoolToObject(req, "sync", true);
-      }
 
-      J *body = JParse(payload);
-      if (!body) {
-        JDelete(req);
-        continue;
-      }
-      JAddItemToObject(req, "body", body);
-
-      J *addRsp = notecard.requestAndResponse(req);
+      J *addRsp = req ? notecard.requestAndResponse(req) : nullptr;
       if (!addRsp) {
         wroteFailures = true;
         *tab1 = '\t'; *tab2 = '\t';  // restore tabs for re-serialization

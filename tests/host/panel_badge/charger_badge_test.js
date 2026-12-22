@@ -178,9 +178,9 @@ checkBadge('(d) an alarm, off by the battery', { at: AT, ls: 3, cut: 2, lvd: 11.
 // The last report could not read all of them: those that are known, and no "OK".
 checkBadge('(d) named, no alarm, not all read', { at: AT, ls: 1, flt: HOT, fltp: 1 }, 'Charger: LOAD on', OK,
            ON + ' The charger reports: ' + HOT + '.' + OTHERS);
-checkBadge('(d) an alarm, not all read', { at: AT, ls: 1, lvd: 11.5, flt: BAD, fltp: 1, al: 1, ai: 85, ao: 18, ah: 24 }, 'Charger: fault', DANGER,
+checkBadge('(d) an alarm, not all read', { at: AT, ls: 1, lvd: 11.5, flt: BAD, fltp: 1, al: 1, ai: 85, aih: 24, ao: 18, aoh: 24 }, 'Charger: fault', DANGER,
            ON + ' The cut-off is at 11.5 V. The charger reports: ' + BAD + '.' + OTHERS +
-           ' In the 24 h before its last report 8.5 Ah went into the battery and 1.8 Ah out of LOAD.');
+           ' Up to its last report 8.5 Ah went into the battery in 24 h and 1.8 Ah went out of LOAD in 24 h.');
 checkBadge('(d) not all read, near the cut-off', { at: AT, ls: 1, cut: 1, flt: HOT, fltp: 1 }, 'Charger: near LOAD cut-off', WARN,
            NEAR + ' The charger reports: ' + HOT + '.' + OTHERS);
 checkBadge('(d) not all read, LOAD not known', { at: AT, flt: HOT, fltp: 1 }, 'Charger: LOAD not known', MUTED,
@@ -190,19 +190,24 @@ checkBadge('(d) not all read, LOAD not known', { at: AT, flt: HOT, fltp: 1 }, 'C
 // (e) the day's figures
 // ---------------------------------------------------------------------------
 
-const DAY = { at: AT, ls: 1, lvd: 11.5, flt: '', ai: 85, ao: 18, ah: 24, pm: 49, vmp: 17.1, voc: 21.3, ta: [-10, 4], th: 23, tb: [2, 9] };
+const DAY = { at: AT, ls: 1, lvd: 11.5, flt: '', ai: 85, aih: 24, ao: 18, aoh: 24, pm: 49, vmp: 17.1, voc: 21.3, ta: [-10, 4], th: 23, tb: [2, 9] };
 checkBadge('(e) all of them', DAY, 'Charger OK', OK,
            ON + ' The cut-off is at 11.5 V.' + NO_FAULT +
-           ' In the 24 h before its last report 8.5 Ah went into the battery and 1.8 Ah out of LOAD.' +
+           ' Up to its last report 8.5 Ah went into the battery in 24 h and 1.8 Ah went out of LOAD in 24 h.' +
            ' The panel could give 49.0 W at the best sweep of its last day, at 17.1 V, and read 21.3 V without load.' +
            ' Temperatures: inside the charger 14 to 39 \u00b0F, its heatsink 73 \u00b0F at most, at the battery 36 to 48 \u00b0F.');
 // Noughts are figures too.
-checkBadge('(e) noughts', { at: AT, ls: 1, flt: '', ai: 0, ao: 0, ah: 1, pm: 0, vmp: 0, voc: 0.4, ta: [0, 0], th: 0, tb: [0, 0] }, 'Charger OK', OK,
-           ON + NO_FAULT + ' In the 1 h before its last report 0.0 Ah went into the battery and 0.0 Ah out of LOAD.' +
+checkBadge('(e) noughts', { at: AT, ls: 1, flt: '', ai: 0, aih: 1, ao: 0, aoh: 1, pm: 0, vmp: 0, voc: 0.4, ta: [0, 0], th: 0, tb: [0, 0] }, 'Charger OK', OK,
+           ON + NO_FAULT + ' Up to its last report 0.0 Ah went into the battery in 1 h and 0.0 Ah went out of LOAD in 1 h.' +
            ' The panel could give 0.0 W at the best sweep of its last day, at 0.0 V, and read 0.4 V without load.' +
            ' Temperatures: inside the charger 32 \u00b0F, its heatsink 32 \u00b0F at most, at the battery 32 \u00b0F.');
-checkBadge('(e) amp hours alone', { at: AT, ls: 1, flt: '', ai: 1234, ao: 5, ah: 720 }, 'Charger OK', OK,
-           ON + NO_FAULT + ' In the 720 h before its last report 123.4 Ah went into the battery and 0.5 Ah out of LOAD.');
+checkBadge('(e) amp hours alone', { at: AT, ls: 1, flt: '', ai: 1234, aih: 720, ao: 5, aoh: 48 }, 'Charger OK', OK,
+           ON + NO_FAULT + ' Up to its last report 123.4 Ah went into the battery in 720 h and 0.5 Ah went out of LOAD in 48 h.');
+// A controller that gives only one of the two totals.
+checkBadge('(e) those into the battery alone', { at: AT, ls: 1, flt: '', ai: 85, aih: 24 }, 'Charger OK', OK,
+           ON + NO_FAULT + ' Up to its last report 8.5 Ah went into the battery in 24 h.');
+checkBadge('(e) those out of LOAD alone', { at: AT, ls: 1, flt: '', ao: 18, aoh: 24 }, 'Charger OK', OK,
+           ON + NO_FAULT + ' Up to its last report 1.8 Ah went out of LOAD in 24 h.');
 checkBadge('(e) the sweep alone', { at: AT, ls: 1, flt: '', pm: 62.4, vmp: 16, voc: 20 }, 'Charger OK', OK,
            ON + NO_FAULT + ' The panel could give 62.4 W at the best sweep of its last day, at 16.0 V, and read 20.0 V without load.');
 checkBadge('(e) the heatsink alone, below freezing', { at: AT, ls: 1, flt: '', th: -18 }, 'Charger OK', OK,

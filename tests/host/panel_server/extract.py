@@ -94,7 +94,7 @@ else:
     parts.append(s[_i:_j] + KIND_TURN)
 _panel_globals = parts[-1]
 # What the retry of the solar chargers' alarms goes by, which follows them.
-parts.append(between('#define CHARGER_ALARM_RETRY_MS ', 'static uint16_t gChargerAlarmFirst = 0;', True) + '\n')
+parts.append(between('#define CHARGER_ALARM_RETRY_MS ', '\n', True))
 for name in ['gPanelDaysTryMillis', 'PANEL_DAYS_RETRY_MS', 'gPanelDaysTaken', 'gPanelDaysLoadTries', 'gPanelDaysLoadMillis',
              'PANEL_DAYS_LOAD_TRIES', 'gPanelAlertRefused', 'gPanelAlertRefusedMillis', 'PANEL_ALERT_RETRY_MS',
              'gPanelDaysLackUntil']:

@@ -1,7 +1,8 @@
 // Host tests for the client's note buffer, in the client sketch: bufferNoteForRetry(),
 // flushBufferedNotes() with loop()'s flush once a wait is over or the retry is due
 // (flushBufferedNotesAfterWait(), and the retry's helpers), and pruneNoteBufferIfNeeded(), with
-// what a start does for the buffer (recoverOrphanedTmpFiles()). See README.md.
+// the request that a note goes out in (fillNoteRequest(), noteTextBroken()) and what a start does
+// for the buffer (recoverOrphanedTmpFiles()). See README.md.
 //
 // The code under test is the sketch's own text: ../tools/lift_from_sketch.py copies it, by name,
 // into the build folder, and this file includes that copy with the Common library's
@@ -35,6 +36,8 @@
 #include <vector>
 
 #include "Arduino.h"  // the suite's stub: F(), a Serial that keeps what is printed, millis()
+#include <ArduinoJson.h>
+#include "../panel_client/failing_alloc.h"
 
 #define P_LOG "/cfg/pending_notes.log"
 #define P_TMP "/cfg/pending_notes.tmp"
@@ -567,7 +570,8 @@ static int h_stat(const char *path, struct stat *st) {
 }
 
 // The Notecard: it takes `accept` notes. After that each note.add gets no answer (as when the I2C
-// bus fails), or an answer that names an error, or no request can be made for it (no memory).
+// bus fails), or an answer that names an error; or there is no memory for the request, or for a part
+// of it: its file, its sync, its body, or the body's place in it.
 struct J {
   std::map<std::string, std::string> s;
   bool sync = false;
@@ -575,45 +579,22 @@ struct J {
   std::string text;
   ~J() { delete body; }
 };
-static J *JParse(const char *text) {
-  const size_t n = strlen(text);
-  if (n < 2 || text[0] != '{' || text[n - 1] != '}') return nullptr;
-  J *j = new J;
-  j->text = text;
-  return j;
-}
-// Each of these has the result type of note-c's own: what was added (here the object it went into),
-// or nullptr; JAddItemToObject() gives nothing back.
-static J *JAddStringToObject(J *j, const char *k, const char *v) {
-  j->s[k] = v;
-  return j;
-}
-static J *JAddBoolToObject(J *j, const char *k, bool v) {
-  if (strcmp(k, "sync") == 0) j->sync = v;
-  return j;
-}
-static void JAddItemToObject(J *j, const char *, J *item) {
-  delete j->body;
-  j->body = item;
-}
-static void JDelete(J *j) { delete j; }
-static const char *JGetString(J *j, const char *k) {
-  auto it = j->s.find(k);
-  return it == j->s.end() ? "" : it->second.c_str();
-}
 struct FakeNotecard {
-  enum Refusal { NO_ANSWER, ERROR_ANSWER, NO_REQUEST };
+  enum Refusal { NO_ANSWER, ERROR_ANSWER, NO_REQUEST, NO_FILE, NO_SYNC, NO_PARSE, NO_BODY };
   std::vector<std::string> sent;  // "file body", with " sync" after it for a note sent with sync
   int accept = 1000000;
   Refusal refusal = NO_ANSWER;
   std::string refusedFile;  // where named: every note to this file is refused
+  bool lacks(Refusal part) const { return accept <= 0 && refusal == part; }
   J *newRequest(const char *) {
-    if (accept <= 0 && refusal == NO_REQUEST) return nullptr;
+    if (lacks(NO_REQUEST)) return nullptr;
     return new J;
   }
   J *requestAndResponse(J *req) {
+    // The Notecard may answer a request that lacks a part as if all were well.
+    if (req->s["file"].empty() || !req->body) bad("a request goes out without its file or its body");
     J *rsp = nullptr;
-    if (accept > 0 && req->s["file"] != refusedFile) {
+    if ((accept > 0 || refusal >= NO_REQUEST) && req->s["file"] != refusedFile) {
       --accept;
       sent.push_back(req->s["file"] + " " + (req->body ? req->body->text : "") +
                      (req->sync ? " sync" : ""));
@@ -627,6 +608,43 @@ struct FakeNotecard {
   }
   void deleteResponse(J *rsp) { delete rsp; }
 } notecard;
+static const FakeNotecard::Refusal REFUSALS[] = {FakeNotecard::NO_ANSWER, FakeNotecard::ERROR_ANSWER, FakeNotecard::NO_REQUEST,
+                                                 FakeNotecard::NO_FILE,   FakeNotecard::NO_SYNC,      FakeNotecard::NO_PARSE,
+                                                 FakeNotecard::NO_BODY};
+// What the firmware uses of note-c for a request, each with note-c's own type of result: what was
+// parsed or added (here the object it went into), or nullptr. JAddItemToObject() gives nothing back,
+// and frees an item that it has no memory to add.
+static J *JParse(const char *text) {
+  JsonDocument doc;
+  if (notecard.lacks(FakeNotecard::NO_PARSE) || deserializeJson(doc, text)) return nullptr;
+  J *j = new J;
+  j->text = text;
+  return j;
+}
+static J *JAddStringToObject(J *j, const char *k, const char *v) {
+  if (notecard.lacks(FakeNotecard::NO_FILE)) return nullptr;
+  j->s[k] = v;
+  return j;
+}
+static J *JAddBoolToObject(J *j, const char *k, bool v) {
+  if (notecard.lacks(FakeNotecard::NO_SYNC)) return nullptr;
+  if (strcmp(k, "sync") == 0) j->sync = v;
+  return j;
+}
+static void JDelete(J *j) { delete j; }
+static void JAddItemToObject(J *j, const char *, J *item) {
+  if (notecard.lacks(FakeNotecard::NO_BODY)) {
+    JDelete(item);
+    return;
+  }
+  delete j->body;
+  j->body = item;
+}
+static J *JGetObjectItem(J *j, const char *k) { return strcmp(k, "body") == 0 ? j->body : nullptr; }
+static const char *JGetString(J *j, const char *k) {
+  auto it = j->s.find(k);
+  return it == j->s.end() ? "" : it->second.c_str();
+}
 
 // The code under test, with the file calls it makes sent through the wrappers above. The sketch's
 // own names that it uses and that are not lifted with it are these few.
@@ -656,7 +674,9 @@ static int *mbedFS = &gFsToken;
 #include "TankAlarm_Platform.h"
 #define ARDUINO_ARCH_MBED  // the Opta's branch of each function; after the header, which then
                            // looks for no Mbed watchdog
+#define JsonDocument TestJsonDocument  // whose memory can run out
 #include <note_buffer_lifted.inc>  // made by ../tools/lift_from_sketch.py, in the build folder
+#undef JsonDocument
 #undef fopen
 #undef fclose
 #undef fprintf
@@ -990,6 +1010,82 @@ static void notesAfterAPartOfALine() {
   }
 }
 
+// Which texts are known to be broken (noteTextBroken()): one that a failed write cut short is, wherever
+// the cut is. A whole one never is, however little memory there is to look at it.
+static void whichTextsAreBroken() {
+  clean("2 which texts are broken");
+  const std::string alarm =
+      "{\"c\":\"dev:860000000000001\",\"s\":\"Site \\\"A\\\" \\u00e9\",\"t\":1798000342,\"flt\":[0,-64,null],\"bv\":11.68,\"se\":true,\"e\":{}}";
+  const std::string report = "{\"p\":0,\"x\":\"" + std::string(3000, 'x') + "\",\"n\":1}";
+  for (const std::string &whole : {std::string("{}"), payload(1), alarm, report}) {
+    for (size_t part = 0; part < whole.size(); ++part) {
+      CHECK(noteTextBroken(whole.substr(0, part).c_str()));
+    }
+    long memory = 0;
+    do {
+      heapLeft(memory);
+      CHECK(!noteTextBroken(whole.c_str()));
+    } while (gAlloc.failed != 0 && ++memory < 100);
+    CHECK(gAlloc.failed == 0);
+    heapLeft(-1);
+  }
+  for (const char *text : {"not json", "{\"n\":1]", "{\"n\" 1}", "{\"n\":1alarm.qo", "}", " "}) {
+    CHECK(noteTextBroken(text));
+  }
+  // Deeper than it looks: not known to be broken.
+  CHECK(!noteTextBroken("{\"a\":[[[[[[[[[[[[1]]]]]]]]]]]]}"));
+}
+
+// Where there is not the memory for a note's request, or for a part of it, the note stays: none goes
+// out without one of its parts (13), and it goes out once there is memory again.
+static void notesWithoutMemoryForTheirRequest() {
+  for (int lack = FakeNotecard::NO_REQUEST; lack <= FakeNotecard::NO_BODY; ++lack) {
+    clean("2 a note for whose request there is no memory");
+    for (int i = 1; i <= 3; ++i) note(i);
+    notecard.accept = 1;
+    notecard.refusal = (FakeNotecard::Refusal)lack;
+    flush();
+    CHECK(order() == "1" && files(line(2) + line(3), NONE));
+    notecard.accept = 2;
+    flush();
+    CHECK(order() == "1 2 3" && files(NONE, NONE));
+  }
+  // ... (one that was queued without "sync" needs no memory for it).
+  clean("2 a note without sync, and no memory for one");
+  CHECK(bufferNoteForRetry("daily.qo", "{\"d\":1}", false));
+  notecard.accept = 0;
+  notecard.refusal = FakeNotecard::NO_SYNC;
+  flush();
+  CHECK(notecard.sent.size() == 1 && notecard.sent[0] == "daily.qo {\"d\":1}" && files(NONE, NONE));
+}
+
+// A line that is no note is dropped while no note can go out, too, and the notes beside it stay.
+static void linesThatAreNoNotesWhileNoneGoesOut() {
+  for (FakeNotecard::Refusal refusal : REFUSALS) {
+    for (const char *body : {"not json", "{\"n\":7,\"p\":\"abc", ""}) {
+      clean("2 a line that is no note, while the notes are refused");
+      put(LOG, line(1) + "alarm.qo\t1\t" + body + "\n" + line(2));
+      notecard.accept = 0;
+      notecard.refusal = refusal;
+      flush();
+      CHECK(notecard.sent.empty() && files(line(1) + line(2), NONE));
+    }
+  }
+  // ... but not without the memory to see that it is none: it stays then, until a flush that has it.
+  clean("2 a line that is no note, and no memory to see it");
+  put(LOG, line(1) + "alarm.qo\t1\t{\"n\":7,\n" + line(2));
+  notecard.accept = 0;
+  notecard.refusal = FakeNotecard::NO_PARSE;
+  heapLeft(0);
+  flush();
+  CHECK(gAlloc.failed == 3 && notecard.sent.empty());
+  CHECK(files(line(1) + "alarm.qo\t1\t{\"n\":7,\n" + line(2), NONE));
+  heapLeft(-1);
+  notecard.accept = 1000000;
+  flush();
+  CHECK(order() == "1 2" && files(NONE, NONE));
+}
+
 int main(int argc, char **argv) {
   if (argc != 2) {
     fprintf(stderr, "usage: note_buffer_test <folder>\n");
@@ -1088,13 +1184,8 @@ int main(int argc, char **argv) {
   notecard.refusal = FakeNotecard::ERROR_ANSWER;
   flush();
   CHECK(order() == "1" && files(line(2) + line(3), NONE));
-  // ... or when no request can be made for it.
-  clean("2 a note for which no request can be made");
-  for (int i = 1; i <= 3; ++i) note(i);
-  notecard.accept = 1;
-  notecard.refusal = FakeNotecard::NO_REQUEST;
-  flush();
-  CHECK(order() == "1" && files(line(2) + line(3), NONE));
+  // ... or when there is not the memory for its request, or for a part of it.
+  notesWithoutMemoryForTheirRequest();
   // ... a flush with no buffer does nothing, and writes nothing.
   clean("2 flush with no buffer");
   flush();
@@ -1114,6 +1205,9 @@ int main(int argc, char **argv) {
   put(LOG, line(1) + "no tabs here\n" + "alarm.qo\t1\tnot json\n" + "\n" + line(2));
   flush();
   CHECK(order() == "1 2" && files(NONE, NONE));
+  // ... also while no note can go out, so that it does not wait for ever.
+  whichTextsAreBroken();
+  linesThatAreNoNotesWhileNoneGoesOut();
 
   // ... a line too long to be a note is passed over to its end, and the notes after it are sent.
   clean("2 a line too long to be a note");
@@ -3372,14 +3466,11 @@ int main(int argc, char **argv) {
   }
   // ... but where the Notecard took none of them, whichever way it refused them, the pass sent none:
   // the next is due twice as long after (the notes it did not get to are no note that went),
-  for (int how = 0; how < 3; ++how) {
-    clean(how == 0 ? "12 more notes than one pass sends, none taken"
-                   : how == 1 ? "12 more notes than one pass sends, each answered with an error"
-                              : "12 more notes than one pass sends, no request made for any");
+  for (FakeNotecard::Refusal refusal : REFUSALS) {
+    clean("12 more notes than one pass sends, none taken");
     for (int i = 1; i <= 25; ++i) note(i);
     notecard.accept = 0;
-    notecard.refusal = how == 0 ? FakeNotecard::NO_ANSWER
-                                : how == 1 ? FakeNotecard::ERROR_ANSWER : FakeNotecard::NO_REQUEST;
+    notecard.refusal = refusal;
     later(NOTE_FLUSH_RETRY_MS);
     loopPass();
     CHECK(gRenames == 1 && notecard.sent.empty() && gNoteFlushRetryMs == 2 * NOTE_FLUSH_RETRY_MS);
@@ -3474,14 +3565,13 @@ int main(int argc, char **argv) {
   later(1);
   loopPass();
   CHECK(order() == "1 2" && files(NONE, NONE) && gNoteFlushRetryMs == 0);
-  // The Notecard refuses a note in its other ways as well (an answer that names an error, or no
-  // request for it): the next pass is due twice as long after, as for a note with no answer.
-  for (int how = 0; how < 2; ++how) {
-    clean(how == 0 ? "12 a note answered with an error, again and again"
-                   : "12 a note for which no request can be made, again and again");
+  // A note is refused in its other ways as well (an answer that names an error, or no memory for its
+  // request): the next pass is due twice as long after, as for a note with no answer.
+  for (FakeNotecard::Refusal refusal : REFUSALS) {
+    clean("12 a note refused again and again");
     note(1);
     notecard.accept = 0;
-    notecard.refusal = how == 0 ? FakeNotecard::ERROR_ANSWER : FakeNotecard::NO_REQUEST;
+    notecard.refusal = refusal;
     later(NOTE_FLUSH_RETRY_MS);
     loopPass();
     CHECK(gRenames == 1 && notecard.sent.empty() && gNoteFlushRetryMs == 2 * NOTE_FLUSH_RETRY_MS);

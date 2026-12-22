@@ -7,6 +7,7 @@ The code under test is in the client sketch, `TankAlarm-112025-Client-BluesOpta/
 - `bufferNoteForRetry()` adds a note to the buffer, and tells its caller whether it is there,
 - `flushBufferedNotes()` sends the buffered notes and rewrites the buffer with those that were not sent, reading the buffer line by line through `readNoteBufferLine()`, and `flushBufferedNotesAfterWait()` is what `loop()` makes of it at every pass (a flush once a wait, below, is over, or once the retry for the notes that wait is due),
 - `scheduleNoteFlushRetry()`, `noteFlushRetrySoon()` and `noteFlushNotMade()` set when that retry is due,
+- `fillNoteRequest()` puts a note's file, its `sync` flag and its text into the request that goes to the Notecard, and gives no request where one of them does not go in; `noteTextBroken()` then tells a note that never will be one from a note for which there was no memory,
 - `pruneNoteBufferIfNeeded()` drops the oldest notes of a buffer that has grown past `NOTE_BUFFER_MAX_BYTES`,
 - `recoverOrphanedTmpFiles()` is what a start does for the buffer, and for the client's configuration, firmware marker and solar state, which are written through a `.tmp` as well.
 
@@ -14,11 +15,12 @@ The code under test is in the client sketch, `TankAlarm-112025-Client-BluesOpta/
 
 ## What it checks
 
-A flush or a prune rewrites the buffer through `/cfg/pending_notes.tmp`, which takes the buffer's place in one rename. The suite runs the functions against real files in a folder on the PC and makes each file call fail in the ways LittleFS on the Opta fails: an open, a read of the buffer partway (also one that hands on a part of a line, and a seek that leaves a read error behind, as the Opta's C library does), a write or the close of the rewrite (what the flash then holds of the rewrite is what it held before; a write fails for lack of room or with an I/O error, every time or once), a write of a note's append (the flash can hold the first part of its line, or nothing of it), the close of a note's append (the note is on the flash, and the next file call is shown the buffer as it was before the note: LittleFS's view of the folder one change earlier), a rename (also one that moves the file and then reports a failure), a removal, and a `stat()` that cannot tell whether a file is there. The Notecard is a fake that takes so many notes and then refuses (or refuses every note to one file), and `millis()` is the test's to set.
+A flush or a prune rewrites the buffer through `/cfg/pending_notes.tmp`, which takes the buffer's place in one rename. The suite runs the functions against real files in a folder on the PC and makes each file call fail in the ways LittleFS on the Opta fails: an open, a read of the buffer partway (also one that hands on a part of a line, and a seek that leaves a read error behind, as the Opta's C library does), a write or the close of the rewrite (what the flash then holds of the rewrite is what it held before; a write fails for lack of room or with an I/O error, every time or once), a write of a note's append (the flash can hold the first part of its line, or nothing of it), the close of a note's append (the note is on the flash, and the next file call is shown the buffer as it was before the note: LittleFS's view of the folder one change earlier), a rename (also one that moves the file and then reports a failure), a removal, and a `stat()` that cannot tell whether a file is there. The Notecard is a fake that takes so many notes and then refuses (or refuses every note to one file, or has no memory for a request, its file, its `sync` flag, its text or the place of it), and `millis()` is the test's to set.
 
 It checks that:
 
 - notes are sent in the order they were queued, each to its file and with its `sync` flag, and a flush that sends a part keeps the rest;
+- a note for whose request there is no memory stays in the buffer, as one that the Notecard refuses does, and no request goes out that lacks its file, its `sync` flag or its text. Only a line whose text is known to be broken is dropped (one that a failed write cut short, one that is no JSON), also while the Notecard takes no note;
 - who buffers a note is told that it is there only where it is. One whose write or close failed counts as lost, though it can be there: an alarm that is told once then goes out twice, and not never;
 - a note that was not written whole takes no other note with it: the next one begins on a line of its own, and so does the first one after a start, a flush or a prune, where it is not known how the buffer ends. A flush passes over the empty line that this can leave;
 - a buffer that is left only in its `.tmp` is put back in place and sent, and while that cannot be done no new buffer is started beside it and nothing is written over it;
@@ -42,9 +44,9 @@ Besides these cases, the test watches every file call for what the firmware must
 ## Running it
 
 ```bash
-make -C tests/host/note_buffer test
+make -C tests/host/note_buffer test ARDUINOJSON_DIR=/tmp/ArduinoJson/src
 ```
 
-The suite builds the test twice and runs both builds: with AddressSanitizer and UndefinedBehaviorSanitizer at `-O1`, and plain at `-O2`. It needs g++ or clang++ and python3, and no ArduinoJson. Each build ends with a line like `note_buffer: all 601 checks passed` (the number grows with the suite); a check that fails is printed with its line in `note_buffer_test.cpp`.
+The suite builds the test twice and runs both builds: with AddressSanitizer and UndefinedBehaviorSanitizer at `-O1`, and plain at `-O2`. It needs g++ or clang++, python3 and ArduinoJson v7.4.3 (`noteTextBroken()` reads a note's text with it; [the suites' guide](../README.md) says where to get it). Each build ends with a line like `note_buffer: all 601 checks passed` (the number grows with the suite); a check that fails is printed with its line in `note_buffer_test.cpp`.
 
 These are runs on a PC, with the file system's failures made by the test. They show what the code does with each answer a file call can give; they do not show which of those answers an Opta gives in the field.
