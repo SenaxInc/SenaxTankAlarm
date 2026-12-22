@@ -72,7 +72,7 @@ The files go to a folder of their own per Server, named after its device UID wit
 ├── email_format.json          Daily email: subject and company line
 ├── client_config_cache.txt    All Client configurations in one file
 ├── clients_manifest.txt       List of the Clients
-├── clients/                   The same configurations, one file each
+├── clients/                   The same configurations, one file each (dev_<UID>.json)
 ├── calibration_log.txt        Calibration readings
 ├── calibration_data.txt       The lines worked out from them
 ├── sensor_registry.json       Last state of every sensor
@@ -83,7 +83,7 @@ The files go to a folder of their own per Server, named after its device UID wit
 
 Each backup replaces the one before. For older states, let the FTP server (or the NAS) keep versions or snapshots of the folder.
 
-**Not in the backup:** the readings behind the charts, the daily summaries of the last four months, the day records of the solar panels, and the list of archived Clients. Finished months are stored apart, as one summary per sensor, under `<Path>/history/`, and the records of a removed Client under `<Path>/<UID>/archived_clients/`. See [History](../../TankAlarm-112025-Server-BluesOpta/HISTORICAL_DATA_ARCHITECTURE.md).
+**Not in the backup:** the readings behind the charts, the daily summaries of the last four months, the day records of the solar panels, and the list of archived Clients. Finished months are stored apart, as one summary per sensor, under `<Path>/history/`, and the records of a removed Client under `archived_clients/` in the folder above (firmware up to v2.3.1: in a second folder, which has the UID with its `:`). See [History](../../TankAlarm-112025-Server-BluesOpta/HISTORICAL_DATA_ARCHITECTURE.md).
 
 A file of more than 24 KB is left out, and only the serial log says so. That can happen to `client_config_cache.txt` with many Clients (each of them is then still in `clients/`), and to `calibration_log.txt` after several hundred readings.
 
@@ -113,7 +113,7 @@ Use this after a wrong change or a damaged flash.
 1. Log in. If the settings are gone, the Server asks for a new PIN: enter the old one again.
 2. If necessary enter the FTP settings again (section 2) and press **Save FTP Settings**. **Untick Auto-backup on save first**, so that the empty state does not overwrite the backup.
 3. Press **Restore Now** and read the message. It names files that did not come.
-4. **Restart the Server right away** (take the power off for a moment). Firmware up to v2.3.1 reads the state of the sensors, the list of Clients and the history settings only at a start, and without a restart it writes its old ones over the restored files within minutes.
+4. With firmware up to v2.3.1, **restart the Server right away** (take the power off for a moment). It reads the contacts, the state of the sensors, the list of Clients and the history settings again only at a start, and without a restart it writes its old ones over the restored files. Later firmware takes them up at once. It keeps what is newer than the backup: the readings since, and the people who have opted out since. Only [a fixed address for the Server](ADVANCED_CONFIGURATION_GUIDE.md#a-fixed-address-for-the-server) waits for the next start.
 5. Check **Server Settings**, **Contacts** and one Client's configuration. If the dashboard shows the pause sign, press **Unpause**.
 
 **Restore on boot** does this at every start. Leave it off in normal use: with it on, every power cut takes the settings back to the last backup.
@@ -200,7 +200,7 @@ A backup that was never restored is a hope. Twice a year:
 
 | Problem | What to check |
 |---------|---------------|
-| "N files uploaded, M failed" | The message names the files. On an FTP server under **Windows** the files in `clients/` fail with firmware up to v2.3.1, because their names contain a `:`. The same settings are in `client_config_cache.txt`, so a restore still works as long as that file is in the folder |
+| "N files uploaded, M failed" | The message names the files. On an FTP server under **Windows** the files in `clients/` fail with firmware up to v2.3.1, because their names contain a `:` (later firmware writes a `_`). The same settings are in `client_config_cache.txt`, so a restore still works as long as that file is in the folder |
 | "No files restored" | The folder for this Server's UID is empty or missing (section 6B), or the **Path** differs from the one used for the backup |
 | "FTP disabled" | Tick **Enable FTP** and save |
 | Test Connection: "Failed to fetch" | **Auto-backup on save** is on (section 2) |

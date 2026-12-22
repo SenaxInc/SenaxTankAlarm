@@ -289,12 +289,11 @@ async function testAdminEmails() {
   await tick('c3', false);
   checkEq('settings: nobody is a list too', posts()[2].options.body, '{"adminEmailRecipients":[]}');
 
-  // The other lists of this page are saved without this one.
+  // The other list of this page is saved without this one.
   await tick('c6', true);
   page.ev('saveContactsData')();
   await settle();
-  checkEq('settings: the other lists', Object.keys(JSON.parse(posts()[4].options.body)).sort().join(),
-          'contacts,dailyReportRecipients,serverSmsRecipients');
+  checkEq('settings: the other list', posts()[4].options.body, '{"serverSmsRecipients":["c2"]}');
 
   // A save that the server refuses, or that does not reach it: the ticks are as they were.
   post = () => reply(503, { error: 'The contacts could not be read' });

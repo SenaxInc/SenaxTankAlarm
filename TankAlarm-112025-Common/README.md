@@ -41,7 +41,7 @@ Include the main header in your sketch:
 #include <TankAlarm_Common.h>
 ```
 
-It brings in every header below except `TankAlarm_PanelDay.h` and `TankAlarm_MCUbootConfig.h`.
+It brings in every header below except `TankAlarm_WebAnswer.h`, `TankAlarm_PanelDay.h` and `TankAlarm_MCUbootConfig.h`.
 
 ## Components
 
@@ -81,6 +81,12 @@ read whole is never written over:
 
 Host tests: `tests/host/stored_file`.
 
+### TankAlarm_WebAnswer.h
+For the web pages of the server and the viewer (each includes it itself):
+- `TankAlarmWebAnswer` - Sends an answer's text in blocks, a page straight out of flash or a JSON document. It stops at a block that the browser does not take in four tries (6 s on the Opta, `TANKALARM_WEB_ANSWER_TRIES`), and after 20 s (`TANKALARM_WEB_ANSWER_MAX_MS`): a browser that goes silent must not hold `loop()` until the watchdog restarts the device
+
+Host tests: `tests/host/web_answer`.
+
 ### TankAlarm_Utils.h
 Utility functions:
 - `strlcpy()` - Safe string copy (for platforms without it)
@@ -100,14 +106,13 @@ The I2C bus, which the Notecard and the A0602 expansion share:
 - `tankalarm_scanI2CBus()` - Looks for the expected devices at the start
 - `tankalarm_configureDacLoopPowered()`, `tankalarm_configureCurrentAdcChannel()`, `tankalarm_readLoopPoweredCurrentAdcFramed()`, `tankalarm_readCurrentAdcFramed()` - Set an A0602 channel up for a 4-20mA sensor and read it, with the frames and checksums of the expansion's own protocol
 - `tankalarm_setPwm()`, `tankalarm_rampUpPwm()`, `tankalarm_rampDownPwm()` - The A0602's PWM outputs, which can switch a sensor's supply
-- `tankalarm_readCurrentLoopMilliamps()` - The old way to read a channel. A standard A0602 answers it with a value that does not change: do not use it in new code
 
 A sketch that uses these functions defines the two counters `gCurrentLoopI2cErrors` and `gI2cBusRecoveryCount`.
 
 ### TankAlarm_DFU.h
 Firmware updates that arrive through the Notecard:
 - `tankalarm_enableIapDfu()`, `tankalarm_checkDfuStatus()` - Let the Notecard download a firmware from Notehub, and ask whether one is ready
-- `tankalarm_performMcubootUpdate()` - Copies it from the Notecard into the update slot, for the MCUboot bootloader to install at the next start
+- `tankalarm_performMcubootUpdate()` - Copies it from the Notecard into the update slot, reads the copy back, and restarts, for the MCUboot bootloader to install it
 - `tankalarm_markFirmwareHealthy()` - Confirms the new firmware. Without it the bootloader goes back to the old one at the next start
 - `tankalarm_resolvePendingOta()`, `tankalarm_isVersionBlacklisted()`, `tankalarm_peekOtaReport()` - Remember what became of an update
 

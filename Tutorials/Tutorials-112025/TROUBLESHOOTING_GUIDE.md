@@ -115,15 +115,20 @@ The Client goes on measuring meanwhile. It keeps its messages and sends them lat
 
 ## 6. Readings Are Wrong
 
-For a 4-20mA sensor look at the **mA** on its card first. It tells the sensor from the settings.
+For a 4-20mA sensor look at its card first: at the **mA**, or at the word beside **FAULT**. That tells the sensor from the settings.
 
-| mA | Meaning |
+| On the card | Meaning |
 |---|---|
-| 0, or **FAULT** | Below 3.6mA the loop is open: a wire, the polarity, or the loop has no power |
-| 4.0 | Empty tank or no pressure (for an ultrasonic sensor: the shortest distance, so a full tank) |
-| Between 4 and 20 | The sensor works. If the level is wrong, it is the settings |
-| Stuck near a value below 20 while the tank fills | Too little voltage for the sensor: use [loop power B or C](WIRING_DIAGRAM.md#3-4-20ma-sensors-on-the-a0602) |
-| Above 21 | Reported as a fault: a short circuit, or a pressure over the sensor's range |
+| **FAULT** `under_range` | Below 3.6mA the loop is open: a wire, the polarity, or the loop has no power |
+| **FAULT** `over_range` | Above 21mA: a short circuit, or a pressure over the sensor's range |
+| **FAULT** `read_fail`, `config_nack`, `pwm_nack` | The A0602 does not answer, or not in full: its supply, then the side connector |
+| **FAULT** `bad_range` | The **Sensor Range** ends at or below its start, or range and mount height give no level |
+| **FAULT** `stuck` | The level stands still: see **"Sensor stuck"** below |
+| 4.0 mA | Empty tank or no pressure (for an ultrasonic sensor: the shortest distance, so a full tank) |
+| Between 4 and 20 mA | The sensor works. If the level is wrong, it is the settings |
+| Stuck near a value below 20 mA while the tank fills | Too little voltage for the sensor: use [loop power B or C](WIRING_DIAGRAM.md#3-4-20ma-sensors-on-the-a0602) |
+
+A Client up to v2.3.1 with several of these sensors names the reason of the one that it read last: `ok`, or another sensor's fault. It has no word for `bad_range` and `stuck` and says `ok` for them.
 
 **No reading from any sensor of the A0602:** its supply, then the side connector. On the serial port: `A0602: managed bootstrap FAILED`. The yellow lights of the module do not show whether a sensor is connected: with loop power A or B the Client switches a channel's light on while it measures it.
 
@@ -155,12 +160,13 @@ For a 4-20mA sensor look at the **mA** on its card first. It tells the sensor fr
      - The reminders for this alarm are snoozed.
      - The limit is reached: two texts per sensor and hour, five minutes apart.
      - It was a sensor fault. Faults show on the dashboard only.
+     - Firmware up to v2.3.1: the Server read the alarm before its Notecard had the time, as can happen after a long power failure. Such an alarm got no message and no reminder.
    - *Yes:* it left the Server. Go on.
 3. **Notehub, Events:** open the `sms.qo` or `email.qo` and read its route log. Route #4 brings texts to Twilio, route #5 emails to SendGrid or your Google script. The Twilio console shows whether the text was delivered.
 
 **Test it without an alarm:** **Send Test SMS** and **Send Test Email** on the Server Settings page.
 
-**The daily email is missing:** its time and recipients are on the **Contacts** page. The Server must have been running and online at that time.
+**The daily email is missing:** its time and recipients are on the **Contacts** page. The Server must have been running and online at that time. **Firmware up to v2.3.1 sends none at all when the Server started before its Notecard had the time**, as at its first start and after a long power failure: restart the Server once it is online, or save another time on the Contacts page.
 
 ---
 
@@ -202,7 +208,7 @@ A configuration can hold 8 sensors and about 4,000 characters.
    Local IP Address: 192.168.1.42
    ```
 
-   With DHCP the address can change after a power cut. Reserve it in the router, or set [a fixed one](ADVANCED_CONFIGURATION_GUIDE.md#a-fixed-address-for-the-server). If the router gives none, the Server takes 192.168.1.200.
+   With DHCP the address can change after a power cut. Reserve it in the router, or set [a fixed one](ADVANCED_CONFIGURATION_GUIDE.md#a-fixed-address-for-the-server). If the router gives none, the Server cannot be reached until it does.
 4. Look at the lights at the Ethernet socket. None: cable, or the port at the switch. The Opta gets no power through this cable (no PoE).
 5. Wait. After a USB flash the network can need ten minutes. During an FTP backup no page answers.
 
@@ -245,7 +251,7 @@ The Client's most common messages are in the [Client Installation Guide](CLIENT_
 | `Saved server configuration could not be read: running on defaults, which are not saved` | The settings are still there: press RESET. **Do not save any settings before that,** as this would replace them |
 | `WARNING: Sensor capacity full` | More than 64 sensors: the oldest record made room for a new one |
 | `WARNING: Client metadata full`, `WARNING: Config cache full` | More than 20 Clients: see [Limits of one Server](FLEET_SETUP_GUIDE.md#2-limits-of-one-server) |
-| `GitHub check failed: ...` | Harmless. The check for new releases does not work in v2.3.1. Look at the [releases page](https://github.com/SenaxInc/SenaxTankAlarm/releases) |
+| `GitHub check failed: ...` | Harmless. The check for new releases on GitHub does not work yet. Look at the [releases page](https://github.com/SenaxInc/SenaxTankAlarm/releases) |
 | `NWS: ...` | Harmless. The weather service for the temperature compensation of calibrations did not answer |
 
 Unreadable characters: the Serial Monitor is not set to 115200 baud. No output at all: another port, or a USB cable without data lines.

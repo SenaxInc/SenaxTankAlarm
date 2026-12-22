@@ -83,7 +83,7 @@ Telemetry, alarms and the entries of the daily report describe a sensor in the s
 | `mu` | The unit of its level or value |
 | `st` | How it is connected: `currentLoop`, `analog`, `digital`, `pulse` |
 | `ma` | A good reading of a 4-20 mA sensor, in mA. **There is no level beside it**: the Server works it out from the sensor's range in the configuration. |
-| `fault`, `ma_raw` | Instead of `ma`, when the reading failed: a short reason, and what the input gave. Do not use `ma_raw` as a reading. |
+| `fault`, `ma_raw` | Instead of `ma`, when the reading failed: a short reason ([the list](TROUBLESHOOTING_GUIDE.md#6-readings-are-wrong)), and what the input gave. Do not use `ma_raw` as a reading. |
 | `vt`, `fl`, `rm` | The reading of an analog sensor in V, of a digital one (1 or 0), of a pulse sensor in its unit |
 | `lvl`, `cap` | The value and its full scale, for all but 4-20 mA sensors |
 | `pg`, `vsup`, `clip`, `lv` | About the loop supply of a 4-20 mA sensor: it switched on (1), its voltage, the reading is as high as the supply allows (1), the supply is too low for a full reading (1) |
@@ -229,11 +229,11 @@ The Server writes every command into one file, `command.qo`. Two fields in the b
 
 | File | From | Content |
 |------|------|---------|
-| `viewer_summary.qo` | Server, at 0, 6, 12 and 18 h UTC and when a Viewer asks (once a minute at most) | `sn`, `si` (name and UID of the Server), `ge` (the time), `rs`, `bh` (interval and first hour), `net` (the Viewer's network settings, if set on the Server), `vc` (the contacts that Viewers added), `sensors` |
+| `viewer_summary.qo` | Server, at 0, 6, 12 and 18 h UTC and when a Viewer asks (once a minute at most); after v2.3.1 also when somebody changes the Viewers' contacts on the Server, and once more every half hour while it could not be sent | `sn`, `si` (name and UID of the Server), `ge` (the time), `rs`, `bh` (interval and first hour), `net` (the Viewer's network settings, if set on the Server), `vc` (the contacts that Viewers added; after v2.3.1 also when there are none, and `vcu` in its place while the Server cannot read them), `sensors` |
 | `viewer_contacts.qo` | Viewer, when somebody saves its **Contacts** page | `vi` (UID of the Viewer), `t`, `contacts`: always the whole list, each with `id`, `name`, `phone`, `email` |
 | `viewer_request.qo` | Viewer, **Request Update** | `vi`, `t` |
 
-An entry of `sensors` has `c`, `s`, `n`, `k`, `un`, `ot`, `st`, `mu`, `ct` (contents), `l` (the level), `ma` or `vt`, `flt` (a fault), `d` (change over 24 hours), `a` and `at` (alarm and its kind), `sz` (reminders off until), `u` (time of the reading) and `v` (the Client's supply voltage).
+An entry of `sensors` has `c`, `s`, `n`, `k`, `un`, `ot`, `st`, `mu`, `ct` (contents), `l` (the level), `ma` or `vt`, `flt` (a fault), `d` (change over 24 hours), `a` and `at` (alarm and its kind), `sz` (reminders off until), `u` (when the last note about it came) and `v` (the Client's supply voltage).
 
 The summary goes over the route **ServerToViewerRelay**, the Viewer's two files over **ClientToServerRelay**.
 
@@ -270,7 +270,7 @@ So a restart in the middle loses nothing; the note is worked on again after the 
 | Server | Every 5 seconds, at most 10 notes of a file each time |
 | Client on mains power | Every 10 minutes |
 | Client on solar | Every hour, and not at all in the lowest power state. Up to v2.3.1 only every 4 hours in `ECO` and every 12 in `LOW_POWER`. |
-| Viewer | Every minute. Up to v2.3.1 only at 0, 6, 12 and 18 h UTC, which is the moment the Server sends its summary, so the Viewer shows the one before it; and every 30 seconds for 5 minutes after **Request Update**. |
+| Viewer | Every 30 seconds. Up to v2.3.1 only at 0, 6, 12 and 18 h UTC, which is the moment the Server sends its summary, so the Viewer shows the one before it; and every 30 seconds for 5 minutes after **Request Update**. |
 
 A Client takes one configuration and one relay command at each look.
 

@@ -650,10 +650,12 @@ static void testServiceWindow() {
 }
 
 // The hub settings (the start, a config update, a Notecard that answers again) give the Notecard
-// the state's intervals at once, with the product and the fleet, and the client keeps them: the
-// step sends nothing after. An error answer, none, or one that was lost after the Notecard took
-// the request leaves them not known, and the step gives the state's intervals a hold later. On the
-// grid: continuous mode, and nothing kept.
+// the state's intervals at once, with the product, and the client keeps them: the step sends
+// nothing after. The fleet is not among them (hub.set takes none: it is set in Notehub), nor is a
+// product that the client does not know, so that the Notecard keeps the one it has. An error
+// answer, none, or one that was lost after the Notecard took the request leaves them not known,
+// and the step gives the state's intervals a hold later. On the grid: continuous mode, and nothing
+// kept.
 static void testHubSettingsKeepTheIntervals() {
   reset("hub settings keep the intervals");
   gPowerState = POWER_STATE_ECO;
@@ -662,7 +664,7 @@ static void testHubSettingsKeepTheIntervals() {
   CHECK_EQ(gRequests.size(), 4);
   if (gRequests.size() == 4) {
     CHECK_TEXT(gRequests[0].name, "hub.set");
-    CHECK_TEXT(gRequests[0].fields, std::string("product=com.example.tank;fleet=fleet:west;") + ECO_SET);
+    CHECK_TEXT(gRequests[0].fields, std::string("product=com.example.tank;") + ECO_SET);
     CHECK_TEXT(gRequests[1].name, "card.location.mode");
     CHECK_TEXT(gRequests[2].name, "card.motion.sync");
     CHECK_TEXT(gRequests[3].name, "card.voltage");
@@ -671,6 +673,16 @@ static void testHubSettingsKeepTheIntervals() {
   step();
   passes(2 * HOLD);
   CHECK_EQ(gRequests.size(), 4);
+
+  reset("hub settings without a product");
+  gPowerState = POWER_STATE_ECO;
+  gConfig.productUid[0] = '\0';
+  configureNotecardHubMode(true);
+  CHECK_EQ(gRequests.size(), 4);
+  if (gRequests.size() == 4) {
+    CHECK_TEXT(gRequests[0].fields, ECO_SET);
+  }
+  checkKept(240, 720);
 
   // The hub settings in LOW_POWER, with the Notecard and the client at NORMAL's intervals before:
   // answered with an error, not answered, or taken by the Notecard with its answer lost.

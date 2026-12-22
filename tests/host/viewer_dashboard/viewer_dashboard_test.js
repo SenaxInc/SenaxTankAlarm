@@ -73,7 +73,7 @@ const sensors = [
   // Site A: one client with a float in alarm (reminders snoozed), a gas sensor and a tank.
   { c: 'dev:A1', s: 'Site A', n: 'High Float', k: 3, ot: 'tank', st: 'digital', l: 1, mu: 'inches', d: 1, a: true, at: 'triggered', sz: NOW - 600, u: NOW - 300, v: 12.6 },
   { c: 'dev:A1', s: 'Site A', n: 'Line Pressure', k: 2, ot: 'gas', l: 41.25, mu: 'psi', a: false, at: 'clear', u: NOW - 300, v: 12.6 },
-  { c: 'dev:A1', s: 'Site A', n: 'Main <Tank>', un: 7, k: 1, ot: 'tank', st: 'currentLoop', l: 50.5, ma: 11.234, ct: 'Diesel', d: -2.04, a: false, at: 'clear', u: NOW - 300, v: 12.6 },
+  { c: 'dev:A1', s: 'Site A', n: 'Main <Tank>', un: 7, k: 1, ot: 'tank', mu: 'inches', st: 'currentLoop', l: 50.5, ma: 11.234, ct: 'Diesel', d: -2.04, a: false, at: 'clear', u: NOW - 300, v: 12.6 },
   // Site B: a client that has not reported for three days, with a faulted sensor and no label.
   { c: 'dev:B1', s: 'Site B', n: '', k: 1, ot: 'tank', l: 0, mu: 'inches', flt: 'open', a: false, at: 'clear', u: NOW - 3 * 86400 },
 ];
@@ -147,7 +147,7 @@ vm.runInContext(scripts[scripts.length - 1], ctx);
   const [float, tank, gas] = cardsA;
   check('label escaped and Display Number shown', tank.includes('Main &lt;Tank&gt; #7'), tank);
   check('contents shown', tank.includes('<div class="dc-contents">Diesel</div>'), tank);
-  check('tank with no unit in feet and inches, like the server', tank.includes('<div class="dc-value">4\' 2.5" <small></small></div>'), tank);
+  check('a tank in feet and inches, like the server', tank.includes('<div class="dc-value">4\' 2.5" <small></small></div>'), tank);
   check('mA shown', tank.includes('11.23 mA'), tank);
   check('24 h change', tank.includes('<span class="dc-change neg">-2.0 in/24h</span>'), tank);
   check('VIN shown', tank.includes('VIN: 12.60V'), tank);

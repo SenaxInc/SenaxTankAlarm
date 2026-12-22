@@ -101,12 +101,12 @@ Each test is built twice, with ASan and UBSan at `-O1` and plain at `-O2`, and a
 
 | A day of saves | Folder changes of /fs a day | Years to 100,000 erases on each of its two blocks |
 |---|---|---|
-| master, quiet | 160 | 3.4 |
-| this change, quiet | 20 | 27.4 |
-| master, busy | 3,010 | 0.2 |
-| this change, busy | 42 | 13.0 |
+| up to v2.2.16, quiet | 160 | 3.4 |
+| since v2.3.0, quiet | 20 | 27.4 |
+| up to v2.2.16, busy | 3,010 | 0.2 |
+| since v2.3.0, busy | 42 | 13.0 |
 
-One FTPS backup of 11 files saved the marker file 405 times on master (1,013 erases on each of the two blocks) and saves it 29 times now (17 erases).
+One FTPS backup of 11 files saved the marker file 405 times up to v2.2.16 (1,013 erases on each of the two blocks) and saves it 29 times since v2.3.0 (17 erases).
 
 ## What is not tested here
 

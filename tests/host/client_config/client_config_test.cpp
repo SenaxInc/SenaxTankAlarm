@@ -10,6 +10,10 @@
 // defaults, as a site sets it up and with every text and number at its longest, is saved
 // whole, loaded by a start, and the same after it.
 //
+// And a monitor's entry in a configuration from the server: resetMonitorForUpdate() and
+// parseMonitorFromJson() together. The configuration page leaves a key out when its setting is
+// switched off, and a setting left out must not stay in force.
+//
 // The code under test is not copied into this file. lift_config_code.py lifts it out of the
 // sketch when the suite is built, and the writer is TankAlarm_Platform.h's own. A folder of
 // this PC stands for the client's /cfg.
@@ -486,6 +490,7 @@ static void longestConfig(ClientConfig &cfg, uint8_t monitors) {
     mon.calVersion = 4294967295u;
     mon.analogVoltageMin = longest;
     mon.analogVoltageMax = longest;
+    FULL(mon.measurementUnit);
     mon.stuckDetectionEnabled = false;
     mon.trackUnloads = false;
     mon.unloadEmptyHeight = positive;
@@ -842,6 +847,158 @@ static void withoutAFileSystemNothingIsSavedOrLoaded() {
   CHECK(loaded->monitorCount == 3);
 }
 
+// ---------------------------------------------------------------------------------------------
+// A monitor's entry in a configuration from the server
+// ---------------------------------------------------------------------------------------------
+// Takes an entry over as applyConfigUpdate() does. `added`: the client had no monitor there.
+static void takeEntry(MonitorConfig &mon, uint8_t index, bool added, const char *entry) {
+  JsonDocument doc;
+  const DeserializationError error = deserializeJson(doc, entry);
+  CHECK(!error);
+  resetMonitorForUpdate(mon, index, added);
+  parseMonitorFromJson(mon, doc.as<JsonObjectConst>(), index);
+}
+
+// What the page sends for a 4-20 mA tank with only a low limit ticked: the high limit, the relay
+// and the contents that the client had before are left out, and are off after it.
+static void aSettingLeftOutIsSwitchedOff() {
+  std::unique_ptr<ClientConfig> cfg(new ClientConfig);
+  siteConfig(*cfg, 2);
+  MonitorConfig &mon = cfg->monitors[1];
+  mon.relayMaxOnSeconds = 3600;
+  mon.pulseSampleDurationMs = 12345;
+  mon.expectedPulseRate = 900.0f;
+  mon.hallEffectType = HALL_EFFECT_BIPOLAR;
+  mon.hallEffectDetection = HALL_DETECT_TIME_BASED;
+  mon.pulseAccumulatedMode = true;
+  mon.unloadEmptyHeight = 4.5f;
+  mon.unloadDropThreshold = 30.0f;
+  mon.unloadAlarmEmail = false;
+  takeEntry(mon, 1, false,
+            "{\"id\":\"B\",\"monitorType\":\"tank\",\"name\":\"South Tank\",\"number\":2,\"sensor\":\"currentLoop\","
+            "\"loopChannel\":3,\"hysteresis\":2,\"daily\":true,\"upload\":true,\"reportThreshold\":0,"
+            "\"stuckDetection\":false,\"currentLoopType\":\"pressure\",\"sensorMountHeight\":2.5,"
+            "\"sensorRangeMin\":0,\"sensorRangeMax\":10,\"sensorRangeUnit\":\"PSI\",\"fluidType\":\"water\","
+            "\"lowAlarm\":12,\"alarmsEnabled\":true,\"alarmSms\":false}");
+  // Taken over.
+  CHECK(strcmp(mon.name, "South Tank") == 0);
+  CHECK(mon.sensorIndex == 2);
+  CHECK(mon.currentLoopChannel == 3);
+  CHECK(mon.lowAlarmThreshold == 12.0f);
+  CHECK(mon.alarmsEnabled);
+  CHECK(!mon.enableAlarmSms);
+  CHECK(!mon.stuckDetectionEnabled);
+  CHECK(mon.sensorMountHeight == 2.5f);
+  CHECK(mon.sensorRangeMax == 10.0f);
+  CHECK(mon.fluidType == FLUID_WATER);
+  // Left out, so off: a limit is then one that no reading reaches.
+  CHECK(mon.highAlarmThreshold == 1e9f);
+  CHECK(mon.contents[0] == '\0');
+  CHECK(mon.userNumber == 0);
+  CHECK(mon.relayTargetClient[0] == '\0');
+  CHECK(mon.relayMask == 0);
+  CHECK(mon.relayMode == RELAY_MODE_MOMENTARY);
+  CHECK(mon.relayMomentarySeconds[0] == 0 && mon.relayMomentarySeconds[1] == 0);
+  CHECK(mon.relayMaxOnSeconds == 0);
+  CHECK(!mon.hasLearnedCalibration);
+  // Settings that no page offers stay: the entry says nothing about them.
+  CHECK(mon.pulseSampleDurationMs == 12345);
+  CHECK(mon.expectedPulseRate == 900.0f);
+  CHECK(mon.hallEffectType == HALL_EFFECT_BIPOLAR);
+  CHECK(mon.hallEffectDetection == HALL_DETECT_TIME_BASED);
+  CHECK(mon.pulseAccumulatedMode);
+  CHECK(mon.trackUnloads);
+  CHECK(mon.unloadEmptyHeight == 4.5f);
+  CHECK(mon.unloadDropThreshold == 30.0f);
+  CHECK(mon.unloadDropPercent == 60.0f);
+  CHECK(mon.unloadAlarmSms);
+  CHECK(!mon.unloadAlarmEmail);
+  // The monitor beside it is as it was.
+  CHECK(cfg->monitors[0].highAlarmThreshold == 110.5f);
+  CHECK(cfg->monitors[0].relayMask == 0x03);
+
+  // And an entry that names them changes them.
+  takeEntry(mon, 1, false, "{\"sensor\":\"currentLoop\",\"trackUnloads\":false,\"unloadDropPercent\":40}");
+  CHECK(!mon.trackUnloads);
+  CHECK(mon.unloadDropPercent == 40.0f);
+}
+
+// A monitor the client did not have starts from the defaults, whatever its place held: the
+// place keeps the settings of a monitor that was taken out before.
+static void aNewMonitorStartsFromTheDefaults() {
+  std::unique_ptr<ClientConfig> fresh(new ClientConfig);
+  std::unique_ptr<ClientConfig> used(new ClientConfig);
+  std::unique_ptr<ClientConfig> zeroed(new ClientConfig);
+  const char *const entry = "{\"name\":\"North Tank\",\"sensor\":\"currentLoop\",\"loopChannel\":1}";
+  defaultsConfig(*fresh, 3);
+  siteConfig(*used, 3);
+  defaultsConfig(*zeroed, 3);
+  memset((void *)&zeroed->monitors[2], 0, sizeof(MonitorConfig));
+  takeEntry(used->monitors[2], 2, true, entry);
+  takeEntry(zeroed->monitors[2], 2, true, entry);
+  for (const ClientConfig *cfg : {used.get(), zeroed.get()}) {
+    const MonitorConfig &mon = cfg->monitors[2];
+    CHECK(strcmp(mon.name, "North Tank") == 0);
+    CHECK(mon.id == 'C');
+    CHECK(mon.sensorIndex == 3);
+    CHECK(!mon.alarmsEnabled);
+    CHECK(mon.highAlarmThreshold == 1e9f);
+    CHECK(mon.lowAlarmThreshold == -1e9f);
+    CHECK(!mon.trackUnloads);
+    CHECK(mon.unloadDropPercent == fresh->monitors[2].unloadDropPercent);
+    CHECK(mon.unloadEmptyHeight == fresh->monitors[2].unloadEmptyHeight);
+    CHECK(!mon.unloadAlarmSms && mon.unloadAlarmEmail);
+    CHECK(mon.pulseSampleDurationMs == fresh->monitors[2].pulseSampleDurationMs);
+    CHECK(mon.pulsesPerUnit == 1);
+    CHECK(mon.loopPowerEnabled && mon.loopPowerWarmup == 3000);
+    CHECK(mon.enableDailyReport && mon.enableServerUpload);
+  }
+}
+
+// The unit a monitor's figures carry. A level is in inches whatever unit the sensor's range is
+// given in, and names none; a pressure has its range's.
+static void aLevelCarriesNoUnitOfItsRange() {
+  const struct {
+    const char *entry;
+    const char *unit;
+  } entries[] = {
+      {"{\"monitorType\":\"tank\",\"sensor\":\"currentLoop\",\"sensorRangeUnit\":\"m\"}", ""},
+      {"{\"monitorType\":\"tank\",\"sensor\":\"currentLoop\",\"sensorRangeUnit\":\"bar\"}", ""},
+      {"{\"monitorType\":\"tank\",\"sensor\":\"currentLoop\",\"sensorRangeUnit\":\"PSI\"}", ""},
+      {"{\"monitorType\":\"tank\",\"sensor\":\"analog\",\"sensorRangeUnit\":\"kPa\"}", ""},
+      {"{\"monitorType\":\"gas\",\"sensor\":\"currentLoop\",\"sensorRangeUnit\":\"PSI\"}", "psi"},
+      {"{\"monitorType\":\"gas\",\"sensor\":\"currentLoop\",\"sensorRangeUnit\":\"bar\"}", "bar"},
+      {"{\"monitorType\":\"rpm\",\"sensor\":\"pulse\"}", "rpm"},
+      {"{\"monitorType\":\"flow\",\"sensor\":\"pulse\"}", "gpm"},
+      {"{\"monitorType\":\"gas\",\"sensor\":\"currentLoop\",\"measurementUnit\":\"oz/in2\"}", "oz/in2"},
+  };
+  for (const auto &entry : entries) {
+    std::unique_ptr<ClientConfig> cfg(new ClientConfig);
+    siteConfig(*cfg, 1);
+    TEXT(cfg->monitors[0].measurementUnit, "ft");  // whatever it had
+    takeEntry(cfg->monitors[0], 0, false, entry.entry);
+    CHECK_FOR(entry.entry, strcmp(cfg->monitors[0].measurementUnit, entry.unit) == 0);
+    // It is the same after the next start.
+    freshClient();
+    CHECK_FOR(entry.entry, saveConfigToFlash(*cfg));
+    std::unique_ptr<ClientConfig> loaded(new ClientConfig);
+    CHECK_FOR(entry.entry, loadConfig(*loaded));
+    CHECK_FOR(entry.entry, strcmp(loaded->monitors[0].measurementUnit, entry.unit) == 0);
+  }
+}
+
+// A relay's time goes up to 65535 s. A longer one is cut to that and not to 0, which stands for
+// the default of 30 minutes.
+static void aLongRelayTimeIsCutToTheLongest() {
+  std::unique_ptr<ClientConfig> cfg(new ClientConfig);
+  siteConfig(*cfg, 1);
+  takeEntry(cfg->monitors[0], 0, false, "{\"relayMomentaryDurations\":[600,65535,65536,86400]}");
+  CHECK(cfg->monitors[0].relayMomentarySeconds[0] == 600);
+  CHECK(cfg->monitors[0].relayMomentarySeconds[1] == 65535);
+  CHECK(cfg->monitors[0].relayMomentarySeconds[2] == 65535);
+  CHECK(cfg->monitors[0].relayMomentarySeconds[3] == 65535);
+}
+
 int main(int argc, char **argv) {
   if (argc != 2) {
     fprintf(stderr, "usage: %s <folder for the test's files>\n", argv[0]);
@@ -860,6 +1017,10 @@ int main(int argc, char **argv) {
   withoutMemoryForTheTextNothingIsWritten();
   aWriteThatFailsLeavesTheFile();
   withoutAFileSystemNothingIsSavedOrLoaded();
+  aSettingLeftOutIsSwitchedOff();
+  aNewMonitorStartsFromTheDefaults();
+  aLevelCarriesNoUnitOfItsRange();
+  aLongRelayTimeIsCutToTheLongest();
 
   remove(inFolder(kConfigFile).c_str());
   remove(inFolder(kConfigTmp).c_str());

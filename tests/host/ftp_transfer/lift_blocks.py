@@ -8,7 +8,8 @@ does not, so that the test builds the sketch's own text here too and no copy has
 step: a table of files that a copy would let fall behind without a word, and structs with code
 of their own.
 
-  --struct  "struct NAME {" to the brace that closes it, and its semicolon.
+  --struct  "struct NAME {" or "struct NAME : <bases> {" to the brace that closes it, and its
+            semicolon.
   --table   "static const <type> NAME[] = {" to the brace that closes it, and its semicolon.
 
 Each starts a line. They are written in the order they were named, as they stand in the sketch,
@@ -27,7 +28,7 @@ from lift_from_sketch import closing_brace, code_in_place  # noqa: E402
 
 TOOL = "lift_blocks.py"
 STARTS = {
-    "--struct": r"^struct[ \t]+%s[ \t]*\{",
+    "--struct": r"^struct[ \t]+%s[ \t]*(?::[^{};()]*)?\{",
     "--table": r"^static[ \t]+const[ \t]+[A-Za-z_][A-Za-z0-9_]*[ \t]+%s[ \t]*\[[ \t]*\][ \t]*=[ \t]*\{",
 }
 SEMICOLON = re.compile(r"[ \t]*;")

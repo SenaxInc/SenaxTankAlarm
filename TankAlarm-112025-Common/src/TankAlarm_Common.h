@@ -199,10 +199,10 @@ struct RelayRuntime {
 #endif
 
 // --- Command notefile: Server outbound (consolidated) ---
-// Server sends ALL commands (config, relay, serial_request, location_request)
-// via a single command.qo notefile. The body includes:
+// Server sends ALL commands via a single command.qo notefile. The body includes:
 //   "_target": "<client-device-uid>"  — which client to deliver to
 //   "_type":   "config"|"relay"|"serial_request"|"location_request"
+//              |"telemetry_request"|"sync_request"
 // The ServerToClientRelay route in Notehub reads _type and delivers to
 // the appropriate .qi notefile on the target client.
 #ifndef COMMAND_OUTBOX_FILE

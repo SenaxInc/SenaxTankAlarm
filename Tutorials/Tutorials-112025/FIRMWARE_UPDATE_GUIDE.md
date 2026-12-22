@@ -16,7 +16,7 @@ Every release is on the [releases page](https://github.com/SenaxInc/SenaxTankAla
 
 A Client must be prepared **once over USB** before it can take updates over the air: see the [Client MCUboot Provisioning Guide](CLIENT_MCUBOOT_PROVISIONING_GUIDE.md).
 
-> ⚠️ **The Server and the Viewer cannot install an update from Notehub or from GitHub.** Their released firmware is built without the MCUboot part. The Settings page still offers **Install Update** and update policies such as "Update from DFU automatically": in a released build they install nothing, and an update that was waiting in the device's Notecard is discarded. Only the policy "Alert for DFU update available" does something, which is to tell you that one is waiting. Update these two over USB.
+> ⚠️ **The Server and the Viewer cannot install an update from Notehub or from GitHub.** Their released firmware is built without the MCUboot part. Update these two over USB. The Server can tell you that a newer version waits for it in Notehub: **Server Settings → Update Policy → Alert for DFU update available**. (Up to v2.3.1 the settings page still offers **Install Update** and policies such as "Update from DFU automatically". They install nothing, and an update that was waiting in the device's Notecard is discarded.)
 
 > ⚠️ **Never apply a Server or Viewer file to a device in Notehub, and never apply a Client file to the Server.** Pick the device by hand each time.
 
@@ -103,6 +103,7 @@ The Client never installs a file only because Notehub offers it. It stops the up
 | The file is for another device type (Server, Viewer) | `firmware source ... does not match device role: Client` on serial |
 | The file is not a signed MCUboot image (for example the plain `.bin`) | `Invalid MCUboot magic` on serial |
 | The file arrived damaged | `CRC32 link integrity mismatch` on serial |
+| Its copy in the Client's flash is damaged | `/fs/update.bin does not hold what was downloaded` on serial |
 | The Client was never provisioned | `Failed to mount MBR2 FAT filesystem. Run Provisioning Sketch.` on serial |
 
 In all of these cases the Client goes on with the firmware it has.
@@ -227,6 +228,8 @@ The Client could not store the file and still runs its old firmware. Apply the u
 ### The Server Shows "OTA reverted"
 
 The new firmware did not start and the old one is back. The Client will not take that version again. Send a corrected build under a new, higher version number.
+
+A Client with firmware up to v2.3.1 shows the same when only its copy of the file was damaged, or when its power failed in the last seconds before the restart. Later firmware reads the copy back first: the Server then shows `stage-failed`, and the same version can be applied again. After a power cut before the restart the Client goes on with its old firmware and takes the same version again too.
 
 ### After a USB Flash the Client Only Shows Up as a DFU Device
 

@@ -1,8 +1,8 @@
 # Host tests for the time a config is sent with ("_ts") and for the server's handling of config
 # ACKs (S-T03): pollForConfigUpdates() and sendConfigAck() in the client sketch;
 # nextConfigDispatchEpoch(), dispatchClientConfig(), sendConfigViaNotecard(),
-# dispatchPendingConfigs(), handleConfigAck() and addEpochSeconds() in the server sketch. See
-# README.md.
+# dispatchPendingConfigs(), handleConfigAck(), clientConfigAnswered() and addEpochSeconds() in the
+# server sketch. See README.md.
 #
 #   make -C tests/host/config_time test ARDUINOJSON_DIR=/path/to/ArduinoJson/src   # v7.4.3
 #
@@ -49,7 +49,7 @@ SERVER_DEFINES   := MAX_CLIENT_CONFIG_SNAPSHOTS MAX_CONFIG_DISPATCH_RETRIES
 SERVER_VARIABLES := gLastConfigPurgeCount gClientConfigs gClientConfigCount gSensorRegistryDirty
 SERVER_FUNCTIONS := serialPrintUntrusted findClientConfigSnapshot cacheClientConfigFromBuffer \
                     nextConfigDispatchEpoch sendConfigViaNotecard dispatchClientConfig \
-                    dispatchPendingConfigs handleConfigAck addEpochSeconds
+                    dispatchPendingConfigs handleConfigAck clientConfigAnswered addEpochSeconds
 # ... and out of the Common library's TankAlarm_Utils.h, which itself needs Arduino.
 UTILS_FUNCTIONS  := tankalarm_signalIsWeak
 

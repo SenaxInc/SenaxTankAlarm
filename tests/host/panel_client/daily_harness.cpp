@@ -2695,7 +2695,7 @@ static void testLargestEntryFits() {
     for (const ObjectType object : kObjects) {
       for (int reused = 0; reused <= 1; ++reused) {
         for (const float value : kLong) {
-          for (uint8_t reason = 0; reason <= 7; ++reason) {
+          for (uint8_t reason = 0; reason <= 9; ++reason) {
             if (kind != SENSOR_CURRENT_LOOP && reason > 0) {
               continue;  // the fault's text is the current loop's alone
             }
@@ -2722,7 +2722,7 @@ static void testLargestEntryFits() {
             state.sensorFailed = true;
             state.sampleReused = reused != 0;
             state.lastReadingEpoch = 4294967295.0;
-            gLastClFaultReason = reason;
+            state.clFault = reason;
             gMonitorHeightStub = value;
             TestJsonDocument doc;
             doc["c"] = gDeviceUID;
@@ -2747,10 +2747,9 @@ static void testLargestEntryFits() {
     }
   }
   gMonitorHeightStub = 96.0f;
-  gLastClFaultReason = 0;
   printf("  %u entries tried; the largest part of one monitor has %u of %u bytes:\n     %s\n", tried, (unsigned)largest,
          (unsigned)DAILY_NOTE_PAYLOAD_LIMIT, largestText.c_str());
-  CHECK(tried == 4 * 5 * 2 * 5 + 5 * 2 * 5 * 7);
+  CHECK(tried == 4 * 5 * 2 * 5 + 5 * 2 * 5 * 9);
   CHECK(largest > 0 && largest <= DAILY_NOTE_PAYLOAD_LIMIT);
   // Every text in it is there at its full length: 23, 7, 47 and 31 quotes, two characters each.
   CHECK_NUM(countText(largestText, "\\\""), 23 + 7 + 47 + 31);

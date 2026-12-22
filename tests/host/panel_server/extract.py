@@ -151,7 +151,7 @@ for name in ['isValidClientUid', 'findClientMetadata', 'findOrCreateClientMetada
              # (master's, since the PR on clients without monitors): its metadata, its
              # number of monitors, when it was heard; and noteClientHeard(), which
              # handleAlarm()'s system alarms call since that PR.
-             'addClientMetadataFields', 'configuredMonitorCount', 'addConfigOnlyClientFields',
+             'addClientMetadataFields', 'configuredMonitorCount', 'configuredOnSolar', 'addConfigOnlyClientFields',
              'noteClientHeard',
              # What a daily report says of the client's signal and of its Notecard's link.
              'noteWrittenAt', 'noteClientSignal', 'logClientLinkGap',
