@@ -1,0 +1,51 @@
+# client_power: the emails about a client's power, and its weak signal
+
+When the 12 V supply of a client goes, the Notecard goes on for a while on the capacitor of its
+expansion and writes a note of its own to `_health.qo`. Notehub's route PowerToServerRelay brings such
+notes to the server (`power.qi`; Route #6 in `NOTEHUB_ROUTES_SETUP.md`), and the server sends an email to
+the contacts that are ticked under "Admin Email Recipients" on its Server Settings page, and to nobody
+else. This suite tests what the server makes of them:
+
+- **The rules** (`TankAlarm_ClientPower.h`): what a note's text says (`clientpower::saidIn()`), and
+  when that is worth an email (`clientpower::Supply`). An email waits two minutes for the notes that
+  come with it: the capacitor may not last until the note of a loss is sent, which then comes with the
+  note of the return, in either order, and makes one email of the whole outage. A supply that keeps
+  coming and going gets two emails in three hours, and then one with how often it went. Notes that come
+  twice or out of their order, a return whose loss was never told, a start after a brown-out, an email
+  that the Notecard did not take, the wrap of the server's clock, the words of the email and of its
+  times; and 20,000 random histories of one to six outages, whose notes come late, twice and in any
+  order: the server knows in the end whether the power is there, its last email says the same, and no
+  three emails go out within three hours.
+- **The server** (`handlePowerNote()`, `clientPowerOf()`, `sendOwedPowerEmails()`): only the notes of a
+  client that the server knows count, as its own Notecard and a viewer's write such notes too. The time
+  that a note stands for, the logs, the list of contacts that the email goes to, its id (the same for
+  a try of the same email, so that the email bridge skips one that did go out), the wait after an
+  email that was not taken, nobody ticked, a full table of clients, and the longest texts.
+- **The daily report** (`noteClientSignal()`, `logClientLinkGap()`): a weak signal is kept and logged,
+  a report without one ends it, and an older client's good signal or 0 bars are not kept. The longest
+  time that the client's Notecard was out of contact with Notehub goes into the logs.
+- **The pages** (`power_pages_test.js`): on Server Settings, the list of contacts with an email address
+  and a tick for each, which is saved at once and alone, and is as it was when the server refuses it. On
+  the dashboard and the client console, "Weak signal" for a client whose signal is weak, also for one
+  without monitors, and not a word of the signal for any other.
+
+The rules are in a header, which the test includes as it is. The functions are the server sketch's own
+text: `../tools/lift_from_sketch.py` copies what the `Makefile` names out of the `.ino` file into the
+build folder. A name that is no longer found stops the build. `sketch_pins.py` checks what the test
+cannot see: that the server reads `power.qi`, that `loop()` sends the emails in every pass, and that the
+list of "Admin Email Recipients" is kept where the contacts are saved without it, from the Contacts page
+and by a viewer. What the lifted code calls is faked in the test: the email, which can be refused, the
+clocks, the logs, and the clients that the server knows. The pages' test reads the pages out of the
+sketch and runs their scripts in a node `vm` context with a small stand-in for the browser, as
+`monitorless_client` does.
+
+    make -C tests/host/client_power test ARDUINOJSON_DIR=/path/to/ArduinoJson/src   # v7.4.3
+    make -C tests/host/client_power pages    # the pages alone: node (18 or later), no compiler
+
+`test` builds the C++ test twice and runs both, with AddressSanitizer and UndefinedBehaviorSanitizer
+at -O1 and plain with `-Werror` at -O2, then runs the pages' test. That an email to this list goes to
+the contacts ticked in it alone is tested by `panel_server`, with the sketch's own `sendEmailAlert()`.
+
+Not covered: a real Notecard on its capacitor, and Notehub's route. What a client's Notecard writes to
+`_health.qo` is taken from Blues' documentation and, for the start after a brown-out, from what a
+Notecard in the field has sent.

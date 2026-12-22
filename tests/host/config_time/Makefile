@@ -18,6 +18,7 @@ SUITE_DIR := $(patsubst %/,%,$(dir $(abspath $(lastword $(MAKEFILE_LIST)))))
 REPO_ROOT := $(abspath $(SUITE_DIR)/../../..)
 CLIENT    ?= $(REPO_ROOT)/TankAlarm-112025-Client-BluesOpta/TankAlarm-112025-Client-BluesOpta.ino
 SERVER    ?= $(REPO_ROOT)/TankAlarm-112025-Server-BluesOpta/TankAlarm-112025-Server-BluesOpta.ino
+UTILS_H   ?= $(REPO_ROOT)/TankAlarm-112025-Common/src/TankAlarm_Utils.h
 BUILD_DIR ?= $(SUITE_DIR)/build
 
 ARDUINOJSON_DIR ?=
@@ -49,12 +50,15 @@ SERVER_VARIABLES := gLastConfigPurgeCount gClientConfigs gClientConfigCount gSen
 SERVER_FUNCTIONS := serialPrintUntrusted findClientConfigSnapshot cacheClientConfigFromBuffer \
                     nextConfigDispatchEpoch sendConfigViaNotecard dispatchClientConfig \
                     dispatchPendingConfigs handleConfigAck addEpochSeconds
+# ... and out of the Common library's TankAlarm_Utils.h, which itself needs Arduino.
+UTILS_FUNCTIONS  := tankalarm_signalIsWeak
 
 LIFT          := $(SUITE_DIR)/../tools/lift_from_sketch.py
 CLIENT_LIFTED := $(BUILD_DIR)/client_time_lifted.inc
 SERVER_LIFTED := $(BUILD_DIR)/server_time_lifted.inc
+UTILS_LIFTED  := $(BUILD_DIR)/utils_time_lifted.inc
 SRC           := $(SUITE_DIR)/config_time_test.cpp
-DEPS          := $(SRC) $(CLIENT_LIFTED) $(SERVER_LIFTED) $(SUITE_DIR)/stub/Arduino.h
+DEPS          := $(SRC) $(CLIENT_LIFTED) $(SERVER_LIFTED) $(UTILS_LIFTED) $(SUITE_DIR)/stub/Arduino.h
 
 TEST_SAN := $(BUILD_DIR)/config_time_test_san
 TEST_O2  := $(BUILD_DIR)/config_time_test_o2
@@ -78,6 +82,11 @@ $(SERVER_LIFTED): $(SERVER) $(LIFT) $(SUITE_DIR)/Makefile
 	@mkdir -p $(BUILD_DIR)
 	$(PYTHON) $(LIFT) $(SERVER) $@.part $(addprefix --define ,$(SERVER_DEFINES)) \
 	  $(addprefix --variable ,$(SERVER_VARIABLES)) $(addprefix --function ,$(SERVER_FUNCTIONS))
+	mv $@.part $@
+
+$(UTILS_LIFTED): $(UTILS_H) $(LIFT) $(SUITE_DIR)/Makefile
+	@mkdir -p $(BUILD_DIR)
+	$(PYTHON) $(LIFT) $(UTILS_H) $@.part $(addprefix --function ,$(UTILS_FUNCTIONS))
 	mv $@.part $@
 
 $(TEST_SAN): $(DEPS)

@@ -55,6 +55,12 @@ def enum(name):
     i = s.index(head) + 1
     return s[i:s.index('\n};\n', i) + 4]
 
+def struct(name):
+    head = '\nstruct ' + name + ' {\n'
+    assert s.count(head) == 1, name
+    i = s.index(head) + 1
+    return s[i:s.index('\n};\n', i) + 4]
+
 def between(first, last):
     assert s.count(first) == 1, (first[:60], s.count(first))
     i = s.index(first)
@@ -78,13 +84,14 @@ for g in ['static SolarManager gSolarManager;', 'static BatteryData gBatteryData
           'static bool gBatteryDayFresh = ', 'static uint32_t gVinReadCount = ',
           'static double gSolarOnlyLastReportEpoch = ', 'static PowerState gPowerState = ',
           'static float gEffectiveBatteryVoltage = ', 'static const char *gEffectiveVoltageSource = ',
-          'static unsigned long gPowerStateChangeMillis = ', 'static int8_t gSignalBars = ', 'static int16_t gSignalRssi = ',
-          'static int16_t gSignalRsrp = ', 'static int16_t gSignalRsrq = ', 'static char gSignalRat[8] = ',
+          'static unsigned long gPowerStateChangeMillis = ', 'static notecardlink::Watch gNotecardLink;',
+          'static char gNotecardLinkWhy[96] = ',
           'uint32_t gCurrentLoopI2cErrors = ', 'uint32_t gI2cBusRecoveryCount = ', 'uint32_t gCurrentLoopReadsOk = ',
           'uint32_t gCurrentLoopOverRange = ', 'static const size_t DAILY_NOTE_PAYLOAD_LIMIT = ',
           'static double gNextDailyReportEpoch = ', 'static bool gSolarOnlyStartupComplete = ',
           'static bool gNotecardAvailable = ', 'static unsigned long gLastVinPollMillis = ']:
     types.append(line(g))
+types.append(struct('SignalReading'))
 types.append(enum('ClFaultReason'))
 types.append(function('clFaultReasonString'))
 types.append(line('uint8_t  gLastClFaultReason = '))

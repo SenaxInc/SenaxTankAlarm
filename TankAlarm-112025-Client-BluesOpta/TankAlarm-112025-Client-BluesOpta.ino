@@ -32,6 +32,10 @@
 // from a stored copy (no Arduino deps; host-tested in tests/host/solar_state)
 #include "TankAlarm_SolarState.h"
 
+// Whether the Notecard still gets through to Notehub, and what to ask of it when it does not (no
+// Arduino deps; host-tested in tests/host/notecard_link)
+#include "TankAlarm_NotecardLink.h"
+
 #include <Arduino.h>
 #include <Wire.h>
 
@@ -1194,7 +1198,6 @@ static bool gChemistryChecked = false;
 
 // Network failure handling
 static unsigned long gLastSuccessfulNotecardComm = 0;
-static unsigned long gLastSuccessfulNoteSend = 0;  // Last successful note.add (separate from card.wireless)
 #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
 // The wait after a pass of flushBufferedNotes() that left the notes it sent in the buffer (see
 // NOTE_FLUSH_RETRY_MS). In memory only: after a restart no wait holds a flush back.
@@ -1215,14 +1218,21 @@ static bool gNoteFlushRetrySoonPaused = true;
 static uint8_t gNotecardFailureCount = 0;
 static bool gNotecardAvailable = true;
 #define NOTECARD_RETRY_INTERVAL 60000UL  // Retry after 60 seconds
-#define NOTECARD_MODEM_STALL_MS (4UL * 60UL * 60UL * 1000UL)  // 4 hours without note send = modem stall
 
-// Cellular signal strength cache (updated by checkNotecardHealth via card.wireless)
-static int8_t gSignalBars = -1;     // 0-4 bars, -1 = unknown
-static int16_t gSignalRssi = 0;     // RSSI in dBm
-static int16_t gSignalRsrp = 0;     // RSRP in dBm (LTE reference signal power)
-static int16_t gSignalRsrq = 0;     // RSRQ in dB  (LTE reference signal quality)
-static char gSignalRat[8] = {0};    // Radio access technology (e.g., "lte", "catm")
+// Whether the Notecard gets through to Notehub: checkNotecardLink() looks this often.
+#define NOTECARD_LINK_CHECK_MS (60UL * 60UL * 1000UL)
+static notecardlink::Watch gNotecardLink;
+static unsigned long gNotecardLinkMillis = 0;  // the last look
+static char gNotecardLinkWhy[96] = {0};        // the Notecard's own codes for why not, when it was last asked
+
+// The cellular signal as the Notecard last measured it (readWeakSignal())
+struct SignalReading {
+  int bars;     // 1 to 4, the Notecard's own judgement; 0: no reading
+  int rssi;     // RSSI in dBm
+  int rsrp;     // RSRP in dBm (LTE reference signal power)
+  int rsrq;     // RSRQ in dB (LTE reference signal quality)
+  char rat[8];  // radio access technology ("lte", "emtc")
+};
 
 // I2C bus error tracking (current loop / A0602)
 // Non-static: extern-linked via TankAlarm_I2C.h shared functions
@@ -1739,6 +1749,9 @@ static void trimTelemetryOutbox();
 static void ensureTimeSync();
 static void updateDailyScheduleIfNeeded();
 static bool checkNotecardHealth();
+static J *askNotecard(const char *request, const char *flag = nullptr);
+static void checkNotecardLink(unsigned long now);
+static bool readWeakSignal(SignalReading &signal);
 static bool appendDailyMonitor(JsonDocument &doc, JsonArray &array, uint8_t monitorIndex, size_t payloadLimit);
 static void pollForRelayCommands();
 static void processRelayCommand(const JsonDocument &doc);
@@ -2300,6 +2313,8 @@ void loop() {
       }
     }
   }
+  // Whether a Notecard that answers gets through to Notehub, about once an hour
+  checkNotecardLink(now);
 
   // ---- Prolonged I2C failure detection ----
   // If both Notecard AND all current-loop sensors are failing for an extended
@@ -4411,14 +4426,14 @@ static void printHardwareRequirements(const ClientConfig &cfg) {
 }
 
 // The Notecard's hub settings by the power source, then its location and motion tracking turned
-// off: three requests, for each of which the Notecard library waits up to 30 seconds a try for an
-// answer. Called from loop() (`kickWatchdog`: a config update, the hardware set up again, a
-// Notecard that answers again), the watchdog is kicked before each request and after the last, as
-// two requests answered that late would outlast its 30 seconds and restart the client before a
-// config update is saved and its note deleted. (A Notecard that does not answer at all is tried up
-// to six times within one request: the watchdog then restarts the client inside it, whatever is
-// kicked outside the library.) initializeNotecard() kicks nothing, as setup() calls it before the
-// watchdog is started.
+// off and its power-loss alert on: four requests, for each of which the Notecard library waits up
+// to 30 seconds a try for an answer. Called from loop() (`kickWatchdog`: a config update, the
+// hardware set up again, a Notecard that answers again), the watchdog is kicked before each request
+// and after the last, as two requests answered that late would outlast its 30 seconds and restart
+// the client before a config update is saved and its note deleted. (A Notecard that does not answer
+// at all is tried up to six times within one request: the watchdog then restarts the client inside
+// it, whatever is kicked outside the library.) initializeNotecard() kicks nothing, as setup() calls
+// it before the watchdog is started.
 static void configureNotecardHubMode(bool kickWatchdog) {
   // Configure Notecard hub mode based on power source
   if (kickWatchdog) {
@@ -4510,6 +4525,27 @@ static void configureNotecardHubMode(bool kickWatchdog) {
   if (req) {
     JAddBoolToObject(req, "stop", true);
     notecard.sendRequest(req);
+  }
+
+  // Have the Notecard tell when the 12 V supply goes, and when it is back. The expansion's
+  // capacitor keeps the Notecard going for a while after the Opta is off: it writes a note of its
+  // own to _health.qo then ("alert") and syncs at once ("sync"), and Notehub's route
+  // PowerToServerRelay brings it to the server, which emails the admin (POWER_INBOX_FILE). Blues
+  // sets this at the factory without "usb", which its reference says the other two need. The
+  // Notecard keeps the setting across restarts: it is sent each time for one that was set back to
+  // new, or replaced.
+  if (kickWatchdog) {
+    dfuKickWatchdog();
+  }
+  req = notecard.newRequest("card.voltage");
+  if (req) {
+    JAddBoolToObject(req, "usb", true);
+    JAddBoolToObject(req, "alert", true);
+    JAddBoolToObject(req, "sync", true);
+    if (!notecard.sendRequest(req)) {
+      Serial.println(F("WARNING: the Notecard's power-loss alert was not set (card.voltage)"));
+      addSerialLog("Power-loss alert not set (card.voltage)");
+    }
   }
   if (kickWatchdog) {
     dfuKickWatchdog();
@@ -4751,24 +4787,6 @@ static bool checkNotecardHealth() {
     return true;  // Notecard is responding (I2C OK), just wireless issue
   }
 
-  // Extract cellular signal strength from card.wireless response
-  J *net = JGetObject(rsp, "net");
-  if (net) {
-    int bars = JGetInt(rsp, "bars");
-    if (bars >= 0 && bars <= 4) gSignalBars = (int8_t)bars;
-    int rssi = JGetInt(net, "rssi");
-    if (rssi != 0) gSignalRssi = (int16_t)rssi;
-    int rsrp = JGetInt(net, "rsrp");
-    if (rsrp != 0) gSignalRsrp = (int16_t)rsrp;
-    int rsrq = JGetInt(net, "rsrq");
-    if (rsrq != 0) gSignalRsrq = (int16_t)rsrq;
-    const char *rat = JGetString(net, "rat");
-    if (rat && rat[0] != '\0') strlcpy(gSignalRat, rat, sizeof(gSignalRat));
-  } else {
-    // Fallback: some Notecard firmware versions put bars at top level
-    int bars = JGetInt(rsp, "bars");
-    if (bars >= 0 && bars <= 4) gSignalBars = (int8_t)bars;
-  }
   notecard.deleteResponse(rsp);
   
   // Notecard is responding — reinitialize Notecard I2C binding if recovering
@@ -4784,34 +4802,6 @@ static bool checkNotecardHealth() {
   gNotecardAvailable = true;
   gNotecardFailureCount = 0;
   gLastSuccessfulNotecardComm = millis();
-
-  // Modem stall detection: card.wireless responds (I2C OK) but no note has
-  // been successfully sent in 4+ hours. This indicates the modem may be stuck
-  // internally (e.g., locked in a bad cellular state). Issue card.restart to
-  // reset the modem and re-establish the cellular connection.
-  if (gLastSuccessfulNoteSend > 0 &&
-      (millis() - gLastSuccessfulNoteSend) > NOTECARD_MODEM_STALL_MS) {
-    Serial.println(F("WARNING: Modem stall detected — card.wireless OK but no notes sent in 4+ hours"));
-    Serial.println(F("Issuing card.restart to reset modem..."));
-    addSerialLog("Modem stall: card.restart issued");
-    J *restartReq = notecard.newRequest("card.restart");
-    if (restartReq) {
-      J *restartRsp = notecard.requestAndResponse(restartReq);
-      if (restartRsp) {
-        const char *restartErr = JGetString(restartRsp, "err");
-        if (restartErr && restartErr[0] != '\0') {
-          Serial.print(F("WARNING: card.restart failed: "));
-          Serial.println(restartErr);
-        }
-        notecard.deleteResponse(restartRsp);
-      } else {
-        Serial.println(F("WARNING: card.restart no response"));
-      }
-    }
-    gLastSuccessfulNoteSend = millis();  // Reset to avoid repeated restarts
-    gNotecardAvailable = false;  // Mark unavailable until next health check confirms recovery
-    return true;  // Health check itself succeeded
-  }
 
   // Deferred UID resolution: if the Notecard wasn't ready at boot, the device
   // UID may still be a fallback (deviceLabel).  Now that the Notecard is
@@ -4836,6 +4826,136 @@ static bool checkNotecardHealth() {
 
   flushBufferedNotes();
   return true;
+}
+
+// Sends the Notecard a request with one argument at most, a flag that is set, and returns its answer,
+// which the caller deletes: null when none came, or there was no memory for the request. The
+// Notecard library can wait up to 30 seconds for an answer while the modem is busy, so the watchdog
+// is kicked before and after.
+// (tests/host/notecard_link lifts this function from this file by name, and runs it.)
+static J *askNotecard(const char *request, const char *flag) {
+  J *req = notecard.newRequest(request);
+  if (req == nullptr) {
+    return nullptr;
+  }
+  if (flag != nullptr) {
+    JAddBoolToObject(req, flag, true);
+  }
+  dfuKickWatchdog();
+  J *rsp = notecard.requestAndResponse(req);
+  dfuKickWatchdog();
+  return rsp;
+}
+
+// Whether a Notecard that answers also gets through to Notehub, looked at about once an hour. A note
+// that it takes is only in its queue: checkNotecardHealth() cannot tell. TankAlarm_NotecardLink.h
+// has the rules: what shows a session, after how long without one the Notecard is late, and what is
+// then asked of it, a sync that also takes it out of a penalty box and, after a day, a restart. A
+// look costs no radio time. None is made while the Notecard does not answer (which is
+// checkNotecardHealth()'s matter), while an update is staged, and in CRITICAL_HIBERNATE, where the
+// battery has nothing to spare for a try: the first look after it counts that time too.
+// (tests/host/notecard_link lifts this function from this file by name, and runs it.)
+static void checkNotecardLink(unsigned long now) {
+  if (now - gNotecardLinkMillis < NOTECARD_LINK_CHECK_MS || !gNotecardAvailable || gDfuInProgress ||
+      gPowerState == POWER_STATE_CRITICAL_HIBERNATE) {
+    return;
+  }
+  gNotecardLinkMillis = now;
+
+  J *usage = askNotecard("card.usage.get");
+  J *hub = (usage != nullptr) ? askNotecard("hub.status") : nullptr;
+  if (hub == nullptr) {
+    if (usage != nullptr) {
+      notecard.deleteResponse(usage);
+    }
+    gNotecardFailureCount++;
+    return;  // the next look counts the time since the last one that got its answers
+  }
+  const uint32_t received = (uint32_t)JGetInt(usage, "bytes_received");
+  const bool connected = JGetBool(hub, "connected");
+  const bool told = JGetString(usage, "err")[0] == '\0' && JGetString(hub, "err")[0] == '\0';
+  notecard.deleteResponse(usage);
+  notecard.deleteResponse(hub);
+  if (!told) {
+    return;  // an error says nothing of a session, and the next look makes up for this one too
+  }
+
+  // The Notecard's own check-ins: what it was given, or what its power state asks for where that is
+  // longer or it is not known what it has. On grid power it keeps a session open.
+  int checkIn = 0;
+  if (gConfig.solarPowered) {
+    checkIn = notecardInboundMinutes(gPowerState);
+    if (gNotecardInboundMinutes > checkIn) {
+      checkIn = gNotecardInboundMinutes;
+    }
+  }
+
+  const bool wasLate = gNotecardLink.late();
+  unsigned int hours = (unsigned int)(gNotecardLink.silentMinutes() / 60U);
+  const notecardlink::Step step = gNotecardLink.look(now, connected, received, (uint32_t)checkIn);
+  char msg[160];
+  if (wasLate && !gNotecardLink.late()) {
+    snprintf(msg, sizeof(msg), "Notehub reached again after %u h or more", hours);
+    Serial.println(msg);
+    addSerialLog(msg);
+  }
+  if (step == notecardlink::STEP_NONE) {
+    return;
+  }
+
+  hours = (unsigned int)(gNotecardLink.silentMinutes() / 60U);
+  J *rsp = nullptr;
+  if (step == notecardlink::STEP_SYNC) {
+    J *status = askNotecard("hub.sync.status");
+    if (status != nullptr) {
+      notecardlink::statusCodes(JGetString(status, "status"), gNotecardLinkWhy, sizeof(gNotecardLinkWhy));
+      notecard.deleteResponse(status);
+    }
+    snprintf(msg, sizeof(msg), "Notehub not reached for %u h: asking for a sync %s", hours, gNotecardLinkWhy);
+    rsp = askNotecard("hub.sync", "allow");
+  } else {
+    snprintf(msg, sizeof(msg), "Notehub not reached for %u h: restarting the Notecard", hours);
+    rsp = askNotecard("card.restart");
+    // Until it is back: the health check finds it, and gives it its settings and the notes that
+    // were buffered meanwhile.
+    gNotecardAvailable = false;
+  }
+  Serial.println(msg);
+  addSerialLog(msg);
+  const char *err = JGetString(rsp, "err");
+  if (rsp == nullptr || (err != nullptr && err[0] != '\0')) {
+    Serial.print(F("WARNING: the Notecard did not take it: "));
+    Serial.println((rsp == nullptr) ? "no answer" : err);
+  }
+  if (rsp != nullptr) {
+    notecard.deleteResponse(rsp);
+  }
+}
+
+// Reads the cellular signal, as the Notecard measured it at its last session (the modem stays off),
+// and returns whether it is especially weak: the daily report carries it only then. Blues puts all
+// of it into "net". What is not there reads as 0, and 0 bars is no reading, in Blues' words too.
+// False while the Notecard does not answer.
+// (tests/host/notecard_link lifts this function from this file by name, and runs it.)
+static bool readWeakSignal(SignalReading &signal) {
+  memset(&signal, 0, sizeof(signal));
+  J *rsp = gNotecardAvailable ? askNotecard("card.wireless") : nullptr;
+  if (rsp == nullptr) {
+    return false;
+  }
+  J *net = JGetObject(rsp, "net");
+  if (net != nullptr) {
+    signal.bars = (int)JGetInt(net, "bars");
+    signal.rssi = (int)JGetInt(net, "rssi");
+    signal.rsrp = (int)JGetInt(net, "rsrp");
+    signal.rsrq = (int)JGetInt(net, "rsrq");
+    const char *rat = JGetString(net, "rat");
+    if (rat != nullptr) {
+      strlcpy(signal.rat, rat, sizeof(signal.rat));
+    }
+  }
+  notecard.deleteResponse(rsp);
+  return tankalarm_signalIsWeak(signal.bars);
 }
 
 static void syncTimeFromNotecard() {
@@ -9911,14 +10031,25 @@ static void sendDailyReport() {
           powerObj["stateDurSec"] = (millis() - gPowerStateChangeMillis) / 1000UL;
         }
       }
-      // Include cellular signal strength (from last card.wireless check)
-      if (gSignalBars >= 0) {
+      // The cellular signal, only when it is especially weak: a good one is not worth its bytes, and
+      // a first part without it says to the server that the signal is not weak, or not known.
+      SignalReading signal;
+      if (readWeakSignal(signal)) {
         JsonObject sigObj = doc["sig"].to<JsonObject>();
-        sigObj["bars"] = gSignalBars;
-        if (gSignalRssi != 0) sigObj["rssi"] = gSignalRssi;
-        if (gSignalRsrp != 0) sigObj["rsrp"] = gSignalRsrp;
-        if (gSignalRsrq != 0) sigObj["rsrq"] = gSignalRsrq;
-        if (gSignalRat[0] != '\0') sigObj["rat"] = gSignalRat;
+        sigObj["bars"] = signal.bars;
+        if (signal.rssi != 0) sigObj["rssi"] = signal.rssi;
+        if (signal.rsrp != 0) sigObj["rsrp"] = signal.rsrp;
+        if (signal.rsrq != 0) sigObj["rsrq"] = signal.rsrq;
+        if (signal.rat[0] != '\0') sigObj["rat"] = (const char *)signal.rat;  // copied
+      }
+      // The longest time since the last report in which the Notecard did not get through to Notehub
+      // although it was due, once that is over (checkNotecardLink()): minutes, the restarts of the
+      // Notecard it took, and the Notecard's own codes for why. Not there when there was none.
+      if (gNotecardLink.gapMinutes() > 0) {
+        JsonObject linkObj = doc["link"].to<JsonObject>();
+        linkObj["gap"] = gNotecardLink.gapMinutes();
+        if (gNotecardLink.gapRestarts() > 0) linkObj["rst"] = gNotecardLink.gapRestarts();
+        if (gNotecardLinkWhy[0] != '\0') linkObj["why"] = (const char *)gNotecardLinkWhy;
       }
       // Include active alarm summary as backup notification path.
       // If the original alarm note was lost due to weak signal, the server
@@ -10086,6 +10217,12 @@ static void sendDailyReport() {
   // after the report, as those before it can be of an older reading (startBatteryDay()).
   gSolarManager.resetDailyStats();
   startBatteryDay();
+  // The time without contact with Notehub is told ("link" in the first part). The codes for why stay
+  // while it still lasts: the report after its end tells them.
+  gNotecardLink.gapTold();
+  if (!gNotecardLink.late()) {
+    gNotecardLinkWhy[0] = '\0';
+  }
 }
 
 static bool appendDailyMonitor(JsonDocument &doc, JsonArray &array, uint8_t monitorIndex, size_t payloadLimit) {
@@ -10363,7 +10500,6 @@ static void publishNote(const char *fileName, JsonDocument &doc, bool syncNow) {
     } else {
       notecard.deleteResponse(rsp);
       gLastSuccessfulNotecardComm = millis();
-      gLastSuccessfulNoteSend = millis();
       gNotecardFailureCount = 0;
       flushBufferedNotes();
     }

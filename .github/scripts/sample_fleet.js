@@ -36,13 +36,11 @@ function answersAt(now) {
   ];
 
   const CLIENTS = [
-    { c: NORTH, s: 'North Lease', a: true, at: 'high', v: 12.98, ve: now - 9 * HOUR, fv: '2.3.1', os: 'ok',
-      sig: { bars: 3, rssi: -84, rat: 'lte', epoch: now - 9 * HOUR } },
+    { c: NORTH, s: 'North Lease', a: true, at: 'high', v: 12.98, ve: now - 9 * HOUR, fv: '2.3.1', os: 'ok' },
     { c: SOUTH, s: 'South Lease', a: false, v: 13.31, ve: now - 9 * HOUR, fv: '2.3.0', os: 'ok',
-      sig: { bars: 2, rssi: -97, rat: 'lte', epoch: now - 9 * HOUR },
+      sig: { bars: 1, rssi: -89, rsrp: -114, rat: 'lte', epoch: now - 9 * HOUR },
       sol: { init: 1, ok: 1, last: 1, spv: 1, ever: 1, epoch: now - 9 * HOUR } },
-    { c: STATION, s: 'Pump Station', a: false, v: 13.62, ve: now - 9 * HOUR, fv: '2.3.1', os: 'ok',
-      sig: { bars: 4, rssi: -71, rat: 'lte', epoch: now - 9 * HOUR } },
+    { c: STATION, s: 'Pump Station', a: false, v: 13.62, ve: now - 9 * HOUR, fv: '2.3.1', os: 'ok' },
   ];
 
   function clientList() {
@@ -131,6 +129,7 @@ function answersAt(now) {
       ],
       smsAlertRecipients: ['contact_1', 'contact_2'], emailAlertRecipients: ['contact_1'],
       dailyReportRecipients: ['contact_1', 'contact_3'], serverSmsRecipients: ['contact_1'],
+      adminEmailRecipients: ['contact_1'],
       smsOptOut: ['+15555550199'], emailOptOut: [],
       dailySchedule: { hour: 6, minute: 0, tzOffsetMinutes: -360, dst: true },
       sites: ['North Lease', 'South Lease', 'Pump Station'],

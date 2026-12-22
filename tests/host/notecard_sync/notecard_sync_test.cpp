@@ -209,7 +209,7 @@ static void reset(const char *name) {
 }
 
 // The client's start: the hub settings at the state it is in, which the Notecard takes. Its
-// three requests are not kept.
+// four requests are not kept.
 static void start() {
   configureNotecardHubMode(false);
   gRequests.clear();
@@ -659,17 +659,18 @@ static void testHubSettingsKeepTheIntervals() {
   gPowerState = POWER_STATE_ECO;
   std::snprintf(gConfig.clientFleet, sizeof gConfig.clientFleet, "fleet:west");
   configureNotecardHubMode(true);
-  CHECK_EQ(gRequests.size(), 3);
-  if (gRequests.size() == 3) {
+  CHECK_EQ(gRequests.size(), 4);
+  if (gRequests.size() == 4) {
     CHECK_TEXT(gRequests[0].name, "hub.set");
     CHECK_TEXT(gRequests[0].fields, std::string("product=com.example.tank;fleet=fleet:west;") + ECO_SET);
     CHECK_TEXT(gRequests[1].name, "card.location.mode");
     CHECK_TEXT(gRequests[2].name, "card.motion.sync");
+    CHECK_TEXT(gRequests[3].name, "card.voltage");
   }
   checkKept(240, 720);
   step();
   passes(2 * HOLD);
-  CHECK_EQ(gRequests.size(), 3);
+  CHECK_EQ(gRequests.size(), 4);
 
   // The hub settings in LOW_POWER, with the Notecard and the client at NORMAL's intervals before:
   // answered with an error, not answered, or taken by the Notecard with its answer lost.
@@ -687,7 +688,7 @@ static void testHubSettingsKeepTheIntervals() {
     gErrorAnswer = false;
     gNoAnswer = false;
     gAnswerLost = false;
-    CHECK_EQ(gRequests.size(), 3);
+    CHECK_EQ(gRequests.size(), 4);
     checkKept(0, 0);
     checkCard("periodic", failure == ANSWER_LOST ? 720 : 60, failure == ANSWER_LOST ? 1440 : 360);
     gRequests.clear();
@@ -709,8 +710,8 @@ static void testHubSettingsKeepTheIntervals() {
   gNotecardInboundMinutes = 240;
   gNotecardOutboundMinutes = 720;
   configureNotecardHubMode(true);
-  CHECK_EQ(gRequests.size(), 3);
-  if (gRequests.size() == 3) {
+  CHECK_EQ(gRequests.size(), 4);
+  if (gRequests.size() == 4) {
     CHECK_TEXT(gRequests[0].fields, "product=com.example.tank;mode=continuous;");
   }
   checkKept(0, 0);
@@ -734,13 +735,54 @@ static void testAwaitingConfiguration() {
   gPowerState = POWER_STATE_ECO;
   gConfig.monitorCount = 1;
   configureNotecardHubMode(true);
-  CHECK_EQ(gRequests.size(), 3);
-  if (gRequests.size() == 3) {
+  CHECK_EQ(gRequests.size(), 4);
+  if (gRequests.size() == 4) {
     CHECK_TEXT(gRequests[0].fields, std::string("product=com.example.tank;") + ECO_SET);
   }
   checkKept(240, 720);
   passes(2 * HOLD);
-  CHECK_EQ(gRequests.size(), 3);
+  CHECK_EQ(gRequests.size(), 4);
+}
+
+// The hub settings also turn the Notecard's power-loss alert on, on solar power and on the grid: with
+// "usb", which Blues' reference says the other two need. A request that fails is in the serial log.
+// Called from loop() they kick the watchdog before each request and after the last; in setup(),
+// before the watchdog is started, not at all.
+static void testPowerLossAlert() {
+  static const char *const NOT_SET = "Power-loss alert not set (card.voltage)";
+  for (bool solar : {true, false}) {
+    for (bool fromLoop : {true, false}) {
+      reset(solar ? "power-loss alert on solar power" : "power-loss alert on the grid");
+      gConfig.solarPowered = solar;
+      gKicks = 0;
+      configureNotecardHubMode(fromLoop);
+      CHECK_EQ(gRequests.size(), 4);
+      if (gRequests.size() == 4) {
+        CHECK_TEXT(gRequests[3].name, "card.voltage");
+        CHECK_TEXT(gRequests[3].fields, "usb=true;alert=true;sync=true;");
+      }
+      CHECK_EQ(gKicks, fromLoop ? 5 : 0);
+      CHECK_EQ(gSerialLogs.size(), 0);
+      CHECK(Serial.printed.find("power-loss") == std::string::npos);
+    }
+  }
+  bool *const failures[] = {&gErrorAnswer, &gNoAnswer, &gAnswerLost};
+  for (bool *failure : failures) {
+    reset("power-loss alert not set");
+    *failure = true;
+    configureNotecardHubMode(true);
+    CHECK_EQ(gSerialLogs.size(), 1);
+    if (gSerialLogs.size() == 1) {
+      CHECK_TEXT(gSerialLogs[0], NOT_SET);
+    }
+    CHECK(Serial.printed.find("WARNING: the Notecard's power-loss alert was not set (card.voltage)") !=
+          std::string::npos);
+  }
+  reset("no memory for the power-loss alert");
+  gNoMemory = true;
+  configureNotecardHubMode(true);
+  CHECK_EQ(gRequests.size(), 0);
+  CHECK_EQ(gSerialLogs.size(), 0);
 }
 
 // The hold across the wrap of the Opta's 32-bit millis(): ECO 10 minutes before the clock starts
@@ -777,6 +819,7 @@ int main() {
   testServiceWindow();
   testHubSettingsKeepTheIntervals();
   testAwaitingConfiguration();
+  testPowerLossAlert();
   testHoldAcrossTheClockWrap();
   std::printf("notecard_sync: %d checks, %d failed\n", gChecks, gFailures);
   return gFailures ? 1 : 0;

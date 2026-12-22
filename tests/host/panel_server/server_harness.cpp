@@ -3900,6 +3900,47 @@ static void testEmailAlertResult() {
   CHECK(gLiveJ == 0);
 }
 
+// The list that an email goes to: that of the alarms, or the one that the caller names. The emails
+// about a client's power go to "adminEmailRecipients" (sendOwedPowerEmails()), and to nobody else.
+static void testEmailAlertList() {
+  freshServer();
+  const char *const kContacts =
+      "{\"contacts\":[{\"id\":\"c1\",\"email\":\"ops@example.com\"},{\"id\":\"c2\",\"email\":\"admin@example.com\"},"
+      "{\"id\":\"c3\",\"email\":\"second@example.com\"},{\"id\":\"c4\",\"email\":\"out@example.com\"}],"
+      "\"emailAlertRecipients\":[\"c1\"],\"adminEmailRecipients\":[\"c2\",\"c4\",\"c3\"],"
+      "\"optedOut\":[\"out@example.com\"]}";
+  setContacts(kContacts);
+  bool failed = true;
+  CHECK(sendEmailAlert("Power", "Message", nullptr, &failed, "power-1", "adminEmailRecipients") == 1 && !failed);
+  CHECK(gEmails.size() == 1);
+  if (gEmails.size() == 1) {
+    CHECK_TEXT(gEmails[0].to, "admin@example.com,second@example.com");
+    CHECK_TEXT(gEmails[0].id, "power-1");
+  }
+  CHECK(sendEmailAlert("Subject", "Message", nullptr, &failed) == 1 && !failed);
+  CHECK_TEXT(gEmails.size() == 2 ? gEmails[1].to : "", "ops@example.com");
+  // Nobody in the list named, or no such list: the alarms' list does not stand in for it.
+  setContacts(kContactsOne);
+  failed = true;
+  CHECK(sendEmailAlert("Power", "Message", nullptr, &failed, "power-2", "adminEmailRecipients") == 0 && !failed);
+  setContacts("{\"contacts\":[{\"id\":\"c1\",\"email\":\"ops@example.com\"}],\"emailAlertRecipients\":[\"c1\"],"
+              "\"adminEmailRecipients\":[]}");
+  failed = true;
+  CHECK(sendEmailAlert("Power", "Message", nullptr, &failed, "power-2", "adminEmailRecipients") == 0 && !failed);
+  CHECK(gEmails.size() == 2 && gCardRequests == 2);
+  // ... nor does its absence stop an email to the one named.
+  setContacts("{\"contacts\":[{\"id\":\"c1\",\"email\":\"ops@example.com\"}],\"adminEmailRecipients\":[\"c1\"]}");
+  CHECK(sendEmailAlert("Power", "Message", nullptr, &failed, "power-2", "adminEmailRecipients") == 1 && !failed);
+  CHECK_TEXT(gEmails.size() == 3 ? gEmails[2].to : "", "ops@example.com");
+  // Contacts that could not be read are not "nobody", for any list.
+  setContacts(kContacts);
+  gOpensToFail = 1;
+  failed = false;
+  CHECK(sendEmailAlert("Power", "Message", nullptr, &failed, "power-3", "adminEmailRecipients") == 0 && failed);
+  CHECK(gOpensToFail == 0 && gCardRequests == 3);
+  freshServer();
+}
+
 // The alert email's list of recipients when the memory for it runs short (the review's sixth
 // round). The list is an Arduino String, here the Opta core's own. Before, an address there was
 // no memory for was left out without a word (String's += does not say), the email went to the
@@ -12829,6 +12870,7 @@ int main() {
   testOwedAlertOwnTime();
   testContactsRead();
   testEmailAlertResult();
+  testEmailAlertList();
   testEmailAlertId();
   testEmailRecipients();
   testEmailLines();
