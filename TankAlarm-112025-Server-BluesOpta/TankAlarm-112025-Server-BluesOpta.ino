@@ -3595,7 +3595,7 @@ static void handleEmailTestPost(EthernetClient &client, const String &body);
 static void handleSmsOptOutPost(EthernetClient &client, const String &body);
 static void handleEmailFormatGet(EthernetClient &client);
 static void handleEmailFormatPost(EthernetClient &client, const String &body);
-static bool loadEmailFormat(JsonDocument &doc);
+static TankAlarmStored loadEmailFormat(JsonDocument &doc);
 static void handleDfuStatusGet(EthernetClient &client);
 static void handleDfuCheckPost(EthernetClient &client, const String &body);
 static void handleDfuEnablePost(EthernetClient &client, const String &body);
@@ -6700,9 +6700,10 @@ static bool writeConfigFile(const ServerConfig &cfg) {
   #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
     // Mbed OS — atomic write-to-temp-then-rename
     String jsonStr;
-    size_t len = serializeJson(doc, jsonStr);
-    if (len == 0) {
-      Serial.println(F("Failed to serialize server config"));
+    serializeJson(doc, jsonStr);
+    // A text that is not whole (no memory for all of it) would be the settings at the next start.
+    if (doc.overflowed() || jsonStr.length() == 0 || jsonStr.length() != measureJson(doc)) {
+      Serial.println(F("Server config not saved: no memory for the whole text"));
       return false;
     }
     if (!serverWriteFileAtomic("/fs/server_config.json",
@@ -6714,9 +6715,10 @@ static bool writeConfigFile(const ServerConfig &cfg) {
     return true;
   #else
     String jsonStr;
-    size_t len = serializeJson(doc, jsonStr);
-    if (len == 0) {
-      Serial.println(F("Failed to serialize server config"));
+    serializeJson(doc, jsonStr);
+    // A text that is not whole (no memory for all of it) would be the settings at the next start.
+    if (doc.overflowed() || jsonStr.length() == 0 || jsonStr.length() != measureJson(doc)) {
+      Serial.println(F("Server config not saved: no memory for the whole text"));
       return false;
     }
     if (!tankalarm_littlefs_write_file_atomic(SERVER_CONFIG_PATH,
@@ -6807,7 +6809,7 @@ static bool saveServerHeartbeatEpoch(double epoch) {
   }
 
   JsonDocument doc;
-  doc["epoch"] = epoch;
+  doc["epoch"] = (uint32_t)epoch;  // whole seconds: a double that fits a float is written with 7 digits
 
   #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
     if (!mbedFS) {
@@ -6815,17 +6817,17 @@ static bool saveServerHeartbeatEpoch(double epoch) {
     }
 
     String jsonStr;
-    size_t len = serializeJson(doc, jsonStr);
-    if (len == 0) {
-      return false;
+    serializeJson(doc, jsonStr);
+    if (doc.overflowed() || jsonStr.length() == 0 || jsonStr.length() != measureJson(doc)) {
+      return false;  // no memory for the whole text
     }
     return serverWriteFileAtomic("/fs/server_heartbeat.json",
                                  jsonStr.c_str(), jsonStr.length());
   #else
     String jsonStr;
-    size_t len = serializeJson(doc, jsonStr);
-    if (len == 0) {
-      return false;
+    serializeJson(doc, jsonStr);
+    if (doc.overflowed() || jsonStr.length() == 0 || jsonStr.length() != measureJson(doc)) {
+      return false;  // no memory for the whole text
     }
     return tankalarm_littlefs_write_file_atomic(SERVER_HEARTBEAT_PATH,
             (const uint8_t *)jsonStr.c_str(), jsonStr.length());
@@ -12745,6 +12747,10 @@ static bool readHttpRequest(EthernetClient &client, String &method, String &path
       if (readBytes < contentLength) {
         safeSleep(1);  // Yield CPU + kick watchdog while waiting for more data
       }
+    }
+    // A character that found no memory is missing, and what is left may still be read as JSON.
+    if (body.length() != readBytes) {
+      return false;
     }
   }
 
@@ -18990,7 +18996,7 @@ static bool sendSingleSms(const char *phone, const char *message) {
   doc["to"] = phone;
   static char buffer[512];
   size_t len = serializeJson(doc, buffer, sizeof(buffer));
-  if (len == 0 || len >= sizeof(buffer)) return false;
+  if (doc.overflowed() || len == 0 || len >= sizeof(buffer)) return false;
   buffer[len] = '\0';
   bool sent = false;
   for (uint8_t attempt = 0; attempt < 2 && !sent; ++attempt) {
@@ -19448,6 +19454,12 @@ static uint8_t sendSmsAlert(const char *message, const char *alarmId, const char
     // overflow logging. Per-recipient payloads are small (message<=160 + one number).
     static char buffer[512];
     size_t len = serializeJson(doc, buffer, sizeof(buffer));
+    if (doc.overflowed()) {
+      // Without its words, or without its number, it would go out and count as sent.
+      Serial.println(F("ERROR: No memory for the SMS - recipient skipped"));
+      logTransmission("", "", "sms", "error", "No memory for the message");
+      continue;
+    }
     if (len == 0 || len >= sizeof(buffer)) {
       Serial.println(F("ERROR: SMS payload exceeds buffer - recipient skipped"));
       logTransmission("", "", "sms", "error", "Payload too large");
@@ -20156,7 +20168,7 @@ static void sendDailyEmail() {
   // toggles when rendering the email body.
   {
     JsonDocument fmtDoc;
-    bool haveFmt = loadEmailFormat(fmtDoc);
+    bool haveFmt = (loadEmailFormat(fmtDoc) == TANKALARM_STORED_READ);
     char subject[96];
     const char *subjTemplate = haveFmt ? (fmtDoc["emailSubject"] | "Daily Sensor Summary")
                                        : "Daily Sensor Summary";
@@ -24049,10 +24061,7 @@ static void handleContactsGet(EthernetClient &client) {
     respondContactsUnread(client);
     return;
   }
-
-  String response;
-  serializeJson(doc, response);
-  respondJson(client, response);
+  respondJson(client, doc);
 }
 
 static void handleContactsPost(EthernetClient &client, const String &body) {
@@ -24299,56 +24308,36 @@ static void handleContactsPost(EthernetClient &client, const String &body) {
 // Allow up to 32KB for email format JSON (matches contacts config and JSON capacity)
 #define MAX_EMAIL_FORMAT_SIZE 32768
 
-static bool loadEmailFormat(JsonDocument &doc) {
+// What became of the stored format: NONE (none was saved), READ, DAMAGED (read whole, and no
+// format), or UNREAD (it is there and could not be read just now, or there was no memory for it).
+static TankAlarmStored loadEmailFormat(JsonDocument &doc) {
 #if defined(ARDUINO_OPTA) || defined(ARDUINO_ARCH_MBED)
-  if (!mbedFS) return false;
-  
-  FILE *file = tankalarm_posix_fopen_saved("/fs/email_format.json", "r");
-  if (!file) {
-    return false;
+  if (!mbedFS) return TANKALARM_STORED_NONE;
+
+  char *text = nullptr;
+  size_t length = 0;
+  const TankAlarmStored found =
+      tankalarm_posix_read_saved("/fs/email_format.json", MAX_EMAIL_FORMAT_SIZE, &text, &length);
+  if (found != TANKALARM_STORED_READ) {
+    return found;
   }
-  
-  fseek(file, 0, SEEK_END);
-  long fileSize = ftell(file);
-  fseek(file, 0, SEEK_SET);
-  
-  if (fileSize <= 0 || fileSize > MAX_EMAIL_FORMAT_SIZE) {
-    fclose(file);
-    return false;
-  }
-  
-  char *buffer = (char *)malloc(fileSize + 1);
-  if (!buffer) {
-    fclose(file);
-    return false;
-  }
-  
-  size_t bytesRead = fread(buffer, 1, fileSize, file);
-  fclose(file);
-  
-  // Check if we read the expected amount
-  if (bytesRead != (size_t)fileSize) {
-    free(buffer);
-    return false;
-  }
-  buffer[bytesRead] = '\0';
-  
-  DeserializationError error = deserializeJson(doc, buffer);
-  free(buffer);
-  return error == DeserializationError::Ok;
+  const DeserializationError error = deserializeJson(doc, text, length);
+  free(text);
 #else
   if (!LittleFS.exists(EMAIL_FORMAT_PATH)) {
-    return false;
+    return TANKALARM_STORED_NONE;
   }
-  
   File file = LittleFS.open(EMAIL_FORMAT_PATH, "r");
   if (!file) {
-    return false;
+    return TANKALARM_STORED_UNREAD;
   }
-  DeserializationError error = deserializeJson(doc, file);
+  const DeserializationError error = deserializeJson(doc, file);
   file.close();
-  return error == DeserializationError::Ok;
 #endif
+  if (error == DeserializationError::NoMemory) {
+    return TANKALARM_STORED_UNREAD;
+  }
+  return (error || !doc.is<JsonObject>()) ? TANKALARM_STORED_DAMAGED : TANKALARM_STORED_READ;
 }
 
 static bool saveEmailFormat(const JsonDocument &doc) {
@@ -24374,10 +24363,11 @@ static bool saveEmailFormat(const JsonDocument &doc) {
 
 static void handleEmailFormatGet(EthernetClient &client) {
   JsonDocument doc;
-  bool loaded = loadEmailFormat(doc);
-  
-  // Set defaults if not loaded or missing fields
-  if (!loaded) {
+  const TankAlarmStored found = loadEmailFormat(doc);
+
+  // Set defaults if none is stored, or one that cannot be used
+  if (found == TANKALARM_STORED_NONE || found == TANKALARM_STORED_DAMAGED) {
+    doc.clear();
     doc["emailSubject"] = "Daily Sensor Summary - {date}";
     doc["companyName"] = "";
     doc["includeDate"] = true;
@@ -24408,10 +24398,13 @@ static void handleEmailFormatGet(EthernetClient &client) {
     doc["useColors"] = true;
     doc["useDividers"] = true;
   }
-  
-  String response;
-  serializeJson(doc, response);
-  respondJson(client, response);
+  if (found == TANKALARM_STORED_UNREAD || doc.overflowed()) {
+    // The page saves back all that it shows: the defaults, or a format that lacks a part, would
+    // replace the stored one.
+    respondStatus(client, 503, F("The stored format could not be read just now. Try again in a minute."));
+    return;
+  }
+  respondJson(client, doc);
 }
 
 static void handleEmailFormatPost(EthernetClient &client, const String &body) {
