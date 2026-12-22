@@ -76,7 +76,7 @@ The Product UID can also be entered or changed later under **Server Settings**. 
 
 **Without USB**, find the address in your router's list of DHCP clients. Reserve it there for the Server, so that it stays the same. The settings page has no field for a fixed address.
 
-If DHCP gives no address after several tries, the Server takes `192.168.1.200` (gateway `192.168.1.1`). If the network does not come up at all, it restarts itself after about 5 minutes and tries again.
+If the router gives no address, the Server goes on asking for one. Without an address after about 5 minutes it restarts itself and tries again, six times at most, and then waits until the router answers. (It also prints that it falls back to `192.168.1.200`. That has no effect while it waits for the router.)
 
 ---
 

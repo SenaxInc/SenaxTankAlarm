@@ -205,7 +205,7 @@ A configuration can hold 8 sensors and about 4,000 characters.
    Local IP Address: 192.168.1.42
    ```
 
-   With DHCP the address can change after a power cut. Reserve it in the router, or set [a fixed one](ADVANCED_CONFIGURATION_GUIDE.md#a-fixed-address-for-the-server). If the router gives none, the Server takes 192.168.1.200.
+   With DHCP the address can change after a power cut. Reserve it in the router, or set [a fixed one](ADVANCED_CONFIGURATION_GUIDE.md#a-fixed-address-for-the-server). If the router gives none, the Server cannot be reached until it does.
 4. Look at the lights at the Ethernet socket. None: cable, or the port at the switch. The Opta gets no power through this cable (no PoE).
 5. Wait. After a USB flash the network can need ten minutes. During an FTP backup no page answers.
 

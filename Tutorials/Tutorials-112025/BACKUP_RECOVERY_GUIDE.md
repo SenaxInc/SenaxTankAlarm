@@ -113,7 +113,7 @@ Use this after a wrong change or a damaged flash.
 1. Log in. If the settings are gone, the Server asks for a new PIN: enter the old one again.
 2. If necessary enter the FTP settings again (section 2) and press **Save FTP Settings**. **Untick Auto-backup on save first**, so that the empty state does not overwrite the backup.
 3. Press **Restore Now** and read the message. It names files that did not come.
-4. With firmware up to v2.3.1, **restart the Server right away** (take the power off for a moment). It reads the contacts, the state of the sensors, the list of Clients and the history settings again only at a start, and without a restart it writes its old ones over the restored files. Later firmware takes them up at once. It keeps what is newer than the backup: the readings since, and the people who have opted out since.
+4. With firmware up to v2.3.1, **restart the Server right away** (take the power off for a moment). It reads the contacts, the state of the sensors, the list of Clients and the history settings again only at a start, and without a restart it writes its old ones over the restored files. Later firmware takes them up at once. It keeps what is newer than the backup: the readings since, and the people who have opted out since. Only [a fixed address for the Server](ADVANCED_CONFIGURATION_GUIDE.md#a-fixed-address-for-the-server) waits for the next start.
 5. Check **Server Settings**, **Contacts** and one Client's configuration. If the dashboard shows the pause sign, press **Unpause**.
 
 **Restore on boot** does this at every start. Leave it off in normal use: with it on, every power cut takes the settings back to the last backup.
