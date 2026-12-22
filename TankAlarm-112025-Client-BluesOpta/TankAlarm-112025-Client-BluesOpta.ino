@@ -1429,6 +1429,7 @@ static void printConfigSummary();
 static void createDefaultConfig(ClientConfig &cfg);
 static bool loadConfigFromFlash(ClientConfig &cfg, bool *unread);
 static void initMonitorDefaults(MonitorConfig &mon, uint8_t index);
+static void resetMonitorForUpdate(MonitorConfig &mon, uint8_t index, bool added);
 static void parseMonitorFromJson(MonitorConfig &mon, JsonObjectConst t, uint8_t index);
 static bool saveConfigToFlash(const ClientConfig &cfg);
 static void printHardwareRequirements(const ClientConfig &cfg);
@@ -1444,6 +1445,7 @@ static void scheduleNextDailyReport();
 static void checkForFirmwareUpdate();
 static void enableDfuMode();
 static void pollForConfigUpdates();
+static void takeConfigText(JsonVariantConst value, char *out, size_t outSize);
 static void applyConfigUpdate(const JsonDocument &doc);
 static bool sendConfigAck(bool success, const char *message, const char *configVersion);
 static bool sendOtaReportNote(const char *st, const char *targetV, const char *reason);
@@ -3300,14 +3302,14 @@ static void createDefaultConfig(ClientConfig &cfg) {
 // ~150 lines of duplicated per-monitor JSON field parsing.
 //
 // Usage:
-//   loadConfigFromFlash:  initMonitorDefaults(mon, i);  parseMonitorFromJson(mon, t, i);
-//   applyConfigUpdate:    parseMonitorFromJson(mon, t, i);  // keeps existing values
+//   loadConfigFromFlash:  initMonitorDefaults(mon, i);           parseMonitorFromJson(mon, t, i);
+//   applyConfigUpdate:    resetMonitorForUpdate(mon, i, added);  parseMonitorFromJson(mon, t, i);
 // ============================================================================
 
 /**
  * Initialize a MonitorConfig with sensible defaults before JSON parsing.
- * Called during loadConfigFromFlash; not needed for applyConfigUpdate
- * (which preserves existing values for absent fields).
+ * Called during loadConfigFromFlash, and by resetMonitorForUpdate() for a
+ * configuration from the server.
  */
 static void initMonitorDefaults(MonitorConfig &mon, uint8_t index) {
   // Identity
@@ -3351,6 +3353,7 @@ static void initMonitorDefaults(MonitorConfig &mon, uint8_t index) {
   for (uint8_t r = 0; r < 4; ++r) {
     mon.relayMomentarySeconds[r] = 0;
   }
+  mon.relayMaxOnSeconds = 0;
 
   // Digital sensor
   mon.digitalTrigger[0] = '\0';
@@ -3383,6 +3386,9 @@ static void initMonitorDefaults(MonitorConfig &mon, uint8_t index) {
   mon.calTempF = 0.0f;
   mon.calVersion = 0;
 
+  // Unit: none named, which stands for inches (parseMonitorFromJson() sets the others)
+  mon.measurementUnit[0] = '\0';
+
   // Stuck sensor detection
   mon.stuckDetectionEnabled = true;
   // Unload tracking
@@ -3395,15 +3401,37 @@ static void initMonitorDefaults(MonitorConfig &mon, uint8_t index) {
 }
 
 /**
- * Parse monitor configuration fields from a JSON object into a MonitorConfig.
- * Uses "update if present" semantics: fields absent from JSON are left unchanged.
- * This allows the same function to serve both:
- *   - loadConfigFromFlash: MonitorConfig is pre-initialized via initMonitorDefaults()
- *   - applyConfigUpdate:   MonitorConfig already holds live values
+ * Make a monitor ready for its entry in a configuration from the server.
  *
- * Supports both old and new JSON field name variants for backwards compatibility:
- *   sensorInterface / sensor,  pulsePin / rpmPin,  pulsesPerUnit / pulsesPerRev,
- *   pulseSampleDurationMs / rpmSampleDurationMs,  pulseAccumulatedMode / rpmAccumulatedMode
+ * The configuration page leaves a key out when its setting is switched off: an alarm limit, the
+ * relay, the contents. So the monitor starts from the defaults here; taken over the live values,
+ * the entry would leave the old limit or the old relay in force. Kept from the live values is
+ * what no page has a field for: an entry without such a key says nothing about it. A monitor
+ * that was not there before has nothing to keep.
+ */
+static void resetMonitorForUpdate(MonitorConfig &mon, uint8_t index, bool added) {
+  const MonitorConfig was = mon;
+  initMonitorDefaults(mon, index);
+  if (added) {
+    return;
+  }
+  mon.hallEffectType = was.hallEffectType;
+  mon.hallEffectDetection = was.hallEffectDetection;
+  mon.pulseSampleDurationMs = was.pulseSampleDurationMs;
+  mon.pulseAccumulatedMode = was.pulseAccumulatedMode;
+  mon.expectedPulseRate = was.expectedPulseRate;
+  mon.trackUnloads = was.trackUnloads;
+  mon.unloadEmptyHeight = was.unloadEmptyHeight;
+  mon.unloadDropThreshold = was.unloadDropThreshold;
+  mon.unloadDropPercent = was.unloadDropPercent;
+  mon.unloadAlarmSms = was.unloadAlarmSms;
+  mon.unloadAlarmEmail = was.unloadAlarmEmail;
+}
+
+/**
+ * Parse monitor configuration fields from a JSON object into a MonitorConfig.
+ * Fields absent from the JSON are left as the caller set them: initMonitorDefaults() for a
+ * configuration from flash, resetMonitorForUpdate() for one from the server.
  */
 static void parseMonitorFromJson(MonitorConfig &mon, JsonObjectConst t, uint8_t index) {
   // ---- Identity ----
@@ -3536,8 +3564,10 @@ static void parseMonitorFromJson(MonitorConfig &mon, JsonObjectConst t, uint8_t 
   if (!t["relayMomentaryDurations"].isNull()) {
     JsonArrayConst durations = t["relayMomentaryDurations"].as<JsonArrayConst>();
     for (uint8_t r = 0; r < 4 && r < durations.size(); r++) {
-      uint16_t dur = durations[r].as<uint16_t>();
-      mon.relayMomentarySeconds[r] = (dur > 86400) ? (uint16_t)86400 : dur;
+      // The field holds up to 65535 s (18.2 h): a longer time is cut to that. Read as a uint16_t it
+      // would come out as 0, which stands for the default of 30 minutes.
+      const uint32_t dur = durations[r].as<uint32_t>();
+      mon.relayMomentarySeconds[r] = (dur > 65535UL) ? (uint16_t)65535 : (uint16_t)dur;
     }
   }
 
@@ -3652,12 +3682,11 @@ static void parseMonitorFromJson(MonitorConfig &mon, JsonObjectConst t, uint8_t 
   }
 
   // ---- Measurement unit (for display/reporting) ----
-  // Explicit field takes priority; otherwise derive from object type and sensor config
+  // Explicit field takes priority; otherwise derived from the object type
   const char *muStr = t["measurementUnit"].as<const char *>();
   if (muStr && muStr[0] != '\0') {
     strlcpy(mon.measurementUnit, muStr, sizeof(mon.measurementUnit));
-  } else if (mon.measurementUnit[0] == '\0' || mon.objectType != OBJECT_TANK) {
-    // Derive from context if not already set, or if non-tank type still has default "inches"
+  } else {
     switch (mon.objectType) {
       case OBJECT_GAS:
         // Gas pressure: use sensor range unit (PSI, bar, etc.), normalized to lowercase
@@ -3675,13 +3704,9 @@ static void parseMonitorFromJson(MonitorConfig &mon, JsonObjectConst t, uint8_t 
         strlcpy(mon.measurementUnit, "gpm", sizeof(mon.measurementUnit));
         break;
       default:
-        // Tank and others: use sensor range unit if non-tank, otherwise inches
-        if (mon.sensorInterface == SENSOR_CURRENT_LOOP && mon.sensorRangeUnit[0] != '\0'
-            && strcmp(mon.sensorRangeUnit, "PSI") != 0) {
-          // Current loop with non-default range unit
-          strlcpy(mon.measurementUnit, mon.sensorRangeUnit, sizeof(mon.measurementUnit));
-        }
-        // For sensors with PSI pressure sensors, leave empty — server converts PSI→inches
+        // A level is worked out in inches, whatever unit the sensor's range is given in (m, bar,
+        // PSI): no unit is named, and the server shows inches.
+        mon.measurementUnit[0] = '\0';
         break;
     }
   }
@@ -4190,6 +4215,10 @@ static bool saveConfigToFlash(const ClientConfig &cfg) {
       t["calTempCoef"] = cfg.monitors[i].calTempCoef;
       t["calTempF"] = cfg.monitors[i].calTempF;
       t["calVersion"] = cfg.monitors[i].calVersion;
+    }
+    // Save the unit, or one the config named itself would be lost at the next start
+    if (cfg.monitors[i].measurementUnit[0] != '\0') {
+      t["measurementUnit"] = cfg.monitors[i].measurementUnit;
     }
     // Save analog voltage range settings
     t["analogVoltageMin"] = cfg.monitors[i].analogVoltageMin;
@@ -5566,26 +5595,22 @@ static void attemptPendingConfigAckSend() {
   }
 }
 
+// Takes a text of a configuration over. A value that is missing or no text leaves what is there.
+static void takeConfigText(JsonVariantConst value, char *out, size_t outSize) {
+  const char *text = value.as<const char *>();
+  if (text) {
+    strlcpy(out, text, outSize);
+  }
+}
+
 static void applyConfigUpdate(const JsonDocument &doc) {
   bool hardwareChanged = false;
   const bool wasAwaiting = awaitingConfiguration();
   
-  if (!doc["site"].isNull()) {
-    strlcpy(gConfig.siteName, doc["site"].as<const char *>(), sizeof(gConfig.siteName));
-  }
-  if (!doc["deviceLabel"].isNull()) {
-    strlcpy(gConfig.deviceLabel, doc["deviceLabel"].as<const char *>(), sizeof(gConfig.deviceLabel));
-  }
-  if (!doc["serverFleet"].isNull()) {
-    strlcpy(gConfig.serverFleet, doc["serverFleet"].as<const char *>(), sizeof(gConfig.serverFleet));
-  }
-  if (!doc["clientFleet"].isNull()) {
-    const char *newFleet = doc["clientFleet"].as<const char *>();
-    if (newFleet && strcmp(gConfig.clientFleet, newFleet) != 0) {
-      strlcpy(gConfig.clientFleet, newFleet, sizeof(gConfig.clientFleet));
-      hardwareChanged = true;  // Fleet change requires Notecard hub.set reconfiguration
-    }
-  }
+  takeConfigText(doc["site"], gConfig.siteName, sizeof(gConfig.siteName));
+  takeConfigText(doc["deviceLabel"], gConfig.deviceLabel, sizeof(gConfig.deviceLabel));
+  takeConfigText(doc["serverFleet"], gConfig.serverFleet, sizeof(gConfig.serverFleet));
+  takeConfigText(doc["clientFleet"], gConfig.clientFleet, sizeof(gConfig.clientFleet));
   // Product UID: allow server to push a Notehub product UID to unconfigured devices
   if (!doc["productUid"].isNull()) {
     const char *newPuid = doc["productUid"].as<const char *>();
@@ -5594,18 +5619,18 @@ static void applyConfigUpdate(const JsonDocument &doc) {
       hardwareChanged = true;  // Product UID change requires Notecard hub.set reconfiguration
     }
   }
-  if (!doc["sampleSeconds"].isNull()) {
+  // Figures outside their range leave what is there: 0 seconds would sample in every pass of
+  // loop(), and an hour past 23 would put the daily report days ahead.
+  if (doc["sampleSeconds"].is<uint16_t>() && doc["sampleSeconds"].as<uint16_t>() > 0) {
     gConfig.sampleSeconds = doc["sampleSeconds"].as<uint16_t>();
   }
-  if (!doc["reportHour"].isNull()) {
+  if (doc["reportHour"].is<uint8_t>() && doc["reportHour"].as<uint8_t>() < 24) {
     gConfig.reportHour = doc["reportHour"].as<uint8_t>();
   }
-  if (!doc["reportMinute"].isNull()) {
+  if (doc["reportMinute"].is<uint8_t>() && doc["reportMinute"].as<uint8_t>() < 60) {
     gConfig.reportMinute = doc["reportMinute"].as<uint8_t>();
   }
-  if (!doc["dailyEmail"].isNull()) {
-    strlcpy(gConfig.dailyEmail, doc["dailyEmail"].as<const char *>(), sizeof(gConfig.dailyEmail));
-  }
+  takeConfigText(doc["dailyEmail"], gConfig.dailyEmail, sizeof(gConfig.dailyEmail));
   
   // Handle clear button configuration
   if (!doc["clearButtonPin"].isNull()) {
@@ -5746,6 +5771,9 @@ static void applyConfigUpdate(const JsonDocument &doc) {
     if (vinCfg["pollIntervalSec"].is<int>()) {
       gConfig.vinMonitor.pollIntervalSec = (uint16_t)vinCfg["pollIntervalSec"].as<int>();
     }
+    if (vinCfg["includeInDaily"].is<bool>()) {
+      gConfig.vinMonitor.includeInDailyReport = vinCfg["includeInDaily"].as<bool>();
+    }
     if (gConfig.vinMonitor.enabled && !wasEnabled) {
       gLastVinPollMillis = 0;  // Force immediate first read
       gVinVoltage = 0.0f;
@@ -5854,6 +5882,7 @@ static void applyConfigUpdate(const JsonDocument &doc) {
       memset(&gMonitorState[i], 0, sizeof(MonitorRuntime));
     }
 
+    const uint8_t oldCount = gConfig.monitorCount;
     gConfig.monitorCount = newCount;
     for (uint8_t i = 0; i < gConfig.monitorCount; ++i) {
       // Capture previous state before config update
@@ -5864,6 +5893,7 @@ static void applyConfigUpdate(const JsonDocument &doc) {
       uint8_t wasRelayMask = gConfig.monitors[i].relayMask;
 
       JsonObjectConst t = sensors[i];
+      resetMonitorForUpdate(gConfig.monitors[i], i, i >= oldCount);
       parseMonitorFromJson(gConfig.monitors[i], t, i);
 
       // BugFix 04022026: When alarmsEnabled transitions from true to false,
