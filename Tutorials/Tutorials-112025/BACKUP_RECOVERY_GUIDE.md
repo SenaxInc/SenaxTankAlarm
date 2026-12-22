@@ -184,7 +184,15 @@ A backup that was never restored is a hope. Twice a year:
 - [ ] Copy the folder to a second place outside the building
 - [ ] Compare the list in section 4 with reality
 
-With a spare Opta and Notecard you can go through section 6B once without touching the real system: leave the route's URL as it is, and the spare Server gets no notes from the Clients.
+### Rehearse a Restore on a Spare Opta
+
+> ⚠️ **Take the Notecard off the spare Opta first, with the power off.** A restored Server has your contacts and the configurations of your Clients. With a Notecard in your Notehub project it is a second Server: it sends daily reports, alarm reminders and "silent Client" texts to the same people, and it can send old configurations to the Clients. **Pause** does not stop all of that.
+
+1. Load the Server firmware on the spare, connect it to your network, open its dashboard, and set a PIN.
+2. Copy the content of the real Server's backup folder (`dev_<UID>`) into a folder named `server` beside it. That is where a Server without a Notecard looks.
+3. Enter the FTP settings with **Auto-backup on save** unticked. Press **Restore Now**, and restart.
+4. Compare **Server Settings**, **Contacts** and some Clients' configurations with the real Server.
+5. Delete the folder `server`. Leave the Notecard off until the spare has to replace the real Server (section 6).
 
 ---
 

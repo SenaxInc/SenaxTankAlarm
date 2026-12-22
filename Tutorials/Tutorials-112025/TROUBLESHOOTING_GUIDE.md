@@ -179,6 +179,7 @@ For a 4-20mA sensor look at the **mA** on its card first. It tells the sensor fr
 |---|---|
 | Sent less than two hours ago | Normal on solar. On grid power, wait 10 minutes |
 | Sent long ago, not confirmed | Route #2 in Notehub: open the `command.qo` of the Server and read its route log. If it was passed on, the Client has not been online since |
+| The Client's last report says CRITICAL_HIBERNATE, or a critical battery | In its lowest power state (below 11.5V) a Client takes no configuration. It does so again when the battery is back at 12.2V. If the battery is good and only a voltage divider reads too low, see [Wiring](WIRING_DIAGRAM.md#over-a-resistor-divider) |
 | **Retry Send to Notecard** is offered | The Server's own Notecard did not take it. Press it, and look at **Notecard Status** in the settings |
 | *Failed* in the Transmission Log | The Server has tried five times, once an hour, and has given up. Repair the connection, then save the configuration again |
 | Confirmed, but the Client behaves as before | Up to v2.3.1 the Client keeps a value that you *remove*: a limit you untick, a relay you delete. Set it to a harmless value instead, for example a high limit above the tank's top |

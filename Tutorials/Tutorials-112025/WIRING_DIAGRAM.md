@@ -189,7 +189,7 @@ Line settings: Modbus RTU, address 1, 9600 baud, 8N2. On the configuration page:
 
 ### Over a Resistor Divider
 
-> ⚠️ **Do not use the Voltage Divider setting with firmware up to v2.3.1.** The page suggests 22 kΩ and 47 kΩ. The Opta's input itself has 8.9 kΩ to minus, which the firmware does not count. A healthy 12.6V battery then reads about 4.3V, and the Client goes into CRITICAL_HIBERNATE: it stops reading its sensors and reports a critical battery.
+> ⚠️ **Do not use the Voltage Divider setting with firmware up to v2.3.1.** The page suggests 22 kΩ and 47 kΩ. The Opta's input itself has 8.9 kΩ to minus, which the firmware does not count. A healthy 12.6V battery then reads about 4.3V, and the Client goes into CRITICAL_HIBERNATE: it stops reading its sensors, reports a critical battery, and takes no new configuration, so the dashboard cannot undo it.
 
 ```
 Battery +  ──►  R1 (22 kΩ)  ──┬──►  Opta I1
@@ -199,7 +199,9 @@ Battery +  ──►  R1 (22 kΩ)  ──┬──►  Opta I1
 Battery -  ───────────────────┴──►  Opta -
 ```
 
-Later firmware counts the input's own resistance and can use this wiring. After connecting, compare the voltage on the dashboard with a multimeter before you leave the site.
+Later firmware counts the input's own resistance and can use this wiring. After connecting, and after every change of the resistor values or the input on the configuration page, compare the voltage on the dashboard with a multimeter **while somebody is at the site**. A reading that is far too low puts the Client to sleep.
+
+**If the Client sleeps on a good battery:** correct the setting on the dashboard and save it. Then take the divider's wire off the input at the Client. Without a voltage there the Client goes back to its normal state within 15 minutes, and takes the corrected configuration at its next check (up to 2 hours on solar). Then connect the wire again.
 
 ---
 

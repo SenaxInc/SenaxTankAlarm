@@ -161,7 +161,7 @@ A solar Client that knows its battery voltage saves power as the battery goes do
 |-------|-------|---------|--------------|
 | ECO | 12.0V | 12.4V | Samples half as often |
 | LOW POWER | 11.8V | 12.3V | Samples a quarter as often. Relays stay as they are |
-| HIBERNATE | 11.5V | 12.2V | No readings. Relays off. It wakes by itself when the battery recovers |
+| HIBERNATE | 11.5V | 12.2V | No readings. Relays off. Takes no new configuration and no command. It wakes by itself when the battery recovers |
 
 Firmware after v2.3.1 also makes the Notecard connect less often in these states: every 4 hours in ECO, every 12 hours below that. In v2.3.1 the Notecard still connects every hour, but the Client reads new configurations only every 4 or 12 hours.
 
