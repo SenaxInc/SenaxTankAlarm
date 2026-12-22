@@ -338,6 +338,10 @@ static unsigned long gLastSuccessfulNotecardComm = 0;
 // viewer sends back takes the place of the server's list.
 static String gViewerContacts;
 static double gViewerContactsSyncedEpoch = 0.0;
+// Whether that is the server's list. From a start until the first summary it is not (it is held in
+// memory only), nor when the newest list found no memory here. Nothing is changed then: the change
+// would go out with a list that lacks contacts, and take them from the server's.
+static bool gViewerContactsKnown = false;
 
 // ============================================================================
 // Server-styled web pages (v2.2.0) — visual language mirrors the main server
@@ -483,7 +487,7 @@ refreshData();refreshUpdateBanner();setInterval(refreshData,REFRESH_S*1000);setI
 })();
 </script></body></html>)HTML";
 
-static const char VIEWER_CONTACTS_HTML[] PROGMEM = R"HTML(<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Contacts - TankAlarm Viewer</title><style> :root{--primary:#0066cc;--primary-hover:#004c99;--bg:#f2f2f2;--card-bg:#ffffff;--text:#333333;--muted:#666666;--border:#cccccc;--danger:#cc0000;--card-border:#d7d7d7} body{font-family:system-ui,-apple-system,sans-serif;margin:0;background:var(--bg);color:var(--text);line-height:1.5} *{box-sizing:border-box} header{background:var(--card-bg);border-bottom:1px solid var(--border);position:sticky;top:0;z-index:100} .bar{max-width:1200px;margin:0 auto;padding:0.75rem 1rem;display:flex;align-items:center;gap:1.75rem} .brand{font-weight:700;font-size:1.1rem;white-space:nowrap;color:#201442} .header-actions{display:flex;flex-wrap:wrap;gap:0.75rem;row-gap:0.4rem;margin-left:auto} .pill{text-decoration:none;color:var(--text);padding:0.5rem 1rem;font-size:0.875rem;font-weight:600;background:var(--card-bg);border:1px solid var(--border);white-space:nowrap;transition:all 0.2s;margin:0.25rem} .pill:hover{background:#f0f0f0} .pill.secondary{color:var(--muted)} .pill.secondary:hover{background:#f7f7f7;color:var(--text)} button:focus-visible,a:focus-visible,input:focus-visible{outline:2px solid #1d4ed8;outline-offset:2px} @media (max-width:900px){.bar{flex-direction:column;align-items:flex-start;gap:0.75rem}.header-actions{width:100%;margin-left:0}} main{max-width:800px;margin:2.25rem auto;padding:0 1rem} .card{background:var(--card-bg);border:1px solid var(--card-border);border-radius:10px;padding:18px;margin-bottom:16px} .card h2{margin:0 0 6px;font-size:1.15rem} .note{font-size:0.85rem;color:var(--muted);margin-bottom:12px} .contact-row{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:10px 12px;border:1px solid var(--card-border);border-radius:8px;background:var(--bg);margin-bottom:8px;flex-wrap:wrap} .contact-name{font-weight:600} .contact-details{font-size:0.85rem;color:var(--muted)} .btn{background:var(--primary);color:#fff;border:none;padding:8px 16px;font-size:0.9rem;cursor:pointer;border-radius:4px} .btn:hover{background:var(--primary-hover)} .btn.danger{background:var(--danger)} .btn:disabled{opacity:0.5;cursor:default} .form-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:10px;margin-bottom:10px} .field span{display:block;font-size:0.8rem;color:var(--muted);margin-bottom:2px} .field input{width:100%;padding:8px;border:1px solid var(--border);border-radius:4px;font-size:0.95rem} .empty-state{color:var(--muted);padding:16px;text-align:center} #toast{position:fixed;bottom:2.25rem;right:2.25rem;background:var(--primary);color:#fff;padding:0.75rem 1.5rem;border:1px solid var(--border);opacity:0;visibility:hidden;transform:translateY(12px);pointer-events:none;transition:opacity 0.3s,transform 0.3s,visibility 0s 0.3s;z-index:200;max-width:min(420px,calc(100vw - 4.5rem))} #toast.show{opacity:1;visibility:visible;transform:none;transition:opacity 0.3s,transform 0.3s} @media (max-width:600px){#toast{right:1rem;left:1rem;bottom:1rem;max-width:none}} .sync-line{font-size:0.8rem;color:var(--muted);margin-top:8px} </style></head><body> <header><div class="bar"><div class="brand">TankAlarm Viewer</div><div class="header-actions"><a class="pill secondary" href="/">Dashboard</a><a class="pill" href="/contacts">Contacts</a></div></div></header> <main> <div class="card"><h2>Alarm Notification Contacts</h2><div class="note">Contacts added here are sent to the main server, stored as <strong>viewer contacts</strong> in its directory, and automatically enrolled to receive its alarm texts and emails. The server administrator can also view and edit these contacts. Changes may take a moment to sync.</div> <div id="contactList"><div class="empty-state">Loading&hellip;</div></div> <div class="sync-line" id="syncLine"></div></div> <div class="card"><h2>Add Contact</h2><div class="form-grid"><label class="field"><span>Name *</span><input id="cName" maxlength="60"></label><label class="field"><span>Phone (E.164, e.g. +15551234567)</span><input id="cPhone" maxlength="19"></label><label class="field"><span>Email</span><input id="cEmail" maxlength="254" type="email"></label></div><button class="btn" id="addBtn">+ Add Contact</button><div class="note" style="margin-top:8px;">Provide at least a phone number (for SMS alerts) or an email address. Maximum 12 viewer contacts.</div></div> </main> <div id="toast"></div> <script> function escapeHtml(s){return String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));} function showToast(msg,isErr){const t=document.getElementById('toast');t.textContent=msg;t.style.background=isErr?'#dc2626':'#0284c7';t.classList.add('show');clearTimeout(t._t);t._t=setTimeout(()=>t.classList.remove('show'),Math.max(3500,String(msg).split(' ').length*300));} function timeAgo(epoch){if(!epoch)return'never';const s=Math.max(0,Date.now()/1000-epoch);if(s<120)return'just now';if(s<3600)return Math.floor(s/60)+'m ago';return Math.floor(s/3600)+'h ago';} let contacts=[]; function render(){const host=document.getElementById('contactList');if(contacts.length===0){host.innerHTML='<div class="empty-state">No viewer contacts yet.</div>';return;}host.innerHTML=contacts.map((c,i)=>'<div class="contact-row"><div><div class="contact-name">'+escapeHtml(c.name)+'</div><div class="contact-details">'+(c.phone?escapeHtml(c.phone):'')+(c.phone&&c.email?' &middot; ':'')+(c.email?escapeHtml(c.email):'')+'</div></div><button class="btn danger" data-i="'+i+'">Remove</button></div>').join('');host.querySelectorAll('button[data-i]').forEach(b=>b.addEventListener('click',()=>removeContact(parseInt(b.dataset.i,10))));} function load(){return fetch('/api/contacts').then(r=>{if(!r.ok)throw new Error('the viewer answered '+r.status);return r.json();}).then(d=>{contacts=d.contacts||[];render();document.getElementById('syncLine').textContent=d.synced?('Last synced from server '+timeAgo(d.synced)):'Not yet synced from server.';}).catch(e=>showToast('Load failed: '+e.message,true));} function save(){return fetch('/api/contacts',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({contacts:contacts})}).then(r=>r.ok?r.json():r.text().then(t=>({success:false,message:t||('The viewer answered '+r.status)}))).catch(e=>({success:false,message:'Save failed: '+e.message})).then(d=>{if(d.success)showToast('Saved — syncing to server.');else showToast(d.message||'Save failed',true);return load().then(()=>!!d.success);});} function removeContact(i){if(!confirm('Remove '+contacts[i].name+' from alarm notifications?'))return;contacts.splice(i,1);render();save();} document.getElementById('addBtn').addEventListener('click',()=>{const name=document.getElementById('cName').value.trim();const phone=document.getElementById('cPhone').value.trim();const email=document.getElementById('cEmail').value.trim(); if(!name){showToast('Name is required',true);return;} if(!phone&&!email){showToast('Provide a phone number or email',true);return;} if(phone&&!/^\+[0-9]{7,15}$/.test(phone)){showToast('Phone must be E.164 format, e.g. +15551234567',true);return;}if(email&&!document.getElementById('cEmail').checkValidity()){showToast('This is no email address: '+email,true);return;} if(contacts.length>=12){showToast('Maximum 12 viewer contacts',true);return;} contacts.push({name:name,phone:phone,email:email});render();save().then(ok=>{if(ok){document.getElementById('cName').value='';document.getElementById('cPhone').value='';document.getElementById('cEmail').value='';}});}); load();setInterval(load,120000); </script></body></html>)HTML";
+static const char VIEWER_CONTACTS_HTML[] PROGMEM = R"HTML(<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Contacts - TankAlarm Viewer</title><style> :root{--primary:#0066cc;--primary-hover:#004c99;--bg:#f2f2f2;--card-bg:#ffffff;--text:#333333;--muted:#666666;--border:#cccccc;--danger:#cc0000;--card-border:#d7d7d7} body{font-family:system-ui,-apple-system,sans-serif;margin:0;background:var(--bg);color:var(--text);line-height:1.5} *{box-sizing:border-box} header{background:var(--card-bg);border-bottom:1px solid var(--border);position:sticky;top:0;z-index:100} .bar{max-width:1200px;margin:0 auto;padding:0.75rem 1rem;display:flex;align-items:center;gap:1.75rem} .brand{font-weight:700;font-size:1.1rem;white-space:nowrap;color:#201442} .header-actions{display:flex;flex-wrap:wrap;gap:0.75rem;row-gap:0.4rem;margin-left:auto} .pill{text-decoration:none;color:var(--text);padding:0.5rem 1rem;font-size:0.875rem;font-weight:600;background:var(--card-bg);border:1px solid var(--border);white-space:nowrap;transition:all 0.2s;margin:0.25rem} .pill:hover{background:#f0f0f0} .pill.secondary{color:var(--muted)} .pill.secondary:hover{background:#f7f7f7;color:var(--text)} button:focus-visible,a:focus-visible,input:focus-visible{outline:2px solid #1d4ed8;outline-offset:2px} @media (max-width:900px){.bar{flex-direction:column;align-items:flex-start;gap:0.75rem}.header-actions{width:100%;margin-left:0}} main{max-width:800px;margin:2.25rem auto;padding:0 1rem} .card{background:var(--card-bg);border:1px solid var(--card-border);border-radius:10px;padding:18px;margin-bottom:16px} .card h2{margin:0 0 6px;font-size:1.15rem} .note{font-size:0.85rem;color:var(--muted);margin-bottom:12px} .contact-row{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:10px 12px;border:1px solid var(--card-border);border-radius:8px;background:var(--bg);margin-bottom:8px;flex-wrap:wrap} .contact-name{font-weight:600} .contact-details{font-size:0.85rem;color:var(--muted)} .btn{background:var(--primary);color:#fff;border:none;padding:8px 16px;font-size:0.9rem;cursor:pointer;border-radius:4px} .btn:hover{background:var(--primary-hover)} .btn.danger{background:var(--danger)} .btn:disabled{opacity:0.5;cursor:default} .form-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:10px;margin-bottom:10px} .field span{display:block;font-size:0.8rem;color:var(--muted);margin-bottom:2px} .field input{width:100%;padding:8px;border:1px solid var(--border);border-radius:4px;font-size:0.95rem} .empty-state{color:var(--muted);padding:16px;text-align:center} #toast{position:fixed;bottom:2.25rem;right:2.25rem;background:var(--primary);color:#fff;padding:0.75rem 1.5rem;border:1px solid var(--border);opacity:0;visibility:hidden;transform:translateY(12px);pointer-events:none;transition:opacity 0.3s,transform 0.3s,visibility 0s 0.3s;z-index:200;max-width:min(420px,calc(100vw - 4.5rem))} #toast.show{opacity:1;visibility:visible;transform:none;transition:opacity 0.3s,transform 0.3s} @media (max-width:600px){#toast{right:1rem;left:1rem;bottom:1rem;max-width:none}} .sync-line{font-size:0.8rem;color:var(--muted);margin-top:8px} </style></head><body> <header><div class="bar"><div class="brand">TankAlarm Viewer</div><div class="header-actions"><a class="pill secondary" href="/">Dashboard</a><a class="pill" href="/contacts">Contacts</a></div></div></header> <main> <div class="card"><h2>Alarm Notification Contacts</h2><div class="note">Contacts added here are sent to the main server, stored as <strong>viewer contacts</strong> in its directory, and automatically enrolled to receive its alarm texts and emails. The server administrator can also view and edit these contacts. Changes may take a moment to sync.</div> <div id="contactList"><div class="empty-state">Loading&hellip;</div></div> <div class="sync-line" id="lockLine"></div><div class="sync-line" id="syncLine"></div></div> <div class="card"><h2>Add Contact</h2><div class="form-grid"><label class="field"><span>Name *</span><input id="cName" maxlength="60"></label><label class="field"><span>Phone (E.164, e.g. +15551234567)</span><input id="cPhone" maxlength="19"></label><label class="field"><span>Email</span><input id="cEmail" maxlength="254" type="email"></label></div><button class="btn" id="addBtn">+ Add Contact</button><div class="note" style="margin-top:8px;">Provide at least a phone number (for SMS alerts) or an email address. Maximum 12 viewer contacts.</div></div> </main> <div id="toast"></div> <script> function escapeHtml(s){return String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));} function showToast(msg,isErr){const t=document.getElementById('toast');t.textContent=msg;t.style.background=isErr?'#dc2626':'#0284c7';t.classList.add('show');clearTimeout(t._t);t._t=setTimeout(()=>t.classList.remove('show'),Math.max(3500,String(msg).split(' ').length*300));} function timeAgo(epoch){if(!epoch)return'never';const s=Math.max(0,Date.now()/1000-epoch);if(s<120)return'just now';if(s<3600)return Math.floor(s/60)+'m ago';return Math.floor(s/3600)+'h ago';} let contacts=[];let locked='The contacts are not loaded yet.'; function render(){const host=document.getElementById('contactList');document.getElementById('lockLine').textContent=contacts.length?locked:'';if(contacts.length===0){host.innerHTML='<div class="empty-state">'+escapeHtml(locked||'No viewer contacts yet.')+'</div>';return;}host.innerHTML=contacts.map((c,i)=>'<div class="contact-row"><div><div class="contact-name">'+escapeHtml(c.name)+'</div><div class="contact-details">'+(c.phone?escapeHtml(c.phone):'')+(c.phone&&c.email?' &middot; ':'')+(c.email?escapeHtml(c.email):'')+'</div></div><button class="btn danger" data-i="'+i+'">Remove</button></div>').join('');host.querySelectorAll('button[data-i]').forEach(b=>b.addEventListener('click',()=>removeContact(parseInt(b.dataset.i,10))));} function load(){return fetch('/api/contacts').then(r=>{if(!r.ok)throw new Error('the viewer answered '+r.status);return r.json();}).then(d=>{contacts=d.contacts||[];locked=d.known?'':'This viewer does not have the server\'s newest contacts yet, so they cannot be changed here. Press Request Update on the dashboard and look again in a few minutes.';render();document.getElementById('syncLine').textContent=d.synced?('Last synced from server '+timeAgo(d.synced)):'Not yet synced from server.';}).catch(e=>{locked='The contacts could not be loaded, so they cannot be changed. Reload the page and try again.';render();showToast('Load failed: '+e.message,true);});} function save(){return fetch('/api/contacts',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({contacts:contacts})}).then(r=>r.ok?r.json():r.text().then(t=>({success:false,message:t||('The viewer answered '+r.status)}))).catch(e=>({success:false,message:'Save failed: '+e.message})).then(d=>{if(d.success)showToast('Saved — syncing to server.');else showToast(d.message||'Save failed',true);return load().then(()=>!!d.success);});} /* A change goes out with the whole list, and the server drops the contacts that it lacks. */ function mayChange(){if(locked)showToast(locked,true);return !locked;} function removeContact(i){if(!mayChange())return;if(!confirm('Remove '+contacts[i].name+' from alarm notifications?'))return;contacts.splice(i,1);render();save();} document.getElementById('addBtn').addEventListener('click',()=>{if(!mayChange())return;const name=document.getElementById('cName').value.trim();const phone=document.getElementById('cPhone').value.trim();const email=document.getElementById('cEmail').value.trim(); if(!name){showToast('Name is required',true);return;} if(!phone&&!email){showToast('Provide a phone number or email',true);return;} if(phone&&!/^\+[0-9]{7,15}$/.test(phone)){showToast('Phone must be E.164 format, e.g. +15551234567',true);return;}if(email&&!document.getElementById('cEmail').checkValidity()){showToast('This is no email address: '+email,true);return;} if(contacts.length>=12){showToast('Maximum 12 viewer contacts',true);return;} contacts.push({name:name,phone:phone,email:email});render();save().then(ok=>{if(ok){document.getElementById('cName').value='';document.getElementById('cPhone').value='';document.getElementById('cEmail').value='';}});}); load();setInterval(load,120000); </script></body></html>)HTML";
 
 static void initializeNotecard();
 static void initializeEthernet();
@@ -507,6 +511,7 @@ static void sendSensorJson(EthernetClient &client);
 static void handleContactsGet(EthernetClient &client);
 static void handleContactsPost(EthernetClient &client, const String &body);
 static void handleRequestUpdatePost(EthernetClient &client);
+static bool wholeText(JsonVariantConst source, String &out);
 static bool viewerSendNote(const char *file, JsonDocument &doc);
 static void ensureTimeSync();
 static double currentEpoch();
@@ -1280,6 +1285,10 @@ static bool readHttpRequest(EthernetClient &client, String &method, String &path
         safeSleep(1);  // Yield CPU + kick watchdog while waiting for more data
       }
     }
+    // A character that found no memory is missing, and what is left may still be read as JSON.
+    if (body.length() != readBytes) {
+      return false;
+    }
   }
 
   return true;
@@ -1312,6 +1321,7 @@ static void respondStatus(EthernetClient &client, int status, const char *messag
     case 404: client.println(F("Not Found")); break;
     case 413: client.println(F("Payload Too Large")); break;
     case 500: client.println(F("Internal Server Error")); break;
+    case 503: client.println(F("Service Unavailable")); break;
     default: client.println(F("Error")); break;
   }
   client.println(F("Content-Type: text/plain"));
@@ -1429,6 +1439,18 @@ static void sendSensorJson(EthernetClient &client) {
 // Outbound notes + contact management (v2.2.0)
 // ============================================================================
 
+// The JSON of `source` in `out`, or false with `out` as it was. What finds no memory is missing from
+// a String, and serializeJson() does not tell: its count is the same.
+static bool wholeText(JsonVariantConst source, String &out) {
+  String text;
+  serializeJson(source, text);
+  if (text.length() == 0 || text.length() != measureJson(source)) {
+    return false;
+  }
+  out = std::move(text);
+  return true;
+}
+
 // Queue a note to Notehub with sync:true. Returns true when the Notecard accepted it.
 // No offline buffering: callers surface failures to the UI so the user can retry.
 static bool viewerSendNote(const char *file, JsonDocument &doc) {
@@ -1437,7 +1459,8 @@ static bool viewerSendNote(const char *file, JsonDocument &doc) {
   }
   doc["_sv"] = NOTEFILE_SCHEMA_VERSION;
   String payload;
-  if (serializeJson(doc, payload) == 0) {
+  if (doc.overflowed() || !wholeText(doc, payload)) {
+    Serial.println(F("viewerSendNote: no memory for the note"));
     return false;
   }
   J *req = notecard.newRequest("note.add");
@@ -1475,17 +1498,22 @@ static bool viewerSendNote(const char *file, JsonDocument &doc) {
   return ok;
 }
 
-// GET /api/contacts — the viewer's copy of its server-stored contacts.
+// GET /api/contacts — the viewer's copy of its server-stored contacts, and whether it is the
+// server's list ("known"). The page sends back all that it gets here, so it gets all or an error.
 static void handleContactsGet(EthernetClient &client) {
   JsonDocument doc;
   doc["synced"] = (uint32_t)gViewerContactsSyncedEpoch;
+  doc["known"] = gViewerContactsKnown;
   if (gViewerContacts.length() > 0) {
     doc["contacts"] = serialized(gViewerContacts.c_str());
   } else {
     doc["contacts"].to<JsonArray>();
   }
   String out;
-  serializeJson(doc, out);
+  if (doc.overflowed() || !wholeText(doc, out)) {
+    respondStatus(client, 503, "The viewer is short of memory. Try again in a minute.");
+    return;
+  }
   respondJson(client, out);
 }
 
@@ -1494,9 +1522,18 @@ static void handleContactsGet(EthernetClient &client) {
 // "viewer" and enrolls them as recipients of its alarm texts and emails; the authoritative
 // list returns in the next viewer summary (field "vc").
 static void handleContactsPost(EthernetClient &client, const String &body) {
+  static const char SHORT_OF_MEMORY[] = "The viewer is short of memory, so nothing was saved. Try again in a minute.";
+  if (!gViewerContactsKnown) {
+    respondStatus(client, 503,
+                  "This viewer does not have the server's newest contacts, so nothing was saved. "
+                  "Press Request Update on the dashboard and try again in a few minutes.");
+    return;
+  }
   JsonDocument doc;
-  if (deserializeJson(doc, body)) {
-    respondStatus(client, 400, "Invalid JSON");
+  const DeserializationError err = deserializeJson(doc, body);
+  if (err) {
+    const bool noMemory = (err == DeserializationError::NoMemory);
+    respondStatus(client, noMemory ? 503 : 400, noMemory ? SHORT_OF_MEMORY : "Invalid JSON");
     return;
   }
   JsonArrayConst incoming = doc["contacts"];
@@ -1536,6 +1573,14 @@ static void handleContactsPost(EthernetClient &client, const String &body) {
     if (email[0] != '\0') o["email"] = email;
   }
 
+  // The note and this viewer's own copy have to be whole before anything goes out: the server takes
+  // away the contacts that a list lacks.
+  String list;
+  if (note.overflowed() || !wholeText(arr, list)) {
+    respondStatus(client, 503, SHORT_OF_MEMORY);
+    return;
+  }
+
   // Queue to the server first — only adopt locally when the note was accepted, so the
   // local view never silently diverges from what the server will store.
   bool queued = viewerSendNote(VIEWER_CONTACTS_OUTBOX_FILE, note);
@@ -1544,8 +1589,7 @@ static void handleContactsPost(EthernetClient &client, const String &body) {
   response["success"] = queued;
   response["queued"] = queued;
   if (queued) {
-    gViewerContacts = String();
-    serializeJson(arr, gViewerContacts);
+    gViewerContacts = std::move(list);
     response["message"] = "Contacts queued to server";
     Serial.print(F("Viewer contacts queued to server ("));
     Serial.print((unsigned)arr.size());
@@ -1660,6 +1704,7 @@ static void fetchViewerSummary() {
         if (delRsp) notecard.deleteResponse(delRsp);
       }
     } else {
+      gViewerContactsKnown = false;  // the note may have held a newer list than this viewer has
       Serial.println(F("Deleting malformed summary note"));
       J *delReq = notecard.newRequest("note.get");
       if (delReq) {
@@ -1765,9 +1810,16 @@ static void handleViewerSummary(JsonDocument &doc, double epoch) {
   // v2.2.0: viewer-managed contacts echoed back by the server (authoritative list,
   // including any admin-side edits made on the server's contact directory).
   if (doc["vc"].is<JsonArray>()) {
-    gViewerContacts = String();
-    serializeJson(doc["vc"], gViewerContacts);
-    gViewerContactsSyncedEpoch = gLastSummaryFetchEpoch;
+    gViewerContactsKnown = wholeText(doc["vc"], gViewerContacts);
+    if (gViewerContactsKnown) {
+      gViewerContactsSyncedEpoch = gLastSummaryFetchEpoch;
+    } else {
+      Serial.println(F("Viewer contacts: no memory for the server's list, the one before stays"));
+    }
+  } else if (!(doc["vcu"] | false)) {
+    // The server has no contacts, and is one up to v2.3.1, which sends no empty list. (With "vcu"
+    // it has some that it could not read just then: what this viewer knows of them stays as it is.)
+    gViewerContactsKnown = true;
   }
 
   Serial.print(F("Viewer summary applied ("));

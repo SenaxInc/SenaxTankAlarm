@@ -6,7 +6,7 @@ Where that logic is in a sketch and in no header, a suite builds it from the ske
 
 Each suite lives in its own folder, `tests/host/<suite>/`, with a `Makefile` that has a `test` target. The `host-tests` job in `.github/workflows/arduino-ci-112025.yml` runs `make -C tests/host/<suite> test` for every suite and fails the workflow if any test fails. `build-firmware` waits for this job. All of them are listed [at the end](#all-suites).
 
-Suites that need ArduinoJson receive its `src` folder as `ARDUINOJSON_DIR`. The host tests pin ArduinoJson v7.4.3, which CI clones; the firmware jobs install the latest release. `panel_server` also needs ArduinoCore-API (the Arduino API that the Opta's core is built on), which it receives in a folder as `ARDUINO_HOST_DIR` (see below).
+Suites that need ArduinoJson receive its `src` folder as `ARDUINOJSON_DIR`. The host tests pin ArduinoJson v7.4.3, which CI clones; the firmware jobs install the latest release. `panel_server` and `viewer_notes` also need ArduinoCore-API (the Arduino API that the Opta's core is built on), which they receive in a folder as `ARDUINO_HOST_DIR` (see below).
 
 A suite may use another tool the Ubuntu runner provides. `email_bridge` runs the Google Apps Script email bridge from the server's `/email-setup` page under node (18 or later), with stubs for the Apps Script services; run it with `node tests/host/email_bridge/email_bridge_test.js`. `optaview` runs the OptaView headers against a simulated SunSaver MPPT in two test programs, one for the Modbus core and the console and one for the web server, and first uses python3 to lint the register profile and to check that the copies of the profile and of the web page that are embedded in the sketch are current. Its `browser-test` target drives OptaView's web page in Chromium and needs Node.js and Playwright, so it is not part of `test`: the `optaview-page` job of the same workflow runs it (see `OptaView/README.md`).
 
@@ -27,7 +27,7 @@ git clone --depth 1 --branch v7.4.3 https://github.com/bblanchon/ArduinoJson.git
 make -C tests/host/<suite> test ARDUINOJSON_DIR=/tmp/ArduinoJson/src
 ```
 
-`panel_server` builds on Linux and WSL only, with glibc: its harness makes the files whose reads or seeks fail with glibc's `fopencookie()`, which macOS does not have. It also needs ArduinoCore-API, at the release that CI clones (its `String.h` and `String.cpp` are the ones the Opta's core brings):
+`panel_server` builds on Linux and WSL only, with glibc: its harness makes the files whose reads or seeks fail with glibc's `fopencookie()`, which macOS does not have. It also needs ArduinoCore-API, at the release that CI clones (its `String.h` and `String.cpp` are the ones the Opta's core brings), and so does `viewer_notes`:
 
 ```bash
 git clone --depth 1 --branch 1.5.2 https://github.com/arduino/ArduinoCore-API.git /tmp/arduino-host/ArduinoCore-API
@@ -78,7 +78,7 @@ Most C++ suites test headers with no Arduino or mbed dependencies: the code unde
 | `stored_file` | A stored file that is there but cannot be read is never written over, and only a flash without a file system is formatted (`TankAlarm_StoredFile.h`) |
 | `tools` | `lift_from_sketch.py`, which the other suites use to copy code out of the sketches |
 | `viewer_dashboard` | The viewer's dashboard page |
-| `viewer_notes` | What the viewer and the server send each other: the summary, the contacts of the viewer's page and what the server's admin set for them (also when memory runs out on the server), the viewer's network profile, "Request Update"; and the viewer's contacts page as a person uses it |
+| `viewer_notes` | What the viewer and the server send each other: the summary, the contacts of the viewer's page and what the server's admin set for them (also when memory runs out on either side, and before the viewer has the server's list), the viewer's network profile, "Request Update"; and the viewer's contacts page as a person uses it |
 | `viewer_print` | The viewer's printed page, and that it states a reading as the dashboard does (`TankAlarm_ViewerPrint.h`); when it is printed, and a printer that is off or stops in the middle |
 | `warm_store` | The server's daily history files and its list of archived clients (`WarmTierStore.h`) |
 | `web_answer` | How the server and the viewer send an answer to a browser (`TankAlarm_WebAnswer.h`): pages, the stylesheet, JSON documents and a CSV file arrive whole, and a browser that goes silent, or takes only a little at a time, does not hold `loop()` until the watchdog restarts the device |

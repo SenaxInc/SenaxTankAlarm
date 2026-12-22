@@ -13,7 +13,8 @@
 //   url      path and query of the page ('/' if left out)
 //   now      the clock at the start, in seconds since 1970
 //   answer   (request) => { status, json | text } for every request; request = { method, path,
-//            query (URLSearchParams), body (parsed JSON, or the text), headers }. Nothing: 404
+//            query (URLSearchParams), body (parsed JSON, or the text), headers }. Nothing: 404.
+//            A promise of the answer is one that is still on its way
 //   storage  what localStorage holds beside a login's two entries (null: no login either)
 //   confirm  (text) => true | false; without it every question is answered with yes
 //
@@ -486,7 +487,7 @@ async function open(sketch, name, options = {}) {
       new Headers(init.headers || {}).forEach((v, k) => { headers[k] = v; });
       const request = { method: init.method || 'GET', path: url.pathname, query: url.searchParams, body: body(init.body), headers };
       page.requests.push(request);
-      const answer = (options.answer && options.answer(request)) || { status: 404, text: 'Not Found' };
+      const answer = (options.answer && await options.answer(request)) || { status: 404, text: 'Not Found' };
       if (answer.lost) throw new TypeError('Failed to fetch');
       const text = answer.json !== undefined ? JSON.stringify(answer.json) : answer.text || '';
       return new Response(text, { status: answer.status || 200 });

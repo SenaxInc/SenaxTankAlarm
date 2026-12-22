@@ -39,12 +39,16 @@ const test = (name, run) => tests.push({ name, run });
 const ANN = { id: 'vc_1_0', name: 'Ann', phone: '+19185550102' };
 const BEN = { id: 'vc_1_1', name: 'Ben <b>', phone: '+19185550103', email: 'ben@example.org' };
 
-// The viewer: its list, and what it answers a save instead of taking it (null: it takes it).
+// The viewer: its list, whether that is the server's (`known`), and what it answers a save instead
+// of taking it (null: it takes it).
 function viewer(contacts) {
-  const v = { contacts, refuses: null, away: false, saves: 0 };
+  const v = { contacts, known: true, synced: NOW - 300, refuses: null, away: false, busy: false, saves: 0 };
   v.answer = (request) => {
     if (v.away) return { lost: true };
-    if (request.method === 'GET') return { json: { synced: NOW - 300, contacts: v.contacts } };
+    if (request.method === 'GET') {
+      if (v.busy) return { status: 503, text: 'The viewer is short of memory. Try again in a minute.' };
+      return { json: { synced: v.synced, known: v.known, contacts: v.contacts } };
+    }
     ++v.saves;
     if (v.refuses) return v.refuses;
     v.contacts = request.body.contacts.map((c, i) => Object.assign({ id: 'vc_2_' + i }, c));
@@ -129,6 +133,96 @@ test('the viewer does not answer', async () => {
   check('told', /failed/.test(toast(page)), toast(page));
   checkEq('what was typed is still there', page.$('#cName').value, 'Cy');
   page.close();
+});
+
+// A change goes out with all that the page has, and the server drops the contacts that this lacks.
+test('nothing can be changed before the server\u2019s list is here', async () => {
+  // The viewer has started since the last summary.
+  const v = viewer([]);
+  v.known = false;
+  v.synced = 0;
+  let asked = 0;
+  const page = await openPage(v, { confirm: () => { ++asked; return true; } });
+  const place = () => page.$('#contactList').textContent;
+  check('told in its place', /does not have the server's newest contacts/.test(place()) && /Request Update/.test(place()), place());
+  await add(page, 'Cy', '+19185550104', '');
+  check('and at a try', /Request Update/.test(toast(page)), toast(page));
+  checkEq('nothing sent', v.saves, 0);
+  checkEq('what was typed is still there', page.$('#cName').value, 'Cy');
+  checkEq('nor does it stand there', names(page), []);
+  // The summary has come. The page looks every two minutes.
+  Object.assign(v, { known: true, synced: NOW + 60, contacts: [ANN, BEN] });
+  await page.run(121 * 1000);
+  checkEq('listed', names(page), ['Ann', 'Ben <b>']);
+  await page.click('#addBtn');
+  checkEq('added to them', page.sent('POST', '/api/contacts').map((r) => r.body.contacts.map((c) => c.name)), [['Ann', 'Ben <b>', 'Cy']]);
+  page.close();
+
+  // It has an older list: that is shown, with the reason why it stays as it is.
+  const older = viewer([ANN]);
+  older.known = false;
+  const shown = await openPage(older, { confirm: () => { ++asked; return true; } });
+  checkEq('shown', names(shown), ['Ann']);
+  check('with the reason', /newest contacts/.test(shown.$('#lockLine').textContent), shown.$('#lockLine').textContent);
+  await shown.click(shown.$$('.contact-row button')[0]);
+  checkEq('not removed', [names(shown), older.saves, asked], [['Ann'], 0, 0]);
+  shown.close();
+
+  // A server without contacts: the first one can be added.
+  const none = viewer([]);
+  const first = await openPage(none);
+  checkEq('none yet', first.$('#contactList').textContent, 'No viewer contacts yet.');
+  checkEq('no reason', first.$('#lockLine').textContent, '');
+  await add(first, 'Cy', '+19185550104', '');
+  checkEq('the first', names(first), ['Cy']);
+  first.close();
+});
+
+test('nothing can be changed while the list was not loaded', async () => {
+  // The answer is still on its way.
+  const slow = viewer([ANN, BEN]);
+  let arrive = null;
+  const early = await openPage(slow, {
+    answer: (request) => (arrive ? slow.answer(request) : new Promise((come) => { arrive = () => come(slow.answer(request)); })),
+  });
+  await add(early, 'Cy', '+19185550104', '');
+  checkEq('told', toast(early), 'The contacts are not loaded yet.');
+  checkEq('nothing sent', slow.saves, 0);
+  arrive();
+  await early.run(0);
+  checkEq('listed', names(early), ['Ann', 'Ben <b>']);
+  await early.click('#addBtn');
+  checkEq('and added to', names(early), ['Ann', 'Ben <b>', 'Cy']);
+  early.close();
+
+  for (const fault of ['away', 'busy']) {
+    // From the first
+    const v = viewer([ANN, BEN]);
+    v[fault] = true;
+    const page = await openPage(v);
+    check('told in its place', /could not be loaded/.test(page.$('#contactList').textContent), page.$('#contactList').textContent);
+    v[fault] = false;
+    await add(page, 'Cy', '+19185550104', '');
+    check('and at a try', /could not be loaded/.test(toast(page)), toast(page));
+    checkEq('nothing sent', v.saves, 0);
+    await page.run(121 * 1000);
+    await page.click('#addBtn');
+    checkEq('loaded since', names(page), ['Ann', 'Ben <b>', 'Cy']);
+
+    // Later: what stands there may be old by now.
+    v[fault] = true;
+    await page.run(121 * 1000);
+    checkEq('the list stays', names(page), ['Ann', 'Ben <b>', 'Cy']);
+    check('with the reason', /could not be loaded/.test(page.$('#lockLine').textContent), page.$('#lockLine').textContent);
+    v[fault] = false;
+    await page.click(page.$$('.contact-row button')[0]);
+    checkEq('not removed', [names(page), v.saves], [['Ann', 'Ben <b>', 'Cy'], 1]);
+    await page.run(121 * 1000);
+    checkEq('no reason any more', page.$('#lockLine').textContent, '');
+    await page.click(page.$$('.contact-row button')[0]);
+    checkEq('removed', names(page), ['Ben <b>', 'Cy']);
+    page.close();
+  }
 });
 
 test('what cannot be saved is not sent', async () => {

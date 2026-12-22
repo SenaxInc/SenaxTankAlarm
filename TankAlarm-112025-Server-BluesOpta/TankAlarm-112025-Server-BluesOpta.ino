@@ -20337,10 +20337,14 @@ static void publishViewerSummary() {
 
   // v2.2.0: echo the viewer-managed contacts (category "viewer") back to the viewer so
   // its /contacts page always reflects the authoritative server-side list — including
-  // edits made by the server admin on the contact directory.
+  // edits made by the server admin on the contact directory. The list goes out empty when
+  // there is none: the viewer lets people change it only once it knows what stands here.
   {
     JsonDocument contactsDoc;
-    if (loadContactsConfig(contactsDoc) && contactsDoc["contacts"].is<JsonArray>()) {
+    const TankAlarmStored found = readContactsConfig(contactsDoc);
+    if (found != TANKALARM_STORED_READ && found != TANKALARM_STORED_NONE) {
+      doc["vcu"] = true;  // there are contacts, unread or damaged: the viewer keeps what it has
+    } else {
       JsonArray vcArr = doc["vc"].to<JsonArray>();
       for (JsonVariant cv : contactsDoc["contacts"].as<JsonArray>()) {
         if (strcmp(cv["cat"] | "", "viewer") != 0) continue;
@@ -20441,7 +20445,8 @@ static void publishViewerSummary() {
   }
 
   String json;
-  if (serializeJson(doc, json) == 0) {
+  serializeJson(doc, json);
+  if (json.length() != measureJson(doc)) {  // cut short too: the count above is that of all of it
     Serial.println(F("Viewer summary serialization failed"));
     return;
   }

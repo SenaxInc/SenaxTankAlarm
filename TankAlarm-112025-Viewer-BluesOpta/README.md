@@ -42,6 +42,8 @@ Pictures: [WEBSITE_PREVIEW.md](WEBSITE_PREVIEW.md).
 
 **Contacts** (`/contacts`): up to 12 people with a phone number (such as `+15551234567`) or an email address. The list goes to the Server, which adds them to the recipients of its alarm texts and emails. They stand on the Server's **Contacts** page with the mark VIEWER and can be changed there too. What is set there for one of them, such as a choice of alarms or no texts, stays when the list is changed here. (On a Server up to v2.3.1 every change made here undoes it: the contacts then get every alarm again, by text and by email.) With several Viewers all share one list.
 
+After a restart the page has no contacts until the next summary, and none can be added or removed before it: press **Request Update** on the dashboard. **Firmware up to v2.3.1 shows "No viewer contacts yet" then and takes a change all the same, which removes everybody else on this list from the Server.** On it, change the list only while you see it.
+
 > ⚠️ **The Viewer's pages have no login.** Anyone in its network can read the levels and change this list, and so receive your alarm texts. Connect it only to a network whose users you trust, and never make it reachable from the internet.
 
 ## Its Network Address

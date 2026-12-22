@@ -273,6 +273,7 @@ function answersAt(now) {
     }),
     '/api/contacts': () => ({
       synced: now - 3 * HOUR,
+      known: true,
       contacts: contacts().contacts.map(({ id, name, phone, email }) => ({ id, name, phone, email })),
     }),
     '/api/github/update': () => ({ available: false, latestVersion: '2.3.1', currentVersion: '2.3.1', releaseUrl: '' }),

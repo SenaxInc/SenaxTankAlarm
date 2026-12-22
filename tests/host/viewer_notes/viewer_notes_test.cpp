@@ -29,9 +29,9 @@
 
 #include "Arduino.h"  // the suite's stub
 
-// The memory that the JSON documents ask for (ArduinoJson's allocator takes it through these two):
-// the test can refuse one request for it, or every one from there on. A block that is held can
-// still be made smaller, as on the board.
+// The memory that the JSON documents ask for (ArduinoJson's allocator takes it through these two),
+// and the Strings: the test can refuse one request for it, or every one from there on. A block that
+// is held can still be made smaller, as on the board.
 static unsigned long memoryAsked = 0;        // how many requests there were
 static unsigned long memoryRefusedFrom = 0;  // the first that is refused, and the last (0: none is)
 static unsigned long memoryRefusedTo = 0;
@@ -64,6 +64,16 @@ static void *hostRealloc(void *held, size_t size) {
 #include <ArduinoJson.h>
 #undef malloc
 #undef realloc
+// The Strings grow on the same memory: String.cpp is built with this for its realloc().
+extern "C" {
+void *tankStringRealloc(void *held, size_t size) { return hostRealloc(held, size); }
+// What else String.cpp takes from the board's core, for numbers. No String here is made of one.
+char *itoa(int, char *, int) { abort(); }
+char *ltoa(long, char *, int) { abort(); }
+char *utoa(unsigned, char *, int) { abort(); }
+char *ultoa(unsigned long, char *, int) { abort(); }
+char *dtostrf(double, signed char, unsigned char, char *) { abort(); }
+}
 
 #include "TankAlarm_WebAnswer.h"
 
@@ -224,11 +234,17 @@ struct Notecard {
 namespace viewer {
 
 struct EthernetClient : HostPrint {
+  std::string request;  // what the browser sends
+  size_t taken = 0;
+  int available() const { return (int)(request.size() - taken); }
+  bool connected() const { return true; }
+  int read() { return (unsigned char)request[taken++]; }
   size_t write(const uint8_t *data, size_t length) {
     printed.append((const char *)data, length);
     return length;
   }
 };
+static void safeSleep(unsigned long ms) { pass((double)ms / 1000.0); }
 
 static Notecard notecard;
 static double currentEpoch() { return now; }
@@ -242,7 +258,7 @@ static void respondStatus(EthernetClient &, int code, const char *message) {
 }
 static void respondJson(EthernetClient &, const String &body) {
   status = 200;
-  answer = body.c_str();
+  answer.assign(body.length() > 0 ? body.c_str() : "", body.length());  // no memory: no text at all
 }
 
 // The file of the network profile, and the network address (ethernet_link has tests of its own
@@ -326,13 +342,11 @@ static TankAlarmStored readContactsConfig(JsonDocument &doc) {
   doc.clear();
   if (!contactsRead) return TANKALARM_STORED_UNREAD;
   if (contactsFile.empty()) return TANKALARM_STORED_NONE;
-  if (deserializeJson(doc, contactsFile)) {  // no memory for it
-    doc.clear();
-    return TANKALARM_STORED_UNREAD;
-  }
-  return TANKALARM_STORED_READ;
+  const DeserializationError err = deserializeJson(doc, contactsFile);
+  if (!err) return TANKALARM_STORED_READ;
+  doc.clear();
+  return (err == DeserializationError::NoMemory) ? TANKALARM_STORED_UNREAD : TANKALARM_STORED_DAMAGED;
 }
-static bool loadContactsConfig(JsonDocument &doc) { return readContactsConfig(doc) == TANKALARM_STORED_READ; }
 static uint8_t storeContactsConfig(const JsonDocument &doc);
 static void holdViewerContacts(const JsonDocument &note, double, const char *why) {
   ++listsHeld;
@@ -417,6 +431,7 @@ static void startViewer() {
   gLastSuccessfulNotecardComm = 0;
   gViewerContacts = String();
   gViewerContactsSyncedEpoch = 0.0;
+  gViewerContactsKnown = false;
   gNetCfgStorageOk = true;
   gEthernetStarted = false;
   gConfig = ViewerConfig();
@@ -531,10 +546,26 @@ static JsonDocument viewerSensors() {
   return doc;
 }
 
+// The viewer gets this request (handleWebRequests()'s way for it).
+static void postOnTheViewer(const std::string &json) {
+  viewer::EthernetClient client;
+  client.request = "POST /api/contacts HTTP/1.1\r\nHost: 192.168.1.15\r\nContent-Length: " +
+                   std::to_string(json.size()) + "\r\n\r\n" + json;
+  String method, path, body;
+  size_t length = 0;
+  bool tooLarge = false;
+  if (!viewer::readHttpRequest(client, method, path, body, length, tooLarge)) {
+    viewer::respondStatus(client, 400, "Bad Request");
+  } else if (method == "POST" && path == "/api/contacts") {
+    viewer::handleContactsPost(client, body);
+  } else {
+    viewer::respondStatus(client, 404, "Not Found");
+  }
+}
+
 // Saves what the viewer's contacts page posts: its whole list
 static JsonDocument saveOnTheViewer(const JsonDocument &contacts) {
-  viewer::EthernetClient client;
-  viewer::handleContactsPost(client, String(text(contacts).c_str()));
+  postOnTheViewer(text(contacts));
   JsonDocument doc;
   if (viewer::status == 200) deserializeJson(doc, viewer::answer);
   return doc;
@@ -887,7 +918,6 @@ static void testLongContacts() {
 static void testContactsRefused() {
   startWithContacts();
   const std::string before = text(viewerContacts());
-  viewer::EthernetClient client;
 
   saveOnTheViewer(json("{\"contacts\":[{\"name\":\"Nobody\"}]}"));  // neither a phone nor an email
   CHECK(viewer::status == 400);
@@ -895,7 +925,7 @@ static void testContactsRefused() {
   CHECK(viewer::status == 400);
   saveOnTheViewer(json("{}"));
   CHECK(viewer::status == 400);
-  viewer::handleContactsPost(client, String("{\"contacts\":["));
+  postOnTheViewer("{\"contacts\":[");
   CHECK(viewer::status == 400);
   JsonDocument many;
   for (int i = 0; i < 13; ++i) many["contacts"].add<JsonObject>().set(json("{\"name\":\"N\",\"phone\":\"1\"}").as<JsonObjectConst>());
@@ -948,6 +978,203 @@ static void testContactsRefused() {
   toTheViewer();
   runViewer(31);
   CHECK_TEXT(text(viewerContacts()["contacts"]), text(json(before.c_str())["contacts"]));
+}
+
+// The viewer's list is in its memory only. What it sends is always the whole list, and the server
+// drops the contacts that this lacks: from a start until the server's list is here, a contact that
+// was added took all the others from the server.
+static void testContactsNotKnown() {
+  const JsonDocument cy = json("{\"name\":\"Cy\",\"phone\":\"+19185550104\"}");
+  startWithContacts();
+  CHECK(viewerContacts()["known"] == true);
+  startViewer();
+  JsonDocument page = viewerContacts();
+  CHECK(page["known"] == false && page["synced"] == 0 && page["contacts"].size() == 0);
+  page["contacts"].add(cy);
+  saveOnTheViewer(page);
+  CHECK(viewer::status == 503);
+  CHECK(viewer::answer.find("nothing was saved") != std::string::npos);
+  CHECK(viewer::answer.find("Request Update") != std::string::npos);
+  CHECK(viewer::notecard.outbox.empty());
+  CHECK_TEXT(text(viewerContacts()["contacts"]), "[]");
+  // As the page says: Request Update brings the list, and then it can be changed.
+  viewer::EthernetClient client;
+  viewer::handleRequestUpdatePost(client);
+  toTheServer();
+  toTheViewer();
+  runViewer(31);
+  page = viewerContacts();
+  CHECK(page["known"] == true && page["contacts"].size() == 2);
+  page["contacts"].add(cy);
+  CHECK(saveOnTheViewer(page)["success"] == true);
+  toTheServer();
+  CHECK(stored()["contacts"].size() == 4);
+
+  // A server that has no contacts at all says so, and the first one can be added here.
+  start();
+  server::publishViewerSummary();
+  CHECK(server::notecard.outbox.size() == 1);
+  CHECK(server::notecard.outbox[0].body.find("\"vc\":[]") != std::string::npos);
+  toTheViewer();
+  runViewer(31);
+  page = viewerContacts();
+  CHECK(page["known"] == true && page["synced"].as<double>() > 0.0 && page["contacts"].size() == 0);
+  page["contacts"].add(cy);
+  CHECK(saveOnTheViewer(page)["success"] == true);
+  toTheServer();
+  CHECK(stored()["contacts"].size() == 1);
+
+  // One up to v2.3.1 sends no list then.
+  start();
+  viewer::notecard.inbox.push_back("{\"sn\":\"Tulsa\",\"si\":\"dev:server\",\"sensors\":[]}");
+  runViewer(31);
+  CHECK(viewerContacts()["known"] == true && viewerContacts()["contacts"].size() == 0);
+
+  // The server cannot read its contacts, or they are damaged. A viewer that has started since still
+  // knows nothing; one that has the list keeps it, which may be the last copy there is.
+  for (int damaged = 0; damaged < 2; ++damaged) {
+    startWithContacts();
+    const std::string before = text(viewerContacts());
+    server::contactsRead = damaged != 0;
+    if (damaged) server::contactsFile = "{\"contacts\":[{\"id\":\"c1\"";
+    server::publishViewerSummary();
+    CHECK(server::notecard.outbox.size() == 1);
+    CHECK(server::notecard.outbox[0].body.find("\"vcu\":true") != std::string::npos);
+    CHECK(server::notecard.outbox[0].body.find("\"vc\":") == std::string::npos);
+    const std::string summary = server::notecard.outbox[0].body;
+    toTheViewer();
+    runViewer(31);
+    CHECK_TEXT(text(viewerContacts()), before);
+    startViewer();
+    viewer::notecard.inbox.push_back(summary);
+    runViewer(31);
+    CHECK(viewerContacts()["known"] == false);
+    saveOnTheViewer(json("{\"contacts\":[]}"));
+    CHECK(viewer::status == 503 && viewer::notecard.outbox.empty());
+  }
+}
+
+// Memory runs out on the viewer: each request for it is refused once, and once with all those that
+// come after it. A list that was cut short went to the server as if it were all of it, or stood here
+// until the next save sent it.
+static void testViewerShortOfMemory() {
+  const JsonDocument cy = json("{\"id\":\"vc_2_0\",\"name\":\"Cy\",\"phone\":\"+19185550104\"}");
+  startWithContacts();
+  const JsonDocument before = viewerContacts();
+  JsonDocument page = before;
+  page["contacts"].add(cy);
+  const std::string wanted = text(page["contacts"]);
+  saveOnTheViewer(page);
+  const std::string wantedNote = viewer::notecard.outbox[0].body;
+  CHECK_TEXT(text(json(wantedNote.c_str())["contacts"]), wanted);
+
+  // A save
+  int saved = 0, refused = 0;
+  for (int fromThereOn = 0; fromThereOn < 2; ++fromThereOn) {
+    for (unsigned long request = 1;; ++request) {
+      startWithContacts();
+      memoryAsked = 0;
+      memoryRefusedFrom = request;
+      memoryRefusedTo = fromThereOn ? ULONG_MAX : request;
+      postOnTheViewer(text(page));
+      memoryRefusedFrom = 0;
+      const bool wasRefused = memoryAsked >= request;
+      if (!viewer::notecard.outbox.empty()) {
+        CHECK(viewer::notecard.outbox.size() == 1);
+        CHECK_TEXT(viewer::notecard.outbox[0].body, wantedNote);
+        CHECK_TEXT(text(viewerContacts()["contacts"]), wanted);
+        ++saved;
+      } else {
+        // Nothing went out, and the page does not take it for saved.
+        CHECK(wasRefused);
+        JsonDocument told;
+        CHECK(viewer::status != 200 || deserializeJson(told, viewer::answer) || told["success"] == false);
+        CHECK_TEXT(text(viewerContacts()), text(before));
+        ++refused;
+        CHECK(saveOnTheViewer(page)["success"] == true);  // the next try
+        CHECK_TEXT(text(viewerContacts()["contacts"]), wanted);
+      }
+      if (!wasRefused) break;
+    }
+  }
+  CHECK(saved >= 5 && refused >= 100);
+  // Of a request that came whole, the page is not told that something is wrong with it.
+  for (unsigned long request = 1;; ++request) {
+    viewer::EthernetClient client;
+    startWithContacts();
+    const String body(text(page).c_str());
+    memoryAsked = 0;
+    memoryRefusedFrom = memoryRefusedTo = request;
+    viewer::handleContactsPost(client, body);
+    memoryRefusedFrom = 0;
+    CHECK(viewer::status == 503 || viewer::status == 200);
+    if (memoryAsked < request) break;
+  }
+
+  // The page asks for the list: it gets all of it, or an error.
+  int whole = 0;
+  refused = 0;
+  for (int fromThereOn = 0; fromThereOn < 2; ++fromThereOn) {
+    for (unsigned long request = 1;; ++request) {
+      viewer::EthernetClient client;
+      startWithContacts();
+      memoryAsked = 0;
+      memoryRefusedFrom = request;
+      memoryRefusedTo = fromThereOn ? ULONG_MAX : request;
+      viewer::handleContactsGet(client);
+      memoryRefusedFrom = 0;
+      if (viewer::status == 200) {
+        CHECK_TEXT(viewer::answer, text(before));
+        ++whole;
+      } else {
+        CHECK(viewer::status == 503);
+        ++refused;
+      }
+      if (memoryAsked < request) break;
+    }
+  }
+  CHECK(whole >= 2 && refused >= 10);
+
+  // A summary comes with a contact that the server's admin has added.
+  int taken = 0, missed = 0;
+  for (int fromThereOn = 0; fromThereOn < 2; ++fromThereOn) {
+    for (unsigned long request = 1;; ++request) {
+      startWithContacts();
+      JsonDocument admin = stored();
+      admin["contacts"].add(cy);
+      admin["contacts"][3]["cat"] = "viewer";
+      server::contactsFile = text(admin);
+      server::publishViewerSummary();
+      toTheViewer();
+      memoryAsked = 0;
+      memoryRefusedFrom = request;
+      memoryRefusedTo = fromThereOn ? ULONG_MAX : request;
+      viewer::fetchViewerSummary();
+      memoryRefusedFrom = 0;
+      CHECK(viewer::notecard.inbox.empty());
+      const bool wasRefused = memoryAsked >= request;
+      if (viewerContacts()["known"] == true) {
+        CHECK_TEXT(text(viewerContacts()["contacts"]), wanted);
+        ++taken;
+      } else {
+        // The list is the one before, and nothing can be made of it: a save would take the new
+        // contact from the server again. The next summary brings it.
+        CHECK(wasRefused);
+        CHECK_TEXT(text(viewerContacts()["contacts"]), text(before["contacts"]));
+        CHECK(viewerContacts()["synced"] == before["synced"]);
+        saveOnTheViewer(viewerContacts());
+        CHECK(viewer::status == 503 && viewer::notecard.outbox.empty());
+        ++missed;
+        server::publishViewerSummary();
+        toTheViewer();
+        runViewer(31);
+        CHECK(viewerContacts()["known"] == true);
+        CHECK_TEXT(text(viewerContacts()["contacts"]), wanted);
+      }
+      if (!wasRefused) break;
+    }
+  }
+  CHECK(taken >= 2 && missed >= 10);
 }
 
 // Memory runs out while the server takes up a list: each request for it is refused once, and once
@@ -1205,12 +1432,15 @@ static void testRequestUpdate() {
 }
 
 int main() {
+  CHECK(!viewer::gViewerContactsKnown);  // as the sketch starts
   testSummary();
   testSummaryInbox();
   testContactsRoundTrip();
   testContactChanges();
   testLongContacts();
   testContactsRefused();
+  testContactsNotKnown();
+  testViewerShortOfMemory();
   testContactsShortOfMemory();
   testAdminsChange();
   testNetworkProfile();
