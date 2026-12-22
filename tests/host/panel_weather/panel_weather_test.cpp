@@ -812,8 +812,13 @@ static void testLastSun() {
   CHECK_TEXT(lastSun(33), "12-19T21:30");
   CHECK_TEXT(lastSun(47), "12-19T14:00");  // from 08:00, where the first report ended
   CHECK_TEXT(lastSun(48), "not known");    // from before it
-  // A sun in a night that the profiles show without any: then the hours count alone.
-  CHECK_TEXT(lastSun(32), "12-19T23:00");
+  // Hours that leave the sun a time in which the profiles show none, as the night from 23:00 is: the reports
+  // and the hours do not agree, and nothing is told. So it is when a client went on from an old copy of its
+  // state, whose hours are too few. The half hour of `hours` before the alarm is the last that is looked at.
+  CHECK_TEXT(lastSun(32), "not known");                          // from 22:30 on the 19th to 08:12
+  CHECK_TEXT(lastSun(27), "not known");                          // from 03:30 on the 20th to 13:12
+  CHECK_TEXT(lastSun(27, "2026-12-21T16:59:59Z"), "not known");  // ... to 13:59
+  CHECK_TEXT(lastSun(27, "2026-12-21T17:00:00Z"), "12-20T14:00");
   // Polls that missed 14 hours of the day before the alarm: the sun can have gone that much earlier.
   addDay(&days, "2026-12-21T08:00:00Z", 28, 28, 10);
   CHECK_TEXT(lastSun(26), "12-19T14:30");  // from 15:00
@@ -848,19 +853,22 @@ static void testLastSun() {
   // polls covered them. 27 hours from the 21st at 08:00 leave three of those, so five came before the sun.
   addDay(&days, "2026-12-20T08:00:00Z", 28, 43, 8, '-');
   CHECK_TEXT(lastSun(26), "12-19T12:30");  // from 13:00
-  // The same where no profile has the sun.
+  // Where no profile has a sun for the hours, nothing is told: these would have it on the 20th between
+  // 05:00 and 14:12, and the last one was on the 19th up to 22:00.
   addDay(&days, "2026-12-20T08:00:00Z", 28, 43);
   addDay(&days, "2026-12-21T08:00:00Z", kNone, 0);
-  CHECK_TEXT(lastSun(26), "12-20T05:00");
+  CHECK_TEXT(lastSun(26), "not known");
+  CHECK_TEXT(lastSun(32), "not known");
+  CHECK_TEXT(lastSun(33), "12-19T21:30");
   // A day that tells of more time than it has, as one does when the client went on from a copy of before
   // the last report (coveredOf()): the hours of its alarms are not those since the sun either. That holds
   // while the hours reach back into that day, also from a day after it. Half an hour over is no such day.
   addDay(&days, "2026-12-21T08:00:00Z", 28, 28, 40);
   CHECK_TEXT(lastSun(26), "not known");
   CHECK_TEXT(lastSun(1), "not known");
-  addDay(&days, "2026-12-22T08:00:00Z", kNone, 0);
+  addDay(&days, "2026-12-22T08:00:00Z", 28, 28);
   CHECK_TEXT(lastSun(26, "2026-12-22T16:12:00Z"), "not known");
-  CHECK_TEXT(lastSun(22, "2026-12-22T16:12:00Z"), "12-21T09:00");  // within the 22nd's day
+  CHECK_TEXT(lastSun(22, "2026-12-22T16:12:00Z"), "12-21T14:00");  // within the 22nd's day: from 09:00
   days.clear();
   addDay(&days, "2026-12-18T08:00:00Z", 28, 43);
   addDay(&days, "2026-12-19T08:00:00Z", 28, 43);
@@ -887,10 +895,13 @@ static void testLastSun() {
 // A client that goes back to a copy of before its last report, played poll by poll with the client's own
 // watch. It is always on, with a poll every five minutes and its daily report at 05:00, and has its last
 // steady sun on the 10th, up to the hour `sunEnds`. It writes its copy as the client does: every six
-// hours, at each alarm, when the sun is back, and at each report, where the day ends. With `fails`, that
+// hours, at each alarm, when the sun is back, and at each report, where the day ends. With kOneFails, that
 // last write fails on the 12th, and half an hour later the client starts again, from the copy that it has.
+// With kAllFail no write goes through after the one at the report of the 11th either: the copy that comes
+// back is a day old, and has nothing of a day's count in it.
 // Gives each alarm with its hours and what the server takes the last sun for.
-static std::string alarmsOfClient(unsigned sunEnds, bool fails) {
+enum Writes { kAllGood, kOneFails, kAllFail };
+static std::string alarmsOfClient(unsigned sunEnds, Writes writes) {
   std::string out;
   panelday::Watch watch;
   watch.setPollInterval(300000);
@@ -900,9 +911,10 @@ static std::string alarmsOfClient(unsigned sunEnds, bool fails) {
   uint32_t copied = 0;
   uint32_t sun = 0;  // the last poll with steady sun
   for (uint32_t now = utc("2026-12-08T05:05:00Z"); now <= utc("2026-12-14T06:00:00Z"); now += 300) {
-    if (fails && now == failed + 1800) {
+    if (writes != kAllGood && now == failed + 1800) {
       watch.restore(copy);
     }
+    const bool dead = writes == kAllFail && now > failed - 86400 && now < failed + 1800;  // no write goes through
     const uint32_t ms = (uint32_t)((uint64_t)now * 1000);
     const uint32_t hour = now % 86400 / 3600;
     const bool sunny = now < utc("2026-12-11T00:00:00Z") && hour >= 14 && hour < sunEnds;
@@ -922,7 +934,9 @@ static std::string alarmsOfClient(unsigned sunEnds, bool fails) {
     }
     if (now - copied >= 6 * 3600 || change.event != panelday::EVENT_NONE ||
         (before >= panelday::DARK_SETTLE_SEC && watch.darkSec() == 0)) {
-      copy = watch.state();
+      if (!dead) {
+        copy = watch.state();
+      }
       copied = now;
     }
     if (now % 86400 == 5 * 3600) {
@@ -934,7 +948,7 @@ static std::string alarmsOfClient(unsigned sunEnds, bool fails) {
       CHECK(panelday::readDay(doc.as<JsonObjectConst>(), now, &day, &dark));
       CHECK(days.add(day));
       watch.finishDay(ms);
-      if (!fails || now != failed) {
+      if (!dead && (writes != kOneFails || now != failed)) {
         copy = watch.state();
       }
       copied = now;
@@ -952,14 +966,29 @@ static void testCopyFromBeforeAReport() {
   // has 4 hours 5. Counted back as they are told, the 50 hours of the repeat would end on the 11th at 02:00,
   // three hours after the sun went. The server does not tell, for as long as the hours reach back into that
   // day. (A profile shows sun from 13:30: the first poll with sun stands for the five minutes before it.)
-  CHECK_TEXT(alarmsOfClient(23, false), "12T00:55 26 h: 10T13:30; 13T00:55 50 h: 10T13:30; 14T00:55 74 h: 10T13:30; ");
-  CHECK_TEXT(alarmsOfClient(23, true), "12T00:55 26 h: 10T13:30; 13T05:30 50 h: not known; 14T05:30 74 h: not known; ");
+  CHECK_TEXT(alarmsOfClient(23, kAllGood),
+             "12T00:55 26 h: 10T13:30; 13T00:55 50 h: 10T13:30; 14T00:55 74 h: 10T13:30; ");
+  CHECK_TEXT(alarmsOfClient(23, kOneFails),
+             "12T00:55 26 h: 10T13:30; 13T05:30 50 h: not known; 14T05:30 74 h: not known; ");
   // Sun until 18:00: the alarm comes on the 11th at 19:55, and the copy from before the report is that of
   // 01:55. The repeat falls due 18 hours after the restart, before the next report: its hours are counted
   // back from the report of the 12th, which is as it was told, and the time since that report makes up for
   // what they lack. The repeat after it comes behind the report that tells a day twice.
-  CHECK_TEXT(alarmsOfClient(18, false), "11T19:55 26 h: 10T13:30; 12T19:55 50 h: 10T13:30; 13T19:55 74 h: 10T13:30; ");
-  CHECK_TEXT(alarmsOfClient(18, true), "11T19:55 26 h: 10T13:30; 12T23:30 50 h: 10T13:30; 13T23:30 74 h: not known; ");
+  CHECK_TEXT(alarmsOfClient(18, kAllGood),
+             "11T19:55 26 h: 10T13:30; 12T19:55 50 h: 10T13:30; 13T19:55 74 h: 10T13:30; ");
+  CHECK_TEXT(alarmsOfClient(18, kOneFails),
+             "11T19:55 26 h: 10T13:30; 12T23:30 50 h: 10T13:30; 13T23:30 74 h: not known; ");
+  // A flash that takes no write for a day. The copy that comes back is the one from the report of the 11th:
+  // it has six hours without sun and no alarm, and none of a day's count, so the next report tells nothing
+  // twice and no count shows what happened. The alarm of the 12th is lost with the rest, and the client makes
+  // it again 20 hours after the restart with the same 26 hours, 50 and a half after the sun went. Counted back
+  // from the report of the 12th, they would end on the 11th at 02:00, three hours after that sun, and eight
+  // where it went at 18:00. But they leave the sun no later time than 26 hours before the alarm, and the
+  // reports show none from there back to that time: the server does not tell.
+  CHECK_TEXT(alarmsOfClient(23, kAllFail),
+             "12T00:55 26 h: 10T13:30; 13T01:25 26 h: not known; 14T01:25 50 h: not known; ");
+  CHECK_TEXT(alarmsOfClient(18, kAllFail),
+             "11T19:55 26 h: 10T13:30; 12T20:25 26 h: not known; 13T20:25 50 h: not known; ");
 }
 
 static void testMissedHours() {

@@ -440,10 +440,14 @@ inline bool hadNoSun(const panelday::Strip &days, uint32_t half) {
 // of an alarm are worth, and the server does not tell since when there was no sun (lastSunOf()). Of
 // any other count no more is taken than the profile knows.
 //
-// This does not see a copy that held no more than about an hour of the day before, as that of a client
-// which had been off for most of that day. The count then fits its profile, and the hours can still
-// lack up to the six hours between two writes of the copy: what lastSunOf() gives can then be that much
-// too late.
+// This does not see a copy that held no more than about an hour of its day: that of a client which had
+// been off for most of the day, or one from just after a report where every write since has failed, the
+// next report's among them. The count then fits its profile, while the hours lack what the polls covered
+// between the copy and the restart. Of that, the reports from before the restart have told up to the six
+// hours between two writes where one write failed, and a day or more after a row of them: what
+// lastSunOf() gives can then be that much too late, unless the reports show no sun in the time that
+// such hours leave for it, which it looks for. Past that, only the client could tell the server that it
+// went back, and its notes do not.
 inline bool coveredOf(const panelday::DayMark &day, uint32_t began, uint32_t *covered) {
   if (day.end <= began) {
     return false;
@@ -491,6 +495,11 @@ inline bool coveredOf(const panelday::DayMark &day, uint32_t began, uint32_t *co
 // From there on, the half hours that a report shows without sun are passed over. The first that
 // has sun ends this, also when it was a burst too short to be steady: five minutes of sun are enough
 // for a half hour to show it, and steady sun takes ten in a row (SUN_BACK_SEC).
+//
+// That sun was `hours` before the alarm or longer ago. Where the reports show every half hour up to
+// then without sun, they and the hours do not agree, and this gives 0. Steady sun leaves a half hour
+// that shows it, unless the client had no clock, so it is most likely the hours that are too few: those
+// of a client that went on from an old copy of its state are (coveredOf()), also where no count shows it.
 inline uint32_t lastSunOf(const panelday::Strip &days, uint32_t at, uint32_t hours) {
   uint32_t left = (hours + 1UL) * 3600UL;
   for (uint8_t i = days.size(); i-- > 1;) {
@@ -519,7 +528,7 @@ inline uint32_t lastSunOf(const panelday::Strip &days, uint32_t at, uint32_t hou
         return half * panelday::SLOT_SEC;
       }
     }
-    return earliest;
+    return 0;  // no sun in the time that the hours leave for it
   }
   return 0;
 }
