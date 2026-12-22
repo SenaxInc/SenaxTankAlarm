@@ -1303,13 +1303,18 @@ static void buildLocalPath(const char *relativePath, char *out, size_t outSize) 
 // the History page opens an archived client from.
 static std::string warmMonthText;  // empty: there is no file of that month
 static WarmStatus warmMonthStatus = WARM_OK;
+static size_t warmMonthRowsRead = 0;  // of a file that fails
 static WarmStatus warmScanMonth(uint16_t, uint8_t, WarmRowVisitor visit, void *ctx, uint32_t *) {
   if (warmMonthText.empty()) {
     return WARM_ABSENT;
   }
   JsonDocument rows;
   CHECK(!deserializeJson(rows, warmMonthText));
+  size_t read = 0;
   for (JsonObjectConst row : rows.as<JsonArrayConst>()) {
+    if (warmMonthStatus != WARM_OK && read++ == warmMonthRowsRead) {
+      break;
+    }
     visit(row, nullptr, 0, ctx);
   }
   return warmMonthStatus;
@@ -3811,14 +3816,15 @@ static void testMonthArchive() {
   const double kSeptember = 1788220800.0, kOctober = 1790812800.0;  // 2026, their first midnights
   const std::string kMonth = "/tankalarm/server/history/202609_history.json";
   // A server on the 1st of October, at 3:00 UTC, some seconds into the hour.
-  auto october = [&](bool useFtps) {
+  auto october = [&](bool useFtps, bool lastDayWaits) {
     resetWorld();
     gConfig.ftpsEnabled = useFtps;
     hostEpoch = kOctober + 3 * 3600.0 + 12.4;
     gHistorySettings.lastFtpSyncEpoch = kSeptember + 3 * 3600.0;  // August is stored
     // One sensor reports every hour, so memory holds the month's last days of it, and the first
-    // hours of October. The other reports once a day; its last day waits for its summary. A third
-    // has reported in October alone, and of a fourth only the daily summaries know.
+    // hours of October. The other reports once a day. The last day of both has its summary, or
+    // waits for it. A third sensor has reported in October alone, and of a fourth only the daily
+    // summaries know.
     SensorHourlyHistory &hourly = addHistory("dev:111", 1, "North", 120.0f);
     for (int hour = 0; hour < 30 * 24 + 3; ++hour) {
       addReading(hourly, kSeptember + hour * 3600.0 + 60.0, 1.0f + (float)(hour / 24), 12.5f);
@@ -3830,15 +3836,13 @@ static void testMonthArchive() {
     addReading(addHistory("dev:333", 1, "West", 60.0f), kOctober + 60.0, 7.0f, 0.0f);
     warmMonthText = "[";
     char row[160];
-    for (int day = 1; day <= 30; ++day) {
+    for (int day = 1; day <= (lastDayWaits ? 29 : 30); ++day) {
       snprintf(row, sizeof(row), "{\"d\":202609%02d,\"c\":\"dev:111\",\"k\":1,\"mn\":%d,\"mx\":%d,\"av\":%d,\"vt\":12.5,\"n\":24},",
                day, day, day, day);
       warmMonthText += row;
-      if (day < 30) {
-        snprintf(row, sizeof(row), "{\"d\":202609%02d,\"c\":\"dev:222\",\"k\":2,\"mn\":%d,\"mx\":%d,\"av\":%d,\"n\":1},", day,
-                 49 + day, 49 + day, 49 + day);
-        warmMonthText += row;
-      }
+      snprintf(row, sizeof(row), "{\"d\":202609%02d,\"c\":\"dev:222\",\"k\":2,\"mn\":%d,\"mx\":%d,\"av\":%d,\"n\":1},", day,
+               49 + day, 49 + day, 49 + day);
+      warmMonthText += row;
     }
     warmMonthText += "{\"d\":20260905,\"c\":\"dev:444\",\"k\":1,\"mn\":3,\"mx\":5,\"av\":4,\"n\":6}]";
     addAlarm(kSeptember - 60.0, "dev:111", true, 0.0);
@@ -3846,10 +3850,11 @@ static void testMonthArchive() {
     addAlarm(kOctober, "dev:111", false, 0.0);
   };
 
-  for (int ftps = 0; ftps < 2; ++ftps) {
-    const bool useFtps = ftps != 0;
+  for (int how = 0; how < 4; ++how) {
+    const bool useFtps = (how & 1) != 0;
+    const bool lastDayWaits = (how & 2) != 0;
     gScenario = useFtps ? "a month's archive over FTPS" : "a month's archive over plain FTP";
-    october(useFtps);
+    october(useFtps, lastDayWaits);
     CHECK(archiveMonthToFtp(2026, 9));
     CHECK(server.files.count(kMonth) == 1);
     const std::string text = server.files[kMonth];
@@ -3858,15 +3863,15 @@ static void testMonthArchive() {
     CHECK(month["year"] == 2026 && month["month"] == 9 && month["sensors"] == 3);
     JsonArrayConst sensors = month["sensorSummaries"];
     CHECK(sensors.size() == 3);
-    // Every reading of the month, not of its last days.
+    // Every reading of the month: more than its last days, and those of the last one too.
     CHECK(strcmp(sensors[0]["clientUid"] | "", "dev:111") == 0 && sensors[0]["readings"] == 720);
     CHECK(sensors[0]["minLevel"] == 1.0f && sensors[0]["maxLevel"] == 30.0f && sensors[0]["avgLevel"] == 15.5f);
     CHECK(sensors[0]["avgVoltage"] == 12.5f && strcmp(sensors[0]["dataSource"] | "", "warm") == 0);
     CHECK(strcmp(sensors[0]["site"] | "", "North") == 0 && sensors[0]["heightInches"] == 120.0f);
-    // Memory knows a day more of this one.
     CHECK(strcmp(sensors[1]["clientUid"] | "", "dev:222") == 0 && sensors[1]["readings"] == 30);
     CHECK(sensors[1]["minLevel"] == 50.0f && sensors[1]["maxLevel"] == 79.0f && sensors[1]["avgLevel"] == 64.5f);
-    CHECK(sensors[1]["dataSource"].isNull());
+    CHECK(sensors[1]["avgVoltage"] == 0.0f && strcmp(sensors[1]["dataSource"] | "", "warm") == 0);
+    CHECK(strcmp(sensors[1]["site"] | "", "South") == 0 && sensors[1]["heightInches"] == 0.0f);
     CHECK(strcmp(sensors[2]["clientUid"] | "", "dev:444") == 0 && sensors[2]["readings"] == 6);
     CHECK(sensors[2]["site"].isNull() && strcmp(sensors[2]["dataSource"] | "", "warm") == 0);
     // The month's alarms, to the second: a float holds a midnight, and ArduinoJson then writes 7
@@ -3888,18 +3893,47 @@ static void testMonthArchive() {
     CHECK(server.files.count("/tankalarm/server/history/202610_history.json") == 1);
     checkNoJobLeft();
 
-    // Daily summaries that do not read to their end are not a part of the month: they are left out.
-    october(useFtps);
-    warmMonthStatus = WARM_CORRUPT;
+    // Without a daily summary it is made of what memory holds.
+    october(useFtps, lastDayWaits);
+    warmMonthText.clear();
     CHECK(archiveMonthToFtp(2026, 9));
     month.clear();
     CHECK(!deserializeJson(month, server.files[kMonth]) && month["sensors"] == 2);
     CHECK(month["sensorSummaries"][0]["readings"] == MAX_HOURLY_HISTORY_PER_SENSOR - 3);
     CHECK(month["sensorSummaries"][0]["dataSource"].isNull());
 
+    // Daily summaries that do not read to their end: the archive waits for them, for a week.
+    october(useFtps, lastDayWaits);
+    warmMonthStatus = WARM_IO_ERROR;
+    warmMonthRowsRead = 20;  // ten days of both sensors
+    for (int day = 1; day <= 7; ++day) {
+      CHECK(!archiveMonthToFtp(2026, 9) && server.log.empty());
+      CHECK(printed("Month archive 202609: daily summaries unreadable (io_error), tried again tomorrow"));
+      CHECK(gHistorySettings.lastFtpSyncEpoch == kSeptember + 3 * 3600.0);
+      hostEpoch += 86400.0;
+    }
+    // They are read again: the whole month.
+    warmMonthStatus = WARM_OK;
+    CHECK(archiveMonthToFtp(2026, 9));
+    month.clear();
+    CHECK(!deserializeJson(month, server.files[kMonth]) && month["sensors"] == 3);
+    CHECK(month["sensorSummaries"][0]["readings"] == 720 && month["sensorSummaries"][1]["readings"] == 30);
+    // They are not: the days that were read, and those that memory holds.
+    october(useFtps, lastDayWaits);
+    warmMonthStatus = WARM_CORRUPT;
+    warmMonthRowsRead = 20;
+    hostEpoch += 7 * 86400.0;
+    CHECK(archiveMonthToFtp(2026, 9));
+    CHECK(printed("Month archive 202609: daily summaries unreadable (corrupt), stored without the rest of them"));
+    month.clear();
+    CHECK(!deserializeJson(month, server.files[kMonth]) && month["sensors"] == 2);
+    CHECK(month["sensorSummaries"][0]["readings"] == 240 + MAX_HOURLY_HISTORY_PER_SENSOR - 3);
+    CHECK(month["sensorSummaries"][0]["minLevel"] == 1.0f && month["sensorSummaries"][0]["maxLevel"] == 30.0f);
+    CHECK(month["sensorSummaries"][1]["readings"] == 30);
+
     // An archive that does not arrive is tried again the next day.
     for (int fault = 0; fault < 2; ++fault) {
-      october(useFtps);
+      october(useFtps, lastDayWaits);
       if (fault == 0) {
         server.reachable = false;
       } else {
@@ -3915,11 +3949,11 @@ static void testMonthArchive() {
     }
 
     // Nothing to store, and a server that does not know what it has stored: no FTP session.
-    october(useFtps);
+    october(useFtps, lastDayWaits);
     gSensorHistoryCount = 0;
     warmMonthText.clear();
     CHECK(!archiveMonthToFtp(2026, 9) && server.log.empty());
-    october(useFtps);
+    october(useFtps, lastDayWaits);
     gStored[STORE_HISTORY_SETTINGS] = TANKALARM_STORED_UNREAD;
     CHECK(!archiveMonthToFtp(2026, 9) && server.log.empty());
   }

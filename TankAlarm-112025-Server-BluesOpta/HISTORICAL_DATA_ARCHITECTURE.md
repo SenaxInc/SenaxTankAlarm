@@ -202,7 +202,9 @@ With FTP set up and **Archive history to FTP** on, each month's summary goes to 
   (`FTP_MAX_FILE_BYTES`) is loaded back for the History pages, whole or not at all. A
   larger one is stored as the month's record and cannot be loaded back, which the server
   logs (source `archive`) when it stores it.
-- Each sensor's summary is made of its daily summaries (`"dataSource":"warm"` in the file), or of the readings in the hot tier where those are more. Firmware up to v2.3.1 took the hot tier as soon as it held one reading of the month. Of a sensor that reports often that is the month's last days only: an archive that it made covers no more of such a sensor, as its `readings` show.
+- Each sensor's summary is added up day by day, from the day's summary or from the readings in the hot tier, whichever has more of that day. So a last day that is not summarized yet is in it. `"dataSource":"warm"` marks a sensor of which at least one day comes from the daily summaries.
+- While the month's daily summaries cannot be read, the month is not archived: the Server tries again each day. After a week it stores the days that it can read. The Serial Monitor page says so (source `archive`).
+- Firmware up to v2.3.1 took the hot tier alone as soon as it held one reading of the month. Of a sensor that reports often that is the month's last days only: an archive that it made covers no more of such a sensor, as its `readings` show.
 - Two Servers that use the same FTP path write to the same month files. Give each Server its own path.
 
 The Server itself keeps about 4 months of daily values. To keep every reading for longer, add a Notehub route that also sends `telemetry.qo` and `daily.qo` to a database of your own.

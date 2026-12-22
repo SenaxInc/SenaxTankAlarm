@@ -90,7 +90,7 @@ FUNCTIONS := safeSleep \
              takeLaterClientMetadata mergeRestoredClientMetadata \
              ftpRestoreClientConfigs performFtpBackupDetailed performFtpRestoreDetailed \
              performFtpBackup armFtpAutoBackup ftpAutoBackupDue runFtpAutoBackupIfDue \
-             archiveMonthToFtp archiveClientToFtp
+             warmBuildSeries addMonthSensors archiveMonthToFtp archiveClientToFtp
 
 STRUCTS   := ClientConfigSnapshot FtpSession FtpResult BackupFileEntry SensorRecord ClientMetadata HistorySettings \
              AlarmLogEntry SensorHourlyHistory

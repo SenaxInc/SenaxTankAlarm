@@ -1300,18 +1300,25 @@ static inline bool warmSensorStatsVisitor(JsonObjectConst entry, const char *raw
   return true;
 }
 
-// Every sensor over a month (monthly FTP archive fallback when the hot tier
-// has no data for the month)
+// One sensor over a month, for the monthly FTP archive
 struct WarmMonthSensor {
   char clientUid[48];
   uint8_t sensorIndex;
   float minL, maxL, sumL, sumV;
   uint16_t count, voltCount;
+  uint32_t rowDays;  // bit 0 for the 1st: the days that were taken from their rows
 };
 
+// Every sensor over a month (S-D04). Each day of a sensor is taken from where there are more
+// readings of it: its row in the month's file, or the hot tier. The hot tier keeps only the last
+// few days of a sensor that reports every hour, so most days have a row and nothing else. But a day
+// whose rollup failed or has not come yet has no row, and one that got late readings has a row
+// without them.
 struct WarmMonthSummary {
-  WarmMonthSensor *sensors;
+  WarmMonthSensor *sensors;  // those of the hot tier first, in its order, then the others of the rows
   uint8_t cap, count;
+  const WarmSeries *series;  // the hot tier
+  uint8_t seriesCount;
 };
 
 // A month without a reading yet
@@ -1321,8 +1328,33 @@ static inline void warmMonthSensorInit(WarmMonthSensor &sensor, const char *clie
   sensor.minL = 999999.0f; sensor.maxL = -999999.0f;
   sensor.sumL = 0.0f; sensor.sumV = 0.0f;
   sensor.count = 0; sensor.voltCount = 0;
+  sensor.rowDays = 0;
 }
 
+static inline void warmMonthSummaryInit(WarmMonthSummary &sum, WarmMonthSensor *sensors, uint8_t cap,
+                                        const WarmSeries *series, uint8_t seriesCount) {
+  sum.sensors = sensors;
+  sum.cap = cap;
+  sum.series = series;
+  sum.seriesCount = (seriesCount > cap) ? cap : seriesCount;
+  sum.count = sum.seriesCount;
+  for (uint8_t i = 0; i < sum.seriesCount; ++i) {
+    warmMonthSensorInit(sensors[i], series[i].uid, series[i].k);
+  }
+}
+
+// The readings that the hot tier has of a sensor's day, counted as for its row (warmComputeRows())
+static inline uint16_t warmRingReadings(const WarmSeries &s, int32_t dn) {
+  const uint16_t cnt = (s.count > s.cap) ? s.cap : s.count;
+  uint16_t n = 0;
+  for (uint16_t j = s.legacyCount; j < cnt; ++j) {
+    const TelemetrySnapshot &snap = s.ring[warmRingIndex(s, cnt, j)];
+    if (isfinite(snap.level) && warmEpochToDn(snap.timestamp) == dn) n++;
+  }
+  return n;
+}
+
+// The month's rows
 static inline bool warmMonthSummaryVisitor(JsonObjectConst de, const char *raw, size_t rawLen, void *ctx) {
   (void)raw;
   (void)rawLen;
@@ -1336,38 +1368,49 @@ static inline bool warmMonthSummaryVisitor(JsonObjectConst de, const char *raw, 
   uint16_t dN = de["n"] | (uint16_t)1;
 
   // Find or create the sensor's slot
-  WarmMonthSensor *ws = nullptr;
-  for (uint8_t w = 0; w < sum.count; ++w) {
-    if (strcmp(sum.sensors[w].clientUid, wUid) == 0 && sum.sensors[w].sensorIndex == wIdx) { ws = &sum.sensors[w]; break; }
+  uint8_t w = 0;
+  while (w < sum.count && !(sum.sensors[w].sensorIndex == wIdx && strcmp(sum.sensors[w].clientUid, wUid) == 0)) ++w;
+  if (w == sum.count) {
+    if (sum.count >= sum.cap) return true;
+    warmMonthSensorInit(sum.sensors[sum.count++], wUid, wIdx);
   }
-  if (!ws && sum.count < sum.cap) {
-    ws = &sum.sensors[sum.count++];
-    warmMonthSensorInit(*ws, wUid, wIdx);
-  }
-  if (!ws) return true;
+  WarmMonthSensor &ws = sum.sensors[w];
 
-  if (dMin < ws->minL) ws->minL = dMin;
-  if (dMax > ws->maxL) ws->maxL = dMax;
-  ws->sumL += dAvg * dN;
-  ws->count += dN;
-  if (dVt > 0.0f) { ws->sumV += dVt * dN; ws->voltCount += dN; }
+  const uint32_t ymd = de["d"] | (uint32_t)0;
+  int32_t dn = 0;
+  if (warmYmdToDn(ymd, &dn)) {
+    if (w < sum.seriesCount && warmRingReadings(sum.series[w], dn) > dN) return true;  // warmMonthSummaryAddRing()
+    ws.rowDays |= (uint32_t)1 << (ymd % 100u - 1u);
+  }
+
+  if (dMin < ws.minL) ws.minL = dMin;
+  if (dMax > ws.maxL) ws.maxL = dMax;
+  ws.sumL += dAvg * dN;
+  ws.count += dN;
+  if (dVt > 0.0f) { ws.sumV += dVt * dN; ws.voltCount += dN; }
   return true;
 }
 
-// The better of two looks at one sensor's month: `month` was added up from the readings that the
-// hot tier still holds, `days` from the daily summaries. The days count when they have as many
-// readings or more, and `month` is then made of them (true). Either way the sensor is done with in
-// `days`: its count there is 0.
-static inline bool warmTakeMonthSensor(WarmMonthSummary &days, WarmMonthSensor &month) {
-  for (uint8_t w = 0; w < days.count; ++w) {
-    WarmMonthSensor &ws = days.sensors[w];
-    if (ws.sensorIndex != month.sensorIndex || strcmp(ws.clientUid, month.clientUid) != 0) continue;
-    const bool better = ws.count > 0 && ws.count >= month.count;
-    if (better) month = ws;
-    ws.count = 0;
-    return better;
+// After the rows: the hot tier's readings of the days that were not taken from one
+static inline void warmMonthSummaryAddRing(WarmMonthSummary &sum, int year, int month) {
+  const int32_t firstDn = warmCivilToDn(year, month, 1);
+  const int32_t lastDn = warmLastDnOfMonth(firstDn);
+  for (uint8_t i = 0; i < sum.seriesCount; ++i) {
+    const WarmSeries &s = sum.series[i];
+    WarmMonthSensor &ws = sum.sensors[i];
+    const uint16_t cnt = (s.count > s.cap) ? s.cap : s.count;
+    for (uint16_t j = s.legacyCount; j < cnt; ++j) {
+      const TelemetrySnapshot &snap = s.ring[warmRingIndex(s, cnt, j)];
+      const int32_t dn = warmEpochToDn(snap.timestamp);
+      if (!isfinite(snap.level) || dn < firstDn || dn > lastDn) continue;
+      if (ws.rowDays & ((uint32_t)1 << (dn - firstDn))) continue;
+      if (snap.level < ws.minL) ws.minL = snap.level;
+      if (snap.level > ws.maxL) ws.maxL = snap.level;
+      ws.sumL += snap.level;
+      ws.count++;
+      if (snap.voltage > 0.0f && isfinite(snap.voltage)) { ws.sumV += snap.voltage; ws.voltCount++; }
+    }
   }
-  return false;
 }
 
 // ============================================================================

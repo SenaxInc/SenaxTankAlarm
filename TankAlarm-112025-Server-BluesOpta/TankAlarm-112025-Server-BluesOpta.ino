@@ -1062,6 +1062,7 @@ static void logAlarmEvent(const char *clientUid, const char *siteName, uint8_t s
 static void clearAlarmEvent(const char *clientUid, uint8_t sensorIndex);
 static void recordTelemetrySnapshot(const char *clientUid, const char *siteName, uint8_t sensorIndex, float heightInches, float level, float voltage, double eventEpoch);
 // Daily summary warm tier functions (storage logic in WarmTierStore.h)
+static uint8_t warmBuildSeries(WarmSeries *out);
 static void rollupDailySummaries();
 static WarmStatus warmScanMonth(uint16_t year, uint8_t month, WarmRowVisitor visit, void *ctx, uint32_t *rowsOut);
 static void pruneDailySummaryFiles();
@@ -1080,7 +1081,8 @@ static const SensorHourlyHistory *findSensorHistory(const char *clientUid, uint8
 static bool sensorChange24h(const SensorRecord &rec, float *change);
 static void dailyReadingEndsFault(SensorRecord &rec, JsonObjectConst reading);
 static void pruneHotTierIfNeeded();
-// S-D03: noinline keeps its warm-summary buffer (~1.4 KB) out of loop()'s stack frame
+// noinline: its tables (2 KB) are not in loop()'s stack frame, and off the stack before the upload
+static uint8_t addMonthSensors(JsonArray sensorsArray, uint16_t year, uint8_t month, WarmStatus &status) __attribute__((noinline));
 static bool archiveMonthToFtp(uint16_t year, uint8_t month) __attribute__((noinline));
 static bool loadArchivedMonth(uint16_t year, uint8_t month, JsonDocument &doc);
 static void populateHistorySettingsJson(JsonDocument &doc);
@@ -10211,6 +10213,41 @@ static void pruneHotTierIfNeeded() {
   }
 }
 
+// The sensors of a month's archive, each with its month added up from the daily summaries and the
+// readings in the hot tier (WarmMonthSummary in WarmTierStore.h). Returns how many there are.
+// status: how the month's daily summaries read (warmScanMonth()).
+static uint8_t addMonthSensors(JsonArray sensorsArray, uint16_t year, uint8_t month, WarmStatus &status) {
+  WarmSeries series[MAX_HISTORY_SENSORS];
+  WarmMonthSensor sensors[MAX_HISTORY_SENSORS];
+  WarmMonthSummary sum;
+  warmMonthSummaryInit(sum, sensors, MAX_HISTORY_SENSORS, series, warmBuildSeries(series));
+  status = warmScanMonth(year, month, warmMonthSummaryVisitor, &sum, nullptr);
+  warmMonthSummaryAddRing(sum, year, month);
+
+  uint8_t sensorsWithData = 0;
+  for (uint8_t i = 0; i < sum.count; ++i) {
+    const WarmMonthSensor &ws = sensors[i];
+    if (ws.count == 0) continue;
+    // The hot tier knows the sensor's site and height too; the series are in its order.
+    const SensorHourlyHistory *hist = (i < sum.seriesCount) ? &gSensorHistory[i] : nullptr;
+    JsonObject sensorObj = sensorsArray.add<JsonObject>();
+    // As a pointer, so that the text is copied: ArduinoJson takes an array of const characters for
+    // a literal and keeps its address, and `ws` is gone by the time the document is written out.
+    sensorObj["clientUid"] = (const char *)ws.clientUid;
+    if (hist) sensorObj["site"] = hist->siteName;
+    sensorObj["sensorIndex"] = ws.sensorIndex;
+    if (hist) sensorObj["heightInches"] = hist->heightInches;
+    sensorObj["minLevel"] = roundTo(ws.minL, 1);
+    sensorObj["maxLevel"] = roundTo(ws.maxL, 1);
+    sensorObj["avgLevel"] = roundTo(ws.sumL / ws.count, 1);
+    sensorObj["avgVoltage"] = ws.voltCount > 0 ? roundTo(ws.sumV / ws.voltCount, 2) : 0.0f;
+    sensorObj["readings"] = ws.count;
+    if (ws.rowDays != 0) sensorObj["dataSource"] = "warm";
+    sensorsWithData++;
+  }
+  return sensorsWithData;
+}
+
 // Archive a specific month's data to FTP (cold tier)
 // Filters snapshots and alarms to only include data from the target month.
 // Idempotent: skips if already archived this month (based on lastFtpSyncEpoch).
@@ -10255,81 +10292,22 @@ static bool archiveMonthToFtp(uint16_t year, uint8_t month) {
   doc["month"] = month;
   doc["generated"] = (uint32_t)currentEpoch();
   
-  JsonArray sensorsArray = doc["sensorSummaries"].to<JsonArray>();
-  uint8_t sensorsWithData = 0;
-
-  // The month's daily summaries (warm tier), added up per sensor and streamed row by row (S-D03:
-  // warmMonthSummaryVisitor in WarmTierStore.h). Only of a month that read cleanly: a part of a
-  // month is not the month.
-  WarmMonthSensor warmed[MAX_HISTORY_SENSORS];
-  WarmMonthSummary days = {warmed, MAX_HISTORY_SENSORS, 0};
-  const WarmStatus warmStatus = warmScanMonth(year, month, warmMonthSummaryVisitor, &days, nullptr);
-  if (warmStatus != WARM_OK) {
-    days.count = 0;
-    if (warmStatus != WARM_ABSENT) {
-      Serial.print(F("FTP archive: warm summary "));
-      Serial.print(year);
-      Serial.print(month < 10 ? F("0") : F(""));
-      Serial.print(month);
-      Serial.print(F(" unreadable ("));
-      Serial.print(warmStatusName(warmStatus));
-      Serial.println(F(")"));
-    }
-  }
-
-  auto addSummary = [&](const WarmMonthSensor &sum, const SensorHourlyHistory *hist, bool fromDays) {
-    JsonObject sensorObj = sensorsArray.add<JsonObject>();
-    // As a pointer, so that the text is copied: ArduinoJson takes an array of const characters for
-    // a literal and keeps its address, and `sum` is gone by the time the document is written out.
-    sensorObj["clientUid"] = (const char *)sum.clientUid;
-    if (hist) sensorObj["site"] = hist->siteName;
-    sensorObj["sensorIndex"] = sum.sensorIndex;
-    if (hist) sensorObj["heightInches"] = hist->heightInches;
-    sensorObj["minLevel"] = roundTo(sum.minL, 1);
-    sensorObj["maxLevel"] = roundTo(sum.maxL, 1);
-    sensorObj["avgLevel"] = roundTo(sum.sumL / sum.count, 1);
-    sensorObj["avgVoltage"] = sum.voltCount > 0 ? roundTo(sum.sumV / sum.voltCount, 2) : 0.0f;
-    sensorObj["readings"] = sum.count;
-    if (fromDays) sensorObj["dataSource"] = "warm";
-    sensorsWithData++;
-  };
-
-  // The sensors of the hot tier. It keeps the last MAX_HOURLY_HISTORY_PER_SENSOR readings of
-  // each, which are a few days of one that reports every hour: its month is then taken from the
-  // daily summaries (warmTakeMonthSensor()).
-  for (uint8_t i = 0; i < gSensorHistoryCount; i++) {
-    const SensorHourlyHistory &hist = gSensorHistory[i];
-    WarmMonthSensor sum;
-    warmMonthSensorInit(sum, hist.clientUid, hist.sensorIndex);
-    for (uint16_t j = 0; j < hist.snapshotCount; j++) {
-      uint16_t idx = (hist.writeIndex - hist.snapshotCount + j + MAX_HOURLY_HISTORY_PER_SENSOR) % MAX_HOURLY_HISTORY_PER_SENSOR;
-      const TelemetrySnapshot &snap = hist.snapshots[idx];
-      
-      // Filter: only include snapshots from the target month
-      if (snap.timestamp < monthStartEpoch || snap.timestamp >= monthEndEpoch) continue;
-      
-      if (snap.level < sum.minL) sum.minL = snap.level;
-      if (snap.level > sum.maxL) sum.maxL = snap.level;
-      sum.sumL += snap.level;
-      sum.count++;
-      
-      if (snap.voltage > 0) {
-        sum.sumV += snap.voltage;
-        sum.voltCount++;
-      }
-    }
-    
-    const bool fromDays = warmTakeMonthSensor(days, sum);
-    // Only emit sensor entry if it had data in the target month
-    if (sum.count > 0) {
-      addSummary(sum, &hist, fromDays);
-    }
-  }
-  
-  // Those that only the daily summaries know of: no longer in the hot tier
-  for (uint8_t w = 0; w < days.count; ++w) {
-    if (days.sensors[w].count > 0) {
-      addSummary(days.sensors[w], nullptr, true);
+  WarmStatus warmStatus = WARM_OK;
+  const uint8_t sensorsWithData = addMonthSensors(doc["sensorSummaries"].to<JsonArray>(), year, month, warmStatus);
+  if (warmStatus != WARM_OK && warmStatus != WARM_ABSENT) {
+    // The days after the place where the reading stopped are not in it, and stored like this the
+    // month would count as archived. So it waits: the next read may go through, and the rollup
+    // repairs the file when it next writes to it or looks at it after a restart. After a week it
+    // is stored with the days that could be read.
+    const bool waits = currentEpoch() < monthEndEpoch + 7.0 * 86400.0;
+    char note[128];
+    snprintf(note, sizeof(note), "Month archive %04u%02u: daily summaries unreadable (%s), %s",
+             (unsigned)year, (unsigned)month, warmStatusName(warmStatus),
+             waits ? "tried again tomorrow" : "stored without the rest of them");
+    Serial.println(note);
+    addServerSerialLog(note, "warn", "archive");
+    if (waits) {
+      return false;
     }
   }
 
