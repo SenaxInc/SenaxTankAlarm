@@ -215,6 +215,7 @@ struct Card {
   std::function<int(uint32_t offset)> trouble;
   std::vector<uint32_t> offsets;   // of the chunks that were handed out
   bool hubSetAnswers = true;
+  unsigned long answerMs = 40;     // the time that it takes for each answer
 };
 static Card card;
 
@@ -239,7 +240,7 @@ static uint32_t crcOf(const std::string &bytes) {
 
 J *Notecard::requestAndResponse(J *req) {
   try {
-    delay(40);
+    delay(card.answerMs);
   } catch (const PowerCut &) {
     delete req;
     throw;
@@ -347,7 +348,7 @@ static Outcome update() {
   CHECK(card.mode == "periodic");
   CHECK(!card.ready);
   CHECK(openFiles.empty());
-  CHECK(longestWithoutKick < 10000);
+  CHECK(longestWithoutKick < 10000 + card.answerMs);
   if (outcome == kRestarted) {
     CHECK(card.stopStatus == "staged for MCUboot");
     CHECK(pendingCalls == 1);
@@ -519,6 +520,18 @@ static void testNotecardTrouble() {
   card.dfuModeAfter = 1000;
   CHECK(update() == kWentOn);
   CHECK(hostMillis > 60000 && hostMillis < 75000);
+
+  // Two requests in a row without a kick between them would be too long for the watchdog.
+  currentCase = "it takes 19 s for each answer";
+  freshClient(600);
+  card.dfuModeAfter = 0;
+  card.answerMs = 19000;
+  CHECK(update() == kRestarted);
+  freshClient(600);
+  card.dfuModeAfter = 0;
+  card.answerMs = 19000;
+  card.trouble = [](uint32_t) { return 1; };
+  CHECK(update() == kWentOn);
 
   currentCase = "no answer to the request for DFU mode";
   freshClient(5000);

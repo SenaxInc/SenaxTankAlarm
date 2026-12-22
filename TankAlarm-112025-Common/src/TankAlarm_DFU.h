@@ -675,7 +675,7 @@ static bool tankalarm_performMcubootUpdate(
     } else {
       // Lost response: the Notecard may have entered DFU mode (which suspends all
       // cellular sync). Restore hub mode via cleanup instead of returning so the
-      // Notecard is not silently stranded offline until the 4h modem-stall timer.
+      // Notecard is not silently stranded offline until the modem-stall timer.
       goto mcuboot_restore_hub;
     }
   }
@@ -892,6 +892,7 @@ static bool tankalarm_performMcubootUpdate(
   }
 
   // --- Step 5: Inform Notehub ---
+  if (kickWatchdog) kickWatchdog();
   {
     J *req = notecard.newRequest("dfu.status");
     if (req) {
@@ -903,6 +904,7 @@ static bool tankalarm_performMcubootUpdate(
     }
   }
 
+  if (kickWatchdog) kickWatchdog();
   {
     J *req = notecard.newRequest("hub.set");
     if (req) {
@@ -911,6 +913,7 @@ static bool tankalarm_performMcubootUpdate(
       if (rsp) notecard.deleteResponse(rsp);
     }
   }
+  if (kickWatchdog) kickWatchdog();
 
   // update.bin was written and fclose()d above THROUGH THE CORE'S "fs" mount, so
   // boot_set_pending() below sees a coherent, fully-flushed /fs/update.bin (the
@@ -977,6 +980,7 @@ mcuboot_restore_hub:
     fp = nullptr;
   }
   tankalarm_otaFsUnmount();
+  if (kickWatchdog) kickWatchdog();
   {
     J *req = notecard.newRequest("dfu.status");
     if (req) {
@@ -987,6 +991,7 @@ mcuboot_restore_hub:
       if (rsp) notecard.deleteResponse(rsp);
     }
   }
+  if (kickWatchdog) kickWatchdog();
   {
     J *req = notecard.newRequest("hub.set");
     if (req) {
