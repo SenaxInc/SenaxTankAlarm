@@ -149,7 +149,7 @@ for name in ['isValidClientUid', 'fnv1a32', 'findClientMetadata', 'findOrCreateC
              'panelOffsetMinutes', 'notePanelDay', 'holdPanelArrival',
              'takePanelArrival', 'sendOwedPanelAlerts',
              'learnServerUid', 'retryOwedPanelAlerts', 'notePanelAlarm', 'panelSaidOtherwiseSince',
-             'noteChargerAlarm', 'tellNewChargerAlarm', 'tellHeldChargerAlarm', 'tellChargerAlarm',
+             'noteChargerAlarm', 'tellNewChargerAlarm', 'tellHeldChargerAlarms', 'tellChargerAlarm',
              'retryOwedChargerAlarms',
              'addPanelsToDailyEmail', 'savePanelDays', 'savePanelDaysIfDirty',
              'readPanelDays', 'settlePanelDays', 'loadPanelDays', 'retryPanelDaysLoad', 'storeNoteLoad', 'storeMaySave',

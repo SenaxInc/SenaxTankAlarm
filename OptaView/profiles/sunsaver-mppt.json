@@ -187,7 +187,7 @@
   ],
   "coils": [
     { "addr": "0x0000", "name": "equalize", "label": "Equalize triggered", "note": "Once the equalize is done, the controller resets the equalize calendar: the days to the next one count from then." },
-    { "addr": "0x0001", "name": "load_disconnect", "label": "Load disconnect (on = load forced off)", "note": "Everything on LOAD goes off. An Opta that takes its own power from LOAD goes off with it and cannot switch it on again: power it from the battery first." },
+    { "addr": "0x0001", "name": "load_disconnect", "label": "Load disconnect (on = load forced off)", "note": "On cuts the power to everything on LOAD, and off hands LOAD back to the controller. An Opta that runs from LOAD goes off with it and cannot undo that: power it from the battery first." },
     { "addr": "0x0002", "name": "charge_disconnect", "label": "Charge disconnect (on = charging stopped)" },
     { "addr": "0x0010", "name": "clear_ah_resettable", "label": "Clear the resettable Ah counters", "trigger": true, "note": "It also sets vb_min and vb_max, the lowest and highest battery voltage since the last reset, to the battery voltage now." },
     { "addr": "0x0011", "name": "clear_ah_total", "label": "Clear the total Ah counters", "trigger": true, "note": "It also sets vb_min and vb_max, the lowest and highest battery voltage since the last reset, to the battery voltage now." },

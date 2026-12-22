@@ -508,7 +508,7 @@ static void testWhatIsAsked() {
   CHECK(asked().find("12") == std::string::npos);
   nextPoll();
   CHECK_TEXT(asked(), POLL + " 12");
-  CHECK_TEXT(block(), "{}");
+  CHECK_TEXT(block(), "{\"chg\":{}}");
 
   // Nothing is asked for between the polls, or of a charger that is switched off in the settings.
   hostMillis += 100;
@@ -738,7 +738,7 @@ static void testOnlyAfterACleanPoll() {
   beginCharger();
   nextPolls(20);
   CHECK(asked().find("1A") == std::string::npos);
-  CHECK_TEXT(block(), "{}");
+  CHECK_TEXT(block(), "{\"chg\":{}}");
   uint16_t word = 0;
   CHECK_NUM(gSolarManager.readExtra(0x1A, &word), SolarManager::EXTRA_READ_MISSED);
   CHECK_TEXT(asked(), "");
@@ -1445,9 +1445,12 @@ static void testWhetherANoteIsSafe() {
 }
 
 // An alarm that neither the Notecard nor the note buffer took is still owed: it goes out after a
-// later poll, once, as what is true by then.
+// later poll, once. One of LOAD's says what is true by then. One of a fault that is over by then, by
+// the controller's words of now and of the day, tells of it all the same.
 static void testAlarmUntilItIsSafe() {
-  for (int answer = FakeNotecard::TAKES_IT; answer < FakeNotecard::ANSWERS; ++answer) {
+  for (int one = 0; one < 2 * FakeNotecard::ANSWERS; ++one) {
+    const int answer = one / 2;
+    const bool over = one % 2 != 0;
     for (uint8_t later : {LOAD_STATE_LVD_WARNING, LOAD_STATE_LVD}) {
       startClient();
       beginCharger();
@@ -1463,6 +1466,11 @@ static void testAlarmUntilItIsSafe() {
       CHECK(gNotes.empty() && gLog.empty());
       CHECK_NUM(gChargerWatch.owed(), charger::EVENT_NEAR);
       CHECK(!gKickOwed && Watchdog::get_instance().longestMs <= 29000);
+      if (over) {
+        gWire.registers[0x2F] = 0;
+        nextPolls(charger::Rounds::GROUPS);
+        CHECK_NUM(charger::conditionsOf(gChargerWatch.faultsNow(), true), 0);
+      }
       gWire.registers[0x1A] = later;
       const bool buffer = answer != FakeNotecard::TAKES_IT;
       gBufferTakesIt = buffer;
@@ -1472,8 +1480,8 @@ static void testAlarmUntilItIsSafe() {
       CHECK_NUM(gLog.size(), 2);
       if (gNotes.size() == 2) {
         CHECK(gNotes[0].json.find(later == LOAD_STATE_LVD ? "\"load_cut\"" : "\"load_cut_near\"") != std::string::npos);
-        CHECK(gNotes[0].json.find("\"t\":1798000642,") != std::string::npos);  // of that poll, the tenth
-        CHECK(gNotes[1].json.find("\"charger_fault\"") != std::string::npos);
+        CHECK(gNotes[0].json.find(over ? "\"t\":1798001002," : "\"t\":1798000642,") != std::string::npos);  // of that poll, the tenth
+        CHECK(gNotes[1].json.find("\"alert\":\"charger_fault\",\"flt\":[2,0,0],") != std::string::npos);
         CHECK(gNotes[1].json.find("\"t\":1798000462,") != std::string::npos);  // the seventh, which read its word
         CHECK(gNotes[0].buffered == buffer && gNotes[1].buffered == buffer);
       }

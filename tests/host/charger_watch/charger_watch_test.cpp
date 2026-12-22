@@ -1039,6 +1039,7 @@ static Alert sentAlert(Event event, const Watch &watch) {
   return alert;
 }
 // The daily report's block, and the day that begins with it.
+static const char *const NOTHING = "{\"chg\":{}}";  // the block where nothing was read
 static std::string blockOf(const Bench &b, bool linkUp = true) {
   Watch watch = b.watch;
   JsonDocument doc;
@@ -1347,7 +1348,7 @@ static void testCutAfterReport() {
   for (int way = 0; way < 3; ++way) {
     b.polls(10, 12.70f, ON, 11.50f);
     if (way == 0) {
-      CHECK_TEXT(report(&b, false), "{}");
+      CHECK_TEXT(report(&b, false), NOTHING);
     } else if (way == 1) {
       for (int i = 0; i < 12; ++i) {
         b.add(12.70f, nothingRead());
@@ -1892,8 +1893,8 @@ static void testSights() {
   blind.poll(11.71f, ON, 0.0f);
   CHECK_TEXT(sightOf(blind, EVENT_CLEAR), "3780 11.71 0.00");
 
-  // The faults: the last poll that showed one that is still to be told, now or of the day. LOAD's reads
-  // have no part in it.
+  // The faults: the last poll that showed one that is still to be told, now or of the day, also where it
+  // is over since. LOAD's reads have no part in it.
   Bench f;
   f.sends = false;
   f.poll(12.70f, ON, 11.5f);
@@ -1905,7 +1906,7 @@ static void testSights() {
   CHECK_NUM(f.watch.owed(), EVENT_FAULT);
   CHECK_TEXT(sightOf(f, EVENT_FAULT), "120 12.60 11.50");
   f.add(12.45f, liveFaults(0, 0, 0));
-  CHECK_NUM(f.watch.owed(), EVENT_NONE);
+  CHECK_NUM(f.watch.owed(), EVENT_FAULT);
   CHECK_TEXT(sightOf(f, EVENT_FAULT), "120 12.60 11.50");
   f.add(12.40f, dayFaults(0, SS_LOAD_FAULT_OVERCURRENT, 0));
   CHECK_NUM(f.watch.owed(), EVENT_FAULT);
@@ -2283,7 +2284,68 @@ static void testFaults() {
   wrong.add(12.6f, liveFaults(0x1183, 0x1183, 0x11831183ul));
   wrong.add(12.6f, dayFaults(0x1183, 0x1183, 0x11831183ul));
   CHECK_TEXT(wrong.take(), "");
-  CHECK_TEXT(blockOf(wrong), "{}");
+  CHECK_TEXT(blockOf(wrong), NOTHING);
+}
+
+// A fault whose alarm cannot go out, and that is over by then, also in the controller's day: the alarm
+// tells of it all the same, once, with the time and the voltage of the last poll that showed it. When it
+// comes back it has an alarm of its own.
+static void testFaultOverBeforeTold() {
+  const auto note = [](const Bench &b) {
+    const Alert a = sentAlert(EVENT_FAULT, b.watch);
+    char text[200], named[160];
+    nameConditions(a.faults, named, sizeof(named));
+    snprintf(text, sizeof(text), "%s %s", sightOf(b, EVENT_FAULT).c_str(), named);
+    return std::string(text);
+  };
+  for (const bool ofDay : {false, true}) {
+    const auto shows = [ofDay](uint16_t array, uint16_t load, uint32_t alarms) {
+      return ofDay ? dayFaults(array, load, alarms) : liveFaults(array, load, alarms);
+    };
+    Bench b;
+    b.sends = false;
+    b.add(12.60f, shows(0, SS_LOAD_FAULT_OVERCURRENT, 0));
+    b.add(12.50f, shows(0, SS_LOAD_FAULT_OVERCURRENT, SS_ALARM_HOT));  // which raises none
+    for (int poll = 0; poll < 300; ++poll) {
+      b.add(12.40f, shows(0, 0, 0));
+      CHECK_NUM(b.watch.owed(), EVENT_FAULT);
+      if (poll % 100 == 50) {
+        CHECK_TEXT(note(b), "120 12.50 0.00 overload on LOAD");
+        report(&b);  // which has it, and is no alarm
+      }
+    }
+    CHECK(!any(b.watch.faultsNow()));
+    // Another one beside it: one alarm for the two.
+    b.add(12.30f, shows(SS_ARRAY_FAULT_ARRAY_HVD, 0, 0));
+    CHECK_TEXT(note(b), "18180 12.30 0.00 overload on LOAD, panel voltage too high");
+    b.sends = true;
+    b.add(12.20f, shows(SS_ARRAY_FAULT_ARRAY_HVD, 0, 0));
+    CHECK_TEXT(b.take(), "charger_fault ");
+    CHECK(!any(b.watch.faultsOwed()));
+    b.add(12.10f, shows(SS_ARRAY_FAULT_ARRAY_HVD, 0, 0));
+    CHECK_TEXT(b.take(), "");
+    // The one that is on still was told. The one that was over by then is news again.
+    b.sends = false;
+    b.add(12.00f, shows(SS_ARRAY_FAULT_ARRAY_HVD, SS_LOAD_FAULT_OVERCURRENT, 0));
+    CHECK_TEXT(note(b), "18360 12.00 0.00 overload on LOAD");
+    b.add(11.90f, shows(0, 0, 0));
+    CHECK_TEXT(note(b), "18360 12.00 0.00 overload on LOAD");
+    b.sends = true;
+    b.add(11.80f, shows(0, 0, 0));
+    CHECK_TEXT(b.take(), "charger_fault ");
+    b.polls(20, 12.60f, ON, 11.50f);
+    CHECK_TEXT(b.take(), "");
+  }
+  // Each condition by itself: whether it raises an alarm, and that it is the one that the alarm names.
+  for (uint8_t i = 0; i < CONDITION_COUNT; ++i) {
+    const Condition &c = CONDITIONS[i];
+    Bench one;
+    one.sends = false;
+    one.add(12.60f, liveFaults(c.array, c.load, c.alarms));
+    one.add(12.50f, liveFaults(0, 0, 0));
+    CHECK_NUM(one.watch.owed(), alertsOf(1ul << i) != 0 ? EVENT_FAULT : EVENT_NONE);
+    CHECK_NUM(conditionsOf(one.watch.faultsOwed(), false), alertsOf(1ul << i));
+  }
 }
 
 // The faults of the time between two reports. The controller's day ends after dark and the
@@ -2292,20 +2354,20 @@ static void testFaultsOfADay() {
   Bench b;
   // Not told of as none before both of the controller's words were read. What was seen is told, with
   // the mark that there may be others.
-  CHECK_TEXT(blockOf(b), "{}");
+  CHECK_TEXT(blockOf(b), NOTHING);
   b.add(12.6f, liveFaults(0, 0, SS_ALARM_RTS_OPEN));
   CHECK_TEXT(blockOf(b), "{\"chg\":{\"flt\":[0,0,1],\"fltp\":1}}");
   b.add(12.6f, dayFaults(0, 0, SS_ALARM_RTS_OPEN));
   CHECK_TEXT(blockOf(b), "{\"chg\":{\"flt\":[0,0,1]}}");
   Bench none;
   none.add(12.6f, liveFaults(0, 0, 0));
-  CHECK_TEXT(blockOf(none), "{}");
+  CHECK_TEXT(blockOf(none), NOTHING);
   none.add(12.6f, dayFaults(0, 0, 0));
   CHECK_TEXT(report(&none), "{\"chg\":{\"flt\":[0,0,0]}}");
-  CHECK_TEXT(report(&none), "{}");  // nothing was read since
+  CHECK_TEXT(report(&none), NOTHING);  // nothing was read since
   none.add(12.6f, liveFaults(0, 0, 0));
   none.add(12.6f, dayFaults(0x8000, 0, 0));
-  CHECK_TEXT(report(&none), "{}");  // one of the words is none
+  CHECK_TEXT(report(&none), NOTHING);  // one of the words is none
   none.add(12.6f, dayFaults(0, 0, 0));
   none.add(12.6f, liveFaults(0x8000, SS_LOAD_FAULT_OVERCURRENT, 0));
   CHECK_TEXT(report(&none), "{\"chg\":{\"flt\":[0,2,0],\"fltp\":1}}");  // the other two are taken
@@ -2340,7 +2402,7 @@ static void testFaultsOfADay() {
   CHECK_TEXT(report(&d, false), "{\"chg\":{\"flt\":[0,1,0],\"fltp\":1}}");
   d.add(12.6f, liveFaults(0, 0, 0));
   d.add(12.6f, dayFaults(0, 0, 0));
-  CHECK_TEXT(report(&d, false), "{}");
+  CHECK_TEXT(report(&d, false), NOTHING);
 
   // A report has the words that were read since the one before it. Here the first of the new day show
   // that yesterday's overload is over, before the live ones, which had it at the last, come round.
@@ -2349,7 +2411,7 @@ static void testFaultsOfADay() {
   over.add(12.6f, liveFaults(0, SS_LOAD_FAULT_OVERCURRENT, 0));
   CHECK_TEXT(report(&over), "{\"chg\":{\"flt\":[0,2,0]}}");
   over.add(12.6f, dayFaults(0, 0, 0));
-  CHECK_TEXT(blockOf(over), "{}");
+  CHECK_TEXT(blockOf(over), NOTHING);
   over.add(12.6f, liveFaults(0, 0, 0));
   CHECK_TEXT(report(&over), "{\"chg\":{\"flt\":[0,0,0]}}");
   // And the other way round: one that the live words alone had shown before the report is not told
@@ -2379,7 +2441,7 @@ static void testFaultsOfADay() {
       }
       CHECK_TEXT(blockOf(old), flt + "}}");
       old.add(12.6f, again);
-      CHECK_TEXT(blockOf(old), seen != 0 ? flt + ",\"fltp\":1}}" : "{}");
+      CHECK_TEXT(blockOf(old), seen != 0 ? flt + ",\"fltp\":1}}" : NOTHING);
     }
     Bench down;
     down.add(12.6f, liveFaults(0, seen, 0));
@@ -2388,7 +2450,7 @@ static void testFaultsOfADay() {
       CHECK_TEXT(blockOf(down), flt + "}}");
       down.miss();
     }
-    CHECK_TEXT(blockOf(down), seen != 0 ? flt + ",\"fltp\":1}}" : "{}");
+    CHECK_TEXT(blockOf(down), seen != 0 ? flt + ",\"fltp\":1}}" : NOTHING);
   }
 }
 
@@ -2431,8 +2493,14 @@ static void testFaultsWordByWord() {
     b.add(12.6f, someFaults(day, ALL_WORDS, 0x8000, 0x8000, 1ul << 31));
     CHECK_NUM(b.watch.owed(), EVENT_FAULT);
     CHECK_NUM(b.watch.faultsNow().array, SS_ARRAY_FAULT_ARRAY_HVD);
+    // Over with its word it is told of all the same, and alone.
     b.add(12.6f, someFaults(day, ALL_WORDS, 0, OVERLOAD, 0));
-    CHECK_NUM(b.watch.owed(), EVENT_NONE);
+    CHECK_NUM(b.watch.owed(), EVENT_FAULT);
+    CHECK_NUM(b.watch.faultsNow().array, 0);
+    CHECK(b.watch.faultsOwed().array == SS_ARRAY_FAULT_ARRAY_HVD && b.watch.faultsOwed().load == 0);
+    b.sends = true;
+    b.add(12.6f, someFaults(day, ALL_WORDS, 0, OVERLOAD, 0));
+    CHECK_TEXT(b.take(), "charger_fault ");
   }
   // A fault of the controller's day that a report has told is not another one after such a word.
   Bench told;
@@ -2455,7 +2523,7 @@ static void testFaultsWordByWord() {
     const auto read = [&b](int one) { b.add(12.6f, someFaults(one >= 3, (uint8_t)(1u << (one % 3)), 0, 0, 0)); };
     read(first);
     for (int poll = 1; poll < 6; ++poll) {
-      CHECK_TEXT(blockOf(b), "{}");
+      CHECK_TEXT(blockOf(b), NOTHING);
       read((first + poll) % 6);
     }
     for (int poll = 6; poll < FAULTS_FRESH_POLLS; ++poll) {
@@ -2464,7 +2532,7 @@ static void testFaultsWordByWord() {
     }
     CHECK_TEXT(blockOf(b), "{\"chg\":{\"flt\":[0,0,0]}}");
     read((first + 1) % 6);
-    CHECK_TEXT(blockOf(b), "{}");
+    CHECK_TEXT(blockOf(b), NOTHING);
     read(first);
     CHECK_TEXT(blockOf(b), "{\"chg\":{\"flt\":[0,0,0]}}");
   }
@@ -2518,7 +2586,7 @@ static void testFaultsWordByWord() {
       const std::string since =
           std::to_string(one[0].since) + "," + std::to_string(one[1].since) + "," + std::to_string(one[2].since);
       const bool none = since == "0,0,0";
-      const std::string want = !all && none ? "{}" : "{\"chg\":{\"flt\":[" + since + (all ? "]}}" : "],\"fltp\":1}}");
+      const std::string want = !all && none ? NOTHING : "{\"chg\":{\"flt\":[" + since + (all ? "]}}" : "],\"fltp\":1}}");
       CHECK_TEXT(blockOf(b), want);
       const Words now = b.watch.faultsNow();
       CHECK(now.array == (one[0].live | one[0].day) && now.load == (one[1].live | one[1].day) && now.alarms == (one[2].live | one[2].day));
@@ -2580,9 +2648,9 @@ static void testAmpHours() {
   Bench b;
   b.stepMs = 1800000UL;  // half an hour
   b.add(12.6f, chargeTotal(123456));
-  CHECK_TEXT(blockOf(b), "{}");  // one read does not say what came
+  CHECK_TEXT(blockOf(b), NOTHING);  // one read does not say what came
   b.add(12.6f, chargeTotal(123470));
-  CHECK_TEXT(blockOf(b), "{}");  // and half an hour is no day
+  CHECK_TEXT(blockOf(b), NOTHING);  // and half an hour is no day
   b.add(12.6f, chargeTotal(123471));
   CHECK_TEXT(blockOf(b), "{\"chg\":{\"ai\":15,\"aih\":1}}");  // each by itself: a charger may give only one
   b.add(12.6f, loadTotal(98765));
@@ -2594,7 +2662,7 @@ static void testAmpHours() {
   CHECK_TEXT(blockOf(b, false), "{\"chg\":{\"ai\":15,\"aih\":1,\"ao\":1,\"aoh\":1}}");
   b.add(12.6f, chargeTotal(123471));  // 2.5 hours after the one before it: 3.5 in all
   CHECK_TEXT(report(&b), "{\"chg\":{\"ai\":15,\"aih\":4,\"ao\":1,\"aoh\":1}}");
-  CHECK_TEXT(blockOf(b), "{}");
+  CHECK_TEXT(blockOf(b), NOTHING);
   // The next day goes on from the last read, and has what came while nobody read: 40 hours.
   for (int i = 0; i < 79; ++i) {
     b.miss();
@@ -2642,9 +2710,9 @@ static void testAmpHours() {
     late.ms = 36000000UL;
     late.stepMs = 3600000UL;
     late.add(12.6f, chargeTotal(first));
-    CHECK_TEXT(blockOf(late), "{}");
+    CHECK_TEXT(blockOf(late), NOTHING);
     late.add(12.6f, chargeTotal(first + 250));
-    CHECK_TEXT(blockOf(late), "{}");
+    CHECK_TEXT(blockOf(late), NOTHING);
   }
   // Up to 20 A all the time since the total last moved, and the tenth that the last read did not show.
   struct Step {
@@ -2752,7 +2820,7 @@ static void testSweeps() {
   // The first one read can be of any day.
   b.add(13.0f, sweep(17.0f, 60.0f, 21.0f));
   b.add(13.0f, sweep(17.0f, 60.0f, 21.0f));
-  CHECK_TEXT(blockOf(b), "{}");
+  CHECK_TEXT(blockOf(b), NOTHING);
   b.add(13.0f, sweep(16.8f, 20.0f, 20.6f));
   CHECK_TEXT(blockOf(b), "{\"chg\":{\"pm\":20,\"vmp\":16.8,\"voc\":20.6}}");
   // The best of the day, with its own voltages.
@@ -2763,20 +2831,20 @@ static void testSweeps() {
   for (int i = 0; i < 30; ++i) {
     b.add(13.0f, sweep(16.9f, 47.9f, 20.9f));
   }
-  CHECK_TEXT(blockOf(b), "{}");
+  CHECK_TEXT(blockOf(b), NOTHING);
   b.add(13.0f, sweep(15.0f, 0.0f, 18.0f));  // a sweep in the dusk, with no power
   CHECK_TEXT(report(&b), "{\"chg\":{\"pm\":0,\"vmp\":15,\"voc\":18}}");
   // No sweep: all zero, a voltage above that without load, and one no panel of ours gives.
   b.add(13.0f, sweep(0.0f, 0.0f, 0.0f));
   b.add(13.0f, sweep(19.5f, 40.0f, 18.0f));
   b.add(13.0f, sweep(17.0f, 40.0f, 95.0f));
-  CHECK_TEXT(blockOf(b), "{}");
+  CHECK_TEXT(blockOf(b), NOTHING);
   b.add(13.0f, sweep(18.5f, 40.0f, 18.0f));
   CHECK_TEXT(blockOf(b), "{\"chg\":{\"pm\":40,\"vmp\":18.5,\"voc\":18}}");
   Bench close;
   close.add(13.0f, sweep(17.0f, 60.0f, 21.0f));
   close.add(13.0f, sweep(19.1f, 40.0f, 18.0f));
-  CHECK_TEXT(blockOf(close), "{}");
+  CHECK_TEXT(blockOf(close), NOTHING);
   close.add(13.0f, sweep(18.9f, 39.0f, 18.0f));
   CHECK_TEXT(blockOf(close), "{\"chg\":{\"pm\":39,\"vmp\":18.9,\"voc\":18}}");
   // It is a day's figure: the link that is down now does not take it away.
@@ -2796,7 +2864,7 @@ static void testTemperatures() {
   CHECK_TEXT(report(&b), "{\"chg\":{\"ta\":[-5,30],\"th\":41,\"tb\":[-1,25]}}");
   b.add(12.6f, temps(120, (uint8_t)-40, 120));
   CHECK_TEXT(report(&b, false), "{\"chg\":{\"ta\":[-40,-40],\"th\":120,\"tb\":[120,120]}}");
-  CHECK_TEXT(blockOf(b), "{}");
+  CHECK_TEXT(blockOf(b), NOTHING);
   // Each day begins with its own first reading, whatever the one before had, and grows both ways.
   b.add(12.6f, temps((uint8_t)-20, (uint8_t)-20, (uint8_t)-20));
   CHECK_TEXT(blockOf(b), "{\"chg\":{\"ta\":[-20,-20],\"th\":-20,\"tb\":[-20,-20]}}");
@@ -2821,7 +2889,7 @@ static void testTemperatures() {
     r.hasRemote = (given & 4u) != 0;
     Bench one;
     one.add(12.6f, r);
-    CHECK_TEXT(blockOf(one), given == 0 ? "{}" : std::string("{\"chg\":{") + EACH[given] + "}}");
+    CHECK_TEXT(blockOf(one), given == 0 ? NOTHING : std::string("{\"chg\":{") + EACH[given] + "}}");
   }
 }
 
@@ -2880,7 +2948,7 @@ static void testBlock() {
   JsonDocument doc;
   doc["chg"] = "old";
   Watch().writeDay(doc.as<JsonObject>(), true);
-  CHECK_TEXT(jsonOf(doc), "{}");
+  CHECK_TEXT(jsonOf(doc), NOTHING);
 }
 
 // A charger that refuses one of its registers, or never answers at it: the report has all the rest.
@@ -3096,26 +3164,32 @@ static std::string pageOf(const Record &r) {
 // An alarm that comes to the server, which sends its text and its email where it is to get them, of
 // the faults with those that stand and were not told lately, or else holds it back.
 static bool tells(const Alert &a, uint32_t at, uint32_t now, Record *r) {
-  if (!wantsText(a, at, now, *r)) {
-    hold(a, at, r);
-    return false;
+  const bool news = wantsText(a, at, now, *r);
+  hold(a, at, now, r);
+  if (news) {
+    Alert told = a;
+    told.faults = standing(notTold(a.faults, now, *r), at, *r);
+    noteTold(told, at, now, r);
   }
-  Alert told = a;
-  told.faults = standing(notTold(a.faults, now, *r), at, *r);
-  noteTold(told, at, now, r);
-  return true;
+  return news;
 }
-// What the server held back and tells after a note: the event with its time and voltage, "" for nothing.
+// What the server held back and tells after a note: each event with its time, its voltage and its faults,
+// "" for nothing.
 static std::string tellsLate(uint32_t now, Record *r) {
+  std::string all;
   Alert a;
   uint32_t at;
-  if (!tellsHeld(now, &a, &at, r)) {
-    return "";
+  while (tellsHeld(now, &a, &at, r)) {
+    a.faults = standing(notTold(a.faults, now, *r), at, *r);
+    CHECK(a.event == EVENT_FAULT ? alertsOf(a.faults) != 0 : a.faults == 0);
+    noteTold(a, at, now, r);
+    char volts[16], named[200];
+    snprintf(volts, sizeof(volts), " %.1f", (double)a.batteryVolts);
+    nameConditions(a.faults, named, sizeof(named));
+    all += (all.empty() ? "" : "; ") + (EVENT_NAMES[a.event] + (" " + std::to_string(at))) + volts;
+    all += named[0] != '\0' ? std::string(" ") + named : "";
   }
-  noteTold(a, at, now, r);
-  char volts[16];
-  snprintf(volts, sizeof(volts), " %.1f", (double)a.batteryVolts);
-  return EVENT_NAMES[a.event] + (" " + std::to_string(at)) + volts;
+  return all;
 }
 // A daily report of time `at`, by its solar block. True where it is the newest one.
 static bool dayOf(Record *r, uint32_t at, const char *json) {
@@ -3151,10 +3225,16 @@ static void testRecordOfAlarms() {
   // Of the same second, the one that comes after the other counts.
   noteAlert(alertOf(EVENT_NEAR, 11.6f, 11.5f), T0 + 9000, &r);
   CHECK_NUM(r.cut, CUT_NEAR);
-  // Faults say nothing of LOAD, and add up until a daily report.
+  // Faults say nothing of LOAD, and add up until a daily report. While no report has had all of them there
+  // may be others.
   noteAlert(alertOf(EVENT_FAULT, 12.7f, 0.0f, words(0, SS_LOAD_FAULT_OVERCURRENT, 0)), T0 + 9500, &r);
   noteAlert(alertOf(EVENT_FAULT, 12.7f, 0.0f, words(SS_ARRAY_FAULT_ARRAY_HVD, 0, 0)), T0 + 9400, &r);
-  CHECK_TEXT(pageOf(r), "{\"chg\":{\"at\":1798009500,\"ls\":1,\"cut\":1,\"lvd\":11.5,\"flt\":\"overload on LOAD, panel voltage too high\",\"al\":1}}");
+  CHECK_TEXT(pageOf(r), "{\"chg\":{\"at\":1798009500,\"ls\":1,\"cut\":1,\"lvd\":11.5,\"flt\":\"overload on LOAD, panel voltage too high\",\"al\":1,\"fltp\":1}}");
+  noteDay(JsonObjectConst(), T0 + 9600, &r);
+  noteAlert(alertOf(EVENT_FAULT, 12.7f, 0.0f, words(0, SS_LOAD_FAULT_OVERCURRENT, 0)), T0 + 9700, &r);
+  CHECK_TEXT(pageOf(r), "{\"chg\":{\"at\":1798009700,\"flt\":\"overload on LOAD\",\"al\":1,\"fltp\":1}}");
+  CHECK(dayOf(&r, T0 + 9800, "{\"chg\":{\"flt\":[0,2,0]}}"));
+  CHECK_TEXT(pageOf(r), "{\"chg\":{\"at\":1798009800,\"flt\":\"overload on LOAD\",\"al\":1}}");
 }
 
 static void testRecordOfDays() {
@@ -3353,20 +3433,27 @@ struct Word {
   Event event;      // EVENT_NONE: a daily report, ...
   const char *day;  // ... this one
   int says;         // how LOAD is by it, a Cut. -1: nothing of it
+  bool off;         // LOAD is off, at the cut-off or for another reason
+
+  // Whether it says otherwise than an alarm of LOAD's. "On again" is one of LOAD that is on.
+  bool against(Event other) const { return says >= 0 && (says != cutOf(other) || (off && other == EVENT_ON)); }
 };
 static const Word WORDS[] = {
-    {EVENT_NEAR, "", CUT_NEAR},
-    {EVENT_CUT, "", CUT_OFF},
-    {EVENT_CLEAR, "", CUT_NONE},
-    {EVENT_ON, "", CUT_NONE},
-    {EVENT_FAULT, "", -1},
-    {EVENT_NONE, "{\"chg\":{\"ls\":1,\"lvd\":11.5}}", CUT_NONE},
-    {EVENT_NONE, "{\"chg\":{\"ls\":1,\"cut\":1}}", CUT_NEAR},
-    {EVENT_NONE, "{\"chg\":{\"ls\":2,\"cut\":1}}", CUT_NEAR},
-    {EVENT_NONE, "{\"chg\":{\"ls\":3,\"cut\":2}}", CUT_OFF},
-    {EVENT_NONE, "{\"chg\":{\"ls\":4}}", CUT_NONE},
-    {EVENT_NONE, "{\"chg\":{\"lvd\":11.5}}", -1},
-    {EVENT_NONE, "{}", -1},
+    {EVENT_NEAR, "", CUT_NEAR, false},
+    {EVENT_CUT, "", CUT_OFF, true},
+    {EVENT_CLEAR, "", CUT_NONE, false},
+    {EVENT_ON, "", CUT_NONE, false},
+    {EVENT_FAULT, "", -1, false},
+    {EVENT_NONE, "{\"chg\":{\"ls\":0}}", CUT_NONE, false},
+    {EVENT_NONE, "{\"chg\":{\"ls\":1,\"lvd\":11.5}}", CUT_NONE, false},
+    {EVENT_NONE, "{\"chg\":{\"ls\":1,\"cut\":1}}", CUT_NEAR, false},
+    {EVENT_NONE, "{\"chg\":{\"ls\":2,\"cut\":1}}", CUT_NEAR, false},
+    {EVENT_NONE, "{\"chg\":{\"ls\":3,\"cut\":2}}", CUT_OFF, true},
+    {EVENT_NONE, "{\"chg\":{\"ls\":4}}", CUT_NONE, true},
+    {EVENT_NONE, "{\"chg\":{\"ls\":5}}", CUT_NONE, true},
+    {EVENT_NONE, "{\"chg\":{\"lvd\":11.5}}", -1, false},
+    {EVENT_NONE, "{\"chg\":{}}", -1, false},
+    {EVENT_NONE, "{}", -1, false},
 };
 static void takeWord(const Word &word, uint32_t at, Record *r) {
   if (word.event == EVENT_NONE) {
@@ -3390,7 +3477,7 @@ static void testNewsAgain() {
         CHECK(tells(a, T0, T0 + 90, &r));
         takeWord(note, at, &r);
         noteAlert(a, T0 + 2 * HOUR, &r);
-        CHECK(tells(a, T0 + 2 * HOUR, T0 + 2 * HOUR, &r) == (at > T0 && note.says >= 0 && note.says != cutOf(event)));
+        CHECK(tells(a, T0 + 2 * HOUR, T0 + 2 * HOUR, &r) == (at > T0 && note.against(event)));
         // Twelve hours from the last time that it was told.
         noteAlert(a, T0 + 3 * HOUR, &r);
         CHECK(!tells(a, T0 + 3 * HOUR, T0 + 3 * HOUR, &r));
@@ -3478,8 +3565,7 @@ static void testHeldBack() {
     const Alert first = alertOf(event, 11.6f, 11.5f), again = alertOf(event, 11.7f, 11.5f);
     const std::string held = EVENT_NAMES[event] + (" " + std::to_string(AGAIN)) + " 11.7";
     for (const Word &late : WORDS) {
-      const bool otherwise = late.says >= 0 && late.says != cutOf(event);
-      for (uint32_t at : {T0 - 1, T0, T0 + 3 * HOUR, AGAIN - 1, AGAIN, AGAIN + HOUR}) {
+      for (uint32_t at : {T0 - 1, T0, T0 + 1, T0 + 3 * HOUR, AGAIN - 1, AGAIN, AGAIN + 1, AGAIN + HOUR}) {
         Record r = newRecord();
         noteAlert(first, T0, &r);
         CHECK(tells(first, T0, T0 + 90, &r));
@@ -3488,7 +3574,7 @@ static void testHeldBack() {
         CHECK_TEXT(tellsLate(AGAIN + 30, &r), "");
         takeWord(late, at, &r);
         // Of the second of one of the two it says nothing against that.
-        CHECK_TEXT(tellsLate(NOW, &r), otherwise && at > T0 && at <= AGAIN ? held : "");
+        CHECK_TEXT(tellsLate(NOW, &r), late.against(event) && at > T0 && at <= AGAIN ? held : "");
         if (at < AGAIN) {
           CHECK_NUM(loadAt(r), AGAIN);
           CHECK_NUM(r.cut, cutOf(event));
@@ -3533,27 +3619,148 @@ static void testHeldBack() {
   CHECK_TEXT(tellsLate(NOW, &before), "");
   noteAlert(nearCut, T0 + 8 * HOUR, &before);
   CHECK(tells(nearCut, T0 + 8 * HOUR, NOW, &before));
-  // And a newer note can say otherwise than the one that is held back: "on again" while LOAD is off for
-  // another reason than the battery, which is no word against the text that was told.
-  Record off = newRecord();
-  const Alert onAgain = alertOf(EVENT_ON, 12.7f, 11.5f);
-  noteAlert(onAgain, T0, &off);
-  CHECK(tells(onAgain, T0, T0 + 90, &off));
-  noteAlert(onAgain, T0 + 4 * HOUR, &off);
-  CHECK(!tells(onAgain, T0 + 4 * HOUR, T0 + 4 * HOUR, &off));
-  CHECK(dayOf(&off, T0 + 5 * HOUR, "{\"chg\":{\"ls\":4}}"));
-  CHECK_TEXT(tellsLate(NOW, &off), "");
-  noteAlert(nearCut, T0 + 2 * HOUR, &off);
-  CHECK_TEXT(tellsLate(NOW, &off), "");
-  // The faults are not held back: a daily report names all those of its day, and so says of none that was
-  // told in the twelve hours before it that it was over in between.
-  Record faults = newRecord();
-  const Alert fault = alertOf(EVENT_FAULT, 12.6f, 0.0f, words(0, SS_LOAD_FAULT_OVERCURRENT, 0));
-  noteAlert(fault, T0, &faults);
-  CHECK(tells(fault, T0, T0, &faults));
-  noteAlert(fault, AGAIN, &faults);
-  CHECK(!tells(fault, AGAIN, AGAIN, &faults));
-  CHECK_NUM(faults.held.event, EVENT_NONE);
+}
+
+// The same of the charger's faults, each by itself: a daily report that comes late can show that one was
+// over in between, and so came back. (It names all those of its day. So it is of the day after the first
+// alarm, and all of them come together, as after days without a connection.)
+static void testHeldFaults() {
+  const uint32_t HOUR = 3600UL, FIRST = T0, AGAIN = T0 + 30 * HOUR, NOW = T0 + 40 * HOUR;
+  const Words load = words(0, SS_LOAD_FAULT_OVERCURRENT, 0), panel = words(SS_ARRAY_FAULT_ARRAY_HVD, 0, 0);
+  const char *const NONE = "{\"chg\":{\"flt\":[0,0,0]}}";
+  const auto alarm = [](const Words &faults, float battery) { return alertOf(EVENT_FAULT, battery, 0.0f, faults); };
+  // An alarm that comes at NOW: whether anything of it is news.
+  const auto comes = [NOW](const Alert &a, uint32_t at, Record *r) {
+    noteAlert(a, at, r);
+    return tells(a, at, NOW, r);
+  };
+  // What is told late of the two, with the time and the voltage of the second alarm.
+  const auto again = [AGAIN](bool ofLoad, bool ofPanel) {
+    return !ofLoad && !ofPanel ? std::string()
+                               : "charger_fault " + std::to_string(AGAIN) + " 12.9 " + (ofLoad ? "overload on LOAD" : "") +
+                                     (ofLoad && ofPanel ? ", " : "") + (ofPanel ? "panel voltage too high" : "");
+  };
+  struct Day {
+    const char *faults;
+    bool load, panel;  // over by it
+  };
+  static const Day DAYS[] = {
+      {"[0,0,0]", true, true},   {"[4,0,0]", true, true},    {"[0,2,0]", false, true},
+      {"[16,0,0]", true, false}, {"[16,2,0]", false, false}, {"[0,0,0],\"fltp\":1", false, false},
+      {"[0,0]", false, false},
+  };
+  for (const Day &d : DAYS) {
+    const std::string day = std::string("{\"chg\":{\"flt\":") + d.faults + "}}";
+    for (uint32_t at : {FIRST - 1, FIRST, FIRST + 1, T0 + 25 * HOUR, AGAIN - 1, AGAIN, AGAIN + 1}) {
+      const bool between = at > FIRST && at <= AGAIN;
+      Record r = newRecord();
+      CHECK(comes(alarm(joined(load, panel), 12.6f), FIRST, &r));
+      CHECK(!comes(alarm(joined(load, panel), 12.9f), AGAIN, &r));
+      CHECK_TEXT(tellsLate(NOW, &r), "");
+      dayOf(&r, at, day.c_str());
+      CHECK_TEXT(tellsLate(NOW, &r), again(d.load && between, d.panel && between));
+      // Once, and then the last text is of that time. The other one is held back still, unless it is over.
+      dayOf(&r, at, day.c_str());
+      CHECK_TEXT(tellsLate(NOW, &r), "");
+      dayOf(&r, T0 + 26 * HOUR, NONE);
+      CHECK_TEXT(tellsLate(NOW, &r), again(!d.load || at <= FIRST, !d.panel || at <= FIRST));
+    }
+  }
+
+  // Of an alarm that is news in one fault and not in the other, that one is held back.
+  Record part = newRecord();
+  CHECK(comes(alarm(load, 12.6f), FIRST, &part));
+  CHECK(comes(alarm(joined(load, panel), 12.9f), AGAIN, &part));
+  CHECK_TEXT(tellsLate(NOW, &part), "");
+  dayOf(&part, T0 + 25 * HOUR, NONE);
+  CHECK_TEXT(tellsLate(NOW, &part), again(true, false));
+  dayOf(&part, T0 + 26 * HOUR, NONE);
+  CHECK_TEXT(tellsLate(NOW, &part), "");
+
+  // Of two alarms that are held back each fault goes by its own time, in whichever order they came.
+  const uint32_t OTHER = T0 + 27 * HOUR, ofLoad = conditionsOf(load, true), ofPanel = conditionsOf(panel, true);
+  for (bool turned : {false, true}) {
+    for (uint32_t at : {T0 + 25 * HOUR, T0 + 28 * HOUR}) {  // before the two, and between them
+      Record two = newRecord();
+      CHECK(comes(alarm(joined(load, panel), 12.6f), FIRST, &two));
+      for (bool second : {turned, !turned}) {
+        CHECK(!comes(second ? alarm(panel, 12.9f) : alarm(load, 12.7f), second ? AGAIN : OTHER, &two));
+      }
+      dayOf(&two, at, NONE);
+      CHECK_TEXT(tellsLate(NOW, &two), again(at < OTHER, true));
+      // Also in what was told: of a report of its second or before nothing is news, of a newer one it is.
+      const uint32_t over = at < OTHER ? 0 : ofLoad;
+      dayOf(&two, OTHER, NONE);
+      CHECK_NUM(notTold(ofLoad | ofPanel, NOW, two), over);
+      dayOf(&two, OTHER + 1, NONE);
+      CHECK_NUM(notTold(ofLoad | ofPanel, NOW, two), ofLoad);
+    }
+  }
+
+  // Of two of one time the voltage is that of the last that came.
+  Record same = newRecord();
+  CHECK(comes(alarm(joined(load, panel), 12.6f), FIRST, &same));
+  CHECK(!comes(alarm(load, 12.7f), AGAIN, &same));
+  CHECK(!comes(alarm(panel, 12.9f), AGAIN, &same));
+  dayOf(&same, T0 + 25 * HOUR, NONE);
+  CHECK_TEXT(tellsLate(NOW, &same), again(true, true));
+  // An alarm of which all is news has no part in what is held back.
+  Record apart = newRecord();
+  CHECK(comes(alarm(load, 12.6f), FIRST, &apart));
+  CHECK(!comes(alarm(load, 12.9f), AGAIN, &apart));
+  CHECK(comes(alarm(panel, 13.1f), AGAIN + 60, &apart));
+  dayOf(&apart, T0 + 25 * HOUR, NONE);
+  CHECK_TEXT(tellsLate(NOW, &apart), again(true, false));
+
+  // One that is no newer than what was told is no news either way: here the first alarm, which comes after
+  // the second.
+  for (uint32_t first : {FIRST, AGAIN}) {
+    for (uint32_t at : {T0 + 25 * HOUR, AGAIN, AGAIN + 1}) {
+      Record late = newRecord();
+      CHECK(comes(alarm(load, 12.9f), AGAIN, &late));
+      CHECK(!comes(alarm(load, 12.6f), first, &late));
+      dayOf(&late, at, NONE);
+      CHECK_TEXT(tellsLate(NOW, &late), "");
+    }
+  }
+  // What was held back is told also where the report comes twelve hours later.
+  Record hours = newRecord();
+  CHECK(comes(alarm(load, 12.6f), FIRST, &hours));
+  CHECK(!comes(alarm(load, 12.9f), AGAIN, &hours));
+  dayOf(&hours, T0 + 25 * HOUR, NONE);
+  CHECK_TEXT(tellsLate(NOW + 13 * HOUR, &hours), again(true, false));
+
+  // LOAD's cut-off and the faults have nothing to do with each other. One report can show both, and
+  // LOAD's comes first.
+  const Alert nearCut = alertOf(EVENT_NEAR, 11.6f, 11.5f), nearAgain = alertOf(EVENT_NEAR, 11.7f, 11.5f);
+  const std::string ofCut = "load_cut_near " + std::to_string(AGAIN + 60) + " 11.7";
+  struct Both {
+    const char *day;
+    bool cut, fault;  // over by it
+  };
+  static const Both BOTH[] = {
+      {"{\"chg\":{\"ls\":1,\"flt\":[0,0,0]}}", true, true},
+      {"{\"chg\":{\"ls\":1}}", true, false},
+      {"{\"chg\":{\"ls\":1,\"cut\":1,\"flt\":[0,0,0]}}", false, true},
+      {"{\"chg\":{\"flt\":[0,2,0]}}", false, false},
+  };
+  for (const Both &b : BOTH) {
+    for (bool newer : {false, true}) {  // and a note of after the held ones says that LOAD is clear of its cut-off
+      Record both = newRecord();
+      CHECK(comes(nearCut, FIRST, &both));
+      CHECK(comes(alarm(load, 12.6f), FIRST, &both));
+      CHECK(!comes(nearAgain, AGAIN + 60, &both));
+      CHECK(!comes(alarm(load, 12.9f), AGAIN, &both));
+      if (newer) {
+        noteLoad(LOAD_STATE_ON, CUT_NONE, AGAIN + 90, &both);
+      }
+      dayOf(&both, T0 + 25 * HOUR, b.day);
+      const std::string cut = b.cut && !newer ? ofCut : "", fault = again(b.fault, false);
+      CHECK_TEXT(tellsLate(NOW, &both), cut + (cut.empty() || fault.empty() ? "" : "; ") + fault);
+      CHECK_NUM(both.held.event, b.cut || newer ? EVENT_NONE : EVENT_NEAR);
+      CHECK_NUM(both.faultHeldAt[1], b.fault ? 0 : AGAIN);
+    }
+  }
 }
 
 // LOAD's notes of half a day, with clients that restart and find the same once more, brought to the
@@ -3565,6 +3772,9 @@ static void testTextsInAnyOrder() {
     uint32_t at, comes;
     Event event;  // EVENT_NONE: a daily report
     uint8_t cut;
+    bool off;     // LOAD is off for another reason than the battery
+
+    bool against(Event other) const { return cut != cutOf(other) || (off && other == EVENT_ON); }
   };
   struct Text {
     Event event;
@@ -3585,7 +3795,8 @@ static void testTextsInAnyOrder() {
       } else if (what == 4) {
         event = cut == CUT_NEAR ? EVENT_NEAR : cut == CUT_OFF ? EVENT_CUT : EVENT_NONE;  // it restarted
       }
-      notes.push_back({at, at + 30 + randomBelow(randomBelow(3) == 0 ? 5 * HOUR : 60), event, cut});
+      const bool off = event == EVENT_NONE && randomBelow(4) == 0;
+      notes.push_back({at, at + 30 + randomBelow(randomBelow(3) == 0 ? 5 * HOUR : 60), event, off ? (uint8_t)CUT_NONE : cut, off});
     }
     std::vector<Note> came = notes;
     std::stable_sort(came.begin(), came.end(), [](const Note &a, const Note &b) { return a.comes < b.comes; });
@@ -3593,7 +3804,7 @@ static void testTextsInAnyOrder() {
     Record r = newRecord();
     for (const Note &note : came) {
       if (note.event == EVENT_NONE) {
-        dayOf(&r, note.at, ("{\"chg\":{\"ls\":" + std::to_string(note.cut == CUT_OFF ? 3 : 1) + ",\"cut\":" + std::to_string(note.cut) + "}}").c_str());
+        dayOf(&r, note.at, ("{\"chg\":{\"ls\":" + std::to_string(note.off ? 4 : note.cut == CUT_OFF ? 3 : 1) + ",\"cut\":" + std::to_string(note.cut) + "}}").c_str());
       } else {
         const Alert a = alertOf(note.event, 12.0f, 11.5f);
         noteAlert(a, note.at, &r);
@@ -3603,7 +3814,7 @@ static void testTextsInAnyOrder() {
       }
       Alert a;
       uint32_t at;
-      if (tellsHeld(note.comes, &a, &at, &r)) {
+      while (tellsHeld(note.comes, &a, &at, &r)) {
         noteTold(a, at, note.comes, &r);
         told.push_back({a.event, at, note.comes});
         ++late;
@@ -3612,7 +3823,7 @@ static void testTextsInAnyOrder() {
     // A note between two times that says otherwise than an event, of those that came by `now`.
     const auto otherwise = [&notes](Event event, uint32_t one, uint32_t two, uint32_t now) {
       return std::any_of(notes.begin(), notes.end(), [&](const Note &n) {
-        return n.comes <= now && n.at > std::min(one, two) && n.at < std::max(one, two) && n.cut != cutOf(event);
+        return n.comes <= now && n.at > std::min(one, two) && n.at < std::max(one, two) && n.against(event);
       });
     };
     for (size_t i = 1; i < told.size(); ++i) {
@@ -3623,7 +3834,7 @@ static void testTextsInAnyOrder() {
     }
     texts += told.size();
     const auto last = std::find_if(notes.rbegin(), notes.rend(), [](const Note &n) { return n.event != EVENT_NONE; });
-    if (last == notes.rend() || notes.back().cut != last->cut) {
+    if (last == notes.rend() || otherwise(last->event, last->at, 0xFFFFFFFFu, 0xFFFFFFFFu)) {
       continue;  // none, or a report of after it says otherwise
     }
     ++looked;
@@ -3638,6 +3849,129 @@ static void testTextsInAnyOrder() {
   CHECK(texts > 50000 && late > 500 && repeats > 500 && looked > 15000);
   if (texts <= 50000 || late <= 500 || repeats <= 500 || looked <= 15000) {
     printf("texts: %lu, of them %lu held back at first, %lu of the same again, %lu runs looked at\n", texts, late, repeats, looked);
+  }
+}
+
+// The same of the charger's faults, over ten days in which they come and go. The connection is away for
+// days, and what was made in them comes in any order once it is back. In the end each fault that its last
+// alarm tells of, and that no report of after that says is over, had a text of the time in which it came
+// to be. And none was told of twice within twelve hours without a report between the two alarms by which
+// it was over.
+static void testFaultTextsInAnyOrder() {
+  struct Note {
+    uint32_t at, comes;
+    bool alarm;     // or a daily report, ...
+    uint32_t bits;  // the faults that it names
+    bool all;       // ... which had read all of them
+
+    bool over(uint32_t bit) const { return !alarm && all && (bits & bit) == 0; }
+  };
+  struct Text {
+    uint32_t at, now;
+  };
+  const uint32_t HOUR = 3600UL, NEVER = 0xFFFFFFFFu;
+  static const Words FAULTS[] = {words(0, SS_LOAD_FAULT_OVERCURRENT, 0), words(SS_ARRAY_FAULT_ARRAY_HVD, 0, 0), words(0, SS_LOAD_FAULT_SHORT_CIRCUIT, 0)};
+  const uint32_t COUNT = sizeof(FAULTS) / sizeof(FAULTS[0]);
+  const auto wordsOf = [&](uint32_t bits) {
+    Words w = words(0, 0, 0);
+    for (uint32_t i = 0; i < COUNT; ++i) {
+      w = ((bits >> i) & 1u) != 0 ? joined(w, FAULTS[i]) : w;
+    }
+    return w;
+  };
+  unsigned long texts = 0, late = 0, repeats = 0, looked = 0;
+  for (int run = 0; run < 10000; ++run) {
+    const uint32_t downAt = T0 + randomBelow(6 * DAY), upAt = downAt + DAY + randomBelow(4 * DAY);
+    std::vector<Note> notes;
+    const auto make = [&](uint32_t at, bool alarm, uint32_t bits, bool all) {
+      const uint32_t after = at >= downAt && at < upAt ? upAt - at + randomBelow(2 * HOUR) : 30 + randomBelow(randomBelow(6) == 0 ? 5 * HOUR : 60);
+      notes.push_back({at, at + after, alarm, bits, all});
+    };
+    uint32_t on = 0, since = 0, reportAt = T0 + DAY;  // the faults now, and of the time from the last report
+    for (uint32_t at = T0 + 60 + randomBelow(16 * HOUR); at < T0 + 10 * DAY; at += 60 + randomBelow(16 * HOUR)) {
+      while (at > reportAt) {
+        const bool all = randomBelow(5) != 0;
+        make(reportAt, false, all ? since : since & randomBelow(1u << COUNT), all);
+        since = on;
+        reportAt += DAY;
+      }
+      const uint32_t what = randomBelow(4), bit = 1u << randomBelow(COUNT);
+      if (what == 3) {
+        if (on != 0) {
+          make(at, true, on, false);  // it restarted
+        }
+      } else if (((on ^= bit) & bit) != 0) {
+        since |= bit;
+        make(at, true, bit, false);
+      }
+    }
+    std::vector<Note> came = notes;
+    std::stable_sort(came.begin(), came.end(), [](const Note &a, const Note &b) { return a.comes < b.comes; });
+    std::vector<Text> told[COUNT];
+    Record r = newRecord();
+    // What a text names, each with the time of the newest note of it so far that is no newer than the text.
+    const auto tell = [&](uint32_t named, uint32_t at, uint32_t now) {
+      for (uint32_t i = 0; i < COUNT; ++i) {
+        if ((named & conditionsOf(FAULTS[i], true)) != 0) {
+          uint32_t of = 0;
+          for (const Note &n : came) {
+            of = n.comes <= now && n.at <= at && n.at > of && ((n.bits >> i) & 1u) != 0 ? n.at : of;
+          }
+          told[i].push_back({of, now});
+          ++texts;
+        }
+      }
+    };
+    for (const Note &note : came) {
+      const uint32_t now = note.comes;
+      const Words faults = wordsOf(note.bits);
+      if (!note.alarm) {
+        dayOf(&r, note.at, ("{\"chg\":{\"flt\":[" + std::to_string(faults.array) + "," + std::to_string(faults.load) + ",0]" + (note.all ? "" : ",\"fltp\":1") + "}}").c_str());
+      } else {
+        const Alert a = alertOf(EVENT_FAULT, 12.0f, 0.0f, faults);
+        noteAlert(a, note.at, &r);
+        const uint32_t named = standing(notTold(a.faults, now, r), note.at, r);
+        if (tells(a, note.at, now, &r)) {
+          tell(named, note.at, now);
+        }
+      }
+      Alert a;
+      uint32_t at;
+      while (tellsHeld(now, &a, &at, &r)) {
+        const uint32_t named = standing(notTold(a.faults, now, r), at, r);
+        noteTold(a, at, now, &r);
+        tell(named, at, now);
+        ++late;
+      }
+    }
+    for (uint32_t i = 0; i < COUNT; ++i) {
+      // A report of after the one time and up to the other, by which the fault was over, of those that came by `now`.
+      const auto overIn = [&](uint32_t from, uint32_t to, uint32_t now) {
+        return std::any_of(notes.begin(), notes.end(), [&](const Note &n) { return n.comes <= now && n.at > from && n.at <= to && n.over(1u << i); });
+      };
+      for (size_t k = 1; k < told[i].size(); ++k) {
+        const Text &before = told[i][k - 1], &text = told[i][k];
+        if (text.now - before.now < 12 * HOUR) {
+          CHECK(overIn(before.at, text.at, text.now));
+          ++repeats;
+        }
+      }
+      const auto last = std::find_if(notes.rbegin(), notes.rend(), [i](const Note &n) { return n.alarm && ((n.bits >> i) & 1u) != 0; });
+      if (last == notes.rend() || overIn(last->at, NEVER, NEVER)) {
+        continue;
+      }
+      ++looked;
+      CHECK(std::any_of(told[i].begin(), told[i].end(), [&](const Text &t) {
+        return !overIn(std::min(t.at, last->at), std::max(t.at, last->at), NEVER);
+      }));
+    }
+    if (gFailures > 20) {
+      return;
+    }
+  }
+  CHECK(texts > 100000 && late > 200 && repeats > 600 && looked > 20000);
+  if (texts <= 100000 || late <= 200 || repeats <= 600 || looked <= 20000) {
+    printf("faults: %lu told, %lu held back at first, %lu again within twelve hours, %lu looked at\n", texts, late, repeats, looked);
   }
 }
 
@@ -3699,6 +4033,7 @@ static void testOwedAlarms() {
       CHECK_NUM(joined.alert.event, EVENT_FAULT);
       CHECK_NUM(joined.alert.faults, fault.faults | other.faults);
       CHECK_NUM(joined.at, at > T0 + 3600 ? at : T0 + 3600);
+      CHECK_NUM(joined.mailAt, joined.at);
       CHECK(joined.alert.batteryVolts == (at >= T0 + 3600 ? 13.1f : 12.6f));
       CHECK_NUM(joined.triedMs, 77);
       // Where the one before it went out, it is alone.
@@ -3733,39 +4068,83 @@ static void testOwedAlarms() {
   }
 
   // A text of the faults that some of its numbers have is still for the others, as it is, while the next
-  // alarm is for all of them. With one such text waiting already the two are joined, for all once more.
-  // No email has numbers, and one of LOAD's that is replaced is for nobody any more.
-  for (bool waits : {false, true}) {
-    Record part = newRecord();
-    Owed *owed = &part.owed[OF_FAULTS][BY_TEXT], *rest = &part.owed[REST_OF_FAULTS][BY_TEXT];
-    if (waits) {
-      *rest = owedOf(alertOf(EVENT_FAULT, 12.2f, 0.0f, words(SS_ARRAY_FAULT_SOFTWARE, 0, 0)), T0);
-      rest->texted.add(9);
+  // alarm is for all of them. With one such text waiting already the two are joined, for each number that
+  // lacks one of them. No email has numbers, and one of LOAD's that is replaced is for nobody any more.
+  // What the next alarm names again goes to all of them with it, and to nobody by the text that waits.
+  struct Numbers {
+    bool waits;
+    std::vector<uint32_t> first, second, both;  // who has the text that waits, the one after it, and both
+  };
+  static const Numbers NUMBERS[] = {
+      {false, {}, {5}, {5}},
+      {true, {9}, {5}, {}},
+      {true, {5}, {5}, {5}},
+      {true, {5, 9}, {5}, {5}},
+      {true, {5}, {9, 5}, {5}},
+      {true, {1, 2, 3, 4}, {4, 6, 2}, {2, 4}},
+      {true, {1, 2, 3, 4}, {3, 1, 2, 4}, {1, 2, 3, 4}},
+      {true, {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}, {12, 1}, {1, 12}},
+  };
+  const Alert software = alertOf(EVENT_FAULT, 12.2f, 0.0f, words(SS_ARRAY_FAULT_SOFTWARE, 0, 0));
+  const Alert shorted = alertOf(EVENT_FAULT, 12.3f, 0.0f, words(0, SS_LOAD_FAULT_SHORT_CIRCUIT, 0));
+  for (const Numbers &n : NUMBERS) {
+    for (uint32_t since : {T0 + 30, T0 + 60, T0 + 90}) {  // the one that waits: older than the next, as old, newer
+      Record part = newRecord();
+      Owed *owed = &part.owed[OF_FAULTS][BY_TEXT], *rest = &part.owed[REST_OF_FAULTS][BY_TEXT];
+      if (n.waits) {
+        *rest = owedOf(software, since);
+        rest->triedMs = 66;
+        for (uint32_t number : n.first) {
+          rest->texted.add(number);
+        }
+      }
+      owe(fault, T0 + 60, BY_TEXT, &part);
+      CHECK_NUM(rest->alert.event, n.waits ? EVENT_FAULT : EVENT_NONE);
+      owed->triedMs = 77;
+      for (uint32_t number : n.second) {
+        owed->texted.add(number);
+      }
+      owe(other, T0 + 120, BY_TEXT, &part);
+      CHECK_NUM(owed->alert.faults, other.faults);
+      CHECK(owed->at == T0 + 120 && owed->texted.count == 0);
+      const bool newest = !n.waits || since <= T0 + 60;  // of the two, the one that comes to the other
+      const uint32_t restOf = fault.faults | (n.waits ? software.faults : 0);
+      CHECK_NUM(rest->alert.event, EVENT_FAULT);
+      CHECK_NUM(rest->alert.faults, restOf);
+      CHECK_NUM(rest->at, newest ? T0 + 60 : since);
+      CHECK(rest->alert.batteryVolts == (newest ? 12.6f : 12.2f));
+      CHECK_NUM(rest->triedMs, n.waits ? 66 : 77);
+      CHECK_NUM(rest->texted.count, n.both.size());
+      for (uint32_t number = 0; number < 15; ++number) {
+        CHECK(rest->texted.has(number) == (std::find(n.both.begin(), n.both.end(), number) != n.both.end()));
+      }
+      const Owed before = *rest;
+      // The one after that joins what nobody has.
+      owe(shorted, T0 + 180, BY_TEXT, &part);
+      CHECK(owed->alert.faults == (shorted.faults | other.faults) && owed->at == T0 + 180);
+      // The emails, and LOAD's.
+      owe(fault, T0 + 60, BY_EMAIL, &part);
+      owe(other, T0 + 120, BY_EMAIL, &part);
+      CHECK_NUM(part.owed[OF_FAULTS][BY_EMAIL].alert.faults, fault.faults | other.faults);
+      owe(nearCut, T0 + 60, BY_TEXT, &part);
+      part.owed[OF_LOAD][BY_TEXT].texted.add(5);
+      owe(cut, T0 + 120, BY_TEXT, &part);
+      CHECK(part.owed[OF_LOAD][BY_TEXT].alert.event == EVENT_CUT && part.owed[OF_LOAD][BY_TEXT].texted.count == 0);
+      CHECK_NUM(part.owed[REST_OF_FAULTS][BY_EMAIL].alert.event, EVENT_NONE);
+      CHECK(memcmp(rest, &before, sizeof(before)) == 0);
+      // One that waits for some of them, named again.
+      for (uint32_t at : {before.at - 1, before.at, T0 + 240}) {
+        Record again = part;
+        rest = &again.owed[REST_OF_FAULTS][BY_TEXT];
+        owe(fault, at, BY_TEXT, &again);
+        CHECK_NUM(again.owed[OF_FAULTS][BY_TEXT].alert.faults, fault.faults | shorted.faults | other.faults);
+        CHECK_NUM(rest->alert.event, n.waits ? EVENT_FAULT : EVENT_NONE);
+        CHECK_NUM(rest->alert.faults, n.waits ? software.faults : 0);
+        CHECK(rest->at == before.at && rest->texted.count == before.texted.count);
+        owe(software, T0 + 300, BY_TEXT, &again);
+        CHECK_NUM(rest->alert.event, EVENT_NONE);
+      }
     }
-    owe(fault, T0 + 60, BY_TEXT, &part);
-    CHECK_NUM(rest->alert.event, waits ? EVENT_FAULT : EVENT_NONE);
-    owed->triedMs = 77;
-    owed->texted.add(5);
-    owe(other, T0 + 120, BY_TEXT, &part);
-    CHECK_NUM(owed->alert.faults, waits ? fault.faults | other.faults : other.faults);
-    CHECK(owed->at == T0 + 120 && owed->texted.count == 0);
-    CHECK_NUM(rest->alert.faults, waits ? conditionsOf(words(SS_ARRAY_FAULT_SOFTWARE, 0, 0), false) : fault.faults);
-    CHECK(rest->alert.event == EVENT_FAULT && rest->at == (waits ? T0 : T0 + 60) && rest->mailAt == rest->at);
-    CHECK(rest->texted.count == 1 && rest->texted.has(waits ? 9 : 5) && rest->triedMs == (waits ? 0 : 77));
-    // The one after that joins what nobody has.
-    owe(fault, T0 + 180, BY_TEXT, &part);
-    CHECK(owed->alert.faults == (fault.faults | other.faults) && owed->at == T0 + 180);
-    CHECK_NUM(rest->at, waits ? T0 : T0 + 60);
-    // The emails, and LOAD's.
-    owe(fault, T0 + 60, BY_EMAIL, &part);
-    owe(other, T0 + 120, BY_EMAIL, &part);
-    CHECK_NUM(part.owed[OF_FAULTS][BY_EMAIL].alert.faults, fault.faults | other.faults);
-    owe(nearCut, T0 + 60, BY_TEXT, &part);
-    part.owed[OF_LOAD][BY_TEXT].texted.add(5);
-    owe(cut, T0 + 120, BY_TEXT, &part);
-    CHECK(part.owed[OF_LOAD][BY_TEXT].alert.event == EVENT_CUT && part.owed[OF_LOAD][BY_TEXT].texted.count == 0);
-    CHECK_NUM(part.owed[REST_OF_FAULTS][BY_EMAIL].alert.event, EVENT_NONE);
-    CHECK_NUM(rest->at, waits ? T0 : T0 + 60);
   }
 
   // One of LOAD's takes the place of the one before it.
@@ -3886,12 +4265,12 @@ static void testOwedAlarms() {
   for (uint8_t i = 0; i < CONDITION_COUNT; ++i) {
     const uint32_t one = 1ul << i;
     Record each = newRecord();
-    noteFaults(all, T0, &each);
+    noteNewest(all, T0, each.faultAt);
     CHECK_NUM(standing(all, T0, each), all);
     each.overAt[i] = T0 + 60;
     CHECK_NUM(standing(all, T0, each), all & ~one);
     CHECK_NUM(standing(all, T0 + 90, each), all & ~one);  // joined by a newer one, which does not name it
-    noteFaults(one, T0 + 60, &each);
+    noteNewest(one, T0 + 60, each.faultAt);
     CHECK_NUM(standing(all, T0, each), all & ~one);  // the alarm is of the time before
     CHECK_NUM(standing(all, T0 + 59, each), all & ~one);
     CHECK_NUM(standing(all, T0 + 60, each), all);
@@ -3926,7 +4305,7 @@ static void testOwedAlarms() {
 
 // A fault that was over by a daily report and came back, with the five notes of it in any order. What
 // comes late of the first time gets no text, and what is owed of it goes out no more, though the fault is
-// there again: that has an alarm of its own.
+// there again: that has an alarm of its own, which is told in each of the orders.
 static void testFaultAgain() {
   const Words overload = words(0, SS_LOAD_FAULT_OVERCURRENT, 0);
   struct Note {
@@ -3962,20 +4341,23 @@ static void testFaultAgain() {
       } else {
         const Alert a = alertOf(EVENT_FAULT, note.volts, 0.0f, overload);
         noteAlert(a, note.at, &told);
-        texts += tells(a, note.at, now, &told) ? (n == FIRST ? "first " : "again ") : "";
+        texts += tells(a, note.at, now, &told) ? (n == FIRST ? "first; " : "again; ") : "";
         noteAlert(a, note.at, &refused);
         if (wantsText(a, note.at, now, refused)) {
           owe(a, note.at, BY_TEXT, &refused);
         }
       }
+      texts += tellsLate(now, &told);
       if (owed.alert.event != EVENT_NONE && overruled(owed.alert, owed.at, refused)) {
         owed.alert.event = EVENT_NONE;
       }
       CHECK(owed.alert.event == EVENT_NONE || !over || owed.at == NOTES[AGAIN].at);
     }
-    // Within minutes of the first one's text the second is news where the report came between them.
+    // Within minutes of the first one's text the second is news only once the report says that the fault
+    // was over between them.
     const bool first = before(FIRST, OVER) && before(FIRST, AGAIN);
-    CHECK_TEXT(texts, std::string(first ? "first " : "") + (!first || before(OVER, AGAIN) ? "again " : ""));
+    CHECK_TEXT(texts, std::string(first ? "first; " : "") +
+                          (!first || before(OVER, AGAIN) ? "again; " : "charger_fault " + std::to_string(NOTES[AGAIN].at) + " 12.9 overload on LOAD"));
     CHECK(owed.alert.event == EVENT_FAULT && owed.at == NOTES[AGAIN].at && owed.alert.batteryVolts == 12.9f);
     CHECK_NUM(standing(owed.alert.faults, owed.at, refused), conditionsOf(overload, false));
   } while (std::next_permutation(order, order + 5));
@@ -4127,13 +4509,26 @@ static void testLateNotes() {
     r.cutToldAt = 0;
     CHECK(tells(onAgain, REPORT + 30, NOW, &r));
     CHECK_NUM(r.state, 1 + LOAD_STATE_ON);
+    // The same where a newer report has LOAD on by now, in whichever order the two came.
+    for (bool turned : {false, true}) {
+      Record n = newRecord();
+      for (bool newer : {turned, !turned}) {
+        dayOf(&n, newer ? REPORT + DAY : REPORT, ("{\"chg\":{\"ls\":" + std::to_string(newer ? (int)LOAD_STATE_ON : (int)state) + "}}").c_str());
+      }
+      CHECK_NUM(n.state, 1 + LOAD_STATE_ON);
+      noteAlert(onAgain, REPORT - 60, &n);
+      CHECK(tells(onAgain, REPORT - 60, REPORT + DAY + 60, &n) == !off);
+      noteAlert(onAgain, REPORT + 60, &n);
+      CHECK(tells(onAgain, REPORT + 60, REPORT + DAY + 60, &n) == off);  // news, unless it was told a moment ago
+      CHECK_TEXT(tellsLate(REPORT + DAY + 60, &n), "");
+    }
   }
 
   // A report from before an alarm that came first: its faults, and the alarm's beside them. The next
   // report has them all.
   Record both = newRecord();
   noteAlert(alertOf(EVENT_FAULT, 12.6f, 0.0f, words(0, SS_LOAD_FAULT_SHORT_CIRCUIT, 0)), T0 + 100, &both);
-  CHECK_TEXT(pageOf(both), "{\"chg\":{\"at\":1798000100,\"flt\":\"short circuit on LOAD\",\"al\":1}}");
+  CHECK_TEXT(pageOf(both), "{\"chg\":{\"at\":1798000100,\"flt\":\"short circuit on LOAD\",\"al\":1,\"fltp\":1}}");
   CHECK(dayOf(&both, T0, "{\"chg\":{\"flt\":[16,0,0]}}"));
   CHECK_TEXT(pageOf(both), "{\"chg\":{\"at\":1798000100,\"flt\":\"short circuit on LOAD, panel voltage too high\",\"al\":1}}");
   CHECK(dayOf(&both, REPORT, "{\"chg\":{\"flt\":[0,1,0]}}"));
@@ -4445,6 +4840,7 @@ int main() {
   testOwedUntilTold();
   testCutByWalks();
   testFaults();
+  testFaultOverBeforeTold();
   testFaultsOfADay();
   testFaultsWordByWord();
   testAmpHours();
@@ -4460,7 +4856,9 @@ int main() {
   testRepeats();
   testNewsAgain();
   testHeldBack();
+  testHeldFaults();
   testTextsInAnyOrder();
+  testFaultTextsInAnyOrder();
   testOwedAlarms();
   testFaultAgain();
   testLateNotes();

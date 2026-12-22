@@ -3152,7 +3152,7 @@ static void testWebReading() {
     // A counter reset also restarts the battery's lowest and highest voltage (specification).
     CHECK_HAS(str(findByName(json["coils"], "clear_kwh")["note"]), "It also sets vb_min and vb_max");
     // LOAD off takes an Opta on LOAD with it, and the page says so where the switch is.
-    CHECK_HAS(str(findByName(json["coils"], "load_disconnect")["note"]), "An Opta that takes its own power from LOAD");
+    CHECK_HAS(str(findByName(json["coils"], "load_disconnect")["note"]), "An Opta that runs from LOAD goes off with it");
     CHECK(str(findByName(json["coils"], "charge_disconnect")["note"]).empty());
     CHECK_HAS(str(findByName(json["coils"], "equalize")["note"]), "resets the equalize calendar");
     // The load current compensation also moves the LED thresholds (specification), and the page

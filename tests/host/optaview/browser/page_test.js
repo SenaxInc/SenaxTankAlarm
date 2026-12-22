@@ -651,14 +651,16 @@ async function controllerView(win, profile) {
   await page.click(`${row} button:has-text("Switch on")`);
   const asked = await question(win);
   checkHas(asked, 'Switch it on (coil 0x0001)?', 'the console\'s question for a switch');
-  checkHas(asked, 'An Opta that takes its own power from LOAD', 'the question says that an Opta on LOAD goes off too');
+  checkHas(asked, 'runs from LOAD goes off with it', 'the question says that an Opta on LOAD goes off too');
   await yes(win);
   checkHas(await result(win), 'Sent and acknowledged. load_disconnect now reads on.', 'the switch was thrown');
   await close(win);
   await page.waitForFunction((selector) => document.querySelector(selector).textContent === 'on', `${row} td:nth-child(2)`);
   check(await page.isDisabled(`${row} button:has-text("Switch on")`), 'now it cannot be switched on');
   await page.click(`${row} button:has-text("Switch off")`);
-  await question(win);
+  const back = await question(win);
+  checkHas(back, 'Switch it off (coil 0x0001)?', 'the question for the way back');
+  checkHas(back, 'off hands LOAD back to the controller', 'it says what that does');
   await yes(win);
   await result(win);
   await close(win);
@@ -669,7 +671,7 @@ async function controllerView(win, profile) {
   // the question.
   checkHas(await win.text('#coilsBox tr[data-coil="clear_kwh"] td:nth-child(1)'), 'It also sets vb_min and vb_max',
            'the row of a counter reset says what else it resets');
-  checkHas(await win.text(`${row} td:nth-child(1)`), 'An Opta that takes its own power from LOAD',
+  checkHas(await win.text(`${row} td:nth-child(1)`), 'runs from LOAD goes off with it',
            'the row of the LOAD switch says what goes off with it');
   checkEq(await page.locator('#coilsBox tr[data-coil="charge_disconnect"] .reg-note').count(), 0,
           'a switch without a note has none');
